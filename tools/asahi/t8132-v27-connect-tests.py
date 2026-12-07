@@ -513,9 +513,9 @@ struct epic_compact_sub_hdr { u8 type, category, unk, flags; u32 reserved; } __a
 static bool compact_mode;
 static unsigned int ring_full, fragments, space_waits, desyncs;
 static int afk_send_compact_fragment(struct apple_dcp_afkep *ep, u16 intf_id, const void *body,
-				     size_t size, u32 total)
+				     size_t size, u32 total, bool allow_closed)
 {
-	(void)ep; (void)intf_id; (void)total;
+	(void)ep; (void)intf_id; (void)total; (void)allow_closed;
 	if (ring_full) {
 		ring_full--;
 		return -EAGAIN;

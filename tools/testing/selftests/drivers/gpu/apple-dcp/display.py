@@ -137,6 +137,7 @@ typedef int64_t ktime_t;
 #define IOMFB_SET_BACKGROUND BIT(31)
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define DCP_FW_VERSION(x, y, z) (((x) << 16) | ((y) << 8) | (z))
 #define DCP_FW_DESKTOP (1 << 24)
 #define DCP_FW_VERSION_DESKTOP(x, y, z) (DCP_FW_VERSION(x, y, z) | DCP_FW_DESKTOP)
@@ -189,6 +190,7 @@ struct apple_dcp {
         bool has_surf;
     } camera_ind;
     struct { int iomfb_method_profile; } hw;
+    struct { ktime_t last_complete; } iomfb;
     struct { struct drm_crtc base; } *crtc;
     struct dcp_swap_submit_req_test swap_req;
     struct {
@@ -990,8 +992,7 @@ int main(void) {
     state.present_id=43;state.present_pending=true;
     dcp_swap_watchdog(&d.swap_watchdog_wq.work);
     assert(state.vrr_failed && !d.vrr_enabled && !state.present_pending);
-    assert(!d.mode_state.valid && hotplugs==1 && vblanks==1 && unarmed==1 && rejected==1);
-    assert(ind_aborts > 0);
+    assert(!d.mode_state.valid && hotplugs==1 && vblanks==1 && unarmed==1 && rejected==1 && ind_aborts);
     assert(!dcp_desktop_present_complete(&d,43));
     /* A late completion cannot finish the new fixed-refresh present. */
     state.present_id=44;state.present_pending=true;

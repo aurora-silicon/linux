@@ -272,6 +272,7 @@ static bool dcp_is_usb4_output(struct apple_dcp *d) { return d->usb4_output; }
 static bool dcp_typec_fw_unplug_wait(struct apple_dcp *d) { (void)d; return false; }
 static void _dcp_poweroff(struct apple_dcp *d, bool pipe_unplugged) { (void)d; (void)pipe_unplugged; poweroffs++; }
 static void av_service_disconnect(struct apple_dcp *d) { (void)d; }
+static void dcp_hdcp_quiesce(struct apple_dcp *d) { (void)d; }
 static void reinit_completion(void *c) { (void)c; }
 static bool dptx_service_available(struct dptx_port *p) { return p->service; }
 static int dptxport_set_hpd(struct apple_epic_service *s, bool on) { (void)s; if (!on) hpd_lows++; return 0; }

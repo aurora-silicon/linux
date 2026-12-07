@@ -63,9 +63,10 @@ def build_harness(mutation=None):
     comp_early_fn = item(runtime_src, 'pub(super) fn try_compute_early(')
     rend_early_fn = item(submit_src, 'pub(in crate::g17) fn try_render_early(')
 
-    # Extract the producer-wait loop and the decision to keep checking the log.
-    loop_sig = 'for ((scheduled, _), published) in ordering_firmware_waits'
-    loop_block = item(queue_src, loop_sig)
+    # Extract the firmware_sched_wait selection/filtering and producer_check.
+    sel_start = queue_src.index('let firmware_sched_wait = ordering')
+    sel_end = queue_src.index(';', sel_start) + 1
+    sched_filter = queue_src[sel_start:sel_end]
     check_start = queue_src.index('let producer_check =')
     check_end = queue_src.index(';', check_start) + 1
     producer_check = queue_src[check_start:check_end]
@@ -78,14 +79,16 @@ def build_harness(mutation=None):
     ip_end = job_src.index(',', ip_start)
     inline_pub_expr = job_src[ip_start:ip_end].strip()
 
+    inline_gate = 'if !*published'
     if mutation == 'always-wait-scheduled':
-        old = 'if !*published && job::fence_status(scheduled) <= 0 {'
-        assert old in loop_block
-        loop_block = loop_block.replace(old, 'if true {', 1)
+        inline_gate = 'if true'
+        old = '.filter(|scheduled| job::fence_status(scheduled) <= 0)'
+        assert old in sched_filter
+        sched_filter = sched_filter.replace(old, '', 1)
     elif mutation == 'skip-unpublished-scheduled':
-        old = 'if !*published && job::fence_status(scheduled) <= 0 {'
-        assert old in loop_block
-        loop_block = loop_block.replace(old, 'if false {', 1)
+        old = '.filter(|scheduled| job::fence_status(scheduled) <= 0)'
+        assert old in sched_filter
+        sched_filter = sched_filter.replace(old, '.filter(|_| false)', 1)
     elif mutation == 'block-firmware-early':
         old = 'packet.has_host_dependencies()'
         assert old in comp_early_fn and old in rend_early_fn
@@ -110,7 +113,8 @@ def build_harness(mutation=None):
     # Verify structural pieces that feed into inline_published.
     fences_has_inline = (
         'pub(crate) inline_published: bool,' in job_src
-        and 'firmware_published.push(entry.inline_published(), GFP_KERNEL_ACCOUNT)?;' in queue_src
+        and 'if !entry.inline_published() {' in queue_src
+        and 'firmware_sched_wait = Some(entry.scheduled());' in queue_src
     )
 
     # Extract the guard prefix of try_compute_early and try_render_early up to begin_publication.
@@ -122,11 +126,7 @@ def build_harness(mutation=None):
     rend_guard_end = rend_early_fn.index('let admission =', rend_guard_start)
     rend_guard = rend_early_fn[rend_guard_start:rend_guard_end]
 
-    # Normalize loop_block for std Vec instead of KVVec(..., GFP_KERNEL_ACCOUNT)?.
-    loop_std = loop_block.replace(
-        'Ok(dependencies.push(fence.clone(), GFP_KERNEL_ACCOUNT)?)',
-        '{ dependencies.push(fence.clone()); Ok::<(), i32>(()) }',
-    )
+    sched_filter_std = sched_filter
 
     return f'''
 use std::cell::Cell;
@@ -173,6 +173,7 @@ struct Completion {{
 }}
 
 impl Completion {{
+    fn sources(&self) -> Option<()> {{ None }}
     fn fail_unpublished(&self, err: i32) {{
         self.failed_unpublished.set(Some(err));
     }}
@@ -228,6 +229,7 @@ struct Backend {{
 }}
 
 impl Backend {{
+    fn sources_published(&self, _: &Packet) -> Result<bool> {{ unreachable!() }}
     fn traversal_inline(&self, _packet: &Packet) -> bool {{
         self.traversal_ok
     }}
@@ -241,17 +243,26 @@ impl Backend {{
     }}
 }}
 
+struct OrderingStub<'a> {{
+    firmware_sched_wait: Option<&'a Fence>,
+}}
 fn filter_producers(
     ordering_firmware_waits: &[(Fence, Fence)],
     ordering_firmware_published: &[bool],
 ) -> (Vec<Fence>, Option<(u64, Option<u64>)>) {{
     let mut dependencies: Vec<Fence> = Vec::new();
-    let mut producer_waits = ProducerWaits::new();
-    let _: Result = (|| {{
-        {loop_std}
-        producer_waits.finish(|fence| {{ dependencies.push(fence.clone()); Ok(()) }})?;
-        Ok(())
-    }})();
+    let mut firmware_sched_wait: Option<&Fence> = None;
+    let ordering_has_firmware_waits = !ordering_firmware_waits.is_empty();
+    for ((scheduled, _), published) in ordering_firmware_waits.iter().zip(ordering_firmware_published.iter()) {{
+        {inline_gate} {{
+            firmware_sched_wait = Some(scheduled);
+        }}
+    }}
+    let ordering = OrderingStub {{ firmware_sched_wait }};
+    {sched_filter_std}
+    if let Some(scheduled) = firmware_sched_wait {{
+        dependencies.push(scheduled);
+    }}
     let since = 3;
     let prefix = Some(10);
     {producer_check}

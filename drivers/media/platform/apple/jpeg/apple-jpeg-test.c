@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* KUnit tests for Apple JPEG identity matching, encode and decode job programming. */
+#include <kunit/device.h>
+#include <kunit/static_stub.h>
 #include <kunit/test.h>
+#include <linux/jiffies.h>
 #include <linux/module.h>
+#include <linux/pm_runtime.h>
+#include <media/v4l2-mem2mem.h>
+#include <media/videobuf2-dma-contig.h>
 
 #include "apple-jpeg-hw.h"
 
@@ -156,6 +162,10 @@ static void apple_jpeg_job_reject_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ret, -EINVAL);
 	job = apple_jpeg_test_job();
 	KUNIT_EXPECT_EQ(test, apple_jpeg_build_job(layout, &job, w, 10), -ENOSPC);
+	KUNIT_EXPECT_EQ(test, apple_jpeg_build_job(NULL, &job, w, APPLE_JPEG_MAX_WRITES), -EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_jpeg_build_job(layout, NULL, w, APPLE_JPEG_MAX_WRITES),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_jpeg_build_job(layout, &job, NULL, 1), -EINVAL);
 }
 
 static void apple_jpeg_layout_test(struct kunit *test)
@@ -250,6 +260,13 @@ static void apple_jpeg_t6050_layout_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, w[6].value, 8);
 	KUNIT_EXPECT_EQ(test, w[11].value, 16);
 	KUNIT_EXPECT_EQ(test, apple_jpeg_dma_ids(l, 0, w, 11), -ENOSPC);
+	/* Stream index whose 8 * stream overflows u32 must not wrap to engine 0. */
+	KUNIT_EXPECT_EQ(test, apple_jpeg_dma_ids(l, BIT(29), w, ARRAY_SIZE(w)), -ERANGE);
+	KUNIT_EXPECT_EQ(test, apple_jpeg_dma_ids(l, U32_MAX, w, ARRAY_SIZE(w)), -ERANGE);
+	KUNIT_EXPECT_EQ(test, apple_jpeg_dma_ids(NULL, 0, w, ARRAY_SIZE(w)), -EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_jpeg_dma_ids(l, 0, NULL, 1), -EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_jpeg_defaults(NULL, true, w, ARRAY_SIZE(w)), -EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_jpeg_defaults(l, true, NULL, 1), -EINVAL);
 	/* The T6050 job takes every subsampling; the older ones 4:2:0 and 4:2:2. */
 	KUNIT_EXPECT_TRUE(test, apple_jpeg_has_subsampling(l, AJ_SUBSAMPLING_420));
 	KUNIT_EXPECT_TRUE(test, apple_jpeg_has_subsampling(l, AJ_SUBSAMPLING_422));
@@ -333,10 +350,13 @@ static void apple_jpeg_t6050_job_test(struct kunit *test)
 	/* The other subsamplings: codec, chroma layout, MCU grid, tiles, header */
 	for (unsigned int i = 0; i < ARRAY_SIZE(apple_jpeg_t6050_cases); i++) {
 		const struct apple_jpeg_t6050_case *c = &apple_jpeg_t6050_cases[i];
+		struct apple_jpeg_layout rl;
 
 		job.subsampling = c->subsampling;
+		apple_jpeg_raw_layout(job.width, job.height, c->subsampling, &rl);
 		/* NV24's chroma rows are full width: twice the luma stride */
 		job.chroma_stride = c->subsampling == AJ_SUBSAMPLING_444 ? 2 * job.width : job.width;
+		job.input_end = job.chroma + rl.sizeimage - 1;
 		n = apple_jpeg_build_job(l, &job, w, APPLE_JPEG_MAX_WRITES);
 		KUNIT_ASSERT_GT(test, n, 0);
 		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, AJ_CODEC), c->codec);
@@ -394,10 +414,12 @@ static void apple_jpeg_legacy_job_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, w);
 	job.luma = 0x100000;
 	job.chroma = 0x400000;
-	job.input_end = 0x4ffff8;
 	job.output = 0x1000000;
 	for (unsigned int is422 = 0; is422 < 2; is422++) {
+		u32 input_end = is422 ? 0x5ffff8 : 0x4ffff8;
+
 		job.subsampling = is422 ? AJ_SUBSAMPLING_422 : AJ_SUBSAMPLING_420;
+		job.input_end = input_end;
 		n = apple_jpeg_build_job(apple_jpeg_t6000.layout, &job, w,
 					 APPLE_JPEG_MAX_WRITES);
 		KUNIT_ASSERT_GT(test, n, 0);
@@ -405,7 +427,7 @@ static void apple_jpeg_legacy_job_test(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, 0x090), 0x400000);
 		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, 0x094), is422 ? 8 : 3);
 		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, 0x098), is422 ? 2 : 1);
-		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, 0x09c), 0x4fffff);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, 0x09c), input_end | 7);
 		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, 0x0a0), 0x1000000);
 		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, 0x0a4), 0x1000000);
 		KUNIT_EXPECT_EQ(test, apple_jpeg_last(w, n, 0x0a8), 0x17fffff);
@@ -620,6 +642,17 @@ static void apple_jpeg_coded_size_test(struct kunit *test)
 	/* A mode that needs more than the client limit still gets its minimum. */
 	KUNIT_EXPECT_EQ(test, apple_jpeg_coded_size(16384, 16384, AJ_SUBSAMPLING_444, U32_MAX),
 			(u32)PAGE_ALIGN(1627406336));
+	/* Oversized dimensions must saturate instead of wrapping or truncating u32. */
+	{
+		u32 cap = ALIGN_DOWN((u64)U32_MAX, PAGE_SIZE);
+
+		KUNIT_EXPECT_EQ(test, apple_jpeg_coded_size(U32_MAX, 1080, AJ_SUBSAMPLING_420, 0),
+				cap);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_coded_size(1920, U32_MAX, AJ_SUBSAMPLING_420, 0),
+				cap);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_coded_size(65535, 65535, AJ_SUBSAMPLING_444, 0),
+				cap);
+	}
 }
 
 /* ---- decode ------------------------------------------------------------ */
@@ -707,6 +740,34 @@ static void apple_jpeg_parse_test(struct kunit *test)
 	KUNIT_EXPECT_LT(test, apple_jpeg_parse_header(b, 21, &hdr), 0);
 	b[0] = 0;
 	KUNIT_EXPECT_LT(test, apple_jpeg_parse_header(b, n, &hdr), 0);
+
+	/* Non-baseline SOS spectral selection or successive approximation. */
+	n = apple_jpeg_test_hdr(b, 0xc0, 8, 640, 480, 3, c420, 3, 0x11);
+	b[n - 7] = 1;	/* Ss = 1 */
+	KUNIT_EXPECT_EQ(test, apple_jpeg_parse_header(b, n, &hdr), -EOPNOTSUPP);
+	n = apple_jpeg_test_hdr(b, 0xc0, 8, 640, 480, 3, c420, 3, 0x11);
+	b[n - 6] = 62;	/* Se = 62 */
+	KUNIT_EXPECT_EQ(test, apple_jpeg_parse_header(b, n, &hdr), -EOPNOTSUPP);
+	n = apple_jpeg_test_hdr(b, 0xc0, 8, 640, 480, 3, c420, 3, 0x11);
+	b[n - 5] = 0x10;	/* Ah = 1 */
+	KUNIT_EXPECT_EQ(test, apple_jpeg_parse_header(b, n, &hdr), -EOPNOTSUPP);
+
+	/* Greyscale sampling factors outside ITU-T T.81 range 1..4. */
+	{
+		static const u8 gzero[1][2] = { { 1, 0x00 } };
+		static const u8 ghigh[1][2] = { { 1, 0x51 } };
+		static const u8 dupid[3][2] = { { 1, 0x22 }, { 1, 0x11 }, { 3, 0x11 } };
+
+		n = apple_jpeg_test_hdr(b, 0xc0, 8, 640, 480, 1, gzero, 1, 0);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_parse_header(b, n, &hdr), -EINVAL);
+		n = apple_jpeg_test_hdr(b, 0xc0, 8, 640, 480, 1, ghigh, 1, 0);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_parse_header(b, n, &hdr), -EINVAL);
+		/* Duplicate SOF0 component identifiers. */
+		n = apple_jpeg_test_hdr(b, 0xc0, 8, 640, 480, 3, dupid, 3, 0x11);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_parse_header(b, n, &hdr), -EINVAL);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_parse_header(NULL, n, &hdr), -EINVAL);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_parse_header(b, n, NULL), -EINVAL);
+	}
 }
 
 static void apple_jpeg_dec_layout_test(struct kunit *test)
@@ -869,8 +930,15 @@ static void apple_jpeg_decode_reject_test(struct kunit *test)
 						       AJ_SUBSAMPLING_GREY));
 	KUNIT_EXPECT_FALSE(test, apple_jpeg_can_decode(&apple_jpeg_t6050, AJ_SUBSAMPLING_420,
 						       AJ_SUBSAMPLING_420));
+	KUNIT_EXPECT_FALSE(test, apple_jpeg_can_decode(NULL, AJ_SUBSAMPLING_420,
+						       AJ_SUBSAMPLING_420));
 
 	job = apple_jpeg_test_dec_job();
+	KUNIT_EXPECT_EQ(test, apple_jpeg_build_decode(NULL, &job, w, APPLE_JPEG_MAX_WRITES),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_jpeg_build_decode(&apple_jpeg_t8140, NULL, w,
+						      APPLE_JPEG_MAX_WRITES), -EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_jpeg_build_decode(&apple_jpeg_t8140, &job, NULL, 1), -EINVAL);
 	KUNIT_EXPECT_EQ(test, apple_jpeg_build_decode(&apple_jpeg_t6050, &job, w,
 						      APPLE_JPEG_MAX_WRITES), -EOPNOTSUPP);
 	job.input |= 4;
@@ -1013,6 +1081,422 @@ static void apple_jpeg_legacy_decode_job_test(struct kunit *test)
 	}
 }
 
+/*
+ * Encode/decode builders must verify that the full luma and chroma DMA spans
+ * fit inside [luma/chroma, input_end] and [luma, chroma) / [chroma, output_end]
+ * without overlap or u64 wrap, and raw/decode layout helpers must saturate on
+ * 32-bit overflow rather than wrapping to zero or a smaller size.
+ */
+static void apple_jpeg_plane_bounds_and_layout_overflow_test(struct kunit *test)
+{
+	struct apple_jpeg_write *w = kunit_kcalloc(test, APPLE_JPEG_MAX_WRITES, sizeof(*w),
+						   GFP_KERNEL);
+	const struct apple_jpeg_reg_layout *wide = apple_jpeg_t8140.layout;
+	const struct apple_jpeg_reg_layout *t6050 = apple_jpeg_t6050.layout;
+	struct apple_jpeg_layout rl;
+	struct apple_jpeg_dec_layout dl;
+	struct apple_jpeg_job enc;
+	struct apple_jpeg_dec_job dec;
+
+	KUNIT_ASSERT_NOT_NULL(test, w);
+
+	/* Encode 4:2:0: exact input_end succeeds; 1 byte short on chroma or luma fails. */
+	apple_jpeg_raw_layout(1920, 1080, AJ_SUBSAMPLING_420, &rl);
+	enc = apple_jpeg_test_job();
+	enc.chroma = enc.luma + rl.chroma_offset;
+	enc.input_end = enc.luma + rl.sizeimage - 1;
+	KUNIT_EXPECT_GT(test, apple_jpeg_build_job(wide, &enc, w, APPLE_JPEG_MAX_WRITES), 0);
+	enc.input_end--;
+	KUNIT_EXPECT_EQ(test, apple_jpeg_build_job(wide, &enc, w, APPLE_JPEG_MAX_WRITES), -EINVAL);
+
+	/* Encode 4:2:2 / 4:4:4: chroma plane exceeding input_end must fail. */
+	apple_jpeg_raw_layout(1920, 1080, AJ_SUBSAMPLING_422, &rl);
+	enc = apple_jpeg_test_job();
+	enc.subsampling = AJ_SUBSAMPLING_422;
+	enc.chroma = enc.luma + rl.chroma_offset;
+	enc.input_end = enc.luma + rl.sizeimage - 1;
+	KUNIT_EXPECT_GT(test, apple_jpeg_build_job(wide, &enc, w, APPLE_JPEG_MAX_WRITES), 0);
+	enc.input_end--;
+	KUNIT_EXPECT_EQ(test, apple_jpeg_build_job(wide, &enc, w, APPLE_JPEG_MAX_WRITES), -EINVAL);
+
+	apple_jpeg_raw_layout(1920, 1080, AJ_SUBSAMPLING_444, &rl);
+	enc = apple_jpeg_test_job();
+	enc.subsampling = AJ_SUBSAMPLING_444;
+	enc.chroma_stride = rl.chroma_stride;
+	enc.chroma = enc.luma + rl.chroma_offset;
+	enc.input_end = enc.luma + rl.sizeimage - 1;
+	KUNIT_EXPECT_GT(test, apple_jpeg_build_job(t6050, &enc, w, APPLE_JPEG_MAX_WRITES), 0);
+	enc.input_end--;
+	KUNIT_EXPECT_EQ(test, apple_jpeg_build_job(t6050, &enc, w, APPLE_JPEG_MAX_WRITES), -EINVAL);
+
+	/* Encode GREY: MCU-padded luma must fit within input_end. */
+	apple_jpeg_raw_layout(640, 481, AJ_SUBSAMPLING_GREY, &rl);
+	enc = apple_jpeg_test_job();
+	enc.width = 640;
+	enc.height = 481;
+	enc.subsampling = AJ_SUBSAMPLING_GREY;
+	enc.luma_stride = rl.bytesperline;
+	enc.chroma_stride = 0;
+	enc.chroma = enc.luma;
+	enc.input_end = enc.luma + rl.sizeimage - 1;
+	KUNIT_EXPECT_GT(test, apple_jpeg_build_job(t6050, &enc, w, APPLE_JPEG_MAX_WRITES), 0);
+	enc.input_end--;
+	KUNIT_EXPECT_EQ(test, apple_jpeg_build_job(t6050, &enc, w, APPLE_JPEG_MAX_WRITES), -EINVAL);
+
+	/* Decode: exact boundaries succeed; overlapping chroma or short output_end fail. */
+	dec = apple_jpeg_test_dec_job();
+	KUNIT_EXPECT_GT(test, apple_jpeg_build_decode(&apple_jpeg_t8140, &dec, w,
+						      APPLE_JPEG_MAX_WRITES), 0);
+	dec.output_end--;
+	KUNIT_EXPECT_EQ(test, apple_jpeg_build_decode(&apple_jpeg_t8140, &dec, w,
+						      APPLE_JPEG_MAX_WRITES), -EINVAL);
+	dec = apple_jpeg_test_dec_job();
+	dec.chroma -= 32;
+	KUNIT_EXPECT_EQ(test, apple_jpeg_build_decode(&apple_jpeg_t8140, &dec, w,
+						      APPLE_JPEG_MAX_WRITES), -EINVAL);
+	dec = apple_jpeg_test_dec_job();
+	dec.chroma = dec.luma;
+	KUNIT_EXPECT_EQ(test, apple_jpeg_build_decode(&apple_jpeg_t8140, &dec, w,
+						      APPLE_JPEG_MAX_WRITES), -EINVAL);
+
+	/* Layout helpers: 65535x65535 and U32_MAX must saturate, never wrap to 0 or smaller. */
+	apple_jpeg_raw_layout(65535, 65535, AJ_SUBSAMPLING_420, &rl);
+	KUNIT_EXPECT_EQ(test, rl.bytesperline, 65536U);
+	KUNIT_EXPECT_EQ(test, rl.chroma_offset, 65536U * 65535U);
+	KUNIT_EXPECT_EQ(test, rl.sizeimage, U32_MAX);
+
+	apple_jpeg_raw_layout(U32_MAX, U32_MAX, AJ_SUBSAMPLING_444, &rl);
+	KUNIT_EXPECT_EQ(test, rl.bytesperline, U32_MAX);
+	KUNIT_EXPECT_EQ(test, rl.sizeimage, U32_MAX);
+
+	apple_jpeg_dec_layout(65535, 65535, AJ_SUBSAMPLING_420, AJ_SUBSAMPLING_420, &dl);
+	KUNIT_EXPECT_EQ(test, dl.coded_width, 65536U);
+	KUNIT_EXPECT_EQ(test, dl.coded_height, 65536U);
+	KUNIT_EXPECT_EQ(test, dl.chroma_offset, U32_MAX);
+	KUNIT_EXPECT_EQ(test, dl.sizeimage, U32_MAX);
+
+	apple_jpeg_dec_layout(49152, 49152, AJ_SUBSAMPLING_444, AJ_SUBSAMPLING_444, &dl);
+	KUNIT_EXPECT_EQ(test, dl.chroma_offset, 49152U * 49152U);
+	KUNIT_EXPECT_EQ(test, dl.sizeimage, U32_MAX);
+
+	/* 64-bit plane end wraparound must fail with -ERANGE; NULL layouts are safe. */
+	enc = apple_jpeg_test_job();
+	enc.chroma = U64_MAX - 31;
+	enc.input_end = U64_MAX;
+	KUNIT_EXPECT_EQ(test, apple_jpeg_build_job(wide, &enc, w, APPLE_JPEG_MAX_WRITES), -ERANGE);
+
+	dec = apple_jpeg_test_dec_job();
+	dec.chroma = U64_MAX - 31;
+	dec.output_end = U64_MAX;
+	KUNIT_EXPECT_EQ(test, apple_jpeg_build_decode(&apple_jpeg_t8140, &dec, w,
+						      APPLE_JPEG_MAX_WRITES), -ERANGE);
+
+	apple_jpeg_raw_layout(1920, 1080, AJ_SUBSAMPLING_420, NULL);
+	apple_jpeg_dec_layout(1920, 1080, AJ_SUBSAMPLING_420, AJ_SUBSAMPLING_420, NULL);
+}
+
+struct aj_test_wd_obs {
+	unsigned int writes;
+	unsigned int finishes;
+	struct apple_jpeg_ctx *finished_ctx;
+	int finish_err;
+};
+
+static void aj_test_stub_write(struct apple_jpeg *jpeg, u32 reg, u32 val)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct aj_test_wd_obs *obs = test ? test->priv : NULL;
+
+	if (obs)
+		obs->writes++;
+}
+
+static void aj_test_stub_finish(struct apple_jpeg *jpeg,
+				struct apple_jpeg_ctx *ctx, int err)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct aj_test_wd_obs *obs = test ? test->priv : NULL;
+
+	if (obs) {
+		obs->finishes++;
+		obs->finished_ctx = ctx;
+		obs->finish_err = err;
+	}
+}
+
+static int aj_test_stub_force_suspend_fail(struct device *dev)
+{
+	return -EBUSY;
+}
+
+static void aj_test_free_dev_action(void *data)
+{
+	aj_kunit_free_dev(data);
+}
+
+static void aj_test_release_m2m_action(void *data)
+{
+	v4l2_m2m_release(data);
+}
+
+static void aj_test_pm_disable_action(void *data)
+{
+	pm_runtime_disable(data);
+}
+
+struct aj_test_m2m_ctx {
+	struct device *dev;
+	struct mutex lock;	/* serialises test vb2 queues */
+	struct v4l2_m2m_dev *m2m_dev;
+	struct v4l2_m2m_ctx *m2m_ctx;
+	unsigned int pending;
+	unsigned int run_count;
+};
+
+static int aj_test_m2m_job_ready(void *priv)
+{
+	struct aj_test_m2m_ctx *tctx = priv;
+
+	return tctx->pending > 0;
+}
+
+static void aj_test_m2m_device_run(void *priv)
+{
+	struct aj_test_m2m_ctx *tctx = priv;
+
+	tctx->pending--;
+	tctx->run_count++;
+	v4l2_m2m_job_finish(tctx->m2m_dev, tctx->m2m_ctx);
+}
+
+static const struct v4l2_m2m_ops aj_test_m2m_ops = {
+	.device_run = aj_test_m2m_device_run,
+	.job_ready = aj_test_m2m_job_ready,
+};
+
+static int aj_test_queue_setup(struct vb2_queue *q, unsigned int *nbufs,
+			       unsigned int *nplanes, unsigned int sizes[],
+			       struct device *alloc_devs[])
+{
+	return 0;
+}
+
+static void aj_test_buf_queue(struct vb2_buffer *vb)
+{
+}
+
+static const struct vb2_ops aj_test_vb2_ops = {
+	.queue_setup = aj_test_queue_setup,
+	.buf_queue = aj_test_buf_queue,
+};
+
+static int aj_test_queue_init(void *priv, struct vb2_queue *src,
+			      struct vb2_queue *dst)
+{
+	struct aj_test_m2m_ctx *tctx = priv;
+	int ret;
+
+	src->type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	src->io_modes = VB2_MMAP;
+	src->drv_priv = tctx;
+	src->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
+	src->ops = &aj_test_vb2_ops;
+	src->mem_ops = &vb2_dma_contig_memops;
+	src->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
+	src->lock = &tctx->lock;
+	src->dev = tctx->dev;
+	ret = vb2_queue_init(src);
+	if (ret)
+		return ret;
+
+	dst->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	dst->io_modes = VB2_MMAP;
+	dst->drv_priv = tctx;
+	dst->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
+	dst->ops = &aj_test_vb2_ops;
+	dst->mem_ops = &vb2_dma_contig_memops;
+	dst->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
+	dst->lock = &tctx->lock;
+	dst->dev = tctx->dev;
+	return vb2_queue_init(dst);
+}
+
+static void aj_test_release_m2m_ctx_action(void *data)
+{
+	struct v4l2_m2m_ctx *m2m_ctx = data;
+
+	v4l2_m2m_get_src_vq(m2m_ctx)->streaming = 0;
+	v4l2_m2m_get_dst_vq(m2m_ctx)->streaming = 0;
+	v4l2_m2m_ctx_release(m2m_ctx);
+}
+
+static void apple_jpeg_watchdog_unpowered_no_mmio_test(struct kunit *test)
+{
+	struct apple_jpeg_ctx *dummy_ctx = (struct apple_jpeg_ctx *)(uintptr_t)0x1234;
+	struct apple_jpeg_ctx *active = dummy_ctx;
+	struct aj_test_wd_obs *obs;
+	struct device *dev;
+	struct apple_jpeg *jpeg;
+	int ret;
+
+	obs = kunit_kzalloc(test, sizeof(*obs), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, obs);
+
+	dev = kunit_device_register(test, "aj-watchdog-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	jpeg = aj_kunit_alloc_dev(dev, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, jpeg);
+	ret = kunit_add_action_or_reset(test, aj_test_free_dev_action, jpeg);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	pm_runtime_enable(dev);
+	ret = kunit_add_action_or_reset(test, aj_test_pm_disable_action, dev);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	test->priv = obs;
+	kunit_activate_static_stub(test, aj_write, aj_test_stub_write);
+	kunit_activate_static_stub(test, aj_finish, aj_test_stub_finish);
+
+	/*
+	 * Case 1: runtime PM is enabled and the device is RPM_SUSPENDED.
+	 * Watchdog must retire the active job without touching engine MMIO.
+	 */
+	aj_kunit_set_watchdog_state(jpeg, dummy_ctx, jiffies - 1, false);
+	aj_kunit_run_watchdog(jpeg);
+	aj_kunit_get_watchdog_state(jpeg, &active, NULL);
+
+	KUNIT_EXPECT_EQ(test, obs->writes, 0U);
+	KUNIT_EXPECT_EQ(test, obs->finishes, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, obs->finished_ctx, dummy_ctx);
+	KUNIT_EXPECT_EQ(test, obs->finish_err, -ETIMEDOUT);
+	KUNIT_EXPECT_NULL(test, active);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dev->power.usage_count), 0);
+
+	/*
+	 * Case 2: device is RPM_ACTIVE. Watchdog pins PM under hw_lock,
+	 * quiesces AJ_MAIN_RUN + AJ_IRQ_MASK, and releases its PM reference.
+	 */
+	*obs = (struct aj_test_wd_obs){};
+	pm_runtime_disable(dev);
+	KUNIT_ASSERT_EQ(test, pm_runtime_set_active(dev), 0);
+	pm_runtime_enable(dev);
+	aj_kunit_set_watchdog_state(jpeg, dummy_ctx, jiffies - 1, false);
+	aj_kunit_run_watchdog(jpeg);
+	aj_kunit_get_watchdog_state(jpeg, &active, NULL);
+
+	KUNIT_EXPECT_EQ(test, obs->writes, 2U);
+	KUNIT_EXPECT_EQ(test, obs->finishes, 1U);
+	KUNIT_EXPECT_EQ(test, obs->finish_err, -ETIMEDOUT);
+	KUNIT_EXPECT_NULL(test, active);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dev->power.usage_count), 0);
+
+	/*
+	 * Case 3: stale watchdog firing before current job's deadline must not
+	 * cancel the job or touch MMIO.
+	 */
+	*obs = (struct aj_test_wd_obs){};
+	aj_kunit_set_watchdog_state(jpeg, dummy_ctx,
+				    jiffies + msecs_to_jiffies(60000), false);
+	aj_kunit_run_watchdog(jpeg);
+	aj_kunit_get_watchdog_state(jpeg, &active, NULL);
+
+	KUNIT_EXPECT_EQ(test, obs->writes, 0U);
+	KUNIT_EXPECT_EQ(test, obs->finishes, 0U);
+	KUNIT_EXPECT_PTR_EQ(test, active, dummy_ctx);
+	aj_kunit_set_watchdog_state(jpeg, NULL, 0, false);
+}
+
+static void apple_jpeg_suspend_cancels_watchdog_test(struct kunit *test)
+{
+	struct v4l2_m2m_dev *m2m_dev;
+	struct device *dev;
+	struct apple_jpeg *jpeg;
+	bool pending = true;
+	int ret;
+
+	dev = kunit_device_register(test, "aj-suspend-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	m2m_dev = v4l2_m2m_init(&aj_test_m2m_ops);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(m2m_dev));
+	ret = kunit_add_action_or_reset(test, aj_test_release_m2m_action,
+					m2m_dev);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	jpeg = aj_kunit_alloc_dev(dev, m2m_dev);
+	KUNIT_ASSERT_NOT_NULL(test, jpeg);
+	ret = kunit_add_action_or_reset(test, aj_test_free_dev_action, jpeg);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	aj_kunit_set_watchdog_state(jpeg, NULL, 0, true);
+	aj_kunit_get_watchdog_state(jpeg, NULL, &pending);
+	KUNIT_ASSERT_TRUE(test, pending);
+
+	KUNIT_EXPECT_EQ(test, aj_suspend(dev), 0);
+	aj_kunit_get_watchdog_state(jpeg, NULL, &pending);
+	KUNIT_EXPECT_FALSE(test, pending);
+}
+
+static void apple_jpeg_suspend_error_resumes_m2m_test(struct kunit *test)
+{
+	struct aj_test_m2m_ctx *tctx;
+	struct v4l2_m2m_dev *m2m_dev;
+	struct v4l2_m2m_ctx *m2m_ctx;
+	struct device *dev;
+	struct apple_jpeg *jpeg;
+	bool pending = true;
+	int ret;
+
+	tctx = kunit_kzalloc(test, sizeof(*tctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tctx);
+
+	dev = kunit_device_register(test, "aj-suspend-err-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	m2m_dev = v4l2_m2m_init(&aj_test_m2m_ops);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(m2m_dev));
+	ret = kunit_add_action_or_reset(test, aj_test_release_m2m_action,
+					m2m_dev);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	tctx->dev = dev;
+	mutex_init(&tctx->lock);
+	tctx->m2m_dev = m2m_dev;
+	m2m_ctx = v4l2_m2m_ctx_init(m2m_dev, tctx, aj_test_queue_init);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(m2m_ctx));
+	tctx->m2m_ctx = m2m_ctx;
+	ret = kunit_add_action_or_reset(test, aj_test_release_m2m_ctx_action,
+					m2m_ctx);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	v4l2_m2m_set_src_buffered(m2m_ctx, true);
+	v4l2_m2m_set_dst_buffered(m2m_ctx, true);
+	v4l2_m2m_get_src_vq(m2m_ctx)->streaming = 1;
+	v4l2_m2m_get_dst_vq(m2m_ctx)->streaming = 1;
+
+	jpeg = aj_kunit_alloc_dev(dev, m2m_dev);
+	KUNIT_ASSERT_NOT_NULL(test, jpeg);
+	ret = kunit_add_action_or_reset(test, aj_test_free_dev_action, jpeg);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	aj_kunit_set_watchdog_state(jpeg, NULL, 0, true);
+	kunit_activate_static_stub(test, aj_force_suspend,
+				   aj_test_stub_force_suspend_fail);
+
+	KUNIT_EXPECT_EQ(test, aj_suspend(dev), -EBUSY);
+	aj_kunit_get_watchdog_state(jpeg, NULL, &pending);
+	KUNIT_EXPECT_FALSE(test, pending);
+
+	/*
+	 * After a failed suspend, m2m_dev must have been resumed so new jobs
+	 * are not permanently wedged behind QUEUE_PAUSED.
+	 */
+	tctx->pending = 1;
+	v4l2_m2m_try_schedule(m2m_ctx);
+	KUNIT_EXPECT_EQ(test, tctx->run_count, 1U);
+}
+
 static struct kunit_case apple_jpeg_cases[] = {
 	KUNIT_CASE(apple_jpeg_hwrev_test),
 	KUNIT_CASE(apple_jpeg_layout_test),
@@ -1033,6 +1517,10 @@ static struct kunit_case apple_jpeg_cases[] = {
 	KUNIT_CASE(apple_jpeg_decode_job_test),
 	KUNIT_CASE(apple_jpeg_legacy_decode_job_test),
 	KUNIT_CASE(apple_jpeg_decode_reject_test),
+	KUNIT_CASE(apple_jpeg_plane_bounds_and_layout_overflow_test),
+	KUNIT_CASE(apple_jpeg_watchdog_unpowered_no_mmio_test),
+	KUNIT_CASE(apple_jpeg_suspend_cancels_watchdog_test),
+	KUNIT_CASE(apple_jpeg_suspend_error_resumes_m2m_test),
 	{ }
 };
 

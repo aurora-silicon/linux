@@ -242,6 +242,13 @@ struct apple_soc_cpufreq_info {
 	u32 transition_timeout_us;
 	/* Highest P-state allowed without a thermal policy; 0 if not capped. */
 	u32 max_unmanaged_pstate;
+	/*
+	 * Optional inherited hardware P-state alias: when @pstate_alias_from is
+	 * absent from a cluster's OPP table, map readback of that state to
+	 * @pstate_alias_to (on T6031 Everest, PS1 = 1 is a dummy clone of 2).
+	 */
+	u32 pstate_alias_from;
+	u32 pstate_alias_to;
 	u64 min_pstate;
 	u64 max_pstate;
 	u64 cur_pstate_mask;
@@ -414,17 +421,71 @@ static const struct apple_soc_cpufreq_info soc_t8152_info = {
 };
 
 /*
- * T8132 uses 5-bit PS1 state IDs and no PS2. The command register reads back
- * the last request: the status register's current-state field is not
- * established on this SoC. States above 4 (P 1800 / E 1860 MHz) are held back
- * until the board thermal policy takes ownership, see
+ * T8132 uses 5-bit PS1 state IDs starting at 1 and no PS2, with lazy
+ * fast-switch verification (enabling cluster idle parking and immediate
+ * fast die-temperature capping). The command register reads back the last
+ * request: the status register's current-state field is not established on
+ * this SoC. States above 4 (P 1800 / E 1860 MHz) are held back until the
+ * board thermal policy takes ownership, see
  * apple_soc_cpufreq_set_thermal_owner(). This bootstrap ceiling is an existing
  * Linux restriction, not a qualified firmware thermal or safety limit.
  */
 static const struct apple_soc_cpufreq_info soc_t8132_info = {
+	.verify_transition = true,
 	.needs_thermal_owner = true,
+	.transition_timeout_us = 2000,
 	.max_unmanaged_pstate = 4,
+	.min_pstate = 1,
 	.max_pstate = 31,
+	.ps1_mask = APPLE_DVFS_CMD_PS1,
+	.ps1_shift = APPLE_DVFS_CMD_PS1_SHIFT,
+};
+
+/*
+ * T6030 and T8122 (M3 family) use 5-bit PS1 state IDs starting at 1 with lazy
+ * fast-switch verification and T8112-layout status readback. M3 uses CYC_OVRD
+ * CPU PD in cpuidle-apple, so cluster idle parking stays inert.
+ */
+static const struct apple_soc_cpufreq_info soc_t6030_info = {
+	.verify_transition = true,
+	.transition_timeout_us = 2000,
+	.min_pstate = 1,
+	.max_pstate = 31,
+	.cur_pstate_mask = APPLE_DVFS_STATUS_CUR_PS_T8112,
+	.cur_pstate_shift = APPLE_DVFS_STATUS_CUR_PS_SHIFT_T8112,
+	.ps1_mask = APPLE_DVFS_CMD_PS1,
+	.ps1_shift = APPLE_DVFS_CMD_PS1_SHIFT,
+};
+
+/*
+ * T6031 (M3 Max) shares the T6030 DVFS layout, except Everest's OPP table
+ * omits P-state 1 because hardware P-state 1 is a dummy clone of P-state 2.
+ */
+static const struct apple_soc_cpufreq_info soc_t6031_info = {
+	.verify_transition = true,
+	.transition_timeout_us = 2000,
+	.pstate_alias_from = 1,
+	.pstate_alias_to = 2,
+	.min_pstate = 1,
+	.max_pstate = 31,
+	.cur_pstate_mask = APPLE_DVFS_STATUS_CUR_PS_T8112,
+	.cur_pstate_shift = APPLE_DVFS_STATUS_CUR_PS_SHIFT_T8112,
+	.ps1_mask = APPLE_DVFS_CMD_PS1,
+	.ps1_shift = APPLE_DVFS_CMD_PS1_SHIFT,
+};
+
+/*
+ * T6041 uses 5-bit PS1 state IDs starting at 1 with command-state readback,
+ * lazy fast-switch verification (enabling cluster idle parking), and
+ * T8112-layout status readback when unparked.
+ */
+static const struct apple_soc_cpufreq_info soc_t6041_info = {
+	.verify_transition = true,
+	.transition_timeout_us = 2000,
+	.min_pstate = 1,
+	.max_pstate = 31,
+	.cur_pstate_mask = APPLE_DVFS_STATUS_CUR_PS_T8112,
+	.cur_pstate_shift = APPLE_DVFS_STATUS_CUR_PS_SHIFT_T8112,
 	.ps1_mask = APPLE_DVFS_CMD_PS1,
 	.ps1_shift = APPLE_DVFS_CMD_PS1_SHIFT,
 };
@@ -456,6 +517,22 @@ static const struct of_device_id apple_soc_cpufreq_of_match[] __maybe_unused = {
 	{
 		.compatible = "apple,t8103-cluster-cpufreq",
 		.data = &soc_t8103_info,
+	},
+	{
+		.compatible = "apple,t6030-cluster-cpufreq",
+		.data = &soc_t6030_info,
+	},
+	{
+		.compatible = "apple,t6031-cluster-cpufreq",
+		.data = &soc_t6031_info,
+	},
+	{
+		.compatible = "apple,t8122-cluster-cpufreq",
+		.data = &soc_t6030_info,
+	},
+	{
+		.compatible = "apple,t6041-cluster-cpufreq",
+		.data = &soc_t6041_info,
 	},
 	{
 		.compatible = "apple,t8112-cluster-cpufreq",
@@ -510,11 +587,35 @@ static unsigned int apple_soc_cpufreq_read_pstate(struct apple_cpu_priv *priv)
 			 readq_relaxed(priv->reg_base + APPLE_DVFS_CMD));
 }
 
+/*
+ * Looks up @pstate in @freq_table, falling back to @info->pstate_alias_to when
+ * @pstate matches @info->pstate_alias_from and has no direct OPP entry.
+ */
+static const struct cpufreq_frequency_table *
+apple_soc_cpufreq_find_opp(const struct apple_soc_cpufreq_info *info,
+			   const struct cpufreq_frequency_table *freq_table,
+			   unsigned int pstate)
+{
+	const struct cpufreq_frequency_table *pos;
+
+	cpufreq_for_each_valid_entry(pos, freq_table)
+		if (pos->driver_data == pstate)
+			return pos;
+
+	if (info && info->pstate_alias_from && pstate == info->pstate_alias_from) {
+		cpufreq_for_each_valid_entry(pos, freq_table)
+			if (pos->driver_data == info->pstate_alias_to)
+				return pos;
+	}
+
+	return NULL;
+}
+
 static unsigned int apple_soc_cpufreq_get_rate(unsigned int cpu)
 {
 	struct cpufreq_policy *policy;
 	struct apple_cpu_priv *priv;
-	struct cpufreq_frequency_table *p;
+	const struct cpufreq_frequency_table *p;
 	unsigned int pstate;
 
 	policy = cpufreq_cpu_get_raw(cpu);
@@ -545,9 +646,9 @@ static unsigned int apple_soc_cpufreq_get_rate(unsigned int cpu)
 		pstate = apple_soc_cpufreq_read_pstate(priv);
 	}
 
-	cpufreq_for_each_valid_entry(p, policy->freq_table)
-		if (p->driver_data == pstate)
-			return p->frequency;
+	p = apple_soc_cpufreq_find_opp(priv->info, policy->freq_table, pstate);
+	if (p)
+		return p->frequency;
 
 	dev_err(priv->cpu_dev, "could not find frequency for pstate %d\n",
 		pstate);
@@ -770,12 +871,12 @@ static void apple_soc_cpufreq_verify_later(struct apple_cpu_priv *priv)
 static unsigned int apple_soc_cpufreq_pstate_freq(struct cpufreq_policy *policy,
 						  unsigned int pstate)
 {
-	struct cpufreq_frequency_table *pos;
+	struct apple_cpu_priv *priv = policy->driver_data;
+	const struct cpufreq_frequency_table *pos;
 
-	cpufreq_for_each_valid_entry(pos, policy->freq_table)
-		if (pos->driver_data == pstate)
-			return pos->frequency;
-	return 0;
+	pos = apple_soc_cpufreq_find_opp(priv ? priv->info : NULL,
+					 policy->freq_table, pstate);
+	return pos ? pos->frequency : 0;
 }
 
 static void apple_soc_cpufreq_record_cur(struct cpufreq_policy *policy,
@@ -2312,6 +2413,37 @@ int apple_soc_cpufreq_set_thermal_owner(struct cpufreq_policy *policy, bool owne
 }
 EXPORT_SYMBOL_GPL(apple_soc_cpufreq_set_thermal_owner);
 
+static int apple_soc_cpufreq_init_state(const struct apple_soc_cpufreq_info *info,
+					const struct cpufreq_frequency_table *freq_table,
+					void __iomem *reg_base,
+					struct device *cpu_dev,
+					unsigned int *cur_freq,
+					unsigned int *expected_pstate)
+{
+	const struct cpufreq_frequency_table *pos;
+	unsigned int state;
+	u64 cmd;
+	int ret;
+
+	/* Registration must not silently reset an unknown inherited state. */
+	ret = readq_poll_timeout_atomic(reg_base + APPLE_DVFS_CMD, cmd,
+					!(cmd & APPLE_DVFS_CMD_BUSY), 2,
+					apple_soc_cpufreq_timeout(info));
+	if (ret) {
+		dev_err(cpu_dev, "DVFS busy at init, command=%#llx\n", cmd);
+		return ret;
+	}
+	state = FIELD_GET(APPLE_DVFS_CMD_PS1, cmd);
+	pos = apple_soc_cpufreq_find_opp(info, freq_table, state);
+	if (!pos) {
+		dev_err(cpu_dev, "current P-state %u has no OPP\n", state);
+		return -ERANGE;
+	}
+	*cur_freq = pos->frequency;
+	*expected_pstate = state;
+	return 0;
+}
+
 static int apple_soc_cpufreq_init(struct cpufreq_policy *policy)
 {
 	struct cpufreq_frequency_table *p;
@@ -2388,28 +2520,11 @@ static int apple_soc_cpufreq_init(struct cpufreq_policy *policy)
 	}
 
 	if (info->verify_transition) {
-		u64 cmd;
-		unsigned int state;
-
-		/* Registration must not silently reset an unknown inherited state. */
-		ret = readq_poll_timeout_atomic(reg_base + APPLE_DVFS_CMD, cmd,
-						!(cmd & APPLE_DVFS_CMD_BUSY), 2,
-						apple_soc_cpufreq_timeout(info));
-		if (ret) {
-			dev_err(cpu_dev, "DVFS busy at init, command=%#llx\n", cmd);
+		ret = apple_soc_cpufreq_init_state(info, freq_table, reg_base,
+						   cpu_dev, &policy->cur,
+						   &priv->expected_pstate);
+		if (ret)
 			goto out_free_cpufreq_table;
-		}
-		state = FIELD_GET(APPLE_DVFS_CMD_PS1, cmd);
-		for (i = 0; freq_table[i].frequency != CPUFREQ_TABLE_END; i++)
-			if (freq_table[i].driver_data == state)
-				break;
-		if (freq_table[i].frequency == CPUFREQ_TABLE_END) {
-			dev_err(cpu_dev, "current P-state %u has no OPP\n", state);
-			ret = -ERANGE;
-			goto out_free_cpufreq_table;
-		}
-		policy->cur = freq_table[i].frequency;
-		priv->expected_pstate = state;
 	}
 
 	/* SoCs without a qualified thermal policy keep their bootstrap ceiling. */
@@ -2575,13 +2690,16 @@ static int __init apple_soc_cpufreq_module_init(void)
 	 * Boost only means something with turbo-mode OPPs. Without any, no
 	 * policy supports it, and turning it on through the global "boost"
 	 * file fails with -EINVAL; power-profiles-daemon then cannot set its
-	 * profile. Offer no boost control on such SoCs.
+	 * profile. With turbo OPPs, enable boost by default so schedutil can
+	 * request them without userspace intervention.
 	 */
 	np = of_find_node_with_property(NULL, "turbo-mode");
-	if (np)
+	if (np) {
 		of_node_put(np);
-	else
+		apple_soc_cpufreq_driver.boost_enabled = true;
+	} else {
 		apple_soc_cpufreq_driver.set_boost = NULL;
+	}
 
 	if (of_machine_is_compatible("apple,t8132")) {
 		apple_soc_cpufreq_driver.online = apple_soc_cpufreq_online;
@@ -2608,18 +2726,6 @@ static int __init apple_soc_cpufreq_module_init(void)
 		else
 			apple_fast_die_hp_state = ret;
 	}
-
-	/*
-	 * Start with boost enabled, so that the turbo-mode states are usable
-	 * without userspace having to turn boost on first. It can still be
-	 * switched off globally or per policy through sysfs.
-	 *
-	 * Not on T8112: there the turbo-mode states do not raise the clock
-	 * the P-cores deliver, they only run them hotter. Boost stays off by
-	 * default and can still be switched on through sysfs.
-	 */
-	if (!of_machine_is_compatible("apple,t8112"))
-		apple_soc_cpufreq_driver.boost_enabled = true;
 
 	ret = cpufreq_register_driver(&apple_soc_cpufreq_driver);
 	if (ret) {

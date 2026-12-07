@@ -2745,6 +2745,9 @@ impl SepData {
         if !self.prepare_verify_sensor(token_bytes) {
             return;
         }
+        // From here the sensor captures: a press on it must not reach the
+        // power key. Not before, so a refusal opens no window.
+        let _reading = crate::sensor::Reading::begin();
 
         // Each verify matches under its own unlock evaluation: a context whose
         // preflight leaves a biometric match outstanding, carried in the image
@@ -2900,19 +2903,21 @@ impl SepData {
                     }
                 }
             }
-            let matched = matches!(outcome, bio::VerifyOutcome::Matched(_));
+            let mut matched = matches!(outcome, bio::VerifyOutcome::Matched(_));
             // The signature runs in the evaluation the match just satisfied,
             // before it is completed (as macOS signs after MATCH_CANCEL) and,
             // if the enclave wants the completed evaluation, once more after.
-            if key_mode && matched {
-                self.key_touch_sign(&evaluation, c"after the match");
-            }
-            if matched && !self.complete_unlock_evaluation(&evaluation, user) {
+            if matched
+                && !finish_matched_verify(
+                    key_mode,
+                    || self.key_touch_sign(&evaluation, c"after the match"),
+                    || self.complete_unlock_evaluation(&evaluation, user),
+                    || self.key_touch_sign(&evaluation, c"after the completed evaluation"),
+                )
+            {
                 dev_err_ratelimited!(self.dev, "verify: the enclave matched but the unlock policy was not satisfied\n");
                 outcome = bio::VerifyOutcome::Failed(ENROL_STATUS_ENCLAVE);
-            }
-            if key_mode && matched {
-                self.key_touch_sign(&evaluation, c"after the completed evaluation");
+                matched = false;
             }
             *self.match_context.lock() = None;
             self.match_scope_gen.store(0, Relaxed);
@@ -3316,6 +3321,8 @@ impl SepData {
         if !self.prepare_enrolment_sensor() {
             return;
         }
+        // As in run_verify(): only once the sensor captures.
+        let _reading = crate::sensor::Reading::begin();
 
         let Some(open) = self.begin_enrolment_on_enclave() else {
             dev_err_ratelimited!(self.dev, "enrol: the enclave would not start an enrolment; see the preceding step\n");
@@ -7562,6 +7569,141 @@ mod identity_scope_tests {
         let user = UserId::new(SBIO_PROBE_USER_ID).unwrap();
         assert!(result.matches(user));
         assert!(*result.identity_uuid() == [0xa5; IDENTITY_UUID_LEN]);
+    }
+}
+
+/// Runs the touch-gated key operation around unlock-evaluation completion:
+/// first after `MATCH_CANCEL` (`sign_before`), then `complete_evaluation`, and
+/// retries (`sign_after`) only when the unlock evaluation was satisfied.
+/// Returns whether the unlock evaluation completed.
+fn finish_matched_verify(
+    key_mode: bool,
+    sign_before: impl FnOnce(),
+    complete_evaluation: impl FnOnce() -> bool,
+    sign_after: impl FnOnce(),
+) -> bool {
+    if key_mode {
+        sign_before();
+    }
+    if !complete_evaluation() {
+        return false;
+    }
+    if key_mode {
+        sign_after();
+    }
+    true
+}
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+#[::kernel::macros::kunit_tests(apple_sep_verify_key_eval)]
+mod verify_key_eval_tests {
+    use super::*;
+    use crate::key::{KeyTouch, TouchOp, DIGEST_LEN};
+    use core::cell::{Cell, RefCell};
+
+    fn sign_step(job: &RefCell<KeyTouch>, calls: &Cell<u32>, answer: Result<()>) {
+        let mut job = job.borrow_mut();
+        let Some(grant) = job.take_grant() else {
+            return;
+        };
+        let end = grant.run(|_, _, _, _| {
+            calls.set(calls.get() + 1);
+            answer.map(|()| {
+                let mut v = KVec::new();
+                v.push(0x30, GFP_KERNEL).unwrap();
+                v
+            })
+        });
+        job.settle(end, 0);
+    }
+
+    fn key_job() -> RefCell<KeyTouch> {
+        RefCell::new(
+            KeyTouch::new(TouchOp::Sign, &[1, 2, 3], &[9; DIGEST_LEN], &[], KVec::new()).unwrap(),
+        )
+    }
+
+    #[test]
+    fn failed_evaluation_skips_second_sign() {
+        let calls = Cell::new(0);
+        let after_called = Cell::new(false);
+        let job = key_job();
+        let completed = finish_matched_verify(
+            true,
+            || sign_step(&job, &calls, Err(EKEYREJECTED)),
+            || false,
+            || {
+                after_called.set(true);
+                sign_step(&job, &calls, Ok(()));
+            },
+        );
+        assert!(!completed);
+        assert!(!after_called.get());
+        assert_eq!(calls.get(), 1);
+        assert!(matches!(job.into_inner().into_result(), Err(e) if e == EKEYREJECTED));
+    }
+
+    #[test]
+    fn satisfied_evaluation_allows_retry_after_refusal() {
+        let calls = Cell::new(0);
+        let after_called = Cell::new(false);
+        let job = key_job();
+        let completed = finish_matched_verify(
+            true,
+            || sign_step(&job, &calls, Err(EKEYREJECTED)),
+            || true,
+            || {
+                after_called.set(true);
+                sign_step(&job, &calls, Ok(()));
+            },
+        );
+        assert!(completed);
+        assert!(after_called.get());
+        assert_eq!(calls.get(), 2);
+        assert!(matches!(job.into_inner().into_result(), Ok(ref s) if s[..] == [0x30]));
+    }
+
+    #[test]
+    fn satisfied_evaluation_does_not_rerun_after_first_success() {
+        let calls = Cell::new(0);
+        let after_called = Cell::new(false);
+        let job = key_job();
+        let completed = finish_matched_verify(
+            true,
+            || sign_step(&job, &calls, Ok(())),
+            || true,
+            || {
+                after_called.set(true);
+                sign_step(&job, &calls, Ok(()));
+            },
+        );
+        assert!(completed);
+        assert!(after_called.get());
+        assert_eq!(calls.get(), 1);
+        assert!(matches!(job.into_inner().into_result(), Ok(ref s) if s[..] == [0x30]));
+    }
+
+    #[test]
+    fn non_key_verify_never_signs() {
+        let before_called = Cell::new(false);
+        let after_called = Cell::new(false);
+        assert!(finish_matched_verify(
+            false,
+            || before_called.set(true),
+            || true,
+            || after_called.set(true),
+        ));
+        assert!(!before_called.get());
+        assert!(!after_called.get());
+
+        assert!(!finish_matched_verify(
+            false,
+            || before_called.set(true),
+            || false,
+            || after_called.set(true),
+        ));
+        assert!(!before_called.get());
+        assert!(!after_called.get());
     }
 }
 

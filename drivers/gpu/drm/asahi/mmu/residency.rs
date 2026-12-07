@@ -204,10 +204,10 @@ impl Gate {
             pin_init!(Self {
                 state <- new_mutex!(
                     State { last_active: now_ns(), ..State::default() },
-                    "Asahi residency"
+                    "Aurora residency"
                 ),
                 slow_enter: AtomicBool::new(false),
-                ready <- new_condvar!("Asahi residency ready"),
+                ready <- new_condvar!("Aurora residency ready"),
             }),
             GFP_KERNEL,
         )

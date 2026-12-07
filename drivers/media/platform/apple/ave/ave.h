@@ -27,6 +27,7 @@
 
 #include "ave-sizes.h"
 #include "ave-recovery.h"
+#include "ave-dma.h"
 
 struct debugfs_blob_wrapper;
 struct dentry;
@@ -188,6 +189,12 @@ enum ave_opcode {
  * TEXT 0x4224 zero.
  */
 #define AVE_FW_TEXT_CRC_T6041_26B123 0x05baded1
+/*
+ * The M4 Pro build preloaded by the macOS 27.2 (26B123) stub: TEXT 0x154000,
+ * DATA 0x12c000. The J616s's loader records this CRC, with the word at
+ * TEXT 0x4224 zero.
+ */
+#define AVE_FW_TEXT_CRC_T6040_26B123 0x416564e5
 #define AVE_FW_TEXT_CRC_T6050_26A428 0x87279429
 /* Firmware 27.2 (26B123) / T6050: TEXT 0x158000, DATA 0x134000. */
 #define AVE_FW_TEXT_CRC_T6050_26B123 0xd33ed3b4
@@ -338,6 +345,7 @@ struct ave_dev {
 	void __iomem *coproc;
 	struct dev_pm_domain_list *pd_list;
 	struct iommu_domain *domain;
+	struct apple_ave_dma_faults *dma_faults;
 
 	struct ave_fw_segment text;
 	struct ave_fw_segment data;
@@ -492,6 +500,11 @@ struct ave_params {
 	u32 bit_depth; /* zero also means the existing 8-bit API */
 	u32 initial_qp; /* CQ only; bit-rate modes use 26 */
 	bool speed; /* prioritize encoding speed over quality */
+	bool vui_color; /* emit HEVC SPS VUI signal-type and colour description */
+	u8 vui_primaries; /* ITU-T H.273 colour_primaries */
+	u8 vui_transfer; /* ITU-T H.273 transfer_characteristics */
+	u8 vui_matrix; /* ITU-T H.273 matrix_coeffs */
+	u8 vui_full_range; /* video_full_range_flag (0 limited, 1 full) */
 };
 
 struct ave_slot {
@@ -507,9 +520,11 @@ struct ave_slot {
 	u8 mctf_input; /* MCTF: the input surface this frame used */
 	bool mctf_direct; /* MCTF: the engine wrote the CAPTURE buffer itself */
 	u32 status;
+	u64 dma_faults; /* auxiliary DMA fault count before submit */
 	u32 bitrate; /* bit rate requested for this picture */
 	bool busy; /* Process sent, reply pending */
 	bool done; /* reply in, output not delivered yet */
+	bool dma_faulted; /* auxiliary DMA fault fired while frame ran */
 	bool bframe; /* the delivered picture is a B picture (its slice type) */
 };
 
@@ -538,6 +553,7 @@ struct ave_frame_result {
 struct ave_session {
 	struct ave_session *failed_next;
 	struct ave_params p;
+	bool mctf_companion_faulted; /* MCTF: companion slot 0 hit a DMA fault */
 	u8 hevc_extra_bits; /* PPS num_extra_slice_header_bits, for the B flag */
 	struct ave_buf hdr;
 	struct ave_buf client_mem;
@@ -603,6 +619,7 @@ struct ave_ctx {
 	struct v4l2_ctrl_handler hdl;
 	struct v4l2_ctrl *hevc_profile_ctrl;
 	bool hevc_profile_auto; /* Main 10 was set by S_FMT, not the client */
+	bool colorimetry_set; /* OUTPUT colorspace was set explicitly by client */
 	struct v4l2_pix_format_mplane src_fmt;
 	struct v4l2_pix_format_mplane dst_fmt;
 	struct v4l2_fract timeperframe;
@@ -768,6 +785,7 @@ void ave_vb2_put(void *buf_priv);
 
 /* ave-sess.c */
 u32 ave_cq_initial_qp(u32 quality);
+void ave_sess_fill_vui(const struct ave_ctx *ctx, struct ave_params *p);
 int ave_sess_decode_result(const struct ave_fw_layout *fw, enum ave_codec codec,
 			   const u8 *meta, size_t meta_bytes,
 			   struct ave_frame_result *result);

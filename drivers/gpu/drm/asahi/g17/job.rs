@@ -415,6 +415,9 @@ pub(crate) trait Backend: Send + Sync {
     /// Device detector retained by render completions after queue teardown.
     fn input_sources(&self, _inputs: &[crate::file::SyncItem])
         -> Option<Arc<super::sync_input::Sources>> { None }
+    /// Firmware input sources for a render consumer (same-execution M5 queues only).
+    fn render_input_sources(&self, _inputs: &[crate::file::SyncItem])
+        -> Option<Arc<super::sync_input::Sources>> { None }
 
     fn feed(&self) -> Option<Arc<super::feed::Feed>> {
         None
@@ -432,6 +435,12 @@ pub(crate) trait Backend: Send + Sync {
     /// Whether a compute command may be waited for in firmware only when it declares that its
     /// writes are visible at completion (DRM_ASAHI_COMPUTE_VISIBLE_COMPLETION).
     fn firmware_sources_need_visible_completion(&self) -> bool { false }
+    /// Whether a render-bearing ioctl's output fence may be waited for in firmware by a compute
+    /// command of another queue of its VM: each render's fragment kick names the end of its pass.
+    fn firmware_render_sources(&self) -> bool { false }
+    /// Whether a render command of this queue may wait for other same-execution queues' kicks in
+    /// firmware on its tiling kick (M5 Hop B).
+    fn firmware_render_consumers(&self) -> bool { false }
     /// The reclaim-safe queue for the scheduler's timeout work, whose handler signals the
     /// fences of timed-out jobs.
     fn fence_queue(&self) -> Arc<workqueue::OwnedQueue>;
@@ -707,21 +716,13 @@ impl Fences {
 impl<B: Backend> Scheduler<B> {
     /// `allowance_ms`: the watchdog allowance of each job ([`super::timeout::allowance_ms`]);
     /// the watchdog still polls every [`TIMEOUT_MS`].
-    pub(crate) fn new(dev: &AsahiDrmDevice, backend: Arc<B>, engine: Engine, allowance_ms: u32)
-        -> Result<Self>
-    {
-        let (credits, name) = match engine {
-            Engine::Render => (
-                backend.render_depth().checked_mul(backend.render_pairs()).ok_or(EOVERFLOW)?,
-                c_str!("aurora_g17_render"),
-            ),
-            Engine::Compute => (COMPUTE_CREDITS, c_str!("aurora_g17_compute")),
-        };
-        let device = dev.as_ref().as_ref();
-        // Run drm_sched's submit worker at WQ_HIGHPRI so host-waited jobs (such as
-        // query-access computes unblocked by completion events) are not delayed in
-        // CFS behind busy game/render threads.
-        let queue = workqueue::OwnedQueue::new_ordered_highpri_reclaim(name)?;
+    /// Allocates one shared high-priority unbound submission workqueue for a logical queue's
+    /// render and compute schedulers. Each scheduler has a single `work_run_job` and
+    /// `work_free_job` work item, so leaving the queue non-ordered keeps per-engine run order
+    /// intact while preventing `work_free_job` or the other engine from head-of-line blocking
+    /// a newly ready `work_run_job` wakeup.
+    pub(crate) fn new_submit_queue(backend: &B) -> Result<Arc<workqueue::OwnedQueue>> {
+        let queue = workqueue::OwnedQueue::new_unbound_reclaim(c_str!("aurora_g17_submit"), true)?;
         if backend.creator_cluster_scheduling() {
             // The run and free work stays in the creating CPU's cluster, as the event work
             // follows the submitter, instead of wherever an unbound worker last ran.
@@ -732,9 +733,27 @@ impl<B: Backend> Scheduler<B> {
                 queue.restrict(cluster)?;
             }
         }
-        let submit = Some(queue);
+        Ok(Arc::new(queue, GFP_KERNEL)?)
+    }
+
+    pub(crate) fn new(
+        dev: &AsahiDrmDevice,
+        backend: Arc<B>,
+        engine: Engine,
+        allowance_ms: u32,
+        submit_wq: Arc<workqueue::OwnedQueue>,
+    ) -> Result<Self>
+    {
+        let (credits, name) = match engine {
+            Engine::Render => (
+                backend.render_depth().checked_mul(backend.render_pairs()).ok_or(EOVERFLOW)?,
+                c_str!("aurora_g17_render"),
+            ),
+            Engine::Compute => (COMPUTE_CREDITS, c_str!("aurora_g17_compute")),
+        };
+        let device = dev.as_ref().as_ref();
         let scheduler = sched::Scheduler::new_with_queues(
-            device, 1, credits, 0, TIMEOUT_MS, name, submit, Some(backend.fence_queue()),
+            device, 1, credits, 0, TIMEOUT_MS, name, Some(submit_wq), Some(backend.fence_queue()),
         )?;
         let entity = sched::Entity::new(&scheduler, sched::Priority::Kernel)?;
         Ok(Self {
@@ -802,7 +821,9 @@ impl<B: Backend> Scheduler<B> {
         super::trace::schedule(&packet, if inline { 1 } else { 2 }, queued_reason);
         if !inline {
             if packet.completion.needs_source_ready() {
-                packet.completion.set_source_ready(ready.clone());
+                packet
+                    .completion
+                    .set_source_ready(packet.engine() == Engine::Compute, ready.clone());
             }
             self.backend.count_backlog(&packet);
         }

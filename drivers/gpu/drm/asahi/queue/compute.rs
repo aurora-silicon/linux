@@ -85,19 +85,20 @@ impl PreemptPool {
         )
     }
 
-    /// Returns an all-zero preemption buffer of `size` bytes from `ualloc`, reusing a retired one
-    /// when possible, and the handle the command's completion callback reports success through.
-    fn get(
+    /// Returns an all-zero buffer of `size` bytes from `ualloc`, reusing a retired one when
+    /// possible, and the handle the command's completion callback reports success through.
+    pub(crate) fn get(
         self: &Arc<Self>,
         ualloc: &Mutex<gpu_alloc::DefaultAllocator>,
         size: usize,
+        tag: &[u8; 4],
     ) -> Result<(PreemptBuf, PreemptDone)> {
         let reused = self.free.lock().take();
         let shared: Arc<PreemptShared> = match reused.filter(|b| b.buf.len() == size) {
             Some(buf) => buf.into(),
             None => Arc::new(
                 PreemptShared {
-                    buf: ualloc.lock().array_empty_tagged(size, b"CPMT")?,
+                    buf: ualloc.lock().array_empty_tagged(size, tag)?,
                     completed: AtomicBool::new(false),
                 },
                 GFP_KERNEL,
@@ -170,10 +171,10 @@ impl Drop for PreemptBuf {
 }
 
 /// Reports to a [`PreemptBuf`] that its command completed without error.
-struct PreemptDone(Arc<PreemptShared>);
+pub(crate) struct PreemptDone(Arc<PreemptShared>);
 
 impl PreemptDone {
-    fn completed(self) {
+    pub(crate) fn completed(self) {
         self.0.completed.store(true, Ordering::Release);
     }
 }
@@ -204,10 +205,7 @@ impl super::QueueInner::ver {
             return Err(EINVAL);
         }
 
-        let user_timestamps = fw::job::UserTimestamps {
-            start: common::get_timestamp_object(objects, cmdbuf.ts.start)?,
-            end: common::get_timestamp_object(objects, cmdbuf.ts.end)?,
-        };
+        let user_timestamps = common::get_timestamp_pair(objects, cmdbuf.ts.start, cmdbuf.ts.end)?;
 
         // This sequence number increases per new client/VM? assigned to some slot,
         // but it's unclear *which* slot...
@@ -234,7 +232,9 @@ impl super::QueueInner::ver {
         let preempt5_off = preempt4_off + 8;
         let preempt_size = preempt5_off + 8;
 
-        let (preempt_buf, preempt_done) = self.preempt_pool.get(&self.ualloc, preempt_size)?;
+        let (preempt_buf, preempt_done) =
+            self.preempt_pool
+                .get(&self.ualloc, preempt_size, b"CPMT")?;
 
         mod_dev_dbg!(
             self.dev,
@@ -269,7 +269,7 @@ impl super::QueueInner::ver {
                 try_init!(fw::compute::RunCompute::ver {
                     preempt_buf: preempt_buf,
                     micro_seq: {
-                        let mut builder = microseq::Builder::new();
+                        let mut builder = microseq::Builder::with_capacity(512)?;
 
                         let stats = gpu.initdata.runtime_pointers.stats.comp.weak_pointer();
 

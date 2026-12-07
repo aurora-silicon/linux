@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
- * Behaviour of the software camera indicator state. The same file builds as
- * a KUnit suite in the kernel and as a plain program (-DDCP_IND_USERSPACE):
+ * Behaviour of the software camera indicator state, and the dot it draws. The
+ * same file builds as a KUnit suite in the kernel and as a plain program
+ * (-DDCP_IND_USERSPACE):
  *   gcc -DDCP_IND_USERSPACE -I. -o ind-test dcp-indicator-test.c && ./ind-test
  */
 #ifdef DCP_IND_USERSPACE
@@ -20,14 +21,14 @@ static void indicator_starts_off(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_OFF);
 }
 
-/* Confirmed only after a present that carried the square, never before. */
+/* Confirmed only after a present that carried the dot, never before. */
 static void indicator_confirmed_only_after_present(struct kunit *test)
 {
 	struct dcp_indicator ind = {};
 
 	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind), 0);
 	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_PENDING);
-	/* A present without the square decides nothing. */
+	/* A present without the dot decides nothing. */
 	dcp_ind_present_done(&ind, false);
 	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_PENDING);
 	dcp_ind_present_done(&ind, true);
@@ -116,7 +117,7 @@ static void indicator_refused_commit_is_retried(struct kunit *test)
 	struct dcp_indicator ind = {};
 	struct fake_drm d = { .results = { -EBUSY, -EBUSY, 0 } };
 
-	/* Off: the square must still come off. */
+	/* Off: the dot must still come off. */
 	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind), 0);
 	dcp_ind_end(&ind);
 	KUNIT_EXPECT_EQ(test, dcp_ind_apply(&ind, false, &fake_ops, &d), 0);
@@ -131,7 +132,7 @@ static void indicator_refused_commit_is_retried(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, d.commits, 2);
 	KUNIT_EXPECT_EQ(test, d.queued, 1);
 
-	/* On: the request stands, so the square is asked for again. */
+	/* On: the request stands, so the dot is asked for again. */
 	d = (struct fake_drm){ .results = { -EBUSY, 0 } };
 	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind), 0);
 	KUNIT_EXPECT_EQ(test, dcp_ind_apply(&ind, true, &fake_ops, &d), 0);
@@ -239,7 +240,7 @@ static void indicator_survives_a_display_that_is_not_ready(struct kunit *test)
 
 /*
  * Lit when the system suspends: resume puts the plane back disabled, so the
- * display resuming makes the square OFF again and the kept request asks anew.
+ * display resuming makes the dot OFF again and the kept request asks anew.
  */
 static void indicator_lit_across_suspend_asks_again(struct kunit *test)
 {
@@ -249,7 +250,7 @@ static void indicator_lit_across_suspend_asks_again(struct kunit *test)
 	dcp_ind_present_done(&ind, true);
 	KUNIT_ASSERT_EQ(test, ind.state, DCP_IND_LIT);
 	KUNIT_EXPECT_FALSE(test, dcp_ind_wants_resume(&ind));
-	/* A request that got its square on the plane after the resume commit keeps it. */
+	/* A request that got its dot on the plane after the resume commit keeps it. */
 	dcp_ind_display_resumed(&ind, false);
 	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_LIT);
 	KUNIT_EXPECT_FALSE(test, dcp_ind_wants_resume(&ind));
@@ -424,6 +425,116 @@ static void indicator_non_h17_slot_lifecycle(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, slot.pending, NULL);
 }
 
+/*
+ * The dot is 2 mm across and 1 mm in from the top-right corner on any panel:
+ * the J700 panel (2408 pixels over 279 mm), and the same panel driven at twice
+ * the pixels, which doubles the dot and the inset.
+ */
+static void indicator_geometry_scales_with_density(struct kunit *test)
+{
+	struct dcp_ind_geometry g;
+
+	KUNIT_ASSERT_EQ(test, dcp_ind_geometry(2408, 1506, 279, &g), 0);
+	KUNIT_EXPECT_EQ(test, g.dot, 17);
+	/* The surface is the whole buffer; the dot sits in its top-right corner. */
+	KUNIT_EXPECT_EQ(test, g.side, DCP_IND_SURF);
+	KUNIT_EXPECT_EQ(test, g.x + g.side, 2408 - 9);
+	KUNIT_EXPECT_EQ(test, g.y, 9);
+
+	KUNIT_ASSERT_EQ(test, dcp_ind_geometry(4816, 3012, 279, &g), 0);
+	KUNIT_EXPECT_EQ(test, g.dot, 35);
+	KUNIT_EXPECT_EQ(test, g.side, DCP_IND_SURF);
+	KUNIT_EXPECT_EQ(test, g.x + g.side, 4816 - 17);
+	KUNIT_EXPECT_EQ(test, g.y, 17);
+
+	/* A panel of unknown width gets the size it would have at 9 pixels per mm. */
+	KUNIT_ASSERT_EQ(test, dcp_ind_geometry(2408, 1506, 0, &g), 0);
+	KUNIT_EXPECT_EQ(test, g.dot, DCP_IND_FALLBACK_DOT);
+	KUNIT_EXPECT_EQ(test, g.y, DCP_IND_FALLBACK_INSET);
+	KUNIT_EXPECT_EQ(test, g.x + g.side, 2408 - DCP_IND_FALLBACK_INSET);
+}
+
+/* DCP needs the whole surface on the screen; the dot stays readable and in the buffer. */
+static void indicator_geometry_clamps(struct kunit *test)
+{
+	struct dcp_ind_geometry g;
+
+	/* DCP rejects blended surfaces smaller than 32x32. */
+	KUNIT_EXPECT_TRUE(test, DCP_IND_SURF >= 32);
+	/* Coarse: a 2 mm dot would be 2 pixels. */
+	KUNIT_ASSERT_EQ(test, dcp_ind_geometry(640, 480, 600, &g), 0);
+	KUNIT_EXPECT_EQ(test, g.dot, DCP_IND_DOT_MIN);
+	/* Fine: the dot is capped at the surface. */
+	KUNIT_ASSERT_EQ(test, dcp_ind_geometry(16384, 8192, 100, &g), 0);
+	KUNIT_EXPECT_EQ(test, g.dot, DCP_IND_SURF);
+	/* A mode barely larger than the surface: the inset shrinks to keep it on screen. */
+	KUNIT_ASSERT_EQ(test, dcp_ind_geometry(70, 66, 0, &g), 0);
+	KUNIT_EXPECT_EQ(test, g.x, 4);
+	KUNIT_EXPECT_EQ(test, g.y, 2);
+	KUNIT_EXPECT_EQ(test, g.x + g.side, 68);
+	KUNIT_EXPECT_EQ(test, dcp_ind_geometry(DCP_IND_SURF - 1, 480, 0, &g), -ERANGE);
+	KUNIT_EXPECT_EQ(test, dcp_ind_geometry(640, DCP_IND_SURF - 1, 0, &g), -ERANGE);
+}
+
+static unsigned int ind_alpha(uint32_t px)
+{
+	return px >> 24;
+}
+
+/*
+ * A round dot in the top-right corner of the surface: opaque green inside,
+ * an antialiased edge, and transparent (all zero) around it, so it is
+ * transparent under either blend mode.
+ */
+static void indicator_paint_is_a_round_dot(struct kunit *test)
+{
+	static uint32_t px[DCP_IND_SURF * DCP_IND_SURF];
+	const unsigned int side = DCP_IND_SURF, dot = 17;
+	unsigned int x, y, partial = 0;
+
+	for (int premul = 0; premul < 2; premul++) {
+		dcp_ind_paint(px, side, dot, premul);
+		/* The centre is opaque Apple green. */
+		KUNIT_EXPECT_EQ(test, px[8 * side + side - 9], 0xff000000 | DCP_IND_RGB);
+		/* The corners of the dot's box are outside the circle. */
+		KUNIT_EXPECT_EQ(test, px[side - dot], 0);
+		KUNIT_EXPECT_EQ(test, px[side - 1], 0);
+		KUNIT_EXPECT_EQ(test, px[(dot - 1) * side + side - 1], 0);
+		/* The rest of the surface. */
+		KUNIT_EXPECT_EQ(test, px[0], 0);
+		KUNIT_EXPECT_EQ(test, px[(side - 1) * side + side - 1], 0);
+		KUNIT_EXPECT_EQ(test, px[(side - 1) * side], 0);
+		for (y = 0; y < side; y++) {
+			for (x = 0; x < side; x++) {
+				uint32_t p = px[y * side + x];
+				unsigned int a = ind_alpha(p);
+
+				/* Nothing outside the dot's box. */
+				if (x < side - dot || y >= dot) {
+					KUNIT_EXPECT_EQ(test, p, 0);
+					continue;
+				}
+				/* Round: mirror images across both axes of the dot. */
+				KUNIT_EXPECT_EQ(test, p, px[y * side + (2 * side - dot - 1 - x)]);
+				KUNIT_EXPECT_EQ(test, p, px[(dot - 1 - y) * side + x]);
+				if (!a || a == 0xff)
+					continue;
+				partial++;
+				if (premul) {
+					/* Pre-multiplied: no channel above alpha. */
+					KUNIT_EXPECT_TRUE(test, (p >> 16 & 0xff) <= a);
+					KUNIT_EXPECT_TRUE(test, (p >> 8 & 0xff) <= a);
+					KUNIT_EXPECT_TRUE(test, (p & 0xff) <= a);
+				} else {
+					KUNIT_EXPECT_EQ(test, p & 0xffffff, DCP_IND_RGB);
+				}
+			}
+		}
+	}
+	/* The edge is antialiased. */
+	KUNIT_EXPECT_TRUE(test, partial > 0);
+}
+
 static struct kunit_case indicator_cases[] = {
 	KUNIT_CASE(indicator_starts_off),
 	KUNIT_CASE(indicator_confirmed_only_after_present),
@@ -437,6 +548,9 @@ static struct kunit_case indicator_cases[] = {
 	KUNIT_CASE(indicator_plane_reservation),
 	KUNIT_CASE(indicator_plane_check_reads_the_plane_state),
 	KUNIT_CASE(indicator_non_h17_slot_lifecycle),
+	KUNIT_CASE(indicator_geometry_scales_with_density),
+	KUNIT_CASE(indicator_geometry_clamps),
+	KUNIT_CASE(indicator_paint_is_a_round_dot),
 	{}
 };
 

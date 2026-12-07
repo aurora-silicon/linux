@@ -116,7 +116,7 @@ typedef uint64_t u64;
 struct drm_crtc { unsigned int index; };
 struct drm_encoder { int unused; };
 struct drm_connector { int unused; };
-struct drm_connector_state { struct drm_crtc *crtc; };
+struct drm_connector_state { struct drm_crtc *crtc; struct drm_encoder *best_encoder; };
 struct drm_atomic_commit { struct drm_connector_state *conn_state; };
 struct platform_device { int unused; };
 struct apple_dcp { int unused; };
@@ -133,6 +133,13 @@ drm_atomic_get_new_connector_state(struct drm_atomic_commit *state, struct drm_c
 {
 	(void)c;
 	return state->conn_state;
+}
+static struct drm_connector_state *
+drm_atomic_get_old_connector_state(struct drm_atomic_commit *state, struct drm_connector *c)
+{
+	(void)state;
+	(void)c;
+	return NULL;
 }
 static struct apple_dcp a_dcp;
 static void *platform_get_drvdata(struct platform_device *p) { (void)p; return &a_dcp; }

@@ -24,6 +24,7 @@
 #include <kunit/visibility.h>
 
 #include "afk.h"
+#include "dcp-hdcp-drv.h"
 #include "afkv2-codec.h"
 #include "afk_reply.h"
 #include "trace.h"
@@ -543,7 +544,7 @@ afk_match_service(struct apple_dcp_afkep *ep, const char *name)
 		return ops;
 	}
 
-	return NULL;
+	return dcp_hdcp_match_service(ep, name, false);
 }
 
 static struct apple_epic_service *afk_epic_find_service(struct apple_dcp_afkep *ep,
@@ -773,7 +774,8 @@ static void afk_compact_tx_desync(struct apple_dcp_afkep *ep, int error)
 }
 
 static int afk_send_compact_fragment(struct apple_dcp_afkep *ep, u16 intf_id,
-				     const void *body, size_t size, u32 total)
+				     const void *body, size_t size, u32 total,
+				     bool allow_closed)
 {
 	struct epic_compact_hdr *chdr;
 	struct afk_qe *qhdr;
@@ -801,7 +803,9 @@ static int afk_send_compact_fragment(struct apple_dcp_afkep *ep, u16 intf_id,
 	memcpy(message + offsetof(struct epic_compact_hdr, timestamp), body, size);
 
 	spin_lock_irqsave(&ep->lock, flags);
-	if (ep->compact_shutting_down || ep->stopping) {
+	if (ep->compact_shutting_down || ep->stopping ||
+	    (!allow_closed &&
+	     READ_ONCE(ep->dcp->sleep_v27_closed) != DCP_V27_TX_LIVE)) {
 		ret = -ESHUTDOWN;
 		goto out_unlock;
 	}
@@ -918,13 +922,15 @@ struct afk_compact_fragment {
 	const void *body;
 	size_t size;
 	u32 total;
+	bool allow_closed;
 };
 
 static int afk_compact_fragment_enqueue(void *data)
 {
 	struct afk_compact_fragment *f = data;
 
-	return afk_send_compact_fragment(f->ep, f->intf_id, f->body, f->size, f->total);
+	return afk_send_compact_fragment(f->ep, f->intf_id, f->body, f->size,
+					 f->total, f->allow_closed);
 }
 
 /*
@@ -971,12 +977,14 @@ static int afk_send_compact(struct apple_dcp_afkep *ep, u16 intf_id, u8 type,
 			struct afk_compact_fragment first = {
 				.ep = ep, .intf_id = intf_id, .body = body,
 				.size = chunk, .total = total,
+				.allow_closed = category == 2,
 			};
 
 			ret = dcp_dptx_send_gated(ep, afk_compact_fragment_enqueue, &first);
 		} else {
 			ret = afk_send_compact_fragment(ep, intf_id, body + offset,
-							chunk, total);
+							chunk, total,
+							category == 2 || offset > 0);
 		}
 		if (ret == -EAGAIN) {
 			if (!waiting_for_space) {
@@ -1058,6 +1066,7 @@ afk_compact_match_service(struct apple_dcp_afkep *ep, const char *name)
 	const struct apple_epic_service_ops *ops, *any = NULL;
 	const char *service_name;
 	size_t len;
+	bool cut;
 
 	if (!name[0] || !ep->ops)
 		return NULL;
@@ -1084,13 +1093,14 @@ afk_compact_match_service(struct apple_dcp_afkep *ep, const char *name)
 	}
 
 	/* An announcement that filled its field may have lost its end. */
-	if (strlen(name) < AFK_COMPACT_NAME_LEN - 1)
-		return any;
-	for (ops = ep->ops; ops->name[0]; ops++)
-		if (afk_compact_cut_of(ops, service_name))
-			return ops;
+	cut = strlen(name) >= AFK_COMPACT_NAME_LEN - 1;
+	if (cut)
+		for (ops = ep->ops; ops->name[0]; ops++)
+			if (afk_compact_cut_of(ops, service_name))
+				return ops;
 
-	return any;
+	/* The HDCP services, by name, wherever they are announced. */
+	return dcp_hdcp_match_service(ep, service_name, cut) ?: any;
 }
 
 /*
@@ -1753,9 +1763,14 @@ static int afk_send_compact_command(struct apple_epic_service *service, u8 type,
 	}
 
 	spin_lock_irqsave(&ep->lock, flags);
-	if (ep->compact_shutting_down || ep->stopping || ep->tx_paused || ep->rx_paused) {
+	ret = 0;
+	if (ep->compact_shutting_down || ep->stopping ||
+	    READ_ONCE(ep->dcp->sleep_v27_closed) != DCP_V27_TX_LIVE)
+		ret = -ESHUTDOWN;
+	else if (ep->tx_paused || ep->rx_paused)
+		ret = -EBUSY;
+	if (ret) {
 		spin_unlock_irqrestore(&ep->lock, flags);
-		ret = (ep->compact_shutting_down || ep->stopping) ? -ESHUTDOWN : -EBUSY;
 		goto out;
 	}
 	list_add_tail(&pending.node, &ep->compact_cmds);
@@ -2138,7 +2153,7 @@ static void afk_recv_handle_init(struct apple_dcp_afkep *ep, u32 channel,
 			 * for powerlog-service. J716c's sleep transport
 			 * admits only md-manager by name here.
 			 * hw.afk_name_fallback covers firmware-27 internal DCPs
-			 * (T6030, T6031, T8122, T6041).
+			 * (T6030, T6031, T8122, T8132, T6041).
 			 */
 			epic_name = NULL;
 			epic_class = NULL;
@@ -2163,9 +2178,15 @@ static void afk_recv_handle_init(struct apple_dcp_afkep *ep, u32 channel,
 		}
 	}
 
-	if (ep->match_epic_name)
+	/*
+	 * The HDCP services go by their EPIC name: their provider classes are
+	 * shared with other services (the DP device class also names the AV
+	 * device, the interface class names the port controllers).
+	 */
+	ops = dcp_hdcp_match_service(ep, epic_name, false);
+	if (!ops && ep->match_epic_name)
 		ops = afk_match_service(ep, epic_name);
-	else
+	else if (!ops)
 		ops = afk_match_service(ep, service_name);
 	if (dcp_is_ext26(ep->dcp))
 		dev_dbg(ep->dcp->dev,
@@ -2265,7 +2286,27 @@ static void afk_recv_handle_init(struct apple_dcp_afkep *ep, u32 channel,
 	for (ch_idx = 0; ch_idx < ep->num_channels; ch_idx++) {
 		struct apple_epic_service *old = &ep->services[ch_idx];
 
-		if (old != service && afk_service_supersede(old, ops, channel)) {
+		if (old == service)
+			continue;
+		if (afk_service_held(old, ops)) {
+			dev_info(ep->dcp->dev,
+				 "AFK[ep:%02x]: %s on channel %u: channel %u is still open, left to its owner\n",
+				 ep->endpoint, service_name, channel, old->channel);
+			/*
+			 * A command waiting on it, such as the owner's Close,
+			 * may not be answered now: wake its waiter, as a
+			 * supersede does. A Close not yet queued is still sent.
+			 */
+			afk_service_abort_waiters(old);
+			/*
+			 * The owner keeps its pin until it has closed the old
+			 * instance, but the successor's debugfs directory below
+			 * has the same name: unlink the old one now.
+			 */
+			afk_remove_service_debugfs(old);
+			continue;
+		}
+		if (afk_service_supersede(old, ops, channel)) {
 			dev_info(ep->dcp->dev,
 				 "AFK[ep:%02x]: %s on channel %u supersedes channel %u\n",
 				 ep->endpoint, service_name, channel, old->channel);
@@ -3405,7 +3446,12 @@ static int afk_epic_publish_locked(struct apple_dcp_afkep *ep, u32 channel, u16 
 	if (ep->wire_v2) {
 		if (!channel || channel > U16_MAX || tag > U8_MAX || payload_len > SZ_1M)
 			return -EINVAL;
-		if (ecat == EPIC_CAT_REPORT) {
+		if (ecat == EPIC_CAT_REPORT && stype == EPIC_SUBTYPE_STD_SERVICE) {
+			/* A service report with its data (an HDCP session's progress). */
+			if (!payload_len)
+				return -EINVAL;
+			v2_category = AFKV2_REPORT;
+		} else if (ecat == EPIC_CAT_REPORT) {
 			if ((stype != AFKV2_OPEN && stype != AFKV2_CLOSE) || payload_len)
 				return -EOPNOTSUPP;
 			v2_flags = 1;
@@ -3487,8 +3533,6 @@ static int afk_epic_publish_locked(struct apple_dcp_afkep *ep, u32 channel, u16 
 	total_size = sizeof(*hdr) + total_epic_size;
 
 	if (ep->wire_v2) {
-		u32 available, needed;
-
 		if (!ep->txbfr.ready || !ep->txbfr.stride ||
 		    (ep->txbfr.stride & (ep->txbfr.stride - 1)) ||
 		    rptr >= ep->txbfr.bufsz || wptr >= ep->txbfr.bufsz ||
@@ -3498,15 +3542,16 @@ static int afk_epic_publish_locked(struct apple_dcp_afkep *ep, u32 channel, u16 
 			ret = -EPROTO;
 			goto out;
 		}
-		available = rptr > wptr ? rptr - wptr : ep->txbfr.bufsz - wptr + rptr;
-		needed = ALIGN(total_size, ep->txbfr.stride);
-		if (total_size > ep->txbfr.bufsz - wptr)
-			needed += ep->txbfr.bufsz - wptr;
 		/* Retain an empty slot; equal read/write pointers mean empty. */
-		if (needed >= available) {
+		if (!afk_ring_tx_has_space(rptr, wptr, total_size,
+					   ep->txbfr.bufsz, ep->txbfr.stride)) {
 			ret = -ENOSPC;
 			goto out;
 		}
+	} else if (!afk_ring_tx_has_space(rptr, wptr, total_size,
+					  ep->txbfr.bufsz, ep->txbfr.stride)) {
+		ret = -ENOMEM;
+		goto out;
 	}
 
 	hdr = hdr2 = NULL;

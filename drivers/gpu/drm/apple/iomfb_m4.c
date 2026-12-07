@@ -2754,10 +2754,13 @@ static int dcp_m4_initial_scanout(struct iomfb_m4 *dcp)
  */
 static int iomfb_m4_check_frame(const struct dcp_m4_frame *frame)
 {
+	u64 needed;
 	int ret;
 
-	ret = dcp_m4_direct_extent(frame->dva, frame->backing_size,
-				   (u64)frame->stride * frame->height);
+	ret = dcp_m4_frame_size(frame, &needed);
+	if (ret)
+		return ret;
+	ret = dcp_m4_direct_extent(frame->dva, frame->backing_size, needed);
 	return ret ?: dcp_m4_frame_check(frame);
 }
 
@@ -3996,13 +3999,14 @@ int iomfb_m4_present_at(struct apple_dcp *owner, struct drm_framebuffer *fb,
 	int ret;
 
 	if (!dcp || !dcp->runtime || !fb || fb->format->num_planes != 1 ||
-	    fb->offsets[0] || fb->modifier != DRM_FORMAT_MOD_LINEAR ||
+	    fb->offsets[0] || !dcp_m4_modifier_valid(fb->modifier, !dcp->external) ||
 	    (fb->format->format != DRM_FORMAT_XRGB8888 &&
 	     fb->format->format != DRM_FORMAT_ARGB8888))
 		return -EINVAL;
-	ret = dcp_m4_direct_frame_at(&frame, dva, mapped, fb->width, fb->height,
-				     fb->pitches[0], fb->format->format == DRM_FORMAT_ARGB8888,
-				     dst_y);
+	ret = dcp_m4_direct_frame_at_mod(&frame, dva, mapped, fb->width, fb->height,
+					 fb->pitches[0],
+					 fb->format->format == DRM_FORMAT_ARGB8888,
+					 fb->modifier, dst_y);
 	if (ret)
 		return ret;
 	/* A power-down not yet started is not needed; one under way finishes first. */
@@ -7202,9 +7206,10 @@ void iomfb_m4_configure_backlight(struct apple_dcp *owner)
 {
 	int ret;
 
-	if (dcp_backlight_active(owner))
+	if (!dcp_m4_panel || dcp_backlight_active(owner))
 		return;
-	ret = dcp_backlight_configure(owner, 500, false, 0, true, 120,
+	ret = dcp_backlight_configure(owner, dcp_m4_panel->brightness_max, false, 0,
+				      true, dcp_m4_panel->brightness_default,
 				      iomfb_m4_backlight_kick);
 	if (ret && ret != -EBUSY)
 		dev_err(owner->dev, "firmware 26.6.2 backlight unavailable: %d\n", ret);
@@ -7267,6 +7272,8 @@ static int iomfb_m4_status_show(struct seq_file *s, void *unused)
 		seq_printf(s, "idle_cache=%u state=%u fences=%u registered=%u entries=%llu\n",
 			   !r->idle_unavailable && READ_ONCE(idle_cache_ms), r->idle_state,
 			   r->idle_fences, r->idle_registered, r->idle_entries);
+	if (!dcp->external)
+		seq_printf(s, "interchange active=%u\n", dcp->active_frame.interchange);
 	mutex_unlock(&dcp->lock);
 	return 0;
 }
