@@ -2,6 +2,7 @@
 
 //! Collapse a logical prefix to its newest still-live firmware kick per QID.
 
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use super::{
     fw::kick::{KickDependency, KICK_BARRIERS_MAX},
     job::Order,
@@ -84,6 +85,10 @@ impl<T: Retention + Clone> FailureRecord<T> {
 /// stays below an entry still in flight, whose fence a consumer may yet read as unfinished.
 #[pin_data]
 pub(crate) struct FailureLog {
+    /// Monotonic failure count mirrored from `LogState::count` so healthy queues skip the lock.
+    count: AtomicU64,
+    /// Mirrors whether `LogState::entries` or `LogState::lost` is non-empty for lock-free `trim`.
+    has_entries: AtomicBool,
     #[pin]
     state: kernel::sync::Mutex<LogState>,
 }
@@ -106,6 +111,8 @@ impl FailureLog {
     pub(crate) fn new() -> Result<kernel::sync::Arc<Self>> {
         kernel::sync::Arc::pin_init(
             pin_init!(Self {
+                count: AtomicU64::new(0),
+                has_entries: AtomicBool::new(false),
                 state <- kernel::new_mutex!(LogState::default(), "g17::FailureLog"),
             }),
             GFP_KERNEL,
@@ -116,6 +123,9 @@ impl FailureLog {
     /// consumer that reads its producers' statuses after this finds those failed; failures past
     /// it count through the log.
     pub(crate) fn since(&self) -> u64 {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
         let state = self.state.lock();
         let entry = state.entries.iter().find(|&&(_, _, done)| !done).map(|&(count, _, _)| count);
         let lost = (state.lost_open.0 > 0).then_some(state.lost_open.1);
@@ -136,6 +146,8 @@ impl FailureLog {
         let mut state = self.state.lock();
         state.count += 1;
         let count = state.count;
+        self.has_entries.store(true, Ordering::Release);
+        self.count.store(count, Ordering::Release);
         if !enter(&mut state.entries, (count, sequence, false)) {
             state.lost = Some(count);
             if state.lost_open.0 == 0 {
@@ -158,6 +170,9 @@ impl FailureLog {
 
     /// Whether a command of this engine within `prefix` failed after `since`.
     pub(crate) fn failed(&self, since: u64, prefix: Option<u64>) -> bool {
+        if self.count.load(Ordering::Acquire) <= since {
+            return false;
+        }
         let state = self.state.lock();
         (prefix.is_some() && state.lost.is_some_and(|lost| lost > since))
             || state.entries.iter().any(|&(count, sequence, _)| {
@@ -177,9 +192,13 @@ impl FailureLog {
     /// stands for at least one (consumer, producer) pair that used to hold a completed fence, so
     /// the log never holds more than those fences did, plus the failures in flight.
     pub(crate) fn trim(&self, consumers: impl Iterator<Item = (u64, Option<u64>)>) {
+        if !self.has_entries.load(Ordering::Acquire) {
+            return;
+        }
         let mut guard = self.state.lock();
         let state = &mut *guard;
         if state.entries.is_empty() && state.lost.is_none() {
+            self.has_entries.store(false, Ordering::Release);
             return;
         }
         let mut consumers = consumers.peekable();
@@ -202,6 +221,9 @@ impl FailureLog {
             if state.lost_open.0 == 0 && reach_below(lost).is_none() {
                 state.lost = None;
             }
+        }
+        if state.entries.is_empty() && state.lost.is_none() {
+            self.has_entries.store(false, Ordering::Release);
         }
     }
 }
@@ -438,6 +460,33 @@ mod tests {
         log.end(second);
         log.trim(core::iter::empty());
         assert!(!log.failed(between, Some(1)));
+    }
+
+    #[test]
+    fn empty_fast_path_transitions_cleanly_across_failures_and_trim() {
+        let log = FailureLog::new().unwrap();
+        assert_eq!(log.since(), 0);
+        assert!(!log.failed(0, Some(10)));
+        log.trim(core::iter::empty());
+        assert_eq!(log.len(), 0);
+
+        let first = log.begin(5);
+        assert!(log.failed(0, Some(10)));
+        assert_eq!(log.since(), 0);
+        log.end(first);
+        let after = log.since();
+        assert_eq!(after, 1);
+        assert!(!log.failed(after, Some(10)));
+
+        log.trim(core::iter::empty());
+        assert_eq!(log.len(), 0);
+        assert!(!log.failed(0, Some(10)));
+        // Second failure after trimming back to empty must re-arm has_entries and count.
+        let second = log.begin(2);
+        assert!(log.failed(after, Some(10)));
+        log.end(second);
+        log.trim(core::iter::empty());
+        assert_eq!(log.len(), 0);
     }
 
     #[derive(Clone)]
