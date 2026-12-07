@@ -110,6 +110,10 @@ static void ane_t8122_platform_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ane_t8122_platform.dapf_offset, 0x4000U);
 	KUNIT_EXPECT_EQ(test, ane_t8122_platform.dapf_count, 5);
 	KUNIT_EXPECT_EQ(test, ane_t8122_platform.power_words[0], 0x438U);
+	KUNIT_EXPECT_EQ(test, ane_t8122_platform.irq_role, ANE_FW_IRQ_CHANNELS);
+	KUNIT_EXPECT_EQ(test, ane_t8122_platform.peer_doorbell, 0x1460000U);
+	KUNIT_EXPECT_EQ(test, ane_t8122_platform.peer_doorbell_value, 0x1U);
+	KUNIT_EXPECT_EQ(test, ane_t8122_platform.peer_spill_dsid, 0xeU);
 	KUNIT_EXPECT_TRUE(test, ane_t8122_platform.sleep_cold);
 	KUNIT_EXPECT_TRUE(test, ane_fw_preload_ranges_valid(&ane_t8122_platform, phys,
 							    ane_t8122_platform.preload_size,
