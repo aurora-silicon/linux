@@ -12,6 +12,28 @@ use kernel::{prelude::*, sync::Arc};
 /// completions are never dropped while preventing a perpetual 20 kHz rescan storm.
 pub(in crate::g17::runtime) const RENDER_EVENT_MASK_GRACE_NS: u64 = 500_000;
 
+/// Post-retirement grace window (ns) a latched fragment `event_masks` bit stays live when later
+/// passes remain in flight after a ready front retires: covers two 50 us rescan ticks for a
+/// coalesced pass's lagged completion stamp without keeping the full 500 us rescan cadence alive
+/// for passes that will raise their own firmware event.
+pub(in crate::g17::runtime) const RENDER_POST_RETIRE_GRACE_NS: u64 = 100_000;
+
+/// Caps remaining grace on `event_noted_ns` after retiring a ready render pass while later passes
+/// remain in flight. Leaves `event_masks` intact and never ages below 1, so a coalesced second
+/// pass whose stamp becomes visible on a subsequent rescan is not lost.
+pub(in crate::g17::runtime) fn cap_post_retire_event_noted_ns(
+    event_noted_ns: u64,
+    now_ns: u64,
+) -> u64 {
+    if event_noted_ns == 0 {
+        return 0;
+    }
+    let aged = now_ns
+        .saturating_sub(RENDER_EVENT_MASK_GRACE_NS - RENDER_POST_RETIRE_GRACE_NS)
+        .max(1);
+    event_noted_ns.min(aged)
+}
+
 /// Whether a render pair's retained `event_masks` should be cleared after an observation check
 /// finds no ready packet: clears immediately once empty, or once the fragment completion's grace
 /// window has elapsed without an active stamp wait.
@@ -249,20 +271,8 @@ impl crate::g17::Firmware {
             }
         }
         let mut retired_any = false;
-        let mut retired_slots = 0u64;
         for _ in 0..crate::hw::t8140::queues::RENDER_SLOTS {
             let Some(slot) = self.next_render_observation_in(start, end)? else {
-                let mut clear = retired_slots;
-                while clear != 0 {
-                    let s = clear.trailing_zeros() as usize;
-                    clear &= clear - 1;
-                    if let Some(entry) = self.queues.render.entries[s].as_mut() {
-                        if entry.pair.as_ref().is_some_and(|pair| !pair.stamp_waiting()) {
-                            entry.event_masks = [0; 2];
-                            entry.event_noted_ns = 0;
-                        }
-                    }
-                }
                 return Ok(if self.queues.render_needs_rescan() {
                     FastRenderOutcome::Rescan
                 } else if retired_any {
@@ -312,6 +322,10 @@ impl crate::g17::Firmware {
                 let entry = self.queues.render.entry_mut(slot as u8)?;
                 entry.event_masks = [0; 2];
                 entry.event_noted_ns = 0;
+            } else if progressed {
+                let now = crate::g17::now_ns();
+                let entry = self.queues.render.entry_mut(slot as u8)?;
+                entry.event_noted_ns = cap_post_retire_event_noted_ns(entry.event_noted_ns, now);
             }
             if !progressed
                 || missed
@@ -325,21 +339,9 @@ impl crate::g17::Firmware {
             // Work still in flight behind this front keeps its noted completion: retire whatever
             // else is ready in this hold before deciding.
             retired_any = true;
-            retired_slots |= 1u64 << slot;
         }
         if self.next_render_observation_in(start, end)?.is_some() {
             return Ok(FastRenderOutcome::Fallback);
-        }
-        let mut clear = retired_slots;
-        while clear != 0 {
-            let s = clear.trailing_zeros() as usize;
-            clear &= clear - 1;
-            if let Some(entry) = self.queues.render.entries[s].as_mut() {
-                if entry.pair.as_ref().is_some_and(|pair| !pair.stamp_waiting()) {
-                    entry.event_masks = [0; 2];
-                    entry.event_noted_ns = 0;
-                }
-            }
         }
         if self.queues.render_needs_rescan() {
             return Ok(FastRenderOutcome::Rescan);
@@ -363,7 +365,6 @@ impl crate::g17::Shared {
         let mut cursor = 1;
         let mut remaining = crate::hw::t8140::queues::RENDER_DEPTH_MAX;
         let mut retries = 0;
-        let mut retired_slots = 0u64;
         loop {
             let epoch = match self.preparations.try_enter() {
                 Err(error) if error == EAGAIN || error == ENODEV => break,
@@ -383,17 +384,6 @@ impl crate::g17::Shared {
                 break;
             }
             let Some(slot) = firmware.next_render_observation(cursor)? else {
-                let mut clear = retired_slots;
-                while clear != 0 {
-                    let s = clear.trailing_zeros() as usize;
-                    clear &= clear - 1;
-                    if let Some(entry) = firmware.queues.render.entries[s].as_mut() {
-                        if entry.pair.as_ref().is_some_and(|pair| !pair.stamp_waiting()) {
-                            entry.event_masks = [0; 2];
-                            entry.event_noted_ns = 0;
-                        }
-                    }
-                }
                 break;
             };
             if slot != cursor {
@@ -444,6 +434,11 @@ impl crate::g17::Shared {
                     let entry = firmware.queues.render.entry_mut(slot as u8)?;
                     entry.event_masks = [0; 2];
                     entry.event_noted_ns = 0;
+                } else if progressed {
+                    let now = crate::g17::now_ns();
+                    let entry = firmware.queues.render.entry_mut(slot as u8)?;
+                    entry.event_noted_ns =
+                        cap_post_retire_event_noted_ns(entry.event_noted_ns, now);
                 }
                 Ok(progressed)
             })();
@@ -451,7 +446,6 @@ impl crate::g17::Shared {
             drop(epoch);
             deferred.finish();
             if result? {
-                retired_slots |= 1u64 << slot;
                 remaining -= 1;
                 retries = 0;
                 cursor = if remaining == 0 { slot + 1 } else { slot };

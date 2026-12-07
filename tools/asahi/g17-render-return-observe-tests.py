@@ -154,7 +154,14 @@ def build(mutation=None):
                 .replace('crate::g17::job::Order', 'Order').replace('super::Entry', 'Entry')
                 .replace('KBox<Pair>', 'Box<Pair>'))
 
-    outcome = host(item(observe, 'pub(in crate::g17::runtime) enum FastRenderOutcome') + "\nconst RENDER_EVENT_MASK_GRACE_NS: u64 = 500_000;\n" + item(observe, 'pub(in crate::g17::runtime) fn should_clear_render_event_masks('))
+    outcome = host(
+        item(observe, 'pub(in crate::g17::runtime) enum FastRenderOutcome')
+        + "\nconst RENDER_EVENT_MASK_GRACE_NS: u64 = 500_000;\n"
+        + "const RENDER_POST_RETIRE_GRACE_NS: u64 = 100_000;\n"
+        + item(observe, 'pub(in crate::g17::runtime) fn cap_post_retire_event_noted_ns(')
+        + "\n"
+        + item(observe, 'pub(in crate::g17::runtime) fn should_clear_render_event_masks(')
+    )
     noted = host(item(queue, 'pub(crate) fn completion_noted('))
     state_fns = host('\n'.join(item(render, signature) for signature in [
         '    fn entry(&self, slot: u8)', '    fn entry_mut(&mut self, slot: u8)', 'fn take_missed_event(',
@@ -228,7 +235,9 @@ const EBUSY: i32 = -16;
 const EINVAL: i32 = -22;
 type Result<T = ()> = std::result::Result<T, i32>;
 const RENDER_SLOTS: usize = 64;
-fn now_ns() -> u64 { 1 }
+static CLOCK_NS: AtomicU64 = AtomicU64::new(1_000_000);
+fn now_ns() -> u64 { CLOCK_NS.load(Ordering::Relaxed) }
+fn set_now_ns(v: u64) { CLOCK_NS.store(v, Ordering::Relaxed); }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 @@OUTCOME@@
@@ -437,8 +446,7 @@ fn main() {
         assert!(retired(&mut worker).is_empty());
         // The return observes it in the same hold: retired, in order; later passes stay in flight.
         assert!(put_back(&mut fw, 1, lent), "the completion is owed");
-        assert_eq!(fw.observe_returned_render(1, &mut collector), Ok(FastRenderOutcome::Done));
-        assert_eq!(fw.queues.render.entries[1].as_ref().unwrap().event_masks, [0; 2]);
+        assert_eq!(fw.observe_returned_render(1, &mut collector), Ok(FastRenderOutcome::Rescan));
         assert_eq!(retired(&mut collector), vec![u64::from(done) - 1], "retired by the return of its loan");
     }
     // Two completions during one loan are both retired by its return.
@@ -447,8 +455,7 @@ fn main() {
     complete(&fw, qids, 5);
     fw.queues.retain_render_completions(mask(FRAGMENT_QID));
     assert!(put_back(&mut fw, 1, lent));
-    assert_eq!(fw.observe_returned_render(1, &mut collector), Ok(FastRenderOutcome::Done));
-    assert_eq!(fw.queues.render.entries[1].as_ref().unwrap().event_masks, [0; 2]);
+    assert_eq!(fw.observe_returned_render(1, &mut collector), Ok(FastRenderOutcome::Rescan));
     assert_eq!(retired(&mut collector), vec![3, 4]);
     // The GPU drains: the event worker retires the rest and clears the masks.
     complete(&fw, qids, 7);
@@ -469,6 +476,44 @@ fn main() {
     assert!(fw.queues.render_needs_rescan(), "noted before the loan: the rescan stays");
     assert_eq!(fw.try_fast_observe_render(&mut worker), Ok(FastRenderOutcome::Rescan));
     put_back(&mut fw, 1, lent);
+
+    // (a2) Coalesced fragment event for two passes on one slot: pass 1 retires while pass 2's
+    // stamp is not yet visible. The post-retire grace window retains event_masks so pass 2 is
+    // observed on the next rescan without a second firmware event.
+    set_now_ns(1_000_000);
+    let mut fw = firmware(vec![None, Some(entry(1, qids, &[0, 1]))]);
+    complete(&fw, qids, 1);
+    fw.queues.retain_render_completions(mask(FRAGMENT_QID));
+    assert_eq!(fw.try_fast_observe_render(&mut worker), Ok(FastRenderOutcome::Rescan));
+    assert_eq!(retired(&mut worker), vec![0]);
+    assert_eq!(fw.queues.render.entries[1].as_ref().unwrap().event_masks, mask(FRAGMENT_QID));
+    assert_eq!(fw.queues.render.entries[1].as_ref().unwrap().event_noted_ns, 600_000);
+    assert!(fw.queues.render_needs_rescan(), "coalesced pass 2 keeps rescan armed");
+    // 50 us later (within post-retire grace), pass 2's stamp becomes visible with no new event.
+    set_now_ns(1_050_000);
+    complete(&fw, qids, 2);
+    assert_eq!(fw.try_fast_observe_render(&mut worker), Ok(FastRenderOutcome::Done));
+    assert_eq!(retired(&mut worker), vec![1]);
+    assert_eq!(fw.queues.render.entries[1].as_ref().unwrap().event_masks, [0; 2]);
+    assert!(!fw.queues.render_needs_rescan());
+
+    // (a3) When pass 2 is still running (no coalesced completion), the capped post-retire grace
+    // clears event_masks after RENDER_POST_RETIRE_GRACE_NS (100 us) instead of waiting 500 us.
+    set_now_ns(2_000_000);
+    let mut fw = firmware(vec![None, Some(entry(1, qids, &[0, 1]))]);
+    complete(&fw, qids, 1);
+    fw.queues.retain_render_completions(mask(FRAGMENT_QID));
+    assert_eq!(fw.try_fast_observe_render(&mut worker), Ok(FastRenderOutcome::Rescan));
+    assert_eq!(retired(&mut worker), vec![0]);
+    set_now_ns(2_099_999);
+    assert_eq!(fw.try_fast_observe_render(&mut worker), Ok(FastRenderOutcome::Rescan));
+    assert_eq!(fw.queues.render.entries[1].as_ref().unwrap().event_masks, mask(FRAGMENT_QID));
+    set_now_ns(2_100_000);
+    assert_eq!(fw.try_fast_observe_render(&mut worker), Ok(FastRenderOutcome::Idle));
+    assert_eq!(fw.queues.render.entries[1].as_ref().unwrap().event_masks, [0; 2]);
+    assert_eq!(fw.queues.render.entries[1].as_ref().unwrap().event_noted_ns, 0);
+    assert!(!fw.queues.render_needs_rescan());
+    set_now_ns(1_000_000);
 
     // (b) The returned slot only: another owner's ready pair in slot 2 stays with the worker.
     let other = [30u8, 31];
