@@ -1318,6 +1318,55 @@ impl Registry {
         Ok((published, next))
     }
 
+    /// Gives up the compute backing placed in lower windows an eviction took
+    /// ([`super::Firmware::evict_lower_windows`]): publishes the release of idle retained pools
+    /// (their backing goes once it is consumed) and frees spare pages. Backing in use keeps its
+    /// window: a bound or busy queue's pool, and whatever an owner with compute commands holds,
+    /// which its SUBMIT provisioned for their publication
+    /// ([`super::context::Context::compute_claimed`]). Returns the releases published.
+    pub(super) fn evict_compute_windows(
+        &mut self,
+        init: &super::initdata::InitData,
+        deferred: &mut DeferredBatch,
+    ) -> Result<usize> {
+        let reserves = &self.reserves;
+        let claimed = |owner: Option<u64>| owner.is_some_and(|owner| {
+            reserves.iter().any(|reserve| reserve.owner == owner && reserve.context.compute_claimed())
+        });
+        let mut published = 0;
+        for mut queue in self
+            .compute
+            .iter_mut()
+            .flatten()
+            .filter_map(|entry| entry.queue.as_deref_mut())
+            .filter(|queue| queue.pool_evicting())
+        {
+            if !queue.vacate_candidate() || claimed(queue.backing_owner()) {
+                queue.keep_pool_window();
+                continue;
+            }
+            match queue.vacate(init) {
+                Err(error) if error == EAGAIN => break,
+                result => result?,
+            }
+            published += 1;
+        }
+        for reserve in self.reserves.iter() {
+            let mut spares = reserve.spares.lock();
+            if reserve.context.compute_claimed() {
+                spares.for_each_pages(|pages| if pages.window_evicting() { pages.keep_window() });
+                continue;
+            }
+            while deferred.vacated_room() {
+                let Some(pages) = spares.take_pages_where(super::freelist::Pages::window_evicting) else {
+                    break;
+                };
+                deferred.defer_vacated(compute::Vacated::spares(Some(pages), None, None));
+            }
+        }
+        Ok(published)
+    }
+
     /// Frees the backing of every pool whose release the firmware consumed.
     pub(super) fn observe_pool_releases(
         &mut self,
@@ -2272,7 +2321,7 @@ impl Backend {
                         // failure: publish any marked releases without evicting warm idle pools.
                         drop(state);
                         drop(lease);
-                        self.wait_channels(observed, admission, false)?;
+                        self.wait_channels(observed, admission)?;
                         continue;
                     }
                     result => result?,
@@ -2286,7 +2335,7 @@ impl Backend {
                         if !firmware.queues.can_build_fresh(self.owner, required) {
                             drop(state);
                             drop(lease);
-                            self.wait_channels(observed, admission, false)?;
+                            self.wait_channels(observed, admission)?;
                             continue;
                         }
                         let reservation = match firmware
@@ -2301,7 +2350,7 @@ impl Backend {
                                 drop(state);
                                 drop(reclaimed);
                                 drop(lease);
-                                self.wait_channels(observed, admission, false)?;
+                                self.wait_channels(observed, admission)?;
                                 continue;
                             }
                             Err(error) if error == ENOSPC => {
@@ -2341,7 +2390,7 @@ impl Backend {
                         Some(false) => continue,
                         None => {
                             drop(lease);
-                            self.wait_channels(observed, admission, false)?;
+                            self.wait_channels(observed, admission)?;
                             continue;
                         }
                     }
@@ -2354,7 +2403,7 @@ impl Backend {
             self.finish_uninstalled_compute(retired)?;
             drop(lease);
             if result == Err(ENOSPC) {
-                self.wait_channels(observed, admission, false)?;
+                self.wait_channels(observed, admission)?;
                 continue;
             }
             if result != Err(EAGAIN) { return result; }
@@ -3786,25 +3835,48 @@ impl Backend {
     /// to its client, and for an owner without a queue of its own a kit of device memory. A
     /// sibling channel that found none gets a set too, if it can be allocated.
     ///
-    /// Short of lower range (ENOSPC), it gives idle pools back as a publication's capacity
-    /// wait does and tries again, for at most [`PROVISION_RECLAIM_NS`]; a recovery that
-    /// replaced the firmware meanwhile provisions again for the new one.
+    /// Its lower range is placed as [`Self::place_lower`] places it; a recovery that replaced the
+    /// firmware meanwhile provisions again for the new one.
     fn provision_backing(&self, required: super::freelist::ComputeCapacity) -> Result {
+        let uat = (*self.shared.state.lock()).as_deref().ok_or(ENODEV)?.uat.clone();
+        loop {
+            match self.place_lower(&uat, || self.try_provision_backing(required)) {
+                Err(error) if error == EAGAIN => {}
+                result => return result,
+            }
+        }
+    }
+
+    /// Places lower range with `place` (lower windows and band budgets). While idle windows
+    /// evicted for it are on their way out (EINPROGRESS), each capacity wait gives up what is
+    /// placed in evicted windows ([`super::Firmware::evict_lower_windows`]) and observes released
+    /// pools, and `place` is called again once backing was freed or the wait's slice passed, for
+    /// at most [`PROVISION_RECLAIM_NS`] (then ENOSPC). A refusal (ENOSPC: busy windows leave no
+    /// room) is final; a signal ends the wait (ERESTARTSYS).
+    fn place_lower<T>(&self, uat: &crate::mmu::Uat, mut place: impl FnMut() -> Result<T>) -> Result<T> {
         let check = || if kernel::current!().signal_pending() { Err(ERESTARTSYS) } else { Ok(()) };
         let admission = Admission::new(now_ns().saturating_add(PROVISION_RECLAIM_NS), &check);
+        let mut evicting_since = None;
         loop {
-            // Sampled before this attempt's allocation.
+            // Sampled before this attempt.
             let observed = self.shared.channels.observe();
-            let error = match self.try_provision_backing(required) {
-                Err(error) if error == ENOSPC || error == EAGAIN => error,
-                result => return result,
-            };
-            if error == ENOSPC {
-                match self.wait_channels(observed, &admission, true) {
-                    Err(error) if error == EBUSY => return Err(ENOSPC),
-                    Err(error) if error != EAGAIN => return Err(error),
-                    _ => {}
+            match place() {
+                Err(error) if error == EINPROGRESS => {
+                    evicting_since.get_or_insert_with(now_ns);
                 }
+                result => {
+                    if let (Ok(_), Some(since)) = (&result, evicting_since) {
+                        uat.note_evict_wait(now_ns().saturating_sub(since));
+                    }
+                    return result;
+                }
+            }
+            match self.wait_channels(observed, &admission) {
+                Err(error) if error == EBUSY => {
+                    return Err(super::capacity::refused(super::capacity::Site::LowerVa));
+                }
+                Err(error) if error != EAGAIN => return Err(error),
+                _ => {}
             }
         }
     }
@@ -5390,6 +5462,23 @@ impl super::Firmware {
     /// Detached owner bindings and vacated pool backing go to `deferred`, which
     /// the worker finishes after releasing the device mutex.
     /// Returns the delay until a retained pool expires, for the worker's wake.
+    /// Gives up what is placed in lower windows an eviction scan took
+    /// ([`crate::mmu::Uat::reserve_lower_window`]): render backing
+    /// ([`Registry::evict_render_windows`]) and compute backing
+    /// ([`Registry::evict_compute_windows`]), off the device mutex through `deferred`. Each span
+    /// comes back once nothing is mapped there; an owner that uses its window keeps it.
+    pub(in crate::g17) fn evict_lower_windows(&mut self, deferred: &mut DeferredBatch) -> Result {
+        if self.recovery.pending() || !self.uat.lower_evicting() {
+            return Ok(());
+        }
+        self.queues.evict_render_windows(&self.init, &self.uat, deferred)?;
+        if self.queues.evict_compute_windows(&self.init, deferred)? != 0 {
+            fence(Ordering::SeqCst);
+            self.primary.notify(super::MSG_CONTROL_NOTIFY)?;
+        }
+        Ok(())
+    }
+
     pub(in crate::g17) fn service_compute_pools(
         &mut self,
         deferred: &mut DeferredBatch,
@@ -5446,11 +5535,8 @@ impl super::Firmware {
         if self.render_control_backpressured() {
             return Ok(None);
         }
-        // While the shared lower window refuses free-list backing, no idle
-        // retained compute pool stays warm: render and new compute need it more.
-        let cap = if super::freelist::lower_pressure() {
-            0
-        } else if self.primary.state.shared.compute_demand.load(Ordering::Acquire) != 0 {
+        self.evict_lower_windows(deferred)?;
+        let cap = if self.primary.state.shared.compute_demand.load(Ordering::Acquire) != 0 {
             // A retired channel being requested by another runnable publisher
             // is not an unused warm pool. Keep its existing backing through
             // handoff; real allocation pressure above still forces reclamation.
@@ -5506,13 +5592,8 @@ impl Backend {
     /// Compute admission without a channel: give back what pressure allows, then
     /// retry immediately if backing was freed or block until a channel is released
     /// after `observed` (sampled before the failed check).
-    fn wait_channels(
-        &self,
-        observed: u64,
-        admission: &Admission<'_>,
-        reclaim_backing: bool,
-    ) -> Result {
-        if self.reclaim_capacity(admission, reclaim_backing)? {
+    fn wait_channels(&self, observed: u64, admission: &Admission<'_>) -> Result {
+        if self.reclaim_capacity(admission)? {
             return Ok(());
         }
         self.wait_release(&self.shared.channels, observed, admission)
@@ -5544,10 +5625,10 @@ impl Backend {
         admission.check()
     }
 
-    /// Reclaim steps of a capacity wait that never sleep: observe consumed pool releases and,
-    /// under backing pressure, give idle compute pools back. Returns whether any backing was
-    /// freed.
-    fn reclaim_capacity(&self, admission: &Admission<'_>, reclaim_backing: bool) -> Result<bool> {
+    /// Reclaim steps of a capacity wait that never sleep: observe consumed pool releases, give
+    /// up what is placed in lower windows an eviction took, and recycle killed queues' pools.
+    /// Returns whether any backing was freed.
+    fn reclaim_capacity(&self, admission: &Admission<'_>) -> Result<bool> {
         admission.check()?;
         let mut deferred = DeferredBatch::reclaim()?;
         let result: Result = (|| {
@@ -5564,21 +5645,16 @@ impl Backend {
             }
             // Consumption, not publication or an elapsed timeout, frees backing.
             firmware.queues.observe_pool_releases(&firmware.init, &mut deferred)?;
-            // Pool eviction addresses backing allocation pressure, not channel
-            // occupancy. Normal idle expiry and the retained-pool cap still run
-            // in the event worker for either kind of admission wait. A render pool's
-            // backing is placed in its own window, so vacating one frees no VA for others.
+            // Normal idle expiry and the retained-pool cap run in the event worker for either
+            // kind of admission wait; lower range is made by evicting the windows a scan chose.
             if !firmware.render_control_backpressured() {
-                let (published, _) = if reclaim_backing {
-                    firmware.queues.vacate_idle_pools(&firmware.init, 0, now_ns(), 0)?
-                } else {
-                    firmware.queues.vacate_idle_pools(
-                        &firmware.init,
-                        usize::MAX,
-                        now_ns(),
-                        u64::MAX,
-                    )?
-                };
+                firmware.evict_lower_windows(&mut deferred)?;
+                let (published, _) = firmware.queues.vacate_idle_pools(
+                    &firmware.init,
+                    usize::MAX,
+                    now_ns(),
+                    u64::MAX,
+                )?;
                 if published != 0 {
                     fence(Ordering::SeqCst);
                     firmware.primary.notify(super::MSG_CONTROL_NOTIFY)?;

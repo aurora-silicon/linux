@@ -103,10 +103,12 @@ impl kernel::debugfs::Writer for View {
             "g17_m5_render_template full={} patched={} verified={} mismatched={} unmapped={}",
             m_full, m_patched, m_verified, m_mismatched, m_unmapped
         )?;
-        if let Some((floor, spare, windows, fragmented)) = uat.lower_ledger() {
+        if let Some(lower) = uat.lower_ledger() {
             let range = uat.kernel_lower_dynamic_range();
             writeln!(f, "lower_band bytes={} spare={} window_bytes={} refused_fragmented={}",
-                     range.end - floor, spare, windows, fragmented)?;
+                     range.end - lower.floor, lower.spare, lower.window_bytes, lower.refused_fragmented)?;
+            writeln!(f, "lower_evictions windows={} waits={} wait_max_ns={} wait_ns={}",
+                     lower.evictions, lower.evict_waits, lower.evict_wait_max_ns, lower.evict_wait_ns)?;
         }
         let [releases, release_max, release_ns] = super::queue::compute::release_waits();
         writeln!(f, "compute_pool_releases consumed={} wait_max_ns={} wait_ns={}",

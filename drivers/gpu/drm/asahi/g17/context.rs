@@ -404,8 +404,9 @@ pub(crate) struct Context {
     /// the closed context is reclaimed.
     render_id: Arc<Mutex<Option<RenderId>>>,
     /// The NEO render pool's span of lower VA for `render_blocks`, reserved by the context's first
-    /// render SUBMIT ([`Self::reserve_render_window`]) and kept until the context goes: the pool
-    /// places every backing there ([`RenderPool::new`]). `None` before that, and on M5.
+    /// render SUBMIT ([`Self::live_render_window`]) and kept until the context goes, unless an
+    /// eviction takes it while idle: the pool places every backing in the live one
+    /// ([`RenderPool::new`], [`RenderPool::ensure_backing`]). `None` before that, and on M5.
     render_window: Arc<Mutex<Option<Arc<Window>>>>,
     /// The NEO owner's share of the lower band for its compute objects, taken at its first compute
     /// SUBMIT ([`Self::reserve_compute_budget`]) and kept until it goes.
@@ -1033,18 +1034,25 @@ impl Context {
         }
         Ok(())
     }
-    pub(crate) fn has_render_window(&self) -> bool {
-        self.render_window.lock().is_some()
-    }
-    /// Reserves this NEO context's render pool window at its first render SUBMIT; a context that
-    /// holds one keeps it, so no later SUBMIT or re-arm needs lower VA. A full pool region refuses
-    /// this SUBMIT (ENOSPC).
-    pub(crate) fn reserve_render_window(&self, uat: &mmu::Uat) -> Result {
-        let mut window = self.render_window.lock();
-        if window.is_none() {
-            *window = Some(Arc::new(Window::render(uat, self.render_blocks())?, GFP_KERNEL)?);
+    /// This NEO context's live render window, held by `claim` (a claim on the window alone if
+    /// there is none yet): the one it has unless an eviction took it, else a fresh one, reserved at
+    /// its first render SUBMIT or the re-arm of its evicted pool. EINPROGRESS while windows evicted
+    /// for it are on their way out, ENOSPC when none can be ([`Window::reserve`]).
+    pub(crate) fn live_render_window(&self, uat: &mmu::Uat, claim: &mut Option<RenderClaim>) -> Result<Arc<Window>> {
+        let mut slot = self.render_window.lock();
+        loop {
+            if let Some(window) = slot.clone() {
+                // Held before it is checked: no scan takes a held window.
+                match claim {
+                    Some(claim) => claim.hold_window(&window),
+                    None => *claim = Some(RenderClaim::window(&window)),
+                }
+                if window.live() {
+                    return Ok(window);
+                }
+            }
+            *slot = Some(Arc::new(Window::render(uat, self.render_blocks())?, GFP_KERNEL)?);
         }
-        Ok(())
     }
     pub(crate) fn render_blocks(&self) -> usize {
         self.render_blocks.load(Ordering::Acquire)
@@ -1093,7 +1101,7 @@ impl Context {
                     self.vm(),
                     self.render_blocks(),
                     Some(&self.render_id),
-                    &window.ok_or(EINVAL)?,
+                    window.as_deref().ok_or(EINVAL)?,
                 )?,
             },
             GFP_KERNEL,
@@ -1103,10 +1111,15 @@ impl Context {
         drop(previous);
         Ok(pool)
     }
-    /// Claims this context's render pool for a render command's SUBMIT ([`RenderClaim`]). None
-    /// before the first pool, which publication builds armed.
+    /// Claims this context's render pool for a render command's SUBMIT ([`RenderClaim`]), with its
+    /// window: the window alone before the first pool, which publication builds armed. None before
+    /// either.
     pub(crate) fn claim_render_pool(&self) -> Option<RenderClaim> {
-        self.render.lock().as_ref().map(|pool| pool.claim())
+        let window = self.render_window.lock().clone();
+        match self.render.lock().as_ref() {
+            Some(pool) => Some(pool.claim(window.as_deref())),
+            None => window.map(|window| RenderClaim::window(&window)),
+        }
     }
 
     /// Drops the pool once its free-list release is consumed and the closed

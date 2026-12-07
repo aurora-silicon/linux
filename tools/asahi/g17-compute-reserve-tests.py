@@ -29,8 +29,8 @@ owner's spares, and what a queue gives back returns to its owner:
 
 --mutation allocating-bind / allocating-graph / publication-allocates /
 claim-after-provision / free-returned / bind-other-owner / kit-needs-qid /
-keep-idle / return-before-unmap / submit-no-reclaim / reclaim-unbounded inject a fault and
-must be caught.
+keep-idle / return-before-unmap / submit-no-reclaim / reclaim-unbounded / refusal-waits inject a
+fault and must be caught.
 """
 import os
 import subprocess
@@ -103,10 +103,15 @@ def sources(mutation):
             '        self.drop_aliases();\n        reserve.give_back(', '        reserve.give_back(', 1)
     elif mutation == 'submit-no-reclaim':
         files['runtime.rs'] = files['runtime.rs'].replace(
-            'self.wait_channels(observed, &admission, true)', 'Err::<(), _>(EBUSY)', 1)
+            'self.wait_channels(observed, &admission)', 'Err::<(), _>(EBUSY)', 1)
     elif mutation == 'reclaim-unbounded':
         files['runtime.rs'] = files['runtime.rs'].replace(
-            'Err(error) if error == EBUSY => return Err(ENOSPC),', 'Err(error) if error == EBUSY => {}', 1)
+            'Err(error) if error == EBUSY => {\n'
+            '                    return Err(super::capacity::refused(super::capacity::Site::LowerVa));\n'
+            '                }', 'Err(error) if error == EBUSY => {}', 1)
+    elif mutation == 'refusal-waits':
+        files['runtime.rs'] = files['runtime.rs'].replace(
+            'Err(error) if error == EINPROGRESS => {', 'Err(error) if error == EINPROGRESS || error == ENOSPC => {', 1)
     elif mutation == 'keep-idle':
         files['runtime.rs'] = files['runtime.rs'].replace(
             '    if !reserve.context.compute_claimed() {\n        return;\n    }\n', '', 1)
@@ -189,11 +194,13 @@ def structure(files):
         # Else a QID freed after SUBMIT would find the owner with no kit and no queue to share.
         'a queue-less owner always gets a kit': 'compute_qid_fits' not in item(runtime, '    pub(super) fn compute_lacks('),
         'a queue refuses another open owner\'s backing': '!self.backing_free_for(owner)' in item(files['queue/compute.rs'], '    fn bind_owner_channel('),
-        # #4512: idle pools hold the lower range a SUBMIT allocates from.
-        'a SUBMIT short of lower range gives idle pools back before refusing': ordered(
-            item(runtime, '    fn provision_backing('), 'let observed = self.shared.channels.observe();',
-            'self.try_provision_backing(required)', 'self.wait_channels(observed, &admission, true)',
-            'return Err(ENOSPC)'),
+        # #4512: idle pools hold the lower range a SUBMIT allocates from: an eviction scan takes
+        # them, and the SUBMIT waits for their backing to go before it places again.
+        'a SUBMIT short of lower range waits for evicted windows before refusing':
+            'self.place_lower(&uat, || self.try_provision_backing(required))' in item(runtime, '    fn provision_backing(')
+            and ordered(item(runtime, '    fn place_lower<'), 'let observed = self.shared.channels.observe();',
+                        'match place()', 'error == EINPROGRESS', 'self.wait_channels(observed, &admission)',
+                        'refused(super::capacity::Site::LowerVa)'),
         'SUBMIT provisions under a preparation lease and stocks only for current firmware': ordered(
             provision, 'self.shared.preparations.enter(true)?', 'lease.is_current()', 'firmware.queues.stock('),
         'only backing that is freed counts as reclaim progress':
@@ -379,20 +386,28 @@ fn main() {
 
 def provision_loop(files):
     """Runs the production SUBMIT provisioning loop against scripted allocation results."""
-    loop = item(files['runtime.rs'], '    fn provision_backing(')
-    loop = loop.replace('kernel::current!().signal_pending()', 'SIGNAL.load(Ordering::SeqCst)')
+    loop = item(files['runtime.rs'], '    fn provision_backing(') + '\n' + item(files['runtime.rs'], '    fn place_lower<')
+    loop = (loop.replace('kernel::current!().signal_pending()', 'SIGNAL.load(Ordering::SeqCst)')
+            .replace('(*self.shared.state.lock()).as_deref().ok_or(ENODEV)?.uat.clone()', 'Uat::default()')
+            .replace('crate::mmu::Uat', 'Uat').replace('super::capacity::', 'sup::capacity::'))
     source = r'''
 #![allow(dead_code)]
 use std::{cell::{Cell, RefCell}, collections::VecDeque, sync::atomic::{AtomicBool, AtomicU64, Ordering}};
 type Result<T = ()> = std::result::Result<T, i32>;
 const ENOMEM: i32 = -12; const EAGAIN: i32 = -11; const EBUSY: i32 = -16; const ENOSPC: i32 = -28;
-const ERESTARTSYS: i32 = -512;
+const EINPROGRESS: i32 = -115; const ERESTARTSYS: i32 = -512;
 const PROVISION_RECLAIM_NS: u64 = 1_000_000_000;
 static NOW: AtomicU64 = AtomicU64::new(0);
 static SIGNAL: AtomicBool = AtomicBool::new(false);
 fn now_ns() -> u64 { NOW.load(Ordering::SeqCst) }
-mod super_ { pub mod freelist { #[derive(Clone, Copy)] pub enum ComputeCapacity { Blocks(usize) } } }
+mod super_ {
+    pub mod freelist { #[derive(Clone, Copy)] pub enum ComputeCapacity { Blocks(usize) } }
+    pub mod capacity { pub enum Site { LowerVa } pub fn refused(_: Site) -> i32 { super::super::ENOSPC } }
+}
 use super_ as sup;
+#[derive(Default)]
+struct Uat { evict_waits: Cell<usize> }
+impl Uat { fn note_evict_wait(&self, _: u64) { self.evict_waits.set(self.evict_waits.get() + 1); } }
 struct Admission<'a> { deadline: u64, check: &'a dyn Fn() -> Result }
 impl<'a> Admission<'a> {
     fn new(deadline: u64, check: &'a dyn Fn() -> Result) -> Self { Self { deadline, check } }
@@ -407,8 +422,7 @@ impl Backend {
         self.tries.borrow_mut().pop_front().unwrap_or(Err(ENOSPC))
     }
     /// The production wait checks its admission (deadline, signal) before reclaiming.
-    fn wait_channels(&self, _: u64, admission: &Admission<'_>, reclaim_backing: bool) -> Result {
-        assert!(reclaim_backing, "a SUBMIT short of lower range must reclaim idle pools");
+    fn wait_channels(&self, _: u64, admission: &Admission<'_>) -> Result {
         self.waits.set(self.waits.get() + 1);
         assert!(self.waits.get() < 100, "the reclaim must end at its deadline");
         NOW.fetch_add(300_000_000, Ordering::SeqCst);
@@ -423,15 +437,18 @@ fn run(tries: &[Result]) -> (Result, usize) {
     (result, backend.waits.get())
 }
 fn main() {
-    assert_eq!(run(&[Err(ENOSPC), Ok(())]), (Ok(()), 1), "a SUBMIT short of lower range must retry after reclaim");
-    let (result, waits) = run(&[]);
-    assert_eq!(result, Err(ENOSPC), "a range that stays short must refuse with ENOSPC");
+    assert_eq!(run(&[Err(EINPROGRESS), Ok(())]), (Ok(()), 1),
+        "a SUBMIT waiting for evicted windows must retry after the reclaim wait");
+    let (result, waits) = run(&[Err(EINPROGRESS); 64]);
+    assert_eq!(result, Err(ENOSPC), "evictions that do not finish must refuse with ENOSPC");
     assert!(waits <= 4, "the reclaim must end at its deadline");
+    assert_eq!(run(&[Err(ENOSPC), Ok(())]), (Err(ENOSPC), 0),
+        "a refusal (no idle windows make room) is final");
     assert_eq!(run(&[Err(EAGAIN), Ok(())]), (Ok(()), 0), "a stale lease must provision again at once");
     assert_eq!(run(&[Err(ENOMEM)]), (Err(ENOMEM), 0), "other failures are the SUBMIT's own");
     SIGNAL.store(true, Ordering::SeqCst);
-    assert_eq!(run(&[]).0, Err(ERESTARTSYS), "a signal ends the reclaim wait");
-    println!("PASS SUBMIT provisioning: reclaims and retries when short of lower range, refuses with ENOSPC at its deadline, provisions again after a recovery, and stops on a signal");
+    assert_eq!(run(&[Err(EINPROGRESS); 4]).0, Err(ERESTARTSYS), "a signal ends the reclaim wait");
+    println!("PASS SUBMIT provisioning: waits and retries while evicted windows go, refuses with ENOSPC at its deadline or when nothing can be evicted, provisions again after a recovery, and stops on a signal");
 }
 '''
     with tempfile.TemporaryDirectory(prefix='g17-provision-loop-') as tmp:
@@ -470,7 +487,7 @@ def main():
     parser.add_argument('--mutation', choices=['allocating-bind', 'allocating-graph', 'publication-allocates',
                                                'claim-after-provision', 'free-returned', 'bind-other-owner',
                                                'kit-needs-qid', 'keep-idle', 'return-before-unmap',
-                                               'submit-no-reclaim', 'reclaim-unbounded'])
+                                               'submit-no-reclaim', 'reclaim-unbounded', 'refusal-waits'])
     args = parser.parse_args()
     failures = check(sources(args.mutation))
     for f in failures:

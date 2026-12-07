@@ -10,9 +10,11 @@ in the scheduler's worker, where the pages were charged to no memory cgroup. Now
   any of its commands is queued, and holds the returned `RenderClaim` until all are; `Queue::enqueue`
   hands each render command's own claim (`Backend::claim_render`) to its `Packet`;
 - the G17 backend claims the context's pool there (`provision_render_pool`) and re-arms a vacant
-  one under `client.charging(..)`, after checking its preparation lease;
-- `RenderPool::claim` counts the claim under the backing lock and `RenderPool::vacate` keeps the
-  backing of a claimed pool, so no reclaim path empties it between SUBMIT and publication;
+  one in the context's live window under `client.charging(..)`, after checking its preparation
+  lease;
+- `RenderPool::claim` counts the claim in its storage under the backing lock and
+  `RenderStorage::vacate` keeps the backing of a claimed pool, so no reclaim path empties it
+  between SUBMIT and publication;
 - publication (`Context::render_pool`, `build_render_pair`) only takes the pool, and a vacant one
   there is EIO;
 - the other `ensure_backing` callers are the M5 paths (`if alloc.uat.is_m5()` / `prepare_pool_backing`).
@@ -57,16 +59,16 @@ def sources(mutation):
             '            BuildResources::new(firmware)?')
     elif mutation == 'publication-rearms':
         sub('context.rs', '                if !alloc.uat.is_m5() && pool.vacant() {',
-            '                if !alloc.uat.is_m5() {\n                    pool.ensure_backing(alloc, render_global, self.vm())?;\n                }\n                if false {')
+            '                if !alloc.uat.is_m5() {\n                    pool.ensure_backing(alloc, render_global, self.vm(), None)?;\n                }\n                if false {')
     elif mutation == 'pair-rearms':
         sub('runtime/render/prepare.rs', '                            return Err(EIO);',
             '                            return pool.ensure_backing(&Allocator { dev: &dev, uat: &resources.uat, '
-            'client: None }, &resources.global, self.context.vm());')
+            'client: None }, &resources.global, self.context.vm(), None);')
     elif mutation == 'unclaimed-vacate':
         sub('freelist.rs', '        if self.claims.load(Ordering::Acquire) != 0 {\n            return None;\n        }\n', '')
     elif mutation == 'claim-unlocked':
-        sub('freelist.rs', '        let _backing = self.storage.backing.lock();\n        self.claims.fetch_add(',
-            '        self.claims.fetch_add(')
+        sub('freelist.rs', '        let _backing = self.storage.backing.lock();\n        self.storage.claims.fetch_add(',
+            '        self.storage.claims.fetch_add(')
     elif mutation == 'claim-dropped':
         sub('queue/mod.rs', '            claim,\n            render_claim,\n        )?;', '            claim,\n            None,\n        )?;')
     return files
@@ -115,7 +117,7 @@ def check(files):
         failures.append('FAIL line 0: runtime/backend.rs: the G17 backend does not re-arm at SUBMIT')
 
     provision = fn_body(code['runtime/render/prepare.rs'], 'provision_render_pool') or ''
-    if 'client.charging(rearm)' not in provision or 'claim.pool().ensure_backing(' not in provision:
+    if 'client.charging(rearm)' not in provision or 'pool.ensure_backing(' not in provision:
         failures.append('FAIL line 0: runtime/render/prepare.rs: the SUBMIT re-arm is not charged to the client')
     if 'enter_preparation(' not in provision or not re.search(r'if !lease\.is_current\(\) \{\s*return Err\(EAGAIN\);', provision):
         failures.append('FAIL line 0: runtime/render/prepare.rs: the SUBMIT re-arm does not check its preparation lease')
@@ -128,7 +130,7 @@ def check(files):
         failures.append('FAIL line 0: context.rs: render_pool() re-arms at publication instead of failing a vacant pool')
     if 'claim_render_pool()' not in provision:
         failures.append('FAIL line 0: runtime/render/prepare.rs: the SUBMIT does not claim the render pool')
-    if 'pool.claim()' not in (fn_body(code['context.rs'], 'claim_render_pool') or ''):
+    if 'pool.claim(window.as_deref())' not in (fn_body(code['context.rs'], 'claim_render_pool') or ''):
         failures.append('FAIL line 0: context.rs: claim_render_pool() does not claim the pool')
 
     vacate = fn_body(code['freelist.rs'], 'vacate') or ''
@@ -136,7 +138,7 @@ def check(files):
     if guard < 0 or take < 0 or guard > take:
         failures.append('FAIL line 0: freelist.rs: vacate() empties a claimed pool')
     claim = fn_body(code['freelist.rs'], 'claim') or ''
-    lock, count = claim.find('self.storage.backing.lock()'), claim.find('self.claims.fetch_add(')
+    lock, count = claim.find('self.storage.backing.lock()'), claim.find('self.storage.claims.fetch_add(')
     if lock < 0 or count < 0 or lock > count:
         failures.append('FAIL line 0: freelist.rs: claim() is not counted under the backing lock')
 

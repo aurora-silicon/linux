@@ -498,7 +498,7 @@ impl Pair {
     ) -> Result<KBox<Self>> {
         let pool_pin = free_list.pin_id()?;
         if alloc.uat.is_m5() {
-            free_list.ensure_backing(alloc, context.vm(), context.vm())?;
+            free_list.ensure_backing(alloc, context.vm(), context.vm(), None)?;
         }
         if slot == 0
             || usize::from(slot) >= queues::RENDER_SLOTS
@@ -4166,7 +4166,7 @@ impl Pair {
     ) -> Result<PreparedBinding> {
         let pool_pin = free_list.pin_id()?;
         if alloc.uat.is_m5() {
-            free_list.ensure_backing(alloc, context.vm(), context.vm())?;
+            free_list.ensure_backing(alloc, context.vm(), context.vm(), None)?;
         }
         if !self.bindable(owner, &context)?
             || owner == 0

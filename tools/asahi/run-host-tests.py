@@ -544,7 +544,7 @@ ASAHI_TESTS = {
         '--mutation', ['allocating-bind', 'allocating-graph', 'publication-allocates',
                        'claim-after-provision', 'free-returned', 'bind-other-owner', 'kit-needs-qid',
                        'keep-idle', 'return-before-unmap', 'submit-no-reclaim',
-                       'reclaim-unbounded'], []),
+                       'reclaim-unbounded', 'refusal-waits'], []),
     'g17-m5-compute-poll-tests.py': [([], PASS)]
         + mutations('--mutation', ('poll-on-observed', 'poll-on-consumed'), []),
     'g17-render-rescan-storm-tests.py': [([], PASS)]
@@ -753,7 +753,8 @@ ASAHI_TESTS = {
                                    'grow-falls-back-to-sibling'), []),
     'g17-channel-wait-vacate-tests.py': [([], PASS)]
         + mutations('--mutation', ('evict-warm-on-occupancy-wait', 'skip-forced-on-occupancy-wait',
-                                   'rebind-wait-reclaims-backing', 'skip-undersized-same-vm-released',
+                                   'wait-skips-eviction', 'rebind-wait-skips-reclaim',
+                                   'skip-undersized-same-vm-released',
                                    'strand-stolen-undersized-same-vm', 'undersized-before-foreign'), []),
     'g17-compute-multi-channel-feature-tests.py': [([], PASS)]
         + mutations('--mutation', ('always-multi', 'never-multi', 'not-reported', 'per-board-gate',
@@ -891,6 +892,12 @@ ASAHI_TESTS = {
                        'window-in-band', 'band-over-window', 'create-reserves', 'unbudgeted-owner',
                        'budget-replaced', 'window-kept-at-close',
                        'window-kept-unpublished'], []),
+    'g17-lower-evict-tests.py': [([], PASS)] + mutations(
+        '--mutation', ['compute-busy-evicted', 'claimed-pool-evicted', 'claimed-spares-evicted',
+                       'render-claimed-evicted', 'render-unreleased-evicted', 'placement-unchecked',
+                       'scan-takes-pinned', 'claim-unpinned', 'pin-after-check', 'armed-pool-rewindowed',
+                       'lease-held-while-evicting', 'holder-not-set', 'holder-not-cleared-vacate',
+                       'holder-not-cleared-drop'], []),
     'asahi-drop-mappings-cleanup-tests.py': [(out(), PASS)] + mutations(
         '--mutation', ['skip-now-cleanup', 'skip-before-cleanup', 'cleanup-under-lock'], out()),
     'g17-submit-refusal-untouched-tests.py': [([], PASS)] + mutations(

@@ -231,7 +231,7 @@ impl ParkedPair {
     ) -> Result<Prepared> {
         let pool_pin = free_list.pin_id()?;
         if alloc.uat.is_m5() {
-            free_list.ensure_backing(alloc, context.vm(), context.vm())?;
+            free_list.ensure_backing(alloc, context.vm(), context.vm(), None)?;
         }
         if owner == 0 || !Arc::ptr_eq(&context, &first.context) || !context.is_current() {
             return Err(EINVAL);

@@ -266,47 +266,18 @@ def queue_tests(root, source):
     subprocess.run([str(root/'unused-render-guard-controls')],check=True)
 
 def lower_window_gate_tests(root, source):
+    # A refused free-list placement allocates nothing, so nothing gates its retries: a compute
+    # backing reserves its window before any page (Pages::new), and a SUBMIT places again only
+    # while evicted windows are on their way out (place_lower: EINPROGRESS), never after a
+    # refusal (ENOSPC is final).
     s=(source/'g17/freelist.rs').read_text()
-    start=s.index('static LOWER_FREED');end=s.index('pub(crate) struct Pages {')
-    gate=s[start:end]
-    fixture=root/'lower-window-gate-controls.rs'
-    fixture.write_text('''#![allow(dead_code)]
-use std::sync::atomic::{AtomicU64, Ordering};
-type Result<T=()> = std::result::Result<T,i32>;
-const ENOSPC:i32=-28;const ENOMEM:i32=-12;
-static CLOCK: AtomicU64 = AtomicU64::new(1_000_000_000);
-fn now_ns()->u64 {CLOCK.load(Ordering::Relaxed)}
-mod freelist {
-use super::*;
-'''+gate+'''
-pub(crate) fn freed() {LOWER_FREED.fetch_add(1, Ordering::AcqRel);}
-pub(crate) fn place<T>(size: usize, f: impl FnOnce() -> Result<T>) -> Result<T> {place_lower(size, f)}
-}
-use freelist::*;
-fn attempt(size:usize, result:Result<u32>, calls:&mut u32)->Result<u32> {place(size,||{*calls+=1;result})}
-fn main(){
- let mut calls=0;
- assert_eq!(attempt(100,Ok(1),&mut calls),Ok(1));assert_eq!(calls,1);assert!(!lower_pressure());
- assert_eq!(attempt(100,Err(ENOSPC),&mut calls),Err(ENOSPC));assert_eq!(calls,2);assert!(lower_pressure());
- for _ in 0..1000 {assert_eq!(attempt(100,Ok(1),&mut calls),Err(ENOSPC));}
- assert_eq!(attempt(200,Ok(1),&mut calls),Err(ENOSPC));
- assert_eq!(calls,2,"a refused size is not placed again while nothing was freed");
- assert_eq!(attempt(50,Err(ENOSPC),&mut calls),Err(ENOSPC));assert_eq!(calls,3,"a smaller size still probes");
- assert_eq!(attempt(60,Ok(1),&mut calls),Err(ENOSPC));assert_eq!(calls,3,"the smaller refusal now gates larger sizes");
- freed();assert!(!lower_pressure());
- assert_eq!(attempt(100,Err(ENOSPC),&mut calls),Err(ENOSPC));assert_eq!(calls,4,"freed backing lets a waiter retry");
- // One probe per interval across all callers, then the gate closes again.
- CLOCK.fetch_add(100_000_000,Ordering::Relaxed);
- assert_eq!(attempt(100,Err(ENOSPC),&mut calls),Err(ENOSPC));assert_eq!(calls,5);
- assert_eq!(attempt(100,Ok(1),&mut calls),Err(ENOSPC));assert_eq!(calls,5);
- CLOCK.fetch_add(100_000_000,Ordering::Relaxed);
- assert_eq!(attempt(100,Ok(7),&mut calls),Ok(7));assert_eq!(calls,6);assert!(!lower_pressure(),"a fitting placement clears pressure");
- assert_eq!(attempt(100,Err(ENOMEM),&mut calls),Err(ENOMEM));assert!(!lower_pressure(),"only window refusals gate");
- println!("lower window: refused free-list placements are not repeated until backing is freed or one probe per 100 ms");
-}
-''')
-    subprocess.run([os.environ.get('RUSTC','rustc'),'--edition=2021',str(fixture),'-o',str(root/'lower-window-gate-controls')],check=True)
-    subprocess.run([str(root/'lower-window-gate-controls')],check=True)
+    at=s.index('impl Pages {');new_fn=s[s.index('    fn new(',at):s.index('    fn from_backing(',at)]
+    assert new_fn.index('Window::reserve(') < new_fn.index('.place()') < new_fn.index('alloc.lower_in('), 'Pages::new'
+    r=(source/'g17/runtime.rs').read_text()
+    at=r.index('    fn place_lower<');body=r[at:r.index('\n    }\n',at)]
+    retried=re.findall(r'Err\(error\) if error == (\w+) => \{\n\s+evicting_since', body)
+    assert retried==['EINPROGRESS'], ('place_lower retries', retried)
+    print('lower window: a refused placement allocates nothing and only an eviction in progress is waited for')
 
 def watchdog_publication_guard_tests(source):
     # A packet still in publication (capacity or graph waits) must never reach

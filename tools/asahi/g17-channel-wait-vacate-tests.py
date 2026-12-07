@@ -4,11 +4,13 @@
 
 On G17 compute admission (`drivers/gpu/drm/asahi/g17/runtime.rs`):
 - `rebind_compute() == Err(ENOSPC)` is a channel-occupancy or forced-giveback
-  wait, not a backing-allocation failure. Passing `reclaim_backing = true`
-  made `reclaim_capacity()` call `vacate_idle_pools(..., cap = 0, now, expiry = 0)`
-  unconditionally, evicting unrelated warm idle compute pools (including on M5
-  where `lower_window_short()` is always false) and keeping `vacancy_pending()`
-  active across the global gate.
+  wait, not a backing-allocation failure. A capacity wait once took a
+  `reclaim_backing` flag that made `reclaim_capacity()` call
+  `vacate_idle_pools(..., cap = 0, now, expiry = 0)`, evicting unrelated warm
+  idle compute pools. No wait does that now: lower range is made by evicting
+  the windows an eviction scan chose (`Firmware::evict_lower_windows`, run by
+  every capacity wait that is not control-backpressured), and only a SUBMIT's
+  `place_lower()` waits for those (EINPROGRESS); publication never does.
 - Separating backing-pressure eviction from forced-release publication requires
   `rebind_compute()` to explicitly mark an undersized same-VM released or
   stolen pool via `require_fresh_backing()` (preferring foreign released pools
@@ -18,7 +20,7 @@ This test compiles production `compute_primary()`, `owner_has_sibling()`,
 `compute_queue_mut()`, `give_back_foreign()`, `rebind_compute()`,
 `bind_reusable()`, `vacate_idle_pools()`, and `reclaim_capacity()` from
 `drivers/gpu/drm/asahi/g17/runtime.rs` against host stubs and verifies every
-invariant plus six negative-control mutations.
+invariant plus seven negative-control mutations.
 """
 import argparse
 import os
@@ -44,29 +46,33 @@ def item(source, signature):
 
 MUTATIONS = {
     'evict-warm-on-occupancy-wait': (
-        '                    firmware.queues.vacate_idle_pools(\n'
-        '                        &firmware.init,\n'
-        '                        usize::MAX,\n'
-        '                        now_ns(),\n'
-        '                        u64::MAX,\n'
-        '                    )?',
-        '                    firmware.queues.vacate_idle_pools(&firmware.init, 0, now_ns(), 0)?',
+        '                let (published, _) = firmware.queues.vacate_idle_pools(\n'
+        '                    &firmware.init,\n'
+        '                    usize::MAX,\n'
+        '                    now_ns(),\n'
+        '                    u64::MAX,\n'
+        '                )?;',
+        '                let (published, _) = firmware.queues.vacate_idle_pools(&firmware.init, 0, now_ns(), 0)?;',
     ),
     'skip-forced-on-occupancy-wait': (
         '            if !firmware.render_control_backpressured() {',
-        '            if reclaim_backing && !firmware.render_control_backpressured() {',
+        '            if false && !firmware.render_control_backpressured() {',
     ),
-    'rebind-wait-reclaims-backing': (
+    'wait-skips-eviction': (
+        '                firmware.evict_lower_windows(&mut deferred)?;\n',
+        '',
+    ),
+    'rebind-wait-skips-reclaim': (
         '                        // Channel-occupancy or forced-giveback wait, not a backing allocation\n'
         '                        // failure: publish any marked releases without evicting warm idle pools.\n'
         '                        drop(state);\n'
         '                        drop(lease);\n'
-        '                        self.wait_channels(observed, admission, false)?;',
+        '                        self.wait_channels(observed, admission)?;',
         '                        // Channel-occupancy or forced-giveback wait, not a backing allocation\n'
         '                        // failure: publish any marked releases without evicting warm idle pools.\n'
         '                        drop(state);\n'
         '                        drop(lease);\n'
-        '                        self.wait_channels(observed, admission, true)?;',
+        '                        self.wait_release(&self.shared.channels, observed, admission)?;',
     ),
     'skip-undersized-same-vm-released': (
         '        if let Some(qid) = undersized {\n'
@@ -155,12 +161,14 @@ def render(mutation):
 
     build_fn = item(runtime, '    fn build_compute(')
     rebind_branch = build_fn[build_fn.index('rebind_compute('):build_fn.index('match rebound')]
-    rebind_passes_false = 'self.wait_channels(observed, admission, false)?;' in rebind_branch
-    # #3704 allocates a queue's backing in SUBMIT: its ENOSPC reclaims there, and a publication
-    # (build_compute()) waits only for channels and givebacks.
-    backing_sites_pass_true = ('admission, true)' not in build_fn
-                               and 'self.wait_channels(observed, &admission, true)'
-                               in item(runtime, '    fn provision_backing('))
+    rebind_passes_false = 'self.wait_channels(observed, admission)?;' in rebind_branch
+    # #3704 allocates a queue's backing in SUBMIT: lower range is placed there (place_lower(),
+    # which waits for evicted windows), and a publication (build_compute()) waits only for
+    # channels and givebacks.
+    backing_sites_pass_true = ('place_lower(' not in build_fn
+                               and 'self.place_lower(' in item(runtime, '    fn provision_backing(')
+                               and 'self.wait_channels(observed, &admission)'
+                               in item(runtime, '    fn place_lower<'))
 
     return (TEMPLATE
             .replace('@@REGISTRY_FNS@@', reg_fns)
@@ -385,9 +393,15 @@ struct Firmware {
     queues: Registry,
     primary: Primary,
     backpressured: bool,
+    evict_passes: usize,
 }
 impl Firmware {
     fn render_control_backpressured(&self) -> bool { self.backpressured }
+    // The targeted pass: gives up only what is placed in windows a scan chose.
+    fn evict_lower_windows(&mut self, _deferred: &mut DeferredBatch) -> Result {
+        self.evict_passes += 1;
+        Ok(())
+    }
 }
 
 struct Lease;
@@ -412,13 +426,12 @@ impl Shared { fn queue_events(&self) {} }
 
 struct Backend {
     shared: Shared,
-    lower_short: bool,
 }
 impl Backend {
 @@RECLAIM_FN@@
 }
 
-fn make_backend(queues: Vec<Queue>, lower_short: bool) -> Backend {
+fn make_backend(queues: Vec<Queue>, backpressured: bool) -> Backend {
     let entries = queues.into_iter().map(|q| Some(Entry::new(q))).collect();
     let fw = Firmware {
         recovery: Recovery,
@@ -430,7 +443,8 @@ fn make_backend(queues: Vec<Queue>, lower_short: bool) -> Backend {
             render_reclaimed: 0,
         },
         primary: Primary { notifies: AtomicUsize::new(0) },
-        backpressured: false,
+        backpressured,
+        evict_passes: 0,
     };
     Backend {
         shared: Shared {
@@ -439,27 +453,29 @@ fn make_backend(queues: Vec<Queue>, lower_short: bool) -> Backend {
             crashed: AtomicBool::new(false),
             channels: Channels { notifies: AtomicUsize::new(0) },
         },
-        lower_short,
     }
 }
 
 fn main() {
     assert!(@@REBIND_PASSES_FALSE@@,
-        "build_compute() rebind_compute()==ENOSPC must call wait_channels(..., false)");
+        "build_compute() rebind_compute()==ENOSPC must reclaim through wait_channels()");
     assert!(@@BACKING_SITES_PASS_TRUE@@,
-        "a backing-allocation ENOSPC (SUBMIT's provision_backing()) must call wait_channels(..., true), and build_compute() never");
+        "lower range is placed by SUBMIT's provision_backing() through place_lower(), which waits in wait_channels(), and build_compute() never");
 
     let adm = Admission(&());
 
-    // 1. Channel-occupancy wait (reclaim_backing=false) preserves warm idle compute pools.
-    for lower_short in [false, true] {
+    // 1. A capacity wait preserves warm idle compute pools: it runs only the targeted eviction
+    //    pass (unless control-backpressured), never a wholesale one.
+    for backpressured in [false, true] {
         let b = make_backend(vec![
             Queue::idle_released(10, 1, 16, 100),
             Queue::idle_released(11, 2, 16, 200),
-        ], lower_short);
-        assert!(!b.reclaim_capacity(&adm, false).unwrap());
+        ], backpressured);
+        assert!(!b.reclaim_capacity(&adm).unwrap());
         let st = b.shared.state.lock();
         let fw = st.as_deref().unwrap();
+        assert_eq!(fw.evict_passes, usize::from(!backpressured),
+            "a capacity wait must run the targeted eviction pass, and none while control is backpressured");
         assert_eq!(fw.primary.notifies.load(Ordering::SeqCst), 0,
             "occupancy wait must not notify control ring when nothing is forced");
         assert_eq!(fw.queues.render_reclaimed, 0,
@@ -471,7 +487,7 @@ fn main() {
         }
     }
 
-    // 2. Channel-occupancy wait (reclaim_backing=false) publishes ONLY forced (needs_fresh) releases.
+    // 2. A capacity wait publishes ONLY forced (needs_fresh) releases.
     {
         let mut forced = Queue::idle_released(11, 2, 16, 200);
         forced.require_fresh_backing();
@@ -479,7 +495,7 @@ fn main() {
             Queue::idle_released(10, 1, 16, 100),
             forced,
         ], false);
-        assert!(!b.reclaim_capacity(&adm, false).unwrap());
+        assert!(!b.reclaim_capacity(&adm).unwrap());
         let st = b.shared.state.lock();
         let fw = st.as_deref().unwrap();
         assert_eq!(fw.primary.notifies.load(Ordering::SeqCst), 1,
@@ -490,27 +506,8 @@ fn main() {
         assert!(q11.release_sent, "forced pool qid=11 must publish release immediately");
     }
 
-    // 3. Backing-pressure wait (reclaim_backing=true) still evicts warm idle compute pools.
-    {
-        let b = make_backend(vec![
-            Queue::idle_released(10, 1, 16, 100),
-            Queue::idle_released(11, 2, 16, 200),
-        ], true);
-        assert!(!b.reclaim_capacity(&adm, true).unwrap());
-        let st = b.shared.state.lock();
-        let fw = st.as_deref().unwrap();
-        assert_eq!(fw.primary.notifies.load(Ordering::SeqCst), 1,
-            "backing-pressure wait must publish warm compute evictions");
-        assert_eq!(fw.queues.render_reclaimed, 0,
-            "a render pool sits in its own window: no capacity wait reclaims it");
-        for entry in fw.queues.compute.iter().flatten() {
-            let q = entry.queue.as_deref().unwrap();
-            assert!(q.release_sent, "backing-pressure wait must vacate warm pool qid={}", q.qid);
-        }
-    }
-
     // 4. rebind_compute() marks an undersized same-VM released pool when no fresh QID fits,
-    //    and reclaim_capacity(false) then publishes its release immediately.
+    //    and reclaim_capacity() then publishes its release immediately.
     {
         let ctx_vm1 = Context::new(100, 1);
         let b = make_backend(vec![Queue::idle_released(10, 1, 8, 100)], false);
@@ -522,7 +519,7 @@ fn main() {
             assert!(q10.needs_fresh_backing(),
                 "undersized same-VM released pool must be marked needs_fresh_backing");
         }
-        assert!(!b.reclaim_capacity(&adm, false).unwrap());
+        assert!(!b.reclaim_capacity(&adm).unwrap());
         let st = b.shared.state.lock();
         let fw = st.as_deref().unwrap();
         let q10 = fw.queues.compute[0].as_ref().unwrap().queue.as_deref().unwrap();

@@ -1843,8 +1843,16 @@ pub(crate) struct KernelMapping(ManuallyDrop<mm::Node<(), KernelMappingInner>>);
 /// placed from its start upward; the small canonical lower objects from its end downward, in a
 /// band that only grows: by the queue-identity objects at boot and by each computing owner's
 /// budget ([`Uat::reserve_lower_budget`]). No window enters the band.
+///
+/// When no hole fits a window or the band's growth, an eviction scan takes idle windows, least
+/// recently used first ([`LowerLedger::evict_for`]): their owners give up what is placed in them
+/// and each span comes back once nothing is mapped there. Only when no set of idle windows makes
+/// room is the request refused.
 struct LowerLedger {
-    windows: mm::Allocator<(), ()>,
+    windows: mm::Allocator<(), Arc<WindowUse>>,
+    /// The node of every window whose span is not back yet: the ledger, not the owner, gives the
+    /// span back ([`LowerLedger::settle`]).
+    held: KVec<mm::Node<(), Arc<WindowUse>>>,
     /// Where the range starts: windows go up from here.
     start: u64,
     /// Where the band starts: windows end at or below it.
@@ -1854,28 +1862,183 @@ struct LowerLedger {
     window_bytes: u64,
     /// Requests refused for lack of a contiguous hole while enough bytes were free.
     refused_fragmented: u64,
+    /// Windows eviction scans took from their owners.
+    evictions: u64,
+    /// Requests that waited for evictions: how many, and the longest and total wait (ns).
+    evict_waits: u64,
+    evict_wait_max_ns: u64,
+    evict_wait_ns: u64,
+    /// A scan took a window since an eviction pass last found none taken
+    /// ([`Uat::evicting_render_windows`]).
+    evicting: bool,
+}
+
+const WINDOW_LIVE: u8 = 0;
+/// An eviction scan took the window: nothing is placed in it again, and its owner gives up what
+/// is ([`Uat::evicting_render_windows`]).
+const WINDOW_EVICTING: u8 = 1;
+/// Its owner dropped it.
+const WINDOW_DROPPED: u8 = 2;
+
+/// What a lower window's owner tells eviction scans, read without the owner's locks, and what is
+/// placed in it. Its span goes back once the window is no longer live and nothing is placed there.
+#[pin_data]
+pub(crate) struct WindowUse {
+    start: AtomicU64,
+    size: u64,
+    /// When the owner last used it (ns): scans take the least recently used first.
+    last_used: AtomicU64,
+    /// Work holding the window ([`WindowPin`]): a scan never takes it meanwhile.
+    pins: AtomicU32,
+    /// Backings mapped in the window ([`WindowPlacement`]).
+    placed: AtomicU32,
+    state: AtomicU8,
+    /// A render pool's storage placed in the window, for an eviction pass to vacate.
+    #[pin]
+    render: Mutex<Option<crate::g17::RenderHolder>>,
+}
+
+impl WindowUse {
+    fn new(size: u64) -> Result<Arc<Self>> {
+        Arc::pin_init(
+            try_pin_init!(Self {
+                start: AtomicU64::new(0),
+                size,
+                last_used: AtomicU64::new(crate::g17::now_ns()),
+                pins: AtomicU32::new(0),
+                placed: AtomicU32::new(0),
+                state: AtomicU8::new(WINDOW_LIVE),
+                render <- new_mutex!(None, "lower window render holder"),
+            }),
+            GFP_KERNEL,
+        )
+    }
+
+    fn range(&self) -> Range<u64> {
+        let start = self.start.load(Ordering::Relaxed);
+        start..start + self.size
+    }
+
+    fn touch(&self) {
+        self.last_used.store(crate::g17::now_ns(), Ordering::Relaxed);
+    }
+
+    /// Nothing may be placed in it any more: its span goes back once nothing is placed there.
+    fn closed(&self) -> bool {
+        self.state.load(Ordering::SeqCst) != WINDOW_LIVE
+    }
+
+    /// A scan may take it: not pinned, or already on its way out.
+    fn evictable(&self) -> bool {
+        self.closed() || self.pins.load(Ordering::Acquire) == 0
+    }
 }
 
 /// A span of the lower range below the band ([`Uat::reserve_lower_window`]) that only its owner
-/// places into, in the kernel lower VM and at the same addresses in its aliases' VMs. Dropping it
-/// gives the span back; the owner drops its mappings there first. The node is `None` only while
-/// it is dropped.
-pub(crate) struct LowerWindow(Option<mm::Node<(), ()>>, Arc<UatInner>);
+/// places into, in the kernel lower VM and at the same addresses in its aliases' VMs, each backing
+/// under a [`WindowPlacement`]. An eviction scan may take an idle one: nothing is placed in it
+/// again ([`Self::live`]). Dropping it gives the span back once nothing is placed there.
+pub(crate) struct LowerWindow(Arc<WindowUse>, Arc<UatInner>);
 
 impl LowerWindow {
     pub(crate) fn range(&self) -> Range<u64> {
-        self.0.as_ref().map_or(0..0, |node| node.start()..node.start() + node.size())
+        self.0.range()
+    }
+
+    /// No eviction scan took it: backing may still be placed in it.
+    pub(crate) fn live(&self) -> bool {
+        !self.0.closed()
+    }
+
+    /// An eviction scan took it: what is placed in it goes.
+    pub(crate) fn evicting(&self) -> bool {
+        self.0.state.load(Ordering::SeqCst) == WINDOW_EVICTING
+    }
+
+    /// The owner uses the window now (LRU stamp).
+    pub(crate) fn touch(&self) {
+        self.0.touch();
+    }
+
+    /// Keeps scans off the window while the result lives.
+    pub(crate) fn pin(&self) -> WindowPin {
+        self.0.pins.fetch_add(1, Ordering::AcqRel);
+        self.0.touch();
+        WindowPin(self.0.clone())
+    }
+
+    /// Counts a backing about to be mapped in the window until the result is dropped, after the
+    /// backing is unmapped. EAGAIN once an eviction scan took the window.
+    pub(crate) fn place(&self) -> Result<WindowPlacement> {
+        // Paired with the scan's store of EVICTING and load of `placed`: either it sees this
+        // placement, or this sees the window taken.
+        self.0.placed.fetch_add(1, Ordering::SeqCst);
+        let placement = WindowPlacement(self.0.clone(), self.1.clone());
+        if self.0.closed() {
+            return Err(EAGAIN);
+        }
+        self.0.touch();
+        Ok(placement)
+    }
+
+    /// An eviction pass found the window in use: it stays its owner's, as a used window.
+    pub(crate) fn keep(&self) {
+        self.1.keep_window(&self.0);
     }
 }
 
 impl Drop for LowerWindow {
     fn drop(&mut self) {
-        // Under the ledger lock, as a reservation: see LowerLedger::release_window.
-        let mut lower = self.1.lower.lock();
-        let Some(node) = self.0.take() else { return };
-        match Option::as_mut(&mut *lower) {
-            Some(ledger) => ledger.release_window(node),
-            None => drop(node),
+        self.0.state.store(WINDOW_DROPPED, Ordering::SeqCst);
+        self.1.settle_window(&self.0);
+    }
+}
+
+/// Work holding a window ([`LowerWindow::pin`]).
+pub(crate) struct WindowPin(Arc<WindowUse>);
+
+impl Drop for WindowPin {
+    fn drop(&mut self) {
+        self.0.touch();
+        self.0.pins.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// A backing mapped in a window ([`LowerWindow::place`]): dropped after the backing is unmapped.
+pub(crate) struct WindowPlacement(Arc<WindowUse>, Arc<UatInner>);
+
+impl WindowPlacement {
+    /// Names the render pool storage placed here, for an eviction pass to vacate
+    /// ([`Uat::evicting_render_windows`]); `None` forgets it.
+    pub(crate) fn hold_render(&self, holder: Option<crate::g17::RenderHolder>) {
+        *self.0.render.lock() = holder;
+    }
+}
+
+impl Drop for WindowPlacement {
+    fn drop(&mut self) {
+        if self.0.placed.fetch_sub(1, Ordering::SeqCst) == 1 && self.0.closed() {
+            self.1.settle_window(&self.0);
+        }
+    }
+}
+
+impl UatInner {
+    /// Gives a closed window's span back once nothing is placed in it.
+    fn settle_window(&self, window: &Arc<WindowUse>) {
+        if let Some(ledger) = Option::as_mut(&mut *self.lower.lock()) {
+            ledger.settle(window);
+        }
+    }
+
+    /// See [`LowerWindow::keep`].
+    fn keep_window(&self, window: &Arc<WindowUse>) {
+        let lower = self.lower.lock();
+        // Under the ledger lock, so the span is still held: the window is not given back meanwhile.
+        if lower.as_ref().is_some_and(|ledger| ledger.holds(window))
+            && window.state.compare_exchange(WINDOW_EVICTING, WINDOW_LIVE, Ordering::SeqCst, Ordering::Relaxed).is_ok()
+        {
+            window.touch();
         }
     }
 }
@@ -1886,44 +2049,120 @@ impl LowerLedger {
         let floor = range.end.checked_sub(fixed_bytes).filter(|&floor| floor > range.start).ok_or(EINVAL)?;
         Ok(Self {
             windows: mm::Allocator::new(range.start, range.end - range.start, ())?,
+            held: KVec::new(),
             start: range.start,
             floor,
             spare: 0,
             window_bytes: 0,
             refused_fragmented: 0,
+            evictions: 0,
+            evict_waits: 0,
+            evict_wait_max_ns: 0,
+            evict_wait_ns: 0,
+            evicting: false,
         })
     }
 
-    /// A window of `size` bytes below the band, lowest hole first: ENOSPC when no hole is left,
+    fn holds(&self, window: &Arc<WindowUse>) -> bool {
+        self.held.iter().any(|node| Arc::ptr_eq(node, window))
+    }
+
+    /// A window of `size` bytes below the band, lowest hole first. Without a hole, idle windows
+    /// are evicted for one: the window if their spans came back at once, else EINPROGRESS (ask
+    /// again once their owners gave them up). ENOSPC when no set of idle windows makes room,
     /// counted as fragmentation when enough bytes are free.
-    fn reserve_window(&mut self, size: u64) -> Result<mm::Node<(), ()>> {
-        let floor = self.floor;
-        match self.windows.insert_node_in_range((), size, UAT_PGSZ as u64, 0, self.start, floor, mm::InsertMode::Low) {
-            Ok(node) => {
-                self.window_bytes += size;
-                Ok(node)
-            }
-            Err(error) => {
-                if floor - self.start - self.window_bytes >= size {
-                    self.refused_fragmented += 1;
+    fn reserve_window(&mut self, size: u64) -> Result<Arc<WindowUse>> {
+        self.held.reserve(1, GFP_KERNEL)?;
+        let window = WindowUse::new(size)?;
+        let (start, floor) = (self.start, self.floor);
+        let inserted = match self.windows.insert_node_in_range(window.clone(), size, UAT_PGSZ as u64, 0, start, floor, mm::InsertMode::Low) {
+            Err(error) if error == ENOSPC => {
+                if !self.evict_for(size, start..floor)? {
+                    if floor - start - self.window_bytes >= size {
+                        self.refused_fragmented += 1;
+                    }
+                    return Err(ENOSPC);
                 }
-                Err(error)
+                // The scan's hole, if its windows' spans came back.
+                self.windows
+                    .insert_node_in_range(window.clone(), size, UAT_PGSZ as u64, 0, start, floor, mm::InsertMode::Evict)
+                    .map_err(|error| if error == ENOSPC { EINPROGRESS } else { error })?
             }
+            result => result?,
+        };
+        window.start.store(inserted.start(), Ordering::Relaxed);
+        self.window_bytes += size;
+        if self.held.push_within_capacity(inserted).is_err() {
+            unreachable!();
+        }
+        Ok(window)
+    }
+
+    /// Takes idle windows for a hole of `size` bytes in `range`, least recently used first, and
+    /// gives back at once the spans of those with nothing placed in them. Windows already on
+    /// their way out count first, as free. Whether a set of windows makes room; none is taken
+    /// if not.
+    fn evict_for(&mut self, size: u64, range: Range<u64>) -> Result<bool> {
+        if size > range.end.saturating_sub(range.start) {
+            return Ok(false);
+        }
+        let mut victims = KVec::new();
+        let found = {
+            let scan = self.windows.scan(size, UAT_PGSZ as u64, 0, range, mm::InsertMode::Evict)?;
+            // Keys are read once: owners change them meanwhile, and a sort needs a fixed order.
+            let mut candidates = KVec::new();
+            for node in scan.nodes()? {
+                if node.evictable() {
+                    candidates.push(((!node.closed(), node.last_used.load(Ordering::Relaxed)), node), GFP_KERNEL)?;
+                }
+            }
+            candidates.sort_unstable_by_key(|(key, _)| *key);
+            victims.reserve(candidates.len(), GFP_KERNEL)?;
+            let mut found = false;
+            for (_, node) in candidates.iter() {
+                if scan.add(node)? {
+                    found = true;
+                    break;
+                }
+            }
+            drop(candidates);
+            scan.finish(|node| {
+                if victims.push_within_capacity(Arc::clone(node)).is_err() {
+                    unreachable!();
+                }
+            });
+            found
+        };
+        if !found {
+            return Ok(false);
+        }
+        for window in victims.iter() {
+            // Paired with LowerWindow::place(): see there.
+            if window.state.compare_exchange(WINDOW_LIVE, WINDOW_EVICTING, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
+                self.evictions += 1;
+                self.evicting = true;
+            }
+            self.settle(window);
+        }
+        Ok(true)
+    }
+
+    /// Gives back the span of a window that is no longer live, once nothing is placed in it.
+    fn settle(&mut self, window: &Arc<WindowUse>) {
+        if !window.closed() || window.placed.load(Ordering::SeqCst) != 0 {
+            return;
+        }
+        if let Some(index) = self.held.iter().position(|node| Arc::ptr_eq(node, window)) {
+            let node = self.held.swap_remove(index);
+            self.window_bytes -= node.size();
+            drop(node);
         }
     }
 
-    /// Gives a window back: its node and its bytes together, so a reservation never sees the
-    /// bytes free while the node still holds the span, which it would refuse and count as
-    /// fragmentation.
-    fn release_window(&mut self, node: mm::Node<(), ()>) {
-        let size = node.size();
-        drop(node);
-        self.window_bytes -= size;
-    }
-
     /// `bytes` of the band for an owner, from spare band bytes first, else grown down into space
-    /// no window holds: ENOSPC when a window sits there or the range is used up. Returns the
-    /// band's new start if it grew.
+    /// no window holds, evicting idle windows there: EINPROGRESS while their spans are on their way
+    /// back, ENOSPC when a busy window sits there or the range is used up. Returns the band's new
+    /// start if it grew.
     fn reserve_budget(&mut self, bytes: u64) -> Result<Option<u64>> {
         if self.spare >= bytes {
             self.spare -= bytes;
@@ -1931,10 +2170,15 @@ impl LowerLedger {
         }
         let floor = self.floor.checked_sub(bytes - self.spare).filter(|&floor| floor >= self.start).ok_or(ENOSPC)?;
         if self.windows.first_overlap(floor..self.floor)?.is_some() {
-            if floor - self.start >= self.window_bytes {
-                self.refused_fragmented += 1;
+            if !self.evict_for(self.floor - floor, floor..self.floor)? {
+                if floor - self.start >= self.window_bytes {
+                    self.refused_fragmented += 1;
+                }
+                return Err(ENOSPC);
             }
-            return Err(ENOSPC);
+            if self.windows.first_overlap(floor..self.floor)?.is_some() {
+                return Err(EINPROGRESS);
+            }
         }
         self.spare = 0;
         self.floor = floor;
@@ -1945,6 +2189,35 @@ impl LowerLedger {
     fn release_budget(&mut self, bytes: u64) {
         self.spare += bytes;
     }
+
+    /// Render pool storage placed in windows evictions took. Forgets that any were taken once
+    /// none is still on its way out.
+    fn evicting_render(&mut self) -> Result<KVec<(Arc<WindowUse>, crate::g17::RenderHolder)>> {
+        let mut evicting = KVec::new();
+        let mut any = false;
+        for node in self.held.iter() {
+            if node.state.load(Ordering::SeqCst) == WINDOW_EVICTING {
+                any = true;
+                if let Some(holder) = node.render.lock().clone() {
+                    evicting.push((Arc::clone(node), holder), GFP_KERNEL)?;
+                }
+            }
+        }
+        self.evicting = any;
+        Ok(evicting)
+    }
+}
+
+/// The lower ledger's state for the capacity snapshot ([`Uat::lower_ledger`]).
+pub(crate) struct LowerSnapshot {
+    pub(crate) floor: u64,
+    pub(crate) spare: u64,
+    pub(crate) window_bytes: u64,
+    pub(crate) refused_fragmented: u64,
+    pub(crate) evictions: u64,
+    pub(crate) evict_waits: u64,
+    pub(crate) evict_wait_max_ns: u64,
+    pub(crate) evict_wait_ns: u64,
 }
 
 /// A computing owner's share of the band ([`Uat::reserve_lower_budget`]), held until it closes.
@@ -4644,19 +4917,50 @@ impl Uat {
     }
 
     /// Reserves `size` bytes below the band for one owner, lowest hole first, without mapping
-    /// anything: ENOSPC when no hole is left. Nothing else is placed there while the window lives.
+    /// anything. Without a hole, idle windows are evicted ([`LowerLedger::reserve_window`]):
+    /// EINPROGRESS until their owners gave them up, ENOSPC when none make room. Nothing else is
+    /// placed there while the window is live.
     pub(crate) fn reserve_lower_window(&self, size: u64) -> Result<LowerWindow> {
         if size == 0 || size % UAT_PGSZ as u64 != 0 {
             return Err(EINVAL);
         }
         let mut lower = self.inner.lower.lock();
         let ledger = Option::as_mut(&mut *lower).ok_or(ENODEV)?;
-        Ok(LowerWindow(Some(ledger.reserve_window(size)?), self.inner.clone()))
+        Ok(LowerWindow(ledger.reserve_window(size)?, self.inner.clone()))
+    }
+
+    /// Whether an eviction scan took windows that an eviction pass has yet to see given up.
+    pub(crate) fn lower_evicting(&self) -> bool {
+        self.inner.lower.lock().as_ref().is_some_and(|ledger| ledger.evicting)
+    }
+
+    /// The render pool storage placed in windows eviction scans took, for an eviction pass to
+    /// vacate ([`Self::keep_lower_window`] for one in use).
+    pub(crate) fn evicting_render_windows(&self) -> Result<KVec<(Arc<WindowUse>, crate::g17::RenderHolder)>> {
+        match Option::as_mut(&mut *self.inner.lower.lock()) {
+            Some(ledger) => ledger.evicting_render(),
+            None => Ok(KVec::new()),
+        }
+    }
+
+    /// See [`LowerWindow::keep`].
+    pub(crate) fn keep_lower_window(&self, window: &Arc<WindowUse>) {
+        self.inner.keep_window(window);
+    }
+
+    /// A request waited `ns` for evicted windows to come back, for the capacity snapshot.
+    pub(crate) fn note_evict_wait(&self, ns: u64) {
+        if let Some(ledger) = Option::as_mut(&mut *self.inner.lower.lock()) {
+            ledger.evict_waits += 1;
+            ledger.evict_wait_ns = ledger.evict_wait_ns.saturating_add(ns);
+            ledger.evict_wait_max_ns = ledger.evict_wait_max_ns.max(ns);
+        }
     }
 
     /// Takes `bytes` of the band for a computing owner's small objects, growing the band down into
-    /// space no window holds: ENOSPC when a window sits there or the range is used up. Given back
-    /// to the band (not to windows) when dropped.
+    /// space no window holds, evicting idle windows there (EINPROGRESS until they are given up):
+    /// ENOSPC when a busy window sits there or the range is used up. Given back to the band (not
+    /// to windows) when dropped.
     pub(crate) fn reserve_lower_budget(&self, bytes: u64) -> Result<LowerBudget> {
         let mut lower = self.inner.lower.lock();
         let ledger = Option::as_mut(&mut *lower).ok_or(ENODEV)?;
@@ -4666,11 +4970,17 @@ impl Uat {
         Ok(LowerBudget(bytes, self.inner.clone()))
     }
 
-    /// The split's state for the capacity snapshot: band start, spare band bytes, window bytes and
-    /// fragmentation refusals.
-    pub(crate) fn lower_ledger(&self) -> Option<(u64, u64, u64, u64)> {
-        self.inner.lower.lock().as_ref().map(|ledger| {
-            (ledger.floor, ledger.spare, ledger.window_bytes, ledger.refused_fragmented)
+    /// The split's state for the capacity snapshot.
+    pub(crate) fn lower_ledger(&self) -> Option<LowerSnapshot> {
+        self.inner.lower.lock().as_ref().map(|ledger| LowerSnapshot {
+            floor: ledger.floor,
+            spare: ledger.spare,
+            window_bytes: ledger.window_bytes,
+            refused_fragmented: ledger.refused_fragmented,
+            evictions: ledger.evictions,
+            evict_waits: ledger.evict_waits,
+            evict_wait_max_ns: ledger.evict_wait_max_ns,
+            evict_wait_ns: ledger.evict_wait_ns,
         })
     }
 
@@ -5109,6 +5419,16 @@ mod lower_ledger_tests {
         LowerLedger::new(BASE..BASE + 100 * MIB, 10 * MIB)
     }
 
+    /// What dropping its [`LowerWindow`] does.
+    fn give_back(ledger: &mut LowerLedger, window: &Arc<WindowUse>) {
+        window.state.store(WINDOW_DROPPED, Ordering::SeqCst);
+        ledger.settle(window);
+    }
+
+    fn busy(window: &Arc<WindowUse>) {
+        window.pins.fetch_add(1, Ordering::AcqRel);
+    }
+
     #[test]
     fn windows_go_lowest_first_and_never_into_the_band() -> Result {
         assert_eq!(LowerLedger::new(BASE..BASE + 10 * MIB, 10 * MIB).err(), Some(EINVAL));
@@ -5116,12 +5436,17 @@ mod lower_ledger_tests {
         assert_eq!(ledger.floor, BASE + 90 * MIB);
         let a = ledger.reserve_window(40 * MIB)?;
         let b = ledger.reserve_window(40 * MIB)?;
-        assert_eq!((a.start(), b.start()), (BASE, BASE + 40 * MIB));
-        // 10 MiB are left below the band: no 20 MiB window, and not for want of a hole.
+        assert_eq!((a.range().start, b.range().start), (BASE, BASE + 40 * MIB));
+        // 10 MiB are left below the band and both windows are busy: no 20 MiB window, and not
+        // for want of a hole.
+        busy(&a);
+        busy(&b);
         assert_eq!(ledger.reserve_window(20 * MIB).err(), Some(ENOSPC));
-        assert_eq!(ledger.refused_fragmented, 0);
+        assert_eq!((ledger.refused_fragmented, ledger.evictions), (0, 0));
+        // Nor one larger than the range below the band, idle windows or not.
+        assert_eq!(ledger.reserve_window(100 * MIB).err(), Some(ENOSPC));
         let c = ledger.reserve_window(10 * MIB)?;
-        assert_eq!(c.start() + c.size(), ledger.floor);
+        assert_eq!(c.range().end, ledger.floor);
         assert_eq!(ledger.window_bytes, 90 * MIB);
         Ok(())
     }
@@ -5132,33 +5457,76 @@ mod lower_ledger_tests {
         let a = ledger.reserve_window(30 * MIB)?;
         let b = ledger.reserve_window(30 * MIB)?;
         let c = ledger.reserve_window(30 * MIB)?;
-        let start = b.start();
+        let start = b.range().start;
         // Node and bytes go back together: the span is free for the next reservation at once.
-        ledger.release_window(b);
+        give_back(&mut ledger, &b);
         assert_eq!(ledger.window_bytes, 60 * MIB);
         let again = ledger.reserve_window(30 * MIB)?;
-        assert_eq!(again.start(), start);
-        assert_eq!(ledger.refused_fragmented, 0);
-        // 60 MiB free in two 30 MiB holes: a 40 MiB window is refused for fragmentation.
-        ledger.release_window(a);
-        ledger.release_window(c);
+        assert_eq!(again.range().start, start);
+        // 60 MiB free in two 30 MiB holes around a busy window: a 40 MiB window is refused for
+        // fragmentation.
+        give_back(&mut ledger, &a);
+        give_back(&mut ledger, &c);
+        busy(&again);
         assert_eq!(ledger.reserve_window(40 * MIB).err(), Some(ENOSPC));
         assert_eq!(ledger.refused_fragmented, 1);
-        ledger.release_window(again);
+        give_back(&mut ledger, &again);
         assert_eq!(ledger.window_bytes, 0);
-        assert_eq!(ledger.reserve_window(90 * MIB)?.start(), BASE);
+        assert_eq!(ledger.reserve_window(90 * MIB)?.range().start, BASE);
         Ok(())
     }
 
     #[test]
-    fn the_band_grows_only_into_free_space_and_reuses_closed_budgets() -> Result {
+    fn eviction_takes_the_least_recently_used_idle_windows() -> Result {
+        let mut ledger = ledger()?;
+        let windows = [
+            ledger.reserve_window(20 * MIB)?,
+            ledger.reserve_window(20 * MIB)?,
+            ledger.reserve_window(20 * MIB)?,
+            ledger.reserve_window(20 * MIB)?,
+        ];
+        // 10 MiB are left. Window 0 is busy; 3 was used least recently, then 1, then 2.
+        busy(&windows[0]);
+        for (window, used) in windows.iter().zip([0, 20, 30, 10]) {
+            window.last_used.store(used, Ordering::Relaxed);
+        }
+        // A 20 MiB window takes 3, whose span comes back at once (nothing placed in it).
+        let fresh = ledger.reserve_window(20 * MIB)?;
+        assert_eq!(fresh.range(), windows[3].range());
+        assert!(windows[3].closed());
+        assert_eq!((ledger.evictions, ledger.refused_fragmented), (1, 0));
+        // 40 MiB need two neighbours: 1 and 2 (3's span is taken again, 0 is busy). With
+        // backing placed in 1, its span comes back only once that is unmapped.
+        windows[1].placed.fetch_add(1, Ordering::SeqCst);
+        fresh.pins.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(ledger.reserve_window(40 * MIB).err(), Some(EINPROGRESS));
+        assert!(windows[1].closed() && windows[2].closed() && !windows[0].closed());
+        assert_eq!(ledger.evictions, 3);
+        // Asking again takes no more windows: those on their way out count as free.
+        assert_eq!(ledger.reserve_window(40 * MIB).err(), Some(EINPROGRESS));
+        assert_eq!(ledger.evictions, 3);
+        windows[1].placed.fetch_sub(1, Ordering::SeqCst);
+        ledger.settle(&windows[1]);
+        let taken = ledger.reserve_window(40 * MIB)?;
+        assert_eq!(taken.range().start, windows[1].range().start);
+        // Everything left is busy: real exhaustion.
+        busy(&taken);
+        assert_eq!(ledger.reserve_window(20 * MIB).err(), Some(ENOSPC));
+        assert_eq!(ledger.evictions, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn the_band_grows_into_free_space_or_evicted_windows_and_reuses_closed_budgets() -> Result {
         let mut ledger = ledger()?;
         // The band grows down into space no window holds.
         assert_eq!(ledger.reserve_budget(5 * MIB)?, Some(BASE + 85 * MIB));
         // A window ends where the band now starts.
         let window = ledger.reserve_window(85 * MIB)?;
-        assert_eq!(window.start() + window.size(), ledger.floor);
-        // No room below: refused, and it is not fragmentation (no bytes are free).
+        assert_eq!(window.range().end, ledger.floor);
+        // No room below and the window is busy: refused, and it is not fragmentation (no bytes
+        // are free).
+        busy(&window);
         assert_eq!(ledger.reserve_budget(MIB).err(), Some(ENOSPC));
         assert_eq!(ledger.refused_fragmented, 0);
         // A closed owner's budget stays in the band for the next owner, which grows nothing.
@@ -5166,15 +5534,186 @@ mod lower_ledger_tests {
         assert_eq!(ledger.reserve_budget(3 * MIB)?, None);
         assert_eq!(ledger.reserve_budget(2 * MIB)?, None);
         assert_eq!(ledger.floor, BASE + 85 * MIB);
-        // A window in the way refuses growth; with enough bytes free that is fragmentation.
-        ledger.release_window(window);
+        // A busy window in the way refuses growth; with enough bytes free that is fragmentation.
+        give_back(&mut ledger, &window);
         let low = ledger.reserve_window(10 * MIB)?;
         let high = ledger.reserve_window(70 * MIB)?;
-        ledger.release_window(low);
+        give_back(&mut ledger, &low);
+        busy(&high);
         assert_eq!(ledger.reserve_budget(10 * MIB).err(), Some(ENOSPC));
         assert_eq!(ledger.refused_fragmented, 1);
-        ledger.release_window(high);
+        // Idle, it is evicted for the growth, which waits while backing is placed in it.
+        high.pins.fetch_sub(1, Ordering::AcqRel);
+        high.placed.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(ledger.reserve_budget(10 * MIB).err(), Some(EINPROGRESS));
+        assert_eq!(ledger.evictions, 1);
+        high.placed.fetch_sub(1, Ordering::SeqCst);
+        ledger.settle(&high);
+        assert_eq!(ledger.reserve_budget(10 * MIB)?, Some(BASE + 75 * MIB));
+        assert_eq!(ledger.window_bytes, 0);
         Ok(())
+    }
+
+    /// One owner of the churn below: a render context's window or a compute backing's.
+    struct Owner {
+        window: Arc<WindowUse>,
+        placed: bool,
+    }
+
+    /// No set of idle windows makes a hole of `size` in `range`: with every idle window gone, the
+    /// gaps between the busy ones (and the range's ends) are all smaller.
+    fn only_busy_windows_in_the_way(ledger: &LowerLedger, range: Range<u64>, size: u64) -> Result<bool> {
+        let mut busy = KVec::new();
+        for node in ledger.held.iter() {
+            let span = node.start()..node.start() + node.size();
+            if !node.evictable() && span.start < range.end && span.end > range.start {
+                busy.push(span, GFP_KERNEL)?;
+            }
+        }
+        busy.sort_unstable_by_key(|span| span.start);
+        let mut at = range.start;
+        for span in busy.iter() {
+            if span.start.saturating_sub(at) >= size {
+                return Ok(false);
+            }
+            at = at.max(span.end);
+        }
+        Ok(range.end.saturating_sub(at) < size)
+    }
+
+    /// The pattern of the Mesa -j10 robustness repro (`dEQP-VK.robustness.*` in ten processes),
+    /// replayed on a lower range of the M4 Pro's size: render contexts take a 46 MiB window at
+    /// their first SUBMIT, computing owners a band budget and small compute backings; owners go
+    /// idle, come back, and close in an interleaved order. Whatever the order, a request is refused
+    /// only when busy windows leave no room, an evicted window's span comes back once its owner
+    /// unmaps it, and spans never overlap each other or the band.
+    #[test]
+    fn churn_is_refused_only_when_busy_windows_leave_no_room() -> Result {
+        const PAGE: u64 = UAT_PGSZ as u64;
+        let mut ledger = LowerLedger::new(BASE..BASE + 1984 * MIB, 64 * MIB)?;
+        let mut owners: KVec<Owner> = KVec::new();
+        let mut seed: u32 = 0x9e37_79b9;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let (mut refused, mut waited) = (0u32, 0u32);
+        for _ in 0..6000 {
+            let roll = random();
+            let pick = (roll >> 8) as usize;
+            match roll % 10 {
+                // A context renders for the first time, or an owner provisions compute backing.
+                0..=3 => {
+                    let size = if roll & 0x10 != 0 { 46 * MIB + PAGE } else { 3 * MIB + PAGE };
+                    if roll & 0xe0 == 0xe0 {
+                        // A new computing owner's band budget comes first.
+                        loop {
+                            match ledger.reserve_budget(MIB) {
+                                Err(error) if error == EINPROGRESS => {
+                                    waited += 1;
+                                    unmap_evicted(&mut ledger, &mut owners);
+                                }
+                                Err(error) if error == ENOSPC => {
+                                    let floor = ledger.floor;
+                                    assert!(floor - MIB < ledger.start
+                                        || only_busy_windows_in_the_way(&ledger, floor - MIB..floor, MIB)?);
+                                    refused += 1;
+                                    break;
+                                }
+                                result => {
+                                    result?;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    loop {
+                        match ledger.reserve_window(size) {
+                            Ok(window) => {
+                                window.pins.fetch_add(1, Ordering::AcqRel);
+                                window.placed.fetch_add(1, Ordering::SeqCst);
+                                owners.push(Owner { window, placed: true }, GFP_KERNEL)?;
+                                break;
+                            }
+                            Err(error) if error == EINPROGRESS => {
+                                waited += 1;
+                                unmap_evicted(&mut ledger, &mut owners);
+                            }
+                            Err(error) if error == ENOSPC => {
+                                let range = ledger.start..ledger.floor;
+                                assert!(only_busy_windows_in_the_way(&ledger, range, size)?);
+                                refused += 1;
+                                break;
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                }
+                // An owner goes idle.
+                4..=6 if !owners.is_empty() => {
+                    let owner = &owners[pick % owners.len()];
+                    if owner.window.pins.load(Ordering::Acquire) != 0 {
+                        owner.window.pins.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+                // An idle owner comes back: in its own window, unless an eviction took it.
+                7 if !owners.is_empty() => {
+                    let index = pick % owners.len();
+                    if owners[index].window.closed() {
+                        let owner = owners.swap_remove(index);
+                        close(&mut ledger, owner);
+                    } else {
+                        owners[index].window.pins.fetch_add(1, Ordering::AcqRel);
+                    }
+                }
+                // An owner closes.
+                8..=9 if !owners.is_empty() => {
+                    let owner = owners.swap_remove(pick % owners.len());
+                    close(&mut ledger, owner);
+                }
+                _ => {}
+            }
+            // No scan took a window work holds.
+            for owner in owners.iter() {
+                assert!(owner.window.pins.load(Ordering::Acquire) == 0 || !owner.window.closed());
+            }
+            // Held spans are disjoint, below the band, and add up to the window bytes.
+            let mut spans = KVec::new();
+            for node in ledger.held.iter() {
+                spans.push(node.start()..node.start() + node.size(), GFP_KERNEL)?;
+            }
+            spans.sort_unstable_by_key(|span| span.start);
+            let mut bytes = 0;
+            for (index, span) in spans.iter().enumerate() {
+                assert!(span.start >= ledger.start && span.end <= ledger.floor);
+                assert!(index == 0 || spans[index - 1].end <= span.start);
+                bytes += span.end - span.start;
+            }
+            assert_eq!(bytes, ledger.window_bytes);
+        }
+        // The replay reaches every path: evictions, waits for unmapping, and real refusals.
+        assert!(ledger.evictions > 0 && waited > 0 && refused > 0);
+        Ok(())
+    }
+
+    /// Owners of evicted windows unmap what they placed there, as an eviction pass has them do.
+    fn unmap_evicted(ledger: &mut LowerLedger, owners: &mut KVec<Owner>) {
+        for owner in owners.iter_mut() {
+            if owner.placed && owner.window.closed() {
+                owner.placed = false;
+                owner.window.placed.fetch_sub(1, Ordering::SeqCst);
+                ledger.settle(&owner.window);
+            }
+        }
+    }
+
+    fn close(ledger: &mut LowerLedger, owner: Owner) {
+        if owner.placed {
+            owner.window.placed.fetch_sub(1, Ordering::SeqCst);
+        }
+        give_back(ledger, &owner.window);
     }
 }
 

@@ -465,14 +465,14 @@ pub(crate) trait Backend: Send + Sync {
     /// Validate compute sizing without reserving a physical channel. Queued
     /// commands may wait on a host signal submitted after this ioctl returns.
     fn ensure_compute(&self, command: &super::command::Validated) -> Result;
-    /// Reserve the render pool window of a context that has none, at its render SUBMIT.
-    fn reserve_render_window(&self) -> Result { Ok(()) }
-    /// Allocate what a render command's publication would need and its client's earlier
-    /// publications gave back under memory pressure, so a refusal is this SUBMIT's.
+    /// Allocate what a render command's publication would need (a NEO context's render window)
+    /// and its client's earlier publications gave back under memory pressure, so a refusal is
+    /// this SUBMIT's.
     /// Called once per submission, before any of its commands is queued; the claim keeps what it
     /// provisioned until every command holds its own ([`Self::claim_render`]).
     fn provision_render(&self) -> Result<Option<super::freelist::RenderClaim>> { Ok(None) }
-    /// A render command's claim on its context's armed pool ([`Self::provision_render`]).
+    /// A render command's claim on its context's armed pool and window
+    /// ([`Self::provision_render`]).
     fn claim_render(&self) -> Option<super::freelist::RenderClaim> { None }
     fn render_scs_blocks(&self, pages: [u16; 2]) -> Result<usize> {
         if pages != [0; 2] { return Err(EINVAL); }

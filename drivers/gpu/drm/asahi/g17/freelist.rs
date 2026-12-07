@@ -310,16 +310,18 @@ enum PageLayout {
     M5(super::fw::m5::pool::PoolGeometry),
 }
 
-/// A span of the lower pool region that one free-list backing is placed in
-/// ([`mmu::Uat::reserve_lower_window`]). Giving one back may let a refused
-/// placement fit ([`lower_pressure`]). `None` only while it is dropped.
-pub(crate) struct Window(Option<mmu::LowerWindow>);
+/// A span of the lower pool region that free-list backing is placed in
+/// ([`mmu::Uat::reserve_lower_window`]): a compute backing's own, or a render context's, which
+/// holds one backing at a time. An eviction scan may take an idle one; its owner then reserves
+/// another before it places backing again.
+pub(crate) struct Window(mmu::LowerWindow);
 
 impl Window {
-    /// The span for backing of `size` bytes and its guard page.
+    /// The span for backing of `size` bytes and its guard page. EINPROGRESS while idle windows
+    /// evicted for it are on their way out; ENOSPC (counted) when none can be.
     pub(crate) fn reserve(uat: &mmu::Uat, size: usize) -> Result<Self> {
         let span = size.checked_add(mmu::UAT_PGSZ).ok_or(EOVERFLOW)? as u64;
-        uat.reserve_lower_window(span).map(|window| Self(Some(window))).map_err(|error| {
+        uat.reserve_lower_window(span).map(Self).map_err(|error| {
             if error == ENOSPC { super::capacity::refused(super::capacity::Site::LowerVa) } else { error }
         })
     }
@@ -331,15 +333,14 @@ impl Window {
         blocks.checked_mul(FREE_LIST_BLOCK_SIZE).and_then(|bytes| bytes.checked_add(TABLE_SIZE)).ok_or(EOVERFLOW)
     }
     pub(crate) fn range(&self) -> core::ops::Range<u64> {
-        self.0.as_ref().map_or(0..0, mmu::LowerWindow::range)
+        self.0.range()
     }
-}
-
-impl Drop for Window {
-    fn drop(&mut self) {
-        // Free the span first: a refused placement that sees this may retry into it.
-        drop(self.0.take());
-        LOWER_FREED.fetch_add(1, Ordering::AcqRel);
+    /// No eviction took it: backing may be placed in it.
+    pub(crate) fn live(&self) -> bool {
+        self.0.live()
+    }
+    pub(crate) fn pin(&self) -> mmu::WindowPin {
+        self.0.pin()
     }
 }
 
@@ -395,69 +396,15 @@ pub(super) fn owner_lower_bytes(operand_bytes: usize) -> u64 {
     ((1 + RINGS) * DESCRIPTOR_RING_LOWER_BYTES + KIT_LOWER_BYTES + operand_bytes + mmu::UAT_PGSZ) as u64
 }
 
-/// Free-list backing is by far the largest user of the shared lower GPU VA
-/// window, and placing it populates every page before the window is searched.
-/// After a refused placement, builders waiting for capacity would allocate and
-/// free tens of MiB per attempt while nothing in the window changed. A refused
-/// size is therefore refused again without allocating until free-list backing
-/// is freed, except for one probe per interval across all callers.
-static LOWER_FREED: AtomicU64 = AtomicU64::new(0);
-/// `LOWER_FREED + 1` at the latest refusal, or zero after a placement fits.
-static LOWER_REFUSED: AtomicU64 = AtomicU64::new(0);
-static LOWER_REFUSED_SIZE: AtomicU64 = AtomicU64::new(0);
-static LOWER_PROBE_AT: AtomicU64 = AtomicU64::new(0);
-const LOWER_PROBE_NS: u64 = 100_000_000;
-
-/// The window refused free-list backing and nothing was freed since.
-pub(crate) fn lower_pressure() -> bool {
-    let refused = LOWER_REFUSED.load(Ordering::Acquire);
-    refused != 0 && refused == LOWER_FREED.load(Ordering::Acquire).wrapping_add(1)
-}
-
-/// Place free-list backing of `size` bytes unless the same or a smaller size
-/// was refused with nothing freed since; `place` allocates and maps it.
-fn place_lower<T>(size: usize, place: impl FnOnce() -> Result<T>) -> Result<T> {
-    let size = size as u64;
-    if lower_pressure() && size >= LOWER_REFUSED_SIZE.load(Ordering::Relaxed) {
-        let now = super::now_ns();
-        let at = LOWER_PROBE_AT.load(Ordering::Relaxed);
-        if now < at
-            || LOWER_PROBE_AT
-                .compare_exchange(at, now + LOWER_PROBE_NS, Ordering::AcqRel, Ordering::Relaxed)
-                .is_err()
-        {
-            return Err(ENOSPC);
-        }
-    }
-    match place() {
-        Err(error) if error == ENOSPC => {
-            LOWER_REFUSED_SIZE.store(size, Ordering::Relaxed);
-            LOWER_PROBE_AT.store(super::now_ns() + LOWER_PROBE_NS, Ordering::Relaxed);
-            LOWER_REFUSED.store(
-                LOWER_FREED.load(Ordering::Acquire).wrapping_add(1),
-                Ordering::Release,
-            );
-            Err(error)
-        }
-        Ok(placed) => {
-            if size >= LOWER_REFUSED_SIZE.load(Ordering::Relaxed) {
-                LOWER_REFUSED.store(0, Ordering::Release);
-            }
-            Ok(placed)
-        }
-        Err(error) => Err(error),
-    }
-}
-
 pub(crate) struct Pages {
     backing: KernelObject,
     layout: PageLayout,
     /// The charge of an M5 backing sized by a client's request, released with it. It is the
     /// backing's only count: the backing itself is not counted as kernel memory.
     charge: Option<crate::memacct::Charge>,
-    /// A NEO compute backing's own window, given back after the backing is unmapped. A render
-    /// backing is placed in its pool's window instead ([`RenderPool`]).
-    _window: Option<Window>,
+    /// A NEO compute backing's own window and its placement there, given back after the backing
+    /// is unmapped. A render backing is placed in its context's window instead ([`RenderPool`]).
+    window: Option<(mmu::WindowPlacement, Window)>,
 }
 impl super::queue::compute::reserve::Capacity for Pages {
     fn fits(&self, required: ComputeCapacity) -> bool {
@@ -475,9 +422,12 @@ impl super::queue::compute::reserve::Capacity for Pages {
 
 impl Pages {
     /// Compute backing in a window of its own, reserved before any page is allocated.
+    /// EINPROGRESS while windows evicted for it are on their way out.
     fn new(alloc: &Allocator<'_>, blocks: usize, runs: RunLayout) -> Result<Self> {
         let size = TABLE_SIZE + blocks * FREE_LIST_BLOCK_SIZE;
-        let window = place_lower(size, || Window::reserve(alloc.uat, size))?;
+        let window = Window::reserve(alloc.uat, size)?;
+        // A scan may have taken the fresh window already: ask again.
+        let placement = window.0.place().map_err(|_| EINPROGRESS)?;
         let backing = alloc.lower_in(
             window.range(),
             size,
@@ -485,18 +435,34 @@ impl Pages {
             mmu::PROT_GPU_SHARED_RW,
             CpuMap::WriteCombined,
         )?;
-        Self::from_backing(backing, blocks, runs, Some(window))
+        Self::from_backing(backing, blocks, runs, Some((placement, window)))
     }
     fn from_backing(mut backing: KernelObject, blocks: usize, runs: RunLayout,
-        window: Option<Window>) -> Result<Self> {
+        window: Option<(mmu::WindowPlacement, Window)>) -> Result<Self> {
         let base = backing.gpu_va();
         backing.initialize::<PoolTables>(0, |tables| tables.init(base, blocks, runs))?;
         Ok(Self {
             backing,
             layout: PageLayout::Neo { blocks, runs },
             charge: None,
-            _window: window,
+            window,
         })
+    }
+    /// An eviction took this compute backing's window: it is freed, not kept.
+    pub(crate) fn window_evicting(&self) -> bool {
+        self.window.as_ref().is_some_and(|(_, window)| window.0.evicting())
+    }
+    /// The backing is in use (LRU stamp of its window).
+    pub(crate) fn touch(&self) {
+        if let Some((_, window)) = &self.window {
+            window.0.touch();
+        }
+    }
+    /// An eviction pass found this backing in use: it keeps its window.
+    pub(crate) fn keep_window(&self) {
+        if let Some((_, window)) = &self.window {
+            window.0.keep();
+        }
     }
     /// Fresh compute backing at the admitted capacity, built off-lock, in the
     /// capacity's family format.
@@ -546,7 +512,7 @@ impl Pages {
             None => (alloc.lower(size, mmu::UAT_PGSZ as u64,
                 mmu::PROT_GPU_SHARED_RW, CpuMap::WriteCombined)?, None),
         };
-        let mut pages = Self { backing, layout: PageLayout::M5(geometry), charge, _window: None };
+        let mut pages = Self { backing, layout: PageLayout::M5(geometry), charge, window: None };
         pages.populate_m5()?;
         Ok(pages)
     }
@@ -663,29 +629,32 @@ pub(crate) struct RenderBacking {
     _client: mmu::KernelMapping,
     _global: Option<mmu::KernelMapping>,
     pages: Pages,
-    /// A NEO pool's window, kept until this backing, also a vacated one still to be dropped, is
-    /// unmapped from it.
-    _window: Option<Arc<Window>>,
+    /// A NEO backing's place in its context's window, given back once this backing, also a
+    /// vacated one still to be dropped, is unmapped from it.
+    placement: Option<mmu::WindowPlacement>,
 }
 
 impl RenderBacking {
     fn into_pages(self) -> Pages {
-        let Self { _client, _global, pages, _window } = self;
+        let Self { _client, _global, pages, placement } = self;
         drop(_client);
         drop(_global);
+        drop(placement);
         pages
     }
-    /// Fresh populated backing in the pool's `window`, built without the device mutex.
+    /// Fresh populated backing in its context's `window`, built without the device mutex.
+    /// EAGAIN once an eviction took the window.
     pub(crate) fn new(
         alloc: &Allocator<'_>,
         render_global: &mmu::Vm,
         client: &mmu::Vm,
         blocks: usize,
-        window: &Arc<Window>,
+        window: &Window,
     ) -> Result<Self> {
         if blocks < RENDER_BLOCKS || blocks > PAGE_LIST_SIZE / (FREE_LIST_BLOCK_PAGES as usize * 8) {
             return Err(EINVAL);
         }
+        let placement = window.0.place()?;
         let size = TABLE_SIZE + blocks * FREE_LIST_BLOCK_SIZE;
         let (backing, [global, client]) = alloc.lower_with_aliases(
             window.range(),
@@ -700,8 +669,15 @@ impl RenderBacking {
             _client: client,
             _global: Some(global),
             pages,
-            _window: Some(window.clone()),
+            placement: Some(placement),
         })
+    }
+    /// Names `storage`, where this backing is installed, to eviction passes; `None` forgets it,
+    /// as the backing leaves the storage.
+    fn hold(&self, holder: Option<RenderHolder>) {
+        if let Some(placement) = &self.placement {
+            placement.hold_render(holder);
+        }
     }
     /// Fresh M5 backing, aliased into the client VM only: M5 firmware uses
     /// the canonical and client mappings of these pages.
@@ -709,7 +685,7 @@ impl RenderBacking {
         geometry: super::fw::m5::pool::PoolGeometry) -> Result<Self> {
         let mut pages = Pages::m5(alloc, geometry, client.memory_client())?;
         let client = pages.map_client(client)?;
-        Ok(Self { _client: client, _global: None, pages, _window: None })
+        Ok(Self { _client: client, _global: None, pages, placement: None })
     }
 }
 
@@ -720,6 +696,9 @@ struct RenderStorage {
     #[pin]
     spare: Mutex<Option<Pages>>,
     page_list: AtomicU64,
+    /// Render commands between their SUBMIT and their drop ([`RenderClaim`]): while any, the
+    /// backing is not vacated.
+    claims: AtomicU32,
     /// Vacated backings not unmapped yet ([`VacatedRender`]), changed under `backing`. A NEO
     /// pool's window holds one backing, so a re-arm waits for them.
     unmapping: AtomicU64,
@@ -734,6 +713,7 @@ impl RenderStorage {
             backing <- new_mutex!(backing, "G17 render pool backing"),
             spare <- new_mutex!(None, "G17 render pool spare"),
             page_list: AtomicU64::new(address),
+            claims: AtomicU32::new(0),
             unmapping: AtomicU64::new(0),
             unmapped <- new_condvar!("G17 render pool unmapped"),
         }), GFP_KERNEL)
@@ -755,6 +735,43 @@ impl RenderStorage {
             }
         }
         Ok(())
+    }
+
+    /// See [`RenderPool::vacate`].
+    fn vacate(self: &Arc<Self>) -> Option<VacatedRender> {
+        let mut backing = self.backing.lock();
+        if self.claims.load(Ordering::Acquire) != 0 {
+            return None;
+        }
+        let vacated = backing.take()?;
+        // The window no longer names this storage: nothing it holds refers back to it.
+        vacated.hold(None);
+        self.page_list.store(0, Ordering::Release);
+        self.unmapping.fetch_add(1, Ordering::Relaxed);
+        Some(VacatedRender { backing: Some(vacated), storage: self.clone() })
+    }
+}
+
+/// The render pool storage placed in a context's window, for eviction passes
+/// ([`mmu::Uat::evicting_render_windows`]): named while a backing is installed there.
+#[derive(Clone)]
+pub(crate) struct RenderHolder {
+    storage: Arc<RenderStorage>,
+    slot: u16,
+}
+
+impl RenderHolder {
+    /// The pool's identity slot, whose free-list lease must be released before a vacate.
+    pub(crate) fn slot(&self) -> u16 {
+        self.slot
+    }
+    /// A render command holds the pool.
+    pub(crate) fn claimed(&self) -> bool {
+        self.storage.claims.load(Ordering::Acquire) != 0
+    }
+    /// As [`RenderPool::vacate`].
+    pub(crate) fn vacate(&self) -> Option<VacatedRender> {
+        self.storage.vacate()
     }
 }
 
@@ -792,34 +809,52 @@ pub(crate) struct RenderPool {
     client_residency: Option<Arc<mmu::ResidencyGate>>,
     /// The one VM (`mmu::Vm::id`) this pool's backing is aliased into.
     client_vm: u64,
-    /// Render commands between their SUBMIT and their drop ([`RenderClaim`]): while any, the
-    /// backing is not vacated.
-    claims: AtomicU32,
     control: KernelObject,
     state: KernelObject,
     served: AtomicBool,
     serial: u64,
     id: RenderId,
     layout: PageLayout,
-    /// The NEO pool's span of lower VA, reserved with its context: every backing, the first and
-    /// each re-armed one, is placed there, so arming never competes for VA.
-    window: Option<Arc<Window>>,
 }
 
-/// One render command of the pool's context, from its SUBMIT, which re-arms a vacated pool, until
-/// the command is dropped. While any is held, the pool's backing stays ([`RenderPool::vacate`]),
-/// so publication only takes it.
-pub(crate) struct RenderClaim(Arc<RenderPool>);
+impl Drop for RenderPool {
+    fn drop(&mut self) {
+        // The window names the storage while a backing is installed: forget it, so the storage
+        // goes with the pool.
+        if let Some(backing) = self.storage.backing.lock().as_ref() {
+            backing.hold(None);
+        }
+    }
+}
+
+/// One render command of a NEO context, from its SUBMIT, which re-arms a vacated pool, until the
+/// command is dropped. While any is held, the pool's backing stays ([`RenderPool::vacate`]), so
+/// publication only takes it, and no eviction takes the context's window: the one a vacant pool
+/// is re-armed in, or a context's first pool is built in.
+pub(crate) struct RenderClaim {
+    pool: Option<Arc<RenderPool>>,
+    window: Option<mmu::WindowPin>,
+}
 
 impl RenderClaim {
-    pub(crate) fn pool(&self) -> &Arc<RenderPool> {
-        &self.0
+    /// A claim on the context's `window` alone: its first pool is built at publication.
+    pub(crate) fn window(window: &Window) -> Self {
+        Self { pool: None, window: Some(window.pin()) }
+    }
+    pub(crate) fn pool(&self) -> Option<&Arc<RenderPool>> {
+        self.pool.as_ref()
+    }
+    /// Holds `window` instead of the one held so far.
+    pub(crate) fn hold_window(&mut self, window: &Window) {
+        self.window = Some(window.pin());
     }
 }
 
 impl Drop for RenderClaim {
     fn drop(&mut self) {
-        self.0.claims.fetch_sub(1, Ordering::AcqRel);
+        if let Some(pool) = &self.pool {
+            pool.storage.claims.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 
@@ -851,7 +886,7 @@ impl RenderPool {
         client: &mmu::Vm,
         blocks: usize,
         reserved: Option<&Mutex<Option<RenderId>>>,
-        window: &Arc<Window>,
+        window: &Window,
     ) -> Result<Self> {
         let fresh = match reserved {
             Some(reserved) if reserved.lock().is_some() => None,
@@ -862,7 +897,7 @@ impl RenderPool {
             Some(id) => id,
             None => RenderId::new(ids)?,
         };
-        Self::with_backing(alloc, id, client, backing, window.clone())
+        Self::with_backing(alloc, id, client, backing)
     }
 
     /// Explicit initial geometry; allocation policy remains with the caller.
@@ -880,13 +915,13 @@ impl RenderPool {
         let serial = RENDER_POOL_SERIAL.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
             |value| value.checked_add(1)).map_err(|_| EOVERFLOW)? + 1;
         Ok(Self { storage, epoch: AtomicU64::new(0), client_residency: client.residency_gate(),
-            client_vm: client.id(), claims: AtomicU32::new(0),
+            client_vm: client.id(),
             control, state, served: AtomicBool::new(true), serial, id,
-            layout: PageLayout::M5(geometry), window: None })
+            layout: PageLayout::M5(geometry) })
     }
 
     fn with_backing(alloc: &Allocator<'_>, id: RenderId, client: &mmu::Vm,
-        backing: RenderBacking, window: Arc<Window>) -> Result<Self> {
+        backing: RenderBacking) -> Result<Self> {
         let layout = backing.pages.layout;
         let address = backing.pages.page_list_va();
         let run_list_va = backing.pages.run_list_va();
@@ -926,20 +961,22 @@ impl RenderPool {
         let serial = RENDER_POOL_SERIAL
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(1))
             .map_err(|_| EOVERFLOW)? + 1;
+        let slot = id.slot();
         let storage = RenderStorage::new(Some(backing))?;
+        if let Some(backing) = storage.backing.lock().as_ref() {
+            backing.hold(Some(RenderHolder { storage: storage.clone(), slot }));
+        }
         Ok(Self {
             storage,
             epoch: AtomicU64::new(0),
             client_residency: client.residency_gate(),
             client_vm: client.id(),
-            claims: AtomicU32::new(0),
             control,
             state,
             served: AtomicBool::new(false),
             serial,
             id,
             layout,
-            window: Some(window),
         })
     }
 
@@ -960,28 +997,22 @@ impl RenderPool {
     /// after releasing the device mutex.
     /// A claimed pool keeps its backing ([`RenderClaim`]).
     pub(crate) fn vacate(&self) -> Option<VacatedRender> {
-        let mut backing = self.storage.backing.lock();
-        if self.claims.load(Ordering::Acquire) != 0 {
-            return None;
-        }
-        let vacated = backing.take()?;
-        self.storage.page_list.store(0, Ordering::Release);
-        self.storage.unmapping.fetch_add(1, Ordering::Relaxed);
-        Some(VacatedRender { backing: Some(vacated), storage: self.storage.clone() })
+        self.storage.vacate()
     }
-    /// Claims the backing for a render command ([`RenderClaim`]). Taken under the backing lock,
-    /// so a [`Self::vacate`] either finished before it, leaving the pool vacant for the caller to
-    /// re-arm, or keeps the backing.
-    pub(crate) fn claim(self: &Arc<Self>) -> RenderClaim {
+    /// Claims the backing for a render command ([`RenderClaim`]), and holds `window`, the
+    /// context's, if it has one. Taken under the backing lock, so a [`Self::vacate`] either
+    /// finished before it, leaving the pool vacant for the caller to re-arm, or keeps the backing.
+    pub(crate) fn claim(self: &Arc<Self>, window: Option<&Window>) -> RenderClaim {
         let _backing = self.storage.backing.lock();
-        self.claims.fetch_add(1, Ordering::AcqRel);
-        RenderClaim(self.clone())
+        self.storage.claims.fetch_add(1, Ordering::AcqRel);
+        RenderClaim { pool: Some(self.clone()), window: window.map(Window::pin) }
     }
     /// Installs fresh backing into the vacant pool whose `backing` lock the caller holds. The
     /// next staging rewrites the control header and descriptor row for it (its run-list address
     /// changes the free-list owner identity).
     fn install(&self, backing: &mut Option<RenderBacking>, fresh: RenderBacking) {
         let address = fresh.pages.page_list_va();
+        fresh.hold(Some(RenderHolder { storage: self.storage.clone(), slot: self.id.slot() }));
         *backing = Some(fresh);
         self.epoch.fetch_add(1, Ordering::AcqRel);
         self.served.store(true, Ordering::Release);
@@ -1005,13 +1036,14 @@ impl RenderPool {
         drop(pages);
     }
     /// Re-arms a vacant pool with fresh backing built here, without the device
-    /// mutex. `client` is the VM of the context that owns this pool; EPERM
-    /// for any other VM.
+    /// mutex, in its context's live `window` (NEO). `client` is the VM of the context that owns
+    /// this pool; EPERM for any other VM.
     pub(crate) fn ensure_backing(
         &self,
         alloc: &Allocator<'_>,
         render_global: &mmu::Vm,
         client: &mmu::Vm,
+        window: Option<&Window>,
     ) -> Result {
         if client.id() != self.client_vm {
             return Err(EPERM);
@@ -1019,7 +1051,7 @@ impl RenderPool {
         let geometry = match self.layout {
             PageLayout::M5(geometry) => geometry,
             PageLayout::Neo { blocks, .. } => {
-                let window = self.window.as_ref().ok_or(EINVAL)?;
+                let window = window.ok_or(EINVAL)?;
                 // The window holds one backing: re-arm one caller at a time, once a backing
                 // vacated from it is unmapped.
                 let mut backing = self.storage.backing.lock();
@@ -1037,7 +1069,7 @@ impl RenderPool {
         let fresh = if let Some(mut pages) = spare {
             pages.reset_for_client()?;
             let alias = pages.map_client(client)?;
-            RenderBacking { _client: alias, _global: None, pages, _window: None }
+            RenderBacking { _client: alias, _global: None, pages, placement: None }
         } else {
             RenderBacking::m5(alloc, client, geometry)?
         };
@@ -1372,6 +1404,22 @@ impl ComputePool {
     pub(crate) fn populated(&self) -> bool {
         self.pages.is_some()
     }
+    /// The pages are in use (LRU stamp of their window).
+    pub(crate) fn touch(&self) {
+        if let Some(pages) = &self.pages {
+            pages.touch();
+        }
+    }
+    /// An eviction took the window of the pages ([`Pages::window_evicting`]).
+    pub(crate) fn pages_evicting(&self) -> bool {
+        self.pages.as_ref().is_some_and(Pages::window_evicting)
+    }
+    /// See [`Pages::keep_window`].
+    pub(crate) fn keep_window(&self) {
+        if let Some(pages) = &self.pages {
+            pages.keep_window();
+        }
+    }
     /// Whether a view of the backing may be given to `vm`.
     pub(crate) fn serves(&self, vm: &mmu::Vm) -> bool {
         self.client_vm == 0 || self.client_vm == vm.id()
@@ -1398,6 +1446,9 @@ impl ComputePool {
         }
         self.write_pages(pages.as_ref().ok_or(EINVAL)?)?;
         self.pages = pages.take();
+        if let Some(pages) = &self.pages {
+            pages.touch();
+        }
         Ok(())
     }
     /// Preserve both sets of pages on failure. The caller owns the consumed

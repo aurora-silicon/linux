@@ -105,7 +105,7 @@ struct Shared {
 struct Admission<'a>(&'a ());
 struct Backend { shared: Shared }
 impl Backend {
-    fn reclaim_capacity(&self, _admission: &Admission<'_>, _reclaim_backing: bool) -> Result<bool> {
+    fn reclaim_capacity(&self, _admission: &Admission<'_>) -> Result<bool> {
         Ok(self.shared.reclaim_freed.load(Ordering::Acquire))
     }
     fn wait_release(&self, _domain: &(), _observed: u64, _admission: &Admission<'_>) -> Result {
@@ -126,10 +126,10 @@ fn main() {
     // wait_channels must retry immediately when reclaim_capacity freed backing.
     let admission = Admission(&());
     let b = Backend { shared: Shared { channels: (), reclaim_freed: AtomicBool::new(true), wait_calls: AtomicUsize::new(0) } };
-    b.wait_channels(0, &admission, true).unwrap();
+    b.wait_channels(0, &admission).unwrap();
     assert_eq!(b.shared.wait_calls.load(Ordering::SeqCst), 0, "must retry immediately when reclaim freed backing");
     b.shared.reclaim_freed.store(false, Ordering::Release);
-    b.wait_channels(0, &admission, true).unwrap();
+    b.wait_channels(0, &admission).unwrap();
     assert_eq!(b.shared.wait_calls.load(Ordering::SeqCst), 1, "must wait when reclaim freed nothing");
     println!("PASS vacated compute pool reclaim, and immediate retry in wait_channels");
 }
@@ -144,8 +144,8 @@ def main():
         ('reclaim-zero-vacated', flow.replace('DeferredBatch::new(QIDS)', 'DeferredBatch::new(0)'),
          'reclaim batch must observe and collect vacated compute pools'),
         ('sleep-after-reclaim',
-         flow.replace('if self.reclaim_capacity(admission, reclaim_backing)? {\n            return Ok(());\n        }',
-                      'let _ = self.reclaim_capacity(admission, reclaim_backing)?;'),
+         flow.replace('if self.reclaim_capacity(admission)? {\n            return Ok(());\n        }',
+                      'let _ = self.reclaim_capacity(admission)?;'),
          'must retry immediately when reclaim freed backing'),
     ]
     with tempfile.TemporaryDirectory(prefix='g17-shared-pools-') as tmp:

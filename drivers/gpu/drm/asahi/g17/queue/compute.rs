@@ -2618,6 +2618,14 @@ impl Queue {
             returns: None,
         }))
     }
+    /// An eviction took the window of this queue's retained pool pages.
+    pub(crate) fn pool_evicting(&self) -> bool {
+        self.pool_phase == PoolPhase::Populated && self.pool.pages_evicting()
+    }
+    /// An eviction pass found this queue's pool in use: it keeps its window.
+    pub(crate) fn keep_pool_window(&self) {
+        self.pool.keep_window();
+    }
     /// Installs fresh backing into a vacant pool; returns the descriptor row data
     /// the caller writes before binding an owner, plus any previous sibling descriptor
     /// ring to drop off-lock.
@@ -3414,6 +3422,8 @@ impl Queue {
         };
         let published = host.next_compute_publication()?;
         self.last_published = published;
+        // Scans take the least recently used windows first.
+        self.pool.touch();
         packet.note_ordinal(published);
         self.active
             .push(Active {

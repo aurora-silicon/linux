@@ -210,18 +210,26 @@ impl super::super::Backend {
     /// pressure reclaim vacated it: in the client's ioctl and under its memory cgroup, so the
     /// backing's pages are charged to the client and a refusal is this SUBMIT's (ENOMEM at the
     /// cgroup's limit), before the command is queued. The command holds the claim until it is
-    /// dropped, so no vacate empties the pool before publication. A context without a pool yet
-    /// gets one at its first publication; M5 backing is installed by the pair that pins the pool.
+    /// dropped, so no vacate empties the pool before publication and no eviction takes its window.
+    /// A context without a pool yet gets one at its first publication, in the window held here;
+    /// M5 backing is installed by the pair that pins the pool.
     pub(in crate::g17::runtime) fn provision_render_pool(&self) -> Result<Option<RenderClaim>> {
         if self.context.is_m5() {
             return Ok(None);
         }
-        let Some(claim) = self.context.claim_render_pool() else {
-            return Ok(None);
-        };
-        if !claim.pool().vacant() {
-            return Ok(Some(claim));
+        let mut claim = self.context.claim_render_pool();
+        // An armed pool is used where it is, even in a window an eviction took: that eviction
+        // waits for this claim.
+        if claim.as_ref().and_then(RenderClaim::pool).is_some_and(|pool| !pool.vacant()) {
+            return Ok(claim);
         }
+        // The first pool is built in a live window at publication, and a vacant one re-armed in
+        // it now. Reserved before the preparation lease: it may wait for evicted windows.
+        let uat = (*self.shared.state.lock()).as_deref().ok_or(ENODEV)?.uat.clone();
+        let window = self.place_lower(&uat, || self.context.live_render_window(&uat, &mut claim))?;
+        let Some(pool) = claim.as_ref().and_then(RenderClaim::pool).cloned() else {
+            return Ok(claim);
+        };
         // Recovery joins this lease before it replaces the firmware whose VMs the backing maps into.
         let lease = self.enter_preparation(true)?;
         let resources = {
@@ -234,8 +242,8 @@ impl super::super::Backend {
         };
         let dev = self.shared.drm()?;
         let alloc = Allocator { dev: &dev, uat: &resources.uat, client: None };
-        let rearm = || claim.pool().ensure_backing(&alloc, &resources.global, self.context.vm());
-        // The backing goes in the context's own window, once the vacated backing has left it
+        let rearm = || pool.ensure_backing(&alloc, &resources.global, self.context.vm(), Some(&window));
+        // The backing goes in the context's window, once a backing vacated from the pool has left
         // (RenderPool::ensure_backing() waits for that, bounded). One still on its way out after
         // that is no failure: nothing of the submission is queued yet, so it is called again
         // (EAGAIN), its outputs untouched.
@@ -244,7 +252,7 @@ impl super::super::Backend {
             None => rearm(),
         }
         .map_err(|error| if error == EBUSY { EAGAIN } else { error })?;
-        Ok(Some(claim))
+        Ok(claim)
     }
 
     /// Arms an M5 pool's backing for the pair build. A pool without storage
@@ -284,7 +292,7 @@ impl super::super::Backend {
             uat: &resources.uat,
             client: None,
         };
-        pool.ensure_backing(&alloc, &resources.global, client)
+        pool.ensure_backing(&alloc, &resources.global, client, None)
     }
 
     fn build_render_pair(

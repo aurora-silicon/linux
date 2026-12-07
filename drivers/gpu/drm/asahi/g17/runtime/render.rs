@@ -1666,6 +1666,39 @@ impl Registry {
         }
         Ok(())
     }
+    /// Vacates the backing of render pools placed in lower windows an eviction took, once their
+    /// final free-list release is consumed and no render command holds them; a pool claimed
+    /// meanwhile keeps its window. The vacated backings go to the deferred batch, after whose
+    /// drop each span comes back; the context re-arms its pool in a fresh window.
+    pub(in crate::g17) fn evict_render_windows(
+        &mut self,
+        init: &crate::g17::initdata::InitData,
+        uat: &crate::mmu::Uat,
+        deferred: &mut super::DeferredBatch,
+    ) -> Result {
+        let evicting = uat.evicting_render_windows()?;
+        if evicting.is_empty() {
+            return Ok(());
+        }
+        self.render.pools.observe(init)?;
+        for (window, holder) in evicting.iter() {
+            if !deferred.render_backing_room() {
+                break;
+            }
+            if holder.claimed() {
+                uat.keep_lower_window(window);
+                continue;
+            }
+            if !self.render.pools.released(u32::from(holder.slot()), 0) {
+                continue;
+            }
+            if let Some(backing) = holder.vacate() {
+                deferred.defer_render_backing(backing);
+            }
+        }
+        Ok(())
+    }
+
     /// No graph is being built or grown.
     pub(in crate::g17) fn render_settled(&self) -> bool {
         self.render

@@ -81,6 +81,16 @@ impl<P: Capacity, R, K> Spares<P, R, K> {
         self.pages[index].take()
     }
 
+    /// Calls `f` for each spare pages.
+    pub(crate) fn for_each_pages(&self, f: impl Fn(&P)) {
+        self.pages.iter().flatten().for_each(f);
+    }
+
+    /// Spare pages for which `which` holds, to free.
+    pub(crate) fn take_pages_where(&mut self, which: impl Fn(&P) -> bool) -> Option<P> {
+        self.pages.iter_mut().find(|slot| slot.as_ref().is_some_and(&which))?.take()
+    }
+
     pub(crate) fn take_ring(&mut self) -> Option<R> {
         self.rings.iter_mut().find_map(Option::take)
     }

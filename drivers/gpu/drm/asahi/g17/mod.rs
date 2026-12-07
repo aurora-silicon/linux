@@ -45,6 +45,7 @@ mod event;
 mod feed;
 mod fence;
 mod freelist;
+pub(crate) use freelist::RenderHolder;
 pub(crate) mod fw;
 pub(crate) mod hazard;
 mod pairs;

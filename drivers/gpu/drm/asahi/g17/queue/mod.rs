@@ -802,11 +802,10 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                 publishers.reserve(room)?;
             }
             // The context's lower VA from its first render on, and its pool re-armed if pressure
-            // vacated it, before any command of the submission is queued: a full range or the
-            // client's cgroup limit refuses the submission, not a publication. The claim is held
-            // until every command is queued with its own.
+            // vacated it or an eviction took its window, before any command of the submission is
+            // queued: a full range or the client's cgroup limit refuses the submission, not a
+            // publication. The claim is held until every command is queued with its own.
             let _armed = if room[Engine::Render.index()] != 0 {
-                self.backend.reserve_render_window()?;
                 self.backend.provision_render()?
             } else {
                 None
