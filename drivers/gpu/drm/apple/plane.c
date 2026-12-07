@@ -1367,7 +1367,7 @@ struct drm_plane *apple_plane_init_v26_6(struct drm_device *dev,
 					   possible_crtcs, &apple_plane_funcs,
 					   dcp_primary_formats_v26_6,
 					   ARRAY_SIZE(dcp_primary_formats_v26_6),
-					   format_modifiers_no_ix,
+					   format_modifiers,
 					   DRM_PLANE_TYPE_PRIMARY, NULL);
 	if (IS_ERR(plane))
 		return ERR_CAST(plane);
