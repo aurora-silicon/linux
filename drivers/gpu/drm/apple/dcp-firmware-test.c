@@ -116,6 +116,8 @@ static void dcp_firmware_27_pin_precedence(struct kunit *test)
 	static const char t8122[] = "apple,t8122-dcp\0apple,dcp";
 	static const char t8122_ext[] = "apple,t8122-dcpext\0apple,dcpext";
 	static const char t8142[] = "apple,t8142-dcp";
+	static const char t8140[] = "apple,t8140-dcp";
+	static const char t8140_ext[] = "apple,t8140-dcpext";
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132)
 	static const char t8132[] = "apple,t8132-dcp";
 #endif
@@ -274,6 +276,31 @@ static void dcp_firmware_27_pin_precedence(struct kunit *test)
 	fx->props[0].value = compat_26_6;
 	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
 			DCP_FIRMWARE_H17P);
+
+	/*
+	 * T8140 (J700): 27.2 takes v27 (with the T8140 copy of the table), any
+	 * other 27.x is refused, 26.6 keeps its H17P pin; the external
+	 * processor is refused on every 27.x.
+	 */
+	fx->props[3].length = sizeof(t8140);
+	fx->props[3].value = (void *)t8140;
+	fx->props[0].value = compat_27_2;
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_V_27_0);
+	fx->props[0].value = compat_27_0;
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_UNKNOWN);
+	fx->props[0].value = compat_27_3;
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_UNKNOWN);
+	fx->props[0].value = compat_26_6;
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_H17P);
+	fx->props[3].length = sizeof(t8140_ext);
+	fx->props[3].value = (void *)t8140_ext;
+	fx->props[0].value = compat_27_2;
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_UNKNOWN);
 	fx->props[0].value = compat_27_2;
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132)

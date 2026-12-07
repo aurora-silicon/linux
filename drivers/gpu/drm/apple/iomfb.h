@@ -256,6 +256,8 @@ u32 iomfb_v27_opaque_x_property(const struct dcp_method_entry *methods);
 bool iomfb_v27_opaque_x_verified(const struct dcp_method_entry *methods);
 const struct dcp_method_entry *iomfb_v27_methods_j714s(struct device *dev,
 						       const struct dcp_method_entry *methods);
+const struct dcp_method_entry *iomfb_v27_methods_h17p(struct device *dev,
+						      const struct dcp_method_entry *methods);
 /* The first method of a firmware 27.x table that has no ID, NULL if none. */
 const char *iomfb_v27_missing_method(const struct dcp_method_entry *methods,
 				     unsigned int *count);

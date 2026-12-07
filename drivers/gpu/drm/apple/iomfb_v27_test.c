@@ -24,6 +24,7 @@
 #include <drm/drm_managed.h>
 #include <drm/drm_modeset_helper_vtables.h>
 #include <drm/drm_probe_helper.h>
+#include <kunit/device.h>
 #include <kunit/platform_device.h>
 #include <kunit/test.h>
 #include <linux/bitfield.h>
@@ -976,6 +977,46 @@ static void v27_complete_table_admits_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, admission("27.0.0"), DCP_V27_ADMITTED);
 }
 
+/*
+ * T8140 27.2: the low UPPipe methods from A023 to A044 are three lower, the
+ * rest is the 27.2 table, and the table is still complete.
+ */
+static void v27_h17p_272_table_test(struct kunit *test)
+{
+	static const struct { enum dcpep_method m; const char *tag; } moved[] = {
+		{ dcpep_setup_video_limits, "A024" },
+		{ dcpep_pipe_cfg_031, "A030" },
+		{ dcpep_dfb_query, "A032" },
+		{ dcpep_get_dfb_info, "A033" },
+		{ dcpep_get_dfb_compression_info, "A034" },
+	};
+	const struct dcp_method_entry *base = iomfb_v27_methods("27.2.0");
+	const struct dcp_method_entry *h17p;
+	struct device *dev = kunit_device_register(test, "v27-h17p");
+	unsigned int i, j, num_missing;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_EXPECT_NULL(test, iomfb_v27_methods_h17p(dev, iomfb_v27_methods("27.0.0")));
+	h17p = iomfb_v27_methods_h17p(dev, base);
+	KUNIT_ASSERT_NOT_NULL(test, h17p);
+	KUNIT_EXPECT_PTR_NE(test, h17p, base);
+	for (i = 0; i < ARRAY_SIZE(moved); i++)
+		KUNIT_EXPECT_MEMEQ(test, h17p[moved[i].m].tag, moved[i].tag, 4);
+	for (i = 0; i < dcpep_num_methods; i++) {
+		for (j = 0; j < ARRAY_SIZE(moved); j++)
+			if (moved[j].m == i)
+				break;
+		if (j == ARRAY_SIZE(moved))
+			KUNIT_EXPECT_MEMEQ(test, h17p[i].tag, base[i].tag, 4);
+	}
+	KUNIT_EXPECT_MEMEQ(test, h17p[dcpep_late_init_signal].tag, "A000", 4);
+	KUNIT_EXPECT_MEMEQ(test, h17p[dcpep_v27_cm_mode_a007].tag, "A007", 4);
+	KUNIT_EXPECT_NULL(test, iomfb_v27_missing_method(h17p, &num_missing));
+	KUNIT_EXPECT_EQ(test, num_missing, 0U);
+	/* A copy: the checks keyed on the 27.2 table stay off. */
+	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_property(h17p), 0U);
+}
+
 /* 27 or later without a usable table is refused, never handed down. */
 static void v27_unusable_table_refuses_test(struct kunit *test)
 {
@@ -1655,6 +1696,7 @@ static void v27_external_backlight_update_test(struct kunit *test)
 
 static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_complete_table_admits_test),
+	KUNIT_CASE(v27_h17p_272_table_test),
 	KUNIT_CASE(v27_unusable_table_refuses_test),
 	KUNIT_CASE(v27_older_firmware_not_v27_test),
 	KUNIT_CASE(v27_opaque_x_property_test),

@@ -7516,6 +7516,25 @@ static enum dcp_firmware_version dcp_check_firmware_version(struct device *dev)
 		return version;
 
 	/*
+	 * T8140 (J700) on firmware 27 or later: its H17P match-data pin is the
+	 * 26.x interface. On 27.2 the internal processor runs the firmware-27
+	 * backend with the T8140 copy of the 27.2 table (iomfb_v27_methods_h17p());
+	 * every other 27.x build, and the external processor on any 27.x, is not
+	 * started: no table for them is known.
+	 */
+	if ((of_device_is_compatible(dev->of_node, "apple,t8140-dcp") ||
+	     of_device_is_compatible(dev->of_node, "apple,t8140-dcpext")) &&
+	    dcp_firmware_27(dev, &version)) {
+		if (version == DCP_FIRMWARE_V_27_0 &&
+		    of_device_is_compatible(dev->of_node, "apple,t8140-dcp") &&
+		    dcp_read_fw_version(dev, "apple,firmware-compat", compat_str) >= 0 &&
+		    !strcmp(compat_str, "27.2.0"))
+			return version;
+		dev_err(dev, "T8140 display processor not started: no T8140 method table for this 27.x firmware\n");
+		return DCP_FIRMWARE_UNKNOWN;
+	}
+
+	/*
 	 * T8132 external processors: the Mac mini's (J773g) on macOS 27.2
 	 * (26B123), handed over as the T6041's 27.2 ones are, run the
 	 * firmware-27 backend with the 27.2 method table, as on T6041; any
@@ -9577,6 +9596,12 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 		/* Checked by dcp_check_firmware_version(). */
 		dcp_read_fw_version(dev, "apple,firmware-compat", compat_str);
 		dcp->v27_methods = iomfb_v27_methods(compat_str);
+		if (of_device_is_compatible(dev->of_node, "apple,t8140-dcp")) {
+			/* Admitted on 27.2 only (dcp_check_firmware_version()). */
+			dcp->v27_methods = iomfb_v27_methods_h17p(dev, dcp->v27_methods);
+			if (!dcp->v27_methods)
+				return -ENOMEM;
+		}
 		if (dcp->v27_j714s) {
 			const struct dcp_method_entry *own =
 				iomfb_v27_methods_j714s(dev, dcp->v27_methods);

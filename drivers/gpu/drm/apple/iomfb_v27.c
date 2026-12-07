@@ -3,6 +3,7 @@
 /* Copyright 2026 Aurora Silicon */
 
 #include <linux/align.h>
+#include <linux/ctype.h>
 #include <linux/unaligned.h>
 #include <linux/spinlock.h>
 #include <kunit/visibility.h>
@@ -443,6 +444,55 @@ const struct dcp_method_entry *iomfb_v27_methods_j714s(struct device *dev,
 	table[dcpep_unnamed_500] = a500;
 	/* macOS 27 submits every swap with A407 (the H17P table's A408 is not used). */
 	memcpy(table[dcpep_swap_submit].tag, "A407", sizeof(table[dcpep_swap_submit].tag));
+	return table;
+}
+
+/*
+ * The 27.2 table for the T8140 (J700), whose display firmware numbers the
+ * low UPPipe methods differently from the other SoCs on the same build: it
+ * has no A020, A021 or A022, and every method from A023 to A044 is three
+ * lower than in dcp_methods_27_2 (setup_video_limits A024, pipe_cfg_031
+ * A030, dfb_query A032, get_dfb_info A033, get_dfb_compression_info A034).
+ * The request and reply sizes of the moved methods are unchanged, and the
+ * A1xx to A5xx methods are the same as on the other SoCs.
+ *
+ * COMPUTED, NOT TRACED: derived from the method IDs and sizes the 27.2.1
+ * (26B131) display driver sends on this SoC. The same derivation for the
+ * T6050 gives every method and size in our macOS 27.x traces of the K114s
+ * (56 of 56), and all other SoCs of that build share one table. A copy, so every
+ * check that keys on dcp_methods_27_2 by identity (the opaque X property,
+ * the early sleep) stays off on the T8140 until a hardware row confirms
+ * them there. NULL if @methods is not the 27.2 table or the copy cannot be
+ * made.
+ */
+const struct dcp_method_entry *iomfb_v27_methods_h17p(struct device *dev,
+						      const struct dcp_method_entry *methods)
+{
+	struct dcp_method_entry *table;
+	unsigned int i, n;
+
+	if (methods != dcp_methods_27_2)
+		return NULL;
+	table = devm_kmemdup(dev, dcp_methods_27_2, sizeof(dcp_methods_27_2), GFP_KERNEL);
+	if (!table)
+		return NULL;
+	for (i = 0; i < dcpep_num_methods; i++) {
+		char *tag = table[i].tag;
+
+		if (tag[0] != 'A' || tag[1] != '0' || !isdigit(tag[2]) || !isdigit(tag[3]))
+			continue;
+		n = (tag[2] - '0') * 10 + (tag[3] - '0');
+		if (n < 20 || n > 44)
+			continue;
+		/* A020..A022 do not exist on this firmware: no ID, never sent. */
+		if (n < 23) {
+			memset(tag, 0, sizeof(table[i].tag));
+			continue;
+		}
+		n -= 3;
+		tag[2] = '0' + n / 10;
+		tag[3] = '0' + n % 10;
+	}
 	return table;
 }
 
