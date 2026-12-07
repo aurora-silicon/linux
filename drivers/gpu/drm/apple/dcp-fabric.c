@@ -216,8 +216,9 @@ static unsigned long dcp_hybrid_moved;
 /* failed takes of the hybrid since the last success or Type-C DP exit */
 static unsigned int dcp_hybrid_fails;
 #define DCP_HYBRID_MAX_FAILS	2
-/* Current DTs wire the same stream capacity on every physical port. */
-static atomic_t dcp_dual_stream_routes = ATOMIC_INIT(0);
+/* Current DTs use the same stream policy and capacity on every physical port. */
+static atomic_t dcp_ordered_dual_stream_routes = ATOMIC_INIT(0);
+static atomic_t dcp_pinned_dual_stream_routes = ATOMIC_INIT(0);
 
 static enum dcp_fabric_presence_state dcp_hdmi_presence(struct apple_dcp *dcp);
 static void dcp_hdmi_update_locked(struct apple_dcp *dcp);
@@ -371,19 +372,27 @@ static bool dcp_typec_route_available(struct apple_dcp_typec_route *route)
  */
 bool dcp_typec_dual_stream(void)
 {
-	return atomic_read(&dcp_dual_stream_routes) > 0;
+	return atomic_read(&dcp_ordered_dual_stream_routes) > 0 ||
+	       atomic_read(&dcp_pinned_dual_stream_routes) > 0;
 }
 
 /*
- * Keep native T6030 and T6050 routes pinned to their owning processor, on
- * any DPIN: their external processors are interchangeable, so no ordering
- * pass pairs streams with pipelines.
+ * When the processors keep routes pinned on either DP IN, no ordering pass
+ * pairs streams with pipelines.
  */
 bool dcp_typec_ordered_dual_stream(void)
 {
-	return dcp_fabric_ordered_dual_stream(dcp_typec_dual_stream(),
-					    of_machine_is_compatible("apple,t6030") ||
-					    of_machine_is_compatible("apple,t6050"));
+	bool wired = atomic_read(&dcp_ordered_dual_stream_routes) > 0;
+	bool pinned = atomic_read(&dcp_pinned_dual_stream_routes) > 0;
+
+	return dcp_fabric_ordered_dual_stream(wired, pinned);
+}
+
+static void dcp_typec_account_route(struct apple_dcp_typec_route *route, int delta)
+{
+	if (route->dual_stream)
+		atomic_add(delta, route->dcp->hw.pinned_dual_stream ?
+			   &dcp_pinned_dual_stream_routes : &dcp_ordered_dual_stream_routes);
 }
 
 /*
@@ -4927,8 +4936,7 @@ static void dcp_typec_route_unregister(void *data)
 	}
 	port->hpd = dcp_typec_port_owned(port);
 	list_del(&route->port_link);
-	if (route->dual_stream)
-		atomic_dec(&dcp_dual_stream_routes);
+	dcp_typec_account_route(route, -1);
 	if (list_empty(&port->routes)) {
 		list_del(&port->link);
 		of_node_put(port->connector_np);
@@ -5236,8 +5244,7 @@ static int dcp_register_typec_routes_present(void *data)
 		route->port = dcp_typec_port_get(connector_np);
 		if (route->port) {
 			list_add_tail(&route->port_link, &route->port->routes);
-			if (route->dual_stream)
-				atomic_inc(&dcp_dual_stream_routes);
+			dcp_typec_account_route(route, 1);
 		}
 		mutex_unlock(&dcp_typec_fabric_lock);
 		if (!route->port)
@@ -5254,8 +5261,7 @@ static int dcp_register_typec_routes_present(void *data)
 		if (IS_ERR(route->typec_mux)) {
 			mutex_lock(&dcp_typec_fabric_lock);
 			list_del(&route->port_link);
-			if (route->dual_stream)
-				atomic_dec(&dcp_dual_stream_routes);
+			dcp_typec_account_route(route, -1);
 			if (list_empty(&route->port->routes)) {
 				list_del(&route->port->link);
 				of_node_put(route->port->connector_np);
