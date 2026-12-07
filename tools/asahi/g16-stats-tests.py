@@ -22,14 +22,48 @@ def extract_block(text: str, marker: str) -> str:
     return text[start:idx]
 
 
-def extract_t8132_protocol(hw_text: str) -> str:
-    m_mod = re.search(r"pub\(crate\) mod t8132\s*\{(.*?)\n\}", hw_text, re.S)
+def extract_chip_powered(hw_text: str, chip: str) -> str:
+    m_mod = re.search(rf"pub\(crate\) mod {chip}\s*\{{(.*?)\n\}}", hw_text, re.S)
     if not m_mod:
-        raise RuntimeError("mod t8132 missing in g16/hw.rs")
+        raise RuntimeError(f"mod {chip} missing in g16/hw.rs")
+    m = re.search(r"^\s*powered:\s*([^,\n]+),\s*$", m_mod.group(1), re.M)
+    if not m:
+        raise RuntimeError(f"powered missing in g16/hw.rs {chip}::LAYOUT")
+    return m.group(1).strip()
+
+
+def mutate_chip_powered(hw_text: str, chip: str, old: str, new: str) -> str:
+    m_mod = re.search(rf"(pub\(crate\) mod {chip}\s*\{{.*?\n\}})", hw_text, re.S)
+    if not m_mod:
+        raise RuntimeError(f"mod {chip} missing in g16/hw.rs")
+    old_mod = m_mod.group(1)
+    new_mod = old_mod.replace(f"powered: {old},", f"powered: {new},", 1)
+    assert new_mod != old_mod
+    return hw_text.replace(old_mod, new_mod, 1)
+
+
+def extract_chip_protocol(hw_text: str, chip: str) -> str:
+    m_mod = re.search(rf"pub\(crate\) mod {chip}\s*\{{(.*?)\n\}}", hw_text, re.S)
+    if not m_mod:
+        raise RuntimeError(f"mod {chip} missing in g16/hw.rs")
     m = re.search(r"^\s*telemetry_protocol:\s*([^,\n]+),\s*$", m_mod.group(1), re.M)
     if not m:
-        raise RuntimeError("telemetry_protocol missing in g16/hw.rs t8132::CONFIG")
+        raise RuntimeError(f"telemetry_protocol missing in g16/hw.rs {chip}::CONFIG")
     return m.group(1).strip().replace("crate::g17::telemetry::", "telemetry::")
+
+
+def mutate_chip_protocol(hw_text: str, chip: str) -> str:
+    m_mod = re.search(rf"(pub\(crate\) mod {chip}\s*\{{.*?\n\}})", hw_text, re.S)
+    if not m_mod:
+        raise RuntimeError(f"mod {chip} missing in g16/hw.rs")
+    old_mod = m_mod.group(1)
+    new_mod = old_mod.replace(
+        "telemetry_protocol: crate::g17::telemetry::Protocol::PSTATE_8MS,",
+        "telemetry_protocol: crate::g17::telemetry::Protocol::NONE,",
+        1,
+    )
+    assert new_mod != old_mod
+    return hw_text.replace(old_mod, new_mod, 1)
 
 
 def main() -> int:
@@ -38,6 +72,8 @@ def main() -> int:
         "--mutation",
         choices=(
             "drop-t8132-protocol",
+            "drop-t6030-protocol",
+            "set-t6030-powered-638",
             "drop-register-qualified",
             "drop-sleep-guard",
             "drop-handoff-guard",
@@ -53,13 +89,11 @@ def main() -> int:
     telemetry_path = ROOT / "drivers/gpu/drm/asahi/g17/telemetry.rs"
 
     if args.mutation == "drop-t8132-protocol":
-        mutated = hw_text.replace(
-            "telemetry_protocol: crate::g17::telemetry::Protocol::PSTATE_8MS,",
-            "telemetry_protocol: crate::g17::telemetry::Protocol::NONE,",
-            1,
-        )
-        assert mutated != hw_text
-        hw_text = mutated
+        hw_text = mutate_chip_protocol(hw_text, "t8132")
+    elif args.mutation == "drop-t6030-protocol":
+        hw_text = mutate_chip_protocol(hw_text, "t6030")
+    elif args.mutation == "set-t6030-powered-638":
+        hw_text = mutate_chip_powered(hw_text, "t6030", "None", "Some(0x638)")
     elif args.mutation == "drop-register-qualified":
         probe = extract_block(driver_text, "pub(crate) fn probe_g16")
         mutated_probe = probe.replace(
@@ -87,7 +121,9 @@ def main() -> int:
         assert mutated_fn != fn
         boot_text = boot_text.replace(fn, mutated_fn, 1)
 
-    t8132_protocol = extract_t8132_protocol(hw_text)
+    t8132_protocol = extract_chip_protocol(hw_text, "t8132")
+    t6030_protocol = extract_chip_protocol(hw_text, "t6030")
+    t6030_powered_none = extract_chip_powered(hw_text, "t6030") == "None"
     probe_g16 = extract_block(driver_text, "pub(crate) fn probe_g16")
     read_firmware = extract_block(g16_stats_text, "fn read_firmware")
     gpu_powered = extract_block(boot_text, "pub(crate) fn gpu_powered")
@@ -198,6 +234,38 @@ fn main() {{
     let invalidated = qualify(proto, t.read(9_600_000 + AGE + 1, AGE));
     assert_eq!(invalidated.util_status, telemetry::STALE);
     assert_eq!(invalidated.pstate_status, telemetry::STALE);
+
+    // T6030 (M3 Pro / J516s) 9-row firmware DVFS table (NINE_ROW_LAYOUT): S0=0 (off), S1=338 .. S8=1380 MHz.
+    assert!({str(t6030_powered_none).lower()}, "t6030::LAYOUT.powered must be None on G15S 26B123");
+    let j516s_mhz: [u32; 9] = [0, 338, 618, 796, 924, 1056, 1182, 1312, 1380];
+    let t6030_freqs = StateFrequencies::new(j516s_mhz.iter().copied()).expect("9 states fit in StateFrequencies");
+    assert_eq!(t6030_freqs.max_pstate(), 8);
+    assert_eq!(t6030_freqs.hz(0), None);
+    assert_eq!(t6030_freqs.hz(1), Some(338_000_000));
+    assert_eq!(t6030_freqs.hz(8), Some(1_380_000_000));
+    assert_eq!(t6030_freqs.hz(9), None);
+    assert_eq!(t6030_freqs.max_hz(), Some(1_380_000_000));
+
+    let t6030_proto = {t6030_protocol};
+    assert!(t6030_proto.reports_pstate(), "T6030 telemetry_protocol must report pstate");
+    let mut t6030_tel = telemetry::Telemetry::new(t6030_proto, t6030_freqs.max_pstate());
+    t6030_tel.record(&u0, 1000, AGE);
+    t6030_tel.record(&u1, 9_000_000, AGE);
+    t6030_tel.record(&interval, 9_000_000, AGE);
+    let mut t6030_state = [0u32; 18];
+    t6030_state[0] = 0x1b;
+    t6030_state[1] = 8;
+    t6030_state[3] = 8;
+    t6030_tel.record(&t6030_state, 9_000_000, AGE);
+    let mut t6030_view = qualify(t6030_proto, t6030_tel.read(9_000_000, AGE));
+    assert_eq!(t6030_view.pstate_status, telemetry::VALID);
+    assert_eq!(t6030_view.pstate, 8);
+    t6030_view.achieved_frequency_hz = t6030_freqs.hz(t6030_view.pstate).unwrap_or(0);
+    assert_eq!(t6030_view.achieved_frequency_hz, 1_380_000_000);
+    t6030_state[1] = 9;
+    t6030_state[3] = 9;
+    t6030_tel.record(&t6030_state, 9_500_000, AGE);
+    assert_eq!(qualify(t6030_proto, t6030_tel.read(9_500_000, AGE)).pstate_status, telemetry::UNAVAILABLE);
 
     // Unmeasured G15 26B123 chips on Protocol::NONE fail closed for pstate and busy_ns.
     let none = telemetry::Telemetry::new(telemetry::Protocol::NONE, 10);
