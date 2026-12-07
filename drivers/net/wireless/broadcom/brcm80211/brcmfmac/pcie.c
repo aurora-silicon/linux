@@ -417,6 +417,8 @@ struct brcmf_pciedev_info {
 	enum brcmf_pcie_state state;
 	/* Published only after the asynchronous firmware setup has completed. */
 	bool setup_complete;
+	bool setup_failed;
+	wait_queue_head_t setup_wait;
 	/* This binding blocked reset work for the active radio transaction. */
 	bool sleep_reset_blocked;
 	bool in_irq;
@@ -2077,6 +2079,7 @@ static int brcmf_pcie_reset(struct device *dev)
 
 	WRITE_ONCE(devinfo->reset_wanted, false);
 	WRITE_ONCE(devinfo->setup_complete, false);
+	WRITE_ONCE(devinfo->setup_failed, false);
 	devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
 	brcmf_pcie_intr_disable(devinfo);
 	if (devinfo->irq_allocated)
@@ -2112,6 +2115,9 @@ static int brcmf_pcie_reset(struct device *dev)
 	fwreq = brcmf_pcie_prepare_fw_request(devinfo);
 	if (!fwreq) {
 		dev_err(dev, "Failed to prepare FW request\n");
+		/* Pairs with smp_load_acquire() in brcmf_pcie_pm_prepare(). */
+		smp_store_release(&devinfo->setup_failed, true);
+		wake_up_all(&devinfo->setup_wait);
 		return -ENOMEM;
 	}
 
@@ -2119,6 +2125,9 @@ static int brcmf_pcie_reset(struct device *dev)
 	if (err) {
 		dev_err(dev, "Failed to prepare FW request\n");
 		kfree(fwreq);
+		/* Pairs with smp_load_acquire() in brcmf_pcie_pm_prepare(). */
+		smp_store_release(&devinfo->setup_failed, true);
+		wake_up_all(&devinfo->setup_wait);
 	}
 
 	return err;
@@ -2997,6 +3006,7 @@ static void brcmf_pcie_setup(struct device *dev, int ret,
 	brcmf_pcie_fwcon_timer(devinfo, true);
 	/* Publish completed firmware setup before suspend admission. */
 	smp_store_release(&devinfo->setup_complete, true);
+	wake_up_all(&devinfo->setup_wait);
 
 	return;
 
@@ -3004,6 +3014,9 @@ fail:
 	brcmf_err(bus, "Dongle setup failed\n");
 	brcmf_pcie_bus_console_read(devinfo, true);
 	brcmf_fw_crashed(dev);
+	/* Pairs with smp_load_acquire() in brcmf_pcie_pm_prepare(). */
+	smp_store_release(&devinfo->setup_failed, true);
+	wake_up_all(&devinfo->setup_wait);
 	device_release_driver(dev);
 }
 
@@ -3287,6 +3300,7 @@ brcmf_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		return ret;
 
 	devinfo->pdev = pdev;
+	init_waitqueue_head(&devinfo->setup_wait);
 	pcie_bus_dev = NULL;
 	devinfo->ci = brcmf_chip_attach(devinfo, pdev->device,
 					&brcmf_pcie_buscore_ops);
@@ -3391,6 +3405,7 @@ brcmf_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 fail_brcmf:
 	brcmf_free(&devinfo->pdev->dev);
 fail_bus:
+	dev_set_drvdata(&pdev->dev, NULL);
 	kfree(bus->msgbuf);
 	kfree(bus);
 fail:
@@ -3610,6 +3625,8 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
 	brcmf_dbg(PCIE, "Enter\n");
 
 	bus = dev_get_drvdata(dev);
+	if (!bus)
+		return 0;
 	devinfo = bus->bus_priv.pcie->devinfo;
 
 	if (devinfo->wowl_irq && devinfo->wowl_enabled &&
@@ -3690,6 +3707,8 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 	brcmf_dbg(PCIE, "Enter\n");
 
 	bus = dev_get_drvdata(dev);
+	if (!bus)
+		return 0;
 	devinfo = bus->bus_priv.pcie->devinfo;
 	brcmf_dbg(PCIE, "Enter, dev=%p, bus=%p\n", dev, bus);
 
@@ -3771,6 +3790,26 @@ static int brcmf_pcie_pm_prepare(struct device *dev)
 		return 0;
 
 	devinfo = bus->bus_priv.pcie->devinfo;
+	/*
+	 * A dark wake re-enters suspend immediately after brcmf_pcie_pm_leave_D3()
+	 * kicked off an asynchronous firmware load (~1.2 s). Wait for setup here
+	 * while devices are still resumed and new children (wiphy/netdev) may be
+	 * registered under this parent. Pairs with smp_store_release() in
+	 * brcmf_pcie_setup() and brcmf_pcie_reset().
+	 */
+	if (!smp_load_acquire(&devinfo->setup_complete)) {
+		wait_event_timeout(devinfo->setup_wait,
+				   READ_ONCE(devinfo->setup_complete) ||
+				   READ_ONCE(devinfo->setup_failed),
+				   msecs_to_jiffies(6000));
+		/* Pairs with smp_store_release() in brcmf_pcie_setup(). */
+		if (!smp_load_acquire(&devinfo->setup_complete)) {
+			brcmf_err(bus, "firmware setup %s before suspend\n",
+				  READ_ONCE(devinfo->setup_failed) ?
+				  "failed" : "timed out");
+			return -EBUSY;
+		}
+	}
 	if (!devinfo->fwseed ||
 	    devinfo->pdev->device != BRCM_PCIE_4378_DEVICE_ID ||
 	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
