@@ -1720,6 +1720,54 @@ static void ave_t8112_26b123_build(struct kunit *test)
 }
 
 /*
+ * The A18 Pro: the 27.2 stub's sizes keep ave_t8140 (device 26, type 26, the
+ * 26B123 layout); the 26.6.2 stub's select the 9003.78.0 build (device 29,
+ * type 27), whatever their order in the match table.
+ */
+static void ave_t8140_26b123_build(struct kunit *test)
+{
+	const struct ave_variant *n = ave_t8140.next_build;
+	const struct ave_fw_layout *l;
+
+	KUNIT_ASSERT_NOT_NULL(test, n);
+	KUNIT_ASSERT_EQ(test, ave_t8140.build_count, 1U);
+	KUNIT_EXPECT_EQ(test, ave_t8140.builds[0].text_size, 0x154000U);
+	KUNIT_EXPECT_EQ(test, ave_t8140.builds[0].data_size, 0x130000U);
+	KUNIT_EXPECT_EQ(test, ave_t8140.builds[0].text_crc, AVE_FW_TEXT_CRC_T8140_26B123);
+	KUNIT_EXPECT_EQ(test, ave_t8140.builds[0].text_boot_word, 0x4224U);
+	KUNIT_EXPECT_EQ(test, ave_t8140.boot_device_id, 26U);
+	KUNIT_EXPECT_EQ(test, ave_t8140.device_type, 26U);
+	KUNIT_EXPECT_TRUE(test, ave_t8140.boot_qualified);
+
+	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t8140, 0x154000, 0x130000),
+			    &ave_t8140);
+	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t8140, 0x14c000, 0x130000), n);
+	/* The M4's 27.2 sizes are not this chip's: refused by size. */
+	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t8140, 0x154000, 0x12c000),
+			    &ave_t8140);
+	KUNIT_EXPECT_FALSE(test, ave_fw_sizes_match(&ave_t8140, 0x154000, 0x12c000));
+	KUNIT_EXPECT_FALSE(test, ave_fw_sizes_match(&ave_t8140, 0x14c000, 0x130000));
+	KUNIT_EXPECT_FALSE(test, ave_fw_sizes_match(n, 0x154000, 0x130000));
+
+	/* The 26.6.2 build is unchanged. */
+	KUNIT_EXPECT_NULL(test, n->next_build);
+	KUNIT_EXPECT_TRUE(test, n->boot_qualified);
+	KUNIT_EXPECT_PTR_EQ(test, n->regs, ave_t8140.regs);
+	KUNIT_EXPECT_EQ(test, n->boot_device_id, 29U);
+	KUNIT_EXPECT_EQ(test, n->device_type, 27U);
+	KUNIT_EXPECT_EQ(test, n->boot_arg_value, ave_t8140.boot_arg_value);
+	KUNIT_EXPECT_EQ(test, n->lfs_ref_scale, ave_t8140.lfs_ref_scale);
+	KUNIT_EXPECT_TRUE(test, ave_fw_sizes_match(n, 0x14c000, 0x130000));
+
+	/* 26B123 command sizes, not 26A428's. */
+	l = ave_layout_for_crc(AVE_FW_TEXT_CRC_T8140_26B123);
+	KUNIT_EXPECT_PTR_EQ(test, l, &ave_layout_26b123);
+	KUNIT_ASSERT_NOT_NULL(test, l);
+	KUNIT_EXPECT_EQ(test, l->bytes[0][AVE_IMAGE_PROCESS], 0x6e08U);
+	KUNIT_EXPECT_EQ(test, l->bytes[1][AVE_IMAGE_PROCESS], 0x78c8U);
+}
+
+/*
  * The M4 with the 26.6.2 stub: its segment sizes select the 9003.78.0 build
  * (device 26, handshake type 24, the 9003.78.0 layout); the 27.2 stub's sizes
  * keep ave_t8132 (device 23, type 23, the 26B123 layout).
@@ -2626,6 +2674,7 @@ static struct kunit_case ave_abi_cases[] = {
 	KUNIT_CASE(ave_t8112_26b123_build),
 	KUNIT_CASE(ave_t8122_25g83_build),
 	KUNIT_CASE(ave_t8132_25g83_build),
+	KUNIT_CASE(ave_t8140_26b123_build),
 	KUNIT_CASE(ave_t6041_26b123_build),
 	KUNIT_CASE(ave_hevc_bframe_extra_bits),
 	KUNIT_CASE(ave_t8103_26b123_build),

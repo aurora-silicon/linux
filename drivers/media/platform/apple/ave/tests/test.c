@@ -79,6 +79,10 @@ static void facts(void)
 	assert(!ave_layout_for_crc(0xffffffff));
 	assert(!ave_layout_for_crc(0x2ce7359e));
 	assert(ave_layout_for_crc(0x69c54454) == &ave_layout_9003_78_0);
+	/* The A18 Pro's 27.2 build takes the 26B123 command sizes. */
+	assert(ave_layout_for_crc(AVE_FW_TEXT_CRC_T8140_26B123) == &ave_layout_26b123);
+	assert(ave_layout_26b123.bytes[0][AVE_IMAGE_PROCESS] == 0x6e08);
+	assert(ave_layout_26b123.bytes[1][AVE_IMAGE_PROCESS] == 0x78c8);
 	assert(ave_fw_check_build(&dev) == -EOPNOTSUPP);
 	dev.text_crc = 0x69c54454;
 	assert(ave_fw_check_build(&dev) == -EOPNOTSUPP);

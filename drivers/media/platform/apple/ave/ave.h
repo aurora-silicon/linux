@@ -240,6 +240,12 @@ enum ave_opcode {
  */
 #define AVE_FW_TEXT_CRC_T8142_26B123 0x24eb4625
 /*
+ * The A18 Pro (T8140) build of macOS 27.2 (26B123; 27.2.1 26B131 ships it
+ * unchanged): TEXT 0x154000, DATA 0x130000. The per-boot word at 0x4224 and
+ * the link cell at 0x423c are zero in the image.
+ */
+#define AVE_FW_TEXT_CRC_T8140_26B123 0xa945c267
+/*
  * The M2 Ultra (T6022) build of AppleAVE2FW 6070.11.1, macOS 13.5, with the
  * DATA link cell at TEXT 0x423c zeroed.
  */
@@ -691,7 +697,7 @@ static inline struct ave_ctx *ave_file_to_ctx(struct file *file)
 }
 
 extern const struct ave_variant ave_t6000, ave_t6022, ave_t6030, ave_t6041,
-	ave_t6050, ave_t8103, ave_t8112, ave_t8122, ave_t8132, ave_m3;
+	ave_t6050, ave_t8103, ave_t8112, ave_t8122, ave_t8132, ave_t8140, ave_m3;
 
 /* ave-fw.c */
 u64 ave_fw_vcbar(const struct ave_variant *variant, u64 text_iova);
