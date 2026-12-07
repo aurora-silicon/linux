@@ -29,6 +29,7 @@
 #include "dcp-indicator.h"
 #include "dcp-privacy-render.h"
 #include "plane.h"
+#include "trace.h"
 
 #define IND_PRESENT_TIMEOUT	msecs_to_jiffies(1000)
 #define IND_FADE_INTERVAL	msecs_to_jiffies(24)
@@ -466,6 +467,8 @@ static int dcp_indicator_request(struct apple_dcp *dcp, unsigned int mask)
 
 	spin_lock_irqsave(&ci->lock, flags);
 	ret = dcp_ind_begin(&ci->state, mask);
+	if (!ret)
+		trace_dcp_capture_indicator(dcp, ci->state.request.generation, mask, false);
 	spin_unlock_irqrestore(&ci->lock, flags);
 	if (ret)
 		return ret;
@@ -589,16 +592,20 @@ static struct dcp_ind_presentation dcp_indicator_frame_presentation(struct drm_f
 	return container_of(fb, struct dcp_indicator_frame, fb)->presentation;
 }
 
-static void dcp_indicator_swap_done_locked(struct dcp_camera_indicator *ci,
+static void dcp_indicator_swap_done_locked(struct apple_dcp *dcp,
 					   struct dcp_ind_presentation shown)
 {
+	struct dcp_camera_indicator *ci = &dcp->camera_ind;
 	bool pending = ci->state.state == DCP_IND_PENDING;
 
 	if (!ci->plane)
 		return;
 	dcp_ind_present_done(&ci->state, shown);
-	if (pending && ci->state.state == DCP_IND_LIT && ci->state.fade == DCP_IND_FADE_IN)
-		queue_delayed_work(system_percpu_wq, &ci->fade, IND_FADE_INTERVAL);
+	if (pending && ci->state.state == DCP_IND_LIT) {
+		trace_dcp_capture_indicator(dcp, shown.generation, shown.mask, true);
+		if (ci->state.fade == DCP_IND_FADE_IN)
+			queue_delayed_work(system_percpu_wq, &ci->fade, IND_FADE_INTERVAL);
+	}
 	/* Release clears the plane under this lock before cancelling queued work. */
 	if (dcp_ind_wants_resume(&ci->state))
 		schedule_work(&ci->resume);
@@ -613,7 +620,7 @@ void dcp_indicator_swap_done(struct apple_dcp *dcp, struct drm_framebuffer *slot
 	if (!ci->has_surf)
 		return;
 	spin_lock_irqsave(&ci->lock, flags);
-	dcp_indicator_swap_done_locked(ci, dcp_indicator_frame_presentation(slot_fb));
+	dcp_indicator_swap_done_locked(dcp, dcp_indicator_frame_presentation(slot_fb));
 	spin_unlock_irqrestore(&ci->lock, flags);
 }
 
@@ -641,7 +648,7 @@ void dcp_indicator_swap_complete(struct apple_dcp *dcp)
 	if (!ci->has_surf)
 		return;
 	spin_lock_irqsave(&ci->lock, flags);
-	dcp_indicator_swap_done_locked(ci, dcp_ind_slot_complete(&ci->slot));
+	dcp_indicator_swap_done_locked(dcp, dcp_ind_slot_complete(&ci->slot));
 	spin_unlock_irqrestore(&ci->lock, flags);
 }
 
