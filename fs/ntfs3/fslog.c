@@ -4589,6 +4589,7 @@ check_attr_table:
 		}
 
 		oe->is_attr_name = 0;
+		oe->name_len = 0;
 		oe->ptr = NULL;
 	}
 
@@ -4906,6 +4907,7 @@ copy_lcns:
 		} else {
 			oe->ptr = NULL;
 			oe->is_attr_name = 0;
+			oe->name_len = 0;
 		}
 
 		goto next_log_record_analyze;
