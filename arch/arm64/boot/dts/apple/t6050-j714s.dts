@@ -570,6 +570,7 @@
  * upscaling, so those two are listed as well.
  */
 &isp0 {
+	/delete-property/ apple,camera-indicator;
 	/delete-node/ sensor-presets;
 
 	sensor-presets {
