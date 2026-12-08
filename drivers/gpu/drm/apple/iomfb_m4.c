@@ -3846,8 +3846,8 @@ static int iomfb_m4_swap(struct iomfb_m4 *dcp, const struct dcp_m4_frame *frame)
  * pcc_stability_threshold swaps (firmware RuntimeProperty 128,
  * PCCStabilityThreshold) paced by one panel frame period so the DCP BLM/PCC2D
  * sloper converges even when the client goes static after a single frame
- * transition. The DCP keeps isr_pcc_stable internal to its BLM M3 and does not
- * publish a PCC/BLM convergence signal to the AP.
+ * transition. The DCP keeps its PCC stability check internal to the BLM
+ * microcontroller and does not publish a PCC/BLM convergence signal to the AP.
  *
  * Returns true if a settle step ran or halted entry (caller must not enter
  * idle_cache yet), false to proceed with idle_cache.
@@ -4163,6 +4163,7 @@ static struct attribute *iomfb_m4_adapt_attrs[] = {
 static const struct attribute_group iomfb_m4_adapt_group = {
 	.attrs = iomfb_m4_adapt_attrs,
 };
+
 /* As iomfb_m4_present(), @dst_y panel rows down: a notch-free frame. */
 int iomfb_m4_present_at(struct apple_dcp *owner, struct drm_framebuffer *fb,
 			dma_addr_t dva, size_t mapped, u32 dst_y)
