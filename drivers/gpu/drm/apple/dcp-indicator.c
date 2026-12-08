@@ -639,7 +639,7 @@ static int dcp_capture_admit_panel_off(struct apple_dcp *dcp, unsigned int bit)
 		return ret;
 	}
 	dev_dbg(dcp->dev, "capture %#x admitted with the internal panel off\n", bit);
-	return 0;
+	return APPLE_DCP_CAPTURE_PANEL_OFF;
 }
 
 static int dcp_capture_set(struct device *dev, enum apple_dcp_capture_kind kind, bool on,
@@ -744,11 +744,12 @@ EXPORT_SYMBOL_GPL(apple_dcp_capture_indicator_set);
 /*
  * Admit a new capture; stop it with apple_dcp_capture_indicator_set(..., false).
  * Returns 0 once the internal panel confirmed the indicator. While the
- * internal panel is off, returns 0 as well when another display is lit: the
- * user works there and the desktop shows its own indicator on it, and the
- * internal panel carries the kernel's in its first frame when it lights
- * again. With no display lit, nobody could see any indicator: -ENODEV.
- * Other refusals as for apple_dcp_capture_indicator_set().
+ * internal panel is off and another display is lit, returns
+ * APPLE_DCP_CAPTURE_PANEL_OFF: admitted and held, the user works on that
+ * display where the desktop shows its own indicator, and the internal panel
+ * carries the kernel's in its first frame when it lights again. With no
+ * display lit, nobody could see any indicator: -ENODEV. Other refusals as for
+ * apple_dcp_capture_indicator_set().
  */
 int apple_dcp_capture_start(struct device *dev, enum apple_dcp_capture_kind kind)
 {

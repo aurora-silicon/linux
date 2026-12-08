@@ -24,10 +24,14 @@ Description:
 
 		The file is created with the device, so it is visible to the
 		device's "add" uevent. "kernel" holds for the device's
-		lifetime, with one exception: a camera whose display turns
+		lifetime, with two exceptions: a camera whose display turns
 		out, once it binds, to have no way to confirm the indicator
-		reads "none" from then on. Read the value when a stream
-		starts.
+		reads "none" from then on; and a microphone reads "none"
+		while a capture runs that was admitted with the built-in
+		panel powered down (its indicator is then on no lit
+		screen), and "kernel" again once that capture stopped. A
+		microphone's changes wake poll(2) with POLLPRI. Read the
+		value when a stream starts.
 
 		An absent file, or any value other than "kernel", means the
 		kernel makes no claim about this device. "kernel" covers the
