@@ -27,6 +27,7 @@ FIXTURE = r'''
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+typedef uint16_t u16;
 typedef uint32_t u32;
 #define BIT(n) (1U << (n))
 #define GENMASK(h, l) ((~0U << (l)) & (~0U >> (31 - (h))))

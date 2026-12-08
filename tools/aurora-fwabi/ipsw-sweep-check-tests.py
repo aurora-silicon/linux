@@ -60,9 +60,16 @@ SWEEP_MUTATIONS = {
 TREE_EDITS = {
     'crc-upper-0x': ('drivers/media/platform/apple/ave/ave.h',
                      '#define AVE_FW_TEXT_CRC_T6040_26B123 0x416564e5', '#define AVE_FW_TEXT_CRC_T6040_26B123 0X416564E4'),
+    'crc-octal': ('drivers/media/platform/apple/ave/ave.h',
+                  '#define AVE_FW_TEXT_CRC_T6040_26B123 0x416564e5', '#define AVE_FW_TEXT_CRC_T6040_26B123 010131262344'),
+    'crc-bad-octal': ('drivers/media/platform/apple/ave/ave.h',
+                      '#define AVE_FW_TEXT_CRC_T6040_26B123 0x416564e5', '#define AVE_FW_TEXT_CRC_T6040_26B123 089'),
     'word-parens': ('drivers/gpu/drm/asahi/g17/fw/m5/initdata.rs',
                     'COMMON26B123_INITDATA_VERSION_WORD: u64 = 0x0c8b_6339_83a0_04c0;',
                     'COMMON26B123_INITDATA_VERSION_WORD: u64 = (0x0c8b_6339_83a0_04c1);'),
+    'word-comment': ('drivers/gpu/drm/asahi/g17/fw/m5/initdata.rs',
+                     'COMMON26B123_INITDATA_VERSION_WORD: u64 = 0x0c8b_6339_83a0_04c0;',
+                     'COMMON26B123_INITDATA_VERSION_WORD: u64 = 0x0c8b_6339_83a0_04c1 /* edited */;'),
     'word-unreadable': ('drivers/gpu/drm/asahi/g17/fw/m5/initdata.rs',
                         'COMMON26B123_INITDATA_VERSION_WORD: u64 = 0x0c8b_6339_83a0_04c0;',
                         'COMMON26B123_INITDATA_VERSION_WORD: u64 = 0x0c8b_6339_83a0_04c0 | 0;'),
@@ -117,6 +124,33 @@ def main():
         t3 = tree_with(work, DISPLAY, text_new)
         f3, w3, _, _, _ = chk.check(t3, sweep)
         assert not f3 and any('not in the sweep' in w for w in w3), 'an unswept constant must warn'
+        # Unchanged values with valid inline comments or C11 octal spelling must pass cleanly.
+        m5_rel = 'drivers/gpu/drm/asahi/g17/fw/m5/initdata.rs'
+        m5_old = 'COMMON26B123_INITDATA_VERSION_WORD: u64 = 0x0c8b_6339_83a0_04c0;'
+        m5_text = (ROOT / m5_rel).read_text()
+        assert m5_old in m5_text
+        t4 = tree_with(
+            work, m5_rel,
+            m5_text.replace(
+                m5_old,
+                'COMMON26B123_INITDATA_VERSION_WORD: u64 = /* outer /* ; */ */ 0x0c8b_6339_83a0_04c0 /* unchanged */;',
+            ),
+        )
+        f4, w4, _, _, n_gpu4 = chk.check(t4, sweep)
+        assert not f4 and n_gpu4 >= 1 and not any('VERSION_WORD' in w or 'not readable' in w for w in w4), \
+            f'unchanged Rust literal with comments must pass cleanly: {f4} {w4} n_gpu={n_gpu4}'
+        ave_rel = 'drivers/media/platform/apple/ave/ave.h'
+        ave_old = '#define AVE_FW_TEXT_CRC_T6040_26B123 0x416564e5'
+        ave_text = (ROOT / ave_rel).read_text()
+        assert ave_old in ave_text
+        t5 = tree_with(work, ave_rel, ave_text.replace(ave_old, '#define AVE_FW_TEXT_CRC_T6040_26B123 010131262345U /* octal */'))
+        f5, w5, n_id5, _, _ = chk.check(t5, sweep)
+        assert not f5 and n_id5 >= 1 and not any('AVE_FW_TEXT_CRC' in w or 'not readable' in w for w in w5), \
+            f'unchanged C11 octal literal must pass cleanly: {f5} {w5} n_id={n_id5}'
+        # Invalid octal must fail cleanly as unreadable rather than raising ValueError.
+        t6 = tree_with(work, ave_rel, ave_text.replace(ave_old, '#define AVE_FW_TEXT_CRC_T6040_26B123 089'))
+        f6, _, _, _, _ = chk.check(t6, sweep)
+        assert any('not readable' in f for f in f6), f'invalid C octal must report unreadable: {f6}'
     print(f'PASS: {n_id} identity constants, {n_tab} DCP method tables, {n_gpu} GPU ABI constants equal the '
           f'{len(sweep["builds"])}-build IPSW sweep; loaded-digest edit and new constant warn')
     return 0

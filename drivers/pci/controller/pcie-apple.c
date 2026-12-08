@@ -320,6 +320,16 @@ struct hw_info {
 	 */
 	bool no_inc_mrrs;
 	/*
+	 * Clamp Max_Read_Request_Size (bytes) and disable endpoint ASPM L0s/L1
+	 * for discrete display-class GPUs behind a tunneled PCIe-C host, and
+	 * raise the host's root-port Completion Timeout to Range C (1s - 3.5s)
+	 * while a display endpoint is attached. T6050 PCIe-C advertises 128B
+	 * MPS and discrete GPUs over TB5 stall with 512B reads or endpoint ASPM
+	 * transitions; non-display tunnel devices keep default MRRS, ASPM, and
+	 * 50 ms Completion Timeout.
+	 */
+	u16 egpu_max_mrrs;
+	/*
 	 * A firmware sleep takes the conventional ports' power: the noirq resume
 	 * sets them up again, after the PWREN GPIOs' provider and before the
 	 * functions behind them.
@@ -549,6 +559,7 @@ static const struct hw_info t6050_pciec_hw = {
 	.msimap_by_vector	= true,
 	.mps_timers		= true,
 	.s2idle_hold_domain	= true,
+	.egpu_max_mrrs		= 128,
 };
 
 /* T8142 shares this register layout, with its own three-cell AIC MSI slice. */
@@ -4935,6 +4946,34 @@ static int apple_pcie_tunnel_add_link(struct apple_pcie *pcie,
 	return ret;
 }
 
+/* PCIe Base Spec DEVCAP2/DEVCTL2 Completion Timeout Range C (1s - 3.5s) */
+#define APPLE_PCIE_DEVCAP2_CTO_RANGE_C	BIT(2)
+#define APPLE_PCIE_DEVCTL2_CTO_1S_3_5S	0x000a
+
+static void apple_pcie_tunnel_tune_egpu(struct apple_pcie *pcie,
+					struct pci_dev *pdev)
+{
+	struct pci_dev *rp;
+	u32 devcap2 = 0;
+
+	if (!pcie->hw->egpu_max_mrrs || !pci_is_pcie(pdev) ||
+	    !pci_is_display(pdev))
+		return;
+
+	pcie_aspm_remove_cap(pdev, PCI_EXP_LNKCAP_ASPM_L0S |
+			     PCI_EXP_LNKCAP_ASPM_L1);
+	pcie_set_readrq(pdev, pcie->hw->egpu_max_mrrs);
+
+	rp = pcie_find_root_port(pdev);
+	if (rp) {
+		pcie_capability_read_dword(rp, PCI_EXP_DEVCAP2, &devcap2);
+		if (devcap2 & APPLE_PCIE_DEVCAP2_CTO_RANGE_C)
+			pcie_capability_clear_and_set_word(rp, PCI_EXP_DEVCTL2,
+							   PCI_EXP_DEVCTL2_COMP_TIMEOUT,
+							   APPLE_PCIE_DEVCTL2_CTO_1S_3_5S);
+	}
+}
+
 /*
  * A function behind a cold-initialized T600x/T602x tunnel stays in D0
  * (NO_D3) when it runtime-suspends, but its wakeup never arrives: an xHCI
@@ -4973,10 +5012,19 @@ static int apple_pcie_tunnel_pci_notify(struct notifier_block *nb,
 		pm_runtime_get_noresume(&pdev->dev);
 		if (pci_pcie_type(pdev) == PCI_EXP_TYPE_ROOT_PORT)
 			pcie_aspm_remove_cap(pdev, PCI_EXP_LNKCAP_ASPM_L1);
+		apple_pcie_tunnel_tune_egpu(pcie, pdev);
 		break;
 	case BUS_NOTIFY_DEL_DEVICE:
 		if (pcie->hw->adopt_link)
 			break;
+		if (pcie->hw->egpu_max_mrrs && pci_is_pcie(pdev) &&
+		    pci_is_display(pdev)) {
+			struct pci_dev *rp = pcie_find_root_port(pdev);
+
+			if (rp)
+				pcie_capability_clear_word(rp, PCI_EXP_DEVCTL2,
+							   PCI_EXP_DEVCTL2_COMP_TIMEOUT);
+		}
 		pm_runtime_put_noidle(&pdev->dev);
 		break;
 	}

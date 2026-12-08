@@ -1535,7 +1535,12 @@ static void av_work_service_terminate(struct work_struct *work)
 }
 #endif
 
-/* Close the instance replaced while it was open, then retire it. */
+/*
+ * Close the instance replaced while it was open, then retire it. The Close
+ * is not waited for: a firmware may never answer it on an instance it has
+ * replaced, and the successor's Open waits behind this work. Its late reply,
+ * if any, ends the command on the retired instance (afk_service_call_nowait()).
+ */
 static void av_audiosrv_close_replaced(struct audiosrv_data *asrv)
 {
 	struct apple_epic_service *old;
@@ -1552,14 +1557,15 @@ static void av_audiosrv_close_replaced(struct audiosrv_data *asrv)
 		return;
 	dev = old->ep->dcp->dev;
 	channel = old->channel;
-	ret = afk_service_call(old, 0, asrv->cmds.close, NULL, 0, 16, NULL, 0, 16);
+	ret = afk_service_call_nowait(old, 0, asrv->cmds.close, NULL, 0, 16, 16);
 	if (ret == -ENODEV)
 		dev_dbg(dev, "replaced audio service on channel %u already gone\n", channel);
 	else if (ret)
 		dev_err(dev, "error closing the replaced audio service on channel %u: %d\n",
 			channel, ret);
 	else
-		dev_info(dev, "closed the replaced audio service on channel %u\n", channel);
+		dev_info(dev, "sent the Close of the replaced audio service on channel %u\n",
+			 channel);
 	scoped_guard(mutex, &asrv->plug_lock)
 		asrv->closing = NULL;
 	afk_service_retire_channel(old, channel);
