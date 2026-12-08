@@ -342,6 +342,13 @@ impl AscControl<'_> {
             .relaxed()
             .update(ASC_CPU_CONTROL, |r| r.with_const_cpu_run::<1>());
     }
+
+    pub(crate) fn stop_cpu(&self) {
+        self.mmio
+            .as_view()
+            .relaxed()
+            .update(ASC_CPU_CONTROL, |r| r.with_const_cpu_run::<0>());
+    }
 }
 
 /// Device resources for this GPU instance.
