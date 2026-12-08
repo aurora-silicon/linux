@@ -5,6 +5,8 @@
 #include <linux/errno.h>
 #include <linux/kconfig.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
+#include <linux/platform_device.h>
 #include <linux/string.h>
 #include <linux/types.h>
 
@@ -133,6 +135,35 @@ static inline bool apple_dcp_camera_indicator_unsupported(const struct device_no
 static inline int apple_dcp_camera_indicator_set(struct device *dcp, bool on)
 {
 	return apple_dcp_capture_indicator_set(dcp, APPLE_DCP_CAPTURE_CAMERA, on);
+}
+
+/*
+ * For a capture device whose DT property @prop names the display that confirms
+ * its indicator. Returns 1, admitting capture without an indicator, when the
+ * device has no such property.
+ */
+static inline int apple_dcp_capture_gate_of(struct device *dev, const char *prop,
+					    enum apple_dcp_capture_kind kind, bool on)
+{
+	struct platform_device *dcp;
+	struct device_node *node;
+	int ret;
+
+	if (!of_property_present(dev->of_node, prop))
+		return 1;
+
+	node = of_parse_phandle(dev->of_node, prop, 0);
+	if (!node)
+		return on ? -ENODEV : 0;
+
+	dcp = of_find_device_by_node(node);
+	of_node_put(node);
+	if (!dcp)
+		return on ? -ENODEV : 0;
+
+	ret = apple_dcp_capture_indicator_set(&dcp->dev, kind, on);
+	put_device(&dcp->dev);
+	return ret;
 }
 
 /* T8122 internal DCP image shipped with macOS 27.2 (26B123). */
