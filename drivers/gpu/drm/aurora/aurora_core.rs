@@ -1,0 +1,984 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+//! Clean-slate, lean, lock-minimal Rust DRM GPU driver for Apple Silicon AGX
+//! (G15S, G16G, G17P, and G17S).
+
+mod abi;
+mod chip;
+mod cmd;
+mod driver;
+mod fence;
+mod file;
+mod fw;
+mod gem;
+mod initdata;
+mod queue;
+mod regs;
+mod ring;
+mod shim;
+mod uat;
+mod vm;
+
+kernel::module_platform_driver! {
+    type: driver::AuroraPlatformDriver,
+    name: "drm_aurora",
+    authors: ["Aurora Silicon Contributors"],
+    description: "Aurora DRM GPU driver for Apple Silicon AGX",
+    license: "GPL v2",
+    params: {
+        soft_faults: u8 {
+            default: 2,
+            description: "Soft fault mode (0=disabled, 1=enabled, 2=auto: enabled on G16+)",
+        },
+        mem_limit_pct: u32 {
+            default: 75,
+            description: "GPU memory limit as percentage of system RAM (10..95)",
+        },
+        hang_timeout_ms: u32 {
+            default: 5000,
+            description: "Hardware hang timeout in milliseconds",
+        },
+        debug_mask: u32 {
+            default: 0,
+            description: "Debug trace bitmask (0=quiet)",
+        },
+    },
+}
+
+#[kernel::macros::kunit_tests(aurora_gpu)]
+mod tests {
+    use super::*;
+    use kernel::init::InPlaceInit;
+    use kernel::prelude::*;
+    use kernel::uapi;
+
+    #[test]
+    fn test_chip_table_coverage() {
+        assert!(chip::lookup_by_id(0x8103).is_some());
+        assert!(chip::lookup_by_id(0x6030).is_some());
+        assert!(chip::lookup_by_id(0x8132).is_some());
+        assert!(chip::lookup_by_id(0x8140).is_some());
+        assert!(chip::lookup_by_id(0x6050).is_some());
+        assert!(chip::lookup_by_id(0x8152).is_some());
+        assert!(chip::lookup_by_id(0xdead).is_none());
+
+        let m3p = chip::lookup_by_id(0x6030).unwrap();
+        assert!(!m3p.has_flag(chip::CHIP_F_MAP_KERN_TO_USER));
+        assert!(m3p.vm_start <= 0x1_0000_0000);
+    }
+
+    #[test]
+    fn test_layout_band_relocator() {
+        let bands = [
+            abi::LayoutBand { threshold: 0x100, delta: 0x10 },
+            abi::LayoutBand { threshold: 0x200, delta: -0x08 },
+        ];
+        assert_eq!(abi::translate_offset(0x80, &bands), 0x80);
+        assert_eq!(abi::translate_offset(0x100, &bands), 0x110);
+        assert_eq!(abi::translate_offset(0x240, &bands), 0x248);
+    }
+
+    #[test]
+    fn test_uat_pte_encoding_and_slc() {
+        let rw = uat::encode_user_pte(
+            0x4000_0000,
+            uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ
+                | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE
+                | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_CACHED,
+        );
+        let ro = uat::encode_user_pte(
+            0x4000_0000,
+            uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ
+                | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_CACHED,
+        );
+        let uc = uat::encode_user_pte(
+            0x4000_0000,
+            uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ,
+        );
+        /* Cached uses MEMATTR_CACHED = 0 (AttrIndx bits [4:2] == 0) for full SLC bandwidth */
+        assert_eq!((rw >> 2) & 7, 0);
+        assert_eq!((uc >> 2) & 7, 2);
+        /* RW sets UXN (bit 54) and clears PXN (bit 53); RO clears both */
+        assert_ne!(rw & (1u64 << 54), 0);
+        assert_eq!(ro & (1u64 << 54), 0);
+        assert_eq!(ro & (1u64 << 53), 0);
+    }
+
+    #[test]
+    fn test_ring_wrap_and_decode() {
+        let mut buf = [0u8; 256];
+        let hdr = uapi::drm_aurora_pkt_hdr {
+            type_: uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16,
+            flags: 0,
+            size_bytes: (core::mem::size_of::<uapi::drm_aurora_pkt_hdr>()
+                + core::mem::size_of::<uapi::drm_aurora_pkt_compute>()) as u32,
+        };
+        let body = uapi::drm_aurora_pkt_compute {
+            seq: 42,
+            cdm_ctrl_stream_base: 0x10_0000_4000,
+            cdm_ctrl_stream_end: 0x10_0000_8000,
+            ..Default::default()
+        };
+        let hsz = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
+        let bsz = core::mem::size_of::<uapi::drm_aurora_pkt_compute>();
+        let mut pkt = [0u8; 256];
+        // SAFETY: POD UAPI structs copied into byte buffer.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                (&hdr as *const uapi::drm_aurora_pkt_hdr).cast::<u8>(),
+                pkt.as_mut_ptr(),
+                hsz,
+            );
+            core::ptr::copy_nonoverlapping(
+                (&body as *const uapi::drm_aurora_pkt_compute).cast::<u8>(),
+                pkt.as_mut_ptr().add(hsz),
+                bsz,
+            );
+        }
+        /* Write wrapped across end of 256-byte ring starting at offset 240 */
+        let total = hdr.size_bytes as usize;
+        for i in 0..total {
+            buf[(240 + i) & 255] = pkt[i];
+        }
+        let mut cons = 240u32;
+        let res = ring::read_next(&buf, 255, &mut cons, 240 + hdr.size_bytes).unwrap();
+        assert!(res.is_some());
+        let (decoded, is_nop) = res.unwrap();
+        assert!(!is_nop);
+        assert_eq!(decoded.seq, 42);
+        assert_eq!(decoded.compute.cdm_ctrl_stream_base, 0x10_0000_4000);
+        assert_eq!(cons, 240 + hdr.size_bytes);
+    }
+
+    #[test]
+    fn test_flush_id_pool_avoid() {
+        let pool = kernel::sync::Arc::pin_init(fence::FlushIdPool::new(), GFP_KERNEL).unwrap();
+        let a = pool.alloc(None).unwrap();
+        pool.free(a);
+        let b = pool.alloc(Some(a)).unwrap();
+        assert_ne!(a, b);
+        pool.free(b);
+    }
+
+    #[test]
+    fn test_cmd_encoders() {
+        let mut buf: KVec<u8> = KVec::with_capacity(0x1000, GFP_KERNEL).unwrap();
+        buf.resize(0x1000, 0, GFP_KERNEL).unwrap();
+        let p = cmd::ComputeEncodeParams {
+            desc_low_va: 0x70_0000_0000,
+            desc_fw_va: 0xffff_fc20_0010_0000,
+            cdm_base_va: 0x10_0000_4000,
+            cdm_end_va: 0x10_0000_8000,
+            usc_exec_base: 0x10_0000_0000,
+            preempt_va: 0xffff_fc20_0020_0000,
+            stamp_va: 0xffff_fc20_0030_0000,
+            kick_id: 1,
+            context_id: 5,
+            qid: 7,
+            stamp_val: 0x100,
+            event_slot: 15,
+            uma_slot: 1,
+            ..Default::default()
+        };
+        cmd::encode_sksm_compute(&mut buf, &p);
+        assert_eq!(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]), 3);
+        assert_eq!(u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]), 5);
+        cmd::encode_classic_compute(&mut buf, None, &p);
+        assert_eq!(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]), 3);
+        assert_eq!(u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]), 5);
+    }
+
+    #[test]
+    fn test_uat_batch_map_and_unmap() {
+        let mut pt = uat::PgTable::new(core::ptr::null_mut(), 42, 42).unwrap();
+        let prot = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ
+            | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE
+            | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_CACHED;
+        /* Span across an L3 table boundary (32 MiB = 0x200_0000) */
+        let base_va = 0x1_ffe_c000u64;
+        let pages = [
+            0x4000_0000u64,
+            0x4000_4000,
+            0x4000_8000,
+            0x4000_c000,
+            0x4001_0000,
+            0x4001_4000,
+            0x4001_8000,
+            0x4001_c000,
+        ];
+        pt.map_user_pages(base_va, &pages, prot).unwrap();
+        for (i, &pa) in pages.iter().enumerate() {
+            let pte = pt.lookup(base_va + (i as u64) * 16384);
+            assert_eq!(pte & uat::PTE_ADDR_MASK, pa);
+            assert_eq!((pte >> 2) & 7, 0);
+        }
+        let unmapped = pt.unmap_range(base_va + 16384, 5 * 16384);
+        assert_eq!(unmapped, 5);
+        assert_ne!(pt.lookup(base_va), 0);
+        assert_eq!(pt.lookup(base_va + 16384), 0);
+        assert_eq!(pt.lookup(base_va + 5 * 16384), 0);
+        assert_ne!(pt.lookup(base_va + 6 * 16384), 0);
+    }
+
+    #[test]
+    fn test_vm_mapping_trim_and_split() {
+        let mut maps: KVec<vm::VmMapping> = KVec::new();
+        let mut dropped: KVec<vm::VmMapping> = KVec::new();
+        let rw = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ
+            | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE;
+        maps.push(vm::VmMapping { va: 0x10000, size: 0x40000, bo_offset: 0, prot: rw, single_page: false, _bo: None }, GFP_KERNEL).unwrap();
+        maps.push(vm::VmMapping { va: 0x60000, size: 0x20000, bo_offset: 0, prot: rw, single_page: false, _bo: None }, GFP_KERNEL).unwrap();
+        /* Non-overlapping probe returns false */
+        assert!(!vm::Vm::clear_overlapping_mappings(&mut maps, &mut dropped, 0x90000, 0x10000).unwrap());
+        assert!(dropped.is_empty());
+        /* Punch a middle hole [0x20000..0x30000) -> splits first mapping into two */
+        assert!(vm::Vm::clear_overlapping_mappings(&mut maps, &mut dropped, 0x20000, 0x10000).unwrap());
+        assert_eq!(maps.len(), 3);
+        /* Trim right side of second mapping and fully cover right tail of first */
+        assert!(vm::Vm::clear_overlapping_mappings(&mut maps, &mut dropped, 0x30000, 0x40000).unwrap());
+        assert_eq!(maps.len(), 2);
+        assert_eq!(dropped.len(), 1);
+        assert!(maps.iter().any(|m| m.va == 0x10000 && m.size == 0x10000));
+        assert!(maps.iter().any(|m| m.va == 0x70000 && m.size == 0x10000));
+    }
+
+    #[test]
+    fn test_gem_align_overflow_guard() {
+        assert!(gem::align_bo_size(0).is_err());
+        assert!(gem::align_bo_size(usize::MAX).is_err());
+        assert!(gem::align_bo_size(usize::MAX - chip::PAGE_SIZE + 2).is_err());
+        assert_eq!(gem::align_bo_size(1).unwrap(), chip::PAGE_SIZE);
+        assert_eq!(gem::align_bo_size(chip::PAGE_SIZE).unwrap(), chip::PAGE_SIZE);
+        assert_eq!(gem::align_bo_size(chip::PAGE_SIZE + 1).unwrap(), chip::PAGE_SIZE * 2);
+    }
+
+    #[test]
+    fn test_security_ring_prot_and_reserved_va_guards() {
+        /* 1. sampler_count overflow & unsupported TLV sub-blocks */
+        let hsz = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
+        let csz = core::mem::size_of::<uapi::drm_aurora_pkt_compute>();
+        let hdr = uapi::drm_aurora_pkt_hdr {
+            type_: uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16,
+            flags: 0,
+            size_bytes: (hsz + csz) as u32,
+        };
+        let bad_comp = uapi::drm_aurora_pkt_compute {
+            seq: 1,
+            cdm_ctrl_stream_base: 0x10_0000_4000,
+            sampler_count: u32::MAX,
+            ..Default::default()
+        };
+        let mut pkt = [0u8; 256];
+        // SAFETY: POD structs copied into local stack buffer.
+        unsafe {
+            core::ptr::copy_nonoverlapping((&hdr as *const uapi::drm_aurora_pkt_hdr).cast::<u8>(), pkt.as_mut_ptr(), hsz);
+            core::ptr::copy_nonoverlapping((&bad_comp as *const uapi::drm_aurora_pkt_compute).cast::<u8>(), pkt.as_mut_ptr().add(hsz), csz);
+        }
+        assert!(ring::decode_packet(&pkt[..hsz + csz]).is_err());
+
+        /* Unsupported TLV sub-block must return EOPNOTSUPP */
+        let ssz = core::mem::size_of::<uapi::drm_aurora_sub_hdr>();
+        let rsz = core::mem::size_of::<uapi::drm_aurora_sub_ray_query>();
+        let ok_comp = uapi::drm_aurora_pkt_compute {
+            seq: 1,
+            cdm_ctrl_stream_base: 0x10_0000_4000,
+            sampler_count: 16,
+            ..Default::default()
+        };
+        let hdr2 = uapi::drm_aurora_pkt_hdr {
+            type_: uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16,
+            flags: 0,
+            size_bytes: (hsz + csz + ssz + rsz) as u32,
+        };
+        let sub = uapi::drm_aurora_sub_hdr {
+            type_: uapi::drm_aurora_sub_type_DRM_AURORA_SUB_RAY_QUERY as u16,
+            count: 1,
+            size_bytes: (ssz + rsz) as u32,
+        };
+        pkt.fill(0);
+        // SAFETY: POD structs copied into local stack buffer.
+        unsafe {
+            core::ptr::copy_nonoverlapping((&hdr2 as *const uapi::drm_aurora_pkt_hdr).cast::<u8>(), pkt.as_mut_ptr(), hsz);
+            core::ptr::copy_nonoverlapping((&ok_comp as *const uapi::drm_aurora_pkt_compute).cast::<u8>(), pkt.as_mut_ptr().add(hsz), csz);
+            core::ptr::copy_nonoverlapping((&sub as *const uapi::drm_aurora_sub_hdr).cast::<u8>(), pkt.as_mut_ptr().add(hsz + csz), ssz);
+        }
+        assert_eq!(ring::decode_packet(&pkt[..hsz + csz + ssz + rsz]).err(), Some(EOPNOTSUPP));
+
+        /* 2. Reserved internal VA apertures across Classic, G17P, and M5 */
+        let m1 = chip::lookup_by_id(0x8103).unwrap();
+        assert!(vm::Vm::va_overlaps_reserved(m1, 0x7e_0000_0000, 0x7f_0000_0000, 0x70_0400_0000, 0x70_0401_0000));
+        let neo = chip::lookup_by_id(0x8140).unwrap();
+        assert!(vm::Vm::va_overlaps_reserved(neo, 0x70_0000_0000, 0x71_0000_0000, 0x10_0200_0000, 0x10_0201_0000));
+        assert!(!vm::Vm::va_overlaps_reserved(neo, 0x70_0000_0000, 0x71_0000_0000, 0x10_0000_0000, 0x10_0200_0000));
+        let m5 = chip::lookup_by_id(0x6050).unwrap();
+        assert!(vm::Vm::va_overlaps_reserved(m5, 0x70_0000_0000, 0x71_0000_0000, 0x11_0408_0000, 0x11_0409_0000));
+        assert!(vm::Vm::va_overlaps_reserved(m5, 0x70_0000_0000, 0x71_0000_0000, 0x12_0000_0000, 0x12_0001_0000));
+        assert!(!vm::Vm::va_overlaps_reserved(m5, 0x70_0000_0000, 0x71_0000_0000, 0x40_0000_0000, 0x40_0010_0000));
+
+        /* 3. VM prot validation */
+        assert!(vm::Vm::validate_user_prot(0, true).is_err());
+        assert!(vm::Vm::validate_user_prot(1u32 << 31, false).is_err());
+        assert!(vm::Vm::validate_user_prot(uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ, true).is_ok());
+
+        /* 4. 24-bit completion stamp wrap-around */
+        let slot = kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(
+                1,
+                0x00ff_fffe,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            ),
+            GFP_KERNEL,
+        )
+        .unwrap();
+        let total = core::sync::atomic::AtomicU64::new(0);
+        let (_, s1) = slot.push(1, true).unwrap();
+        let (_, s2) = slot.push(2, true).unwrap();
+        let (_, s3) = slot.push(3, true).unwrap();
+        assert_eq!(s1, 0x00ff_ffff);
+        assert_eq!(s2, 0x0100_0000);
+        assert_eq!(s3, 0x0100_0001);
+        /* Firmware reports wrapped 24-bit stamp = 1 (corresponding to 0x0100_0001) */
+        let retired = slot.retire_hardirq(1, 1234, &total);
+        assert_eq!(retired, 3);
+        assert_eq!(slot.in_flight(), 0);
+        assert_eq!(slot.retired_stamp(), 0x0100_0001);
+    }
+
+    #[test]
+    fn test_m5_freelist_and_compute_encoder() {
+        let mut fl = [0u8; 0x100];
+        for is_render in [false, true] {
+            cmd::encode_sksm_freelist_m5(
+                &mut fl,
+                32,
+                0x11_0410_0000,
+                0x11_0490_0000,
+                0xffff_fc20_0040_0000,
+                8,
+                cmd::SKSM_M5_RENDER_DIR_ENTRIES,
+                cmd::SKSM_M5_RENDER_BLOCK_BYTES,
+                chip::PAGE_SIZE,
+                is_render,
+            );
+            /* G17S compute sets (+0x7c == 1, +0x80 == 1); render sets (+0x7c == 0, +0x80 == 4) */
+            let (exp_7c, exp_80) = if is_render { (0u32, 4u32) } else { (1u32, 1u32) };
+            assert_eq!(u32::from_le_bytes([fl[0x7c], fl[0x7d], fl[0x7e], fl[0x7f]]), exp_7c);
+            assert_eq!(u32::from_le_bytes([fl[0x80], fl[0x81], fl[0x82], fl[0x83]]), exp_80);
+        }
+
+        let mut d: KVec<u8> = KVec::with_capacity(0x1000, GFP_KERNEL).unwrap();
+        d.resize(0x1000, 0, GFP_KERNEL).unwrap();
+        for (kc, exp_ord, exp_pred, exp_curr) in [(0u32, 1u32, 1u32, 1u32), (1, 2, 1, 2), (2, 3, 2, 3)] {
+            let args = cmd::SksmComputeArgs {
+                desc_low_va: 0x70_0404_0000,
+                preempt_gva: 0x11_0408_0000,
+                operand_gva: 0x11_040a_0000,
+                usage_gva: 0x11_0409_0000,
+                usage_fw_va: 0xffff_fc20_0050_0000,
+                cdm_base_va: 0x5a_fd00_0000,
+                cdm_end_va: 0x5a_fd00_0200,
+                sampler_heap_va: 0,
+                sampler_count: 0,
+                usc_exec_base: 0x100_0000_0000,
+                work_state_va: 0xffff_fc20_0060_0000,
+                work_state_word: 0,
+                free_list_slot: 32,
+                free_list_control_va: 0xffff_fc20_0070_0000,
+                stamp_va: 0xffff_fc20_0080_0300,
+                aux_stamp_va: 0xffff_fc20_0080_0308,
+                status_va: [0xffff_fc20_0080_0310, 0xffff_fc20_0080_0318],
+                ts_start_va: 0xffff_fc20_0090_0000,
+                ts_end_va: 0xffff_fc20_0090_0008,
+                qid: 32,
+                context_id: 6,
+                kick_ts: (kc as u64) + 1,
+                kick_count: kc,
+                stamp_val: (kc + 1) * 0x100,
+                submit_seq: (kc as u64) + 1,
+                is_m5: true,
+                num_clusters: 2,
+                matrix_ops: false,
+            };
+            cmd::encode_sksm_compute_m5(&mut d, &args);
+            let sub_seq = u64::from_le_bytes([d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11]]);
+            let pred = u32::from_le_bytes([d[0xf20], d[0xf21], d[0xf22], d[0xf23]]);
+            let curr = u64::from_le_bytes([
+                d[0xf68], d[0xf69], d[0xf6a], d[0xf6b], d[0xf6c], d[0xf6d], d[0xf6e], d[0xf6f],
+            ]);
+            let ord = u32::from_le_bytes([d[0xf70], d[0xf71], d[0xf72], d[0xf73]]);
+            assert_eq!(sub_seq, exp_ord as u64);
+            assert_eq!(pred, exp_pred);
+            assert_eq!(curr, exp_curr as u64);
+            assert_eq!(ord, exp_ord);
+        }
+        let margs = cmd::SksmComputeArgs {
+            desc_low_va: 0x70_0404_0000,
+            preempt_gva: 0x11_0408_0000,
+            operand_gva: 0x11_040a_0000,
+            usage_gva: 0x11_0409_0000,
+            usage_fw_va: 0xffff_fc20_0050_0000,
+            cdm_base_va: 0x5a_fd00_0000,
+            cdm_end_va: 0x5a_fd00_0200,
+            sampler_heap_va: 0,
+            sampler_count: 0,
+            usc_exec_base: 0x100_0000_0000,
+            work_state_va: 0xffff_fc20_0060_0000,
+            work_state_word: 0,
+            free_list_slot: 32,
+            free_list_control_va: 0xffff_fc20_0070_0000,
+            stamp_va: 0xffff_fc20_0080_0300,
+            aux_stamp_va: 0xffff_fc20_0080_0308,
+            status_va: [0xffff_fc20_0080_0310, 0xffff_fc20_0080_0318],
+            ts_start_va: 0xffff_fc20_0090_0000,
+            ts_end_va: 0xffff_fc20_0090_0008,
+            qid: 32,
+            context_id: 6,
+            kick_ts: 1,
+            kick_count: 0,
+            stamp_val: 0x100,
+            submit_seq: 1,
+            is_m5: true,
+            num_clusters: 2,
+            matrix_ops: true,
+        };
+        cmd::encode_sksm_compute_m5(&mut d, &margs);
+        assert_eq!(u16::from_le_bytes([d[0x18], d[0x19]]), 39);
+        assert_eq!(u16::from_le_bytes([d[0x1e], d[0x1f]]), 42);
+        assert_eq!(u32::from_le_bytes([d[0x748], d[0x749], d[0x74a], d[0x74b]]), 42);
+        let mut ke = [0u8; 0x200];
+        cmd::encode_sksm_kick_entry(
+            &mut ke,
+            32,
+            2,
+            1,
+            0,
+            &[],
+            0xffff_fc20_0010_0000,
+            0x70_0404_0000,
+            0xffff_fc20_0020_0000,
+            32,
+            6,
+            true,
+            true,
+        );
+        let hdr = u64::from_le_bytes([ke[0], ke[1], ke[2], ke[3], ke[4], ke[5], ke[6], ke[7]]);
+        let r0 = u64::from_le_bytes([
+            ke[0x150], ke[0x151], ke[0x152], ke[0x153], ke[0x154], ke[0x155], ke[0x156], ke[0x157],
+        ]);
+        assert_ne!(hdr & (1u64 << 63), 0);
+        assert_eq!(r0 >> 43, 39);
+    }
+
+    #[test]
+    fn test_m5_render_kick_and_few_primitives() {
+        let mut ke = [0u8; 0x200];
+        cmd::encode_sksm_render_kick_entry(
+            &mut ke,
+            true,
+            false,
+            0,
+            2,
+            1,
+            0,
+            &[],
+            0xffff_fc20_0010_0000,
+            0x71_0008_0000,
+            0xffff_fc20_0020_0000,
+            0,
+            [Some((0x60, 89)), None, None, None],
+        );
+        /* M5 TA implicit parent on kick #1 must be class 1 (completion), never 3; event_mask=0 */
+        let ta_dep = u64::from_le_bytes([
+            ke[0x180], ke[0x181], ke[0x182], ke[0x183], ke[0x184], ke[0x185], ke[0x186], ke[0x187],
+        ]);
+        assert_eq!(ta_dep, 1);
+        let ta_ev = u64::from_le_bytes([
+            ke[0x140], ke[0x141], ke[0x142], ke[0x143], ke[0x144], ke[0x145], ke[0x146], ke[0x147],
+        ]);
+        assert_eq!(ta_ev, 0);
+
+        /* M5 TA with same-pair prior-FS + cross-engine compute deps: class 2 + class 2 + parent class 1 = 0x1a */
+        cmd::encode_sksm_render_kick_entry(
+            &mut ke,
+            true,
+            false,
+            0,
+            2,
+            2,
+            1,
+            &[(1, 1, 2), (2, 7, 2)],
+            0xffff_fc20_0010_0000,
+            0x71_0008_0000,
+            0xffff_fc20_0020_0000,
+            0,
+            [Some((0x60, 89)), None, None, None],
+        );
+        let ta_dep2 = u64::from_le_bytes([
+            ke[0x180], ke[0x181], ke[0x182], ke[0x183], ke[0x184], ke[0x185], ke[0x186], ke[0x187],
+        ]);
+        assert_eq!(ta_dep2, 0x1a);
+
+        cmd::encode_sksm_render_kick_entry(
+            &mut ke,
+            true,
+            true,
+            1,
+            2,
+            1,
+            0,
+            &[(0, 1, 1)],
+            0xffff_fc20_0010_4000,
+            0x71_0008_4000,
+            0xffff_fc20_0020_0080,
+            0,
+            [Some((0xa0, 86)), Some((0x7c0, 17)), Some((0xee0, 24)), Some((0x1600, 12))],
+        );
+        /* M5 FS: own TA dep (1) + implicit parent (3 << 2) = 0xd */
+        let fs_dep = u64::from_le_bytes([
+            ke[0x180], ke[0x181], ke[0x182], ke[0x183], ke[0x184], ke[0x185], ke[0x186], ke[0x187],
+        ]);
+        assert_eq!(fs_dep, 0xd);
+
+        let mut ta: KVec<u8> = KVec::with_capacity(0x1000, GFP_KERNEL).unwrap();
+        let mut fs: KVec<u8> = KVec::with_capacity(0x3000, GFP_KERNEL).unwrap();
+        ta.resize(0x1000, 0, GFP_KERNEL).unwrap();
+        fs.resize(0x3000, 0, GFP_KERNEL).unwrap();
+
+        for few in [false, true] {
+            let pkt = uapi::drm_aurora_pkt_render {
+                width_px: 256,
+                height_px: 256,
+                layers: 1,
+                samples: 1,
+                sample_size_bytes: 8,
+                utile_width_px: 32,
+                utile_height_px: 32,
+                vdm_ctrl_stream_base: 0x10_1000_0000,
+                render_flags: if few {
+                    uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_FEW_PRIMITIVES
+                } else {
+                    0
+                },
+                ..Default::default()
+            };
+            let rargs = cmd::SksmRenderArgs {
+                pkt: &pkt,
+                usc_exec_base: 0x100_0000_0000,
+                context_id: 6,
+                pb_slot: 2,
+                fl_slot: 129,
+                fl_ctrl_va: 0xffff_fc20_0030_0000,
+                kick_record_va: 0xffff_fc20_0031_0000,
+                pb_va: 0xffff_fc20_0032_0000,
+                scene_va: 0xffff_fc20_0032_0480,
+                scene_end_va: 0xffff_fc20_0032_2c00,
+                pm_scratch: 0x0204_0040,
+                pm_metric: 0x0202_0041,
+                tilemap_va: 0x10_0210_0000,
+                layermeta_va: 0x10_0210_1000,
+                heapmeta_va: 0x10_0210_1000,
+                tpc_va: 0x10_0218_0000,
+                tpc_size: 0x4000,
+                gtp_va: [
+                    0x10_0218_0000, 0x10_0238_0000, 0x10_02b8_0000, 0,
+                    0x10_02b8_4000, 0x10_02b8_8000, 0x10_02b8_c000, 0x10_02b9_0000,
+                ],
+                deflake_va: 0x10_0208_0000,
+                ta_status_va: 0x10_0208_4000,
+                fs_status_va: 0x10_0208_8000,
+                fs_status_fw_va: 0xffff_fc20_0033_8000,
+                aux_fb_va: 0x10_0208_c000,
+                ta_usage_fw_va: 0xffff_fc20_0033_4000,
+                fs_usage_fw_va: 0xffff_fc20_0033_8000,
+                timestamp_va: 0xffff_fc20_0034_0000,
+                ta_qid: 0,
+                fs_qid: 1,
+                ta_desc_low_va: 0x71_0008_0000,
+                fs_desc_low_va: 0x71_0008_4000,
+                ta_stamp_va: 0xffff_fc20_0035_0300,
+                ta_aux_stamp_va: 0xffff_fc20_0035_0308,
+                fs_stamp_va: 0xffff_fc20_0036_0300,
+                fs_aux_stamp_va: 0xffff_fc20_0036_0308,
+                ordinal: 0,
+                ta_kick_ts: 1,
+                fs_kick_ts: 1,
+                pass_seq: 1,
+                stamp_val: 0x100,
+                sgx_2104: 0,
+                sgx_210c: 0,
+                num_clusters: 2,
+                fragment_busy: false,
+                work_state_word: 0x40,
+                force_fs_notify: false,
+            };
+            cmd::encode_sksm_render_m5(&mut ta, &mut fs, &rargs);
+            let n_ta = u32::from_le_bytes([ta[0x768], ta[0x769], ta[0x76a], ta[0x76b]]) as usize;
+            let mut seg_ctrl = u64::MAX;
+            let mut gtp1 = u64::MAX;
+            for i in 0..n_ta {
+                let off = 0x60 + i * 12;
+                let reg = u32::from_le_bytes([ta[off], ta[off + 1], ta[off + 2], ta[off + 3]]);
+                let val = u64::from_le_bytes([
+                    ta[off + 4], ta[off + 5], ta[off + 6], ta[off + 7],
+                    ta[off + 8], ta[off + 9], ta[off + 10], ta[off + 11],
+                ]);
+                if reg == 0x1c890 { seg_ctrl = val; }
+                if reg == 0x1c041 { gtp1 = val; }
+            }
+            if few {
+                assert_eq!(seg_ctrl, 1);
+                assert_eq!(gtp1, 0);
+            } else {
+                assert_eq!(seg_ctrl, 0x0020_0440);
+                assert_ne!(gtp1, 0);
+            }
+            let n_fs = u32::from_le_bytes([fs[0x7a8], fs[0x7a9], fs[0x7aa], fs[0x7ab]]) as usize;
+            let mut has_160a8 = false;
+            let mut first_16068 = 0u64;
+            for i in 0..n_fs {
+                let off = 0xa0 + i * 12;
+                let reg = u32::from_le_bytes([fs[off], fs[off + 1], fs[off + 2], fs[off + 3]]);
+                let val = u64::from_le_bytes([
+                    fs[off + 4], fs[off + 5], fs[off + 6], fs[off + 7],
+                    fs[off + 8], fs[off + 9], fs[off + 10], fs[off + 11],
+                ]);
+                if reg == 0x160a8 { has_160a8 = true; }
+                if reg == 0x16068 && first_16068 == 0 { first_16068 = val; }
+            }
+            assert!(has_160a8);
+            assert_eq!(n_fs, 92);
+            assert_eq!(first_16068 & 0xffff_ffff, 0x0003_6011);
+            /* Stencil clear base | 0x300 in fs + 0x1fa8 */
+            let zs = u64::from_le_bytes([
+                fs[0x1fa8], fs[0x1fa9], fs[0x1faa], fs[0x1fab],
+                fs[0x1fac], fs[0x1fad], fs[0x1fae], fs[0x1faf],
+            ]);
+            assert_eq!((zs >> 32) & 0x300, 0x300);
+        }
+    }
+
+    #[test]
+    fn test_stamp_slot_fault_publish_and_detach() {
+        let mut prog: uapi::drm_aurora_queue_progress = Default::default();
+        let mut vm_st: uapi::drm_aurora_vm_status_page = Default::default();
+        let slot = kernel::sync::Arc::pin_init(
+            fence::StampSlot::new(7, &mut prog as *mut _, &mut vm_st as *mut _),
+            GFP_KERNEL,
+        )
+        .unwrap();
+
+        slot.note_fault_hardirq(
+            uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT,
+            0x10_dead_c000,
+            0x2a,
+            0x1357,
+            3,
+        );
+        assert_eq!(vm_st.status, uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT);
+        assert_eq!(vm_st.fault_count, 1);
+        assert_eq!(vm_st.last_fault_va, 0x10_dead_c000);
+        assert_eq!(vm_st.last_fault_unit, 0x2a);
+        assert_eq!(vm_st.last_fault_flags, 0x1357);
+        assert_eq!(vm_st.reset_generation, 3);
+        assert_eq!(prog.status, uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT);
+
+        /* After detach_pages(), subsequent hard-IRQ fault notifications must not touch pages */
+        slot.detach_pages();
+        slot.note_fault_hardirq(
+            uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_LOST,
+            0x99_0000_0000,
+            0xff,
+            0xffff,
+            4,
+        );
+        assert_eq!(vm_st.status, uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT);
+        assert_eq!(vm_st.fault_count, 1);
+        assert_eq!(prog.status, uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT);
+    }
+
+    #[test]
+    fn test_flush_id_pool_exhaustion_and_avoid_fallback() {
+        let pool = kernel::sync::Arc::pin_init(fence::FlushIdPool::new(), GFP_KERNEL).unwrap();
+        let mut ids = [0u32; fence::FLUSH_ID_COUNT];
+        for slot in ids.iter_mut() {
+            *slot = pool.alloc(None).unwrap();
+        }
+        /* Pool is full: next alloc must fail with ENOSPC */
+        assert!(pool.alloc(None).is_err());
+        /* Free exactly one slot and request it as avoid_id: must fall back to that slot */
+        let only = ids[17];
+        pool.free(only);
+        assert_eq!(pool.alloc(Some(only)).unwrap(), only);
+        for &id in ids.iter() {
+            pool.free(id);
+        }
+    }
+
+    #[test]
+    fn test_ring_hostile_packets_rejected() {
+        /* Unaligned size, mismatched size, unknown type, zero-seq compute, truncated render */
+        assert!(ring::decode_packet(&[0u8; 4]).is_err());
+        let bad_type = uapi::drm_aurora_pkt_hdr {
+            type_: 0xdead,
+            flags: 0,
+            size_bytes: 8,
+        };
+        let mut raw = [0u8; 8];
+        // SAFETY: POD UAPI header copied into byte array.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                (&bad_type as *const uapi::drm_aurora_pkt_hdr).cast::<u8>(),
+                raw.as_mut_ptr(),
+                8,
+            );
+        }
+        assert!(ring::decode_packet(&raw).is_err());
+
+        /* Truncated COMPUTE packet (header only, missing body) */
+        let trunc_cl = uapi::drm_aurora_pkt_hdr {
+            type_: uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16,
+            flags: 0,
+            size_bytes: 8,
+        };
+        // SAFETY: POD UAPI header copied into byte array.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                (&trunc_cl as *const uapi::drm_aurora_pkt_hdr).cast::<u8>(),
+                raw.as_mut_ptr(),
+                8,
+            );
+        }
+        assert!(ring::decode_packet(&raw).is_err());
+
+        /* Valid 8-byte NOP must succeed */
+        let nop = uapi::drm_aurora_pkt_hdr {
+            type_: uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_NOP as u16,
+            flags: 0,
+            size_bytes: 8,
+        };
+        // SAFETY: POD UAPI header copied into byte array.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                (&nop as *const uapi::drm_aurora_pkt_hdr).cast::<u8>(),
+                raw.as_mut_ptr(),
+                8,
+            );
+        }
+        assert!(ring::decode_packet(&raw).is_ok());
+
+        /* Oversized framebuffer or invalid MSAA sample count in RENDER packet must fail */
+        let hsz = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
+        let rsz = core::mem::size_of::<uapi::drm_aurora_pkt_render>();
+        let mut rbuf = [0u8; 512];
+        let rhdr = uapi::drm_aurora_pkt_hdr {
+            type_: uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16,
+            flags: 0,
+            size_bytes: (hsz + rsz) as u32,
+        };
+        let bad_r = uapi::drm_aurora_pkt_render {
+            seq: 1,
+            width_px: 65536,
+            height_px: 64,
+            layers: 1,
+            samples: 1,
+            ..Default::default()
+        };
+        // SAFETY: POD structs copied into sufficiently sized stack buffer (`hsz + rsz <= 512`).
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                (&rhdr as *const uapi::drm_aurora_pkt_hdr).cast::<u8>(),
+                rbuf.as_mut_ptr(),
+                hsz,
+            );
+            core::ptr::copy_nonoverlapping(
+                (&bad_r as *const uapi::drm_aurora_pkt_render).cast::<u8>(),
+                rbuf.as_mut_ptr().add(hsz),
+                rsz,
+            );
+        }
+        assert!(ring::decode_packet(&rbuf[..hsz + rsz]).is_err());
+
+        let bad_msaa = uapi::drm_aurora_pkt_render {
+            seq: 1,
+            width_px: 64,
+            height_px: 64,
+            layers: 1,
+            samples: 3,
+            ..Default::default()
+        };
+        // SAFETY: POD struct copied into `rbuf[hsz..hsz + rsz]`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                (&bad_msaa as *const uapi::drm_aurora_pkt_render).cast::<u8>(),
+                rbuf.as_mut_ptr().add(hsz),
+                rsz,
+            );
+        }
+        assert!(ring::decode_packet(&rbuf[..hsz + rsz]).is_err());
+    }
+
+    #[test]
+    fn test_uat_sparse_single_page_and_permissions() {
+        let mut pt = uat::PgTable::new(core::ptr::null_mut(), 42, 42).unwrap();
+        let ro = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ;
+        let wo = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE;
+        let none = 0u32;
+
+        /* Verify WO sets PXN (bit 53) & clears UXN (bit 54); NONE sets both */
+        let pte_wo = uat::encode_user_pte(0x5000_0000, wo);
+        let pte_none = uat::encode_user_pte(0x5000_0000, none);
+        assert_ne!(pte_wo & (1u64 << 53), 0);
+        assert_eq!(pte_wo & (1u64 << 54), 0);
+        assert_ne!(pte_none & (1u64 << 53), 0);
+        assert_ne!(pte_none & (1u64 << 54), 0);
+
+        /* Single-page sparse zero mapping replicates one PA across 4 virtual pages */
+        assert!(!pt.map_user_range(0x1_0000_0000, 0x6000_0000, 4 * 16384, ro, true).unwrap());
+        /* Replacing a live sparse PTE with a real mapping MUST report had_existing=true for TLBI */
+        assert!(pt.map_user_range(0x1_0000_0000, 0x7000_0000, 16384, ro, true).unwrap());
+        assert_eq!(pt.lookup(0x1_0000_0000) & uat::PTE_ADDR_MASK, 0x7000_0000);
+        for i in 1..4u64 {
+            let pte = pt.lookup(0x1_0000_0000 + i * 16384);
+            assert_eq!(pte & uat::PTE_ADDR_MASK, 0x6000_0000);
+        }
+        assert_eq!(pt.unmap_range(0x1_0000_0000, 4 * 16384), 4);
+    }
+
+    #[test]
+    fn test_classic_qinfo_and_sched_ctx_encoders() {
+        let mut sctx = [0u8; 0x38];
+        cmd::encode_classic_sched_ctx(&mut sctx);
+        assert_eq!(sctx[0x00], 0xff);
+        assert_eq!(sctx[0x01], 0xff);
+        assert_eq!(sctx[0x05], 0x01);
+        assert_eq!(sctx[0x26], 0x02);
+        assert_eq!(sctx[0x33], 0xff);
+
+        let mut notif = [0u8; 0x118];
+        cmd::encode_classic_notifier(&mut notif, 0xffff_fc20_0000_4000, 7);
+        assert_eq!(
+            u64::from_le_bytes(notif[0x00..0x08].try_into().unwrap()),
+            0xffff_fc20_0000_4000
+        );
+        assert_eq!(u32::from_le_bytes(notif[0x24..0x28].try_into().unwrap()), 7);
+        assert_eq!(u32::from_le_bytes(notif[0x114..0x118].try_into().unwrap()), 1);
+
+        let mut qbuf: KVec<u8> = KVec::with_capacity(0x24c0, GFP_KERNEL).unwrap();
+        qbuf.resize(0x24c0, 0, GFP_KERNEL).unwrap();
+        /* Verify both M4 (is_g15s=false, header=0x80) and M3 Pro (is_g15s=true, header=0x88) */
+        for (is_g15s, hdr) in [(false, 0x80u64), (true, 0x88u64)] {
+            cmd::encode_classic_qinfo(
+                &mut qbuf,
+                is_g15s,
+                0xffff_fc20_0001_0000,
+                0xffff_fc20_0002_0000,
+                0xffff_fc20_0003_0000,
+                0xffff_fc20_0004_0000,
+                0xffff_fc20_0005_0000,
+            );
+            assert_eq!(
+                u64::from_le_bytes(qbuf[0x18..0x20].try_into().unwrap()),
+                0xffff_fc20_0004_0000 + hdr
+            );
+            assert_eq!(
+                u64::from_le_bytes(qbuf[0x78..0x80].try_into().unwrap()),
+                0xffff_fc20_0005_0000
+            );
+            assert_eq!(
+                u64::from_le_bytes(qbuf[0x80..0x88].try_into().unwrap()),
+                if is_g15s { 4 } else { 0 }
+            );
+        }
+    }
+
+    #[test]
+    fn test_initdata_mmio_regmap_all_chips() {
+        let entry_sz = core::mem::size_of::<abi::FwRegmapEntry>();
+        let mut hw: KVec<u8> = KVec::with_capacity(0x2000, GFP_KERNEL).unwrap();
+        hw.resize(0x2000, 0, GFP_KERNEL).unwrap();
+        for spec in &chip::CHIPS {
+            hw.fill(0);
+            initdata::populate_mmio_regmap(spec, spec.default_sgx_phys, None, &mut hw);
+            /* Slot 0 is always populated with a non-zero physical base and FW aperture VA */
+            let base_pa = u64::from_le_bytes(hw[0x640..0x648].try_into().unwrap());
+            let va_start = u64::from_le_bytes(hw[0x648..0x650].try_into().unwrap());
+            assert_ne!(base_pa, 0);
+            let min_va = if spec.ias_bits <= 39 {
+                initdata::FW_MMIO_APERTURE_39BIT
+            } else {
+                initdata::FW_MMIO_APERTURE_42BIT
+            };
+            assert!(va_start >= min_va);
+            /* Slot 17 (SGX base) must be populated on EVERY Apple Silicon GPU */
+            let s17 = 0x640 + 17 * entry_sz;
+            let s17_pa = u64::from_le_bytes(hw[s17..s17 + 8].try_into().unwrap());
+            let s17_sz = u32::from_le_bytes(hw[s17 + 0x10..s17 + 0x14].try_into().unwrap());
+            assert_eq!(s17_pa, spec.default_sgx_phys);
+            assert_ne!(s17_sz, 0);
+            /* M5 Pro/Max/Ultra (T6050) MCC slot 3 instances are spaced by 32 MiB (0x200_0000) */
+            if matches!(spec.chip_id, 0x6050 | 0x6051 | 0x6052) {
+                let s3 = spec.mmio.windows.iter().find(|win| win.slot == 3).unwrap();
+                assert_eq!(s3.stride, 0x200_0000);
+            }
+        }
+    }
+
+    #[test]
+    fn test_m5_region_c_freelist_and_canonical_resv() {
+        let mut rc: KVec<u8> = KVec::with_capacity(0x1ca0, GFP_KERNEL).unwrap();
+        rc.resize(0x1ca0, 0, GFP_KERNEL).unwrap();
+        initdata::encode_m5_region_c(&mut rc, 13, 0x1_8244);
+        let rd32 = |off: usize| -> u32 {
+            u32::from_le_bytes(rc[off..off + 4].try_into().unwrap())
+        };
+        let rd16 = |off: usize| -> u16 {
+            u16::from_le_bytes(rc[off..off + 2].try_into().unwrap())
+        };
+        /* Base + common26 (+4 shift at 0x38) + M5 shifts */
+        assert_eq!(rd32(0x0024), 0xbb8);
+        assert_eq!(rd32(0x0030), 1);
+        assert_eq!(rd32(0x0034), 1);
+        assert_eq!(rd32(0x0038), 1);
+        assert_eq!(rd32(0x0040), 0x78);
+        assert_eq!(rd16(0x0058), 0xffff);
+        assert_eq!(rd16(0x005a), 0x28);
+        assert_eq!(rd16(0x005c), 0xffff);
+        assert_eq!(rd32(0x0062), 1);
+        assert_eq!(rd32(0x0066), 1);
+        assert_eq!(rd32(0x006a), 3);
+        assert_eq!(rc[0x006e], 1);
+        assert_eq!(rd32(0x007c), 1);
+        assert_eq!(rd32(0x0088), 0x1_8244);
+        assert_eq!(rd32(0x008c), 1300);
+        assert_eq!(rd32(0x0090), 1300);
+        assert_eq!(rd32(0x009c), 1400);
+        assert_eq!(rd32(0x07c8), 3500);
+        assert_eq!(rd32(0x07e4), 0x3f19_999a);
+        assert_eq!(rd32(0x07f4), 1);
+        assert_eq!(rd32(0x09a0), 0x28);
+        assert_eq!(rd32(0x09c0), 2);
+        assert_eq!(rd32(0x09c4), 40);
+        assert_eq!(rd32(0x09d4), 50);
+        assert_eq!(rd32(0x09e0), 50);
+        assert_eq!(rd32(0x1c30), 250);
+        assert_eq!(rc[0x1c45], 1);
+        assert_eq!(rd32(0x1c80), 0x300);
+        assert_eq!(rd32(0x1c84), 0x100);
+
+        /* M5 freelist control: compute (+0x7c=1,+0x80=1) vs render (+0x7c=0,+0x80=4) */
+        let mut fl = [0u8; 0x100];
+        cmd::encode_sksm_freelist_m5(&mut fl, 1, 0x11_0000_0000, 0x11_0001_0000, 0xffff_fe00_0000_0000, 8, 8192, 0x40_0000, 0x4000, false);
+        assert_eq!(u32::from_le_bytes(fl[0x7c..0x80].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(fl[0x80..0x84].try_into().unwrap()), 1);
+        cmd::encode_sksm_freelist_m5(&mut fl, 129, 0x12_0000_0000, 0x12_0001_0000, 0xffff_fe00_0000_0000, 16, 16384, 0x40_0000, 0x4000, true);
+        assert_eq!(u32::from_le_bytes(fl[0x7c..0x80].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(fl[0x80..0x84].try_into().unwrap()), 4);
+
+        /* M5 canonical arena [0x80..0x90) is reserved while Mesa RO shadow [0x60..0x80) stays open */
+        let m5 = chip::CHIPS.iter().find(|c| c.chip_id == 0x6050).unwrap();
+        assert!(vm::Vm::va_overlaps_reserved(m5, 0x10_0000_0000, 0x10_0200_0000, 0x80_0400_0000, 0x80_0440_0000));
+        assert!(vm::Vm::va_overlaps_reserved(m5, 0x10_0000_0000, 0x10_0200_0000, 0x81_0000_0000, 0x81_0004_0000));
+        assert!(!vm::Vm::va_overlaps_reserved(m5, 0x10_0000_0000, 0x10_0200_0000, 0x71_0000_0000, 0x71_0004_0000));
+    }
+}
