@@ -329,10 +329,15 @@ enum LockState {
 /// A Touch ID match for one of that bag's keys runs in this user's domain,
 /// as macOS matches against the logged-in user's catacomb: a match against
 /// another user's templates does not satisfy the key.
+///
+/// `gen` is the bag's lock generation when the subject was taken
+/// (`userbag::LoadedBags`): a lock or logout since then changes it, and a
+/// match for a subject whose bag has moved on is not reported.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BioSubject {
     pub(crate) user: i32,
     pub(crate) uid: u32,
+    pub(crate) gen: u64,
 }
 
 /// Routes Touch ID to a bag user while a touch-gated call or an enrolment
@@ -852,6 +857,11 @@ struct SepData {
     // password re-arm); `match_context_generation` numbers them for the log.
     #[pin]
     match_context: Mutex<Option<[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]>>,
+    // The subject the open match operation was opened for (None for the
+    // configured user): a later touch of the prompt reuses it only for the
+    // same subject, at the same bag lock generation.
+    #[pin]
+    match_scope_subject: Mutex<Option<BioSubject>>,
     match_context_generation: Atomic<u32>,
 
     // Every live cold-match credential: the SCRD contexts that a flags-0
@@ -1409,6 +1419,7 @@ impl SepData {
                 stored_set_refused: Atomic::new(false),
                 enrol_material <- new_mutex!(None),
                 match_context <- new_mutex!(None),
+                match_scope_subject <- new_mutex!(None),
                 match_context_generation: Atomic::new(0),
                 cold_match_contexts <- new_mutex!(KVec::new()),
                 user_bags <- new_mutex!(userbag::LoadedBags::new()),

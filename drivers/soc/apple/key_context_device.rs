@@ -486,6 +486,9 @@ fn auth_password(context: &Arc<Context>, user: UserPtr) -> Result {
         context.authenticate(request.id, &request.completion)?;
         let made = (|| {
             let bag = keys::bag_user(uid)?;
+            // Before the password goes to the enclave: a lock after this
+            // drops the Touch ID preparation made below.
+            let gen = context.sep.userbag_generation(bag);
             let (handle, verify) = context.sep.key_context_for(
                 -bag.special_handle().value(),
                 Some((bag.special_handle(), pw)),
@@ -497,7 +500,7 @@ fn auth_password(context: &Arc<Context>, user: UserPtr) -> Result {
             }
             // The password also renews this user's Touch ID, as a bag
             // unlock does.
-            context.sep.userbag_refresh_touch_13(bag, pw);
+            context.sep.userbag_refresh_touch_13(bag, pw, gen);
             Ok(credential)
         })();
         context.finish_auth(
