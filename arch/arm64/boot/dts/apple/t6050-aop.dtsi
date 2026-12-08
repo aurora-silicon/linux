@@ -49,6 +49,8 @@
 
 &aop_audio {
 	apple,machine-kind = "MacBook Pro";
+	/* The array reaches userspace only after the panel shows its indicator. */
+	apple,hpai-indicator = <&dcp>;
 	/* hpai: leap-s RX0 is Linux channel 1 of the proxy ADMAC (2N for TX N, 2N+1 for RX N) */
 	dmas = <&admac_base_ns 4>, <&admac_base_ns 5>,
 	       <&admac_base_ns 0>, <&admac_base_ns 1>,
