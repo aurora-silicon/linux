@@ -4516,8 +4516,7 @@ int dcp_modes_replace(struct apple_dcp *dcp, struct dcp_parse_ctx *ctx,
 	 * Desktop 26.6 and 13.5 (J314s) publish both range fields as zero for
 	 * an internal ProMotion panel that runs adaptive at up to 120 Hz.
 	 */
-	ctx->zero_vrr_range_fallback = dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
-				      dcp->fw_compat == DCP_FIRMWARE_V_13_5;
+	ctx->zero_vrr_range_fallback = dcp_fw_vrr_live(dcp);
 	ctx->internal_present_deadline = dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP;
 	if (dcp->fixed_connector_type != DRM_MODE_CONNECTOR_eDP &&
 	    smp_load_acquire(&dcp->dptxport[0].tile_hint)) {

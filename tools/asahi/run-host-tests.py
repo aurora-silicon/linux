@@ -92,6 +92,14 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('drop-hysteresis-deadband',
                                    'drop-sensor-err-failsafe',
                                    'drop-pmu-active-fallback'), out()),
+    'nouveau-gp10x-boost-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('react-only-at-limit', 'drop-recovery',
+                                   'sustained-at-base', 'step-while-idle',
+                                   'busy-by-achieved-clock',
+                                   'drop-rate-limit', 'critical-at-boost',
+                                   'replan-every-poll', 'no-failure-retry',
+                                   'drop-volt-key',
+                                   'drop-floor'), out()),
     'nouveau-gp10x-idle-mclk-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-disp-active-guard',
                                    'drop-idle-hysteresis',
@@ -114,6 +122,10 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('keep-fb-null-intr',
                                    'keep-pmu-null-intr',
                                    'keep-therm-null-intr'), out()),
+    'nouveau-falcon-oneinit-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-pmc-enable',
+                                   'drop-reset-pmc-check',
+                                   'drop-enabled-check'), out()),
     'xe-16k-nonposted-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('ring-ctl-page-size', 'guc-page-shift',
                                    'emit-pte-page-size', 'query-min-align-4k',
@@ -920,7 +932,9 @@ ASAHI_TESTS = {
         '--mutation', ['skip-now-cleanup', 'skip-before-cleanup', 'cleanup-under-lock'], out()),
     'g17-submit-refusal-untouched-tests.py': [([], PASS)] + mutations(
         '--mutation', ['new-installs', 'drop-installs', 'no-errno-map', 'flags-accepted',
-                       'not-reported', 'install-early', 'ignore-queued', 'queued-enomem'], []),
+                       'not-reported', 'admission-untouched', 'no-failure-fallback',
+                       'rebuild-after-admission', 'install-early',
+                       'ignore-queued', 'queued-enomem'], []),
     'g17-t6041-initdata-tests.py': [([], PASS)],
     'g17-uninstalled-cleanup-tests.py': [([], PASS)],
     'g17-unpublished-tests.py': [([], PASS)],
