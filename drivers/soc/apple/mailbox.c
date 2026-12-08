@@ -40,6 +40,12 @@
 #define APPLE_ASC_MBOX_CONTROL_EMPTY BIT(17)
 
 #define APPLE_ASC_MBOX_A2I_CONTROL 0x110
+/*
+ * The co-processor's inbox enable. The J314s (T6000) ADT gives SEP's ASC v4
+ * mailbox inbox-ctrl-offset 0x8110 (A2I_CONTROL of the block at 0x8000) with
+ * inbox-ctrl-enable-mask 0x1. Not known for the other layouts.
+ */
+#define APPLE_ASC_MBOX_A2I_CONTROL_ENABLE BIT(0)
 #define APPLE_ASC_MBOX_A2I_SEND0 0x800
 #define APPLE_ASC_MBOX_A2I_SEND1 0x808
 #define APPLE_ASC_MBOX_A2I_RECV0 0x810
@@ -218,6 +224,8 @@ struct apple_mbox_hw {
 	unsigned int control_empty;
 
 	unsigned int a2i_control;
+	/* The inbox enable bit in a2i_control where it is known, else 0. */
+	unsigned int a2i_enable;
 	unsigned int a2i_send0;
 	unsigned int a2i_send1;
 
@@ -1037,7 +1045,7 @@ static irqreturn_t apple_mbox_recv_irq(int irq, void *data)
 
 bool apple_mbox_send_ready(struct apple_mbox *mbox)
 {
-	return !(readl_relaxed(mbox->regs + mbox->hw->a2i_control) & mbox->hw->control_full);
+	return !apple_mbox_tx_full(mbox, readl_relaxed(mbox->regs + mbox->hw->a2i_control));
 }
 EXPORT_SYMBOL(apple_mbox_send_ready);
 
@@ -1060,15 +1068,14 @@ EXPORT_SYMBOL(apple_mbox_poll);
 /* RAM-only capability check, before a client sends an irreversible request. */
 bool apple_mbox_poll_one_supported(struct apple_mbox *mbox)
 {
-	return !mbox->hw->is_ascwrap_v8 && !mbox->hw->counted_fifo &&
-	       !mbox->hw->has_irq_controls;
+	return !mbox->hw->is_ascwrap_v8 && !mbox->hw->has_irq_controls;
 }
 EXPORT_SYMBOL_GPL(apple_mbox_poll_one_supported);
 
 /*
  * One message with the receive IRQ held. No MMIO follows its callback, including
  * a status reread or IRQ ACK. 0 means empty, 1 consumed, <0 error. This narrow
- * primitive is not a receive protocol for ACK/counting/PSD-based transports.
+ * primitive is not a receive protocol for ACK/PSD-based transports.
  */
 int apple_mbox_poll_one(struct apple_mbox *mbox)
 {
@@ -1220,6 +1227,39 @@ void apple_mbox_set_recv_enabled(struct apple_mbox *mbox, bool enabled)
 	spin_unlock_irqrestore(&mbox->rx_lock, flags);
 }
 EXPORT_SYMBOL_GPL(apple_mbox_set_recv_enabled);
+
+/**
+ * apple_mbox_set_send_enabled() - Set or clear the inbox enable in the send control word
+ * @mbox: the mailbox
+ * @enabled: whether the co-processor's inbox is enabled
+ *
+ * A client whose co-processor lost its power, and the mailbox's control words
+ * with it, sets the enable again before the co-processor starts, as macOS does
+ * when it starts the processor. The word is written only if the bit reads
+ * otherwise, under the send lock, as the send path reads the same word.
+ *
+ * Context: Any context. Takes the send lock with interrupts saved.
+ * Return: 0, or -EOPNOTSUPP on a mailbox layout where the bit is not known.
+ */
+int apple_mbox_set_send_enabled(struct apple_mbox *mbox, bool enabled)
+{
+	u32 bit = mbox->hw->a2i_enable;
+	unsigned long flags;
+	u32 val;
+
+	if (!bit)
+		return -EOPNOTSUPP;
+
+	spin_lock_irqsave(&mbox->tx_lock, flags);
+	val = readl_relaxed(mbox->regs + mbox->hw->a2i_control);
+	if (!!(val & bit) != enabled)
+		writel_relaxed(enabled ? val | bit : val & ~bit,
+			       mbox->regs + mbox->hw->a2i_control);
+	spin_unlock_irqrestore(&mbox->tx_lock, flags);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_mbox_set_send_enabled);
 
 int apple_mbox_ans_idle_status(struct apple_mbox *mbox, u32 *status)
 {
@@ -1725,6 +1765,7 @@ static const struct apple_mbox_hw apple_mbox_asc_hw = {
 	.control_empty = APPLE_ASC_MBOX_CONTROL_EMPTY,
 
 	.a2i_control = APPLE_ASC_MBOX_A2I_CONTROL,
+	.a2i_enable = APPLE_ASC_MBOX_A2I_CONTROL_ENABLE,
 	.a2i_send0 = APPLE_ASC_MBOX_A2I_SEND0,
 	.a2i_send1 = APPLE_ASC_MBOX_A2I_SEND1,
 

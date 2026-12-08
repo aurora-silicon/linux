@@ -17,7 +17,8 @@ use kernel::{prelude::*, sync::Arc};
 const SHRINK_WAKE_NS: u64 = 1_000_000_000;
 /// Longest interval between two event passes that run every housekeeping step while
 /// completion records alone keep the worker busy.
-const HOUSEKEEPING_NS: u64 = 1_000_000;
+const HOUSEKEEPING_NS: u64 = 4_000_000;
+const REPORT_DRAIN_NS: u64 = 20_000_000;
 
 /// Whether an event pass must run full housekeeping now rather than deferring it to the
 /// periodic cadence. Transient idle gaps between sparse submissions defer housekeeping until
@@ -643,16 +644,12 @@ impl crate::g17::Shared {
                     let last_hk = self
                         .housekeeping_ns
                         .load(core::sync::atomic::Ordering::Relaxed);
-                    let has_waiters = self.channels.has_waiters()
-                        || self.progress.has_waiters()
-                        || self.queues.has_waiters()
-                        || self.renders.has_waiters();
                     let no_housekeeping = !housekeeping_due(
                         requested,
                         false,
                         false,
                         !firmware.queues.teardown.is_empty(),
-                        has_waiters,
+                        false,
                         now,
                         last_hk,
                     );
@@ -725,6 +722,18 @@ impl crate::g17::Shared {
         deferred.finish();
         crate::g17::trace::event(1);
         if fast_done {
+            if self.renders.has_waiters() {
+                self.renders.notify();
+            }
+            if self.progress.has_waiters() {
+                self.progress.notify();
+            }
+            if self.channels.has_waiters() {
+                self.channels.notify();
+            }
+            if self.queues.has_waiters() {
+                self.queues.notify();
+            }
             return Ok(());
         }
         if recover {
@@ -824,9 +833,11 @@ impl crate::g17::Shared {
             self.housekeeping_ns
                 .store(now, core::sync::atomic::Ordering::Relaxed);
             if !reports_drained {
-                // The completions above are signalled; reports are throttled to the
-                // housekeeping cadence while work stays in flight.
-                firmware.drain_reports();
+                let last_rep = self.reports_ns.load(core::sync::atomic::Ordering::Relaxed);
+                if !in_flight || recover || now.saturating_sub(last_rep) >= REPORT_DRAIN_NS {
+                    self.reports_ns.store(now, core::sync::atomic::Ordering::Relaxed);
+                    firmware.drain_reports();
+                }
             }
             if !firmware.recovery.pending() {
                 lingers = firmware.expire_render_lingers(now)?;

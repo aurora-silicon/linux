@@ -624,6 +624,7 @@
 	 * stays hidden under an opaque primary such as GNOME's.
 	 */
 	apple,camera-indicator-surface = <1>;
+	apple,panel-camera-above-active-area;
 
 	/* 2408x1506 at 219 ppi; 525 nits peak from the backlight node */
 	panel: panel {
@@ -696,6 +697,8 @@
 	apple,platform-id = <0x70>;
 	apple,temporal-filter = <1>;
 	apple,camera-indicator = <&dcp>;
+	/* ADT isp function-ane_ep_control/data_param_set/get */
+	apple,ane = <&ane>;
 };
 
 &aop_dart {

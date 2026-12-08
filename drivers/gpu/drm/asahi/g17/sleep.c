@@ -15,6 +15,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/regmap.h>
+#include <linux/reset.h>
 #include <linux/slab.h>
 #include <linux/soc/apple/dcp-v27-sleep.h>
 #include <linux/soc/apple/mailbox.h>
@@ -308,6 +309,52 @@ static u32 asahi_g17_ps_on(struct device *dev, u32 val, u32 saved)
 	if (!of_property_read_u32(dev->of_node, "apple,sleep-ps-auto", &ps_auto))
 		return val | FIELD_PREP(PS_AUTO, ps_auto) | FIELD_PREP(PS_TARGET, PS_ACTIVE);
 	return val | (saved & PS_AUTO) | FIELD_PREP(PS_TARGET, PS_ACTIVE);
+}
+
+/* The domain's word, and whether the domain is on. */
+int asahi_g17_power_word(struct device *dev, u32 *val, bool *active)
+{
+	struct regmap *regmap;
+	u32 offset;
+	int ret;
+
+	ret = asahi_g17_ps(dev, &regmap, &offset);
+	if (ret)
+		return ret;
+	ret = regmap_read(regmap, offset, val);
+	if (ret)
+		return ret;
+	*active = FIELD_GET(PS_ACTUAL, *val) == PS_ACTIVE;
+	return 0;
+}
+
+/*
+ * Reset the coprocessor behind the GPU's mailbox. Its processors stopped, but a
+ * stopped processor resumes where it stopped: only a reset makes the next start
+ * boot the firmware from its vector. A mailbox without a reset has none to give.
+ */
+int asahi_g17_asc_reset(struct device *dev)
+{
+	struct reset_control *reset;
+	struct device_node *np;
+	int ret;
+
+	np = of_parse_phandle(dev->of_node, "mboxes", 0);
+	if (!np)
+		return -ENODEV;
+	reset = of_reset_control_get_optional_exclusive(np, NULL);
+	if (IS_ERR(reset)) {
+		of_node_put(np);
+		return PTR_ERR(reset);
+	}
+	if (!reset) {
+		of_node_put(np);
+		return -EOPNOTSUPP;
+	}
+	ret = reset_control_reset(reset);
+	reset_control_put(reset);
+	of_node_put(np);
+	return ret;
 }
 
 /* The target on, and wait for it. */

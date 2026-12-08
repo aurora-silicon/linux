@@ -1671,9 +1671,50 @@ restore_outer:
 
 static void cs42l84_revert_hs(struct cs42l84_private *cs42l84);
 
+/* HS_DET_STATUS2 bits 1:0 after a level detection on the bias pin */
+#define CS42L84_HS_DET_OPEN	0b00
+#define CS42L84_HS_DET_LOAD	0b10
+#define CS42L84_HS_DET_SHORT	0b11
+
+/*
+ * Bias one pin of the pair through @sw, ground the other, and return what
+ * the level detection sees on the biased pin. A microphone reads as a load,
+ * the headset ground as a short. HSBIAS and the level detection circuitry
+ * must already be powered up.
+ */
+static unsigned int cs42l84_detect_mic(struct cs42l84_private *cs42l84,
+				       unsigned int sw)
+{
+	unsigned int reg = CS42L84_HS_DET_OPEN;
+
+	regmap_update_bits(cs42l84->regmap, CS42L84_MISC_DET_CTL,
+			   CS42L84_MISC_DET_CTL_DETECT_MODE,
+			   FIELD_PREP(CS42L84_MISC_DET_CTL_DETECT_MODE, 0));
+	regmap_write(cs42l84->regmap, CS42L84_HS_SWITCH_CTL, sw);
+	regmap_update_bits(cs42l84->regmap, CS42L84_HS_DET_CTL2,
+			   CS42L84_HS_DET_CTL2_SET,
+			   FIELD_PREP(CS42L84_HS_DET_CTL2_SET, 0));
+
+	regmap_update_bits(cs42l84->regmap, CS42L84_MISC_DET_CTL,
+			   CS42L84_MISC_DET_CTL_DETECT_MODE,
+			   FIELD_PREP(CS42L84_MISC_DET_CTL_DETECT_MODE, 3));
+
+	/* TODO: Optimize */
+	msleep(50);
+
+	regmap_read(cs42l84->regmap, CS42L84_HS_DET_STATUS2, &reg);
+	return reg & 0b11;
+}
+
 static void cs42l84_detect_hs(struct cs42l84_private *cs42l84)
 {
-	unsigned int reg;
+	static const unsigned int legs[] = {
+		CS42L84_HS_SWITCH_GND_HS3,
+		CS42L84_HS_SWITCH_GND_HS4,
+	};
+	unsigned int status = CS42L84_HS_DET_OPEN;
+	unsigned int sw = CS42L84_HS_SWITCH_GND_BOTH;
+	int i;
 
 	cs42l84_remote_stop(cs42l84);
 
@@ -1692,61 +1733,46 @@ static void cs42l84_detect_hs(struct cs42l84_private *cs42l84)
 	/* TODO: Optimize */
 	msleep(50);
 
-	/* Connect HSBIAS in CTIA wiring */
-	/* TODO: Should likely be subject of detection */
-	regmap_write(cs42l84->regmap,
-		CS42L84_HS_SWITCH_CTL,
-		CS42L84_HS_SWITCH_CTL_REF_HS3 | \
-		CS42L84_HS_SWITCH_CTL_HSB_FILT_HS3 | \
-		CS42L84_HS_SWITCH_CTL_GNDHS_HS3 | \
-		CS42L84_HS_SWITCH_CTL_HSB_HS4);
-	regmap_update_bits(cs42l84->regmap,
-		CS42L84_HS_DET_CTL2,
-		CS42L84_HS_DET_CTL2_SET,
-		FIELD_PREP(CS42L84_HS_DET_CTL2_SET, 0));
+	/*
+	 * Find the microphone: bias HS4 with HS3 grounded (a CTIA plug on
+	 * the usual wiring) first, then the other way round. Either a plug
+	 * of the other standard or a jack wired the other way round puts the
+	 * headset ground on HS4. A wrong guess leaves the headphone return on
+	 * the bias pin: no microphone, no remote buttons, and both earpieces
+	 * in series between the two channels.
+	 */
+	for (i = 0; i < ARRAY_SIZE(legs); i++) {
+		status = cs42l84_detect_mic(cs42l84, legs[i]);
+		if (status == CS42L84_HS_DET_LOAD) {
+			sw = legs[i];
+			break;
+		}
+	}
 
-	regmap_update_bits(cs42l84->regmap,
-		CS42L84_MISC_DET_CTL,
-		CS42L84_MISC_DET_CTL_DETECT_MODE,
-		FIELD_PREP(CS42L84_MISC_DET_CTL_DETECT_MODE, 3));
-
-	/* TODO: Optimize */
-	msleep(50);
-
-	regmap_read(cs42l84->regmap, CS42L84_HS_DET_STATUS2, &reg);
 	regmap_update_bits(cs42l84->regmap,
 		CS42L84_MISC_DET_CTL,
 		CS42L84_MISC_DET_CTL_PDN_MIC_LVL_DET,
 		CS42L84_MISC_DET_CTL_PDN_MIC_LVL_DET);
 
-	switch (reg & 0b11) {
-	case 0b11: /* shorted */
-	case 0b00: /* open */
+	if (status == CS42L84_HS_DET_LOAD) {
+		dev_dbg(cs42l84->dev, "Detected mic, ground on HS%d\n",
+			sw == CS42L84_HS_SWITCH_GND_HS3 ? 3 : 4);
+		cs42l84->hs_type = SND_JACK_HEADSET;
+	} else {
 		/* Power down HSBIAS */
 		regmap_update_bits(cs42l84->regmap,
 			CS42L84_MISC_DET_CTL,
 			CS42L84_MISC_DET_CTL_HSBIAS_CTL,
 			FIELD_PREP(CS42L84_MISC_DET_CTL_HSBIAS_CTL, 1)); /* 0.0 V */
-		break;
-	}
-
-	switch (reg & 0b11) {
-	case 0b10: /* load */
-		dev_dbg(cs42l84->dev, "Detected mic\n");
-		cs42l84->hs_type = SND_JACK_HEADSET;
-		break;
-
-	case 0b00: /* open */
-		dev_dbg(cs42l84->dev, "Detected open circuit on HS4\n");
-		fallthrough;
-	case 0b11: /* shorted */
-	default:
+		/* No microphone: ground both pins, whichever is the return */
+		regmap_write(cs42l84->regmap, CS42L84_HS_SWITCH_CTL, sw);
 		cs42l84->hs_type = SND_JACK_HEADPHONE;
 		dev_dbg(cs42l84->dev, "Detected bare headphone (no mic)\n");
-		break;
 	}
 
-	cs42l84->hs_gnd_sel = CS42L84_DCID_GND_HS3;
+	/* DCID measures against the pin that carries the headset ground */
+	cs42l84->hs_gnd_sel = sw == CS42L84_HS_SWITCH_GND_HS4 ?
+			      CS42L84_DCID_GND_HS4 : CS42L84_DCID_GND_HS3;
 	cs42l84_dcid_measure_locked(cs42l84,
 				    cs42l84->tip_state == CS42L84_PLUG ||
 				    cs42l84->ring_state == CS42L84_PLUG);
@@ -1785,12 +1811,7 @@ static void cs42l84_revert_hs(struct cs42l84_private *cs42l84)
 	/* Disconnect HSBIAS */
 	regmap_write(cs42l84->regmap,
 		CS42L84_HS_SWITCH_CTL,
-		CS42L84_HS_SWITCH_CTL_REF_HS3 | \
-		CS42L84_HS_SWITCH_CTL_REF_HS4 | \
-		CS42L84_HS_SWITCH_CTL_HSB_FILT_HS3 | \
-		CS42L84_HS_SWITCH_CTL_HSB_FILT_HS4 | \
-		CS42L84_HS_SWITCH_CTL_GNDHS_HS3 | \
-		CS42L84_HS_SWITCH_CTL_GNDHS_HS4);
+		CS42L84_HS_SWITCH_GND_BOTH);
 	regmap_update_bits(cs42l84->regmap,
 		CS42L84_HS_DET_CTL2,
 		CS42L84_HS_DET_CTL2_SET,
@@ -1984,12 +2005,7 @@ static void cs42l84_setup_plug_detect(struct cs42l84_private *cs42l84)
 	/* Disconnect HSBIAS (initially) */
 	regmap_write(cs42l84->regmap,
 		CS42L84_HS_SWITCH_CTL,
-		CS42L84_HS_SWITCH_CTL_REF_HS3 | \
-		CS42L84_HS_SWITCH_CTL_REF_HS4 | \
-		CS42L84_HS_SWITCH_CTL_HSB_FILT_HS3 | \
-		CS42L84_HS_SWITCH_CTL_HSB_FILT_HS4 | \
-		CS42L84_HS_SWITCH_CTL_GNDHS_HS3 | \
-		CS42L84_HS_SWITCH_CTL_GNDHS_HS4);
+		CS42L84_HS_SWITCH_GND_BOTH);
 	regmap_update_bits(cs42l84->regmap,
 		CS42L84_HS_DET_CTL2,
 		CS42L84_HS_DET_CTL2_SET | CS42L84_HS_DET_CTL2_CTL,
@@ -2237,6 +2253,27 @@ static bool cs42l84_is_plug_detect_reg(unsigned int reg)
 	return false;
 }
 
+/*
+ * Transient DCID measurement registers that cs42l84_dcid_attempt_locked()
+ * always unwinds back to their pre-measurement hardware reset defaults.
+ * Skip replaying them after a sleep reset so the fresh codec keeps its
+ * reset values untouched after TR_SENSE is enabled.
+ */
+static bool cs42l84_is_dcid_transient_reg(unsigned int reg)
+{
+	switch (reg) {
+	case CS42L84_HS_IF_DCID_CTRL1:
+	case CS42L84_HS_IF_DCID_CTRL2:
+	case CS42L84_HS_IF_DCID_FRC_CTRL:
+	case CS42L84_DAC_CTL2:
+	case CS42L84_HPOUT_HP_FORCE_CTRL:
+	case CS42L84_HPOUT_HP_CLAMP_CTRL:
+		return true;
+	default:
+		return false;
+	}
+}
+
 /* Write one cached register back, then clear what the write latched. */
 static int cs42l84_restore_reg(struct cs42l84_private *cs42l84, unsigned int reg)
 {
@@ -2258,8 +2295,8 @@ static int cs42l84_restore_reg(struct cs42l84_private *cs42l84, unsigned int reg
  * in the probe's order, then every other register recorded in written_regs,
  * one at a time, with the status read after each write to clear what it
  * latched, as the interrupt thread does. Registers that only entered the cache
- * through reads (such as REVID or a regmap debugfs dump) are never written
- * back.
+ * through reads (such as REVID or a regmap debugfs dump) and transient DCID
+ * measurement registers are never written back.
  */
 static int cs42l84_restore_regs(struct cs42l84_private *cs42l84)
 {
@@ -2280,8 +2317,9 @@ static int cs42l84_restore_regs(struct cs42l84_private *cs42l84)
 		return ret;
 
 	for_each_set_bit(reg, cs42l84->written_regs, max + 1) {
-		/* Plug detection is back already */
+		/* Plug detection and transient DCID registers are skipped */
 		if (cs42l84_is_plug_detect_reg(reg) ||
+		    cs42l84_is_dcid_transient_reg(reg) ||
 		    !regcache_reg_cached(cs42l84->regmap, reg))
 			continue;
 		ret = cs42l84_restore_reg(cs42l84, reg);
@@ -2394,14 +2432,10 @@ static void cs42l84_sleep_quiesce(struct cs42l84_private *cs42l84, struct device
  * after the wake release it as the probe does and write everything back from
  * the cache. Other sleep states leave the codec alone.
  */
-static int cs42l84_suspend(struct device *dev)
+static int cs42l84_power_down(struct device *dev)
 {
 	struct i2c_client *i2c_client = to_i2c_client(dev);
 	struct cs42l84_private *cs42l84 = i2c_get_clientdata(i2c_client);
-
-	if (!pm_suspend_via_firmware() &&
-	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
-		return 0;
 
 	/* Still down from a resume that failed. */
 	if (cs42l84->sleep_reset)
@@ -2421,6 +2455,71 @@ static int cs42l84_suspend(struct device *dev)
 	mutex_unlock(&cs42l84->irq_lock);
 
 	return 0;
+}
+
+/*
+ * Complete sleep resume after registers have been restored: clear sleep_reset
+ * so DCID can run, clear the ring-detect remote status latch if applicable,
+ * re-arm plug detection, reconcile the live jack state in case the plug
+ * changed while the codec was down, and restore the interrupt masks matching
+ * the active detection scheme (ring sense under cirrus,ring-sense-detect or
+ * tip sense otherwise). Called with irq_lock held.
+ */
+static void cs42l84_resume_plug_detect(struct cs42l84_private *cs42l84)
+{
+	unsigned int reg;
+
+	cs42l84->sleep_reset = false;
+
+	/*
+	 * cs42l84_ring_detect_init() and the cache sync wrote the detect
+	 * setup back, so the remote status latch is set again: clear it as
+	 * probe does.
+	 */
+	if (cs42l84->ring_detect)
+		regmap_read(cs42l84->regmap, CS42L84_REMOTE_BUTTON_STATUS1, &reg);
+
+	cs42l84_setup_plug_detect(cs42l84);
+	if (cs42l84->ring_detect) {
+		/* As in probe: ring sense reports the plug, tip sense stays masked. */
+		cs42l84_ring_detect_setup(cs42l84);
+		if (cs42l84->ring_state == CS42L84_PLUG) {
+			cs42l84->tip_state = CS42L84_PLUG;
+			cs42l84_detect_hs(cs42l84);
+		} else {
+			cs42l84->tip_state = CS42L84_UNPLUG;
+			/* As on an unplug: the cache may hold a headset's bias */
+			cs42l84_revert_hs(cs42l84);
+			cs42l84->hs_type = 0;
+			snd_soc_jack_report(cs42l84->jack, 0, SND_JACK_HEADSET);
+		}
+	} else if (cs42l84->tip_state == CS42L84_PLUG) {
+		cs42l84->ring_state = CS42L84_UNPLUG;
+		cs42l84_detect_hs(cs42l84);
+		if (cs42l84->tip_state == CS42L84_PLUG)
+			cs42l84_set_interrupt_masks(cs42l84, 0);
+		else
+			cs42l84_set_interrupt_masks(cs42l84,
+						    CS42L84_RS_PLUG |
+						    CS42L84_RS_UNPLUG);
+	} else {
+		cs42l84->ring_state = CS42L84_UNPLUG;
+		/* As on an unplug: the cache may hold a headset's bias */
+		cs42l84_revert_hs(cs42l84);
+		cs42l84->hs_type = 0;
+		snd_soc_jack_report(cs42l84->jack, 0, SND_JACK_HEADSET);
+		cs42l84_set_interrupt_masks(cs42l84,
+					    CS42L84_RS_PLUG | CS42L84_RS_UNPLUG);
+	}
+}
+
+static int cs42l84_suspend(struct device *dev)
+{
+	if (!pm_suspend_via_firmware() &&
+	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
+		return 0;
+
+	return cs42l84_power_down(dev);
 }
 
 static int cs42l84_resume(struct device *dev)
@@ -2469,50 +2568,19 @@ static int cs42l84_resume(struct device *dev)
 		ret = cs42l84_ring_detect_init(cs42l84);
 		if (ret)
 			goto err;
+		/* What the detect setup unmasks comes up latched (0x60): clear it. */
+		ret = regmap_read(cs42l84->regmap,
+				  CS42L84_REMOTE_BUTTON_STATUS1, &reg);
+		if (ret)
+			goto err;
 	}
 
 	ret = cs42l84_restore_regs(cs42l84);
 	if (ret)
 		goto err;
 
-	/*
-	 * cs42l84_ring_detect_init() and the cache sync wrote the detect
-	 * setup back, so the remote status latch is set again: clear it as
-	 * probe does.
-	 */
-	if (cs42l84->ring_detect)
-		regmap_read(cs42l84->regmap, CS42L84_REMOTE_BUTTON_STATUS1, &reg);
-
 	/* The plug may have changed while the codec was down: detect it again. */
-	cs42l84_setup_plug_detect(cs42l84);
-	if (cs42l84->ring_detect) {
-		/* As in probe: ring sense reports the plug, tip sense stays masked. */
-		cs42l84_ring_detect_setup(cs42l84);
-		if (cs42l84->ring_state == CS42L84_PLUG) {
-			cs42l84->tip_state = CS42L84_PLUG;
-			cs42l84_detect_hs(cs42l84);
-		} else {
-			cs42l84->tip_state = CS42L84_UNPLUG;
-			/* As on an unplug: the cache may hold a headset's bias */
-			cs42l84_revert_hs(cs42l84);
-			cs42l84->hs_type = 0;
-			snd_soc_jack_report(cs42l84->jack, 0, SND_JACK_HEADSET);
-		}
-	} else if (cs42l84->tip_state == CS42L84_PLUG) {
-		cs42l84->ring_state = CS42L84_UNPLUG;
-		cs42l84_detect_hs(cs42l84);
-		cs42l84_set_interrupt_masks(cs42l84, 0);
-	} else {
-		cs42l84->ring_state = CS42L84_UNPLUG;
-		/* As on an unplug: the cache may hold a headset's bias */
-		cs42l84_revert_hs(cs42l84);
-		cs42l84->hs_type = 0;
-		snd_soc_jack_report(cs42l84->jack, 0, SND_JACK_HEADSET);
-		cs42l84_set_interrupt_masks(cs42l84,
-					    CS42L84_RS_PLUG | CS42L84_RS_UNPLUG);
-	}
-
-	cs42l84->sleep_reset = false;
+	cs42l84_resume_plug_detect(cs42l84);
 	mutex_unlock(&cs42l84->irq_lock);
 
 	if (i2c_client->irq)
@@ -2543,7 +2611,14 @@ err:
 	return ret;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(cs42l84_pm_ops, cs42l84_suspend, cs42l84_resume);
+static const struct dev_pm_ops cs42l84_pm_ops = {
+	.suspend = pm_sleep_ptr(cs42l84_suspend),
+	.resume = pm_sleep_ptr(cs42l84_resume),
+	.freeze = pm_sleep_ptr(cs42l84_power_down),
+	.thaw = pm_sleep_ptr(cs42l84_resume),
+	.poweroff = pm_sleep_ptr(cs42l84_power_down),
+	.restore = pm_sleep_ptr(cs42l84_resume),
+};
 
 static const struct of_device_id cs42l84_of_match[] = {
 	{ .compatible = "cirrus,cs42l84", },

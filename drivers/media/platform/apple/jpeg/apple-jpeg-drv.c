@@ -1666,6 +1666,7 @@ static const struct of_device_id aj_of_match[] = {
 	/* T6050's revision, reset image and job programming (traced on a J815). */
 	{ .compatible = "apple,t8142-jpeg", .data = &apple_jpeg_t6050 },
 	{ .compatible = "apple,t8140-jpeg", .data = &apple_jpeg_t8140 },
+	{ .compatible = "apple,t8152-jpeg", .data = &apple_jpeg_t8152 },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, aj_of_match);

@@ -330,8 +330,11 @@ static const struct ave_mctf_layout ave_mctf_layouts[] = {
 	AVE_MCTF_25G83(AVE_FW_TEXT_CRC_T6041_25G83, false),
 	/* M4 (T8132), macOS 27.2 (26B123): captured at 1080p */
 	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T8132_26B123, 15, true),
-	/* M3 (T8122), macOS 27.2 (26B123): same encoder layout */
-	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T8122_26B123, 15, true),
+	/*
+	 * M3 (T8122), macOS 27.2 (26B123): runs on DART stream 0 (attaching
+	 * stream 15 on dart_ave0 faults at 0x27f100000 on H.264 and MCTF).
+	 */
+	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T8122_26B123, 0, true),
 	/*
 	 * M3 Pro (T6030), macOS 27.2 (26B123): runs on DART stream 0 (attaching
 	 * stream 15 on dart_ave0 faults at 0x27f100000 on H.264 and MCTF).
@@ -339,6 +342,15 @@ static const struct ave_mctf_layout ave_mctf_layouts[] = {
 	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T6030_26B123, 0, true),
 	/* M4 Max (T6041), macOS 27.2 (26B123): not yet tested on hardware */
 	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T6041_26B123, 12, false),
+	/* M4 Pro (T6040), macOS 27.2 (26B123): not yet tested on hardware */
+	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T6040_26B123, 12, false),
+	/* M5 Pro (T6050, K114s), macOS 27.2 (26B8125): 26B123 layout, stream 12 */
+	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T6050_26B8125, 12, true),
+	/* M5 Pro/Max (T6050), other 27.2+ builds: not yet tested on hardware */
+	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T6050_26B123, 12, false),
+	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T6050_26C5035, 12, false),
+	/* M5 (T8142), macOS 27.2 (26B123): not yet tested on hardware */
+	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T8142_26B123, 12, false),
 };
 
 const struct ave_mctf_layout *ave_mctf_layout_for_crc(u32 text_crc)

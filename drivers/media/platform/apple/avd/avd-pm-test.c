@@ -162,6 +162,10 @@ static const struct avd_backend_ops avd_pm_test_backend = {
 	.resume = avd_pm_backend_resume,
 };
 
+static void avd_pm_test_queue_noop(struct work_struct *work)
+{
+}
+
 static int avd_pm_test_init(struct kunit *test)
 {
 	struct avd_pm_test *fixture;
@@ -170,6 +174,7 @@ static int avd_pm_test_init(struct kunit *test)
 	if (!fixture)
 		return -ENOMEM;
 	test->priv = fixture;
+	INIT_DELAYED_WORK(&fixture->avd.queue_work, avd_pm_test_queue_noop);
 	avd_pm_init(&fixture->avd, &avd_pm_test_backend, &avd_pm_test_queue);
 	INIT_LIST_HEAD(&fixture->unmap.node);
 	fixture->unmap.unmap = avd_pm_test_unmap;

@@ -2828,6 +2828,10 @@ pub(crate) struct Backend {
     preempt_bytes: usize,
 }
 
+/// g14 (27.2) has not opted into hibernation-restore containment; it keeps
+/// its current behaviour via the no-op default.
+impl crate::gpu::HibRestoreContain for Backend {}
+
 impl Backend {
     /// Takes over the running firmware after the boot job.
     #[allow(clippy::too_many_arguments)]

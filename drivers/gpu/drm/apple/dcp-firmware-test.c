@@ -243,6 +243,16 @@ static void dcp_firmware_27_pin_precedence(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test,
 			  apple_t8122_dcpext_v27_2_for_internal(&fx->ext_node, &fx->node));
 
+	/* The 27.2.1 (26B131) image speaks the same 27.2.0 protocol. */
+	fx->props[2].length = sizeof(APPLE_T8122_DCP_26B131_UUID);
+	fx->props[2].value = (void *)APPLE_T8122_DCP_26B131_UUID;
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_V_27_0);
+	KUNIT_EXPECT_TRUE(test,
+			  apple_t8122_dcpext_v27_2_for_internal(&fx->ext_node, &fx->node));
+	fx->props[2].length = sizeof(APPLE_T8122_DCP_26B123_UUID);
+	fx->props[2].value = (void *)APPLE_T8122_DCP_26B123_UUID;
+
 	/* T8122 external with mismatched version is terminally refused regardless of live tree. */
 	fx->ext_props[1].value = compat_27_0;
 	KUNIT_EXPECT_FALSE(test,
@@ -255,6 +265,64 @@ static void dcp_firmware_27_pin_precedence(struct kunit *test)
 			apple_t8122_dcpext_v27_2(&fx->ext_node) ?
 			DCP_FIRMWARE_V_27_0 : DCP_FIRMWARE_UNKNOWN);
 	fx->dev.of_node = &fx->node;
+
+	/* T6030 external on 27.2: requires pinned UUID, memory-ready=1, disp-0, and !idle. */
+	{
+		static const char t6030_ext[] = "apple,t6030-dcpext\0apple,dcpext";
+		static const char reg_names_disp[] = "coproc\0disp-0";
+		static const char reg_names_only[] = "coproc";
+		static __be32 one = cpu_to_be32(1);
+		struct property p[6] = {
+			{ .name = "compatible", .length = sizeof(t6030_ext),
+			  .value = (void *)t6030_ext },
+			{ .name = "apple,t6030-dcpext-memory-ready", .length = sizeof(one),
+			  .value = &one },
+			{ .name = "apple,firmware-compat", .length = sizeof(compat_27_2),
+			  .value = compat_27_2 },
+			{ .name = "apple,firmware-uuid",
+			  .length = sizeof(APPLE_T6030_DCP_26B123_UUID),
+			  .value = (void *)APPLE_T6030_DCP_26B123_UUID },
+			{ .name = "reg-names", .length = sizeof(reg_names_disp),
+			  .value = (void *)reg_names_disp },
+			{ .name = "apple,unrelated", .length = sizeof(one),
+			  .value = &one },
+		};
+		struct device_node ext6 = { .properties = &p[0] };
+
+		p[0].next = &p[1];
+		p[1].next = &p[2];
+		p[2].next = &p[3];
+		p[3].next = &p[4];
+		p[4].next = &p[5];
+		KUNIT_EXPECT_TRUE(test, apple_t6030_dcpext_v27_2(&ext6));
+
+		/* The 27.2.1 (26B131) image is admitted too; another SoC's is not. */
+		p[3].length = sizeof(APPLE_T6030_DCP_26B131_UUID);
+		p[3].value = (void *)APPLE_T6030_DCP_26B131_UUID;
+		KUNIT_EXPECT_TRUE(test, apple_t6030_dcpext_v27_2(&ext6));
+		p[3].length = sizeof(APPLE_T6031_DCP_26B131_UUID);
+		p[3].value = (void *)APPLE_T6031_DCP_26B131_UUID;
+		KUNIT_EXPECT_FALSE(test, apple_t6030_dcpext_v27_2(&ext6));
+		p[3].length = sizeof(APPLE_T6030_DCP_26B123_UUID);
+		p[3].value = (void *)APPLE_T6030_DCP_26B123_UUID;
+
+		/* Missing disp-0 window (older bootloader) is not native 27.2. */
+		p[4].length = sizeof(reg_names_only);
+		p[4].value = (void *)reg_names_only;
+		KUNIT_EXPECT_FALSE(test, apple_t6030_dcpext_v27_2(&ext6));
+		p[4].length = sizeof(reg_names_disp);
+		p[4].value = (void *)reg_names_disp;
+
+		/* Idle-only marker keeps it out of the native 27.2 path. */
+		p[5].name = "apple,t6030-dcpext-272-idle";
+		KUNIT_EXPECT_FALSE(test, apple_t6030_dcpext_v27_2(&ext6));
+		p[5].name = "apple,unrelated";
+
+		/* Wrong UUID is refused. */
+		p[3].length = sizeof(bad_uuid);
+		p[3].value = (void *)bad_uuid;
+		KUNIT_EXPECT_FALSE(test, apple_t6030_dcpext_v27_2(&ext6));
+	}
 
 	/* Internal T8142: known 27.x takes v27, unknown 27.x is refused (never takes H17P). */
 	fx->props[3].length = sizeof(t8142);
@@ -359,9 +427,15 @@ static void dcp_firmware_t8132_per_node_handoff(struct kunit *test)
 	fx->dev.of_node = &fx->node;
 	fx->dev.driver = &apple_platform_driver.driver;
 
-	/* Internal 27.2 with clocks + UUID + ready=1 -> v27 backend. */
+	/* Internal 27.2 with clocks + UUID + ready=1 -> v27 backend (26B123 & 26B131). */
 	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
 			DCP_FIRMWARE_V_27_0);
+	fx->uuid.length = sizeof(APPLE_T8132_DCP_26B131_UUID);
+	fx->uuid.value = (void *)APPLE_T8132_DCP_26B131_UUID;
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_V_27_0);
+	fx->uuid.length = sizeof(APPLE_T8132_DCP_26B123_UUID);
+	fx->uuid.value = (void *)APPLE_T8132_DCP_26B123_UUID;
 	/* Internal 27.2 with explicit ready=0 -> refused. */
 	fx->ready.value = &ready_0;
 	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
@@ -419,9 +493,13 @@ static void dcp_firmware_t8132_per_node_handoff(struct kunit *test)
 	fx->uuid.next = NULL;
 	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
 			DCP_FIRMWARE_UNKNOWN);
-	/* External DCP: 27.2 UUID selects v27 backend. */
+	/* External DCP: 27.2 UUID selects v27 backend (26B123 & 26B131). */
 	fx->fw_ver.value = fw_27_2;
 	fx->fw_compat.value = fw_27_2;
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_V_27_0);
+	fx->uuid.length = sizeof(APPLE_T8132_DCP_26B131_UUID);
+	fx->uuid.value = (void *)APPLE_T8132_DCP_26B131_UUID;
 	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
 			DCP_FIRMWARE_V_27_0);
 }
@@ -546,6 +624,10 @@ static void dcp_typec_routes_available_children(struct kunit *test)
 	struct device_node parent = {
 		.name = "dcp", .full_name = "dcp", .child = &routes,
 	};
+
+	of_node_init(&child);
+	of_node_init(&routes);
+	of_node_init(&parent);
 
 	/* Empty typec-routes container has no available route children. */
 	KUNIT_EXPECT_FALSE(test, dcp_has_available_typec_routes(&parent));
@@ -1462,13 +1544,57 @@ static void dcp_firmware_xrgb_alpha_flags(struct kunit *test)
 				    "%s row %u", rows[i].name, i);
 		KUNIT_EXPECT_EQ_MSG(test, iomfb_v27_opaque_x_id(dcp), rows[i].id,
 				    "%s row %u", rows[i].name, i);
-		/* Sent where the id is known, XRGB offered nowhere until verified. */
-		KUNIT_EXPECT_FALSE(test, iomfb_v27_opaque_x_offers_xrgb(dcp));
+		/* XRGB is offered where the id is known; only 27.2 has one, verified. */
+		KUNIT_EXPECT_EQ_MSG(test, iomfb_v27_opaque_x_offers_xrgb(dcp),
+				    rows[i].id != 0, "%s row %u", rows[i].name, i);
 		/* The panel is what sends it. */
 		dcp->panel_identity = NULL;
 		KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0U);
 	}
 }
+
+#if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
+/*
+ * Unbinding a native T6030 27.2 external DCP releases dcp->rtk while the
+ * platform device stays registered. Tying ext272->running to bind lifetime
+ * and guarding suspend/resume on dcp->rtk/coproc_reg ensures PM callbacks
+ * never dereference a cleared RTKit handle.
+ */
+static void dcp_ext272_unbound_native_skips_pm(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct dcp_ext272 *x = kunit_kzalloc(test, sizeof(*x), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, x);
+	dcp->ext272 = x;
+
+	/* Native pipe: unbind clears running/stopped; idle-only keeps them. */
+	dcp->external = false;
+	dcp_ext272_mark_running(dcp);
+	KUNIT_EXPECT_TRUE(test, x->running);
+	x->stopped = true;
+	dcp_ext272_unbind_native(dcp);
+	KUNIT_EXPECT_FALSE(test, x->running);
+	KUNIT_EXPECT_FALSE(test, x->stopped);
+
+	/* Idle-only session owns RTKit for platform lifetime: unbind is a no-op. */
+	dcp->external = true;
+	dcp_ext272_mark_running(dcp);
+	dcp_ext272_unbind_native(dcp);
+	KUNIT_EXPECT_TRUE(test, x->running);
+
+	/* Absent RTKit/coproc skips suspend and resume without dereferencing rtk. */
+	dcp->external = false;
+	dcp->rtk = NULL;
+	dcp->coproc_reg = NULL;
+	x->running = true;
+	x->stopped = false;
+	KUNIT_EXPECT_EQ(test, dcp_ext272_suspend(dcp), 0);
+	x->stopped = true;
+	KUNIT_EXPECT_EQ(test, dcp_ext272_resume(dcp), 0);
+}
+#endif
 
 static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_firmware_13_5_compat),
@@ -1487,6 +1613,9 @@ static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_ext_idle_failed_suspend),
 	KUNIT_CASE(dcp_ext_idle_legacy_wake_failures),
 	KUNIT_CASE(dcp_ext_idle_legacy_domains_off),
+#if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
+	KUNIT_CASE(dcp_ext272_unbound_native_skips_pm),
+#endif
 	{}
 };
 
@@ -1496,3 +1625,4 @@ static struct kunit_suite dcp_firmware_suite = {
 };
 
 kunit_test_suite(dcp_firmware_suite);
+MODULE_IMPORT_NS("EXPORTED_FOR_KUNIT_TESTING");

@@ -948,6 +948,17 @@ impl job::Backend for Backend {
         }
     }
 
+    fn try_publish_queued(&self, packet: &Arc<Packet>) -> Option<Result> {
+        match packet.engine() {
+            Engine::Render => self.try_render_queued(packet),
+            Engine::Compute => self.try_compute_queued(packet),
+        }
+    }
+
+    fn use_rt_scheduler(&self) -> bool {
+        self.context.is_m5()
+    }
+
     fn count_backlog(&self, packet: &Packet) {
         packet.count_backlog();
         self.backlog_of(packet).fetch_add(1, Ordering::AcqRel);

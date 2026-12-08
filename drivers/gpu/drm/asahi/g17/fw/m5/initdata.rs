@@ -2977,7 +2977,8 @@ pub(crate) const J714: Board = Board {
     min_parameter_buffer: 0x0020_0000,
     render_pool: (0x40_0000, 1 << 32),
     controller_defaults: Some(encode_m5_policy_controller_defaults),
-    idle_standby_us: None,
+    // Match J775D: keep GPU cores awake across 1.5-3.5 ms inter-frame submit gaps.
+    idle_standby_us: Some(3500),
     mcc_mask: None,
     topology_words: None,
     hw_words: &[],
@@ -2985,7 +2986,7 @@ pub(crate) const J714: Board = Board {
     region_c_words: &[],
     fan_curve_start_mc: 84_000,
     g17d_forms: false,
-    host_only_render_kicks: false,
+    host_only_render_kicks: true,
     // macOS runs one M5 Pro command queue on up to three firmware compute queues of the same
     // context, created on demand and sharing one completion ordinal (its own kicks under aura).
     compute_channels: 3,
