@@ -576,6 +576,9 @@ struct SndSocAopData {
     /// The array waits in `'pw1 '` after a system sleep until `resume_work`
     /// has the indicator confirmed again.
     regate: AtomicFlag,
+    /// The `'pw1 '` request before the sleep failed: the array may still run,
+    /// so `resume_work` confirms its stop before giving up the indicator.
+    stop_unconfirmed: AtomicFlag,
     /// Runs the array again after a system sleep, once the panel is back.
     #[pin]
     resume_work: Work<SndSocAopData>,
@@ -605,6 +608,18 @@ impl WorkItem for SndSocAopData {
         let _power = this.power.lock();
         if !this.regate.load(Acquire) {
             return;
+        }
+        // The indicator stays until the firmware has confirmed the array's stop.
+        if this.stop_unconfirmed.load(Acquire) {
+            if let Err(e) = this.set_audio_power(POWER_STATE_IDLE, 1) {
+                dev_warn!(
+                    this.dev,
+                    "hpai: array stop still unconfirmed after the sleep: {:?}\n",
+                    e
+                );
+                return;
+            }
+            this.stop_unconfirmed.store(false, Release);
         }
         this.indicator_off();
         if this.indicator_held.load(Acquire) {
@@ -645,6 +660,7 @@ impl SndSocAopData {
                 open_streams: Atomic::new(0),
                 indicator_held: AtomicFlag::new(false),
                 regate: AtomicFlag::new(false),
+                stop_unconfirmed: AtomicFlag::new(false),
                 resume_work <- new_work!("SndSocAopData::resume_work"),
                 power <- new_mutex!(()),
             }),
@@ -950,6 +966,7 @@ unsafe extern "C" fn aop_pcm_open(substream: *mut bindings::snd_pcm_substream) -
         }
     }
     data.regate.store(false, Relaxed);
+    data.stop_unconfirmed.store(false, Relaxed);
     // No firmware power request for the array before the panel shows its indicator.
     if let Err(e) = data.indicator_on() {
         return e.to_errno();
@@ -1064,6 +1081,7 @@ unsafe extern "C" fn aop_pcm_close(substream: *mut bindings::snd_pcm_substream) 
     data.open_streams.fetch_sub(1, Relaxed);
     let _power = data.power.lock();
     data.regate.store(false, Release);
+    data.stop_unconfirmed.store(false, Release);
     // A failed power-down keeps the indicator: the array may still run.
     if let Err(e) = data.set_audio_power(POWER_STATE_IDLE, 1) {
         dev_err!(data.dev, "Unable to power mic off");
@@ -1220,11 +1238,15 @@ impl SndSocAopDriver {
         let open = data.open_streams.load(Relaxed);
         self.slept_open.store(open, Relaxed);
         if open != 0 {
-            if data.set_audio_power(POWER_STATE_IDLE, 1).is_err() {
+            let idle = data.set_audio_power(POWER_STATE_IDLE, 1);
+            if idle.is_err() {
                 dev_warn!(data.dev, "array not taken to 'pw1 ' before the sleep\n");
-            } else if data.indicator_held.load(Acquire) {
+            }
+            if data.indicator_held.load(Acquire) {
                 // The panel may come back after the array: resume_work runs
-                // the array again once the indicator is confirmed.
+                // the array again once the indicator is confirmed, and first
+                // confirms the stop that failed here.
+                data.stop_unconfirmed.store(idle.is_err(), Release);
                 data.regate.store(true, Release);
             }
         }
