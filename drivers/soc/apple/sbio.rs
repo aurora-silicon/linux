@@ -5648,13 +5648,14 @@ impl SepData {
                 // laptop awake with its lid shut. The work item has been told
                 // to stop, and the next capture power-cycles and registers
                 // the sensor again.
+                // The contexts are still drained below; only a context
+                // that cannot be disposed of stops /dev/sep-key.
                 dev_warn_ratelimited!(
                     self.dev,
                     "Touch ID: a capture was still running {} ms after the system started to sleep; continuing\n",
                     SLEEP_DRAIN_MS
                 );
-                self.key_context_failed.store(true, Relaxed);
-                return;
+                break;
             }
             kernel::time::delay::fsleep(kernel::time::Delta::from_millis(10));
             waited += 10;

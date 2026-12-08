@@ -3753,7 +3753,6 @@ impl SepData {
         self.cancel_context_commands(ENODEV);
         self.revoke_key_contexts(ENODEV);
         self.key_auth_queue.drain();
-        self.remove_key_contexts();
         // Release any capture start still held for a resume that will not be
         // reported now.
         self.sleep_finished();
@@ -3770,6 +3769,9 @@ impl SepData {
         // Files outlive the registration; their calls end before the
         // hardware goes.
         key_device::wait_for_calls(self);
+        // After the calls: a grant an AUTH still in flight set is disposed
+        // of with the rest.
+        self.remove_key_contexts();
 
         self.rng_shutdown.store(true, Relaxed);
         self.control_wq.notify_all();

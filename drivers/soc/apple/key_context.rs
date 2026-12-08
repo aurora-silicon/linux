@@ -44,7 +44,9 @@ impl Credential {
 impl Drop for Credential {
     fn drop(&mut self) {
         if !self.transferred {
-            let _ = self.sep.delete_unlock_evaluation(&self.handle);
+            // A grant that may still authorize keys: a failed delete stops
+            // /dev/sep-key until reboot (`delete_context`).
+            let _ = crate::key::ContextDelete::delete_context(&*self.sep, &self.handle);
         }
         crate::image::wipe(&mut self.handle);
     }
@@ -448,7 +450,8 @@ impl Context {
         };
         let result = if let Some(grant) = grant {
             // Cleanup shares the ordered command lane; SCRD serializes packets.
-            self.sep.delete_unlock_evaluation(&grant.0)
+            // A failed delete latches /dev/sep-key off (`delete_context`).
+            crate::key::ContextDelete::delete_context(&*self.sep, &grant.0)
         } else if self.sep.key_context_failed.load(Relaxed) {
             Err(EIO)
         } else {

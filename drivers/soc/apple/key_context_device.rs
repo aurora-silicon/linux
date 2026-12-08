@@ -168,12 +168,13 @@ fn read(buffer: &Buffer, min: usize) -> Result<KVec<u8>> {
     Ok(data)
 }
 
-/// The record behind a handle the context may authorize: an identity-bag
-/// biometric key, or a user-presence key under the context's own bag.
+/// The record behind a handle the context may authorize: a user-presence
+/// key under the context's own bag. Every context has a bag (NEW refuses
+/// one without); identity-bag keys are never authorized by a context.
 fn decode_record(handle: &[u8], bag: Option<u32>) -> Result<KVec<u8>> {
     let h = keys::decode_any_handle_bytes(handle)?;
     let allowed = match bag {
-        None => h.uid.is_none() && h.flags & keys::HANDLE_BIOMETRY != 0,
+        None => false,
         Some(uid) => h.uid == Some(uid) && h.flags == keys::HANDLE_USER_BAG,
     };
     if !allowed {
@@ -231,20 +232,16 @@ impl File {
         }
         if cmd == NEW {
             let mut out: NewContext = UserSlice::new(user, core::mem::size_of::<NewContext>()).reader().read()?;
-            if out.flags & !NEW_BAG != 0 || out.fd != -1 || out.reserved != [0; 2] {
+            // A context belongs to one account's key bag: NEW_BAG is
+            // required. A context with no bag would reach identity-bag keys
+            // that nothing revokes at an account's lock or logout.
+            if out.flags != NEW_BAG || out.fd != -1 || out.reserved != [0; 2] {
                 return Err(EINVAL);
             }
             crate::key_context::lifetime_ns(out.lifetime_s)?;
-            let bag = if out.flags & NEW_BAG != 0 {
-                keys::bag_user(out.uid)?;
-                keys::require_admin_or(out.uid)?;
-                Some(out.uid)
-            } else {
-                if out.uid != 0 {
-                    return Err(EINVAL);
-                }
-                None
-            };
+            keys::bag_user(out.uid)?;
+            keys::require_admin_or(out.uid)?;
+            let bag = Some(out.uid);
             let context = Context::new(
                 self.sep.clone(),
                 self.context_generation,

@@ -1542,6 +1542,21 @@ impl crate::SepData {
         }
     }
 
+    /// After a lock's requests, whatever the store answered. The 13.5 lock
+    /// takes up to `FIRES` seconds of timer fires: a context authenticated
+    /// or a password unlock made in that window would outlive the lock, so
+    /// the bag's contexts are revoked again and its generation moves on
+    /// once more, dropping any Touch ID preparation made meanwhile.
+    fn userbag_lock_settled(&self, user: crate::sks::DesignateUser) {
+        if let Some(uid) = u32::try_from(-user.special_handle().value()).ok().and_then(|id| id.checked_sub(USER_BAG_BASE)) {
+            self.revoke_bag_contexts(uid);
+        }
+        let touch = self.user_bags.lock().end_unlock(user.special_handle().value());
+        if let Some(t) = touch {
+            self.userbag_dispose_touch(t);
+        }
+    }
+
     /// The bag's lock generation now (see `LoadedBags`), for a password
     /// authentication to hand to `userbag_refresh_touch_13`.
     pub(crate) fn userbag_generation(&self, user: crate::sks::DesignateUser) -> Option<u64> {
@@ -1875,6 +1890,7 @@ impl crate::SepData {
     /// unlock of it succeeds, whatever the store still allows.
     fn userbag_lock_13(&self, user: crate::sks::DesignateUser, flags: u64) -> Result<()> {
         let locked = self.userbag_lock_13_steps(user, flags);
+        self.userbag_lock_settled(user);
         if let Err(e) = &locked {
             if *e != ENOENT {
                 let held = self.user_bags.lock().hold_locked(user.special_handle().value());
@@ -2006,24 +2022,24 @@ impl crate::SepData {
         // Variant 5: this bag's contexts and Touch ID end with any lock,
         // including one with a grace period.
         self.userbag_end_touch(user);
-        if immediate {
+        let locked = if immediate {
             let handle = user.special_handle().value();
-            return self
-                .sks_step(crate::sks::SKS_LOCK_STATE_NAME, |_healthy| {
-                    self.userbag_request(
-                        crate::sks::SKS_LOCK_STATE_NAME,
-                        encode_explicit_lock(handle)?,
-                        |seq, len| {
-                            crate::sks::encode_sks_change_lock_state(seq, len).ok_or(EINVAL)
-                        },
-                    )
-                })
-                .map(|_| ())
-                .ok_or(EACCES);
-        }
-
-        self.userbag_transition(user, TransitionState::Locked, u64::from(screen_lock), &[])?;
-        Ok(())
+            self.sks_step(crate::sks::SKS_LOCK_STATE_NAME, |_healthy| {
+                self.userbag_request(
+                    crate::sks::SKS_LOCK_STATE_NAME,
+                    encode_explicit_lock(handle)?,
+                    |seq, len| {
+                        crate::sks::encode_sks_change_lock_state(seq, len).ok_or(EINVAL)
+                    },
+                )
+            })
+            .map(|_| ())
+            .ok_or(EACCES)
+        } else {
+            self.userbag_transition(user, TransitionState::Locked, u64::from(screen_lock), &[])
+        };
+        self.userbag_lock_settled(user);
+        locked
     }
 
     pub(crate) fn userbag_change_secret(
