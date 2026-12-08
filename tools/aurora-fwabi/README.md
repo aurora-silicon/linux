@@ -28,6 +28,17 @@ that must fail.
   driver table carries yet (27.2: G17P, the T8140 work). A build marked
   `same_as` has the same interface as another (27.2.1 = 27.2).
 
+## Inventory
+
+`inventory.py [--aura DIR] [--out FILE]` lists every firmware-version-dependent
+table in the kernel (and an aura checkout) with its file and line, marked
+GENERATED (a generator --check binds it), COMPUTED (fwabi computes it, the
+driver still carries a hand copy), PLANNED (no stage yet, owner named) or
+CANNOT (not in a restore image, reason named). GENERATED comes from the
+generators' own bindings. `INVENTORY.md` is its output; rerun it after a
+table moves. `inventory-tests.py` (suite `fwabi-inventory`) fails when a
+generator binding is not seen or a rule stops matching.
+
 ## DCP payload sizes
 
 `dcp-push-sizes.py BUILD` is the size half of the DCP check. It needs a build
