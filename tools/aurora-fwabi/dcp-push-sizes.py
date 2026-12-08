@@ -9,14 +9,19 @@ output length, and for a method of that interface's table those must equal
 the firmware's (input, output) sizes in the facts.
 
 A call names its method by handle (looked up in the table), through a
-dcp_method_entry of its own with a character tag (the enclosing function's,
-else a static one), or as dcp_peer_call()/dcp_peer_call_oob() with a literal
-tag; the last two are compared by that tag. --only GLOB keeps the call sites
-of matching files, so the 26.6 peer calls compiled into dcp.c can be checked
-alone:
+dcp_method_entry of its own (a static one with a character tag, or the
+enclosing function's, declared with one or filled in by iomfb_v27_tag()),
+or as a peer helper with a literal tag (PEER); the last two are compared by
+that tag. The 27.x peer code writes 27.0 tags, which iomfb_v27_tag()
+renumbers for the engine's table: --tag-table dcp_methods_27_0 maps each to
+--table's tag of the same handle. --only GLOB keeps the call sites of
+matching files, so the peer code compiled into dcp.c can be checked alone:
 
     dcp-push-sizes.py BUILD --source dcp.c --only dcp-peer-v26_6.inc \
         --table-source iomfb_v26_6_desktop.c --interface 26.6.2 --table dcp_methods
+    dcp-push-sizes.py BUILD --source dcp.c --only 'dcp-peer-*v27.inc' \
+        --table-source iomfb_v27.c --interface 27.2 --table dcp_methods_27_2 \
+        --tag-table dcp_methods_27_0
 
 The call sites are found by the compiler, not by reading the source: the tool
 preprocesses the source with the kernel's own command line (from the .cmd
@@ -35,7 +40,7 @@ dcp-fw-gen.py BINDINGS (e.g. iomfb_h17p.c, dcp_methods, 26.6.2-h17p).
 
 Usage: tools/aurora-fwabi/dcp-push-sizes.py BUILD [--source iomfb_v27.c]
        [--interface 27.2] [--table dcp_methods_27_2] [--table-source FILE]
-       [--only GLOB] [--work DIR]
+       [--tag-table TABLE] [--only GLOB] [--work DIR]
 Exit status 1 if a call site of the table disagrees with the facts.
 """
 import argparse
@@ -52,9 +57,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 DCP = ROOT / 'drivers/gpu/drm/apple'
 REC = struct.Struct('<96sqqi64s4x')
-CALL = re.compile(r'\b(dcp_push|dcp_push_try|dcp_peer_call|dcp_peer_call_oob)\s*\(')
-# dcp_peer_call(dcp, "Annn", in, in_size, out, out_size): a literal tag.
-PEER = ('dcp_peer_call', 'dcp_peer_call_oob')
+# Calls with a literal tag: argument index of the tag, the input and the output size.
+PEER = {
+    'dcp_peer_call': (1, 3, 5),                 # (dcp, "Annn", in, in_size, out, out_size)
+    'dcp_peer_call_oob': (1, 3, 5),
+    'dcp_peer_video_call': (1, 3, 5),
+    'dcp_peer_video_call_stream': (2, 4, 6),    # (dcp, independent, "Annn", ...)
+    'dcp_peer_both_v27': (2, 4, 6),             # (dcp, peer, "Annn", ..., status)
+}
+CALL = re.compile(r'\b(dcp_push_try|dcp_push|' + '|'.join(sorted(PEER, key=len, reverse=True)) + r')\s*\(')
 MARK = re.compile(r'^# (\d+) "([^"]+)"', re.M)
 
 
@@ -143,15 +154,20 @@ def functions(src):
     return out
 
 
-def char_tag(src, name, start=0, end=None, prefix=''):
-    """The tag of the last dcp_method_entry @name declared in src[start:end]
-    (after @prefix) with a character tag ({ 'A', '4', '0', '6' }), or None."""
+def char_tag(src, name, start=0, end=None, prefix='', filled=True):
+    """The tag last given to the dcp_method_entry @name in src[start:end]: a
+    declaration (after @prefix) with a character tag ({ 'A', '4', '0', '6' }),
+    or, with @filled (a function's own entry), an iomfb_v27_tag(methods,
+    "Annn", @name.tag) that fills it in (a 27.0 tag, see --tag-table). None if
+    neither is there."""
+    pat = (rf'{prefix}struct dcp_method_entry\s+{name}\s*=\s*\{{[^;]*?'
+           r"\.tag\s*=\s*\{\s*'(A)'\s*,\s*'(\d)'\s*,\s*'(\d)'\s*,\s*'(\d)'\s*\}")
+    if filled:
+        pat += rf'|\biomfb_v27_tag\s*\([^;]*?"(A\d{{3}})"\s*,\s*{name}\s*\.\s*tag\s*\)'
     m = None
-    for m in re.finditer(rf'{prefix}struct dcp_method_entry\s+{name}\s*=\s*\{{[^;]*?'
-                         r"\.tag\s*=\s*\{\s*'(A)'\s*,\s*'(\d)'\s*,\s*'(\d)'\s*,\s*'(\d)'\s*\}",
-                         src[start:end]):
+    for m in re.finditer(pat, src[start:end]):
         pass
-    return ''.join(m.groups()) if m else None
+    return ''.join(g for g in m.groups() if g) if m else None
 
 
 def instrument(src):
@@ -165,8 +181,8 @@ def instrument(src):
         if m.start() < pos:
             continue
         parts, end = call_args(src, m.end())
-        peer = m[1] in PEER
-        if len(parts) < (6 if peer else 5) or parts[0].strip().startswith('struct'):
+        peer = PEER.get(m[1])
+        if len(parts) < (max(peer) + 1 if peer else 5) or parts[0].strip().startswith('struct'):
             continue
         while k + 1 < len(marks) and marks[k + 1][0] < m.start():
             k += 1
@@ -175,8 +191,8 @@ def instrument(src):
             line = marks[k][2] + src.count('\n', marks[k][1], m.start()) - 1
             fname = Path(marks[k][3]).name[:63]
         if peer:
-            h = re.fullmatch(r'\s*"(A\d{3})"\s*', parts[1])
-            sizes = parts[3], parts[5]
+            h = re.fullmatch(r'\s*"(A\d{3})"\s*', parts[peer[0]])
+            sizes = parts[peer[1]], parts[peer[2]]
         else:
             h = re.search(r'\b(dcpep_\w+|iomfbep_\w+)', parts[2])
             sizes = parts[3], parts[4]
@@ -186,7 +202,7 @@ def instrument(src):
             # A method entry of its own: the enclosing function's, else the file's.
             a, b = next(((a, b) for a, b, _f in fns if a < m.start() < b), (0, 0))
             handle = (char_tag(src, v[1], a, m.start()) if b else None) or \
-                char_tag(src, v[1], prefix=r'\bstatic\s+const\s+') or '?'
+                char_tag(src, v[1], prefix=r'\bstatic\s+const\s+', filled=False) or '?'
         const = lambda x: f'__builtin_choose_expr(__builtin_constant_p({x}), (long)({x}), -1L)'
         rec = (f'({{ static const struct fwabi_rec __fwabi{n} '
                f'__attribute__((section(".fwabi_push"), used, aligned(8))) = '
@@ -251,11 +267,23 @@ def reconcile(sites, recs, symbols=None):
     return out
 
 
-def compare(recs, table_src, facts):
-    h2t = dict((h, t) for t, h in re.findall(r'IOMFB_METHOD\("(A\d{3})",\s*(\w+)\)', table_src))
+def table_map(table_src):
+    return re.findall(r'IOMFB_METHOD\("(A\d{3})",\s*(\w+)\)', table_src)
+
+
+def compare(recs, table_src, facts, tag_src=None):
+    """A literal tag is the table's own, or with @tag_src (the table the
+    literal tags are written in, e.g. 27.0's) the tag of the same handle."""
+    h2t = dict((h, t) for t, h in table_map(table_src))
+    t2h = dict(table_map(tag_src)) if tag_src is not None else None
     bad, counts = 0, {}
     for h, i, o, f, line in sorted(recs, key=lambda r: (r[3], r[4])):
-        tag = h2t.get(h) or (h if re.fullmatch(r'A\d{3}', h) else None)
+        if not re.fullmatch(r'A\d{3}', h):
+            tag = h2t.get(h)
+        elif t2h is None:
+            tag = h
+        else:
+            tag = h2t.get(t2h.get(h))
         fw = facts.get(tag)
         drv = tuple('?' if v is None or v < 0 else v for v in (i, o))
         if i is None:
@@ -281,6 +309,9 @@ def main():
     ap.add_argument('--interface', default='27.2')
     ap.add_argument('--table', default='dcp_methods_27_2')
     ap.add_argument('--table-source', help='the file holding --table (default: --source)')
+    ap.add_argument('--tag-table', metavar='TABLE',
+                    help='the table the literal tags are written in (e.g. dcp_methods_27_0; '
+                         'iomfb_v27_tag() maps them to --table); default: --table itself')
     ap.add_argument('--only', metavar='GLOB',
                     help='compare only the call sites in files matching GLOB (e.g. dcp-peer-v26_6.inc)')
     ap.add_argument('--facts', default=str(DCP / 'dcp-fw-facts.json'))
@@ -291,14 +322,17 @@ def main():
     assert a.interface in facts['interfaces'], f'{a.interface}: no such interface in {a.facts}'
     fw = {t: (i, o) for t, i, o in facts['interfaces'][a.interface]['methods']}
     src = (DCP / (a.table_source or a.source)).read_text()
-    m = re.search(rf'{a.table}\[\w+\]\s*=\s*\{{(.*?)\n\}};', src, re.S)
-    assert m, f'{a.table}: no such method table'
+    body = {}
+    for t in {a.table, a.tag_table or a.table}:
+        m = re.search(rf'{t}\[\w+\]\s*=\s*\{{(.*?)\n\}};', src, re.S)
+        assert m, f'{t}: no such method table'
+        body[t] = m[1]
     with tempfile.TemporaryDirectory(dir=a.work) as d:
         recs = records(Path(a.build).resolve(), d, a.source)
     if a.only:
         recs = [r for r in recs if fnmatch.fnmatch(r[3], a.only)]
         assert recs, f'{a.only}: no call sites in {a.source}'
-    bad, counts = compare(recs, m[1], fw)
+    bad, counts = compare(recs, body[a.table], fw, body[a.tag_table] if a.tag_table else None)
     print(f'{len(recs)} call sites, {bad} disagree with the {a.interface} firmware sizes ('
           + ', '.join(f'{v} {k}' for k, v in sorted(counts.items())) + ')')
     return 1 if bad else 0

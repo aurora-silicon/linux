@@ -102,15 +102,19 @@ First run (27.2 facts, 46 call sites): 42 agree. The four that do not:
 | `iomfb_v14_7_tpl.c` | 14.7 (23H124, 23J30, 23J220) | `dcp_methods` | 24: 17 ok, 5 no-fact, 1 MISMATCH (`abort_swaps_dcp`, as on 27.x), 1 not-compiled |
 | `iomfb_v26_6_desktop.c` | 26.6.2 (25F84, 25G76, 25G83) | `dcp_methods` | 31: 31 ok |
 | `dcp.c` `--only dcp-peer-v26_6.inc` | 26.6.2 | `dcp_methods` (`--table-source iomfb_v26_6_desktop.c`) | 27: 25 ok, 2 not-in-table (the peer helpers' own push, tag set at run time) |
+| `dcp.c` `--only 'dcp-peer-*v27.inc'` | 27.0, 27.2 | `dcp_methods_27_0` / `_2` (`--table-source iomfb_v27.c --tag-table dcp_methods_27_0`) | 38: 33 ok, 5 not-in-table (3 run-time tags, the J714s-only A407, the helper's own push) |
 | `iomfb_h17p.c` | 26.6.2-h17p (25F84, 25G76, 25G83) | `dcp_methods` | 45: 32 ok, 11 not-in-table, 2 not-compiled |
 | `iomfb_v27.c` | 27.0 (26A428) | `dcp_methods_27_0` | 46: 41 ok, 4 MISMATCH (the same four calls, 27.0 tags A408/A479), 1 not-in-table |
 | `iomfb_v27.c` | 27.2 (26B123, 26B131) | `dcp_methods_27_2` | 46: 42 ok, 4 MISMATCH (above) |
 | `iomfb_v27.c` | 27.3 (26C5035r) | `dcp_methods_27_3` | 46: 19 ok, 27 not-in-table |
 
-- A call through a method entry of its own (`.tag = { 'A', '4', '0', '6' }`)
-  or a `dcp_peer_call()` with a literal tag is compared by that tag. The
-  27.x peer probes (`dcp-peer-*-v27.inc`, `dcp_peer_video_call()`) are not
-  covered yet.
+- A call through a method entry of its own (`.tag = { 'A', '4', '0', '6' }`,
+  or filled in by `iomfb_v27_tag()`) or a peer helper with a literal tag
+  (`dcp_peer_call()`, `dcp_peer_video_call()`, ...) is compared by that tag.
+  The 27.x peer code writes 27.0 tags; `--tag-table dcp_methods_27_0` maps
+  them to the engine table, as `iomfb_v27_tag()` does. On 27.3 the peer
+  methods are not in the table (37 of 38 not-in-table), so the driver
+  refuses them there.
 - no-fact: the 12.x/13.x kernel scan cannot bound the payload of some
   methods (39 of 171 in 12.3, 45 of 192 in 13.5); the facts list them with
   null sizes rather than guess, so the method-table check still covers them.
