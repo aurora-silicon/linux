@@ -2014,6 +2014,28 @@ impl InitData {
             .load(Ordering::Relaxed))
     }
 
+    /// Publishes M5 Region C's idle standby timer (microseconds) when changed, cleaning its cache line.
+    pub(super) fn publish_idle_standby(&self, microseconds: u32) -> Result {
+        if !self.m5 || microseconds == 0 {
+            return Ok(());
+        }
+        let region = self.object(self.region_c)?;
+        let offset = super::fw::m5::initdata::M5_REGION_C_IDLE_STANDBY_US;
+        let word = region.word(offset)?;
+        if word.load(Ordering::Relaxed) == microseconds {
+            return Ok(());
+        }
+        let line = region.pointer(offset, 4)?;
+        word.store(microseconds, Ordering::Relaxed);
+        // SAFETY: line points into the retained kernel mapping; cleaning this host-owned cache
+        // line and the following system barrier publish the naturally aligned u32 store.
+        unsafe {
+            core::arch::asm!("dc cvac, {line}", "dsb sy", line = in(reg) line,
+            options(nostack, preserves_flags))
+        };
+        Ok(())
+    }
+
     /// The GPU's operating points: `count` of them, each with one voltage cell for the whole
     /// GPU or one per cluster.
     pub(super) fn opps(

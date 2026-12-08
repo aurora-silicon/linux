@@ -4426,12 +4426,15 @@ pub(crate) fn encode_m5_hw_data(
 
 pub(crate) const M5_POLICY_MAXIMUM_POWER: usize = 0xa18;
 
+/// Region C offset of the M5 idle standby timer (microseconds).
+pub(crate) const M5_REGION_C_IDLE_STANDBY_US: usize = 0x7c8;
+
 /// Region C's idle standby timer: how long the idle GPU waits before it goes to standby, us.
 pub(crate) fn set_m5_region_idle_standby(out: &mut [u8], microseconds: u32)
     -> Result<(), InitdataError> {
     if out.len() < M5_REGION_C_ALLOCATION { return Err(InitdataError::BufferSize); }
     if microseconds == 0 { return Err(InitdataError::InterfaceMismatch); }
-    put_u32(out, 0x7c8, microseconds);
+    put_u32(out, M5_REGION_C_IDLE_STANDBY_US, microseconds);
     Ok(())
 }
 

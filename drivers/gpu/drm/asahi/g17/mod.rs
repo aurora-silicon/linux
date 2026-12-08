@@ -1270,9 +1270,16 @@ impl Firmware {
     fn idle_hold(&mut self, now_ns: u64, active: bool, submissions: u64) -> Option<u64> {
         const RETRY_NS: u64 = 1_000_000;
         // The M5 firmware powers the cores for work by its own policy, and under a host
-        // hold J775D's core-power witness reads unpowered until the hold is released. M5
-        // takes no host hold, whatever delay the tree or sysfs asks for.
+        // hold J775D's core-power witness reads unpowered until the hold is released. Never
+        // issue a host AllowPowerOff hold on M5; instead propagate explicit sysfs
+        // idle_off_delay_ms overrides directly into M5 Region C's idle_standby_us (0x7c8).
         if self.init.is_m5() {
+            let (configured_ms, user_overridden) = power::idle_hold_policy();
+            if user_overridden {
+                let _ = self
+                    .init
+                    .publish_idle_standby(configured_ms.saturating_mul(1000));
+            }
             return None;
         }
         let (configured_ms, user_overridden) = power::idle_hold_policy();

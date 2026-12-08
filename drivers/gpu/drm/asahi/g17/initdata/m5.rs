@@ -469,7 +469,18 @@ impl InitData {
             )
             .map_err(|_| EINVAL)?;
         }
-        if let Some(microseconds) = board.idle_standby_us {
+        let configured_ms = super::super::power::idle_hold_ms();
+        let configured_us = if configured_ms > super::super::power::FIRMWARE_IDLE_OFF_MS {
+            Some(configured_ms.saturating_mul(1000))
+        } else {
+            None
+        };
+        if let Some(microseconds) = match (board.idle_standby_us, configured_us) {
+            (Some(b), Some(c)) => Some(b.max(c)),
+            (Some(b), None) => Some(b),
+            (None, Some(c)) => Some(c),
+            (None, None) => None,
+        } {
             m::set_m5_region_idle_standby(self.object_mut(self.region_c)?.bytes_mut(), microseconds)
                 .map_err(|_| EINVAL)?;
         }
