@@ -1003,17 +1003,6 @@
 };
 
 &pmgr {
-	/* On at handoff; the I2C controllers below hang off it. */
-	ps_sio: power-controller@840 {
-		compatible = "apple,t8152-pmgr-pwrstate",
-			     "apple,t8103-pmgr-pwrstate";
-		reg = <0x840 4>;
-		#power-domain-cells = <0>;
-		#reset-cells = <0>;
-		label = "sio";
-		apple,always-on;
-	};
-
 	ps_i2c1: power-controller@cc0 {
 		compatible = "apple,t8152-pmgr-pwrstate",
 			     "apple,t8103-pmgr-pwrstate";
