@@ -359,6 +359,14 @@ fn garbage_action(
     }
 }
 
+/// Decide whether a retired context belongs to the current firmware boot and must be invalidated.
+///
+/// Contexts created before a cold hibernation restart belong to a firmware instance that is gone;
+/// the freshly booted firmware has no record of them and must not be sent `DestroyContext`.
+fn should_invalidate_retired_context(ctx_epoch: u32, current_epoch: u32) -> bool {
+    ctx_epoch == current_epoch
+}
+
 /// Maximum number of invalidated contexts whose queue structures wait for a firmware PowerOff.
 ///
 /// Under sustained load the firmware may report every PowerOff in the same statistics batch as the
@@ -512,6 +520,9 @@ pub(crate) struct GpuManager {
     hib_frozen: AtomicBool,
     /// Set when `hib_freeze()` called `apple_rtkit_hold_rx()` and expects a matching resume.
     hib_rx_held: AtomicBool,
+    /// UAT context table and kernel root saved at `.freeze_noirq` for cold hibernation restart.
+    #[pin]
+    hib_tables: Mutex<Option<mmu::ReservedCopy>>,
     #[pin]
     rx_channels: Mutex<RxChannels::ver>,
     rx_work_state: AtomicU32,
@@ -852,12 +863,17 @@ pub(crate) trait HibRestoreContain {
     fn hib_freeze_late(&self) {}
     /// `.thaw`: the image is written or the hibernation failed.
     fn hib_thaw(&self) {}
+    /// Whether the GPU power domain must stay held across `freeze_noirq..thaw_noirq`
+    /// while the firmware stays live for snapshot/thaw.
+    fn holds_pd_across_freeze(&self) -> bool {
+        false
+    }
     /// `.poweroff`: quiesce the firmware before powering off for hibernation.
     fn hib_poweroff(&self) -> Result {
         Ok(())
     }
-    /// `.restore`: resume (same-boot `test_resume`) or finish containment (cold restore).
-    fn hib_restore(&self) {}
+    /// `.restore`: resume (same-boot `test_resume`) or cold-restart firmware (cold restore).
+    fn hib_restore(&self, _start_cpu: &dyn Fn(), _stop_cpu: &dyn Fn()) {}
 }
 
 /// Private generic trait for functions that don't need to escape this module.
@@ -1407,6 +1423,7 @@ impl GpuManager::ver {
                 sleep_sealed: AtomicBool::new(false),
                 hib_frozen: AtomicBool::new(false),
                 hib_rx_held: AtomicBool::new(false),
+                hib_tables <- new_mutex!(None, "hib_tables"),
                 crashed: AtomicBool::new(false),
                 sleep_parked: AtomicBool::new(false),
                 sleep_commit: AtomicPtr::new(core::ptr::null_mut()),
@@ -2434,11 +2451,17 @@ impl Gpu for GpuManager::ver {
 }
 
 #[versions(AGX)]
-impl HibRestoreContain for GpuManager::ver {
-    fn hib_freeze(&self) -> Result {
+impl GpuManager::ver {
+    fn hib_quiesce(&self, save_tables: bool) -> Result {
         if self.is_crashed() || self.hib_frozen.load(Ordering::Acquire) {
             return Ok(());
         }
+
+        let tables = if save_tables {
+            Some(self.uat.reserved_copy()?)
+        } else {
+            None
+        };
 
         for _ in 0..SLEEP_DRAIN_MS / 5 {
             if self.pending_ops() == 0 {
@@ -2488,15 +2511,159 @@ impl HibRestoreContain for GpuManager::ver {
             fsleep(Delta::from_millis(1));
         }
 
+        if let Some(tables) = tables {
+            *self.hib_tables.lock() = Some(tables);
+        }
         self.hib_frozen.store(true, Ordering::Release);
         Ok(())
     }
 
+    fn hib_contain(&self, msg: core::fmt::Arguments<'_>) {
+        self.hib_frozen.store(false, Ordering::Release);
+        self.sleep_sealed.store(true, Ordering::Release);
+        self.crashed.store(true, Ordering::Release);
+        dev_err!(self.dev.as_ref(), "{}", msg);
+        self.event_manager.fail_all(workqueue::WorkError::NoDevice);
+    }
+
+    fn hib_cold_restart(
+        &self,
+        tables: mmu::ReservedCopy,
+        start_cpu: &dyn Fn(),
+        stop_cpu: &dyn Fn(),
+    ) -> Result {
+        let raw_rtk = self.rtkit.lock().as_ref().ok_or(ENODEV)?.as_raw();
+
+        // Reset firmware-mutated InitData, EventManager, and channels while the ASC CPU is
+        // still halted and submissions are sealed (`sleep_sealed`).
+        // SAFETY: The GPU firmware is halted (`CPU_CONTROL.RUN == 0`) on cold restore and
+        // submissions are sealed, so neither the firmware nor any CPU thread accesses `initdata`.
+        unsafe {
+            initdata::InitDataBuilder::ver::reset_for_cold_restart(
+                &self.dev,
+                self.cfg,
+                &self.dyncfg,
+                &self.initdata,
+            )?;
+        }
+        self.event_manager.reset_for_cold_restart();
+        self.fwctl_channel.lock().reset();
+        for pipe in &self.pipes.vtx {
+            pipe.lock().reset();
+        }
+        for pipe in &self.pipes.frag {
+            pipe.lock().reset();
+        }
+        for pipe in &self.pipes.comp {
+            pipe.lock().reset();
+        }
+        {
+            let mut rxch = self.rx_channels.lock();
+            rxch.event.reset();
+            rxch.fw_log.reset();
+            rxch.ktrace.reset();
+            rxch.stats.reset();
+        }
+        // Advance the UAT client-context firmware epoch *before* clearing `garbage_contexts`
+        // so any concurrent `free_context()` dropping an old-epoch `GpuContext` observes the
+        // new epoch under `garbage_contexts.lock()` and cannot enqueue stale invalidations.
+        self.uat.outlive_client_contexts();
+        self.garbage_contexts.lock().clear();
+        self.powered_contexts.lock().clear();
+
+        let init_token = {
+            let mut txch = self.tx_channels.lock();
+            txch.device_control.reset();
+            txch.device_control.send(
+                &fw::channels::DeviceControlMsg::ver::Initialize(Default::default()),
+            )
+        };
+        mem::sync();
+
+        // Reset the RTKit session and re-enable mailbox hardware without holding `self.rtkit`,
+        // keeping RX masked (`hib_rx_held`) until UAT tables are restored. Retain the existing
+        // RTKit shared buffers: `restore_reserved()` must run after `start_cpu()` (the handoff
+        // waits for firmware magic), so freeing buffers here would unmap them against zeroed
+        // cold-boot `kernel_root` L1 entries, releasing their VA nodes while leaving stale L3
+        // leaf PTEs that `restore_reserved()` later re-exposes.
+        // SAFETY: `raw_rtk` lives in `self.rtkit` for the lifetime of this bound device.
+        kernel::error::to_result(unsafe {
+            kernel::bindings::apple_rtkit_reinit_cold_retaining_buffers(raw_rtk)
+        })?;
+
+        // Boot the ASC CPU cold so firmware publishes its half of the UAT handoff while its
+        // initial RTKit HELLO waits in the masked mailbox FIFO. If any step after `start_cpu()`
+        // fails, stop the ASC CPU and detach mailbox RX so containment never leaves the ASC
+        // running on a half-restored UAT.
+        start_cpu();
+
+        let post_start = (|| -> Result {
+            self.uat.restore_reserved(&tables)?;
+
+            if self.hib_rx_held.swap(false, Ordering::AcqRel) {
+                // SAFETY: Balances `apple_rtkit_hold_rx()` from `hib_freeze()`.
+                unsafe { kernel::bindings::apple_rtkit_resume_rx(raw_rtk) };
+            }
+
+            // Boot RTKit without holding `self.rtkit` so receive callbacks cannot deadlock.
+            // SAFETY: `raw_rtk` lives in `self.rtkit` for the lifetime of this bound device.
+            kernel::error::to_result(unsafe { kernel::bindings::apple_rtkit_boot(raw_rtk) })?;
+
+            let initdata = self.initdata.gpu_va().get();
+            {
+                let mut guard = self.rtkit.lock();
+                let mut rtk = guard.as_mut().as_pin_mut().ok_or(ENODEV)?;
+                rtk.as_mut().start_endpoint(EP_FIRMWARE)?;
+                rtk.as_mut().start_endpoint(EP_DOORBELL)?;
+                rtk.as_mut()
+                    .send_message(EP_FIRMWARE, init_message(initdata))?;
+                rtk.as_mut()
+                    .send_message(EP_DOORBELL, MSG_TX_DOORBELL | DOORBELL_DEVCTRL)?;
+            }
+
+            self.tx_channels
+                .lock()
+                .device_control
+                .wait_for(init_token)?;
+            Ok(())
+        })();
+
+        if let Err(err) = post_start {
+            // SAFETY: `raw_rtk` lives in `self.rtkit`; detach RX and halt ASC on failure.
+            unsafe { kernel::bindings::apple_rtkit_mailbox_off(raw_rtk) };
+            stop_cpu();
+            return Err(err);
+        }
+
+        self.crashed.store(false, Ordering::Release);
+        self.sleep_sealed.store(false, Ordering::Release);
+        self.kick_firmware()?;
+        Ok(())
+    }
+}
+
+#[versions(AGX)]
+impl HibRestoreContain for GpuManager::ver {
+    fn hib_freeze(&self) -> Result {
+        self.hib_quiesce(true)
+    }
+
+    fn hib_freeze_late(&self) {
+        if let Some(ref mut tables) = *self.hib_tables.lock() {
+            self.uat.save_reserved(tables);
+        }
+    }
+
+    fn holds_pd_across_freeze(&self) -> bool {
+        true
+    }
+
     fn hib_poweroff(&self) -> Result {
-        self.hib_freeze()
+        self.hib_quiesce(false)
     }
 
     fn hib_thaw(&self) {
+        let _ = self.hib_tables.lock().take();
         if !self.hib_frozen.swap(false, Ordering::AcqRel) {
             return;
         }
@@ -2515,29 +2682,51 @@ impl HibRestoreContain for GpuManager::ver {
 
     fn hib_restore_contain(&self) {
         // SAFETY: Reads a global PM state variable.
-        let cold = unsafe { kernel::bindings::pm_hibernate_restored_cold() } != 0;
+        let cold = unsafe { kernel::bindings::pm_hibernate_restored_cold() } > 0;
         if cold {
             self.sleep_sealed.store(true, Ordering::Release);
-            self.crashed.store(true, Ordering::Release);
+            if self.hib_tables.lock().is_none() {
+                self.crashed.store(true, Ordering::Release);
+            }
         }
     }
 
-    fn hib_restore(&self) {
+    fn hib_restore(&self, start_cpu: &dyn Fn(), stop_cpu: &dyn Fn()) {
         // SAFETY: Reads a global PM state variable.
-        let cold = unsafe { kernel::bindings::pm_hibernate_restored_cold() } != 0;
-        if cold {
-            self.hib_frozen.store(false, Ordering::Release);
-            self.hib_rx_held.store(false, Ordering::Release);
-            self.sleep_sealed.store(true, Ordering::Release);
-            self.crashed.store(true, Ordering::Release);
-            dev_warn!(
-                self.dev.as_ref(),
-                "hibernation: cold restore containment active for legacy GPU; failing pending work\n"
-            );
-            self.event_manager.fail_all(workqueue::WorkError::NoDevice);
+        let cold = unsafe { kernel::bindings::pm_hibernate_restored_cold() } > 0;
+        if !cold {
+            self.hib_thaw();
             return;
         }
-        self.hib_thaw();
+
+        self.hib_frozen.store(false, Ordering::Release);
+        let tables = self.hib_tables.lock().take();
+        if self.is_crashed() {
+            self.hib_contain(format_args!(
+                "hibernation: legacy GPU already lost before cold restore; containment active\n"
+            ));
+            return;
+        }
+        let Some(tables) = tables else {
+            self.hib_contain(format_args!(
+                "hibernation: no saved UAT tables for legacy GPU cold restore; containment active\n"
+            ));
+            return;
+        };
+        match self.hib_cold_restart(tables, start_cpu, stop_cpu) {
+            Ok(()) => {
+                dev_info!(
+                    self.dev.as_ref(),
+                    "hibernation: legacy GPU firmware cold-restarted\n"
+                );
+            }
+            Err(err) => {
+                self.hib_contain(format_args!(
+                    "hibernation: legacy GPU cold restart failed ({:?}); containment active\n",
+                    err
+                ));
+            }
+        }
     }
 }
 
@@ -2590,7 +2779,7 @@ impl GpuManager for GpuManager::ver {
 
             // Only the queue structures can still be read after the invalidation. The context data,
             // with the TVB buffer it holds, goes now, so a retired context costs only its queues.
-            let workqueue::RetiredContext { data, retained } = ctx;
+            let workqueue::RetiredContext { data, retained, .. } = ctx;
             core::mem::drop(data);
 
             // Device-control completion and statistics use separate receive rings. Drain the
@@ -2905,6 +3094,9 @@ impl GpuManager for GpuManager::ver {
 
     fn free_context(&self, ctx: workqueue::RetiredContext) {
         let mut garbage = self.garbage_contexts.lock();
+        if !should_invalidate_retired_context(ctx.fw_epoch, self.uat.firmware_epoch()) {
+            return;
+        }
 
         if garbage.reserve(1, GFP_KERNEL).is_err() {
             dev_err!(
@@ -3016,5 +3208,13 @@ mod tests {
             garbage_action(OVER_BYTES, OVER_COUNT, false),
             GarbageAction::Hold
         );
+    }
+
+    #[test]
+    fn retired_context_only_invalidates_in_matching_firmware_epoch() {
+        assert!(should_invalidate_retired_context(0, 0));
+        assert!(should_invalidate_retired_context(2, 2));
+        assert!(!should_invalidate_retired_context(0, 1));
+        assert!(!should_invalidate_retired_context(1, 2));
     }
 }

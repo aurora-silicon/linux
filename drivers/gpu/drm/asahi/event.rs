@@ -299,6 +299,19 @@ impl EventManager {
             }
         }
     }
+
+    /// Resets all event stamps and owners before a cold firmware restart.
+    pub(crate) fn reset_for_cold_restart(&self) {
+        self.alloc.with_inner(|inner| {
+            for slot in 0..NUM_EVENTS {
+                inner.stamps[slot as usize]
+                    .0
+                    .store(slot << 24, Ordering::Relaxed);
+                inner.fw_stamps[slot as usize].0.store(0, Ordering::Relaxed);
+                inner.owners[slot as usize] = None;
+            }
+        });
+    }
 }
 
 #[kunit_tests(asahi_event_slot_owner)]

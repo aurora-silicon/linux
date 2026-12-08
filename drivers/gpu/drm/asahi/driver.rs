@@ -484,6 +484,13 @@ unsafe extern "C" fn sleep_complete(dev: *mut bindings::device) {
 /// [`gpu::HibRestoreContain`]; a generation that has not opted in no-ops. Suspend resume and a
 /// hibernating kernel's own thaw never reach here, so no gating on the sleep kind is needed.
 unsafe extern "C" fn sleep_restore_noirq(dev: *mut bindings::device) -> core::ffi::c_int {
+    let mut hold_pd = false;
+    // SAFETY: Called by the PM core with a bound GPU device.
+    unsafe { for_each_backend(dev, |gpu| hold_pd |= gpu.holds_pd_across_freeze()) };
+    if hold_pd {
+        // SAFETY: Releases the freeze power-domain hold for backends that took one.
+        unsafe { asahi_sleep_pd_resume_noirq(dev.cast()) };
+    }
     // SAFETY: Called by the PM core with a bound GPU device.
     unsafe { for_each_backend(dev, |gpu| gpu.hib_restore_contain()) };
     0
@@ -531,11 +538,37 @@ unsafe extern "C" fn sleep_freeze(dev: *mut bindings::device) -> core::ffi::c_in
     result.map_or_else(|error| error.to_errno(), |_| 0)
 }
 
-/// The last device step before the image is taken.
+/// The last device step before the image is taken: capture reserved UAT tables and, for backends
+/// whose firmware stays live across freeze, hold the GPU's power domain so `genpd_freeze_noirq()`
+/// does not cut power before thaw/snapshot writeout.
 unsafe extern "C" fn sleep_freeze_noirq(dev: *mut bindings::device) -> core::ffi::c_int {
+    let mut hold_pd = false;
     // SAFETY: Called by the PM core with a bound GPU device.
-    unsafe { for_each_backend(dev, |gpu| gpu.hib_freeze_late()) };
-    0
+    unsafe {
+        for_each_backend(dev, |gpu| {
+            gpu.hib_freeze_late();
+            hold_pd |= gpu.holds_pd_across_freeze();
+        })
+    };
+    if hold_pd {
+        // SAFETY: Called by the PM core with a bound GPU device.
+        unsafe { asahi_sleep_pd_suspend_noirq_hold(dev.cast(), true) }
+    } else {
+        0
+    }
+}
+
+/// Releases any hibernation freeze power-domain hold taken during `freeze_noirq`.
+unsafe extern "C" fn sleep_thaw_noirq(dev: *mut bindings::device) -> core::ffi::c_int {
+    let mut hold_pd = false;
+    // SAFETY: Called by the PM core with a bound GPU device.
+    unsafe { for_each_backend(dev, |gpu| hold_pd |= gpu.holds_pd_across_freeze()) };
+    if hold_pd {
+        // SAFETY: Called by the PM core with a bound GPU device.
+        unsafe { asahi_sleep_pd_resume_noirq(dev.cast()) }
+    } else {
+        0
+    }
 }
 
 /// The image is written or the hibernation failed: the firmware's memory is intact.
@@ -559,10 +592,22 @@ unsafe extern "C" fn sleep_poweroff(dev: *mut bindings::device) -> core::ffi::c_
     result.map_or_else(|error| error.to_errno(), |_| 0)
 }
 
-/// Normal-context hibernation restore: resumes in-place `test_resume` or finishes cold containment.
+/// Normal-context hibernation restore: resumes in-place `test_resume` or cold-restarts firmware.
 unsafe extern "C" fn sleep_restore(dev: *mut bindings::device) -> core::ffi::c_int {
     // SAFETY: Called by the PM core with a bound GPU device.
-    unsafe { for_each_backend(dev, |gpu| gpu.hib_restore()) };
+    let data = unsafe { sleep_data(dev) };
+    let start_cpu = || {
+        if let Some(asc) = data.asc.as_ref() {
+            asc.start_cpu();
+        }
+    };
+    let stop_cpu = || {
+        if let Some(asc) = data.asc.as_ref() {
+            asc.stop_cpu();
+        }
+    };
+    // SAFETY: As above.
+    unsafe { for_each_backend(dev, |gpu| gpu.hib_restore(&start_cpu, &stop_cpu)) };
     0
 }
 
@@ -575,6 +620,7 @@ static SLEEP_OPS: SleepOps = SleepOps(bindings::dev_pm_ops {
     resume_noirq: Some(sleep_resume_noirq),
     freeze: Some(sleep_freeze),
     freeze_noirq: Some(sleep_freeze_noirq),
+    thaw_noirq: Some(sleep_thaw_noirq),
     thaw: Some(sleep_thaw),
     poweroff: Some(sleep_poweroff),
     restore_noirq: Some(sleep_restore_noirq),
