@@ -1907,7 +1907,6 @@ static void apple_isp_indicator_bind(struct apple_isp *isp)
 
 bool apple_isp_indicator_unsupported(struct apple_isp *isp)
 {
-	KUNIT_STATIC_STUB_REDIRECT(apple_isp_indicator_unsupported, isp);
 	return apple_dcp_camera_indicator_unsupported(isp->dcp_np);
 }
 
@@ -1915,13 +1914,14 @@ int apple_isp_start_capture(struct apple_isp *isp)
 {
 	int err;
 
-	/* Boards that declare the indicator require a confirmed present. */
+	/* A supported indicator must confirm a present. */
 	if (isp->capture_indicator_required) {
 		apple_isp_indicator_bind(isp);
-		err = apple_isp_camera_indicator(isp) ?
-			apple_isp_dcp_indicator_set(isp->dcp, true) : -ENODEV;
-		/* Only the bound DCP can report the unsupported profile. */
-		if (err && (err != -EOPNOTSUPP || !apple_isp_indicator_unsupported(isp))) {
+		if (apple_isp_camera_indicator(isp))
+			err = apple_isp_dcp_indicator_set(isp->dcp, true);
+		else
+			err = isp->dcp_np ? -EOPNOTSUPP : -ENODEV;
+		if (err && err != -EOPNOTSUPP) {
 			dev_warn_ratelimited(isp->dev,
 					     "camera capture refused: indicator unavailable (%d)\n",
 					     err);

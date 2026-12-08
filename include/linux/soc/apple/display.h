@@ -106,6 +106,7 @@ static inline bool apple_t6041_dcpext_v27_2(const struct device_node *np)
 /*
  * Capture drivers own these kinds from admission through their last sample.
  * Admission succeeds only after the internal panel confirms the matching mix.
+ * On camera start, -EOPNOTSUPP means there is no supported indicator provider.
  */
 enum apple_dcp_capture_kind {
 	APPLE_DCP_CAPTURE_CAMERA,
@@ -121,12 +122,14 @@ bool apple_dcp_camera_indicator_unsupported(const struct device_node *np);
 static inline int apple_dcp_capture_indicator_set(struct device *dcp,
 						  enum apple_dcp_capture_kind kind, bool on)
 {
-	return on ? -ENODEV : 0;
+	if (!on)
+		return 0;
+	return kind == APPLE_DCP_CAPTURE_CAMERA ? -EOPNOTSUPP : -ENODEV;
 }
 
 static inline bool apple_dcp_camera_indicator_unsupported(const struct device_node *np)
 {
-	return false;
+	return np != NULL;
 }
 #endif
 

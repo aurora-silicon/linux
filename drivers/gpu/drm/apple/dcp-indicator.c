@@ -619,6 +619,9 @@ int apple_dcp_capture_indicator_set(struct device *dev, enum apple_dcp_capture_k
 
 	/* Serialize all capture owners and keep the DCP bound during admission. */
 	guard(device)(dev);
+	/* An unbound DCP has no camera indicator provider. */
+	if (on && kind == APPLE_DCP_CAPTURE_CAMERA && !dev->driver)
+		return -EOPNOTSUPP;
 	dcp = dev_get_drvdata(dev);
 	if (!dcp || !dev->driver)
 		return on ? -ENODEV : 0;
@@ -647,6 +650,9 @@ int apple_dcp_capture_indicator_set(struct device *dev, enum apple_dcp_capture_k
 		ret = dcp_indicator_request(dcp, ci->active_mask | bit);
 		if (ret && ret != -EBUSY) {
 			dcp_indicator_restore_active(dcp);
+			/* Only an unsupported provider may allow camera capture. */
+			if (kind == APPLE_DCP_CAPTURE_CAMERA && ret == -EOPNOTSUPP)
+				return -EIO;
 			return ret;
 		}
 		scoped_guard(spinlock_irqsave, &ci->lock) {
