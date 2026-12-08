@@ -212,8 +212,14 @@ nv84_fence_create(struct nouveau_drm *drm)
 
 	mutex_init(&priv->mutex);
 
-	/* Use VRAM if there is any ; otherwise fallback to system memory */
-	domain = drm->client.device.info.ram_size != 0 ?
+	/*
+	 * Use VRAM if there is any; otherwise fall back to system memory.
+	 * A removable GPU sits behind a hot-plug link (Thunderbolt/USB4),
+	 * where every CPU read of a VRAM fence is a slow round trip across
+	 * the tunnel, so keep its fences in system memory too.
+	 */
+	domain = drm->client.device.info.ram_size != 0 &&
+		 !dev_is_removable(drm->dev->dev) ?
 		NOUVEAU_GEM_DOMAIN_VRAM :
 		 /*
 		  * fences created in sysmem must be non-cached or we
