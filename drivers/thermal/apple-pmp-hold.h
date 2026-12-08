@@ -265,10 +265,21 @@ static inline bool apple_pmp_fault_disable(const void *failed_reader,
  * with a matching period can keep every slow sample in the gated part until the
  * hold expires. Look for a real reading at the fast cadence while the sensors
  * are dark (@ret is the raw sample's) and the CPUs have work.
+ *
+ * An idle machine can publish its readings in bursts shorter than the slow
+ * period, and a slow poll that keeps missing them reaches
+ * APPLE_PMP_GATED_IDLE_CAP_NS with no real reading. So once a dark span
+ * (since @real_ns, the last real reading, 0 if none) has outlasted
+ * APPLE_PMP_GATED_HOLD_NS, look at the fast cadence while idle too, until the
+ * next real reading puts the poll back on the slow cadence.
  */
-static inline bool apple_pmp_dark_fast(int ret, bool idle)
+static inline bool apple_pmp_dark_fast(int ret, bool idle, u64 real_ns,
+				       u64 now)
 {
-	return ret == -ENODATA && !idle;
+	if (ret != -ENODATA)
+		return false;
+	return !idle || !real_ns || now < real_ns ||
+	       now - real_ns >= APPLE_PMP_GATED_HOLD_NS;
 }
 
 enum apple_pmp_zone_action {
