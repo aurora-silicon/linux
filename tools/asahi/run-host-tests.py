@@ -916,7 +916,8 @@ ASAHI_TESTS = {
         '--mutation', ['skip-now-cleanup', 'skip-before-cleanup', 'cleanup-under-lock'], out()),
     'g17-submit-refusal-untouched-tests.py': [([], PASS)] + mutations(
         '--mutation', ['new-installs', 'drop-installs', 'no-errno-map', 'flags-accepted',
-                       'not-reported', 'admission-untouched', 'no-failure-fallback', 'install-early',
+                       'not-reported', 'admission-untouched', 'no-failure-fallback',
+                       'rebuild-after-admission', 'install-early',
                        'ignore-queued', 'queued-enomem'], []),
     'g17-t6041-initdata-tests.py': [([], PASS)],
     'g17-uninstalled-cleanup-tests.py': [([], PASS)],

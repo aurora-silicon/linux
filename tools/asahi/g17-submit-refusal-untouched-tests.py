@@ -24,7 +24,8 @@ reach without DRM sync objects:
 - a failure after a command was queued is never ENOMEM.
 
 --mutation new-installs / drop-installs / no-errno-map / flags-accepted /
-not-reported / admission-untouched / no-failure-fallback / install-early /
+not-reported / admission-untouched / no-failure-fallback / rebuild-after-admission /
+install-early /
 ignore-queued / queued-enomem inject each fault and must be caught.
 """
 import argparse
@@ -61,6 +62,19 @@ def sources(mutation):
     elif mutation == 'admission-untouched':
         files['file.rs'] = files['file.rs'].replace(
             '                guard.queue.fail_admission(syncs, data.in_sync_count as usize, error);\n', '', 1)
+    elif mutation == 'rebuild-after-admission':
+        rebuild = ('            if let Err(e) = guard.rebuild_if_needed(reg_data, file.inner().usage.clone()) {\n'
+                   '                guard.return_cmdbuf(cmdbuf);\n'
+                   '                return Err(e);\n'
+                   '            }\n')
+        text = files['file.rs']
+        assert rebuild in text
+        text = text.replace(rebuild, '', 1)
+        tail = '        };\n        let ret = guard.queue.submit('
+        assert tail in text
+        files['file.rs'] = text.replace(tail, '        };\n' + rebuild.replace('            ', '        ', 1)
+                                        .replace('\n                ', '\n            ').replace('\n            }', '\n        }')
+                                        + '        let ret = guard.queue.submit(', 1)
     elif mutation == 'no-failure-fallback':
         files['g17/fence.rs'] = files['g17/fence.rs'].replace(
             'let fence = fence.as_ref().unwrap_or(allocation_failure);',
@@ -126,6 +140,10 @@ def check(files):
     g17 = item(item(queue, 'impl<B: Backend> crate::queue::Queue for Queue<B>'), 'fn fail_admission(')
     if 'super::fence::fail_unsubmitted(' not in g17:
         failures.append('FAIL line 11: G17 does not fail the outputs of a failed queue-budget wait')
+    rebuild = ioctl.find('guard.rebuild_if_needed(')
+    room = ioctl.find('let Some(room) = guard.queue.admission().filter(|room| room.must_wait()) else {')
+    if not 0 <= rebuild < room:
+        failures.append('FAIL line 13: a submitter checks a room other than the live, rebuilt queue\'s')
     unsubmitted = item(fence, 'pub(crate) fn fail_unsubmitted(')
     resolved = item(fence, 'fn fail_resolved(')
     if ('fail_resolved(fence, syncs, input_count, allocation_failure);' not in unsubmitted
@@ -154,7 +172,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--mutation', choices=['new-installs', 'drop-installs', 'no-errno-map',
                                                'flags-accepted', 'not-reported', 'admission-untouched',
-                                               'no-failure-fallback',
+                                               'no-failure-fallback', 'rebuild-after-admission',
                                                'install-early', 'ignore-queued', 'queued-enomem'])
     args = parser.parse_args()
     failures = check(sources(args.mutation))

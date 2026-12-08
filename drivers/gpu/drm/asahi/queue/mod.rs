@@ -221,7 +221,8 @@ pub(crate) trait Queue: Send + Sync {
         objects: Pin<&xarray::XArray<KBox<file::Object>>>,
     ) -> Result;
 
-    /// A handle shared by submitters and queue destruction. Unbounded queues do not need one.
+    /// The room a submitter waits for and queue destruction closes, taken from the live queue
+    /// under its lock: a rebuild replaces it. Unbounded queues have none.
     fn admission(&self) -> Option<Arc<dyn Room>> {
         None
     }
