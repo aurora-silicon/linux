@@ -6603,6 +6603,7 @@ void dcp_poweron(struct platform_device *pdev)
 	}
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP)
 		dcp->desktop->ext_pipe_off = false;
+	WRITE_ONCE(dcp->ext272_pipe_off, false);
 
 	dcp_ext_hold(dcp);
 

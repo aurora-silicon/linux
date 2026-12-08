@@ -5996,8 +5996,11 @@ static int atcphy_dpphy_set_mode(struct phy *phy, enum phy_mode mode, int submod
 
 	if (atcphy->hw->gen == ATCPHY_GENERATION_T8132)
 		return atcphy_dpphy_set_mode_t8132(atcphy, mode);
-	/* Nothing to do here since the setup already happened in mux_set */
-	if (mode == PHY_MODE_DP && submode == 0)
+	/*
+	 * The submode is the DCP index; on an ATC the display crossbar selects
+	 * the DCP, so any submode is fine. Setup already happened in mux_set.
+	 */
+	if (mode == PHY_MODE_DP)
 		return 0;
 	return -EINVAL;
 }
@@ -6010,8 +6013,6 @@ static int atcphy_dpphy_validate(struct phy *phy, enum phy_mode mode, int submod
 	enum atcphy_mode pending_mode;
 
 	if (mode != PHY_MODE_DP)
-		return -EINVAL;
-	if (submode != 0 && !atcphy_t8132_dp_on(atcphy))
 		return -EINVAL;
 
 	/*
