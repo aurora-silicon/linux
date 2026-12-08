@@ -16,6 +16,7 @@ INTR_C = REPO / "drivers/gpu/drm/nouveau/nvkm/core/intr.c"
 TIMER_C = REPO / "drivers/gpu/drm/nouveau/nvkm/subdev/timer/base.c"
 SEC2_C = REPO / "drivers/gpu/drm/nouveau/nvkm/engine/sec2/base.c"
 GEM_C = REPO / "drivers/gpu/drm/nouveau/nouveau_gem.c"
+PRIME_C = REPO / "drivers/gpu/drm/nouveau/nouveau_prime.c"
 DRM_C = REPO / "drivers/gpu/drm/nouveau/nouveau_drm.c"
 
 
@@ -43,6 +44,7 @@ def build_source(mutation: str | None) -> str:
     timer_c = TIMER_C.read_text()
     sec2_c = SEC2_C.read_text()
     gem_c = GEM_C.read_text()
+    prime_c = PRIME_C.read_text()
     drm_c = DRM_C.read_text()
 
     fn_mark = extract_function(dev_h, "nvkm_device_mark_gone")
@@ -50,6 +52,10 @@ def build_source(mutation: str | None) -> str:
     fn_wait = extract_function(timer_c, "nvkm_timer_wait_test")
     fn_sec2_fini = extract_function(sec2_c, "nvkm_sec2_fini")
     fn_ttm_fault = extract_function(gem_c, "nouveau_ttm_fault")
+    fn_gem_del = extract_function(gem_c, "nouveau_gem_object_del")
+    fn_gem_close = extract_function(gem_c, "nouveau_gem_object_close")
+    fn_prime_pin = extract_function(prime_c, "nouveau_gem_prime_pin")
+    fn_prime_unpin = extract_function(prime_c, "nouveau_gem_prime_unpin")
 
     if "nvkm_device_mark_gone(device);" not in intr_c or "WARN_ON(nvkm_rd32(device, 0x000000)" in intr_c:
         raise RuntimeError("intr.c missing clean gone handling")
@@ -77,6 +83,16 @@ def build_source(mutation: str | None) -> str:
         fn_ttm_fault = fn_ttm_fault.replace(
             "if (drm_dev_enter(ddev, &idx)) {",
             "if (((void)ddev, idx = 42, 1)) {",
+        )
+    elif mutation == "drop-gem-close-unplug-guard":
+        fn_gem_close = fn_gem_close.replace(
+            "if (!drm_dev_enter(gem->dev, &dev_index))\n\t\treturn;",
+            "dev_index = 42;",
+        )
+    elif mutation == "drop-gem-del-unplug-guard":
+        fn_gem_del = fn_gem_del.replace(
+            "if (!drm_dev_enter(gem->dev, &dev_index)) {",
+            "dev_index = 42;\n\tif (0) {",
         )
 
     return f"""
@@ -184,7 +200,7 @@ static int g_warn_count;
 static int g_sec2_send_ret;
 static int g_inth_blocked;
 
-#define WARN_ON(cond) do {{ if (cond) g_warn_count++; }} while (0)
+#define WARN_ON(cond) ({{ bool __c = !!(cond); if (__c) g_warn_count++; __c; }})
 #define nvkm_msec(dev, ms, cond) do {{ (void)(dev); (void)(ms); cond; }} while (0)
 
 static u32 nvkm_falcon_rd32(struct nvkm_falcon *f, u32 addr)
@@ -238,6 +254,11 @@ static void mock_falcon_disable(struct nvkm_falcon *f)
 struct drm_device {{
 	bool unplugged;
 	int enter_depth;
+	struct device *dev;
+}};
+
+struct device {{
+	int dummy;
 }};
 
 struct dma_resv {{
@@ -247,11 +268,87 @@ struct dma_resv {{
 struct drm_gem_object {{
 	struct drm_device *dev;
 	struct dma_resv *resv;
+	bool imported;
+}};
+
+struct ttm_device {{
+	struct nouveau_drm *drm;
 }};
 
 struct ttm_buffer_object {{
 	struct drm_gem_object base;
+	struct ttm_device *bdev;
+	void *sg;
 }};
+
+struct nouveau_drm {{
+	struct drm_device *dev;
+	bool freed;
+}};
+
+struct nouveau_bo {{
+	struct ttm_buffer_object bo;
+	bool no_share;
+	struct drm_gem_object *r_obj;
+}};
+
+struct drm_file {{
+	struct nouveau_cli *cli;
+}};
+
+struct nvif_vmm_obj {{
+	int oclass;
+}};
+
+struct nvif_vmm {{
+	struct nvif_vmm_obj object;
+}};
+
+struct nouveau_vmm {{
+	struct nvif_vmm vmm;
+}};
+
+struct nouveau_cli {{
+	struct nouveau_vmm vmm;
+	bool freed;
+}};
+
+struct nouveau_vma {{
+	int refs;
+}};
+
+#define NVIF_CLASS_VMM_NV50 0x50
+#define NOUVEAU_GEM_DOMAIN_GART 4
+#define nouveau_gem_object(g) ((struct nouveau_bo *)(g))
+#define nouveau_bdev(bd) ((bd) ? (bd)->drm : NULL)
+#define nouveau_cli(fp) ((fp)->cli)
+#define nouveau_cli_vmm(c) (&(c)->vmm)
+#define nouveau_cli_uvmm(c) ((void)0, NULL)
+
+static int g_gem_release_calls;
+static int g_prime_destroy_calls;
+static int g_kfree_calls;
+static int g_ttm_bo_fini_calls;
+static int g_gem_unmap_calls;
+static int g_prime_pin_calls;
+static int g_prime_unpin_calls;
+static struct nouveau_vma *g_found_vma;
+
+static bool drm_gem_is_imported(struct drm_gem_object *g) {{ return g->imported; }}
+static void drm_prime_gem_destroy(struct drm_gem_object *g, void *sg) {{ (void)g; (void)sg; g_prime_destroy_calls++; }}
+static void drm_gem_object_put(struct drm_gem_object *g) {{ (void)g; }}
+static void drm_gem_object_release(struct drm_gem_object *g) {{ (void)g; g_gem_release_calls++; }}
+static void kfree(const void *p) {{ (void)p; g_kfree_calls++; }}
+static int pm_runtime_get_sync(struct device *d) {{ assert(d != NULL); return 0; }}
+static void pm_runtime_mark_last_busy(struct device *d) {{ assert(d != NULL); }}
+static void pm_runtime_put_autosuspend(struct device *d) {{ assert(d != NULL); }}
+static void ttm_bo_fini(struct ttm_buffer_object *bo) {{ assert(!bo->base.dev->unplugged); g_ttm_bo_fini_calls++; }}
+static int ttm_bo_reserve(struct ttm_buffer_object *bo, bool a, bool b, void *c) {{ (void)a; (void)b; (void)c; assert(!bo->base.dev->unplugged); return 0; }}
+static void ttm_bo_unreserve(struct ttm_buffer_object *bo) {{ (void)bo; }}
+static struct nouveau_vma *nouveau_vma_find(struct nouveau_bo *nvbo, struct nouveau_vmm *vmm) {{ (void)nvbo; (void)vmm; return g_found_vma; }}
+static void nouveau_gem_object_unmap(struct nouveau_bo *nvbo, struct nouveau_vma *vma) {{ (void)nvbo; (void)vma; g_gem_unmap_calls++; }}
+static int nouveau_bo_pin_locked(struct nouveau_bo *nvbo, int dom, bool c) {{ (void)dom; (void)c; assert(!nvbo->bo.base.dev->unplugged); g_prime_pin_calls++; return 0; }}
+static void nouveau_bo_unpin_locked(struct nouveau_bo *nvbo) {{ assert(!nvbo->bo.base.dev->unplugged); g_prime_unpin_calls++; }}
 
 struct vm_area_struct {{
 	void *vm_private_data;
@@ -368,6 +465,14 @@ static const struct nvkm_device_func mock_func = {{
 
 {fn_ttm_fault}
 
+{fn_gem_del}
+
+{fn_gem_close}
+
+{fn_prime_pin}
+
+{fn_prime_unpin}
+
 int main(void)
 {{
 	struct nvkm_device dev = {{
@@ -454,6 +559,45 @@ int main(void)
 	assert(g_dummy_page_calls == 1);
 	assert(resv.locked == 0);
 
+	/* Post-unplug GEM close, GEM del, and PRIME pin/unpin must not touch freed drm/cli */
+	struct device pci_dev = {{ 0 }};
+	struct drm_device ddev2 = {{ .unplugged = true, .dev = &pci_dev }};
+	struct nouveau_drm freed_drm = {{ .dev = &ddev2, .freed = true }};
+	struct ttm_device freed_bdev = {{ .drm = &freed_drm }};
+	struct nouveau_cli freed_cli = {{ .vmm = {{ .vmm = {{ .object = {{ .oclass = NVIF_CLASS_VMM_NV50 }} }} }}, .freed = true }};
+	struct drm_file fpriv = {{ .cli = &freed_cli }};
+	struct nouveau_vma vma_entry = {{ .refs = 1 }};
+	struct nouveau_bo nvbo = {{
+		.bo = {{ .base = {{ .dev = &ddev2, .resv = &resv, .imported = true }}, .bdev = &freed_bdev }},
+	}};
+	g_found_vma = &vma_entry;
+
+	nouveau_gem_object_close(&nvbo.bo.base, &fpriv);
+	assert(g_gem_unmap_calls == 0);
+
+	assert(nouveau_gem_prime_pin(&nvbo.bo.base) == -ENODEV);
+	assert(g_prime_pin_calls == 0);
+	nouveau_gem_prime_unpin(&nvbo.bo.base);
+	assert(g_prime_unpin_calls == 0);
+
+	nouveau_gem_object_del(&nvbo.bo.base);
+	assert(g_ttm_bo_fini_calls == 0);
+	assert(g_prime_destroy_calls == 1);
+	assert(g_gem_release_calls == 1);
+	assert(g_kfree_calls == 1);
+
+	/* Live device paths still execute normally */
+	ddev2.unplugged = false;
+	freed_drm.dev = &ddev2;
+	nouveau_gem_object_close(&nvbo.bo.base, &fpriv);
+	assert(g_gem_unmap_calls == 1);
+	assert(nouveau_gem_prime_pin(&nvbo.bo.base) == 0);
+	assert(g_prime_pin_calls == 1);
+	nouveau_gem_prime_unpin(&nvbo.bo.base);
+	assert(g_prime_unpin_calls == 1);
+	nouveau_gem_object_del(&nvbo.bo.base);
+	assert(g_ttm_bo_fini_calls == 1);
+
 	printf("nouveau-surprise-removal-tests: ALL PASSED\\n");
 	return 0;
 }}
@@ -471,6 +615,8 @@ def main() -> int:
             "drop-timer-all-ones",
             "drop-sec2-gone-check",
             "drop-ttm-fault-unplug-guard",
+            "drop-gem-close-unplug-guard",
+            "drop-gem-del-unplug-guard",
         ],
     )
     args = ap.parse_args()

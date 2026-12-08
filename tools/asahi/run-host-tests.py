@@ -106,7 +106,9 @@ ASAHI_TESTS = {
                                    'drop-timer-gone-check',
                                    'drop-timer-all-ones',
                                    'drop-sec2-gone-check',
-                                   'drop-ttm-fault-unplug-guard'), out()),
+                                   'drop-ttm-fault-unplug-guard',
+                                   'drop-gem-close-unplug-guard',
+                                   'drop-gem-del-unplug-guard'), out()),
     'xe-16k-nonposted-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('ring-ctl-page-size', 'guc-page-shift',
                                    'emit-pte-page-size', 'query-min-align-4k',

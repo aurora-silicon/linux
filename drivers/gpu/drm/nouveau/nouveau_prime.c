@@ -23,6 +23,7 @@
  */
 
 #include <linux/dma-buf.h>
+#include <drm/drm_drv.h>
 #include <drm/ttm/ttm_tt.h>
 
 #include "nouveau_drv.h"
@@ -87,21 +88,31 @@ unlock:
 int nouveau_gem_prime_pin(struct drm_gem_object *obj)
 {
 	struct nouveau_bo *nvbo = nouveau_gem_object(obj);
+	int dev_index;
 	int ret;
+
+	if (!drm_dev_enter(obj->dev, &dev_index))
+		return -ENODEV;
 
 	/* pin buffer into GTT */
 	ret = nouveau_bo_pin_locked(nvbo, NOUVEAU_GEM_DOMAIN_GART, false);
 	if (ret)
 		ret = -EINVAL;
 
+	drm_dev_exit(dev_index);
 	return ret;
 }
 
 void nouveau_gem_prime_unpin(struct drm_gem_object *obj)
 {
 	struct nouveau_bo *nvbo = nouveau_gem_object(obj);
+	int dev_index;
+
+	if (!drm_dev_enter(obj->dev, &dev_index))
+		return;
 
 	nouveau_bo_unpin_locked(nvbo);
+	drm_dev_exit(dev_index);
 }
 
 struct dma_buf *nouveau_gem_prime_export(struct drm_gem_object *gobj,

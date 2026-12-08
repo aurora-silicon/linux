@@ -87,13 +87,28 @@ void
 nouveau_gem_object_del(struct drm_gem_object *gem)
 {
 	struct nouveau_bo *nvbo = nouveau_gem_object(gem);
-	struct nouveau_drm *drm = nouveau_bdev(nvbo->bo.bdev);
-	struct device *dev = drm->dev->dev;
+	struct nouveau_drm *drm;
+	struct device *dev;
+	int dev_index;
 	int ret;
+
+	if (!drm_dev_enter(gem->dev, &dev_index)) {
+		if (drm_gem_is_imported(gem))
+			drm_prime_gem_destroy(gem, nvbo->bo.sg);
+		if (nvbo->no_share)
+			drm_gem_object_put(nvbo->r_obj);
+		drm_gem_object_release(gem);
+		kfree(nvbo);
+		return;
+	}
+
+	drm = nouveau_bdev(nvbo->bo.bdev);
+	dev = drm->dev->dev;
 
 	ret = pm_runtime_get_sync(dev);
 	if (WARN_ON(ret < 0 && ret != -EACCES)) {
 		pm_runtime_put_autosuspend(dev);
+		drm_dev_exit(dev_index);
 		return;
 	}
 
@@ -101,6 +116,7 @@ nouveau_gem_object_del(struct drm_gem_object *gem)
 
 	pm_runtime_mark_last_busy(dev);
 	pm_runtime_put_autosuspend(dev);
+	drm_dev_exit(dev_index);
 }
 
 int
@@ -192,23 +208,32 @@ nouveau_gem_object_unmap(struct nouveau_bo *nvbo, struct nouveau_vma *vma)
 void
 nouveau_gem_object_close(struct drm_gem_object *gem, struct drm_file *file_priv)
 {
-	struct nouveau_cli *cli = nouveau_cli(file_priv);
+	struct nouveau_cli *cli;
 	struct nouveau_bo *nvbo = nouveau_gem_object(gem);
-	struct nouveau_drm *drm = nouveau_bdev(nvbo->bo.bdev);
-	struct device *dev = drm->dev->dev;
-	struct nouveau_vmm *vmm = nouveau_cli_vmm(cli);
+	struct nouveau_drm *drm;
+	struct device *dev;
+	struct nouveau_vmm *vmm;
 	struct nouveau_vma *vma;
+	int dev_index;
 	int ret;
 
-	if (vmm->vmm.object.oclass < NVIF_CLASS_VMM_NV50)
+	if (!drm_dev_enter(gem->dev, &dev_index))
 		return;
 
+	cli = nouveau_cli(file_priv);
+	drm = nouveau_bdev(nvbo->bo.bdev);
+	dev = drm->dev->dev;
+	vmm = nouveau_cli_vmm(cli);
+
+	if (vmm->vmm.object.oclass < NVIF_CLASS_VMM_NV50)
+		goto out_exit;
+
 	if (nouveau_cli_uvmm(cli))
-		return;
+		goto out_exit;
 
 	ret = ttm_bo_reserve(&nvbo->bo, false, false, NULL);
 	if (ret)
-		return;
+		goto out_exit;
 
 	vma = nouveau_vma_find(nvbo, vmm);
 	if (vma) {
@@ -222,6 +247,9 @@ nouveau_gem_object_close(struct drm_gem_object *gem, struct drm_file *file_priv)
 		}
 	}
 	ttm_bo_unreserve(&nvbo->bo);
+
+out_exit:
+	drm_dev_exit(dev_index);
 }
 
 const struct drm_gem_object_funcs nouveau_gem_object_funcs = {
