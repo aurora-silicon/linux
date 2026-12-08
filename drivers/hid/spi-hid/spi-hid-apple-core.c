@@ -16,6 +16,7 @@
 
 //#define DEBUG 2
 
+#include <kunit/static_stub.h>
 #include <linux/atomic.h>
 #include <linux/crc16.h>
 #include <linux/delay.h>
@@ -1441,7 +1442,14 @@ static int spihid_wake_controller(struct spihid_apple *spihid)
 	return err < 0 ? err : 0;
 }
 
-static int spihid_apple_core_resume(struct device *dev)
+static bool spihid_apple_core_is_cold_restore(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(spihid_apple_core_is_cold_restore);
+	return pm_hibernate_restored_cold() > 0;
+}
+
+static int spihid_apple_core_resume_common(struct device *dev,
+					   bool cold_restore)
 {
 	int ret_tp = 0, ret_kbd = 0;
 	int err = 0;
@@ -1452,9 +1460,18 @@ static int spihid_apple_core_resume(struct device *dev)
 		if (err)
 			dev_warn(dev, "Failed to disable irq wake: %d\n", err);
 		spihid->irq_wake_enabled = false;
-		/* Still powered and booted: just take interrupts again. */
-		spihid->ops->enable_irq(spihid->ops);
-		err = 0;
+		if (!cold_restore) {
+			/* Still powered and booted: just take interrupts again. */
+			spihid->ops->enable_irq(spihid->ops);
+			err = 0;
+		} else {
+			/*
+			 * Cold hibernation restore powered off the system;
+			 * reset and boot the controller instead of assuming
+			 * its state survived.
+			 */
+			err = spihid_wake_controller(spihid);
+		}
 	} else {
 		err = spihid_wake_controller(spihid);
 	}
@@ -1472,11 +1489,28 @@ static int spihid_apple_core_resume(struct device *dev)
 
 	return ret_kbd;
 }
+
+static int spihid_apple_core_resume(struct device *dev)
+{
+	return spihid_apple_core_resume_common(dev, false);
+}
+
+static int spihid_apple_core_restore(struct device *dev)
+{
+	return spihid_apple_core_resume_common(dev,
+					       spihid_apple_core_is_cold_restore());
+}
 #endif
 
 const struct dev_pm_ops spihid_apple_core_pm = {
-	SET_SYSTEM_SLEEP_PM_OPS(spihid_apple_core_suspend,
-				spihid_apple_core_resume)
+#ifdef CONFIG_PM_SLEEP
+	.suspend = spihid_apple_core_suspend,
+	.resume = spihid_apple_core_resume,
+	.freeze = spihid_apple_core_suspend,
+	.thaw = spihid_apple_core_resume,
+	.poweroff = spihid_apple_core_suspend,
+	.restore = spihid_apple_core_restore,
+#endif
 };
 EXPORT_SYMBOL_GPL(spihid_apple_core_pm);
 
