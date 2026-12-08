@@ -66,6 +66,7 @@ static struct apple_sleep *apple_sleep;
 static bool apcie_ports_host_owned;
 static bool sleep_debug_link_cut, sleep_deep_requested, sleep_untested_commit;
 static int sleep_lid_closed, sleep_radio_woke;
+static bool sleep_smc_woke_alone;
 static int sleep_cpus_awake;
 static const int *cpu_online_mask;
 static int apple_sleep_wdt_lock;
@@ -115,6 +116,21 @@ static void apple_sleep_wdt_end(char *wdt)
 	(void)wdt;
 	apple_sleep_wd2_owned = false;
 	disarmed++;
+}
+
+static void apple_sleep_pcie_pwren_clear(struct apple_sleep *s)
+{
+	(void)s;
+}
+
+static void apple_sleep_pcie_port_quiesce_clear(struct apple_sleep *s)
+{
+	(void)s;
+}
+
+static void apple_sleep_pcie_port_quiesce_report(struct apple_sleep *s)
+{
+	(void)s;
 }
 
 static void sleep_pins_save(struct apple_sleep *s)

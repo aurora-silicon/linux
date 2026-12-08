@@ -393,10 +393,44 @@ static void s2idle_resume_kick_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&s2idle_test_work_runs), 0);
 }
 
+static void deauth_request_check_test(struct kunit *test)
+{
+	static const u8 ap_bssid[ETH_ALEN] = { 0x74, 0xf9, 0x2c, 0x74, 0xf3, 0xde };
+	static const u8 other_bssid[ETH_ALEN] = { 0x68, 0xd7, 0x9a, 0x42, 0x95, 0xac };
+	struct cfg80211_deauth_request req = {
+		.bssid = ap_bssid,
+		.reason_code = WLAN_REASON_DEAUTH_LEAVING,
+	};
+
+	/* Matching BSSID cancels an in-flight connect or tears down an active link. */
+	KUNIT_EXPECT_EQ(test, deauth_request_check(true, true, false, ap_bssid, &req), 0);
+	KUNIT_EXPECT_EQ(test, deauth_request_check(true, false, true, ap_bssid, &req), 0);
+
+	/* Idle station or mismatched BSSID returns -ENOTCONN. */
+	KUNIT_EXPECT_EQ(test, deauth_request_check(true, false, false, ap_bssid, &req),
+			-ENOTCONN);
+	KUNIT_EXPECT_EQ(test, deauth_request_check(true, true, false, other_bssid, &req),
+			-ENOTCONN);
+
+	/* Wrong netdev returns -ENODEV. */
+	KUNIT_EXPECT_EQ(test, deauth_request_check(false, true, false, ap_bssid, &req),
+			-ENODEV);
+
+	/* Unsupported IEs and local_state_change are rejected with -EOPNOTSUPP. */
+	req.ie_len = 4;
+	KUNIT_EXPECT_EQ(test, deauth_request_check(true, true, false, ap_bssid, &req),
+			-EOPNOTSUPP);
+	req.ie_len = 0;
+	req.local_state_change = true;
+	KUNIT_EXPECT_EQ(test, deauth_request_check(true, true, false, ap_bssid, &req),
+			-EOPNOTSUPP);
+}
+
 static struct kunit_case centauri_t6050_wifi_test_cases[] = {
 	KUNIT_CASE_PARAM(connect_classify_test, connect_case_gen_params),
 	KUNIT_CASE(connect_band_test),
 	KUNIT_CASE(connect_roam_state_test),
+	KUNIT_CASE(deauth_request_check_test),
 	KUNIT_CASE(rx_poll_recheck_test),
 	KUNIT_CASE(s2idle_resume_kick_test),
 	KUNIT_CASE(set_mac_state_test),

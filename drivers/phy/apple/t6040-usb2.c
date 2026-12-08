@@ -24,7 +24,9 @@
  * stops the coprocessor and resets its RTKit state, and puts the PHY to
  * sleep, as macOS does on every detach: every attach boots the firmware again.
  * Without a plug orientation, or when the coprocessor does not come up, the
- * PIPE stays on the dummy PHY and the port keeps working at USB2.
+ * PIPE stays on the dummy PHY and the port keeps working at USB2. A PHY wired
+ * to an on-board hub instead of a connector has no orientation switch: its
+ * lanes have the fixed orientation of t6040_usb3_fixed_hub().
  *
  * The driver performs no ATC-register writes during probe. The power
  * sequences only cover the PHY: the host controller must be stopped before
@@ -421,6 +423,7 @@ struct t6040_usb2_phy {
 	bool usb3_tunnel_req;	/* the router carries USB3 for the controller */
 	bool cio_sleep;		/* CIO went down for a system sleep, until the next mux set */
 	bool usb2_first;	/* USB2 went off in CIO: power it before the next reset release */
+	bool usb2_cold;		/* USB2 lost power with the SoC: the same, on any port */
 	bool usb2_early;	/* reset_deassert powered USB2 and power_on has not taken it over */
 
 	/* A sleep with the host kept, see apple_t6040_atcphy_sleep_prepare() */
@@ -647,8 +650,11 @@ static int t6040_usb2_power_on(struct phy *phy)
 	if (tphy->mode != PHY_MODE_USB_HOST && tphy->mode != PHY_MODE_USB_DEVICE)
 		return -EINVAL;
 	if (tphy->powered) {
-		/* USB2 the reset release powered early is the PHY core's from here. */
-		tphy->usb2_early = false;
+		/* The PHY core has taken over the power-on for this start. */
+		if (tphy->usb2_early) {
+			tphy->usb2_early = false;
+			tphy->usb2_cold = false;
+		}
 		return 0;
 	}
 
@@ -656,6 +662,7 @@ static int t6040_usb2_power_on(struct phy *phy)
 	if (ret)
 		return ret;
 	tphy->powered = true;
+	tphy->usb2_cold = false;
 	/*
 	 * The controller's reset released and USB2 came up, which is all that
 	 * keeping a host through a sleep needs to work again at its wake.
@@ -3320,6 +3327,28 @@ static bool t6040_map_regions(struct t6040_usb2_phy *tphy, struct platform_devic
 }
 
 /*
+ * Whether the PHY is wired to an on-board hub instead of a Type-C connector,
+ * as on the Mac mini's front ports: the board describes the hub as a child of
+ * the controller the PHY's USB3 port (graph port 1) is linked to, as it does
+ * for dwc3-apple. There is no port controller, so no orientation switch and
+ * no cable event, and the hub's SuperSpeed pair sits on the lanes of a plug
+ * in normal orientation: the ADT gives every such fixed ATC PHY plug
+ * orientation 1, as it does the laptops' HDMI converter PHYs, which run
+ * unflipped.
+ */
+static bool t6040_usb3_fixed_hub(struct device *dev)
+{
+	struct device_node *ep __free(device_node) =
+		of_graph_get_endpoint_by_regs(dev->of_node, 1, -1);
+	struct device_node *ctrl __free(device_node) =
+		ep ? of_graph_get_remote_port_parent(ep) : NULL;
+	struct device_node *hub __free(device_node) =
+		ctrl ? of_get_available_child_by_name(ctrl, "hub") : NULL;
+
+	return hub;
+}
+
+/*
  * Everything USB3 needs from the device tree. A missing piece leaves the
  * port at USB2; only a mailbox that has not probed yet defers.
  */
@@ -3342,19 +3371,23 @@ static int t6040_usb3_probe(struct t6040_usb2_phy *tphy, struct platform_device 
 	phy_set_drvdata(tphy->usb3, tphy);
 	init_completion(&tphy->app_reply);
 
-	if (!of_property_present(dev->of_node, "orientation-switch"))
+	if (of_property_present(dev->of_node, "orientation-switch")) {
+		/*
+		 * Registered first: tipd waits for the switch the DT names, so the
+		 * port keeps USB2, roles and PD even if a USB3 piece below is missing.
+		 */
+		sw = typec_switch_register(dev, &sw_desc);
+		if (IS_ERR(sw))
+			return PTR_ERR(sw);
+		ret = devm_add_action_or_reset(dev, t6040_usb3_switch_unregister, sw);
+		if (ret)
+			return ret;
+	} else if (t6040_usb3_fixed_hub(dev)) {
+		/* Nothing ever sets it again: the lanes stay where the hub is. */
+		tphy->orientation = TYPEC_ORIENTATION_NORMAL;
+	} else {
 		return 0;
-
-	/*
-	 * Registered first: tipd waits for the switch the DT names, so the port
-	 * keeps USB2, roles and PD even if a USB3 piece below is missing.
-	 */
-	sw = typec_switch_register(dev, &sw_desc);
-	if (IS_ERR(sw))
-		return PTR_ERR(sw);
-	ret = devm_add_action_or_reset(dev, t6040_usb3_switch_unregister, sw);
-	if (ret)
-		return ret;
+	}
 
 	for (i = 0; i < T6040_USB3_NR_REGIONS; i++) {
 		if (!tphy->regs[i]) {
@@ -3525,7 +3558,7 @@ static int t6040_usb2_reset_deassert(struct reset_controller_dev *rcdev,
 	 * the power_on that dwc3_core_init() makes after its soft reset then
 	 * finds it powered.
 	 */
-	if (tphy->usb2_first && tphy->cio_up && !tphy->powered &&
+	if (((tphy->usb2_first && tphy->cio_up) || tphy->usb2_cold) && !tphy->powered &&
 	    (tphy->mode == PHY_MODE_USB_HOST || tphy->mode == PHY_MODE_USB_DEVICE)) {
 		ret = t6040_usb2_on_locked(tphy);
 		if (ret)
@@ -3533,7 +3566,9 @@ static int t6040_usb2_reset_deassert(struct reset_controller_dev *rcdev,
 		tphy->powered = true;
 		tphy->usb2_early = true;
 		tphy->sleep_no_keep = false;
-		dev_dbg(tphy->dev, "USB2 up before the controller's start on the CIO port\n");
+		/* Keep the cold state until the PHY core takes over the power-on. */
+		dev_dbg(tphy->dev, "USB2 up before the controller's start %s\n",
+			tphy->usb2_cold ? "after power loss" : "on the CIO port");
 	}
 	tphy->usb2_first = false;
 	ret = t6040_dwc3_reset_release_locked(tphy);
@@ -3949,6 +3984,7 @@ int apple_t6040_atcphy_sleep_power_up(struct phy *usb2_phy)
 		tphy->sleep_ret = ret;
 		return ret;
 	}
+	tphy->usb2_cold = false;
 	tphy->sleep_down = false;
 	tried = t6040_sleep_wake_usb3(tphy);
 	if (tried) {
@@ -4039,6 +4075,13 @@ static void __maybe_unused t6040_power_lost(struct t6040_usb2_phy *tphy)
 	t6040_recovery_power_lost(&tphy->recovery);
 	tphy->shutdown_failed = false;
 	WRITE_ONCE(tphy->fw_live, false);
+	/*
+	 * Nor does USB2 run as the boot loader leaves it at boot: the next
+	 * controller start powers it before the core's soft reset, which
+	 * otherwise times out (t6040_usb2_reset_deassert()). A host kept
+	 * through the sleep has it powered at its wake instead.
+	 */
+	tphy->usb2_cold = true;
 }
 
 #ifdef CONFIG_HIBERNATION

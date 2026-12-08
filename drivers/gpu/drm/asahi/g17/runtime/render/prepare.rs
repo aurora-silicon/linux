@@ -97,6 +97,7 @@ struct BuildContext<'a> {
     alloc: &'a Allocator<'a>,
     resources: &'a BuildResources,
     slot: u8,
+    cluster_affinity: u32,
     first: &'a Arc<Packet>,
 }
 
@@ -260,12 +261,18 @@ impl super::super::Backend {
         } else {
             None
         };
-        let (resources, build) = {
+        let (resources, build, cluster_affinity) = {
             let mut state = self.shared.state.lock();
             let firmware = (*state).as_deref_mut().ok_or(ENODEV)?;
             if !lease.is_current() {
                 return Err(EAGAIN);
             }
+            let cluster_affinity = if let Some(board) = self.shared.m5_board {
+                let pair_index = firmware.queues.admission.pair_index(self.owner, slot)?;
+                crate::g17::pairs::cluster_affinity(pair_index, board.clusters)
+            } else {
+                0
+            };
             if !firmware.queues.prepare_render_ids(slot, self.owner, optional)? {
                 return Ok(());
             }
@@ -392,7 +399,7 @@ impl super::super::Backend {
                         metrics,
                     )
                 };
-            (resources, build)
+            (resources, build, cluster_affinity)
         };
         let alloc = Allocator {
             dev: &dev,
@@ -408,6 +415,7 @@ impl super::super::Backend {
             alloc: &alloc,
             resources: &resources,
             slot,
+            cluster_affinity,
             first,
         };
         match build {
@@ -446,6 +454,7 @@ impl super::super::Backend {
             alloc,
             resources,
             slot,
+            cluster_affinity,
             first,
         } = *ctx;
         let built = (|| -> Result<KBox<Pair>> {
@@ -471,6 +480,7 @@ impl super::super::Backend {
                 metrics,
                 reservation.buffer,
                 pm_generation,
+                cluster_affinity,
                 first,
                 resources.config.clusters,
                 resources.config.deflake,
@@ -538,6 +548,7 @@ impl super::super::Backend {
             alloc,
             resources,
             slot,
+            cluster_affinity,
             first,
         } = *ctx;
         let built = (|| -> Result<_> {
@@ -561,6 +572,7 @@ impl super::super::Backend {
                 metrics,
                 buffer,
                 pm_generation,
+                cluster_affinity,
                 first,
             )?;
             let storage = KBox::<Pair>::new_uninit(GFP_KERNEL)?;
@@ -672,6 +684,7 @@ impl super::super::Backend {
             alloc,
             resources,
             slot,
+            cluster_affinity,
             first,
         } = *ctx;
         let prepared = (|| {
@@ -696,6 +709,7 @@ impl super::super::Backend {
                 metrics,
                 buffer,
                 pm_generation,
+                cluster_affinity,
                 first,
             )
         })();

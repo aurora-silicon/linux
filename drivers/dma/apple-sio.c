@@ -730,6 +730,16 @@ static const struct sio_hw_data sio_hw_generic = {
 	.cfg_word4 = 0x800,
 };
 
+/*
+ * The generic words, and stopped by the sleep's commit where the board has a sleep
+ * controller: idled any earlier, a sleep refused after that would leave it stopped.
+ */
+static const struct sio_hw_data sio_hw_t6000 = {
+	.stop_at_commit = true,
+	.fifo_threshold = 0x800,
+	.cfg_word4 = 0x800,
+};
+
 static const struct sio_hw_data sio_hw_t6030 = {
 	.stop_at_commit = true,
 	.commit_no_cpu_down = true,
@@ -822,6 +832,7 @@ static const struct of_device_id sio_of_match[] = {
 	 */
 	{ .compatible = "apple,t8122-sio", .data = &sio_hw_t8140 },
 	{ .compatible = "apple,t6030-sio", .data = &sio_hw_t6030 },
+	{ .compatible = "apple,t6000-sio", .data = &sio_hw_t6000 },
 	{ .compatible = "apple,sio", .data = &sio_hw_generic },
 	{ }
 };
@@ -3229,6 +3240,8 @@ static __maybe_unused int sio_suspend(struct device *dev)
 		return ret;
 	}
 	WRITE_ONCE(sio->rpm_stopped, true);
+	if (sio->commit_registered || (sio->hw && sio->hw->commit_stop))
+		apple_sleep_coproc_set_quiesced(dev);
 
 	return 0;
 }
@@ -3263,6 +3276,8 @@ static __maybe_unused int sio_resume(struct device *dev)
 	sio_release_stale(sio);
 	WRITE_ONCE(sio->rpm_stopped, false);
 	WRITE_ONCE(sio->rtk_unavailable, false);
+	if (sio->commit_registered || (sio->hw && sio->hw->commit_stop))
+		apple_sleep_coproc_set_ready(dev, false);
 
 	return 0;
 }
@@ -3291,8 +3306,11 @@ static __maybe_unused int sio_suspend_late(struct device *dev)
 	struct sio_data *sio = dev_get_drvdata(dev);
 	int i, ret;
 
-	if (sio->asleep || sio->rpm_stopped)
+	if (sio->asleep || sio->rpm_stopped) {
+		if (sio->commit_registered || (sio->hw && sio->hw->commit_stop))
+			apple_sleep_coproc_set_quiesced(dev);
 		return 0;
+	}
 
 	if (!pm_suspend_via_firmware()) {
 		if (sio->hw->stop_at_commit)
@@ -3336,6 +3354,10 @@ static __maybe_unused int sio_suspend_late(struct device *dev)
 		return -EBUSY;
 	}
 
+	/* A dry run ends before the commit: the firmware would be stopped for nothing. */
+	if (apple_sleep_dry_run())
+		return 0;
+
 	ret = apple_rtkit_sleep_stop(sio->rtk, sio->base + REG_CPU_CONTROL);
 	if (ret) {
 		dev_err(dev, "firmware did not stop for sleep: %d\n", ret);
@@ -3373,7 +3395,7 @@ static __maybe_unused int sio_resume_early(struct device *dev)
 			return 0;
 		}
 	}
-	if (sio->hw->commit_stop)
+	if (sio->commit_registered || (sio->hw && sio->hw->commit_stop))
 		apple_sleep_coproc_set_ready(dev, false);
 	/*
 	 * A refused sleep: an idled firmware doesn't wake with its power kept, and SIO_CPU shares

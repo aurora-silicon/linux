@@ -172,6 +172,7 @@ static void dcp_t6041_dpms_policy(struct kunit *test)
 	mutex_init(&host->s2r_prewarm_lock);
 	INIT_WORK(&host->s2r_prewarm_work, dcp_t6041_wake_test_noop_work);
 	INIT_DELAYED_WORK(&host->s2r_prewarm_off_wq, dcp_t6041_wake_test_noop_work);
+	INIT_DELAYED_WORK(&host->dpms_ext_wq, dcp_t6041_wake_test_noop_work);
 	dev_set_drvdata(&dev, host);
 	host->dev = &dev;
 	host->rtk = (struct apple_rtkit *)0x1;
@@ -402,7 +403,7 @@ static int dcp_t6041_desktop_stop_stub(struct apple_dcp *host, bool dpms)
 	return ctx->stop_ret;
 }
 
-static int dcp_t6041_desktop_start_stub(struct apple_dcp *host)
+static int dcp_t6041_desktop_start_stub(struct apple_dcp *host, bool cold)
 {
 	struct dcp_t6041_desktop_dpms_ctx *ctx = dcp_t6041_desktop_dpms_cur;
 
@@ -460,6 +461,7 @@ static void dcp_t6041_v26_6_desktop_dpms(struct kunit *test)
 	mutex_init(&host->s2r_prewarm_lock);
 	INIT_WORK(&host->s2r_prewarm_work, dcp_t6041_desktop_noop_work);
 	INIT_DELAYED_WORK(&host->s2r_prewarm_off_wq, dcp_t6041_desktop_noop_work);
+	INIT_DELAYED_WORK(&host->dpms_ext_wq, dcp_t6041_desktop_noop_work);
 	INIT_DELAYED_WORK(&host->swap_watchdog_wq, dcp_t6041_desktop_noop_work);
 	platform_set_drvdata(&pdev, host);
 	host->dev = &pdev.dev;
@@ -470,7 +472,7 @@ static void dcp_t6041_v26_6_desktop_dpms(struct kunit *test)
 	host->connector_type = DRM_MODE_CONNECTOR_eDP;
 	host->sleep_host_stop = true;
 	host->t6041_power.main_chain = &main_chain;
-	host->t6041_power.t6040 = true;
+	host->t6041_power.relink_ext = true;
 
 	WRITE_ONCE(dcp_sleep_host_stop, true);
 	WRITE_ONCE(dcp_t6041_host, host);
@@ -497,9 +499,9 @@ static void dcp_t6041_v26_6_desktop_dpms(struct kunit *test)
 	/* 26.6 desktop internal panel uses classic DPMS, not soft DPMS. */
 	KUNIT_EXPECT_FALSE(test, dcp_uses_soft_dpms(host));
 	KUNIT_EXPECT_TRUE(test, dcp_t6041_dpms_capable(host));
-	host->t6041_power.t6040 = false;
+	host->t6041_power.relink_ext = false;
 	KUNIT_EXPECT_TRUE(test, dcp_t6041_dpms_capable(host));
-	host->t6041_power.t6040 = true;
+	host->t6041_power.relink_ext = true;
 
 	/* Runtime DPMS off stops host/firmware in one pass without fallback _dcp_poweroff(). */
 	dcp_poweroff(&pdev);

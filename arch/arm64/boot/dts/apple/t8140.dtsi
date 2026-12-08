@@ -1692,6 +1692,7 @@
 			mboxes = <&dcp_mbox>, <&dcp_secure_mbox>;
 			mbox-names = "mbox", "secure";
 			iommus = <&dcp_dart 23>;
+			apple,hdcp-channels = <5>;
 			power-domains = <&ps_disp_cpu>;
 			clocks = <&clk_disp0_154>, <&clk_disp0_194>;
 			clock-names = "clock-154", "clock-194";

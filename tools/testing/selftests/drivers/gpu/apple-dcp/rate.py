@@ -902,7 +902,9 @@ struct apple_connector {''')
     state = state.replace('u64 typec_generation; unsigned int nr_modes;', '''u64 typec_generation; unsigned int nr_modes;
     struct apple_epic *dcpavservep;
     void *desktop;
-    int fw_compat,width_mm,height_mm,fixed_connector_type; unsigned notch_height;
+    int fw_compat,width_mm,height_mm,fixed_connector_type; int connector_type; unsigned notch_height;
+    /* No panel pipe with a Type-C route here. */
+    bool clamshell; void *fixed_connector;
     bool modes_lock,modes_admitted,modes_provisional,placeholder_retried,external_native; int external_held;
     u64 modes_generation,dimensions_generation; struct work_struct dimensions_wq;
     struct { int width_mm,height_mm; unsigned adj_height_mm; } panel;
@@ -945,6 +947,7 @@ static int missing_u32_property(void)
 #define DPAVSERV_ENDPOINT_V2 0x2a
 #define DRM_CONNECTOR_eDP 14
 #define DRM_MODE_CONNECTOR_eDP 14
+#define DRM_MODE_CONNECTOR_USB 20
 #define DCP_FW_VER 26
 #define DCP_FW_VERSION(a,b,c) (a)
 #define SZ_1M (1024*1024)
@@ -1093,7 +1096,7 @@ static int __attribute__((unused)) dcp_direct_crossbar_link(struct apple_dcp *d,
                     + mode_helpers)
     # The desktop 26.6 VRR filter is gone once that firmware takes adaptive sync.
     vrr_filter = block(iomfb,'static bool dcp_mode_vrr_supported(')+'\n' if 'static bool dcp_mode_vrr_supported(' in iomfb else ''
-    publication = block(iomfb,'static void dcp_clear_connector_edid(')+'\n'+block(iomfb,'static void dcp_consume_edid_invalidation(')+mode_helpers+vrr_filter+block(iomfb,'int dcp_get_modes(')+block(iomfb,'static const struct dcp_display_mode *\ndcp_find_mode(')+block(iomfb,'bool lookup_mode(')
+    publication = block(iomfb,'static void dcp_clear_connector_edid(')+'\n'+block(iomfb,'static void dcp_consume_edid_invalidation(')+mode_helpers+vrr_filter+block(iomfb,'int dcp_get_modes(')+'\n/* No paced rates here (dcp_paced_rates() is a T6050 panel\'s): a mode runs its own timing. */\nstatic const struct dcp_display_mode *dcp_paced_base(struct apple_dcp *d, const struct dcp_display_mode *m, unsigned int n, const struct dcp_display_mode *found){(void)d;(void)m;(void)n;return found;}\n'+block(iomfb,'static const struct dcp_display_mode *\ndcp_find_mode(')+block(iomfb,'bool lookup_mode(')
     if 'dcp_edid_sdr(' in publication:
         # Keep extracting the real publication path, including its SDR helper.
         # Model only kernel allocation/DRM ownership at the host boundary.

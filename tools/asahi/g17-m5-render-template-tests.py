@@ -136,11 +136,11 @@ def build_and_run_rust_tests(mutation: str | None = None):
         )
     elif mutation == 'single_entry_cache':
         m5_render_template = m5_render_template.replace(
-            'pub(crate) const TEMPLATE_CACHE_ENTRIES: usize = 16;',
+            'pub(crate) const TEMPLATE_CACHE_ENTRIES: usize = 128;',
             'pub(crate) const TEMPLATE_CACHE_ENTRIES: usize = 1;',
             1,
         ).replace(
-            'const _: () = assert!(TEMPLATE_CACHE_ENTRIES == 16);',
+            'const _: () = assert!(TEMPLATE_CACHE_ENTRIES == 128);',
             '// mutated: allow 1-entry cache',
             1,
         )
@@ -615,9 +615,11 @@ mod tests {
                 let (mut pass, mut resources) = base_render(layers, mesh_storage);
                 for i in 0u64..80 {
                     let ring_idx = (i as usize) % RECORDS;
-                    let (args, controls, extra, inputs, low) = make_inputs_and_controls(
+                    let (args, controls, extra, mut inputs, low) = make_inputs_and_controls(
                         &mut pass, &mut resources, i, board, scs, short_partial,
                     );
+                    let affinity = u32::from(board.clusters > 1);
+                    inputs.ta.ta_word_a = affinity;
                     let (enc, path) = encode(
                         &mut ring[ring_idx],
                         low,
@@ -642,6 +644,10 @@ mod tests {
                         i, board.clusters, board.graph.is_common26(), layers, scs, short_partial
                     );
 
+                    assert_eq!(
+                        u32::from_le_bytes(ring[ring_idx][0x1c..0x20].try_into().unwrap()),
+                        affinity,
+                    );
                     ref_storage.fill(0);
                     let ref_enc = encode_into(
                         &mut ref_storage,
@@ -762,7 +768,7 @@ mod tests {
         // 12 distinct passes per frame (simulating render.postfx 11-pass chain + 1)
         // cycling across 6 frames on a 32-slot ring (gcd(12, 32) = 4, exercising
         // both in-place cached patching and ring-slot wraparound).
-        let mut passes: Vec<(RenderPass, RenderResources)> = (0..12)
+        let mut passes: Vec<(RenderPass, RenderResources)> = (0..64)
             .map(|p| {
                 let (mut pass, res) = base_render(1, 0);
                 pass.width = 2560 >> (p % 5);
@@ -835,7 +841,7 @@ mod tests {
         // Fill the remaining 4 slots (12..16) and then insert a 17th pass, which
         // must evict pass 0 (the least-recently-used entry) while keeping passes
         // 1..12 admitted.
-        for extra_id in 12..17u64 {
+        for extra_id in 64..129u64 {
             let (mut pass, mut res) = base_render(1, 0);
             pass.ppp_control = 0x100 + extra_id;
             let ring_idx = (ordinal as usize) % RECORDS;

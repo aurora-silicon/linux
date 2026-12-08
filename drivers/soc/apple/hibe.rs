@@ -271,11 +271,7 @@ impl SepData {
             return Err(EIO);
         }
         if !self.ool_await_written(&self.ool_hibe, 0, PREPARE_REPLY_LEN) {
-            dev_warn_ratelimited!(
-                self.dev,
-                "hibe: prepare reply not written (msg0 {:#018x})\n",
-                word
-            );
+            dev_warn_ratelimited!(self.dev, "hibe: prepare reply not written (msg0 {:#018x})\n", word);
             return Err(EIO);
         }
         let mut bytes = self.ool_read(&self.ool_hibe, 0, PREPARE_REPLY_LEN)?;

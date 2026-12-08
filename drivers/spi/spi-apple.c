@@ -198,9 +198,11 @@ static void apple_spi_init(struct apple_spi *spi)
 		  FIELD_PREP(APPLE_SPI_CFG_MODE, APPLE_SPI_CFG_MODE_IRQ) |
 		  FIELD_PREP(APPLE_SPI_CFG_WORD_SIZE, APPLE_SPI_CFG_WORD_SIZE_8B));
 
-	/* Disable IRQs */
+	/* Disable and clear IRQs */
 	reg_write(spi, APPLE_SPI_IE_FIFO, 0);
 	reg_write(spi, APPLE_SPI_IE_XFER, 0);
+	reg_write(spi, APPLE_SPI_IF_FIFO, ~0U);
+	reg_write(spi, APPLE_SPI_IF_XFER, ~0U);
 
 	/* Disable delays */
 	reg_write(spi, APPLE_SPI_DELAY_PRE, 0);
@@ -393,6 +395,8 @@ static void apple_spi_tx(struct apple_spi *spi, const void **tx_ptr, u32 *left,
 		return;
 
 	inuse = FIELD_GET(APPLE_SPI_FIFOSTAT_LEVEL_TX, reg_read(spi, APPLE_SPI_FIFOSTAT));
+	if (inuse >= APPLE_SPI_FIFO_DEPTH)
+		return;
 	words = wrote = min_t(u32, *left, APPLE_SPI_FIFO_DEPTH - inuse);
 
 	if (!words)
@@ -448,62 +452,72 @@ static void apple_spi_tx(struct apple_spi *spi, const void **tx_ptr, u32 *left,
 static void apple_spi_rx(struct apple_spi *spi, void **rx_ptr, u32 *left,
 			 unsigned int bytes_per_word)
 {
-	u32 words, read;
+	u32 avail, words, read, excess;
 
 	if (!*rx_ptr)
 		return;
 
-	words = read = FIELD_GET(APPLE_SPI_FIFOSTAT_LEVEL_RX, reg_read(spi, APPLE_SPI_FIFOSTAT));
-	WARN_ON(words > *left);
-
-	if (!words)
+	avail = FIELD_GET(APPLE_SPI_FIFOSTAT_LEVEL_RX, reg_read(spi, APPLE_SPI_FIFOSTAT));
+	if (!avail)
 		return;
 
-	*left -= min_t(u32, *left, words);
+	if (avail > *left)
+		pr_warn_ratelimited("apple-spi: RX FIFO level %u exceeds remaining %u words\n",
+				    avail, *left);
 
-	switch (bytes_per_word) {
-	case 1: {
-		u8 *p = *rx_ptr;
+	read = min_t(u32, avail, *left);
+	words = read;
+	excess = avail - read;
+	*left -= read;
 
-		while (words--)
-			*p++ = reg_read(spi, APPLE_SPI_RXDATA);
-		break;
-	}
-	case 2:
-		if (spi->pack_be) {
+	if (words) {
+		switch (bytes_per_word) {
+		case 1: {
 			u8 *p = *rx_ptr;
-
-			while (words--) {
-				put_unaligned_be16(reg_read(spi, APPLE_SPI_RXDATA), p);
-				p += 2;
-			}
-		} else {
-			u16 *p = *rx_ptr;
 
 			while (words--)
 				*p++ = reg_read(spi, APPLE_SPI_RXDATA);
+			break;
 		}
-		break;
-	case 4:
-		if (spi->pack_be) {
-			u8 *p = *rx_ptr;
+		case 2:
+			if (spi->pack_be) {
+				u8 *p = *rx_ptr;
 
-			while (words--) {
-				put_unaligned_be32(reg_read(spi, APPLE_SPI_RXDATA), p);
-				p += 4;
+				while (words--) {
+					put_unaligned_be16(reg_read(spi, APPLE_SPI_RXDATA), p);
+					p += 2;
+				}
+			} else {
+				u16 *p = *rx_ptr;
+
+				while (words--)
+					*p++ = reg_read(spi, APPLE_SPI_RXDATA);
 			}
-		} else {
-			u32 *p = *rx_ptr;
+			break;
+		case 4:
+			if (spi->pack_be) {
+				u8 *p = *rx_ptr;
 
-			while (words--)
-				*p++ = reg_read(spi, APPLE_SPI_RXDATA);
+				while (words--) {
+					put_unaligned_be32(reg_read(spi, APPLE_SPI_RXDATA), p);
+					p += 4;
+				}
+			} else {
+				u32 *p = *rx_ptr;
+
+				while (words--)
+					*p++ = reg_read(spi, APPLE_SPI_RXDATA);
+			}
+			break;
+		default:
+			WARN_ON(1);
 		}
-		break;
-	default:
-		WARN_ON(1);
+
+		*rx_ptr = ((u8 *)*rx_ptr) + bytes_per_word * read;
 	}
 
-	*rx_ptr = ((u8 *)*rx_ptr) + bytes_per_word * read;
+	while (excess--)
+		(void)reg_read(spi, APPLE_SPI_RXDATA);
 }
 
 static u32 apple_spi_fifo_flags(struct apple_spi *spi)
@@ -756,6 +770,8 @@ static int apple_spi_probe(struct platform_device *pdev)
 		return irq;
 	spi->irq = irq;
 
+	apple_spi_init(spi);
+
 	ret = devm_request_irq(&pdev->dev, irq, apple_spi_irq, 0,
 			       dev_name(&pdev->dev), spi);
 	if (ret)
@@ -789,8 +805,6 @@ static int apple_spi_probe(struct platform_device *pdev)
 	ret = devm_pm_runtime_enable(&pdev->dev);
 	if (ret < 0)
 		return ret;
-
-	apple_spi_init(spi);
 
 	ret = devm_spi_register_controller(&pdev->dev, ctlr);
 	if (ret < 0)

@@ -104,6 +104,7 @@ static void flush_work(struct work_struct *p) { (void)p;assert(!"unexpected nati
 static bool dcp_is_typec_output(struct apple_dcp *p) { return p->typec; }
 static bool dcp_h17g_panel(struct apple_dcp *p) { return p->hw.iomfb_method_profile==DCP_IOMFB_METHODS_H17G; }
 static bool dcp_t6041_dpms_capable(struct apple_dcp *p) { (void)p;return false; }
+static void dcp_clamshell_crtc(struct apple_dcp *p, bool on) { (void)p;(void)on; }
 static void dcp_backlight_kick(struct apple_dcp *p) { assert(p->backlight.state.ready);kicks++; }
 static bool dcp_dpms_power_on(struct apple_dcp *p) { (void)p;powers++;return false; }
 static void enable_pipe(struct apple_dcp *p) { if(!pipe_failure)p->pipe_enabled_h17p=true; }
@@ -119,6 +120,8 @@ POWER_STUB(iomfb_v14_7_poweron)
 POWER_STUB(av_service_connect)
 /* The fixed-HDMI standby hold (dcp.c) has its own apple-dcp fixtures. */
 POWER_STUB(dcp_hdmi_off_hold_end)
+/* The T8142 external-display hold (dcp.c) is tested on hardware. */
+POWER_STUB(dcp_ext_hold)
 static void cancel_delayed_work_sync(struct delayed_work *p) { (void)p; }
 static void cancel_delayed_work(struct delayed_work *p) { (void)p; }
 static void cancel_work_sync(struct work_struct *p) { (void)p; }
@@ -130,6 +133,7 @@ static void dcp_typec_claim(struct apple_dcp *p) { (void)p; }
 static int dcp_ext_idle_wake(struct apple_dcp *p) { (void)p;return 0; }
 static void dcp_hdmi_powered_on(struct apple_dcp *p) { (void)p; }
 static void dcp_queue_typec_reconnect(struct apple_dcp *p,int n) { (void)p;(void)n; }
+static void dcp_hdcp_link_changed(struct apple_dcp *p) { (void)p; }
 static unsigned long wait_for_completion_timeout(int *p,unsigned long n) { (void)p;return n; }
 static unsigned long msecs_to_jiffies(unsigned long n) { return n; }
 static bool gpiod_get_value_cansleep(void *p) { return p!=NULL; }

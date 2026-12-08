@@ -62,20 +62,35 @@ struct RenderIdState {
 pub(crate) struct RenderIds {
     used: [AtomicU64; 2],
     available: Arc<super::availability::Availability>,
+    waiters: Option<Arc<super::availability::Availability>>,
     #[pin]
     state: Mutex<RenderIdState>,
 }
 impl RenderIds {
-    #[inline(never)]
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn new() -> Result<Arc<Self>> {
+        Self::with_waiters(None)
+    }
+
+    #[inline(never)]
+    pub(crate) fn with_waiters(
+        waiters: Option<Arc<super::availability::Availability>>,
+    ) -> Result<Arc<Self>> {
         Arc::pin_init(try_pin_init!(Self {
             used: [AtomicU64::new(0), AtomicU64::new(1 << 63)],
             available: super::availability::Availability::new()?,
+            waiters,
             state <- new_mutex!(RenderIdState {
                 leases: render_ids::State::new(),
                 cells: [const { None }; render_ids::COUNT],
             }, "G17 render identities"),
         }), GFP_KERNEL)
+    }
+
+    /// Whether at least one fixed render pool identity is free, without claiming it.
+    pub(crate) fn has_room(&self) -> bool {
+        self.used[0].load(Ordering::Acquire) != u64::MAX
+            || self.used[1].load(Ordering::Acquire) != u64::MAX
     }
 
     fn pin(self: &Arc<Self>, cell: &Arc<RenderIdCell>, assigned: impl FnOnce()) -> Result<RenderIdPin> {
@@ -236,6 +251,30 @@ impl RenderId {
         }
         Err(super::capacity::refused(super::capacity::Site::RenderPoolIds))
     }
+
+    /// Gives back a fixed render pool identity that was never published,
+    /// waking other waiters without ending the creator's own wait against `observed`.
+    pub(super) fn cancel(self, observed: u64) -> u64 {
+        let this = core::mem::ManuallyDrop::new(self);
+        // SAFETY: `this` is never used or dropped again, so both fields move out once.
+        let (kind, allocator) = unsafe {
+            (core::ptr::read(&this.kind), core::ptr::read(&this.allocator))
+        };
+        match kind {
+            RenderIdKind::Fixed(slot) => {
+                let bit = slot as usize - 129;
+                allocator.used[bit / 64].fetch_and(!(1u64 << (bit % 64)), Ordering::Release);
+                allocator
+                    .waiters
+                    .as_ref()
+                    .map_or(observed, |waiters| waiters.notify_own(observed))
+            }
+            RenderIdKind::Rebindable(cell) => {
+                allocator.close(&cell);
+                observed
+            }
+        }
+    }
 }
 impl Drop for RenderId {
     fn drop(&mut self) {
@@ -243,6 +282,9 @@ impl Drop for RenderId {
             RenderIdKind::Fixed(slot) => {
                 let bit = *slot as usize - 129;
                 self.allocator.used[bit / 64].fetch_and(!(1u64 << (bit % 64)), Ordering::Release);
+                if let Some(waiters) = &self.allocator.waiters {
+                    waiters.notify();
+                }
             }
             RenderIdKind::Rebindable(cell) => self.allocator.close(cell),
         }
@@ -1524,6 +1566,33 @@ mod capacity_tests {
             drop(pools);
             assert_eq!(ids.used(), 0);
         }
+    }
+
+    #[test]
+    fn fixed_render_id_drop_wakes_queue_waiters_and_cancel_avoids_self_wake() {
+        let waiters = crate::g17::availability::Availability::new().unwrap();
+        let ids = RenderIds::with_waiters(Some(waiters.clone())).unwrap();
+        let mut pools = KVec::with_capacity(127, GFP_KERNEL).unwrap();
+        for _ in 0..127 {
+            assert!(ids.has_room());
+            pools.push(RenderId::new(&ids).unwrap(), GFP_KERNEL).unwrap();
+        }
+        assert!(!ids.has_room());
+        let observed = waiters.observe();
+        assert!(matches!(RenderId::new(&ids), Err(ENOSPC)));
+        assert_eq!(waiters.observe(), observed);
+
+        drop(pools.pop());
+        assert!(ids.has_room());
+        let after_drop = waiters.observe();
+        assert_ne!(after_drop, observed);
+
+        let peer = waiters.observe();
+        let id = RenderId::new(&ids).unwrap();
+        let next = id.cancel(after_drop);
+        assert_eq!(next, waiters.observe());
+        assert_ne!(waiters.observe(), peer);
+        drop(pools);
     }
 
     fn owner(slot: u32, serial: u64) -> Owner {

@@ -8,6 +8,7 @@
 #include <linux/errno.h>
 #include <linux/export.h>
 #include <linux/kernel.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/overflow.h>
 #include <linux/sizes.h>
@@ -143,7 +144,7 @@ static u32 apr_qm_field(u8 weight)
 
 u32 apr_qmat_reg(const u8 *qmat, unsigned int index)
 {
-	if (index >= 32)
+	if (!qmat || index >= 32)
 		return 0;
 	return apr_qm_field(qmat[2 * index + 1]) << 12 |
 	       apr_qm_field(qmat[2 * index]);
@@ -297,12 +298,29 @@ static u64 apr_eighths_f32_floor(u64 n)
 void apr_frame_budget(enum apr_profile profile, u32 width, u32 height,
 		      u32 *target, u32 *max)
 {
-	u64 m = apr_hq_budget((u64)width * height) * apr_profile_policy[profile].num /
-		apr_profile_policy[profile].den;
+	u64 hq, m, t;
 
+	if ((unsigned int)profile >= APR_PROFILES) {
+		*target = 0;
+		*max = 0;
+		return;
+	}
+	hq = apr_hq_budget((u64)width * height);
+	if (check_mul_overflow(hq, (u64)apr_profile_policy[profile].num, &m)) {
+		*target = U32_MAX;
+		*max = U32_MAX;
+		return;
+	}
+	m /= apr_profile_policy[profile].den;
 	m = round_down(max_t(u64, m, SZ_4K), SZ_4K);
-	*target = 8 * m / 9;
-	*max = apr_eighths_f32_floor(9ULL * *target);
+	if (check_mul_overflow(m, 8ULL, &t)) {
+		*target = U32_MAX;
+		*max = U32_MAX;
+		return;
+	}
+	t = min_t(u64, t / 9, U32_MAX);
+	*target = t;
+	*max = min_t(u64, apr_eighths_f32_floor(9ULL * t), U32_MAX);
 }
 EXPORT_SYMBOL_IF_KUNIT(apr_frame_budget);
 
@@ -318,9 +336,16 @@ static u16 apr_mb_budget(u32 bytes, u32 slices, u32 mbs)
 /* Slices per picture: full slices per row, then the remainder in powers of two. */
 u32 apr_slice_count(u32 width, u32 height, u32 log2_slice)
 {
-	u32 mbw = DIV_ROUND_UP(width, 16), mbh = DIV_ROUND_UP(height, 16);
+	u64 mbw, mbh, per_row, total;
 
-	return (hweight32(mbw & (BIT(log2_slice) - 1)) + (mbw >> log2_slice)) * mbh;
+	if (!width || !height || log2_slice >= 32)
+		return 0;
+	mbw = DIV_ROUND_UP_ULL(width, 16);
+	mbh = DIV_ROUND_UP_ULL(height, 16);
+	per_row = hweight32(mbw & (BIT(log2_slice) - 1)) + (mbw >> log2_slice);
+	if (check_mul_overflow(per_row, mbh, &total) || total > U32_MAX)
+		return U32_MAX;
+	return total;
 }
 EXPORT_SYMBOL_IF_KUNIT(apr_slice_count);
 
@@ -749,13 +774,15 @@ u32 apr_ring_advance(u32 ptr, u32 bytes, u32 ring_bytes)
 {
 	u32 offset = ptr & APR_RING_OFFSET_MASK;
 	u32 generation = ptr & APR_RING_GENERATION;
+	u64 wraps;
+	u32 rem;
 
-	offset += bytes;
-	if (offset >= ring_bytes) {
-		offset -= ring_bytes;
+	if (!ring_bytes || ring_bytes > APR_RING_GENERATION)
+		return 0;
+	wraps = div_u64_rem((u64)offset + bytes, ring_bytes, &rem);
+	if (wraps & 1)
 		generation ^= APR_RING_GENERATION;
-	}
-	return generation | offset;
+	return generation | rem;
 }
 EXPORT_SYMBOL_IF_KUNIT(apr_ring_advance);
 
@@ -772,8 +799,11 @@ static u32 apr_ring_pos(u32 ptr, u32 ring_bytes)
 /* Bytes from @from forward to @to. */
 u32 apr_ring_distance(u32 from, u32 to, u32 ring_bytes)
 {
-	u32 span = 2 * ring_bytes;
+	u32 span;
 
+	if (!ring_bytes || ring_bytes > APR_RING_GENERATION)
+		return 0;
+	span = 2 * ring_bytes;
 	return (apr_ring_pos(to, ring_bytes) + span -
 		apr_ring_pos(from, ring_bytes)) % span;
 }
@@ -802,7 +832,8 @@ EXPORT_SYMBOL_IF_KUNIT(apr_ring_passed);
 /* A tail the engine reports must lie between what it consumed and the head. */
 bool apr_ring_tail_valid(u32 done, u32 tail, u32 head, u32 ring_bytes)
 {
-	return !(tail & ~APR_RING_PTR_MASK) &&
+	return ring_bytes && ring_bytes <= APR_RING_GENERATION &&
+	       !(tail & ~APR_RING_PTR_MASK) &&
 	       (tail & APR_RING_OFFSET_MASK) < ring_bytes &&
 	       apr_ring_distance(done, tail, ring_bytes) <=
 	       apr_ring_distance(done, head, ring_bytes);
@@ -858,8 +889,12 @@ void apr_ring_write(u8 *ring, u32 ring_bytes, u32 ptr, const u8 *desc,
 		    u32 desc_bytes)
 {
 	u32 offset = ptr & APR_RING_OFFSET_MASK;
-	u32 first = min(desc_bytes, ring_bytes - offset);
+	u32 first;
 
+	if (!ring || !desc || !ring_bytes || offset >= ring_bytes ||
+	    desc_bytes > ring_bytes)
+		return;
+	first = min(desc_bytes, ring_bytes - offset);
 	memcpy(ring + offset, desc, first);
 	if (first != desc_bytes)
 		memcpy(ring, desc + first, desc_bytes - first);

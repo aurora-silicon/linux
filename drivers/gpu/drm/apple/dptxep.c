@@ -1144,6 +1144,9 @@ static int dptxport_prepare(struct apple_epic_service *service, const char *name
 	struct apple_dcp *dcp = service->ep->dcp;
 	int port;
 
+	/* A panel's pipe with a Type-C route: the panel's own port is never bound. */
+	if (dcp->clamshell && name && !strcmp(name, "dcp-lpdptx-port-epic"))
+		return -ENODEV;
 	/*
 	 * T6030 14.7 also announces the low-power port service, and may leave
 	 * its class empty.
@@ -1187,7 +1190,9 @@ static void dptxport_init_props(struct apple_epic_service *service, s64 unit,
 	if (unit < 0 || unit >= ARRAY_SIZE(dcp->dptxport) ||
 	    parse(props, size, &ctx) || parse_dptx_caps(&ctx, &caps))
 		return;
-	dcp->dptxport[unit].caps = caps;
+	WRITE_ONCE(dcp->dptxport[unit].caps.width, caps.width);
+	WRITE_ONCE(dcp->dptxport[unit].caps.total_rate, caps.total_rate);
+	WRITE_ONCE(dcp->dptxport[unit].caps.active_rate, caps.active_rate);
 	dev_info(dcp->dev, "DPTX%lld caps: width=%u total=%u active=%u\n",
 		 unit, caps.width, caps.total_rate, caps.active_rate);
 }

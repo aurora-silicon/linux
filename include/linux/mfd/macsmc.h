@@ -132,6 +132,9 @@ struct apple_smc {
 	bool sleep_pmvc_info;
 	/* WKTP (1-byte writable) supported: notify SMC on full wake. */
 	bool has_wktp;
+	/* Full-wake WKTP restore deferred across a dark wake; unwind on PM_POST_SUSPEND. */
+	bool wktp_dark_pending;
+	struct notifier_block pm_nb;
 	/* The saved scope's pmVC after ANS, and when it was answered. */
 	bool saved_pmvc_sent;
 	u64 saved_pmvc_at;
@@ -160,6 +163,11 @@ struct apple_smc {
 	/* apple,sleep-pmvc: when set, the pmVC value written at the sleep commit. */
 	bool sleep_pmvc_set;
 	u32 sleep_pmvc;
+	/* apple,sleep-low-pins: SMC GPIOs low from the sleep notice to after waka. */
+	u32 sleep_low_pins[4];
+	unsigned int sleep_low_pin_count;
+	/* Bit n: sleep_low_pins[n] was lowered for this sleep. */
+	unsigned long sleep_low_pins_lowered;
 	/* To be told at the noirq suspend, after the debug link's cut. */
 	bool sleep_warn_late;
 	/* In a noirq phase: replies are polled for. */
@@ -176,6 +184,8 @@ struct apple_smc {
 	ktime_t sleep_entry_boot, sleep_entry_mono;
 	/* MBSW's bits as this SoC numbers them, from the probe. */
 	const struct apple_smc_wake_reason *wake_reasons;
+	/* wake_reasons came from the board's device tree, not a built-in table */
+	bool wake_reasons_described;
 
 	struct completion init_done;
 	enum apple_smc_boot_stage boot_stage;
