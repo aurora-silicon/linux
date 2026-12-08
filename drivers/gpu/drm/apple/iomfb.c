@@ -6438,6 +6438,12 @@ int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
 	if (dcp_hib_gated(dcp))
 		return 0;
 
+	if (READ_ONCE(dcp->ext272_pipe_off)) {
+		crtc_state = drm_atomic_get_new_crtc_state(commit, crtc);
+		if (crtc_state && crtc_state->active)
+			dcp_poweron(to_apple_crtc(crtc)->dcp);
+	}
+
 	/* Disconnect cannot pass the admission check before these RPCs finish. */
 	guard(mutex)(&dcp->external_lock);
 	if (dcp_is_retained_external(dcp) &&
@@ -6687,8 +6693,11 @@ static void dcp_desktop_ext_repower(struct apple_dcp *dcp, struct drm_crtc *crtc
 	const struct drm_display_mode *phys;
 	struct drm_crtc_state *cs;
 
-	if (dcp->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP ||
-	    !dcp->desktop->ext_pipe_off || dcp->main_display ||
+	bool pipe_off = (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP &&
+			 dcp->desktop->ext_pipe_off) ||
+			READ_ONCE(dcp->ext272_pipe_off);
+
+	if (!pipe_off || dcp->main_display ||
 	    READ_ONCE(dcp->mode_state.valid) || !dcp->connector ||
 	    !READ_ONCE(dcp->connector->connected))
 		return;
@@ -6823,7 +6832,7 @@ void iomfb_prepare_indicator_h17p(struct apple_dcp *dcp)
 	if (request->surf_null[slot] && (!scanout || !scanout->fb[slot]))
 		return;
 	scoped_guard(spinlock_irqsave, &ci->lock) {
-		if (ci->state.wanted)
+		if (ci->state.request.mask)
 			return;
 	}
 
@@ -6850,7 +6859,7 @@ static void iomfb_retire_indicator_h17p(struct apple_dcp *dcp,
 	scanout->request.swap.swap_completed &= ~BIT(slot);
 }
 
-void iomfb_scanout_complete_h17p(struct apple_dcp *dcp)
+void iomfb_scanout_complete_h17p(struct apple_dcp *dcp, bool shown)
 {
 	struct iomfb_scanout_h17p *scanout = dcp->iomfb.next_scanout;
 	struct iomfb_scanout_h17p *previous = dcp->iomfb.scanout;
@@ -6892,7 +6901,7 @@ void iomfb_scanout_complete_h17p(struct apple_dcp *dcp)
 		scanout->request.swap.bg_color = previous->request.swap.bg_color;
 	dcp->iomfb.scanout = scanout;
 	dcp->iomfb.next_scanout = NULL;
-	if (dcp->camera_ind.has_surf)
+	if (shown && dcp->camera_ind.has_surf)
 		dcp_indicator_swap_done(dcp, scanout->fb[dcp->camera_ind.surf]);
 	iomfb_scanout_release_h17p(previous);
 }
@@ -6998,7 +7007,7 @@ void iomfb_present_failed_h17p(struct apple_dcp *dcp)
 	}
 }
 
-bool iomfb_present_complete_h17p(struct apple_dcp *dcp)
+bool iomfb_present_complete_h17p(struct apple_dcp *dcp, bool shown)
 {
 	struct iomfb_transaction *transaction = dcp->iomfb.active;
 	struct iomfb_scanout_h17p *dropped, *next;
@@ -7023,7 +7032,7 @@ bool iomfb_present_complete_h17p(struct apple_dcp *dcp)
 	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0 || iomfb_v27_opaque_x_id(dcp))
 		atomic_cmpxchg(&dcp->iomfb.opaque_x_state, IOMFB_OPAQUE_X_WAITING,
 			       IOMFB_OPAQUE_X_NEEDED);
-	iomfb_scanout_complete_h17p(dcp);
+	iomfb_scanout_complete_h17p(dcp, shown);
 	return true;
 }
 

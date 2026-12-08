@@ -2696,6 +2696,8 @@ static void parser_resolve_phys_mode_policy(struct kunit *test)
 
 		pref = drm_mode_duplicate(drm, &fhd->mode);
 		KUNIT_ASSERT_NOT_NULL(test, pref);
+
+		mutex_lock(&drm->mode_config.mutex);
 		drm_mode_probed_add(&aconn->base, pref);
 
 		/* Default external NONE: advertise 0 virtual modes, reject non-physical modes. */
@@ -2721,6 +2723,7 @@ static void parser_resolve_phys_mode_policy(struct kunit *test)
 			list_del(&m->head);
 			drm_mode_destroy(drm, m);
 		}
+		mutex_unlock(&drm->mode_config.mutex);
 		dcp->connector = NULL;
 	}
 
