@@ -5,7 +5,10 @@ GET_INFO's sensor field says whether the reader's SPI driver has bound. The
 first open of /dev/sep-bio starts Touch ID's bring-up, and at boot that open
 can return while the reader's probe is still in flight, so the field reads 0
 for a reader that binds a few milliseconds later. A single read then skipped
-aurora-sep-ready.service and fprintd on most boots.
+aurora-sep-ready.service and fprintd on most boots. The node also takes one
+opener at a time and answers EBUSY while another session or the driver's
+bring-up worker holds it, which at boot happens just as Touch ID's restore
+finishes; that too read as "no reader".
 
 So a "no" from GET_INFO is final only once the driver has decided. Its
 diag/sensor_attach reads "unknown" until the attach-time bring-up has run,
@@ -15,8 +18,11 @@ diag/sensor_attach reads "unknown" until the attach-time bring-up has run,
 absent can still pass through "retrying" on a kernel that does not know it.
 While there is no verdict this waits, for at most AURORA_SEP_SENSOR_WAIT
 seconds (default 40), and then assumes no reader. A kernel without the
-attribute gets the single read.
+attribute gets the single read. EBUSY is not an answer either: the node is
+opened again on every pass and never held across the wait, so the check does
+not block the openers it races with.
 """
+import errno
 import fcntl
 import glob
 import os
@@ -69,30 +75,48 @@ def info(fd):
     return struct.unpack_from('=II', buf)
 
 
+def read_info(device):
+    """(version, sensor), or None while another opener holds the node."""
+    try:
+        fd = os.open(device, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except OSError as e:
+        if e.errno == errno.EBUSY:
+            return None
+        raise
+    try:
+        return info(fd)
+    except OSError as e:
+        if e.errno == errno.EBUSY:
+            return None
+        raise
+    finally:
+        os.close(fd)
+
+
 def present(device=DEVICE, sysfs=SYSFS, wait=None, clock=time.monotonic,
             sleep=time.sleep):
     deadline = clock() + (wait_seconds() if wait is None else wait)
-    fd = os.open(device, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
-    try:
-        while True:
-            version, sensor = info(fd)
+    while True:
+        got = read_info(device)
+        if got is not None:
+            version, sensor = got
             if version not in INFO_VERSIONS:
                 return False
             if sensor == 1:
                 return True
-            attach = sensor_attach(sysfs)
-            if attach is None or attach in NO_READER:
-                return False
-            if attach in READER:
-                return True
-            if clock() >= deadline:
-                print('aurora-sep-sensor-present: the sensor bring-up reached '
-                      f'no verdict (sensor_attach {attach}); no reader assumed',
-                      file=sys.stderr)
-                return False
-            sleep(POLL_S)
-    finally:
-        os.close(fd)
+        attach = sensor_attach(sysfs)
+        if attach in READER:
+            return True
+        if attach in NO_READER:
+            return False
+        if attach is None and got is not None:
+            return False
+        if clock() >= deadline:
+            what = 'the node stayed busy' if got is None else f'sensor_attach {attach}'
+            print('aurora-sep-sensor-present: the sensor bring-up reached no '
+                  f'verdict ({what}); no reader assumed', file=sys.stderr)
+            return False
+        sleep(POLL_S)
 
 
 if __name__ == '__main__':

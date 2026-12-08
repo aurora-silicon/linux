@@ -1,6 +1,7 @@
 import importlib.machinery
 import importlib.util
 from pathlib import Path
+import errno
 import os
 import struct
 import tempfile
@@ -128,6 +129,62 @@ class BringupRaceTests(unittest.TestCase):
         self.assertFalse(result)
         self.assertGreaterEqual(self.now, 2)
         self.assertLess(n, 40)
+
+    def busy_probe(self, opens, states, wait=15):
+        """opens: per pass, True for EBUSY or a sensor value; states: sensor_attach per pass."""
+        passes = []
+
+        def fake_open(path, flags):
+            i = min(len(passes), len(opens) - 1)
+            passes.append(i)
+            state = states[min(i, len(states) - 1)]
+            if state is not None:
+                self.attach(state)
+            if opens[i] is True:
+                raise OSError(errno.EBUSY, 'Device or resource busy')
+            self.sensor = opens[i]
+            return 9
+
+        def ioctl(fd, request, buffer, mutate):
+            struct.pack_into('=II', buffer, 0, 5, self.sensor)
+
+        def sleep(s):
+            self.now += s
+
+        with patch.object(sensor_present.os, 'open', side_effect=fake_open), \
+             patch.object(sensor_present.os, 'close') as close, \
+             patch.object(sensor_present.fcntl, 'ioctl', side_effect=ioctl):
+            result = sensor_present.present('/dev/test-reader', sysfs=self.tmp.name,
+                                            wait=wait, clock=lambda: self.now,
+                                            sleep=sleep)
+        return result, len(passes), close.call_count
+
+    def test_busy_node_at_boot_waits_for_the_reader(self):
+        # The skipped J613 boots: EBUSY while Touch ID's restore holds the node.
+        result, n, closes = self.busy_probe([True, True, 1], ['unknown'])
+        self.assertTrue(result)
+        self.assertEqual(n, 3)
+        self.assertEqual(closes, 1)
+
+    def test_busy_node_with_an_attached_reader_is_present(self):
+        result, n, _ = self.busy_probe([True], ['attached'])
+        self.assertTrue(result)
+        self.assertEqual(n, 1)
+
+    def test_busy_node_without_a_reader_is_absent(self):
+        result, _, _ = self.busy_probe([True], ['not-ready'])
+        self.assertFalse(result)
+
+    def test_busy_node_on_a_kernel_without_the_attribute_ends_at_the_bound(self):
+        with patch('sys.stderr'):
+            result, n, _ = self.busy_probe([True], [None], wait=2)
+        self.assertFalse(result)
+        self.assertGreater(n, 1)
+        self.assertGreaterEqual(self.now, 2)
+
+    def test_node_is_not_held_while_waiting(self):
+        _, n, closes = self.busy_probe([0, 0, 1], ['unknown'])
+        self.assertEqual(closes, n)
 
     def test_kernel_without_the_attribute_reads_once(self):
         result, n = self.run_probe([(0, None)])
