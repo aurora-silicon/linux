@@ -12,8 +12,11 @@ Description:
 			the indicator in every frame the panel shows for as long
 			as it captures: while the panel is powered down nothing
 			is shown at all, and the first frame after it lights
-			again carries the indicator. When the panel cannot show
-			the indicator, starting the capture fails instead.
+			again carries the indicator. A capture started while
+			the panel is powered down is admitted only while
+			another display is lit, and the panel carries its
+			indicator from its first frame once it lights; with
+			no display lit, starting the capture fails.
 		none
 			The device captures without the kernel's indicator.
 
