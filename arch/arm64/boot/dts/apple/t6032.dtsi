@@ -468,3 +468,4 @@
 
 #include "t6032-atc3.dtsi"
 #include "t6032-peripherals.dtsi"
+#include "t6032-coprocessors.dtsi"
