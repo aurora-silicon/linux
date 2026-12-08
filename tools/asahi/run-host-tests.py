@@ -1051,6 +1051,9 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('no-save-wake', 'no-clk-wake', 'no-clear-poll',
                                    'wrong-order', 'wake-gp-order'), []),
     't604x-cpu-order-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
+    't604x-uart0-pd-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('drop-serial0-pd', 'disable-ps-uart0'),
+                    out('--output') + ['--dtc', '{dtc}']),
     't6050-dp-tunnel-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
     't6050-combo-join-tests.py': [([], PASS)],
     't6050-pmu-rtc-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
