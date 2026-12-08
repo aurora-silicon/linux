@@ -117,13 +117,15 @@ struct sep_bio_enrol_poll {
 /*
  * flags SEP_BIO_VERIFY_ACCOUNT: 'account_uid' is the resolved Unix account the
  * match is for. While that account's own key bag is loaded and unlocked by
- * its password, the match runs against that user's own templates; while it
- * is loaded but locked, the verify fails and the password is needed. With
- * no loaded bag, or without the flag, the built-in Linux user matches.
+ * its password and holds fingers of its own, the match runs against that
+ * user's own templates; while it is loaded but locked, the verify fails and
+ * the password is needed. Without the flag, with no loaded bag, or with a
+ * bag holding no fingers of its own, the match runs in the shared domain,
+ * where fingers enrolled while the account's bag was not loaded are kept.
  *
  * In an account's own domain Touch ID's gates are that account's: its
- * failed attempts (a finger that matches only another account is a miss for
- * it), the lockout after five of them, and, once SEP_BIO_REQUIRE_PASSWORD was
+ * failed attempts (a finger that matches only another account is refused,
+ * as an enclave failure), the lockout after five of them, and, once SEP_BIO_REQUIRE_PASSWORD was
  * called this boot, the wait for its own first password. A refusal is
  * SEP_BIO_STATUS_LOCKOUT, as for the configured user. The account's bag
  * password (its unlock) clears its state and no other; SEP_BIO_LOCKOUT_STATE
@@ -133,7 +135,10 @@ struct sep_bio_enrol_poll {
 
 struct sep_bio_verify_start {
 	__u32 flags;
-	__u32 account_uid; /* with SEP_BIO_VERIFY_ACCOUNT, else 0 */
+	union {
+		__u32 account_uid; /* with SEP_BIO_VERIFY_ACCOUNT, else 0 */
+		__u32 reserved;    /* the name before SEP_BIO_VERIFY_ACCOUNT */
+	};
 	__u8  nonce[SEP_BIO_NONCE_LEN];
 };
 

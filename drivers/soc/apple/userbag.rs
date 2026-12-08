@@ -271,11 +271,18 @@ fn encode_loaded_lock_state_13(bag: i32, state: TransitionState, secret: &[u8]) 
 /// The holds live as long as the driver: it is not attached again in the
 /// same boot (the SEP's boot marker refuses a second probe), so no later
 /// instance can find a bag the store still holds unlocked.
-pub(crate) struct LoadedBags(KVec<LoadedBag>, KVec<i32>);
+///
+/// Each entry has a lock generation, new at insert and again at every lock
+/// (`end_unlock`), drawn from the third field so a bag loaded again after a
+/// logout never repeats one. A password unlock keeps its Touch ID
+/// preparation only if no lock came since it began (`store_touch`), and a
+/// match taken under an earlier generation is not reported.
+pub(crate) struct LoadedBags(KVec<LoadedBag>, KVec<i32>, u64);
 
 struct LoadedBag {
     user: i32,
     handle: crate::sks::KeyBagHandle,
+    gen: u64,
     touch: Option<[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]>,
     /// The user's catacomb was loaded since this bag was (see
     /// `userbag_restore_13`).
@@ -284,7 +291,42 @@ struct LoadedBag {
 
 impl LoadedBags {
     pub(crate) const fn new() -> Self {
-        LoadedBags(KVec::new(), KVec::new())
+        LoadedBags(KVec::new(), KVec::new(), 0)
+    }
+
+    fn next_gen(&mut self) -> u64 {
+        self.2 = self.2.wrapping_add(1);
+        self.2
+    }
+
+    /// The bag's lock generation; None when it is not loaded.
+    fn generation(&self, user: i32) -> Option<u64> {
+        self.0.iter().find(|b| b.user == user).map(|b| b.gen)
+    }
+
+    /// A lock or logout of the bag: a new generation, and its Touch ID
+    /// preparation (if any) for the caller to dispose of.
+    fn end_unlock(&mut self, user: i32) -> Option<[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]> {
+        let gen = self.next_gen();
+        let entry = self.entry(user)?;
+        entry.gen = gen;
+        entry.touch.take()
+    }
+
+    /// Keeps `touch` as the bag's preparation if the bag is still at the
+    /// generation `gen` its unlock began at. Returns what the caller must
+    /// dispose of: the preparation it replaced, or `touch` itself when a
+    /// lock came in between or the bag is gone.
+    fn store_touch(
+        &mut self,
+        user: i32,
+        gen: Option<u64>,
+        touch: Option<[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]>,
+    ) -> Option<[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]> {
+        match self.entry(user) {
+            Some(entry) if gen == Some(entry.gen) => core::mem::replace(&mut entry.touch, touch),
+            _ => touch,
+        }
     }
 
     fn hold_locked(&mut self, user: i32) -> Result<()> {
@@ -321,7 +363,8 @@ impl LoadedBags {
         }
         // Room for this bag's hold and for every other loaded bag's.
         self.1.reserve(self.0.len() + 1, GFP_KERNEL)?;
-        self.0.push(LoadedBag { user, handle, touch: None, restored: false }, GFP_KERNEL)?;
+        let gen = self.next_gen();
+        self.0.push(LoadedBag { user, handle, gen, touch: None, restored: false }, GFP_KERNEL)?;
         Ok(())
     }
 
@@ -842,11 +885,16 @@ impl AccountGate {
 /// or given its bag's password this boot. The configured user's gates are
 /// the machine-wide ones (`bio_lockout`, `bio_after_boot`) and are never
 /// kept here; a password clears only the state of its own account.
-pub(crate) struct AccountGates(KVec<AccountGate>);
+///
+/// The second field fails closed: once an account's gate could not be
+/// recorded (no memory for its entry), every account with no entry is
+/// refused as locked out, so a miss that was not counted never lets a
+/// finger through.
+pub(crate) struct AccountGates(KVec<AccountGate>, bool);
 
 impl AccountGates {
     pub(crate) const fn new() -> Self {
-        AccountGates(KVec::new())
+        AccountGates(KVec::new(), false)
     }
 
     fn get(&self, uid: u32) -> AccountGate {
@@ -857,7 +905,10 @@ impl AccountGates {
         if let Some(i) = self.0.iter().position(|g| g.uid == uid) {
             return Ok(&mut self.0[i]);
         }
-        self.0.push(AccountGate::new(uid), GFP_KERNEL)?;
+        if let Err(e) = self.0.push(AccountGate::new(uid), GFP_KERNEL) {
+            self.1 = true;
+            return Err(e.into());
+        }
         let last = self.0.len() - 1;
         Ok(&mut self.0[last])
     }
@@ -865,6 +916,9 @@ impl AccountGates {
     /// Whether a verify in `uid`'s domain may capture. `after_boot_asked`:
     /// `SEP_BIO_REQUIRE_PASSWORD` was called this boot.
     pub(crate) fn admit(&self, uid: u32, after_boot_asked: bool) -> core::result::Result<(), AccountRefusal> {
+        if self.1 && !self.0.iter().any(|g| g.uid == uid) {
+            return Err(AccountRefusal::Lockout);
+        }
         let g = self.get(uid);
         if after_boot_asked && !g.password_since_boot {
             return Err(AccountRefusal::AfterBoot);
@@ -880,8 +934,8 @@ impl AccountGates {
     }
 
     /// A definitive result in `uid`'s domain. A match the enclave answered
-    /// for another user is a miss for `uid`, so it never resets this count.
-    /// Returns true when this miss locked the account (`limit` misses since
+    /// for another user never reaches this: the verify refuses it as an
+    /// enclave failure, which is not counted. Returns true when this miss locked the account (`limit` misses since
     /// its last match or password).
     pub(crate) fn record(&mut self, uid: u32, matched: bool, limit: u32) -> Result<bool> {
         let g = self.entry(uid)?;
@@ -1466,10 +1520,28 @@ impl crate::SepData {
     /// A lock of `user`'s bag (variant 5): its Touch ID preparation ends
     /// before the store is asked, whatever it answers.
     fn userbag_end_touch(&self, user: crate::sks::DesignateUser) {
-        let touch = self.user_bags.lock().entry(user.special_handle().value()).and_then(|e| e.touch.take());
+        let touch = self.user_bags.lock().end_unlock(user.special_handle().value());
         if let Some(t) = touch {
             self.userbag_dispose_touch(t);
         }
+        self.userbag_cancel_subject_capture(user);
+    }
+
+    /// After a lock of `user`'s bag: a fingerprint prompt waiting in that
+    /// account's domain ends as a cancel ends it. A retry asks for the
+    /// password, since the preparation is gone; a match already under way
+    /// is not reported (`userbag_subject_current`).
+    fn userbag_cancel_subject_capture(&self, user: crate::sks::DesignateUser) {
+        let mine = (*self.bio_subject.lock()).is_some_and(|s| s.user == -user.special_handle().value());
+        if mine && !self.key_touch_active.load(kernel::sync::atomic::Relaxed) && self.bio_cancel_capture() {
+            dev_dbg!(self.dev, "userbag: ended a fingerprint prompt for {}'s locked bag\n", user.special_handle().value());
+        }
+    }
+
+    /// Whether `subject`'s bag has not been locked or logged out since the
+    /// subject was taken: a match for it may be reported.
+    pub(crate) fn userbag_subject_current(&self, subject: &crate::BioSubject) -> bool {
+        self.user_bags.lock().generation(-subject.user) == Some(subject.gen)
     }
 
     /// Opens a user's bag through the captured device-state transition. The
@@ -1479,9 +1551,12 @@ impl crate::SepData {
         user: crate::sks::DesignateUser,
         secret: &[u8],
     ) -> Result<()> {
+        // Taken before the store is asked: a lock that runs after this
+        // unlock moves it on, and the preparation below is then dropped.
+        let gen = self.user_bags.lock().generation(user.special_handle().value());
         if !self.userbag_sepos13() {
             self.userbag_transition(user, TransitionState::Unlocked, 0, secret)?;
-            self.userbag_refresh_touch_13(user, secret);
+            self.userbag_refresh_touch_13(user, secret, gen);
             return Ok(());
         }
         {
@@ -1495,7 +1570,7 @@ impl crate::SepData {
         }
         // The password is accepted; Touch ID for this user is a bonus that
         // never fails the unlock.
-        self.userbag_refresh_touch_13(user, secret);
+        self.userbag_refresh_touch_13(user, secret, gen);
         Ok(())
     }
 
@@ -1507,7 +1582,10 @@ impl crate::SepData {
     /// catacomb is loaded first (`userbag_writer_for_restore`); only if that
     /// fails does the first touch find the preparation stale (see
     /// `userbag_touch_subject`).
-    pub(crate) fn userbag_refresh_touch_13(&self, user: crate::sks::DesignateUser, secret: &[u8]) {
+    ///
+    /// `gen` is the bag's lock generation from before the password went to
+    /// the store: the preparation is kept only if no lock came since.
+    pub(crate) fn userbag_refresh_touch_13(&self, user: crate::sks::DesignateUser, secret: &[u8], gen: Option<u64>) {
         if !self.profile.per_user_keybags() {
             return;
         }
@@ -1531,12 +1609,8 @@ impl crate::SepData {
         // Prepared without `user_bags` held: a touch takes `catacomb_writer`
         // before `user_bags`, so this must not take them the other way round.
         let touch = self.userbag_prepare_touch_13(user, secret);
-        let mut bags = self.user_bags.lock();
-        if let Some(entry) = bags.entry(user.special_handle().value()) {
-            if let Some(old) = core::mem::replace(&mut entry.touch, touch) {
-                self.userbag_dispose_touch(old);
-            }
-        } else if let Some(t) = touch {
+        let dispose = self.user_bags.lock().store_touch(user.special_handle().value(), gen, touch);
+        if let Some(t) = dispose {
             self.userbag_dispose_touch(t);
         }
     }
@@ -1547,9 +1621,10 @@ impl crate::SepData {
     /// the password one; loading the catacomb later, at the first touch,
     /// makes the preparation stale, and that touch would need the password
     /// once more. So on the first password since the bag was loaded, a
-    /// waiting capture is ended as a cancel ends it (fprintd may retry) and
-    /// the lock is awaited for at most `WORKER_EXIT_WAIT_MS`. A key's touch
-    /// is not ended. None when nothing is left to load or the lock stayed
+    /// waiting capture of this account's own verify is ended as a cancel
+    /// ends it (fprintd may retry) and the lock is awaited for at most
+    /// `WORKER_EXIT_WAIT_MS`. A key's touch, and another account's prompt,
+    /// are not ended. None when nothing is left to load or the lock stayed
     /// held.
     fn userbag_writer_for_restore(&self, user: crate::sks::DesignateUser, uid: u32) -> Option<kernel::sync::MutexGuard<'_, ()>> {
         let pending = self.user_bags.lock().entry(user.special_handle().value()).is_some_and(|e| !e.restored);
@@ -1560,6 +1635,14 @@ impl crate::SepData {
             return Some(writer);
         }
         if crate::catacomb::is_absent(crate::catacomb::Slot::BagUser(uid)) || self.key_touch_active.load(kernel::sync::atomic::Relaxed) {
+            return None;
+        }
+        // Only this account's own prompt (its lock screen) is ended; another
+        // account's, or the configured user's, keeps waiting, and this
+        // account's Touch ID needs the password once more instead.
+        if crate::bio::verify_account(&self.bio_session.lock()) != Some(uid) {
+            dev_info_ratelimited!(self.dev,
+                "userbag: another prompt holds Touch ID; uid {} needs the password once more\n", uid);
             return None;
         }
         if self.bio_cancel_capture() {
@@ -1710,7 +1793,8 @@ impl crate::SepData {
         if bags.touch(user.special_handle().value()).is_none() || !self.userbag_restore_13(&mut bags, user, uid) {
             return Err(EACCES);
         }
-        Ok(Some(crate::BioSubject { user: -user.special_handle().value(), uid }))
+        let gen = bags.generation(user.special_handle().value()).ok_or(EACCES)?;
+        Ok(Some(crate::BioSubject { user: -user.special_handle().value(), uid, gen }))
     }
 
     /// The current subject's password-verified credential, for BEGIN_ENROL.
@@ -1741,14 +1825,15 @@ impl crate::SepData {
             if bags.touch(user.special_handle().value()).is_none() {
                 return Err(EACCES);
             }
-            handle
+            (handle, bags.generation(user.special_handle().value()).ok_or(EACCES)?)
         };
+        let (handle, gen) = handle;
         let ready = matches!(self.scrd_command(&crate::scrd::scrd_verify_touchid_enrollment(&handle)),
             Some((0, ref reply)) if reply.get(..4) == Some(&1u32.to_le_bytes()));
         if !ready {
             return Err(EACCES);
         }
-        Ok(Some(crate::BioSubject { user: -user.special_handle().value(), uid }))
+        Ok(Some(crate::BioSubject { user: -user.special_handle().value(), uid, gen }))
     }
 
     fn userbag_loaded_lock_state_13(
@@ -1820,12 +1905,13 @@ impl crate::SepData {
         let (bag, touch) = {
             let mut bags = self.user_bags.lock();
             let bag = bags.get(user.special_handle().value()).ok_or(ENOENT)?;
-            (bag, bags.entry(user.special_handle().value()).and_then(|e| e.touch.take()))
+            (bag, bags.end_unlock(user.special_handle().value()))
         };
         // Touch ID ends with the lock, whatever the store answers.
         if let Some(t) = touch {
             self.userbag_dispose_touch(t);
         }
+        self.userbag_cancel_subject_capture(user);
         self.userbag_transition(user, TransitionState::Locked, flags, &[])?;
         self.userbag_loaded_lock_state_13(bag, TransitionState::Locked, &[])?;
         for fire in 0..FIRES {
@@ -1861,7 +1947,7 @@ impl crate::SepData {
     /// logout still apply to the copy the store keeps loaded.
     fn userbag_logout_13(&self, user: crate::sks::DesignateUser) -> Result<()> {
         let locked = self.userbag_lock_13(user, 0);
-        let touch = self.user_bags.lock().entry(user.special_handle().value()).and_then(|e| e.touch.take());
+        let touch = self.user_bags.lock().end_unlock(user.special_handle().value());
         if let Some(t) = touch {
             self.userbag_dispose_touch(t);
         }
@@ -2390,6 +2476,46 @@ mod tests {
         assert!(bags.held_locked(-6));
     }
 
+    // A lock between an unlock's start and its Touch ID preparation drops
+    // the preparation, and a bag loaded again never repeats a generation.
+    #[test]
+    fn a_lock_during_an_unlock_drops_its_touch_id() {
+        let mut bags = LoadedBags::new();
+        let bag = crate::sks::KeyBagHandle::from_create_reply(7);
+        bags.insert(-5, bag).expect("insert");
+        let t1 = [1u8; crate::scrd::SCRD_ACM_HANDLE_LEN];
+        let t2 = [2u8; crate::scrd::SCRD_ACM_HANDLE_LEN];
+        let before = bags.generation(-5);
+        assert!(before.is_some());
+        // An unlock with no lock in between keeps its preparation.
+        assert_eq!(bags.store_touch(-5, before, Some(t1)), None);
+        assert_eq!(bags.touch(-5), Some(t1));
+        // A lock hands the preparation back and moves the generation on.
+        let unlock_began = bags.generation(-5);
+        assert_eq!(bags.end_unlock(-5), Some(t1));
+        assert_ne!(bags.generation(-5), unlock_began);
+        // The unlock that began before the lock gets its preparation back.
+        assert_eq!(bags.store_touch(-5, unlock_began, Some(t2)), Some(t2));
+        assert_eq!(bags.touch(-5), None);
+        // Logged out and loaded again: a new generation.
+        let last = bags.generation(-5);
+        assert!(bags.remove(-5).is_some());
+        assert_eq!(bags.store_touch(-5, last, Some(t2)), Some(t2));
+        bags.insert(-5, bag).expect("insert again");
+        assert_ne!(bags.generation(-5), last);
+    }
+
+    // Once an account's gate cannot be recorded, accounts without one are
+    // refused rather than let through uncounted.
+    #[test]
+    fn account_gates_fail_closed() {
+        let mut g = AccountGates::new();
+        g.password_verified(1001).unwrap();
+        g.1 = true;
+        assert_eq!(g.admit(1001, false), Ok(()));
+        assert_eq!(g.admit(1002, false), Err(AccountRefusal::Lockout));
+    }
+
     #[test]
     fn change_secret_reply_13_is_eight_bytes() {
         assert!(decode_change_secret_reply_13(&[1, 0, 0, 0, 0, 0, 0, 0]));
@@ -2397,8 +2523,7 @@ mod tests {
         assert!(!decode_change_secret_reply_13(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
     }
 
-    // One account's misses, lockout and password touch only that account,
-    // and a match answered for another user is a miss for the named one.
+    // One account's misses, lockout and password touch only that account.
     #[test]
     fn touch_id_gates_are_kept_per_account() {
         let (a, b) = (1001, 1002);
@@ -2410,7 +2535,7 @@ mod tests {
             assert_eq!(g.failures(a), i);
         }
         assert_eq!(g.failures(b), 0);
-        // A match in another domain is reported as no match: still a miss.
+        // The fifth miss locks A.
         assert_eq!(g.record(a, false, 5), Ok(true));
         assert_eq!(g.admit(a, false), Err(AccountRefusal::Lockout));
         assert_eq!(g.record(a, false, 5), Ok(false));

@@ -2848,7 +2848,7 @@ impl SepData {
             bio::verify_account(&self.bio_session.lock())
         };
         // Held to the end: it routes this match to the account's domain.
-        let _subject = match account.map(|uid| self.userbag_bio_subject(uid)) {
+        let mut subject_scope = match account.map(|uid| self.userbag_bio_subject(uid)) {
             Some(Err(_)) => {
                 dev_info_refusal!(self.dev, "verify: the account's key bag is locked, or not loaded while it holds the account's fingerprints; refusing without a capture until its password\n");
                 self.finish_verify(bio::VerifyOutcome::Failed(ENROL_STATUS_LOCKOUT), [0u8; bio::TOKEN_LEN]);
@@ -2857,28 +2857,34 @@ impl SepData {
             Some(Ok(Some(subject))) => Some(crate::SubjectScope::new(self, subject)),
             _ => None,
         };
+        // A match in a bag user's own domain (a verify naming them, or a key
+        // touch under their bag) is proven by the enclave's own list of that
+        // user's identities, read now, after the bag's catacomb loaded.
+        let mut bag_subject = self.bio_subject.lock().is_some();
+        let mut bag_listed = if bag_subject {
+            self.enclave_identities_for(self.bio_user()).map(|ids| ids.len())
+        } else {
+            None
+        };
+        // A bag user with nothing enrolled in its bag cannot match there, and
+        // the enclave refuses a match against them. Its fingers, if any, were
+        // enrolled while the bag was not loaded, into the shared domain: an
+        // account verify matches there, as for an account with no bag. A key
+        // touch needs the bag's own fingers: no match, without a capture.
+        if bag_listed == Some(0) {
+            if account.is_none() {
+                self.finish_verify(bio::VerifyOutcome::NoMatch, [0u8; bio::TOKEN_LEN]);
+                return;
+            }
+            drop(subject_scope.take());
+            bag_subject = false;
+            bag_listed = None;
+        }
         // The after-boot and lockout gates below are the configured user's.
         // A match in an account's own domain (a verify naming it, or a key
         // touch under its bag) has that account's gates instead
         // (`account_gates`): its misses, lockout and password are its own.
         let domain = self.match_account();
-        // A match in a bag user's own domain (a verify naming them, or a key
-        // touch under their bag) is proven by the enclave's own list of that
-        // user's identities, read now, after the bag's catacomb loaded.
-        let bag_subject = self.bio_subject.lock().is_some();
-        let bag_listed = if bag_subject {
-            self.enclave_identities_for(self.bio_user()).map(|ids| ids.len())
-        } else {
-            None
-        };
-        // A bag user with nothing enrolled cannot match, and the enclave
-        // refuses a match against them: answer no match without a capture,
-        // as an empty index is answered. fprintd's duplicate check before a
-        // first enrolment asks exactly this.
-        if bag_listed == Some(0) {
-            self.finish_verify(bio::VerifyOutcome::NoMatch, [0u8; bio::TOKEN_LEN]);
-            return;
-        }
         // Asked to wait for the first password since boot, as macOS does
         // after a restart: nothing is wrong with the finger or the enclave,
         // so refuse at once, before any capture.
@@ -3016,7 +3022,14 @@ impl SepData {
         let key_mode = self.key_touch_active.load(Relaxed);
         // A /dev/sep-key signature is its own prompt: a fresh evaluation that
         // never outlives this run, whatever prompt /dev/sep-bio has open.
-        let current = if !key_mode && self.match_scope_gen.load(Relaxed) == open_gen {
+        // The open match operation belongs to the subject it was opened
+        // for: a prompt whose subject changed (another account, or the bag
+        // locked since) starts a new one.
+        let subject_now = *self.bio_subject.lock();
+        let current = if !key_mode
+            && self.match_scope_gen.load(Relaxed) == open_gen
+            && *self.match_scope_subject.lock() == subject_now
+        {
             *self.match_context.lock()
         } else {
             None
@@ -3061,6 +3074,7 @@ impl SepData {
                     self.key_touch_preflight(&evaluation);
                 }
                 self.match_scope_gen.store(open_gen, Relaxed);
+                *self.match_scope_subject.lock() = subject_now;
                 self.match_scope_touches.store(1, Relaxed);
                 self.match_scope_misses.store(0, Relaxed);
                 evaluation
@@ -3151,6 +3165,16 @@ impl SepData {
                 }
             }
             let mut matched = matches!(outcome, bio::VerifyOutcome::Matched(_));
+            // A match in a bag user's domain counts only if that bag was not
+            // locked or logged out since the verify took its subject: the
+            // lock ended the password's Touch ID, and the password is asked
+            // for again.
+            let subject = *self.bio_subject.lock();
+            if matched && subject.is_some_and(|s| !self.userbag_subject_current(&s)) {
+                dev_info_refusal!(self.dev, "verify: the account's key bag was locked during this match; not reporting it, the password is needed\n");
+                outcome = bio::VerifyOutcome::Failed(ENROL_STATUS_LOCKOUT);
+                matched = false;
+            }
             // The signature runs in the evaluation the match just satisfied,
             // before it is completed (as macOS signs after MATCH_CANCEL) and,
             // if the enclave wants the completed evaluation, once more after.
@@ -6442,8 +6466,13 @@ impl SepData {
         // A saved attach-time snapshot would incorrectly reject later ioctls.
         let sensor_present = sensor::is_bound();
         // Also outside the locks: the accounts' own identities, for a list.
+        // An unread list is an error, not an empty one: fprintd deletes the
+        // records of prints a list leaves out.
         let account_identities = if bio::lists_identities(cmd) && self.touchid_started.load(Relaxed) {
-            self.enclave_account_identities().unwrap_or_default()
+            self.enclave_account_identities().ok_or_else(|| {
+                dev_info_ratelimited!(self.dev, "Touch ID: could not read the accounts' own identities; refusing the list\n");
+                EAGAIN
+            })?
         } else {
             KVec::new()
         };

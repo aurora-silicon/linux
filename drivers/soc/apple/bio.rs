@@ -934,7 +934,6 @@ fn enrol_start(ctx: &mut Context<'_>, user: UserPtr) -> Result<Handled> {
     })
 }
 
-/// The account of the enrolment the worker runs, if it runs one.
 /// The account a running verify names (`VERIFY_ACCOUNT`), if any.
 pub(crate) fn verify_account(session: &Session) -> Option<u32> {
     match session.op {
@@ -943,6 +942,7 @@ pub(crate) fn verify_account(session: &Session) -> Option<u32> {
     }
 }
 
+/// The account of the enrolment the worker runs, if it runs one.
 pub(crate) fn enrol_account(session: &Session) -> Option<u32> {
     match session.op {
         Op::Enrol { account_uid, terminal: None, .. } => Some(account_uid),
