@@ -3,24 +3,32 @@
 """Check the payload sizes the DCP driver pushes against dcp-fw-facts.json.
 
 dcp-fw-gen.py --check proves the 27.2 method table names only real methods.
-This is the size half: every dcp_push()/dcp_push_try() call compiled into
-iomfb_v27.o passes an input and an output length, and for a method of the
-27.2 table those must equal the firmware's (input, output) sizes in the facts.
+This is the size half: every dcp_push()/dcp_push_try() call compiled into a
+firmware interface's object (iomfb_v27.o by default) passes an input and an
+output length, and for a method of that interface's table those must equal
+the firmware's (input, output) sizes in the facts.
 
 The call sites are found by the compiler, not by reading the source: the tool
-preprocesses iomfb_v27.c with the kernel's own command line (from the .cmd
+preprocesses the source with the kernel's own command line (from the .cmd
 file of an existing build), wraps each call in a static record of its method
 handle, its constant lengths and its source line, compiles that, and reads
 the records back from the object. Lengths that are not compile-time constants
 are reported as '?' and not compared.
 
-A build directory that has compiled drivers/gpu/drm/apple/iomfb_v27.o for
-arm64 (CONFIG_DRM_APPLE) is needed, e.g.
+A build directory that has compiled the object for arm64 (CONFIG_DRM_APPLE)
+is needed, e.g.
 
     make ARCH=arm64 LLVM=1 O=BUILD drivers/gpu/drm/apple/iomfb_v27.o
 
-Usage: tools/aurora-fwabi/dcp-push-sizes.py BUILD [--interface 27.2]
-       [--table dcp_methods_27_2] [--work DIR]
+The interfaces with a method table of their own:
+
+    iomfb_v27.c    --interface 27.0 / 27.2 / 27.3  --table dcp_methods_27_0 / _2 / _3
+    iomfb_h17p.c   --interface 26.6.2              --table dcp_methods
+    iomfb_v13_3.c  --interface 13.5                --table dcp_methods
+    iomfb_v12_3.c  --interface 12.3                --table dcp_methods
+
+Usage: tools/aurora-fwabi/dcp-push-sizes.py BUILD [--source iomfb_v27.c]
+       [--interface 27.2] [--table dcp_methods_27_2] [--work DIR]
 Exit status 1 if a call site of the table disagrees with the facts.
 """
 import argparse
@@ -35,16 +43,17 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DCP = ROOT / 'drivers/gpu/drm/apple'
-OBJ = 'drivers/gpu/drm/apple/iomfb_v27.o'
 REC = struct.Struct('<96sqqi64s4x')
 CALL = re.compile(r'\b(dcp_push|dcp_push_try)\s*\(')
 MARK = re.compile(r'^# (\d+) "([^"]+)"', re.M)
 
 
-def kernel_cmd(build):
-    cmd = (Path(build) / OBJ).with_name('.iomfb_v27.o.cmd').read_text()
-    m = re.search(r'^savedcmd_\S+ := (.*)$', cmd, re.M)
-    assert m, f'{build}: no compile command for {OBJ} (build it first)'
+def kernel_cmd(build, source):
+    obj = f'drivers/gpu/drm/apple/{Path(source).stem}.o'
+    cmd = Path(build) / Path(obj).with_name(f'.{Path(obj).name}.cmd')
+    assert cmd.exists(), f'{build}: no compile command for {obj} (build it first)'
+    m = re.search(r'^savedcmd_\S+ := (.*)$', cmd.read_text(), re.M)
+    assert m, f'{build}: no compile command for {obj} (build it first)'
     argv = shlex.split(m[1])
     out, skip = [], False
     for a in argv[1:]:
@@ -52,7 +61,7 @@ def kernel_cmd(build):
             skip = False
         elif a in ('-o', '-include'):
             skip = True
-        elif not (a.startswith('-Wp,-MMD') or a == '-c' or a.endswith('iomfb_v27.c')):
+        elif not (a.startswith('-Wp,-MMD') or a == '-c' or a.endswith(source)):
             out.append(a)
     return argv, out
 
@@ -79,6 +88,7 @@ def instrument(src):
     """Wrap every call (not declaration) in a statement expression that also
     emits a record into section .fwabi_push."""
     out = ['struct fwabi_rec { char m[96]; long in, out; int line; char file[64]; };\n']
+    sites = []
     marks = [(m.start(), m.end(), int(m[1]), m[2]) for m in MARK.finditer(src)]
     pos, n, k = 0, 0, 0
     for m in CALL.finditer(src):
@@ -101,21 +111,22 @@ def instrument(src):
                f'{{ "{handle}", {const(parts[3])}, {const(parts[4])}, {line}, "{fname}" }}; '
                f'(void)&__fwabi{n}; ')
         out.append(src[pos:m.start()] + rec + src[m.start():end] + '; })')
+        sites.append((handle, fname, line))
         pos, n = end, n + 1
     out.append(src[pos:])
-    return ''.join(out), n
+    return ''.join(out), sites
 
 
-def records(build, work):
-    argv, flags = kernel_cmd(build)
-    cc, src = argv[0], next(a for a in argv if a.endswith('iomfb_v27.c'))
+def records(build, work, source):
+    argv, flags = kernel_cmd(build, source)
+    cc, src = argv[0], next(a for a in argv if a.endswith(source))
     inc = [argv[i + 1] for i, a in enumerate(argv) if a == '-include']
     w = Path(work)
-    pre = w / 'iomfb_v27.i'
+    pre = w / (Path(source).stem + '.i')
     subprocess.run([cc, *flags, *sum((['-include', i] for i in inc), []), '-E', src, '-o', pre],
                    cwd=build, check=True)
-    text, n = instrument(pre.read_text())
-    assert n, 'no dcp_push call sites found'
+    text, sites = instrument(pre.read_text())
+    assert sites, 'no dcp_push call sites found'
     probe, obj, raw = w / 'probe.c', w / 'probe.o', w / 'records.bin'
     probe.write_text(text)
     # Preprocessed kernel code trips warnings that macro locations normally hide.
@@ -127,32 +138,50 @@ def records(build, work):
     for off in range(0, len(blob), REC.size):
         h, i, o, line, f = REC.unpack_from(blob, off)
         out.append((h.split(b'\0')[0].decode(), i, o, f.split(b'\0')[0].decode(), line))
-    assert len(out) == n, f'{n} call sites instrumented, {len(out)} records read back'
+    return reconcile(sites, out)
+
+
+def reconcile(sites, recs):
+    """A call in a function the compiler drops (an unused static) leaves no
+    record: it is not in the object, so it is listed but not compared."""
+    out = list(recs)
+    left = [(h, f, line) for h, _i, _o, f, line in recs]
+    for site in sites:
+        if site in left:
+            left.remove(site)
+        else:
+            out.append((site[0], None, None, site[1], site[2]))
+    assert not left, f'records that match no call site: {left}'
     return out
 
 
 def compare(recs, table_src, facts):
     h2t = dict((h, t) for t, h in re.findall(r'IOMFB_METHOD\("(A\d{3})",\s*(\w+)\)', table_src))
-    bad = 0
+    bad, counts = 0, {}
     for h, i, o, f, line in sorted(recs, key=lambda r: (r[3], r[4])):
         tag = h2t.get(h)
         fw = facts.get(tag)
-        drv = tuple('?' if v < 0 else v for v in (i, o))
-        if tag is None:
+        drv = tuple('?' if v is None or v < 0 else v for v in (i, o))
+        if i is None:
+            st = 'not-compiled'
+        elif tag is None:
             st = 'not-in-table'
-        elif fw is None:
+        elif fw is None or None in fw:
             st = 'no-fact'
         elif all(d == '?' or d == w for d, w in zip(drv, fw)):
             st = 'ok'
         else:
             st, bad = 'MISMATCH', bad + 1
+        counts[st] = counts.get(st, 0) + 1
         print(f'{st:12} {f}:{line:<5} {h:42} {tag or "-":5} driver {drv} firmware {fw}')
-    return bad
+    return bad, counts
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('build')
+    ap.add_argument('--source', default='iomfb_v27.c',
+                    help='the interface source file in drivers/gpu/drm/apple')
     ap.add_argument('--interface', default='27.2')
     ap.add_argument('--table', default='dcp_methods_27_2')
     ap.add_argument('--facts', default=str(DCP / 'dcp-fw-facts.json'))
@@ -161,13 +190,15 @@ def main():
     facts = json.loads(Path(a.facts).read_text())
     assert facts.get('kind') == 'dcp', f'{a.facts}: not a DCP facts file'
     fw = {t: (i, o) for t, i, o in facts['interfaces'][a.interface]['methods']}
-    src = (DCP / 'iomfb_v27.c').read_text()
+    assert a.interface in facts['interfaces'], f'{a.interface}: no such interface in {a.facts}'
+    src = (DCP / a.source).read_text()
     m = re.search(rf'{a.table}\[\w+\]\s*=\s*\{{(.*?)\n\}};', src, re.S)
     assert m, f'{a.table}: no such method table'
     with tempfile.TemporaryDirectory(dir=a.work) as d:
-        recs = records(Path(a.build).resolve(), d)
-    bad = compare(recs, m[1], fw)
-    print(f'{len(recs)} call sites, {bad} disagree with the {a.interface} firmware sizes')
+        recs = records(Path(a.build).resolve(), d, a.source)
+    bad, counts = compare(recs, m[1], fw)
+    print(f'{len(recs)} call sites, {bad} disagree with the {a.interface} firmware sizes ('
+          + ', '.join(f'{v} {k}' for k, v in sorted(counts.items())) + ')')
     return 1 if bad else 0
 
 

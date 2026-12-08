@@ -43,8 +43,10 @@ def load(path, interface):
 
 
 def emit(methods, interface):
-    name = 'dcp_v' + interface.replace('.', '_') + '_shapes'
-    rows = ''.join(f'\t{{ "{t}", {i:#x}, {o:#x} }},\n' for t, (i, o) in sorted(methods.items()))
+    name = 'dcp_v' + re.sub(r'[^0-9A-Za-z]', '_', interface) + '_shapes'
+    # A method whose payload the scan could not bound (null sizes) has no shape.
+    rows = ''.join(f'\t{{ "{t}", {i:#x}, {o:#x} }},\n' for t, (i, o) in sorted(methods.items())
+                   if i is not None and o is not None)
     return f'static const struct dcp_method_shape {name}[] = {{\n{rows}}};\n'
 
 
