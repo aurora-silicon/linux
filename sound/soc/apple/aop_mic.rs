@@ -29,7 +29,9 @@ pub(crate) const LPMIC_PCM_NAME: &CStr = c"LPMic (Low-Power Microphone)";
 pub(crate) struct CardNames {
     /// `Apple<chassis>Mic`
     pub(crate) id: CString,
-    /// `<machine-kind> <chassis> Microphones`: the short and the long name.
+    /// `<machine-kind> Microphones`: the short and the long name. Userspace
+    /// shows it (PipeWire names the device after it), so it never holds the
+    /// chassis name.
     pub(crate) name: CString,
 }
 
@@ -40,7 +42,7 @@ impl CardNames {
     pub(crate) fn new(kind: &CStr, chassis: &CStr) -> Result<Self> {
         Ok(Self {
             id: CString::try_from_fmt(fmt!("Apple{}Mic", chassis))?,
-            name: CString::try_from_fmt(fmt!("{} {} Microphones", kind, chassis))?,
+            name: CString::try_from_fmt(fmt!("{} Microphones", kind))?,
         })
     }
 }
@@ -82,7 +84,7 @@ mod tests {
     fn the_card_is_named_for_the_mac() -> Result {
         let n = CardNames::new(c"MacBook Air", c"J615")?;
         assert_eq!(n.id.to_bytes(), b"AppleJ615Mic");
-        assert_eq!(n.name.to_bytes(), b"MacBook Air J615 Microphones");
+        assert_eq!(n.name.to_bytes(), b"MacBook Air Microphones");
         Ok(())
     }
 
