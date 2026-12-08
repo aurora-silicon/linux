@@ -264,6 +264,7 @@ def main():
     code += function(source, 'apple_rtkit_management_rx_ap_pwr_ack') + POWER
     for name in ('apple_rtkit_is_running', 'apple_rtkit_set_ap_power_state_ms',
                  'apple_rtkit_set_ap_power_state',
+                 'apple_rtkit_send_iop_power_state',
                  'apple_rtkit_set_iop_power_state', 'apple_rtkit_pwrgate',
                  'apple_rtkit_boot_common', 'apple_rtkit_boot',
                  'apple_rtkit_wake_common', 'apple_rtkit_wake'):

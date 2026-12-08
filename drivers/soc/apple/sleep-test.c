@@ -13,6 +13,7 @@ static const char *const apple_sleep_test_profiles[] = {
 	"apple,t6040-sleep",
 	"apple,t6050-sleep",
 	"apple,t6050-j716c-sleep",
+	"apple,t6000-sleep",
 	"apple,t8103-sleep",
 	"apple,t8112-sleep",
 	"apple,t8122-sleep",
@@ -1185,6 +1186,47 @@ static void apple_sleep_test_external_dark_wake(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, pm_dark_wake());
 }
 
+/*
+ * A coprocessor explicitly disabled in a board DT (such as internal panel dcp
+ * or laptop trackpad mtp on a desktop Mac) does not fail or warn as unbound,
+ * while strict_unbound and fail-closed must_stop gates still refuse.
+ */
+static void apple_sleep_test_disabled_gate(struct kunit *test)
+{
+	struct apple_sleep_soc soc = {
+		.strict_gate_inventory = true,
+	};
+	struct apple_sleep *s;
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	s->soc = &soc;
+	s->gate_count = 1;
+
+	/* Disabled non-strict gate that is not running passes cleanly. */
+	s->gate[0] = (struct apple_sleep_gate){
+		.name = "mtp",
+		.bound = false,
+		.disabled = true,
+	};
+	KUNIT_EXPECT_FALSE(test, apple_sleep_gate_failed(s, true));
+
+	/* Enabled unbound gate still fails under strict_gate_inventory. */
+	s->gate[0].disabled = false;
+	KUNIT_EXPECT_TRUE(test, apple_sleep_gate_failed(s, true));
+
+	/* Disabled strict_unbound gate still refuses. */
+	s->gate[0].disabled = true;
+	s->gate[0].strict_unbound = true;
+	KUNIT_EXPECT_TRUE(test, apple_sleep_gate_failed(s, true));
+
+	/* Disabled must_stop gate under gate_fail_closed with unread state still refuses. */
+	soc.gate_fail_closed = true;
+	s->gate[0].strict_unbound = false;
+	s->gate[0].must_stop = true;
+	KUNIT_EXPECT_TRUE(test, apple_sleep_gate_failed(s, true));
+}
+
 static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_layout),
 	KUNIT_CASE(apple_sleep_test_t6050),
@@ -1209,6 +1251,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_s2idle_safety),
 	KUNIT_CASE(apple_sleep_test_t8132_amcc1_stop),
 	KUNIT_CASE(apple_sleep_test_external_dark_wake),
+	KUNIT_CASE(apple_sleep_test_disabled_gate),
 	{}
 };
 

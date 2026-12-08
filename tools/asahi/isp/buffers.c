@@ -210,6 +210,7 @@ struct hardware {
 
 struct apple_isp {
 	void *dcp;
+	bool capture_indicator_asserted;
 	struct isp_format fmt;
 	struct isp_channel *chan_bh;
 	const struct hardware *hw;
@@ -224,6 +225,7 @@ struct apple_isp {
 	struct vb2_queue vbq;
 	struct vb2_queue *active_vbq;
 	unsigned long state;
+	unsigned int capture_notifications;
 	void *exposure_priority, *power_line_frequency, *face_detect;
 	bool ipc_failed;
 	int fw_state;
@@ -231,6 +233,11 @@ struct apple_isp {
 	unsigned long meta_returned;
 	unsigned int sequence;
 };
+
+static void apple_isp_capture_notify(struct apple_isp *isp)
+{
+	isp->capture_notifications++;
+}
 
 /* DRIVER STRUCTURES */
 static unsigned int sends, fail_at, sent_meta, sent_capmeta;

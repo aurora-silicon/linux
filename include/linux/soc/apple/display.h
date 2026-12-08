@@ -104,29 +104,52 @@ static inline bool apple_t6041_dcpext_v27_2(const struct device_node *np)
 }
 
 /*
- * Software camera indicator (interim, not the secure indicator): a
- * kernel-owned overlay on the internal panel, requested best-effort by the
- * camera driver. set(true) returns 0 once the request is committed, without
- * waiting for the present; a square no present carries within 1 s is
- * withdrawn with a warning. The camera streams regardless of the answer.
+ * Capture drivers own these kinds from admission through their last sample.
+ * Admission succeeds only after the internal panel confirms the matching mix.
  */
-#if IS_ENABLED(CONFIG_DRM_APPLE)
-int apple_dcp_camera_indicator_set(struct device *dcp, bool on);
+enum apple_dcp_capture_kind {
+	APPLE_DCP_CAPTURE_CAMERA,
+	APPLE_DCP_CAPTURE_HQ_MIC,
+	APPLE_DCP_CAPTURE_LP_MIC,
+};
+
+#if IS_REACHABLE(CONFIG_DRM_APPLE)
+int apple_dcp_capture_indicator_set(struct device *dcp, enum apple_dcp_capture_kind kind,
+				   bool on);
+bool apple_dcp_camera_indicator_unsupported(const struct device_node *np);
 #else
-static inline int apple_dcp_camera_indicator_set(struct device *dcp, bool on)
+static inline int apple_dcp_capture_indicator_set(struct device *dcp,
+						  enum apple_dcp_capture_kind kind, bool on)
 {
-	return -ENODEV;
+	return on ? -ENODEV : 0;
+}
+
+static inline bool apple_dcp_camera_indicator_unsupported(const struct device_node *np)
+{
+	return false;
 }
 #endif
 
+static inline int apple_dcp_camera_indicator_set(struct device *dcp, bool on)
+{
+	return apple_dcp_capture_indicator_set(dcp, APPLE_DCP_CAPTURE_CAMERA, on);
+}
+
 /* T8122 internal DCP image shipped with macOS 27.2 (26B123). */
 #define APPLE_T8122_DCP_26B123_UUID "93FA4B31-BB97-3B2A-8673-49EA489EE9C1"
+/* T8122 internal DCP image shipped with macOS 27.2.1 (26B131). */
+#define APPLE_T8122_DCP_26B131_UUID "9D4EC6A2-9F08-38F9-A58B-D05FCBCE917D"
 
-/* The T8122 internal display processor, handed over on the 27.2 image. */
+/*
+ * The T8122 internal display processor, handed over on a 27.2 image
+ * (26B123 or 26B131; both speak the 27.2.0 protocol).
+ */
 static inline bool apple_t8122_dcp_v27_2(const struct device_node *np)
 {
 	return apple_dcp_image_v27_2(np, "apple,t8122-dcp",
-				     APPLE_T8122_DCP_26B123_UUID);
+				     APPLE_T8122_DCP_26B123_UUID) ||
+	       apple_dcp_image_v27_2(np, "apple,t8122-dcp",
+				     APPLE_T8122_DCP_26B131_UUID);
 }
 
 /*
@@ -170,12 +193,19 @@ static inline bool apple_t8122_dcpext_v27_2(const struct device_node *np)
 
 /* T6031 DCP image shipped with macOS 27.2 (26B123). */
 #define APPLE_T6031_DCP_26B123_UUID "0C885956-0484-36CA-97D6-0255FA2D4F9E"
+/* T6031 DCP image shipped with macOS 27.2.1 (26B131). */
+#define APPLE_T6031_DCP_26B131_UUID "B7F1787D-D78F-323D-BDB0-028A2051089A"
 
-/* The T6031 internal display processor, handed over on the 27.2 image. */
+/*
+ * The T6031 internal display processor, handed over on a 27.2 image
+ * (26B123 or 26B131; both speak the 27.2.0 protocol).
+ */
 static inline bool apple_t6031_dcp_v27_2(const struct device_node *np)
 {
 	return apple_dcp_image_v27_2(np, "apple,t6031-dcp",
-				     APPLE_T6031_DCP_26B123_UUID);
+				     APPLE_T6031_DCP_26B123_UUID) ||
+	       apple_dcp_image_v27_2(np, "apple,t6031-dcp",
+				     APPLE_T6031_DCP_26B131_UUID);
 }
 
 /*
@@ -217,6 +247,15 @@ static inline bool apple_t6031_dcpext_v27_2(const struct device_node *np)
 
 /* T6030 DCP image shipped with macOS 27.2 (26B123). */
 #define APPLE_T6030_DCP_26B123_UUID "94D7C96F-63F6-3D8A-B208-B3D8E2D3621E"
+/* T6030 DCP image shipped with macOS 27.2.1 (26B131). */
+#define APPLE_T6030_DCP_26B131_UUID "0E0C22D6-ED59-3FE1-A200-92B12321831B"
+
+/* @uuid names a T6030 DCP image that speaks the 27.2.0 protocol. */
+static inline bool apple_t6030_dcp_uuid_v27_2(const char *uuid)
+{
+	return !strcmp(uuid, APPLE_T6030_DCP_26B123_UUID) ||
+	       !strcmp(uuid, APPLE_T6030_DCP_26B131_UUID);
+}
 
 /*
  * A T6030 external display processor handed over on the 27.2 image with its
@@ -236,7 +275,7 @@ static inline bool apple_t6030_dcpext_v27_2(const struct device_node *np)
 	    of_property_read_u32_array(np, "apple,firmware-compat", ver, 3) ||
 	    ver[0] != 27 || ver[1] != 2 || ver[2] != 0 ||
 	    of_property_read_string(np, "apple,firmware-uuid", &uuid) ||
-	    strcmp(uuid, APPLE_T6030_DCP_26B123_UUID) ||
+	    !apple_t6030_dcp_uuid_v27_2(uuid) ||
 	    of_property_match_string(np, "reg-names", "disp-0") < 0)
 		return false;
 

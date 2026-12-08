@@ -845,6 +845,9 @@ int afk_service_call_timeout_len(struct apple_epic_service *service, u16 group,
 				 size_t *received);
 bool afk_service_call_ring_unread(struct apple_epic_service *service, u16 group,
 				  u32 command, const void *data, size_t data_len);
+int afk_service_call_nowait(struct apple_epic_service *service, u16 group,
+			    u32 command, const void *data, size_t data_len,
+			    size_t data_pad, size_t output_pad);
 
 /* As afk_service_call_timeout_len(), the command followed by @ticket if set. */
 int afk_service_call_ticket(struct apple_epic_service *service, u16 group,

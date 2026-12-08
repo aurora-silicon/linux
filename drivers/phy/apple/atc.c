@@ -5996,8 +5996,11 @@ static int atcphy_dpphy_set_mode(struct phy *phy, enum phy_mode mode, int submod
 
 	if (atcphy->hw->gen == ATCPHY_GENERATION_T8132)
 		return atcphy_dpphy_set_mode_t8132(atcphy, mode);
-	/* Nothing to do here since the setup already happened in mux_set */
-	if (mode == PHY_MODE_DP && submode == 0)
+	/*
+	 * The submode is the DCP index; on an ATC the display crossbar selects
+	 * the DCP, so any submode is fine. Setup already happened in mux_set.
+	 */
+	if (mode == PHY_MODE_DP)
 		return 0;
 	return -EINVAL;
 }
@@ -6010,8 +6013,6 @@ static int atcphy_dpphy_validate(struct phy *phy, enum phy_mode mode, int submod
 	enum atcphy_mode pending_mode;
 
 	if (mode != PHY_MODE_DP)
-		return -EINVAL;
-	if (submode != 0 && !atcphy_t8132_dp_on(atcphy))
 		return -EINVAL;
 
 	/*
@@ -10387,6 +10388,27 @@ static int atcphy_suspend(struct device *dev)
 	if (atcphy->cio_sleep.prepared) {
 		atcphy->t8132_suspended = true;
 		return 0;
+	}
+	/*
+	 * A deep sleep powers the domain off. If DWC3 stayed stopped across a
+	 * back-to-back suspend (or never started on a DP-only cable), its
+	 * usb3 power_off path did not run to release a mux-owned common epoch
+	 * re-established after the preceding resume. Tear down that idle
+	 * non-CIO common epoch here: DWC3 is already stopped (dwc3_running is
+	 * false and PIPE is parked at DUMMY), and any DisplayPort consumer
+	 * (apple-dcp, linked via its dp-phy DT supplier) has already suspended
+	 * ahead of this PHY in DPM order.
+	 */
+	if (atcphy->t8132_common_owned &&
+	    pm_suspend_target_state == PM_SUSPEND_MEM &&
+	    !atcphy->t8132_failed && !atcphy->dwc3_running &&
+	    !atcphy->cio_powered && !atcphy_mode_is_cio(atcphy->mode) &&
+	    !atcphy->pipe_pending &&
+	    atcphy->pipe_state == ATCPHY_PIPEHANDLER_STATE_DUMMY) {
+		int ret = atcphy_configure(atcphy, APPLE_ATCPHY_MODE_OFF);
+
+		if (ret)
+			return ret;
 	}
 	/*
 	 * An active one survives suspend-to-idle while DWC3 runs on it, as a

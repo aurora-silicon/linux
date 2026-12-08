@@ -1787,10 +1787,40 @@ static void sn201202x_complete(struct device *dev)
 
 MODULE_DEVICE_TABLE(of, sn201202x_of_match);
 
+#ifdef CONFIG_HIBERNATION
+/*
+ * On a resume from disk across a cold boot, the resuming boot reset the port
+ * controller (clearing any liquid-detection mitigation) and the loading kernel
+ * put it to sleep at its freeze. Invalidate the cached mitigation state so
+ * complete() reads the detector afresh, then wake the controller as after a
+ * sleep.
+ */
+static int sn201202x_restore(struct device *dev)
+{
+	struct tps6598x *tps = dev_get_drvdata(dev);
+
+	if (pm_hibernate_restored_cold()) {
+		scoped_guard(mutex, &tps->lock)
+			sn201202x_ldcm_invalidate(tps);
+		dev_dbg(dev, "resume from disk: waking port controller as after a sleep\n");
+	}
+	return sn201202x_resume(dev);
+}
+#endif
+
 static const struct dev_pm_ops sn201202x_pm_ops = {
 	.prepare = pm_sleep_ptr(sn201202x_prepare),
 	.complete = pm_sleep_ptr(sn201202x_complete),
-	SET_SYSTEM_SLEEP_PM_OPS(sn201202x_suspend, sn201202x_resume)
+	.suspend = pm_sleep_ptr(sn201202x_suspend),
+	.resume = pm_sleep_ptr(sn201202x_resume),
+	.freeze = pm_sleep_ptr(sn201202x_suspend),
+	.thaw = pm_sleep_ptr(sn201202x_resume),
+	.poweroff = pm_sleep_ptr(sn201202x_suspend),
+#ifdef CONFIG_HIBERNATION
+	.restore = sn201202x_restore,
+#else
+	.restore = pm_sleep_ptr(sn201202x_resume),
+#endif
 	SET_RUNTIME_PM_OPS(sn201202x_runtime_suspend, sn201202x_runtime_resume, NULL)
 };
 

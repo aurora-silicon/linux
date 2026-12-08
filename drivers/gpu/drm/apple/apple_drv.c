@@ -99,6 +99,7 @@ struct apple_drm_private {
 	struct list_head pm_node;
 	/* The notifier's output restore, run outside apple_drm_pm_lock. */
 	struct work_struct pm_resume_work;
+	bool hib_thaw_skipped;
 };
 
 static struct apple_drm_private *to_apple_drm(struct drm_device *drm)
@@ -121,8 +122,8 @@ to_apple_connector_state(const struct drm_connector_state *state)
 static const struct drm_connector_funcs apple_connector_funcs;
 static const struct drm_connector_helper_funcs apple_connector_helper_funcs;
 
-/* The panel pipeline behind @connector if its panel has notch rows, else NULL. */
-static struct apple_dcp *apple_connector_notch_dcp(struct drm_connector *connector)
+/* The internal panel pipeline behind @connector, if present. */
+static struct apple_dcp *apple_connector_panel_dcp(struct drm_connector *connector)
 {
 	struct platform_device *pdev;
 	struct apple_dcp *dcp;
@@ -132,8 +133,15 @@ static struct apple_dcp *apple_connector_notch_dcp(struct drm_connector *connect
 	pdev = READ_ONCE(to_apple_connector(connector)->dcp);
 	dcp = pdev ? platform_get_drvdata(pdev) : NULL;
 
-	return dcp && dcp->notch_rows && dcp_notch_dynamic(dcp) &&
-	       connector->connector_type == DRM_MODE_CONNECTOR_eDP ? dcp : NULL;
+	return connector->connector_type == DRM_MODE_CONNECTOR_eDP ? dcp : NULL;
+}
+
+/* Only the runtime notch controls require dynamic notch support. */
+static struct apple_dcp *apple_connector_notch_dcp(struct drm_connector *connector)
+{
+	struct apple_dcp *dcp = apple_connector_panel_dcp(connector);
+
+	return dcp && dcp->notch_rows && dcp_notch_dynamic(dcp) ? dcp : NULL;
 }
 
 static int apple_drm_pm_notify(struct notifier_block *nb, unsigned long action, void *data);
@@ -399,11 +407,12 @@ static int apple_drm_fbdev_probe(struct drm_fb_helper *helper,
 			continue;
 		dcp = platform_get_drvdata(to_apple_crtc(crtc)->dcp);
 		if (dcp->fw_compat == DCP_FIRMWARE_H17P ||
-		    dcp->fw_compat == DCP_FIRMWARE_V_27_0) {
+		    dcp->fw_compat == DCP_FIRMWARE_V_27_0 ||
+		    iomfb_is_m4(dcp)) {
 			/*
-			 * H17P and firmware 27 apply the stored fourth byte as
-			 * straight alpha: an XRGB console with X = 0 stays black.
-			 * ARGB makes fbcon write it opaque.
+			 * H17P, firmware 27 and M4 (26.6.2) apply the stored
+			 * fourth byte as straight alpha: an XRGB console with
+			 * X = 0 stays black. ARGB makes fbcon write it opaque.
 			 */
 			sizes->surface_bpp = 32;
 			sizes->surface_depth = 32;
@@ -1738,8 +1747,32 @@ static ssize_t notch_store(struct device *kdev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RW(notch);
 
+static ssize_t cutout_geometry_show(struct device *kdev, struct device_attribute *attr,
+				    char *buf)
+{
+	struct drm_connector *connector = dev_get_drvdata(kdev);
+	struct apple_dcp *dcp = apple_connector_panel_dcp(connector);
+	const struct dcp_panel_cutout *c;
+
+	if (!dcp || !dcp->cutout.width)
+		return -ENODEV;
+	c = &dcp->cutout;
+	return sysfs_emit(buf, "%u %u %u %u %u %u %u %u %u\n",
+			  c->panel_width, c->panel_height, c->x, c->y, c->width,
+			  c->height, c->top_radius, c->bottom_radius, dcp->notch_rows);
+}
+static DEVICE_ATTR_RO(cutout_geometry);
+
+static ssize_t camera_above_active_area_show(struct device *kdev,
+					     struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "1\n");
+}
+static DEVICE_ATTR_RO(camera_above_active_area);
+
 static int apple_connector_late_register(struct drm_connector *connector)
 {
+	struct apple_dcp *dcp = apple_connector_panel_dcp(connector);
 	int ret;
 
 	if (apple_connector_notch_dcp(connector)) {
@@ -1747,16 +1780,33 @@ static int apple_connector_late_register(struct drm_connector *connector)
 		if (ret)
 			return ret;
 	}
+	if (dcp && dcp->cutout.width) {
+		ret = device_create_file(connector->kdev, &dev_attr_cutout_geometry);
+		if (ret)
+			goto remove_notch;
+	}
+	if (dcp && dcp->camera_above_active_area) {
+		ret = device_create_file(connector->kdev, &dev_attr_camera_above_active_area);
+		if (ret)
+			goto remove_cutout;
+	}
 	ret = apple_connector_backlight_late_register(to_apple_connector(connector));
-	if (ret)
-		device_remove_file(connector->kdev, &dev_attr_notch);
+	if (!ret)
+		return 0;
+	device_remove_file(connector->kdev, &dev_attr_camera_above_active_area);
+remove_cutout:
+	device_remove_file(connector->kdev, &dev_attr_cutout_geometry);
+remove_notch:
+	device_remove_file(connector->kdev, &dev_attr_notch);
 	return ret;
 }
 
 static void apple_connector_early_unregister(struct drm_connector *connector)
 {
 	apple_connector_backlight_early_unregister(to_apple_connector(connector));
-	/* Nothing if it was never created. */
+	/* Nothing if they were never created. */
+	device_remove_file(connector->kdev, &dev_attr_camera_above_active_area);
+	device_remove_file(connector->kdev, &dev_attr_cutout_geometry);
 	device_remove_file(connector->kdev, &dev_attr_notch);
 }
 
@@ -2475,10 +2525,7 @@ static int apple_probe_per_dcp(struct device *dev,
 		ret = drm_plane_create_zpos_immutable_property(ind_plane, zpos++);
 		if (ret)
 			return ret;
-		/* Without its buffer the plane stays reserved and no indicator is shown. */
-		ret = dcp_indicator_attach_plane(dcp_data, drm, ind_plane);
-		if (ret)
-			dev_err(dev, "camera indicator unavailable: %d\n", ret);
+		dcp_indicator_attach_plane(dcp_data, ind_plane);
 	}
 
 	/*
@@ -2971,6 +3018,7 @@ static int apple_drm_init_dcp(struct device *dev)
 	bool ready[MAX_COPROCESSORS] = {};
 	struct device_node *np;
 	u64 timeout;
+	unsigned int ready_ms;
 	int i, ret, num_dcp = 0;
 	int pass;
 
@@ -3062,14 +3110,20 @@ static int apple_drm_init_dcp(struct device *dev)
 	}
 
 	/*
-	 * Starting DPTX might take some time.  The T6041 panel runs its
-	 * client-open, main-display and power chain inside the start: give it
-	 * as long as that takes.
+	 * Starting DPTX might take some time. A processor whose match data names
+	 * a longer ready wait is given that long (the T6041 panel runs its
+	 * client-open, main-display and power chain inside the start).
 	 */
-	timeout = get_jiffies_64() + msecs_to_jiffies(3000);
-	for (i = 0; i < num_dcp; i++)
-		if (of_device_is_compatible(dcp[i]->dev.of_node, "apple,t6041-dcp"))
-			timeout = get_jiffies_64() + msecs_to_jiffies(10000);
+	ready_ms = 3000;
+	for (i = 0; i < num_dcp; i++) {
+		struct apple_dcp *adcp = platform_get_drvdata(dcp[i]);
+		unsigned int ms = adcp && adcp->hw.ready_timeout_ms ?
+				  adcp->hw.ready_timeout_ms : 3000;
+
+		if (ms > ready_ms)
+			ready_ms = ms;
+	}
+	timeout = get_jiffies_64() + msecs_to_jiffies(ready_ms);
 
 	for (i = 0; i < num_dcp; ++i) {
 		u64 jiffies = get_jiffies_64();
@@ -3419,6 +3473,14 @@ static int apple_platform_probe(struct platform_device *pdev)
 	struct component_match *match = NULL;
 	int num_dcp, ret;
 
+	/*
+	 * Do not bind the display subsystem in a restore kernel while a
+	 * resume-from-disk attempt is still outstanding.  See
+	 * pm_hibernate_resume_pending().
+	 */
+	if (pm_hibernate_resume_pending())
+		return -EPROBE_DEFER;
+
 	/* add DCP components, handle less than 1 as probe error */
 	num_dcp = add_dcp_components(mdev, &match);
 	if (num_dcp < 1)
@@ -3479,18 +3541,19 @@ static bool apple_drm_firmware_stopped(struct apple_drm_private *apple)
 
 static void apple_drm_resume_outputs(struct apple_drm_private *apple);
 
-static int apple_platform_suspend(struct device *dev)
+/* @stop: the display firmware stopped, as for a real sleep (dcp_t6041_s2r_all()). */
+static int apple_drm_sleep(struct device *dev, bool stop)
 {
 	struct apple_drm_private *apple = dev_get_drvdata(dev);
 
 	/* Still suspended from before a dark wake. */
 	if (apple && apple->dark_held) {
-		if (pm_suspend_via_firmware())
+		if (stop)
 			return dcp_t6041_s2r_all(false);
 		return 0;
 	}
 
-	if (pm_suspend_via_firmware()) {
+	if (stop) {
 		int ret = dcp_t6041_s2r_all(false);
 
 		if (ret)
@@ -3509,7 +3572,7 @@ static int apple_platform_suspend(struct device *dev)
 		}
 	}
 
-	if (!pm_suspend_via_firmware()) {
+	if (!stop) {
 		int ret = dcp_t6041_s2idle(false);
 
 		if (ret) {
@@ -3520,6 +3583,11 @@ static int apple_platform_suspend(struct device *dev)
 	}
 
 	return 0;
+}
+
+static int apple_platform_suspend(struct device *dev)
+{
+	return apple_drm_sleep(dev, pm_suspend_via_firmware());
 }
 
 /*
@@ -3592,6 +3660,61 @@ static int apple_platform_resume(struct device *dev)
 	return 0;
 }
 
+#ifdef CONFIG_HIBERNATION
+/*
+ * Hibernation (Documentation/driver-api/pm/devices.rst): the display firmware is stopped at
+ * .freeze as for a real sleep, so the image holds it stopped by Linux, and stays stopped
+ * through the image write: .thaw brings it back only if the hibernation failed, or if the
+ * machine suspends instead of powering off, and PM_POST_HIBERNATION does once this kernel
+ * goes on after anything else (as amdgpu's .thaw). .restore so starts from the state of the
+ * image: a restore by the kernel that wrote it, or after a failed power-off, takes the sleep's
+ * return; one through a boot finds firmware the boot loader started anew.
+ */
+static int apple_platform_freeze(struct device *dev)
+{
+	struct apple_drm_private *apple = dev_get_drvdata(dev);
+
+	if (apple && apple->hib_thaw_skipped)
+		return 0;
+	return apple_drm_sleep(dev, true);
+}
+
+static int apple_platform_poweroff(struct device *dev)
+{
+	struct apple_drm_private *apple = dev_get_drvdata(dev);
+
+	/* Still suspended from .freeze after .thaw kept outputs off for image write. */
+	if (apple && apple->hib_thaw_skipped)
+		return 0;
+	return apple_drm_sleep(dev, true);
+}
+
+static int apple_platform_thaw(struct device *dev)
+{
+	struct apple_drm_private *apple = dev_get_drvdata(dev);
+
+	if (!pm_hibernate_is_recovering() && !pm_hibernation_mode_is_suspend()) {
+		if (apple)
+			apple->hib_thaw_skipped = true;
+		return 0;
+	}
+	return apple_platform_resume(dev);
+}
+
+static int apple_platform_restore(struct device *dev)
+{
+	struct apple_drm_private *apple = dev_get_drvdata(dev);
+
+	if (apple)
+		apple->hib_thaw_skipped = false;
+	dcp_t6041_hib_restore();
+	if (!apple || apple->aborted || apple->s2r_skipped)
+		return 0;
+	apple_drm_resume_outputs(apple);
+	return 0;
+}
+#endif
+
 /* The suspend after a dark wake failed before it suspended this device. */
 static void apple_platform_complete(struct device *dev)
 {
@@ -3610,6 +3733,13 @@ static void apple_drm_pm_resume_work(struct work_struct *work)
 	struct apple_drm_private *apple =
 		container_of(work, struct apple_drm_private, pm_resume_work);
 
+#ifdef CONFIG_HIBERNATION
+	/* The image was not entered, or was written and the power-off did not come. */
+	if (apple->hib_thaw_skipped) {
+		apple->hib_thaw_skipped = false;
+		apple_platform_resume(apple->drm.dev);
+	}
+#endif
 	if (apple->dark_held) {
 		dev_warn(apple->drm.dev, "dark wake over without a resume: outputs back now\n");
 		apple_drm_resume_outputs(apple);
@@ -3628,12 +3758,12 @@ static int apple_drm_pm_notify(struct notifier_block *nb, unsigned long action, 
 
 	/* The T8132 external outputs' sleep handling (a no-op without them). */
 	ret = t8132_ext_drm_pm_event(action);
-	if (action != PM_POST_SUSPEND)
+	if (action != PM_POST_SUSPEND && action != PM_POST_HIBERNATION)
 		return ret;
 
 	mutex_lock(&apple_drm_pm_lock);
 	list_for_each_entry(apple, &apple_drm_pm_list, pm_node)
-		if (apple->dark_held)
+		if (apple->dark_held || apple->hib_thaw_skipped)
 			queue_work(apple_drm_pm_wq, &apple->pm_resume_work);
 	mutex_unlock(&apple_drm_pm_lock);
 
@@ -3643,6 +3773,12 @@ static int apple_drm_pm_notify(struct notifier_block *nb, unsigned long action, 
 static const struct dev_pm_ops apple_platform_pm_ops = {
 	.suspend	= apple_platform_suspend,
 	.resume		= apple_platform_resume,
+#ifdef CONFIG_HIBERNATION
+	.freeze		= apple_platform_freeze,
+	.thaw		= apple_platform_thaw,
+	.poweroff	= apple_platform_poweroff,
+	.restore	= apple_platform_restore,
+#endif
 	.complete	= apple_platform_complete,
 };
 #else

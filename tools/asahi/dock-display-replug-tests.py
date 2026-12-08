@@ -81,9 +81,9 @@ MUTATIONS = {
                       '\t\tdev_info(dcp->dev, "swap of a display that went retired\\n");\n'),
     # A present is the current display's once accepted (the loss judged at acceptance).
     'identity-at-acceptance': ('dcp', '\tif (dcp_is_typec_output(dcp) || !dcp_has_panel(dcp) ||\n'
-                               '\t    dcp_desktop_swap_watched(dcp)) {\n',
+                               '\t    dcp_desktop_swap_watched(dcp) || dcp_vrr_live_armed(dcp)) {\n',
                                '\tif (dcp_is_typec_output(dcp) || !dcp_has_panel(dcp) ||\n'
-                               '\t    dcp_desktop_swap_watched(dcp)) {\n'
+                               '\t    dcp_desktop_swap_watched(dcp) || dcp_vrr_live_armed(dcp)) {\n'
                                '\t\tdcp->present_state_h17p.attachment = READ_ONCE(dcp->typec_unplugs);\n'),
     # Nothing is ever taken as lost: the replacement is retrained.
     'never-lost': ('dcp', '\tif (attachment != dcp->typec_unplugs) {', '\tif (false) {'),
@@ -221,8 +221,8 @@ struct apple_dcp {
 	struct apple_crtc *crtc;
 	struct { bool valid; } mode_state;
 	u64 typec_unplugs, crtc_unplugs;
-	bool typec_cable_connected, typec_crtc_off, vrr_enabled, external_native;
-	bool crashed, t6040_relinking, usb4_output;
+	bool typec_cable_connected, typec_crtc_off, vrr_enabled, vrr_failed, external_native;
+	bool crashed, ext_relinking, usb4_output;
 	unsigned int swap_watchdog_retrains;
 	unsigned long swap_watchdog_deadline;
 	struct delayed_work swap_watchdog_wq, typec_reconnect_wq, placeholder_edid_wq;
@@ -234,6 +234,8 @@ struct apple_dcp {
 static struct apple_dcp *the_dcp;
 static void *platform_get_drvdata(struct platform_device *p) { (void)p; return the_dcp; }
 static bool dcp_desktop_swap_watched(struct apple_dcp *d) { (void)d; return false; }
+static bool dcp_vrr_live_armed(struct apple_dcp *d) { (void)d; return false; }
+static bool dcp_hib_gated(struct apple_dcp *d) { (void)d; return false; }
 
 /* What the watchdog's recovery does, and what the queue sees. */
 static unsigned int vblanks, hotplugs, invalidates, failed, advanced, unarmed, poweroffs, hpd_lows;

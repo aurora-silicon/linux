@@ -3220,18 +3220,23 @@ static bool dcp_typec_xbar_clocks_on_link(struct apple_dcp *dcp)
 {
 	typeof(&apple_dpxbar_clocks_on_link) fn;
 	struct apple_dcp_typec_route *route;
+	struct mux_control *xbar = NULL;
 	bool ret;
 
 	guard(mutex)(&dcp->tb_lock);
 	if (dcp->direct_xbar_up)
 		return true;
 	route = dcp->active_typec_route;
-	if (!route || route->tunnel)
+	if (route && !route->tunnel)
+		xbar = route->active_xbar ?: route->xbar;
+	else if (!route && dcp->fixed_route_selected)
+		xbar = dcp->fixed_xbar;
+	if (!xbar)
 		return false;
 	fn = symbol_get(apple_dpxbar_clocks_on_link);
 	if (!fn)
 		return false;
-	ret = fn(route->active_xbar ?: route->xbar);
+	ret = fn(xbar);
 	symbol_put(apple_dpxbar_clocks_on_link);
 	return ret;
 }
