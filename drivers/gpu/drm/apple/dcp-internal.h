@@ -451,6 +451,13 @@ struct apple_dcp_hw_data {
 	 */
 	bool s2r;
 	bool s2r_ext;
+	/*
+	 * Firmware 13.5: a firmware-driven sleep takes the internal processor's power. It is
+	 * stopped before the sleep and booted from scratch after it, see dcp_sleep_13_5_stop().
+	 */
+	bool sleep_13_5;
+	/* The DP-to-HDMI converter of this output is powered down for a firmware-driven sleep. */
+	bool sleep_dp2hdmi_off;
 	/* An external display processor (a dcpext block), not the internal display's */
 	bool external_processor;
 	/* The firmware crashes on any mode but the 120 Hz boot timing, see dcp_mode_settable(). */
@@ -1359,6 +1366,11 @@ struct apple_dcp {
 	bool s2r_prewarmed;
 	struct work_struct s2r_prewarm_work;
 	struct delayed_work s2r_prewarm_off_wq;
+	/* DPMS off kept this DCP's firmware running for a held dcpext; dpms_ext_wq stops it. */
+	bool dpms_ext_deferred;
+	struct delayed_work dpms_ext_wq;
+	/* A dcpext: it holds the internal DCP's display pipe on. dcp_ext_hold_lock. */
+	bool ext_hold;
 	/* Orders the start from the resume and its timeout against DPMS on and off. */
 	struct mutex s2r_prewarm_lock;
 	/* This wake lights the panel from the resume too: full wake, lid read open. */
@@ -1637,6 +1649,8 @@ struct apple_dcp {
 	struct gpio_desc *hdmi_hpd;
 	struct gpio_desc *hdmi_pwren;
 	struct gpio_desc *dp2hdmi_pwren;
+	/* The converter was powered down for a firmware sleep: resume powers it up again. */
+	bool dp2hdmi_sleep_off;
 
 	struct mutex hpd_mutex;
 
@@ -1866,6 +1880,7 @@ int iomfb_queue_callback(struct apple_dcp *dcp, dcp_callback_t callback,
 void iomfb_queue_init(struct apple_dcp *dcp);
 void iomfb_queue_stop(struct apple_dcp *dcp);
 void iomfb_reset_transport(struct apple_dcp *dcp);
+void iomfb_channels_reset(struct apple_dcp *dcp);
 bool iomfb_queue_drain(struct apple_dcp *dcp, unsigned long timeout);
 int iomfb_queue_settle(struct apple_dcp *dcp, unsigned long timeout);
 void iomfb_pause_presentation(struct apple_dcp *dcp, bool pause);

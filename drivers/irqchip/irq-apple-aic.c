@@ -317,6 +317,9 @@ static const struct aic_info aic2_info __initconst = {
 
 	.fast_ipi	= true,
 	.local_fast_ipi = true,
+	/* The configuration goes with the SoC's power in a firmware-driven suspend. */
+	.fw_suspend	= true,
+	.fw_suspend_described = apple_t6000_sleep_described,
 };
 
 static const struct aic_info aic2_t8112_info __initconst = {

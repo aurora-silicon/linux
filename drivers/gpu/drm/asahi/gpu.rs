@@ -16,6 +16,7 @@ use core::ops::Range;
 use core::slice;
 use core::sync::atomic::{
     AtomicBool,
+    AtomicPtr,
     AtomicU32,
     AtomicU64,
     Ordering, //
@@ -223,6 +224,93 @@ pub(crate) const IOVA_KERN_GPU_BUFMGR_HIGH: u64 = 0xffffffaeffff0000;
 /// Timeout for entering the halt state after a fault or request.
 const HALT_ENTER_TIMEOUT: Delta = Delta::from_millis(100);
 
+/// The run bit of an ASC's CPU control word.
+const SLEEP_ASC_RUN: u32 = 0x10;
+
+/// What parks the firmware at the commit of a firmware-driven sleep.
+pub(crate) struct SleepCommit {
+    rtk: *mut kernel::bindings::apple_rtkit,
+    control: *mut core::ffi::c_void,
+    ran: bool,
+    ret: core::ffi::c_int,
+}
+
+/// Interrupts off, one CPU, every refusal behind it: what `apple_rtkit_sleep_stop()` does,
+/// polled. It can't refuse: the sleep goes on whatever it returns.
+#[cfg(CONFIG_APPLE_SOC_SLEEP)]
+unsafe extern "C" fn sleep_commit_stop(data: *mut core::ffi::c_void) -> core::ffi::c_int {
+    // SAFETY: `data` is the `SleepCommit` registered with this callback, allocated until
+    // `sleep_commit_unregister()` has returned.
+    let c = unsafe { &mut *data.cast::<SleepCommit>() };
+    let mut us = 0u32;
+
+    c.ran = true;
+    // SAFETY: `rtk` and `control` belong to the bound GPU, which the PM core keeps bound
+    // across the sleep.
+    unsafe {
+        c.ret = kernel::bindings::apple_rtkit_sleep_idle_polled(c.rtk, c.control, &mut us);
+        kernel::bindings::apple_rtkit_mailbox_recv_off(c.rtk);
+        // Twice, each time from what it reads back.
+        for _ in 0..2 {
+            let ctl = kernel::bindings::readl(c.control);
+            kernel::bindings::writel(ctl & !SLEEP_ASC_RUN, c.control);
+        }
+    }
+    c.ret
+}
+
+/// Leaves the firmware's stop to the commit of the sleep under way.
+///
+/// # Safety
+///
+/// `dev` must be the bound GPU device, and `data` must stay allocated until
+/// [`sleep_commit_unregister`] has returned.
+#[cfg(CONFIG_APPLE_SOC_SLEEP)]
+unsafe fn sleep_commit_register(
+    dev: *mut kernel::bindings::device,
+    data: *mut SleepCommit,
+) -> core::ffi::c_int {
+    // SAFETY: Per the caller.
+    let ret =
+        unsafe { apple_sleep_coproc_register_first(dev, Some(sleep_commit_stop), data.cast()) };
+    if ret == 0 {
+        // SAFETY: Registered just above.
+        unsafe { apple_sleep_coproc_set_ready(dev, true) };
+    }
+    ret
+}
+
+/// Takes the stop back. Returns whether the commit ran it.
+///
+/// # Safety
+///
+/// `dev` must have been registered with [`sleep_commit_register`].
+#[cfg(CONFIG_APPLE_SOC_SLEEP)]
+unsafe fn sleep_commit_unregister(dev: *mut kernel::bindings::device) -> bool {
+    // SAFETY: Per the caller.
+    let stopped = unsafe { apple_sleep_coproc_stopped(dev) };
+    // SAFETY: Per the caller.
+    unsafe { apple_sleep_coproc_unregister(dev) };
+    stopped
+}
+
+#[cfg(not(CONFIG_APPLE_SOC_SLEEP))]
+unsafe fn sleep_commit_register(
+    _dev: *mut kernel::bindings::device,
+    _data: *mut SleepCommit,
+) -> core::ffi::c_int {
+    ENODEV.to_errno()
+}
+
+#[cfg(not(CONFIG_APPLE_SOC_SLEEP))]
+unsafe fn sleep_commit_unregister(_dev: *mut kernel::bindings::device) -> bool {
+    false
+}
+
+/// How long submissions in flight get to finish before a sleep, and how often they are polled.
+const SLEEP_SUSPEND_DRAIN_MS: i64 = 500;
+const SLEEP_DRAIN_POLL_MS: i64 = 5;
+
 /// Minimum interval between GPU fault / timeout / channel-error reports.
 ///
 /// Each report is a dozen-odd error lines, and a single misbehaving client can
@@ -403,6 +491,9 @@ pub(crate) struct GpuManager {
     /// The firmware's timestamp aperture in the kernel VM, where timestamp buffers are bound.
     timestamp_range: Range<u64>,
     crashed: AtomicBool,
+    sleep_parked: AtomicBool,
+    /// What the commit of the sleep under way parks the firmware with, null when none.
+    sleep_commit: AtomicPtr<SleepCommit>,
     /// Set once the over-limit firmware-private garbage was reported as held.
     garbage_held: AtomicBool,
     #[pin]
@@ -515,6 +606,21 @@ pub(crate) trait Gpu: Send + Sync {
     fn ids(&self) -> &SequenceIDs;
     /// Check whether the GPU is crashed
     fn is_crashed(&self) -> bool;
+    /// Whether the firmware can be parked for a firmware-driven sleep and restarted after it.
+    fn sleep_supported(&self) -> bool {
+        false
+    }
+    /// Parks the firmware and stops its CPU, with user space frozen and before the noirq phase.
+    /// `asc_cpu_control` is the mapped CPU control word of the GPU's ASC.
+    fn sleep_suspend(&self, _asc_cpu_control: *mut core::ffi::c_void) -> Result {
+        Err(EBUSY)
+    }
+    /// Whether [`Gpu::sleep_suspend`] left the firmware running for the sleep's commit to park.
+    fn sleep_commit_pending(&self) -> bool {
+        false
+    }
+    /// Restarts a firmware the sleep parked, after a sleep that took its power.
+    fn sleep_resume(&self, _asc_cpu_control: *mut core::ffi::c_void) {}
     /// Fill in the hardware description reported to userspace.
     fn get_params(&self, params: &mut uapi::drm_asahi_params_global) -> Result;
     /// Whether unmapped GPU reads return zero (fault_control programmed into the firmware).
@@ -1247,6 +1353,8 @@ impl GpuManager::ver {
                 sleep_stop <- new_mutex!(None, "sleep_stop"),
                 sleep_sealed: AtomicBool::new(false),
                 crashed: AtomicBool::new(false),
+                sleep_parked: AtomicBool::new(false),
+                sleep_commit: AtomicPtr::new(core::ptr::null_mut()),
                 garbage_held: AtomicBool::new(false),
                 event_manager,
                 stats: stats_snap.clone(),
@@ -1866,6 +1974,146 @@ impl Gpu for GpuManager::ver {
 
     fn is_crashed(&self) -> bool {
         self.crashed.load(Ordering::Relaxed)
+    }
+
+    fn sleep_supported(&self) -> bool {
+        self.cfg.sleep_restart
+    }
+
+    fn sleep_suspend(&self, asc_cpu_control: *mut core::ffi::c_void) -> Result {
+        if !self.sleep_supported() || self.is_crashed() || asc_cpu_control.is_null() {
+            return Err(EBUSY);
+        }
+
+        // Parked for a sleep that was then refused: still down, and this sleep restarts it.
+        if self.sleep_parked.load(Ordering::Acquire) {
+            return Ok(());
+        }
+
+        // User space is frozen, so nothing new is submitted: what the firmware still has in
+        // flight gets SLEEP_SUSPEND_DRAIN_MS to finish, then the sleep is refused.
+        let mut pending = 0u32;
+        for _ in 0..SLEEP_SUSPEND_DRAIN_MS / SLEEP_DRAIN_POLL_MS {
+            pending = self
+                .initdata
+                .globals
+                .with(|raw, _inner| raw.pending_submissions.load(Ordering::Acquire));
+            if pending == 0 {
+                break;
+            }
+            kernel::time::delay::fsleep(Delta::from_millis(SLEEP_DRAIN_POLL_MS));
+        }
+        if pending != 0 {
+            dev_warn!(
+                self.dev.as_ref(),
+                "{} submission(s) still pending: refusing the sleep\n",
+                pending
+            );
+            return Err(EBUSY);
+        }
+
+        // The sleep's commit parks the firmware, past the last refusal: parked here, it would
+        // stay down after a sleep that is then refused.
+        let rtk = {
+            let guard = self.rtkit.lock();
+            (*guard).as_ref().ok_or(ENODEV)?.as_raw()
+        };
+        let commit = KBox::new(
+            SleepCommit {
+                rtk,
+                control: asc_cpu_control,
+                ran: false,
+                ret: 0,
+            },
+            GFP_KERNEL,
+        )?;
+        let data = KBox::into_raw(commit);
+        let pdev: &kernel::platform::Device = self.dev.as_ref();
+        let dev: &kernel::device::Device = pdev.as_ref();
+        let dev = dev.as_raw();
+        // SAFETY: `dev` is this GPU's bound device; `data` stays allocated until
+        // `sleep_resume()` has unregistered the callback.
+        let ret = unsafe { sleep_commit_register(dev, data) };
+        if ret != 0 {
+            // SAFETY: Not registered, so nothing else holds `data`.
+            drop(unsafe { KBox::from_raw(data) });
+            dev_warn!(
+                self.dev.as_ref(),
+                "no stop at the sleep's commit ({}): refusing the sleep\n",
+                ret
+            );
+            return Err(Error::from_errno(ret));
+        }
+        self.sleep_commit.store(data, Ordering::Release);
+        Ok(())
+    }
+
+    fn sleep_commit_pending(&self) -> bool {
+        !self.sleep_commit.load(Ordering::Acquire).is_null()
+    }
+
+    fn sleep_resume(&self, asc_cpu_control: *mut core::ffi::c_void) {
+        let data = self.sleep_commit.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        if !data.is_null() {
+            let pdev: &kernel::platform::Device = self.dev.as_ref();
+            let dev: &kernel::device::Device = pdev.as_ref();
+            let dev = dev.as_raw();
+            // SAFETY: Registered in `sleep_suspend()`; the callback can no longer run.
+            let stopped = unsafe { sleep_commit_unregister(dev) };
+            // SAFETY: Allocated in `sleep_suspend()` and no longer registered.
+            let commit = unsafe { KBox::from_raw(data) };
+            // SAFETY: Reads a global flag word.
+            if !stopped && !commit.ran && !unsafe { kernel::bindings::pm_resume_via_firmware() } {
+                dev_info!(
+                    self.dev.as_ref(),
+                    "sleep refused before the commit: firmware never stopped\n"
+                );
+                return;
+            }
+            if commit.ret != 0 {
+                dev_warn!(
+                    self.dev.as_ref(),
+                    "firmware did not idle at the sleep's commit: {}\n",
+                    commit.ret
+                );
+            }
+            self.sleep_parked.store(true, Ordering::Release);
+        }
+        if !self.sleep_parked.load(Ordering::Acquire) || asc_cpu_control.is_null() {
+            return;
+        }
+        // SAFETY: Reads a global flag word.
+        if !unsafe { kernel::bindings::pm_resume_via_firmware() } {
+            dev_warn!(
+                self.dev.as_ref(),
+                "the sleep was refused with the firmware parked: it stays down until a sleep that happens\n"
+            );
+            return;
+        }
+        self.sleep_parked.store(false, Ordering::Release);
+
+        let ret = {
+            let mut guard = self.rtkit.lock();
+            match guard.as_mut().as_pin_mut() {
+                // SAFETY: As in `sleep_suspend()`.
+                Some(rtk) => unsafe { rtk.sleep_return_with_init(asc_cpu_control) },
+                None => Err(ENODEV),
+            }
+        };
+        match ret {
+            Ok(()) => {
+                let _ = self.kick_firmware();
+            }
+            Err(e) => {
+                dev_err!(
+                    self.dev.as_ref(),
+                    "firmware did not restart after the sleep: {:?}\n",
+                    e
+                );
+                // Nothing answers a job now: fail them as after a firmware crash.
+                self.crashed.store(true, Ordering::Relaxed);
+            }
+        }
     }
 
     fn get_params(&self, params: &mut uapi::drm_asahi_params_global) -> Result {

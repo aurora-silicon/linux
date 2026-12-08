@@ -335,6 +335,7 @@ struct apple_pcie_port {
     int sid_map_sz;
     u32 entries[16];
     void *base, *domain, *np;
+    struct device_node *commit_perst_np;
     bool started, needs_stop;
     unsigned long adopted_slots;
     unsigned irq;
