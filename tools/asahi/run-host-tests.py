@@ -1132,6 +1132,9 @@ SUITES = [
     ('fwabi-ipsw-sweep-method', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py', '--mutation', 'method'], KILL),
     ('fwabi-ipsw-sweep-alloc-size', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py', '--mutation', 'alloc-size'], KILL),
     ('fwabi-ipsw-sweep-version-word', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py', '--mutation', 'version-word'], KILL),
+    ('fwabi-ipsw-sweep-crc-upper-0x', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py', '--mutation', 'crc-upper-0x'], KILL),
+    ('fwabi-ipsw-sweep-word-parens', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py', '--mutation', 'word-parens'], KILL),
+    ('fwabi-ipsw-sweep-word-unreadable', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py', '--mutation', 'word-unreadable'], KILL),
     ('ave-input', AVE_TESTS, ['python3', '-I', '-B', 'run-input.py']),
     ('ave-ipc', AVE_TESTS, ['python3', '-I', '-B', 'run-ipc.py']),
 ]

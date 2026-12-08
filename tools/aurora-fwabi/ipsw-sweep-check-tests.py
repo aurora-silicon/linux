@@ -5,7 +5,8 @@
 Control: the real tree passes against tools/aurora-fwabi/ipsw-sweep.json with
 no failure; a changed loaded-image digest and a constant the sweep has not
 seen are warnings, not failures. Mutations prove each leg is read: a DCP UUID
-edited in the tree, a swept UUID, a DCP method the firmware lacks, a GPU
+edited in the tree, a swept UUID, a changed CRC spelled 0X, a changed GPU
+version word in parentheses, a version word the check cannot read, a DCP method the firmware lacks, a GPU
 allocation size and a GPU version word must each fail.
 
 Usage: tools/aurora-fwabi/ipsw-sweep-check-tests.py [--work DIR] [--mutation NAME]
@@ -55,7 +56,18 @@ SWEEP_MUTATIONS = {
     'alloc-size': bump_sizes,
     'version-word': bump_words,
 }
-TREE_MUTATIONS = {'tree-uuid'}
+# Tree edits in another valid spelling: a changed value must still be read and compared, never dropped.
+TREE_EDITS = {
+    'crc-upper-0x': ('drivers/media/platform/apple/ave/ave.h',
+                     '#define AVE_FW_TEXT_CRC_T6040_26B123 0x416564e5', '#define AVE_FW_TEXT_CRC_T6040_26B123 0X416564E4'),
+    'word-parens': ('drivers/gpu/drm/asahi/g17/fw/m5/initdata.rs',
+                    'COMMON26B123_INITDATA_VERSION_WORD: u64 = 0x0c8b_6339_83a0_04c0;',
+                    'COMMON26B123_INITDATA_VERSION_WORD: u64 = (0x0c8b_6339_83a0_04c1);'),
+    'word-unreadable': ('drivers/gpu/drm/asahi/g17/fw/m5/initdata.rs',
+                        'COMMON26B123_INITDATA_VERSION_WORD: u64 = 0x0c8b_6339_83a0_04c0;',
+                        'COMMON26B123_INITDATA_VERSION_WORD: u64 = 0x0c8b_6339_83a0_04c0 | 0;'),
+}
+TREE_MUTATIONS = {'tree-uuid'} | set(TREE_EDITS)
 
 
 def tree_with(work, rel, text):
@@ -80,6 +92,11 @@ def main():
             text = (ROOT / DISPLAY).read_text()
             assert e['value'] in text
             tree = tree_with(work, DISPLAY, text.replace(e['value'], e['value'][:-1] + ('0' if e['value'][-1] != '0' else '1')))
+        elif a.mutation in TREE_EDITS:
+            rel, old, new = TREE_EDITS[a.mutation]
+            text = (ROOT / rel).read_text()
+            assert old in text, f'{a.mutation}: {old} not in {rel}'
+            tree = tree_with(work, rel, text.replace(old, new))
         fails, warns, n_id, n_tab, n_gpu = chk.check(tree, sweep)
         assert not fails, f'{len(fails)} failure(s), first: {fails[0]}'
         if a.mutation:

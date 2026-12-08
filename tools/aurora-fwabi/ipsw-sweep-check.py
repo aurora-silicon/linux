@@ -43,6 +43,16 @@ def num(x):
     return int(x.replace('_', ''), 0)
 
 
+def lit(text):
+    """The value of an integer literal however it is spelled: 0x or 0X, digit separators, C/Rust suffixes
+    (U, L, ULL, u64), wrapping parentheses. None if it is not a single literal."""
+    t = re.sub(r'\s+', '', text)
+    while t.startswith('(') and t.endswith(')'):
+        t = t[1:-1]
+    m = re.fullmatch(r'(0[xX][0-9a-fA-F_]+|\d[\d_]*)(?:[uUlL]{0,3}|[ui](?:8|16|32|64|128|size))', t)
+    return int(m[1].replace('_', '').lower(), 0) if m else None
+
+
 def files(tree):
     for d in SCAN:
         for p in sorted((tree / d).rglob('*')):
@@ -75,19 +85,20 @@ def identity(tree):
     for rel, t in files(tree):
         for m in UUID.finditer(t):
             add('uuid', rel, name_at(t, m.start()), m[1].upper())
-        for m in re.finditer(r'#define\s+(AVE_FW_TEXT_CRC_\w+)\s+(0x[0-9a-fA-F]{8})', t):
-            add('ave-crc', rel, m[1], f'0x{int(m[2], 16):08x}')
-        for m in re.finditer(r'\[\s*((?:0x[0-9a-fA-F]{2}\s*,\s*){31}0x[0-9a-fA-F]{2})\s*,?\s*\]', t):
+        for m in re.finditer(r'#define\s+(AVE_FW_TEXT_CRC_\w+)[ \t]+([^\n]*)', t):
+            v = lit(re.sub(r'/\*.*?\*/|//.*', '', m[2]))
+            add('ave-crc', rel, m[1], f'0x{v:08x}' if v is not None else f'unreadable: {m[2].strip()}')
+        for m in re.finditer(r'\[\s*((?:0[xX][0-9a-fA-F]{2}\s*,\s*){31}0[xX][0-9a-fA-F]{2})\s*,?\s*\]', t):
             before = t[max(0, m.start() - 1200):m.start()]
             if not re.search(r'sha256|digest', before[-300:], re.I):
                 continue   # keys, test vectors, page lists
             if re.search(r'Template\s*=\s*Template\s*\{', before[-400:]):
                 continue   # self-check of a generated board-data template
             nm = re.findall(r'name:\s*"([^"]+)"', before) or re.findall(r'(?:const|static)\s+(?:mut\s+)?(\w+)', before)
-            add('gpu-sha256', rel, nm[-1] if nm else '?', ''.join(re.findall(r'0x([0-9a-fA-F]{2})', m[1])).lower())
+            add('gpu-sha256', rel, nm[-1] if nm else '?', ''.join(re.findall(r'0[xX]([0-9a-fA-F]{2})', m[1])).lower())
         if rel.startswith('drivers/accel/ane/'):
             for m in re.finditer(r'static\s+const\s+u8\s+(\w*(?:pin|code)\w*)\s*\[\s*\]\s*=\s*\{(.*?)\};', t, re.S):
-                by = re.findall(r'0x([0-9a-fA-F]{2})', m[2])
+                by = re.findall(r'0[xX]([0-9a-fA-F]{2})', m[2])
                 if len(by) >= 8:
                     add('ane-pin', rel, m[1], ''.join(by).lower())
     return out
@@ -116,9 +127,11 @@ def gpu_abi(tree):
         if not rel.startswith('drivers/gpu/drm/asahi/'):
             continue
         for m in re.finditer(r'const\s+(ABI_ALLOCATION_SIZES\w*)\s*:\s*\[[^\]]*\]\s*=\s*\[(.*?)\];', t, re.S):
-            arrs[m[1]] = [num(x) for x in re.findall(r'0x[0-9a-fA-F_]+|\b\d+\b', re.sub(r'//[^\n]*', '', m[2]))]
-        for m in re.finditer(r'const\s+(\w*VERSION_WORD\w*)\s*:\s*u64\s*=\s*(0x[0-9a-fA-F_]+)', t):
-            words[m[1]] = num(m[2])
+            items = [x for x in re.sub(r'//[^\n]*|/\*.*?\*/', '', m[2], flags=re.S).split(',') if x.strip()]
+            vals = [lit(x) for x in items]
+            arrs[m[1]] = None if None in vals else vals   # None: declared but not readable
+        for m in re.finditer(r'const\s+(\w*VERSION_WORD\w*)\s*:\s*u64\s*=\s*([^;]+);', t):
+            words[m[1]] = lit(m[2])
     return arrs, words
 
 
@@ -133,6 +146,10 @@ def check(tree, sweep):
         known = stored.get(key, {})
         new, gone = vals - set(known), set(known) - vals
         where = f'{key[1]} {key[2]}'
+        bad = {v for v in new if v.startswith('unreadable')}
+        if bad:
+            (fails if known else warns).append(f'{key[0]} {where}: declared, but its value is not readable: {sorted(bad)}')
+            new -= bad
         if new and gone:
             loaded = all(known[g]['verdict'].startswith('LOADED') for g in gone)
             (warns if loaded else fails).append(
@@ -155,6 +172,11 @@ def check(tree, sweep):
     arrs, words = gpu_abi(tree)
     comp_sizes = {(b, c): r['sizes'] for b, chips in sweep['gpu_abi'].items() for c, r in chips.items() if r.get('sizes')}
     comp_words = {w for chips in sweep['gpu_abi'].values() for r in chips.values() for w in r.get('version_words', [])}
+    for name, v in sorted(list(arrs.items()) + list(words.items())):
+        if v is None:   # a declaration the check cannot read is never skipped silently
+            (fails if name in sweep['gpu_matched'] else warns).append(f'{name}: declared, but its value is not readable')
+    arrs = {k: v for k, v in arrs.items() if v is not None}
+    words = {k: v for k, v in words.items() if v is not None}
     for name, v in sorted(arrs.items()):
         hit = [f'{b}/{c}' for (b, c), s in comp_sizes.items() if s == v]
         if not hit:
