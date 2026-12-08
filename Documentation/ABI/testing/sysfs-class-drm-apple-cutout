@@ -23,3 +23,14 @@ Description:
 		Present and reads 1 when the panel describes a built-in camera
 		in the bezel above the active pixels and has no cutout. An
 		absent file means the connector does not describe such a camera.
+
+What:		/sys/class/drm/cardN-eDP-M/capture_privacy_indicator
+Date:		December 2026
+Contact:	dri-devel@lists.freedesktop.org
+Description:
+		Present and reads "kernel" when the kernel itself draws the
+		camera and microphone capture indicator on this built-in panel,
+		above the planes userspace commits, for every built-in capture
+		device. A desktop that draws its own
+		capture indicator should not draw it on such a connector. An
+		absent file means the kernel draws none there.
