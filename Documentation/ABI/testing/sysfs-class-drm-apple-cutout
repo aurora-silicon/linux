@@ -33,4 +33,6 @@ Description:
 		above the planes userspace commits, for every built-in capture
 		device. A desktop that draws its own
 		capture indicator should not draw it on such a connector. An
-		absent file means the kernel draws none there.
+		absent file only means the kernel does not cover every built-in
+		capture device there: it may still draw the indicator for some
+		of them, such as the camera alone.
