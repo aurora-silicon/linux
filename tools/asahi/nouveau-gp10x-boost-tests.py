@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Host tests for the GP10x sustained-boost cap and graduated thermal control."""
+
+import argparse
+from pathlib import Path
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def extract_func(path, signature):
+    lines = path.read_text().splitlines(keepends=True)
+    matches = [i for i, l in enumerate(lines) if l.startswith(signature)]
+    assert len(matches) == 1, f"expected 1 match for {signature!r} in {path}, got {len(matches)}"
+    s = matches[0]
+    if s > 0 and lines[s - 1].startswith("static "):
+        s -= 1
+    e = next(i for i in range(s + 1, len(lines)) if lines[i] == "}\n")
+    return "".join(lines[s:e + 1])
+
+
+def mutate(code, name):
+    if name == "react-only-at-limit":
+        old = "\tint soft_c = clk->therm_throttle_c - clk->therm_hyst_c;"
+        new = "\tint soft_c = clk->therm_throttle_c;"
+    elif name == "drop-recovery":
+        old = "\t\tclk->therm_cap_khz = min(clk->hw_max_khz,\n\t\t\t\t\t clk->therm_cap_khz + GP100_THERM_STEP_KHZ);"
+        new = "\t\t/* mutated: no recovery */"
+    elif name == "sustained-at-base":
+        old = "\t\tcap = clk->base.boost_khz;"
+        new = "\t\t/* mutated: rated boost ignored */"
+    elif name == "step-while-idle":
+        old = "\t\tif (clk->cur_khz && clk->cur_khz + GP100_THERM_STEP_KHZ < ref_khz)\n\t\t\treturn;"
+        new = "\t\t/* mutated: steps while idle */"
+    elif name == "drop-floor":
+        old = "\t\t\t\t     : floor_khz;"
+        new = "\t\t\t\t     : 0;"
+    else:
+        raise ValueError(f"unknown mutation: {name}")
+    assert old in code, f"{name}: mutation target missing"
+    return code.replace(old, new, 1)
+
+
+HARNESS_HEAD = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef int64_t s64;
+
+#define min(a, b) ((a) < (b) ? (a) : (b))
+#define HZ 100
+#define DEFINE_RATELIMIT_STATE(n, i, b) int n = 0
+#define __ratelimit(s) ((void)(s), 0)
+#define nvkm_info(s, ...) ((void)(s))
+#define GP100_GPC2CLK_MIN_KHZ 400000
+#define GP100_THERM_STEP_KHZ 50000U
+
+struct nvkm_subdev { int dummy; };
+struct nvkm_clk { struct nvkm_subdev subdev; u32 base_khz; u32 boost_khz; };
+struct gp100_clk {
+	struct nvkm_clk base;
+	u32 sppll0_khz;
+	u32 hw_max_khz;
+	u32 base_gpc_khz;
+	u32 cur_khz;
+	int therm_throttle_c;
+	int therm_hyst_c;
+	u32 therm_cap_khz;
+};
+"""
+
+HARNESS_TESTS = r"""
+/* GTX 1080 (GP104, VBIOS 86.04.60.00.73) values: GPC2CLK kHz. */
+#define SPPLL0   1620000U
+#define BASE     3214000U
+#define BOOST    3467000U
+#define HWMAX    3492000U
+
+static struct gp100_clk mk(void)
+{
+	struct gp100_clk c = {0};
+
+	c.sppll0_khz = SPPLL0;
+	c.hw_max_khz = HWMAX;
+	c.base_gpc_khz = BASE;
+	c.base.base_khz = BASE;
+	c.base.boost_khz = BOOST;
+	c.cur_khz = HWMAX;
+	c.therm_throttle_c = 83;
+	c.therm_hyst_c = 2;
+	return c;
+}
+
+static void test_sustained_cap(void)
+{
+	struct gp100_clk c = mk();
+
+	assert(gp100_clk_sustained_cap_khz(&c) == BOOST);
+	c.hw_max_khz = 3400000;			/* ceiling below boost */
+	assert(gp100_clk_sustained_cap_khz(&c) == 3400000);
+	c = mk();
+	c.base.boost_khz = 0;			/* no boost entry */
+	assert(gp100_clk_sustained_cap_khz(&c) == BASE);
+	c.base.boost_khz = BASE - 1000;		/* boost below base: ignore */
+	assert(gp100_clk_sustained_cap_khz(&c) == BASE);
+	c = mk();
+	c.base_gpc_khz = 0;			/* no valid base: SPPLL0 only */
+	assert(gp100_clk_sustained_cap_khz(&c) == SPPLL0);
+}
+
+static void test_therm_steps(void)
+{
+	struct gp100_clk c = mk();
+	u32 floor = gp100_clk_lowest_opp_khz(SPPLL0);
+	int i;
+
+	gp100_clk_update_therm_cap_locked(&c, 60);
+	assert(c.therm_cap_khz == HWMAX);	/* lazily initialised, no throttle */
+
+	gp100_clk_update_therm_cap_locked(&c, 81);	/* limit - hyst */
+	assert(c.therm_cap_khz == HWMAX - GP100_THERM_STEP_KHZ);
+	gp100_clk_update_therm_cap_locked(&c, 80);	/* deadband: hold */
+	assert(c.therm_cap_khz == HWMAX - GP100_THERM_STEP_KHZ);
+	gp100_clk_update_therm_cap_locked(&c, 79);	/* two bands below: up */
+	assert(c.therm_cap_khz == HWMAX);
+	gp100_clk_update_therm_cap_locked(&c, 70);	/* never above HW max */
+	assert(c.therm_cap_khz == HWMAX);
+
+	/* Hot but idle (cap not binding): hold, never strand load at floor. */
+	c.cur_khz = 405000;
+	for (i = 0; i < 100; i++)
+		gp100_clk_update_therm_cap_locked(&c, 82);
+	assert(c.therm_cap_khz == HWMAX);
+
+	/* Running against the cap (within one step after PLL snapping). */
+	c.cur_khz = HWMAX - 20000;
+	gp100_clk_update_therm_cap_locked(&c, 82);
+	assert(c.therm_cap_khz == HWMAX - GP100_THERM_STEP_KHZ);
+
+	/* A failed sensor read leaves the cap alone (planner fails safe). */
+	gp100_clk_update_therm_cap_locked(&c, -19);
+	assert(c.therm_cap_khz == HWMAX - GP100_THERM_STEP_KHZ);
+
+	/* Never below the lowest selectable operating point. */
+	for (i = 0; i < 200; i++) {
+		c.cur_khz = c.therm_cap_khz;
+		gp100_clk_update_therm_cap_locked(&c, 95);
+	}
+	assert(floor && c.therm_cap_khz == floor);
+
+	/* No hardware ceiling: controller inert. */
+	c = mk();
+	c.hw_max_khz = 0;
+	gp100_clk_update_therm_cap_locked(&c, 95);
+	assert(c.therm_cap_khz == 0);
+}
+
+/*
+ * Closed loop against a first-order thermal model of a 2-slot cooler:
+ * P = P_idle + k * f * V(f)^2, dT/dt = (P - G * (T - T_amb)) / C, 1 s ticks,
+ * C = 400 J/C (about 1 kg of aluminium/copper heatsink).
+ * The plant clock follows min(demand, therm_cap, sustained_cap).
+ */
+static double plant_power(u32 khz)
+{
+	double f = khz / 2000.0;		/* core MHz */
+	double v = 0.625 + (f - 600.0) * (1.05 - 0.625) / (1750.0 - 600.0);
+
+	if (v < 0.625)
+		v = 0.625;
+	return 25.0 + 0.0662 * f * v * v;	/* ~153 W at 1733 MHz/1.05 V */
+}
+
+static int run_loop(double g_w_per_c, int secs, double *t_peak, u32 *khz_end)
+{
+	struct gp100_clk c = mk();
+	double t = 45.0, peak = 0;
+	u32 cap = gp100_clk_sustained_cap_khz(&c);
+	int s;
+
+	for (s = 0; s < secs; s++) {
+		u32 want = HWMAX;
+		u32 khz;
+
+		gp100_clk_update_therm_cap_locked(&c, (int)t);
+		khz = min(want, cap);
+		if (c.therm_cap_khz)
+			khz = min(khz, c.therm_cap_khz);
+		c.cur_khz = khz;
+		t += (plant_power(khz) - g_w_per_c * (t - 25.0)) / 400.0;
+		if (t > peak)
+			peak = t;
+	}
+	*t_peak = peak;
+	*khz_end = c.cur_khz;
+	return 0;
+}
+
+static void test_closed_loop(void)
+{
+	double peak;
+	u32 khz;
+
+	/* Good airflow: equilibrium well below the limit, full rated boost. */
+	run_loop(4.0, 600, &peak, &khz);
+	assert(peak < 81.0);
+	assert(khz == BOOST);
+
+	/* Starved airflow: hold below the rated limit, no cliff to SPPLL0. */
+	run_loop(1.9, 600, &peak, &khz);
+	assert(peak < 83.0);
+	assert(khz > SPPLL0 && khz < BOOST);
+}
+
+int main(void)
+{
+	test_sustained_cap();
+	test_therm_steps();
+	test_closed_loop();
+	puts("PASS: all nouveau GP10x boost/thermal host tests");
+	return 0;
+}
+"""
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--mutation", choices=("react-only-at-limit",
+                                               "drop-recovery",
+                                               "sustained-at-base",
+                                               "step-while-idle",
+                                               "drop-floor"))
+    args = parser.parse_args()
+    args.out.mkdir(parents=True, exist_ok=True)
+
+    clk_c = ROOT / "drivers/gpu/drm/nouveau/nvkm/subdev/clk/gp100.c"
+    funcs = "\n".join([
+        extract_func(clk_c, "gp100_clk_lowest_opp_khz(u32 sppll0_khz)\n"),
+        extract_func(clk_c, "gp100_clk_sustained_cap_khz("),
+        extract_func(clk_c, "gp100_clk_update_therm_cap_locked("),
+    ])
+    if args.mutation:
+        funcs = mutate(funcs, args.mutation)
+
+    src = args.out / "test_gp10x_boost.c"
+    src.write_text(HARNESS_HEAD + "\n" + funcs + "\n" + HARNESS_TESTS)
+
+    for cc in ("clang", "gcc"):
+        exe = args.out / f"test_gp10x_boost_{cc}"
+        cmd = [cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+               "-Wno-unused-function", "-Wno-sign-compare",
+               "-Wno-unused-variable",
+               "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+               "-O1", "-g", str(src), "-o", str(exe), "-lm"]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0:
+            sys.stderr.write(f"COMPILE FAIL ({cc}):\n{r.stderr}\n")
+            return 1
+        r = subprocess.run([str(exe)], capture_output=True, text=True)
+        sys.stdout.write(r.stdout)
+        sys.stderr.write(r.stderr)
+        if r.returncode != 0:
+            return r.returncode
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
