@@ -10405,7 +10405,7 @@ static int atcphy_suspend(struct device *dev)
 	 * common epoch here once DWC3 and DCP have stopped.
 	 */
 	if (atcphy->t8132_common_owned &&
-	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE &&
+	    pm_suspend_target_state == PM_SUSPEND_MEM &&
 	    !atcphy->t8132_failed && !atcphy->dwc3_running &&
 	    !atcphy->cio_powered && !atcphy_mode_is_cio(atcphy->mode) &&
 	    !atcphy->pipe_pending &&
