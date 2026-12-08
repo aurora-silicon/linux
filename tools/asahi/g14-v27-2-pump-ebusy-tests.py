@@ -57,6 +57,9 @@ def extract_line(source, prefix):
 
 def build_harness(mutation=None):
     g14_src = (ASAHI / 'g14_v27_2.rs').read_text()
+    # The CLPC cap's ceiling steps, as production computes them.
+    clpc_ceiling_fn = extract_item((ASAHI / 'g14_v27_2_abi.rs').read_text(),
+                                   'pub(crate) const fn clpc_ceiling(').replace('pub(crate) ', 'pub ', 1)
     v27_2_src = (ASAHI / 'gpu/v27_2.rs').read_text()
 
     # Structural assertions on production sources.
@@ -113,6 +116,28 @@ def build_harness(mutation=None):
         'stop': extract_item(rt_impl, '    pub(crate) fn stop(&self) {'),
     }
 
+
+    # Retirement stamps (render_stamps, publish_render_stamps) have their own tests
+    # (g14-v27-2-abi-tests.rs); this harness keeps the user destinations as before.
+    _old_ts = """        let user_timestamps = packet.render_timestamp_addresses(index);
+        let mut timestamps = [[0; 2]; 2];
+        for dm in [TILER, FRAGMENT] {
+            if user_timestamps[dm] != [0; 2] {
+                timestamps[dm] = g14_v27_2_abi::redirect_render_stamps(
+                    user_timestamps[dm], state.render_stamps.take(slots[dm])?);
+            }
+        }
+"""
+    assert _old_ts in rt_methods['publish_render']
+    rt_methods['publish_render'] = rt_methods['publish_render'].replace(
+        _old_ts, '        let timestamps = packet.render_timestamp_addresses(index);\n', 1)
+    _old_pub = """            if flight.doomed.is_none() {
+                self.publish_render_stamps(state, &flight);
+            }
+"""
+    assert _old_pub in rt_methods['retire_render_head']
+    rt_methods['retire_render_head'] = rt_methods['retire_render_head'].replace(_old_pub, '', 1)
+
     # Verify publish_render checks ring room before calling queue.prepare().
     check_pos = rt_methods['publish_render'].index('check_render(')
     prep_pos = rt_methods['publish_render'].index('queue.prepare(')
@@ -164,6 +189,14 @@ def build_harness(mutation=None):
         old = '        state.root.check_render()?;\n'
         assert old in rt_methods['publish_render']
         rt_methods['publish_render'] = rt_methods['publish_render'].replace(old, '', 1)
+    elif mutation == 'early-empty-retire':
+        old = '        if !state.accepting { return Err(ENODEV); }\n'
+        assert old in rt_methods['submit']
+        rt_methods['submit'] = rt_methods['submit'].replace(
+            old,
+            old + '        if packet.commands.is_empty() { drop(guard); packet.retired(); return Ok(()); }\n',
+            1,
+        )
     elif mutation == 'keep-ebusy-wait-on-urgent-front':
         old = '        if at == 0 {\n            state.waiting_ring = None;\n        }\n'
         assert old in rt_methods['submit']
@@ -232,6 +265,8 @@ macro_rules! container_of {{
 macro_rules! dev_err {{ ($dev:expr, $($t:tt)*) => {{ {{ let _ = $dev; }} }}; }}
 macro_rules! dev_warn {{ ($dev:expr, $($t:tt)*) => {{ {{ let _ = $dev; }} }}; }}
 macro_rules! dev_info {{ ($dev:expr, $($t:tt)*) => {{ {{ let _ = $dev; }} }}; }}
+macro_rules! dev_dbg {{ ($dev:expr, $($t:tt)*) => {{ {{ let _ = $dev; }} }}; }}
+mod device {{ pub type Device = (); }}
 
 static NOW_US: AtomicI64 = AtomicI64::new(1_000_000);
 
@@ -530,6 +565,9 @@ mod gpu {{
         pub render_done_flags: Arc<[AtomicBool; 2]>,
         pub render_stamps: Arc<[AtomicU32; 2]>,
         pub render_targets: [AtomicU32; 2],
+        /// The Globals performance ceiling (`set_perf_ceiling`) and how often it was written.
+        pub ceiling: AtomicU32,
+        pub ceiling_writes: AtomicU32,
         pub render_announced: [Arc<AtomicBool>; 2],
         pub check_compute_err: Option<Error>,
         pub check_render_err: Option<Error>,
@@ -546,6 +584,8 @@ mod gpu {{
                 render_done_flags: Arc::new([AtomicBool::new(false), AtomicBool::new(false)]),
                 render_stamps: Arc::new([AtomicU32::new(0), AtomicU32::new(0)]),
                 render_targets: [AtomicU32::new(0), AtomicU32::new(0)],
+                ceiling: AtomicU32::new(8),
+                ceiling_writes: AtomicU32::new(0),
                 render_announced: [Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false))],
                 check_compute_err: None,
                 check_render_err: None,
@@ -554,6 +594,12 @@ mod gpu {{
             }}
         }}
         pub fn drain(&self) -> Result {{ Ok(()) }}
+        pub fn top_pstate(&self) -> u32 {{ 8 }}
+        pub fn set_perf_ceiling(&self, state: u32) -> Result {{
+            self.ceiling.store(state, Ordering::SeqCst);
+            self.ceiling_writes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }}
         pub fn queue(&self) -> (QueueInfo, event::EventValue) {{
             (
                 QueueInfo {{ slot: 0, compute_state: 0 }},
@@ -989,6 +1035,7 @@ impl DelayedWork {{
 {vm_failed_fn}
 
 mod g14_v27_2_abi {{
+{clpc_ceiling_fn}
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     pub enum TimeoutAction {{
         FailAll,
@@ -1038,6 +1085,7 @@ enum FragmentFlight {{
 
 struct RenderFlight {{
     packet: Arc<Packet>,
+    index: usize,
     publication_error: Option<Error>,
     last: bool,
     bind: mmu::VmBind,
@@ -1048,6 +1096,20 @@ struct RenderFlight {{
     fragment: FragmentFlight,
     started: Instant<Monotonic>,
     doomed: Option<Error>,
+}}
+
+
+/// The CLPC low-power GPU cap (`ClpcCap` in g14_v27_2.rs), with its level set by the test.
+struct ClpcCap {{
+    active: Arc<AtomicBool>,
+    level: Arc<AtomicU32>,
+}}
+impl ClpcCap {{
+    fn new() -> Self {{
+        Self {{ active: Arc::new(AtomicBool::new(false)), level: Arc::new(AtomicU32::new(0)) }}
+    }}
+    fn set_active(&self, active: bool) {{ self.active.store(active, Ordering::SeqCst); }}
+    fn level(&self) -> (u32, u32) {{ (self.level.load(Ordering::SeqCst), 6) }}
 }}
 
 struct State {{
@@ -1065,6 +1127,8 @@ struct State {{
     waiting_bind: Option<Instant<Monotonic>>,
     waiting_ring: Option<FirmwareWait>,
     gpu_busy_held: bool,
+    clpc: Option<ClpcCap>,
+    perf_ceiling: u32,
     auto_pm: g14_v27_2_abi::AutoPmState,
     idle_off_allowed: bool,
     published: u64,
@@ -1140,6 +1204,8 @@ impl Runtime {{
                 waiting_bind: None,
                 waiting_ring: None,
                 gpu_busy_held: false,
+                clpc: None,
+                perf_ceiling: 8,
                 auto_pm: g14_v27_2_abi::AutoPmState,
                 idle_off_allowed: false,
                 published: 0,
@@ -1769,6 +1835,42 @@ fn test_doorbell_kick_error_during_ebusy_fails_runtime() {{
     assert!(rt.state.lock().as_ref().unwrap().waiting_ring.is_none());
 }}
 
+fn test_empty_packet_preserves_same_queue_ordering() {{
+    reset_clock();
+    let rt = Runtime::new();
+    let vm = mmu::Vm::new(15);
+
+    // Submit a compute packet A on the queue; hold A unsignalled in flight.
+    let pkt_a = Packet::compute(vm.clone(), 1);
+    assert_eq!(rt.submit(pkt_a.clone()), Ok(()));
+    assert_eq!(pkt_a.outcome(), None);
+
+    // Submit an empty compute packet B behind A on the same queue while A is unsignalled.
+    let pkt_b = Packet::compute(vm.clone(), 0);
+    assert_eq!(rt.submit(pkt_b.clone()), Ok(()));
+    assert_eq!(pkt_b.outcome(), None, "empty packet B must stay unsignalled while A is in flight");
+    rt.service();
+    assert_eq!(pkt_b.outcome(), None, "service() must not retire B before A signals");
+
+    // Signal A and verify B retires strictly after A.
+    {{
+        let g = rt.state.lock();
+        let s = g.as_ref().unwrap();
+        s.root.compute_stamp.store(1, Ordering::SeqCst);
+        s.root.compute_retired.store(1, Ordering::SeqCst);
+    }}
+    rt.service();
+    assert_eq!(pkt_a.outcome(), Some(Ok(())));
+    assert_eq!(pkt_b.outcome(), Some(Ok(())));
+    assert!(pkt_b.guard_released.load(Ordering::SeqCst));
+
+    // Positive control: a standalone empty packet submitted after A signals completes immediately.
+    let pkt_c = Packet::compute(vm.clone(), 0);
+    assert_eq!(rt.submit(pkt_c.clone()), Ok(()));
+    assert_eq!(pkt_c.outcome(), Some(Ok(())));
+    assert!(pkt_c.guard_released.load(Ordering::SeqCst));
+}}
+
 fn test_urgent_packet_preempting_ring_wait_gets_own_deadline() {{
     reset_clock();
     let rt = Runtime::new();
@@ -1891,7 +1993,44 @@ fn test_deferred_fragment_is_published_only_after_a_successful_predecessor() {{
     }}
 }}
 
+fn test_clpc_cap_holds_the_performance_ceiling() {{
+    // The CLPC low-power GPU cap: active follows the busy hold, the Globals ceilings follow
+    // the cap's level (written only on a change), and no cap never writes them.
+    reset_clock();
+    let rt = Runtime::new();
+    {{
+        let mut g = rt.state.lock();
+        let s = g.as_mut().unwrap();
+        s.apply_clpc_cap(&());
+        assert_eq!(s.root.ceiling_writes.load(Ordering::SeqCst), 0, "no cap: nothing written");
+        let cap = ClpcCap::new();
+        let (active, level) = (cap.active.clone(), cap.level.clone());
+        s.clpc = Some(cap);
+        s.apply_clpc_cap(&());
+        assert_eq!(s.root.ceiling_writes.load(Ordering::SeqCst), 0, "level 0 keeps the top state");
+        level.store(3, Ordering::SeqCst);
+        s.apply_clpc_cap(&());
+        assert_eq!(s.root.ceiling.load(Ordering::SeqCst), 4);
+        assert_eq!(s.perf_ceiling, 4);
+        s.apply_clpc_cap(&());
+        assert_eq!(s.root.ceiling_writes.load(Ordering::SeqCst), 1, "unchanged level: no write");
+        level.store(6, Ordering::SeqCst);
+        s.apply_clpc_cap(&());
+        assert_eq!(s.root.ceiling.load(Ordering::SeqCst), 1);
+        level.store(0, Ordering::SeqCst);
+        s.apply_clpc_cap(&());
+        assert_eq!(s.root.ceiling.load(Ordering::SeqCst), 8);
+        assert_eq!(s.root.ceiling_writes.load(Ordering::SeqCst), 3);
+        assert!(!active.load(Ordering::SeqCst));
+        s.ensure_gpu_busy().unwrap();
+        assert!(active.load(Ordering::SeqCst), "busy hold reports activity");
+        s.release_gpu_busy_if_idle();
+        assert!(!active.load(Ordering::SeqCst), "idle release clears it");
+    }}
+}}
+
 fn main() {{
+    test_clpc_cap_holds_the_performance_ceiling();
     test_render_transient_ebusy_precheck_retries_without_prepare_churn();
     test_render_transient_ebusy_after_prepare_unwinds_cleanly();
     test_compute_transient_ebusy_idle_and_running();
@@ -1905,10 +2044,11 @@ fn main() {{
     test_sleep_prepare_and_sleep_complete_during_ebusy_wait();
     test_stop_during_ebusy_wait_no_deadlock();
     test_doorbell_kick_error_during_ebusy_fails_runtime();
+    test_empty_packet_preserves_same_queue_ordering();
     test_urgent_packet_preempting_ring_wait_gets_own_deadline();
     test_render_publishes_early_only_for_same_queue_fragment_waits();
     test_deferred_fragment_is_published_only_after_a_successful_predecessor();
-    println!("g14-v27-2-pump-ebusy-tests: all 16 cases passed");
+    println!("g14-v27-2-pump-ebusy-tests: all 18 cases passed");
 }}
 '''
 

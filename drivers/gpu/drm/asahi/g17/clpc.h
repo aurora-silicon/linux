@@ -9,5 +9,7 @@ void asahi_clpc_gpu_set_busy(struct apple_clpc_gpu *gpu, unsigned int permille);
 void asahi_clpc_gpu_clear_busy(struct apple_clpc_gpu *gpu);
 void asahi_clpc_gpu_set_power_mw(struct apple_clpc_gpu *gpu, unsigned int power_mw);
 unsigned int asahi_clpc_gpu_power_cap(struct apple_clpc_gpu *gpu);
+unsigned int asahi_clpc_gpu_power_cap_level(struct apple_clpc_gpu *gpu,
+					    unsigned int *max_level);
 void asahi_clpc_gpu_put(struct apple_clpc_gpu *gpu);
 #endif

@@ -335,6 +335,15 @@ int main(int argc,char **argv) {
  assert_seg_map(&frame, new_seg->addr);
  assert(!(make_flags1(&ctx, &keep) & VP9_SEG_RESET(1)));
  avd_vp9_done(&ctx, &src, &dst[1].base.vb, VB2_BUF_STATE_DONE);
+ /* Kept feature data reaches the hardware only while segmentation is on. */
+ {struct v4l2_vp9_segmentation *seg = &p->b->cur.seg, saved = *seg;
+  seg->feature_enabled[0] = V4L2_VP9_SEGMENT_FEATURE_ENABLED(V4L2_VP9_SEG_LVL_ALT_Q);
+  seg->feature_data[0][V4L2_VP9_SEG_LVL_ALT_Q] = 50;
+  seg->flags = V4L2_VP9_SEGMENTATION_FLAG_ENABLED;
+  assert(seg_features(&ctx, NULL, 0) == (VP9_FEAT_LVL_ALT_Q_EN(1) | VP9_FEAT_LVL_ALT_Q(50)));
+  seg->flags = 0;
+  assert(!seg_features(&ctx, NULL, 0));
+  *seg = saved;}
  params.seg.flags = 0;
  /* The firmware transport still needs the format's size: smaller and larger frames are refused. */
  params.frame_width_minus_1=959;params.frame_height_minus_1=539;

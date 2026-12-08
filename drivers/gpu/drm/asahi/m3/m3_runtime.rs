@@ -561,8 +561,10 @@ impl Inner {
         for (position,(candidate,start)) in self.pending.iter().enumerate() {
             // Later packets join only render batches, only from their first command, and only
             // for the VM the batch is bound to, while the batch's expected GPU time is within
-            // the budget.
-            if position>0 && !policy::may_join(render,*start,candidate.vm.same(&packet.vm),candidate.urgency==packet.urgency) {break;}
+            // the budget. An empty fence-only packet acts as an ordering barrier.
+            if position>0 && (candidate.commands.is_empty()
+                || !policy::may_join(render,*start,candidate.vm.same(&packet.vm),
+                    candidate.urgency==packet.urgency)) {break;}
             let mut index=*start;
             while index<candidate.commands.len() && entries.len()<limit && same_engine(&candidate.commands[index]) {
                 if render && !policy::within_budget(per_pass,budget,in_flight+entries.len()) {return Ok(entries);}
@@ -622,11 +624,21 @@ impl Inner {
         let mut progress=false;
         while !self.pending.is_empty() && self.state.healthy() {
             while let Some((packet,_))=self.pending.first() {
-                if !vm_failed(packet) {break;}
-                self.fail_front(EIO);
-                progress=true;
+                if vm_failed(packet) {
+                    self.fail_front(EIO);
+                    progress=true;
+                } else if packet.commands.is_empty() {
+                    if !self.active.is_empty() {break;}
+                    if let Ok((packet,_))=self.pending.remove(0) {
+                        packet.retired();
+                        progress=true;
+                    }
+                } else {
+                    break;
+                }
             }
-            if self.pending.is_empty() {break;}
+            if self.pending.is_empty()
+                || self.pending.first().is_some_and(|(p,_)|p.commands.is_empty()) {break;}
             match self.reseed_stamp_epochs() {
                 Ok(true)=>{},
                 Ok(false)=>break,
@@ -1512,7 +1524,7 @@ impl Runtime {
         if !inner.state.healthy() {return Err(EIO);}
         if inner.sleep_held {return Err(EAGAIN);}
         if vm_failed(&packet) {return Err(EIO);}
-        if packet.commands.is_empty() || packet.commands.len()>256 {
+        if packet.commands.len()>256 {
             pr_err!("M3 submit limit: commands={} maximum=256\n",packet.commands.len());
             return Err(E2BIG);
         }

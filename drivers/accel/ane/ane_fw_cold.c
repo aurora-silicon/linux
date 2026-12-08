@@ -13,6 +13,7 @@
 #include <linux/iopoll.h>
 #include <linux/kexec.h>
 #include <linux/list.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/of_address.h>
 #include <linux/of_device.h>
@@ -25,6 +26,7 @@
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <linux/soc/apple/ane.h>
 #include <linux/soc/apple/clpc.h>
 #include <linux/soc/apple/sleep.h>
 #include <linux/suspend.h>
@@ -71,10 +73,25 @@ struct ane_fw_mapping {
 	bool dma_mapped;
 };
 
+struct ane_fw_peer_map {
+	struct list_head node;
+	/* The peer's surface ID; 0 for its rings and networks, freed on detach. */
+	u32 id;
+	u64 dva;
+	size_t size;
+	struct drm_mm_node range;
+	struct page **pages;
+	unsigned int npages;
+	void (*put_surface)(void *ctx, u32 id);
+	void *peer_ctx;
+};
+
 struct ane_fw_backend {
 	struct platform_device *pdev;
 	const struct ane_fw_platform *soc;
 	void __iomem *engine, *pmgr, *gate, *dart[ANE_FW_DARTS];
+	/* The optional "xl" window (soc->xl_reg_size), or NULL. */
+	void __iomem *xl;
 	/* Mapped register windows, for the MMIO trace hook. */
 	struct {
 		void __iomem *base;
@@ -179,6 +196,20 @@ struct ane_fw_backend {
 	/* A power-down outside a sleep: a stuck power word cannot wait for one. */
 	bool runtime_off;
 	u64 recoveries, recover_failures, recover_limited;
+	/*
+	 * The ISP's peer endpoint while attached; peer_maps/peer_stale under
+	 * window_lock, with peer_stale_lock serializing stale drain against
+	 * ane_fw_cold_peer_release() across both b->lock and session.lock paths.
+	 */
+	struct mutex peer_stale_lock;
+	struct apple_ane_peer peer;
+	struct ane_h16_endpoint peer_ep;
+	struct list_head peer_maps;
+	struct list_head peer_stale;
+	struct work_struct peer_work;
+	bool peer_on;
+	u32 peer_mcache;
+	bool peer_mcache_ready;
 };
 
 /* One ANE per SoC. The observer exists before platform driver registration:
@@ -262,6 +293,8 @@ static irqreturn_t ane_fw_irq(int irq, void *data)
 		WRITE_ONCE(b->irq_seq, b->irq_seq + 1);
 	}
 	wake_up(&b->irq_wq);
+	if (READ_ONCE(b->peer_on))
+		queue_work(system_highpri_wq, &b->peer_work);
 	return IRQ_HANDLED;
 }
 
@@ -630,6 +663,7 @@ static int ane_fw_startup(struct ane_fw_backend *b);
 static int ane_fw_first_bringup(struct ane_fw_backend *b);
 static ssize_t ane_fw_stage_action(struct device *dev, const char *buf, size_t count);
 static int ane_fw_rvbar_ready(struct ane_fw_backend *b);
+static void ane_fw_peer_drain_stale(struct ane_fw_backend *b);
 
 /* A power word goes off whole, and off means target, actual and BUSY clear. */
 #define ANE_FW_PS_OFF 0x300
@@ -764,6 +798,7 @@ static int ane_fw_warm_boot(struct ane_fw_backend *b)
 	ret = iommu_attach_device(b->domain, dev);
 	if (ret)
 		return ret;
+	ane_fw_peer_drain_stale(b);
 	ret = ane_fw_dapf(b);
 	if (ret)
 		return ret;
@@ -921,6 +956,7 @@ static int ane_fw_cold_cycle_boot(struct ane_fw_backend *b, bool recover)
 	ret = iommu_attach_device(b->domain, dev);
 	if (ret)
 		return ret;
+	ane_fw_peer_drain_stale(b);
 	ret = ane_fw_dapf(b);
 	if (ret)
 		return ret;
@@ -1905,6 +1941,7 @@ static int ane_fw_pm_event(struct notifier_block *nb, unsigned long event, void 
 	 */
 	if (!retained)
 		return NOTIFY_DONE;
+	event = ane_fw_cold_sleep_event(event, ane_fw_sleep_warm(b));
 	if (event == PM_POST_SUSPEND) {
 		ane_fw_sleep_resume(b);
 		WRITE_ONCE(b->in_sleep, false);
@@ -1949,7 +1986,7 @@ static int ane_fw_pm_event(struct notifier_block *nb, unsigned long event, void 
 		dev_warn_once(&b->pdev->dev, ANE_FW_SLEEP_REFUSED);
 		return NOTIFY_BAD;
 	}
-	/* Hibernation and restore stay refused. */
+	/* With a warm sleep, hibernation and restore stay refused. */
 	if (ane_fw_sleep_refused_cycle(event, retained, true)) {
 		if (event == PM_SUSPEND_PREPARE)
 			ane_fw_sleep_unblock(b);
@@ -2282,6 +2319,460 @@ static void ane_fw_cold_shared_note(void *ctx, const char *event, u64 dva, u64 s
 		event, tag, size, dva);
 }
 
+static int ane_fw_peer_pin_pages(struct ane_fw_peer_map *m, struct sg_table *sgt)
+{
+	struct scatterlist *sg;
+	unsigned int i, n = 0, idx = 0;
+
+	for_each_sgtable_sg(sgt, sg, i)
+		n += DIV_ROUND_UP(sg->offset + sg->length, PAGE_SIZE);
+	if (!n)
+		return 0;
+	m->pages = kvcalloc(n, sizeof(*m->pages), GFP_KERNEL);
+	if (!m->pages)
+		return -ENOMEM;
+	for_each_sgtable_sg(sgt, sg, i) {
+		struct page *page = sg_page(sg);
+		unsigned int cnt = DIV_ROUND_UP(sg->offset + sg->length, PAGE_SIZE);
+
+		for (unsigned int j = 0; j < cnt; j++) {
+			get_page(page + j);
+			m->pages[idx++] = page + j;
+		}
+	}
+	m->npages = idx;
+	return 0;
+}
+
+static void ane_fw_peer_unpin_pages(struct ane_fw_peer_map *m)
+{
+	if (!m->pages)
+		return;
+	for (unsigned int i = 0; i < m->npages; i++)
+		put_page(m->pages[i]);
+	kvfree(m->pages);
+	m->pages = NULL;
+	m->npages = 0;
+}
+
+static void ane_fw_peer_release_backing(struct ane_fw_peer_map *m)
+{
+	if (m->id && m->put_surface) {
+		m->put_surface(m->peer_ctx, m->id);
+		m->id = 0;
+		m->put_surface = NULL;
+		m->peer_ctx = NULL;
+	}
+	ane_fw_peer_unpin_pages(m);
+}
+
+static int ane_fw_peer_map_pages(struct ane_fw_backend *b, u32 id, struct sg_table *sgt,
+				 size_t size, u64 *dva)
+{
+	struct ane_fw_peer_map *m;
+	ssize_t mapped;
+	int ret;
+
+	if (!size || !IS_ALIGNED(size, SZ_16K) || !b->domain)
+		return -EINVAL;
+	m = kzalloc_obj(*m);
+	if (!m)
+		return -ENOMEM;
+	m->id = id;
+	m->size = size;
+	if (id && b->peer.ops && b->peer.ops->put_surface) {
+		m->put_surface = b->peer.ops->put_surface;
+		m->peer_ctx = b->peer.ctx;
+	}
+	ret = ane_fw_peer_pin_pages(m, sgt);
+	if (ret) {
+		kfree(m);
+		return ret;
+	}
+	mutex_lock(&b->window_lock);
+	ret = drm_mm_insert_node_in_range(&b->dva_window, &m->range, size, SZ_16K, 0,
+					  ANE_FW_ALLOC_DVA, ANE_FW_ALLOC_DVA + ANE_FW_WINDOW,
+					  DRM_MM_INSERT_LOW);
+	if (!ret) {
+		m->dva = m->range.start;
+		list_add_tail(&m->node, &b->peer_maps);
+	}
+	mutex_unlock(&b->window_lock);
+	if (ret) {
+		ane_fw_peer_unpin_pages(m);
+		kfree(m);
+		return ret;
+	}
+	mapped = iommu_map_sgtable(b->domain, m->dva, sgt,
+				   IOMMU_READ | IOMMU_WRITE | IOMMU_CACHE);
+	if (mapped != (ssize_t)size) {
+		if (mapped > 0)
+			iommu_unmap(b->domain, m->dva, mapped);
+		mutex_lock(&b->window_lock);
+		list_del(&m->node);
+		drm_mm_remove_node(&m->range);
+		mutex_unlock(&b->window_lock);
+		ane_fw_peer_unpin_pages(m);
+		kfree(m);
+		return mapped < 0 ? mapped : -EIO;
+	}
+	*dva = m->dva;
+	return 0;
+}
+
+static void ane_fw_peer_unmap_one(struct ane_fw_backend *b, struct ane_fw_peer_map *m)
+{
+	if (b->domain)
+		iommu_unmap(b->domain, m->dva, m->size);
+	mutex_lock(&b->window_lock);
+	list_del(&m->node);
+	drm_mm_remove_node(&m->range);
+	mutex_unlock(&b->window_lock);
+	ane_fw_peer_release_backing(m);
+	kfree(m);
+}
+
+static int ane_fw_peer_map(void *ctx, u32 id, u64 *dva, u64 *size)
+{
+	struct ane_fw_backend *b = ctx;
+	struct sg_table *sgt;
+	size_t bytes;
+	int ret;
+
+	if (!b->peer_on || !id)
+		return -ENODEV;
+	ret = b->peer.ops->get_surface(b->peer.ctx, id, &sgt, &bytes);
+	if (ret)
+		return ret;
+	ret = ane_fw_peer_map_pages(b, id, sgt, bytes, dva);
+	if (ret) {
+		if (b->peer.ops->put_surface)
+			b->peer.ops->put_surface(b->peer.ctx, id);
+		return ret;
+	}
+	*size = bytes;
+	dev_dbg(&b->pdev->dev, "H17 peer surface %#x mapped at %#llx, %zx bytes\n",
+		id, *dva, bytes);
+	return 0;
+}
+
+static int ane_fw_peer_unmap(void *ctx, u64 dva)
+{
+	struct ane_fw_backend *b = ctx;
+	struct ane_fw_peer_map *m, *found = NULL;
+
+	mutex_lock(&b->window_lock);
+	list_for_each_entry(m, &b->peer_maps, node) {
+		if (m->id && m->dva == dva) {
+			found = m;
+			break;
+		}
+	}
+	mutex_unlock(&b->window_lock);
+	if (!found)
+		return -ENOENT;
+	dev_dbg(&b->pdev->dev, "H17 peer surface %#x unmapped\n", found->id);
+	ane_fw_peer_unmap_one(b, found);
+	return 0;
+}
+
+/*
+ * Drop peer DVA mappings and any retained backing kept when a detach arrived
+ * while the engine was powered off or could not be quiesced. Caller guarantees
+ * the engine and DARTs are on (with any prior hung firmware already proven
+ * off); peer_stale_lock serializes callback invocation against peer release.
+ */
+static void ane_fw_peer_drain_stale(struct ane_fw_backend *b)
+{
+	LIST_HEAD(stale);
+	struct ane_fw_peer_map *m, *next;
+
+	mutex_lock(&b->peer_stale_lock);
+	mutex_lock(&b->window_lock);
+	list_splice_init(&b->peer_stale, &stale);
+	mutex_unlock(&b->window_lock);
+	list_for_each_entry_safe(m, next, &stale, node) {
+		if (b->domain)
+			iommu_unmap(b->domain, m->dva, m->size);
+		mutex_lock(&b->window_lock);
+		list_del(&m->node);
+		drm_mm_remove_node(&m->range);
+		mutex_unlock(&b->window_lock);
+		ane_fw_peer_release_backing(m);
+		kfree(m);
+	}
+	mutex_unlock(&b->peer_stale_lock);
+}
+
+static void ane_fw_peer_unmap_all(struct ane_fw_backend *b, bool hw_on, bool retain)
+{
+	LIST_HEAD(maps);
+	struct ane_fw_peer_map *m, *next;
+
+	mutex_lock(&b->window_lock);
+	list_splice_init(&b->peer_maps, &maps);
+	mutex_unlock(&b->window_lock);
+	list_for_each_entry_safe(m, next, &maps, node) {
+		list_del(&m->node);
+		if (retain) {
+			/*
+			 * Engine and in-flight DMA could not be proven stopped:
+			 * retain both DART mappings and backing references until
+			 * recovery proves the engine off.
+			 */
+			mutex_lock(&b->window_lock);
+			list_add_tail(&m->node, &b->peer_stale);
+			mutex_unlock(&b->window_lock);
+		} else if (hw_on) {
+			if (b->domain)
+				iommu_unmap(b->domain, m->dva, m->size);
+			mutex_lock(&b->window_lock);
+			drm_mm_remove_node(&m->range);
+			mutex_unlock(&b->window_lock);
+			ane_fw_peer_release_backing(m);
+			kfree(m);
+		} else {
+			ane_fw_peer_release_backing(m);
+			mutex_lock(&b->window_lock);
+			list_add_tail(&m->node, &b->peer_stale);
+			mutex_unlock(&b->window_lock);
+		}
+	}
+}
+
+static void ane_fw_peer_arm(struct ane_fw_backend *b)
+{
+	if (b->irq < 0 || b->soc->irq_role != ANE_FW_IRQ_CHANNELS)
+		return;
+	scoped_guard(spinlock_irqsave, &b->irq_lock) {
+		if (READ_ONCE(b->peer_on) && b->irq_wait && !b->irq_armed) {
+			b->irq_armed = true;
+			enable_irq(b->irq);
+		}
+	}
+}
+
+static void ane_fw_peer_work(struct work_struct *work)
+{
+	struct ane_fw_backend *b = container_of(work, struct ane_fw_backend, peer_work);
+	int ret = 0;
+
+	mutex_lock(b->session.lock);
+	if (b->peer_on)
+		ret = ane_h16_session_service(&b->session);
+	mutex_unlock(b->session.lock);
+	if (ret)
+		dev_err_ratelimited(&b->pdev->dev, "H17 peer service failed, error %d\n", ret);
+	ane_fw_peer_arm(b);
+}
+
+struct device *ane_fw_cold_peer_find(struct device_node *np)
+{
+	struct ane_fw_backend *b = ane_backend;
+
+	if (!b || !b->pdev || b->pdev->dev.of_node != np || !b->session.lock)
+		return NULL;
+	if (READ_ONCE(b->stage) == ANE_STAGE_QUARANTINED)
+		return NULL;
+	get_device(&b->pdev->dev);
+	return &b->pdev->dev;
+}
+
+/*
+ * Power down the engine after a failed peer SET2/UNSET2 while it is still
+ * running, so a hung firmware cannot ring the peer or touch its memory as
+ * the peer tears down next. Caller holds b->session.lock.
+ */
+static void ane_fw_peer_quiesce(struct ane_fw_backend *b)
+{
+	struct device *dev = &b->pdev->dev;
+	bool in_sleep = READ_ONCE(b->in_sleep);
+	int qret;
+
+	if (!in_sleep &&
+	    ane_fw_dart_idle_wait(b, 1000, ANE_FW_HUNG_DRAIN_MS * USEC_PER_MSEC)) {
+		dev_err(dev,
+			"H17 ANE: peer teardown failed with DMA still in flight after %u ms; leaving power on\n",
+			ANE_FW_HUNG_DRAIN_MS);
+		return;
+	}
+	qret = ane_fw_hung_down(b, !in_sleep);
+	if (qret)
+		dev_err(dev, "H17 ANE: failed to power down after peer teardown error (%d)\n",
+			qret);
+}
+
+int ane_fw_cold_peer_attach(struct device *dev, const struct apple_ane_peer *peer,
+			    phys_addr_t *doorbell, u32 *doorbell_value)
+{
+	struct ane_fw_backend *b = ane_backend;
+	const struct ane_fw_platform *soc;
+	struct resource *res;
+	bool armed_peer = false, quiesced = false, retain = false;
+	u64 tx, rx, afpp = 0;
+	u32 mcache = 0;
+	int ret;
+
+	if (!b || !b->pdev || &b->pdev->dev != dev)
+		return -ENODEV;
+	soc = b->soc;
+	if (!peer || !peer->ops || !peer->ops->get_surface || !peer->tx || !peer->rx ||
+	    !peer->ring_size || peer->ring_size > U32_MAX || !peer->doorbell)
+		return -EINVAL;
+	res = platform_get_resource_byname(b->pdev, IORESOURCE_MEM, "engine");
+	if (!soc->peer_doorbell || !res)
+		return -EOPNOTSUPP;
+	/* Keep the engine from runtime-suspending while the peer is attached. */
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0)
+		return ret;
+	ret = ane_h16_session_enter(&b->session, false);
+	if (ret)
+		goto put;
+	if (b->peer_on) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+	ane_fw_peer_drain_stale(b);
+	mcache = b->peer_mcache;
+	b->peer = *peer;
+	ret = ane_fw_peer_map_pages(b, 0, peer->tx, peer->ring_size, &tx);
+	if (!ret)
+		ret = ane_fw_peer_map_pages(b, 0, peer->rx, peer->ring_size, &rx);
+	if (!ret && peer->networks)
+		ret = ane_fw_peer_map_pages(b, 0, peer->networks,
+					    ALIGN(peer->networks_size, SZ_16K), &afpp);
+	if (ret)
+		goto unmap;
+	b->peer_ep = (struct ane_h16_endpoint) {
+		.index = 0,
+		.tx_dva = tx,
+		.tx_size = peer->ring_size,
+		.rx_dva = rx,
+		.rx_size = peer->ring_size,
+		.doorbell = peer->doorbell,
+		.doorbell_value = peer->doorbell_value,
+		.afpp_dva = afpp,
+		.afpp_size = peer->networks ? peer->networks_size : 0,
+		.spill_dsid = peer->networks ? soc->peer_spill_dsid : 0,
+		.mcache_ready = b->peer_mcache_ready,
+	};
+	/* Map requests may follow SET2 at once. */
+	WRITE_ONCE(b->peer_on, true);
+	armed_peer = true;
+	ret = ane_h16_session_peer_set(&b->session, &b->peer_ep, &mcache);
+	if (ret) {
+		if (b->session.quarantined && READ_ONCE(b->powered)) {
+			ane_fw_peer_quiesce(b);
+			quiesced = !READ_ONCE(b->powered);
+			retain = !quiesced;
+		}
+		WRITE_ONCE(b->peer_on, false);
+		goto unmap;
+	}
+	mutex_unlock(b->session.lock);
+	ane_fw_peer_arm(b);
+	*doorbell = res->start + soc->peer_doorbell;
+	*doorbell_value = soc->peer_doorbell_value;
+	dev_info(dev, "H17 peer endpoint set: rings %#llx/%#llx, networks %#llx/%#zx, mcache %#x\n",
+		 tx, rx, afpp, peer->networks ? peer->networks_size : 0, mcache);
+	return 0;
+unmap:
+	ane_fw_peer_unmap_all(b, !quiesced && !retain, retain);
+unlock:
+	mutex_unlock(b->session.lock);
+	if (armed_peer) {
+		if (b->irq >= 0)
+			synchronize_irq(b->irq);
+		cancel_work_sync(&b->peer_work);
+	}
+put:
+	if (quiesced) {
+		pm_runtime_put_sync_suspend(dev);
+	} else {
+		pm_runtime_mark_last_busy(dev);
+		pm_runtime_put_autosuspend(dev);
+	}
+	dev_err(dev, "H17 peer endpoint refused, error %d\n", ret);
+	return ret;
+}
+
+void ane_fw_cold_peer_detach(struct device *dev)
+{
+	struct ane_fw_backend *b = ane_backend;
+	bool hw_on, quiesced = false, retain = false;
+	int ret;
+
+	if (!b || !b->pdev || &b->pdev->dev != dev)
+		return;
+	mutex_lock(b->session.lock);
+	if (!b->peer_on) {
+		mutex_unlock(b->session.lock);
+		return;
+	}
+	/*
+	 * Under the session lock, sleep/park transitions set asleep before
+	 * cutting power; if the engine is already off, defer DART unmaps to
+	 * the next power-up/attach so we never touch powered-off ANE DARTs.
+	 */
+	hw_on = READ_ONCE(b->powered) && !b->session.asleep && !b->session.parked;
+	ret = ane_h16_session_peer_unset(&b->session, &b->peer_ep);
+	/*
+	 * A firmware that did not let go of the endpoint (quarantined now, to
+	 * be recovered) may still ring the peer or touch its surfaces as the
+	 * peer powers down next: stop the engine before releasing mappings, or
+	 * retain the mappings and backing until the engine is proven off.
+	 */
+	if (ret && hw_on) {
+		ane_fw_peer_quiesce(b);
+		quiesced = !READ_ONCE(b->powered);
+		retain = !quiesced;
+		hw_on = false;
+	}
+	WRITE_ONCE(b->peer_on, false);
+	ane_fw_peer_unmap_all(b, hw_on, retain);
+	mutex_unlock(b->session.lock);
+	/* An IRQ that saw the peer may still queue the service. */
+	if (b->irq >= 0)
+		synchronize_irq(b->irq);
+	cancel_work_sync(&b->peer_work);
+	if (quiesced) {
+		pm_runtime_put_sync_suspend(dev);
+	} else {
+		pm_runtime_mark_last_busy(dev);
+		pm_runtime_put_autosuspend(dev);
+	}
+	if (ret)
+		dev_err(dev, "H17 peer endpoint unset failed, error %d%s\n", ret,
+			retain ? " (mappings retained until recovery)" : "");
+	else
+		dev_info(dev, "H17 peer endpoint unset%s\n", hw_on ? "" : " (DART unmap deferred)");
+}
+
+/*
+ * Peer driver is releasing its ANE handle (e.g. remove): drop any stored
+ * put_surface callbacks on retained mappings while keeping the pinned pages
+ * until recovery proves the engine off. peer_stale_lock waits for any
+ * in-flight ane_fw_peer_drain_stale() to finish its callbacks before returning.
+ */
+void ane_fw_cold_peer_release(struct device *dev)
+{
+	struct ane_fw_backend *b = ane_backend;
+	struct ane_fw_peer_map *m;
+
+	if (!b || !b->pdev || &b->pdev->dev != dev)
+		return;
+	mutex_lock(&b->peer_stale_lock);
+	mutex_lock(&b->window_lock);
+	list_for_each_entry(m, &b->peer_stale, node) {
+		m->id = 0;
+		m->put_surface = NULL;
+		m->peer_ctx = NULL;
+	}
+	mutex_unlock(&b->window_lock);
+	mutex_unlock(&b->peer_stale_lock);
+}
+
 static const struct ane_fw_transport_ops ane_fw_ops = {
 	.load64 = ane_fw_load64, .store64 = ane_fw_store64,
 	.read_barrier = ane_fw_rmb, .write_barrier = ane_fw_wmb,
@@ -2289,6 +2780,8 @@ static const struct ane_fw_transport_ops ane_fw_ops = {
 	.now_ns = ane_fw_now, .relax = ane_fw_relax, .pause = ane_fw_pause,
 	.alloc = ane_fw_alloc, .refused = ane_fw_refused,
 	.shared_note = ane_fw_cold_shared_note,
+	.peer_map = ane_fw_peer_map,
+	.peer_unmap = ane_fw_peer_unmap,
 };
 
 /*
@@ -2316,16 +2809,31 @@ static int ane_fw_power(struct ane_fw_backend *b, bool raw_boot)
 	return ret;
 }
 
-static void ane_fw_apply_bridge_ops(struct ane_fw_backend *b)
+static void ane_fw_apply_bridge_table(struct ane_fw_backend *b, void __iomem *base,
+				      const struct ane_fw_bridge_op *ops, unsigned int count)
 {
 	unsigned int i;
 
-	for (i = 0; i < b->soc->bridge_op_count; i++) {
-		const struct ane_fw_bridge_op *op = &b->soc->bridge_ops[i];
-		void __iomem *reg = b->engine + op->offset;
+	for (i = 0; i < count; i++) {
+		void __iomem *reg = base + ops[i].offset;
 
-		ane_wr32(b, ane_fw_bridge_op_apply(ane_rd32(b, reg), op), reg);
+		ane_wr32(b, ane_fw_bridge_op_apply(ane_rd32(b, reg), &ops[i]), reg);
 	}
+}
+
+/*
+ * The engine window's rows, then the xl window's. A SoC with xl rows gets
+ * neither without the xl window: on T6050, leaving the xl rows out made
+ * MobileNetV1 slower than no bridge setup at all.
+ */
+static void ane_fw_apply_bridge_ops(struct ane_fw_backend *b)
+{
+	if (b->soc->xl_bridge_op_count && !b->xl)
+		return;
+	ane_fw_apply_bridge_table(b, b->engine, b->soc->bridge_ops, b->soc->bridge_op_count);
+	if (b->xl)
+		ane_fw_apply_bridge_table(b, b->xl, b->soc->xl_bridge_ops,
+					  b->soc->xl_bridge_op_count);
 }
 
 /*
@@ -2749,6 +3257,59 @@ static int ane_fw_pmu_base(struct ane_fw_backend *b)
 	return ret;
 }
 
+static int ane_fw_reply_check(const u8 *reply, u16 id)
+{
+	if (get_unaligned_le32(reply) || get_unaligned_le16(reply + 4) != id)
+		return -EPROTO;
+	return get_unaligned_le16(reply + 6) ? -EREMOTEIO : 0;
+}
+
+/*
+ * Configure the peer mcache spill DSID once per firmware boot, before any
+ * user client creates a process: sending MCACHE_DSID_SET after a client
+ * process exists leaves it unanswered and quarantines the session.
+ */
+static int ane_fw_peer_mcache_setup(struct ane_fw_backend *b)
+{
+	u8 command[ANE_H16_DSID_SET_SIZE];
+	u16 id;
+	int ret;
+
+	b->peer_mcache = 0;
+	b->peer_mcache_ready = false;
+	if (!b->soc->peer_spill_dsid)
+		return 0;
+
+	ret = ane_h16_mcache_encode(command, ANE_H16_MCACHE_SIZE);
+	if (ret)
+		return ret;
+	id = get_unaligned_le16(command + 4);
+	ret = ane_fw_command(b, ANE_FW_IO, command, ANE_H16_MCACHE_SIZE,
+			     ktime_get_ns() + ANE_FW_TIMEOUT_NS);
+	if (!ret)
+		ret = ane_fw_reply_check(command, id);
+	if (ret)
+		return ret;
+	b->peer_mcache = get_unaligned_le32(command + 8);
+
+	ret = ane_h16_dsid_set_encode(command, ANE_H16_DSID_SET_SIZE, 0,
+				      b->soc->peer_spill_dsid);
+	if (ret)
+		return ret;
+	id = get_unaligned_le16(command + 4);
+	ret = ane_fw_command(b, ANE_FW_IO, command, ANE_H16_DSID_SET_SIZE,
+			     ktime_get_ns() + ANE_FW_TIMEOUT_NS);
+	if (!ret)
+		ret = ane_fw_reply_check(command, id);
+	if (ret)
+		return ret;
+
+	b->peer_mcache_ready = true;
+	dev_info(&b->pdev->dev, "H17 ANE: mcache size %#x, spill DSID %#x\n",
+		 b->peer_mcache, b->soc->peer_spill_dsid);
+	return 0;
+}
+
 static int ane_fw_startup(struct ane_fw_backend *b)
 {
 	static const struct { u16 id, size; } commands[] = {
@@ -2787,7 +3348,7 @@ static int ane_fw_startup(struct ane_fw_backend *b)
 		ane_wr32(b, 1, b->engine + b->soc->scratch + 0x38);
 		ane_wr32(b, 0, b->engine + b->soc->scratch + 0x40);
 	}
-	return 0;
+	return ane_fw_peer_mcache_setup(b);
 }
 
 /* Private program mappings come from the same window as SHAREDMALLOC. */
@@ -3286,6 +3847,8 @@ static void ane_fw_observer_free(struct ane_fw_backend *b)
 		free_irq(b->irq, b);
 	if (b->gate)
 		iounmap(b->gate);
+	if (b->xl)
+		iounmap(b->xl);
 	apple_clpc_ane_put(b->clpc);
 	put_device(&b->pdev->dev);
 	kfree(b);
@@ -3314,7 +3877,7 @@ int ane_fw_staged_init(struct platform_device *pdev, const struct ane_fw_platfor
 	struct ane_fw_backend *b;
 	unsigned int i;
 	u32 dart_phandles[ANE_FW_DARTS];
-	int ret = -EINVAL;
+	int ret = -EINVAL, regs;
 
 	if (ane_backend || !ane_fw_platform_staged(soc) || soc->dapf_count > ANE_FW_DAPF_MAX)
 		return -EOPNOTSUPP;
@@ -3334,9 +3897,15 @@ int ane_fw_staged_init(struct platform_device *pdev, const struct ane_fw_platfor
 	init_waitqueue_head(&b->irq_wq);
 	drm_mm_init(&b->dva_window, ANE_FW_ALLOC_DVA, ANE_FW_WINDOW);
 	mutex_init(&b->window_lock);
+	mutex_init(&b->peer_stale_lock);
 	mutex_init(&b->lock);
 	INIT_LIST_HEAD(&b->mappings);
-	if (of_property_count_strings(np, "reg-names") != soc->reg_count ||
+	INIT_LIST_HEAD(&b->peer_maps);
+	INIT_LIST_HEAD(&b->peer_stale);
+	INIT_WORK(&b->peer_work, ane_fw_peer_work);
+	/* The required windows, and on some SoCs an optional "xl" one after them. */
+	regs = of_property_count_strings(np, "reg-names");
+	if ((regs != soc->reg_count && !(soc->xl_reg_size && regs == soc->reg_count + 1)) ||
 	    of_irq_count(np) != soc->interrupt_count ||
 	    of_count_phandle_with_args(np, "power-domains", "#power-domain-cells") != 1)
 		goto fail;
@@ -3348,6 +3917,17 @@ int ane_fw_staged_init(struct platform_device *pdev, const struct ane_fw_platfor
 		    resource_size(&res) != soc->reg_sizes[i] ||
 		    of_property_read_string_index(np, "reg-names", i, &name) ||
 		    strcmp(name, soc->reg_names[i]))
+			goto fail;
+	}
+	if (regs > soc->reg_count) {
+		struct resource res;
+		const char *name;
+
+		/* Exactly one reg entry per name: none past the "xl" one. */
+		if (of_address_to_resource(np, soc->reg_count, &res) ||
+		    resource_size(&res) != soc->xl_reg_size ||
+		    of_property_read_string_index(np, "reg-names", soc->reg_count, &name) ||
+		    strcmp(name, "xl") || !of_address_to_resource(np, regs, &res))
 			goto fail;
 	}
 	if (of_property_count_u64_elems(np, "apple,dapf-ranges") != soc->dapf_count * 2 ||
@@ -3397,6 +3977,13 @@ int ane_fw_staged_init(struct platform_device *pdev, const struct ane_fw_platfor
 		ret = ane_fw_window(b, 2, b->gate, np, 2);
 	if (ret)
 		goto fail;
+	if (regs > soc->reg_count) {
+		b->xl = of_iomap(np, soc->reg_count);
+		if (!b->xl) {
+			ret = -ENOMEM;
+			goto fail;
+		}
+	}
 	/*
 	 * The marker survives a kexec. Read PMGR (safe in any power state) and
 	 * start only if the ANE CPU and sub-block are still off, never in a
@@ -3511,6 +4098,9 @@ void ane_fw_staged_unbind(struct platform_device *pdev)
 	struct ane_fw_backend *b = ane_backend;
 
 	if (b && b->pdev == pdev) {
+		cancel_work_sync(&b->start);
+		cancel_delayed_work_sync(&b->recover);
+		ane_h16_accel_unplug(&b->session);
 		ane_fw_bind_release(b);
 		if (ane_fw_rpm(b))
 			pm_runtime_dont_use_autosuspend(&pdev->dev);

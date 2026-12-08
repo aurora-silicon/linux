@@ -57,6 +57,10 @@ def ordered_ok(source, *parts):
 def build_c_harness(mutation=None):
     c_src = (G17 / 'sync_input.c').read_text()
     collect_leaf = item(c_src, 'static int collect_leaf(')
+    collect_fences = item(c_src, 'static int collect_fences(')
+    if mutation == 'always-walk-fence':
+        condition = 'dma_fence_is_container(head) || asahi_g17_is_scope(head)'
+        collect_fences = collect_fences.replace(condition, condition + ' || true', 1)
     if mutation == 'no-chain-dedup':
         collect_leaf = collect_leaf.replace(
             'if (coalesce_contexts && status == 0 && leaf->context != 0 &&',
@@ -85,6 +89,8 @@ struct dma_fence {{
 	uint64_t seqno;
 	int status;
 	int refs;
+	bool container;
+	bool scope;
 }};
 
 struct asahi_g17_fence_leaf {{
@@ -117,6 +123,53 @@ static bool dma_fence_is_later(struct dma_fence *f1, struct dma_fence *f2)
 
 {collect_leaf}
 
+static bool dma_fence_is_container(struct dma_fence *f)
+{{
+	return f->container;
+}}
+
+static bool asahi_g17_is_scope(struct dma_fence *f)
+{{
+	return f->scope;
+}}
+
+static int collect_container_fences(struct dma_fence *head,
+				    struct asahi_g17_fence_leaf *out, size_t capacity,
+				    bool coalesce_contexts)
+{{
+	assert(head->container || head->scope);
+	assert(out && capacity == 1 && coalesce_contexts);
+	return -EOPNOTSUPP;
+}}
+
+{collect_fences}
+
+static void test_plain_fence(void)
+{{
+	struct dma_fence fence = {{ .context = 1, .refs = 1 }};
+	struct asahi_g17_fence_leaf out;
+
+	assert(collect_fences(&fence, &out, 1, true) == 1);
+	assert(out.fence == &fence && out.status == 0 && fence.refs == 2);
+	dma_fence_put(out.fence);
+
+	fence.status = -EIO;
+	assert(collect_fences(&fence, &out, 1, false) == 1);
+	assert(out.fence == &fence && out.status == -EIO && fence.refs == 2);
+	dma_fence_put(out.fence);
+	assert(collect_fences(&fence, &out, 0, true) == -ENOSPC);
+
+	fence.status = 1;
+	assert(collect_fences(&fence, &out, 0, true) == 0);
+	assert(fence.refs == 1);
+
+	fence.container = true;
+	assert(collect_fences(&fence, &out, 1, true) == -EOPNOTSUPP);
+	fence.container = false;
+	fence.scope = true;
+	assert(collect_fences(&fence, &out, 1, true) == -EOPNOTSUPP);
+}}
+
 static void release_all(struct asahi_g17_fence_leaf *out, size_t count)
 {{
 	for (size_t i = 0; i < count; ++i)
@@ -125,6 +178,8 @@ static void release_all(struct asahi_g17_fence_leaf *out, size_t count)
 
 int main(void)
 {{
+	test_plain_fence();
+
 	/* 1. 8 unsignaled same-context timeline leaves (out of order) -> 1 newest leaf. */
 	struct dma_fence chain[8];
 	uint64_t order[8] = {{3, 7, 1, 8, 5, 2, 6, 4}};
@@ -255,13 +310,13 @@ def build_rust_harness(mutation=None):
             1,
         )
         resolve_fn = resolve_fn.replace(
-            'if !source.submission.has_published_epoch(generation) {\n                return None;\n            }',
+            'if !source.submission.has_published_epoch(generation) {\n                    return None;\n                }',
             '',
             2,
         )
     elif mutation == 'skip-recovery-recheck':
         resolve_fn = resolve_fn.replace(
-            'if port.recovery_state().ok()? != 0 || port.generation() != generation {\n                return None;\n            }',
+            'if port.recovery_state().ok()? != 0 || port.generation() != generation {\n                    return None;\n                }',
             '',
             2,
         )
@@ -309,7 +364,7 @@ def build_rust_harness(mutation=None):
         )
 
     # Structural checks on production sources.
-    collect_cap_ok = 'const INLINE_LEAVES: usize = 4;' in sync_rs
+    collect_cap_ok = 'const INLINE_LEAVES: usize = 8;' in sync_rs
     leaf_loop_start = input_sources_fn.index('for leaf in &*leaves {')
     unchecked_block_start = input_sources_fn.index('if !unchecked.is_empty() {')
     leaf_loop = input_sources_fn[leaf_loop_start:unchecked_block_start]
@@ -323,7 +378,7 @@ def build_rust_harness(mutation=None):
             'if !unchecked.is_empty() {',
             'let state = self.shared.state.lock();',
             'for idx in unchecked {',
-            'sync_input::Sources::new(heads, sources, coalesced_errors, publication_waits)',
+            'sync_input::Sources::new(heads, sources, coalesced_errors, publication_waits, chain)',
         )
         and 'self.check_source_inputs()' in complete_fn
         and 'completion.check_source_inputs()' in deferred_finish_fn
@@ -394,8 +449,10 @@ def build_rust_harness(mutation=None):
     host_resolve = host_resolve.replace('KVec<NativeWait>', 'Vec<NativeWait>')
     host_resolve = host_resolve.replace('KVec<Hold>', 'Vec<Hold>')
     host_resolve = host_resolve.replace('KVec::new()', 'Vec::new()')
+    host_resolve = host_resolve.replace('KVec::with_capacity(sources.sources.len(), GFP_KERNEL).ok()?', 'Vec::with_capacity(sources.sources.len())')
     host_resolve = host_resolve.replace('holds.push(hold, GFP_KERNEL).ok()?;', 'holds.push(hold);')
     host_resolve = host_resolve.replace('native.push(wait, GFP_KERNEL).ok()?;', 'native.push(wait);')
+    host_resolve = host_resolve.replace('KVec::new()', 'Vec::new()')
 
     return f'''
 use std::sync::{{Arc, Mutex, atomic::{{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering}}}};
@@ -444,6 +501,7 @@ struct PublishedSource {{
     stamp_va: u64,
     execution_share: u64,
     readers: Arc<AtomicU32>,
+    render: bool,
 }}
 
 struct Context {{
@@ -469,26 +527,53 @@ impl Frontier {{
 }}
 
 struct Submission {{
+    multi: bool,
     retired: AtomicBool,
     error: AtomicI32,
     published_epoch: AtomicU64,
     firmware_consumer: AtomicBool,
     state_locks: AtomicU32,
     published: Mutex<Option<PublishedSource>>,
+    published_multi: Mutex<Vec<PublishedSource>>,
 }}
 
 impl Submission {{
     fn encode_epoch(epoch: u64) -> u64 {{ epoch.wrapping_add(1) }}
-    fn new() -> Arc<Self> {{
+    fn new() -> Arc<Self> {{ Self::new_kind(false) }}
+    fn new_multi() -> Arc<Self> {{ Self::new_kind(true) }}
+    fn new_kind(multi: bool) -> Arc<Self> {{
         Arc::new(Self {{
+            multi,
             retired: AtomicBool::new(false),
             error: AtomicI32::new(0),
             published_epoch: AtomicU64::new(0),
             firmware_consumer: AtomicBool::new(false),
             state_locks: AtomicU32::new(0),
             published: Mutex::new(None),
+            published_multi: Mutex::new(Vec::new()),
         }})
     }}
+    fn is_multi_member(&self) -> bool {{ self.multi }}
+    fn set_published_multi(&self, epoch: u64, items: Vec<PublishedSource>) {{
+        let tag = Self::encode_epoch(epoch);
+        self.state_locks.fetch_add(1, Ordering::Relaxed);
+        *self.published_multi.lock().unwrap() = items;
+        self.published_epoch.store(tag, Ordering::Release);
+    }}
+    fn published_sources(&self, epoch: u64, out: &mut Vec<PublishedSource>) -> bool {{
+        out.clear();
+        if !self.has_published_epoch(epoch) {{
+            return false;
+        }}
+        self.state_locks.fetch_add(1, Ordering::Relaxed);
+        let g = self.published_multi.lock().unwrap();
+        if g.is_empty() || g.iter().any(|s| s.epoch != epoch) {{
+            return false;
+        }}
+        out.extend(g.iter().cloned());
+        true
+    }}
+    fn has_pending_publication(&self) -> bool {{ false }}
     fn set_published(&self, src: PublishedSource) {{
         let tag = Self::encode_epoch(src.epoch);
         self.state_locks.fetch_add(1, Ordering::Relaxed);
@@ -539,6 +624,8 @@ struct Sources {{
 }}
 impl Sources {{
     {sources_check_fn}
+    // No source of this harness is converted behind a pending publication (Hop C Stage C2).
+    fn is_chained(&self, _submission: &Arc<Submission>) -> bool {{ false }}
 }}
 
 fn complete_consumer(sources: &Sources, mut result: Result) -> Result {{
@@ -573,7 +660,7 @@ impl Backend {{
 }}
 
 fn main() {{
-    assert!({str(collect_cap_ok).lower()}, "sync_input::collect must start with inline capacity 4");
+    assert!({str(collect_cap_ok).lower()}, "sync_input::collect must start with inline capacity 8");
     assert!({str(input_sources_ok).lower()}, "input_sources must check PublishedSource lock-free and hoist state.lock outside leaf loop");
     assert!({str(direct_sources_ok).lower()}, "compute_direct must resolve M5 and G17P cross-QID sources lock-free and set holds + firmware_consumer");
     assert!({str(lockfree_submission_ok).lower()}, "Submission::has_published_epoch, same_vm, and empty clear_published must be lock-free");
@@ -603,6 +690,7 @@ fn main() {{
         stamp_va: 0xfeed_0000,
         execution_share: 42,
         readers: readers.clone(),
+        render: false,
     }});
     let locks_before = sub.state_locks.load(Ordering::Relaxed);
     assert!(sub.has_published_epoch(7));
@@ -644,6 +732,7 @@ fn main() {{
         stamp_va: 0xfeed_0000,
         execution_share: 42,
         readers: readers.clone(),
+        render: false,
     }});
     let two_same_qid = Sources {{
         sources: vec![Source {{ submission: sub.clone() }}, Source {{ submission: sub_later.clone() }}],
@@ -661,6 +750,36 @@ fn main() {{
     drop(h_g17p_xctx);
     assert_eq!(readers.load(Ordering::Acquire), 0);
 
+    // 1a3. M5 render source (Hop A): same execution_share resolves lock-free to Frontier, while
+    //      different or unshared execution_share returns None with zero leaked Hold.
+    let render_sub = Submission::new();
+    render_sub.set_published(PublishedSource {{
+        epoch: 7,
+        published: 46,
+        dependency: KickDependency {{ qid: 13, kick: 201 }},
+        stamp_va: 0,
+        execution_share: 42,
+        readers: readers.clone(),
+        render: true,
+    }});
+    let render_sources = Sources {{
+        sources: vec![Source {{ submission: render_sub.clone() }}],
+        coalesced_errors: Vec::new(),
+    }};
+    let (f_ren, n_ren, h_ren, m_ren) =
+        backend.resolve_direct_sources(&port, 7, 9, true, &render_sources).unwrap();
+    assert_eq!(f_ren.items, vec![(46, KickDependency {{ qid: 13, kick: 201 }})]);
+    assert!(n_ren.is_empty());
+    assert_eq!(h_ren.len(), 1);
+    assert_eq!(m_ren, 1);
+    drop(h_ren);
+    assert_eq!(readers.load(Ordering::Acquire), 0);
+    assert!(other_ctx_backend.resolve_direct_sources(&port, 7, 9, true, &render_sources).is_none());
+    assert_eq!(readers.load(Ordering::Acquire), 0);
+    let unshared_backend = Backend {{ context: Context {{ share_id: 0 }} }};
+    assert!(unshared_backend.resolve_direct_sources(&port, 7, 9, true, &render_sources).is_none());
+    assert_eq!(readers.load(Ordering::Acquire), 0);
+
     // 1b. Same-QID source (qid 5 -> target_qid 5): skipped cleanly on both M5 and G17P.
     let same_sub = Submission::new();
     same_sub.set_published(PublishedSource {{
@@ -670,6 +789,7 @@ fn main() {{
         stamp_va: 0xfeed_0000,
         execution_share: 42,
         readers: readers.clone(),
+        render: false,
     }});
     let same_sources = Sources {{ sources: vec![Source {{ submission: same_sub.clone() }}], coalesced_errors: Vec::new() }};
     for m5 in [true, false] {{
@@ -722,6 +842,7 @@ fn main() {{
         stamp_va: 0xfeed_0000,
         execution_share: 42,
         readers: readers.clone(),
+        render: false,
     }});
     cancelled.clear_published();
     let s_can = Sources {{ sources: vec![Source {{ submission: cancelled }}], coalesced_errors: Vec::new() }};
@@ -737,6 +858,7 @@ fn main() {{
         stamp_va: 0xfeed_0000,
         execution_share: 42,
         readers: readers.clone(),
+        render: false,
     }});
     failed.error.store(EIO, Ordering::Release);
     let s_fail = Sources {{ sources: vec![Source {{ submission: failed }}], coalesced_errors: Vec::new() }};
@@ -768,6 +890,7 @@ fn main() {{
             stamp_va: 0xfeed_0000,
             execution_share: 42,
             readers: readers.clone(),
+            render: false,
         }});
         late.set_published(PublishedSource {{
             epoch: 7,
@@ -776,6 +899,7 @@ fn main() {{
             stamp_va: 0xfeed_0000,
             execution_share: 42,
             readers: readers.clone(),
+            render: false,
         }});
         other.set_published(PublishedSource {{
             epoch: 7,
@@ -784,6 +908,7 @@ fn main() {{
             stamp_va: 0xfeed_1000,
             execution_share: 42,
             readers: readers.clone(),
+            render: false,
         }});
         let key_q5 = (8u64 << 8) | 5;
         let key_q6 = (8u64 << 8) | 6;
@@ -843,6 +968,32 @@ fn main() {{
         assert_eq!(readers.load(Ordering::Acquire), 0);
     }}
 
+    // Multi-command published_sources resolves lock-free across distinct compute + render QIDs.
+    {{
+        let rc = Arc::new(AtomicU32::new(0));
+        let rr = Arc::new(AtomicU32::new(0));
+        let multi = Submission::new_multi();
+        let multi_src = Sources {{ sources: vec![Source {{ submission: multi.clone() }}], coalesced_errors: Vec::new() }};
+        assert!(backend.resolve_direct_sources(&port, 7, 9, true, &multi_src).is_none());
+        multi.set_published_multi(7, vec![
+            PublishedSource {{
+                epoch: 7, published: 301, dependency: KickDependency {{ qid: 5, kick: 301 }},
+                stamp_va: 0x3000, execution_share: 42, readers: rc.clone(), render: false,
+            }},
+            PublishedSource {{
+                epoch: 7, published: 302, dependency: KickDependency {{ qid: 12, kick: 302 }},
+                stamp_va: 0, execution_share: 42, readers: rr.clone(), render: true,
+            }},
+        ]);
+        let (fm, nm, hm, mm) = backend.resolve_direct_sources(&port, 7, 9, true, &multi_src).unwrap();
+        assert_eq!(fm.items.len(), 2);
+        assert!(nm.is_empty());
+        assert_eq!(hm.len(), 2);
+        assert_eq!(mm, 1);
+        assert_eq!((rc.load(Ordering::Acquire), rr.load(Ordering::Acquire)), (1, 1));
+        drop(hm);
+        assert_eq!((rc.load(Ordering::Acquire), rr.load(Ordering::Acquire)), (0, 0));
+    }}
     println!("PASS g17-m5-cross-qid-direct-tests");
 }}
 '''
@@ -850,7 +1001,7 @@ fn main() {{
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--mutation', choices=['no-chain-dedup',
+    parser.add_argument('--mutation', choices=['always-walk-fence', 'no-chain-dedup',
                                                'coalesce-failed-leaf',
                                                'hint-blind-spot',
                                                'skip-epoch-check',

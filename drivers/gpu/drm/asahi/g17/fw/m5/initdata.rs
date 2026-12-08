@@ -622,11 +622,11 @@ const M5_25G76_HW_PLATFORM_WORDS: &[(usize, u32)] = &[
     (0x0ee0, 0x00000001), (0x0ee4, 0x00000001), (0x0ee8, 0x00000001),
     (0x0f04, 0x0000001f), (0x0f24, 0x07800004), (0x0f28, 0x0000000c),
     (0x0f34, 0x00000001), (0x0f38, 0x00000001), (0x0f4c, 0x00000031),
-    (0x0f6c, 0x00000001), (0x0f88, 0x0000000a), (0x0f8c, 0x0000000f),
+    (0x0f6c, 0x00000001), (0x0f8c, 0x0000000f),
     (0x0fac, 0x00000001), (0x0fb8, 0x00000020), (0x0fbc, 0x00000005),
     (0x0fc0, 0x0000000a), (0x0fc4, 0x0000000c), (0x2544, 0x00000004),
     (0x2548, 0x00000006), (0x254c, 0x00000003), (0x2550, 0x00000007),
-    (0x2554, 0x00000007), (0x2568, 0x0000000a), (0x2570, 0x00000001),
+    (0x2554, 0x00000007), (0x2570, 0x00000001),
     (0x258c, 0x00180000), (0x2594, 0x00000001), (0x2598, 0x00000001),
     (0x259c, 0x00000001), (0x25a4, 0x00000001), (0x25a8, 0x00000001),
     (0x25ac, 0x00000001), (0x25b4, 0xffffffff), (0x25b8, 0xffffffff),
@@ -2984,7 +2984,8 @@ pub(crate) const J714: Board = Board {
     min_parameter_buffer: 0x0020_0000,
     render_pool: (0x40_0000, 1 << 32),
     controller_defaults: Some(encode_m5_policy_controller_defaults),
-    idle_standby_us: None,
+    // Match J775D: keep GPU cores awake across 1.5-3.5 ms inter-frame submit gaps.
+    idle_standby_us: Some(3500),
     mcc_mask: None,
     topology_words: None,
     hw_words: &[],
@@ -2992,7 +2993,7 @@ pub(crate) const J714: Board = Board {
     region_c_words: &[],
     fan_curve_start_mc: 84_000,
     g17d_forms: false,
-    host_only_render_kicks: false,
+    host_only_render_kicks: true,
     // macOS runs one M5 Pro command queue on up to three firmware compute queues of the same
     // context, created on demand and sharing one completion ordinal (its own kicks under aura).
     compute_channels: 3,
@@ -3111,7 +3112,7 @@ pub(crate) const J813: Board = Board {
     topology_words: None,
     // Words of macOS 27.0's own hardware data on this machine, read out of its bundle under
     // aura, that the inherited 25G76 template and the generic encoding leave different.
-    hw_words: &[(0x0fa8, 0x8000), (0x0fb4, 2), (0x0fb8, 0), (0x1044, 0xc), (0x10a4, 0xa),
+    hw_words: &[(0x0fa8, 0x8000), (0x0fb4, 2), (0x0fb8, 0), (0x1044, 0xc),
                 (0x10d4, 0x17), (0x1118, 0), (0x2660, 4), (0x2720, 1), (0x2724, 0)],
     policy_words: &[],
     region_c_words: &[],
@@ -3140,7 +3141,7 @@ pub(crate) const J704: Board = Board {
     aon_records: &J704_AON_RECORDS,
     // The J813's words without its +0x1118 clear: with thirteen states that word is state 13's
     // frequency, which the perf-state rows write.
-    hw_words: &[(0x0fa8, 0x8000), (0x0fb4, 2), (0x0fb8, 0), (0x1044, 0xc), (0x10a4, 0xa),
+    hw_words: &[(0x0fa8, 0x8000), (0x0fb4, 2), (0x0fb8, 0), (0x1044, 0xc),
                 (0x10d4, 0x17), (0x2660, 4), (0x2720, 1), (0x2724, 0)],
     policy_words: J704_POLICY_WORDS,
     region_c_words: &J704_REGION_C_WORDS,
@@ -3263,18 +3264,91 @@ const _: () = {
     assert!(!J813_26B123.completion_inputs());
 };
 
-/// Populate the enabled-USC count from the device's sampled core masks.
-/// This count covers the whole device, not one cluster.
-pub(crate) fn set_m5_enabled_cores(board: &Board, out: &mut [u8], enabled: u32)
-    -> Result<(), InitdataError> {
+/// HW-data offset of the GPU core-slot count (`board.gpu_cores`, matching `num_frags` in the
+/// G13/G14 27.2 HW-data layout), in M5 Pro (inserted) offsets.
+pub(crate) const M5_HW_CORE_SLOTS: usize = 0x10a4;
+/// HW-data offset of the enabled GPU core count across all clusters, in M5 Pro (inserted)
+/// offsets; boards without [`M5_HW_DATA_INSERT`] hold it eight bytes lower ([`hw_offset`]).
+pub(crate) const M5_HW_ENABLED_CORES: usize = 0x268c;
+
+// Single-source ownership for the two HW-data core-count words: neither the inherited 25G76
+// template, any board's `hw_words`, nor any build layout's `hw_data_words` may write them.
+const _: () = {
+    let common26_enabled = hw_offset(&J813, M5_HW_ENABLED_CORES);
+    let mut wi = 0;
+    while wi < M5_25G76_HW_PLATFORM_WORDS.len() {
+        let off = M5_25G76_HW_PLATFORM_WORDS[wi].0;
+        if let Some(rel) = relocate_by_bands(COMMON26_HW_DATA_BANDS, off) {
+            assert!(rel != M5_HW_CORE_SLOTS && rel != common26_enabled);
+        }
+        wi += 1;
+    }
+    let boards = [&J714, &J716C, &J775D, &J813, &J813_26B123, &J704, &J704_26B123];
+    let mut bi = 0;
+    while bi < boards.len() {
+        let board = boards[bi];
+        assert!(board.gpu_cores > 0);
+        let enabled_at = hw_offset(board, M5_HW_ENABLED_CORES);
+        let mut hi = 0;
+        while hi < board.hw_words.len() {
+            let off = board.hw_words[hi].0;
+            assert!(off != M5_HW_CORE_SLOTS && off != M5_HW_ENABLED_CORES && off != enabled_at);
+            hi += 1;
+        }
+        bi += 1;
+    }
+    let layouts = [&M5_LAYOUT_26A428, &M5_LAYOUT_26B123, &M5_LAYOUT_26C5035];
+    let mut li = 0;
+    while li < layouts.len() {
+        let layout = layouts[li];
+        let slots_at = match layout.hw_data_offset(M5_HW_CORE_SLOTS) {
+            Some(off) => off,
+            None => panic!("unmapped core-slots offset"),
+        };
+        let enabled_at = match layout.hw_data_offset(M5_HW_ENABLED_CORES) {
+            Some(off) => off,
+            None => panic!("unmapped enabled-cores offset"),
+        };
+        let common26_enabled_at = match layout.hw_data_offset(common26_enabled) {
+            Some(off) => off,
+            None => panic!("unmapped common26 enabled-cores offset"),
+        };
+        let mut di = 0;
+        while di < layout.hw_data_words.len() {
+            let off = layout.hw_data_words[di].0;
+            assert!(off != slots_at && off != enabled_at && off != common26_enabled_at);
+            di += 1;
+        }
+        li += 1;
+    }
+};
+
+/// Populate the GPU core-slot count (`board.gpu_cores`) and enabled core count (`enabled`)
+/// across all clusters, relocated for `board` and `layout`.
+pub(crate) fn set_m5_core_counts(
+    layout: &M5Layout,
+    board: &Board,
+    out: &mut [u8],
+    enabled: u32,
+) -> Result<(), InitdataError> {
     if out.len() != M5_HW_DATA_SIZE {
         return Err(InitdataError::BufferSize);
     }
-    if enabled == 0 || enabled > 128 {
+    let core_slots = board.gpu_cores;
+    if core_slots == 0 || enabled == 0 || enabled > core_slots {
         return Err(InitdataError::InterfaceMismatch);
     }
-    put_u32(out, 0x10a4, enabled);
-    put_u32(out, hw_offset(board, 0x268c), enabled);
+    let slots_offset = layout
+        .hw_data_offset(hw_offset(board, M5_HW_CORE_SLOTS))
+        .ok_or(InitdataError::BufferSize)?;
+    let enabled_offset = layout
+        .hw_data_offset(hw_offset(board, M5_HW_ENABLED_CORES))
+        .ok_or(InitdataError::BufferSize)?;
+    if slots_offset > out.len() - 4 || enabled_offset > out.len() - 4 {
+        return Err(InitdataError::BufferSize);
+    }
+    put_u32(out, slots_offset, core_slots);
+    put_u32(out, enabled_offset, enabled);
     Ok(())
 }
 
@@ -4032,6 +4106,7 @@ pub(crate) fn encode_m5_hw_data(
     let (core_type, revision) = board.core_revision;
     put_u32(g18, 0x10d4, core_type);
     put_u32(g18, 0x10d8, revision);
+    // M5 holds total core slots here (unlike G14 27.2, which writes active cores).
     put_u32(g18, 0x10dc, board.gpu_cores);
     put_u32(g18, 0x283a, 1);
     put_u32(g18, 0x283e, 1);
@@ -4728,4 +4803,144 @@ pub(crate) fn encode_m5_policy_controller_defaults_j775d(out: &mut [u8]) -> Resu
         }
     }
     Ok(())
+}
+
+#[kernel::macros::kunit_tests(asahi_g17_m5_core_counts)]
+mod core_count_tests {
+    use super::*;
+    use kernel::alloc::{flags::GFP_KERNEL, KVec};
+
+    const SHIFTED_BANDS: &[LayoutBand] = &[
+        band(0x0000, 0x10a0, 0, Evidence::Inferred),
+        band(0x10a0, 0x2680, 4, Evidence::Inferred),
+        band(0x2680, 0x2840, 8, Evidence::Inferred),
+    ];
+    const SHIFTED_LAYOUT: M5Layout =
+        M5Layout::new(ABI_ALLOCATION_SIZES_26A428_M5, SHIFTED_BANDS, &[]);
+    const UNMAPPED_BANDS: &[LayoutBand] = &[band(0x0000, 0x1000, 0, Evidence::Inferred)];
+    const UNMAPPED_LAYOUT: M5Layout =
+        M5Layout::new(ABI_ALLOCATION_SIZES_26A428_M5, UNMAPPED_BANDS, &[]);
+
+    fn filled_hw_data(byte: u8) -> KVec<u8> {
+        KVec::from_elem(byte, M5_HW_DATA_SIZE, GFP_KERNEL).unwrap()
+    }
+
+    fn read_u32(bytes: &[u8], offset: usize) -> u32 {
+        u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+    }
+
+    fn first_unexpected_nonzero(bytes: &[u8], first: usize, second: usize) -> Option<usize> {
+        for (idx, &byte) in bytes.iter().enumerate() {
+            let in_first = (first..first + 4).contains(&idx);
+            let in_second = (second..second + 4).contains(&idx);
+            if !in_first && !in_second && byte != 0 {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn binned_and_full_parts_write_slots_and_enabled_separately() {
+        let cases: &[(&M5Layout, &Board, u32, usize)] = &[
+            (&M5_LAYOUT_26A428, &J813, 8, 0x2684),
+            (&M5_LAYOUT_26A428, &J813_26B123, 8, 0x2684),
+            (&M5_LAYOUT_26A428, &J704, 10, 0x2684),
+            (&M5_LAYOUT_26A428, &J704_26B123, 10, 0x2684),
+            (&M5_LAYOUT_26A428, &J714, 20, 0x268c),
+            (&M5_LAYOUT_26A428, &J714, 16, 0x268c),
+            (&M5_LAYOUT_26A428, &J716C, 40, 0x268c),
+            (&M5_LAYOUT_26A428, &J716C, 32, 0x268c),
+            (&M5_LAYOUT_26A428, &J775D, 64, 0x268c),
+            (&M5_LAYOUT_26A428, &J775D, 80, 0x268c),
+            (&M5_LAYOUT_26B123, &J775D, 64, 0x268c),
+            (&M5_LAYOUT_26C5035, &J775D, 64, 0x268c),
+        ];
+        for &(layout, board, enabled, enabled_offset) in cases {
+            let mut out = filled_hw_data(0);
+            assert_eq!(set_m5_core_counts(layout, board, &mut out, enabled), Ok(()));
+            assert_eq!(read_u32(&out, M5_HW_CORE_SLOTS), board.gpu_cores);
+            assert_eq!(read_u32(&out, enabled_offset), enabled);
+            assert_eq!(first_unexpected_nonzero(&out, M5_HW_CORE_SLOTS, enabled_offset), None);
+        }
+    }
+
+    #[test]
+    fn custom_hw_data_bands_relocate_both_core_counts() {
+        let mut out = filled_hw_data(0);
+        assert_eq!(set_m5_core_counts(&SHIFTED_LAYOUT, &J775D, &mut out, 64), Ok(()));
+        assert_eq!(read_u32(&out, 0x10a8), 80);
+        assert_eq!(read_u32(&out, 0x2694), 64);
+        assert_eq!(first_unexpected_nonzero(&out, 0x10a8, 0x2694), None);
+
+        let mut out = filled_hw_data(0);
+        assert_eq!(set_m5_core_counts(&SHIFTED_LAYOUT, &J813, &mut out, 8), Ok(()));
+        assert_eq!(read_u32(&out, 0x10a8), 10);
+        assert_eq!(read_u32(&out, 0x268c), 8);
+        assert_eq!(first_unexpected_nonzero(&out, 0x10a8, 0x268c), None);
+
+        let mut out = filled_hw_data(0x55);
+        assert_eq!(
+            set_m5_core_counts(&UNMAPPED_LAYOUT, &J775D, &mut out, 64),
+            Err(InitdataError::BufferSize),
+        );
+        assert!(out.iter().all(|&b| b == 0x55));
+    }
+
+    #[test]
+    fn invalid_counts_and_sizes_leave_buffer_untouched() {
+        let mut out = filled_hw_data(0x55);
+        for &(board, bad_enabled) in &[(&J813, 0), (&J813, 11), (&J775D, 0), (&J775D, 81)] {
+            assert_eq!(
+                set_m5_core_counts(&M5_LAYOUT_26A428, board, &mut out, bad_enabled),
+                Err(InitdataError::InterfaceMismatch),
+            );
+            assert!(out.iter().all(|&b| b == 0x55));
+        }
+        assert_eq!(
+            set_m5_core_counts(
+                &M5_LAYOUT_26A428,
+                &J775D,
+                &mut out[..M5_HW_DATA_SIZE - 4],
+                64,
+            ),
+            Err(InitdataError::BufferSize),
+        );
+        assert!(out.iter().all(|&b| b == 0x55));
+    }
+
+    #[test]
+    fn encode_then_set_core_counts_writes_native_values_end_to_end() {
+        const BASE: u64 = 0xffff_fc20_0000_0000;
+        const QOS: u64 = BASE + 0x1c_8000;
+        const STRIDE: u64 = 0x2_8000;
+        let mut aliases = [G17PKsmCompletionAliases { low: 0, high: 0 };
+            M5_25G76_COMPLETION_QUEUE_COUNT];
+        for (i, pair) in aliases.iter_mut().enumerate() {
+            pair.low = 0x70_0184_8000 + i as u64 * STRIDE;
+            pair.high = BASE + 0xc080_0000 + i as u64 * STRIDE;
+        }
+
+        for &(layout, board, enabled, enabled_offset) in &[
+            (&M5_LAYOUT_26A428, &J775D, 64u32, 0x268cusize),
+            (&M5_LAYOUT_26B123, &J775D, 64u32, 0x268cusize),
+            (&M5_LAYOUT_26C5035, &J775D, 64u32, 0x268cusize),
+            (&M5_LAYOUT_26A428, &J813, 8u32, 0x2684usize),
+        ] {
+            let perf = M5PerfRows::of_board(board);
+            let windows = board.register_windows();
+            let windows = &windows[..board.register_window_count()];
+            let mut out = filled_hw_data(0);
+            assert_eq!(
+                encode_m5_hw_data(layout, board, &perf, aliases, QOS, windows, &mut out),
+                Ok(()),
+            );
+            assert_eq!(read_u32(&out, M5_HW_CORE_SLOTS), 0);
+            assert_eq!(read_u32(&out, enabled_offset), 0);
+            assert_eq!(set_m5_core_counts(layout, board, &mut out, enabled), Ok(()));
+            assert_eq!(read_u32(&out, M5_HW_CORE_SLOTS), board.gpu_cores);
+            assert_eq!(read_u32(&out, 0x10dc), board.gpu_cores);
+            assert_eq!(read_u32(&out, enabled_offset), enabled);
+        }
+    }
 }

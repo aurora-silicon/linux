@@ -67,18 +67,21 @@
 		status = "disabled";
 	};
 
+	/* The boot tables sit in the window above the preloaded segments (ADT vm-base, vm-size). */
 	sio_dart: iommu@3a5060000 {
 		compatible = "apple,t8142-dart", "apple,t8110-dart";
 		reg = <0x3 0xa5060000 0x0 0x20000>;
 		interrupts = <AIC_IRQ 1259 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		power-domains = <&ps_sio>;
-		status = "disabled";
+		apple,dma-range = <0x100 0x1c000 0x2ff 0xfffe4000>;
+		status = "okay";
 	};
 
 	/*
 	 * ADT /arm-io/aes (aes,s8000, aes-version 5): the engine, shared control
 	 * and auxiliary control windows; DART-SIO mapper-aes is stream 1.
+	 * Software keys only; registers below the CPU's aes-ce.
 	 */
 	aes: crypto@3a500c000 {
 		compatible = "apple,t8142-aes", "apple,aes";
@@ -88,7 +91,7 @@
 		interrupts = <AIC_IRQ 1246 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_aes>;
 		iommus = <&sio_dart 1>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	/* Enabled by the boot loader with its firmware, through its alias. */
@@ -727,7 +730,7 @@
 		#reset-cells = <0>;
 		label = "sio";
 		apple,firmware-owned;
-		status = "disabled";
+		status = "okay";
 	};
 
 	/* ADT pmgr device SIO_CPU (id 81). */
@@ -760,7 +763,7 @@
 		#reset-cells = <0>;
 		label = "aes";
 		power-domains = <&ps_sio>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	/*

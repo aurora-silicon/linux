@@ -301,8 +301,8 @@ impl InitData {
         &mut self,
         dev: &AsahiDrmDevice,
         uat: &mmu::Uat,
-        id: &crate::regs::G17Id,
         board: &m::Board,
+        active_cores: u32,
         variant: &crate::g17::fw::Variant,
     ) -> Result {
         use mmu::{PROT_FW_SHARED_RW as RW, PROT_FW_SHARED_RO as RO,
@@ -420,12 +420,13 @@ impl InitData {
         m::set_m5_kick_shared(layout, board,
             &mut self.object_mut(self.bundle)?.bytes_mut()[..m::M5_HW_DATA_SIZE], KICK_SHARED)
             .map_err(|_| EINVAL)?;
-        let masked_cores: u32 = id.core_masks.iter().map(|mask| mask.count_ones()).sum();
-        let enabled_cores = if masked_cores != 0 { masked_cores }
-            else { id.num_clusters.checked_mul(id.num_cores).ok_or(EOVERFLOW)? };
-        m::set_m5_enabled_cores(board,
-            &mut self.object_mut(self.bundle)?.bytes_mut()[..m::M5_HW_DATA_SIZE], enabled_cores)
-            .map_err(|_| EINVAL)?;
+        m::set_m5_core_counts(
+            layout,
+            board,
+            &mut self.object_mut(self.bundle)?.bytes_mut()[..m::M5_HW_DATA_SIZE],
+            active_cores,
+        )
+        .map_err(|_| EINVAL)?;
         let bindings = m::M5PolicyBindings {
             state: PRIVATE + private.policy_state as u64, aon_ptd: aon_va, boot_timestamp: 0,
         };

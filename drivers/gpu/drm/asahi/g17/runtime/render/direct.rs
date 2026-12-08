@@ -10,7 +10,7 @@
 //! and the doorbell. While the pair is lent, the event worker skips it, so no
 //! retirement can complete its commands or their free-list references.
 
-use super::super::{Backend, DeferredBatch};
+use super::super::{Backend, PublicationBatch};
 use super::observe::FastRenderOutcome;
 use crate::g17::{
     job::Packet,
@@ -130,6 +130,32 @@ impl crate::g17::queue::render::Host for DirectHost<'_> {
             }
         }
     }
+    fn advance_host_only_pair(
+        &mut self,
+        priority: u8,
+        fragment: &crate::g17::fw::channels::WorkSlot,
+        tiling: &crate::g17::fw::channels::WorkSlot,
+        previous_published: u64,
+        commit: impl FnOnce() -> Result,
+    ) -> Result<Option<[u32; 2]>> {
+        let DirectTarget::M5(room) = &self.target else {
+            return Err(EINVAL);
+        };
+        if priority != room.priority() {
+            return Err(EINVAL);
+        }
+        let render = self.render.as_ref().ok_or(EIO)?;
+        let m5_outer = self.m5_outer.as_ref().ok_or(EIO)?;
+        self.port.advance_m5_render_pair(
+            render,
+            m5_outer,
+            room,
+            fragment,
+            tiling,
+            previous_published,
+            commit,
+        )
+    }
     fn publish_configuration_pair(
         &mut self,
         _priority: u8,
@@ -188,6 +214,18 @@ impl crate::g17::queue::render::Host for DirectHost<'_> {
         // publication lock before mailbox I/O as well.
         self.render = None;
         self.port.notify(super::render_doorbell_message(m5, priority))
+    }
+    fn finish_host_only_pair(&mut self) -> Result {
+        let DirectTarget::M5(_) = &self.target else {
+            return Err(EINVAL);
+        };
+        let geometry = self.m5_outer.as_mut().ok_or(EIO)?;
+        if let Err(error) = self.port.note_m5_submission_history_locked(geometry, 2) {
+            pr_warn!("asahi: M5 submission history skipped: {:?}\n", error);
+        }
+        self.m5_outer = None;
+        self.render = None;
+        Ok(())
     }
     fn note_submission(&mut self) -> Result {
         // Counted, with full effort witnessed, before the pair was lent.
@@ -437,7 +475,7 @@ impl Backend {
         &self,
         packet: &Arc<Packet>,
         slot: u8,
-        deferred: &mut DeferredBatch,
+        deferred: &mut PublicationBatch<'_>,
     ) -> Option<Result> {
         if packet.is_published()
             || packet.cancel_requested()
@@ -466,6 +504,11 @@ impl Backend {
         let priority = packet.context.policy().priority();
         let generation = port.generation();
         let dev = self.shared.drm().ok()?;
+        let mut direct_sources = if let Some(sources) = packet.completion.sources() {
+            Some(self.resolve_direct_render_sources(port, generation, m5, sources)?)
+        } else {
+            None
+        };
         let mut loan = {
             let mut state = self.shared.state.lock();
             let firmware = (*state).as_deref_mut()?;
@@ -493,17 +536,10 @@ impl Backend {
                 loan.addresses,
                 self.backlog.load(Ordering::Acquire) as usize,
             )?;
-            let render = port.render_lock();
-            if !lease.is_current() {
-                return Err(EBUSY);
-            }
-            let m5_outer = m5.then(|| port.m5_outer_lock());
-            let target = if let Some(guard) = m5_outer.as_ref() {
-                let room = port.observe_m5_render_locked(guard, priority)?;
-                DirectTarget::M5(room)
-            } else {
-                DirectTarget::Legacy(port.observe_render_room(&render, priority)?.ok_or(EBUSY)?)
-            };
+            // The lent pair is this publisher's alone, and the resolved sources and loan are
+            // local: gather their dependencies and allocate the holds before any port lock.
+            // Every M5 compute publisher takes `m5_outer`, so it is held only from the outer
+            // room observation through the publication below.
             let mut dependencies = pair.own_dependencies(self.owner, packet)?;
             dependencies.compute[..loan.compute_count]
                 .copy_from_slice(&loan.compute[..loan.compute_count]);
@@ -512,6 +548,29 @@ impl Backend {
                 .copy_from_slice(&loan.fragment_compute[..loan.fragment_compute_count]);
             dependencies.fragment_compute_count = loan.fragment_compute_count;
             dependencies.sibling_in_flight = loan.sibling_in_flight;
+            if let Some((deps, is_render, count, _, _, _)) = &direct_sources {
+                dependencies.input_sources[..*count].copy_from_slice(&deps[..*count]);
+                dependencies.input_source_render[..*count].copy_from_slice(&is_render[..*count]);
+                dependencies.input_source_count = *count;
+            }
+            let own_frag_qid = pair.qids()[1];
+            let mut filtered_holds = match direct_sources.as_mut() {
+                Some((_, _, _, qid_holds, _, _)) => {
+                    let mut holds = KVec::with_capacity(qid_holds.len(), GFP_KERNEL)?;
+                    for (qid, hold) in qid_holds.drain_all() {
+                        if qid != own_frag_qid {
+                            holds.push(hold, GFP_KERNEL)?;
+                        }
+                    }
+                    Some(holds)
+                }
+                None => None,
+            };
+            let render = port.render_lock();
+            if !lease.is_current() {
+                return Err(EBUSY);
+            }
+            // Hazards against other pairs' renders, which publish under the render lock.
             if let Some(footprint) = packet.footprint.as_ref() {
                 dependencies.hazard_count = self.admission.publication_barriers(
                     self.owner,
@@ -522,6 +581,13 @@ impl Backend {
                     &mut dependencies.hazards,
                 )?;
             }
+            let m5_outer = m5.then(|| port.m5_outer_lock());
+            let target = if let Some(guard) = m5_outer.as_ref() {
+                let room = port.observe_m5_render_locked(guard, priority)?;
+                DirectTarget::M5(room)
+            } else {
+                DirectTarget::Legacy(port.observe_render_room(&render, priority)?.ok_or(EBUSY)?)
+            };
             let mut host = DirectHost {
                 port,
                 render: Some(render),
@@ -539,6 +605,24 @@ impl Backend {
             );
             activation = host.activation;
             drop(host);
+            if packet.is_published() {
+                if let (Some(sources), Some((_, _, _, _, render_mask, waited_mask))) =
+                    (packet.completion.sources(), direct_sources.take())
+                {
+                    for (idx, source) in sources.sources.iter().enumerate() {
+                        if waited_mask & (1u64 << idx) != 0 {
+                            source.submission.note_firmware_consumer();
+                        }
+                        if render_mask & (1u64 << idx) != 0 {
+                            crate::g17::sync_input::note_render_source();
+                        }
+                    }
+                    if let Some(holds) = filtered_holds.take() {
+                        sources.set_holds(holds);
+                    }
+                    crate::g17::sync_input::note_published();
+                }
+            }
             result?;
             // A generation advance while lent means the commands belong to a closed epoch.
             if port.generation() != generation {

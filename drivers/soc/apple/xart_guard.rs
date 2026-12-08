@@ -562,6 +562,37 @@ impl ListFile for HostListFile {
     }
 }
 
+/// Pre-Linux xART keys whose reads were delivered to the enclave.
+///
+/// Kept on `xart_store::Store` so reads delivered during the read-only initrd
+/// phase (before `Guard` is attached at `finish_attach()`) survive the
+/// writable reopen and remain visible to [`Rewrite::KeybagSetup`].
+pub(crate) struct DeliveredReads {
+    keys: KVec<Key>,
+}
+
+impl DeliveredReads {
+    pub(crate) fn new() -> DeliveredReads {
+        DeliveredReads { keys: KVec::new() }
+    }
+
+    /// Records `key` once if `is_live` holds, bounding the list by the store's
+    /// live keys.
+    pub(crate) fn record(&mut self, key: &Key, is_live: bool) {
+        if is_live && !self.keys.contains(key) {
+            let _ = self.keys.push(*key, GFP_KERNEL);
+        }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[Key] {
+        &self.keys
+    }
+
+    pub(crate) fn take(&mut self) -> DeliveredReads {
+        core::mem::replace(self, DeliveredReads::new())
+    }
+}
+
 pub(crate) struct Guard<F: ListFile = HostListFile> {
     level: u8,
     /// `None` when the list could not be opened: nothing can be adopted, so
@@ -748,6 +779,14 @@ impl<F: ListFile> Guard<F> {
     pub(crate) fn note_read(&mut self, key: &Key) {
         if self.existed.contains(key) && !self.read_keys.contains(key) {
             let _ = self.read_keys.push(*key, GFP_KERNEL);
+        }
+    }
+
+    /// Replays keys whose reads were delivered before the guard was attached
+    /// (for example during the read-only initrd phase before `finish_attach()`).
+    pub(crate) fn note_reads(&mut self, keys: &[Key]) {
+        for key in keys {
+            self.note_read(key);
         }
     }
 
@@ -1629,5 +1668,63 @@ mod tests {
         WINDOW_STARTED.store(false, Relaxed);
         WINDOW_OPEN.store(0, Relaxed);
         SETUP_AWAITING_ACTIVATION.store(false, Relaxed);
+    }
+
+    #[test]
+    fn initrd_reads_survive_reopen_into_setup_window() -> Result<()> {
+        let bytes = RefCell::new(KVec::new());
+        let (a, b, c, d, unread, gone) = (
+            session(1),
+            session(2),
+            session(3),
+            session(4),
+            session(5),
+            session(6),
+        );
+        let missing = session(7);
+
+        // Initrd read-only store has no Guard yet, so delivered reads accumulate
+        // in DeliveredReads (deduplicated and filtered to live keys).
+        let mut initrd_reads = DeliveredReads::new();
+        initrd_reads.record(&a, true);
+        initrd_reads.record(&a, true);
+        initrd_reads.record(&b, true);
+        initrd_reads.record(&c, true);
+        initrd_reads.record(&d, true);
+        initrd_reads.record(&gone, true);
+        initrd_reads.record(&missing, false);
+        assert_eq!(initrd_reads.as_slice(), &[a, b, c, d, gone]);
+
+        // finish_attach() transfers prior reads across the writable reopen and
+        // replays them into the newly attached Guard.
+        let prior = initrd_reads.take();
+        assert!(initrd_reads.as_slice().is_empty());
+
+        let reopened_live = [a, b, c, d, unread];
+        let mut reopened_reads = DeliveredReads::new();
+        for key in prior.as_slice() {
+            reopened_reads.record(key, reopened_live.contains(key));
+        }
+        assert_eq!(reopened_reads.as_slice(), &[a, b, c, d]);
+
+        let mut guard = Guard::with_file(
+            1,
+            keys(&reopened_live)?,
+            Ok(mem(&bytes)),
+        );
+        guard.note_reads(reopened_reads.as_slice());
+        guard.window = || Some(Rewrite::KeybagSetup);
+
+        // Unread key and delete are still refused; the three initrd-read
+        // lockers pass and the 4th hits the budget cap.
+        assert_eq!(guard.check(&unread, true), Err(EPERM));
+        assert_eq!(guard.check(&a, false), Err(EPERM));
+        for locker in [a, b, c] {
+            assert_eq!(guard.check(&locker, true), Ok(()));
+            assert_eq!(guard.take_save_previous(), Some(Rewrite::KeybagSetup));
+        }
+        assert_eq!(guard.check(&d, true), Err(EPERM));
+        assert!(listed(&bytes).is_empty());
+        Ok(())
     }
 }
