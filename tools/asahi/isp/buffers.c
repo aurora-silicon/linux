@@ -210,6 +210,7 @@ struct hardware {
 
 struct apple_isp {
 	void *dcp;
+	bool capture_indicator_asserted;
 	struct isp_format fmt;
 	struct isp_channel *chan_bh;
 	const struct hardware *hw;
