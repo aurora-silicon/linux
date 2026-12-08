@@ -972,29 +972,29 @@ unsafe extern "C" fn aop_pcm_open(substream: *mut bindings::snd_pcm_substream) -
     }
     data.regate.store(false, Relaxed);
     data.stop_unconfirmed.store(false, Relaxed);
-    // No firmware power request for the array before the panel shows its
-    // indicator. A refusal still opens the PCM, unpowered: a client that
-    // opens it while the panel is off keeps the device, trigger START
-    // refuses it, and prepare asks the display again.
+    // The array's microphones are not powered before the panel shows its
+    // indicator. A refusal still opens the PCM: a client that opens it while
+    // the panel is off keeps the device, trigger START refuses it, and
+    // prepare asks the display again.
     let admitted = match data.indicator_on() {
         Ok(()) => true,
         Err(e) if e == EPERM || e == EBUSY => false,
         Err(e) => return e.to_errno(),
     };
     data.deferred.store(!admitted, Relaxed);
-    if admitted {
-        if let Err(e) = data.set_audio_power(POWER_STATE_IDLE, 0) {
-            dev_err!(data.dev, "Unable to enter 'pw1 ' state");
-            data.indicator_off();
-            return e.to_errno();
-        }
+    // 'pw1 ' powers the array's DMA path, not its microphones (those need
+    // 'pwrd'): the host channel and its buffer must not be touched before it.
+    if let Err(e) = data.set_audio_power(POWER_STATE_IDLE, 0) {
+        dev_err!(data.dev, "Unable to enter 'pw1 ' state");
+        data.deferred.store(false, Relaxed);
+        data.indicator_off();
+        return e.to_errno();
     }
     // ALSA does not call close after a failed open: unwind 'pw1 ' after any DMA release,
     // and the indicator once the firmware confirmed the array is off.
     let power = ScopeGuard::new(|| {
-        if !admitted {
-            data.deferred.store(false, Relaxed);
-        } else if data.set_audio_power(POWER_STATE_OFF, 0).is_err() {
+        data.deferred.store(false, Relaxed);
+        if data.set_audio_power(POWER_STATE_OFF, 0).is_err() {
             dev_err!(data.dev, "Unable to restore 'idle' power state");
         } else {
             data.indicator_off();
@@ -1082,9 +1082,9 @@ unsafe extern "C" fn aop_pcm_open(substream: *mut bindings::snd_pcm_substream) -
     0
 }
 
-/// A capture the display refused at open asks again here, as at open: the
-/// indicator first, then `'pw1 '` and `'pwrd'`. Another refusal is not an
-/// error: trigger START refuses the stream.
+/// A capture the display refused at open (in `'pw1 '`) asks again here: the
+/// indicator first, then `'pwrd'`. Another refusal is not an error: trigger
+/// START refuses the stream.
 unsafe extern "C" fn aop_pcm_prepare(substream: *mut bindings::snd_pcm_substream) -> i32 {
     let data = unsafe { Arc::<SndSocAopData>::borrow((*substream).private_data.cast()) };
     let _power = data.power.lock();
@@ -1096,14 +1096,10 @@ unsafe extern "C" fn aop_pcm_prepare(substream: *mut bindings::snd_pcm_substream
         Err(e) if e == EPERM || e == EBUSY => return 0,
         Err(e) => return e.to_errno(),
     }
-    if let Err(e) = data.set_audio_power(POWER_STATE_IDLE, 0) {
-        dev_err!(data.dev, "Unable to enter 'pw1 ' state");
-        data.indicator_off();
-        return e.to_errno();
-    }
     if let Err(e) = data.set_audio_power(POWER_STATE_ON, 1) {
         dev_err!(data.dev, "Unable to power mic on");
-        if data.set_audio_power(POWER_STATE_OFF, 0).is_ok() {
+        // The indicator stays until the firmware confirms the array is idle.
+        if data.set_audio_power(POWER_STATE_IDLE, 1).is_ok() {
             data.indicator_off();
         }
         return e.to_errno();
@@ -1115,14 +1111,15 @@ unsafe extern "C" fn aop_pcm_prepare(substream: *mut bindings::snd_pcm_substream
 /// No sample moves for a capture the display has not admitted.
 unsafe extern "C" fn aop_pcm_trigger(substream: *mut bindings::snd_pcm_substream, cmd: i32) -> i32 {
     let data = unsafe { Arc::<SndSocAopData>::borrow((*substream).private_data.cast()) };
-    if matches!(
-        cmd as u32,
-        bindings::SNDRV_PCM_TRIGGER_START
+    if data.deferred.load(Acquire) {
+        // Its host channel never started: the stop after a refused START has
+        // nothing to stop.
+        return match cmd as u32 {
+            bindings::SNDRV_PCM_TRIGGER_START
             | bindings::SNDRV_PCM_TRIGGER_RESUME
-            | bindings::SNDRV_PCM_TRIGGER_PAUSE_RELEASE
-    ) && data.deferred.load(Acquire)
-    {
-        return EPERM.to_errno();
+            | bindings::SNDRV_PCM_TRIGGER_PAUSE_RELEASE => EPERM.to_errno(),
+            _ => 0,
+        };
     }
     unsafe { bindings::snd_dmaengine_pcm_trigger(substream, cmd) }
 }
@@ -1140,9 +1137,13 @@ unsafe extern "C" fn aop_pcm_close(substream: *mut bindings::snd_pcm_substream) 
     let _power = data.power.lock();
     data.regate.store(false, Release);
     data.stop_unconfirmed.store(false, Release);
-    // Never admitted: no firmware power request was made.
+    // Never admitted: the array is only in 'pw1 ', and holds no indicator.
     if data.deferred.load(Acquire) {
         data.deferred.store(false, Release);
+        if let Err(e) = data.set_audio_power(POWER_STATE_OFF, 0) {
+            dev_err!(data.dev, "Unable to enter 'idle' power state");
+            return e.to_errno();
+        }
         return 0;
     }
     // A failed power-down keeps the indicator: the array may still run.

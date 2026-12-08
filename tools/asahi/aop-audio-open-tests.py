@@ -7,7 +7,7 @@ it with rustc --test to verify that every error path after POWER_STATE_IDLE
 releases any acquired DMA channel first and restores POWER_STATE_OFF ('idle'),
 while the success path dismisses both guards and increments open_streams.
 The display indicator is requested before any firmware power request (a refusal
-opens the PCM unpowered) and
+opens the PCM with only the DMA path powered, never the microphones) and
 released only after the firmware confirmed 'idle'.
 """
 import argparse
@@ -388,33 +388,45 @@ fn idle_power_failure_returns_without_off() {
 }
 
 #[test]
-fn refused_indicator_opens_unpowered() {
+fn refused_indicator_opens_without_powering_the_microphones() {
     // The PCM still opens (so a client probing it with the panel off keeps
-    // the device), but no firmware power request is made: trigger START
-    // refuses it until prepare gets the indicator presented.
-    let (ret, open, ev) = run_open(FaultPlan { refuse_indicator: true, ..Default::default() });
+    // the device). The array gets only 'pw1 ', which its DMA path needs, never
+    // 'pwrd': trigger START refuses it until prepare gets the indicator.
+    let ((ret, open, ev), held) =
+        run_open_held(FaultPlan { refuse_indicator: true, ..Default::default() });
     assert_eq!(ret, 0);
     assert_eq!(open, 1);
+    assert!(!held);
     assert_eq!(
         ev,
         vec![
             Event::IndicatorOn,
+            Event::Power(POWER_STATE_IDLE, 0),
             Event::DmaRequest,
             Event::SetManagedBuffer,
             Event::RefineHwparams,
             Event::PcmOpen,
         ]
     );
-    assert!(!ev.iter().any(|e| matches!(e, Event::Power(..))));
+    assert!(!ev.iter().any(|e| matches!(e, Event::Power(POWER_STATE_ON, _))));
 }
 
 #[test]
-fn refused_indicator_with_dma_failure_unwinds_without_power() {
-    let (ret, open, ev) =
-        run_open(FaultPlan { refuse_indicator: true, fail_dma_req: true, ..Default::default() });
+fn refused_indicator_with_dma_failure_unwinds_pw1() {
+    let ((ret, open, ev), held) =
+        run_open_held(FaultPlan { refuse_indicator: true, fail_dma_req: true, ..Default::default() });
     assert_eq!(ret, ENODEV.to_errno());
     assert_eq!(open, 0);
-    assert_eq!(ev, vec![Event::IndicatorOn, Event::DmaRequest]);
+    assert!(!held);
+    assert_eq!(
+        ev,
+        vec![
+            Event::IndicatorOn,
+            Event::Power(POWER_STATE_IDLE, 0),
+            Event::DmaRequest,
+            Event::Power(POWER_STATE_OFF, 0),
+        ]
+    );
 }
 
 #[test]
