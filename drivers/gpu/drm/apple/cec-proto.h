@@ -23,8 +23,9 @@
  *   3  HPD (0x10 B): u8 connected at +0x00.
  *   4  EDID attributes (0x50 B): __le16 physical address at +0x00.
  *
- * Both endpoints share this layout on firmware 13.5 and later (12.3 uses
- * shifted audio/AV command IDs and stays excluded).
+ * On endpoint 0x29, the driver enables this layout only for firmware 27.2
+ * (DCP_FIRMWARE_V_27_0); 13.x/14.x/26.6 endpoint 0x29 layouts still need a
+ * hardware capture before widening the allow-list.
  */
 #ifndef __APPLE_DCP_CEC_PROTO_H__
 #define __APPLE_DCP_CEC_PROTO_H__

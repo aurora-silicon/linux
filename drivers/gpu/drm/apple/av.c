@@ -18,7 +18,6 @@
 
 #include "audio.h"
 #include "afk.h"
-#include "cec.h"
 #include "av.h"
 #include "cec.h"
 #include "dcp.h"

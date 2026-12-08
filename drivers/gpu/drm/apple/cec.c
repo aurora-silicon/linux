@@ -799,7 +799,15 @@ static struct dcp_cec *dcp_cec_ensure_state(struct apple_dcp *dcp)
 
 static bool dcp_cec_classic_capable(struct apple_dcp *dcp)
 {
-	return dcp && dcp->fw_compat >= DCP_FIRMWARE_V_13_5;
+	if (!dcp)
+		return false;
+
+	switch (dcp->fw_compat) {
+	case DCP_FIRMWARE_V_27_0:
+		return true;
+	default:
+		return false;
+	}
 }
 
 static bool dcp_cec_endpoint_supported(struct apple_dcp *dcp, u32 endpoint)
@@ -812,7 +820,7 @@ static bool dcp_cec_endpoint_supported(struct apple_dcp *dcp, u32 endpoint)
 /*
  * Compact endpoint 0x2b publishes "dcpav-cec-interface-epic" and classic
  * endpoint 0x29 publishes "DCPDPCECInterface" (same Group 0 / Group 2 wire
- * layout on firmware 13.5+). Register as soon as the AV endpoint is live so
+ * layout on firmware 27.2). Register as soon as the AV endpoint is live so
  * CEC_CAP_NEEDS_HPD clients can configure /dev/cecN before a sink is plugged
  * in.
  */
@@ -1300,7 +1308,7 @@ static const struct apple_epic_service_ops dcp_cec_classic_ops[] = {
 };
 
 /*
- * Start AV endpoint 0x2b (compact) or 0x29 (classic, fw 13.5+) on HDMI DCPs
+ * Start AV endpoint 0x2b (compact) or 0x29 (classic, fw 27.2) on HDMI DCPs
  * when audio did not start dcp->avep (e.g. appledrm.hdmi_audio=0 or
  * !CONFIG_DRM_APPLE_AUDIO). dcp_start() and dcp_start_desktop_external() are
  * one-shot per device bind, and avep_cleanup_registered guards against

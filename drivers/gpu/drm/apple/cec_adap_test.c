@@ -1003,25 +1003,40 @@ static void cec_adap_classic_ep29_lifecycle_test(struct kunit *test)
 
 static void cec_adap_classic_ep29_fw_gate_test(struct kunit *test)
 {
+	static const enum dcp_firmware_version refused[] = {
+		DCP_FIRMWARE_UNKNOWN,
+		DCP_FIRMWARE_V_12_3,
+		DCP_FIRMWARE_V_13_5,
+		DCP_FIRMWARE_V_14_7,
+		DCP_FIRMWARE_V_14_7_TEMPLATE,
+		DCP_FIRMWARE_H17P,
+		DCP_FIRMWARE_V_26_6,
+		DCP_FIRMWARE_M4,
+		DCP_FIRMWARE_V_26_6_DESKTOP,
+		DCP_FIRMWARE_IBOOT,
+	};
 	struct dcp_cec_test_ctx *ctx = dcp_cec_test_setup(test);
 	struct dcp_cec *cec = ctx->dcp->cec;
+	unsigned int i;
 
 	ctx->dcp->avep = ctx->ep;
 	ctx->ep->endpoint = AV_ENDPOINT;
 	ctx->ep->compact = false;
 	ctx->srv[0].ops = &dcp_cec_classic_ops[2];
 
-	/* Firmware 12.3 uses shifted AV command IDs and must stay excluded. */
-	ctx->dcp->fw_compat = DCP_FIRMWARE_V_12_3;
-	KUNIT_EXPECT_FALSE(test, dcp_cec_has_endpoint(ctx->dcp));
-	dcp_cec_service_init(&ctx->srv[0], "dcpav-cec-interface-epic",
-			     "DCPDPCECInterface", 0);
-	flush_work(&cec->lifecycle_work);
-	KUNIT_EXPECT_EQ(test, ctx->open_calls, 0U);
-	KUNIT_EXPECT_NULL(test, cec->srv);
+	/* Every uncaptured firmware/mode stays excluded on endpoint 0x29. */
+	for (i = 0; i < ARRAY_SIZE(refused); i++) {
+		ctx->dcp->fw_compat = refused[i];
+		KUNIT_EXPECT_FALSE(test, dcp_cec_has_endpoint(ctx->dcp));
+		dcp_cec_service_init(&ctx->srv[0], "dcpav-cec-interface-epic",
+				     "DCPDPCECInterface", 0);
+		flush_work(&cec->lifecycle_work);
+		KUNIT_EXPECT_EQ(test, ctx->open_calls, 0U);
+		KUNIT_EXPECT_NULL(test, cec->srv);
+	}
 
-	/* Firmware 13.5+ is admitted on classic endpoint 0x29. */
-	ctx->dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	/* Firmware 27.2 (captured on T6030) is admitted on endpoint 0x29. */
+	ctx->dcp->fw_compat = DCP_FIRMWARE_V_27_0;
 	KUNIT_EXPECT_TRUE(test, dcp_cec_has_endpoint(ctx->dcp));
 
 	/* Active Type-C route must still be ignored on endpoint 0x29. */
