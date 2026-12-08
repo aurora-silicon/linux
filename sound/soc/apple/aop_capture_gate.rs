@@ -21,7 +21,8 @@ use kernel::{
 ///
 /// A microphone that the device tree connects to a display may reach
 /// userspace only once that display has presented its indicator: prepare
-/// admits it, sleeping until the display confirms or refuses.  The hold ends
+/// admits it, sleeping until the display confirms or refuses, and trigger
+/// START refuses with EPERM a stream that was not admitted.  The hold ends
 /// only after the firmware has stopped producing for the stream; when that
 /// is uncertain, the indicator stays.  The next admission then first needs
 /// the driver to confirm the stop, and only then drops the stale hold and
@@ -124,6 +125,14 @@ impl CaptureGate {
             dev_warn!(dev, "{}: capture refused by the display indicator: {}\n", self.name, ret);
             refusal(ret)
         })
+    }
+
+    /// Admission at prepare: a refusal does not fail the stream.  The PCM
+    /// stays usable, so a client that opens and sets it up while the panel is
+    /// off keeps the device.  Trigger START refuses with EPERM until a later
+    /// prepare (after the panel is back) gets the indicator presented.
+    pub(crate) fn admit_at_prepare(&self, dev: &device::Device, stop: impl FnOnce() -> bool) -> bool {
+        self.admit(dev, stop).is_ok()
     }
 
     pub(crate) fn admitted(&self) -> bool {
