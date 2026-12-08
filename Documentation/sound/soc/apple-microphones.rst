@@ -34,5 +34,8 @@ Software should find a microphone by its PCM id (``hpai``, ``lpai``). The
 without opening it (opening a PCM asks for the capture indicator), so a single
 use-case configuration covers every Mac.
 
+The HQAI is the user's microphone. The LPMic is a developer device: it stays
+reachable through ALSA, but desktop audio stacks do not list it as an input.
+
 Where the display has a capture indicator, opening either PCM is refused
 until the indicator is shown (red for the HQAI, orange for the LPMic).

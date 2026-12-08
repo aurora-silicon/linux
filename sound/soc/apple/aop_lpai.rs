@@ -5,8 +5,8 @@
 //! A capture-only PCM next to the high-power array, on the same card (device
 //! 1, "LPMic", see Documentation/sound/soc/apple-microphones.rst).  The
 //! low-power microphone is the always-available microphone the firmware runs
-//! for listening; desktops offer it as a second, lower-priority microphone,
-//! never the default input.
+//! for listening.  It is a developer device, reached through ALSA behind its
+//! own capture indicator; desktops never list it as an input.
 //!
 //! On T8112 and T6000 class firmware the samples come inline in the audio
 //! service's own reports (EPIC report subtype 0xee).  Each report is a packet
