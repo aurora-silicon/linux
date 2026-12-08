@@ -97,6 +97,37 @@ static void indicator_changes_capture_mix(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp_ind_stop(&ind));
 }
 
+static void indicator_refused_mix_keeps_capture_owner(struct kunit *test)
+{
+	struct dcp_ind_presentation camera, mixed, retry;
+	struct dcp_indicator ind = {};
+	unsigned int active = 0;
+
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
+	camera = ind.request;
+	dcp_ind_present_done(&ind, camera);
+	KUNIT_EXPECT_TRUE(test, dcp_ind_capture_admit(&ind, camera, DCP_PRIVACY_CAMERA, &active));
+
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, active | DCP_PRIVACY_RAW_MIC), 0);
+	mixed = ind.request;
+	dcp_ind_present_done(&ind, camera);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_capture_admit(&ind, mixed, DCP_PRIVACY_RAW_MIC, &active));
+	KUNIT_EXPECT_EQ(test, active, DCP_PRIVACY_CAMERA);
+
+	/* No display: only the admitted camera remains an owner. */
+	dcp_ind_suspend(&ind);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_capture_admit(&ind, mixed, DCP_PRIVACY_RAW_MIC, &active));
+	KUNIT_EXPECT_EQ(test, active, DCP_PRIVACY_CAMERA);
+
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, active | DCP_PRIVACY_RAW_MIC), 0);
+	retry = ind.request;
+	dcp_ind_present_done(&ind, mixed);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_capture_admit(&ind, retry, DCP_PRIVACY_RAW_MIC, &active));
+	dcp_ind_present_done(&ind, retry);
+	KUNIT_EXPECT_TRUE(test, dcp_ind_capture_admit(&ind, retry, DCP_PRIVACY_RAW_MIC, &active));
+	KUNIT_EXPECT_EQ(test, active, DCP_PRIVACY_CAMERA | DCP_PRIVACY_RAW_MIC);
+}
+
 /*
  * A DRM unbind drops the plane while the camera may still stream: the request
  * is kept and asked for again. A request that was ended, or never made, is not.
@@ -681,6 +712,7 @@ static struct kunit_case indicator_cases[] = {
 	KUNIT_CASE(indicator_idle_ignores_presents),
 	KUNIT_CASE(indicator_unchanged_mask),
 	KUNIT_CASE(indicator_changes_capture_mix),
+	KUNIT_CASE(indicator_refused_mix_keeps_capture_owner),
 	KUNIT_CASE(indicator_resumes_only_a_kept_request),
 	KUNIT_CASE(indicator_refused_commit_is_retried),
 	KUNIT_CASE(indicator_retry_ends_with_the_request),

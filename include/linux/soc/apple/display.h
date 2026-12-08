@@ -104,19 +104,30 @@ static inline bool apple_t6041_dcpext_v27_2(const struct device_node *np)
 }
 
 /*
- * Gate internal camera capture on the kernel-owned indicator. set(true)
- * succeeds only after the internal panel confirms its matching present.
- * An unavailable panel or a timeout refuses capture. This software gate
- * protects against userspace with a trusted kernel.
+ * Capture drivers own these kinds from admission through their last sample.
+ * Admission succeeds only after the internal panel confirms the matching mix.
  */
-#if IS_ENABLED(CONFIG_DRM_APPLE)
-int apple_dcp_camera_indicator_set(struct device *dcp, bool on);
+enum apple_dcp_capture_kind {
+	APPLE_DCP_CAPTURE_CAMERA,
+	APPLE_DCP_CAPTURE_HQ_MIC,
+	APPLE_DCP_CAPTURE_LP_MIC,
+};
+
+#if IS_REACHABLE(CONFIG_DRM_APPLE)
+int apple_dcp_capture_indicator_set(struct device *dcp, enum apple_dcp_capture_kind kind,
+				   bool on);
 #else
-static inline int apple_dcp_camera_indicator_set(struct device *dcp, bool on)
+static inline int apple_dcp_capture_indicator_set(struct device *dcp,
+						  enum apple_dcp_capture_kind kind, bool on)
 {
-	return -ENODEV;
+	return on ? -ENODEV : 0;
 }
 #endif
+
+static inline int apple_dcp_camera_indicator_set(struct device *dcp, bool on)
+{
+	return apple_dcp_capture_indicator_set(dcp, APPLE_DCP_CAPTURE_CAMERA, on);
+}
 
 /* T8122 internal DCP image shipped with macOS 27.2 (26B123). */
 #define APPLE_T8122_DCP_26B123_UUID "93FA4B31-BB97-3B2A-8673-49EA489EE9C1"

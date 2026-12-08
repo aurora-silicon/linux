@@ -90,6 +90,17 @@ static inline bool dcp_ind_confirmed(const struct dcp_indicator *ind,
 	return ind->state == DCP_IND_LIT && dcp_ind_same_presentation(ind->request, request);
 }
 
+/* Only the confirmed mix can add a new owner. A refusal changes no owners. */
+static inline bool dcp_ind_capture_admit(const struct dcp_indicator *ind,
+					struct dcp_ind_presentation request,
+					unsigned int kind, unsigned int *active)
+{
+	if (request.mask != (*active | kind) || !dcp_ind_confirmed(ind, request))
+		return false;
+	*active = request.mask;
+	return true;
+}
+
 /* The request is over: stopped, failed or withdrawn. An on retry has no request left. */
 static inline void dcp_ind_end(struct dcp_indicator *ind)
 {

@@ -448,7 +448,8 @@ static void dcp_indicator_watch(struct work_struct *work)
 	spin_lock_irqsave(&ci->lock, flags);
 	pending = ci->state.state == DCP_IND_PENDING;
 	spin_unlock_irqrestore(&ci->lock, flags);
-	if (!pending)
+	/* A failed mix transition must leave the running streams' layer alone. */
+	if (!pending || ci->active_mask)
 		return;
 
 	dev_warn(dcp->dev, "camera indicator not presented within %u ms, withdrawn\n",
@@ -568,41 +569,87 @@ static bool dcp_indicator_presented(struct dcp_camera_indicator *ci,
 	return dcp_ind_confirmed(&ci->state, request);
 }
 
-int apple_dcp_camera_indicator_set(struct device *dev, bool on)
+/* ctl held. On a failed admission or a release, keep all surviving owners. */
+static void dcp_indicator_restore_active(struct apple_dcp *dcp)
+{
+	struct dcp_camera_indicator *ci = &dcp->camera_ind;
+	int ret;
+
+	if (!ci->active_mask) {
+		dcp_indicator_stop(dcp);
+		return;
+	}
+	if (ci->plane) {
+		ret = dcp_indicator_request(dcp, ci->active_mask);
+		if (!ret || ret == -EBUSY)
+			return;
+		dev_warn(dcp->dev, "capture indicator mix restore failed: %d\n", ret);
+	}
+
+	/* Keep the demand across display unbind or modeset failure. */
+	guard(spinlock_irqsave)(&ci->lock);
+	dcp_ind_suspend(&ci->state);
+	ci->state.request.mask = ci->active_mask;
+}
+
+int apple_dcp_capture_indicator_set(struct device *dev, enum apple_dcp_capture_kind kind,
+				   bool on)
 {
 	struct dcp_ind_presentation request;
-	struct apple_dcp *dcp;
 	struct dcp_camera_indicator *ci;
+	struct apple_dcp *dcp;
+	unsigned int bit;
 	unsigned long deadline, now;
 	long waited;
 	int ret;
 
-	/* The device lock keeps the DCP bound, and its state alive, for the call. */
+	switch (kind) {
+	case APPLE_DCP_CAPTURE_CAMERA:
+		bit = DCP_PRIVACY_CAMERA;
+		break;
+	case APPLE_DCP_CAPTURE_HQ_MIC:
+		bit = DCP_PRIVACY_HQ_MIC;
+		break;
+	case APPLE_DCP_CAPTURE_LP_MIC:
+		bit = DCP_PRIVACY_RAW_MIC;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	/* Serialize all capture owners and keep the DCP bound during admission. */
 	guard(device)(dev);
 	dcp = dev_get_drvdata(dev);
 	if (!dcp || !dev->driver)
 		return on ? -ENODEV : 0;
 	ci = &dcp->camera_ind;
-	/* Set from the device tree at probe, so a DCP that never probed it has no lock to take. */
 	if (!ci->has_surf)
 		return on ? -ENODEV : 0;
 
 	scoped_guard(mutex, &ci->ctl) {
 		if (!on) {
-			dcp_indicator_stop(dcp);
+			if (ci->active_mask & bit) {
+				ci->active_mask &= ~bit;
+				dcp_indicator_restore_active(dcp);
+			}
 			return 0;
 		}
 		if (!ci->plane)
 			return -ENODEV;
-		ret = dcp_indicator_request(dcp, DCP_PRIVACY_CAMERA);
-		if (ret)
+		if (ci->active_mask & bit)
+			return -EBUSY;
+
+		ret = dcp_indicator_request(dcp, ci->active_mask | bit);
+		if (ret && ret != -EBUSY) {
+			dcp_indicator_restore_active(dcp);
 			return ret;
+		}
 		scoped_guard(spinlock_irqsave, &ci->lock) {
 			request = ci->state.request;
 			ret = ci->state.state == DCP_IND_OFF ? -ENODEV : 0;
 		}
 		if (ret) {
-			dcp_indicator_stop(dcp);
+			dcp_indicator_restore_active(dcp);
 			return ret;
 		}
 		deadline = ci->deadline;
@@ -612,17 +659,19 @@ int apple_dcp_camera_indicator_set(struct device *dev, bool on)
 	now = jiffies;
 	waited = wait_event_killable_timeout(ci->presented, dcp_indicator_presented(ci, request),
 					     time_after(deadline, now) ? deadline - now : 0);
-	if (waited > 0)
-		return 0;
 
 	guard(mutex)(&ci->ctl);
-	scoped_guard(spinlock_irqsave, &ci->lock)
-		ret = dcp_ind_same_presentation(ci->state.request, request);
-	if (ret)
-		dcp_indicator_stop(dcp);
-	return waited < 0 ? waited : -ETIMEDOUT;
+	if (waited > 0) {
+		guard(spinlock_irqsave)(&ci->lock);
+		if (dcp_ind_capture_admit(&ci->state, request, bit, &ci->active_mask))
+			return 0;
+	}
+	ret = waited < 0 ? waited : -ETIMEDOUT;
+	dcp_indicator_restore_active(dcp);
+	dev_warn_ratelimited(dev, "capture indicator refused source %d: %d\n", kind, ret);
+	return ret;
 }
-EXPORT_SYMBOL_GPL(apple_dcp_camera_indicator_set);
+EXPORT_SYMBOL_GPL(apple_dcp_capture_indicator_set);
 
 static struct dcp_ind_presentation dcp_indicator_frame_presentation(struct drm_framebuffer *fb)
 {
