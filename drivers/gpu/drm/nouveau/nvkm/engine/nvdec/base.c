@@ -30,10 +30,38 @@ nvkm_nvdec_dtor(struct nvkm_engine *engine)
 	return nvdec;
 }
 
+static int
+nvkm_nvdec_init(struct nvkm_engine *engine)
+{
+	struct nvkm_nvdec *nvdec = nvkm_nvdec(engine);
+
+	if (nvdec->func->init)
+		return nvdec->func->init(nvdec);
+	return 0;
+}
+
+static int
+nvkm_nvdec_oclass_get(struct nvkm_oclass *oclass, int index)
+{
+	struct nvkm_nvdec *nvdec = nvkm_nvdec(oclass->engine);
+	int c = 0;
+
+	while (nvdec->func->sclass[c].oclass) {
+		if (c == index) {
+			oclass->base = nvdec->func->sclass[c];
+			return index;
+		}
+		c++;
+	}
+
+	return c;
+}
+
 static const struct nvkm_engine_func
 nvkm_nvdec = {
 	.dtor = nvkm_nvdec_dtor,
-	.sclass = { {} },
+	.init = nvkm_nvdec_init,
+	.fifo.sclass = nvkm_nvdec_oclass_get,
 };
 
 int

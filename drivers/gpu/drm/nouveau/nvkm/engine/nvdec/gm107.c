@@ -21,7 +21,7 @@
  */
 #include "priv.h"
 
-static const struct nvkm_falcon_func
+const struct nvkm_falcon_func
 gm107_nvdec_flcn = {
 	.disable = gm200_flcn_disable,
 	.enable = gm200_flcn_enable,
@@ -32,12 +32,12 @@ gm107_nvdec_flcn = {
 	.dmem_pio = &gm200_flcn_dmem_pio,
 };
 
-static const struct nvkm_nvdec_func
+const struct nvkm_nvdec_func
 gm107_nvdec = {
 	.flcn = &gm107_nvdec_flcn,
 };
 
-static int
+int
 gm107_nvdec_nofw(struct nvkm_nvdec *nvdec, int ver,
 		 const struct nvkm_nvdec_fwif *fwif)
 {
