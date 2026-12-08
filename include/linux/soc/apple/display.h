@@ -174,6 +174,29 @@ static inline int apple_dcp_capture_gate_of(struct device *dev, const char *prop
 	return ret;
 }
 
+/*
+ * Whether the kernel shows the indicator for every sample of a capture device
+ * whose DT property @prop names its display: that display is available and
+ * declares an indicator surface. The device's gate then refuses capture while
+ * the display cannot confirm the indicator. A camera on a display profile
+ * without a completion hook is admitted without one: callers check
+ * apple_dcp_camera_indicator_unsupported() for that once the display is bound.
+ */
+static inline bool apple_dcp_capture_owned_of(const struct device_node *np,
+					      const char *prop)
+{
+	struct device_node *dcp;
+	bool owned;
+
+	if (!IS_REACHABLE(CONFIG_DRM_APPLE) || !np)
+		return false;
+	dcp = of_parse_phandle(np, prop, 0);
+	owned = dcp && of_device_is_available(dcp) &&
+		of_property_present(dcp, "apple,camera-indicator-surface");
+	of_node_put(dcp);
+	return owned;
+}
+
 /* T8122 internal DCP image shipped with macOS 27.2 (26B123). */
 #define APPLE_T8122_DCP_26B123_UUID "93FA4B31-BB97-3B2A-8673-49EA489EE9C1"
 /* T8122 internal DCP image shipped with macOS 27.2.1 (26B131). */
