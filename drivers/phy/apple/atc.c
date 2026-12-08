@@ -10397,6 +10397,24 @@ static int atcphy_suspend(struct device *dev)
 	 * itself until the resume: the router's power states do not keep it.
 	 * Without either, or in a deeper sleep state, it is lost.
 	 */
+	/*
+	 * A deep sleep powers the domain off. If DWC3 stayed stopped across a
+	 * back-to-back suspend (or never started on a DP-only cable), its
+	 * usb3 power_off path did not run to release a mux-owned common epoch
+	 * re-established after the preceding resume. Tear down an idle non-CIO
+	 * common epoch here once DWC3 and DCP have stopped.
+	 */
+	if (atcphy->t8132_common_owned &&
+	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE &&
+	    !atcphy->t8132_failed && !atcphy->dwc3_running &&
+	    !atcphy->cio_powered && !atcphy_mode_is_cio(atcphy->mode) &&
+	    !atcphy->pipe_pending &&
+	    atcphy->pipe_state == ATCPHY_PIPEHANDLER_STATE_DUMMY) {
+		int ret = atcphy_configure(atcphy, APPLE_ATCPHY_MODE_OFF);
+
+		if (ret)
+			return ret;
+	}
 	if (atcphy->t8132_common_owned &&
 	    (pm_suspend_target_state != PM_SUSPEND_TO_IDLE ||
 	     !(atcphy->dwc3_running || atcphy_cio_can_hold(atcphy))))
