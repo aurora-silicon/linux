@@ -444,15 +444,18 @@ nouveau_abi16_ioctl_channel_alloc(ABI16_IOCTL_ARGS)
 	list_add(&chan->head, &abi16->channels);
 
 	/*
-	 * Unpark runtime-idle MCLK before binding a userspace FIFO channel so
-	 * DRAMPLL re-lock and training never collide with active PBDMA work.
+	 * Pin FB active across userspace FIFO channel allocation so idle
+	 * MCLK park (PFIFO_FB_IFACE disable / FB_PAUSE) never collides with
+	 * VRAM instance memory setup or PFIFO runlist commit.
 	 */
 	if (nvxx_fb(drm) && nvxx_fb(drm)->ram)
-		gp100_ram_idle_touch(nvxx_fb(drm)->ram);
+		gp100_ram_vram_mmap_get(nvxx_fb(drm)->ram);
 
 	/* create channel object and initialise dma and fence management */
 	ret = nouveau_channel_new(cli, false, runm, init->fb_ctxdma_handle,
 				  init->tt_ctxdma_handle, &chan->chan);
+	if (nvxx_fb(drm) && nvxx_fb(drm)->ram)
+		gp100_ram_vram_mmap_put(nvxx_fb(drm)->ram);
 	if (ret)
 		goto done;
 

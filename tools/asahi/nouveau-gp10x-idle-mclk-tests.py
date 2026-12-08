@@ -114,10 +114,14 @@ typedef uint64_t u64;
 #define GP100_PFIFO_RUNLIST_PENDING	BIT(20)
 #define GP100_PFIFO_PREEMPT_STATUS	0x002634
 #define GP100_PFIFO_PREEMPT_PENDING	BIT(20)
+#define GP100_PFIFO_SCHED_STATUS	0x00263c
+#define GP100_PFIFO_SCHED_CHSW		BIT(1)
 #define GP100_PFIFO_ENGINE_STATUS(i)	(0x002640 + ((i) * 0x08))
 #define GP100_PFIFO_ENGINE_BUSY		BIT(31)
-#define GP100_PFIFO_ENGINE_ACTIVE	0xc000e000U
+#define GP100_PFIFO_ENGINE_ACTIVE	0xe0008000U
 #define GP100_PFIFO_FB_IFACE		0x0026f0
+#define GP100_PFIFO_PBDMA_STATUS(i)	(0x003080 + ((i) * 0x04))
+#define GP100_PFIFO_PBDMA_CHSW		BIT(15)
 #define GP100_PGRAPH_BUSY		0x40060c
 #define GP100_PGRAPH_STATUS		0x400700
 #define GP100_FBPA_TRAIN_CMD_STOP	0x000c0000U
@@ -199,7 +203,9 @@ struct mock_hw {
 	u32 pgraph_busy;
 	u32 engine_status[8];
 	u32 runlist_status[8];
+	u32 pbdma_status[8];
 	u32 preempt_status;
+	u32 sched_status;
 	u32 pdisp_cap;
 	u32 head_arm[4];
 	u32 head_asy[4];
@@ -236,11 +242,14 @@ static u32 nvkm_rd32(struct nvkm_device *dev, u32 addr)
 	if (addr == GP100_PGRAPH_STATUS) return 0;
 	if (addr == GP100_PGRAPH_BUSY) return dev->hw.pgraph_busy;
 	if (addr == GP100_PFIFO_PREEMPT_STATUS) return dev->hw.preempt_status;
+	if (addr == GP100_PFIFO_SCHED_STATUS) return dev->hw.sched_status;
 	for (i = 0; i < 8; i++) {
 		if (addr == GP100_PFIFO_ENGINE_STATUS(i))
 			return dev->hw.engine_status[i];
 		if (addr == GP100_PFIFO_RUNLIST_STATUS(i))
 			return dev->hw.runlist_status[i];
+		if (addr == GP100_PFIFO_PBDMA_STATUS(i))
+			return dev->hw.pbdma_status[i];
 	}
 	if (addr == GP100_PFIFO_FB_IFACE) return dev->hw.pfifo_fb_iface;
 	if (addr == GP100_PDISP_CAP) return dev->hw.pdisp_cap;
@@ -471,8 +480,15 @@ static void test_park_unpark_transitions(void)
 	assert(dev.hw.fb_pause_sets == 0);
 	dev.hw.engine_status[2] = 0;
 
-	/* PFIFO context-switch (chsw/save/load), runlist pending, or preempt MUST refuse park */
+	/*
+	 * PFIFO context-switch (CTXSW_IN_PROGRESS bit 15 / ENG_RELOAD bit 29),
+	 * runlist pending, preempt pending, sched CHSW, or PBDMA CHSW MUST
+	 * refuse park.
+	 */
 	dev.hw.engine_status[1] = 0x00008000U;
+	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
+	assert(dev.hw.fb_pause_sets == 0);
+	dev.hw.engine_status[1] = 0x20000000U;
 	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
 	assert(dev.hw.fb_pause_sets == 0);
 	dev.hw.engine_status[1] = 0;
@@ -486,6 +502,23 @@ static void test_park_unpark_transitions(void)
 	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
 	assert(dev.hw.fb_pause_sets == 0);
 	dev.hw.preempt_status = 0;
+
+	dev.hw.sched_status = GP100_PFIFO_SCHED_CHSW;
+	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
+	assert(dev.hw.fb_pause_sets == 0);
+	dev.hw.sched_status = 0;
+
+	dev.hw.pbdma_status[0] = GP100_PFIFO_PBDMA_CHSW;
+	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
+	assert(dev.hw.fb_pause_sets == 0);
+	dev.hw.pbdma_status[0] = 0;
+
+	/*
+	 * Resident idle context (CTX_STATUS_VALID = 0x2000, bit 13) with
+	 * ENGINE_IDLE and CTXSW=0 MUST still allow headless idle park!
+	 */
+	dev.hw.engine_status[0] = 0x00002000U;
+	dev.hw.pbdma_status[0] = 0x00002000U;
 
 	/* Recent submission touch MUST refuse idle park until quiet window passes */
 	gp100_ram_idle_touch(&ram);

@@ -67,10 +67,15 @@
 #define GP100_PFIFO_RUNLIST_PENDING	BIT(20)
 #define GP100_PFIFO_PREEMPT_STATUS	0x002634
 #define GP100_PFIFO_PREEMPT_PENDING	BIT(20)
+#define GP100_PFIFO_SCHED_STATUS	0x00263c
+#define GP100_PFIFO_SCHED_CHSW		BIT(1)
 #define GP100_PFIFO_ENGINE_STATUS(i)	(0x002640 + ((i) * 0x08))
 #define GP100_PFIFO_ENGINE_BUSY		BIT(31)
-#define GP100_PFIFO_ENGINE_ACTIVE	0xc000e000U
+/* ENGINE_BUSY (31) | FAULTED (30) | ENG_RELOAD (29) | CTXSW_IN_PROGRESS (15) */
+#define GP100_PFIFO_ENGINE_ACTIVE	0xe0008000U
 #define GP100_PFIFO_FB_IFACE		0x0026f0
+#define GP100_PFIFO_PBDMA_STATUS(i)	(0x003080 + ((i) * 0x04))
+#define GP100_PFIFO_PBDMA_CHSW		BIT(15)
 #define GP100_PGRAPH_BUSY		0x40060c
 #define GP100_PGRAPH_STATUS		0x400700
 #define GP100_FBPA_TRAIN_CMD_STOP	0x000c0000U
@@ -2179,7 +2184,7 @@ static bool
 gp100_ram_engines_idle(struct nvkm_device *device)
 {
 	unsigned int i;
-	u32 pmc, gr_stat, preempt;
+	u32 pmc, gr_stat, preempt, sched;
 
 	/* Reading PGRAPH_STATUS flushes PFIFO_ENGINE_STATUS (0x002640). */
 	if (nvkm_rd32(device, GP100_PGRAPH_STATUS) == 0xffffffffU)
@@ -2198,13 +2203,20 @@ gp100_ram_engines_idle(struct nvkm_device *device)
 	if (preempt == 0xffffffffU || (preempt & GP100_PFIFO_PREEMPT_PENDING))
 		return false;
 
+	sched = nvkm_rd32(device, GP100_PFIFO_SCHED_STATUS);
+	if (sched == 0xffffffffU || (sched & GP100_PFIFO_SCHED_CHSW))
+		return false;
+
 	for (i = 0; i < 8; i++) {
 		u32 st = nvkm_rd32(device, GP100_PFIFO_ENGINE_STATUS(i));
 		u32 rl = nvkm_rd32(device, GP100_PFIFO_RUNLIST_STATUS(i));
+		u32 pb = nvkm_rd32(device, GP100_PFIFO_PBDMA_STATUS(i));
 
 		if (st == 0xffffffffU || (st & GP100_PFIFO_ENGINE_ACTIVE))
 			return false;
 		if (rl == 0xffffffffU || (rl & GP100_PFIFO_RUNLIST_PENDING))
+			return false;
+		if (pb == 0xffffffffU || (pb & GP100_PFIFO_PBDMA_CHSW))
 			return false;
 	}
 
