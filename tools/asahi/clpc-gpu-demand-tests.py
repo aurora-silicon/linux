@@ -1049,7 +1049,7 @@ static void check_t8142(void) {
 // T6041 (M4 Max) steps its CPU floor across the quartile ladder after a
 // 3-sample busy streak, votes DCS 5 / fabric 3 for top-quartile CPU and host
 // GPU demand, samples via per-CPU deferrable idle timers, preserves T6041's
-// DCS 5 / fabric 2 ANE floor, and carries the 2808 MHz Low Power ceiling.
+// DCS 5 / fabric 3 ANE floor, and carries the 2808 MHz Low Power ceiling.
 static void check_t6041(const struct apple_clpc_hw *hw) {
  struct apple_clpc_gpu gpu={0};
  struct apple_clpc_ane ane={0};
@@ -1072,11 +1072,11 @@ static void check_t6041(const struct apple_clpc_hw *hw) {
  jiffies=3036; apple_clpc_sample(&c);
  assert(published==0 && queued_idle);
  ane.active=true; jiffies=3040; apple_clpc_sample(&c);
- assert(published==0x25 && c.last_reason==32 && qos_adds==0);
+ assert(published==0x35 && c.last_reason==32 && qos_adds==0);
  gpu.active=true; jiffies=3044; apple_clpc_sample(&c);
  assert(published==0x35 && c.last_reason==34);
  gpu.active=false; jiffies=3048; apple_clpc_sample(&c);
- assert(published==0x25 && c.last_reason==32);
+ assert(published==0x35 && c.last_reason==32);
  ane.active=false; jiffies=3080; apple_clpc_sample(&c);
  assert(published==0 && queued_idle);
 }
