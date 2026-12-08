@@ -348,6 +348,9 @@ ASAHI_TESTS = {
                                      (out() + ['--old-ref', 'c80d78247f3de9d7444bf903207d472f26585af4'], KILL)]
         + mutations('--mutation', ('writer-free-always', 'writer-ignore-map-page',
                                    'free-unchecked', 'no-flush'), out()),
+    'hibernate-layout-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('hash-zero-rel', 'rel-nomap-not-kept',
+                                   'mbox-nomap-not-kept', 'no-t8103-exclude'), out()),
     'apple-m4-pmu-tests.py': [([], PASS)]
         + mutations('--mutation', ('m1-layout', 'cycles-anywhere', 'expose-8-9', 'flags-in-event'), []),
     # 255761f1d55f leaves streams on a domain whose paging attach failed part way.

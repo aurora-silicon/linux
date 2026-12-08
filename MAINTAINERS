@@ -2164,6 +2164,7 @@ F:	include/linux/soc/apple/sleep.h
 F:	rust/kernel/iio/common/aop_sensors.rs
 F:	rust/kernel/soc/apple/aop.rs
 F:	sound/soc/apple/aop_t8140.rs
+F:	tools/asahi/hibernate-layout-tests.py
 F:	tools/asahi/hibernate-signature-tests.py
 F:	tools/asahi/mt7932*
 F:	tools/testing/apple/

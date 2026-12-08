@@ -169,7 +169,7 @@ static u64 aura_hibernate_layout(u64 h, struct arm64_hibernate_layout *lay)
 	if (np && !of_property_read_u64(np, "aurora,s2r-mailbox", &mbox)) {
 		lay->have_base = true;
 		lay->base = mbox;
-		kept = aura_hibernate_pfn_nosave(PHYS_PFN(mbox));
+		kept = aura_hibernate_range_nosave(mbox, mbox + 1);
 		h = arm64_hibernate_layout_mix(h, "aurora,s2r-mailbox",
 					       strlen("aurora,s2r-mailbox"));
 		h = arm64_hibernate_layout_mix(h, &kept, sizeof(kept));
