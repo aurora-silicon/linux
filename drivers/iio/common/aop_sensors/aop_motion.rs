@@ -1206,6 +1206,14 @@ kernel::of_device_table!(
     &'static Kind,
     [
         (
+            of::DeviceId::new(c_str!("apple,t6050-aop-accel")),
+            &ACCEL_T8142
+        ),
+        (
+            of::DeviceId::new(c_str!("apple,t6050-aop-gyro")),
+            &GYRO_T8142
+        ),
+        (
             of::DeviceId::new(c_str!("apple,t8142-aop-accel")),
             &ACCEL_T8142
         ),
@@ -1390,7 +1398,9 @@ mod tests {
                     endpoint: 0,
                 },
                 packets: [KVec::new(), KVec::new(), KVec::new()],
-                stream <- new_mutex!(Stream::default()),
+                protocol: ACCEL.protocol,
+                stream <- new_mutex!(Stream::new()),
+                idle_work <- new_delayed_work!("Control::idle_work"),
             }),
             GFP_KERNEL,
         )?;

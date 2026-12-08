@@ -46,17 +46,7 @@
 #include "t6050-k114-k116-gpu.dtsi"
 
 /* The internal panel, handed over by the boot loader */
-#include "t6050-k114-k116-display.dtsi"
-
-/*
- * The 14.2-inch 3024x1986 panel's active area (254 dpi, the notch rows included), for the
- * DPI only (the ADT carries none)
- */
-&panel {
-	compatible = "apple,panel-k114", "apple,panel";
-	width-mm = <302>;
-	height-mm = <199>;
-};
+#include "t6050-k114-display.dtsi"
 
 /* Touch ID: the SEP and the Mesa sensor, with this Mac's own calibration and root key */
 #define T6050_TOUCHID_FIRMWARE	"apple/mesacal-k114s.bin", "apple/msrk-k114s.bin"
@@ -108,5 +98,70 @@
 	touchscreen-size-y = <1986>;
 	touchscreen-x-mm = <302>;
 	touchscreen-y-mm = <199>;
+	status = "okay";
+};
+
+/*
+ * The PMP (ADT pmp0, /chosen, /arm-io/pmgr), as on the K116s and the J714s: iBoot loads its
+ * firmware and the driver starts it with these boot arguments and the firmware properties in
+ * the tunables file. Its report tells it which devices are on; the PMC honours its votes next
+ * to the CLPC.
+ */
+&ps_pms {
+	status = "okay";
+};
+
+&ps_pmp {
+	status = "okay";
+};
+
+&ps_pms_sram {
+	status = "okay";
+};
+
+&pmp0_dart {
+	status = "okay";
+};
+
+&pmp0_mbox {
+	status = "okay";
+};
+
+&pmp0 {
+	/* ADT /chosen board-id, dram-vendor-id */
+	apple,board-id = <20>;
+	apple,dram-vendor-id = <1>;
+	/* ADT /arm-io/pmgr pmc, pmc-pmgr */
+	apple,pmc = <1>;
+	apple,pmc-pmgr = <63>;
+	status = "okay";
+};
+
+&pmp0_report {
+	status = "okay";
+};
+
+&pmc {
+	/* PMP, CLPC and AP agents, once the PMP runs */
+	apple,static-voters = <0 1 3>;
+	apple,pmp = <&pmp0>;
+};
+
+#include "t6050-k114s-pmp-tunables.dtsi"
+
+/*
+ * As on t6050-j714s.dts and t6050-k116s.dts: put the GPU on the PMP's GFX
+ * report entry (report@f, on ps_gfx), so the PMP is told the GPU is on only
+ * while it is powered.
+ */
+&sgx {
+	power-domains = <&pmp0_gfx>;
+};
+
+/* Deep sleep, as on the K116s */
+#include "t6050-k114-k116-sleep.dtsi"
+
+/* Stockholm NFC: this ADT lists it at aop-spmi0 follower 9 (t6050-peripherals.dtsi). */
+&aop_spmi0 {
 	status = "okay";
 };

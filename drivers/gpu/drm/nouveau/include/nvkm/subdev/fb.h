@@ -159,11 +159,20 @@ struct nvkm_ram {
 	struct nvkm_ram_data former;
 	struct nvkm_ram_data xition;
 	struct nvkm_ram_data target;
+
+	struct gp100_ram_idle *gp100_idle;
 };
 
 int nvkm_ram_wrap(struct nvkm_device *, u64 addr, u64 size, struct nvkm_memory **);
 int nvkm_ram_get(struct nvkm_device *, u8 heap, u8 type, u8 page, u64 size,
 		 bool contig, bool back, struct nvkm_memory **);
+
+bool gp100_ram_idle_park_supported(struct nvkm_ram *ram);
+bool gp100_ram_is_idle_parked(struct nvkm_ram *ram);
+bool gp100_ram_display_active(struct nvkm_device *device);
+int gp100_ram_set_idle_park(struct nvkm_ram *ram, bool park);
+void gp100_ram_idle_touch(struct nvkm_ram *ram);
+void gp100_ram_idle_mark_busy(struct nvkm_ram *ram);
 
 struct nvkm_ram_func {
 	u64 upper;

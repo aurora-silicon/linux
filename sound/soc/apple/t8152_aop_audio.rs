@@ -13,7 +13,9 @@
 //!   sense data on RX1.
 //! * `hpai` (J813): the microphone array, three PDM microphones the firmware
 //!   delivers as float32 on leap-s ADMAC RX0. It has no codec, so it is the
-//!   capture PCM of a small card of its own.
+//!   capture PCM of a small card of its own. Its "Internal Mic" jack reads
+//!   unplugged while a lid is closed (`aop_lid`), so userspace stops offering
+//!   the microphones.
 //!
 //! Each service is an ASoC back-end DAI: startup attaches it and requests
 //! `pw0 ` (which also brings up the audio fabric), prepare requests `pwrd`
@@ -53,6 +55,12 @@ use kernel::{
     types::{ForeignOwnable, Opaque},
     workqueue::{self, impl_has_work, new_work, Work, WorkItem},
 };
+
+// The lid jack of the snd-soc-aop cards, built into this module as well.
+#[path = "aop_lid.rs"]
+mod aop_lid;
+
+use aop_lid::MicLid;
 
 const EPIC_SUBTYPE_WRAPPED_CALL: u16 = 0x20;
 const CALLTYPE_AUDIO_ATTACH_DEVICE: u32 = 0xc3000002;
@@ -924,7 +932,7 @@ impl T8152AopAudio {
     fn set_power(&self, svc: &Service, state: u32) -> Result<()> {
         let req = PowerRequest {
             dev_id: svc.dev_id,
-            sequence: svc.sequence.fetch_add(1, Relaxed) + 1,
+            sequence: svc.sequence.fetch_add(1, Relaxed).wrapping_add(1),
             timestamp: aop_timestamp(),
             state,
             ..Default::default()
@@ -2193,7 +2201,11 @@ fn copy_str(target: &mut [u8], source: &CStr) {
 /// The microphone array's card: one capture PCM, named like the other AOP
 /// microphone cards (AppleJxxxHPAI) so that the UCM and DSP configurations
 /// for those find it.
-struct MicCard(*mut bindings::snd_card);
+struct MicCard {
+    card: *mut bindings::snd_card,
+    /// The microphones' jack: unplugged while a lid is closed.
+    lid: Arc<MicLid>,
+}
 
 impl MicCard {
     fn new(data: &Arc<T8152AopAudio>) -> Result<Self> {
@@ -2208,6 +2220,7 @@ impl MicCard {
         let shortname = CString::try_from_fmt(fmt!("{} {} HPAI", *kind, *chassis))?;
         let longname =
             CString::try_from_fmt(fmt!("{} {} High-Power Audio Interface", *kind, *chassis))?;
+        let lid = MicLid::new()?;
         let mut card = ptr::null_mut();
         // SAFETY: the device and the module are live; `card` receives the card.
         let ret = unsafe {
@@ -2224,7 +2237,7 @@ impl MicCard {
             return Err(Error::from_errno(ret));
         }
         // From here on, dropping `this` frees the card.
-        let this = MicCard(card);
+        let this = MicCard { card, lid };
         // SAFETY: the card is new and unregistered.
         unsafe {
             copy_str(&mut (*card).driver, c"aop_audio");
@@ -2246,6 +2259,8 @@ impl MicCard {
             (*pcm).private_free = Some(mic_pcm_free);
             copy_str(&mut (*pcm).name, c"Microphone Array");
         }
+        // On failure the drop below detaches the lid before freeing the card.
+        this.lid.attach(&data.dev, card)?;
         // SAFETY: the card is live and complete.
         let ret = unsafe { bindings::snd_card_register(card) };
         if ret < 0 {
@@ -2257,8 +2272,11 @@ impl MicCard {
 
 impl Drop for MicCard {
     fn drop(&mut self) {
+        // The last jack report finishes before the card, and the jack with
+        // it, goes away.
+        self.lid.detach();
         // SAFETY: created by `snd_card_new`; this waits for open files.
-        unsafe { bindings::snd_card_free(self.0) };
+        unsafe { bindings::snd_card_free(self.card) };
     }
 }
 

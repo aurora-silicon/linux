@@ -26,6 +26,8 @@
 
 	aliases {
 		serial0 = &dockchannel;
+		/* aura's dt_set_sep(): sepfw reserved, boot-object manifests published */
+		sep = &sep;
 	};
 
 	chosen {
@@ -429,21 +431,39 @@
 		nub_spmi0: spmi@308714000 {
 			/*
 			 * Gen 4: FIFO registers at 0x200 (the block is 0x4000
-			 * long); polled, so no interrupts are described yet.
+			 * long); AIC IRQ 675 per the J873g ADT.
 			 */
 			compatible = "apple,t8152-spmi", "apple,t8142-spmi";
 			reg = <0x3 0x08714000 0x0 0x4000>;
 			#address-cells = <2>;
 			#size-cells = <0>;
+			#interrupt-cells = <2>;
+			interrupt-controller;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 675 IRQ_TYPE_LEVEL_HIGH>;
 
 			pmic@e {
 				compatible = "apple,woodcote-pmic", "apple,spmi-nvmem";
 				reg = <0xe SPMI_USID>;
 
+				pmu_rtc: rtc {
+					compatible = "apple,t8152-pmu-rtc", "apple,t6041-pmu-rtc";
+					interrupt-parent = <&nub_spmi0>;
+					interrupts = <2 IRQ_TYPE_EDGE_RISING>;
+					nvmem-cells = <&rtc_offset>;
+					nvmem-cell-names = "rtc_offset";
+					wakeup-source;
+				};
+
 				nvmem-layout {
 					compatible = "fixed-layout";
 					#address-cells = <1>;
 					#size-cells = <1>;
+
+					/* ADT info-rtc_scrpad: 48-bit offset in 32768 Hz ticks. */
+					rtc_offset: rtc-offset@2100 {
+						reg = <0x2100 0x6>;
+					};
 
 					boot_stage: boot-stage@f801 {
 						reg = <0xf801 0x1>;
@@ -499,6 +519,12 @@
 					      <&boot_error_count>, <&panic_count>;
 				nvmem-cell-names = "shutdown_flag", "boot_stage",
 						   "boot_error_count", "panic_count";
+			};
+
+			rtc {
+				compatible = "apple,smc-rtc";
+				nvmem-cells = <&rtc_offset>;
+				nvmem-cell-names = "rtc_offset";
 			};
 
 			m6_smc_hwmon: hwmon {
@@ -670,5 +696,23 @@
 #include "t8152-j873-dcp.dtsi"
 #include "t8152-j873-dpaudio.dtsi"
 #include "t8152-j873-avd.dtsi"
+#include "t8152-j873-ave.dtsi"
+#include "t8152-j873-jpeg.dtsi"
+#include "t8152-j873-prores.dtsi"
+#include "t8152-j873-sep.dtsi"
 #include "t8152-j873-thermal.dtsi"
 #include "t8152-j873-usb4.dtsi"
+
+/*
+ * The low-power profile holds PHPC (Heatpipe Power, live under Linux on
+ * J873g; PZC0/PZC1 read 0) at the boot loader's apple,low-power-mw (9000 mW
+ * from the J873g ADT) with the CPU ceiling from apple,low-power-frequency-max-mhz
+ * (3504 MHz, rounded up to the 3696 MHz P/M OPP). Leave apple,low-power-gpu-cap
+ * unset until G18 implements a GPU power cap consumer.
+ */
+&clpc {
+	apple,smc = <&smc>;
+	apple,power-key-id = "PHPC";
+	/* Tell the SMC when the low-power platform profile is on. */
+	apple,low-power-smc-notice;
+};

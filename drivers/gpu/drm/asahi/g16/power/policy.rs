@@ -57,6 +57,22 @@ pub(crate) fn cooling_ceiling(top: u32, level: u32) -> u32 {
     }
 }
 
+/// The performance-state ceiling for a CLPC low-power GPU cap reduction `level`
+/// out of `max_level`. Level 0 means no reduction (`top`); `level >= max_level`
+/// reaches `S1`, stepping monotonically down across `top..=1` in between.
+pub(crate) fn clpc_cap_ceiling(top: u32, level: u32, max_level: u32) -> u32 {
+    let top = top.clamp(1, PSTATE_MAX);
+    if level == 0 || max_level == 0 {
+        return top;
+    }
+    if level >= max_level {
+        return 1;
+    }
+    let span = top.saturating_sub(1);
+    let drop = (level.saturating_mul(span).saturating_add(max_level / 2)) / max_level;
+    top.saturating_sub(drop).max(1)
+}
+
 /// Percentage of `window` ns the GPU was busy for.
 pub(crate) fn utilization(busy: u64, window: u64) -> u32 {
     if window == 0 {
@@ -465,6 +481,21 @@ impl Governor {
         let active = self.busy_since.map_or(0, |s| now.saturating_sub(s));
         let util = utilization(self.busy_ns.saturating_add(active), window);
         ramp_demand(self.demand, util, self.top).min(limit) > self.demand
+    }
+
+    /// Live utilization percentage (0..=100) for thermal power accounting.
+    pub(crate) fn current_load_pct(&self, now: u64, busy: bool) -> u32 {
+        if !busy {
+            return self.average.min(100);
+        }
+        let window = now.wrapping_sub(self.window_ns);
+        let active = self.busy_since.map_or(0, |since| now.saturating_sub(since));
+        let live = if window > 0 {
+            utilization(self.busy_ns.saturating_add(active), window)
+        } else {
+            100
+        };
+        self.average.max(live).min(100)
     }
 
     /// Closes the window once it is due and returns the state to publish
@@ -1372,5 +1403,46 @@ mod tests {
             bs.sample(start + CLPC_BUSY_LONG_NS + CLPC_BUSY_WINDOW_NS, false),
             None
         );
+    }
+
+    #[test]
+    fn clpc_cap_ceiling_steps_monotonically_to_s1() {
+        // No cap or zero max_level preserves top.
+        for top in [8, 9, 10] {
+            assert_eq!(clpc_cap_ceiling(top, 0, 6), top);
+            assert_eq!(clpc_cap_ceiling(top, 3, 0), top);
+            assert_eq!(clpc_cap_ceiling(top, 6, 6), 1);
+            assert_eq!(clpc_cap_ceiling(top, 9, 6), 1);
+
+            let mut prev = top;
+            for level in 1..=6 {
+                let c = clpc_cap_ceiling(top, level, 6);
+                assert!(c >= 1 && c <= prev, "top={top} level={level}: {c} > {prev}");
+                assert!(c < prev, "top={top} level={level} did not step down: {c}");
+                prev = c;
+            }
+            assert_eq!(prev, 1);
+        }
+        // T8122 9-row table (top = S8) spans S8 -> S7 -> S6 -> S4 -> S3 -> S2 -> S1.
+        assert_eq!(
+            (0..=6).map(|l| clpc_cap_ceiling(8, l, 6)).collect::<Vec<_>>(),
+            vec![8, 7, 6, 4, 3, 2, 1]
+        );
+    }
+
+    #[test]
+    fn current_load_pct_tracks_cold_burst_and_idle_decay() {
+        let mut g = started();
+        assert_eq!(g.current_load_pct(T, false), 0);
+        // Cold burst reports high live load immediately before the first 20 ms window closes.
+        g.busy(T);
+        assert_eq!(g.current_load_pct(T + RAMP_WINDOW_NS, true), 100);
+        assert_eq!(g.govern(T + WINDOW_NS, TOP, true), TOP);
+        assert_eq!(g.current_load_pct(T + WINDOW_NS, true), 100);
+        // Idle falls back to the smoothed average and decays to zero.
+        g.idle(T + WINDOW_NS);
+        assert_eq!(g.current_load_pct(T + WINDOW_NS, false), 25);
+        assert_eq!(g.govern(T + 6 * WINDOW_NS, TOP, false), FLOOR);
+        assert_eq!(g.current_load_pct(T + 6 * WINDOW_NS, false), 0);
     }
 }

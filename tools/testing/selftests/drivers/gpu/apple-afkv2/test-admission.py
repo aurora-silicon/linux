@@ -39,6 +39,7 @@ typedef uint32_t u32;
 #define WARN_ON(x) (x)
 #define smp_store_release(p,v) (*(p)=(v))
 #define smp_load_acquire(p) (*(p))
+#define READ_ONCE(p) (p)
 #define WRITE_ONCE(p,v) ((p)=(v))
 #define bitmap_empty(p, n) (!*(p))
 struct apple_epic_service;

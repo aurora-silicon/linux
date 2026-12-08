@@ -24,6 +24,8 @@
 	};
 
 	chosen {
+		aurora,t6030-dispext = "1";
+		/* LEGACY-ASAHI(2027-02-28): keep for pre-aura#708 Stage 2 builds */
 		asahi,t6030-dispext = "1";
 	};
 };
@@ -99,9 +101,8 @@
 
 /*
  * Touch ID sensor (Mesa 0x3352, J514s ADT /arm-io/spi2/mesa): power on
- * NUB GPIO 33, active high. As on J613, the data-ready line (AP GPIO 200)
- * is left out, so the driver polls until its trigger is confirmed. Native
- * chip select only.
+ * NUB GPIO 33 (active high), data-ready IRQ on AP GPIO 200 (rising edge),
+ * native chip select only.
  */
 &spi2 {
 	status = "okay";
@@ -110,6 +111,8 @@
 &mesa {
 	status = "okay";
 	enable-gpios = <&pinctrl_nub 33 GPIO_ACTIVE_HIGH>;
+	interrupt-parent = <&pinctrl_ap>;
+	interrupts = <200 IRQ_TYPE_EDGE_RISING>;
 	spi-cs-setup-delay-ns = <20>;
 	spi-cs-hold-delay-ns = <20>;
 	/* Per-device factory data from this Mac's own iBoot system container. */

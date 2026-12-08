@@ -47,6 +47,11 @@ pub(crate) const CONFIG: Config = Config {
     }),
     recovery_slot_keys: Some(recovery::SLOT_KEYS),
     gpu_generation: GpuGen::G17,
+    // Measured on a 5-core A18 Pro (J700, G17P B1, firmware 26A428): mesh draws of 1000,
+    // 2048, and 4096 workgroups whose workgroups count themselves in and out with atomics
+    // never had more than 64 running at once across 1 to 128 invocations and 0 to 4 KiB of
+    // shared memory (peaking at 16 with 16 KiB and 8 with 28 KiB).
+    max_mesh_workgroups: 64,
     windows: &REGISTER_WINDOWS,
     reserved_slots: &RESERVED_REGISTER_SLOTS,
     perf: Some(&PERF),
@@ -58,6 +63,7 @@ pub(crate) const CONFIG: Config = Config {
     adopt_root_entries: true,
     fabric_bridge: true,
     sleep_restart: true,
+    hib_keep_clients: false,
     firmware: crate::g17::fw::variant::Firmware::Fixed(&crate::g17::fw::variant::V26A428),
     // The layouts the A18 Pro has always run with.
     core_layout: crate::g17::CoreLayout {
@@ -406,34 +412,6 @@ pub(crate) mod resources {
     }
 }
 
-/// Canonical userspace resource and its presentation in an execution context.
-#[derive(Clone, Copy)]
-pub(crate) struct ContextView {
-    pub(crate) source: u64,
-    pub(crate) low: u64,
-    pub(crate) size: usize,
-    pub(crate) write: bool,
-}
-
-const fn context_view(low: u64, size: usize, write: bool) -> ContextView {
-    ContextView {
-        source: 0x10_0000_0000 + low,
-        low,
-        size,
-        write,
-    }
-}
-
-pub(crate) const CONTEXT_VIEWS: [ContextView; 7] = [
-    context_view(0, 0x10000, false),
-    context_view(0x18000, 0x8000, false),
-    context_view(0x28000, 0x8000, false),
-    context_view(0x38000, 0x8000, false),
-    context_view(0x48000, 0x8000, false),
-    context_view(0x58000, 0x8000, true),
-    context_view(0x68000, 0xc000, true),
-];
-
 /// Scheduler accounting policy and its firmware clock domain.
 pub(crate) mod qos {
     pub(crate) const CLASS: u8 = 0x0f;
@@ -461,13 +439,15 @@ pub(crate) mod queues {
     // The QID budget reserves one physical pair per logical owner, which
     // leaves room for every execution context in the shared 128-QID
     // namespace. A second pair comes only from surplus, on G17C and G17D
-    // (g17::pairs). Commands queue at RENDER_DEPTH per pair, as many as a pair
-    // has command records (the render memory's RECORDS).
+    // (g17::pairs). Commands queue at RENDER_DEPTH per pair by default, up
+    // to RENDER_DEPTH_MAX on single-pair queues whose parameter-buffer scene
+    // table can back that many in-flight renders.
     pub(crate) const RENDER_PAIRS_MAX: usize = 2;
     pub(crate) const RENDER_DEPTH: u8 = 32;
+    pub(crate) const RENDER_DEPTH_MAX: u8 = 64;
     // The firmware stores an ioctl's compute completion stamps only once all of the ioctl's
     // kicks finished, so finished commands hold their place until the ioctl's longest one ends.
-    pub(crate) const COMPUTE_DEPTH: usize = 32;
+    pub(crate) const COMPUTE_DEPTH: usize = 64;
 }
 
 /// Read-only recovery evidence, sampled only for selected halted slots.

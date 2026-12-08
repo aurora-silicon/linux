@@ -11,6 +11,7 @@ compile_error!("apple_sep requires CONFIG_OF_DYNAMIC: the SEP and DART nodes shi
 
 #[macro_use]
 mod ratelimit;
+mod apfs_read;
 mod attach;
 mod bio;
 mod catacomb;
@@ -29,6 +30,7 @@ mod keybag_identity;
 mod os_identity;
 mod pm;
 mod pnon;
+mod pnon_dev;
 mod profile;
 mod proto;
 mod ready;
@@ -39,9 +41,11 @@ mod rxring;
 mod sbio;
 mod scrd;
 mod sensor;
+mod sensor_factory;
 mod shim;
 mod shmem;
 mod skdl;
+mod srep;
 mod sks;
 mod sse;
 mod stac;
@@ -336,16 +340,66 @@ pub(crate) struct PatchLoaded(());
 
 pub(crate) struct ParametersApplied(());
 
-pub(crate) struct CalibrationBlob(kernel::firmware::Firmware);
+/// A per-device sensor record (the calibration or the signed root key): the
+/// packaged file, or this Mac's own factory record.
+pub(crate) enum SensorRecord {
+    Packaged(kernel::firmware::Firmware),
+    Factory(KVVec<u8>),
+}
 
-impl CalibrationBlob {
-    fn new(fw: kernel::firmware::Firmware) -> CalibrationBlob {
-        CalibrationBlob(fw)
-    }
-
+impl SensorRecord {
     pub(crate) fn bytes(&self) -> &[u8] {
-        self.0.data()
+        match self {
+            SensorRecord::Packaged(fw) => fw.data(),
+            SensorRecord::Factory(bytes) => bytes,
+        }
     }
+}
+
+/// This Mac's factory sensor records, or why they cannot be used.
+type FactoryRecords = core::result::Result<sensor_factory::Records<KVVec<u8>>, apfs_read::Refusal>;
+
+/// The iBoot System Container's block device, opened read-only.
+struct FactoryDisk(shim::StoreFile);
+
+impl apfs_read::Media for FactoryDisk {
+    type Buf = KVVec<u8>;
+
+    fn size(&self) -> apfs_read::Read<u64> {
+        self.0.size().map_err(|_| apfs_read::Refusal::Io)
+    }
+
+    fn buffer(&self, len: usize) -> apfs_read::Read<KVVec<u8>> {
+        let mut buf = KVVec::new();
+        buf.resize(len, 0, GFP_KERNEL)
+            .map_err(|_| apfs_read::Refusal::NoMemory)?;
+        Ok(buf)
+    }
+
+    fn read(&self, offset: u64, buf: &mut [u8]) -> apfs_read::Read<()> {
+        self.0
+            .read_exact(offset, buf)
+            .map_err(|_| apfs_read::Refusal::Io)
+    }
+}
+
+/// A kernel-owned copy of one factory record, for a single sensor request.
+fn copy_record(bytes: &[u8]) -> apfs_read::Read<KVVec<u8>> {
+    let mut copy = KVVec::new();
+    copy.extend_from_slice(bytes, GFP_KERNEL)
+        .map_err(|_| apfs_read::Refusal::NoMemory)?;
+    Ok(copy)
+}
+
+/// Reads this Mac's factory sensor records from the container the xART
+/// store also uses, never writing to it. The container must hold this
+/// boot's volume group; `root_key` adds the signed root key.
+fn read_factory_records(root_key: bool) -> FactoryRecords {
+    let group = dt::preboot_uuid().ok_or(apfs_read::Refusal::Unbound)?;
+    let file = shim::StoreFile::open_internal_block(xart_store::OWNER_LABEL, false)
+        .map_err(|_| apfs_read::Refusal::Unavailable)?;
+    let sha256 = |bytes: &[u8]| image::sha256(bytes).map_err(|_| apfs_read::Refusal::NoMemory);
+    sensor_factory::read(&FactoryDisk(file), &group, root_key, &sha256)
 }
 
 struct EnrolMaterial {
@@ -721,9 +775,17 @@ struct SepData {
     templates_restored: Atomic<bool>,
     // Provisional cold restore; COMPLETE_INIT must still prove the device view.
     cold_restore_candidate: Atomic<bool>,
+    // The enclave answered the stored master Catacomb with a refusal this
+    // boot: the stored enrolment cannot be restored.
+    stored_set_refused: Atomic<bool>,
 
     sensor_calibrated: Atomic<bool>,
     sensor_key_loaded: Atomic<bool>,
+
+    // This Mac's factory sensor records, read at most once per boot and only
+    // when a packaged file is missing.
+    #[pin]
+    factory_records: Mutex<Option<FactoryRecords>>,
 
     enrol_open: Atomic<bool>,
 
@@ -855,6 +917,11 @@ struct SepData {
     // exchange, and what discovery said about it.
     #[pin]
     ool_pnon: Mutex<Option<OolPair>>,
+    // The hibernation endpoint (see `hibe`): its one page each way, held
+    // for the op0/op1 writer. Allocated here, sized from discovery, and
+    // registered only when a hibernation image is prepared.
+    #[pin]
+    ool_hibe: Mutex<Option<OolPair>>,
     #[pin]
     pnon_rx: Mutex<pnon::Exchange>,
     #[pin]
@@ -862,15 +929,41 @@ struct SepData {
     pnon_named: Atomic<bool>,
     pnon_layout: Atomic<u32>,
     pnon_done: Atomic<bool>,
+    /// One request at a time on the endpoint (see `pnon::pnon_call`).
+    #[pin]
+    pnon_serial: Mutex<()>,
+    // /dev/sep-pnon (see `pnon_dev`): the registration, whether it is open,
+    // whether that file holds a nonce transaction and its owner context.
+    #[pin]
+    pnon_dev: Mutex<Option<shim::BioChardev>>,
+    pnon_open: Atomic<bool>,
+    pnon_txn: Atomic<bool>,
+    /// A policy create or re-sign got result 0 in the open transaction.
+    pnon_signed: Atomic<bool>,
+    #[pin]
+    pnon_owner: Mutex<Option<[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]>>,
+    #[pin]
+    hibe_rx: Mutex<hibe::Exchange>,
+    #[pin]
+    hibe_wq: CondVar,
+    /// Set while the system is hibernating (between PM_HIBERNATION_PREPARE
+    /// and PM_POST_HIBERNATION): the enclave is told the hibernation
+    /// sleep-type, and a hibernation image prepare may be driven on `hibe`.
+    hibernating: Atomic<bool>,
+    /// Set if a re-boot of the enclave after a hibernation resume did not
+    /// finish in time: the enclave is left unused rather than hung.
+    sep_unusable: Atomic<bool>,
 
     // What discovery said about the endpoints the driver checks and sends
-    // nothing to (see `sse`, `hibe`, `skdl`).
+    // nothing to (see `sse`, `hibe`, `skdl`, `srep`).
     sse_named: Atomic<bool>,
     sse_layout: Atomic<u32>,
     hibe_named: Atomic<bool>,
     hibe_layout: Atomic<u32>,
     skdl_named: Atomic<bool>,
     skdl_layout: Atomic<u32>,
+    srep_named: Atomic<bool>,
+    srep_layout: Atomic<u32>,
     #[pin]
     scrd_probe: Mutex<ScrdProbe>,
     #[pin]
@@ -982,6 +1075,9 @@ struct SepData {
 
     #[pin]
     fv_volumes: Mutex<KVec<fv::VolumeMap>>,
+
+    #[pin]
+    fv_unsettled: Mutex<KVec<fv::Unsettled>>,
 
     enrol_frames_accepted: Atomic<u32>,
 
@@ -1117,6 +1213,8 @@ impl SepData {
         )?;
         // Sized from the endpoint's layout before it is registered.
         let ool_pnon = Self::alloc_ool(dev, pnon::EP_PNON, pnon::OOL_SIZE_PNON, (0, 0))?;
+        // hibe: one enclave page each way; sized from its layout on discovery.
+        let ool_hibe = Self::alloc_ool(dev, hibe::EP_HIBE, hibe::HIBE_OOL_INBOUND, (0, 0))?;
         let dma_ring = dma::Coherent::<u8>::zeroed_slice(dev, DMA_RING_SIZE, GFP_KERNEL)?;
 
         let keystore_only = attach::requested();
@@ -1244,8 +1342,10 @@ impl SepData {
                 capture_refusal_logged: Atomic::new(false),
                 sensor_calibrated: Atomic::new(false),
                 sensor_key_loaded: Atomic::new(false),
+                factory_records <- new_mutex!(None),
                 templates_restored: Atomic::new(false),
                 cold_restore_candidate: Atomic::new(false),
+                stored_set_refused: Atomic::new(false),
                 enrol_material <- new_mutex!(None),
                 match_context <- new_mutex!(None),
                 match_context_generation: Atomic::new(0),
@@ -1287,17 +1387,30 @@ impl SepData {
                 hdcp_layout: Atomic::new(0),
                 hdcp_quarantined: Atomic::new(false),
                 ool_pnon <- new_mutex!(Some(ool_pnon)),
+                ool_hibe <- new_mutex!(Some(ool_hibe)),
                 pnon_rx <- new_mutex!(pnon::Exchange::new()),
                 pnon_wq <- new_condvar!("SepData::pnon_wq"),
                 pnon_named: Atomic::new(false),
                 pnon_layout: Atomic::new(0),
                 pnon_done: Atomic::new(false),
+                pnon_serial <- new_mutex!(()),
+                pnon_dev <- new_mutex!(None),
+                pnon_open: Atomic::new(false),
+                pnon_txn: Atomic::new(false),
+                pnon_signed: Atomic::new(false),
+                pnon_owner <- new_mutex!(None),
+                hibe_rx <- new_mutex!(hibe::Exchange::new()),
+                hibe_wq <- new_condvar!("SepData::hibe_wq"),
+                hibernating: Atomic::new(false),
+                sep_unusable: Atomic::new(false),
                 sse_named: Atomic::new(false),
                 sse_layout: Atomic::new(0),
                 hibe_named: Atomic::new(false),
                 hibe_layout: Atomic::new(0),
                 skdl_named: Atomic::new(false),
                 skdl_layout: Atomic::new(0),
+                srep_named: Atomic::new(false),
+                srep_layout: Atomic::new(0),
                 dma_ring <- new_mutex!(Some(dma_ring)),
                 sbio_exchange_lock <- new_mutex!(()),
                 sbio_rx <- new_mutex!(transfer::Reassembly::new()),
@@ -1333,6 +1446,7 @@ impl SepData {
                 rng <- new_mutex!(None),
                 machine_refkey <- new_mutex!(None),
                 fv_volumes <- new_mutex!(KVec::new()),
+                fv_unsettled <- new_mutex!(KVec::new()),
                 enrol_frames_accepted: Atomic::new(0),
                 rng_shutdown: Atomic::new(false),
                 rng_failures: Atomic::new(0),
@@ -1546,6 +1660,84 @@ impl SepData {
         }
     }
 
+    /// The system has just resumed from a hibernation image. The boot that
+    /// restored it started the enclave again, so the session this instance
+    /// holds (its registration, buffers, endpoints and bring-up state) belongs
+    /// to an enclave that is gone. Nothing more goes to the enclave from it:
+    /// its requests are refused and their waiters woken, the registration
+    /// marker that came back with the image's device tree is dropped, and the
+    /// driver is bound again, which attaches and brings the running enclave up
+    /// as at boot. Runs in the PM notifier, before held requests are released,
+    /// and returns at once: the new bind runs on its own thread.
+    pub(crate) fn resume_after_hibernation(this: Arc<SepData>) {
+        if this.shutting_down.xchg(true, Relaxed) {
+            return;
+        }
+        // The gone enclave held these; the unbind frees them instead of
+        // keeping them for it.
+        this.registered.store(false, Relaxed);
+        this.sbio_ready.store(false, Relaxed);
+        for slot in [
+            &this.ool_xarm,
+            &this.ool_sbio,
+            &this.ool_sks,
+            &this.ool_scrd,
+            &this.ool_stac,
+            &this.ool_hdcp,
+            &this.ool_pnon,
+            &this.ool_hibe,
+        ] {
+            let mut guard = slot.lock();
+            let pair: &mut Option<OolPair> = &mut guard;
+            if let Some(b) = pair.as_mut() {
+                b.registered = false;
+            }
+        }
+        {
+            let _guard = this.endpoints.lock();
+            this.trusted_ready.notify_all();
+        }
+        this.control_wq.notify_all();
+
+        let Some(sep_node) = dt::sep_node() else {
+            dev_err_ratelimited!(
+                this.dev,
+                "hibernation: the enclave node is gone; the enclave stays unused\n"
+            );
+            return;
+        };
+        if let Err(e) = dt::clear_registration_sent(&sep_node) {
+            dev_err_ratelimited!(
+                this.dev,
+                "hibernation: the registration marker stays ({:?}); the enclave stays unused\n",
+                e
+            );
+            return;
+        }
+        if let Err(e) = pm::rebind(&this.dev) {
+            dev_err_ratelimited!(
+                this.dev,
+                "hibernation: the driver could not be bound again ({:?}); the enclave stays unused\n",
+                e
+            );
+            return;
+        }
+        dev_info_ratelimited!(
+            this.dev,
+            "hibernation: the enclave was started again; binding the driver again\n"
+        );
+    }
+
+    /// The system is entering hibernation (PM_HIBERNATION_PREPARE).
+    pub(crate) fn hibe_flow_enter(&self) {
+        self.hibernating.store(true, Relaxed);
+    }
+
+    /// Hibernation is over: written, aborted or resumed (PM_POST_HIBERNATION).
+    pub(crate) fn hibe_flow_leave(&self) {
+        self.hibernating.store(false, Relaxed);
+    }
+
     fn send(&self, msg: Message) -> Result<()> {
         if self.shutting_down.load(Relaxed) {
             return Err(ENODEV);
@@ -1736,7 +1928,14 @@ impl SepData {
 
     /// Asks the enclave to go to sleep (told at suspend). The request is sent past the gate.
     fn sleep_request(&self) -> Result<()> {
-        let op = proto::op_sleep();
+        // A hibernation uses the hibernation sleep-type, so the enclave saves
+        // for a resume from a cold boot rather than staying resident. The
+        // reply correlates on the tag and reply type, not the sleep-type.
+        let op = if self.hibernating.load(Relaxed) {
+            proto::op_hibernate()
+        } else {
+            proto::op_sleep()
+        };
         let tag = proto::TAG_SLEEP;
         let idx = self.control.lock().alloc_sleep()?;
         let msg = proto::encode_control(&op, tag);
@@ -2502,7 +2701,11 @@ impl SepData {
             }
         }
 
-        self.send_xarm_reply(&done.reply);
+        if self.send_xarm_reply(&done.reply).is_ok() {
+            if let Some(key) = done.read_key {
+                self.with_store(|store| store.note_read_delivered(&key));
+            }
+        }
     }
 
     fn ool_read(&self, slot: &Mutex<Option<OolPair>>, off: usize, len: usize) -> Result<KVec<u8>> {
@@ -2594,7 +2797,7 @@ impl SepData {
     }
 
     fn fail_xarm(&self, tag: u8) {
-        self.send_xarm_reply(&crate::xarm::XarmReply {
+        let _ = self.send_xarm_reply(&crate::xarm::XarmReply {
             tag,
             status: xarm::STATUS_FAILED,
             length: 0,
@@ -2602,7 +2805,7 @@ impl SepData {
         });
     }
 
-    fn send_xarm_reply(&self, reply: &crate::xarm::XarmReply) {
+    fn send_xarm_reply(&self, reply: &crate::xarm::XarmReply) -> Result {
         // Each of these used to fail the enclave's request without a trace.
         // Count them all and log the first, so a refusal is never silent.
         if reply.status == xarm::STATUS_FAILED && diag::xarm_failed() == 1 {
@@ -2613,7 +2816,7 @@ impl SepData {
             );
         }
         let msg = crate::xarm::encode_xarm_reply(reply);
-        let _ = self.send_reply(msg);
+        self.send_reply(msg)
     }
 
     fn release_deferred_query(&self) {
@@ -2627,7 +2830,7 @@ impl SepData {
             args: [0; 3],
         };
         reply.args[0] = u8::from(PROTECTED_DATA_AVAILABLE);
-        self.send_xarm_reply(&reply);
+        let _ = self.send_xarm_reply(&reply);
     }
 
 
@@ -3257,7 +3460,7 @@ impl SepData {
         };
         // Attach-only endpoints: checked and sent nothing (`sse` and `hibe`
         // send nothing at boot on macOS; `skdl` has no Linux receipt or
-        // Apple Pay/FairPlay consumer). Reported before and after the
+        // Apple Pay/FairPlay consumer; `srep` has no Linux consumer). Reported before and after the
         // `PHASE_READY` store, see `ready`. The summary reads the key-store
         // state `finish_bringup()` sets, so it follows the store.
         ready::publish(&**this, keystore_open, keystore_only, || {});
@@ -3303,9 +3506,14 @@ impl SepData {
         let mut host = store::Store::open()?;
         let index = bio::IdentityIndex::load(&mut host)?;
         let mut store = self.store.lock();
-        // Drop the read-only block handle before reopening the owner writable.
-        // Failure leaves a usable read-only store when it can be reopened.
-        *store = None;
+        // Drop the read-only block handle before reopening the owner writable,
+        // preserving enclave-delivered reads so xart_guard's setup window still
+        // sees pre-Linux lockers read during initrd bring-up. Failure leaves a
+        // usable read-only store when it can be reopened.
+        let prior_reads = match store.take() {
+            Some(mut existing) => existing.take_delivered_reads(),
+            None => xart_guard::DeliveredReads::new(),
+        };
         let reopened = (|| {
             let mut new = xart_store::Store::open_owner(
                 true,
@@ -3319,16 +3527,21 @@ impl SepData {
                     new.set_guard(level)?;
                 }
             }
+            new.replay_delivered_reads(&prior_reads);
             Ok(new)
         })();
         let new = match reopened {
             Ok(new) => new,
             Err(e) => {
-                *store = xart_store::Store::open_owner(
+                let mut ro = xart_store::Store::open_owner(
                     false,
                     module_parameters::xart_start_sector.value(),
                 )
                 .ok();
+                if let Some(ro_store) = ro.as_mut() {
+                    ro_store.replay_delivered_reads(&prior_reads);
+                }
+                *store = ro;
                 // diag/xart must not keep reading "enabled" (keystore_only=2
                 // without a guard opened the store writable at probe).
                 diag::xart_state(false, None);
@@ -3440,6 +3653,8 @@ impl SepData {
 
             skdl::EP_SKDL => self.on_skdl(msg),
 
+            srep::EP_SREP => self.on_srep(msg),
+
             proto::EP_BOOT => self.on_boot(msg),
 
             ep => {
@@ -3493,6 +3708,7 @@ impl SepData {
                     self.sse_discovered(&f);
                     self.hibe_discovered(&f);
                     self.skdl_discovered(&f);
+                    self.srep_discovered(&f);
                     diag::endpoints(table.eps.len());
                     if f.ty == proto::DISCOVER_TYPE_DESCRIPTOR {
                         diag::endpoint(f.param, (msg.msg0 >> 32) as u32);
@@ -3520,12 +3736,17 @@ impl SepData {
             Some(sse::EP_SSE) => self.sse_attach(),
             Some(hibe::EP_HIBE) => self.hibe_attach(),
             Some(skdl::EP_SKDL) => self.skdl_attach(),
+            Some(srep::EP_SREP) => self.srep_attach(),
             _ => {}
         }
     }
 
 
     fn remove(&self) {
+        // While the mailbox still takes requests: a boot-policy transaction
+        // an open /dev/sep-pnon left behind is reset, its owner context
+        // deleted.
+        self.pnon_unbind();
         self.shutting_down.store(true, Relaxed);
         {
             let _guard = self.endpoints.lock();
@@ -3561,6 +3782,7 @@ impl SepData {
         self.scrd_wq.notify_all();
         self.stac_wq.notify_all();
         self.pnon_wq.notify_all();
+        self.hibe_wq.notify_all();
         if let Some(mut handle) = self.rng.lock().take() {
             handle.unregister();
         }
@@ -3599,6 +3821,7 @@ impl SepData {
             &self.ool_stac,
             &self.ool_hdcp,
             &self.ool_pnon,
+            &self.ool_hibe,
         ] {
             if let Some(buffers) = slot.lock().take() {
                 if buffers.registered {
@@ -3740,6 +3963,7 @@ impl ready::Bringup for SepData {
         self.sse_attach();
         self.hibe_attach();
         self.skdl_attach();
+        self.srep_attach();
     }
 
     // Publish completion under the same lock that trusted consumers inspect.

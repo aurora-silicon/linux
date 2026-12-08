@@ -99,6 +99,9 @@ bool dcp_typec_fixed_crtcs(void);
 bool dcp_typec_dual_stream(void);
 bool dcp_typec_ordered_dual_stream(void);
 void dcp_typec_reorder(void);
+void dcp_typec_pipeline_changed(struct apple_dcp *dcp);
+void dcp_typec_handback_done(struct apple_dcp *dcp);
+bool dcp_typec_compositor(struct apple_dcp *dcp);
 bool dcp_typec_follows_crtc(struct apple_dcp *dcp);
 bool dcp_typec_follow_holder_off(struct drm_atomic_commit *state, struct drm_crtc *crtc,
 				 struct apple_connector *connector, struct apple_dcp *back);
@@ -149,6 +152,7 @@ void dcp_sleep_hold_phys(struct apple_dcp *dcp);
 void dcp_typec_route_park(struct apple_dcp *dcp);
 void dcp_typec_route_unpark(struct apple_dcp *dcp);
 int dcp_fabric_sleep_release(struct apple_dcp *dcp, s64 ms[2]);
+int dcp_fabric_hdmi_sleep_release(struct apple_dcp *dcp, s64 ms[2]);
 int dcp_fabric_sleep_withdraw(struct apple_dcp *dcp, s64 ms[2]);
 void dcp_fabric_sleep_done(struct apple_dcp *dcp);
 void dcp_typec_routes_disable(struct apple_dcp *dcp);
@@ -167,6 +171,8 @@ void dcp_fabric_shutdown_dptx(struct apple_dcp *dcp);
 /* DPTX operations supplied by the DCP firmware layer. */
 int dcp_dptx_connect(struct apple_dcp *dcp, u32 port);
 int dcp_dptx_disconnect(struct apple_dcp *dcp, u32 port);
+int dcp_ext_idle_wake(struct apple_dcp *dcp);
+void dcp_ext_idle_kick(struct apple_dcp *dcp);
 bool dcp_is_external_h17p(struct apple_dcp *dcp);
 bool dcp_is_retained_external(struct apple_dcp *dcp);
 
