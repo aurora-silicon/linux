@@ -1045,7 +1045,7 @@ static irqreturn_t apple_mbox_recv_irq(int irq, void *data)
 
 bool apple_mbox_send_ready(struct apple_mbox *mbox)
 {
-	return !(readl_relaxed(mbox->regs + mbox->hw->a2i_control) & mbox->hw->control_full);
+	return !apple_mbox_tx_full(mbox, readl_relaxed(mbox->regs + mbox->hw->a2i_control));
 }
 EXPORT_SYMBOL(apple_mbox_send_ready);
 
@@ -1068,15 +1068,14 @@ EXPORT_SYMBOL(apple_mbox_poll);
 /* RAM-only capability check, before a client sends an irreversible request. */
 bool apple_mbox_poll_one_supported(struct apple_mbox *mbox)
 {
-	return !mbox->hw->is_ascwrap_v8 && !mbox->hw->counted_fifo &&
-	       !mbox->hw->has_irq_controls;
+	return !mbox->hw->is_ascwrap_v8 && !mbox->hw->has_irq_controls;
 }
 EXPORT_SYMBOL_GPL(apple_mbox_poll_one_supported);
 
 /*
  * One message with the receive IRQ held. No MMIO follows its callback, including
  * a status reread or IRQ ACK. 0 means empty, 1 consumed, <0 error. This narrow
- * primitive is not a receive protocol for ACK/counting/PSD-based transports.
+ * primitive is not a receive protocol for ACK/PSD-based transports.
  */
 int apple_mbox_poll_one(struct apple_mbox *mbox)
 {

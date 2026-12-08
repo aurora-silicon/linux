@@ -555,6 +555,11 @@ static void isp_vb2_buf_queue(struct vb2_buffer *vb)
 	}
 }
 
+static void apple_isp_capture_notify(struct apple_isp *isp)
+{
+	sysfs_notify(&isp->dev->kobj, NULL, "capture_active");
+}
+
 static int apple_isp_start_streaming(struct apple_isp *isp)
 {
 	unsigned long flags;
@@ -615,6 +620,7 @@ static int apple_isp_start_streaming(struct apple_isp *isp)
 	}
 
 	isp_ane_stream_started(isp);
+	apple_isp_capture_notify(isp);
 	return 0;
 
 stop_camera:
@@ -630,6 +636,7 @@ static void apple_isp_stop_streaming(struct apple_isp *isp)
 
 	apple_isp_stop_capture(isp);
 	apple_isp_stop_camera(isp);
+	apple_isp_capture_notify(isp);
 }
 
 static int isp_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
@@ -1263,9 +1270,21 @@ static const struct v4l2_ioctl_ops isp_v4l2_ioctl_ops = {
 	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
 };
 
+static int isp_v4l2_open(struct file *file)
+{
+	struct apple_isp *isp = video_drvdata(file);
+	int ret;
+
+	ret = v4l2_fh_open(file);
+	if (!ret && apple_isp_indicator_unsupported(isp))
+		dev_warn(isp->dev, "privacy indicator unavailable on this display path\n");
+
+	return ret;
+}
+
 static const struct v4l2_file_operations isp_v4l2_fops = {
 	.owner = THIS_MODULE,
-	.open = v4l2_fh_open,
+	.open = isp_v4l2_open,
 	.release = vb2_fop_release,
 	.read = vb2_fop_read,
 	.poll = vb2_fop_poll,
