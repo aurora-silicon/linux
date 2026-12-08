@@ -197,6 +197,13 @@ pub(crate) trait Queue: Send + Sync {
         Err(EINVAL)
     }
 
+    /// The firmware booted afresh and kept this queue's VM, but nothing of the queue itself:
+    /// the file builds it again, with the arguments it was created with, before its next
+    /// submission.
+    fn needs_rebuild(&self) -> bool {
+        false
+    }
+
     fn reserve_render_scs(&mut self, layouts: [u64; 2]) -> Result {
         if layouts != [0; 2] {
             return Err(EINVAL);

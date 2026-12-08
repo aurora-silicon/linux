@@ -1863,8 +1863,9 @@ static void ave_t8103_26b123_build(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, v->timebase_multiplier, 1000000U);
 	KUNIT_EXPECT_EQ(test, v->mbox_idle, 0x38U);
 	KUNIT_EXPECT_TRUE(test, v->restore_data_first);
-	/* The loader fills the DATA link cell, as for the 6070 builds; no build list. */
+	/* The loader fills the DATA link cell and (on J274) the per-boot word at 0x4224. */
 	KUNIT_EXPECT_EQ(test, v->text_link_cell, 0x423cU);
+	KUNIT_EXPECT_EQ(test, v->text_boot_word, 0x4224U);
 	KUNIT_EXPECT_NULL(test, v->builds);
 	KUNIT_EXPECT_EQ(test, v->lfs_ref_scale, 2U);
 	KUNIT_EXPECT_EQ(test, v->extra0_size, 0U);
@@ -1875,7 +1876,8 @@ static void ave_t8103_26b123_build(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, v->text_crc, AVE_FW_TEXT_CRC_T8103_26B123);
 	KUNIT_EXPECT_PTR_EQ(test, ave_layout_for_crc(v->text_crc), &ave_layout_26b123);
 	{
-		const u32 off = v->text_link_cell, size = off + 0x40;
+		const u32 off = v->text_link_cell, word = v->text_boot_word;
+		const u32 size = off + 0x40;
 		u8 *text = kunit_kzalloc(test, size, GFP_KERNEL);
 		u32 zeroed, filled;
 
@@ -1885,6 +1887,21 @@ static void ave_t8103_26b123_build(struct kunit *test)
 		put_unaligned_le64(0xf00114000ULL, text + off);
 		KUNIT_EXPECT_EQ(test, ave_fw_text_id_crc(text, size, off, 0x114000, &filled), 0);
 		KUNIT_EXPECT_EQ(test, filled, zeroed);
+		/* On J274 the loader also sets TEXT 0x4224; zeroing both recovers the image CRC. */
+		put_unaligned_le32(0x00188000U, text + word);
+		KUNIT_EXPECT_EQ(test, ave_fw_text_id_crc(text, size, off, 0x114000, &filled), 0);
+		KUNIT_EXPECT_NE(test, filled, zeroed);
+		KUNIT_EXPECT_EQ(test, ave_fw_text_id_boot_crc(text, size, off, word, &filled), 0);
+		KUNIT_EXPECT_EQ(test, filled, zeroed);
+		/* A change outside both slots is a different TEXT. */
+		text[word + 4] ^= 1;
+		KUNIT_EXPECT_EQ(test, ave_fw_text_id_boot_crc(text, size, off, word, &filled), 0);
+		KUNIT_EXPECT_NE(test, filled, zeroed);
+		/* Overlapping or out-of-bounds slots are refused. */
+		KUNIT_EXPECT_EQ(test, ave_fw_text_id_boot_crc(text, size, off, off + 4, &filled),
+				-EINVAL);
+		KUNIT_EXPECT_EQ(test, ave_fw_text_id_boot_crc(text, size, off, size - 2, &filled),
+				-EINVAL);
 		/* A cell that names another DATA address is refused. */
 		KUNIT_EXPECT_EQ(test, ave_fw_text_id_crc(text, size, off, 0x118000, &filled),
 				-ENODEV);
