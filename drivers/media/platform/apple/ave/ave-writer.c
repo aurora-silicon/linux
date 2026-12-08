@@ -896,6 +896,8 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 	ave_start_put32(cmd, l->codec_flags, hevc ? 0x2000002 : 2);
 	ave_start_put32(cmd, l->bit_depth, depth);
 	ave_start_put8(cmd, l->ref_compression, 1);
+	/* Select unpacked 16-bit-per-sample 10-bit input (P010) on 6070. */
+	ave_start_put8(cmd, l->pixel_packing, 1);
 	/* A reordered 6070 picture has two active references and needs both MEs. */
 	ave_start_put16(cmd, l->multi_me,
 			p->bframes && fw->kind == AVE_LAYOUT_6070 ? 1 : 0);
@@ -913,7 +915,6 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 		/* Explicit P/B types make the adaptive type selector unnecessary. */
 		ave_start_put8(cmd, l->h264_adapt_b,
 			       fw->kind == AVE_LAYOUT_6070 ? 0 : p->bframes);
-		ave_start_put8(cmd, l->h264_pixel_packing, 1);
 		ave_start_put32(cmd, l->h264_transform_mode, p->high ? 2 : 0);
 		if (l->h264_skip_mode)
 			ave_put16(cmd, l->h264_skip_mode, AVE_AVC_RECON_SKIP_MODE);
