@@ -18,7 +18,7 @@ def recovery_program(source):
 #include <string.h>
 #include <errno.h>
 struct pci_dev { unsigned refs; bool locked; };
-struct work_struct { unsigned unused; };
+struct work_struct { bool pending; };
 struct bcm4377_hw { bool disable_aspm; unsigned long bar2_offset; };
 struct ring_state { unsigned value; };
 struct hci_dev;
@@ -31,6 +31,8 @@ struct bcm4377_data {
     char *bar2;
     bool needs_reset, own_reset, rom_ready, reset_with_pci_lock;
     unsigned bootstage, rti_status;
+    struct work_struct power_lost_work;
+    bool power_lost_booting;
     struct bcm4377_reset_work *rebind_work;
     struct ring_state *ring_state;
     struct { unsigned generation,n_entries,head;unsigned long msgids[1];unsigned *events; } control_h2d_ring;
@@ -39,17 +41,26 @@ struct bcm4377_data {
 struct hci_dev { struct bcm4377_data *data; bool setup; };
 static unsigned queued, errors, pci_resets, irq_disables, irq_enables, boots, bar2_bootstage;
 static int reset_error;
+static unsigned warnings;
 static void *bcm4377_reset_wq = (void *)1;
 static struct bcm4377_reset_work rebind;
 static struct bcm4377_data *resetting;
 #define BCM4377_BAR2_BOOTSTAGE 0x2004UL
 #define HCI_SETUP 1
 static unsigned ioread32(const void *addr) { assert(addr==resetting->bar2+resetting->hw->bar2_offset+BCM4377_BAR2_BOOTSTAGE);return bar2_bootstage; }
+#define work_pending(work) ((work)->pending)
 #define hci_get_drvdata(hdev) ((hdev)->data)
 #define hci_dev_test_flag(hdev,flag) ((void)(flag),(hdev)->setup)
 #define test_and_set_bit(bit,p) ({ unsigned long mask=1UL<<(bit); bool old=*(p)&mask; *(p)|=mask; old; })
 #define xchg(ptr, value) ({ __typeof__(*(ptr)) old = *(ptr); *(ptr) = (value); old; })
 static void bt_dev_err(struct hci_dev *h,const char *fmt,...) { assert(h && h->data->hdev==h && fmt);errors++; }
+/* A restore from hibernation rebinds without an error. */
+static void bt_dev_info(struct hci_dev *h, const char *fmt, ...) { assert(h && h->data->hdev == h && fmt); }
+static void bt_dev_warn(struct hci_dev *h, const char *fmt, ...)
+{
+    assert(h && h->data->hdev == h && fmt);
+    warnings++;
+}
 static struct pci_dev *pci_dev_get(struct pci_dev *p) { p->refs++;return p; }
 static void queue_work(void *q, struct work_struct *w)
 {
@@ -100,6 +111,14 @@ int main(void)
     bcm4377_hci_reset(&h);
     assert(!queued && !errors && b.rebind_work == &rebind);
     h.setup = false;
+    b.power_lost_work.pending = true;
+    bcm4377_hci_reset(&h);
+    assert(!queued && !errors && warnings == 1 && b.rebind_work == &rebind);
+    b.power_lost_work.pending = false;
+    b.power_lost_booting = true;
+    bcm4377_hci_reset(&h);
+    assert(!queued && !errors && warnings == 2 && b.rebind_work == &rebind);
+    b.power_lost_booting = false;
     /* The rebind work was reserved at probe: no allocation can fail here. */
     bcm4377_hci_reset(&h);
     assert(queued == 1 && pci.refs == 1 && errors == 1 && !b.rebind_work);
@@ -140,6 +159,24 @@ int main(void)
     pci.locked = b.reset_with_pci_lock = true;
     assert(!bcm4377_pci_reset(&b) && pci_resets == 5 && boots == 5);
     assert(irq_disables == 6 && irq_enables == 6 && !b.own_reset);
+    /* High-window radio verified in boot ROM after power-loss sleep: boots without FLR. */
+    pci.locked = b.reset_with_pci_lock = false;
+    b.dma_window_base = 0x10000100000UL;
+    b.needs_reset = true;
+    b.rom_ready = true;
+    bar2_bootstage = 0;
+    ring.value = 77;
+    assert(!bcm4377_pci_reset(&b) && pci_resets == 5 && boots == 6);
+    assert(!b.rom_ready && !b.needs_reset && !b.own_reset && !ring.value);
+    assert(irq_disables == 7 && irq_enables == 7);
+    /* High-window radio with nonzero bootstage must refuse FLR even if rom_ready was set. */
+    b.needs_reset = true;
+    b.rom_ready = true;
+    bar2_bootstage = 2;
+    errors = 0;
+    assert(bcm4377_pci_reset(&b) == -EIO && pci_resets == 5 && boots == 6);
+    assert(errors == 1 && !b.rom_ready && b.needs_reset && !b.own_reset);
+    assert(irq_disables == 8 && irq_enables == 8);
     return 0;
 }
 '''
@@ -273,14 +310,22 @@ int main(void)
         subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror',
                         str(c), '-o', str(exe)], check=True)
         subprocess.run([str(exe)], check=True)
-        for control in ["production", "timeout-reprobe", "pci-function-reset"]:
+        for control in ["production", "timeout-reprobe", "pci-function-reset",
+                        "pci-function-reset-live-rom"]:
             tested = source
             if control != "production":
-                name = ('static void bcm4377_queue_rebind(' if control == "timeout-reprobe" else
-                        'static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)\n{')
+                if control == "timeout-reprobe":
+                    name = 'static void bcm4377_queue_rebind('
+                    pattern = 'if (bcm4377->dma_window_base) {'
+                elif control == "pci-function-reset":
+                    name = 'static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)\n{'
+                    pattern = 'if (bcm4377->dma_window_base && !bcm4377->rom_ready) {'
+                else:
+                    name = 'static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)\n{'
+                    pattern = 'if (bcm4377->dma_window_base) {'
                 body = definition(source, name)
-                assert body.count('if (bcm4377->dma_window_base) {') == 1
-                tested = source.replace(body, body.replace('if (bcm4377->dma_window_base) {', 'if (false) {', 1), 1)
+                assert body.count(pattern) == 1
+                tested = source.replace(body, body.replace(pattern, 'if (false) {', 1), 1)
             c.write_text(recovery_program(tested))
             subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror',
                             str(c), '-o', str(exe)], check=True)

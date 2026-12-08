@@ -65,7 +65,7 @@ static const struct gt_soc gt_t6031 __initconst = {
 		   "/soc/iommu@38530c000", "/soc/iommu@385304000" },
 	.dcp = "/soc/dcp@386c00000",
 	.display = "/soc/display-subsystem",
-	.values = "/chosen/asahi,t6031-pmp",
+	.values = "/chosen/aurora,t6031-pmp",
 	.aic = "/soc/interrupt-controller@292400000",
 	.ps = {
 		[PMP_PS_DISP_SYS] = "/soc/power-management@292280000/power-controller@200",
@@ -95,7 +95,7 @@ static const struct gt_soc gt_t8122 __initconst = {
 		   "/t8122-soc/iommu@28d304000" },
 	.dcp = "/t8122-soc/dcp@28ec00000",
 	.display = "/t8122-soc/display-subsystem",
-	.values = "/chosen/asahi,t8122-pmp",
+	.values = "/chosen/aurora,t8122-pmp",
 	.aic = "/t8122-soc/interrupt-controller@2d1000000",
 	.ps = {
 		[PMP_PS_DISP_SYS] = "/t8122-soc/power-management@2d0700000/power-controller@1d8",
@@ -125,7 +125,7 @@ static const struct gt_soc gt_t6030 __initconst = {
 		   "/soc/iommu@28d30c000", "/soc/iommu@28d304000" },
 	.dcp = "/soc/dcp@28ec00000",
 	.display = "/soc/display-subsystem-t6030",
-	.values = "/chosen/asahi,t6030-pmp",
+	.values = "/chosen/aurora,t6030-pmp",
 	.aic = "/soc/interrupt-controller@351000000",
 	.ps = {
 		[PMP_PS_DISP_SYS] = "/soc/power-management@350700000/power-controller@1c0",
@@ -677,6 +677,61 @@ static void __init gate_t6030_enabled_again(struct kunit *test)
 	gt_expect_enabled(test);
 }
 
+static void __init gate_t6030_fast_die_effort(struct kunit *test)
+{
+	struct device_node *cpufreq_e, *cpufreq_p, *report;
+	struct of_phandle_args args;
+
+	gt_run(test);
+	gt_expect_enabled(test);
+
+	cpufreq_e = gt_node(test, "/soc/cpufreq@210e20000");
+	cpufreq_p = gt_node(test, "/soc/cpufreq@211e20000");
+	if (!IS_ENABLED(CONFIG_APPLE_T6030_GPU_PMP_LINK)) {
+		KUNIT_EXPECT_FALSE(test, of_property_present(cpufreq_e, "apple,fast-die-effort"));
+		KUNIT_EXPECT_FALSE(test, of_property_present(cpufreq_p, "apple,fast-die-effort"));
+		return;
+	}
+
+	report = of_find_compatible_node(NULL, NULL, gt_t6030.report_compat);
+	KUNIT_ASSERT_NOT_NULL(test, report);
+
+	KUNIT_ASSERT_EQ(test, of_parse_phandle_with_fixed_args(cpufreq_e,
+			"apple,fast-die-effort", 1, 0, &args), 0);
+	KUNIT_EXPECT_PTR_EQ(test, args.np, report);
+	KUNIT_EXPECT_EQ(test, args.args[0], 0U);
+	of_node_put(args.np);
+
+	KUNIT_ASSERT_EQ(test, of_parse_phandle_with_fixed_args(cpufreq_p,
+			"apple,fast-die-effort", 1, 0, &args), 0);
+	KUNIT_EXPECT_PTR_EQ(test, args.np, report);
+	KUNIT_EXPECT_EQ(test, args.args[0], 1U);
+	of_node_put(args.np);
+
+	of_node_put(report);
+}
+
+static void __init gate_t6030_fast_die_preserves_existing(struct kunit *test)
+{
+	struct gate_test *t = test->priv;
+	struct device_node *cpufreq_e = gt_node(test, "/soc/cpufreq@210e20000");
+	struct device_node *aic = gt_node(test, gt_t6030.aic);
+	u32 existing[2] = { aic->phandle, 7 };
+	struct of_phandle_args args;
+
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(&t->cs, cpufreq_e,
+			"apple,fast-die-effort", existing, ARRAY_SIZE(existing)), 0);
+
+	gt_run(test);
+	gt_expect_enabled(test);
+
+	KUNIT_ASSERT_EQ(test, of_parse_phandle_with_fixed_args(cpufreq_e,
+			"apple,fast-die-effort", 1, 0, &args), 0);
+	KUNIT_EXPECT_PTR_EQ(test, args.np, aic);
+	KUNIT_EXPECT_EQ(test, args.args[0], 7U);
+	of_node_put(args.np);
+}
+
 /* T8122: on by default, with the device tree's own PMP */
 
 static void __init gate_t8122_default_on(struct kunit *test)
@@ -794,6 +849,7 @@ static void __init gate_t8122_enabled_again(struct kunit *test)
 #define GT_T8122_ATC0_COMMON	"/t8122-soc/power-management@2d0700000/power-controller@400"
 #define GT_T8122_XBAR0		"/t8122-soc/mux@70304c000"
 #define GT_T8122_DCPEXT_ENTRY	"/t8122-soc/pmp_report@2d03c0000/report@8"
+#define GT_T8122_DCP_ROUTE	"/t8122-soc/dcp@28ec00000/typec-routes/route@0"
 
 /* The device tree's 14.7 windows of the dcpext DARTs, and the panel's. */
 static const u64 gt_t8122_dcpext_window[2] __initconst = { 0x800000000, 0x7ffff0000 };
@@ -920,6 +976,8 @@ static void __init gate_t8122_dcpext_not_ready(struct kunit *test)
 	gt_set_u32_array(test, GT_T8122_DCPEXT, "apple,firmware-compat", gt_v14_7, 3);
 	gt_run(test);
 	gt_expect_dcpext(test, false, NULL);
+	/* Nor the internal DCP's Type-C route, which goes with it. */
+	KUNIT_EXPECT_FALSE(test, gt_okay(test, GT_T8122_DCP_ROUTE));
 }
 
 /*
@@ -959,6 +1017,21 @@ static void __init gate_t8122_dcpext_v14_7(struct kunit *test)
 	gt_run(test);
 	gt_expect_dcpext(test, true, NULL);
 	KUNIT_EXPECT_FALSE(test, apple_t8122_dcpext_v27_2(gt_node(test, GT_T8122_DCPEXT)));
+	/* And the internal DCP's Type-C route with it, for the closed lid. */
+	KUNIT_EXPECT_TRUE(test, gt_okay(test, GT_T8122_DCP_ROUTE));
+}
+
+/*
+ * The internal DCP's Type-C route without a display crossbar is left alone,
+ * and the dcpext starts as it does without the route.
+ */
+static void __init gate_t8122_dcpext_panel_route_no_crossbar(struct kunit *test)
+{
+	gt_remove(test, gt_t8122.dcp, "mux-controls");
+	gt_t8122_dcpext_firmware(test, gt_v14_7, gt_v14_7);
+	gt_run(test);
+	gt_expect_dcpext(test, true, NULL);
+	KUNIT_EXPECT_FALSE(test, gt_okay(test, GT_T8122_DCP_ROUTE));
 }
 
 /* The boot loader's default marker (<2>) is accepted alongside <1>. */
@@ -1024,6 +1097,8 @@ static void __init gate_t8122_dcpext_v27_2(struct kunit *test)
 	/* The internal DCP itself is not the external processor. */
 	KUNIT_EXPECT_FALSE(test, apple_t8122_dcpext_v27_2(gt_node(test, gt_t8122.dcp)));
 	KUNIT_EXPECT_FALSE(test, apple_t8122_dcpext_v27_2(NULL));
+	/* The lid is followed on the 14.7.0 firmware only. */
+	KUNIT_EXPECT_FALSE(test, gt_okay(test, GT_T8122_DCP_ROUTE));
 }
 
 /* 27.2.0 next to an internal DCP on its 14.x image is not the 27.2 image. */
@@ -1163,6 +1238,8 @@ static struct kunit_case gate_t6030_cases[] __refdata = {
 	KUNIT_CASE(gate_t6030_other_pmp_image),
 	KUNIT_CASE(gate_t6030_pmp_image_27_2),
 	KUNIT_CASE(gate_t6030_enabled_again),
+	KUNIT_CASE(gate_t6030_fast_die_effort),
+	KUNIT_CASE(gate_t6030_fast_die_preserves_existing),
 	{}
 };
 
@@ -1190,6 +1267,7 @@ static struct kunit_case gate_t8122_cases[] __refdata = {
 	KUNIT_CASE(gate_t8122_not_inherited_on),
 	KUNIT_CASE(gate_t8122_dcpext_not_ready),
 	KUNIT_CASE(gate_t8122_dcpext_v14_7),
+	KUNIT_CASE(gate_t8122_dcpext_panel_route_no_crossbar),
 	KUNIT_CASE(gate_t8122_dcpext_piodma_own_window),
 	KUNIT_CASE(gate_t8122_dcpext_loader_default_marker),
 	KUNIT_CASE(gate_t8122_dcpext_other_marker),
@@ -1288,8 +1366,12 @@ static int __init gt_max_suite_init(struct kunit_suite *suite)
 
 static int __init gt_max_init(struct kunit *test)
 {
-	int ret = gt_init(test, &gt_t6041_max);
+	unsigned int i;
+	int ret;
 
+	for (i = 0; i < ARRAY_SIZE(t6041_max_cs); i++)
+		of_changeset_init(&t6041_max_cs[i]);
+	ret = gt_init(test, &gt_t6041_max);
 	if (!ret && gt_max_live)
 		kunit_skip(test, "the booted device tree has its own display subsystem");
 	return ret;
@@ -1609,6 +1691,78 @@ static void __init gate_t6041_max_v27_2(struct kunit *test)
 	gt_max_expect_display(test, BIT(0) | BIT(1));
 }
 
+/*
+ * T6040 HDMI stage selection (shared across dcpext0 + dcpext1 and
+ * dcpext1 + dcpext2 harvesting layouts such as J614s): picks the HDMI
+ * processor whose firmware memory the boot loader filled, without gating
+ * on a board compatible.
+ */
+static void __init gate_t6041_hdmi_select_dcpext0(struct kunit *test)
+{
+	struct gate_test *t = test->priv;
+	const struct gate_staged *hdmi;
+
+	gt_max_fill(test, 0);
+	gt_max_fill(test, 1);
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	hdmi = t6041_select_hdmi_stage();
+	KUNIT_ASSERT_NOT_NULL(test, hdmi);
+	KUNIT_EXPECT_PTR_EQ(test, hdmi, &t6041_hdmi_candidates[0]);
+	KUNIT_EXPECT_STREQ(test, hdmi->dart, "/iommu@3a2300000");
+	KUNIT_EXPECT_STREQ(test, hdmi->nodes[hdmi->nr - 1], "/dcp@3a2e00000");
+}
+
+static void __init gate_t6041_hdmi_select_dcpext2(struct kunit *test)
+{
+	struct gate_test *t = test->priv;
+	const struct gate_staged *hdmi;
+
+	gt_max_fill(test, 1);
+	gt_max_fill(test, 2);
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	hdmi = t6041_select_hdmi_stage();
+	KUNIT_ASSERT_NOT_NULL(test, hdmi);
+	KUNIT_EXPECT_PTR_EQ(test, hdmi, &t6041_hdmi_candidates[1]);
+	KUNIT_EXPECT_STREQ(test, hdmi->dart, "/iommu@606300000");
+	KUNIT_EXPECT_STREQ(test, hdmi->nodes[hdmi->nr - 1], "/dcp@606e00000");
+}
+
+static void __init gate_t6041_hdmi_select_none(struct kunit *test)
+{
+	struct gate_test *t = test->priv;
+
+	gt_max_fill(test, 1);
+	gt_set_string(test, "/reserved-memory/dcpext0-data", "status", "okay");
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	KUNIT_EXPECT_NULL(test, t6041_select_hdmi_stage());
+}
+
+static void __init gate_t6041_hdmi_select_partial_dcpext0_falls_back(struct kunit *test)
+{
+	struct gate_test *t = test->priv;
+	const struct gate_staged *hdmi;
+
+	gt_set_string(test, "/reserved-memory/dcpext0-data", "status", "okay");
+	gt_max_fill(test, 2);
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	hdmi = t6041_select_hdmi_stage();
+	KUNIT_ASSERT_NOT_NULL(test, hdmi);
+	KUNIT_EXPECT_PTR_EQ(test, hdmi, &t6041_hdmi_candidates[1]);
+}
+
+static void __init gate_t6041_hdmi_select_both_prefers_dcpext0(struct kunit *test)
+{
+	struct gate_test *t = test->priv;
+	const struct gate_staged *hdmi;
+
+	gt_max_fill(test, 0);
+	gt_max_fill(test, 2);
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	hdmi = t6041_select_hdmi_stage();
+	KUNIT_ASSERT_NOT_NULL(test, hdmi);
+	KUNIT_EXPECT_PTR_EQ(test, hdmi, &t6041_hdmi_candidates[0]);
+}
+
 static struct kunit_case gate_t6041_max_cases[] __refdata = {
 	KUNIT_CASE(gate_t6041_max_enabled),
 	KUNIT_CASE(gate_t6041_max_no_memory),
@@ -1624,6 +1778,11 @@ static struct kunit_case gate_t6041_max_cases[] __refdata = {
 	KUNIT_CASE(gate_t6041_max_no_display),
 	KUNIT_CASE(gate_t6041_max_unapproved_firmware27),
 	KUNIT_CASE(gate_t6041_max_v27_2),
+	KUNIT_CASE(gate_t6041_hdmi_select_dcpext0),
+	KUNIT_CASE(gate_t6041_hdmi_select_dcpext2),
+	KUNIT_CASE(gate_t6041_hdmi_select_none),
+	KUNIT_CASE(gate_t6041_hdmi_select_partial_dcpext0_falls_back),
+	KUNIT_CASE(gate_t6041_hdmi_select_both_prefers_dcpext0),
 	{}
 };
 
@@ -1658,7 +1817,8 @@ static int __init gt_t8132_init(struct kunit *test)
 #define M4_EXT0 BIT(1)
 #define M4_EXT1 BIT(2)
 
-static void __init gt_t8132_check(struct kunit *test, unsigned int handoff, bool typec_driver)
+static void __init gt_t8132_check_uuid(struct kunit *test, unsigned int handoff,
+				       bool typec_driver, const char *uuid)
 {
 	static const char * const pipes[] = { "panel", "hdmi", "typec" };
 	static const char * const scanout[] = { "internal-dart", "fixed-dart", "typec-dart" };
@@ -1679,7 +1839,7 @@ static void __init gt_t8132_check(struct kunit *test, unsigned int handoff, bool
 		if (!(handoff & BIT(i)))
 			continue;
 		snprintf(path, sizeof(path), M4_TEST "%s", laptop && i == 1 ? "typec0" : pipes[i]);
-		gt_set_dcp_fw(test, path, APPLE_T8132_DCP_26B123_UUID, gt_v27_2);
+		gt_set_dcp_fw(test, path, uuid, gt_v27_2);
 	}
 	if (laptop && (handoff & M4_EXT0)) {
 		gt_set_string(test, M4_TEST "typec0", "status", "okay");
@@ -1730,6 +1890,11 @@ static void __init gt_t8132_check(struct kunit *test, unsigned int handoff, bool
 	of_changeset_destroy(&cs);
 }
 
+static void __init gt_t8132_check(struct kunit *test, unsigned int handoff, bool typec_driver)
+{
+	gt_t8132_check_uuid(test, handoff, typec_driver, APPLE_T8132_DCP_26B123_UUID);
+}
+
 static void __init gate_t8132_usbc_only(struct kunit *test)
 {
 	gt_t8132_check(test, M4_EXT1, true);
@@ -1770,6 +1935,12 @@ static void __init gate_t8132_no_typec_driver(struct kunit *test)
 	gt_t8132_check(test, M4_EXT1, false);
 }
 
+static void __init gate_t8132_26b131_panel_and_two_usbc(struct kunit *test)
+{
+	gt_t8132_check_uuid(test, M4_PANEL | M4_EXT0 | M4_EXT1, true,
+			    APPLE_T8132_DCP_26B131_UUID);
+}
+
 static struct kunit_case gate_t8132_cases[] __refdata = {
 	KUNIT_CASE(gate_t8132_usbc_only),
 	KUNIT_CASE(gate_t8132_headless),
@@ -1779,6 +1950,7 @@ static struct kunit_case gate_t8132_cases[] __refdata = {
 	KUNIT_CASE(gate_t8132_panel_and_two_usbc),
 	KUNIT_CASE(gate_t8132_panel_only),
 	KUNIT_CASE(gate_t8132_no_typec_driver),
+	KUNIT_CASE(gate_t8132_26b131_panel_and_two_usbc),
 	{}
 };
 

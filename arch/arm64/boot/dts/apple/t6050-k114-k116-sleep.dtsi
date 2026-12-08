@@ -1,8 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * Deep sleep (suspend to RAM) on the K116s: the J714s description with this board's differences
- * (the pins, the display coprocessor's secure mailbox, dcpext0). The sleep controller and what
- * it needs from the rest of the tree.
+ * Deep sleep (suspend to RAM) on the K114s and the K116s (14- and 16-inch M5 Pro, firmware 27.2):
+ * the J714s description with these boards' differences (the pins and the display coprocessor's
+ * secure mailbox). The sleep controller and what it needs from the rest of the tree, then the
+ * J714s's SoC values and what differs from them here.
+ *
+ * Measured on the K116s. The K114s ADT (27.2) has the same values in every node this file
+ * takes from the ADT: smc-pmu's event_name-bitN, pci-bridge0's function-warm_reset, hpm5 on
+ * nub-spmi-a0 0x08, aop2, sio, pmp0's segment-ranges, dcp-exclave-mailbox, and a gpio0 without
+ * no-restore-gpio-pins.
+ *
+ * Included last by the board file, after t6050-k114-k116-display.dtsi and t6050-k114-usb.dtsi.
  */
 
 / {
@@ -133,6 +141,12 @@
 };
 
 /* The port controllers put in system power state S3 before the commit, then SLEEP */
+&hpm0 {
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
+	apple,reset-on-failed-probe;
+};
+
 &hpm1 {
 	apple,sleep-ssps;
 	apple,sleep-ssps-rules;
@@ -146,18 +160,13 @@
 };
 
 /*
- * The MagSafe port's PD controller (ADT hpm5, nub-spmi-a0 0x08), described as
- * on the J714s so that the sleep puts it in S3 with the others.
+ * The MagSafe port's PD controller (ADT hpm5, nub-spmi-a0 0x08, t6050-k114-usb.dtsi), as on
+ * the J714s, so that the sleep puts it in S3 with the others.
  */
-&nub_spmi_a0 {
-	hpm5: usb-pd@8 {
-		compatible = "apple,sn201202x";
-		reg = <0x8 SPMI_USID>;
-		apple,no-liquid-detection;
-		apple,sleep-ssps;
-		apple,sleep-ssps-rules;
-		apple,reset-on-failed-probe;
-	};
+&hpm5 {
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
+	apple,reset-on-failed-probe;
 };
 
 &{/soc@200000000} {
@@ -240,7 +249,7 @@
 };
 
 /*
- * The AP pins a deep sleep neither saves nor restores: none. The K116s ADT's gpio0 has no
+ * The AP pins a deep sleep neither saves nor restores: none. The K boards' ADT gpio0 has no
  * no-restore-gpio-pins (the J714s's has 5 6 7 112 141), and with those skipped the panel stayed
  * dark after a deep sleep. Without the property no pin is saved at all.
  */
@@ -269,19 +278,45 @@
 	apple,secure-mbox = <&dcp_secure_mbox>;
 };
 
+/* The J714s's SoC values, then what differs on the K boards */
+#include "t6050-j714s-sleep-soc.dtsi"
+
 /*
- * dcpext0 without its Type-C route, as dcpext1 to 3 are here. Its PHY's DP side
- * is not described on this board, and the engine's probe waits for it and gives the engine
- * up; a deep sleep needs the engine bound, to stop its firmware.
+ * macOS on the K116s parks the four clock words with 0x80100000 in the last 0.5 ms before its
+ * commit (traced as an aura guest); the J714s's values have bit 10 set. Not traced on the
+ * K114s, which has the same SoC, firmware and PMP segments; it takes the K116s's values.
  */
-&dcpext0 {
-	/delete-property/ apple,connector-type;
-	/delete-property/ apple,dptx-die;
-	/delete-property/ apple,typec-dptx-phys;
-	/delete-property/ apple,typec-mux-indices;
-	/delete-property/ phys;
-	/delete-property/ phy-names;
-	/delete-property/ mux-controls;
-	/delete-property/ mux-control-names;
-	/delete-node/ typec-routes;
+&sleep {
+	apple,seq-commit-sio =
+		<0x0 17 0x290 0x400024f>,
+		<0x0 17 0x2a0 0x400024f>,
+		<0x1 51 0xa0 0x0>,
+		<0x0 51 0xa0 0x80100000>,
+		<0x1 51 0xa0 0x0>,
+		<0x1 51 0xa4 0x0>,
+		<0x0 51 0xa4 0x80100000>,
+		<0x1 51 0xa4 0x0>,
+		<0x1 51 0x94 0x0>,
+		<0x0 51 0x94 0x80100000>,
+		<0x1 51 0x94 0x0>,
+		<0x1 51 0x90 0x0>,
+		<0x0 51 0x90 0x80100000>,
+		<0x1 51 0x90 0x0>;
+};
+
+/*
+ * The PMP firmware's __DATA starts at 0x56000 on 27.2 (ADT pmp0 segment-ranges: __TEXT 0x56000
+ * bytes, __DATA 0x9b000 bytes), not at the J714s's 0x58000. With the wrong range kept over the
+ * sleep the PMP does not come back (endpoint discovery -62).
+ */
+&pmp0 {
+	apple,sram-keep = <0x56000 0x9b000>;
+};
+
+/*
+ * t6050-j714s-sleep-soc.dtsi, included above, sets the J714s's 2500 us; keep the K boards'
+ * 10000 us (t6050-k114-k116-display.dtsi).
+ */
+&dcp {
+	apple,panel-video-open-delay-us = <10000>;
 };

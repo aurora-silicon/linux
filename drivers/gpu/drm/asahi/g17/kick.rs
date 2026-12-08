@@ -93,22 +93,38 @@ pub(crate) struct QueueIds {
     leased: usize,
     /// First QID the host may use ([`crate::g17::fw::Variant::qid_floor`]).
     floor: usize,
+    /// Floor at probe; restored by [`Self::reset_to_probe`].
+    probe_floor: usize,
 }
 
 impl QueueIds {
     pub(crate) fn new(floor: usize) -> impl Init<Self, Error> {
+        let probe_floor = floor;
         kernel::try_init!(Self {
             entries <- pin_init::init_array_from_fn(|_| None),
             initial_render: [None; 2],
             leased: 0,
             // The reserve must keep render capacity above the floor.
-            floor: if floor < FULL_RENDER_RESERVE { floor } else { return Err(EINVAL) },
+            floor: if probe_floor < FULL_RENDER_RESERVE { probe_floor } else { return Err(EINVAL) },
+            probe_floor,
         })
     }
 
     /// Keep the initial render reservations until another engine needs their
     /// capacity. No graph receives these tokens, so an unpublished reservation
     /// can be replaced without changing an installed physical channel.
+    /// Release every identity, then take the same bootstrap reservations as
+    /// [`QueueIds::new`] followed by [`Self::reserve_initial_render`].
+    pub(crate) fn reset_to_probe(&mut self) -> Result {
+        for slot in self.entries.iter_mut() {
+            *slot = None;
+        }
+        self.initial_render = [None; 2];
+        self.leased = 0;
+        self.floor = self.probe_floor;
+        self.reserve_initial_render()
+    }
+
     pub(crate) fn reserve_initial_render(&mut self) -> Result {
         if self.leased != 0 {
             return Err(EINVAL);
@@ -299,6 +315,27 @@ impl QueueIds {
                 self.leased -= 1;
                 Ok(())
             }
+            _ => Err(EINVAL),
+        }
+    }
+
+    /// Frees a physical identity, published or not, so a cold firmware boot can
+    /// allocate the slot again for a new queue. Idempotent if the slot is already empty.
+    pub(crate) fn release(&mut self, id: Id) -> Result {
+        let index = usize::from(id.qid);
+        let slot = self.entries.get_mut(index).ok_or(EINVAL)?;
+        match slot {
+            Some(entry) if entry.id == id => {
+                *slot = None;
+                self.leased = self.leased.saturating_sub(1);
+                for token in &mut self.initial_render {
+                    if token.is_some_and(|token| token == id) {
+                        *token = None;
+                    }
+                }
+                Ok(())
+            }
+            None => Ok(()),
             _ => Err(EINVAL),
         }
     }
@@ -562,6 +599,21 @@ impl RenderRings {
             core::mem::forget(rejected);
         }
     }
+
+    /// Local-only release after `retire_for_cold_boot`: drop every stocked
+    /// kick ring so its lower alias, range and backing are freed. The firmware
+    /// is already stopped, so no teardown command is sent. Written rings
+    /// otherwise stay mapped in the kernel-lower window for the life of the
+    /// device, and a new `Queue::render` hits EBUSY on the occupied alias.
+    pub(crate) fn release_for_cold_boot(&self) {
+        let mut stock = self.stock.lock();
+        let retired = core::mem::replace(&mut stock.retired, KVec::new());
+        stock.created = 0;
+        drop(stock);
+        // Firmware is already stopped: unmap + TLBI (via KernelMapping::drop)
+        // before the drm_mm node is freed.
+        drop(retired);
+    }
 }
 
 /// Storage lent to one render ring; returned to the stock when the ring drops.
@@ -677,16 +729,19 @@ impl Queue {
                     .prepare_alias(client, address, CLIENT_KICK_PROT, false);
             // On failure, or if `client` still had a view of the pages, the storage returns to
             // the stock and a fresh ring is built.
-            if let Ok(Some(alias)) = alias {
-                return Ok((
-                    Self {
-                        backing: Backing::Render(ring),
-                        id,
-                        timestamp: KickTimestamp::FIRST,
-                        previous: None,
-                    },
-                    Some(alias),
-                ));
+            match alias {
+                Ok(Some(alias)) => {
+                    return Ok((
+                        Self {
+                            backing: Backing::Render(ring),
+                            id,
+                            timestamp: KickTimestamp::FIRST,
+                            previous: None,
+                        },
+                        Some(alias),
+                    ));
+                }
+                Ok(None) | Err(_) => {}
             }
         }
         let (vm, status) = (client.id(), client.status().cloned());
@@ -701,23 +756,28 @@ impl Queue {
         )?;
         let mut range = alloc.uat.kernel_lower_dynamic_range();
         let (low, client) = loop {
-            let low = high.alias_in(
-                alloc.uat.kernel_lower_vm(),
-                range.clone(),
-                mmu::UAT_PGSZ as u64,
-                mmu::PROT_GPU_SHARED_RW,
-            )?;
+            let low = high
+                .alias_in(
+                    alloc.uat.kernel_lower_vm(),
+                    range.clone(),
+                    mmu::UAT_PGSZ as u64,
+                    mmu::PROT_GPU_SHARED_RW,
+                )?;
             let end = low
                 .iova()
                 .checked_add(KICK_RING_SIZE as u64)
-                .ok_or(EOVERFLOW)?;
+                .ok_or_else(|| {
+                    EOVERFLOW
+                })?;
             match high.map_alias(client, low.iova(), CLIENT_KICK_PROT) {
                 Ok(client) => break (low, client),
                 Err(error) if error == ENOSPC && end < range.end => {
                     drop(low);
                     range.start = end;
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    return Err(error);
+                }
             }
         };
         let storage = RenderStorage { low, high, vm, status };
@@ -758,6 +818,32 @@ impl Queue {
             Backing::Render(ring) => ring.storage.high.gpu_va(),
         }
     }
+    /// The dependency words of the entry `timestamp` selects as the ring now holds them, for a
+    /// timeout report: the dependency control word, the dependencies and their two-bit types.
+    /// Host reads of shared memory only; a torn read is possible and nothing acts on it.
+    pub(crate) fn report_dependencies(
+        &self,
+        timestamp: KickTimestamp,
+    ) -> Result<(u64, [u64; KICK_DEPENDENCIES], u64)> {
+        let object = match &self.backing {
+            Backing::Compute { low, .. } => low,
+            Backing::Render(ring) => &ring.storage.high,
+        };
+        let entry = object
+            .pointer(timestamp.entry_offset(), size_of::<KickEntry>())?
+            .cast::<KickEntry>();
+        fence(Ordering::Acquire);
+        // SAFETY: `pointer` checked that the whole entry lies inside the live ring mapping; the
+        // unaligned reads copy plain words and create no reference to the shared memory.
+        Ok(unsafe {
+            (
+                core::ptr::addr_of!((*entry).dependency_control).read_unaligned(),
+                core::ptr::addr_of!((*entry).dependencies).read_unaligned(),
+                core::ptr::addr_of!((*entry).dependency_types).read_unaligned(),
+            )
+        })
+    }
+
     fn object(&mut self) -> &mut KernelObject {
         match &mut self.backing {
             Backing::Compute { low, .. } => low,

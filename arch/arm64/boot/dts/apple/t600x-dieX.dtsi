@@ -40,9 +40,10 @@
 		reg = <0x2 0x87080000 0x0 0x10000>,
 			<0x2 0x87090000 0x0 0x10000>,
 			<0x2 0x870a0000 0x0 0x4000>,
-			<0x2 0x87100000 0x0 0x10000>;
-		reg-names = "code", "sram", "mbox", "ctrl";
-		iommus = <&DIE_NODE(avd_dart) 0>;
+			<0x2 0x87100000 0x0 0x10000>,
+			<0x2 0x87070000 0x0 0x4000>;
+		reg-names = "code", "sram", "mbox", "ctrl", "piodma";
+		iommus = <&DIE_NODE(avd_dart) 0>, <&DIE_NODE(avd_dart) 1>;
 		dma-coherent;
 	};
 
@@ -96,6 +97,7 @@
 		mboxes = <&DIE_NODE(dcpext0_mbox)>;
 		mbox-names = "mbox";
 		iommus = <&DIE_NODE(dcpext0_dart) 0 0x0 0x0 0x0 0xfc000000>;
+		apple,hdcp-channels = <(DIE_NO * 0x100 + 7) (DIE_NO * 0x100 + 8)>;
 
 		reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3";
 		reg = <0x2 0x89c00000 0x0 0x4000>,
@@ -115,9 +117,6 @@
 		phandle = <&DIE_NODE(dcpext0)>;
 		apple,dcp-index = <1>;
 		status = "disabled";
-		// required bus properties for 'piodma' subdevice
-		#address-cells = <2>;
-		#size-cells = <2>;
 
 		piodma {
 			iommus = <&DIE_NODE(dispext0_dart) 4 0x0 0x0 0x0 0xfc000000>;
@@ -176,6 +175,7 @@
 		mboxes = <&DIE_NODE(dcpext1_mbox)>;
 		mbox-names = "mbox";
 		iommus = <&DIE_NODE(dcpext1_dart) 0 0x0 0x0 0x0 0xfc000000>;
+		apple,hdcp-channels = <(DIE_NO * 0x100 + 9) (DIE_NO * 0x100 + 10)>;
 
 		reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3";
 		reg = <0x2 0x8cc00000 0x0 0x4000>,
@@ -195,9 +195,6 @@
 		phandle = <&DIE_NODE(dcpext1)>;
 		apple,dcp-index = <2>;
 		status = "disabled";
-		// required bus properties for 'piodma' subdevice
-		#address-cells = <2>;
-		#size-cells = <2>;
 
 		piodma {
 			iommus = <&DIE_NODE(dispext1_dart) 4 0x0 0x0 0x0 0xfc000000>;
@@ -951,7 +948,8 @@
 
 		power-domains = <&DIE_NODE(ps_atc3_cio)>,
 				<&DIE_NODE(ps_atc3_cio_pcie)>,
-				<&DIE_NODE(ps_atc3_cio_usb)>;
+				<&DIE_NODE(ps_atc3_cio_usb)>,
+				<&DIE_NODE(ps_atc3_pcie)>;
 
 		thunderbolt-switch;
 

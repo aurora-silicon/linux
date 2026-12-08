@@ -88,6 +88,11 @@ struct tb_nhi_ring_layout {
  *			    adoption of an enabled tunnel at domain startup
  * @pci_tunnel_deactivate: Release native host state acquired by the
  *			  PCIe post-activation hook
+ * @usb3_tunnel_changed: NHI specific hook run after the host router's USB3
+ *			 tunnel has been enabled (@active), including adoption
+ *			 of an enabled tunnel at domain startup, and before it
+ *			 is disabled. For a host whose USB controller has to be
+ *			 switched over to the router by hand.
  * @dp_tunnel_pre_activate: NHI specific hook run after DP hops are programmed
  *			    and before VE/AE. USB4 DPTX Discovery belongs here.
  * @dp_tunnel_post_activate: NHI specific hook run after a DP tunnel's
@@ -100,6 +105,20 @@ struct tb_nhi_ring_layout {
  *			      meanwhile, so the tunnel is kept instead of being
  *			      torn down at the DPRX timeout. Called with the
  *			      domain lock held.
+ * @dp_tunnel_retirable: Whether the host waits for a display pipeline for the
+ *			  DP tunnel @generation from host DP IN adapter @in
+ *			  with no attempt to hand it to a display under way,
+ *			  so that a re-link held for a display reading its
+ *			  DPRX may be decided again. Only a hint: the re-link
+ *			  itself goes through @dp_tunnel_retire_waiting.
+ *			  Called with the domain lock held.
+ * @dp_tunnel_retire_waiting: For a re-link of the DP tunnel @generation from
+ *			       host DP IN adapter @in: if the host waits for a
+ *			       display pipeline for it and no attempt to hand
+ *			       it to a display is under way, retire its display
+ *			       handoff, as dp_tunnel_changed() does when it
+ *			       goes, so that none starts. %false if a display
+ *			       may be using it. Called with the domain lock held.
  * @add_links: NHI specific hook that makes the native ports tunneled
  *	       through this host (PCIe) resume after the NHI, like the device
  *	       links tb_acpi_add_links() creates from firmware tables. Returns
@@ -132,6 +151,7 @@ struct tb_nhi_ops {
 	int (*pci_tunnel_pre_activate)(struct tb_nhi *nhi);
 	int (*pci_tunnel_post_activate)(struct tb_nhi *nhi);
 	int (*pci_tunnel_deactivate)(struct tb_nhi *nhi);
+	int (*usb3_tunnel_changed)(struct tb_nhi *nhi, bool active);
 	int (*dp_tunnel_pre_activate)(struct tb_nhi *nhi, struct tb_port *in,
 				      struct tb_port *out);
 	int (*dp_tunnel_post_activate)(struct tb_nhi *nhi, struct tb_port *in,
@@ -143,6 +163,8 @@ struct tb_nhi_ops {
 	void (*link_lost)(struct tb_nhi *nhi);
 	void (*dp_tunnel_changed)(struct tb_nhi *nhi, u8 in_port, u64 generation, bool active);
 	bool (*dp_tunnel_awaits_display)(struct tb_nhi *nhi, struct tb_port *in);
+	bool (*dp_tunnel_retirable)(struct tb_nhi *nhi, struct tb_port *in, u64 generation);
+	bool (*dp_tunnel_retire_waiting)(struct tb_nhi *nhi, struct tb_port *in, u64 generation);
 	int (*init_interrupts)(struct tb_nhi *nhi);
 	void (*reset_interface)(struct tb_nhi *nhi);
 	int (*router_sleep)(struct tb_nhi *nhi);
