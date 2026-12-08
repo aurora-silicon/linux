@@ -501,6 +501,7 @@ static const struct hw_info t8132_pciec_hw = {
 	.t8132_reset		= true,
 	.msimap_by_vector	= true,
 	.s2idle_hold_domain	= true,
+	.max_mrrs		= 128,
 };
 
 /*
@@ -4939,18 +4940,6 @@ static int apple_pcie_tunnel_add_link(struct apple_pcie *pcie,
 	return ret;
 }
 
-/*
- * A function behind a cold-initialized T600x/T602x tunnel stays in D0
- * (NO_D3) when it runtime-suspends, but its wakeup never arrives: an xHCI
- * that suspends before a power-cycled display's hub reconnects never sees
- * the hub. Hold a runtime PM reference for as long as each function exists,
- * so that neither its driver nor power/control can suspend it.
- *
- * Keep the root port's link out of ASPM L1, too. Pulling the cable while
- * the link idles in L1 wedges the root port: every later cold init leaves
- * it unable to train, until the SoC is reset. The root port is added before
- * the bus behind it is scanned, so ASPM never enables L1 on its link.
- */
 /* PCIe Base Spec DEVCAP2/DEVCTL2 Completion Timeout Range C (1s - 3.5s) */
 #define APPLE_PCIE_DEVCAP2_CTO_RANGE_C	BIT(2)
 #define APPLE_PCIE_DEVCTL2_CTO_1S_3_5S	0x000a
@@ -4965,12 +4954,12 @@ static void apple_pcie_tunnel_tune_dev(struct apple_pcie *pcie,
 
 	/*
 	 * Disable ASPM L0s and L1 across tunneled PCIe-C links (root port,
-	 * USB4/TB switches, and endpoints) to avoid link stalls and root-port
-	 * wedges across unplug or discrete GPU load transitions.
+	 * USB4/TB switches, and endpoints) before ASPM link init to avoid
+	 * link stalls and root-port wedges across unplug or discrete GPU
+	 * load transitions.
 	 */
 	pcie_aspm_remove_cap(pdev, PCI_EXP_LNKCAP_ASPM_L0S |
 			     PCI_EXP_LNKCAP_ASPM_L1);
-	pcie_capability_clear_word(pdev, PCI_EXP_LNKCTL, PCI_EXP_LNKCTL_ASPMC);
 
 	if (pcie->hw->max_mrrs)
 		pcie_set_readrq(pdev, pcie->hw->max_mrrs);
@@ -4984,6 +4973,16 @@ static void apple_pcie_tunnel_tune_dev(struct apple_pcie *pcie,
 	}
 }
 
+/*
+ * A function behind a cold-initialized T600x/T602x tunnel stays in D0
+ * (NO_D3) when it runtime-suspends, but its wakeup never arrives: an xHCI
+ * that suspends before a power-cycled display's hub reconnects never sees
+ * the hub. Hold a runtime PM reference for as long as each function exists,
+ * so that neither its driver nor power/control can suspend it.
+ *
+ * Also tune tunneled PCIe-C links (ASPM L0s/L1 cap removal, MRRS clamp, and
+ * root-port Completion Timeout) before the ASPM core initializes links.
+ */
 static int apple_pcie_tunnel_pci_notify(struct notifier_block *nb,
 					unsigned long action, void *data)
 {
@@ -5007,13 +5006,13 @@ static int apple_pcie_tunnel_pci_notify(struct notifier_block *nb,
 						     PCI_EXP_LNKCAP_ASPM_L1);
 			break;
 		}
-		pm_runtime_get_noresume(&pdev->dev);
+		if (pcie->tunnel_cold_init)
+			pm_runtime_get_noresume(&pdev->dev);
 		apple_pcie_tunnel_tune_dev(pcie, pdev);
 		break;
 	case BUS_NOTIFY_DEL_DEVICE:
-		if (pcie->hw->adopt_link)
-			break;
-		pm_runtime_put_noidle(&pdev->dev);
+		if (pcie->tunnel_cold_init)
+			pm_runtime_put_noidle(&pdev->dev);
 		break;
 	}
 	return NOTIFY_OK;
@@ -7202,7 +7201,7 @@ static int apple_pcie_probe(struct platform_device *pdev)
 	}
 
 	/* Every function is added after this and removed before devres runs. */
-	if (pcie->tunnel_cold_init || pcie->hw->adopt_link) {
+	if (pcie->hw->tunneled || pcie->hw->adopt_link) {
 		pcie->tunnel_pci_nb.notifier_call = apple_pcie_tunnel_pci_notify;
 		ret = bus_register_notifier(&pci_bus_type, &pcie->tunnel_pci_nb);
 		if (ret)
