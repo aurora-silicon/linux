@@ -38,6 +38,13 @@ def mutate(code, name):
         old = "\t\tif (clk->want_khz <= floor_khz || clk->want_khz < clk->cur_khz)\n\t\t\treturn;\n\t\tref_khz = clk->therm_cap_khz;"
         new = ("\t\tref_khz = clk->therm_cap_khz;\n"
                "\t\tif (clk->cur_khz && clk->cur_khz + GP100_THERM_STEP_KHZ < ref_khz)\n\t\t\treturn;")
+    elif name == "drop-rate-limit":
+        old = "\tif (clk->therm_last_tick &&\n\t    ktime_ms_delta(now, clk->therm_last_tick) < GP100_GUARD_POLL_MS)\n\t\treturn;"
+        new = "\t/* mutated: no rate limit */"
+    elif name == "critical-at-boost":
+        old = "\tu32 cap = (clk->base_gpc_khz >= GP100_GPC2CLK_MIN_KHZ)\n\t\t  ? clk->base_gpc_khz\n\t\t  : clk->sppll0_khz;\n\n\tif (clk->hw_max_khz)"
+        new = ("\tu32 cap = (clk->base_gpc_khz >= GP100_GPC2CLK_MIN_KHZ)\n\t\t  ? clk->base_gpc_khz\n\t\t  : clk->sppll0_khz;\n\n"
+               "\tif (clk->base.boost_khz > cap)\n\t\tcap = clk->base.boost_khz;\n\tif (clk->hw_max_khz)")
     elif name == "drop-floor":
         old = "\t\t\t\t     : floor_khz;"
         new = "\t\t\t\t     : 0;"
@@ -64,6 +71,14 @@ typedef int64_t s64;
 #define nvkm_info(s, ...) ((void)(s))
 #define GP100_GPC2CLK_MIN_KHZ 400000
 #define GP100_THERM_STEP_KHZ 50000U
+#define GP100_GUARD_POLL_MS 1000
+
+/* Fake monotonic clock: each ktime_get() advances it by fake_step_ms. */
+typedef s64 ktime_t;
+static ktime_t fake_now_ms = 1;
+static s64 fake_step_ms = 1000;
+static ktime_t ktime_get(void) { fake_now_ms += fake_step_ms; return fake_now_ms; }
+static s64 ktime_ms_delta(ktime_t a, ktime_t b) { return a - b; }
 
 struct nvkm_subdev { int dummy; };
 struct nvkm_clk { struct nvkm_subdev subdev; u32 base_khz; u32 boost_khz; };
@@ -76,6 +91,7 @@ struct gp100_clk {
 	int therm_throttle_c;
 	int therm_hyst_c;
 	u32 therm_cap_khz;
+	ktime_t therm_last_tick;
 	u32 want_khz;
 };
 """
@@ -121,6 +137,35 @@ static void test_sustained_cap(void)
 	c = mk();
 	c.base_gpc_khz = 0;			/* no valid base: SPPLL0 only */
 	assert(gp100_clk_sustained_cap_khz(&c) == SPPLL0);
+
+	/* Measured critical power keeps the VBIOS base ceiling. */
+	c = mk();
+	assert(gp100_clk_base_cap_khz(&c) == BASE);
+	c.hw_max_khz = 3000000;
+	assert(gp100_clk_base_cap_khz(&c) == 3000000);
+	c = mk();
+	c.base_gpc_khz = 0;
+	assert(gp100_clk_base_cap_khz(&c) == SPPLL0);
+}
+
+static void test_therm_rate_limit(void)
+{
+	struct gp100_clk c = mk();
+	int i;
+
+	/* Pinned devfreq polls the guard every 100 ms: one step per second. */
+	fake_step_ms = 100;
+	for (i = 0; i < 10; i++)
+		gp100_clk_update_therm_cap_locked(&c, 82);
+	assert(c.therm_cap_khz == HWMAX - GP100_THERM_STEP_KHZ);
+	for (i = 0; i < 10; i++)
+		gp100_clk_update_therm_cap_locked(&c, 82);
+	assert(c.therm_cap_khz == HWMAX - 2 * GP100_THERM_STEP_KHZ);
+	/* Recovery is paced the same way. */
+	for (i = 0; i < 10; i++)
+		gp100_clk_update_therm_cap_locked(&c, 70);
+	assert(c.therm_cap_khz == HWMAX - GP100_THERM_STEP_KHZ);
+	fake_step_ms = 1000;
 }
 
 static void test_therm_steps(void)
@@ -258,6 +303,7 @@ int main(void)
 {
 	test_sustained_cap();
 	test_therm_steps();
+	test_therm_rate_limit();
 	test_closed_loop();
 	puts("PASS: all nouveau GP10x boost/thermal host tests");
 	return 0;
@@ -273,6 +319,8 @@ def main():
                                                "sustained-at-base",
                                                "step-while-idle",
                                                "busy-by-achieved-clock",
+                                               "drop-rate-limit",
+                                               "critical-at-boost",
                                                "drop-floor"))
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
@@ -281,6 +329,7 @@ def main():
     funcs = "\n".join([
         extract_func(clk_c, "gp100_clk_lowest_opp_khz(u32 sppll0_khz)\n"),
         extract_func(clk_c, "gp100_clk_sustained_cap_khz("),
+        extract_func(clk_c, "gp100_clk_base_cap_khz("),
         extract_func(clk_c, "gp100_clk_update_therm_cap_locked("),
     ])
     if args.mutation:

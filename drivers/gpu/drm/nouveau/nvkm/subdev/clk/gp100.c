@@ -207,6 +207,7 @@ struct gp100_clk {
 	int therm_throttle_c;
 	int therm_hyst_c;
 	u32 therm_cap_khz;
+	ktime_t therm_last_tick;
 	/* Last GPC clock asked for by devfreq or a manual pstate. */
 	u32 want_khz;
 
@@ -531,6 +532,19 @@ gp100_clk_sustained_cap_khz(const struct gp100_clk *clk)
 	return cap;
 }
 
+/* VBIOS base clock: the ceiling once measured power reaches critical. */
+static u32
+gp100_clk_base_cap_khz(const struct gp100_clk *clk)
+{
+	u32 cap = (clk->base_gpc_khz >= GP100_GPC2CLK_MIN_KHZ)
+		  ? clk->base_gpc_khz
+		  : clk->sppll0_khz;
+
+	if (clk->hw_max_khz)
+		cap = min(cap, clk->hw_max_khz);
+	return cap;
+}
+
 static void
 gp100_clk_probe_power_sensor(struct gp100_clk *clk)
 {
@@ -569,7 +583,7 @@ gp100_clk_update_power_cap_locked(struct gp100_clk *clk, bool force_poll)
 	struct nvkm_iccsense *icc = device->iccsense;
 	ktime_t now = ktime_get();
 	s64 delta_ms;
-	u32 sustained, floor_khz;
+	u32 sustained, base_cap, floor_khz;
 	bool use_sensor;
 
 	if (!clk->hw_max_khz)
@@ -598,6 +612,7 @@ gp100_clk_update_power_cap_locked(struct gp100_clk *clk, bool force_poll)
 	}
 
 	sustained = gp100_clk_sustained_cap_khz(clk);
+	base_cap = gp100_clk_base_cap_khz(clk);
 	floor_khz = gp100_clk_lowest_opp_khz(clk->sppll0_khz);
 	if (!floor_khz)
 		floor_khz = GP100_GPC2CLK_MIN_KHZ;
@@ -615,9 +630,9 @@ gp100_clk_update_power_cap_locked(struct gp100_clk *clk, bool force_poll)
 				      : clk->pwr_cap_khz;
 
 			if (crit_uw && (u64)uw >= crit_uw) {
-				if (sustained && ref_khz > sustained)
+				if (base_cap && ref_khz > base_cap)
 					clk->pwr_cap_khz = min(clk->pwr_cap_khz,
-							       sustained);
+							       base_cap);
 				else if (ref_khz > floor_khz + GP100_PWR_STEP_KHZ)
 					clk->pwr_cap_khz = ref_khz - GP100_PWR_STEP_KHZ;
 				else
@@ -654,7 +669,7 @@ gp100_clk_update_power_cap_locked(struct gp100_clk *clk, bool force_poll)
 		}
 		if (__ratelimit(&sens_rs))
 			nvkm_warn(subdev,
-				  "power sensor read failed (%d); switching to sensorless VBIOS base cap\n",
+				  "power sensor read failed (%d); switching to sensorless VBIOS rated boost cap\n",
 				  uw);
 		return;
 	}
@@ -720,6 +735,7 @@ gp100_clk_update_therm_cap_locked(struct gp100_clk *clk, int temp_c)
 	static DEFINE_RATELIMIT_STATE(therm_cap_rs, 30 * HZ, 1);
 	struct nvkm_subdev *subdev = &clk->base.subdev;
 	int soft_c = clk->therm_throttle_c - clk->therm_hyst_c;
+	ktime_t now = ktime_get();
 	u32 floor_khz, ref_khz;
 
 	if (!clk->hw_max_khz)
@@ -731,6 +747,12 @@ gp100_clk_update_therm_cap_locked(struct gp100_clk *clk, int temp_c)
 	/* A failed read is handled as a thermal fault by the planner. */
 	if (temp_c < 0)
 		return;
+
+	/* One step per guard period, however often the guard is called. */
+	if (clk->therm_last_tick &&
+	    ktime_ms_delta(now, clk->therm_last_tick) < GP100_GUARD_POLL_MS)
+		return;
+	clk->therm_last_tick = now;
 
 	floor_khz = gp100_clk_lowest_opp_khz(clk->sppll0_khz);
 	if (!floor_khz)
@@ -2096,6 +2118,22 @@ gp100_clk_enforce_guard(struct nvkm_clk *base)
 		if (!gp100_clk_plan_gpc_locked(clk, step_req, &plan))
 			gp100_clk_apply_plan_locked(clk, &plan,
 						    GP100_APPLY_GUARD);
+	} else if (gp100_clk_is_pinned(base) && clk->want_khz > cur_khz) {
+		/*
+		 * Nothing re-requests a pinned clock, so restore it here as
+		 * the power and thermal caps recover.
+		 */
+		u32 up_khz = clk->want_khz;
+
+		if (clk->pwr_cap_khz)
+			up_khz = min(up_khz, clk->pwr_cap_khz);
+		if (clk->therm_cap_khz)
+			up_khz = min(up_khz, clk->therm_cap_khz);
+		if (up_khz > cur_khz &&
+		    !gp100_clk_plan_gpc_locked(clk, up_khz, &plan) &&
+		    plan.khz > cur_khz)
+			gp100_clk_apply_plan_locked(clk, &plan,
+						    GP100_APPLY_MANUAL);
 	}
 
 out_unlock:
