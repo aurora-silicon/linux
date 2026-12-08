@@ -68,6 +68,12 @@ use aop_lid::MicLid;
 
 unsafe extern "C" {
     fn apple_t8152_hpai_indicator_set(dev: *mut core::ffi::c_void, on: bool) -> i32;
+    /// Before the card is registered, marks the array's capture PCM as shown
+    /// by the kernel's indicator when the gate above is wired (0 if not).
+    fn apple_t8152_hpai_pcm_owner(
+        dev: *mut core::ffi::c_void,
+        pcm: *mut core::ffi::c_void,
+    ) -> i32;
 }
 
 const EPIC_SUBTYPE_WRAPPED_CALL: u16 = 0x20;
@@ -2327,6 +2333,11 @@ impl MicCard {
             copy_str(&mut (*pcm).name, c"Microphone Array");
         }
         this.pcm = pcm;
+        // SAFETY: the card is not registered yet and `pcm` is live.
+        let ret = unsafe { apple_t8152_hpai_pcm_owner(data.dev.as_raw().cast(), pcm.cast()) };
+        if ret < 0 {
+            dev_warn!(data.dev, "hpai: indicator ownership not advertised: {}\n", ret);
+        }
         // On failure the drop below detaches the lid before freeing the card.
         this.lid.attach(&data.dev, card)?;
         // SAFETY: the card is live and complete.

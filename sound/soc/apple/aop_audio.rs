@@ -68,6 +68,9 @@ unsafe extern "C" {
     /// display confirmed or released the indicator, 1 when the node does not
     /// wire it, or a negative errno.
     fn apple_aop_hpai_indicator_set(dev: *mut c_void, on: bool) -> i32;
+    /// Before the card is registered, marks the array's capture PCM as shown
+    /// by the kernel's indicator when the gate above is wired (0 if not).
+    fn apple_aop_hpai_pcm_owner(dev: *mut c_void, pcm: *mut c_void) -> i32;
 }
 
 use pin_init::Zeroable;
@@ -1251,6 +1254,12 @@ impl SndSocAopDriver {
             return Err(Error::from_errno(ret));
         }
         this.pcm = pcm;
+
+        // SAFETY: the card is not registered yet and `pcm` is live.
+        let ret = unsafe { apple_aop_hpai_pcm_owner(data.dev.as_raw().cast(), pcm.cast()) };
+        if ret < 0 {
+            dev_warn!(data.dev, "hpai: indicator ownership not advertised: {}\n", ret);
+        }
 
         unsafe {
             bindings::snd_pcm_set_ops(
