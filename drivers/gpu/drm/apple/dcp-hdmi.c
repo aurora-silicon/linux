@@ -134,6 +134,20 @@ static bool dcp_hdmi_link_up(struct apple_dcp *dcp, bool early)
 }
 
 /*
+ * A firmware 27 fixed HDMI port: the firmware detects the sink behind the
+ * converter by itself and services the converter's requests on its own, as
+ * under macOS, which never asserts HPD nor forwards IRQ_HPD on this port.
+ * With AP-owned HPD the firmware keeps a TMDS-class view of the converter:
+ * no FRL catalogue, 4K120 only as 8-bit 4:2:0, every 4K60 PQ element unsafe.
+ */
+bool dcp_hdmi_fw_owns_hpd(struct apple_dcp *dcp)
+{
+	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp->hdmi_hpd &&
+	       dcp->fixed_connector_type == DRM_MODE_CONNECTOR_HDMIA &&
+	       !READ_ONCE(dcp->active_typec_route);
+}
+
+/*
  * No hpd_mutex: the firmware may be waiting for this request while another
  * DPTX call made under that lock is still outstanding. AFK runs concurrent
  * service calls on one endpoint.
@@ -160,7 +174,8 @@ static void dcp_hdmi_work(struct work_struct *work)
 	bool early;
 	int ret;
 
-	if ((!pulse && !poll) || READ_ONCE(hdmi->unsupported))
+	if ((!pulse && !poll) || READ_ONCE(hdmi->unsupported) ||
+	    dcp_hdmi_fw_owns_hpd(dcp))
 		return;
 	early = dcp_hdmi_early(dcp, poll);
 	/* The link rate can be set before the connection is marked up. */

@@ -2994,7 +2994,8 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 	 * cases do, instead of withdrawing the display.
 	 */
 	bool dp2hdmi = dcp->hdmi_hpd && !dcp_is_typec_output(dcp) &&
-		       (dcp->fw_compat == DCP_FIRMWARE_V_13_5 || dcp->rtkit_adopted);
+		       (dcp->fw_compat == DCP_FIRMWARE_V_13_5 || dcp->rtkit_adopted ||
+			dcp_hdmi_fw_owns_hpd(dcp));
 	bool compact, withdrawn;
 	unsigned long timeout;
 	u64 generation;

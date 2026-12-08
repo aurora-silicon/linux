@@ -18,6 +18,8 @@ struct apple_dcp;
  */
 #define DCP_HDMI_HOLD_MS	10000
 
+bool dcp_hdmi_fw_owns_hpd(struct apple_dcp *dcp);
+
 /* Longest HPD low time still taken as a service request (DP: at most 1 ms). */
 #define DCP_HDMI_IRQ_HPD_MAX_NS		(2 * NSEC_PER_MSEC)
 
