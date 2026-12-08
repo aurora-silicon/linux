@@ -210,55 +210,7 @@ static const struct attribute_group temp1_auto_point_sensor_group = {
 	.attrs = temp1_auto_point_sensor_attrs,
 };
 
-static ssize_t
-nouveau_hwmon_show_power1_estimated_uw(struct device *d,
-				       struct device_attribute *a, char *buf)
-{
-	struct drm_device *drm_dev = dev_get_drvdata(d);
-	struct nouveau_drm *drm = nouveau_drm(drm_dev);
-	struct nvkm_iccsense *iccsense = nvxx_iccsense(drm);
-	int ret;
-
-	if (drm_dev->switch_power_state != DRM_SWITCH_POWER_ON)
-		return -EINVAL;
-	if (!iccsense)
-		return -EOPNOTSUPP;
-
-	ret = nvkm_iccsense_estimate_uw(iccsense);
-	if (ret < 0)
-		return ret;
-	return sysfs_emit(buf, "%d\n", ret);
-}
-static SENSOR_DEVICE_ATTR(power1_estimated_uw, 0444,
-			  nouveau_hwmon_show_power1_estimated_uw, NULL, 0);
-
-static ssize_t
-nouveau_hwmon_show_power1_estimated_label(struct device *d,
-					  struct device_attribute *a, char *buf)
-{
-	struct drm_device *drm_dev = dev_get_drvdata(d);
-	struct nouveau_drm *drm = nouveau_drm(drm_dev);
-	struct nvkm_iccsense *iccsense = nvxx_iccsense(drm);
-
-	if (iccsense && iccsense->hw_i2c_locked)
-		return sysfs_emit(buf,
-				  "estimated (VBIOS model; hardware INA3221 I2C L0-locked)\n");
-	return sysfs_emit(buf, "estimated (VBIOS model; no hardware power sensor)\n");
-}
-static SENSOR_DEVICE_ATTR(power1_estimated_label, 0444,
-			  nouveau_hwmon_show_power1_estimated_label, NULL, 0);
-
-static struct attribute *power_estimated_sensor_attrs[] = {
-	&sensor_dev_attr_power1_estimated_uw.dev_attr.attr,
-	&sensor_dev_attr_power1_estimated_label.dev_attr.attr,
-	NULL
-};
-
-static const struct attribute_group power_estimated_sensor_group = {
-	.attrs = power_estimated_sensor_attrs,
-};
-
-#define N_ATTR_GROUPS   4
+#define N_ATTR_GROUPS   3
 
 static const struct hwmon_channel_info * const nouveau_info[] = {
 	HWMON_CHANNEL_INFO(chip,
@@ -753,10 +705,6 @@ nouveau_hwmon_init(struct drm_device *dev)
 		    !nvkm_therm_fan_hw_controlled(therm))
 			special_groups[i++] = &pwm_fan_sensor_group;
 	}
-
-	if (iccsense && (!iccsense->data_valid || list_empty(&iccsense->rails)) &&
-	    iccsense->power_w_max)
-		special_groups[i++] = &power_estimated_sensor_group;
 
 	special_groups[i] = NULL;
 	hwmon_dev = hwmon_device_register_with_info(dev->dev, "nouveau", dev,

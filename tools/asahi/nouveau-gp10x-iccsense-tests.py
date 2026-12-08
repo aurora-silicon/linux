@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0
 """Host tests for Pascal (GP10x) VBIOS ICCSENSE v2.0 UFXP8.8 shunt parsing,
-signed INA3221 shunt math, I2C PLM lock handling, and VBIOS power estimation
+signed INA3221 shunt math, and Pascal PMGR I2C PLM lock detection
 (Clang + GCC, ASan + UBSan + negative mutations).
 """
 
@@ -37,9 +37,9 @@ def build_source(mutation: str | None) -> str:
         "static int\nnvkm_iccsense_poll_lane(",
         "static int\nnvkm_iccsense_ina2x9_read(",
     )
-    est_code = extract_block(
+    plm_code = extract_block(
         base_txt,
-        "int\nnvkm_iccsense_estimate_uw(",
+        "static bool\nnvkm_iccsense_i2c_plm_locked(",
         "static void *\nnvkm_iccsense_dtor(",
     )
 
@@ -53,11 +53,11 @@ def build_source(mutation: str | None) -> str:
         new = "sv = vshunt & 0x7fff;\n\tbv = vbus & 0x7fff;"
         assert old in poll_code, "mutation target missing"
         poll_code = poll_code.replace(old, new, 1)
-    elif mutation == "drop-tdp-clamp":
-        old = "if (p_total > tdp_uw)\n\t\tp_total = tdp_uw;"
-        new = "/* clamp dropped */"
-        assert old in est_code, "mutation target missing"
-        est_code = est_code.replace(old, new, 1)
+    elif mutation == "drop-pascal-plm-gate":
+        old = "if (device->chipset < 0x130 || device->chipset > 0x13f ||"
+        new = "if (device->chipset < 0x130 ||"
+        assert old in plm_code, "mutation target missing"
+        plm_code = plm_code.replace(old, new, 1)
 
     return f"""
 #include <assert.h>
@@ -80,7 +80,6 @@ typedef int16_t s16;
 #define kmalloc_objs(type, n) calloc((n), sizeof(type))
 
 static inline u64 div_u64(u64 dividend, u32 divisor) {{ return dividend / divisor; }}
-static inline u64 div64_u64(u64 dividend, u64 divisor) {{ return dividend / divisor; }}
 
 struct nvkm_subdev {{ struct nvkm_device *device; }};
 struct nvkm_bios {{
@@ -109,30 +108,14 @@ struct nvbios_iccsense {{
 }};
 
 struct i2c_adapter {{ int dummy; }};
-struct nvkm_clk {{ int gpc_khz; int mem_khz; }};
-struct nvkm_volt {{ int uv; }};
-struct nvkm_therm {{ int temp_c; }};
 struct nvkm_device {{
-	u32 pmc_boot0;
-	u32 pgraph_status;
-	struct nvkm_clk *clk;
-	struct nvkm_volt *volt;
-	struct nvkm_therm *therm;
-}};
-struct nvkm_iccsense {{
-	struct nvkm_subdev subdev;
-	bool data_valid;
-	bool hw_i2c_locked;
-	u32 power_w_max;
-	u32 power_w_crit;
-	u32 est_ref_gpc_khz;
-	u32 est_ref_mclk_khz;
-	u32 est_ref_volt_uv;
+	u32 chipset;
+	u32 plm_vals[10];
 }};
 
-enum nv_clk_src {{ nv_clk_src_gpc, nv_clk_src_mem }};
-
-#define NV_PGRAPH_STATUS 0x400700U
+#define NV_PMGR_I2C_PRIV_LEVEL_MASK(i) (0x0000d7a0U + ((i) * 4U))
+#define NV_PMGR_I2C_PLM_WRITE_L0 BIT(4)
+#define NV_PMGR_I2C_MAX_PORTS 10U
 #define nvkm_error(s, fmt, ...) do {{ (void)(s); }} while (0)
 
 static u8 nvbios_rd08(struct nvkm_bios *b, u32 o) {{ return b->data[o]; }}
@@ -170,21 +153,15 @@ static int nv_rd16i2cr(struct i2c_adapter *i2c, u8 addr, u8 reg) {{
 }}
 
 static u32 nvkm_rd32(struct nvkm_device *d, u32 reg) {{
-	if (reg == 0x000000)
-		return d->pmc_boot0;
-	if (reg == NV_PGRAPH_STATUS)
-		return d->pgraph_status;
+	if (reg >= NV_PMGR_I2C_PRIV_LEVEL_MASK(0) &&
+	    reg < NV_PMGR_I2C_PRIV_LEVEL_MASK(NV_PMGR_I2C_MAX_PORTS))
+		return d->plm_vals[(reg - NV_PMGR_I2C_PRIV_LEVEL_MASK(0)) / 4];
 	return 0;
 }}
-static int nvkm_clk_read(struct nvkm_clk *c, enum nv_clk_src s) {{
-	return s == nv_clk_src_gpc ? c->gpc_khz : c->mem_khz;
-}}
-static int nvkm_volt_get(struct nvkm_volt *v) {{ return v->uv; }}
-static int nvkm_therm_temp_get(struct nvkm_therm *t) {{ return t->temp_c; }}
 
 {bios_code}
 {poll_code}
-{est_code}
+{plm_code}
 
 static void put32(u8 *b, size_t o, u32 v) {{
 	b[o] = v & 0xff; b[o+1] = (v >> 8) & 0xff;
@@ -263,38 +240,26 @@ int main(void) {{
 	g_mock_shunt = -EIO;
 	assert(nvkm_iccsense_poll_lane(&adap, 0x40, 1, 3, 2, 3, 2000, 320) < 0);
 
-	/* 5. VBIOS power estimate monotonicity & TDP clamp */
-	struct nvkm_clk clk = {{ .gpc_khz = 139000, .mem_khz = 405000 }};
-	struct nvkm_volt volt = {{ .uv = 650000 }};
-	struct nvkm_therm therm = {{ .temp_c = 38 }};
-	struct nvkm_device dev = {{
-		.pmc_boot0 = 0x134000a1U,
-		.pgraph_status = 0,
-		.clk = &clk, .volt = &volt, .therm = &therm,
-	}};
-	struct nvkm_iccsense icc = {{
-		.subdev = {{ .device = &dev }},
-		.power_w_max = 250000,
-		.est_ref_gpc_khz = 1936000,
-		.est_ref_mclk_khz = 5005000,
-		.est_ref_volt_uv = 1068750,
-	}};
-	int p_idle = nvkm_iccsense_estimate_uw(&icc);
-	assert(p_idle > 5000000 && p_idle < 30000000);
-
-	clk.gpc_khz = 1936000; clk.mem_khz = 5005000; volt.uv = 1050000;
-	therm.temp_c = 55; dev.pgraph_status = 1;
-	int p_load = nvkm_iccsense_estimate_uw(&icc);
-	assert(p_load > p_idle * 4 && p_load <= 250000000);
-
-	/* Extreme overdrive still clamps strictly to TDP (250 W) */
-	clk.gpc_khz = 4000000; volt.uv = 1500000; therm.temp_c = 90;
-	int p_over = nvkm_iccsense_estimate_uw(&icc);
-	assert(p_over == 250000000);
-
-	/* Gone device returns -ENODEV */
-	dev.pmc_boot0 = 0xffffffffU;
-	assert(nvkm_iccsense_estimate_uw(&icc) == -ENODEV);
+	/* 5. Pascal PMGR I2C PLM detection (0x130..0x13f only) */
+	struct nvkm_device dev = {{ .chipset = 0x134 }};
+	for (int i = 0; i < 10; i++)
+		dev.plm_vals[i] = 0x000000ffU;
+	dev.plm_vals[2] = 0x000000cfU; /* L0 write-locked */
+	u32 plm_out = 0;
+	assert(nvkm_iccsense_i2c_plm_locked(&dev, 2, &plm_out) && plm_out == 0xcfU);
+	assert(!nvkm_iccsense_i2c_plm_locked(&dev, 1, &plm_out));
+	assert(!nvkm_iccsense_i2c_plm_locked(&dev, 10, &plm_out));
+	/* Gone GPU (0xffffffff) must not falsely report PLM lock */
+	dev.plm_vals[2] = 0xffffffffU;
+	assert(!nvkm_iccsense_i2c_plm_locked(&dev, 2, &plm_out));
+	/* Non-Pascal (Maxwell 0x124, Volta 0x140, Turing 0x162) must not use GP10x PLM offset */
+	dev.plm_vals[2] = 0x000000cfU;
+	dev.chipset = 0x124;
+	assert(!nvkm_iccsense_i2c_plm_locked(&dev, 2, &plm_out));
+	dev.chipset = 0x140;
+	assert(!nvkm_iccsense_i2c_plm_locked(&dev, 2, &plm_out));
+	dev.chipset = 0x162;
+	assert(!nvkm_iccsense_i2c_plm_locked(&dev, 2, &plm_out));
 
 	return 0;
 }}
@@ -314,7 +279,7 @@ def run_compiler(cc: str, src_path: pathlib.Path, bin_path: pathlib.Path) -> sub
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", help="optional output scratch directory")
-    ap.add_argument("--mutation", choices=["drop-fxp8-8", "drop-signed-shunt", "drop-tdp-clamp"])
+    ap.add_argument("--mutation", choices=["drop-fxp8-8", "drop-signed-shunt", "drop-pascal-plm-gate"])
     args = ap.parse_args()
 
     compilers = [c for c in ("clang", "gcc") if shutil.which(c)]
