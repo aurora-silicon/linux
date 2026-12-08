@@ -6603,6 +6603,7 @@ void dcp_poweron(struct platform_device *pdev)
 	}
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP)
 		dcp->desktop->ext_pipe_off = false;
+	WRITE_ONCE(dcp->ext272_pipe_off, false);
 
 	dcp_ext_hold(dcp);
 
@@ -17369,6 +17370,30 @@ static const struct of_device_id of_match[] = {
 	{}
 };
 MODULE_DEVICE_TABLE(of, of_match);
+
+bool apple_dcp_camera_indicator_unsupported(const struct device_node *np)
+{
+	struct device *dev;
+	struct apple_dcp *dcp;
+	bool unsupported = false;
+
+	if (!np)
+		return false;
+	dev = bus_find_device_by_of_node(&platform_bus_type, np);
+	if (!dev)
+		return false;
+
+	scoped_guard(device, dev) {
+		if (dev->driver == &apple_platform_driver.driver) {
+			dcp = dev_get_drvdata(dev);
+			unsupported = dcp && dcp_camera_indicator_unsupported(&dcp->hw);
+		}
+	}
+	put_device(dev);
+
+	return unsupported;
+}
+EXPORT_SYMBOL_GPL(apple_dcp_camera_indicator_unsupported);
 
 static struct platform_driver apple_platform_driver = {
 	.driver_managed_dma = true,

@@ -79,6 +79,7 @@ struct apple_isp {
 	const struct hardware *hw;
 	struct { bool started; } fw;
 	void *dev, *wq, *cmd_virt, *dcp;
+	bool capture_indicator_asserted;
 	u64 cmd_iova;
 	unsigned int current_ch;
 };

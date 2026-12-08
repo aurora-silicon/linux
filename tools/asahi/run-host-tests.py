@@ -97,10 +97,23 @@ ASAHI_TESTS = {
                                    'drop-idle-hysteresis',
                                    'drop-unpark-on-pin',
                                    'unpark-while-busy'), out()),
+    'nouveau-gp10x-iccsense-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-fxp8-8',
+                                   'drop-signed-shunt',
+                                   'drop-pascal-plm-gate'), out()),
     'nouveau-gp10x-pcie-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-gen5-speed-clamp',
                                    'drop-gp100-ver-bit16',
                                    'drop-pascal-chipset-gate'), out()),
+    'nouveau-gp10x-preos-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-halted-check',
+                                   'drop-lost-gpu-guard',
+                                   'drop-pascal-chipset-gate',
+                                   'drop-acr-unload-preos'), out()),
+    'nouveau-gp10x-null-intr-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('keep-fb-null-intr',
+                                   'keep-pmu-null-intr',
+                                   'keep-therm-null-intr'), out()),
     'nouveau-falcon-oneinit-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-pmc-enable',
                                    'drop-reset-pmc-check',
@@ -939,6 +952,11 @@ ASAHI_TESTS = {
                                    'usb-rpm', 'usb-epoch-syscore', 'vlp-client', 'six-band'), out('--output'))
         + [(out('--output') + ['--old-usb'], KILL), (out('--output') + ['--old-regulatory'], KILL)],
     'pcie-adopted-clkpm-tests.py': [([], PASS)],
+    'pcie-apple-hibernate-tests.py': [([], PASS)]
+        + mutations('--mutation', ('drop-pm-ops',
+                                   'no-defer-on-s2r-noirq',
+                                   'require-fw-resume',
+                                   'skip-warm-irq-hw'), []),
     'pcie-apple-pwren-link-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-boot-trained-gpios',
                                    'wrong-reset-direction',
@@ -1027,6 +1045,9 @@ ASAHI_TESTS = {
     't6050-combo-join-tests.py': [([], PASS)],
     't6050-pmu-rtc-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
         + mutations('--mutation', ('smc-alarm-overlap', 'drop-pmu-irq', 'drop-rtc-aliases'),
+                    out('--output') + ['--dtc', '{dtc}']),
+    't6000-j316s-sleep-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('drop-sleep-status', 'drop-pinctrl-skip', 'drop-hpm-ssps'),
                     out('--output') + ['--dtc', '{dtc}']),
     't8112-j473-sleep-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
         + mutations('--mutation', ('drop-wake-reasons', 'drop-sleep-ssps', 'wrong-wake-bit',
@@ -1129,6 +1150,19 @@ SUITES = [
     ('fwabi-gpu-gen-secondary-kind', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'secondary-kind'], KILL),
     ('fwabi-gpu-gen-struct-size', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'struct-size'], KILL),
     ('fwabi-gpu-gen-drop-entry', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'drop-entry'], KILL),
+    # fwabi: the tree's firmware constants equal what the stored IPSW sweep computed for every supported release.
+    ('fwabi-ipsw-sweep', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py']),
+    ('fwabi-ipsw-sweep-swept-uuid', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py', '--mutation', 'swept-uuid'], KILL),
+    ('fwabi-ipsw-sweep-tree-uuid', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py', '--mutation', 'tree-uuid'], KILL),
+    ('fwabi-ipsw-sweep-method', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py', '--mutation', 'method'], KILL),
+    ('fwabi-ipsw-sweep-alloc-size', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py', '--mutation', 'alloc-size'], KILL),
+    ('fwabi-ipsw-sweep-version-word', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py', '--mutation', 'version-word'], KILL),
+    ('fwabi-ipsw-sweep-crc-upper-0x', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py', '--mutation', 'crc-upper-0x'], KILL),
+    ('fwabi-ipsw-sweep-crc-octal', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py', '--mutation', 'crc-octal'], KILL),
+    ('fwabi-ipsw-sweep-crc-bad-octal', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py', '--mutation', 'crc-bad-octal'], KILL),
+    ('fwabi-ipsw-sweep-word-parens', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py', '--mutation', 'word-parens'], KILL),
+    ('fwabi-ipsw-sweep-word-comment', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py', '--mutation', 'word-comment'], KILL),
+    ('fwabi-ipsw-sweep-word-unreadable', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py', '--mutation', 'word-unreadable'], KILL),
     ('ave-input', AVE_TESTS, ['python3', '-I', '-B', 'run-input.py']),
     ('ave-ipc', AVE_TESTS, ['python3', '-I', '-B', 'run-ipc.py']),
 ]

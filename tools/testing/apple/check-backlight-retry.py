@@ -107,7 +107,7 @@ static void mod_delayed_work(void *q,struct delayed_work *w,unsigned ms) {
  (void)q;assert(w->work.id==2);delay=ms;
 }
 #define dev_warn_ratelimited(d,...) do { (void)(d);warned++; } while(0)
-static void iomfb_scanout_complete_h17p(struct apple_dcp *d) {(void)d;}
+static void iomfb_scanout_complete_h17p(struct apple_dcp *d, bool shown) { (void)shown;(void)d;}
 static void iomfb_retire_indicator_h17p(struct apple_dcp *d,
                                         struct iomfb_scanout_h17p *scanout)
 {
@@ -150,7 +150,7 @@ int main(void) {
  assert(retired_indicators == 0);
  /* The deferred worker retries on retained pixels, with NO new user request. */
  iomfb_backlight_retry(&d.iomfb.backlight_retry.work);assert(scheduled==1);
- reserve(&d,&t);assert(!iomfb_present_complete_h17p(&d));iomfb_queue_advance(&d);
+ reserve(&d,&t);assert(!iomfb_present_complete_h17p(&d, true));iomfb_queue_advance(&d);
  assert(d.backlight.state.actual==140&&!d.backlight.state.dirty&&!d.backlight.state.retries);
  assert(retired_indicators == 1);
  init(&d);
