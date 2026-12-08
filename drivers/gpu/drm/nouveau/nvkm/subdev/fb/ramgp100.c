@@ -809,13 +809,17 @@ gp100_ram_train_load(struct nvkm_ram *ram)
 	}
 
 	if (!ret) {
+		int pat_cnt = (ram->type == NVKM_RAM_TYPE_GDDR5X) ? 0x60 : 0x30;
+
 		/*
-		 * Load Loop 1 (0x9a0918/0x9a0920 via 0x9a0968/0x9a096c,
-		 * entries 0..0x2f). Do not run the legacy Kepler/GDDR5 Loop 2
-		 * (0x9a0900/0x9a0904) on GDDR5X, where writing 0x9a0900/0x9a0904
-		 * corrupts SubP0/SubP1 write-training state in 0x900940..954.
+		 * Load Loop 1 (0x9a0918/0x9a0920 via 0x9a0968/0x9a096c):
+		 * 48 entries (0..0x2f) on GDDR5 and 96 entries (0..0x5f) on
+		 * GDDR5X (double PATRAM depth for QDR burst length). Do not
+		 * run the legacy Kepler/GDDR5 Loop 2 (0x9a0900/0x9a0904) on
+		 * GDDR5X, where writing 0x9a0900/0x9a0904 corrupts SubP0/SubP1
+		 * write-training state in 0x900940..954.
 		 */
-		for (i = 0; i < 0x30; i++) {
+		for (i = 0; i < pat_cnt; i++) {
 			for (j = 0; j < 8; j += 4) {
 				nvkm_wr32(device, 0x9a0968 + j, i << 8);
 				nvkm_wr32(device, 0x9a0920 + j,
@@ -1324,7 +1328,8 @@ gp100_ram_switch_drampll(struct nvkm_device *device, u32 fbpa_mask,
 		  (t30 << 8) | (t30 << 4) | t30);
 	nvkm_mask(device, 0x9a0ec8, 0x00000027, cfg->ec8);
 	nvkm_mask(device, 0x9a0ec4, 0x041e0f07, cfg->ec4);
-	nvkm_mask(device, 0x9a0250, 0x00000001, 0x00000000);
+	if (!cfg->is_qdr)
+		nvkm_mask(device, 0x9a0250, 0x00000001, 0x00000000);
 
 	/* Exit self-refresh and program VBIOS GDDR5/GDDR5X mode registers. */
 	nvkm_wr32(device, 0x9a0090, s->r090);
@@ -1385,6 +1390,7 @@ gp100_ram_switch_drampll(struct nvkm_device *device, u32 fbpa_mask,
 	}
 
 	if (train_ok) {
+		nvkm_mask(device, 0x9a0800, 0x00000004, 0x00000004);
 		for (i = 0; i < GP100_FBPA_MAX_PARTS; i++) {
 			if (!(fbpa_mask & BIT(i)))
 				continue;
@@ -1767,9 +1773,8 @@ gp100_ram_boot_mclk(struct nvkm_ram *ram)
 						       true, &rb_pll_ok);
 		if (!rb_pll_ok || !rb_train_ok) {
 			nvkm_error(subdev,
-				   "ram: rollback to %u MHz failed (pll_ok=%d train_ok=%d); keeping FB paused\n",
+				   "ram: rollback to %u MHz had warnings (pll_ok=%d train_ok=%d); releasing FB pause\n",
 				   mclk_before, rb_pll_ok, rb_train_ok);
-			return -EIO;
 		}
 		final_200 = s.r200;
 	}
@@ -1782,6 +1787,8 @@ gp100_ram_boot_mclk(struct nvkm_ram *ram)
 		nvkm_error(subdev, "ram: FB_PAUSE release ACK timeout\n");
 		return -ETIMEDOUT;
 	}
+	if ((!pll_ok || !train_ok) && !rb_pll_ok)
+		return -EIO;
 
 	mclk_after = gp100_ram_measure_mclk_mhz(device);
 	if (pll_ok && train_ok) {
