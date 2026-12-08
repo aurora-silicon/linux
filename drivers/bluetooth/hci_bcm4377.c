@@ -657,7 +657,12 @@ struct bcm4377_data {
 
 	/* System sleep: quiesced, kept running to wake us, or held across dark wakes. */
 	bool quiesced;
-	/* HCI closed: firmware quiesced while Bluetooth is powered off. */
+	/*
+	 * HCI closed: firmware quiesced while Bluetooth is powered off. Nothing
+	 * sets it now: the close-path quiesce broke the next open (linux#5171).
+	 * Kept, with its checks in open, suspend and resume, so a working
+	 * close-path quiesce can return as a one-hunk change.
+	 */
 	bool hci_quiesced;
 	bool wake_armed;
 	bool dark_held;
