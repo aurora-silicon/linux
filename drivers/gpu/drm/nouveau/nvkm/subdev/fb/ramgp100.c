@@ -63,8 +63,13 @@
 #define GP100_PPWR_OUTPUT_CLR		0x10a7e4
 #define GP100_PPWR_OUTPUT_STAT		0x10a7c4
 #define GP100_PPWR_FB_PAUSE		BIT(2)
+#define GP100_PFIFO_RUNLIST_STATUS(i)	(0x002284 + ((i) * 0x08))
+#define GP100_PFIFO_RUNLIST_PENDING	BIT(20)
+#define GP100_PFIFO_PREEMPT_STATUS	0x002634
+#define GP100_PFIFO_PREEMPT_PENDING	BIT(20)
 #define GP100_PFIFO_ENGINE_STATUS(i)	(0x002640 + ((i) * 0x08))
 #define GP100_PFIFO_ENGINE_BUSY		BIT(31)
+#define GP100_PFIFO_ENGINE_ACTIVE	0xc000e000U
 #define GP100_PFIFO_FB_IFACE		0x0026f0
 #define GP100_PGRAPH_BUSY		0x40060c
 #define GP100_PGRAPH_STATUS		0x400700
@@ -2174,7 +2179,7 @@ static bool
 gp100_ram_engines_idle(struct nvkm_device *device)
 {
 	unsigned int i;
-	u32 pmc, gr_stat;
+	u32 pmc, gr_stat, preempt;
 
 	/* Reading PGRAPH_STATUS flushes PFIFO_ENGINE_STATUS (0x002640). */
 	if (nvkm_rd32(device, GP100_PGRAPH_STATUS) == 0xffffffffU)
@@ -2189,10 +2194,17 @@ gp100_ram_engines_idle(struct nvkm_device *device)
 			return false;
 	}
 
+	preempt = nvkm_rd32(device, GP100_PFIFO_PREEMPT_STATUS);
+	if (preempt == 0xffffffffU || (preempt & GP100_PFIFO_PREEMPT_PENDING))
+		return false;
+
 	for (i = 0; i < 8; i++) {
 		u32 st = nvkm_rd32(device, GP100_PFIFO_ENGINE_STATUS(i));
+		u32 rl = nvkm_rd32(device, GP100_PFIFO_RUNLIST_STATUS(i));
 
-		if (st == 0xffffffffU || (st & GP100_PFIFO_ENGINE_BUSY))
+		if (st == 0xffffffffU || (st & GP100_PFIFO_ENGINE_ACTIVE))
+			return false;
+		if (rl == 0xffffffffU || (rl & GP100_PFIFO_RUNLIST_PENDING))
 			return false;
 	}
 

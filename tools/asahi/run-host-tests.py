@@ -98,7 +98,9 @@ ASAHI_TESTS = {
                                    'drop-unpark-on-pin',
                                    'unpark-while-busy',
                                    'drop-force-boot-mclk-lock',
-                                   'drop-vram-mmap-guard'), out()),
+                                   'drop-vram-mmap-guard',
+                                   'drop-pfifo-chsw-guard',
+                                   'drop-runlist-pending-guard'), out()),
     'nouveau-gp10x-iccsense-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-fxp8-8',
                                    'drop-signed-shunt',

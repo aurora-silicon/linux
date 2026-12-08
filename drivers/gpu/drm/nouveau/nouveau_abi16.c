@@ -172,7 +172,11 @@ static void
 nouveau_abi16_chan_fini(struct nouveau_abi16 *abi16,
 			struct nouveau_abi16_chan *chan)
 {
+	struct nvkm_fb *fb = nvxx_fb(abi16->cli->drm);
 	struct nouveau_abi16_ntfy *ntfy, *temp;
+
+	if (fb && fb->ram)
+		gp100_ram_vram_mmap_get(fb->ram);
 
 	/* Cancel all jobs from the entity's queue. */
 	if (chan->sched)
@@ -203,6 +207,9 @@ nouveau_abi16_chan_fini(struct nouveau_abi16 *abi16,
 		nvif_object_dtor(&chan->ce);
 		nouveau_channel_del(&chan->chan);
 	}
+
+	if (fb && fb->ram)
+		gp100_ram_vram_mmap_put(fb->ram);
 
 	list_del(&chan->head);
 	kfree(chan);

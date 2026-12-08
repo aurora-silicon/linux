@@ -72,6 +72,16 @@ def build_source(mutation: str | None) -> str:
         new = "(0 && atomic_read(&gr->vram_mmap_count) > 0))) ||"
         assert old in ram_disp_and_park, "mutation target missing"
         ram_disp_and_park = ram_disp_and_park.replace(old, new, 1)
+    elif mutation == "drop-pfifo-chsw-guard":
+        old = "if (st == 0xffffffffU || (st & GP100_PFIFO_ENGINE_ACTIVE))"
+        new = "if (st == 0xffffffffU || (st & GP100_PFIFO_ENGINE_BUSY))"
+        assert old in ram_disp_and_park, "mutation target missing"
+        ram_disp_and_park = ram_disp_and_park.replace(old, new, 1)
+    elif mutation == "drop-runlist-pending-guard":
+        old = "if (rl == 0xffffffffU || (rl & GP100_PFIFO_RUNLIST_PENDING))"
+        new = "if (rl == 0xffffffffU)"
+        assert old in ram_disp_and_park, "mutation target missing"
+        ram_disp_and_park = ram_disp_and_park.replace(old, new, 1)
     elif mutation is not None:
         raise ValueError(f"unknown mutation: {mutation}")
 
@@ -100,8 +110,13 @@ typedef uint64_t u64;
 #define GP100_PPWR_OUTPUT_CLR		0x10a7e4
 #define GP100_PPWR_OUTPUT_STAT		0x10a7c4
 #define GP100_PPWR_FB_PAUSE		BIT(2)
+#define GP100_PFIFO_RUNLIST_STATUS(i)	(0x002284 + ((i) * 0x08))
+#define GP100_PFIFO_RUNLIST_PENDING	BIT(20)
+#define GP100_PFIFO_PREEMPT_STATUS	0x002634
+#define GP100_PFIFO_PREEMPT_PENDING	BIT(20)
 #define GP100_PFIFO_ENGINE_STATUS(i)	(0x002640 + ((i) * 0x08))
 #define GP100_PFIFO_ENGINE_BUSY		BIT(31)
+#define GP100_PFIFO_ENGINE_ACTIVE	0xc000e000U
 #define GP100_PFIFO_FB_IFACE		0x0026f0
 #define GP100_PGRAPH_BUSY		0x40060c
 #define GP100_PGRAPH_STATUS		0x400700
@@ -183,6 +198,8 @@ struct mock_hw {
 	u32 pmc_enable;
 	u32 pgraph_busy;
 	u32 engine_status[8];
+	u32 runlist_status[8];
+	u32 preempt_status;
 	u32 pdisp_cap;
 	u32 head_arm[4];
 	u32 head_asy[4];
@@ -218,9 +235,12 @@ static u32 nvkm_rd32(struct nvkm_device *dev, u32 addr)
 	if (addr == 0x000200) return dev->hw.pmc_enable;
 	if (addr == GP100_PGRAPH_STATUS) return 0;
 	if (addr == GP100_PGRAPH_BUSY) return dev->hw.pgraph_busy;
+	if (addr == GP100_PFIFO_PREEMPT_STATUS) return dev->hw.preempt_status;
 	for (i = 0; i < 8; i++) {
 		if (addr == GP100_PFIFO_ENGINE_STATUS(i))
 			return dev->hw.engine_status[i];
+		if (addr == GP100_PFIFO_RUNLIST_STATUS(i))
+			return dev->hw.runlist_status[i];
 	}
 	if (addr == GP100_PFIFO_FB_IFACE) return dev->hw.pfifo_fb_iface;
 	if (addr == GP100_PDISP_CAP) return dev->hw.pdisp_cap;
@@ -450,6 +470,22 @@ static void test_park_unpark_transitions(void)
 	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
 	assert(dev.hw.fb_pause_sets == 0);
 	dev.hw.engine_status[2] = 0;
+
+	/* PFIFO context-switch (chsw/save/load), runlist pending, or preempt MUST refuse park */
+	dev.hw.engine_status[1] = 0x00008000U;
+	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
+	assert(dev.hw.fb_pause_sets == 0);
+	dev.hw.engine_status[1] = 0;
+
+	dev.hw.runlist_status[0] = GP100_PFIFO_RUNLIST_PENDING;
+	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
+	assert(dev.hw.fb_pause_sets == 0);
+	dev.hw.runlist_status[0] = 0;
+
+	dev.hw.preempt_status = GP100_PFIFO_PREEMPT_PENDING;
+	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
+	assert(dev.hw.fb_pause_sets == 0);
+	dev.hw.preempt_status = 0;
 
 	/* Recent submission touch MUST refuse idle park until quiet window passes */
 	gp100_ram_idle_touch(&ram);
