@@ -28,6 +28,8 @@ AURA_NAMES = (
     'aura_hibernate_pfn_nosave',
     'aura_hibernate_range_nosave',
     'aura_hibernate_layout',
+    'aura_fdt_read_cells',
+    'aura_fdt_dma_ranges_identity',
 )
 
 MUTATIONS = {
@@ -48,6 +50,10 @@ MUTATIONS = {
         'else if (layout[0] < layout[1] &&\n'
         '\t\t\t   aura_hibernate_range_nosave(layout[0], layout[1]))',
         'else if (0)',
+    ),
+    'reject-identity-dma-ranges': (
+        'if (child != paddr)\n\t\t\t\treturn false;',
+        'if (child != paddr || true)\n\t\t\t\treturn false;',
     ),
 }
 
@@ -251,6 +257,72 @@ static u64 of_get_cpu_hwid(struct device_node *np, unsigned int thread)
 
 #define for_each_of_cpu_node(np) \
 	for (unsigned int _ci = 0; _ci < cpu_count && ((np) = &cpu_nodes[_ci]); _ci++)
+
+typedef uint32_t fdt32_t;
+
+static u32 fdt32_to_cpu(fdt32_t v)
+{
+	return __builtin_bswap32(v);
+}
+
+static fdt32_t cpu_to_fdt32(u32 v)
+{
+	return __builtin_bswap32(v);
+}
+
+struct mock_fdt_node {
+	int parent;
+	int ac;
+	int sc;
+	bool has_dma_ranges;
+	fdt32_t dma_ranges[16];
+	int dma_ranges_len;
+};
+
+struct mock_fdt {
+	struct mock_fdt_node nodes[4];
+	int count;
+};
+
+static int fdt_parent_offset(const void *fdt, int off)
+{
+	const struct mock_fdt *m = fdt;
+
+	if (off < 0 || off >= m->count)
+		return -1;
+	return m->nodes[off].parent;
+}
+
+static int fdt_address_cells(const void *fdt, int off)
+{
+	const struct mock_fdt *m = fdt;
+
+	if (off < 0 || off >= m->count)
+		return -1;
+	return m->nodes[off].ac;
+}
+
+static int fdt_size_cells(const void *fdt, int off)
+{
+	const struct mock_fdt *m = fdt;
+
+	if (off < 0 || off >= m->count)
+		return -1;
+	return m->nodes[off].sc;
+}
+
+static const void *fdt_getprop(const void *fdt, int off, const char *name, int *lenp)
+{
+	const struct mock_fdt *m = fdt;
+
+	if (off < 0 || off >= m->count || strcmp(name, "dma-ranges"))
+		return NULL;
+	if (!m->nodes[off].has_dma_ranges)
+		return NULL;
+	if (lenp)
+		*lenp = m->nodes[off].dma_ranges_len;
+	return m->nodes[off].dma_ranges;
+}
 
 u64 arm64_hibernate_layout_mix(u64 h, const void *p, size_t len);
 '''
@@ -482,6 +554,61 @@ int main(void)
 	CHECK(hibernate_boot_layout() == h0);
 	setup_t6040_boot(0, true);
 	CHECK(hibernate_boot_layout() != h0);
+
+	/*
+	 * aura_fdt_dma_ranges_identity(): absent, empty, and T8103 /soc identity
+	 * dma-ranges must pass for AOP regions; non-identity, out-of-range,
+	 * malformed, and translating ancestor dma-ranges must fail closed.
+	 */
+	{
+		struct mock_fdt m = {
+			.count = 2,
+			.nodes = {
+				[0] = { .parent = -1, .ac = 2, .sc = 2 },
+				[1] = { .parent = 0, .ac = 2, .sc = 2 },
+			},
+		};
+		/* Absent dma-ranges. */
+		CHECK(aura_fdt_dma_ranges_identity(&m, 1, 0x800924000ULL, 0x14000ULL));
+
+		/* Empty dma-ranges. */
+		m.nodes[1].has_dma_ranges = true;
+		m.nodes[1].dma_ranges_len = 0;
+		CHECK(aura_fdt_dma_ranges_identity(&m, 1, 0x800924000ULL, 0x14000ULL));
+
+		/* T8103 /soc identity dma-ranges = <0 0 0 0 0xffffffff 0xffffc000>. */
+		m.nodes[1].dma_ranges[0] = cpu_to_fdt32(0);
+		m.nodes[1].dma_ranges[1] = cpu_to_fdt32(0);
+		m.nodes[1].dma_ranges[2] = cpu_to_fdt32(0);
+		m.nodes[1].dma_ranges[3] = cpu_to_fdt32(0);
+		m.nodes[1].dma_ranges[4] = cpu_to_fdt32(0xffffffffU);
+		m.nodes[1].dma_ranges[5] = cpu_to_fdt32(0xffffc000U);
+		m.nodes[1].dma_ranges_len = 24;
+		CHECK(aura_fdt_dma_ranges_identity(&m, 1, 0x800924000ULL, 0x14000ULL));
+		CHECK(aura_fdt_dma_ranges_identity(&m, 1, 0x20000ULL, 0x14000ULL));
+		CHECK(aura_fdt_dma_ranges_identity(&m, 1, 0x805514000ULL, 0x4000ULL));
+		/* Just outside the window must fail without u64 overflow. */
+		CHECK(!aura_fdt_dma_ranges_identity(&m, 1, 0xffffffffffffc000ULL, 0x4000ULL));
+
+		/* Non-identity translation (child != parent) must fail closed. */
+		m.nodes[1].dma_ranges[2] = cpu_to_fdt32(1);
+		CHECK(!aura_fdt_dma_ranges_identity(&m, 1, 0x800924000ULL, 0x14000ULL));
+
+		/* Malformed / truncated dma-ranges must fail closed. */
+		m.nodes[1].dma_ranges[2] = cpu_to_fdt32(0);
+		m.nodes[1].dma_ranges_len = 20;
+		CHECK(!aura_fdt_dma_ranges_identity(&m, 1, 0x800924000ULL, 0x14000ULL));
+
+		/* Translating ancestor above an empty child must fail closed. */
+		m.count = 3;
+		m.nodes[1].dma_ranges_len = 24;
+		m.nodes[1].dma_ranges[2] = cpu_to_fdt32(1);
+		m.nodes[2] = (struct mock_fdt_node){
+			.parent = 1, .ac = 2, .sc = 2,
+			.has_dma_ranges = true, .dma_ranges_len = 0,
+		};
+		CHECK(!aura_fdt_dma_ranges_identity(&m, 2, 0x800924000ULL, 0x14000ULL));
+	}
 
 	puts("PASS hibernate layout: KASLR-invariant inside fixed layout, fail-closed outside");
 	return 0;
