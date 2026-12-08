@@ -28,6 +28,15 @@ that must fail.
   driver table carries yet (27.2: G17P, the T8140 work). A build marked
   `same_as` has the same interface as another (27.2.1 = 27.2).
 
+## Adding a release
+
+`facts-update.py FACTS FRAGMENT` merges the facts an ingest emits for a new
+build. A build with the same values as an earlier one is recorded as the same
+interface (`also` for ANE/AVE, `same_as` for the GPU, the interface's `builds`
+for DCP); new values are appended; a fragment that changes a released build
+is refused (exit 2) and nothing is written. Run the generator's `--check`
+after a merge: a new interface fails it until the driver table follows.
+
 ## Inventory
 
 `inventory.py [--aura DIR] [--out FILE]` lists every firmware-version-dependent
