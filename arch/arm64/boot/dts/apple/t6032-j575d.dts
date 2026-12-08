@@ -272,9 +272,11 @@
 
 			nvram: partition@700000 {
 				label = "nvram";
-				/* To be filled by the loader */
-				reg = <0x0 0x0>;
-				status = "disabled";
+				/*
+				 * The loader replaces the size with the ADT's
+				 * (anvram, at most 1 MiB at 0x700000).
+				 */
+				reg = <0x700000 0x100000>;
 			};
 
 			/*
