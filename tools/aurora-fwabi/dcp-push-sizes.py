@@ -243,6 +243,12 @@ def records(build, work, source):
     return reconcile(sites, out, symbols)
 
 
+def defined_functions(symbols):
+    """Function names of @symbols, a GCC clone (foo.constprop.0, foo.isra.0,
+    foo.part.0) counted as foo itself."""
+    return {x.split('.')[0] for x in symbols}
+
+
 def reconcile(sites, recs, symbols=None):
     """A call in a function the compiler drops (an unused static) leaves no
     record: it is not in the object, so it is listed but not compared. A missing
@@ -250,6 +256,8 @@ def reconcile(sites, recs, symbols=None):
     skip the check) lacks the call's enclosing function; otherwise the read-back
     lost it, which is an error."""
     out = list(recs)
+    if symbols is not None:
+        symbols = defined_functions(symbols)
     left = [(h, f, line) for h, _i, _o, f, line in recs]
     lost, dropped = [], []
     for h, f, line, fn in sites:

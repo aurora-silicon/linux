@@ -16,7 +16,8 @@ looked up in the whole file. The 27.x half: entries filled in by
 iomfb_v27_tag() and the stream/both peer helpers are recorded by their 27.0
 tag, and --tag-table maps each to the engine table's tag of the same handle;
 a run without the map, without fill-ins or with the 26.6 argument positions
-for every helper must fail.
+for every helper must fail. A record lost from a GCC clone of a defined
+function (foo.constprop.0) is lost, not dropped (mutation clone-names).
 
 Usage: tools/aurora-fwabi/dcp-push-sizes-tests.py [--mutation NAME]
 """
@@ -95,6 +96,8 @@ def run27(mutation):
 
 
 def run(mutation):
+    if mutation == 'clone-names':
+        dps.defined_functions = set
     if mutation == 'no-peer':
         dps.PEER = {}
     elif mutation == 'file-scope-tag':
@@ -118,6 +121,14 @@ def run(mutation):
         recs = recs[:-1]
     elif mutation == 'drop-function':
         recs, symbols = recs[:-1], symbols - {'p'}
+    # A record lost from a GCC clone of a defined function is still lost.
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            dps.reconcile(sites, recs[:-1], symbols - {'p'} | {'p.constprop.0'})
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError('a record lost from a cloned function (p.constprop.0) passed as not-compiled')
     with contextlib.redirect_stderr(io.StringIO()):
         recs = dps.reconcile(sites, recs, symbols)
     with contextlib.redirect_stdout(io.StringIO()):
@@ -131,7 +142,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--mutation', choices=('fact-size', 'unmapped', 'drop-record', 'drop-function',
                                                'no-peer', 'file-scope-tag', 'no-tag-table', 'no-fill',
-                                               'peer-args'))
+                                               'peer-args', 'clone-names'))
     a = ap.parse_args()
     counts = run(a.mutation)
     run27(a.mutation)

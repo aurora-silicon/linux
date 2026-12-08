@@ -1145,6 +1145,7 @@ SUITES = [
     ('fwabi-dcp-push-sizes-no-tag-table', FWABI, ['python3', '-I', '-B', 'dcp-push-sizes-tests.py', '--mutation', 'no-tag-table'], KILL),
     ('fwabi-dcp-push-sizes-no-fill', FWABI, ['python3', '-I', '-B', 'dcp-push-sizes-tests.py', '--mutation', 'no-fill'], KILL),
     ('fwabi-dcp-push-sizes-peer-args', FWABI, ['python3', '-I', '-B', 'dcp-push-sizes-tests.py', '--mutation', 'peer-args'], KILL),
+    ('fwabi-dcp-push-sizes-clone-names', FWABI, ['python3', '-I', '-B', 'dcp-push-sizes-tests.py', '--mutation', 'clone-names'], KILL),
     ('fwabi-inventory', FWABI, ['python3', '-I', '-B', 'inventory-tests.py']),
     ('fwabi-facts-update', FWABI, ['python3', '-I', '-B', 'facts-update-tests.py']),
     ('fwabi-facts-update-overwrite', FWABI, ['python3', '-I', '-B', 'facts-update-tests.py', '--mutation', 'overwrite'], KILL),
