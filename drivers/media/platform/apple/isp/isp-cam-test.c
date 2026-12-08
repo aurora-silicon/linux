@@ -978,11 +978,8 @@ static void isp_test_dcp_bound_at_stream_start(struct kunit *test)
 {
 	struct apple_isp *isp = isp_test_capture_alloc(test);
 	struct isp_test_indicator_trace trace = {};
-	char compatible[] = "apple,dcp";
-	struct property compat = {
-		.name = "compatible", .value = compatible, .length = sizeof(compatible),
-	};
-	struct device_node np = { .properties = &compat };
+	struct property surface = { .name = "apple,camera-indicator-surface" };
+	struct device_node np = { .full_name = "dcp@0", .properties = &surface };
 
 	isp->dcp = NULL;
 	isp->dcp_np = &np;
@@ -1020,17 +1017,20 @@ static void isp_test_non_dcp_route_refuses_capture(struct kunit *test)
 {
 	struct apple_isp *isp = isp_test_capture_alloc(test);
 	struct isp_test_indicator_trace trace = {};
-	char compatible[] = "apple,wdt";
-	struct property compat = {
-		.name = "compatible", .value = compatible, .length = sizeof(compatible),
-	};
-	struct device_node np = { .properties = &compat };
+	struct property surface = { .name = "apple,camera-indicator-surface" };
+	struct device_node np = { .full_name = "wdt@0", .properties = &surface };
 
 	isp->capture_indicator_required = true;
 	isp->dcp_np = &np;
 	test->priv = &trace;
 	kunit_activate_static_stub(test, apple_isp_dcp_lookup, isp_test_dcp_lookup);
 	kunit_activate_static_stub(test, isp_cmd_ch_start, isp_test_fw_start);
+	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), -ENODEV);
+	KUNIT_EXPECT_EQ(test, trace.lookup_calls, 0);
+	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 0);
+
+	np.full_name = "dcp@0";
+	np.properties = NULL;
 	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), -ENODEV);
 	KUNIT_EXPECT_EQ(test, trace.lookup_calls, 0);
 	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 0);

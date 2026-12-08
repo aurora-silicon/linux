@@ -114,6 +114,12 @@ enum apple_dcp_capture_kind {
 	APPLE_DCP_CAPTURE_LP_MIC,
 };
 
+static inline bool apple_dcp_camera_indicator_described(const struct device_node *np)
+{
+	return of_node_name_eq(np, "dcp") &&
+		of_property_present(np, "apple,camera-indicator-surface");
+}
+
 #if IS_REACHABLE(CONFIG_DRM_APPLE)
 int apple_dcp_capture_indicator_set(struct device *dcp, enum apple_dcp_capture_kind kind,
 				   bool on);
@@ -129,7 +135,7 @@ static inline int apple_dcp_capture_indicator_set(struct device *dcp,
 
 static inline bool apple_dcp_camera_indicator_unsupported(const struct device_node *np)
 {
-	return of_device_is_compatible(np, "apple,dcp");
+	return apple_dcp_camera_indicator_described(np);
 }
 #endif
 

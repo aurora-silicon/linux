@@ -1898,7 +1898,7 @@ static int apple_isp_indicator_start(struct apple_isp *isp)
 	struct platform_device *pdev;
 
 	if (!isp->dcp) {
-		if (!of_device_is_compatible(isp->dcp_np, "apple,dcp"))
+		if (!apple_dcp_camera_indicator_described(isp->dcp_np))
 			return -ENODEV;
 		pdev = apple_isp_dcp_lookup(isp->dcp_np);
 		if (!pdev)
