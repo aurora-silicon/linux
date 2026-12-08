@@ -6,6 +6,8 @@ Extracts aop_pcm_open() verbatim from sound/soc/apple/aop_audio.rs and builds
 it with rustc --test to verify that every error path after POWER_STATE_IDLE
 releases any acquired DMA channel first and restores POWER_STATE_OFF ('idle'),
 while the success path dismisses both guards and increments open_streams.
+The display indicator is requested before any firmware power request and
+released only after the firmware confirmed 'idle'.
 """
 import argparse
 import os
@@ -65,7 +67,7 @@ HARNESS = r'''
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::{Acquire, Relaxed, Release}};
 
 const POWER_STATE_OFF: u32 = 0x69646c65;
 const POWER_STATE_IDLE: u32 = 0x70773120;
@@ -82,6 +84,8 @@ const EINVAL: Error = Error(-22);
 const EIO: Error = Error(-5);
 const ENOMEM: Error = Error(-12);
 const ENODEV: Error = Error(-19);
+const EPERM: Error = Error(-1);
+const EBUSY: Error = Error(-16);
 
 macro_rules! dev_err {
     ($($tt:tt)*) => {};
@@ -115,6 +119,8 @@ enum Event {
     PcmOpen,
     DmaRelease,
     PcmCloseRelease,
+    IndicatorOn,
+    IndicatorOff,
 }
 
 #[derive(Default)]
@@ -126,6 +132,8 @@ struct FaultPlan {
     strip_float_fmt: bool,
     fail_pcm_open: bool,
     fail_power_on: bool,
+    refuse_indicator: bool,
+    fail_off: bool,
 }
 
 thread_local! {
@@ -141,9 +149,18 @@ fn take_events() -> Vec<Event> {
     EVENTS.with(|e| std::mem::take(&mut *e.borrow_mut()))
 }
 
+struct PowerLock;
+impl PowerLock {
+    fn lock(&self) {}
+}
+
 struct SndSocAopData {
     dev: (),
     open_streams: AtomicU32,
+    power: PowerLock,
+    indicator_held: AtomicBool,
+    regate: AtomicBool,
+    stop_unconfirmed: AtomicBool,
 }
 
 impl SndSocAopData {
@@ -157,8 +174,29 @@ impl SndSocAopData {
             if pstate == POWER_STATE_ON && p.fail_power_on {
                 return Err(EIO);
             }
+            if pstate == POWER_STATE_OFF && p.fail_off {
+                return Err(EIO);
+            }
             Ok(())
         })
+    }
+    fn indicator_on(&self) -> Result<(), Error> {
+        if self.indicator_held.load(Acquire) {
+            return Ok(());
+        }
+        push_event(Event::IndicatorOn);
+        if PLAN.with(|p| p.borrow().refuse_indicator) {
+            return Err(EPERM);
+        }
+        self.indicator_held.store(true, Release);
+        Ok(())
+    }
+    fn indicator_off(&self) {
+        if !self.indicator_held.load(Acquire) {
+            return;
+        }
+        push_event(Event::IndicatorOff);
+        self.indicator_held.store(false, Release);
     }
     fn request_dma_channel(&self) -> Result<*mut bindings::dma_chan, Error> {
         push_event(Event::DmaRequest);
@@ -305,11 +343,19 @@ mod bindings {
 __AOP_PCM_OPEN__
 
 fn run_open(plan: FaultPlan) -> (i32, u32, Vec<Event>) {
+    run_open_held(plan).0
+}
+
+fn run_open_held(plan: FaultPlan) -> ((i32, u32, Vec<Event>), bool) {
     take_events();
     PLAN.with(|p| *p.borrow_mut() = plan);
     let data = SndSocAopData {
         dev: (),
         open_streams: AtomicU32::new(0),
+        power: PowerLock,
+        indicator_held: AtomicBool::new(false),
+        regate: AtomicBool::new(false),
+        stop_unconfirmed: AtomicBool::new(false),
     };
     let mut runtime = bindings::snd_pcm_runtime {
         hw: bindings::snd_pcm_hardware::default(),
@@ -324,7 +370,7 @@ fn run_open(plan: FaultPlan) -> (i32, u32, Vec<Event>) {
         runtime: &mut runtime,
     };
     let ret = unsafe { aop_pcm_open(&mut substream) };
-    (ret, data.open_streams.load(Relaxed), take_events())
+    ((ret, data.open_streams.load(Relaxed), take_events()), data.indicator_held.load(Relaxed))
 }
 
 #[test]
@@ -332,7 +378,36 @@ fn idle_power_failure_returns_without_off() {
     let (ret, open, ev) = run_open(FaultPlan { fail_idle: true, ..Default::default() });
     assert_eq!(ret, EIO.to_errno());
     assert_eq!(open, 0);
-    assert_eq!(ev, vec![Event::Power(POWER_STATE_IDLE, 0)]);
+    assert_eq!(
+        ev,
+        vec![Event::IndicatorOn, Event::Power(POWER_STATE_IDLE, 0), Event::IndicatorOff]
+    );
+}
+
+#[test]
+fn refused_indicator_sends_no_power_request() {
+    let (ret, open, ev) = run_open(FaultPlan { refuse_indicator: true, ..Default::default() });
+    assert_eq!(ret, EPERM.to_errno());
+    assert_eq!(open, 0);
+    assert_eq!(ev, vec![Event::IndicatorOn]);
+}
+
+#[test]
+fn unconfirmed_idle_keeps_the_indicator() {
+    let ((ret, open, ev), held) =
+        run_open_held(FaultPlan { fail_dma_req: true, fail_off: true, ..Default::default() });
+    assert_eq!(ret, ENODEV.to_errno());
+    assert_eq!(open, 0);
+    assert!(held);
+    assert_eq!(
+        ev,
+        vec![
+            Event::IndicatorOn,
+            Event::Power(POWER_STATE_IDLE, 0),
+            Event::DmaRequest,
+            Event::Power(POWER_STATE_OFF, 0),
+        ]
+    );
 }
 
 #[test]
@@ -343,9 +418,11 @@ fn dma_request_failure_restores_idle_power() {
     assert_eq!(
         ev,
         vec![
+            Event::IndicatorOn,
             Event::Power(POWER_STATE_IDLE, 0),
             Event::DmaRequest,
             Event::Power(POWER_STATE_OFF, 0),
+            Event::IndicatorOff,
         ]
     );
 }
@@ -358,11 +435,13 @@ fn buffer_alloc_failure_releases_dma_before_power_off() {
     assert_eq!(
         ev,
         vec![
+            Event::IndicatorOn,
             Event::Power(POWER_STATE_IDLE, 0),
             Event::DmaRequest,
             Event::SetManagedBuffer,
             Event::DmaRelease,
             Event::Power(POWER_STATE_OFF, 0),
+            Event::IndicatorOff,
         ]
     );
 }
@@ -375,12 +454,14 @@ fn refine_failure_releases_dma_before_power_off() {
     assert_eq!(
         ev,
         vec![
+            Event::IndicatorOn,
             Event::Power(POWER_STATE_IDLE, 0),
             Event::DmaRequest,
             Event::SetManagedBuffer,
             Event::RefineHwparams,
             Event::DmaRelease,
             Event::Power(POWER_STATE_OFF, 0),
+            Event::IndicatorOff,
         ]
     );
 }
@@ -393,12 +474,14 @@ fn unsupported_format_releases_dma_before_power_off() {
     assert_eq!(
         ev,
         vec![
+            Event::IndicatorOn,
             Event::Power(POWER_STATE_IDLE, 0),
             Event::DmaRequest,
             Event::SetManagedBuffer,
             Event::RefineHwparams,
             Event::DmaRelease,
             Event::Power(POWER_STATE_OFF, 0),
+            Event::IndicatorOff,
         ]
     );
 }
@@ -411,6 +494,7 @@ fn dmaengine_open_failure_releases_dma_before_power_off() {
     assert_eq!(
         ev,
         vec![
+            Event::IndicatorOn,
             Event::Power(POWER_STATE_IDLE, 0),
             Event::DmaRequest,
             Event::SetManagedBuffer,
@@ -418,6 +502,7 @@ fn dmaengine_open_failure_releases_dma_before_power_off() {
             Event::PcmOpen,
             Event::DmaRelease,
             Event::Power(POWER_STATE_OFF, 0),
+            Event::IndicatorOff,
         ]
     );
 }
@@ -430,6 +515,7 @@ fn power_on_failure_closes_pcm_before_power_off() {
     assert_eq!(
         ev,
         vec![
+            Event::IndicatorOn,
             Event::Power(POWER_STATE_IDLE, 0),
             Event::DmaRequest,
             Event::SetManagedBuffer,
@@ -438,6 +524,7 @@ fn power_on_failure_closes_pcm_before_power_off() {
             Event::Power(POWER_STATE_ON, 1),
             Event::PcmCloseRelease,
             Event::Power(POWER_STATE_OFF, 0),
+            Event::IndicatorOff,
         ]
     );
 }
@@ -450,6 +537,7 @@ fn success_dismisses_guards_and_increments_open_streams() {
     assert_eq!(
         ev,
         vec![
+            Event::IndicatorOn,
             Event::Power(POWER_STATE_IDLE, 0),
             Event::DmaRequest,
             Event::SetManagedBuffer,
