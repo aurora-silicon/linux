@@ -78,11 +78,14 @@
 #define GP100_FBPA_MAX_PARTS		16
 #define GP100_FBPA_STRIDE		0x4000
 #define GP100_FBPA_TRAIN_CMD_LOW	0x800a0000U
-#define GP100_FBPA_TRAIN_CMD_WCK	0xa4010000U
 #define GP100_FBPA_TRAIN_CMD_QUSE_RW	0xa40e0000U
 #define GP100_FBPA_TRAIN_CMD_RD		0xa4040000U
 #define GP100_FBPA_TRAIN_CMD_WR		0xa4080000U
+#define GP100_FBPA_TRAIN_CMD_QDR_QUSE_RW 0xa50e0000U
+#define GP100_FBPA_TRAIN_CMD_QDR_RD	0xa5040000U
+#define GP100_FBPA_TRAIN_CMD_QDR_WR	0xa5080000U
 #define GP100_FBPA_TRAIN_CMD_TRACK	0x250c0000U
+#define GP100_FBPA_QDR_PHASE_MASK	0x33330000U
 #define GP100_FBPA_TRAIN_PAT_GDDR5X	0x03c3U
 #define GP100_FBPA_TRAIN_PAT_GDDR5	0x03d3U
 #define GP100_BIOS_MCLK_DOMAIN		0x02
@@ -203,6 +206,10 @@ struct gp100_ram_saved {
 	u32 r8d0;
 	u32 r978;
 	u32 rb00;
+	u32 rb04;
+	u32 rb08;
+	u32 rb14;
+	u32 rb18;
 	u32 rd40;
 	u32 rec4;
 	u32 rec8;
@@ -1126,6 +1133,10 @@ gp100_ram_switch_refmpll(struct nvkm_device *device, u32 fbpa_mask,
 		nvkm_wr32(device, 0x9a0604, s->r604);
 		nvkm_wr32(device, 0x9a060c, s->r60c);
 		nvkm_wr32(device, 0x9a0b00, s->rb00);
+		nvkm_wr32(device, 0x9a0b04, s->rb04);
+		nvkm_wr32(device, 0x9a0b08, s->rb08);
+		nvkm_wr32(device, 0x9a0b14, s->rb14);
+		nvkm_wr32(device, 0x9a0b18, s->rb18);
 	} else if (rollback) {
 		nvkm_wr32(device, 0x9a0808, s->r808);
 	} else {
@@ -1152,15 +1163,34 @@ gp100_ram_switch_refmpll(struct nvkm_device *device, u32 fbpa_mask,
 	nvkm_wr32(device, 0x9a0210, 0x80000000);
 	udelay(2);
 
-	nvkm_wr32(device, 0x9a0300, rollback ? s->mr0 : cfg->mr0);
-	nvkm_wr32(device, 0x9a0354, rollback ? s->mr8 : cfg->mr8);
+	/*
+	 * Program MR8 first when exiting DRAMPLL/QDR mode so GDDR5X leaves QDR
+	 * before MR0..MR7 are latched, with a settle + refresh cycle so the
+	 * DRAM internal DLL/mode switch completes cleanly.
+	 */
 	if (from_drampll) {
+		u32 mr8_val = rollback ? s->mr8 : cfg->mr8;
+
+		nvkm_wr32(device, 0x9a0354, mr8_val);
+		udelay(1000);
+		nvkm_wr32(device, 0x9a0200,
+			  (s->r200 & ~0x00000800U) | 0x80000000);
+		nvkm_wr32(device, 0x9a0318, 0x00000001);
+		nvkm_wr32(device, 0x9a0200, s->r200 & ~0x00000800U);
+		udelay(200);
+		nvkm_wr32(device, 0x9a0354, mr8_val);
+		udelay(500);
+		nvkm_wr32(device, 0x9a0300, rollback ? s->mr0 : cfg->mr0);
 		nvkm_wr32(device, 0x9a0330, s->mr1);
 		nvkm_wr32(device, 0x9a0338, s->mr3);
 		nvkm_wr32(device, 0x9a0340, s->mr5);
 		nvkm_wr32(device, 0x9a0348, s->mr7);
+		udelay(50);
+	} else {
+		nvkm_wr32(device, 0x9a0300, rollback ? s->mr0 : cfg->mr0);
+		nvkm_wr32(device, 0x9a0354, rollback ? s->mr8 : cfg->mr8);
+		udelay(2);
 	}
-	udelay(2);
 
 	nvkm_wr32(device, 0x9a0200, (s->r200 & ~0x00000800U) | 0x80000000);
 	nvkm_wr32(device, 0x9a0318, 0x00000001);
@@ -1190,7 +1220,7 @@ gp100_ram_switch_drampll(struct nvkm_device *device, u32 fbpa_mask,
 	u32 dram_coeff = (((u32)plan->dram_p - 1) << 28) | (1U << 16) |
 			 ((u32)plan->dram_n << 8) | 1U;
 	u32 v200_post = cfg->is_qdr ?
-			((s->r200 & ~0x00088800U) | 0x00000001U) :
+			((s->r200 & ~0x00088800U) | 0x00000003U) :
 			((s->r200 & ~0x00008800U) | 0x18800000U);
 	u32 v808 = s->r808 & ~0x33f00000U;
 	u32 v830_pre = (s->r830 & ~0x00800001U) | 0x00408010U;
@@ -1203,9 +1233,9 @@ gp100_ram_switch_drampll(struct nvkm_device *device, u32 fbpa_mask,
 	int i;
 
 	if (!(cfg->flags1 & 0x04))
-		v808 |= 0x20200000U;
+		v808 |= cfg->is_qdr ? 0x00200000U : 0x20200000U;
 	if (!(cfg->flags7 & 0x80))
-		v808 |= 0x12800000U;
+		v808 |= cfg->is_qdr ? 0x02800000U : 0x12800000U;
 	v808 |= 0x00080000U;
 
 	if (cfg->flags8 & 0x08)
@@ -1339,45 +1369,52 @@ gp100_ram_switch_drampll(struct nvkm_device *device, u32 fbpa_mask,
 	nvkm_wr32(device, 0x9a0210, 0x80000000);
 	udelay(2);
 
-	nvkm_wr32(device, 0x9a0300, cfg->mr0);
-	nvkm_wr32(device, 0x9a0354, cfg->mr8);
-	nvkm_wr32(device, 0x9a0330, cfg->mr1);
 	if (cfg->is_qdr) {
+		nvkm_wr32(device, 0x9a0354, cfg->mr8);
+		udelay(1000);
+		nvkm_wr32(device, 0x9a0348, cfg->mr7);
+		udelay(200);
+		nvkm_wr32(device, 0x9a0300, cfg->mr0);
+		nvkm_wr32(device, 0x9a0330, cfg->mr1);
 		nvkm_wr32(device, 0x9a0338, cfg->mr3);
 		nvkm_wr32(device, 0x9a0340, cfg->mr5);
+		udelay(200);
+	} else {
+		nvkm_wr32(device, 0x9a0300, cfg->mr0);
+		nvkm_wr32(device, 0x9a0354, cfg->mr8);
+		nvkm_wr32(device, 0x9a0330, cfg->mr1);
+		nvkm_wr32(device, 0x9a0348, cfg->mr7);
+		udelay(2);
 	}
-	nvkm_wr32(device, 0x9a0348, cfg->mr7);
-	udelay(2);
 
 	nvkm_wr32(device, 0x9a0200, v200_post | 0x80000000U);
 	nvkm_wr32(device, 0x9a0318, 0x00000001);
 	nvkm_wr32(device, 0x9a0200, v200_post);
-	udelay(2);
+	udelay(cfg->is_qdr ? 200 : 2);
 
 	/*
 	 * 3-step DRAMPLL link training: QUSE+RD+WR, RD, then WR+WR_VREF.
-	 * Steps 1 and 2 are intermediate coarse/read calibration passes whose
-	 * sticky 0x900974[3:0] status bits may remain non-zero until the final
-	 * WR+WR_VREF pass converges and clears 0x900974[3:0] to 0 across all
-	 * active partitions (matching ramgk104's multi-step training flow).
-	 * On GDDR5X QDR ranges, fall back to an explicit WCK phase pass +
-	 * re-train if the first pass does not converge.
+	 * On GDDR5X QDR ranges, switch the 0x9a0b04/b08/b14/b18 upper 16-bit
+	 * clock phase pattern from 2-phase (0x5555) to 4-phase QDR (0x3333)
+	 * and issue QDR training commands (bit 24 set: 0xa50e/0xa504/0xa508).
 	 */
 	nvkm_wr32(device, 0x9a0830, v830_post);
 	nvkm_mask(device, 0x9a0978, 0x0004200f, 0x0004000f);
-	gp100_ram_train_partitions(device, fbpa_mask,
-				   GP100_FBPA_TRAIN_CMD_QUSE_RW);
-	udelay(200);
-	gp100_ram_train_partitions(device, fbpa_mask,
-				   GP100_FBPA_TRAIN_CMD_RD);
-	udelay(200);
-	train_ok = gp100_ram_train_partitions(device, fbpa_mask,
-					      GP100_FBPA_TRAIN_CMD_WR);
-	udelay(500);
-	if (cfg->is_qdr && !train_ok) {
+	if (cfg->is_qdr) {
+		nvkm_wr32(device, 0x9a0b04, GP100_FBPA_QDR_PHASE_MASK);
+		nvkm_wr32(device, 0x9a0b08, GP100_FBPA_QDR_PHASE_MASK);
+		nvkm_wr32(device, 0x9a0b14, GP100_FBPA_QDR_PHASE_MASK);
+		nvkm_wr32(device, 0x9a0b18, GP100_FBPA_QDR_PHASE_MASK);
 		gp100_ram_train_partitions(device, fbpa_mask,
-					   GP100_FBPA_TRAIN_CMD_WCK);
+					   GP100_FBPA_TRAIN_CMD_QDR_QUSE_RW);
+		udelay(300);
+		gp100_ram_train_partitions(device, fbpa_mask,
+					   GP100_FBPA_TRAIN_CMD_QDR_RD);
+		udelay(300);
+		train_ok = gp100_ram_train_partitions(device, fbpa_mask,
+						      GP100_FBPA_TRAIN_CMD_QDR_WR);
 		udelay(500);
+	} else {
 		gp100_ram_train_partitions(device, fbpa_mask,
 					   GP100_FBPA_TRAIN_CMD_QUSE_RW);
 		udelay(200);
@@ -1692,6 +1729,10 @@ gp100_ram_boot_mclk(struct nvkm_ram *ram)
 	s.r8d0 = nvkm_rd32(device, 0x9a08d0);
 	s.r978 = nvkm_rd32(device, 0x9a0978);
 	s.rb00 = nvkm_rd32(device, 0x9a0b00);
+	s.rb04 = nvkm_rd32(device, 0x9a0b04);
+	s.rb08 = nvkm_rd32(device, 0x9a0b08);
+	s.rb14 = nvkm_rd32(device, 0x9a0b14);
+	s.rb18 = nvkm_rd32(device, 0x9a0b18);
 	s.rd40 = nvkm_rd32(device, 0x9a0d40);
 	s.rec4 = nvkm_rd32(device, 0x9a0ec4);
 	s.rec8 = nvkm_rd32(device, 0x9a0ec8);
@@ -1739,7 +1780,7 @@ gp100_ram_boot_mclk(struct nvkm_ram *ram)
 		train_ok = gp100_ram_switch_drampll(device, fbpa_mask, &cfg,
 						    &dplan, &s, &pll_ok);
 		final_200 = cfg.is_qdr ?
-			    ((s.r200 & ~0x00088800U) | 0x00000001U) :
+			    ((s.r200 & ~0x00088800U) | 0x00000003U) :
 			    ((s.r200 & ~0x00008800U) | 0x18800000U |
 			     (s.r200 & 0x00000800U));
 	} else {
@@ -1756,7 +1797,7 @@ gp100_ram_boot_mclk(struct nvkm_ram *ram)
 	if (!pll_ok || !train_ok) {
 		u32 rb_200 = cfg.use_drampll ?
 			     (cfg.is_qdr ?
-			      ((s.r200 & ~0x00088800U) | 0x00000001U) :
+			      ((s.r200 & ~0x00088800U) | 0x00000003U) :
 			      ((s.r200 & ~0x00008800U) | 0x18800000U)) :
 			     s.r200;
 
@@ -1994,6 +2035,11 @@ gp100_ram_set_idle_park_locked(struct nvkm_ram *ram, bool park)
 			return -EBUSY;
 		}
 
+		if (gr->use_drampll) {
+			gp100_ram_train_partitions(device, gr->fbpa_mask,
+						   GP100_FBPA_TRAIN_CMD_STOP);
+			usleep_range(500, 600);
+		}
 		gp100_ram_fb_flush(device);
 		pfifo_sav = nvkm_rd32(device, GP100_PFIFO_FB_IFACE);
 		nvkm_wr32(device, GP100_PFIFO_FB_IFACE, pfifo_sav & ~1U);
@@ -2004,14 +2050,15 @@ gp100_ram_set_idle_park_locked(struct nvkm_ram *ram, bool park)
 			nvkm_wr32(device, GP100_PPWR_OUTPUT_CLR,
 				  GP100_PPWR_FB_PAUSE);
 			nvkm_wr32(device, GP100_PFIFO_FB_IFACE, pfifo_sav);
+			if (gr->use_drampll)
+				gp100_ram_train_partitions(device,
+							   gr->fbpa_mask,
+							   GP100_FBPA_TRAIN_CMD_TRACK);
 			WRITE_ONCE(gr->transitioning, false);
 			return -EBUSY;
 		}
 		usleep_range(50, 75);
 
-		if (gr->use_drampll)
-			gp100_ram_train_partitions(device, gr->fbpa_mask,
-						   GP100_FBPA_TRAIN_CMD_STOP);
 		gp100_ram_enter_self_refresh(device, gr->high_200);
 		train_ok = gp100_ram_switch_refmpll(device, gr->fbpa_mask,
 						    &gr->boot_cfg,
