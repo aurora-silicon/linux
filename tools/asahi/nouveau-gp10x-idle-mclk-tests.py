@@ -73,13 +73,13 @@ def build_source(mutation: str | None) -> str:
         assert old in ram_disp_and_park, "mutation target missing"
         ram_disp_and_park = ram_disp_and_park.replace(old, new, 1)
     elif mutation == "drop-pfifo-chsw-guard":
-        old = "if (st == 0xffffffffU || (st & GP100_PFIFO_ENGINE_ACTIVE))"
-        new = "if (st == 0xffffffffU || (st & GP100_PFIFO_ENGINE_BUSY))"
+        old = "(st & GP100_PFIFO_ENGINE_ACTIVE)))"
+        new = "(st & GP100_PFIFO_ENGINE_BUSY)))"
         assert old in ram_disp_and_park, "mutation target missing"
         ram_disp_and_park = ram_disp_and_park.replace(old, new, 1)
     elif mutation == "drop-runlist-pending-guard":
-        old = "if (rl == 0xffffffffU || (rl & GP100_PFIFO_RUNLIST_PENDING))"
-        new = "if (rl == 0xffffffffU)"
+        old = "(rl & GP100_PFIFO_RUNLIST_PENDING)))"
+        new = "0))"
         assert old in ram_disp_and_park, "mutation target missing"
         ram_disp_and_park = ram_disp_and_park.replace(old, new, 1)
     elif mutation is not None:
@@ -515,10 +515,14 @@ static void test_park_unpark_transitions(void)
 
 	/*
 	 * Resident idle context (CTX_STATUS_VALID = 0x2000, bit 13) with
-	 * ENGINE_IDLE and CTXSW=0 MUST still allow headless idle park!
+	 * ENGINE_IDLE and CTXSW=0, plus unimplemented PRI slots reading
+	 * 0xbad00200 (as on GP104 runlist 7 and PBDMAs 4..7), MUST still
+	 * allow headless idle park!
 	 */
 	dev.hw.engine_status[0] = 0x00002000U;
 	dev.hw.pbdma_status[0] = 0x00002000U;
+	dev.hw.runlist_status[7] = 0xbad00200U;
+	dev.hw.pbdma_status[4] = 0xbad00200U;
 
 	/* Recent submission touch MUST refuse idle park until quiet window passes */
 	gp100_ram_idle_touch(&ram);

@@ -2212,11 +2212,17 @@ gp100_ram_engines_idle(struct nvkm_device *device)
 		u32 rl = nvkm_rd32(device, GP100_PFIFO_RUNLIST_STATUS(i));
 		u32 pb = nvkm_rd32(device, GP100_PFIFO_PBDMA_STATUS(i));
 
-		if (st == 0xffffffffU || (st & GP100_PFIFO_ENGINE_ACTIVE))
+		if (st == 0xffffffffU ||
+		    ((st & 0xfff00000U) != 0xbad00000U &&
+		     (st & GP100_PFIFO_ENGINE_ACTIVE)))
 			return false;
-		if (rl == 0xffffffffU || (rl & GP100_PFIFO_RUNLIST_PENDING))
+		if (rl == 0xffffffffU ||
+		    ((rl & 0xfff00000U) != 0xbad00000U &&
+		     (rl & GP100_PFIFO_RUNLIST_PENDING)))
 			return false;
-		if (pb == 0xffffffffU || (pb & GP100_PFIFO_PBDMA_CHSW))
+		if (pb == 0xffffffffU ||
+		    ((pb & 0xfff00000U) != 0xbad00000U &&
+		     (pb & GP100_PFIFO_PBDMA_CHSW)))
 			return false;
 	}
 
