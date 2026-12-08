@@ -24,6 +24,7 @@
 #include <linux/slab.h>
 #include <linux/export.h>
 #include <linux/suspend.h>
+#include <linux/pm-wake-crumb.h>
 #include <linux/syscore_ops.h>
 #include <linux/swait.h>
 #include <linux/ftrace.h>
@@ -285,6 +286,10 @@ static int platform_suspend_prepare_noirq(suspend_state_t state)
 	return suspend_ops->prepare_late ? suspend_ops->prepare_late() : 0;
 }
 
+/* DEBUG (linux#5215): set by a platform driver to place a reset in the early resume. */
+void (*pm_debug_wake_crumb)(u8 step);
+EXPORT_SYMBOL_GPL(pm_debug_wake_crumb);
+
 static void platform_resume_noirq(suspend_state_t state)
 {
 	if (state == PM_SUSPEND_TO_IDLE) {
@@ -490,21 +495,25 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
 			trace_suspend_resume(TPS("machine_suspend"),
 				state, true);
 			error = suspend_ops->enter(state);
+			pm_wake_crumb(0x57);
 			trace_suspend_resume(TPS("machine_suspend"),
 				state, false);
 		} else if (*wakeup) {
 			error = -EBUSY;
 		}
 		syscore_resume();
+		pm_wake_crumb(0x58);
 	}
 
 	system_state = SYSTEM_RUNNING;
 
 	arch_suspend_enable_irqs();
+	pm_wake_crumb(0x59);
 	BUG_ON(irqs_disabled());
 
  Enable_cpus:
 	pm_sleep_enable_secondary_cpus();
+	pm_wake_crumb(0x5a);
 
  Platform_wake:
 	platform_resume_noirq(state);

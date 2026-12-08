@@ -1003,6 +1003,10 @@ static void t8112_sleep_wake(struct apple_sleep *s)
 
 	apple_sleep_pmu_write(s->spmi, s->soc->pmu_usid, s->soc->pmu_sleep_reg, 0x52);
 	apple_sleep_set_wd2(s, T8103_WDT_RESUME_SECS);
+	/* DEBUG (linux#5215) */
+	WRITE_ONCE(pm_debug_wake_crumb, apple_sleep_wake_crumb);
+	WRITE_ONCE(sleep_wake_crumbs, true);
+	apple_sleep_wake_crumb(0x53);
 }
 
 static void t8112_aic_mask_noop(void)
@@ -1130,7 +1134,17 @@ static void t8112_sleep_finish(struct apple_sleep *s)
 	if (!t8112.committed)
 		return;
 	t8112.committed = false;
+	/* DEBUG (linux#5215) */
+	WRITE_ONCE(sleep_wake_crumbs, false);
 	apple_sleep_pmu_write(s->spmi, s->soc->pmu_usid, s->soc->pmu_sleep_reg, 0x30);
+	{
+		static bool listed;
+
+		if (!listed) {
+			listed = true;
+			syscore_debug_list();
+		}
+	}
 	dev_info(s->dev, "T8112: wake status %08x %08x %08x %08x %08x %08x %08x %08x (armed %08x %08x %08x %08x %08x %08x %08x %08x, entry %08x %08x %08x %08x %08x %08x %08x %08x)\n",
 		 s->wake_status[0], s->wake_status[1], s->wake_status[2],
 		 s->wake_status[3], s->wake_status[4], s->wake_status[5],

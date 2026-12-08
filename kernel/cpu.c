@@ -24,6 +24,7 @@
 #include <linux/mutex.h>
 #include <linux/gfp.h>
 #include <linux/suspend.h>
+#include <linux/pm-wake-crumb.h>
 #include <linux/lockdep.h>
 #include <linux/tick.h>
 #include <linux/irq.h>
@@ -1965,7 +1966,10 @@ void thaw_secondary_cpus(void)
 
 	for_each_cpu(cpu, frozen_cpus) {
 		trace_suspend_resume(TPS("CPU_ON"), cpu, true);
+		/* DEBUG (linux#5215): 0x80 + cpu before its bring-up, 0xa0 + cpu after */
+		pm_wake_crumb(0x80 + (cpu & 0x1f));
 		error = _cpu_up(cpu, 1, CPUHP_ONLINE);
+		pm_wake_crumb(0xa0 + (cpu & 0x1f));
 		trace_suspend_resume(TPS("CPU_ON"), cpu, false);
 		if (!error) {
 			pr_info("CPU%d is up\n", cpu);
