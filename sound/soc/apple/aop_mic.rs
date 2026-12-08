@@ -16,7 +16,6 @@ pub(crate) const HQAI_PCM_ID: &CStr = c"hpai";
 /// The HQAI's PCM name.
 pub(crate) const HQAI_PCM_NAME: &CStr = c"HQAI (High Quality Array Interface)";
 /// The LPMic, the low-power microphone (Apple service `lpai`), is device 1.
-#[cfg_attr(aop_mic_shared, allow(dead_code))]
 pub(crate) const LPMIC_DEVICE: i32 = 1;
 /// The LPMic's PCM id.
 #[cfg_attr(aop_mic_shared, allow(dead_code))]
@@ -48,11 +47,12 @@ impl CardNames {
 }
 
 /// The card component of microphone PCM `device` (see [`add_component`]).
+/// The card has only the HQAI and the LPMic: any other device is refused.
 fn component(device: i32, channels: u32, rate: u32) -> Result<CString> {
-    let what = if device == HQAI_DEVICE {
-        "hqai"
-    } else {
-        "lpmic"
+    let what = match device {
+        HQAI_DEVICE => "hqai",
+        LPMIC_DEVICE => "lpmic",
+        _ => return Err(EINVAL),
     };
     CString::try_from_fmt(fmt!("{}:{}ch@{}", what, channels, rate))
 }
@@ -106,6 +106,12 @@ mod tests {
             component(LPMIC_DEVICE, 2, 16000)?.to_bytes(),
             b"lpmic:2ch@16000"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_third_device_has_no_component() -> Result {
+        assert!(component(2, 2, 16000).is_err());
         Ok(())
     }
 }
