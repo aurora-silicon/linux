@@ -919,6 +919,8 @@ ASAHI_TESTS = {
                                    'wrong-j813-pipe'), []),
     'g17-resource-tests.py': [([], PASS)],
     'g17-shared-pool-tests.py': [([], PASS)],
+    'g17-submit-placement-tests.py': [([], PASS)]
+        + mutations('--mutation', ('restrict-uniform', 'record-efficiency', 'ignore-first'), []),
     'g17-queue-object-charge-tests.py': [([], PASS)] + mutations(
         '--mutation', ['drop-client', 'uncharged-backing', 'none-client', 'uncharged-pages',
                        'root-populate'], []),
