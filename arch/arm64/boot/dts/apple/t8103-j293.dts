@@ -42,6 +42,7 @@
 
 &dcp {
 	apple,camera-indicator-surface = <3>;
+	apple,panel-camera-above-active-area;
 
 	panel: panel {
 		compatible = "apple,panel-j293", "apple,panel";
@@ -62,6 +63,18 @@
 
 &wifi0 {
 	brcm,board-type = "apple,honshu";
+};
+
+&sleep {
+	status = "okay";
+};
+
+/* The SMC's wake reasons (ADT smc-pmu, event_name-bitN) */
+&smc {
+	apple,wake-reasons = <0 8 9 11 12 21 40 41 42 43 44 45 48>;
+	apple,wake-reason-names = "pwrbtn", "lid", "charger", "codec", "wifibt",
+				  "trackpadkeyboard", "acattach", "acdetach", "USB-C_plug",
+				  "USB2_plug", "USB2_wake", "aupo", "rtc";
 };
 
 /*
@@ -249,6 +262,11 @@
 	status = "okay";
 	#address-cells = <1>;
 	#size-cells = <0>;
+	apple,dphy-test = <1 0xad 0x02>,
+			  <2 0x72 0x00>,
+			  <2 0x6b 0x47>,
+			  <3 0x10 0x0e>,
+			  <5 0x0b 0x0e>;
 
 	dfr_panel: panel@0 {
 		compatible = "apple,j293-summit", "apple,summit";
@@ -317,7 +335,6 @@
 #include "isp-imx248.dtsi"
 
 &isp {
-	apple,camera-indicator = <&dcp>;
 	apple,platform-id = <1>;
 };
 

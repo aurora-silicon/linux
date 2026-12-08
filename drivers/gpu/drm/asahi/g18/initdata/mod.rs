@@ -956,6 +956,25 @@ impl G18FirmwareMemory {
         Ok(recovery)
     }
 
+    /// Kernel virtual addresses of each role's statistics report ring state
+    /// (`status_a[role] + 0x280`, consumer at `+0x00`, producer at `+0x20`).
+    ///
+    /// The pointers refer into `self.private`'s cached write-combined vmap,
+    /// which stays resident for the lifetime of the retained session.
+    pub(crate) fn stats_state_ptrs(&mut self) -> Result<[usize; 2]> {
+        let stats_offset = init::REPORT_STATE_STATUS_A_OFFSETS[1][2];
+        let state_len = REPORT_PRODUCER_OFFSET as usize + core::mem::size_of::<u32>();
+        let mut ptrs = [0usize; 2];
+        for (role, status_a) in init::G18G_26A428_PRIVATE_STATUS_A.into_iter().enumerate() {
+            let ptr = self.private.kernel_ptr(status_a + stats_offset, state_len)?;
+            if ptr & (core::mem::align_of::<u32>() - 1) != 0 {
+                return Err(EINVAL);
+            }
+            ptrs[role] = ptr;
+        }
+        Ok(ptrs)
+    }
+
     /// The oldest drained TVB grow request not yet answered.
     pub(crate) fn take_tvb_grow(&mut self) -> Option<G18TvbGrowRequest> {
         if self.tvb_grow.is_empty() { None } else { self.tvb_grow.remove(0).ok() }

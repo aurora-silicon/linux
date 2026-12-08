@@ -525,6 +525,17 @@ struct cmd_ch_cnr_start {
 } __packed;
 static_assert(sizeof(struct cmd_ch_cnr_start) == 0xc);
 
+/*
+ * CISP_CMD_CH_FACE_DETECTION_ENABLE takes a mask in the low 4 bits of @arg;
+ * 0 selects the firmware's default. START takes no argument.
+ */
+struct cmd_ch_face_detection {
+	u64 opcode;
+	u32 chan;
+	u32 arg;
+} __packed;
+static_assert(sizeof(struct cmd_ch_face_detection) == 0x10);
+
 struct cmd_ch_mbnr_enable {
 	u64 opcode;
 	u32 chan;
@@ -587,6 +598,8 @@ int isp_cmd_ch_output_config_set(struct apple_isp *isp, u32 chan, u32 width,
 int isp_cmd_ch_preview_stream_set(struct apple_isp *isp, u32 chan, u32 stream);
 int isp_cmd_ch_als_disable(struct apple_isp *isp, u32 chan);
 int isp_cmd_ch_cnr_start(struct apple_isp *isp, u32 chan);
+int isp_cmd_ch_face_detection_enable(struct apple_isp *isp, u32 chan);
+int isp_cmd_ch_face_detection_start(struct apple_isp *isp, u32 chan);
 int isp_cmd_ch_mbnr_enable(struct apple_isp *isp, u32 chan, u32 use_case,
 			   u32 mode, u32 enable_chroma);
 int isp_cmd_ch_sif_pixel_format_set(struct apple_isp *isp, u32 chan);

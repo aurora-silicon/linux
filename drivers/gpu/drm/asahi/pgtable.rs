@@ -106,6 +106,33 @@ pub(crate) fn clean_poc(ptr: *const u8, len: usize) {
     }
 }
 
+/// Copies `len` bytes and cleans each destination cache line in one walk, so a non-snooping
+/// walker sees the new contents without a second pass over the range.
+pub(crate) unsafe fn copy_and_clean_poc(dst: *mut u8, src: *const u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let line = dcache_line_size();
+    let end = dst as usize + len;
+    let mut off = 0usize;
+    // Copy a line (or the leading/trailing fragment), then clean that line.
+    while (dst as usize + off) < end {
+        let addr = (dst as usize + off) & !(line - 1);
+        let next = core::cmp::min(addr + line, end);
+        let chunk = next - (dst as usize + off);
+        // SAFETY: `off + chunk` stays in `len`; src/dst do not overlap.
+        unsafe {
+            core::ptr::copy_nonoverlapping(src.add(off), dst.add(off), chunk);
+            core::arch::asm!(
+                "dc cvac, {addr}",
+                addr = in(reg) addr,
+                options(nostack, preserves_flags)
+            );
+        }
+        off += chunk;
+    }
+}
+
 /// Cleans and invalidates the CPU data cache lines covering `len` bytes at `ptr` to the point of
 /// coherency, so that later CPU reads observe what a non-snooping agent wrote. Lines the CPU wrote
 /// are written back first. [`poc_barrier`] completes the maintenance.
@@ -185,6 +212,11 @@ impl ReservedTables {
             }
         }
         None
+    }
+
+    /// The regions, in the order they were added.
+    pub(crate) fn regions(&self) -> impl Iterator<Item = &kernel::io::mem::Mem> {
+        self.regions.iter()
     }
 
     /// Whether `phys` is a page of one of the regions.
@@ -424,6 +456,13 @@ impl Prot {
 
     pub(crate) const fn is_cached_noncoherent(&self) -> bool {
         self.ap != AP_GPU && self.memattr == MEMATTR_CACHED
+    }
+
+    /// Whether this protection selects a cached GPU-only leaf, as a
+    /// `DRM_ASAHI_BIND_CACHED` user bind requests. Unmapping such a leaf needs
+    /// the same downgrade-before-unmap step as [`Self::is_cached_noncoherent`].
+    pub(crate) const fn is_gpu_cached(&self) -> bool {
+        self.ap == AP_GPU && self.memattr == MEMATTR_CACHED
     }
 
     pub(crate) const fn as_uncached(&self) -> Self {
@@ -1084,6 +1123,84 @@ impl UatPageTable {
             Ok(())
         })?;
         self.with_pages(range, missing, false, |_, _| Ok(()))
+    }
+
+    /// Walk IOVAs are masked by [`Self::ias_mask`]. Reassemble the canonical VA
+    /// so a comparison with a full drm_mm range is meaningful (0x2003124000 vs
+    /// 0xfffffc2003124000).
+    fn canonical_iova(ias_mask: u64, range: &Range<u64>, masked: u64) -> u64 {
+        (range.start & !ias_mask) | (masked & ias_mask)
+    }
+
+    /// Zero live leaves in `range` that do not fall inside any `tracked` VA interval.
+    /// After a hibernation restore, firmware-rebuilt reserved tables can leave
+    /// PTEs in VA ranges whose drm_mm nodes were already freed. Those leaves
+    /// make the next map fail with EBUSY.
+    pub(crate) fn clear_untracked_leaves(
+        &mut self,
+        range: Range<u64>,
+        tracked: &[Range<u64>],
+        clear: bool,
+    ) -> Result<(u32, Option<(u64, u64)>)> {
+        if range.is_empty() {
+            return Ok((0, None));
+        }
+        if (range.start | range.end) & UAT_PGMSK as u64 != 0 {
+            return Err(EINVAL);
+        }
+        let mut cleared = 0u32;
+        let mut first = None;
+        let ias_mask = self.ias_mask;
+        self.walk(range.clone(), Missing::Skip, false, clear, |iova, ptes| {
+            for (idx, pte) in ptes.iter().enumerate() {
+                let addr = Self::canonical_iova(ias_mask, &range, iova + (idx * UAT_PGSZ) as u64);
+                if addr < range.start || addr >= range.end {
+                    continue;
+                }
+                let val = pte.load(Ordering::Relaxed);
+                if val == 0 {
+                    continue;
+                }
+                let owned = tracked.iter().any(|r| addr >= r.start && addr < r.end);
+                if owned {
+                    continue;
+                }
+                if clear {
+                    pte.store(0, Ordering::Relaxed);
+                }
+                if first.is_none() {
+                    first = Some((addr, val));
+                }
+                cleared = cleared.saturating_add(1);
+            }
+            Ok(())
+        })?;
+        Ok((cleared, first))
+    }
+
+    /// First live leaf in `range`, as (canonical IOVA, PTE). Used to refuse
+    /// freeing a drm_mm node while its leaves are still set.
+    pub(crate) fn first_live_leaf(&mut self, range: Range<u64>) -> Result<Option<(u64, u64)>> {
+        if range.is_empty() {
+            return Ok(None);
+        }
+        if (range.start | range.end) & UAT_PGMSK as u64 != 0 {
+            return Err(EINVAL);
+        }
+        let mut found = None;
+        let ias_mask = self.ias_mask;
+        self.walk(range.clone(), Missing::Skip, false, false, |iova, ptes| {
+            if found.is_some() {
+                return Ok(());
+            }
+            if let Some(idx) = ptes.iter().position(|pte| pte.load(Ordering::Relaxed) != 0) {
+                let addr = Self::canonical_iova(ias_mask, &range, iova + (idx * UAT_PGSZ) as u64);
+                let val = ptes[idx].load(Ordering::Relaxed);
+                found = Some((addr, val));
+            }
+            Ok(())
+        })?;
+        Ok(found)
     }
 
     fn pte_bits(&self) -> u64 {

@@ -210,6 +210,11 @@ def brightness_takeover(root):
         'static bool dcp_backlight_controls_device('))
     # The 14.7 panel's nits policy and class operations (an M3 internal
     # panel) never run on the desktop panel.
+    if 'static const struct backlight_ops *dcp_backlight_select_ops(' in source:
+        functions = ('static const int dcp_backlight_ops_m4;\n' +
+                     block(source, 'static const struct backlight_ops *dcp_backlight_select_ops(')
+                     .replace('const struct backlight_ops *', 'const int *') +
+                     '\n' + functions)
     if 'static bool dcp_backlight_presents_nits(' in source:
         functions = ('static bool iomfb_v14_7_panel_nits(struct apple_dcp *d) '
                      '{(void)d;return false;}\n'
@@ -225,7 +230,7 @@ def brightness_takeover(root):
 #define DCP_FIRMWARE_H17P 1
 #define DCP_FIRMWARE_V_27_0 6
 #define DCP_IOMFB_METHODS_H17G 7
-static bool v27_keep_level = true;
+static const bool v27_keep_level = true;
 static bool pm_suspend_via_firmware(void) {return false;}
 #define MAX_BRIGHTNESS_PART2 510U
 #define BACKLIGHT_PLATFORM 1

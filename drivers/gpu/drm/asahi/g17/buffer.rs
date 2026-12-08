@@ -77,6 +77,22 @@ impl BufferIds {
         self.next_token = token + 1;
         token
     }
+    /// All identities free and the returned stack rebuilt, as in [`Self::new`].
+    /// `next_token` is left alone so a token is never reused while a late
+    /// drop could still name it.
+    pub(crate) fn reset_to_probe(&mut self) {
+        for (index, entry) in self.entries.iter_mut().enumerate() {
+            *entry = BufferId {
+                references: 0,
+                owner: false,
+                token: 0,
+                bound: None,
+            };
+            self.returned[index] = (BUFFER_IDS - index - 1) as u8;
+        }
+        self.returned_count = BUFFER_IDS;
+    }
+
     pub(crate) fn allocate_render(&mut self) -> Result<(u8, u64)> {
         let id = if self.returned_count != 0 {
             self.returned_count -= 1;
@@ -391,7 +407,15 @@ fn alias_in(
     prot: mmu::Prot,
     guard: usize,
 ) -> Result<mmu::KernelMapping> {
+    let need = source
+        .end
+        .checked_sub(source.start)
+        .and_then(|n| n.checked_add(guard))
+        .ok_or(EOVERFLOW)? as u64;
     for range in ranges.iter().cloned() {
+        if range.end.saturating_sub(range.start) < need {
+            continue;
+        }
         match object.map_range(vm, source.clone(), range, align, prot, guard) {
             Ok(mapping) => return Ok(mapping),
             Err(error) if error == ENOSPC => {}
@@ -787,6 +811,7 @@ pub(crate) struct ManagerArgs {
     pub(crate) scratch: u64,
     pub(crate) discard: u64,
     pub(crate) buffer_id: u8,
+    pub(crate) cluster_affinity: u32,
     pub(crate) generation: u64,
     pub(crate) first_ordinal: u64,
     /// The firmware variant's normal maximum in blocks (`Variant::tvb_normal_blocks`): on NEO
@@ -811,6 +836,7 @@ pub(crate) struct Manager {
     page_list_client: u64,
     scratch: u64,
     buffer_id: u8,
+    cluster_affinity: u32,
     generation: u64,
     shrink: Shrink,
     /// A tiling pass initialized this buffer manager (25G83 InitBM published).
@@ -930,6 +956,7 @@ impl Manager {
             scratch: args.scratch,
             discard: args.discard,
             buffer_id: args.buffer_id.into(),
+            cluster_affinity: args.cluster_affinity,
             generation: args.generation,
             normal_blocks: layout.normal_blocks,
         };
@@ -953,10 +980,15 @@ impl Manager {
             page_list_client,
             scratch: args.scratch,
             buffer_id: args.buffer_id,
+            cluster_affinity: args.cluster_affinity,
             generation: args.generation,
             shrink: Shrink::default(),
             initialized: false,
         })
+    }
+
+    pub(crate) fn cluster_affinity(&self) -> u32 {
+        self.cluster_affinity
     }
 
     /// Whether a published tiling pass initialized this manager (25G83 InitBM).
@@ -966,6 +998,11 @@ impl Manager {
 
     pub(crate) fn mark_initialized(&mut self) {
         self.initialized = true;
+    }
+
+    /// The firmware booted cold and holds no manager: the next tiling pass initializes it again.
+    pub(crate) fn forget_firmware(&mut self) {
+        self.initialized = false;
     }
     pub(crate) fn buffer_id(&self) -> u8 {
         self.buffer_id
