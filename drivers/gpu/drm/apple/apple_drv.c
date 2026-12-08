@@ -771,7 +771,6 @@ static void apple_crtc_atomic_disable(struct drm_crtc *crtc,
 
 	if (crtc_state->active_changed && !crtc_state->active) {
 		dcp_poweroff(apple_crtc->dcp);
-		dcp_indicator_display_blank(platform_get_drvdata(apple_crtc->dcp));
 		if (apple_crtc->fabric_held) {
 			apple_crtc->fabric_held = false;
 			apple_drm_fabric_release();
@@ -1108,7 +1107,9 @@ struct workqueue_struct *apple_iomfb_wq(void)
 static int apple_atomic_commit(struct drm_device *dev,
 			       struct drm_atomic_commit *state, bool nonblock)
 {
-	int ret;
+	struct drm_crtc_state *old_crtc_state, *new_crtc_state;
+	struct drm_crtc *crtc;
+	int i, ret;
 
 	if (state->async_update) {
 		ret = drm_atomic_helper_prepare_planes(dev, state);
@@ -1140,6 +1141,14 @@ static int apple_atomic_commit(struct drm_device *dev,
 	ret = drm_atomic_helper_swap_state(state, true);
 	if (ret)
 		goto err;
+
+	/* Publish the new presentation identity before another commit can
+	 * check the relit mode, even when the power-off tail is still queued.
+	 */
+	for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state, new_crtc_state, i) {
+		if (!t8132_ext_crtc(crtc) && old_crtc_state->active && !new_crtc_state->active)
+			dcp_indicator_display_blank(platform_get_drvdata(to_apple_crtc(crtc)->dcp));
+	}
 
 	/*
 	 * Publish scaling_mode while modeset locks are still held so a

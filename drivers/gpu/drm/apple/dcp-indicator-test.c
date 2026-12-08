@@ -330,34 +330,38 @@ static void indicator_lit_across_suspend_asks_again(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp_ind_wants_resume(&ind));
 }
 
-/*
- * The arguments plane.c hands the policy, gathered from the old and new plane
- * state: what counts as unchanged, as a clear, as the CRTC going off, and as
- * the kernel's own framebuffer.
- */
 static void indicator_dpms_relight_confirms_the_kept_request(struct kunit *test)
 {
 	struct dcp_indicator ind = {};
-	struct dcp_ind_presentation request;
+	struct dcp_ind_presentation before_blank, after_blank;
 
 	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
-	request = ind.request;
-	dcp_ind_present_done(&ind, request);
-	KUNIT_ASSERT_TRUE(test, dcp_ind_confirmed(&ind, request));
+	before_blank = ind.request;
+	dcp_ind_present_done(&ind, before_blank);
+	KUNIT_ASSERT_TRUE(test, dcp_ind_confirmed(&ind, before_blank));
 
 	dcp_ind_display_blank(&ind);
 	KUNIT_EXPECT_TRUE(test, dcp_ind_wants_relight(&ind));
-	KUNIT_EXPECT_FALSE(test, dcp_ind_confirmed(&ind, request));
+	after_blank = ind.request;
+	KUNIT_EXPECT_EQ(test, after_blank.mask, before_blank.mask);
+	KUNIT_EXPECT_NE(test, after_blank.generation, before_blank.generation);
+	dcp_ind_present_done(&ind, before_blank);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_confirmed(&ind, after_blank));
 	dcp_ind_present_done(&ind, (struct dcp_ind_presentation){});
-	KUNIT_EXPECT_FALSE(test, dcp_ind_confirmed(&ind, request));
-	dcp_ind_present_done(&ind, request);
-	KUNIT_EXPECT_TRUE(test, dcp_ind_confirmed(&ind, request));
+	KUNIT_EXPECT_FALSE(test, dcp_ind_confirmed(&ind, after_blank));
+	dcp_ind_present_done(&ind, after_blank);
+	KUNIT_EXPECT_TRUE(test, dcp_ind_confirmed(&ind, after_blank));
 
 	KUNIT_ASSERT_TRUE(test, dcp_ind_stop(&ind));
 	dcp_ind_display_blank(&ind);
 	KUNIT_EXPECT_FALSE(test, dcp_ind_wants_relight(&ind));
 }
 
+/*
+ * The arguments plane.c hands the policy, gathered from the old and new plane
+ * state: what counts as unchanged, as a clear, as the CRTC going off, and as
+ * the kernel's own framebuffer.
+ */
 static void indicator_plane_check_reads_the_plane_state(struct kunit *test)
 {
 	static const struct drm_framebuffer_funcs own_funcs, user_funcs;

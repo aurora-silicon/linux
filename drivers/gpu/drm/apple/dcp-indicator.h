@@ -207,22 +207,29 @@ static inline void dcp_ind_display_resumed(struct dcp_indicator *ind, bool plane
 		dcp_ind_suspend(ind);
 }
 
-/* Wanted but not on the panel: the next present after a rebind asks again. */
+/* A fading-out indicator no longer represents an active capture. */
 static inline bool dcp_ind_wants_relight(const struct dcp_indicator *ind)
 {
 	return ind->request.mask && ind->fade != DCP_IND_FADE_OUT;
 }
 
+/* Wanted but not on the panel: the next present after a rebind asks again. */
 static inline bool dcp_ind_wants_resume(const struct dcp_indicator *ind)
 {
 	return ind->state == DCP_IND_OFF && dcp_ind_wants_relight(ind);
 }
 
-/* DPMS leaves capture active but invalidates the last presentation. */
+/* DPMS keeps the capture request but discards pre-blank completions. */
 static inline void dcp_ind_display_blank(struct dcp_indicator *ind)
 {
-	if (ind->state == DCP_IND_LIT)
-		ind->state = DCP_IND_PENDING;
+	if (!dcp_ind_wants_relight(ind))
+		return;
+	ind->request.generation++;
+	ind->state = DCP_IND_PENDING;
+	if (!ind->level) {
+		ind->level = 1;
+		ind->fade = DCP_IND_FADE_IN;
+	}
 }
 
 /*
