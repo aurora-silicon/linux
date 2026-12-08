@@ -1022,7 +1022,7 @@ ASAHI_TESTS = {
                     out('--output') + ['--dtc', '{dtc}']),
     't8112-j473-sleep-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
         + mutations('--mutation', ('drop-wake-reasons', 'drop-sleep-ssps', 'wrong-wake-bit',
-                                   'drop-sleep-tested', 'drop-pcie-axi2af'),
+                                   'drop-sleep-tested', 'drop-pcie-axi2af', 'drop-pmp-dart-dapf'),
                     out('--output') + ['--dtc', '{dtc}']),
     't8132-apcie-sleep-tests.py': [([], PASS)],
     't8132-display-gate-tests.py': [([], PASS)],
