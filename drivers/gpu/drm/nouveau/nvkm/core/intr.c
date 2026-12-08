@@ -168,6 +168,7 @@ nvkm_intr(int irq, void *arg)
 	struct nvkm_inth *inth;
 	irqreturn_t ret = IRQ_NONE;
 	bool pending = false;
+	bool all_ones = false;
 	int prio, leaf;
 
 	/* Disable all top-level interrupt sources, and re-arm MSI interrupts. */
@@ -185,15 +186,25 @@ nvkm_intr(int irq, void *arg)
 
 	/* Fetch pending interrupt masks. */
 	list_for_each_entry(intr, &device->intr.intr, head) {
-		if (intr->func->pending(intr))
+		if (intr->func->pending(intr)) {
 			pending = true;
+			for (leaf = 0; leaf < intr->leaves; leaf++) {
+				if (unlikely(intr->stat[leaf] == 0xffffffff))
+					all_ones = true;
+			}
+		}
 	}
 
 	if (!pending)
 		goto done;
 
-	/* Check that GPU is still on the bus by reading NV_PMC_BOOT_0. */
-	if (nvkm_rd32(device, 0x000000) == 0xffffffff) {
+	/*
+	 * Confirm that the GPU is still on the bus only when a pending leaf
+	 * reads all-ones (PCIe surprise-removal completion). Skipping the
+	 * unconditional NV_PMC_BOOT_0 read on normal IRQs avoids one MMIO
+	 * round-trip per interrupt (measurable over Thunderbolt/USB4 links).
+	 */
+	if (unlikely(all_ones) && nvkm_rd32(device, 0x000000) == 0xffffffff) {
 		dev_warn_once(device->dev,
 			      "GPU fell off the bus, disarming interrupts\n");
 		nvkm_device_mark_gone(device);

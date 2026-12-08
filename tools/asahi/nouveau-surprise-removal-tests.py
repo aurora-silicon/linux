@@ -49,6 +49,7 @@ def build_source(mutation: str | None) -> str:
 
     fn_mark = extract_function(dev_h, "nvkm_device_mark_gone")
     fn_gone = extract_function(dev_h, "nvkm_device_is_gone")
+    fn_intr = extract_function(intr_c, "nvkm_intr")
     fn_wait = extract_function(timer_c, "nvkm_timer_wait_test")
     fn_sec2_fini = extract_function(sec2_c, "nvkm_sec2_fini")
     fn_ttm_fault = extract_function(gem_c, "nouveau_ttm_fault")
@@ -94,11 +95,22 @@ def build_source(mutation: str | None) -> str:
             "if (!drm_dev_enter(gem->dev, &dev_index)) {",
             "dev_index = 42;\n\tif (0) {",
         )
+    elif mutation == "always-read-boot0":
+        fn_intr = fn_intr.replace(
+            "if (unlikely(all_ones) && nvkm_rd32(device, 0x000000) == 0xffffffff) {",
+            "if (((void)all_ones, nvkm_rd32(device, 0x000000) == 0xffffffff)) {",
+        )
+    elif mutation == "drop-intr-all-ones-check":
+        fn_intr = fn_intr.replace(
+            "if (unlikely(all_ones) && nvkm_rd32(device, 0x000000) == 0xffffffff) {",
+            "if (((void)all_ones, 0)) {",
+        )
 
     return f"""
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 
@@ -107,30 +119,92 @@ typedef unsigned long long u64;
 typedef long long s64;
 typedef unsigned int vm_fault_t;
 typedef unsigned long pgprot_t;
+typedef int irqreturn_t;
 
+#define IRQ_NONE 0
+#define IRQ_HANDLED 1
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
+#define unlikely(x) __builtin_expect(!!(x), 0)
+#define ARRAY_SIZE(a) ((int)(sizeof(a) / sizeof((a)[0])))
 #define nvkm_fatal(s, fmt, ...) do {{ (void)(s); if (0) printf(fmt, ##__VA_ARGS__); }} while (0)
+#define nvkm_debug(s, fmt, ...) do {{ (void)(s); if (0) printf(fmt, ##__VA_ARGS__); }} while (0)
 #define msecs_to_jiffies(m) (m)
 #define VM_FAULT_RETRY 0x0400U
 #define VM_FAULT_NOPAGE 0x0100U
 #define FAULT_FLAG_RETRY_NOWAIT 0x10U
 #define TTM_BO_VM_NUM_PREFAULT 16
 
+struct list_head {{
+	struct list_head *next, *prev;
+}};
+
+#define INIT_LIST_HEAD(h) do {{ (h)->next = (h); (h)->prev = (h); }} while (0)
+#define list_add_tail(n, h) do {{ \
+	(n)->next = (h); (n)->prev = (h)->prev; \
+	(h)->prev->next = (n); (h)->prev = (n); \
+}} while (0)
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+#define list_for_each_entry(pos, head, member) \
+	for (pos = container_of((head)->next, typeof(*pos), member); \
+	     &pos->member != (head); \
+	     pos = container_of(pos->member.next, typeof(*pos), member))
+
+typedef int spinlock_t;
+static inline void spin_lock(spinlock_t *l) {{ (void)l; }}
+static inline void spin_unlock(spinlock_t *l) {{ (void)l; }}
+
 typedef struct {{ int v; }} atomic_t;
 static inline int atomic_read(const atomic_t *a) {{ return a->v; }}
 
+struct device;
 struct nvkm_device;
+struct nvkm_subdev;
+struct nvkm_intr;
+struct nvkm_inth;
+
+struct nvkm_intr_func {{
+	bool (*pending)(struct nvkm_intr *);
+	void (*reset)(struct nvkm_intr *, int leaf, u32 mask);
+}};
+
+struct nvkm_intr {{
+	const struct nvkm_intr_func *func;
+	struct nvkm_subdev *subdev;
+	int leaves;
+	u32 *stat;
+	struct list_head head;
+}};
+
+struct nvkm_inth {{
+	struct nvkm_intr *intr;
+	int leaf;
+	u32 mask;
+	irqreturn_t (*func)(struct nvkm_inth *);
+	atomic_t allowed;
+	struct list_head head;
+}};
+
 struct nvkm_device_func {{
 	bool (*disconnected)(struct nvkm_device *device);
 }};
 
+struct nvkm_device_intr {{
+	spinlock_t lock;
+	bool armed;
+	struct list_head intr;
+	struct list_head prio[2];
+}};
+
 struct nvkm_device {{
+	struct device *dev;
 	bool gone;
 	const struct nvkm_device_func *func;
+	struct nvkm_device_intr intr;
 	u32 boot0;
 	u64 ptimer;
 	bool pci_disc;
+	int boot0_reads;
 }};
 
 struct nvkm_subdev_use {{
@@ -436,9 +510,60 @@ static vm_fault_t ttm_bo_vm_dummy_page(struct vm_fault *vmf, pgprot_t prot)
 	return VM_FAULT_NOPAGE;
 }}
 
+static int g_intr_unarm_calls;
+static int g_intr_rearm_calls;
+static int g_intr_block_calls;
+static int g_intr_warn_once_calls;
+static int g_inth_handler_calls;
+static u32 g_intr_pending_val;
+
+#define dev_warn_once(dev, fmt, ...) do {{ (void)(dev); g_intr_warn_once_calls++; if (0) printf(fmt, ##__VA_ARGS__); }} while (0)
+
+static void nvkm_intr_unarm_locked(struct nvkm_device *dev)
+{{
+	(void)dev;
+	g_intr_unarm_calls++;
+}}
+
+static void nvkm_intr_rearm_locked(struct nvkm_device *dev)
+{{
+	(void)dev;
+	g_intr_rearm_calls++;
+}}
+
+static void nvkm_pci_msi_rearm(struct nvkm_device *dev)
+{{
+	(void)dev;
+}}
+
+static void nvkm_intr_block_locked(struct nvkm_intr *intr, int leaf, u32 mask)
+{{
+	(void)intr;
+	(void)leaf;
+	(void)mask;
+	g_intr_block_calls++;
+}}
+
+static bool mock_intr_pending(struct nvkm_intr *intr)
+{{
+	intr->stat[0] = g_intr_pending_val;
+	return intr->stat[0] != 0;
+}}
+
+static irqreturn_t mock_inth_handler(struct nvkm_inth *inth)
+{{
+	(void)inth;
+	g_inth_handler_calls++;
+	return IRQ_HANDLED;
+}}
+
 static __attribute__((unused)) u32 nvkm_rd32(struct nvkm_device *dev, u32 addr)
 {{
-	return addr == 0x000000 ? dev->boot0 : 0;
+	if (addr == 0x000000) {{
+		dev->boot0_reads++;
+		return dev->boot0;
+	}}
+	return 0;
 }}
 
 static u64 nvkm_timer_read(struct nvkm_timer *tmr)
@@ -458,6 +583,8 @@ static const struct nvkm_device_func mock_func = {{
 {fn_mark}
 
 {fn_gone}
+
+{fn_intr}
 
 {fn_wait}
 
@@ -598,6 +725,81 @@ int main(void)
 	nouveau_gem_object_del(&nvbo.bo.base);
 	assert(g_ttm_bo_fini_calls == 1);
 
+	/* nvkm_intr hot path: normal IRQ must NOT read NV_PMC_BOOT_0 */
+	u32 intr_stat[1] = {{ 0 }};
+	static const struct nvkm_intr_func mock_intr_func = {{
+		.pending = mock_intr_pending,
+	}};
+	struct nvkm_subdev intr_subdev = {{ .device = &dev }};
+	struct nvkm_intr intr_obj = {{
+		.func = &mock_intr_func,
+		.subdev = &intr_subdev,
+		.leaves = 1,
+		.stat = intr_stat,
+	}};
+	struct nvkm_inth inth_obj = {{
+		.intr = &intr_obj,
+		.leaf = 0,
+		.mask = 0x00000100,
+		.func = mock_inth_handler,
+		.allowed = {{ 1 }},
+	}};
+	dev.dev = &pci_dev;
+	dev.gone = false;
+	dev.pci_disc = false;
+	dev.boot0 = 0x134000a1;
+	dev.boot0_reads = 0;
+	dev.intr.armed = true;
+	INIT_LIST_HEAD(&dev.intr.intr);
+	INIT_LIST_HEAD(&dev.intr.prio[0]);
+	INIT_LIST_HEAD(&dev.intr.prio[1]);
+	list_add_tail(&intr_obj.head, &dev.intr.intr);
+	list_add_tail(&inth_obj.head, &dev.intr.prio[1]);
+
+	g_intr_pending_val = 0x00000100;
+	g_intr_unarm_calls = g_intr_rearm_calls = g_intr_warn_once_calls = g_inth_handler_calls = 0;
+	assert(nvkm_intr(0, &dev) == IRQ_HANDLED);
+	assert(dev.boot0_reads == 0);
+	assert(!dev.gone);
+	assert(dev.intr.armed);
+	assert(g_inth_handler_calls == 1);
+	assert(g_intr_rearm_calls == 1);
+	assert(g_intr_warn_once_calls == 0);
+
+	/* Hypothetical all-ones leaf while GPU alive confirms via BOOT_0 and proceeds */
+	g_intr_pending_val = 0xffffffff;
+	g_inth_handler_calls = 0;
+	g_intr_rearm_calls = 0;
+	assert(nvkm_intr(0, &dev) == IRQ_HANDLED);
+	assert(dev.boot0_reads == 1);
+	assert(!dev.gone);
+	assert(dev.intr.armed);
+	assert(g_inth_handler_calls == 1);
+	assert(g_intr_rearm_calls == 1);
+
+	/* Surprise removal: all-ones leaf + all-ones BOOT_0 marks gone, disarms, skips rearm */
+	dev.boot0 = 0xffffffff;
+	dev.boot0_reads = 0;
+	g_inth_handler_calls = 0;
+	g_intr_rearm_calls = 0;
+	g_intr_warn_once_calls = 0;
+	assert(nvkm_intr(0, &dev) == IRQ_NONE);
+	assert(dev.boot0_reads == 1);
+	assert(dev.gone);
+	assert(!dev.intr.armed);
+	assert(g_inth_handler_calls == 0);
+	assert(g_intr_rearm_calls == 0);
+	assert(g_intr_warn_once_calls == 1);
+
+	/* Already-gone fast path disarms with zero MMIO reads */
+	dev.intr.armed = true;
+	dev.boot0_reads = 0;
+	g_intr_unarm_calls = 0;
+	assert(nvkm_intr(0, &dev) == IRQ_NONE);
+	assert(!dev.intr.armed);
+	assert(dev.boot0_reads == 0);
+	assert(g_intr_unarm_calls == 0);
+
 	printf("nouveau-surprise-removal-tests: ALL PASSED\\n");
 	return 0;
 }}
@@ -617,6 +819,8 @@ def main() -> int:
             "drop-ttm-fault-unplug-guard",
             "drop-gem-close-unplug-guard",
             "drop-gem-del-unplug-guard",
+            "always-read-boot0",
+            "drop-intr-all-ones-check",
         ],
     )
     args = ap.parse_args()
