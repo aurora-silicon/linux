@@ -107,6 +107,7 @@ First run (27.2 facts, 46 call sites): 42 agree. The four that do not:
 |---|---|---|---|
 | `iomfb_v12_3.c` | 12.3 (21E230) | `dcp_methods` | 24: 16 ok, 8 no-fact |
 | `iomfb_v13_3.c` | 13.5 (22G74) | `dcp_methods` | 25: 17 ok, 8 no-fact |
+| `iomfb_v14_7_tpl.c` | 14.7 (23H124, 23J30, 23J220) | `dcp_methods` | 24: 17 ok, 5 no-fact, 1 MISMATCH (`abort_swaps_dcp`, as on 27.x), 1 not-compiled |
 | `iomfb_h17p.c` | 26.6.2-h17p (25F84, 25G76, 25G83) | `dcp_methods` | 45: 31 ok, 12 not-in-table, 2 not-compiled |
 | `iomfb_v27.c` | 27.0 (26A428) | `dcp_methods_27_0` | 46: 41 ok, 4 MISMATCH (the same four calls, 27.0 tags A408/A479), 1 not-in-table |
 | `iomfb_v27.c` | 27.2 (26B123, 26B131) | `dcp_methods_27_2` | 46: 42 ok, 4 MISMATCH (above) |
@@ -116,7 +117,10 @@ First run (27.2 facts, 46 call sites): 42 agree. The four that do not:
   methods (39 of 171 in 12.3, 45 of 192 in 13.5); the facts list them with
   null sizes rather than guess, so the method-table check still covers them.
 - not-compiled: the call sits in a function the compiler drops, so it is not
-  in the object; it is listed, never compared.
+  in the object; it is listed on stderr, never compared. A call whose
+  enclosing function the object does define but whose record is missing is a
+  read-back error, not not-compiled. On 26.6.2-h17p the two are
+  `iomfb_last_client_close()` and `iomfb_abort_swaps_dcp()`.
 - The SoC display driver of H17P (A18 Pro) numbers its SoC methods
   differently from every other SoC (its A030 is the others' A033, and so on
   through A041). An interface's methods are therefore the union of the other

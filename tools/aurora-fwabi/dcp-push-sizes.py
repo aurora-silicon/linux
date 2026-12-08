@@ -84,11 +84,60 @@ def call_args(src, j):
     return parts, j
 
 
+def functions(src):
+    """(start, end, name) of every top-level function body of preprocessed @src: a '{' at depth 0 right after a
+    parameter list ')' (attributes after it skipped), named by the identifier before that list's '('."""
+    out, depth, i, n = [], 0, 0, len(src)
+    start = name = None
+    while i < n:
+        c = src[i]
+        if c in '"\'':
+            j = i + 1
+            while j < n and src[j] != c:
+                j += 2 if src[j] == '\\' else 1
+            i = j + 1
+            continue
+        if c == '{':
+            if depth == 0:
+                name, k = None, i - 1
+                while True:   # skip whitespace and any __attribute__((...)) after the parameter list
+                    while k >= 0 and src[k].isspace():
+                        k -= 1
+                    if k < 0 or src[k] != ')':
+                        break
+                    k0, d = k, 0
+                    while k >= 0:
+                        d += {')': 1, '(': -1}.get(src[k], 0)
+                        if d == 0:
+                            break
+                        k -= 1
+                    j = k - 1
+                    while j >= 0 and src[j].isspace():
+                        j -= 1
+                    if src[max(0, j - 12):j + 1].endswith('__attribute__'):
+                        k = j - 13
+                        continue
+                    if src[j:j + 1] == '(' and src[max(0, j - 13):j].endswith('__attribute__'):
+                        k = j - 14
+                        continue
+                    m = re.search(r'(\w+)\s*$', src[max(0, j - 200):j + 1])
+                    name = m[1] if m else None
+                    break
+                start = i
+            depth += 1
+        elif c == '}':
+            depth -= 1
+            if depth == 0 and name:
+                out.append((start, i, name))
+        i += 1
+    return out
+
+
 def instrument(src):
     """Wrap every call (not declaration) in a statement expression that also
     emits a record into section .fwabi_push."""
     out = ['struct fwabi_rec { char m[96]; long in, out; int line; char file[64]; };\n']
-    sites = []
+    sites, fns = [], functions(src)
     marks = [(m.start(), m.end(), int(m[1]), m[2]) for m in MARK.finditer(src)]
     pos, n, k = 0, 0, 0
     for m in CALL.finditer(src):
@@ -111,7 +160,8 @@ def instrument(src):
                f'{{ "{handle}", {const(parts[3])}, {const(parts[4])}, {line}, "{fname}" }}; '
                f'(void)&__fwabi{n}; ')
         out.append(src[pos:m.start()] + rec + src[m.start():end] + '; })')
-        sites.append((handle, fname, line))
+        fn = next((f for a, b, f in fns if a < m.start() < b), '?')
+        sites.append((handle, fname, line, fn))
         pos, n = end, n + 1
     out.append(src[pos:])
     return ''.join(out), sites
@@ -133,25 +183,38 @@ def records(build, work, source):
     subprocess.run([cc, *flags, '-w', '-Wno-error', '-c', '-x', 'c', probe, '-o', obj], cwd=build, check=True)
     objcopy = 'llvm-objcopy' if 'clang' in Path(cc).name else 'objcopy'
     subprocess.run([objcopy, '-O', 'binary', '--only-section=.fwabi_push', obj, raw], check=True)
+    nm = 'llvm-nm' if 'clang' in Path(cc).name else 'nm'
+    symbols = set(subprocess.run([nm, '--defined-only', '-j', obj], check=True, capture_output=True,
+                                 text=True).stdout.split())
     blob = raw.read_bytes()
     out = []
     for off in range(0, len(blob), REC.size):
         h, i, o, line, f = REC.unpack_from(blob, off)
         out.append((h.split(b'\0')[0].decode(), i, o, f.split(b'\0')[0].decode(), line))
-    return reconcile(sites, out)
+    return reconcile(sites, out, symbols)
 
 
-def reconcile(sites, recs):
+def reconcile(sites, recs, symbols=None):
     """A call in a function the compiler drops (an unused static) leaves no
-    record: it is not in the object, so it is listed but not compared."""
+    record: it is not in the object, so it is listed but not compared. A missing
+    record is only accepted when @symbols (the object's defined symbols, None to
+    skip the check) lacks the call's enclosing function; otherwise the read-back
+    lost it, which is an error."""
     out = list(recs)
     left = [(h, f, line) for h, _i, _o, f, line in recs]
-    for site in sites:
-        if site in left:
-            left.remove(site)
+    lost, dropped = [], []
+    for h, f, line, fn in sites:
+        if (h, f, line) in left:
+            left.remove((h, f, line))
+        elif symbols is not None and (fn == '?' or fn in symbols):
+            lost.append((h, f, line, fn))
         else:
-            out.append((site[0], None, None, site[1], site[2]))
+            dropped.append((h, f, line, fn))
+            out.append((h, None, None, f, line))
     assert not left, f'records that match no call site: {left}'
+    assert not lost, f'call sites in compiled functions with no record (read-back lost them): {lost}'
+    for h, f, line, fn in dropped:
+        print(f'not-compiled: {f}:{line} {h} in {fn}()', file=sys.stderr)
     return out
 
 
@@ -189,8 +252,8 @@ def main():
     a = ap.parse_args()
     facts = json.loads(Path(a.facts).read_text())
     assert facts.get('kind') == 'dcp', f'{a.facts}: not a DCP facts file'
-    fw = {t: (i, o) for t, i, o in facts['interfaces'][a.interface]['methods']}
     assert a.interface in facts['interfaces'], f'{a.interface}: no such interface in {a.facts}'
+    fw = {t: (i, o) for t, i, o in facts['interfaces'][a.interface]['methods']}
     src = (DCP / a.source).read_text()
     m = re.search(rf'{a.table}\[\w+\]\s*=\s*\{{(.*?)\n\}};', src, re.S)
     assert m, f'{a.table}: no such method table'
