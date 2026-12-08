@@ -1130,6 +1130,16 @@ SUITES = [
     ('fwabi-gpu-gen-secondary-kind', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'secondary-kind'], KILL),
     ('fwabi-gpu-gen-struct-size', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'struct-size'], KILL),
     ('fwabi-gpu-gen-drop-entry', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'drop-entry'], KILL),
+    # fwabi: the tree's firmware constants equal what the stored IPSW sweep computed for every supported release.
+    ('fwabi-ipsw-sweep', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py']),
+    ('fwabi-ipsw-sweep-swept-uuid', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py', '--mutation', 'swept-uuid'], KILL),
+    ('fwabi-ipsw-sweep-tree-uuid', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py', '--mutation', 'tree-uuid'], KILL),
+    ('fwabi-ipsw-sweep-method', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py', '--mutation', 'method'], KILL),
+    ('fwabi-ipsw-sweep-alloc-size', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py', '--mutation', 'alloc-size'], KILL),
+    ('fwabi-ipsw-sweep-version-word', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py', '--mutation', 'version-word'], KILL),
+    ('fwabi-ipsw-sweep-crc-upper-0x', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py', '--mutation', 'crc-upper-0x'], KILL),
+    ('fwabi-ipsw-sweep-word-parens', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py', '--mutation', 'word-parens'], KILL),
+    ('fwabi-ipsw-sweep-word-unreadable', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py', '--mutation', 'word-unreadable'], KILL),
     ('ave-input', AVE_TESTS, ['python3', '-I', '-B', 'run-input.py']),
     ('ave-ipc', AVE_TESTS, ['python3', '-I', '-B', 'run-ipc.py']),
 ]
