@@ -26,7 +26,8 @@ void sep_cancel_delayed_work_sync(void *work);
 
 /* -- pm_shim.c ---------------------------------------------------------- */
 
-int sep_pm_register(void *dev, void (*event)(bool entering), int (*sleep)(void),
+int sep_pm_register(void *dev, void (*event)(bool entering),
+		    void (*hib)(int phase), int (*sleep)(void),
 		    void (*wake)(void), bool (*told)(void));
 void sep_pm_unregister(void);
 int sep_pm_keep_domains(void *dev);
@@ -37,6 +38,7 @@ int sep_pm_dart_prepare(void *dev);
 bool sep_pm_platform_commit(void);
 int sep_pm_commit_prepare(void *dev, void *mbox, u64 msg0, u32 msg1, u64 reply, u64 mask);
 int sep_pm_commit_finish(void *dev);
+int sep_pm_rebind(void *dev);
 extern const struct dev_pm_ops sep_pm_ops;
 
 /* -- hwrng_shim.c ------------------------------------------------------- */
@@ -118,6 +120,12 @@ struct sep_fv_ops {
 			    u32 protection_class, u64 crypto_id,
 			    u16 key_revision,
 			    struct apple_sep_fv_new_file_key *key);
+	int (*new_volume_key)(void *context, const u8 volume_uuid[16],
+			      u8 *record, size_t *record_len);
+	int (*retire_volume_key)(void *context, const u8 volume_uuid[16],
+				 const u8 *record, size_t record_len);
+	int (*new_media_key)(void *context, const u8 container_uuid[16],
+			     u8 *wrapped);
 };
 
 int sep_fv_register_v2(void *context, const struct sep_fv_ops *ops);
@@ -225,6 +233,7 @@ int sep_sensor_irq_wait(unsigned int timeout_ms);
 #define SEP_DIAG_EP_SSE			0x0c
 #define SEP_DIAG_EP_HIBE		0x14
 #define SEP_DIAG_EP_SKDL		0x17
+#define SEP_DIAG_EP_SREP		0x1b
 
 struct device;
 

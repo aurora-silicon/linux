@@ -622,6 +622,38 @@ int main(void)
  assert(recycled_new_tx_end>pub_before_recycle && s.cmds[0].tx_end==recycled_new_tx_end);
  afk_recv_handle_reply(&ep,4,recycled_new_tag,&answer,sizeof(answer));
  assert(!s.cmd_map[0] && frees==before_abort_frees+4);
+ /* Legacy TX accepts non-power-of-two strides; AFKv2 still requires power-of-two. */
+ u8 npot_ring_buf[0xc00]={0},npot_large[0x90]={0};
+ ep.wire_v2=false;ep.inline_v2=false;raw_doorbell_mode=true;
+ ep.txbfr.buf=npot_ring_buf;ep.txbfr.bufsz=sizeof(npot_ring_buf);ep.txbfr.stride=0xc0;
+ tx_rptr=0;tx_wptr=0;
+ assert(!afk_send_epic(&ep,5,0,EPIC_TYPE_NOTIFY,EPIC_CAT_REPORT,1,note,sizeof(note)));
+ assert(tx_wptr==0xc0);
+ /* One stride into a non-power-of-two ring must not fail alignment with -EPROTO. */
+ assert(!afk_send_epic(&ep,5,0,EPIC_TYPE_NOTIFY,EPIC_CAT_REPORT,1,note,sizeof(note)));
+ assert(tx_wptr==0x180);
+ /* Full wrap around end of ring reaches the space check (-ENOMEM), then succeeds when room opens. */
+ tx_rptr=0xc0;tx_wptr=0xb40;
+ assert(afk_send_epic(&ep,5,0,EPIC_TYPE_NOTIFY,EPIC_CAT_REPORT,1,npot_large,sizeof(npot_large))==-ENOMEM);
+ assert(tx_wptr==0xb40);
+ tx_rptr=0x240;tx_wptr=0xb40;
+ assert(!afk_send_epic(&ep,5,0,EPIC_TYPE_NOTIFY,EPIC_CAT_REPORT,1,npot_large,sizeof(npot_large)));
+ assert(tx_wptr==0x180);
+ /* Exact end-of-ring entry wraps wptr back to 0. */
+ tx_rptr=0x180;tx_wptr=0xb40;
+ assert(!afk_send_epic(&ep,5,0,EPIC_TYPE_NOTIFY,EPIC_CAT_REPORT,1,note,sizeof(note)));
+ assert(tx_wptr==0);
+ /* Misaligned pointers and zero stride still fail with -EPROTO. */
+ tx_rptr=0x40;tx_wptr=0;
+ assert(afk_send_epic(&ep,5,0,EPIC_TYPE_NOTIFY,EPIC_CAT_REPORT,1,note,sizeof(note))==-EPROTO);
+ tx_rptr=0;tx_wptr=0x80;
+ assert(afk_send_epic(&ep,5,0,EPIC_TYPE_NOTIFY,EPIC_CAT_REPORT,1,note,sizeof(note))==-EPROTO);
+ ep.txbfr.stride=0;tx_rptr=0;tx_wptr=0;
+ assert(afk_send_epic(&ep,5,0,EPIC_TYPE_NOTIFY,EPIC_CAT_REPORT,1,note,sizeof(note))==-EPROTO);
+ /* AFKv2 keeps its power-of-two stride constraint. */
+ ep.wire_v2=true;ep.txbfr.stride=0xc0;tx_rptr=0xc0;tx_wptr=0xc0;
+ assert(afk_send_epic(&ep,4,0,EPIC_TYPE_NOTIFY,EPIC_CAT_REPORT,AFKV2_OPEN,NULL,0)==-EPROTO);
+ puts("PASS: legacy non-power-of-two TX stride alignment accepted and AFKv2 power-of-two constraint preserved");
  puts("PASS: the repeat of an unread call rings again and takes no second slot");
  puts("PASS: extracted production sender, transport boundary lock assertions, overflow injection, failed doorbell after publication, and ext26 budget");
 }
@@ -643,5 +675,8 @@ bodies = [function(r"static bool afk_send_may_sleep", "sleepability check"),
           function(r"static int afk_send_command_timeout_len", "length-aware sender"),
           function(r"int afk_send_command_with_reply_len", "legacy reply-length sender"),
           function(r"static void afk_recv_handle_reply", "reply completer")]
-prefix = prefix.replace("@@RING_HELPERS@@", header_inline("afk_ring_advance") + header_inline("afk_ring_tx_has_space"))
+prefix = prefix.replace("@@RING_HELPERS@@",
+                        header_inline("afk_ring_advance") +
+                        header_inline("afk_ring_tx_has_space") +
+                        header_inline("afk_ring_ptrs_valid"))
 pathlib.Path(sys.argv[2]).write_text(prefix + "".join(bodies) + suffix)

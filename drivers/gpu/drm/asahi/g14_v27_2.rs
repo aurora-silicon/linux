@@ -2828,6 +2828,10 @@ pub(crate) struct Backend {
     preempt_bytes: usize,
 }
 
+/// g14 (27.2) has not opted into hibernation-restore containment; it keeps
+/// its current behaviour via the no-op default.
+impl crate::gpu::HibRestoreContain for Backend {}
+
 impl Backend {
     /// Takes over the running firmware after the boot job.
     #[allow(clippy::too_many_arguments)]
@@ -2851,7 +2855,7 @@ impl Backend {
         // halts the firmware and keeps all of its memory.
         let runtime_graph = graph.clone();
         let runtime_notify = notify.clone();
-        let runtime = match OwnedQueue::new_ordered(c"asahi-g14-v27-2").and_then(|queue|
+        let runtime = match OwnedQueue::new_ordered(c"aurora-g14-v27-2").and_then(|queue|
             Arc::pin_init(try_pin_init!(Runtime {
                 dev: dev.into(),
                 graph: runtime_graph,
@@ -2942,7 +2946,7 @@ impl Backend {
         notify.wake();
         // One run queue per DRM scheduler priority (the front end maps queue priorities 0-3).
         let scheduler = match sched::Scheduler::new(drm.as_ref().as_ref(), 4, POOL_SLOTS as u32 - 1, 0, 10000,
-            c"asahi_g14_sched").and_then(|s| Arc::new(s, GFP_KERNEL).map_err(Into::into)) {
+            c"aurora_g14_sched").and_then(|s| Arc::new(s, GFP_KERNEL).map_err(Into::into)) {
             Ok(scheduler) => scheduler,
             Err(e) => {
                 runtime.stop();

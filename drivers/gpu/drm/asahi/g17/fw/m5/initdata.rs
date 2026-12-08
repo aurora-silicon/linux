@@ -2239,6 +2239,13 @@ pub(crate) const M5_STATUS_CONFIG_LINK_WORD: usize = 0x774;
 
 pub(crate) const M5_STATUS_CONFIG_LINK_PTR: usize = 0x778;
 
+/// Fast host power-target words in the M5 status config (inside the unshifted
+/// `0x000..0x1dc` band across all M5 firmware layouts): enable flag, target in mW,
+/// and policy reason word.
+pub(crate) const M5_STATUS_CONFIG_POWER_TARGET_ENABLE: usize = 0x128;
+pub(crate) const M5_STATUS_CONFIG_POWER_TARGET_MW: usize = 0x12c;
+pub(crate) const M5_STATUS_CONFIG_POWER_TARGET_REASON: usize = 0x144;
+
 /// Submission-history period and slot count (two u64), its generation word and its per-slot
 /// bytes in the status config, at 26A428 offsets.
 pub(crate) const M5_STATUS_CONFIG_HISTORY: usize = 0x73c;
@@ -2977,7 +2984,8 @@ pub(crate) const J714: Board = Board {
     min_parameter_buffer: 0x0020_0000,
     render_pool: (0x40_0000, 1 << 32),
     controller_defaults: Some(encode_m5_policy_controller_defaults),
-    idle_standby_us: None,
+    // Match J775D: keep GPU cores awake across 1.5-3.5 ms inter-frame submit gaps.
+    idle_standby_us: Some(3500),
     mcc_mask: None,
     topology_words: None,
     hw_words: &[],
@@ -2985,7 +2993,7 @@ pub(crate) const J714: Board = Board {
     region_c_words: &[],
     fan_curve_start_mc: 84_000,
     g17d_forms: false,
-    host_only_render_kicks: false,
+    host_only_render_kicks: true,
     // macOS runs one M5 Pro command queue on up to three firmware compute queues of the same
     // context, created on demand and sharing one completion ordinal (its own kicks under aura).
     compute_channels: 3,

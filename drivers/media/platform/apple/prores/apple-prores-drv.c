@@ -1428,6 +1428,22 @@ static const struct apr_variant apr_t8142 = {
 	.apri = &apri_t8142,
 };
 
+/* T8142's engine and windows, with 0 EL1 wrapper rows; no built-in rows. */
+static const struct apr_variant apr_t8152 = {
+	.build_desc = apr_build_desc,
+	.stats = {
+		{ APR_REG_STATS0_LO, APR_REG_STATS0_HI, APR_REG_STATS0_SIZE },
+		{ APR_REG_STATS1_LO, APR_REG_STATS1_HI, APR_REG_STATS1_SIZE },
+	},
+	.reg_names = { "core", "wrapper", "aux", "ctrl" },
+	.num_regs = 4,
+	.num_irqs = 1,
+	.ring_bytes = APR_RING_BYTES,
+	.desc_bytes = APR_DESC_BYTES,
+	.firmware_name = APRI_T8152_FIRMWARE_NAME,
+	.apri = &apri_t8152,
+};
+
 struct apr_ctx;
 
 /*
@@ -3748,6 +3764,7 @@ static const struct of_device_id apr_of_match[] = {
 	{ .compatible = "apple,t8132-prores", .data = &apr_t8132 },
 	{ .compatible = "apple,t8140-prores", .data = &apr_t8140 },
 	{ .compatible = "apple,t8142-prores", .data = &apr_t8142 },
+	{ .compatible = "apple,t8152-prores", .data = &apr_t8152 },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, apr_of_match);
@@ -3769,3 +3786,4 @@ MODULE_FIRMWARE(APRI_T6041_FIRMWARE_NAME);
 MODULE_FIRMWARE(APRI_T6050_FIRMWARE_NAME);
 MODULE_FIRMWARE(APRI_T8132_FIRMWARE_NAME);
 MODULE_FIRMWARE(APRI_T8142_FIRMWARE_NAME);
+MODULE_FIRMWARE(APRI_T8152_FIRMWARE_NAME);
