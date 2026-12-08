@@ -1,0 +1,1324 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+//! 16 KiB 3-level ARM64/Apple UAT page tables, PPL V2/V3 handoff,
+//! PublishedRoots L1[2] adoption, dual-ASC mirroring, and coalesced TLBI.
+
+#![allow(dead_code)]
+
+use core::sync::atomic::{AtomicU64, Ordering};
+use kernel::bindings;
+use kernel::prelude::*;
+use kernel::sync::{new_mutex, new_spinlock_irq, Mutex, SpinLockIrq};
+use kernel::uapi;
+
+use crate::chip::{ChipSpec, UatMode, MAX_ASIDS, PAGE_SHIFT, PAGE_SIZE};
+use crate::shim::{self, ReservedRegion};
+
+pub(crate) const PT_ENTRIES: usize = PAGE_SIZE / 8; // 2048
+pub(crate) const MAX_PT_PAGES_PER_VM: usize = 4096; // 64 MiB PT budget (~128 GiB mapped VA)
+pub(crate) const L1_SHIFT: u32 = 36;
+pub(crate) const L2_SHIFT: u32 = 25;
+pub(crate) const L3_SHIFT: u32 = 14;
+pub(crate) const L1_ENTRIES_39BIT: usize = 8;
+pub(crate) const L1_ENTRIES_42BIT: usize = 64;
+
+/* Exact Apple UAT PTE bitfields */
+pub(crate) const PTE_VALID: u64 = 1 << 0;
+pub(crate) const PTE_TABLE: u64 = 1 << 1;
+pub(crate) const PTE_PAGE: u64 = 1 << 1;
+pub(crate) const PTE_ADDR_MASK: u64 = 0x0000_ffff_ffff_c000;
+
+const PTE_ATTR_CACHED: u64 = 0 << 2; // Full GPU L2 + SLC write-back caching
+const PTE_ATTR_DEV: u64 = 1 << 2; // Device MMIO
+const PTE_ATTR_UNCACHED: u64 = 2 << 2; // Coherent uncached shared
+
+const PTE_AP_FW_GPU: u64 = 0 << 6;
+const PTE_AP_FW: u64 = 1 << 6;
+const PTE_AP_GPU: u64 = 2 << 6;
+
+const PTE_AF: u64 = 1 << 10;
+const PTE_NG: u64 = 1 << 11;
+const PTE_PXN: u64 = 1 << 53;
+const PTE_UXN: u64 = 1 << 54;
+const PTE_GPU_ACCESS: u64 = 1 << 55;
+
+/* Verified Apple UAT firmware & GPU leaf attributes */
+pub(crate) const PTE_FW_MMIO_RW: u64 =
+    PTE_VALID | PTE_PAGE | PTE_AP_FW | PTE_ATTR_DEV | PTE_AF | PTE_UXN | PTE_GPU_ACCESS;
+pub(crate) const PTE_FW_MMIO_RO: u64 =
+    PTE_VALID | PTE_PAGE | PTE_AP_FW | PTE_ATTR_DEV | PTE_AF | PTE_GPU_ACCESS;
+pub(crate) const PTE_FW_CACHED_RW: u64 =
+    PTE_VALID | PTE_PAGE | PTE_AP_FW | PTE_ATTR_CACHED | PTE_AF | PTE_UXN | PTE_GPU_ACCESS;
+pub(crate) const PTE_FW_SHARED_RW: u64 =
+    PTE_VALID | PTE_PAGE | PTE_AP_FW | PTE_ATTR_UNCACHED | PTE_AF | PTE_UXN | PTE_GPU_ACCESS;
+pub(crate) const PTE_GPU_FW_SHARED_RW: u64 =
+    PTE_VALID | PTE_PAGE | PTE_AP_FW_GPU | PTE_ATTR_UNCACHED | PTE_AF | PTE_PXN | PTE_UXN | PTE_GPU_ACCESS;
+pub(crate) const PTE_GPU_SHARED_RW: u64 =
+    PTE_VALID | PTE_PAGE | PTE_AP_GPU | PTE_ATTR_UNCACHED | PTE_AF | PTE_NG | PTE_UXN | PTE_GPU_ACCESS;
+pub(crate) const PTE_GPU_SHARED_RO: u64 =
+    PTE_VALID | PTE_PAGE | PTE_AP_GPU | PTE_ATTR_UNCACHED | PTE_AF | PTE_NG | PTE_GPU_ACCESS;
+
+/// Encode a user-VM 16 KiB UAT leaf PTE with exact Apple AP/PXN/UXN + SLC cache policy.
+#[inline]
+pub(crate) fn encode_user_pte(phys: u64, prot: u32) -> u64 {
+    let memattr = if (prot & uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_CACHED) != 0 {
+        PTE_ATTR_CACHED
+    } else {
+        PTE_ATTR_UNCACHED
+    };
+    let can_read = (prot & uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ) != 0;
+    let can_write = (prot & uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE) != 0;
+
+    /* Apple UAT AP_GPU encoding: RW=(uxn=1,pxn=0), RO=(uxn=0,pxn=0), WO=(uxn=0,pxn=1) */
+    let high = match (can_read, can_write) {
+        (true, true) => PTE_UXN | PTE_GPU_ACCESS,
+        (true, false) => PTE_GPU_ACCESS,
+        (false, true) => PTE_PXN | PTE_GPU_ACCESS,
+        (false, false) => PTE_PXN | PTE_UXN | PTE_GPU_ACCESS,
+    };
+
+    (phys & PTE_ADDR_MASK) | PTE_VALID | PTE_PAGE | PTE_AP_GPU | memattr | PTE_AF | PTE_NG | high
+}
+
+#[inline]
+pub(crate) const fn encode_fw_pte(phys: u64, attrs: u64) -> u64 {
+    (phys & PTE_ADDR_MASK) | attrs
+}
+
+/* =========================================================================
+ * PPL Handoff & TTBAT Hardware Layouts
+ * ========================================================================= */
+
+const PPL_MAGIC_V2: u64 = 0x4b1d_0000_0000_0002;
+const PPL_MAGIC_V3: u64 = 0x4b1d_0000_0000_0003;
+
+#[repr(C)]
+pub(crate) struct TtbatEntry {
+    pub(crate) ttb0: u64,
+    pub(crate) ttb1: u64,
+}
+
+#[repr(C)]
+struct UatFlushInfo {
+    state: u64,
+    addr: u64,
+    size: u64,
+}
+
+#[repr(C)]
+pub(crate) struct UatHandoff {
+    magic_ap: u64,
+    magic_fw: u64,
+    lock_ap: u8,
+    lock_fw: u8,
+    pad0: [u8; 2],
+    turn: u32,
+    cur_slot: u32,
+    pad1: u32,
+    flush: [UatFlushInfo; MAX_ASIDS + 1],
+    unk2: u8,
+    pad2: [u8; 7],
+    unk3: u64,
+}
+
+/* =========================================================================
+ * 3-Level 16 KiB ARM64/Apple UAT Page Table (Per-VM Owned, Zero Global Lock)
+ * ========================================================================= */
+
+struct L2Entry {
+    cpu: *mut u64,
+    dma: u64,
+    borrowed: bool,
+    l3_cpu: KVec<*mut u64>,
+    l3_dma: KVec<u64>,
+    l3_mapped: KVec<u16>,
+}
+
+pub(crate) struct PgTable {
+    dev: *mut bindings::device,
+    pub(crate) ias_bits: u8,
+    pub(crate) oas_bits: u8,
+    pub(crate) l1_count: usize,
+    pub(crate) l1_cpu: *mut u64,
+    pub(crate) l1_dma: u64,
+    pub(crate) borrowed_l1: bool,
+    pub(crate) l1_is_wb: bool,
+    pub(crate) clean_tables: bool,
+    pub(crate) accounted: bool,
+    pub(crate) pt_pages: usize,
+    pub(crate) max_pt_pages: usize,
+    pub(crate) mapped_pages: u64,
+    l2: KVec<Option<L2Entry>>,
+    freed_pt: KVec<(*mut u8, u64)>,
+}
+
+// SAFETY: `PgTable` is always accessed exclusively under its owning VM or kernel-PT mutex.
+unsafe impl Send for PgTable {}
+
+impl PgTable {
+    pub(crate) fn new(dev: *mut bindings::device, ias_bits: u8, oas_bits: u8) -> Result<Self> {
+        Self::new_inner(dev, ias_bits, oas_bits, false, usize::MAX)
+    }
+
+    pub(crate) fn new_user(dev: *mut bindings::device, ias_bits: u8, oas_bits: u8) -> Result<Self> {
+        Self::new_inner(dev, ias_bits, oas_bits, true, MAX_PT_PAGES_PER_VM)
+    }
+
+    fn new_inner(
+        dev: *mut bindings::device,
+        ias_bits: u8,
+        oas_bits: u8,
+        accounted: bool,
+        max_pt_pages: usize,
+    ) -> Result<Self> {
+        let ias = if ias_bits == 0 { 42 } else { ias_bits };
+        let oas = if oas_bits == 0 { 42 } else { oas_bits };
+        let l1_count = if ias <= 39 { L1_ENTRIES_39BIT } else { L1_ENTRIES_42BIT };
+        let mut l2 = KVec::with_capacity(l1_count, GFP_KERNEL)?;
+        for _ in 0..l1_count {
+            l2.push(None, GFP_KERNEL)?;
+        }
+        let (l1_cpu, l1_dma) = if accounted {
+            shim::pt_alloc(dev).ok_or(ENOMEM)?
+        } else {
+            shim::dma_alloc(dev, PAGE_SIZE).ok_or(ENOMEM)?
+        };
+        shim::clean_range(l1_cpu, PAGE_SIZE);
+
+        Ok(Self {
+            dev,
+            ias_bits: ias,
+            oas_bits: oas,
+            l1_count,
+            l1_cpu: l1_cpu.cast::<u64>(),
+            l1_dma,
+            borrowed_l1: false,
+            l1_is_wb: true,
+            clean_tables: true,
+            accounted,
+            pt_pages: 1,
+            max_pt_pages,
+            mapped_pages: 0,
+            l2,
+            freed_pt: KVec::new(),
+        })
+    }
+
+    fn alloc_pt_page(&mut self) -> Result<(*mut u8, u64)> {
+        if self.pt_pages >= self.max_pt_pages {
+            return Err(ENOMEM);
+        }
+        let pair = if self.accounted {
+            shim::pt_alloc(self.dev).ok_or(ENOMEM)?
+        } else {
+            shim::dma_alloc(self.dev, PAGE_SIZE).ok_or(ENOMEM)?
+        };
+        self.pt_pages += 1;
+        Ok(pair)
+    }
+
+    /// Take deferred empty L3 pages to free strictly AFTER TLBI completes.
+    pub(crate) fn take_freed_pt(&mut self) -> KVec<(*mut u8, u64)> {
+        core::mem::take(&mut self.freed_pt)
+    }
+
+    pub(crate) fn free_pt_pages(dev: *mut bindings::device, pages: KVec<(*mut u8, u64)>) {
+        for (cpu, dma) in pages {
+            if !cpu.is_null() {
+                shim::dma_free(dev, PAGE_SIZE, cpu, dma);
+            }
+        }
+    }
+
+    pub(crate) fn adopt_l1(&mut self, cpu: *mut u64, dma: u64, is_wb: bool) {
+        if !self.borrowed_l1 && !self.l1_cpu.is_null() {
+            shim::dma_free(self.dev, PAGE_SIZE, self.l1_cpu.cast::<u8>(), self.l1_dma);
+            self.pt_pages = self.pt_pages.saturating_sub(1);
+        }
+        self.l1_cpu = cpu;
+        self.l1_dma = dma;
+        self.borrowed_l1 = true;
+        self.l1_is_wb = is_wb;
+    }
+
+    pub(crate) fn adopt_l2(&mut self, idx: usize, cpu: *mut u64, dma: u64, migrate: bool) -> Result {
+        if idx >= self.l1_count {
+            return Err(EINVAL);
+        }
+        let mut l3_cpu = KVec::with_capacity(PT_ENTRIES, GFP_KERNEL)?;
+        let mut l3_dma = KVec::with_capacity(PT_ENTRIES, GFP_KERNEL)?;
+        let mut l3_mapped = KVec::with_capacity(PT_ENTRIES, GFP_KERNEL)?;
+        for _ in 0..PT_ENTRIES {
+            l3_cpu.push(core::ptr::null_mut(), GFP_KERNEL)?;
+            l3_dma.push(0, GFP_KERNEL)?;
+            l3_mapped.push(0, GFP_KERNEL)?;
+        }
+
+        if let Some(old) = self.l2[idx].take() {
+            if migrate && !old.cpu.is_null() && old.cpu != cpu {
+                for j in 0..PT_ENTRIES {
+                    // SAFETY: both `old.cpu` and `cpu` are 16 KiB L2 tables.
+                    let e = unsafe { core::ptr::read_volatile(old.cpu.add(j)) };
+                    if e != 0 {
+                        // SAFETY: `cpu` is a valid 16 KiB L2 table.
+                        unsafe { core::ptr::write_volatile(cpu.add(j), e) };
+                    }
+                }
+            }
+            l3_cpu = old.l3_cpu;
+            l3_dma = old.l3_dma;
+            l3_mapped = old.l3_mapped;
+            if !old.borrowed && !old.cpu.is_null() && old.cpu != cpu {
+                shim::dma_free(self.dev, PAGE_SIZE, old.cpu.cast::<u8>(), old.dma);
+                self.pt_pages = self.pt_pages.saturating_sub(1);
+            }
+        }
+
+        self.l2[idx] = Some(L2Entry {
+            cpu,
+            dma,
+            borrowed: true,
+            l3_cpu,
+            l3_dma,
+            l3_mapped,
+        });
+        shim::clean_range(cpu.cast::<u8>(), PAGE_SIZE);
+        Ok(())
+    }
+
+    pub(crate) fn prealloc_l2(&mut self, idx: usize) -> Result<u64> {
+        if idx >= self.l1_count {
+            return Err(EINVAL);
+        }
+        if let Some(ref e) = self.l2[idx] {
+            return Ok(e.dma);
+        }
+        let mut l3_cpu = KVec::with_capacity(PT_ENTRIES, GFP_KERNEL)?;
+        let mut l3_dma = KVec::with_capacity(PT_ENTRIES, GFP_KERNEL)?;
+        let mut l3_mapped = KVec::with_capacity(PT_ENTRIES, GFP_KERNEL)?;
+        for _ in 0..PT_ENTRIES {
+            l3_cpu.push(core::ptr::null_mut(), GFP_KERNEL)?;
+            l3_dma.push(0, GFP_KERNEL)?;
+            l3_mapped.push(0, GFP_KERNEL)?;
+        }
+        let (cpu, dma) = self.alloc_pt_page()?;
+        if self.clean_tables {
+            shim::clean_range(cpu, PAGE_SIZE);
+        }
+        let pte = (dma & PTE_ADDR_MASK) | PTE_VALID | PTE_TABLE;
+        // SAFETY: `idx < self.l1_count` and `l1_cpu` is a valid L1 table.
+        unsafe { core::ptr::write_volatile(self.l1_cpu.add(idx), pte) };
+        if self.clean_tables {
+            // SAFETY: `l1_cpu.add(idx)` is inside the L1 page.
+            shim::clean_range(unsafe { self.l1_cpu.add(idx).cast::<u8>() }, 8);
+        }
+        self.l2[idx] = Some(L2Entry {
+            cpu: cpu.cast::<u64>(),
+            dma,
+            borrowed: false,
+            l3_cpu,
+            l3_dma,
+            l3_mapped,
+        });
+        Ok(dma)
+    }
+
+    fn get_l3(&mut self, l1: usize, l2_idx: usize, create: bool) -> Result<*mut u64> {
+        if l1 >= self.l1_count || l2_idx >= PT_ENTRIES {
+            return Err(EINVAL);
+        }
+        if self.l2[l1].is_none() {
+            if !create {
+                return Ok(core::ptr::null_mut());
+            }
+            self.prealloc_l2(l1)?;
+        }
+        let need_alloc = self.l2[l1]
+            .as_ref()
+            .ok_or(ENOMEM)?
+            .l3_cpu[l2_idx]
+            .is_null();
+        if need_alloc {
+            if !create {
+                return Ok(core::ptr::null_mut());
+            }
+            let (cpu, dma) = self.alloc_pt_page()?;
+            if self.clean_tables {
+                shim::clean_range(cpu, PAGE_SIZE);
+            }
+            let entry = self.l2[l1].as_mut().ok_or(ENOMEM)?;
+            let pte = (dma & PTE_ADDR_MASK) | PTE_VALID | PTE_TABLE;
+            // SAFETY: `l2_idx < PT_ENTRIES` and `entry.cpu` is a valid L2 page.
+            unsafe { core::ptr::write_volatile(entry.cpu.add(l2_idx), pte) };
+            if self.clean_tables {
+                // SAFETY: inside the L2 page.
+                shim::clean_range(unsafe { entry.cpu.add(l2_idx).cast::<u8>() }, 8);
+            }
+            entry.l3_cpu[l2_idx] = cpu.cast::<u64>();
+            entry.l3_dma[l2_idx] = dma;
+            entry.l3_mapped[l2_idx] = 0;
+        }
+        Ok(self.l2[l1].as_ref().ok_or(ENOMEM)?.l3_cpu[l2_idx])
+    }
+
+    pub(crate) fn map_page_raw(&mut self, va: u64, pte: u64) -> Result {
+        if (va & ((PAGE_SIZE as u64) - 1)) != 0 {
+            return Err(EINVAL);
+        }
+        let l1 = ((va >> L1_SHIFT) as usize) & (self.l1_count - 1);
+        let l2 = ((va >> L2_SHIFT) as usize) & (PT_ENTRIES - 1);
+        let l3 = ((va >> L3_SHIFT) as usize) & (PT_ENTRIES - 1);
+        let tbl = self.get_l3(l1, l2, true)?;
+        // SAFETY: `l3 < PT_ENTRIES` and `tbl` is a valid L3 page.
+        let old = unsafe { core::ptr::read_volatile(tbl.add(l3)) };
+        // SAFETY: `l3 < PT_ENTRIES` and `tbl` is a valid L3 page.
+        unsafe { core::ptr::write_volatile(tbl.add(l3), pte) };
+        if self.clean_tables {
+            // SAFETY: inside the L3 page.
+            shim::clean_range(unsafe { tbl.add(l3).cast::<u8>() }, 8);
+        }
+        if (old & PTE_VALID) == 0 {
+            self.mapped_pages += 1;
+            if let Some(ref mut entry) = self.l2[l1] {
+                entry.l3_mapped[l2] = entry.l3_mapped[l2].saturating_add(1);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn map_user_pages(&mut self, va: u64, pages: &[u64], prot: u32) -> Result<bool> {
+        let mask = (PAGE_SIZE as u64) - 1;
+        if pages.is_empty() || (va & mask) != 0 {
+            return Err(EINVAL);
+        }
+        let mut had_existing = false;
+        let mut idx = 0usize;
+        while idx < pages.len() {
+            if idx != 0 && shim::cond_resched_or_fatal() {
+                self.unmap_range(va, (idx as u64) * (PAGE_SIZE as u64));
+                return Err(EINTR);
+            }
+            let cur = va + (idx as u64) * (PAGE_SIZE as u64);
+            let l1 = ((cur >> L1_SHIFT) as usize) & (self.l1_count - 1);
+            let l2 = ((cur >> L2_SHIFT) as usize) & (PT_ENTRIES - 1);
+            let l3 = ((cur >> L3_SHIFT) as usize) & (PT_ENTRIES - 1);
+            let tbl = match self.get_l3(l1, l2, true) {
+                Ok(t) => t,
+                Err(e) => {
+                    if idx != 0 {
+                        self.unmap_range(va, (idx as u64) * (PAGE_SIZE as u64));
+                    }
+                    return Err(e);
+                }
+            };
+            let run = (PT_ENTRIES - l3).min(pages.len() - idx);
+            let mut newly_mapped = 0u16;
+            for j in 0..run {
+                let pa = pages[idx + j];
+                if (pa & mask) != 0 {
+                    if let Some(ref mut entry) = self.l2[l1] {
+                        entry.l3_mapped[l2] = entry.l3_mapped[l2].saturating_add(newly_mapped);
+                    }
+                    self.unmap_range(va, ((idx + j) as u64) * (PAGE_SIZE as u64));
+                    return Err(EINVAL);
+                }
+                let pte = encode_user_pte(pa, prot);
+                // SAFETY: `l3 + j < PT_ENTRIES` and `tbl` is a valid L3 page.
+                let old = unsafe { core::ptr::read_volatile(tbl.add(l3 + j)) };
+                // SAFETY: `l3 + j < PT_ENTRIES` and `tbl` is a valid L3 page.
+                unsafe { core::ptr::write_volatile(tbl.add(l3 + j), pte) };
+                if (old & PTE_VALID) == 0 {
+                    self.mapped_pages += 1;
+                    newly_mapped += 1;
+                } else {
+                    had_existing = true;
+                }
+            }
+            if newly_mapped != 0 {
+                if let Some(ref mut entry) = self.l2[l1] {
+                    entry.l3_mapped[l2] = entry.l3_mapped[l2].saturating_add(newly_mapped);
+                }
+            }
+            if self.clean_tables {
+                // SAFETY: `[l3 .. l3 + run)` lies within the L3 page.
+                shim::clean_range_nodsb(unsafe { tbl.add(l3).cast::<u8>() }, run * 8);
+            }
+            idx += run;
+        }
+        Ok(had_existing)
+    }
+
+    pub(crate) fn map_user_range(
+        &mut self,
+        va: u64,
+        phys: u64,
+        size: u64,
+        prot: u32,
+        single_page: bool,
+    ) -> Result<bool> {
+        let mask = (PAGE_SIZE as u64) - 1;
+        if size == 0 || (va & mask) != 0 || (size & mask) != 0 || (phys & mask) != 0 {
+            return Err(EINVAL);
+        }
+        let mut had_existing = false;
+        let total_pages = (size / (PAGE_SIZE as u64)) as usize;
+        let mut idx = 0usize;
+        while idx < total_pages {
+            if idx != 0 && shim::cond_resched_or_fatal() {
+                self.unmap_range(va, (idx as u64) * (PAGE_SIZE as u64));
+                return Err(EINTR);
+            }
+            let cur = va + (idx as u64) * (PAGE_SIZE as u64);
+            let l1 = ((cur >> L1_SHIFT) as usize) & (self.l1_count - 1);
+            let l2 = ((cur >> L2_SHIFT) as usize) & (PT_ENTRIES - 1);
+            let l3 = ((cur >> L3_SHIFT) as usize) & (PT_ENTRIES - 1);
+            let tbl = match self.get_l3(l1, l2, true) {
+                Ok(t) => t,
+                Err(e) => {
+                    if idx != 0 {
+                        self.unmap_range(va, (idx as u64) * (PAGE_SIZE as u64));
+                    }
+                    return Err(e);
+                }
+            };
+            let run = (PT_ENTRIES - l3).min(total_pages - idx);
+            let mut newly_mapped = 0u16;
+            for j in 0..run {
+                let pa = if single_page {
+                    phys
+                } else {
+                    phys + ((idx + j) as u64) * (PAGE_SIZE as u64)
+                };
+                let pte = encode_user_pte(pa, prot);
+                // SAFETY: `l3 + j < PT_ENTRIES` and `tbl` is a valid L3 page.
+                let old = unsafe { core::ptr::read_volatile(tbl.add(l3 + j)) };
+                // SAFETY: `l3 + j < PT_ENTRIES` and `tbl` is a valid L3 page.
+                unsafe { core::ptr::write_volatile(tbl.add(l3 + j), pte) };
+                if (old & PTE_VALID) == 0 {
+                    self.mapped_pages += 1;
+                    newly_mapped += 1;
+                } else {
+                    had_existing = true;
+                }
+            }
+            if newly_mapped != 0 {
+                if let Some(ref mut entry) = self.l2[l1] {
+                    entry.l3_mapped[l2] = entry.l3_mapped[l2].saturating_add(newly_mapped);
+                }
+            }
+            if self.clean_tables {
+                // SAFETY: `[l3 .. l3 + run)` lies within the L3 page.
+                shim::clean_range_nodsb(unsafe { tbl.add(l3).cast::<u8>() }, run * 8);
+            }
+            idx += run;
+        }
+        Ok(had_existing)
+    }
+
+    pub(crate) fn map_fw_range(&mut self, va: u64, phys: u64, size: u64, attrs: u64) -> Result {
+        let mask = (PAGE_SIZE as u64) - 1;
+        if size == 0 || (va & mask) != 0 || (size & mask) != 0 {
+            return Err(EINVAL);
+        }
+        let mut off = 0u64;
+        while off < size {
+            if let Err(e) = self.map_page_raw(va + off, encode_fw_pte(phys + off, attrs)) {
+                if off != 0 {
+                    self.unmap_range(va, off);
+                }
+                return Err(e);
+            }
+            off += PAGE_SIZE as u64;
+        }
+        shim::dsb_sy();
+        Ok(())
+    }
+
+    pub(crate) fn map_fw_pages(&mut self, va: u64, pages: &[u64], attrs: u64) -> Result {
+        let mask = (PAGE_SIZE as u64) - 1;
+        if pages.is_empty() || (va & mask) != 0 {
+            return Err(EINVAL);
+        }
+        for (i, &pa) in pages.iter().enumerate() {
+            let off = (i as u64) * (PAGE_SIZE as u64);
+            if let Err(e) = self.map_page_raw(va + off, encode_fw_pte(pa, attrs)) {
+                if off != 0 {
+                    self.unmap_range(va, off);
+                }
+                return Err(e);
+            }
+        }
+        shim::dsb_sy();
+        Ok(())
+    }
+
+    pub(crate) fn unmap_range(&mut self, va: u64, size: u64) -> u64 {
+        let mask = (PAGE_SIZE as u64) - 1;
+        if size == 0 || (va & mask) != 0 || (size & mask) != 0 {
+            return 0;
+        }
+        let total_pages = (size / (PAGE_SIZE as u64)) as usize;
+        let mut idx = 0usize;
+        let mut unmapped = 0u64;
+        while idx < total_pages {
+            if idx != 0 {
+                let _ = shim::cond_resched_or_fatal();
+            }
+            let cur = va + (idx as u64) * (PAGE_SIZE as u64);
+            let l1 = ((cur >> L1_SHIFT) as usize) & (self.l1_count - 1);
+            let l2 = ((cur >> L2_SHIFT) as usize) & (PT_ENTRIES - 1);
+            let l3 = ((cur >> L3_SHIFT) as usize) & (PT_ENTRIES - 1);
+            let run = (PT_ENTRIES - l3).min(total_pages - idx);
+            if let Ok(tbl) = self.get_l3(l1, l2, false) {
+                if !tbl.is_null() {
+                    let mut cleared = 0u16;
+                    for j in 0..run {
+                        // SAFETY: `l3 + j < PT_ENTRIES` and `tbl` is a valid L3 page.
+                        let old = unsafe { core::ptr::read_volatile(tbl.add(l3 + j)) };
+                        if (old & PTE_VALID) != 0 {
+                            // SAFETY: `l3 + j < PT_ENTRIES` and `tbl` is a valid L3 page.
+                            unsafe { core::ptr::write_volatile(tbl.add(l3 + j), 0) };
+                            self.mapped_pages = self.mapped_pages.saturating_sub(1);
+                            unmapped += 1;
+                            cleared += 1;
+                        }
+                    }
+                    if cleared != 0 {
+                        if self.clean_tables {
+                            // SAFETY: `[l3 .. l3 + run)` lies within the L3 page.
+                            shim::clean_range_nodsb(unsafe { tbl.add(l3).cast::<u8>() }, run * 8);
+                        }
+                        if let Some(ref mut entry) = self.l2[l1] {
+                            entry.l3_mapped[l2] = entry.l3_mapped[l2].saturating_sub(cleared);
+                            if entry.l3_mapped[l2] == 0 {
+                                let dma = entry.l3_dma[l2];
+                                if self.freed_pt.push((tbl.cast::<u8>(), dma), GFP_KERNEL).is_ok() {
+                                    // SAFETY: `l2 < PT_ENTRIES` and `entry.cpu` is a valid L2 page.
+                                    unsafe { core::ptr::write_volatile(entry.cpu.add(l2), 0) };
+                                    if self.clean_tables {
+                                        // SAFETY: inside L2 page.
+                                        shim::clean_range_nodsb(unsafe { entry.cpu.add(l2).cast::<u8>() }, 8);
+                                    }
+                                    entry.l3_cpu[l2] = core::ptr::null_mut();
+                                    entry.l3_dma[l2] = 0;
+                                    self.pt_pages = self.pt_pages.saturating_sub(1);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            idx += run;
+        }
+        unmapped
+    }
+
+    pub(crate) fn lookup(&self, va: u64) -> u64 {
+        let l1 = ((va >> L1_SHIFT) as usize) & (self.l1_count - 1);
+        let l2 = ((va >> L2_SHIFT) as usize) & (PT_ENTRIES - 1);
+        let l3 = ((va >> L3_SHIFT) as usize) & (PT_ENTRIES - 1);
+        let Some(ref entry) = self.l2[l1] else {
+            return 0;
+        };
+        let tbl = entry.l3_cpu[l2];
+        if tbl.is_null() {
+            return 0;
+        }
+        // SAFETY: `l3 < PT_ENTRIES` and `tbl` is a valid L3 page.
+        unsafe { core::ptr::read_volatile(tbl.add(l3)) }
+    }
+
+    pub(crate) fn clean_all(&self) {
+        for entry in self.l2.iter().flatten() {
+            for &tbl in entry.l3_cpu.iter() {
+                if !tbl.is_null() {
+                    shim::clean_range(tbl.cast::<u8>(), PAGE_SIZE);
+                }
+            }
+            if !entry.cpu.is_null() {
+                shim::clean_range(entry.cpu.cast::<u8>(), PAGE_SIZE);
+            }
+        }
+        if !self.l1_cpu.is_null() {
+            shim::clean_range(self.l1_cpu.cast::<u8>(), PAGE_SIZE);
+        }
+    }
+
+    pub(crate) fn l2_dma(&self, idx: usize) -> u64 {
+        self.l2.get(idx).and_then(|o| o.as_ref()).map_or(0, |e| e.dma)
+    }
+}
+
+impl Drop for PgTable {
+    fn drop(&mut self) {
+        let pending = core::mem::take(&mut self.freed_pt);
+        Self::free_pt_pages(self.dev, pending);
+        for slot in self.l2.iter_mut() {
+            if let Some(entry) = slot.take() {
+                for (i, &tbl) in entry.l3_cpu.iter().enumerate() {
+                    if !tbl.is_null() {
+                        shim::dma_free(self.dev, PAGE_SIZE, tbl.cast::<u8>(), entry.l3_dma[i]);
+                    }
+                }
+                if !entry.borrowed && !entry.cpu.is_null() {
+                    shim::dma_free(self.dev, PAGE_SIZE, entry.cpu.cast::<u8>(), entry.dma);
+                }
+            }
+        }
+        if !self.borrowed_l1 && !self.l1_cpu.is_null() {
+            shim::dma_free(self.dev, PAGE_SIZE, self.l1_cpu.cast::<u8>(), self.l1_dma);
+        }
+    }
+}
+
+/* =========================================================================
+ * UAT Controller (TTBAT, PPL Handoff, PublishedRoots Adoption, Coalesced TLBI)
+ * ========================================================================= */
+
+struct AsidState {
+    bitmap: u64,
+}
+
+#[pin_data(PinnedDrop)]
+pub(crate) struct Uat {
+    dev: *mut bindings::device,
+    spec: &'static ChipSpec,
+    _mem_ttbs: Option<ReservedRegion>,
+    _mem_handoff: Option<ReservedRegion>,
+    _mem_pagetables: Option<ReservedRegion>,
+    _mem_shared_l2: Option<ReservedRegion>,
+    pub(crate) dt_uat: [u8; 4],
+    ttbat_cpu: *mut TtbatEntry,
+    ttbat_dma: u64,
+    ttbat_from_dt: bool,
+    ttbat_is_wb: bool,
+    handoff_cpu: *mut UatHandoff,
+    handoff_dma: u64,
+    handoff_from_dt: bool,
+    handoff_is_wb: bool,
+    secondary_l1_cpu: *mut u64,
+    pagetables_phys: u64,
+    pagetables_size: u64,
+    pagetables_cpu: *mut u8,
+    pagetables_wb: bool,
+    pub(crate) zero_page_cpu: *mut u8,
+    pub(crate) zero_page_dma: u64,
+    pub(crate) scratch_page_cpu: *mut u8,
+    pub(crate) scratch_page_dma: u64,
+    #[pin]
+    asids: SpinLockIrq<AsidState>,
+    #[pin]
+    pub(crate) kernel_pt: Mutex<PgTable>,
+    #[pin]
+    pub(crate) kernel_lower_pt: Mutex<PgTable>,
+    pub(crate) tlbi_count: AtomicU64,
+}
+
+// SAFETY: Interior pointers are synchronized by `asids`, `kernel_pt`, `kernel_lower_pt`, or PPL lock.
+unsafe impl Send for Uat {}
+// SAFETY: Shared access uses fine-grained leaf locks and atomics.
+unsafe impl Sync for Uat {}
+
+impl Uat {
+    pub(crate) fn new(
+        dev: *mut bindings::device,
+        spec: &'static ChipSpec,
+    ) -> Result<kernel::sync::Arc<Self>> {
+        let mem_ttbs = ReservedRegion::map(dev, c"ttbs");
+        let mem_handoff = ReservedRegion::map(dev, c"handoff");
+        let mem_pagetables = ReservedRegion::map(dev, c"pagetables");
+        let mem_shared_l2 = ReservedRegion::map(dev, c"shared-l2");
+        let dt_uat = [
+            u8::from(mem_ttbs.is_some()),
+            u8::from(mem_handoff.is_some()),
+            u8::from(mem_pagetables.is_some()),
+            u8::from(mem_shared_l2.is_some()),
+        ];
+
+        let mut bitmap = 0u64;
+        for i in 0..MAX_ASIDS {
+            if (i as u32) < spec.first_user_asid || (i as u32) > spec.last_user_asid {
+                bitmap |= 1u64 << i;
+            }
+        }
+
+        let (ttbat_cpu, ttbat_dma, ttbat_from_dt, ttbat_is_wb) = if let Some(ref r) = mem_ttbs {
+            (r.cpu.cast::<TtbatEntry>(), r.phys, true, r.is_wb)
+        } else {
+            let (c, d) = shim::dma_alloc(dev, PAGE_SIZE).ok_or(ENOMEM)?;
+            (c.cast::<TtbatEntry>(), d, false, true)
+        };
+
+        let (handoff_cpu, handoff_dma, handoff_from_dt, handoff_is_wb) =
+            if let Some(ref r) = mem_handoff {
+                (r.cpu.cast::<UatHandoff>(), r.phys, true, r.is_wb)
+            } else {
+                let (c, d) = shim::dma_alloc(dev, PAGE_SIZE).ok_or(ENOMEM)?;
+                (c.cast::<UatHandoff>(), d, false, true)
+            };
+
+        let (zero_page_cpu, zero_page_dma) = shim::dma_alloc(dev, PAGE_SIZE).ok_or(ENOMEM)?;
+        let (scratch_page_cpu, scratch_page_dma) = shim::dma_alloc(dev, PAGE_SIZE).ok_or(ENOMEM)?;
+
+        let mut kpt = PgTable::new(dev, spec.ias_bits, spec.oas_bits)?;
+        let mut klpt = PgTable::new(dev, spec.ias_bits, spec.oas_bits)?;
+        if spec.is_m5_family() {
+            /* Pre-populate M5 kernel-lower top-level L2 links before firmware starts:
+             * entry 1 (0x10.. compact/pool), entry 7 (0x70.. descriptor/completion tables),
+             * and entry 8 (0x80.. canonical queue/ring arena). */
+            for idx in [1usize, 7, 8] {
+                klpt.prealloc_l2(idx)?;
+            }
+        }
+        let mut secondary_l1_cpu = core::ptr::null_mut();
+
+        if let Some(ref pt) = mem_pagetables {
+            let clear_start = if spec.uat_mode == UatMode::PublishedRoots { 3 } else { 2 };
+            kpt.adopt_l1(pt.cpu.cast::<u64>(), pt.phys, pt.is_wb);
+            for i in clear_start..kpt.l1_count {
+                // SAFETY: `i < kpt.l1_count` inside L1 page.
+                unsafe { core::ptr::write_volatile(kpt.l1_cpu.add(i), 0) };
+                // SAFETY: inside L1 page.
+                shim::clean_range(unsafe { kpt.l1_cpu.add(i).cast::<u8>() }, 8);
+            }
+            if spec.secondary_root_offset != 0
+                && pt.size >= spec.secondary_root_offset + (PAGE_SIZE as u64)
+            {
+                // SAFETY: bounds checked against `pt.size`.
+                secondary_l1_cpu = unsafe { pt.cpu.add(spec.secondary_root_offset as usize).cast::<u64>() };
+                for i in clear_start..kpt.l1_count {
+                    // SAFETY: inside secondary L1 page.
+                    unsafe { core::ptr::write_volatile(secondary_l1_cpu.add(i), 0) };
+                    // SAFETY: inside secondary L1 page.
+                    shim::clean_range(unsafe { secondary_l1_cpu.add(i).cast::<u8>() }, 8);
+                }
+            }
+        }
+
+        if let Some(ref sl2) = mem_shared_l2 {
+            if kpt.l1_count > 2 {
+                shim::zero_region(sl2.cpu, PAGE_SIZE, sl2.is_wb);
+                kpt.adopt_l2(2, sl2.cpu.cast::<u64>(), sl2.phys, false)?;
+                let pte = (sl2.phys & PTE_ADDR_MASK) | PTE_VALID | PTE_TABLE;
+                // SAFETY: `l1_count > 2`.
+                unsafe { core::ptr::write_volatile(kpt.l1_cpu.add(2), pte) };
+                shim::clean_range(sl2.cpu, PAGE_SIZE);
+                // SAFETY: inside L1 page.
+                shim::clean_range(unsafe { kpt.l1_cpu.add(2).cast::<u8>() }, 8);
+            }
+        } else if spec.uat_mode != UatMode::PublishedRoots && kpt.l1_count > 2 {
+            kpt.prealloc_l2(2)?;
+        }
+
+        if spec.uat_mode == UatMode::PublishedRoots && handoff_from_dt && !handoff_cpu.is_null() {
+            let h = handoff_cpu;
+            let init_slot: u32 = if spec.is_m5_family() { 0xffff } else { 0 };
+            let init_unk2: u8 = if spec.is_m5_family() { 1 } else { 0 };
+            // SAFETY: `handoff_cpu` maps the DT `handoff` reserved region (>= PAGE_SIZE).
+            unsafe {
+                core::ptr::write_volatile(&raw mut (*h).magic_ap, PPL_MAGIC_V2.to_le());
+                core::ptr::write_volatile(&raw mut (*h).cur_slot, init_slot.to_le());
+                core::ptr::write_volatile(&raw mut (*h).unk2, init_unk2);
+                core::ptr::write_volatile(&raw mut (*h).unk3, 0);
+                shim::zero_region(
+                    (&raw mut (*h).flush).cast::<u8>(),
+                    core::mem::size_of::<[UatFlushInfo; MAX_ASIDS + 1]>(),
+                    handoff_is_wb,
+                );
+                shim::clean_range(h.cast::<u8>(), core::mem::size_of::<UatHandoff>());
+                shim::dsb_sy();
+            }
+        }
+
+        shim::zero_region(
+            ttbat_cpu.cast::<u8>(),
+            MAX_ASIDS * core::mem::size_of::<TtbatEntry>(),
+            !ttbat_from_dt || ttbat_is_wb,
+        );
+        if spec.uat_mode != UatMode::PplHandoff || !handoff_from_dt {
+            // SAFETY: `ttbat_cpu` holds `MAX_ASIDS` entries.
+            unsafe {
+                core::ptr::write_volatile(&raw mut (*ttbat_cpu).ttb0, (klpt.l1_dma | PTE_VALID).to_le());
+                core::ptr::write_volatile(&raw mut (*ttbat_cpu).ttb1, (kpt.l1_dma | PTE_VALID).to_le());
+                if spec.uat_mode == UatMode::PublishedRoots {
+                    let e1 = ttbat_cpu.add(1);
+                    core::ptr::write_volatile(&raw mut (*e1).ttb0, (klpt.l1_dma | PTE_VALID | (1u64 << 48)).to_le());
+                    core::ptr::write_volatile(&raw mut (*e1).ttb1, (kpt.l1_dma | PTE_VALID | (1u64 << 48)).to_le());
+                }
+            }
+        }
+        shim::clean_range(ttbat_cpu.cast::<u8>(), PAGE_SIZE);
+        shim::tlbi_vmalle1os();
+
+        let (pt_phys, pt_size, pt_cpu, pt_wb) = mem_pagetables
+            .as_ref()
+            .map(|r| (r.phys, r.size, r.cpu, r.is_wb))
+            .unwrap_or((0, 0, core::ptr::null_mut(), false));
+
+        kernel::sync::Arc::pin_init(
+            pin_init!(Self {
+                dev,
+                spec,
+                _mem_ttbs: mem_ttbs,
+                _mem_handoff: mem_handoff,
+                _mem_pagetables: mem_pagetables,
+                _mem_shared_l2: mem_shared_l2,
+                dt_uat,
+                ttbat_cpu,
+                ttbat_dma,
+                ttbat_from_dt,
+                ttbat_is_wb,
+                handoff_cpu,
+                handoff_dma,
+                handoff_from_dt,
+                handoff_is_wb,
+                secondary_l1_cpu,
+                pagetables_phys: pt_phys,
+                pagetables_size: pt_size,
+                pagetables_cpu: pt_cpu,
+                pagetables_wb: pt_wb,
+                zero_page_cpu,
+                zero_page_dma,
+                scratch_page_cpu,
+                scratch_page_dma,
+                asids <- new_spinlock_irq!(AsidState { bitmap }),
+                kernel_pt <- new_mutex!(kpt),
+                kernel_lower_pt <- new_mutex!(klpt),
+                tlbi_count: AtomicU64::new(0),
+            }),
+            GFP_KERNEL,
+        )
+    }
+
+    pub(crate) fn map_kernel_fw_range(&self, va_rel: u64, phys: u64, size: u64, attrs: u64) -> Result {
+        self.kernel_pt.lock().map_fw_range(va_rel, phys, size, attrs)
+    }
+
+    pub(crate) fn map_kernel_fw_pages(&self, va_rel: u64, pages: &[u64], attrs: u64) -> Result {
+        self.kernel_pt.lock().map_fw_pages(va_rel, pages, attrs)
+    }
+
+    pub(crate) fn unmap_kernel_fw_range(&self, va_rel: u64, size: u64) {
+        let freed = {
+            let mut kpt = self.kernel_pt.lock();
+            let _ = kpt.unmap_range(va_rel, size);
+            shim::dsb_sy();
+            kpt.take_freed_pt()
+        };
+        if !freed.is_empty() {
+            self.tlbi_all();
+            PgTable::free_pt_pages(self.dev, freed);
+        }
+    }
+
+    pub(crate) fn map_lower_fw_range(&self, va: u64, phys: u64, size: u64, attrs: u64) -> Result {
+        self.kernel_lower_pt.lock().map_fw_range(va, phys, size, attrs)
+    }
+
+    pub(crate) fn map_lower_fw_pages(&self, va: u64, pages: &[u64], attrs: u64) -> Result {
+        self.kernel_lower_pt.lock().map_fw_pages(va, pages, attrs)
+    }
+
+    pub(crate) fn unmap_lower_fw_range(&self, va: u64, size: u64) {
+        let freed = {
+            let mut klpt = self.kernel_lower_pt.lock();
+            let _ = klpt.unmap_range(va, size);
+            shim::dsb_sy();
+            klpt.take_freed_pt()
+        };
+        self.tlbi_all();
+        PgTable::free_pt_pages(self.dev, freed);
+    }
+
+    fn ppl_magic(&self) -> u64 {
+        let mut ver = [0u32; 1];
+        if shim::of_read_u32_array(self.dev, c"apple,g16-handoff-version", &mut ver) == 0
+            && ver[0] >= 2
+        {
+            return PPL_MAGIC_V3;
+        }
+        if self.spec.gpu_gen >= 15 { PPL_MAGIC_V3 } else { PPL_MAGIC_V2 }
+    }
+
+    fn ppl_lock(&self) -> bool {
+        if !self.handoff_from_dt || self.handoff_cpu.is_null() {
+            return true;
+        }
+        let h = self.handoff_cpu;
+        // SAFETY: `handoff_cpu` is a valid mapped handoff structure.
+        unsafe {
+            core::ptr::write_volatile(&raw mut (*h).lock_ap, 1);
+            if self.handoff_is_wb {
+                shim::clean_range((&raw const (*h).lock_ap).cast::<u8>(), 64);
+            }
+            shim::dsb_sy();
+            for _ in 0..200_000 {
+                if self.handoff_is_wb {
+                    shim::flush_inval_range((&raw const (*h).lock_fw).cast::<u8>(), 64);
+                }
+                if core::ptr::read_volatile(&raw const (*h).lock_fw) == 0 {
+                    shim::dsb_sy();
+                    return true;
+                }
+                if u32::from_le(core::ptr::read_volatile(&raw const (*h).turn)) != 0 {
+                    core::ptr::write_volatile(&raw mut (*h).lock_ap, 0);
+                    if self.handoff_is_wb {
+                        shim::clean_range((&raw const (*h).lock_ap).cast::<u8>(), 64);
+                    }
+                    shim::dsb_sy();
+                    let mut spins = 0u32;
+                    while u32::from_le(core::ptr::read_volatile(&raw const (*h).turn)) != 0 {
+                        if self.handoff_is_wb {
+                            shim::flush_inval_range((&raw const (*h).turn).cast::<u8>(), 64);
+                        }
+                        spins += 1;
+                        if spins > 200_000 {
+                            return false;
+                        }
+                        core::hint::spin_loop();
+                    }
+                    core::ptr::write_volatile(&raw mut (*h).lock_ap, 1);
+                    if self.handoff_is_wb {
+                        shim::clean_range((&raw const (*h).lock_ap).cast::<u8>(), 64);
+                    }
+                    shim::dsb_sy();
+                }
+                core::hint::spin_loop();
+            }
+            core::ptr::write_volatile(&raw mut (*h).lock_ap, 0);
+            if self.handoff_is_wb {
+                shim::clean_range((&raw const (*h).lock_ap).cast::<u8>(), 64);
+            }
+        }
+        false
+    }
+
+    fn ppl_unlock(&self) {
+        if !self.handoff_from_dt || self.handoff_cpu.is_null() {
+            return;
+        }
+        let h = self.handoff_cpu;
+        // SAFETY: `handoff_cpu` is a valid mapped handoff structure.
+        unsafe {
+            shim::dsb_sy();
+            core::ptr::write_volatile(&raw mut (*h).turn, 1u32.to_le());
+            core::ptr::write_volatile(&raw mut (*h).lock_ap, 0);
+            if self.handoff_is_wb {
+                shim::clean_range((&raw const (*h).lock_ap).cast::<u8>(), 64);
+            }
+            shim::dsb_sy();
+        }
+    }
+
+    /// Classic 27.2 pre-RUN PPL V3 + L1[2] + TTBAT[0] publication.
+    pub(crate) fn pre_run_ppl_bootstrap(&self) {
+        let kpt = self.kernel_pt.lock();
+        let klpt = self.kernel_lower_pt.lock();
+        kpt.clean_all();
+        klpt.clean_all();
+
+        if self.handoff_from_dt && !self.handoff_cpu.is_null() {
+            let h = self.handoff_cpu;
+            let magic = self.ppl_magic();
+            // SAFETY: `handoff_cpu` is valid for writes.
+            unsafe {
+                core::ptr::write_volatile(&raw mut (*h).magic_fw, 0);
+                core::ptr::write_volatile(&raw mut (*h).magic_ap, magic.to_le());
+                core::ptr::write_volatile(&raw mut (*h).lock_ap, 0);
+                core::ptr::write_volatile(&raw mut (*h).lock_fw, 0);
+                core::ptr::write_volatile(&raw mut (*h).turn, 0);
+                core::ptr::write_volatile(&raw mut (*h).cur_slot, 0xffffu32.to_le());
+                core::ptr::write_volatile(&raw mut (*h).unk2, 1);
+                shim::zero_region(
+                    (&raw mut (*h).flush).cast::<u8>(),
+                    core::mem::size_of::<[UatFlushInfo; MAX_ASIDS + 1]>(),
+                    self.handoff_is_wb,
+                );
+                core::ptr::write_volatile(&raw mut (*h).unk3, 0);
+                if self.handoff_is_wb {
+                    shim::clean_range(h.cast::<u8>(), core::mem::size_of::<UatHandoff>());
+                }
+                shim::dsb_sy();
+            }
+        }
+
+        let l2_dma = kpt.l2_dma(2);
+        if kpt.l1_count > 2 && l2_dma != 0 {
+            let pte = (l2_dma & PTE_ADDR_MASK) | PTE_VALID | PTE_TABLE;
+            // SAFETY: `l1_count > 2`.
+            unsafe { core::ptr::write_volatile(kpt.l1_cpu.add(2), pte) };
+            shim::clean_range(kpt.l1_cpu.cast::<u8>(), PAGE_SIZE);
+        }
+
+        // SAFETY: `ttbat_cpu` is valid for slot 0.
+        unsafe {
+            core::ptr::write_volatile(&raw mut (*self.ttbat_cpu).ttb0, (klpt.l1_dma | PTE_VALID).to_le());
+            core::ptr::write_volatile(&raw mut (*self.ttbat_cpu).ttb1, (kpt.l1_dma | PTE_VALID).to_le());
+        }
+        shim::clean_range(self.ttbat_cpu.cast::<u8>(), PAGE_SIZE);
+        shim::tlbi_vmalle1os();
+    }
+
+    pub(crate) fn await_ppl_magic(&self) -> Result<(u64, [u64; 3])> {
+        if !self.handoff_from_dt || self.handoff_cpu.is_null() {
+            return Ok((0, [0; 3]));
+        }
+        let h = self.handoff_cpu;
+        let magic = self.ppl_magic();
+        let mut fw_magic = 0u64;
+
+        for _ in 0..2000 {
+            if self.handoff_is_wb {
+                // SAFETY: inside handoff page.
+                shim::flush_inval_range(unsafe { (&raw const (*h).magic_fw).cast::<u8>() }, 64);
+            }
+            // SAFETY: valid handoff struct.
+            fw_magic = u64::from_le(unsafe { core::ptr::read_volatile(&raw const (*h).magic_fw) });
+            if fw_magic == PPL_MAGIC_V2 || fw_magic == PPL_MAGIC_V3 {
+                if fw_magic != magic {
+                    // SAFETY: valid handoff struct.
+                    unsafe { core::ptr::write_volatile(&raw mut (*h).magic_ap, fw_magic.to_le()) };
+                    if self.handoff_is_wb {
+                        // SAFETY: inside handoff page.
+                        shim::clean_range(unsafe { (&raw const (*h).magic_ap).cast::<u8>() }, 64);
+                    }
+                    shim::dsb_sy();
+                }
+                let kpt = self.kernel_pt.lock();
+                if kpt.l1_is_wb {
+                    shim::flush_inval_range(kpt.l1_cpu.cast::<u8>(), 24);
+                }
+                // SAFETY: `l1_count >= 3` on 42-bit / 39-bit UAT.
+                let r = unsafe {
+                    [
+                        core::ptr::read_volatile(kpt.l1_cpu),
+                        core::ptr::read_volatile(kpt.l1_cpu.add(1)),
+                        core::ptr::read_volatile(kpt.l1_cpu.add(2)),
+                    ]
+                };
+                return Ok((fw_magic, r));
+            }
+            kernel::time::delay::fsleep(kernel::time::Delta::from_micros(500));
+        }
+        let _ = fw_magic;
+        Err(ETIMEDOUT)
+    }
+
+    /// PublishedRoots post-wake adoption of firmware's L1[2] L2 table + dual-ASC mirror.
+    pub(crate) fn post_wake_adopt_published_roots(&self) -> Result<([u64; 3], u64)> {
+        let mut kpt = self.kernel_pt.lock();
+        if !self.pagetables_cpu.is_null() && self.pagetables_wb {
+            shim::flush_inval_range(self.pagetables_cpu, self.pagetables_size as usize);
+        } else if kpt.l1_is_wb {
+            shim::flush_inval_range(kpt.l1_cpu.cast::<u8>(), PAGE_SIZE);
+        }
+
+        // SAFETY: `l1_count >= 3`.
+        let roots = unsafe {
+            [
+                core::ptr::read_volatile(kpt.l1_cpu),
+                core::ptr::read_volatile(kpt.l1_cpu.add(1)),
+                core::ptr::read_volatile(kpt.l1_cpu.add(2)),
+            ]
+        };
+
+        if kpt.l1_count > 2 && (roots[2] & (PTE_VALID | PTE_TABLE)) == (PTE_VALID | PTE_TABLE) {
+            let fw_l2_pa = roots[2] & PTE_ADDR_MASK;
+            let fw_l2_cpu = if self.pagetables_phys != 0
+                && fw_l2_pa >= self.pagetables_phys
+                && fw_l2_pa + (PAGE_SIZE as u64) <= self.pagetables_phys + self.pagetables_size
+            {
+                let off = (fw_l2_pa - self.pagetables_phys) as usize;
+                // SAFETY: offset is verified within `pagetables_size`.
+                unsafe { self.pagetables_cpu.add(off).cast::<u64>() }
+            } else {
+                let mapped = shim::memremap(fw_l2_pa, PAGE_SIZE, self.pagetables_wb);
+                if mapped.is_null() {
+                    return Err(ENOMEM);
+                }
+                mapped.cast::<u64>()
+            };
+            kpt.adopt_l2(2, fw_l2_cpu, fw_l2_pa, true)?;
+        }
+
+        for i in 3..kpt.l1_count {
+            // SAFETY: inside L1 page.
+            unsafe { core::ptr::write_volatile(kpt.l1_cpu.add(i), 0) };
+        }
+        shim::clean_range(kpt.l1_cpu.cast::<u8>(), PAGE_SIZE);
+        let fw_l2 = kpt.l2_dma(2);
+        drop(kpt);
+        self.sync_and_mirror();
+        Ok((roots, fw_l2))
+    }
+
+    pub(crate) fn sync_and_mirror(&self) {
+        let kpt = self.kernel_pt.lock();
+        let klpt = self.kernel_lower_pt.lock();
+        kpt.clean_all();
+        klpt.clean_all();
+
+        if !self.secondary_l1_cpu.is_null() && !kpt.l1_cpu.is_null() {
+            for i in 2..kpt.l1_count {
+                // SAFETY: both primary and secondary L1 tables have `l1_count` entries.
+                unsafe {
+                    let e = core::ptr::read_volatile(kpt.l1_cpu.add(i));
+                    core::ptr::write_volatile(self.secondary_l1_cpu.add(i), e);
+                }
+            }
+            shim::clean_range(self.secondary_l1_cpu.cast::<u8>(), PAGE_SIZE);
+        }
+        shim::clean_range(self.ttbat_cpu.cast::<u8>(), PAGE_SIZE);
+        shim::tlbi_vmalle1os();
+    }
+
+    pub(crate) fn alloc_asid(&self, ttb0_dma: u64) -> Result<u32> {
+        let slot = {
+            let mut g = self.asids.lock();
+            let free = (!g.bitmap).trailing_zeros() as usize;
+            if free >= MAX_ASIDS {
+                return Err(ENOSPC);
+            }
+            g.bitmap |= 1u64 << free;
+            free
+        };
+
+        let ttb1_val = if self.spec.has_flag(crate::chip::CHIP_F_MAP_KERN_TO_USER)
+            || self.spec.uat_mode == UatMode::PublishedRoots
+        {
+            let kpt_dma = self.kernel_pt.lock().l1_dma;
+            kpt_dma | PTE_VALID | ((slot as u64) << 48)
+        } else {
+            0
+        };
+
+        let use_ppl = self.spec.uat_mode == UatMode::PplHandoff && self.handoff_from_dt;
+        if use_ppl && !self.ppl_lock() {
+            self.asids.lock().bitmap &= !(1u64 << slot);
+            return Err(ETIMEDOUT);
+        }
+        // SAFETY: `slot < MAX_ASIDS` and `ttbat_cpu` holds `MAX_ASIDS` entries.
+        unsafe {
+            let e = self.ttbat_cpu.add(slot);
+            core::ptr::write_volatile(
+                &raw mut (*e).ttb0,
+                (ttb0_dma | PTE_VALID | ((slot as u64) << 48)).to_le(),
+            );
+            core::ptr::write_volatile(&raw mut (*e).ttb1, ttb1_val.to_le());
+            shim::clean_range(e.cast::<u8>(), core::mem::size_of::<TtbatEntry>());
+            shim::dsb_sy();
+        }
+        if use_ppl {
+            self.ppl_unlock();
+        }
+        self.tlbi_asid(slot as u32);
+        Ok(slot as u32)
+    }
+
+    pub(crate) fn free_asid(&self, asid: u32) {
+        if asid < self.spec.first_user_asid || asid > self.spec.last_user_asid {
+            return;
+        }
+        let slot = asid as usize;
+        let use_ppl = self.spec.uat_mode == UatMode::PplHandoff && self.handoff_from_dt;
+        if use_ppl && !self.ppl_lock() {
+            /* Do not modify TTBAT or recycle this ASID without holding the firmware handoff lock. */
+            return;
+        }
+        // SAFETY: `slot < MAX_ASIDS`.
+        unsafe {
+            let e = self.ttbat_cpu.add(slot);
+            core::ptr::write_volatile(&raw mut (*e).ttb0, 0);
+            core::ptr::write_volatile(&raw mut (*e).ttb1, 0);
+            shim::clean_range(e.cast::<u8>(), core::mem::size_of::<TtbatEntry>());
+            shim::dsb_sy();
+        }
+        if use_ppl {
+            self.ppl_unlock();
+        }
+        self.asids.lock().bitmap &= !(1u64 << slot);
+        self.tlbi_asid(asid);
+    }
+
+    /// Diagnostic readback of TTBAT slot `asid` and handoff `(cur_slot, unk2)`.
+    pub(crate) fn diag_slot_state(&self, asid: u32) -> (u64, u64, u32, u8) {
+        let (t0, t1) = if (asid as usize) < MAX_ASIDS && !self.ttbat_cpu.is_null() {
+            // SAFETY: `asid < MAX_ASIDS` inside `ttbat_cpu`.
+            unsafe {
+                let e = self.ttbat_cpu.add(asid as usize);
+                shim::flush_inval_range(e.cast::<u8>(), core::mem::size_of::<TtbatEntry>());
+                (
+                    u64::from_le(core::ptr::read_volatile(&raw const (*e).ttb0)),
+                    u64::from_le(core::ptr::read_volatile(&raw const (*e).ttb1)),
+                )
+            }
+        } else {
+            (0, 0)
+        };
+        let (hs, hu) = if !self.handoff_cpu.is_null() {
+            // SAFETY: valid handoff mapping.
+            unsafe {
+                shim::flush_inval_range(
+                    self.handoff_cpu.cast::<u8>(),
+                    core::mem::size_of::<UatHandoff>(),
+                );
+                (
+                    u32::from_le(core::ptr::read_volatile(&raw const (*self.handoff_cpu).cur_slot)),
+                    core::ptr::read_volatile(&raw const (*self.handoff_cpu).unk2),
+                )
+            }
+        } else {
+            (0, 0)
+        };
+        (t0, t1, hs, hu)
+    }
+
+    #[inline]
+    pub(crate) fn tlbi_all(&self) {
+        self.tlbi_count.fetch_add(1, Ordering::Relaxed);
+        shim::tlbi_vmalle1os();
+    }
+
+    #[inline]
+    pub(crate) fn tlbi_asid(&self, asid: u32) {
+        self.tlbi_count.fetch_add(1, Ordering::Relaxed);
+        shim::tlbi_aside1os(asid);
+    }
+
+    pub(crate) fn tlbi_range(&self, asid: u32, va: u64, size: u64) {
+        self.tlbi_count.fetch_add(1, Ordering::Relaxed);
+        let pages = size >> PAGE_SHIFT;
+        if self.spec.has_flag(crate::chip::CHIP_F_PAGE_TLBI) {
+            if pages >= 64 {
+                shim::tlbi_aside1os(asid);
+                return;
+            }
+            shim::dsb_sy();
+            let mut off = 0u64;
+            while off < size {
+                shim::tlbi_vae1os(asid, va + off);
+                off += PAGE_SIZE as u64;
+            }
+            shim::dsb_sy();
+        } else {
+            if pages >= 2048 {
+                shim::tlbi_aside1os(asid);
+                return;
+            }
+            shim::tlbi_rvae1os_range(asid, va, size);
+        }
+    }
+}
+
+#[pinned_drop]
+impl PinnedDrop for Uat {
+    fn drop(self: Pin<&mut Self>) {
+        shim::dma_free(self.dev, PAGE_SIZE, self.zero_page_cpu, self.zero_page_dma);
+        if !self.handoff_from_dt {
+            shim::dma_free(self.dev, PAGE_SIZE, self.handoff_cpu.cast::<u8>(), self.handoff_dma);
+        }
+        if !self.ttbat_from_dt {
+            shim::dma_free(self.dev, PAGE_SIZE, self.ttbat_cpu.cast::<u8>(), self.ttbat_dma);
+        }
+    }
+}

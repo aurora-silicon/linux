@@ -1,0 +1,1778 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Minimal C FFI glue for kernel helpers without direct Rust bindings.
+ * All driver state, locking, scheduling, ABI, and security logic live in Rust.
+ *
+ * Copyright (C) Aurora Silicon Contributors
+ */
+
+#include <linux/atomic.h>
+#include <linux/delay.h>
+#include <linux/device.h>
+#include <linux/dma-fence.h>
+#include <linux/dma-fence-array.h>
+#include <linux/dma-mapping.h>
+#include <linux/io.h>
+#include <linux/jiffies.h>
+#include <linux/mm.h>
+#include <linux/of.h>
+#include <linux/of_address.h>
+#include <linux/of_reserved_mem.h>
+#include <linux/platform_device.h>
+#include <linux/pm_domain.h>
+#include <linux/pm_runtime.h>
+#include <linux/scatterlist.h>
+#include <linux/sched.h>
+#include <linux/sched/signal.h>
+#include <linux/slab.h>
+#include <linux/spinlock.h>
+#include <linux/soc/apple/clpc.h>
+#include <linux/soc/apple/mailbox.h>
+#include <linux/soc/apple/pmgr-misc.h>
+#include <linux/soc/apple/rtkit.h>
+#include <linux/vmalloc.h>
+#include <linux/workqueue.h>
+#include <drm/drm_gem.h>
+#include <drm/drm_gem_shmem_helper.h>
+
+#ifdef CONFIG_ARM64
+#include <asm/arch_timer.h>
+#endif
+
+#if IS_REACHABLE(CONFIG_APPLE_PMP)
+#include <linux/soc/apple/pmp-display.h>
+#endif
+#if IS_REACHABLE(CONFIG_APPLE_PMP_REPORT)
+#include <linux/soc/apple/pmp-report.h>
+#endif
+
+#define AURORA_MAX_PDS 8
+
+struct aurora_pm_ctx {
+	struct device *dev;
+	int count;
+	bool is_classic;
+	bool rpm_active;
+	struct device *pds[AURORA_MAX_PDS];
+	struct device_link *links[AURORA_MAX_PDS];
+	struct device_node *pmp_report_np;
+	bool pmp_report_active;
+};
+
+struct aurora_pm_ctx *aurora_shim_pm_attach(struct device *dev,
+					    bool is_classic, bool prepare_pmp);
+void aurora_shim_pm_post_fw_ready(struct aurora_pm_ctx *ctx);
+void aurora_shim_pm_detach(struct aurora_pm_ctx *ctx);
+int aurora_shim_of_mem_region(struct device *dev, const char *name,
+			      u64 *phys_out, u64 *size_out, void **cpu_out,
+			      bool *is_wb_out);
+void *aurora_shim_memremap(u64 phys, size_t size, bool is_wb);
+void aurora_shim_mem_unmap(void *cpu, bool is_wb);
+void *aurora_shim_ioremap_res(struct platform_device *pdev, int idx,
+			      const char *name, u64 *phys_out, u64 *size_out);
+void aurora_shim_iounmap(void *base);
+void *aurora_shim_dma_alloc(struct device *dev, size_t size, u64 *dma_out);
+void *aurora_shim_pt_alloc(struct device *dev, u64 *dma_out);
+void aurora_shim_dma_free(struct device *dev, size_t size, void *cpu, u64 dma);
+bool aurora_shim_cond_resched_or_fatal(void);
+void *aurora_shim_fw_alloc(struct device *dev, size_t size, u64 *pages_out,
+			   size_t max_pages, void **handle_out);
+void *aurora_shim_fw_alloc_wc(struct device *dev, size_t size, u64 *pages_out,
+			      size_t max_pages, void **handle_out);
+void aurora_shim_fw_free(void *handle);
+void *aurora_shim_work_alloc(void (*fn)(void *), void *ctx);
+bool aurora_shim_work_queue(void *work_ctx);
+void aurora_shim_work_destroy(void *work_ctx);
+void *aurora_shim_gem_vmap(struct drm_gem_object *obj, void **cookie_out);
+void aurora_shim_gem_vunmap(struct drm_gem_object *obj, void *cookie);
+void aurora_shim_clean_range(const void *addr, size_t len);
+void aurora_shim_clean_range_nodsb(const void *addr, size_t len);
+void aurora_shim_flush_inval_range(const void *addr, size_t len);
+void aurora_shim_flush_inval_range_nodsb(const void *addr, size_t len);
+void aurora_shim_dsb_sy(void);
+bool aurora_shim_fence_is_signaled(struct dma_fence *fence);
+struct dma_fence *aurora_shim_fence_combine(struct dma_fence *a,
+					    struct dma_fence *b);
+void aurora_shim_tlbi_vmalle1os(void);
+void aurora_shim_tlbi_aside1os(u32 asid);
+void aurora_shim_tlbi_vae1os(u32 asid, u64 va);
+void aurora_shim_tlbi_rvae1os_range(u32 asid, u64 va, u64 size);
+void aurora_shim_zero_wc(void *ptr, size_t len);
+struct apple_mbox *aurora_shim_mbox_get(struct device *dev, int idx);
+int aurora_shim_mbox_start_cpu(struct apple_mbox *mbox);
+bool aurora_shim_mbox_stop_cpu(struct apple_mbox *mbox);
+int aurora_shim_rtkit_boot_with_log(struct apple_rtkit *rtk, u64 log_msg,
+				    const atomic_t *shmem_ready,
+				    const atomic_t *crashed);
+u64 aurora_shim_sys_ram_bytes(void);
+u64 aurora_shim_timer_freq(void);
+u64 aurora_shim_timer_counter(void);
+int aurora_shim_of_read_u32_array(struct device *dev, const char *prop,
+				  u32 *out, size_t count);
+struct aurora_clpc_ctx;
+int aurora_shim_of_read_opps(struct device *dev, u32 *freq_mhz, u32 *volt_mv,
+			     u32 *sram_mv, u32 *volt1_mv, u32 *sram1_mv,
+			     u32 *lanes_out, size_t max_count);
+int aurora_shim_of_read_aux_opps(struct device *dev, u32 *freq_mhz,
+				 u32 *volt0_mv, u32 *volt1_mv,
+				 u32 *sram_floor_mv_out, u32 *lanes_out,
+				 size_t max_count);
+int aurora_shim_clpc_get(struct device *dev, struct aurora_clpc_ctx **out);
+bool aurora_shim_clpc_has_gpu(const struct aurora_clpc_ctx *ctx);
+void aurora_shim_clpc_set_effort(struct aurora_clpc_ctx *ctx, void *effort_ptr);
+void aurora_shim_clpc_poke(struct aurora_clpc_ctx *ctx);
+void aurora_shim_clpc_put(struct aurora_clpc_ctx *ctx);
+int aurora_shim_userptr_pin(struct device *dev, u64 userptr, u64 size,
+			    bool readonly, struct page ***pages_out,
+			    unsigned long *nr_pages_out,
+			    struct sg_table **sgt_out);
+void aurora_shim_userptr_unpin(struct device *dev, struct page **pages,
+			       unsigned long nr_pages, struct sg_table *sgt,
+			       bool readonly);
+int aurora_shim_sgt_iter_pages(struct sg_table *sgt, u64 *phys_out,
+			       size_t max_pages);
+void aurora_shim_gem_set_ro_mmap(struct drm_gem_object *obj);
+int aurora_shim_vma_allow(struct drm_gem_object *obj, struct drm_file *file);
+void aurora_shim_vma_revoke(struct drm_gem_object *obj, struct drm_file *file);
+
+static int aurora_ro_gem_mmap(struct drm_gem_object *obj,
+			      struct vm_area_struct *vma)
+{
+	if (vma->vm_flags & VM_WRITE)
+		return -EACCES;
+	vm_flags_clear(vma, VM_MAYWRITE);
+	return drm_gem_shmem_object_mmap(obj, vma);
+}
+
+static struct drm_gem_object_funcs aurora_ro_shmem_funcs;
+static bool aurora_ro_funcs_ready;
+static DEFINE_SPINLOCK(aurora_ro_funcs_lock);
+
+void aurora_shim_gem_set_ro_mmap(struct drm_gem_object *obj)
+{
+	if (!obj || !obj->funcs)
+		return;
+	if (!smp_load_acquire(&aurora_ro_funcs_ready)) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&aurora_ro_funcs_lock, flags);
+		if (!aurora_ro_funcs_ready) {
+			aurora_ro_shmem_funcs = *obj->funcs;
+			aurora_ro_shmem_funcs.mmap = aurora_ro_gem_mmap;
+			smp_store_release(&aurora_ro_funcs_ready, true);
+		}
+		spin_unlock_irqrestore(&aurora_ro_funcs_lock, flags);
+	}
+	obj->funcs = &aurora_ro_shmem_funcs;
+}
+
+int aurora_shim_vma_allow(struct drm_gem_object *obj, struct drm_file *file)
+{
+	if (!obj || !file)
+		return -EINVAL;
+	return drm_vma_node_allow(&obj->vma_node, file);
+}
+
+void aurora_shim_vma_revoke(struct drm_gem_object *obj, struct drm_file *file)
+{
+	if (obj && file)
+		drm_vma_node_revoke(&obj->vma_node, file);
+}
+
+struct aurora_pm_ctx *aurora_shim_pm_attach(struct device *dev,
+					    bool is_classic, bool prepare_pmp)
+{
+	struct aurora_pm_ctx *ctx;
+	int i, n, ret;
+
+	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+	if (!ctx)
+		return ERR_PTR(-ENOMEM);
+	ctx->dev = dev;
+	ctx->is_classic = is_classic;
+
+	n = dev ? of_count_phandle_with_args(dev->of_node, "power-domains",
+					     "#power-domain-cells") : 0;
+	if (n > 1) {
+		if (n > AURORA_MAX_PDS)
+			n = AURORA_MAX_PDS;
+		for (i = 0; i < n; i++) {
+			struct device *pd = dev_pm_domain_attach_by_id(dev, i);
+
+			if (IS_ERR(pd)) {
+				ret = PTR_ERR(pd);
+				goto err;
+			}
+			ctx->pds[i] = pd;
+			ctx->links[i] = device_link_add(
+				dev, pd,
+				DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME |
+				DL_FLAG_RPM_ACTIVE);
+			if (!ctx->links[i]) {
+				ret = -ENODEV;
+				goto err;
+			}
+			ctx->count = i + 1;
+		}
+	}
+
+	if (dev) {
+		if (is_classic) {
+			/* Match G15/G16 active-hold sequence on Classic 27.2 */
+			pm_runtime_get_noresume(dev);
+			pm_runtime_set_active(dev);
+			pm_runtime_enable(dev);
+			ctx->rpm_active = true;
+		} else {
+			pm_runtime_enable(dev);
+			ret = pm_runtime_resume_and_get(dev);
+			if (ret < 0 && ret != -EACCES && ret != -ENOSYS) {
+				pm_runtime_disable(dev);
+				goto err;
+			}
+			ctx->rpm_active = true;
+		}
+	}
+
+#if IS_REACHABLE(CONFIG_APPLE_PMP_REPORT)
+	if (dev && dev->of_node) {
+		ctx->pmp_report_np = of_parse_phandle(dev->of_node,
+						      "apple,pmp-report-entry", 0);
+		/* On non-Classic chips request immediately; Classic defers until post-FW-ready */
+		if (ctx->pmp_report_np && !is_classic) {
+			if (!apple_pmp_report_entry_request(ctx->pmp_report_np, true))
+				ctx->pmp_report_active = true;
+		}
+	}
+#endif
+
+#if IS_REACHABLE(CONFIG_APPLE_PMP)
+	if (dev && prepare_pmp) {
+		ret = apple_pmp_j713_gpu_prepare(dev);
+		if (ret == -EPROBE_DEFER)
+			goto err;
+	}
+#endif
+
+	return ctx;
+
+err:
+	aurora_shim_pm_detach(ctx);
+	return ERR_PTR(ret);
+}
+
+void aurora_shim_pm_post_fw_ready(struct aurora_pm_ctx *ctx)
+{
+	if (!ctx)
+		return;
+#if IS_REACHABLE(CONFIG_APPLE_PMP_REPORT)
+	if (ctx->pmp_report_np && !ctx->pmp_report_active) {
+		if (!apple_pmp_report_entry_request(ctx->pmp_report_np, true))
+			ctx->pmp_report_active = true;
+	}
+#endif
+}
+
+void aurora_shim_pm_detach(struct aurora_pm_ctx *ctx)
+{
+	int i;
+
+	if (!ctx)
+		return;
+#if IS_REACHABLE(CONFIG_APPLE_PMP_REPORT)
+	if (ctx->pmp_report_np) {
+		if (ctx->pmp_report_active)
+			apple_pmp_report_entry_request(ctx->pmp_report_np, false);
+		of_node_put(ctx->pmp_report_np);
+		ctx->pmp_report_np = NULL;
+	}
+#endif
+	if (ctx->dev && ctx->rpm_active) {
+		ctx->rpm_active = false;
+		if (ctx->is_classic)
+			pm_runtime_put_noidle(ctx->dev);
+		else
+			pm_runtime_put_sync(ctx->dev);
+		pm_runtime_disable(ctx->dev);
+	}
+	for (i = ctx->count - 1; i >= 0; i--) {
+		if (ctx->links[i])
+			device_link_del(ctx->links[i]);
+		if (ctx->pds[i])
+			dev_pm_domain_detach(ctx->pds[i], true);
+	}
+	kfree(ctx);
+}
+
+int aurora_shim_of_mem_region(struct device *dev, const char *name,
+			      u64 *phys_out, u64 *size_out, void **cpu_out,
+			      bool *is_wb_out)
+{
+	struct device_node *np;
+	struct reserved_mem *rmem;
+	struct resource res;
+	int idx;
+	u64 phys, size;
+	bool no_map;
+	void *cpu;
+
+	if (!dev || !dev->of_node)
+		return -ENODEV;
+
+	idx = of_property_match_string(dev->of_node, "memory-region-names", name);
+	if (idx < 0)
+		return -ENOENT;
+
+	np = of_parse_phandle(dev->of_node, "memory-region", idx);
+	if (!np)
+		return -ENOENT;
+
+	no_map = of_property_read_bool(np, "no-map");
+	rmem = of_reserved_mem_lookup(np);
+	if (rmem) {
+		phys = rmem->base;
+		size = rmem->size;
+	} else if (!of_address_to_resource(np, 0, &res)) {
+		phys = res.start;
+		size = resource_size(&res);
+	} else {
+		of_node_put(np);
+		return -EINVAL;
+	}
+	of_node_put(np);
+
+	if (!size)
+		return -EINVAL;
+
+	if (no_map)
+		cpu = memremap(phys, size, MEMREMAP_WC);
+	else
+		cpu = memremap(phys, size, MEMREMAP_WB);
+	if (!cpu)
+		return -ENOMEM;
+
+	*phys_out = phys;
+	*size_out = size;
+	*cpu_out = cpu;
+	*is_wb_out = !no_map;
+	return 0;
+}
+
+void *aurora_shim_memremap(u64 phys, size_t size, bool is_wb)
+{
+	return memremap(phys, size, is_wb ? MEMREMAP_WB : MEMREMAP_WC);
+}
+
+void aurora_shim_mem_unmap(void *cpu, bool is_wb)
+{
+	(void)is_wb;
+	if (cpu)
+		memunmap(cpu);
+}
+
+void *aurora_shim_ioremap_res(struct platform_device *pdev, int idx,
+			      const char *name, u64 *phys_out, u64 *size_out)
+{
+	struct resource *res = NULL;
+	void __iomem *base;
+	resource_size_t sz;
+
+	if (name)
+		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, name);
+	if (!res && idx >= 0)
+		res = platform_get_resource(pdev, IORESOURCE_MEM, idx);
+	if (!res)
+		return NULL;
+
+	sz = resource_size(res);
+	/* Clamp ASC mapping to 0x4000 so it never overlaps adjacent mbox at +0x8000 */
+	if (name && !strcmp(name, "asc") && sz > 0x4000)
+		sz = 0x4000;
+
+	if (res->flags & IORESOURCE_MEM_NONPOSTED)
+		base = ioremap_np(res->start, sz);
+	else
+		base = ioremap(res->start, sz);
+	if (!base)
+		return NULL;
+	if (phys_out)
+		*phys_out = res->start;
+	if (size_out)
+		*size_out = sz;
+	return (void __force *)base;
+}
+
+void aurora_shim_iounmap(void *base)
+{
+	if (base)
+		iounmap((void __iomem __force *)base);
+}
+
+void *aurora_shim_dma_alloc(struct device *dev, size_t size, u64 *dma_out)
+{
+	dma_addr_t dma = 0;
+	void *cpu;
+
+#ifdef CONFIG_ARM64
+	BUILD_BUG_ON(PAGE_SIZE != 16384);
+#endif
+
+	/* Single-page allocations (all UAT page tables, zero/scratch pages) use
+	 * regular order-0 kernel pages so the driver never drains the 64 MiB CMA pool. */
+	if (size <= PAGE_SIZE) {
+		struct page *page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+
+		if (!page)
+			return NULL;
+		cpu = page_address(page);
+		if (dev) {
+			dma = dma_map_page(dev, page, 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
+			if (dma_mapping_error(dev, dma)) {
+				__free_page(page);
+				return NULL;
+			}
+			*dma_out = (u64)dma;
+		} else {
+			*dma_out = (u64)page_to_phys(page);
+		}
+		return cpu;
+	}
+
+	if (dev) {
+		cpu = dma_alloc_coherent(dev, size, &dma, GFP_KERNEL | __GFP_ZERO);
+		if (cpu)
+			*dma_out = (u64)dma;
+		return cpu;
+	}
+	cpu = kzalloc(size, GFP_KERNEL);
+	if (cpu)
+		*dma_out = (u64)virt_to_phys(cpu);
+	return cpu;
+}
+
+void *aurora_shim_pt_alloc(struct device *dev, u64 *dma_out)
+{
+	struct page *page;
+	dma_addr_t dma;
+	void *cpu;
+
+	page = alloc_page(GFP_KERNEL_ACCOUNT | __GFP_ZERO);
+	if (!page)
+		return NULL;
+	cpu = page_address(page);
+	if (dev) {
+		dma = dma_map_page(dev, page, 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
+		if (dma_mapping_error(dev, dma)) {
+			__free_page(page);
+			return NULL;
+		}
+		*dma_out = (u64)dma;
+	} else {
+		*dma_out = (u64)page_to_phys(page);
+	}
+	return cpu;
+}
+
+bool aurora_shim_cond_resched_or_fatal(void)
+{
+	cond_resched();
+	return fatal_signal_pending(current);
+}
+
+void aurora_shim_dma_free(struct device *dev, size_t size, void *cpu, u64 dma)
+{
+	if (!cpu)
+		return;
+	if (size <= PAGE_SIZE) {
+		struct page *page = virt_to_page(cpu);
+
+		if (dev)
+			dma_unmap_page(dev, (dma_addr_t)dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
+		__free_page(page);
+		return;
+	}
+	if (dev)
+		dma_free_coherent(dev, size, cpu, (dma_addr_t)dma);
+	else
+		kfree(cpu);
+}
+
+struct aurora_fw_mem {
+	struct device *dev;
+	struct page **pages;
+	dma_addr_t *dmas;
+	void *cpu;
+	size_t nr_pages;
+	bool vmapped;
+};
+
+static void *aurora_shim_fw_alloc_common(struct device *dev, size_t size,
+					 u64 *pages_out, size_t max_pages,
+					 void **handle_out, bool writecombine)
+{
+	size_t nr_pages = PAGE_ALIGN(size) >> PAGE_SHIFT;
+	struct aurora_fw_mem *m;
+	size_t i, mapped = 0;
+
+	if (!nr_pages || nr_pages > max_pages || !pages_out || !handle_out)
+		return NULL;
+
+	m = kzalloc(sizeof(*m), GFP_KERNEL);
+	if (!m)
+		return NULL;
+	m->dev = dev;
+	m->nr_pages = nr_pages;
+	m->pages = kvcalloc(nr_pages, sizeof(*m->pages), GFP_KERNEL);
+	m->dmas = kvcalloc(nr_pages, sizeof(*m->dmas), GFP_KERNEL);
+	if (!m->pages || !m->dmas)
+		goto err_alloc;
+
+	for (i = 0; i < nr_pages; i++) {
+		m->pages[i] = alloc_page(GFP_KERNEL | __GFP_ZERO);
+		if (!m->pages[i])
+			goto err_pages;
+		if (writecombine)
+			aurora_shim_flush_inval_range_nodsb(page_address(m->pages[i]),
+							    PAGE_SIZE);
+		if (dev) {
+			m->dmas[i] = dma_map_page(dev, m->pages[i], 0, PAGE_SIZE,
+						  DMA_BIDIRECTIONAL);
+			if (dma_mapping_error(dev, m->dmas[i])) {
+				__free_page(m->pages[i]);
+				m->pages[i] = NULL;
+				goto err_pages;
+			}
+		} else {
+			m->dmas[i] = (dma_addr_t)page_to_phys(m->pages[i]);
+		}
+		pages_out[i] = (u64)m->dmas[i];
+		mapped = i + 1;
+	}
+	if (writecombine)
+		aurora_shim_dsb_sy();
+
+	if (writecombine) {
+		m->cpu = vmap(m->pages, nr_pages, VM_MAP,
+			      pgprot_writecombine(PAGE_KERNEL));
+		m->vmapped = true;
+	} else if (nr_pages == 1) {
+		m->cpu = page_address(m->pages[0]);
+		m->vmapped = false;
+	} else {
+		m->cpu = vmap(m->pages, nr_pages, VM_MAP, PAGE_KERNEL);
+		m->vmapped = true;
+	}
+
+	if (!m->cpu)
+		goto err_pages;
+
+	*handle_out = m;
+	return m->cpu;
+
+err_pages:
+	for (i = 0; i < mapped; i++) {
+		if (dev)
+			dma_unmap_page(dev, m->dmas[i], PAGE_SIZE, DMA_BIDIRECTIONAL);
+		__free_page(m->pages[i]);
+	}
+err_alloc:
+	kvfree(m->dmas);
+	kvfree(m->pages);
+	kfree(m);
+	return NULL;
+}
+
+void *aurora_shim_fw_alloc(struct device *dev, size_t size, u64 *pages_out,
+			   size_t max_pages, void **handle_out)
+{
+	return aurora_shim_fw_alloc_common(dev, size, pages_out, max_pages,
+					   handle_out, false);
+}
+
+void *aurora_shim_fw_alloc_wc(struct device *dev, size_t size, u64 *pages_out,
+			      size_t max_pages, void **handle_out)
+{
+	return aurora_shim_fw_alloc_common(dev, size, pages_out, max_pages,
+					   handle_out, true);
+}
+
+void aurora_shim_fw_free(void *handle)
+{
+	struct aurora_fw_mem *m = handle;
+	size_t i;
+
+	if (!m)
+		return;
+	if (m->vmapped && m->cpu)
+		vunmap(m->cpu);
+	for (i = 0; i < m->nr_pages; i++) {
+		if (!m->pages[i])
+			continue;
+		if (m->dev)
+			dma_unmap_page(m->dev, m->dmas[i], PAGE_SIZE, DMA_BIDIRECTIONAL);
+		__free_page(m->pages[i]);
+	}
+	kvfree(m->dmas);
+	kvfree(m->pages);
+	kfree(m);
+}
+
+struct aurora_work_ctx {
+	struct work_struct work;
+	void (*fn)(void *);
+	void *ctx;
+};
+
+static void aurora_work_trampoline(struct work_struct *w)
+{
+	struct aurora_work_ctx *item = container_of(w, struct aurora_work_ctx, work);
+
+	if (item->fn)
+		item->fn(item->ctx);
+}
+
+void *aurora_shim_work_alloc(void (*fn)(void *), void *ctx)
+{
+	struct aurora_work_ctx *item;
+
+	if (!fn)
+		return NULL;
+	item = kzalloc(sizeof(*item), GFP_KERNEL);
+	if (!item)
+		return NULL;
+	INIT_WORK(&item->work, aurora_work_trampoline);
+	item->fn = fn;
+	item->ctx = ctx;
+	return item;
+}
+
+bool aurora_shim_work_queue(void *work_ctx)
+{
+	struct aurora_work_ctx *item = work_ctx;
+
+	if (!item)
+		return false;
+	return schedule_work(&item->work);
+}
+
+void aurora_shim_work_destroy(void *work_ctx)
+{
+	struct aurora_work_ctx *item = work_ctx;
+
+	if (!item)
+		return;
+	cancel_work_sync(&item->work);
+	kfree(item);
+}
+
+void *aurora_shim_gem_vmap(struct drm_gem_object *obj, void **cookie_out)
+{
+	struct iosys_map *map;
+	int ret;
+
+	if (!obj || !cookie_out)
+		return NULL;
+	map = kzalloc(sizeof(*map), GFP_KERNEL);
+	if (!map)
+		return NULL;
+	ret = drm_gem_vmap(obj, map);
+	if (ret || map->is_iomem || !map->vaddr) {
+		if (!ret)
+			drm_gem_vunmap(obj, map);
+		kfree(map);
+		return NULL;
+	}
+	*cookie_out = map;
+	return map->vaddr;
+}
+
+void aurora_shim_gem_vunmap(struct drm_gem_object *obj, void *cookie)
+{
+	struct iosys_map *map = cookie;
+
+	if (!map)
+		return;
+	if (obj)
+		drm_gem_vunmap(obj, map);
+	kfree(map);
+}
+
+void aurora_shim_clean_range_nodsb(const void *addr, size_t len)
+{
+#ifdef CONFIG_ARM64
+	uintptr_t p = (uintptr_t)addr & ~63UL;
+	uintptr_t end = (uintptr_t)addr + len;
+
+	for (; p < end; p += 64)
+		asm volatile("dc cvac, %0" : : "r"(p) : "memory");
+#else
+	(void)addr;
+	(void)len;
+#endif
+}
+
+void aurora_shim_clean_range(const void *addr, size_t len)
+{
+#ifdef CONFIG_ARM64
+	aurora_shim_clean_range_nodsb(addr, len);
+	asm volatile("dsb sy" : : : "memory");
+#else
+	(void)addr;
+	(void)len;
+#endif
+}
+
+void aurora_shim_flush_inval_range_nodsb(const void *addr, size_t len)
+{
+#ifdef CONFIG_ARM64
+	uintptr_t p = (uintptr_t)addr & ~63UL;
+	uintptr_t end = (uintptr_t)addr + len;
+
+	for (; p < end; p += 64)
+		asm volatile("dc civac, %0" : : "r"(p) : "memory");
+#else
+	(void)addr;
+	(void)len;
+#endif
+}
+
+void aurora_shim_flush_inval_range(const void *addr, size_t len)
+{
+#ifdef CONFIG_ARM64
+	aurora_shim_flush_inval_range_nodsb(addr, len);
+	asm volatile("dsb sy" : : : "memory");
+#else
+	(void)addr;
+	(void)len;
+#endif
+}
+
+void aurora_shim_dsb_sy(void)
+{
+#ifdef CONFIG_ARM64
+	asm volatile("dsb sy" : : : "memory");
+#else
+	smp_mb();
+#endif
+}
+
+bool aurora_shim_fence_is_signaled(struct dma_fence *fence)
+{
+	return fence && dma_fence_is_signaled(fence);
+}
+
+static u64 aurora_combine_ctx;
+static atomic64_t aurora_combine_seq = ATOMIC64_INIT(0);
+
+static unsigned int aurora_collect_leaf_fences(struct dma_fence *f,
+					       struct dma_fence **out,
+					       unsigned int cap)
+{
+	struct dma_fence_array *arr;
+	unsigned int i, n = 0;
+
+	if (!f || dma_fence_is_signaled(f))
+		return 0;
+
+	arr = to_dma_fence_array(f);
+	if (!arr) {
+		if (cap > 0)
+			out[0] = dma_fence_get(f);
+		return 1;
+	}
+
+	for (i = 0; i < arr->num_fences; i++) {
+		struct dma_fence *child = arr->fences[i];
+
+		if (!child || dma_fence_is_signaled(child))
+			continue;
+		if (n < cap)
+			out[n] = dma_fence_get(child);
+		n++;
+	}
+	return n;
+}
+
+struct dma_fence *aurora_shim_fence_combine(struct dma_fence *a,
+					    struct dma_fence *b)
+{
+	struct dma_fence **fences;
+	struct dma_fence_array *array;
+	unsigned int count_a, count_b, total, n = 0, i;
+	u64 ctx;
+
+	if (!a && !b)
+		return NULL;
+	if (!a || dma_fence_is_signaled(a))
+		return b ? dma_fence_get(b) : NULL;
+	if (!b || dma_fence_is_signaled(b) || a == b)
+		return dma_fence_get(a);
+
+	count_a = aurora_collect_leaf_fences(a, NULL, 0);
+	count_b = aurora_collect_leaf_fences(b, NULL, 0);
+	total = count_a + count_b;
+	if (total == 0)
+		return dma_fence_get(a);
+
+	fences = kmalloc_array(total, sizeof(*fences), GFP_KERNEL);
+	if (!fences)
+		return NULL;
+
+	n += aurora_collect_leaf_fences(a, fences + n, total - n);
+	n += aurora_collect_leaf_fences(b, fences + n, total - n);
+
+	/* Deduplicate identical fence pointers in-place */
+	for (i = 0; i < n; i++) {
+		unsigned int j;
+
+		for (j = i + 1; j < n; ) {
+			if (fences[j] == fences[i]) {
+				dma_fence_put(fences[j]);
+				fences[j] = fences[--n];
+			} else {
+				j++;
+			}
+		}
+	}
+
+	if (n == 0) {
+		kfree(fences);
+		return dma_fence_get(a);
+	}
+	if (n == 1) {
+		struct dma_fence *single = fences[0];
+
+		kfree(fences);
+		return single;
+	}
+
+	ctx = READ_ONCE(aurora_combine_ctx);
+	if (unlikely(!ctx)) {
+		u64 fresh = dma_fence_context_alloc(1);
+
+		ctx = cmpxchg(&aurora_combine_ctx, 0, fresh);
+		if (!ctx)
+			ctx = fresh;
+	}
+
+	array = dma_fence_array_create(n, fences, ctx,
+				       (unsigned int)atomic64_inc_return(&aurora_combine_seq));
+	if (!array) {
+		for (i = 0; i < n; i++)
+			dma_fence_put(fences[i]);
+		kfree(fences);
+		return NULL;
+	}
+	return &array->base;
+}
+
+void aurora_shim_tlbi_vmalle1os(void)
+{
+#ifdef CONFIG_ARM64
+	asm volatile(".arch armv8.4-a\n\t"
+		     "dsb sy\n\t"
+		     "tlbi vmalle1os\n\t"
+		     "dsb sy" : : : "memory");
+#else
+	smp_mb();
+#endif
+}
+
+void aurora_shim_tlbi_aside1os(u32 asid)
+{
+#ifdef CONFIG_ARM64
+	u64 val = (u64)asid << 48;
+
+	asm volatile(".arch armv8.4-a\n\t"
+		     "dsb sy\n\t"
+		     "tlbi aside1os, %0\n\t"
+		     "dsb sy" : : "r"(val) : "memory");
+#else
+	(void)asid;
+	smp_mb();
+#endif
+}
+
+void aurora_shim_tlbi_vae1os(u32 asid, u64 va)
+{
+#ifdef CONFIG_ARM64
+	u64 val = ((u64)asid << 48) | ((va >> 12) & 0xffffffffffcULL);
+
+	asm volatile(".arch armv8.4-a\n\t"
+		     "tlbi vae1os, %0" : : "r"(val) : "memory");
+#else
+	(void)asid;
+	(void)va;
+#endif
+}
+
+void aurora_shim_tlbi_rvae1os_range(u32 asid, u64 va, u64 size)
+{
+#ifdef CONFIG_ARM64
+	u64 pages = size >> 14;
+	u64 cur_va = va;
+
+	aurora_shim_dsb_sy();
+	while (pages > 0) {
+		u32 scale = 0;
+		u64 num, covered, arg;
+
+		while (scale < 3 && (pages >> (5 * (scale + 1) + 1)) > 0)
+			scale++;
+		num = min_t(u64, 31, (pages >> (5 * scale + 1)));
+		if (!num) {
+			aurora_shim_tlbi_vae1os(asid, cur_va);
+			cur_va += 16384;
+			pages--;
+			continue;
+		}
+		covered = (num + 1) << (5 * scale + 1);
+		if (covered > pages) {
+			num--;
+			covered = (num + 1) << (5 * scale + 1);
+		}
+		arg = ((u64)asid << 48) | (2ULL << 46) | ((u64)scale << 44) |
+		      (num << 39) | ((cur_va >> 14) & GENMASK_ULL(36, 0));
+		asm volatile(".arch armv8.4-a\n\t"
+			     "tlbi rvae1os, %0" : : "r"(arg) : "memory");
+		cur_va += covered << 14;
+		pages -= covered;
+	}
+	aurora_shim_dsb_sy();
+#else
+	(void)asid;
+	(void)va;
+	(void)size;
+#endif
+}
+
+void aurora_shim_zero_wc(void *ptr, size_t len)
+{
+	memset_io((void __iomem __force *)ptr, 0, len);
+}
+
+struct apple_mbox *aurora_shim_mbox_get(struct device *dev, int idx)
+{
+#if IS_ENABLED(CONFIG_APPLE_MAILBOX)
+	struct apple_mbox *mb = apple_mbox_get(dev, idx);
+
+	return IS_ERR(mb) ? NULL : mb;
+#else
+	(void)dev;
+	(void)idx;
+	return NULL;
+#endif
+}
+
+int aurora_shim_mbox_start_cpu(struct apple_mbox *mbox)
+{
+#if IS_ENABLED(CONFIG_APPLE_MAILBOX)
+	return mbox ? apple_mbox_ascwrap_v6_start_cpu(mbox) : 0;
+#else
+	(void)mbox;
+	return 0;
+#endif
+}
+
+bool aurora_shim_mbox_stop_cpu(struct apple_mbox *mbox)
+{
+#if IS_ENABLED(CONFIG_APPLE_MAILBOX)
+	return mbox && apple_mbox_ascwrap_v6_stop_cpu(mbox) == 0;
+#else
+	(void)mbox;
+	return false;
+#endif
+}
+
+#if IS_ENABLED(CONFIG_APPLE_RTKIT)
+struct aurora_boot_log_ctx {
+	struct apple_rtkit *rtk;
+	u64 log_msg;
+	const atomic_t *shmem_ready;
+	const atomic_t *crashed;
+	int result;
+};
+
+static void aurora_boot_log_cb(void *data)
+{
+	struct aurora_boot_log_ctx *ctx = data;
+	unsigned long deadline = jiffies + msecs_to_jiffies(1000);
+
+	while (!atomic_read(ctx->shmem_ready)) {
+		if (atomic_read(ctx->crashed)) {
+			ctx->result = -EIO;
+			return;
+		}
+		if (time_after(jiffies, deadline)) {
+			ctx->result = -ETIMEDOUT;
+			return;
+		}
+		usleep_range(500, 1000);
+	}
+	ctx->result = apple_rtkit_send_message(ctx->rtk, 1, ctx->log_msg,
+					       NULL, false);
+}
+#endif
+
+int aurora_shim_rtkit_boot_with_log(struct apple_rtkit *rtk, u64 log_msg,
+				    const atomic_t *shmem_ready,
+				    const atomic_t *crashed)
+{
+#if IS_ENABLED(CONFIG_APPLE_RTKIT)
+	struct aurora_boot_log_ctx ctx = {
+		.rtk = rtk,
+		.log_msg = log_msg,
+		.shmem_ready = shmem_ready,
+		.crashed = crashed,
+	};
+	int ret = apple_rtkit_boot_with(rtk, aurora_boot_log_cb, &ctx);
+
+	return ret ? ret : ctx.result;
+#else
+	(void)rtk;
+	(void)log_msg;
+	(void)shmem_ready;
+	(void)crashed;
+	return 0;
+#endif
+}
+
+u64 aurora_shim_sys_ram_bytes(void)
+{
+	struct sysinfo si;
+
+	si_meminfo(&si);
+	return (u64)si.totalram * si.mem_unit;
+}
+
+u64 aurora_shim_timer_freq(void)
+{
+#ifdef CONFIG_ARM64
+	u64 f = arch_timer_get_cntfrq();
+
+	return f ? f : 24000000ULL;
+#else
+	return 24000000ULL;
+#endif
+}
+
+u64 aurora_shim_timer_counter(void)
+{
+#ifdef CONFIG_ARM64
+	return __arch_counter_get_cntpct();
+#else
+	return ktime_get_raw_ns();
+#endif
+}
+
+int aurora_shim_of_read_u32_array(struct device *dev, const char *prop,
+				  u32 *out, size_t count)
+{
+	if (!dev || !dev->of_node)
+		return -ENODEV;
+	return of_property_read_u32_array(dev->of_node, prop, out, count);
+}
+
+int aurora_shim_of_read_opps(struct device *dev, u32 *freq_mhz, u32 *volt_mv,
+			     u32 *sram_mv, u32 *volt1_mv, u32 *sram1_mv,
+			     u32 *lanes_out, size_t max_count)
+{
+	struct device_node *opp_np, *child;
+	u32 lanes = 1;
+	int n = 0;
+
+	if (lanes_out)
+		*lanes_out = 1;
+	if (!dev || !dev->of_node || max_count < 2)
+		return 0;
+
+	opp_np = of_parse_phandle(dev->of_node, "operating-points-v2", 0);
+	if (!opp_np)
+		return 0;
+
+	for_each_available_child_of_node(opp_np, child) {
+		u64 hz = 0;
+		u32 uv0 = 0, uv1 = 0, suv0 = 0, suv1 = 0;
+		bool has_sram_prop = false;
+
+		if ((size_t)n >= max_count) {
+			of_node_put(child);
+			break;
+		}
+		if (of_property_read_u64(child, "opp-hz", &hz))
+			continue;
+		if (of_property_read_u32_index(child, "opp-microvolt", 0, &uv0))
+			continue;
+		freq_mhz[n] = (u32)div_u64(hz, 1000000ULL);
+		volt_mv[n] = uv0 / 1000U;
+
+		if (!of_property_read_u32_index(child, "opp-microvolt-sram", 0, &suv0) &&
+		    suv0 >= 100000U) {
+			has_sram_prop = true;
+			sram_mv[n] = max(volt_mv[n], suv0 / 1000U);
+			if (!of_property_read_u32_index(child, "opp-microvolt", 1, &uv1) &&
+			    uv1 >= 100000U) {
+				lanes = 2;
+				if (volt1_mv)
+					volt1_mv[n] = uv1 / 1000U;
+			} else if (volt1_mv) {
+				volt1_mv[n] = volt_mv[n];
+			}
+			if (!of_property_read_u32_index(child, "opp-microvolt-sram", 1, &suv1) &&
+			    suv1 >= 100000U) {
+				if (sram1_mv)
+					sram1_mv[n] = max(volt1_mv ? volt1_mv[n] : volt_mv[n],
+							  suv1 / 1000U);
+			} else if (sram1_mv) {
+				sram1_mv[n] = sram_mv[n];
+			}
+		} else {
+			if (!of_property_read_u32_index(child, "opp-microvolt", 1, &uv1) &&
+			    uv1 >= 100000U)
+				sram_mv[n] = max(volt_mv[n], uv1 / 1000U);
+			else
+				sram_mv[n] = max(volt_mv[n], 720U);
+			if (volt1_mv)
+				volt1_mv[n] = volt_mv[n];
+			if (sram1_mv)
+				sram1_mv[n] = sram_mv[n];
+		}
+		(void)has_sram_prop;
+		n++;
+	}
+	of_node_put(opp_np);
+	if (lanes_out)
+		*lanes_out = lanes;
+	return n;
+}
+
+int aurora_shim_of_read_aux_opps(struct device *dev, u32 *freq_mhz,
+				 u32 *volt0_mv, u32 *volt1_mv,
+				 u32 *sram_floor_mv_out, u32 *lanes_out,
+				 size_t max_count)
+{
+	struct device_node *opp_np, *child;
+	u32 floor_uv = 0, lanes = 1;
+	int n = 0;
+
+	if (sram_floor_mv_out)
+		*sram_floor_mv_out = 0;
+	if (lanes_out)
+		*lanes_out = 1;
+	if (!dev || !dev->of_node || max_count < 2)
+		return 0;
+
+	opp_np = of_parse_phandle(dev->of_node, "apple,afr-opp", 0);
+	if (!opp_np)
+		return 0;
+
+	if (!of_property_read_u32(dev->of_node, "apple,csafr-min-sram-microvolt",
+				  &floor_uv) && sram_floor_mv_out)
+		*sram_floor_mv_out = floor_uv / 1000U;
+
+	for_each_available_child_of_node(opp_np, child) {
+		u64 hz = 0;
+		u32 uv0 = 0, uv1 = 0;
+
+		if ((size_t)n >= max_count) {
+			of_node_put(child);
+			break;
+		}
+		if (of_property_read_u64(child, "opp-hz", &hz))
+			continue;
+		if (of_property_read_u32_index(child, "opp-microvolt", 0, &uv0))
+			continue;
+		freq_mhz[n] = (u32)div_u64(hz, 1000000ULL);
+		volt0_mv[n] = uv0 / 1000U;
+		if (!of_property_read_u32_index(child, "opp-microvolt", 1, &uv1) &&
+		    uv1 >= 100000U) {
+			lanes = 2;
+			if (volt1_mv)
+				volt1_mv[n] = uv1 / 1000U;
+		} else if (volt1_mv) {
+			volt1_mv[n] = 0;
+		}
+		n++;
+	}
+	of_node_put(opp_np);
+	if (lanes_out)
+		*lanes_out = lanes;
+	return n;
+}
+
+static inline u32 aurora_adt_le32(const u8 *p)
+{
+	return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+}
+
+static int aurora_adt_prop_end(const u8 *buf, size_t len, size_t at, size_t *end_out)
+{
+	u32 plen, padded;
+
+	if (at > len || len - at < 36)
+		return -EINVAL;
+	plen = aurora_adt_le32(buf + at + 32) & 0x7fffffffU;
+	if (plen > len || plen > 0x200000U)
+		return -EINVAL;
+	padded = (plen + 3U) & ~3U;
+	if (padded > len - (at + 36))
+		return -EINVAL;
+	*end_out = at + 36 + padded;
+	return 0;
+}
+
+static int aurora_adt_node_end(const u8 *buf, size_t len, size_t node,
+			       unsigned int depth, unsigned int *nodes,
+			       size_t *end_out)
+{
+	u32 n_props, n_children, i;
+	size_t at;
+	int ret;
+
+	if (depth > 32 || *nodes >= 16384 || node > len || len - node < 8)
+		return -EINVAL;
+	(*nodes)++;
+	n_props = aurora_adt_le32(buf + node);
+	n_children = aurora_adt_le32(buf + node + 4);
+	if (n_props > 4096 || n_children > 1024)
+		return -EINVAL;
+	at = node + 8;
+	for (i = 0; i < n_props; i++) {
+		ret = aurora_adt_prop_end(buf, len, at, &at);
+		if (ret)
+			return ret;
+	}
+	for (i = 0; i < n_children; i++) {
+		ret = aurora_adt_node_end(buf, len, at, depth + 1, nodes, &at);
+		if (ret)
+			return ret;
+	}
+	*end_out = at;
+	return 0;
+}
+
+static const u8 *aurora_adt_get_prop(const u8 *buf, size_t len, size_t node,
+				     const char *name, size_t *plen_out)
+{
+	u32 n_props, i;
+	size_t at, end, nlen = strlen(name);
+
+	if (node > len || len - node < 8)
+		return NULL;
+	n_props = aurora_adt_le32(buf + node);
+	if (n_props > 4096)
+		return NULL;
+	at = node + 8;
+	for (i = 0; i < n_props; i++) {
+		size_t klen;
+
+		if (aurora_adt_prop_end(buf, len, at, &end))
+			return NULL;
+		klen = strnlen((const char *)(buf + at), 32);
+		if (klen == nlen && memcmp(buf + at, name, nlen) == 0) {
+			u32 plen = aurora_adt_le32(buf + at + 32) & 0x7fffffffU;
+
+			if (plen_out)
+				*plen_out = plen;
+			return buf + at + 36;
+		}
+		at = end;
+	}
+	return NULL;
+}
+
+static int aurora_adt_find_child(const u8 *buf, size_t len, size_t node,
+				 const char *child_name, size_t *child_out)
+{
+	u32 n_props, n_children, i;
+	size_t at, target_len = strlen(child_name);
+
+	if (node > len || len - node < 8)
+		return -EINVAL;
+	n_props = aurora_adt_le32(buf + node);
+	n_children = aurora_adt_le32(buf + node + 4);
+	if (n_props > 4096 || n_children > 1024)
+		return -EINVAL;
+	at = node + 8;
+	for (i = 0; i < n_props; i++) {
+		if (aurora_adt_prop_end(buf, len, at, &at))
+			return -EINVAL;
+	}
+	for (i = 0; i < n_children; i++) {
+		size_t nlen = 0, next_at = 0;
+		unsigned int nodes = 0;
+		const u8 *nm = aurora_adt_get_prop(buf, len, at, "name", &nlen);
+
+		if (nm && nlen == target_len + 1 &&
+		    memcmp(nm, child_name, target_len) == 0 &&
+		    nm[target_len] == '\0') {
+			*child_out = at;
+			return 0;
+		}
+		if (aurora_adt_node_end(buf, len, at, 0, &nodes, &next_at))
+			return -EINVAL;
+		at = next_at;
+	}
+	return -ENOENT;
+}
+
+static bool aurora_adt_match_layout(const u32 *freq, const u32 *core_mv,
+				    const u32 *sram_freq, const u32 *sram_mv,
+				    size_t rows, const u8 *main_idx, const u8 *aux_idx,
+				    u32 *freq_out, u32 *aux_out,
+				    u32 *volt_out, u32 *sram_out)
+{
+	size_t i;
+
+	for (i = 0; i < rows; i++) {
+		u8 m = main_idx[i];
+		u8 a = aux_idx[i];
+
+		if (freq[m] != sram_freq[m] || freq[a] != sram_freq[a] ||
+		    core_mv[m] != core_mv[a] || sram_mv[m] != sram_mv[a])
+			return false;
+		freq_out[i] = freq[m];
+		aux_out[i] = freq[a];
+		volt_out[i] = core_mv[m];
+		sram_out[i] = sram_mv[m];
+	}
+	return true;
+}
+
+int aurora_shim_adt_read_gpu_opps(u32 *freq_mhz, u32 *aux_freq_mhz,
+				  u32 *volt_mv, u32 *sram_mv, size_t max_count);
+
+int aurora_shim_adt_read_gpu_opps(u32 *freq_mhz, u32 *aux_freq_mhz,
+				  u32 *volt_mv, u32 *sram_mv, size_t max_count)
+{
+	static const u8 lay9_m[9]   = { 0, 1, 2, 3, 5, 7, 9, 11, 13 };
+	static const u8 lay9_a[9]   = { 0, 1, 2, 3, 4, 6, 8, 10, 12 };
+	static const u8 lay10_m[10] = { 0, 1, 2, 3, 5, 7, 9, 11, 13, 15 };
+	static const u8 lay10_a[10] = { 0, 1, 2, 3, 4, 6, 8, 10, 12, 14 };
+	static const u8 lay11_m[11] = { 0, 1, 2, 3, 4, 6, 8, 10, 12, 14, 15 };
+	static const u8 lay11_a[11] = { 0, 1, 2, 3, 4, 5, 7, 9, 11, 13, 15 };
+	struct device_node *rmem, *child;
+	struct resource res;
+	bool found = false;
+	void *map;
+	u8 *buf;
+	size_t sz, arm_io = 0, sgx = 0, plen = 0;
+	const u8 *p_cnt, *p_tbl, *p_states, *p_sram;
+	u32 count, tables = 1, i;
+	u32 raw_f[32], raw_v[32], raw_sf[32], raw_sv[32];
+	int rows = 0;
+
+	if (!freq_mhz || !aux_freq_mhz || !volt_mv || !sram_mv || max_count < 2)
+		return 0;
+
+	rmem = of_find_node_by_path("/reserved-memory");
+	if (!rmem)
+		return 0;
+
+	for_each_available_child_of_node(rmem, child) {
+		const char *label = NULL;
+
+		if (!of_device_is_compatible(child, "phram"))
+			continue;
+		if (of_property_read_string(child, "label", &label) ||
+		    strcmp(label, "adt") != 0)
+			continue;
+		if (of_property_present(child, "reusable"))
+			continue;
+		if (of_address_to_resource(child, 0, &res) == 0) {
+			found = true;
+			of_node_put(child);
+			break;
+		}
+	}
+	of_node_put(rmem);
+	if (!found)
+		return 0;
+
+	sz = (size_t)resource_size(&res);
+	if (!res.start || sz < 64 || sz > 0x200000U)
+		return 0;
+
+	map = memremap(res.start, sz, MEMREMAP_WB);
+	if (!map)
+		return 0;
+	buf = kvmalloc(sz, GFP_KERNEL);
+	if (buf)
+		memcpy(buf, map, sz);
+	memunmap(map);
+	if (!buf)
+		return 0;
+
+	if (aurora_adt_find_child(buf, sz, 0, "arm-io", &arm_io) ||
+	    aurora_adt_find_child(buf, sz, arm_io, "sgx", &sgx))
+		goto out;
+
+	p_cnt = aurora_adt_get_prop(buf, sz, sgx, "perf-state-count", &plen);
+	if (!p_cnt || plen != 4)
+		goto out;
+	count = aurora_adt_le32(p_cnt);
+	if (count < 2 || count > 32)
+		goto out;
+
+	p_tbl = aurora_adt_get_prop(buf, sz, sgx, "perf-state-table-count", &plen);
+	if (p_tbl) {
+		if (plen != 4)
+			goto out;
+		tables = aurora_adt_le32(p_tbl);
+		if (tables != 1)
+			goto out;
+	}
+
+	p_states = aurora_adt_get_prop(buf, sz, sgx, "perf-states", &plen);
+	if (!p_states || plen < (size_t)count * 8)
+		goto out;
+	p_sram = aurora_adt_get_prop(buf, sz, sgx, "perf-states-sram", &plen);
+	if (!p_sram || plen < (size_t)count * 8)
+		goto out;
+
+	for (i = 0; i < count; i++) {
+		u32 hz = aurora_adt_le32(p_states + i * 8);
+		u32 mv = aurora_adt_le32(p_states + i * 8 + 4);
+		u32 shz = aurora_adt_le32(p_sram + i * 8);
+		u32 smv = aurora_adt_le32(p_sram + i * 8 + 4);
+
+		if (hz > 3000000000U || shz > 3000000000U ||
+		    ((i == 0) != (hz == 0)) || ((i == 0) != (shz == 0)) ||
+		    mv < 100 || mv > 1100 || smv < 100 || smv > 1100)
+			goto out;
+		raw_f[i] = hz / 1000000U;
+		raw_v[i] = mv;
+		raw_sf[i] = shz / 1000000U;
+		raw_sv[i] = smv;
+	}
+
+	if (count == 14 && max_count >= 9 &&
+	    aurora_adt_match_layout(raw_f, raw_v, raw_sf, raw_sv, 9, lay9_m, lay9_a,
+				    freq_mhz, aux_freq_mhz, volt_mv, sram_mv)) {
+		rows = 9;
+	} else if (count == 16 && max_count >= 10 &&
+		   aurora_adt_match_layout(raw_f, raw_v, raw_sf, raw_sv, 10, lay10_m, lay10_a,
+					   freq_mhz, aux_freq_mhz, volt_mv, sram_mv)) {
+		rows = 10;
+	} else if (count == 16 && max_count >= 11 &&
+		   aurora_adt_match_layout(raw_f, raw_v, raw_sf, raw_sv, 11, lay11_m, lay11_a,
+					   freq_mhz, aux_freq_mhz, volt_mv, sram_mv)) {
+		rows = 11;
+	} else if (count <= max_count) {
+		bool ok = true;
+
+		for (i = 0; i < count; i++) {
+			if (raw_f[i] != raw_sf[i]) {
+				ok = false;
+				break;
+			}
+			freq_mhz[i] = raw_f[i];
+			aux_freq_mhz[i] = raw_f[i];
+			volt_mv[i] = raw_v[i];
+			sram_mv[i] = raw_sv[i];
+		}
+		if (ok)
+			rows = (int)count;
+	}
+
+out:
+	kvfree(buf);
+	return rows;
+}
+
+#define AURORA_CLPC_IDLE_MS 50
+
+struct aurora_clpc_ctx {
+	struct apple_clpc_gpu *gpu;
+	void *effort_ptr;
+	struct mutex lock;
+	struct work_struct wake_work;
+	struct delayed_work idle_work;
+	atomic_t active;
+	atomic_t dying;
+	bool pmgr_tracked;
+	bool pmgr_busy;
+	unsigned long last_poke_jiffies;
+};
+
+static inline void aurora_clpc_write_effort(void *ptr, u32 val)
+{
+	u32 *p = ptr;
+
+	if (!p)
+		return;
+	WRITE_ONCE(p[1], 0);
+	WRITE_ONCE(p[0], val);
+	aurora_shim_clean_range(p, 64);
+	aurora_shim_dsb_sy();
+}
+
+static void aurora_clpc_wake_fn(struct work_struct *work)
+{
+	struct aurora_clpc_ctx *ctx =
+		container_of(work, struct aurora_clpc_ctx, wake_work);
+
+	mutex_lock(&ctx->lock);
+	if (!atomic_read(&ctx->dying) && atomic_read(&ctx->active)) {
+		if (ctx->pmgr_tracked && !ctx->pmgr_busy && apple_pmgr_gpu_busy_get() == 0)
+			ctx->pmgr_busy = true;
+		if (ctx->gpu) {
+			apple_clpc_gpu_set_active(ctx->gpu, true);
+			apple_clpc_gpu_set_busy(ctx->gpu, 1000);
+		}
+	}
+	mutex_unlock(&ctx->lock);
+}
+
+static void aurora_clpc_idle_fn(struct work_struct *work)
+{
+	struct aurora_clpc_ctx *ctx =
+		container_of(to_delayed_work(work), struct aurora_clpc_ctx, idle_work);
+	unsigned long idle_jiffies = msecs_to_jiffies(AURORA_CLPC_IDLE_MS);
+	unsigned long last = READ_ONCE(ctx->last_poke_jiffies);
+	unsigned long elapsed = jiffies - last;
+
+	if (atomic_read(&ctx->dying))
+		return;
+
+	if (elapsed < idle_jiffies) {
+		mod_delayed_work(system_dfl_wq, &ctx->idle_work,
+				 max_t(unsigned long, 1, idle_jiffies - elapsed));
+		return;
+	}
+
+	mutex_lock(&ctx->lock);
+	if (atomic_read(&ctx->dying)) {
+		mutex_unlock(&ctx->lock);
+		return;
+	}
+	atomic_set(&ctx->active, 0);
+	smp_mb();
+	if (READ_ONCE(ctx->last_poke_jiffies) != last) {
+		if (!atomic_read(&ctx->dying) && atomic_cmpxchg(&ctx->active, 0, 1) == 0) {
+			aurora_clpc_write_effort(READ_ONCE(ctx->effort_ptr), 0x10000);
+			queue_work(system_dfl_wq, &ctx->wake_work);
+			mod_delayed_work(system_dfl_wq, &ctx->idle_work, idle_jiffies);
+		}
+		mutex_unlock(&ctx->lock);
+		return;
+	}
+
+	aurora_clpc_write_effort(READ_ONCE(ctx->effort_ptr), 0);
+	if (ctx->gpu) {
+		apple_clpc_gpu_clear_busy(ctx->gpu);
+		apple_clpc_gpu_set_active(ctx->gpu, false);
+	}
+	if (ctx->pmgr_busy) {
+		apple_pmgr_gpu_busy_put();
+		ctx->pmgr_busy = false;
+	}
+	mutex_unlock(&ctx->lock);
+}
+
+int aurora_shim_clpc_get(struct device *dev, struct aurora_clpc_ctx **out)
+{
+	struct apple_clpc_gpu *gpu = NULL;
+	struct aurora_clpc_ctx *ctx;
+	int ret;
+
+	*out = NULL;
+	if (!dev)
+		return 0;
+
+	ret = apple_clpc_gpu_get(dev, &gpu);
+	if (ret == -EPROBE_DEFER || ret == -ENOMEM)
+		return ret;
+	if (ret)
+		gpu = NULL;
+
+	if (!gpu && !IS_ENABLED(CONFIG_APPLE_PMGR_MISC))
+		return 0;
+
+	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+	if (!ctx) {
+		if (gpu)
+			apple_clpc_gpu_put(gpu);
+		return -ENOMEM;
+	}
+	ctx->gpu = gpu;
+	mutex_init(&ctx->lock);
+	INIT_WORK(&ctx->wake_work, aurora_clpc_wake_fn);
+	INIT_DELAYED_WORK(&ctx->idle_work, aurora_clpc_idle_fn);
+	atomic_set(&ctx->active, 0);
+	/* Only track PMGR GPU busy directly on chips without a CLPC GPU input. */
+	if (!gpu && IS_ENABLED(CONFIG_APPLE_PMGR_MISC)) {
+		apple_pmgr_gpu_tracking_start();
+		ctx->pmgr_tracked = true;
+	}
+	*out = ctx;
+	return 0;
+}
+
+bool aurora_shim_clpc_has_gpu(const struct aurora_clpc_ctx *ctx)
+{
+	return ctx && ctx->gpu;
+}
+
+void aurora_shim_clpc_set_effort(struct aurora_clpc_ctx *ctx, void *effort_ptr)
+{
+	if (!ctx)
+		return;
+	mutex_lock(&ctx->lock);
+	WRITE_ONCE(ctx->effort_ptr, effort_ptr);
+	mutex_unlock(&ctx->lock);
+}
+
+void aurora_shim_clpc_poke(struct aurora_clpc_ctx *ctx)
+{
+	if (!ctx || atomic_read(&ctx->dying))
+		return;
+	/* Increment CLPC GPU submission sequence on every kick (fast IRQ-safe spinlock)
+	 * so T8140 dense-submission DCS/fabric scaling engages immediately. */
+	if (ctx->gpu)
+		apple_clpc_gpu_set_active(ctx->gpu, true);
+	WRITE_ONCE(ctx->last_poke_jiffies, jiffies);
+	if (likely(atomic_read(&ctx->active)))
+		return;
+	if (!atomic_read(&ctx->dying) && atomic_cmpxchg(&ctx->active, 0, 1) == 0) {
+		aurora_clpc_write_effort(READ_ONCE(ctx->effort_ptr), 0x10000);
+		queue_work(system_dfl_wq, &ctx->wake_work);
+		mod_delayed_work(system_dfl_wq, &ctx->idle_work,
+				 msecs_to_jiffies(AURORA_CLPC_IDLE_MS));
+	}
+}
+
+void aurora_shim_clpc_put(struct aurora_clpc_ctx *ctx)
+{
+	if (!ctx)
+		return;
+	atomic_set(&ctx->dying, 1);
+	atomic_set(&ctx->active, 0);
+	/* Cancel idle_work BEFORE wake_work because idle_work can re-queue wake_work. */
+	cancel_delayed_work_sync(&ctx->idle_work);
+	cancel_work_sync(&ctx->wake_work);
+	aurora_clpc_write_effort(READ_ONCE(ctx->effort_ptr), 0);
+	WRITE_ONCE(ctx->effort_ptr, NULL);
+	if (ctx->gpu) {
+		apple_clpc_gpu_clear_busy(ctx->gpu);
+		apple_clpc_gpu_set_active(ctx->gpu, false);
+		apple_clpc_gpu_put(ctx->gpu);
+	}
+	if (ctx->pmgr_busy) {
+		apple_pmgr_gpu_busy_put();
+		ctx->pmgr_busy = false;
+	}
+	if (ctx->pmgr_tracked) {
+		apple_pmgr_gpu_tracking_stop();
+		ctx->pmgr_tracked = false;
+	}
+	kfree(ctx);
+}
+
+int aurora_shim_userptr_pin(struct device *dev, u64 userptr, u64 size,
+			    bool readonly, struct page ***pages_out,
+			    unsigned long *nr_pages_out,
+			    struct sg_table **sgt_out)
+{
+	unsigned long nr_pages = size >> PAGE_SHIFT;
+	unsigned int gup_flags = FOLL_LONGTERM | (readonly ? 0 : FOLL_WRITE);
+	struct page **pages;
+	struct sg_table *sgt;
+	long pinned;
+	int ret;
+
+	if (!nr_pages || !dev || (size & ~PAGE_MASK) ||
+	    (userptr & ~PAGE_MASK) || nr_pages > INT_MAX)
+		return -EINVAL;
+
+	pages = kvmalloc_array(nr_pages, sizeof(*pages), GFP_KERNEL);
+	if (!pages)
+		return -ENOMEM;
+
+	pinned = pin_user_pages_fast((unsigned long)userptr, nr_pages,
+				     gup_flags, pages);
+	if (pinned < 0) {
+		kvfree(pages);
+		return (int)pinned;
+	}
+	if ((unsigned long)pinned != nr_pages) {
+		if (pinned > 0)
+			unpin_user_pages(pages, pinned);
+		kvfree(pages);
+		return -EFAULT;
+	}
+
+	sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
+	if (!sgt) {
+		unpin_user_pages(pages, nr_pages);
+		kvfree(pages);
+		return -ENOMEM;
+	}
+
+	ret = sg_alloc_table_from_pages(sgt, pages, nr_pages, 0, size,
+					GFP_KERNEL);
+	if (ret) {
+		kfree(sgt);
+		unpin_user_pages(pages, nr_pages);
+		kvfree(pages);
+		return ret;
+	}
+
+	ret = dma_map_sgtable(dev, sgt,
+			      readonly ? DMA_TO_DEVICE : DMA_BIDIRECTIONAL, 0);
+	if (ret) {
+		sg_free_table(sgt);
+		kfree(sgt);
+		unpin_user_pages(pages, nr_pages);
+		kvfree(pages);
+		return ret;
+	}
+
+	*pages_out = pages;
+	*nr_pages_out = nr_pages;
+	*sgt_out = sgt;
+	return 0;
+}
+
+void aurora_shim_userptr_unpin(struct device *dev, struct page **pages,
+			       unsigned long nr_pages, struct sg_table *sgt,
+			       bool readonly)
+{
+	if (sgt) {
+		if (dev)
+			dma_unmap_sgtable(dev, sgt,
+					  readonly ? DMA_TO_DEVICE
+						   : DMA_BIDIRECTIONAL,
+					  0);
+		sg_free_table(sgt);
+		kfree(sgt);
+	}
+	if (pages) {
+		unpin_user_pages_dirty_lock(pages, nr_pages, !readonly);
+		kvfree(pages);
+	}
+}
+
+int aurora_shim_sgt_iter_pages(struct sg_table *sgt, u64 *phys_out,
+			       size_t max_pages)
+{
+	struct scatterlist *sg;
+	unsigned int i;
+	size_t n = 0;
+
+	if (!sgt)
+		return -EINVAL;
+
+	for_each_sgtable_dma_sg(sgt, sg, i) {
+		u64 addr = sg_dma_address(sg);
+		u64 len = sg_dma_len(sg);
+		u64 off;
+
+		for (off = 0; off < len; off += PAGE_SIZE) {
+			if (n >= max_pages)
+				return (int)n;
+			phys_out[n++] = addr + off;
+		}
+	}
+	return (int)n;
+}

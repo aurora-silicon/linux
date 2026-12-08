@@ -1,0 +1,844 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+//! Safe Rust wrappers around the minimal `shim.c` FFI glue.
+
+#![allow(dead_code)]
+
+use core::ffi::{c_char, c_int, c_ulong, c_void};
+use kernel::bindings;
+use kernel::error::{from_err_ptr, to_result, Result};
+use kernel::prelude::*;
+
+#[repr(C)]
+pub(crate) struct PmCtx {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+pub(crate) struct AppleMbox {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+pub(crate) struct ClpcCtx {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+pub(crate) struct FwMemHandle {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+pub(crate) struct WorkCtx {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+pub(crate) struct GemVmapCookie {
+    _opaque: [u8; 0],
+}
+
+#[allow(improper_ctypes)]
+extern "C" {
+    fn aurora_shim_pm_attach(
+        dev: *mut bindings::device,
+        is_classic: bool,
+        prepare_pmp: bool,
+    ) -> *mut PmCtx;
+    fn aurora_shim_pm_post_fw_ready(ctx: *mut PmCtx);
+    fn aurora_shim_pm_detach(ctx: *mut PmCtx);
+    fn aurora_shim_of_mem_region(
+        dev: *mut bindings::device,
+        name: *const c_char,
+        phys_out: *mut u64,
+        size_out: *mut u64,
+        cpu_out: *mut *mut c_void,
+        is_wb_out: *mut bool,
+    ) -> c_int;
+    fn aurora_shim_memremap(phys: u64, size: usize, is_wb: bool) -> *mut c_void;
+    fn aurora_shim_mem_unmap(cpu: *mut c_void, is_wb: bool);
+    fn aurora_shim_ioremap_res(
+        pdev: *mut bindings::platform_device,
+        idx: c_int,
+        name: *const c_char,
+        phys_out: *mut u64,
+        size_out: *mut u64,
+    ) -> *mut c_void;
+    fn aurora_shim_iounmap(base: *mut c_void);
+    fn aurora_shim_dma_alloc(
+        dev: *mut bindings::device,
+        size: usize,
+        dma_out: *mut u64,
+    ) -> *mut c_void;
+    fn aurora_shim_pt_alloc(dev: *mut bindings::device, dma_out: *mut u64) -> *mut c_void;
+    fn aurora_shim_dma_free(dev: *mut bindings::device, size: usize, cpu: *mut c_void, dma: u64);
+    fn aurora_shim_cond_resched_or_fatal() -> bool;
+    fn aurora_shim_fw_alloc(
+        dev: *mut bindings::device,
+        size: usize,
+        pages_out: *mut u64,
+        max_pages: usize,
+        handle_out: *mut *mut FwMemHandle,
+    ) -> *mut c_void;
+    fn aurora_shim_fw_alloc_wc(
+        dev: *mut bindings::device,
+        size: usize,
+        pages_out: *mut u64,
+        max_pages: usize,
+        handle_out: *mut *mut FwMemHandle,
+    ) -> *mut c_void;
+    fn aurora_shim_fw_free(handle: *mut FwMemHandle);
+    fn aurora_shim_work_alloc(
+        fn_cb: unsafe extern "C" fn(*mut c_void),
+        ctx: *mut c_void,
+    ) -> *mut WorkCtx;
+    fn aurora_shim_work_queue(work_ctx: *mut WorkCtx) -> bool;
+    fn aurora_shim_work_destroy(work_ctx: *mut WorkCtx);
+    fn aurora_shim_gem_vmap(
+        obj: *mut bindings::drm_gem_object,
+        cookie_out: *mut *mut GemVmapCookie,
+    ) -> *mut c_void;
+    fn aurora_shim_gem_vunmap(obj: *mut bindings::drm_gem_object, cookie: *mut GemVmapCookie);
+    fn aurora_shim_clean_range(addr: *const c_void, len: usize);
+    fn aurora_shim_clean_range_nodsb(addr: *const c_void, len: usize);
+    fn aurora_shim_flush_inval_range(addr: *const c_void, len: usize);
+    fn aurora_shim_flush_inval_range_nodsb(addr: *const c_void, len: usize);
+    fn aurora_shim_dsb_sy();
+    fn aurora_shim_fence_is_signaled(fence: *mut bindings::dma_fence) -> bool;
+    fn aurora_shim_fence_combine(
+        a: *mut bindings::dma_fence,
+        b: *mut bindings::dma_fence,
+    ) -> *mut bindings::dma_fence;
+    fn aurora_shim_tlbi_vmalle1os();
+    fn aurora_shim_tlbi_aside1os(asid: u32);
+    fn aurora_shim_tlbi_vae1os(asid: u32, va: u64);
+    fn aurora_shim_tlbi_rvae1os_range(asid: u32, va: u64, size: u64);
+    fn aurora_shim_zero_wc(ptr: *mut c_void, len: usize);
+    fn aurora_shim_mbox_get(dev: *mut bindings::device, idx: c_int) -> *mut AppleMbox;
+    fn aurora_shim_mbox_start_cpu(mbox: *mut AppleMbox) -> c_int;
+    fn aurora_shim_mbox_stop_cpu(mbox: *mut AppleMbox) -> bool;
+    fn aurora_shim_rtkit_boot_with_log(
+        rtk: *mut bindings::apple_rtkit,
+        log_msg: u64,
+        shmem_ready: *const core::sync::atomic::AtomicI32,
+        crashed: *const core::sync::atomic::AtomicI32,
+    ) -> c_int;
+    fn aurora_shim_sys_ram_bytes() -> u64;
+    fn aurora_shim_timer_freq() -> u64;
+    fn aurora_shim_timer_counter() -> u64;
+    fn aurora_shim_of_read_u32_array(
+        dev: *mut bindings::device,
+        prop: *const c_char,
+        out: *mut u32,
+        count: usize,
+    ) -> c_int;
+    fn aurora_shim_of_read_opps(
+        dev: *mut bindings::device,
+        freq_mhz: *mut u32,
+        volt_mv: *mut u32,
+        sram_mv: *mut u32,
+        volt1_mv: *mut u32,
+        sram1_mv: *mut u32,
+        lanes_out: *mut u32,
+        max_count: usize,
+    ) -> c_int;
+    fn aurora_shim_of_read_aux_opps(
+        dev: *mut bindings::device,
+        freq_mhz: *mut u32,
+        volt0_mv: *mut u32,
+        volt1_mv: *mut u32,
+        sram_floor_mv_out: *mut u32,
+        lanes_out: *mut u32,
+        max_count: usize,
+    ) -> c_int;
+    fn aurora_shim_adt_read_gpu_opps(
+        freq_mhz: *mut u32,
+        aux_freq_mhz: *mut u32,
+        volt_mv: *mut u32,
+        sram_mv: *mut u32,
+        max_count: usize,
+    ) -> c_int;
+    fn aurora_shim_clpc_get(dev: *mut bindings::device, out: *mut *mut ClpcCtx) -> c_int;
+    fn aurora_shim_clpc_has_gpu(ctx: *const ClpcCtx) -> bool;
+    fn aurora_shim_clpc_set_effort(ctx: *mut ClpcCtx, effort_ptr: *mut c_void);
+    fn aurora_shim_clpc_poke(ctx: *mut ClpcCtx);
+    fn aurora_shim_clpc_put(ctx: *mut ClpcCtx);
+    fn aurora_shim_userptr_pin(
+        dev: *mut bindings::device,
+        userptr: u64,
+        size: u64,
+        readonly: bool,
+        pages_out: *mut *mut *mut bindings::page,
+        nr_pages_out: *mut c_ulong,
+        sgt_out: *mut *mut bindings::sg_table,
+    ) -> c_int;
+    fn aurora_shim_userptr_unpin(
+        dev: *mut bindings::device,
+        pages: *mut *mut bindings::page,
+        nr_pages: c_ulong,
+        sgt: *mut bindings::sg_table,
+        readonly: bool,
+    );
+    fn aurora_shim_sgt_iter_pages(
+        sgt: *mut bindings::sg_table,
+        phys_out: *mut u64,
+        max_pages: usize,
+    ) -> c_int;
+    fn aurora_shim_gem_set_ro_mmap(obj: *mut bindings::drm_gem_object);
+    fn aurora_shim_vma_allow(
+        obj: *mut bindings::drm_gem_object,
+        file: *mut bindings::drm_file,
+    ) -> c_int;
+    fn aurora_shim_vma_revoke(
+        obj: *mut bindings::drm_gem_object,
+        file: *mut bindings::drm_file,
+    );
+}
+
+pub(crate) struct PmGuard(*mut PmCtx);
+
+// SAFETY: `PmCtx` is only dropped during device teardown after all active users stop.
+unsafe impl Send for PmGuard {}
+// SAFETY: `PmCtx` is immutable while held.
+unsafe impl Sync for PmGuard {}
+
+impl PmGuard {
+    pub(crate) fn attach(
+        dev: *mut bindings::device,
+        is_classic: bool,
+        prepare_pmp: bool,
+    ) -> Result<Self> {
+        // SAFETY: `dev` is a valid platform device pointer during probe.
+        let p = from_err_ptr(unsafe { aurora_shim_pm_attach(dev, is_classic, prepare_pmp) })?;
+        Ok(Self(p))
+    }
+
+    pub(crate) fn post_fw_ready(&self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is live until `Drop`.
+            unsafe { aurora_shim_pm_post_fw_ready(self.0) };
+        }
+    }
+}
+
+impl Drop for PmGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was returned by `aurora_shim_pm_attach`.
+            unsafe { aurora_shim_pm_detach(self.0) };
+        }
+    }
+}
+
+pub(crate) struct ReservedRegion {
+    pub(crate) phys: u64,
+    pub(crate) size: u64,
+    pub(crate) cpu: *mut u8,
+    pub(crate) is_wb: bool,
+}
+
+// SAFETY: Reserved memory carveouts are device-lifetime mappings synchronized explicitly.
+unsafe impl Send for ReservedRegion {}
+// SAFETY: Reserved memory carveouts are synchronized by UAT/firmware ownership rules.
+unsafe impl Sync for ReservedRegion {}
+
+impl ReservedRegion {
+    pub(crate) fn map(dev: *mut bindings::device, name: &CStr) -> Option<Self> {
+        let mut phys = 0u64;
+        let mut size = 0u64;
+        let mut cpu = core::ptr::null_mut();
+        let mut is_wb = false;
+        // SAFETY: `dev` and `name` are valid; output pointers are valid stack locals.
+        let ret = unsafe {
+            aurora_shim_of_mem_region(
+                dev,
+                name.as_char_ptr(),
+                &mut phys,
+                &mut size,
+                &mut cpu,
+                &mut is_wb,
+            )
+        };
+        if ret == 0 && !cpu.is_null() {
+            Some(Self {
+                phys,
+                size,
+                cpu: cpu.cast::<u8>(),
+                is_wb,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for ReservedRegion {
+    fn drop(&mut self) {
+        if !self.cpu.is_null() {
+            // SAFETY: `self.cpu` was returned by `aurora_shim_of_mem_region`.
+            unsafe { aurora_shim_mem_unmap(self.cpu.cast::<c_void>(), self.is_wb) };
+        }
+    }
+}
+
+pub(crate) struct IoRegion {
+    pub(crate) base: *mut u8,
+    pub(crate) phys: u64,
+    pub(crate) size: u64,
+}
+
+// SAFETY: MMIO mapping lives for the platform device binding and uses volatile accesses.
+unsafe impl Send for IoRegion {}
+// SAFETY: Volatile MMIO reads/writes to distinct registers are synchronized by callers.
+unsafe impl Sync for IoRegion {}
+
+impl IoRegion {
+    pub(crate) fn ioremap(
+        pdev: *mut bindings::platform_device,
+        idx: i32,
+        name: Option<&CStr>,
+    ) -> Option<Self> {
+        let mut phys = 0u64;
+        let mut size = 0u64;
+        let cname = name.map_or(core::ptr::null(), |s| s.as_char_ptr());
+        // SAFETY: `pdev` is a valid platform_device pointer.
+        let base = unsafe { aurora_shim_ioremap_res(pdev, idx, cname, &mut phys, &mut size) };
+        if base.is_null() {
+            None
+        } else {
+            Some(Self {
+                base: base.cast::<u8>(),
+                phys,
+                size,
+            })
+        }
+    }
+
+    #[inline]
+    pub(crate) fn read32(&self, off: usize) -> u32 {
+        // SAFETY: callers check `off + 4 <= self.size`.
+        unsafe { core::ptr::read_volatile(self.base.add(off).cast::<u32>()) }
+    }
+
+    #[inline]
+    pub(crate) fn write32(&self, off: usize, val: u32) {
+        // SAFETY: callers check `off + 4 <= self.size`.
+        unsafe { core::ptr::write_volatile(self.base.add(off).cast::<u32>(), val) }
+    }
+
+    #[inline]
+    pub(crate) fn write64(&self, off: usize, val: u64) {
+        // SAFETY: callers check `off + 8 <= self.size`.
+        unsafe { core::ptr::write_volatile(self.base.add(off).cast::<u64>(), val) }
+    }
+}
+
+impl Drop for IoRegion {
+    fn drop(&mut self) {
+        if !self.base.is_null() {
+            // SAFETY: `self.base` came from `aurora_shim_ioremap_res`.
+            unsafe { aurora_shim_iounmap(self.base.cast::<c_void>()) };
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn dma_alloc(dev: *mut bindings::device, size: usize) -> Option<(*mut u8, u64)> {
+    let mut dma = 0u64;
+    // SAFETY: `dev` is either valid or null (for KUnit fallback).
+    let p = unsafe { aurora_shim_dma_alloc(dev, size, &mut dma) };
+    if p.is_null() {
+        None
+    } else {
+        Some((p.cast::<u8>(), dma))
+    }
+}
+
+#[inline]
+pub(crate) fn pt_alloc(dev: *mut bindings::device) -> Option<(*mut u8, u64)> {
+    let mut dma = 0u64;
+    // SAFETY: `dev` is either valid or null (for KUnit fallback).
+    let p = unsafe { aurora_shim_pt_alloc(dev, &mut dma) };
+    if p.is_null() {
+        None
+    } else {
+        Some((p.cast::<u8>(), dma))
+    }
+}
+
+#[inline]
+pub(crate) fn cond_resched_or_fatal() -> bool {
+    // SAFETY: only called from sleepable task context during large page-table loops.
+    unsafe { aurora_shim_cond_resched_or_fatal() }
+}
+
+#[inline]
+pub(crate) fn dma_free(dev: *mut bindings::device, size: usize, cpu: *mut u8, dma: u64) {
+    if !cpu.is_null() {
+        // SAFETY: pointer was allocated by `dma_alloc` with matching `dev`/`size`/`dma`.
+        unsafe { aurora_shim_dma_free(dev, size, cpu.cast::<c_void>(), dma) };
+    }
+}
+
+pub(crate) fn fw_alloc(
+    dev: *mut bindings::device,
+    size: usize,
+) -> Option<(*mut u8, KVec<u64>, *mut FwMemHandle)> {
+    fw_alloc_inner(dev, size, false)
+}
+
+pub(crate) fn fw_alloc_wc(
+    dev: *mut bindings::device,
+    size: usize,
+) -> Option<(*mut u8, KVec<u64>, *mut FwMemHandle)> {
+    fw_alloc_inner(dev, size, true)
+}
+
+fn fw_alloc_inner(
+    dev: *mut bindings::device,
+    size: usize,
+    wc: bool,
+) -> Option<(*mut u8, KVec<u64>, *mut FwMemHandle)> {
+    let nr_pages = (size + crate::chip::PAGE_SIZE - 1) / crate::chip::PAGE_SIZE;
+    if nr_pages == 0 {
+        return None;
+    }
+    let mut pages = KVec::with_capacity(nr_pages, GFP_KERNEL).ok()?;
+    for _ in 0..nr_pages {
+        pages.push(0, GFP_KERNEL).ok()?;
+    }
+    let mut handle = core::ptr::null_mut();
+    // SAFETY: `pages` holds `nr_pages` entries and `handle` is a valid stack out-pointer.
+    let cpu = unsafe {
+        if wc {
+            aurora_shim_fw_alloc_wc(dev, size, pages.as_mut_ptr(), nr_pages, &mut handle)
+        } else {
+            aurora_shim_fw_alloc(dev, size, pages.as_mut_ptr(), nr_pages, &mut handle)
+        }
+    };
+    if cpu.is_null() || handle.is_null() {
+        return None;
+    }
+    Some((cpu.cast::<u8>(), pages, handle))
+}
+
+#[inline]
+pub(crate) fn fw_free(handle: *mut FwMemHandle) {
+    if !handle.is_null() {
+        // SAFETY: `handle` was returned by `fw_alloc`.
+        unsafe { aurora_shim_fw_free(handle) };
+    }
+}
+
+#[inline]
+pub(crate) fn work_alloc(
+    fn_cb: unsafe extern "C" fn(*mut c_void),
+    ctx: *mut c_void,
+) -> *mut WorkCtx {
+    // SAFETY: caller ensures `ctx` remains valid until `work_destroy` completes.
+    unsafe { aurora_shim_work_alloc(fn_cb, ctx) }
+}
+
+#[inline]
+pub(crate) fn work_queue(work_ctx: *mut WorkCtx) -> bool {
+    if work_ctx.is_null() {
+        return false;
+    }
+    // SAFETY: `work_ctx` was returned by `work_alloc` and not yet destroyed.
+    unsafe { aurora_shim_work_queue(work_ctx) }
+}
+
+#[inline]
+pub(crate) fn work_destroy(work_ctx: *mut WorkCtx) {
+    if !work_ctx.is_null() {
+        // SAFETY: `work_ctx` was returned by `work_alloc`.
+        unsafe { aurora_shim_work_destroy(work_ctx) };
+    }
+}
+
+#[inline]
+pub(crate) fn gem_vmap(
+    obj: *mut bindings::drm_gem_object,
+) -> Option<(*mut u8, *mut GemVmapCookie)> {
+    let mut cookie: *mut GemVmapCookie = core::ptr::null_mut();
+    // SAFETY: caller passes a live referenced shmem GEM object.
+    let cpu = unsafe { aurora_shim_gem_vmap(obj, &mut cookie) };
+    if cpu.is_null() || cookie.is_null() {
+        None
+    } else {
+        Some((cpu.cast::<u8>(), cookie))
+    }
+}
+
+#[inline]
+pub(crate) fn gem_vunmap(obj: *mut bindings::drm_gem_object, cookie: *mut GemVmapCookie) {
+    if !cookie.is_null() {
+        // SAFETY: `cookie` was returned by `gem_vmap` for `obj`.
+        unsafe { aurora_shim_gem_vunmap(obj, cookie) };
+    }
+}
+
+#[inline]
+pub(crate) fn clean_range(addr: *const u8, len: usize) {
+    // SAFETY: caller guarantees `[addr, addr + len)` is a mapped kernel range.
+    unsafe { aurora_shim_clean_range(addr.cast::<c_void>(), len) };
+}
+
+#[inline]
+pub(crate) fn clean_range_nodsb(addr: *const u8, len: usize) {
+    // SAFETY: caller guarantees `[addr, addr + len)` is a mapped kernel range.
+    unsafe { aurora_shim_clean_range_nodsb(addr.cast::<c_void>(), len) };
+}
+
+#[inline]
+pub(crate) fn flush_inval_range(addr: *const u8, len: usize) {
+    // SAFETY: caller guarantees `[addr, addr + len)` is a mapped kernel range.
+    unsafe { aurora_shim_flush_inval_range(addr.cast::<c_void>(), len) };
+}
+
+#[inline]
+pub(crate) fn flush_inval_range_nodsb(addr: *const u8, len: usize) {
+    // SAFETY: caller guarantees `[addr, addr + len)` is a mapped kernel range.
+    unsafe { aurora_shim_flush_inval_range_nodsb(addr.cast::<c_void>(), len) };
+}
+
+#[inline]
+pub(crate) fn dsb_sy() {
+    // SAFETY: memory barrier instruction with no preconditions.
+    unsafe { aurora_shim_dsb_sy() };
+}
+
+#[inline]
+pub(crate) fn fence_is_signaled(fence: *mut bindings::dma_fence) -> bool {
+    // SAFETY: caller passes a live referenced `struct dma_fence`.
+    unsafe { aurora_shim_fence_is_signaled(fence) }
+}
+
+#[inline]
+pub(crate) fn fence_combine(
+    a: *mut bindings::dma_fence,
+    b: *mut bindings::dma_fence,
+) -> *mut bindings::dma_fence {
+    // SAFETY: caller passes live referenced (or null) `struct dma_fence` pointers;
+    // returns an owned reference to either one fence or a new `dma_fence_array`.
+    unsafe { aurora_shim_fence_combine(a, b) }
+}
+
+#[inline]
+pub(crate) fn tlbi_vmalle1os() {
+    // SAFETY: EL1 outer-shareable TLB invalidation.
+    unsafe { aurora_shim_tlbi_vmalle1os() };
+}
+
+#[inline]
+pub(crate) fn tlbi_aside1os(asid: u32) {
+    // SAFETY: EL1 outer-shareable ASID TLB invalidation.
+    unsafe { aurora_shim_tlbi_aside1os(asid) };
+}
+
+#[inline]
+pub(crate) fn tlbi_vae1os(asid: u32, va: u64) {
+    // SAFETY: EL1 outer-shareable page TLB invalidation.
+    unsafe { aurora_shim_tlbi_vae1os(asid, va) };
+}
+
+#[inline]
+pub(crate) fn tlbi_rvae1os_range(asid: u32, va: u64, size: u64) {
+    // SAFETY: EL1 outer-shareable range TLB invalidation.
+    unsafe { aurora_shim_tlbi_rvae1os_range(asid, va, size) };
+}
+
+#[inline]
+pub(crate) fn zero_region(ptr: *mut u8, len: usize, is_wb: bool) {
+    if is_wb {
+        // SAFETY: caller guarantees `[ptr, ptr + len)` is writable normal WB memory.
+        unsafe { core::ptr::write_bytes(ptr, 0, len) };
+    } else {
+        // SAFETY: caller guarantees `[ptr, ptr + len)` is writable WC/MMIO memory.
+        unsafe { aurora_shim_zero_wc(ptr.cast::<c_void>(), len) };
+    }
+}
+
+#[inline]
+pub(crate) fn mbox_get(dev: *mut bindings::device, idx: i32) -> *mut AppleMbox {
+    // SAFETY: `dev` is a valid platform device pointer.
+    unsafe { aurora_shim_mbox_get(dev, idx) }
+}
+
+#[inline]
+pub(crate) fn mbox_start_cpu(mbox: *mut AppleMbox) -> Result {
+    // SAFETY: `mbox` is null or returned by `mbox_get`.
+    to_result(unsafe { aurora_shim_mbox_start_cpu(mbox) })
+}
+
+#[inline]
+pub(crate) fn mbox_stop_cpu(mbox: *mut AppleMbox) -> bool {
+    // SAFETY: `mbox` is null or returned by `mbox_get`.
+    unsafe { aurora_shim_mbox_stop_cpu(mbox) }
+}
+
+#[inline]
+pub(crate) fn rtkit_boot_with_log(
+    rtk: *mut bindings::apple_rtkit,
+    log_msg: u64,
+    shmem_ready: &core::sync::atomic::AtomicI32,
+    crashed: &core::sync::atomic::AtomicI32,
+) -> Result {
+    // SAFETY: `rtk` is a live apple_rtkit handle and atomics outlive the synchronous call.
+    to_result(unsafe {
+        aurora_shim_rtkit_boot_with_log(rtk, log_msg, shmem_ready as *const _, crashed as *const _)
+    })
+}
+
+#[inline]
+pub(crate) fn sys_ram_bytes() -> u64 {
+    // SAFETY: reads global kernel memory info.
+    unsafe { aurora_shim_sys_ram_bytes() }
+}
+
+#[inline]
+pub(crate) fn timer_freq() -> u64 {
+    // SAFETY: reads ARM64 CNTFRQ_EL0.
+    unsafe { aurora_shim_timer_freq() }
+}
+
+#[inline]
+pub(crate) fn timer_counter() -> u64 {
+    // SAFETY: reads ARM64 CNTPCT_EL0.
+    unsafe { aurora_shim_timer_counter() }
+}
+
+#[inline]
+pub(crate) fn of_read_u32_array(dev: *mut bindings::device, prop: &CStr, out: &mut [u32]) -> i32 {
+    // SAFETY: `dev` is valid or null; `out` slice provides valid writable buffer.
+    unsafe { aurora_shim_of_read_u32_array(dev, prop.as_char_ptr(), out.as_mut_ptr(), out.len()) }
+}
+
+#[inline]
+pub(crate) fn of_read_opps(
+    dev: *mut bindings::device,
+    freq: &mut [u32],
+    volt: &mut [u32],
+    sram: &mut [u32],
+    volt1: &mut [u32],
+    sram1: &mut [u32],
+) -> (usize, usize) {
+    let max_n = freq
+        .len()
+        .min(volt.len())
+        .min(sram.len())
+        .min(volt1.len())
+        .min(sram1.len());
+    let mut lanes = 1u32;
+    // SAFETY: all slices have length >= `max_n`.
+    let n = unsafe {
+        aurora_shim_of_read_opps(
+            dev,
+            freq.as_mut_ptr(),
+            volt.as_mut_ptr(),
+            sram.as_mut_ptr(),
+            volt1.as_mut_ptr(),
+            sram1.as_mut_ptr(),
+            &mut lanes,
+            max_n,
+        )
+    };
+    if n < 0 { (0, 1) } else { (n as usize, (lanes as usize).clamp(1, 2)) }
+}
+
+#[inline]
+pub(crate) fn of_read_aux_opps(
+    dev: *mut bindings::device,
+    freq: &mut [u32],
+    volt0: &mut [u32],
+    volt1: &mut [u32],
+) -> (usize, usize, u32) {
+    let max_n = freq.len().min(volt0.len()).min(volt1.len());
+    let mut floor_mv = 0u32;
+    let mut lanes = 1u32;
+    // SAFETY: all slices have length >= `max_n`.
+    let n = unsafe {
+        aurora_shim_of_read_aux_opps(
+            dev,
+            freq.as_mut_ptr(),
+            volt0.as_mut_ptr(),
+            volt1.as_mut_ptr(),
+            &mut floor_mv,
+            &mut lanes,
+            max_n,
+        )
+    };
+    if n < 0 {
+        (0, 1, 0)
+    } else {
+        (n as usize, (lanes as usize).clamp(1, 2), floor_mv)
+    }
+}
+
+#[inline]
+pub(crate) fn adt_read_gpu_opps(
+    freq: &mut [u32],
+    aux_freq: &mut [u32],
+    volt: &mut [u32],
+    sram: &mut [u32],
+) -> usize {
+    let max_n = freq
+        .len()
+        .min(aux_freq.len())
+        .min(volt.len())
+        .min(sram.len());
+    // SAFETY: all slices have length >= `max_n`.
+    let n = unsafe {
+        aurora_shim_adt_read_gpu_opps(
+            freq.as_mut_ptr(),
+            aux_freq.as_mut_ptr(),
+            volt.as_mut_ptr(),
+            sram.as_mut_ptr(),
+            max_n,
+        )
+    };
+    if n < 0 { 0 } else { n as usize }
+}
+
+pub(crate) struct ClpcGuard(*mut ClpcCtx);
+
+// SAFETY: `ClpcCtx` uses atomic hot-path updates and workqueue synchronization; freed only on unbind.
+unsafe impl Send for ClpcGuard {}
+// SAFETY: `aurora_shim_clpc_poke` is lockless and safe for concurrent callers.
+unsafe impl Sync for ClpcGuard {}
+
+impl ClpcGuard {
+    pub(crate) fn get(dev: *mut bindings::device) -> Result<Self> {
+        let mut ctx = core::ptr::null_mut();
+        // SAFETY: `dev` is a valid platform device pointer during probe.
+        to_result(unsafe { aurora_shim_clpc_get(dev, &mut ctx) })?;
+        Ok(Self(ctx))
+    }
+
+    #[inline]
+    pub(crate) fn raw(&self) -> *mut ClpcCtx {
+        self.0
+    }
+
+    #[inline]
+    pub(crate) fn is_present(&self) -> bool {
+        // SAFETY: `self.0` is null or a live `ClpcCtx` owned by `self`.
+        unsafe { aurora_shim_clpc_has_gpu(self.0) }
+    }
+}
+
+impl Drop for ClpcGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was returned by `aurora_shim_clpc_get`.
+            unsafe { aurora_shim_clpc_put(self.0) };
+            self.0 = core::ptr::null_mut();
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn clpc_set_effort(ctx: *mut ClpcCtx, effort_ptr: *mut u8) {
+    if !ctx.is_null() {
+        // SAFETY: `effort_ptr` is null or points to `RegionC.effort` (+0xe4, 8 B) owned by Firmware.
+        unsafe { aurora_shim_clpc_set_effort(ctx, effort_ptr.cast::<c_void>()) };
+    }
+}
+
+#[inline]
+pub(crate) fn clpc_poke(ctx: *mut ClpcCtx) {
+    if !ctx.is_null() {
+        // SAFETY: `ctx` outlives all active kicks (dropped after DRM registration unbinds).
+        unsafe { aurora_shim_clpc_poke(ctx) };
+    }
+}
+
+pub(crate) struct UserptrPin {
+    pub(crate) dev: *mut bindings::device,
+    pub(crate) pages: *mut *mut bindings::page,
+    pub(crate) nr_pages: c_ulong,
+    pub(crate) sgt: *mut bindings::sg_table,
+    pub(crate) readonly: bool,
+}
+
+// SAFETY: Pinned pages + DMA-mapped sg_table are owned by the GEM BO and freed on drop.
+unsafe impl Send for UserptrPin {}
+// SAFETY: Read-only access to `sgt` during VM_BIND is synchronized by GEM lifetime.
+unsafe impl Sync for UserptrPin {}
+
+impl UserptrPin {
+    pub(crate) fn pin(
+        dev: *mut bindings::device,
+        userptr: u64,
+        size: u64,
+        readonly: bool,
+    ) -> Result<Self> {
+        let mut pages = core::ptr::null_mut();
+        let mut nr_pages = 0;
+        let mut sgt = core::ptr::null_mut();
+        // SAFETY: `dev` is valid and output pointers are valid locals.
+        to_result(unsafe {
+            aurora_shim_userptr_pin(dev, userptr, size, readonly, &mut pages, &mut nr_pages, &mut sgt)
+        })?;
+        Ok(Self {
+            dev,
+            pages,
+            nr_pages,
+            sgt,
+            readonly,
+        })
+    }
+}
+
+impl Drop for UserptrPin {
+    fn drop(&mut self) {
+        // SAFETY: fields were populated by `aurora_shim_userptr_pin`.
+        unsafe {
+            aurora_shim_userptr_unpin(self.dev, self.pages, self.nr_pages, self.sgt, self.readonly);
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn sgt_iter_pages(sgt: *mut bindings::sg_table, out: &mut [u64]) -> Result<usize> {
+    // SAFETY: `sgt` is a DMA-mapped sg_table and `out` is valid writable memory.
+    let n = unsafe { aurora_shim_sgt_iter_pages(sgt, out.as_mut_ptr(), out.len()) };
+    if n < 0 {
+        Err(Error::from_errno(n))
+    } else {
+        Ok(n as usize)
+    }
+}
+
+#[inline]
+pub(crate) fn memremap(phys: u64, size: usize, is_wb: bool) -> *mut u8 {
+    // SAFETY: `phys` is a firmware-published physical address range.
+    unsafe { aurora_shim_memremap(phys, size, is_wb).cast::<u8>() }
+}
+
+#[inline]
+pub(crate) fn mem_unmap(cpu: *mut u8, is_wb: bool) {
+    if !cpu.is_null() {
+        // SAFETY: `cpu` came from `memremap`.
+        unsafe { aurora_shim_mem_unmap(cpu.cast::<c_void>(), is_wb) };
+    }
+}
+
+#[inline]
+pub(crate) fn gem_set_ro_mmap(obj: *mut bindings::drm_gem_object) {
+    // SAFETY: `obj` is a freshly constructed shmem GEM object before exposure to userspace.
+    unsafe { aurora_shim_gem_set_ro_mmap(obj) };
+}
+
+#[inline]
+pub(crate) fn vma_allow(obj: *mut bindings::drm_gem_object, file: *mut bindings::drm_file) -> Result {
+    // SAFETY: `obj` and `file` are live DRM objects.
+    to_result(unsafe { aurora_shim_vma_allow(obj, file) })
+}
+
+#[inline]
+pub(crate) fn vma_revoke(obj: *mut bindings::drm_gem_object, file: *mut bindings::drm_file) {
+    // SAFETY: `obj` and `file` are live DRM objects (or tag pointer for revoke).
+    unsafe { aurora_shim_vma_revoke(obj, file) };
+}
