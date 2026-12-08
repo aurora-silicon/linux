@@ -977,9 +977,9 @@ static int apple_isp_pm_post_notify(struct notifier_block *nb, unsigned long eve
 
 /*
  * The node of the DCP presenting the software camera indicator
- * (apple,camera-indicator), best-effort: the camera probes and streams without
- * it. Not looked up without the DRM driver, which has nothing to ask. The DCP
- * device is found when a stream starts, because it may probe after the ISP.
+ * (apple,camera-indicator). A board that provides this property requires a
+ * confirmed present before streaming. The DCP device is looked up when a
+ * stream starts, since it may probe after the ISP.
  */
 static struct device_node *apple_isp_indicator_node(struct device *dev)
 {
@@ -1009,6 +1009,8 @@ static int apple_isp_probe(struct platform_device *pdev)
 
 	isp->dev = dev;
 	isp->hw = of_device_get_match_data(dev);
+	isp->capture_indicator_required =
+		of_property_present(dev->of_node, "apple,camera-indicator");
 	isp->dcp_np = apple_isp_indicator_node(dev);
 	platform_set_drvdata(pdev, isp);
 	dev_set_drvdata(dev, isp);

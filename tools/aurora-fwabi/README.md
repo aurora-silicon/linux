@@ -28,6 +28,35 @@ that must fail.
   driver table carries yet (27.2: G17P, the T8140 work). A build marked
   `same_as` has the same interface as another (27.2.1 = 27.2).
 
+## Adding a release
+
+`facts-update.py FACTS FRAGMENT` merges the facts an ingest emits for a new
+build. A build with the same values as an earlier one is recorded as the same
+interface (`also` for ANE/AVE, `same_as` for the GPU, the interface's `builds`
+for DCP); new values are appended; a fragment that changes a released build
+is refused (exit 2) and nothing is written. Run the generator's `--check`
+after a merge: a new interface fails it until the driver table follows.
+
+## IPSW sweep
+
+`ipsw-sweep.json` is the result of running the whole chain (ingest, facts
+merge, every generator check) on every macOS release the drivers support:
+12.3 to 27.3 beta 1, 14 builds, from Apple's restore images, full OTAs (14.7+)
+and debug kits. It records the value the ingest computed for each firmware
+identity constant the drivers ship (DCP/PMP UUIDs, AVE CRCs, GPU digests, ANE
+pins), the DCP method tags of each build, and the GPU allocation tables and
+version words per build and chip. Report:
+`traces/fwabi/20261208-ipsw-validation/README.md` on the swarm store.
+
+`ipsw-sweep-check.py` (suite `fwabi-ipsw-sweep`) re-reads the constants from
+the tree. It fails when a swept constant changes value, a DCP method table
+names a tag that is not a method of a build it serves, or a matched GPU
+allocation table or version word equals no computed one. A constant the
+sweep has not seen, or a changed per-board loaded-image GPU digest (the
+`LOADED` verdict: iBoot-written board values are hashed, so no restore image
+reproduces it), is a warning; `--strict` makes warnings fail. Refresh the
+file with the private sweep after a release; do not hand-edit it.
+
 ## Inventory
 
 `inventory.py [--aura DIR] [--out FILE]` lists every firmware-version-dependent
