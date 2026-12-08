@@ -1222,12 +1222,15 @@ def converter(root):
     keep the converter powered as before. A sleep path that switches the
     GPIO itself leaves it neither on for good nor off at a connect, and the
     firmware restart after a deep sleep, which powers it up itself, queues
-    the power-down again.
+    the power-down again, as does the end of a lend.
     """
     restart = apple_function(root, 'dcp_s2r_restart_done')
     on = 'gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 1);'
     idle = 'dcp_fabric_hdmi_converter_idle(dcp);'
     assert on in restart and idle in restart[restart.rindex(on):], 'dcp_s2r_restart_done'
+    release = apple_function(root, 'dcp_typec_route_deactivate')
+    back = 'dcp->connector_type = dcp->fixed_connector_type;'
+    assert back in release and idle in release[release.index(back):], 'dcp_typec_route_deactivate'
     names = ('dcp_hdmi_converter_managed', 'dcp_hdmi_converter_set',
              'dcp_fabric_hdmi_converter_wake', 'dcp_fabric_hdmi_converter_idle',
              'dcp_hdmi_converter_off_work')
@@ -1364,6 +1367,10 @@ int main(void)
  assert(pwren.level == 1 && dcp.hdmi_converter_on);
  dcp_fabric_hdmi_converter_idle(&dcp);
  assert(!dcp.hdmi_converter_off_wq.pending);
+ /* Given back, as dcp_typec_route_deactivate() does: down after the delay. */
+ dcp.typec = false;
+ dcp_fabric_hdmi_converter_idle(&dcp); run_off();
+ assert(pwren.level == 0 && !dcp.hdmi_converter_on);
  puts("case lent complete");
 
  /* A sleep path powered the converter up behind this driver's back. */

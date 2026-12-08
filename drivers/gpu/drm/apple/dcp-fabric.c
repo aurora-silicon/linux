@@ -1097,6 +1097,8 @@ static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 
 	if (dcp->fixed_connector_type != DRM_MODE_CONNECTOR_USB) {
 		dcp->connector_type = dcp->fixed_connector_type;
+		/* Its HDMI converter, kept powered while the pipeline was lent. */
+		dcp_fabric_hdmi_converter_idle(dcp);
 
 		/*
 		 * Only hand the pipeline back to its fixed output if that output
