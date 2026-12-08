@@ -125,6 +125,10 @@ extern "C" {
     ) -> isize;
     fn sep_stac_ta_read(id: u8, buf: *mut u8, len: usize) -> isize;
     fn sep_stac_ta_autopair() -> bool;
+    pub(crate) fn sep_stac_ta_capture_arm(enable: bool) -> c_int;
+    pub(crate) fn sep_stac_ta_capture_ready() -> bool;
+    pub(crate) fn sep_stac_ta_capture_take(out: *mut u8, cap: usize) -> isize;
+    pub(crate) fn sep_stac_ta_capture_len() -> usize;
 }
 
 // The lengths the shim reads into.
@@ -234,6 +238,7 @@ unsafe extern "C" fn detached(ctx: *mut c_void) {
     // The attach context belongs to the physical attach that just ended; the
     // next attach runs its own handshake.
     *sep.stac_attach.lock() = None;
+    *sep.ta_bio_device.lock() = None;
     sep.stac_ta_event(Event::Detached);
 }
 
@@ -985,11 +990,35 @@ impl SepData {
     /// acknowledged link-up the lifecycle moves on; a link-down answers
     /// nothing.
     fn stac_run_connection_state(&self, id: &AccessoryId, up: bool) -> Option<Event> {
+        if !up {
+            // Verify stops using the keyboard at once; the enclave hears of
+            // it after the link-down below.
+            *self.ta_bio_device.lock() = None;
+        }
         let req = stac_ops::connection_state_request(id, up);
-        match self.stac_call(stac_ops::Op::ConnectionState.opcode(), &req, 0) {
+        let reply = self.stac_call(stac_ops::Op::ConnectionState.opcode(), &req, 0);
+        if !up {
+            // Let the enclave drop the keyboard from its biometric device
+            // list too, whatever it answered to the link-down.
+            self.stac_update_device_list();
+        }
+        match reply {
             Ok(crate::stac::Reply::Body(body)) if stac_ops::expect_empty(&body).is_ok() => {
                 if up {
-                    dev_info!(self.dev, "stac: keyboard session up\n");
+                    // The enclave learns of the keyboard first; verify sees
+                    // its record only once the enclave took it.
+                    if self.stac_update_device_list() {
+                        let mut biodev = [0u8; crate::sbio::TA_DEVICE_RECORD_LEN];
+                        biodev[..4].copy_from_slice(&crate::sbio::IPI_DEVICE_ACCESSORY.to_le_bytes());
+                        biodev[4..].copy_from_slice(&id.0);
+                        *self.ta_bio_device.lock() = Some(biodev);
+                        dev_info!(self.dev, "stac: keyboard session up; Touch ID sensor ready\n");
+                    } else {
+                        dev_info!(
+                            self.dev,
+                            "stac: keyboard session up; the enclave did not update its biometric device list, keyboard sensor not used\n"
+                        );
+                    }
                 }
                 up.then_some(Event::Connected)
             }
@@ -1003,6 +1032,17 @@ impl SepData {
                 Some(Event::Failed)
             }
         }
+    }
+
+    /// Asks the biometric service to refresh its device list
+    /// (UPDATE_DEVICE_LIST, 0x7b) from the enclave's accessory state. Waits
+    /// for any open image operation to end first, so it never lands between
+    /// an image's PREPARE and CLEANUP. Inside an open match operation it is
+    /// fine: a keyboard connecting during a prompt was matched in that same
+    /// prompt on hardware. Returns whether the enclave accepted it.
+    fn stac_update_device_list(&self) -> bool {
+        let _image = self.sbio_image_lock.lock();
+        matches!(self.sbio_call(&crate::sbio::sbio_update_device_list()), crate::SbioOutcome::Ok(_))
     }
 
     /// Finalises a detach the grace period ended (0x08). It answers nothing and
