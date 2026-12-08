@@ -161,6 +161,78 @@ static void glue_fini_unpublishes(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, dcp_hdcp_match_service(&g->ep, "dcpdp-device-epic", false));
 }
 
+/*
+ * Repeated modesets announce fresh HDCP 1.x and 2.2 sessions without AFK
+ * teardowns: each protocol version retires its predecessor so reusable slots
+ * do not exhaust AFK_MAX_CHANNEL.
+ */
+static void glue_session_supersede_retires_slot(struct kunit *test)
+{
+	struct glue_fixture *g = glue_new(test, true);
+	struct apple_epic_service *slots;
+	const struct apple_epic_service_ops *relay_ops, *iface_ops, *sess_ops;
+	unsigned int round, i;
+
+	slots = kunit_kcalloc(test, 4, sizeof(*slots), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, slots);
+	for (i = 0; i < 4; i++)
+		spin_lock_init(&slots[i].lock);
+
+	spin_lock_init(&g->h.svc_lock);
+	init_waitqueue_head(&g->h.ev_wq);
+	g->h.wq = alloc_ordered_workqueue("hdcp-slot-test", 0);
+	KUNIT_ASSERT_NOT_NULL(test, g->h.wq);
+	INIT_WORK(&g->h.teardown_work, dcp_hdcp_teardown_work);
+	INIT_WORK(&g->h.prop_work, dcp_hdcp_prop_work);
+
+	relay_ops = dcp_hdcp_match_service(&g->ep, "dcpdp-device-epic", false);
+	iface_ops = dcp_hdcp_match_service(&g->ep, "dcpdptx-hdcp-interface", false);
+	sess_ops = dcp_hdcp_match_service(&g->ep, "dcpdptx-hdcp-auth-session", false);
+	KUNIT_ASSERT_NOT_NULL(test, relay_ops);
+	KUNIT_ASSERT_NOT_NULL(test, iface_ops);
+	KUNIT_ASSERT_NOT_NULL(test, sess_ops);
+	KUNIT_EXPECT_TRUE(test, relay_ops->reusable);
+	KUNIT_EXPECT_TRUE(test, iface_ops->reusable);
+	KUNIT_EXPECT_TRUE(test, sess_ops->reusable);
+	KUNIT_EXPECT_FALSE(test, sess_ops->singleton);
+
+	for (round = 0; round < 2 * AFK_MAX_CHANNEL; round++) {
+		u32 ch1 = 5 + round * 4;
+		u32 ch2 = 7 + round * 4;
+		struct apple_epic_service *s1 = NULL, *s2 = NULL;
+
+		for (i = 0; i < 4; i++) {
+			if (afk_service_reinit(&slots[i], &g->ep, sess_ops, ch1)) {
+				s1 = &slots[i];
+				break;
+			}
+		}
+		KUNIT_ASSERT_NOT_NULL(test, s1);
+		sess_ops->init(s1, "dcpdptx-hdcp-auth-session",
+			       "AppleDCPDPTXHDCP1Controller", 0);
+		KUNIT_EXPECT_TRUE(test, dcp_hdcp_is_hdcp1(&g->h, s1));
+
+		for (i = 0; i < 4; i++) {
+			if (afk_service_reinit(&slots[i], &g->ep, sess_ops, ch2)) {
+				s2 = &slots[i];
+				break;
+			}
+		}
+		KUNIT_ASSERT_NOT_NULL(test, s2);
+		if (round == 1)
+			g->h.session = g->h.hdcp2;
+		sess_ops->init(s2, "dcpdptx-hdcp-auth-session",
+			       "AppleDCPDPTXHDCP2Controller", 0);
+		KUNIT_EXPECT_FALSE(test, dcp_hdcp_is_hdcp1(&g->h, s2));
+		if (round == 1) {
+			KUNIT_EXPECT_NULL(test, g->h.session);
+			KUNIT_EXPECT_TRUE(test, g->h.closed);
+		}
+	}
+	flush_workqueue(g->h.wq);
+	destroy_workqueue(g->h.wq);
+}
+
 static struct kunit_case dcp_hdcp_glue_cases[] = {
 	KUNIT_CASE(glue_match_by_name),
 	KUNIT_CASE(glue_session_without_hdcp_declines),
@@ -168,6 +240,7 @@ static struct kunit_case dcp_hdcp_glue_cases[] = {
 	KUNIT_CASE(glue_hdcp1_session_declined),
 	KUNIT_CASE(glue_stale_teardown_skipped),
 	KUNIT_CASE(glue_fini_unpublishes),
+	KUNIT_CASE(glue_session_supersede_retires_slot),
 	{ }
 };
 
