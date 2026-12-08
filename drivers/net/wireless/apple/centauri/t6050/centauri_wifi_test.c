@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Included by centauri_wifi.c to exercise the connect request checks. */
 #include <kunit/test.h>
+#include <linux/if_arp.h>
 
 struct connect_case {
 	const char *name;
@@ -159,6 +160,151 @@ static void connect_roam_state_test(struct kunit *test)
 							  WLAN_STATUS_UNSPECIFIED_FAILURE));
 }
 
+struct centauri_t6050_mac_fake {
+	int stop_ret;
+	int cfg_rets[2];
+	unsigned int stop_calls;
+	unsigned int cfg_calls;
+	u8 last_addr[ETH_ALEN];
+};
+
+static struct centauri_t6050_mac_fake t6050_mac_fake_ctx;
+
+static int t6050_mac_fake_stop(struct centauri_t6050_wifi *wifi)
+{
+	t6050_mac_fake_ctx.stop_calls++;
+	return t6050_mac_fake_ctx.stop_ret;
+}
+
+static int t6050_mac_fake_configure(struct centauri_t6050_wifi *wifi,
+				    const u8 *address)
+{
+	unsigned int idx = t6050_mac_fake_ctx.cfg_calls++;
+
+	memcpy(t6050_mac_fake_ctx.last_addr, address, ETH_ALEN);
+	return idx < ARRAY_SIZE(t6050_mac_fake_ctx.cfg_rets) ?
+		t6050_mac_fake_ctx.cfg_rets[idx] : -EINVAL;
+}
+
+static void set_mac_state_test(struct kunit *test)
+{
+	static const u8 old_mac[ETH_ALEN] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
+	static const u8 new_mac[ETH_ALEN] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee };
+	struct centauri_t6050_wifi *wifi = kunit_kzalloc(test, sizeof(*wifi), GFP_KERNEL);
+	struct net_device *netdev;
+	struct sockaddr addr = { .sa_family = ARPHRD_ETHER };
+	int restore;
+
+	KUNIT_ASSERT_NOT_NULL(test, wifi);
+	mutex_init(&wifi->lock);
+	netdev = alloc_etherdev(sizeof(wifi));
+	KUNIT_ASSERT_NOT_NULL(test, netdev);
+	*(struct centauri_t6050_wifi **)netdev_priv(netdev) = wifi;
+	dev_addr_set(netdev, old_mac);
+	memcpy(addr.sa_data, new_mac, ETH_ALEN);
+
+	/* Sleep/pause guards reject MAC change without clearing configured. */
+	wifi->configured = true;
+	wifi->transport_paused = true;
+	KUNIT_EXPECT_EQ(test, net_set_mac_address(netdev, &addr), -EBUSY);
+	KUNIT_EXPECT_TRUE(test, wifi->configured);
+	wifi->transport_paused = false;
+
+	wifi->host_sleep_sent = true;
+	KUNIT_EXPECT_EQ(test, net_set_mac_address(netdev, &addr), -EBUSY);
+	KUNIT_EXPECT_TRUE(test, wifi->configured);
+	wifi->host_sleep_sent = false;
+
+	wifi->pm_prepared = true;
+	KUNIT_EXPECT_EQ(test, net_set_mac_address(netdev, &addr), -EBUSY);
+	KUNIT_EXPECT_TRUE(test, wifi->configured);
+	wifi->pm_prepared = false;
+
+	wifi->command_failed = true;
+	KUNIT_EXPECT_EQ(test, net_set_mac_address(netdev, &addr), -EIO);
+	KUNIT_EXPECT_TRUE(test, wifi->configured);
+	wifi->command_failed = false;
+
+	/* Firmware refusal on stop leaves station configured; no restore issued. */
+	t6050_mac_fake_ctx = (struct centauri_t6050_mac_fake) {
+		.stop_ret = -EREMOTEIO,
+	};
+	KUNIT_EXPECT_EQ(test,
+			station_change_mac(wifi, new_mac, old_mac, &restore,
+					   t6050_mac_fake_stop,
+					   t6050_mac_fake_configure),
+			-EREMOTEIO);
+	KUNIT_EXPECT_TRUE(test, wifi->configured);
+	KUNIT_EXPECT_EQ(test, restore, 0);
+	KUNIT_EXPECT_EQ(test, t6050_mac_fake_ctx.stop_calls, 1U);
+	KUNIT_EXPECT_EQ(test, t6050_mac_fake_ctx.cfg_calls, 0U);
+
+	/* Transport fault on stop clears configured and skips doomed restore. */
+	t6050_mac_fake_ctx = (struct centauri_t6050_mac_fake) {
+		.stop_ret = -EIO,
+	};
+	KUNIT_EXPECT_EQ(test,
+			station_change_mac(wifi, new_mac, old_mac, &restore,
+					   t6050_mac_fake_stop,
+					   t6050_mac_fake_configure),
+			-EIO);
+	KUNIT_EXPECT_FALSE(test, wifi->configured);
+	KUNIT_EXPECT_EQ(test, restore, 0);
+	KUNIT_EXPECT_EQ(test, t6050_mac_fake_ctx.stop_calls, 1U);
+	KUNIT_EXPECT_EQ(test, t6050_mac_fake_ctx.cfg_calls, 0U);
+
+	/* Refusal on configure restores old MAC directly without second stop. */
+	wifi->configured = true;
+	t6050_mac_fake_ctx = (struct centauri_t6050_mac_fake) {
+		.stop_ret = 0,
+		.cfg_rets = { -EREMOTEIO, 0 },
+	};
+	KUNIT_EXPECT_EQ(test,
+			station_change_mac(wifi, new_mac, old_mac, &restore,
+					   t6050_mac_fake_stop,
+					   t6050_mac_fake_configure),
+			-EREMOTEIO);
+	KUNIT_EXPECT_TRUE(test, wifi->configured);
+	KUNIT_EXPECT_EQ(test, restore, 0);
+	KUNIT_EXPECT_EQ(test, t6050_mac_fake_ctx.stop_calls, 1U);
+	KUNIT_EXPECT_EQ(test, t6050_mac_fake_ctx.cfg_calls, 2U);
+	KUNIT_EXPECT_MEMEQ(test, t6050_mac_fake_ctx.last_addr, old_mac, ETH_ALEN);
+
+	/* Transport fault on configure skips restore and leaves configured false. */
+	t6050_mac_fake_ctx = (struct centauri_t6050_mac_fake) {
+		.stop_ret = 0,
+		.cfg_rets = { -ETIMEDOUT, 0 },
+	};
+	KUNIT_EXPECT_EQ(test,
+			station_change_mac(wifi, new_mac, old_mac, &restore,
+					   t6050_mac_fake_stop,
+					   t6050_mac_fake_configure),
+			-ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, wifi->configured);
+	KUNIT_EXPECT_EQ(test, restore, 0);
+	KUNIT_EXPECT_EQ(test, t6050_mac_fake_ctx.stop_calls, 1U);
+	KUNIT_EXPECT_EQ(test, t6050_mac_fake_ctx.cfg_calls, 1U);
+
+	/* Success stops once, configures new MAC, and keeps configured true. */
+	wifi->configured = true;
+	t6050_mac_fake_ctx = (struct centauri_t6050_mac_fake) {
+		.stop_ret = 0,
+		.cfg_rets = { 0, 0 },
+	};
+	KUNIT_EXPECT_EQ(test,
+			station_change_mac(wifi, new_mac, old_mac, &restore,
+					   t6050_mac_fake_stop,
+					   t6050_mac_fake_configure),
+			0);
+	KUNIT_EXPECT_TRUE(test, wifi->configured);
+	KUNIT_EXPECT_EQ(test, restore, 0);
+	KUNIT_EXPECT_EQ(test, t6050_mac_fake_ctx.stop_calls, 1U);
+	KUNIT_EXPECT_EQ(test, t6050_mac_fake_ctx.cfg_calls, 1U);
+	KUNIT_EXPECT_MEMEQ(test, t6050_mac_fake_ctx.last_addr, new_mac, ETH_ALEN);
+
+	free_netdev(netdev);
+}
+
 static atomic_t s2idle_test_work_runs;
 
 static void s2idle_test_work(struct work_struct *work)
@@ -247,12 +393,47 @@ static void s2idle_resume_kick_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&s2idle_test_work_runs), 0);
 }
 
+static void deauth_request_check_test(struct kunit *test)
+{
+	static const u8 ap_bssid[ETH_ALEN] = { 0x74, 0xf9, 0x2c, 0x74, 0xf3, 0xde };
+	static const u8 other_bssid[ETH_ALEN] = { 0x68, 0xd7, 0x9a, 0x42, 0x95, 0xac };
+	struct cfg80211_deauth_request req = {
+		.bssid = ap_bssid,
+		.reason_code = WLAN_REASON_DEAUTH_LEAVING,
+	};
+
+	/* Matching BSSID cancels an in-flight connect or tears down an active link. */
+	KUNIT_EXPECT_EQ(test, deauth_request_check(true, true, false, ap_bssid, &req), 0);
+	KUNIT_EXPECT_EQ(test, deauth_request_check(true, false, true, ap_bssid, &req), 0);
+
+	/* Idle station or mismatched BSSID returns -ENOTCONN. */
+	KUNIT_EXPECT_EQ(test, deauth_request_check(true, false, false, ap_bssid, &req),
+			-ENOTCONN);
+	KUNIT_EXPECT_EQ(test, deauth_request_check(true, true, false, other_bssid, &req),
+			-ENOTCONN);
+
+	/* Wrong netdev returns -ENODEV. */
+	KUNIT_EXPECT_EQ(test, deauth_request_check(false, true, false, ap_bssid, &req),
+			-ENODEV);
+
+	/* Unsupported IEs and local_state_change are rejected with -EOPNOTSUPP. */
+	req.ie_len = 4;
+	KUNIT_EXPECT_EQ(test, deauth_request_check(true, true, false, ap_bssid, &req),
+			-EOPNOTSUPP);
+	req.ie_len = 0;
+	req.local_state_change = true;
+	KUNIT_EXPECT_EQ(test, deauth_request_check(true, true, false, ap_bssid, &req),
+			-EOPNOTSUPP);
+}
+
 static struct kunit_case centauri_t6050_wifi_test_cases[] = {
 	KUNIT_CASE_PARAM(connect_classify_test, connect_case_gen_params),
 	KUNIT_CASE(connect_band_test),
 	KUNIT_CASE(connect_roam_state_test),
+	KUNIT_CASE(deauth_request_check_test),
 	KUNIT_CASE(rx_poll_recheck_test),
 	KUNIT_CASE(s2idle_resume_kick_test),
+	KUNIT_CASE(set_mac_state_test),
 	{}
 };
 

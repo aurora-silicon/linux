@@ -57,8 +57,11 @@ typedef uint64_t dma_addr_t;
 #define AVD_MAX_FRAMES 16
 enum avd_image_fmt { AVD_IMG_FMT_ANY, AVD_IMG_FMT_420_8BIT, AVD_IMG_FMT_420_10BIT,
  AVD_IMG_FMT_422_8BIT, AVD_IMG_FMT_422_10BIT };
+#define AVD_FRAME_RESERVED 1
 #define AVD_FRAME_SUBMITTED 2
 #define AVD_FRAME_DONE 3
+#define spin_lock_irqsave(lock, flags) do { (void)(lock); (flags) = 0; } while (0)
+#define spin_unlock_irqrestore(lock, flags) do { (void)(lock); (void)(flags); } while (0)
 #define IRQ_HANDLED 1
 #define system_dfl_wq NULL
 typedef int irqreturn_t;
@@ -97,13 +100,13 @@ struct avd_variant { unsigned int quirks, revision, fifo_slots, vp_slots[4], vp_
  void (*configure_stream)(struct avd_dev *,dma_addr_t,u8,u32); };
 struct avd_dev { const struct avd_variant *variant; struct avd_frame *building; bool queued;
  struct avd_qfw *qfw; void *ctrl,*mbox,*dev; u32 capabilities;
- struct avd_frame frames[16]; int queue_work; };
+ struct avd_frame frames[16]; int queue_work, queue_lock; };
 struct vb2_buffer { struct { size_t length; bool dbuf_mapped; } planes[1]; dma_addr_t dma;
  unsigned int memory; };
 struct vb2_v4l2_buffer { struct vb2_buffer vb2_buf; };
 struct v4l2_m2m_buffer { struct vb2_v4l2_buffer vb; };
 struct avd_comp { u32 size; size_t start_offset; u32 offsets[4]; };
-struct avd_decoded_buffer { struct v4l2_m2m_buffer base; struct avd_comp comp; unsigned int bank; };
+struct avd_decoded_buffer { struct v4l2_m2m_buffer base; bool h264_intra; struct avd_comp comp; unsigned int bank; };
 struct avd_ctx;
 struct avd_coded_fmt_ops { unsigned int (*pp_kicks)(struct avd_ctx *);
  void (*vp_done)(struct avd_ctx *,struct vb2_v4l2_buffer *); };
@@ -138,10 +141,11 @@ static dma_addr_t vb2_dma_contig_plane_dma_addr(struct vb2_buffer *b, int p)
 { (void)p; return b->dma; }
 static struct vb2_buffer *vb2_find_buffer(void *q, u64 t)
 { (void)q; (void)t; return NULL; }
+static struct vb2_buffer *colocated;
 static struct vb2_buffer *avd_find_ref(struct avd_ctx *c, u64 t)
-{ (void)c; (void)t; return NULL; }
+{ (void)c; return t == 7 ? colocated : NULL; }
 static struct vb2_buffer *avd_find_ref_gen(struct avd_ctx *c, u64 t, u32 *g)
-{ (void)c; (void)t; *g = 0; return NULL; }
+{ *g = 0; return avd_find_ref(c, t); }
 static u32 avd_ref_buf_gen(struct avd_ctx *c, struct avd_decoded_buffer *b)
 { (void)c; (void)b; return 0; }
 static void *vb2_plane_cookie(struct vb2_buffer *b, unsigned int p)
@@ -187,6 +191,8 @@ def ix_grid_fixture(avd):
             body)
 
 
+PRELUDE += '#define time_after_eq(a,b) ((long)((a)-(b)) >= 0)\n'
+PRELUDE += function((ROOT / 'avd-queue-internal.h').read_text(), 'avd_slot_expired')
 PRELUDE += interchange_fixture(ROOT)
 
 MAIN = r'''
@@ -279,13 +285,13 @@ int main(int argc, char **argv)
  }
  for (unsigned int mode=0; mode<2; mode++) {
   dev.queued=!mode;
-  for(unsigned int c=0;c<8;c++) for(unsigned int b=0;b<test_banks;b++) {h264[c].bank[b].busy=false;h264[c].bank[b].submitted=false;}
+  for(unsigned int c=0;c<8;c++) for(unsigned int b=0;b<test_banks;b++) {h264[c].bank[b].busy=false;h264[c].bank[b].submitted=NULL;}
   for (unsigned int idx=0; idx<variant.fifo_slots; idx++) {
    char path[4096]; FILE *out;
    ctx.priv=&h264[idx/test_banks];struct avd_h264_ctx *hc=ctx.priv;
    assert(!avd_h264_pick_bank(&ctx,&dst.base.vb));
    assert(hc->b==&hc->bank[idx%test_banks]);hc->b->active_slice=&slice;
-   hc->b->submitted=true;
+   hc->b->submitted=&frame;
    ctx.job_fifo=hc->b->bufs.inst.addr;
    assert(ctx.job_fifo && hc->b->bufs.above_info.addr && hc->b->bufs.ip_above.addr &&
           hc->b->bufs.lf_above.addr && hc->b->bufs.lf_above_info.addr && hc->b->bufs.mv_above_info.addr);
@@ -495,6 +501,48 @@ int main(void) {
   assert(!avd_h264_alloc_bufs(&ctx,&hc.bank[b]));
   hc.bank[b].alloc_slice_num=20;hc.bank[b].slices=calloc(20,sizeof(struct avd_buf));
  }
+ /* A non-IDR I picture has no colocated MVs. Adding a P slice gives
+  * the picture MVs even if the final slice is I again. */
+ struct avd_segment segment = {0};
+ ctx.job = (struct avd_job){.segments=&segment, .max=1};
+ decode.dpb[0].flags = V4L2_H264_DPB_ENTRY_FLAG_VALID | V4L2_H264_DPB_ENTRY_FLAG_ACTIVE;
+ decode.dpb[7].reference_ts = 7;
+ decode.dpb[7].flags = decode.dpb[0].flags;
+ sl.ref_pic_list1[0].index = 7;
+ colocated = &reference.base.vb.vb2_buf;
+ colocated->planes[0].length = 0x300000;
+ for (unsigned int mixed = 0; mixed < 2; mixed++) {
+  fixture_run.base.bufs.dst = &reference.base.vb;
+  assert(!avd_h264_pick_bank(&ctx, &reference.base.vb));
+  sl.first_mb_in_slice = 0;
+  sl.slice_type = V4L2_H264_SLICE_TYPE_I;
+  stream_slice_data(&ctx, &fixture_run, 0x100000, 256, 0);
+  sl.first_mb_in_slice = 10;
+  sl.slice_type = mixed ? V4L2_H264_SLICE_TYPE_P : V4L2_H264_SLICE_TYPE_I;
+  stream_slice_data(&ctx, &fixture_run, 0x100000, 256, 0);
+  sl.first_mb_in_slice = 20;
+  sl.slice_type = V4L2_H264_SLICE_TYPE_I;
+  stream_slice_data(&ctx, &fixture_run, 0x100000, 256, 0);
+
+  hc.b->submitted = &frames[0];
+  avd_h264_done(&ctx, &src, &reference.base.vb, VB2_BUF_STATE_DONE);
+  fixture_run.base.bufs.dst = &dst[0].base.vb;
+  sl.first_mb_in_slice = 0;
+  sl.slice_type = V4L2_H264_SLICE_TYPE_B;
+  segment.num = 0;
+  stream_slice_data(&ctx, &fixture_run, 0x100000, 256, 0);
+  u32 ref_word = AVD_OP_SL_REF | AVD_OP_SL_REF_FLAG2(1);
+  if (mixed) {
+   assert(segment.instructions[segment.num - 2] == (ref_word | BIT(18)));
+   dma_addr_t addr = colocated->dma + avd_h264_mv_offset(&ctx, colocated->planes[0].length);
+   assert(segment.instructions[segment.num - 1] == addr >> AVD_LSR_ADDR_SHIFT);
+  } else {
+   assert(segment.instructions[segment.num - 1] == (ref_word | BIT(4)));
+  }
+ }
+ colocated = NULL;
+ ctx.job = (struct avd_job){0};
+ sl.slice_type = V4L2_H264_SLICE_TYPE_I;
  /* Applied SPS controls reject unequal depths for both codecs. */
  struct v4l2_ctrl_hevc_sps hevc={.chroma_format_idc=1,
   .log2_min_luma_coding_block_size_minus3=1,.log2_diff_max_min_luma_coding_block_size=2,
@@ -525,9 +573,11 @@ int main(void) {
  src.flags=V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF;sl.first_mb_in_slice=0;dma_count=0;
  assert(!avd_h264_run(&ctx));assert(held_finishes==1&&hc.bank[1].busy&&!hc.bank[1].submitted);
  assert(hc.bank[0].busy&&hc.bank[0].submitted&&dst[0].bank==1);
+ assert(!dst[1].h264_intra && hc.bank[1].pending_intra);
  sl.first_mb_in_slice=33;sl.slice_type=V4L2_H264_SLICE_TYPE_SP;
  assert(avd_h264_run(&ctx)==-EINVAL);assert(!hc.bank[1].busy&&!hc.bank[1].slice_num&&!dst[1].bank&&!ctx.job.segments);
  assert(hc.bank[0].busy&&hc.bank[0].submitted&&hc.bank[0].slice_num==1);
+ assert(!dst[1].h264_intra);
  /* A missing-first continuation cannot borrow the submitted picture's bank. */
  sl.slice_type=V4L2_H264_SLICE_TYPE_I;assert(avd_h264_run(&ctx)==-EINVAL);
  /* Repeated/decreasing macroblock positions, FMO, unequal depths and bad data abort only the builder. */
@@ -567,7 +617,9 @@ int main(void) {
  assert(avd_h264_pick_bank(&ctx,&dst[1].base.vb)==-EBUSY);
  avd_h264_done(&ctx,&src,&dst[0].base.vb,VB2_BUF_STATE_DONE);
  assert(!hc.bank[0].busy&&hc.bank[1].busy&&hc.b==&hc.bank[1]);
- avd_h264_done(&ctx,&src,&dst[1].base.vb,VB2_BUF_STATE_DONE);assert(!hc.bank[1].busy);
+ assert(dst[0].h264_intra && !dst[1].h264_intra);
+ avd_h264_done(&ctx,&src,&dst[1].base.vb,VB2_BUF_STATE_ERROR);
+ assert(!hc.bank[1].busy && !dst[1].h264_intra);
  assert(postambles==38&&held_finishes==22&&submissions==2);
  /* The legacy transport collects the same held slices in its single bank. */
  dev.queued=false;hc.nbanks=1;dev.building=&frames[0];fixture_run.base.bufs.dst=&dst[0].base.vb;
@@ -577,6 +629,53 @@ int main(void) {
  sl.first_mb_in_slice=66;src.flags=0;dma_count=0;assert(!avd_h264_run(&ctx));
  assert(submissions==3&&frames[0].fifo_iova==hc.bank[0].bufs.inst.addr&&!ctx.fifo_idx);
  avd_h264_done(&ctx,&src,&dst[0].base.vb,VB2_BUF_STATE_DONE);assert(!hc.bank[0].busy);
+ /* Build the next B program while the reference still owns bank 0. */
+ dev.queued = true;
+ hc.nbanks = 2;
+ colocated = &reference.base.vb.vb2_buf;
+ dev.frames[0].prog = &programs[0];
+ enum { I_FRAME, P_FRAME, CANCELLED_I, EXPIRED_I, DONE_I };
+ for (unsigned int picture = I_FRAME; picture <= DONE_I; picture++) {
+  bool failed = picture == CANCELLED_I || picture == EXPIRED_I;
+  bool intra = picture == I_FRAME || picture == DONE_I;
+  dev.building = &dev.frames[0];
+  dev.frames[0].tag = (picture + 1) << 4;
+  dev.frames[0].status = 0;
+  decode.dpb[7].reference_ts = 0;
+  reference.h264_intra = false;
+  fixture_run.base.bufs.dst = &reference.base.vb;
+  sl.first_mb_in_slice = 0;
+  sl.slice_type = picture == P_FRAME ? V4L2_H264_SLICE_TYPE_P : V4L2_H264_SLICE_TYPE_I;
+  assert(!avd_h264_run(&ctx));
+  assert(hc.bank[0].submitted == &dev.frames[0] && !reference.h264_intra);
+  dev.frames[0].state = AVD_FRAME_SUBMITTED;
+  dev.frames[0].deadline = jiffies + 1;
+  if (picture == EXPIRED_I || picture == DONE_I)
+   dev.frames[0].deadline = jiffies;
+  if (picture == DONE_I)
+   avd_frame_complete(&dev, dev.frames[0].tag, 0);
+  if (picture == CANCELLED_I)
+   avd_frame_complete(&dev, dev.frames[0].tag, -ECANCELED);
+  decode.dpb[7].reference_ts = 7;
+  dev.building = &frames[1];
+  fixture_run.base.bufs.dst = &dst[1].base.vb;
+  sl.slice_type = V4L2_H264_SLICE_TYPE_B;
+  assert(!avd_h264_run(&ctx));
+  assert(hc.bank[1].submitted == &frames[1]);
+  u32 *end = (u32 *)programs[1].cpu + frames[1].prog_words - 1;
+  u32 ref_word = AVD_OP_SL_REF | AVD_OP_SL_REF_FLAG2(1);
+  if (intra) {
+   assert(end[-1] == (ref_word | BIT(4)));
+  } else {
+   dma_addr_t addr = colocated->dma + avd_h264_mv_offset(&ctx, colocated->planes[0].length);
+   assert(end[-2] == (ref_word | BIT(18)));
+   assert(end[-1] == addr >> AVD_LSR_ADDR_SHIFT);
+  }
+  avd_h264_done(&ctx, &src, &reference.base.vb, failed ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
+  avd_h264_done(&ctx, &src, &dst[1].base.vb, VB2_BUF_STATE_DONE);
+  assert(reference.h264_intra == intra);
+ }
+ puts("PASS: pipelined H.264 B program with submitted I/P, cancelled, expired and completed I references");
  for(unsigned int b=0;b<2;b++) {
   struct avd_h264_bufs *buf=&hc.bank[b].bufs;
   free(buf->inst.cpu);free(buf->pipe_state.cpu);free(buf->above_info.cpu);free(buf->ip_above.cpu);

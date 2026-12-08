@@ -466,6 +466,7 @@
 };
 
 &aop {
+	compatible = "apple,t6040-aop";
 	/* The calibration properties come from the bootloader. */
 	aop_accel: accel {
 		compatible = "apple,t6041-aop-accel", "apple,aop-accel";
@@ -626,57 +627,19 @@
 		status = "disabled";
 	};
 
-	/* ACIO 0 remains disabled until its host-router handoff is supported. */
-	usb4_0_mbox: mailbox@381108000 {
-		compatible = "apple,t6041-asc-mailbox", "apple,asc-mailbox-v4";
-		reg = <0x3 0x81108000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 934 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 935 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 936 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 937 IRQ_TYPE_LEVEL_HIGH>;
-		interrupt-names = "send-empty", "send-not-empty",
-				  "recv-empty", "recv-not-empty";
-		#mbox-cells = <0>;
-		power-domains = <&ps_atc0_cio>;
-		status = "disabled";
-	};
-
-	/* ACIO 1 remains disabled until its host-router handoff is supported. */
-	usb4_1_mbox: mailbox@389108000 {
-		compatible = "apple,t6041-asc-mailbox", "apple,asc-mailbox-v4";
-		reg = <0x3 0x89108000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 944 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 945 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 946 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 947 IRQ_TYPE_LEVEL_HIGH>;
-		interrupt-names = "send-empty", "send-not-empty",
-				  "recv-empty", "recv-not-empty";
-		#mbox-cells = <0>;
-		power-domains = <&ps_atc1_cio>;
-		status = "disabled";
-	};
-
-	/* ACIO 2 remains disabled until its host-router handoff is supported. */
-	usb4_2_mbox: mailbox@391108000 {
-		compatible = "apple,t6041-asc-mailbox", "apple,asc-mailbox-v4";
-		reg = <0x3 0x91108000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 954 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 955 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 956 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 957 IRQ_TYPE_LEVEL_HIGH>;
-		interrupt-names = "send-empty", "send-not-empty",
-				  "recv-empty", "recv-not-empty";
-		#mbox-cells = <0>;
-		power-domains = <&ps_atc2_cio>;
-		status = "disabled";
-	};
+#include "t604x-usb4-mbox.dtsi"
 
 };
 
 &avd {
+	/* PIODMA block at +0x1070000 in the ADT avd0 range; DART stream 1 (mapper-avd0-piodma). */
+	reg = <0x2 0x81080000 0x0 0x14000>,
+	      <0x2 0x81094000 0x0 0x14000>,
+	      <0x2 0x810a8000 0x0 0x4000>,
+	      <0x2 0x81100000 0x0 0x10000>,
+	      <0x2 0x81070000 0x0 0x4000>;
+	reg-names = "code", "sram", "mbox", "ctrl", "piodma";
+	iommus = <&avd_dart 0>, <&avd_dart 1>;
 	power-domains = <&ps_avd_sys>, <&pmc_soc_max>;
 	power-domain-names = "core", "perf";
 };

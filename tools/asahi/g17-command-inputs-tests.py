@@ -5,7 +5,7 @@
 Compiles production `command_inputs()` (`sync_input.rs`) against a model of
 `Inputs` (an unsignalled-input list, shared through an `Arc`) to prove:
 1. A command whose compute sources take over none of the inputs shares the
-   submission's list.
+   submission's list. Without firmware sources it shares without scanning.
 2. A command whose sources take over some inputs waits only on the others, in a
    list of its own.
 3. A command whose sources take over every input not yet signalled waits on
@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[2]
 G17 = ROOT / 'drivers/gpu/drm/asahi/g17'
 
 MUTATIONS = [
+    'scan-without-sources',
     'wait-on-covered',
     'always-share',
 ]
@@ -42,7 +43,11 @@ def build_harness(mutation=None):
     src = (G17 / 'sync_input.rs').read_text()
     select = item(src, 'pub(crate) fn command_inputs<')
 
-    if mutation == 'wait-on-covered':
+    if mutation == 'scan-without-sources':
+        old = 'let Some(covered) = covered else {'
+        assert old in select
+        select = select.replace(old, old + '\n        let _ = inputs.clone().next();', 1)
+    elif mutation == 'wait-on-covered':
         old = '.filter(|fence| !covered(fence))'
         assert old in select
         select = select.replace(old, '.filter(|_| true)', 1)
@@ -96,23 +101,30 @@ fn main() {{
     let all = [a, b, done];
     let shared = Inputs::new(all.iter()).unwrap();
 
-    // 1. No source covers an input: the command shares the submission's list.
-    let none = command_inputs(shared.as_ref(), all.iter(), |_| false).unwrap();
+    let without_sources = command_inputs(
+        shared.as_ref(),
+        std::iter::once_with(|| panic!("a command without firmware sources must not visit inputs")),
+        None::<fn(&Fence) -> bool>,
+    ).unwrap().unwrap();
+    assert!(std::sync::Arc::ptr_eq(&without_sources.0, shared.as_ref().unwrap()));
+
+    // Sources are present but none covers an input: still share the submission's list.
+    let none = command_inputs(shared.as_ref(), all.iter(), Some(|_: &Fence| false)).unwrap();
     assert!(std::sync::Arc::ptr_eq(&none.as_ref().unwrap().0, shared.as_ref().unwrap()),
             "an uncovered command must share the submission's list");
     assert_eq!(ids(&none), vec![1, 2]);
 
     // 2. Sources cover a: the command waits on b only, in a list of its own.
-    let part = command_inputs(shared.as_ref(), all.iter(), |fence| fence.id == 1).unwrap();
+    let part = command_inputs(shared.as_ref(), all.iter(), Some(|fence: &Fence| fence.id == 1)).unwrap();
     assert_eq!(ids(&part), vec![2], "a partly covered command must wait on its uncovered inputs only");
     assert!(!std::sync::Arc::ptr_eq(&part.as_ref().unwrap().0, shared.as_ref().unwrap()));
 
     // 3. Sources cover a and b; done has signalled: nothing to wait for.
-    let covered = command_inputs(shared.as_ref(), all.iter(), |fence| fence.id != 3).unwrap();
+    let covered = command_inputs(shared.as_ref(), all.iter(), Some(|fence: &Fence| fence.id != 3)).unwrap();
     assert!(covered.is_none(), "a command its sources cover must wait on no input");
 
     // 4. Nothing unsignalled in the submission: nothing to wait for.
-    assert!(command_inputs(None, [done].iter(), |_| false).unwrap().is_none());
+    assert!(command_inputs(None, [done].iter(), None::<fn(&Fence) -> bool>).unwrap().is_none());
 
     println!("PASS g17 command inputs");
 }}

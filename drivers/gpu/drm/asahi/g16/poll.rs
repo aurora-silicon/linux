@@ -108,6 +108,8 @@ struct StatsSnapshot {
     slots: super::slots::SlotStats,
     engine: super::engine::Stats,
     prof: super::engine::Prof,
+    stats_seen_tags: u64,
+    stats_util_delta_ticks: Option<u64>,
 }
 
 /// The `aurora-g16/stats` debugfs file contents.
@@ -326,10 +328,9 @@ impl Shared {
             let mut retired_any = false;
             let mut restored_event = false;
             let mut pub_res = Ok(());
-            if had_flights
-                && (was_evented || recovery_pending || firmware.oldest_stamp_reached())
-            {
+            if had_flights && (was_evented || recovery_pending || firmware.oldest_stamp_reached()) {
                 let stage_before = firmware.events.stage_events;
+                let stats_before = firmware.events.stats_events;
                 let term_before = firmware.oldest_terminal_events();
                 pub_res = firmware.session.transport().and_then(|()| {
                     retired_any = firmware.retire_once(done)?;
@@ -338,8 +339,10 @@ impl Shared {
                         firmware.check_hangs(done)?;
                     }
                     if was_evented && !retired_any && !firmware.engine.flights.is_empty() {
-                        let non_terminal_only = term_before.is_some()
-                            && firmware.events.stage_events != stage_before
+                        let drained_any = firmware.events.stage_events != stage_before
+                            || firmware.events.stats_events != stats_before;
+                        let non_terminal_only = drained_any
+                            && term_before.is_some()
                             && firmware.oldest_terminal_events() == term_before
                             && !firmware.oldest_stamp_reached()
                             && !firmware.recovery.receipt_fault
@@ -773,6 +776,7 @@ impl Firmware {
         }
         let was_frozen = self.engine.frozen;
         let stage_before = self.events.stage_events;
+        let stats_before = self.events.stats_events;
         let term_before = self.oldest_terminal_events();
         let mut lap = Lap::start();
         let start = lap.on().then(now_ns);
@@ -828,12 +832,21 @@ impl Firmware {
             self.engine.prof.poll_ns += now_ns().wrapping_sub(start);
         }
         published?;
-        // A TA-only (0x70) EP 0x20 interrupt while FS is still running does not signal flight
-        // retirement: avoid burning the receipt-tail spin or arming a short repoll storm for it,
-        // unless a ready job waits behind its own VM's flights (`held_wait`).
-        let non_terminal_only = !retired_any
+        // A TA-only (0x70) or non-recovery statistics EP 0x20 interrupt while flights are still
+        // running does not signal flight retirement: avoid burning the receipt-tail spin or arming
+        // a short repoll storm for it, unless a ready job waits behind its own VM's flights
+        // (`held_wait`). Require a correlated non-terminal drain on step 0
+        // (`tail == EVENT_RETIRE_POLLS`) so an ambiguous empty-ring wake still preserves early
+        // terminal receipt retries and concurrent non-terminal traffic never cancels an
+        // in-progress terminal receipt-tail spin (`tail < EVENT_RETIRE_POLLS`).
+        let drained_any = self.events.stage_events != stage_before
+            || self.events.stats_events != stats_before;
+        let non_terminal_only = evented
+            && tail == EVENT_RETIRE_POLLS
+            && drained_any
+            && !retired_any
+            && !self.engine.flights.is_empty()
             && term_before.is_some()
-            && self.events.stage_events != stage_before
             && self.oldest_terminal_events() == term_before
             && !self.oldest_stamp_reached()
             && !self.recovery.receipt_fault
@@ -2423,6 +2436,8 @@ impl Firmware {
             slots: self.slots.stats,
             engine: *self.engine.stats,
             prof: *self.engine.prof,
+            stats_seen_tags: self.events.stats_seen_tags,
+            stats_util_delta_ticks: self.events.stats_util_delta_ticks,
         }
     }
 }
@@ -2604,6 +2619,12 @@ impl StatsSnapshot {
         }
         writeln!(f, " cross_pair {}", s.cross_pair_renders)?;
         super::pools::write_uma_shrink_stats(f)?;
+        writeln!(
+            f,
+            "telemetry: seen_tags {:#x} util_delta_ticks {}",
+            self.stats_seen_tags,
+            self.stats_util_delta_ticks.unwrap_or(0)
+        )?;
         let p = &self.prof;
         writeln!(
             f,
