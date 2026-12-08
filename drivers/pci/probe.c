@@ -2234,6 +2234,101 @@ static void pcie_set_mrrs_to_mps(struct pci_dev *dev)
 		pci_err(dev, "MRRS was unable to be configured with a safe value.  If problems are experienced, try running with pci=pcie_bus_safe\n");
 }
 
+/*
+ * Peer-to-peer traffic is routed by the switches of a hierarchy: everything
+ * below the Downstream Ports of its topmost switch can exchange TLPs without
+ * passing through the Root Port, so a receiver there must accept the largest
+ * payload any of its peers sends.  Return the Upstream Port of that switch,
+ * or NULL when @dev is not below one.
+ */
+static struct pci_dev *pcie_peer_domain(struct pci_dev *dev)
+{
+	struct pci_dev *bridge, *usp = NULL;
+
+	for (bridge = pci_upstream_bridge(dev); bridge;
+	     bridge = pci_upstream_bridge(bridge)) {
+		if (!pci_is_pcie(bridge))
+			break;
+		if (pci_pcie_type(bridge) == PCI_EXP_TYPE_DOWNSTREAM &&
+		    pci_upstream_bridge(bridge))
+			usp = pci_upstream_bridge(bridge);
+	}
+
+	return usp;
+}
+
+struct pcie_peer_mps {
+	struct pci_bus *dsp_bus;	/* the domain's Downstream Ports */
+	int mps;			/* smallest MPS in the domain */
+	int lower;			/* when set, lower the domain to it */
+	bool apply;			/* lower, or only look for drivers */
+	bool bound;			/* a member above @lower has a driver */
+};
+
+static int pcie_peer_mps_walk(struct pci_dev *dev, void *data)
+{
+	struct pcie_peer_mps *p = data;
+	int mps;
+
+	if (dev->bus == p->dsp_bus || !pci_is_pcie(dev) || dev->is_virtfn)
+		return 0;
+
+	mps = pcie_get_mps(dev);
+	if (!p->lower) {
+		p->mps = min(p->mps, mps);
+		return 0;
+	}
+
+	if (mps <= p->lower)
+		return 0;
+	if (!p->apply) {
+		if (dev->dev.driver)
+			p->bound = true;
+		return 0;
+	}
+	if (!pcie_set_mps(dev, p->lower))
+		pcie_set_mrrs_to_mps(dev);
+	return 0;
+}
+
+/*
+ * Keep one MPS across a peer-to-peer domain under the performance policy.
+ * Devices are added top-down, so the domain's members other than @dev are
+ * already configured: @dev takes their common MPS when it supports it,
+ * otherwise they come down to its MPS, unless one of those has a driver.
+ */
+static int pcie_peer_domain_mps(struct pci_dev *dev, int mps)
+{
+	struct pci_dev *usp = pcie_peer_domain(dev);
+	struct pcie_peer_mps p;
+
+	if (!usp || !usp->subordinate)
+		return mps;
+
+	p = (struct pcie_peer_mps) { .dsp_bus = usp->subordinate, .mps = 4096 };
+	pci_walk_bus(usp->subordinate, pcie_peer_mps_walk, &p);
+	if (mps <= p.mps) {
+		if (mps < p.mps) {
+			/*
+			 * A bound driver may have traffic in flight: leave
+			 * the domain as it is rather than change its MPS or
+			 * the MPS of a port above it.
+			 */
+			p.lower = mps;
+			pci_walk_bus(usp->subordinate, pcie_peer_mps_walk, &p);
+			p.apply = !p.bound;
+			if (p.apply)
+				pci_walk_bus(usp->subordinate, pcie_peer_mps_walk, &p);
+			else
+				pci_warn(dev, "Max Payload Size %d, but peers below %s with drivers bound keep a larger one; peer-to-peer TLPs to this device may be malformed\n",
+					 mps, pci_name(usp));
+		}
+		return mps;
+	}
+
+	return p.mps;
+}
+
 static void pci_configure_mps(struct pci_dev *dev)
 {
 	struct pci_dev *bridge = pci_upstream_bridge(dev);
@@ -2267,14 +2362,17 @@ static void pci_configure_mps(struct pci_dev *dev)
 	 * A host bridge that asked for the "performance" policy gets it here,
 	 * as each device is added. Bridges are added before the devices below
 	 * them, so a Root Port runs its own maximum, every other device the
-	 * smaller of its maximum and its upstream port's MPS, and the MRRS is
-	 * set to the MPS (pcie_set_readrq() keeps it at most that).
+	 * smaller of its maximum and its upstream port's MPS, except that
+	 * devices that can reach each other through a switch share one MPS
+	 * (pcie_peer_domain_mps()), and the MRRS is set to the MPS
+	 * (pcie_set_readrq() keeps it at most that).
 	 */
 	if (pci_host_mps_performance(dev->bus)) {
 		mps = 128 << dev->pcie_mpss;
 		if (bridge && pci_is_pcie(bridge) &&
 		    pci_pcie_type(dev) != PCI_EXP_TYPE_ROOT_PORT)
 			mps = min(mps, pcie_get_mps(bridge));
+		mps = pcie_peer_domain_mps(dev, mps);
 		rc = pcie_set_mps(dev, mps);
 		if (rc) {
 			pci_warn(dev, "can't set Max Payload Size to %d\n", mps);
