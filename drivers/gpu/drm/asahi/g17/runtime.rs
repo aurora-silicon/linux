@@ -668,10 +668,15 @@ impl Registry {
         // A kit for an owner without a queue of its own: a QID that frees up later is built on
         // without allocating. One with a queue gets a channel through an existing queue, which
         // stays until processor stop.
-        let kit = !spare_kit
-            && !queues().any(|queue| queue.backing_owner() == Some(owner) || queue.owner() == Some(owner));
+        let kit = !spare_kit && !Self::holds_queue(&self.compute, owner);
         let sibling = self.reserves.iter().any(|reserve| reserve.owner == owner && reserve.wants_sibling);
         Lacks { pages, ring, kit, sibling }
+    }
+
+    /// Whether `owner` holds a compute queue, bound or by its backing: it needs no spare kit.
+    fn holds_queue(compute: &[Option<ComputeEntry>], owner: u64) -> bool {
+        compute.iter().flatten().filter_map(|entry| entry.queue.as_deref())
+            .any(|queue| queue.backing_owner() == Some(owner) || queue.owner() == Some(owner))
     }
 
     /// Keeps what `owner`'s SUBMIT provisioned, in `reserve` if the owner has none yet. Returns
@@ -800,10 +805,14 @@ impl Registry {
 
     /// The spares of owners without compute commands go to `deferred`, to be freed: an idle
     /// owner's next SUBMIT provisions again. So does an unused spare kit
-    /// ([`OwnerReserve::kit_unused`]).
+    /// ([`OwnerReserve::kit_unused`]) while its owner still holds a queue.
     fn trim_reserves(&mut self, deferred: &mut DeferredBatch) {
         for reserve in self.reserves.iter_mut() {
             if reserve.context.compute_claimed() {
+                // Its queue went to another owner: its publication builds a fresh queue on the kit.
+                if reserve.kit_unused && !Self::holds_queue(&self.compute, reserve.owner) {
+                    reserve.kit_unused = false;
+                }
                 if reserve.kit_unused && deferred.vacated_room() {
                     reserve.kit_unused = false;
                     if let Some(kit) = reserve.spares.lock().take_kit() {

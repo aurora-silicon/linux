@@ -97,7 +97,7 @@ def sources(mutation):
             '            if !queue.pool_fits(required) || !queue.pool_serves(context.vm())\n', 1)
     elif mutation == 'kit-needs-qid':
         files['runtime.rs'] = files['runtime.rs'].replace(
-            '|| queue.owner() == Some(owner));', '|| queue.owner() == Some(owner))\n            && self.compute_qid_fits();', 1)
+            '!Self::holds_queue(&self.compute, owner);', '!Self::holds_queue(&self.compute, owner) && self.compute_qid_fits();', 1)
     elif mutation == 'return-before-unmap':
         files['queue/compute.rs'] = files['queue/compute.rs'].replace(
             '        self.drop_aliases();\n        reserve.give_back(', '        reserve.give_back(', 1)
@@ -110,6 +110,9 @@ def sources(mutation):
     elif mutation == 'kit-kept-bound':
         files['runtime.rs'] = files['runtime.rs'].replace(
             'if reserve.kit_unused && deferred.vacated_room() {', 'if false {', 1)
+    elif mutation == 'kit-freed-without-queue':
+        files['runtime.rs'] = files['runtime.rs'].replace(
+            'if reserve.kit_unused && !Self::holds_queue(&self.compute, reserve.owner) {', 'if false {', 1)
     elif mutation == 'kit-dropped-for-sibling':
         files['runtime.rs'] = files['runtime.rs'].replace(
             '        target.kit_unused &= kit.is_none();\n', '', 1)
@@ -219,6 +222,7 @@ def compiled(files):
     vacated_drop = item(files['queue/compute.rs'], 'impl Drop for Vacated {')
     owner = item(runtime, 'pub(super) struct OwnerReserve {') + '\n' + item(runtime, 'impl OwnerReserve {')
     methods = '\n'.join(item(runtime, sig) for sig in ['    fn owner_reserve(', '    pub(super) fn note_kit_unused(',
+                                                        '    fn holds_queue(',
                                                         '    pub(super) fn stock(',
                                                         '    fn trim_reserves('])
     keep = item(runtime, 'fn keep_backing(')
@@ -297,7 +301,15 @@ impl DeferredBatch {
     fn vacated_room(&self) -> bool { self.vacated.len() < self.room }
     fn defer_vacated(&mut self, vacated: Vacated) { self.vacated.push(vacated) }
 }
-struct Registry { reserves: KVec<KBox<OwnerReserve>> }
+/// A compute queue: bound to `owner`, holding `backing`'s pages.
+struct Queue { owner: Option<u64>, backing: Option<u64> }
+impl Queue {
+    fn owner(&self) -> Option<u64> { self.owner }
+    fn backing_owner(&self) -> Option<u64> { self.backing }
+}
+struct ComputeEntry { queue: Option<Box<Queue>> }
+fn queue(owner: u64) -> Option<ComputeEntry> { Some(ComputeEntry { queue: Some(Box::new(Queue { owner: Some(owner), backing: Some(owner) })) }) }
+struct Registry { reserves: KVec<KBox<OwnerReserve>>, compute: KVec<Option<ComputeEntry>> }
 ''' + replace(owner) + '\n' + replace(keep) + '\n' + vacated_drop + '\nimpl Registry {\n' + replace(methods) + r'''
 }
 fn back(owner: u64, blocks: usize) -> Vacated {
@@ -307,7 +319,7 @@ fn back(owner: u64, blocks: usize) -> Vacated {
 fn main() {
     let a = Arc::new(Context(AtomicU32::new(1)));
     let b = Arc::new(Context(AtomicU32::new(1)));
-    let mut registry = Registry { reserves: Vec::with_capacity(2) };
+    let mut registry = Registry { reserves: Vec::with_capacity(2), compute: Vec::new() };
     // SUBMIT stocks a new owner: its reserve and its first set.
     let (unused, rest) = registry.stock(1, Some(Box::new(OwnerReserve::new(1, a.clone(), reserve()))),
         Some(Pages::new(21)), Some(Ring::new()), Some(Kit::new()));
@@ -362,11 +374,21 @@ fn main() {
     assert!(registry.owner_reserve(1).unwrap().spares.lock().has_kit(), "a claimed owner keeps its kit");
     // Bound to a reused queue, owner 1's kit is unused; a SUBMIT that stocks a kit (a sibling's)
     // before the pool pass makes it wanted again.
+    registry.compute.push(queue(1));
     registry.note_kit_unused(1);
     let (unused, _) = registry.stock(1, None, None, None, Some(Kit::new()));
     drop(unused);
     registry.trim_reserves(&mut deferred);
     assert!(registry.owner_reserve(1).unwrap().spares.lock().has_kit(), "a kit stocked again is kept");
+    // The reused queue goes to owner 2 before the pool pass: owner 1's next publication builds a
+    // fresh queue on its kit, which stays wanted until a publication binds a reused queue again.
+    registry.note_kit_unused(1);
+    registry.compute[0] = queue(2);
+    registry.trim_reserves(&mut deferred);
+    assert!(registry.owner_reserve(1).unwrap().spares.lock().has_kit(), "a claimed owner without a queue keeps its kit");
+    registry.compute[0] = queue(1);
+    registry.trim_reserves(&mut deferred);
+    assert!(registry.owner_reserve(1).unwrap().spares.lock().has_kit(), "a kit wanted again is kept until noted unused");
     registry.note_kit_unused(1);
     registry.trim_reserves(&mut deferred);
     assert!(!registry.owner_reserve(1).unwrap().spares.lock().has_kit(), "an unused kit must be freed");
@@ -492,8 +514,10 @@ def main():
                                                'claim-after-provision', 'free-returned', 'bind-other-owner',
                                                'kit-needs-qid', 'keep-idle', 'return-before-unmap',
                                                'submit-no-reclaim', 'reclaim-unbounded', 'kit-kept-bound',
-                                               'kit-dropped-for-sibling'])
+                                               'kit-dropped-for-sibling', 'kit-freed-without-queue'])
     args = parser.parse_args()
+    if args.mutation and sources(args.mutation) == sources(None):
+        sys.exit(f'mutation {args.mutation} changes nothing: its target moved')
     failures = check(sources(args.mutation))
     for f in failures:
         print(f)
