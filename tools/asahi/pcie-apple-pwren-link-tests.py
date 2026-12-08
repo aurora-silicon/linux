@@ -609,6 +609,18 @@ def check_setup_port_wiring(src: str, sleep_src: str, smc_src: str) -> None:
         if forbidden in arm_fn or forbidden in arm_quiesce_fn or forbidden in suspend_noirq:
             raise AssertionError(f"suspend_noirq must not perform {forbidden} before sleep commit")
 
+    t8103_hw_start = src.find("static const struct hw_info t8103_hw = {")
+    t8103_hw_end = src.find("};", t8103_hw_start) if t8103_hw_start >= 0 else -1
+    if t8103_hw_start < 0 or t8103_hw_end < 0:
+        raise AssertionError("t8103_hw definition missing")
+    t8103_hw_block = src[t8103_hw_start:t8103_hw_end]
+    if ".port_pme_turn_off\t= PORT_PME_TURN_OFF," not in t8103_hw_block:
+        raise AssertionError("t8103_hw must use conventional PORT_PME_TURN_OFF (0x88)")
+
+    quiesce_fn = extract_function(sleep_src, "apple_sleep_pcie_ports_quiesce")
+    if "s->pcie_quiesce_l2_timeout++" not in quiesce_fn:
+        raise AssertionError("apple_sleep_pcie_ports_quiesce must track L2 poll timeouts")
+
     enter_prep = extract_function(sleep_src, "apple_sleep_enter_prepare")
     idx_commit = enter_prep.find("s->entry_committed = true;")
     idx_quiesce = enter_prep.find("apple_sleep_pcie_ports_quiesce(s);")
@@ -632,6 +644,8 @@ def check_setup_port_wiring(src: str, sleep_src: str, smc_src: str) -> None:
         raise AssertionError("apple_sleep_end must clear commit PWREN entries")
     if "apple_sleep_pcie_port_quiesce_clear(apple_sleep);" not in sleep_end:
         raise AssertionError("apple_sleep_end must clear commit port quiesce entries")
+    if "apple_sleep_pcie_port_quiesce_report(apple_sleep);" not in sleep_end:
+        raise AssertionError("apple_sleep_end must report commit port quiesce L2 status")
     if "apple_sleep_pcie_pwren_hold_perst(s, pin, &perst_high)" not in restore_pins:
         raise AssertionError("apple_sleep_restore_pins must keep PERST# asserted while endpoint PWREN is still off")
 
@@ -700,6 +714,10 @@ def apply_mutation(src: str, sleep_src: str, smc_src: str, mutation: str) -> tup
         old = "\tapple_sleep_pcie_ports_quiesce(s);\n\tapple_sleep_pcie_pwren_perst(s);"
         assert old in sleep_src
         return src, sleep_src.replace(old, "\tapple_sleep_pcie_pwren_perst(s);\n\tapple_sleep_pcie_ports_quiesce(s);", 1), smc_src
+    if mutation == "wrong-pme-turn-off-offset":
+        old = "\t.port_pme_turn_off\t= PORT_PME_TURN_OFF,"
+        assert old in src
+        return src.replace(old, "\t.port_pme_turn_off\t= PORT_T6050_PCIEC_PME_TURN_OFF,", 1), sleep_src, smc_src
     raise ValueError(f"unknown mutation {mutation}")
 
 
@@ -719,6 +737,7 @@ def main() -> int:
         "restore-perst-high-while-unpowered",
         "pre-commit-port-quiesce",
         "quiesce-after-perst",
+        "wrong-pme-turn-off-offset",
     ])
     args = ap.parse_args()
 

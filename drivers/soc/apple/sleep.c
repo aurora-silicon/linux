@@ -1137,6 +1137,9 @@ struct apple_sleep {
 #define SLEEP_PCIE_QUIESCE_MAX	4
 	struct apple_sleep_pcie_port_quiesce pcie_quiesce[SLEEP_PCIE_QUIESCE_MAX];
 	unsigned int npcie_quiesce;
+	unsigned int pcie_quiesce_l2_ok;
+	unsigned int pcie_quiesce_l2_timeout;
+	u32 pcie_quiesce_l2_timeout_mask;
 	/* The radio port's PERST# among them, or -1 */
 	int radio_perst;
 	bool radio_perst_low;
@@ -1657,7 +1660,25 @@ static void apple_sleep_pcie_port_quiesce_clear(struct apple_sleep *s)
 		return;
 	spin_lock_irqsave(&apple_sleep_pcie_pwren_lock, flags);
 	s->npcie_quiesce = 0;
+	s->pcie_quiesce_l2_ok = 0;
+	s->pcie_quiesce_l2_timeout = 0;
+	s->pcie_quiesce_l2_timeout_mask = 0;
 	spin_unlock_irqrestore(&apple_sleep_pcie_pwren_lock, flags);
+}
+
+static void apple_sleep_pcie_port_quiesce_report(struct apple_sleep *s)
+{
+	if (!s)
+		return;
+	if (s->pcie_quiesce_l2_timeout)
+		dev_warn_once(s->dev,
+			      "PCIe quiesce: L2 timed out on %u port(s) (mask 0x%x, reached on %u)\n",
+			      s->pcie_quiesce_l2_timeout,
+			      s->pcie_quiesce_l2_timeout_mask,
+			      s->pcie_quiesce_l2_ok);
+	else if (s->pcie_quiesce_l2_ok)
+		dev_info(s->dev, "PCIe quiesce: L2 reached on %u port(s)\n",
+			 s->pcie_quiesce_l2_ok);
 }
 
 int apple_sleep_pcie_port_quiesce_arm(const struct apple_sleep_pcie_port_quiesce *desc)
@@ -1776,13 +1797,24 @@ static void apple_sleep_pcie_ports_quiesce(struct apple_sleep *s)
 		       q->port + APCIE_PORT_APPCLK);
 
 		if (readl(q->port + APCIE_PORT_LINKSTS) & APCIE_PORT_LINKSTS_UP) {
+			int ret_send, ret_l2;
+
 			writel(APCIE_PORT_L2_ENTER, q->port + q->pme_turn_off);
-			readl_poll_timeout_atomic(q->port + q->pme_turn_off, val,
-						  !(val & APCIE_PORT_L2_BUSY), 10,
-						  APCIE_PORT_STOP_US);
-			readl_poll_timeout_atomic(q->port + APCIE_PORT_LINKSTS, val,
-						  val & SLEEP_PCIE_PORT_LINKSTS_L2, 10,
-						  APCIE_PORT_STOP_US);
+			ret_send = readl_poll_timeout_atomic(q->port + q->pme_turn_off,
+							     val,
+							     !(val & APCIE_PORT_L2_BUSY),
+							     10, APCIE_PORT_STOP_US);
+			ret_l2 = readl_poll_timeout_atomic(q->port + APCIE_PORT_LINKSTS,
+							   val,
+							   val & SLEEP_PCIE_PORT_LINKSTS_L2,
+							   10, APCIE_PORT_STOP_US);
+			if (ret_send || ret_l2) {
+				s->pcie_quiesce_l2_timeout++;
+				if (q->port_idx < 32)
+					s->pcie_quiesce_l2_timeout_mask |= BIT(q->port_idx);
+			} else {
+				s->pcie_quiesce_l2_ok++;
+			}
 			udelay(SLEEP_PCIE_L2_SETTLE_US);
 		}
 
@@ -7941,6 +7973,7 @@ static int apple_sleep_begin(suspend_state_t state)
 static void apple_sleep_end(void)
 {
 	WRITE_ONCE(sleep_deep_requested, false);
+	apple_sleep_pcie_port_quiesce_report(apple_sleep);
 	apple_sleep_pcie_pwren_clear(apple_sleep);
 	apple_sleep_pcie_port_quiesce_clear(apple_sleep);
 	sleep_ans_late_release(true);

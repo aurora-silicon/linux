@@ -117,6 +117,7 @@ struct apple_sleep_pcie_port_quiesce {
 	void __iomem *port;
 	void __iomem *phy;
 	void __iomem *axi2af;
+	unsigned int port_idx;
 	u32 pme_turn_off;
 	u32 port_refclk;
 	u32 port_perst;

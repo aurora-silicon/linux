@@ -934,7 +934,8 @@ ASAHI_TESTS = {
                                    'bad-smc-key-base',
                                    'restore-perst-high-while-unpowered',
                                    'pre-commit-port-quiesce',
-                                   'quiesce-after-perst'), []),
+                                   'quiesce-after-perst',
+                                   'wrong-pme-turn-off-offset'), []),
     'pciec-policy-tests.py': [(out(), PASS)],
     'pmgr-bus-tests.py': [([], PASS)],
     'sep-suspend-errors-tests.py': [(out(), PASS)]
