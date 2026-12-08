@@ -110,6 +110,10 @@ ASAHI_TESTS = {
                                    'drop-lost-gpu-guard',
                                    'drop-pascal-chipset-gate',
                                    'drop-acr-unload-preos'), out()),
+    'nouveau-gp10x-null-intr-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('keep-fb-null-intr',
+                                   'keep-pmu-null-intr',
+                                   'keep-therm-null-intr'), out()),
     'xe-16k-nonposted-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('ring-ctl-page-size', 'guc-page-shift',
                                    'emit-pte-page-size', 'query-min-align-4k',
