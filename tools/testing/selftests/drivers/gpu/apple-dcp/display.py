@@ -36,7 +36,7 @@ struct apple_dcp {
         bool has_surf;
         unsigned int surf;
         int lock;
-        struct { bool wanted; } state;
+        struct { struct { unsigned int mask; } request; } state;
     } camera_ind;
     struct { struct dcp_swap_submit_req_h17p h17p; } swap;
     struct { int lock; struct iomfb_scanout_h17p *scanout, *next_scanout; } iomfb;
@@ -98,10 +98,10 @@ int main(void)
     next.request.surf_iova[3] = 42;
     next.request.swap.swap_enabled |= BIT(3);
     dcp.swap.h17p = next.request;
-    dcp.camera_ind.state.wanted = true;
+    dcp.camera_ind.state.request.mask = BIT(0);
     iomfb_prepare_indicator_h17p(&dcp);
     assert(!dcp.swap.h17p.surf_null[3] && dcp.swap.h17p.surf_iova[3] == 42);
-    dcp.camera_ind.state.wanted = false;
+    dcp.camera_ind.state.request.mask = 0;
     iomfb_prepare_indicator_h17p(&dcp);
     assert(dcp.swap.h17p.surf_null[3] && !dcp.swap.h17p.surf_iova[3]);
     assert(next.fb[3] == &dot && dot.refs == 1);
@@ -146,6 +146,8 @@ typedef int64_t ktime_t;
 #define DCP_FW_LAYOUT_14_7(ver) ((ver) >= DCP_FW_VERSION(14, 7, 0) && !DCP_FW_H17(ver))
 #define DCP_FW_VER {fw_ver}
 #define DCP_IND_USERSPACE 1
+#define DCP_PRIVACY_CAMERA BIT(0)
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 struct drm_crtc {{ int unused; }};
 struct drm_framebuffer_funcs {{ int unused; }};
 struct drm_framebuffer {{ const struct drm_framebuffer_funcs *funcs; }};
@@ -161,6 +163,21 @@ struct drm_plane_state {{
 struct drm_crtc_state {{ bool active; }};
 ''' + ind_h + r'''
 struct work_struct { int queued; };
+struct delayed_work { int queued; };
+struct drm_plane { int unused; };
+#define IND_FADE_INTERVAL 24
+#define system_percpu_wq NULL
+#define trace_dcp_capture_indicator(dcp, generation, mask, present) ((void)0)
+static void queue_delayed_work(void *queue, struct delayed_work *work, unsigned int delay)
+{
+    assert(!queue && delay == IND_FADE_INTERVAL);
+    work->queued++;
+}
+static const struct drm_framebuffer_funcs dcp_indicator_fb_funcs;
+struct dcp_indicator_frame {
+    struct drm_framebuffer fb;
+    struct dcp_ind_presentation presentation;
+};
 typedef int spinlock_t;
 #define spin_lock_irqsave(l, f) do { (void)(l); (f) = 0; } while (0)
 #define spin_unlock_irqrestore(l, f) do { (void)(l); (void)(f); } while (0)
@@ -185,7 +202,8 @@ struct apple_dcp {
         struct dcp_ind_slot slot;
         spinlock_t lock;
         struct work_struct resume;
-        struct drm_framebuffer *fb;
+        struct delayed_work fade;
+        struct drm_plane *plane;
         u32 surf;
         bool has_surf;
     } camera_ind;
@@ -224,6 +242,7 @@ static void drm_crtc_add_crc_entry(struct drm_crtc *c, bool h, u32 f, u32 *crc) 
 static bool dcp_has_panel(struct apple_dcp *dcp) { (void)dcp; return true; }
 static void dcp_swap_set_brightness(struct dcp_swap_rec *s, u32 nits) { s->bl_update = 1; s->bl_value = nits; }
 ''' + '\n'.join(block(ind_c, name) for name in (
+    'static struct dcp_ind_presentation dcp_indicator_frame_presentation(',
     'static void dcp_indicator_swap_done_locked(',
     'bool dcp_indicator_swap_prepare(',
     'void dcp_indicator_swap_complete(',
@@ -235,35 +254,40 @@ static void dcp_swap_set_brightness(struct dcp_swap_rec *s, u32 nits) { s->bl_up
 )) + r'''
 int main(void)
 {
-    struct drm_framebuffer dot = {};
+    struct drm_plane plane = {};
+    struct dcp_indicator_frame indicator = { .fb.funcs = &dcp_indicator_fb_funcs };
     struct apple_dcp dcp = {
         .camera_ind = {
             .has_surf = true,
             .surf = 3,
-            .fb = &dot,
+            .plane = &plane,
         },
         .desktop_complete = true,
     };
 
     /* Indicator requested, primary-only present must not confirm it. */
-    assert(dcp_ind_begin(&dcp.camera_ind.state) == 0);
+    assert(dcp_ind_begin(&dcp.camera_ind.state, DCP_PRIVACY_CAMERA) == 0);
     assert(!dcp_indicator_swap_prepare(&dcp, false, NULL));
     dcp_report_swap_complete(&dcp, 1, 0, true);
     assert(dcp.camera_ind.state.state == DCP_IND_PENDING);
-    assert(dcp.camera_ind.slot.presented == NULL);
+    assert(!dcp.camera_ind.slot.presented.mask);
     assert(dcp.page_flips == 1);
 
     /* Present carrying indicator fb on slot 3 confirms DCP_IND_LIT. */
-    assert(!dcp_indicator_swap_prepare(&dcp, true, &dot));
+    indicator.presentation = dcp.camera_ind.state.request;
+    assert(!dcp_indicator_swap_prepare(&dcp, true, &indicator.fb));
     dcp_report_swap_complete(&dcp, 2, 0, true);
     assert(dcp.camera_ind.state.state == DCP_IND_LIT);
-    assert(dcp.camera_ind.slot.presented == &dot);
+    assert(dcp_ind_same_presentation(dcp.camera_ind.slot.presented,
+                                     indicator.presentation));
     assert(dcp.page_flips == 2);
+    assert(dcp.camera_ind.fade.queued == 1);
 
-    /* Untouched primary flip keeps presented == &dot. */
+    /* An untouched primary flip keeps the presented indicator stamp. */
     assert(!dcp_indicator_swap_prepare(&dcp, false, NULL));
     dcp_report_swap_complete(&dcp, 3, 0, true);
-    assert(dcp.camera_ind.slot.presented == &dot);
+    assert(dcp_ind_same_presentation(dcp.camera_ind.slot.presented,
+                                     indicator.presentation));
 
     /* Clear swap includes indicator slot bit and clears pending. */
     dcp_prepare_clear_swap(&dcp, &dcp.swap_req);
@@ -271,17 +295,18 @@ int main(void)
     assert(dcp.swap_req.swap.swap_completed & BIT(3));
     assert(dcp.swap_req.surf_null[3]);
     dcp_report_swap_complete(&dcp, 4, 0, true);
-    assert(dcp.camera_ind.slot.presented == NULL);
+    assert(!dcp.camera_ind.slot.presented.mask);
 
     /* Rejected/watchdogged indicator swap does not falsely confirm next primary swap. */
     dcp_ind_end(&dcp.camera_ind.state);
-    assert(dcp_ind_begin(&dcp.camera_ind.state) == 0);
-    assert(!dcp_indicator_swap_prepare(&dcp, true, &dot));
+    assert(dcp_ind_begin(&dcp.camera_ind.state, DCP_PRIVACY_CAMERA) == 0);
+    indicator.presentation = dcp.camera_ind.state.request;
+    assert(!dcp_indicator_swap_prepare(&dcp, true, &indicator.fb));
     dcp_indicator_swap_abort(&dcp);
     assert(!dcp_indicator_swap_prepare(&dcp, false, NULL));
     dcp_report_swap_complete(&dcp, 5, 0, true);
     assert(dcp.camera_ind.state.state == DCP_IND_PENDING);
-    assert(dcp.camera_ind.slot.presented == NULL);
+    assert(!dcp.camera_ind.slot.presented.mask);
 
     /* Kept request after suspend/rebind schedules resume on first completed present. */
     dcp_ind_suspend(&dcp.camera_ind.state);
@@ -293,22 +318,25 @@ int main(void)
 
     /* Stopped indicator still retained on slot forces null-layer update. */
     dcp_ind_end(&dcp.camera_ind.state);
-    assert(dcp_ind_begin(&dcp.camera_ind.state) == 0);
-    assert(!dcp_indicator_swap_prepare(&dcp, true, &dot));
+    assert(dcp_ind_begin(&dcp.camera_ind.state, DCP_PRIVACY_CAMERA) == 0);
+    indicator.presentation = dcp.camera_ind.state.request;
+    assert(!dcp_indicator_swap_prepare(&dcp, true, &indicator.fb));
     dcp_report_swap_complete(&dcp, 7, 0, true);
-    assert(dcp.camera_ind.slot.presented == &dot);
+    assert(dcp_ind_same_presentation(dcp.camera_ind.slot.presented,
+                                     indicator.presentation));
     dcp_ind_end(&dcp.camera_ind.state);
     assert(dcp_indicator_swap_prepare(&dcp, false, NULL));
     dcp_report_swap_complete(&dcp, 8, 0, true);
-    assert(dcp.camera_ind.slot.presented == NULL);
+    assert(!dcp.camera_ind.slot.presented.mask);
 
     /* Reset drops presented and pending. */
-    assert(dcp_ind_begin(&dcp.camera_ind.state) == 0);
-    assert(!dcp_indicator_swap_prepare(&dcp, true, &dot));
+    assert(dcp_ind_begin(&dcp.camera_ind.state, DCP_PRIVACY_CAMERA) == 0);
+    indicator.presentation = dcp.camera_ind.state.request;
+    assert(!dcp_indicator_swap_prepare(&dcp, true, &indicator.fb));
     dcp_report_swap_complete(&dcp, 9, 0, true);
     dcp_indicator_swap_reset(&dcp);
-    assert(dcp.camera_ind.slot.presented == NULL);
-    assert(dcp.camera_ind.slot.pending == NULL);
+    assert(!dcp.camera_ind.slot.presented.mask);
+    assert(!dcp.camera_ind.slot.pending.mask);
     return 0;
 }
 '''
