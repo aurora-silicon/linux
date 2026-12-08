@@ -1133,6 +1133,10 @@ struct apple_sleep {
 	int pcie_pwren_ret[SLEEP_PCIE_PWREN_MAX];
 	unsigned int npcie_pwren;
 	bool pcie_pwren_ran;
+	/* Conventional reinit PCIe ports to quiesce only at commit */
+#define SLEEP_PCIE_QUIESCE_MAX	4
+	struct apple_sleep_pcie_port_quiesce pcie_quiesce[SLEEP_PCIE_QUIESCE_MAX];
+	unsigned int npcie_quiesce;
 	/* The radio port's PERST# among them, or -1 */
 	int radio_perst;
 	bool radio_perst_low;
@@ -1645,6 +1649,46 @@ static void apple_sleep_pcie_pwren_clear(struct apple_sleep *s)
 	spin_unlock_irqrestore(&apple_sleep_pcie_pwren_lock, flags);
 }
 
+static void apple_sleep_pcie_port_quiesce_clear(struct apple_sleep *s)
+{
+	unsigned long flags;
+
+	if (!s)
+		return;
+	spin_lock_irqsave(&apple_sleep_pcie_pwren_lock, flags);
+	s->npcie_quiesce = 0;
+	spin_unlock_irqrestore(&apple_sleep_pcie_pwren_lock, flags);
+}
+
+int apple_sleep_pcie_port_quiesce_arm(const struct apple_sleep_pcie_port_quiesce *desc)
+{
+	struct apple_sleep *s = READ_ONCE(apple_sleep);
+	unsigned long flags;
+	unsigned int i;
+	int ret = 0;
+
+	if (!s || !desc || !desc->port || !desc->phy || !desc->pme_turn_off ||
+	    !desc->port_refclk || !desc->port_perst)
+		return -EINVAL;
+
+	spin_lock_irqsave(&apple_sleep_pcie_pwren_lock, flags);
+	for (i = 0; i < s->npcie_quiesce; i++) {
+		if (s->pcie_quiesce[i].port == desc->port) {
+			s->pcie_quiesce[i] = *desc;
+			goto out;
+		}
+	}
+	if (s->npcie_quiesce >= SLEEP_PCIE_QUIESCE_MAX) {
+		ret = -ENOSPC;
+		goto out;
+	}
+	s->pcie_quiesce[s->npcie_quiesce++] = *desc;
+out:
+	spin_unlock_irqrestore(&apple_sleep_pcie_pwren_lock, flags);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_pcie_port_quiesce_arm);
+
 int apple_sleep_pcie_pwren_arm(struct device_node *perst_np,
 			       const struct apple_sleep_pcie_pwren *desc)
 {
@@ -1688,9 +1732,93 @@ EXPORT_SYMBOL_GPL(apple_sleep_pcie_pwren_arm);
  * pin register directly so pinctrl-apple-gpio's flat regcache stays aligned
  * with sleep_pins_save()/apple_sleep_restore_pins().
  */
-#define SLEEP_PCIE_PERST_US	100
+#define SLEEP_PCIE_PERST_US		100
+#define SLEEP_PCIE_L2_SETTLE_US		1300
+#define SLEEP_PCIE_AXI2AF_CTRL		0x400
+#define SLEEP_PCIE_AXI2AF_GUARD		BIT(16)
+#define SLEEP_PCIE_PORT_INTMSKSET	0x108
+#define SLEEP_PCIE_PORT_LINKSTS_L2	BIT(6)
+#define SLEEP_PCIE_PORT_STATUS		0x804
+#define SLEEP_PCIE_PORT_STATUS_BUSY	BIT(1)
+#define SLEEP_PCIE_PORT_REFCLK_EN	BIT(0)
+#define SLEEP_PCIE_PORT_REFCLK_CGDIS	BIT(8)
+#define SLEEP_PCIE_PORT_PERST_OFF	BIT(0)
+#define SLEEP_PCIE_PHY_LANE_CTL_CFGACC	BIT(15)
 
 static bool sleep_ps_on(struct apple_sleep *s, u32 offset);
+
+/*
+ * Quiesce armed conventional reinit PCIe root ports past the commit boundary
+ * (PME_Turn_Off -> L2, axi2af guard, PERST#, REFCLK/PHY/APPCLK off) so the
+ * PCIe general-purpose domain and memory controller channels can gate cleanly.
+ */
+static void apple_sleep_pcie_ports_quiesce(struct apple_sleep *s)
+{
+	unsigned int i;
+	u32 val;
+
+	if (!s->npcie_quiesce)
+		return;
+	if (s->soc->ps.apcie_gp && !sleep_ps_on(s, s->soc->ps.apcie_gp))
+		return;
+
+	for (i = 0; i < s->npcie_quiesce; i++) {
+		const struct apple_sleep_pcie_port_quiesce *q = &s->pcie_quiesce[i];
+
+		if (!(readl(q->port + APCIE_PORT_APPCLK) & APCIE_PORT_APPCLK_EN))
+			continue;
+
+		writel(APCIE_PORT_INT_LINK, q->port + SLEEP_PCIE_PORT_INTMSKSET);
+		writel(APCIE_PORT_INT_LINK, q->port + APCIE_PORT_INTSTAT);
+		writel(readl(q->port + q->port_refclk) | SLEEP_PCIE_PORT_REFCLK_CGDIS,
+		       q->port + q->port_refclk);
+		writel(readl(q->port + APCIE_PORT_APPCLK) | APCIE_PORT_APPCLK_CGDIS,
+		       q->port + APCIE_PORT_APPCLK);
+
+		if (readl(q->port + APCIE_PORT_LINKSTS) & APCIE_PORT_LINKSTS_UP) {
+			writel(APCIE_PORT_L2_ENTER, q->port + q->pme_turn_off);
+			readl_poll_timeout_atomic(q->port + q->pme_turn_off, val,
+						  !(val & APCIE_PORT_L2_BUSY), 10,
+						  APCIE_PORT_STOP_US);
+			readl_poll_timeout_atomic(q->port + APCIE_PORT_LINKSTS, val,
+						  val & SLEEP_PCIE_PORT_LINKSTS_L2, 10,
+						  APCIE_PORT_STOP_US);
+			udelay(SLEEP_PCIE_L2_SETTLE_US);
+		}
+
+		if (q->axi2af)
+			writel(readl(q->axi2af + SLEEP_PCIE_AXI2AF_CTRL) &
+			       ~SLEEP_PCIE_AXI2AF_GUARD,
+			       q->axi2af + SLEEP_PCIE_AXI2AF_CTRL);
+		writel(readl(q->port + APCIE_PORT_PERST_GUARD) | BIT(8),
+		       q->port + APCIE_PORT_PERST_GUARD);
+		writel(readl(q->port + q->port_perst) & ~SLEEP_PCIE_PORT_PERST_OFF,
+		       q->port + q->port_perst);
+		writel(readl(q->port + APCIE_PORT_PERST_GUARD) & ~BIT(8),
+		       q->port + APCIE_PORT_PERST_GUARD);
+
+		writel(readl(q->port + q->port_refclk) & ~SLEEP_PCIE_PORT_REFCLK_EN,
+		       q->port + q->port_refclk);
+		if (q->phy_lane_ctl)
+			writel(readl(q->phy + q->phy_lane_ctl) | SLEEP_PCIE_PHY_LANE_CTL_CFGACC,
+			       q->phy + q->phy_lane_ctl);
+		writel(readl(q->phy) & ~(APCIE_PHY_CTRL_CLK0REQ | APCIE_PHY_CTRL_CLK1REQ),
+		       q->phy);
+		writel(readl(q->port + APCIE_PORT_APPCLK) & ~APCIE_PORT_APPCLK_EN,
+		       q->port + APCIE_PORT_APPCLK);
+		readl_poll_timeout_atomic(q->port + SLEEP_PCIE_PORT_STATUS, val,
+					  !(val & SLEEP_PCIE_PORT_STATUS_BUSY), 1,
+					  APCIE_PORT_STOP_US);
+
+		if (q->axi2af)
+			writel(readl(q->axi2af + SLEEP_PCIE_AXI2AF_CTRL) |
+			       SLEEP_PCIE_AXI2AF_GUARD,
+			       q->axi2af + SLEEP_PCIE_AXI2AF_CTRL);
+		val = readl(q->port + APCIE_PORT_INTSTAT);
+		writel(val, q->port + APCIE_PORT_INTSTAT);
+	}
+	udelay(200);
+}
 
 static void apple_sleep_pcie_pwren_perst(struct apple_sleep *s)
 {
@@ -7306,6 +7434,7 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 		sleep_wake_arm(s);
 		s->wake_masks_saved = true;
 	}
+	apple_sleep_pcie_ports_quiesce(s);
 	apple_sleep_pcie_pwren_perst(s);
 	s->soc->ops->prepare_regs(s);
 	s->regs_staged = true;
@@ -7717,6 +7846,7 @@ static int apple_sleep_enter(suspend_state_t state)
 	 * and ahead of the domain power-down in the last mile.
 	 */
 	if (apple_sleep_smc_defer_notice()) {
+		apple_sleep_pcie_ports_quiesce(s);
 		apple_sleep_pcie_pwren_perst(s);
 		apple_sleep_pcie_pwren_off(s);
 		ret = apple_sleep_smc_late_notice(s);
@@ -7785,6 +7915,7 @@ static int apple_sleep_begin(suspend_state_t state)
 		apple_sleep->usb_down_ran = false;
 		apple_sleep->smc_woke_alone = false;
 		apple_sleep_pcie_pwren_clear(apple_sleep);
+		apple_sleep_pcie_port_quiesce_clear(apple_sleep);
 		sleep_pins_save(apple_sleep);
 	}
 	/* Before the sleep takes WD1 over: what user space had, for .end */
@@ -7811,6 +7942,7 @@ static void apple_sleep_end(void)
 {
 	WRITE_ONCE(sleep_deep_requested, false);
 	apple_sleep_pcie_pwren_clear(apple_sleep);
+	apple_sleep_pcie_port_quiesce_clear(apple_sleep);
 	sleep_ans_late_release(true);
 	sleep_v27_scope_end();
 	if (pm_suspend_via_firmware() && apple_sleep->soc->ops->finish)

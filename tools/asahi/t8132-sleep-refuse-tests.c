@@ -123,6 +123,11 @@ static void apple_sleep_pcie_pwren_clear(struct apple_sleep *s)
 	(void)s;
 }
 
+static void apple_sleep_pcie_port_quiesce_clear(struct apple_sleep *s)
+{
+	(void)s;
+}
+
 static void sleep_pins_save(struct apple_sleep *s)
 {
 	(void)s;

@@ -600,30 +600,38 @@ def check_setup_port_wiring(src: str, sleep_src: str, smc_src: str) -> None:
 
     suspend_noirq = extract_function(src, "apple_pcie_suspend_noirq")
     arm_fn = extract_function(src, "apple_pcie_hib_arm_commit_pwren")
+    arm_quiesce_fn = extract_function(src, "apple_pcie_hib_arm_commit_quiesce")
     if "apple_pcie_hib_arm_commit_pwren(pcie);" not in suspend_noirq:
         raise AssertionError("apple_pcie_suspend_noirq must arm commit-only PWREN power-down")
+    if "apple_pcie_hib_arm_commit_quiesce(pcie);" not in suspend_noirq:
+        raise AssertionError("apple_pcie_suspend_noirq must arm commit-only port quiesce")
     for forbidden in ("gpiod_set_value", "gpiod_direction_output", "PORT_PERST_OFF"):
-        if forbidden in arm_fn or forbidden in suspend_noirq:
+        if forbidden in arm_fn or forbidden in arm_quiesce_fn or forbidden in suspend_noirq:
             raise AssertionError(f"suspend_noirq must not perform {forbidden} before sleep commit")
 
     enter_prep = extract_function(sleep_src, "apple_sleep_enter_prepare")
     idx_commit = enter_prep.find("s->entry_committed = true;")
+    idx_quiesce = enter_prep.find("apple_sleep_pcie_ports_quiesce(s);")
     idx_perst = enter_prep.find("apple_sleep_pcie_pwren_perst(s);")
     idx_prep = enter_prep.find("s->soc->ops->prepare_regs(s);")
     idx_off = enter_prep.find("apple_sleep_pcie_pwren_off(s);")
     idx_notice = enter_prep.find("apple_sleep_smc_late_notice(s);", idx_prep)
-    if min(idx_commit, idx_perst, idx_prep, idx_off, idx_notice) < 0:
-        raise AssertionError("apple_sleep_enter_prepare missing commit PWREN hooks")
-    if not (idx_commit < idx_perst < idx_prep < idx_off < idx_notice):
-        raise AssertionError("commit PWREN ordering must be entry_committed < perst < prepare_regs < pwren_off < late_notice")
+    if min(idx_commit, idx_quiesce, idx_perst, idx_prep, idx_off, idx_notice) < 0:
+        raise AssertionError("apple_sleep_enter_prepare missing commit PCIe quiesce/PWREN hooks")
+    if not (idx_commit < idx_quiesce < idx_perst < idx_prep < idx_off < idx_notice):
+        raise AssertionError("commit PCIe ordering must be entry_committed < quiesce < perst < prepare_regs < pwren_off < late_notice")
 
     sleep_begin = extract_function(sleep_src, "apple_sleep_begin")
     sleep_end = extract_function(sleep_src, "apple_sleep_end")
     restore_pins = extract_function(sleep_src, "apple_sleep_restore_pins")
     if "apple_sleep_pcie_pwren_clear(apple_sleep);" not in sleep_begin:
         raise AssertionError("apple_sleep_begin must clear stale commit PWREN entries")
+    if "apple_sleep_pcie_port_quiesce_clear(apple_sleep);" not in sleep_begin:
+        raise AssertionError("apple_sleep_begin must clear stale commit port quiesce entries")
     if "apple_sleep_pcie_pwren_clear(apple_sleep);" not in sleep_end:
         raise AssertionError("apple_sleep_end must clear commit PWREN entries")
+    if "apple_sleep_pcie_port_quiesce_clear(apple_sleep);" not in sleep_end:
+        raise AssertionError("apple_sleep_end must clear commit port quiesce entries")
     if "apple_sleep_pcie_pwren_hold_perst(s, pin, &perst_high)" not in restore_pins:
         raise AssertionError("apple_sleep_restore_pins must keep PERST# asserted while endpoint PWREN is still off")
 
@@ -682,6 +690,16 @@ def apply_mutation(src: str, sleep_src: str, smc_src: str, mutation: str) -> tup
         old = "\t\tif (apple_sleep_pcie_pwren_hold_perst(s, pin, &perst_high))\n\t\t\twant = (want & ~(PIN_MODE | PIN_MODE_HI | PIN_DATA)) |\n\t\t\t       FIELD_PREP(PIN_MODE, PIN_MODE_OUT) |\n\t\t\t       (perst_high ? PIN_DATA : 0);\n"
         assert old in sleep_src
         return src, sleep_src.replace(old, "", 1), smc_src
+    if mutation == "pre-commit-port-quiesce":
+        old = "\tapple_sleep_pcie_ports_quiesce(s);\n\tapple_sleep_pcie_pwren_perst(s);"
+        assert old in sleep_src
+        mutated = sleep_src.replace(old, "\tapple_sleep_pcie_pwren_perst(s);", 1)
+        mutated = mutated.replace("\ts->entry_committed = true;", "\tapple_sleep_pcie_ports_quiesce(s);\n\ts->entry_committed = true;", 1)
+        return src, mutated, smc_src
+    if mutation == "quiesce-after-perst":
+        old = "\tapple_sleep_pcie_ports_quiesce(s);\n\tapple_sleep_pcie_pwren_perst(s);"
+        assert old in sleep_src
+        return src, sleep_src.replace(old, "\tapple_sleep_pcie_pwren_perst(s);\n\tapple_sleep_pcie_ports_quiesce(s);", 1), smc_src
     raise ValueError(f"unknown mutation {mutation}")
 
 
@@ -699,6 +717,8 @@ def main() -> int:
         "drop-saved-committed-flag",
         "bad-smc-key-base",
         "restore-perst-high-while-unpowered",
+        "pre-commit-port-quiesce",
+        "quiesce-after-perst",
     ])
     args = ap.parse_args()
 

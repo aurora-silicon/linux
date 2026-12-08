@@ -107,6 +107,22 @@ struct apple_sleep_pcie_pwren {
 	u32 smc_off_val;
 };
 
+/*
+ * A conventional reinit PCIe root port to quiesce past the deep-sleep commit
+ * boundary (PME_Turn_Off -> L2, axi2af guard, PERST#, REFCLK/PHY/APPCLK off)
+ * before the PCIe power domains lower. Refused sleeps and pm_test=platform
+ * leave the port untouched.
+ */
+struct apple_sleep_pcie_port_quiesce {
+	void __iomem *port;
+	void __iomem *phy;
+	void __iomem *axi2af;
+	u32 pme_turn_off;
+	u32 port_refclk;
+	u32 port_perst;
+	u32 phy_lane_ctl;
+};
+
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
 const struct apple_sleep_smc_policy *apple_sleep_smc_policy(void);
 /* J813 experiment: send the final SMC notice after the peer idle handshakes. */
@@ -424,6 +440,7 @@ bool apple_sleep_s2idle_apcie_lowered(void);
 bool apple_sleep_s2idle_ans_failed(void);
 int apple_sleep_pcie_pwren_arm(struct device_node *perst_np,
 			       const struct apple_sleep_pcie_pwren *desc);
+int apple_sleep_pcie_port_quiesce_arm(const struct apple_sleep_pcie_port_quiesce *desc);
 #else
 static inline const struct apple_sleep_smc_policy *apple_sleep_smc_policy(void) { return NULL; }
 static inline bool apple_sleep_smc_defer_notice(void) { return false; }
@@ -793,6 +810,12 @@ static inline bool apple_sleep_s2idle_ans_failed(void)
 
 static inline int apple_sleep_pcie_pwren_arm(struct device_node *perst_np,
 					     const struct apple_sleep_pcie_pwren *desc)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int
+apple_sleep_pcie_port_quiesce_arm(const struct apple_sleep_pcie_port_quiesce *desc)
 {
 	return -EOPNOTSUPP;
 }

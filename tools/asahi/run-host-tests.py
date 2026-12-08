@@ -932,7 +932,9 @@ ASAHI_TESTS = {
                                    'pwren-before-prepare-regs',
                                    'drop-saved-committed-flag',
                                    'bad-smc-key-base',
-                                   'restore-perst-high-while-unpowered'), []),
+                                   'restore-perst-high-while-unpowered',
+                                   'pre-commit-port-quiesce',
+                                   'quiesce-after-perst'), []),
     'pciec-policy-tests.py': [(out(), PASS)],
     'pmgr-bus-tests.py': [([], PASS)],
     'sep-suspend-errors-tests.py': [(out(), PASS)]
