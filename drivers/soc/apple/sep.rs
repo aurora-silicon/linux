@@ -49,6 +49,14 @@ mod srep;
 mod sks;
 mod sse;
 mod stac;
+mod stac_client;
+mod stac_ta_wire;
+// Some recorded operations have no caller yet (forgetting an accessory, 0x04;
+// enabling one under a credential context, 0x14).
+#[allow(dead_code)]
+mod stac_ops;
+#[allow(dead_code)]
+mod stac_lifecycle;
 mod store;
 mod transfer;
 mod trusted;
@@ -894,9 +902,24 @@ struct SepData {
     stac_rx: Mutex<stac::Exchange>,
     #[pin]
     stac_wq: CondVar,
+    // One stac operation at a time, whoever runs it.
+    #[pin]
+    stac_op: Mutex<()>,
+    // The keyboard's lifecycle (see `stac_client`).
+    #[pin]
+    stac_lc: Mutex<stac_lifecycle::Lifecycle>,
+    // The current physical attach's handshake result and live command sequence
+    // (see `stac_client`): set once on identify, reused by a later pairing or
+    // session, cleared on detach.
+    #[pin]
+    stac_attach: Mutex<Option<stac_client::Attach>>,
     stac_named: Atomic<bool>,
     stac_layout: Atomic<u32>,
     stac_absent_logged: Atomic<bool>,
+    // Whether the per-connection session, connection-state and
+    // detach-finalise steps run (see `stac_client`). On from probe; the
+    // write-only `ta_session` parameter re-runs a session by hand.
+    stac_ta_session: Atomic<bool>,
 
     // The HDCP endpoint (see `hdcp`): its buffers, the sessions per slot
     // (held for a whole step, so one exchange is in flight), the reply wait,
@@ -1376,9 +1399,13 @@ impl SepData {
                 ool_stac <- new_mutex!(Some(ool_stac)),
                 stac_rx <- new_mutex!(stac::Exchange::new()),
                 stac_wq <- new_condvar!("SepData::stac_wq"),
+                stac_op <- new_mutex!(()),
+                stac_lc <- new_mutex!(stac_lifecycle::Lifecycle::new()),
+                stac_attach <- new_mutex!(Option::<stac_client::Attach>::None),
                 stac_named: Atomic::new(false),
                 stac_layout: Atomic::new(0),
                 stac_absent_logged: Atomic::new(false),
+                stac_ta_session: Atomic::new(true),
                 ool_hdcp <- new_mutex!(Some(ool_hdcp)),
                 hdcp_state <- new_mutex!(hdcp::State::new()),
                 hdcp_rx <- new_mutex!(hdcp::Exchange::new()),
@@ -4089,7 +4116,7 @@ impl WorkItem<VERIFY_WORK_ID> for SepData {
 }
 
 
-struct SepDriver(Arc<SepData>, attach::Attribute);
+struct SepDriver(Arc<SepData>, attach::Attribute, stac_client::Client);
 
 // Deliberately not exported as a module alias: udev must not load the driver
 // on its own. The loader service loads it once the iBoot system container's
@@ -4194,12 +4221,15 @@ impl platform::Driver for SepDriver {
                 return Err(e);
             }
         };
-        Ok(SepDriver(data, attribute))
+        // The keyboard client; the service tells it when to start.
+        let client = stac_client::Client::register(data.clone());
+        Ok(SepDriver(data, attribute, client))
     }
 }
 
 impl Drop for SepDriver {
     fn drop(&mut self) {
+        self.2.unregister();
         self.1.unregister();
         self.0.remove();
     }
