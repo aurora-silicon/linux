@@ -28,6 +28,7 @@ use core::{
     slice, //
 };
 
+use aop_mic as mic;
 use kernel::{
     bindings,
     c_str,
@@ -75,6 +76,7 @@ use pin_init::Zeroable;
 mod aop_capture_gate;
 mod aop_lid;
 mod aop_lpai;
+mod aop_mic;
 mod aop_spkr;
 mod aop_t8140;
 
@@ -334,6 +336,10 @@ const FILTER_LENGTHS_HF: u32 = 0xd94960;
 const AUDIO_DEV_PDM0: u32 = from_fourcc(b"pdm0");
 const AUDIO_DEV_LPAI: u32 = from_fourcc(b"lpai");
 const AUDIO_DEV_HPAI: u32 = from_fourcc(b"hpai");
+/// The PDM array's capture channels.
+const HQAI_CHANNELS: u32 = 3;
+/// The PDM array's only rate.
+const HQAI_RATE: u32 = 48000;
 const POWER_STATE_OFF: u32 = from_fourcc(b"idle");
 const POWER_STATE_IDLE: u32 = from_fourcc(b"pw1 ");
 const POWER_STATE_ON: u32 = from_fourcc(b"pwrd");
@@ -992,10 +998,10 @@ unsafe extern "C" fn aop_pcm_open(substream: *mut bindings::snd_pcm_substream) -
         formats: bindings::BINDINGS_SNDRV_PCM_FMTBIT_FLOAT_LE,
         subformats: 0,
         rates: bindings::SNDRV_PCM_RATE_48000,
-        rate_min: 48000,
-        rate_max: 48000,
-        channels_min: 3,
-        channels_max: 3,
+        rate_min: HQAI_RATE,
+        rate_max: HQAI_RATE,
+        channels_min: HQAI_CHANNELS,
+        channels_max: HQAI_CHANNELS,
         periods_min: 2,
         buffer_bytes_max: usize::MAX,
         period_bytes_max: 0x4000,
@@ -1152,31 +1158,30 @@ impl SndSocAopDriver {
             .fwnode
             .property_read::<CString>(c_str!("apple,machine-kind"))
             .required_by(&data.dev)?;
+        // The built-in microphone card: the same names on every Mac.
+        let names = mic::CardNames::new(&machine_kind, &chassis)?;
         unsafe {
-            copy_str(&mut (*this.card).driver, c"aop_audio".to_bytes_with_nul());
-        }
-        let id_str = CString::try_from_fmt(fmt!("Apple{}HPAI", *chassis))?;
-        unsafe {
-            copy_str(&mut (*this.card).id, id_str.to_bytes_with_nul());
-        }
-        let shortname = CString::try_from_fmt(fmt!("{} {} HPAI", *machine_kind, *chassis))?;
-        unsafe {
-            copy_str(&mut (*this.card).shortname, shortname.to_bytes_with_nul());
-        }
-        let longname = CString::try_from_fmt(fmt!(
-            "{} {} High-Power Audio Interface",
-            *machine_kind,
-            *chassis
-        ))?;
-        unsafe {
-            copy_str(&mut (*this.card).longname, longname.to_bytes_with_nul());
+            copy_str(
+                &mut (*this.card).driver,
+                mic::CARD_DRIVER.to_bytes_with_nul(),
+            );
+            copy_str(&mut (*this.card).id, names.id.to_bytes_with_nul());
+            copy_str(&mut (*this.card).shortname, names.name.to_bytes_with_nul());
+            copy_str(&mut (*this.card).longname, names.name.to_bytes_with_nul());
         }
 
         let mut pcm = ptr::null_mut();
-        // Like the T8140 card, identify the high-quality array by its service
-        // and give the PCM a readable name. Keep the card ID and long name:
-        // UCM and the existing Asahi microphone rules use them for discovery.
-        let ret = unsafe { bindings::snd_pcm_new(this.card, c"hpai".as_ptr(), 0, 0, 1, &mut pcm) };
+        // The high quality array is device 0 on every Mac.
+        let ret = unsafe {
+            bindings::snd_pcm_new(
+                this.card,
+                mic::HQAI_PCM_ID.as_ptr(),
+                mic::HQAI_DEVICE,
+                0,
+                1,
+                &mut pcm,
+            )
+        };
         if ret < 0 {
             dev_err!(data.dev, "Unable to allocate PCM device");
             return Err(Error::from_errno(ret));
@@ -1195,16 +1200,14 @@ impl SndSocAopDriver {
             (*pcm).private_data = data.clone().into_foreign() as _;
             (*pcm).private_free = Some(aop_pcm_free_private);
             (*pcm).info_flags = 0;
-            copy_str(
-                &mut (*pcm).name,
-                c"High-Quality Microphone".to_bytes_with_nul(),
-            );
+            copy_str(&mut (*pcm).name, mic::HQAI_PCM_NAME.to_bytes_with_nul());
         }
+        // SAFETY: the card is live and not registered yet.
+        unsafe { mic::add_component(this.card, mic::HQAI_DEVICE, HQAI_CHANNELS, HQAI_RATE)? };
 
-        // The low-power microphone is PCM 1: UCM and the microphone rules
-        // keep using PCM 0, the array.
+        // The low-power microphone is device 1 on every Mac.
         if let Some(lpai) = &this.lpai {
-            lpai.new_pcm(this.card, 1)?;
+            lpai.new_pcm(this.card, mic::LPMIC_DEVICE)?;
         }
 
         // The array's jack: unplugged while a lid is closed.

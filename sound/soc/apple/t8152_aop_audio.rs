@@ -62,9 +62,12 @@ use kernel::{
 mod aop_capture_gate;
 #[path = "aop_lid.rs"]
 mod aop_lid;
+#[path = "aop_mic.rs"]
+mod aop_mic;
 
 use aop_capture_gate::CaptureGate;
 use aop_lid::MicLid;
+use aop_mic as mic;
 
 unsafe extern "C" {
     fn apple_t8152_hpai_indicator_set(dev: *mut core::ffi::c_void, on: bool) -> i32;
@@ -2251,9 +2254,9 @@ fn copy_str(target: &mut [u8], source: &CStr) {
     target[n] = 0;
 }
 
-/// The microphone array's card: one capture PCM, named like the other AOP
-/// microphone cards (AppleJxxxHPAI) so that the UCM and DSP configurations
-/// for those find it.
+/// The built-in microphone card, with the same names as on every Mac
+/// (Documentation/sound/soc/apple-microphones.rst): the array is device 0.
+/// The low-power microphone (device 1) is not supported here yet.
 struct MicCard {
     card: *mut bindings::snd_card,
     /// The array's PCM, suspended for a system sleep.
@@ -2272,10 +2275,7 @@ impl MicCard {
         let kind = fwnode
             .property_read::<CString>(c_str!("apple,machine-kind"))
             .required_by(&data.dev)?;
-        let id = CString::try_from_fmt(fmt!("Apple{}HPAI", *chassis))?;
-        let shortname = CString::try_from_fmt(fmt!("{} {} HPAI", *kind, *chassis))?;
-        let longname =
-            CString::try_from_fmt(fmt!("{} {} High-Power Audio Interface", *kind, *chassis))?;
+        let names = mic::CardNames::new(&kind, &chassis)?;
         let lid = MicLid::new()?;
         let mut card = ptr::null_mut();
         // SAFETY: the device and the module are live; `card` receives the card.
@@ -2301,14 +2301,23 @@ impl MicCard {
         };
         // SAFETY: the card is new and unregistered.
         unsafe {
-            copy_str(&mut (*card).driver, c"aop_audio");
-            copy_str(&mut (*card).id, &id);
-            copy_str(&mut (*card).shortname, &shortname);
-            copy_str(&mut (*card).longname, &longname);
+            copy_str(&mut (*card).driver, mic::CARD_DRIVER);
+            copy_str(&mut (*card).id, &names.id);
+            copy_str(&mut (*card).shortname, &names.name);
+            copy_str(&mut (*card).longname, &names.name);
         }
         let mut pcm = ptr::null_mut();
         // SAFETY: the card is live; `pcm` receives the PCM.
-        let ret = unsafe { bindings::snd_pcm_new(card, c"hpai".as_char_ptr(), 0, 0, 1, &mut pcm) };
+        let ret = unsafe {
+            bindings::snd_pcm_new(
+                card,
+                mic::HQAI_PCM_ID.as_char_ptr(),
+                mic::HQAI_DEVICE,
+                0,
+                1,
+                &mut pcm,
+            )
+        };
         if ret < 0 {
             return Err(Error::from_errno(ret));
         }
@@ -2318,9 +2327,11 @@ impl MicCard {
             bindings::snd_pcm_set_ops(pcm, bindings::SNDRV_PCM_STREAM_CAPTURE as i32, &MIC_PCM_OPS);
             (*pcm).private_data = data.clone().into_foreign().cast();
             (*pcm).private_free = Some(mic_pcm_free);
-            copy_str(&mut (*pcm).name, c"Microphone Array");
+            copy_str(&mut (*pcm).name, mic::HQAI_PCM_NAME);
         }
         this.pcm = pcm;
+        // SAFETY: the card is live and not registered yet.
+        unsafe { mic::add_component(card, mic::HQAI_DEVICE, HPAI_CHANNELS, HPAI_RATE)? };
         // On failure the drop below detaches the lid before freeing the card.
         this.lid.attach(&data.dev, card)?;
         // SAFETY: the card is live and complete.
