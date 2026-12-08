@@ -10,6 +10,7 @@ static const char *const apple_sleep_test_profiles[] = {
 	"apple,t8140-sleep",
 	"apple,t8132-sleep",
 	"apple,t8142-sleep",
+	"apple,t8152-sleep",
 	"apple,t6040-sleep",
 	"apple,t6050-sleep",
 	"apple,t6050-j716c-sleep",
@@ -76,14 +77,15 @@ static void apple_sleep_test_known_profiles(struct kunit *test)
 		KUNIT_ASSERT_LT(test, n, ARRAY_SIZE(apple_sleep_test_profiles));
 		KUNIT_EXPECT_STREQ(test, id->compatible, apple_sleep_test_profiles[n]);
 		if (!strcmp(id->compatible, "apple,t8142-sleep") ||
+		    !strcmp(id->compatible, "apple,t8152-sleep") ||
 		    !strcmp(id->compatible, "apple,t8122-sleep")) {
 			const struct apple_sleep_soc *soc = id->data;
 
 			KUNIT_ASSERT_NOT_NULL(test, soc);
 			KUNIT_EXPECT_TRUE(test, soc->derived);
-			/* T8142 has run full deep sleeps and wakes; T8122 has not yet. */
+			/* T8142 has run full sleeps and wakes; T8122 and T8152 have not. */
 			KUNIT_EXPECT_EQ(test, (int)soc->untested,
-					!strcmp(id->compatible, "apple,t8122-sleep"));
+					strcmp(id->compatible, "apple,t8142-sleep") != 0);
 		} else if (!strcmp(id->compatible, "apple,t8112-sleep") ||
 			   !strcmp(id->compatible, "apple,t6020-sleep")) {
 			const struct apple_sleep_soc *soc = id->data;
@@ -146,10 +148,18 @@ static void apple_sleep_test_words(struct kunit *test)
 			apple_sleep_test_in(test, c, soc->gate_off[i].name, all,
 					    soc->gate_off[i].offset);
 		for (i = 0; i < soc->ngate_coprocs; i++) {
-			KUNIT_EXPECT_TRUE(test, soc->gate_coprocs[i].path[0] == '/');
-			if (soc->gate_coprocs[i].ps)
-				apple_sleep_test_in(test, c, soc->gate_coprocs[i].path, all,
-						    soc->gate_coprocs[i].ps);
+			const struct apple_sleep_gate_coproc *g = &soc->gate_coprocs[i];
+
+			KUNIT_EXPECT_TRUE(test, g->path[0] == '/');
+			if (g->ps_ro) {
+				KUNIT_EXPECT_NE(test, g->ps, 0U);
+				KUNIT_EXPECT_EQ(test, g->ps % 4, 0U);
+				KUNIT_EXPECT_FALSE_MSG(test, apple_sleep_test_has(all, g->ps),
+						       "%s: %s read-only word %#x is in ps_all",
+						       c, g->path, g->ps);
+			} else if (g->ps) {
+				apple_sleep_test_in(test, c, g->path, all, g->ps);
+			}
 		}
 	}
 }
@@ -1227,6 +1237,33 @@ static void apple_sleep_test_disabled_gate(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, apple_sleep_gate_failed(s, true));
 }
 
+/*
+ * T8152 has 12 cores across two hardware complexes (EACC 0..5, PACC0 6..11)
+ * whose P (Aff2=1) and M (Aff2=4) cores share Aff1=1 and Aff0=0..5.
+ */
+static void apple_sleep_test_t8152_topology(struct kunit *test)
+{
+	static const u64 mpidrs[] = {
+		0x00000, 0x00001, 0x00002, 0x00003, 0x00004, 0x00005,
+		0x10100, 0x10101, 0x40102, 0x40103, 0x40104, 0x40105,
+	};
+	struct apple_sleep s = { .soc = &t8152_sleep_soc };
+	u32 seen = 0;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(mpidrs); i++) {
+		unsigned int cluster = sleep_cpu_cluster(&s, mpidrs[i]);
+		unsigned int core = sleep_cpu_core(mpidrs[i]);
+		u32 bit = sleep_cpu_start_bit(&s, mpidrs[i]);
+
+		KUNIT_EXPECT_EQ(test, cluster, i < 6 ? 0U : 1U);
+		KUNIT_EXPECT_EQ(test, core, i % 6);
+		KUNIT_EXPECT_EQ(test, bit, BIT(i));
+		KUNIT_EXPECT_EQ(test, seen & bit, 0U);
+		seen |= bit;
+	}
+	KUNIT_EXPECT_EQ(test, seen, (u32)GENMASK(11, 0));
+}
+
 static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_layout),
 	KUNIT_CASE(apple_sleep_test_t6050),
@@ -1252,6 +1289,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_t8132_amcc1_stop),
 	KUNIT_CASE(apple_sleep_test_external_dark_wake),
 	KUNIT_CASE(apple_sleep_test_disabled_gate),
+	KUNIT_CASE(apple_sleep_test_t8152_topology),
 	{}
 };
 
