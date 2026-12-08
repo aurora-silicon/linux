@@ -818,14 +818,18 @@ static int apple_spi_probe(struct platform_device *pdev)
 }
 
 /*
- * Re-initialize controller registers only once after a system sleep or
- * hibernation restore. Running apple_spi_init() on every normal runtime PM
- * resume resets APPLE_SPI_CFG to CPOL=0 before prepare_message() restores the
- * device's mode, glitching Mode 2 (CPOL=1) Mesa Touch ID sensors during wake.
+ * Re-initialize controller registers after system sleep/hibernation (needs_init)
+ * or when a genpd-backed power domain powered off at runtime idle (CFG reset to
+ * non-IRQ mode). Skip unnecessary re-init when registers are still intact so
+ * normal runtime PM does not disturb Mode 2 (CPOL=1) Mesa Touch ID sensors; when
+ * re-init does run, apple_spi_init() preserves spi->mode_cfg (CPOL/CPHA/LSB).
  */
 static void apple_spi_runtime_resume_reinit(struct apple_spi *spi)
 {
-	if (!spi->needs_init)
+	u32 cfg = reg_read(spi, APPLE_SPI_CFG);
+
+	if (!spi->needs_init &&
+	    FIELD_GET(APPLE_SPI_CFG_MODE, cfg) == APPLE_SPI_CFG_MODE_IRQ)
 		return;
 
 	apple_spi_init(spi);
