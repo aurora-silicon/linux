@@ -1914,6 +1914,7 @@ struct pmp_floor {
 	/* Legacy firmware windows, protected by pmp_floor_gpu.lock. */
 	u64 fw_busy_ns, fw_valid_until;
 	unsigned int fw_gpu_pct;
+	bool fw_active;
 	unsigned int cpu_pct, cpu_sum, gpu_pct, reason, raise_reason;
 	/* Counters. */
 	u64 samples, raises, drops, raise_ok, raise_unconfirmed;
@@ -1954,8 +1955,8 @@ static void pmp_floor_queue(struct pmp_floor *f)
 	 * then samples within a period. A GPU busy edge moves it back.
 	 * Already pending samplers stay as they are.
 	 */
-	if (!f->gov.raised) {
-		cancel_delayed_work(&f->work);
+	if (!f->gov.raised && f->gpu_pct < f->cfg.gpu_busy_pct) {
+		/* A report arriving during this sample may have queued timed work. */
 		cpus_read_lock();
 		for_each_online_cpu(cpu)
 			queue_delayed_work_on(cpu, system_freezable_power_efficient_wq,
@@ -2015,15 +2016,17 @@ void apple_pmp_floor_gpu_account(u64 busy_ns, unsigned int pct)
 
 	spin_lock_irqsave(&pmp_floor_gpu.lock, flags);
 	f = pmp_floor_gpu.wake;
-	if (f) {
+	if (f && f->fw_active) {
 		u64 window = pmp_floor_fw_window_ns(busy_ns, pct);
 
 		f->fw_busy_ns += busy_ns;
 		f->fw_gpu_pct = window ? pct : 0;
 		f->fw_valid_until = ktime_get_ns() + window;
-		if (f->fw_gpu_pct >= f->cfg.gpu_busy_pct && pmp_floor_cancel_idle(f))
+		if (f->fw_gpu_pct >= f->cfg.gpu_busy_pct) {
+			pmp_floor_cancel_idle(f);
 			queue_delayed_work(system_freezable_power_efficient_wq, &f->work,
 					   msecs_to_jiffies(PMP_FLOOR_SAMPLE_MS));
+		}
 	}
 	spin_unlock_irqrestore(&pmp_floor_gpu.lock, flags);
 }
@@ -2126,9 +2129,22 @@ static void pmp_floor_release(struct pmp_floor *f, u64 now, const char *why)
 		dev_info(f->dev, "memory floor release (%s), valid floor 0 published\n", why);
 }
 
+/* Serialize report admission and wakeups with sleep, disable and fault. */
+static void pmp_floor_fw_enable(struct pmp_floor *f, bool active)
+{
+	unsigned long flags;
+
+	lockdep_assert_held(&f->lock);
+	spin_lock_irqsave(&pmp_floor_gpu.lock, flags);
+	f->fw_active = active;
+	f->fw_valid_until = 0;
+	spin_unlock_irqrestore(&pmp_floor_gpu.lock, flags);
+}
+
 static void pmp_floor_fault(struct pmp_floor *f, u64 now, const char *why)
 {
 	f->faulted = true;
+	pmp_floor_fw_enable(f, false);
 	f->why = why;
 	pmp_floor_release(f, now, why);
 	dev_warn(f->dev, "memory floor fault: %s; governor stopped, valid floor 0 published (DVFS-STATE %#llx/%#llx/%#llx/%#llx)\n",
@@ -2179,6 +2195,7 @@ static void pmp_floor_check(struct pmp_floor *f, u64 now)
 		f->drop_unconfirmed++;
 		/* Floor 0 is already published; nothing further is written. */
 		f->faulted = true;
+		pmp_floor_fw_enable(f, false);
 		f->why = "release unconfirmed: DVFS-STATE did not change after floor 0";
 		dev_warn(f->dev, "memory floor fault: %s (%#llx/%#llx/%#llx/%#llx); governor stopped\n",
 			 f->why, f->resp[0], f->resp[1], f->resp[2], f->resp[3]);
@@ -2187,11 +2204,9 @@ static void pmp_floor_check(struct pmp_floor *f, u64 now)
 
 static void pmp_floor_prime(struct pmp_floor *f)
 {
-	unsigned long flags;
-
-	spin_lock_irqsave(&pmp_floor_gpu.lock, flags);
-	f->fw_valid_until = 0;
-	spin_unlock_irqrestore(&pmp_floor_gpu.lock, flags);
+	pmp_floor_fw_enable(f, f->admitted && f->enabled && !f->faulted &&
+			    !f->suspended && !f->stopped);
+	f->gpu_pct = 0;
 	f->primed = false;
 	f->gov.streak = 0;
 }
@@ -2526,6 +2541,7 @@ static ssize_t enable_store(struct device *dev, struct device_attribute *a,
 			pmp_floor_prime(f);
 			pmp_floor_queue(f);
 		} else {
+			pmp_floor_fw_enable(f, false);
 			pmp_floor_release(f, ktime_get_ns(), "disabled");
 		}
 	}
@@ -2739,6 +2755,7 @@ static int apple_pmp_report_suspend(struct device *dev)
 		return 0;
 	mutex_lock(&f->lock);
 	WRITE_ONCE(f->suspended, true);
+	pmp_floor_fw_enable(f, false);
 	if (f->admitted && !f->stopped)
 		pmp_floor_release(f, ktime_get_ns(), "suspend");
 	mutex_unlock(&f->lock);

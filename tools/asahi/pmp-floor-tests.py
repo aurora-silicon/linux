@@ -566,6 +566,8 @@ struct pmp_floor_idle { struct delayed_work work; void *f; };
 struct pmp_floor {
 	bool enabled, stopped, suspended, faulted;
 	struct { bool raised; } gov;
+	unsigned int gpu_pct;
+	struct { unsigned int gpu_busy_pct; } cfg;
 	struct delayed_work work;
 	struct pmp_floor_idle *idle;
 	struct hlist_node hp_node;
@@ -615,7 +617,17 @@ static void run_only(struct pmp_floor *f, unsigned int cpu)
 int main(void)
 {
 	struct pmp_floor_idle idle[NCPU] = {0};
-	struct pmp_floor f = { .enabled = true, .idle = idle, .hp_state = 7 };
+	struct pmp_floor f = { .enabled = true, .idle = idle, .hp_state = 7,
+		.cfg.gpu_busy_pct = 40 };
+	/* A qualifying first GPU sample needs another timed sample on idle CPUs. */
+	f.gpu_pct = 60;
+	pmp_floor_queue(&f);
+	assert(f.work.pending);
+	f.gpu_pct = 0;
+	/* A firmware report may have queued this timer concurrently. */
+	pmp_floor_queue(&f);
+	assert(f.work.pending);
+	f.work.pending = false;
 	registered = true;
 	online[0] = true;				/* CPU0 only, at admission */
 	pmp_floor_queue(&f);
