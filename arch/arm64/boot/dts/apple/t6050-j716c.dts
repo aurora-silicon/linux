@@ -616,3 +616,5 @@
 &aop_spmi0 {
 	status = "okay";
 };
+
+#include "macbook-pro-16-lcd-camera-cutout.dtsi"

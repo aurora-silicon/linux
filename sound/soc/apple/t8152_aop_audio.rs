@@ -2189,9 +2189,9 @@ unsafe extern "C" fn mic_pcm_hw_params(
 unsafe extern "C" fn mic_pcm_prepare(substream: *mut bindings::snd_pcm_substream) -> i32 {
     // SAFETY: by the caller's contract.
     let data = unsafe { mic_data(substream) };
-    data.hpai_gate
-        .admit(&data.dev, || data.hpai_stop())
-        .map_or_else(|e| e.to_errno(), |()| 0)
+    // A refusal leaves the stream set up; trigger START refuses it.
+    data.hpai_gate.admit_at_prepare(&data.dev, || data.hpai_stop());
+    0
 }
 
 /// With the stream lock held: the DMA first, then the firmware's `pwrd`
@@ -2203,7 +2203,13 @@ unsafe extern "C" fn mic_pcm_prepare(substream: *mut bindings::snd_pcm_substream
 unsafe extern "C" fn mic_pcm_trigger(substream: *mut bindings::snd_pcm_substream, cmd: i32) -> i32 {
     // SAFETY: by the caller's contract.
     let data = unsafe { mic_data(substream) };
-    if cmd as u32 == bindings::SNDRV_PCM_TRIGGER_START && !data.hpai_gate.admitted() {
+    if matches!(
+        cmd as u32,
+        bindings::SNDRV_PCM_TRIGGER_START
+            | bindings::SNDRV_PCM_TRIGGER_RESUME
+            | bindings::SNDRV_PCM_TRIGGER_PAUSE_RELEASE
+    ) && !data.hpai_gate.admitted()
+    {
         return EPERM.to_errno();
     }
     // SAFETY: the dmaengine runtime was set up in `mic_pcm_open`.
@@ -2217,7 +2223,7 @@ unsafe extern "C" fn mic_pcm_trigger(substream: *mut bindings::snd_pcm_substream
         | bindings::SNDRV_PCM_TRIGGER_PAUSE_RELEASE => {
             data.hpai_want_run.store(true, Relaxed);
             // Err: already queued, and that run sees `hpai_want_run`.
-            let _ = workqueue::system().enqueue::<_, HPAI_START_WORK>(Arc::from(data));
+            let _ = workqueue::system_dfl().enqueue::<_, HPAI_START_WORK>(Arc::from(data));
         }
         _ => data.hpai_want_run.store(false, Relaxed),
     }

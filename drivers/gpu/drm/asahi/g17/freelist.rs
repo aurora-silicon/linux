@@ -106,10 +106,14 @@ impl RenderIds {
                 Err(_) => {}
             }
         }
-        let claim = state.leases.claim(cell.owner, |_| false).map_err(|error| match error {
-            render_ids::Error::Busy | render_ids::Error::PendingRelease => ENOSPC,
-            render_ids::Error::Overflow => EOVERFLOW,
-            _ => EIO,
+        let claim = state.leases.claim(cell.owner, |_| false).map_err(|error| {
+            let err = match error {
+                render_ids::Error::Busy | render_ids::Error::PendingRelease => ENOSPC,
+                render_ids::Error::Overflow => EOVERFLOW,
+                _ => EIO,
+            };
+
+            err
         })?;
         let index = usize::from(claim.lease.slot - render_ids::FIRST);
         state.cells[index] = Some(cell.clone());
@@ -1526,6 +1530,23 @@ impl RenderIds {
         self.used[0].load(Ordering::Acquire).count_ones()
             + (self.used[1].load(Ordering::Acquire) & !(1u64 << 63)).count_ones()
     }
+
+    /// The firmware is stopped and every pair that named a lease is gone.
+    /// Leftover cells re-claim on the next pin; stale pins fail with StaleLease.
+    pub(crate) fn reset_to_probe(&self) {
+        let mut state = self.state.lock();
+        let cells = core::mem::replace(
+            &mut state.cells,
+            [const { None }; render_ids::COUNT],
+        );
+        state.leases = render_ids::State::new();
+        self.used[0].store(0, Ordering::Release);
+        self.used[1].store(1u64 << 63, Ordering::Release);
+        drop(state);
+        drop(cells);
+        self.available.notify();
+    }
+
 }
 
 #[kunit_tests(asahi_g17_render_id_capacity)]

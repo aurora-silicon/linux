@@ -7,11 +7,13 @@
 #include <linux/align.h>
 #include <linux/bitfield.h>
 #include <linux/bitmap.h>
+#include <linux/cacheflush.h>
 #include <linux/clk.h>
 #include <linux/completion.h>
 #include <linux/crc32.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
+#include <linux/dma-map-ops.h>
 #include <linux/dma-mapping.h>
 #include <linux/iommu.h>
 #include <linux/kref.h>
@@ -26,6 +28,7 @@
 #include <linux/soc/apple/dp-tunnel.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/unaligned.h>
+#include <linux/vmalloc.h>
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
@@ -3343,7 +3346,7 @@ static int dcp_retrain_active_crtc(struct apple_connector *connector,
 		   (READ_ONCE(dcp->mode_state.valid) ||
 		    !dcp_has_mode(dcp, &crtc->state->mode))) {
 		ret = 0;
-	} else if (dcp_t6040_relinks(dcp) && crtc && crtc->state && crtc->state->active &&
+	} else if (dcp_ext_relinks(dcp) && crtc && crtc->state && crtc->state->active &&
 		   !dcp_mode_settable(dcp, dcp_crtc_phys_mode(crtc->state)) &&
 		   !dcp_typec_follows_crtc(dcp)) {
 		/*
@@ -3789,6 +3792,74 @@ void dcp_route_failure_notify(struct apple_connector *connector)
 	schedule_work(&connector->hotplug_wq);
 }
 
+/*
+ * A sink that drops its link and raises IRQ_HPD after every training (seen
+ * with a dual-pipe monitor after a modeset from the kernel console during a
+ * hibernation entry) turns each hotplug into a retrain and each
+ * retrain into a hotplug, every 0.4-1.2 s, until the Type-C controller gives
+ * up on the cable.  The worker retrains at most DCP_HOTPLUG_RETRAIN_MAX times
+ * in a DCP_HOTPLUG_RETRAIN_WINDOW that starts with its first retrain and is
+ * not extended by refused requests, so a storm is bounded to that rate and
+ * never stops the retrains for good.  Past the limit the link status stays
+ * BAD (userspace still gets every hotplug event and may set a mode); when the
+ * window ends, one more retrain is tried if the sink is still connected.
+ *
+ * A disconnect lasting DCP_HOTPLUG_REPLUG_GAP or longer is a real replug and
+ * starts a fresh window.  A completed modeset does not: in the storm every
+ * compositor modeset completed before the sink dropped the link again.
+ */
+#define DCP_HOTPLUG_RETRAIN_MAX		5
+#define DCP_HOTPLUG_RETRAIN_WINDOW	(30 * HZ)
+#define DCP_HOTPLUG_REPLUG_GAP		(3 * HZ)
+
+static void dcp_hotplug_retrain_reset(struct apple_dcp *dcp, const char *why)
+{
+	if (dcp->hotplug_retrain_stopped)
+		dev_dbg(dcp->dev, "hotplug: link retrains resumed (%s)\n", why);
+	dcp->hotplug_retrain_stopped = false;
+	dcp->hotplug_retrains = 0;
+}
+
+/* Called from the connector's hotplug work only, which serializes it. */
+static void dcp_hotplug_retrain_note(struct apple_dcp *dcp, bool connected)
+{
+	unsigned long now = jiffies;
+
+	if (!connected) {
+		if (!dcp->hotplug_disconnect_at)
+			dcp->hotplug_disconnect_at = now ?: 1;
+		return;
+	}
+	if (dcp->hotplug_disconnect_at &&
+	    time_after_eq(now, dcp->hotplug_disconnect_at + DCP_HOTPLUG_REPLUG_GAP))
+		dcp_hotplug_retrain_reset(dcp, "replug");
+	dcp->hotplug_disconnect_at = 0;
+}
+
+static bool dcp_hotplug_retrain_allowed(struct apple_dcp *dcp)
+{
+	unsigned long now = jiffies;
+
+	if (dcp->hotplug_retrains &&
+	    time_after_eq(now, dcp->hotplug_retrain_since + DCP_HOTPLUG_RETRAIN_WINDOW))
+		dcp_hotplug_retrain_reset(dcp, "window over");
+	if (dcp->hotplug_retrain_stopped)
+		return false;
+	if (!dcp->hotplug_retrains)
+		dcp->hotplug_retrain_since = now;
+	if (++dcp->hotplug_retrains > DCP_HOTPLUG_RETRAIN_MAX) {
+		dcp->hotplug_retrain_stopped = true;
+		dev_warn(dcp->dev,
+			 "hotplug: %u link retrains within %u s, the sink keeps dropping the link; next kernel retrain when the window ends\n",
+			 DCP_HOTPLUG_RETRAIN_MAX,
+			 jiffies_to_msecs(DCP_HOTPLUG_RETRAIN_WINDOW) / 1000);
+		mod_delayed_work(system_freezable_wq, &dcp->hotplug_retrain_retry_wq,
+				 dcp->hotplug_retrain_since + DCP_HOTPLUG_RETRAIN_WINDOW - now);
+		return false;
+	}
+	return true;
+}
+
 void dcp_hotplug(struct work_struct *work)
 {
 	struct apple_connector *connector;
@@ -3830,7 +3901,7 @@ void dcp_hotplug(struct work_struct *work)
 	 * mode list: the plug that follows reads that list, so a link recovery
 	 * pending for the old one would only take the new link down.
 	 */
-	if (!READ_ONCE(connector->connected) && dcp_t6040_relinks(dcp))
+	if (!READ_ONCE(connector->connected) && dcp_ext_relinks(dcp))
 		cancel_delayed_work(&dcp->link_recovery_wq);
 
 	/* An unplugged sink ends its HDCP session; a new link brings another. */
@@ -3843,6 +3914,7 @@ void dcp_hotplug(struct work_struct *work)
 		if (!READ_ONCE(connector->connected))
 			dcp_clear_connector_edid(connector);
 	}
+	dcp_hotplug_retrain_note(dcp, READ_ONCE(connector->connected));
 
 	gated = dcp_announce_gated(dcp, connector);
 	if (gated) {
@@ -3896,7 +3968,7 @@ void dcp_hotplug(struct work_struct *work)
 		    */
 		   !(dcp->clamshell && connector == dcp->fixed_connector) &&
 		   /* T6040 S2R: applied again once the link work is through. */
-		   !READ_ONCE(dcp->t6040_relinking) &&
+		   !READ_ONCE(dcp->ext_relinking) &&
 		   (!dcp_uses_t6020_tunnel_flow(dcp) ||
 		    dcp->tunnel_power_cycles < DCP_TUNNEL_POWER_CYCLES)) {
 		bool power_cycle = dcp_uses_t6020_tunnel_flow(dcp);
@@ -3918,7 +3990,8 @@ void dcp_hotplug(struct work_struct *work)
 		 * link.  Re-apply the active CRTC state once the DPTX link-config
 		 * callback has completed.
 		 */
-		ret = dcp_retrain_active_crtc(connector, dcp, power_cycle);
+		ret = dcp_hotplug_retrain_allowed(dcp) ?
+		      dcp_retrain_active_crtc(connector, dcp, power_cycle) : 0;
 		if (ret == -ENOENT) {
 			dev_dbg(dcp->dev, "active CRTC mode not listed yet, retrain deferred\n");
 			dcp_link_recovery_schedule(dcp);
@@ -6356,9 +6429,13 @@ int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
 	 * leaves the pipe off ("Modeset done, but pipe not enabled") and
 	 * fails.  dcp_poweron() and the flips leave the firmware alone until
 	 * then too; the hotplug worker sets the mode of the CRTC that is
-	 * still active once the link work is through (dcp_t6040_plug_done()).
+	 * still active once the link work is through (dcp_ext_plug_done()).
 	 */
-	if (READ_ONCE(dcp->t6040_relinking))
+	if (READ_ONCE(dcp->ext_relinking))
+		return 0;
+
+	/* Resume from disk: the restart sets the mode (see dcp_hib_recommit()). */
+	if (dcp_hib_gated(dcp))
 		return 0;
 
 	/* Disconnect cannot pass the admission check before these RPCs finish. */
@@ -6773,7 +6850,7 @@ static void iomfb_retire_indicator_h17p(struct apple_dcp *dcp,
 	scanout->request.swap.swap_completed &= ~BIT(slot);
 }
 
-void iomfb_scanout_complete_h17p(struct apple_dcp *dcp)
+void iomfb_scanout_complete_h17p(struct apple_dcp *dcp, bool shown)
 {
 	struct iomfb_scanout_h17p *scanout = dcp->iomfb.next_scanout;
 	struct iomfb_scanout_h17p *previous = dcp->iomfb.scanout;
@@ -6815,7 +6892,7 @@ void iomfb_scanout_complete_h17p(struct apple_dcp *dcp)
 		scanout->request.swap.bg_color = previous->request.swap.bg_color;
 	dcp->iomfb.scanout = scanout;
 	dcp->iomfb.next_scanout = NULL;
-	if (dcp->camera_ind.has_surf)
+	if (shown && dcp->camera_ind.has_surf)
 		dcp_indicator_swap_done(dcp, scanout->fb[dcp->camera_ind.surf]);
 	iomfb_scanout_release_h17p(previous);
 }
@@ -6921,7 +6998,7 @@ void iomfb_present_failed_h17p(struct apple_dcp *dcp)
 	}
 }
 
-bool iomfb_present_complete_h17p(struct apple_dcp *dcp)
+bool iomfb_present_complete_h17p(struct apple_dcp *dcp, bool shown)
 {
 	struct iomfb_transaction *transaction = dcp->iomfb.active;
 	struct iomfb_scanout_h17p *dropped, *next;
@@ -6946,7 +7023,7 @@ bool iomfb_present_complete_h17p(struct apple_dcp *dcp)
 	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0 || iomfb_v27_opaque_x_id(dcp))
 		atomic_cmpxchg(&dcp->iomfb.opaque_x_state, IOMFB_OPAQUE_X_WAITING,
 			       IOMFB_OPAQUE_X_NEEDED);
-	iomfb_scanout_complete_h17p(dcp);
+	iomfb_scanout_complete_h17p(dcp, shown);
 	return true;
 }
 
@@ -7511,7 +7588,17 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 	}
 
 	/* T6040 S2R: no swap until the external link work is through. */
-	if (READ_ONCE(dcp->t6040_relinking)) {
+	if (READ_ONCE(dcp->ext_relinking)) {
+		schedule_work(&dcp->vblank_wq);
+		return;
+	}
+
+	/*
+	 * Resume from disk: the firmware session the flip would go to is gone
+	 * and the new one is not up yet (or never came up).  Complete the
+	 * flip without a swap; the restart re-commits the mode and the frame.
+	 */
+	if (dcp_hib_gated(dcp)) {
 		schedule_work(&dcp->vblank_wq);
 		return;
 	}
@@ -7689,6 +7776,34 @@ void iomfb_ext26_start(struct apple_dcp *dcp)
 	iomfb_queue_advance(dcp);
 }
 
+/*
+ * Resume from disk: the image restore wrote the arena's pages through the
+ * cacheable linear map and cleaned them only to the PoU
+ * (arch/arm64/kernel/hibernate-asm.S).  The DCP is not DMA-coherent (no
+ * dma-coherent in its node), its arena is mapped non-cacheable, and a dirty
+ * line of the linear alias could be written back over what the host writes
+ * through that mapping, or hold what the firmware should read.  Clean the
+ * linear alias to the PoC before the arena is cleared and handed over.
+ */
+static void iomfb_hib_clean_shmem(struct apple_dcp *dcp)
+{
+	size_t off;
+
+	if (dev_is_dma_coherent(dcp->dev))
+		return;
+	for (off = 0; off < DCP_SHMEM_SIZE; off += PAGE_SIZE) {
+		void *va = dcp->shmem + off;
+		struct page *page = is_vmalloc_addr(va) ? vmalloc_to_page(va) :
+							  virt_to_page(va);
+		unsigned long lin;
+
+		if (!page)
+			continue;
+		lin = (unsigned long)page_address(page);
+		dcache_clean_poc(lin, lin + PAGE_SIZE);
+	}
+}
+
 int iomfb_start_rtkit(struct apple_dcp *dcp)
 {
 	dma_addr_t shmem_iova;
@@ -7736,10 +7851,27 @@ int iomfb_start_rtkit(struct apple_dcp *dcp)
 			return ret;
 	}
 
+	/*
+	 * Firmware restarted in place after a resume from disk: the arena and
+	 * its mapping are in the restored image, only the firmware's binding
+	 * is gone.  Give it the same arena, cleared as a new one would be.
+	 */
+	if (IS_ENABLED(CONFIG_HIBERNATION) && dcp->shmem &&
+	    READ_ONCE(dcp->hib_phase) == DCP_HIB_RESTARTING) {
+		iomfb_hib_clean_shmem(dcp);
+		memset(dcp->shmem, 0, DCP_SHMEM_SIZE);
+		/* The firmware reads the arena only after set_shmem. */
+		wmb();
+		dcp_send_message(dcp, IOMFB_ENDPOINT,
+				 dcpep_set_shmem(dcp->shmem_iova));
+		return 0;
+	}
+
 	dcp->shmem = dma_alloc_coherent(dcp->dev, DCP_SHMEM_SIZE, &shmem_iova,
 					GFP_KERNEL);
 	if (!dcp->shmem)
 		return -ENOMEM;
+	dcp->shmem_iova = shmem_iova;
 
 	dcp_send_message(dcp, IOMFB_ENDPOINT, dcpep_set_shmem(shmem_iova));
 

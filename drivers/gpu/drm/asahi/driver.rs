@@ -33,6 +33,7 @@ use crate::{
     hw,
     regs, //
 };
+use crate::gpu::HibRestoreContain;
 
 use kernel::macros::vtable;
 
@@ -477,6 +478,68 @@ unsafe extern "C" fn sleep_complete(dev: *mut bindings::device) {
     }
 }
 
+/// Hibernation restore, on the restored kernel only. The firmware captured in the image is gone
+/// (a fresh warm boot reset the ASC), so hand each present GPU backend a chance to mark itself
+/// lost before its runtime touches the dead coprocessor. Dispatch is generation-agnostic through
+/// [`gpu::HibRestoreContain`]; a generation that has not opted in no-ops. Suspend resume and a
+/// hibernating kernel's own thaw never reach here, so no gating on the sleep kind is needed.
+unsafe extern "C" fn sleep_restore_noirq(dev: *mut bindings::device) -> core::ffi::c_int {
+    // SAFETY: Called by the PM core with a bound GPU device.
+    unsafe { for_each_backend(dev, |gpu| gpu.hib_restore_contain()) };
+    0
+}
+
+/// Runs `f` on every present GPU backend, through the generation-agnostic
+/// [`gpu::HibRestoreContain`] hooks.
+///
+/// # Safety
+///
+/// `dev` must be a device this driver is bound to, as for a PM core callback.
+unsafe fn for_each_backend(dev: *mut bindings::device, mut f: impl FnMut(&dyn HibRestoreContain)) {
+    // SAFETY: The caller's obligation.
+    let data = unsafe { sleep_data(dev) };
+    #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+    if let Some(backend) = data.g14_v27_2.as_ref() {
+        f(&**backend);
+    }
+    #[cfg(CONFIG_DRM_ASAHI_G16)]
+    if let Some(gpu) = data.g16.as_ref() {
+        f(&**gpu);
+    }
+    if let Some(gpu) = data.g17.as_ref() {
+        f(&**gpu);
+    }
+}
+
+/// Hibernation freeze, after `.prepare`: a backend that boots its firmware again on restore stops
+/// it here. A refusal fails the hibernation.
+unsafe extern "C" fn sleep_freeze(dev: *mut bindings::device) -> core::ffi::c_int {
+    let mut result = Ok(());
+    // SAFETY: Called by the PM core with a bound GPU device.
+    unsafe {
+        for_each_backend(dev, |gpu| {
+            if result.is_ok() {
+                result = gpu.hib_freeze();
+            }
+        })
+    };
+    result.map_or_else(|error| error.to_errno(), |_| 0)
+}
+
+/// The last device step before the image is taken.
+unsafe extern "C" fn sleep_freeze_noirq(dev: *mut bindings::device) -> core::ffi::c_int {
+    // SAFETY: Called by the PM core with a bound GPU device.
+    unsafe { for_each_backend(dev, |gpu| gpu.hib_freeze_late()) };
+    0
+}
+
+/// The image is written or the hibernation failed: the firmware's memory is intact.
+unsafe extern "C" fn sleep_thaw(dev: *mut bindings::device) -> core::ffi::c_int {
+    // SAFETY: Called by the PM core with a bound GPU device.
+    unsafe { for_each_backend(dev, |gpu| gpu.hib_thaw()) };
+    0
+}
+
 static SLEEP_OPS: SleepOps = SleepOps(bindings::dev_pm_ops {
     prepare: Some(sleep_prepare),
     complete: Some(sleep_complete),
@@ -484,6 +547,10 @@ static SLEEP_OPS: SleepOps = SleepOps(bindings::dev_pm_ops {
     resume: Some(sleep_resume),
     suspend_noirq: Some(sleep_suspend_noirq_driver),
     resume_noirq: Some(sleep_resume_noirq),
+    freeze: Some(sleep_freeze),
+    freeze_noirq: Some(sleep_freeze_noirq),
+    thaw: Some(sleep_thaw),
+    restore_noirq: Some(sleep_restore_noirq),
     // SAFETY: All-zero is the absence of every other callback.
     ..unsafe { core::mem::zeroed() }
 });
@@ -863,6 +930,8 @@ impl AsahiPlatformDriver {
     ) -> Result<AsahiPlatformDriverData<'bound>> {
         // SAFETY: The GPU performs DMA through a UAT whose output width is part of the SoC config.
         unsafe { pdev.dma_set_mask_and_coherent(DmaMask::try_new(cfg.uat_oas)?)? };
+        // Before anything writes the firmware's memory: a probe after an unbind boots it again.
+        crate::boot_memory::prepare(pdev.as_ref())?;
         let resources = regs::Resources::new(pdev)?;
         let drm = drm::UnregisteredDevice::<AsahiDrmDriver>::new(pdev, Ok(()))?;
         // SAFETY: Every adapter calls close_binding in unbind before devres;

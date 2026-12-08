@@ -3706,9 +3706,14 @@ static int apple_pmp_report_entry_resume_noirq(struct device *dev)
 	return ret;
 }
 
+/*
+ * Only system suspend (s2idle / S2R) withdraws release-for-sleep entries here:
+ * on cold hibernation restore the PMP is still halted during .restore_noirq and
+ * apple_pmp_pm_notify() replays all active report requests after PMP restarts.
+ */
 static const struct dev_pm_ops apple_pmp_report_entry_pm_ops = {
-	NOIRQ_SYSTEM_SLEEP_PM_OPS(apple_pmp_report_entry_suspend_noirq,
-				  apple_pmp_report_entry_resume_noirq)
+	.suspend_noirq = pm_sleep_ptr(apple_pmp_report_entry_suspend_noirq),
+	.resume_noirq = pm_sleep_ptr(apple_pmp_report_entry_resume_noirq),
 };
 
 static int apple_pmp_report_entry_power_on(struct generic_pm_domain *genpd)

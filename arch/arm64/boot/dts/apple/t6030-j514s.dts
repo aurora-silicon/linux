@@ -118,3 +118,5 @@
 	/* Per-device factory data from this Mac's own iBoot system container. */
 	firmware-name = "apple/mesacal-j514s.bin";
 };
+
+#include "macbook-pro-14-lcd-camera-cutout.dtsi"

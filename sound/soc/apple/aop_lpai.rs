@@ -5,8 +5,8 @@
 //! A capture-only PCM next to the high-power array, on the same card (device
 //! 1, "LPMic", see Documentation/sound/soc/apple-microphones.rst).  The
 //! low-power microphone is the always-available microphone the firmware runs
-//! for listening; desktops offer it as a second, lower-priority microphone,
-//! never the default input.
+//! for listening.  It is a developer device, reached through ALSA behind its
+//! own capture indicator; desktops never list it as an input.
 //!
 //! On T8112 and T6000 class firmware the samples come inline in the audio
 //! service's own reports (EPIC report subtype 0xee).  Each report is a packet
@@ -1339,14 +1339,11 @@ unsafe extern "C" fn pcm_prepare(substream: *mut bindings::snd_pcm_substream) ->
         // SAFETY: the PCM holds the live device and this is a sleepable ALSA op.
         let gate = unsafe { lpai_indicator_set(data.dev.as_raw().cast(), true) };
         if gate < 0 {
+            // The stream stays set up, so a client that prepares it while the
+            // panel is off keeps the device: trigger START refuses it (EPERM)
+            // until a prepare after the panel is back gets the present.
             dev_warn!(data.dev, "lpai: capture refused by display indicator: {}\n", gate);
-            return if gate == ENODEV.to_errno() {
-                EPERM.to_errno()
-            } else if gate == ETIMEDOUT.to_errno() {
-                EBUSY.to_errno()
-            } else {
-                gate
-            };
+            return 0;
         }
         data.indicator_held.store(gate == 0, Release);
 
@@ -1381,7 +1378,7 @@ unsafe extern "C" fn pcm_trigger(substream: *mut bindings::snd_pcm_substream, cm
             let enabled = data.stop_enabled.lock();
             if *enabled && data.indicator_held.load(Acquire) {
                 data.stop_pending.store(true, Release);
-                let _ = workqueue::system().enqueue::<_, 0>(Arc::from(data));
+                let _ = workqueue::system_dfl().enqueue::<_, 0>(Arc::from(data));
             }
             0
         }
