@@ -657,7 +657,7 @@ typedef uint32_t u32;
 #define min(a, b) ((a) < (b) ? (a) : (b))
 enum { DCP_FIRMWARE_V_14_7, DCP_FIRMWARE_V_26_6, DCP_FIRMWARE_V_27_0,
        DCP_FIRMWARE_H17P, DCP_FIRMWARE_V_13_5 };
-struct apple_dcp { int fw_compat; u32 notch_rows, notch_panel_rows; bool notch_owned; };
+struct apple_dcp { int fw_compat; u32 notch_rows, notch_panel_rows; bool notch_owned; bool m4; };
 struct drm_crtc { struct apple_dcp *dcp; bool ext; };
 struct drm_file { int unused; };
 struct work_struct { int scheduled; };
@@ -682,6 +682,7 @@ static struct apple_dcp *platform_get_drvdata(struct apple_dcp *d) { return d; }
 static bool dcp_notch_dynamic(const struct apple_dcp *dcp)
 { return dcp->fw_compat != DCP_FIRMWARE_V_14_7 && dcp->fw_compat != DCP_FIRMWARE_V_26_6; }
 static bool drm_dev_is_unplugged(struct drm_device *d) { return d->unplugged; }
+static bool iomfb_is_m4(const struct apple_dcp *dcp) { return dcp->m4; }
 static int kicks;
 static void schedule_work(struct work_struct *w) { w->scheduled++; kicks++; }
 static int probes;
@@ -754,6 +755,17 @@ int main(void)
     assert(first_probe(1864) == 1864 && !apple.notch_console_stale);
     apple_drm_master_drop(&apple.drm, &file);
     assert(kicks == 1 && probes == 5);
+
+    /* M4 (26.6.2) internal panels get an ARGB console surface; others keep XRGB. */
+    {
+        struct drm_fb_helper h = { &apple.drm };
+        struct drm_fb_helper_surface_size s = { 2880, 1800, 2880, 1800, 32, 24 };
+
+        assert(!apple_drm_fbdev_probe(&h, &s) && s.surface_depth == 24);
+        panel.fw_compat = DCP_FIRMWARE_V_26_6; panel.m4 = true;
+        s.surface_depth = 24;
+        assert(!apple_drm_fbdev_probe(&h, &s) && s.surface_bpp == 32 && s.surface_depth == 32);
+    }
     puts("PASS: notch console re-probe only after a stale first probe");
     return 0;
 }
