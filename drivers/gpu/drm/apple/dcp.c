@@ -14358,6 +14358,8 @@ static void dcp_s2r_restart_done(struct apple_dcp *dcp, int ret)
 				gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 1);
 		}
 		dcp_fixed_hdmi_reconnect(dcp, false);
+		/* Powered up above, display or not: down again if none is attached. */
+		dcp_fabric_hdmi_converter_idle(dcp);
 	}
 	if (ext)
 		dcp_s2r_hdmi_irq_enable(dcp);

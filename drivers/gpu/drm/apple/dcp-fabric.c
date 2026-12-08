@@ -1621,7 +1621,7 @@ static bool dcp_hdmi_converter_managed(struct apple_dcp *dcp)
 
 /*
  * True if the converter's power changed from what this driver last set. The
- * sleep paths switch the GPIO themselves (dcp_t6040_ext_link_down() for one),
+ * sleep paths switch the GPIO themselves (dcp_s2r_restart_done() for one),
  * so it is written every time rather than only on a change.
  */
 static bool dcp_hdmi_converter_set(struct apple_dcp *dcp, bool on)
