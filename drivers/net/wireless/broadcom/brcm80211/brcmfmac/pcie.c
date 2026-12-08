@@ -3,6 +3,7 @@
  * Copyright (c) 2014 Broadcom Corporation
  */
 
+#include <linux/bitfield.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -140,7 +141,10 @@ static const struct brcmf_firmware_mapping brcmf_pcie_fwnames[] = {
 #define BRCMF_PCIE_ARMCR4REG_BANKIDX		0x40
 #define BRCMF_PCIE_ARMCR4REG_BANKPDA		0x4C
 
+#define BRCMF_PCIE_REG_SPROM_CONTROL		0x88
+#define  BRCMF_PCIE_SPROM_CFG_TO_SB_RST		BIT(10)
 #define BRCMF_PCIE_REG_INTSTATUS		0x90
+#define  BRCMF_PCIE_INT_CTO			BIT(16)
 #define BRCMF_PCIE_REG_INTMASK			0x94
 #define BRCMF_PCIE_REG_SBMBX			0x98
 
@@ -159,6 +163,22 @@ static const struct brcmf_firmware_mapping brcmf_pcie_fwnames[] = {
 #define BRCMF_PCIE_64_PCIE2REG_MAILBOXMASK	0xC34
 #define BRCMF_PCIE_64_PCIE2REG_H2D_MAILBOX_0	0xA20
 #define BRCMF_PCIE_64_PCIE2REG_H2D_MAILBOX_1	0xA24
+
+/*
+ * Completion timeout (CTO) of the PCIe core's backplane accesses: a host
+ * request whose backplane access does not finish in the threshold is completed
+ * by the core instead of left without a completion, and the core logs it in the
+ * direct access registers (DAR), which answer without the backplane.
+ */
+#define BRCMF_PCIE_PCIE2REG_CTOCTRL		0x3C
+#define  BRCMF_PCIE_CTO_THRESH_MASK		GENMASK(19, 0)
+#define  BRCMF_PCIE_CTO_CLKCHKCNT		GENMASK(27, 24)
+#define  BRCMF_PCIE_CTO_ENAB			BIT(31)
+#define BRCMF_PCIE_64_DAR_CLK_CTL_ST		0xA08
+#define BRCMF_PCIE_64_DAR_POWERCTL		0xA0C
+#define BRCMF_PCIE_64_DAR_ERRLOG		0xA60
+#define  BRCMF_PCIE_DAR_ERRLOG_CTO		BIT(8)
+#define BRCMF_PCIE_64_DAR_ERRADDR		0xA64
 
 #define BRCMF_PCIE2_INTA			0x01
 #define BRCMF_PCIE2_INTB			0x02
@@ -451,6 +471,7 @@ struct brcmf_pciedev_info {
 	bool irq_wake_enabled;
 	bool wowl_sleeping;
 	bool wowl_deep;
+	bool cto;
 	bool s2idle_d0;
 	bool s2idle_l1_suppressed;
 	bool wakeup_created;
@@ -612,6 +633,79 @@ brcmf_pcie_write_pcie32(struct brcmf_pciedev_info *devinfo, u32 reg_offset,
 		       u32 value)
 {
 	brcmf_pcie_write_reg32(devinfo, 0x2000 + reg_offset, value);
+}
+
+/*
+ * Have the PCIe core complete a host request whose backplane access stalls,
+ * after about 10 ms of its reference clock (37.4 MHz before core rev 69, 29.9 MHz
+ * from it), instead of leaving the request without a completion. Cores from rev
+ * 64 have the register and log a timeout in the DAR.
+ */
+static void brcmf_pcie_cto_enable(struct brcmf_pciedev_info *devinfo)
+{
+	struct brcmf_core *core;
+	u32 thresh;
+
+	core = brcmf_chip_get_core(devinfo->ci, BCMA_CORE_PCIE2);
+	if (!core || core->rev < 64)
+		return;
+
+	thresh = core->rev >= 69 ? 0x49fb6 : 0x58000;
+	brcmf_pcie_write_pcie32(devinfo, BRCMF_PCIE_PCIE2REG_CTOCTRL,
+				BRCMF_PCIE_CTO_ENAB |
+				FIELD_PREP(BRCMF_PCIE_CTO_CLKCHKCNT, 0xa) |
+				FIELD_PREP(BRCMF_PCIE_CTO_THRESH_MASK, thresh));
+	devinfo->cto = true;
+}
+
+static void brcmf_pcie_dar_log(struct brcmf_pciedev_info *devinfo,
+			       const char *when)
+{
+	if (!devinfo->cto)
+		return;
+	brcmf_info("%s: DAR clk_ctl_st %#x powerctl %#x errlog %#x erraddr %#x\n", when,
+		   brcmf_pcie_read_pcie32(devinfo, BRCMF_PCIE_64_DAR_CLK_CTL_ST),
+		   brcmf_pcie_read_pcie32(devinfo, BRCMF_PCIE_64_DAR_POWERCTL),
+		   brcmf_pcie_read_pcie32(devinfo, BRCMF_PCIE_64_DAR_ERRLOG),
+		   brcmf_pcie_read_pcie32(devinfo, BRCMF_PCIE_64_DAR_ERRADDR));
+}
+
+static bool brcmf_pcie_cto_seen(struct brcmf_pciedev_info *devinfo)
+{
+	u32 errlog;
+
+	if (!devinfo->cto)
+		return false;
+	errlog = brcmf_pcie_read_pcie32(devinfo, BRCMF_PCIE_64_DAR_ERRLOG);
+	return errlog != 0xffffffff && (errlog & BRCMF_PCIE_DAR_ERRLOG_CTO);
+}
+
+/*
+ * After a completion timeout the backplane is reset and the log cleared, as
+ * Broadcom's own PCIe host driver recovers; the firmware is then loaded again.
+ */
+static void brcmf_pcie_cto_recover(struct brcmf_pciedev_info *devinfo)
+{
+	struct pci_dev *pdev = devinfo->pdev;
+	u32 val, errlog;
+	int i;
+
+	pci_read_config_dword(pdev, BRCMF_PCIE_REG_SPROM_CONTROL, &val);
+	pci_write_config_dword(pdev, BRCMF_PCIE_REG_SPROM_CONTROL,
+			       val | BRCMF_PCIE_SPROM_CFG_TO_SB_RST);
+	for (i = 0; i < 20; i++) {
+		errlog = brcmf_pcie_read_pcie32(devinfo, BRCMF_PCIE_64_DAR_ERRLOG);
+		if (errlog == 0xffffffff || !(errlog & BRCMF_PCIE_DAR_ERRLOG_CTO))
+			break;
+		brcmf_pcie_write_pcie32(devinfo, BRCMF_PCIE_64_DAR_ERRLOG,
+					BRCMF_PCIE_DAR_ERRLOG_CTO);
+		msleep(50);
+	}
+	pci_write_config_dword(pdev, BRCMF_PCIE_REG_INTSTATUS, BRCMF_PCIE_INT_CTO);
+	pci_read_config_dword(pdev, BRCMF_PCIE_REG_SPROM_CONTROL, &val);
+	pci_write_config_dword(pdev, BRCMF_PCIE_REG_SPROM_CONTROL,
+			       val & ~BRCMF_PCIE_SPROM_CFG_TO_SB_RST);
+	brcmf_pcie_dar_log(devinfo, "after backplane reset");
 }
 
 static u8
@@ -3344,6 +3438,7 @@ brcmf_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		devinfo->reginfo = &brcmf_reginfo_64;
 	else
 		devinfo->reginfo = &brcmf_reginfo_default;
+	brcmf_pcie_cto_enable(devinfo);
 
 	pcie_bus_dev = kzalloc_obj(*pcie_bus_dev);
 	if (pcie_bus_dev == NULL) {
@@ -3692,9 +3787,10 @@ static void brcmf_pcie_wowl_deep_report(struct brcmf_pciedev_info *devinfo, u32 
 		return;
 	devinfo->wowl_deep = false;
 	shared = brcmf_pcie_read_ram32(devinfo, devinfo->ci->ramsize - 4);
-	brcmf_info("WoWLAN firmware sleep: %s (intmask %#x, shared %#x, was %#x)\n",
+	brcmf_info("WoWLAN firmware sleep: %s (intmask %#x, shared %#x, was %#x, ctoctrl %#x)\n",
 		   hot ? "firmware kept, hot resume" : "firmware lost, loading it again",
-		   intmask, shared, devinfo->shared.tcm_base_address);
+		   intmask, shared, devinfo->shared.tcm_base_address,
+		   devinfo->cto ? brcmf_pcie_read_pcie32(devinfo, BRCMF_PCIE_PCIE2REG_CTOCTRL) : 0);
 }
 
 static int brcmf_pcie_pm_enter_D3(struct device *dev)
@@ -3869,9 +3965,20 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 		return -ENODEV;
 	}
 
+	if (devinfo->wowl_deep)
+		brcmf_pcie_dar_log(devinfo, "WoWLAN firmware sleep");
+
 	/* Check if device is still up and running, if so we are ready */
 	intmask = brcmf_pcie_read_pcie32(devinfo, devinfo->reginfo->intmask);
-	if (intmask != 0) {
+	if (brcmf_pcie_cto_seen(devinfo)) {
+		brcmf_err(bus, "backplane access timed out at resume (intmask %#x), resetting it\n",
+			  intmask);
+		brcmf_pcie_dar_log(devinfo, "completion timeout");
+		brcmf_pcie_cto_recover(devinfo);
+		intmask = 0;
+		goto cleanup;
+	}
+	if (intmask != 0 && intmask != 0xffffffff) {
 		brcmf_dbg(PCIE, "Try to wakeup device....\n");
 		/* Set the device up, so we can write the MB data message in ring mode */
 		devinfo->state = BRCMFMAC_PCIE_STATE_UP;
