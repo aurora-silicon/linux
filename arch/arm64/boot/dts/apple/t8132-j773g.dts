@@ -713,6 +713,15 @@
 #include "t8132-j773g-hwmon-rails.dtsi"
 
 /*
+ * ADT /arm-io/aon-ptd ptd_data_table entry "IFtb" (ver=1, start=0x56,
+ * slots=4). On desktop J773g this record reports the 12 V main rail
+ * voltage and live system power through the fourth (peek) aperture.
+ */
+&aon_ptd {
+	apple,battery-record = <0x49467462 1 0x56 4>;
+};
+
+/*
  * The PMGR domains of the USB-C ports this board wires beyond ATC0/ATC1, as
  * the M4 firmware path's policy enables ATC0/ATC1's.
  */
