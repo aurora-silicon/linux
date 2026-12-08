@@ -325,6 +325,7 @@ def held_close(root):
         'void afk_service_retire_channel', 'void afk_service_abort_waiters_locked',
         'void afk_service_abort_waiters', 'bool afk_service_supersede', 'bool afk_service_held'))
     owner = '\n'.join(block(av, signature) for signature in (
+        'static bool av_audiosrv_close_on_replace(',
         'static bool av_audiosrv_held(', 'static void av_audiosrv_init(',
         'static bool av_audiosrv_published(', 'static void __av_service_disconnect(',
         'void av_service_disconnect(', 'void av_service_unplug(',
@@ -391,7 +392,8 @@ struct audiosrv_data {
     bool plugged, is_open, reports_stopped, elements_empty;
     struct { u32 open, close; } cmds;
 };
-struct apple_dcp { struct device *dev; struct audiosrv_data *audiosrv; };
+enum { DCP_FIRMWARE_V_13_5 = 0, DCP_FIRMWARE_V_27_0 = 27 };
+struct apple_dcp { struct device *dev; struct audiosrv_data *audiosrv; int fw_compat; };
 static void afk_service_retry(struct apple_dcp_afkep *ep) { (void)ep; }
 static void afk_remove_service_debugfs(struct apple_epic_service *s) { (void)s; }
 static void dcpaud_disconnect(struct platform_device *pdev) { (void)pdev; }
@@ -500,6 +502,7 @@ static void setup(const char *name)
 {
     scenario = name;
     memset(ep.services, 0, sizeof(ep.services));
+    dcp.fw_compat = DCP_FIRMWARE_V_13_5;
     memset(&asrv, 0, sizeof(asrv));
     asrv.cmds.open = 4; asrv.cmds.close = 5;
     reply = 0; before_slot = waiting = between = NULL; queued = 0;
@@ -594,6 +597,38 @@ int main(void)
     av_service_disconnect(&dcp);
     expect(5, S->aborts == 1 && !S->timeouts && S->sent == 1);
     expect(5, asrv.srv == S && !asrv.is_open && !asrv.closing_srv && S->users == 1 && !S->torndown);
+
+    /* Firmware 27 classic-layout DCPs retire the old instance themselves: supersede without Close. */
+    setup("v27-replug-supersedes-without-close");
+    dcp.fw_compat = DCP_FIRMWARE_V_27_0;
+    reply = -ETIMEDOUT;
+    announce(N, 7);
+    start_work();
+    expect(3, !S->sent && !S->timeouts && !errs);
+    expect(4, S->torndown && !S->enabled && !S->users);
+    expect(4, asrv.srv == N && !N->torndown && N->users == 1);
+    expect(4, !asrv.closing_srv && !asrv.closing && !asrv.replaced);
+    assert(!asrv.plug_lock.held && !asrv.srv_rwsem.held);
+
+    /* Firmware 27 with a disconnect Close already in flight: supersede wakes the waiter. */
+    setup("v27-disconnect-close-in-flight");
+    dcp.fw_compat = DCP_FIRMWARE_V_27_0;
+    reply = -ETIMEDOUT; waiting = announce_n;
+    av_service_disconnect(&dcp);
+    expect(1, S->aborts == 1 && !S->timeouts);
+    settle();
+
+    /* Firmware 27 with a successor arriving before disconnect takes its slot: Close is refused. */
+    setup("v27-disconnect-close-before-slot");
+    dcp.fw_compat = DCP_FIRMWARE_V_27_0;
+    before_slot = announce_n;
+    av_service_disconnect(&dcp);
+    start_work();
+    expect(3, !S->sent && S->refused == 1 && !S->timeouts && !errs);
+    expect(4, S->torndown && !S->enabled && !S->users);
+    expect(4, asrv.srv == N && !N->torndown && N->users == 1);
+    expect(4, !asrv.closing_srv && !asrv.closing && !asrv.replaced);
+    assert(!asrv.plug_lock.held && !asrv.srv_rwsem.held);
 
     unsigned failed = 0;
     for (int p = 1; p <= 5; p++) {

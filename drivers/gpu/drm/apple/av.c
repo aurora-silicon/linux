@@ -195,6 +195,16 @@ static void av_interface_teardown(struct apple_epic_service *service)
 }
 
 /*
+ * Firmware 12.3/13.5 keeps an open replaced classic audio instance alive until
+ * the host sends Close, whereas firmware 27 classic-layout DCPs (e.g. T8112
+ * HDMI) retire the old instance on their side and never answer a Close on it.
+ */
+static bool av_audiosrv_close_on_replace(const struct apple_dcp *dcp)
+{
+	return dcp->fw_compat != DCP_FIRMWARE_V_27_0;
+}
+
+/*
  * The firmware keeps an audio instance its client has opened, and the
  * display's link with it, until the client closes it, also once it has
  * announced the instance's successor (a display that drops and comes back
@@ -205,10 +215,11 @@ static void av_interface_teardown(struct apple_epic_service *service)
  */
 static bool av_audiosrv_held(struct apple_epic_service *service)
 {
-	struct audiosrv_data *asrv = service->ep->dcp->audiosrv;
+	struct apple_dcp *dcp = service->ep->dcp;
+	struct audiosrv_data *asrv = dcp->audiosrv;
 	bool held;
 
-	if (!asrv)
+	if (!asrv || !av_audiosrv_close_on_replace(dcp))
 		return false;
 	guard(mutex)(&asrv->plug_lock);
 	if (service == asrv->replaced || service == asrv->closing ||
@@ -251,7 +262,8 @@ static void av_audiosrv_init(struct apple_epic_service *service, const char *nam
 	 * the start work; any other is retired now.
 	 */
 	if (old && old != service && old != asrv->closing_srv) {
-		if (asrv->is_open && !asrv->replaced && queue_start) {
+		if (asrv->is_open && !asrv->replaced && queue_start &&
+		    av_audiosrv_close_on_replace(dcp)) {
 			/* The start work closes it before it opens @service. */
 			asrv->replaced = old;
 			old = NULL;
