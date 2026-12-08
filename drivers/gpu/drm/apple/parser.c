@@ -1202,6 +1202,10 @@ static int parse_mode(struct dcp_parse_ctx *handle,
 		best_color_mode = out->sdr.id;
 	else if (out->best.score >= 0)
 		best_color_mode = out->best.id;
+	if (limits_known && best_color_mode >= 0)
+		out->color_mode_dsc = timing_color_contains(&limits.dsc_required, best_color_mode);
+	if (limits_known && out->pq.score >= 0)
+		out->pq_dsc = timing_color_contains(&limits.dsc_required, out->pq.id);
 
 	trace_iomfb_parse_mode_success(id, &horiz, &vert, best_color_mode,
 				       is_virtual, *score);
@@ -1223,8 +1227,9 @@ static int parse_mode(struct dcp_parse_ctx *handle,
 		return -EINVAL;
 
 	/*
-	 * External H17P stays fixed. Desktop zero placeholders are also an
-	 * absent range; a partial or duplicate pair must not enable fallback.
+	 * External H17P stays fixed. Zero placeholders, from firmware that
+	 * uses them (zero_vrr_range_fallback), are also an absent range; a
+	 * partial or duplicate pair must not enable fallback.
 	 */
 	vrr_fallback = !vrr_seen || (vrr_seen == 3 && handle->zero_vrr_range_fallback);
 	if (!external_sdr && !vrr_ambiguous)

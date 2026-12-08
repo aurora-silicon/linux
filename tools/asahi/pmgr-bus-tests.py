@@ -88,6 +88,12 @@ int main(void)
     struct device_node t8122 = {
         { "apple,t8122-pmgr", "apple,t8103-pmgr", "syscon", "simple-mfd" }
     };
+    struct device_node t6030 = {
+        { "apple,t6030-pmgr", "apple,t8103-pmgr", "syscon", "simple-mfd" }
+    };
+    struct device_node t8140 = {
+        { "apple,t8140-pmgr", "apple,t8103-pmgr", "syscon", "simple-mfd" }
+    };
     struct device_node t8103 = {
         { "apple,t8103-pmgr", "apple,pmgr", "syscon", "simple-mfd" }
     };
@@ -98,6 +104,8 @@ int main(void)
     };
     check(&t6041, 0, false);
     check(&t8122, 0, false);
+    check(&t6030, 0, false);
+    check(&t8140, 0, false);
     check(&t8103, 0, false);
     check(&bus, 0, false);
     check(&dedicated, -ENODEV, false);
@@ -119,7 +127,8 @@ def main():
                    source.index('MODULE_DEVICE_TABLE(of, simple_pm_bus_of_match)')]
     with tempfile.TemporaryDirectory(prefix='pmgr-bus-') as tmp:
         tmp = Path(tmp)
-        for removed in (None, 'apple,t6041-pmgr', 'apple,t8122-pmgr'):
+        for removed in (None, 'apple,t6041-pmgr', 'apple,t8122-pmgr',
+                        'apple,t6030-pmgr', 'apple,t8140-pmgr'):
             selected = table
             if removed:
                 selected = re.sub(

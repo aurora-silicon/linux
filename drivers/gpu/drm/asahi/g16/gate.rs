@@ -17,10 +17,7 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 use kernel::prelude::*;
 
-use super::{
-    command::{cover_locked, SpanProof, USC_WINDOW},
-    params,
-};
+use super::command::{cover_locked, SpanProof, USC_WINDOW};
 use crate::mmu;
 
 const VDM_ROOT: u32 = 0x21000960;
@@ -134,7 +131,7 @@ fn program(
 /// submits clean/invalidate only the minimal cache line(s) covering each 4-byte root word
 /// with a single `poc_barrier()` across the batch.
 pub(crate) fn vdm_batch_locked(guard: &mut mmu::VmReadGuard<'_>, vas: &[u64]) -> Result {
-    if vas.is_empty() || !params::stream_gate() {
+    if vas.is_empty() {
         return Ok(());
     }
     for &va in vas {
@@ -173,9 +170,6 @@ pub(crate) fn cdm_locked<'a>(
     end: u64,
     mut proof: Option<&mut SpanProof>,
 ) -> Result {
-    if !params::stream_gate() {
-        return Ok(());
-    }
     if base & 3 != 0 || end <= base || end & 3 != 0 {
         return Err(EINVAL);
     }

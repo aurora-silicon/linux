@@ -11,6 +11,7 @@
 
 #include "t6030.dtsi"
 #include "t603x-j514-j516.dtsi"
+#include "spi1-nvram.dtsi"
 #include "t6030-j514s-j516s-audio.dtsi"
 #include "t603x-j514s-j516s-usb4.dtsi"
 #include "t603x-j514s-j516s-hdmi.dtsi"
@@ -24,6 +25,8 @@
 	};
 
 	chosen {
+		aurora,t6030-dispext = "1";
+		/* LEGACY-ASAHI(2027-02-28): keep for pre-aura#708 Stage 2 builds */
 		asahi,t6030-dispext = "1";
 	};
 };
@@ -36,16 +39,6 @@
 
 &mtp_mt {
 	firmware-name = "apple/tpmtfw-j514s.bin";
-};
-
-&port00 {
-	/* CLKREQ# routed on AP GPIO 163 (periph1); enables L1SS and Clock PM. */
-	supports-clkreq;
-};
-
-&port01 {
-	/* CLKREQ# routed on AP GPIO 164 (periph1); enables L1SS and Clock PM. */
-	supports-clkreq;
 };
 
 &wifi0 {

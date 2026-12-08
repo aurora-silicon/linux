@@ -277,6 +277,13 @@ patternProperties:
           pwren-gpios may be left untrained; the OS then trains it first and
           adopts it the same way.
 
+      apple,no-refclk-gating:
+        type: boolean
+        description:
+          Do not enable dynamic REFCLK gating on this root port. Set when the
+          endpoint requires a continuously running reference clock (matching
+          the ADT no-refclk-gating property).
+
       apple,tunable:
         $ref: '#/$defs/tunable'
         description: Initialization tuples relative to this port's registers.
@@ -805,22 +812,43 @@ allOf:
                             - const: phy-block
                             - const: phy-ip
                     else:
-                      properties:
-                        reg:
-                          maxItems: 10
-                        reg-names:
-                          minItems: 3
-                          items:
-                            - const: config
-                            - const: rc
-                            - const: port0
-                            - const: port1
-                            - const: port2
-                            - const: port3
-                            - const: phy0
-                            - const: phy1
-                            - const: phy2
-                            - const: phy3
+                      if:
+                        properties:
+                          compatible:
+                            contains:
+                              const: apple,pcie
+                      then:
+                        properties:
+                          reg:
+                            minItems: 3
+                            maxItems: 7
+                          reg-names:
+                            minItems: 3
+                            items:
+                              - const: config
+                              - const: rc
+                              - const: port0
+                              - const: port1
+                              - const: port2
+                              - const: port3
+                              - const: axi2af
+                      else:
+                        properties:
+                          reg:
+                            maxItems: 10
+                          reg-names:
+                            minItems: 3
+                            items:
+                              - const: config
+                              - const: rc
+                              - const: port0
+                              - const: port1
+                              - const: port2
+                              - const: port3
+                              - const: phy0
+                              - const: phy1
+                              - const: phy2
+                              - const: phy3
       patternProperties:
         "^pci@":
           properties:

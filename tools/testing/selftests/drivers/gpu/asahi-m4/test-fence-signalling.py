@@ -111,6 +111,7 @@ use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 struct Error(i32);
 const EIO: Error = Error(-5);
 const ENOMEM: Error = Error(-12);
+const ENOSPC: Error = Error(-28);
 const ECANCELED: Error = Error(-125);
 const GFP_KERNEL: u32 = 0;
 type Result<T = ()> = std::result::Result<T, Error>;
@@ -327,7 +328,7 @@ fn concurrent_completers_preserve_strict_fifo_signal_order() {
 }
 
 mod cumulative_syncs_test {
-    use super::{Error, Result, EIO, ENOMEM};
+    use super::{Error, Result, EIO, ENOMEM, ENOSPC};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -553,10 +554,12 @@ typedef uint64_t u64;
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define GFP_KERNEL 0
 #define READ_ONCE(x) (x)
+#define noinline_for_stack __attribute__((noinline))
 
 static inline void smp_rmb(void)
 {
 }
+#define GFP_KERNEL_ACCOUNT 0
 
 struct dma_fence {
 	uint64_t context;
@@ -566,9 +569,16 @@ struct dma_fence {
 	int refcount;
 	bool is_chain;
 	bool is_container;
+	bool is_scope;
+	bool bound_scope;
+	int fail_on_children;
 	struct dma_fence *chain_next;
 	struct dma_fence *chain_fence;
+	struct dma_fence *scope_children[2];
 };
+
+static unsigned int unwrap_calls;
+static unsigned int scope_children_calls;
 
 struct dma_fence_unwrap {
 	struct dma_fence *chain;
@@ -615,6 +625,7 @@ static inline struct dma_fence *dma_fence_unwrap_first(struct dma_fence *head,
 	if (!head)
 		return NULL;
 	if (head->is_chain) {
+		++unwrap_calls;
 		cursor->chain = dma_fence_get(head);
 		return head->chain_fence;
 	}
@@ -641,13 +652,13 @@ static inline struct dma_fence *dma_fence_unwrap_next(struct dma_fence_unwrap *c
 	for ((fence) = dma_fence_unwrap_first((head), (cursor)); (fence); \
 	     (fence) = dma_fence_unwrap_next((cursor)))
 
-static inline void *kmalloc_array(size_t n, size_t size, int flags)
+static inline void *kvmalloc_array(size_t n, size_t size, int flags)
 {
 	(void)flags;
 	return calloc(n, size);
 }
 
-static inline void kfree(void *p)
+static inline void kvfree(void *p)
 {
 	free(p);
 }
@@ -664,16 +675,34 @@ static inline struct dma_fence *__dma_fence_unwrap_merge(unsigned int n,
 
 static inline bool asahi_g17_is_scope(struct dma_fence *f)
 {
-	(void)f;
-	return false;
+	return f && f->is_scope;
+}
+
+static inline struct dma_fence *asahi_g17_scope_for_chain(struct dma_fence *f)
+{
+	if (!f || !f->is_chain || !f->bound_scope || !f->chain_fence || !f->chain_fence->is_scope)
+		return NULL;
+	return f->chain_fence;
 }
 
 static inline unsigned int asahi_g17_scope_children(struct dma_fence *f,
 						    struct dma_fence *out[2])
 {
-	(void)f;
-	(void)out;
-	return 0;
+	unsigned int i, count = 0;
+
+	++scope_children_calls;
+	if (f && f->fail_on_children) {
+		f->signaled = true;
+		f->error = f->fail_on_children;
+		f->fail_on_children = 0;
+		return 0;
+	}
+	if (!f || !f->is_scope || f->signaled)
+		return 0;
+	for (i = 0; i < 2; ++i)
+		if (f->scope_children[i])
+			out[count++] = dma_fence_get(f->scope_children[i]);
+	return count;
 }
 
 #include "sync_input.h"
@@ -784,6 +813,101 @@ int main(void)
 		}
 	}
 
+	/* Bound cumulative chain short-circuits both status and collection in O(1)
+	 * without walking the chain list. */
+	{
+		struct dma_fence active_leaf = { .context = 300, .seqno = 1, .refcount = 1 };
+		struct dma_fence scope = {
+			.context = 301,
+			.seqno = 2,
+			.refcount = 1,
+			.is_scope = true,
+			.scope_children = { &active_leaf, NULL },
+		};
+		struct dma_fence bound_head = {
+			.refcount = 1,
+			.is_chain = true,
+			.bound_scope = true,
+			.chain_fence = &scope,
+			.chain_next = &chains[HOPS - 1],
+		};
+
+		unwrap_calls = 0;
+		assert(asahi_g17_fence_status(&bound_head) == 0);
+		n = asahi_g17_collect_fences_coalesced(&bound_head, out, 4);
+		assert(unwrap_calls == 0);
+		assert(n == 1 && out[0].fence == &active_leaf && out[0].status == 0);
+		asahi_g17_put_fence(out[0].fence);
+
+		scope.signaled = true;
+		scope.error = -5;
+		assert(asahi_g17_fence_status(&bound_head) == -5);
+		n = asahi_g17_collect_fences_coalesced(&bound_head, out, 4);
+		assert(unwrap_calls == 0);
+		assert(n == 1 && out[0].fence == &scope && out[0].status == -5);
+		asahi_g17_put_fence(out[0].fence);
+
+		assert(active_leaf.refcount == 1);
+		assert(scope.refcount == 1);
+		assert(bound_head.refcount == 1);
+	}
+
+	/* Unbound user timeline chain of overlapping cumulative scopes expands
+	 * each scope once (O(N), not O(N^2)) and coalesces same-context leaves. */
+	{
+		enum { N = 32 };
+		struct dma_fence uleaves[N];
+		struct dma_fence uscopes[N];
+		struct dma_fence uchains[N];
+
+		memset(uleaves, 0, sizeof(uleaves));
+		memset(uscopes, 0, sizeof(uscopes));
+		memset(uchains, 0, sizeof(uchains));
+		for (i = 0; i < N; ++i) {
+			uleaves[i].context = 400;
+			uleaves[i].seqno = i + 1;
+			uleaves[i].refcount = 1;
+			uscopes[i].context = 401;
+			uscopes[i].seqno = i + 1;
+			uscopes[i].refcount = 1;
+			uscopes[i].is_scope = true;
+			uscopes[i].scope_children[0] = i ? &uscopes[i - 1] : NULL;
+			uscopes[i].scope_children[1] = &uleaves[i];
+			uchains[i].refcount = 1;
+			uchains[i].is_chain = true;
+			uchains[i].chain_fence = &uscopes[i];
+			uchains[i].chain_next = i ? &uchains[i - 1] : NULL;
+		}
+		scope_children_calls = 0;
+		n = asahi_g17_collect_fences_coalesced(&uchains[N - 1], out, 4);
+		assert(n == 1 && out[0].fence == &uleaves[N - 1] && out[0].status == 0);
+		assert(scope_children_calls == N);
+		asahi_g17_put_fence(out[0].fence);
+		for (i = 0; i < N; ++i) {
+			assert(uleaves[i].refcount == 1);
+			assert(uscopes[i].refcount == 1);
+			assert(uchains[i].refcount == 1);
+		}
+	}
+
+	/* Concurrent transition from pending to signaled-with-error between
+	 * status read and scope_children() must preserve the failed scope leaf. */
+	{
+		struct dma_fence racing_scope;
+
+		memset(&racing_scope, 0, sizeof(racing_scope));
+		racing_scope.context = 500;
+		racing_scope.seqno = 1;
+		racing_scope.refcount = 1;
+		racing_scope.is_scope = true;
+		racing_scope.fail_on_children = -5;
+
+		n = asahi_g17_collect_fences_coalesced(&racing_scope, out, 4);
+		assert(n == 1 && out[0].fence == &racing_scope && out[0].status == -5);
+		asahi_g17_put_fence(out[0].fence);
+		assert(racing_scope.refcount == 1);
+	}
+
 	/* Every refcount returns cleanly to 1 (no leaks or double puts). */
 	for (i = 0; i < HOPS; ++i) {
 		assert(leaves[i].refcount == 1);
@@ -799,6 +923,9 @@ with tempfile.TemporaryDirectory(prefix='m4-c-sync-input-') as directory:
     (directory / 'linux').mkdir()
     for hdr in ('dma-fence.h', 'dma-fence-unwrap.h', 'slab.h', 'types.h'):
         (directory / 'linux' / hdr).write_text('/* host shim */\n')
+    (directory / 'linux' / 'build_bug.h').write_text(
+        '#ifndef static_assert\n#define static_assert(expr, msg) _Static_assert(expr, msg)\n#endif\n'
+    )
     (directory / 'linux' / 'errno.h').write_text('#define ENOSPC 28\n#define EOPNOTSUPP 95\n')
     (directory / 'sync_scope.h').write_text('/* host shim */\n')
     c_unit = directory / 'test_sync_input.c'
@@ -818,7 +945,7 @@ with tempfile.TemporaryDirectory(prefix='m4-c-sync-input-') as directory:
             raise SystemExit(result.returncode)
 
 (out / 'fence-signalling.json').write_text(json.dumps({
-    'passed': True, 'tests': 11, 'negative_compile_checks': 1, 'cpu_only': True,
+    'passed': True, 'tests': 14, 'negative_compile_checks': 1, 'cpu_only': True,
     'scope': 'Production RAII annotation compiled in both CONFIG_LOCKDEP variants, g16 Timeline::complete() off-pending FIFO batch signalling, FwWaits per-queue coalescing, and g17/sync_input.c chain coalescing.',
     'source_sha256': sha(production),
     'timeline_source_sha256': sha(fence_source_path),

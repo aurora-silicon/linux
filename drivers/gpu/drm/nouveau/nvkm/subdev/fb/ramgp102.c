@@ -5,6 +5,7 @@
 
 static const struct nvkm_ram_func
 gp102_ram = {
+	.dtor = gp100_ram_dtor,
 	.init = gp100_ram_init,
 };
 

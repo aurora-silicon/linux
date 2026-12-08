@@ -730,6 +730,16 @@ static const struct sio_hw_data sio_hw_generic = {
 	.cfg_word4 = 0x800,
 };
 
+/*
+ * The generic words, and stopped by the sleep's commit where the board has a sleep
+ * controller: idled any earlier, a sleep refused after that would leave it stopped.
+ */
+static const struct sio_hw_data sio_hw_t6000 = {
+	.stop_at_commit = true,
+	.fifo_threshold = 0x800,
+	.cfg_word4 = 0x800,
+};
+
 static const struct sio_hw_data sio_hw_t6030 = {
 	.stop_at_commit = true,
 	.commit_no_cpu_down = true,
@@ -822,6 +832,7 @@ static const struct of_device_id sio_of_match[] = {
 	 */
 	{ .compatible = "apple,t8122-sio", .data = &sio_hw_t8140 },
 	{ .compatible = "apple,t6030-sio", .data = &sio_hw_t6030 },
+	{ .compatible = "apple,t6000-sio", .data = &sio_hw_t6000 },
 	{ .compatible = "apple,sio", .data = &sio_hw_generic },
 	{ }
 };
@@ -2856,6 +2867,9 @@ static int sio_commit_stop(void *data)
 	unsigned int us;
 	int ret;
 
+	if (READ_ONCE(sio->rpm_stopped))
+		return 0;
+
 	if (!sio->hw->commit_no_cpu_down)
 		control = sio->base + REG_CPU_CONTROL;
 	ret = apple_rtkit_sleep_idle_polled(sio->rtk, control, &us);
@@ -2866,9 +2880,11 @@ static int sio_commit_stop(void *data)
 	return ret;
 }
 
+/* T6030's firmware doesn't come back from a runtime suspend. */
 static bool sio_can_runtime_suspend(const struct sio_data *sio)
 {
-	return !sio->hw->commit_stop && !sio->hw->stop_at_commit;
+	return !sio->hw->commit_stop && !sio->hw->firmware_without_tables &&
+	       !sio->hw->commit_no_cpu_down;
 }
 
 static int sio_probe(struct platform_device *pdev)
@@ -3062,8 +3078,8 @@ rpm_put:
 	if (sio->commit_registered && hw->commit_early)
 		apple_sleep_coproc_set_early(&pdev->dev);
 	/*
-	 * Firmware stopped at the sleep commit stays active at runtime: a runtime
-	 * suspend would let its domain go off under live firmware.
+	 * Firmware stopped at the sleep commit without runtime PM stays active
+	 * at runtime so its domain cannot power down under live firmware.
 	 */
 	if (sio_can_runtime_suspend(sio)) {
 		pm_runtime_set_autosuspend_delay(&pdev->dev, 500);
@@ -3224,6 +3240,8 @@ static __maybe_unused int sio_suspend(struct device *dev)
 		return ret;
 	}
 	WRITE_ONCE(sio->rpm_stopped, true);
+	if (sio->commit_registered || (sio->hw && sio->hw->commit_stop))
+		apple_sleep_coproc_set_quiesced(dev);
 
 	return 0;
 }
@@ -3258,15 +3276,19 @@ static __maybe_unused int sio_resume(struct device *dev)
 	sio_release_stale(sio);
 	WRITE_ONCE(sio->rpm_stopped, false);
 	WRITE_ONCE(sio->rtk_unavailable, false);
+	if (sio->commit_registered || (sio->hw && sio->hw->commit_stop))
+		apple_sleep_coproc_set_ready(dev, false);
 
 	return 0;
 }
 
-/* One stopped at the sleep commit stays up through system suspend. */
+/* One stopped at the sleep commit stays up through system suspend if active. */
 static __maybe_unused int sio_system_suspend(struct device *dev)
 {
 	struct sio_data *sio = dev_get_drvdata(dev);
 
+	if (sio->hw->stop_at_commit)
+		return 0;
 	return sio_can_runtime_suspend(sio) ? pm_runtime_force_suspend(dev) : 0;
 }
 
@@ -3274,6 +3296,8 @@ static __maybe_unused int sio_system_resume(struct device *dev)
 {
 	struct sio_data *sio = dev_get_drvdata(dev);
 
+	if (sio->hw->stop_at_commit)
+		return 0;
 	return sio_can_runtime_suspend(sio) ? pm_runtime_force_resume(dev) : 0;
 }
 
@@ -3282,8 +3306,17 @@ static __maybe_unused int sio_suspend_late(struct device *dev)
 	struct sio_data *sio = dev_get_drvdata(dev);
 	int i, ret;
 
-	if (!pm_suspend_via_firmware() || sio->asleep || sio->rpm_stopped)
+	if (sio->asleep || sio->rpm_stopped) {
+		if (sio->commit_registered || (sio->hw && sio->hw->commit_stop))
+			apple_sleep_coproc_set_quiesced(dev);
 		return 0;
+	}
+
+	if (!pm_suspend_via_firmware()) {
+		if (sio->hw->stop_at_commit)
+			device_set_wakeup_path(dev);
+		return 0;
+	}
 
 	for (i = 0; i < sio->nchannels; i++) {
 		if (sio_chan_busy(&sio->channels[i])) {
@@ -3320,6 +3353,10 @@ static __maybe_unused int sio_suspend_late(struct device *dev)
 		dev_err(dev, "no stop at the sleep's commit: refusing the sleep\n");
 		return -EBUSY;
 	}
+
+	/* A dry run ends before the commit: the firmware would be stopped for nothing. */
+	if (apple_sleep_dry_run())
+		return 0;
 
 	ret = apple_rtkit_sleep_stop(sio->rtk, sio->base + REG_CPU_CONTROL);
 	if (ret) {
@@ -3358,7 +3395,7 @@ static __maybe_unused int sio_resume_early(struct device *dev)
 			return 0;
 		}
 	}
-	if (sio->hw->commit_stop)
+	if (sio->commit_registered || (sio->hw && sio->hw->commit_stop))
 		apple_sleep_coproc_set_ready(dev, false);
 	/*
 	 * A refused sleep: an idled firmware doesn't wake with its power kept, and SIO_CPU shares
@@ -3411,10 +3448,139 @@ static __maybe_unused int sio_resume_early(struct device *dev)
 	return 0;
 }
 
+/*
+ * After a hibernation restore the boot loader has staged the firmware anew and left it halted:
+ * boot it as probe does, on this kernel's buffers. The channels are idle: user space was frozen.
+ */
+static int sio_restart_after_restore(struct sio_data *sio)
+{
+	size_t size = SIO_SHMEM_SIZE;
+	int err;
+
+	err = apple_rtkit_reinit(sio->rtk);
+	if (err)
+		return err;
+	writel(CPU_CONTROL_RUN, sio->base + REG_CPU_CONTROL);
+	err = apple_rtkit_boot(sio->rtk);
+	if (err)
+		return err;
+	if (sio->firmware_only)
+		return 0;
+
+	err = apple_rtkit_start_ep(sio->rtk, EP_SIO);
+	if (err)
+		return err;
+	err = sio_call(sio, FIELD_PREP(SIOMSG_TYPE, MSG_START));
+	if (err < 1)
+		return err ?: -ENXIO;
+	err = sio_send_dt_params(sio);
+	if (err < 0)
+		return err;
+
+	if (sio->arrays)
+		size = (size_t)sio->arrays->segments * sio->arrays->segment_size;
+	memset(sio->shmem, 0, size);
+	bitmap_zero(sio->desc_allocated, SIO_NO_DESC_SLOTS);
+	if (sio->arrays) {
+		memset(sio->responses, 0,
+		       (size_t)sio->arrays->responses * sio->arrays->response_size);
+		return sio_send_v9_shmem(sio, sio_set_param);
+	}
+	err = sio_set_param(sio, 1, sio->shmem_iova >> 12);
+	if (err)
+		return err;
+	return sio_set_param(sio, 2, SIO_SHMEM_SIZE);
+}
+
+/*
+ * Hibernation: nothing may be in flight when the image is taken, so a busy channel refuses it.
+ * On the hibernating kernel the firmware is left as runtime PM has it, and .thaw returns it the
+ * same way: the hibernation goes on in this kernel once the image is taken, written or not.
+ *
+ * A firmware that a kernel has started does not take a second boot before the next reboot: it
+ * answers the handshake and then refuses its parameters. A kernel that loads an image and has
+ * started the firmware idles it before the jump, so that it stops writing into memory the image
+ * overwrites, and leaves its run bit set, which tells the restored kernel that it cannot boot it.
+ */
+static __maybe_unused int sio_hib_freeze(struct device *dev)
+{
+	struct sio_data *sio = dev_get_drvdata(dev);
+	int i, ret;
+
+	if (sio->hw->commit_stop)
+		return sio_system_suspend(dev);
+	for (i = 0; i < sio->nchannels; i++) {
+		if (sio_chan_busy(&sio->channels[i])) {
+			dev_err(dev, "channel %d is busy, refusing the hibernation\n", i);
+			return -EBUSY;
+		}
+	}
+	if (!pm_hibernate_is_loading())
+		return sio_system_suspend(dev);
+
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0)
+		return ret;
+	ret = apple_rtkit_idle(sio->rtk);
+	if (ret) {
+		pm_runtime_put_noidle(dev);
+		dev_err(dev, "firmware did not idle before the image: %d\n", ret);
+		return ret;
+	}
+	apple_rtkit_mailbox_off(sio->rtk);
+	pm_runtime_put_noidle(dev);
+
+	return 0;
+}
+
+/*
+ * On the restored kernel: the firmware boots again on this kernel's buffers, once. The image holds
+ * the mailbox and runtime PM state of the firmware that ran when it was taken: the mailbox goes
+ * off and runtime PM's stop is forgotten, so that the runtime resume doesn't start the firmware
+ * first. With the run bit set, the kernel that loaded the image started the firmware: it cannot
+ * boot again, and the SIO stays off until the next boot.
+ */
+static __maybe_unused int sio_restore(struct device *dev)
+{
+	struct sio_data *sio = dev_get_drvdata(dev);
+	int ret;
+
+	WRITE_ONCE(sio->rpm_stopped, false);
+	WRITE_ONCE(sio->rtk_unavailable, false);
+	ret = sio_system_resume(dev);
+	if (ret)
+		return ret;
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0)
+		return ret;
+	apple_rtkit_mailbox_off(sio->rtk);
+	if (readl(sio->base + REG_CPU_CONTROL) & CPU_CONTROL_RUN) {
+		WRITE_ONCE(sio->rtk_unavailable, true);
+		pm_runtime_put(dev);
+		dev_warn(dev, "firmware started by the boot that loaded the image: off until the next boot\n");
+		return 0;
+	}
+	ret = sio_restart_after_restore(sio);
+	pm_runtime_put(dev);
+	if (ret) {
+		WRITE_ONCE(sio->rtk_unavailable, true);
+		dev_err(dev, "firmware not booted again after the hibernation: %d\n", ret);
+		return 0;
+	}
+	dev_info(dev, "firmware booted again after the hibernation restore\n");
+
+	return 0;
+}
+
 static const struct dev_pm_ops sio_pm_ops = {
 	.prepare = pm_sleep_ptr(sio_pm_prepare),
 	.complete = pm_sleep_ptr(sio_pm_complete),
-	SYSTEM_SLEEP_PM_OPS(sio_system_suspend, sio_system_resume)
+	.suspend = pm_sleep_ptr(sio_system_suspend),
+	.resume = pm_sleep_ptr(sio_system_resume),
+	.freeze = pm_sleep_ptr(sio_hib_freeze),
+	.thaw = pm_sleep_ptr(sio_system_resume),
+	.poweroff = pm_sleep_ptr(sio_hib_freeze),
+	.restore = pm_sleep_ptr(sio_restore),
 	LATE_SYSTEM_SLEEP_PM_OPS(sio_suspend_late, sio_resume_early)
 	RUNTIME_PM_OPS(sio_suspend, sio_resume, NULL)
 };
