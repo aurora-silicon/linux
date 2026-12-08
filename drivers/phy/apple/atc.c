@@ -10390,19 +10390,14 @@ static int atcphy_suspend(struct device *dev)
 		return 0;
 	}
 	/*
-	 * An active one survives suspend-to-idle while DWC3 runs on it, as a
-	 * host or as a device: the glue then keeps the controller, and with it
-	 * the power domain this PHY shares, on across system sleep, so the link
-	 * stays as it is. So does one in CIO mode, whose domain the PHY holds
-	 * itself until the resume: the router's power states do not keep it.
-	 * Without either, or in a deeper sleep state, it is lost.
-	 */
-	/*
 	 * A deep sleep powers the domain off. If DWC3 stayed stopped across a
 	 * back-to-back suspend (or never started on a DP-only cable), its
 	 * usb3 power_off path did not run to release a mux-owned common epoch
-	 * re-established after the preceding resume. Tear down an idle non-CIO
-	 * common epoch here once DWC3 and DCP have stopped.
+	 * re-established after the preceding resume. Tear down that idle
+	 * non-CIO common epoch here: DWC3 is already stopped (dwc3_running is
+	 * false and PIPE is parked at DUMMY), and any DisplayPort consumer
+	 * (apple-dcp, linked via its dp-phy DT supplier) has already suspended
+	 * ahead of this PHY in DPM order.
 	 */
 	if (atcphy->t8132_common_owned &&
 	    pm_suspend_target_state == PM_SUSPEND_MEM &&
@@ -10415,6 +10410,14 @@ static int atcphy_suspend(struct device *dev)
 		if (ret)
 			return ret;
 	}
+	/*
+	 * An active one survives suspend-to-idle while DWC3 runs on it, as a
+	 * host or as a device: the glue then keeps the controller, and with it
+	 * the power domain this PHY shares, on across system sleep, so the link
+	 * stays as it is. So does one in CIO mode, whose domain the PHY holds
+	 * itself until the resume: the router's power states do not keep it.
+	 * Without either, or in a deeper sleep state, it is lost.
+	 */
 	if (atcphy->t8132_common_owned &&
 	    (pm_suspend_target_state != PM_SUSPEND_TO_IDLE ||
 	     !(atcphy->dwc3_running || atcphy_cio_can_hold(atcphy))))
