@@ -259,5 +259,7 @@ void dcp_hdmi_hpd_observed(struct apple_dcp *dcp, bool high, bool debounced);
 bool dcp_hdmi_hold_unplug(struct apple_dcp *dcp);
 bool dcp_hdmi_replugged(struct apple_dcp *dcp);
 void dcp_hdmi_drop_hold(struct apple_dcp *dcp, const char *why);
+/* dcp.c: the unplug held for a powered-off HDMI output is over. */
+void dcp_hdmi_off_hold_end(struct apple_dcp *dcp);
 
 #endif /* __APPLE_DCP_HDMI_H__ */

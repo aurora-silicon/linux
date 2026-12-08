@@ -19,12 +19,16 @@ int apple_drm_t8132_link_device(struct device *consumer);
 
 /* T6041 DCP image shipped with macOS 27.2 (26B123). */
 #define APPLE_T6041_DCP_26B123_UUID "964EDE5B-8F78-38C2-A727-519CC9F0AF27"
+/* T6041 DCP image shipped with macOS 27.2.1 (26B131). */
+#define APPLE_T6041_DCP_26B131_UUID "71F140DC-F18D-31B3-9772-537A5CC8400D"
 
 /*
  * T8132 DCP image shipped with macOS 27.2 (26B123), as the J773g's 27.2 ADT
  * names it for dcp, dcpext0 and dcpext1 alike (they share its __TEXT).
  */
 #define APPLE_T8132_DCP_26B123_UUID "B3BA603C-3CA7-3E21-B393-44EB20BD2AEF"
+/* T8132 DCP image shipped with macOS 27.2.1 (26B131). */
+#define APPLE_T8132_DCP_26B131_UUID "11B730B3-14E7-3271-BCE4-286253FEA170"
 
 /*
  * @np is a @compat_name display processor that the boot loader handed over
@@ -52,24 +56,41 @@ static inline bool apple_dcp_image_v27_2(const struct device_node *np,
 	       compat[0] == 27 && compat[1] == 2 && compat[2] == 0;
 }
 
+static inline bool apple_t8132_dcp_any_v27_2(const struct device_node *np,
+					     const char *compat_name)
+{
+	return apple_dcp_image_v27_2(np, compat_name, APPLE_T8132_DCP_26B123_UUID) ||
+	       apple_dcp_image_v27_2(np, compat_name, APPLE_T8132_DCP_26B131_UUID);
+}
+
 /*
  * A T8132 internal display processor that the boot loader handed over with
- * the 27.2 (26B123) image and the firmware-27 clock metadata (apple,clock-ids
- * from the ADT's /arm-io/disp0): the firmware-27 backend's, not the M4
- * 26.6.2 one's. Keyed on the processor, the image and the handoff, so a main
- * DCP a boot loader leaves running idle (a Mac mini's) is never adopted.
+ * a 27.2 image (26B123 or 26B131) and the firmware-27 clock metadata
+ * (apple,clock-ids from the ADT's /arm-io/disp0): the firmware-27 backend's,
+ * not the M4 26.6.2 one's. Keyed on the processor, the image and the handoff,
+ * so a main DCP a boot loader leaves running idle (a Mac mini's) is never
+ * adopted. If the boot loader published apple,t8132-dcp-firmware-ready,
+ * require it to be 1; absent keeps compatibility with older loaders.
  */
 static inline bool apple_t8132_dcp_v27_2(const struct device_node *np)
 {
-	return apple_dcp_image_v27_2(np, "apple,t8132-dcp",
-				     APPLE_T8132_DCP_26B123_UUID) &&
-	       of_property_present(np, "apple,clock-ids");
+	u32 ready = 1;
+
+	if (!apple_t8132_dcp_any_v27_2(np, "apple,t8132-dcp") ||
+	    !of_property_present(np, "apple,clock-ids"))
+		return false;
+	if (of_property_present(np, "apple,t8132-dcp-firmware-ready") &&
+	    (of_property_read_u32(np, "apple,t8132-dcp-firmware-ready", &ready) ||
+	     ready != 1))
+		return false;
+	return true;
 }
 
 static inline bool apple_t6041_dcp_any_v27_2(const struct device_node *np,
 					     const char *compat_name)
 {
-	return apple_dcp_image_v27_2(np, compat_name, APPLE_T6041_DCP_26B123_UUID);
+	return apple_dcp_image_v27_2(np, compat_name, APPLE_T6041_DCP_26B123_UUID) ||
+	       apple_dcp_image_v27_2(np, compat_name, APPLE_T6041_DCP_26B131_UUID);
 }
 
 static inline bool apple_t6041_dcp_v27_2(const struct device_node *np)
@@ -192,6 +213,34 @@ static inline bool apple_t6031_dcpext_v27_2(const struct device_node *np)
 	internal = apple_t6031_dcpext_v27_2_for_internal(np, dcp);
 	of_node_put(dcp);
 	return internal;
+}
+
+/* T6030 DCP image shipped with macOS 27.2 (26B123). */
+#define APPLE_T6030_DCP_26B123_UUID "94D7C96F-63F6-3D8A-B208-B3D8E2D3621E"
+
+/*
+ * A T6030 external display processor handed over on the 27.2 image with its
+ * display windows (disp-0..5) and clocks for native DRM output (not idle-only).
+ */
+static inline bool apple_t6030_dcpext_v27_2(const struct device_node *np)
+{
+	const char *uuid;
+	u32 ver[3], ready, idle;
+
+	if (!np || !of_device_is_compatible(np, "apple,t6030-dcpext") ||
+	    of_property_read_u32(np, "apple,t6030-dcpext-memory-ready", &ready) ||
+	    ready != 1 ||
+	    (!of_property_read_u32(np, "apple,t6030-dcpext-272-idle", &idle) &&
+	     idle == 1) ||
+	    of_property_count_u32_elems(np, "apple,firmware-compat") != 3 ||
+	    of_property_read_u32_array(np, "apple,firmware-compat", ver, 3) ||
+	    ver[0] != 27 || ver[1] != 2 || ver[2] != 0 ||
+	    of_property_read_string(np, "apple,firmware-uuid", &uuid) ||
+	    strcmp(uuid, APPLE_T6030_DCP_26B123_UUID) ||
+	    of_property_match_string(np, "reg-names", "disp-0") < 0)
+		return false;
+
+	return true;
 }
 
 #endif

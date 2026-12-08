@@ -198,6 +198,26 @@ const struct dcp_color_space *dcp_panel_gamut_color_space(enum dcp_panel_gamut g
 	}
 }
 
+/* How far an EDID's measured or rounded coordinates may be from the named ones, in 1/1024. */
+#define DCP_EDID_COLOR_TOLERANCE	5
+
+/* Whether the primaries and the white of @edid are those of @space. */
+bool dcp_edid_has_color_space(const struct edid *edid, const struct dcp_color_space *space)
+{
+	const u8 hi[] = { edid->red_x, edid->red_y, edid->green_x, edid->green_y,
+			  edid->blue_x, edid->blue_y, edid->white_x, edid->white_y };
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(hi); i++) {
+		u8 lo = i < 4 ? edid->red_green_lo : edid->blue_white_lo;
+		int value = hi[i] << 2 | (lo >> (6 - 2 * (i % 4)) & 3);
+		u32 named = i < 6 ? space->chromaticity[i / 2][i % 2] : space->white[i - 6];
+
+		if (abs(value - (int)DIV_ROUND_CLOSEST(named, 64)) > DCP_EDID_COLOR_TOLERANCE)
+			return false;
+	}
+	return true;
+}
+
 /*
  * An internal panel's colour target: the standard space its ADT names, or
  * else Display P3. Every untagged RGB surface on an internal panel is tagged
@@ -428,7 +448,8 @@ const struct drm_edid *dcp_metadata_edid(const struct dcp_display_metadata *meta
 
 /*
  * This identity-only DTD is not enumerated or programmed. Keep the DCP clock,
- * active area and blanking, but fit vertical sync placement into EDID's six-bit
+ * active area and blanking, give a sync polarity where the firmware gives none
+ * (as on M4), and fit vertical sync placement into EDID's six-bit
  * fields. Notch hiding expands the real sync pulse beyond those fields; the
  * exact syncs remain in the authoritative TimingElements catalogue.
  */
@@ -438,6 +459,7 @@ static int dcp_panel_identity_timing(struct detailed_timing *timing,
 {
 	struct drm_display_mode summary = *mode;
 
+	dcp_metadata_timing_polarity(&summary);
 	/* Refuse invalid source geometry before reducing the EDID summary. */
 	if (mode->vdisplay <= 0 || mode->vdisplay > 4095 ||
 	    mode->vsync_start < mode->vdisplay || mode->vsync_end <= mode->vsync_start ||
@@ -531,6 +553,9 @@ const struct drm_edid *dcp_panel_edid(const struct dcp_display_metadata *metadat
 	}
 	if (!timing || clock > 2550000)
 		return ERR_PTR(-ERANGE);
+	/* A swap-paced panel takes any rate down to its lowest, not only its timings'. */
+	if (metadata->vrr_min_hz && metadata->vrr_min_hz < min_v)
+		min_v = metadata->vrr_min_hz;
 
 	memcpy(block.header, "\x00\xff\xff\xff\xff\xff\xff\x00", 8);
 	block.product_id.manufacturer_name = cpu_to_be16(manufacturer);

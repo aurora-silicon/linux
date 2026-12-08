@@ -223,7 +223,7 @@ impl DeferredBatch {
 pub struct Vm(u64);
 impl Vm { fn id(&self) -> u64 { self.0 } }
 pub struct Context { vm: Vm }
-impl Context { fn vm(&self) -> &Vm { &self.vm } }
+impl Context { fn vm(&self) -> &Vm { &self.vm } fn kill_pending(&self) -> bool { false } }
 pub struct Order { sequence: u64 }
 pub struct Packet {
     completion: Arc<Completion>, order: Order, context: Context, forfeited: Cell<bool>,
@@ -464,7 +464,10 @@ mod owed {
         });
         scan(&b);
         assert!(result(&p4).is_some());
-        with_queue(&b, |q| assert_eq!(q.heavy_run, 0, "a short kick closes the gate"));
+        with_queue(&b, |q| {
+            assert_eq!(q.heavy_run, 1, "a short kick decays the heavy run by one");
+            assert!(!g17::pairs::sustained(q.heavy_run), "decaying below threshold closes the gate");
+        });
     }
 
     #[test]
@@ -574,7 +577,7 @@ mod owed {
         let b = backend(q, vec![]);
         assert_eq!(b.defer_compute_timeout(&p, 0, 0), Decision::Own);
         // Behind another VM's older failed work: deferred for the grace, then its own.
-        let failed = Head { vm: 5, published: 0x01, finished: false, failed: true, excused: false };
+        let failed = Head { vm: 5, published: 0x01, finished: false, failed: true, excused: false, kill_pending: false };
         let mut q = queue(false);
         let p = publish(&mut q, 0x10, true);
         let b = backend(q, vec![failed]);
@@ -645,7 +648,7 @@ mod owed {
         let p2 = publish(&mut q, 0x11, true);
         record(&mut q, &p1, [100, 200]);
         // Another VM's older live work is ahead of the second command.
-        let live = Head { vm: 5, published: 0x05, finished: false, failed: false, excused: false };
+        let live = Head { vm: 5, published: 0x05, finished: false, failed: false, excused: false, kill_pending: false };
         let b = backend(q, vec![live]);
         advance(60 * MS);
         scan(&b);

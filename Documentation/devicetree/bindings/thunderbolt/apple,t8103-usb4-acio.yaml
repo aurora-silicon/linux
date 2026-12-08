@@ -141,7 +141,9 @@ properties:
     description:
       The Type-C PHY whose lanes carry the router's CIO link. A host that
       power-cycles the router for a deep sleep takes the PHY through the
-      sleep with it.
+      sleep with it. On T6040 this is the PHY's USB2 phy, without a name. The
+      router tells it when it runs and when it carries USB3 for the port's USB
+      controller.
 
   phy-names:
     const: cio
