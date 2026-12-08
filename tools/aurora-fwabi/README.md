@@ -78,13 +78,8 @@ constant input and output length, source line) in an ELF section, compiles
 it, and compares each call of a 27.2 table method with the firmware's sizes
 in `dcp-fw-facts.json`. No kernel change and no hardware are needed.
 
-First run (27.2 facts, 46 call sites): 42 agree. The four that do not:
+Current run (27.2 facts, 46 call sites): 43 agree. The three that do not:
 
-- `iomfb_template.c` `IOMFB_THUNK_INOUT(abort_swaps_dcp)`, A529: the driver
-  pushes 20 bytes and expects 20 back; the 27.2 firmware method takes 8 and
-  returns 4 (the `iomfb_abort_swaps_dcp_req_v26_6` shape). The first 8 bytes
-  of the driver's request are the client address, and no caller reads the
-  reply, so today it only over-sends.
 - Three `dcpep_swap_submit` (A458) calls with the 7472-byte
   `dcp_swap_submit_req_v27_a407`: these run only with the J714s A407 table
   (`dcp->v27_a407`), not the 27.2 table, so the comparison does not apply.
