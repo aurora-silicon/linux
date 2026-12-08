@@ -192,6 +192,7 @@ struct nvkm_device {
 };
 
 #define nvkm_debug(s, fmt, ...) do { (void)(s); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
+#define nvkm_info(s, fmt, ...)  do { (void)(s); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
 #define nvkm_warn(s, fmt, ...)  do { (void)(s); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
 #define nvkm_error(s, fmt, ...) do { (void)(s); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
 

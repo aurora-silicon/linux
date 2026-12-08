@@ -2305,6 +2305,7 @@ static void
 gp100_clk_fini(struct nvkm_clk *base)
 {
 	struct gp100_clk *clk = gp100_clk(base);
+	struct nvkm_device *device = base->subdev.device;
 
 	gp100_devfreq_fini(base, &clk->devfreq);
 	WRITE_ONCE(clk->guard_active, false);
@@ -2315,8 +2316,11 @@ gp100_clk_fini(struct nvkm_clk *base)
 	clk->pwr_cap_khz = clk->hw_max_khz;
 	clk->pwr_last_tick = 0;
 	mutex_unlock(&clk->lock);
-	if (!gp100_clk_device_lost(base))
+	if (!gp100_clk_device_lost(base)) {
 		gp100_clk_restore_boot(clk);
+		if (device->fb && device->fb->ram)
+			gp100_ram_force_boot_mclk(device->fb->ram);
+	}
 }
 
 static int

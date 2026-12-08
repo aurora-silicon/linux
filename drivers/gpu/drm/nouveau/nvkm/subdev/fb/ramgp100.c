@@ -2235,8 +2235,8 @@ gp100_ram_force_boot_mclk(struct nvkm_ram *ram)
 	if (gr->idle_park_ready && !gr->parked) {
 		ret = gp100_ram_set_idle_park_locked(ram, true, true);
 		if (!ret)
-			nvkm_warn(subdev,
-				  "ram: parked MCLK %u -> %u MHz for thermal safety\n",
+			nvkm_info(subdev,
+				  "ram: restored boot MCLK %u -> %u MHz\n",
 				  gr->high_mhz, gr->boot_mhz);
 	}
 	WRITE_ONCE(gr->idle_park_ready, false);
