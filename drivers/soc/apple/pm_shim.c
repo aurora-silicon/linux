@@ -8,11 +8,14 @@
  * read here. On T8140 at EL2 the sleep driver sends the request at the
  * irreversible commit boundary. Only errors before send may refuse.
  */
+#include <linux/bitfield.h>
 #include <linux/compiler.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/kthread.h>
+#include <linux/module.h>
 #include <linux/mfd/syscon.h>
 #include <linux/notifier.h>
 #include <linux/of.h>
@@ -36,6 +39,17 @@
 #define SEP_PS_DEV_DISABLE	BIT(10)
 #define SEP_PS_ACTUAL		GENMASK(7, 4)
 
+/*
+ * After its sleep request, the enclave has gone down: DEV_DISABLE where its firmware sets
+ * it, or its actual state at 0. The M1's enclave never sets DEV_DISABLE (measured on J313).
+ * T6020's does, and its actual state may read 0 before that.
+ */
+static bool sep_ps_down(u32 state)
+{
+	return (state & SEP_PS_DEV_DISABLE) ||
+	       (!apple_sleep_sep_dev_disable() && !FIELD_GET(SEP_PS_ACTUAL, state));
+}
+
 /* One-shot precommit test: no SLEEP request or commit coprocessor stop. */
 static bool sleep_refuse_before_send;
 module_param(sleep_refuse_before_send, bool, 0644);
@@ -43,6 +57,11 @@ MODULE_PARM_DESC(sleep_refuse_before_send,
 		 "Test only: refuse the next prepared deep sleep before sending SEP SLEEP");
 
 static void (*sep_pm_event)(bool entering);
+/* Distinguishes hibernation from an ordinary suspend, and a resume from a
+ * saved image from one that was written or aborted. phase: 0 entering
+ * hibernation, 1 leaving it, 2 leaving it on a resume from an image.
+ */
+static void (*sep_pm_hib)(int phase);
 static int (*sep_pm_sleep)(void);
 static void (*sep_pm_wake)(void);
 static bool (*sep_pm_told)(void);
@@ -57,15 +76,34 @@ static int sep_pm_notify(struct notifier_block *nb, unsigned long action,
 	if (!event)
 		return NOTIFY_DONE;
 
+	void (*hib)(int phase) = READ_ONCE(sep_pm_hib);
+
 	switch (action) {
-	case PM_SUSPEND_PREPARE:
 	case PM_HIBERNATION_PREPARE:
+		sep_diag_sleep(true);
+		event(true);
+		if (hib)
+			hib(0);
+		return NOTIFY_OK;
+	case PM_SUSPEND_PREPARE:
 	case PM_RESTORE_PREPARE:
 		sep_diag_sleep(true);
 		event(true);
 		return NOTIFY_OK;
-	case PM_POST_SUSPEND:
 	case PM_POST_HIBERNATION:
+		/*
+		 * After a cold hibernation restore the enclave was started again by the boot:
+		 * let go of the old session before the requests held over the sleep are released
+		 * to it. An in-place test_resume keeps the live enclave session intact.
+		 */
+		if (hib && pm_hibernate_restored_cold())
+			hib(2);
+		event(false);
+		sep_diag_sleep(false);
+		if (hib && !pm_hibernate_restored_cold())
+			hib(1);
+		return NOTIFY_OK;
+	case PM_POST_SUSPEND:
 	case PM_POST_RESTORE:
 		event(false);
 		sep_diag_sleep(false);
@@ -153,6 +191,39 @@ static struct device *sep_pm_dart(struct device *dev)
 	of_node_put(np);
 
 	return pdev ? &pdev->dev : NULL;
+}
+
+/*
+ * Saves the enclave's DART while it can be read, before the enclave is told at suspend. Only
+ * a DART with apple,sleep-restore in its node is saved here and then left alone by its own
+ * callbacks. Without it, the DART's noirq suspend would read its registers after the enclave
+ * slept and its power domain went off, which hangs the suspend: refuse instead.
+ */
+int sep_pm_dart_prepare(void *ptr)
+{
+	struct device *dart = sep_pm_dart(ptr);
+	int ret;
+
+	if (!dart)
+		return -ENODEV;
+	if (!apple_dart_sleep_listed(dart)) {
+		dev_err(dart, "no apple,sleep-restore list: the enclave can't sleep at suspend\n");
+		put_device(dart);
+		return -EOPNOTSUPP;
+	}
+	ret = apple_dart_sleep_prepare(dart);
+	put_device(dart);
+
+	return ret;
+}
+
+/*
+ * Whether a sleep core commit sends the staged SLEEP (T8140). Without one, a firmware suspend
+ * (T6041's own sleep driver) tells the enclave at device suspend instead.
+ */
+bool sep_pm_platform_commit(void)
+{
+	return apple_sleep_commit_stops_coprocs();
 }
 
 void sep_pm_dart_restore(void *ptr)
@@ -268,7 +339,7 @@ static int sep_pm_commit_stop(void *data)
 	if (ret)
 		goto out;
 	c->sent = true;
-	while (!c->answered && !((c->state = readl(c->ps)) & SEP_PS_DEV_DISABLE) &&
+	while (!c->answered && !sep_ps_down(c->state = readl(c->ps)) &&
 	       c->answer_us < SEP_PM_TIMEOUT_US) {
 		ret = apple_mbox_poll_one(c->mbox);
 		if (ret < 0)
@@ -287,8 +358,17 @@ out:
 		return ret;
 	}
 	/* Preserve the failure reason without another hardware query. */
-	if (ret >= 0 && !c->answered)
-		ret = c->state & SEP_PS_DEV_DISABLE ? -EHOSTDOWN : -ETIMEDOUT;
+	if (ret >= 0 && !c->answered) {
+		if (c->state & SEP_PS_DEV_DISABLE)
+			ret = -EHOSTDOWN;
+		else if (FIELD_GET(SEP_PS_ACTUAL, c->state))
+			ret = -ETIMEDOUT;
+		/*
+		 * Otherwise the domain reads off without DEV_DISABLE: it took
+		 * the request and gated before the answer was polled for. Never
+		 * in place of an answer that reports an error.
+		 */
+	}
 	if (c->answered && c->reply_result)
 		ret = -EREMOTEIO;
 	/* Native cmsgSLEEP errors/abort/timeout are fatal, never cancellation. */
@@ -301,7 +381,7 @@ out:
 	 * the native contract, not proved atomic by the preceding PMGR sample.
 	 */
 	apple_mbox_set_recv_enabled(c->mbox, false);
-	c->gate_ret = readl_poll_timeout_atomic(c->ps, c->state, c->state & SEP_PS_DEV_DISABLE,
+	c->gate_ret = readl_poll_timeout_atomic(c->ps, c->state, sep_ps_down(c->state),
 						SEP_PM_POLL_US, SEP_PM_TIMEOUT_US);
 	c->gate_valid = true;
 	if (c->gate_ret)
@@ -330,7 +410,7 @@ int sep_pm_commit_prepare(void *ptr, void *mbox, u64 msg0, u32 msg1, u64 reply, 
 		return -EOPNOTSUPP;
 	if (c->registered)
 		return -EBUSY;
-	/* Reject ACK/counting/PSD transports before any request or MMIO. */
+	/* Reject ACK/PSD transports before any request or MMIO. */
 	if (!apple_mbox_poll_one_supported(mbox))
 		return -EOPNOTSUPP;
 	np = of_parse_phandle(dev->of_node, "power-domains", 0);
@@ -474,18 +554,54 @@ const struct dev_pm_ops sep_pm_ops = {
 	.suspend_noirq = pm_sleep_ptr(sep_pm_suspend_noirq),
 };
 
-int sep_pm_register(void *ptr, void (*event)(bool entering), int (*sleep)(void),
+static int sep_pm_rebind_fn(void *data)
+{
+	struct device *dev = data;
+	int ret;
+
+	ret = device_reprobe(dev);
+	if (ret)
+		dev_err(dev, "hibernation: the driver did not bind again: %d\n", ret);
+	put_device(dev);
+	module_put_and_kthread_exit(0);
+}
+
+/*
+ * Unbind the driver from the enclave's device and bind it again, on a thread of its own: the
+ * unbind waits for the driver's work and unregisters this notifier, so neither may run it.
+ */
+int sep_pm_rebind(void *ptr)
+{
+	struct device *dev = ptr;
+	struct task_struct *t;
+
+	if (!try_module_get(THIS_MODULE))
+		return -ENODEV;
+	get_device(dev);
+	t = kthread_run(sep_pm_rebind_fn, dev, "sep-rebind");
+	if (IS_ERR(t)) {
+		put_device(dev);
+		module_put(THIS_MODULE);
+		return PTR_ERR(t);
+	}
+	return 0;
+}
+
+int sep_pm_register(void *ptr, void (*event)(bool entering),
+		    void (*hib)(int phase), int (*sleep)(void),
 		    void (*wake)(void), bool (*told)(void))
 {
 	int ret;
 
 	WRITE_ONCE(sep_pm_event, event);
+	WRITE_ONCE(sep_pm_hib, hib);
 	WRITE_ONCE(sep_pm_sleep, sleep);
 	WRITE_ONCE(sep_pm_wake, wake);
 	WRITE_ONCE(sep_pm_told, told);
 	ret = register_pm_notifier(&sep_pm_nb);
 	if (ret) {
 		WRITE_ONCE(sep_pm_event, NULL);
+		WRITE_ONCE(sep_pm_hib, NULL);
 		WRITE_ONCE(sep_pm_sleep, NULL);
 		WRITE_ONCE(sep_pm_wake, NULL);
 		WRITE_ONCE(sep_pm_told, NULL);
@@ -500,6 +616,7 @@ void sep_pm_unregister(void)
 {
 	unregister_pm_notifier(&sep_pm_nb);
 	WRITE_ONCE(sep_pm_event, NULL);
+	WRITE_ONCE(sep_pm_hib, NULL);
 	WRITE_ONCE(sep_pm_sleep, NULL);
 	WRITE_ONCE(sep_pm_wake, NULL);
 	WRITE_ONCE(sep_pm_told, NULL);

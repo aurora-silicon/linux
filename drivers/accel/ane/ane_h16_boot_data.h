@@ -131,9 +131,13 @@ static const struct ane_h16_tunables ane_h16_tunables_26a428[] = {
 /*
  * T8132 (M4): the engine AXI2AF set at +0x0, then its write-disable and lock
  * bits. The lock holds until ANE_SYS power is cycled, so a group that finds
- * it set only checks its values. M4 has no XL or C1PPT writes.
+ * it set only checks its values. Bit 31 of each AXI2AF word (+0x0..+0x38)
+ * loads its fields: it reads back set after the write and clears when a
+ * sub-block power cycles under a held ANE_SYS (an aborted system suspend);
+ * the fields stay. The bit-31 words further up keep it. M4 has no XL or
+ * C1PPT writes.
  */
-static const struct ane_h16_tunable ane_t8132_axi[] = {
+static const struct ane_h16_tunable ane_t8132_axi2af[] = {
 	{ 0x0000, 0x800000ff, 0x8000001b },
 	{ 0x0004, 0x80ff00ff, 0x800d000d },
 	{ 0x0008, 0x80ff00ff, 0x800d000d },
@@ -149,6 +153,9 @@ static const struct ane_h16_tunable ane_t8132_axi[] = {
 	{ 0x0030, 0x800000ff, 0x80000016 },
 	{ 0x0034, 0x800000ff, 0x80000012 },
 	{ 0x0038, 0x800000ff, 0x80000012 },
+};
+
+static const struct ane_h16_tunable ane_t8132_axi[] = {
 	{ 0x0100, 0x000000ff, 0x000000ff },
 	{ 0x0104, 0x00ff0000, 0x00010000 },
 	{ 0x0108, 0xffff0006, 0x00040000 },
@@ -194,6 +201,9 @@ static const struct ane_h16_tunable ane_t8132_axi_lock[] = {
 };
 
 static const struct ane_h16_tunables ane_t8132_tunables[] = {
+	{ .window = ANE_H16_ENGINE, .values = ane_t8132_axi2af,
+	  .count = ARRAY_SIZE(ane_t8132_axi2af), .lock_offset = 0xdfc, .lock_mask = 1,
+	  .strobe = BIT(31) },
 	{ .window = ANE_H16_ENGINE, .values = ane_t8132_axi,
 	  .count = ARRAY_SIZE(ane_t8132_axi), .lock_offset = 0xdfc, .lock_mask = 1 },
 	{ .window = ANE_H16_ENGINE, .values = ane_t8132_axi_wd,
@@ -503,12 +513,116 @@ static const struct ane_h16_profile ane_t8132_profiles[] __maybe_unused = {
 	},
 };
 
+/*
+ * The M4 (J713) 27.2 (26B123) preload: iBoot hands over TEXT 0xbc000 and
+ * DATA 0x2b0000. DATA carries the 26A428 patchbay records and rewritten
+ * range 0x10 bytes earlier, and the same records as on 25G83 change on
+ * every boot (GKTS and ECAP).
+ */
+static const struct ane_h16_preload_cell ane_h16_patchbay_26b123_t8132[] = {
+	{ "GKTS", 0x5a30, 8, true },
+	{ "ECAP", 0x5b23, 8, true },
+	{ "ABOI", 0x5c49, 8, false },
+	{ "ZSOI", 0x5c59, 4, false },
+	{ "ARcM", 0x5c65, 4, true },
+};
+
+static const struct ane_h16_preload_rule ane_h16_preload_26b123_j713 = {
+	.cells = ane_h16_patchbay_26b123_t8132,
+	.cell_count = ARRAY_SIZE(ane_h16_patchbay_26b123_t8132),
+	.zero_start = 0x17c70,
+	.zero_end = 0x18310,
+	.text_size = 0xbc000,
+	.data_size = 0x2b0000,
+	.digest = {
+		0xb6, 0x88, 0x93, 0xc9, 0x55, 0x8a, 0xa0, 0xd3,
+		0xbc, 0x15, 0xe5, 0x9a, 0x69, 0xa1, 0x7a, 0x34,
+		0xf1, 0x5b, 0x6e, 0x38, 0x7d, 0xb0, 0x92, 0xca,
+		0x8c, 0xc4, 0x19, 0x5a, 0xf7, 0x0a, 0x87, 0x21,
+	},
+};
+
+/* The 27.2 builds; their preload is not the size of the 25G83 one. */
+static const struct ane_h16_profile ane_t8132_profiles_26b123[] __maybe_unused = {
+	{
+		.identity = "H16 T8132 27.2 26B123 J713",
+		.preload = &ane_h16_preload_26b123_j713,
+		.build = &ane_h16_build_t8132_25g83,
+	},
+};
+
+/* 27.2 (26B123) preload on one T6041 J616C: 26A428 DATA layout and zeroed range. */
+static const struct ane_h16_preload_rule ane_h16_preload_26b123 = {
+	.cells = ane_h16_patchbay_26a428,
+	.cell_count = ARRAY_SIZE(ane_h16_patchbay_26a428),
+	.zero_start = 0x17c80,
+	.zero_end = 0x18320,
+	.digest = {
+		0xd1, 0xbd, 0xb9, 0xd0, 0x4d, 0x6e, 0x35, 0xa7,
+		0x31, 0x71, 0xc2, 0xa8, 0xa9, 0x66, 0x38, 0xfe,
+		0xc2, 0x6c, 0x4c, 0xed, 0x7a, 0x0e, 0xfd, 0xc4,
+		0xb9, 0xde, 0x58, 0x5f, 0x70, 0x92, 0x33, 0x16,
+	},
+};
+
+/*
+ * The same 27.2 (26B123) layout as iBoot leaves it on a J616C with 32 GPU
+ * cores: the 26A428 patch cells and zeroed range, with this machine's digest.
+ */
+static const struct ane_h16_preload_rule ane_h16_preload_26b123_j616c_32 = {
+	.cells = ane_h16_patchbay_26a428,
+	.cell_count = ARRAY_SIZE(ane_h16_patchbay_26a428),
+	.zero_start = 0x17c80,
+	.zero_end = 0x18320,
+	.digest = {
+		0x91, 0x89, 0xfa, 0xc9, 0xbf, 0xf3, 0x4a, 0x68,
+		0xab, 0x19, 0x39, 0xe8, 0x8e, 0x24, 0x4e, 0x25,
+		0x84, 0xbf, 0xf8, 0xd4, 0xee, 0x0f, 0xac, 0xec,
+		0xff, 0xbc, 0xdd, 0xb0, 0xe3, 0xb7, 0x11, 0x82,
+	},
+};
+
+/*
+ * The same 27.2 (26B123) layout as iBoot leaves it on the M4 Pro (T6040,
+ * J616s): the 26A428 patch cells and zeroed range, with this machine's digest.
+ */
+static const struct ane_h16_preload_rule ane_h16_preload_26b123_j616s = {
+	.cells = ane_h16_patchbay_26a428,
+	.cell_count = ARRAY_SIZE(ane_h16_patchbay_26a428),
+	.zero_start = 0x17c80,
+	.zero_end = 0x18320,
+	.digest = {
+		0x7f, 0x9e, 0x27, 0x54, 0x72, 0x49, 0x53, 0xdd,
+		0xb4, 0xc6, 0xb6, 0x9a, 0x4c, 0xd0, 0xf6, 0xbc,
+		0x87, 0x04, 0xf9, 0xf7, 0x83, 0x66, 0xf7, 0x5b,
+		0x18, 0x81, 0x75, 0x1a, 0x18, 0xa7, 0xce, 0xff,
+	},
+};
+
 /* Every supported H16 firmware build, matched against the live preload. */
 static const struct ane_h16_profile ane_h16_profiles[] __maybe_unused = {
 	{
 		.identity = "H16 27.0 26A428",
 		.preload = &ane_h16_preload_26a428,
 		.build = &ane_h16_build_26a428,
+	},
+	{
+		.identity = "H16 27.2 26B123",
+		.preload = &ane_h16_preload_26b123,
+		.build = &ane_h16_build_26a428,
+		.require_dart_unlocked = true,
+	},
+	{
+		.identity = "H16 27.2 26B123 J616C 32-core",
+		.preload = &ane_h16_preload_26b123_j616c_32,
+		.build = &ane_h16_build_26a428,
+		.require_dart_unlocked = true,
+	},
+	{
+		.identity = "H16 27.2 26B123 J616S",
+		.preload = &ane_h16_preload_26b123_j616s,
+		.build = &ane_h16_build_26a428,
+		.require_dart_unlocked = true,
 	},
 	{
 		.identity = "H16 26.6.2 25G83",
@@ -529,6 +643,257 @@ static const struct ane_h16_profile ane_h16_profiles[] __maybe_unused = {
 		.identity = "H16 26.5.2 25F84",
 		.preload = &ane_h16_preload_25f84,
 		.build = &ane_h16_build_26a428,
+	},
+};
+
+/*
+ * T8122 (M3) ANE DARTs, revision 2.0 (PARAMS3 0x2a2a0200). Same fault/protect/
+ * lock and DAPF record layout as T6041/T8132, with the DAPF bank at DART0
+ * + 0x4000.
+ */
+static const struct ane_h16_mmio ane_h15_mmio_t8122[] __maybe_unused = {
+	{
+		.dart_revision = 0x0200,
+		.dart_fault = 0x100,
+		.dart_address_lo = 0x170,
+		.dart_address_hi = 0x174,
+		.dart_protect = 0x200,
+		.dart_lock = 0x208,
+		.dapf_records = 0,
+		.dapf_stride = 0x40,
+		.dapf_end_mask = ~3ULL,
+		.dapf_r0 = 0x31,
+		.dapf_r4 = 0,
+		.dapf_r20 = 1,
+	},
+};
+
+/* T8122 (M3) H15 27.2 (26B123): no CE block and no pre-RUN engine tunables. */
+static const struct ane_h16_build ane_h15_build_t8122_26b123 = {
+	.cpu_control = 0x1400044,
+	.rvbar = 0x1050000,
+	.ready = 0x08042006,
+	.run = 0x10,
+	.scratch_polls = 1000,
+	.scratch_delay_us = 1000,
+	.command_timeout_ns = 3000000000ULL,
+	.pool_dva = 0x10000384000,
+	.ipc_dva = 0x100003d0000,
+	.heap_dva = 0x100003e4000,
+	.shared_dva = 0x10001300000,
+	.expected_rvbar = 0x10000000001,
+	.pool_size = 0x40000,
+	.init_offset = 0x180,
+	.init_size = 0x174,
+	.config_span = 0x380000,
+	.config_window = 0x10000000,
+	.template_count = 64,
+	.template_word = 0x12c,
+	.template_value = 4,
+	.max_channels = 0x21,
+	.max_heap = SZ_16M,
+	.native_free = true,
+	.startup = { { 4, 12 }, { 0, 12 }, { 3, 16 }, { 0x22, 100 } },
+};
+
+/*
+ * M3 Air (J615) 27.2 (26B123) preload: TEXT 0xc8000, DATA 0x2a4000.
+ * Patchbay cells in DATA order (GKTS, ECAP, ARcM mutable; ABOI, ZSOI fixed).
+ */
+static const struct ane_h16_preload_cell ane_h15_patchbay_26b123_t8122[] = {
+	{ "GKTS", 0x6850, 8, true },
+	{ "ECAP", 0x6943, 8, true },
+	{ "ARcM", 0x6a18, 4, true },
+	{ "ABOI", 0x6a75, 8, false },
+	{ "ZSOI", 0x6a85, 4, false },
+};
+
+static const struct ane_h16_preload_rule ane_h15_preload_26b123_j615 = {
+	.cells = ane_h15_patchbay_26b123_t8122,
+	.cell_count = ARRAY_SIZE(ane_h15_patchbay_26b123_t8122),
+	.zero_start = 0x2a4000,
+	.zero_end = 0x2a4000,
+	.text_size = 0xc8000,
+	.data_size = 0x2a4000,
+	.digest = {
+		0xed, 0x4a, 0x5a, 0xcf, 0x99, 0x53, 0x21, 0xd1,
+		0x51, 0xca, 0xc8, 0xec, 0x2d, 0x2b, 0xf1, 0x1a,
+		0x0f, 0xb7, 0x34, 0x4c, 0x43, 0xc0, 0xec, 0x24,
+		0x01, 0x6b, 0x59, 0x09, 0x37, 0xee, 0x29, 0x17,
+	},
+};
+
+static const struct ane_h16_profile ane_t8122_profiles_26b123[] __maybe_unused = {
+	{
+		.identity = "H15 T8122 27.2 26B123 J615",
+		.preload = &ane_h15_preload_26b123_j615,
+		.build = &ane_h15_build_t8122_26b123,
+	},
+};
+
+/*
+ * M3 Pro (J516s) 27.2 (26B123) preload: TEXT 0xc8000, DATA 0x2a4000.
+ * Same patchbay cell shape as T8122 (GKTS, ECAP, ARcM mutable; ABOI, ZSOI
+ * fixed), shifted 0x260 bytes earlier in DATA.
+ */
+static const struct ane_h16_preload_cell ane_h15_patchbay_26b123_t6030[] = {
+	{ "GKTS", 0x65f0, 8, true },
+	{ "ECAP", 0x66e3, 8, true },
+	{ "ARcM", 0x67b8, 4, true },
+	{ "ABOI", 0x6815, 8, false },
+	{ "ZSOI", 0x6825, 4, false },
+};
+
+static const struct ane_h16_preload_rule ane_h15_preload_26b123_j516s = {
+	.cells = ane_h15_patchbay_26b123_t6030,
+	.cell_count = ARRAY_SIZE(ane_h15_patchbay_26b123_t6030),
+	.zero_start = 0x2a4000,
+	.zero_end = 0x2a4000,
+	.text_size = 0xc8000,
+	.data_size = 0x2a4000,
+	.digest = {
+		0xd5, 0x0a, 0x4e, 0xc8, 0x46, 0xeb, 0xde, 0x7c,
+		0xcd, 0x95, 0xbb, 0x51, 0x29, 0x6d, 0xa4, 0x1f,
+		0x4d, 0x84, 0xaa, 0xdc, 0xce, 0xe1, 0xf8, 0x1b,
+		0x01, 0xc4, 0x40, 0x95, 0x2d, 0x01, 0x28, 0xa4,
+	},
+};
+
+static const struct ane_h16_profile ane_t6030_profiles_26b123[] __maybe_unused = {
+	{
+		.identity = "H15 T6030 27.2 26B123 J516s",
+		.preload = &ane_h15_preload_26b123_j516s,
+		.build = &ane_h15_build_t8122_26b123,
+	},
+};
+
+/*
+ * T8112 (M2) ANE DARTs, revision 1.1 (PARAMS3 0x24240101 on all three, J473
+ * 27.2): the same fault, protect and lock words and DAPF record layout as the
+ * T8122 (the J473 27.2 ADT dart-ane gives the same dapf-instance record
+ * words, r0 0x31, r4 0 and r20 1, and tags DART0 + 0x4000 FPAD).
+ */
+static const struct ane_h16_mmio ane_h14_mmio_t8112[] __maybe_unused = {
+	{
+		.dart_revision = 0x0101,
+		.dart_fault = 0x100,
+		.dart_address_lo = 0x170,
+		.dart_address_hi = 0x174,
+		.dart_protect = 0x200,
+		.dart_lock = 0x208,
+		.dapf_records = 0,
+		.dapf_stride = 0x40,
+		.dapf_end_mask = ~3ULL,
+		.dapf_r0 = 0x31,
+		.dapf_r4 = 0,
+		.dapf_r20 = 1,
+	},
+};
+
+/*
+ * The engine writes the T8112 legacy boot makes before every CPU release
+ * (ane_t6021_boot_run(), step P-1), which also preceded the first 27.2
+ * H14 boot on the J473; whole words.
+ */
+static const struct ane_h16_tunable ane_h14_engine_t8112[] = {
+	{ 0x000, 0xffffffff, 0x00000010 },
+	{ 0x038, 0xffffffff, 0x00050020 },
+	{ 0x03c, 0xffffffff, 0x000a0030 },
+	{ 0x400, 0xffffffff, 0x40010001 },
+	{ 0x600, 0xffffffff, 0x01ffffff },
+	{ 0x738, 0xffffffff, 0x00200020 },
+	{ 0x798, 0xffffffff, 0x00100030 },
+	{ 0x7f8, 0xffffffff, 0x0100000a },
+	{ 0x900, 0xffffffff, 0x00000101 },
+	{ 0x410, 0xffffffff, 0x00001100 },
+	{ 0x420, 0xffffffff, 0x00001100 },
+	{ 0x430, 0xffffffff, 0x00001100 },
+};
+
+static const struct ane_h16_tunables ane_h14_tunables_t8112[] = {
+	{ .window = ANE_H16_ENGINE, .values = ane_h14_engine_t8112,
+	  .count = ARRAY_SIZE(ane_h14_engine_t8112) },
+};
+
+/*
+ * T8112 (M2) H14 27.2 (26B123), booted from the iBoot preload: TEXT 0xd8000
+ * at 0x800000000, DATA 0x614000 after it (RVBAR latched at the TEXT DVA).
+ * The init block is the H16 one with the legacy H14 words: TEXT DVA at +0x00,
+ * a config span of TEXT + DATA (the firmware's sharedMemoryBase), a 16 KiB
+ * heap floor and the nap-prevention bit (template +0x84 bit 0). The firmware
+ * keeps state in 2 MiB of host RAM after DATA; pool, IPC and heap follow it,
+ * spaced as on H16, and SHAREDMALLOC and programs use the window above
+ * 0x802000000, all below the DART's 36-bit limit. The boot ACK is the H16 one
+ * (the host writes READY to SCRATCH3 and the firmware clears it, as macOS 27.2
+ * does on the J473); FREE replies are DVA|1.
+ */
+static const struct ane_h16_build ane_h14_build_t8112_26b123 = {
+	.cpu_control = 0x1400044,
+	.rvbar = 0x1050000,
+	.ready = 0x08042006,
+	.run = 0x10,
+	.scratch_polls = 1000,
+	.scratch_delay_us = 1000,
+	.command_timeout_ns = 3000000000ULL,
+	.pool_dva = 0x8008f0000,
+	.ipc_dva = 0x80093c000,
+	.heap_dva = 0x800950000,
+	.shared_dva = 0x802000000,
+	.expected_rvbar = 0x800000001,
+	.pool_size = 0x40000,
+	.init_offset = 0,
+	.init_size = 0x174,
+	.config_span = 0x6ec000,
+	.config_window = 0x10000000,
+	.template_count = 64,
+	.template_word = 0x12c,
+	.template_value = 4,
+	.max_channels = 0x21,
+	.max_heap = SZ_16M,
+	.tail_end = 0x8ec000,
+	.heap_floor = SZ_16K,
+	.init_text_dva = true,
+	.init_or_offset = 0x6c + 0x84,
+	.init_or_value = 1,
+	.dva_free = true,
+	.tunables = ane_h14_tunables_t8112,
+	.tunable_count = ARRAY_SIZE(ane_h14_tunables_t8112),
+	.startup = { { 4, 12 }, { 0, 12 }, { 3, 16 }, { 0x22, 100 } },
+};
+
+/*
+ * M2 mini (J473) 27.2 (26B123) preload: TEXT 0xd8000, DATA 0x614000. Two
+ * J473 boots: TEXT identical, DATA differing only in GKTS and ECAP (8 bytes
+ * each). Patchbay cells in DATA order, the T8122 table's shape.
+ */
+static const struct ane_h16_preload_cell ane_h14_patchbay_26b123_t8112[] = {
+	{ "GKTS", 0x6330, 8, true },
+	{ "ECAP", 0x6423, 8, true },
+	{ "ARcM", 0x64f8, 4, true },
+	{ "ABOI", 0x6555, 8, false },
+	{ "ZSOI", 0x6565, 4, false },
+};
+
+static const struct ane_h16_preload_rule ane_h14_preload_26b123_j473 = {
+	.cells = ane_h14_patchbay_26b123_t8112,
+	.cell_count = ARRAY_SIZE(ane_h14_patchbay_26b123_t8112),
+	.zero_start = 0x614000,
+	.zero_end = 0x614000,
+	.text_size = 0xd8000,
+	.data_size = 0x614000,
+	.digest = {
+		0xab, 0x8a, 0xd9, 0x60, 0xcc, 0x17, 0xd9, 0xaa,
+		0x16, 0x53, 0xac, 0x17, 0x5b, 0xca, 0xdb, 0xd6,
+		0x8a, 0x55, 0x64, 0x88, 0xc8, 0x37, 0x69, 0x68,
+		0x08, 0x6f, 0xc0, 0x2d, 0xa8, 0x8f, 0x75, 0xc4,
+	},
+};
+
+static const struct ane_h16_profile ane_t8112_profiles_26b123[] __maybe_unused = {
+	{
+		.identity = "H14 T8112 27.2 26B123 J473",
+		.preload = &ane_h14_preload_26b123_j473,
+		.build = &ane_h14_build_t8112_26b123,
 	},
 };
 

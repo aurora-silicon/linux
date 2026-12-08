@@ -105,6 +105,45 @@ properties:
     description:
       Firmware temporal-filter strength selected for the attached sensor.
 
+  apple,dapf-ranges:
+    $ref: /schemas/types.yaml#/definitions/uint64-matrix
+    minItems: 1
+    maxItems: 16
+    items:
+      items:
+        - description: Physical start address, inclusive
+        - description: Physical end address, inclusive
+    description:
+      The address filter windows of the first ISP DART, in record order, as
+      the bootloader finds them in its hardware description. Each pair holds
+      inclusive 64-bit physical bounds, not a base and a length. The filter
+      loses them when the ISP powers down, so they are programmed again
+      before the firmware starts. The firmware reaches these registers
+      through identity mappings of the 16 KiB pages that contain them.
+
+  apple,ane:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Optional. The Neural Engine the ISP firmware runs its ML noise reduction
+      (MLVNR) on. The two coprocessors exchange messages on rings in shared
+      memory and ring each other's doorbells.
+
+  apple,camera-indicator:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Optional. The display coprocessor asked to present the software camera
+      indicator while the camera streams. The request is best-effort and the
+      camera streams whether or not the indicator is shown. The indicator is
+      software, not a privacy guarantee.
+
+  apple,center-stage:
+    type: boolean
+    description:
+      Optional. Present when the attached front camera module is a Center Stage
+      ultra-wide camera (named "<Mac model> Camera" by macOS rather than
+      "FaceTime HD Camera"). Allows the driver to advertise the right V4L2 card
+      name before deferred firmware start probes the sensor.
+
   sensor-presets:
     type: object
     description:
@@ -188,6 +227,8 @@ examples:
             memory-region-names = "text", "data", "heap";
             apple,dart-vm-size = /bits/ 64 <0xdec00000>;
             apple,platform-id = <0x17>;
+            apple,dapf-ranges = /bits/ 64 <0x380704000 0x380704063>,
+                                /bits/ 64 <0x382824000 0x382824004>;
 
             sensor-presets {
                 preset0 {

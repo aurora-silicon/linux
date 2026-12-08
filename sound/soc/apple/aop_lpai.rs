@@ -26,6 +26,11 @@
 //! report after a start only sets the position, so audio from before the start
 //! is never copied.
 //!
+//! Samples the driver cannot deliver in order (a producer that lapped the
+//! consumer, stepped back, or skipped ahead) are a capture overrun: the
+//! stream stops with an xrun, as for any capture device that lost data, and
+//! the application's prepare restarts it at the producer.
+//!
 //! Copyright (C) 2026 The Aurora Silicon Contributors
 
 use core::{mem, ptr, slice};
@@ -112,20 +117,28 @@ const STREAM_STATUS_BYTES: u32 = 48;
 /// timebase; the architected counter may run at a different rate.
 const AOP_TIMEBASE_HZ: u64 = 24_000_000;
 
-/// The ALSA side: periods of 10 ms to 64 KiB, and a preallocated buffer that
+/// The ALSA side: periods of 10 ms to 64 KiB (and never shorter than one
+/// firmware report, see [`period_range`]), and a preallocated buffer that
 /// holds several seconds of the largest format the firmware describes.
 const PERIOD_MS_MIN: u32 = 10;
 const PERIOD_BYTES_MAX: usize = 0x10000;
 const BUFFER_BYTES_MAX: usize = 512 * 1024;
 const PERIODS_MIN: u32 = 2;
+/// T6041: the longest host ring the driver allocates, in seconds of the
+/// ring's own format.  The firmware describes four seconds; the limit leaves
+/// four times that, at any rate and channel count.
+const RING_SECONDS_MAX: u64 = 16;
+/// T6041: a ceiling on the ring whatever the format, above four seconds of
+/// the fastest format the PCM offers ([`PERIOD_BYTES_MAX`] per
+/// [`PERIOD_MS_MIN`]).
+const RING_BYTES_MAX: usize = 64 << 20;
 
 /// Warning classes, one message per class and driver instance.
 const WARN_MALFORMED: usize = 0;
-const WARN_GAP: usize = 1;
+const WARN_LOST: usize = 1;
 const WARN_BACKWARDS: usize = 2;
-const WARN_OVERRUN: usize = 3;
-const WARN_CURSOR: usize = 4;
-const WARN_COUNT: usize = 5;
+const WARN_CURSOR: usize = 3;
+const WARN_COUNT: usize = 4;
 
 fn le_u32(buf: &[u8], off: usize) -> Option<u32> {
     let b = buf.get(off..off.checked_add(4)?)?;
@@ -319,11 +332,25 @@ impl StreamFormat {
             return None;
         }
         fmt.alsa_format()?;
+        // The PCM's period range must exist for the format.
+        fmt.period_bytes_min()?;
         Some(fmt)
     }
 
     pub(crate) fn frame_bytes(&self) -> usize {
         (self.channels * self.bytes_per_channel) as usize
+    }
+
+    /// The bytes of the shortest period, [`PERIOD_MS_MIN`] of whole frames;
+    /// `None` when that is no frame at all or more than the longest period
+    /// ([`PERIOD_BYTES_MAX`]), so that the PCM would have no valid period.
+    fn period_bytes_min(&self) -> Option<usize> {
+        let frames = u64::from(self.rate).checked_mul(u64::from(PERIOD_MS_MIN))? / 1000;
+        let frame = self.channels.checked_mul(self.bytes_per_channel)?;
+        let bytes = frames.checked_mul(u64::from(frame))?;
+        usize::try_from(bytes)
+            .ok()
+            .filter(|b| (1..=PERIOD_BYTES_MAX).contains(b))
     }
 
     /// Signed little-endian PCM of the container width.
@@ -401,44 +428,89 @@ pub(crate) fn parse_ring_report(report: &[u8], frame_bytes: usize) -> Option<(u6
 /// What the consumer at `copied` does with a ring producer position.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum RingStep {
-    /// Take the position without copying (first report, backwards, overrun).
-    Rebase,
+    /// The first report after a start: take the position without copying.
+    Start,
+    /// The producer stepped back or lapped the consumer: samples are lost.
+    Lost,
     Copy(usize),
 }
 
-pub(crate) fn ring_step(copied: Option<u64>, absolute: u64, ring_bytes: usize) -> RingStep {
+/// The bytes of a host ring of `frames` frames of `format` that reports its
+/// producer every `quantum` frames; `None` for a geometry the driver does not
+/// take: an empty ring, one longer than [`RING_SECONDS_MAX`] of the format or
+/// larger than [`RING_BYTES_MAX`], or a report interval that is zero or more
+/// than half the ring.
+pub(crate) fn ring_geometry(format: &StreamFormat, frames: u64, quantum: u64) -> Option<usize> {
+    let frames_max = u64::from(format.rate).checked_mul(RING_SECONDS_MAX)?;
+    let frame_bytes = u64::try_from(format.frame_bytes()).ok()?;
+    let bytes = usize::try_from(frames.checked_mul(frame_bytes)?).ok()?;
+    if bytes == 0
+        || frames > frames_max
+        || bytes > RING_BYTES_MAX
+        || quantum == 0
+        || quantum > frames / 2
+    {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// The PCM's period range in bytes, `(min, max)`, for `format` when the
+/// firmware hands the samples over `report_bytes` at a time (0: in reports of
+/// any size, the inline stream).  A period is at least [`PERIOD_MS_MIN`] of
+/// frames and at least one report: the producer moves a whole report at once,
+/// so a buffer of [`PERIODS_MIN`] periods always has room for the next report
+/// while the application reads the last one.  A shorter buffer could never
+/// take a report and would overrun on every one.  `None` when no buffer of
+/// [`PERIODS_MIN`] periods fits [`BUFFER_BYTES_MAX`].
+pub(crate) fn period_range(format: &StreamFormat, report_bytes: usize) -> Option<(usize, usize)> {
+    let min = format.period_bytes_min()?.max(report_bytes);
+    if min.checked_mul(PERIODS_MIN as usize)? > BUFFER_BYTES_MAX {
+        return None;
+    }
+    Some((min, PERIOD_BYTES_MAX.max(min)))
+}
+
+/// A step of a full ALSA buffer or more is lost too: copying it would wrap
+/// the buffer over what was just copied, and the pointer would advance by
+/// less than the producer did.
+pub(crate) fn ring_step(
+    copied: Option<u64>,
+    absolute: u64,
+    ring_bytes: usize,
+    buffer_bytes: usize,
+) -> RingStep {
     match copied {
-        Some(c) if absolute >= c && ((absolute - c) as usize) < ring_bytes => {
+        None => RingStep::Start,
+        Some(c)
+            if absolute >= c
+                && absolute - c < ring_bytes as u64
+                && absolute - c < buffer_bytes as u64 =>
+        {
             RingStep::Copy((absolute - c) as usize)
         }
-        _ => RingStep::Rebase,
+        Some(_) => RingStep::Lost,
     }
 }
 
-/// What a sample span means for a consumer at `copied`: the bytes of the
-/// span to skip (already copied), and whether a gap was crossed.
+/// What a sample span means for a consumer at `copied`.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Continuity {
-    /// Copy the span from `skip` bytes in.
-    Copy { skip: usize, gap: bool },
+    /// Copy the span from `skip` bytes in (already copied).
+    Copy { skip: usize },
+    /// The span starts after what was copied: the samples between are lost.
+    Gap,
     /// The whole span is older than what was copied.
     Stale,
 }
 
 pub(crate) fn continuity(copied: Option<u64>, span: &SampleSpan) -> Continuity {
     match copied {
-        None => Continuity::Copy {
-            skip: 0,
-            gap: false,
-        },
+        None => Continuity::Copy { skip: 0 },
         Some(c) if span.end <= c => Continuity::Stale,
-        Some(c) if span.start >= c => Continuity::Copy {
-            skip: 0,
-            gap: span.start > c,
-        },
+        Some(c) if span.start > c => Continuity::Gap,
         Some(c) => Continuity::Copy {
             skip: (c - span.start) as usize,
-            gap: false,
         },
     }
 }
@@ -482,8 +554,9 @@ unsafe impl Send for StreamState {}
 enum Source {
     /// In the sample reports themselves.
     Inline,
-    /// In a host ring of `ring_bytes` the firmware produces into.
-    Ring { ring: Arc<SourceRing>, ring_bytes: usize },
+    /// In a host ring of `ring_bytes` the firmware produces into,
+    /// `report_bytes` at a time.
+    Ring { ring: Arc<SourceRing>, ring_bytes: usize, report_bytes: usize },
 }
 
 /// The low-power microphone capture of one AOP audio device.
@@ -493,6 +566,8 @@ pub(crate) struct LpaiCapture {
     adata: Arc<dyn AOP>,
     service: EPICService,
     format: StreamFormat,
+    /// The PCM's period range in bytes, see [`period_range`].
+    periods: (usize, usize),
     source: Source,
     /// The report subtype the listener takes.
     subtype: u16,
@@ -587,7 +662,8 @@ impl LpaiCapture {
     /// a node without one yields `Ok(None)`.
     ///
     /// The geometry is read before the binding so the ring has exactly the
-    /// size the firmware describes (frames times frame bytes).
+    /// size the firmware describes (frames times frame bytes); a ring beyond
+    /// [`ring_geometry`]'s limits is refused before anything is allocated.
     pub(crate) fn new_ring(
         bus: &device::Device<device::Bound>,
         dev: &ARef<device::Device>,
@@ -624,13 +700,19 @@ impl LpaiCapture {
         };
         let frames = le_u64(&geo, GEOMETRY_RING_FRAMES).ok_or(EIO)?;
         let quantum = le_u64(&geo, GEOMETRY_REPORT_FRAMES).ok_or(EIO)?;
-        let ring_bytes = frames
-            .checked_mul(format.frame_bytes() as u64)
-            .filter(|b| *b > 0 && *b <= u64::from(u32::MAX))
-            .ok_or(EIO)? as usize;
-        if quantum == 0 || quantum > frames / 2 {
+        let Some(ring_bytes) = ring_geometry(&format, frames, quantum) else {
             dev_err!(dev, "invalid lpai ring geometry: {} frames, {} per report\n", frames, quantum);
             return Err(EIO);
+        };
+        // A report is at most half the ring, which `ring_geometry` bounds.
+        let report_bytes = quantum as usize * format.frame_bytes();
+        if period_range(&format, report_bytes).is_none() {
+            dev_warn!(
+                dev,
+                "lpai: reports of {} bytes do not fit the PCM buffer, no low-power PCM\n",
+                report_bytes
+            );
+            return Ok(None);
         }
         let ring = adata.bound_ring(bus, ring_bytes, &mut |iova, len| {
             let req = AudioSetDeviceProp::new(
@@ -663,7 +745,7 @@ impl LpaiCapture {
             adata,
             service,
             format,
-            Source::Ring { ring, ring_bytes },
+            Source::Ring { ring, ring_bytes, report_bytes },
             EPIC_SUBTYPE_PROPERTY_CHANGE,
             0,
         )
@@ -679,12 +761,20 @@ impl LpaiCapture {
         subtype: u16,
         power_dev_id: u32,
     ) -> Result<Arc<Self>> {
+        // The inline reports have no fixed size; `StreamFormat::parse` only
+        // yields formats with a period range, and `new_ring` checked its own.
+        let report_bytes = match &source {
+            Source::Inline => 0,
+            Source::Ring { report_bytes, .. } => *report_bytes,
+        };
+        let periods = period_range(&format, report_bytes).ok_or(EINVAL)?;
         let this = Arc::pin_init(
             try_pin_init!(Self {
                 dev: dev.clone(),
                 adata: adata.clone(),
                 service,
                 format,
+                periods,
                 source,
                 subtype,
                 power_dev_id,
@@ -784,8 +874,7 @@ impl LpaiCapture {
     }
 
     fn hw(&self) -> bindings::snd_pcm_hardware {
-        let frame = self.format.frame_bytes();
-        let period_min = (self.format.rate * PERIOD_MS_MIN / 1000) as usize * frame;
+        let (period_min, period_max) = self.periods;
         bindings::snd_pcm_hardware {
             info: bindings::SNDRV_PCM_INFO_MMAP
                 | bindings::SNDRV_PCM_INFO_MMAP_VALID
@@ -801,7 +890,7 @@ impl LpaiCapture {
             channels_max: self.format.channels,
             buffer_bytes_max: BUFFER_BYTES_MAX,
             period_bytes_min: period_min,
-            period_bytes_max: PERIOD_BYTES_MAX,
+            period_bytes_max: period_max,
             periods_min: PERIODS_MIN,
             periods_max: (BUFFER_BYTES_MAX / period_min) as u32,
             fifo_size: 0,
@@ -827,15 +916,25 @@ impl LpaiCapture {
         if !self.running.load(Relaxed) || st.substream.is_null() || st.buffer_bytes == 0 {
             return Ok(());
         }
-        let len = match ring_step(st.copied, absolute, ring_bytes) {
-            RingStep::Rebase => {
-                if let Some(c) = st.copied {
-                    let class = if absolute < c { WARN_BACKWARDS } else { WARN_OVERRUN };
-                    if self.warn_once(class) {
-                        dev_warn!(self.dev, "lpai ring position lost, continuing at the producer\n");
-                    }
-                }
+        let len = match ring_step(st.copied, absolute, ring_bytes, st.buffer_bytes) {
+            RingStep::Start => {
                 st.copied = Some(absolute);
+                return Ok(());
+            }
+            RingStep::Lost => {
+                let c = st.copied.unwrap_or(absolute);
+                let class = if absolute < c { WARN_BACKWARDS } else { WARN_LOST };
+                if self.warn_once(class) {
+                    dev_warn!(
+                        self.dev,
+                        "lpai ring producer at {} with {} copied (ring {}, buffer {} bytes): overrun\n",
+                        absolute,
+                        c,
+                        ring_bytes,
+                        st.buffer_bytes
+                    );
+                }
+                Self::overrun(&st);
                 return Ok(());
             }
             RingStep::Copy(0) => return Ok(()),
@@ -861,6 +960,15 @@ impl LpaiCapture {
         Ok(())
     }
 
+    /// Stops the stream with an xrun: the samples the producer announced
+    /// cannot be delivered in order.  Called under the stream state lock,
+    /// which the trigger callback (run under the ALSA stream lock) never
+    /// takes: the order `snd_pcm_period_elapsed()` already uses here.
+    fn overrun(st: &StreamState) {
+        // SAFETY: the substream is valid while registered in the state.
+        unsafe { bindings::snd_pcm_stop_xrun(st.substream) };
+    }
+
     fn advance(&self, st: &mut StreamState, absolute: u64, new_ptr: usize, len: usize) {
         st.hw_ptr_bytes = new_ptr;
         st.copied = Some(absolute);
@@ -877,7 +985,7 @@ impl LpaiCapture {
 
 impl ReportListener for LpaiCapture {
     fn process_report(&self, _subtype: u16, report: &[u8]) -> Result<()> {
-        if let Source::Ring { ring, ring_bytes } = &self.source {
+        if let Source::Ring { ring, ring_bytes, .. } = &self.source {
             return self.process_ring_report(ring, *ring_bytes, report);
         }
         let frame = self.format.frame_bytes();
@@ -902,19 +1010,26 @@ impl ReportListener for LpaiCapture {
                 }
                 return Ok(());
             }
-            Continuity::Copy { skip, gap } => {
-                if gap && self.warn_once(WARN_GAP) {
-                    dev_warn!(self.dev, "lpai stream gap, continuing at the new position\n");
+            Continuity::Gap => {
+                if self.warn_once(WARN_LOST) {
+                    dev_warn!(
+                        self.dev,
+                        "lpai report starts at {} with {} copied: overrun\n",
+                        span.start,
+                        st.copied.unwrap_or(0)
+                    );
                 }
-                skip
+                Self::overrun(&st);
+                return Ok(());
             }
+            Continuity::Copy { skip } => skip,
         };
         let samples = &report[span.offset + skip..span.offset + span.len];
         if samples.len() >= st.buffer_bytes {
-            if self.warn_once(WARN_OVERRUN) {
-                dev_warn!(self.dev, "lpai report larger than the ALSA buffer\n");
+            if self.warn_once(WARN_LOST) {
+                dev_warn!(self.dev, "lpai report larger than the ALSA buffer: overrun\n");
             }
-            st.copied = Some(span.end);
+            Self::overrun(&st);
             return Ok(());
         }
         // SAFETY: the substream is registered in the stream state, which
@@ -1119,10 +1234,10 @@ mod tests {
     #[test]
     fn continuity_follows_the_absolute_byte_count() {
         let span = |start, end| SampleSpan { start, end, offset: 0, len: (end - start) as usize };
-        assert_eq!(continuity(None, &span(60, 120)), Continuity::Copy { skip: 0, gap: false });
-        assert_eq!(continuity(Some(60), &span(60, 120)), Continuity::Copy { skip: 0, gap: false });
-        assert_eq!(continuity(Some(30), &span(60, 120)), Continuity::Copy { skip: 0, gap: true });
-        assert_eq!(continuity(Some(90), &span(60, 120)), Continuity::Copy { skip: 30, gap: false });
+        assert_eq!(continuity(None, &span(60, 120)), Continuity::Copy { skip: 0 });
+        assert_eq!(continuity(Some(60), &span(60, 120)), Continuity::Copy { skip: 0 });
+        assert_eq!(continuity(Some(30), &span(60, 120)), Continuity::Gap);
+        assert_eq!(continuity(Some(90), &span(60, 120)), Continuity::Copy { skip: 30 });
         assert_eq!(continuity(Some(120), &span(60, 120)), Continuity::Stale);
     }
 
@@ -1149,6 +1264,112 @@ mod tests {
         assert!(StreamFormat::parse(&p).is_none());
     }
 
+    fn format(rate: u32, channels: u32, bytes: u32) -> [u8; 16] {
+        let mut p = [0u8; 16];
+        p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        p[4..8].copy_from_slice(&rate.to_le_bytes());
+        p[8..12].copy_from_slice(&channels.to_le_bytes());
+        p[12..16].copy_from_slice(&bytes.to_le_bytes());
+        p
+    }
+
+    #[test]
+    fn a_format_without_a_valid_period_range_is_refused() {
+        let f = StreamFormat::parse(&format(16000, 3, 2)).unwrap();
+        assert_eq!(f.period_bytes_min(), Some(160 * 6));
+        let f = StreamFormat::parse_ring(&format(16000, 3, 3)).unwrap();
+        assert_eq!(f.period_bytes_min(), Some(160 * 12));
+        let f = StreamFormat::parse(&format(48000, 8, 4)).unwrap();
+        assert_eq!(f.period_bytes_min(), Some(480 * 32));
+        // The shortest period holds no frame.
+        assert!(StreamFormat::parse(&format(50, 3, 2)).is_none());
+        assert!(StreamFormat::parse_ring(&format(50, 3, 3)).is_none());
+        assert!(StreamFormat::parse(&format(99, 1, 2)).is_none());
+        assert!(StreamFormat::parse(&format(100, 1, 2)).is_some());
+        // The shortest period is longer than the longest.
+        assert!(StreamFormat::parse(&format(u32::MAX, 3, 2)).is_none());
+        assert!(StreamFormat::parse_ring(&format(u32::MAX, 8, 3)).is_none());
+        assert!(StreamFormat::parse(&format(0x2000_0000, 3, 2)).is_none());
+        // Every period range the PCM offers is non-empty and in the buffer.
+        for rate in [100, 8000, 16000, 44100, 48000, 96000, 192000] {
+            for channels in 1..=8 {
+                for bytes in [2, 4] {
+                    if let Some(f) = StreamFormat::parse(&format(rate, channels, bytes)) {
+                        let min = f.period_bytes_min().unwrap();
+                        assert!(min >= f.frame_bytes() && min <= PERIOD_BYTES_MAX);
+                        assert!(BUFFER_BYTES_MAX / min >= PERIODS_MIN as usize);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_ring_geometry_is_bounded_by_its_format() {
+        // T6041: four seconds of 16 kHz, three 4-byte channels, 0.2 s reports.
+        let f = StreamFormat::parse_ring(&format(16000, 3, 4)).unwrap();
+        assert_eq!(ring_geometry(&f, 64000, 3200), Some(768000));
+        assert_eq!(ring_geometry(&f, 64000, 32000), Some(768000));
+        assert_eq!(ring_geometry(&f, 64000, 32001), None);
+        assert_eq!(ring_geometry(&f, 64000, 0), None);
+        assert_eq!(ring_geometry(&f, 0, 0), None);
+        // Longer rings of the same format, up to the time limit.
+        assert_eq!(ring_geometry(&f, 16000 * 16, 3200), Some(16000 * 16 * 12));
+        assert_eq!(ring_geometry(&f, 16000 * 16 + 1, 3200), None);
+        assert_eq!(ring_geometry(&f, 1 << 28, 3200), None);
+        assert_eq!(ring_geometry(&f, u64::from(u32::MAX) / 12, 3200), None);
+        assert_eq!(ring_geometry(&f, u64::MAX, 3200), None);
+        // Four seconds of other channel counts and rates are taken.
+        for rate in [8000, 16000, 24000, 32000, 44100, 48000, 96000, 192000] {
+            for channels in 1..=8 {
+                for bytes in [2, 3, 4] {
+                    if let Some(f) = StreamFormat::parse_ring(&format(rate, channels, bytes)) {
+                        let frames = u64::from(rate) * 4;
+                        assert_eq!(
+                            ring_geometry(&f, frames, frames / 20),
+                            Some(frames as usize * f.frame_bytes())
+                        );
+                    }
+                }
+            }
+        }
+        // The byte ceiling holds near the fastest format the PCM offers.
+        let f = StreamFormat::parse_ring(&format(204800, 8, 4)).unwrap();
+        assert!(ring_geometry(&f, 204800 * 10, 3200).is_some());
+        assert_eq!(ring_geometry(&f, 204800 * 12, 3200), None);
+        // 10 ms of 204900 Hz is 2049 frames, a period above PERIOD_BYTES_MAX.
+        assert!(StreamFormat::parse_ring(&format(204900, 8, 4)).is_none());
+    }
+
+    #[test]
+    fn a_period_holds_at_least_one_report() {
+        // Inline reports: 10 ms to 64 KiB.
+        let f = StreamFormat::parse(&format(16000, 3, 2)).unwrap();
+        assert_eq!(period_range(&f, 0), Some((960, PERIOD_BYTES_MAX)));
+        // T6041: 0.2 s reports of 16 kHz, three 4-byte channels.  A 20 ms
+        // (3840-byte) buffer is refused; two reports is the shortest.
+        let f = StreamFormat::parse_ring(&format(16000, 3, 4)).unwrap();
+        let (min, max) = period_range(&f, 3200 * 12).unwrap();
+        assert_eq!((min, max), (38400, PERIOD_BYTES_MAX));
+        assert!(min * PERIODS_MIN as usize > 3840);
+        // Reports shorter than 10 ms leave the 10 ms floor.
+        assert_eq!(period_range(&f, 120), Some((1920, PERIOD_BYTES_MAX)));
+        // A report above the longest period becomes the only period size.
+        assert_eq!(period_range(&f, 0x18000), Some((0x18000, 0x18000)));
+        // Two reports must fit the buffer.
+        let half = BUFFER_BYTES_MAX / 2;
+        assert_eq!(period_range(&f, half), Some((half, half)));
+        assert_eq!(period_range(&f, BUFFER_BYTES_MAX / 2 + 1), None);
+        // Every geometry `ring_geometry` takes has a non-empty period range
+        // or is refused here, never a range the buffer cannot hold.
+        for quantum in [1, 160, 3200, 6400, 21845, 21846, 32000] {
+            if let Some((min, max)) = period_range(&f, quantum * 12) {
+                assert!(min <= max && min >= quantum * 12);
+                assert!(min * PERIODS_MIN as usize <= BUFFER_BYTES_MAX);
+            }
+        }
+    }
+
     fn change(last_frame: u64, cursor: u64, property: u32) -> [u8; CHANGE_REPORT_MIN] {
         let mut r = [0u8; CHANGE_REPORT_MIN];
         r[CHANGE_MAGIC..CHANGE_MAGIC + 4].copy_from_slice(&PROPERTY_CHANGE_MAGIC.to_le_bytes());
@@ -1170,12 +1391,21 @@ mod tests {
     }
 
     #[test]
-    fn the_ring_consumer_starts_at_the_producer_and_rebases_on_loss() {
-        assert_eq!(ring_step(None, 38400, 768000), RingStep::Rebase);
-        assert_eq!(ring_step(Some(38400), 76800, 768000), RingStep::Copy(38400));
-        assert_eq!(ring_step(Some(76800), 38400, 768000), RingStep::Rebase);
-        assert_eq!(ring_step(Some(0), 768000, 768000), RingStep::Rebase);
-        assert_eq!(ring_step(Some(0), 767988, 768000), RingStep::Copy(767988));
+    fn the_ring_consumer_starts_at_the_producer_and_reports_loss() {
+        const BUF: usize = 1 << 20;
+        assert_eq!(ring_step(None, 38400, 768000, BUF), RingStep::Start);
+        assert_eq!(ring_step(Some(38400), 76800, 768000, BUF), RingStep::Copy(38400));
+        assert_eq!(ring_step(Some(76800), 38400, 768000, BUF), RingStep::Lost);
+        assert_eq!(ring_step(Some(0), 768000, 768000, BUF), RingStep::Lost);
+        assert_eq!(ring_step(Some(0), 767988, 768000, BUF), RingStep::Copy(767988));
+    }
+
+    #[test]
+    fn a_step_of_a_full_alsa_buffer_is_lost() {
+        // A 20 ms buffer at 16 kHz mono S16 is 640 bytes.
+        assert_eq!(ring_step(Some(0), 639, 768000, 640), RingStep::Copy(639));
+        assert_eq!(ring_step(Some(0), 640, 768000, 640), RingStep::Lost);
+        assert_eq!(ring_step(Some(1000), 38400, 768000, 640), RingStep::Lost);
     }
 
     #[test]
