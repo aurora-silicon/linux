@@ -2,8 +2,9 @@
 /*
  * Apple Silicon DCP HDMI-CEC adapter driver
  *
- * Drives the compact EPIC "dcpav-cec-interface-epic" service on RTKit endpoint
- * 0x2b (AV_AUDIO_ENDPOINT_DESKTOP) for built-in HDMI ports behind an on-board
+ * Drives the EPIC "dcpav-cec-interface-epic" service on compact RTKit endpoint
+ * 0x2b (AV_AUDIO_ENDPOINT_DESKTOP) and classic endpoint 0x29 (AV_ENDPOINT,
+ * class "DCPDPCECInterface") for built-in HDMI ports behind an on-board
  * DisplayPort-to-HDMI converter with CEC tunneling over AUX.
  */
 
@@ -796,16 +797,29 @@ static struct dcp_cec *dcp_cec_ensure_state(struct apple_dcp *dcp)
 	return cec;
 }
 
+static bool dcp_cec_classic_capable(struct apple_dcp *dcp)
+{
+	return dcp && dcp->fw_compat >= DCP_FIRMWARE_V_13_5;
+}
+
+static bool dcp_cec_endpoint_supported(struct apple_dcp *dcp, u32 endpoint)
+{
+	if (endpoint == AV_AUDIO_ENDPOINT_DESKTOP)
+		return true;
+	return endpoint == AV_ENDPOINT && dcp_cec_classic_capable(dcp);
+}
+
 /*
- * Only compact endpoint 0x2b publishes dcpav-cec-interface-epic (13.x/14.x use
- * 0x29 and do not get an adapter). Firmware 27.x announces the interface only
- * once HPD rises, so register as soon as 0x2b is live to let CEC_CAP_NEEDS_HPD
- * clients configure /dev/cecN before a sink is plugged in.
+ * Compact endpoint 0x2b publishes "dcpav-cec-interface-epic" and classic
+ * endpoint 0x29 publishes "DCPDPCECInterface" (same Group 0 / Group 2 wire
+ * layout on firmware 13.5+). Register as soon as the AV endpoint is live so
+ * CEC_CAP_NEEDS_HPD clients can configure /dev/cecN before a sink is plugged
+ * in.
  */
 static bool dcp_cec_has_endpoint(struct apple_dcp *dcp)
 {
 	if (!IS_ERR_OR_NULL(dcp->avep) &&
-	    dcp->avep->endpoint == AV_AUDIO_ENDPOINT_DESKTOP)
+	    dcp_cec_endpoint_supported(dcp, dcp->avep->endpoint))
 		return true;
 	return !!READ_ONCE(dcp->sleep_v27_ep[AV_AUDIO_ENDPOINT_DESKTOP - 0x20]);
 }
@@ -1003,7 +1017,7 @@ void dcp_cec_service_init(struct apple_epic_service *service, const char *name,
 
 	if (!dcp || dcp->fixed_connector_type != DRM_MODE_CONNECTOR_HDMIA ||
 	    READ_ONCE(dcp->active_typec_route) ||
-	    service->ep->endpoint != AV_AUDIO_ENDPOINT_DESKTOP)
+	    !dcp_cec_endpoint_supported(dcp, service->ep->endpoint))
 		return;
 
 	cec = dcp_cec_ensure_state(dcp);
@@ -1059,7 +1073,7 @@ int dcp_cec_service_report(struct apple_epic_service *service,
 	ktime_t now;
 	int ret;
 
-	if (!cec || service->ep->endpoint != AV_AUDIO_ENDPOINT_DESKTOP)
+	if (!cec || !dcp_cec_endpoint_supported(dcp, service->ep->endpoint))
 		return 0;
 
 	ret = dcp_cec_parse_report(data, data_size, &rpt);
@@ -1264,28 +1278,64 @@ static void dcp_cec_avep_cleanup(void *data)
 	cec->owned_avep = NULL;
 }
 
+static const struct apple_epic_service_ops dcp_cec_classic_ops[] = {
+	{
+		.name = "DCPAVSimpleVideoInterface",
+		.reusable = true,
+		.singleton = true,
+		.init = dcp_cec_unused_init,
+		.report = dcp_cec_unused_report,
+		.teardown = dcp_cec_unused_teardown,
+	},
+	{
+		.name = "DCPAVAudioInterface",
+		.reusable = true,
+		.singleton = true,
+		.init = dcp_cec_unused_init,
+		.report = dcp_cec_unused_report,
+		.teardown = dcp_cec_unused_teardown,
+	},
+	DCP_CEC_CLASSIC_SERVICE_OPS,
+	{}
+};
+
 /*
- * Start compact endpoint 0x2b on HDMI DCPs when audio did not start dcp->avep
- * (e.g. appledrm.hdmi_audio=0 or !CONFIG_DRM_APPLE_AUDIO). dcp_start() and
- * dcp_start_desktop_external() are one-shot per device bind, and
- * avep_cleanup_registered guards against registering duplicate devm actions.
+ * Start AV endpoint 0x2b (compact) or 0x29 (classic, fw 13.5+) on HDMI DCPs
+ * when audio did not start dcp->avep (e.g. appledrm.hdmi_audio=0 or
+ * !CONFIG_DRM_APPLE_AUDIO). dcp_start() and dcp_start_desktop_external() are
+ * one-shot per device bind, and avep_cleanup_registered guards against
+ * registering duplicate devm actions.
  */
 int dcp_cec_init_avep(struct apple_dcp *dcp)
 {
+	const struct apple_epic_service_ops *ops;
 	struct apple_dcp_afkep *ep;
 	struct dcp_cec *cec;
+	u32 endpoint;
 	int ret;
 
 	if (!dcp || dcp->fixed_connector_type != DRM_MODE_CONNECTOR_HDMIA ||
-	    !IS_ERR_OR_NULL(dcp->avep) || !afk_compact_av_capable(dcp) ||
-	    !apple_rtkit_has_endpoint(dcp->rtk, AV_AUDIO_ENDPOINT_DESKTOP))
+	    !IS_ERR_OR_NULL(dcp->avep))
+		return 0;
+
+	if (afk_compact_av_capable(dcp)) {
+		endpoint = AV_AUDIO_ENDPOINT_DESKTOP;
+		ops = dcp_cec_desktop_ops;
+	} else if (dcp_cec_classic_capable(dcp)) {
+		endpoint = AV_ENDPOINT;
+		ops = dcp_cec_classic_ops;
+	} else {
+		return 0;
+	}
+
+	if (!apple_rtkit_has_endpoint(dcp->rtk, endpoint))
 		return 0;
 
 	cec = dcp_cec_ensure_state(dcp);
 	if (!cec)
 		return -ENOMEM;
 
-	ep = afk_init(dcp, AV_AUDIO_ENDPOINT_DESKTOP, dcp_cec_desktop_ops);
+	ep = afk_init(dcp, endpoint, ops);
 	if (IS_ERR(ep))
 		return PTR_ERR(ep);
 
@@ -1298,11 +1348,11 @@ int dcp_cec_init_avep(struct apple_dcp *dcp)
 		cec->avep_cleanup_registered = true;
 	}
 
-	ep->debugfs_entry = dcp->ep_debugfs[AV_AUDIO_ENDPOINT_DESKTOP - 0x20];
+	ep->debugfs_entry = dcp->ep_debugfs[endpoint - 0x20];
 	dcp->avep = ep;
-	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP && dcp->desktop)
-		WRITE_ONCE(dcp->desktop->graph[AV_AUDIO_ENDPOINT_DESKTOP - 0x20],
-			   ep);
+	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP && dcp->desktop &&
+	    endpoint == AV_AUDIO_ENDPOINT_DESKTOP)
+		WRITE_ONCE(dcp->desktop->graph[endpoint - 0x20], ep);
 
 	ret = afk_start(ep);
 	if (ret)

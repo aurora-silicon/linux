@@ -933,6 +933,110 @@ static void cec_adap_stop_and_drain_retires_pending_terminate_test(struct kunit 
 	dcp_cec_test_teardown(ctx);
 }
 
+static void cec_adap_classic_ep29_lifecycle_test(struct kunit *test)
+{
+	struct dcp_cec_test_ctx *ctx = dcp_cec_test_setup(test);
+	struct dcp_cec *cec = ctx->dcp->cec;
+	struct cec_adapter *adap = cec->adap;
+	struct cec_msg msg = {};
+	u8 rx_body[DCP_CEC_RPT_RX_FRAME_LEN] = {};
+
+	ctx->dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	ctx->dcp->avep = ctx->ep;
+	ctx->ep->endpoint = AV_ENDPOINT;
+	ctx->ep->compact = false;
+	ctx->srv[0].ops = &dcp_cec_classic_ops[2];
+	ctx->srv[1].ops = &dcp_cec_classic_ops[2];
+	ctx->srv[1].channel = 7;
+
+	KUNIT_EXPECT_TRUE(test, dcp_cec_has_endpoint(ctx->dcp));
+
+	/* Initial plug returns invalid PA until HPD/EDID poll completes. */
+	ctx->edid_pa = CEC_PHYS_ADDR_INVALID;
+	dcp_cec_service_init(&ctx->srv[0], "dcpav-cec-interface-epic",
+			     "DCPDPCECInterface", 0);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, ctx->open_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->get_edid_calls, 1U);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, (u16)CEC_PHYS_ADDR_INVALID);
+
+	ctx->edid_pa = 0x1000;
+	dcp_cec_poll_edid(ctx->dcp);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, (u16)0x1000);
+
+	/* Enable, set LA, transmit, and receive on classic endpoint 0x29. */
+	KUNIT_ASSERT_EQ(test, dcp_cec_adap_enable(adap, true), 0);
+	KUNIT_ASSERT_EQ(test, dcp_cec_adap_log_addr(adap, 4), 0);
+	KUNIT_EXPECT_EQ(test, ctx->last_la_mask,
+			(u16)(BIT(4) | BIT(CEC_LOG_ADDR_BROADCAST)));
+
+	ctx->send_retcode = DCP_CEC_RET_OK;
+	msg.len = 2;
+	msg.msg[0] = 0x40;
+	msg.msg[1] = 0x83;
+	KUNIT_ASSERT_EQ(test, dcp_cec_adap_transmit(adap, 2, 0, &msg), 0);
+	flush_work(&cec->tx_work);
+	KUNIT_EXPECT_EQ(test, ctx->send_calls, 1U);
+
+	rx_body[0x00] = 0x04;
+	rx_body[0x01] = 0x87;
+	rx_body[0x10] = 1;
+	dcp_cec_emit_report(&ctx->srv[0], DCP_CEC_RPT_RX_FRAME,
+			    rx_body, sizeof(rx_body));
+	flush_work(&cec->rx_work);
+
+	/* Supersede on channel 7 (as observed across S2R on T6030). */
+	dcp_cec_service_teardown(&ctx->srv[0]);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, (u16)CEC_PHYS_ADDR_INVALID);
+
+	ctx->edid_pa = 0x1000;
+	dcp_cec_service_init(&ctx->srv[1], "dcpav-cec-interface-epic",
+			     "DCPDPCECInterface", 0);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, ctx->open_calls, 2U);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, (u16)0x1000);
+
+	dcp_cec_test_teardown(ctx);
+}
+
+static void cec_adap_classic_ep29_fw_gate_test(struct kunit *test)
+{
+	struct dcp_cec_test_ctx *ctx = dcp_cec_test_setup(test);
+	struct dcp_cec *cec = ctx->dcp->cec;
+
+	ctx->dcp->avep = ctx->ep;
+	ctx->ep->endpoint = AV_ENDPOINT;
+	ctx->ep->compact = false;
+	ctx->srv[0].ops = &dcp_cec_classic_ops[2];
+
+	/* Firmware 12.3 uses shifted AV command IDs and must stay excluded. */
+	ctx->dcp->fw_compat = DCP_FIRMWARE_V_12_3;
+	KUNIT_EXPECT_FALSE(test, dcp_cec_has_endpoint(ctx->dcp));
+	dcp_cec_service_init(&ctx->srv[0], "dcpav-cec-interface-epic",
+			     "DCPDPCECInterface", 0);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, ctx->open_calls, 0U);
+	KUNIT_EXPECT_NULL(test, cec->srv);
+
+	/* Firmware 13.5+ is admitted on classic endpoint 0x29. */
+	ctx->dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	KUNIT_EXPECT_TRUE(test, dcp_cec_has_endpoint(ctx->dcp));
+
+	/* Active Type-C route must still be ignored on endpoint 0x29. */
+	WRITE_ONCE(ctx->dcp->active_typec_route,
+		   (struct apple_dcp_typec_route *)1UL);
+	dcp_cec_service_init(&ctx->srv[0], "dcpav-cec-interface-epic",
+			     "DCPDPCECInterface", 0);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, ctx->open_calls, 0U);
+	KUNIT_EXPECT_NULL(test, cec->srv);
+	WRITE_ONCE(ctx->dcp->active_typec_route, NULL);
+
+	dcp_cec_test_teardown(ctx);
+}
+
 static struct kunit_case dcp_cec_adap_cases[] = {
 	KUNIT_CASE(cec_adap_pa_and_terminate_test),
 	KUNIT_CASE(cec_adap_la_mask_and_singleton_replace_test),
@@ -947,6 +1051,8 @@ static struct kunit_case dcp_cec_adap_cases[] = {
 	KUNIT_CASE(cec_adap_unregister_retires_pending_terminate_test),
 	KUNIT_CASE(cec_adap_terminate_while_stopped_and_rx_drain_test),
 	KUNIT_CASE(cec_adap_stop_and_drain_retires_pending_terminate_test),
+	KUNIT_CASE(cec_adap_classic_ep29_lifecycle_test),
+	KUNIT_CASE(cec_adap_classic_ep29_fw_gate_test),
 	{}
 };
 
