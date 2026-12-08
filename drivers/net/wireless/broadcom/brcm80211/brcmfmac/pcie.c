@@ -3796,11 +3796,47 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
 	return ret;
 }
 
+/*
+ * After a relayed deep sleep the radio's PCIe core comes back on the ALP clock
+ * (DAR clk_ctl_st: ALP available, HT not), while in normal running it is on HT.
+ * The DAR answers without the backplane: request HT there and wait for it
+ * (bounded) before the first access that goes through the backplane.
+ */
+#define BRCMF_PCIE_64_DAR_CLK_CTL_ST	0xA08
+#define BRCMF_PCIE_CCS_HTAREQ		BIT(4)
+#define BRCMF_PCIE_CCS_HTAVAIL		BIT(17)
+#define BRCMF_PCIE_HTAVAIL_WAIT_US	20000
+
+static bool brcmf_pcie_ht_request(struct brcmf_pciedev_info *devinfo, bool on)
+{
+	struct brcmf_core *core = brcmf_chip_get_core(devinfo->ci, BCMA_CORE_PCIE2);
+	u32 v, before;
+	int us;
+
+	if (!core || core->rev < 64)
+		return false;
+	before = brcmf_pcie_read_pcie32(devinfo, BRCMF_PCIE_64_DAR_CLK_CTL_ST);
+	v = on ? before | BRCMF_PCIE_CCS_HTAREQ : before & ~BRCMF_PCIE_CCS_HTAREQ;
+	brcmf_pcie_write_pcie32(devinfo, BRCMF_PCIE_64_DAR_CLK_CTL_ST, v);
+	if (!on)
+		return true;
+	for (us = 0; us < BRCMF_PCIE_HTAVAIL_WAIT_US; us += 100) {
+		v = brcmf_pcie_read_pcie32(devinfo, BRCMF_PCIE_64_DAR_CLK_CTL_ST);
+		if (v & BRCMF_PCIE_CCS_HTAVAIL)
+			break;
+		udelay(100);
+	}
+	brcmf_dbg(PCIE, "HT request at resume: clk_ctl_st %#x -> %#x after %d us\n",
+		  before, v, us);
+	return true;
+}
+
 
 static int brcmf_pcie_pm_leave_D3(struct device *dev)
 {
 	struct brcmf_pciedev_info *devinfo;
 	struct brcmf_bus *bus;
+	bool ht_req = false;
 	u32 intmask = 0;
 	int err;
 
@@ -3869,6 +3905,9 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 		return -ENODEV;
 	}
 
+	if (devinfo->wowl_deep)
+		ht_req = brcmf_pcie_ht_request(devinfo, true);
+
 	/* Check if device is still up and running, if so we are ready */
 	intmask = brcmf_pcie_read_pcie32(devinfo, devinfo->reginfo->intmask);
 	if (intmask != 0) {
@@ -3882,6 +3921,8 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 		WRITE_ONCE(devinfo->d3_suspended, false);
 		brcmf_pcie_intr_enable(devinfo);
 		brcmf_pcie_hostready(devinfo);
+		if (ht_req)
+			brcmf_pcie_ht_request(devinfo, false);
 		brcmf_bus_change_state(bus, BRCMF_BUS_UP);
 		brcmf_msgbuf_resume(bus->drvr);
 		brcmf_pcie_fwcon_timer(devinfo, true);
