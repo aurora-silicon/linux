@@ -28,6 +28,7 @@
 
 #include <linux/unaligned.h>
 
+#include <linux/soc/apple/stage-mark.h>
 #include <net/bluetooth/bluetooth.h>
 #include <net/bluetooth/hci_core.h>
 
@@ -3690,7 +3691,21 @@ static int bcm4377_resume_power_lost(struct device *dev,
 	return 0;
 }
 
+/* DEBUG ONLY (MAC-J413): PMU boot-stage steps through the resume. */
+static struct nvmem_cell *bcm4377_stage_cell;
+static int __bcm4377_resume(struct device *dev);
+
 static int bcm4377_resume(struct device *dev)
+{
+	int ret;
+
+	apple_stage_mark(&bcm4377_stage_cell, 0x3a);
+	ret = __bcm4377_resume(dev);
+	apple_stage_mark(&bcm4377_stage_cell, 0x30);
+	return ret;
+}
+
+static int __bcm4377_resume(struct device *dev)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct bcm4377_data *bcm4377 = pci_get_drvdata(pdev);

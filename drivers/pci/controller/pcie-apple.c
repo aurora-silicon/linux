@@ -35,6 +35,7 @@
 #include <linux/notifier.h>
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
+#include <linux/soc/apple/stage-mark.h>
 #include <linux/of_platform.h>
 #include <linux/pci-apple.h>
 #include <linux/soc/apple/pci-apple-piodma.h>
@@ -10904,7 +10905,21 @@ static int apple_pcie_hib_resume(struct device *dev, const char *what,
 	return 0;
 }
 
+/* DEBUG ONLY (MAC-J413): PMU boot-stage steps through the resume. */
+static struct nvmem_cell *apple_pcie_stage_cell;
+static int __apple_pcie_resume(struct device *dev);
+
 static int apple_pcie_resume(struct device *dev)
+{
+	int ret;
+
+	apple_stage_mark(&apple_pcie_stage_cell, 0x38);
+	ret = __apple_pcie_resume(dev);
+	apple_stage_mark(&apple_pcie_stage_cell, 0x30);
+	return ret;
+}
+
+static int __apple_pcie_resume(struct device *dev)
 {
 	return apple_pcie_hib_resume(dev, "S2R", true);
 }

@@ -10,6 +10,7 @@
 #include <linux/pci.h>
 #include <linux/soc/apple/radio-sleep.h>
 #include <linux/soc/apple/sleep.h>
+#include <linux/soc/apple/stage-mark.h>
 #include <linux/vmalloc.h>
 #include <linux/delay.h>
 #include <linux/interrupt.h>
@@ -3797,7 +3798,34 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
 }
 
 
+/* DEBUG ONLY (MAC-J413): PMU boot-stage steps through the resume. */
+static struct nvmem_cell *brcmf_stage_cell;
+#define BRCMF_STAGE(v) apple_stage_mark(&brcmf_stage_cell, (v))
+
+static void brcmf_pcie_dar_log(struct brcmf_pciedev_info *devinfo, const char *when)
+{
+	struct brcmf_core *core = brcmf_chip_get_core(devinfo->ci, BCMA_CORE_PCIE2);
+
+	if (!core || core->rev < 64)
+		return;
+	brcmf_info("%s: DAR clk_ctl_st %#x powerctl %#x errlog %#x erraddr %#x\n", when,
+		   brcmf_pcie_read_pcie32(devinfo, 0xA08), brcmf_pcie_read_pcie32(devinfo, 0xA0C),
+		   brcmf_pcie_read_pcie32(devinfo, 0xA60), brcmf_pcie_read_pcie32(devinfo, 0xA64));
+}
+
+static int __brcmf_pcie_pm_leave_D3(struct device *dev);
+
 static int brcmf_pcie_pm_leave_D3(struct device *dev)
+{
+	int ret;
+
+	BRCMF_STAGE(0x31);
+	ret = __brcmf_pcie_pm_leave_D3(dev);
+	BRCMF_STAGE(0x30);
+	return ret;
+}
+
+static int __brcmf_pcie_pm_leave_D3(struct device *dev)
 {
 	struct brcmf_pciedev_info *devinfo;
 	struct brcmf_bus *bus;
@@ -3807,6 +3835,7 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 	err = apple_radio_sleep_endpoint_resume(dev);
 	if (err)
 		return err;
+	BRCMF_STAGE(0x32);
 	brcmf_dbg(PCIE, "Enter\n");
 
 	bus = dev_get_drvdata(dev);
@@ -3869,8 +3898,13 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 		return -ENODEV;
 	}
 
+	BRCMF_STAGE(0x33);
+	if (devinfo->wowl_deep)
+		brcmf_pcie_dar_log(devinfo, "WoWLAN firmware sleep");
+	BRCMF_STAGE(0x34);
 	/* Check if device is still up and running, if so we are ready */
 	intmask = brcmf_pcie_read_pcie32(devinfo, devinfo->reginfo->intmask);
+	BRCMF_STAGE(0x35);
 	if (intmask != 0) {
 		brcmf_dbg(PCIE, "Try to wakeup device....\n");
 		/* Set the device up, so we can write the MB data message in ring mode */
@@ -3878,10 +3912,12 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 		if (brcmf_pcie_send_mb_data(devinfo, BRCMF_H2D_HOST_D0_INFORM))
 			goto cleanup;
 		brcmf_dbg(PCIE, "Hot resume, continue....\n");
+		BRCMF_STAGE(0x36);
 		brcmf_pcie_select_core(devinfo, BCMA_CORE_PCIE2);
 		WRITE_ONCE(devinfo->d3_suspended, false);
 		brcmf_pcie_intr_enable(devinfo);
 		brcmf_pcie_hostready(devinfo);
+		BRCMF_STAGE(0x37);
 		brcmf_bus_change_state(bus, BRCMF_BUS_UP);
 		brcmf_msgbuf_resume(bus->drvr);
 		brcmf_pcie_fwcon_timer(devinfo, true);
