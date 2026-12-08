@@ -1697,6 +1697,23 @@ static void asc_test_msr23_lossless(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B14 + 0x8), 0x8006U);
 	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B14 + 0xc), 0x8000U);
 
+	/* AL8V source crop: RDMA region registers carry the crop; pointers stay at base. */
+	memset(img, 0, MSR23_IMG_LEN);
+	msr23_pic(&job.dst, V4L2_PIX_FMT_NV12, 960, 540, 1, 1);
+	job.crop = (struct v4l2_rect){ 100, 50, 960, 540 };
+	KUNIT_ASSERT_EQ(test, msr23_build(&job, img, &out), 0);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B1 + 0x4), 0x78U);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B1 + 0x8), 0x46U);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B1 + 0x58), g.y_pitch);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B1 + 0x5c), g.c_pitch);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B1 + 0x68), 50U << 16 | 100U);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B1 + 0x6c), 25U << 16 | 50U);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B1 + 0x7c), 960U);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B1 + 0x80), 540U);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B1 + 0xb4), 1920U);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B1 + 0xc4), 1080U);
+	job.crop = (struct v4l2_rect){};
+
 	/* Wrong lossless stride is rejected. */
 	job.src.stride[0] = 1920;
 	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
