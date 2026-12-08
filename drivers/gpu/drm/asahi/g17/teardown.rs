@@ -112,6 +112,12 @@ impl Pending {
         self.entries.len()
     }
 
+    /// Drop every pending scheduler-release without talking to firmware: the
+    /// coprocessors are already stopped and a cold boot must not replay them.
+    pub(crate) fn abandon_for_cold_boot(&mut self) {
+        self.entries.clear();
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }

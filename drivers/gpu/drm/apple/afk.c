@@ -3411,9 +3411,7 @@ static int afk_send_epic_token(struct apple_dcp_afkep *ep, u32 channel, u16 tag,
 	rptr = le32_to_cpu(*ep->txbfr.rptr);
 	wptr = le32_to_cpu(*ep->txbfr.wptr);
 	old = wptr;
-	if (rptr >= ep->txbfr.bufsz || wptr >= ep->txbfr.bufsz ||
-	    !IS_ALIGNED(rptr, ep->txbfr.stride) ||
-	    !IS_ALIGNED(wptr, ep->txbfr.stride)) {
+	if (!afk_ring_ptrs_valid(rptr, wptr, ep->txbfr.bufsz, ep->txbfr.stride)) {
 		ret = -EPROTO;
 		goto out;
 	}

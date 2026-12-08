@@ -1927,6 +1927,26 @@ static void parser_display_backlight(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, bl.max_nits, 0U);
 }
 
+/* A timing without a sync polarity, as M4 firmware gives, still describes the panel. */
+static void parser_panel_timing_polarity(struct kunit *test)
+{
+	static const struct dcp_display_metadata metadata = {
+		.manufacturer = "APP", .name = "Apple Panel",
+	};
+	struct dcp_display_mode mode = panel_color_mode;
+	const struct drm_edid *edid;
+
+	mode.mode.flags = 0;
+	edid = dcp_panel_edid(&metadata, dcp_color_space_lookup("display-p3"), &mode, 1, 290, 188);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(edid));
+	KUNIT_EXPECT_TRUE(test, drm_edid_valid(edid));
+	KUNIT_EXPECT_EQ(test, drm_edid_raw(edid)->detailed_timings[0].data.pixel_data.misc,
+			0x18 | DRM_EDID_PT_HSYNC_POSITIVE | DRM_EDID_PT_VSYNC_POSITIVE);
+	drm_edid_free(edid);
+	/* The mode published stays the firmware's. */
+	KUNIT_EXPECT_EQ(test, mode.mode.flags, 0U);
+}
+
 /* An EDID's own primaries name a colour space, within its rounding. */
 static void parser_edid_color_space(struct kunit *test)
 {
@@ -2724,6 +2744,8 @@ static void parser_resolve_phys_mode_policy(struct kunit *test)
 
 		pref = drm_mode_duplicate(drm, &fhd->mode);
 		KUNIT_ASSERT_NOT_NULL(test, pref);
+
+		mutex_lock(&drm->mode_config.mutex);
 		drm_mode_probed_add(&aconn->base, pref);
 
 		/* Default external NONE: advertise 0 virtual modes, reject non-physical modes. */
@@ -2749,6 +2771,7 @@ static void parser_resolve_phys_mode_policy(struct kunit *test)
 			list_del(&m->head);
 			drm_mode_destroy(drm, m);
 		}
+		mutex_unlock(&drm->mode_config.mutex);
 		dcp->connector = NULL;
 	}
 
@@ -3147,6 +3170,7 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_panel_identity),
 	KUNIT_CASE(parser_panel_color_target),
 	KUNIT_CASE(parser_display_backlight),
+	KUNIT_CASE(parser_panel_timing_polarity),
 	KUNIT_CASE(parser_edid_color_space),
 	KUNIT_CASE(parser_panel_adt_color_target),
 	KUNIT_CASE(parser_tiled_size_keeps_dsc_modes),

@@ -158,14 +158,6 @@ struct dwc3_apple_hw {
 	bool sleep_cio_wait;
 };
 
-enum dwc3_apple_sleep_phase {
-	DWC3_APPLE_SLEEP_IDLE,
-	DWC3_APPLE_SLEEP_PREPARING,
-	DWC3_APPLE_SLEEP_PREPARED,
-	DWC3_APPLE_SLEEP_FINISHING,
-	DWC3_APPLE_SLEEP_REMOVING,
-};
-
 /*
  * struct dwc3_apple - Apple-specific DWC3 USB controller
  * @dwc: Core DWC3 structure
@@ -263,6 +255,8 @@ struct dwc3_apple {
 	bool sleep_dead;
 	/* Stopped for a deep sleep: the state to come back to, and the wakeup setting. */
 	bool sleep_stopped;
+	/* Reusing an already-stopped sleep state after cancelling sleep_start_work. */
+	bool sleep_stay_stopped;
 	bool sleep_wakeup;
 	enum dwc3_apple_state sleep_state;
 	/*
@@ -276,6 +270,8 @@ struct dwc3_apple {
 	/* Desired syscore ownership, held off only while device prepare must run. */
 	bool sleep_syscore;
 	bool sleep_deep;
+	/* A hibernation epoch: the host is stopped, never kept, see dwc3_apple_pm_notify() */
+	bool sleep_hibernate;
 	bool sleep_pm_online;
 	bool sleep_role_pending;
 	enum dwc3_apple_state sleep_role;
@@ -1401,6 +1397,15 @@ static int dwc3_apple_init(struct dwc3_apple *appledwc, enum dwc3_apple_state st
 		}
 		break;
 	case DWC3_APPLE_DEVICE:
+		/*
+		 * Apple's USB2 PHY does not exit USB 2.0 L1 (LPM) cleanly in
+		 * device mode: after a brief idle on an LPM-capable host root
+		 * port, the controller drops into Suspend while the host port
+		 * stays enabled and every transfer fails with -EPROTO. Disable
+		 * gadget LPM so the device does not advertise LPM in its BOS
+		 * descriptor or set DCFG.LPMCap.
+		 */
+		appledwc->dwc.usb2_gadget_lpm_disable = true;
 		ret = dwc3_gadget_init(&appledwc->dwc);
 		if (ret) {
 			dev_err(appledwc->dev, "Failed to initialize gadget, ret=%d\n", ret);
@@ -2106,8 +2111,7 @@ static int dwc3_apple_recover(struct dwc3_apple *appledwc)
 static bool dwc3_apple_tunnel_keep(struct dwc3_apple *appledwc)
 {
 	lockdep_assert_held(&appledwc->lock);
-	if (appledwc->fixed_hub || !(of_machine_is_compatible("apple,j714s") ||
-				     of_machine_is_compatible("apple,j716c")) ||
+	if (appledwc->fixed_hub || !apple_t6050_sleep_described() ||
 	    !appledwc->hw->ss_port || dwc3_apple_tunnel_phy(appledwc, APPLE_T6050_CIO_USB_KEEP))
 		return false;
 	appledwc->sleep_tunnel = true;
@@ -2349,9 +2353,19 @@ static int dwc3_apple_sleep_prepare_work(struct dwc3_apple *appledwc)
 			if (ret)
 				return ret;
 		}
+		if (appledwc->sleep_stay_stopped) {
+			appledwc->sleep_stay_stopped = false;
+			dwc3_apple_sleep_take_role(appledwc);
+			return 0;
+		}
 		ret = dwc3_apple_sleep_start(appledwc);
 		if (ret)
 			return ret;
+		if (appledwc->sleep_hibernate) {
+			ret = dwc3_apple_sleep_stop(appledwc);
+			dwc3_apple_sleep_take_role(appledwc);
+			return ret;
+		}
 		if (!appledwc->sleep_deep) {
 			/*
 			 * Suspend-to-idle keeps a gadget controller started; taking a
@@ -2516,14 +2530,45 @@ static void dwc3_apple_sleep_start_work(struct work_struct *work)
 		dev_err(appledwc->dev, "USB host recovery failed: %d\n", ret);
 }
 
+static int dwc3_apple_set_child_async(struct device *dev, void *data)
+{
+	bool enable = *(bool *)data;
+
+	if (enable)
+		device_enable_async_suspend(dev);
+	else
+		device_disable_async_suspend(dev);
+	device_for_each_child(dev, data, dwc3_apple_set_child_async);
+	return 0;
+}
+
+/*
+ * With async resume the restored tree's hub port resets can race the parent
+ * hub coming back, which showed up as a burst of -ESHUTDOWN port resets after
+ * a hibernation restore. Keep the USB tree ordered for that transition only;
+ * ordinary suspend keeps async resume so the host is not stuck behind the
+ * display.
+ */
+static void dwc3_apple_set_tree_async(struct dwc3_apple *appledwc, bool enable)
+{
+	if (enable)
+		device_enable_async_suspend(appledwc->dev);
+	else
+		device_disable_async_suspend(appledwc->dev);
+	device_for_each_child(appledwc->dev, &enable, dwc3_apple_set_child_async);
+}
+
 /* The blocking notifier chain must never join teardown, even indirectly through a lock. */
 static int dwc3_apple_pm_notify(struct notifier_block *nb, unsigned long action, void *unused)
 {
 	struct dwc3_apple *appledwc = container_of(nb, struct dwc3_apple, pm_nb);
 	unsigned long flags;
-	bool start = false;
+	bool start = false, stay_stopped = false, stop_busy, core_busy, finish_pending;
 
-	if (action == PM_POST_SUSPEND) {
+	if (action == PM_POST_HIBERNATION)
+		dwc3_apple_set_tree_async(appledwc, true);
+
+	if (action == PM_POST_SUSPEND || action == PM_POST_HIBERNATION) {
 		spin_lock_irqsave(&appledwc->sleep_pm_lock, flags);
 		if (appledwc->sleep_phase == DWC3_APPLE_SLEEP_PREPARING ||
 		    appledwc->sleep_phase == DWC3_APPLE_SLEEP_PREPARED) {
@@ -2544,7 +2589,8 @@ static int dwc3_apple_pm_notify(struct notifier_block *nb, unsigned long action,
 					   msecs_to_jiffies(DWC3_APPLE_SLEEP_START_MS) : 0);
 		return NOTIFY_DONE;
 	}
-	if (action != PM_SUSPEND_PREPARE || !READ_ONCE(appledwc->sleep_pm_online))
+	if ((action != PM_SUSPEND_PREPARE && action != PM_HIBERNATION_PREPARE) ||
+	    !READ_ONCE(appledwc->sleep_pm_online))
 		return NOTIFY_DONE;
 	if (!mutex_trylock(&appledwc->lock))
 		return notifier_from_errno(-EBUSY);
@@ -2553,15 +2599,55 @@ static int dwc3_apple_pm_notify(struct notifier_block *nb, unsigned long action,
 		mutex_unlock(&appledwc->lock);
 		return notifier_from_errno(-EBUSY);
 	}
+	stop_busy = work_busy(&appledwc->sleep_stop_work) ||
+		    !completion_done(&appledwc->sleep_stop_done);
+	core_busy = appledwc->core_active || appledwc->core_exit_pending ||
+		    appledwc->reset_pending;
+	finish_pending = appledwc->sleep_in_place || appledwc->sleep_tunnel ||
+			 appledwc->sleep_gadget_off || appledwc->sleep_dead;
 	spin_lock_irqsave(&appledwc->sleep_pm_lock, flags);
-	if (appledwc->sleep_phase != DWC3_APPLE_SLEEP_IDLE || appledwc->shutting_down) {
+	if (appledwc->sleep_phase == DWC3_APPLE_SLEEP_IDLE && !appledwc->shutting_down) {
+		stay_stopped = false;
+	} else if (dwc3_apple_sleep_can_cancel_start(appledwc->sleep_phase,
+						     appledwc->shutting_down,
+						     appledwc->sleep_stopped,
+						     core_busy, finish_pending,
+						     stop_busy)) {
+		spin_unlock_irqrestore(&appledwc->sleep_pm_lock, flags);
+		/*
+		 * Only a still-pending delayed start work can be cancelled safely; if it is
+		 * already running, refuse the suspend and let it finish releasing the epoch.
+		 */
+		if (!cancel_delayed_work(&appledwc->sleep_start_work)) {
+			mutex_unlock(&appledwc->lock);
+			return notifier_from_errno(-EBUSY);
+		}
+		spin_lock_irqsave(&appledwc->sleep_pm_lock, flags);
+		if (appledwc->sleep_phase != DWC3_APPLE_SLEEP_FINISHING ||
+		    appledwc->shutting_down) {
+			spin_unlock_irqrestore(&appledwc->sleep_pm_lock, flags);
+			mutex_unlock(&appledwc->lock);
+			return notifier_from_errno(-EBUSY);
+		}
+		stay_stopped = true;
+	} else {
 		spin_unlock_irqrestore(&appledwc->sleep_pm_lock, flags);
 		mutex_unlock(&appledwc->lock);
 		return notifier_from_errno(-EBUSY);
 	}
 	appledwc->sleep_phase = DWC3_APPLE_SLEEP_PREPARING;
+	appledwc->sleep_stay_stopped = stay_stopped;
 	/* A "freeze" is a suspend-to-idle with deep as the default too: the host stays. */
 	appledwc->sleep_deep = !pm_suspend_default_s2idle() && !pm_suspend_no_platform();
+	/*
+	 * A hibernation image is restored after a reboot, with the controller reset and set up
+	 * by the kernel that loaded the image, if at all: no host is kept across it. It is
+	 * stopped before the image, the way a cable disconnect does, and started again from
+	 * scratch once the restored system runs, as after a deep sleep that lost it.
+	 */
+	appledwc->sleep_hibernate = action == PM_HIBERNATION_PREPARE;
+	if (appledwc->sleep_hibernate)
+		dwc3_apple_set_tree_async(appledwc, false);
 	/* Every admitted epoch must reach device prepare, including a retained host. */
 	dev_pm_syscore_device(appledwc->dev, false);
 	reinit_completion(&appledwc->sleep_stop_done);
