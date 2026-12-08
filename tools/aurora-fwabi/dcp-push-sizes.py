@@ -13,9 +13,12 @@ dcp_method_entry of its own (a static one with a character tag, or the
 enclosing function's, declared with one or filled in by iomfb_v27_tag()),
 or as a peer helper with a literal tag (PEER); the last two are compared by
 that tag. The 27.x peer code writes 27.0 tags, which iomfb_v27_tag()
-renumbers for the engine's table: --tag-table dcp_methods_27_0 maps each to
---table's tag of the same handle. --only GLOB keeps the call sites of
-matching files, so the peer code compiled into dcp.c can be checked alone:
+renumbers for the engine's table (recorded as "~Annn"): --tag-table
+dcp_methods_27_0 maps those, and only those, to --table's tag of the same
+handle; an entry declared with a character tag is sent as written. On 27.0
+iomfb_v27_tag() sends every tag unchanged, so run 27.0 without --tag-table.
+--only GLOB keeps the call sites of matching files, so the peer code
+compiled into dcp.c can be checked alone:
 
     dcp-push-sizes.py BUILD --source dcp.c --only dcp-peer-v26_6.inc \
         --table-source iomfb_v26_6_desktop.c --interface 26.6.2 --table dcp_methods
@@ -57,14 +60,18 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 DCP = ROOT / 'drivers/gpu/drm/apple'
 REC = struct.Struct('<96sqqi64s4x')
-# Calls with a literal tag: argument index of the tag, the input and the output size.
+# Calls with a literal tag: argument index of the tag, the input and the output
+# size, and whether the helper renumbers the tag with iomfb_v27_tag().
 PEER = {
-    'dcp_peer_call': (1, 3, 5),                 # (dcp, "Annn", in, in_size, out, out_size)
-    'dcp_peer_call_oob': (1, 3, 5),
-    'dcp_peer_video_call': (1, 3, 5),
-    'dcp_peer_video_call_stream': (2, 4, 6),    # (dcp, independent, "Annn", ...)
-    'dcp_peer_both_v27': (2, 4, 6),             # (dcp, peer, "Annn", ..., status)
+    'dcp_peer_call': (1, 3, 5, False),          # (dcp, "Annn", in, in_size, out, out_size)
+    'dcp_peer_call_oob': (1, 3, 5, False),
+    'dcp_peer_video_call': (1, 3, 5, True),
+    'dcp_peer_video_call_stream': (2, 4, 6, True),  # (dcp, independent, "Annn", ...)
+    'dcp_peer_both_v27': (2, 4, 6, True),       # (dcp, peer, "Annn", ..., status)
 }
+# A recorded handle "~Annn" is a 27.0 tag that iomfb_v27_tag() renumbers for the
+# engine's table; a plain "Annn" is sent as written.
+RENUMBERED = '~'
 CALL = re.compile(r'\b(dcp_push_try|dcp_push|' + '|'.join(sorted(PEER, key=len, reverse=True)) + r')\s*\(')
 MARK = re.compile(r'^# (\d+) "([^"]+)"', re.M)
 
@@ -167,7 +174,11 @@ def char_tag(src, name, start=0, end=None, prefix='', filled=True):
     m = None
     for m in re.finditer(pat, src[start:end]):
         pass
-    return ''.join(g for g in m.groups() if g) if m else None
+    if not m:
+        return None
+    g = m.groups()
+    # The fill-in alternative, when there is one, is the fifth group.
+    return RENUMBERED + g[4] if len(g) > 4 and g[4] else ''.join(g[:4])
 
 
 def instrument(src):
@@ -182,7 +193,7 @@ def instrument(src):
             continue
         parts, end = call_args(src, m.end())
         peer = PEER.get(m[1])
-        if len(parts) < (max(peer) + 1 if peer else 5) or parts[0].strip().startswith('struct'):
+        if len(parts) < (max(peer[:3]) + 1 if peer else 5) or parts[0].strip().startswith('struct'):
             continue
         while k + 1 < len(marks) and marks[k + 1][0] < m.start():
             k += 1
@@ -196,7 +207,7 @@ def instrument(src):
         else:
             h = re.search(r'\b(dcpep_\w+|iomfbep_\w+)', parts[2])
             sizes = parts[3], parts[4]
-        handle = h[1] if h else '?'
+        handle = ((RENUMBERED if peer and peer[3] else '') + h[1]) if h else '?'
         v = re.fullmatch(r'\s*&\s*(\w+)\s*', parts[2])
         if not h and v:
             # A method entry of its own: the enclosing function's, else the file's.
@@ -279,19 +290,25 @@ def table_map(table_src):
     return re.findall(r'IOMFB_METHOD\("(A\d{3})",\s*(\w+)\)', table_src)
 
 
+def resolve(h, h2t, t2h):
+    """The firmware tag of handle @h: a method handle through the table; a
+    literal as written; a renumbered literal ("~Annn") as written, or with @t2h
+    (the table it is written in, e.g. 27.0's) the table's tag of the same
+    handle, as iomfb_v27_tag() does."""
+    m = re.fullmatch(rf'({re.escape(RENUMBERED)})?(A\d{{3}})', h)
+    if not m:
+        return h2t.get(h)
+    if m[1] and t2h is not None:
+        return h2t.get(t2h.get(m[2]))
+    return m[2]
+
+
 def compare(recs, table_src, facts, tag_src=None):
-    """A literal tag is the table's own, or with @tag_src (the table the
-    literal tags are written in, e.g. 27.0's) the tag of the same handle."""
     h2t = dict((h, t) for t, h in table_map(table_src))
     t2h = dict(table_map(tag_src)) if tag_src is not None else None
     bad, counts = 0, {}
     for h, i, o, f, line in sorted(recs, key=lambda r: (r[3], r[4])):
-        if not re.fullmatch(r'A\d{3}', h):
-            tag = h2t.get(h)
-        elif t2h is None:
-            tag = h
-        else:
-            tag = h2t.get(t2h.get(h))
+        tag = resolve(h, h2t, t2h)
         fw = facts.get(tag)
         drv = tuple('?' if v is None or v < 0 else v for v in (i, o))
         if i is None:

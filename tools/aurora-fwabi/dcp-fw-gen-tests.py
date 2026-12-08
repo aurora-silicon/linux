@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """The DCP facts file must cover every method each driver table calls.
 
-Control: every driver method table (dcp_method_entry in iomfb*.c) is bound to
+Control: every driver method table (dcp_method_entry in drivers/gpu/drm/apple) is bound to
 a firmware interface in dcp-fw-gen.py BINDINGS, every IOMFB_METHOD tag of it
 is a method of that interface in drivers/gpu/drm/apple/dcp-fw-facts.json, and
 the generated 27.2 shape table parses back to the facts. Mutations prove the
@@ -23,6 +23,8 @@ ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location('gen', ROOT / 'tools/aurora-fwabi/dcp-fw-gen.py')
 gen = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gen)
+
+
 def drop_used(methods, source, table):
     used = set(gen.driver_tags(source.read_text(), table))
     gone = sorted(used)[len(used) // 2]
@@ -42,7 +44,8 @@ def main():
     a = ap.parse_args()
     facts = json.loads((gen.DCP / 'dcp-fw-facts.json').read_text())
     assert len(gen.BINDINGS) == len({(s, t) for s, t, _ in gen.BINDINGS}), 'a driver table is bound twice'
-    found = {(p.name, t) for p in sorted(gen.DCP.glob('iomfb*.c'))
+    # Every method table in the driver, in any source or header.
+    found = {(p.name, t) for p in sorted(gen.DCP.iterdir()) if p.suffix in ('.c', '.h', '.inc')
              for t in re.findall(r'struct dcp_method_entry (\w+)\[', p.read_text())}
     unbound = found - {(s, t) for s, t, _ in gen.BINDINGS}
     assert not unbound, f'driver method tables without a firmware interface: {sorted(unbound)}'

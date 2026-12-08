@@ -82,7 +82,7 @@ RULES = [
      r'(include/linux/soc/apple/display\.h|drivers/soc/apple/display-gate\.c|drivers/gpu/drm/apple/.*\.[ch])$',
      r'#define (\w*UUID\w*)\s+"',
      'COMPUTED', f'{OWNER}: identity stage emits the key; admitting it is a hardware-row call'),
-    ('DCP method tables', 'linux', r'drivers/gpu/drm/apple/iomfb_\w+\.c$',
+    ('DCP method tables', 'linux', r'drivers/gpu/drm/apple/[\w-]+\.(?:c|h|inc)$',
      r'static const struct dcp_method_entry (\w+)\[',
      'COMPUTED', f'{OWNER}: DCP stage on that release\'s kernelcache, then add the interface to dcp-fw-facts.json'),
     ('DCP firmware interface versions', 'linux', r'drivers/gpu/drm/apple/version_utils\.h$',

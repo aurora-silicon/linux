@@ -14,9 +14,11 @@ size, a table entry, a record lost from a function the object still defines
 not-compiled), peer calls not recognised, or a function's own method entry
 looked up in the whole file. The 27.x half: entries filled in by
 iomfb_v27_tag() and the stream/both peer helpers are recorded by their 27.0
-tag, and --tag-table maps each to the engine table's tag of the same handle;
-a run without the map, without fill-ins or with the 26.6 argument positions
-for every helper must fail. A record lost from a GCC clone of a defined
+tag and marked renumbered ("~"), and --tag-table maps each to the engine
+table's tag of the same handle; an entry declared with a character tag is
+sent as written and never mapped. A run without the map, without fill-ins,
+with the 26.6 argument positions for every helper, or mapping the declared
+literals too (map-literals) must fail. A record lost from a GCC clone of a defined
 function (foo.constprop.0) is lost, not dropped (mutation clone-names).
 
 Usage: tools/aurora-fwabi/dcp-push-sizes-tests.py [--mutation NAME]
@@ -25,6 +27,7 @@ import argparse
 import contextlib
 import importlib.util
 import io
+import re
 import sys
 from pathlib import Path
 
@@ -64,6 +67,7 @@ SOURCE27 = '''# 1 "drivers/gpu/drm/apple/dcp-peer-x-v27.inc"
 static void q(void *d) { struct dcp_method_entry method = { .name = "q" }; iomfb_v27_tag(0, "A107", method.tag); dcp_push(d, 0, &method, 4, 0); }
 static void r(void *d) { dcp_peer_video_call_stream(d, 1, "A108", 0, 8, 0, 4); }
 static void s(void *d) { dcp_peer_both_v27(d, d, "A108", 0, 8, 0, 4, 1); }
+static void t(void *d) { struct dcp_method_entry method = { .tag = { 'A', '1', '0', '8' } }; dcp_push(d, 0, &method, 4, 4); }
 '''
 TAG_TABLE = '''
 	IOMFB_METHOD("A107", dcpep_kappa),
@@ -85,13 +89,16 @@ def run27(mutation):
         whole = dps.char_tag
         dps.char_tag = lambda *a, **k: whole(*a, **dict(k, filled=False))
     elif mutation == 'peer-args':
-        dps.PEER = {k: (1, 3, 5) for k in dps.PEER}
+        dps.PEER = {k: (1, 3, 5, v[3]) for k, v in dps.PEER.items()}
+    elif mutation == 'map-literals':
+        renumbered = dps.resolve
+        dps.resolve = lambda h, h2t, t2h: renumbered(dps.RENUMBERED + h if re.fullmatch(r'A\d{3}', h) else h, h2t, t2h)
     text, sites = dps.instrument(SOURCE27)
-    assert [s[0] for s in sites] == ['A107', 'A108', 'A108'], sites
-    recs = [(h, *{'A107': (4, 0), 'A108': (8, 4)}[h], f, line) for h, f, line, _fn in sites]
+    assert [s[0] for s in sites] == ['~A107', '~A108', '~A108', 'A108'], sites
+    recs = [(h, *{'~A107': (4, 0), '~A108': (8, 4), 'A108': (4, 4)}[h], f, line) for h, f, line, _fn in sites]
     with contextlib.redirect_stdout(io.StringIO()):
         bad, counts = dps.compare(recs, TABLE27, FACTS27, tag_table)
-    assert counts == {'ok': 3}, counts
+    assert counts == {'ok': 4}, counts
     return counts
 
 
@@ -142,12 +149,12 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--mutation', choices=('fact-size', 'unmapped', 'drop-record', 'drop-function',
                                                'no-peer', 'file-scope-tag', 'no-tag-table', 'no-fill',
-                                               'peer-args', 'clone-names'))
+                                               'peer-args', 'clone-names', 'map-literals'))
     a = ap.parse_args()
     counts = run(a.mutation)
     run27(a.mutation)
     print('PASS: dcp-push-sizes classifies ' + ', '.join(f'{v} {k}' for k, v in sorted(counts.items()))
-          + '; 27.0 literal tags map to the engine table')
+          + '; renumbered 27.0 tags map to the engine table, declared ones stay')
     return 0
 
 
