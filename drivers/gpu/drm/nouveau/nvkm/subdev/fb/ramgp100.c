@@ -695,7 +695,7 @@ gp100_ram_vbios_timing(struct nvkm_subdev *subdev, u32 target_mhz,
 		   ((xd & 0x01) << 7) |
 		   (((cfg->is_qdr ? at1 : at0) & 0x03) << 4) |
 		   ((dt & 0x03) << 2) | (ds & 0x03);
-	cfg->mr3 = (cur_mr3 & ~0x00000020U) | ((rq & 0x01) << 5);
+	cfg->mr3 = (cur_mr3 & ~0x00000120U) | ((rq & 0x01) << 5);
 	if (cfg->is_qdr)
 		cfg->mr3 |= 0x00000100U;
 	cfg->mr5 = cur_mr5;
@@ -1832,6 +1832,7 @@ struct gp100_ram_idle {
 	u32 high_mhz;
 	u32 high_200;
 	unsigned long last_active_jiffies;
+	atomic_t vram_mmap_count;
 	bool use_drampll;
 	bool idle_park_ready;
 	bool parked;
@@ -2278,11 +2279,14 @@ gp100_ram_set_idle_park_locked(struct nvkm_ram *ram, bool park, bool force)
 
 		/*
 		 * Never pause FB while a recent submission is pending, any
+		 * BAR1-mappable VRAM BO is CPU-mapped (BAR1 reads bypass
+		 * PFIFO_FB_IFACE and return 0xffffffff during FB_PAUSE), any
 		 * display CRTC/SOR is scanning out, or any engine is active.
-		 * Thermal-safety boot-clock parking (force=true) runs during
-		 * device init before userspace opens and skips the quiet wait.
+		 * Thermal-safety/fini boot-clock parking (force=true) skips
+		 * the quiet wait and mmap count.
 		 */
-		if ((!force && time_is_after_jiffies(quiet_until)) ||
+		if ((!force && (time_is_after_jiffies(quiet_until) ||
+				atomic_read(&gr->vram_mmap_count) > 0)) ||
 		    gp100_ram_display_active(device) ||
 		    !gp100_ram_engines_idle(device)) {
 			WRITE_ONCE(gr->transitioning, false);
@@ -2537,6 +2541,44 @@ gp100_ram_idle_touch(struct nvkm_ram *ram)
 	if (gr->idle_park_ready && gr->parked)
 		gp100_ram_set_idle_park_locked(ram, false, false);
 	mutex_unlock(&gr->mclk_lock);
+}
+
+void
+gp100_ram_vram_mmap_get(struct nvkm_ram *ram)
+{
+	struct gp100_ram_idle *gr;
+
+	if (!ram || !ram->gp100_idle)
+		return;
+
+	gr = ram->gp100_idle;
+	atomic_inc(&gr->vram_mmap_count);
+	/*
+	 * Pairs with smp_mb() in gp100_ram_set_idle_park_locked(): either any
+	 * concurrent parker sees vram_mmap_count > 0 and aborts before
+	 * FB_PAUSE, or we observe parked/transitioning and synchronize via
+	 * gp100_ram_idle_touch() before returning a mapped BAR1 address.
+	 */
+	smp_mb__after_atomic();
+	gp100_ram_idle_touch(ram);
+}
+
+void
+gp100_ram_vram_mmap_put(struct nvkm_ram *ram)
+{
+	struct gp100_ram_idle *gr;
+
+	if (!ram || !ram->gp100_idle)
+		return;
+
+	gr = ram->gp100_idle;
+	WRITE_ONCE(gr->last_active_jiffies, jiffies);
+	/*
+	 * Publish last_active_jiffies before decrementing so idle park waits
+	 * the full quiet window after the last BAR1 VRAM mapping closes.
+	 */
+	smp_mb__before_atomic();
+	WARN_ON_ONCE(atomic_dec_return(&gr->vram_mmap_count) < 0);
 }
 
 int

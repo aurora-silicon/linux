@@ -67,6 +67,11 @@ def build_source(mutation: str | None) -> str:
         new = "\tmutex_unlock(&gr->mclk_lock);"
         assert old in ram_disp_and_park, "mutation target missing"
         ram_disp_and_park = ram_disp_and_park.replace(old, new, 1)
+    elif mutation == "drop-vram-mmap-guard":
+        old = "atomic_read(&gr->vram_mmap_count) > 0)) ||"
+        new = "(0 && atomic_read(&gr->vram_mmap_count) > 0))) ||"
+        assert old in ram_disp_and_park, "mutation target missing"
+        ram_disp_and_park = ram_disp_and_park.replace(old, new, 1)
     elif mutation is not None:
         raise ValueError(f"unknown mutation: {mutation}")
 
@@ -117,7 +122,15 @@ static unsigned long mock_jiffies = 10000;
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define smp_mb() __sync_synchronize()
+#define smp_mb__before_atomic() __sync_synchronize()
+#define smp_mb__after_atomic() __sync_synchronize()
 #define likely(x) (x)
+#define WARN_ON_ONCE(cond) assert(!(cond))
+
+typedef struct { int v; } atomic_t;
+static inline int atomic_read(const atomic_t *a) { return a->v; }
+static inline void atomic_inc(atomic_t *a) { a->v++; }
+static inline int atomic_dec_return(atomic_t *a) { return --a->v; }
 
 #define GP100_MCLK_IDLE_PARK_MS		3000U
 #define GP100_MCLK_IDLE_NORM_MAX	50U
@@ -158,6 +171,7 @@ struct gp100_ram_idle {
 	u32 high_mhz;
 	u32 high_200;
 	unsigned long last_active_jiffies;
+	atomic_t vram_mmap_count;
 	bool use_drampll;
 	bool idle_park_ready;
 	bool parked;
@@ -479,6 +493,27 @@ static void test_park_unpark_transitions(void)
 
 	/* Lockless mark_busy (kernel fence emit) extends quiet window */
 	gp100_ram_idle_mark_busy(&ram);
+	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
+	mock_jiffies += 3000;
+
+	/*
+	 * Active BAR1 VRAM mmap MUST block idle park (even past quiet window)
+	 * and synchronously unpark if already parked; closing it re-arms quiet.
+	 */
+	assert(gp100_ram_set_idle_park(&ram, true) == 0);
+	assert(gp100_ram_is_idle_parked(&ram) == true);
+	gp100_ram_vram_mmap_get(&ram);
+	assert(gp100_ram_is_idle_parked(&ram) == false);
+	assert(dev.hw.mclk_mhz == 3337);
+	mock_jiffies += 10000;
+	{
+		int pauses_before = dev.hw.fb_pause_sets;
+
+		assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
+		assert(dev.hw.fb_pause_sets == pauses_before);
+		assert(gp100_ram_is_idle_parked(&ram) == false);
+	}
+	gp100_ram_vram_mmap_put(&ram);
 	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
 	mock_jiffies += 3000;
 
