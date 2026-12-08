@@ -1116,6 +1116,7 @@ struct apple_sleep {
 		u32 ps;
 		bool allow_unstarted;
 		bool strict_unbound;
+		bool disabled;
 	} gate[SLEEP_GATES_MAX];
 	unsigned int gate_count;
 	/* The AP pins, which a deep sleep resets */
@@ -4017,6 +4018,7 @@ static void apple_sleep_gate_prepare(struct apple_sleep *s)
 		g->ps = coprocs[i].ps;
 		g->allow_unstarted = coprocs[i].allow_unstarted;
 		g->strict_unbound = coprocs[i].strict_unbound;
+		g->disabled = !of_device_is_available(c);
 		if ((g->must_stop || g->allow_unstarted) && !g->asc) {
 			int idx = coprocs[i].explicit_run_index ? coprocs[i].run_index :
 				of_property_match_string(c, "reg-names", "coproc");
@@ -4075,8 +4077,10 @@ static bool apple_sleep_gate_failed(struct apple_sleep *s, bool sep_prepared)
 			continue;
 		}
 		if (!g->bound) {
-			dev_err(s->dev, "%s isn't bound\n", g->name);
-			bad++;
+			if (!g->disabled || g->strict_unbound) {
+				dev_err(s->dev, "%s isn't bound\n", g->name);
+				bad++;
+			}
 			/* Nothing will stop it, and a commit over a running CPU resets the SoC. */
 			if (g->must_stop && sleep_asc_running(s, g->ps, g->asc)) {
 				dev_err(s->dev, "%s runs unbound: control %#x status %#x\n", g->name,
