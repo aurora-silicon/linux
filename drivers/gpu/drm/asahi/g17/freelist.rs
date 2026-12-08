@@ -374,8 +374,15 @@ pub(crate) struct Pages {
     /// The charge of an M5 backing sized by a client's request, released with it. It is the
     /// backing's only count: the backing itself is not counted as kernel memory.
     charge: Option<crate::memacct::Charge>,
+    /// Last field: bumps `LOWER_FREED` only after `backing` has unmapped its lower-VA span.
+    _freed: LowerFreed,
 }
-impl Drop for Pages {
+
+/// Drops after [`Pages::backing`] so [`lower_pressure`] clears only once the
+/// lower-VA span is actually free for another caller to place into.
+struct LowerFreed;
+
+impl Drop for LowerFreed {
     fn drop(&mut self) {
         LOWER_FREED.fetch_add(1, Ordering::AcqRel);
     }
@@ -400,6 +407,7 @@ impl Pages {
             backing,
             layout: PageLayout::Neo { blocks, runs },
             charge: None,
+            _freed: LowerFreed,
         })
     }
     /// Fresh compute backing at the admitted capacity, built off-lock, in the
@@ -449,7 +457,12 @@ impl Pages {
             None => (alloc.lower(size, mmu::UAT_PGSZ as u64,
                 mmu::PROT_GPU_SHARED_RW, CpuMap::WriteCombined)?, None),
         };
-        let mut pages = Self { backing, layout: PageLayout::M5(geometry), charge };
+        let mut pages = Self {
+            backing,
+            layout: PageLayout::M5(geometry),
+            charge,
+            _freed: LowerFreed,
+        };
         pages.populate_m5()?;
         Ok(pages)
     }
@@ -1670,5 +1683,38 @@ mod capacity_tests {
         assert!(consumed.cancel_prepare().unwrap().is_none());
         assert!(consumed.released());
         assert_eq!(consumed.release_witness(), None);
+    }
+    #[test]
+    fn lower_freed_guard_runs_after_backing_unmap() {
+        struct UnmapProbe {
+            unmapped: Arc<AtomicBool>,
+            freed_at_unmap: Arc<AtomicU64>,
+        }
+        impl Drop for UnmapProbe {
+            fn drop(&mut self) {
+                self.freed_at_unmap.store(LOWER_FREED.load(Ordering::Acquire), Ordering::Release);
+                self.unmapped.store(true, Ordering::Release);
+            }
+        }
+        struct Holder {
+            _backing: UnmapProbe,
+            _freed: LowerFreed,
+        }
+
+        let before = LOWER_FREED.load(Ordering::Acquire);
+        let unmapped = Arc::new(AtomicBool::new(false), GFP_KERNEL).unwrap();
+        let freed_at_unmap = Arc::new(AtomicU64::new(u64::MAX), GFP_KERNEL).unwrap();
+        let holder = Holder {
+            _backing: UnmapProbe {
+                unmapped: unmapped.clone(),
+                freed_at_unmap: freed_at_unmap.clone(),
+            },
+            _freed: LowerFreed,
+        };
+        drop(holder);
+        assert!(unmapped.load(Ordering::Acquire));
+        // Backing unmapped before LOWER_FREED was incremented; guard bumped it strictly after.
+        assert_eq!(freed_at_unmap.load(Ordering::Acquire), before);
+        assert_eq!(LOWER_FREED.load(Ordering::Acquire), before.wrapping_add(1));
     }
 }
