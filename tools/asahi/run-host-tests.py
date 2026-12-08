@@ -101,6 +101,11 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('drop-gen5-speed-clamp',
                                    'drop-gp100-ver-bit16',
                                    'drop-pascal-chipset-gate'), out()),
+    'nouveau-gp10x-preos-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-halted-check',
+                                   'drop-lost-gpu-guard',
+                                   'drop-pascal-chipset-gate',
+                                   'drop-acr-unload-preos'), out()),
     'xe-16k-nonposted-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('ring-ctl-page-size', 'guc-page-shift',
                                    'emit-pte-page-size', 'query-min-align-4k',
