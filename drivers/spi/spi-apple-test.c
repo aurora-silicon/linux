@@ -449,6 +449,57 @@ static void apple_spi_test_init_clears_irqs(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, reg_read(spi, APPLE_SPI_IF_XFER), ~0U);
 }
 
+/* Normal runtime resume must not reset Mode 2 (CPOL=1) or CS override state. */
+static void apple_spi_test_runtime_resume_preserves_mode2(struct kunit *test)
+{
+	struct apple_spi *spi = apple_spi_test_init(test);
+	u32 cfg = FIELD_PREP(APPLE_SPI_CFG_FIFO_THRESH, APPLE_SPI_CFG_FIFO_THRESH_8B) |
+		  FIELD_PREP(APPLE_SPI_CFG_MODE, APPLE_SPI_CFG_MODE_IRQ) |
+		  FIELD_PREP(APPLE_SPI_CFG_WORD_SIZE, APPLE_SPI_CFG_WORD_SIZE_8B) |
+		  APPLE_SPI_CFG_CPOL;
+
+	spi->mode_cfg = APPLE_SPI_CFG_CPOL;
+	spi->needs_init = false;
+	reg_write(spi, APPLE_SPI_CFG, cfg);
+	reg_write(spi, APPLE_SPI_SHIFTCFG, APPLE_SPI_SHIFTCFG_OVERRIDE_CS);
+	reg_write(spi, APPLE_SPI_PIN, 0);
+
+	apple_spi_runtime_resume_reinit(spi);
+
+	KUNIT_EXPECT_EQ(test, reg_read(spi, APPLE_SPI_CFG), cfg);
+	KUNIT_EXPECT_EQ(test, reg_read(spi, APPLE_SPI_SHIFTCFG),
+			(u32)APPLE_SPI_SHIFTCFG_OVERRIDE_CS);
+	KUNIT_EXPECT_EQ(test, reg_read(spi, APPLE_SPI_PIN), 0U);
+	KUNIT_EXPECT_FALSE(test, spi->needs_init);
+}
+
+/* First runtime resume after system sleep/hibernation re-initializes once, keeping mode_cfg. */
+static void apple_spi_test_runtime_resume_reinits_after_sleep(struct kunit *test)
+{
+	struct apple_spi *spi = apple_spi_test_init(test);
+	u32 expected_cfg = FIELD_PREP(APPLE_SPI_CFG_FIFO_THRESH, APPLE_SPI_CFG_FIFO_THRESH_8B) |
+			   FIELD_PREP(APPLE_SPI_CFG_MODE, APPLE_SPI_CFG_MODE_IRQ) |
+			   FIELD_PREP(APPLE_SPI_CFG_WORD_SIZE, APPLE_SPI_CFG_WORD_SIZE_8B) |
+			   APPLE_SPI_CFG_CPOL;
+
+	spi->mode_cfg = APPLE_SPI_CFG_CPOL;
+	spi->needs_init = true;
+
+	apple_spi_runtime_resume_reinit(spi);
+
+	KUNIT_EXPECT_FALSE(test, spi->needs_init);
+	KUNIT_EXPECT_EQ(test, reg_read(spi, APPLE_SPI_CFG), expected_cfg);
+	KUNIT_EXPECT_EQ(test, reg_read(spi, APPLE_SPI_PIN), (u32)APPLE_SPI_PIN_CS);
+	KUNIT_EXPECT_EQ(test, reg_read(spi, APPLE_SPI_IE_FIFO), 0U);
+	KUNIT_EXPECT_EQ(test, reg_read(spi, APPLE_SPI_IE_XFER), 0U);
+
+	/* A subsequent runtime resume without another system suspend leaves registers alone. */
+	reg_write(spi, APPLE_SPI_SHIFTCFG, APPLE_SPI_SHIFTCFG_OVERRIDE_CS);
+	apple_spi_runtime_resume_reinit(spi);
+	KUNIT_EXPECT_EQ(test, reg_read(spi, APPLE_SPI_SHIFTCFG),
+			(u32)APPLE_SPI_SHIFTCFG_OVERRIDE_CS);
+}
+
 static struct kunit_case apple_spi_test_cases[] = {
 	KUNIT_CASE(apple_spi_test_irq_refills_tx),
 	KUNIT_CASE(apple_spi_test_irq_wakes_tx_thread),
@@ -463,6 +514,8 @@ static struct kunit_case apple_spi_test_cases[] = {
 	KUNIT_CASE(apple_spi_test_rx_clamps_to_remaining),
 	KUNIT_CASE(apple_spi_test_tx_fifo_level_over_depth),
 	KUNIT_CASE(apple_spi_test_init_clears_irqs),
+	KUNIT_CASE(apple_spi_test_runtime_resume_preserves_mode2),
+	KUNIT_CASE(apple_spi_test_runtime_resume_reinits_after_sleep),
 	{}
 };
 

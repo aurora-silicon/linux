@@ -161,6 +161,8 @@ struct apple_spi {
 	u32               remaining_rx;
 	u32               xfer_flags;   /* completions still awaited */
 	unsigned int      bytes_per_word;
+	u32               mode_cfg;     /* CPHA/CPOL/LSB_FIRST cached for re-init */
+	bool              needs_init;   /* re-init once after system sleep/hibernation */
 };
 
 static inline void reg_write(struct apple_spi *spi, int offset, u32 value)
@@ -192,11 +194,12 @@ static void apple_spi_init(struct apple_spi *spi)
 	/* Reset FIFOs */
 	reg_write(spi, APPLE_SPI_CTRL, APPLE_SPI_CTRL_RX_RESET | APPLE_SPI_CTRL_TX_RESET);
 
-	/* Configure defaults */
+	/* Configure defaults, keeping any active bus mode (e.g. Mode 2 CPOL=1) */
 	reg_write(spi, APPLE_SPI_CFG,
 		  FIELD_PREP(APPLE_SPI_CFG_FIFO_THRESH, APPLE_SPI_CFG_FIFO_THRESH_8B) |
 		  FIELD_PREP(APPLE_SPI_CFG_MODE, APPLE_SPI_CFG_MODE_IRQ) |
-		  FIELD_PREP(APPLE_SPI_CFG_WORD_SIZE, APPLE_SPI_CFG_WORD_SIZE_8B));
+		  FIELD_PREP(APPLE_SPI_CFG_WORD_SIZE, APPLE_SPI_CFG_WORD_SIZE_8B) |
+		  spi->mode_cfg);
 
 	/* Disable and clear IRQs */
 	reg_write(spi, APPLE_SPI_IE_FIFO, 0);
@@ -307,6 +310,7 @@ static int apple_spi_prepare_message(struct spi_controller *ctlr, struct spi_mes
 		   (device->mode & SPI_LSB_FIRST ? APPLE_SPI_CFG_LSB_FIRST : 0));
 
 	/* Update core config */
+	spi->mode_cfg = cfg;
 	reg_mask(spi, APPLE_SPI_CFG,
 		 APPLE_SPI_CFG_CPHA | APPLE_SPI_CFG_CPOL | APPLE_SPI_CFG_LSB_FIRST, cfg);
 
@@ -813,18 +817,34 @@ static int apple_spi_probe(struct platform_device *pdev)
 	return 0;
 }
 
+/*
+ * Re-initialize controller registers only once after a system sleep or
+ * hibernation restore. Running apple_spi_init() on every normal runtime PM
+ * resume resets APPLE_SPI_CFG to CPOL=0 before prepare_message() restores the
+ * device's mode, glitching Mode 2 (CPOL=1) Mesa Touch ID sensors during wake.
+ */
+static void apple_spi_runtime_resume_reinit(struct apple_spi *spi)
+{
+	if (!spi->needs_init)
+		return;
+
+	apple_spi_init(spi);
+	spi->needs_init = false;
+}
+
 static int apple_spi_runtime_resume(struct device *dev)
 {
 	struct spi_controller *ctlr = dev_get_drvdata(dev);
 	struct apple_spi *spi = spi_controller_get_devdata(ctlr);
 
-	apple_spi_init(spi);
+	apple_spi_runtime_resume_reinit(spi);
 	return 0;
 }
 
 static int apple_spi_suspend(struct device *dev)
 {
 	struct spi_controller *ctlr = dev_get_drvdata(dev);
+	struct apple_spi *spi = spi_controller_get_devdata(ctlr);
 	int ret;
 
 	ret = spi_controller_suspend(ctlr);
@@ -832,10 +852,13 @@ static int apple_spi_suspend(struct device *dev)
 		return ret;
 
 	ret = pm_runtime_force_suspend(dev);
-	if (ret)
+	if (ret) {
 		spi_controller_resume(ctlr);
+		return ret;
+	}
 
-	return ret;
+	spi->needs_init = true;
+	return 0;
 }
 
 static int apple_spi_resume(struct device *dev)
