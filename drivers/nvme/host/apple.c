@@ -51,6 +51,7 @@
 #include "nvme.h"
 #include "apple-m5-policy.h"
 #include <linux/soc/apple/sleep-ans.h>
+#include <linux/panic_notifier.h>
 
 #define APPLE_ANS_BOOT_TIMEOUT	  USEC_PER_SEC
 #define APPLE_ANS_SLEEP_SHN_TIMEOUT USEC_PER_SEC
@@ -262,6 +263,8 @@ struct apple_nvme_hw {
 	bool secure_reg_layout;
 	/* Also send the NVMe shutdown notification (CC.SHN) on removal. */
 	bool shutdown_notify;
+	/* A reset with the controller enabled wedges ANS: disable it at a panic. */
+	bool panic_quiesce;
 	u32 max_queue_depth;
 	unsigned long quirks;
 };
@@ -315,6 +318,8 @@ struct apple_nvme {
 	 */
 	bool shmem_defer;
 	struct list_head kept_shmem;
+	/* Disables the controller at a panic, as the final shutdown does (panic_quiesce). */
+	struct notifier_block panic_nb;
 	unsigned long recovery_flags;
 
 	void __iomem *mmio_coproc;
@@ -3166,6 +3171,9 @@ static void apple_nvme_free_rtkit(void *data)
 	if (apple_nvme_m5_retained(anv))
 		return;
 	guard(mutex)(&anv->disable_lock);
+	/* A failed hibernation restore leaves no session behind. */
+	if (!anv->rtk)
+		return;
 	if (anv->hw->needs_ioq_registers)
 		apple_rtkit_free_retaining_buffers(anv->rtk);
 	else
@@ -3502,6 +3510,39 @@ static void apple_nvme_keep_link_powered(struct apple_nvme *anv);
 
 #include "apple-m5-sleep.h"
 
+/*
+ * A reset with the controller still enabled leaves ANS in a state the next boot stage
+ * can't start again (no HELLO, warm or cold, until a power cycle). At a panic, do what
+ * the final shutdown does before the platform reset: shutdown notification, then
+ * controller disable, ANS left running. Polled: the other CPUs are stopped, interrupts
+ * are off and nothing may sleep.
+ */
+static int apple_nvme_panic_notify(struct notifier_block *nb, unsigned long action, void *data)
+{
+	struct apple_nvme *anv = container_of(nb, struct apple_nvme, panic_nb);
+	void __iomem *regs = anv->mmio_nvme;
+	u32 cc = readl(regs + NVME_REG_CC);
+	int i;
+
+	if (!(cc & NVME_CC_ENABLE) ||
+	    !(readl(anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL) &
+	      APPLE_ANS_COPROC_CPU_CONTROL_RUN))
+		return NOTIFY_DONE;
+	writel((cc & ~NVME_CC_SHN_MASK) | NVME_CC_SHN_NORMAL, regs + NVME_REG_CC);
+	for (i = 0; i < 2000; i++) {
+		if ((readl(regs + NVME_REG_CSTS) & NVME_CSTS_SHST_MASK) == NVME_CSTS_SHST_CMPLT)
+			break;
+		udelay(500);
+	}
+	writel(readl(regs + NVME_REG_CC) & ~NVME_CC_ENABLE, regs + NVME_REG_CC);
+	for (i = 0; i < 2000 && (readl(regs + NVME_REG_CSTS) & NVME_CSTS_RDY); i++)
+		udelay(500);
+	dev_emerg(anv->dev, "controller disabled at panic (CSTS %#x)\n",
+		  readl(regs + NVME_REG_CSTS));
+
+	return NOTIFY_DONE;
+}
+
 static int apple_nvme_probe(struct platform_device *pdev)
 {
 	struct apple_nvme *anv;
@@ -3548,6 +3589,12 @@ static int apple_nvme_probe(struct platform_device *pdev)
 	apple_nvme_set_reset_ready(anv, true);
 	nvme_reset_ctrl(&anv->ctrl);
 	async_schedule(apple_nvme_async_probe, anv);
+	if (anv->hw->panic_quiesce) {
+		anv->panic_nb.notifier_call = apple_nvme_panic_notify;
+		/* After the other notifiers: the controller may hold their writes. */
+		anv->panic_nb.priority = INT_MIN;
+		atomic_notifier_chain_register(&panic_notifier_list, &anv->panic_nb);
+	}
 
 	return 0;
 
@@ -3563,6 +3610,8 @@ static void apple_nvme_remove(struct platform_device *pdev)
 {
 	struct apple_nvme *anv = platform_get_drvdata(pdev);
 
+	if (anv->panic_nb.notifier_call)
+		atomic_notifier_chain_unregister(&panic_notifier_list, &anv->panic_nb);
 	if (anv->m5.registered)
 		apple_sleep_coproc_unregister(anv->dev);
 	if (apple_nvme_m5_fenced(anv)) {
@@ -4075,8 +4124,125 @@ static int apple_nvme_suspend(struct device *dev)
 	return ret;
 }
 
+/*
+ * Hibernation restore on post-M4 through a boot. The machine cold-booted since .freeze:
+ * the boot firmware restarted ANS, the boot stages kept it running, and the
+ * resume kernel adopted that session to read the image (its own queues, and
+ * its .freeze cleared CC.EN before jumping here). anv->rtk therefore
+ * describes a firmware instance that no longer exists, and the live session
+ * on the mailbox has never been adopted by this kernel. Unlike
+ * apple_nvme_can_adopt_rtkit(), accept a disabled controller: it was just
+ * disabled below, and RUN + BOOT_STATUS_OK + !CFS are what survive.
+ */
+static bool apple_nvme_can_adopt_restored_rtkit(struct apple_nvme *anv)
+{
+	u32 csts;
+
+	if (!(readl(anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL) &
+	      APPLE_ANS_COPROC_CPU_CONTROL_RUN) ||
+	    readl(anv->mmio_nvme + APPLE_ANS_BOOT_STATUS) != APPLE_ANS_BOOT_STATUS_OK)
+		return false;
+	csts = readl(anv->mmio_nvme + NVME_REG_CSTS);
+	if (csts & NVME_CSTS_CFS)
+		return false;
+	return !(readl(anv->mmio_nvme + NVME_REG_CC) & NVME_CC_ENABLE) &&
+	       !(csts & NVME_CSTS_RDY);
+}
+
+static int apple_nvme_restore_post_m4(struct apple_nvme *anv)
+{
+	struct apple_rtkit *rtk;
+	int ret;
+
+	guard(mutex)(&anv->disable_lock);
+	if (READ_ONCE(anv->quarantined))
+		return -EIO;
+	dev_dbg(anv->dev,
+		"hibernation restore: CPU_CONTROL=%#x BOOT_STATUS=%#x CC=%#x CSTS=%#x\n",
+		readl(anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL),
+		readl(anv->mmio_nvme + APPLE_ANS_BOOT_STATUS),
+		readl(anv->mmio_nvme + NVME_REG_CC),
+		readl(anv->mmio_nvme + NVME_REG_CSTS));
+
+	/*
+	 * Stop the controller first: until CC.EN is clear the firmware may
+	 * still fetch from the resume kernel's queues, whose memory is now
+	 * this kernel's. This is the owned-session reset path.
+	 */
+	ret = apple_nvme_disable_locked(anv, false);
+	if (ret)
+		return ret;
+
+	/*
+	 * Our firmware instance ended with the power-off. No shutdown
+	 * handshake: the new instance would receive it. Shared buffers are
+	 * retained as in apple_nvme_free_rtkit().
+	 */
+	apple_nvme_set_reset_ready(anv, false);
+	apple_rtkit_free_retaining_buffers(anv->rtk);
+	anv->rtk = NULL;
+	anv->owns_rtkit = false;
+
+	if (!apple_nvme_can_adopt_restored_rtkit(anv)) {
+		dev_err(anv->dev, "hibernation restore: no adoptable ANS session\n");
+		apple_nvme_quarantine(anv, -EIO);
+		return -EIO;
+	}
+
+	/* Publish admission before the initializer enables mailbox RX. */
+	anv->inherited_rtkit = true;
+	rtk = apple_rtkit_init_adopted(anv->dev, anv, NULL, 0,
+				       &apple_nvme_rtkit_ops);
+	if (IS_ERR(rtk)) {
+		ret = PTR_ERR(rtk);
+		dev_err(anv->dev, "hibernation restore: RTKit init failed: %d\n", ret);
+		apple_nvme_quarantine(anv, ret);
+		return ret;
+	}
+	anv->rtk = rtk;
+	ret = apple_rtkit_adopt_running(rtk);
+	if (ret) {
+		dev_err(anv->dev, "hibernation restore: RTKit adoption failed: %d\n", ret);
+		apple_nvme_quarantine(anv, ret);
+		return ret;
+	}
+	/* Owned: reset_work takes the live-session path, as after s2idle. */
+	anv->owns_rtkit = true;
+	apple_nvme_set_reset_ready(anv, true);
+	dev_info(anv->dev,
+		 "hibernation restore: adopted the boot loader's ANS session\n");
+	return 0;
+}
+
+static int apple_nvme_restore(struct device *dev)
+{
+	struct apple_nvme *anv = dev_get_drvdata(dev);
+	int ret;
+
+	/*
+	 * From the loading kernel (test_resume) the controller is as its
+	 * .freeze left it, disabled with the session kept: a resume.
+	 */
+	if (anv->hw->needs_ioq_registers && pm_hibernate_restored_cold()) {
+		ret = apple_nvme_restore_post_m4(anv);
+		if (ret)
+			return ret;
+	}
+	return apple_nvme_resume(dev);
+}
+
+/*
+ * freeze and poweroff disable the controller and keep the session, like
+ * suspend; thaw (image not written) is a resume. Only restore differs. The
+ * early resume restarts ANS only after a firmware-driven suspend idled it.
+ */
 static const struct dev_pm_ops apple_nvme_pm_ops = {
-	SYSTEM_SLEEP_PM_OPS(apple_nvme_suspend, apple_nvme_resume)
+	.suspend = pm_sleep_ptr(apple_nvme_suspend),
+	.resume = pm_sleep_ptr(apple_nvme_resume),
+	.freeze = pm_sleep_ptr(apple_nvme_suspend),
+	.thaw = pm_sleep_ptr(apple_nvme_resume),
+	.poweroff = pm_sleep_ptr(apple_nvme_suspend),
+	.restore = pm_sleep_ptr(apple_nvme_restore),
 	LATE_SYSTEM_SLEEP_PM_OPS(NULL, apple_nvme_resume_early)
 };
 
@@ -4158,6 +4324,7 @@ static const struct apple_nvme_hw apple_nvme_t6040_hw = {
 	.sleep_traced = true,
 	.sleep_flush_max_nsid = 1,
 	.sleep_shn = NVME_CC_SHN_MASK,
+	.panic_quiesce = true,
 	.quirks = NVME_QUIRK_NO_APST,
 };
 

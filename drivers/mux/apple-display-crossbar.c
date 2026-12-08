@@ -113,12 +113,15 @@ struct apple_dpxbar_hw {
 	bool t604x_dpin_atc;
 	/* power domain held only while an output is selected */
 	bool runtime_pm;
+	/* a firmware sleep resets the block: the tunable and each selection are written again */
+	bool restore_after_fw_sleep;
 	/* T8142 layout: a connection status still busy after its poll is only logged */
 	bool status_log_only;
 };
 
 struct apple_dpxbar {
 	struct device *dev;
+	struct mux_chip *chip;
 	const struct apple_dpxbar_hw *hw;
 	void __iomem *regs;
 	struct device *common_pd;
@@ -1605,6 +1608,7 @@ static int apple_dpxbar_probe(struct platform_device *pdev)
 	spin_lock_init(&dpxbar->lock);
 
 	dpxbar->dev = dev;
+	dpxbar->chip = mux_chip;
 	if (hw->ops == &apple_dpxbar_t8142_ops) {
 		ret = apple_dpxbar_domains(dev, dpxbar);
 		if (ret)
@@ -1744,7 +1748,23 @@ static int apple_dpxbar_resume(struct device *dev)
 	unsigned long restored = 0, flags;
 	unsigned int i;
 
-	if (xbar && xbar->hw->ops == &apple_dpxbar_t8142_ops && xbar->common_pd) {
+	if (!xbar)
+		return 0;
+
+	/* As at probe, then each output's route and clocks as its last selection set them. */
+	if (xbar->hw->restore_after_fw_sleep && pm_resume_via_firmware()) {
+		writel(xbar->hw->tunable, xbar->regs + UNK_TUNABLE);
+
+		for (i = 0; i < MUX_MAX; i++) {
+			int state = xbar->selected_dispext[i];
+
+			if (state < 0)
+				continue;
+			apple_dpxbar_set(&xbar->chip->mux[i], state);
+		}
+	}
+
+	if (xbar->hw->ops == &apple_dpxbar_t8142_ops && xbar->common_pd) {
 		unsigned long to_restore;
 		int ret = 0;
 
@@ -1771,7 +1791,7 @@ static int apple_dpxbar_resume(struct device *dev)
 		return 0;
 	}
 
-	if (!xbar || !xbar->t6030_dpin)
+	if (!xbar->t6030_dpin)
 		return 0;
 
 	spin_lock_irqsave(&xbar->lock, flags);
@@ -1848,6 +1868,7 @@ static const struct apple_dpxbar_hw apple_dpxbar_hw_t6000 = {
 	.tunable = 5,
 	.ops = &apple_dpxbar_ops,
 	.dpin_no_cycle_slip = true,
+	.restore_after_fw_sleep = true,
 };
 
 static const struct apple_dpxbar_hw apple_dpxbar_hw_t6020 = {

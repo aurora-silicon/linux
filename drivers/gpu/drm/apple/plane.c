@@ -389,7 +389,6 @@ static bool apple_plane_is_scaled(const struct apple_dcp *target,
 }
 
 static int apple_plane_check_scaled(struct apple_dcp *target,
-				    struct drm_plane *plane,
 				    struct drm_plane_state *new_plane_state,
 				    const struct drm_crtc_state *crtc_state,
 				    struct drm_atomic_commit *commit)
@@ -398,6 +397,9 @@ static int apple_plane_check_scaled(struct apple_dcp *target,
 	const struct drm_display_mode *phys = dcp_crtc_phys_mode(crtc_state);
 	struct dcp_scale_limits lim = dcp_scale_limits_for_mode(target, phys);
 	struct drm_rect src;
+	unsigned int scaling_mode =
+		dcp_commit_scaling_mode(target, new_plane_state->crtc, commit);
+	struct dcp_scale_viewport vp;
 	struct dcp_rect src_rect, phys_dst;
 	int ret;
 
@@ -413,42 +415,22 @@ static int apple_plane_check_scaled(struct apple_dcp *target,
 		.h = drm_rect_height(&src),
 	};
 
-	if (to_apple_plane(plane)->indicator) {
-		/* The indicator's own inset (dcp_ind_geometry() puts it at y). */
-		u32 margin = new_plane_state->crtc_y > 0 ? new_plane_state->crtc_y : 0;
-		u32 x = phys->hdisplay > src_rect.w + margin ?
-			phys->hdisplay - src_rect.w - margin : 0;
-		u32 y = phys->vdisplay > src_rect.h + margin ?
-			margin : 0;
+	ret = dcp_scale_compute_viewport(crtc_state->mode.hdisplay,
+					 crtc_state->mode.vdisplay,
+					 phys->hdisplay, phys->vdisplay,
+					 scaling_mode, &vp);
+	if (ret)
+		return ret;
 
-		phys_dst = (struct dcp_rect){
-			.x = x,
-			.y = y,
-			.w = src_rect.w,
-			.h = src_rect.h,
-		};
-	} else {
-		unsigned int scaling_mode =
-			dcp_commit_scaling_mode(target, new_plane_state->crtc, commit);
-		struct dcp_scale_viewport vp;
-
-		ret = dcp_scale_compute_viewport(crtc_state->mode.hdisplay,
-						 crtc_state->mode.vdisplay,
-						 phys->hdisplay, phys->vdisplay,
-						 scaling_mode, &vp);
-		if (ret)
-			return ret;
-
-		ret = dcp_scale_map_dst_rect(&vp, crtc_state->mode.hdisplay,
-					     crtc_state->mode.vdisplay,
-					     new_plane_state->dst.x1,
-					     new_plane_state->dst.y1,
-					     new_plane_state->dst.x2,
-					     new_plane_state->dst.y2,
-					     &phys_dst);
-		if (ret)
-			return ret;
-	}
+	ret = dcp_scale_map_dst_rect(&vp, crtc_state->mode.hdisplay,
+				     crtc_state->mode.vdisplay,
+				     new_plane_state->dst.x1,
+				     new_plane_state->dst.y1,
+				     new_plane_state->dst.x2,
+				     new_plane_state->dst.y2,
+				     &phys_dst);
+	if (ret)
+		return ret;
 
 	ret = dcp_scale_validate_hw_rect(&src_rect, &phys_dst,
 					 phys->hdisplay, phys->vdisplay, &lim);
@@ -537,17 +519,17 @@ static int apple_plane_atomic_check(struct drm_plane *plane,
 	     fb->width != crtc_state->mode.hdisplay || fb->height != crtc_state->mode.vdisplay))
 		return -EINVAL;
 
-	scaled = apple_plane_is_scaled(target, crtc_state);
-
-	if (to_apple_plane(plane)->indicator && fb &&
-	    crtc_state->mode.hdisplay > 0) {
-		/* Keep the right inset equal to the top one across mode width changes. */
-		int target_x = crtc_state->mode.hdisplay -
-			       (int)new_plane_state->crtc_w -
-			       max(new_plane_state->crtc_y, 0);
-
-		new_plane_state->crtc_x = target_x > 0 ? target_x : 0;
+	/* Indicator coordinates always refer to native scanout, including in a scaled mode. */
+	if (to_apple_plane(plane)->indicator && target) {
+		ret = dcp_indicator_check_plane(target, new_plane_state, crtc_state, false);
+		if (ret || !new_plane_state->visible)
+			return ret;
+		return apple_plane_get_fb_layout(new_plane_state->fb,
+					apple_plane_element_geometry(new_plane_state->crtc),
+					layouts, &buf_size);
 	}
+
+	scaled = apple_plane_is_scaled(target, crtc_state);
 
 	/*
 	 * DCP limits downscaling to 2x and upscaling to 4x. Attempting to
@@ -578,7 +560,7 @@ static int apple_plane_atomic_check(struct drm_plane *plane,
 		return 0;
 
 	if (scaled)
-		return apple_plane_check_scaled(target, plane, new_plane_state,
+		return apple_plane_check_scaled(target, new_plane_state,
 						crtc_state, commit);
 
 	/*
@@ -1367,7 +1349,7 @@ struct drm_plane *apple_plane_init_v26_6(struct drm_device *dev,
 					   possible_crtcs, &apple_plane_funcs,
 					   dcp_primary_formats_v26_6,
 					   ARRAY_SIZE(dcp_primary_formats_v26_6),
-					   format_modifiers_no_ix,
+					   format_modifiers,
 					   DRM_PLANE_TYPE_PRIMARY, NULL);
 	if (IS_ERR(plane))
 		return ERR_CAST(plane);

@@ -685,6 +685,17 @@
 };
 
 /*
+ * Unlike the T8132 laptops (which place dart_apcie0 above 1 TiB via
+ * apple,dma-range), J773g keeps dart_apcie0 in the default low aperture,
+ * within the 36-bit IOVA limit enforced by apple-piodma's 4-word request
+ * packet (APPLE_PIODMA_PACKET_MASK in drivers/dma/apple-piodma.c)
+ * regardless of apple,address-bits = <42>.
+ */
+&apcie0_piodma {
+	status = "okay";
+};
+
+/*
  * The radio's CLKREQ# (ADT /arm-io/apcie/pci-bridge0 function-clkreq, AP GPIO
  * 160). A deep sleep takes the pin's setup with it, and the host gives it back
  * before it sets this port up again.
@@ -699,6 +710,16 @@
 
 #include "hwmon-common.dtsi"
 #include "hwmon-mini.dtsi"
+#include "t8132-j773g-hwmon-rails.dtsi"
+
+/*
+ * ADT /arm-io/aon-ptd ptd_data_table entry "IFtb" (ver=1, start=0x56,
+ * slots=4). On desktop J773g this record reports the 12 V main rail
+ * voltage and live system power through the fourth (peek) aperture.
+ */
+&aon_ptd {
+	apple,battery-record = <0x49467462 1 0x56 4>;
+};
 
 /*
  * The PMGR domains of the USB-C ports this board wires beyond ATC0/ATC1, as
@@ -734,6 +755,26 @@
 
 &avd {
 	status = "okay";
+};
+
+/* The SMC's wake reasons (J773g ADT, smc-pmu event_name-bitN). */
+&smc {
+	apple,wake-reasons = <0 12 13 40 41 42 43 48>;
+	apple,wake-reason-names = "pwrbtn", "enet", "wifibt", "USB-C_plug",
+				  "USB2_plug", "USB2_wake", "aupo", "rtc";
+};
+
+/*
+ * The low-power profile holds PHPC (live under Linux on J773g; PZC0/PZC1
+ * read 0) at the boot loader's apple,low-power-mw (9000 mW from the J773g
+ * ADT). A GPU load takes the limit on the GPU's budget first.
+ */
+&clpc {
+	apple,smc = <&smc>;
+	apple,power-key-id = "PHPC";
+	apple,low-power-gpu-cap;
+	/* Tell the SMC when the low-power platform profile is on. */
+	apple,low-power-smc-notice;
 };
 
 /* Deep sleep, wired as on the J713. */

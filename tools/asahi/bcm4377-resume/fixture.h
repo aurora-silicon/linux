@@ -56,7 +56,7 @@ static void bacpy(bdaddr_t *a,const bdaddr_t *b) { *a=*b; }
 static int bacmp(const bdaddr_t *a,const bdaddr_t *b) { return memcmp(a,b,6); }
 struct bcm4377_data;
 struct firmware { const unsigned char *data; int size; };
-struct hci_dev { struct bcm4377_data *data; unsigned int flags; unsigned short acl_mtu,le_mtu; void *req_workqueue,*workqueue; struct work_struct power_on,cmd_sync_work,cmd_work; struct delayed_work cmd_timer,ncmd_timer; int req_lock,cmd_cnt,suspend_state,wake_reason,wake_addr_type; bdaddr_t wake_addr; int *req_skb; void (*reset)(struct hci_dev*); bdaddr_t setup_addr,public_addr,bdaddr; };
+struct hci_dev { struct bcm4377_data *data; unsigned int flags; unsigned short acl_mtu,le_mtu; void *req_workqueue,*workqueue; struct work_struct power_on,cmd_sync_work,cmd_work; struct delayed_work cmd_timer,ncmd_timer,power_off; int req_lock,cmd_cnt,suspend_state,wake_reason,wake_addr_type; bdaddr_t wake_addr; int *req_skb; void (*reset)(struct hci_dev*); bdaddr_t setup_addr,public_addr,bdaddr; };
 struct ring { bool enabled; };
 struct pci_dev {
 	int irq, dev;
@@ -66,7 +66,7 @@ struct device { struct pci_dev *pci; };
 struct bcm4377_hw { unsigned int id; int (*send_calibration)(struct bcm4377_data*); int (*send_ptb)(struct bcm4377_data*,const struct firmware*); };
 struct bcm4377_data {
  struct hci_dev *hdev; struct pci_dev *pdev; struct bcm4377_hw *hw;
-	bool wake_armed, quiesced, dark_held, needs_reset, cal_needed, cal_loaded;
+	bool wake_armed, quiesced, hci_quiesced, unquiesce_pending, dark_held, needs_reset, cal_needed, cal_loaded;
 	bool irq_blocked, own_reset, rom_ready, windows_reset, reset_with_pci_lock, power_lost_booting;
 	bool setup_retry_used, setup_retry_pending, setup_retry_blocked;
 	struct delayed_work setup_retry_work;
@@ -121,7 +121,13 @@ static int bcm4377_pci_reset(struct bcm4377_data *b)
 	b->needs_reset = false;
 	return 0;
 }
-static int bcm4377_hci_open_rings(struct bcm4377_data *b) { open_count++;return rings_error; }
+static bool open_rings_saw_unquiesce_pending;
+static int bcm4377_hci_open_rings(struct bcm4377_data *b)
+{
+	open_rings_saw_unquiesce_pending = b->unquiesce_pending;
+	open_count++;
+	return rings_error;
+}
 static int mod_delayed_work(int wq,struct delayed_work *w,int delay) { w->work.queued=1;return 1; }
 static int queue_work(void *wq,struct work_struct *w) { w->queued=1;queued_count++;return 1; }
 
@@ -141,9 +147,9 @@ static bool firmware_resume, dark_wake;
 static bool pm_resume_via_firmware(void) { return firmware_resume; }
 static bool pm_dark_wake(void) { return dark_wake; }
 
-static void bcm4377_queue_rebind(struct bcm4377_data *b, const char *why)
+static void bcm4377_queue_rebind(struct bcm4377_data *b, const char *why, bool failure)
 {
-	assert(b == active && why);
+	assert(b == active && why && failure);
 	rebind_count++;
 }
 static bool of_machine_is_compatible(const char *s) {assert(!strcmp(s,"apple,j493"));return board_j493;}
@@ -187,14 +193,18 @@ static bool cancel_work_sync(struct work_struct *w)
 	return pending;
 }
 static void cancel_delayed_work_sync(struct delayed_work *w) {if(w==&active->hdev->cmd_timer){timer_fences++;if(old_timeout_at_fence){old_timeout_at_fence=false;hci_cmd_timeout(&w->work);}}w->work.queued=0;}
+static bool flush_delayed_work(struct delayed_work *w) { flush_work(&w->work); return false; }
 #define disable_delayed_work_sync cancel_delayed_work_sync
 static struct pci_dev *to_pci_dev(struct device *d) {return d->pci;}
 static void *pci_get_drvdata(struct pci_dev *p) {return p->data;}
 static unsigned int unquiesces;
+/* bcm4377_hci_close() may quiesce the firmware while a recovery request
+ * is still queued; controls.c increments in_close around every close. */
+static int in_close;
 static void iowrite32(int val, void *addr)
 {
 	if (val == BCM4377_BAR0_SLEEP_CONTROL_QUIESCE) {
-		assert(!request.fn && !active->resume_work.queued && !active_running);
+		assert(in_close || (!request.fn && !active->resume_work.queued && !active_running));
 		quiesces++;
 	} else if (val == BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE) {
 		unquiesces++;
@@ -273,6 +283,12 @@ static int pci_reset_function_locked(struct pci_dev *p)
 }
 
 static void msleep(unsigned int ms) { assert(ms == 100); }
+static unsigned int unquiesce_waits;
+static void usleep_range(unsigned long min, unsigned long max)
+{
+	assert(min >= 1000 && min <= max && max <= 10000);
+	unquiesce_waits++;
+}
 static u32 ioread32(void *addr)
 {
 	if (addr == rom_regs + BCM4377_BAR2_BOOTSTAGE ||

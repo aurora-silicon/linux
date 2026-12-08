@@ -251,6 +251,12 @@ impl Drop for OuterClaim<'_> {
 }
 
 impl Port {
+    /// Moves the memory-demand provider out, for the port that replaces this one.
+    pub(super) fn take_demand(&self) -> super::power::Demand {
+        self.demand.set_active(false);
+        self.demand.take()
+    }
+
     pub(super) fn new(
         demand: super::power::Demand,
         feed: Arc<super::feed::Feed>,
@@ -1242,6 +1248,11 @@ impl Port {
     /// touching CLPC demand.
     pub(super) fn reopen_direct_admission(&self) {
         self.effort_full.store(true, Ordering::SeqCst);
+    }
+
+    /// Reports live GPU power draw in mW to the CLPC low-power loop.
+    pub(super) fn set_power_mw(&self, power_mw: u32) {
+        self.demand.set_power_mw(power_mw);
     }
 
     /// The power in mW the low-power profile allows the GPU's power budget, 0 for no limit.

@@ -5547,12 +5547,22 @@ static s32 brcmf_cfg80211_resume(struct wiphy *wiphy)
 		   ifp->vif->wdev.iftype == NL80211_IFTYPE_STATION &&
 		   test_bit(BRCMF_VIF_STATUS_READY, &ifp->vif->sme_state)) {
 		u32 pm_mode;
+		int pm_err;
 		bool pending, was_canceling;
 
 		/* Keep the configured power mode across wireless reinitialization. */
-		err = brcmf_fil_cmd_int_get(ifp, BRCMF_C_GET_PM, &pm_mode);
-		if (err)
+		pm_err = brcmf_fil_cmd_int_get(ifp, BRCMF_C_GET_PM, &pm_mode);
+		if (pm_err) {
+			if (!cfg->radio_downed) {
+				err = pm_err;
+				goto out;
+			}
+			err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_UP, 1);
+			if (!err)
+				cfg->radio_downed = false;
+			err = err ?: pm_err;
 			goto out;
+		}
 		/*
 		 * DOWN ends any firmware join. Ignore that join's events from here,
 		 * and let the next connect admit a replacement only once none is
@@ -5585,9 +5595,26 @@ static s32 brcmf_cfg80211_resume(struct wiphy *wiphy)
 		err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_UP, 1);
 		if (err)
 			goto out;
+		cfg->radio_downed = false;
 		err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_PM, pm_mode);
 		brcmf_dbg(CONN, "wireless reinit pm=%u result=%d\n", pm_mode,
 			  err);
+	} else if (cfg->radio_downed) {
+		u32 pm_mode;
+		int pm_err;
+
+		pm_err = brcmf_fil_cmd_int_get(ifp, BRCMF_C_GET_PM, &pm_mode);
+		err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_UP, 1);
+		if (err)
+			goto out;
+		cfg->radio_downed = false;
+		if (!pm_err) {
+			err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_PM, pm_mode);
+			brcmf_dbg(CONN, "wireless radio up pm=%u result=%d\n", pm_mode,
+				  err);
+		} else {
+			err = pm_err;
+		}
 	}
 out:
 	cfg->suspended = false;
@@ -5805,6 +5832,17 @@ static s32 brcmf_cfg80211_suspend(struct wiphy *wiphy,
 		}
 		/* Configure MPC */
 		brcmf_set_mpc(ifp, 1);
+
+		/*
+		 * Bring the firmware radio down when sleeping without WoWLAN
+		 * so an un-aborted background scan cannot keep emitting events
+		 * or assert the host wake line across S2R commit. Record this
+		 * so brcmf_cfg80211_resume() brings the radio back up for any
+		 * interface type (including non-station s2idle).
+		 */
+		cfg->radio_downed = false;
+		if (!brcmf_fil_cmd_int_set(ifp, BRCMF_C_DOWN, 1))
+			cfg->radio_downed = true;
 
 	} else if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_WOWL)) {
 		/* Configure WOWL parameters */
