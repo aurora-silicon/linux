@@ -54,6 +54,7 @@
 		mboxes = <&dcpext2_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcpext2_dart 23>;
+		apple,hdcp-channels = <11 12>;
 		/*
 		 * PMGR bandwidth agent scratch: the bwr-agent the ADT dispext2
 		 * function-bw_req_interrupt0 (0x90) names, 0x20000 + 5 * 0x4000.

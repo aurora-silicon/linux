@@ -34,6 +34,30 @@
 		enable-active-high;
 	};
 
+	/*
+	 * The speaker: the AOP audio component's speaker back-end (DAI 3) to
+	 * the SN012776. Its playback waits for a protection lease (macaudio).
+	 */
+	sound: sound {
+		compatible = "apple,j773g-macaudio", "apple,macaudio";
+		model = "Mac mini J773g";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		dai-link@0 {
+			reg = <0>;
+			link-name = "Speaker";
+
+			cpu {
+				sound-dai = <&aop_audio 3>;
+			};
+
+			codec {
+				sound-dai = <&speaker>;
+			};
+		};
+	};
+
 	/* The headphone jack, a card of its own as on the J773s. */
 	sound_jack: sound-jack {
 		compatible = "apple,j773-macaudio-jack", "apple,macaudio";
@@ -351,14 +375,15 @@
 };
 
 /*
- * No internal microphones (ADT iop-audio-controller has no audio-hp), so
- * override the microphone DMA and expose only the headphone jack (ADMAC1
- * base-ns TX2/RX2, ADT audio-codec-output and audio-codec-input).
+ * No internal microphones (ADT iop-audio-controller has no audio-hp): expose
+ * the speaker stream ("spkr" on base-ns ADMAC1 channel 0; ADT audio-speaker
+ * has no RX channel, so no "sense") and the headphone jack ("cout"/"cin" on
+ * channels 4 and 5, ADT audio-codec-output and audio-codec-input).
  */
 &aop_audio {
-	dmas = <&admac1 4>, <&admac1 5>;
-	dma-names = "cout", "cin";
-	apple,chassis-name = "J773";
+	dmas = <&admac1 0>, <&admac1 4>, <&admac1 5>;
+	dma-names = "spkr", "cout", "cin";
+	apple,chassis-name = "J773g";
 	apple,machine-kind = "Mac mini";
 };
 
@@ -373,8 +398,8 @@
 
 /*
  * The SN012776 speaker amp (ADT /arm-io/i2c3/audio-speaker at 0x38, mono,
- * speaker-protection 0): interrupt on AP GPIO 14, level low. Disabled
- * until the speaker has a sound card and a protection profile.
+ * speaker-protection 0): interrupt on AP GPIO 14, level low, held in
+ * hardware shutdown until the sound card enables it under a protection lease.
  */
 &i2c3 {
 	status = "okay";
@@ -386,11 +411,10 @@
 		apple,sdz-group-fail-closed;
 		apple,deferred-shutdown;
 		#sound-dai-cells = <0>;
-		sound-name-prefix = "Speaker";
+		/* Mono speaker controls go unprefixed in macaudio. */
 		interrupts-extended = <&pinctrl_ap 14 IRQ_TYPE_LEVEL_LOW>;
 		ti,imon-slot-no = <0>;
 		ti,vmon-slot-no = <2>;
-		status = "disabled";
 	};
 };
 
@@ -475,6 +499,13 @@
 					};
 				};
 
+				port@2 {
+					reg = <2>;
+					typec3_connector_tbt: endpoint {
+						remote-endpoint = <&usb4_3_acio_tbt>;
+					};
+				};
+
 				port@3 {
 					reg = <3>;
 					typec3_dcpext1: endpoint {
@@ -531,18 +562,22 @@
 };
 
 /*
- * The two front USB-C ports: an on-board USB2 hub (Apple 05ac:800b, firmware
- * on spi3) on raw USB2 root port 1 of ATC2's controller (ADT usb-drd2), with
- * no port controller. The PHY only enters USB3 mode from a Type-C mode
- * switch, so the hub runs at high speed. The hub child tells dwc3-apple the
- * controller is a host from probe on; the graph link from the PHY's USB3 port
- * to the controller's SuperSpeed port is how the PHY finds that fixed hub
- * and keeps its USB2 path up without a cable event (no SuperSpeed data path
- * is described). The hub's reset and SPI-flash output-enable lines (ADT
- * usb3hub_rst, usb3hub_flash_oe) are AP GPIOs; the boot loader leaves both
- * high, as does macOS, and the hub runs with them high.
+ * The two front USB-C ports: an on-board hub (firmware on spi3) on ATC2's
+ * controller (ADT usb-drd2), with no port controller. Its USB2 half (Apple
+ * 05ac:800b) is on raw xHCI port 1, its SuperSpeed half (05ac:800c) on raw
+ * port 2, which ATC2's PHY carries on its lanes. The hub children tell
+ * dwc3-apple the controller is a host from probe on; the graph link from the
+ * PHY's USB3 port to the controller's SuperSpeed port is how the PHY finds
+ * that fixed hub and keeps its USB2 path up without a cable event. The lane
+ * configuration and plug orientation are the ADT atc-phy2's atc-lane-config
+ * and atc-plug-orientation: with them the PHY runs USB3 on lane 0, unswapped,
+ * from probe on, as macOS does. The hub's reset and SPI-flash output-enable
+ * lines (ADT usb3hub_rst, usb3hub_flash_oe) are AP GPIOs; the boot loader
+ * leaves both high, as does macOS, and the hub runs with them high.
  */
 &atcphy2 {
+	apple,lane-config = <2 0>;
+	apple,plug-orientation = <1>;
 	status = "okay";
 
 	ports {
@@ -568,6 +603,10 @@
 
 &dwc3_2 {
 	dr_mode = "host";
+	/* The hub's SuperSpeed half links at 10 Gb/s on macOS. */
+	maximum-speed = "super-speed-plus";
+	phys = <&atcphy2 PHY_TYPE_USB2>, <&atcphy2 PHY_TYPE_USB3>;
+	phy-names = "usb2-phy", "usb3-phy";
 	#address-cells = <1>;
 	#size-cells = <0>;
 	status = "okay";
@@ -575,6 +614,11 @@
 	hub@1 {
 		compatible = "usb5ac,800b";
 		reg = <1>;
+	};
+
+	hub@2 {
+		compatible = "usb5ac,800c";
+		reg = <2>;
 	};
 
 	ports {
@@ -641,6 +685,17 @@
 };
 
 /*
+ * Unlike the T8132 laptops (which place dart_apcie0 above 1 TiB via
+ * apple,dma-range), J773g keeps dart_apcie0 in the default low aperture,
+ * within the 36-bit IOVA limit enforced by apple-piodma's 4-word request
+ * packet (APPLE_PIODMA_PACKET_MASK in drivers/dma/apple-piodma.c)
+ * regardless of apple,address-bits = <42>.
+ */
+&apcie0_piodma {
+	status = "okay";
+};
+
+/*
  * The radio's CLKREQ# (ADT /arm-io/apcie/pci-bridge0 function-clkreq, AP GPIO
  * 160). A deep sleep takes the pin's setup with it, and the host gives it back
  * before it sets this port up again.
@@ -655,6 +710,16 @@
 
 #include "hwmon-common.dtsi"
 #include "hwmon-mini.dtsi"
+#include "t8132-j773g-hwmon-rails.dtsi"
+
+/*
+ * ADT /arm-io/aon-ptd ptd_data_table entry "IFtb" (ver=1, start=0x56,
+ * slots=4). On desktop J773g this record reports the 12 V main rail
+ * voltage and live system power through the fourth (peek) aperture.
+ */
+&aon_ptd {
+	apple,battery-record = <0x49467462 1 0x56 4>;
+};
 
 /*
  * The PMGR domains of the USB-C ports this board wires beyond ATC0/ATC1, as
@@ -690,6 +755,26 @@
 
 &avd {
 	status = "okay";
+};
+
+/* The SMC's wake reasons (J773g ADT, smc-pmu event_name-bitN). */
+&smc {
+	apple,wake-reasons = <0 12 13 40 41 42 43 48>;
+	apple,wake-reason-names = "pwrbtn", "enet", "wifibt", "USB-C_plug",
+				  "USB2_plug", "USB2_wake", "aupo", "rtc";
+};
+
+/*
+ * The low-power profile holds PHPC (live under Linux on J773g; PZC0/PZC1
+ * read 0) at the boot loader's apple,low-power-mw (9000 mW from the J773g
+ * ADT). A GPU load takes the limit on the GPU's budget first.
+ */
+&clpc {
+	apple,smc = <&smc>;
+	apple,power-key-id = "PHPC";
+	apple,low-power-gpu-cap;
+	/* Tell the SMC when the low-power platform profile is on. */
+	apple,low-power-smc-notice;
 };
 
 /* Deep sleep, wired as on the J713. */
@@ -768,3 +853,56 @@
 };
 
 #include "t8132-j713-j715-dpaudio.dtsi"
+#include "t8132-j773g-atcphy-tunables.dtsi"
+#include "t8132-j713-usb4.dtsi"
+#include "t8132-j713-usb4-tunables.dtsi"
+#include "t8132-j773g-usb4-tunables.dtsi"
+
+/*
+ * Rear port 3 (USB-C Back Right, hpm3, ATC3) USB4/Thunderbolt host router
+ * (ADT acio3 / apciec3). ACIO0 and ACIO1 come from t8132-j713-usb4.dtsi.
+ */
+/ {
+	aliases {
+		usb4-3-acio = &usb4_3_acio;
+		usb4-3-nhi = &usb4_3_nhi;
+		usb4-3-pcie-adapter = &usb4_3_acio;
+	};
+};
+
+&ps_atc3_pcie {
+	status = "okay";
+};
+
+&ps_atc3_cio {
+	status = "okay";
+};
+
+&ps_atc3_cio_pcie {
+	status = "okay";
+};
+
+&ps_atc3_cio_usb {
+	status = "okay";
+};
+
+&usb4_3_mbox {
+	status = "okay";
+};
+
+&usb4_3_acio {
+	status = "okay";
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/* 1: USB4 port */
+		port@1 {
+			reg = <1>;
+			usb4_3_acio_tbt: endpoint {
+				remote-endpoint = <&typec3_connector_tbt>;
+			};
+		};
+	};
+};

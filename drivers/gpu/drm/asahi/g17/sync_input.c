@@ -87,9 +87,10 @@ static bool scope_seen(struct dma_fence *const *expanded, size_t count,
 }
 
 /* Called without the device mutex: status polling may run fence callbacks. */
-static int collect_fences(struct dma_fence *head,
-			  struct asahi_g17_fence_leaf *out, size_t capacity,
-			  bool coalesce_contexts)
+static noinline_for_stack int
+collect_container_fences(struct dma_fence *head,
+			 struct asahi_g17_fence_leaf *out, size_t capacity,
+			 bool coalesce_contexts)
 {
 	struct dma_fence *pending[128];
 	struct dma_fence *expanded[8] = {};
@@ -225,6 +226,21 @@ static int collect_fences(struct dma_fence *head,
 		return error;
 	}
 	return count;
+}
+
+static int collect_fences(struct dma_fence *head,
+			  struct asahi_g17_fence_leaf *out, size_t capacity,
+			  bool coalesce_contexts)
+{
+	size_t count = 0;
+	int error;
+
+	if (dma_fence_is_container(head) || asahi_g17_is_scope(head))
+		return collect_container_fences(head, out, capacity, coalesce_contexts);
+
+	/* The caller already owns head; only the returned leaf needs a reference. */
+	error = collect_leaf(head, out, capacity, &count, coalesce_contexts);
+	return error ? error : (int)count;
 }
 
 int asahi_g17_collect_fences(struct dma_fence *head,

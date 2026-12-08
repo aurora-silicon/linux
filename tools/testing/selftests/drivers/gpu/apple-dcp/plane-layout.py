@@ -66,7 +66,6 @@ def unit(root, ref=None, mutation=None, callback_ref=None):
         scale_header, count = re.subn(pattern, lambda match: after, scale_header)
         if count != 1:
             raise RuntimeError(mutation + ': NOT_APPLIED')
-    ind_header = read(root, 'drivers/gpu/drm/apple/dcp-indicator.h', ref) if has_scaling else ''
     prefix = r'''
 #include <assert.h>
 #include <errno.h>
@@ -199,6 +198,19 @@ static void drm_rect_fp_to_int(struct drm_rect *dst,const struct drm_rect *src) 
                  'int drm_rect_calc_vscale('):
         prefix += block(rect_core, name) + '\n'
     prefix += r'''
+static unsigned int host_indicator_checks;
+static int dcp_indicator_check_plane(struct apple_dcp *dcp, struct drm_plane_state *state,
+                                     struct drm_crtc_state *crtc, bool start)
+{
+    assert(dcp == &host_dcp_inst && !start);
+    host_indicator_checks++;
+    state->crtc_x = (crtc->adjusted_mode.hdisplay - state->fb->width) / 2;
+    state->crtc_y = 0;
+    state->dst = (struct drm_rect){state->crtc_x, 0, state->crtc_x + state->fb->width,
+                                  state->fb->height};
+    state->visible = true;
+    return 0;
+}
 static int last_min_scale, last_max_scale;
 static int drm_atomic_helper_check_plane_state(struct drm_plane_state *s,struct drm_crtc_state *c,int min,int max,bool pos,bool disable) {
  int hscale, vscale;
@@ -253,8 +265,9 @@ static int drm_atomic_helper_check_plane_state(struct drm_plane_state *s,struct 
         prefix += '#define HAS_EG_CALLBACK 0\n#define HAS_FB_EXTENT 0\n'
     if has_scaling:
         prefix += '#define DCP_SCALE_HOST 1\n#define HAS_HW_SCALING 1\n'
-        prefix += '\n'.join(line for line in ind_header.splitlines()
-                            if re.match(r'#define DCP_INDICATOR_MARGIN\s', line)) + '\n'
+        prefix += '#define HAS_NATIVE_INDICATOR %d\n' % ('dcp_indicator_check_plane(' in plane)
+        # The indicator's inset is its own crtc_y (dcp_ind_geometry()); the cases use 12.
+        prefix += '#define IND_INSET 12\n'
         prefix += scale_header + '\n'
         prefix += r'''
 static const struct drm_display_mode *dcp_crtc_phys_mode(const struct drm_crtc_state *cs) {
@@ -544,6 +557,28 @@ int main(int argc,char **argv) {
   state.base.dst=(struct drm_rect){0,0,60,60};
   assert(check()==-EINVAL);
 
+#if HAS_NATIVE_INDICATOR
+  /* The reserved plane delegates to the native renderer in scaled and native modes. */
+  init(&fmt_XRGB8888,48,48,DRM_FORMAT_MOD_LINEAR);
+  host_scaling_enabled=true;host_crtc.dcp=&host_dcp_pdev;host_plane.indicator=true;
+  crtc_state.mode=(struct drm_display_mode){.hdisplay=2048,.vdisplay=1332};
+  crtc_state.adjusted_mode=(struct drm_display_mode){.hdisplay=2560,.vdisplay=1664};
+  state.base.crtc_x=0;state.base.crtc_y=0;state.base.crtc_w=48;state.base.crtc_h=48;
+  state.base.src=(struct drm_rect){0,0,48<<16,48<<16};
+  state.base.dst=(struct drm_rect){0,0,48,48};
+  assert(check()==0);
+  assert(host_indicator_checks==1);
+  assert(state.base.crtc_x==(2560-48)/2);
+  update();
+  assert(state.dst_rect.x==(2560-48)/2&&state.dst_rect.y==0);
+  assert(state.dst_rect.w==48&&state.dst_rect.h==48);
+
+  crtc_state.mode=crtc_state.adjusted_mode;
+  assert(check()==0);
+  assert(host_indicator_checks==2);
+  assert(state.base.crtc_x==(2560-48)/2);
+  puts("PASS scaled plane geometry, viewport mapping, and native indicator placement");
+#else
   /* Camera privacy indicator stays anchored top-right across 0.80x -> native round-trip. */
   init(&fmt_XRGB8888,48,48,DRM_FORMAT_MOD_LINEAR);
   host_scaling_enabled=true;host_crtc.dcp=&host_dcp_pdev;host_plane.indicator=true;
@@ -553,17 +588,29 @@ int main(int argc,char **argv) {
   state.base.src=(struct drm_rect){0,0,48<<16,48<<16};
   state.base.dst=(struct drm_rect){1988,12,2036,60};
   assert(check()==0);
-  assert(state.base.crtc_x==2048-48-DCP_INDICATOR_MARGIN);
+  assert(state.base.crtc_x==2048-48-IND_INSET);
   update();
-  assert(state.dst_rect.x==2560-48-DCP_INDICATOR_MARGIN&&state.dst_rect.y==DCP_INDICATOR_MARGIN&&state.dst_rect.w==48&&state.dst_rect.h==48);
+  assert(state.dst_rect.x==2560-48-IND_INSET&&state.dst_rect.y==IND_INSET&&state.dst_rect.w==48&&state.dst_rect.h==48);
 
   /* Return to native 2560x1664 (scaled == false): crtc_x must re-anchor back to 2500. */
   crtc_state.mode=(struct drm_display_mode){.hdisplay=2560,.vdisplay=1664};
   crtc_state.adjusted_mode=(struct drm_display_mode){.hdisplay=2560,.vdisplay=1664};
   state.base.dst=(struct drm_rect){state.base.crtc_x,12,state.base.crtc_x+48,60};
   assert(check()==0);
-  assert(state.base.crtc_x==2560-48-DCP_INDICATOR_MARGIN);
+  assert(state.base.crtc_x==2560-48-IND_INSET);
+
+  /* A DPI-scaled inset (9 px) is kept on the right as on the top, scaled or not. */
+  state.base.crtc_y=9;state.base.dst=(struct drm_rect){state.base.crtc_x,9,state.base.crtc_x+48,57};
+  assert(check()==0);
+  assert(state.base.crtc_x==2560-48-9);
+  crtc_state.mode=(struct drm_display_mode){.hdisplay=2048,.vdisplay=1332};
+  state.base.dst=(struct drm_rect){1991,9,2039,57};
+  assert(check()==0);
+  assert(state.base.crtc_x==2048-48-9);
+  update();
+  assert(state.dst_rect.x==2560-48-9&&state.dst_rect.y==9);
   puts("PASS scaled plane geometry, viewport mapping, and indicator re-anchoring");
+#endif
 #else
   puts("SKIP no hardware scaling helpers");
 #endif
@@ -641,8 +688,8 @@ MUTATIONS = {
                                 'if (((u64)dst_w > (u64)src_w * 4 || (u64)dst_h > (u64)src_h * 4 ||\n\t    (u64)src_w > (u64)dst_w * 2 || (u64)src_h > (u64)dst_h * 2) && false)'),
     'scaled-plane-check-skipped': ('if (scaled)\n\t\treturn apple_plane_check_scaled(',
                                    'if (scaled && false)\n\t\treturn apple_plane_check_scaled('),
-    'indicator-reanchor-skipped': ('if (to_apple_plane(plane)->indicator && fb &&\n\t    crtc_state->mode.hdisplay > 0)',
-                                   'if (to_apple_plane(plane)->indicator && fb &&\n\t    crtc_state->mode.hdisplay > 0 && scaled)'),
+    'indicator-reanchor-skipped': ('if (to_apple_plane(plane)->indicator && target)',
+                                   'if (to_apple_plane(plane)->indicator && target && false)'),
     'scaled-dst-update-ignored': ('new_state->dst_rect = new_state->has_scaled_dst ?',
                                   'new_state->dst_rect = (new_state->has_scaled_dst && false) ?'),
     'scale-header-none-as-aspect': ('case DRM_MODE_SCALE_NONE:\n\t\tif (virt_w != phys_w || virt_h != phys_h)\n\t\t\treturn -EINVAL;',

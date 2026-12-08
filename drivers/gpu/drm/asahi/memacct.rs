@@ -679,7 +679,7 @@ impl Drop for WindowShare {
 }
 
 /// The held bytes past which idle backing is evicted, for `total_ram` bytes of RAM and
-/// `asahi.mem_limit_pct`: by default (0) half of RAM, the limit TTM sets on the system pages GPU
+/// `aurora.mem_limit_pct`: by default (0) half of RAM, the limit TTM sets on the system pages GPU
 /// objects may hold before it swaps them out (`ttm_global_init()`, `ttm.pages_limit`); otherwise
 /// that percentage of RAM, and none from 100 up.
 pub(crate) fn held_ceiling(total_ram: u64, pct: u32) -> u64 {
@@ -690,8 +690,8 @@ pub(crate) fn held_ceiling(total_ram: u64, pct: u32) -> u64 {
 }
 
 /// The limits and the held-memory threshold the module parameters set for `total_ram` bytes of
-/// RAM. `asahi.mem_limit_pct` (`mem_pct`) sets only where idle reclaim and eviction start: it
-/// never refuses an allocation. `asahi.client_mem_limit_pct` (`client_pct`) is the opt-in
+/// RAM. `aurora.mem_limit_pct` (`mem_pct`) sets only where idle reclaim and eviction start: it
+/// never refuses an allocation. `aurora.client_mem_limit_pct` (`client_pct`) is the opt-in
 /// per-client limit, which does. A device limit on every object comes only from the
 /// `gpu_mem_limit_pct` sysfs file.
 fn configured(total_ram: u64, mem_pct: u32, client_pct: u32) -> (Limits, u64) {
@@ -699,7 +699,7 @@ fn configured(total_ram: u64, mem_pct: u32, client_pct: u32) -> (Limits, u64) {
 }
 
 /// The limits on what idle reclaim never releases, for `total_ram` bytes of RAM:
-/// `asahi.client_mem_limit_pct` (`client_pct`), if set, replaces the default per client.
+/// `aurora.client_mem_limit_pct` (`client_pct`), if set, replaces the default per client.
 fn unreclaimable_limits_for(total_ram: u64, client_pct: u32) -> Limits {
     let client_pct = match client_pct {
         0 => CLIENT_UNRECLAIMABLE_PCT,

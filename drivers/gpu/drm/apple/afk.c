@@ -24,6 +24,7 @@
 #include <kunit/visibility.h>
 
 #include "afk.h"
+#include "dcp-hdcp-drv.h"
 #include "afkv2-codec.h"
 #include "afk_reply.h"
 #include "trace.h"
@@ -543,7 +544,7 @@ afk_match_service(struct apple_dcp_afkep *ep, const char *name)
 		return ops;
 	}
 
-	return NULL;
+	return dcp_hdcp_match_service(ep, name, false);
 }
 
 static struct apple_epic_service *afk_epic_find_service(struct apple_dcp_afkep *ep,
@@ -985,6 +986,7 @@ afk_compact_match_service(struct apple_dcp_afkep *ep, const char *name)
 	const struct apple_epic_service_ops *ops, *any = NULL;
 	const char *service_name;
 	size_t len;
+	bool cut;
 
 	if (!name[0] || !ep->ops)
 		return NULL;
@@ -1011,13 +1013,14 @@ afk_compact_match_service(struct apple_dcp_afkep *ep, const char *name)
 	}
 
 	/* An announcement that filled its field may have lost its end. */
-	if (strlen(name) < AFK_COMPACT_NAME_LEN - 1)
-		return any;
-	for (ops = ep->ops; ops->name[0]; ops++)
-		if (afk_compact_cut_of(ops, service_name))
-			return ops;
+	cut = strlen(name) >= AFK_COMPACT_NAME_LEN - 1;
+	if (cut)
+		for (ops = ep->ops; ops->name[0]; ops++)
+			if (afk_compact_cut_of(ops, service_name))
+				return ops;
 
-	return any;
+	/* The HDCP services, by name, wherever they are announced. */
+	return dcp_hdcp_match_service(ep, service_name, cut) ?: any;
 }
 
 /*
@@ -2096,9 +2099,15 @@ static void afk_recv_handle_init(struct apple_dcp_afkep *ep, u32 channel,
 		}
 	}
 
-	if (ep->match_epic_name)
+	/*
+	 * The HDCP services go by their EPIC name: their provider classes are
+	 * shared with other services (the DP device class also names the AV
+	 * device, the interface class names the port controllers).
+	 */
+	ops = dcp_hdcp_match_service(ep, epic_name, false);
+	if (!ops && ep->match_epic_name)
 		ops = afk_match_service(ep, epic_name);
-	else
+	else if (!ops)
 		ops = afk_match_service(ep, service_name);
 	if (dcp_is_ext26(ep->dcp))
 		dev_dbg(ep->dcp->dev,
@@ -3328,7 +3337,12 @@ static int afk_send_epic_token(struct apple_dcp_afkep *ep, u32 channel, u16 tag,
 	if (ep->wire_v2) {
 		if (!channel || channel > U16_MAX || tag > U8_MAX || payload_len > SZ_1M)
 			return -EINVAL;
-		if (ecat == EPIC_CAT_REPORT) {
+		if (ecat == EPIC_CAT_REPORT && stype == EPIC_SUBTYPE_STD_SERVICE) {
+			/* A service report with its data (an HDCP session's progress). */
+			if (!payload_len)
+				return -EINVAL;
+			v2_category = AFKV2_REPORT;
+		} else if (ecat == EPIC_CAT_REPORT) {
 			if ((stype != AFKV2_OPEN && stype != AFKV2_CLOSE) || payload_len)
 				return -EOPNOTSUPP;
 			v2_flags = 1;
@@ -3397,9 +3411,7 @@ static int afk_send_epic_token(struct apple_dcp_afkep *ep, u32 channel, u16 tag,
 	rptr = le32_to_cpu(*ep->txbfr.rptr);
 	wptr = le32_to_cpu(*ep->txbfr.wptr);
 	old = wptr;
-	if (rptr >= ep->txbfr.bufsz || wptr >= ep->txbfr.bufsz ||
-	    !IS_ALIGNED(rptr, ep->txbfr.stride) ||
-	    !IS_ALIGNED(wptr, ep->txbfr.stride)) {
+	if (!afk_ring_ptrs_valid(rptr, wptr, ep->txbfr.bufsz, ep->txbfr.stride)) {
 		ret = -EPROTO;
 		goto out;
 	}
@@ -3727,7 +3739,7 @@ static int afk_send_command_common(struct apple_epic_service *service, u8 type,
 				   const void *payload, size_t payload_len,
 				   void *output, size_t output_len, u32 *retcode,
 				   unsigned int timeout_ms, size_t *received,
-				   size_t *reply_len);
+				   size_t *reply_len, bool nowait);
 
 static int afk_send_command_timeout_len(struct apple_epic_service *service, u8 type,
 					const void *payload, size_t payload_len,
@@ -3736,7 +3748,7 @@ static int afk_send_command_timeout_len(struct apple_epic_service *service, u8 t
 {
 	return afk_send_command_common(service, type, payload, payload_len,
 				       output, output_len, retcode, timeout_ms,
-				       received, NULL);
+				       received, NULL, false);
 }
 
 int afk_send_command_timeout(struct apple_epic_service *service, u8 type,
@@ -3760,12 +3772,14 @@ int afk_send_command_len(struct apple_epic_service *service, u8 type,
 /*
  * @reply_len (legacy EPIC only): return just the bytes the firmware reported
  * in its reply instead of the whole allocated output.
+ * @nowait (not compact EPIC): return once the command is published; it then
+ * keeps its slot and DMA buffers until its reply, as one that timed out does.
  */
 static int afk_send_command_common(struct apple_epic_service *service, u8 type,
 				   const void *payload, size_t payload_len,
 				   void *output, size_t output_len, u32 *retcode,
 				   unsigned int timeout_ms, size_t *received,
-				   size_t *reply_len)
+				   size_t *reply_len, bool nowait)
 {
 	struct epic_cmd cmd;
 	void *inline_command = NULL;
@@ -3800,6 +3814,11 @@ static int afk_send_command_common(struct apple_epic_service *service, u8 type,
 	}
 	ep->tx_active++;
 	spin_unlock_irqrestore(&ep->lock, flags);
+	/* A compact command is tracked on its waiting caller's stack. */
+	if (nowait && READ_ONCE(ep->compact)) {
+		ret = -EOPNOTSUPP;
+		goto err_put_service;
+	}
 	if (READ_ONCE(ep->compact)) {
 		u32 request_status = afk_compact_next_status(service);
 		size_t copied = 0;
@@ -3985,6 +4004,16 @@ static int afk_send_command_common(struct apple_epic_service *service, u8 type,
 	if (aborted) {
 		spin_unlock_irqrestore(&service->lock, flags);
 		ret = -ENODEV;
+		goto err_put_service;
+	}
+	if (nowait) {
+		/* Answered already: freed here; otherwise its reply frees it. */
+		if (service->cmds[idx].done)
+			goto err_free_cmd_locked;
+		service->cmds[idx].completion = NULL;
+		service->cmds[idx].aborted = NULL;
+		service->cmds[idx].free_on_ack = !dcp_is_ext26(ep->dcp);
+		spin_unlock_irqrestore(&service->lock, flags);
 		goto err_put_service;
 	}
 	spin_unlock_irqrestore(&service->lock, flags);
@@ -4221,6 +4250,58 @@ out:
 	return ret;
 }
 
+/**
+ * afk_service_call_nowait - send a service call without waiting for its reply
+ * @service: the service to call
+ * @group: the call's group
+ * @command: the call's command
+ * @data: the call's input
+ * @data_len: the length of @data
+ * @data_pad: padding sent after @data
+ * @output_pad: room for the reply, as afk_service_call() gives a call
+ *              without output
+ *
+ * For a call whose answer the caller does not need, such as the Close of an
+ * instance it retires right after: the message afk_service_call() sends,
+ * not waited for. The command keeps its slot and DMA buffers until its
+ * reply frees them, as one that timed out does (free_on_ack); a service
+ * retired meanwhile still takes that reply (afk_service_matches()).
+ * Not for compact EPIC.
+ *
+ * Return: 0 once the call is published, or a negative error.
+ */
+int afk_service_call_nowait(struct apple_epic_service *service, u16 group,
+			    u32 command, const void *data, size_t data_len,
+			    size_t data_pad, size_t output_pad)
+{
+	struct epic_service_call *call;
+	size_t bfr_len;
+	void *bfr;
+	int ret;
+
+	if (!service)
+		return -ENODEV;
+	bfr_len = max(data_len + data_pad, output_pad) + sizeof(*call);
+	bfr = kvzalloc(bfr_len, GFP_KERNEL);
+	if (!bfr)
+		return -ENOMEM;
+
+	call = bfr;
+	call->group = cpu_to_le16(group);
+	call->command = cpu_to_le32(command);
+	call->data_len = cpu_to_le32(service->ep->inline_v2 ? data_len :
+				   data_len + data_pad);
+	call->magic = cpu_to_le32(EPIC_SERVICE_CALL_MAGIC);
+	if (data_len)
+		memcpy(bfr + sizeof(*call), data, data_len);
+
+	ret = afk_send_command_common(service, EPIC_SUBTYPE_STD_SERVICE, bfr,
+				      service->ep->inline_v2 ? sizeof(*call) + data_len :
+				      bfr_len, NULL, bfr_len, NULL, 0, NULL, NULL, true);
+	kvfree(bfr);
+	return ret;
+}
+
 int afk_send_command_with_reply_len(struct apple_epic_service *service, u8 type,
 		const void *payload, size_t payload_len, void *output,
 		size_t output_len, u32 *retcode, size_t *reply_len)
@@ -4229,7 +4310,7 @@ int afk_send_command_with_reply_len(struct apple_epic_service *service, u8 type,
 		return -EINVAL;
 	return afk_send_command_common(service, type, payload, payload_len,
 				       output, output_len, retcode, MSEC_PER_SEC,
-				       NULL, reply_len);
+				       NULL, reply_len, false);
 }
 
 int afk_service_call_with_reply_len(struct apple_epic_service *service,
@@ -4271,7 +4352,7 @@ int afk_service_call_with_reply_len(struct apple_epic_service *service,
 
 	ret = afk_send_command_common(service, EPIC_SUBTYPE_STD_SERVICE, bfr,
 				      bfr_len, bfr, bfr_len, &retcode,
-				      MSEC_PER_SEC, NULL, &received);
+				      MSEC_PER_SEC, NULL, &received, false);
 	if (ret)
 		goto out;
 	if (retcode) {

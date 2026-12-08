@@ -407,11 +407,16 @@ struct tipd_data {
 	int (*connect)(struct tps6598x *tps, u32 status);
 	int (*prepare)(struct tps6598x *tps);
 	void (*complete)(struct tps6598x *tps);
+	/* Stop what sends the controller commands; tipd_shutdown() */
+	void (*shutdown)(struct tps6598x *tps);
 };
 
 struct tps6598x {
-	/* Native H17 routes retain ENOSPC admission and their own HPD path. */
-	u8 h17_display:1;
+	/*
+	 * apple,no-hpd-synthesis: the display side gets only the HPD changes the
+	 * controller reports (the T8140 and T8142 ports).
+	 */
+	u8 no_hpd_synthesis:1;
 	/* On the list tipd_port_replug() looks a port up on, by its role switch; its replug. */
 	struct list_head port_node;
 	struct work_struct replug_work;
@@ -637,6 +642,13 @@ int tipd_usbw_locked(struct tps6598x *tps, u8 mode);
 #define TIPD_USBW_HIGH_SPEED	0x09
 #define TIPD_USBW_HAND_BACK	0x80
 #define TIPD_USBW_OFF		0x00
+/*
+ * The longest limit this driver gives a command (LDCM; SSPS S0 outside the sleep's rules). A
+ * command still running after that does not end on its own.
+ */
+#define TPS_CMD_MAX_MS			5000
+int tipd_cmd_wait_idle(struct tps6598x *tps, unsigned int timeout_ms, u32 *busy);
+int tipd_cmd_write_busy(struct tps6598x *tps, const char *cmd);
 
 /* Internal to tps6598x-core */
 int tps6598x_block_read(struct tps6598x *tps, u8 reg, void *val, size_t len);
@@ -699,6 +711,7 @@ int cd321x_reboot_close(struct cd321x *cd321x);
 int cd321x_reboot_notify(struct notifier_block *nb, unsigned long action,
 			 void *data);
 int cd321x_session_pm(struct notifier_block *nb, unsigned long event, void *unused);
+void tipd_shutdown_usb4(struct tps6598x *tps);
 struct typec_thunderbolt_switch *
 cd321x_tbt_switch_get(struct device *dev, struct fwnode_handle *fwnode,
 		      bool *late);
