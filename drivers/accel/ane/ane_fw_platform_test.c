@@ -110,6 +110,10 @@ static void ane_t8122_platform_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ane_t8122_platform.dapf_offset, 0x4000U);
 	KUNIT_EXPECT_EQ(test, ane_t8122_platform.dapf_count, 5);
 	KUNIT_EXPECT_EQ(test, ane_t8122_platform.power_words[0], 0x438U);
+	KUNIT_EXPECT_EQ(test, ane_t8122_platform.irq_role, ANE_FW_IRQ_CHANNELS);
+	KUNIT_EXPECT_EQ(test, ane_t8122_platform.peer_doorbell, 0x1460000U);
+	KUNIT_EXPECT_EQ(test, ane_t8122_platform.peer_doorbell_value, 0x1U);
+	KUNIT_EXPECT_EQ(test, ane_t8122_platform.peer_spill_dsid, 0xeU);
 	KUNIT_EXPECT_TRUE(test, ane_t8122_platform.sleep_cold);
 	KUNIT_EXPECT_TRUE(test, ane_fw_preload_ranges_valid(&ane_t8122_platform, phys,
 							    ane_t8122_platform.preload_size,
@@ -141,6 +145,10 @@ static void ane_t6030_platform_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, p->dapf_offset, 0x4000U);
 	KUNIT_EXPECT_EQ(test, p->dapf_count, 5);
 	KUNIT_EXPECT_EQ(test, p->power_words[0], 0x498U);
+	KUNIT_EXPECT_EQ(test, p->irq_role, ANE_FW_IRQ_CHANNELS);
+	KUNIT_EXPECT_EQ(test, p->peer_doorbell, 0x1460000U);
+	KUNIT_EXPECT_EQ(test, p->peer_doorbell_value, 0x1U);
+	KUNIT_EXPECT_EQ(test, p->peer_spill_dsid, 0xeU);
 	KUNIT_EXPECT_TRUE(test, p->sleep_cold);
 	KUNIT_ASSERT_EQ(test, p->h16_profile_count, 1U);
 	KUNIT_EXPECT_STREQ(test, p->h16_profiles[0].identity, "H15 T6030 27.2 26B123 J516s");
@@ -309,6 +317,10 @@ static void ane_t8142_bridge_ops_test(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, b27_2);
 	KUNIT_EXPECT_NULL(test, b27_2->next_build);
+	KUNIT_EXPECT_EQ(test, ane_h17_platform.irq_role, ANE_FW_IRQ_CHANNELS);
+	KUNIT_EXPECT_EQ(test, ane_h17_platform.peer_doorbell, 0x1660000U);
+	KUNIT_EXPECT_EQ(test, ane_h17_platform.peer_doorbell_value, 0x1U);
+	KUNIT_EXPECT_EQ(test, ane_h17_platform.peer_spill_dsid, 0xeU);
 	KUNIT_EXPECT_EQ(test, ane_h17_platform.bridge_op_count, 0U);
 	for (i = 0; i < ARRAY_SIZE(builds); i++) {
 		const struct ane_fw_platform *b = builds[i];

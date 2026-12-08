@@ -92,6 +92,7 @@ static bool dcpavserv_identity(struct apple_epic_service *service, const char *n
 		(!strcmp(class, "AppleDCPMCDP29XX") ||
 		 !strcmp(class, "AppleDCPMCDP2900") ||
 		 !strcmp(class, "AppleDCPPS186") ||
+		 !strcmp(class, "AppleDCPPS190") ||
 		 !strcmp(class, "DCPDP13Service") ||
 		 !strcmp(class, "DCPDP2XService") ||
 		 !strcmp(class, "DCPDPService"));

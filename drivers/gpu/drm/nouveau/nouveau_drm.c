@@ -329,6 +329,14 @@ static void
 nouveau_accel_ce_fini(struct nouveau_drm *drm)
 {
 	nouveau_channel_idle(drm->cechan);
+	/*
+	 * TTM copies run on drm->ttm.chan, which is the CE channel or the
+	 * kernel GR channel; both are deleted from here on. nouveau_ttm_fini()
+	 * still evicts the BOs left in VRAM afterwards, so fall back to CPU
+	 * copies rather than leave TTM a freed channel.
+	 */
+	drm->ttm.move = NULL;
+	drm->ttm.chan = NULL;
 	nvif_object_dtor(&drm->ttm.copy);
 	nouveau_channel_del(&drm->cechan);
 }
@@ -978,6 +986,9 @@ nouveau_do_suspend(struct nouveau_drm *drm, bool runtime)
 	}
 
 	NV_DEBUG(drm, "evicting buffers...\n");
+
+	if (nvxx_fb(drm) && nvxx_fb(drm)->ram)
+		gp100_ram_idle_touch(nvxx_fb(drm)->ram);
 
 	man = ttm_manager_type(&drm->ttm.bdev, TTM_PL_VRAM);
 	ttm_resource_manager_evict_all(&drm->ttm.bdev, man);

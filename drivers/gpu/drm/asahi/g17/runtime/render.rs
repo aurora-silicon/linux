@@ -1449,9 +1449,87 @@ impl crate::g17::Firmware {
             }
         }
     }
+
 }
 
 impl Registry {
+    pub(in crate::g17) fn retire_for_cold_boot(&mut self) {
+        for slot in 0..self.render.entries.len() {
+            let Some(mut entry) = self.render.entries[slot].take() else {
+                continue;
+            };
+            if let Some(mut pair) = entry.pair.take() {
+                let ids = pair.kick_ids();
+                let buffer = pair.buffer_id();
+                pair.retire_for_cold_boot();
+                for id in ids {
+                    let _ = self.qids.release(id);
+                }
+                let _ = self.buffers.unreserve_owner(buffer);
+                drop(pair);
+            }
+            if let Some(mut parked) = entry.parked.take() {
+                let ids = parked.kick_ids();
+                parked.retire_for_cold_boot();
+                for id in ids {
+                    let _ = self.qids.release(id);
+                }
+                drop(parked);
+            }
+            for id in entry.reservation.ids {
+                let _ = self.qids.release(id);
+            }
+            if entry.reservation.buffer.0 != 0 {
+                let _ = self.buffers.unreserve_owner(entry.reservation.buffer.0);
+            }
+            drop(entry);
+        }
+        let kept = core::mem::replace(&mut self.render.kept_pairs, KVec::new());
+        for mut parked in kept {
+            let ids = parked.kick_ids();
+            parked.retire_for_cold_boot();
+            for id in ids {
+                let _ = self.qids.release(id);
+            }
+            drop(parked);
+        }
+        let _kept_graphs = core::mem::replace(&mut self.render.kept_graphs, KVec::new());
+        let _retired = core::mem::replace(&mut self.render.retired, KVec::new());
+        self.render.pools.abandon_for_cold_boot();
+        self.render.grow.abandon_for_cold_boot();
+        for slot in 0..self.compute.len() {
+            let Some(mut entry) = self.compute[slot].take() else {
+                continue;
+            };
+            let id = entry.reservation.id;
+            if let Some(mut queue) = entry.queue.take() {
+                queue.retire_for_cold_boot();
+                drop(queue);
+            }
+            let _ = self.qids.release(id);
+            drop(entry);
+        }
+        if let Err(error) = self.qids.reset_to_probe() {
+            pr_err!("Failed to reset GPU queue IDs for a firmware reboot: {:?}\n", error);
+        }
+        self.buffers.reset_to_probe();
+        self.render.next_pm_generation = 1;
+        self.admission.reset_occupancy_after_cold_boot();
+        self.teardown.abandon_for_cold_boot();
+        self.observations.clear();
+        self.completion_cursor = 0;
+        for word in self.completion_seen.iter_mut() {
+            *word = 0;
+        }
+        self.compute_building = false;
+        self.compute_scheduler_building = false;
+        self.replay_outer_wait = None;
+        self.replay_consumer_wait = None;
+        self.sync_render_holds();
+        self.note_build_room();
+    }
+
+
     pub(in crate::g17) fn render_oldest_spared(&self, qid: u8) -> Option<bool> {
         self.render
             .entries
@@ -1900,6 +1978,49 @@ impl Registry {
 }
 
 impl RenderState {
+    /// Total active render members of `source` (in `status`'s VM) published on resident render
+    /// pairs in `epoch`. Lent pairs are omitted here.
+    pub(in crate::g17) fn count_render_input_sources(
+        &self,
+        source: &Arc<crate::g17::fence::Submission>,
+        status: &Arc<crate::g17::status::VmStatus>,
+        epoch: u64,
+    ) -> usize {
+        self.entries
+            .iter()
+            .flatten()
+            .filter_map(|entry| entry.pair.as_deref())
+            .map(|pair| pair.count_input_sources(source, status, epoch))
+            .sum()
+    }
+
+    /// Collects the newest fragment kick and reader hold from every resident render pair that
+    /// holds active members of `source`, returning the total number of matched render members.
+    pub(in crate::g17) fn render_source_dependencies(
+        &mut self,
+        source: &crate::g17::sync_input::Source,
+        status: &Arc<crate::g17::status::VmStatus>,
+        epoch: u64,
+        consumer: &Context,
+        out: &mut KVec<crate::g17::queue::compute::SourceDependency>,
+    ) -> Result<usize> {
+        let mut total = 0usize;
+        for pair in self
+            .entries
+            .iter_mut()
+            .flatten()
+            .filter_map(|entry| entry.pair.as_deref_mut())
+        {
+            if let Some((matched, dep)) =
+                pair.source_dependency_counted(source, status, epoch, consumer)?
+            {
+                out.push(dep, GFP_KERNEL)?;
+                total += matched;
+            }
+        }
+        Ok(total)
+    }
+
     pub(super) fn write_capacity(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {
         writeln!(f, "retired_render_bindings used={} total={}", self.retired.len(), self.retired.capacity())?;
         writeln!(f, "firmware_linked_render_graphs kept={} kept_guilty_pairs={} leaked={}", self.kept_graphs.len(), self.kept_pairs.len(),

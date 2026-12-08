@@ -129,6 +129,16 @@ properties:
       the port is kept across a hot plug, as on the J700, and does not retrain
       on an HPD change replayed from those updates.
 
+  apple,no-hpd-synthesis:
+    type: boolean
+    description:
+      Pass the display side only the HPD changes the controller reports for
+      the port's DisplayPort route. No IRQ_HPD is made up for an HPD pulse
+      the controller coalesced, and the display connector is not probed
+      again when a USB4 route starts on the shared fabric. The T8140 and
+      T8142 machines' ports, whose external display pipes are driven this
+      way, have it.
+
   connector:
     $ref: /schemas/connector/usb-connector.yaml#
 

@@ -422,6 +422,51 @@ free_configs:
 	return err;
 }
 
+static int isp_ch_cache_mlvnr_config(struct apple_isp *isp, u32 ch, u32 count)
+{
+	struct cmd_ch_camera_config_h17 args;
+	struct cmd_ch_camera_config *config = &args.config;
+	int err;
+
+	if (!isp->has_mlvnr_config)
+		return 0;
+
+	isp->mlvnr_input_dim = (struct coord){};
+	if (isp->hw->fw_abi != ISP_FW_ABI_H17 ||
+	    isp->mlvnr_config_to >= count) {
+		dev_warn(isp->dev,
+			 "MLVNR sensor config %u unavailable (firmware has %u)\n",
+			 isp->mlvnr_config_to, count);
+		return 0;
+	}
+
+	err = isp_cmd_ch_camera_config_get(isp, ch, isp->mlvnr_config_to, &args);
+	if (err) {
+		dev_warn(isp->dev, "MLVNR sensor config %u query failed: %d\n",
+			 isp->mlvnr_config_to, err);
+		return READ_ONCE(isp->ipc_error);
+	}
+
+	if (config->opcode != (u64)CISP_CMD_CH_CAMERA_CONFIG_GET << 32 ||
+	    config->chan != ch || config->preset != isp->mlvnr_config_to ||
+	    !config->out_width || !config->out_height ||
+	    config->out_width > 16384 || config->out_height > 16384 ||
+	    (config->out_width & 1) || (config->out_height & 1)) {
+		dev_warn(isp->dev,
+			 "MLVNR sensor config %u has invalid geometry %ux%u\n",
+			 isp->mlvnr_config_to, config->out_width,
+			 config->out_height);
+		return 0;
+	}
+
+	isp->mlvnr_input_dim = (struct coord){ config->out_width,
+					       config->out_height };
+	dev_info(isp->dev, "MLVNR sensor config %u -> %u (%ux%u)\n",
+		 isp->mlvnr_config_from, isp->mlvnr_config_to,
+		 isp->mlvnr_input_dim.x, isp->mlvnr_input_dim.y);
+	return 0;
+}
+
 /* Common call sizes, offered only when a known processed crop contains them. */
 static const struct coord isp_call_sizes[] = {
 	{ 640, 480 }, { 1280, 720 }, { 1920, 1080 }, { 1080, 1920 },
@@ -662,6 +707,8 @@ static int isp_ch_cache_sensor_info(struct apple_isp *isp, u32 ch)
 	err = isp_check_presets(isp, args->num_presets);
 	if (!err)
 		err = isp_ch_cache_sensor_configs(isp, ch, args->num_presets);
+	if (!err)
+		err = isp_ch_cache_mlvnr_config(isp, ch, args->num_presets);
 	if (!err)
 		err = isp_add_call_sizes(isp);
 	if (!err)
@@ -1352,6 +1399,49 @@ static int isp_ch_configure_power_line(struct apple_isp *isp, u32 ch)
 }
 
 /*
+ * When DT provides apple,mlvnr-sensor-config = <from to>, presets on @from
+ * (for example a binned mode without MLVNR networks) switch to @to with
+ * their crop scaled to @to's frame dimensions while the ANE endpoint is up.
+ * Returns true when MLVNR may be enabled on the resulting configuration.
+ */
+static bool isp_resolve_mlvnr_preset(struct apple_isp *isp,
+				     const struct isp_preset *src,
+				     struct isp_preset *out)
+{
+	*out = *src;
+
+	if (!isp_ane_mlvnr_usable(isp))
+		return false;
+
+	if (!isp->has_mlvnr_config || src->index != isp->mlvnr_config_from)
+		return true;
+
+	if (!isp->mlvnr_input_dim.x || !isp->mlvnr_input_dim.y ||
+	    !src->input_dim.x || !src->input_dim.y)
+		return false;
+
+	out->index = isp->mlvnr_config_to;
+	out->input_dim = isp->mlvnr_input_dim;
+	out->crop_offset.x = round_down((u64)src->crop_offset.x *
+					isp->mlvnr_input_dim.x /
+					src->input_dim.x, 2);
+	out->crop_offset.y = round_down((u64)src->crop_offset.y *
+					isp->mlvnr_input_dim.y /
+					src->input_dim.y, 2);
+	out->crop_size.x = round_down((u64)src->crop_size.x *
+				      isp->mlvnr_input_dim.x /
+				      src->input_dim.x, 2);
+	out->crop_size.y = round_down((u64)src->crop_size.y *
+				      isp->mlvnr_input_dim.y /
+				      src->input_dim.y, 2);
+	if (!out->crop_size.x || !out->crop_size.y) {
+		*out = *src;
+		return false;
+	}
+	return true;
+}
+
+/*
  * With a working ANE endpoint, MLVNR for the whole stream: automatic mode
  * (2) from a total gain of 0 and at the stream's frame rate or below, so it
  * never leaves and has nothing to fade out. On the J616s in room light this
@@ -1364,7 +1454,29 @@ static int isp_ch_configure_power_line(struct apple_isp *isp, u32 ch)
 #define ISP_MLVNR_SHARPNESS 0xc0
 #define ISP_DEFAULT_SHARPNESS 0x80
 
-static int isp_ch_configure_mlvnr(struct apple_isp *isp, u32 ch)
+/*
+ * The H17 firmware finds faces with networks it runs on the ANE, from the
+ * same ispane file as MLVNR, and its AE weighs them. It needs the ANE
+ * endpoint and the face detection control (on by default); it is enabled
+ * with the channel's setup and started once the channel runs.
+ */
+static int isp_ch_configure_face_detection(struct apple_isp *isp, u32 ch)
+{
+	int err;
+
+	isp->face_detection = false;
+	if (isp->hw->fw_abi != ISP_FW_ABI_H17 || !isp_ane_mlvnr_usable(isp) ||
+	    !isp->face_detect || !v4l2_ctrl_g_ctrl(isp->face_detect))
+		return 0;
+
+	err = isp_cmd_ch_face_detection_enable(isp, ch);
+	if (err)
+		return err;
+	isp->face_detection = true;
+	return 0;
+}
+
+static int isp_ch_configure_mlvnr(struct apple_isp *isp, u32 ch, bool enable)
 {
 	int err;
 
@@ -1372,6 +1484,13 @@ static int isp_ch_configure_mlvnr(struct apple_isp *isp, u32 ch)
 	if (!isp_ane_mlvnr_usable(isp))
 		return isp->ane_failed ?
 			isp_cmd_ch_sharpness_set(isp, ch, ISP_DEFAULT_SHARPNESS) : 0;
+	if (!enable) {
+		err = isp_cmd_apple_ch_mlvnr_mode_config_set(isp, ch, 0,
+							     0, 0, 0, 0);
+		if (err)
+			return err;
+		return isp_cmd_ch_sharpness_set(isp, ch, ISP_DEFAULT_SHARPNESS);
+	}
 	err = isp_cmd_apple_ch_mlvnr_mode_config_set(isp, ch, 2, 0, 0,
 						     isp->frame_rate, 0);
 	if (err)
@@ -1464,7 +1583,9 @@ static int isp_ch_configure_pools(struct apple_isp *isp, u32 ch)
 static int isp_ch_configure_capture(struct apple_isp *isp, u32 ch)
 {
 	struct isp_format *fmt = isp_get_stream_format(isp);
+	struct isp_preset active;
 	bool h17 = isp->hw->fw_abi == ISP_FW_ABI_H17;
+	bool mlvnr_ok;
 	int err;
 
 	err = isp_cmd_flicker_sensor_set(isp, 0);
@@ -1495,11 +1616,16 @@ static int isp_ch_configure_capture(struct apple_isp *isp, u32 ch)
 		return err;
 
 select_config:
+	mlvnr_ok = !isp_is_p010(isp) &&
+		   isp_resolve_mlvnr_preset(isp, fmt->preset, &active);
+	if (isp_is_p010(isp))
+		active = *fmt->preset;
+
 	err = isp_cmd_ch_sbs_enable(isp, ch, 1);
 	if (err)
 		return err;
 
-	err = isp_cmd_ch_camera_config_select(isp, ch, fmt->preset->index);
+	err = isp_cmd_ch_camera_config_select(isp, ch, active.index);
 	if (err)
 		return err;
 
@@ -1512,15 +1638,15 @@ select_config:
 	if (err)
 		return err;
 
-	err = isp_cmd_ch_crop_set(isp, ch, fmt->preset->crop_offset.x,
-				  fmt->preset->crop_offset.y,
-				  fmt->preset->crop_size.x,
-				  fmt->preset->crop_size.y);
+	err = isp_cmd_ch_crop_set(isp, ch, active.crop_offset.x,
+				  active.crop_offset.y,
+				  active.crop_size.x,
+				  active.crop_size.y);
 	if (err)
 		return err;
 
-	err = isp_cmd_ch_output_config_set(isp, ch, fmt->preset->output_dim.x,
-					   fmt->preset->output_dim.y,
+	err = isp_cmd_ch_output_config_set(isp, ch, active.output_dim.x,
+					   active.output_dim.y,
 					   fmt->strides, CISP_COLORSPACE_REC709,
 					   isp_is_p010(isp) ? CISP_OUTPUT_FORMAT_P010 :
 							      CISP_OUTPUT_FORMAT_YUV_2PLANE);
@@ -1562,7 +1688,10 @@ select_config:
 	if (err)
 		return err;
 
-	/* The H17 firmware faults on this face-detection metering setup. */
+	/*
+	 * These face metering values come from older firmware. The H17
+	 * firmware starts with its own, which its face-aware AE uses.
+	 */
 	if (!h17) {
 		err = isp_cmd_apple_ch_ae_fd_scene_metering_config_set(isp,
 								       ch);
@@ -1596,11 +1725,15 @@ select_config:
 	if (err)
 		return err;
 
-	err = isp_ch_configure_mlvnr(isp, ch);
+	err = isp_ch_configure_mlvnr(isp, ch, mlvnr_ok);
 	if (err)
 		return err;
 
 	isp_ch_desk_view(isp, ch);
+
+	err = isp_ch_configure_face_detection(isp, ch);
+	if (err)
+		return err;
 
 	if (h17)
 		return isp_cmd_ch_master_slave_sync_mode_set(isp, ch, 0);
@@ -1660,8 +1793,17 @@ int apple_isp_start_camera(struct apple_isp *isp)
 	return 0;
 }
 
+static void apple_isp_indicator_end(struct apple_isp *isp);
+
 void apple_isp_stop_camera(struct apple_isp *isp)
 {
+	/* A channel that did not confirm its stop cannot become resident. */
+	if (isp->capture_indicator_asserted) {
+		apple_isp_firmware_halt(isp);
+		apple_isp_indicator_end(isp);
+		return;
+	}
+
 	/*
 	 * A timed-out request is resolved before anything the firmware may
 	 * still use for it is released. Firmware that does not answer even
@@ -1736,6 +1878,14 @@ static int apple_isp_dcp_indicator_set(struct device *dcp, bool on)
 	return apple_dcp_camera_indicator_set(dcp, on);
 }
 
+static void apple_isp_indicator_end(struct apple_isp *isp)
+{
+	if (!isp->capture_indicator_asserted)
+		return;
+	apple_isp_dcp_indicator_set(isp->dcp, false);
+	isp->capture_indicator_asserted = false;
+}
+
 static struct platform_device *apple_isp_dcp_lookup(struct device_node *np)
 {
 	KUNIT_STATIC_STUB_REDIRECT(apple_isp_dcp_lookup, np);
@@ -1750,29 +1900,34 @@ static void apple_isp_indicator_bind(struct apple_isp *isp)
 	if (isp->dcp || !isp->dcp_np)
 		return;
 	pdev = apple_isp_dcp_lookup(isp->dcp_np);
-	if (!pdev) {
-		dev_warn_ratelimited(isp->dev,
-				     "camera indicator: its DCP is not probed, no indicator for this stream\n");
+	if (!pdev)
 		return;
-	}
 	isp->dcp = &pdev->dev;
-	dev_notice(isp->dev, "best-effort software camera indicator via the DCP; not a privacy guarantee, the camera does not depend on it\n");
+}
+
+bool apple_isp_indicator_unsupported(struct apple_isp *isp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_isp_indicator_unsupported, isp);
+	return apple_dcp_camera_indicator_unsupported(isp->dcp_np);
 }
 
 int apple_isp_start_capture(struct apple_isp *isp)
 {
 	int err;
 
-	/*
-	 * Best-effort software indicator, not a privacy guarantee: the dot
-	 * is requested before the sensor may stream, but the camera does
-	 * not depend on it.
-	 */
-	apple_isp_indicator_bind(isp);
-	if (apple_isp_camera_indicator(isp)) {
-		err = apple_isp_dcp_indicator_set(isp->dcp, true);
-		if (err)
-			dev_warn_ratelimited(isp->dev, "camera indicator not shown: %d\n", err);
+	/* Boards that declare the indicator require a confirmed present. */
+	if (isp->capture_indicator_required) {
+		apple_isp_indicator_bind(isp);
+		err = apple_isp_camera_indicator(isp) ?
+			apple_isp_dcp_indicator_set(isp->dcp, true) : -ENODEV;
+		/* Only the bound DCP can report the unsupported profile. */
+		if (err && (err != -EOPNOTSUPP || !apple_isp_indicator_unsupported(isp))) {
+			dev_warn_ratelimited(isp->dev,
+					     "camera capture refused: indicator unavailable (%d)\n",
+					     err);
+			return err;
+		}
+		isp->capture_indicator_asserted = !err;
 	}
 
 	/* Serviced from before the channel starts... */
@@ -1781,26 +1936,32 @@ int apple_isp_start_capture(struct apple_isp *isp)
 	err = isp_cmd_ch_start(isp, 0); // TODO channel mask
 	if (err) {
 		apple_isp_wdt_stop(isp);
-		if (apple_isp_camera_indicator(isp))
-			apple_isp_dcp_indicator_set(isp->dcp, false);
+		return err;
 	}
 
-	return err;
+	/* The stream does not depend on it. */
+	if (isp->face_detection) {
+		int ret = isp_cmd_ch_face_detection_start(isp, isp->current_ch);
+
+		if (ret)
+			dev_warn(isp->dev, "face detection not started: %d\n", ret);
+	}
+
+	return 0;
 }
 
 void apple_isp_stop_capture(struct apple_isp *isp)
 {
-	if (!isp->ipc_failed && isp->fw_state == ISP_FW_RUNNING) {
-		if (!isp_cmd_ch_stop(isp, 0)) /* TODO channel mask */
-			isp_cmd_ch_buffer_return(isp, isp->current_ch);
+	bool drained = false;
 
-		/* ... until its buffers are back. */
-		apple_isp_wdt_stop(isp);
-	}
+	if (!isp->ipc_failed && isp->fw_state == ISP_FW_RUNNING &&
+	    !isp_cmd_ch_stop(isp, 0)) /* TODO channel mask */
+		drained = !isp_cmd_ch_buffer_return(isp, isp->current_ch);
 
-	/* The indicator follows the stream off, however the stream stopped. */
-	if (apple_isp_camera_indicator(isp))
-		apple_isp_dcp_indicator_set(isp->dcp, false);
+	/* Without a drain receipt stop_camera() halts the firmware before clearing it. */
+	apple_isp_wdt_stop(isp);
+	if (drained)
+		apple_isp_indicator_end(isp);
 }
 
 #if IS_ENABLED(CONFIG_VIDEO_APPLE_ISP_KUNIT_TEST)
