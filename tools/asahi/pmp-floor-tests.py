@@ -567,6 +567,7 @@ struct pmp_floor {
 	bool enabled, stopped, suspended, faulted, primed;
 	unsigned long next_sample;
 	int lock;
+	bool fw_demand;
 	struct { bool raised; } gov;
 	unsigned int gpu_pct;
 	struct { unsigned int gpu_busy_pct; } cfg;
@@ -577,6 +578,7 @@ struct pmp_floor {
 };
 static bool online[NCPU], read_locked, hotplug_held, registered;
 static int fired[NCPU], removes;
+static bool pmp_floor_fw_demand(struct pmp_floor *f) { return f->fw_demand; }
 static unsigned long jiffies, samples;
 #define time_after_eq(a, b) ((long)((a) - (b)) >= 0)
 static void mutex_lock(int *lock) { assert(!*lock); *lock = 1; }
@@ -640,6 +642,14 @@ int main(void)
 	jiffies = 60;
 	pmp_floor_run(&f);
 	assert(samples == 2);
+	/* Early timed work sees the newest report even before a due sample. */
+	f.work.pending = false;
+	f.gpu_pct = 0;
+	f.fw_demand = true;
+	jiffies = 61;
+	pmp_floor_run(&f);
+	assert(samples == 2 && f.work.pending);
+	f.fw_demand = false;
 	pmp_floor_queue(&f);
 	assert(f.work.pending);
 	f.gpu_pct = 0;
