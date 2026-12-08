@@ -2817,6 +2817,7 @@
 &aop_audio {
 	apple,machine-kind = "MacBook Pro";
 	apple,hpai-indicator = <&dcp>;
+	apple,lpai-indicator = <&dcp>;
 };
 
 /*
