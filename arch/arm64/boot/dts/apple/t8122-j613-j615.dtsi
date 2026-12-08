@@ -53,6 +53,7 @@
 
 &aop_audio {
 	apple,machine-kind = "MacBook Air";
+	apple,hpai-indicator = <&dcp>;
 };
 
 /* The sensor is on the logic board, in the base. */
