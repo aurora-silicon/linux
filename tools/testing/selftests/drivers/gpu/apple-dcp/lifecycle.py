@@ -1219,7 +1219,8 @@ def converter(root):
     The power-down and wake of dcp-fabric.c with the GPIOs, HPD and the work
     queue modelled. 13.5 firmware and an adopted session are managed; other
     firmware, the desktop 26.x output and a pipeline lent to a Type-C display
-    keep the converter powered as before.
+    keep the converter powered as before. A sleep path that switches the
+    GPIO itself leaves it neither on for good nor off at a connect.
     """
     names = ('dcp_hdmi_converter_managed', 'dcp_hdmi_converter_set',
              'dcp_fabric_hdmi_converter_wake', 'dcp_fabric_hdmi_converter_idle',
@@ -1358,6 +1359,21 @@ int main(void)
  dcp_fabric_hdmi_converter_idle(&dcp);
  assert(!dcp.hdmi_converter_off_wq.pending);
  puts("case lent complete");
+
+ /* A sleep path powered the converter up behind this driver's back. */
+ init(DCP_FIRMWARE_V_13_5, false);
+ dcp_fabric_hdmi_converter_idle(&dcp); run_off();
+ assert(pwren.level == 0 && !dcp.hdmi_converter_on);
+ pwren.level = 1;
+ dcp_fabric_hdmi_converter_idle(&dcp); run_off();
+ assert(pwren.level == 0);
+ /* Or down, with a display attached: the next connect powers it again. */
+ hpd.level = 1;
+ assert(dcp_fabric_hdmi_converter_wake(&dcp) && pwren.level == 1);
+ pwren.level = 0;
+ dcp_fabric_hdmi_converter_wake(&dcp);
+ assert(pwren.level == 1);
+ puts("case sleep-writes complete");
  return 0;
 }
 '''

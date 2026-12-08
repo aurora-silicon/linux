@@ -1617,15 +1617,20 @@ static bool dcp_hdmi_converter_managed(struct apple_dcp *dcp)
 	       dcp_dp2hdmi_link_optional(dcp);
 }
 
-/* True if the converter's power changed. */
+/*
+ * True if the converter's power changed from what this driver last set. The
+ * sleep paths switch the GPIO themselves (dcp_t6040_ext_link_down() for one),
+ * so it is written every time rather than only on a change.
+ */
 static bool dcp_hdmi_converter_set(struct apple_dcp *dcp, bool on)
 {
+	bool changed;
+
 	guard(mutex)(&dcp->hdmi_converter_lock);
-	if (dcp->hdmi_converter_on == on)
-		return false;
 	gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, on);
+	changed = dcp->hdmi_converter_on != on;
 	dcp->hdmi_converter_on = on;
-	return true;
+	return changed;
 }
 
 /*
@@ -1639,7 +1644,7 @@ bool dcp_fabric_hdmi_converter_wake(struct apple_dcp *dcp)
 {
 	bool cold;
 
-	if (!dcp->dp2hdmi_pwren)
+	if (!dcp_hdmi_converter_managed(dcp))
 		return false;
 	cold = dcp_hdmi_converter_set(dcp, true);
 	if (cold)
@@ -1649,7 +1654,11 @@ bool dcp_fabric_hdmi_converter_wake(struct apple_dcp *dcp)
 	return cold;
 }
 
-/* HPD was sampled: no display starts the power-down delay, a display ends it. */
+/*
+ * HPD was sampled: no display starts the power-down delay, a display ends it.
+ * The delay starts even if the converter is down already, as a sleep path may
+ * have powered it up behind this driver's back.
+ */
 void dcp_fabric_hdmi_converter_idle(struct apple_dcp *dcp)
 {
 	if (!dcp_hdmi_converter_managed(dcp))
@@ -1657,7 +1666,7 @@ void dcp_fabric_hdmi_converter_idle(struct apple_dcp *dcp)
 	/* A failed GPIO read cannot establish absence. */
 	if (gpiod_get_value_cansleep(dcp->hdmi_hpd) != 0)
 		cancel_delayed_work(&dcp->hdmi_converter_off_wq);
-	else if (READ_ONCE(dcp->hdmi_converter_on))
+	else
 		queue_delayed_work(system_freezable_wq, &dcp->hdmi_converter_off_wq,
 				   msecs_to_jiffies(DCP_HDMI_CONVERTER_OFF_MS));
 }
