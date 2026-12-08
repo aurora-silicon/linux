@@ -19,6 +19,25 @@ that must fail.
 - `dcp-fw-gen.py`: `drivers/gpu/drm/apple/dcp-fw-facts.json` (method tags and
   payload sizes per firmware interface) to a method shape table; the check
   proves every tag in `iomfb_v27.c`'s 27.2 table is a method of that interface.
+- `gpu-fw-gen.py`: `drivers/gpu/drm/asahi/gpu-fw-facts.json` (per firmware
+  build and GPU: the 24-entry InitData allocation size table, the root
+  version word, the main secondary kind) to Rust constants. The check binds
+  each hand table to the fact it models (allocation arrays, version words, the
+  u16 interface-version array, fixed-size structs) across `g17/fw/m5/`,
+  `g18/fw/` and `g17/fw/initdata/v26b123.rs`. `--coverage` lists the facts no
+  driver table carries yet (27.2: G17P, the T8140 work). A build marked
+  `same_as` has the same interface as another (27.2.1 = 27.2).
+
+## Inventory
+
+`inventory.py [--aura DIR] [--out FILE]` lists every firmware-version-dependent
+table in the kernel (and an aura checkout) with its file and line, marked
+GENERATED (a generator --check binds it), COMPUTED (fwabi computes it, the
+driver still carries a hand copy), PLANNED (no stage yet, owner named) or
+CANNOT (not in a restore image, reason named). GENERATED comes from the
+generators' own bindings. `INVENTORY.md` is its output; rerun it after a
+table moves. `inventory-tests.py` (suite `fwabi-inventory`) fails when a
+generator binding is not seen or a rule stops matching.
 
 ## DCP payload sizes
 
