@@ -396,6 +396,8 @@ struct apple_pcie_port {
     struct list_head entry;
     unsigned int idx;
     bool link_failed;
+    unsigned int pme_irq;
+    bool pme_irq_disabled;
     u8 regs[0x900];
 };
 struct pci_host_bridge;
@@ -432,6 +434,17 @@ static bool suspend_via_firmware;
 static bool link_healthy = true;
 static unsigned int radio_prepare_calls, radio_complete_calls, warn_calls;
 static unsigned long t8122_failed_ports;
+static unsigned int irq_disable_calls, irq_enable_calls;
+static void disable_irq(unsigned int irq)
+{
+    (void)irq;
+    irq_disable_calls++;
+}
+static void enable_irq(unsigned int irq)
+{
+    (void)irq;
+    irq_enable_calls++;
+}
 static u32 readl(const void *addr)
 {
     u32 v;
