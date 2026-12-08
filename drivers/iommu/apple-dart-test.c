@@ -853,6 +853,41 @@ static void apple_dart_test_gated_irq(struct kunit *test)
 	pm_runtime_disable(dart->dev);
 }
 
+static void apple_dart_test_deferred_restore_irq(struct kunit *test)
+{
+	struct apple_dart *dart = apple_dart_test_tunnel(test);
+	struct apple_dart_hw hw = apple_dart_hw_t8103_usb4;
+
+	hw.irq_handler = apple_dart_test_irq_handler;
+	dart->hw = &hw;
+	pm_runtime_set_active(dart->dev);
+	pm_runtime_enable(dart->dev);
+
+	/* display_unpowered gates the fault handler without touching hardware. */
+	apple_dart_display_unpowered(dart->dev);
+	KUNIT_EXPECT_TRUE(test, dart->display_unpowered);
+	KUNIT_EXPECT_EQ(test, apple_dart_irq(0, dart), IRQ_NONE);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 0)), 0U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dart->dev->power.usage_count), 0);
+
+	/* Thaw / consumer restore clears display_unpowered and re-opens IRQ handling. */
+	KUNIT_ASSERT_EQ(test, apple_dart_display_restore(dart->dev), 0);
+	KUNIT_EXPECT_FALSE(test, dart->display_unpowered);
+	KUNIT_EXPECT_EQ(test, apple_dart_irq(0, dart), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 0)), 0x1234U);
+	pm_runtime_barrier(dart->dev);
+
+	if (IS_ENABLED(CONFIG_HIBERNATION)) {
+		writel(0, dart->regs + DART_TCR(dart, 0));
+		dart->restore_pending = true;
+		KUNIT_EXPECT_EQ(test, apple_dart_irq(0, dart), IRQ_NONE);
+		KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 0)), 0U);
+		dart->restore_pending = false;
+	}
+
+	pm_runtime_disable(dart->dev);
+}
+
 struct apple_dart_test_commands {
 	DECLARE_BITMAP(sids, DART_MAX_STREAMS);
 	unsigned int count;
@@ -2953,6 +2988,14 @@ static void apple_dart_test_ave_text_prot(struct kunit *test)
 	iommu_put_resv_regions(dev, &regions);
 }
 
+static void apple_dart_test_hib_defer_probe(struct kunit *test)
+{
+	KUNIT_EXPECT_FALSE(test, apple_dart_hib_defer_probe(false, false));
+	KUNIT_EXPECT_FALSE(test, apple_dart_hib_defer_probe(false, true));
+	KUNIT_EXPECT_FALSE(test, apple_dart_hib_defer_probe(true, false));
+	KUNIT_EXPECT_TRUE(test, apple_dart_hib_defer_probe(true, true));
+}
+
 static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_ave_text_prot),
 	KUNIT_CASE(apple_dart_test_cache_coherency),
@@ -2980,6 +3023,7 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_v27_cycle_errors),
 	KUNIT_CASE(apple_dart_test_unmap_flush_after_publish_failure),
 	KUNIT_CASE(apple_dart_test_restore_deferred),
+	KUNIT_CASE(apple_dart_test_hib_defer_probe),
 	KUNIT_CASE(apple_dart_test_retire_tlb_timeout),
 	KUNIT_CASE(apple_dart_test_retire_fw_invalidate),
 	KUNIT_CASE(apple_dart_test_retire_publish),
@@ -2994,6 +3038,7 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_tunnel_reset_failure),
 	KUNIT_CASE(apple_dart_test_failed_host_pm),
 	KUNIT_CASE(apple_dart_test_gated_irq),
+	KUNIT_CASE(apple_dart_test_deferred_restore_irq),
 	KUNIT_CASE(apple_dart_test_resume_retained),
 	KUNIT_CASE(apple_dart_test_resume_lost),
 	KUNIT_CASE(apple_dart_test_resume_unused),
