@@ -201,8 +201,8 @@ fn decode_create_reply(body: &[u8]) -> Option<crate::sks::KeyBagHandle> {
 
 // The 13.5 key store (M1/M2 generation, `KeyStore::Sepos13`) takes older
 // forms of create and of the loaded-bag lock-state change. Both are the
-// hardware-tested J293 encodings: the generic DeviceBag constructor and the
-// version-0 CHANGE_LOCK_STATE with no flags trailer. The device-state
+// hardware-tested J293 encodings: the version-1 create with no options
+// and the version-0 CHANGE_LOCK_STATE with no flags trailer. The device-state
 // transition and designation are shared with variant 5 (see
 // `encode_transition`, `crate::sks::designate_variant`).
 const CREATE_VARIANT_13: u32 = 1;
@@ -263,6 +263,14 @@ fn encode_loaded_lock_state_13(bag: i32, state: TransitionState, secret: &[u8]) 
 /// The second list names the bags the driver holds locked (`hold_locked`):
 /// a lock the store never confirmed. A held bag stays held when it is
 /// unloaded, until a later unlock of it succeeds.
+///
+/// Room for every loaded bag's hold is reserved when the bag is inserted,
+/// so recording a hold never allocates: a bag is only locked while it is
+/// loaded, and a load that cannot reserve the room is refused.
+///
+/// The holds live as long as the driver: it is not attached again in the
+/// same boot (the SEP's boot marker refuses a second probe), so no later
+/// instance can find a bag the store still holds unlocked.
 pub(crate) struct LoadedBags(KVec<LoadedBag>, KVec<i32>);
 
 struct LoadedBag {
@@ -281,7 +289,8 @@ impl LoadedBags {
 
     fn hold_locked(&mut self, user: i32) -> Result<()> {
         if !self.held_locked(user) {
-            self.1.push(user, GFP_KERNEL)?;
+            // Within the room `insert` reserved: does not allocate.
+            self.1.push_within_capacity(user).map_err(|_| ENOMEM)?;
         }
         Ok(())
     }
@@ -310,6 +319,8 @@ impl LoadedBags {
         if self.get(user).is_some() {
             return Err(EBUSY);
         }
+        // Room for this bag's hold and for every other loaded bag's.
+        self.1.reserve(self.0.len() + 1, GFP_KERNEL)?;
         self.0.push(LoadedBag { user, handle, touch: None, restored: false }, GFP_KERNEL)?;
         Ok(())
     }
@@ -486,14 +497,19 @@ fn decode_timer_fire(body: &[u8]) -> bool {
 /// yet), the timer kind (1), `u32 0`, then two opaque words (a token, and a
 /// small counter that was 0 while grace ran and 3 when the bag locked).
 fn decode_timer_fire_reply(body: &[u8]) -> Option<i32> {
+    decode_timer_fire_reply_count(body).map(|(handle, _)| handle)
+}
+
+/// As `decode_timer_fire_reply`, with the last word (the counter).
+fn decode_timer_fire_reply_count(body: &[u8]) -> Option<(i32, u32)> {
     let mut c = Cursor::new(body);
     let lead = c.u32()?;
     let handle = c.i32()?;
     let kind = c.u32()?;
     let reserved = c.u32()?;
     let _token = c.u32()?;
-    let _count = c.u32()?;
-    (lead == 0 && handle <= 0 && kind == 1 && reserved == 0 && c.done()).then_some(handle)
+    let count = c.u32()?;
+    (lead == 0 && handle <= 0 && kind == 1 && reserved == 0 && c.done()).then_some((handle, count))
 }
 
 fn encode_change_secret(user_handle: i32, old: &[u8], new: &[u8]) -> Result<crate::image::Body> {
@@ -540,8 +556,8 @@ fn decode_change_secret(body: &[u8]) -> Option<ChangeSecret<'_>> {
 /// The 13.5 store's change-secret request (opcode 7): version 1, then the
 /// variant-5 fields without its last word, as macOS 13 sends it: client,
 /// handle, the old and new secrets, two further blobs (empty, as in the
-/// variant-5 capture), a u8 flag widened to a word (0xff, as captured) and
-/// the generation option (0).
+/// variant-5 capture), a word 0xff (as captured) and the generation
+/// option (0).
 const CHANGE_VARIANT_13: u32 = 1;
 
 fn encode_change_secret_13(user_handle: i32, old: &[u8], new: &[u8]) -> Result<crate::image::Body> {
@@ -561,9 +577,9 @@ fn encode_change_secret_13(user_handle: i32, old: &[u8], new: &[u8]) -> Result<c
     Ok(body)
 }
 
-/// The 13.5 reply: version 1, then zero words (the generation out-value).
+/// The 13.5 reply: version 1, then the generation out-value (0).
 fn decode_change_secret_reply_13(body: &[u8]) -> bool {
-    body.len() >= 4
+    body.len() == 8
         && body[..4] == CHANGE_VARIANT_13.to_le_bytes()
         && body[4..].iter().all(|b| *b == 0)
 }
@@ -1385,13 +1401,13 @@ impl crate::SepData {
     }
 
     /// Logs a reply the decoders refused: which step, its length and its
-    /// first bytes. Replies to these queries carry no secret.
+    /// lead word. Nothing else of it, since it may carry key-bag material.
     fn userbag_refused(&self, step: &str, body: &[u8]) -> Error {
         // Length and status only: the replies refused here (create,
         // change-secret, the lock steps) can carry key-bag material.
         dev_info_ratelimited!(
             self.dev,
-            "userbag: {}: reply refused, {} bytes, status {:?}\n",
+            "userbag: {}: reply refused, {} bytes, lead word {:?}\n",
             step,
             body.len(),
             crate::image::operation_status(body)
@@ -1767,12 +1783,14 @@ impl crate::SepData {
         if let Err(e) = &locked {
             if *e != ENOENT {
                 let held = self.user_bags.lock().hold_locked(user.special_handle().value());
+                // Cannot fail while the bag is loaded (`LoadedBags::insert`
+                // reserved the room), and the lock needs it loaded.
+                kernel::warn_on!(held.is_err());
                 dev_info_ratelimited!(
                     self.dev,
-                    "userbag: the store did not confirm {}'s lock ({:?}); its keys are refused until its next unlock{}\n",
+                    "userbag: the store did not confirm {}'s lock ({:?}); its keys are refused until its next unlock\n",
                     user.special_handle().value(),
-                    e,
-                    if held.is_ok() { "" } else { " (the hold could not be recorded)" }
+                    e
                 );
             }
         }
@@ -1821,8 +1839,10 @@ impl crate::SepData {
                 })
                 .ok_or(EACCES)?;
             let body = self.userbag_body(crate::sks::SKS_HANDLE_TIMER_FIRE_NAME, &out)?;
-            match decode_timer_fire_reply(body) {
-                Some(h) if h == user.special_handle().value() => {
+            // The bag is locked once a fire names it with the counter
+            // moved off 0 (0 while its grace period runs).
+            match decode_timer_fire_reply_count(body) {
+                Some((h, count)) if h == user.special_handle().value() && count != 0 => {
                     dev_dbg!(self.dev, "userbag: {}'s bag locked after {} timer fires\n", h, fire + 1);
                     return Ok(());
                 }
@@ -1837,17 +1857,26 @@ impl crate::SepData {
 
     /// Logout on the 13.5 store: lock the session, then unload the bag. The
     /// caller exports it first; the next login imports it again.
+    /// If the unload fails the bag stays tracked, so its hold and a later
+    /// logout still apply to the copy the store keeps loaded.
     fn userbag_logout_13(&self, user: crate::sks::DesignateUser) -> Result<()> {
         let locked = self.userbag_lock_13(user, 0);
-        let removed = self.user_bags.lock().remove(user.special_handle().value());
-        if let Some((bag, touch)) = removed {
-            if let Some(t) = touch {
-                self.userbag_dispose_touch(t);
-            }
+        let touch = self.user_bags.lock().entry(user.special_handle().value()).and_then(|e| e.touch.take());
+        if let Some(t) = touch {
+            self.userbag_dispose_touch(t);
+        }
+        let mut bags = self.user_bags.lock();
+        if let Some(bag) = bags.get(user.special_handle().value()) {
             let unloaded = self.sks_send(self.sks_req_unload_keybag(bag));
             if !matches!(unloaded, Some(ref out) if out.reply.status == 0) {
                 dev_info_ratelimited!(self.dev, "userbag: unloading {}'s bag at logout failed\n", user.special_handle().value());
                 return Err(EIO);
+            }
+            // A preparation made since the take above goes with the bag.
+            let late = bags.remove(user.special_handle().value()).and_then(|(_, t)| t);
+            drop(bags);
+            if let Some(t) = late {
+                self.userbag_dispose_touch(t);
             }
         }
         locked
@@ -1864,13 +1893,13 @@ impl crate::SepData {
         // the loaded bag. The transition alone leaves the bag usable.
         if self.userbag_sepos13() {
             // A screen lock that keeps the class keys for a grace period has
-            // not been captured on this store: refuse it rather than wait.
+            // not been captured on this store: lock at once instead, so a
+            // caller that does not check the result still gets a lock.
             if screen_lock && !immediate {
                 dev_info_ratelimited!(
                     self.dev,
-                    "userbag: a screen lock with a grace period is not supported on the 13.5 key store yet\n"
+                    "userbag: no grace period on the 13.5 key store; locking at once\n"
                 );
-                return Err(EOPNOTSUPP);
             }
             return self.userbag_lock_13(user, 0);
         }
@@ -2343,16 +2372,29 @@ mod tests {
     #[test]
     fn a_held_bag_stays_held_until_its_unlock() {
         let mut bags = LoadedBags::new();
+        let bag = crate::sks::KeyBagHandle::from_create_reply(7);
         assert!(!bags.held_locked(-5));
+        // Without a loaded bag there is no room reserved for a hold.
+        assert!(bags.hold_locked(-5).is_err());
+        bags.insert(-5, bag).expect("insert");
+        bags.insert(-6, bag).expect("insert");
         bags.hold_locked(-5).expect("hold");
         bags.hold_locked(-5).expect("hold again");
+        bags.hold_locked(-6).expect("second bag's hold");
         assert!(bags.held_locked(-5));
-        // Another bag is not held, and unloading does not end the hold.
-        assert!(!bags.held_locked(-6));
-        assert!(bags.remove(-5).is_none());
+        // Unloading does not end the hold.
+        assert!(bags.remove(-5).is_some());
         assert!(bags.held_locked(-5));
         bags.release_hold(-5);
         assert!(!bags.held_locked(-5));
+        assert!(bags.held_locked(-6));
+    }
+
+    #[test]
+    fn change_secret_reply_13_is_eight_bytes() {
+        assert!(decode_change_secret_reply_13(&[1, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(!decode_change_secret_reply_13(&[1, 0, 0, 0]));
+        assert!(!decode_change_secret_reply_13(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
     }
 
     // One account's misses, lockout and password touch only that account,
@@ -2647,6 +2689,9 @@ mod tests {
         reply[4..8].copy_from_slice(&USER_HANDLE.to_le_bytes());
         reply[20..24].copy_from_slice(&3u32.to_le_bytes());
         assert_eq!(decode_timer_fire_reply(&reply), Some(USER_HANDLE));
+        assert_eq!(decode_timer_fire_reply_count(&reply), Some((USER_HANDLE, 3)));
+        reply[20..24].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(decode_timer_fire_reply_count(&reply), Some((USER_HANDLE, 0)));
         reply[0] = 1;
         assert_eq!(decode_timer_fire_reply(&reply), None);
     }
