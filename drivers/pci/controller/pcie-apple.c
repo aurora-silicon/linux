@@ -8212,7 +8212,8 @@ static bool apple_pcie_s2r_reinit(struct apple_pcie *pcie);
 static void apple_pcie_hib_save(struct apple_pcie *pcie);
 static void apple_pcie_hib_arm_commit_pwren(struct apple_pcie *pcie);
 static void apple_pcie_hib_arm_commit_quiesce(struct apple_pcie *pcie);
-static void apple_pcie_hib_restore_noirq(struct apple_pcie *pcie, const char *what);
+static void apple_pcie_hib_restore_noirq(struct apple_pcie *pcie, const char *what,
+					 bool defer_bringup);
 static void apple_pcie_hib_ports_up_noirq(struct apple_pcie *pcie);
 /*
  * The J716c radio drivers save PCI state without entering D3. The PCI core
@@ -8970,7 +8971,8 @@ static int apple_pcie_resume_noirq(struct device *dev)
 	if (!pcie->hw->tunneled) {
 		if (pcie->hib_saved) {
 			if (pm_resume_via_firmware()) {
-				apple_pcie_hib_restore_noirq(pcie, "S2R");
+				apple_pcie_hib_restore_noirq(pcie, "S2R",
+							     !pcie->hw->s2r_noirq);
 				if (pcie->hw->s2r_noirq)
 					apple_pcie_hib_ports_up_noirq(pcie);
 			} else {
@@ -10468,7 +10470,8 @@ warn:
 }
 
 /* Before the PCI core restores the functions; nothing is written to a port in this phase. */
-static void apple_pcie_hib_restore_noirq(struct apple_pcie *pcie, const char *what)
+static void apple_pcie_hib_restore_noirq(struct apple_pcie *pcie, const char *what,
+					 bool defer_bringup)
 {
 	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
 	struct apple_pcie_port *port;
@@ -10485,7 +10488,7 @@ static void apple_pcie_hib_restore_noirq(struct apple_pcie *pcie, const char *wh
 		dev_info(pcie->dev, "%s: %pOF lost its link, setting it up again\n",
 			 what, port->np);
 	}
-	if (cold && bridge->bus && !pcie->hw->s2r_noirq)
+	if (cold && bridge->bus && defer_bringup)
 		pci_walk_bus(bridge->bus, apple_pcie_hib_keep_fn, pcie);
 }
 
@@ -10781,7 +10784,8 @@ static int apple_pcie_hib_restore_fn(struct apple_pcie_hib_fn *fn)
 	return 0;
 }
 
-static int apple_pcie_hib_restore_bridge(struct apple_pcie_hib_fn *fn)
+static int apple_pcie_hib_restore_bridge(struct apple_pcie_hib_fn *fn,
+					 const char *what)
 {
 	static const unsigned int bridge_regs[] = {
 		PCI_PRIMARY_BUS, PCI_MEMORY_BASE, PCI_PREF_MEMORY_BASE,
@@ -10810,12 +10814,13 @@ static int apple_pcie_hib_restore_bridge(struct apple_pcie_hib_fn *fn)
 	    command != (u16)pdev->saved_config_space[PCI_COMMAND / 4])
 		return -EIO;
 
-	pci_info(pdev, "S2R: bridge configuration restored (buses %#08x, command %#04x)\n",
-		 pdev->saved_config_space[PCI_PRIMARY_BUS / 4], command);
+	pci_info(pdev, "%s: bridge configuration restored (buses %#08x, command %#04x)\n",
+		 what, pdev->saved_config_space[PCI_PRIMARY_BUS / 4], command);
 	return 0;
 }
 
-static int apple_pcie_resume(struct device *dev)
+static int apple_pcie_hib_resume(struct device *dev, const char *what,
+				 bool require_fw_resume)
 {
 	struct apple_pcie *pcie = apple_pcie_lookup(dev);
 	struct apple_pcie_port *port;
@@ -10826,7 +10831,8 @@ static int apple_pcie_resume(struct device *dev)
 	if (!pcie->hib_saved)
 		return 0;
 	pcie->hib_saved = false;
-	if (!apple_pcie_s2r_reinit(pcie) || !pm_resume_via_firmware()) {
+	if (!apple_pcie_s2r_reinit(pcie) ||
+	    (require_fw_resume && !pm_resume_via_firmware())) {
 		list_for_each_entry(port, &pcie->ports, entry)
 			apple_pcie_port_enable_irq(port);
 		return 0;
@@ -10841,14 +10847,19 @@ static int apple_pcie_resume(struct device *dev)
 			continue;
 		}
 		if (!port->hib_cold) {
+			if (!require_fw_resume)
+				apple_pcie_tunnel_restore_irq_hw(port);
 			apple_pcie_hib_rid2sid(pcie, port);
+			if (!require_fw_resume)
+				apple_pcie_port_writel(port, port->saved_intmask,
+						       PORT_INTMSK);
 			apple_pcie_port_enable_irq(port);
 			continue;
 		}
 		ret = apple_pcie_hib_port_up(pcie, port);
 		if (ret) {
-			dev_err(dev, "S2R: %pOF link not back (%d), its functions stay unreachable\n",
-				port->np, ret);
+			dev_err(dev, "%s: %pOF link not back (%d), its functions stay unreachable\n",
+				what, port->np, ret);
 			apple_pcie_port_writel(port, ~0, PORT_INTMSK);
 			apple_pcie_port_writel(port, ~0, PORT_INTSTAT);
 			port->hib_cold = false;
@@ -10857,8 +10868,8 @@ static int apple_pcie_resume(struct device *dev)
 		}
 		apple_pcie_port_enable_irq(port);
 		trained = true;
-		dev_info(dev, "S2R: %pOF link back, PWREN and PERST# cycled as at probe\n",
-			 port->np);
+		dev_info(dev, "%s: %pOF link back, PWREN and PERST# cycled as at probe\n",
+			 what, port->np);
 	}
 	/*
 	 * 100 ms after the last link before configuration requests (PCIe r5.0,
@@ -10871,9 +10882,10 @@ static int apple_pcie_resume(struct device *dev)
 	list_for_each_entry(fn, &pcie->hib_fns, entry) {
 		if (!pci_is_root_bus(fn->pdev->bus) || !fn->port->hib_cold)
 			continue;
-		ret = apple_pcie_hib_restore_bridge(fn);
+		ret = apple_pcie_hib_restore_bridge(fn, what);
 		if (ret)
-			pci_err(fn->pdev, "S2R: bridge configuration restore failed: %d\n", ret);
+			pci_err(fn->pdev, "%s: bridge configuration restore failed: %d\n",
+				what, ret);
 		else
 			fn->port->hib_retrained = true;
 	}
@@ -10882,13 +10894,62 @@ static int apple_pcie_resume(struct device *dev)
 			continue;
 		ret = apple_pcie_hib_restore_fn(fn);
 		if (ret)
-			pci_warn(fn->pdev, "S2R: PCI configuration restore failed: %d\n", ret);
+			pci_warn(fn->pdev, "%s: PCI configuration restore failed: %d\n",
+				 what, ret);
 	}
 	apple_pcie_hib_free_fns(pcie);
 	list_for_each_entry(port, &pcie->ports, entry)
 		port->hib_cold = false;
 	apple_pcie_hib_links_no_l1_2(pcie);
 	return 0;
+}
+
+static int apple_pcie_resume(struct device *dev)
+{
+	return apple_pcie_hib_resume(dev, "S2R", true);
+}
+
+static int apple_pcie_freeze_noirq(struct device *dev)
+{
+	struct apple_pcie *pcie = apple_pcie_lookup(dev);
+
+	if (!pcie->hw->tunneled && apple_pcie_s2r_reinit(pcie))
+		apple_pcie_hib_save(pcie);
+	return 0;
+}
+
+static int apple_pcie_thaw_noirq(struct device *dev)
+{
+	struct apple_pcie *pcie = apple_pcie_lookup(dev);
+	struct apple_pcie_port *port;
+
+	if (!pcie->hw->tunneled && pcie->hib_saved) {
+		pcie->hib_saved = false;
+		list_for_each_entry(port, &pcie->ports, entry)
+			apple_pcie_port_enable_irq(port);
+	}
+	return 0;
+}
+
+/*
+ * After hibernation restore, the SMC restores in the normal .restore phase
+ * rather than .restore_noirq (pm_resume_via_firmware() is false). Defer cold
+ * port bring-up to .restore even on s2r_noirq hosts so PWREN GPIOs on macsmc
+ * are ready, while still capturing saved PCI config before the PCI core runs
+ * restore_noirq on the cold children.
+ */
+static int apple_pcie_restore_noirq(struct device *dev)
+{
+	struct apple_pcie *pcie = apple_pcie_lookup(dev);
+
+	if (!pcie->hw->tunneled && pcie->hib_saved)
+		apple_pcie_hib_restore_noirq(pcie, "hibernation", true);
+	return 0;
+}
+
+static int apple_pcie_restore(struct device *dev)
+{
+	return apple_pcie_hib_resume(dev, "hibernation", false);
 }
 
 static int apple_pcie_l1ss_hold(struct apple_pcie *pcie)
@@ -11110,6 +11171,10 @@ static const struct dev_pm_ops apple_pcie_pm_ops = {
 	.resume_noirq = apple_pcie_resume_noirq,
 	.resume = apple_pcie_resume,
 	.resume_early = apple_pcie_resume_early,
+	.freeze_noirq = apple_pcie_freeze_noirq,
+	.thaw_noirq = apple_pcie_thaw_noirq,
+	.restore_noirq = apple_pcie_restore_noirq,
+	.restore = apple_pcie_restore,
 };
 
 static const struct of_device_id apple_pcie_of_match[] = {
