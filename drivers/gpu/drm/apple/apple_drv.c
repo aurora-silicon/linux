@@ -3799,7 +3799,8 @@ static int __init appledrm_register(void)
 	int ret;
 	if (drm_firmware_drivers_only()) {
 		apple_j613_display_fail();
-		return -ENODEV;
+		/* The ISP still needs the indicator API with no DCP bound. */
+		return 0;
 	}
 
 	/* A refused experimental profile keeps the boot framebuffer available. */
@@ -3855,6 +3856,9 @@ unregister_audio:
 
 static void __exit appledrm_unregister(void)
 {
+	if (drm_firmware_drivers_only())
+		return;
+
 	apple_j613_display_fail();
 #if IS_ENABLED(CONFIG_DRM_APPLE_AUDIO)
 	dcp_audio_unregister();
