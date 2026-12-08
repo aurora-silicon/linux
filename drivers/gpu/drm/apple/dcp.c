@@ -5769,6 +5769,11 @@ void dcp_clamshell_leaving(struct apple_dcp *dcp, struct apple_connector *connec
 /*
  * A DRM client probed @connector (forced detection) and was told @connected:
  * what the steps of the hand-back wait for.
+ *
+ * dcp_lid_dcp is read without dcp_lid_lock here, and the work is queued after
+ * that. The unbind needs no more than cancel_work_sync() against this: the
+ * DRM device is unplugged and shut down (apple_drm_uninit()), or unregistered
+ * on a failed bind, before the components unbind, so no probe is in flight.
  */
 void dcp_clamshell_probed(struct apple_connector *connector, bool connected)
 {
@@ -5909,6 +5914,12 @@ static void dcp_clamshell_handback_work(struct work_struct *work)
 	dcp_typec_handback_done(dcp);
 }
 
+/*
+ * The handler takes every SW_LID switch that has a parent device, and
+ * dcp_lid_closed holds what the last one said: a second switch would
+ * overwrite the first, and one that goes away leaves its state behind. That
+ * fits these machines, whose only lid switch is the SMC's.
+ */
 static void dcp_lid_event(struct input_handle *handle, unsigned int type,
 			  unsigned int code, int value)
 {
