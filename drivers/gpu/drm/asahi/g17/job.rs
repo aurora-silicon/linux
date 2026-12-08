@@ -146,6 +146,8 @@ pub(crate) struct Packet {
     /// When the job's watchdog allowance ends (host ns, [`super::timeout::Allowance::end`]):
     /// zero under the default allowance, `u64::MAX` for a longer one not yet placed.
     allowance_end: AtomicU64,
+    /// Its queue's budget units for this state ([`super::queue::budget`]).
+    _charge: super::queue::budget::Charge,
     /// Another VM's watchdog took the rest of the allowance away
     /// ([`super::timeout::Verdict::forfeits`]).
     forfeited: AtomicBool,
@@ -174,6 +176,7 @@ impl Packet {
         inputs: KVVec<Fence>,
         shared_inputs: Option<super::sync_input::CommandInputs>,
         producers: Option<Producers>,
+        charge: super::queue::budget::Charge,
     ) -> Result<Arc<Self>> {
         if command.is_none() {
             return Err(EINVAL);
@@ -198,6 +201,7 @@ impl Packet {
             early: AtomicI32::new(0),
             backlog: AtomicBool::new(false),
             allowance_end: AtomicU64::new(0),
+            _charge: charge,
             forfeited: AtomicBool::new(false),
             first_excuse: AtomicU64::new(0),
             ordinal: AtomicU64::new(0),

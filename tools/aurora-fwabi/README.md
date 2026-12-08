@@ -88,3 +88,34 @@ First run (27.2 facts, 46 call sites): 42 agree. The four that do not:
 - Three `dcpep_swap_submit` (A458) calls with the 7472-byte
   `dcp_swap_submit_req_v27_a407`: these run only with the J714s A407 table
   (`dcp->v27_a407`), not the 27.2 table, so the comparison does not apply.
+
+### Every interface with a method table
+
+`--source` picks the interface's object, `--interface` its facts and
+`--table` its method table:
+
+| Source | Interface (builds) | Table | Call sites |
+|---|---|---|---|
+| `iomfb_v12_3.c` | 12.3 (21E230) | `dcp_methods` | 24: 16 ok, 8 no-fact |
+| `iomfb_v13_3.c` | 13.5 (22G74) | `dcp_methods` | 25: 17 ok, 8 no-fact |
+| `iomfb_h17p.c` | 26.6.2-h17p (25F84, 25G76, 25G83) | `dcp_methods` | 45: 31 ok, 12 not-in-table, 2 not-compiled |
+| `iomfb_v27.c` | 27.0 (26A428) | `dcp_methods_27_0` | 46: 41 ok, 4 MISMATCH (the same four calls, 27.0 tags A408/A479), 1 not-in-table |
+| `iomfb_v27.c` | 27.2 (26B123, 26B131) | `dcp_methods_27_2` | 46: 42 ok, 4 MISMATCH (above) |
+| `iomfb_v27.c` | 27.3 (26C5035r) | `dcp_methods_27_3` | 46: 19 ok, 27 not-in-table |
+
+- no-fact: the 12.x/13.x kernel scan cannot bound the payload of some
+  methods (39 of 171 in 12.3, 45 of 192 in 13.5); the facts list them with
+  null sizes rather than guess, so the method-table check still covers them.
+- not-compiled: the call sits in a function the compiler drops, so it is not
+  in the object; it is listed, never compared.
+- The SoC display driver of H17P (A18 Pro) numbers its SoC methods
+  differently from every other SoC (its A030 is the others' A033, and so on
+  through A041). An interface's methods are therefore the union of the other
+  SoCs' sets and the family set; H17P has its own interface (`-h17p`), which
+  `iomfb_h17p.c` uses. A build belongs to one interface in the facts file, so
+  the 27.x H17P sets are not in it. Checked against them separately, the
+  shared 27.2 table puts five SoC calls on different H17P methods:
+  `dcpep_setup_video_limits` (A027), `dcpep_pipe_cfg_031` (A033),
+  `dcpep_dfb_query` (A035), `dcpep_get_dfb_info` (A036) and
+  `dcpep_get_dfb_compression_info` (A037). That matters only if those calls
+  run on an H17P DCP with 27.x firmware.
