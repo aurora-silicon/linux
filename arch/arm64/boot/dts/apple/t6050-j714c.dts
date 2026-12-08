@@ -562,3 +562,11 @@
 };
 
 #include "t6050-aop.dtsi"
+
+/*
+ * External displays, on all three ports: the J714s's routes. The J714cAP ADT has the
+ * J714sAP's dcpext0..3, display crossbars, atc0..2 DP IN controllers and PD controller
+ * ports, so the J714s file applies unchanged. The engines stay disabled until the boot
+ * loader hands them over.
+ */
+#include "t6050-j714s-display.dtsi"
