@@ -107,7 +107,27 @@ impl Firmware {
         }
         self.session.regs.set_asc_control(control | ASC_RUN)?;
         regs::mb();
-        self.session.rtkit.boot()
+        self.session.rtkit.boot()?;
+        if self.session.idle_power_off() {
+            match super::channel::devctl_submit(
+                &mut self.session,
+                &mut self.channels,
+                &mut self.events,
+                &self.init,
+                &super::fw::channels::devctl::DevCtl::idle_power_off(true),
+                true,
+            ) {
+                Ok(()) | Err(EAGAIN) => {}
+                Err(error) => {
+                    dev_warn!(
+                        self.session.dev.as_ref(),
+                        "G16: post-sleep idle_power_off re-arm failed: {:?}\n",
+                        error
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 }
 
