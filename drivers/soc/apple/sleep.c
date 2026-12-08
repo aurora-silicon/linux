@@ -636,6 +636,8 @@ struct apple_sleep_ops {
 	void (*prepare_regs)(struct apple_sleep *s);
 	void (*undo_regs)(struct apple_sleep *s);
 	int (*display_off)(struct apple_sleep *s);
+	/* Optional: apple_sleep_display_power_cycle() for display coprocessor @display */
+	int (*display_cycle)(struct apple_sleep *s, unsigned int display);
 	int (*display_stop)(struct apple_sleep *s);
 	/* After the always-on GPU stop, right before SEP's sleep request. */
 	void (*before_enclave)(struct apple_sleep *s);
@@ -898,6 +900,13 @@ struct apple_sleep_soc {
 	bool wdt_wd1;
 	/* The SMC gets pmVC and WKTP before slpa (gen 1, as t6000 has them) */
 	bool smc_gen1_keys;
+	/*
+	 * SEP's sleep request before ops->display_off: on T6000 the display's lowering waits
+	 * for SEP's power gate. Neither can be taken back, so SEP's request is the last
+	 * refusal, after every other check, and ops->display_off runs past it.
+	 * ops->before_enclave runs before the request.
+	 */
+	bool enclave_first;
 	/* The wait after the SMC's answer to slpa, if not the driver's */
 	unsigned int smc_settle_ms;
 	/* SEP's word: DEV_DISABLE, and not an actual state of 0, says that it is down */
@@ -909,6 +918,8 @@ struct apple_sleep_soc {
 	 * as macOS), in place of the stop ahead of it.
 	 */
 	bool commit_stops_cpus;
+	/* Deferred SMC notice runs before prepare_regs and the late coprocessor stops (PMP). */
+	bool smc_before_peers;
 };
 
 struct apple_sleep {
@@ -1119,6 +1130,7 @@ struct apple_sleep {
 	} gate[SLEEP_GATES_MAX];
 	unsigned int gate_count;
 	/* The AP pins, which a deep sleep resets */
+	struct device_node *pins_np;
 	void __iomem *pins;
 	u32 *pins_saved;
 	unsigned long *pins_skip;
@@ -1126,6 +1138,12 @@ struct apple_sleep {
 	unsigned int pin_irq_groups;
 	bool pins_saved_valid;
 	bool pins_lost;
+	/* Conventional reinit PCIe endpoint rails to power off only at commit */
+#define SLEEP_PCIE_PWREN_MAX	4
+	struct apple_sleep_pcie_pwren pcie_pwren[SLEEP_PCIE_PWREN_MAX];
+	int pcie_pwren_ret[SLEEP_PCIE_PWREN_MAX];
+	unsigned int npcie_pwren;
+	bool pcie_pwren_ran;
 	/* The radio port's PERST# among them, or -1 */
 	int radio_perst;
 	bool radio_perst_low;
@@ -1617,9 +1635,133 @@ EXPORT_SYMBOL_GPL(apple_sleep_radio_port_up);
 
 #define PIN_REG(n)		(4 * (n))
 #define PIN_DATA		BIT(0)
+#define PIN_MODE		GENMASK(3, 1)
+#define PIN_MODE_HI		BIT(4)
+#define PIN_MODE_OUT		1
 #define PIN_LOCK		BIT(21)
 #define PIN_CTL			0xc48
 #define PIN_IRQ(g, w)		(0x800 + 0x40 * (g) + 4 * (w))
+
+static DEFINE_SPINLOCK(apple_sleep_pcie_pwren_lock);
+
+static void apple_sleep_pcie_pwren_clear(struct apple_sleep *s)
+{
+	unsigned long flags;
+
+	if (!s)
+		return;
+	spin_lock_irqsave(&apple_sleep_pcie_pwren_lock, flags);
+	s->npcie_pwren = 0;
+	s->pcie_pwren_ran = false;
+	spin_unlock_irqrestore(&apple_sleep_pcie_pwren_lock, flags);
+}
+
+int apple_sleep_pcie_pwren_arm(struct device_node *perst_np,
+			       const struct apple_sleep_pcie_pwren *desc)
+{
+	struct apple_sleep *s = READ_ONCE(apple_sleep);
+	unsigned long flags;
+	unsigned int i;
+	int ret = 0;
+
+	if (!s || !desc || !desc->smc_key || !s->pins || !s->pins_np ||
+	    !apple_sleep_smc_defer_notice())
+		return -EOPNOTSUPP;
+	if (!perst_np || perst_np != s->pins_np || desc->perst_pin < 0 ||
+	    (u32)desc->perst_pin >= s->npins ||
+	    test_bit(desc->perst_pin, s->pins_skip))
+		return -EINVAL;
+
+	spin_lock_irqsave(&apple_sleep_pcie_pwren_lock, flags);
+	for (i = 0; i < s->npcie_pwren; i++) {
+		if (s->pcie_pwren[i].smc_key == desc->smc_key &&
+		    s->pcie_pwren[i].perst_pin == desc->perst_pin) {
+			s->pcie_pwren[i] = *desc;
+			goto out;
+		}
+	}
+	if (s->npcie_pwren >= SLEEP_PCIE_PWREN_MAX) {
+		ret = -ENOSPC;
+		goto out;
+	}
+	s->pcie_pwren[s->npcie_pwren] = *desc;
+	s->pcie_pwren_ret[s->npcie_pwren] = 0;
+	s->npcie_pwren++;
+out:
+	spin_unlock_irqrestore(&apple_sleep_pcie_pwren_lock, flags);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_pcie_pwren_arm);
+
+/*
+ * Assert PERST# on armed non-wakeup reinit ports past the commit boundary,
+ * right before the PCIe domain and reference clock power off. Writes the AP
+ * pin register directly so pinctrl-apple-gpio's flat regcache stays aligned
+ * with sleep_pins_save()/apple_sleep_restore_pins().
+ */
+#define SLEEP_PCIE_PERST_US	100
+
+static bool sleep_ps_on(struct apple_sleep *s, u32 offset);
+
+static void apple_sleep_pcie_pwren_perst(struct apple_sleep *s)
+{
+	unsigned int i;
+
+	if (!s->npcie_pwren || !s->pins)
+		return;
+	if (s->soc->ps.gpio && !sleep_ps_on(s, s->soc->ps.gpio))
+		return;
+	for (i = 0; i < s->npcie_pwren; i++) {
+		void __iomem *reg = s->pins + PIN_REG(s->pcie_pwren[i].perst_pin);
+		bool high = !s->pcie_pwren[i].perst_active_low;
+
+		writel((readl(reg) & ~(PIN_MODE | PIN_MODE_HI | PIN_DATA)) |
+		       FIELD_PREP(PIN_MODE, PIN_MODE_OUT) | (high ? PIN_DATA : 0),
+		       reg);
+	}
+	udelay(SLEEP_PCIE_PERST_US);
+}
+
+/*
+ * Lower armed non-wakeup endpoint PWREN rails over the polled saved SMC lane
+ * after the PCIe domain has powered off and before the final sleep notice.
+ */
+static void apple_sleep_pcie_pwren_off(struct apple_sleep *s)
+{
+	unsigned int i;
+
+	if (!s->npcie_pwren || !s->smc.held || !s->smc.saved_ops ||
+	    !s->smc.saved_ops->write_u32)
+		return;
+	s->pcie_pwren_ran = true;
+	for (i = 0; i < s->npcie_pwren; i++)
+		s->pcie_pwren_ret[i] =
+			s->smc.saved_ops->write_u32(s->smc.data,
+						    s->pcie_pwren[i].smc_key,
+						    s->pcie_pwren[i].smc_off_val);
+}
+
+/*
+ * Keep PERST# asserted on wake while an endpoint rail powered off at commit
+ * is still off; apple_pcie_setup_link() raises PWREN, waits Tpvperl, and then
+ * deasserts PERST# via pinctrl-apple-gpio.
+ */
+static bool apple_sleep_pcie_pwren_hold_perst(struct apple_sleep *s,
+					      unsigned int pin, bool *high)
+{
+	unsigned int i;
+
+	if (!s->pcie_pwren_ran)
+		return false;
+	for (i = 0; i < s->npcie_pwren; i++) {
+		if (!s->pcie_pwren_ret[i] &&
+		    s->pcie_pwren[i].perst_pin == (int)pin) {
+			*high = !s->pcie_pwren[i].perst_active_low;
+			return true;
+		}
+	}
+	return false;
+}
 
 /* Before any device suspends, with the pins' domain on. Skipped pins aren't read. */
 static void sleep_pins_save(struct apple_sleep *s)
@@ -1659,9 +1801,14 @@ void apple_sleep_restore_pins(void)
 	for (pin = 0; pin < s->npins; pin++) {
 		void __iomem *reg = s->pins + PIN_REG(pin);
 		u32 want = s->pins_saved[pin], cur;
+		bool perst_high;
 
 		if (test_bit(pin, s->pins_skip))
 			continue;
+		if (apple_sleep_pcie_pwren_hold_perst(s, pin, &perst_high))
+			want = (want & ~(PIN_MODE | PIN_MODE_HI | PIN_DATA)) |
+			       FIELD_PREP(PIN_MODE, PIN_MODE_OUT) |
+			       (perst_high ? PIN_DATA : 0);
 		cur = readl(reg);
 		changed += cur != want;
 		writel(cur, reg);
@@ -2515,6 +2662,39 @@ void apple_sleep_display_quiesced(struct device *dev, bool quiesced)
 			WRITE_ONCE(s->display[i].quiesced, quiesced);
 }
 EXPORT_SYMBOL_GPL(apple_sleep_display_quiesced);
+
+/**
+ * apple_sleep_display_power_cycle() - power a display coprocessor's CPU domain off and on again
+ * @dev: the coprocessor, one of the sleep controller's apple,display-coprocessors
+ *
+ * For its driver's resume after a refused sleep, when the firmware it stopped for the sleep
+ * only starts again from the power loss a real sleep gives it. The domain goes off as the
+ * sleep's entry takes it and comes back as it was. The caller has stopped the coprocessor's
+ * CPU and keeps the coprocessor's registers from being accessed until this returns.
+ *
+ * Context: process context, with the system's devices resuming or resumed.
+ * Return: 0 with the domain power-cycled and on. -ENODEV with no sleep controller, or for a
+ * device that is not one of its display coprocessors, and -EOPNOTSUPP where the SoC has no
+ * such sequence: nothing was written. -EIO if the domain is not on: the coprocessor's
+ * registers may have no power and must not be accessed. Any other error: the cycle did not
+ * complete, and the domain is on.
+ */
+int apple_sleep_display_power_cycle(struct device *dev)
+{
+	struct apple_sleep *s = apple_sleep;
+	unsigned int i;
+
+	if (!s)
+		return -ENODEV;
+	if (!s->soc->ops->display_cycle)
+		return -EOPNOTSUPP;
+	for (i = 0; i < s->soc->ndisp; i++)
+		if (s->display[i].np == dev->of_node)
+			return s->soc->ops->display_cycle(s, i);
+
+	return -ENODEV;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_display_power_cycle);
 
 /*
  * MPIDR's cluster is affinity 2, its core affinity 0, as 0.0.n and 1.1.n on T8140, unless the
@@ -5222,8 +5402,6 @@ static int apple_sleep_raise_apcie_gen4(struct apple_sleep *s)
 #define RADIO_CFG_BUSES		0x18
 #define RADIO_CFG_RO_WR		0x8bc
 #define RADIO_LINK_US		1000000
-#define PIN_MODE		GENMASK(3, 1)
-#define PIN_MODE_OUT		1
 
 /* APCIECoreRCGen4Port::_resetPortHardware */
 static const u32 radio_port_reset[][2] = {
@@ -7096,7 +7274,7 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 		return apple_sleep_enter_dry(s);
 	ret = apple_sleep_cpus_hold(s);
 	late_display = sleep_display_late(s);
-	if (!ret && !late_display) {
+	if (!ret && !late_display && !s->soc->enclave_first) {
 		step = "display prepare";
 		if (s->soc->regions)
 			s->regs_staged = true;
@@ -7161,6 +7339,12 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 	/* No returning error path below this point. */
 	if (!s->soc->ops->display_stop)
 		apple_sleep_coprocs_stop(s, true);
+	/* After the first stops: T6000's takes the GPU's domain down with the display's. */
+	if (s->soc->enclave_first) {
+		ret = s->soc->ops->display_off(s);
+		if (ret)
+			panic("Apple display power-down after the SEP stop failed: %d", ret);
+	}
 	/* Its driver's stop ran just above; past the last refusal, a failure goes on. */
 	if (late_display) {
 		ret = s->soc->ops->display_off(s);
@@ -7172,6 +7356,13 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 		sleep_wake_arm(s);
 		s->wake_masks_saved = true;
 	}
+	if (s->soc->smc_before_peers && !s->soc->ops->commit_notice &&
+	    apple_sleep_smc_defer_notice()) {
+		ret = apple_sleep_smc_late_notice(s);
+		if (ret)
+			panic("Apple SMC sleep notice failed before peer stop: %d", ret);
+	}
+	apple_sleep_pcie_pwren_perst(s);
 	s->soc->ops->prepare_regs(s);
 	s->regs_staged = true;
 	apple_sleep_coprocs_stop(s, false);
@@ -7179,8 +7370,9 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 		ret = s->soc->ops->commit_notice(s);
 		if (ret)
 			panic("Apple committed SMC notice failed after peer stop: %d", ret);
-	} else if (apple_sleep_smc_defer_notice()) {
+	} else if (!s->soc->smc_before_peers && apple_sleep_smc_defer_notice()) {
 		/* Gen 1: the SMC hears last, after SEP and the other coprocessors stopped. */
+		apple_sleep_pcie_pwren_off(s);
 		ret = apple_sleep_smc_late_notice(s);
 		if (ret)
 			panic("Apple SMC sleep notice failed after peer stop: %d", ret);
@@ -7581,6 +7773,8 @@ static int apple_sleep_enter(suspend_state_t state)
 	 * and ahead of the domain power-down in the last mile.
 	 */
 	if (apple_sleep_smc_defer_notice()) {
+		apple_sleep_pcie_pwren_perst(s);
+		apple_sleep_pcie_pwren_off(s);
 		ret = apple_sleep_smc_late_notice(s);
 		dev_info(s->dev, "TEST: SMC notice after peer stops: %d\n", ret);
 		if (ret)
@@ -7646,6 +7840,7 @@ static int apple_sleep_begin(suspend_state_t state)
 		apple_sleep->apcie_port_stopped = false;
 		apple_sleep->usb_down_ran = false;
 		apple_sleep->smc_woke_alone = false;
+		apple_sleep_pcie_pwren_clear(apple_sleep);
 		sleep_pins_save(apple_sleep);
 	}
 	/* Before the sleep takes WD1 over: what user space had, for .end */
@@ -7671,6 +7866,7 @@ static int apple_sleep_begin(suspend_state_t state)
 static void apple_sleep_end(void)
 {
 	WRITE_ONCE(sleep_deep_requested, false);
+	apple_sleep_pcie_pwren_clear(apple_sleep);
 	sleep_ans_late_release(true);
 	sleep_v27_scope_end();
 	if (pm_suspend_via_firmware() && apple_sleep->soc->ops->finish)
@@ -8136,6 +8332,21 @@ static void apple_sleep_report(void)
 			dev_err(s->dev,
 				"PCIe port %d's PHY clocks did not ack after the wake: %d\n",
 				s->apcie_ports[i].idx, s->apcie_ports[i].clk_ret);
+	}
+	if (s->pcie_pwren_ran) {
+		unsigned int p;
+
+		for (p = 0; p < s->npcie_pwren; p++) {
+			u32 key = s->pcie_pwren[p].smc_key;
+
+			if (s->pcie_pwren_ret[p])
+				dev_warn(s->dev, "PCIe endpoint rail %p4ch power-off failed at commit: %d\n",
+					 &key, s->pcie_pwren_ret[p]);
+			else
+				dev_info(s->dev, "PCIe endpoint rail %p4ch powered off at commit\n",
+					 &key);
+		}
+		apple_sleep_pcie_pwren_clear(s);
 	}
 }
 
@@ -9040,6 +9251,8 @@ static void apple_sleep_find_radio_perst(struct apple_sleep *s, struct device_no
 	of_node_put(host);
 }
 
+static void apple_sleep_put_node(void *np);
+
 /* macOS leaves the skipped pins alone, and reading one may fault. */
 static void apple_sleep_map_pins(struct apple_sleep *s)
 {
@@ -9068,8 +9281,11 @@ static void apple_sleep_map_pins(struct apple_sleep *s)
 	s->pin_irq_groups = of_irq_count(np);
 	s->npins = npins;
 	s->pins = of_iomap(np, 0);
-	if (s->pins)
+	if (s->pins) {
+		if (!devm_add_action_or_reset(s->dev, apple_sleep_put_node, of_node_get(np)))
+			s->pins_np = np;
 		apple_sleep_find_radio_perst(s, np);
+	}
 out:
 	of_node_put(np);
 }
@@ -11588,6 +11804,7 @@ static const struct apple_sleep_soc t8142_sleep_soc = {
 	.wake_last_word = GENMASK(11, 0),
 };
 
+#include "sleep-t6000.h"
 #include "sleep-t8103.h"
 #include "sleep-t8122.h"
 #include "sleep-t8112.h"
@@ -11606,6 +11823,7 @@ static const struct of_device_id apple_sleep_of_match[] = {
 	{ .compatible = "apple,t6040-sleep", .data = &t6040_sleep_soc },
 	{ .compatible = "apple,t6050-sleep", .data = &t6050_sleep_soc },
 	{ .compatible = "apple,t6050-j716c-sleep", .data = &t6050_j716c_sleep_soc },
+	{ .compatible = "apple,t6000-sleep", .data = &t6000_sleep_soc },
 	{ .compatible = "apple,t8103-sleep", .data = &t8103_sleep_soc },
 	{ .compatible = "apple,t8112-sleep", .data = &t8112_sleep_soc },
 	{ .compatible = "apple,t8122-sleep", .data = &t8122_sleep_soc },

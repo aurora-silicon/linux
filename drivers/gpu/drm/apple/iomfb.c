@@ -947,6 +947,40 @@ void iomfb_reset_transport(struct apple_dcp *dcp)
 	iomfb_channels_idle_wake(dcp);
 }
 
+/*
+ * The call stacks of a firmware without the queue, emptied before it starts again, with its
+ * mailbox off. A call the last session left unanswered would stay on its channel: every
+ * command after it then goes out on the callback context (dcp_call_context()), and an ack
+ * can be paired with a slot whose record is gone. Its callback is not run, as that may send
+ * the next call of a sequence: what waited for it has timed out, and its cookie is not
+ * released.
+ */
+void iomfb_channels_reset(struct apple_dcp *dcp)
+{
+	struct dcp_channel *channels[] = {
+		&dcp->ch_cmd, &dcp->ch_oobcmd, &dcp->ch_cb,
+		&dcp->ch_oobcb, &dcp->ch_async, &dcp->ch_oobasync,
+	};
+	unsigned int i, dropped = 0;
+
+	if (iomfb_uses_queue(dcp))
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(channels); i++) {
+		struct dcp_channel *ch = channels[i];
+
+		dropped += ch->depth;
+		memset(ch->callbacks, 0, sizeof(ch->callbacks));
+		memset(ch->cookies, 0, sizeof(ch->cookies));
+		memset(ch->output, 0, sizeof(ch->output));
+		WRITE_ONCE(ch->depth, 0);
+		ch->warned_busy = false;
+	}
+	if (dropped)
+		dev_warn(dcp->dev, "%u calls the firmware never answered dropped at its restart\n",
+			 dropped);
+}
+
 void iomfb_queue_stop(struct apple_dcp *dcp)
 {
 	struct iomfb_callback *item;
@@ -3855,6 +3889,12 @@ void dcp_hotplug(struct work_struct *work)
 		    */
 		   !READ_ONCE(dcp->typec_enable_pending) &&
 		   !READ_ONCE(dcp->mode_state.changing) &&
+		   /*
+		    * Nor for a panel back with the lid open, after its pipe
+		    * drove a Type-C display: it has no link to retrain, and
+		    * its compositor sets its mode anew.
+		    */
+		   !(dcp->clamshell && connector == dcp->fixed_connector) &&
 		   /* T6040 S2R: applied again once the link work is through. */
 		   !READ_ONCE(dcp->t6040_relinking) &&
 		   (!dcp_uses_t6020_tunnel_flow(dcp) ||
@@ -4065,6 +4105,13 @@ static void dcpep_handle_ack(struct apple_dcp *dcp, enum dcp_context_id context)
 		dev_warn(dcp->dev, "ignoring ack on idle context %X\n", context);
 		return;
 	}
+	/* Its slot would be past the call stack. */
+	if (ch->depth > DCP_MAX_CALL_DEPTH) {
+		dev_err(dcp->dev, "call stack of context %X is %u deep: ack dropped\n",
+			context, ch->depth);
+		WRITE_ONCE(dcp->crashed, true);
+		return;
+	}
 
 	dcp_pop_depth(&ch->depth);
 	iomfb_channels_idle_wake(dcp);
@@ -4077,6 +4124,17 @@ static void dcpep_handle_ack(struct apple_dcp *dcp, enum dcp_context_id context)
 	ch->callbacks[ch->depth] = NULL;
 	ch->cookies[ch->depth] = NULL;
 	ch->output[ch->depth] = NULL;
+
+	/*
+	 * dcp_push() saves a record's address with every command: this slot holds none.
+	 * A callback it still has is run without an output, as for a corrupt record below.
+	 */
+	if (!out) {
+		dev_warn(dcp->dev, "ack for an empty call slot on context %X\n", context);
+		if (cb)
+			cb(dcp, NULL, cookie);
+		return;
+	}
 
 	/*
 	 * An ack completes the innermost pending command on its context.  The
@@ -4352,6 +4410,7 @@ int dcp_modes_replace(struct apple_dcp *dcp, struct dcp_parse_ctx *ctx,
 	unsigned long flags;
 	bool provisional;
 	u32 entries = 0, panel_rows = 0;
+	bool panel;
 	int ret = 0;
 
 	/* A stale transfer is refused before it is parsed, as it is published. */
@@ -4392,9 +4451,11 @@ int dcp_modes_replace(struct apple_dcp *dcp, struct dcp_parse_ctx *ctx,
 		ctx->tiled_width = dcp->dptxport[0].tile_width;
 		ctx->tiled_height = dcp->dptxport[0].tile_height;
 	}
+	/* Not the panel's notch and rules while its pipe drives a Type-C display. */
+	panel = dcp->fixed_connector_type == DRM_MODE_CONNECTOR_eDP &&
+		!(dcp->clamshell && dcp->connector_type == DRM_MODE_CONNECTOR_USB);
 	modes = enumerate_modes(ctx, &nr_modes, dcp->width_mm, dcp->height_mm,
-				dcp->notch_height,
-				dcp->fixed_connector_type == DRM_MODE_CONNECTOR_eDP,
+				panel ? dcp->notch_height : 0, panel,
 				h17p_external);
 	if (IS_ERR(modes)) {
 		ret = PTR_ERR(modes);
@@ -4646,6 +4707,26 @@ void dcp_link_report(struct apple_dcp *dcp, const struct drm_display_mode *mode)
 	dev_info(dcp->dev, "ext %u: %s\n", dcp->index ? dcp->index - 1 : 0, line);
 }
 
+/*
+ * The EDID of an M4 internal panel: the identity and colour target of every
+ * internal panel, with the firmware's one timing.
+ */
+static void dcp_m4_panel_edid(struct apple_dcp *dcp, struct drm_connector *connector,
+			      const struct drm_display_mode *timing)
+{
+	struct dcp_display_mode mode = { .mode = *timing };
+	const struct drm_edid *edid;
+	u64 generation;
+
+	edid = dcp_panel_edid_snapshot(dcp, &mode, 1, &generation);
+	if (IS_ERR(edid)) {
+		dev_dbg(dcp->dev, "panel EDID generation failed: %pe\n", edid);
+		edid = NULL;
+	}
+	drm_edid_connector_update(connector, edid);
+	drm_edid_free(edid);
+}
+
 int dcp_get_modes(struct drm_connector *connector)
 {
 	struct apple_connector *apple_connector = to_apple_connector(connector);
@@ -4717,6 +4798,9 @@ int dcp_get_modes(struct drm_connector *connector)
 			drm_mode_probed_add(connector, mode);
 			n++;
 		}
+		/* The panel's EDID lists its timing, not its notch-free twin. */
+		dcp_m4_panel_edid(dcp, connector, &fixed);
+		/* The EDID's size is in whole centimetres. */
 		of_property_read_u32(dcp->dev->of_node, "apple,panel-width-mm",
 				     &connector->display_info.width_mm);
 		of_property_read_u32(dcp->dev->of_node, "apple,panel-height-mm",
@@ -4865,7 +4949,9 @@ int dcp_get_modes(struct drm_connector *connector)
 	} else {
 		u64 generation = 0;
 		u32 defaults = 0;
-		bool panel = dcp->panel_identity && dcp_has_panel(dcp);
+		/* Not the panel's identity for a Type-C display its pipe drives. */
+		bool panel = dcp->panel_identity && dcp_has_panel(dcp) &&
+			     !(dcp->clamshell && apple_connector != dcp->fixed_connector);
 		const struct drm_edid *derived = nr_modes ?
 			/* The panel's EDID lists its timings, not their notch-free twins. */
 			(panel ? dcp_panel_edid_snapshot(dcp, modes, nr_modes -
@@ -7398,6 +7484,9 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 		if (!new || !new->active)
 			return;
 		ret = iomfb_m4_error(dcp);
+		/* The colour matrix goes with this commit's frame, else the one shown. */
+		if (!ret && new->color_mgmt_changed && iomfb_m4_has_ctm(dcp))
+			ret = iomfb_m4_set_ctm(dcp, new->ctm ? new->ctm->data : NULL, !plane);
 		/* A CRTC-only commit publishes no new framebuffer. */
 		if (!ret && plane) {
 			/* A notch-free mode is scanned out below the notch rows. */

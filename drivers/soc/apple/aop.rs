@@ -3127,8 +3127,7 @@ const HW_CFG_T8103_DIRECT: AopHwConfig = AopHwConfig {
     bootargs_word_access: false,
     halt_on_failed_start: false,
     without_fw_regions: None,
-    // Measured across real sleeps with its endpoints stopped only.
-    s2r_notice: AOP_S2R_ENDPOINTS,
+    s2r_notice: AOP_S2R_ENDPOINTS | AOP_S2R_AP_IDLE,
 };
 /// T8103 (M1): from firmware 27 on, the AOP runs its external code and data
 /// from DRAM, which the bootloader reserves in `memory-region`, and stops
@@ -3162,6 +3161,9 @@ const HW_CFG_T8112: AopHwConfig = AopHwConfig {
     s2r_notice: AOP_S2R_ENDPOINTS | AOP_S2R_AP_IDLE,
 };
 /// `nCal` keeps the firmware's own value, as on T8112.
+///
+/// The sleep and wake lists are the twelve AFK endpoints the traced profiles name; the order
+/// is untraced on this SoC.
 const HW_CFG_T6000: AopHwConfig = AopHwConfig {
     ec0p: 0x020000,
     ncal: None,
@@ -3170,8 +3172,8 @@ const HW_CFG_T6000: AopHwConfig = AopHwConfig {
     patch_bootargs: true,
     epic_v4: false,
     setup_port: false,
-    sleep_endpoints: &[],
-    wake_endpoints: &[],
+    sleep_endpoints: &[0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b],
+    wake_endpoints: &[0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b],
     setup_epmap_endpoints: false,
     setup_wait_system_endpoints: true,
     quiesce_on_unbind: false,

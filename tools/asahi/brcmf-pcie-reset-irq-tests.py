@@ -44,6 +44,8 @@ typedef uint32_t u32;
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define WRITE_ONCE(x, v) ((x) = (v))
+#define smp_store_release(p, v) (*(p) = (v))
+#define wake_up_all(w) ((void)(w))
 #define brcmf_dbg(...) ((void)0)
 #define brcmf_err(...) ((void)0)
 #define pci_err(...) ((void)0)
@@ -96,8 +98,11 @@ struct brcmf_pciedev_info {
 	bool wakeup_created;
 	bool wakeup_capable;
 	bool wowl_irq;
+	bool wowl_deep_hot;
 	bool reset_wanted;
 	bool setup_complete;
+	bool setup_failed;
+	int setup_wait;
 	bool s2idle_l1_suppressed;
 	void *clm_fw;
 	void *txcap_fw;

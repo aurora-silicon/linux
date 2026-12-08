@@ -218,13 +218,14 @@ def _v27_prelude(root):
     """Host stand-ins for OF and legacy board checks, then the live selector."""
     display_h = (root / 'include/linux/soc/apple/display.h').read_text()
     uuid_defines = [line for line in display_h.splitlines()
-                    if line.startswith(('#define APPLE_T6031_DCP_26B123_UUID ',
+                    if line.startswith(('#define APPLE_T6030_DCP_26B123_UUID ',
+                                        '#define APPLE_T6031_DCP_26B123_UUID ',
                                         '#define APPLE_T6041_DCP_26B123_UUID ',
                                         '#define APPLE_T6041_DCP_26B131_UUID ',
                                         '#define APPLE_T8122_DCP_26B123_UUID ',
                                         '#define APPLE_T8132_DCP_26B123_UUID ',
                                         '#define APPLE_T8132_DCP_26B131_UUID '))]
-    assert len(uuid_defines) == 6
+    assert len(uuid_defines) == 7
     helpers = ('static inline bool apple_dcp_image_v27_2(',
                'static inline bool apple_t8132_dcp_any_v27_2(',
                'static inline bool apple_t8132_dcp_v27_2(',
@@ -236,7 +237,8 @@ def _v27_prelude(root):
                'static inline bool apple_t6031_dcpext_v27_2(',
                'static inline bool apple_t8122_dcp_v27_2(',
                'static inline bool\napple_t8122_dcpext_v27_2_for_internal(',
-               'static inline bool apple_t8122_dcpext_v27_2(')
+               'static inline bool apple_t8122_dcpext_v27_2(',
+               'static inline bool apple_t6030_dcpext_v27_2(')
     # The T8132 27.2 dcpext admission: by processor and image, never by board. No
     # of_machine_is_compatible() exists in these units, so neither it nor the display.h
     # helpers can depend on the machine.
@@ -408,6 +410,17 @@ static int of_property_read_u32(const struct device_node *np, const char *name, 
 }
 static const struct dcp_v14_board *iomfb_v14_7_board(struct device *dev) { return NULL; }
 static const char *iomfb_v14_7_board_name(const struct dcp_v14_board *board) { return ""; }
+static int of_property_match_string(const struct device_node *np,
+                                    const char *prop, const char *val)
+{
+    (void)np; (void)prop; (void)val;
+    return -ENOENT;
+}
+static bool dcp_t6030_ext_native(const struct device_node *np)
+{
+    (void)np;
+    return false;
+}
 static bool ext26;
 static bool dcp_ext26_admitted(struct device_node *np) { return ext26; }
 ''' + helper + '\n' + methods_decl + '\n' + v27_tables + '\n' + selector + '\n'
@@ -445,6 +458,7 @@ struct apple_dcp_hw_data {
     /* Set in the T6030/T6031/T8122 profiles, not read by dcp_apply_dt_profile(). */
     bool afk_name_fallback, v27_early_stop, v27_idle_cache, only_120hz_modes;
     bool no_fw27_panel_pq;
+    bool pinned_dual_stream;
     bool fw27_xrgb_alpha_only, fw27_xrgb_x_alpha;
     const struct dcp_s2r_layout *s2r_layout;
 };

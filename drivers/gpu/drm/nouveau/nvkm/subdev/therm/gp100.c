@@ -23,7 +23,27 @@
  */
 #include "priv.h"
 
+#include <subdev/gpio.h>
 #include <subdev/gsp.h>
+
+#define GP100_PMU_FALCON_CPUCTL		0x10a100
+#define GP100_PMU_FALCON_CPUCTL_HALTED	BIT(4)
+
+#define GP100_FAN_PWM_DIV		0x10eb10
+#define GP100_FAN_PWM_DUTY		0x10eb14
+#define GP100_FAN_PWM_ACT_DIV		0x10eb20
+#define GP100_FAN_PWM_ACT_DUTY		0x10eb24
+#define GP100_FAN_PWM_MASK		0x00001fff
+#define GP100_FAN_PWM_TRIGGER		BIT(31)
+
+#define gp100_therm(p) container_of((p), struct gp100_therm, base)
+struct gp100_therm {
+	struct nvkm_therm base;
+	bool hw_fan_ctrl;
+	bool fan_degraded;
+	bool probe_done;
+	bool logged_fallback;
+};
 
 static int
 gp100_temp_get(struct nvkm_therm *therm)
@@ -47,6 +67,161 @@ gp100_temp_get(struct nvkm_therm *therm)
 		return -ENODEV;
 }
 
+static void
+gp100_fan_apply_default_policy(struct nvbios_therm_fan *bios)
+{
+	if (bios->policy.valid)
+		return;
+
+	bios->policy.valid = true;
+	bios->policy.sampling_ms = 200;
+	bios->policy.temp_min = 45;
+	bios->policy.temp_mid = 83;
+	bios->policy.temp_max = 95;
+	bios->policy.pwm_min = clamp_t(u8, 30, bios->min_duty, bios->max_duty);
+	bios->policy.pwm_mid = clamp_t(u8, 65, bios->policy.pwm_min,
+				       bios->max_duty);
+	bios->policy.pwm_max = clamp_t(u8, 100, bios->policy.pwm_mid,
+				       bios->max_duty);
+	bios->policy.hysteresis = 2;
+	bios->linear_min_temp = bios->policy.temp_min;
+	bios->linear_max_temp = bios->policy.temp_max;
+}
+
+static void
+gp100_fan_probe_ownership(struct gp100_therm *gt)
+{
+	struct nvkm_therm *therm = &gt->base;
+	struct nvkm_subdev *subdev = &therm->subdev;
+	struct nvkm_device *device = subdev->device;
+	const char *curve_src = "VBIOS";
+	const char *reason;
+	u32 cpuctl;
+
+	gt->probe_done = true;
+	gt->hw_fan_ctrl = true;
+
+	if (!therm->fan || strcmp(therm->fan->type, "PWM") != 0)
+		return;
+
+	if (!therm->fan->bios.policy.valid) {
+		gp100_fan_apply_default_policy(&therm->fan->bios);
+		curve_src = "default";
+	}
+
+	cpuctl = nvkm_rd32(device, GP100_PMU_FALCON_CPUCTL);
+	if (cpuctl == 0xffffffff) {
+		reason = "GPU MMIO unavailable, using firmware curve";
+	} else if (!(cpuctl & GP100_PMU_FALCON_CPUCTL_HALTED)) {
+		/*
+		 * PREOS/PMU firmware is actively running and owns the fan PWM
+		 * controller; fall back cleanly to the firmware/BIOS curve.
+		 */
+		reason = "PMU/PREOS active, using firmware curve";
+	} else {
+		u32 div_reg = nvkm_rd32(device, GP100_FAN_PWM_DIV);
+		u32 duty_reg = nvkm_rd32(device, GP100_FAN_PWM_DUTY);
+		u32 divs = div_reg & GP100_FAN_PWM_MASK;
+		u32 cur_duty = duty_reg & GP100_FAN_PWM_MASK;
+		struct dcb_gpio_func func;
+		bool inverted = false;
+		u32 test_duty, rb;
+
+		if (div_reg == 0xffffffff || duty_reg == 0xffffffff || !divs) {
+			reason = "PWM controller unavailable, using firmware curve";
+		} else {
+			if (!nvkm_gpio_find(device->gpio, 0, DCB_GPIO_FAN,
+					    0xff, &func))
+				inverted = !!(func.log[0] & 1);
+
+			/*
+			 * Safe non-decreasing write-verify probe: step slightly
+			 * toward higher fan speed, verify readback, and restore
+			 * immediately so the fan is never slowed or stalled.
+			 */
+			if (inverted)
+				test_duty = cur_duty >= 10 ? cur_duty - 10 :
+					    min(divs, cur_duty + 10);
+			else
+				test_duty = cur_duty + 10 <= divs ?
+					    cur_duty + 10 :
+					    (cur_duty >= 10 ? cur_duty - 10 : 0);
+
+			if (test_duty == cur_duty) {
+				reason = "PWM range too narrow to probe, using firmware curve";
+			} else {
+				nvkm_wr32(device, GP100_FAN_PWM_DUTY,
+					  test_duty | GP100_FAN_PWM_TRIGGER);
+				rb = nvkm_rd32(device, GP100_FAN_PWM_DUTY);
+				nvkm_wr32(device, GP100_FAN_PWM_DUTY,
+					  cur_duty | GP100_FAN_PWM_TRIGGER);
+
+				if (rb != 0xffffffff &&
+				    (rb & GP100_FAN_PWM_MASK) == test_duty) {
+					gt->hw_fan_ctrl = false;
+					reason = "SW temperature-driven fan control active";
+				} else {
+					gt->fan_degraded = true;
+					reason = "PMU halted and PWM locked; fan frozen";
+				}
+			}
+		}
+	}
+
+	if (gt->fan_degraded)
+		nvkm_warn(subdev,
+			  "fan: %s dual-slope curve %uC/%u%% -> %uC/%u%% -> %uC/%u%% (hyst=%uC, %u Hz, duty %u..%u%%); %s\n",
+			  curve_src,
+			  therm->fan->bios.policy.temp_min,
+			  therm->fan->bios.policy.pwm_min,
+			  therm->fan->bios.policy.temp_mid,
+			  therm->fan->bios.policy.pwm_mid,
+			  therm->fan->bios.policy.temp_max,
+			  therm->fan->bios.policy.pwm_max,
+			  therm->fan->bios.policy.hysteresis,
+			  therm->fan->bios.pwm_freq,
+			  therm->fan->bios.min_duty,
+			  therm->fan->bios.max_duty,
+			  reason);
+	else
+		nvkm_info(subdev,
+			  "fan: %s dual-slope curve %uC/%u%% -> %uC/%u%% -> %uC/%u%% (hyst=%uC, %u Hz, duty %u..%u%%); %s\n",
+			  curve_src,
+			  therm->fan->bios.policy.temp_min,
+			  therm->fan->bios.policy.pwm_min,
+			  therm->fan->bios.policy.temp_mid,
+			  therm->fan->bios.policy.pwm_mid,
+			  therm->fan->bios.policy.temp_max,
+			  therm->fan->bios.policy.pwm_max,
+			  therm->fan->bios.policy.hysteresis,
+			  therm->fan->bios.pwm_freq,
+			  therm->fan->bios.min_duty,
+			  therm->fan->bios.max_duty,
+			  reason);
+}
+
+static bool
+gp100_therm_fan_hw_controlled(struct nvkm_therm *therm)
+{
+	struct gp100_therm *gt = gp100_therm(therm);
+
+	if (!gt->probe_done)
+		gp100_fan_probe_ownership(gt);
+
+	return gt->hw_fan_ctrl;
+}
+
+static bool
+gp100_therm_fan_degraded(struct nvkm_therm *therm)
+{
+	struct gp100_therm *gt = gp100_therm(therm);
+
+	if (!gt->probe_done)
+		gp100_fan_probe_ownership(gt);
+
+	return gt->fan_degraded;
+}
+
 static int
 gp100_fan_pwm_ctrl(struct nvkm_therm *therm, int line, bool enable)
 {
@@ -57,14 +232,14 @@ static int
 gp100_fan_pwm_get(struct nvkm_therm *therm, int line, u32 *divs, u32 *duty)
 {
 	struct nvkm_device *device = therm->subdev.device;
-	u32 div_reg = nvkm_rd32(device, 0x10eb20);
-	u32 duty_reg = nvkm_rd32(device, 0x10eb24);
+	u32 div_reg = nvkm_rd32(device, GP100_FAN_PWM_ACT_DIV);
+	u32 duty_reg = nvkm_rd32(device, GP100_FAN_PWM_ACT_DUTY);
 
 	if (div_reg == 0xffffffff || duty_reg == 0xffffffff)
 		return -ENODEV;
 
-	*divs = div_reg & 0x1fff;
-	*duty = duty_reg & 0x1fff;
+	*divs = div_reg & GP100_FAN_PWM_MASK;
+	*duty = duty_reg & GP100_FAN_PWM_MASK;
 	if (!*divs)
 		return -ENODEV;
 
@@ -74,13 +249,33 @@ gp100_fan_pwm_get(struct nvkm_therm *therm, int line, u32 *divs, u32 *duty)
 static int
 gp100_fan_pwm_set(struct nvkm_therm *therm, int line, u32 divs, u32 duty)
 {
+	struct gp100_therm *gt = gp100_therm(therm);
 	struct nvkm_device *device = therm->subdev.device;
+	u32 rb;
 
-	if (!divs || divs > 0x1fff || duty > 0x1fff)
+	if (gp100_therm_fan_hw_controlled(therm))
+		return -EACCES;
+
+	if (!divs || divs > GP100_FAN_PWM_MASK || duty > GP100_FAN_PWM_MASK)
 		return -EINVAL;
 
-	nvkm_mask(device, 0x10eb10, 0x1fff, divs);
-	nvkm_wr32(device, 0x10eb14, duty | 0x80000000);
+	nvkm_mask(device, GP100_FAN_PWM_DIV, GP100_FAN_PWM_MASK, divs);
+	nvkm_wr32(device, GP100_FAN_PWM_DUTY, duty | GP100_FAN_PWM_TRIGGER);
+	rb = nvkm_rd32(device, GP100_FAN_PWM_DUTY);
+	if (rb == 0xffffffff || (rb & GP100_FAN_PWM_MASK) != duty) {
+		gt->hw_fan_ctrl = true;
+		if (nvkm_rd32(device, GP100_PMU_FALCON_CPUCTL) &
+		    GP100_PMU_FALCON_CPUCTL_HALTED)
+			gt->fan_degraded = true;
+		if (!gt->logged_fallback) {
+			gt->logged_fallback = true;
+			nvkm_warn(&therm->subdev,
+				  "fan: PWM write rejected (wrote 0x%04x, read 0x%08x); falling back to firmware curve\n",
+				  duty, rb);
+		}
+		return -EACCES;
+	}
+
 	return 0;
 }
 
@@ -135,7 +330,7 @@ gp100_therm_init(struct nvkm_therm *therm)
 }
 
 static const struct nvkm_therm_func
-gp100_therm = {
+gp100_therm_func = {
 	.init = gp100_therm_init,
 	.pwm_ctrl = gp100_fan_pwm_ctrl,
 	.pwm_get = gp100_fan_pwm_get,
@@ -143,6 +338,8 @@ gp100_therm = {
 	.pwm_clock = gp100_fan_pwm_clock,
 	.temp_get = gp100_temp_get,
 	.fan_sense = gp100_therm_fan_sense,
+	.fan_hw_controlled = gp100_therm_fan_hw_controlled,
+	.fan_degraded = gp100_therm_fan_degraded,
 	.program_alarms = nvkm_therm_program_alarms_polling,
 };
 
@@ -150,8 +347,17 @@ int
 gp100_therm_new(struct nvkm_device *device, enum nvkm_subdev_type type, int inst,
 		struct nvkm_therm **ptherm)
 {
+	struct gp100_therm *gt;
+
 	if (nvkm_gsp_rm(device->gsp))
 		return -ENODEV;
 
-	return nvkm_therm_new_(&gp100_therm, device, type, inst, ptherm);
+	gt = kzalloc_obj(*gt);
+	if (!gt)
+		return -ENOMEM;
+
+	gt->hw_fan_ctrl = true;
+	nvkm_therm_ctor(&gt->base, device, type, inst, &gp100_therm_func);
+	*ptherm = &gt->base;
+	return 0;
 }
