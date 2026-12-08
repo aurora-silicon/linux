@@ -2,6 +2,7 @@
 #include <linux/device.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
+#include <linux/platform_device.h>
 #include <linux/soc/apple/display.h>
 
 int apple_aop_lpai_indicator_set(struct device *dev, bool on);
