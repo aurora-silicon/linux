@@ -1830,10 +1830,10 @@ impl File {
         let mut index = 0;
         while let Some((idx, entry)) = this.vms().find(index, usize::MAX) {
             let vm: &Vm = entry.borrow();
-            if which(vm) {
-                if let Some(status) = vm.vm.status() {
-                    status.mark_client_closed();
-                }
+            let status = if which(vm) { vm.vm.status().cloned() } else { None };
+            drop(entry);
+            if let Some(status) = status {
+                status.mark_client_closed();
             }
             if idx == usize::MAX {
                 break;
@@ -2154,11 +2154,13 @@ impl File {
     ) -> Result<u32> {
         // grab the queue so the xarray spinlock is dropped first
         let queue = file.inner().queues().remove(data.queue_id as usize);
-        if queue.is_none() {
-            Err(ENOENT)
-        } else {
-            Ok(0)
+        let queue = queue.ok_or(ENOENT)?;
+        // Wake a submitter waiting for room in it: it fails with ENOENT. It waits without the
+        // queue's lock, and the admission is the current queue's, which a rebuild replaces.
+        if let Some(room) = queue.lock().queue.admission() {
+            room.close();
         }
+        Ok(0)
     }
 
     /// IOCTL: submit: Submit GPU work to a command submission queue.
@@ -2281,11 +2283,29 @@ impl File {
         };
 
         let objects = file.inner().objects();
-        let mut guard = queue.lock();
-        if let Err(e) = guard.rebuild_if_needed(reg_data, file.inner().usage.clone()) {
-            guard.return_cmdbuf(cmdbuf);
-            return Err(e);
-        }
+        // A full queue takes the submission once it has room. Sleep without its lock, which
+        // nothing that frees the room takes, and check again under it. Nothing is published yet,
+        // so a signal restarts the ioctl with the outputs untouched. The outputs are resolved,
+        // though: a wait that fails otherwise (EIO for a failed VM, ENOENT for a destroyed queue
+        // or a closed client) puts its error in them, as any later failure does. The room is the
+        // live queue's, so the rebuild comes first: it replaces the queue, and its budget with it.
+        let mut guard = loop {
+            let mut guard = queue.lock();
+            if let Err(e) = guard.rebuild_if_needed(reg_data, file.inner().usage.clone()) {
+                guard.return_cmdbuf(cmdbuf);
+                return Err(e);
+            }
+            let Some(room) = guard.queue.admission().filter(|room| room.must_wait()) else {
+                break guard;
+            };
+            drop(guard);
+            if let Err(error) = room.wait() {
+                let mut guard = queue.lock();
+                guard.queue.fail_admission(syncs, data.in_sync_count as usize, error);
+                guard.return_cmdbuf(cmdbuf);
+                return Err(error);
+            }
+        };
         let ret = guard.queue.submit(
             reg_data,
             id,

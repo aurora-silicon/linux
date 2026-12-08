@@ -51,6 +51,12 @@ def generated():
                   f"AVE_FW_TEXT_CRC_{e['soc'].upper()}_{e['build'].upper()}"))
     for source, table, _ in module('dcp-fw-gen').BINDINGS:
         syms.add((f'drivers/gpu/drm/apple/{source}', table))
+    isp = module('isp-fw-gen')
+    rules = isp.version_rules((ROOT / 'drivers/media/platform/apple/isp/isp-drv.c').read_text())
+    for r in json.loads((ROOT / 'drivers/media/platform/apple/isp/isp-fw-facts.json').read_text())['set_file_load']:
+        e = isp.admitted(rules, r['release'])
+        if e:
+            syms.add(('drivers/media/platform/apple/isp/isp-drv.h', e))
     paths.add('drivers/accel/ane/ane_fw_platform.c')
     return syms, paths
 
@@ -93,7 +99,7 @@ RULES = [
      'COMPUTED', f'{OWNER}: add the build to ane-fw-facts.json'),
     ('ISP firmware interface versions', 'linux', r'drivers/media/platform/apple/isp/isp-drv\.h$',
      r'\b(ISP_FIRMWARE_V_\w+)\b\s*[,=]',
-     'PLANNED', f'{OWNER}: ISP stage (same model as the DCP method tables)'),
+     'COMPUTED', f'{OWNER}: add the release to isp-fw-facts.json (its camera driver\'s set-file-load size)'),
     ('PMP SRAM keep windows', 'linux', r'drivers/soc/apple/pmp\.rs$',
      r'(sram_backup)\s*:',
      'COMPUTED', f'{OWNER}: pmp stage (__DATA window per image); generator not written'),

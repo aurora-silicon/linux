@@ -557,6 +557,9 @@ struct ave_frame_result {
 #define AVE_6070_LOWRES_RESULTS 4
 #define AVE_6070_AVC_ENTROPY_TILES 2
 
+/* H.265 QpBdOffsetY/C for 10-bit (6 * (10 - 8)). */
+#define AVE_QP_BD_OFFSET_10 12
+
 /* Fixed 6070 host-interface allocations, independent of picture geometry. */
 #define AVE_6070_CLIENT_MEM_BYTES SZ_1M
 #define AVE_6070_CODED_HEADER_BYTES 0x23000

@@ -487,7 +487,7 @@ impl Context {
         let render_id =
             Arc::pin_init(new_mutex!(render_id, "G17 context render pool identity"), GFP_KERNEL)?;
         let order =
-            Arc::pin_init(new_mutex!(Order::new(), "G17 context admission order"), GFP_KERNEL)?;
+            Arc::pin_init(new_mutex!(Order::new()?, "G17 context admission order"), GFP_KERNEL)?;
         let kill = Arc::new(Kill::new(), GFP_KERNEL)?;
         let order_wait =
             Arc::pin_init(new_condvar!("G17 context admission order wait"), GFP_KERNEL)?;
@@ -1123,7 +1123,7 @@ pub(super) struct TestOrderWindow {
 #[cfg(CONFIG_KUNIT = "y")]
 impl TestOrderWindow {
     pub(super) fn new_full() -> Result<Self> {
-        let order = KBox::pin_init(new_mutex!(Order::new(), "G17 test order"), GFP_KERNEL)?;
+        let order = KBox::pin_init(new_mutex!(Order::new()?, "G17 test order"), GFP_KERNEL)?;
         let wait = KBox::pin_init(new_condvar!("G17 test order wait"), GFP_KERNEL)?;
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL)?;
         let first = {

@@ -92,6 +92,14 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('drop-hysteresis-deadband',
                                    'drop-sensor-err-failsafe',
                                    'drop-pmu-active-fallback'), out()),
+    'nouveau-gp10x-boost-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('react-only-at-limit', 'drop-recovery',
+                                   'sustained-at-base', 'step-while-idle',
+                                   'busy-by-achieved-clock',
+                                   'drop-rate-limit', 'critical-at-boost',
+                                   'replan-every-poll', 'no-failure-retry',
+                                   'drop-volt-key',
+                                   'drop-floor'), out()),
     'nouveau-gp10x-idle-mclk-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-disp-active-guard',
                                    'drop-idle-hysteresis',
@@ -114,6 +122,10 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('keep-fb-null-intr',
                                    'keep-pmu-null-intr',
                                    'keep-therm-null-intr'), out()),
+    'nouveau-falcon-oneinit-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-pmc-enable',
+                                   'drop-reset-pmc-check',
+                                   'drop-enabled-check'), out()),
     'xe-16k-nonposted-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('ring-ctl-page-size', 'guc-page-shift',
                                    'emit-pte-page-size', 'query-min-align-4k',
@@ -327,7 +339,7 @@ ASAHI_TESTS = {
                                    'unlocked-recovery-reset', 'resume-mmio-guard',
                                    'rom-present-guard', 's2idle-window-reset',
                                    'high-window-rom-boot', 'high-window-live-keep',
-                                   'high-window-rom-irq-guard'), out(), PASS),
+                                   'high-window-rom-irq-guard', 'unquiesce-pending'), out(), PASS),
     'bcm4377-sleep-config-tests.py': [([], PASS)],
     'bcm4377-suspend-notifier-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-quirk',), []),
@@ -907,6 +919,8 @@ ASAHI_TESTS = {
                                    'wrong-j813-pipe'), []),
     'g17-resource-tests.py': [([], PASS)],
     'g17-shared-pool-tests.py': [([], PASS)],
+    'g17-submit-placement-tests.py': [([], PASS)]
+        + mutations('--mutation', ('restrict-uniform', 'record-efficiency', 'ignore-first'), []),
     'g17-queue-object-charge-tests.py': [([], PASS)] + mutations(
         '--mutation', ['drop-client', 'uncharged-backing', 'none-client', 'uncharged-pages',
                        'root-populate'], []),
@@ -920,7 +934,9 @@ ASAHI_TESTS = {
         '--mutation', ['skip-now-cleanup', 'skip-before-cleanup', 'cleanup-under-lock'], out()),
     'g17-submit-refusal-untouched-tests.py': [([], PASS)] + mutations(
         '--mutation', ['new-installs', 'drop-installs', 'no-errno-map', 'flags-accepted',
-                       'not-reported', 'install-early', 'ignore-queued', 'queued-enomem'], []),
+                       'not-reported', 'admission-untouched', 'no-failure-fallback',
+                       'rebuild-after-admission', 'install-early',
+                       'ignore-queued', 'queued-enomem'], []),
     'g17-t6041-initdata-tests.py': [([], PASS)],
     'g17-uninstalled-cleanup-tests.py': [([], PASS)],
     'g17-unpublished-tests.py': [([], PASS)],
@@ -1037,6 +1053,9 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('no-save-wake', 'no-clk-wake', 'no-clear-poll',
                                    'wrong-order', 'wake-gp-order'), []),
     't604x-cpu-order-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
+    't604x-uart0-pd-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('drop-serial0-pd', 'disable-ps-uart0'),
+                    out('--output') + ['--dtc', '{dtc}']),
     't6050-dp-tunnel-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
     't6050-combo-join-tests.py': [([], PASS)],
     't6050-pmu-rtc-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
@@ -1132,6 +1151,15 @@ SUITES = [
     ('fwabi-ave-gen-text-size', FWABI, ['python3', '-I', '-B', 'ave-fw-gen-tests.py', '--mutation', 'text-size'], KILL),
     ('fwabi-ave-gen-data-size', FWABI, ['python3', '-I', '-B', 'ave-fw-gen-tests.py', '--mutation', 'data-size'], KILL),
     ('fwabi-ave-gen-rename-build', FWABI, ['python3', '-I', '-B', 'ave-fw-gen-tests.py', '--mutation', 'rename-build'], KILL),
+    ('fwabi-isp-gen', FWABI, ['python3', '-I', '-B', 'isp-fw-gen-tests.py']),
+    ('fwabi-isp-gen-fact-opcode', FWABI, ['python3', '-I', '-B', 'isp-fw-gen-tests.py', '--mutation', 'fact-opcode'], KILL),
+    ('fwabi-isp-gen-fact-size', FWABI, ['python3', '-I', '-B', 'isp-fw-gen-tests.py', '--mutation', 'fact-size'], KILL),
+    ('fwabi-isp-gen-fact-old-size', FWABI, ['python3', '-I', '-B', 'isp-fw-gen-tests.py', '--mutation', 'fact-old-size'], KILL),
+    ('fwabi-isp-gen-driver-opcode', FWABI, ['python3', '-I', '-B', 'isp-fw-gen-tests.py', '--mutation', 'driver-opcode'], KILL),
+    ('fwabi-isp-gen-known-difference', FWABI, ['python3', '-I', '-B', 'isp-fw-gen-tests.py', '--mutation', 'known-difference'], KILL),
+    ('fwabi-isp-gen-struct-size', FWABI, ['python3', '-I', '-B', 'isp-fw-gen-tests.py', '--mutation', 'struct-size'], KILL),
+    ('fwabi-isp-gen-switch-later', FWABI, ['python3', '-I', '-B', 'isp-fw-gen-tests.py', '--mutation', 'switch-later'], KILL),
+    ('fwabi-isp-gen-version-map', FWABI, ['python3', '-I', '-B', 'isp-fw-gen-tests.py', '--mutation', 'version-map'], KILL),
     ('fwabi-dcp-gen', FWABI, ['python3', '-I', '-B', 'dcp-fw-gen-tests.py']),
     ('fwabi-dcp-gen-drop-used', FWABI, ['python3', '-I', '-B', 'dcp-fw-gen-tests.py', '--mutation', 'drop-used'], KILL),
     ('fwabi-dcp-gen-renumber', FWABI, ['python3', '-I', '-B', 'dcp-fw-gen-tests.py', '--mutation', 'renumber'], KILL),

@@ -1,6 +1,6 @@
 # fwabi: firmware tables from facts files
 
-Drivers for Apple coprocessors (ANE, AVE, DCP, GPU) carry per-firmware-build
+Drivers for Apple coprocessors (ANE, AVE, DCP, GPU, ISP) carry per-firmware-build
 tables: code pins, preload sizes, command sizes, method numbers. fwabi
 computes these facts from each macOS restore image and writes them to a facts
 file next to the driver. The generators here turn a facts file into the C or
@@ -28,6 +28,15 @@ that must fail.
   `g18/fw/` and `g17/fw/initdata/v26b123.rs`. `--coverage` lists the facts no
   driver table carries yet (27.2: G17P, the T8140 work). A build marked
   `same_as` has the same interface as another (27.2.1 = 27.2).
+- `isp-fw-gen.py`: `drivers/media/platform/apple/isp/isp-fw-facts.json` (the
+  opcode the ISP firmware's own command table gives each command, and the
+  size of the set-file-load command the macOS camera driver builds per
+  release) checked against `isp-cmd.h`, the 0x14/0x18 set-file-load layout
+  switch in `isp-cmd.c` and the release mapping in `isp_read_fw_version()`.
+  The opcodes are the same in every ISP image from 12.4 to 27.2.1; the
+  set-file-load command is 0x14 bytes (32-bit address) on 12.x and 0x18
+  (64-bit) from 13.5 on. A release the driver does not admit is listed, not
+  failed (it falls back to the 12.x layout, which such firmware refuses).
 
 ## Adding a release
 
