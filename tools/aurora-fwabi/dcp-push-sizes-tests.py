@@ -5,10 +5,14 @@
 The control instruments a made-up preprocessed source, reconciles made-up
 records with its call sites and classifies them against a made-up method
 table and facts: each status (ok, MISMATCH, no-fact, not-in-table) must come
-out where it belongs, with the counts the summary prints. Each --mutation
-changes one input and must make the control fail: a fact size, a table entry,
-a record lost from a function the object still defines (an error), or a
-function the compiler dropped (its call comes back as not-compiled).
+out where it belongs, with the counts the summary prints. A call through a
+method entry of its own (a character tag, the function's own before the
+file's) and a dcp_peer_call() with a literal tag are compared by that tag.
+Each --mutation changes one input and must make the control fail: a fact
+size, a table entry, a record lost from a function the object still defines
+(an error), a function the compiler dropped (its call comes back as
+not-compiled), peer calls not recognised, or a function's own method entry
+looked up in the whole file.
 
 Usage: tools/aurora-fwabi/dcp-push-sizes-tests.py [--mutation NAME]
 """
@@ -31,6 +35,12 @@ static void b(void *d) { dcp_push(d, 0, dcpep_beta, 16, 4); }
 static void c(void *d) { dcp_push_try(d, 0, iomfbep_gamma, 0, 4); }
 static void __attribute__((unused)) e(void *d) { if (d) { dcp_push(d, 0, dcpep_delta, 4, 0); } }
 static void f(void *d) { dcp_push(d, 0, dcpep_eps, 12, 12); }
+static const struct dcp_method_entry m_zeta = { .name = "zeta", .tag = { 'A', '1', '0', '4' }, };
+static int dcp_peer_call(struct apple_dcp *dcp, const char *tag, void *in, long in_size, void *out, long out_size);
+static void g(void *d) { dcp_push(d, 0, &m_zeta, 4, 4); }
+static void h(void *d) { struct dcp_method_entry method = { .tag = { 'A', '1', '0', '5' } }; dcp_push(d, 0, &method, 8, 0); }
+static void i(void *d) { struct dcp_method_entry method = { .tag = { 'A', '1', '0', '6' } }; dcp_push(d, 0, &method, 4, 8); }
+static void p(void *d) { dcp_peer_call(d, "A103", 0, 12, 0, 12); }
 '''
 TABLE = '''
 	IOMFB_METHOD("A100", dcpep_alpha),
@@ -38,23 +48,28 @@ TABLE = '''
 	IOMFB_METHOD("A102", iomfbep_gamma),
 	IOMFB_METHOD("A103", dcpep_eps),
 '''
-FACTS = {'A100': (8, 4), 'A101': (12, 4), 'A103': (12, 12)}
-WANT = {'ok': 2, 'MISMATCH': 1, 'no-fact': 1, 'not-in-table': 1}
+FACTS = {'A100': (8, 4), 'A101': (12, 4), 'A103': (12, 12), 'A104': (4, 4), 'A105': (8, 0), 'A106': (4, 8)}
+WANT = {'ok': 6, 'MISMATCH': 1, 'no-fact': 1, 'not-in-table': 1}
+SIZES = {'dcpep_alpha': (8, 4), 'dcpep_beta': (16, 4), 'iomfbep_gamma': (0, 4), 'dcpep_delta': (4, 0),
+         'dcpep_eps': (12, 12), 'A104': (4, 4), 'A105': (8, 0), 'A106': (4, 8), 'A103': (12, 12)}
 
 
 def run(mutation):
+    if mutation == 'no-peer':
+        dps.PEER = ()
+    elif mutation == 'file-scope-tag':
+        whole = dps.char_tag
+        dps.char_tag = lambda src, name, start=0, end=None, prefix='': whole(src, name, prefix=prefix)
     text, sites = dps.instrument(SOURCE)
-    assert [s[0] for s in sites] == ['dcpep_alpha', 'dcpep_beta', 'iomfbep_gamma',
-                                     'dcpep_delta', 'dcpep_eps'], sites
-    assert [s[2] for s in sites] == [2, 3, 4, 5, 6], sites
-    assert [s[3] for s in sites] == ['a', 'b', 'c', 'e', 'f'], sites
-    assert text.count('section(".fwabi_push")') == 5
+    assert [s[0] for s in sites] == ['dcpep_alpha', 'dcpep_beta', 'iomfbep_gamma', 'dcpep_delta',
+                                     'dcpep_eps', 'A104', 'A105', 'A106', 'A103'], sites
+    assert [s[2] for s in sites] == [2, 3, 4, 5, 6, 9, 10, 11, 12], sites
+    assert [s[3] for s in sites] == ['a', 'b', 'c', 'e', 'f', 'g', 'h', 'i', 'p'], sites
+    assert text.count('section(".fwabi_push")') == 9
     facts, table = dict(FACTS), TABLE
     # records as the object gives them back: (handle, in, out, file, line)
-    recs = [(h, *{'dcpep_alpha': (8, 4), 'dcpep_beta': (16, 4), 'iomfbep_gamma': (0, 4),
-                  'dcpep_delta': (4, 0), 'dcpep_eps': (12, 12)}[h], f, line)
-            for h, f, line, _fn in sites]
-    want, symbols = dict(WANT), {'a', 'b', 'c', 'e', 'f', 'unrelated'}
+    recs = [(h, *SIZES[h], f, line) for h, f, line, _fn in sites]
+    want, symbols = dict(WANT), {'a', 'b', 'c', 'e', 'f', 'g', 'h', 'i', 'p', 'unrelated'}
     if mutation == 'fact-size':
         facts['A100'] = (8, 8)
     elif mutation == 'unmapped':
@@ -62,7 +77,7 @@ def run(mutation):
     elif mutation == 'drop-record':
         recs = recs[:-1]
     elif mutation == 'drop-function':
-        recs, symbols = recs[:-1], symbols - {'f'}
+        recs, symbols = recs[:-1], symbols - {'p'}
     with contextlib.redirect_stderr(io.StringIO()):
         recs = dps.reconcile(sites, recs, symbols)
     with contextlib.redirect_stdout(io.StringIO()):
@@ -74,7 +89,8 @@ def run(mutation):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--mutation', choices=('fact-size', 'unmapped', 'drop-record', 'drop-function'))
+    ap.add_argument('--mutation', choices=('fact-size', 'unmapped', 'drop-record', 'drop-function',
+                                               'no-peer', 'file-scope-tag'))
     a = ap.parse_args()
     counts = run(a.mutation)
     print('PASS: dcp-push-sizes classifies ' + ', '.join(f'{v} {k}' for k, v in sorted(counts.items())))

@@ -1140,6 +1140,8 @@ SUITES = [
     ('fwabi-dcp-push-sizes-unmapped', FWABI, ['python3', '-I', '-B', 'dcp-push-sizes-tests.py', '--mutation', 'unmapped'], KILL),
     ('fwabi-dcp-push-sizes-drop-record', FWABI, ['python3', '-I', '-B', 'dcp-push-sizes-tests.py', '--mutation', 'drop-record'], KILL),
     ('fwabi-dcp-push-sizes-drop-function', FWABI, ['python3', '-I', '-B', 'dcp-push-sizes-tests.py', '--mutation', 'drop-function'], KILL),
+    ('fwabi-dcp-push-sizes-no-peer', FWABI, ['python3', '-I', '-B', 'dcp-push-sizes-tests.py', '--mutation', 'no-peer'], KILL),
+    ('fwabi-dcp-push-sizes-file-scope-tag', FWABI, ['python3', '-I', '-B', 'dcp-push-sizes-tests.py', '--mutation', 'file-scope-tag'], KILL),
     ('fwabi-inventory', FWABI, ['python3', '-I', '-B', 'inventory-tests.py']),
     ('fwabi-facts-update', FWABI, ['python3', '-I', '-B', 'facts-update-tests.py']),
     ('fwabi-facts-update-overwrite', FWABI, ['python3', '-I', '-B', 'facts-update-tests.py', '--mutation', 'overwrite'], KILL),

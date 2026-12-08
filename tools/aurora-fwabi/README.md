@@ -100,12 +100,17 @@ First run (27.2 facts, 46 call sites): 42 agree. The four that do not:
 | `iomfb_v12_3.c` | 12.3 (21E230) | `dcp_methods` | 24: 16 ok, 8 no-fact |
 | `iomfb_v13_3.c` | 13.5 (22G74) | `dcp_methods` | 25: 17 ok, 8 no-fact |
 | `iomfb_v14_7_tpl.c` | 14.7 (23H124, 23J30, 23J220) | `dcp_methods` | 24: 17 ok, 5 no-fact, 1 MISMATCH (`abort_swaps_dcp`, as on 27.x), 1 not-compiled |
-| `iomfb_v26_6_desktop.c` | 26.6.2 (25F84, 25G76, 25G83) | `dcp_methods` | 31: 27 ok, 4 not-in-table |
-| `iomfb_h17p.c` | 26.6.2-h17p (25F84, 25G76, 25G83) | `dcp_methods` | 45: 31 ok, 12 not-in-table, 2 not-compiled |
+| `iomfb_v26_6_desktop.c` | 26.6.2 (25F84, 25G76, 25G83) | `dcp_methods` | 31: 31 ok |
+| `dcp.c` `--only dcp-peer-v26_6.inc` | 26.6.2 | `dcp_methods` (`--table-source iomfb_v26_6_desktop.c`) | 27: 25 ok, 2 not-in-table (the peer helpers' own push, tag set at run time) |
+| `iomfb_h17p.c` | 26.6.2-h17p (25F84, 25G76, 25G83) | `dcp_methods` | 45: 32 ok, 11 not-in-table, 2 not-compiled |
 | `iomfb_v27.c` | 27.0 (26A428) | `dcp_methods_27_0` | 46: 41 ok, 4 MISMATCH (the same four calls, 27.0 tags A408/A479), 1 not-in-table |
 | `iomfb_v27.c` | 27.2 (26B123, 26B131) | `dcp_methods_27_2` | 46: 42 ok, 4 MISMATCH (above) |
 | `iomfb_v27.c` | 27.3 (26C5035r) | `dcp_methods_27_3` | 46: 19 ok, 27 not-in-table |
 
+- A call through a method entry of its own (`.tag = { 'A', '4', '0', '6' }`)
+  or a `dcp_peer_call()` with a literal tag is compared by that tag. The
+  27.x peer probes (`dcp-peer-*-v27.inc`, `dcp_peer_video_call()`) are not
+  covered yet.
 - no-fact: the 12.x/13.x kernel scan cannot bound the payload of some
   methods (39 of 171 in 12.3, 45 of 192 in 13.5); the facts list them with
   null sizes rather than guess, so the method-table check still covers them.
