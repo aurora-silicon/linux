@@ -1137,14 +1137,19 @@ unsafe extern "C" fn aop_pcm_close(substream: *mut bindings::snd_pcm_substream) 
     let _power = data.power.lock();
     data.regate.store(false, Release);
     data.stop_unconfirmed.store(false, Release);
-    // Never admitted: the array is only in 'pw1 ', and holds no indicator.
     if data.deferred.load(Acquire) {
         data.deferred.store(false, Release);
-        if let Err(e) = data.set_audio_power(POWER_STATE_OFF, 0) {
-            dev_err!(data.dev, "Unable to enter 'idle' power state");
-            return e.to_errno();
+        // Never admitted: the array is only in 'pw1 ', and holds no indicator.
+        // A prepare that got the indicator but could not confirm the array's
+        // state closes below like an admitted capture, releasing the
+        // indicator only once the firmware confirms the array is off.
+        if !data.indicator_held.load(Acquire) {
+            if let Err(e) = data.set_audio_power(POWER_STATE_OFF, 0) {
+                dev_err!(data.dev, "Unable to enter 'idle' power state");
+                return e.to_errno();
+            }
+            return 0;
         }
-        return 0;
     }
     // A failed power-down keeps the indicator: the array may still run.
     if let Err(e) = data.set_audio_power(POWER_STATE_IDLE, 1) {
