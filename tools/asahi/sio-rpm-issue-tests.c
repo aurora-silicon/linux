@@ -514,6 +514,8 @@ struct sio_data {
 	bool sleeping;
 	bool rpm_stopped;
 	bool rtk_unavailable;
+	bool hib_off;
+	bool hib_fw_running;
 	bool removing;
 	bool rtk_stopped;
 	bool rtk_shutdown_failed;
