@@ -315,7 +315,7 @@ gp100_bios_parse_slaves(struct nvkm_bios *bios, u8 *xbar_ratio, u32 *xbar_max,
 	u32 dom_tbl, prog_tbl, stride, o;
 	u8 ver, hdr, esz, cnt, hal;
 	u8 pver, phdr, pesz, pcnt, ssz, scnt, vfsz, vfcnt;
-	u8 gpc_lo, gpc_hi, xbar_lo, xbar_hi, sys_lo, sys_hi;
+	u8 gpc_lo, gpc_hi, xbar_lo = 0, xbar_hi = 0, sys_lo = 0, sys_hi = 0;
 	bool have_xbar = false, have_sys = false;
 	u32 i;
 
@@ -331,7 +331,7 @@ gp100_bios_parse_slaves(struct nvkm_bios *bios, u8 *xbar_ratio, u32 *xbar_max,
 	dom_tbl = nvbios_rd32(bios, bit_C.offset + 0x08);
 	prog_tbl = nvbios_rd32(bios, bit_C.offset + 0x0c);
 	if (!dom_tbl || !prog_tbl ||
-	    dom_tbl >= bios->size || prog_tbl >= bios->size)
+	    dom_tbl + 5 > bios->size || prog_tbl + 8 > bios->size)
 		return;
 
 	ver = nvbios_rd08(bios, dom_tbl + 0x00);
@@ -339,7 +339,8 @@ gp100_bios_parse_slaves(struct nvkm_bios *bios, u8 *xbar_ratio, u32 *xbar_max,
 	esz = nvbios_rd08(bios, dom_tbl + 0x02);
 	cnt = nvbios_rd08(bios, dom_tbl + 0x03);
 	hal = nvbios_rd08(bios, dom_tbl + 0x04);
-	if (ver != 0x10 || hdr < 7 || esz < 9 || cnt < 4 || hal != 2)
+	if (ver != 0x10 || hdr < 7 || esz < 9 || cnt < 4 || hal != 2 ||
+	    dom_tbl + hdr + (u32)cnt * esz > bios->size)
 		return;
 
 	/* Domain 0 = gpc2clk (MASTER), 1 = xbar2clk (SLAVE), 3 = sys2clk (SLAVE). */
@@ -348,13 +349,16 @@ gp100_bios_parse_slaves(struct nvkm_bios *bios, u8 *xbar_ratio, u32 *xbar_max,
 		return;
 	gpc_lo = nvbios_rd08(bios, o + 1);
 	gpc_hi = nvbios_rd08(bios, o + 2);
+	if (gpc_lo > gpc_hi)
+		return;
 
 	o = dom_tbl + hdr + esz;
 	if ((nvbios_rd08(bios, o) & 0x1f) == 2 &&
 	    (nvbios_rd08(bios, o + 3) & 0x0f) == 0) {
 		xbar_lo = nvbios_rd08(bios, o + 1);
 		xbar_hi = nvbios_rd08(bios, o + 2);
-		have_xbar = true;
+		if (xbar_lo <= xbar_hi)
+			have_xbar = true;
 	}
 
 	o = dom_tbl + hdr + 3U * esz;
@@ -362,7 +366,8 @@ gp100_bios_parse_slaves(struct nvkm_bios *bios, u8 *xbar_ratio, u32 *xbar_max,
 	    (nvbios_rd08(bios, o + 3) & 0x0f) == 0) {
 		sys_lo = nvbios_rd08(bios, o + 1);
 		sys_hi = nvbios_rd08(bios, o + 2);
-		have_sys = true;
+		if (sys_lo <= sys_hi)
+			have_sys = true;
 	}
 
 	if (!have_xbar && !have_sys)
@@ -381,27 +386,67 @@ gp100_bios_parse_slaves(struct nvkm_bios *bios, u8 *xbar_ratio, u32 *xbar_max,
 		return;
 
 	stride = (u32)pesz + (u32)ssz * scnt + (u32)vfsz * vfcnt;
+	if (prog_tbl + phdr + (u32)pcnt * stride > bios->size)
+		return;
 
-	for (i = gpc_lo; i <= gpc_hi && i < pcnt; i++) {
-		u32 pe = prog_tbl + phdr + i * stride;
-		u8 f0 = nvbios_rd08(bios, pe);
-		u8 s;
+	{
+		u16 best_xbar_fmax = 0, best_sys_fmax = 0;
+		u16 tbl_xbar_fmax = 0, tbl_sys_fmax = 0;
+		u8 tbl_xbar_ratio = 0, tbl_sys_ratio = 0;
 
-		if ((f0 & 0x0f) != 0) /* MASTER_RATIO */
-			continue;
+		for (i = gpc_lo; i <= gpc_hi && i < pcnt; i++) {
+			u32 pe = prog_tbl + phdr + i * stride;
+			u8 f0 = nvbios_rd08(bios, pe);
+			u8 type = f0 & 0x0f;
+			u16 fmax_mhz = nvbios_rd16(bios, pe + 1);
+			u8 s;
 
-		for (s = 0; s < scnt; s++) {
-			u32 se = pe + pesz + (u32)s * ssz;
-			u8 dom = nvbios_rd08(bios, se + 0);
-			u8 ratio = nvbios_rd08(bios, se + 1);
-
-			if (ratio < 25 || ratio > 100)
+			if (type != 0 && type != 1)
 				continue;
-			if (dom == 1 && have_xbar && !*xbar_ratio)
-				*xbar_ratio = ratio;
-			else if (dom == 3 && have_sys && !*sys_ratio)
-				*sys_ratio = ratio;
+
+			for (s = 0; s < scnt; s++) {
+				u32 se = pe + pesz + (u32)s * ssz;
+				u8 dom = nvbios_rd08(bios, se + 0);
+
+				if (type == 0) { /* MASTER_RATIO */
+					u8 ratio = nvbios_rd08(bios, se + 1);
+
+					if (ratio < 25 || ratio > 100)
+						continue;
+					if (dom == 1 && have_xbar &&
+					    fmax_mhz >= best_xbar_fmax) {
+						*xbar_ratio = ratio;
+						best_xbar_fmax = fmax_mhz;
+					} else if (dom == 3 && have_sys &&
+						   fmax_mhz >= best_sys_fmax) {
+						*sys_ratio = ratio;
+						best_sys_fmax = fmax_mhz;
+					}
+				} else if (fmax_mhz) { /* MASTER_TABLE */
+					u16 slave_mhz = nvbios_rd16(bios,
+								    se + 1);
+					u32 ratio = ((u32)slave_mhz * 100U) /
+						    fmax_mhz;
+
+					if (ratio < 25 || ratio > 100)
+						continue;
+					if (dom == 1 && have_xbar &&
+					    fmax_mhz >= tbl_xbar_fmax) {
+						tbl_xbar_ratio = ratio;
+						tbl_xbar_fmax = fmax_mhz;
+					} else if (dom == 3 && have_sys &&
+						   fmax_mhz >= tbl_sys_fmax) {
+						tbl_sys_ratio = ratio;
+						tbl_sys_fmax = fmax_mhz;
+					}
+				}
+			}
 		}
+
+		if (!*xbar_ratio && tbl_xbar_ratio)
+			*xbar_ratio = tbl_xbar_ratio;
+		if (!*sys_ratio && tbl_sys_ratio)
+			*sys_ratio = tbl_sys_ratio;
 	}
 
 	if (have_xbar && *xbar_ratio) {
@@ -2194,7 +2239,11 @@ gp100_clk_init(struct nvkm_clk *base)
 			clk->hw_max_khz = max3(sppll_max, boot_max, gpcpll_max);
 		}
 
-		if (clk->hw_max_khz >= GP100_GPC2CLK_MIN_KHZ) {
+		if (device->therm && nvkm_therm_fan_degraded(device->therm)) {
+			nvkm_warn(subdev,
+				  "fan control unavailable (PMU halted, PWM locked); keeping boot core clocks for thermal safety\n");
+			base->allow_reclock = false;
+		} else if (clk->hw_max_khz >= GP100_GPC2CLK_MIN_KHZ) {
 			base->allow_reclock = true;
 			clk->pwr_cap_khz = clk->hw_max_khz;
 			clk->boost_accum_ms = 0;

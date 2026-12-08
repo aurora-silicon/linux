@@ -403,6 +403,8 @@ struct apple_dcp_hw_data {
 	u32 firmware_request;
 	/* M2 Pro/Max laptop T6020 Thunderbolt flow, from the match data */
 	bool t6020_tunnel_flow;
+	/* Dual-stream routes stay with this processor on either DP IN. */
+	bool pinned_dual_stream;
 	/*
 	 * A processor Linux starts itself on 14.7 firmware through the IOMFB
 	 * template whose AFK, DPTX and DPAV endpoints speak the 14.7 protocol
@@ -903,6 +905,33 @@ struct apple_dcp {
 
 	/* DCP_FIRMWARE_V_14_7 state; outlives this device once RTKit runs. */
 	struct apple_dcp_v14 *v14;
+	/*
+	 * The internal panel's pipe also has a Type-C route (J613). The driver
+	 * tells its firmware the lid state, and powers the panel off with its
+	 * CRTC while the lid is closed (see dcp_lid_*()).
+	 */
+	bool clamshell;
+	struct work_struct clamshell_start_work;
+	/*
+	 * The lid is closed and the panel and its CRTC off: the route may
+	 * drive a Type-C display (see dcp_typec_pipeline_changed()). While the
+	 * lid is closed, and until a display that had the pipe let go of it,
+	 * the panel's connector is reported disconnected (clamshell_panel_away;
+	 * clamshell_panel_work).
+	 */
+	bool clamshell_free;
+	bool clamshell_panel_away;
+	/* The pipe's one CRTC is on (dcp_poweron() to dcp_poweroff()). */
+	bool clamshell_crtc_on;
+	struct work_struct clamshell_panel_work;
+	/*
+	 * The pipe goes back to its panel (DCP_HANDBACK_*): the connector of
+	 * the display that let go, until a probe reported it disconnected,
+	 * and the work that ends the hand-back.
+	 */
+	atomic_t clamshell_handback;
+	struct apple_connector *clamshell_leaving;
+	struct work_struct clamshell_handback_work;
 	struct apple_dcp_v26 *v26;
 
 	/* Coprocessor control register */
@@ -1337,6 +1366,11 @@ struct apple_dcp {
 	bool s2r_prewarmed;
 	struct work_struct s2r_prewarm_work;
 	struct delayed_work s2r_prewarm_off_wq;
+	/* DPMS off kept this DCP's firmware running for a held dcpext; dpms_ext_wq stops it. */
+	bool dpms_ext_deferred;
+	struct delayed_work dpms_ext_wq;
+	/* A dcpext: it holds the internal DCP's display pipe on. dcp_ext_hold_lock. */
+	bool ext_hold;
 	/* Orders the start from the resume and its timeout against DPMS on and off. */
 	struct mutex s2r_prewarm_lock;
 	/* This wake lights the panel from the resume too: full wake, lid read open. */
@@ -2084,20 +2118,26 @@ static inline bool dcp_is_v14_7_panel(const struct apple_dcp *dcp)
 
 /* Native external pipe: start its audio endpoint, once, after the first EDID. */
 void dcp_external_audio_start(struct apple_dcp *dcp);
+/* A panel's pipe with a Type-C route: its route took a display; the lid changed. */
+void dcp_clamshell_attached(struct apple_dcp *dcp, struct device_node *connector_np);
+void dcp_clamshell_changed(struct apple_dcp *dcp);
+void dcp_clamshell_leaving(struct apple_dcp *dcp, struct apple_connector *connector);
+bool dcp_clamshell_handback(struct apple_dcp *dcp);
 
 /*
  * The T8122 dcpext connects its DPTX port as AsahiLinux/linux#607 does,
  * the kernel this firmware was first driven with: no validation of the
  * target, a connect without the supports-HPD attribute, GET_SUPPORTS_HPD
  * answered with 0, HPD asserted only after the link-configuration wait,
- * and tiled display hints acknowledged with 0. Every other DCP keeps the
- * Type-C model of dcp_dptx_connect_session().
+ * and tiled display hints acknowledged with 0. So does a 14.7 panel's pipe
+ * on its Type-C route, whose firmware is the same image. Every other DCP
+ * keeps the Type-C model of dcp_dptx_connect_session().
  */
 static inline bool dcp_ext_dptx_607(const struct apple_dcp *dcp)
 {
 	/* Not the generic M1/M2 DCPs this tree also runs on the template. */
 	return (dcp->fw_compat == DCP_FIRMWARE_V_14_7_TEMPLATE &&
-		dcp->hw.fw_14_7_endpoints);
+		dcp->hw.fw_14_7_endpoints) || dcp->clamshell;
 }
 
 /*

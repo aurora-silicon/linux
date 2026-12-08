@@ -98,6 +98,7 @@ struct brcmf_pciedev_info {
 	bool wakeup_created;
 	bool wakeup_capable;
 	bool wowl_irq;
+	bool wowl_deep_hot;
 	bool reset_wanted;
 	bool setup_complete;
 	bool setup_failed;

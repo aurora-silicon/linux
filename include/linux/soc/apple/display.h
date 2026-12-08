@@ -215,4 +215,32 @@ static inline bool apple_t6031_dcpext_v27_2(const struct device_node *np)
 	return internal;
 }
 
+/* T6030 DCP image shipped with macOS 27.2 (26B123). */
+#define APPLE_T6030_DCP_26B123_UUID "94D7C96F-63F6-3D8A-B208-B3D8E2D3621E"
+
+/*
+ * A T6030 external display processor handed over on the 27.2 image with its
+ * display windows (disp-0..5) and clocks for native DRM output (not idle-only).
+ */
+static inline bool apple_t6030_dcpext_v27_2(const struct device_node *np)
+{
+	const char *uuid;
+	u32 ver[3], ready, idle;
+
+	if (!np || !of_device_is_compatible(np, "apple,t6030-dcpext") ||
+	    of_property_read_u32(np, "apple,t6030-dcpext-memory-ready", &ready) ||
+	    ready != 1 ||
+	    (!of_property_read_u32(np, "apple,t6030-dcpext-272-idle", &idle) &&
+	     idle == 1) ||
+	    of_property_count_u32_elems(np, "apple,firmware-compat") != 3 ||
+	    of_property_read_u32_array(np, "apple,firmware-compat", ver, 3) ||
+	    ver[0] != 27 || ver[1] != 2 || ver[2] != 0 ||
+	    of_property_read_string(np, "apple,firmware-uuid", &uuid) ||
+	    strcmp(uuid, APPLE_T6030_DCP_26B123_UUID) ||
+	    of_property_match_string(np, "reg-names", "disp-0") < 0)
+		return false;
+
+	return true;
+}
+
 #endif

@@ -384,7 +384,7 @@ int sep_pm_commit_prepare(void *ptr, void *mbox, u64 msg0, u32 msg1, u64 reply, 
 		return -EOPNOTSUPP;
 	if (c->registered)
 		return -EBUSY;
-	/* Reject ACK/counting/PSD transports before any request or MMIO. */
+	/* Reject ACK/PSD transports before any request or MMIO. */
 	if (!apple_mbox_poll_one_supported(mbox))
 		return -EOPNOTSUPP;
 	np = of_parse_phandle(dev->of_node, "power-domains", 0);

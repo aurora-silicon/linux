@@ -115,6 +115,8 @@
 #define AJ_HWREV_T8140			0x110000
 /* ADT hw-type 0x111010, its stepping nibble masked off. */
 #define AJ_HWREV_T6050			0x110010
+/* ADT hw-type 0x120008, its stepping nibble masked off. */
+#define AJ_HWREV_T8152			0x120008
 
 struct apple_jpeg_write {
 	u32 offset;
@@ -165,6 +167,7 @@ extern const struct apple_jpeg_variant apple_jpeg_t6050;
 extern const struct apple_jpeg_variant apple_jpeg_t8112;
 extern const struct apple_jpeg_variant apple_jpeg_t8122;
 extern const struct apple_jpeg_variant apple_jpeg_t8140;
+extern const struct apple_jpeg_variant apple_jpeg_t8152;
 
 /* Chroma subsampling of the raw input, which the JPEG keeps. */
 enum apple_jpeg_subsampling {
