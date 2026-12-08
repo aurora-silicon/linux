@@ -22,8 +22,10 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_device.h>
+#include <linux/of_graph.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/soc/apple/chosen.h>
@@ -627,6 +629,76 @@ static void dcp_iboot_detach(struct dcp_iboot *ib)
 	WRITE_ONCE(dcp->rtk, NULL);
 }
 
+/*
+ * Wait until the display's DP audio ADMAC and its isochronous DART are
+ * runtime-suspended before asking DCP firmware to power the display off.
+ * On T8152 DISP0, powering off the display while admac-disp0 is still in its
+ * post-probe autosuspend window lets dart-disp0-isoc's later runtime suspend
+ * read registers from a powered-off block (synchronous external abort).
+ */
+static bool dcp_iboot_audio_dma_busy(struct apple_dcp *dcp)
+{
+	struct device_node *ep, *audio, *dma, *dart_np;
+	struct platform_device *pdev;
+	bool busy = false;
+
+	if (!dcp || !dcp->dev || !dcp->dev->of_node)
+		return false;
+
+	for_each_endpoint_of_node(dcp->dev->of_node, ep) {
+		audio = of_graph_get_remote_port_parent(ep);
+		if (!audio)
+			continue;
+		dma = of_device_is_compatible(audio, "apple,dpaudio") ?
+		      of_parse_phandle(audio, "dmas", 0) : NULL;
+		of_node_put(audio);
+		if (!dma)
+			continue;
+
+		pdev = of_find_device_by_node(dma);
+		if (pdev) {
+			if (device_is_bound(&pdev->dev) &&
+			    !pm_runtime_status_suspended(&pdev->dev))
+				busy = true;
+			put_device(&pdev->dev);
+		}
+		dart_np = of_parse_phandle(dma, "iommus", 0);
+		of_node_put(dma);
+		if (dart_np) {
+			pdev = of_find_device_by_node(dart_np);
+			of_node_put(dart_np);
+			if (pdev) {
+				if (device_is_bound(&pdev->dev) &&
+				    !pm_runtime_status_suspended(&pdev->dev))
+					busy = true;
+				put_device(&pdev->dev);
+			}
+		}
+		if (busy) {
+			of_node_put(ep);
+			break;
+		}
+	}
+
+	return busy;
+}
+
+int dcp_iboot_wait_audio_dma_idle(struct apple_dcp *dcp)
+{
+	unsigned long deadline = jiffies + msecs_to_jiffies(500);
+
+	while (dcp_iboot_audio_dma_busy(dcp)) {
+		if (time_after_eq(jiffies, deadline)) {
+			dev_warn(dcp->dev,
+				 "DP audio DMA still active; skipping display power off\n");
+			return -EBUSY;
+		}
+		usleep_range(10000, 15000);
+	}
+
+	return 0;
+}
+
 static int dcp_iboot_start(struct dcp_iboot *ib)
 {
 	struct t8152_display *disp = &ib->disp;
@@ -634,6 +706,14 @@ static int dcp_iboot_start(struct dcp_iboot *ib)
 	struct device *dev = dcp->dev;
 	bool sink = true;
 	int ret;
+
+	/*
+	 * Let any active DP audio ADMAC/DART finish autosuspending before
+	 * taking over the iBoot session and powering off the pipe.
+	 */
+	ret = dcp_iboot_wait_audio_dma_idle(dcp);
+	if (ret)
+		return dev_err_probe(dev, ret, "DP audio DMA busy before iBoot takeover\n");
 
 	ret = dcp_iboot_start_iboot(dcp);
 	if (ret)

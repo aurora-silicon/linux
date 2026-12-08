@@ -231,20 +231,126 @@
 		status = "disabled";
 	};
 
+	/* JPEG engines: PSD services 48 (jpeg0) and 83 (jpeg1), Gen3 DART streams 0..1. */
+	ps_jpg0: power-controller@303a13000 {
+		compatible = "apple,t8152-psd";
+		reg = <0x3 0x03a13000 0x0 0x100>;
+		#power-domain-cells = <0>;
+		label = "jpg0";
+		status = "disabled";
+	};
+
+	ps_jpg1: power-controller@303a15300 {
+		compatible = "apple,t8152-psd";
+		reg = <0x3 0x03a15300 0x0 0x100>;
+		#power-domain-cells = <0>;
+		label = "jpg1";
+		status = "disabled";
+	};
+
 	jpeg_dart: iommu@3a5020000 {
-		compatible = "apple,t8152-dart", "apple,t8110-dart";
-		reg = <0x3 0xa5020000 0x0 0xc000>;
+		compatible = "apple,t8152-jpeg-dart";
+		reg = <0x3 0xa5020000 0x0 0xc000>, <0x2 0x600 0x0 0x10>;
+		reg-names = "dart", "tlbi";
 		interrupts = <AIC_IRQ 1352 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
+		power-domains = <&ps_jpg0>;
+		/* A 64-GiB window within the ADT's 1..4-TiB DMA aperture. */
+		apple,dma-range = <0x100 0x0 0x10 0x0>;
+		apple,tunable = <
+			0x20c 0x80000021 0x80000021
+			0x220 0xf0f 0xf0f
+			0x224 0xffff 0x909
+			0x300 0x1f31 0x1
+			0x308 0x3ffffffc 0x10000000
+			0x310 0x3ffffffc 0x3ffffffc
+			0x800 0xf001f 0x40000
+			0x804 0xf001f 0x40010
+			0x4600 0x2 0x2
+		>;
+		status = "disabled";
+	};
+
+	jpeg0: jpeg@3a5000000 {
+		compatible = "apple,t8152-jpeg", "apple,jpeg";
+		reg = <0x3 0xa5000000 0x0 0x4000>;
+		interrupts = <AIC_IRQ 1351 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&jpeg_dart 0>;
+		power-domains = <&ps_jpg0>;
+		status = "disabled";
+	};
+
+	jpeg1: jpeg@3a5060000 {
+		compatible = "apple,t8152-jpeg", "apple,jpeg";
+		reg = <0x3 0xa5060000 0x0 0x4000>;
+		interrupts = <AIC_IRQ 1354 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&jpeg_dart 1>;
+		power-domains = <&ps_jpg1>;
+		status = "disabled";
+	};
+
+	/* Apple Video Encoder: PSD service 51, Gen3 DART streams 0..15. */
+	ps_ave: power-controller@303a13300 {
+		compatible = "apple,t8152-psd";
+		reg = <0x3 0x03a13300 0x0 0x100>;
+		#power-domain-cells = <0>;
+		label = "ave";
 		status = "disabled";
 	};
 
 	ave_dart: iommu@283020000 {
-		compatible = "apple,t8152-dart", "apple,t8110-dart";
+		compatible = "apple,t8152-ave-dart";
 		reg = <0x2 0x83020000 0x0 0x20000>,
+		      <0x2 0x380 0x0 0x10>,
 		      <0x2 0x83030000 0x0 0x4000>;
+		reg-names = "dart", "tlbi", "dapf";
 		interrupts = <AIC_IRQ 1278 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
+		power-domains = <&ps_ave>;
+		/* 4-GiB AVE DMA aperture matching T8132/T8142. */
+		apple,dma-range = <0x100 0x00004000 0x0 0xffffc000>;
+		apple,tunable = <
+			0x20c 0x80000121 0x80000121
+			0x220 0xf0f 0xf0f
+			0x224 0xffff 0x909
+			0x300 0x1f31 0x1
+			0x308 0x3ffffffc 0x10000000
+			0x310 0x3ffffffc 0x3ffffffc
+			0x800 0xf00ff 0x50000
+			0x804 0xf00ff 0x50000
+			0x808 0xf00ff 0x50020
+			0x80c 0xf00ff 0x50020
+			0x810 0xf00ff 0x20040
+			0x814 0xf00ff 0x30044
+			0x818 0xf00ff 0x30044
+			0x81c 0xf00ff 0x3004c
+			0x820 0xf00ff 0x40054
+			0x824 0xf00ff 0x30064
+			0x828 0xf00ff 0x30064
+			0x82c 0xf00ff 0x2006c
+			0x830 0xf00ff 0x30070
+			0x834 0xf00ff 0x30070
+			0x838 0xf00ff 0x10078
+			0x83c 0xf00ff 0x5007a
+			0x4600 0x2 0x2
+		>;
+		status = "disabled";
+	};
+
+	ave: video-codec@283064000 {
+		compatible = "apple,t8152-ave";
+		reg = <0x2 0x83064000 0x0 0x4000>,
+		      <0x2 0x83050000 0x0 0x4000>,
+		      <0x2 0x81000000 0x0 0x7f4000>;
+		reg-names = "codec", "mailbox", "coproc";
+		interrupts = <AIC_IRQ 1279 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1273 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1272 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_ave>;
+		iommus = <&ave_dart 0>, <&ave_dart 1>, <&ave_dart 2>, <&ave_dart 3>,
+			 <&ave_dart 4>, <&ave_dart 5>, <&ave_dart 6>, <&ave_dart 7>,
+			 <&ave_dart 8>, <&ave_dart 9>, <&ave_dart 10>, <&ave_dart 11>,
+			 <&ave_dart 12>, <&ave_dart 13>, <&ave_dart 14>, <&ave_dart 15>;
 		status = "disabled";
 	};
 
@@ -307,11 +413,64 @@
 		status = "disabled";
 	};
 
+	/* Apple ProRes codec (APR): PSD service 53 (SCODEC), Gen3 DART stream 1. */
+	ps_scodec: power-controller@303a13500 {
+		compatible = "apple,t8152-psd";
+		reg = <0x3 0x03a13500 0x0 0x100>;
+		#power-domain-cells = <0>;
+		label = "scodec";
+		status = "disabled";
+	};
+
 	apr_dart: iommu@3a1020000 {
-		compatible = "apple,t8152-dart", "apple,t8110-dart";
-		reg = <0x3 0xa1020000 0x0 0xc000>;
+		compatible = "apple,t8152-apr-dart";
+		reg = <0x3 0xa1020000 0x0 0xc000>, <0x2 0x800 0x0 0x10>;
+		reg-names = "dart", "tlbi";
 		interrupts = <AIC_IRQ 1513 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
+		power-domains = <&ps_scodec>;
+		/* ADT vm-base 0x100_0000_0000, vm-size 0x10_0000_0000 (64 GiB). */
+		apple,dma-range = <0x100 0x0 0x10 0x0>;
+		apple,tunable = <
+			0x20c 0x80002021 0x80002021
+			0x220 0xf0f0f 0xf0f0f
+			0x224 0xffffff 0x90909
+			0x300 0x1f31 0x1
+			0x308 0x3ffffffc 0x10000000
+			0x310 0x3ffffffc 0x3ffffffc
+			0x800 0xf007f 0x60000
+			0x804 0xf007f 0x60000
+			0x808 0xf007f 0x60000
+			0x80c 0xf007f 0x60000
+			0x810 0xf007f 0x60000
+			0x814 0xf007f 0x60000
+			0x818 0xf007f 0x60000
+			0x81c 0xf007f 0x20040
+			0x820 0xf007f 0x20040
+			0x824 0xf007f 0x20040
+			0x828 0xf007f 0x20040
+			0x82c 0xf007f 0x20040
+			0x830 0xf007f 0x20040
+			0x834 0xf007f 0x20040
+			0x838 0xf007f 0x20040
+			0x83c 0xf007f 0x20040
+			0x4600 0x2 0x2
+		>;
+		status = "disabled";
+	};
+
+	apr: prores@3a1000000 {
+		compatible = "apple,t8152-prores", "apple,prores";
+		reg = <0x3 0xa1000000 0x0 0x4000>,
+		      <0x3 0xa0000000 0x0 0x1000000>,
+		      <0x3 0xa10c0000 0x0 0x4000>,
+		      <0x3 0xa1070000 0x0 0x4000>,
+		      <0x3 0xa1071000 0x0 0x4000>;
+		reg-names = "core", "wrapper", "aux", "ctrl", "ctrl1";
+		interrupts = <AIC_IRQ 1514 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1551 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&apr_dart 1>;
+		power-domains = <&ps_scodec>;
 		status = "disabled";
 	};
 

@@ -78,8 +78,11 @@ struct dcp_hdcp {
 	struct apple_epic_service *relay;
 	struct apple_epic_service *iface[DCP_HDCP_IFACES];
 	struct apple_epic_service *session;
-	/* Sessions DCP announced for HDCP 1.x: declined, this is HDCP 2.2 only. */
-	struct apple_epic_service *hdcp1[DCP_HDCP_IFACES];
+	/* Latest announced session per protocol version; a successor retires the old slot. */
+	struct apple_epic_service *hdcp1;
+	u32 hdcp1_channel;
+	struct apple_epic_service *hdcp2;
+	u32 hdcp2_channel;
 	unsigned long ev_bits;
 	/* The device service was asked for a session (query) and not yet told it ended. */
 	bool dev_begun;
@@ -640,41 +643,83 @@ static void dcp_hdcp_queue(struct dcp_hdcp *h, struct apple_epic_service *servic
 static bool dcp_hdcp_is_hdcp1(struct dcp_hdcp *h, struct apple_epic_service *service)
 {
 	unsigned long flags;
-	bool ret = false;
-	int i;
+	bool ret;
 
 	spin_lock_irqsave(&h->svc_lock, flags);
-	for (i = 0; i < DCP_HDCP_IFACES; i++)
-		ret |= h->hdcp1[i] == service;
+	ret = h->hdcp1 == service;
 	spin_unlock_irqrestore(&h->svc_lock, flags);
 	return ret;
 }
 
 /*
- * DCP announces one session per protocol version; the provider class says
- * which, where the announcement carries one. A session without a class is
- * taken for HDCP 2.2: the receiver registers it reads decide.
+ * Drop an active session from the link policy and advance the generation so a
+ * late authentication result cannot match a renewal, then tear down encryption
+ * and republish the Content Protection property.
+ */
+static void dcp_hdcp_session_drop(struct dcp_hdcp *h)
+{
+	enum dcp_hdcp_action action;
+
+	mutex_lock(&h->lock);
+	action = dcp_hdcp_closed(&h->link, h->session_gen, jiffies);
+	h->gen++;
+	mutex_unlock(&h->lock);
+	wake_up_all(&h->ev_wq);
+	dcp_hdcp_apply(h, action == DCP_HDCP_NONE ? DCP_HDCP_TEARDOWN : action);
+}
+
+/*
+ * DCP announces one session per protocol version on each link-up without
+ * always tearing down the previous channels on classic AFK endpoints. Track
+ * the latest session for HDCP 1.x and HDCP 2.2 separately so each new
+ * announcement retires its predecessor and returns the AFK slot to the pool.
+ * A session without a class is taken for HDCP 2.2: the receiver registers it
+ * reads decide.
  */
 static void dcp_hdcp_session_init(struct apple_epic_service *service,
 				  const char *name, const char *class, s64 unit)
 {
 	struct dcp_hdcp *h = dcp_hdcp_of(service);
+	struct apple_epic_service *old = NULL;
+	bool hdcp1, was_active = false;
 	unsigned long flags;
-	int i;
+	u32 old_channel = 0;
 
-	if (!h || !class || !strstr(class, "HDCP1"))
+	if (!h)
 		return;
+	hdcp1 = class && strstr(class, "HDCP1");
 	spin_lock_irqsave(&h->svc_lock, flags);
-	for (i = 0; i < DCP_HDCP_IFACES; i++) {
-		if (h->hdcp1[i] == service)
-			break;
-		if (!h->hdcp1[i]) {
-			h->hdcp1[i] = service;
-			break;
+	if (hdcp1) {
+		if (h->hdcp2 == service)
+			h->hdcp2 = NULL;
+		if (h->hdcp1 && h->hdcp1 != service) {
+			old = h->hdcp1;
+			old_channel = h->hdcp1_channel;
 		}
+		h->hdcp1 = service;
+		h->hdcp1_channel = service->channel;
+	} else {
+		if (h->hdcp1 == service)
+			h->hdcp1 = NULL;
+		if (h->hdcp2 && h->hdcp2 != service) {
+			old = h->hdcp2;
+			old_channel = h->hdcp2_channel;
+			if (h->session == old) {
+				h->closed = true;
+				h->session = NULL;
+				was_active = true;
+			}
+		}
+		h->hdcp2 = service;
+		h->hdcp2_channel = service->channel;
 	}
 	spin_unlock_irqrestore(&h->svc_lock, flags);
-	dev_dbg(h->dcp->dev, "HDCP: HDCP 1.x session announced, declined\n");
+	if (was_active)
+		dcp_hdcp_session_drop(h);
+	if (old)
+		afk_service_retire_channel(old, old_channel);
+	if (hdcp1)
+		dev_dbg(h->dcp->dev, "HDCP: HDCP 1.x session announced, declined\n");
 }
 
 static int dcp_hdcp_session_call(struct apple_epic_service *service, u16 group,
@@ -747,24 +792,22 @@ static void dcp_hdcp_session_teardown(struct apple_epic_service *service)
 	struct dcp_hdcp *h = dcp_hdcp_of(service);
 	unsigned long flags;
 	bool ours;
-	int i;
 
 	if (!h)
 		return;
 	spin_lock_irqsave(&h->svc_lock, flags);
-	for (i = 0; i < DCP_HDCP_IFACES; i++)
-		if (h->hdcp1[i] == service)
-			h->hdcp1[i] = NULL;
+	if (h->hdcp1 == service)
+		h->hdcp1 = NULL;
+	if (h->hdcp2 == service)
+		h->hdcp2 = NULL;
 	ours = h->session == service;
 	if (ours) {
 		h->closed = true;
 		h->session = NULL;
 	}
 	spin_unlock_irqrestore(&h->svc_lock, flags);
-	if (ours) {
-		wake_up_all(&h->ev_wq);
-		dcp_hdcp_apply(h, DCP_HDCP_TEARDOWN);
-	}
+	if (ours)
+		dcp_hdcp_session_drop(h);
 }
 
 static void dcp_hdcp_relay_work(struct work_struct *work)
@@ -860,6 +903,7 @@ static void dcp_hdcp_other_init(struct apple_epic_service *service,
 	.name = "dcpdp-device-epic",					\
 	.compact_full = "dcpdp-device-epic:0",				\
 	.singleton = true,						\
+	.reusable = true,						\
 	.init = dcp_hdcp_relay_init,					\
 	.teardown = dcp_hdcp_relay_teardown,				\
 }
@@ -868,6 +912,7 @@ static const struct apple_epic_service_ops dcp_hdcp_service_ops[] = {
 	DCP_HDCP_RELAY_OPS,
 	{
 		.name = "dcpdptx-hdcp-interface",
+		.reusable = true,
 		.init = dcp_hdcp_iface_init,
 		.teardown = dcp_hdcp_iface_teardown,
 	},
@@ -877,8 +922,10 @@ static const struct apple_epic_service_ops dcp_hdcp_service_ops[] = {
 		/*
 		 * Not a singleton: DCP announces one session per protocol
 		 * version and closes each before it powers down, so every
-		 * one needs its handler to answer.
+		 * one needs its handler to answer. Each protocol version
+		 * retires its own predecessor in dcp_hdcp_session_init().
 		 */
+		.reusable = true,
 		.init = dcp_hdcp_session_init,
 		.call_v2 = dcp_hdcp_session_call,
 		.teardown = dcp_hdcp_session_teardown,

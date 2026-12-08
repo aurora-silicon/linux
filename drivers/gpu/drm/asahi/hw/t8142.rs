@@ -45,6 +45,7 @@ pub(crate) const PROBE: Config = Config {
     adopt_root_entries: true,
     fabric_bridge: false,
     sleep_restart: false,
+    hib_keep_clients: false,
     recovery_slot_keys: None,
     gpu_generation: GpuGen::G17,
     max_mesh_workgroups: 0,
@@ -87,6 +88,7 @@ const BASE: Config = Config {
     // TEST: the sleep's commit stops the firmware and a real wake restarts it warm, as on
     // T8140. Not yet run through a real sleep on the J813.
     sleep_restart: true,
+    hib_keep_clients: false,
     ..PROBE
 };
 

@@ -214,6 +214,9 @@ nouveau_fence_emit(struct nouveau_fence *fence)
 
 	fence->timeout  = jiffies + (15 * HZ);
 
+	if (nvxx_fb(chan->cli->drm) && nvxx_fb(chan->cli->drm)->ram)
+		gp100_ram_idle_mark_busy(nvxx_fb(chan->cli->drm)->ram);
+
 	if (priv->uevent)
 		dma_fence_init(&fence->base, &nouveau_fence_ops_uevent,
 			       &fctx->lock, fctx->context, ++fctx->sequence);

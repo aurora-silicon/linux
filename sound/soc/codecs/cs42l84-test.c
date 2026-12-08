@@ -1053,12 +1053,55 @@ static int cs42l84_sleep_test_case_init(struct kunit *test)
 	return 0;
 }
 
+/*
+ * Transient DCID measurement registers that cs42l84_dcid_attempt_locked()
+ * always unwinds back to hardware reset defaults must not be replayed on
+ * sleep resume, while persistent driver writes are restored normally.
+ */
+static void cs42l84_test_restore_skips_dcid_transient_regs(struct kunit *test)
+{
+	struct cs42l84_sleep_test_priv *priv = test->priv;
+	struct cs42l84_private *cs42l84 = &priv->cs42l84;
+	unsigned int i;
+
+	cs42l84_sleep_test_probe(priv);
+
+	/* Simulate transient DCID writes unwound back to reset defaults */
+	KUNIT_ASSERT_EQ(test, regmap_write(cs42l84->regmap,
+					   CS42L84_HS_IF_DCID_CTRL1, 0x00), 0);
+	KUNIT_ASSERT_EQ(test, regmap_write(cs42l84->regmap,
+					   CS42L84_HS_IF_DCID_CTRL2, 0x01), 0);
+	KUNIT_ASSERT_EQ(test, regmap_write(cs42l84->regmap,
+					   CS42L84_HS_IF_DCID_FRC_CTRL, 0x02), 0);
+	KUNIT_ASSERT_EQ(test, regmap_write(cs42l84->regmap,
+					   CS42L84_DAC_CTL2, 0x08), 0);
+	KUNIT_ASSERT_EQ(test, regmap_write(cs42l84->regmap,
+					   CS42L84_HPOUT_HP_FORCE_CTRL, 0x20), 0);
+	KUNIT_ASSERT_EQ(test, regmap_write(cs42l84->regmap,
+					   CS42L84_HPOUT_HP_CLAMP_CTRL, 0x10), 0);
+
+	cs42l84_sleep_test_sleep(priv);
+	KUNIT_ASSERT_EQ(test, cs42l84_restore_regs(cs42l84), 0);
+
+	for (i = 0; i < priv->num_accesses; i++) {
+		if (priv->accesses[i].write)
+			KUNIT_EXPECT_FALSE(test,
+					   cs42l84_is_dcid_transient_reg(priv->accesses[i].reg));
+	}
+
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_DAC_CTL1], CS42L84_DAC_CTL1_UNMUTE);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_TSRS_PLUG_INT_MASK] &
+			CS42L84_TSRS_PLUG_VAL_MASK,
+			CS42L84_RS_PLUG | CS42L84_RS_UNPLUG);
+}
+
 static struct kunit_case cs42l84_sleep_test_cases[] = {
 	KUNIT_CASE(cs42l84_test_restore_order),
 	KUNIT_CASE(cs42l84_test_restore_stops_at_error),
 	KUNIT_CASE(cs42l84_test_restore_skips_read_only_cached),
 	KUNIT_CASE(cs42l84_test_restore_skips_sleep_quiesce_writes),
 	KUNIT_CASE(cs42l84_test_init_regmap_smbus_only),
+	KUNIT_CASE(cs42l84_test_restore_skips_dcid_transient_regs),
 	{ } /* terminator */
 };
 
@@ -1358,6 +1401,7 @@ struct cs42l84_dcid_test_priv {
 	unsigned int num_writes;
 	unsigned int status1_reads;
 	unsigned int status1_read_at_write;
+	unsigned int remote_btn1_reads;
 	unsigned int done_polls_before_ready;
 	unsigned int done_polls_seen;
 	bool done_never_ready;
@@ -1381,6 +1425,12 @@ static int cs42l84_dcid_test_reg_read(void *context, unsigned int reg,
 	if (reg == CS42L84_TSRS_PLUG_INT_STATUS) {
 		priv->status1_reads++;
 		priv->status1_read_at_write = priv->num_writes;
+		*val = priv->regs[reg];
+		return 0;
+	}
+
+	if (reg == CS42L84_REMOTE_BUTTON_STATUS1) {
+		priv->remote_btn1_reads++;
 		*val = priv->regs[reg];
 		return 0;
 	}
@@ -1846,6 +1896,180 @@ static void cs42l84_test_dcid_volatile_regs(struct kunit *test)
 							  CS42L84_HPOUT_FULLSC_COMP));
 }
 
+/*
+ * Under ring_detect, resume must clear sleep_reset before running DCID so a
+ * settled ring-sense plug is measured instead of bailing with -EBUSY, clear
+ * REMOTE_BUTTON_STATUS1, and preserve the ring-sense interrupt mask (0xfc).
+ */
+static void cs42l84_test_resume_ring_detect_plugged(struct kunit *test)
+{
+	struct cs42l84_dcid_test_priv *priv = test->priv;
+
+	priv->cs42l84.ring_detect = true;
+	priv->cs42l84.sleep_reset = true;
+	priv->regs[CS42L84_TSRS_PLUG_INT_MASK] = 0xf3;
+	priv->regs[CS42L84_TSRS_PLUG_STATUS] = CS42L84_RS_PLUG | CS42L84_RS_UNPLUG;
+	priv->regs[CS42L84_HS_DET_STATUS2] = 0b00; /* bare headphone */
+
+	mutex_lock(&priv->cs42l84.irq_lock);
+	cs42l84_resume_plug_detect(&priv->cs42l84);
+	mutex_unlock(&priv->cs42l84.irq_lock);
+
+	KUNIT_EXPECT_FALSE(test, priv->cs42l84.sleep_reset);
+	KUNIT_EXPECT_GE(test, priv->remote_btn1_reads, 1U);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.ring_state, CS42L84_PLUG);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.tip_state, CS42L84_PLUG);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.hs_type, SND_JACK_HEADPHONE);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.status, CS42L84_DCID_OK);
+	KUNIT_EXPECT_GT(test, priv->cs42l84.dcid.r_headphone_ohms, 0U);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_TSRS_PLUG_INT_MASK], 0xfc);
+}
+
+/*
+ * Under ring_detect, if ring sense is still debouncing at resume (UNPLUG or
+ * TRANS), resume must keep RS_PLUG/RS_UNPLUG unmasked (0xfc) so the subsequent
+ * ring-sense IRQ detects the plug and runs DCID once debounce completes.
+ */
+static void cs42l84_test_resume_ring_detect_debouncing_then_irq(struct kunit *test)
+{
+	struct cs42l84_dcid_test_priv *priv = test->priv;
+
+	priv->cs42l84.ring_detect = true;
+	priv->cs42l84.sleep_reset = true;
+	priv->regs[CS42L84_TSRS_PLUG_INT_MASK] = 0xf3;
+	priv->regs[CS42L84_TSRS_PLUG_STATUS] = CS42L84_RS_PLUG; /* CS42L84_TRANS */
+	priv->regs[CS42L84_HS_DET_STATUS2] = 0b00;
+
+	mutex_lock(&priv->cs42l84.irq_lock);
+	cs42l84_resume_plug_detect(&priv->cs42l84);
+	mutex_unlock(&priv->cs42l84.irq_lock);
+
+	KUNIT_EXPECT_FALSE(test, priv->cs42l84.sleep_reset);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.ring_state, CS42L84_TRANS);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.hs_type, 0);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_TSRS_PLUG_INT_MASK], 0xfc);
+
+	/* Debounce completes and raises RS_PLUG interrupt */
+	priv->regs[CS42L84_TSRS_PLUG_INT_STATUS] = CS42L84_RS_PLUG;
+	priv->regs[CS42L84_TSRS_PLUG_STATUS] = CS42L84_RS_PLUG | CS42L84_RS_UNPLUG;
+
+	KUNIT_EXPECT_EQ(test, cs42l84_irq_thread(0, &priv->cs42l84), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.ring_state, CS42L84_PLUG);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.tip_state, CS42L84_PLUG);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.hs_type, SND_JACK_HEADPHONE);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.status, CS42L84_DCID_OK);
+	KUNIT_EXPECT_GT(test, priv->cs42l84.dcid.r_headphone_ohms, 0U);
+}
+
+/*
+ * Unplugging a headset while asleep must power down HSBIAS, reset stale DCID
+ * impedance, clear hs_type, and keep ring-sense interrupts unmasked (0xfc).
+ */
+static void cs42l84_test_resume_ring_detect_unplugged_reverts(struct kunit *test)
+{
+	struct cs42l84_dcid_test_priv *priv = test->priv;
+
+	priv->cs42l84.ring_detect = true;
+	priv->cs42l84.sleep_reset = true;
+	priv->cs42l84.hs_type = SND_JACK_HEADSET;
+	priv->cs42l84.dcid.status = CS42L84_DCID_OK;
+	priv->cs42l84.dcid.r_headphone_ohms = 32;
+	priv->regs[CS42L84_MISC_DET_CTL] =
+		FIELD_PREP(CS42L84_MISC_DET_CTL_HSBIAS_CTL, 3) |
+		FIELD_PREP(CS42L84_MISC_DET_CTL_DETECT_MODE, 3);
+	priv->regs[CS42L84_TSRS_PLUG_INT_MASK] = 0xf3;
+	priv->regs[CS42L84_TSRS_PLUG_STATUS] = 0x00;
+
+	mutex_lock(&priv->cs42l84.irq_lock);
+	cs42l84_resume_plug_detect(&priv->cs42l84);
+	mutex_unlock(&priv->cs42l84.irq_lock);
+
+	KUNIT_EXPECT_FALSE(test, priv->cs42l84.sleep_reset);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.ring_state, CS42L84_UNPLUG);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.tip_state, CS42L84_UNPLUG);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.hs_type, 0);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.status, CS42L84_DCID_UNPLUGGED);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.r_headphone_ohms, 0U);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(CS42L84_MISC_DET_CTL_HSBIAS_CTL,
+					priv->regs[CS42L84_MISC_DET_CTL]), 1U);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_TSRS_PLUG_INT_MASK], 0xfc);
+}
+
+/*
+ * Non-ring_detect (tip-sense) resume paths: plugged clears sleep_reset, runs
+ * DCID, and unmasks all plug IRQs; unplug-during-DCID and unplugged revert
+ * HSBIAS/DCID and keep ring sense masked.
+ */
+static void cs42l84_test_resume_tip_sense_paths(struct kunit *test)
+{
+	struct cs42l84_dcid_test_priv *priv = test->priv;
+
+	/* 1. Plugged at resume */
+	priv->cs42l84.ring_detect = false;
+	priv->cs42l84.sleep_reset = true;
+	priv->regs[CS42L84_TSRS_PLUG_INT_MASK] = 0xf3;
+	priv->regs[CS42L84_TSRS_PLUG_STATUS] =
+		CS42L84_RS_PLUG | CS42L84_RS_UNPLUG |
+		CS42L84_TS_PLUG | CS42L84_TS_UNPLUG;
+	priv->regs[CS42L84_HS_DET_STATUS2] = 0b00;
+	priv->unplug_on_trigger = false;
+
+	mutex_lock(&priv->cs42l84.irq_lock);
+	cs42l84_resume_plug_detect(&priv->cs42l84);
+	mutex_unlock(&priv->cs42l84.irq_lock);
+
+	KUNIT_EXPECT_FALSE(test, priv->cs42l84.sleep_reset);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.tip_state, CS42L84_PLUG);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.hs_type, SND_JACK_HEADPHONE);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.status, CS42L84_DCID_OK);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_TSRS_PLUG_INT_MASK] &
+			CS42L84_TSRS_PLUG_VAL_MASK, 0U);
+
+	/* 2. Unplugged during DCID on tip-sense resume must keep RS masked */
+	priv->num_writes = 0;
+	priv->cs42l84.sleep_reset = true;
+	priv->unplug_on_trigger = true;
+	priv->regs[CS42L84_TSRS_PLUG_STATUS] =
+		CS42L84_RS_PLUG | CS42L84_RS_UNPLUG |
+		CS42L84_TS_PLUG | CS42L84_TS_UNPLUG;
+
+	mutex_lock(&priv->cs42l84.irq_lock);
+	cs42l84_resume_plug_detect(&priv->cs42l84);
+	mutex_unlock(&priv->cs42l84.irq_lock);
+
+	KUNIT_EXPECT_FALSE(test, priv->cs42l84.sleep_reset);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.tip_state, CS42L84_UNPLUG);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.hs_type, 0);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.status, CS42L84_DCID_UNPLUGGED);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_TSRS_PLUG_INT_MASK] &
+			CS42L84_TSRS_PLUG_VAL_MASK,
+			CS42L84_RS_PLUG | CS42L84_RS_UNPLUG);
+
+	/* 3. Unplugged at resume reverts stale DCID and HSBIAS */
+	priv->num_writes = 0;
+	priv->cs42l84.sleep_reset = true;
+	priv->unplug_on_trigger = false;
+	priv->cs42l84.hs_type = SND_JACK_HEADSET;
+	priv->cs42l84.dcid.status = CS42L84_DCID_OK;
+	priv->cs42l84.dcid.r_headphone_ohms = 32;
+	priv->regs[CS42L84_MISC_DET_CTL] =
+		FIELD_PREP(CS42L84_MISC_DET_CTL_HSBIAS_CTL, 3);
+	priv->regs[CS42L84_TSRS_PLUG_STATUS] = 0x00;
+
+	mutex_lock(&priv->cs42l84.irq_lock);
+	cs42l84_resume_plug_detect(&priv->cs42l84);
+	mutex_unlock(&priv->cs42l84.irq_lock);
+
+	KUNIT_EXPECT_FALSE(test, priv->cs42l84.sleep_reset);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.hs_type, 0);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.status, CS42L84_DCID_UNPLUGGED);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(CS42L84_MISC_DET_CTL_HSBIAS_CTL,
+					priv->regs[CS42L84_MISC_DET_CTL]), 1U);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_TSRS_PLUG_INT_MASK] &
+			CS42L84_TSRS_PLUG_VAL_MASK,
+			CS42L84_RS_PLUG | CS42L84_RS_UNPLUG);
+}
+
 static struct kunit_case cs42l84_dcid_test_cases[] = {
 	KUNIT_CASE(cs42l84_test_dcid_decode_raw),
 	KUNIT_CASE_PARAM(cs42l84_test_dcid_calc_ohms, cs42l84_dcid_calc_gen_params),
@@ -1857,6 +2081,10 @@ static struct kunit_case cs42l84_dcid_test_cases[] = {
 	KUNIT_CASE(cs42l84_test_dcid_timeout_unwinds),
 	KUNIT_CASE(cs42l84_test_dcid_io_error_unwinds),
 	KUNIT_CASE(cs42l84_test_dcid_volatile_regs),
+	KUNIT_CASE(cs42l84_test_resume_ring_detect_plugged),
+	KUNIT_CASE(cs42l84_test_resume_ring_detect_debouncing_then_irq),
+	KUNIT_CASE(cs42l84_test_resume_ring_detect_unplugged_reverts),
+	KUNIT_CASE(cs42l84_test_resume_tip_sense_paths),
 	{ } /* terminator */
 };
 

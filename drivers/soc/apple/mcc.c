@@ -831,8 +831,50 @@ static int apple_mcc_resume_noirq(struct device *dev)
 	return ret;
 }
 
+#ifdef CONFIG_HIBERNATION
+static int apple_mcc_restore_noirq(struct device *dev)
+{
+	struct apple_mcc *mcc = dev_get_drvdata(dev);
+	int ret;
+
+	if (!pm_hibernate_restored_cold())
+		return 0;
+
+	apple_mcc_boot_dma_lock();
+	if (mcc->dcs_lp) {
+		apple_mcc_t8103_enable_lp(mcc, false);
+		apple_mcc_boot_dma_unlock();
+		return 0;
+	}
+	if (!mcc->enabled) {
+		apple_mcc_boot_dma_unlock();
+		return 0;
+	}
+	if (mcc->ways_off && mcc->ways &&
+	    FIELD_GET(MCC_CACHE_WAYS_ENABLED,
+		      readl(mcc->planes[0] + MCC_CACHE_WAYS)) != mcc->ways)
+		apple_mcc_set_ways(mcc, mcc->ways);
+	ret = mcc->retained ? apple_mcc_enable_t8132(mcc) : apple_mcc_enable(mcc);
+	mcc->enabled = !ret;
+	if (ret)
+		dev_warn(dev, "system level cache allocation stays off after hibernation: %d\n",
+			 ret);
+	apple_mcc_boot_dma_unlock();
+	return 0;
+}
+#endif
+
 static const struct dev_pm_ops apple_mcc_pm_ops = {
-	NOIRQ_SYSTEM_SLEEP_PM_OPS(apple_mcc_suspend_noirq, apple_mcc_resume_noirq)
+	.suspend_noirq = pm_sleep_ptr(apple_mcc_suspend_noirq),
+	.resume_noirq = pm_sleep_ptr(apple_mcc_resume_noirq),
+	.freeze_noirq = pm_sleep_ptr(apple_mcc_suspend_noirq),
+	.thaw_noirq = pm_sleep_ptr(apple_mcc_resume_noirq),
+	.poweroff_noirq = pm_sleep_ptr(apple_mcc_suspend_noirq),
+#ifdef CONFIG_HIBERNATION
+	.restore_noirq = apple_mcc_restore_noirq,
+#else
+	.restore_noirq = pm_sleep_ptr(apple_mcc_resume_noirq),
+#endif
 };
 
 static const struct of_device_id apple_mcc_of_match[] = {

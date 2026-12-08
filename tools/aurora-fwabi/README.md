@@ -1,0 +1,121 @@
+# fwabi: firmware tables from facts files
+
+Drivers for Apple coprocessors (ANE, AVE, DCP, GPU) carry per-firmware-build
+tables: code pins, preload sizes, command sizes, method numbers. fwabi
+computes these facts from each macOS restore image and writes them to a facts
+file next to the driver. The generators here turn a facts file into the C or
+Rust table the driver uses.
+
+Phase 1 is equivalence: a generator's `--check` must reproduce the hand-written
+table exactly before any table is replaced. The tests run under
+`tools/asahi/run-host-tests.py` (suites `fwabi-*`). Each test has mutations
+that must fail.
+
+- `ane-fw-gen.py`: `drivers/accel/ane/ane-fw-facts.json` to the ANE code pins
+  and preload fields (`ane_fw_platform.c`).
+- `ave-fw-gen.py`: `drivers/media/platform/apple/ave/ave-fw-facts.json` to the
+  build CRC defines (`ave.h`) and build rows (`ave-drv.c`); the check also
+  covers variants that carry their sizes in `.fw_text_size`/`.fw_data_size`.
+- `dcp-fw-gen.py`: `drivers/gpu/drm/apple/dcp-fw-facts.json` (method tags and
+  payload sizes per firmware interface) to a method shape table; the check
+  proves every tag in `iomfb_v27.c`'s 27.2 table is a method of that interface.
+- `gpu-fw-gen.py`: `drivers/gpu/drm/asahi/gpu-fw-facts.json` (per firmware
+  build and GPU: the 24-entry InitData allocation size table, the root
+  version word, the main secondary kind) to Rust constants. The check binds
+  each hand table to the fact it models (allocation arrays, version words, the
+  u16 interface-version array, fixed-size structs) across `g17/fw/m5/`,
+  `g18/fw/` and `g17/fw/initdata/v26b123.rs`. `--coverage` lists the facts no
+  driver table carries yet (27.2: G17P, the T8140 work). A build marked
+  `same_as` has the same interface as another (27.2.1 = 27.2).
+
+## Adding a release
+
+`facts-update.py FACTS FRAGMENT` merges the facts an ingest emits for a new
+build. A build with the same values as an earlier one is recorded as the same
+interface (`also` for ANE/AVE, `same_as` for the GPU, the interface's `builds`
+for DCP); new values are appended; a fragment that changes a released build
+is refused (exit 2) and nothing is written. Run the generator's `--check`
+after a merge: a new interface fails it until the driver table follows.
+
+## IPSW sweep
+
+`ipsw-sweep.json` is the result of running the whole chain (ingest, facts
+merge, every generator check) on every macOS release the drivers support:
+12.3 to 27.3 beta 1, 14 builds, from Apple's restore images, full OTAs (14.7+)
+and debug kits. It records the value the ingest computed for each firmware
+identity constant the drivers ship (DCP/PMP UUIDs, AVE CRCs, GPU digests, ANE
+pins), the DCP method tags of each build, and the GPU allocation tables and
+version words per build and chip. Report:
+`traces/fwabi/20261208-ipsw-validation/README.md` on the swarm store.
+
+`ipsw-sweep-check.py` (suite `fwabi-ipsw-sweep`) re-reads the constants from
+the tree. It fails when a swept constant changes value, a DCP method table
+names a tag that is not a method of a build it serves, or a matched GPU
+allocation table or version word equals no computed one. A constant the
+sweep has not seen, or a changed per-board loaded-image GPU digest (the
+`LOADED` verdict: iBoot-written board values are hashed, so no restore image
+reproduces it), is a warning; `--strict` makes warnings fail. Refresh the
+file with the private sweep after a release; do not hand-edit it.
+
+## Inventory
+
+`inventory.py [--aura DIR] [--out FILE]` lists every firmware-version-dependent
+table in the kernel (and an aura checkout) with its file and line, marked
+GENERATED (a generator --check binds it), COMPUTED (fwabi computes it, the
+driver still carries a hand copy), PLANNED (no stage yet, owner named) or
+CANNOT (not in a restore image, reason named). GENERATED comes from the
+generators' own bindings. `INVENTORY.md` is its output; rerun it after a
+table moves. `inventory-tests.py` (suite `fwabi-inventory`) fails when a
+generator binding is not seen or a rule stops matching.
+
+## DCP payload sizes
+
+`dcp-push-sizes.py BUILD` is the size half of the DCP check. It needs a build
+directory that compiled `drivers/gpu/drm/apple/iomfb_v27.o` (arm64,
+`CONFIG_DRM_APPLE`). It preprocesses that file with the build's own command
+line, records every `dcp_push()`/`dcp_push_try()` call site (method handle,
+constant input and output length, source line) in an ELF section, compiles
+it, and compares each call of a 27.2 table method with the firmware's sizes
+in `dcp-fw-facts.json`. No kernel change and no hardware are needed.
+
+First run (27.2 facts, 46 call sites): 42 agree. The four that do not:
+
+- `iomfb_template.c` `IOMFB_THUNK_INOUT(abort_swaps_dcp)`, A529: the driver
+  pushes 20 bytes and expects 20 back; the 27.2 firmware method takes 8 and
+  returns 4 (the `iomfb_abort_swaps_dcp_req_v26_6` shape). The first 8 bytes
+  of the driver's request are the client address, and no caller reads the
+  reply, so today it only over-sends.
+- Three `dcpep_swap_submit` (A458) calls with the 7472-byte
+  `dcp_swap_submit_req_v27_a407`: these run only with the J714s A407 table
+  (`dcp->v27_a407`), not the 27.2 table, so the comparison does not apply.
+
+### Every interface with a method table
+
+`--source` picks the interface's object, `--interface` its facts and
+`--table` its method table:
+
+| Source | Interface (builds) | Table | Call sites |
+|---|---|---|---|
+| `iomfb_v12_3.c` | 12.3 (21E230) | `dcp_methods` | 24: 16 ok, 8 no-fact |
+| `iomfb_v13_3.c` | 13.5 (22G74) | `dcp_methods` | 25: 17 ok, 8 no-fact |
+| `iomfb_h17p.c` | 26.6.2-h17p (25F84, 25G76, 25G83) | `dcp_methods` | 45: 31 ok, 12 not-in-table, 2 not-compiled |
+| `iomfb_v27.c` | 27.0 (26A428) | `dcp_methods_27_0` | 46: 41 ok, 4 MISMATCH (the same four calls, 27.0 tags A408/A479), 1 not-in-table |
+| `iomfb_v27.c` | 27.2 (26B123, 26B131) | `dcp_methods_27_2` | 46: 42 ok, 4 MISMATCH (above) |
+| `iomfb_v27.c` | 27.3 (26C5035r) | `dcp_methods_27_3` | 46: 19 ok, 27 not-in-table |
+
+- no-fact: the 12.x/13.x kernel scan cannot bound the payload of some
+  methods (39 of 171 in 12.3, 45 of 192 in 13.5); the facts list them with
+  null sizes rather than guess, so the method-table check still covers them.
+- not-compiled: the call sits in a function the compiler drops, so it is not
+  in the object; it is listed, never compared.
+- The SoC display driver of H17P (A18 Pro) numbers its SoC methods
+  differently from every other SoC (its A030 is the others' A033, and so on
+  through A041). An interface's methods are therefore the union of the other
+  SoCs' sets and the family set; H17P has its own interface (`-h17p`), which
+  `iomfb_h17p.c` uses. A build belongs to one interface in the facts file, so
+  the 27.x H17P sets are not in it. Checked against them separately, the
+  shared 27.2 table puts five SoC calls on different H17P methods:
+  `dcpep_setup_video_limits` (A027), `dcpep_pipe_cfg_031` (A033),
+  `dcpep_dfb_query` (A035), `dcpep_get_dfb_info` (A036) and
+  `dcpep_get_dfb_compression_info` (A037). That matters only if those calls
+  run on an H17P DCP with 27.x firmware.
