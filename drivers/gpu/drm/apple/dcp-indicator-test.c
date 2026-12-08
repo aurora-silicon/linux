@@ -652,17 +652,17 @@ static void privacy_colours_blend_only_at_the_seams(struct kunit *test)
 			DCP_PRIVACY_GREEN);
 
 	mask |= DCP_PRIVACY_RAW_MIC;
-	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(mask, 86 * unit, width, false),
+	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(mask, 93 * unit, width, false),
 			DCP_PRIVACY_RED);
 	KUNIT_EXPECT_TRUE(test, dcp_privacy_colour(mask, 100 * unit, width, false) !=
 			  DCP_PRIVACY_ORANGE);
-	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(mask, 114 * unit, width, false),
+	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(mask, 107 * unit, width, false),
 			DCP_PRIVACY_ORANGE);
-	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(mask, 186 * unit, width, false),
+	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(mask, 193 * unit, width, false),
 			DCP_PRIVACY_ORANGE);
 	KUNIT_EXPECT_TRUE(test, dcp_privacy_colour(mask, 200 * unit, width, false) !=
 			  DCP_PRIVACY_GREEN);
-	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(mask, 214 * unit, width, false),
+	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(mask, 207 * unit, width, false),
 			DCP_PRIVACY_GREEN);
 	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(DCP_PRIVACY_HQ_MIC, 0, width, false), 0xcf5665U);
 	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(DCP_PRIVACY_RAW_MIC, 0, width, false), 0xd98847U);
@@ -684,7 +684,7 @@ static void privacy_closed_outline_blends_across_the_join(struct kunit *test)
 	top = g.aperture.y * unit;
 	left = g.aperture.x * unit;
 	length = 2 * g.half_length;
-	blend = length * 9 / 200;
+	blend = length * 9 / 400;
 	KUNIT_EXPECT_EQ(test, dcp_privacy_outline_position(&g, x, top), 0);
 	KUNIT_EXPECT_EQ(test, dcp_privacy_outline_position(&g, x, top + pill.height * unit),
 			g.half_length);
@@ -696,6 +696,33 @@ static void privacy_closed_outline_blends_across_the_join(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(mask, length - blend, length, true),
 			DCP_PRIVACY_GREEN);
 	KUNIT_EXPECT_EQ(test, dcp_privacy_arc_offset(16, 16, 100), 50);
+}
+
+static void privacy_blend_budget_is_shared_by_all_joins(struct kunit *test)
+{
+	const int length = 300 * DCP_PRIVACY_UNIT;
+	unsigned int count, closed;
+
+	for (count = 2; count <= 3; count++) {
+		unsigned int mask = DCP_PRIVACY_HQ_MIC | DCP_PRIVACY_CAMERA;
+
+		if (count == 3)
+			mask |= DCP_PRIVACY_RAW_MIC;
+
+		for (closed = 0; closed <= 1; closed++) {
+			int along, mixed = 0;
+
+			for (along = 0; along < length; along++) {
+				unsigned int rgb = dcp_privacy_colour(mask, along, length, closed);
+
+				if (rgb != DCP_PRIVACY_RED && rgb != DCP_PRIVACY_GREEN &&
+				    (count == 2 || rgb != DCP_PRIVACY_ORANGE))
+					mixed++;
+			}
+			KUNIT_EXPECT_TRUE(test, mixed * 100 > length * 8);
+			KUNIT_EXPECT_TRUE(test, mixed * 100 <= length * 9);
+		}
+	}
 }
 
 static void privacy_backing_covers_the_shape_and_glow(struct kunit *test)
@@ -852,6 +879,7 @@ static struct kunit_case indicator_cases[] = {
 	KUNIT_CASE(privacy_layout_tracks_scanout),
 	KUNIT_CASE(privacy_colours_blend_only_at_the_seams),
 	KUNIT_CASE(privacy_closed_outline_blends_across_the_join),
+	KUNIT_CASE(privacy_blend_budget_is_shared_by_all_joins),
 	KUNIT_CASE(privacy_backing_covers_the_shape_and_glow),
 	KUNIT_CASE(privacy_notch_has_two_sides_and_no_top_line),
 	KUNIT_CASE(privacy_fade_keeps_the_backing_opaque),
