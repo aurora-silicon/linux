@@ -3,6 +3,7 @@
 #include <crypto/sha2.h>
 #include <linux/crash_dump.h>
 #include <linux/debugfs.h>
+#include <linux/dma-map-ops.h>
 #include <linux/dma-mapping.h>
 #include <linux/io.h>
 #include <linux/iommu.h>
@@ -25,6 +26,7 @@
 #include <linux/suspend.h>
 
 #include "ane_fw_cold.h"
+#include "ane_fw_pages.h"
 #include "ane_fw_sleep.h"
 #include "ane_h16_accel.h"
 
@@ -55,7 +57,6 @@ struct ane_fw_mapping {
 	 * sg_table mapped at the surface DVA. NULL for dma_alloc_* surfaces.
 	 */
 	struct page **pages;
-	unsigned int nr_pages;
 	struct sg_table sgt;
 	bool dma_mapped;
 	bool scatter;
@@ -958,92 +959,68 @@ static int ane_fw_map(struct ane_fw_backend *b, u64 dva, phys_addr_t pa,
 
 /*
  * Discontiguous backing for cached program surfaces: blocks of the DART
- * granule or larger from the page allocator (GFP_KERNEL_ACCOUNT |
- * __GFP_RETRY_MAYFAIL: reclaim, but never zombie the system for a
- * program), one contiguous CPU vmap alias, one sg_table for the DART
- * mapping and the sync path. The firmware runs from whatever the DARTs
- * map, so no physical contiguity is needed. Same shape as main's
- * ane_fw_alloc_pages(), minus the DVA window this branch does not have.
+ * granule or larger from the page allocator, charged to the caller's
+ * memcg, with a contiguous CPU alias (vmap) and one sg_table for the
+ * DART mapping and the sync path. The firmware runs from whatever the
+ * DARTs map, so no physical contiguity is needed. The allocator and its
+ * KUnit coverage are main's ane_fw_pages.*; this branch maps at a fixed
+ * DVA instead of a window node.
  */
-static unsigned int ane_fw_granule_order(u64 pgsize_bitmap)
+static void ane_fw_pages_release(struct ane_fw_backend *b, struct ane_fw_mapping *m)
 {
-	unsigned int order = 0;
-
-	while (!(BIT_ULL(order) & pgsize_bitmap) && order < BITS_PER_LONG)
-		order++;
-	return order;
+	if (m->sgt.sgl) {
+		if (m->dma_mapped)
+			dma_unmap_sgtable(b->memory, &m->sgt, DMA_BIDIRECTIONAL,
+					  DMA_ATTR_SKIP_CPU_SYNC);
+		sg_free_table(&m->sgt);
+	}
+	if (m->surface.cpu)
+		vunmap(m->surface.cpu);
+	ane_fw_pages_free(m->pages, m->surface.size);
 }
 
-static int ane_fw_alloc_scatter(struct ane_fw_backend *b, size_t size,
-				struct ane_fw_mapping *m)
+static bool ane_fw_program_coherent(const struct ane_fw_backend *b)
+{
+	return dev_is_dma_coherent(&b->pdev->dev);
+}
+
+static int ane_fw_alloc_pages(struct ane_fw_backend *b, size_t size, struct ane_fw_mapping *m)
 {
 	struct scatterlist *sg;
-	unsigned int granule_order, i;
-	size_t left = size;
+	int min_order, ret;
+	unsigned int i;
 
-	granule_order = ane_fw_granule_order(b->domain->pgsize_bitmap);
-	if (granule_order >= BITS_PER_LONG)
-		return -EINVAL;
-	m->nr_pages = size >> PAGE_SHIFT;
-	m->pages = kvmalloc_array(m->nr_pages, sizeof(*m->pages), GFP_KERNEL);
-	if (!m->pages)
-		return -ENOMEM;
-
-	i = 0;
-	while (left) {
-		unsigned int order = min_t(unsigned int, granule_order,
-					   get_order(left));
-		struct page *page = alloc_pages(GFP_KERNEL_ACCOUNT | __GFP_ZERO |
-						__GFP_RETRY_MAYFAIL, order);
-
-		if (!page) {
-			/* Halve the block once, then fall back to order 0. */
-			if (order > 0) {
-				order = order > granule_order ?
-					granule_order : order - 1;
-				page = alloc_pages(GFP_KERNEL_ACCOUNT | __GFP_ZERO |
-						   __GFP_RETRY_MAYFAIL, order);
-			}
-			if (!page)
-				goto fail;
-		}
-		split_page(page, order);
-		for (unsigned int j = 0; j < (1u << order) && left; j++, left -= PAGE_SIZE)
-			m->pages[i++] = page++;
+	min_order = ane_fw_pages_granule_order(b->domain->pgsize_bitmap);
+	if (min_order < 0)
+		return min_order;
+	m->pages = ane_fw_pages_alloc(size, min_order, get_order(SZ_2M),
+				      GFP_KERNEL_ACCOUNT | __GFP_ZERO | __GFP_RETRY_MAYFAIL);
+	if (IS_ERR(m->pages)) {
+		ret = PTR_ERR(m->pages);
+		m->pages = NULL;
+		return ret;
 	}
-
-	m->surface.cpu = vmap(m->pages, m->nr_pages, VM_MAP, PAGE_KERNEL);
+	m->surface.size = size;
+	m->surface.cpu = vmap(m->pages, size >> PAGE_SHIFT, VM_MAP, PAGE_KERNEL);
 	if (!m->surface.cpu)
-		goto fail;
-
-	if (sg_alloc_table_from_pages(&m->sgt, m->pages, m->nr_pages, 0, size,
-				      GFP_KERNEL))
-		goto fail;
-
-	if (!dev_is_dma_coherent(&b->pdev->dev)) {
-		/* dma-direct: the map is the cache maintenance (writes the
-		 * __GFP_ZERO zeroes back) and its addresses are the physical
-		 * ones, which iommu_map_sg needs. */
-		if (dma_map_sgtable(b->memory, &m->sgt, DMA_BIDIRECTIONAL, 0))
-			goto fail;
-		m->dma_mapped = true;
-		if (m->sgt.nents != m->sgt.orig_nents)
-			goto fail;
-		for_each_sgtable_dma_sg(&m->sgt, sg, i)
-			if (sg_dma_address(sg) != sg_phys(sg) ||
-			    sg_dma_len(sg) != sg->length)
-				goto fail;
-	}
-
-	m->scatter = true;
+		return -ENOMEM;
+	ret = sg_alloc_table_from_pages(&m->sgt, m->pages, size >> PAGE_SHIFT, 0, size,
+					GFP_KERNEL_ACCOUNT | __GFP_NOWARN);
+	if (ret)
+		return ret;
+	if (ane_fw_program_coherent(b))
+		return 0;
+	/* Writes the zeroes back before a non-snooping engine sees the pages. */
+	ret = dma_map_sgtable(b->memory, &m->sgt, DMA_BIDIRECTIONAL, 0);
+	if (ret)
+		return ret;
+	m->dma_mapped = true;
+	if (m->sgt.nents != m->sgt.orig_nents)
+		return -EIO;
+	for_each_sgtable_dma_sg(&m->sgt, sg, i)
+		if (sg_dma_address(sg) != sg_phys(sg) || sg_dma_len(sg) != sg->length)
+			return -EIO;
 	return 0;
-
-fail:
-	while (i)
-		__free_page(m->pages[--i]);
-	kvfree(m->pages);
-	m->pages = NULL;
-	return -ENOMEM;
 }
 
 /* Coherent (uncached) memory for firmware-owned state, or, with cached,
@@ -1055,37 +1032,34 @@ static int ane_fw_alloc_mem(struct ane_fw_backend *b, u64 dva, size_t size,
 			    int prot, bool cached, struct ane_fw_surface *s)
 {
 	struct ane_fw_mapping *m;
-	unsigned int i;
 	int ret;
 
 	m = kzalloc_obj(*m);
 	if (!m)
 		return -ENOMEM;
 	if (cached && size > ANE_FW_CONTIG_MAX) {
-		ret = ane_fw_alloc_scatter(b, size, m);
+		ssize_t mapped;
+
+		ret = ane_fw_alloc_pages(b, size, m);
 		if (ret) {
+			/* Never mapped for the engine: free it all now. */
+			ane_fw_pages_release(b, m);
 			kfree(m);
 			return ret;
 		}
-		/* Zero the vmap alias; the non-coherent map below (or the
-		 * sync op on a coherent device) writes the zeroes back
-		 * before the engine reads. */
-		memset(m->surface.cpu, 0, size);
+		m->scatter = true;
 		/* The mapping pointer is the sync token, as on main. */
 		m->surface.handle = (uintptr_t)m;
 		m->surface.dva = dva;
-		m->surface.size = size;
 		list_add_tail(&m->list, &b->mappings);
-		ret = iommu_map_sg(b->domain, dva, m->sgt.sgl, m->sgt.orig_nents,
-				   prot, GFP_KERNEL);
-		if (ret < size) {
-			iommu_unmap(b->domain, dva, size);
+		/* ssize_t: a negative errno is not a short map. */
+		mapped = iommu_map_sg(b->domain, dva, m->sgt.sgl, m->sgt.orig_nents,
+				      prot, GFP_KERNEL);
+		if (mapped < 0 || (size_t)mapped != size) {
+			if (mapped > 0)
+				iommu_unmap(b->domain, dva, mapped);
 			list_del(&m->list);
-			vunmap(m->surface.cpu);
-			sg_free_table(&m->sgt);
-			for (i = 0; i < m->nr_pages; i++)
-				__free_page(m->pages[i]);
-			kvfree(m->pages);
+			ane_fw_pages_release(b, m);
 			kfree(m);
 			return -EIO;
 		}
@@ -1669,7 +1643,7 @@ static void ane_fw_program_sync(void *ctx, const struct ane_fw_surface *s, bool 
 	list_for_each_entry(m, &b->mappings, list) {
 		if (m->scatter && m->surface.dva == s->dva &&
 		    m->surface.size == s->size) {
-			if (dev_is_dma_coherent(&b->pdev->dev))
+			if (ane_fw_program_coherent(b))
 				return;
 			if (for_device)
 				dma_sync_sgtable_for_device(b->memory, &m->sgt, DMA_BIDIRECTIONAL);
