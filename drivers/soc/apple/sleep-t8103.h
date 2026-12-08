@@ -425,8 +425,6 @@ static struct t8103_sleep {
 	u32 wake_mask[T8103_WAKE_WORDS];
 	u32 wake_slp_ddr;
 	bool wake_slp_ddr_changed;
-	/* The AOP's driver is bound: DRAM stays up for it through the sleep (SLP_DDR) */
-	bool aop_slp_ddr;
 	u32 mux[ARRAY_SIZE(t8103_mux_park)];
 	void __iomem *dcs_perf;
 	u32 dcs_perf_saved;
@@ -827,23 +825,6 @@ static int t8103_sleep_map_regs(struct apple_sleep *s)
 	return 0;
 }
 
-/*
- * The AOP runs through the sleep and reaches DRAM: with its driver bound, the sleep keeps DRAM
- * up for it (SLP_DDR), as for the USB host's vote. With it unbound, or after a coprocessor
- * crash, or when this sleep was asked to go deep, DRAM goes down with the rest.
- */
-static bool t8103_aop_bound(void)
-{
-	struct device_node *np = of_find_compatible_node(NULL, NULL, "apple,t8103-aop");
-	struct platform_device *pdev = np ? of_find_device_by_node(np) : NULL;
-	bool bound = pdev && device_is_bound(&pdev->dev);
-
-	if (pdev)
-		put_device(&pdev->dev);
-	of_node_put(np);
-	return bound;
-}
-
 static int t8103_sleep_begin(struct apple_sleep *s)
 {
 	struct t8103_sleep *t = &t8103_sleep;
@@ -858,9 +839,6 @@ static int t8103_sleep_begin(struct apple_sleep *s)
 	t->gfx_wake_err = 0;
 	t->nco_forced = 0;
 	memset(t->cluster_wake_ret, 0, sizeof(t->cluster_wake_ret));
-	t->aop_slp_ddr = t8103_aop_bound();
-	if (t->aop_slp_ddr)
-		dev_info(s->dev, "T8103: AOP bound: DRAM stays up for it\n");
 	return 0;
 }
 
@@ -1417,13 +1395,16 @@ static void t8103_sleep_commit_regs(struct apple_sleep *s)
 	t8103_slc_off(s);
 
 	/*
-	 * E1: DRAM kept up through the sleep for the AOP (SLP_DDR), unless it crashed or this
-	 * sleep goes deep; else its vote cleared. Then every valid source masked but the wanted
-	 * ones and those the platform always leaves on.
+	 * E1: keep DRAM up through the sleep (SLP_DDR), unless a live
+	 * coprocessor crashed or this sleep goes deep. The T8103 wake path
+	 * assumes DRAM stayed live, so boards without a bound AOP (such as
+	 * J274 Mac mini) still need SLP_DDR set or the commit resets
+	 * immediately. Then every valid source masked but the wanted ones and
+	 * those the platform always leaves on.
 	 */
 	t->wake_slp_ddr = readl(s->wake + T8103_WAKE_SLP_DDR);
 	t->wake_slp_ddr_changed = false;
-	if (t->aop_slp_ddr && !sleep_slp_ddr_crashed && !sleep_slp_ddr_deep_once) {
+	if (!sleep_slp_ddr_crashed && !sleep_slp_ddr_deep_once) {
 		writel(t->wake_slp_ddr | T8103_WAKE_SLP_DDR_ON, s->wake + T8103_WAKE_SLP_DDR);
 		t->wake_slp_ddr_changed = true;
 	} else if (t->wake_slp_ddr & T8103_WAKE_SLP_DDR_ON) {
@@ -1717,13 +1698,16 @@ static const struct apple_sleep_wake_name t8103_wake_names[] = {
 };
 
 /*
- * SEP and AOP must both be bound (and SEP must have registered its sleep stop)
- * for T8103 S2R entry; committing with either missing stalls until the 60 s WD1
- * watchdog resets the SoC.
+ * SEP must be bound (and have registered its sleep stop) for T8103 S2R entry;
+ * committing with it missing stalls until the 60 s WD1 watchdog resets the
+ * SoC. AOP must also be bound when iBoot started it (laptops), while desktop
+ * Macs (J274 Mac mini) leave AOP unstarted (RUN=0) and disabled in DT.
  */
 static const struct apple_sleep_gate_coproc t8103_gate_coprocs[] = {
 	{ .compatible = "apple,sep", .strict_unbound = true },
-	{ .compatible = "apple,t8103-aop", .strict_unbound = true },
+	{ .compatible = "apple,t8103-aop", .run_index = 1,
+	  .explicit_run_index = true, .allow_unstarted = true,
+	  .strict_unbound = true },
 };
 
 static const struct apple_sleep_ops t8103_sleep_ops = {

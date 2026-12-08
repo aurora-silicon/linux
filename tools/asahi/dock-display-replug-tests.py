@@ -61,7 +61,7 @@ FUNCTIONS = [
     ('iomfb', 'iomfb_present_lost'), ('iomfb', 'iomfb_retire_present_locked_h17p'),
     ('iomfb', 'iomfb_retire_dropped_present_h17p'),
     ('dcp', 'dcp_swap_watchdog'), ('dcp', 'dcp_typec_keep_dptx_on_dpms'),
-    ('dcp', 'dcp_poweroff'),
+    ('dcp', 'dcp_crtc_poweroff'), ('dcp', 'dcp_poweroff'),
 ]
 
 # name -> (source, old, new)
@@ -274,6 +274,7 @@ static void _dcp_poweroff(struct apple_dcp *d, bool pipe_unplugged) { (void)d; (
 static void av_service_disconnect(struct apple_dcp *d) { (void)d; }
 static void dcp_hdcp_quiesce(struct apple_dcp *d) { (void)d; }
 static void dcp_clamshell_crtc(struct apple_dcp *d, bool on) { (void)d; (void)on; }
+static void dcp_ext_release(struct apple_dcp *d) { (void)d; }
 static void reinit_completion(void *c) { (void)c; }
 static bool dptx_service_available(struct dptx_port *p) { return p->service; }
 static int dptxport_set_hpd(struct apple_epic_service *s, bool on) { (void)s; if (!on) hpd_lows++; return 0; }

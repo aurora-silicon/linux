@@ -767,6 +767,7 @@ struct apple_pcie_port {
 	unsigned int		link_irqs[2];
 	/* PORT_INT_PME's interrupt (0: none), see apple_pcie_port_pme_thread() */
 	unsigned int		pme_irq;
+	bool			pme_irq_disabled;
 	u32			saved_intmask;
 	int			sid_map_sz;
 	struct gpio_desc	*perst_gpio;
@@ -941,6 +942,24 @@ static void apple_msi_compose_msg(struct irq_data *data, struct msi_msg *msg)
 		msg->data += pcie->msi_vector_base;
 }
 
+static bool apple_pcie_can_keep_link(const struct apple_pcie *pcie);
+
+static int apple_msi_set_wake(struct irq_data *data, unsigned int on)
+{
+	struct apple_pcie *pcie = data->domain->host_data;
+
+	/*
+	 * During firmware-driven S2R, a host that does not keep its links up
+	 * powers down the root complex and endpoints. No PCIe MSI or in-band
+	 * PME can wake the system, so refuse wake arming (e.g. from
+	 * pcie_pme_suspend()) without touching subordinate power/wakeup policy.
+	 */
+	if (on && pm_suspend_via_firmware() && !apple_pcie_can_keep_link(pcie))
+		return -EOPNOTSUPP;
+
+	return irq_chip_set_wake_parent(data, on);
+}
+
 static struct irq_chip apple_msi_bottom_chip = {
 	.name			= "MSI",
 	.irq_mask		= irq_chip_mask_parent,
@@ -948,7 +967,7 @@ static struct irq_chip apple_msi_bottom_chip = {
 	.irq_eoi		= irq_chip_eoi_parent,
 	.irq_set_affinity	= irq_chip_set_affinity_parent,
 	.irq_set_type		= irq_chip_set_type_parent,
-	.irq_set_wake		= irq_chip_set_wake_parent,
+	.irq_set_wake		= apple_msi_set_wake,
 	.irq_compose_msi_msg	= apple_msi_compose_msg,
 };
 
@@ -10937,6 +10956,16 @@ static int apple_pcie_prepare(struct device *dev)
 		}
 		pcie->hib_l1ss_held = true;
 	}
+	if (pcie && pm_suspend_via_firmware() && !apple_pcie_can_keep_link(pcie)) {
+		struct apple_pcie_port *port;
+
+		list_for_each_entry(port, &pcie->ports, entry) {
+			if (port->pme_irq) {
+				disable_irq(port->pme_irq);
+				port->pme_irq_disabled = true;
+			}
+		}
+	}
 	return 0;
 }
 
@@ -10955,6 +10984,16 @@ static void apple_pcie_complete(struct device *dev)
 {
 	struct apple_pcie *pcie = apple_pcie_lookup(dev);
 
+	if (pcie) {
+		struct apple_pcie_port *port;
+
+		list_for_each_entry(port, &pcie->ports, entry) {
+			if (port->pme_irq_disabled) {
+				port->pme_irq_disabled = false;
+				enable_irq(port->pme_irq);
+			}
+		}
+	}
 	if (pcie && pcie->hib_l1ss_held) {
 		pcie->hib_l1ss_held = false;
 		apple_pcie_l1ss_release(pcie);
