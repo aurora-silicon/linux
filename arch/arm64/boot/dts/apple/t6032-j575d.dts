@@ -16,11 +16,35 @@
 	model = "Apple Mac Studio (M3 Ultra, 2025)";
 	chassis-type = "desktop";
 
+	/*
+	 * Type-C ports in ADT order: atc-phy0-3 / acio0-3 are die 0 (rear),
+	 * atc-phy4-5 / acio4-5 are die 1 ports 0 and 1 (front). The boot loader
+	 * finds each port's tunables and DROM through these aliases.
+	 */
 	aliases {
+		atcphy0 = &atcphy0;
+		atcphy1 = &atcphy1;
+		atcphy2 = &atcphy2;
+		atcphy3 = &atcphy3;
+		atcphy4 = &atcphy0_die1;
+		atcphy5 = &atcphy1_die1;
 		bluetooth0 = &bluetooth0;
 		ethernet0 = &ethernet0;
 		serial0 = &serial0;
 		wifi0 = &wifi0;
+
+		usb4-0-acio = &usb4_0_acio;
+		usb4-0-nhi = &usb4_0_nhi;
+		usb4-1-acio = &usb4_1_acio;
+		usb4-1-nhi = &usb4_1_nhi;
+		usb4-2-acio = &usb4_2_acio;
+		usb4-2-nhi = &usb4_2_nhi;
+		usb4-3-acio = &usb4_3_acio;
+		usb4-3-nhi = &usb4_3_nhi;
+		usb4-4-acio = &usb4_0_acio_die1;
+		usb4-4-nhi = &usb4_0_nhi_die1;
+		usb4-5-acio = &usb4_1_acio_die1;
+		usb4-5-nhi = &usb4_1_nhi_die1;
 	};
 
 	chosen {
@@ -115,6 +139,7 @@
 };
 
 #include "spi1-nvram.dtsi"
+#include "t6032-j575d-usbc.dtsi"
 #include "hwmon-common.dtsi"
 #include "hwmon-fan-dual.dtsi"
 
@@ -186,3 +211,32 @@
 &pcie0_dart_3 {
 	status = "okay";
 };
+
+/*
+ * Die 1 has no third Type-C port on this board: the ADT has acio4/acio5
+ * (die 1 ports 0 and 1) and no acio, usb-drd or atc-phy for die 1 port 2.
+ */
+&usb4_2_mbox_die1 {
+	status = "disabled";
+};
+
+&usb4_2_acio_die1 {
+	status = "disabled";
+};
+
+&dwc3_2_die1 {
+	status = "disabled";
+};
+
+&dwc3_2_dart_0_die1 {
+	status = "disabled";
+};
+
+&dwc3_2_dart_1_die1 {
+	status = "disabled";
+};
+
+&atcphy2_die1 {
+	status = "disabled";
+};
+
