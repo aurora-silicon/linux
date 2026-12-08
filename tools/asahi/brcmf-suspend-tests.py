@@ -733,7 +733,7 @@ for(int up=0;up<2;up++)for(int fail=0;fail<2;fail++) {
   * the second suspend must still see wowl_deep_relay and configure WoWLAN. */
  {
   static struct cfg80211_wowlan magic={.magic_pkt=true};
-  reset();vif_up=true;devinfo.wowl_irq=true;wakeup_enabled=true;relayed=true;
+  reset();vif_up=true;devinfo.wowl_irq=true;devinfo.wowl_deep_hot=true;wakeup_enabled=true;relayed=true;
   bus.wowl_s2idle_only=true;feats=BIT(BRCMF_FEAT_WOWL);
   pm_suspend_target_state=PM_SUSPEND_ON;
   for(int cycle=0;cycle<2;cycle++) {
