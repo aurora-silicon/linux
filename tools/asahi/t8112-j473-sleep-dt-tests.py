@@ -59,6 +59,10 @@ def compile_dtb(tree, output, dtc, board, mutation):
         text += "\n&hpm0 { /delete-property/ apple,sleep-ssps; };\n"
     elif mutation == "wrong-wake-bit":
         text += "\n&smc { apple,wake-reasons = <0 8 9 12 13 22 40 41 42 43 44 45 48>; };\n"
+    elif mutation == "drop-sleep-tested":
+        text += "\n&sleep { /delete-property/ apple,sleep-tested; };\n"
+    elif mutation == "drop-pcie-axi2af":
+        text += '\n&pcie0 { reg-names = "config", "rc", "port0", "port1", "port2", "port3"; };\n'
 
     subprocess.run([dtc, "-@", "-q", "-I", "dts", "-O", "dtb", "-o", str(dtb)],
                    input=text.encode("utf-8"), check=True)
@@ -85,8 +89,13 @@ def check_dtb(dtb):
     wake_en = tuple(int(word) for word in fdtget(dtb, sleep, "apple,wake-enable", "u"))
     if wake_en != T8112_BASE_WAKE_ENABLE:
         raise AssertionError(f"{dtb.name}: {sleep}/apple,wake-enable={wake_en}, expected {T8112_BASE_WAKE_ENABLE}")
-    if has_prop(dtb, sleep, "apple,sleep-tested"):
-        raise AssertionError(f"{dtb.name}: {sleep} must not set apple,sleep-tested before hardware validation")
+    if not has_prop(dtb, sleep, "apple,sleep-tested"):
+        raise AssertionError(f"{dtb.name}: {sleep} missing apple,sleep-tested")
+
+    pcie0 = symbol(dtb, "pcie0")
+    pcie_regs = tuple(fdtget(dtb, pcie0, "reg-names", "s"))
+    if "axi2af" not in pcie_regs:
+        raise AssertionError(f"{dtb.name}: {pcie0}/reg-names={pcie_regs} missing axi2af")
 
 
 def main():
@@ -94,7 +103,11 @@ def main():
     parser.add_argument("--tree", type=Path, default=ROOT)
     parser.add_argument("--dtc", required=True)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--mutation", choices=("drop-wake-reasons", "drop-sleep-ssps", "wrong-wake-bit"))
+    parser.add_argument(
+        "--mutation",
+        choices=("drop-wake-reasons", "drop-sleep-ssps", "wrong-wake-bit",
+                 "drop-sleep-tested", "drop-pcie-axi2af"),
+    )
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     tree = args.tree.resolve()
