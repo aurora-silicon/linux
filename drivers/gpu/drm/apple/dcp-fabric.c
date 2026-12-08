@@ -1603,10 +1603,18 @@ static void dcp_hybrid_work(struct work_struct *work);
  */
 #define DCP_HDMI_CONVERTER_OFF_MS	10000
 
-/* A converter whose power this driver holds, on a connector with its own HPD line. */
+/*
+ * A converter whose power this driver holds, on a connector with its own HPD
+ * line, and whose connect copes with a converter still booting. Elsewhere the
+ * first connect after a power-down would time out waiting for the link, so the
+ * converter stays powered there. The desktop 26.x output connects through
+ * dcp_desktop_dptx_connect(), which does not power the converter up.
+ */
 static bool dcp_hdmi_converter_managed(struct apple_dcp *dcp)
 {
-	return dcp->dp2hdmi_pwren && dcp->hdmi_hpd_irq && !dcp->external_native;
+	return dcp->dp2hdmi_pwren && dcp->hdmi_hpd_irq && !dcp->external_native &&
+	       dcp->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP &&
+	       dcp_dp2hdmi_link_optional(dcp);
 }
 
 /* True if the converter's power changed. */

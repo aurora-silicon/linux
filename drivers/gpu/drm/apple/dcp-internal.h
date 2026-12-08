@@ -2340,6 +2340,18 @@ static inline bool dcp_ext_dptx_607(const struct apple_dcp *dcp)
 }
 
 /*
+ * A fixed DP2HDMI output whose connect needs no link configuration: the
+ * 13.5 firmware never sends one for it, and a session a boot stage handed
+ * over has a link it already trained (dcp_dptx_connect_raw()). Such a
+ * connect also copes with a converter that is still booting.
+ */
+static inline bool dcp_dp2hdmi_link_optional(struct apple_dcp *dcp)
+{
+	return dcp->hdmi_hpd && !dcp_is_typec_output(dcp) &&
+	       (dcp->fw_compat == DCP_FIRMWARE_V_13_5 || dcp->rtkit_adopted);
+}
+
+/*
  * Whether this DCP reads a surface's element geometry as the surface record
  * defines it: bytes per element (pix_size, a linear plane's tile_size), the
  * element's width and height in pixels, and compression information only for
