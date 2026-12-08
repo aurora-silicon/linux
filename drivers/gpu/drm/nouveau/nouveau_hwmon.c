@@ -210,7 +210,55 @@ static const struct attribute_group temp1_auto_point_sensor_group = {
 	.attrs = temp1_auto_point_sensor_attrs,
 };
 
-#define N_ATTR_GROUPS   3
+static ssize_t
+nouveau_hwmon_show_power1_estimated_uw(struct device *d,
+				       struct device_attribute *a, char *buf)
+{
+	struct drm_device *drm_dev = dev_get_drvdata(d);
+	struct nouveau_drm *drm = nouveau_drm(drm_dev);
+	struct nvkm_iccsense *iccsense = nvxx_iccsense(drm);
+	int ret;
+
+	if (drm_dev->switch_power_state != DRM_SWITCH_POWER_ON)
+		return -EINVAL;
+	if (!iccsense)
+		return -EOPNOTSUPP;
+
+	ret = nvkm_iccsense_estimate_uw(iccsense);
+	if (ret < 0)
+		return ret;
+	return sysfs_emit(buf, "%d\n", ret);
+}
+static SENSOR_DEVICE_ATTR(power1_estimated_uw, 0444,
+			  nouveau_hwmon_show_power1_estimated_uw, NULL, 0);
+
+static ssize_t
+nouveau_hwmon_show_power1_estimated_label(struct device *d,
+					  struct device_attribute *a, char *buf)
+{
+	struct drm_device *drm_dev = dev_get_drvdata(d);
+	struct nouveau_drm *drm = nouveau_drm(drm_dev);
+	struct nvkm_iccsense *iccsense = nvxx_iccsense(drm);
+
+	if (iccsense && iccsense->hw_i2c_locked)
+		return sysfs_emit(buf,
+				  "estimated (VBIOS model; hardware INA3221 I2C L0-locked)\n");
+	return sysfs_emit(buf, "estimated (VBIOS model; no hardware power sensor)\n");
+}
+static SENSOR_DEVICE_ATTR(power1_estimated_label, 0444,
+			  nouveau_hwmon_show_power1_estimated_label, NULL, 0);
+
+static struct attribute *power_estimated_sensor_attrs[] = {
+	&sensor_dev_attr_power1_estimated_uw.dev_attr.attr,
+	&sensor_dev_attr_power1_estimated_label.dev_attr.attr,
+	NULL
+};
+
+static const struct attribute_group power_estimated_sensor_group = {
+	.attrs = power_estimated_sensor_attrs,
+};
+
+#define N_ATTR_GROUPS   4
 
 static const struct hwmon_channel_info * const nouveau_info[] = {
 	HWMON_CHANNEL_INFO(chip,
@@ -229,7 +277,7 @@ static const struct hwmon_channel_info * const nouveau_info[] = {
 	HWMON_CHANNEL_INFO(pwm,
 			   HWMON_PWM_INPUT | HWMON_PWM_ENABLE),
 	HWMON_CHANNEL_INFO(power,
-			   HWMON_P_INPUT | HWMON_P_CAP_MAX | HWMON_P_CRIT),
+			   HWMON_P_INPUT | HWMON_P_MAX | HWMON_P_CRIT),
 	NULL
 };
 
@@ -250,12 +298,14 @@ nouveau_power_is_visible(const void *data, u32 attr, int channel)
 	struct nouveau_drm *drm = nouveau_drm((struct drm_device *)data);
 	struct nvkm_iccsense *iccsense = nvxx_iccsense(drm);
 
-	if (!iccsense || !iccsense->data_valid || list_empty(&iccsense->rails))
+	if (!iccsense)
 		return 0;
 
 	switch (attr) {
 	case hwmon_power_input:
-		return 0444;
+		if (iccsense->data_valid && !list_empty(&iccsense->rails))
+			return 0444;
+		return 0;
 	case hwmon_power_max:
 		if (iccsense->power_w_max)
 			return 0444;
@@ -521,10 +571,10 @@ nouveau_power_read(struct device *dev, u32 attr, int channel, long *val)
 		*val = nvkm_iccsense_read_all(iccsense);
 		break;
 	case hwmon_power_max:
-		*val = iccsense->power_w_max;
+		*val = (long)iccsense->power_w_max * 1000L;
 		break;
 	case hwmon_power_crit:
-		*val = iccsense->power_w_crit;
+		*val = (long)iccsense->power_w_crit * 1000L;
 		break;
 	default:
 		return -EOPNOTSUPP;
@@ -703,6 +753,10 @@ nouveau_hwmon_init(struct drm_device *dev)
 		    !nvkm_therm_fan_hw_controlled(therm))
 			special_groups[i++] = &pwm_fan_sensor_group;
 	}
+
+	if (iccsense && (!iccsense->data_valid || list_empty(&iccsense->rails)) &&
+	    iccsense->power_w_max)
+		special_groups[i++] = &power_estimated_sensor_group;
 
 	special_groups[i] = NULL;
 	hwmon_dev = hwmon_device_register_with_info(dev->dev, "nouveau", dev,

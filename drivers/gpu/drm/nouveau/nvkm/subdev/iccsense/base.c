@@ -23,11 +23,24 @@
  */
 #include "priv.h"
 
+#include <linux/limits.h>
+#include <linux/math64.h>
+
 #include <subdev/bios.h>
 #include <subdev/bios/extdev.h>
+#include <subdev/bios/i2c.h>
 #include <subdev/bios/iccsense.h>
+#include <subdev/bios/perf.h>
 #include <subdev/bios/power_budget.h>
+#include <subdev/clk.h>
 #include <subdev/i2c.h>
+#include <subdev/therm.h>
+#include <subdev/volt.h>
+
+#define NV_PMGR_I2C_PRIV_LEVEL_MASK(i)	(0x0000d7a0U + ((i) * 4U))
+#define NV_PMGR_I2C_PLM_WRITE_L0	BIT(4)
+#define NV_PMGR_I2C_MAX_PORTS		10U
+#define NV_PGRAPH_STATUS		0x400700U
 
 static bool
 nvkm_iccsense_validate_device(struct i2c_adapter *i2c, u8 addr,
@@ -47,28 +60,38 @@ nvkm_iccsense_validate_device(struct i2c_adapter *i2c, u8 addr,
 
 static int
 nvkm_iccsense_poll_lane(struct i2c_adapter *i2c, u8 addr, u8 shunt_reg,
-			u8 shunt_shift, u8 bus_reg, u8 bus_shift, u8 shunt,
+			u8 shunt_shift, u8 bus_reg, u8 bus_shift, u32 uohm,
 			u16 lsb)
 {
 	int vshunt = nv_rd16i2cr(i2c, addr, shunt_reg);
 	int vbus = nv_rd16i2cr(i2c, addr, bus_reg);
+	s16 sv, bv;
+	u64 uw;
 
-	if (vshunt < 0 || vbus < 0)
+	if (vshunt < 0 || vbus < 0 || !uohm)
 		return -EINVAL;
 
-	vshunt >>= shunt_shift;
-	vbus >>= bus_shift;
+	sv = (s16)vshunt;
+	bv = (s16)vbus;
+	if (sv <= 0 || bv <= 0)
+		return 0;
 
-	return vbus * vshunt * lsb / shunt;
+	sv >>= shunt_shift;
+	bv >>= bus_shift;
+	if (sv <= 0 || bv <= 0)
+		return 0;
+
+	uw = div_u64((u64)(u32)bv * (u64)(u32)sv * (u64)lsb * 1000ULL, uohm);
+	return uw > (u64)INT_MAX ? INT_MAX : (int)uw;
 }
 
 static int
 nvkm_iccsense_ina2x9_read(struct nvkm_iccsense *iccsense,
-                          struct nvkm_iccsense_rail *rail,
+			  struct nvkm_iccsense_rail *rail,
 			  u8 shunt_reg, u8 bus_reg)
 {
 	return nvkm_iccsense_poll_lane(rail->sensor->i2c, rail->sensor->addr,
-				       shunt_reg, 0, bus_reg, 3, rail->mohm,
+				       shunt_reg, 0, bus_reg, 3, rail->uohm,
 				       10 * 4);
 }
 
@@ -92,7 +115,7 @@ nvkm_iccsense_ina3221_read(struct nvkm_iccsense *iccsense,
 {
 	return nvkm_iccsense_poll_lane(rail->sensor->i2c, rail->sensor->addr,
 				       1 + (rail->idx * 2), 3,
-				       2 + (rail->idx * 2), 3, rail->mohm,
+				       2 + (rail->idx * 2), 3, rail->uohm,
 				       40 * 8);
 }
 
@@ -125,6 +148,92 @@ nvkm_iccsense_read_all(struct nvkm_iccsense *iccsense)
 		result += res;
 	}
 	return result;
+}
+
+int
+nvkm_iccsense_estimate_uw(struct nvkm_iccsense *iccsense)
+{
+	struct nvkm_device *device;
+	u64 tdp_uw, p_base, p_mem, p_leak, p_dyn, p_total;
+	u32 gpc_khz = 0, mclk_khz = 0, volt_uv = 0;
+	u32 ref_gpc, ref_mclk, ref_volt;
+	int temp_c = 40;
+	bool active = false;
+
+	if (!iccsense || !iccsense->power_w_max)
+		return -ENODEV;
+
+	device = iccsense->subdev.device;
+	if (!device || nvkm_rd32(device, 0x000000) == 0xffffffffU)
+		return -ENODEV;
+
+	if (device->clk) {
+		int g = nvkm_clk_read(device->clk, nv_clk_src_gpc);
+		int m = nvkm_clk_read(device->clk, nv_clk_src_mem);
+
+		if (g > 0)
+			gpc_khz = (u32)g;
+		if (m > 0)
+			mclk_khz = (u32)m;
+	}
+	if (device->volt) {
+		int v = nvkm_volt_get(device->volt);
+
+		if (v > 0)
+			volt_uv = (u32)v;
+	}
+	if (device->therm) {
+		int t = nvkm_therm_temp_get(device->therm);
+
+		if (t >= 0)
+			temp_c = t;
+	}
+	active = !!(nvkm_rd32(device, NV_PGRAPH_STATUS) & 0x00000001U);
+
+	ref_gpc = iccsense->est_ref_gpc_khz ?: 1700000U;
+	ref_mclk = iccsense->est_ref_mclk_khz ?: 5000000U;
+	ref_volt = iccsense->est_ref_volt_uv ?: 1050000U;
+	if (!volt_uv)
+		volt_uv = ref_volt;
+	if (!gpc_khz)
+		gpc_khz = ref_gpc / 4U;
+
+	tdp_uw = (u64)iccsense->power_w_max * 1000ULL;
+
+	/*
+	 * Coarse board-power model derived from VBIOS power budget and live
+	 * telemetry (voltage, clocks, temperature, PGRAPH busy). Exposed only
+	 * under clearly-labelled estimated attributes, never power1_input.
+	 */
+	p_base = div_u64(tdp_uw * 3ULL, 100ULL);
+	p_mem = div64_u64(div_u64(tdp_uw * 13ULL, 100ULL) * (u64)mclk_khz,
+			  ref_mclk);
+
+	/* Leakage scales roughly with V^2 and temperature above 35 C. */
+	{
+		u64 v_ratio_q10 = div_u64((u64)volt_uv * 1024ULL, ref_volt);
+		u64 v2_q10 = (v_ratio_q10 * v_ratio_q10) >> 10;
+		u64 t_scale_q10 = 1024ULL + (temp_c > 35 ?
+				  (u64)(temp_c - 35) * 20ULL : 0ULL);
+		u64 f_ratio_q10 = div_u64((u64)gpc_khz * 1024ULL, ref_gpc);
+		u64 dyn_cap = tdp_uw > (p_base + p_mem) ?
+			      tdp_uw - p_base - p_mem : 0ULL;
+		u64 duty_q10 = active ? 768ULL : 128ULL;
+
+		p_leak = (div_u64(tdp_uw, 100ULL) * v2_q10) >> 10;
+		p_leak = (p_leak * t_scale_q10) >> 10;
+
+		p_dyn = (dyn_cap * v2_q10) >> 10;
+		p_dyn = (p_dyn * f_ratio_q10) >> 10;
+		p_dyn = (p_dyn * duty_q10) >> 10;
+	}
+
+	p_total = p_base + p_mem + p_leak + p_dyn;
+	if (p_total > tdp_uw)
+		p_total = tdp_uw;
+	if (p_total > (u64)INT_MAX)
+		p_total = (u64)INT_MAX;
+	return (int)p_total;
 }
 
 static void *
@@ -179,6 +288,26 @@ nvkm_iccsense_create_sensor(struct nvkm_iccsense *iccsense, u8 id)
 	if (!i2c_bus)
 		return NULL;
 
+	if (subdev->device->chipset >= 0x130 && i2c_bus->id >= 0) {
+		struct dcb_i2c_entry info;
+
+		if (!dcb_i2c_parse(bios, i2c_bus->id, &info) &&
+		    info.type == DCB_I2C_PMGR &&
+		    info.drive < NV_PMGR_I2C_MAX_PORTS) {
+			u32 plm = nvkm_rd32(subdev->device,
+					    NV_PMGR_I2C_PRIV_LEVEL_MASK(info.drive));
+
+			if (plm != 0xffffffffU && !(plm & NV_PMGR_I2C_PLM_WRITE_L0)) {
+				iccsense->data_valid = false;
+				iccsense->hw_i2c_locked = true;
+				nvkm_info(subdev,
+					  "sensor %i on I2C port %u is L0 write-locked (PLM 0x%02x); hardware power telemetry requires L2 PMU firmware\n",
+					  id, info.drive, plm & 0xff);
+				return NULL;
+			}
+		}
+	}
+
 	addr = extdev.addr >> 1;
 	if (!nvkm_iccsense_validate_device(&i2c_bus->i2c, addr,
 					   extdev.type)) {
@@ -212,6 +341,47 @@ nvkm_iccsense_get_sensor(struct nvkm_iccsense *iccsense, u8 id)
 	return nvkm_iccsense_create_sensor(iccsense, id);
 }
 
+static void
+nvkm_iccsense_parse_est_refs(struct nvkm_iccsense *iccsense)
+{
+	struct nvkm_bios *bios = iccsense->subdev.device->bios;
+	struct nvkm_volt *volt = iccsense->subdev.device->volt;
+	struct nvbios_perfE perfe;
+	struct nvbios_perfS perfs;
+	int idx = 0;
+
+	if (bios) {
+		while (true) {
+			u8 ver, hdr, cnt, len, sver, shdr;
+			u32 data, subd;
+
+			data = nvbios_perfEp(bios, idx++, &ver, &hdr, &cnt,
+					     &len, &perfe);
+			if (!data)
+				break;
+			if (ver < 0x50)
+				continue;
+
+			sver = ver;
+			shdr = hdr;
+			subd = nvbios_perfSp(bios, data, 0, &sver, &shdr,
+					     cnt, len, &perfs);
+			if (subd && perfs.v50.nom > iccsense->est_ref_gpc_khz)
+				iccsense->est_ref_gpc_khz = perfs.v50.nom;
+
+			sver = ver;
+			shdr = hdr;
+			subd = nvbios_perfSp(bios, data, 2, &sver, &shdr,
+					     cnt, len, &perfs);
+			if (subd && perfs.v50.nom > iccsense->est_ref_mclk_khz)
+				iccsense->est_ref_mclk_khz = perfs.v50.nom;
+		}
+	}
+
+	if (volt && volt->max_uv > 0)
+		iccsense->est_ref_volt_uv = (u32)volt->max_uv;
+}
+
 static int
 nvkm_iccsense_oneinit(struct nvkm_subdev *subdev)
 {
@@ -234,6 +404,7 @@ nvkm_iccsense_oneinit(struct nvkm_subdev *subdev)
 			iccsense->power_w_crit = entry.max_w;
 		}
 	}
+	nvkm_iccsense_parse_est_refs(iccsense);
 
 	if (nvbios_iccsense_parse(bios, &stbl) || !stbl.nr_entry)
 		return 0;
@@ -262,7 +433,7 @@ nvkm_iccsense_oneinit(struct nvkm_subdev *subdev)
 			int (*read)(struct nvkm_iccsense *,
 				    struct nvkm_iccsense_rail *);
 
-			if (!res->mohm || !res->enabled)
+			if (!res->uohm || !res->enabled)
 				continue;
 
 			switch (sensor->type) {
@@ -280,17 +451,21 @@ nvkm_iccsense_oneinit(struct nvkm_subdev *subdev)
 			}
 
 			rail = kmalloc_obj(*rail);
-			if (!rail)
+			if (!rail) {
+				kfree(stbl.rail);
 				return -ENOMEM;
+			}
 
 			rail->read = read;
 			rail->sensor = sensor;
 			rail->idx = r;
-			rail->mohm = res->mohm;
-			nvkm_debug(subdev, "create rail for extdev %i: { idx: %i, mohm: %i }\n", pwr_rail->extdev_id, r, rail->mohm);
+			rail->uohm = res->uohm;
+			nvkm_debug(subdev, "create rail for extdev %i: { idx: %i, uohm: %u }\n",
+				   pwr_rail->extdev_id, r, rail->uohm);
 			list_add_tail(&rail->head, &iccsense->rails);
 		}
 	}
+	kfree(stbl.rail);
 	return 0;
 }
 
