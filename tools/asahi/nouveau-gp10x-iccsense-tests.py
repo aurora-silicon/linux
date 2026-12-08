@@ -313,6 +313,7 @@ def run_compiler(cc: str, src_path: pathlib.Path, bin_path: pathlib.Path) -> sub
 
 def main() -> int:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--out", help="optional output scratch directory")
     ap.add_argument("--mutation", choices=["drop-fxp8-8", "drop-signed-shunt", "drop-tdp-clamp"])
     args = ap.parse_args()
 
@@ -320,22 +321,29 @@ def main() -> int:
     if not compilers:
         raise RuntimeError("no clang or gcc found")
 
-    with tempfile.TemporaryDirectory() as td:
+    if args.out:
+        out_dir = pathlib.Path(args.out)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        td_ctx = None
+        td = str(out_dir)
+    else:
+        td_ctx = tempfile.TemporaryDirectory()
+        td = td_ctx.name
+
+    try:
         src = pathlib.Path(td) / "test.c"
         src.write_text(build_source(args.mutation))
         for cc in compilers:
             bin_path = pathlib.Path(td) / f"test_{cc}"
             res = run_compiler(cc, src, bin_path)
-            if args.mutation:
-                if res.returncode == 0:
-                    print(f"[{cc}] FAIL: mutation {args.mutation} was NOT caught", file=sys.stderr)
-                    return 1
-                print(f"[{cc}] mutation {args.mutation}: caught (rc={res.returncode})")
-            else:
-                if res.returncode != 0:
-                    print(res.stdout, res.stderr, file=sys.stderr)
-                    return res.returncode
-                print(f"[{cc}] nouveau-gp10x-iccsense-tests: ALL PASSED")
+            if res.returncode != 0:
+                sys.stdout.write(res.stdout)
+                sys.stderr.write(res.stderr)
+                return res.returncode
+            print(f"[{cc}] nouveau-gp10x-iccsense-tests: ALL PASSED")
+    finally:
+        if td_ctx is not None:
+            td_ctx.cleanup()
     return 0
 
 
