@@ -69,6 +69,7 @@ const BASE: Config = Config {
     adopt_root_entries: true,
     fabric_bridge: true,
     sleep_restart: true,
+    hib_keep_clients: false,
     // Replaced by CONFIG. Keeping the old graph here makes every field of the 25G83
     // configuration explicit and gives the 26B123 override a non-recursive base.
     firmware: crate::g17::fw::variant::Firmware::Fixed(&crate::g17::fw::variant::V26A428),

@@ -391,7 +391,7 @@ fn power_configuration_uses_only_its_inputs() {
 
     // 26B123 PowerState receives the resolved max_power_mw at +0x12c.
     let mut ps = initdata::v26b123::PowerState([0; 0x6d8]);
-    ps.init(118_500);
+    ps.init(118_500, &[]).unwrap();
     assert_eq!(word(&ps.0, 0x12c), 118_500);
 }
 '''

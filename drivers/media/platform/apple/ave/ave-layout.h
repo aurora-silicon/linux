@@ -124,7 +124,7 @@ struct ave_start_layout {
 	struct ave_surface_layout ref_e, ref_f;
 	struct ave_surface_layout hevc_transcoded;
 	struct ave_surface_layout mb, coded, meta, row_a, row_b, fixed,
-		neighbour_fw, hevc_extra;
+		neighbour_fw, hevc_extra, lrs_neighbor_mv;
 	struct ave_surface_layout tiles[8];
 	struct ave_address_bank_layout recon, colocated, lfs, lfs_result;
 	struct ave_entropy_layout entropy;

@@ -529,6 +529,56 @@ mod tests {
     }
 
     #[test]
+    fn t6040_26b123_admits_only_its_image() {
+        let crate::g17::fw::variant::Firmware::Identified(builds) =
+            crate::hw::t6040::CONFIG.firmware
+        else {
+            panic!("T6040 must identify its loaded firmware");
+        };
+        assert_eq!(builds.len(), 2);
+        let (g83, b123) = (&builds[0], &builds[1]);
+        assert_eq!(b123.os_version, [27, 2, 0]);
+        for image in b123.images {
+            let digest = image.text_sha256;
+            let found = lookup(b123.images, 0x64000, 0xcc000, |_| Some(digest));
+            assert!(core::ptr::eq(found.unwrap(), image));
+            assert!(lookup(g83.images, 0x64000, 0xcc000, |_| Some(digest)).is_none());
+            assert!(lookup(b123.images, 0x60000, 0xcc000, |_| Some(digest)).is_none());
+            assert!(lookup(b123.images, 0x64000, 0x138000, |_| Some(digest)).is_none());
+        }
+        for image in g83.images {
+            let (digest, text, data) = (image.text_sha256, image.text_size, image.data_size);
+            assert!(lookup(b123.images, text, data, |_| Some(digest)).is_none());
+        }
+        // 25G83 runs the base configuration; 26B123 runs the 26B123 graph for 2 clusters.
+        assert!(g83.config.is_none());
+        let config = b123.config.unwrap();
+        assert_eq!(config.core_layout.cores, Some((2, 20)));
+        let chip = config.chip.unwrap().v26b123.unwrap();
+        assert_eq!(chip.clusters, 2);
+        assert_eq!(chip.aon_sensors.len(), 3);
+        assert!(chip.relative.is_none());
+        assert!(chip
+            .hardware_words
+            .iter()
+            .all(|&(offset, _)| offset % 4 == 0 && offset < 0x2850));
+        assert!(chip
+            .power_state_words
+            .iter()
+            .all(|&(offset, _)| offset % 4 == 0 && offset < 0x6d8));
+        // T6041 keeps its graph unchanged.
+        let crate::g17::fw::variant::Firmware::Identified(t6041) =
+            crate::hw::t6041::CONFIG.firmware
+        else {
+            panic!("T6041 must identify its loaded firmware");
+        };
+        for build in &t6041[3..] {
+            let chip = build.config.unwrap().chip.unwrap().v26b123.unwrap();
+            assert!(chip.hardware_words.is_empty() && chip.power_state_words.is_empty());
+        }
+    }
+
+    #[test]
     fn t6041_builds_admit_only_their_own_images() {
         let crate::g17::fw::variant::Firmware::Identified(builds) =
             crate::hw::t6041::CONFIG.firmware

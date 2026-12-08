@@ -27,7 +27,9 @@ pub(crate) struct PowerState(pub(crate) [u8; 0x6d8]);
 unsafe impl Zeroable for PowerState {}
 
 impl PowerState {
-    pub(crate) fn init(&mut self, max_power_mw: u32) {
+    /// `overrides`: the SoC's words that differ from the T6041 values below
+    /// ([`Chip::power_state_words`]).
+    pub(crate) fn init(&mut self, max_power_mw: u32, overrides: &[(usize, u32)]) -> Result {
         self.0.fill(0);
         for (offset, value) in [
             (0x10, 31),
@@ -56,7 +58,19 @@ impl PowerState {
         ] {
             self.0[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         }
+        override_words(&mut self.0, overrides)
     }
+}
+
+/// Writes each `(offset, value)` word of `words` over `bytes`; an offset outside it is refused.
+fn override_words(bytes: &mut [u8], words: &[(usize, u32)]) -> Result {
+    for &(offset, value) in words {
+        if offset % 4 != 0 || offset.checked_add(4).is_none_or(|end| end > bytes.len()) {
+            return Err(EINVAL);
+        }
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    Ok(())
 }
 
 /// The first page of region C. Fields following `+0x38` shift by four bytes.
@@ -321,6 +335,8 @@ pub(crate) struct HardwareArgs {
     /// Native relative-performance calibration words when preserving exact fractions;
     /// `None` converts the integer relative ladders from `legacy` to IEEE-754 `f32` bits.
     pub(crate) relative_words: Option<([u32; 11], [u32; 11])>,
+    /// The SoC's startup words that differ from the T6041 values ([`Chip::hardware_words`]).
+    pub(crate) overrides: &'static [(usize, u32)],
 }
 
 /// The logical hardware-data object, excluding the aggregate allocation's peers.
@@ -369,7 +385,8 @@ impl HardwareData {
         self.0[0x27e8..0x2850].copy_from_slice(&old[0x26c0..0x2728]);
         self.word64(0xfa0, pointers.gptbat_va);
         self.word32(0xfa8, pointers.gptbat_size);
-        // T6041-specific native startup policy words.
+        // Native startup policy words measured on T6041; a SoC's differences are its
+        // `Chip::hardware_words`.
         for (offset, value) in [
             (0x1044, 12),
             (0x10c8, 0),
@@ -405,7 +422,7 @@ impl HardwareData {
             self.word32(0x19e4 + index * 4, relative_a[index]);
             self.word32(0x1a24 + index * 4, relative_b[index]);
         }
-        Ok(())
+        override_words(&mut self.0, pointers.overrides)
     }
 
     fn word32(&mut self, offset: usize, value: u32) {
@@ -428,6 +445,10 @@ pub(crate) struct Chip {
     /// count they belong to; other core counts keep the integer ladders of the SoC's
     /// performance configuration.
     pub(crate) relative: Option<RelativeCalibration>,
+    /// Hardware-data words this SoC's native 26B123 boots set differently from T6041.
+    pub(crate) hardware_words: &'static [(usize, u32)],
+    /// Power-state words this SoC's native 26B123 boots set differently from T6041.
+    pub(crate) power_state_words: &'static [(usize, u32)],
 }
 
 /// Relative-performance calibration words of one enabled core count ([`HardwareArgs`]).
