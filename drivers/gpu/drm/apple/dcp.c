@@ -16023,6 +16023,14 @@ static const struct of_device_id of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, of_match);
 
+bool apple_dcp_camera_indicator_unsupported(const struct device_node *np)
+{
+	const struct of_device_id *match = of_match_node(of_match, np);
+
+	return match && dcp_camera_indicator_unsupported(match->data);
+}
+EXPORT_SYMBOL_GPL(apple_dcp_camera_indicator_unsupported);
+
 static struct platform_driver apple_platform_driver = {
 	.driver_managed_dma = true,
 	.probe		= dcp_platform_probe,

@@ -1909,16 +1909,21 @@ int apple_isp_start_capture(struct apple_isp *isp)
 {
 	int err;
 
-	/* Do not start the firmware channel until DCP confirms the indicator. */
-	apple_isp_indicator_bind(isp);
-	err = apple_isp_camera_indicator(isp) ? apple_isp_dcp_indicator_set(isp->dcp, true) :
-					       -ENODEV;
-	if (err) {
-		dev_warn_ratelimited(isp->dev, "camera capture refused: indicator unavailable (%d)\n",
-				     err);
-		return err;
+	/* Boards that declare the indicator require a confirmed present. */
+	if (isp->capture_indicator_required) {
+		apple_isp_indicator_bind(isp);
+		err = apple_isp_camera_indicator(isp) ?
+			apple_isp_dcp_indicator_set(isp->dcp, true) : -ENODEV;
+		/* This explicit profile exception has already been logged on open. */
+		if (err && !(err == -EOPNOTSUPP &&
+			     isp->capture_indicator_unsupported)) {
+			dev_warn_ratelimited(isp->dev,
+					     "camera capture refused: indicator unavailable (%d)\n",
+					     err);
+			return err;
+		}
+		isp->capture_indicator_asserted = !err;
 	}
-	isp->capture_indicator_asserted = true;
 
 	/* Serviced from before the channel starts... */
 	apple_isp_wdt_start(isp);

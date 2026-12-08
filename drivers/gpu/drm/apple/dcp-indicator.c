@@ -55,7 +55,7 @@ int dcp_indicator_probe(struct apple_dcp *dcp)
 	if (of_property_read_u32(dcp->dev->of_node, "apple,camera-indicator-surface", &surf))
 		return 0;
 	/* The swap_done hook that confirms the indicator is on the non-H17G presents only. */
-	if (dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G) {
+	if (dcp_camera_indicator_unsupported(&dcp->hw)) {
 		dev_warn(dcp->dev, "no camera indicator: this DCP profile has no swap_done hook\n");
 		return 0;
 	}
@@ -623,8 +623,13 @@ int apple_dcp_capture_indicator_set(struct device *dev, enum apple_dcp_capture_k
 	if (!dcp || !dev->driver)
 		return on ? -ENODEV : 0;
 	ci = &dcp->camera_ind;
-	if (!ci->has_surf)
+	if (!ci->has_surf) {
+		/* H17G has no completion hook for camera indication yet. */
+		if (on && kind == APPLE_DCP_CAPTURE_CAMERA &&
+		    dcp_camera_indicator_unsupported(&dcp->hw))
+			return -EOPNOTSUPP;
 		return on ? -ENODEV : 0;
+	}
 
 	scoped_guard(mutex, &ci->ctl) {
 		if (!on) {

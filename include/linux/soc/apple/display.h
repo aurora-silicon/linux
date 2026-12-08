@@ -116,11 +116,17 @@ enum apple_dcp_capture_kind {
 #if IS_REACHABLE(CONFIG_DRM_APPLE)
 int apple_dcp_capture_indicator_set(struct device *dcp, enum apple_dcp_capture_kind kind,
 				   bool on);
+bool apple_dcp_camera_indicator_unsupported(const struct device_node *np);
 #else
 static inline int apple_dcp_capture_indicator_set(struct device *dcp,
 						  enum apple_dcp_capture_kind kind, bool on)
 {
 	return on ? -ENODEV : 0;
+}
+
+static inline bool apple_dcp_camera_indicator_unsupported(const struct device_node *np)
+{
+	return false;
 }
 #endif
 

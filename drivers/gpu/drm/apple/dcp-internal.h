@@ -562,6 +562,11 @@ struct apple_dcp_hw_data {
 	bool surface_element_geometry;
 };
 
+static inline bool dcp_camera_indicator_unsupported(const struct apple_dcp_hw_data *hw)
+{
+	return hw->iomfb_method_profile == DCP_IOMFB_METHODS_H17G;
+}
+
 enum dcp_test_point {
 	DCP_TEST_ANNOUNCE_TIMER_DONE,		/* past hpd_mutex in the timeout work */
 	DCP_TEST_UNBIND_ANNOUNCE_STOPPED,	/* unbind drained the timeout work */

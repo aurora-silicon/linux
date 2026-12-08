@@ -407,6 +407,8 @@ struct apple_isp {
 	 */
 	struct device_node *dcp_np;
 	struct device *dcp;
+	bool capture_indicator_required;
+	bool capture_indicator_unsupported;
 	bool capture_indicator_asserted;
 	enum isp_firmware_version fw_compat;
 	u32 platform_id;

@@ -1270,9 +1270,21 @@ static const struct v4l2_ioctl_ops isp_v4l2_ioctl_ops = {
 	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
 };
 
+static int isp_v4l2_open(struct file *file)
+{
+	struct apple_isp *isp = video_drvdata(file);
+	int ret;
+
+	ret = v4l2_fh_open(file);
+	if (!ret && isp->capture_indicator_unsupported)
+		dev_warn(isp->dev, "privacy indicator unavailable on this display path\n");
+
+	return ret;
+}
+
 static const struct v4l2_file_operations isp_v4l2_fops = {
 	.owner = THIS_MODULE,
-	.open = v4l2_fh_open,
+	.open = isp_v4l2_open,
 	.release = vb2_fop_release,
 	.read = vb2_fop_read,
 	.poll = vb2_fop_poll,
