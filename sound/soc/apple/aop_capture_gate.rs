@@ -27,7 +27,10 @@ use kernel::{
 /// is uncertain, the indicator stays.  The next admission then first needs
 /// the driver to confirm the stop, and only then drops the stale hold and
 /// asks the display again rather than trusting it.  Without a connection in
-/// the device tree, admission always succeeds and nothing is held.
+/// the device tree, admission always succeeds and nothing is held.  While the
+/// internal panel is off, the display admits and holds the stream when
+/// another display is lit (the panel shows the indicator when it lights
+/// again) and refuses it when none is.
 ///
 /// Callers are serialized: ALSA runs one substream per PCM through prepare
 /// and close, and the sleep paths run only with every stream suspended.
