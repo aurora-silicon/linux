@@ -2462,7 +2462,6 @@ static int ni_read_one_frame(struct ntfs_inode *ni, u64 frame_vbo,
 		}
 		vbo_disk = frame_vbo;
 	} else {
-		__builtin_unreachable();
 		err = -EINVAL;
 		goto out1;
 	}
