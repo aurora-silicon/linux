@@ -646,8 +646,10 @@ int main(void)
         session = (r / 'drivers/gpu/drm/apple/dcp-fabric-session.h').read_text()
         prefix = prefix.replace(old, block(session, 'struct dcp_fabric_session {') + ';\n'
             'static int dcp_dptx_connect_raw(struct apple_dcp *d, u32 port, bool *waiting,\n'
-            ' const struct dcp_fabric_session *session, bool cable, bool recovery)\n'
-            '{ assert(port == 0); assert(!session && !cable && !recovery); *waiting = false; raw_links++;')
+            ' const struct dcp_fabric_session *session, bool cable, bool recovery,\n'
+            ' bool cold_converter)\n'
+            '{ assert(port == 0); assert(!session && !cable && !recovery && !cold_converter);\n'
+            ' *waiting = false; raw_links++;')
         prefix += ('/* Only a Type-C (non-H17P) output queues the session reconnect. */\n'
                    'static void __attribute__((unused)) dcp_queue_typec_reconnect(struct apple_dcp *d, unsigned long delay)\n'
                    '{ (void)d; (void)delay; assert(!"Type-C session reconnect for H17P"); }\n')
@@ -776,7 +778,10 @@ def bounce(root):
     old_raw = old_raw[:old_raw.index('return raw_error; }') + len('return raw_error; }')]
     sessions = bool(SESSION_RAW.search(dcp))
     swap(old_raw, 'static int dcp_dptx_connect_raw(struct apple_dcp *, u32, bool *' +
-         (', const struct dcp_fabric_session *, bool, bool' if sessions else '') + ');')
+         (', const struct dcp_fabric_session *, bool, bool, bool' if sessions else '') + ');')
+    if 'release_timed_out' in raw:
+        # The port remembers a release the firmware did not answer.
+        swap(' bool connected, closed, tile_hint;', ' bool connected, closed, tile_hint, release_timed_out;')
     swap('static int dptxport_set_hpd(void *p, bool on)\n{ (void)p; assert(!on); return hpd_error; }',
          '/* The route powers a desktop 26.x PHY at connect: nothing to do for this scenario. */\n'
          'static int __attribute__((unused)) dcp_typec_phy_on(struct apple_dcp *d) { (void)d; return 0; }\n'
