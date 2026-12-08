@@ -250,7 +250,9 @@ impl core::ops::DerefMut for SchedulerStorage {
 }
 
 /// Firmware-visible pages of a context, retained by an installed queue whose
-/// last owner has exited (see [`Context::retain_firmware_pages`]).
+/// last owner has exited (see [`Context::retain_firmware_pages`]), and by a parked
+/// compute descriptor ring whose kicks may still complete in that context.
+#[derive(Clone)]
 pub(crate) struct FirmwarePages {
     _scheduler: Arc<SchedulerStorage>,
     _work: Arc<Mutex<WorkStorage>>,
@@ -1324,6 +1326,13 @@ impl WorkStateLease {
         }
         let [completed, counted] = self.context.work.lock().progress(word)?;
         Ok([word, completed, counted])
+    }
+
+    /// The firmware owes this node's stamps now: every kick counted on it completed, and no
+    /// older node of the context is live. Until an older node drains the firmware withholds them
+    /// ([`Self::older_node`]).
+    pub(crate) fn stamps_due(&self) -> Result<bool> {
+        Ok(self.older_node().is_none() && self.drained()?)
     }
     pub(crate) fn add_submitted_kicks(&self, kicks: u32) -> Result<u32> {
         self.context
