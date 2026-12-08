@@ -32,4 +32,9 @@ __rust_helper int rust_helper_pm_hibernate_restored_cold(void)
 {
 	return pm_hibernate_restored_cold();
 }
+
+__rust_helper bool rust_helper_pm_hibernate_resume_pending(void)
+{
+	return pm_hibernate_resume_pending();
+}
 #endif
