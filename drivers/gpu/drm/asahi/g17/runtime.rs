@@ -4574,9 +4574,36 @@ impl Backend {
         }
     }
 
+    /// Whether the cached direct cells still name every bound channel of this owner: as many
+    /// cached cells as bound channels, each still holding this owner's queue at its channel
+    /// index. The steady state after each publication; checking these (at most
+    /// `COMPUTE_CHANNELS_MAX`) cells spares `Registry::compute_cells()`, which locks every
+    /// compute slot in the registry, other owners' included, and clones and drops each `Arc`.
+    /// A cell the registry gave up is empty, so it never passes. Device mutex -> `direct` ->
+    /// cell, as in `compute_direct()`.
+    fn direct_current(&self) -> bool {
+        let bound = self.context.compute_binding_count() as usize;
+        if bound == 0 || bound > super::pairs::COMPUTE_CHANNELS_MAX {
+            return false;
+        }
+        let direct = self.direct.lock();
+        direct.iter().filter(|cell| cell.is_some()).count() == bound
+            && direct.iter().enumerate().all(|(index, cell)| {
+                cell.as_ref().is_none_or(|cell| {
+                    cell.lock().is_some_and(|queue| {
+                        queue.owner() == Some(self.owner)
+                            && usize::from(queue.channel_index()) == index
+                    })
+                })
+            })
+    }
+
     /// Called with the device mutex held after a successful publication: remembers all bound
     /// channels for direct publication.
     fn remember_direct(&self, registry: &Registry) {
+        if self.direct_current() {
+            return;
+        }
         let cells = registry.compute_cells(self.owner);
         let mut direct = self.direct.lock();
         let current = direct.iter().zip(cells.iter()).all(|pair| match pair {
