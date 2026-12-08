@@ -5,6 +5,7 @@
 #include <linux/gcd.h>
 #include <linux/of_platform.h>
 #include <linux/unaligned.h>
+#include <linux/soc/apple/capture-privacy.h>
 #include <linux/soc/apple/display.h>
 #include <kunit/static_stub.h>
 
@@ -1914,12 +1915,21 @@ bool apple_isp_indicator_unsupported(struct apple_isp *isp)
 	return apple_dcp_camera_indicator_unsupported(isp->dcp_np);
 }
 
+static bool apple_isp_privacy_bypassed(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_isp_privacy_bypassed);
+	return apple_capture_privacy_bypassed();
+}
+
 int apple_isp_start_capture(struct apple_isp *isp)
 {
 	int err;
 
 	/* A supported indicator must confirm a present. */
-	if (isp->capture_indicator_required) {
+	if (unlikely(apple_isp_privacy_bypassed())) {
+		dev_warn_ratelimited(isp->dev,
+				     "camera capture with the kernel privacy indicator bypassed\n");
+	} else if (isp->capture_indicator_required) {
 		err = apple_isp_indicator_start(isp);
 		if (err && err != -EOPNOTSUPP) {
 			dev_warn_ratelimited(isp->dev,

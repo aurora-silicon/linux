@@ -969,6 +969,29 @@ static void isp_test_indicator_refusal_keeps_channel_stopped(struct kunit *test)
 	}
 }
 
+static bool isp_test_privacy_bypassed(void)
+{
+	return true;
+}
+
+static void isp_test_privacy_bypass_starts_capture(struct kunit *test)
+{
+	struct apple_isp *isp = isp_test_indicator_alloc(test);
+	struct isp_test_indicator_trace trace = { .set_on_result = -ENODEV };
+
+	test->priv = &trace;
+	kunit_activate_static_stub(test, apple_isp_dcp_indicator_set,
+				   isp_test_indicator_set);
+	kunit_activate_static_stub(test, isp_cmd_ch_start, isp_test_fw_start);
+	kunit_activate_static_stub(test, apple_isp_privacy_bypassed,
+				   isp_test_privacy_bypassed);
+
+	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), 0);
+	KUNIT_EXPECT_EQ(test, trace.set_on_at, 0);
+	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 1);
+	KUNIT_EXPECT_FALSE(test, isp->capture_indicator_asserted);
+}
+
 /*
  * The DCP may probe after the ISP: it is looked up when a stream starts. A DCP
  * that is not there yet is unsupported for that stream. The next attempt
@@ -1801,6 +1824,7 @@ static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_snf_radial),
 	KUNIT_CASE(isp_test_setfile_platform_select),
 	KUNIT_CASE(isp_test_indicator_refusal_keeps_channel_stopped),
+	KUNIT_CASE(isp_test_privacy_bypass_starts_capture),
 	KUNIT_CASE(isp_test_dcp_bound_at_stream_start),
 	KUNIT_CASE(isp_test_non_dcp_route_refuses_capture),
 	KUNIT_CASE(isp_test_no_indicator_refuses_capture),
