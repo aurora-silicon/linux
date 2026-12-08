@@ -20,7 +20,7 @@
 #define DCP_PRIVACY_LINE		2
 #define DCP_PRIVACY_GLOW		4
 #define DCP_PRIVACY_MARGIN		(DCP_PRIVACY_LINE + DCP_PRIVACY_GLOW + 1)
-#define DCP_PRIVACY_TRANSITION		8
+#define DCP_PRIVACY_BLEND_PERCENT	9
 #define DCP_PRIVACY_TAPER		16
 
 #define DCP_PRIVACY_GREEN		0x5fc481
@@ -37,8 +37,27 @@ struct dcp_privacy_layout {
 	int x, y;
 	int width, height;
 	struct dcp_privacy_rect aperture;
-	bool bar;
+	int top_flat, top_arc, side_start, side_length, bottom_arc, half_length;
+	bool bar, closed;
 };
+
+static inline void dcp_privacy_measure_outline(struct dcp_privacy_layout *g)
+{
+	const struct dcp_privacy_rect *r = &g->aperture;
+	int unit = DCP_PRIVACY_UNIT;
+	int half_width = r->width * unit / 2;
+	int top_radius = r->top_radius * unit;
+	int bottom_radius = r->bottom_radius * unit;
+
+	g->side_start = g->closed ? r->y * unit + top_radius : -g->y * unit;
+	g->side_length = (r->y + r->height) * unit - bottom_radius - g->side_start;
+	/* Approximate pi / 2 in fixed point for each quarter-circle length. */
+	g->top_flat = g->closed ? half_width - top_radius : 0;
+	g->top_arc = g->closed ? top_radius * 1608 / 1024 : 0;
+	g->bottom_arc = bottom_radius * 1608 / 1024;
+	g->half_length = g->top_flat + g->top_arc + g->side_length +
+			 g->bottom_arc + half_width - bottom_radius;
+}
 
 /*
  * Coordinates are in native scanout pixels. An open notch starts above the
@@ -88,6 +107,8 @@ dcp_privacy_layout(int width, int height, int scanout_y, int notch_rows,
 	} else if (!g->aperture.y) {
 		g->aperture.y -= margin;
 		g->aperture.height += margin;
+	} else {
+		g->closed = true;
 	}
 
 	left = g->aperture.x - (g->bar ? 0 : margin);
@@ -114,6 +135,8 @@ dcp_privacy_layout(int width, int height, int scanout_y, int notch_rows,
 	g->y = top < height - g->height ? top : height - g->height;
 	g->aperture.x -= g->x;
 	g->aperture.y -= g->y;
+	if (!g->bar)
+		dcp_privacy_measure_outline(g);
 	return true;
 }
 
@@ -141,10 +164,10 @@ dcp_privacy_rgb_mix(unsigned int left, unsigned int right, unsigned int weight)
 }
 
 static inline unsigned int
-dcp_privacy_colour(unsigned int mask, int x, int width)
+dcp_privacy_colour(unsigned int mask, int along, int length, bool closed)
 {
 	unsigned int colours[3], count = 0, i;
-	int half_transition = DCP_PRIVACY_TRANSITION * DCP_PRIVACY_UNIT / 2;
+	int blend = length * DCP_PRIVACY_BLEND_PERCENT / 200;
 
 	if (mask & DCP_PRIVACY_HQ_MIC)
 		colours[count++] = DCP_PRIVACY_RED;
@@ -154,21 +177,82 @@ dcp_privacy_colour(unsigned int mask, int x, int width)
 		colours[count++] = DCP_PRIVACY_GREEN;
 	if (!count)
 		return 0;
+	if (count == 1)
+		return colours[0];
+
+	if (closed && (along < blend || along > length - blend)) {
+		int distance = along < blend ? along : along - length;
+
+		return dcp_privacy_rgb_mix(colours[count - 1], colours[0],
+					   dcp_privacy_scale(distance + blend, 2 * blend));
+	}
 
 	for (i = 1; i < count; i++) {
-		int split = width * (int)i / (int)count;
-		int blend = half_transition;
-		int segment = width / (int)count;
+		int split = length * (int)i / (int)count;
 
-		if (blend > segment / 2)
-			blend = segment / 2;
-		if (x <= split - blend)
+		if (along <= split - blend)
 			return colours[i - 1];
-		if (x < split + blend)
+		if (along < split + blend)
 			return dcp_privacy_rgb_mix(colours[i - 1], colours[i],
-						   dcp_privacy_scale(x - split + blend, 2 * blend));
+						   dcp_privacy_scale(along - split + blend, 2 * blend));
 	}
 	return colours[count - 1];
+}
+
+/* The table is atan(i / 16) in units of 1/1024 of a quarter turn. */
+static inline int dcp_privacy_arc_offset(int a, int b, int length)
+{
+	static const unsigned short angle[] = {
+		0, 41, 81, 121, 160, 197, 234, 269, 302,
+		334, 364, 393, 419, 445, 469, 491, 512,
+	};
+	unsigned int ratio, index, part, turn;
+	int low = a < b ? a : b, high = a > b ? a : b;
+
+	if (!high)
+		return 0;
+	ratio = low * 16384U / high;
+	index = ratio >> 10;
+	part = ratio & 1023;
+	turn = angle[index];
+	if (part)
+		turn += (angle[index + 1] - turn) * part / 1024;
+	if (a > b)
+		turn = 1024 - turn;
+	return length * turn / 1024;
+}
+
+/* Follow the exposed contour from the left end or top centre. */
+static inline int dcp_privacy_outline_position(const struct dcp_privacy_layout *g,
+					       int x, int y)
+{
+	const struct dcp_privacy_rect *r = &g->aperture;
+	int unit = DCP_PRIVACY_UNIT, width = r->width * unit;
+	int dx = x - r->x * unit, side_end = g->side_start + g->side_length;
+	int side_offset = g->top_flat + g->top_arc;
+	bool right = dx > width / 2;
+	int along;
+
+	if (right)
+		dx = width - dx;
+
+	if (g->closed && y < g->side_start) {
+		int radius = r->top_radius * unit;
+
+		along = dx >= radius ? width / 2 - dx :
+			g->top_flat + dcp_privacy_arc_offset(radius - dx, g->side_start - y,
+							    g->top_arc);
+	} else if (y <= side_end) {
+		along = side_offset + (y > g->side_start ? y - g->side_start : 0);
+	} else {
+		int radius = r->bottom_radius * unit;
+
+		along = dx >= radius ? g->half_length - (width / 2 - dx) :
+			side_offset + g->side_length +
+			dcp_privacy_arc_offset(y - side_end, radius - dx, g->bottom_arc);
+	}
+
+	return right ? 2 * g->half_length - along : along;
 }
 
 /* Signed distance to a rounded rectangle, in sixteenths of a pixel. */
@@ -237,7 +321,13 @@ dcp_privacy_pixel(const struct dcp_privacy_layout *g, unsigned int mask,
 	strength = (strength * intensity + 127) / 255;
 	if (premultiplied)
 		strength = (strength * alpha + 127) / 255;
-	rgb = dcp_privacy_colour(mask, along, span);
+	if (!strength)
+		return (unsigned int)alpha << 24;
+	if (!g->bar && (mask & (mask - 1))) {
+		along = dcp_privacy_outline_position(g, sx, sy);
+		span = 2 * g->half_length;
+	}
+	rgb = dcp_privacy_colour(mask, along, span, g->closed);
 	return (unsigned int)alpha << 24 | dcp_privacy_rgb_mix(0, rgb, strength);
 }
 
