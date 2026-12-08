@@ -2218,11 +2218,12 @@ static void pcie_set_mrrs_to_mps(struct pci_dev *dev)
 	 * MRRS is a R/W register.  Invalid values can be written, but a
 	 * subsequent read will verify if the value is acceptable or not.
 	 * If the MRRS value provided is not acceptable (e.g., too large),
-	 * shrink the value until it is acceptable to the HW.
+	 * shrink the value until it is acceptable to the HW.  A write that
+	 * completes but leaves the field unchanged was not accepted either.
 	 */
 	while (mrrs != pcie_get_readrq(dev) && mrrs >= 128) {
 		rc = pcie_set_readrq(dev, mrrs);
-		if (!rc)
+		if (!rc && pcie_get_readrq(dev) == mrrs)
 			break;
 
 		pci_warn(dev, "Failed attempting to set the MRRS\n");
