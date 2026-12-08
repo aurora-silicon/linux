@@ -18,13 +18,17 @@ Field           Value                                           Example (MacBook
 ==============  ==============================================  ===============================
 driver          ``aop_audio``                                   ``aop_audio``
 id              ``Apple<chassis>Mic``                           ``AppleJ615Mic``
-short name      ``<machine-kind> <chassis> Microphones``        ``MacBook Air J615 Microphones``
-long name       the short name                                  ``MacBook Air J615 Microphones``
+short name      ``<machine-kind> Microphones``                  ``MacBook Air Microphones``
+long name       the short name                                  ``MacBook Air Microphones``
 components      ``hqai:<n>ch@<rate>``, ``lpmic:<n>ch@<rate>``   ``hqai:3ch@48000 lpmic:3ch@16000``
 PCM 0           ``hpai``: HQAI (High Quality Array Interface)
 PCM 1           ``lpai``: LPMic (Low-Power Microphone)
 jack            ``Internal Mic Jack`` (lid open = plugged)
 ==============  ==============================================  ===============================
+
+The names are what users see (desktop audio stacks name the device after the
+card), so they never hold the chassis name; only the id, which software matches
+on, does.
 
 The HQAI is always device 0 and the LPMic always device 1. A driver that cannot
 run the LPMic yet registers device 0 only and adds no ``lpmic`` component.
