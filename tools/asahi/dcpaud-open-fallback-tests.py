@@ -40,6 +40,10 @@ MUTATIONS = {
     # Turn every failure into an unplugged open.
     'mask-all': ('\tif (ret == -ENODEV) {\n\t\t/*\n\t\t * No instance answers',
                  '\tif (ret < 0) {\n\t\t/*\n\t\t * No instance answers'),
+    # Leave the DMA channel pinned when an open falls back to unplugged.
+    'keep-fallback-dma': ('fallback_unplugged:\n\tdcpaud_release_dma(dcpaud);\n'
+                          '\tdcp_audio_dma_put(dcpaud->dcp_dev);\n\thave_dma = false;\n',
+                          'fallback_unplugged:\n'),
     # Drop the DCP idle pin release on open failure.
     'drop-put-dma': ('err_put_dma:\n\tdcp_audio_dma_put(dcpaud->dcp_dev);\n',
                      'err_put_dma:\n'),
@@ -442,7 +446,8 @@ int main(void)
 
 	name = "replaced, successor not yet plugged";
 	CHECK(run(true, 0, -EINVAL, 0, true, false, &d, &rt, &sub) == 0);
-	CHECK(d.open_unplugged && !sub.managed_buffer_alloc && reads == 1 && !rules && !dma_releases && !dcpaud_connection_up(&d));
+	CHECK(d.open_unplugged && !sub.managed_buffer_alloc && reads == 1 && !rules && !dcpaud_connection_up(&d));
+	CHECK(dma_inits == 1 && dma_releases == 1 && !dma_pins && !dma_opens && !rt.private_data);
 
 	name = "replaced, successor refuses too";
 	CHECK(run(true, 0, -EINVAL, -EINVAL, true, true, &d, &rt, NULL) == -EINVAL);
@@ -462,7 +467,8 @@ int main(void)
 
 	name = "service gone";
 	CHECK(run(true, 0, -ENODEV, 0, false, false, &d, &rt, &sub) == 0);
-	CHECK(d.open_unplugged && !sub.managed_buffer_alloc && !rules && dma_inits == 1 && dma_pins == 1 && dma_opens == 1 && !dma_releases && rt.hw.formats == UNPLUGGED_FORMATS);
+	CHECK(d.open_unplugged && !sub.managed_buffer_alloc && !rules && rt.hw.formats == UNPLUGGED_FORMATS);
+	CHECK(dma_inits == 1 && dma_releases == 1 && !dma_pins && !dma_opens && !rt.private_data);
 	/* hw_free and native start test only this: the sink is not this open's */
 	CHECK(!dcpaud_connection_up(&d) && !d.data_lock.held);
 

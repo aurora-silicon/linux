@@ -3,19 +3,33 @@
 //! Hardware configuration for t6040 platforms (M4 Pro).
 //!
 //! The M4 Pro runs the macOS 26.6 GPU firmware (25G83), which has the A18 Pro firmware's
-//! interface; [`fw::variant::V25G83`] describes where it differs.
+//! interface; [`fw::variant::V25G83`] describes where it differs. On a macOS 27.2 (26B123)
+//! boot stub it runs the 26B123 image with the M4 Max's 26B123 graph ([`CONFIG_26B123`]).
 
 use crate::g17::fw::{
     self,
-    initdata::{PerfConfig, RegionCConfig, RegisterWindow},
+    initdata::{v25g83, v26b123, PerfConfig, RegionCConfig, RegisterWindow},
 };
 use crate::g17::{Config, CoreLayout, CrashBuffers, FixedBuffer, Identity};
 use crate::hw::{GpuGen, GpuVariant};
 use super::t604x::{instances, window};
 use crate::mmu::UatQuirks;
 
-/// Static configuration of the T6040 GPU.
+/// Static configuration of the T6040 GPU: [`BASE`], with the 26B123 image admitted with
+/// [`CONFIG_26B123`].
 pub(crate) const CONFIG: Config = Config {
+    firmware: fw::variant::Firmware::Identified(&[
+        BUILD_25G83,
+        fw::variant::Build {
+            config: Some(&CONFIG_26B123),
+            ..BUILD_26B123
+        },
+    ]),
+    ..BASE
+};
+
+/// The T6040 GPU on 25G83.
+const BASE: Config = Config {
     chip_id: CHIP_ID,
     identity: Identity {
         family: 0xa,
@@ -60,6 +74,7 @@ pub(crate) const CONFIG: Config = Config {
     adopt_root_entries: false,
     fabric_bridge: false,
     sleep_restart: true,
+    hib_keep_clients: true,
     // The firmware's per-slot recovery keys are not known for this build; recovery relies on
     // the firmware's own blame.
     recovery_slot_keys: None,
@@ -70,63 +85,7 @@ pub(crate) const CONFIG: Config = Config {
     // 256 running at once, with 32 or 64 invocations and 0 to 28 KiB of shared memory each;
     // 128-invocation workgroups peaked at 124-204.
     max_mesh_workgroups: 256,
-    // The macOS 26.6.2 boot firmware (iBoot mBoot-18000.161.10) loads the 25G83 GPU firmware.
-    firmware: fw::variant::Firmware::Identified(&[fw::variant::Build {
-        os_version: [26, 6, 2],
-        name: "macOS 26.6.2 (25G83, iBoot mBoot-18000.161.10)",
-        images: &[
-            crate::fwid::FirmwareBuild {
-                name: "Apple GFX 25G83 for T6040 (normalized loaded image)",
-                text_size: 0x60000,
-                data_size: 0x138000,
-                entropy: &[[0x59839, 0x5991c]],
-                boot_filled: &[],
-                text_sha256: [
-                    0x03, 0xdf, 0x75, 0x48, 0x4a, 0x7f, 0xdd, 0x6e, 0x4b, 0x47, 0x7f, 0x95, 0x6c,
-                    0xaa, 0x5b, 0x44, 0x06, 0xdf, 0xff, 0x4d, 0x19, 0x17, 0x28, 0x62, 0x7f, 0x53,
-                    0x10, 0xe0, 0x63, 0x87, 0x6d, 0xcd,
-                ],
-            },
-            crate::fwid::FirmwareBuild {
-                name: "Apple GFX 25G83 for T6040 (normalized loaded image, alternate J616s fill)",
-                text_size: 0x60000,
-                data_size: 0x138000,
-                entropy: &[[0x59839, 0x5991c]],
-                boot_filled: &[],
-                text_sha256: [
-                    0x19, 0x0c, 0xef, 0x19, 0x46, 0xa2, 0x3d, 0xfb, 0xde, 0x18, 0x05, 0x92, 0x62,
-                    0x96, 0x31, 0xc3, 0xb2, 0x8d, 0x05, 0x09, 0xa1, 0x7e, 0xb7, 0x61, 0x08, 0xb7,
-                    0xc9, 0xa5, 0x2a, 0xcc, 0xd9, 0xac,
-                ],
-            },
-            crate::fwid::FirmwareBuild {
-                name: "Apple GFX 25G83 for T6040 (normalized loaded image, second alternate J616s fill)",
-                text_size: 0x60000,
-                data_size: 0x138000,
-                entropy: &[[0x59839, 0x5991c]],
-                boot_filled: &[],
-                text_sha256: [
-                    0xd7, 0x25, 0x26, 0x4d, 0x48, 0x31, 0xb9, 0x5a, 0x5b, 0x8a, 0x37, 0x5a, 0xbf,
-                    0x2f, 0xb5, 0xcd, 0xfb, 0xd6, 0xd7, 0xcb, 0xc7, 0xf1, 0xba, 0xa2, 0xcc, 0x8b,
-                    0x37, 0xee, 0x5d, 0x6e, 0x5e, 0x98,
-                ],
-            },
-            crate::fwid::FirmwareBuild {
-                name: "Apple GFX 25G83 for T6040 (normalized loaded image, third alternate J616s fill)",
-                text_size: 0x60000,
-                data_size: 0x138000,
-                entropy: &[[0x59839, 0x5991c]],
-                boot_filled: &[],
-                text_sha256: [
-                    0x19, 0xd9, 0x97, 0x49, 0x3e, 0x00, 0x76, 0x3d, 0xe3, 0x1f, 0x40, 0x0a, 0x59,
-                    0x2d, 0x8a, 0xea, 0xe6, 0xbd, 0x11, 0x72, 0xc5, 0x85, 0x96, 0x61, 0x78, 0x1b,
-                    0x42, 0x15, 0xde, 0xbc, 0x87, 0x0b,
-                ],
-            },
-        ],
-        variant: &fw::variant::V25G83,
-        config: None,
-    }]),
+    firmware: fw::variant::Firmware::Identified(&[BUILD_25G83]),
     // Measured on the 20-core M4 Pro; the alternative below remains experimental.
     core_layout: CoreLayout {
         cores: Some((2, 20)),
@@ -209,5 +168,151 @@ const REGION_C: RegionCConfig = RegionCConfig {
         0x010a_2802,
         0x2801_0101,
         0x0001_010a,
+    ],
+};
+
+/// The macOS 26.6.2 boot firmware (iBoot mBoot-18000.161.10) loads the 25G83 GPU firmware.
+const BUILD_25G83: fw::variant::Build = fw::variant::Build {
+    os_version: [26, 6, 2],
+    name: "macOS 26.6.2 (25G83, iBoot mBoot-18000.161.10)",
+    images: &[
+        crate::fwid::FirmwareBuild {
+            name: "Apple GFX 25G83 for T6040 (normalized loaded image)",
+            text_size: 0x60000,
+            data_size: 0x138000,
+            entropy: &[[0x59839, 0x5991c]],
+            boot_filled: &[],
+            text_sha256: [
+                0x03, 0xdf, 0x75, 0x48, 0x4a, 0x7f, 0xdd, 0x6e, 0x4b, 0x47, 0x7f, 0x95, 0x6c, 0xaa,
+                0x5b, 0x44, 0x06, 0xdf, 0xff, 0x4d, 0x19, 0x17, 0x28, 0x62, 0x7f, 0x53, 0x10, 0xe0,
+                0x63, 0x87, 0x6d, 0xcd,
+            ],
+        },
+        crate::fwid::FirmwareBuild {
+            name: "Apple GFX 25G83 for T6040 (normalized loaded image, alternate J616s fill)",
+            text_size: 0x60000,
+            data_size: 0x138000,
+            entropy: &[[0x59839, 0x5991c]],
+            boot_filled: &[],
+            text_sha256: [
+                0x19, 0x0c, 0xef, 0x19, 0x46, 0xa2, 0x3d, 0xfb, 0xde, 0x18, 0x05, 0x92, 0x62, 0x96,
+                0x31, 0xc3, 0xb2, 0x8d, 0x05, 0x09, 0xa1, 0x7e, 0xb7, 0x61, 0x08, 0xb7, 0xc9, 0xa5,
+                0x2a, 0xcc, 0xd9, 0xac,
+            ],
+        },
+        crate::fwid::FirmwareBuild {
+            name:
+                "Apple GFX 25G83 for T6040 (normalized loaded image, second alternate J616s fill)",
+            text_size: 0x60000,
+            data_size: 0x138000,
+            entropy: &[[0x59839, 0x5991c]],
+            boot_filled: &[],
+            text_sha256: [
+                0xd7, 0x25, 0x26, 0x4d, 0x48, 0x31, 0xb9, 0x5a, 0x5b, 0x8a, 0x37, 0x5a, 0xbf, 0x2f,
+                0xb5, 0xcd, 0xfb, 0xd6, 0xd7, 0xcb, 0xc7, 0xf1, 0xba, 0xa2, 0xcc, 0x8b, 0x37, 0xee,
+                0x5d, 0x6e, 0x5e, 0x98,
+            ],
+        },
+        crate::fwid::FirmwareBuild {
+            name: "Apple GFX 25G83 for T6040 (normalized loaded image, third alternate J616s fill)",
+            text_size: 0x60000,
+            data_size: 0x138000,
+            entropy: &[[0x59839, 0x5991c]],
+            boot_filled: &[],
+            text_sha256: [
+                0x19, 0xd9, 0x97, 0x49, 0x3e, 0x00, 0x76, 0x3d, 0xe3, 0x1f, 0x40, 0x0a, 0x59, 0x2d,
+                0x8a, 0xea, 0xe6, 0xbd, 0x11, 0x72, 0xc5, 0x85, 0x96, 0x61, 0x78, 0x1b, 0x42, 0x15,
+                0xde, 0xbc, 0x87, 0x0b,
+            ],
+        },
+    ],
+    variant: &fw::variant::V25G83,
+    config: None,
+};
+
+/// The macOS 27.2 boot firmware (iBoot mBoot-20457.41.3) loads the 26B123 GPU firmware: the
+/// M4 Max's TEXT and DATA sizes, record offsets and interface.
+const BUILD_26B123: fw::variant::Build = fw::variant::Build {
+    os_version: [27, 2, 0],
+    name: "macOS 27.2 (26B123, iBoot mBoot-20457.41.3)",
+    images: &[
+        // 20-core J616s: the same digest on two boots of its 26B123 stub under system
+        // firmware 27.2.
+        crate::fwid::FirmwareBuild {
+            name: "Apple GFX 26B123 for T6040 (normalized loaded image)",
+            text_size: 0x64000,
+            data_size: 0xcc000,
+            entropy: &[[0x5d88c, 0x5d96f]],
+            boot_filled: &[],
+            text_sha256: [
+                0xed, 0xa5, 0x3a, 0x91, 0xe2, 0x77, 0xd1, 0x18, 0xd9, 0xc2, 0xdd, 0x4f, 0x15, 0x6f,
+                0x3c, 0x5b, 0x24, 0xa6, 0x7b, 0x42, 0xe5, 0x15, 0xda, 0xef, 0x53, 0x75, 0xfe, 0xb0,
+                0xf1, 0xe8, 0x23, 0x8d,
+            ],
+        },
+    ],
+    // TA mode 0, as on 25G83: TA mode 1 (the M4 Max's 26B123 rule) ran GPU-bound glmark2
+    // scenes 6-13% slower on the J616s at the same clock.
+    variant: &fw::variant::Variant {
+        render_id_at_create: true,
+        ..fw::variant::V26B123
+    },
+    config: None,
+};
+
+/// The M4 Pro on 26B123: [`CONFIG`] with the 26B123 image and [`CHIP`]. Its power limit,
+/// leakage and performance tables still come from the loader.
+const CONFIG_26B123: Config = Config {
+    firmware: fw::variant::Firmware::Identified(&[BUILD_26B123]),
+    chip: Some(&CHIP),
+    ..BASE
+};
+
+/// What the 26B123 graph needs on top of the loader's calibration. The 25G83 builder keeps the
+/// values it uses on 26.6.2: no measured overlays, the CS performance table and no AON table
+/// (26B123 builds its own from [`CHIP_26B123`]).
+const CHIP: v25g83::Chip = v25g83::Chip {
+    max_power_mw: None,
+    leakage: None,
+    aon_table: false,
+    hw_data_words: &[],
+    power_config_words: &[],
+    perf_a_replicate_lanes: false,
+    cs_perf_table: true,
+    v26b123: Some(&CHIP_26B123),
+};
+
+/// The 26B123 values of the M4 Pro, read from the InitData of a native macOS 27.2 boot of a
+/// 20-core J616s: two GPU clusters, the AON rows (identical to the ADT's /arm-io/aon-ptd
+/// ptd_data_table g0TR, g1TR and r0TR), and the words that differ from the M4 Max.
+const CHIP_26B123: v26b123::Chip = v26b123::Chip {
+    clusters: 2,
+    aon_sensors: &[
+        v26b123::AonSensor {
+            key: *b"g0TR",
+            selector: 0x006b0001,
+            config: 0x1401,
+        },
+        v26b123::AonSensor {
+            key: *b"g1TR",
+            selector: 0x00b50001,
+            config: 0x1401,
+        },
+        v26b123::AonSensor {
+            key: *b"r0TR",
+            selector: 0x00c10001,
+            config: 0x1401,
+        },
+    ],
+    // The loader always calibrates T6040, so its integer ladders are used (as f32).
+    relative: None,
+    hardware_words: &[(0x10d4, 19)],
+    power_state_words: &[
+        (0x14, 0x3d25bea1),
+        (0x18, 0x3f4f2e49),
+        (0xd8, 0x42140000),
+        (0xdc, 0x414eeeee),
+        (0x130, 0x3ecf2e49),
+        (0x134, 0x3e3bd7b3),
     ],
 };

@@ -178,6 +178,7 @@ impl Engine {
 #[derive(Default)]
 struct Events {
     stage_events: u32,
+    stats_events: u32,
     fs_events: u32,
     compute_events: u32,
 }
@@ -327,6 +328,7 @@ struct Firmware {
     retire_on_call: bool,
     unfreeze_on_hang_check: bool,
     drain_stage_delta: u32,
+    drain_stats_delta: u32,
     drain_fs_delta: u32,
     drain_compute_delta: u32,
     coalesce_us: Option<u32>,
@@ -379,6 +381,7 @@ impl Firmware {
             retire_on_call: false,
             unfreeze_on_hang_check: false,
             drain_stage_delta: 0,
+            drain_stats_delta: 0,
             drain_fs_delta: 0,
             drain_compute_delta: 0,
             coalesce_us: None,
@@ -435,6 +438,7 @@ impl Firmware {
     fn retire_once(&mut self, done: &mut Completions) -> Result<bool> {
         self.retire_calls += 1;
         self.events.stage_events += self.drain_stage_delta;
+        self.events.stats_events += self.drain_stats_delta;
         self.events.fs_events += self.drain_fs_delta;
         self.events.compute_events += self.drain_compute_delta;
         if self.retire_on_call && !self.engine.flights.is_empty() {
@@ -1136,6 +1140,172 @@ fn ta_only_irq_stays_non_terminal_without_a_held_job() {
 }
 
 #[test]
+fn non_recovery_stats_event_does_not_spin_or_arm_short_repoll() {
+    // Non-recovery statistics records on EP 0x20 carry no terminal completion and must not
+    // trigger the 45 us receipt-tail spin or 8 us short_repoll on either render or compute
+    // flights, nor restore `evented` / kick `poll_now()` from `submit_locked()`.
+    CLOCK.with(|c| c.set(100_000));
+    for (computes, renders) in [(0, 1), (1, 0)] {
+        let mut fw = Firmware::new();
+        fw.engine.flights.push(Flight {
+            computes,
+            compute_pipe: 0,
+            renders,
+            target: if computes != 0 { 0x100 } else { 0 },
+            fs_target: if renders != 0 { 0x100 } else { 0 },
+            render_pair: 0,
+        });
+        fw.engine.target[0] = if computes != 0 { 0x100 } else { 0 };
+        fw.engine.fs_target[0] = if renders != 0 { 0x100 } else { 0 };
+        fw.drain_stats_delta = 1;
+
+        let (mut retry_tail, mut deferred, mut done) = (false, false, vec![]);
+        assert!(fw
+            .poll_step(true, EVENT_RETIRE_POLLS, &mut retry_tail, &mut deferred, &mut done)
+            .unwrap());
+        assert!(!retry_tail);
+        assert!(!fw.engine.short_repoll);
+
+        // Recovery pending still disables non-terminal suppression.
+        fw.recovery.pending = true;
+        assert!(fw
+            .poll_step(true, EVENT_RETIRE_POLLS, &mut retry_tail, &mut deferred, &mut done)
+            .unwrap());
+        assert!(retry_tail);
+    }
+
+    let shared = Shared::new();
+    shared.evented.store(true, Ordering::Release);
+    let mut fw = Firmware::new();
+    fw.engine.flights.push(Flight {
+        computes: 0,
+        compute_pipe: 0,
+        renders: 1,
+        target: 0,
+        fs_target: 0x100,
+        render_pair: 0,
+    });
+    fw.engine.fs_target[0] = 0x100;
+    fw.drain_stats_delta = 1;
+    let mut done = vec![];
+    shared
+        .submit_locked(&mut fw, Arc::new(Job { id: 2 }), &mut done)
+        .unwrap();
+    assert!(!shared.evented.load(Ordering::Acquire));
+    assert_eq!(shared.rearm_soon.get(), 0);
+    assert_eq!(shared.poll_now_calls.get(), 0);
+}
+
+#[test]
+fn empty_ring_irq_after_non_evented_ta_drain_still_retries_receipt_tail() {
+    // An EP 0x20 kick carries only a boolean wake with no event-record correlation: if a
+    // non-evented timer poll drains TA while a render remains active and a terminal IRQ then
+    // arrives before its receipt/stamp become visible, both `poll_step()` and `submit_locked()`
+    // must preserve the receipt-tail retry rather than consuming an uncorrelated hint.
+    CLOCK.with(|c| c.set(100_000));
+    let mut fw = Firmware::new();
+    fw.engine.flights.push(Flight {
+        computes: 0,
+        compute_pipe: 0,
+        renders: 1,
+        target: 0,
+        fs_target: 0x100,
+        render_pair: 0,
+    });
+    fw.engine.fs_target[0] = 0x100;
+
+    // Pass 1: timer (!evented) drains TA (0x70) while the render remains active.
+    fw.drain_stage_delta = 1;
+    let (mut retry_tail, mut deferred, mut done) = (false, false, vec![]);
+    assert!(fw
+        .poll_step(false, 0, &mut retry_tail, &mut deferred, &mut done)
+        .unwrap());
+
+    // Pass 2: an ambiguous empty-ring EP 0x20 kick arrives with receipt/stamp still pending ->
+    // must still enter the receipt-tail spin (step 0) and arm short_repoll on tail exhaustion.
+    fw.drain_stage_delta = 0;
+    assert!(fw
+        .poll_step(true, EVENT_RETIRE_POLLS, &mut retry_tail, &mut deferred, &mut done)
+        .unwrap());
+    assert!(retry_tail);
+
+    retry_tail = false;
+    assert!(fw
+        .poll_step(true, 0, &mut retry_tail, &mut deferred, &mut done)
+        .unwrap());
+    assert!(!retry_tail);
+    assert!(fw.engine.short_repoll);
+
+    // submit_locked() must likewise preserve `evented` on an empty-ring wake after a timer TA
+    // drain so `poll_now()` still runs the receipt-tail check.
+    fw.engine.short_repoll = false;
+    fw.drain_stage_delta = 1;
+    assert!(fw
+        .poll_step(false, 0, &mut retry_tail, &mut deferred, &mut done)
+        .unwrap());
+    fw.drain_stage_delta = 0;
+    let shared = Shared::new();
+    shared.evented.store(true, Ordering::Release);
+    shared
+        .submit_locked(&mut fw, Arc::new(Job { id: 2 }), &mut done)
+        .unwrap();
+    assert!(shared.evented.load(Ordering::Acquire));
+    assert_eq!(shared.poll_now_calls.get(), 1);
+}
+
+#[test]
+fn in_progress_terminal_tail_spin_is_not_aborted_by_concurrent_ta_or_stats() {
+    // Once step 0 commits to a terminal receipt-tail spin (`tail < EVENT_RETIRE_POLLS`), a
+    // pipelined flight's TA or non-recovery stats record arriving during the tail must neither
+    // cancel the remaining tail retries nor suppress `short_repoll` when the tail exhausts.
+    CLOCK.with(|c| c.set(100_000));
+    let mut fw = Firmware::new();
+    fw.engine.flights.push(Flight {
+        computes: 0,
+        compute_pipe: 0,
+        renders: 1,
+        target: 0,
+        fs_target: 0x100,
+        render_pair: 0,
+    });
+    fw.engine.fs_target[0] = 0x100;
+
+    // Step 0: FS event drained, receipt still settling -> enter tail spin.
+    fw.drain_stage_delta = 1;
+    fw.drain_fs_delta = 1;
+    let (mut retry_tail, mut deferred, mut done) = (false, false, vec![]);
+    assert!(fw
+        .poll_step(true, EVENT_RETIRE_POLLS, &mut retry_tail, &mut deferred, &mut done)
+        .unwrap());
+    assert!(retry_tail);
+
+    // Step 1 (tail < EVENT_RETIRE_POLLS): concurrent TA event arrives -> keep spinning.
+    retry_tail = false;
+    fw.drain_stage_delta = 1;
+    fw.drain_fs_delta = 0;
+    assert!(fw
+        .poll_step(
+            true,
+            EVENT_RETIRE_POLLS - 1,
+            &mut retry_tail,
+            &mut deferred,
+            &mut done,
+        )
+        .unwrap());
+    assert!(retry_tail);
+
+    // Final step (tail == 0): concurrent non-recovery stats arrives -> still arm short_repoll.
+    retry_tail = false;
+    fw.drain_stage_delta = 0;
+    fw.drain_stats_delta = 1;
+    assert!(fw
+        .poll_step(true, 0, &mut retry_tail, &mut deferred, &mut done)
+        .unwrap());
+    assert!(!retry_tail);
+    assert!(fw.engine.short_repoll);
+}
+
+#[test]
 fn submit_locked_repolls_soon_when_its_publication_leaves_a_paced_job() {
     // publish_checked() leaves a ready job on slot headroom or behind its own VM's flights:
     // SUBMIT arms the same short repoll poll_step() arms for it, unless the engine is frozen.
@@ -1341,8 +1511,17 @@ mod event_drain_test {
     }
 
     #[derive(Default)]
+    struct Telemetry;
+    impl Telemetry {
+        fn invalidate(&mut self) {}
+        fn record(&mut self, _words: &[u32; RECORD_WORDS], _host_ns: u64, _max_age_ns: u64) {}
+        fn record_busy(&mut self, _words: &[u32; RECORD_WORDS]) {}
+    }
+
+    #[derive(Default)]
     struct Events {
         stage_events: u32,
+        stats_events: u32,
         ta_events: u32,
         fs_events: u32,
         compute_events: u32,
@@ -1353,9 +1532,24 @@ mod event_drain_test {
         last_error: Option<ErrorEvent>,
         last_statistics: Option<[u32; RECORD_WORDS]>,
         recovery_statistics: u32,
+        telemetry: Telemetry,
+        stats_max_age_ns: u64,
+        stats_suspended: bool,
+        stats_powered: bool,
+        stats_discard: bool,
+        stats_cutoff: Option<u32>,
+        stats_quarantined: bool,
+        stats_seen_tags: u64,
+        stats_last_util_ticks: Option<u64>,
+        stats_util_delta_ticks: Option<u64>,
     }
 
     impl Events {
+        fn invalidate_statistics(&mut self) {
+            self.telemetry.invalidate();
+            self.stats_discard = true;
+            self.stats_cutoff = None;
+        }
         fn indices(ring: &Ring) -> Result<(u32, u32)> {
             let read = ring.state.r32(STATE_READ)?;
             let producer = ring.state.r32(STATE_WRITE)?;
@@ -1472,7 +1666,7 @@ mod event_drain_test {
     }
 
     #[test]
-    fn stats_drain_batches_state_read_and_reads_single_word_for_non_recovery() {
+    fn stats_drain_batches_state_read_and_copies_full_records() {
         let ring = Ring::new();
         let mut r0 = [0u32; RECORD_WORDS];
         r0[0] = 0x10;
@@ -1488,11 +1682,13 @@ mod event_drain_test {
         let mut ev = Events::default();
         ev.drain_statistics(&device::Device, &ring).unwrap();
         assert_eq!(ev.recovery_statistics, 1);
+        assert_eq!(ev.stats_events, 2);
         assert!(ev.last_statistics.is_some());
         assert_eq!(ring.read_idx(), 3);
         assert_eq!(ring.state.writes.get(), 1);
-        // 1 read each for r0, r1 + 1 (kind) + 18 (full words) for r2 = 21 reads (vs 54).
-        assert_eq!(ring.ring.reads.get(), 21);
+        // Full 18-word copy per record for telemetry decoding (3 * 18 = 54 reads)
+        // with one batched STATE_READ write.
+        assert_eq!(ring.ring.reads.get(), 3 * RECORD_WORDS as u32);
     }
 }
 

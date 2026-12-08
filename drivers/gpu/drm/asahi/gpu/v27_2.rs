@@ -745,16 +745,18 @@ impl RootV27_2 {
     /// the firmware stopped for recovery leaves the queue without writing its stamp.
     pub(crate) fn render_retired(&self, dm: usize, target: u32) -> Result<bool> {
         let queue = &self.render_queues[dm];
-        crate::pgtable::clean_invalidate_poc(queue.positions.as_slice().as_ptr(), 0x60);
+        let positions = &queue.positions;
+        crate::pgtable::clean_invalidate_poc(positions.as_slice().as_ptr(), 0x60);
         crate::pgtable::poc_barrier();
-        Ok(Self::word(&queue.positions, 0)? == target)
+        let retired = Self::word(positions, 0)?;
+        let head = Self::word(positions, 0x40)?;
+        let capacity = Self::word(positions, 0x50)?;
+        g14_v27_2_abi::render_cursor_reached(capacity, head, retired, target).map_err(|_| EIO)
     }
 
     pub(crate) fn render_done(&self, dm: usize, target: u32, stamp: event::EventValue) -> Result<bool> {
-        let queue = &self.render_queues[dm];
-        crate::pgtable::clean_invalidate_poc(queue.positions.as_slice().as_ptr(), 0x60);
-        crate::pgtable::poc_barrier();
-        Ok(Self::word(&queue.positions, 0)? == target && queue.event.current_noncoherent() >= stamp)
+        Ok(self.render_retired(dm, target)?
+            && self.render_queues[dm].event.current_noncoherent() >= stamp)
     }
 
     fn log_queue(
@@ -992,7 +994,7 @@ impl RootV27_2 {
     }
 
     /// Checks that both render submission rings and queues have room before preparing a scene
-    /// (at least 1 TA entry and 2 FS entries for own-barrier + fragment).
+    /// (one TA entry, plus the barrier and run entry on the fragment queue).
     pub(crate) fn check_render(&self) -> Result {
         for (dm, count) in [(TILER, 1), (FRAGMENT, 2)] {
             let queue = &self.render_queues[dm];
@@ -1306,6 +1308,30 @@ impl RootV27_2 {
     /// Whether the machine's DT/ADT supplied the GPU power-controller tuning parameters.
     pub(crate) fn has_pwr_controller(&self) -> bool {
         self.graph.dyncfg.pwr.pwr_controller_from_dt
+    }
+
+    /// The board's top performance state: the root starts every Globals performance ceiling
+    /// there.
+    pub(crate) fn top_pstate(&self) -> u32 {
+        self.graph.dyncfg.pwr.perf_max_pstate
+    }
+
+    /// Sets every Globals performance ceiling (`g14_v27_2_abi::GLOBALS_PERF_CEILINGS`) to
+    /// `state`, in the hundredths of a state the root wrote them in. The firmware's arbiter
+    /// reads them from memory at its next decision.
+    pub(crate) fn set_perf_ceiling(&self, state: u32) -> Result {
+        let value = state.min(self.top_pstate()).checked_mul(100).ok_or(EINVAL)?;
+        let mut words = [0; g14_v27_2_abi::GLOBALS_PERF_CEILINGS.len()];
+        for (word, offset) in words.iter_mut().zip(g14_v27_2_abi::GLOBALS_PERF_CEILINGS) {
+            *word = self.layout.globals_at(offset).ok_or(EINVAL)?;
+            self.globals.shared_index(*word)?;
+        }
+        for at in words {
+            self.globals.shared_index(at)?.store(value, Ordering::Release);
+            crate::pgtable::clean_poc(self.globals.as_slice()[at..].as_ptr(), 4);
+        }
+        crate::pgtable::poc_barrier();
+        Ok(())
     }
 
     /// Whether the firmware has installed its command handlers: it clears the installation

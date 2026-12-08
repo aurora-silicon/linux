@@ -111,7 +111,7 @@ def check(root, output):
         }
     '''+marker)
     unit=unit.replace('static void afk_v2_callback(',
-                      'static int afk_send_epic_published(struct apple_dcp_afkep *e,u32 channel,u16 tag,int type,int category,u8 subtype,const void *p,size_t n,bool *published)\n'
+                      'static int afk_send_epic_published(struct apple_dcp_afkep *e,u32 channel,u16 tag,int type,int category,u8 subtype,const void *p,size_t n,u64 *published)\n'
                       '{ int r=afk_send_epic(e,channel,tag,type,category,subtype,p,n); if(published) *published=!r; return r; }\n'
                       'static void afk_v2_callback(')
 

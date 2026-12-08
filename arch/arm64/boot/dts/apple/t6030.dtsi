@@ -13,6 +13,7 @@
 #include <dt-bindings/pinctrl/apple.h>
 #include <dt-bindings/phy/phy.h>
 #include <dt-bindings/spmi/spmi.h>
+#include <dt-bindings/thermal/thermal.h>
 
 / {
 	#address-cells = <2>;
@@ -22,6 +23,19 @@
 		#ifdef APPLE_USE_PMP
 		pmp = &pmp;
 		#endif
+	};
+
+	/*
+	 * The boot loader adds macOS's Low Power mode CPU ceiling and package
+	 * power target from the ADT (pmgr/clpc cpu-low-power-frequency-max and
+	 * pkg-lpm-power-target).
+	 */
+	clpc: performance-controller {
+		compatible = "apple,t6030-clpc", "apple,clpc";
+		apple,smc = <&smc>;
+		apple,power-key-id = "PHPC";
+		apple,low-power-gpu-cap;
+		apple,low-power-smc-notice;
 	};
 
 	cpus {
@@ -84,6 +98,7 @@
 			operating-points-v2 = <&sawtooth_opp>;
 			capacity-dmips-mhz = <851>;
 			performance-domains = <&cpufreq_e>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_e01: cpu@1 {
@@ -98,6 +113,7 @@
 			operating-points-v2 = <&sawtooth_opp>;
 			capacity-dmips-mhz = <851>;
 			performance-domains = <&cpufreq_e>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_e02: cpu@2 {
@@ -112,6 +128,7 @@
 			operating-points-v2 = <&sawtooth_opp>;
 			capacity-dmips-mhz = <851>;
 			performance-domains = <&cpufreq_e>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_e03: cpu@3 {
@@ -126,6 +143,7 @@
 			operating-points-v2 = <&sawtooth_opp>;
 			capacity-dmips-mhz = <851>;
 			performance-domains = <&cpufreq_e>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_e04: cpu@4 {
@@ -140,6 +158,7 @@
 			operating-points-v2 = <&sawtooth_opp>;
 			capacity-dmips-mhz = <851>;
 			performance-domains = <&cpufreq_e>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_e05: cpu@5 {
@@ -154,6 +173,7 @@
 			operating-points-v2 = <&sawtooth_opp>;
 			capacity-dmips-mhz = <851>;
 			performance-domains = <&cpufreq_e>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p00: cpu@10100 {
@@ -168,6 +188,7 @@
 			operating-points-v2 = <&everest_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p01: cpu@10101 {
@@ -182,6 +203,7 @@
 			operating-points-v2 = <&everest_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p02: cpu@10102 {
@@ -196,6 +218,7 @@
 			operating-points-v2 = <&everest_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p03: cpu@10103 {
@@ -210,6 +233,7 @@
 			operating-points-v2 = <&everest_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p04: cpu@10104 {
@@ -224,6 +248,7 @@
 			operating-points-v2 = <&everest_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p05: cpu@10105 {
@@ -238,6 +263,7 @@
 			operating-points-v2 = <&everest_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p>;
+			#cooling-cells = <2>;
 		};
 
 		l2_cache_0: l2-cache-0 {
@@ -741,6 +767,7 @@
 				<&ps_isp_cpu>, <&ps_isp_fe>, <&ps_dprx>,
 				<&ps_isp_secure>, <&ps_isp_be>, <&ps_isp_clr>;
 			apple,dart-vm-size = <0x0 0xa0000000>;
+			apple,ane = <&ane>;
 
 			status = "disabled";
 		};
@@ -775,7 +802,7 @@
 			status = "disabled";
 		};
 
-		avd: avd@30a000000 {
+		avd: avd@30b080000 {
 			compatible = "apple,t6030-avd", "apple,t8122-avd";
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 788 IRQ_TYPE_LEVEL_HIGH>,
@@ -901,6 +928,8 @@
 
 		pmp_report: pmp_report@3503c0000 {
 			compatible = "apple,t6030-pmp-v2-report";
+			apple,pmp-tables = <&pmp>;
+			apple,cpu-memory-floor = <0x21 2 0x25 4>;
 			reg = <0x3 0x503c0000 0x0 0x20000>;
 			power-domains = <&ps_pms_sram>;
 			#address-cells = <1>;
@@ -1648,13 +1677,13 @@
 			reg-names = "smc", "sram";
 			mboxes = <&smc_mbox>;
 
-			smc_gpio: gpio@67500000 {
+			smc_gpio: gpio {
 				compatible = "apple,smc-gpio";
 				gpio-controller;
 				#gpio-cells = <2>;
 			};
 
-			smc_gpio_low: gpio@67700000 {
+			smc_gpio_low: gpio-low {
 				compatible = "apple,smc-low-gpio";
 				gpio-controller;
 				#gpio-cells = <2>;
@@ -1662,6 +1691,7 @@
 
 			smc_hwmon: hwmon {
 				compatible = "apple,smc-hwmon";
+				#thermal-sensor-cells = <1>;
 			};
 
 			smc_reboot: reboot {
@@ -1851,7 +1881,7 @@
 			status = "disabled";
 		};
 
-		mtp_dockchannel: fifo@37ab30000 {
+		mtp_dockchannel: fifo@37ab14000 {
 			compatible = "apple,t6030-dockchannel", "apple,dockchannel";
 			reg = <0x3 0x7ab14000 0x0 0x4000>;
 			reg-names = "irq";
@@ -1999,6 +2029,7 @@
 				device_type = "pci";
 				reg = <0x0 0x0 0x0 0x0 0x0>;
 				reset-gpios = <&pinctrl_ap 167 GPIO_ACTIVE_LOW>; // perst
+				supports-clkreq;
 
 				#address-cells = <3>;
 				#size-cells = <2>;
@@ -2018,6 +2049,7 @@
 				device_type = "pci";
 				reg = <0x800 0x0 0x0 0x0 0x0>;
 				reset-gpios = <&pinctrl_ap 168 GPIO_ACTIVE_LOW>; // perst
+				supports-clkreq;
 
 				#address-cells = <3>;
 				#size-cells = <2>;
@@ -2279,6 +2311,7 @@
 
 			orientation-switch;
 			mode-switch;
+			apple,idle-power-off;
 			power-domains = <&ps_atc0_usb>;
 		};
 
@@ -2455,6 +2488,7 @@
 
 			orientation-switch;
 			mode-switch;
+			apple,idle-power-off;
 			power-domains = <&ps_atc1_usb>;
 		};
 
@@ -2631,6 +2665,7 @@
 
 			orientation-switch;
 			mode-switch;
+			apple,idle-power-off;
 			power-domains = <&ps_atc2_usb>;
 		};
 
@@ -2653,6 +2688,7 @@
 
 			orientation-switch;
 			mode-switch;
+			apple,idle-power-off;
 			power-domains = <&ps_atc3_common>;
 			status = "disabled";
 		};
@@ -2709,4 +2745,85 @@
 	apple,soc-die-passive-millicelsius = <100000>;
 	apple,soc-die-hot-millicelsius = <110000>;
 	apple,thermal-pressure-key = "mTPL";
+};
+
+/ {
+	/*
+	 * SoC die thermal backstop on the hottest SoC die sensor (MACSMC_SOC_DIE_SENSOR_ID,
+	 * 1000). The ADT (/arm-io/pmp/iop-pmp-nub temp-sensor and fast-die-ctrl-loop,
+	 * identical on J514s and J516s) sets 100 C average, 110 C hot-spot target, and
+	 * 125 C sochot critical maximum.
+	 *
+	 * - Sensor 1000 tracks the maximum of apple,soc-die-keys and automatically
+	 *   skips fused-off core keys on binned 11-core SKUs.
+	 * - sustainable-power (30 W) sits just above the 29.9 W full-speed CPU EM
+	 *   (5.3 W E-cluster + 24.6 W P-cluster) so the power allocator does not
+	 *   throttle CPUs below the 110 C hot-spot target while shedding CPU and GPU
+	 *   power cleanly above it; critical requires three consecutive 125 C samples.
+	 */
+	thermal-zones {
+		soc-die-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <5000>;
+			integral-time-constant-ms = <20000>;
+			critical-samples = <3>;
+			sustainable-power = <30000>;
+			thermal-sensors = <&smc_hwmon 1000>;
+
+			trips {
+				soc_die_switch_on: soc-die-switch-on {
+					temperature = <100000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				soc_die_passive: soc-die-passive {
+					temperature = <110000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
+				soc-die-hot {
+					temperature = <118000>;
+					hysteresis = <2000>;
+					type = "hot";
+				};
+
+				soc-die-critical {
+					temperature = <125000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map-e {
+					trip = <&soc_die_passive>;
+					cooling-device =
+						<&cpu_e00 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e01 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e02 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e03 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e04 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e05 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+
+				map-p {
+					trip = <&soc_die_passive>;
+					cooling-device =
+						<&cpu_p00 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p01 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p02 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p03 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p04 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p05 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+
+				map-gpu {
+					trip = <&soc_die_passive>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+	};
 };
