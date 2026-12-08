@@ -11240,9 +11240,11 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 		}
 
 		/*
-		 * Power DP2HDMI on as it is required for the HPD irq.
-		 * TODO: check if one is sufficient for the hpd to save power
-		 *       on battery powered Macbooks.
+		 * Power the connector and the DP2HDMI converter on. Where a
+		 * cold connect is handled, the converter is powered down again
+		 * while no display is attached (dcp_fabric_hdmi_converter_idle()):
+		 * HPD then needs only the connector's supply, as measured on the
+		 * J314s.
 		 */
 		dcp->hdmi_pwren = devm_gpiod_get_optional(dev, "hdmi-pwren", GPIOD_OUT_HIGH);
 		if (IS_ERR(dcp->hdmi_pwren) && dcp->external_native) {

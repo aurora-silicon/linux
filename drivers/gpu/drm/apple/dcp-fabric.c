@@ -1598,8 +1598,10 @@ static void dcp_hybrid_work(struct work_struct *work);
 
 /*
  * The DP-to-HDMI converter draws about 0.6 W whenever it is powered, with or
- * without a display. The connector's HPD reaches the SoC without it, so it is
- * powered only while an HDMI display is attached, as macOS does.
+ * without a display, so it is powered only while an HDMI display is attached,
+ * as macOS does. This relies on the connector's HPD reaching the SoC with the
+ * converter off and only the connector's own supply (hdmi-pwren) on, which was
+ * measured on the J314s.
  */
 #define DCP_HDMI_CONVERTER_OFF_MS	10000
 
