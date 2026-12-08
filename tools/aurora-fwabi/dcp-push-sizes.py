@@ -20,12 +20,8 @@ is needed, e.g.
 
     make ARCH=arm64 LLVM=1 O=BUILD drivers/gpu/drm/apple/iomfb_v27.o
 
-The interfaces with a method table of their own:
-
-    iomfb_v27.c    --interface 27.0 / 27.2 / 27.3  --table dcp_methods_27_0 / _2 / _3
-    iomfb_h17p.c   --interface 26.6.2              --table dcp_methods
-    iomfb_v13_3.c  --interface 13.5                --table dcp_methods
-    iomfb_v12_3.c  --interface 12.3                --table dcp_methods
+Each driver method table's source, table and interface are listed in
+dcp-fw-gen.py BINDINGS (e.g. iomfb_h17p.c, dcp_methods, 26.6.2-h17p).
 
 Usage: tools/aurora-fwabi/dcp-push-sizes.py BUILD [--source iomfb_v27.c]
        [--interface 27.2] [--table dcp_methods_27_2] [--work DIR]

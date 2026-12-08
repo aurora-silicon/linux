@@ -13,8 +13,8 @@ and how it is (or is not) produced:
   CANNOT     not derivable from a restore image; the reason column says why
 
 GENERATED is never asserted by hand: it comes from the generators' own
-bindings (gpu-fw-gen.py BINDINGS, the AVE/ANE facts files and the DCP 27.2
-table that dcp-fw-gen.py checks).
+bindings (gpu-fw-gen.py BINDINGS, the AVE/ANE facts files and the DCP method
+tables of dcp-fw-gen.py BINDINGS).
 
 Usage: tools/aurora-fwabi/inventory.py [--aura DIR] [--out FILE]
 """
@@ -49,7 +49,8 @@ def generated():
     for e in ave['builds']:
         syms.add(('drivers/media/platform/apple/ave/ave.h',
                   f"AVE_FW_TEXT_CRC_{e['soc'].upper()}_{e['build'].upper()}"))
-    syms.add(('drivers/gpu/drm/apple/iomfb_v27.c', 'dcp_methods_27_2'))
+    for source, table, _ in module('dcp-fw-gen').BINDINGS:
+        syms.add((f'drivers/gpu/drm/apple/{source}', table))
     paths.add('drivers/accel/ane/ane_fw_platform.c')
     return syms, paths
 
@@ -75,7 +76,7 @@ RULES = [
      r'(include/linux/soc/apple/display\.h|drivers/soc/apple/display-gate\.c|drivers/gpu/drm/apple/.*\.[ch])$',
      r'#define (\w*UUID\w*)\s+"',
      'COMPUTED', f'{OWNER}: identity stage emits the key; admitting it is a hardware-row call'),
-    ('DCP method tables', 'linux', r'drivers/gpu/drm/apple/iomfb_v[\w]+\.c$',
+    ('DCP method tables', 'linux', r'drivers/gpu/drm/apple/iomfb_\w+\.c$',
      r'static const struct dcp_method_entry (\w+)\[',
      'COMPUTED', f'{OWNER}: DCP stage on that release\'s kernelcache, then add the interface to dcp-fw-facts.json'),
     ('DCP firmware interface versions', 'linux', r'drivers/gpu/drm/apple/version_utils\.h$',

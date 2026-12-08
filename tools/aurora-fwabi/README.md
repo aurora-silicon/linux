@@ -17,8 +17,9 @@ that must fail.
   build CRC defines (`ave.h`) and build rows (`ave-drv.c`); the check also
   covers variants that carry their sizes in `.fw_text_size`/`.fw_data_size`.
 - `dcp-fw-gen.py`: `drivers/gpu/drm/apple/dcp-fw-facts.json` (method tags and
-  payload sizes per firmware interface) to a method shape table; the check
-  proves every tag in `iomfb_v27.c`'s 27.2 table is a method of that interface.
+  payload sizes per firmware interface) to a method shape table; `--all`
+  proves every tag of each driver method table (`BINDINGS`) is a method of
+  its interface.
 - `gpu-fw-gen.py`: `drivers/gpu/drm/asahi/gpu-fw-facts.json` (per firmware
   build and GPU: the 24-entry InitData allocation size table, the root
   version word, the main secondary kind) to Rust constants. The check binds
@@ -99,6 +100,7 @@ First run (27.2 facts, 46 call sites): 42 agree. The four that do not:
 | `iomfb_v12_3.c` | 12.3 (21E230) | `dcp_methods` | 24: 16 ok, 8 no-fact |
 | `iomfb_v13_3.c` | 13.5 (22G74) | `dcp_methods` | 25: 17 ok, 8 no-fact |
 | `iomfb_v14_7_tpl.c` | 14.7 (23H124, 23J30, 23J220) | `dcp_methods` | 24: 17 ok, 5 no-fact, 1 MISMATCH (`abort_swaps_dcp`, as on 27.x), 1 not-compiled |
+| `iomfb_v26_6_desktop.c` | 26.6.2 (25F84, 25G76, 25G83) | `dcp_methods` | 31: 27 ok, 4 not-in-table |
 | `iomfb_h17p.c` | 26.6.2-h17p (25F84, 25G76, 25G83) | `dcp_methods` | 45: 31 ok, 12 not-in-table, 2 not-compiled |
 | `iomfb_v27.c` | 27.0 (26A428) | `dcp_methods_27_0` | 46: 41 ok, 4 MISMATCH (the same four calls, 27.0 tags A408/A479), 1 not-in-table |
 | `iomfb_v27.c` | 27.2 (26B123, 26B131) | `dcp_methods_27_2` | 46: 42 ok, 4 MISMATCH (above) |
@@ -115,11 +117,13 @@ First run (27.2 facts, 46 call sites): 42 agree. The four that do not:
 - The SoC display driver of H17P (A18 Pro) numbers its SoC methods
   differently from every other SoC (its A030 is the others' A033, and so on
   through A041). An interface's methods are therefore the union of the other
-  SoCs' sets and the family set; H17P has its own interface (`-h17p`), which
-  `iomfb_h17p.c` uses. A build belongs to one interface in the facts file, so
-  the 27.x H17P sets are not in it. Checked against them separately, the
-  shared 27.2 table puts five SoC calls on different H17P methods:
-  `dcpep_setup_video_limits` (A027), `dcpep_pipe_cfg_031` (A033),
-  `dcpep_dfb_query` (A035), `dcpep_get_dfb_info` (A036) and
-  `dcpep_get_dfb_compression_info` (A037). That matters only if those calls
-  run on an H17P DCP with 27.x firmware.
+  SoCs' sets and the family set; H17P has its own interfaces (`-h17p`, with
+  `"soc": "H17P"`), and `iomfb_h17p.c` uses 26.6.2-h17p. A build is in one
+  interface per SoC group, so 25G83 is in both 26.6.2 and 26.6.2-h17p, and
+  the 27.x builds are in 27.0-h17p, 27.2-h17p and 27.3-h17p as well.
+  Checked against those, the shared 27.x tables put five SoC calls on
+  different H17P methods: `dcpep_setup_video_limits` (A027),
+  `dcpep_pipe_cfg_031` (A033), `dcpep_dfb_query` (A035), `dcpep_get_dfb_info`
+  (A036) and `dcpep_get_dfb_compression_info` (A037), and the 27.0/27.2 swap
+  submit is 4084 bytes there. No H17P DCP runs those tables today: T8140
+  stays on its pinned H17P backend whatever the firmware.
