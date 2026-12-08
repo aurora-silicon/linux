@@ -95,6 +95,7 @@ ASAHI_TESTS = {
     'nouveau-gp10x-boost-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('react-only-at-limit', 'drop-recovery',
                                    'sustained-at-base', 'step-while-idle',
+                                   'busy-by-achieved-clock',
                                    'drop-floor'), out()),
     'nouveau-gp10x-idle-mclk-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-disp-active-guard',

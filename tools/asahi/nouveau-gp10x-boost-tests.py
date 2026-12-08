@@ -32,8 +32,12 @@ def mutate(code, name):
         old = "\t\tcap = clk->base.boost_khz;"
         new = "\t\t/* mutated: rated boost ignored */"
     elif name == "step-while-idle":
-        old = "\t\tif (clk->cur_khz && clk->cur_khz + GP100_THERM_STEP_KHZ < ref_khz)\n\t\t\treturn;"
+        old = "\t\tif (clk->want_khz <= floor_khz || clk->want_khz < clk->cur_khz)\n\t\t\treturn;"
         new = "\t\t/* mutated: steps while idle */"
+    elif name == "busy-by-achieved-clock":
+        old = "\t\tif (clk->want_khz <= floor_khz || clk->want_khz < clk->cur_khz)\n\t\t\treturn;\n\t\tref_khz = clk->therm_cap_khz;"
+        new = ("\t\tref_khz = clk->therm_cap_khz;\n"
+               "\t\tif (clk->cur_khz && clk->cur_khz + GP100_THERM_STEP_KHZ < ref_khz)\n\t\t\treturn;")
     elif name == "drop-floor":
         old = "\t\t\t\t     : floor_khz;"
         new = "\t\t\t\t     : 0;"
@@ -72,6 +76,7 @@ struct gp100_clk {
 	int therm_throttle_c;
 	int therm_hyst_c;
 	u32 therm_cap_khz;
+	u32 want_khz;
 };
 """
 
@@ -81,6 +86,9 @@ HARNESS_TESTS = r"""
 #define BASE     3214000U
 #define BOOST    3467000U
 #define HWMAX    3492000U
+/* devfreq operating points: top 1721.25 MHz core, ~38 MHz apart. */
+#define TOP_OPP  3442500U
+#define OPP_STEP 75938U
 
 static struct gp100_clk mk(void)
 {
@@ -91,7 +99,8 @@ static struct gp100_clk mk(void)
 	c.base_gpc_khz = BASE;
 	c.base.base_khz = BASE;
 	c.base.boost_khz = BOOST;
-	c.cur_khz = HWMAX;
+	c.cur_khz = TOP_OPP;
+	c.want_khz = TOP_OPP;
 	c.therm_throttle_c = 83;
 	c.therm_hyst_c = 2;
 	return c;
@@ -132,23 +141,37 @@ static void test_therm_steps(void)
 	gp100_clk_update_therm_cap_locked(&c, 70);	/* never above HW max */
 	assert(c.therm_cap_khz == HWMAX);
 
-	/* Hot but idle (cap not binding): hold, never strand load at floor. */
-	c.cur_khz = 405000;
+	/* Hot but idle: hold, never strand the next load at the floor. */
+	c.want_khz = floor;
+	c.cur_khz = floor;
 	for (i = 0; i < 100; i++)
 		gp100_clk_update_therm_cap_locked(&c, 82);
 	assert(c.therm_cap_khz == HWMAX);
 
-	/* Running against the cap (within one step after PLL snapping). */
-	c.cur_khz = HWMAX - 20000;
+	/* Hot while devfreq ramps down on its own: hold. */
+	c.want_khz = 2000000;
+	c.cur_khz = 3000000;
+	gp100_clk_update_therm_cap_locked(&c, 82);
+	assert(c.therm_cap_khz == HWMAX);
+
+	/* Busy at the top operating point, cap above it: step. */
+	c.want_khz = TOP_OPP;
+	c.cur_khz = TOP_OPP;
 	gp100_clk_update_therm_cap_locked(&c, 82);
 	assert(c.therm_cap_khz == HWMAX - GP100_THERM_STEP_KHZ);
 
+	/* Busy, clock already an operating point below the cap: step again. */
+	c.cur_khz = TOP_OPP - OPP_STEP;
+	gp100_clk_update_therm_cap_locked(&c, 82);
+	assert(c.therm_cap_khz == HWMAX - 2 * GP100_THERM_STEP_KHZ);
+
 	/* A failed sensor read leaves the cap alone (planner fails safe). */
 	gp100_clk_update_therm_cap_locked(&c, -19);
-	assert(c.therm_cap_khz == HWMAX - GP100_THERM_STEP_KHZ);
+	assert(c.therm_cap_khz == HWMAX - 2 * GP100_THERM_STEP_KHZ);
 
 	/* Never below the lowest selectable operating point. */
 	for (i = 0; i < 200; i++) {
+		c.want_khz = TOP_OPP;
 		c.cur_khz = c.therm_cap_khz;
 		gp100_clk_update_therm_cap_locked(&c, 95);
 	}
@@ -165,7 +188,9 @@ static void test_therm_steps(void)
  * Closed loop against a first-order thermal model of a 2-slot cooler:
  * P = P_idle + k * f * V(f)^2, dT/dt = (P - G * (T - T_amb)) / C, 1 s ticks,
  * C = 400 J/C (about 1 kg of aluminium/copper heatsink).
- * The plant clock follows min(demand, therm_cap, sustained_cap).
+ * devfreq asks for the top operating point; the plant runs the highest
+ * operating point at or below min(that, therm_cap, sustained_cap), as the
+ * live driver reports.
  */
 static double plant_power(u32 khz)
 {
@@ -177,6 +202,16 @@ static double plant_power(u32 khz)
 	return 25.0 + 0.0662 * f * v * v;	/* ~153 W at 1733 MHz/1.05 V */
 }
 
+static u32 opp_at_or_below(u32 khz)
+{
+	u32 floor = gp100_clk_lowest_opp_khz(SPPLL0);
+	u32 opp = TOP_OPP;
+
+	while (opp > khz && opp >= floor + OPP_STEP)
+		opp -= OPP_STEP;
+	return opp > khz ? floor : opp;
+}
+
 static int run_loop(double g_w_per_c, int secs, double *t_peak, u32 *khz_end)
 {
 	struct gp100_clk c = mk();
@@ -185,13 +220,14 @@ static int run_loop(double g_w_per_c, int secs, double *t_peak, u32 *khz_end)
 	int s;
 
 	for (s = 0; s < secs; s++) {
-		u32 want = HWMAX;
 		u32 khz;
 
+		c.want_khz = TOP_OPP;
 		gp100_clk_update_therm_cap_locked(&c, (int)t);
-		khz = min(want, cap);
+		khz = min(c.want_khz, cap);
 		if (c.therm_cap_khz)
 			khz = min(khz, c.therm_cap_khz);
+		khz = opp_at_or_below(khz);
 		c.cur_khz = khz;
 		t += (plant_power(khz) - g_w_per_c * (t - 25.0)) / 400.0;
 		if (t > peak)
@@ -210,7 +246,7 @@ static void test_closed_loop(void)
 	/* Good airflow: equilibrium well below the limit, full rated boost. */
 	run_loop(4.0, 600, &peak, &khz);
 	assert(peak < 81.0);
-	assert(khz == BOOST);
+	assert(khz == opp_at_or_below(BOOST));
 
 	/* Starved airflow: hold below the rated limit, no cliff to SPPLL0. */
 	run_loop(1.9, 600, &peak, &khz);
@@ -236,6 +272,7 @@ def main():
                                                "drop-recovery",
                                                "sustained-at-base",
                                                "step-while-idle",
+                                               "busy-by-achieved-clock",
                                                "drop-floor"))
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)

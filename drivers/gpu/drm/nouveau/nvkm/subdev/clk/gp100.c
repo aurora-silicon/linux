@@ -207,6 +207,8 @@ struct gp100_clk {
 	int therm_throttle_c;
 	int therm_hyst_c;
 	u32 therm_cap_khz;
+	/* Last GPC clock asked for by devfreq or a manual pstate. */
+	u32 want_khz;
 
 	/* Staged request validated by calc() and re-planned under lock in prog(). */
 	bool staged_valid;
@@ -736,12 +738,14 @@ gp100_clk_update_therm_cap_locked(struct gp100_clk *clk, int temp_c)
 
 	if (temp_c >= soft_c) {
 		/*
-		 * Only a cap the GPC is running against sheds heat; a hot but
-		 * idle GPU keeps its cap so load is not stranded at the floor.
+		 * Step down only while the GPU is busy: something asked for
+		 * more than the lowest operating point and for at least the
+		 * clock it now runs at. A hot but idle GPU keeps its cap so
+		 * the next load is not stranded at the floor.
 		 */
-		ref_khz = clk->therm_cap_khz;
-		if (clk->cur_khz && clk->cur_khz + GP100_THERM_STEP_KHZ < ref_khz)
+		if (clk->want_khz <= floor_khz || clk->want_khz < clk->cur_khz)
 			return;
+		ref_khz = clk->therm_cap_khz;
 		clk->therm_cap_khz = (ref_khz > floor_khz + GP100_THERM_STEP_KHZ)
 				     ? ref_khz - GP100_THERM_STEP_KHZ
 				     : floor_khz;
@@ -2440,6 +2444,7 @@ gp100_clk_prog(struct nvkm_clk *base)
 	}
 	req_khz = clk->staged_req_khz;
 	clk->staged_valid = false;
+	clk->want_khz = req_khz;
 
 	ret = gp100_clk_plan_gpc_locked(clk, req_khz, &plan);
 	if (!ret)
@@ -2473,6 +2478,7 @@ gp100_clk_set_gpc_khz(struct nvkm_clk *base, u32 gpc2_khz, u32 *actual_khz)
 		return -EBUSY;
 	}
 
+	clk->want_khz = gpc2_khz;
 	ret = gp100_clk_plan_gpc_locked(clk, gpc2_khz, &plan);
 	if (!ret)
 		ret = gp100_clk_apply_plan_locked(clk, &plan, GP100_APPLY_AUTO);
