@@ -1771,8 +1771,9 @@ mod ta_mode_tests {
         }
     }
 
-    /// The variants of the builds T6041 admits: 25F84, 40-core 25G83, 32-core 25G83, and 26B123.
-    fn t6041_variants() -> [&'static Variant; 4] {
+    /// The variants of the builds T6041 admits: 25F84, 40-core 25G83, 32-core 25G83, 40-core
+    /// 26B123, and 32-core 26B123.
+    fn t6041_variants() -> [&'static Variant; 5] {
         let Firmware::Identified(builds) = crate::hw::t6041::CONFIG.firmware else {
             panic!("T6041 must identify its loaded firmware");
         };
@@ -1782,26 +1783,26 @@ mod ta_mode_tests {
             assert_eq!(full.compute, cut.compute);
             assert_eq!(full.programs, cut.programs);
         }
-        assert_eq!(builds[3].variant.ta_mode_1, builds[4].variant.ta_mode_1);
         [
             builds[0].variant,
             builds[1].variant,
             builds[2].variant,
             builds[3].variant,
+            builds[4].variant,
         ]
     }
 
-    /// The TA mode of the non-clustered T6041 builds (25F84, 40-core 25G83, and 26B123).
+    /// The TA mode of the non-clustered T6041 builds (25F84, 40-core 25G83, and 40-core 26B123).
     fn t6041_ta_mode_1() -> bool {
-        let [f84, g83_40, _, b123] = t6041_variants();
+        let [f84, g83_40, _, b123_40, _] = t6041_variants();
         assert_eq!(f84.ta_mode_1, g83_40.ta_mode_1);
-        assert_eq!(f84.ta_mode_1, b123.ta_mode_1);
+        assert_eq!(f84.ta_mode_1, b123_40.ta_mode_1);
         f84.ta_mode_1
     }
 
     #[test]
     fn policy_is_local_to_the_admitted_t6041_builds() {
-        let [f84, g83_40, g83_32, b123] = t6041_variants();
+        let [f84, g83_40, g83_32, b123_40, b123_32] = t6041_variants();
         let pro = selected(&crate::hw::t6040::CONFIG.firmware, [26, 6, 2]);
         let pro_b123 = selected(&crate::hw::t6040::CONFIG.firmware, [27, 2, 0]);
         assert_eq!(f84.compute, crate::g17::fw::compute::ComputeProgram::V25F84);
@@ -1815,34 +1816,41 @@ mod ta_mode_tests {
             assert_eq!(g83.registration, pro.registration);
         }
         // 26B123 runs 25F84's compute program with one firmware area.
-        assert_eq!(b123.compute, f84.compute);
-        assert!(!b123.split_firmware_area);
-        for max in [f84, g83_40, g83_32, b123] {
+        for b123 in [b123_40, b123_32] {
+            assert_eq!(b123.compute, f84.compute);
+            assert!(!b123.split_firmware_area);
+            assert!(b123.render_id_at_create);
+        }
+        for max in [f84, g83_40, g83_32, b123_40, b123_32] {
             assert_eq!(max.programs, RegisterPrograms::V25G83);
         }
-        // 25F84 and 40-core 25G83 keep TA mode 1; 32-core 25G83 tiles clustered with a heap that
-        // may fill the block table.
+        // 25F84 and 40-core 25G83/26B123 keep TA mode 1; 32-core 25G83/26B123 tile clustered
+        // with a heap that may fill the block table.
         assert!(f84.ta_mode_1);
         assert!(g83_40.ta_mode_1);
+        assert!(b123_40.ta_mode_1);
         assert!(!g83_32.ta_mode_1);
+        assert!(!b123_32.ta_mode_1);
         assert_eq!(
             g83_32.tvb_normal_blocks,
             crate::g17::fw::buffer::NORMAL_MAX_BLOCKS_FOUR_CLUSTERS,
         );
+        assert_eq!(
+            b123_32.tvb_normal_blocks,
+            crate::g17::fw::buffer::NORMAL_MAX_BLOCKS_FOUR_CLUSTERS,
+        );
         assert_eq!(g83_40.tvb_normal_blocks, crate::g17::fw::buffer::NORMAL_MAX_BLOCKS);
+        assert_eq!(b123_40.tvb_normal_blocks, crate::g17::fw::buffer::NORMAL_MAX_BLOCKS);
         assert_eq!(f84.tvb_normal_blocks, crate::g17::fw::buffer::NORMAL_MAX_BLOCKS);
         assert_eq!(pro.tvb_normal_blocks, crate::g17::fw::buffer::NORMAL_MAX_BLOCKS);
-        // 26B123 keeps 25F84's TA mode 1 and heap maximum.
-        assert!(b123.ta_mode_1);
-        assert_eq!(b123.tvb_normal_blocks, crate::g17::fw::buffer::NORMAL_MAX_BLOCKS);
         assert!(!pro.ta_mode_1);
         // The M4 Pro runs 26B123 with the M4 Max's 26B123 rules, but keeps TA mode 0.
-        assert_eq!(pro_b123.compute, b123.compute);
-        assert_eq!(pro_b123.split_firmware_area, b123.split_firmware_area);
-        assert_eq!(pro_b123.programs, b123.programs);
+        assert_eq!(pro_b123.compute, b123_40.compute);
+        assert_eq!(pro_b123.split_firmware_area, b123_40.split_firmware_area);
+        assert_eq!(pro_b123.programs, b123_40.programs);
         assert!(!pro_b123.ta_mode_1);
-        assert_eq!(pro_b123.tvb_normal_blocks, b123.tvb_normal_blocks);
-        assert_eq!(pro_b123.render_id_at_create, b123.render_id_at_create);
+        assert_eq!(pro_b123.tvb_normal_blocks, b123_40.tvb_normal_blocks);
+        assert_eq!(pro_b123.render_id_at_create, b123_40.render_id_at_create);
         assert!(!V25F84.ta_mode_1);
         assert!(!V25G83.ta_mode_1);
         assert!(!V26A428.ta_mode_1);
