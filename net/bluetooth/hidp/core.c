@@ -399,6 +399,60 @@ static int hidp_output_report(struct hid_device *hid, __u8 *data, size_t count)
 				      data, count);
 }
 
+static int hidp_set_protocol(struct hid_device *hid, unsigned char proto)
+{
+	struct hidp_session *session = hid->driver_data;
+	int ret;
+
+	if (atomic_read(&session->terminate))
+		return -EIO;
+
+	if (mutex_lock_interruptible(&session->report_mutex))
+		return -ERESTARTSYS;
+
+	/*
+	 * The handshake handler sets this; clear it first so a timeout or an
+	 * earlier SET_REPORT's success cannot read as this request's.
+	 */
+	session->output_report_success = 0;
+	set_bit(HIDP_WAITING_FOR_SEND_ACK, &session->flags);
+	ret = hidp_send_ctrl_message(session,
+				     HIDP_TRANS_SET_PROTOCOL | (proto & 0x0f),
+				     NULL, 0);
+	if (ret < 0)
+		goto err;
+
+	while (test_bit(HIDP_WAITING_FOR_SEND_ACK, &session->flags) &&
+	       !atomic_read(&session->terminate)) {
+		int res;
+
+		res = wait_event_interruptible_timeout(session->report_queue,
+			!test_bit(HIDP_WAITING_FOR_SEND_ACK, &session->flags)
+				|| atomic_read(&session->terminate),
+			10 * HZ);
+		if (res == 0) {
+			ret = -EIO;
+			goto err;
+		}
+		if (res < 0) {
+			ret = -ERESTARTSYS;
+			goto err;
+		}
+	}
+
+	if (!session->output_report_success) {
+		ret = -EIO;
+		goto err;
+	}
+
+	ret = 0;
+
+err:
+	clear_bit(HIDP_WAITING_FOR_SEND_ACK, &session->flags);
+	mutex_unlock(&session->report_mutex);
+	return ret;
+}
+
 static int hidp_raw_request(struct hid_device *hid, unsigned char reportnum,
 			    __u8 *buf, size_t len, unsigned char rtype,
 			    int reqtype)
@@ -408,6 +462,13 @@ static int hidp_raw_request(struct hid_device *hid, unsigned char reportnum,
 		return hidp_get_raw_report(hid, reportnum, buf, len, rtype);
 	case HID_REQ_SET_REPORT:
 		return hidp_set_raw_report(hid, reportnum, buf, len, rtype);
+	case HID_REQ_SET_PROTOCOL:
+		/*
+		 * HID core has no set_protocol hook, so a driver asks for one
+		 * through raw_request with the protocol (0 boot, 1 report) in
+		 * reportnum; buf and len are unused.
+		 */
+		return hidp_set_protocol(hid, reportnum);
 	default:
 		return -EIO;
 	}
