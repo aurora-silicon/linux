@@ -62,6 +62,11 @@ def build_source(mutation: str | None) -> str:
         new = "if (0 && !gp100_ram_wait_engines_idle(device, 2000)) {"
         assert old in ram_disp_and_park, "mutation target missing"
         ram_disp_and_park = ram_disp_and_park.replace(old, new, 1)
+    elif mutation == "drop-force-boot-mclk-lock":
+        old = "\tWRITE_ONCE(gr->idle_park_ready, false);\n\tmutex_unlock(&gr->mclk_lock);"
+        new = "\tmutex_unlock(&gr->mclk_lock);"
+        assert old in ram_disp_and_park, "mutation target missing"
+        ram_disp_and_park = ram_disp_and_park.replace(old, new, 1)
     elif mutation is not None:
         raise ValueError(f"unknown mutation: {mutation}")
 
@@ -488,6 +493,24 @@ static void test_park_unpark_transitions(void)
 	dev.hw.pmc_boot0 = 0xffffffff;
 	assert(gp100_ram_set_idle_park(&ram, false) == -ENODEV);
 	assert(gp100_ram_idle_park_supported(&ram) == false);
+
+	/*
+	 * Thermal-safety force boot MCLK: parks immediately even inside the
+	 * quiet window and permanently disables subsequent unparks.
+	 */
+	dev.hw.pmc_boot0 = 0x134000a1;
+	dev.hw.mclk_mhz = 5001;
+	gr.high_mhz = 5001;
+	gr.idle_park_ready = true;
+	gr.parked = false;
+	gr.last_active_jiffies = mock_jiffies;
+	assert(gp100_ram_force_boot_mclk(&ram) == 0);
+	assert(gr.parked == true);
+	assert(dev.hw.mclk_mhz == 403);
+	assert(gp100_ram_idle_park_supported(&ram) == false);
+	gp100_ram_idle_touch(&ram);
+	assert(gr.parked == true);
+	assert(dev.hw.mclk_mhz == 403);
 }
 
 int main(void)
