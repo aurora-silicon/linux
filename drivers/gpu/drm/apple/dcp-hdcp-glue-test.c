@@ -178,6 +178,7 @@ static void glue_session_supersede_retires_slot(struct kunit *test)
 	for (i = 0; i < 4; i++)
 		spin_lock_init(&slots[i].lock);
 
+	mutex_init(&g->h.lock);
 	spin_lock_init(&g->h.svc_lock);
 	init_waitqueue_head(&g->h.ev_wq);
 	g->h.wq = alloc_ordered_workqueue("hdcp-slot-test", 0);
@@ -219,14 +220,45 @@ static void glue_session_supersede_retires_slot(struct kunit *test)
 			}
 		}
 		KUNIT_ASSERT_NOT_NULL(test, s2);
-		if (round == 1)
+		if (round == 1) {
+			unsigned long now = jiffies;
+
+			/* Put the predecessor into an active ENABLED session. */
+			g->h.gen = 1;
+			g->h.link.relay = true;
+			g->h.link.sep = true;
+			dcp_hdcp_request(&g->h.link, true, 0, now);
+			KUNIT_ASSERT_TRUE(test, dcp_hdcp_open(&g->h.link, g->h.gen, now));
+			g->h.session_gen = g->h.gen;
+			KUNIT_EXPECT_EQ(test,
+					dcp_hdcp_auth_done(&g->h.link, g->h.session_gen, 0, now),
+					DCP_HDCP_NONE);
+			KUNIT_ASSERT_EQ(test, dcp_hdcp_property(&g->h.link),
+					DRM_MODE_CONTENT_PROTECTION_ENABLED);
+			KUNIT_ASSERT_FALSE(test, dcp_hdcp_open(&g->h.link, g->h.gen, now));
 			g->h.session = g->h.hdcp2;
+			g->h.closed = false;
+		}
 		sess_ops->init(s2, "dcpdptx-hdcp-auth-session",
 			       "AppleDCPDPTXHDCP2Controller", 0);
 		KUNIT_EXPECT_FALSE(test, dcp_hdcp_is_hdcp1(&g->h, s2));
 		if (round == 1) {
+			unsigned long now = jiffies;
+
 			KUNIT_EXPECT_NULL(test, g->h.session);
 			KUNIT_EXPECT_TRUE(test, g->h.closed);
+			/* Superseding drops ENABLED -> DESIRED and bumps gen. */
+			KUNIT_EXPECT_EQ(test, g->h.link.state, DCP_HDCP_DESIRED);
+			KUNIT_EXPECT_EQ(test, dcp_hdcp_property(&g->h.link),
+					DRM_MODE_CONTENT_PROTECTION_DESIRED);
+			KUNIT_EXPECT_EQ(test, g->h.gen, 2u);
+			KUNIT_EXPECT_TRUE(test, dcp_hdcp_open(&g->h.link, g->h.gen, now));
+			KUNIT_EXPECT_EQ(test, g->h.link.state, DCP_HDCP_AUTH);
+			KUNIT_EXPECT_EQ(test, g->h.link.generation, 2u);
+			/* A late auth result from the superseded generation is ignored. */
+			KUNIT_EXPECT_EQ(test, dcp_hdcp_auth_done(&g->h.link, 1, 0, now),
+					DCP_HDCP_NONE);
+			KUNIT_EXPECT_EQ(test, g->h.link.state, DCP_HDCP_AUTH);
 		}
 	}
 	flush_workqueue(g->h.wq);

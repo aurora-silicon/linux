@@ -652,6 +652,23 @@ static bool dcp_hdcp_is_hdcp1(struct dcp_hdcp *h, struct apple_epic_service *ser
 }
 
 /*
+ * Drop an active session from the link policy and advance the generation so a
+ * late authentication result cannot match a renewal, then tear down encryption
+ * and republish the Content Protection property.
+ */
+static void dcp_hdcp_session_drop(struct dcp_hdcp *h)
+{
+	enum dcp_hdcp_action action;
+
+	mutex_lock(&h->lock);
+	action = dcp_hdcp_closed(&h->link, h->session_gen, jiffies);
+	h->gen++;
+	mutex_unlock(&h->lock);
+	wake_up_all(&h->ev_wq);
+	dcp_hdcp_apply(h, action == DCP_HDCP_NONE ? DCP_HDCP_TEARDOWN : action);
+}
+
+/*
  * DCP announces one session per protocol version on each link-up without
  * always tearing down the previous channels on classic AFK endpoints. Track
  * the latest session for HDCP 1.x and HDCP 2.2 separately so each new
@@ -697,12 +714,10 @@ static void dcp_hdcp_session_init(struct apple_epic_service *service,
 		h->hdcp2_channel = service->channel;
 	}
 	spin_unlock_irqrestore(&h->svc_lock, flags);
+	if (was_active)
+		dcp_hdcp_session_drop(h);
 	if (old)
 		afk_service_retire_channel(old, old_channel);
-	if (was_active) {
-		wake_up_all(&h->ev_wq);
-		dcp_hdcp_apply(h, DCP_HDCP_TEARDOWN);
-	}
 	if (hdcp1)
 		dev_dbg(h->dcp->dev, "HDCP: HDCP 1.x session announced, declined\n");
 }
@@ -791,10 +806,8 @@ static void dcp_hdcp_session_teardown(struct apple_epic_service *service)
 		h->session = NULL;
 	}
 	spin_unlock_irqrestore(&h->svc_lock, flags);
-	if (ours) {
-		wake_up_all(&h->ev_wq);
-		dcp_hdcp_apply(h, DCP_HDCP_TEARDOWN);
-	}
+	if (ours)
+		dcp_hdcp_session_drop(h);
 }
 
 static void dcp_hdcp_relay_work(struct work_struct *work)
