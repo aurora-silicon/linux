@@ -17,6 +17,7 @@
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_atomic_uapi.h>
 #include <drm/drm_blend.h>
+#include <drm/drm_drv.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_gem_dma_helper.h>
@@ -592,15 +593,39 @@ static void dcp_indicator_restore_active(struct apple_dcp *dcp)
 	ci->state.request.mask = ci->active_mask;
 }
 
-int apple_dcp_capture_indicator_set(struct device *dev, enum apple_dcp_capture_kind kind,
-				   bool on)
+/*
+ * Whether a CRTC of this DRM device other than @own is enabled. Takes each
+ * CRTC lock in turn, so call it without ctl.
+ */
+static bool dcp_other_display_lit(struct drm_device *drm, struct drm_crtc *own)
+{
+	struct drm_crtc *crtc;
+	bool lit = false;
+
+	drm_for_each_crtc(crtc, drm) {
+		if (crtc == own)
+			continue;
+		drm_modeset_lock(&crtc->mutex, NULL);
+		lit = crtc->state && crtc->state->active;
+		drm_modeset_unlock(&crtc->mutex);
+		if (lit)
+			break;
+	}
+	return lit;
+}
+
+static int dcp_capture_set(struct device *dev, enum apple_dcp_capture_kind kind, bool on,
+			   bool desktop_ok)
 {
 	struct dcp_ind_presentation request;
 	struct dcp_camera_indicator *ci;
+	struct drm_device *drm = NULL;
+	struct drm_crtc *own = NULL;
 	struct apple_dcp *dcp;
 	unsigned int bit;
 	unsigned long deadline, now;
 	long waited;
+	bool lit;
 	int ret;
 
 	switch (kind) {
@@ -654,10 +679,44 @@ int apple_dcp_capture_indicator_set(struct device *dev, enum apple_dcp_capture_k
 			ret = ci->state.state == DCP_IND_OFF ? -ENODEV : 0;
 		}
 		if (ret) {
+			/* The internal panel is off. */
+			dcp_indicator_restore_active(dcp);
+			if (!desktop_ok)
+				return ret;
+			drm = ci->plane->dev;
+			drm_dev_get(drm);
+			own = dcp->crtc ? &dcp->crtc->base : NULL;
+		}
+		deadline = ci->deadline;
+	}
+
+	if (drm) {
+		lit = dcp_other_display_lit(drm, own);
+		drm_dev_put(drm);
+		if (!dcp_ind_desktop_admits(true, lit))
+			return -ENODEV;
+		/*
+		 * Admit it like a capture that started before the blank: its
+		 * demand is kept, and the panel draws the indicator in its
+		 * first frame when it lights again.
+		 */
+		guard(mutex)(&ci->ctl);
+		if (!ci->plane)
+			return -ENODEV;
+		if (ci->active_mask & bit)
+			return -EBUSY;
+		ci->active_mask |= bit;
+		dcp_indicator_restore_active(dcp);
+		scoped_guard(spinlock_irqsave, &ci->lock)
+			ret = ci->state.state == DCP_IND_OFF ? 0 : -EAGAIN;
+		if (ret) {
+			/* The panel lit meanwhile: admission needs its present. */
+			ci->active_mask &= ~bit;
 			dcp_indicator_restore_active(dcp);
 			return ret;
 		}
-		deadline = ci->deadline;
+		dev_dbg(dev, "capture source %d admitted with the internal panel off\n", kind);
+		return 0;
 	}
 
 	/* Swap completion and a deferred commit must be able to take their locks. */
@@ -676,7 +735,32 @@ int apple_dcp_capture_indicator_set(struct device *dev, enum apple_dcp_capture_k
 	dev_warn_ratelimited(dev, "capture indicator refused source %d: %d\n", kind, ret);
 	return ret;
 }
+
+/*
+ * Old contract: @on admits only once the internal panel confirmed the
+ * indicator (0) and refuses with -ENODEV while that panel is off.
+ */
+int apple_dcp_capture_indicator_set(struct device *dev, enum apple_dcp_capture_kind kind,
+				   bool on)
+{
+	return dcp_capture_set(dev, kind, on, false);
+}
 EXPORT_SYMBOL_GPL(apple_dcp_capture_indicator_set);
+
+/*
+ * Admit a new capture; stop it with apple_dcp_capture_indicator_set(..., false).
+ * Returns 0 once the internal panel confirmed the indicator. While the
+ * internal panel is off, returns 0 as well when another display is lit: the
+ * user works there and the desktop shows its own indicator on it, and the
+ * internal panel carries the kernel's in its first frame when it lights
+ * again. With no display lit, nobody could see any indicator: -ENODEV.
+ * Other refusals as for apple_dcp_capture_indicator_set().
+ */
+int apple_dcp_capture_start(struct device *dev, enum apple_dcp_capture_kind kind)
+{
+	return dcp_capture_set(dev, kind, true, true);
+}
+EXPORT_SYMBOL_GPL(apple_dcp_capture_start);
 
 static struct dcp_ind_presentation dcp_indicator_frame_presentation(struct drm_framebuffer *fb)
 {
