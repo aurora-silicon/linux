@@ -892,7 +892,7 @@ static void dcp_report_swap_complete(struct apple_dcp *dcp, u32 id, ktime_t now,
 			if (dcp->boot_scanout_reserved)
 				apple_mcc_boot_scanout_retired(dcp->dev->of_node);
 		}
-		retire = iomfb_present_complete_h17p(dcp);
+		retire = iomfb_present_complete_h17p(dcp, shown);
 	}
 #endif
 #if DCP_FW_DESKTOP_26(DCP_FW_VER)

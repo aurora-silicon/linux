@@ -16,7 +16,6 @@
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
 #include <linux/sizes.h>
-#include <linux/soc/apple/display.h>
 #include <linux/sort.h>
 #include <linux/suspend.h>
 #include <linux/sysfs.h>
@@ -1012,8 +1011,6 @@ static int apple_isp_probe(struct platform_device *pdev)
 	isp->capture_indicator_required =
 		of_property_present(dev->of_node, "apple,camera-indicator");
 	isp->dcp_np = apple_isp_indicator_node(dev);
-	isp->capture_indicator_unsupported = isp->dcp_np &&
-		apple_dcp_camera_indicator_unsupported(isp->dcp_np);
 	platform_set_drvdata(pdev, isp);
 	dev_set_drvdata(dev, isp);
 

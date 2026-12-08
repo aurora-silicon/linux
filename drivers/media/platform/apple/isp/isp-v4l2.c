@@ -1276,7 +1276,7 @@ static int isp_v4l2_open(struct file *file)
 	int ret;
 
 	ret = v4l2_fh_open(file);
-	if (!ret && isp->capture_indicator_unsupported)
+	if (!ret && apple_isp_indicator_unsupported(isp))
 		dev_warn(isp->dev, "privacy indicator unavailable on this display path\n");
 
 	return ret;
