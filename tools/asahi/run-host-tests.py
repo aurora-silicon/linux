@@ -1139,6 +1139,7 @@ SUITES = [
     ('fwabi-dcp-push-sizes-fact-size', FWABI, ['python3', '-I', '-B', 'dcp-push-sizes-tests.py', '--mutation', 'fact-size'], KILL),
     ('fwabi-dcp-push-sizes-unmapped', FWABI, ['python3', '-I', '-B', 'dcp-push-sizes-tests.py', '--mutation', 'unmapped'], KILL),
     ('fwabi-dcp-push-sizes-drop-record', FWABI, ['python3', '-I', '-B', 'dcp-push-sizes-tests.py', '--mutation', 'drop-record'], KILL),
+    ('fwabi-dcp-push-sizes-drop-function', FWABI, ['python3', '-I', '-B', 'dcp-push-sizes-tests.py', '--mutation', 'drop-function'], KILL),
     ('fwabi-inventory', FWABI, ['python3', '-I', '-B', 'inventory-tests.py']),
     ('fwabi-facts-update', FWABI, ['python3', '-I', '-B', 'facts-update-tests.py']),
     ('fwabi-facts-update-overwrite', FWABI, ['python3', '-I', '-B', 'facts-update-tests.py', '--mutation', 'overwrite'], KILL),

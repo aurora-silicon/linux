@@ -107,7 +107,10 @@ First run (27.2 facts, 46 call sites): 42 agree. The four that do not:
   methods (39 of 171 in 12.3, 45 of 192 in 13.5); the facts list them with
   null sizes rather than guess, so the method-table check still covers them.
 - not-compiled: the call sits in a function the compiler drops, so it is not
-  in the object; it is listed, never compared.
+  in the object; it is listed on stderr, never compared. A call whose
+  enclosing function the object does define but whose record is missing is a
+  read-back error, not not-compiled. On 26.6.2-h17p the two are
+  `iomfb_last_client_close()` and `iomfb_abort_swaps_dcp()`.
 - The SoC display driver of H17P (A18 Pro) numbers its SoC methods
   differently from every other SoC (its A030 is the others' A033, and so on
   through A041). An interface's methods are therefore the union of the other
