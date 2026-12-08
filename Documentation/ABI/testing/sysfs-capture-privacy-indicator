@@ -9,9 +9,11 @@ Description:
 		kernel
 			The device delivers no sample until the kernel has
 			confirmed its indicator on the built-in panel, and keeps
-			the indicator for as long as it captures. When the panel
-			cannot show the indicator, opening or starting the
-			capture fails instead.
+			the indicator in every frame the panel shows for as long
+			as it captures: while the panel is powered down nothing
+			is shown at all, and the first frame after it lights
+			again carries the indicator. When the panel cannot show
+			the indicator, starting the capture fails instead.
 		none
 			The device captures without the kernel's indicator.
 
