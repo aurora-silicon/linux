@@ -1814,7 +1814,7 @@ gp100_ram_boot_mclk(struct nvkm_ram *ram)
 						       true, &rb_pll_ok);
 		if (!rb_pll_ok || !rb_train_ok) {
 			nvkm_error(subdev,
-				   "ram: rollback to %u MHz had warnings (pll_ok=%d train_ok=%d); releasing FB pause\n",
+				   "ram: rollback to %u MHz failed (pll_ok=%d train_ok=%d); releasing FB pause and aborting probe\n",
 				   mclk_before, rb_pll_ok, rb_train_ok);
 		}
 		final_200 = s.r200;
@@ -1828,7 +1828,7 @@ gp100_ram_boot_mclk(struct nvkm_ram *ram)
 		nvkm_error(subdev, "ram: FB_PAUSE release ACK timeout\n");
 		return -ETIMEDOUT;
 	}
-	if ((!pll_ok || !train_ok) && !rb_pll_ok)
+	if ((!pll_ok || !train_ok) && (!rb_pll_ok || !rb_train_ok))
 		return -EIO;
 
 	mclk_after = gp100_ram_measure_mclk_mhz(device);
