@@ -1100,6 +1100,14 @@
    "verdict": "MATCH"
   },
   {
+   "builds": [],
+   "file": "drivers/accel/ane/ane_fw_platform.c",
+   "kind": "ane-pin",
+   "name": "ane_t8152_code_26a434",
+   "value": "c1333551d2eb80a0ebe21847bc3450256b6f9c2b72b7ea33ef9e414a753e0a44",
+   "verdict": "LOADED-NOSHAPE"
+  },
+  {
    "builds": [
     "25G83"
    ],
