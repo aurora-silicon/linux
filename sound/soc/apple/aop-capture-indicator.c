@@ -26,14 +26,14 @@ int apple_aop_hpai_pcm_owner(struct device *dev, struct snd_pcm *pcm);
  */
 int apple_aop_lpai_indicator_set(struct device *dev, bool on)
 {
-	return apple_dcp_capture_gate_of(dev, "apple,lpai-indicator",
-					 APPLE_DCP_CAPTURE_LP_MIC, on);
+	return aop_capture_gate(dev, "apple,lpai-indicator",
+				APPLE_DCP_CAPTURE_LP_MIC, on);
 }
 
 int apple_aop_hpai_indicator_set(struct device *dev, bool on)
 {
-	return apple_dcp_capture_gate_of(dev, "apple,hpai-indicator",
-					 APPLE_DCP_CAPTURE_HQ_MIC, on);
+	return aop_capture_gate(dev, "apple,hpai-indicator",
+				APPLE_DCP_CAPTURE_HQ_MIC, on);
 }
 
 /*

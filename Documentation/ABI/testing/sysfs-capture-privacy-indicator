@@ -12,8 +12,13 @@ Description:
 			the indicator in every frame the panel shows for as long
 			as it captures: while the panel is powered down nothing
 			is shown at all, and the first frame after it lights
-			again carries the indicator. When the panel cannot show
-			the indicator, starting the capture fails instead.
+			again carries the indicator. Starting a camera
+			capture while the panel cannot show the indicator
+			fails. A microphone capture started while the panel
+			is powered down is admitted only while another
+			display is lit, and the panel carries its indicator
+			from its first frame once it lights; with no display
+			lit, starting it fails.
 		none
 			The device captures without the kernel's indicator.
 
@@ -48,3 +53,20 @@ Description:
 		(apple,camera-indicator, apple,hpai-indicator,
 		apple,lpai-indicator) and that display declares an indicator
 		surface.
+
+What:		/sys/class/sound/pcmC<card>D<device>c/capture_active
+Date:		December 2026
+Contact:	linux-sound@vger.kernel.org
+Description:
+		Read-only. Present next to capture_privacy_indicator on the
+		Apple AOP microphone PCMs. Reads 1 from the moment the
+		microphone is admitted to capture until the firmware has
+		confirmed it stopped, and 0 otherwise, whichever client
+		opened the PCM (a sound server or raw ALSA). Use poll(2)
+		with POLLPRI to wait for changes, then seek to the start of
+		the file and read again.
+
+		The kernel draws its indicator on the built-in panel only. A
+		desktop that shows its own microphone indicator on other
+		displays can follow this file, so captures that bypass the
+		sound server are shown there too.
