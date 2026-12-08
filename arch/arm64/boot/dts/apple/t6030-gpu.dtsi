@@ -94,6 +94,7 @@
 
 		/* No apple,cs-opp, apple,afr-opp or CS/AFR leak coefficients: this GPU has no CS or AFR domain. */
 		operating-points-v2 = <&gpu_opp>;
+		#cooling-cells = <2>;
 
 		apple,min-sram-microvolt = <810000>;
 		apple,perf-base-pstate = <1>;

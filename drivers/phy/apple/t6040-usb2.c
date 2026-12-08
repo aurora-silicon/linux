@@ -423,6 +423,7 @@ struct t6040_usb2_phy {
 	bool usb3_tunnel_req;	/* the router carries USB3 for the controller */
 	bool cio_sleep;		/* CIO went down for a system sleep, until the next mux set */
 	bool usb2_first;	/* USB2 went off in CIO: power it before the next reset release */
+	bool usb2_cold;		/* USB2 lost power with the SoC: the same, on any port */
 	bool usb2_early;	/* reset_deassert powered USB2 and power_on has not taken it over */
 
 	/* A sleep with the host kept, see apple_t6040_atcphy_sleep_prepare() */
@@ -649,8 +650,11 @@ static int t6040_usb2_power_on(struct phy *phy)
 	if (tphy->mode != PHY_MODE_USB_HOST && tphy->mode != PHY_MODE_USB_DEVICE)
 		return -EINVAL;
 	if (tphy->powered) {
-		/* USB2 the reset release powered early is the PHY core's from here. */
-		tphy->usb2_early = false;
+		/* The PHY core has taken over the power-on for this start. */
+		if (tphy->usb2_early) {
+			tphy->usb2_early = false;
+			tphy->usb2_cold = false;
+		}
 		return 0;
 	}
 
@@ -658,6 +662,7 @@ static int t6040_usb2_power_on(struct phy *phy)
 	if (ret)
 		return ret;
 	tphy->powered = true;
+	tphy->usb2_cold = false;
 	/*
 	 * The controller's reset released and USB2 came up, which is all that
 	 * keeping a host through a sleep needs to work again at its wake.
@@ -3553,7 +3558,7 @@ static int t6040_usb2_reset_deassert(struct reset_controller_dev *rcdev,
 	 * the power_on that dwc3_core_init() makes after its soft reset then
 	 * finds it powered.
 	 */
-	if (tphy->usb2_first && tphy->cio_up && !tphy->powered &&
+	if (((tphy->usb2_first && tphy->cio_up) || tphy->usb2_cold) && !tphy->powered &&
 	    (tphy->mode == PHY_MODE_USB_HOST || tphy->mode == PHY_MODE_USB_DEVICE)) {
 		ret = t6040_usb2_on_locked(tphy);
 		if (ret)
@@ -3561,7 +3566,9 @@ static int t6040_usb2_reset_deassert(struct reset_controller_dev *rcdev,
 		tphy->powered = true;
 		tphy->usb2_early = true;
 		tphy->sleep_no_keep = false;
-		dev_dbg(tphy->dev, "USB2 up before the controller's start on the CIO port\n");
+		/* Keep the cold state until the PHY core takes over the power-on. */
+		dev_dbg(tphy->dev, "USB2 up before the controller's start %s\n",
+			tphy->usb2_cold ? "after power loss" : "on the CIO port");
 	}
 	tphy->usb2_first = false;
 	ret = t6040_dwc3_reset_release_locked(tphy);
@@ -3977,6 +3984,7 @@ int apple_t6040_atcphy_sleep_power_up(struct phy *usb2_phy)
 		tphy->sleep_ret = ret;
 		return ret;
 	}
+	tphy->usb2_cold = false;
 	tphy->sleep_down = false;
 	tried = t6040_sleep_wake_usb3(tphy);
 	if (tried) {
@@ -4067,6 +4075,13 @@ static void __maybe_unused t6040_power_lost(struct t6040_usb2_phy *tphy)
 	t6040_recovery_power_lost(&tphy->recovery);
 	tphy->shutdown_failed = false;
 	WRITE_ONCE(tphy->fw_live, false);
+	/*
+	 * Nor does USB2 run as the boot loader leaves it at boot: the next
+	 * controller start powers it before the core's soft reset, which
+	 * otherwise times out (t6040_usb2_reset_deassert()). A host kept
+	 * through the sleep has it powered at its wake instead.
+	 */
+	tphy->usb2_cold = true;
 }
 
 #ifdef CONFIG_HIBERNATION
@@ -4076,7 +4091,7 @@ static int t6040_phy_count(struct phy *phy)
 }
 
 /*
- * Resume from disk is a cold boot: the PHY, its coprocessor and the
+ * Resume from disk through a boot: the PHY, its coprocessor and the
  * pipehandler come back reset, while this driver's state comes from the
  * image.  Before the image its consumers gave it back: the sleep hook
  * unbinds dwc3 (USB2/USB3 phys powered off, controller reset asserted),
@@ -4102,6 +4117,15 @@ static int t6040_usb2_restore_early(struct device *dev)
 	if (!tphy)
 		return 0;
 	guard(mutex)(&tphy->lock);
+	/*
+	 * The kernel that wrote the image loaded it again (test_resume): the PHY
+	 * kept its power and its state, and the hardware matches this driver's,
+	 * as after a sleep that the firmware did not take the SoC through.
+	 */
+	if (!pm_hibernate_restored_cold()) {
+		WRITE_ONCE(tphy->sleep_back, tphy->sleep_down);
+		return 0;
+	}
 	if (tphy->powered || tphy->usb3_on || tphy->dwc3_running ||
 	    t6040_phy_count(tphy->dp))
 		dev_warn(dev,
@@ -4148,7 +4172,8 @@ static int t6040_usb2_restore(struct device *dev)
 	if (!tphy || IS_ERR_OR_NULL(tphy->rtk))
 		return 0;
 	guard(mutex)(&tphy->lock);
-	if (!apple_rtkit_is_running(tphy->rtk))
+	/* Without a boot behind the restore the session is still the one this kernel runs. */
+	if (!pm_hibernate_restored_cold() || !apple_rtkit_is_running(tphy->rtk))
 		return 0;
 	ret = apple_rtkit_reinit(tphy->rtk);
 	dev_info(dev, "restore: USB3 coprocessor RTKit reset: %d\n", ret);

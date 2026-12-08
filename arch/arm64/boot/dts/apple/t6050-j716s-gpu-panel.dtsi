@@ -21,3 +21,14 @@
 		adj-height-mm = <216>;
 	};
 };
+
+/*
+ * Suspend-to-idle keeps the GPU firmware running (the driver stops it only for
+ * a firmware sleep), so GFX, the power domain of sgx and both GFX mailboxes,
+ * must stay on: power-cycled under running firmware in a noirq step, it crashed
+ * both coprocessors on a J716s. The J714s and K116s set the same in their sleep
+ * trees; the J716s has none.
+ */
+&ps_gfx {
+	apple,always-on;
+};

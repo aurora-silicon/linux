@@ -347,6 +347,9 @@ static void dcp_external_stamp_submit(struct apple_dcp *dcp, struct dcp_swap_v27
 {
 	if (dcp_external_swap_stamps(dcp) && swap->timestamp[1])
 		swap->timestamp[0] = swap->timestamp[4] = swap->timestamp[6] = dcp_swap_time();
+	if (trace_iomfb_swap_stamps_v27_enabled())
+		trace_iomfb_swap_stamps_v27(dcp, swap->swap_id, dcp_swap_time(),
+					    swap->timestamp);
 }
 
 /*
@@ -889,7 +892,7 @@ static void dcp_report_swap_complete(struct apple_dcp *dcp, u32 id, ktime_t now,
 			if (dcp->boot_scanout_reserved)
 				apple_mcc_boot_scanout_retired(dcp->dev->of_node);
 		}
-		retire = iomfb_present_complete_h17p(dcp);
+		retire = iomfb_present_complete_h17p(dcp, shown);
 	}
 #endif
 #if DCP_FW_DESKTOP_26(DCP_FW_VER)
@@ -917,8 +920,12 @@ static void dcp_report_swap_complete(struct apple_dcp *dcp, u32 id, ktime_t now,
 #endif
 		dcp_drm_crtc_page_flip(dcp, now);
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
-		if (shown && dcp_v27_idle_cache_supported(dcp))
-			iomfb_v27_idle_cache_on_displayed(dcp);
+		if (shown) {
+			if (dcp_v27_idle_cache_supported(dcp))
+				iomfb_v27_idle_cache_on_displayed(dcp);
+			if (dcp_v27_blm_settle_supported(dcp))
+				iomfb_v27_blm_on_displayed(dcp);
+		}
 #endif
 	}
 	if (READ_ONCE(dcp->crc_enabled)) {
@@ -976,6 +983,27 @@ static void dcpep_cb_swap_complete(struct apple_dcp *dcp,
 
 #if DCP_FW_H17(DCP_FW_VER)
 	shown = resp->unkbool;
+#endif
+#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+	if (trace_iomfb_swap_complete_v27_enabled()) {
+		/*
+		 * Only what the firmware filled in: SwapCompleteData when its
+		 * null flag is clear, the first SwapInfoBlob when the count
+		 * says there are 1 to 8.  The rest of the record is DCP buffer
+		 * memory left from earlier messages.
+		 */
+		u32 count = get_unaligned(&resp->swap_info_count);
+		bool data = !resp->swap_data_null;
+
+		trace_iomfb_swap_complete_v27(dcp, resp->swap_id, dcp_swap_time(),
+					      shown, data,
+					      data ? get_unaligned(&resp->displayed_data) : 0,
+					      data ? resp->notify_displayed : 0,
+					      count, resp->completion_flag,
+					      count >= 1 &&
+					      count <= ARRAY_SIZE(resp->swap_info) ?
+					      resp->swap_info[0] : NULL);
+	}
 #endif
 	dcp_swap_complete_id(dcp, resp->swap_id, shown);
 }
@@ -1319,6 +1347,13 @@ static bool dcpep_map_piodma(struct apple_dcp *dcp,
 		.dva = memdesc->dva,
 	};
 #elif DCP_FW_DESKTOP_26(DCP_FW_VER)
+	/*
+	 * Tracked as on H17P: a buffer released, or a session dropped after a
+	 * resume from disk, must not leave its piodma translation behind, or
+	 * the next mapping at the same address fails with -EEXIST.
+	 */
+	memdesc->piodma_mapped = true;
+
 	/* the desktop 26.x reply echoes the buffer index too */
 	*resp = (struct DCP_FW_NAME(dcp_map_buf_resp)) {
 		.buffer = req->buffer,
@@ -1371,7 +1406,7 @@ static bool dcpep_unmap_piodma(struct apple_dcp *dcp,
 	if (!test_bit(request->buffer, dcp->memdesc_map) || !memdesc->buf ||
 	    !dcp->iommu_dom)
 		goto not_mapped;
-#if DCP_FW_H17(DCP_FW_VER)
+#if DCP_FW_H17(DCP_FW_VER) || DCP_FW_DESKTOP_26(DCP_FW_VER)
 	if (!memdesc->piodma_mapped)
 		goto not_mapped;
 #endif
@@ -1508,8 +1543,9 @@ static u8 dcpep_cb_release_mem_desc(struct apple_dcp *dcp, u32 *mem_desc_id)
 	 * the allocator.  The firmware is expected to unmap piodma first, but
 	 * if it releases a descriptor without doing so we would hand the pages
 	 * back while the DART still resolves them -- the display engine would
-	 * then read whoever owns them next.  Only the H17P map_piodma handler
-	 * sets piodma_mapped, so older firmware is unaffected.
+	 * then read whoever owns them next.  The H17P and desktop 26.x
+	 * map_piodma handlers set piodma_mapped, so older firmware is
+	 * unaffected.
 	 */
 	if (memdesc->piodma_mapped) {
 		dev_warn(dcp->dev,
@@ -1754,21 +1790,14 @@ static u8 dcpep_cb_prop_start(struct apple_dcp *dcp, u32 *length)
 		return false;
 	}
 
-#if DCP_FW_H17(DCP_FW_VER)
 	/*
-	 * This length comes straight off the wire.  A bogus value would turn
-	 * the allocation below into a multi-gigabyte GFP_KERNEL request.
-	 * Property blobs are a few KiB, so bound it.
+	 * This length comes straight off the wire: bound the allocation below. A TV's mode list
+	 * runs past 1 MiB (1154305 bytes for a Samsung 4K144 TV), so the bound is the shared one.
 	 */
-	if (*length == 0 || *length > SZ_1M) {
-		dev_warn(dcp->dev, "rejecting %u byte property transfer\n",
-			 *length);
+	if (!dcp_property_size_valid(*length)) {
+		dev_warn(dcp->dev, "rejecting %u byte property transfer\n", *length);
 		return false;
 	}
-#endif
-
-	if (!dcp_property_size_valid(*length))
-		return false;
 
 	dcp->chunks.modes_generation = dcp_modes_transfer_begin(dcp);
 	dcp->chunks.length = *length;
@@ -2716,6 +2745,7 @@ void DCP_FW_NAME(iomfb_poweron)(struct apple_dcp *dcp)
 #endif
 	dev_info(dcp->dev, "dcp_poweron() starting\n");
 	WRITE_ONCE(dcp->pipe_off, false);
+	WRITE_ONCE(dcp->pipe_off_since_start, false);
 #if DCP_FW_H17(DCP_FW_VER)
 	if (dcp_is_ext26(dcp))
 		return; /* Native26 publishes A473 only after a successful A413. */
@@ -2992,6 +3022,44 @@ int DCP_FW_NAME(iomfb_system_power)(struct apple_dcp *dcp, bool on)
 	dcp_set_power_state(dcp, DCP_POWER_OOB, &req, complete_set_powerstate, cookie);
 
 	left = wait_for_completion_timeout(&cookie->done, msecs_to_jiffies(1000));
+	kref_put(&cookie->refcount, release_wait_cookie);
+
+	return left ? 0 : -ETIMEDOUT;
+}
+#endif
+
+#if DCP_FW_VER == DCP_FW_VERSION(13, 3, 0)
+DCP_THUNK_IN(dcp_unnamed_500, dcpep_unnamed_500, u32);
+
+static void dcp_s2r_500_done(struct apple_dcp *dcp, void *out, void *cookie)
+{
+	struct dcp_wait_cookie *wait = cookie;
+
+	complete(&wait->done);
+	kref_put(&wait->refcount, release_wait_cookie);
+}
+
+/*
+ * A500 on firmware 13.5, sent before the firmware is stopped for a suspend-to-RAM. The
+ * argument is zero, as T6000's sleep was brought up; H17P and 26.6 send 0xaaaa0000.
+ */
+int DCP_FW_NAME(iomfb_s2r_500)(struct apple_dcp *dcp)
+{
+	struct dcp_wait_cookie *cookie;
+	unsigned long left;
+	u32 val = 0;
+
+	cookie = kzalloc_obj(*cookie);
+	if (!cookie)
+		return -ENOMEM;
+	init_completion(&cookie->done);
+	kref_init(&cookie->refcount);
+	/* increase refcount to ensure the receiver has a reference */
+	kref_get(&cookie->refcount);
+
+	dcp_unnamed_500(dcp, false, &val, dcp_s2r_500_done, cookie);
+
+	left = wait_for_completion_timeout(&cookie->done, msecs_to_jiffies(2000));
 	kref_put(&cookie->refcount, release_wait_cookie);
 
 	return left ? 0 : -ETIMEDOUT;
@@ -3404,16 +3472,16 @@ static void dcpep_cb_hotplug(struct apple_dcp *dcp, u64 *connected)
 	/*
 	 * T6040 S2R: the unplug an external output reports when its link and pipe go down for
 	 * the sleep. The display is still there, and the link work after the wake brings it
-	 * back (see dcp_t6040_ext_link_down()).
+	 * back (see dcp_ext_link_down()).
 	 */
-	if (!(*connected) && READ_ONCE(dcp->t6040_relinking)) {
+	if (!(*connected) && READ_ONCE(dcp->ext_relinking)) {
 		dcp_mode_invalidate(&dcp->mode_state);
 		schedule_work(&dcp->vblank_wq);
 		return;
 	}
 	/* T6040 S2R: the display is back, which the link work waits for. */
-	if (*connected && READ_ONCE(dcp->t6040_plug_wait))
-		dcp_t6040_plug_done(dcp, true);
+	if (*connected && READ_ONCE(dcp->ext_plug_wait))
+		dcp_ext_plug_done(dcp, true);
 	/* DCP lost a sink which is still attached, see dcp_typec_relink() */
 	if (!(*connected) && dcp_typec_relink(dcp)) {
 		dcp_mode_invalidate(&dcp->mode_state);
@@ -5125,6 +5193,21 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 							valid);
 		} else {
 			iomfb_v27_idle_cache_kick(dcp);
+		}
+	}
+	if (dcp_v27_blm_settle_supported(dcp)) {
+		if (req->swap.swap_enabled & BIT(0)) {
+			bool valid = !req->surf_null[0] && primary_fb &&
+				     req->surf_iova[0];
+
+			iomfb_v27_blm_on_present(dcp, primary_fb, req->surf_iova[0],
+						 &req->surf[0].base,
+						 &req->swap.src_rect[0],
+						 &req->swap.dst_rect[0],
+						 drm_mode_vrefresh(&crtc_state->mode),
+						 valid);
+		} else {
+			iomfb_v27_blm_kick(dcp);
 		}
 	}
 #endif

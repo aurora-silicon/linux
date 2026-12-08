@@ -1858,10 +1858,11 @@ static int apple_soc_cpufreq_suspend(struct cpufreq_policy *policy)
 }
 
 /*
- * A firmware-driven sleep powers the cluster down, and it comes back in a performance state
- * of the hardware's choosing, not the one asked for at suspend. Take what it reads as the
- * expected state again, before the governor starts, rather than stopping every request as if
- * someone else owned it.
+ * A firmware-driven sleep or cold hibernation restore powers the cluster down,
+ * and it comes back in a performance state of the hardware's choosing, not the
+ * one asked for at suspend. Take what it reads as the expected state again,
+ * before the governor starts, rather than stopping every request as if someone
+ * else owned it.
  */
 static int apple_soc_cpufreq_resume(struct cpufreq_policy *policy)
 {
@@ -1869,7 +1870,17 @@ static int apple_soc_cpufreq_resume(struct cpufreq_policy *policy)
 	unsigned long flags;
 	u64 reg;
 
-	if (!priv->info->verify_transition || !pm_resume_via_firmware())
+	if (pm_hibernate_is_restored() && priv->fast_die) {
+		struct apple_fast_die *fd = priv->fast_die;
+
+		spin_lock_irqsave(&fd->lock, flags);
+		fd->start = jiffies;
+		fd->warned = false;
+		spin_unlock_irqrestore(&fd->lock, flags);
+	}
+
+	if (!priv->info->verify_transition ||
+	    (!pm_resume_via_firmware() && !pm_hibernate_restored_cold()))
 		return 0;
 
 	raw_spin_lock_irqsave(&priv->lock, flags);
@@ -2043,6 +2054,14 @@ static void apple_fast_die_sample(struct apple_fast_die *fd)
 		fd->waiting = false;
 	} else {
 		limit = fd->fallback;
+		/*
+		 * The PMP stopped after it had run (a resume from disk restarts it):
+		 * the wait, and its warning, start over from now.
+		 */
+		if (!fd->waiting && fd->report) {
+			fd->start = jiffies;
+			fd->warned = false;
+		}
 		fd->waiting = true;
 		if (!fd->warned &&
 		    time_after(jiffies, fd->start + APPLE_FAST_DIE_WARN_S * HZ)) {
@@ -2690,13 +2709,16 @@ static int __init apple_soc_cpufreq_module_init(void)
 	 * Boost only means something with turbo-mode OPPs. Without any, no
 	 * policy supports it, and turning it on through the global "boost"
 	 * file fails with -EINVAL; power-profiles-daemon then cannot set its
-	 * profile. Offer no boost control on such SoCs.
+	 * profile. With turbo OPPs, enable boost by default so schedutil can
+	 * request them without userspace intervention.
 	 */
 	np = of_find_node_with_property(NULL, "turbo-mode");
-	if (np)
+	if (np) {
 		of_node_put(np);
-	else
+		apple_soc_cpufreq_driver.boost_enabled = true;
+	} else {
 		apple_soc_cpufreq_driver.set_boost = NULL;
+	}
 
 	if (of_machine_is_compatible("apple,t8132")) {
 		apple_soc_cpufreq_driver.online = apple_soc_cpufreq_online;
@@ -2723,18 +2745,6 @@ static int __init apple_soc_cpufreq_module_init(void)
 		else
 			apple_fast_die_hp_state = ret;
 	}
-
-	/*
-	 * Start with boost enabled, so that the turbo-mode states are usable
-	 * without userspace having to turn boost on first. It can still be
-	 * switched off globally or per policy through sysfs.
-	 *
-	 * Not on T8112: there the turbo-mode states do not raise the clock
-	 * the P-cores deliver, they only run them hotter. Boost stays off by
-	 * default and can still be switched on through sysfs.
-	 */
-	if (!of_machine_is_compatible("apple,t8112"))
-		apple_soc_cpufreq_driver.boost_enabled = true;
 
 	ret = cpufreq_register_driver(&apple_soc_cpufreq_driver);
 	if (ret) {

@@ -54,6 +54,7 @@
 		mboxes = <&dcpext3_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcpext3_dart 23>;
+		apple,hdcp-channels = <13 14>;
 		/*
 		 * PMGR bandwidth agent scratch: the bwr-agent the ADT dispext3
 		 * function-bw_req_interrupt0 (0x4f) names: ADT

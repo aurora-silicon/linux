@@ -812,6 +812,7 @@
 			mboxes = <&dcp_mbox>;
 			mbox-names = "mbox";
 			iommus = <&dcp_dart 5 0x8 0x00000000 0x7 0xffff0000>;
+			apple,hdcp-channels = <5 6>;
 
 			/* the ADT has 2 additional regs which seems to be unused */
 			reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3";
@@ -1182,7 +1183,31 @@
 
 		pmp_dart: iommu@23b300000 {
 			compatible = "apple,t8110-dart";
-			reg = <0x2 0x3b300000 0x0 0x4000>;
+			reg = <0x2 0x3b300000 0x0 0x4000>,
+			      <0x2 0x3b304000 0x0 0x4000>;
+			reg-names = "dart", "dapf";
+			/*
+			 * The loader's address filter, from the ADT's dapf-instance-0,
+			 * written back after a sleep.
+			 */
+			apple,dapf-ranges = /bits/ 64 <0x20001c000 0x200051000
+						     0x20005c000 0x200091000
+						     0x20009c000 0x2000d1000
+						     0x2000dc000 0x200111000
+						     0x200150000 0x200f1c000
+						     0x201004000 0x201004060
+						     0x201404000 0x201404060
+						     0x201804000 0x201804060
+						     0x201c04000 0x201c04060
+						     0x210e40000 0x210e7ffff
+						     0x211e40000 0x211e7ffff
+						     0x26b904000 0x26b913fff
+						     0x204d14000 0x204e24000
+						     0x211ee0000 0x211eedf07
+						     0x211ef0000 0x211ef5f07
+						     0x210ee0000 0x210ee5f07>;
+			apple,dapf-ctrl = <0x31 0x31 0x31 0x31 0x31 0x31 0x31 0x31
+					   0x31 0x31 0x31 0x31 0x31 0x31 0x31 0x31>;
 			#iommu-cells = <1>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 632 IRQ_TYPE_LEVEL_HIGH>;
@@ -1611,7 +1636,13 @@
 				compatible = "apple,smc-gpio";
 				gpio-controller;
 				#gpio-cells = <2>;
-				apple,output-templates = <0xf 0x00800000>;
+				/*
+				 * gP0d is the radio's REG_ON (the ports' PWREN), written as
+				 * /amfm function-reg_on describes it in the J413 and J473
+				 * ADTs, pKW4('gP0d', 0x800000). A plain output command
+				 * leaves the radio unpowered through a deep sleep.
+				 */
+				apple,output-templates = <0xd 0x00800000>, <0xf 0x00800000>;
 			};
 
 			smc_reboot: reboot {
@@ -2085,6 +2116,7 @@
 			mboxes = <&dcpext_mbox>;
 			mbox-names = "mbox";
 			iommus = <&dcpext_dart 5 0x8 0x00000000 0x7 0xffff0000>;
+			apple,hdcp-channels = <7 8>;
 			phandle = <&dcpext>;
 
 			/* the ADT has 2 additional regs which seems to be unused */
@@ -2686,8 +2718,9 @@
 			      <0x6 0x81000000 0x0 0x4000>,
 			      <0x6 0x82000000 0x0 0x4000>,
 			      <0x6 0x83000000 0x0 0x4000>,
-			      <0x6 0x84000000 0x0 0x4000>;
-			reg-names = "config", "rc", "port0", "port1", "port2", "port3";
+			      <0x6 0x84000000 0x0 0x4000>,
+			      <0x6 0x8c000000 0x0 0x4000>;
+			reg-names = "config", "rc", "port0", "port1", "port2", "port3", "axi2af";
 
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 781 IRQ_TYPE_LEVEL_HIGH>,

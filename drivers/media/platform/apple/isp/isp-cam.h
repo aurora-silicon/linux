@@ -20,6 +20,7 @@ const char *apple_isp_sensor_name(struct apple_isp *isp);
 int apple_isp_start_camera(struct apple_isp *isp);
 void apple_isp_stop_camera(struct apple_isp *isp);
 
+bool apple_isp_indicator_unsupported(struct apple_isp *isp);
 int apple_isp_start_capture(struct apple_isp *isp);
 void apple_isp_stop_capture(struct apple_isp *isp);
 

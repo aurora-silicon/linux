@@ -34,6 +34,15 @@ pub(super) struct Grow {
     ack_attempts: u16,
 }
 impl Grow {
+
+    pub(super) fn abandon_for_cold_boot(&mut self) {
+        self.requests.clear();
+        self.active = None;
+        self.reply = None;
+        self.release_attempts = 0;
+        self.acks.clear();
+        self.ack_attempts = 0;
+    }
     pub(super) fn new() -> Result<Self> {
         Ok(Self {
             requests: KVec::with_capacity(2 * EVENT_SLOTS as usize, GFP_KERNEL)?,
