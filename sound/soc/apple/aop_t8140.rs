@@ -770,6 +770,16 @@ impl SndSocT8140AopData {
         Ok(())
     }
 
+    /// Retries the `idle` a failed [`Self::lpai_run_put`] left undone,
+    /// returning whether lpai is idle now.
+    fn lpai_idle(&self) -> bool {
+        let mut run = self.lpai_run.lock();
+        if run.running && run.users == 0 && self.set_power(POWER_STATE_IDLE).is_ok() {
+            run.running = false;
+        }
+        !run.running
+    }
+
     // ---- the back-end services ----
 
     /// Property 202 with the service's sequence and a 24 MHz timestamp;
@@ -1126,8 +1136,9 @@ impl SndSocT8140AopData {
             self.lpai_gate.release(&self.dev, stopped.is_ok());
         }
         self.flush_hpai_start();
+        // Not service_stop(): a failed `pw0 ` must leave the array marked
+        // running, so its next prepare retries the stop before readmission.
         let stopped = self.hpai_stop();
-        self.service_stop(&self.hpai);
         *self.hpai_supply.lock() = None;
         self.hpai_gate.release(&self.dev, stopped);
         if let Err(e) = self.spkr_prepare() {
@@ -1411,7 +1422,7 @@ unsafe extern "C" fn lpai_pcm_prepare(substream: *mut bindings::snd_pcm_substrea
         data.hw_ptr_frames.store(0, Release);
     }
     if !data.powered.load(Relaxed) {
-        if let Err(e) = data.lpai_gate.admit(&data.dev) {
+        if let Err(e) = data.lpai_gate.admit(&data.dev, || data.lpai_idle()) {
             return e.to_errno();
         }
         if let Err(e) = data.lpai_run_get() {
@@ -1560,7 +1571,7 @@ unsafe extern "C" fn hpai_pcm_prepare(substream: *mut bindings::snd_pcm_substrea
     let data = unsafe { pcm_data(substream) };
     // The array runs only after its first trigger START: admit it first.
     data.hpai_gate
-        .admit(&data.dev)
+        .admit(&data.dev, || data.hpai_stop())
         .map_or_else(|e| e.to_errno(), |()| 0)
 }
 

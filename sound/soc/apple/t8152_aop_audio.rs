@@ -1220,23 +1220,32 @@ impl T8152AopAudio {
         self.hpai_gate.release(&self.dev, stopped);
     }
 
+    /// `pw0 ` if running, returning whether the array is stopped.  A failed
+    /// stop leaves it marked running, so the indicator stays.
+    fn hpai_stop(&self) -> bool {
+        if !self.hpai.running.load(Relaxed) {
+            return true;
+        }
+        match self.set_power(&self.hpai, POWER_STATE_PW0) {
+            Ok(()) => {
+                self.hpai.running.store(false, Relaxed);
+                true
+            }
+            Err(e) => {
+                dev_err!(self.dev, "hpai: pw0 failed: {:?}\n", e);
+                false
+            }
+        }
+    }
+
     /// A system sleep with the array open: its stream is suspended and
     /// cannot resume, so stop the firmware's array and give up the
     /// indicator. Userspace prepares again after the wake and is admitted
     /// again, once the display has presented the indicator anew. A failed
-    /// stop keeps the indicator and leaves the retry to close.
+    /// stop keeps the indicator until a later stop is confirmed.
     fn hpai_sleep_stop(&self) {
         self.flush_hpai_start();
-        let mut stopped = true;
-        if self.hpai.running.load(Relaxed) {
-            match self.set_power(&self.hpai, POWER_STATE_PW0) {
-                Ok(()) => self.hpai.running.store(false, Relaxed),
-                Err(e) => {
-                    dev_err!(self.dev, "hpai: pw0 failed for sleep: {:?}\n", e);
-                    stopped = false;
-                }
-            }
-        }
+        let stopped = self.hpai_stop();
         self.hpai_gate.release(&self.dev, stopped);
     }
 }
@@ -2174,7 +2183,7 @@ unsafe extern "C" fn mic_pcm_prepare(substream: *mut bindings::snd_pcm_substream
     // SAFETY: by the caller's contract.
     let data = unsafe { mic_data(substream) };
     data.hpai_gate
-        .admit(&data.dev)
+        .admit(&data.dev, || data.hpai_stop())
         .map_or_else(|e| e.to_errno(), |()| 0)
 }
 

@@ -23,9 +23,10 @@ use kernel::{
 /// userspace only once that display has presented its indicator: prepare
 /// admits it, sleeping until the display confirms or refuses.  The hold ends
 /// only after the firmware has stopped producing for the stream; when that
-/// is uncertain, the indicator stays, and the next admission asks the display
-/// again rather than trusting it.  Without a connection in the device tree,
-/// admission always succeeds and nothing is held.
+/// is uncertain, the indicator stays.  The next admission then first needs
+/// the driver to confirm the stop, and only then drops the stale hold and
+/// asks the display again rather than trusting it.  Without a connection in
+/// the device tree, admission always succeeds and nothing is held.
 ///
 /// Callers are serialized: ALSA runs one substream per PCM through prepare
 /// and close, and the sleep paths run only with every stream suspended.
@@ -64,14 +65,23 @@ impl CaptureGate {
         }
     }
 
-    /// Admission with the bridge call `set`. `Err` carries its refusal.
-    fn admit_by(&self, set: impl Fn(bool) -> i32) -> core::result::Result<(), i32> {
+    /// Admission with the bridge call `set`; `stop` confirms the firmware
+    /// stop that an earlier release could not.  `Err` carries the refusal.
+    fn admit_by(
+        &self,
+        stop: impl FnOnce() -> bool,
+        set: impl Fn(bool) -> i32,
+    ) -> core::result::Result<(), i32> {
         if self.admitted.load(Acquire) {
             return Ok(());
         }
-        // A failed release kept the indicator. The display may have gone and
-        // come back since: drop the stale request and wait for a fresh present.
+        // A failed stop kept the indicator.  It stays until the firmware has
+        // stopped; the display may have gone and come back since, so then
+        // drop the stale request and wait for a fresh present.
         if self.held.load(Acquire) {
+            if !stop() {
+                return Err(EBUSY.to_errno());
+            }
             let ret = set(false);
             if ret < 0 {
                 return Err(ret);
@@ -103,12 +113,14 @@ impl CaptureGate {
 
     /// Sleeps until the display has presented the indicator.  An absent
     /// display refuses with EPERM, a display that did not present in time
-    /// with EBUSY.
-    pub(crate) fn admit(&self, dev: &device::Device) -> Result<()> {
+    /// with EBUSY.  `stop` stops the firmware's stream, returning whether it
+    /// confirmed: it runs only while an unconfirmed stop keeps the indicator,
+    /// and a failure refuses with EBUSY and keeps it.
+    pub(crate) fn admit(&self, dev: &device::Device, stop: impl FnOnce() -> bool) -> Result<()> {
         // SAFETY: `dev` is the live AOP audio device; the bridge may sleep,
         // which every caller allows.
         let set = |on| unsafe { (self.set)(dev.as_raw().cast(), on) };
-        self.admit_by(set).map_err(|ret| {
+        self.admit_by(stop, set).map_err(|ret| {
             dev_warn!(dev, "{}: capture refused by the display indicator: {}\n", self.name, ret);
             refusal(ret)
         })
@@ -177,10 +189,10 @@ mod capture_gate_tests {
     fn confirmed_admission_holds_until_release() {
         let g = gate();
         let b = Bridge::new(&[0, 0]);
-        assert_eq!(g.admit_by(|on| b.set(on)), Ok(()));
+        assert_eq!(g.admit_by(|| true, |on| b.set(on)), Ok(()));
         assert!(g.admitted());
         // A second prepare does not ask again.
-        assert_eq!(g.admit_by(|on| b.set(on)), Ok(()));
+        assert_eq!(g.admit_by(|| true, |on| b.set(on)), Ok(()));
         assert_eq!(g.release_by(true, |on| b.set(on)), Ok(()));
         assert!(!g.admitted());
         assert_eq!(&b.calls()[..], &[true, false]);
@@ -190,7 +202,7 @@ mod capture_gate_tests {
     fn ungated_board_admits_without_a_hold() {
         let g = gate();
         let b = Bridge::new(&[1]);
-        assert_eq!(g.admit_by(|on| b.set(on)), Ok(()));
+        assert_eq!(g.admit_by(|| true, |on| b.set(on)), Ok(()));
         assert!(g.admitted());
         assert_eq!(g.release_by(true, |on| b.set(on)), Ok(()));
         assert_eq!(&b.calls()[..], &[true]);
@@ -199,10 +211,11 @@ mod capture_gate_tests {
     #[test]
     fn refused_admission_holds_nothing() {
         let g = gate();
-        let b = Bridge::new(&[ENODEV.to_errno(), ETIMEDOUT.to_errno()]);
-        assert_eq!(g.admit_by(|on| b.set(on)), Err(ENODEV.to_errno()));
+        let answers = [ENODEV.to_errno(), ETIMEDOUT.to_errno()];
+        let b = Bridge::new(&answers);
+        assert_eq!(g.admit_by(|| true, |on| b.set(on)), Err(ENODEV.to_errno()));
         assert!(!g.admitted());
-        assert_eq!(g.admit_by(|on| b.set(on)), Err(ETIMEDOUT.to_errno()));
+        assert_eq!(g.admit_by(|| true, |on| b.set(on)), Err(ETIMEDOUT.to_errno()));
         assert!(!g.admitted());
         assert_eq!(g.release_by(true, |on| b.set(on)), Ok(()));
         assert_eq!(&b.calls()[..], &[true, true]);
@@ -215,25 +228,58 @@ mod capture_gate_tests {
     fn unconfirmed_stop_keeps_the_indicator_and_readmits_fresh() {
         let g = gate();
         let b = Bridge::new(&[0, 0, 0]);
-        assert_eq!(g.admit_by(|on| b.set(on)), Ok(()));
+        assert_eq!(g.admit_by(|| true, |on| b.set(on)), Ok(()));
         // The firmware did not confirm its stop: the indicator stays.
         assert_eq!(g.release_by(false, |on| b.set(on)), Ok(()));
         assert!(!g.admitted());
         assert_eq!(&b.calls()[..], &[true]);
-        // The next stream drops the stale request and waits for a new present.
-        assert_eq!(g.admit_by(|on| b.set(on)), Ok(()));
+        // Once the stop is confirmed, the next stream drops the stale
+        // request and waits for a new present.
+        assert_eq!(g.admit_by(|| true, |on| b.set(on)), Ok(()));
+        assert_eq!(&b.calls()[..], &[true, false, true]);
+    }
+
+    #[test]
+    fn still_unconfirmed_stop_refuses_and_keeps_the_indicator() {
+        let g = gate();
+        let b = Bridge::new(&[0, 0, 0]);
+        assert_eq!(g.admit_by(|| true, |on| b.set(on)), Ok(()));
+        assert_eq!(g.release_by(false, |on| b.set(on)), Ok(()));
+        // The firmware still does not confirm: refuse, nothing released.
+        assert_eq!(g.admit_by(|| false, |on| b.set(on)), Err(EBUSY.to_errno()));
+        assert!(!g.admitted());
+        assert_eq!(&b.calls()[..], &[true]);
+        // A later confirmed stop releases, then asks the display again.
+        assert_eq!(g.admit_by(|| true, |on| b.set(on)), Ok(()));
+        assert_eq!(&b.calls()[..], &[true, false, true]);
+    }
+
+    #[test]
+    fn stop_is_asked_only_for_a_stale_hold() {
+        let g = gate();
+        let b = Bridge::new(&[0, 0, 0]);
+        let asked = core::cell::Cell::new(false);
+        let stop = || {
+            asked.set(true);
+            true
+        };
+        assert_eq!(g.admit_by(stop, |on| b.set(on)), Ok(()));
+        assert_eq!(g.release_by(true, |on| b.set(on)), Ok(()));
+        assert_eq!(g.admit_by(stop, |on| b.set(on)), Ok(()));
+        assert!(!asked.get());
         assert_eq!(&b.calls()[..], &[true, false, true]);
     }
 
     #[test]
     fn failed_release_keeps_the_hold() {
         let g = gate();
-        let b = Bridge::new(&[0, EIO.to_errno(), EIO.to_errno()]);
-        assert_eq!(g.admit_by(|on| b.set(on)), Ok(()));
+        let answers = [0, EIO.to_errno(), EIO.to_errno()];
+        let b = Bridge::new(&answers);
+        assert_eq!(g.admit_by(|| true, |on| b.set(on)), Ok(()));
         assert_eq!(g.release_by(true, |on| b.set(on)), Err(EIO.to_errno()));
         assert!(!g.admitted());
         // Still held: the next admission must clear it first, and fails with it.
-        assert_eq!(g.admit_by(|on| b.set(on)), Err(EIO.to_errno()));
+        assert_eq!(g.admit_by(|| true, |on| b.set(on)), Err(EIO.to_errno()));
         assert!(!g.admitted());
         assert_eq!(&b.calls()[..], &[true, false, false]);
     }
