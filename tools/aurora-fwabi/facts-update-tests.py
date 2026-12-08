@@ -7,8 +7,10 @@ already in the file changes nothing; a new build with the same values is
 recorded as the same interface (also / same_as / builds); a new build with
 other values is appended; and the result still passes the generator check
 where one applies. A fragment that changes a released build's values is a
-conflict. Mutations: a merge that overwrites instead of refusing, and one
-that appends a duplicate instead of recording the same interface, must fail.
+conflict. A DCP build is in one interface per SoC group. Mutations: a merge
+that overwrites instead of refusing, one that appends a duplicate instead of
+recording the same interface, one that ignores build-name case and one that
+ignores SoC groups must fail.
 
 Usage: tools/aurora-fwabi/facts-update-tests.py [--mutation NAME]
 """
@@ -80,6 +82,27 @@ def refused(facts, frag, what):
     raise AssertionError(f'{what}: not refused')
 
 
+def soc_groups(dcp):
+    """A build is in one interface per SoC group, never twice in one group."""
+    name, i = next((n, x) for n, x in dcp['interfaces'].items() if 'soc' not in x)
+    soc = next(x for x in dcp['interfaces'].values() if 'soc' in x)
+    f = copy.deepcopy(dcp)
+    try:
+        added = up.merge(f, {'kind': 'dcp', 'interfaces': {'99.7-x': {
+            'soc': 'X', 'builds': list(i['builds']), 'methods': i['methods'][:-1]}}})
+    except up.Conflict as e:
+        raise AssertionError(f'dcp: a default-group build refused for another SoC group: {e}')
+    assert added and f['interfaces']['99.7-x']['builds'] == i['builds'], \
+        f'dcp: a default-group build refused for another SoC group: {added}'
+    refused(f, {'kind': 'dcp', 'interfaces': {'99.6-x': {
+        'soc': 'X', 'builds': [i['builds'][0]], 'methods': i['methods'][:-2]}}}, 'dcp build twice in one SoC group')
+    f = copy.deepcopy(dcp)
+    plain = {'builds': ['99Z996'], 'methods': soc['methods']}
+    added = up.merge(f, {'kind': 'dcp', 'interfaces': {'99.5': plain}})
+    assert added and f['interfaces'].get('99.5') == plain, \
+        f'dcp: a default-group build joined a SoC interface with the same methods: {added}'
+
+
 def edge_cases():
     """Build names in another case, partial overlaps and duplicates within a fragment."""
     dcp = load('dcp')
@@ -90,6 +113,7 @@ def edge_cases():
     assert '99Z997' in f['interfaces'][name]['builds'] and added, f'dcp partial overlap dropped a build: {added}'
     refused(copy.deepcopy(dcp), {'kind': 'dcp', 'interfaces': {
         'x': dict(i, builds=[known.lower()], methods=i['methods'][:-1])}}, 'dcp lower-case released build')
+    soc_groups(dcp)
     gpu = load('gpu')
     b = next(x for x in gpu['builds'] if 'chips' in x)
     other = copy.deepcopy(b['chips'])
@@ -109,7 +133,7 @@ def edge_cases():
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--mutation', choices=['overwrite', 'duplicate', 'case'])
+    ap.add_argument('--mutation', choices=['overwrite', 'duplicate', 'case', 'soc-group'])
     a = ap.parse_args()
     if a.mutation == 'overwrite':
         up.Conflict = type('NeverRaised', (Exception,), {})
@@ -118,6 +142,8 @@ def main():
             if any(e['build'] == frag['builds'][0]['build'] for e in facts['builds']) else real(facts, frag)
     if a.mutation == 'case':
         up.norm_build = lambda b: b
+    if a.mutation == 'soc-group':
+        up.same_group = lambda x, y: True
     if a.mutation == 'duplicate':
         up.MERGE['ane'] = lambda facts, frag: (facts['builds'].extend(frag['builds']), ['dup'])[1]
     for kind in FILES:
@@ -156,7 +182,8 @@ def main():
 if __name__ == '__main__':
     try:
         sys.exit(main())
-    except AssertionError as e:
+    except (AssertionError, up.Conflict) as e:
+        # A Conflict here is a merge the control expects to succeed.
         tb = e.__traceback__
         while tb.tb_next:
             tb = tb.tb_next

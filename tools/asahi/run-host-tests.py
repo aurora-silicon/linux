@@ -1145,6 +1145,7 @@ SUITES = [
     ('fwabi-facts-update-overwrite', FWABI, ['python3', '-I', '-B', 'facts-update-tests.py', '--mutation', 'overwrite'], KILL),
     ('fwabi-facts-update-duplicate', FWABI, ['python3', '-I', '-B', 'facts-update-tests.py', '--mutation', 'duplicate'], KILL),
     ('fwabi-facts-update-case', FWABI, ['python3', '-I', '-B', 'facts-update-tests.py', '--mutation', 'case'], KILL),
+    ('fwabi-facts-update-soc-group', FWABI, ['python3', '-I', '-B', 'facts-update-tests.py', '--mutation', 'soc-group'], KILL),
     ('fwabi-gpu-gen', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py']),
     ('fwabi-gpu-gen-policy-size', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'policy-size'], KILL),
     ('fwabi-gpu-gen-flip-word', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'flip-word'], KILL),

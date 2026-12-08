@@ -1,6 +1,6 @@
 {
  "kind": "dcp",
- "comment": "DCP host-to-firmware method interface per firmware interface version, computed by fwabi from the restore image kernelcaches: every method tag with its (input, output) payload sizes in bytes (the SoC display drivers and the shared graphics family). H17P numbers its SoC methods differently, so an interface holds every other SoC; '-h17p' interfaces hold H17P alone. A method whose payload the scan cannot bound (12.x, 13.x, 14.x) has null sizes. 27.2 = 26B123 and 26B131 (identical); 14.7 = 23H124, 23J30 and 23J220 (identical). tools/aurora-fwabi/dcp-fw-gen.py checks the driver method tables against it and dcp-push-sizes.py the pushed sizes.",
+ "comment": "DCP host-to-firmware method interface per firmware interface version, computed by fwabi from the restore image kernelcaches: every method tag with its (input, output) payload sizes in bytes (the SoC display drivers and the shared graphics family). H17P numbers its SoC methods differently, so an interface holds every other SoC; '-h17p' interfaces (\"soc\": \"H17P\") hold H17P alone, and a build is in one interface per SoC group. A method whose payload the scan cannot bound (12.x, 13.x, 14.x) has null sizes. 27.2 = 26B123 and 26B131 (identical); 14.7 = 23H124, 23J30 and 23J220 (identical). tools/aurora-fwabi/dcp-fw-gen.py checks the driver method tables against it and dcp-push-sizes.py the pushed sizes.",
  "interfaces": {
   "27.2": {
    "builds": [
@@ -3025,6 +3025,7 @@
    ]
   },
   "26.6.2-h17p": {
+   "soc": "H17P",
    "builds": [
     "25F84",
     "25G76",
