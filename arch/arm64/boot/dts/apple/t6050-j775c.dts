@@ -5863,6 +5863,7 @@
 			interrupts = <0x00 0x00 0xaed 0x04>, <0x00 0x00 0xaf0 0x04>;
 			interrupt-names = "send-empty", "recv-not-empty";
 			apple,firmware-role = "GFX";
+			apple,hold-rx-in-sleep;
 			power-domains = <&ps_gfx>;
 			#mbox-cells = <0x00>;
 			status = "disabled";
@@ -5875,6 +5876,7 @@
 			interrupts = <0x00 0x00 0xaf1 0x04>, <0x00 0x00 0xaf4 0x04>;
 			interrupt-names = "send-empty", "recv-not-empty";
 			apple,firmware-role = "GFX1";
+			apple,hold-rx-in-sleep;
 			power-domains = <&ps_gfx>;
 			#mbox-cells = <0x00>;
 			status = "disabled";
