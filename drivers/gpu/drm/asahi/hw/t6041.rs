@@ -51,6 +51,7 @@ pub(super) const BASE: Config = Config {
     adopt_root_entries: false,
     fabric_bridge: false,
     sleep_restart: false,
+    hib_keep_clients: false,
     recovery_slot_keys: None,
     gpu_generation: GpuGen::G16,
     max_mesh_workgroups: 0,
@@ -257,6 +258,7 @@ const CONFIG_25G83: Config = Config {
     firmware: fw::variant::Firmware::Identified(&[BUILD_25G83]),
     // The GPU is restarted after a real sleep, as on the 32-core part.
     sleep_restart: true,
+    hib_keep_clients: false,
     ..BASE
 };
 
@@ -477,6 +479,9 @@ pub(super) const CHIP_26B123: v26b123::Chip = v26b123::Chip {
             0x42a81085, 0x42b694a5, 0x42c80000,
         ],
     }),
+    // T6041 is the reference the 26B123 builders encode.
+    hardware_words: &[],
+    power_state_words: &[],
 };
 
 /// [`CHIP`] for 25G83: its hardware data has 0 at `+0x2610`, and its power configuration keeps

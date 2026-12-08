@@ -73,6 +73,7 @@ impl InitData {
                 .as_ref()
                 .filter(|relative| relative.cores == active_cores && calibration.is_none())
                 .map(|relative| (relative.a, relative.b)),
+            overrides: soc.hardware_words,
         };
         let legacy_hw = self
             .object(self.bundle)?
@@ -118,8 +119,7 @@ impl InitData {
         self.region_c_shift = 4;
         self.object_mut(power_state)?
             .initialize::<v::PowerState>(0, |state| {
-                state.init(max_power_mw);
-                Ok(())
+                state.init(max_power_mw, soc.power_state_words)
             })?;
         let cal_aon_sensors: Option<[v::AonSensor; 5]> =
             calibration.and_then(|cal| cal.aon_table.as_ref()).map(|aon_table| {

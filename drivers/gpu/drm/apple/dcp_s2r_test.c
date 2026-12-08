@@ -7,6 +7,7 @@
 enum dcp_s2r_test_op {
 	DCP_S2R_TEST_GAPF = 1,
 	DCP_S2R_TEST_EXT_DOMAINS_ON,
+	DCP_S2R_TEST_DOMAINS_OFF,
 	DCP_S2R_TEST_DOMAINS_ON,
 	DCP_S2R_TEST_POWER_DARK_OFF,
 	DCP_S2R_TEST_DCP_STREAMS_ON,
@@ -14,6 +15,7 @@ enum dcp_s2r_test_op {
 	DCP_S2R_TEST_EXT_RTKIT_CYCLED,
 	DCP_S2R_TEST_EXT_RTKIT_SLEEP,
 	DCP_S2R_TEST_WARM_RTKIT_BOOT,
+	DCP_S2R_TEST_T8103_13_5_RTKIT_WAKE,
 	DCP_S2R_TEST_EXT_WITHDRAW_DPTX,
 };
 
@@ -30,8 +32,13 @@ struct dcp_s2r_test_ctx {
 	unsigned int nops;
 	unsigned int idle_calls;
 	unsigned int undo_calls;
+	unsigned int put_darts_calls;
+	unsigned int a500_calls;
 	int idle_ret;
+	int streams_ret;
 	bool rtkit_crashed;
+	bool domains_on_saw_up;
+	bool find_darts_missing_dcp;
 	bool withdraw_saw_hpd_done;
 	bool withdraw_saw_crtc_off;
 };
@@ -75,12 +82,25 @@ static int dcp_s2r_test_ext_domains_on(struct apple_dcp *dcp)
 	return 0;
 }
 
+static int dcp_s2r_test_domains_off(struct apple_dcp *dcp)
+{
+	struct kunit *test;
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_current(&test);
+
+	KUNIT_EXPECT_PTR_EQ(test, dcp, ctx->dcp);
+	dcp->s2r_domains_up = false;
+	dcp_s2r_test_push(ctx, DCP_S2R_TEST_DOMAINS_OFF);
+	return 0;
+}
+
 static int dcp_s2r_test_domains_on(struct apple_dcp *dcp)
 {
 	struct kunit *test;
 	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_current(&test);
 
 	KUNIT_EXPECT_PTR_EQ(test, dcp, ctx->dcp);
+	ctx->domains_on_saw_up = dcp->s2r_domains_up;
+	dcp->s2r_domains_up = true;
 	dcp_s2r_test_push(ctx, DCP_S2R_TEST_DOMAINS_ON);
 	return 0;
 }
@@ -111,7 +131,7 @@ static int dcp_s2r_test_display_streams(struct device *dev, u32 streams, bool on
 		ctx->disp_streams = streams;
 		dcp_s2r_test_push(ctx, DCP_S2R_TEST_DISP_STREAMS_ON);
 	}
-	return 0;
+	return ctx->streams_ret;
 }
 
 static int dcp_s2r_test_ext_rtkit_wake(struct apple_dcp *dcp, void __iomem *control, bool cycled)
@@ -132,6 +152,56 @@ static int dcp_s2r_test_warm_rtkit_boot(struct apple_dcp *dcp)
 
 	KUNIT_EXPECT_PTR_EQ(test, dcp, ctx->dcp);
 	dcp_s2r_test_push(ctx, DCP_S2R_TEST_WARM_RTKIT_BOOT);
+	return 0;
+}
+
+static int dcp_s2r_test_t8103_13_5_rtkit_wake(struct apple_dcp *dcp)
+{
+	struct kunit *test;
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_current(&test);
+
+	KUNIT_EXPECT_PTR_EQ(test, dcp, ctx->dcp);
+	dcp_s2r_test_push(ctx, DCP_S2R_TEST_T8103_13_5_RTKIT_WAKE);
+	return 0;
+}
+
+static void dcp_s2r_test_put_darts(struct apple_dcp *dcp)
+{
+	struct kunit *test;
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_current(&test);
+
+	KUNIT_EXPECT_PTR_EQ(test, dcp, ctx->dcp);
+	ctx->put_darts_calls++;
+	dcp->s2r_dcp_dart = NULL;
+	dcp->s2r_disp_dart = NULL;
+}
+
+static bool dcp_s2r_test_13_5_wanted(struct apple_dcp *dcp)
+{
+	struct kunit *test;
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_current(&test);
+
+	KUNIT_EXPECT_PTR_EQ(test, dcp, ctx->dcp);
+	return true;
+}
+
+static void dcp_s2r_test_find_darts(struct apple_dcp *dcp)
+{
+	struct kunit *test;
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_current(&test);
+
+	KUNIT_EXPECT_PTR_EQ(test, dcp, ctx->dcp);
+	dcp->s2r_dcp_dart = ctx->find_darts_missing_dcp ? NULL : &ctx->dcp_dart;
+	dcp->s2r_disp_dart = &ctx->disp_dart;
+}
+
+static int dcp_s2r_test_13_5_a500(struct apple_dcp *dcp)
+{
+	struct kunit *test;
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_current(&test);
+
+	KUNIT_EXPECT_PTR_EQ(test, dcp, ctx->dcp);
+	ctx->a500_calls++;
 	return 0;
 }
 
@@ -516,8 +586,227 @@ static void dcp_s2r_south_pmgr_layout(struct kunit *test)
 	}
 }
 
+/* T8103 13.5 layout and external-processor selection. */
+static void dcp_s2r_t8103_13_5_layout(struct kunit *test)
+{
+	struct device_node node = { .name = "dcp", .full_name = "dcp" };
+	struct device dev = { .init_name = "dcp-t8103-13-5-test", .of_node = &node };
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	const struct dcp_s2r_layout *l;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->dev = &dev;
+
+	dcp->hw = apple_dcp_hw_t8103;
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	l = dcp_s2r_13_5_layout(dcp);
+	KUNIT_ASSERT_PTR_EQ(test, l, &dcp_s2r_t8103);
+	KUNIT_EXPECT_EQ(test, l->disp_cpu, 0x10018U);
+	KUNIT_EXPECT_EQ(test, l->disp_fe, 0x360U);
+	KUNIT_EXPECT_EQ(test, l->disp_sys, 0U);
+	KUNIT_EXPECT_FALSE(test, dcp_s2r_13_5_is_ext(dcp));
+
+	/* Missing apple,display-power clears hw.s2r and disables 13.5 S2R. */
+	dcp->hw.s2r = false;
+	KUNIT_EXPECT_NULL(test, dcp_s2r_13_5_layout(dcp));
+
+	/* Firmware 27 does not take the 13.5 path. */
+	dcp->hw = apple_dcp_hw_t8103;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	KUNIT_EXPECT_NULL(test, dcp_s2r_13_5_layout(dcp));
+
+	/* T8103 DCPEXT sets s2r_ext (not external_processor). */
+	dcp->hw = apple_dcp_hw_t8103_dcpext;
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	l = dcp_s2r_13_5_layout(dcp);
+	KUNIT_ASSERT_PTR_EQ(test, l, &dcp_s2r_t8103_ext);
+	KUNIT_EXPECT_EQ(test, l->disp_cpu, 0x378U);
+	KUNIT_EXPECT_EQ(test, l->disp_fe, 0x368U);
+	KUNIT_EXPECT_EQ(test, l->disp_sys, 0U);
+	KUNIT_EXPECT_TRUE(test, dcp_s2r_13_5_is_ext(dcp));
+
+	dcp->hw.s2r_ext = false;
+	KUNIT_EXPECT_NULL(test, dcp_s2r_13_5_layout(dcp));
+}
+
+/*
+ * T8103 13.5 resume must power-cycle domains on a refused sleep (!real), skip
+ * domains_off on a real sleep, restore both T8020 DARTs before starting RTKit,
+ * and run the M1 retaining-context RTKit wake handshake.
+ */
+static void dcp_s2r_t8103_13_5_resume_order(struct kunit *test)
+{
+	static const struct apple_dcp_hw_data *const hws[] = {
+		&apple_dcp_hw_t8103,
+		&apple_dcp_hw_t8103_dcpext,
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(hws); i++) {
+		static const bool seq[] = { false, true, false, true };
+		struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_setup(test, hws[i]);
+		struct apple_dcp *dcp = ctx->dcp;
+		const struct dcp_s2r_layout *l = hws[i]->s2r_layout;
+		unsigned int s;
+
+		dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+		dcp->coproc_reg = (void __iomem *)ctx->coproc_regs;
+		kunit_activate_static_stub(test, dcp_s2r_domains_off,
+					   dcp_s2r_test_domains_off);
+		kunit_activate_static_stub(test, dcp_s2r_13_5_t8103_rtkit_wake,
+					   dcp_s2r_test_t8103_13_5_rtkit_wake);
+		kunit_activate_static_stub(test, dcp_s2r_put_darts,
+					   dcp_s2r_test_put_darts);
+
+		/*
+		 * Walk boot -> refused -> real -> refused -> real and confirm
+		 * s2r_domains_up is always cleared before domains_on() and set
+		 * afterwards, with domains_off() called only on refused sleeps.
+		 */
+		for (s = 0; s < ARRAY_SIZE(seq); s++) {
+			bool real = seq[s];
+			unsigned int idx = 0;
+
+			ctx->nops = 0;
+			ctx->put_darts_calls = 0;
+			ctx->domains_on_saw_up = true;
+			dcp->s2r_dcp_dart = &ctx->dcp_dart;
+			dcp->s2r_disp_dart = &ctx->disp_dart;
+
+			KUNIT_ASSERT_TRUE(test, dcp_s2r_13_5_t8103_resume(dcp, real));
+			KUNIT_EXPECT_FALSE(test, ctx->domains_on_saw_up);
+			KUNIT_EXPECT_TRUE(test, dcp->s2r_domains_up);
+			KUNIT_EXPECT_EQ(test, ctx->nops, real ? 4U : 5U);
+			if (!real)
+				KUNIT_EXPECT_EQ(test, ctx->ops[idx++], DCP_S2R_TEST_DOMAINS_OFF);
+			KUNIT_EXPECT_EQ(test, ctx->ops[idx++], DCP_S2R_TEST_DOMAINS_ON);
+			KUNIT_EXPECT_EQ(test, ctx->ops[idx++], DCP_S2R_TEST_DCP_STREAMS_ON);
+			KUNIT_EXPECT_EQ(test, ctx->ops[idx++], DCP_S2R_TEST_DISP_STREAMS_ON);
+			KUNIT_EXPECT_EQ(test, ctx->ops[idx++], DCP_S2R_TEST_T8103_13_5_RTKIT_WAKE);
+			KUNIT_EXPECT_EQ(test, ctx->dcp_streams, l->dcp_streams);
+			KUNIT_EXPECT_EQ(test, ctx->disp_streams, l->disp_streams);
+			KUNIT_EXPECT_EQ(test, ctx->put_darts_calls, 1U);
+			KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
+			KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->sleep_cold_stopped));
+		}
+	}
+}
+
+/* Failed T8020 DART restore must abort before waking RTKit and mark the DCP stopped. */
+static void dcp_s2r_t8103_13_5_resume_dart_fail(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_setup(test, &apple_dcp_hw_t8103);
+	struct apple_dcp *dcp = ctx->dcp;
+
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	dcp->coproc_reg = (void __iomem *)ctx->coproc_regs;
+	ctx->streams_ret = -EIO;
+	kunit_activate_static_stub(test, dcp_s2r_domains_off, dcp_s2r_test_domains_off);
+	kunit_activate_static_stub(test, dcp_s2r_13_5_t8103_rtkit_wake,
+				   dcp_s2r_test_t8103_13_5_rtkit_wake);
+	kunit_activate_static_stub(test, dcp_s2r_put_darts, dcp_s2r_test_put_darts);
+
+	KUNIT_EXPECT_FALSE(test, dcp_s2r_13_5_t8103_resume(dcp, true));
+	KUNIT_EXPECT_EQ(test, ctx->nops, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_S2R_TEST_DOMAINS_ON);
+	KUNIT_EXPECT_EQ(test, ctx->ops[1], DCP_S2R_TEST_DCP_STREAMS_ON);
+	KUNIT_EXPECT_EQ(test, ctx->put_darts_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->crashed));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->sleep_cold_stopped));
+}
+
+/*
+ * Missing DCP DART on T8103 13.5 suspend must refuse the sleep before
+ * touching links, pipe_off/A500, or RTKit, and release any partial DART ref.
+ */
+static void dcp_s2r_t8103_13_5_suspend_missing_dcp_dart(struct kunit *test)
+{
+	static const struct apple_dcp_hw_data *const hws[] = {
+		&apple_dcp_hw_t8103,
+		&apple_dcp_hw_t8103_dcpext,
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(hws); i++) {
+		struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_setup(test, hws[i]);
+		struct apple_dcp *dcp = ctx->dcp;
+
+		dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+		dcp->coproc_reg = (void __iomem *)ctx->coproc_regs;
+		dcp->pipe_off = false;
+		ctx->coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)] =
+			APPLE_DCP_COPROC_CPU_CONTROL_RUN;
+		ctx->find_darts_missing_dcp = true;
+
+		kunit_activate_static_stub(test, dcp_s2r_13_5_wanted,
+					   dcp_s2r_test_13_5_wanted);
+		kunit_activate_static_stub(test, dcp_s2r_find_darts,
+					   dcp_s2r_test_find_darts);
+		kunit_activate_static_stub(test, dcp_s2r_put_darts,
+					   dcp_s2r_test_put_darts);
+		kunit_activate_static_stub(test, dcp_s2r_13_5_a500,
+					   dcp_s2r_test_13_5_a500);
+
+		KUNIT_EXPECT_EQ(test, dcp_s2r_13_5_suspend(dcp), -ENODEV);
+		KUNIT_EXPECT_FALSE(test, dcp->s2r_13_5_stopped);
+		KUNIT_EXPECT_EQ(test, ctx->a500_calls, 0U);
+		KUNIT_EXPECT_EQ(test, ctx->put_darts_calls, 1U);
+		KUNIT_EXPECT_NULL(test, dcp->s2r_dcp_dart);
+		KUNIT_EXPECT_NULL(test, dcp->s2r_disp_dart);
+		KUNIT_EXPECT_EQ(test,
+				ctx->coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)],
+				(u32)APPLE_DCP_COPROC_CPU_CONTROL_RUN);
+	}
+}
+
+/*
+ * Missing DCP DART on T8103 13.5 resume must fail closed without starting
+ * RTKit, release any partial DART ref, and mark the DCP crashed/stopped.
+ */
+static void dcp_s2r_t8103_13_5_resume_missing_dcp_dart(struct kunit *test)
+{
+	static const struct apple_dcp_hw_data *const hws[] = {
+		&apple_dcp_hw_t8103,
+		&apple_dcp_hw_t8103_dcpext,
+	};
+	static const bool modes[] = { false, true };
+	unsigned int i, m;
+
+	for (i = 0; i < ARRAY_SIZE(hws); i++) {
+		for (m = 0; m < ARRAY_SIZE(modes); m++) {
+			struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_setup(test, hws[i]);
+			struct apple_dcp *dcp = ctx->dcp;
+
+			dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+			dcp->coproc_reg = (void __iomem *)ctx->coproc_regs;
+			dcp->s2r_dcp_dart = NULL;
+			dcp->s2r_disp_dart = &ctx->disp_dart;
+
+			kunit_activate_static_stub(test, dcp_s2r_domains_off,
+						   dcp_s2r_test_domains_off);
+			kunit_activate_static_stub(test, dcp_s2r_13_5_t8103_rtkit_wake,
+						   dcp_s2r_test_t8103_13_5_rtkit_wake);
+			kunit_activate_static_stub(test, dcp_s2r_put_darts,
+						   dcp_s2r_test_put_darts);
+
+			KUNIT_EXPECT_FALSE(test, dcp_s2r_13_5_t8103_resume(dcp, modes[m]));
+			KUNIT_EXPECT_EQ(test, ctx->nops, 0U);
+			KUNIT_EXPECT_EQ(test, ctx->put_darts_calls, 1U);
+			KUNIT_EXPECT_NULL(test, dcp->s2r_dcp_dart);
+			KUNIT_EXPECT_NULL(test, dcp->s2r_disp_dart);
+			KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->crashed));
+			KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->sleep_cold_stopped));
+		}
+	}
+}
+
 static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_south_pmgr_layout),
+	KUNIT_CASE(dcp_s2r_t8103_13_5_layout),
+	KUNIT_CASE(dcp_s2r_t8103_13_5_resume_order),
+	KUNIT_CASE(dcp_s2r_t8103_13_5_resume_dart_fail),
+	KUNIT_CASE(dcp_s2r_t8103_13_5_suspend_missing_dcp_dart),
+	KUNIT_CASE(dcp_s2r_t8103_13_5_resume_missing_dcp_dart),
 	KUNIT_CASE(dcp_s2r_t8103_dcpext_wake_order),
 	KUNIT_CASE(dcp_s2r_t8140_dcpext_wake_order),
 	KUNIT_CASE(dcp_s2r_t8103_warm_restart_wake_order),

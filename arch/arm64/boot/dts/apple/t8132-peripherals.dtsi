@@ -192,7 +192,7 @@
 	 * the four-word request packet carries 36-bit addresses even though
 	 * ADT piodma-num-address-bits is 42 (#3345).
 	 */
-	apcie0_piodma: dma-controller@490030000 {
+	apcie0_piodma: dma@490030000 {
 		compatible = "apple,t8132-pcie-piodma", "apple,pcie-piodma";
 		reg = <0x4 0x90030000 0x0 0x4000>,
 		      <0x4 0x90034000 0x0 0x4000>,

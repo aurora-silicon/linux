@@ -47,7 +47,7 @@ def main():
     states = (root / "drivers/usb/dwc3/dwc3-apple-state.h").read_text()
     enum = states[states.index("enum dwc3_apple_state {"):]
     enum = enum[:enum.index("};") + 2]
-    sleep_phase = apple[apple.index("enum dwc3_apple_sleep_phase {"):]
+    sleep_phase = states[states.index("enum dwc3_apple_sleep_phase {"):]
     sleep_phase = sleep_phase[:sleep_phase.index("};") + 2]
     probe = function(core, "dwc3_core_probe")
     sequence = probe[probe.index("\tret = dwc3_get_dr_mode(dwc);"):probe.index("\tdwc3_check_params(dwc);")]

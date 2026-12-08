@@ -83,6 +83,9 @@ MUTATIONS = {
                             'mbox->rx(mbox, msg, mbox->cookie);\n\t\tcontrol = readl_relaxed(mbox->regs + mbox->hw->i2a_control);'),
     'poll-unsupported': ('apple_mbox_poll_one', 'if (!apple_mbox_poll_one_supported(mbox))',
                          'if (false)'),
+    'send-ready-counted': ('apple_mbox_send_ready',
+                           '!apple_mbox_tx_full(mbox, readl_relaxed(mbox->regs + mbox->hw->a2i_control))',
+                           '!(readl_relaxed(mbox->regs + mbox->hw->a2i_control) & mbox->hw->control_full)'),
     'stale-observation': ('sep_pm_commit_prepare', 'c->answered = false;', '/* stale answered */'),
     'drain-two': ('apple_mbox_poll_one', 'ret = 1;',
                   'msg = apple_mbox_read_msg(mbox);\n\t\tmbox->rx(mbox, msg, mbox->cookie);\n\t\tret = 2;'),
@@ -131,7 +134,9 @@ struct resource { unsigned long start; };
 struct regmap { int unused; };
 struct apple_mbox_msg { u64 msg0; u32 msg1; };
 struct apple_mbox_hw {
-    bool is_ascwrap_v8, counted_fifo, has_irq_controls; unsigned i2a_control;
+    bool is_ascwrap_v8, counted_fifo, has_irq_controls;
+    unsigned a2i_control, i2a_control;
+    u32 control_full, control_empty;
 };
 struct apple_mbox {
     void *regs; struct apple_mbox_hw *hw; bool removing; int rx_lock, rx_hw_lock;
@@ -211,11 +216,14 @@ static void foreign_rx(struct apple_mbox *m, struct apple_mbox_msg msg, void *co
     assert(cookie == &device); ++forwarded;
 }
 static u32 readl_relaxed(void *p) {
+    if (!hw.counted_fifo && p == (char *)mbox.regs + hw.a2i_control)
+        return tx_ready ? 0 : hw.control_full;
     // A second status/ACK/read after delivering a message is forbidden.
     assert(!message_in_lock && !matched_read); ++mailbox_reads;
-    return queued == consumed;
+    if (hw.counted_fifo)
+        return (tx_ready ? 0x100u : 0u) | ((queued - consumed) & 0xfu);
+    return queued == consumed ? hw.control_empty : 0;
 }
-static bool apple_mbox_rx_empty(struct apple_mbox *m, u32 control) { return control != 0; }
 static struct apple_mbox_msg apple_mbox_read_msg(struct apple_mbox *m) {
     assert(!message_in_lock && !matched_read); assert(consumed < queued);
     message_in_lock = true; ++message_reads;
@@ -224,7 +232,6 @@ static struct apple_mbox_msg apple_mbox_read_msg(struct apple_mbox *m) {
     return msg;
 }
 static int apple_mbox_poll(struct apple_mbox *m) { return bulk_error; }
-static bool apple_mbox_send_ready(struct apple_mbox *m) { return tx_ready; }
 static int apple_mbox_send(struct apple_mbox *m, struct apple_mbox_msg msg, bool atomic) {
     assert(atomic); assert(prepares == 1);
     // Production apple_mbox_send has only pre-write negative exits.
@@ -261,6 +268,8 @@ void fixture(void) {
     memset(&sep_pm_commit, 0, sizeof(sep_pm_commit));
     memset(&apple_sleep_enclave, 0, sizeof(apple_sleep_enclave));
     memset(&hw, 0, sizeof(hw));
+    hw.a2i_control = 0x10; hw.i2a_control = 0x20;
+    hw.control_full = 0x1; hw.control_empty = 0x2;
     mbox = (struct apple_mbox){ .regs = &hw, .hw = &hw, .rx = foreign_rx, .cookie = &device };
     config_enabled = hyp = sep_pm_suspending = dart_present = dart_ready = map_ok = true;
     firmware = tx_ready = true; apple_sleep = &device; apple_sleep_external_commit = false;
@@ -283,7 +292,14 @@ void parameter(int which, int value) {
     case 8: gate_after = value; break; case 9: sep_pm_commit.registered = value; break;
     case 10: read_error_after = value; break; case 11: dart_ready = value; break;
     case 12: real_wake = value; break; case 13: hw.is_ascwrap_v8 = value; break;
-    case 14: hw.counted_fifo = value; break; case 15: hw.has_irq_controls = value; break;
+    case 14:
+        hw.counted_fifo = value;
+        if (value) {
+            hw.a2i_control = 0x20; hw.i2a_control = 0x20;
+            hw.control_full = 0xf00; hw.control_empty = 0xf;
+        }
+        break;
+    case 15: hw.has_irq_controls = value; break;
     case 16: property_error = value; break; case 17: address_error = value; break;
     case 18: resource_bytes = value; break;
     case 19: apple_sleep_enclave.dev = value ? &device : NULL; break;
@@ -332,10 +348,12 @@ static void test_prepare_and_cleanup(void) {
         fixture(); parameter(p, 0); assert(stage() == -EOPNOTSUPP);
         assert(!maps && !lookups && !sends && !mailbox_reads);
     }
-    for (int p = 13; p <= 15; ++p) {
+    for (int p = 13; p <= 15; p += 2) {
         fixture(); parameter(p, 1); assert(stage() == -EOPNOTSUPP);
         assert(!maps && !lookups && !sends && !mailbox_reads);
     }
+    fixture(); parameter(14, 1); assert(stage() == 0);
+    assert(sep_pm_commit.registered && maps == 1 && lookups == 1 && !sends && !mailbox_reads);
     // Offset/resource/property/ref/registration failures retain useful negatives.
     const int cases[][5] = {
         {5,-ENOENT,-ENOENT,0,0}, {16,-EIO,-EIO,0,0}, {17,-EINVAL,-EINVAL,0,0},
@@ -431,11 +449,21 @@ static void test_sent(void) {
     assert(sep_pm_commit.registered && !put_refs && !unmaps && apple_sleep_enclave.dev);
 }
 static void test_provider(void) {
-    for (int p = 13; p <= 15; ++p) {
+    for (int p = 13; p <= 15; p += 2) {
         fixture(); parameter(p, 1); assert(!apple_mbox_poll_one_supported(&mbox));
         assert(apple_mbox_poll_one(&mbox) == -EOPNOTSUPP);
         assert(!mailbox_reads && !message_reads && !forwarded); balanced();
     }
+    fixture(); assert(apple_mbox_send_ready(&mbox));
+    tx_ready = false; assert(!apple_mbox_send_ready(&mbox));
+    fixture(); parameter(14, 1);
+    assert(apple_mbox_poll_one_supported(&mbox));
+    assert(apple_mbox_send_ready(&mbox));
+    tx_ready = false; assert(!apple_mbox_send_ready(&mbox));
+    tx_ready = true;
+    assert(apple_mbox_poll_one(&mbox) == 0);
+    queue[queued++] = (struct apple_mbox_msg){0x7777, 0};
+    assert(apple_mbox_poll_one(&mbox) == 1 && consumed == 1 && forwarded == 1); balanced();
     fixture(); mbox.removing = true; assert(apple_mbox_poll_one(&mbox) == -ENODEV);
     assert(!mailbox_reads); balanced();
     fixture(); mbox.rx = NULL; assert(apple_mbox_poll_one(&mbox) == 0); assert(!mailbox_reads);
@@ -613,7 +641,7 @@ fn staging_errors_preserve_errno_and_cleanup() {
 }
 #[test]
 fn unsupported_is_refused_without_early_sleep() {
-    for p in [0,1,2,13,14,15] {
+    for p in [0,1,2,13,15] {
         reset(); param(p,if p < 3 {0} else {1}); let s=SepData::new();
         assert_eq!(s.sleep_enter(),Err(EOPNOTSUPP));
         assert_eq!(s.gate.get(),pm::SleepGate::Open); assert!(!s.sleep_rx_held.0.get());
@@ -707,7 +735,8 @@ def sources(source, contracts, mutation):
         'shim': ['sep_ps_down', 'sep_pm_wait_gated', 'sep_pm_clear_dev_disable', 'sep_pm_dart_restore',
                  'sep_pm_commit_rx', 'sep_pm_commit_take_rx', 'sep_pm_commit_stop',
                  'sep_pm_commit_prepare', 'sep_pm_commit_finish', 'sep_pm_suspend_noirq'],
-        'mailbox': ['apple_mbox_poll_one_supported', 'apple_mbox_poll_one'],
+        'mailbox': ['apple_mbox_tx_full', 'apple_mbox_rx_empty', 'apple_mbox_send_ready',
+                    'apple_mbox_poll_one_supported', 'apple_mbox_poll_one'],
         'sleep': ['apple_sleep_commit_stops_coprocs', 'apple_sleep_enclave_register',
                   'apple_sleep_enclave_unregister'],
         'pm': ['leave_for_commit', 'commit_finish', 'clear_dev_disable', 'dart_restore'],

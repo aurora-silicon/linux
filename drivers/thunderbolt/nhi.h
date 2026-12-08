@@ -88,6 +88,11 @@ struct tb_nhi_ring_layout {
  *			    adoption of an enabled tunnel at domain startup
  * @pci_tunnel_deactivate: Release native host state acquired by the
  *			  PCIe post-activation hook
+ * @usb3_tunnel_changed: NHI specific hook run after the host router's USB3
+ *			 tunnel has been enabled (@active), including adoption
+ *			 of an enabled tunnel at domain startup, and before it
+ *			 is disabled. For a host whose USB controller has to be
+ *			 switched over to the router by hand.
  * @dp_tunnel_pre_activate: NHI specific hook run after DP hops are programmed
  *			    and before VE/AE. USB4 DPTX Discovery belongs here.
  * @dp_tunnel_post_activate: NHI specific hook run after a DP tunnel's
@@ -146,6 +151,7 @@ struct tb_nhi_ops {
 	int (*pci_tunnel_pre_activate)(struct tb_nhi *nhi);
 	int (*pci_tunnel_post_activate)(struct tb_nhi *nhi);
 	int (*pci_tunnel_deactivate)(struct tb_nhi *nhi);
+	int (*usb3_tunnel_changed)(struct tb_nhi *nhi, bool active);
 	int (*dp_tunnel_pre_activate)(struct tb_nhi *nhi, struct tb_port *in,
 				      struct tb_port *out);
 	int (*dp_tunnel_post_activate)(struct tb_nhi *nhi, struct tb_port *in,

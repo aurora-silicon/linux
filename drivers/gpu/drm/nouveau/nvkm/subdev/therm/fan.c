@@ -205,13 +205,28 @@ nvkm_therm_fan_set_defaults(struct nvkm_therm *therm)
 static void
 nvkm_therm_fan_safety_checks(struct nvkm_therm *therm)
 {
-	if (therm->fan->bios.min_duty > 100)
-		therm->fan->bios.min_duty = 100;
-	if (therm->fan->bios.max_duty > 100)
-		therm->fan->bios.max_duty = 100;
+	struct nvbios_therm_fan *bios = &therm->fan->bios;
 
-	if (therm->fan->bios.min_duty > therm->fan->bios.max_duty)
-		therm->fan->bios.min_duty = therm->fan->bios.max_duty;
+	if (bios->min_duty > 100)
+		bios->min_duty = 100;
+	if (bios->max_duty > 100)
+		bios->max_duty = 100;
+
+	if (bios->min_duty > bios->max_duty)
+		bios->min_duty = bios->max_duty;
+
+	if (bios->policy.valid) {
+		bios->policy.pwm_min = clamp_t(u8, bios->policy.pwm_min,
+					       bios->min_duty, bios->max_duty);
+		bios->policy.pwm_mid = clamp_t(u8, bios->policy.pwm_mid,
+					       bios->policy.pwm_min,
+					       bios->max_duty);
+		bios->policy.pwm_max = clamp_t(u8, bios->policy.pwm_max,
+					       bios->policy.pwm_mid,
+					       bios->max_duty);
+		if (!bios->policy.hysteresis)
+			bios->policy.hysteresis = 2;
+	}
 }
 
 int
