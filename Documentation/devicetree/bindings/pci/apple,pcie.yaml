@@ -816,18 +816,27 @@ allOf:
                         reg:
                           maxItems: 10
                         reg-names:
-                          minItems: 3
-                          items:
-                            - const: config
-                            - const: rc
-                            - const: port0
-                            - const: port1
-                            - const: port2
-                            - const: port3
-                            - const: phy0
-                            - const: phy1
-                            - const: phy2
-                            - const: phy3
+                          oneOf:
+                            - minItems: 3
+                              items:
+                                - const: config
+                                - const: rc
+                                - const: port0
+                                - const: port1
+                                - const: port2
+                                - const: port3
+                                - const: phy0
+                                - const: phy1
+                                - const: phy2
+                                - const: phy3
+                            - items:
+                                - const: config
+                                - const: rc
+                                - const: port0
+                                - const: port1
+                                - const: port2
+                                - const: port3
+                                - const: axi2af
       patternProperties:
         "^pci@":
           properties:
