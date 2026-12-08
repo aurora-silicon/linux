@@ -17,6 +17,7 @@ import copy
 import importlib.util
 import json
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -71,15 +72,52 @@ def fragments(kind, facts):
             f({'interfaces': {name: dict(i, methods=i['methods'][:-1])}}))
 
 
+def refused(facts, frag, what):
+    try:
+        up.merge(facts, frag)
+    except up.Conflict:
+        return
+    raise AssertionError(f'{what}: not refused')
+
+
+def edge_cases():
+    """Build names in another case, partial overlaps and duplicates within a fragment."""
+    dcp = load('dcp')
+    name, i = next(iter(dcp['interfaces'].items()))
+    known = i['builds'][-1]
+    f = copy.deepcopy(dcp)
+    added = up.merge(f, {'kind': 'dcp', 'interfaces': {'x': dict(i, builds=[known, '99Z997'])}})
+    assert '99Z997' in f['interfaces'][name]['builds'] and added, f'dcp partial overlap dropped a build: {added}'
+    refused(copy.deepcopy(dcp), {'kind': 'dcp', 'interfaces': {
+        'x': dict(i, builds=[known.lower()], methods=i['methods'][:-1])}}, 'dcp lower-case released build')
+    gpu = load('gpu')
+    b = next(x for x in gpu['builds'] if 'chips' in x)
+    other = copy.deepcopy(b['chips'])
+    other[next(iter(other))]['main_secondary_kind'] += 1
+    refused(copy.deepcopy(gpu), {'kind': 'gpu', 'builds': [
+        {'build': b['build'].lower(), 'chips': other}]}, 'gpu lower-case released build')
+    alias = next(x for x in gpu['builds'] if 'same_as' in x)
+    refused(copy.deepcopy(gpu), {'kind': 'gpu', 'builds': [
+        {'build': alias['build'].lower(), 'chips': other}]}, 'gpu same_as build with other values')
+    f = copy.deepcopy(gpu)
+    up.merge(f, {'kind': 'gpu', 'builds': [{'build': '99Z1', 'chips': other}, {'build': '99Z1', 'chips': other}]})
+    assert sum(x['build'] == '99Z1' for x in f['builds']) == 1, 'gpu duplicate within a fragment appended twice'
+    f = copy.deepcopy(gpu)
+    up.merge(f, {'kind': 'gpu', 'builds': [{'build': '99Z2', 'chips': b['chips']}]})
+    assert 'release' not in f['builds'][-1], 'same_as entry carries an empty release'
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--mutation', choices=['overwrite', 'duplicate'])
+    ap.add_argument('--mutation', choices=['overwrite', 'duplicate', 'case'])
     a = ap.parse_args()
     if a.mutation == 'overwrite':
         up.Conflict = type('NeverRaised', (Exception,), {})
         real = up.merge_soc_builds
         up.MERGE['ane'] = lambda facts, frag: (facts['builds'].__setitem__(0, frag['builds'][0]), [])[1] \
             if any(e['build'] == frag['builds'][0]['build'] for e in facts['builds']) else real(facts, frag)
+    if a.mutation == 'case':
+        up.norm_build = lambda b: b
     if a.mutation == 'duplicate':
         up.MERGE['ane'] = lambda facts, frag: (facts['builds'].extend(frag['builds']), ['dup'])[1]
     for kind in FILES:
@@ -101,13 +139,14 @@ def main():
             pass
         else:
             raise AssertionError(f'{kind}: a changed released build was not refused')
+    edge_cases()
     gpu = module('gpu-fw-gen')
     f = load('gpu')
     up.merge(f, fragments('gpu', f)[1])
-    p = Path('/tmp') / f'facts-update-gpu-{id(f)}.json'
-    p.write_text(json.dumps(f))
-    index, builds, aliases = gpu.load(p)
-    p.unlink()
+    with tempfile.NamedTemporaryFile('w', suffix='.json') as t:
+        t.write(json.dumps(f))
+        t.flush()
+        index, builds, aliases = gpu.load(t.name)
     errors, _ = gpu.check(index, builds, gpu.ASAHI)
     assert not errors and '99Z999' in aliases, errors
     print(f'PASS: facts-update merges and refuses correctly for {", ".join(FILES)}')

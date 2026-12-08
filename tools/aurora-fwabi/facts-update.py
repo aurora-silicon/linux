@@ -64,20 +64,31 @@ def merge_soc_builds(facts, frag):
 
 def merge_gpu(facts, frag):
     added = []
-    full = {b['build']: b for b in facts['builds'] if 'chips' in b}
-    names = {b['build'] for b in facts['builds']}
+
+    def chips_of(build):
+        """The chips recorded for @build (following same_as), or None if it is not in the file."""
+        for b in facts['builds']:
+            if norm_build(b['build']) == build:
+                if 'chips' in b:
+                    return b['chips']
+                return chips_of(norm_build(b['same_as']))
+        return None
+
     for b in frag['builds']:
         if 'chips' not in b:
             raise Conflict(f"{b['build']}: a fragment build must carry its chips")
-        if b['build'] in names:
-            old = full.get(b['build'])
-            same = old if old else full.get(next(x['same_as'] for x in facts['builds'] if x['build'] == b['build']))
-            if same['chips'] != b['chips']:
+        build = norm_build(b['build'])
+        have = chips_of(build)
+        if have is not None:
+            if have != b['chips']:
                 raise Conflict(f"{b['build']}: already in the file with different values")
             continue
-        twin = next((o for o in full.values() if o['chips'] == b['chips']), None)
+        twin = next((o for o in facts['builds'] if 'chips' in o and o['chips'] == b['chips']), None)
         if twin:
-            facts['builds'].append({'build': b['build'], 'release': b.get('release'), 'same_as': twin['build']})
+            entry = {'build': b['build'], 'same_as': twin['build']}
+            if b.get('release'):
+                entry['release'] = b['release']
+            facts['builds'].append(entry)
             added.append(f"{b['build']}: same as {twin['build']}")
         else:
             facts['builds'].append(b)
@@ -88,21 +99,28 @@ def merge_gpu(facts, frag):
 def merge_dcp(facts, frag):
     added = []
     for name, i in frag['interfaces'].items():
-        builds = i['builds']
-        holder = [n for n, x in facts['interfaces'].items() if set(builds) & set(x['builds'])]
+        builds = [norm_build(b) for b in i['builds']]
+        holder = [n for n, x in facts['interfaces'].items()
+                  if set(builds) & {norm_build(b) for b in x['builds']}]
         if holder:
             if any(facts['interfaces'][n]['methods'] != i['methods'] for n in holder):
-                raise Conflict(f'{builds}: already in the file with different methods')
-            continue
-        twin = next((n for n, x in facts['interfaces'].items() if x['methods'] == i['methods']), None)
+                raise Conflict(f'{i["builds"]}: already in the file with different methods')
+            if len(holder) > 1:
+                raise Conflict(f'{i["builds"]}: span interfaces {holder}')
+            twin = holder[0]
+        else:
+            twin = next((n for n, x in facts['interfaces'].items() if x['methods'] == i['methods']), None)
         if twin:
-            facts['interfaces'][twin]['builds'] += builds
-            added.append(f'{"/".join(builds)}: same methods as interface {twin}')
+            known = {norm_build(b) for b in facts['interfaces'][twin]['builds']}
+            new = [b for b in i['builds'] if norm_build(b) not in known]
+            if new:
+                facts['interfaces'][twin]['builds'] += new
+                added.append(f'{"/".join(new)}: same methods as interface {twin}')
         else:
             if name in facts['interfaces']:
                 raise Conflict(f'interface {name}: exists with other methods')
             facts['interfaces'][name] = i
-            added.append(f'{"/".join(builds)}: new interface {name}')
+            added.append(f'{"/".join(i["builds"])}: new interface {name}')
     return added
 
 
