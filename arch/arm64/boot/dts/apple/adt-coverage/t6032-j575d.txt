@@ -92,19 +92,19 @@
 /arm-io/dart-apcie3/mapper-apcie3 - -> /soc@200000000/iommu@597000000
 /arm-io/dart-apcie3/mapper-apcie3-piodma - -> /soc@200000000/iommu@597000000
 /arm-io/apcie3-piodma 0x597010000 -> /soc@200000000/dma-controller@597010000
-/arm-io/acio-phy-cpu0 0x703148000 -> MISSING
+/arm-io/acio-phy-cpu0 0x703148000 -> /soc@200000000/mailbox@703148000
 /arm-io/acio-phy-cpu0/iop-aciophy0-nub - -> WAIVED: Coprocessor firmware endpoint (RTKit nub); hosting coprocessor is inventoried separately.
-/arm-io/acio-phy-cpu1 0xb03148000 -> MISSING
+/arm-io/acio-phy-cpu1 0xb03148000 -> /soc@200000000/mailbox@b03148000
 /arm-io/acio-phy-cpu1/iop-aciophy1-nub - -> WAIVED: Coprocessor firmware endpoint (RTKit nub); hosting coprocessor is inventoried separately.
-/arm-io/acio-phy-cpu2 0xf03148000 -> MISSING
+/arm-io/acio-phy-cpu2 0xf03148000 -> /soc@200000000/mailbox@f03148000
 /arm-io/acio-phy-cpu2/iop-aciophy2-nub - -> WAIVED: Coprocessor firmware endpoint (RTKit nub); hosting coprocessor is inventoried separately.
-/arm-io/acio-phy-cpu3 0x1303148000 -> MISSING
+/arm-io/acio-phy-cpu3 0x1303148000 -> /soc@200000000/mailbox@1303148000
 /arm-io/acio-phy-cpu3/iop-aciophy3-nub - -> WAIVED: Coprocessor firmware endpoint (RTKit nub); hosting coprocessor is inventoried separately.
-/arm-io/acio-phy-cpu4 0x2703148000 -> MISSING
+/arm-io/acio-phy-cpu4 0x2703148000 -> /soc@2200000000/mailbox@703148000
 /arm-io/acio-phy-cpu4/iop-aciophy4-nub - -> WAIVED: Coprocessor firmware endpoint (RTKit nub); hosting coprocessor is inventoried separately.
-/arm-io/acio-phy-cpu5 0x2b03148000 -> MISSING
+/arm-io/acio-phy-cpu5 0x2b03148000 -> /soc@2200000000/mailbox@b03148000
 /arm-io/acio-phy-cpu5/iop-aciophy5-nub - -> WAIVED: Coprocessor firmware endpoint (RTKit nub); hosting coprocessor is inventoried separately.
-/arm-io/acio-phy-cpu6 0x2f03148000 -> MISSING
+/arm-io/acio-phy-cpu6 0x2f03148000 -> /soc@2200000000/mailbox@f03148000
 /arm-io/acio-phy-cpu6/iop-aciophy6-nub - -> WAIVED: Coprocessor firmware endpoint (RTKit nub); hosting coprocessor is inventoried separately.
 /arm-io/acio-phy-cpu7 0x3303148000 -> MISSING
 /arm-io/acio-phy-cpu7/iop-aciophy7-nub - -> WAIVED: Coprocessor firmware endpoint (RTKit nub); hosting coprocessor is inventoried separately.
@@ -817,10 +817,10 @@
 /arm-io/pmgr/power-devices/PCPM0_SRAM - -> WAIVED: Virtual PMGR vote; no independent power-state register.
 /arm-io/pmgr/power-devices/PCPM1_SRAM - -> WAIVED: Virtual PMGR vote; no independent power-state register.
 /arm-io/pmgr/power-devices/DISPEXT-RAIL-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
-/arm-io/pmgr/power-devices/ATC0_PHYMXWRAP 0x2a0280160 -> MISSING
-/arm-io/pmgr/power-devices/ATC1_PHYMXWRAP 0x2a0280168 -> MISSING
-/arm-io/pmgr/power-devices/ATC2_PHYMXWRAP 0x2a0280170 -> MISSING
-/arm-io/pmgr/power-devices/ATC3_PHYMXWRAP 0x2a0280178 -> MISSING
+/arm-io/pmgr/power-devices/ATC0_PHYMXWRAP 0x2a0280160 -> /soc@200000000/power-management@2a0280000/power-controller@160
+/arm-io/pmgr/power-devices/ATC1_PHYMXWRAP 0x2a0280168 -> /soc@200000000/power-management@2a0280000/power-controller@168
+/arm-io/pmgr/power-devices/ATC2_PHYMXWRAP 0x2a0280170 -> /soc@200000000/power-management@2a0280000/power-controller@170
+/arm-io/pmgr/power-devices/ATC3_PHYMXWRAP 0x2a0280178 -> /soc@200000000/power-management@2a0280000/power-controller@178
 /arm-io/pmgr/power-devices/ATC0-USB-AON-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
 /arm-io/pmgr/power-devices/ATC1-USB-AON-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
 /arm-io/pmgr/power-devices/ATC2-USB-AON-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
@@ -950,38 +950,38 @@
 /arm-io/dp2hdmi-gpio1 - -> MISSING
 /arm-io/lpdptx-phy1 0x22b37c0000 -> MISSING
 /arm-io/admac-sio 0x393200000 -> /soc@200000000/dma-controller@393200000
-/arm-io/atc-phy0 0x702a90000 -> /soc@200000000/phy@703000000
+/arm-io/atc-phy0 0x702a90000 -> /soc@200000000/phy@702a90000
 /arm-io/dart-usb0 0x702f00000 -> /soc@200000000/iommu@702f00000
 /arm-io/dart-usb0/mapper-usb0 - -> /soc@200000000/iommu@702f00000
 /arm-io/usb-drd0 0x702280000 -> /soc@200000000/usb@702280000
 /arm-io/usb-drd0/usb-drd0-port-hs - -> MISSING
 /arm-io/usb-drd0/usb-drd0-port-ss - -> MISSING
-/arm-io/usb-otg0 0x702100000 -> /soc@200000000/phy@703000000
-/arm-io/atc-phy1 0xb02a90000 -> /soc@200000000/phy@b03000000
+/arm-io/usb-otg0 0x702100000 -> /soc@200000000/phy@702a90000
+/arm-io/atc-phy1 0xb02a90000 -> /soc@200000000/phy@b02a90000
 /arm-io/dart-usb1 0xb02f00000 -> /soc@200000000/iommu@b02f00000
 /arm-io/dart-usb1/mapper-usb1 - -> /soc@200000000/iommu@b02f00000
 /arm-io/usb-drd1 0xb02280000 -> /soc@200000000/usb@b02280000
 /arm-io/usb-drd1/usb-drd1-port-hs - -> MISSING
 /arm-io/usb-drd1/usb-drd1-port-ss - -> MISSING
-/arm-io/atc-phy2 0xf02a90000 -> /soc@200000000/phy@f03000000
+/arm-io/atc-phy2 0xf02a90000 -> /soc@200000000/phy@f02a90000
 /arm-io/dart-usb2 0xf02f00000 -> /soc@200000000/iommu@f02f00000
 /arm-io/dart-usb2/mapper-usb2 - -> /soc@200000000/iommu@f02f00000
 /arm-io/usb-drd2 0xf02280000 -> /soc@200000000/usb@f02280000
 /arm-io/usb-drd2/usb-drd2-port-hs - -> MISSING
 /arm-io/usb-drd2/usb-drd2-port-ss - -> MISSING
-/arm-io/atc-phy3 0x1302a90000 -> /soc@200000000/phy@1303000000
+/arm-io/atc-phy3 0x1302a90000 -> /soc@200000000/phy@1302a90000
 /arm-io/dart-usb3 0x1302f00000 -> /soc@200000000/iommu@1302f00000
 /arm-io/dart-usb3/mapper-usb3 - -> /soc@200000000/iommu@1302f00000
 /arm-io/usb-drd3 0x1302280000 -> /soc@200000000/usb@1302280000
 /arm-io/usb-drd3/usb-drd3-port-hs - -> MISSING
 /arm-io/usb-drd3/usb-drd3-port-ss - -> MISSING
-/arm-io/atc-phy4 0x2702a90000 -> /soc@2200000000/phy@703000000
+/arm-io/atc-phy4 0x2702a90000 -> /soc@2200000000/phy@702a90000
 /arm-io/dart-usb4 0x2702f00000 -> /soc@2200000000/iommu@702f00000
 /arm-io/dart-usb4/mapper-usb4 - -> /soc@2200000000/iommu@702f00000
 /arm-io/usb-drd4 0x2702280000 -> /soc@2200000000/usb@702280000
 /arm-io/usb-drd4/usb-drd4-port-hs - -> MISSING
 /arm-io/usb-drd4/usb-drd4-port-ss - -> MISSING
-/arm-io/atc-phy5 0x2b02a90000 -> /soc@2200000000/phy@b03000000
+/arm-io/atc-phy5 0x2b02a90000 -> /soc@2200000000/phy@b02a90000
 /arm-io/dart-usb5 0x2b02f00000 -> /soc@2200000000/iommu@b02f00000
 /arm-io/dart-usb5/mapper-usb5 - -> /soc@2200000000/iommu@b02f00000
 /arm-io/usb-drd5 0x2b02280000 -> /soc@2200000000/usb@b02280000

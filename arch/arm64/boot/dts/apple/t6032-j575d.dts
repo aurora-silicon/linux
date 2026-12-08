@@ -239,6 +239,10 @@
 	status = "disabled";
 };
 
+&atcphy2_mbox_die1 {
+	status = "disabled";
+};
+
 / {
 	aliases {
 		nvram = &nvram;

@@ -164,53 +164,43 @@
 		#iommu-cells = <1>;
 	};
 
-	atcphy3: phy@1303000000 {
-		compatible = "apple,t6031-atcphy", "apple,t8122-atcphy";
-		reg = <0x13 0x03000000 0x0 0x4c000>,
-			<0x13 0x03050000 0x0 0x8000>,
-			<0x13 0x00000000 0x0 0x8000>,
-			<0x13 0x02a90000 0x0 0x4000>,
-			<0x13 0x02a84000 0x0 0x4000>;
-		reg-names = "core", "lpdptx", "axi2af", "usb2phy",
-			"pipehandler";
+	atcphy3_mbox: mailbox@1303148000 {
+		compatible = "apple,t6031-asc-mailbox", "apple,asc-mailbox-v4";
+		reg = <0x13 0x03148000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 0 887 IRQ_TYPE_LEVEL_HIGH>,
+			<AIC_IRQ 0 888 IRQ_TYPE_LEVEL_HIGH>,
+			<AIC_IRQ 0 889 IRQ_TYPE_LEVEL_HIGH>,
+			<AIC_IRQ 0 890 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "send-not-empty",
+			"recv-empty", "recv-not-empty";
+		#mbox-cells = <0>;
+		power-domains = <&ps_atc3_phymxwrap>;
+	};
+
+	/* The Thunderbolt 5 PHY layout of t6032-atcphy.dtsi (ADT acio-phy-cpu3) */
+	atcphy3: phy@1302a90000 {
+		compatible = "apple,t6032-atcphy", "apple,t6040-atcphy";
+		reg = <0x13 0x02a90000 0x0 0x4000>,
+			<0x13 0x02800000 0x0 0x4000>,
+			<0x13 0x02a84000 0x0 0x4000>,
+			<0x13 0x03000000 0x0 0x30000>,
+			<0x13 0x03200000 0x0 0x4000>,
+			<0x13 0x03140000 0x0 0x4000>,
+			<0x13 0x030c0000 0x0 0xc000>,
+			<0x13 0x00000000 0x0 0x1000000>,
+			<0x13 0x03244000 0x0 0x4000>;
+		reg-names = "bank0", "bank1", "pipehandler", "core", "cfg", "cpu",
+			"cpu-data", "axi2af", "fabric";
 
 		#phy-cells = <1>;
 		#reset-cells = <0>;
 
 		orientation-switch;
 		mode-switch;
-		power-domains = <&ps_atc3_usb>;
+		power-domains = <&ps_atc3_common_dp>;
+		mboxes = <&atcphy3_mbox>;
+		mbox-names = "phy-cpu";
+		nonposted-mmio;
 	};
-};
-
-/*
- * Described but kept off. The J575d ADT gives the T6032 Type-C PHY the
- * Thunderbolt 5 layout (atc-phy,t6032: the T6040 window set plus a PHY
- * coprocessor, acio-phy-cpu3), not the T8122 layout above, so the
- * apple,t8122-atcphy fallback would program the wrong registers. The port
- * stays disabled until it is described with the matching PHY layout and
- * driver.
- */
-&usb4_3_mbox {
-	status = "disabled";
-};
-
-&usb4_3_acio {
-	status = "disabled";
-};
-
-&dwc3_3_dart_0 {
-	status = "disabled";
-};
-
-&dwc3_3_dart_1 {
-	status = "disabled";
-};
-
-&dwc3_3 {
-	status = "disabled";
-};
-
-&atcphy3 {
-	status = "disabled";
 };
