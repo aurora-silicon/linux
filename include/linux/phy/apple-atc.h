@@ -150,6 +150,32 @@ enum apple_t6050_cio_usb {
 #define APPLE_T6050_CIO_USB_LOST	2
 int apple_t6050_phy_cio_usb(struct device *dev, enum apple_t6050_cio_usb step);
 
+/*
+ * TEST (J714s): the port's native USB3 host (USB mode, nothing else on the lanes) kept through
+ * a deep sleep the T6040 way: xHCI suspends in place with its wakeup off, the PHY parks the
+ * PIPE, stops USB2 and holds the controller in reset before its own stop for the sleep, and
+ * after the wake it starts the mode again from cold before it lets the controller out of
+ * reset; xHCI then starts over, and the USB core reset-resumes the devices. Process context
+ * only: a mode's start boots the PHY's CPU.
+ *
+ * PREPARE, before any device suspends: 0 if the port can sleep so now.
+ * ENTER, once xHCI has suspended: -EBUSY, with nothing touched, if the port changed since.
+ * RESULT, before xHCI resumes: 0 if the PHY never took the controller down (or already
+ * restored it for the current suspend attempt); APPLE_ATCPHY_SLEEP_RESET once the mode is
+ * up, the dummy PIPE producer is verified, and the controller is out of reset (the first
+ * call after ENTER sees to that, and a later one after a failure tries again); -ENODEV
+ * while the controller may still be in reset or the PHY is faulted, so that the core must
+ * not be touched; any other error: out of reset, but the PHY is not set up for it.
+ * FINISH ends what PREPARE took on; a controller still in reset stays for a later RESULT.
+ */
+enum apple_t6050_usb_sleep {
+	APPLE_T6050_USB_SLEEP_PREPARE,
+	APPLE_T6050_USB_SLEEP_ENTER,
+	APPLE_T6050_USB_SLEEP_RESULT,
+	APPLE_T6050_USB_SLEEP_FINISH,
+};
+int apple_t6050_phy_usb_sleep(struct device *dev, enum apple_t6050_usb_sleep step);
+
 #if IS_REACHABLE(CONFIG_PHY_APPLE_T6040_USB2)
 /*
  * The T6040 Type-C PHY's side of the same sleep, for a Type-C port in host mode with nothing

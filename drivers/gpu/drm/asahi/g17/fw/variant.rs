@@ -110,6 +110,10 @@ pub(crate) struct Variant {
     /// Command validation applies the M5 command set: resource commands, the M5 render and
     /// compute flags, 8x MSAA and the M5 tile-buffer limit.
     pub(crate) m5_commands: bool,
+    /// Largest tile buffer a render command may use, in bytes per tile (sample size times
+    /// utile width, utile height and samples). Reported as DRM_ASAHI_FEATURE_TILE_BUFFER_48K
+    /// on non-M5 variants when it reaches [`crate::g17::command::TILE_BUFFER_48K`].
+    pub(crate) max_tile_buffer: u64,
     /// The host holds the cores powered around a render pair's registration and its first
     /// work. The bare-metal M5 firmware powers the cores for work by its own policy: under a
     /// hold, the M5 Ultra's core-power witness reads unpowered until the hold is released.
@@ -186,6 +190,8 @@ pub(crate) const V26A428: Variant = Variant {
     split_firmware_area: false,
     v26b123: false,
     m5_commands: false,
+    // Measured on A18 Pro (J700): 4x MSAA 24 B/sample 32x16 utiles (48 KiB, 24 TIB blocks).
+    max_tile_buffer: crate::g17::command::TILE_BUFFER_48K,
     registration_power_hold: true,
     m5_layouts: None,
     render_id_at_create: true,
@@ -231,6 +237,8 @@ pub(crate) const V25G83: Variant = Variant {
     split_firmware_area: false,
     v26b123: false,
     m5_commands: false,
+    // Keep 32 KiB until 48 KiB tiles are measured on M4 Pro / M4 Max firmware.
+    max_tile_buffer: crate::g17::command::MAX_TILE_BUFFER,
     registration_power_hold: true,
     m5_layouts: None,
     // Host policy: take the render pool identity at context creation. On for the M4 Max
@@ -246,6 +254,7 @@ pub(crate) const V25G83: Variant = Variant {
 /// command set).
 pub(crate) const V26A428_M5: Variant = Variant {
     m5_commands: true,
+    max_tile_buffer: crate::g17::command::M5_MAX_TILE_BUFFER,
     // Not measured on the M5 firmware.
     traversal_exclusion: false,
     render_ray_query: false,

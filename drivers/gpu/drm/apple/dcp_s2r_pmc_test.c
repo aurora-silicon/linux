@@ -196,6 +196,7 @@ static void dcp_s2r_pmc_test_teardown(void *data)
 	iomfb_queue_stop(&ctx->dcp);
 	cancel_work_sync(&ctx->dcp.s2r_prewarm_work);
 	cancel_delayed_work_sync(&ctx->dcp.s2r_prewarm_off_wq);
+	cancel_delayed_work_sync(&ctx->dcp.dpms_ext_wq);
 }
 
 static struct dcp_s2r_pmc_test_ctx *
@@ -228,6 +229,7 @@ dcp_s2r_pmc_test_init(struct kunit *test, unsigned int fail_pmc_until,
 	iomfb_queue_init(&ctx->dcp);
 	INIT_WORK(&ctx->dcp.s2r_prewarm_work, dcp_s2r_pmc_test_noop);
 	INIT_DELAYED_WORK(&ctx->dcp.s2r_prewarm_off_wq, dcp_s2r_pmc_test_noop);
+	INIT_DELAYED_WORK(&ctx->dcp.dpms_ext_wq, dcp_s2r_pmc_test_noop);
 	mutex_init(&ctx->dcp.s2r_prewarm_lock);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, dcp_s2r_pmc_test_teardown, ctx), 0);
 
@@ -935,9 +937,12 @@ static void dcp_s2r_pmc_verify_off_cpu_timeout(struct kunit *test, bool rollback
 			(u32)GENMASK(9, 8));
 	KUNIT_EXPECT_EQ(test, ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_fe / 4],
 			(u32)GENMASK(9, 8));
-	KUNIT_EXPECT_EQ(test, FIELD_GET(GENMASK(7, 4),
-					ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_cpu / 4]),
-			0xfU);
+	{
+		u32 cpu_ps = FIELD_GET(GENMASK(7, 4),
+				       ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_cpu / 4]);
+
+		KUNIT_EXPECT_EQ(test, cpu_ps, 0xfU);
+	}
 
 	/* Even with PMC restoration able to succeed, unblank must not restart. */
 	ctx->cpu_stuck = false;

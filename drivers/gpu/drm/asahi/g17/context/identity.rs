@@ -51,6 +51,9 @@ impl WorkStates {
     pub(super) fn shared(claims: Arc<AtomicU64>) -> Self {
         Self { claims: Some(claims), ..Self::new() }
     }
+    pub(super) fn has_headroom(&self, min_free: usize) -> bool {
+        STATE_COUNT.saturating_sub(self.used()) > min_free
+    }
     /// Takes a node for `engine`, or none when [`may_take`] refuses. Callers serialize
     /// allocations of one context; releases may run concurrently.
     pub(super) fn allocate(&self, engine: usize) -> Option<u32> {
