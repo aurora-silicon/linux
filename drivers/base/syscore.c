@@ -9,6 +9,7 @@
 #include <linux/mutex.h>
 #include <linux/module.h>
 #include <linux/suspend.h>
+#include <linux/pm-wake-crumb.h>
 #include <trace/events/power.h>
 
 static LIST_HEAD(syscore_list);
@@ -98,9 +99,13 @@ void syscore_resume(void)
 	WARN_ONCE(!irqs_disabled(),
 		"Interrupts enabled before system core resume.\n");
 
+	unsigned int idx = 0;
+
 	list_for_each_entry(syscore, &syscore_list, node)
 		if (syscore->ops->resume) {
 			pm_pr_dbg("Calling %pS\n", syscore->ops->resume);
+			/* DEBUG (linux#5215): 0x60 + index, see syscore_debug_list() */
+			pm_wake_crumb(0x60 + min(idx++, 0x1fU));
 			syscore->ops->resume(syscore->data);
 			WARN_ONCE(!irqs_disabled(),
 				"Interrupts enabled after %pS\n",
@@ -109,6 +114,21 @@ void syscore_resume(void)
 	trace_suspend_resume(TPS("syscore_resume"), 0, false);
 }
 EXPORT_SYMBOL_GPL(syscore_resume);
+
+/* DEBUG (linux#5215): the resume ops in syscore_resume()'s order, with their crumbs. */
+void syscore_debug_list(void)
+{
+	struct syscore *syscore;
+	unsigned int idx = 0;
+
+	list_for_each_entry(syscore, &syscore_list, node)
+		if (syscore->ops->resume) {
+			pr_info("syscore resume crumb %#x: %pS\n", 0x60 + min(idx, 0x1fU),
+				syscore->ops->resume);
+			idx++;
+		}
+}
+EXPORT_SYMBOL_GPL(syscore_debug_list);
 #endif /* CONFIG_PM_SLEEP */
 
 /**

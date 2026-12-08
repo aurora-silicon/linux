@@ -83,6 +83,7 @@
 #include <linux/soc/apple/tunable.h>
 #include <linux/spinlock.h>
 #include <linux/suspend.h>
+#include <linux/pm-wake-crumb.h>
 #include <linux/workqueue.h>
 #include <clocksource/arm_arch_timer.h>
 #include <asm/apple-idle.h>
@@ -1230,6 +1231,26 @@ struct apple_sleep {
 };
 
 static struct apple_sleep *apple_sleep;
+
+/*
+ * DEBUG (linux#5215): breadcrumbs in the PMU boot-stage byte from the end of the T8112 wake
+ * (0x52) to its finish (0x30); the PMU latches the byte into boot-error-stage at a reset.
+ *   0x53 after the resume watchdog re-arm   0x54 end of apple_sleep_return()
+ *   0x55 after apple_sleep_enter_cleanup()  0x56 end of apple_sleep_enter_early()
+ *   0x57 suspend_ops->enter() returned      0x60+n before syscore resume op n
+ *   0x58 after syscore_resume()             0x59 after arch_suspend_enable_irqs()
+ *   0x80+cpu before CPU bring-up            0xa0+cpu after it
+ *   0x5a after the secondary CPUs           0x5b start of apple_sleep_report()
+ */
+static bool sleep_wake_crumbs;
+
+static void apple_sleep_wake_crumb(u8 step)
+{
+	struct apple_sleep *s = apple_sleep;
+
+	if (s && READ_ONCE(sleep_wake_crumbs))
+		apple_sleep_pmu_write(s->spmi, s->soc->pmu_usid, s->soc->pmu_sleep_reg, step);
+}
 /* Publication/removal only; never acquired in the saved-context callback. */
 static DEFINE_MUTEX(apple_sleep_smc_lock);
 static int apple_sleep_profile_check(struct apple_sleep *s);
@@ -6852,6 +6873,7 @@ static void apple_sleep_return(struct apple_sleep *s)
 		for (i = 0; i < s->soc->wake_words; i++)
 			s->wake_status[i] = readl(s->wake + s->soc->wake_status + i * 4);
 	s->returned = true;
+	apple_sleep_wake_crumb(0x54);
 }
 
 /* T8140, in macOS's order: E then the other clusters, the gates, the words, the complex. */
@@ -7233,7 +7255,9 @@ static int apple_sleep_enter_early(struct apple_sleep *s)
 	}
 	if (s->entry_prepared)
 		apple_sleep_enter_cleanup(s);
+	apple_sleep_wake_crumb(0x55);
 	s->soc->ops->cpu_restore(s->mbox->boot_mpidr);
+	apple_sleep_wake_crumb(0x56);
 	return ret;
 }
 
@@ -8061,6 +8085,7 @@ static void apple_sleep_report(void)
 	const struct apple_sleep_wake_name *names = s->soc->wake_names;
 	int i;
 
+	apple_sleep_wake_crumb(0x5b);
 	/* Back in Linux, before any device resumes: a reset after this is in the resume. */
 	sleep_note(s, 0x7e);
 	if (s->soc->ops->finish)
