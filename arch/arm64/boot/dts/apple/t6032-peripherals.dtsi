@@ -605,6 +605,22 @@
 		power-domains = <&ps_nub_spmi_a2>;
 		status = "disabled";
 	};
+
+	/*
+	 * ADT /arm-io/qspi: QSPIMC with the boot NOR (spinor: firmware,
+	 * anvram, syscfg). T6032 has no SPI1 NOR.
+	 */
+	qspi: spi@391118000 {
+		compatible = "apple,t6031-qspi", "apple,qspi";
+		reg = <0x3 0x91118000 0x0 0x4800>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 0 1317 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&clk_200m>;
+		power-domains = <&ps_qspi>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "disabled";
+	};
 };
 
 &die1 {
