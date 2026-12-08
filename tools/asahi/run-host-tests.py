@@ -97,7 +97,8 @@ ASAHI_TESTS = {
                                    'sustained-at-base', 'step-while-idle',
                                    'busy-by-achieved-clock',
                                    'drop-rate-limit', 'critical-at-boost',
-                                   'replan-every-poll',
+                                   'replan-every-poll', 'no-failure-retry',
+                                   'drop-volt-key',
                                    'drop-floor'), out()),
     'nouveau-gp10x-idle-mclk-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-disp-active-guard',

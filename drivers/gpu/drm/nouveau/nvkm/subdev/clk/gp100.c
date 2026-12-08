@@ -213,6 +213,9 @@ struct gp100_clk {
 	/* Inputs of the last upward re-plan of a pinned clock. */
 	u32 pin_up_khz;
 	int pin_up_temp_c;
+	u32 pin_up_max_uv;
+	ktime_t pin_up_tick;
+	bool pin_up_failed;
 
 	/* Staged request validated by calc() and re-planned under lock in prog(). */
 	bool staged_valid;
@@ -787,19 +790,30 @@ gp100_clk_update_therm_cap_locked(struct gp100_clk *clk, int temp_c)
 }
 
 /*
- * A pinned clock below its request is re-planned only when its capped
- * target or the temperature (live VFE ceiling) changed since the last
- * attempt, so a rate the PLL cannot hit is not re-planned on every poll.
+ * A pinned clock below its request is re-planned when its capped target,
+ * the temperature or the voltage headroom (both feed the live VFE
+ * ceiling) changed since the last attempt, so a rate the PLL cannot hit
+ * is not re-planned on every poll. A failed attempt is retried once per
+ * guard period.
  */
 static bool
-gp100_clk_pin_replan_due(struct gp100_clk *clk, u32 up_khz, int temp_c)
+gp100_clk_pin_replan_due(struct gp100_clk *clk, u32 up_khz, int temp_c,
+			 u32 max_uv)
 {
+	ktime_t now = ktime_get();
+
 	if (up_khz <= clk->cur_khz)
 		return false;
-	if (up_khz == clk->pin_up_khz && temp_c == clk->pin_up_temp_c)
+	if (up_khz == clk->pin_up_khz && temp_c == clk->pin_up_temp_c &&
+	    max_uv == clk->pin_up_max_uv &&
+	    (!clk->pin_up_failed ||
+	     ktime_ms_delta(now, clk->pin_up_tick) < GP100_GUARD_POLL_MS))
 		return false;
 	clk->pin_up_khz = up_khz;
 	clk->pin_up_temp_c = temp_c;
+	clk->pin_up_max_uv = max_uv;
+	clk->pin_up_tick = now;
+	clk->pin_up_failed = false;
 	return true;
 }
 
@@ -2150,11 +2164,15 @@ gp100_clk_enforce_guard(struct nvkm_clk *base)
 			up_khz = min(up_khz, clk->pwr_cap_khz);
 		if (clk->therm_cap_khz)
 			up_khz = min(up_khz, clk->therm_cap_khz);
-		if (gp100_clk_pin_replan_due(clk, up_khz, temp) &&
-		    !gp100_clk_plan_gpc_locked(clk, up_khz, &plan) &&
-		    plan.khz > cur_khz)
-			gp100_clk_apply_plan_locked(clk, &plan,
-						    GP100_APPLY_MANUAL);
+		if (gp100_clk_pin_replan_due(clk, up_khz, temp, max_uv)) {
+			int ret = gp100_clk_plan_gpc_locked(clk, up_khz, &plan);
+
+			if (!ret && plan.khz > cur_khz)
+				ret = gp100_clk_apply_plan_locked(clk, &plan,
+								  GP100_APPLY_MANUAL);
+			if (ret)
+				clk->pin_up_failed = true;
+		}
 	}
 
 out_unlock:

@@ -46,8 +46,14 @@ def mutate(code, name):
         new = ("\tu32 cap = (clk->base_gpc_khz >= GP100_GPC2CLK_MIN_KHZ)\n\t\t  ? clk->base_gpc_khz\n\t\t  : clk->sppll0_khz;\n\n"
                "\tif (clk->base.boost_khz > cap)\n\t\tcap = clk->base.boost_khz;\n\tif (clk->hw_max_khz)")
     elif name == "replan-every-poll":
-        old = "\tif (up_khz == clk->pin_up_khz && temp_c == clk->pin_up_temp_c)\n\t\treturn false;"
-        new = "\t/* mutated: re-plan on every poll */"
+        old = "\tif (up_khz == clk->pin_up_khz && temp_c == clk->pin_up_temp_c &&"
+        new = "\tif (0 && up_khz == clk->pin_up_khz && temp_c == clk->pin_up_temp_c &&"
+    elif name == "no-failure-retry":
+        old = "\t    (!clk->pin_up_failed ||\n\t     ktime_ms_delta(now, clk->pin_up_tick) < GP100_GUARD_POLL_MS))"
+        new = "\t    1)"
+    elif name == "drop-volt-key":
+        old = "\t    max_uv == clk->pin_up_max_uv &&"
+        new = "\t    1 &&"
     elif name == "drop-floor":
         old = "\t\t\t\t     : floor_khz;"
         new = "\t\t\t\t     : 0;"
@@ -98,6 +104,9 @@ struct gp100_clk {
 	u32 want_khz;
 	u32 pin_up_khz;
 	int pin_up_temp_c;
+	u32 pin_up_max_uv;
+	ktime_t pin_up_tick;
+	bool pin_up_failed;
 };
 """
 
@@ -294,20 +303,30 @@ static void test_pin_replan(void)
 	int i, n = 0;
 
 	/* Pin at rated boost; PLL lands one snap below; caps unchanged. */
+	fake_step_ms = 100;
 	c.cur_khz = 3442500;
 	for (i = 0; i < 10; i++)
-		n += gp100_clk_pin_replan_due(&c, BOOST, 75);
+		n += gp100_clk_pin_replan_due(&c, BOOST, 75, 1050000);
 	assert(n == 1);
-	/* A recovered cap or a new temperature allows one more attempt. */
-	assert(gp100_clk_pin_replan_due(&c, BOOST - 1000, 75));
-	assert(!gp100_clk_pin_replan_due(&c, BOOST - 1000, 75));
-	assert(gp100_clk_pin_replan_due(&c, BOOST - 1000, 74));
+	/* A recovered cap, a new temperature or new headroom: one more. */
+	assert(gp100_clk_pin_replan_due(&c, BOOST - 1000, 75, 1050000));
+	assert(!gp100_clk_pin_replan_due(&c, BOOST - 1000, 75, 1050000));
+	assert(gp100_clk_pin_replan_due(&c, BOOST - 1000, 74, 1050000));
+	assert(!gp100_clk_pin_replan_due(&c, BOOST - 1000, 74, 1050000));
+	assert(gp100_clk_pin_replan_due(&c, BOOST - 1000, 74, 1062500));
+	/* A failed attempt is retried, once per guard period. */
+	c.pin_up_failed = true;
+	for (i = 0, n = 0; i < 20; i++)
+		n += gp100_clk_pin_replan_due(&c, BOOST - 1000, 74, 1062500);
+	assert(n == 1);
+	assert(!c.pin_up_failed);
 	/* After a step-down the next attempt is always due. */
 	c.pin_up_khz = 0;
-	assert(gp100_clk_pin_replan_due(&c, BOOST - 1000, 74));
+	assert(gp100_clk_pin_replan_due(&c, BOOST - 1000, 74, 1062500));
 	/* Never when already at or above the target. */
 	c.pin_up_khz = 0;
-	assert(!gp100_clk_pin_replan_due(&c, 3442500, 70));
+	assert(!gp100_clk_pin_replan_due(&c, 3442500, 70, 1062500));
+	fake_step_ms = 1000;
 }
 
 static void test_closed_loop(void)
@@ -350,6 +369,8 @@ def main():
                                                "drop-rate-limit",
                                                "critical-at-boost",
                                                "replan-every-poll",
+                                               "no-failure-retry",
+                                               "drop-volt-key",
                                                "drop-floor"))
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
