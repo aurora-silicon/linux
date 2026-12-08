@@ -498,6 +498,11 @@ unsafe extern "C" fn sleep_restore_noirq(dev: *mut bindings::device) -> core::ff
 unsafe fn for_each_backend(dev: *mut bindings::device, mut f: impl FnMut(&dyn HibRestoreContain)) {
     // SAFETY: The caller's obligation.
     let data = unsafe { sleep_data(dev) };
+    if let Some(gpu) = data.legacy.as_ref() {
+        if let Some(hib) = gpu.hib_ops() {
+            f(hib);
+        }
+    }
     #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
     if let Some(backend) = data.g14_v27_2.as_ref() {
         f(&**backend);
@@ -540,6 +545,27 @@ unsafe extern "C" fn sleep_thaw(dev: *mut bindings::device) -> core::ffi::c_int 
     0
 }
 
+/// Before powering off for hibernation: backends that opt in quiesce again.
+unsafe extern "C" fn sleep_poweroff(dev: *mut bindings::device) -> core::ffi::c_int {
+    let mut result = Ok(());
+    // SAFETY: Called by the PM core with a bound GPU device.
+    unsafe {
+        for_each_backend(dev, |gpu| {
+            if result.is_ok() {
+                result = gpu.hib_poweroff();
+            }
+        })
+    };
+    result.map_or_else(|error| error.to_errno(), |_| 0)
+}
+
+/// Normal-context hibernation restore: resumes in-place `test_resume` or finishes cold containment.
+unsafe extern "C" fn sleep_restore(dev: *mut bindings::device) -> core::ffi::c_int {
+    // SAFETY: Called by the PM core with a bound GPU device.
+    unsafe { for_each_backend(dev, |gpu| gpu.hib_restore()) };
+    0
+}
+
 static SLEEP_OPS: SleepOps = SleepOps(bindings::dev_pm_ops {
     prepare: Some(sleep_prepare),
     complete: Some(sleep_complete),
@@ -550,7 +576,9 @@ static SLEEP_OPS: SleepOps = SleepOps(bindings::dev_pm_ops {
     freeze: Some(sleep_freeze),
     freeze_noirq: Some(sleep_freeze_noirq),
     thaw: Some(sleep_thaw),
+    poweroff: Some(sleep_poweroff),
     restore_noirq: Some(sleep_restore_noirq),
+    restore: Some(sleep_restore),
     // SAFETY: All-zero is the absence of every other callback.
     ..unsafe { core::mem::zeroed() }
 });

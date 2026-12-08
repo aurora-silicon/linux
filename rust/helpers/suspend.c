@@ -27,4 +27,9 @@ __rust_helper bool rust_helper_pm_hibernate_is_restored(void)
 {
 	return pm_hibernate_is_restored();
 }
+
+__rust_helper int rust_helper_pm_hibernate_restored_cold(void)
+{
+	return pm_hibernate_restored_cold();
+}
 #endif
