@@ -523,6 +523,8 @@ static void apple_rtkit_management_rx_iop_pwr_ack(struct apple_rtkit *rtk,
 	dev_dbg(rtk->dev, "RTKit: IOP power state transition: 0x%x -> 0x%x\n",
 		rtk->iop_power_state, new_state);
 	WRITE_ONCE(rtk->iop_power_state, new_state);
+	if (new_state == APPLE_RTKIT_PWR_STATE_ON)
+		rtk->crashlog_retained = false;
 
 	/*
 	 * A retained wake: a co-processor may report QUIESCED when it starts
@@ -1156,6 +1158,21 @@ static void apple_rtkit_crashlog_rx(struct apple_rtkit *rtk, u64 msg)
 		 */
 		if (!reports_crash)
 			return;
+	} else if (rtk->crashlog_retained && !reports_crash &&
+		   (rtk->crashlog_buffer.buffer || rtk->crashlog_buffer.iomem) &&
+		   !apple_rtkit_crashlog_header_valid(rtk)) {
+		/*
+		 * After apple_rtkit_reinit_cold_retaining_buffers(), a freshly
+		 * booted firmware re-requests its host-allocated crashlog
+		 * buffer on the started endpoint. Hand back the retained
+		 * mapping once, as the other system endpoints do via
+		 * apple_rtkit_common_rx_get_buffer().
+		 */
+		rtk->crashlog_retained = false;
+		if (apple_rtkit_common_rx_get_buffer(rtk, &rtk->crashlog_buffer,
+						     APPLE_RTKIT_EP_CRASHLOG, msg))
+			goto no_buffer;
+		return;
 	}
 	if (reports_crash) {
 		if (rtk->crashlog_buffer.size <
@@ -3047,6 +3064,7 @@ static void apple_rtkit_reset_session(struct apple_rtkit *rtk, bool keep_buffers
 		rtk->syslog_inherited = false;
 		rtk->crashlog_inherited = false;
 	}
+	rtk->crashlog_retained = false;
 
 	bitmap_zero(rtk->endpoints, APPLE_RTKIT_MAX_ENDPOINTS);
 	set_bit(APPLE_RTKIT_EP_MGMT, rtk->endpoints);
@@ -3074,6 +3092,20 @@ static void apple_rtkit_reset_session(struct apple_rtkit *rtk, bool keep_buffers
 	WRITE_ONCE(rtk->shutting_down, false);
 	apple_rtkit_set_rx_locked(rtk, apple_rtkit_rx);
 	spin_unlock_irqrestore(&rtk->mbox->rx_lock, flags);
+}
+
+static void apple_rtkit_expect_retained_crashlog(struct apple_rtkit *rtk)
+{
+	/*
+	 * Only host-allocated crashlog buffers are re-requested by freshly
+	 * booted firmware; a firmware-owned or placed buffer is never treated
+	 * as a pending buffer request.
+	 */
+	rtk->crashlog_retained = rtk->crashlog_buffer.size &&
+				 (rtk->crashlog_buffer.buffer ||
+				  rtk->crashlog_buffer.iomem) &&
+				 !rtk->crashlog_inherited &&
+				 !rtk->crashlog_placed;
 }
 
 /* apple_rtkit_reset_session(), then the mailbox started again. */
@@ -3104,6 +3136,23 @@ int apple_rtkit_reinit_retaining_buffers(struct apple_rtkit *rtk)
 	return apple_rtkit_reinit_session(rtk, true, false);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_reinit_retaining_buffers);
+
+int apple_rtkit_reinit_cold_retaining_buffers(struct apple_rtkit *rtk)
+{
+	int ret;
+
+	apple_rtkit_reset_session(rtk, true, false);
+	apple_rtkit_expect_retained_crashlog(rtk);
+	ret = apple_mbox_start(rtk->mbox);
+	if (!ret)
+		ret = apple_mbox_restore(rtk->mbox);
+	if (ret) {
+		apple_rtkit_detach_rx(rtk);
+		flush_workqueue(rtk->wq);
+	}
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_reinit_cold_retaining_buffers);
 
 /**
  * apple_rtkit_reinit_retaining_context() - Reset a session whose firmware resumes
