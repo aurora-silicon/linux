@@ -103,7 +103,7 @@ struct Work;impl Work{
 }
 struct Completion;impl Completion{fn status(&self)->Status{Status}fn work_state(&self)->Result<Work>{Ok(Work)}}
 struct Order{wait_through:[Option<u64>;2]}
-struct Packet{command:Validated,completion:Completion,order:Order}
+struct Packet{command:Validated,completion:Completion,order:Order,context:Context}
 impl Packet{fn check_dependencies(&self)->Result{if SIGNALLED.load(Ordering::SeqCst){Err(PRODUCER_FAILED)}else{Ok(())}}fn cancel_requested(&self)->bool{now_ns()>=CANCEL.load(Ordering::SeqCst)}fn is_published(&self)->bool{false}}
 const PRODUCER_FAILED:i32=ECANCELED;
 #[derive(Default)]struct DeferredBatch{failed:usize}
@@ -119,7 +119,7 @@ impl DeferredBatch{
 }
 struct Recovery;impl Recovery{fn pending(&self)->bool{MODE.load(Ordering::SeqCst)==1}}
 struct Init;impl Init{fn compute_vm_cached(&self,_:&())->bool{true}}
-struct Context;impl Context{fn vm(&self)->&(){&()}}
+struct Context;impl Context{fn vm(&self)->&(){&()} fn outlived_firmware(&self)->bool{false}}
 struct Memory;impl Memory{fn recovery_state(_:&Init)->Result<u32>{Ok(0)}}
 struct Queues;
 impl Queues{
@@ -187,7 +187,7 @@ fn backend()->Backend{
 }
 fn main(){
  let b=backend();
- let p=Arc::new(Packet{command:Validated::Compute{scratch:Scratch},completion:Completion,order:Order{wait_through:[None,None]}});
+ let p=Arc::new(Packet{context:Context,command:Validated::Compute{scratch:Scratch},completion:Completion,order:Order{wait_through:[None,None]}});
  for mode in 0..4 {
   MODE.store(mode,Ordering::SeqCst);NOW.store(0,Ordering::SeqCst);CALLS.store(0,Ordering::SeqCst);REPORTED.store(usize::MAX,Ordering::SeqCst);
   let r=b.compute_packet(&p,&mut DeferredBatch::default());

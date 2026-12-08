@@ -2701,9 +2701,29 @@ static void atcphy_test_t8103_dp_stop_guards(struct kunit *test)
 			(u32)AUSPLL_CLKOUT_MASTER_DRVR_EN);
 }
 
+static void atcphy_test_dpphy_submode(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_t8103_dp(test);
+	struct phy *phy = kunit_kzalloc(test, sizeof(*phy), GFP_KERNEL);
+	union phy_configure_opts opts = {};
+
+	KUNIT_ASSERT_NOT_NULL(test, phy);
+	phy_set_drvdata(phy, atcphy);
+	atcphy->mode = APPLE_ATCPHY_MODE_DP;
+
+	KUNIT_EXPECT_EQ(test, atcphy_dpphy_set_mode(phy, PHY_MODE_DP, 0), 0);
+	KUNIT_EXPECT_EQ(test, atcphy_dpphy_set_mode(phy, PHY_MODE_DP, 1), 0);
+	KUNIT_EXPECT_EQ(test, atcphy_dpphy_set_mode(phy, PHY_MODE_USB_HOST, 0), -EINVAL);
+
+	KUNIT_EXPECT_EQ(test, atcphy_dpphy_validate(phy, PHY_MODE_DP, 1, &opts), 0);
+	KUNIT_EXPECT_EQ(test, opts.dp.lanes, 4U);
+	KUNIT_EXPECT_EQ(test, atcphy_dpphy_validate(phy, PHY_MODE_USB_HOST, 0, &opts), -EINVAL);
+}
+
 static struct kunit_case atcphy_t8103_dp_test_cases[] = {
 	KUNIT_CASE(atcphy_test_t8103_dp_stop),
 	KUNIT_CASE(atcphy_test_t8103_dp_stop_guards),
+	KUNIT_CASE(atcphy_test_dpphy_submode),
 	{}
 };
 

@@ -254,10 +254,7 @@ static void cd321x_mux_test_stop(void *data)
 {
 	struct cd321x *cd = data;
 
-	scoped_guard(mutex, &cd->tps.lock)
-		cd321x_pm_remove(&cd->pm);
-	cancel_delayed_work_sync(&cd->resume_work);
-	cancel_delayed_work_sync(&cd->update_work);
+	cd321x_stop_work(cd);
 	if (!IS_ERR_OR_NULL(cd->tps.partner))
 		typec_unregister_partner(cd->tps.partner);
 	cd->tps.partner = NULL;

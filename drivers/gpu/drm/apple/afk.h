@@ -832,6 +832,9 @@ int afk_service_call_timeout_len(struct apple_epic_service *service, u16 group,
 				 size_t *received);
 bool afk_service_call_ring_unread(struct apple_epic_service *service, u16 group,
 				  u32 command, const void *data, size_t data_len);
+int afk_service_call_nowait(struct apple_epic_service *service, u16 group,
+			    u32 command, const void *data, size_t data_len,
+			    size_t data_pad, size_t output_pad);
 
 /* Strict variants return only firmware-reported bytes; legacy callers unchanged. */
 int afk_send_command_with_reply_len(struct apple_epic_service *service, u8 type,
