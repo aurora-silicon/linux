@@ -52,6 +52,7 @@
 		chain@0 {
 			reg = <0>;
 			label = "ext3";
+			apple,dcp = <&dcpext3>;
 			apple,pwrgate-aux;
 			apple,gapf-offset = <0x740>;
 			apple,pwrgate-offsets = <0xfb4 0xfd8>;
@@ -64,6 +65,7 @@
 		chain@1 {
 			reg = <1>;
 			label = "ext2";
+			apple,dcp = <&dcpext2>;
 			apple,pwrgate-aux;
 			apple,gapf-offset = <0xd80>;
 			apple,pwrgate-offsets = <0xb34 0xb58>;
@@ -76,6 +78,7 @@
 		chain@2 {
 			reg = <2>;
 			label = "ext1";
+			apple,dcp = <&dcpext1>;
 			apple,pwrgate-aux;
 			apple,gapf-offset = <0xd00>;
 			apple,pwrgate-offsets = <0x6b4 0x6d8>;
@@ -88,6 +91,7 @@
 		chain@3 {
 			reg = <3>;
 			label = "ext0";
+			apple,dcp = <&dcpext0>;
 			apple,pwrgate-aux;
 			apple,gapf-offset = <0x840>;
 			apple,pwrgate-offsets = <0x234 0x258>;
@@ -135,16 +139,6 @@
 	memory@0 {
 		device_type = "memory";
 		reg = <0 0 0 0>;
-	};
-
-	serial0: serial@429200000 {
-		compatible = "apple,s5l-uart";
-		reg = <0x4 0x29200000 0x0 0x1000>;
-		reg-io-width = <4>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1559 IRQ_TYPE_LEVEL_HIGH>;
-		clocks = <&clkref>, <&clkref>;
-		clock-names = "uart", "clk_uart_baud0";
 	};
 
 	clk_disp0: clock-disp0 {
@@ -1283,6 +1277,13 @@
 	apple,sleep-wake-type;
 	/* VDD_CIO mask: bit 8 + bit 0 keeps port 0 powered for atc0_common at commit. */
 	apple,sleep-pmvc = <0x101>;
+	/* The SMC PMU's event names (J616c ADT, smc-pmu event_name-bitN) */
+	apple,wake-reasons = <0 8 9 10 11 12 13 40 41 42 43 44 45 48>;
+	apple,wake-reason-names = "pwrbtn", "lid", "sdconn", "codec", "charger",
+				  "trackpadkeyboard", "wifibt", "acattach", "acdetach",
+				  "USB-C_plug", "USB2_plug", "USB2_wake", "aupo", "rtc";
+	/* Woken for one of these alone, the system sleeps again without user space */
+	apple,dark-wake-reasons = "USB-C_plug", "wifibt";
 	status = "okay";
 };
 
@@ -1687,10 +1688,14 @@
 
 	multi-touch {
 		apple,power-method = <2>;
-		/* Fingers reach a tool area of about 1010 (J616c records). */
-		apple,palm-classes;
-		apple,palm-class-tool-major = <1400>;
-		apple,palm-tool-major = <2200>;
+		/* Touch states and path IDs (1/2/5/6 hover/approach, 3/4 touching). */
+		apple,touch-states;
+		/*
+		 * Fingers reach a tool area of ~1010 (J616c records); hand classes
+		 * (6, 7, 8, 12) past 1100 on two reports, or any surface contact
+		 * past 2200 at once, mark a palm.
+		 */
+		apple,palm-tool-area = <1100 2200>;
 	};
 
 	keyboard: keyboard {
@@ -1894,6 +1899,7 @@
 			     <19 IRQ_TYPE_EDGE_RISING>;
 		interrupt-names = "irq", "select", "sleep", "wake";
 		apple,event-irq-in-sleep;
+		wakeup-source;
 		apple,sleep-ssps;
 
 		typec0: connector {
@@ -1945,6 +1951,7 @@
 			     <45 IRQ_TYPE_EDGE_RISING>;
 		interrupt-names = "irq", "select", "sleep", "wake";
 		apple,event-irq-in-sleep;
+		wakeup-source;
 		apple,sleep-ssps;
 
 		typec1: connector {
@@ -1987,6 +1994,7 @@
 			     <19 IRQ_TYPE_EDGE_RISING>;
 		interrupt-names = "irq", "select", "sleep", "wake";
 		apple,event-irq-in-sleep;
+		wakeup-source;
 		apple,sleep-ssps;
 
 		typec2: connector {
@@ -2739,25 +2747,9 @@
 	apple,cam-connections-scheme = <0x10>;
 	apple,center-stage;
 	status = "okay";
-
-	/* The front camera, an IMX958: firmware configuration 5. */
-	sensor-presets {
-		/* 1920x1080 */
-		preset0 {
-			apple,config-index = <5>;
-			apple,input-size = <1920 2160>;
-			apple,output-size = <1920 1080>;
-			apple,crop = <0 0 1920 1080>;
-		};
-		/* 1280x720 */
-		preset1 {
-			apple,config-index = <5>;
-			apple,input-size = <1920 2160>;
-			apple,output-size = <1280 720>;
-			apple,crop = <0 0 1920 1080>;
-		};
-	};
 };
+
+#include "isp-imx958.dtsi"
 
 &isp_dart0 {
 	status = "okay";
@@ -2995,3 +2987,13 @@
 &jpeg1 {
 	status = "okay";
 };
+
+/*
+ * USB4/Thunderbolt on all three Type-C ports, as on the J614s/J616s: typec0 (left back, hpm0,
+ * ACIO0), typec1 (left front, hpm1, ACIO1) and typec2 (right, hpm2, ACIO2). The J616c ADT pairs
+ * them by hpm0-2's acio-parent and acio0-2's atc-phy-parent, and its acio0-2, acio-cpu0-2,
+ * dart-acio0-2, apciec0-2 and dart-apciec0-2 equal the J616s's (and the J614c's). The routers'
+ * LSTX pins are in the AOP pin controller, which the HDMI display gate enables with its chain.
+ */
+#include "t604x-usb4-typec.dtsi"
+#include "t6040-usb4-routers.dtsi"

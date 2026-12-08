@@ -18,6 +18,7 @@
  * mirrors (V4L2_CID_ROTATE, _HFLIP, _VFLIP: the mirrors apply to the
  * rotated picture).
  */
+#include <kunit/visibility.h>
 #include <linux/crc32.h>
 #include <linux/delay.h>
 #include <linux/ktime.h>
@@ -31,12 +32,14 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
 #include <linux/reset.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
+#include <linux/soc/apple/dart.h>
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
 
@@ -95,6 +98,7 @@ struct apple_scaler {
 	const struct apple_scaler_variant *variant;
 	struct dev_pm_domain_list *pd_list;
 	struct reset_control *rst;
+	struct device *dart;
 	struct mutex lock;	/* serialises ioctls and queue state */
 	struct v4l2_device v4l2_dev;
 	struct video_device vdev;
@@ -181,15 +185,39 @@ static int asc_hw_init(struct apple_scaler *asc)
 
 /*
  * Reset the engine; if it does not go idle, fall back to the PMGR reset of
- * its power domain and try once more.
+ * its power domain and try once more. The scaler's DART shares that PMGR
+ * domain, so save its translation state before pulsing the reset and restore
+ * it afterwards; otherwise the reset wipes the live TTBRs behind apple-dart's
+ * back and the next autosuspend saves zeros until reboot.
  */
 static int asc_reset_engine(struct apple_scaler *asc)
 {
 	int ret = asc_hw_init(asc);
+	int rst_ret, dart_ret;
 
-	if (ret && asc->rst && !reset_control_reset(asc->rst))
-		ret = asc_hw_init(asc);
-	return ret;
+	if (!ret || !asc->rst || !asc->dart)
+		return ret;
+
+	dart_ret = apple_dart_state_save(asc->dart);
+	if (dart_ret) {
+		dev_err_ratelimited(asc->dev,
+				    "failed to save DART state before PMGR reset: %d\n",
+				    dart_ret);
+		return dart_ret;
+	}
+
+	rst_ret = reset_control_reset(asc->rst);
+	dart_ret = apple_dart_state_restore(asc->dart);
+	if (dart_ret) {
+		dev_err_ratelimited(asc->dev,
+				    "failed to restore DART state after PMGR reset: %d\n",
+				    dart_ret);
+		return dart_ret;
+	}
+	if (rst_ret)
+		return rst_ret;
+
+	return asc_hw_init(asc);
 }
 
 static void asc_complete(struct apple_scaler *asc, struct apple_scaler_ctx *ctx, int err,
@@ -521,7 +549,7 @@ static int asc_fill(const struct apple_scaler *asc, struct v4l2_pix_format_mplan
 	}
 	if (f->yuv) {
 		pix->ycbcr_enc = in.ycbcr_enc;
-		if (ref && v4l2_is_format_yuv(v4l2_format_info(ref->pixelformat)))
+		if (rf && rf->yuv)
 			pix->ycbcr_enc = ref->ycbcr_enc;
 		if (pix->ycbcr_enc == V4L2_YCBCR_ENC_DEFAULT)
 			pix->ycbcr_enc = V4L2_MAP_YCBCR_ENC_DEFAULT(pix->colorspace);
@@ -530,7 +558,7 @@ static int asc_fill(const struct apple_scaler *asc, struct v4l2_pix_format_mplan
 		    pix->ycbcr_enc != V4L2_YCBCR_ENC_BT2020)
 			pix->ycbcr_enc = V4L2_YCBCR_ENC_709;
 		pix->quantization = in.quantization;
-		if (ref && v4l2_is_format_yuv(v4l2_format_info(ref->pixelformat)))
+		if (rf && rf->yuv)
 			pix->quantization = ref->quantization;
 		if (pix->quantization == V4L2_QUANTIZATION_DEFAULT)
 			pix->quantization = V4L2_QUANTIZATION_LIM_RANGE;
@@ -542,6 +570,28 @@ static int asc_fill(const struct apple_scaler *asc, struct v4l2_pix_format_mplan
 		pix->xfer_func = V4L2_MAP_XFER_FUNC_DEFAULT(pix->colorspace);
 	return 0;
 }
+
+#if IS_ENABLED(CONFIG_KUNIT)
+int asc_fill_fmt_kunit(struct v4l2_pix_format_mplane *pix,
+		       const struct v4l2_pix_format_mplane *ref,
+		       u32 default_fourcc, bool fw_fronted)
+{
+	const struct apple_scaler_variant variant = {
+		.fw_fronted = fw_fronted,
+	};
+	struct apple_scaler *asc;
+	int ret;
+
+	asc = kzalloc_obj(*asc);
+	if (!asc)
+		return -ENOMEM;
+	asc->variant = &variant;
+	ret = asc_fill(asc, pix, ref, default_fourcc);
+	kfree(asc);
+	return ret;
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_fill_fmt_kunit);
+#endif
 
 static struct v4l2_rect asc_full_rect(const struct v4l2_pix_format_mplane *pix)
 {
@@ -2063,6 +2113,11 @@ static int asc_register_video(struct apple_scaler *asc)
 	return video_register_device(vdev, VFL_TYPE_VIDEO, APPLE_M2M_VIDEO_NR);
 }
 
+static void asc_put_device(void *dev)
+{
+	put_device(dev);
+}
+
 static int asc_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -2119,6 +2174,25 @@ static int asc_probe(struct platform_device *pdev)
 	asc->rst = devm_reset_control_get_optional_exclusive(dev, NULL);
 	if (IS_ERR(asc->rst))
 		return dev_err_probe(dev, PTR_ERR(asc->rst), "failed to get reset\n");
+	if (asc->rst) {
+		struct of_phandle_args iommu_spec;
+
+		if (!of_parse_phandle_with_args(dev->of_node, "iommus", "#iommu-cells", 0,
+						&iommu_spec)) {
+			struct platform_device *dart_pdev;
+
+			dart_pdev = of_find_device_by_node(iommu_spec.np);
+			of_node_put(iommu_spec.np);
+			if (dart_pdev) {
+				asc->dart = &dart_pdev->dev;
+				ret = devm_add_action_or_reset(dev, asc_put_device, asc->dart);
+				if (ret)
+					return ret;
+			}
+		}
+		if (!asc->dart)
+			dev_warn(dev, "no DART device for PMGR reset recovery\n");
+	}
 
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(64));
 	if (ret)

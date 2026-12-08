@@ -52,6 +52,8 @@ const ZLS_METADATA_STRIDE: u64 = 0x80;
 const MAX_DIMENSION: u16 = 16384;
 const MAX_LAYERS: u16 = 2048;
 pub(crate) const MAX_TILE_BUFFER: u64 = 32768;
+// 24 B/sample at 4x MSAA fits 32x16 utiles in 48 KiB, halving the tile count.
+pub(crate) const TILE_BUFFER_48K: u64 = 48 * 1024;
 // Eight RGBA8 render targets take 64 bytes a pixel across a 32x32 tile.
 pub(crate) const M5_MAX_TILE_BUFFER: u64 = 65536;
 const PROCESS_EMPTY: u32 = uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES;
@@ -834,7 +836,7 @@ impl Payload<'_> {
     ) -> Result<Validated> {
         // Everything M5 accepts beyond the G17P command set is gated on this.
         let m5 = variant.m5_commands;
-        let max_tile_buffer = if m5 { M5_MAX_TILE_BUFFER } else { MAX_TILE_BUFFER };
+        let max_tile_buffer = variant.max_tile_buffer;
         let attachment_rule = if m5 { AttachmentRule::Hint } else { AttachmentRule::Mapped };
         match self {
             Self::Render(cmd, _, attachments, ray_query, resources) => {
@@ -1304,5 +1306,56 @@ mod stream_tests {
             assert!(parser.next().unwrap().is_none());
             assert!(parser.finish().is_ok());
         }
+    }
+
+    #[test]
+    fn variant_tile_buffer_limits() {
+        use super::super::fw::variant::{V25F84, V25G83, V26A428, V26A428_M5, V26B123};
+
+        struct Mapped;
+        impl AddressSpace for Mapped {
+            fn covers(&self, _address: u64, _size: u64, _access: Access) -> bool {
+                true
+            }
+        }
+
+        const USER_BASE: u64 = 0x10_0000_0000;
+        let window = UscWindow { base: USER_BASE };
+        let mut cmd: uapi::drm_asahi_cmd_render =
+            // SAFETY: uapi::drm_asahi_cmd_render is a plain C struct; zero is valid.
+            unsafe { core::mem::zeroed() };
+        cmd.width_px = 64;
+        cmd.height_px = 64;
+        cmd.layers = 1;
+        cmd.utile_width_px = 32;
+        cmd.utile_height_px = 16;
+        cmd.samples = 4;
+        cmd.vdm_ctrl_stream_base = USER_BASE + 0x4000;
+        cmd.isp_scissor_base = USER_BASE + 0x8000;
+        cmd.bg.usc = 0x100;
+        cmd.eot.usc = 0x200;
+        cmd.partial_bg.usc = 0x300;
+        cmd.partial_eot.usc = 0x400;
+
+        // 24 B/sample * 32 * 16 * 4 = 49152 (48 KiB): accepted on A18 Pro (V26A428) and M5,
+        // rejected on unmeasured M4 Pro/Max variants.
+        cmd.sample_size_B = 24;
+        let payload = Payload::Render(&cmd, None, [&Attachments::EMPTY; 2], None, None);
+        assert!(payload.validate(&window, &V26A428, &Mapped).is_ok());
+        assert!(payload.validate(&window, &V26A428_M5, &Mapped).is_ok());
+        assert_eq!(payload.validate(&window, &V25G83, &Mapped).err(), Some(EINVAL));
+        assert_eq!(payload.validate(&window, &V25F84, &Mapped).err(), Some(EINVAL));
+        assert_eq!(payload.validate(&window, &V26B123, &Mapped).err(), Some(EINVAL));
+
+        // 32 B/sample * 32 * 16 * 4 = 65536 (64 KiB): rejected on A18 Pro, accepted on M5.
+        cmd.sample_size_B = 32;
+        let payload = Payload::Render(&cmd, None, [&Attachments::EMPTY; 2], None, None);
+        assert_eq!(payload.validate(&window, &V26A428, &Mapped).err(), Some(EINVAL));
+        assert!(payload.validate(&window, &V26A428_M5, &Mapped).is_ok());
+
+        // 16 B/sample * 32 * 16 * 4 = 32768 (32 KiB): accepted everywhere.
+        cmd.sample_size_B = 16;
+        let payload = Payload::Render(&cmd, None, [&Attachments::EMPTY; 2], None, None);
+        assert!(payload.validate(&window, &V25G83, &Mapped).is_ok());
     }
 }

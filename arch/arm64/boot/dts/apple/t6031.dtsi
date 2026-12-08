@@ -22,6 +22,18 @@
 	#address-cells = <2>;
 	#size-cells = <2>;
 
+	/*
+	 * The boot loader adds macOS's Low Power mode CPU ceiling and package
+	 * power target from the ADT (pmgr/clpc cpu-low-power-frequency-max and
+	 * pkg-lpm-power-target).
+	 */
+	clpc: performance-controller {
+		compatible = "apple,t6031-clpc", "apple,clpc";
+		apple,smc = <&smc>;
+		apple,power-key-id = "PHPC";
+		apple,low-power-smc-notice;
+	};
+
 	soc: soc {
 		compatible = "simple-bus";
 		#address-cells = <2>;
