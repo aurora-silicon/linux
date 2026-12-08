@@ -11,7 +11,8 @@ use core::{
     marker::Unpin,
     mem,
     ptr::{self, NonNull},
-    slice, //
+    slice,
+    sync::atomic::{AtomicI32, AtomicU64, Ordering as CoreOrd}, //
 };
 
 use kernel::{
@@ -797,6 +798,18 @@ impl AFKEndpoint {
         }
         Ok(())
     }
+    /// A reply with no matching call after a hibernation restore is leftover
+    /// firmware completion for a request that is not in this kernel. Drop it
+    /// without a warning. Any other unmatched reply is still an error.
+    fn stale_reply_after_restore() -> Result<()> {
+        // SAFETY: only reads a flag the PM core keeps until the next snapshot.
+        if unsafe { bindings::pm_hibernate_is_restored() } {
+            Ok(())
+        } else {
+            Err(ENOENT)
+        }
+    }
+
     /// Counts a message the endpoint could not handle and logs it. The log
     /// is throttled to the powers of two of the count, so that a stream of
     /// such messages cannot flood it.
@@ -860,10 +873,13 @@ impl AFKEndpoint {
                     // while an abandoned one is outstanding, so at most one
                     // slot is in use and the reply belongs to it.
                     _ if client.epic_v4 => {
-                        self.calls.iter().position(|c| c.is_some()).ok_or(ENOENT)?
+                        match self.calls.iter().position(|c| c.is_some()) {
+                            Some(slot) => slot,
+                            None => return Self::stale_reply_after_restore(),
+                        }
                     }
                     _ if tag == 0 || tag > self.calls.len() => return Err(EINVAL),
-                    _ => return Err(ENOENT),
+                    _ => return Self::stale_reply_after_restore(),
                 };
                 let tag = slot + 1;
                 let (future, ret) = match self.calls[slot].take() {
@@ -871,15 +887,17 @@ impl AFKEndpoint {
                     Some(CallSlot::Abandoned) => {
                         // The late reply to a call that timed out; its slot
                         // is free again.
-                        dev_warn!(
-                            client.dev,
-                            "Late reply for tag {} on endpoint {}",
-                            tag,
-                            self.index
-                        );
+                        if Self::stale_reply_after_restore().is_err() {
+                            dev_warn!(
+                                client.dev,
+                                "Late reply for tag {} on endpoint {}",
+                                tag,
+                                self.index
+                            );
+                        }
                         return Ok(());
                     }
-                    None => return Err(ENOENT),
+                    None => return Self::stale_reply_after_restore(),
                 };
                 let extra_data = ret.map(|mut ret| {
                     let len = cmp::min(data.len() - 4, ret.len());
@@ -1276,6 +1294,27 @@ const RETIRED_DRIVER_OVERRIDE: &CStr = c_str!("apple-aop-retired");
 /// running on the retained buffers, so the device is not brought up again
 /// before a reboot.
 static RETIRED: Atomic<bool> = Atomic::new(false);
+
+/// Set by unbind when the ASC CPU run bit reads 0: the co-processor was
+/// halted underneath this instance, as the boot loader stages it on every
+/// boot, including the one that resumes a hibernation image. A halted CPU
+/// neither answers nor DMAs, so the teardown sends nothing and frees
+/// everything, and the next probe starts the staged firmware as at boot.
+static HALTED_AT_UNBIND: Atomic<bool> = Atomic::new(false);
+
+/// Set by unbind with [`HALTED_AT_UNBIND`], cleared once the next probe set
+/// the run bit: that probe starts firmware staged by a boot other than the one
+/// this kernel was started on, so it maps that boot's firmware regions
+/// ([`AopData::remap_fw_regions_cold`]).
+static COLD_REPROBE: Atomic<bool> = Atomic::new(false);
+
+/// The firmware regions mapped in the default domain now (phys, IOVA, size):
+/// -1 until the first probe takes them from the device tree; a cold probe
+/// replaces them with those of the boot that resumed the image.
+const FW_SET_MAX: usize = 8;
+static FW_CUR_LEN: AtomicI32 = AtomicI32::new(-1);
+static FW_CUR: [[AtomicU64; 3]; FW_SET_MAX] =
+    [const { [const { AtomicU64::new(0) }; 3] }; FW_SET_MAX];
 
 impl ChildDevice {
     /// Keeps the child from binding to any driver again; it stays registered.
@@ -1728,6 +1767,37 @@ impl AopData {
             }
         }
         Ok(())
+    }
+
+    /// Stops the endpoints and shuts the firmware down for good (until the
+    /// boot loader stages it again), without tearing the instance down: no
+    /// call starts after it, and the firmware writes nothing more.
+    fn quiesce_for_image(&self) {
+        if !self.cpu_started.load(Acquire) || self.crashed.load(Acquire) {
+            return;
+        }
+        self.transport_closing.store(true, Release);
+        // Any call in progress finishes first; new ones see the flag.
+        for turn in &self.call_turn {
+            drop(turn.lock());
+        }
+        if let Err(e) = self.stop() {
+            dev_warn!(self.dev, "endpoints not stopped before the image ({:?})\n", e);
+        }
+        // Out of the lock: the shutdown drains the receive worker, which takes it.
+        let rtkit = self.rtkit.lock().take();
+        if let Some(mut rtkit) = rtkit {
+            match Pin::new(&mut rtkit).shutdown() {
+                Ok(()) => dev_info!(self.dev, "firmware shut down before the image is restored\n"),
+                Err(e) => dev_warn!(
+                    self.dev,
+                    "firmware shutdown before the image unconfirmed ({:?})\n",
+                    e
+                ),
+            }
+            self.rtkit.lock().as_mut().set(Some(rtkit));
+        }
+        self.crashed.store(true, Release);
     }
 
     fn shutdown_complete(&self, endpoint: u8) {
@@ -2184,17 +2254,16 @@ impl AopData {
         ec0p: u64,
         allow_ed0p: bool,
     ) -> Result<Option<(u64, u64)>> {
-        // SAFETY: `dev` is a live device being probed.
-        let np = unsafe { (*dev.as_raw()).of_node };
-        if np.is_null() {
-            return Err(ENODEV);
-        }
-        // SAFETY: `np` is the device's node, valid while it is bound.
-        let count = unsafe { bindings::of_reserved_mem_region_count(np) };
-        if count <= 0 {
-            dev_err!(dev, "No firmware memory-region from the bootloader");
-            return Err(ENOENT);
-        }
+        let set = Self::fw_set_load(dev)?;
+        let domain = Self::fw_domain(dev)?;
+        let external_data = Self::check_fw_set(dev, Some(domain), ec0p, allow_ed0p, &set)?;
+        Self::fw_set_store(&set)?;
+        Ok(external_data)
+    }
+
+    /// The device's translated IOMMU domain, which the firmware segments are
+    /// mapped in.
+    fn fw_domain(dev: &device::Device) -> Result<*mut bindings::iommu_domain> {
         // SAFETY: `dev` is a live device being probed.
         let domain = unsafe { bindings::iommu_get_domain_for_dev(dev.as_raw()) };
         let ty = if domain.is_null() {
@@ -2207,13 +2276,80 @@ impl AopData {
             dev_err!(dev, "No translated IOMMU domain for the firmware");
             return Err(ENODEV);
         }
+        Ok(domain)
+    }
+
+    /// The device's node and its number of firmware memory-regions.
+    fn fw_node(dev: &device::Device) -> Result<(*mut bindings::device_node, c_int)> {
+        // SAFETY: `dev` is a live device being probed.
+        let np = unsafe { (*dev.as_raw()).of_node };
+        if np.is_null() {
+            return Err(ENODEV);
+        }
+        // SAFETY: `np` is the device's node, valid while it is bound.
+        let count = unsafe { bindings::of_reserved_mem_region_count(np) };
+        if count <= 0 {
+            dev_err!(dev, "No firmware memory-region from the bootloader");
+            return Err(ENOENT);
+        }
+        Ok((np, count))
+    }
+
+    /// The firmware regions the default domain maps now: the device tree's,
+    /// until a resume from disk replaced them with those of the boot that
+    /// resumed.
+    fn fw_set_load(dev: &device::Device) -> Result<KVec<(u64, u64, u64)>> {
+        let mut set = KVec::new();
+        let len = FW_CUR_LEN.load(CoreOrd::Acquire);
+        if len >= 0 {
+            for r in FW_CUR.iter().take(len as usize) {
+                set.push(
+                    (
+                        r[0].load(CoreOrd::Relaxed),
+                        r[1].load(CoreOrd::Relaxed),
+                        r[2].load(CoreOrd::Relaxed),
+                    ),
+                    GFP_KERNEL,
+                )?;
+            }
+            return Ok(set);
+        }
+        let (np, count) = Self::fw_node(dev)?;
+        for idx in 0..count {
+            let region = Self::fw_region(np, idx).inspect_err(|e| {
+                dev_err!(dev, "Invalid firmware memory-region {} ({:?})", idx, e);
+            })?;
+            set.push(region, GFP_KERNEL)?;
+        }
+        Ok(set)
+    }
+
+    fn fw_set_store(set: &[(u64, u64, u64)]) -> Result<()> {
+        if set.len() > FW_SET_MAX {
+            return Err(E2BIG);
+        }
+        for (slot, r) in FW_CUR.iter().zip(set.iter()) {
+            slot[0].store(r.0, CoreOrd::Relaxed);
+            slot[1].store(r.1, CoreOrd::Relaxed);
+            slot[2].store(r.2, CoreOrd::Relaxed);
+        }
+        FW_CUR_LEN.store(set.len() as i32, CoreOrd::Release);
+        Ok(())
+    }
+
+    /// The layout rules of a set of firmware regions, and with `domain`
+    /// that every page is mapped where the set says.
+    fn check_fw_set(
+        dev: &device::Device,
+        domain: Option<*mut bindings::iommu_domain>,
+        ec0p: u64,
+        allow_ed0p: bool,
+        set: &[(u64, u64, u64)],
+    ) -> Result<Option<(u64, u64)>> {
         let mut etext = false;
         let mut etext_end = 0;
         let mut external_data = None;
-        for idx in 0..count {
-            let (phys, iova, size) = Self::fw_region(np, idx).inspect_err(|e| {
-                dev_err!(dev, "Invalid firmware memory-region {} ({:?})", idx, e);
-            })?;
+        for (idx, &(phys, iova, size)) in set.iter().enumerate() {
             if phys % FW_REGION_PAGE != 0
                 || size == 0
                 || size % FW_REGION_PAGE != 0
@@ -2248,6 +2384,9 @@ impl AopData {
                     return Err(EINVAL);
                 }
             }
+            let Some(domain) = domain else {
+                continue;
+            };
             let mut off = 0;
             while off < size {
                 // SAFETY: `domain` is the device's domain, live while it is
@@ -2277,13 +2416,159 @@ impl AopData {
                 );
                 return Err(EINVAL);
             }
-            dev_info!(
-                dev,
-                "Validated external data region at IOVA {:#x}, size {:#x}",
-                iova,
-                size
-            );
+            if domain.is_some() {
+                dev_info!(
+                    dev,
+                    "Validated external data region at IOVA {:#x}, size {:#x}",
+                    iova,
+                    size
+                );
+            }
         }
+        Ok(external_data)
+    }
+
+    /// The firmware segments after a resume from disk. The boot that resumed
+    /// the image staged the firmware anew and placed some of its DRAM
+    /// segments elsewhere than the boot this kernel was started on (the
+    /// `__OS_LOG` moves on every boot). Their places come from the device tree
+    /// of the running boot, which the boot loader leaves at a fixed address:
+    /// the previous set's mappings this boot does not have are removed, this
+    /// boot's are mapped (at the IOVA its device tree gives), checked as at
+    /// boot, and become the current set. Without that device tree the current
+    /// set is only checked, as before.
+    fn remap_fw_regions_cold(
+        dev: &device::Device,
+        ec0p: u64,
+        allow_ed0p: bool,
+    ) -> Result<Option<(u64, u64)>> {
+        let (np, _) = Self::fw_node(dev)?;
+        let prev = Self::fw_set_load(dev)?;
+        let domain = Self::fw_domain(dev)?;
+        let mut raw = [bindings::aura_fw_region {
+            phys: 0,
+            iova: 0,
+            size: 0,
+        }; FW_SET_MAX];
+        let n = if cfg!(CONFIG_APPLE_AURA_HIBERNATE) {
+            // SAFETY: `np` is the device's node and `raw` has room for
+            // `FW_SET_MAX` entries.
+            unsafe {
+                bindings::aura_hibernate_boot_fw_regions(np, raw.as_mut_ptr(), FW_SET_MAX as u32)
+            }
+        } else {
+            -(bindings::ENODEV as c_int)
+        };
+        if n == -(bindings::ENODEV as c_int) {
+            dev_warn!(
+                dev,
+                "resume from disk: no device tree of this boot; checking the current firmware regions"
+            );
+            return Self::check_fw_regions(dev, ec0p, allow_ed0p);
+        }
+        if n < 0 {
+            dev_err!(
+                dev,
+                "This boot's firmware memory-regions are not available ({}); the firmware cannot be mapped",
+                n
+            );
+            return Err(Error::from_errno(n));
+        }
+        let mut boot = KVec::new();
+        for r in &raw[..n as usize] {
+            boot.push((r.phys, r.iova, r.size), GFP_KERNEL)?;
+        }
+        // The layout first: nothing is mapped for a set that breaks it.
+        Self::check_fw_set(dev, None, ec0p, allow_ed0p, &boot)?;
+        // Mapped like the IOMMU core maps a direct region of this device.
+        // SAFETY: `np` is a valid node.
+        let coherent = unsafe { bindings::of_dma_is_coherent(np) };
+        let mut prot = (bindings::IOMMU_READ | bindings::IOMMU_WRITE) as c_int;
+        if coherent {
+            prot |= bindings::IOMMU_CACHE as c_int;
+        }
+        // The previous set's regions that this boot moved: unmap only pages
+        // that still map the old physical range, never anything else at that
+        // IOVA. Repeating it after a partial failure is harmless.
+        for &(phys, iova, size) in prev.iter() {
+            if boot.iter().any(|r| *r == (phys, iova, size)) {
+                continue;
+            }
+            let mut off = 0;
+            while off < size {
+                // SAFETY: `domain` is the device's domain, live while it is
+                // bound.
+                let back = unsafe { bindings::iommu_iova_to_phys(domain, iova + off) };
+                if back == phys + off {
+                    // SAFETY: As above; the page was mapped for this region.
+                    let done = unsafe {
+                        bindings::iommu_unmap(
+                            domain,
+                            (iova + off) as usize,
+                            FW_REGION_PAGE as usize,
+                        )
+                    };
+                    if done != FW_REGION_PAGE as usize {
+                        dev_err!(dev, "Could not unmap IOVA {:#x} of the old boot", iova + off);
+                        return Err(EIO);
+                    }
+                }
+                off += FW_REGION_PAGE;
+            }
+        }
+        // This boot's regions: map what is missing, refuse what is taken.
+        let mut moved = 0;
+        for (idx, &(phys, iova, size)) in boot.iter().enumerate() {
+            let mut off = 0;
+            let mut mapped = 0;
+            while off < size {
+                // SAFETY: `domain` is the device's domain, live while it is
+                // bound.
+                let back = unsafe { bindings::iommu_iova_to_phys(domain, iova + off) };
+                if back != phys + off {
+                    if back != 0 {
+                        dev_err!(
+                            dev,
+                            "IOVA {:#x} for this boot's firmware region {} is in use ({:#x})",
+                            iova + off,
+                            idx,
+                            back
+                        );
+                        return Err(EBUSY);
+                    }
+                    // SAFETY: As above; the IOVA page is free and the physical
+                    // page is this boot's firmware segment, which Linux does
+                    // not own (checked by the helper).
+                    let err = unsafe {
+                        bindings::iommu_map(
+                            domain,
+                            (iova + off) as usize,
+                            phys + off,
+                            FW_REGION_PAGE as usize,
+                            prot,
+                            bindings::GFP_KERNEL,
+                        )
+                    };
+                    if err != 0 {
+                        dev_err!(dev, "Could not map IOVA {:#x} ({})", iova + off, err);
+                        return Err(Error::from_errno(err));
+                    }
+                    mapped += 1;
+                }
+                off += FW_REGION_PAGE;
+            }
+            if mapped != 0 {
+                moved += 1;
+            }
+        }
+        let external_data = Self::check_fw_set(dev, Some(domain), ec0p, allow_ed0p, &boot)?;
+        Self::fw_set_store(&boot)?;
+        dev_info!(
+            dev,
+            "resume from disk: {} firmware regions of this boot mapped, {} of them moved\n",
+            boot.len(),
+            moved
+        );
         Ok(external_data)
     }
 
@@ -2511,6 +2796,16 @@ impl AOP for AopData {
         // No registration is queued after this point, so once the queue is
         // empty the list of children is complete.
         self.registration_queue.drain();
+        let halted = HALTED_AT_UNBIND.xchg(false, Acquire) && self.cpu_started.load(Acquire);
+        if halted {
+            // Nobody answers: the children's unbind calls fail at once
+            // instead of each waiting for a reply.
+            self.transport_closing.store(true, Release);
+            dev_info!(
+                self.dev,
+                "co-processor halted underneath (resume from disk): releasing the old session without a shutdown\n"
+            );
+        }
         // Unbind the children while the transport still works, so that their
         // unbind can talk to their services. Then drop any listener a child
         // left behind: no report may reach a driver that is going away.
@@ -2521,8 +2816,10 @@ impl AOP for AopData {
         self.hid_listeners.lock().clear();
         self.report_listeners.lock().clear();
         self.transport_closing.store(true, Release);
-        if let Err(e) = self.stop() {
-            dev_err!(self.dev, "Failed to stop AOP {:?}", e);
+        if !halted {
+            if let Err(e) = self.stop() {
+                dev_err!(self.dev, "Failed to stop AOP {:?}", e);
+            }
         }
         // Take the handle out of the shared state before dropping it: the
         // drop waits for the RTKit receive worker, which takes the same lock.
@@ -2530,7 +2827,7 @@ impl AOP for AopData {
         let rtkit = self.rtkit.lock().take();
         let mut quiesced = true;
         if let Some(mut rtkit) = rtkit {
-            if self.quiesce_on_unbind && self.cpu_started.load(Acquire) {
+            if self.quiesce_on_unbind && self.cpu_started.load(Acquire) && !halted {
                 // The co-processor DMAs into the shared buffers until it has
                 // acknowledged the shutdown. If it does not, nothing it may
                 // still write to can be freed.
@@ -3229,11 +3526,20 @@ const HW_CFG_T6040: AopHwConfig = AopHwConfig {
     without_fw_regions: None,
     s2r_notice: AOP_S2R_ENDPOINTS | AOP_S2R_AP_IDLE,
 };
+/// T6040 (J616s) AFK sleep and wake order: the same endpoint sequence T6041
+/// uses. T6040 already used that order under the shared t604x compatible
+/// `apple,t6041-aop`. HW_CFG_T6040 itself stays empty so SoCs that copy it
+/// do not inherit a T604x-only sequence.
+const HW_CFG_T6040_AFK: AopHwConfig = AopHwConfig {
+    sleep_endpoints: &[0x2b, 0x2a, 0x24, 0x20, 0x27, 0x26, 0x28, 0x25, 0x21, 0x29, 0x23, 0x22],
+    wake_endpoints: &[0x22, 0x23, 0x29, 0x21, 0x25, 0x28, 0x26, 0x27, 0x20, 0x24, 0x2a, 0x2b],
+    ..HW_CFG_T6040
+};
 /// T6041 (J616C): as T6040, with the AFK sleep and wake order macOS 26.6.2 uses on the J616C
 /// (trace, 8 Nov 2026: sleep to these endpoints in this order, then the AP idle notice).
 const HW_CFG_T6041: AopHwConfig = AopHwConfig {
-    sleep_endpoints: &[0x2b, 0x2a, 0x24, 0x20, 0x27, 0x26, 0x28, 0x25, 0x21, 0x29, 0x23, 0x22],
-    wake_endpoints: &[0x22, 0x23, 0x29, 0x21, 0x25, 0x28, 0x26, 0x27, 0x20, 0x24, 0x2a, 0x2b],
+    sleep_endpoints: HW_CFG_T6040_AFK.sleep_endpoints,
+    wake_endpoints: HW_CFG_T6040_AFK.wake_endpoints,
     ..HW_CFG_T6040
 };
 /// T8132 (J713): as T6040. The bootloader hands the AOP over the same way, with
@@ -3386,9 +3692,91 @@ unsafe extern "C" fn aop_resume(dev: *mut bindings::device) -> c_int {
     0
 }
 
+/// The kernel that loads a hibernation image started this co-processor for
+/// its own boot, and its buffers are about to be overwritten by the image:
+/// shut the firmware down first, so that it stops writing into them. It
+/// cannot be started again before a reboot (it does not answer a new boot
+/// handshake), which the restored kernel finds out from the run bit.
+///
+/// # Safety
+///
+/// Called by the PM core with a bound AOP device.
+unsafe extern "C" fn aop_freeze(dev: *mut bindings::device) -> c_int {
+    // SAFETY: only reads a flag.
+    if !unsafe { bindings::apple_rtkit_hib_restoring() } {
+        return 0;
+    }
+    // SAFETY: by this function's contract.
+    unsafe { aop_from_dev(dev) }.quiesce_for_image();
+    0
+}
+
+/// A resume from disk is a cold boot: the boot loader staged the co-processor
+/// anew and left it halted. The session this kernel holds is gone, but
+/// nothing tells its clients: every call they make waits for a reply that
+/// never comes, and the mailbox keeps the doorbells, which the firmware the
+/// next probe starts would take as its own first messages. So the transport
+/// closes here, before any client runs, and the device is probed again once
+/// the tasks are thawed: the unbind finds the run bit clear and drops the old
+/// session without a shutdown, the probe starts the firmware as at boot and
+/// registers the services again, each of which sets itself up from scratch.
+/// A co-processor that runs was started by the kernel that loaded the image,
+/// for its own session: it stays off until a reboot.
+///
+/// # Safety
+///
+/// Called by the PM core with a bound AOP device.
+unsafe extern "C" fn aop_restore(dev: *mut bindings::device) -> c_int {
+    // SAFETY: only reads a flag.
+    if !unsafe { bindings::pm_hibernate_is_restored() } {
+        return 0;
+    }
+    // SAFETY: by this function's contract.
+    let data = unsafe { aop_from_dev(dev) };
+    if !data.cpu_started.load(Acquire) || data.removing.load(Acquire) {
+        return 0;
+    }
+    data.transport_closing.store(true, Release);
+    // SAFETY: the PM core runs this callback on a bound device, under its
+    // device lock.
+    let bound = unsafe { device::Device::<Bound>::from_raw(dev) };
+    let Ok(pdev) = <&platform::Device<Bound>>::try_from(bound) else {
+        return 0;
+    };
+    if !asc_cpu_halted(pdev) {
+        data.crashed.store(true, Release);
+        dev_warn!(
+            data.dev,
+            "resume from disk: the co-processor runs a session of the kernel that loaded the image; it stays off until a reboot\n"
+        );
+        return 0;
+    }
+    let queued = if cfg!(CONFIG_APPLE_AURA_HIBERNATE) {
+        // SAFETY: `dev` is a live device; the helper holds a reference until
+        // its work ran.
+        to_result(unsafe { bindings::aura_hibernate_reprobe_after_thaw(dev) })
+    } else {
+        Err(EOPNOTSUPP)
+    };
+    match queued {
+        Ok(()) => dev_info!(
+            data.dev,
+            "resume from disk: co-processor halted (cold boot), restarting it once tasks are thawed\n"
+        ),
+        Err(e) => dev_warn!(
+            data.dev,
+            "resume from disk: co-processor halted (cold boot), calls refused; restart not queued ({:?})\n",
+            e
+        ),
+    }
+    0
+}
+
 static AOP_PM_OPS: bindings::dev_pm_ops = bindings::dev_pm_ops {
     suspend_late: Some(aop_suspend_late),
     resume: Some(aop_resume),
+    freeze: Some(aop_freeze),
+    restore: Some(aop_restore),
     // SAFETY: all-zero is a valid `dev_pm_ops`: no callbacks.
     ..unsafe { core::mem::zeroed() }
 };
@@ -3405,6 +3793,7 @@ kernel::of_device_table!(
         (of::DeviceId::new(c_str!("apple,t6031-aop")), &HW_CFG_T6030),
         (of::DeviceId::new(c_str!("apple,t6020-aop")), &HW_CFG_T6020),
         (of::DeviceId::new(c_str!("apple,t8140-aop")), &HW_CFG_T8140),
+        (of::DeviceId::new(c_str!("apple,t6040-aop")), &HW_CFG_T6040_AFK),
         (of::DeviceId::new(c_str!("apple,t6041-aop")), &HW_CFG_T6041),
         (of::DeviceId::new(c_str!("apple,t8132-aop")), &HW_CFG_T8132),
         (of::DeviceId::new(c_str!("apple,t6050-aop")), &HW_CFG_T6050),
@@ -3454,7 +3843,20 @@ impl platform::Driver for AopDriver {
             // Before anything is written to the AOP: no mapping, no start.
             let allow_ed0p = cfg.patch_bootargs
                 && AopData::bootargs_has_ed0p(&aop_mmio, cfg.bootargs_word_access)?;
-            AopData::check_fw_regions(pdev.as_ref(), cfg.ec0p, allow_ed0p)?.map(|(iova, _)| iova)
+            let regions = if COLD_REPROBE.load(Acquire) {
+                // Remapping is only safe while the firmware does not run.
+                if asc_mmio.read(ASC_CPU_CONTROL).cpu_run() != 0 {
+                    dev_err!(
+                        pdev.as_ref(),
+                        "resume from disk: the co-processor runs, its firmware regions are left alone"
+                    );
+                    return Err(EBUSY);
+                }
+                AopData::remap_fw_regions_cold(pdev.as_ref(), cfg.ec0p, allow_ed0p)?
+            } else {
+                AopData::check_fw_regions(pdev.as_ref(), cfg.ec0p, allow_ed0p)?
+            };
+            regions.map(|(iova, _)| iova)
         } else {
             None
         };
@@ -3496,6 +3898,9 @@ impl platform::Driver for AopDriver {
         }
         asc_mmio.update(ASC_CPU_CONTROL, |r| r.with_const_cpu_run::<1>());
         data.cpu_started.store(true, Release);
+        // The firmware runs from here on: a later unbind sees it running and
+        // the next probe is an ordinary one, whatever happens below.
+        COLD_REPROBE.store(false, Release);
         let started = if setup_port {
             // The RTKit handshake up to AP power on comes first, then the
             // setup port's own power state and endpoint buffers, and only
@@ -3533,11 +3938,35 @@ impl platform::Driver for AopDriver {
         Ok(Self(data))
     }
 
-    fn unbind(_dev: &platform::Device<Core<'_>>, this: Pin<&Self>) {
+    fn unbind(dev: &platform::Device<Core<'_>>, this: Pin<&Self>) {
+        let data: *const dyn AOP = &*this.0;
+        // SAFETY: probe made this `Arc<dyn AOP>` from an `Arc<AopData>`.
+        let data = unsafe { &*data.cast::<AopData>() };
+        // Run bit clear on a co-processor this instance started: the boot
+        // that resumed an image staged it anew.
+        let halted = data.cpu_started.load(Acquire) && asc_cpu_halted(dev);
+        HALTED_AT_UNBIND.store(halted, Release);
+        if halted {
+            COLD_REPROBE.store(true, Release);
+        }
         // The device is still bound here, which the DMA allocations the
         // teardown frees require. Drop only repeats it as a no-op.
         this.0.remove();
     }
+}
+
+/// Reads the ASC CPU run bit. Probe sets it; only the boot loader clears it
+/// (the co-processor is staged halted at every boot, including the one that
+/// resumes a hibernation image). A failure to read it counts as running,
+/// which keeps the full shutdown.
+fn asc_cpu_halted(pdev: &platform::Device<Bound>) -> bool {
+    let Some(req) = pdev.io_request_by_index(1) else {
+        return false;
+    };
+    let Ok(asc) = req.iomap_sized::<ASC_MMIO_SIZE>() else {
+        return false;
+    };
+    asc.as_view().relaxed().read(ASC_CPU_CONTROL).cpu_run() == 0
 }
 
 impl Drop for AopDriver {

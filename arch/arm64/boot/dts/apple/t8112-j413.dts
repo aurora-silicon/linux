@@ -592,3 +592,5 @@
 };
 
 #include "t8112-j413-j415-j493-sleep.dtsi"
+
+#include "macbook-air-13-camera-cutout.dtsi"

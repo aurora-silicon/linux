@@ -892,7 +892,7 @@ static void dcp_report_swap_complete(struct apple_dcp *dcp, u32 id, ktime_t now,
 			if (dcp->boot_scanout_reserved)
 				apple_mcc_boot_scanout_retired(dcp->dev->of_node);
 		}
-		retire = iomfb_present_complete_h17p(dcp);
+		retire = iomfb_present_complete_h17p(dcp, shown);
 	}
 #endif
 #if DCP_FW_DESKTOP_26(DCP_FW_VER)
@@ -1347,6 +1347,13 @@ static bool dcpep_map_piodma(struct apple_dcp *dcp,
 		.dva = memdesc->dva,
 	};
 #elif DCP_FW_DESKTOP_26(DCP_FW_VER)
+	/*
+	 * Tracked as on H17P: a buffer released, or a session dropped after a
+	 * resume from disk, must not leave its piodma translation behind, or
+	 * the next mapping at the same address fails with -EEXIST.
+	 */
+	memdesc->piodma_mapped = true;
+
 	/* the desktop 26.x reply echoes the buffer index too */
 	*resp = (struct DCP_FW_NAME(dcp_map_buf_resp)) {
 		.buffer = req->buffer,
@@ -1399,7 +1406,7 @@ static bool dcpep_unmap_piodma(struct apple_dcp *dcp,
 	if (!test_bit(request->buffer, dcp->memdesc_map) || !memdesc->buf ||
 	    !dcp->iommu_dom)
 		goto not_mapped;
-#if DCP_FW_H17(DCP_FW_VER)
+#if DCP_FW_H17(DCP_FW_VER) || DCP_FW_DESKTOP_26(DCP_FW_VER)
 	if (!memdesc->piodma_mapped)
 		goto not_mapped;
 #endif
@@ -1536,8 +1543,9 @@ static u8 dcpep_cb_release_mem_desc(struct apple_dcp *dcp, u32 *mem_desc_id)
 	 * the allocator.  The firmware is expected to unmap piodma first, but
 	 * if it releases a descriptor without doing so we would hand the pages
 	 * back while the DART still resolves them -- the display engine would
-	 * then read whoever owns them next.  Only the H17P map_piodma handler
-	 * sets piodma_mapped, so older firmware is unaffected.
+	 * then read whoever owns them next.  The H17P and desktop 26.x
+	 * map_piodma handlers set piodma_mapped, so older firmware is
+	 * unaffected.
 	 */
 	if (memdesc->piodma_mapped) {
 		dev_warn(dcp->dev,
@@ -3464,16 +3472,16 @@ static void dcpep_cb_hotplug(struct apple_dcp *dcp, u64 *connected)
 	/*
 	 * T6040 S2R: the unplug an external output reports when its link and pipe go down for
 	 * the sleep. The display is still there, and the link work after the wake brings it
-	 * back (see dcp_t6040_ext_link_down()).
+	 * back (see dcp_ext_link_down()).
 	 */
-	if (!(*connected) && READ_ONCE(dcp->t6040_relinking)) {
+	if (!(*connected) && READ_ONCE(dcp->ext_relinking)) {
 		dcp_mode_invalidate(&dcp->mode_state);
 		schedule_work(&dcp->vblank_wq);
 		return;
 	}
 	/* T6040 S2R: the display is back, which the link work waits for. */
-	if (*connected && READ_ONCE(dcp->t6040_plug_wait))
-		dcp_t6040_plug_done(dcp, true);
+	if (*connected && READ_ONCE(dcp->ext_plug_wait))
+		dcp_ext_plug_done(dcp, true);
 	/* DCP lost a sink which is still attached, see dcp_typec_relink() */
 	if (!(*connected) && dcp_typec_relink(dcp)) {
 		dcp_mode_invalidate(&dcp->mode_state);

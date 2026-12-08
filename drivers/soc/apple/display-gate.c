@@ -1253,9 +1253,6 @@ static int __init gate_pmp_apply(struct device_node *dcp, struct device_node **p
  * A boot loader that omits the memory handoff leaves the processor refused.
  */
 
-/* The T6030 DCP image of the 27.2 (26B123) system firmware: the panel's and both dcpext's. */
-#define GATE_T6030_DCP_UUID_27_2	"94D7C96F-63F6-3D8A-B208-B3D8E2D3621E"
-
 #define GATE_DCPEXT_MAX		4
 
 /* One external display processor and what the gate found for it. */
@@ -1724,7 +1721,7 @@ static bool __init gate_ext_firmware_272(struct device_node *np)
 	       !of_property_read_u32_array(np, "apple,firmware-compat", ver, 3) &&
 	       ver[0] == 27 && ver[1] == 2 && ver[2] == 0 &&
 	       !of_property_read_string(np, "apple,firmware-uuid", &uuid) &&
-	       !strcmp(uuid, GATE_T6030_DCP_UUID_27_2);
+	       apple_t6030_dcp_uuid_v27_2(uuid);
 }
 
 static void __init gate_dcpext_one(struct device_node *np, const char *refuse)
