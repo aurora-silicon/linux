@@ -13,12 +13,12 @@ C table of them:
 
 --check FILE checks the driver's method table for that interface (in FILE,
 e.g. iomfb_v27.c's dcp_methods_27_2) against the facts: every tag the
-driver calls must be a method of that firmware interface. Sizes are not
-compared yet: the driver takes them from its payload structs, which a later
-phase checks against these shapes.
+driver calls must be a method of that firmware interface. --all checks
+every table in BINDINGS against its interface. The pushed payload sizes are
+dcp-push-sizes.py's check.
 
 Usage: tools/aurora-fwabi/dcp-fw-gen.py [--facts JSON] [--interface 27.2]
-       [--check FILE [--table dcp_methods_27_2]]
+       [--check FILE [--table dcp_methods_27_2] | --all]
 """
 import argparse
 import json
@@ -28,6 +28,19 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DCP = ROOT / 'drivers/gpu/drm/apple'
+
+# Every driver method table and the firmware interface it speaks:
+# (source in drivers/gpu/drm/apple, table, interface in dcp-fw-facts.json).
+BINDINGS = [
+    ('iomfb_v12_3.c', 'dcp_methods', '12.3'),
+    ('iomfb_v13_3.c', 'dcp_methods', '13.5'),
+    ('iomfb_v14_7_tpl.c', 'dcp_methods', '14.7'),
+    ('iomfb_v26_6_desktop.c', 'dcp_methods', '26.6.2'),
+    ('iomfb_h17p.c', 'dcp_methods', '26.6.2-h17p'),
+    ('iomfb_v27.c', 'dcp_methods_27_0', '27.0'),
+    ('iomfb_v27.c', 'dcp_methods_27_2', '27.2'),
+    ('iomfb_v27.c', 'dcp_methods_27_3', '27.3'),
+]
 
 
 def load(path, interface):
@@ -70,7 +83,12 @@ def main():
     ap.add_argument('--interface', default='27.2')
     ap.add_argument('--check', metavar='FILE')
     ap.add_argument('--table', default='dcp_methods_27_2')
+    ap.add_argument('--all', action='store_true', help='check every table in BINDINGS')
     a = ap.parse_args()
+    if a.all:
+        for source, table, interface in BINDINGS:
+            check(load(a.facts, interface), (DCP / source).read_text(), table)
+        return
     methods = load(a.facts, a.interface)
     if a.check:
         check(methods, Path(a.check).read_text(), a.table)

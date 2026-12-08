@@ -17,8 +17,9 @@ that must fail.
   build CRC defines (`ave.h`) and build rows (`ave-drv.c`); the check also
   covers variants that carry their sizes in `.fw_text_size`/`.fw_data_size`.
 - `dcp-fw-gen.py`: `drivers/gpu/drm/apple/dcp-fw-facts.json` (method tags and
-  payload sizes per firmware interface) to a method shape table; the check
-  proves every tag in `iomfb_v27.c`'s 27.2 table is a method of that interface.
+  payload sizes per firmware interface) to a method shape table; `--all`
+  proves every tag of each driver method table (`BINDINGS`) is a method of
+  its interface.
 - `gpu-fw-gen.py`: `drivers/gpu/drm/asahi/gpu-fw-facts.json` (per firmware
   build and GPU: the 24-entry InitData allocation size table, the root
   version word, the main secondary kind) to Rust constants. The check binds
@@ -103,11 +104,24 @@ Current run (27.2 facts, 46 call sites): 43 agree. The three that do not:
 | `iomfb_v12_3.c` | 12.3 (21E230) | `dcp_methods` | 24: 16 ok, 8 no-fact |
 | `iomfb_v13_3.c` | 13.5 (22G74) | `dcp_methods` | 25: 17 ok, 8 no-fact |
 | `iomfb_v14_7_tpl.c` | 14.7 (23H124, 23J30, 23J220) | `dcp_methods` | 24: 17 ok, 5 no-fact, 1 MISMATCH (`abort_swaps_dcp`, as on 27.x), 1 not-compiled |
-| `iomfb_h17p.c` | 26.6.2-h17p (25F84, 25G76, 25G83) | `dcp_methods` | 45: 31 ok, 12 not-in-table, 2 not-compiled |
+| `iomfb_v26_6_desktop.c` | 26.6.2 (25F84, 25G76, 25G83) | `dcp_methods` | 31: 31 ok |
+| `dcp.c` `--only dcp-peer-v26_6.inc` | 26.6.2 | `dcp_methods` (`--table-source iomfb_v26_6_desktop.c`) | 27: 25 ok, 2 not-in-table (the peer helpers' own push, tag set at run time) |
+| `dcp.c` `--only 'dcp-peer-*v27.inc'` | 27.2 (`--tag-table dcp_methods_27_0`); 27.0 (no `--tag-table`: `iomfb_v27_tag()` sends 27.0 tags unchanged) | `dcp_methods_27_2` / `_0` (`--table-source iomfb_v27.c`) | 38: 27.2 33 ok, 4 not-in-table (3 run-time tags, the helper's own push), 1 no-fact (the J714s A407 entry, sent as written; 27.2 has no A407); 27.0 34 ok, 4 not-in-table |
+| `iomfb_h17p.c` | 26.6.2-h17p (25F84, 25G76, 25G83) | `dcp_methods` | 45: 32 ok, 11 not-in-table, 2 not-compiled |
 | `iomfb_v27.c` | 27.0 (26A428) | `dcp_methods_27_0` | 46: 41 ok, 4 MISMATCH (the same four calls, 27.0 tags A408/A479), 1 not-in-table |
 | `iomfb_v27.c` | 27.2 (26B123, 26B131) | `dcp_methods_27_2` | 46: 42 ok, 4 MISMATCH (above) |
 | `iomfb_v27.c` | 27.3 (26C5035r) | `dcp_methods_27_3` | 46: 19 ok, 27 not-in-table |
 
+- A call through a method entry of its own (`.tag = { 'A', '4', '0', '6' }`,
+  or filled in by `iomfb_v27_tag()`) or a peer helper with a literal tag
+  (`dcp_peer_call()`, `dcp_peer_video_call()`, ...) is compared by that tag.
+  The 27.x peer code writes 27.0 tags; `--tag-table dcp_methods_27_0` maps
+  the renumbered ones (recorded as `~Annn`: filled in by `iomfb_v27_tag()` or
+  passed to a renumbering peer helper) to the engine table, as
+  `iomfb_v27_tag()` does. An entry declared with a character tag is sent as
+  written and compared as written. On 27.3 the peer
+  methods are not in the table (37 of 38 not-in-table), so the driver
+  refuses them there.
 - no-fact: the 12.x/13.x kernel scan cannot bound the payload of some
   methods (39 of 171 in 12.3, 45 of 192 in 13.5); the facts list them with
   null sizes rather than guess, so the method-table check still covers them.
@@ -119,11 +133,16 @@ Current run (27.2 facts, 46 call sites): 43 agree. The three that do not:
 - The SoC display driver of H17P (A18 Pro) numbers its SoC methods
   differently from every other SoC (its A030 is the others' A033, and so on
   through A041). An interface's methods are therefore the union of the other
-  SoCs' sets and the family set; H17P has its own interface (`-h17p`), which
-  `iomfb_h17p.c` uses. A build belongs to one interface in the facts file, so
-  the 27.x H17P sets are not in it. Checked against them separately, the
-  shared 27.2 table puts five SoC calls on different H17P methods:
-  `dcpep_setup_video_limits` (A027), `dcpep_pipe_cfg_031` (A033),
-  `dcpep_dfb_query` (A035), `dcpep_get_dfb_info` (A036) and
-  `dcpep_get_dfb_compression_info` (A037). That matters only if those calls
-  run on an H17P DCP with 27.x firmware.
+  SoCs' sets and the family set; H17P has its own interfaces (`-h17p`, with
+  `"soc": "H17P"`), and `iomfb_h17p.c` uses 26.6.2-h17p. A build is in one
+  interface per SoC group, so 25F84, 25G76 and 25G83 are in both 26.6.2 and
+  26.6.2-h17p, and the 27.x builds are in 27.0-h17p, 27.2-h17p and 27.3-h17p
+  as well.
+  Checked against those, the shared 27.x tables put five SoC calls on
+  different H17P methods: `dcpep_setup_video_limits` (A027),
+  `dcpep_pipe_cfg_031` (A033), `dcpep_dfb_query` (A035), `dcpep_get_dfb_info`
+  (A036) and `dcpep_get_dfb_compression_info` (A037). (The swap submit
+  MISMATCH there, driver 7472 against 4084, is the same one as on the
+  default 27.0/27.2 interfaces, not a sixth difference.) No H17P DCP runs
+  those tables today: T8140
+  stays on its pinned H17P backend whatever the firmware.
