@@ -158,12 +158,17 @@ pub(crate) fn sep_node() -> Option<DtNode> {
     DtNode::find_compatible(SEP_COMPATIBLE)
 }
 
-/// Whether the board's device tree says the machine has no fingerprint
-/// sensor on the SEP (`apple,no-biometric-sensor`). The SoC's sensor bus and
-/// sensor node can still be described there, disabled; without this property
-/// a disabled sensor node is enabled at the first open of `/dev/sep-bio`.
+/// Whether the machine has no fingerprint sensor on the SEP: either the
+/// board's device tree carries `apple,no-biometric-sensor` on the SEP node,
+/// or the J700 firmware handoff withheld the sensor's SPI controller by
+/// leaving it disabled. On other platforms a disabled sensor node is still
+/// enabled at the first open of `/dev/sep-bio`.
 pub(crate) fn no_biometric_sensor() -> bool {
-    sep_node().is_some_and(|sep| sep.has_property(NO_SENSOR_PROP))
+    let has_prop = sep_node().is_some_and(|sep| sep.has_property(NO_SENSOR_PROP));
+    biometric_sensor_absent(
+        has_prop,
+        sensor_controller_withheld(crate::sensor::CONTROLLER_BASE),
+    )
 }
 
 pub(crate) fn preboot_uuid() -> Option<[u8; 16]> {
@@ -474,8 +479,26 @@ unsafe fn add_u32(
 
 // The public J700 DTS enables SPI2. A disabled controller at handoff is a
 // firmware hardware-presence decision; older platforms still need activation.
+fn sensor_controller_refused_for(is_j700: bool, controller_available: bool) -> bool {
+    is_j700 && !controller_available
+}
+
 fn sensor_controller_refused(controller: &DtNode) -> bool {
-    crate::profile::machine_has(b"apple,j700") && !controller.is_available()
+    sensor_controller_refused_for(
+        crate::profile::machine_has(b"apple,j700"),
+        controller.is_available(),
+    )
+}
+
+fn biometric_sensor_absent(has_no_sensor_prop: bool, controller_withheld: bool) -> bool {
+    has_no_sensor_prop || controller_withheld
+}
+
+fn sensor_controller_withheld(base: u64) -> bool {
+    let controller = DtNode::find_compatible(SENSOR_COMPATIBLE)
+        .and_then(|sensor| sensor.parent())
+        .or_else(|| node_at_address(base));
+    controller.is_some_and(|c| sensor_controller_refused(&c))
 }
 
 /// Returns false when the bootloader explicitly withheld J700's controller.
@@ -591,4 +614,29 @@ pub(crate) fn reserved_region(dev: &kernel::device::Device, name: &CStr) -> Resu
         return Err(EINVAL);
     }
     Ok((res.start, size as usize))
+}
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+#[::kernel::macros::kunit_tests(apple_sep_dt)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn j700_disabled_controller_marks_sensor_absent() {
+        assert!(sensor_controller_refused_for(true, false));
+        assert!(biometric_sensor_absent(false, true));
+    }
+
+    #[test]
+    fn j700_enabled_controller_keeps_sensor_present() {
+        assert!(!sensor_controller_refused_for(true, true));
+        assert!(!biometric_sensor_absent(false, false));
+    }
+
+    #[test]
+    fn non_j700_disabled_controller_still_activates_at_open() {
+        assert!(!sensor_controller_refused_for(false, false));
+        assert!(!sensor_controller_refused_for(false, true));
+        assert!(biometric_sensor_absent(true, false));
+    }
 }

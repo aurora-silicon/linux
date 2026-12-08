@@ -3424,8 +3424,7 @@ const HW_CFG_T8103_DIRECT: AopHwConfig = AopHwConfig {
     bootargs_word_access: false,
     halt_on_failed_start: false,
     without_fw_regions: None,
-    // Measured across real sleeps with its endpoints stopped only.
-    s2r_notice: AOP_S2R_ENDPOINTS,
+    s2r_notice: AOP_S2R_ENDPOINTS | AOP_S2R_AP_IDLE,
 };
 /// T8103 (M1): from firmware 27 on, the AOP runs its external code and data
 /// from DRAM, which the bootloader reserves in `memory-region`, and stops

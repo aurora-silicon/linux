@@ -445,6 +445,7 @@ struct brcmf_pciedev_info {
 	bool have_msi;
 	bool wowl_enabled;
 	bool wowl_irq;
+	bool wowl_deep_hot;
 	bool irq_wake_enabled;
 	bool wowl_sleeping;
 	bool wowl_deep;
@@ -1423,6 +1424,9 @@ static int brcmf_pcie_request_irq(struct brcmf_pciedev_info *devinfo)
 			devinfo->wakeup_created = true;
 		}
 		devinfo->wowl_irq = true;
+		devinfo->wowl_deep_hot =
+			of_property_read_bool(pdev->dev.of_node,
+					      "apple,wowl-deep-hot-resume");
 		bus->wowl_wake = true;
 		bus->wowl_s2idle_only = true;
 	}
@@ -1456,6 +1460,7 @@ static void brcmf_pcie_release_irq(struct brcmf_pciedev_info *devinfo)
 		devinfo->wakeup_created = false;
 	}
 	devinfo->wowl_irq = false;
+	devinfo->wowl_deep_hot = false;
 	if (bus)
 		bus->wowl_s2idle_only = false;
 	brcmf_pcie_intr_disable(devinfo);
@@ -3941,10 +3946,15 @@ static int brcmf_pcie_pm_prepare(struct device *dev)
 	devinfo = bus->bus_priv.pcie->devinfo;
 	/*
 	 * Before the wiphy's suspend, which keeps WoWLAN for a sleep deeper than
-	 * suspend-to-idle only with this: the device's wake source is the DT one (wowl_irq)
-	 * and the platform relays its wake in this sleep.
+	 * suspend-to-idle only with this: the device's wake source is the DT one
+	 * (wowl_irq), the platform relays its wake in this sleep, and the DT says the
+	 * radio comes back hot from such a sleep (apple,wowl-deep-hot-resume). Without
+	 * the last, the firmware would keep running and associated while the link goes
+	 * down, and on some radios the first BAR0 read at resume then sometimes never
+	 * completes; cfg80211 disconnects before the sleep instead.
 	 */
-	bus->wowl_deep_relay = devinfo->wowl_irq && device_may_wakeup(dev) &&
+	bus->wowl_deep_relay = devinfo->wowl_irq && devinfo->wowl_deep_hot &&
+			       device_may_wakeup(dev) &&
 			       pm_suspend_target_state != PM_SUSPEND_TO_IDLE &&
 			       apple_sleep_radio_wake_relayed();
 	if (!devinfo->fwseed ||

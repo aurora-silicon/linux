@@ -2602,9 +2602,17 @@ impl DeferredBatch {
         }
         self.has_source_completions = false;
         self.source_count = 0;
+        unsafe extern "C" {
+            fn asahi_g17_rt_ev_begin_inline();
+            fn asahi_g17_rt_ev_end_inline();
+        }
+        // SAFETY: no-op outside `aurora_g17_rt_ev`; drains woken RtSchedulers inline.
+        unsafe { asahi_g17_rt_ev_begin_inline() };
         for value in self.values.drain_all() {
             value.finish();
         }
+        // SAFETY: paired with `asahi_g17_rt_ev_begin_inline` on this same thread.
+        unsafe { asahi_g17_rt_ev_end_inline() };
         for binding in self.bindings.drain_all() {
             drop(binding);
         }
@@ -4577,6 +4585,48 @@ impl Backend {
         let result = self.finish_publication_inline(packet, result, &mut deferred);
         packet.set_early_result(result);
         true
+    }
+
+    pub(super) fn try_compute_queued(&self, packet: &Arc<super::job::Packet>) -> Option<Result> {
+        if !self.traversal_inline(packet)
+            || packet.has_failed_input()
+            || packet.completion.check_source_inputs().is_err()
+        {
+            return None;
+        }
+        if let Err(error) = packet.check_firmware_producers() {
+            if !packet.begin_publication() {
+                packet.completion.fail_unpublished(ECANCELED);
+                self.release_backlog(packet);
+                return Some(Err(ECANCELED));
+            }
+            packet.completion.fail_unpublished(error);
+            self.release_backlog(packet);
+            return Some(Err(error));
+        }
+        if !packet.begin_publication() {
+            packet.completion.fail_unpublished(ECANCELED);
+            self.release_backlog(packet);
+            return Some(Err(ECANCELED));
+        }
+        let mut deferred = self.publication_batch();
+        let result = match self.compute_direct_packet(packet, &mut deferred) {
+            Some(result) => result,
+            None => match deferred.ensure() {
+                Ok(batch) => self.compute_inline(packet, batch),
+                Err(error) => Err(error),
+            },
+        };
+        if matches!(result, Err(error) if error == render::FALLBACK) && !packet.is_published() {
+            deferred.finish_batch();
+            packet.abandon_publication();
+            return None;
+        }
+        self.hold_claim(None);
+        self.release_outer(crate::g17::job::Engine::Compute);
+        self.release_backlog(packet);
+        let result = self.finish_publication_inline(packet, result, &mut deferred);
+        Some(result)
     }
 
     fn compute_direct_packet(

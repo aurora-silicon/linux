@@ -158,14 +158,6 @@ struct dwc3_apple_hw {
 	bool sleep_cio_wait;
 };
 
-enum dwc3_apple_sleep_phase {
-	DWC3_APPLE_SLEEP_IDLE,
-	DWC3_APPLE_SLEEP_PREPARING,
-	DWC3_APPLE_SLEEP_PREPARED,
-	DWC3_APPLE_SLEEP_FINISHING,
-	DWC3_APPLE_SLEEP_REMOVING,
-};
-
 /*
  * struct dwc3_apple - Apple-specific DWC3 USB controller
  * @dwc: Core DWC3 structure
@@ -263,6 +255,8 @@ struct dwc3_apple {
 	bool sleep_dead;
 	/* Stopped for a deep sleep: the state to come back to, and the wakeup setting. */
 	bool sleep_stopped;
+	/* Reusing an already-stopped sleep state after cancelling sleep_start_work. */
+	bool sleep_stay_stopped;
 	bool sleep_wakeup;
 	enum dwc3_apple_state sleep_state;
 	/*
@@ -2359,6 +2353,11 @@ static int dwc3_apple_sleep_prepare_work(struct dwc3_apple *appledwc)
 			if (ret)
 				return ret;
 		}
+		if (appledwc->sleep_stay_stopped) {
+			appledwc->sleep_stay_stopped = false;
+			dwc3_apple_sleep_take_role(appledwc);
+			return 0;
+		}
 		ret = dwc3_apple_sleep_start(appledwc);
 		if (ret)
 			return ret;
@@ -2564,7 +2563,7 @@ static int dwc3_apple_pm_notify(struct notifier_block *nb, unsigned long action,
 {
 	struct dwc3_apple *appledwc = container_of(nb, struct dwc3_apple, pm_nb);
 	unsigned long flags;
-	bool start = false;
+	bool start = false, stay_stopped = false, stop_busy, core_busy, finish_pending;
 
 	if (action == PM_POST_HIBERNATION)
 		dwc3_apple_set_tree_async(appledwc, true);
@@ -2600,13 +2599,44 @@ static int dwc3_apple_pm_notify(struct notifier_block *nb, unsigned long action,
 		mutex_unlock(&appledwc->lock);
 		return notifier_from_errno(-EBUSY);
 	}
+	stop_busy = work_busy(&appledwc->sleep_stop_work) ||
+		    !completion_done(&appledwc->sleep_stop_done);
+	core_busy = appledwc->core_active || appledwc->core_exit_pending ||
+		    appledwc->reset_pending;
+	finish_pending = appledwc->sleep_in_place || appledwc->sleep_tunnel ||
+			 appledwc->sleep_gadget_off || appledwc->sleep_dead;
 	spin_lock_irqsave(&appledwc->sleep_pm_lock, flags);
-	if (appledwc->sleep_phase != DWC3_APPLE_SLEEP_IDLE || appledwc->shutting_down) {
+	if (appledwc->sleep_phase == DWC3_APPLE_SLEEP_IDLE && !appledwc->shutting_down) {
+		stay_stopped = false;
+	} else if (dwc3_apple_sleep_can_cancel_start(appledwc->sleep_phase,
+						     appledwc->shutting_down,
+						     appledwc->sleep_stopped,
+						     core_busy, finish_pending,
+						     stop_busy)) {
+		spin_unlock_irqrestore(&appledwc->sleep_pm_lock, flags);
+		/*
+		 * Only a still-pending delayed start work can be cancelled safely; if it is
+		 * already running, refuse the suspend and let it finish releasing the epoch.
+		 */
+		if (!cancel_delayed_work(&appledwc->sleep_start_work)) {
+			mutex_unlock(&appledwc->lock);
+			return notifier_from_errno(-EBUSY);
+		}
+		spin_lock_irqsave(&appledwc->sleep_pm_lock, flags);
+		if (appledwc->sleep_phase != DWC3_APPLE_SLEEP_FINISHING ||
+		    appledwc->shutting_down) {
+			spin_unlock_irqrestore(&appledwc->sleep_pm_lock, flags);
+			mutex_unlock(&appledwc->lock);
+			return notifier_from_errno(-EBUSY);
+		}
+		stay_stopped = true;
+	} else {
 		spin_unlock_irqrestore(&appledwc->sleep_pm_lock, flags);
 		mutex_unlock(&appledwc->lock);
 		return notifier_from_errno(-EBUSY);
 	}
 	appledwc->sleep_phase = DWC3_APPLE_SLEEP_PREPARING;
+	appledwc->sleep_stay_stopped = stay_stopped;
 	/* A "freeze" is a suspend-to-idle with deep as the default too: the host stays. */
 	appledwc->sleep_deep = !pm_suspend_default_s2idle() && !pm_suspend_no_platform();
 	/*

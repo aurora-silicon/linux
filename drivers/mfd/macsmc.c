@@ -1979,10 +1979,23 @@ out:
 	return ret;
 }
 
+static int apple_smc_sleep_saved_write_u32(void *data, u32 key, u32 value)
+{
+	struct apple_smc *smc = data;
+
+	lockdep_assert_held(&smc->mutex);
+	if (!irqs_disabled() || !smc->saved_scope || smc->ap_notified)
+		return -EINVAL;
+	/* Past irreversible commit: notifications are retained, not cancellations. */
+	smc->saved_committed = true;
+	return apple_smc_saved_write_u32(smc, key, value);
+}
+
 static const struct apple_sleep_smc_saved_ops apple_smc_j813_saved_ops = {
 	.begin = apple_smc_sleep_saved_begin,
 	.late_notice = apple_smc_sleep_after_peers,
 	.end = apple_smc_j813_saved_end,
+	.write_u32 = apple_smc_sleep_saved_write_u32,
 };
 
 static int apple_smc_prepare_policy(struct apple_smc *smc)

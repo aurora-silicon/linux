@@ -272,7 +272,8 @@ pub(crate) struct Config {
     /// GPU generation reported to userspace.
     pub(crate) gpu_generation: hw::GpuGen,
     /// The most mesh workgroups the GPU was measured to run at once, reported to userspace
-    /// (`max_mesh_workgroups`); 0 where nobody has measured it.
+    /// (`max_mesh_workgroups`); 0 where nobody has measured it. Userspace relies on it as an
+    /// upper bound (a lower value can deadlock its mesh shaders), so it must never be too low.
     pub(crate) max_mesh_workgroups: u32,
     /// The firmware builds this SoC runs.
     pub(crate) firmware: fw::variant::Firmware,
