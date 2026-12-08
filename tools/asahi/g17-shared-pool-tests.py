@@ -202,23 +202,50 @@ mod super_mod {
 use super_mod as super_alias;
 ''' + render_span.replace('super::', 'super_mod::') + '\n' + compute_span.replace('super::', 'super_mod::') + r'''
 fn fence(_: Ordering) {}
+const EIO: i32 = -5;
+// Parking of vacated descriptor rings the firmware may still store through (queue/compute.rs):
+// none is owed here, so nothing parks.
+struct ParkedRing;
+impl ParkedRing {
+    fn qid(&self) -> u8 { 0 }
+    fn releasable(&mut self, _stamp: Option<Option<u32>>, _withheld: bool) -> bool { true }
+}
+mod compute {
+    pub struct Vacated;
+    impl Vacated {
+        pub fn parked(_ring: super::ParkedRing) -> Self { Vacated }
+        pub fn take_park(&mut self) -> Option<super::ParkedRing> { None }
+    }
+    pub const MAX_PARKED: usize = 2;
+}
+struct Parked(Vec<ParkedRing>);
+impl Parked {
+    fn len(&self) -> usize { self.0.len() }
+    fn swap_remove(&mut self, i: usize) -> ParkedRing { self.0.swap_remove(i) }
+    fn push_within_capacity(&mut self, r: ParkedRing) -> std::result::Result<(), ParkedRing> { self.0.push(r); Ok(()) }
+}
+impl std::ops::Index<usize> for Parked { type Output = ParkedRing; fn index(&self, i: usize) -> &ParkedRing { &self.0[i] } }
+impl std::ops::IndexMut<usize> for Parked { fn index_mut(&mut self, i: usize) -> &mut ParkedRing { &mut self.0[i] } }
 struct ComputeQueue { vacated: bool }
 impl ComputeQueue {
-    fn observe_vacancy(&mut self, _c: u32, _p: u32) -> Result<Option<u32>> {
-        if self.vacated { self.vacated = false; Ok(Some(1)) } else { Ok(None) }
+    fn observe_vacancy(&mut self, _c: u32, _p: u32, _withheld: bool, _park_room: bool) -> Result<Option<compute::Vacated>> {
+        if self.vacated { self.vacated = false; Ok(Some(compute::Vacated)) } else { Ok(None) }
     }
+    fn qid(&self) -> u8 { 0 }
+    fn stamp(&self) -> Option<u32> { None }
 }
 struct ComputeEntry { queue: Option<Box<ComputeQueue>> }
-struct Registry { compute: Vec<Option<ComputeEntry>>, reserves: () }
+struct Registry { compute: Vec<Option<ComputeEntry>>, reserves: (), parked: Parked }
 // What a vacated pool gives back goes to its owner's reserve; nothing is kept here.
 fn keep_backing<R, V>(_: R, _: V) {}
-struct DeferredBatch { vacated: Vec<u32>, vacated_cap: usize }
+struct DeferredBatch { vacated: Vec<compute::Vacated>, vacated_cap: usize }
 impl DeferredBatch {
     fn new(vacated_cap: usize) -> Self { Self { vacated: Vec::with_capacity(vacated_cap), vacated_cap } }
     fn vacated_room(&self) -> bool { self.vacated.len() < self.vacated_cap }
-    fn defer_vacated(&mut self, v: u32) { assert!(self.vacated_room()); self.vacated.push(v); }
+    fn defer_vacated(&mut self, v: compute::Vacated) { assert!(self.vacated_room()); self.vacated.push(v); }
 }
 impl Registry {
+    fn withheld(&self) -> bool { false }
 ''' + observe.replace('super::', 'super_mod::') + r'''
 }
 struct LowerVm { largest: u64 }
@@ -301,7 +328,7 @@ fn main() {
 
     // 3. DeferredBatch::reclaim() must provide vacated room for observe_pool_releases().
     let init = super_mod::initdata::InitData { consumer: 1.into(), producer: 1.into() };
-    let mut reg = Registry { compute: vec![Some(ComputeEntry { queue: Some(Box::new(ComputeQueue { vacated: true })) })], reserves: () };
+    let mut reg = Registry { compute: vec![Some(ComputeEntry { queue: Some(Box::new(ComputeQueue { vacated: true })) })], reserves: (), parked: Parked(Vec::new()) };
     let mut batch = DeferredBatch::new(QIDS);
     let freed = reg.observe_pool_releases(&init, &mut batch).unwrap();
     assert_eq!(freed, 1, "reclaim batch must observe and collect vacated compute pools");

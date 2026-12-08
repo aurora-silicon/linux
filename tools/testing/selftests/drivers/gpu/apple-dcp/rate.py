@@ -902,7 +902,9 @@ struct apple_connector {''')
     state = state.replace('u64 typec_generation; unsigned int nr_modes;', '''u64 typec_generation; unsigned int nr_modes;
     struct apple_epic *dcpavservep;
     void *desktop;
-    int fw_compat,width_mm,height_mm,fixed_connector_type; unsigned notch_height;
+    int fw_compat,width_mm,height_mm,fixed_connector_type; int connector_type; unsigned notch_height;
+    /* No panel pipe with a Type-C route here. */
+    bool clamshell; void *fixed_connector;
     bool modes_lock,modes_admitted,modes_provisional,placeholder_retried,external_native; int external_held;
     u64 modes_generation,dimensions_generation; struct work_struct dimensions_wq;
     struct { int width_mm,height_mm; unsigned adj_height_mm; } panel;
@@ -945,6 +947,7 @@ static int missing_u32_property(void)
 #define DPAVSERV_ENDPOINT_V2 0x2a
 #define DRM_CONNECTOR_eDP 14
 #define DRM_MODE_CONNECTOR_eDP 14
+#define DRM_MODE_CONNECTOR_USB 20
 #define DCP_FW_VER 26
 #define DCP_FW_VERSION(a,b,c) (a)
 #define SZ_1M (1024*1024)
@@ -1476,7 +1479,7 @@ static int dcp_tunnel_set_rate(struct apple_dcp *d,void *phy,...) {
     struct work_struct external_stop_work,vblank_wq;
     bool external_physically_absent,main_display,typec_crtc_off,external_cable,external_error,external_power_attempted,external_stopped;
     bool external_hotplug_pending,external_hotplug_connected,typec_poweron_hpd;
-    bool t6040_relinking,t6040_plug_wait,hdmi_crtc_off;
+    bool ext_relinking,ext_plug_wait,hdmi_crtc_off;
     u64 external_stop_generation,external_rx_generation,external_crtc_generation;
     unsigned swap_watchdog_retrains;int typec_iomfb_hpd_ready,typec_display_ready;''')
     stubs = r'''
@@ -1497,7 +1500,7 @@ static void av_service_unplug(struct apple_dcp *d) { (void)d; }
 #define queue_delayed_work(...) assert(!"HDMI standby hold in a Type-C scenario")
 #define cancel_delayed_work(...) assert(!"HDMI standby hold in a Type-C scenario")
 /* No T6040 sleep link work runs in this H17P scenario. */
-static void dcp_t6040_plug_done(struct apple_dcp *d,bool plug) { (void)d;(void)plug;assert(!"T6040 sleep link work in an H17P scenario"); }
+static void dcp_ext_plug_done(struct apple_dcp *d,bool plug) { (void)d;(void)plug;assert(!"T6040 sleep link work in an H17P scenario"); }
 '''
     dcp = (root / 'drivers/gpu/drm/apple/dcp.c').read_text()
     template = (root / 'drivers/gpu/drm/apple/iomfb_template.c').read_text()

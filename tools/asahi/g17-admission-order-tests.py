@@ -178,6 +178,8 @@ def held_fixture():
         'fn release(', 'fn set_held(', 'fn retained(', 'fn used(',
         'fn rehabilitate(', 'fn pair_drained(', 'fn reclaim_sibling('])
     pool = '\n'.join(item(source, name) for name in [
+        'fn queue_generation(', 'fn queue_count(', 'fn pack_queues(',
+        'fn release_queue_count(',
         'pub(crate) fn try_reserve_queue_reclaiming(',
         'pub(crate) fn set_held(', 'pub(crate) fn release_owner(',
         'pub(crate) fn pair_drained(', 'pub(crate) fn note_build_room(',
@@ -186,7 +188,7 @@ def held_fixture():
         'pub(crate) fn killed_pair_free('])
     return r'''
 #![allow(dead_code, unused_macros)]
-use std::sync::{Arc, Mutex, MutexGuard, atomic::{AtomicU32, AtomicUsize, Ordering::{self, SeqCst}}};
+use std::sync::{Arc, Mutex, MutexGuard, atomic::{AtomicU64, AtomicUsize, Ordering::{self, SeqCst}}};
 type Result<T = ()> = std::result::Result<T, i32>;
 const ENOSPC: i32 = -28;
 const EIO: i32 = -5;
@@ -207,10 +209,10 @@ mod cfg {
 }
 type KVec<T> = Vec<T>;
 struct InFlight;
-struct QueueSlot { pool: Arc<Pool> }
+struct QueueSlot { pool: Arc<Pool>, generation: u32 }
 impl Drop for QueueSlot {
     fn drop(&mut self) {
-        self.pool.queues.fetch_sub(1, Ordering::AcqRel);
+        self.pool.release_queue_count(self.generation);
         self.pool.notify_queue_waiters();
     }
 }
@@ -220,7 +222,7 @@ enum Plan { Wait, Pair(u8), Join(u8), Any }
 }
 struct Lock(Mutex<State>);
 impl Lock { fn lock(&self) -> MutexGuard<'_, State> { self.0.lock().unwrap() } }
-struct Pool { state: Lock, queues: AtomicU32, max_queues: u32, wakes: AtomicUsize, queue_wakes: AtomicUsize }
+struct Pool { state: Lock, queues: AtomicU64, max_queues: u32, wakes: AtomicUsize, queue_wakes: AtomicUsize }
 impl Pool {
     fn returned(&self) { self.wakes.fetch_add(1, SeqCst); }
     fn notify_queue_waiters(&self) { self.queue_wakes.fetch_add(1, SeqCst); }
@@ -244,7 +246,7 @@ fn crowded(closed: &[usize]) -> State {
 fn pool(state: State) -> Arc<Pool> {
     Arc::new(Pool {
         state: Lock(Mutex::new(state)),
-        queues: AtomicU32::new(0),
+        queues: AtomicU64::new(0),
         max_queues: (SLOTS - 1) as u32,
         wakes: AtomicUsize::new(0),
         queue_wakes: AtomicUsize::new(0),

@@ -18,9 +18,11 @@
  * Author: Marc Zyngier <maz@kernel.org>
  */
 
+#include <dt-bindings/gpio/gpio.h>
 #include <linux/bitfield.h>
 #include <linux/gpio/consumer.h>
 #include <linux/gpio/driver.h>
+#include <linux/hex.h>
 #include <linux/kernel.h>
 #include <linux/iopoll.h>
 #include <linux/irqchip/chained_irq.h>
@@ -280,6 +282,7 @@ struct hw_info {
 	u32 port_msiaddr_hi;
 	u32 port_refclk;
 	u32 port_perst;
+	u32 port_pme_turn_off;
 	u32 port_rid2sid;
 	u32 port_msimap;
 	u32 port_tunctrl;
@@ -331,6 +334,7 @@ static const struct hw_info t8103_hw = {
 	.port_msiaddr_hi	= 0,
 	.port_refclk		= PORT_REFCLK,
 	.port_perst		= PORT_PERST,
+	.port_pme_turn_off	= PORT_PME_TURN_OFF,
 	.port_rid2sid		= PORT_RID2SID,
 	.port_msimap		= 0,
 	.max_rid2sid		= 64,
@@ -633,6 +637,7 @@ struct apple_pcie {
 	struct device		*dev;
 	bool			t8122_native;
 	void __iomem            *base;
+	void __iomem		*axi2af;
 	void __iomem		*fabric_base;
 	void __iomem		*debug_base;
 	void __iomem		*intr2axi_base;
@@ -765,12 +770,15 @@ struct apple_pcie_port {
 	unsigned int		link_irqs[2];
 	/* PORT_INT_PME's interrupt (0: none), see apple_pcie_port_pme_thread() */
 	unsigned int		pme_irq;
+	bool			pme_irq_disabled;
 	u32			saved_intmask;
 	int			sid_map_sz;
 	struct gpio_desc	*perst_gpio;
 	struct gpio_desc	*aux_reset_gpios[MAX_AUX_PERST];
 	u32			num_aux_resets;
 	struct gpio_desc	*pwren_gpio;
+	struct device_node	*commit_perst_np;
+	struct apple_sleep_pcie_pwren commit_pwren;
 	int			idx;
 	/* Conventional port: link up when the sleep began, and found down after it */
 	bool			hib_link_up;
@@ -937,6 +945,24 @@ static void apple_msi_compose_msg(struct irq_data *data, struct msi_msg *msg)
 		msg->data += pcie->msi_vector_base;
 }
 
+static bool apple_pcie_can_keep_link(const struct apple_pcie *pcie);
+
+static int apple_msi_set_wake(struct irq_data *data, unsigned int on)
+{
+	struct apple_pcie *pcie = data->domain->host_data;
+
+	/*
+	 * During firmware-driven S2R, a host that does not keep its links up
+	 * powers down the root complex and endpoints. No PCIe MSI or in-band
+	 * PME can wake the system, so refuse wake arming (e.g. from
+	 * pcie_pme_suspend()) without touching subordinate power/wakeup policy.
+	 */
+	if (on && pm_suspend_via_firmware() && !apple_pcie_can_keep_link(pcie))
+		return -EOPNOTSUPP;
+
+	return irq_chip_set_wake_parent(data, on);
+}
+
 static struct irq_chip apple_msi_bottom_chip = {
 	.name			= "MSI",
 	.irq_mask		= irq_chip_mask_parent,
@@ -944,7 +970,7 @@ static struct irq_chip apple_msi_bottom_chip = {
 	.irq_eoi		= irq_chip_eoi_parent,
 	.irq_set_affinity	= irq_chip_set_affinity_parent,
 	.irq_set_type		= irq_chip_set_type_parent,
-	.irq_set_wake		= irq_chip_set_wake_parent,
+	.irq_set_wake		= apple_msi_set_wake,
 	.irq_compose_msi_msg	= apple_msi_compose_msg,
 };
 
@@ -2061,6 +2087,11 @@ static void apple_pcie_port_teardown(struct apple_pcie_port *port)
 
 	if (!list_empty(&port->entry))
 		list_del_init(&port->entry);
+
+	if (port->commit_perst_np) {
+		of_node_put(port->commit_perst_np);
+		port->commit_perst_np = NULL;
+	}
 
 	if (port->np) {
 		of_node_put(port->np);
@@ -3401,6 +3432,84 @@ static void apple_pcie_port_enable_cg(struct apple_pcie *pcie,
 		rmw_clear(PORT_APPCLK_CGDIS, port->base + PORT_APPCLK);
 }
 
+/*
+ * Resolve a conventional reinit port's AP PERST# pin and SMC PWREN key at
+ * probe time so apple-sleep can assert PERST# and lower the endpoint rail
+ * only once a deep sleep has committed (never in suspend_noirq).
+ */
+static u32 apple_pcie_smc_gpio_key(u32 offset)
+{
+	return __SMC_KEY('g', 'P', hex_asc_hi(offset), hex_asc_lo(offset));
+}
+
+static void apple_pcie_parse_commit_pwren(struct apple_pcie_port *port,
+					  struct device_node *np)
+{
+	struct of_phandle_args pwren_args, reset_args;
+	u32 offset, cmd = BIT(24), off_level;
+	int count, i;
+
+	if (!port->perst_gpio || !port->pwren_gpio || port->num_aux_resets)
+		return;
+	if (of_parse_phandle_with_args(np, "pwren-gpios", "#gpio-cells", 0,
+				       &pwren_args))
+		return;
+	if (!of_device_is_compatible(pwren_args.np, "apple,smc-gpio") ||
+	    pwren_args.args_count < 2 || pwren_args.args[0] >= 64) {
+		of_node_put(pwren_args.np);
+		return;
+	}
+	offset = pwren_args.args[0];
+
+	/* Do not desynchronize software-cached write-only SMC GPIO outputs. */
+	count = of_property_count_u32_elems(pwren_args.np,
+					    "apple,write-only-outputs");
+	for (i = 0; i < count; i++) {
+		u32 pin;
+
+		if (!of_property_read_u32_index(pwren_args.np,
+						"apple,write-only-outputs",
+						i, &pin) && pin == offset) {
+			of_node_put(pwren_args.np);
+			return;
+		}
+	}
+
+	count = of_property_count_u32_elems(pwren_args.np,
+					    "apple,output-templates");
+	for (i = 0; count > 0 && i + 1 < count; i += 2) {
+		u32 pin, tmpl;
+
+		if (!of_property_read_u32_index(pwren_args.np,
+						"apple,output-templates",
+						i, &pin) &&
+		    !of_property_read_u32_index(pwren_args.np,
+						"apple,output-templates",
+						i + 1, &tmpl) &&
+		    pin == offset) {
+			cmd = tmpl;
+			break;
+		}
+	}
+	off_level = (pwren_args.args[1] & GPIO_ACTIVE_LOW) ? 1 : 0;
+	of_node_put(pwren_args.np);
+
+	if (of_parse_phandle_with_args(np, "reset-gpios", "#gpio-cells", 0,
+				       &reset_args))
+		return;
+	if (reset_args.args_count < 2) {
+		of_node_put(reset_args.np);
+		return;
+	}
+
+	port->commit_perst_np = reset_args.np;
+	port->commit_pwren.perst_pin = reset_args.args[0];
+	port->commit_pwren.perst_active_low =
+		!!(reset_args.args[1] & GPIO_ACTIVE_LOW);
+	port->commit_pwren.smc_key = apple_pcie_smc_gpio_key(offset);
+	port->commit_pwren.smc_off_val = cmd | off_level;
+}
+
 static int apple_pcie_setup_port(struct apple_pcie *pcie,
 				 struct device_node *np)
 {
@@ -3584,6 +3693,8 @@ static int apple_pcie_setup_port(struct apple_pcie *pcie,
 			if (ret)
 				goto err_teardown;
 		}
+		if (apple_pcie_s2r_reinit(pcie))
+			apple_pcie_parse_commit_pwren(port, np);
 	}
 
 	apple_pcie_port_enable_cg(pcie, port);
@@ -4947,8 +5058,7 @@ static int apple_pcie_tunnel_add_links(struct apple_pcie *pcie)
 		if (ret == -EOPNOTSUPP)
 			dev_warn(pcie->dev, "DART has no CIO sleep path; a docked deep sleep is refused\n");
 	} else if (cio_s2r && pcie->hw == &t6050_pciec_hw &&
-		   (of_machine_is_compatible("apple,j714s") ||
-		    of_machine_is_compatible("apple,j716c")) &&
+		   apple_t6050_sleep_described() &&
 		   of_property_present(dart_pdev->dev.of_node, "apple,clock-protection")) {
 		/*
 		 * TEST: T6050, a router that sleeps in place. Only with the DART's clock
@@ -7013,6 +7123,16 @@ static int apple_pcie_probe(struct platform_device *pdev)
 	pcie->base = devm_platform_ioremap_resource(pdev, 1);
 	if (IS_ERR(pcie->base))
 		return PTR_ERR(pcie->base);
+	if (!pcie->hw->tunneled) {
+		struct resource *axi_res;
+
+		axi_res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "axi2af");
+		if (axi_res) {
+			pcie->axi2af = devm_ioremap_resource(dev, axi_res);
+			if (IS_ERR(pcie->axi2af))
+				return PTR_ERR(pcie->axi2af);
+		}
+	}
 	if (pcie->hw->tunneled) {
 		pcie->kernel_init =
 			!hw->tunnel_intr2axi &&
@@ -8042,6 +8162,8 @@ static void apple_pcie_neo_save_functions(struct apple_pcie *pcie);
 
 static bool apple_pcie_s2r_reinit(struct apple_pcie *pcie);
 static void apple_pcie_hib_save(struct apple_pcie *pcie);
+static void apple_pcie_hib_arm_commit_pwren(struct apple_pcie *pcie);
+static void apple_pcie_hib_arm_commit_quiesce(struct apple_pcie *pcie);
 static void apple_pcie_hib_restore_noirq(struct apple_pcie *pcie, const char *what);
 static void apple_pcie_hib_ports_up_noirq(struct apple_pcie *pcie);
 /*
@@ -8220,8 +8342,11 @@ static int apple_pcie_suspend_noirq(struct device *dev)
 	if (!pcie->hw->tunneled) {
 		bool s2r_reinit = apple_pcie_s2r_reinit(pcie) && pm_suspend_via_firmware();
 
-		if (s2r_reinit)
+		if (s2r_reinit) {
 			apple_pcie_hib_save(pcie);
+			apple_pcie_hib_arm_commit_pwren(pcie);
+			apple_pcie_hib_arm_commit_quiesce(pcie);
+		}
 		/*
 		 * Keep the host's power domains on across genpd noirq suspend
 		 * for s2idle and firmware sleeps: on an abandoned or dry-run
@@ -8744,8 +8869,7 @@ static int apple_pcie_resume_noirq(struct device *dev)
 		 * failed for it (run sv6t4: "PM: failed to resume noirq: error -107").
 		 */
 		if (ret == -ENOTCONN && pcie->cio_lost && pcie->hw == &t6050_pciec_hw &&
-		    (of_machine_is_compatible("apple,j714s") ||
-		     of_machine_is_compatible("apple,j716c"))) {
+		    apple_t6050_sleep_described()) {
 			dev_warn(dev, "T6050 sleep: PCIe-C tunnel gone with its dock during the sleep: the port is closed as after an unplug, its functions return when the dock is plugged in again\n");
 			return 0;
 		}
@@ -10148,6 +10272,101 @@ static void apple_pcie_hib_save(struct apple_pcie *pcie)
 	mutex_unlock(&pcie->lock);
 }
 
+static int apple_pcie_hib_dev_wakeup_check(struct pci_dev *pdev, void *data)
+{
+	bool *wake = data;
+
+	if (!device_may_wakeup(&pdev->dev))
+		return 0;
+	/*
+	 * brcmfmac unconditionally calls device_wakeup_enable() at attach even
+	 * when WoWLAN is unconfigured or unsupported in deep sleep. Broadcom
+	 * Wi-Fi only keeps firmware alive for deep-sleep WoWLAN when its DT
+	 * node declares wakeup-source and the platform relays radio wakes
+	 * through the SMC.
+	 */
+	if (pdev->driver && !strcmp(pdev->driver->name, "brcmfmac") &&
+	    (!of_property_read_bool(pdev->dev.of_node, "wakeup-source") ||
+	     !apple_sleep_radio_wake_relayed()))
+		return 0;
+
+	*wake = true;
+	return 1;
+}
+
+static bool apple_pcie_hib_port_wakeup_armed(struct apple_pcie *pcie,
+					     struct apple_pcie_port *port)
+{
+	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
+	struct pci_dev *rp;
+	bool wake = false;
+
+	if (!bridge || !bridge->bus)
+		return true;
+	rp = pci_get_slot(bridge->bus, PCI_DEVFN(port->idx, 0));
+	if (!rp)
+		return false;
+	if (device_may_wakeup(&rp->dev))
+		wake = true;
+	else if (rp->subordinate)
+		pci_walk_bus(rp->subordinate, apple_pcie_hib_dev_wakeup_check, &wake);
+	pci_dev_put(rp);
+	return wake;
+}
+
+/*
+ * Arm commit-only PERST# assertion and SMC PWREN rail power-off for active
+ * conventional reinit ports with no armed deep-sleep wakeup source. Performs
+ * no hardware writes in suspend_noirq so refused sleeps and pm_test=platform
+ * leave the root port and endpoint intact.
+ */
+static void apple_pcie_hib_arm_commit_pwren(struct apple_pcie *pcie)
+{
+	struct apple_pcie_port *port;
+
+	list_for_each_entry(port, &pcie->ports, entry) {
+		if (!port->hib_link_up || !port->commit_pwren.smc_key ||
+		    !port->commit_perst_np)
+			continue;
+		if (apple_pcie_hib_port_wakeup_armed(pcie, port))
+			continue;
+		apple_sleep_pcie_pwren_arm(port->commit_perst_np,
+					   &port->commit_pwren);
+	}
+}
+
+/*
+ * Arm commit-only link L2 entry and port clock/PHY teardown for conventional
+ * reinit hosts whose DT declares the axi2af window. Performs no hardware
+ * writes in suspend_noirq so refused sleeps and pm_test=platform leave the
+ * root ports intact.
+ */
+static void apple_pcie_hib_arm_commit_quiesce(struct apple_pcie *pcie)
+{
+	struct apple_pcie_port *port;
+
+	if (!pcie->axi2af || !pcie->hw->port_pme_turn_off ||
+	    !pcie->hw->port_refclk)
+		return;
+
+	list_for_each_entry(port, &pcie->ports, entry) {
+		struct apple_sleep_pcie_port_quiesce desc = {
+			.port = port->base,
+			.phy = port->phy,
+			.axi2af = pcie->axi2af,
+			.port_idx = port->idx,
+			.pme_turn_off = pcie->hw->port_pme_turn_off,
+			.port_refclk = pcie->hw->port_refclk,
+			.port_perst = pcie->hw->port_perst,
+			.phy_lane_ctl = pcie->hw->phy_lane_ctl,
+		};
+
+		if (!port->hib_link_up || !port->base || !port->phy)
+			continue;
+		apple_sleep_pcie_port_quiesce_arm(&desc);
+	}
+}
+
 static void apple_pcie_hib_free_fns(struct apple_pcie *pcie)
 {
 	struct apple_pcie_hib_fn *fn, *tmp;
@@ -10290,8 +10509,6 @@ static int apple_pcie_hib_port_up(struct apple_pcie *pcie, struct apple_pcie_por
 	ret = apple_pcie_hib_port_trained(pcie, port);
 	if (ret)
 		return ret;
-	/* 100 ms after the link before configuration requests (PCIe r5.0, 6.6.1). */
-	msleep(100);
 	return 0;
 }
 
@@ -10386,13 +10603,6 @@ static void apple_pcie_hib_ports_phased(struct apple_pcie *pcie)
 		apple_pcie_port_enable_cg(pcie, port);
 		port->hib_retrained = true;
 	}
-	/* 100 ms after the links before configuration requests (PCIe r5.0, 6.6.1). */
-	list_for_each_entry(port, &pcie->ports, entry) {
-		if (port->hib_retrained) {
-			msleep(100);
-			break;
-		}
-	}
 }
 
 /* What apple_pcie_hib_ports_phased() does not cover takes the probe path, one port at a time. */
@@ -10429,6 +10639,13 @@ static void apple_pcie_hib_ports_up_noirq(struct apple_pcie *pcie)
 				apple_pcie_hib_port_failed(pcie, port, ret);
 			else
 				port->hib_retrained = true;
+		}
+	}
+	/* 100 ms after the links before configuration requests (PCIe r5.0, 6.6.1). */
+	list_for_each_entry(port, &pcie->ports, entry) {
+		if (port->hib_retrained) {
+			msleep(100);
+			break;
 		}
 	}
 	list_for_each_entry(port, &pcie->ports, entry) {
@@ -10555,6 +10772,7 @@ static int apple_pcie_resume(struct device *dev)
 	struct apple_pcie *pcie = apple_pcie_lookup(dev);
 	struct apple_pcie_port *port;
 	struct apple_pcie_hib_fn *fn;
+	bool trained = false;
 	int ret;
 
 	if (!pcie->hib_saved)
@@ -10590,9 +10808,16 @@ static int apple_pcie_resume(struct device *dev)
 			continue;
 		}
 		apple_pcie_port_enable_irq(port);
+		trained = true;
 		dev_info(dev, "S2R: %pOF link back, PWREN and PERST# cycled as at probe\n",
 			 port->np);
 	}
+	/*
+	 * 100 ms after the last link before configuration requests (PCIe r5.0,
+	 * 6.6.1); every earlier link has waited longer.
+	 */
+	if (trained)
+		msleep(100);
 
 	/* Reopen each bridge before restoring any downstream config or ASPM. */
 	list_for_each_entry(fn, &pcie->hib_fns, entry) {
@@ -10784,6 +11009,16 @@ static int apple_pcie_prepare(struct device *dev)
 		}
 		pcie->hib_l1ss_held = true;
 	}
+	if (pcie && pm_suspend_via_firmware() && !apple_pcie_can_keep_link(pcie)) {
+		struct apple_pcie_port *port;
+
+		list_for_each_entry(port, &pcie->ports, entry) {
+			if (port->pme_irq) {
+				disable_irq(port->pme_irq);
+				port->pme_irq_disabled = true;
+			}
+		}
+	}
 	return 0;
 }
 
@@ -10802,6 +11037,16 @@ static void apple_pcie_complete(struct device *dev)
 {
 	struct apple_pcie *pcie = apple_pcie_lookup(dev);
 
+	if (pcie) {
+		struct apple_pcie_port *port;
+
+		list_for_each_entry(port, &pcie->ports, entry) {
+			if (port->pme_irq_disabled) {
+				port->pme_irq_disabled = false;
+				enable_irq(port->pme_irq);
+			}
+		}
+	}
 	if (pcie && pcie->hib_l1ss_held) {
 		pcie->hib_l1ss_held = false;
 		apple_pcie_l1ss_release(pcie);
