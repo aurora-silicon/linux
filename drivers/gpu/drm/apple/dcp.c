@@ -16025,23 +16025,23 @@ MODULE_DEVICE_TABLE(of, of_match);
 
 bool apple_dcp_camera_indicator_unsupported(const struct device_node *np)
 {
-	struct platform_device *pdev;
+	struct device *dev;
 	struct apple_dcp *dcp;
 	bool unsupported = false;
 
 	if (!np)
 		return false;
-	pdev = of_find_device_by_node(np);
-	if (!pdev)
+	dev = bus_find_device_by_of_node(&platform_bus_type, np);
+	if (!dev)
 		return false;
 
-	scoped_guard(device, &pdev->dev) {
-		if (pdev->dev.driver == &apple_platform_driver.driver) {
-			dcp = platform_get_drvdata(pdev);
+	scoped_guard(device, dev) {
+		if (dev->driver == &apple_platform_driver.driver) {
+			dcp = dev_get_drvdata(dev);
 			unsupported = dcp && dcp_camera_indicator_unsupported(&dcp->hw);
 		}
 	}
-	put_device(&pdev->dev);
+	put_device(dev);
 
 	return unsupported;
 }
