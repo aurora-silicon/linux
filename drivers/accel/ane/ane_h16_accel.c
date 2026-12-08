@@ -830,6 +830,13 @@ static const struct vm_operations_struct ane_h16_vm_ops = {
  * Map a prefix of surface i of the file's program at DRM_ANE_H16_MMAP_OFFSET(i).
  * Inputs may be written, outputs only read. The pages are the surface's own,
  * held by the mapping (struct ane_h16_export) until it is gone.
+ *
+ * VFS calls ->mmap() with current->mm->mmap_lock held for writing, so this
+ * path never waits for a parked engine to boot, for system sleep, or on
+ * contended file/session locks: freezing here can deadlock the freezer against
+ * another thread blocked on mmap_lock, and waiting behind a wake blocks other
+ * threads in the same process. When the engine is parked, asleep, or busy it
+ * schedules an asynchronous wake if appropriate and returns -EAGAIN.
  */
 static int ane_h16_mmap_entered(struct file *filp, struct vm_area_struct *vma)
 {
@@ -843,7 +850,7 @@ static int ane_h16_mmap_entered(struct file *filp, struct vm_area_struct *vma)
 	unsigned long n, i;
 	struct page **list;
 	unsigned int index;
-	bool input = false, wake_held = false;
+	bool input = false;
 	int ret;
 
 	/*
@@ -859,31 +866,31 @@ static int ane_h16_mmap_entered(struct file *filp, struct vm_area_struct *vma)
 	pre = kzalloc_obj(*pre);
 	if (!pre)
 		return -ENOMEM;
-	ret = ane_h16_file_lock(f, filp->f_flags & O_NONBLOCK);
+	ret = ane_h16_file_lock(f, true);
 	if (ret) {
-		kfree(pre);
-		return ret;
-	}
-	ret = ane_h16_enter_file(a, f, filp->f_flags & O_NONBLOCK, &wake_held);
-	if (ret) {
-		mutex_unlock(&f->lock);
-		ane_h16_session_wake_put(a->session, &wake_held);
 		kfree(pre);
 		return ret;
 	}
 	p = f->program;
-	ret = -EINVAL;
-	if (p && !p->closed && index < p->resource_count &&
-	    p->surfaces[index] && p->surfaces[index]->cpu &&
-	    pages <= DIV_ROUND_UP(p->resources[index].buffer.size, PAGE_SIZE) &&
-	    pages <= p->surfaces[index]->size >> PAGE_SHIFT &&
-	    !((vma->vm_flags & VM_WRITE) && p->resources[index].permissions != 1)) {
-		input = p->resources[index].permissions == 1;
-		ret = ane_h16_session_export_with(a->session, p, index, &pre, &e);
+	if (!p || p->closed || index >= p->resource_count ||
+	    !p->surfaces[index] || !p->surfaces[index]->cpu ||
+	    pages > DIV_ROUND_UP(p->resources[index].buffer.size, PAGE_SIZE) ||
+	    pages > p->surfaces[index]->size >> PAGE_SHIFT ||
+	    ((vma->vm_flags & VM_WRITE) && p->resources[index].permissions != 1)) {
+		mutex_unlock(&f->lock);
+		kfree(pre);
+		return -EINVAL;
 	}
+	ret = ane_h16_enter(a, true, false);
+	if (ret) {
+		mutex_unlock(&f->lock);
+		kfree(pre);
+		return ret;
+	}
+	input = p->resources[index].permissions == 1;
+	ret = ane_h16_session_export_with(a->session, p, index, &pre, &e);
 	mutex_unlock(a->session->lock);
 	mutex_unlock(&f->lock);
-	ane_h16_session_wake_put(a->session, &wake_held);
 	kfree(pre);
 	if (ret)
 		return ret;
