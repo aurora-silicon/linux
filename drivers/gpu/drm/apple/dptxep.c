@@ -244,7 +244,7 @@ int dptxport_release_display_ticket(struct apple_epic_service *service,
 	if (!ticket)
 		return afk_service_call(service, 0, 7, NULL, 0, 16, NULL, 0, 16);
 	return afk_service_call_ticket(service, 0, 7, NULL, 0, 16, NULL, 0, 16,
-				       MSEC_PER_SEC, NULL, ticket);
+				       afk_service_timeout_ms(service), NULL, ticket);
 }
 
 int dptxport_release_display(struct apple_epic_service *service)

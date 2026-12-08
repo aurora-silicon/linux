@@ -1488,6 +1488,26 @@ bool apple_dpxbar_clocks_on_link(struct mux_control *mux)
 }
 EXPORT_SYMBOL_GPL(apple_dpxbar_clocks_on_link);
 
+/**
+ * apple_dpxbar_idle_unselected() - is a never-selected output already idle?
+ * @mux: a display crossbar output
+ *
+ * Crossbars that do not support preselect (the T8142 and T602X layouts) write
+ * an output's connection only when it is selected and skip disconnect register
+ * writes for an unselected output, so an unselected output is idle already
+ * (T602X still resets any tunnel source selector separately).
+ *
+ * Return: true for such an output, false otherwise (including %NULL).
+ */
+bool apple_dpxbar_idle_unselected(struct mux_control *mux)
+{
+	if (!mux)
+		return false;
+	return mux->chip->ops == &apple_dpxbar_t8142_ops ||
+	       mux->chip->ops == &apple_dpxbar_t602x_ops;
+}
+EXPORT_SYMBOL_GPL(apple_dpxbar_idle_unselected);
+
 static void apple_dpxbar_domain_release(void *data)
 {
 	struct device *pd = data;

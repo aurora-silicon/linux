@@ -155,6 +155,8 @@ int apple_dpxbar_link_down(struct mux_control *mux);
 int apple_dpxbar_link_up(struct mux_control *mux);
 /* The output routes on select and runs its clocks only between link up and down. */
 bool apple_dpxbar_clocks_on_link(struct mux_control *mux);
+/* A never-selected output is already idle (no preselect register write needed). */
+bool apple_dpxbar_idle_unselected(struct mux_control *mux);
 int apple_dpxbar_tunnel_select_source(struct mux_control *mux, int state);
 
 /*

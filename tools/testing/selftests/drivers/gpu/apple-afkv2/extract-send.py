@@ -408,17 +408,22 @@ int main(void)
  assert(frees==before_fail_frees+2 && !s.cmd_map[0] && s.cmds[0].done && s.users==1);
  /* Its sender may wait for that reply, or have work for it: as after a timeout. */
  assert(late_wakes==1 && late_work.queued==1);
- /* S6 with a ticket: the kept slot's late reply is the ticket's answer. */
+ /* S6 with a ticket: a published command stays pending after a non-timeout send error. */
  struct afk_ticket doorbell_ticket={0};
+ wire_fail=-EIO;timeout=1;
  assert(afk_send_command_ticket(&s,0xc0,request,112,output,32888,&status,1000,&received,&doorbell_ticket,false)==-ETIMEDOUT);
  assert(doorbell_ticket.state==AFK_TICKET_LATE && s.cmd_map[0] && s.cmds[0].free_on_ack);
  afk_recv_handle_reply(&ep,4,s.cmds[0].tag,&late_fail_reply,sizeof(late_fail_reply));
  assert(doorbell_ticket.state==AFK_TICKET_DONE && !s.cmd_map[0] && !s.cmds[0].ticket && s.users==1);
+ timeout=0;wire_fail=-ETIMEDOUT;
  /* S6: if firmware already completed the published command before doorbell error returns, free cleanly. */
  dcp.fw_compat=DCP_FIRMWARE_V_14_7;complete_before_doorbell_fail=true;
  unsigned int before_race_frees=frees;
  assert(afk_send_command_timeout_len(&s,0xc0,request,112,output,32888,&status,1000,&received)==-ETIMEDOUT);
  assert(frees==before_race_frees+2 && !s.cmd_map[0] && s.cmds[0].done && !ep.tx_active && s.users==1);
+ /* A ticketed command whose reply won the race reports that reply. */
+ assert(!afk_send_command_ticket(&s,0xc0,request,112,output,32888,&status,1000,&received,&doorbell_ticket,false));
+ assert(!status && received==32888 && !s.cmd_map[0] && !s.cmds[0].ticket && s.users==1);
  complete_before_doorbell_fail=false;wire_fail=0;dcp.fw_compat=DCP_FIRMWARE_M4;
  assert(!afk_send_command_timeout_len(&s,0xc0,request,112,output,32888,&status,1000,&received));
  assert(received==32888 && status==0);

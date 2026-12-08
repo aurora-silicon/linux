@@ -91,7 +91,7 @@ static unsigned int afk_timeout_ms(struct apple_dcp_afkep *ep)
 }
 
 /* The same for a service the caller may not have; the call fails without one. */
-static unsigned int afk_service_timeout_ms(struct apple_epic_service *service)
+unsigned int afk_service_timeout_ms(struct apple_epic_service *service)
 {
 	return service ? afk_timeout_ms(service->ep) : MSEC_PER_SEC;
 }
@@ -4226,7 +4226,8 @@ static int afk_send_command_common(struct apple_epic_service *service, u8 type,
 		goto err_free_txbuf;
 	idx = send.idx;
 	spin_lock_irqsave(&service->lock, flags);
-	if (ret) {
+	/* A published ticketed command still owns its normal reply timeout. */
+	if (ret && !ticket) {
 		if (aborted) {
 			spin_unlock_irqrestore(&service->lock, flags);
 			goto err_put_service;
@@ -4241,8 +4242,6 @@ static int afk_send_command_common(struct apple_epic_service *service, u8 type,
 		service->cmds[idx].completion = NULL;
 		service->cmds[idx].aborted = NULL;
 		service->cmds[idx].free_on_ack = !dcp_is_ext26(ep->dcp);
-		if (service->cmds[idx].free_on_ack)
-			afk_ticket_set(&service->cmds[idx], AFK_TICKET_LATE);
 		if (dcp_is_ext26(ep->dcp))
 			WRITE_ONCE(ep->dcp->crashed, true);
 		spin_unlock_irqrestore(&service->lock, flags);
