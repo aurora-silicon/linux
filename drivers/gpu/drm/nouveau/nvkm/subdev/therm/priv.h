@@ -94,6 +94,8 @@ struct nvkm_therm_func {
 	int (*temp_get)(struct nvkm_therm *);
 
 	int (*fan_sense)(struct nvkm_therm *);
+	bool (*fan_hw_controlled)(struct nvkm_therm *therm);
+	bool (*fan_degraded)(struct nvkm_therm *therm);
 
 	void (*program_alarms)(struct nvkm_therm *);
 
