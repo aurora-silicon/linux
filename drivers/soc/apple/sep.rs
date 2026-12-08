@@ -192,6 +192,12 @@ static_assert!(SLEEP_DRAIN_MS as u64 > SBIO_TIMEOUT_MS as u64);
 // so it gets the same bound as a capture draining before sleep.
 const WORKER_EXIT_WAIT_MS: time::Msecs = SLEEP_DRAIN_MS;
 
+// How long a /dev/sep-bio open or capture start waits for a touch-gated
+// /dev/sep-key call to give the sensor up: the call's capture ends the same
+// way as one ended for sleep, so it gets the same bound.
+const BIO_PREEMPT_WAIT_MS: u32 = SLEEP_DRAIN_MS;
+const BIO_PREEMPT_POLL_MS: u32 = 10;
+
 const SKS_ALLOC: usize = 0x8000;
 
 const SKS_SECRET_LEN: usize = 32;
@@ -1054,6 +1060,9 @@ struct SepData {
     key_touch_active: Atomic<bool>,
     /// `SEP_KEY_CANCEL`: ends the touch-gated operation that is waiting.
     key_touch_cancel: Atomic<bool>,
+    /// `/dev/sep-bio` opens and capture starts waiting for a touch-gated call
+    /// to give the sensor up.
+    bio_wants_sensor: Atomic<u32>,
     /// An unconfirmed credential disposal disables private key operations.
     key_context_failed: Atomic<bool>,
     // The enclave status of the last /dev/sep-key signature (self-test).
@@ -1481,6 +1490,7 @@ impl SepData {
                 key_touch <- new_mutex!(None),
                 key_touch_active: Atomic::new(false),
                 key_touch_cancel: Atomic::new(false),
+                bio_wants_sensor: Atomic::new(0),
                 key_context_failed: Atomic::new(false),
                 last_key_status: Atomic::new(0),
                 bio_lockout: Atomic::new(false),

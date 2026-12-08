@@ -1458,7 +1458,7 @@ impl SepData {
             && (self.key_touch_cancel.load(Relaxed)
                 || kernel::current!().signal_pending()
                 || !self.key_authorization_request().map_or(true, |request| request.is_live()));
-        touch_capture_wanted(key_wait, key_ended, self.bio_capture_live())
+        touch_capture_wanted(key_wait, key_ended, self.bio_wants_capture())
     }
 
     /// Whether `/dev/sep-bio` has an enrolment or a verify that has not
@@ -1466,6 +1466,13 @@ impl SepData {
     /// is one whose work item waits for the lock.
     fn bio_capture_live(&self) -> bool {
         crate::bio::capture_is_live(&self.bio_session.lock(), self.capture_epoch.load(Relaxed))
+    }
+
+    /// Whether `/dev/sep-bio` wants the sensor: a capture of its own that has
+    /// not ended, or an open or a capture start waiting for a touch-gated
+    /// call to give the sensor up (see `bio_lease`).
+    fn bio_wants_capture(&self) -> bool {
+        self.bio_wants_sensor.load(Relaxed) != 0 || self.bio_capture_live()
     }
 
     pub(crate) fn key_authorization_request(&self) -> Option<kernel::sync::Arc<crate::key_request::Request>> {
@@ -1766,7 +1773,7 @@ impl SepData {
             if kernel::current!().signal_pending() {
                 break Err(EINTR);
             }
-            if self.bio_capture_live() {
+            if self.bio_wants_capture() {
                 break Err(EBUSY);
             }
             if !self.capture_begin() {
@@ -1796,7 +1803,7 @@ impl SepData {
                 }
                 Some(TouchOutcome::Failed(s)) if s == crate::ENROL_STATUS_LOCKOUT => break Err(EACCES),
                 // A capture given up for /dev/sep-bio ends as a failed one.
-                Some(TouchOutcome::Failed(_)) | None if self.bio_capture_live() => break Err(EBUSY),
+                Some(TouchOutcome::Failed(_)) | None if self.bio_wants_capture() => break Err(EBUSY),
                 Some(TouchOutcome::Failed(_)) | None => break Err(EIO),
             }
         };

@@ -5484,12 +5484,42 @@ impl SepData {
         self.wait_for_worker_exit(&mut session, true)?;
         bio::open(&mut session)?;
         drop(session);
-        if let Err(e) = crate::capture::Lease::acquire(self).and_then(|_lease| self.prepare_bio_open()) {
+        if let Err(e) = self.bio_lease().and_then(|_lease| self.prepare_bio_open()) {
             bio::release(&mut self.bio_session.lock());
             return Err(e);
         }
         self.bio_open_gen.fetch_add(1, Relaxed);
         Ok(())
+    }
+
+    /// Takes the sensor for a `/dev/sep-bio` open or capture start. A
+    /// touch-gated `/dev/sep-key` call that holds it gives it up: while this
+    /// waits, the call's wait ends with `EBUSY` (`bio_wants_capture`), and
+    /// this takes the sensor once the call has let go. A login, sudo or
+    /// lock-screen prompt then gets the sensor instead of `EBUSY`; anything
+    /// else holding the sensor still makes this `EBUSY`.
+    fn bio_lease(&self) -> Result<crate::capture::Lease<'_>> {
+        match crate::capture::Lease::acquire(self) {
+            Err(e) if e == EBUSY && self.key_touch_active.load(Relaxed) => {}
+            other => return other,
+        }
+        self.bio_wants_sensor.fetch_add(1, Relaxed);
+        let mut waited = 0;
+        let leased = loop {
+            if kernel::current!().signal_pending() {
+                break Err(ERESTARTSYS);
+            }
+            kernel::time::delay::fsleep(kernel::time::Delta::from_millis(i64::from(BIO_PREEMPT_POLL_MS)));
+            waited += BIO_PREEMPT_POLL_MS;
+            // The call clears its flag before it drops the sensor, so EBUSY
+            // after it ends is that last step, not a new owner.
+            match crate::capture::Lease::acquire(self) {
+                Err(e) if e == EBUSY && waited < BIO_PREEMPT_WAIT_MS => continue,
+                other => break other,
+            }
+        };
+        self.bio_wants_sensor.fetch_sub(1, Relaxed);
+        leased
     }
 
     pub(crate) fn bio_release(&self) {
@@ -6422,7 +6452,13 @@ impl SepData {
         if bio::uses_enclave(cmd) {
             self.wait_for_worker_exit(&mut self.bio_session.lock(), false)?;
         }
-        let lease = if bio::uses_enclave(cmd) { Some(crate::capture::Lease::acquire(self)?) } else { None };
+        let lease = if bio::starts_capture(cmd) {
+            Some(self.bio_lease()?)
+        } else if bio::uses_enclave(cmd) {
+            Some(crate::capture::Lease::acquire(self)?)
+        } else {
+            None
+        };
         if cmd == bio::IOC_ATTEST {
             return self.bio_attest(arg);
         }
