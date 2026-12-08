@@ -1605,3 +1605,4 @@ static struct kunit_suite dcp_firmware_suite = {
 };
 
 kunit_test_suite(dcp_firmware_suite);
+MODULE_IMPORT_NS("EXPORTED_FOR_KUNIT_TESTING");
