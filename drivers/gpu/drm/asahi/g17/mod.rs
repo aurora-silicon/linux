@@ -25,7 +25,7 @@ pub(crate) mod availability;
 mod buffer;
 mod calibration;
 mod channel;
-mod command;
+pub(crate) mod command;
 pub(crate) use command::Attachments;
 // M5 render encodings, reached only once the M5 render runtime is wired.
 #[allow(dead_code)]

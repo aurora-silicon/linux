@@ -207,13 +207,13 @@ pub(crate) const BOOT_FILLED_26B123: &[(u32, u32)] = &[
 
 /// 32-core T6041 (J616C) on 26B123: inherits the 26B123 image list and variant (including
 /// `render_id_at_create: true`) and tiles clustered with the four-cluster segment words
-/// (`fw::m5::target::cluster_control`) and full block-table TVB ceiling, matching
-/// [`BUILD_25G83_32CORE`].
+/// (`fw::m5::target::cluster_control`), full block-table TVB ceiling, and 48 KiB tile buffer.
 pub(super) const BUILD_26B123_32CORE: fw::variant::Build = fw::variant::Build {
     name: "macOS 27.2 (26B123, iBoot mBoot-20457.41.3), 32 cores",
     variant: &fw::variant::Variant {
         ta_mode_1: false,
         tvb_normal_blocks: crate::g17::fw::buffer::NORMAL_MAX_BLOCKS_FOUR_CLUSTERS,
+        max_tile_buffer: crate::g17::command::TILE_BUFFER_48K,
         ..*BUILD_26B123.variant
     },
     ..BUILD_26B123
