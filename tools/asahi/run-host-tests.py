@@ -101,6 +101,10 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('drop-gen5-speed-clamp',
                                    'drop-gp100-ver-bit16',
                                    'drop-pascal-chipset-gate'), out()),
+    'nouveau-falcon-oneinit-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-pmc-enable',
+                                   'drop-reset-pmc-check',
+                                   'drop-enabled-check'), out()),
     'xe-16k-nonposted-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('ring-ctl-page-size', 'guc-page-shift',
                                    'emit-pte-page-size', 'query-min-align-4k',
