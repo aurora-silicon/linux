@@ -28,7 +28,8 @@ jack            ``Internal Mic Jack`` (lid open = plugged)
 
 The names are what users see (desktop audio stacks name the device after the
 card), so they never hold the chassis name; only the id, which software matches
-on, does.
+on, does. Several Macs share one name ("MacBook Air Microphones"), so a per-board
+use-case configuration can only key on the card id (``Apple<chassis>Mic``).
 
 The HQAI is always device 0 and the LPMic always device 1. A driver that cannot
 run the LPMic yet registers device 0 only and adds no ``lpmic`` component.
