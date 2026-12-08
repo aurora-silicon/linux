@@ -827,10 +827,26 @@
 				compatible = "apple,smc-hwmon";
 				apple,discover-temperatures;
 				apple,soc-die-keys = "TCMb";
+				apple,thermal-pressure-key = "mTPL";
 
 				power-PD0R {
 					apple,key-id = "PD0R";
 					label = "DC Input Power";
+				};
+
+				power-PSTR {
+					apple,key-id = "PSTR";
+					label = "Total System Power";
+				};
+
+				power-PHPC {
+					apple,key-id = "PHPC";
+					label = "Heatpipe Power";
+				};
+
+				power-PMVR {
+					apple,key-id = "PMVR";
+					label = "3.8 V Rail Power";
 				};
 
 				fan-F0Ac {
@@ -1073,6 +1089,7 @@
 			mboxes = <&dcpext0_mbox>;
 			mbox-names = "mbox";
 			iommus = <&dart_dcpext0 0x17>;
+			apple,hdcp-channels = <7 8>;
 			apple,bw-scratch = <&dcpext0_pmc 0x00 0x05 0x2c000>;
 			apple,dcp-index = <0x01>;
 			apple,clock-ids;
@@ -3584,6 +3601,7 @@
 			mboxes = <&dcpext1_mbox>;
 			mbox-names = "mbox";
 			iommus = <&dart_dcpext1 0x17>;
+			apple,hdcp-channels = <9 10>;
 			apple,bw-scratch = <&dcpext0_pmc 0x00 0x05 0x30000>;
 			apple,dcp-index = <0x02>;
 			apple,clock-ids;
@@ -4339,6 +4357,7 @@
 			mboxes = <&{/soc/mailbox@302e08000}>;
 			mbox-names = "mbox";
 			iommus = <&{/soc/iommu@302340000} 0x17>;
+			apple,hdcp-channels = <11 12>;
 			status = "disabled";
 
 			piodma {
@@ -4418,6 +4437,7 @@
 			mboxes = <&{/soc/mailbox@306e08000}>;
 			mbox-names = "mbox";
 			iommus = <&{/soc/iommu@306340000} 0x17>;
+			apple,hdcp-channels = <13 14>;
 			status = "disabled";
 
 			piodma {

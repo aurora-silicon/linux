@@ -73,8 +73,8 @@ config APPLE_PMP_REPORT
 	  and the display stays on the boot framebuffer. There is no safe
 	  way to stop the PMP short of a reboot, so reboot. To boot without starting the PMP, put
 	  nomodeset on the kernel command line, or turn the boot loader's
-	  display handoff off (chosen.asahi,t8122-dcp=0, asahi,t6030-dcp=0
-	  or asahi,t6031-dcp=0 in its configuration). The start's state is in debugfs, in
+	  display handoff off (chosen.aurora,t8122-dcp=0, aurora,t6030-dcp=0
+	  or aurora,t6031-dcp=0 in its configuration). The start's state is in debugfs, in
 	  apple-pmp-report/<report device>.
 
 config APPLE_PMP_FLOOR_KUNIT_TEST

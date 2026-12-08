@@ -13,7 +13,7 @@ import subprocess
 import zlib
 from pathlib import Path
 
-from common import block, run_unit
+from common import apple_function, block, run_unit
 
 HERE = Path(__file__).resolve().parent
 APPLE = Path('drivers/gpu/drm/apple')
@@ -35,6 +35,14 @@ typedef uint64_t u64;
 #define U64_MAX UINT64_MAX
 #define BIT(n) (1U << (n))
 #define ARRAY_SIZE(x) (sizeof(x)/sizeof((x)[0]))
+#define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
+#define check_add_overflow(a, b, d) __builtin_add_overflow(a, b, d)
+#define check_mul_overflow(a, b, d) __builtin_mul_overflow(a, b, d)
+#define DRM_FORMAT_MOD_LINEAR 0ULL
+#define DRM_FORMAT_MOD_APPLE_INTERCHANGE ((0x0cULL << 56) | 3)
+static inline unsigned long roundup_pow_of_two(unsigned long n) {
+    return n <= 1 ? 1 : 1UL << (64 - __builtin_clzl(n - 1));
+}
 static inline void put_unaligned_le16(u16 x, void *p) {
     u8 *b = p; b[0] = x; b[1] = x >> 8;
 }
@@ -232,6 +240,24 @@ static void surfaces(void)
     assert(!memcmp(bytes, unchanged, sizeof(bytes)));
     assert(dcp_m4_swap_encode(bytes, sizeof(bytes), 1, &frame, true, 501) == -EINVAL);
     assert(!memcmp(bytes, unchanged, sizeof(bytes)));
+    /* The panel profile bounds the level: every level its backlight offers encodes. */
+    const struct dcp_m4_panel *panels[] = {
+        &dcp_m4_panel_j713, &dcp_m4_panel_j715, &dcp_m4_panel_j604,
+    };
+    for (unsigned i = 0; i < sizeof(panels) / sizeof(panels[0]); i++) {
+        u8 level[0x1bd8];
+        struct dcp_m4_frame panel = {
+            .dva=0x10000004000ULL, .backing_size=0x4000000,
+            .width=panels[i]->panel_width, .height=panels[i]->panel_height,
+            .stride=panels[i]->panel_width * 4, .format=DCP_M4_XRGB8888,
+        };
+        dcp_m4_panel = panels[i];
+        assert(!dcp_m4_swap_encode(level, sizeof(level), 1, &panel, true,
+                                   dcp_m4_panel->brightness_max));
+        assert(dcp_m4_swap_encode(level, sizeof(level), 1, &panel, true,
+                                  dcp_m4_panel->brightness_max + 1) == -EINVAL);
+    }
+    dcp_m4_panel = &dcp_m4_panel_j713;
     frame.dva++; assert(dcp_m4_frame_check(&frame) == -EINVAL); frame.dva--;
     frame.stride++; assert(dcp_m4_frame_check(&frame) == -EINVAL); frame.stride--;
     frame.backing_size=10240*1664-1; assert(dcp_m4_frame_check(&frame) == -EINVAL);
@@ -345,7 +371,6 @@ def plane(root):
     return production(root) + r'''
 #define DRM_FORMAT_XRGB8888 0x34325258U
 #define DRM_FORMAT_ARGB8888 0x34325241U
-#define DRM_FORMAT_MOD_LINEAR 0ULL
 #define DRM_PLANE_NO_SCALING (1U << 16)
 #define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
 #define PTR_ERR(p) ((intptr_t)(p))
@@ -608,6 +633,7 @@ struct iomfb_m4 {
     struct dcp_m4_transaction transaction;
     struct dcp_m4_frame active_frame;
     void *active_fb;
+    bool ctm_set,ctm_pending;
     bool adapt_active,adapt_pending;
     bool gate_capable,gated,display_off,powered_off;
     struct delayed_work gate_work;
@@ -662,7 +688,7 @@ static int apple_pmgr_ps_consumer_off(struct device *dev) { (void)dev; trace("pm
 static int apple_pmgr_ps_consumer_on(struct device *dev) { (void)dev; trace("pmgr-on"); return 0; }
 ''' + '\n'.join(block(backend, name) for name in (
         'static int iomfb_m4_gate_check(', 'static int iomfb_m4_power_gate(',
-        'static int iomfb_m4_power_ungate(', 'static void iomfb_m4_gate_work(')) + r'''
+        'static void iomfb_m4_matrix_lost(', 'static int iomfb_m4_power_ungate(', 'static void iomfb_m4_gate_work(')) + r'''
 int main(void)
 {
     struct apple_dcp owner={0};
@@ -833,8 +859,10 @@ int main(void)
 
 
 def backend(root):
+    """The actual present/blank and panel-matrix paths over a bounded mock transport."""
     backend = (root / APPLE / 'iomfb_m4.c').read_text()
     iomfb_h = (root / APPLE / 'iomfb.h').read_text()
+    core = (root / 'drivers/gpu/drm/drm_color_mgmt.c').read_text()
     backlight = (root / APPLE / 'dcp_backlight.c').read_text()
     functions = '\n'.join(block(backlight, name) for name in (
         'bool dcp_backlight_active(', 'int dcp_backlight_dpms(',
@@ -864,7 +892,6 @@ static u64 mul_u32_u32(u32 x,u32 y) { return (u64)x*y; }
         block(iomfb_h, 'struct iomfb_set_matrix_resp {') + ' __attribute__((packed));\n' + r'''
 _Static_assert(sizeof(struct iomfb_set_matrix_req) == 80, "set_matrix request");
 _Static_assert(sizeof(struct iomfb_set_matrix_resp) == 4, "set_matrix response");
-#define DRM_FORMAT_MOD_LINEAR 0
 #define DRM_FORMAT_XRGB8888 0x34325258U
 #define DRM_FORMAT_ARGB8888 0x34325241U
 #define DCP_FIRMWARE_H17P 1
@@ -878,6 +905,11 @@ typedef u64 dma_addr_t;
 typedef int64_t s64;
 typedef s64 ktime_t;
 #define max(x,y) ((x)>(y)?(x):(y))
+#define BIT_ULL(n) (1ULL << (n))
+#define WARN_ON(x) ((void)(x))
+#define clamp_val(v, lo, hi) ((v) < (lo) ? (lo) : (v) > (hi) ? (hi) : (v))
+struct drm_color_ctm { u64 matrix[9]; };
+''' + block(core, 'u64 drm_color_ctm_s31_32_to_qm_n(') + '\n' + apple_function(root, 'dcp_ctm_to_fw') + r'''
 struct device { void *drvdata; };
 struct device_attribute { int unused; };
 struct work_struct { int unused; };
@@ -919,6 +951,8 @@ struct iomfb_m4 {
     struct device *dev;
     struct dcp_m4_runtime *runtime;
     bool external;
+    u64 ctm[9];
+    bool ctm_set,ctm_pending;
     int lock,error;
     struct drm_framebuffer *active_fb,*uncertain_fb;
     struct dcp_m4_frame active_frame;
@@ -960,9 +994,14 @@ static int dcp_m4_set_power_state(struct iomfb_m4 *dcp,bool on)
 {
     assert(dcp->lock==1);
     if(on) { power_ons++; event('P'); }
-    else { power_offs++; if(dcp->adapt_active) dcp->adapt_pending=true; }
+    else {
+        power_offs++;
+        if(dcp->ctm_set) dcp->ctm_pending=true;
+        if(dcp->adapt_active) dcp->adapt_pending=true;
+    }
     return 0;
 }
+/* The transport of set_matrix: the request as sent, the status to reply. */
 static unsigned matrix_calls;
 static u8 matrix_request[80];
 static u32 matrix_status;
@@ -974,6 +1013,7 @@ static int dcp_m4_runtime_call(void *cookie,unsigned method,bool remote,const vo
     assert(r->dcp->lock==1 && method==423 && !remote);
     assert(in_size==sizeof(matrix_request) && out_size==4);
     memcpy(matrix_request,in,in_size); matrix_calls++; event('M');
+    /* A failed call fails the session, as dcp_m4_runtime_call_stream() does. */
     if(matrix_error) { dcp_m4_failed(r->dcp,matrix_error); return matrix_error; }
     put_unaligned_le32(matrix_status,out);
     return 0;
@@ -985,6 +1025,7 @@ static int iomfb_m4_power_ungate(struct iomfb_m4 *dcp)
     ons_at_ungate=power_ons; ungates++;
     if(ungate_error) { dcp_m4_failed(dcp,ungate_error); return ungate_error; }
     dcp->gated=false;
+    if(dcp->ctm_set) dcp->ctm_pending=true;
     if(dcp->adapt_active) dcp->adapt_pending=true;
     return 0;
 }
@@ -1016,7 +1057,8 @@ static int dcp_m4_runtime_swap_brightness(struct dcp_m4_runtime *r,
 }
 ''' + functions + '\n' + '\n'.join(block(backend, name) for name in (
         'static int iomfb_m4_swap(', 'static s64 iomfb_m4_adapt_clamp(',
-        'static int iomfb_m4_send_adaptation(', 'static void iomfb_m4_adapt_work(',
+        'static void iomfb_m4_matrix(', 'static int iomfb_m4_send_matrix(',
+        'bool iomfb_m4_has_ctm(', 'int iomfb_m4_set_ctm(', 'static void iomfb_m4_adapt_work(',
         'static ssize_t panel_adaptation_show(', 'static int iomfb_m4_parse_adaptation(',
         'static ssize_t panel_adaptation_store(',
         'int iomfb_m4_present_at(', 'int iomfb_m4_present(', 'int iomfb_m4_blank('))
@@ -1110,6 +1152,145 @@ int main(void)
     puts("PASS actual present/blank retain active+uncertain DMA framebuffer references across a missing receipt");
     puts("PASS a present while the display is powered off for sleep is refused without a reference");
     puts("PASS a blank powers the display down once, and the next frame powers it back up");
+    return 0;
+}
+'''
+
+
+def ctm(root):
+    """The panel's colour matrix: when set_matrix goes out, what it carries, and its failures."""
+    return backend(root) + r'''
+#define NEG (1ULL << 63)
+static u64 coefficient(int i)
+{ u64 v=0; for(int b=7;b>=0;b--) v=v<<8|matrix_request[4+8*i+b]; return v; }
+static void expect(const char *seen)
+{ if(strcmp(events,seen)) printf("FAIL events %s, expected %s\\n",events,seen); assert(!strcmp(events,seen)); events[0]=0; }
+int main(void)
+{
+    struct drm_format_info fmt={.format=DRM_FORMAT_XRGB8888,.num_planes=1};
+    struct drm_framebuffer fb={.format=&fmt,.width=2560,.height=1664,.pitches={10240},.refs=1};
+    struct apple_dcp owner={0};
+    struct iomfb_m4 dcp={.owner=&owner};
+    struct dcp_m4_runtime runtime={.dcp=&dcp};
+    /* 4000 K-like: red kept, green and blue lowered, one negative term. */
+    struct drm_color_ctm warm={{1ULL<<32,0,0, 0,0xc0000000ULL,0, NEG|0x10000000ULL,0,0x80000000ULL}};
+    struct drm_color_ctm warmer=warm;
+    order=1;
+    owner.v26_6=&dcp; dcp.runtime=&runtime;
+    for(unsigned i=0;i<9;i++) dcp.adapt[i]=(i%4==0)?(1LL<<32):0;
+    assert(!dcp_bl_init(&owner.backlight.state,500,true,120,false,0));
+    assert(iomfb_m4_has_ctm(&owner));
+
+    /* No matrix asked for (every enable says color_mgmt_changed): nothing sent. */
+    assert(!iomfb_m4_set_ctm(&owner,NULL,true));
+    assert(!iomfb_m4_set_ctm(&owner,NULL,false));
+    assert(!iomfb_m4_present(&owner,&fb,0x10000100000ULL,0x2000000));
+    expect("S");
+    assert(!matrix_calls && !dcp.ctm_set);
+
+    /* With a frame: the matrix, then that frame's swap. */
+    assert(!iomfb_m4_set_ctm(&owner,&warm,false));
+    assert(!matrix_calls && dcp.ctm_pending);
+    assert(!iomfb_m4_present(&owner,&fb,0x10000100000ULL,0x2000000));
+    expect("MS");
+    assert(matrix_calls==1 && !dcp.ctm_pending);
+    assert(get_unaligned_le32(matrix_request)==9);           /* location */
+    assert(coefficient(0)==1ULL<<32 && coefficient(4)==0xc0000000ULL);
+    assert(coefficient(6)==0xfffffffff0000000ULL);          /* -1/16, two's complement */
+    assert(coefficient(8)==0x80000000ULL && !matrix_request[76]); /* not null */
+
+    /* Unchanged (a brightness commit, say): not sent again, alone or with a frame. */
+    assert(!iomfb_m4_set_ctm(&owner,&warm,true));
+    assert(!iomfb_m4_set_ctm(&owner,&warm,false));
+    assert(!iomfb_m4_present(&owner,&fb,0x10000100000ULL,0x2000000));
+    expect("S");
+    assert(matrix_calls==1);
+
+    /* A commit without a frame: the matrix, then the frame on screen again. */
+    unsigned refs=fb.refs;
+    warmer.matrix[8]=0x40000000ULL;
+    assert(!iomfb_m4_set_ctm(&owner,&warmer,true));
+    expect("MS");
+    assert(matrix_calls==2 && coefficient(8)==0x40000000ULL && fb.refs==refs && dcp.active_fb==&fb);
+
+    /* Back to none: the identity goes out. */
+    assert(!iomfb_m4_set_ctm(&owner,NULL,true));
+    expect("MS");
+    for(int i=0;i<9;i++)
+        assert(coefficient(i)==(i%4==0 ? 1ULL<<32 : 0));
+
+    /* Blanked: kept until the frame that powers the display up, then sent first. */
+    assert(!iomfb_m4_blank(&owner));
+    expect("S");
+    assert(!iomfb_m4_set_ctm(&owner,&warm,true));
+    assert(!events[0] && dcp.ctm_pending);
+    assert(!iomfb_m4_present(&owner,&fb,0x10000100000ULL,0x2000000));
+    expect("PMS");
+
+    /* Refused: the frame is still shown, and only a new matrix is sent again. */
+    matrix_status=2;
+    assert(!iomfb_m4_set_ctm(&owner,&warmer,true));
+    expect("MS");
+    assert(!dcp.error && !dcp.ctm_pending);
+    matrix_status=0;
+    assert(!iomfb_m4_present(&owner,&fb,0x10000100000ULL,0x2000000));
+    expect("S");
+    assert(!iomfb_m4_set_ctm(&owner,&warm,true));
+    expect("MS");
+    assert(matrix_calls==6);
+
+    /* With an adaptation (True Tone) too: one matrix, the adaptation after the CRTC's. */
+    dcp.adapt[0]=dcp.adapt[4]=1LL<<31; dcp.adapt_active=true; dcp.adapt_pending=true;
+    assert(!iomfb_m4_present(&owner,&fb,0x10000100000ULL,0x2000000));
+    expect("MS");
+    assert(matrix_calls==7 && !dcp.adapt_pending && !dcp.ctm_pending);
+    assert(coefficient(0)==0x80000000ULL && coefficient(4)==0x60000000ULL);
+    assert(coefficient(6)==0xfffffffff0000000ULL && coefficient(8)==0x80000000ULL);
+    /* The CRTC's matrix back to none: the adaptation alone. */
+    assert(!iomfb_m4_set_ctm(&owner,NULL,true));
+    expect("MS");
+    assert(matrix_calls==8 && coefficient(0)==0x80000000ULL && coefficient(4)==0x80000000ULL);
+    assert(coefficient(6)==0 && coefficient(8)==1ULL<<32);
+
+    /* A failed transport fails the session: no swap follows, the frame on screen stays. */
+    {
+        struct drm_framebuffer next=fb;
+        struct apple_dcp o2={0};
+        struct iomfb_m4 d2={.owner=&o2};
+        struct dcp_m4_runtime r2={.dcp=&d2};
+        o2.v26_6=&d2; d2.runtime=&r2; next.refs=1;
+        assert(!dcp_bl_init(&o2.backlight.state,500,true,120,false,0));
+        assert(!iomfb_m4_present(&o2,&fb,0x10000100000ULL,0x2000000));
+        expect("S");
+        refs=fb.refs;
+        matrix_error=-ETIMEDOUT;
+        assert(!iomfb_m4_set_ctm(&o2,&warm,false));
+        assert(iomfb_m4_present(&o2,&next,0x10000300000ULL,0x2000000)==-ETIMEDOUT);
+        expect("M");
+        assert(d2.error==-ETIMEDOUT && d2.active_fb==&fb && fb.refs==refs && next.refs==1);
+        matrix_error=0;
+    }
+
+    /* An external DCP has no matrix. */
+    {
+        struct apple_dcp o3={0};
+        struct iomfb_m4 d3={.owner=&o3,.external=true};
+        struct dcp_m4_runtime r3={.dcp=&d3};
+        o3.v26_6=&d3; d3.runtime=&r3;
+        assert(!iomfb_m4_has_ctm(&o3));
+        assert(!iomfb_m4_set_ctm(&o3,&warm,true) && !events[0] && !d3.ctm_set);
+    }
+    /* Shown frames restart the idle-cache countdown; nothing here powers down. */
+    assert(cache_kicks && !scheduled && !ungates);
+    (void)cancelled; (void)ons_at_ungate; (void)deferred_kicks; (void)power_offs;
+    assert(!adapt_queued); /* the CRTC's matrix never queues the adaptation work */
+    (void)carried_nits; (void)carried_brightness;
+    puts("PASS no set_matrix until a matrix is asked for, and none for an unchanged one");
+    puts("PASS set_matrix (location 9, two's complement Q32.32) goes before the swap that shows it");
+    puts("PASS a frameless commit presents the frame on screen again; blanked, the power-up frame carries it");
+    puts("PASS a refused matrix leaves frames going; a failed transport fails the session before any swap");
+    puts("PASS with an adaptation (True Tone) the panel gets one matrix, the adaptation after the CRTC's");
+    puts("PASS an external DCP offers no matrix");
     return 0;
 }
 '''

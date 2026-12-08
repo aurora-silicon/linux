@@ -36,6 +36,7 @@
 #include <linux/seq_file.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
+#include <linux/soc/apple/chosen.h>
 #include <linux/soc/apple/pmp-report.h>
 #include <linux/soc/apple/sleep.h>
 #include <linux/string.h>
@@ -1093,12 +1094,10 @@ static int apple_pmp_native_records(struct apple_pmp_report *rep)
 	{
 		struct device_node *chosen = of_find_node_by_path("/chosen");
 		const char *opt = NULL;
-		int len = 0;
 		bool selected;
 
-		if (chosen)
-			opt = of_get_property(chosen, "asahi,j613-25g83-dcpext", &len);
-		selected = opt && len == 2 && opt[0] == '1' && !opt[1] &&
+		selected = !aurora_chosen_read_string(chosen, "j613-25g83-dcpext", &opt) &&
+			!strcmp(opt, "1") &&
 			of_device_is_compatible(rep->dev->of_node, "apple,j613-25g83-pmp-report");
 		of_node_put(chosen);
 		if (!selected)
@@ -2876,7 +2875,7 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t6030 = {
 	/* Native G15 explicitly opts into the gate's halted-PMP handoff. */
 	.starts_pmp = IS_ENABLED(CONFIG_APPLE_T6030_GPU_PMP_LINK),
 	.name = "T6030",
-	.fallback = "chosen.asahi,t6030-dcp=0 in the boot loader's configuration",
+	.fallback = "chosen.aurora,t6030-dcp=0 in the boot loader's configuration",
 	.pwrstate = "apple,t6030-pmgr-pwrstate",
 	.devices_ordered = true,
 	/*
@@ -2914,7 +2913,7 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t8122 = {
 	.status = 0x10,
 	.starts_pmp = true,
 	.name = "T8122",
-	.fallback = "chosen.asahi,t8122-dcp=0 in the boot loader's configuration",
+	.fallback = "chosen.aurora,t8122-dcp=0 in the boot loader's configuration",
 	.pwrstate = "apple,t8122-pmgr-pwrstate",
 };
 
@@ -2940,7 +2939,7 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t6031 = {
 	.status = 0x10,
 	.starts_pmp = true,
 	.name = "T6031",
-	.fallback = "chosen.asahi,t6031-dcp=0 in the boot loader's configuration",
+	.fallback = "chosen.aurora,t6031-dcp=0 in the boot loader's configuration",
 	.pwrstate = "apple,t6031-pmgr-pwrstate",
 	.devices_ordered = true,
 };
@@ -3707,9 +3706,14 @@ static int apple_pmp_report_entry_resume_noirq(struct device *dev)
 	return ret;
 }
 
+/*
+ * Only system suspend (s2idle / S2R) withdraws release-for-sleep entries here:
+ * on cold hibernation restore the PMP is still halted during .restore_noirq and
+ * apple_pmp_pm_notify() replays all active report requests after PMP restarts.
+ */
 static const struct dev_pm_ops apple_pmp_report_entry_pm_ops = {
-	NOIRQ_SYSTEM_SLEEP_PM_OPS(apple_pmp_report_entry_suspend_noirq,
-				  apple_pmp_report_entry_resume_noirq)
+	.suspend_noirq = pm_sleep_ptr(apple_pmp_report_entry_suspend_noirq),
+	.resume_noirq = pm_sleep_ptr(apple_pmp_report_entry_resume_noirq),
 };
 
 static int apple_pmp_report_entry_power_on(struct generic_pm_domain *genpd)

@@ -330,6 +330,22 @@ pub(crate) fn after_round(complete: bool, round_left: bool) -> AttachState {
     }
 }
 
+/// The attach state and whether to request a late attach when no SPI sensor
+/// is bound yet during `attach_bringup()`.
+///
+/// A present nonce-session sensor whose SPI probe is still deferred (for
+/// example waiting on its SMC supplier) skips the immediate power-cycle loop
+/// but keeps the automatic late attach so login recovers once it binds. When
+/// the device tree or handoff marks the sensor absent, or on profiles without
+/// a nonce session, no late attach is requested.
+pub(crate) fn unbound_attach(nonce_session: bool, sensor_absent: bool) -> (AttachState, bool) {
+    if nonce_session && !sensor_absent {
+        (AttachState::Retrying, true)
+    } else {
+        (AttachState::NotReady, false)
+    }
+}
+
 #[kernel::macros::kunit_tests(apple_sep_registration)]
 mod tests {
     use super::*;
@@ -344,6 +360,14 @@ mod tests {
                 register_sensor: false
             }
         );
+    }
+
+    #[test]
+    fn unbound_attach_preserves_late_retry_for_present_nonce_sensor() {
+        assert_eq!(unbound_attach(true, false), (AttachState::Retrying, true));
+        assert_eq!(unbound_attach(true, true), (AttachState::NotReady, false));
+        assert_eq!(unbound_attach(false, false), (AttachState::NotReady, false));
+        assert_eq!(unbound_attach(false, true), (AttachState::NotReady, false));
     }
 
     #[test]
