@@ -24,6 +24,7 @@
  *
  */
 
+#include <drm/drm_drv.h>
 #include <drm/drm_gem_ttm_helper.h>
 
 #include "nouveau_drv.h"
@@ -43,21 +44,30 @@ static vm_fault_t nouveau_ttm_fault(struct vm_fault *vmf)
 {
 	struct vm_area_struct *vma = vmf->vma;
 	struct ttm_buffer_object *bo = vma->vm_private_data;
+	struct drm_device *ddev = bo->base.dev;
 	pgprot_t prot;
 	vm_fault_t ret;
+	int idx;
 
 	ret = ttm_bo_vm_reserve(bo, vmf);
 	if (ret)
 		return ret;
 
-	ret = nouveau_ttm_fault_reserve_notify(bo);
-	if (ret)
-		goto error_unlock;
-
-	nouveau_bo_del_io_reserve_lru(bo);
 	prot = vma_get_page_prot(vma);
-	ret = ttm_bo_vm_fault_reserved(vmf, prot, TTM_BO_VM_NUM_PREFAULT);
-	nouveau_bo_add_io_reserve_lru(bo);
+	if (drm_dev_enter(ddev, &idx)) {
+		ret = nouveau_ttm_fault_reserve_notify(bo);
+		if (ret) {
+			drm_dev_exit(idx);
+			goto error_unlock;
+		}
+
+		nouveau_bo_del_io_reserve_lru(bo);
+		ret = ttm_bo_vm_fault_reserved(vmf, prot, TTM_BO_VM_NUM_PREFAULT);
+		nouveau_bo_add_io_reserve_lru(bo);
+		drm_dev_exit(idx);
+	} else {
+		ret = ttm_bo_vm_dummy_page(vmf, prot);
+	}
 	if (ret == VM_FAULT_RETRY && !(vmf->flags & FAULT_FLAG_RETRY_NOWAIT))
 		return ret;
 

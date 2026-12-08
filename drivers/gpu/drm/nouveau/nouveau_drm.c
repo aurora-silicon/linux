@@ -949,6 +949,7 @@ nouveau_drm_device_remove(struct nouveau_drm *drm)
 	struct nvkm_device *device = drm->nvkm;
 
 	drm_dev_unplug(drm->dev);
+	unmap_mapping_range(drm->dev->anon_inode->i_mapping, 0, 0, 1);
 
 	nouveau_drm_device_fini(drm);
 	nouveau_drm_device_del(drm);
@@ -959,6 +960,11 @@ static void
 nouveau_drm_remove(struct pci_dev *pdev)
 {
 	struct nouveau_drm *drm = pci_get_drvdata(pdev);
+
+	if (drm && drm->nvkm &&
+	    (pci_dev_is_disconnected(pdev) ||
+	     nvkm_rd32(drm->nvkm, 0x000000) == 0xffffffff))
+		nvkm_device_mark_gone(drm->nvkm);
 
 	/* revert our workaround */
 	if (drm->old_pm_cap)

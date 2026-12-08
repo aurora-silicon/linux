@@ -175,6 +175,11 @@ nvkm_intr(int irq, void *arg)
 	if (!device->intr.armed)
 		goto done_unlock;
 
+	if (nvkm_device_is_gone(device)) {
+		device->intr.armed = false;
+		goto done_unlock;
+	}
+
 	nvkm_intr_unarm_locked(device);
 	nvkm_pci_msi_rearm(device);
 
@@ -188,8 +193,13 @@ nvkm_intr(int irq, void *arg)
 		goto done;
 
 	/* Check that GPU is still on the bus by reading NV_PMC_BOOT_0. */
-	if (WARN_ON(nvkm_rd32(device, 0x000000) == 0xffffffff))
-		goto done;
+	if (nvkm_rd32(device, 0x000000) == 0xffffffff) {
+		dev_warn_once(device->dev,
+			      "GPU fell off the bus, disarming interrupts\n");
+		nvkm_device_mark_gone(device);
+		device->intr.armed = false;
+		goto done_unlock;
+	}
 
 	/* Execute handlers. */
 	for (prio = 0; prio < ARRAY_SIZE(device->intr.prio); prio++) {
@@ -318,6 +328,9 @@ nvkm_intr_rearm(struct nvkm_device *device)
 	struct nvkm_intr *intr;
 	int i;
 
+	if (nvkm_device_is_gone(device))
+		return;
+
 	if (unlikely(!device->intr.legacy_done)) {
 		list_for_each_entry(intr, &device->intr.intr, head)
 			nvkm_intr_subdev_add(intr);
@@ -341,7 +354,8 @@ void
 nvkm_intr_unarm(struct nvkm_device *device)
 {
 	spin_lock_irq(&device->intr.lock);
-	nvkm_intr_unarm_locked(device);
+	if (!nvkm_device_is_gone(device))
+		nvkm_intr_unarm_locked(device);
 	device->intr.armed = false;
 	spin_unlock_irq(&device->intr.lock);
 }
