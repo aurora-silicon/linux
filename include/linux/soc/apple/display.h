@@ -118,12 +118,18 @@ enum apple_dcp_capture_kind {
 #if IS_REACHABLE(CONFIG_DRM_APPLE)
 int apple_dcp_capture_indicator_set(struct device *dcp, enum apple_dcp_capture_kind kind,
 				   bool on);
+int apple_dcp_capture_start(struct device *dcp, enum apple_dcp_capture_kind kind);
 bool apple_dcp_camera_indicator_unsupported(const struct device_node *np);
 #else
 static inline int apple_dcp_capture_indicator_set(struct device *dcp,
 						  enum apple_dcp_capture_kind kind, bool on)
 {
 	return on ? -ENODEV : 0;
+}
+
+static inline int apple_dcp_capture_start(struct device *dcp, enum apple_dcp_capture_kind kind)
+{
+	return -ENODEV;
 }
 
 static inline bool apple_dcp_camera_indicator_unsupported(const struct device_node *np)
@@ -139,8 +145,9 @@ static inline int apple_dcp_camera_indicator_set(struct device *dcp, bool on)
 
 /*
  * For a capture device whose DT property @prop names the display that confirms
- * its indicator. Returns 1, admitting capture without an indicator, when the
- * device has no such property.
+ * its indicator. Starting returns 0 once admitted by apple_dcp_capture_start()
+ * (held until stopped), 1 when the device has no such property (admitted
+ * without an indicator, nothing held), or a negative error.
  */
 static inline int apple_dcp_capture_gate_of(struct device *dev, const char *prop,
 					    enum apple_dcp_capture_kind kind, bool on)
@@ -161,7 +168,8 @@ static inline int apple_dcp_capture_gate_of(struct device *dev, const char *prop
 	if (!dcp)
 		return on ? -ENODEV : 0;
 
-	ret = apple_dcp_capture_indicator_set(&dcp->dev, kind, on);
+	ret = on ? apple_dcp_capture_start(&dcp->dev, kind) :
+		   apple_dcp_capture_indicator_set(&dcp->dev, kind, false);
 	put_device(&dcp->dev);
 	return ret;
 }

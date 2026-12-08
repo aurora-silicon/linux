@@ -101,6 +101,19 @@ static inline bool dcp_ind_capture_admit(const struct dcp_indicator *ind,
 	return true;
 }
 
+/*
+ * A new capture that the internal panel refused because it is off. With
+ * another display lit, the user looks there and the desktop shows its own
+ * indicator, so the capture is admitted, and its demand is kept like that of
+ * a capture that started before the blank: the panel shows the indicator in
+ * its first frame when it lights again. With no display lit nobody could see
+ * any indicator: it stays refused.
+ */
+static inline bool dcp_ind_desktop_admits(bool internal_off, bool other_display_lit)
+{
+	return internal_off && other_display_lit;
+}
+
 /* The request is over: stopped, failed or withdrawn. An on retry has no request left. */
 static inline void dcp_ind_end(struct dcp_indicator *ind)
 {

@@ -570,6 +570,41 @@ static void hq_mic_refused_without_a_display(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, active, DCP_PRIVACY_RAW_MIC);
 }
 
+/*
+ * Internal panel off: (a) an admitted capture keeps its demand across the
+ * blank and asks again when the panel relights; (b) a new capture is admitted
+ * only while another display is lit, and joins the kept demand the same way;
+ * (c) with no display lit it stays refused.
+ */
+static void hq_mic_panel_off_policy(struct kunit *test)
+{
+	struct dcp_ind_presentation hq;
+	struct dcp_indicator ind = {};
+	unsigned int active = 0;
+
+	/* (a) */
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_HQ_MIC), 0);
+	hq = ind.request;
+	dcp_ind_present_done(&ind, hq);
+	KUNIT_ASSERT_TRUE(test, dcp_ind_capture_admit(&ind, hq, DCP_PRIVACY_HQ_MIC, &active));
+	dcp_ind_suspend(&ind);
+	KUNIT_EXPECT_EQ(test, active, DCP_PRIVACY_HQ_MIC);
+	KUNIT_EXPECT_EQ(test, ind.request.mask, DCP_PRIVACY_HQ_MIC);
+	KUNIT_EXPECT_TRUE(test, dcp_ind_wants_resume(&ind));
+
+	/* (b): the low-power microphone starts while the panel is still off. */
+	KUNIT_EXPECT_TRUE(test, dcp_ind_desktop_admits(true, true));
+	active |= DCP_PRIVACY_RAW_MIC;
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, active), 0);
+	dcp_ind_suspend(&ind);
+	KUNIT_EXPECT_EQ(test, ind.request.mask, DCP_PRIVACY_HQ_MIC | DCP_PRIVACY_RAW_MIC);
+	KUNIT_EXPECT_TRUE(test, dcp_ind_wants_resume(&ind));
+
+	/* (c), and a lit internal panel never skips its own confirmation. */
+	KUNIT_EXPECT_FALSE(test, dcp_ind_desktop_admits(true, false));
+	KUNIT_EXPECT_FALSE(test, dcp_ind_desktop_admits(false, true));
+}
+
 /* Both microphones split the outline red and orange, and either may leave. */
 static void hq_mic_joins_and_leaves_a_microphone_mix(struct kunit *test)
 {
@@ -874,6 +909,7 @@ static struct kunit_case indicator_cases[] = {
 	KUNIT_CASE(hq_mic_admitted_only_after_its_present),
 	KUNIT_CASE(hq_mic_refused_without_a_display),
 	KUNIT_CASE(hq_mic_joins_and_leaves_a_microphone_mix),
+	KUNIT_CASE(hq_mic_panel_off_policy),
 	KUNIT_CASE(indicator_fades_only_after_presentation),
 	KUNIT_CASE(indicator_restart_reverses_fade_out),
 	KUNIT_CASE(privacy_layout_tracks_scanout),
