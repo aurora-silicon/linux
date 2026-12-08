@@ -33,7 +33,7 @@
 //!
 //! Copyright (C) 2026 The Aurora Silicon Contributors
 
-use core::{mem, ptr, slice};
+use core::{ffi::c_void, mem, ptr, slice};
 
 use kernel::{
     bindings,
@@ -55,7 +55,7 @@ use kernel::{
 };
 
 unsafe extern "C" {
-    fn apple_aop_lpai_indicator_set(dev: *mut bindings::device, on: bool) -> i32;
+    fn apple_aop_lpai_indicator_set(dev: *mut c_void, on: bool) -> i32;
 }
 
 const EPIC_SUBTYPE_WRAPPED_CALL: u16 = 0x20;
@@ -857,7 +857,7 @@ impl LpaiCapture {
         drop(self.stream.lock());
         self.set_power(POWER_STATE_IDLE)?;
         // SAFETY: self owns the device reference, and power serializes the lease.
-        let ret = unsafe { apple_aop_lpai_indicator_set(self.dev.as_raw(), false) };
+        let ret = unsafe { apple_aop_lpai_indicator_set(self.dev.as_raw().cast(), false) };
         if ret < 0 {
             return Err(Error::from_errno(ret));
         }
@@ -1185,7 +1185,7 @@ unsafe extern "C" fn pcm_prepare(substream: *mut bindings::snd_pcm_substream) ->
         }
 
         // SAFETY: the PCM holds the live device and this is a sleepable ALSA op.
-        let gate = unsafe { apple_aop_lpai_indicator_set(data.dev.as_raw(), true) };
+        let gate = unsafe { apple_aop_lpai_indicator_set(data.dev.as_raw().cast(), true) };
         if gate < 0 {
             dev_warn!(data.dev, "lpai: capture refused by display indicator: {}\n", gate);
             return if gate == ENODEV.to_errno() {
