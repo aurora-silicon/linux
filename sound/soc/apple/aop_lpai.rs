@@ -2,10 +2,11 @@
 
 //! The low-power microphone (`lpai`) of the PDM AOP audio firmware
 //!
-//! A capture-only PCM next to the high-power array, on the same card.  The
+//! A capture-only PCM next to the high-power array, on the same card (device
+//! 1, "LPMic", see Documentation/sound/soc/apple-microphones.rst).  The
 //! low-power microphone is the always-available microphone the firmware runs
-//! for listening; it is a developer device: UCM does not offer it, so it is
-//! never a desktop source or the default input.
+//! for listening; desktops offer it as a second, lower-priority microphone,
+//! never the default input.
 //!
 //! On T8112 and T6000 class firmware the samples come inline in the audio
 //! service's own reports (EPIC report subtype 0xee).  Each report is a packet

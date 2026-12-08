@@ -17,7 +17,7 @@
  * "pw0 " when the capture opens, and the proxy ADMAC's registers are first touched after
  * that, when the capture requests its channel.
  *
- * Only the chassis name, the microphone card's identity (Apple<chassis>HPAI), differs: each
+ * Only the chassis name, the microphone card's identity (Apple<chassis>Mic), differs: each
  * board sets &aop_audio's apple,chassis-name before it includes this file, after
  * t6050-peripherals.dtsi.
  */
