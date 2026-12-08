@@ -265,3 +265,7 @@
 &hpm1 {
 	apple,sleep-ssps;
 };
+
+&sleep {
+	apple,sleep-tested;
+};

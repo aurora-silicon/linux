@@ -116,13 +116,18 @@ int brcmf_configure_arp_nd_offload(struct brcmf_if *ifp, bool enable)
 	}
 
 	if (enable)
-		mode = BRCMF_ARP_OL_AGENT | BRCMF_ARP_OL_PEER_AUTO_REPLY;
+		mode = BRCMF_ARP_OL_AGENT | BRCMF_ARP_OL_SNOOP |
+		       BRCMF_ARP_OL_PEER_AUTO_REPLY;
 	else
 		mode = 0;
 
 	/* Try to set and enable ARP offload feature, this may fail, then it  */
 	/* is simply not supported and err 0 will be returned                 */
 	err = brcmf_fil_iovar_int_set(ifp, "arp_ol", mode);
+	if (err && (mode & BRCMF_ARP_OL_SNOOP)) {
+		mode &= ~BRCMF_ARP_OL_SNOOP;
+		err = brcmf_fil_iovar_int_set(ifp, "arp_ol", mode);
+	}
 	if (err) {
 		ret = err;
 		brcmf_dbg(TRACE, "failed to set ARP offload mode to 0x%x, err = %d\n",

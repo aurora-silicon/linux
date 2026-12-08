@@ -27,7 +27,7 @@ struct device {
 };
 struct brcmf_pciedev_info {
 	bool setup_complete, sleep_reset_blocked, mbdata_completed, reset_wanted;
-	bool wowl_irq, wowl_enabled, fwseed, d3_suspended, irq_allocated;
+	bool wowl_irq, wowl_enabled, fwseed, d3_suspended, irq_allocated, wowl_deep;
 	bool s2idle_l1_suppressed;
 	int state, mbdata_resp_wait;
 	struct pci_dev *pdev;
@@ -47,7 +47,7 @@ struct brcmf_bus {
 	} bus_priv;
 	struct brcmf_pub *drvr;
 	bool dark_held;
-	bool removing;
+	bool removing, wowl_deep_relay;
 };
 static struct pci_driver brcmf_pciedrvr;
 static struct device_driver foreign_driver;
@@ -154,6 +154,7 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 #define PCIE_LINK_STATE_L1 0
 #define brcmf_dbg(...) ((void)0)
 #define brcmf_err(...) ((void)0)
+#define brcmf_info(...) ((void)0)
 #define dev_info(dev, ...) ((void)(dev))
 #define dev_warn(dev, ...) ((void)(dev))
 static bool pm_dark_wake(void)

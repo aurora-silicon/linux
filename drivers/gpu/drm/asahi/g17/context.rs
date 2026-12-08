@@ -250,7 +250,9 @@ impl core::ops::DerefMut for SchedulerStorage {
 }
 
 /// Firmware-visible pages of a context, retained by an installed queue whose
-/// last owner has exited (see [`Context::retain_firmware_pages`]).
+/// last owner has exited (see [`Context::retain_firmware_pages`]), and by a parked
+/// compute descriptor ring whose kicks may still complete in that context.
+#[derive(Clone)]
 pub(crate) struct FirmwarePages {
     _scheduler: Arc<SchedulerStorage>,
     _work: Arc<Mutex<WorkStorage>>,
@@ -309,6 +311,21 @@ impl Kill {
     }
 }
 
+struct ActiveRender {
+    generation: u64,
+    sequence: u64,
+    word: u64,
+    completion: Arc<super::completion::Completion>,
+}
+
+struct ActiveRenderState {
+    active_count: u32,
+    unrecorded: u32,
+    slot: Option<u8>,
+    fallback: bool,
+    entries: KVec<ActiveRender>,
+}
+
 pub(crate) struct Context {
     /// The GPU runs the M5 firmware's protocol.
     m5: bool,
@@ -341,6 +358,7 @@ pub(crate) struct Context {
     render_seen: AtomicBool,
     /// Number of currently active (published and unretired) render entries for this context.
     render_active: AtomicU32,
+    latest_render: Arc<Mutex<ActiveRenderState>>,
     qos: Arc<QosLease>,
     owner_pid: u32,
     states: WorkStates,
@@ -469,10 +487,27 @@ impl Context {
         let render_id =
             Arc::pin_init(new_mutex!(render_id, "G17 context render pool identity"), GFP_KERNEL)?;
         let order =
-            Arc::pin_init(new_mutex!(Order::new(), "G17 context admission order"), GFP_KERNEL)?;
+            Arc::pin_init(new_mutex!(Order::new()?, "G17 context admission order"), GFP_KERNEL)?;
         let kill = Arc::new(Kill::new(), GFP_KERNEL)?;
         let order_wait =
             Arc::pin_init(new_condvar!("G17 context admission order wait"), GFP_KERNEL)?;
+        let render_entries = KVec::with_capacity(
+            crate::hw::t8140::queues::RENDER_DEPTH_MAX as usize,
+            GFP_KERNEL,
+        )?;
+        let latest_render = Arc::pin_init(
+            new_mutex!(
+                ActiveRenderState {
+                    active_count: 0,
+                    unrecorded: 0,
+                    slot: None,
+                    fallback: false,
+                    entries: render_entries,
+                },
+                "G17 context latest render"
+            ),
+            GFP_KERNEL,
+        )?;
         Ok(Self {
             m5: alloc.uat.is_m5(),
             execution,
@@ -489,6 +524,7 @@ impl Context {
             compute_ordinal: AtomicU32::new(0),
             render_seen: AtomicBool::new(false),
             render_active: AtomicU32::new(0),
+            latest_render,
             qos,
             owner_pid,
             states: match &share {
@@ -536,10 +572,133 @@ impl Context {
         self.render_active.load(Ordering::Acquire)
     }
     pub(crate) fn inc_render_active(&self) {
-        self.render_active.fetch_add(1, Ordering::AcqRel);
+        let mut state = self.latest_render.lock();
+        state.active_count += 1;
+        state.unrecorded += 1;
+        self.render_active
+            .store(state.active_count, Ordering::Release);
     }
     pub(crate) fn dec_render_active(&self) {
-        self.render_active.fetch_sub(1, Ordering::AcqRel);
+        self.dec_render_active_entry(None);
+    }
+    pub(crate) fn dec_render_active_entry(
+        &self,
+        recorded: Option<&Arc<super::completion::Completion>>,
+    ) {
+        let removed = {
+            let mut state = self.latest_render.lock();
+            let removed = match recorded {
+                Some(completion) => state
+                    .entries
+                    .iter()
+                    .position(|entry| Arc::ptr_eq(&entry.completion, completion))
+                    .map(|idx| state.entries.swap_remove(idx)),
+                None => {
+                    state.unrecorded = state.unrecorded.saturating_sub(1);
+                    None
+                }
+            };
+            state.active_count = state.active_count.saturating_sub(1);
+            self.render_active
+                .store(state.active_count, Ordering::Release);
+            if state.active_count == 0 {
+                state.fallback = false;
+                state.slot = None;
+                state.unrecorded = 0;
+            }
+            removed
+        };
+        // Active::drop still retains `self.packet` (and therefore its `Completion`) until
+        // after `Drop::drop` returns, so dropping `removed` here only decrements a live
+        // refcount and never destroys `Completion`.
+        drop(removed);
+    }
+
+    pub(crate) fn note_render_kick(
+        &self,
+        slot: u8,
+        generation: u64,
+        sequence: u64,
+        dep: Option<super::fw::kick::KickDependency>,
+        completion: &Arc<super::completion::Completion>,
+    ) {
+        let mut state = self.latest_render.lock();
+        state.unrecorded = state.unrecorded.saturating_sub(1);
+        if state.fallback {
+            return;
+        }
+        match (state.slot, dep) {
+            (None, Some(dep)) if state.entries.len() < state.entries.capacity() => {
+                state.slot = Some(slot);
+                let _ = state.entries.push_within_capacity(ActiveRender {
+                    generation,
+                    sequence,
+                    word: dep.word(),
+                    completion: completion.clone(),
+                });
+            }
+            (Some(prev_slot), Some(dep))
+                if prev_slot == slot && state.entries.len() < state.entries.capacity() =>
+            {
+                let _ = state.entries.push_within_capacity(ActiveRender {
+                    generation,
+                    sequence,
+                    word: dep.word(),
+                    completion: completion.clone(),
+                });
+            }
+            _ => {
+                state.fallback = true;
+            }
+        }
+    }
+
+    pub(crate) fn try_render_frontier(
+        &self,
+        generation: u64,
+        through: u64,
+        status: &Arc<super::status::VmStatus>,
+    ) -> Option<super::dependency::Frontier> {
+        let state = self.latest_render.lock();
+        if state.fallback || state.unrecorded != 0 {
+            return None;
+        }
+        let mut frontier = super::dependency::Frontier::new();
+        let mut mark_mask: u64 = 0;
+        for (idx, entry) in state.entries.iter().enumerate() {
+            if entry.generation != generation {
+                return None;
+            }
+            if !Arc::ptr_eq(entry.completion.status(), status) {
+                continue;
+            }
+            if !super::job::Order::contains(Some(through), entry.sequence) {
+                continue;
+            }
+            let fence_status = entry.completion.scheduler_fence_status();
+            if fence_status < 0 {
+                return None;
+            }
+            if fence_status == 0 {
+                if frontier
+                    .include(Some(through), entry.sequence, 0, entry.word)
+                    .is_err()
+                {
+                    return None;
+                }
+                if idx >= u64::BITS as usize {
+                    return None;
+                }
+                mark_mask |= 1u64 << idx;
+            }
+        }
+        let mut bits = mark_mask;
+        while bits != 0 {
+            let idx = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            state.entries[idx].completion.note_firmware_consumer();
+        }
+        Some(frontier)
     }
     pub(crate) fn note_compute_binding(&self, owned: bool) {
         if owned {
@@ -569,6 +728,29 @@ impl Context {
     }
     pub(crate) fn status(&self) -> &Arc<VmStatus> {
         &self.status
+    }
+
+    /// The firmware this context's VM was created for is gone
+    /// ([`crate::mmu::Vm::outlived_firmware`]). Its client is told, once, that the
+    /// device was lost, as after a restart.
+    pub(crate) fn outlived_firmware(&self) -> bool {
+        let outlived = self.vm().outlived_firmware();
+        if !outlived && self.execution.outlived_firmware() {
+            // The VM is kept and the queue is built again before it runs anything
+            // ([`Self::needs_rebuild`]); nothing of this context runs any more.
+            return true;
+        }
+        if outlived && self.status.get() == 0 {
+            self.status.record(EIO);
+        }
+        outlived
+    }
+    /// The firmware booted afresh and kept this context's VM: the queue goes on with a new
+    /// context on the same VM ([`crate::queue::Queue::needs_rebuild`]).
+    pub(crate) fn needs_rebuild(&self) -> bool {
+        self.status.get() == 0
+            && !self.vm().outlived_firmware()
+            && self.execution.outlived_firmware()
     }
     pub(crate) fn id(&self) -> u32 {
         self.execution.id()
@@ -941,7 +1123,7 @@ pub(super) struct TestOrderWindow {
 #[cfg(CONFIG_KUNIT = "y")]
 impl TestOrderWindow {
     pub(super) fn new_full() -> Result<Self> {
-        let order = KBox::pin_init(new_mutex!(Order::new(), "G17 test order"), GFP_KERNEL)?;
+        let order = KBox::pin_init(new_mutex!(Order::new()?, "G17 test order"), GFP_KERNEL)?;
         let wait = KBox::pin_init(new_condvar!("G17 test order wait"), GFP_KERNEL)?;
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL)?;
         let first = {
@@ -1144,6 +1326,13 @@ impl WorkStateLease {
         }
         let [completed, counted] = self.context.work.lock().progress(word)?;
         Ok([word, completed, counted])
+    }
+
+    /// The firmware owes this node's stamps now: every kick counted on it completed, and no
+    /// older node of the context is live. Until an older node drains the firmware withholds them
+    /// ([`Self::older_node`]).
+    pub(crate) fn stamps_due(&self) -> Result<bool> {
+        Ok(self.older_node().is_none() && self.drained()?)
     }
     pub(crate) fn add_submitted_kicks(&self, kicks: u32) -> Result<u32> {
         self.context

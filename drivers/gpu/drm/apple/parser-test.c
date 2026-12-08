@@ -818,13 +818,18 @@ static void parser_notch_vrr(struct kunit *test)
 
 static void parser_vrr_empty_range(struct kunit *test)
 {
+	static const enum dcp_firmware_version firmware[] = {
+		DCP_FIRMWARE_V_26_6_DESKTOP, DCP_FIRMWARE_V_13_5,
+		DCP_FIRMWARE_V_12_3, DCP_FIRMWARE_V_14_7_TEMPLATE,
+		DCP_FIRMWARE_V_27_0,
+	};
 	struct parser_record record = valid_record(7, 10);
 	struct dcp_display_mode *modes;
 	struct parser_blob *blob;
-	unsigned int count, desktop;
+	unsigned int count, i, rate;
 	struct dcp_parse_ctx ctx;
 
-	/* Desktop firmware can publish both fields as zero placeholders. */
+	/* Desktop and 13.5 firmware publish both fields as zero placeholders. */
 	record.rate = 120 << 16;
 	record.vrr = true;
 	record.vrr_zero = true;
@@ -846,25 +851,38 @@ static void parser_vrr_empty_range(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, modes[0].min_vrr, 0U);
 	KUNIT_EXPECT_EQ(test, modes[0].max_vrr, 0U);
 	kfree(modes);
-	/* The catalog owner enables this convention for desktop and 13.5 firmware. */
-	for (desktop = 0; desktop < 3; desktop++) {
-		struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
-		u64 generation;
+	/*
+	 * The catalog owner enables this convention for the firmware whose
+	 * panel takes VRR_ENABLED live (dcp_fw_vrr_live()), and only for a
+	 * ProMotion timing: a 60 Hz panel stays fixed there too.  Firmware 27
+	 * panels keep their fixed refresh.
+	 */
+	for (rate = 60; rate <= 120; rate += 60) {
+		record.rate = rate << 16;
+		blob = make_blob(test, &record, 1);
+		KUNIT_ASSERT_NOT_NULL(test, blob);
+		for (i = 0; i < ARRAY_SIZE(firmware); i++) {
+			struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+			bool vrr = rate == 120 &&
+				   (firmware[i] == DCP_FIRMWARE_V_26_6_DESKTOP ||
+				    firmware[i] == DCP_FIRMWARE_V_13_5);
+			u64 generation;
 
-		KUNIT_ASSERT_NOT_NULL(test, dcp);
-		parser_modes_init(dcp);
-		dcp->fw_compat = desktop == 2 ? DCP_FIRMWARE_V_26_6_DESKTOP :
-			desktop ? DCP_FIRMWARE_V_13_5 : DCP_FIRMWARE_V_12_3;
-		dcp->fixed_connector_type = DRM_MODE_CONNECTOR_eDP;
-		KUNIT_ASSERT_EQ(test, parse(blob->data, blob->size, &ctx), 0);
-		ctx.dcp = &parser_dcp;
-		generation = dcp_modes_transfer_begin(dcp);
-		KUNIT_ASSERT_EQ(test, dcp_modes_replace(dcp, &ctx, generation), 0);
-		KUNIT_ASSERT_EQ(test, dcp->nr_modes, 1U);
-		KUNIT_EXPECT_EQ(test, dcp->modes[0].vrr, !!desktop);
-		KUNIT_EXPECT_EQ(test, dcp->modes[0].min_vrr, desktop ? 24U << 16 : 0U);
-		KUNIT_EXPECT_EQ(test, dcp->modes[0].max_vrr, desktop ? 120U << 16 : 0U);
-		kfree(dcp->modes);
+			KUNIT_ASSERT_NOT_NULL(test, dcp);
+			parser_modes_init(dcp);
+			dcp->fw_compat = firmware[i];
+			dcp->fixed_connector_type = DRM_MODE_CONNECTOR_eDP;
+			KUNIT_ASSERT_EQ(test, parse(blob->data, blob->size, &ctx), 0);
+			ctx.dcp = &parser_dcp;
+			generation = dcp_modes_transfer_begin(dcp);
+			KUNIT_ASSERT_EQ(test, dcp_modes_replace(dcp, &ctx, generation), 0);
+			KUNIT_ASSERT_EQ(test, dcp->nr_modes, 1U);
+			KUNIT_EXPECT_EQ_MSG(test, dcp->modes[0].vrr, vrr,
+					    "firmware %u at %u Hz", firmware[i], rate);
+			KUNIT_EXPECT_EQ(test, dcp->modes[0].min_vrr, vrr ? 24U << 16 : 0U);
+			KUNIT_EXPECT_EQ(test, dcp->modes[0].max_vrr, vrr ? 120U << 16 : 0U);
+			kfree(dcp->modes);
+		}
 	}
 }
 
@@ -1658,6 +1676,8 @@ static void parser_property_bounds(struct kunit *test)
 
 	KUNIT_EXPECT_FALSE(test, dcp_property_size_valid(0));
 	KUNIT_EXPECT_TRUE(test, dcp_property_size_valid(SZ_16M));
+	/* A Samsung 4K144 TV's property dictionary (linux#4806). */
+	KUNIT_EXPECT_TRUE(test, dcp_property_size_valid(1154305));
 	KUNIT_EXPECT_FALSE(test, dcp_property_size_valid(SZ_16M + 1));
 	KUNIT_EXPECT_TRUE(test, dcp_property_chunk_valid(8192, 4096, 4096, 4096));
 	KUNIT_EXPECT_FALSE(test, dcp_property_chunk_valid(8192, 0, 4097, 4096));
@@ -1875,6 +1895,55 @@ static void parser_panel_color_target(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, panel_color_coord(raw, 1), 317U);
 	KUNIT_EXPECT_EQ(test, panel_color_coord(raw, 6), 321U);
 	KUNIT_EXPECT_EQ(test, raw->gamma, 0xff);
+}
+
+/* A timing without a sync polarity, as M4 firmware gives, still describes the panel. */
+static void parser_panel_timing_polarity(struct kunit *test)
+{
+	static const struct dcp_display_metadata metadata = {
+		.manufacturer = "APP", .name = "Apple Panel",
+	};
+	struct dcp_display_mode mode = panel_color_mode;
+	const struct drm_edid *edid;
+
+	mode.mode.flags = 0;
+	edid = dcp_panel_edid(&metadata, dcp_color_space_lookup("display-p3"), &mode, 1, 290, 188);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(edid));
+	KUNIT_EXPECT_TRUE(test, drm_edid_valid(edid));
+	KUNIT_EXPECT_EQ(test, drm_edid_raw(edid)->detailed_timings[0].data.pixel_data.misc,
+			0x18 | DRM_EDID_PT_HSYNC_POSITIVE | DRM_EDID_PT_VSYNC_POSITIVE);
+	drm_edid_free(edid);
+	/* The mode published stays the firmware's. */
+	KUNIT_EXPECT_EQ(test, mode.mode.flags, 0U);
+}
+
+/* An EDID's own primaries name a colour space, within its rounding. */
+static void parser_edid_color_space(struct kunit *test)
+{
+	const struct dcp_color_space *p3 = dcp_color_space_lookup("display-p3");
+	const struct dcp_color_space *srgb = dcp_color_space_lookup("srgb");
+	struct dcp_display_metadata metadata = {
+		.manufacturer = "APP", .product = 0x616, .name = "Apple Panel",
+	};
+	struct edid edid;
+
+	edid = *panel_color_edid(test, &metadata, p3);
+	KUNIT_EXPECT_TRUE(test, dcp_edid_has_color_space(&edid, p3));
+	KUNIT_EXPECT_FALSE(test, dcp_edid_has_color_space(&edid, srgb));
+	/* Red x 701/1024 is within the tolerance of 696, 702 is not. */
+	edid.red_x = 701 >> 2;
+	edid.red_green_lo = (edid.red_green_lo & 0x3f) | (701 & 3) << 6;
+	KUNIT_EXPECT_TRUE(test, dcp_edid_has_color_space(&edid, p3));
+	edid.red_green_lo = (edid.red_green_lo & 0x3f) | (702 & 3) << 6;
+	KUNIT_EXPECT_FALSE(test, dcp_edid_has_color_space(&edid, p3));
+	/* Display P3 primaries with a D50 white are another space. */
+	edid = *panel_color_edid(test, &metadata, p3);
+	edid.white_x = 353 >> 2;
+	KUNIT_EXPECT_FALSE(test, dcp_edid_has_color_space(&edid, p3));
+	/* No primaries at all. */
+	edid = (struct edid){};
+	KUNIT_EXPECT_FALSE(test, dcp_edid_has_color_space(&edid, p3));
+	KUNIT_EXPECT_FALSE(test, dcp_edid_has_color_space(&edid, srgb));
 }
 
 static size_t parser_adt_property(u8 *out, size_t capacity, const char *name,
@@ -2645,6 +2714,8 @@ static void parser_resolve_phys_mode_policy(struct kunit *test)
 
 		pref = drm_mode_duplicate(drm, &fhd->mode);
 		KUNIT_ASSERT_NOT_NULL(test, pref);
+
+		mutex_lock(&drm->mode_config.mutex);
 		drm_mode_probed_add(&aconn->base, pref);
 
 		/* Default external NONE: advertise 0 virtual modes, reject non-physical modes. */
@@ -2670,6 +2741,7 @@ static void parser_resolve_phys_mode_policy(struct kunit *test)
 			list_del(&m->head);
 			drm_mode_destroy(drm, m);
 		}
+		mutex_unlock(&drm->mode_config.mutex);
 		dcp->connector = NULL;
 	}
 
@@ -3067,6 +3139,8 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_panel_identity_stable),
 	KUNIT_CASE(parser_panel_identity),
 	KUNIT_CASE(parser_panel_color_target),
+	KUNIT_CASE(parser_panel_timing_polarity),
+	KUNIT_CASE(parser_edid_color_space),
 	KUNIT_CASE(parser_panel_adt_color_target),
 	KUNIT_CASE(parser_tiled_size_keeps_dsc_modes),
 	KUNIT_CASE(color_no_dsc_picks_uncompressed),

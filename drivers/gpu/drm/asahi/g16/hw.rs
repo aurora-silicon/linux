@@ -111,6 +111,8 @@ pub(crate) struct Config {
     /// The most mesh workgroups the GPU was measured to run at once, reported to userspace
     /// (`max_mesh_workgroups`); 0 where nobody has measured it.
     pub(crate) max_mesh_workgroups: u32,
+    /// Statistics-ring protocol decoded beyond utilisation (`agx_stats` / `gpu_freq`).
+    pub(crate) telemetry_protocol: crate::g17::telemetry::Protocol,
 }
 
 /// SRAM in the "sgx" window that a stop in `.prepare` saves with the firmware running and the
@@ -296,6 +298,7 @@ pub(crate) mod t8132 {
         // with atomics never exceeded 128 concurrent workgroups across 1..256 invocations and
         // 0..28 KiB of shared memory.
         max_mesh_workgroups: 128,
+        telemetry_protocol: crate::g17::telemetry::Protocol::PSTATE_8MS,
     };
 
     /// What iBoot writes into the 25G83 build b000 TEXT it loads, in TEXT order:
@@ -486,6 +489,9 @@ pub(crate) mod t6030 {
         // zero-output / 4096-iter spin draws) whose workgroups count themselves in and out with
         // atomics, at most 128 ran at once (32 at 16 KiB shared, 16 at 28 KiB shared).
         max_mesh_workgroups: 128,
+        // Qualified on J516s (T6030 / G15S B1, firmware 26B123): 8 ms cadence
+        // (tags 0x13/0x19/0x1b, 9-row firmware DVFS table S0..S8 up to 1380 MHz).
+        telemetry_protocol: crate::g17::telemetry::Protocol::PSTATE_8MS,
     };
 
     const LAYOUT: FwLayout = FwLayout {
@@ -502,9 +508,11 @@ pub(crate) mod t6030 {
             spans: &[(0, 0, 0x14000), (0x18000, 0x14000, 0xc000)],
             pointer: 0x12068,
         },
-        // Offset on the PPL handoff page where the G15S 26B123 firmware records
-        // whether the GPU is powered during idle power-gating.
-        powered: Some(0x638),
+        // G15S 26B123 uses handoff +0x638 only for the PPL UAT root[2] unmap/remap
+        // hypercall (0 = mapped/awake, 1 = unmapped), not idle power-gating.
+        // Hold the GPU powered while awake so register and telemetry reads stay
+        // safe without a handoff powered bit, matching T8122 (G15G 26B123).
+        powered: None,
         ..FW_26B123
     };
 
@@ -624,6 +632,7 @@ pub(crate) mod t6031 {
         max_tile_buffer: super::sizes::TILE_BUFFER_32K,
         supports_few_primitives: false,
         max_mesh_workgroups: 0,
+        telemetry_protocol: crate::g17::telemetry::Protocol::NONE,
     };
 
     /// Only what identifies the handoff and the image: the rest of a start is not known.
@@ -781,6 +790,7 @@ pub(crate) mod t8122 {
         // Measured on the J613 (10-core G15G C0, 26B123): Vulkan VK_EXT_mesh_shader
         // atomic concurrency sweep across 52 configurations (260 draws) plateaus at 128.
         max_mesh_workgroups: 128,
+        telemetry_protocol: crate::g17::telemetry::Protocol::NONE,
     };
 
     /// 26B123 G15G: __TEXT 0x64000 as on G16G, __DATA 0xb4000 and the 0x8000 __DATA_SHARED_RO

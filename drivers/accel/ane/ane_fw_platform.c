@@ -128,7 +128,7 @@ const struct ane_fw_platform ane_t8122_platform = {
 	.hwx_subtype = 6,
 	.task_generation = 15,
 	.interrupt_count = 1,
-	.irq_role = ANE_FW_IRQ_UNKNOWN,
+	.irq_role = ANE_FW_IRQ_CHANNELS,
 	.owner = ANE_FW_OWNER_AP,
 	.reg_names = ane_t8122_reg_names,
 	.reg_sizes = ane_t8122_reg_sizes,
@@ -137,6 +137,9 @@ const struct ane_fw_platform ane_t8122_platform = {
 	.mailbox = 0x1408000,
 	.scratch = 0x1840050,
 	.doorbell = 0x1844000,
+	.peer_doorbell = 0x1460000,
+	.peer_doorbell_value = 0x1,
+	.peer_spill_dsid = 0xe,
 	.irq_status = 0x184c000,
 	.irq_ack = 0x1850000,
 	.power_words = ane_t8122_power_words,
@@ -229,7 +232,7 @@ const struct ane_fw_platform ane_t6030_platform = {
 	.hwx_subtype = 6,
 	.task_generation = 15,
 	.interrupt_count = 1,
-	.irq_role = ANE_FW_IRQ_UNKNOWN,
+	.irq_role = ANE_FW_IRQ_CHANNELS,
 	.owner = ANE_FW_OWNER_AP,
 	.reg_names = ane_t6030_reg_names,
 	.reg_sizes = ane_t6030_reg_sizes,
@@ -238,6 +241,10 @@ const struct ane_fw_platform ane_t6030_platform = {
 	.mailbox = 0x1408000,
 	.scratch = 0x1840050,
 	.doorbell = 0x1844000,
+	/* ADT dart-isp dapf-instance-0 record 5: 0x309460000..0x309460003. */
+	.peer_doorbell = 0x1460000,
+	.peer_doorbell_value = 0x1,
+	.peer_spill_dsid = 0xe,
 	.irq_status = 0x184c000,
 	.irq_ack = 0x1850000,
 	.power_words = ane_t6030_power_words,
@@ -321,7 +328,7 @@ const struct ane_fw_platform ane_h16_platform = {
 /*
  * M4: the H16 engine and firmware interface of the T6041, with one engine
  * (no aux-3 window), its own engine writes and firmware builds, ANE_SYS at
- * PMGR +0x570 and five DAPF records. The backend polls the F2H channels.
+ * PMGR +0x570 and five DAPF records.
  */
 #define ANE_T8132_PLATFORM						\
 	.h16_mmio = ane_h16_mmio_t6041,					\
@@ -333,7 +340,8 @@ const struct ane_fw_platform ane_h16_platform = {
 	.hwx_subtype = 7,						\
 	.task_generation = 17,						\
 	.interrupt_count = 2,						\
-	.irq_role = ANE_FW_IRQ_UNKNOWN,					\
+	/* T8132 IRQ 0 (AIC 629) drains F2H channels, as on T6041. */	\
+	.irq_role = ANE_FW_IRQ_CHANNELS,				\
 	.owner = ANE_FW_OWNER_AP,					\
 	.reg_names = ane_t8132_reg_names,				\
 	.reg_sizes = ane_t8132_reg_sizes,				\
@@ -342,6 +350,10 @@ const struct ane_fw_platform ane_h16_platform = {
 	.mailbox = 0x1608000,						\
 	.scratch = 0x1880020,						\
 	.doorbell = 0x1884000,						\
+	/* macOS J604 camera start: 0x501660000, value 1, spill DSID 0xe. */ \
+	.peer_doorbell = 0x1660000,					\
+	.peer_doorbell_value = 0x1,					\
+	.peer_spill_dsid = 0xe,						\
 	.irq_status = 0x188c000,					\
 	.irq_ack = 0x1890000,						\
 	.power_words = ane_t8132_power_words,				\
@@ -398,6 +410,10 @@ const struct ane_fw_platform ane_h17_platform = {
 	.mailbox = 0x1608000,
 	.scratch = 0x1880020,
 	.doorbell = 0x1884000,
+	/* ADT dart-isp dapf-instance-0: 0x401660000..0x401660003. */
+	.peer_doorbell = 0x1660000,
+	.peer_doorbell_value = 0x1,
+	.peer_spill_dsid = 0xe,
 	.irq_status = 0x188c000,
 	.irq_ack = 0x1890000,
 	.preload_dva = { 0x10000000000, 0x100000c0000 },
@@ -508,6 +524,11 @@ static const struct ane_fw_bridge_op ane_t6050_xl_bridge_ops[] = {
 	.mailbox = 0x1608000,						\
 	.scratch = 0x1880028,						\
 	.doorbell = 0x1884000,						\
+	/* ADT dart-isp0 DAPF: 0x509660000..0x509660003. */		\
+	.peer_doorbell = 0x1660000,					\
+	.peer_doorbell_value = 0x1,					\
+	/* The camera spill DSID macOS grants on the J616s and T8142. */	\
+	.peer_spill_dsid = 0xe,						\
 	.irq_status = 0x188c000,					\
 	.irq_ack = 0x1890000,						\
 	.stream_mask = BIT(0),						\
@@ -657,6 +678,7 @@ static const struct ane_fw_bridge_op ane_t8142_bridge_ops[] = {
 	.hwx_subtype = 9,						\
 	.task_generation = 19,						\
 	.interrupt_count = 2,						\
+	.irq_role = ANE_FW_IRQ_CHANNELS,				\
 	.owner = ANE_FW_OWNER_EXCLAVE,					\
 	.reg_names = ane_h17_reg_names,					\
 	.reg_sizes = ane_h17_reg_sizes,					\
@@ -665,6 +687,10 @@ static const struct ane_fw_bridge_op ane_t8142_bridge_ops[] = {
 	.mailbox = 0x1608000,						\
 	.scratch = 0x1880028,						\
 	.doorbell = 0x1884000,						\
+	/* ADT dart-isp dapf-instance-0: 0x421660000..0x421660003. */	\
+	.peer_doorbell = 0x1660000,					\
+	.peer_doorbell_value = 0x1,					\
+	.peer_spill_dsid = 0xe,						\
 	.irq_status = 0x188c000,					\
 	.irq_ack = 0x1890000,						\
 	.stream_mask = BIT(0),						\

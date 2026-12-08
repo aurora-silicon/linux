@@ -89,6 +89,8 @@ static void reinit_completion(int *c) { *c=0; }
 static void complete(int *c) { *c=1; }
 static void complete_all(int *c) { *c=1; }
 static void apple_rtkit_rx(void) {}
+static void apple_rtkit_set_rx_locked(struct apple_rtkit *r, void (*rx)(void))
+{ r->mbox->rx = rx; }
 static void apple_rtkit_detach_rx(struct apple_rtkit *r) { ++detachments; r->shutting_down=true; }
 static void flush_workqueue(void *w) { (void)w; ++flushes; }
 #define cancel_delayed_work_sync(w) ((void)(w), false)
@@ -96,6 +98,7 @@ static void apple_rtkit_free_buffer(struct apple_rtkit *r, struct apple_rtkit_sh
 { (void)r; ++freed; b->size=0; }
 #define kfree(p) ((void)(p))
 static int apple_mbox_start(struct mailbox *m) { (void)m; return start_error; }
+static int apple_mbox_restore(struct mailbox *m) { (void)m; return 0; }
 static int apple_rtkit_send_message(struct apple_rtkit *r, u8 ep, u64 msg, void *c, bool atomic)
 { (void)r; assert(ep==APPLE_RTKIT_EP_OSLOG && c==NULL && !atomic); ++sent; sent_message=msg; return send_error; }
 static int apple_rtkit_common_rx_get_buffer(struct apple_rtkit *r,
@@ -190,6 +193,9 @@ def main():
     names = ['apple_rtkit_oslog_rx', 'apple_rtkit_mark_running']
     if 'static void apple_rtkit_reset_session(' in source:
         names.append('apple_rtkit_reset_session')
+    # The reinit variants' shared helper, where the driver has one.
+    if 'static int apple_rtkit_reinit_session(' in source:
+        names.append('apple_rtkit_reinit_session')
     names.append('apple_rtkit_reinit')
     bodies = '\n'.join(function(source, name) for name in names)
     if args.mutate == 'owed':
