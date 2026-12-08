@@ -1921,7 +1921,7 @@ static bool apple_isp_privacy_bypassed(void)
 	return apple_capture_privacy_bypassed();
 }
 
-int apple_isp_start_capture(struct apple_isp *isp)
+int apple_isp_prepare_capture(struct apple_isp *isp)
 {
 	int err;
 
@@ -1939,6 +1939,13 @@ int apple_isp_start_capture(struct apple_isp *isp)
 		}
 		isp->capture_indicator_asserted = !err;
 	}
+
+	return 0;
+}
+
+int apple_isp_start_capture(struct apple_isp *isp)
+{
+	int err;
 
 	/* Serviced from before the channel starts... */
 	apple_isp_wdt_start(isp);

@@ -948,6 +948,13 @@ static struct apple_isp *isp_test_indicator_alloc(struct kunit *test)
 	return isp;
 }
 
+static int isp_test_start_capture(struct apple_isp *isp)
+{
+	int ret = apple_isp_prepare_capture(isp);
+
+	return ret ? ret : apple_isp_start_capture(isp);
+}
+
 static void isp_test_indicator_refusal_keeps_channel_stopped(struct kunit *test)
 {
 	struct apple_isp *isp = isp_test_indicator_alloc(test);
@@ -961,7 +968,7 @@ static void isp_test_indicator_refusal_keeps_channel_stopped(struct kunit *test)
 	kunit_activate_static_stub(test, isp_cmd_ch_start, isp_test_fw_start);
 	for (i = 0; i < ARRAY_SIZE(refusals); i++) {
 		trace.set_on_result = refusals[i];
-		KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), refusals[i]);
+		KUNIT_EXPECT_EQ(test, isp_test_start_capture(isp), refusals[i]);
 		KUNIT_EXPECT_EQ(test, trace.set_on_at, i + 1);
 		KUNIT_EXPECT_EQ(test, trace.fw_start_at, 0);
 		KUNIT_EXPECT_EQ(test, trace.set_off_at, 0);
@@ -986,7 +993,7 @@ static void isp_test_privacy_bypass_starts_capture(struct kunit *test)
 	kunit_activate_static_stub(test, apple_isp_privacy_bypassed,
 				   isp_test_privacy_bypassed);
 
-	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), 0);
+	KUNIT_EXPECT_EQ(test, isp_test_start_capture(isp), 0);
 	KUNIT_EXPECT_EQ(test, trace.set_on_at, 0);
 	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 1);
 	KUNIT_EXPECT_FALSE(test, isp->capture_indicator_asserted);
@@ -1014,7 +1021,7 @@ static void isp_test_dcp_bound_at_stream_start(struct kunit *test)
 	kunit_activate_static_stub(test, isp_cmd_ch_start, isp_test_fw_start);
 
 	/* There is no DCP device: preserve capture without kernel indication. */
-	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), 0);
+	KUNIT_EXPECT_EQ(test, isp_test_start_capture(isp), 0);
 	KUNIT_EXPECT_EQ(test, trace.lookup_calls, 1);
 	KUNIT_EXPECT_NULL(test, isp->dcp);
 	KUNIT_EXPECT_EQ(test, trace.set_on_at, 0);
@@ -1024,7 +1031,7 @@ static void isp_test_dcp_bound_at_stream_start(struct kunit *test)
 	/* It probed since: the next stream binds it and asks for the dot first. */
 	trace.dcp_pdev = kunit_kzalloc(test, sizeof(*trace.dcp_pdev), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, trace.dcp_pdev);
-	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), 0);
+	KUNIT_EXPECT_EQ(test, isp_test_start_capture(isp), 0);
 	KUNIT_EXPECT_EQ(test, trace.lookup_calls, 2);
 	KUNIT_EXPECT_PTR_EQ(test, isp->dcp, &trace.dcp_pdev->dev);
 	KUNIT_EXPECT_EQ(test, trace.set_on_at, 2);
@@ -1032,7 +1039,7 @@ static void isp_test_dcp_bound_at_stream_start(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, isp->capture_indicator_asserted);
 
 	/* Bound: no further lookup. */
-	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), 0);
+	KUNIT_EXPECT_EQ(test, isp_test_start_capture(isp), 0);
 	KUNIT_EXPECT_EQ(test, trace.lookup_calls, 2);
 }
 
@@ -1048,13 +1055,13 @@ static void isp_test_non_dcp_route_refuses_capture(struct kunit *test)
 	test->priv = &trace;
 	kunit_activate_static_stub(test, apple_isp_dcp_lookup, isp_test_dcp_lookup);
 	kunit_activate_static_stub(test, isp_cmd_ch_start, isp_test_fw_start);
-	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), -ENODEV);
+	KUNIT_EXPECT_EQ(test, isp_test_start_capture(isp), -ENODEV);
 	KUNIT_EXPECT_EQ(test, trace.lookup_calls, 0);
 	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 0);
 
 	np.full_name = "dcp@0";
 	np.properties = NULL;
-	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), -ENODEV);
+	KUNIT_EXPECT_EQ(test, isp_test_start_capture(isp), -ENODEV);
 	KUNIT_EXPECT_EQ(test, trace.lookup_calls, 0);
 	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 0);
 }
@@ -1067,7 +1074,7 @@ static void isp_test_no_indicator_refuses_capture(struct kunit *test)
 	isp->dcp = NULL;
 	test->priv = &trace;
 	kunit_activate_static_stub(test, isp_cmd_ch_start, isp_test_fw_start);
-	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), -ENODEV);
+	KUNIT_EXPECT_EQ(test, isp_test_start_capture(isp), -ENODEV);
 	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 0);
 	KUNIT_EXPECT_EQ(test, trace.set_on_at, 0);
 }
@@ -1082,7 +1089,7 @@ static void isp_test_unconfigured_indicator_preserves_capture(struct kunit *test
 	kunit_activate_static_stub(test, apple_isp_dcp_indicator_set,
 				   isp_test_indicator_set);
 	kunit_activate_static_stub(test, isp_cmd_ch_start, isp_test_fw_start);
-	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), 0);
+	KUNIT_EXPECT_EQ(test, isp_test_start_capture(isp), 0);
 	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 1);
 	KUNIT_EXPECT_EQ(test, trace.lookup_calls, 0);
 	KUNIT_EXPECT_EQ(test, trace.set_on_at, 0);
@@ -1098,7 +1105,7 @@ static void isp_test_unsupported_indicator_preserves_capture(struct kunit *test)
 	kunit_activate_static_stub(test, apple_isp_dcp_indicator_set,
 				   isp_test_indicator_set);
 	kunit_activate_static_stub(test, isp_cmd_ch_start, isp_test_fw_start);
-	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), 0);
+	KUNIT_EXPECT_EQ(test, isp_test_start_capture(isp), 0);
 	KUNIT_EXPECT_EQ(test, trace.set_on_at, 1);
 	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 2);
 	KUNIT_EXPECT_FALSE(test, isp->capture_indicator_asserted);
@@ -1123,7 +1130,7 @@ static void isp_test_unbound_dcp_preserves_capture(struct kunit *test)
 	test->priv = &trace;
 	kunit_activate_static_stub(test, isp_cmd_ch_start, isp_test_fw_start);
 
-	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), 0);
+	KUNIT_EXPECT_EQ(test, isp_test_start_capture(isp), 0);
 	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 1);
 	KUNIT_EXPECT_FALSE(test, isp->capture_indicator_asserted);
 	KUNIT_EXPECT_EQ(test,
@@ -1140,7 +1147,7 @@ static void isp_test_indicator_on_precedes_stream(struct kunit *test)
 	kunit_activate_static_stub(test, apple_isp_dcp_indicator_set,
 				   isp_test_indicator_set);
 	kunit_activate_static_stub(test, isp_cmd_ch_start, isp_test_fw_start);
-	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), 0);
+	KUNIT_EXPECT_EQ(test, isp_test_start_capture(isp), 0);
 	KUNIT_EXPECT_EQ(test, trace.set_on_at, 1);
 	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 2);
 
@@ -1162,7 +1169,7 @@ static void isp_test_stream_failure_lights_off(struct kunit *test)
 	kunit_activate_static_stub(test, apple_isp_dcp_indicator_set,
 				   isp_test_indicator_set);
 	kunit_activate_static_stub(test, isp_cmd_ch_start, isp_test_fw_start);
-	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), -ETIME);
+	KUNIT_EXPECT_EQ(test, isp_test_start_capture(isp), -ETIME);
 	KUNIT_EXPECT_EQ(test, trace.set_on_at, 1);
 	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 2);
 	KUNIT_EXPECT_EQ(test, trace.set_off_at, 0);

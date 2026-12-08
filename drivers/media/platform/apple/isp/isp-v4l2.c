@@ -584,6 +584,13 @@ static int apple_isp_start_streaming(struct apple_isp *isp)
 		isp->capmeta_surfs[i]->submitted = false;
 	spin_unlock_irqrestore(&isp->buf_lock, flags);
 
+	/* A refused stream must return every VB2 buffer in the queued state. */
+	err = apple_isp_prepare_capture(isp);
+	if (err) {
+		isp_ane_stream_failed(isp);
+		goto stop_camera;
+	}
+
 	err = isp_submit_buffers(isp, true);
 	if (err) {
 		dev_err(isp->dev, "failed to send initial batch: %d\n", err);
