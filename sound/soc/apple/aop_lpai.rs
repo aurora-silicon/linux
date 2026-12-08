@@ -58,6 +58,7 @@ use kernel::{
 
 unsafe extern "C" {
     fn apple_aop_lpai_indicator_set(dev: *mut c_void, on: bool) -> i32;
+    fn apple_aop_lpai_pcm_owner(dev: *mut c_void, pcm: *mut c_void) -> i32;
 }
 
 const EPIC_SUBTYPE_WRAPPED_CALL: u16 = 0x20;
@@ -910,6 +911,11 @@ impl LpaiCapture {
         if ret < 0 {
             dev_err!(self.dev, "unable to allocate the low-power PCM\n");
             return Err(Error::from_errno(ret));
+        }
+        // SAFETY: `card` is not registered yet and `pcm` is live.
+        let ret = unsafe { apple_aop_lpai_pcm_owner(self.dev.as_raw().cast(), pcm.cast()) };
+        if ret < 0 {
+            dev_warn!(self.dev, "lpai: indicator ownership not advertised: {}\n", ret);
         }
         // SAFETY: `pcm` was created above; the ops are static and the private
         // data is an `Arc` released by `pcm_free_private`.  A vmalloc buffer

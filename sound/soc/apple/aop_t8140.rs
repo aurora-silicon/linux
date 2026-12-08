@@ -107,7 +107,13 @@ use crate::aop_lid::MicLid;
 unsafe extern "C" {
     fn apple_aop_lpai_indicator_set(dev: *mut c_void, on: bool) -> i32;
     fn apple_aop_hpai_indicator_set(dev: *mut c_void, on: bool) -> i32;
+    fn apple_aop_lpai_pcm_owner(dev: *mut c_void, pcm: *mut c_void) -> i32;
+    fn apple_aop_hpai_pcm_owner(dev: *mut c_void, pcm: *mut c_void) -> i32;
 }
+
+/// Marks a capture PCM of the unregistered card as shown by the kernel's
+/// indicator when its microphone's gate is wired (aop-capture-indicator.c).
+type PcmOwner = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
 
 const EPIC_SUBTYPE_WRAPPED_CALL: u16 = 0x20;
 const EPIC_SUBTYPE_PRODUCER_REPORT: u16 = 0x20;
@@ -2875,6 +2881,7 @@ impl SndSocT8140AopDriver {
             &Self::HPAI_OPS,
             HPAI_CHANNELS,
             HPAI_RATE,
+            apple_aop_hpai_pcm_owner,
         )?;
         this.new_pcm(
             mic::LPMIC_DEVICE,
@@ -2883,6 +2890,7 @@ impl SndSocT8140AopDriver {
             &Self::LPAI_OPS,
             LPAI_CHANNELS,
             LPAI_RATE,
+            apple_aop_lpai_pcm_owner,
         )?;
 
         // Both microphones' jack: unplugged while a lid is closed.
@@ -2925,6 +2933,7 @@ impl SndSocT8140AopDriver {
         ops: &'static bindings::snd_pcm_ops,
         channels: u32,
         rate: u32,
+        owner: PcmOwner,
     ) -> Result<()> {
         let mut pcm = ptr::null_mut();
         // SAFETY: `card` was created by `snd_card_new`; `pcm` receives the new PCM.
@@ -2933,6 +2942,16 @@ impl SndSocT8140AopDriver {
         if ret < 0 {
             dev_err!(self.data.dev, "unable to allocate PCM {}\n", device);
             return Err(Error::from_errno(ret));
+        }
+        // SAFETY: the card is not registered yet and `pcm` is live.
+        let ret = unsafe { owner(self.data.dev.as_raw().cast(), pcm.cast()) };
+        if ret < 0 {
+            dev_warn!(
+                self.data.dev,
+                "PCM {}: indicator ownership not advertised: {}\n",
+                device,
+                ret
+            );
         }
         // SAFETY: `pcm` was created by `snd_pcm_new` above; the ops are static and the private
         // data is an `Arc` released by `pcm_free_private`.
