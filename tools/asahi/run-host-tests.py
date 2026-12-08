@@ -101,6 +101,11 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('drop-gen5-speed-clamp',
                                    'drop-gp100-ver-bit16',
                                    'drop-pascal-chipset-gate'), out()),
+    'nouveau-gp10x-preos-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-halted-check',
+                                   'drop-lost-gpu-guard',
+                                   'drop-pascal-chipset-gate',
+                                   'drop-acr-unload-preos'), out()),
     'xe-16k-nonposted-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('ring-ctl-page-size', 'guc-page-shift',
                                    'emit-pte-page-size', 'query-min-align-4k',
@@ -1115,6 +1120,10 @@ SUITES = [
     ('fwabi-dcp-gen-drop-used', FWABI, ['python3', '-I', '-B', 'dcp-fw-gen-tests.py', '--mutation', 'drop-used'], KILL),
     ('fwabi-dcp-gen-renumber', FWABI, ['python3', '-I', '-B', 'dcp-fw-gen-tests.py', '--mutation', 'renumber'], KILL),
     ('fwabi-inventory', FWABI, ['python3', '-I', '-B', 'inventory-tests.py']),
+    ('fwabi-facts-update', FWABI, ['python3', '-I', '-B', 'facts-update-tests.py']),
+    ('fwabi-facts-update-overwrite', FWABI, ['python3', '-I', '-B', 'facts-update-tests.py', '--mutation', 'overwrite'], KILL),
+    ('fwabi-facts-update-duplicate', FWABI, ['python3', '-I', '-B', 'facts-update-tests.py', '--mutation', 'duplicate'], KILL),
+    ('fwabi-facts-update-case', FWABI, ['python3', '-I', '-B', 'facts-update-tests.py', '--mutation', 'case'], KILL),
     ('fwabi-gpu-gen', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py']),
     ('fwabi-gpu-gen-policy-size', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'policy-size'], KILL),
     ('fwabi-gpu-gen-flip-word', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'flip-word'], KILL),
