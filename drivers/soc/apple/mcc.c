@@ -855,7 +855,7 @@ static int apple_mcc_restore_noirq(struct device *dev)
 		      readl(mcc->planes[0] + MCC_CACHE_WAYS)) != mcc->ways)
 		apple_mcc_set_ways(mcc, mcc->ways);
 	ret = mcc->retained ? apple_mcc_enable_t8132(mcc) : apple_mcc_enable(mcc);
-	mcc->enabled = !ret;
+	apple_mcc_set_enabled(mcc, !ret);
 	if (ret)
 		dev_warn(dev, "system level cache allocation stays off after hibernation: %d\n",
 			 ret);
