@@ -1231,7 +1231,7 @@ unsafe extern "C" fn pcm_trigger(substream: *mut bindings::snd_pcm_substream, cm
             let enabled = data.stop_enabled.lock();
             if *enabled && data.indicator_held.load(Acquire) {
                 data.stop_pending.store(true, Release);
-                let _ = workqueue::system().enqueue::<_, 0>(Arc::from(data));
+                let _ = workqueue::system_dfl().enqueue::<_, 0>(Arc::from(data));
             }
             0
         }
