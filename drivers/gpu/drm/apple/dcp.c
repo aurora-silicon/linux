@@ -17376,7 +17376,7 @@ bool apple_dcp_camera_indicator_unsupported(const struct device_node *np)
 	struct apple_dcp *dcp;
 	bool unsupported = false;
 
-	if (!np)
+	if (!of_device_is_compatible(np, "apple,dcp"))
 		return false;
 	dev = bus_find_device_by_of_node(&platform_bus_type, np);
 	if (!dev)

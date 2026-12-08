@@ -978,7 +978,11 @@ static void isp_test_dcp_bound_at_stream_start(struct kunit *test)
 {
 	struct apple_isp *isp = isp_test_capture_alloc(test);
 	struct isp_test_indicator_trace trace = {};
-	struct device_node np = {};
+	char compatible[] = "apple,dcp";
+	struct property compat = {
+		.name = "compatible", .value = compatible, .length = sizeof(compatible),
+	};
+	struct device_node np = { .properties = &compat };
 
 	isp->dcp = NULL;
 	isp->dcp_np = &np;
@@ -1010,6 +1014,26 @@ static void isp_test_dcp_bound_at_stream_start(struct kunit *test)
 	/* Bound: no further lookup. */
 	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), 0);
 	KUNIT_EXPECT_EQ(test, trace.lookup_calls, 2);
+}
+
+static void isp_test_non_dcp_route_refuses_capture(struct kunit *test)
+{
+	struct apple_isp *isp = isp_test_capture_alloc(test);
+	struct isp_test_indicator_trace trace = {};
+	char compatible[] = "apple,wdt";
+	struct property compat = {
+		.name = "compatible", .value = compatible, .length = sizeof(compatible),
+	};
+	struct device_node np = { .properties = &compat };
+
+	isp->capture_indicator_required = true;
+	isp->dcp_np = &np;
+	test->priv = &trace;
+	kunit_activate_static_stub(test, apple_isp_dcp_lookup, isp_test_dcp_lookup);
+	kunit_activate_static_stub(test, isp_cmd_ch_start, isp_test_fw_start);
+	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), -ENODEV);
+	KUNIT_EXPECT_EQ(test, trace.lookup_calls, 0);
+	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 0);
 }
 
 static void isp_test_no_indicator_refuses_capture(struct kunit *test)
@@ -1057,13 +1081,21 @@ static void isp_test_unsupported_indicator_preserves_capture(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, isp->capture_indicator_asserted);
 }
 
+KUNIT_DEFINE_ACTION_WRAPPER(isp_test_put_platform_device, platform_device_put,
+			    struct platform_device *);
+
 static void isp_test_unbound_dcp_preserves_capture(struct kunit *test)
 {
 	struct apple_isp *isp = isp_test_indicator_alloc(test);
 	struct isp_test_indicator_trace trace = {};
+	struct platform_device *pdev;
 
-	isp->dcp = kunit_device_register(test, "unbound-dcp");
-	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, isp->dcp);
+	/* Allocate an initialized device without adding it to the driver core. */
+	pdev = platform_device_alloc("apple-isp-kunit-dcp", PLATFORM_DEVID_NONE);
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, isp_test_put_platform_device, pdev),
+			0);
+	isp->dcp = &pdev->dev;
 	KUNIT_ASSERT_NULL(test, isp->dcp->driver);
 	test->priv = &trace;
 	kunit_activate_static_stub(test, isp_cmd_ch_start, isp_test_fw_start);
@@ -1770,6 +1802,7 @@ static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_setfile_platform_select),
 	KUNIT_CASE(isp_test_indicator_refusal_keeps_channel_stopped),
 	KUNIT_CASE(isp_test_dcp_bound_at_stream_start),
+	KUNIT_CASE(isp_test_non_dcp_route_refuses_capture),
 	KUNIT_CASE(isp_test_no_indicator_refuses_capture),
 	KUNIT_CASE(isp_test_unconfigured_indicator_preserves_capture),
 	KUNIT_CASE(isp_test_unsupported_indicator_preserves_capture),

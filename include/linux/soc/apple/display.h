@@ -129,7 +129,7 @@ static inline int apple_dcp_capture_indicator_set(struct device *dcp,
 
 static inline bool apple_dcp_camera_indicator_unsupported(const struct device_node *np)
 {
-	return np != NULL;
+	return of_device_is_compatible(np, "apple,dcp");
 }
 #endif
 
