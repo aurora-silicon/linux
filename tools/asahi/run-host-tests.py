@@ -941,7 +941,10 @@ ASAHI_TESTS = {
                                    'pwren-before-prepare-regs',
                                    'drop-saved-committed-flag',
                                    'bad-smc-key-base',
-                                   'restore-perst-high-while-unpowered'), []),
+                                   'restore-perst-high-while-unpowered',
+                                   'pre-commit-port-quiesce',
+                                   'quiesce-after-perst',
+                                   'wrong-pme-turn-off-offset'), []),
     'pciec-policy-tests.py': [(out(), PASS)],
     'pmgr-bus-tests.py': [([], PASS)],
     'sep-suspend-errors-tests.py': [(out(), PASS)]
@@ -1017,7 +1020,8 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('smc-alarm-overlap', 'drop-pmu-irq', 'drop-rtc-aliases'),
                     out('--output') + ['--dtc', '{dtc}']),
     't8112-j473-sleep-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
-        + mutations('--mutation', ('drop-wake-reasons', 'drop-sleep-ssps', 'wrong-wake-bit'),
+        + mutations('--mutation', ('drop-wake-reasons', 'drop-sleep-ssps', 'wrong-wake-bit',
+                                   'drop-sleep-tested', 'drop-pcie-axi2af'),
                     out('--output') + ['--dtc', '{dtc}']),
     't8132-apcie-sleep-tests.py': [([], PASS)],
     't8132-display-gate-tests.py': [([], PASS)],
