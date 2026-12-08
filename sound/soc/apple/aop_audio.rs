@@ -72,6 +72,7 @@ unsafe extern "C" {
 
 use pin_init::Zeroable;
 
+mod aop_capture_gate;
 mod aop_lid;
 mod aop_lpai;
 mod aop_spkr;
