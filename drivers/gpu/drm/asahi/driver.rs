@@ -688,6 +688,12 @@ impl platform::Driver for AsahiPlatformDriver {
         pdev: &'bound platform::Device<Core<'_>>,
         info: Option<&'bound Self::IdInfo>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
+        // Do not start GPU firmware in a restore kernel while a resume-from-disk attempt
+        // is pending: the restored kernel expects a cold-staged ASC on cold restore.
+        // SAFETY: Only reads a global hibernation state flag.
+        if unsafe { bindings::pm_hibernate_resume_pending() } {
+            return Err(EPROBE_DEFER);
+        }
         debug::update_debug_flags();
         crate::memacct::LEDGER.configure();
 

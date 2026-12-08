@@ -4010,6 +4010,12 @@ impl platform::Driver for AopDriver {
         pdev: &'bound platform::Device<Core<'_>>,
         info: Option<&'bound Self::IdInfo>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
+        // Do not start AOP firmware in a restore kernel while a resume-from-disk attempt
+        // is pending: firmware started by the loading boot cannot be restarted until reboot.
+        // SAFETY: Only reads a global hibernation state flag.
+        if unsafe { bindings::pm_hibernate_resume_pending() } {
+            return Err(EPROBE_DEFER);
+        }
         let matched: &'static AopHwConfig = info.ok_or(ENODEV)?;
 
         // OF lists all children. Its fwnode iterator lists only available

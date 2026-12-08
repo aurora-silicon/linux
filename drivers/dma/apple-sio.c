@@ -2919,6 +2919,14 @@ static int sio_probe(struct platform_device *pdev)
 	int nchannels;
 	int err, i;
 
+	/*
+	 * Do not start SIO firmware in a restore kernel while a
+	 * resume-from-disk attempt is pending: firmware started by the
+	 * loading boot cannot be booted again by the restored kernel.
+	 */
+	if (pm_hibernate_resume_pending())
+		return -EPROBE_DEFER;
+
 	match = of_match_node(sio_of_match, np);
 	if (!match)
 		return -ENODEV;
