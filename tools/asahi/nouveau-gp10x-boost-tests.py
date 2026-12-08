@@ -45,6 +45,9 @@ def mutate(code, name):
         old = "\tu32 cap = (clk->base_gpc_khz >= GP100_GPC2CLK_MIN_KHZ)\n\t\t  ? clk->base_gpc_khz\n\t\t  : clk->sppll0_khz;\n\n\tif (clk->hw_max_khz)"
         new = ("\tu32 cap = (clk->base_gpc_khz >= GP100_GPC2CLK_MIN_KHZ)\n\t\t  ? clk->base_gpc_khz\n\t\t  : clk->sppll0_khz;\n\n"
                "\tif (clk->base.boost_khz > cap)\n\t\tcap = clk->base.boost_khz;\n\tif (clk->hw_max_khz)")
+    elif name == "replan-every-poll":
+        old = "\tif (up_khz == clk->pin_up_khz && temp_c == clk->pin_up_temp_c)\n\t\treturn false;"
+        new = "\t/* mutated: re-plan on every poll */"
     elif name == "drop-floor":
         old = "\t\t\t\t     : floor_khz;"
         new = "\t\t\t\t     : 0;"
@@ -93,6 +96,8 @@ struct gp100_clk {
 	u32 therm_cap_khz;
 	ktime_t therm_last_tick;
 	u32 want_khz;
+	u32 pin_up_khz;
+	int pin_up_temp_c;
 };
 """
 
@@ -283,6 +288,28 @@ static int run_loop(double g_w_per_c, int secs, double *t_peak, u32 *khz_end)
 	return 0;
 }
 
+static void test_pin_replan(void)
+{
+	struct gp100_clk c = mk();
+	int i, n = 0;
+
+	/* Pin at rated boost; PLL lands one snap below; caps unchanged. */
+	c.cur_khz = 3442500;
+	for (i = 0; i < 10; i++)
+		n += gp100_clk_pin_replan_due(&c, BOOST, 75);
+	assert(n == 1);
+	/* A recovered cap or a new temperature allows one more attempt. */
+	assert(gp100_clk_pin_replan_due(&c, BOOST - 1000, 75));
+	assert(!gp100_clk_pin_replan_due(&c, BOOST - 1000, 75));
+	assert(gp100_clk_pin_replan_due(&c, BOOST - 1000, 74));
+	/* After a step-down the next attempt is always due. */
+	c.pin_up_khz = 0;
+	assert(gp100_clk_pin_replan_due(&c, BOOST - 1000, 74));
+	/* Never when already at or above the target. */
+	c.pin_up_khz = 0;
+	assert(!gp100_clk_pin_replan_due(&c, 3442500, 70));
+}
+
 static void test_closed_loop(void)
 {
 	double peak;
@@ -304,6 +331,7 @@ int main(void)
 	test_sustained_cap();
 	test_therm_steps();
 	test_therm_rate_limit();
+	test_pin_replan();
 	test_closed_loop();
 	puts("PASS: all nouveau GP10x boost/thermal host tests");
 	return 0;
@@ -321,6 +349,7 @@ def main():
                                                "busy-by-achieved-clock",
                                                "drop-rate-limit",
                                                "critical-at-boost",
+                                               "replan-every-poll",
                                                "drop-floor"))
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
@@ -331,6 +360,7 @@ def main():
         extract_func(clk_c, "gp100_clk_sustained_cap_khz("),
         extract_func(clk_c, "gp100_clk_base_cap_khz("),
         extract_func(clk_c, "gp100_clk_update_therm_cap_locked("),
+        extract_func(clk_c, "gp100_clk_pin_replan_due("),
     ])
     if args.mutation:
         funcs = mutate(funcs, args.mutation)

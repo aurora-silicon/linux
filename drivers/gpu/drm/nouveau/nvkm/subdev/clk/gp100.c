@@ -210,6 +210,9 @@ struct gp100_clk {
 	ktime_t therm_last_tick;
 	/* Last GPC clock asked for by devfreq or a manual pstate. */
 	u32 want_khz;
+	/* Inputs of the last upward re-plan of a pinned clock. */
+	u32 pin_up_khz;
+	int pin_up_temp_c;
 
 	/* Staged request validated by calc() and re-planned under lock in prog(). */
 	bool staged_valid;
@@ -781,6 +784,23 @@ gp100_clk_update_therm_cap_locked(struct gp100_clk *clk, int temp_c)
 		clk->therm_cap_khz = min(clk->hw_max_khz,
 					 clk->therm_cap_khz + GP100_THERM_STEP_KHZ);
 	}
+}
+
+/*
+ * A pinned clock below its request is re-planned only when its capped
+ * target or the temperature (live VFE ceiling) changed since the last
+ * attempt, so a rate the PLL cannot hit is not re-planned on every poll.
+ */
+static bool
+gp100_clk_pin_replan_due(struct gp100_clk *clk, u32 up_khz, int temp_c)
+{
+	if (up_khz <= clk->cur_khz)
+		return false;
+	if (up_khz == clk->pin_up_khz && temp_c == clk->pin_up_temp_c)
+		return false;
+	clk->pin_up_khz = up_khz;
+	clk->pin_up_temp_c = temp_c;
+	return true;
 }
 
 static u32
@@ -2115,6 +2135,7 @@ gp100_clk_enforce_guard(struct nvkm_clk *base)
 		if (ceiling_khz && ceiling_khz < step_req)
 			step_req = ceiling_khz;
 
+		clk->pin_up_khz = 0;
 		if (!gp100_clk_plan_gpc_locked(clk, step_req, &plan))
 			gp100_clk_apply_plan_locked(clk, &plan,
 						    GP100_APPLY_GUARD);
@@ -2129,7 +2150,7 @@ gp100_clk_enforce_guard(struct nvkm_clk *base)
 			up_khz = min(up_khz, clk->pwr_cap_khz);
 		if (clk->therm_cap_khz)
 			up_khz = min(up_khz, clk->therm_cap_khz);
-		if (up_khz > cur_khz &&
+		if (gp100_clk_pin_replan_due(clk, up_khz, temp) &&
 		    !gp100_clk_plan_gpc_locked(clk, up_khz, &plan) &&
 		    plan.khz > cur_khz)
 			gp100_clk_apply_plan_locked(clk, &plan,
