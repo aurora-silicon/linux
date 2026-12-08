@@ -473,7 +473,8 @@ static int apple_pmp_sample(bool cpus_idle)
 	ret = apple_pmp_sample_all(&snapshot, &value);
 	die_idle = apple_pmp_die_idle(cpus_idle, pmp_thermal.power_error,
 				      pmp_thermal.rail_mw[2]);
-	dark_fast = apple_pmp_dark_fast(ret, die_idle);
+	dark_fast = apple_pmp_dark_fast(ret, die_idle, pmp_thermal.hold.dark_ns,
+					snapshot.finished_ns);
 	ret = apple_pmp_gated_hold_sample(&pmp_thermal.hold,
 					  snapshot.finished_ns, &value, ret,
 					  die_idle);
