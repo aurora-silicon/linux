@@ -24,6 +24,7 @@
 #include <subdev/bios/pll.h>
 #include <subdev/bios/vfe.h>
 #include <subdev/bios/vpstate.h>
+#include <subdev/fb.h>
 #include <subdev/iccsense.h>
 #include <subdev/therm.h>
 #include <subdev/volt.h>
@@ -2408,8 +2409,10 @@ gp100_clk_init(struct nvkm_clk *base)
 
 		if (device->therm && nvkm_therm_fan_degraded(device->therm)) {
 			nvkm_warn(subdev,
-				  "fan control unavailable (PMU halted, PWM locked); keeping boot core clocks for thermal safety\n");
+				  "fan control unavailable (PMU halted, PWM locked); keeping boot clocks for thermal safety\n");
 			base->allow_reclock = false;
+			if (device->fb && device->fb->ram)
+				gp100_ram_force_boot_mclk(device->fb->ram);
 		} else if (clk->hw_max_khz >= GP100_GPC2CLK_MIN_KHZ) {
 			base->allow_reclock = true;
 			clk->pwr_cap_khz = clk->hw_max_khz;
@@ -2471,6 +2474,7 @@ static void
 gp100_clk_fini(struct nvkm_clk *base)
 {
 	struct gp100_clk *clk = gp100_clk(base);
+	struct nvkm_device *device = base->subdev.device;
 
 	gp100_devfreq_fini(base, &clk->devfreq);
 	WRITE_ONCE(clk->guard_active, false);
@@ -2481,8 +2485,11 @@ gp100_clk_fini(struct nvkm_clk *base)
 	clk->pwr_cap_khz = clk->hw_max_khz;
 	clk->pwr_last_tick = 0;
 	mutex_unlock(&clk->lock);
-	if (!gp100_clk_device_lost(base))
+	if (!gp100_clk_device_lost(base)) {
 		gp100_clk_restore_boot(clk);
+		if (device->fb && device->fb->ram)
+			gp100_ram_force_boot_mclk(device->fb->ram);
+	}
 }
 
 static int

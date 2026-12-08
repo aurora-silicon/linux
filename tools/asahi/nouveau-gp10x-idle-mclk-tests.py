@@ -62,6 +62,11 @@ def build_source(mutation: str | None) -> str:
         new = "if (0 && !gp100_ram_wait_engines_idle(device, 2000)) {"
         assert old in ram_disp_and_park, "mutation target missing"
         ram_disp_and_park = ram_disp_and_park.replace(old, new, 1)
+    elif mutation == "drop-force-boot-mclk-lock":
+        old = "\tWRITE_ONCE(gr->idle_park_ready, false);\n\tmutex_unlock(&gr->mclk_lock);"
+        new = "\tmutex_unlock(&gr->mclk_lock);"
+        assert old in ram_disp_and_park, "mutation target missing"
+        ram_disp_and_park = ram_disp_and_park.replace(old, new, 1)
     elif mutation is not None:
         raise ValueError(f"unknown mutation: {mutation}")
 
@@ -96,6 +101,7 @@ typedef uint64_t u64;
 #define GP100_PGRAPH_BUSY		0x40060c
 #define GP100_PGRAPH_STATUS		0x400700
 #define GP100_FBPA_TRAIN_CMD_STOP	0x000c0000U
+#define GP100_FBPA_TRAIN_CMD_TRACK	0x250c0000U
 
 #define GP100_PDISP_CAP			0x612004
 #define GP100_PDISP_SOR_ARM(i)		(0x640200 + ((i) * 0x20))
@@ -186,6 +192,7 @@ struct nvkm_device {
 };
 
 #define nvkm_debug(s, fmt, ...) do { (void)(s); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
+#define nvkm_info(s, fmt, ...)  do { (void)(s); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
 #define nvkm_warn(s, fmt, ...)  do { (void)(s); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
 #define nvkm_error(s, fmt, ...) do { (void)(s); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
 
@@ -487,6 +494,24 @@ static void test_park_unpark_transitions(void)
 	dev.hw.pmc_boot0 = 0xffffffff;
 	assert(gp100_ram_set_idle_park(&ram, false) == -ENODEV);
 	assert(gp100_ram_idle_park_supported(&ram) == false);
+
+	/*
+	 * Thermal-safety force boot MCLK: parks immediately even inside the
+	 * quiet window and permanently disables subsequent unparks.
+	 */
+	dev.hw.pmc_boot0 = 0x134000a1;
+	dev.hw.mclk_mhz = 5001;
+	gr.high_mhz = 5001;
+	gr.idle_park_ready = true;
+	gr.parked = false;
+	gr.last_active_jiffies = mock_jiffies;
+	assert(gp100_ram_force_boot_mclk(&ram) == 0);
+	assert(gr.parked == true);
+	assert(dev.hw.mclk_mhz == 403);
+	assert(gp100_ram_idle_park_supported(&ram) == false);
+	gp100_ram_idle_touch(&ram);
+	assert(gr.parked == true);
+	assert(dev.hw.mclk_mhz == 403);
 }
 
 int main(void)
