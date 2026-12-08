@@ -472,7 +472,7 @@ static int apple_pmp_sample(bool cpus_idle)
 	old_reason = cooling->reason;
 	ret = apple_pmp_sample_all(&snapshot, &value);
 	dark_fast = apple_pmp_dark_fast(ret, cpus_idle,
-					pmp_thermal.hold.real_valid_ns,
+					pmp_thermal.hold.dark_ns,
 					snapshot.finished_ns);
 	ret = apple_pmp_gated_hold_sample(&pmp_thermal.hold,
 					  snapshot.finished_ns, &value, ret,
