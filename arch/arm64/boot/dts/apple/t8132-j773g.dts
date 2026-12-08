@@ -743,6 +743,19 @@
 				  "USB2_plug", "USB2_wake", "aupo", "rtc";
 };
 
+/*
+ * The low-power profile holds PHPC (live under Linux on J773g; PZC0/PZC1
+ * read 0) at the boot loader's apple,low-power-mw (9000 mW from the J773g
+ * ADT). A GPU load takes the limit on the GPU's budget first.
+ */
+&clpc {
+	apple,smc = <&smc>;
+	apple,power-key-id = "PHPC";
+	apple,low-power-gpu-cap;
+	/* Tell the SMC when the low-power platform profile is on. */
+	apple,low-power-smc-notice;
+};
+
 /* Deep sleep, wired as on the J713. */
 &sleep {
 	status = "okay";
