@@ -426,6 +426,58 @@ static void sio_rpm_stopped_sleep_ready_test(struct kunit *test)
 		KUNIT_EXPECT_TRUE(test, apple_sleep_coproc_stopped(dev));
 }
 
+/*
+ * Once hibernation restore leaves SIO off until the next cold boot (hib_off),
+ * runtime PM, system sleep, commit stop, and hibernation freeze must succeed
+ * without touching RTKit or aborting subsequent s2idle/deep suspends.
+ */
+static void sio_hib_off_pm_noop_test(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "apple-sio-hib-off-test");
+	struct sio_data *sio;
+	int reg_ret;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	sio = kunit_kzalloc(test, sizeof(*sio), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sio);
+
+	sio->dev = dev;
+	sio->hw = &sio_hw_generic;
+	dev_set_drvdata(dev, sio);
+
+	reg_ret = apple_sleep_coproc_register(dev, (void __iomem *)0x1000, false,
+					      sio_commit_stop, sio);
+	if (!reg_ret) {
+		sio->commit_registered = true;
+		KUNIT_ASSERT_EQ(test,
+				kunit_add_action_or_reset(test, sio_test_coproc_unregister, dev),
+				0);
+	}
+
+	WRITE_ONCE(sio->hib_off, true);
+	WRITE_ONCE(sio->rtk_unavailable, true);
+
+	KUNIT_EXPECT_EQ(test, sio_suspend(dev), 0);
+	KUNIT_EXPECT_EQ(test, sio_resume(dev), 0);
+	KUNIT_EXPECT_EQ(test, sio_system_suspend(dev), 0);
+	KUNIT_EXPECT_EQ(test, sio_suspend_late(dev), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(sio->asleep));
+	KUNIT_EXPECT_FALSE(test, sio->commit_used);
+	KUNIT_EXPECT_EQ(test, sio_commit_stop(sio), 0);
+	if (sio->commit_registered)
+		KUNIT_EXPECT_TRUE(test, apple_sleep_coproc_stopped(dev));
+	KUNIT_EXPECT_EQ(test, sio_resume_early(dev), 0);
+
+	/* If firmware was unexpectedly running at restore, commit_stop refuses deep sleep. */
+	WRITE_ONCE(sio->hib_fw_running, true);
+	KUNIT_EXPECT_EQ(test, sio_commit_stop(sio), -EBUSY);
+	KUNIT_EXPECT_EQ(test, sio_suspend_late(dev), 0);
+	KUNIT_EXPECT_EQ(test, sio_system_resume(dev), 0);
+	KUNIT_EXPECT_EQ(test, sio_hib_freeze(dev), 0);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->hib_off));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->rtk_unavailable));
+}
+
 static struct kunit_case sio_boot_test_cases[] = {
 	KUNIT_CASE(sio_boot_order_test),
 	KUNIT_CASE(sio_boot_optional_tables_test),
@@ -436,6 +488,7 @@ static struct kunit_case sio_boot_test_cases[] = {
 	KUNIT_CASE(sio_issue_pending_after_autosuspend_test),
 	KUNIT_CASE(sio_rtk_unavailable_rejects_issue_test),
 	KUNIT_CASE(sio_rpm_stopped_sleep_ready_test),
+	KUNIT_CASE(sio_hib_off_pm_noop_test),
 	{}
 };
 
