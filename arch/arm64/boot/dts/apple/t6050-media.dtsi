@@ -183,8 +183,8 @@
 #ifdef T6050_J873S
 /*
  * The J873S ADT also has ave1 (VENC1_* power states, dart-ave1) and apr1
- * (PRORES power state, dart-apr1). Describe them like their first engines;
- * FAB2_SOC, their fabric, is kept on above.
+ * (PRORES power state, dart-apr1). Describe them like their first engines.
+ * Their fabrics are kept on above: FAB2_SOC for ave1, FAB1_SOC for apr1.
  */
 &ps_venc1_sys {
 	status = "okay";
