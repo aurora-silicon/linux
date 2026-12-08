@@ -14682,6 +14682,51 @@ static bool dcp_s2r_13_5_is_ext(const struct apple_dcp *dcp)
 }
 
 /*
+ * hw.sleep_13_5: A500, as macOS sends it, then the firmware is parked and its CPU stopped.
+ * Not in a dry run. Returns whether the firmware was dealt with here.
+ */
+static bool dcp_sleep_13_5_stop(struct apple_dcp *dcp)
+{
+	void __iomem *control;
+	int ret;
+
+	if (!dcp->hw.sleep_13_5 || !pm_suspend_via_firmware() || apple_sleep_dry_run() ||
+	    dcp->external || dcp->fw_compat != DCP_FIRMWARE_V_13_5 ||
+	    IS_ERR_OR_NULL(dcp->rtk) || !dcp->coproc_reg)
+		return false;
+	/* Not started since an earlier sleep stopped it: a sleep that happens starts it. */
+	if (READ_ONCE(dcp->s2r_fw_down)) {
+		dcp->sleep_fw_runs = false;
+		return true;
+	}
+	if (READ_ONCE(dcp->crashed) || !apple_rtkit_is_running(dcp->rtk))
+		return false;
+
+	/*
+	 * A headless or unblanked internal DCP never ran dcp_poweroff(),
+	 * leaving DISP0 sub-domains powered and holding the DISPLAY cluster
+	 * busy at commit. Power down the IOMFB pipe before A500.
+	 */
+	if (!READ_ONCE(dcp->pipe_off))
+		iomfb_sleep_v13_3(dcp);
+	ret = iomfb_s2r_500_v13_3(dcp);
+	if (ret)
+		dev_warn(dcp->dev, "A500 before the sleep: %d\n", ret);
+	control = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
+	ret = apple_rtkit_sleep_stop(dcp->rtk, control);
+	if (ret) {
+		dev_warn(dcp->dev, "firmware did not stop for the sleep: %d\n", ret);
+		apple_rtkit_mailbox_off(dcp->rtk);
+		/* Twice, as apple_rtkit_sleep_stop() clears it. */
+		writel(readl(control) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, control);
+		writel(readl(control) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, control);
+	}
+	WRITE_ONCE(dcp->s2r_fw_down, true);
+	dcp->sleep_fw_runs = false;
+	return true;
+}
+
+/*
  * The 13.5 restart covers T602x (CPU, FE and SYS words; DISPEXT2/3 in the south
  * PMGR need their own described chain) and T8103 (CPU and FE words only, with
  * disp_sys == 0, gated on apple,display-power via hw.s2r / hw.s2r_ext).
@@ -15373,6 +15418,11 @@ static int dcp_platform_suspend(struct device *dev)
 			dcp_s2r_13_5_unwind(dcp);
 		return stop;
 	}
+	/* The converter draws power through a suspend-to-RAM; macOS has it off. */
+	if (dcp->hw.sleep_dp2hdmi_off && dcp->dp2hdmi_pwren && pm_suspend_via_firmware()) {
+		gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 0);
+		dcp->dp2hdmi_sleep_off = true;
+	}
 	/*
 	 * Set the device as a wakeup device, which forces its power
 	 * domains to stay on. We need this as we do not support full
@@ -15381,6 +15431,8 @@ static int dcp_platform_suspend(struct device *dev)
 	dcp->sleep_fw_runs = true;
 	device_set_wakeup_path(dev);
 	dcp_sleep_hold_phys(dcp);
+	if (dcp_sleep_13_5_stop(dcp))
+		return 0;
 	/* Last: the steps above still talk to the coprocessor. */
 	dcp_hold_for_sleep(dcp);
 	dcp_commit_stop_arm(dcp);
@@ -15394,9 +15446,67 @@ void dcp_hdmi_disconnect(struct apple_dcp *dcp)
 	dcp_dptx_disconnect(dcp, 0);
 }
 
+/*
+ * hw.sleep_13_5: a real sleep took the firmware's power, and it starts as from a wake. A
+ * refused sleep left it parked with its power kept, after A500: it neither starts from that
+ * nor completes a page flip again. A panel's firmware is then given the power loss of a real
+ * sleep first, its CPU domain off and on again through the sleep driver. Its DARTs keep
+ * their registers across that, and nothing maps through them meanwhile: the display
+ * subsystem resumes after this device.
+ *
+ * A firmware that does not start is left stopped, as dcp_sleep_13_5_stop() left it, and
+ * marked crashed, so that nothing calls it: its display stays dark, and the next sleep that
+ * happens starts it again from here. Returns whether the firmware runs.
+ */
+static bool dcp_sleep_13_5_start(struct apple_dcp *dcp)
+{
+	void __iomem *control = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
+	bool real = pm_resume_via_firmware();
+	int ret;
+
+	if (!dcp->hw.sleep_13_5 || dcp->external || dcp->fw_compat != DCP_FIRMWARE_V_13_5 ||
+	    !READ_ONCE(dcp->s2r_fw_down))
+		return true;
+
+	if (dcp_has_panel(dcp) && !real) {
+		ret = apple_sleep_display_power_cycle(dcp->dev);
+		/* Not started, so still stopped: after -EIO its registers may have no power. */
+		if (ret) {
+			dev_err(dcp->dev, "no power cycle after the refused sleep: %d; the display stays dark until %s\n",
+				ret, ret == -EIO ? "a reboot" : "a sleep that happens");
+			WRITE_ONCE(dcp->crashed, true);
+			return false;
+		}
+	}
+
+	/* No call of the last session is answered by this one. */
+	iomfb_channels_reset(dcp);
+	if (dcp_has_panel(dcp))
+		ret = apple_rtkit_sleep_return_with_init(dcp->rtk, control);
+	else
+		ret = apple_rtkit_sleep_return(dcp->rtk, control);
+	if (ret) {
+		dev_err(dcp->dev, "firmware did not start after the %s: %d; the display stays dark until a sleep that happens\n",
+			real ? "sleep" : "refused sleep", ret);
+		WRITE_ONCE(dcp->crashed, true);
+		apple_rtkit_mailbox_off(dcp->rtk);
+		/* Twice, as apple_rtkit_sleep_stop() clears it. */
+		writel(readl(control) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, control);
+		writel(readl(control) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, control);
+		return false;
+	}
+	WRITE_ONCE(dcp->crashed, false);
+	WRITE_ONCE(dcp->s2r_fw_down, false);
+	if (!real)
+		dev_info(dcp->dev, "sleep refused: firmware restarted after a power cycle\n");
+
+	return true;
+}
+
 static int dcp_platform_resume(struct device *dev)
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
+	bool fw_runs;
 
 	dcp->sleep_fw_runs = false;
 	/* Still down: the display subsystem's resume, after this one, starts this DCP. */
@@ -15477,6 +15587,14 @@ static int dcp_platform_resume(struct device *dev)
 	if (dcp->s2r_stopped)
 		return dcp_s2r_resume(dcp);
 
+	/* The converter first, so that it is up by the time HPD is sampled below. */
+	if (dcp->dp2hdmi_sleep_off) {
+		dcp->dp2hdmi_sleep_off = false;
+		gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 1);
+	}
+
+	fw_runs = dcp_sleep_13_5_start(dcp);
+
 	if (iomfb_is_m4(dcp)) {
 		int ret = iomfb_m4_resume(dcp);
 
@@ -15519,7 +15637,7 @@ restore:
 	if (dcp->external_native)
 		enable_work(&dcp->external_audio_work);
 
-	if (dcp->avep)
+	if (dcp->avep && fw_runs)
 		av_service_connect(dcp);
 
 	if (dcp_ext_idle_capable(dcp))
@@ -15663,6 +15781,12 @@ static const struct apple_dcp_hw_data apple_dcp_hw_dcp = {
 	.num_dptx_ports = 0,
 };
 
+/* T6000's DCP: as the generic one, with the firmware 13.5 stop around a suspend-to-RAM */
+static const struct apple_dcp_hw_data apple_dcp_hw_t6000 = {
+	.num_dptx_ports = 0,
+	.sleep_13_5 = true,
+};
+
 static const struct apple_dcp_hw_data apple_dcp_hw_t6030 = {
 	.iboot_handoff = "apple,t6030-handoff",
 	.pinned_dual_stream = true,
@@ -15721,6 +15845,12 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8122_dcpext = {
 static const struct apple_dcp_hw_data apple_dcp_hw_dcpext = {
 	.external_processor = true,
 	.num_dptx_ports = 2,
+};
+
+/* T6000's external DCP: as the generic one, with its HDMI converter off through a suspend-to-RAM */
+static const struct apple_dcp_hw_data apple_dcp_hw_t6000_dcpext = {
+	.num_dptx_ports = 2,
+	.sleep_dp2hdmi_off = true,
 };
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132)
@@ -15842,6 +15972,8 @@ static const struct of_device_id of_match[] = {
 	{ .compatible = "apple,t6041-dcpext", .data = &apple_dcp_hw_t6041_dcpext, },
 	{ .compatible = "apple,t6050-dcp", .data = &apple_dcp_hw_t6050 },
 	{ .compatible = "apple,t6050-dcpext", .data = &apple_dcp_hw_t6050_dcpext },
+	{ .compatible = "apple,t6000-dcp", .data = &apple_dcp_hw_t6000,  },
+	{ .compatible = "apple,t6000-dcpext", .data = &apple_dcp_hw_t6000_dcpext, },
 	{ .compatible = "apple,t6020-dcp", .data = &apple_dcp_hw_t6020,  },
 	{ .compatible = "apple,t6020-dcpext", .data = &apple_dcp_hw_t6020_dcpext, },
 	{ .compatible = "apple,t8103-dcp", .data = &apple_dcp_hw_t8103,  },

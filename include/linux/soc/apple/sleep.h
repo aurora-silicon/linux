@@ -55,6 +55,16 @@ static inline bool apple_sleep_smc_policy_described(void)
 	return false;
 }
 
+/* A machine whose device tree enables the T6000 firmware-driven sleep. */
+static inline bool apple_t6000_sleep_described(void)
+{
+	struct device_node *np = of_find_compatible_node(NULL, NULL, "apple,t6000-sleep");
+	bool ret = np && of_device_is_available(np);
+
+	of_node_put(np);
+	return ret;
+}
+
 /* The SMC's sleep messages: the pmVC value and the spacings between them, used as floors */
 struct apple_sleep_smc_policy {
 	u32 pmvc;
@@ -122,6 +132,8 @@ int apple_sleep_smc_register_saved(struct device *dev,
 void apple_sleep_smc_unregister(struct device *dev);
 /* Driver attests firmware idle AND its DART/GAPF release, never a generic stop request. */
 void apple_sleep_display_quiesced(struct device *dev, bool quiesced);
+/* A display coprocessor's CPU domain off and on again, for its restart after a refused sleep. */
+int apple_sleep_display_power_cycle(struct device *dev);
 /* Read-only handoff: provider restored domains/gates, prior errors refuse. */
 int apple_sleep_display_v27_power_ready(struct device *dev);
 /* T6050: the internal display's power words around its coprocessor's restart after a wake. */
@@ -434,6 +446,7 @@ static inline int apple_sleep_smc_register_saved(struct device *dev,
 	const struct apple_sleep_smc_saved_ops *ops, void *data) { return -EOPNOTSUPP; }
 static inline void apple_sleep_smc_unregister(struct device *dev) {}
 static inline void apple_sleep_display_quiesced(struct device *dev, bool quiesced) {}
+static inline int apple_sleep_display_power_cycle(struct device *dev) { return -EOPNOTSUPP; }
 static inline int apple_sleep_coproc_register(struct device *dev, void __iomem *asc,
 					      bool pcie_ans, int (*last_stop)(void *data),
 					      void *data)

@@ -636,6 +636,8 @@ struct apple_sleep_ops {
 	void (*prepare_regs)(struct apple_sleep *s);
 	void (*undo_regs)(struct apple_sleep *s);
 	int (*display_off)(struct apple_sleep *s);
+	/* Optional: apple_sleep_display_power_cycle() for display coprocessor @display */
+	int (*display_cycle)(struct apple_sleep *s, unsigned int display);
 	int (*display_stop)(struct apple_sleep *s);
 	/* After the always-on GPU stop, right before SEP's sleep request. */
 	void (*before_enclave)(struct apple_sleep *s);
@@ -898,6 +900,13 @@ struct apple_sleep_soc {
 	bool wdt_wd1;
 	/* The SMC gets pmVC and WKTP before slpa (gen 1, as t6000 has them) */
 	bool smc_gen1_keys;
+	/*
+	 * SEP's sleep request before ops->display_off: on T6000 the display's lowering waits
+	 * for SEP's power gate. Neither can be taken back, so SEP's request is the last
+	 * refusal, after every other check, and ops->display_off runs past it.
+	 * ops->before_enclave runs before the request.
+	 */
+	bool enclave_first;
 	/* The wait after the SMC's answer to slpa, if not the driver's */
 	unsigned int smc_settle_ms;
 	/* SEP's word: DEV_DISABLE, and not an actual state of 0, says that it is down */
@@ -909,6 +918,8 @@ struct apple_sleep_soc {
 	 * as macOS), in place of the stop ahead of it.
 	 */
 	bool commit_stops_cpus;
+	/* Deferred SMC notice runs before prepare_regs and the late coprocessor stops (PMP). */
+	bool smc_before_peers;
 };
 
 struct apple_sleep {
@@ -2651,6 +2662,39 @@ void apple_sleep_display_quiesced(struct device *dev, bool quiesced)
 			WRITE_ONCE(s->display[i].quiesced, quiesced);
 }
 EXPORT_SYMBOL_GPL(apple_sleep_display_quiesced);
+
+/**
+ * apple_sleep_display_power_cycle() - power a display coprocessor's CPU domain off and on again
+ * @dev: the coprocessor, one of the sleep controller's apple,display-coprocessors
+ *
+ * For its driver's resume after a refused sleep, when the firmware it stopped for the sleep
+ * only starts again from the power loss a real sleep gives it. The domain goes off as the
+ * sleep's entry takes it and comes back as it was. The caller has stopped the coprocessor's
+ * CPU and keeps the coprocessor's registers from being accessed until this returns.
+ *
+ * Context: process context, with the system's devices resuming or resumed.
+ * Return: 0 with the domain power-cycled and on. -ENODEV with no sleep controller, or for a
+ * device that is not one of its display coprocessors, and -EOPNOTSUPP where the SoC has no
+ * such sequence: nothing was written. -EIO if the domain is not on: the coprocessor's
+ * registers may have no power and must not be accessed. Any other error: the cycle did not
+ * complete, and the domain is on.
+ */
+int apple_sleep_display_power_cycle(struct device *dev)
+{
+	struct apple_sleep *s = apple_sleep;
+	unsigned int i;
+
+	if (!s)
+		return -ENODEV;
+	if (!s->soc->ops->display_cycle)
+		return -EOPNOTSUPP;
+	for (i = 0; i < s->soc->ndisp; i++)
+		if (s->display[i].np == dev->of_node)
+			return s->soc->ops->display_cycle(s, i);
+
+	return -ENODEV;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_display_power_cycle);
 
 /*
  * MPIDR's cluster is affinity 2, its core affinity 0, as 0.0.n and 1.1.n on T8140, unless the
@@ -7230,7 +7274,7 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 		return apple_sleep_enter_dry(s);
 	ret = apple_sleep_cpus_hold(s);
 	late_display = sleep_display_late(s);
-	if (!ret && !late_display) {
+	if (!ret && !late_display && !s->soc->enclave_first) {
 		step = "display prepare";
 		if (s->soc->regions)
 			s->regs_staged = true;
@@ -7295,6 +7339,12 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 	/* No returning error path below this point. */
 	if (!s->soc->ops->display_stop)
 		apple_sleep_coprocs_stop(s, true);
+	/* After the first stops: T6000's takes the GPU's domain down with the display's. */
+	if (s->soc->enclave_first) {
+		ret = s->soc->ops->display_off(s);
+		if (ret)
+			panic("Apple display power-down after the SEP stop failed: %d", ret);
+	}
 	/* Its driver's stop ran just above; past the last refusal, a failure goes on. */
 	if (late_display) {
 		ret = s->soc->ops->display_off(s);
@@ -7306,6 +7356,12 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 		sleep_wake_arm(s);
 		s->wake_masks_saved = true;
 	}
+	if (s->soc->smc_before_peers && !s->soc->ops->commit_notice &&
+	    apple_sleep_smc_defer_notice()) {
+		ret = apple_sleep_smc_late_notice(s);
+		if (ret)
+			panic("Apple SMC sleep notice failed before peer stop: %d", ret);
+	}
 	apple_sleep_pcie_pwren_perst(s);
 	s->soc->ops->prepare_regs(s);
 	s->regs_staged = true;
@@ -7314,7 +7370,7 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 		ret = s->soc->ops->commit_notice(s);
 		if (ret)
 			panic("Apple committed SMC notice failed after peer stop: %d", ret);
-	} else if (apple_sleep_smc_defer_notice()) {
+	} else if (!s->soc->smc_before_peers && apple_sleep_smc_defer_notice()) {
 		/* Gen 1: the SMC hears last, after SEP and the other coprocessors stopped. */
 		apple_sleep_pcie_pwren_off(s);
 		ret = apple_sleep_smc_late_notice(s);
@@ -11748,6 +11804,7 @@ static const struct apple_sleep_soc t8142_sleep_soc = {
 	.wake_last_word = GENMASK(11, 0),
 };
 
+#include "sleep-t6000.h"
 #include "sleep-t8103.h"
 #include "sleep-t8122.h"
 #include "sleep-t8112.h"
@@ -11766,6 +11823,7 @@ static const struct of_device_id apple_sleep_of_match[] = {
 	{ .compatible = "apple,t6040-sleep", .data = &t6040_sleep_soc },
 	{ .compatible = "apple,t6050-sleep", .data = &t6050_sleep_soc },
 	{ .compatible = "apple,t6050-j716c-sleep", .data = &t6050_j716c_sleep_soc },
+	{ .compatible = "apple,t6000-sleep", .data = &t6000_sleep_soc },
 	{ .compatible = "apple,t8103-sleep", .data = &t8103_sleep_soc },
 	{ .compatible = "apple,t8112-sleep", .data = &t8112_sleep_soc },
 	{ .compatible = "apple,t8122-sleep", .data = &t8122_sleep_soc },

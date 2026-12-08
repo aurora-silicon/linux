@@ -314,6 +314,10 @@ unsafe extern "C" fn sleep_prepare(dev: *mut bindings::device) -> core::ffi::c_i
     }
     if let Some(gpu) = data.g17.as_ref() {
         kernel::error::from_result(|| gpu.sleep_prepare().map(|_| 0))
+    } else if legacy_sleep(data).is_some() {
+        // A GPU whose firmware is parked at .suspend and restarted at .resume has nothing to
+        // refuse here.
+        0
     } else if let (Some(gpu), Some(asc)) = (data.legacy.as_ref(), data.asc.as_ref()) {
         // The firmware stops only at the commit, which a dry run never reaches: its stop is
         // registered all the same, since the sleep driver's checks look for it.
@@ -328,6 +332,66 @@ unsafe extern "C" fn sleep_prepare(dev: *mut bindings::device) -> core::ffi::c_i
     }
 }
 
+#[cfg(CONFIG_APPLE_SOC_SLEEP)]
+extern "C" {
+    fn apple_sleep_dry_run() -> bool;
+}
+
+/// Whether this firmware-driven sleep stops before its commit.
+fn sleep_dry_run() -> bool {
+    #[cfg(CONFIG_APPLE_SOC_SLEEP)]
+    // SAFETY: Takes no arguments and reads the sleep driver's state.
+    return unsafe { apple_sleep_dry_run() };
+    #[cfg(not(CONFIG_APPLE_SOC_SLEEP))]
+    false
+}
+
+/// The GPU and its ASC CPU control word, where the firmware is parked for a firmware-driven
+/// sleep and restarted after it ([`hw::HwConfig::sleep_restart`]).
+fn legacy_sleep<'a>(
+    data: &'a AsahiPlatformDriverData<'_>,
+) -> Option<(&'a Arc<dyn gpu::Gpu>, *mut core::ffi::c_void)> {
+    let gpu = data.legacy.as_ref()?;
+    let asc = data.asc.as_ref()?;
+
+    if !gpu.sleep_supported() {
+        return None;
+    }
+    Some((gpu, asc.cpu_control().cast::<core::ffi::c_void>()))
+}
+
+/// Parks the firmware for a sleep that takes its power. Not in a dry run: a parked firmware
+/// only comes back through a real sleep.
+unsafe extern "C" fn sleep_suspend(dev: *mut bindings::device) -> core::ffi::c_int {
+    // SAFETY: Reads a global flag word.
+    if !unsafe { bindings::pm_suspend_via_firmware() } || sleep_dry_run() {
+        return 0;
+    }
+    // SAFETY: Called by the PM core.
+    let data = unsafe { sleep_data(dev) };
+    match legacy_sleep(data) {
+        Some((gpu, control)) => {
+            let ret = kernel::error::from_result(|| gpu.sleep_suspend(control).map(|_| 0));
+            // SAFETY: Probe attached the hold state to this device.
+            unsafe { asahi_sleep_pd_hold_deep(dev.cast(), ret == 0 && gpu.sleep_commit_pending()) };
+            ret
+        }
+        None => 0,
+    }
+}
+
+/// Runs once the power domains and the PMP are back, before user space thaws.
+unsafe extern "C" fn sleep_resume(dev: *mut bindings::device) -> core::ffi::c_int {
+    // SAFETY: Called by the PM core.
+    let data = unsafe { sleep_data(dev) };
+    if let Some((gpu, control)) = legacy_sleep(data) {
+        gpu.sleep_resume(control);
+        // SAFETY: As in `sleep_suspend()`.
+        unsafe { asahi_sleep_pd_hold_deep(dev.cast(), false) };
+    }
+    0
+}
+
 extern "C" {
     fn asahi_sleep_pd_init(dev: *mut core::ffi::c_void) -> core::ffi::c_int;
     fn asahi_sleep_pd_suspend_noirq(dev: *mut core::ffi::c_void) -> core::ffi::c_int;
@@ -336,6 +400,7 @@ extern "C" {
         hold_firmware: bool,
     ) -> core::ffi::c_int;
     fn asahi_sleep_pd_resume_noirq(dev: *mut core::ffi::c_void) -> core::ffi::c_int;
+    fn asahi_sleep_pd_hold_deep(dev: *mut core::ffi::c_void, hold: bool);
 }
 
 /// Allocates per-device sleep power-domain hold state tied to `dev`'s binding.
@@ -352,12 +417,15 @@ unsafe extern "C" fn sleep_suspend_noirq_driver(
 ) -> core::ffi::c_int {
     // SAFETY: Called by the PM core with a bound GPU device.
     let data = unsafe { sleep_data(dev) };
-    if let Some(gpu) = data.legacy.as_ref() {
-        if let Err(e) = gpu.sleep_seal() {
-            return e.to_errno();
+    if legacy_sleep(data).is_none() {
+        if let Some(gpu) = data.legacy.as_ref() {
+            if let Err(e) = gpu.sleep_seal() {
+                return e.to_errno();
+            }
         }
     }
-    let hold_firmware = data.legacy.as_ref().is_some_and(|gpu| gpu.sleep_holds_pd());
+    let hold_firmware = legacy_sleep(data).is_none()
+        && data.legacy.as_ref().is_some_and(|gpu| gpu.sleep_holds_pd());
     #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
     let hold_firmware = hold_firmware
         || data.g14_v27_2
@@ -402,14 +470,18 @@ unsafe extern "C" fn sleep_complete(dev: *mut bindings::device) {
     }
     if let Some(gpu) = data.g17.as_ref() {
         gpu.sleep_complete();
-    } else if let (Some(gpu), Some(asc)) = (data.legacy.as_ref(), data.asc.as_ref()) {
-        gpu.sleep_complete(&|| asc.start_cpu());
+    } else if legacy_sleep(data).is_none() {
+        if let (Some(gpu), Some(asc)) = (data.legacy.as_ref(), data.asc.as_ref()) {
+            gpu.sleep_complete(&|| asc.start_cpu());
+        }
     }
 }
 
 static SLEEP_OPS: SleepOps = SleepOps(bindings::dev_pm_ops {
     prepare: Some(sleep_prepare),
     complete: Some(sleep_complete),
+    suspend: Some(sleep_suspend),
+    resume: Some(sleep_resume),
     suspend_noirq: Some(sleep_suspend_noirq_driver),
     resume_noirq: Some(sleep_resume_noirq),
     // SAFETY: All-zero is the absence of every other callback.
