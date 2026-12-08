@@ -1987,13 +1987,11 @@ static int bcm4377_hci_close(struct hci_dev *hdev)
 		bcm4377->hci_acl_event_ring.enabled = false;
 		bcm4377->hci_acl_ack_ring.enabled = false;
 		bcm4377->hci_quiesced = false;
-	} else if (!bcm4377->hci_quiesced && !bcm4377->quiesced &&
-		   bcm4377_mmio_ready(bcm4377->pdev)) {
-		iowrite32(BCM4377_BAR0_SLEEP_CONTROL_QUIESCE,
-			  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
-		ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
-		bcm4377->hci_quiesced = true;
 	}
+	/*
+	 * No quiesce here: on a J604 (BCM4388, 26.6.2) the next open then
+	 * cannot create its rings after UNQUIESCE (linux#5171).
+	 */
 	bcm4377_queue_setup_retry(bcm4377);
 
 	return 0;
