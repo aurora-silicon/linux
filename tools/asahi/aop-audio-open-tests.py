@@ -6,7 +6,8 @@ Extracts aop_pcm_open() verbatim from sound/soc/apple/aop_audio.rs and builds
 it with rustc --test to verify that every error path after POWER_STATE_IDLE
 releases any acquired DMA channel first and restores POWER_STATE_OFF ('idle'),
 while the success path dismisses both guards and increments open_streams.
-The display indicator is requested before any firmware power request and
+The display indicator is requested before any firmware power request (a refusal
+opens the PCM unpowered) and
 released only after the firmware confirmed 'idle'.
 """
 import argparse
@@ -73,7 +74,7 @@ const POWER_STATE_OFF: u32 = 0x69646c65;
 const POWER_STATE_IDLE: u32 = 0x70773120;
 const POWER_STATE_ON: u32 = 0x70777264;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Error(i32);
 impl Error {
     fn to_errno(self) -> i32 {
@@ -161,6 +162,7 @@ struct SndSocAopData {
     indicator_held: AtomicBool,
     regate: AtomicBool,
     stop_unconfirmed: AtomicBool,
+    deferred: AtomicBool,
 }
 
 impl SndSocAopData {
@@ -356,6 +358,7 @@ fn run_open_held(plan: FaultPlan) -> ((i32, u32, Vec<Event>), bool) {
         indicator_held: AtomicBool::new(false),
         regate: AtomicBool::new(false),
         stop_unconfirmed: AtomicBool::new(false),
+        deferred: AtomicBool::new(false),
     };
     let mut runtime = bindings::snd_pcm_runtime {
         hw: bindings::snd_pcm_hardware::default(),
@@ -385,11 +388,33 @@ fn idle_power_failure_returns_without_off() {
 }
 
 #[test]
-fn refused_indicator_sends_no_power_request() {
+fn refused_indicator_opens_unpowered() {
+    // The PCM still opens (so a client probing it with the panel off keeps
+    // the device), but no firmware power request is made: trigger START
+    // refuses it until prepare gets the indicator presented.
     let (ret, open, ev) = run_open(FaultPlan { refuse_indicator: true, ..Default::default() });
-    assert_eq!(ret, EPERM.to_errno());
+    assert_eq!(ret, 0);
+    assert_eq!(open, 1);
+    assert_eq!(
+        ev,
+        vec![
+            Event::IndicatorOn,
+            Event::DmaRequest,
+            Event::SetManagedBuffer,
+            Event::RefineHwparams,
+            Event::PcmOpen,
+        ]
+    );
+    assert!(!ev.iter().any(|e| matches!(e, Event::Power(..))));
+}
+
+#[test]
+fn refused_indicator_with_dma_failure_unwinds_without_power() {
+    let (ret, open, ev) =
+        run_open(FaultPlan { refuse_indicator: true, fail_dma_req: true, ..Default::default() });
+    assert_eq!(ret, ENODEV.to_errno());
     assert_eq!(open, 0);
-    assert_eq!(ev, vec![Event::IndicatorOn]);
+    assert_eq!(ev, vec![Event::IndicatorOn, Event::DmaRequest]);
 }
 
 #[test]

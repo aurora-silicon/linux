@@ -1422,8 +1422,9 @@ unsafe extern "C" fn lpai_pcm_prepare(substream: *mut bindings::snd_pcm_substrea
         data.hw_ptr_frames.store(0, Release);
     }
     if !data.powered.load(Relaxed) {
-        if let Err(e) = data.lpai_gate.admit(&data.dev, || data.lpai_idle()) {
-            return e.to_errno();
+        // Refused: the stream stays set up and trigger START refuses it.
+        if !data.lpai_gate.admit_at_prepare(&data.dev, || data.lpai_idle()) {
+            return 0;
         }
         if let Err(e) = data.lpai_run_get() {
             dev_err!(data.dev, "unable to run lpai\n");
@@ -1556,6 +1557,16 @@ unsafe extern "C" fn hpai_pcm_close(substream: *mut bindings::snd_pcm_substream)
     ret
 }
 
+/// The trigger commands that let the stream move samples.
+fn starts(cmd: i32) -> bool {
+    matches!(
+        cmd as u32,
+        bindings::SNDRV_PCM_TRIGGER_START
+            | bindings::SNDRV_PCM_TRIGGER_RESUME
+            | bindings::SNDRV_PCM_TRIGGER_PAUSE_RELEASE
+    )
+}
+
 /// Admission through the display indicator, which may sleep: the dmaengine
 /// runtime was set up at open, and the DMA start followed by the queued
 /// firmware run belong to trigger.  (ALSA calls the prepare op
@@ -1569,10 +1580,10 @@ unsafe extern "C" fn hpai_pcm_close(substream: *mut bindings::snd_pcm_substream)
 unsafe extern "C" fn hpai_pcm_prepare(substream: *mut bindings::snd_pcm_substream) -> i32 {
     // SAFETY: ALSA calls this op with a live substream of the HPAI PCM.
     let data = unsafe { pcm_data(substream) };
-    // The array runs only after its first trigger START: admit it first.
-    data.hpai_gate
-        .admit(&data.dev, || data.hpai_stop())
-        .map_or_else(|e| e.to_errno(), |()| 0)
+    // The array runs only after its first trigger START: admit it first.  A
+    // refusal leaves the stream set up; trigger START refuses it.
+    data.hpai_gate.admit_at_prepare(&data.dev, || data.hpai_stop());
+    0
 }
 
 /// Trigger, with the ALSA stream lock held: the DMA first, then the
@@ -1588,7 +1599,7 @@ unsafe extern "C" fn hpai_pcm_trigger(
 ) -> i32 {
     // SAFETY: ALSA calls this op with a live substream of the HPAI PCM.
     let data = unsafe { pcm_data(substream) };
-    if cmd as u32 == bindings::SNDRV_PCM_TRIGGER_START && !data.hpai_gate.admitted() {
+    if starts(cmd) && !data.hpai_gate.admitted() {
         return EPERM.to_errno();
     }
     // SAFETY: the substream is live and its dmaengine runtime was set up by

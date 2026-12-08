@@ -1187,14 +1187,11 @@ unsafe extern "C" fn pcm_prepare(substream: *mut bindings::snd_pcm_substream) ->
         // SAFETY: the PCM holds the live device and this is a sleepable ALSA op.
         let gate = unsafe { apple_aop_lpai_indicator_set(data.dev.as_raw().cast(), true) };
         if gate < 0 {
+            // The stream stays set up, so a client that prepares it while the
+            // panel is off keeps the device: trigger START refuses it (EPERM)
+            // until a prepare after the panel is back gets the present.
             dev_warn!(data.dev, "lpai: capture refused by display indicator: {}\n", gate);
-            return if gate == ENODEV.to_errno() {
-                EPERM.to_errno()
-            } else if gate == ETIMEDOUT.to_errno() {
-                EBUSY.to_errno()
-            } else {
-                gate
-            };
+            return 0;
         }
         data.indicator_held.store(gate == 0, Release);
 
