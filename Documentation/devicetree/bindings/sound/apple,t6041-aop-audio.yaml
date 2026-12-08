@@ -102,6 +102,12 @@ properties:
       host allocates the ring the low-power microphone is produced into
       through it; a node without it has no low-power microphone stream.
 
+  apple,lpai-indicator:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Internal display controller that confirms the kernel-owned indicator
+      before the low-power microphone begins capture.
+
   "#sound-dai-cells":
     const: 1
     description: |

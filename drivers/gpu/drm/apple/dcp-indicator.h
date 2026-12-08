@@ -2,10 +2,9 @@
 /*
  * Software camera indicator: pure state and policy.
  *
- * The kernel draws a camera outline on a swap layer that userspace cannot
- * address. It is best effort: the camera never waits on it and never
- * depends on it. It is NOT the secure indicator Apple's firmware draws
- * outside the OS: root who can run its own kernel defeats it.
+ * The kernel draws the capture outline on a swap layer that userspace cannot
+ * address. The software gate requires a confirmed present before capture.
+ * Its protection against userspace depends on a trusted kernel.
  */
 #ifndef DCP_INDICATOR_H
 #define DCP_INDICATOR_H
@@ -58,15 +57,15 @@ struct dcp_indicator {
 	} retry;
 };
 
-/* One owner at a time: a second request cannot reset a running one. */
+/* An unchanged mask cannot reset a live request. A change keeps its brightness. */
 static inline int dcp_ind_begin(struct dcp_indicator *ind, unsigned int mask)
 {
 	if (!mask)
 		return -EINVAL;
-	if (ind->state != DCP_IND_OFF)
+	if (ind->state != DCP_IND_OFF && ind->request.mask == mask)
 		return -EBUSY;
-	/* A new capture reverses a fade-out at the current visible level. */
-	if (ind->fade != DCP_IND_FADE_OUT)
+	/* An idle layer starts dim. A new capture can also reverse a fade-out. */
+	if (ind->state == DCP_IND_OFF && ind->fade != DCP_IND_FADE_OUT)
 		ind->level = 1;
 	ind->fade = ind->level < DCP_IND_FADE_LEVELS ? DCP_IND_FADE_IN : DCP_IND_FADE_NONE;
 	ind->state = DCP_IND_PENDING;
@@ -83,6 +82,23 @@ static inline void dcp_ind_present_done(struct dcp_indicator *ind,
 {
 	if (ind->state == DCP_IND_PENDING && dcp_ind_same_presentation(ind->request, shown))
 		ind->state = DCP_IND_LIT;
+}
+
+static inline bool dcp_ind_confirmed(const struct dcp_indicator *ind,
+				    struct dcp_ind_presentation request)
+{
+	return ind->state == DCP_IND_LIT && dcp_ind_same_presentation(ind->request, request);
+}
+
+/* Only the confirmed mix can add a new owner. A refusal changes no owners. */
+static inline bool dcp_ind_capture_admit(const struct dcp_indicator *ind,
+					struct dcp_ind_presentation request,
+					unsigned int kind, unsigned int *active)
+{
+	if (request.mask != (*active | kind) || !dcp_ind_confirmed(ind, request))
+		return false;
+	*active = request.mask;
+	return true;
 }
 
 /* The request is over: stopped, failed or withdrawn. An on retry has no request left. */

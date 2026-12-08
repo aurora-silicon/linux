@@ -19,6 +19,7 @@
 #include <linux/notifier.h>
 #include <linux/xarray.h>
 #include <linux/spinlock.h>
+#include <linux/wait.h>
 #include <linux/mux/consumer.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
@@ -661,6 +662,9 @@ struct dcp_camera_indicator {
 	struct dcp_ind_slot slot;
 	spinlock_t lock;
 	struct mutex ctl;
+	/* The stream owners hold these bits until capture has drained. */
+	unsigned int active_mask;
+	wait_queue_head_t presented;
 	struct delayed_work watch;
 	struct delayed_work fade;
 	struct work_struct resume;
