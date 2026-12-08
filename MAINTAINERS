@@ -2057,6 +2057,7 @@ M:	Janne Grunau <j@jannau.net>
 L:	dri-devel@lists.freedesktop.org
 S:	Maintained
 T:	git git://anongit.freedesktop.org/drm/drm-misc
+F:	Documentation/ABI/testing/sysfs-class-drm-apple-cutout
 F:	Documentation/ABI/testing/sysfs-driver-apple-dcp
 F:	Documentation/devicetree/bindings/display/apple,dcp-typec-routes.yaml
 F:	Documentation/gpu/apple-dcp-*.rst

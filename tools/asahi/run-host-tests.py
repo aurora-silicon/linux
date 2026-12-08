@@ -40,6 +40,7 @@ ASAHI = ROOT / 'tools/asahi'
 GPU = ROOT / 'tools/testing/selftests/drivers/gpu'
 APPLE = ROOT / 'tools/testing/selftests/drivers/apple'
 AVE_TESTS = ROOT / 'drivers/media/platform/apple/ave/tests'
+FWABI = ROOT / 'tools/aurora-fwabi'
 
 PASS = 'pass'
 KILL = 'kill'
@@ -100,6 +101,10 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('drop-fxp8-8',
                                    'drop-signed-shunt',
                                    'drop-pascal-plm-gate'), out()),
+    'nouveau-gp10x-pcie-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-gen5-speed-clamp',
+                                   'drop-gp100-ver-bit16',
+                                   'drop-pascal-chipset-gate'), out()),
     'xe-16k-nonposted-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('ring-ctl-page-size', 'guc-page-shift',
                                    'emit-pte-page-size', 'query-min-align-4k',
@@ -601,7 +606,7 @@ ASAHI_TESTS = {
     'g17-kill-pending-tests.py': [([], PASS)] + mutations('--mutation', ('page-word',), []),
     'g17-kill-route-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-executed-route', 'no-executed-input', 'kill-twice', 'executed-on-m5',
-                                   'unsafe-wait', 'guilty-waits-delay', 'no-guilty-input', 'owed-blocks-kill',
+                                   'unsafe-wait', 'guilty-waits-delay', 'no-guilty-input', 'owed-blocks-kill', 'quarantined-idle',
                                    'open-owed-skipped', 'post-latch-swallowed', 'close-pairs-only', 'reserve-fails-pass'), []),
     'g17-mcache-table-tests.py': [([], PASS)]
         + mutations('--mutation', ('render-table', 'fragment-writer', 'compute-dropped', 'compute-on-m5',
@@ -945,7 +950,10 @@ ASAHI_TESTS = {
                                    'pwren-before-prepare-regs',
                                    'drop-saved-committed-flag',
                                    'bad-smc-key-base',
-                                   'restore-perst-high-while-unpowered'), []),
+                                   'restore-perst-high-while-unpowered',
+                                   'pre-commit-port-quiesce',
+                                   'quiesce-after-perst',
+                                   'wrong-pme-turn-off-offset'), []),
     'pciec-policy-tests.py': [(out(), PASS)],
     'pmgr-bus-tests.py': [([], PASS)],
     'sep-suspend-errors-tests.py': [(out(), PASS)]
@@ -1021,7 +1029,8 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('smc-alarm-overlap', 'drop-pmu-irq', 'drop-rtc-aliases'),
                     out('--output') + ['--dtc', '{dtc}']),
     't8112-j473-sleep-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
-        + mutations('--mutation', ('drop-wake-reasons', 'drop-sleep-ssps', 'wrong-wake-bit'),
+        + mutations('--mutation', ('drop-wake-reasons', 'drop-sleep-ssps', 'wrong-wake-bit',
+                                   'drop-sleep-tested', 'drop-pcie-axi2af', 'drop-pmp-dart-dapf'),
                     out('--output') + ['--dtc', '{dtc}']),
     't8132-apcie-sleep-tests.py': [([], PASS)],
     't8132-display-gate-tests.py': [([], PASS)],
@@ -1095,6 +1104,27 @@ SUITES = [
     # This revision keeps every session stopped beside a running one.
     ('ave-recovery-old', AVE_TESTS, ['python3', '-I', '-B', 'run-recovery.py',
                                      '--ref', '2fd49a614f3deeb465e3a1378f963e476d52774c'], KILL),
+    # fwabi: firmware tables generated from facts files must equal the hand tables.
+    ('fwabi-ane-gen', FWABI, ['python3', '-I', '-B', 'ane-fw-gen-tests.py']),
+    ('fwabi-ane-gen-flip-pin', FWABI, ['python3', '-I', '-B', 'ane-fw-gen-tests.py', '--mutation', 'flip-pin'], KILL),
+    ('fwabi-ane-gen-drop-ce-env', FWABI, ['python3', '-I', '-B', 'ane-fw-gen-tests.py', '--mutation', 'drop-ce-env'], KILL),
+    ('fwabi-ane-gen-data-size', FWABI, ['python3', '-I', '-B', 'ane-fw-gen-tests.py', '--mutation', 'data-size'], KILL),
+    ('fwabi-ane-gen-text-dva', FWABI, ['python3', '-I', '-B', 'ane-fw-gen-tests.py', '--mutation', 'text-dva'], KILL),
+    ('fwabi-ave-gen', FWABI, ['python3', '-I', '-B', 'ave-fw-gen-tests.py']),
+    ('fwabi-ave-gen-flip-crc', FWABI, ['python3', '-I', '-B', 'ave-fw-gen-tests.py', '--mutation', 'flip-crc'], KILL),
+    ('fwabi-ave-gen-text-size', FWABI, ['python3', '-I', '-B', 'ave-fw-gen-tests.py', '--mutation', 'text-size'], KILL),
+    ('fwabi-ave-gen-data-size', FWABI, ['python3', '-I', '-B', 'ave-fw-gen-tests.py', '--mutation', 'data-size'], KILL),
+    ('fwabi-ave-gen-rename-build', FWABI, ['python3', '-I', '-B', 'ave-fw-gen-tests.py', '--mutation', 'rename-build'], KILL),
+    ('fwabi-dcp-gen', FWABI, ['python3', '-I', '-B', 'dcp-fw-gen-tests.py']),
+    ('fwabi-dcp-gen-drop-used', FWABI, ['python3', '-I', '-B', 'dcp-fw-gen-tests.py', '--mutation', 'drop-used'], KILL),
+    ('fwabi-dcp-gen-renumber', FWABI, ['python3', '-I', '-B', 'dcp-fw-gen-tests.py', '--mutation', 'renumber'], KILL),
+    ('fwabi-inventory', FWABI, ['python3', '-I', '-B', 'inventory-tests.py']),
+    ('fwabi-gpu-gen', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py']),
+    ('fwabi-gpu-gen-policy-size', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'policy-size'], KILL),
+    ('fwabi-gpu-gen-flip-word', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'flip-word'], KILL),
+    ('fwabi-gpu-gen-secondary-kind', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'secondary-kind'], KILL),
+    ('fwabi-gpu-gen-struct-size', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'struct-size'], KILL),
+    ('fwabi-gpu-gen-drop-entry', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'drop-entry'], KILL),
     ('ave-input', AVE_TESTS, ['python3', '-I', '-B', 'run-input.py']),
     ('ave-ipc', AVE_TESTS, ['python3', '-I', '-B', 'run-ipc.py']),
 ]

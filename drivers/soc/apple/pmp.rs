@@ -1349,10 +1349,12 @@ const HW_CFG_T8152: PmpHwConfig = PmpHwConfig {
 };
 
 /// T8112 (M2): the sleep engine reloads `__TEXT` from DRAM at the wake, and only `__DATA`
-/// (the ADT's second segment, offset 0x2f000, size 0x46000 on J413) has to be kept. When the
-/// boot loader supplies `apple,sram-keep`, both offset and size come from the DT instead.
+/// (the ADT's second segment: 0x2f000+0x46000 on 26.x, 0x37000+0x44000 on 27.2 per ADT
+/// `segment-ranges` and SRAM header word 0x234) has to be kept. When the boot loader supplies
+/// `apple,sram-keep`, both offset and size come from the DT instead.
 const HW_CFG_T8112: PmpHwConfig = PmpHwConfig {
     sram_backup: Some((0x2f000, 0x46000)),
+    sram_backup_data: true,
     confirm_ioreg_len: true,
     ..HW_CFG_DEFAULT
 };

@@ -243,6 +243,16 @@ static void dcp_firmware_27_pin_precedence(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test,
 			  apple_t8122_dcpext_v27_2_for_internal(&fx->ext_node, &fx->node));
 
+	/* The 27.2.1 (26B131) image speaks the same 27.2.0 protocol. */
+	fx->props[2].length = sizeof(APPLE_T8122_DCP_26B131_UUID);
+	fx->props[2].value = (void *)APPLE_T8122_DCP_26B131_UUID;
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_V_27_0);
+	KUNIT_EXPECT_TRUE(test,
+			  apple_t8122_dcpext_v27_2_for_internal(&fx->ext_node, &fx->node));
+	fx->props[2].length = sizeof(APPLE_T8122_DCP_26B123_UUID);
+	fx->props[2].value = (void *)APPLE_T8122_DCP_26B123_UUID;
+
 	/* T8122 external with mismatched version is terminally refused regardless of live tree. */
 	fx->ext_props[1].value = compat_27_0;
 	KUNIT_EXPECT_FALSE(test,
@@ -285,6 +295,16 @@ static void dcp_firmware_27_pin_precedence(struct kunit *test)
 		p[3].next = &p[4];
 		p[4].next = &p[5];
 		KUNIT_EXPECT_TRUE(test, apple_t6030_dcpext_v27_2(&ext6));
+
+		/* The 27.2.1 (26B131) image is admitted too; another SoC's is not. */
+		p[3].length = sizeof(APPLE_T6030_DCP_26B131_UUID);
+		p[3].value = (void *)APPLE_T6030_DCP_26B131_UUID;
+		KUNIT_EXPECT_TRUE(test, apple_t6030_dcpext_v27_2(&ext6));
+		p[3].length = sizeof(APPLE_T6031_DCP_26B131_UUID);
+		p[3].value = (void *)APPLE_T6031_DCP_26B131_UUID;
+		KUNIT_EXPECT_FALSE(test, apple_t6030_dcpext_v27_2(&ext6));
+		p[3].length = sizeof(APPLE_T6030_DCP_26B123_UUID);
+		p[3].value = (void *)APPLE_T6030_DCP_26B123_UUID;
 
 		/* Missing disp-0 window (older bootloader) is not native 27.2. */
 		p[4].length = sizeof(reg_names_only);
@@ -604,6 +624,10 @@ static void dcp_typec_routes_available_children(struct kunit *test)
 	struct device_node parent = {
 		.name = "dcp", .full_name = "dcp", .child = &routes,
 	};
+
+	of_node_init(&child);
+	of_node_init(&routes);
+	of_node_init(&parent);
 
 	/* Empty typec-routes container has no available route children. */
 	KUNIT_EXPECT_FALSE(test, dcp_has_available_typec_routes(&parent));
@@ -1601,3 +1625,4 @@ static struct kunit_suite dcp_firmware_suite = {
 };
 
 kunit_test_suite(dcp_firmware_suite);
+MODULE_IMPORT_NS("EXPORTED_FOR_KUNIT_TESTING");
