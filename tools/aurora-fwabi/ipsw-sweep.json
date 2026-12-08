@@ -1326,17 +1326,7 @@
    ],
    "file": "drivers/gpu/drm/asahi/g15/hw.rs",
    "kind": "gpu-sha256",
-   "name": "J514S B0 RTKit-2419.140.12 (maintained 14.x handoff)",
-   "value": "da26eccab1f8598da80c855eca916520406d1d0670f1d470e79bb9b02209db53",
-   "verdict": "LOADED"
-  },
-  {
-   "builds": [
-    "23H124"
-   ],
-   "file": "drivers/gpu/drm/asahi/g15/hw.rs",
-   "kind": "gpu-sha256",
-   "name": "J516S B0 RTKit-2419.140.12 (maintained 14.x handoff)",
+   "name": "T6030 B0 RTKit-2419.140.12 (maintained 14.x handoff)",
    "value": "da26eccab1f8598da80c855eca916520406d1d0670f1d470e79bb9b02209db53",
    "verdict": "LOADED"
   },
