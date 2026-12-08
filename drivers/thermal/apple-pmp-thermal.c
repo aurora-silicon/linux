@@ -462,7 +462,7 @@ static int apple_pmp_sample(bool cpus_idle)
 	struct apple_pmp_snapshot snapshot;
 	struct apple_pmp_cooling *cooling = &pmp_thermal.cooling;
 	long value = 0;
-	bool was_confirmed;
+	bool was_confirmed, die_idle, dark_fast;
 	unsigned int old_level, level, i;
 	int old_reason, channel = -1, ret, guard_ret;
 	const char *reason;
@@ -471,11 +471,12 @@ static int apple_pmp_sample(bool cpus_idle)
 	old_level = pmp_thermal.guard_level;
 	old_reason = cooling->reason;
 	ret = apple_pmp_sample_all(&snapshot, &value);
+	die_idle = apple_pmp_die_idle(cpus_idle, pmp_thermal.power_error,
+				      pmp_thermal.rail_mw[2]);
+	dark_fast = apple_pmp_dark_fast(ret, die_idle);
 	ret = apple_pmp_gated_hold_sample(&pmp_thermal.hold,
 					  snapshot.finished_ns, &value, ret,
-					  apple_pmp_die_idle(cpus_idle,
-							     pmp_thermal.power_error,
-							     pmp_thermal.rail_mw[2]));
+					  die_idle);
 	was_confirmed = pmp_thermal.critical.confirmed;
 	apple_pmp_confirmation_sample(&pmp_thermal.critical, value, ret,
 				      snapshot.finished_ns);
@@ -493,7 +494,8 @@ static int apple_pmp_sample(bool cpus_idle)
 				DIV_ROUND_UP(state * 8, cdev->max_state));
 	}
 	level = apple_pmp_cooling_level(cooling);
-	WRITE_ONCE(pmp_thermal.fast_poll, apple_pmp_cooling_fast(cooling, value, ret));
+	WRITE_ONCE(pmp_thermal.fast_poll,
+		   apple_pmp_cooling_fast(cooling, value, ret) || dark_fast);
 	/* Never release startup/fault protection with disabled or unbound cooling. */
 	if (!pmp_thermal.enabled)
 		level = 8;

@@ -72,7 +72,7 @@ impl Aliases {
         loop {
             // Descriptor aliases are read-only to GPU consumers; the canonical
             // firmware mapping remains writable for command state updates.
-            let global = object.map_range(
+            let global = object.map_range_highest(
                 alloc.uat.kernel_lower_vm(),
                 source.clone(),
                 range.clone(),
@@ -96,9 +96,9 @@ impl Aliases {
                         _global: global,
                     })
                 }
-                Err(error) if error == ENOSPC && end < range.end => {
+                Err(error) if error == ENOSPC && address > range.start => {
                     drop(global);
-                    range.start = end;
+                    range.end = address;
                 }
                 Err(error) => return Err(error),
             }

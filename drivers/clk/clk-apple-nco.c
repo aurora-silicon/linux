@@ -84,6 +84,7 @@ struct applnco_channel {
 
 	struct applnco_regs saved;	/* over a system sleep */
 	bool suspended;
+	struct applnco_regs hib_saved;	/* over a hibernation */
 };
 
 #define to_applnco_channel(_hw) container_of(_hw, struct applnco_channel, hw)
@@ -340,8 +341,53 @@ static int applnco_resume_early(struct device *dev)
 	return 0;
 }
 
+/*
+ * A cold boot resets the channels before a hibernation image is restored,
+ * while MCA and ASoC resume expecting an enabled channel to keep its divider
+ * and increments. Save them once the clock users are frozen and write them
+ * back when the restore went through a boot.
+ */
+static int applnco_freeze_noirq(struct device *dev)
+{
+	struct clk_hw_onecell_data *onecell_data = dev_get_drvdata(dev);
+	unsigned long flags;
+	unsigned int i;
+
+	for (i = 0; i < onecell_data->num; i++) {
+		struct applnco_channel *chan = to_applnco_channel(onecell_data->hws[i]);
+
+		spin_lock_irqsave(&chan->lock, flags);
+		applnco_read_regs(chan, &chan->hib_saved);
+		spin_unlock_irqrestore(&chan->lock, flags);
+	}
+
+	return 0;
+}
+
+static int applnco_restore_noirq(struct device *dev)
+{
+	struct clk_hw_onecell_data *onecell_data = dev_get_drvdata(dev);
+	unsigned long flags;
+	unsigned int i;
+
+	if (!pm_hibernate_restored_cold())
+		return 0;
+
+	for (i = 0; i < onecell_data->num; i++) {
+		struct applnco_channel *chan = to_applnco_channel(onecell_data->hws[i]);
+
+		spin_lock_irqsave(&chan->lock, flags);
+		applnco_write_regs(chan, &chan->hib_saved);
+		spin_unlock_irqrestore(&chan->lock, flags);
+	}
+
+	return 0;
+}
+
 static const struct dev_pm_ops applnco_pm_ops = {
 	LATE_SYSTEM_SLEEP_PM_OPS(applnco_suspend_late, applnco_resume_early)
+	.freeze_noirq = applnco_freeze_noirq,
+	.restore_noirq = applnco_restore_noirq,
 };
 
 static int applnco_probe(struct platform_device *pdev)

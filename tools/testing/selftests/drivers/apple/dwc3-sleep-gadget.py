@@ -105,9 +105,9 @@ struct dwc3_apple {
     long long sleep_stop_start, sleep_stop_end;
     struct completion sleep_stop_done;
     bool sleep_deep, core_active, core_exit_pending, reset_pending, shutting_down, sleep_dead;
-    bool sleep_role_pending, sleep_stopped, sleep_tunnel, sleep_in_place, sleep_restart, fixed_hub;
+    bool sleep_role_pending, sleep_stopped, sleep_stay_stopped, sleep_tunnel, sleep_in_place, sleep_restart, fixed_hub;
     bool host_only, dt_dis_u3_susphy, sleep_ddr, sleep_phy_pending, sleep_phy_wait, ss_retry;
-    bool sleep_gadget_off, sleep_syscore, sleep_t6050, ss_diag_only;
+    bool sleep_gadget_off, sleep_syscore, sleep_t6050, ss_diag_only, sleep_hibernate;
     unsigned sleep_guid;
     struct work_struct sleep_tunnel_work, sleep_stop_work;
     struct delayed_work sleep_start_work, hub_check;
@@ -469,7 +469,7 @@ def main():
     states = (root / "drivers/usb/dwc3/dwc3-apple-state.h").read_text()
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     program = PREAMBLE + block(states, "enum dwc3_apple_state {")
-    program += block(apple, "enum dwc3_apple_sleep_phase {")
+    program += block(states, "enum dwc3_apple_sleep_phase {")
     program += function(states, "dwc3_apple_state_for_role") + MOCKS
     for name in ["dwc3_gadget_pullup", "dwc3_err_recovery_work",
                  "dwc3_gadget_suspend", "dwc3_gadget_resume"]:

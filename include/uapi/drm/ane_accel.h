@@ -350,6 +350,10 @@ struct drm_ane_h16_buffer {
  * prefix of it, rounded up to whole pages; read for any surface, write for
  * an input. The pages stay valid until the mapping is gone, also after the
  * program closed; they are never given to another program before that.
+ *
+ * mmap() never waits for a parked engine to boot, for system sleep, or for
+ * contended session locks while holding the process mmap lock; it queues an
+ * asynchronous wake when parked and returns -EAGAIN so callers retry.
  */
 #define DRM_ANE_H16_MMAP_OFFSET(i)	((__u64)((i) + 1) << 32)
 
