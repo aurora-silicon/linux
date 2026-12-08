@@ -1033,6 +1033,9 @@ ASAHI_TESTS = {
     't6050-pmu-rtc-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
         + mutations('--mutation', ('smc-alarm-overlap', 'drop-pmu-irq', 'drop-rtc-aliases'),
                     out('--output') + ['--dtc', '{dtc}']),
+    't6000-j316s-sleep-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('drop-sleep-status', 'drop-pinctrl-skip', 'drop-hpm-ssps'),
+                    out('--output') + ['--dtc', '{dtc}']),
     't8112-j473-sleep-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
         + mutations('--mutation', ('drop-wake-reasons', 'drop-sleep-ssps', 'wrong-wake-bit',
                                    'drop-sleep-tested', 'drop-pcie-axi2af', 'drop-pmp-dart-dapf'),
