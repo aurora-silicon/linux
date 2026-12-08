@@ -9389,6 +9389,10 @@ static int apple_sleep_restore(struct device *dev)
 	if (!IS_ENABLED(CONFIG_APPLE_AURA_HIBERNATE))
 		return 0;
 
+	/* Same-boot test_resume or failed power-off: this boot's mailbox is still live. */
+	if (pm_hibernate_restored_cold() <= 0)
+		return 0;
+
 	ret = aura_hibernate_boot_chosen_u64("aurora,s2r-mailbox", &pa);
 	if (ret) {
 		dev_err(dev, "no S2R mailbox of this boot (%d): deep sleep off\n", ret);
