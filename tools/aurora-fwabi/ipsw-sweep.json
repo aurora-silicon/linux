@@ -15,7 +15,7 @@
   "26B8125": "27.2",
   "26C5035r": "27.3 beta 1"
  },
- "driver_ref": "b1c4e5c6",
+ "driver_ref": "586f9cd7",
  "gpu_abi": {
   "25G76": {
    "G16X": {
@@ -1118,6 +1118,16 @@
    "kind": "ave-crc",
    "name": "AVE_FW_TEXT_CRC_T6000_26B123",
    "value": "0x24812842",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
+    "22G74"
+   ],
+   "file": "drivers/media/platform/apple/ave/ave.h",
+   "kind": "ave-crc",
+   "name": "AVE_FW_TEXT_CRC_T6001_6070",
+   "value": "0x65d16c38",
    "verdict": "MATCH"
   },
   {
@@ -4973,7 +4983,7 @@
   ]
  },
  "note": "Values computed from Apple restore images and debug kits by the firmware-ABI ingest; traces/fwabi/20261208-ipsw-validation/README.md. Regenerate with the private sweep, do not hand-edit.",
- "run": "20261208",
+ "run": "20261209",
  "tables": {
   "iomfb_h17p.c:dcp_methods": [
    "25F84",
