@@ -8164,7 +8164,8 @@ static bool apple_pcie_s2r_reinit(struct apple_pcie *pcie);
 static void apple_pcie_hib_save(struct apple_pcie *pcie);
 static void apple_pcie_hib_arm_commit_pwren(struct apple_pcie *pcie);
 static void apple_pcie_hib_arm_commit_quiesce(struct apple_pcie *pcie);
-static void apple_pcie_hib_restore_noirq(struct apple_pcie *pcie, const char *what);
+static void apple_pcie_hib_restore_noirq(struct apple_pcie *pcie, const char *what,
+					 bool keep_fns);
 static void apple_pcie_hib_ports_up_noirq(struct apple_pcie *pcie);
 /*
  * The J716c radio drivers save PCI state without entering D3. The PCI core
@@ -8922,7 +8923,7 @@ static int apple_pcie_resume_noirq(struct device *dev)
 	if (!pcie->hw->tunneled) {
 		if (pcie->hib_saved) {
 			if (pm_resume_via_firmware()) {
-				apple_pcie_hib_restore_noirq(pcie, "S2R");
+				apple_pcie_hib_restore_noirq(pcie, "S2R", false);
 				if (pcie->hw->s2r_noirq)
 					apple_pcie_hib_ports_up_noirq(pcie);
 			} else {
@@ -10419,8 +10420,13 @@ warn:
 	return 0;
 }
 
-/* Before the PCI core restores the functions; nothing is written to a port in this phase. */
-static void apple_pcie_hib_restore_noirq(struct apple_pcie *pcie, const char *what)
+/*
+ * Before the PCI core restores the functions; nothing is written to a port in this phase.
+ * The cold ports' functions are kept for apple_pcie_ports_back() when it, and not the noirq
+ * phase, brings the ports back: always with @keep_fns, else unless the SoC does it in noirq.
+ */
+static void apple_pcie_hib_restore_noirq(struct apple_pcie *pcie, const char *what,
+					 bool keep_fns)
 {
 	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
 	struct apple_pcie_port *port;
@@ -10437,7 +10443,7 @@ static void apple_pcie_hib_restore_noirq(struct apple_pcie *pcie, const char *wh
 		dev_info(pcie->dev, "%s: %pOF lost its link, setting it up again\n",
 			 what, port->np);
 	}
-	if (cold && bridge->bus && !pcie->hw->s2r_noirq)
+	if (cold && bridge->bus && (keep_fns || !pcie->hw->s2r_noirq))
 		pci_walk_bus(bridge->bus, apple_pcie_hib_keep_fn, pcie);
 }
 
@@ -10767,7 +10773,12 @@ static int apple_pcie_hib_restore_bridge(struct apple_pcie_hib_fn *fn)
 	return 0;
 }
 
-static int apple_pcie_resume(struct device *dev)
+/*
+ * The ports a sleep or a hibernation restore found cold, as at probe, then their functions.
+ * @power_lost: the complex lost its power (a firmware sleep, or the boot that loaded the
+ * hibernation image); otherwise the registers are intact and only the interrupts reopen.
+ */
+static int apple_pcie_ports_back(struct device *dev, bool power_lost)
 {
 	struct apple_pcie *pcie = apple_pcie_lookup(dev);
 	struct apple_pcie_port *port;
@@ -10778,7 +10789,7 @@ static int apple_pcie_resume(struct device *dev)
 	if (!pcie->hib_saved)
 		return 0;
 	pcie->hib_saved = false;
-	if (!apple_pcie_s2r_reinit(pcie) || !pm_resume_via_firmware()) {
+	if (!apple_pcie_s2r_reinit(pcie) || !power_lost) {
 		list_for_each_entry(port, &pcie->ports, entry)
 			apple_pcie_port_enable_irq(port);
 		return 0;
@@ -10841,6 +10852,63 @@ static int apple_pcie_resume(struct device *dev)
 		port->hib_cold = false;
 	apple_pcie_hib_links_no_l1_2(pcie);
 	return 0;
+}
+
+static int apple_pcie_resume(struct device *dev)
+{
+	return apple_pcie_ports_back(dev, pm_resume_via_firmware());
+}
+
+/*
+ * Hibernation. The boot that loads the image can enter it before this host has probed:
+ * with resume= on the command line the image is found from the initramfs while this
+ * host still waits on its suppliers (J616s: ~0.45 s ahead of the probe, linux#5118).
+ * The conventional ports are then unpowered and untrained when the image's kernel
+ * restores their functions, and stay unreachable. The image keeps what the S2R path
+ * keeps, taken at the snapshot, and the restore brings the cold ports back as the S2R
+ * path does on SoCs that do it after the noirq phase: the PWREN GPIOs are the SMC's,
+ * whose session is restored only in the normal phase. Ports whose link is still up
+ * are left as they are.
+ */
+static int apple_pcie_freeze_noirq(struct device *dev)
+{
+	struct apple_pcie *pcie = apple_pcie_lookup(dev);
+
+	if (pcie && apple_pcie_s2r_reinit(pcie))
+		apple_pcie_hib_save(pcie);
+	return 0;
+}
+
+/* The image was written or could not be entered: the registers are intact. */
+static int apple_pcie_thaw_noirq(struct device *dev)
+{
+	struct apple_pcie *pcie = apple_pcie_lookup(dev);
+	struct apple_pcie_port *port;
+
+	if (!pcie || !pcie->hib_saved)
+		return 0;
+	pcie->hib_saved = false;
+	list_for_each_entry(port, &pcie->ports, entry)
+		apple_pcie_port_enable_irq(port);
+	return 0;
+}
+
+static int apple_pcie_restore_noirq(struct device *dev)
+{
+	struct apple_pcie *pcie = apple_pcie_lookup(dev);
+
+	if (pcie && pcie->hib_saved)
+		apple_pcie_hib_restore_noirq(pcie, "hibernation restore", true);
+	return 0;
+}
+
+static int apple_pcie_restore(struct device *dev)
+{
+	struct apple_pcie *pcie = apple_pcie_lookup(dev);
+
+	if (!pcie)
+		return 0;
+	return apple_pcie_ports_back(dev, true);
 }
 
 static int apple_pcie_l1ss_hold(struct apple_pcie *pcie)
@@ -11062,6 +11130,10 @@ static const struct dev_pm_ops apple_pcie_pm_ops = {
 	.resume_noirq = apple_pcie_resume_noirq,
 	.resume = apple_pcie_resume,
 	.resume_early = apple_pcie_resume_early,
+	.freeze_noirq = apple_pcie_freeze_noirq,
+	.thaw_noirq = apple_pcie_thaw_noirq,
+	.restore_noirq = apple_pcie_restore_noirq,
+	.restore = apple_pcie_restore,
 };
 
 static const struct of_device_id apple_pcie_of_match[] = {
