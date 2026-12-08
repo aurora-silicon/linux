@@ -87,6 +87,11 @@ static const u32 ane_t8132_power_words[] = {
 
 static const char * const ane_h17_reg_names[] = { "engine", "pmgr", "pwgate" };
 static const u32 ane_h17_reg_sizes[] = { 0x2000000, 0x18000, 0x34 };
+static const char * const ane_t8152_reg_names[] = {
+	"engine", "pmgr", "pwgate", "mailbox",
+};
+
+static const u32 ane_t8152_reg_sizes[] = { 0x2000000, 0x1c000, 0x34, 0x80 };
 
 /*
  * The measured TEXT of each staged firmware. A different build is refused
@@ -761,6 +766,96 @@ const struct ane_fw_platform ane_t8142_platform = {
 	.text_code_pin = ane_t8142_code_26a428,
 	.text_env = { { 0xbc280, 0x20 } },
 	.next_build = &ane_t8142_platform_26b123,
+};
+
+/*
+ * The M6 (T8152, J873g) ANE0: H18G engine ("iop-ane,ascwrap-v8", ane-type
+ * 0x310), exclave-assigned and preloaded by iBoot. ANE0_SYS sits at PMGR
+ * +0x9e0 (PSD service 30), ANE0_CPU at +0xc000, ANE0_TDBASE at +0xc020, and
+ * PWGATE at PMGR +0x27960 (+0xc request, +0x30 ack). The IPI/scratch block
+ * moves +0x20000 relative to H17 (scratch at +0x18a0024, doorbell +0x18a4000,
+ * irq_status +0x18ac000, irq_ack +0x18b0000), push telemetry sits at
+ * +0x19cc000, and IPCE bring-up is handled by firmware (no host CE step).
+ * Four Gen3 DARTs (revision 0x300) and three DAPF records.
+ */
+#define ANE_T8152_PLATFORM						\
+	.soc = 0x8152,							\
+	.chip_family = 18,						\
+	.ane_type = 0x310,						\
+	.hwx_subtype = 11,						\
+	.task_generation = 20,						\
+	.interrupt_count = 2,						\
+	.irq_role = ANE_FW_IRQ_CHANNELS,				\
+	.owner = ANE_FW_OWNER_EXCLAVE,					\
+	.reg_names = ane_t8152_reg_names,				\
+	.reg_sizes = ane_t8152_reg_sizes,				\
+	.reg_count = ARRAY_SIZE(ane_t8152_reg_names),			\
+	.wrapper = 0x1600000,						\
+	.mailbox = 0x1608000,						\
+	.scratch = 0x18a0024,						\
+	.doorbell = 0x18a4000,						\
+	.irq_status = 0x18ac000,					\
+	.irq_ack = 0x18b0000,						\
+	.stream_mask = BIT(0),						\
+	.boot_qualified = true,						\
+	.firmware_preloaded = true,					\
+	.safe_reset = false,						\
+	.exclave_mode_stop = true,					\
+	.macos_sleep = true,						\
+	.sleep_warm = false,						\
+	.pmgr_sys = 0x9e0,						\
+	.pmgr_cpu = 0xc000,						\
+	.pmgr_subblock = 0xc020,					\
+	.dart_compatible = "apple,t8152-ane-dart",			\
+	.dart_revision = 0x300,						\
+	.dart_count = 4,						\
+	.no_ce = true,							\
+	.cpu_with_sys = true,						\
+	.postoffice_mbox = true,					\
+	.cold_status = 0xa,						\
+	.telemetry_offset = 0x19cc000,					\
+	.dapf_count = 3
+
+/*
+ * The macOS 27.2 (26B123/26B131) stub's iBoot preloads TEXT 0xc0000 and DATA
+ * 0x2ac000, DATA at 0x100_000c_0000. Measured on J873g (mBoot-20457.41.3).
+ */
+static const u8 ane_t8152_text_26b123[] = {
+	0x04, 0xef, 0xc7, 0x47, 0x29, 0x1c, 0x6e, 0xa2,
+	0x38, 0xa6, 0xda, 0xcd, 0xc3, 0x43, 0xf0, 0xed,
+	0x62, 0x3a, 0xb0, 0x53, 0xea, 0x0f, 0x79, 0x78,
+	0xc5, 0x25, 0xdf, 0x24, 0xe0, 0x36, 0xb3, 0xb4,
+};
+
+static const struct ane_fw_platform ane_t8152_platform_26b123 = {
+	ANE_T8152_PLATFORM,
+	.build_name = "27.2 26B123",
+	.preload_dva = { 0x10000000000, 0x100000c0000 },
+	.preload_size = { 0xc0000, 0x2ac000 },
+	.text_pin = ane_t8152_text_26b123,
+};
+
+/*
+ * The macOS 27.0 (26A434) firmware (h18_ane0_fw_kirkland_j8xx): iBoot
+ * preloads TEXT 0xc4000 and DATA 0x2ac000, DATA at 0x100_000c_4000. The
+ * loader fills ce_env (0x4000 at 0xbcd00) and text_env (0x20 at 0xc0d00);
+ * the code pin is from the image with both zeroed.
+ */
+static const u8 ane_t8152_code_26a434[] = {
+	0xc1, 0x33, 0x35, 0x51, 0xd2, 0xeb, 0x80, 0xa0,
+	0xeb, 0xe2, 0x18, 0x47, 0xbc, 0x34, 0x50, 0x25,
+	0x6b, 0x6f, 0x9c, 0x2b, 0x72, 0xb7, 0xea, 0x33,
+	0xef, 0x9e, 0x41, 0x4a, 0x75, 0x3e, 0x0a, 0x44,
+};
+
+const struct ane_fw_platform ane_t8152_platform = {
+	ANE_T8152_PLATFORM,
+	.build_name = "27.0 26A434",
+	.preload_dva = { 0x10000000000, 0x100000c4000 },
+	.preload_size = { 0xc4000, 0x2ac000 },
+	.text_code_pin = ane_t8152_code_26a434,
+	.text_env = { { 0xbcd00, 0x4000 }, { 0xc0d00, 0x20 } },
+	.next_build = &ane_t8152_platform_26b123,
 };
 
 /*
