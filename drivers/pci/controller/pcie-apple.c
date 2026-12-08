@@ -319,6 +319,12 @@ struct hw_info {
 	 */
 	bool no_inc_mrrs;
 	/*
+	 * Clamp Max_Read_Request_Size on tunneled PCIe-C devices (bytes) and
+	 * prevent drivers from raising it afterward. T6050 PCIe-C advertises
+	 * 128B MPS and discrete GPUs over TB5 stall when issuing 512B reads.
+	 */
+	u16 max_mrrs;
+	/*
 	 * A firmware sleep takes the conventional ports' power: the noirq resume
 	 * sets them up again, after the PWREN GPIOs' provider and before the
 	 * functions behind them.
@@ -547,6 +553,7 @@ static const struct hw_info t6050_pciec_hw = {
 	.msimap_by_vector	= true,
 	.mps_timers		= true,
 	.s2idle_hold_domain	= true,
+	.max_mrrs		= 128,
 };
 
 /* T8142 shares this register layout, with its own three-cell AIC MSI slice. */
@@ -4944,6 +4951,39 @@ static int apple_pcie_tunnel_add_link(struct apple_pcie *pcie,
  * it unable to train, until the SoC is reset. The root port is added before
  * the bus behind it is scanned, so ASPM never enables L1 on its link.
  */
+/* PCIe Base Spec DEVCAP2/DEVCTL2 Completion Timeout Range C (1s - 3.5s) */
+#define APPLE_PCIE_DEVCAP2_CTO_RANGE_C	BIT(2)
+#define APPLE_PCIE_DEVCTL2_CTO_1S_3_5S	0x000a
+
+static void apple_pcie_tunnel_tune_dev(struct apple_pcie *pcie,
+				       struct pci_dev *pdev)
+{
+	u32 devcap2 = 0;
+
+	if (!pci_is_pcie(pdev))
+		return;
+
+	/*
+	 * Disable ASPM L0s and L1 across tunneled PCIe-C links (root port,
+	 * USB4/TB switches, and endpoints) to avoid link stalls and root-port
+	 * wedges across unplug or discrete GPU load transitions.
+	 */
+	pcie_aspm_remove_cap(pdev, PCI_EXP_LNKCAP_ASPM_L0S |
+			     PCI_EXP_LNKCAP_ASPM_L1);
+	pcie_capability_clear_word(pdev, PCI_EXP_LNKCTL, PCI_EXP_LNKCTL_ASPMC);
+
+	if (pcie->hw->max_mrrs)
+		pcie_set_readrq(pdev, pcie->hw->max_mrrs);
+
+	if (pci_pcie_type(pdev) == PCI_EXP_TYPE_ROOT_PORT) {
+		pcie_capability_read_dword(pdev, PCI_EXP_DEVCAP2, &devcap2);
+		if (devcap2 & APPLE_PCIE_DEVCAP2_CTO_RANGE_C)
+			pcie_capability_clear_and_set_word(pdev, PCI_EXP_DEVCTL2,
+							   PCI_EXP_DEVCTL2_COMP_TIMEOUT,
+							   APPLE_PCIE_DEVCTL2_CTO_1S_3_5S);
+	}
+}
+
 static int apple_pcie_tunnel_pci_notify(struct notifier_block *nb,
 					unsigned long action, void *data)
 {
@@ -4968,8 +5008,7 @@ static int apple_pcie_tunnel_pci_notify(struct notifier_block *nb,
 			break;
 		}
 		pm_runtime_get_noresume(&pdev->dev);
-		if (pci_pcie_type(pdev) == PCI_EXP_TYPE_ROOT_PORT)
-			pcie_aspm_remove_cap(pdev, PCI_EXP_LNKCAP_ASPM_L1);
+		apple_pcie_tunnel_tune_dev(pcie, pdev);
 		break;
 	case BUS_NOTIFY_DEL_DEVICE:
 		if (pcie->hw->adopt_link)
@@ -7088,7 +7127,7 @@ static int apple_pcie_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to attach power domains\n");
 
-	bridge->no_inc_mrrs = hw->no_inc_mrrs;
+	bridge->no_inc_mrrs = hw->no_inc_mrrs || hw->max_mrrs;
 	if (of_property_present(dev->of_node, "apple,managed-sids")) {
 		u32 ids[15];
 		int count = of_property_count_u32_elems(dev->of_node, "apple,managed-sids");
