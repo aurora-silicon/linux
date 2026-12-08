@@ -1996,6 +1996,30 @@ void apple_pmp_floor_gpu_activity(bool busy)
 }
 EXPORT_SYMBOL_GPL(apple_pmp_floor_gpu_activity);
 
+/**
+ * apple_pmp_floor_gpu_account() - credit a completed GPU utilization window
+ * @busy_ns: time spent busy in that window, in nanoseconds
+ *
+ * The legacy firmware supplies measured windows instead of submission edges.
+ * Credit only completed work so a missing sample cannot leave the GPU busy.
+ */
+void apple_pmp_floor_gpu_account(u64 busy_ns)
+{
+	struct pmp_floor *f;
+	unsigned long flags;
+
+	spin_lock_irqsave(&pmp_floor_gpu.lock, flags);
+	f = pmp_floor_gpu.wake;
+	if (f) {
+		pmp_floor_gpu.busy_ns += busy_ns;
+		if (pmp_floor_cancel_idle(f))
+			queue_delayed_work(system_freezable_power_efficient_wq, &f->work,
+					   msecs_to_jiffies(PMP_FLOOR_SAMPLE_MS));
+	}
+	spin_unlock_irqrestore(&pmp_floor_gpu.lock, flags);
+}
+EXPORT_SYMBOL_GPL(apple_pmp_floor_gpu_account);
+
 static u64 pmp_floor_gpu_busy_ns(u64 now, u64 *edges)
 {
 	unsigned long flags;

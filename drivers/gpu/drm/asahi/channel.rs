@@ -716,6 +716,10 @@ impl StatsChannel::ver {
                                 let busy = self.busy.utilization(timestamp.0, util);
                                 if busy != 0 {
                                     self.snap.busy_ns.fetch_add(busy, Ordering::Relaxed);
+                                    #[cfg(CONFIG_APPLE_PMP_REPORT)]
+                                    // SAFETY: credits a completed firmware sampling window;
+                                    // takes no reference to the device or channel.
+                                    unsafe { kernel::bindings::apple_pmp_floor_gpu_account(busy) };
                                 }
                             }
                             // No Utilization is sent while the GPU is off:
