@@ -16025,9 +16025,25 @@ MODULE_DEVICE_TABLE(of, of_match);
 
 bool apple_dcp_camera_indicator_unsupported(const struct device_node *np)
 {
-	const struct of_device_id *match = of_match_node(of_match, np);
+	struct platform_device *pdev;
+	struct apple_dcp *dcp;
+	bool unsupported = false;
 
-	return match && dcp_camera_indicator_unsupported(match->data);
+	if (!np)
+		return false;
+	pdev = of_find_device_by_node(np);
+	if (!pdev)
+		return false;
+
+	scoped_guard(device, &pdev->dev) {
+		if (pdev->dev.driver == &apple_platform_driver.driver) {
+			dcp = platform_get_drvdata(pdev);
+			unsupported = dcp && dcp_camera_indicator_unsupported(&dcp->hw);
+		}
+	}
+	put_device(&pdev->dev);
+
+	return unsupported;
 }
 EXPORT_SYMBOL_GPL(apple_dcp_camera_indicator_unsupported);
 

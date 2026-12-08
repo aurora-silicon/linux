@@ -84,13 +84,25 @@ int main(void)
     assert(dcp.swap.h17p.swap.swap_completed == dcp.swap.h17p.swap.swap_enabled);
     assert(old.fb[3] == &dot && dot.refs == 2);
     confirmed = &dot;
-    iomfb_scanout_complete_h17p(&dcp);
+    iomfb_scanout_complete_h17p(&dcp, true);
     assert(dcp.iomfb.scanout == &next && !dcp.iomfb.next_scanout);
     assert(!next.fb[3] && !dot.refs && !confirmed);
     assert(next.request.surf_null[3] && !(next.request.swap.swap_enabled & BIT(3)));
     assert(next.fb[0] == &desktop && desktop.refs == 1);
     assert(next.request.swap.swap_enabled == BIT(0));
 
+    /* An unshown completion still retires the old scanout. */
+    old = (struct iomfb_scanout_h17p) { .fb = { [3] = &dot } };
+    dot.refs = 1;
+    dcp.camera_ind.state.request.mask = BIT(0);
+    dcp.iomfb.next_scanout = &old;
+    dcp.swap.h17p.swap.swap_enabled = BIT(3);
+    dcp.swap.h17p.surf_null[3] = false;
+    iomfb_scanout_complete_h17p(&dcp, false);
+    assert(dcp.iomfb.scanout == &old && !dcp.iomfb.next_scanout);
+    assert(!desktop.refs && dot.refs == 1 && !confirmed);
+
+    dcp.iomfb.scanout = &next;
     /* A brightness or wake replay shares the retained scanout, with no next one. */
     dot.refs = 1;
     next.fb[3] = &dot;

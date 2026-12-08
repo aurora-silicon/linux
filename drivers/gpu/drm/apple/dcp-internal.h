@@ -1855,11 +1855,11 @@ const struct drm_edid *dcp_firmware_edid(struct apple_dcp *dcp, u64 *generation,
 					 u32 *defaults);
 
 void iomfb_prepare_indicator_h17p(struct apple_dcp *dcp);
-void iomfb_scanout_complete_h17p(struct apple_dcp *dcp);
+void iomfb_scanout_complete_h17p(struct apple_dcp *dcp, bool shown);
 void iomfb_present_backlight_h17p(struct apple_dcp *dcp);
 void iomfb_present_matrix_h17p(struct apple_dcp *dcp);
 bool iomfb_present_brightness_only_h17p(struct apple_dcp *dcp);
-bool iomfb_present_complete_h17p(struct apple_dcp *dcp);
+bool iomfb_present_complete_h17p(struct apple_dcp *dcp, bool shown);
 void iomfb_present_failed_h17p(struct apple_dcp *dcp);
 bool iomfb_retire_dropped_present_h17p(struct apple_dcp *dcp);
 bool iomfb_retire_stalled_present_h17p(struct apple_dcp *dcp);

@@ -1040,13 +1040,19 @@ static void isp_test_unconfigured_indicator_preserves_capture(struct kunit *test
 	KUNIT_EXPECT_FALSE(test, isp->capture_indicator_asserted);
 }
 
+static bool isp_test_indicator_profile_unsupported(struct apple_isp *isp)
+{
+	return true;
+}
+
 static void isp_test_unsupported_indicator_preserves_capture(struct kunit *test)
 {
 	struct apple_isp *isp = isp_test_indicator_alloc(test);
 	struct isp_test_indicator_trace trace = { .set_on_result = -EOPNOTSUPP };
 
-	isp->capture_indicator_unsupported = true;
 	test->priv = &trace;
+	kunit_activate_static_stub(test, apple_isp_indicator_unsupported,
+				   isp_test_indicator_profile_unsupported);
 	kunit_activate_static_stub(test, apple_isp_dcp_indicator_set,
 				   isp_test_indicator_set);
 	kunit_activate_static_stub(test, isp_cmd_ch_start, isp_test_fw_start);
