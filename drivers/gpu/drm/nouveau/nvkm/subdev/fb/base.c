@@ -320,11 +320,20 @@ nvkm_fb = {
 	.intr = nvkm_fb_intr,
 };
 
+static const struct nvkm_subdev_func
+nvkm_fb_nointr = {
+	.dtor = nvkm_fb_dtor,
+	.preinit = nvkm_fb_preinit,
+	.oneinit = nvkm_fb_oneinit,
+	.init = nvkm_fb_init,
+};
+
 int
 nvkm_fb_ctor(const struct nvkm_fb_func *func, struct nvkm_device *device,
 	     enum nvkm_subdev_type type, int inst, struct nvkm_fb *fb)
 {
-	nvkm_subdev_ctor(&nvkm_fb, device, type, inst, &fb->subdev);
+	nvkm_subdev_ctor(func->intr ? &nvkm_fb : &nvkm_fb_nointr,
+			 device, type, inst, &fb->subdev);
 	fb->func = func;
 	fb->tile.regions = fb->func->tile.regions;
 	fb->page = nvkm_longopt(device->cfgopt, "NvFbBigPage", fb->func->default_bigpage);

@@ -349,6 +349,34 @@
 
 	event_log_handler: event-log@350700000 {
 		compatible = "apple,t6030-event-log", "apple,soc-event-log";
+		/* ADT /arm-io/event-log-handler event-logs: <line reg offset> */
+		apple,event-logs = <0 0 0x380b8>,
+				   <0 0 0x76000>,
+				   <1 1 0x3c240>,
+				   <2 2 0x6c004>,
+				   <3 3 0x78000>,
+				   <4 4 0x3ff0>,
+				   <5 5 0x3ff0>,
+				   <6 6 0x3ff0>,
+				   <7 7 0x3ff0>,
+				   <8 8 0x3ff0>,
+				   <9 9 0xff0>,
+				   <10 10 0x2a00>,
+				   <11 11 0xff0>,
+				   <12 12 0x400c>,
+				   <13 13 0x400c>,
+				   <14 14 0x400c>,
+				   <15 15 0x3040>,
+				   <16 16 0x3040>,
+				   <17 17 0x3040>,
+				   <18 18 0x3fe0>,
+				   <19 19 0x3fe0>,
+				   <20 20 0x3fe0>,
+				   <21 21 0x1bfd0>,
+				   <22 22 0x3fe0>,
+				   <23 23 0xc25c>,
+				   <24 24 0xe00>,
+				   <25 25 0x1800>;
 		reg = <0x3 0x50700000 0x0 0xcc000>,
 		      <0x3 0x64280000 0x0 0x80000>,
 		      <0x3 0x50000000 0x0 0x70000>,
@@ -502,7 +530,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 577 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_ane_sys>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	ane_dart1: iommu@309810000 {
@@ -512,7 +540,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 577 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_ane_sys>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	ane_dart2: iommu@309820000 {
@@ -522,7 +550,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 577 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_ane_sys>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	/*
@@ -546,10 +574,11 @@
 	};
 
 	/*
-	 * H15 Neural Engine, ADT-derived only. The ADT's two ASC windows lie inside
-	 * "engine" and are not repeated. iBoot preloads the ANE firmware on T6030
-	 * the way it does on T8122, so the node marks itself preloaded; the driver
-	 * stays unqualified on T603x and refuses to start, logging the refusal.
+	 * H15 Neural Engine. The ADT's two ASC windows lie inside "engine" and
+	 * are not repeated. iBoot preloads the ANE firmware on T6030 the way
+	 * it does on T8122; the loader supplies per-boot physical reservations
+	 * and /chosen/apple,ane-cold-boot, while the ASC mailbox stays disabled
+	 * for the AP-direct backend.
 	 */
 	ane: ane@308000000 {
 		compatible = "apple,t6030-ane";
@@ -577,7 +606,7 @@
 				    /bits/ 64 <0x292468000 0x292468003>;
 		/* Default layout; the loader supplies per-boot physical reservations. */
 		apple,firmware-iovas = /bits/ 64 <0x10000000000 0x100000c8000>;
-		status = "disabled";
+		status = "okay";
 	};
 };
 

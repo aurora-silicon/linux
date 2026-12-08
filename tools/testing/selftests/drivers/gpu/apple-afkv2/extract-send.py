@@ -2,13 +2,28 @@
 # SPDX-License-Identifier: GPL-2.0-only OR MIT
 """Compile the real command sender against synthetic ring and DMA operations.
 
-Covers AFK-v2, legacy reply-length and compact EPIC requests.
+Covers AFK-v2, legacy reply-length and compact EPIC requests, and the repeat of
+a call the firmware has not read.
 """
 import pathlib
 import re
 import sys
 
 source = pathlib.Path(sys.argv[1]).read_text()
+
+
+header = pathlib.Path(sys.argv[1]).with_name("afk.h").read_text()
+
+
+def header_inline(name):
+    match = re.search(r"^static inline \w+ " + name + r"\([^;]*?\)\n\{", header, re.M)
+    if not match:
+        raise RuntimeError("production " + name + " not found in afk.h")
+    end, depth = match.end(), 1
+    while depth:
+        depth += (header[end] == "{") - (header[end] == "}")
+        end += 1
+    return header[match.start():end] + "\n"
 
 
 def function(pattern, what):
@@ -83,6 +98,7 @@ prefix = r'''
 #define DCP_FIRMWARE_V_14_7 2
 #define DCP_FIRMWARE_M4 3
 #define EPIC_SUBTYPE_STD_SERVICE 0xc0
+#define EPIC_SERVICE_CALL_MAGIC 0x69706378
 enum epic_type { EPIC_TYPE_NOTIFY = 0, EPIC_TYPE_COMMAND = 3, EPIC_TYPE_REPLY = 4 };
 enum epic_category {
  EPIC_CAT_REPORT = 0x00, EPIC_CAT_NOTIFY = 0x10,
@@ -98,23 +114,23 @@ struct epic_sub_hdr {
 struct epic_sub_hdr_h17p {
  u8 type, category; u16 flags; u32 tag;
 } __attribute__((packed));
-static inline u32 afk_ring_advance(u32 ptr, u32 bytes, u32 bufsz, u32 stride)
-{
- u32 next = roundup(ptr + bytes, stride);
- return next == bufsz ? 0 : next;
-}
+@@RING_HELPERS@@
 #define DECLARE_COMPLETION_ONSTACK(n) int n=0
 #define init_completion(p) (*(p)=0)
 #define msecs_to_jiffies(x) (x)
 #define wait_for_completion_timeout(p,t) ((void)(t),*(p))
 typedef u64 dma_addr_t;
 struct epic_cmd { u32 retcode; u64 rxbuf,txbuf; u32 rxlen,txlen; u8 rxcookie,txcookie; };
-struct cmd_info {
+struct epic_cmd_info {
  u16 tag; u8 type; size_t reply_length; void *rxbuf,*txbuf;
  dma_addr_t rxbuf_dma,txbuf_dma; size_t rxlen,txlen; u32 retcode;
  size_t reply_len; bool reply_len_valid;
- bool done,free_on_ack; int *completion;
+ bool done,free_on_ack,keep_on_abort; bool *aborted; int *completion; struct { u64 end; } tx[1];
 };
+/* A retry must leave tx_end alone while the first call's sender, who writes it unlocked, has the slot. */
+static bool retrying;
+static int tx_end_index(void) { assert(!retrying); return 0; }
+#define tx_end tx[tx_end_index()].end
 struct apple_dcp {
  void *dev; int fw_compat;
  bool quiescing,external,crashed,ext26,afk_tx_closed,afk_rx_failed;
@@ -132,25 +148,35 @@ struct apple_dcp_afkep {
  struct apple_dcp *dcp;
  bool wire_v2,inline_v2,compact,stopping,tx_paused,rx_paused,rx_failed;
  bool j516s_panel_service;
- int endpoint,lock,tx_lock; unsigned int tx_active; u16 qe_seq; u8 *command_tags;
+ int endpoint,lock,tx_lock; unsigned int tx_active; u16 qe_seq; u64 tx_published; u8 *command_tags;
  struct afk_ringbuffer txbfr,rxbfr; size_t ext26_command_bytes; unsigned int ext26_command_count;
 };
 struct ops { const char *name; };
+struct epic_service_call { u8 _pad0[2]; u16 group; u32 command,data_len,magic; u8 _pad1[48]; } __attribute__((packed));
 struct apple_epic_service {
  struct apple_dcp_afkep *ep; struct ops *ops; unsigned int channel; unsigned long cmd_map[1];
- int lock; unsigned int users; bool enabled,torndown; u8 cmd_tag; struct cmd_info cmds[16];
+ int lock; unsigned int users; bool enabled,torndown; u8 cmd_tag; struct epic_cmd_info cmds[16];
+ u8 last_slot;
 };
 static struct apple_epic_service *active;
 static struct apple_dcp_afkep *active_ep;
 static unsigned int frees, sends;
+static u64 last_doorbell;
 static int wire_fail, timeout, reply_status;
-static bool raw_doorbell_mode, inject_overflow_on_alloc, complete_before_doorbell_fail;
+static bool raw_doorbell_mode, inject_overflow_on_alloc, complete_before_doorbell_fail, abort_in_flight, abort_reply_recycle;
+static void *recycled_old_tx, *recycled_old_rx;
+static u64 recycled_new_tx_end;
+static u16 recycled_new_tag;
 static u32 tx_consumed_wptr;
 static size_t owned_reply_size=32888;
 /* Legacy replies can go through the real completer, as from the ring. */
 static bool real_reply;
 static u32 legacy_rxlen;
 static void afk_recv_handle_reply(struct apple_dcp_afkep *ep,u32 channel,u16 tag,void *payload,size_t payload_size);
+static int afk_send_command_timeout_len(struct apple_epic_service *service,u8 type,const void *payload,size_t payload_len,void *output,size_t output_len,u32 *retcode,unsigned int timeout_ms,size_t *received);
+/* The input of a call to retry from its own doorbell, before its sender has gone on. */
+static const u8 *retry;
+bool afk_service_call_ring_unread(struct apple_epic_service *s,u16 group,u32 command,const void *data,size_t len);
 /* Compact EPIC goes inline through the ring; this mock stands for that transport. */
 static bool compact_echo;
 static u32 compact_reply,compact_request;
@@ -185,12 +211,12 @@ static void *dma_alloc_coherent(void *dev,size_t n,dma_addr_t *address,int flags
 static void dma_free_coherent(void *dev,size_t n,void *p,dma_addr_t a)
 { (void)dev;(void)n;assert((uintptr_t)p==a);free(p);frees++; }
 static int bitmap_find_free_region(unsigned long *map,unsigned int n,int order)
-{ (void)n;(void)order;assert(!*map);*map=1;return 0; }
+{ assert(!order);for(unsigned int i=0;i<n;i++) if(!(*map&(1ul<<i))) { *map|=1ul<<i;return i; } return -1; }
 static void bitmap_release_region(unsigned long *map,int i,int order)
-{ (void)i;(void)order;*map=0; }
+{ (void)order;*map&=~(1ul<<i); }
 static void complete_active_command(struct apple_dcp_afkep *ep)
 {
- struct cmd_info *c=&active->cmds[0];
+ struct epic_cmd_info *c=&active->cmds[0];
  if(real_reply) {
   struct epic_cmd reply={.retcode=reply_status,.rxlen=legacy_rxlen};
   assert(!ep->wire_v2);
@@ -214,7 +240,39 @@ static int dcp_send_message_ret(struct apple_dcp *dcp,u8 endpoint,u64 message)
   assert(dcp->afk_tx_lock);
   if(!raw_doorbell_mode) assert(active_ep->tx_lock && active_ep->lock);
  }
- sends++;
+ sends++;last_doorbell=message;
+ if(retry) {
+  retrying=true;assert(!afk_service_call_ring_unread(active,8,8,retry,20));
+  retrying=false;retry=NULL;
+ }
+ if(abort_in_flight) {
+  struct epic_cmd_info *c=&active->cmds[0];
+  int *comp=c->completion;
+  abort_in_flight=false;
+  c->completion=NULL;
+  if(c->aborted) { *c->aborted=true; c->aborted=NULL; }
+  c->free_on_ack=!c->keep_on_abort;
+  complete(comp);
+  if(abort_reply_recycle) {
+   struct epic_cmd ans={0};
+   u8 req2[112]={0x5a}, rsp2[112]={0};
+   u32 st2=0;
+   abort_reply_recycle=false;
+   recycled_old_tx=c->txbuf;recycled_old_rx=c->rxbuf;
+   afk_recv_handle_reply(active_ep,active->channel,c->tag,&ans,sizeof(ans));
+   assert(!active->cmd_map[0]);
+   int saved_ep_lock=active_ep->lock, saved_dcp_lock=active_ep->dcp->afk_tx_lock;
+   active_ep->tx_lock=0;active_ep->lock=0;active_ep->dcp->afk_tx_lock=0;
+   timeout=1;
+   assert(afk_send_command_timeout_len(active,0xc0,req2,sizeof(req2),rsp2,sizeof(rsp2),&st2,1000,NULL)==-ETIMEDOUT);
+   timeout=0;
+   assert(active->cmd_map[0]==1);
+   recycled_new_tag=active->cmds[0].tag;
+   recycled_new_tx_end=active->cmds[0].tx_end;
+   active_ep->tx_lock=1;active_ep->lock=saved_ep_lock;active_ep->dcp->afk_tx_lock=saved_dcp_lock;
+  }
+  return 0;
+ }
  if(raw_doorbell_mode) return wire_fail;
 
  assert((message >> 48)==RBEP_SEND);
@@ -431,6 +489,172 @@ int main(void)
  assert(afk_send_epic(&ep,4,0,EPIC_TYPE_NOTIFY,EPIC_CAT_REPORT,AFKV2_OPEN,NULL,0)==-ENOSPC);
  assert(tx_wptr==panel_wptr);
  puts("PASS: v27 panel OPEN exception preserves the independent transmit gates");
+
+ /* The repeat of a call the firmware has not read only rings again. */
+ ep.wire_v2=ep.inline_v2=ep.tx_paused=ep.j516s_panel_service=false;
+ dcp.afk_tx_closed=dcp.afk_rx_failed=false;dcp.sleep_v27_closed=DCP_V27_TX_LIVE;
+ struct { struct epic_service_call call; u8 data[20]; u8 pad[28]; } low={0},high;
+ low.call=(struct epic_service_call){.group=8,.command=8,.data_len=32,.magic=EPIC_SERVICE_CALL_MAGIC};
+ high=low;high.data[16]=1;
+ u8 result[112];
+#define RING(group,command,input) afk_service_call_ring_unread(&s,group,command,(input).data,sizeof((input).data))
+#define SEND(input) afk_send_command_timeout_len(&s,0xc0,&(input),sizeof(input),result,sizeof(result),&status,1000,NULL)
+ assert(sizeof(low)==112 && !RING(8,8,low));
+ /* Delivered and timed out, then with its doorbell lost. */
+ for(int lost=0;lost<2;lost++) {
+  struct epic_cmd late={0};
+  tx_rptr=tx_wptr;wire_fail=lost?-ETIMEDOUT:0;retry=low.data;
+  assert(SEND(low)==-ETIMEDOUT && !retry && s.cmd_map[0] && tx_rptr!=tx_wptr);
+  wire_fail=0;
+  u32 queued=tx_wptr;unsigned int rung=sends;
+  for(int i=0;i<32;i++) assert(RING(8,8,low));
+  assert(sends==rung+32 && last_doorbell==((RBEP_SEND<<48)|queued));
+  assert(tx_wptr==queued && s.cmd_map[0]==1 && !ep.tx_active && !ep.tx_lock);
+  /* Another level or call is left to the sender. */
+  assert(!RING(8,8,high) && !RING(8,7,low) && !RING(0,8,low));
+  /* So is one the sender refuses, with its own error. */
+  ep.tx_paused=true;assert(!RING(8,8,low));ep.tx_paused=false;
+  ep.stopping=true;assert(!RING(8,8,low));ep.stopping=false;
+  dcp.quiescing=true;assert(!RING(8,8,low));dcp.quiescing=false;
+  dcp.crashed=true;assert(!RING(8,8,low));dcp.crashed=false;
+  dcp.sleep_v27_closed=DCP_V27_TX_REPLIES;assert(!RING(8,8,low));
+  dcp.sleep_v27_closed=DCP_V27_TX_PANEL_OPEN;assert(!RING(8,8,low));
+  dcp.sleep_v27_closed=DCP_V27_TX_LIVE;
+  ep.txbfr.ready=false;assert(!RING(8,8,low));ep.txbfr.ready=true;
+  s.enabled=false;assert(!RING(8,8,low));s.enabled=true;
+  ep.compact=true;assert(!RING(8,8,low));ep.compact=false;
+  /* Nor one its caller still waits for, or that is answered with the slot kept. */
+  int waiter=0;
+  s.cmds[0].completion=&waiter;assert(!RING(8,8,low));s.cmds[0].completion=NULL;
+  s.cmds[0].done=true;assert(!RING(8,8,low));s.cmds[0].done=false;
+  /* Read without an answer, or answered: the next one is sent. */
+  tx_rptr=tx_wptr;assert(!RING(8,8,low));tx_rptr=0;assert(tx_rptr!=tx_wptr && RING(8,8,low));
+  assert(sends==rung+33);
+  afk_recv_handle_reply(&ep,4,s.cmds[0].tag,&late,sizeof(late));
+  assert(!s.cmd_map[0] && !RING(8,8,low) && sends==rung+33);
+ }
+ /* Read without an answer, and the unread entry behind it is another's: the next one is sent. */
+#define OTHER() assert(!afk_send_epic(&ep,5,0,EPIC_TYPE_NOTIFY,EPIC_CAT_REPORT,1,note,sizeof(note)))
+ struct epic_cmd gone={0};u8 note[4]={0};
+ tx_rptr=tx_wptr;
+ assert(SEND(low)==-ETIMEDOUT && RING(8,8,low));
+ u32 behind=tx_wptr;
+ OTHER();
+ unsigned int before=sends;
+ assert(RING(8,8,low) && sends==before+1 && last_doorbell==((RBEP_SEND<<48)|tx_wptr));
+ tx_rptr=behind;
+ assert(tx_rptr!=tx_wptr && !RING(8,8,low) && sends==before+1);
+ /* Nor is the entry that comes to lie where it was, a lap of the ring later. */
+ for(u32 at=tx_wptr,lap=0;lap<sizeof(tx_ring_buf);at=tx_wptr) {
+  tx_rptr=tx_wptr;OTHER();
+  lap+=tx_wptr>at?tx_wptr-at:sizeof(tx_ring_buf)-at+tx_wptr;
+  assert(!RING(8,8,low));
+ }
+ assert(sends>before+1 && s.cmd_map[0]==1);
+ afk_recv_handle_reply(&ep,4,s.cmds[0].tag,&gone,sizeof(gone));
+ assert(!s.cmd_map[0]);
+ /* The same wherever in the ring the entries lie, around its end too. */
+ for(int i=0;i<64;i++) {
+  tx_rptr=tx_wptr;
+  assert(SEND(low)==-ETIMEDOUT);behind=tx_wptr;
+  assert(RING(8,8,low));
+  OTHER();
+  assert(RING(8,8,low));
+  tx_rptr=behind;assert(tx_rptr!=tx_wptr && !RING(8,8,low));
+  tx_rptr=tx_wptr;assert(!RING(8,8,low));
+  afk_recv_handle_reply(&ep,4,s.cmds[0].tag,&gone,sizeof(gone));
+  assert(!s.cmd_map[0]);
+ }
+ /* With both levels unread, only the one queued last is the port's: an edge is never swallowed. */
+ tx_rptr=tx_wptr;
+ assert(SEND(low)==-ETIMEDOUT && RING(8,8,low) && !RING(8,8,high));
+ assert(SEND(high)==-ETIMEDOUT && s.cmd_map[0]==3 && RING(8,8,high) && !RING(8,8,low));
+ assert(SEND(low)==-ETIMEDOUT && s.cmd_map[0]==7 && RING(8,8,low) && !RING(8,8,high));
+ /* The last one is answered: the one before it, the other level, is not taken for it. */
+ struct epic_cmd answer={0};
+ afk_recv_handle_reply(&ep,4,s.cmds[2].tag,&answer,sizeof(answer));
+ assert(s.cmd_map[0]==3 && !RING(8,8,low) && !RING(8,8,high));
+ for(int i=0;i<2;i++) afk_recv_handle_reply(&ep,4,s.cmds[i].tag,&answer,sizeof(answer));
+ assert(!s.cmd_map[0]);
+ /* An in-flight command aborted on channel supersede/teardown/unplug returns -ENODEV immediately
+  * and keeps its DMA buffers until a late reply releases them via free_on_ack. */
+ timeout=0;wire_fail=0;abort_in_flight=true;
+ unsigned int before_abort_frees=frees;
+ assert(SEND(low)==-ENODEV);
+ assert(frees==before_abort_frees && s.cmd_map[0]==1 && s.cmds[0].free_on_ack && !s.cmds[0].completion && !s.cmds[0].aborted);
+ afk_recv_handle_reply(&ep,4,s.cmds[0].tag,&answer,sizeof(answer));
+ assert(!s.cmd_map[0] && frees==before_abort_frees+2);
+ /* On ext26, an aborted command keeps its DMA buffers pinned (free_on_ack=false), but a matching
+  * reply still releases the command slot so 16+ aborts never exhaust cmd_map with -ENOSPC. */
+ dcp.ext26=true;
+ before_abort_frees=frees;
+ for(int i=0;i<MAX_PENDING_CMDS+1;i++) {
+  abort_in_flight=true;
+  assert(SEND(low)==-ENODEV);
+  assert(!dcp.crashed && frees==before_abort_frees && s.cmd_map[0]==1 && !s.cmds[0].free_on_ack && !s.cmds[0].completion);
+  void *kept_tx=s.cmds[0].txbuf,*kept_rx=s.cmds[0].rxbuf;
+  afk_recv_handle_reply(&ep,4,s.cmds[0].tag,&answer,sizeof(answer));
+  assert(!s.cmd_map[0] && frees==before_abort_frees);
+  /* Release mock backing allocations after verifying dma_free_coherent was not called. */
+  free(kept_tx);free(kept_rx);
+ }
+ /* If an aborted ext26 command receives a matching reply and its slot is recycled before the
+  * original sender returns from transport, the original sender must not overwrite the new
+  * occupant's tx_end metadata. */
+ abort_in_flight=true;abort_reply_recycle=true;
+ u64 pub_before_recycle=ep.tx_published;
+ assert(SEND(low)==-ENODEV);
+ assert(s.cmd_map[0]==1 && s.cmds[0].tag==recycled_new_tag);
+ assert(recycled_new_tx_end>pub_before_recycle && s.cmds[0].tx_end==recycled_new_tx_end);
+ free(recycled_old_tx);free(recycled_old_rx);
+ void *s2_tx=s.cmds[0].txbuf,*s2_rx=s.cmds[0].rxbuf;
+ afk_recv_handle_reply(&ep,4,recycled_new_tag,&answer,sizeof(answer));
+ assert(!s.cmd_map[0]);
+ free(s2_tx);free(s2_rx);
+ dcp.crashed=false;
+ dcp.ext26=false;
+ /* Same slot-recycle protection on non-ext26 (where free_on_ack frees both DMA and slot). */
+ before_abort_frees=frees;
+ abort_in_flight=true;abort_reply_recycle=true;
+ pub_before_recycle=ep.tx_published;
+ assert(SEND(low)==-ENODEV);
+ assert(frees==before_abort_frees+2 && s.cmd_map[0]==1 && s.cmds[0].tag==recycled_new_tag);
+ assert(recycled_new_tx_end>pub_before_recycle && s.cmds[0].tx_end==recycled_new_tx_end);
+ afk_recv_handle_reply(&ep,4,recycled_new_tag,&answer,sizeof(answer));
+ assert(!s.cmd_map[0] && frees==before_abort_frees+4);
+ /* Legacy TX accepts non-power-of-two strides; AFKv2 still requires power-of-two. */
+ u8 npot_ring_buf[0xc00]={0},npot_large[0x90]={0};
+ ep.wire_v2=false;ep.inline_v2=false;raw_doorbell_mode=true;
+ ep.txbfr.buf=npot_ring_buf;ep.txbfr.bufsz=sizeof(npot_ring_buf);ep.txbfr.stride=0xc0;
+ tx_rptr=0;tx_wptr=0;
+ assert(!afk_send_epic(&ep,5,0,EPIC_TYPE_NOTIFY,EPIC_CAT_REPORT,1,note,sizeof(note)));
+ assert(tx_wptr==0xc0);
+ /* One stride into a non-power-of-two ring must not fail alignment with -EPROTO. */
+ assert(!afk_send_epic(&ep,5,0,EPIC_TYPE_NOTIFY,EPIC_CAT_REPORT,1,note,sizeof(note)));
+ assert(tx_wptr==0x180);
+ /* Full wrap around end of ring reaches the space check (-ENOMEM), then succeeds when room opens. */
+ tx_rptr=0xc0;tx_wptr=0xb40;
+ assert(afk_send_epic(&ep,5,0,EPIC_TYPE_NOTIFY,EPIC_CAT_REPORT,1,npot_large,sizeof(npot_large))==-ENOMEM);
+ assert(tx_wptr==0xb40);
+ tx_rptr=0x240;tx_wptr=0xb40;
+ assert(!afk_send_epic(&ep,5,0,EPIC_TYPE_NOTIFY,EPIC_CAT_REPORT,1,npot_large,sizeof(npot_large)));
+ assert(tx_wptr==0x180);
+ /* Exact end-of-ring entry wraps wptr back to 0. */
+ tx_rptr=0x180;tx_wptr=0xb40;
+ assert(!afk_send_epic(&ep,5,0,EPIC_TYPE_NOTIFY,EPIC_CAT_REPORT,1,note,sizeof(note)));
+ assert(tx_wptr==0);
+ /* Misaligned pointers and zero stride still fail with -EPROTO. */
+ tx_rptr=0x40;tx_wptr=0;
+ assert(afk_send_epic(&ep,5,0,EPIC_TYPE_NOTIFY,EPIC_CAT_REPORT,1,note,sizeof(note))==-EPROTO);
+ tx_rptr=0;tx_wptr=0x80;
+ assert(afk_send_epic(&ep,5,0,EPIC_TYPE_NOTIFY,EPIC_CAT_REPORT,1,note,sizeof(note))==-EPROTO);
+ ep.txbfr.stride=0;tx_rptr=0;tx_wptr=0;
+ assert(afk_send_epic(&ep,5,0,EPIC_TYPE_NOTIFY,EPIC_CAT_REPORT,1,note,sizeof(note))==-EPROTO);
+ /* AFKv2 keeps its power-of-two stride constraint. */
+ ep.wire_v2=true;ep.txbfr.stride=0xc0;tx_rptr=0xc0;tx_wptr=0xc0;
+ assert(afk_send_epic(&ep,4,0,EPIC_TYPE_NOTIFY,EPIC_CAT_REPORT,AFKV2_OPEN,NULL,0)==-EPROTO);
+ puts("PASS: legacy non-power-of-two TX stride alignment accepted and AFKv2 power-of-two constraint preserved");
+ puts("PASS: the repeat of an unread call rings again and takes no second slot");
  puts("PASS: extracted production sender, transport boundary lock assertions, overflow injection, failed doorbell after publication, and ext26 budget");
 }
 '''
@@ -439,13 +663,20 @@ bodies = [function(r"static bool afk_send_may_sleep", "sleepability check"),
           function(r"static int afk_tx_admit_locked", "TX admission check"),
           function(r"static int afk_send_raw_locked", "locked doorbell helper"),
           function(r"static int afk_send_ret", "doorbell helper"),
+          function(r"static void afk_send", "control doorbell"),
+          function(r"static void afk_tx_published_locked", "TX publish count"),
           function(r"static int afk_send_epic_token", "EPIC ring sender"),
           function(r"static int afk_send_epic_published", "published EPIC sender"),
           function(r"int afk_send_epic", "EPIC sender"),
           function(r"static u32 afk_compact_next_status", "compact status allocator"),
           function(r"static u16 afk_command_tag", "interface tag allocator"),
+          function(r"bool afk_service_call_ring_unread", "unread call check"),
           function(r"static int afk_send_command_common", "command sender"),
           function(r"static int afk_send_command_timeout_len", "length-aware sender"),
           function(r"int afk_send_command_with_reply_len", "legacy reply-length sender"),
           function(r"static void afk_recv_handle_reply", "reply completer")]
+prefix = prefix.replace("@@RING_HELPERS@@",
+                        header_inline("afk_ring_advance") +
+                        header_inline("afk_ring_tx_has_space") +
+                        header_inline("afk_ring_ptrs_valid"))
 pathlib.Path(sys.argv[2]).write_text(prefix + "".join(bodies) + suffix)

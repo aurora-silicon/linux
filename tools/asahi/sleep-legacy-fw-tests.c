@@ -45,6 +45,7 @@ struct apple_sleep {
 	} display[1];
 	struct device_node *gpu_np;
 	void *apcie_phy_tunable;
+	bool gp_pcie_undescribed;
 };
 
 static unsigned int warn_count;

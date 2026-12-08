@@ -38,6 +38,7 @@ select:
           - apple,t6050-prores
           - apple,t8140-prores
           - apple,t8142-prores
+          - apple,t8152-prores
   required:
     - compatible
 
@@ -63,6 +64,7 @@ allOf:
               - apple,t8132-prores
               - apple,t6050-prores
               - apple,t8142-prores
+              - apple,t8152-prores
       required:
         - compatible
     then:
@@ -73,6 +75,7 @@ allOf:
                 - apple,t8132-prores
                 - apple,t6050-prores
                 - apple,t8142-prores
+                - apple,t8152-prores
             - const: apple,prores
 
         reg:

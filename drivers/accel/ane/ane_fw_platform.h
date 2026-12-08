@@ -50,6 +50,13 @@ struct ane_fw_platform {
 	/* Engine AXI2AF bridge register updates applied after CE bring-up at every power-up. */
 	const struct ane_fw_bridge_op *bridge_ops;
 	unsigned int bridge_op_count;
+	/*
+	 * The same for the optional "xl" window after the reg_count required
+	 * ones (T6050), applied after bridge_ops; xl_reg_size 0: no such window.
+	 */
+	const struct ane_fw_bridge_op *xl_bridge_ops;
+	unsigned int xl_bridge_op_count;
+	u32 xl_reg_size;
 	/* DART PARAMS3, the one DART register read before a table is chosen. */
 	u32 dart_params;
 	/* The DAPF bank: iommus entry that owns it, offset from its reg, size. */
@@ -71,6 +78,15 @@ struct ane_fw_platform {
 	u32 mailbox;
 	u32 scratch;
 	u32 doorbell;
+	/*
+	 * The doorbell a peer coprocessor's firmware rings (the ISP, see
+	 * <linux/soc/apple/ane.h>), in the engine window, and the value it
+	 * writes there. Zero without a peer endpoint.
+	 */
+	u32 peer_doorbell;
+	u32 peer_doorbell_value;
+	/* The mcache DSID for the peer networks' intermediate spill; 0 for none. */
+	u32 peer_spill_dsid;
 	u32 irq_status;
 	u32 irq_ack;
 	const u32 *power_words;

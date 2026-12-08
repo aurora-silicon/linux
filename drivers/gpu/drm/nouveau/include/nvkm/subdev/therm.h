@@ -64,6 +64,7 @@ struct nvkm_therm {
 	struct nvkm_alarm alarm;
 	spinlock_t lock;
 	struct nvbios_therm_trip_point *last_trip;
+	int last_eff_temp;
 	int mode;
 	int cstate;
 	int suspend;
@@ -101,6 +102,8 @@ struct nvkm_therm {
 
 int nvkm_therm_temp_get(struct nvkm_therm *);
 int nvkm_therm_fan_sense(struct nvkm_therm *);
+bool nvkm_therm_fan_hw_controlled(struct nvkm_therm *therm);
+bool nvkm_therm_fan_degraded(struct nvkm_therm *therm);
 int nvkm_therm_cstate(struct nvkm_therm *, int, int);
 void nvkm_therm_clkgate_init(struct nvkm_therm *,
 			     const struct nvkm_therm_clkgate_pack *);
