@@ -264,6 +264,7 @@ struct apple_dcp_typec_route;
 struct apple_dcp {
 	void *dev;
 	int fw_compat;
+	bool clamshell;
 	struct mutex tb_lock;
 	struct phy *phy;
 	struct mux_control *xbar;
@@ -305,6 +306,7 @@ struct apple_dcp_typec_port {
 	struct apple_dcp_typec_route *tb_last[2];
 	struct apple_dcp *split_dcp;
 	unsigned long tile_hint_deadline;
+	struct device_node *connector_np;
 	bool dp_wanted;
 	bool hpd;
 };
@@ -433,6 +435,7 @@ static void *to_platform_device(void *dev) { return dev; }
 static void dcp_tb_events_retire(struct apple_dcp *dcp) { (void)dcp; }
 static int dcp_ext_idle_wake(struct apple_dcp *dcp) { (void)dcp; return 0; }
 static void dcp_ext_idle_kick(struct apple_dcp *dcp) { (void)dcp; }
+static void dcp_clamshell_attached(struct apple_dcp *dcp, struct device_node *np) { (void)dcp; (void)np; }
 static void dcp_firmware_metadata_connection(struct apple_dcp *dcp, u64 g, bool b)
 { (void)dcp; (void)g; (void)b; }
 static int dcp_dptx_disconnect(struct apple_dcp *dcp, unsigned int p)

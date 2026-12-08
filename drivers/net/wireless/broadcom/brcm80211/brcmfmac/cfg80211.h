@@ -491,6 +491,7 @@ struct brcmf_cfg80211_info {
 	struct brcmu_d11inf d11inf;
 	struct brcmf_assoclist_le assoclist;
 	struct brcmf_cfg80211_wowl wowl;
+	bool radio_downed;
 	struct brcmf_pno_info *pno;
 	struct brcmf_ps_nap ps_nap;
 	u8 ac_priority[MAX_8021D_PRIO];

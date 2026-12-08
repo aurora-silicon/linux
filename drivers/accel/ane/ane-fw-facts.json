@@ -1,0 +1,48 @@
+{
+ "kind": "ane",
+ "comment": "ANE firmware facts per SoC and macOS build, computed from the restore image by fwabi (code pin = SHA-256 of TEXT with the env sections zeroed). tools/aurora-fwabi/ane-fw-gen.py turns this into C and checks it against ane_fw_platform.c.",
+ "builds": [
+  {
+   "soc": "t6050",
+   "build": "26b123",
+   "also": [
+    "26B131"
+   ],
+   "text_size": "0xbc000",
+   "data_size": "0x2b0000",
+   "text_dva": "0x10000000000",
+   "env": [
+    [
+     "0xb4f80",
+     "0x4000"
+    ],
+    [
+     "0xb8f80",
+     "0x20"
+    ]
+   ],
+   "code_pin": "9f3cc82b43c61680df6806471050c3d469d6947c6d7b9d845663ffe5891ac719"
+  },
+  {
+   "soc": "t8142",
+   "build": "26b123",
+   "also": [
+    "26B131"
+   ],
+   "text_size": "0xbc000",
+   "data_size": "0x2b0000",
+   "text_dva": "0x10000000000",
+   "env": [
+    [
+     "0xb4f80",
+     "0x4000"
+    ],
+    [
+     "0xb8f80",
+     "0x20"
+    ]
+   ],
+   "code_pin": "9b57486790ff41458e1d334634ed3653a4b4d3cdf443e2177d956d111da7f4c2"
+  }
+ ]
+}

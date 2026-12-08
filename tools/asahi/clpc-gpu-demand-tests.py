@@ -447,9 +447,10 @@ enum apple_clpc_rail { APPLE_CLPC_DCS, APPLE_CLPC_SOC, APPLE_CLPC_RAILS };
 struct apple_clpc_gpu {
  int lock; bool active; u64 updated_ns; u64 sequence;
  unsigned int busy; bool busy_valid; unsigned int level; unsigned long level_since;
- void *wake;
+ void *wake; unsigned int power_mw;
  unsigned long wake_delay;
 };
+#define WRITE_ONCE(x, v) ((x) = (v))
 struct apple_clpc_ane { int lock; bool active, pending; };
 #define spin_lock_irqsave(l, f) ((void)(l), (f) = 0)
 #define spin_unlock_irqrestore(l, f) ((void)(l), (void)(f))
@@ -504,6 +505,7 @@ struct apple_clpc {
  unsigned int low_power_khz;
  unsigned int low_power_mw;
  void *smc_np;
+ unsigned int nr_energy_regs;
  atomic_t idle_armed;
  struct apple_clpc_idle_timer *idle_timers;
  bool stopped;
