@@ -840,6 +840,8 @@ struct Firmware {
     hold: power::Hold,
     /// M5: host GPU power budget governor (Region C's budget word).
     governor: thermal::Governor,
+    /// M5: fast CLPC low-power target (status config `+0x12c`).
+    power_target: thermal::PowerTarget,
     registration_power_release_pending: bool,
     variant: &'static fw::Variant,
     queues: runtime::Registry,
@@ -1042,6 +1044,8 @@ impl Firmware {
         // preparations, or the sleep's commit: the firmware no longer runs, and its latched
         // effort must not keep the fans boosted.
         if !self.primary.running || power::Control::crashed(self) {
+            // No stale GPU power in CLPC's loop while the firmware is not running.
+            self.port.set_power_mw(0);
             return None;
         }
         let now = now_ns();
@@ -1056,13 +1060,18 @@ impl Firmware {
             self.governor.note_activity(now);
         }
         // The low-power profile's GPU power cap (CLPC), applied while the GPU is busy.
-        let cap = self.port.power_cap_mw();
+        let busy = thermal::requested() && self.governor.recent_activity(now);
+        let power = if busy { self.init.m5_gpu_power_mw().unwrap_or(0) } else { 0 };
+        self.port.set_power_mw(power);
+        let raw_cap = self.port.power_cap_mw();
+        let active_cap = if busy { raw_cap } else { 0 };
+        // Prefer the fast M5 status-config power target; fall back to Region C if absent.
+        let cap = if self.apply_power_target(active_cap) { 0 } else { raw_cap };
         // Without the budget controller (not requested, or the SoC die zone or its passive trip
         // gone) only the fan assistance and the cap run (FanBoost::apply). A budget the
         // controller left below the calibrated maximum (or the cap) goes back, and a failed write
         // is retried.
         if !thermal::enabled() {
-            let busy = thermal::requested() && self.governor.recent_activity(now);
             let cap = if busy { cap } else { 0 };
             if let Ok(current) = self.init.m5_power_budget() {
                 self.governor.set_maximum(current);
@@ -1070,14 +1079,13 @@ impl Firmware {
             if let Some(budget) = self.governor.restore_capped(cap) {
                 self.publish_budget(budget);
             }
-            let again = busy || fans || self.governor.pending();
+            let again = busy || fans || self.governor.pending() || self.power_target.pending();
             return Some((again, thermal::CpuAdvice::Release, busy));
         }
         let Ok(current) = self.init.m5_power_budget() else {
-            return Some((false, thermal::CpuAdvice::Release, false));
+            return Some((self.power_target.pending(), thermal::CpuAdvice::Release, false));
         };
         self.governor.set_maximum(current);
-        let power = self.init.m5_gpu_power_mw().unwrap_or(0);
         let clamped = self.init.m5_firmware_clamped().unwrap_or(false);
         let (publish, again) = self.governor.tick(temp_mc, power, clamped, cap, now);
         if let Some(budget) = publish {
@@ -1086,8 +1094,25 @@ impl Firmware {
         let advice = self.governor.cpu_advice(power, now);
         let want_fans = self.governor.fans_wanted(now);
         // Keep ticking while the fans are still boosted, so the hold can expire, and while a
-        // budget write is owed.
-        Some((again || fans || self.governor.pending(), advice, want_fans))
+        // budget or status-config target write is owed.
+        Some((
+            again || fans || self.governor.pending() || self.power_target.pending(),
+            advice,
+            want_fans,
+        ))
+    }
+
+    /// Publishes the fast M5 status-config power target when available; returns true if handled.
+    fn apply_power_target(&mut self, cap_mw: u32) -> bool {
+        let Ok(current) = self.init.m5_power_target() else {
+            return false;
+        };
+        if let Some((target_mw, reason)) = self.power_target.apply(cap_mw, current) {
+            if self.init.publish_m5_power_target(target_mw, reason).is_err() {
+                self.power_target.publish_failed();
+            }
+        }
+        true
     }
 
     /// Publishes a budget the governor returned; a failed write stays owed for the next step.
@@ -1097,14 +1122,24 @@ impl Firmware {
         }
     }
 
-    /// Restore the calibrated maximum budget (shutdown).
+    /// Restore the calibrated maximum budget and status-config power target (shutdown).
     fn governor_restore(&mut self) {
+        self.port.set_power_mw(0);
+        if let Ok(current) = self.init.m5_power_target() {
+            if let Some((target_mw, reason)) = self.power_target.restore(current) {
+                let _ = self.init.publish_m5_power_target(target_mw, reason);
+            }
+        }
         if let Some(budget) = self.governor.restore() {
             let _ = self.init.publish_m5_power_budget(budget);
         }
     }
 
     fn apply_effort(&mut self, effort: u32) -> Result {
+        // The power target is lazy (thermal::PowerTarget): a zero cap only restores a cap this
+        // driver put in, so leaving the low-power profile under load uncaps at once.
+        let cap = if effort == 0 { 0 } else { self.port.power_cap_mw() };
+        let _ = self.apply_power_target(cap);
         Self::apply_shared_effort(
             &self.primary.state.shared,
             &self.init,
@@ -2816,6 +2851,7 @@ impl Gpu {
                 effort: power::Effort::new(),
                 hold: power::Hold::new(),
                 governor: thermal::Governor::new(),
+                power_target: thermal::PowerTarget::new(),
                 registration_power_release_pending: false,
                 variant: shared.variant,
                 queues <- runtime::Registry::with_waiters(
@@ -3025,6 +3061,7 @@ impl Gpu {
                 effort: power::Effort::new(),
                 hold: power::Hold::new(),
                 governor: thermal::Governor::new(),
+                power_target: thermal::PowerTarget::new(),
                 registration_power_release_pending: false,
                 variant: shared.variant,
                 queues <- runtime::Registry::with_waiters(

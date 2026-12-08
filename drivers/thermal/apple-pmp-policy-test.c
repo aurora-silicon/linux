@@ -533,6 +533,29 @@ static void apple_pmp_test_dark_fast_gone(struct kunit *test)
 						     APPLE_PMP_DARK_FAST_NS));
 }
 
+static void apple_pmp_test_dark_fast_gpu_busy(struct kunit *test)
+{
+	bool idle_gpu = apple_pmp_die_idle(true, 0, 43);
+	bool busy_gpu = apple_pmp_die_idle(true, 0, 1630);
+	bool threshold_gpu = apple_pmp_die_idle(true, 0, APPLE_PMP_GPU_BUSY_MW);
+	bool stale_err = apple_pmp_die_idle(true, -ENODATA, 1630);
+	/* Inside the busy hold of a dark span, so idle stays on the slow cadence. */
+	const u64 real = 1000000000ULL;
+
+	/*
+	 * When CPUs are idle but a valid GPU rail reading meets or exceeds
+	 * APPLE_PMP_GPU_BUSY_MW, gated hold uses the 2 s busy cap, so dark
+	 * sampling must switch to the fast cadence rather than stay on the
+	 * 100 ms slow poll. A failed rail read keeps the stale value and does
+	 * not force fast dark polling.
+	 */
+	KUNIT_EXPECT_FALSE(test, apple_pmp_dark_fast(-ENODATA, idle_gpu, real, real));
+	KUNIT_EXPECT_TRUE(test, apple_pmp_dark_fast(-ENODATA, busy_gpu, real, real));
+	KUNIT_EXPECT_TRUE(test, apple_pmp_dark_fast(-ENODATA, threshold_gpu, real, real));
+	KUNIT_EXPECT_FALSE(test, apple_pmp_dark_fast(-ENODATA, stale_err, real, real));
+	KUNIT_EXPECT_FALSE(test, apple_pmp_dark_fast(0, busy_gpu, real, real));
+}
+
 static void apple_pmp_test_die_idle(struct kunit *test)
 {
 	/* An idle J773g's highest GPU rail reading, and one under a light GPU load. */
@@ -895,6 +918,7 @@ static struct kunit_case apple_pmp_policy_cases[] = {
 	KUNIT_CASE(apple_pmp_test_dark_fast),
 	KUNIT_CASE(apple_pmp_test_dark_fast_idle),
 	KUNIT_CASE(apple_pmp_test_dark_fast_gone),
+	KUNIT_CASE(apple_pmp_test_dark_fast_gpu_busy),
 	KUNIT_CASE(apple_pmp_test_die_idle),
 	KUNIT_CASE(apple_pmp_test_dark_idle_rate),
 	KUNIT_CASE(apple_pmp_test_cpu_idle_tracker),

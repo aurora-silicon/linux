@@ -462,7 +462,7 @@ static int apple_pmp_sample(bool cpus_idle)
 	struct apple_pmp_snapshot snapshot;
 	struct apple_pmp_cooling *cooling = &pmp_thermal.cooling;
 	long value = 0;
-	bool was_confirmed, dark_fast;
+	bool was_confirmed, die_idle, dark_fast;
 	unsigned int old_level, level, i;
 	int old_reason, channel = -1, ret, guard_ret;
 	const char *reason;
@@ -471,14 +471,13 @@ static int apple_pmp_sample(bool cpus_idle)
 	old_level = pmp_thermal.guard_level;
 	old_reason = cooling->reason;
 	ret = apple_pmp_sample_all(&snapshot, &value);
-	dark_fast = apple_pmp_dark_fast(ret, cpus_idle,
-					pmp_thermal.hold.dark_ns,
+	die_idle = apple_pmp_die_idle(cpus_idle, pmp_thermal.power_error,
+				      pmp_thermal.rail_mw[2]);
+	dark_fast = apple_pmp_dark_fast(ret, die_idle, pmp_thermal.hold.dark_ns,
 					snapshot.finished_ns);
 	ret = apple_pmp_gated_hold_sample(&pmp_thermal.hold,
 					  snapshot.finished_ns, &value, ret,
-					  apple_pmp_die_idle(cpus_idle,
-							     pmp_thermal.power_error,
-							     pmp_thermal.rail_mw[2]));
+					  die_idle);
 	was_confirmed = pmp_thermal.critical.confirmed;
 	apple_pmp_confirmation_sample(&pmp_thermal.critical, value, ret,
 				      snapshot.finished_ns);

@@ -284,7 +284,7 @@ static inline bool apple_pmp_fault_disable(const void *failed_reader,
  * A light load runs its cluster for only part of each slow period, and a load
  * with a matching period can keep every slow sample in the gated part until the
  * hold expires. Look for a real reading at the fast cadence while the sensors
- * are dark (@ret is the raw sample's) and the CPUs have work.
+ * are dark (@ret is the raw sample's) and the die is not idle (CPUs or GPU busy).
  *
  * An idle machine can publish its readings in bursts shorter than the slow
  * period, and a slow poll that keeps missing them reaches
