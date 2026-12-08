@@ -1,25 +1,86 @@
 #!/usr/bin/python3
-"""Exit successfully only when the enclave reports a physical fingerprint reader."""
+"""Exit successfully only when the enclave reports a physical fingerprint reader.
+
+GET_INFO's sensor field says whether the reader's SPI driver has bound. The
+first open of /dev/sep-bio starts Touch ID's bring-up, and at boot that open
+can return while the reader's probe is still in flight, so the field reads 0
+for a reader that binds a few milliseconds later. A single read then skipped
+aurora-sep-ready.service and fprintd on most boots.
+
+So a "no" from GET_INFO is final only once the driver has decided. Its
+diag/sensor_attach stays "unknown" until the attach-time bring-up has run,
+then reads "attached", "retrying" (the driver expects a reader and retries
+later) or "not-ready" (no reader, or every automatic bring-up fell short).
+While it is "unknown" this waits, for at most AURORA_SEP_SENSOR_WAIT seconds
+(default 15). A kernel without the attribute gets the single read.
+"""
 import fcntl
+import glob
 import os
 import struct
+import sys
+import time
 
 
 DEVICE = '/dev/sep-bio'
+SYSFS = os.environ.get('AURORA_SEP_SYSFS', '/sys/bus/platform/devices')
 # GET_INFO has the same 32-byte layout in v4 and v5. Reject unknown ABIs.
 INFO_VERSIONS = (4, 5)
 INFO_BYTES = 32
 # _IOR(0xB1, 0x01, struct sep_bio_info) from apple-sep.h.
 GET_INFO = (2 << 30) | (INFO_BYTES << 16) | (0xB1 << 8) | 0x01
+POLL_S = 0.1
+# The driver's verdicts once the attach-time bring-up has run.
+EXPECTS_READER = ('attached', 'retrying')
+NO_READER = ('not-ready',)
 
 
-def present(device=DEVICE):
+def wait_seconds():
+    try:
+        return max(0.0, float(os.environ.get('AURORA_SEP_SENSOR_WAIT', '15')))
+    except ValueError:
+        return 15.0
+
+
+def sensor_attach(sysfs=SYSFS):
+    """diag/sensor_attach, or None when this kernel does not have it."""
+    for path in sorted(glob.glob(os.path.join(sysfs, '*.sep', 'diag', 'sensor_attach'))):
+        try:
+            with open(path, encoding='ascii') as f:
+                return f.read().strip()
+        except OSError:
+            continue
+    return None
+
+
+def info(fd):
+    buf = bytearray(INFO_BYTES)
+    fcntl.ioctl(fd, GET_INFO, buf, True)
+    return struct.unpack_from('=II', buf)
+
+
+def present(device=DEVICE, sysfs=SYSFS, wait=None, clock=time.monotonic,
+            sleep=time.sleep):
+    deadline = clock() + (wait_seconds() if wait is None else wait)
     fd = os.open(device, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
     try:
-        info = bytearray(INFO_BYTES)
-        fcntl.ioctl(fd, GET_INFO, info, True)
-        version, sensor = struct.unpack_from('=II', info)
-        return version in INFO_VERSIONS and sensor == 1
+        while True:
+            version, sensor = info(fd)
+            if version not in INFO_VERSIONS:
+                return False
+            if sensor == 1:
+                return True
+            attach = sensor_attach(sysfs)
+            if attach is None or attach in NO_READER:
+                return False
+            if attach in EXPECTS_READER:
+                return True
+            if clock() >= deadline:
+                print('aurora-sep-sensor-present: the sensor bring-up had not '
+                      f'finished (sensor_attach {attach}); no reader assumed',
+                      file=sys.stderr)
+                return False
+            sleep(POLL_S)
     finally:
         os.close(fd)
 

@@ -1,7 +1,9 @@
 import importlib.machinery
 import importlib.util
 from pathlib import Path
+import os
 import struct
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -24,7 +26,7 @@ class SensorPresenceTests(unittest.TestCase):
         with patch.object(sensor_present.os, 'open', return_value=9), \
              patch.object(sensor_present.os, 'close') as close, \
              patch.object(sensor_present.fcntl, 'ioctl', side_effect=ioctl):
-            result = sensor_present.present('/dev/test-reader')
+            result = sensor_present.present('/dev/test-reader', sysfs='/nonexistent', wait=0)
         close.assert_called_once_with(9)
         return result
 
@@ -42,13 +44,84 @@ class SensorPresenceTests(unittest.TestCase):
              patch.object(sensor_present.os, 'close') as close, \
              patch.object(sensor_present.fcntl, 'ioctl', side_effect=OSError):
             with self.assertRaises(OSError):
-                sensor_present.present('/dev/test-reader')
+                sensor_present.present('/dev/test-reader', sysfs='/nonexistent', wait=0)
         close.assert_called_once_with(9)
 
     def test_missing_device_is_not_advertised(self):
         with patch.object(sensor_present.os, 'open', side_effect=FileNotFoundError):
             with self.assertRaises(FileNotFoundError):
-                sensor_present.present('/dev/missing')
+                sensor_present.present('/dev/missing', sysfs='/nonexistent', wait=0)
+
+
+class BringupRaceTests(unittest.TestCase):
+    """GET_INFO reads 0 until the reader's driver binds; diag/sensor_attach
+    says whether the driver has decided."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.diag = os.path.join(self.tmp.name, '2a0000000.sep', 'diag')
+        os.makedirs(self.diag)
+        self.now = 0.0
+
+    def attach(self, state):
+        with open(os.path.join(self.diag, 'sensor_attach'), 'w') as f:
+            f.write(state + '\n')
+
+    def run_probe(self, steps, wait=15):
+        """steps: (sensor, sensor_attach) per GET_INFO read; the last repeats."""
+        reads = []
+
+        def ioctl(fd, request, buffer, mutate):
+            i = min(len(reads), len(steps) - 1)
+            sensor, state = steps[i]
+            if state is not None:
+                self.attach(state)
+            reads.append(i)
+            struct.pack_into('=II', buffer, 0, 5, sensor)
+
+        def sleep(s):
+            self.now += s
+
+        with patch.object(sensor_present.os, 'open', return_value=9), \
+             patch.object(sensor_present.os, 'close'), \
+             patch.object(sensor_present.fcntl, 'ioctl', side_effect=ioctl):
+            result = sensor_present.present('/dev/test-reader', sysfs=self.tmp.name,
+                                            wait=wait, clock=lambda: self.now,
+                                            sleep=sleep)
+        return result, len(reads)
+
+    def test_reader_binding_during_the_check_is_present(self):
+        # The skipped J613 boots: 0 while the bring-up runs, then the reader binds.
+        result, n = self.run_probe([(0, 'unknown'), (0, 'unknown'), (1, 'attached')])
+        self.assertTrue(result)
+        self.assertEqual(n, 3)
+
+    def test_driver_expecting_a_reader_is_present(self):
+        result, _ = self.run_probe([(0, 'unknown'), (0, 'retrying')])
+        self.assertTrue(result)
+
+    def test_driver_verdict_without_a_reader_is_final(self):
+        result, n = self.run_probe([(0, 'not-ready')])
+        self.assertFalse(result)
+        self.assertEqual(n, 1)
+
+    def test_bringup_that_never_finishes_ends_at_the_bound(self):
+        with patch('sys.stderr'):
+            result, n = self.run_probe([(0, 'unknown')], wait=2)
+        self.assertFalse(result)
+        self.assertGreaterEqual(self.now, 2)
+        self.assertLess(n, 40)
+
+    def test_kernel_without_the_attribute_reads_once(self):
+        result, n = self.run_probe([(0, None)])
+        self.assertFalse(result)
+        self.assertEqual(n, 1)
+
+    def test_bound_reader_needs_no_attribute(self):
+        result, n = self.run_probe([(1, None)])
+        self.assertTrue(result)
+        self.assertEqual(n, 1)
 
 
 if __name__ == '__main__':
