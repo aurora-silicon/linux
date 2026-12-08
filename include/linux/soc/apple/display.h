@@ -104,11 +104,10 @@ static inline bool apple_t6041_dcpext_v27_2(const struct device_node *np)
 }
 
 /*
- * Software camera indicator (interim, not the secure indicator): a
- * kernel-owned overlay on the internal panel, requested best-effort by the
- * camera driver. set(true) returns 0 once the request is committed, without
- * waiting for the present; a square no present carries within 1 s is
- * withdrawn with a warning. The camera streams regardless of the answer.
+ * Gate internal camera capture on the kernel-owned indicator. set(true)
+ * succeeds only after the internal panel confirms its matching present.
+ * An unavailable panel or a timeout refuses capture. This software gate
+ * protects against userspace with a trusted kernel.
  */
 #if IS_ENABLED(CONFIG_DRM_APPLE)
 int apple_dcp_camera_indicator_set(struct device *dcp, bool on);

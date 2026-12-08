@@ -75,10 +75,13 @@ static void indicator_changes_capture_mix(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, all), 0);
 	dcp_ind_present_done(&ind, camera);
 	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_PENDING);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_confirmed(&ind, ind.request));
 	KUNIT_EXPECT_EQ(test, ind.level, 1);
 
 	mixed = ind.request;
 	dcp_ind_present_done(&ind, mixed);
+	KUNIT_EXPECT_TRUE(test, dcp_ind_confirmed(&ind, mixed));
+	KUNIT_EXPECT_FALSE(test, dcp_ind_confirmed(&ind, camera));
 	for (step = 1; step < DCP_IND_FADE_LEVELS; step++)
 		KUNIT_EXPECT_TRUE(test, dcp_ind_advance_fade(&ind));
 	KUNIT_EXPECT_EQ(test, ind.level, DCP_IND_FADE_LEVELS);
@@ -86,6 +89,7 @@ static void indicator_changes_capture_mix(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_HQ_MIC), 0);
 	dcp_ind_present_done(&ind, mixed);
 	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_PENDING);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_confirmed(&ind, mixed));
 	KUNIT_EXPECT_EQ(test, ind.level, DCP_IND_FADE_LEVELS);
 	KUNIT_EXPECT_FALSE(test, dcp_ind_advance_fade(&ind));
 	dcp_ind_present_done(&ind, ind.request);

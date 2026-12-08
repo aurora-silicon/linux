@@ -2,10 +2,9 @@
 /*
  * Software camera indicator: a kernel-owned swap layer on the internal panel.
  *
- * The camera driver asks for it before the first frame and drops it after the
- * last. Userspace has no plane, property or ioctl for it. Best effort: the
- * camera does not wait on the result. A software indicator, not the secure
- * one. See dcp-indicator.h.
+ * Firmware capture waits for the matching DCP present. Userspace has no
+ * plane, property or ioctl for this layer. The gate is kernel-enforced and
+ * protects against userspace with a trusted kernel.
  */
 #include <linux/jiffies.h>
 #include <linux/mutex.h>
@@ -47,6 +46,7 @@ int dcp_indicator_probe(struct apple_dcp *dcp)
 
 	spin_lock_init(&ci->lock);
 	mutex_init(&ci->ctl);
+	init_waitqueue_head(&ci->presented);
 	INIT_DELAYED_WORK(&ci->watch, dcp_indicator_watch);
 	INIT_DELAYED_WORK(&ci->fade, dcp_indicator_fade);
 	INIT_WORK(&ci->resume, dcp_indicator_resume);
@@ -431,8 +431,7 @@ static void dcp_indicator_retry(struct work_struct *work)
 
 /*
  * One second after a request, an indicator that no present has carried to the
- * panel is withdrawn and said so. Nothing waits for this: the camera streams
- * from the moment set(true) returns.
+ * panel is withdrawn. The capture gate shares this deadline.
  */
 static void dcp_indicator_watch(struct work_struct *work)
 {
@@ -547,16 +546,36 @@ static void dcp_indicator_resume(struct work_struct *work)
 		dev_warn(dcp->dev, "camera indicator not restored after a display rebind: %d\n", ret);
 }
 
-/*
- * Return when the request is submitted or queued. The camera does not wait
- * for the present that confirms the indicator. On stop, a pending flip defers
- * the removal to the work item.
- */
+/* ctl held. On stop, a pending flip defers removal to the work item. */
+static void dcp_indicator_stop(struct apple_dcp *dcp)
+{
+	struct dcp_camera_indicator *ci = &dcp->camera_ind;
+	bool fading;
+
+	cancel_delayed_work(&ci->watch);
+	scoped_guard(spinlock_irqsave, &ci->lock)
+		fading = dcp_ind_stop(&ci->state);
+	if (fading && ci->plane)
+		queue_delayed_work(system_percpu_wq, &ci->fade, IND_FADE_INTERVAL);
+	else if (ci->plane)
+		dcp_indicator_off(dcp);
+}
+
+static bool dcp_indicator_presented(struct dcp_camera_indicator *ci,
+				    struct dcp_ind_presentation request)
+{
+	guard(spinlock_irqsave)(&ci->lock);
+	return dcp_ind_confirmed(&ci->state, request);
+}
+
 int apple_dcp_camera_indicator_set(struct device *dev, bool on)
 {
+	struct dcp_ind_presentation request;
 	struct apple_dcp *dcp;
 	struct dcp_camera_indicator *ci;
-	bool fading;
+	unsigned long deadline, now;
+	long waited;
+	int ret;
 
 	/* The device lock keeps the DCP bound, and its state alive, for the call. */
 	guard(device)(dev);
@@ -568,20 +587,40 @@ int apple_dcp_camera_indicator_set(struct device *dev, bool on)
 	if (!ci->has_surf)
 		return on ? -ENODEV : 0;
 
-	guard(mutex)(&ci->ctl);
-	if (!on) {
-		cancel_delayed_work(&ci->watch);
-		scoped_guard(spinlock_irqsave, &ci->lock)
-			fading = dcp_ind_stop(&ci->state);
-		if (fading && ci->plane)
-			queue_delayed_work(system_percpu_wq, &ci->fade, IND_FADE_INTERVAL);
-		else if (ci->plane)
-			dcp_indicator_off(dcp);
-		return 0;
+	scoped_guard(mutex, &ci->ctl) {
+		if (!on) {
+			dcp_indicator_stop(dcp);
+			return 0;
+		}
+		if (!ci->plane)
+			return -ENODEV;
+		ret = dcp_indicator_request(dcp, DCP_PRIVACY_CAMERA);
+		if (ret)
+			return ret;
+		scoped_guard(spinlock_irqsave, &ci->lock) {
+			request = ci->state.request;
+			ret = ci->state.state == DCP_IND_OFF ? -ENODEV : 0;
+		}
+		if (ret) {
+			dcp_indicator_stop(dcp);
+			return ret;
+		}
+		deadline = ci->deadline;
 	}
-	if (!ci->plane)
-		return -ENODEV;
-	return dcp_indicator_request(dcp, DCP_PRIVACY_CAMERA);
+
+	/* Swap completion and a deferred commit must be able to take their locks. */
+	now = jiffies;
+	waited = wait_event_killable_timeout(ci->presented, dcp_indicator_presented(ci, request),
+					     time_after(deadline, now) ? deadline - now : 0);
+	if (waited > 0)
+		return 0;
+
+	guard(mutex)(&ci->ctl);
+	scoped_guard(spinlock_irqsave, &ci->lock)
+		ret = dcp_ind_same_presentation(ci->state.request, request);
+	if (ret)
+		dcp_indicator_stop(dcp);
+	return waited < 0 ? waited : -ETIMEDOUT;
 }
 EXPORT_SYMBOL_GPL(apple_dcp_camera_indicator_set);
 
@@ -603,6 +642,7 @@ static void dcp_indicator_swap_done_locked(struct apple_dcp *dcp,
 	dcp_ind_present_done(&ci->state, shown);
 	if (pending && ci->state.state == DCP_IND_LIT) {
 		trace_dcp_capture_indicator(dcp, shown.generation, shown.mask, true);
+		wake_up_all(&ci->presented);
 		if (ci->state.fade == DCP_IND_FADE_IN)
 			queue_delayed_work(system_percpu_wq, &ci->fade, IND_FADE_INTERVAL);
 	}

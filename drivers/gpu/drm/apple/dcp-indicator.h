@@ -2,10 +2,9 @@
 /*
  * Software camera indicator: pure state and policy.
  *
- * The kernel draws a camera outline on a swap layer that userspace cannot
- * address. It is best effort: the camera never waits on it and never
- * depends on it. It is NOT the secure indicator Apple's firmware draws
- * outside the OS: root who can run its own kernel defeats it.
+ * The kernel draws the capture outline on a swap layer that userspace cannot
+ * address. The software gate requires a confirmed present before capture.
+ * Its protection against userspace depends on a trusted kernel.
  */
 #ifndef DCP_INDICATOR_H
 #define DCP_INDICATOR_H
@@ -83,6 +82,12 @@ static inline void dcp_ind_present_done(struct dcp_indicator *ind,
 {
 	if (ind->state == DCP_IND_PENDING && dcp_ind_same_presentation(ind->request, shown))
 		ind->state = DCP_IND_LIT;
+}
+
+static inline bool dcp_ind_confirmed(const struct dcp_indicator *ind,
+				    struct dcp_ind_presentation request)
+{
+	return ind->state == DCP_IND_LIT && dcp_ind_same_presentation(ind->request, request);
 }
 
 /* The request is over: stopped, failed or withdrawn. An on retry has no request left. */
