@@ -122,6 +122,7 @@ static struct announce_test *announce_test_init(struct kunit *test)
 	INIT_DELAYED_WORK(&dcp->backlight.retry_work, announce_test_noop);
 	INIT_WORK(&dcp->external_stop_work, announce_test_noop);
 	INIT_DELAYED_WORK(&dcp->external_stop_retry_wq, announce_test_noop);
+	INIT_DELAYED_WORK(&dcp->swap_watchdog_wq, announce_test_noop);
 	INIT_WORK(&dcp->vblank_wq, announce_test_noop);
 	INIT_WORK(&dcp->dimensions_wq, announce_test_noop);
 	INIT_WORK(&dcp->tb_event_work, announce_test_noop);

@@ -282,6 +282,7 @@ struct hw_info {
 	u32 port_msiaddr_hi;
 	u32 port_refclk;
 	u32 port_perst;
+	u32 port_pme_turn_off;
 	u32 port_rid2sid;
 	u32 port_msimap;
 	u32 port_tunctrl;
@@ -333,6 +334,7 @@ static const struct hw_info t8103_hw = {
 	.port_msiaddr_hi	= 0,
 	.port_refclk		= PORT_REFCLK,
 	.port_perst		= PORT_PERST,
+	.port_pme_turn_off	= PORT_PME_TURN_OFF,
 	.port_rid2sid		= PORT_RID2SID,
 	.port_msimap		= 0,
 	.max_rid2sid		= 64,
@@ -635,6 +637,7 @@ struct apple_pcie {
 	struct device		*dev;
 	bool			t8122_native;
 	void __iomem            *base;
+	void __iomem		*axi2af;
 	void __iomem		*fabric_base;
 	void __iomem		*debug_base;
 	void __iomem		*intr2axi_base;
@@ -7120,6 +7123,16 @@ static int apple_pcie_probe(struct platform_device *pdev)
 	pcie->base = devm_platform_ioremap_resource(pdev, 1);
 	if (IS_ERR(pcie->base))
 		return PTR_ERR(pcie->base);
+	if (!pcie->hw->tunneled) {
+		struct resource *axi_res;
+
+		axi_res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "axi2af");
+		if (axi_res) {
+			pcie->axi2af = devm_ioremap_resource(dev, axi_res);
+			if (IS_ERR(pcie->axi2af))
+				return PTR_ERR(pcie->axi2af);
+		}
+	}
 	if (pcie->hw->tunneled) {
 		pcie->kernel_init =
 			!hw->tunnel_intr2axi &&
@@ -8150,6 +8163,7 @@ static void apple_pcie_neo_save_functions(struct apple_pcie *pcie);
 static bool apple_pcie_s2r_reinit(struct apple_pcie *pcie);
 static void apple_pcie_hib_save(struct apple_pcie *pcie);
 static void apple_pcie_hib_arm_commit_pwren(struct apple_pcie *pcie);
+static void apple_pcie_hib_arm_commit_quiesce(struct apple_pcie *pcie);
 static void apple_pcie_hib_restore_noirq(struct apple_pcie *pcie, const char *what);
 static void apple_pcie_hib_ports_up_noirq(struct apple_pcie *pcie);
 /*
@@ -8331,6 +8345,7 @@ static int apple_pcie_suspend_noirq(struct device *dev)
 		if (s2r_reinit) {
 			apple_pcie_hib_save(pcie);
 			apple_pcie_hib_arm_commit_pwren(pcie);
+			apple_pcie_hib_arm_commit_quiesce(pcie);
 		}
 		/*
 		 * Keep the host's power domains on across genpd noirq suspend
@@ -10317,6 +10332,38 @@ static void apple_pcie_hib_arm_commit_pwren(struct apple_pcie *pcie)
 			continue;
 		apple_sleep_pcie_pwren_arm(port->commit_perst_np,
 					   &port->commit_pwren);
+	}
+}
+
+/*
+ * Arm commit-only link L2 entry and port clock/PHY teardown for conventional
+ * reinit hosts whose DT declares the axi2af window. Performs no hardware
+ * writes in suspend_noirq so refused sleeps and pm_test=platform leave the
+ * root ports intact.
+ */
+static void apple_pcie_hib_arm_commit_quiesce(struct apple_pcie *pcie)
+{
+	struct apple_pcie_port *port;
+
+	if (!pcie->axi2af || !pcie->hw->port_pme_turn_off ||
+	    !pcie->hw->port_refclk)
+		return;
+
+	list_for_each_entry(port, &pcie->ports, entry) {
+		struct apple_sleep_pcie_port_quiesce desc = {
+			.port = port->base,
+			.phy = port->phy,
+			.axi2af = pcie->axi2af,
+			.port_idx = port->idx,
+			.pme_turn_off = pcie->hw->port_pme_turn_off,
+			.port_refclk = pcie->hw->port_refclk,
+			.port_perst = pcie->hw->port_perst,
+			.phy_lane_ctl = pcie->hw->phy_lane_ctl,
+		};
+
+		if (!port->hib_link_up || !port->base || !port->phy)
+			continue;
+		apple_sleep_pcie_port_quiesce_arm(&desc);
 	}
 }
 

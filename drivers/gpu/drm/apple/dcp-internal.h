@@ -1456,6 +1456,8 @@ struct apple_dcp {
 	unsigned notch_height;
 	/* The panel's notch rows (apple,notch-height), shown or not; 0: no notch. */
 	u32 notch_rows;
+	struct dcp_panel_cutout cutout;
+	bool camera_above_active_area;
 	/* Active rows of the full panel, notch rows included (from its modes). */
 	u32 notch_panel_rows;
 	/* enum dcp_notch_policy: the geometry asked for while a client owns the panel. */
