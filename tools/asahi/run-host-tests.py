@@ -91,6 +91,11 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('drop-hysteresis-deadband',
                                    'drop-sensor-err-failsafe',
                                    'drop-pmu-active-fallback'), out()),
+    'nouveau-gp10x-idle-mclk-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-disp-active-guard',
+                                   'drop-idle-hysteresis',
+                                   'drop-unpark-on-pin',
+                                   'unpark-while-busy'), out()),
     'xe-16k-nonposted-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('ring-ctl-page-size', 'guc-page-shift',
                                    'emit-pte-page-size', 'query-min-align-4k',
@@ -851,8 +856,7 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('every-count', 'sibling-only', 'compute-every-count',
                                    'hazard-every-count', 'count-ignored', 'idle-siblings-promoted',
                                    'no-count', 'compute-dropped', 'hazard-dropped',
-                                   'render-dropped', 'render-several-only', 'own-pair-promoted',
-                                   'own-pair-untyped-dropped', 'own-pair-hazard-promoted',
+                                   'render-dropped', 'render-several-only', 'own-pair-dropped',
                                    'undrained-promoted'), []),
     'g17-render-depth-tests.py': [([], PASS)]
         + mutations('--mutation', ('global-forgive-64', 'm5-stuck-32'), []),

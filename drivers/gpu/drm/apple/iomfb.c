@@ -947,6 +947,40 @@ void iomfb_reset_transport(struct apple_dcp *dcp)
 	iomfb_channels_idle_wake(dcp);
 }
 
+/*
+ * The call stacks of a firmware without the queue, emptied before it starts again, with its
+ * mailbox off. A call the last session left unanswered would stay on its channel: every
+ * command after it then goes out on the callback context (dcp_call_context()), and an ack
+ * can be paired with a slot whose record is gone. Its callback is not run, as that may send
+ * the next call of a sequence: what waited for it has timed out, and its cookie is not
+ * released.
+ */
+void iomfb_channels_reset(struct apple_dcp *dcp)
+{
+	struct dcp_channel *channels[] = {
+		&dcp->ch_cmd, &dcp->ch_oobcmd, &dcp->ch_cb,
+		&dcp->ch_oobcb, &dcp->ch_async, &dcp->ch_oobasync,
+	};
+	unsigned int i, dropped = 0;
+
+	if (iomfb_uses_queue(dcp))
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(channels); i++) {
+		struct dcp_channel *ch = channels[i];
+
+		dropped += ch->depth;
+		memset(ch->callbacks, 0, sizeof(ch->callbacks));
+		memset(ch->cookies, 0, sizeof(ch->cookies));
+		memset(ch->output, 0, sizeof(ch->output));
+		WRITE_ONCE(ch->depth, 0);
+		ch->warned_busy = false;
+	}
+	if (dropped)
+		dev_warn(dcp->dev, "%u calls the firmware never answered dropped at its restart\n",
+			 dropped);
+}
+
 void iomfb_queue_stop(struct apple_dcp *dcp)
 {
 	struct iomfb_callback *item;
@@ -4071,6 +4105,13 @@ static void dcpep_handle_ack(struct apple_dcp *dcp, enum dcp_context_id context)
 		dev_warn(dcp->dev, "ignoring ack on idle context %X\n", context);
 		return;
 	}
+	/* Its slot would be past the call stack. */
+	if (ch->depth > DCP_MAX_CALL_DEPTH) {
+		dev_err(dcp->dev, "call stack of context %X is %u deep: ack dropped\n",
+			context, ch->depth);
+		WRITE_ONCE(dcp->crashed, true);
+		return;
+	}
 
 	dcp_pop_depth(&ch->depth);
 	iomfb_channels_idle_wake(dcp);
@@ -4083,6 +4124,17 @@ static void dcpep_handle_ack(struct apple_dcp *dcp, enum dcp_context_id context)
 	ch->callbacks[ch->depth] = NULL;
 	ch->cookies[ch->depth] = NULL;
 	ch->output[ch->depth] = NULL;
+
+	/*
+	 * dcp_push() saves a record's address with every command: this slot holds none.
+	 * A callback it still has is run without an output, as for a corrupt record below.
+	 */
+	if (!out) {
+		dev_warn(dcp->dev, "ack for an empty call slot on context %X\n", context);
+		if (cb)
+			cb(dcp, NULL, cookie);
+		return;
+	}
 
 	/*
 	 * An ack completes the innermost pending command on its context.  The

@@ -73,10 +73,10 @@ struct brcmf_if { struct brcmf_cfg80211_vif *vif; struct brcmf_pub *drvr; struct
 struct device { void *data; };
 struct pci_dev { struct device dev; int irq; bool state_saved; unsigned short device; };
 struct brcmf_pciedev_info { bool mbdata_completed, intr, ready, timer, sleep_reset_blocked, setup_complete;
- bool reset_wanted;
+ bool setup_failed, reset_wanted;
  bool wowl_irq, wowl_enabled, irq_wake_enabled, wowl_sleeping, fwseed, s2idle_d0, s2idle_l1_suppressed;
  bool irq_allocated, unmasked, d3_suspended, have_msi, wowl_deep, wowl_deep_hot;
- int state, mbdata_resp_wait; struct { u32 ramsize; } *ci; struct pci_dev *pdev;
+ int state, setup_wait, mbdata_resp_wait; struct { u32 ramsize; } *ci; struct pci_dev *pdev;
  struct { u32 tcm_base_address; } shared;
  struct { int intmask, mailboxmask, mailboxint; } *reginfo; };
 struct pcie_priv { struct brcmf_pciedev_info *devinfo; };
@@ -733,7 +733,7 @@ for(int up=0;up<2;up++)for(int fail=0;fail<2;fail++) {
   * the second suspend must still see wowl_deep_relay and configure WoWLAN. */
  {
   static struct cfg80211_wowlan magic={.magic_pkt=true};
-  reset();vif_up=true;devinfo.wowl_irq=true;wakeup_enabled=true;relayed=true;
+  reset();vif_up=true;devinfo.wowl_irq=true;devinfo.wowl_deep_hot=true;wakeup_enabled=true;relayed=true;
   bus.wowl_s2idle_only=true;feats=BIT(BRCMF_FEAT_WOWL);
   pm_suspend_target_state=PM_SUSPEND_ON;
   for(int cycle=0;cycle<2;cycle++) {
