@@ -182,6 +182,7 @@ typedef int spinlock_t;
 #define spin_lock_irqsave(l, f) do { (void)(l); (f) = 0; } while (0)
 #define spin_unlock_irqrestore(l, f) do { (void)(l); (void)(f); } while (0)
 static void schedule_work(struct work_struct *w) { w->queued++; }
+static void wake_up_all(unsigned int *wakeups) { (*wakeups)++; }
 struct dcp_swap_rec {
     u32 swap_enabled, swap_completed, bg_color;
     u32 bl_unk, bl_value, bl_update;
@@ -203,6 +204,7 @@ struct apple_dcp {
         spinlock_t lock;
         struct work_struct resume;
         struct delayed_work fade;
+        unsigned int presented;
         struct drm_plane *plane;
         u32 surf;
         bool has_surf;
@@ -271,6 +273,7 @@ int main(void)
     dcp_report_swap_complete(&dcp, 1, 0, true);
     assert(dcp.camera_ind.state.state == DCP_IND_PENDING);
     assert(!dcp.camera_ind.slot.presented.mask);
+    assert(dcp.camera_ind.presented == 0);
     assert(dcp.page_flips == 1);
 
     /* Present carrying indicator fb on slot 3 confirms DCP_IND_LIT. */
@@ -281,6 +284,7 @@ int main(void)
     assert(dcp_ind_same_presentation(dcp.camera_ind.slot.presented,
                                      indicator.presentation));
     assert(dcp.page_flips == 2);
+    assert(dcp.camera_ind.presented == 1);
     assert(dcp.camera_ind.fade.queued == 1);
 
     /* An untouched primary flip keeps the presented indicator stamp. */
