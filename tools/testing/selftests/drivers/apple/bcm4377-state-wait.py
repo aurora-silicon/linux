@@ -18,7 +18,7 @@ def recovery_program(source):
 #include <string.h>
 #include <errno.h>
 struct pci_dev { unsigned refs; bool locked; };
-struct work_struct { unsigned unused; };
+struct work_struct { bool pending; };
 struct bcm4377_hw { bool disable_aspm; unsigned long bar2_offset; };
 struct ring_state { unsigned value; };
 struct hci_dev;
@@ -29,8 +29,10 @@ struct bcm4377_data {
     struct hci_dev *hdev;
     const struct bcm4377_hw *hw;
     char *bar2;
-    bool needs_reset, own_reset, rom_ready, reset_with_pci_lock;
+    bool needs_reset, own_reset, rom_ready, reset_with_pci_lock, unquiesce_pending;
     unsigned bootstage, rti_status;
+    struct work_struct power_lost_work;
+    bool power_lost_booting;
     struct bcm4377_reset_work *rebind_work;
     struct ring_state *ring_state;
     struct { unsigned generation,n_entries,head;unsigned long msgids[1];unsigned *events; } control_h2d_ring;
@@ -39,17 +41,26 @@ struct bcm4377_data {
 struct hci_dev { struct bcm4377_data *data; bool setup; };
 static unsigned queued, errors, pci_resets, irq_disables, irq_enables, boots, bar2_bootstage;
 static int reset_error;
+static unsigned warnings;
 static void *bcm4377_reset_wq = (void *)1;
 static struct bcm4377_reset_work rebind;
 static struct bcm4377_data *resetting;
 #define BCM4377_BAR2_BOOTSTAGE 0x2004UL
 #define HCI_SETUP 1
 static unsigned ioread32(const void *addr) { assert(addr==resetting->bar2+resetting->hw->bar2_offset+BCM4377_BAR2_BOOTSTAGE);return bar2_bootstage; }
+#define work_pending(work) ((work)->pending)
 #define hci_get_drvdata(hdev) ((hdev)->data)
 #define hci_dev_test_flag(hdev,flag) ((void)(flag),(hdev)->setup)
 #define test_and_set_bit(bit,p) ({ unsigned long mask=1UL<<(bit); bool old=*(p)&mask; *(p)|=mask; old; })
 #define xchg(ptr, value) ({ __typeof__(*(ptr)) old = *(ptr); *(ptr) = (value); old; })
 static void bt_dev_err(struct hci_dev *h,const char *fmt,...) { assert(h && h->data->hdev==h && fmt);errors++; }
+/* A restore from hibernation rebinds without an error. */
+static void bt_dev_info(struct hci_dev *h, const char *fmt, ...) { assert(h && h->data->hdev == h && fmt); }
+static void bt_dev_warn(struct hci_dev *h, const char *fmt, ...)
+{
+    assert(h && h->data->hdev == h && fmt);
+    warnings++;
+}
 static struct pci_dev *pci_dev_get(struct pci_dev *p) { p->refs++;return p; }
 static void queue_work(void *q, struct work_struct *w)
 {
@@ -100,6 +111,14 @@ int main(void)
     bcm4377_hci_reset(&h);
     assert(!queued && !errors && b.rebind_work == &rebind);
     h.setup = false;
+    b.power_lost_work.pending = true;
+    bcm4377_hci_reset(&h);
+    assert(!queued && !errors && warnings == 1 && b.rebind_work == &rebind);
+    b.power_lost_work.pending = false;
+    b.power_lost_booting = true;
+    bcm4377_hci_reset(&h);
+    assert(!queued && !errors && warnings == 2 && b.rebind_work == &rebind);
+    b.power_lost_booting = false;
     /* The rebind work was reserved at probe: no allocation can fail here. */
     bcm4377_hci_reset(&h);
     assert(queued == 1 && pci.refs == 1 && errors == 1 && !b.rebind_work);

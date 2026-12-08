@@ -121,6 +121,8 @@ pub(super) struct Port {
     /// history geometry/updates across direct compute publishers and device-mutex publishers.
     #[pin]
     m5_outer: Mutex<Option<(u32, u64, u64)>>,
+    /// Whether `G17_GATING_HOLD` is currently asserted for active M5 work (mutated under `m5_outer`).
+    m5_gating_held: AtomicBool,
     /// The accepted recovery generation, mirrored for publishers without the device mutex.
     generation: AtomicU64,
     /// Device publication order shared by compute and render commands.
@@ -151,6 +153,13 @@ pub(super) struct Port {
 /// is between admission and publication (or abort).
 pub(super) struct DirectSubmissionGuard<'a> {
     port: &'a Port,
+    now: u64,
+}
+
+impl DirectSubmissionGuard<'_> {
+    pub(super) fn started_ns(&self) -> u64 {
+        self.now
+    }
 }
 
 /// Snapshot of lockless direct-submission state taken before scanning queues.
@@ -242,6 +251,12 @@ impl Drop for OuterClaim<'_> {
 }
 
 impl Port {
+    /// Moves the memory-demand provider out, for the port that replaces this one.
+    pub(super) fn take_demand(&self) -> super::power::Demand {
+        self.demand.set_active(false);
+        self.demand.take()
+    }
+
     pub(super) fn new(
         demand: super::power::Demand,
         feed: Arc<super::feed::Feed>,
@@ -259,6 +274,7 @@ impl Port {
                 rx_state: AtomicU8::new(RX_STATE_UNSET),
                 render <- new_mutex!((), "g17::Port::render"),
                 m5_outer <- new_mutex!(None, "g17::Port::m5_outer"),
+                m5_gating_held: AtomicBool::new(false),
                 generation: AtomicU64::new(0),
                 publications: AtomicU64::new(0),
                 effort_full: AtomicBool::new(false),
@@ -322,6 +338,12 @@ impl Port {
     fn ring(&self, priority: u8) -> Result<(usize, RingView)> {
         let index = usize::from(priority);
         Ok((index, *self.views()?.compute.get(index).ok_or(EINVAL)?))
+    }
+
+    /// The two firmware consumers and the host producer of the work ring of `priority`, for a
+    /// timeout report.
+    pub(super) fn work_ring_cursors(&self, priority: u8) -> Result<[u32; 3]> {
+        self.ring(priority)?.1.cursors()
     }
 
     /// Reserves one slot of the compute work ring of `priority`. EAGAIN while firmware has not
@@ -409,9 +431,35 @@ impl Port {
         })
     }
 
-    /// Clears the cached M5 submission-history geometry after firmware recovery restarts.
+    /// Clears the cached M5 submission-history geometry and gating hold after recovery restarts.
     pub(super) fn reset_m5_history(&self) {
-        *self.m5_outer.lock() = None;
+        let mut guard = self.m5_outer.lock();
+        *guard = None;
+        if self.m5_gating_held.swap(false, Ordering::AcqRel) {
+            if let Some(regs) = self.regs.as_ref() {
+                let _ = regs.release_m5_gating_synced();
+            }
+        }
+    }
+
+    /// Drops the cached M5 gating hold state after sleep/wake re-enables gating in hardware.
+    pub(super) fn clear_m5_gating_cached(&self) {
+        let _guard = self.m5_outer.lock();
+        self.m5_gating_held.store(false, Ordering::Release);
+    }
+
+    /// Releases the active M5 core-gating hold once the GPU is idle or entering sleep.
+    pub(super) fn release_m5_gating(&self) -> Result {
+        if !self.m5_gating_held.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _guard = self.m5_outer.lock();
+        if !self.m5_gating_held.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let result = self.regs.as_ref().ok_or(ENODEV)?.release_m5_gating_synced();
+        self.m5_gating_held.store(false, Ordering::Release);
+        result
     }
 
     /// M5: the availability domain outer-ring claims wait on. None off M5 or before attach.
@@ -536,13 +584,68 @@ impl Port {
         Ok(next)
     }
 
-    /// Issues an M5 host-port compute submission with gating held off while `m5_outer` is held.
+    fn submit_m5_work_held_inner(
+        &self,
+        submission: &super::fw::m5::queue::HardwareSubmission,
+    ) -> Result {
+        let regs = self.regs.as_ref().ok_or(ENODEV)?;
+        if !self.m5_gating_held.load(Ordering::Relaxed) {
+            regs.hold_m5_gating_synced()?;
+            self.m5_gating_held.store(true, Ordering::Release);
+        }
+        regs.submit_m5_work(submission)
+    }
+
+    /// Issues an M5 host-port submission with core gating held off while `m5_outer` is held.
     pub(super) fn submit_m5_work_held_locked(
         &self,
         _guard: &MutexGuard<'_, Option<(u32, u64, u64)>>,
         submission: &super::fw::m5::queue::HardwareSubmission,
     ) -> Result {
-        self.regs.as_ref().ok_or(ENODEV)?.submit_m5_work_held(submission)
+        self.submit_m5_work_held_inner(submission)
+    }
+
+    /// Issues an M5 host-port submission for callers that already hold `m5_outer` externally.
+    pub(super) fn submit_m5_work_held_with_outer(
+        &self,
+        submission: &super::fw::m5::queue::HardwareSubmission,
+    ) -> Result {
+        self.submit_m5_work_held_inner(submission)
+    }
+
+    /// Issues an M5 host-port submission, taking `m5_outer` when the caller does not hold it.
+    pub(super) fn submit_m5_work_held(
+        &self,
+        submission: &super::fw::m5::queue::HardwareSubmission,
+    ) -> Result {
+        let guard = self.m5_outer.lock();
+        self.submit_m5_work_held_locked(&guard, submission)
+    }
+
+    /// Issues a non-submitting M5 host-port transaction (such as cold compute queue
+    /// configuration) without acquiring a persistent gating hold that would outlive a
+    /// configure-only `EAGAIN` return. If the persistent hold is already active, reuses it
+    /// with no extra MMIO; otherwise balances the hold within the single transaction.
+    pub(super) fn submit_m5_work_transient_locked(
+        &self,
+        _guard: &MutexGuard<'_, Option<(u32, u64, u64)>>,
+        submission: &super::fw::m5::queue::HardwareSubmission,
+    ) -> Result {
+        let regs = self.regs.as_ref().ok_or(ENODEV)?;
+        if self.m5_gating_held.load(Ordering::Relaxed) {
+            regs.submit_m5_work(submission)
+        } else {
+            regs.submit_m5_work_with_gating(submission)
+        }
+    }
+
+    /// Issues a non-submitting M5 host-port transaction, taking `m5_outer` when not held.
+    pub(super) fn submit_m5_work_transient(
+        &self,
+        submission: &super::fw::m5::queue::HardwareSubmission,
+    ) -> Result {
+        let guard = self.m5_outer.lock();
+        self.submit_m5_work_transient_locked(&guard, submission)
     }
 
     /// Counts `submissions` in the M5 submission-history table without taking the device mutex,
@@ -642,7 +745,7 @@ impl Port {
     pub(super) fn write_m5_render_pair(
         &self,
         _render: &MutexGuard<'_, ()>,
-        _m5_outer: &MutexGuard<'_, Option<(u32, u64, u64)>>,
+        m5_outer: &MutexGuard<'_, Option<(u32, u64, u64)>>,
         room: &M5RenderRoom,
         fragment: &WorkSlot,
         tiling: &WorkSlot,
@@ -652,7 +755,6 @@ impl Port {
         if !matches!(fragment.data_master, 1 | 2) || !matches!(tiling.data_master, 0 | 2) {
             return Err(EINVAL);
         }
-        let regs = self.regs.as_ref().ok_or(ENODEV)?;
         let (_, ring) = self.ring(room.priority)?;
         let records = [
             WorkSlot::new(
@@ -693,9 +795,96 @@ impl Port {
             }
         }
         commit_accounting()?;
-        regs.submit_m5_work(&submission)?;
+        self.submit_m5_work_held_locked(m5_outer, &submission)?;
         publish_inner();
         Ok(room.next)
+    }
+
+    /// Commits accounting and advances an installed M5 render pair directly through the
+    /// host command port. After the host-port transaction reaches SGX, confirms that the
+    /// GPU stayed powered and `previous_published` still had not completed on hardware;
+    /// otherwise prepares the two reserved outer work-ring slots (without repeating the
+    /// host-port write) and returns `Some(room.next)` so the caller exposes them and rings
+    /// the mailbox doorbell.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Mirrors write_m5_render_pair with the held M5 outer lock and previous ordinal."
+    )]
+    pub(super) fn advance_m5_render_pair(
+        &self,
+        _render: &MutexGuard<'_, ()>,
+        m5_outer: &MutexGuard<'_, Option<(u32, u64, u64)>>,
+        room: &M5RenderRoom,
+        fragment: &WorkSlot,
+        tiling: &WorkSlot,
+        previous_published: u64,
+        commit_accounting: impl FnOnce() -> Result,
+    ) -> Result<Option<[u32; 2]>> {
+        if !matches!(fragment.data_master, 1 | 2) || !matches!(tiling.data_master, 0 | 2) {
+            return Err(EINVAL);
+        }
+        let regs = self.regs.as_ref().ok_or(ENODEV)?;
+        let (_, ring) = self.ring(room.priority)?;
+        let records = [
+            WorkSlot::new(
+                DataMaster::Compute,
+                fragment.queue_va,
+                fragment.qid,
+                fragment.items_end,
+                fragment.first != 0,
+            )?,
+            WorkSlot::new(
+                DataMaster::Compute,
+                tiling.queue_va,
+                tiling.qid,
+                tiling.items_end,
+                tiling.first != 0,
+            )?,
+        ];
+        let submission = super::fw::m5::queue::HardwareSubmission::advance_pair(
+            fragment.qid,
+            tiling.qid,
+        )?;
+        // Validate the stamp mapping before committing accounting so the post-MMIO
+        // confirmation read cannot fail after the host-port advance has been issued.
+        let _ = self.stamp(fragment.qid)?;
+        let _ = self.stamp(tiling.qid)?;
+        commit_accounting()?;
+        fence(Ordering::SeqCst);
+        self.submit_m5_work_held_locked(m5_outer, &submission)?;
+        // Confirm via an ordered readback on the same SGX MMIO mapping that the GPU
+        // stayed powered when the advance landed, then re-read the hardware fragment
+        // stamp. If hardware remained active on `previous_published`, the active queue
+        // picks up the host-port advance without an outer-ring slot or mailbox doorbell.
+        let powered = regs.m5_host_powered()?;
+        fence(Ordering::SeqCst);
+        let frag_stamp = self.stamp(fragment.qid)?;
+        let til_stamp = self.stamp(tiling.qid)?;
+        if powered
+            && !super::queue::render::retirement::stamp_covers(frag_stamp, previous_published)
+            && !super::queue::render::retirement::stamp_covers(til_stamp, previous_published)
+        {
+            return Ok(None);
+        }
+        let destinations = [room.start, room.next[0]].map(|index| {
+            // SAFETY: The ring view spans WORK_RING_SLOTS records; `reserve_m5_render_locked`
+            // validated both indices are in range and host-owned while `m5_outer` stays held.
+            unsafe {
+                ring.slots
+                    .add(index as usize * core::mem::size_of::<WorkSlot>())
+            }
+        });
+        for (record, destination) in records.iter().zip(destinations) {
+            // SAFETY: Both slots are distinct, reserved, and protected by `m5_outer`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    core::ptr::from_ref(record).cast::<u8>(),
+                    destination,
+                    core::mem::size_of::<WorkSlot>(),
+                );
+            }
+        }
+        Ok(Some(room.next))
     }
 
     /// Exposes a retained M5 render pair written by `write_m5_render_pair` with one
@@ -1008,8 +1197,9 @@ impl Port {
         self.direct_publishers.fetch_add(1, Ordering::SeqCst);
         self.submissions.fetch_add(1, Ordering::SeqCst);
         if self.effort_full.load(Ordering::SeqCst) {
-            self.note_gpu_activity();
-            Some(DirectSubmissionGuard { port: self })
+            let now = super::now_ns();
+            self.note_gpu_activity_at(now);
+            Some(DirectSubmissionGuard { port: self, now })
         } else {
             self.direct_publishers.fetch_sub(1, Ordering::SeqCst);
             None
@@ -1060,6 +1250,11 @@ impl Port {
         self.effort_full.store(true, Ordering::SeqCst);
     }
 
+    /// Reports live GPU power draw in mW to the CLPC low-power loop.
+    pub(super) fn set_power_mw(&self, power_mw: u32) {
+        self.demand.set_power_mw(power_mw);
+    }
+
     /// The power in mW the low-power profile allows the GPU's power budget, 0 for no limit.
     pub(super) fn power_cap_mw(&self) -> u32 {
         self.demand.power_cap_mw()
@@ -1082,7 +1277,7 @@ impl Port {
     pub(super) fn set_effort_full(&self, full: bool) {
         self.effort_full.store(full, Ordering::SeqCst);
         if full {
-            self.resume_busy_if_inactive(super::now_ns());
+            self.resume_busy_if_inactive(0);
             self.demand.set_active(true);
         } else {
             let now = super::now_ns();
@@ -1196,7 +1391,10 @@ impl Port {
     }
 
     pub(super) fn note_gpu_activity(&self) {
-        let now = super::now_ns();
+        self.note_gpu_activity_at(super::now_ns());
+    }
+
+    pub(super) fn note_gpu_activity_at(&self, now: u64) {
         // The firmware gates the cores only after they idled for its idle-off delay, which
         // follows the last job, so a publication within that delay of the previous one cannot
         // follow a gating: skip the power register read (a few hundred ns) on back-to-back work.

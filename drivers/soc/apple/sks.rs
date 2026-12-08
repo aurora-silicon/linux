@@ -739,17 +739,18 @@ impl SepData {
         };
         intent.sending();
         // The window's host writes and flushes land inside this exchange, so
-        // it gets the 13.5 key store's longer wait.
-        let exchanged = crate::xart_guard::keybag_create_window(|| {
-            self.sks_exchange_patient(
-                request.name,
-                request.msg,
-                &request.img,
-                SKS_TIMEOUT_13_MS,
-                true,
-                false,
-            )
-        });
+        // it gets the 13.5 key store's longer wait. Hold the setup window
+        // across CREATE_KEYBAG and COPY_KEYBAG, and arm first activation only
+        // once the new identity keybag is persisted.
+        let mut setup_window = crate::xart_guard::KeybagSetupWindow::open();
+        let exchanged = self.sks_exchange_patient(
+            request.name,
+            request.msg,
+            &request.img,
+            SKS_TIMEOUT_13_MS,
+            true,
+            false,
+        );
         let Some(out) = exchanged else {
             dev_err_ratelimited!(
                 self.dev,
@@ -811,6 +812,9 @@ impl SepData {
             return false;
         }
         let handle = crate::sks::KeyBagHandle::from_create_reply(raw_handle);
+        if let Some(window) = setup_window.as_mut() {
+            window.enter_copy_phase();
+        }
         // An identity create reads no UUID back: 13.5 names the identity by the
         // UUID it was created with, and saving the identity is
         // just the copy below, then the unload.
@@ -846,6 +850,9 @@ impl SepData {
             return false;
         }
         let _ = self.sks_send(self.sks_req_unload_keybag(handle));
+        if let Some(window) = setup_window.as_mut() {
+            window.arm_first_activation();
+        }
         dev_info_ratelimited!(self.dev, "sks: identity keybag provisioned\n");
         true
     }

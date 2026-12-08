@@ -101,6 +101,7 @@
 		compatible = "apple,t6032-dart-smmu", "apple,dart-smmu";
 		reg = <0x2 0x85020000 0x0 0x4000>;
 		power-domains = <&ps_venc0_sys>;
+		status = "disabled";
 	};
 
 	ultra_dart_ave03: filter@285044000 {
@@ -132,6 +133,7 @@
 		compatible = "apple,t6032-dart-smmu", "apple,dart-smmu";
 		reg = <0x3 0xc5020000 0x0 0x4000>;
 		power-domains = <&ps_venc1_sys>;
+		status = "disabled";
 	};
 
 	ultra_dart_ave13: filter@3c5044000 {
@@ -588,6 +590,37 @@
 		apple,firmware-preloaded;
 		status = "disabled";
 	};
+
+	/* ADT /arm-io/nub-spmi-a2: the front Type-C port controllers. */
+	nub_spmi_a2: spmi@2a11a8000 {
+		compatible = "apple,t6031-spmi", "apple,t8103-spmi";
+		#address-cells = <2>;
+		#size-cells = <0>;
+		#interrupt-cells = <2>;
+		interrupt-controller;
+
+		reg = <0x2 0xa11a8000 0x0 0x100>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 0 767 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_nub_spmi_a2>;
+		status = "disabled";
+	};
+
+	/*
+	 * ADT /arm-io/qspi: QSPIMC with the boot NOR (spinor: firmware,
+	 * anvram, syscfg). T6032 has no SPI1 NOR.
+	 */
+	qspi: spi@391118000 {
+		compatible = "apple,t6031-qspi", "apple,qspi";
+		reg = <0x3 0x91118000 0x0 0x4800>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 0 1317 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&clk_200m>;
+		power-domains = <&ps_qspi>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "disabled";
+	};
 };
 
 &die1 {
@@ -680,6 +713,7 @@
 		compatible = "apple,t6032-dart-smmu", "apple,dart-smmu";
 		reg = <0x2 0x85020000 0x0 0x4000>;
 		power-domains = <&ps_venc0_sys_die1>;
+		status = "disabled";
 	};
 
 	ultra_dart_ave23: filter@285044000 {
@@ -711,6 +745,7 @@
 		compatible = "apple,t6032-dart-smmu", "apple,dart-smmu";
 		reg = <0x3 0xc5020000 0x0 0x4000>;
 		power-domains = <&ps_venc1_sys_die1>;
+		status = "disabled";
 	};
 
 	ultra_dart_ave33: filter@3c5044000 {

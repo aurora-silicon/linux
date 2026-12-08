@@ -212,30 +212,14 @@
 	status = "okay";
 };
 
-/* The keyboard backlight: ADT pwm0/kbd-backlight, channel 0 at 25 kHz */
 / {
 	aliases {
 		/* The loader fills the keyboard layout from the ADT's keyboard node */
 		keyboard = &keyboard;
 	};
-
-	led-controller {
-		compatible = "pwm-leds";
-
-		led-0 {
-			pwms = <&fpwm0 0 40000>;
-			label = "kbd_backlight";
-			function = LED_FUNCTION_KBD_BACKLIGHT;
-			color = <LED_COLOR_ID_WHITE>;
-			max-brightness = <255>;
-			default-state = "keep";
-		};
-	};
 };
 
-&fpwm0 {
-	status = "okay";
-};
+#include "t6050-kbd-backlight.dtsi"
 
 /* The MTP and its DockChannel FIFO, which carry the keyboard and trackpad */
 &mtp_mbox {
@@ -374,19 +358,9 @@
 			};
 		};
 	};
-
-	/*
-	 * The MagSafe 3 port's PD controller (ADT hpm5, port-type 0x11). It has no USB data
-	 * path, so it gets no connector node; tipd registers a Type-C port and a power supply
-	 * for it, as on J616s. Its ADT features-supported is <3>, "Power In" only: no liquid
-	 * detection (LDCM, feature 2 of the USB-C ports' <1 2 3>).
-	 */
-	hpm5: usb-pd@8 {
-		compatible = "apple,sn201202x";
-		reg = <0x8 SPMI_USID>;
-		apple,no-liquid-detection;
-	};
 };
+
+#include "t6050-magsafe.dtsi"
 
 &usb_drd1 {
 	port {
@@ -517,6 +491,7 @@
 /* The 14-inch M5 Pro has High Power mode */
 &clpc {
 	apple,high-power-mode;
+	apple,low-power-smc-notice;
 	/* macOS (J714sAP, 26A428) holds DCS 6 and fabric 2 for CPU memcpy */
 	apple,cpu-busy-floor = <6 2>;
 };
@@ -595,6 +570,7 @@
  * upscaling, so those two are listed as well.
  */
 &isp0 {
+	/delete-property/ apple,camera-indicator;
 	/delete-node/ sensor-presets;
 
 	sensor-presets {
@@ -673,8 +649,6 @@
 /* DisplayPort audio of dcpext0's displays */
 #include "t6050-j714s-dpaudio.dtsi"
 
-/* The Neural Engine, started only after the boot loader's preload hand-off */
-#include "t6050-j714s-ane.dtsi"
 /*
  * The port controllers: the sleep's command rules, a reset and more probe tries after a failed
  * probe, and for the USB-C ports LOCK's key, the board number reversed ("417J"; their debug mode
@@ -790,54 +764,29 @@
 
 #include "t6050-sn012776-speakers.dtsi"
 
-/* The AOP, booted through its setup port, with its sensor and audio services. */
-&aop_mbox {
-	status = "okay";
-};
-
-&aop_setup_mbox {
-	status = "okay";
-};
-
-&aop_dart {
-	status = "okay";
-};
-
-&aop {
-	status = "okay";
-};
-
-/*
- * The microphone array: ADT audio-hp-mic, three microphones on leap-s RX0 through the
- * proxy ADMAC (Linux channel 1, as on J813), captured by the AOP audio service's own card.
- */
-&admac_base_ns {
-	status = "okay";
-};
-
-&admac_ec_proxy {
-	status = "okay";
-};
-
+/* The AOP, its sensors and the microphone array (t6050-aop.dtsi) */
 &aop_audio {
 	apple,chassis-name = "J714";
-	apple,machine-kind = "MacBook Pro";
-	dmas = <&admac_base_ns 4>, <&admac_base_ns 5>,
-	       <&admac_base_ns 0>, <&admac_base_ns 1>,
-	       <&admac_ec_proxy 1>;
-	dma-names = "cout", "cin", "spkr", "sense", "hpai";
+};
+
+#include "t6050-aop.dtsi"
+
+&aop_accel {
+	label = "accel-base";
+};
+
+/* Stockholm NFC: this ADT lists it at aop-spmi0 follower 9 (t6050-peripherals.dtsi). */
+&aop_spmi0 {
+	status = "okay";
 };
 
 /*
- * The camera has no light the kernel drives here; the DCP draws the software indicator while
- * the camera streams. DRM owns swap slots 0 and 1 on this DCP (no apple,iomfb-surfaces), so
- * the indicator takes slot 3, as on J615: in slot 2 it would only show where the desktop is
- * transparent.
+ * ADT /arm-io/aon-ptd ptd_data_table: the battery record ("IFtb", layout 1,
+ * slots 0xa4-0xa7) and package thermal budget record ("2PCR", layout 1,
+ * slot 0x100). Only the peek aperture is read.
  */
-&dcp {
-	apple,camera-indicator-surface = <3>;
-};
-
-&isp0 {
-	apple,camera-indicator = <&dcp>;
+&aon_ptd {
+	apple,battery-record = <0x49467462 1 0xa4 4>;
+	apple,power-budget-record = <0x32504352 1 0x100 1>;
+	status = "okay";
 };
