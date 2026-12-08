@@ -37,7 +37,7 @@ def controls(ROOT):
     actual=actual.replace('struct typec_mux_state { void *alt;', 'struct typec_altmode { unsigned svid; };\nstruct typec_mux_state { struct typec_altmode *alt;',1)
     actual=actual.replace('struct connector { bool connected; };','struct encoder { unsigned possible_crtcs; };\nstruct connector { bool connected,edid_live,edid_invalidation_pending; void *dcp; struct encoder *port_encoder; unsigned candidate_crtcs; int bl_sync_wq; };\n#define apple_connector connector\nstruct mux_control { int unused; };',1)
     actual=actual.replace('struct apple_dcp { int external_lock,external_error;', '''struct apple_dcp { int external_lock,external_error;
-     bool external_power_attempted,dptx_tunnel,tb_clock_ok,tb_clock_refused,fixed_route_selected;
+     bool external_power_attempted,dptx_tunnel,tb_clock_ok,tb_clock_refused,fixed_route_selected,clamshell;
      int tb_lock; unsigned typec_generation,dptx_dfp_port,dptx_phy,fixed_dptx_phy,fixed_mux_index,typec_reconnect_tries;
      void *tb_dpin_set_active,*tb_dpin_ctx,*phy,*fixed_phy;
      struct mux_control *xbar,*fixed_xbar;
@@ -100,6 +100,11 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
     static bool dcp_typec_keep_order(void) { return false; }
     static __attribute__((unused)) struct apple_dcp_typec_route *dcp_typec_lowest_free(struct apple_dcp_typec_port *p) { (void)p;return &route; }
     static struct apple_dcp_typec_route * __attribute__((unused)) dcp_typec_free_route(struct apple_dcp_typec_port *p) { (void)p;return &route; }
+    /* No panel pipe with a Type-C route among these: nothing is handed back or moved. */
+    static bool dcp_typec_port_handback(struct apple_dcp_typec_port *p) { (void)p;return false; }
+    static bool dcp_typec_clamshell_make_room(struct apple_dcp_typec_port *p) { (void)p;return false; }
+    static void iomfb_v14_7_typec_detach(struct apple_dcp *d) { (void)d; }
+    static void dcp_clamshell_changed(struct apple_dcp *d) { (void)d; }
     static int connect_calls;
     static int dcp_dptx_connect_oob(void *dev,unsigned n) { (void)dev;(void)n;connect_calls++;display.external_cable=true;display.dptxport[0].connected=true;display.typec_cable_connected=true;connector.connected=true;return 0; }
     static void dcp_retrain_oob(struct connector *c) { (void)c; }
@@ -132,6 +137,7 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
     static int __attribute__((unused)) dcp_route_clock_rate(struct apple_dcp_typec_route *r,void *phy,unsigned dpin,u8 rate) { (void)r;(void)phy;(void)dpin;(void)rate;assert(!"tunnel pixel clock");return -EINVAL; }
     static int __attribute__((unused)) dcp_dptx_recover_irq(struct apple_dcp *d) { (void)d;assert(!"IRQ_HPD recovery");return -EINVAL; }
     static int __attribute__((unused)) of_property_read_string(void *np,const char *name,const char **out) { (void)np;(void)name;(void)out;return -EINVAL; }
+    static void __attribute__((unused)) dcp_bind_connector(struct apple_dcp *d,struct apple_connector *c) { WRITE_ONCE(d->connector,c); }
     '''+''.join(apple_function(ROOT,name) for name in ('apple_connector_invalidate_edid','apple_connector_set_pipeline','dcp_modes_end_typec','dcp_typec_port_busy','dcp_tb_events_retire'))
     pos=actual.index('static int dcp_typec_route_deactivate(')
     actual=actual[:pos]+extra+actual[pos:]
@@ -144,10 +150,6 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
         'bool dcp_typec_ordered_dual_stream(void)\n{',
         'static bool dcp_hdmi_settle_enabled(struct apple_dcp *dcp)\n{',
         'static enum dcp_fabric_presence_state dcp_hdmi_presence(struct apple_dcp *dcp)\n{') if marker in dcp)
-    if 'bool dcp_typec_ordered_dual_stream(void)\n{' in dcp:
-        # These scenarios are an M1/M2 Type-C port, never the native T6030 or T6050 machine.
-        available='''static bool of_machine_is_compatible(const char *compat) { assert(!strcmp(compat,"apple,t6030")||!strcmp(compat,"apple,t6050"));return false; }
-    '''+available
     # Route-follow: the fixed output, or a failed T6030 external processor, keeps the route busy.
     available+=apple_function(ROOT,'dcp_typec_route_busy')
     # Hybrid-first policy: the real helper over the module parameter's and the
@@ -160,7 +162,7 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
         available='''#define atomic_read(p) (*(p))
     #define spin_lock_irqsave(l,f) ((void)(l),(f)=0)
     #define spin_unlock_irqrestore(l,f) ((void)(l),(void)(f))
-    static int dcp_dual_stream_routes;
+    static int dcp_ordered_dual_stream_routes, dcp_pinned_dual_stream_routes;
     '''+available
     actual=actual.replace(block(actual,'static bool dcp_typec_route_available('), 'static bool dcp_typec_route_fixed_output_busy(struct apple_dcp_typec_route *r) { (void)r;return false; }\n'+available+block(dcp,'static bool dcp_typec_route_available('),1)
     actual=actual.replace(block(actual,'static int dcp_typec_route_deactivate('),block(dcp,dcp.rindex('static int dcp_typec_route_deactivate(')),1)
@@ -447,7 +449,7 @@ def probe(root):
     unit = quiesce.make_unit(root)
     unit = unit.replace(block(unit, 'int main('), block(unit, 'int main(').replace('int main(', 'int __attribute__((unused)) prior_main(', 1), 1)
     unit = unit.replace('struct tipd_data {', 'struct fwnode_handle;\nstruct tipd_data { unsigned irq_mask1; int (*init)(struct tps6598x *); int (*switch_power_state)(struct tps6598x *, int); int (*register_port)(struct tps6598x *, struct fwnode_handle *); bool (*read_data_status)(struct tps6598x *); bool (*read_power_status)(struct tps6598x *); int (*connect)(struct tps6598x *,u32); void (*ready)(struct tps6598x *); void *irq_handler;')
-    unit = unit.replace('struct tps6598x {', 'struct tps6598x { bool dbma_at_probe,wakeup,h17_display; u32 status; bool (*sleep_event)(struct tps6598x *);')
+    unit = unit.replace('struct tps6598x {', 'struct tps6598x { bool dbma_at_probe,wakeup,no_hpd_synthesis; u32 status; bool (*sleep_event)(struct tps6598x *);')
     helpers = r"""
 #undef dev_err
 #define dev_err(...) ((void)0)

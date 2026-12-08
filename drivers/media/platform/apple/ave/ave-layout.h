@@ -124,7 +124,7 @@ struct ave_start_layout {
 	struct ave_surface_layout ref_e, ref_f;
 	struct ave_surface_layout hevc_transcoded;
 	struct ave_surface_layout mb, coded, meta, row_a, row_b, fixed,
-		neighbour_fw, hevc_extra;
+		neighbour_fw, hevc_extra, lrs_neighbor_mv;
 	struct ave_surface_layout tiles[8];
 	struct ave_address_bank_layout recon, colocated, lfs, lfs_result;
 	struct ave_entropy_layout entropy;
@@ -294,6 +294,7 @@ struct ave_start_layout {
 	u32 hevc_sps_scaling_enabled;
 	u32 hevc_sps_sao;
 	u32 hevc_sps_tmvp;
+	u32 hevc_vui;
 	u32 hevc_sps_fw_header;
 	u32 hevc_sps_header_len;
 	u32 hevc_pps_extra_slice_bits;
@@ -392,6 +393,8 @@ struct ave_fw_layout {
 	 */
 	/* H.264 P pictures are references; inter decisions are weighted. */
 	bool h264_inter;
+	/* CBR and VBR run the 6070 firmware rate controller (mode 1). */
+	bool rate_control;
 	bool counted;
 	/*
 	 * A counted layout normally runs only 30 fps sessions with B-frames

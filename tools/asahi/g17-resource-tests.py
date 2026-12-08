@@ -22,7 +22,8 @@ def admission_tests(root, source):
     constants='\n'.join(re.search(r'pub\(crate\) const '+name+r': [^;]+;',cfg).group(0) for name in ['RENDER_SLOTS','RENDER_PAIRS_MAX','RENDER_DEPTH'])
     pairs=(source/'g17/pairs.rs').read_text()
     assert 'const MULTI_PAIRS: u8 = RENDER_PAIRS_MAX as u8;' in pairs
-    assert 'if board.clusters >= 4 {' in pairs
+    assert 'if clusters >= 4 {' in pairs
+    assert 'PAIRS.store(pairs_for_clusters(board.clusters), Relaxed);' in pairs
     at=pairs.index('const SIBLING_BACKLOG');backlog=pairs[at:pairs.index('\n}\n',pairs.index('fn sibling_backlog',at))+3]
     mmu=(source/'mmu.rs').read_text()
     limits='\n'.join(re.search(r'const '+name+r': [^;]+;',mmu).group(0) for name in ['EXECUTION_CONTEXT_MASK','MAX_EXECUTION_CONTEXTS'])
@@ -116,7 +117,7 @@ def admission_tests(root, source):
      assert!(!guarded.reassign_unused_spare(spare4 as u8,Some(4),Some(5)),"destination retains at most two channels");
      assert!(guarded.reassign_unused_spare(spare4 as u8,Some(4),Some(6)));
      assert!((1..=6).all(|owner|guarded.owners.iter().filter(|o|**o==owner).count()<=pairs));
-     let mut recency=State::new();recency.owners[9]=1;recency.owners[2]=1;
+     let mut recency=State::new();recency.set_owner(9,1);recency.set_owner(2,1);
      recency.take_idle(9,1);let epoch=recency.epochs[9];
      assert_eq!(recency.borrow_warm_sibling(1,9),Some(2));
      assert_eq!(recency.epochs[2],0);assert_eq!(recency.epochs[9],epoch);
@@ -179,7 +180,7 @@ def queue_tests(root, source):
     #[derive(Clone,Copy)] struct Identity {id:Id,published:bool}
     '''+constants+'\n'+item(s,'const fn render_reserve(')+'\n'+item(s,'const fn queue_limit(')+'\n'+item(s,'pub(crate) struct QueueIds')+'\nimpl QueueIds {\n'+''.join(item(s,'pub(crate) fn '+name+'(')+'\n' for name in ['reserve_initial_render','reserve','reserve_for','publish','can_cancel_unpublished','cancel_unpublished'])+''.join(item(s, sig)+'\n' for sig in ['fn render_ids(', 'fn compute_room('])+'}\n'
     test='''
-    fn fresh()->QueueIds {QueueIds {entries:[None;QID_COUNT],initial_render:[None;2],leased:0,floor:0}}
+    fn fresh()->QueueIds {QueueIds {entries:[None;QID_COUNT],initial_render:[None;2],leased:0,floor:0,probe_floor:0}}
     fn main(){
      for floor in [0,32] {
      for render in [0,2,16,32,80,96,112,126].into_iter().filter(|render|*render<=QID_COUNT-floor) {
@@ -392,6 +393,7 @@ impl KernelObject {
 }
 struct Allocator<'a> {dev:&'a Device,uat:&'a Uat}
 impl Allocator<'_> {
+ fn backing(&self,size:usize,cpu:CpuMap)->Result<KernelObject> {KernelObject::backing(self.dev,size,cpu)}
 '''+method+'''
 }
 fn case(obstacles:&[(usize,u64,u64)],fault:Option<usize>,size:usize,expected:std::result::Result<u64,i32>,attempts:usize) {

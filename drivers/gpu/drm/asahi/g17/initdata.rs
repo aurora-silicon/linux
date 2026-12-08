@@ -30,11 +30,8 @@ const CONTEXT_SIZE: usize = 0x20000;
 const REGION_A_SIZE: usize = core::mem::size_of::<abi::RegionA>();
 const REGION_C_SIZE: usize = 0x1000;
 
-const COMPUTE_BLOCKS_MAPPED: usize = 22;
-const COMPUTE_BLOCKS_POPULATED: usize = 21;
 const COMPUTE_CONTROL_BLOCKS: u32 = 25;
 const COMPUTE_CONTROL_CURSOR: u32 = 0x18;
-const COMPUTE_RUN_ADDRESS_MASK: u64 = 0x0000_ffff_ffff_f000;
 
 /// A borrowed completion slot. Read the identity before requesting its timestamps;
 /// unrelated QIDs need only the control word. Each access is an aligned live load.
@@ -80,34 +77,22 @@ impl ComputeCompletion<'_> {
     }
 }
 
-/// Unpublished device-wide compute backing, prepared without the device mutex. The cache
-/// identity belongs to this allocation, not to any one physical queue or client VM.
+/// The device-wide compute pool's installation, prepared without the device mutex. Its identity
+/// tells which client VMs were readied for it; it belongs to this installation, not to any one
+/// physical queue or client VM.
+///
+/// The pool's control names a page list, a run list and blocks at fixed lower addresses. Only
+/// client VMs ever mapped them, read-write in every VM that ran compute, so one client could
+/// rewrite what every compute queue allocates from. On the A18 Pro neither the firmware nor the
+/// GPU used them there: the control's counters never moved. Nothing maps or backs them now.
 pub(super) struct ComputeShared {
     id: u64,
-    pages: KernelObject,
-    runs: KernelObject,
-    blocks: KVec<KernelObject>,
 }
 
 impl ComputeShared {
-    pub(super) fn new(alloc: &super::object::Allocator<'_>) -> Result<Self> {
-        let pages =
-            KernelObject::backing(alloc.dev, low::RENDER_PAGE_LIST_SIZE, CpuMap::WriteCombined)?;
-        let runs =
-            KernelObject::backing(alloc.dev, low::RENDER_RUN_LIST_SIZE, CpuMap::WriteCombined)?;
-        let mut blocks = KVec::with_capacity(COMPUTE_BLOCKS_MAPPED, GFP_KERNEL)?;
-        for _ in 0..COMPUTE_BLOCKS_MAPPED {
-            blocks.push(
-                KernelObject::backing(alloc.dev, abi::FREE_LIST_BLOCK_SIZE, CpuMap::WriteCombined)?,
-                GFP_KERNEL,
-            )?;
-        }
-        let id = u64::from(super::ids::OBJECTS.object()?);
+    pub(super) fn new() -> Result<Self> {
         Ok(Self {
-            id,
-            pages,
-            runs,
-            blocks,
+            id: u64::from(super::ids::OBJECTS.object()?),
         })
     }
 }
@@ -232,6 +217,66 @@ pub(super) struct InitData {
     render_pages: Option<usize>,
     render_runs: Option<usize>,
     render_blocks: core::ops::Range<usize>,
+    reuse: Reuse,
+}
+
+/// What an earlier build mapped, for a rebuild to fill again in the same order: a firmware
+/// booted again on the same session finds every object at the address it had, and every alias
+/// a client address space holds of one stays valid. Both lists are kept last-first.
+struct Reuse {
+    active: bool,
+    objects: KVec<KernelObject>,
+    aliases: KVec<mmu::KernelMapping>,
+}
+
+impl Reuse {
+    const fn new() -> Self {
+        Self { active: false, objects: KVec::new(), aliases: KVec::new() }
+    }
+
+    /// The next object of the earlier build, emptied, if this build reuses one. It has to be
+    /// the one this step asks for.
+    fn object(
+        &mut self,
+        matches: impl FnOnce(&KernelObject) -> bool,
+    ) -> Result<Option<KernelObject>> {
+        self.object_as(matches, false)
+    }
+
+    /// [`Self::object`], keeping its contents when `keep`: firmware-owned counters the host's
+    /// queues go on from.
+    fn object_as(
+        &mut self,
+        matches: impl FnOnce(&KernelObject) -> bool,
+        keep: bool,
+    ) -> Result<Option<KernelObject>> {
+        if !self.active {
+            return Ok(None);
+        }
+        let mut object = self.objects.pop().ok_or(EINVAL)?;
+        if !matches(&object) {
+            return Err(EINVAL);
+        }
+        if !keep {
+            object.bytes_mut().fill(0);
+        }
+        Ok(Some(object))
+    }
+
+    /// The next alias of the earlier build, if this build reuses one.
+    fn alias(
+        &mut self,
+        matches: impl FnOnce(&mmu::KernelMapping) -> bool,
+    ) -> Result<Option<mmu::KernelMapping>> {
+        if !self.active {
+            return Ok(None);
+        }
+        let alias = self.aliases.pop().ok_or(EINVAL)?;
+        if !matches(&alias) {
+            return Err(EINVAL);
+        }
+        Ok(Some(alias))
+    }
 }
 
 /// Placement inputs shared by the build steps.
@@ -244,9 +289,29 @@ struct BuildEnv<'a> {
     dynamic: Range<u64>,
     /// GPU clusters, as the GPU reports them.
     clusters: u32,
+    reuse: core::cell::RefCell<Reuse>,
 }
 
 impl BuildEnv<'_> {
+    /// [`Self::fixed`] for a page of firmware-owned counters: a rebuild keeps what the earlier
+    /// firmware wrote there. The host's queues go on from those values (their stamps cover what
+    /// they published), and a firmware booted again seeds each queue from them.
+    fn fixed_kept(
+        &self,
+        offset: u64,
+        size: usize,
+        prot: mmu::Prot,
+        cpu: CpuMap,
+    ) -> Result<KernelObject> {
+        let va = self.base + offset;
+        if let Some(object) =
+            self.reuse.borrow_mut().object_as(|o| o.gpu_va() == va && o.size() == size, true)?
+        {
+            return Ok(object);
+        }
+        self.fixed(offset, size, prot, cpu)
+    }
+
     /// An object at a fixed offset of the kernel window.
     fn fixed(
         &self,
@@ -255,10 +320,16 @@ impl BuildEnv<'_> {
         prot: mmu::Prot,
         cpu: CpuMap,
     ) -> Result<KernelObject> {
+        let va = self.base + offset;
+        if let Some(object) =
+            self.reuse.borrow_mut().object(|o| o.gpu_va() == va && o.size() == size)?
+        {
+            return Ok(object);
+        }
         KernelObject::new(
             self.dev,
             self.vm,
-            Placement::At(self.base + offset),
+            Placement::At(va),
             size,
             prot,
             cpu,
@@ -273,6 +344,11 @@ impl BuildEnv<'_> {
         prot: mmu::Prot,
         cpu: CpuMap,
     ) -> Result<KernelObject> {
+        if let Some(object) = self.reuse.borrow_mut().object(|o| {
+            self.dynamic.contains(&o.gpu_va()) && o.size() == size
+        })? {
+            return Ok(object);
+        }
         KernelObject::new(
             self.dev,
             self.vm,
@@ -281,6 +357,34 @@ impl BuildEnv<'_> {
             prot,
             cpu,
         )
+    }
+
+    /// Backing whose mappings the build installs as aliases.
+    fn backing(&self, size: usize, cpu: CpuMap) -> Result<KernelObject> {
+        if let Some(object) =
+            self.reuse.borrow_mut().object(|o| o.gpu_va() == 0 && o.size() == size)?
+        {
+            return Ok(object);
+        }
+        KernelObject::backing(self.dev, size, cpu)
+    }
+
+    /// An object at a fixed address of the kernel's lower address space.
+    fn lower_at(&self, va: u64, size: usize, prot: mmu::Prot, cpu: CpuMap) -> Result<KernelObject> {
+        if let Some(object) =
+            self.reuse.borrow_mut().object(|o| o.gpu_va() == va && o.size() == size)?
+        {
+            return Ok(object);
+        }
+        KernelObject::new(self.dev, self.lower, Placement::At(va), size, prot, cpu)
+    }
+
+    /// The earlier build's alias at `va`, if this build reuses one.
+    fn reused_alias(
+        &self,
+        matches: impl FnOnce(&mmu::KernelMapping) -> bool,
+    ) -> Result<Option<mmu::KernelMapping>> {
+        self.reuse.borrow_mut().alias(matches)
     }
 }
 
@@ -342,8 +446,27 @@ impl InitData {
             render_pages: None,
             render_runs: None,
             render_blocks: 0..0,
+            reuse: Reuse::new(),
         }
     }
+
+    /// Empties the graph for [`Self::build`] to fill again on the same objects and aliases, for
+    /// firmware booted again on this session. The compute backing and scheduler stay, and the
+    /// rebuild publishes them again.
+    pub(super) fn prepare_rebuild(&mut self) {
+        let mut next = Self::new();
+        let mut objects = core::mem::replace(&mut self.objects, KVec::new());
+        let mut aliases = core::mem::replace(&mut self.aliases, KVec::new());
+        objects.reverse();
+        aliases.reverse();
+        next.reuse = Reuse { active: true, objects, aliases };
+        next.compute_shared = self.compute_shared.take();
+        next.compute_scheduler = self.compute_scheduler.take();
+        *self = next;
+    }
+
+    /// Addresses the rebuild keeps and later publishes again. Other kernel-window
+    /// objects can be cleared before a firmware cold boot.
 
     pub(super) fn pm_metrics_va(&self) -> u64 {
         self.pm_metrics_va
@@ -399,6 +522,96 @@ impl InitData {
             self.object(self.stamps[0])?.gpu_va() + offset,
             self.object(self.stamps[1])?.gpu_va() + offset,
         ])
+    }
+
+    /// After the firmware boots afresh, every QID's completion stamps move one sequence step
+    /// (`1 << 8`) past anything the earlier firmware wrote, as the firmware's own restart does.
+    /// Work-ring cursors, ring slots and the firmware recovery word in kept
+    /// cluster/bundle objects, set back to the values a fresh probe leaves
+    /// after allocation (zeros) so a cold boot does not sample pre-image
+    /// producers or a leftover recovery flag. Outer-credit accounting is
+    /// dropped; `build` installs a new one.
+    pub(super) fn reset_publication_to_probe(&mut self) -> Result {
+        use super::fw::{channels, queue::DataMaster, queue::Policy};
+        if self.objects.is_empty() || self.cluster >= self.objects.len()
+            || self.bundle >= self.objects.len()
+        {
+            return Ok(());
+        }
+        if let Some(word) = self
+            .object(self.cluster)
+            .ok()
+            .and_then(|object| object.word(self.recovery_state_offset()).ok())
+        {
+            word.store(0, Ordering::Relaxed);
+        }
+        for role in [Role::Primary, Role::Secondary] {
+            for priority in 0..Policy::PRIORITIES {
+                for engine in [DataMaster::Compute, DataMaster::Tiling, DataMaster::Fragment] {
+                    let Some(channel) = channels::work_ring_index(priority, engine) else {
+                        continue;
+                    };
+                    let base = self.state_offset(role) + abi::work_state_offset(channel);
+                    if let Ok(state) = self.object(self.cluster) {
+                        for offset in [
+                            abi::ChannelState::CONSUMER,
+                            abi::ChannelState::UNK_10,
+                            abi::ChannelState::PRODUCER,
+                        ] {
+                            if let Ok(word) = state.word(base + offset) {
+                                word.store(0, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for priority in 0..Policy::PRIORITIES {
+            for engine in [DataMaster::Compute, DataMaster::Tiling, DataMaster::Fragment] {
+                let Some(channel) = channels::work_ring_index(priority, engine) else {
+                    continue;
+                };
+                let offset = self.work_ring_offset(channel);
+                let bytes = channels::WORK_RING_SLOTS as usize
+                    * core::mem::size_of::<channels::WorkSlot>();
+                if let Ok(bundle) = self.object_mut(self.bundle) {
+                    let memory = bundle.bytes_mut();
+                    if offset.checked_add(bytes).is_some_and(|end| end <= memory.len()) {
+                        memory[offset..offset + bytes].fill(0);
+                    }
+                }
+            }
+        }
+        self.outer_credits = None;
+        Ok(())
+    }
+
+    pub(super) fn reseed_stamps(&mut self) -> Result {
+        for index in self.stamps {
+            {
+                let page = self.object(index)?;
+                for qid in 0..=usize::from(super::fw::kick::QID_MAX) {
+                    // Single 32-bit accesses: the page isn't cacheable,
+                    // so no atomic read-modify-write.
+                    let word = page.word(qid * core::mem::size_of::<u32>())?;
+                    word.store(
+                        word.load(Ordering::Relaxed).wrapping_add(1 << 8),
+                        Ordering::Relaxed,
+                    );
+                }
+            }
+            // These pages also hold firmware-owned descriptor state that a
+            // fresh boot finds clear. Keep only the stamp words, as the
+            // firmware's own restart does, and clear the rest.
+            let stamp_bytes =
+                (usize::from(super::fw::kick::QID_MAX) + 1) * core::mem::size_of::<u32>();
+            let bytes = self.object_mut(index)?.bytes_mut();
+            if bytes.len() > stamp_bytes {
+                bytes[stamp_bytes..].fill(0);
+            }
+        }
+        fence(Ordering::SeqCst);
+        Ok(())
     }
 
     /// The caller reads both engine lanes before its acquire fence. Page A is the completed
@@ -534,12 +747,34 @@ impl InitData {
         self.compute_shared.is_some()
     }
 
-    /// Install a prepared aperture once while holding the device mutex. A competing preparer
-    /// may have installed its allocation first; the redundant unpublished backing then drops.
-    pub(super) fn install_compute_shared(&mut self, mut shared: ComputeShared) -> Result {
+    /// Install a prepared pool once while holding the device mutex. A competing preparer may
+    /// have installed its own first; the redundant one then drops.
+    pub(super) fn install_compute_shared(&mut self, shared: ComputeShared) -> Result {
         if self.compute_shared.is_some() {
             return Ok(());
         }
+        self.publish_compute_shared()?;
+        self.compute_shared = Some(shared);
+        Ok(())
+    }
+
+    /// After a rebuild: the compute backing and scheduler kept from before, published again.
+    fn republish_compute(&mut self) -> Result {
+        if self.compute_shared.is_some() {
+            self.publish_compute_shared()?;
+        }
+        if let Some(scheduler) = self.compute_scheduler.as_mut() {
+            scheduler.object.bytes_mut().fill(0);
+            scheduler.object.initialize::<super::fw::context::Scheduler>(0, |state| {
+                state.init();
+                Ok(())
+            })?;
+            fence(Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    fn publish_compute_shared(&mut self) -> Result {
         let boot_control = self.boot_control.ok_or(ENODEV)?;
         let boot_state = self.boot_state.ok_or(ENODEV)?;
         let state_va = self.object(boot_state)?.gpu_va();
@@ -555,27 +790,12 @@ impl InitData {
         self.object_mut(boot_control)?.bytes_mut().fill(0);
         self.object_mut(boot_control)?.write(0, control)?;
         self.object_mut(boot_state)?.bytes_mut().fill(0);
-        shared
-            .pages
-            .initialize::<[u64; low::RENDER_PAGE_LIST_SIZE / 8]>(0, |pages| {
-                abi::fill_page_list(pages, (0..COMPUTE_BLOCKS_POPULATED).map(low::compute_block))
-            })?;
-        shared
-            .runs
-            .initialize::<[u64; low::RENDER_RUN_LIST_SIZE / 8]>(0, |runs| {
-                for (index, run) in runs.iter_mut().take(COMPUTE_BLOCKS_POPULATED).enumerate() {
-                    *run = (low::compute_block(index) & COMPUTE_RUN_ADDRESS_MASK)
-                        | (u64::from(abi::FREE_LIST_BLOCK_PAGES) << 52);
-                }
-                Ok(())
-            })?;
         fence(Ordering::SeqCst);
-        self.compute_shared = Some(shared);
         Ok(())
     }
 
-    /// Whether `vm` has the shared compute aperture mapped. M5 has no shared
-    /// aperture: its compute queues need only their own pools, so every VM is ready.
+    /// Whether `vm` was readied for the installed compute pool. M5 has no shared
+    /// pool: its compute queues need only their own pools, so every VM is ready.
     pub(super) fn compute_vm_cached(&self, vm: &mmu::Vm) -> bool {
         self.m5
             || self
@@ -584,42 +804,17 @@ impl InitData {
                 .is_some_and(|shared| vm.compute_pool_mappings_match(shared.id))
     }
 
+    /// Readies `vm` for the installed compute pool. Nothing of the pool is mapped into it, and
+    /// neither are the completion rings: the host retires every client's compute work on the
+    /// rings' records, so no client may write them. The firmware fills them through its own
+    /// aliases; on the A18 Pro every compute command still retired on its record.
     pub(super) fn cache_compute_vm(&self, vm: &mmu::Vm) -> Result {
         let shared = self.compute_shared.as_ref().ok_or(EIO)?;
         if vm.compute_pool_mappings_match(shared.id) {
             return Ok(());
         }
         vm.clear_compute_pool_mappings();
-        let mut mappings = KVec::with_capacity(26, GFP_KERNEL)?;
-        mappings.push(
-            shared
-                .pages
-                .map_alias(vm, low::COMPUTE_POOL_PAGE_LIST, mmu::PROT_GPU_SHARED_RW)?,
-            GFP_KERNEL,
-        )?;
-        mappings.push(
-            shared
-                .runs
-                .map_alias(vm, low::COMPUTE_POOL_RUN_LIST, mmu::PROT_GPU_SHARED_RW)?,
-            GFP_KERNEL,
-        )?;
-        for (index, block) in shared.blocks.iter().take(COMPUTE_BLOCKS_MAPPED).enumerate() {
-            mappings.push(
-                block.map_alias(vm, low::compute_block(index), mmu::PROT_GPU_SHARED_RW)?,
-                GFP_KERNEL,
-            )?;
-        }
-        for slot in 0..2 {
-            mappings.push(
-                self.object(self.completion_rings[slot].ok_or(EINVAL)?)?.map_alias(
-                    vm,
-                    low::COMPLETION_RINGS[slot],
-                    mmu::PROT_GPU_SHARED_RW,
-                )?,
-                GFP_KERNEL,
-            )?;
-        }
-        vm.install_compute_pool_mappings(shared.id, mappings)
+        vm.install_compute_pool_mappings(shared.id, KVec::new())
     }
 
     /// The descriptor-table views remain immutable for the firmware session.
@@ -1153,6 +1348,8 @@ impl InitData {
         self.objects.get(index).ok_or(EINVAL)
     }
 
+
+
     fn object_mut(&mut self, index: usize) -> Result<&mut KernelObject> {
         self.objects.get_mut(index).ok_or(EINVAL)
     }
@@ -1165,6 +1362,23 @@ impl InitData {
 
     fn alias(&mut self, index: usize, vm: &mmu::Vm, va: u64, prot: mmu::Prot) -> Result {
         let alias = self.object_mut(index)?.map_alias(vm, va, prot)?;
+        self.aliases.push(alias, GFP_KERNEL)?;
+        Ok(())
+    }
+
+    /// [`Self::alias`] for a build step, which takes the earlier build's alias on a rebuild.
+    fn alias_in_build(
+        &mut self,
+        env: &BuildEnv<'_>,
+        index: usize,
+        vm: &mmu::Vm,
+        va: u64,
+        prot: mmu::Prot,
+    ) -> Result {
+        let alias = match env.reused_alias(|a| a.iova() == va)? {
+            Some(alias) => alias,
+            None => self.object_mut(index)?.map_alias(vm, va, prot)?,
+        };
         self.aliases.push(alias, GFP_KERNEL)?;
         Ok(())
     }
@@ -1197,19 +1411,42 @@ impl InitData {
             base: range.start,
             dynamic: t8140::dynamic::upper(range.clone()),
             clusters,
+            reuse: core::cell::RefCell::new(core::mem::replace(&mut self.reuse, Reuse::new())),
         };
+        let rebuild = env.reuse.borrow().active;
+        self.build_graph(&env, dev, cfg, metrics, active_cores, variant)?;
+        let left = env.reuse.into_inner();
+        if !left.objects.is_empty() || !left.aliases.is_empty() {
+            return Err(EINVAL);
+        }
+        if rebuild {
+            self.republish_compute()?;
+        }
+        Ok(())
+    }
+
+    fn build_graph(
+        &mut self,
+        env: &BuildEnv<'_>,
+        dev: &AsahiDrmDevice,
+        cfg: &Config,
+        metrics: &KernelObject,
+        active_cores: u32,
+        variant: &super::fw::Variant,
+    ) -> Result {
+        let clusters = env.clusters;
         if variant.graph == super::fw::variant::InitGraph::V25G83 {
-            return self.build_25g83(&env, cfg, metrics, active_cores, variant);
+            return self.build_25g83(env, cfg, metrics, active_cores, variant);
         }
         (self.active_effort, self.coarse_base_opp) =
             active_effort(&Self::opps(dev, cfg.opps, clusters)?, cfg.perf()?)?;
-        self.map_register_windows(&env, cfg.windows)?;
-        let tables = self.build_descriptor_tables(&env, abi::private::SIZE)?;
-        self.build_render_free_lists(&env)?;
-        let first_block = self.build_render_pool(&env)?;
-        self.build_compute_pools(&env, first_block)?;
-        let bundle = self.build_bundle(&env, cfg, metrics)?;
-        self.initialize_firmware_objects(&env, cfg, &tables, &bundle)
+        self.map_register_windows(env, cfg.windows)?;
+        let tables = self.build_descriptor_tables(env, abi::private::SIZE)?;
+        self.build_render_free_lists(env)?;
+        let first_block = self.build_render_pool(env)?;
+        self.build_compute_pools(env, first_block)?;
+        let bundle = self.build_bundle(env, cfg, metrics)?;
+        self.initialize_firmware_objects(env, cfg, &tables, &bundle)
     }
 
     fn map_register_windows(
@@ -1220,6 +1457,10 @@ impl InitData {
         for window in windows {
             for instance in 0..window.instances {
                 let (phys, va, size) = window.mapping(instance).ok_or(EINVAL)?;
+                if let Some(alias) = env.reused_alias(|a| a.iova() == va)? {
+                    self.aliases.push(alias, GFP_KERNEL)?;
+                    continue;
+                }
                 self.aliases.push(
                     env.vm.map_io(
                         env.dev.as_ref().as_ref(),
@@ -1263,15 +1504,15 @@ impl InitData {
             })?;
         self.pb = pb;
         self.page_pool = page_pool;
-        self.alias(pb, env.lower, low::PB_DESCRIPTORS, GS)?;
-        self.alias(page_pool, env.lower, low::PAGE_POOL_DESCRIPTORS, GS)?;
+        self.alias_in_build(env, pb, env.lower, low::PB_DESCRIPTORS, GS)?;
+        self.alias_in_build(env, page_pool, env.lower, low::PAGE_POOL_DESCRIPTORS, GS)?;
         let index = self.add(env.fixed(high::INDEX, INDEX_SIZE, GFS, WB)?)?;
         self.object_mut(index)?
             .initialize::<abi::IndexTable>(0, |table| {
                 table.init();
                 Ok(())
             })?;
-        self.alias(index, env.lower, low::INDEX, GFS)?;
+        self.alias_in_build(env, index, env.lower, low::INDEX, GFS)?;
         let fwctl = self.add(env.fixed(high::FWCTL, abi::FWCTL_SIZE, FS, WB)?)?;
         Ok(DescriptorTables {
             pb,
@@ -1281,29 +1522,29 @@ impl InitData {
     }
 
     /// Render and boot free-list controls, descriptor pages and the two queue contexts.
+    ///
+    /// All of them sit in the upper half, which every execution context includes, and only the
+    /// firmware reads and writes them: they are firmware-only. The descriptor pages hold the
+    /// completion stamps the host takes as proof that a render's cache maintenance finished,
+    /// and the boot free list's control becomes the device-wide compute pool's.
     fn build_render_free_lists(&mut self, env: &BuildEnv<'_>) -> Result {
-        use mmu::{
-            PROT_FW_PRIV_RW as FP, PROT_FW_SHARED_RW as FS, PROT_GPU_FW_PRIV_RW as GFP,
-            PROT_GPU_FW_SHARED_RW as GFS,
-        };
+        use mmu::{PROT_FW_PRIV_RW as FP, PROT_FW_SHARED_RW as FS};
         use CpuMap::WriteCombined as WC;
-        for (offset, state, class, prot, initial) in [
+        for (offset, state, class, initial) in [
             (
                 high::RENDER_FREE_LIST,
                 high::RENDER_FREE_LIST_STATE,
                 abi::FreeListClass::One,
-                FP,
                 abi::FreeListState::RENDER,
             ),
             (
                 high::BOOT_FREE_LIST,
                 high::BOOT_FREE_LIST_STATE,
                 abi::FreeListClass::Two,
-                GFP,
                 abi::FreeListState::BOOT,
             ),
         ] {
-            let control = self.add(env.fixed(offset, mmu::UAT_PGSZ, prot, WC)?)?;
+            let control = self.add(env.fixed(offset, mmu::UAT_PGSZ, FP, WC)?)?;
             self.object_mut(control)?.write(
                 0,
                 abi::FreeListControl::new(&abi::FreeListArgs {
@@ -1315,20 +1556,17 @@ impl InitData {
                     state_va: env.base + state,
                 }),
             )?;
-            let state_prot = if class == abi::FreeListClass::One {
-                FS
-            } else {
-                GFS
-            };
-            let state = self.add(env.fixed(state, mmu::UAT_PGSZ, state_prot, WC)?)?;
+            let state = self.add(env.fixed(state, mmu::UAT_PGSZ, FS, WC)?)?;
             self.object_mut(state)?.write(0, initial)?;
             if class == abi::FreeListClass::Two {
                 self.boot_control = Some(control);
                 self.boot_state = Some(state);
             }
         }
-        self.stamps[0] = self.add(env.fixed(high::DESCRIPTOR_PAGE_A, mmu::UAT_PGSZ, GFS, WC)?)?;
-        self.stamps[1] = self.add(env.fixed(high::DESCRIPTOR_PAGE_B, mmu::UAT_PGSZ, GFP, WC)?)?;
+        self.stamps[0] = self.add(env.fixed_kept(
+            high::DESCRIPTOR_PAGE_A, mmu::UAT_PGSZ, FS, WC)?)?;
+        self.stamps[1] = self.add(env.fixed_kept(
+            high::DESCRIPTOR_PAGE_B, mmu::UAT_PGSZ, FP, WC)?)?;
         self.add(env.fixed(high::TA_CONTEXT, CONTEXT_SIZE, FS, WC)?)?;
         self.add(env.fixed(high::FRAGMENT_CONTEXT, CONTEXT_SIZE, FS, WC)?)?;
         Ok(())
@@ -1339,11 +1577,7 @@ impl InitData {
     fn build_render_pool(&mut self, env: &BuildEnv<'_>) -> Result<usize> {
         use mmu::PROT_GPU_SHARED_RW as GS;
         use CpuMap::WriteBack as WB;
-        let pages = self.add(KernelObject::backing(
-            env.dev,
-            low::RENDER_PAGE_LIST_SIZE,
-            WB,
-        )?)?;
+        let pages = self.add(env.backing(low::RENDER_PAGE_LIST_SIZE, WB)?)?;
         self.object_mut(pages)?
             .initialize::<[u64; low::RENDER_PAGE_LIST_SIZE / 8]>(0, |list| {
                 abi::fill_page_list(
@@ -1351,26 +1585,19 @@ impl InitData {
                     (0..low::RENDER_BLOCKS_INITIAL as usize).map(low::render_block),
                 )
             })?;
-        let runs = self.add(KernelObject::backing(
-            env.dev,
-            low::RENDER_RUN_LIST_SIZE,
-            WB,
-        )?)?;
+        let runs = self.add(env.backing(low::RENDER_RUN_LIST_SIZE, WB)?)?;
         let first_block = self.objects.len();
         for _ in 0..low::RENDER_BLOCKS_ALLOCATED {
-            self.add(KernelObject::backing(
-                env.dev,
-                abi::FREE_LIST_BLOCK_SIZE,
-                WB,
-            )?)?;
+            self.add(env.backing(abi::FREE_LIST_BLOCK_SIZE, WB)?)?;
         }
         self.render_pages = Some(pages);
         self.render_runs = Some(runs);
         self.render_blocks = first_block..self.objects.len();
-        self.alias(pages, env.render, low::RENDER_PAGE_LIST, GS)?;
-        self.alias(runs, env.render, low::RENDER_RUN_LIST, GS)?;
+        self.alias_in_build(env, pages, env.render, low::RENDER_PAGE_LIST, GS)?;
+        self.alias_in_build(env, runs, env.render, low::RENDER_RUN_LIST, GS)?;
         for block in 0..low::RENDER_BLOCKS_MAPPED {
-            self.alias(
+            self.alias_in_build(
+                env,
                 first_block + block,
                 env.render,
                 low::render_block(block),
@@ -1382,10 +1609,14 @@ impl InitData {
 
     /// Compute free-list controls and states, zero blocks, run list and the compute page
     /// list inside the render blocks.
+    ///
+    /// The controls and states sit in the upper half, which every execution context includes,
+    /// and only the firmware reads and writes them: they are firmware-only, as the render free
+    /// list's are.
     fn build_compute_pools(&mut self, env: &BuildEnv<'_>, first_block: usize) -> Result {
-        use mmu::PROT_GPU_FW_SHARED_RW as GFS;
+        use mmu::{PROT_FW_SHARED_RW as FS, PROT_GPU_FW_SHARED_RW as GFS};
         use CpuMap::{WriteBack as WB, WriteCombined as WC};
-        let compute = self.add(env.fixed(high::COMPUTE_FREE_LIST, mmu::UAT_PGSZ, GFS, WC)?)?;
+        let compute = self.add(env.fixed(high::COMPUTE_FREE_LIST, mmu::UAT_PGSZ, FS, WC)?)?;
         self.object_mut(compute)?.write(
             0,
             abi::FreeListControl::new(&abi::FreeListArgs {
@@ -1397,23 +1628,17 @@ impl InitData {
                 state_va: env.base + high::COMPUTE_FREE_LIST_STATE,
             }),
         )?;
-        let compute_state = self.add(KernelObject::backing(env.dev, mmu::UAT_PGSZ, WB)?)?;
+        let compute_state = self.add(env.backing(mmu::UAT_PGSZ, WB)?)?;
         self.object_mut(compute_state)?
             .write(0, abi::FreeListState::COMPUTE)?;
-        let compute_runs = self.add(KernelObject::new(
-            env.dev,
-            env.lower,
-            Placement::At(low::COMPUTE_RUN_LIST),
-            mmu::UAT_PGSZ,
-            GFS,
-            WC,
-        )?)?;
+        let compute_runs =
+            self.add(env.lower_at(low::COMPUTE_RUN_LIST, mmu::UAT_PGSZ, GFS, WC)?)?;
         self.object_mut(compute_runs)?
             .initialize::<[abi::FreeListRunSlot; mmu::UAT_PGSZ / 0x40]>(0, |list| {
                 abi::fill_run_list(list, low::COMPUTE_FREE_LIST_BLOCKS)
             })?;
         let ready =
-            self.add(env.fixed(high::COMPUTE_READY_FREE_LIST, mmu::UAT_PGSZ, GFS, WC)?)?;
+            self.add(env.fixed(high::COMPUTE_READY_FREE_LIST, mmu::UAT_PGSZ, FS, WC)?)?;
         self.object_mut(ready)?.write(
             0,
             abi::FreeListControl::new(&abi::FreeListArgs {
@@ -1426,7 +1651,7 @@ impl InitData {
             }),
         )?;
         for state in [high::COMPUTE_READY_FREE_LIST_STATE, high::COMPUTE_STATE] {
-            let obj = self.add(env.fixed(state, mmu::UAT_PGSZ, GFS, WC)?)?;
+            let obj = self.add(env.fixed(state, mmu::UAT_PGSZ, FS, WC)?)?;
             self.object_mut(obj)?
                 .write(0, abi::FreeListState::COMPUTE)?;
         }
@@ -1466,7 +1691,7 @@ impl InitData {
             let offset = high::BUNDLE + abi::bundle::COMPLETION_RINGS[slot] as u64;
             let ring = self.add(env.fixed(offset, abi::COMPLETION_RING_SIZE, FP, WB)?)?;
             self.completion_rings[slot] = Some(ring);
-            self.alias(ring, env.lower, low::COMPLETION_RINGS[slot], GS)?;
+            self.alias_in_build(env, ring, env.lower, low::COMPLETION_RINGS[slot], GS)?;
             *completion_ring = abi::CompletionRing {
                 low_va: low::COMPLETION_RINGS[slot],
                 high_va: env.base + offset,
@@ -1475,8 +1700,15 @@ impl InitData {
         let qos = self.add(env.dynamic(abi::QOS_SIZE, mmu::UAT_PGSZ as u64, FS, WC)?)?;
         self.qos = qos;
         fence(Ordering::SeqCst);
-        let metrics_alias =
-            metrics.alias_in(env.vm, env.dynamic.clone(), cfg.pm_metrics()?.size as u64, GFS)?;
+        let metrics_alias = match env.reused_alias(|a| env.dynamic.contains(&a.iova()))? {
+            Some(alias) => alias,
+            None => metrics.alias_in(
+                env.vm,
+                env.dynamic.clone(),
+                cfg.pm_metrics()?.size as u64,
+                GFS,
+            )?,
+        };
         self.metrics_fw_va = metrics_alias.iova();
         self.aliases.push(metrics_alias, GFP_KERNEL)?;
         fence(Ordering::SeqCst);

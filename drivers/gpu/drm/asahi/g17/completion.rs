@@ -23,6 +23,7 @@ use core::sync::atomic::{
     fence as barrier, AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering,
 };
 use kernel::{
+    bindings,
     dma_fence::{Fence, FenceContexts, RawDmaFence, UserFence},
     new_mutex,
     prelude::*,
@@ -178,6 +179,12 @@ impl Destinations {
         vas
     }
 
+    /// Whether the host publishes any timestamp of this command, firmware window stamps
+    /// included: [`Destination::write_window`] still confirms the value, or writes it after a
+    /// miss, before the command's fence signals, and only the fragment end stamp ever goes
+    /// through the window. A later command's fence, and a GPU query read or reset, must stay
+    /// ordered behind that host step, so a window stamp keeps the command an ordered
+    /// [`Publication`] like any other.
     pub(crate) fn has_outputs(&self) -> bool {
         self.stamps.iter().any(Option::is_some)
     }
@@ -378,7 +385,7 @@ impl ComputeTimestampCache {
     /// queued, so a smaller cache refills and frees a page for nearly every command.
     const RETAINED: usize = 256;
     /// The cache grows to `RETAINED` only in contexts that queue that deep.
-    const INITIAL: usize = 8;
+    const INITIAL: usize = 32;
 
     pub(crate) fn new() -> Result<Arc<Self>> {
         let pages = KVec::with_capacity(Self::INITIAL, GFP_KERNEL)?;
@@ -587,6 +594,44 @@ impl Completion {
         )
     }
 
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn test_pair(
+        contexts: &FenceContexts,
+        status: &Arc<VmStatus>,
+    ) -> Result<(Arc<Self>, Fence)> {
+        let (output, handle) = HostOutput::test_pair(contexts, status, false, false)?;
+        let client = Arc::new(crate::usage::Client::new(), GFP_KERNEL)?;
+        let usage = Arc::new(crate::usage::Lane::new(client), GFP_KERNEL)?;
+        let completion = Arc::pin_init(
+            pin_init!(Self {
+                status: status.clone(),
+                output,
+                terminal: None,
+                compute: None,
+                m5_compute <- new_mutex!(None, "M5 queue timestamps"),
+                is_compute: true,
+                feed: None,
+                context_id: 0,
+                usage,
+                sources: None,
+                vm_job <- new_mutex!(None, "G17 command VM pin"),
+                render <- new_mutex!(None, "G17 command render lease"),
+                signalled: AtomicBool::new(false),
+                retirement_queued: AtomicBool::new(false),
+                accepted: AtomicBool::new(false),
+                timeout_error: AtomicI32::new(0),
+                replays: AtomicU8::new(0),
+                replay_timeout: AtomicBool::new(false),
+                blamed: AtomicBool::new(false),
+                interrupted: AtomicBool::new(false),
+                firmware_consumer: AtomicBool::new(false),
+                class: AtomicU8::new(0),
+            }),
+            GFP_KERNEL,
+        )?;
+        Ok((completion, handle))
+    }
+
     pub(crate) fn fence(&self) -> Fence {
         Fence::from_fence(&self.output.output().fence)
     }
@@ -594,6 +639,17 @@ impl Completion {
         self.terminal
             .as_ref()
             .map_or_else(|| self.fence(), |fence| Fence::from_fence(fence))
+    }
+    /// Lock-free status of [`Self::scheduler_fence`], avoiding a `dma_fence_get`/`dma_fence_put`
+    /// round-trip when the caller only inspects readiness or failure.
+    pub(crate) fn scheduler_fence_status(&self) -> i32 {
+        unsafe extern "C" {
+            fn asahi_g17_completion_fence_status(fence: *mut bindings::dma_fence) -> i32;
+        }
+        let fence = self.terminal.as_ref().unwrap_or(&self.output.output().fence);
+        // SAFETY: `self` owns the live private `CompletionFence` throughout this read, and
+        // `CompletionFence` has no polling `signaled` callback.
+        unsafe { asahi_g17_completion_fence_status(fence.raw()) }
     }
     pub(crate) fn publication(&self) -> Option<Arc<Publication>> {
         self.output.publication()
@@ -636,8 +692,8 @@ impl Completion {
     pub(crate) fn clear_source_published(&self) {
         self.output.output().member.clear_published();
     }
-    pub(super) fn set_source_ready(&self, ready: Fence) {
-        self.output.output().member.set_source_ready(ready);
+    pub(super) fn set_source_ready(&self, compute: bool, ready: Fence) {
+        self.output.output().member.set_source_ready(compute, ready);
     }
     pub(super) fn needs_source_ready(&self) -> bool {
         self.output.output().member.needs_source_ready()
@@ -734,6 +790,9 @@ impl Completion {
             .is_ok();
         if accepted {
             self.clear_source_published();
+            if let Some(sources) = &self.sources {
+                sources.release();
+            }
             self.replay_timeout.store(true, Ordering::Release);
             // Callers replay only work proven not to have started; the new
             // publication runs from the beginning and reports its own result.
@@ -753,6 +812,11 @@ impl Completion {
     pub(crate) fn has_firmware_consumer(&self) -> bool {
         self.firmware_consumer.load(Ordering::Acquire)
             || self.output.output().member.has_firmware_consumer()
+    }
+
+    /// Whether a consumer on another logical queue named this command's submission in firmware.
+    pub(crate) fn has_cross_queue_consumer(&self) -> bool {
+        self.output.output().member.has_firmware_consumer()
     }
 
     pub(crate) fn take_replay_timeout(&self) -> bool {
@@ -1022,11 +1086,11 @@ impl Completion {
             // render its fragment pass in the second.
             if self.is_compute {
                 if let Some([start, end]) = compute {
-                    feed.note_pass(start, end);
+                    feed.note_pass(self.context_id, start, end);
                     feed.note_work(self.context_id, start, end);
                 }
             } else {
-                feed.note_pass(ticks[2], ticks[3]);
+                feed.note_pass(self.context_id, ticks[2], ticks[3]);
                 // The whole render, from the first of its two halves that ran to the last.
                 let start = [ticks[0], ticks[2]].into_iter().filter(|&tick| tick != 0).min();
                 feed.note_work(self.context_id, start.unwrap_or(0), ticks[1].max(ticks[3]));
@@ -1144,5 +1208,11 @@ mod window_tests {
         assert!(!dest.allows_window());
         assert_eq!(dest.window_vas(), [0; 4]);
         assert!(!dest.handed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn compute_timestamp_cache_initial_covers_typical_pipeline() {
+        assert!(ComputeTimestampCache::INITIAL >= 32);
+        assert!(ComputeTimestampCache::INITIAL <= ComputeTimestampCache::RETAINED);
     }
 }
