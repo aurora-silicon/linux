@@ -23,9 +23,9 @@
 #define DCP_PRIVACY_TRANSITION		8
 #define DCP_PRIVACY_TAPER		16
 
-#define DCP_PRIVACY_GREEN		0x33f066
-#define DCP_PRIVACY_RED			0xff3b4d
-#define DCP_PRIVACY_ORANGE		0xff8c26
+#define DCP_PRIVACY_GREEN		0x5fc481
+#define DCP_PRIVACY_RED			0xcf5665
+#define DCP_PRIVACY_ORANGE		0xd98847
 
 struct dcp_privacy_rect {
 	int x, y;

@@ -571,9 +571,9 @@ static void privacy_colours_blend_only_at_the_seams(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(mask, 196 * unit, width), DCP_PRIVACY_ORANGE);
 	KUNIT_EXPECT_TRUE(test, dcp_privacy_colour(mask, 200 * unit, width) != DCP_PRIVACY_GREEN);
 	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(mask, 204 * unit, width), DCP_PRIVACY_GREEN);
-	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(DCP_PRIVACY_RAW_MIC, 0, width),
-			DCP_PRIVACY_ORANGE);
-	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(DCP_PRIVACY_CAMERA, 0, width), DCP_PRIVACY_GREEN);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(DCP_PRIVACY_HQ_MIC, 0, width), 0xcf5665U);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(DCP_PRIVACY_RAW_MIC, 0, width), 0xd98847U);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(DCP_PRIVACY_CAMERA, 0, width), 0x5fc481U);
 }
 
 static void privacy_backing_covers_the_shape_and_glow(struct kunit *test)
