@@ -50,6 +50,11 @@ def mutate(code, name):
         new = "\t/* mutated: QDR MR8 bits dropped */"
         assert old in code, "qdr mr8 target missing"
         return code.replace(old, new, 1)
+    if name == "drop-nonqdr-stepdown-r200":
+        old = "\tlow->r200 = (cur->r200 & ~0x18000000U) | 0x00008000U;"
+        new = "\t/* mutated: r200 DRAMPLL bits not cleared */"
+        assert old in code, "nonqdr stepdown r200 target missing"
+        return code.replace(old, new, 1)
     raise ValueError(f"unknown mutation: {name}")
 
 
@@ -721,6 +726,81 @@ static void test_gp104_gddr5x_qdr_5005(void)
 	assert((cfg.mr5 & 0x00000980U) == 0x00000800U);
 }
 
+static void test_gp104_inherited_nonqdr_stepdown(void)
+{
+	u8 rom[0x1000];
+	struct nvkm_bios bios = { .data = rom, .size = sizeof(rom) };
+	struct nvkm_device dev = { .bios = &bios, .chipset = 0x134 };
+	struct nvkm_fb fb = { .subdev = { .device = &dev } };
+	struct nvbios_pll ref = make_refmpll();
+	struct gp100_refmpll_plan low_rplan = {};
+	struct gp100_ram_vbios_cfg cur_cfg = {}, low_cfg = {};
+	struct gp100_ram_saved cur_s = {}, low_s = {};
+	u32 low_mhz = 0;
+	const struct synth_range ranges[] = {
+		{    0,  540, 0x03, 0, 0, 0, 0x64, 0x9e, 0x81, 0x85 },
+		{ 1300, 3350, 0x4b, 0, 1, 2, 0x20, 0x06, 0x0a, 0xc8 },
+		{ 4500, 6000, 0xcb, 1, 2, 3, 0x00, 0x06, 0x0a, 0xc8 }, /* QDR */
+	};
+	const u32 perfs[] = { 405000, 810000, 5005000 };
+
+	build_synth_ram_rom(rom, sizeof(rom), ranges, 3, true, 0x44, perfs, 3);
+	/* Inherited state left by non-QDR 3337 MHz DRAMPLL */
+	cur_s.drampll_reg = 0x98010001U;
+	cur_s.r1373ec = 0x00030000U;
+	cur_s.r1373f0 = 0x00000002U;
+	cur_s.rd40 = 0x00000020U;
+	cur_s.r800 = 0x00000004U;
+	cur_s.r808 = 0x7a880070U;
+	cur_s.r200 = 0x1a8f1802U;
+	cur_s.r824 = 0xf78c8f85U;
+	cur_s.r82c = 0x00050000U;
+	cur_s.r830 = 0x0067a090U;
+	cur_s.r60c = 0xfd002050U;
+	cur_s.r610 = 0x30033e77U;
+	cur_s.r614 = 0x30033e77U;
+	cur_s.r100778 = 0x00000333U;
+	cur_s.r250 = 0x07d000a2U;
+	cur_s.r978 = 0x887e1e0fU;
+	cur_s.mr0 = 0x00000875U;
+	cur_s.mr1 = 0x001000b0U;
+	cur_s.mr3 = 0x00300023U;
+	cur_s.mr5 = 0x00500180U;
+	cur_s.mr7 = 0x00700000U;
+	cur_s.mr8 = 0x00800400U;
+	cur_s.has_mem_vref = true;
+	cur_s.mem_vref_high = 0x2000U;
+	cur_s.mem_vref_low = 0x1000U;
+	cur_s.mem_vref_bits = 0x2000U;
+
+	assert(gp100_ram_vbios_timing(&fb.subdev, 3337, cur_s.mr0, cur_s.mr1,
+				      cur_s.mr3, cur_s.mr5, cur_s.mr7,
+				      cur_s.mr8, &cur_cfg) == 0);
+	assert(cur_cfg.use_drampll && !cur_cfg.is_qdr);
+	assert(gp100_ram_select_vbios_low_refmpll(&fb.subdev, &ref,
+						  cur_cfg.flags2 & 0x04,
+						  &cur_s, &low_mhz,
+						  &low_rplan, &low_cfg) == 0);
+	assert(low_mhz == 405);
+	assert(!low_cfg.use_drampll && !low_cfg.is_qdr);
+	assert(low_rplan.out_khz == 405000);
+
+	gp100_ram_build_low_refmpll_state(&cur_s, &low_cfg, &low_s);
+	assert(low_s.drampll_reg == 0x98010002U);
+	assert(low_s.r1373ec == 0x00010000U);
+	assert(low_s.r1373f0 == 0x00000001U);
+	assert((low_s.rd40 & 0x00000020U) == 0);
+	assert(low_s.r808 == 0x48000070U);
+	assert(low_s.r200 == 0x028f9802U);
+	assert(low_s.r824 == 0x40848fe7U);
+	assert(low_s.r82c == 0x00150000U);
+	assert(low_s.r830 == 0x00271091U);
+	assert(low_s.r250 == 0x07d000a3U);
+	assert(low_s.r978 == 0x887a3e0fU);
+	assert(low_s.mem_vref_bits == cur_s.mem_vref_low);
+	assert((low_s.mr8 & 0x00000220U) == 0);
+}
+
 static void test_gp106_gddr5_fixed_fbvddq(void)
 {
 	u8 rom[0x1000];
@@ -839,6 +919,7 @@ int main(void)
 	test_fbpa_topologies();
 	test_gp102_gddr5x();
 	test_gp104_gddr5x_qdr_5005();
+	test_gp104_inherited_nonqdr_stepdown();
 	test_gp106_gddr5_fixed_fbvddq();
 	test_gp107_gddr5_and_fbvddq_guard();
 	test_slave_clocks_and_bounds();
@@ -854,7 +935,8 @@ def main():
     parser.add_argument("--mutation", choices=("drop-fbvddq-match-guard",
                                                "drop-gddr5-type04-req",
                                                "drop-fbpa-fuse-mask",
-                                               "drop-qdr-mr8-bits"))
+                                               "drop-qdr-mr8-bits",
+                                               "drop-nonqdr-stepdown-r200"))
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
 
@@ -875,6 +957,8 @@ def main():
         extract_func(ram_c, "gp100_ram_train_load("),
         extract_func(ram_c, "gp100_ram_active_fbpa_mask("),
         extract_func(ram_c, "gp100_ram_select_vbios_target("),
+        extract_func(ram_c, "gp100_ram_select_vbios_low_refmpll("),
+        extract_func(ram_c, "gp100_ram_build_low_refmpll_state("),
         extract_func(clk_c, "gp100_bios_parse_slaves("),
     ])
 
