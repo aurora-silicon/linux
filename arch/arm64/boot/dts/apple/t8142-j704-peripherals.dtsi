@@ -60,6 +60,7 @@
 		label = "pmp";
 		/* The PMP's SRAM, which the driver reads first. */
 		power-domains = <&ps_pms_sram>;
+		apple,always-on;
 	};
 
 	ps_pms_sram: power-controller@5a0 {
@@ -175,6 +176,11 @@
 		reg = <3 0x8c600000 0 0x4000>, <3 0x8de00000 0 0x120000>;
 		reg-names = "smc", "sram";
 		mboxes = <&smc_mbox>;
+		/*
+		 * Told of a deep sleep after the other coprocessors stopped: ANS
+		 * fails its IDLE handshake when the SMC hears first.
+		 */
+		apple,sleep-late-notice;
 
 		smc_hwmon: hwmon {
 			compatible = "apple,smc-hwmon";

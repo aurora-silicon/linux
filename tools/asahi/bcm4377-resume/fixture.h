@@ -141,9 +141,9 @@ static bool firmware_resume, dark_wake;
 static bool pm_resume_via_firmware(void) { return firmware_resume; }
 static bool pm_dark_wake(void) { return dark_wake; }
 
-static void bcm4377_queue_rebind(struct bcm4377_data *b, const char *why)
+static void bcm4377_queue_rebind(struct bcm4377_data *b, const char *why, bool failure)
 {
-	assert(b == active && why);
+	assert(b == active && why && failure);
 	rebind_count++;
 }
 static bool of_machine_is_compatible(const char *s) {assert(!strcmp(s,"apple,j493"));return board_j493;}

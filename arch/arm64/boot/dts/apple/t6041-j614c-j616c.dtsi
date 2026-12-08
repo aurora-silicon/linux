@@ -52,6 +52,7 @@
 		chain@0 {
 			reg = <0>;
 			label = "ext3";
+			apple,dcp = <&dcpext3>;
 			apple,pwrgate-aux;
 			apple,gapf-offset = <0x740>;
 			apple,pwrgate-offsets = <0xfb4 0xfd8>;
@@ -64,6 +65,7 @@
 		chain@1 {
 			reg = <1>;
 			label = "ext2";
+			apple,dcp = <&dcpext2>;
 			apple,pwrgate-aux;
 			apple,gapf-offset = <0xd80>;
 			apple,pwrgate-offsets = <0xb34 0xb58>;
@@ -76,6 +78,7 @@
 		chain@2 {
 			reg = <2>;
 			label = "ext1";
+			apple,dcp = <&dcpext1>;
 			apple,pwrgate-aux;
 			apple,gapf-offset = <0xd00>;
 			apple,pwrgate-offsets = <0x6b4 0x6d8>;
@@ -88,6 +91,7 @@
 		chain@3 {
 			reg = <3>;
 			label = "ext0";
+			apple,dcp = <&dcpext0>;
 			apple,pwrgate-aux;
 			apple,gapf-offset = <0x840>;
 			apple,pwrgate-offsets = <0x234 0x258>;
@@ -1905,6 +1909,7 @@
 			     <19 IRQ_TYPE_EDGE_RISING>;
 		interrupt-names = "irq", "select", "sleep", "wake";
 		apple,event-irq-in-sleep;
+		wakeup-source;
 		apple,sleep-ssps;
 
 		typec0: connector {
@@ -1956,6 +1961,7 @@
 			     <45 IRQ_TYPE_EDGE_RISING>;
 		interrupt-names = "irq", "select", "sleep", "wake";
 		apple,event-irq-in-sleep;
+		wakeup-source;
 		apple,sleep-ssps;
 
 		typec1: connector {
@@ -1998,6 +2004,7 @@
 			     <19 IRQ_TYPE_EDGE_RISING>;
 		interrupt-names = "irq", "select", "sleep", "wake";
 		apple,event-irq-in-sleep;
+		wakeup-source;
 		apple,sleep-ssps;
 
 		typec2: connector {

@@ -40,6 +40,7 @@ ASAHI = ROOT / 'tools/asahi'
 GPU = ROOT / 'tools/testing/selftests/drivers/gpu'
 APPLE = ROOT / 'tools/testing/selftests/drivers/apple'
 AVE_TESTS = ROOT / 'drivers/media/platform/apple/ave/tests'
+FWABI = ROOT / 'tools/aurora-fwabi'
 
 PASS = 'pass'
 KILL = 'kill'
@@ -62,6 +63,8 @@ def mutations(flag, names, base, expect=KILL):
 ASAHI_TESTS = {
     'amdgpu-vcn-rlc-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-vcn-header-bounds', 'drop-rlc-csb-enomem'), out()),
+    'nouveau-gp10x-reclock-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-fbvddq-match-guard', 'drop-gddr5-type04-req', 'drop-fbpa-fuse-mask'), out()),
     'amdgpu-vm-16k-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-subpage-offset', 'drop-spanned-contiguity',
                                    'drop-rom-nonposted'), out()),
@@ -85,6 +88,15 @@ ASAHI_TESTS = {
                                    'drop-nonposted-fault-migrate',
                                    'drop-vm-bind-page-check',
                                    'drop-push-iomem', 'drop-acquire-iomap-np'), out()),
+    'nouveau-gp10x-fan-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-hysteresis-deadband',
+                                   'drop-sensor-err-failsafe',
+                                   'drop-pmu-active-fallback'), out()),
+    'nouveau-gp10x-idle-mclk-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-disp-active-guard',
+                                   'drop-idle-hysteresis',
+                                   'drop-unpark-on-pin',
+                                   'unpark-while-busy'), out()),
     'xe-16k-nonposted-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('ring-ctl-page-size', 'guc-page-shift',
                                    'emit-pte-page-size', 'query-min-align-4k',
@@ -151,6 +163,8 @@ ASAHI_TESTS = {
                                      (out() + ['--mutation', 'live-reseed'], KILL)],
     'hardware-defaults-tests.py': [([], PASS)],
     'j613-mtp-s2idle-tests.py': [([], PASS)],
+    'legacy-probe-compat-tests.py': [([], PASS)]
+        + mutations('--mutation', ('start-cpu-before-select', 'accept-g14x-27-2'), []),
     'legacy-wq-prepub-abort-tests.py': [([], PASS)]
         + mutations('--mutation', ('old-job-drop-rollback',
                                    'old-submission-drop-last-submitted',
@@ -209,6 +223,11 @@ ASAHI_TESTS = {
                                    'no-status-clear', 'reconfig-before-bark', 'register-after-arm',
                                    'hwrunning-after-arm', 'no-wd1-adopt',
                                    'no-t6050-wake-restore'), out()),
+    # c80d78247f3d frees the image's swap pages while its signature may still be on the disk.
+    'hibernate-signature-tests.py': [(out(), PASS),
+                                     (out() + ['--old-ref', 'c80d78247f3de9d7444bf903207d472f26585af4'], KILL)]
+        + mutations('--mutation', ('writer-free-always', 'writer-ignore-map-page',
+                                   'free-unchecked', 'no-flush'), out()),
     'apple-m4-pmu-tests.py': [([], PASS)]
         + mutations('--mutation', ('m1-layout', 'cycles-anywhere', 'expose-8-9', 'flags-in-event'), []),
     # 255761f1d55f leaves streams on a domain whose paging attach failed part way.
@@ -311,6 +330,8 @@ ASAHI_TESTS = {
                                    'publish-before-reserve', 'no-claim'), out()),
     'brcmf-pcie-dma-tests.py': [(out('--output'), PASS)]
         + mutations('--mutation', ('narrow-stream', 'ignore-aperture', 'revision-wide'), out('--output')),
+    'brcmf-pcie-wowl-dt-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('deep-hot-any-irq', 'deep-hot-kept'), out()),
     'brcmf-pcie-reset-irq-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('remove-irq-after-reset', 'reset-irq-after-reset', 'remove-reset-after-detach'), out()),
     'brcmf-ps-nap-tests.py': [(out(), PASS)]
@@ -343,7 +364,7 @@ ASAHI_TESTS = {
                                    'd3-absent-bar0', 'd3-isr-guard', 'd3-euclean-clear',
                                    's2idle-d0-absent-bar0', 's2idle-d0-cold-reprobe',
                                    's2idle-d0-allones-reprobe', 'wowl-deep-relay',
-                                   'wowl-deep-msi', 'wowl-deep-report'), out()),
+                                   'wowl-deep-msi', 'wowl-deep-report', 'wowl-deep-arm'), out()),
     'brcmf-wowl-filter-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('base-order', 'mask-last', 'totsize', 'no-track'), out()),
     'brcmfmac-scan-timeout-tests.py': [(out('--output'), PASS)],
@@ -415,7 +436,7 @@ ASAHI_TESTS = {
         '--mutation', ['skip-dart', 'skip-admac', 'skip-bound', 'leak-ep'], []),
     # External s2r_ext quiesce before A500/idle and live-firmware preservation on idle refusal.
     'dcp-s2r-ext-idle-tests.py': [([], PASS)]
-        + mutations('--mutation', ('skip-quiesce', 'skip-post-a500-idle', 'skip-retry',
+        + mutations('--mutation', ('skip-quiesce', 'skip-post-a500-idle', 'retry-on-refusal',
                                      'mark-live-crashed', 'skip-idle-undo',
                                      'skip-fixed-hdmi-reconnect'), []),
     # A fixed (non-Type-C) output takes its DP AV service again after a sleep.
@@ -768,6 +789,8 @@ ASAHI_TESTS = {
                                    'block-firmware-early', 'skip-compute-producer-check',
                                    'skip-render-producer-check', 'copy-try-early-bool',
                                    'host-deps-skip-shared'), []),
+    'g17-m5-rt-scheduler-tests.py': [([], PASS)]
+        + mutations('--mutation', ('drop-wdog-slot-guard', 'drop-deadline-check', 'drop-in-task-guard'), []),
     'g17-direct-stage-prefixes-tests.py': [([], PASS)]
         + mutations('--mutation', ('reject-staged', 'skip-render-tiling',
                                    'skip-tiling-prefix', 'skip-compute-resolve',
@@ -839,8 +862,7 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('every-count', 'sibling-only', 'compute-every-count',
                                    'hazard-every-count', 'count-ignored', 'idle-siblings-promoted',
                                    'no-count', 'compute-dropped', 'hazard-dropped',
-                                   'render-dropped', 'render-several-only', 'own-pair-promoted',
-                                   'own-pair-untyped-dropped', 'own-pair-hazard-promoted',
+                                   'render-dropped', 'render-several-only', 'own-pair-dropped',
                                    'undrained-promoted'), []),
     'g17-render-depth-tests.py': [([], PASS)]
         + mutations('--mutation', ('global-forgive-64', 'm5-stuck-32'), []),
@@ -913,7 +935,17 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('drop-boot-trained-gpios',
                                    'wrong-reset-direction',
                                    'drop-aux-phased-guard',
-                                   'drop-asis-enoent'), []),
+                                   'drop-asis-enoent',
+                                   'noirq-hw-teardown',
+                                   'drop-wakeup-check',
+                                   'pre-commit-pwren-off',
+                                   'pwren-before-prepare-regs',
+                                   'drop-saved-committed-flag',
+                                   'bad-smc-key-base',
+                                   'restore-perst-high-while-unpowered',
+                                   'pre-commit-port-quiesce',
+                                   'quiesce-after-perst',
+                                   'wrong-pme-turn-off-offset'), []),
     'pciec-policy-tests.py': [(out(), PASS)],
     'pmgr-bus-tests.py': [([], PASS)],
     'sep-suspend-errors-tests.py': [(out(), PASS)]
@@ -977,6 +1009,11 @@ ASAHI_TESTS = {
     't6030-wiring-tests.py': [(out(), PASS), (out() + ['--old-classifier', 'tb'], PASS),
                               (out() + ['--old-classifier', 'dcp'], PASS)],
     't6040-calibration-tests.py': [([], PASS)],
+    # 403bd959de38 skips GP PCIe save/stop/restore when apcie_sys_gp is auto-clock-gated (ACTUAL 4).
+    't6041-sleep-apcie-auto-tests.py': [([], PASS),
+                                        (['--ref', '403bd959de3818734301c445d1b524a853caa348'], KILL)]
+        + mutations('--mutation', ('no-save-wake', 'no-clk-wake', 'no-clear-poll',
+                                   'wrong-order', 'wake-gp-order'), []),
     't604x-cpu-order-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
     't6050-dp-tunnel-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
     't6050-combo-join-tests.py': [([], PASS)],
@@ -984,7 +1021,8 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('smc-alarm-overlap', 'drop-pmu-irq', 'drop-rtc-aliases'),
                     out('--output') + ['--dtc', '{dtc}']),
     't8112-j473-sleep-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
-        + mutations('--mutation', ('drop-wake-reasons', 'drop-sleep-ssps', 'wrong-wake-bit'),
+        + mutations('--mutation', ('drop-wake-reasons', 'drop-sleep-ssps', 'wrong-wake-bit',
+                                   'drop-sleep-tested', 'drop-pcie-axi2af'),
                     out('--output') + ['--dtc', '{dtc}']),
     't8132-apcie-sleep-tests.py': [([], PASS)],
     't8132-display-gate-tests.py': [([], PASS)],
@@ -1058,6 +1096,12 @@ SUITES = [
     # This revision keeps every session stopped beside a running one.
     ('ave-recovery-old', AVE_TESTS, ['python3', '-I', '-B', 'run-recovery.py',
                                      '--ref', '2fd49a614f3deeb465e3a1378f963e476d52774c'], KILL),
+    # fwabi: firmware tables generated from facts files must equal the hand tables.
+    ('fwabi-ane-gen', FWABI, ['python3', '-I', '-B', 'ane-fw-gen-tests.py']),
+    ('fwabi-ane-gen-flip-pin', FWABI, ['python3', '-I', '-B', 'ane-fw-gen-tests.py', '--mutation', 'flip-pin'], KILL),
+    ('fwabi-ane-gen-drop-ce-env', FWABI, ['python3', '-I', '-B', 'ane-fw-gen-tests.py', '--mutation', 'drop-ce-env'], KILL),
+    ('fwabi-ane-gen-data-size', FWABI, ['python3', '-I', '-B', 'ane-fw-gen-tests.py', '--mutation', 'data-size'], KILL),
+    ('fwabi-ane-gen-text-dva', FWABI, ['python3', '-I', '-B', 'ane-fw-gen-tests.py', '--mutation', 'text-dva'], KILL),
     ('ave-input', AVE_TESTS, ['python3', '-I', '-B', 'run-input.py']),
     ('ave-ipc', AVE_TESTS, ['python3', '-I', '-B', 'run-ipc.py']),
 ]

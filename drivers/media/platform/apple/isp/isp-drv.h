@@ -435,6 +435,7 @@ struct apple_isp {
 	struct v4l2_ctrl_handler ctrl_handler;
 	struct v4l2_ctrl *exposure_priority;
 	struct v4l2_ctrl *power_line_frequency;
+	struct v4l2_ctrl *face_detect;
 	/* read-only exposure report of the last frame, NULL without one */
 	struct v4l2_ctrl *gain;
 	struct v4l2_ctrl *exposure;
@@ -532,6 +533,13 @@ struct apple_isp {
 	void *fw_heap;
 	void *fw_heap_copy;
 	size_t fw_heap_size;
+	/*
+	 * With hw->fw_restart, across a hibernation: the CRC32 of the firmware
+	 * text segment at the freeze. The boot that resumes the image must have
+	 * loaded the same text again for the firmware to start (apple_isp_restore()).
+	 */
+	u32 fw_text_crc;
+	bool fw_text_crc_valid;
 	/* hw, as this device runs it (see apple_isp_select_hw()) */
 	struct apple_isp_hw hw_local;
 	struct isp_surf *log_surf;
@@ -573,6 +581,8 @@ struct apple_isp {
 	 */
 	bool ane_untested;
 	bool ane_failed;
+	/* Face detection was enabled for this stream and starts with it. */
+	bool face_detection;
 	struct workqueue_struct *wq;
 
 	int num_ipc_chans;

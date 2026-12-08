@@ -2602,9 +2602,17 @@ impl DeferredBatch {
         }
         self.has_source_completions = false;
         self.source_count = 0;
+        unsafe extern "C" {
+            fn asahi_g17_rt_ev_begin_inline();
+            fn asahi_g17_rt_ev_end_inline();
+        }
+        // SAFETY: no-op outside `aurora_g17_rt_ev`; drains woken RtSchedulers inline.
+        unsafe { asahi_g17_rt_ev_begin_inline() };
         for value in self.values.drain_all() {
             value.finish();
         }
+        // SAFETY: paired with `asahi_g17_rt_ev_begin_inline` on this same thread.
+        unsafe { asahi_g17_rt_ev_end_inline() };
         for binding in self.bindings.drain_all() {
             drop(binding);
         }
@@ -4579,6 +4587,48 @@ impl Backend {
         true
     }
 
+    pub(super) fn try_compute_queued(&self, packet: &Arc<super::job::Packet>) -> Option<Result> {
+        if !self.traversal_inline(packet)
+            || packet.has_failed_input()
+            || packet.completion.check_source_inputs().is_err()
+        {
+            return None;
+        }
+        if let Err(error) = packet.check_firmware_producers() {
+            if !packet.begin_publication() {
+                packet.completion.fail_unpublished(ECANCELED);
+                self.release_backlog(packet);
+                return Some(Err(ECANCELED));
+            }
+            packet.completion.fail_unpublished(error);
+            self.release_backlog(packet);
+            return Some(Err(error));
+        }
+        if !packet.begin_publication() {
+            packet.completion.fail_unpublished(ECANCELED);
+            self.release_backlog(packet);
+            return Some(Err(ECANCELED));
+        }
+        let mut deferred = self.publication_batch();
+        let result = match self.compute_direct_packet(packet, &mut deferred) {
+            Some(result) => result,
+            None => match deferred.ensure() {
+                Ok(batch) => self.compute_inline(packet, batch),
+                Err(error) => Err(error),
+            },
+        };
+        if matches!(result, Err(error) if error == render::FALLBACK) && !packet.is_published() {
+            deferred.finish_batch();
+            packet.abandon_publication();
+            return None;
+        }
+        self.hold_claim(None);
+        self.release_outer(crate::g17::job::Engine::Compute);
+        self.release_backlog(packet);
+        let result = self.finish_publication_inline(packet, result, &mut deferred);
+        Some(result)
+    }
+
     fn compute_direct_packet(
         &self,
         packet: &Arc<super::job::Packet>,
@@ -4760,7 +4810,11 @@ impl Backend {
         let check = || {
             if packet.cancel_requested() { return Err(ECANCELED); }
             self.admission_open()?;
-            if packet.completion.status().get() != 0 { return Err(EIO); }
+            if packet.context.outlived_firmware()
+                || packet.completion.status().get() != 0
+            {
+                return Err(EIO);
+            }
             Ok(())
         };
         let admission = Admission::new(deadline, &check);
@@ -5016,7 +5070,7 @@ impl super::Firmware {
     /// Both processors are stopped and their owner detached before this call.
     /// Error fences release their command mappings without the device mutex
     /// or an allocation-dependent collector.
-    fn finish_stopped_queues(&mut self) {
+    pub(in crate::g17) fn finish_stopped_queues(&mut self) {
         self.stop_render();
         for mut queue in self
             .queues
@@ -5099,6 +5153,11 @@ impl super::Shared {
         let firmware = {
             let mut state = self.state.lock();
             if let Some(firmware) = (*state).as_deref_mut() {
+                // A firmware told to stop parks itself first: its CPUs then stop with nothing
+                // in flight, and the next probe boots it again from the memory it was handed.
+                if !self.crashed.load(Ordering::Acquire) {
+                    firmware.park();
+                }
                 if let Some(secondary) = firmware.secondary.as_mut() {
                     secondary.stop();
                 }
@@ -5121,6 +5180,7 @@ impl super::Shared {
             firmware.finish_stopped_queues();
             // RTKit destruction still dereferences the mailbox provider.
             drop(firmware);
+            self.power_off_after_stop();
         }
     }
 }
