@@ -1286,6 +1286,7 @@ struct apple_dcp {
 	struct dcp_v27_early *v27_early;
 	/* TEST: a T6030 dcpext on the 27.2 image, idle-only (dcp-t6030-ext272.inc) */
 	struct dcp_ext272 *ext272;
+	bool ext272_pipe_off;
 	enum {
 		DCP_V27_TX_LIVE,
 		DCP_V27_TX_REPLIES,

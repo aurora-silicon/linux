@@ -6438,6 +6438,12 @@ int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
 	if (dcp_hib_gated(dcp))
 		return 0;
 
+	if (READ_ONCE(dcp->ext272_pipe_off)) {
+		crtc_state = drm_atomic_get_new_crtc_state(commit, crtc);
+		if (crtc_state && crtc_state->active)
+			dcp_poweron(to_apple_crtc(crtc)->dcp);
+	}
+
 	/* Disconnect cannot pass the admission check before these RPCs finish. */
 	guard(mutex)(&dcp->external_lock);
 	if (dcp_is_retained_external(dcp) &&
@@ -6687,8 +6693,11 @@ static void dcp_desktop_ext_repower(struct apple_dcp *dcp, struct drm_crtc *crtc
 	const struct drm_display_mode *phys;
 	struct drm_crtc_state *cs;
 
-	if (dcp->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP ||
-	    !dcp->desktop->ext_pipe_off || dcp->main_display ||
+	bool pipe_off = (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP &&
+			 dcp->desktop->ext_pipe_off) ||
+			READ_ONCE(dcp->ext272_pipe_off);
+
+	if (!pipe_off || dcp->main_display ||
 	    READ_ONCE(dcp->mode_state.valid) || !dcp->connector ||
 	    !READ_ONCE(dcp->connector->connected))
 		return;

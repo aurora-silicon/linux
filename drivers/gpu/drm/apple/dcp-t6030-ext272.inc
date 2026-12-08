@@ -54,6 +54,7 @@ MODULE_PARM_DESC(ext272_power_off, "TEST: T6030 27.2 dcpext idle stop: the firmw
 #define EXT272_HOLD_MS		12
 #define EXT272_POWER_US		50000
 #define EXT272_RTKIT_RETRIES	3
+#define EXT272_PLUG_MS		10000
 
 enum { EXT272_CPU, EXT272_FE, EXT272_SYS, EXT272_NPS };
 
@@ -75,6 +76,8 @@ struct dcp_ext272 {
 	bool running, stopped, powered_off;
 	/* Stopped without its idle: its transport is reset before it runs again */
 	bool cold;
+	/* Sleep RPCs (A534/A550) ran at suspend: send wake counterpart after restart */
+	bool rpcs_sent;
 	ktime_t off_at;
 	char steps[256];
 	unsigned int steps_len;
@@ -409,6 +412,8 @@ static void dcp_ext272_unbind_native(struct apple_dcp *dcp)
 		return;
 	x->running = false;
 	x->stopped = false;
+	x->rpcs_sent = false;
+	WRITE_ONCE(dcp->ext272_pipe_off, false);
 }
 
 static int dcp_ext272_probe(struct apple_dcp *dcp)
@@ -566,6 +571,10 @@ static int dcp_ext272_suspend(struct apple_dcp *dcp)
 	x->steps[0] = '\0';
 	x->steps_start = ktime_get();
 	if (!dcp->external) {
+		cancel_delayed_work_sync(&dcp->ext_plug_wq);
+		WRITE_ONCE(dcp->ext_plug_wait, false);
+		WRITE_ONCE(dcp->ext_relinking, false);
+		WRITE_ONCE(dcp->ext272_pipe_off, false);
 		dcp_disable_typec_work(dcp, false);
 		dcp_s2r_hdmi_irq_disable(dcp);
 		dcp_s2r_ext_disconnect(dcp);
@@ -585,11 +594,14 @@ static int dcp_ext272_suspend(struct apple_dcp *dcp)
 		goto cold;
 	}
 
+	x->rpcs_sent = false;
 	if (READ_ONCE(ext272_rpcs)) {
 		/* 27.0's names, sent under 27.2's tags: A539, A534, A115, A550. */
 		ret = dcp_ext272_step(x, "A539", iomfb_v27_sleep_call(dcp, "A489", NULL, 0, 4));
-		if (!ret)
+		if (!ret) {
+			x->rpcs_sent = true;
 			ret = dcp_ext272_step(x, "A534", iomfb_v27_sleep_rpc(dcp, false, false));
+		}
 		if (!ret)
 			ret = dcp_ext272_step(x, "A115", iomfb_v27_sleep_a115(dcp, false));
 		if (!ret)
@@ -649,6 +661,87 @@ teardown:
  * back, then the firmware restarted warm once the PMP has acknowledged its request again. One
  * that does not come back stays stopped, RUN off, until reboot; the next sleep leaves it so.
  */
+/*
+ * Match macOS 27.2's single stop/restart cycle after A550-wake (as on J516s internal
+ * dcp_v27_early_rtkit_cycle() and T6050 external dcp_v27_rtkit_cycle()) so A539,
+ * A534(1), A115(1) and the subsequent hotplug run in a fresh firmware session.
+ */
+static int dcp_ext272_wake_cycle(struct apple_dcp *dcp)
+{
+	struct dcp_ext272 *x = dcp->ext272;
+	void __iomem *control = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
+	u32 status = 0, run;
+	bool idle;
+	int ret;
+
+	ret = dcp_ext272_step(x, "cyc-settle", iomfb_queue_settle(dcp, msecs_to_jiffies(250)));
+	if (ret)
+		return ret;
+	usleep_range(5000, 6000);
+	ret = read_poll_timeout(iomfb_channels_idle, idle, idle, 1000, 100000, false, dcp);
+	if (dcp_ext272_step(x, "cyc-ch", ret))
+		return ret;
+	if (!dcp->external)
+		dcp_s2r_ext_quiesce_endpoints(dcp);
+	dcp_ext272_drain(dcp);
+	ret = apple_rtkit_idle(dcp->rtk);
+	if (ret) {
+		apple_rtkit_poll(dcp->rtk);
+		msleep(30);
+		ret = apple_rtkit_idle(dcp->rtk);
+	}
+	if (dcp_ext272_step(x, "cyc-idle", ret))
+		return ret;
+	ret = readl_poll_timeout(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_STATUS, status,
+				 status & APPLE_DCP_COPROC_CPU_STATUS_IDLE, 100, 5000);
+	dcp_ext272_step(x, "cyc-cpu", ret);
+	apple_rtkit_mailbox_off(dcp->rtk);
+	dcp_ext272_drain(dcp);
+	dcp_s2r_cpu_stop(dcp);
+	x->stopped = true;
+	WRITE_ONCE(dcp->s2r_fw_down, true);
+	ret = readl_poll_timeout(control, run, !(run & APPLE_DCP_COPROC_CPU_CONTROL_RUN), 10,
+				 10000);
+	if (dcp_ext272_step(x, "cyc-run", ret))
+		return ret;
+	ret = dcp_ext272_power_down(dcp);
+	if (ret)
+		return ret;
+	ret = dcp_ext272_step(x, "cyc-pwr", dcp_ext272_power_up(dcp));
+	if (ret)
+		return ret;
+	if (x->dart) {
+		ret = dcp_ext272_step(x, "cyc-dart", apple_dart_v27_cycle_on(x->dart));
+		x->dart = NULL;
+		if (ret)
+			return ret;
+	}
+	if (x->disp_dart) {
+		ret = dcp_ext272_step(x, "cyc-ddart", apple_dart_v27_cycle_on(x->disp_dart));
+		x->disp_dart = NULL;
+		if (ret)
+			return ret;
+	}
+	ret = dcp_ext272_step(x, "cyc-pmp", dcp_ext272_pmp(dcp, EXT272_PMP_WAKE_MS));
+	if (ret)
+		return ret;
+	dcp_s2r_forget_crash(dcp);
+	iomfb_v27_idle_cache_reset(dcp);
+	iomfb_opaque_x_restarted(dcp);
+	ret = dcp_ext272_step(x, "cyc-rtk", apple_rtkit_warm_restart(dcp->rtk));
+	if (ret)
+		return ret;
+	writel(readl(control) | APPLE_DCP_COPROC_CPU_CONTROL_RUN, control);
+	ret = dcp_ext272_step(x, "cyc-boot", apple_rtkit_boot(dcp->rtk));
+	if (ret) {
+		dcp_s2r_cpu_stop(dcp);
+		return ret;
+	}
+	x->stopped = false;
+	WRITE_ONCE(dcp->s2r_fw_down, false);
+	return 0;
+}
+
 static int dcp_ext272_resume(struct apple_dcp *dcp)
 {
 	struct dcp_ext272 *x = dcp->ext272;
@@ -685,7 +778,11 @@ static int dcp_ext272_resume(struct apple_dcp *dcp)
 	step = "RTKit";
 	if (x->cold)
 		iomfb_reset_transport(dcp);
+	x->steps_len = 0;
+	x->steps[0] = '\0';
+	x->steps_start = ktime_get();
 	dcp_s2r_forget_crash(dcp);
+	iomfb_v27_idle_cache_reset(dcp);
 	iomfb_opaque_x_restarted(dcp);
 	ret = apple_rtkit_warm_restart(dcp->rtk);
 	if (ret)
@@ -700,14 +797,50 @@ static int dcp_ext272_resume(struct apple_dcp *dcp)
 	x->stopped = false;
 	x->cold = false;
 	WRITE_ONCE(dcp->s2r_fw_down, false);
+	if (x->rpcs_sent) {
+		x->rpcs_sent = false;
+		step = "wake-rpcs";
+		ret = dcp_ext272_step(x, "A550-wake", iomfb_v27_sleep_rpc(dcp, true, true));
+		if (!ret)
+			ret = dcp_ext272_wake_cycle(dcp);
+		if (!ret)
+			ret = dcp_ext272_step(x, "A539",
+					      iomfb_v27_sleep_call(dcp, "A489", NULL, 0, 4));
+		if (!ret)
+			ret = dcp_ext272_step(x, "A534(1)",
+					      iomfb_v27_sleep_rpc(dcp, false, true));
+		if (!ret)
+			ret = dcp_ext272_step(x, "A115(1)", iomfb_v27_sleep_a115(dcp, true));
+		if (!ret)
+			ret = dcp_ext272_step(x, "settle",
+					      iomfb_queue_settle(dcp, msecs_to_jiffies(1000)));
+		if (ret) {
+			dcp_s2r_put_darts(dcp);
+			if (!x->stopped) {
+				dcp_s2r_cpu_stop(dcp);
+				x->stopped = true;
+				WRITE_ONCE(dcp->s2r_fw_down, true);
+			}
+			goto lost;
+		}
+	}
 	dcp_s2r_put_darts(dcp);
 	if (!dcp->external) {
+		WRITE_ONCE(dcp->mode_state.valid, false);
+		WRITE_ONCE(dcp->ext272_pipe_off, true);
 		dcp_typec_route_unpark(dcp);
 		iomfb_pause_presentation(dcp, false);
 		if (!READ_ONCE(dcp->typec_work_enabled))
 			dcp_enable_typec_work(dcp);
 		if (!dcp_is_typec_output(dcp) && dcp->hdmi_hpd &&
 		    !READ_ONCE(dcp->active_typec_route)) {
+			bool hpd = !READ_ONCE(dcp->hdmi_yielded) &&
+				   gpiod_get_value_cansleep(dcp->hdmi_hpd) > 0;
+
+			if (hpd) {
+				WRITE_ONCE(dcp->ext_relinking, true);
+				WRITE_ONCE(dcp->ext_plug_wait, true);
+			}
 			if (dcp->external_native || dcp->fixed_phy)
 				dcp_fabric_hdmi_reinit(dcp, "after the ext272 restart");
 			scoped_guard(mutex, &dcp->hpd_mutex) {
@@ -715,18 +848,26 @@ static int dcp_ext272_resume(struct apple_dcp *dcp)
 				dcp->dptxport[1].connected = false;
 			}
 			dcp_fixed_hdmi_reconnect(dcp, false);
+			if (hpd && READ_ONCE(dcp->ext_plug_wait))
+				mod_delayed_work(system_dfl_wq, &dcp->ext_plug_wq,
+						 msecs_to_jiffies(EXT272_PLUG_MS));
 		}
 		dcp_s2r_hdmi_irq_enable(dcp);
 	}
 	dcp_ext272_gates_log(dcp, "after the restart");
-	dev_info(dcp->dev, "TEST ext272: firmware restarted warm (%s)\n",
-		 pm_resume_via_firmware() ? "after the sleep" : "the sleep given up");
+	dev_info(dcp->dev, "TEST ext272: firmware restarted warm (%s)%s\n",
+		 pm_resume_via_firmware() ? "after the sleep" : "the sleep given up",
+		 x->steps);
 	return 0;
 lost:
 	x->running = false;
 	WRITE_ONCE(dcp->crashed, true);
-	if (!dcp->external)
+	if (!dcp->external) {
+		WRITE_ONCE(dcp->ext_plug_wait, false);
+		WRITE_ONCE(dcp->ext_relinking, false);
+		WRITE_ONCE(dcp->ext272_pipe_off, false);
 		dcp_typec_route_unpark(dcp);
+	}
 	dcp_ext272_gates_log(dcp, "after the failed restart");
 	dev_err(dcp->dev, "TEST ext272: firmware not back at %s: %d; stopped until reboot\n",
 		step, ret);
