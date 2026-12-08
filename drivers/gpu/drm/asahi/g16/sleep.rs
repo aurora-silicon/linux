@@ -114,7 +114,7 @@ impl Firmware {
                 &mut self.channels,
                 &mut self.events,
                 &self.init,
-                &super::fw::channels::devctl::DevCtl::idle_power_off(true),
+                &super::fw::channels::DevCtl::idle_power_off(true),
                 true,
             ) {
                 Ok(()) | Err(EAGAIN) => {}
