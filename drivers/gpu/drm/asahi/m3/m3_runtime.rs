@@ -1560,6 +1560,16 @@ impl Runtime {
         let chip=self.inner.device.soc().chip_id;
         if self.inner.asleep && self.inner.active.is_empty() {
             let _=self.inner.config.performance_request(chip,false);
+            // Publication is closed, but firmware that is still running (suspend-to-idle)
+            // repeats its event notification until its rings are consumed: keep draining
+            // them, or every repeat wakes the CPUs out of suspend-to-idle. A firmware held
+            // stopped after an aborted deep sleep posts nothing, so skip it.
+            let inner: &mut Inner=&mut *self.inner;
+            if !inner.sleep_held && !inner.fault_captured && inner.state.healthy() {
+                if let Err(error)=inner.config.drain(&inner.drm) {
+                    inner.capture_fault(error);
+                }
+            }
             return Service::Idle;
         }
         let busy=self.inner.state.healthy() &&
