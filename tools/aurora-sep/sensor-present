@@ -8,11 +8,14 @@ for a reader that binds a few milliseconds later. A single read then skipped
 aurora-sep-ready.service and fprintd on most boots.
 
 So a "no" from GET_INFO is final only once the driver has decided. Its
-diag/sensor_attach stays "unknown" until the attach-time bring-up has run,
-then reads "attached", "retrying" (the driver expects a reader and retries
-later) or "not-ready" (no reader, or every automatic bring-up fell short).
-While it is "unknown" this waits, for at most AURORA_SEP_SENSOR_WAIT seconds
-(default 15). A kernel without the attribute gets the single read.
+diag/sensor_attach reads "unknown" until the attach-time bring-up has run,
+"retrying" while a late attach is still to come, and then "attached" or
+"not-ready" (no reader, or every automatic bring-up fell short). Only
+"attached" and "not-ready" are verdicts: a Mac whose reader is withheld or
+absent can still pass through "retrying" on a kernel that does not know it.
+While there is no verdict this waits, for at most AURORA_SEP_SENSOR_WAIT
+seconds (default 40), and then assumes no reader. A kernel without the
+attribute gets the single read.
 """
 import fcntl
 import glob
@@ -30,16 +33,23 @@ INFO_BYTES = 32
 # _IOR(0xB1, 0x01, struct sep_bio_info) from apple-sep.h.
 GET_INFO = (2 << 30) | (INFO_BYTES << 16) | (0xB1 << 8) | 0x01
 POLL_S = 0.1
-# The driver's verdicts once the attach-time bring-up has run.
-EXPECTS_READER = ('attached', 'retrying')
+# The driver's verdicts once its automatic bring-up is over.
+READER = ('attached',)
 NO_READER = ('not-ready',)
+# The longest the driver takes to reach a verdict, from the first open: the
+# attach round (ATTACH.budget_ms, 10 s, plus its last attempt), the late
+# attach delay (LATE_ATTACH_DELAY_MS, 10 s) and the late round (10 s more),
+# with room for a slow attempt. A sensorless J700 on a kernel that still
+# retried reached "not-ready" 26.5 s after its first attempt.
+DEFAULT_WAIT_S = 40.0
 
 
 def wait_seconds():
     try:
-        return max(0.0, float(os.environ.get('AURORA_SEP_SENSOR_WAIT', '15')))
+        return max(0.0, float(os.environ.get('AURORA_SEP_SENSOR_WAIT',
+                                             DEFAULT_WAIT_S)))
     except ValueError:
-        return 15.0
+        return DEFAULT_WAIT_S
 
 
 def sensor_attach(sysfs=SYSFS):
@@ -73,11 +83,11 @@ def present(device=DEVICE, sysfs=SYSFS, wait=None, clock=time.monotonic,
             attach = sensor_attach(sysfs)
             if attach is None or attach in NO_READER:
                 return False
-            if attach in EXPECTS_READER:
+            if attach in READER:
                 return True
             if clock() >= deadline:
-                print('aurora-sep-sensor-present: the sensor bring-up had not '
-                      f'finished (sensor_attach {attach}); no reader assumed',
+                print('aurora-sep-sensor-present: the sensor bring-up reached '
+                      f'no verdict (sensor_attach {attach}); no reader assumed',
                       file=sys.stderr)
                 return False
             sleep(POLL_S)

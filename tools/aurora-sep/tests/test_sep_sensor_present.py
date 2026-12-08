@@ -97,9 +97,25 @@ class BringupRaceTests(unittest.TestCase):
         self.assertTrue(result)
         self.assertEqual(n, 3)
 
-    def test_driver_expecting_a_reader_is_present(self):
-        result, _ = self.run_probe([(0, 'unknown'), (0, 'retrying')])
+    def test_late_attach_that_binds_is_present(self):
+        result, n = self.run_probe([(0, 'unknown'), (0, 'retrying'),
+                                    (0, 'retrying'), (1, 'attached')])
         self.assertTrue(result)
+        self.assertEqual(n, 4)
+
+    def test_retrying_is_not_a_verdict(self):
+        # A sensorless J700 on a kernel that still retried: "retrying" for a
+        # while, then "not-ready". The check must wait for that and skip.
+        result, n = self.run_probe([(0, 'unknown'), (0, 'retrying'),
+                                    (0, 'retrying'), (0, 'not-ready')])
+        self.assertFalse(result)
+        self.assertEqual(n, 4)
+
+    def test_retrying_without_a_verdict_ends_at_the_bound(self):
+        with patch('sys.stderr'):
+            result, _ = self.run_probe([(0, 'retrying')], wait=2)
+        self.assertFalse(result)
+        self.assertGreaterEqual(self.now, 2)
 
     def test_driver_verdict_without_a_reader_is_final(self):
         result, n = self.run_probe([(0, 'not-ready')])
