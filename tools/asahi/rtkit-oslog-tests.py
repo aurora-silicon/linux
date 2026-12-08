@@ -98,6 +98,7 @@ static void apple_rtkit_free_buffer(struct apple_rtkit *r, struct apple_rtkit_sh
 { (void)r; ++freed; b->size=0; }
 #define kfree(p) ((void)(p))
 static int apple_mbox_start(struct mailbox *m) { (void)m; return start_error; }
+static int apple_mbox_restore(struct mailbox *m) { (void)m; return 0; }
 static int apple_rtkit_send_message(struct apple_rtkit *r, u8 ep, u64 msg, void *c, bool atomic)
 { (void)r; assert(ep==APPLE_RTKIT_EP_OSLOG && c==NULL && !atomic); ++sent; sent_message=msg; return send_error; }
 static int apple_rtkit_common_rx_get_buffer(struct apple_rtkit *r,

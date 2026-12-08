@@ -124,7 +124,7 @@ struct dcp_t6041_start_hw_stub_ctx {
 
 static struct dcp_t6041_start_hw_stub_ctx *dcp_t6041_start_hw_stub_cur;
 
-static int dcp_t6041_start_internal_hw_stub(struct apple_dcp *dcp)
+static int dcp_t6041_start_internal_hw_stub(struct apple_dcp *dcp, bool cold)
 {
 	struct dcp_t6041_start_hw_stub_ctx *ctx = dcp_t6041_start_hw_stub_cur;
 
@@ -198,9 +198,9 @@ static void dcp_t6041_dpms_policy(struct kunit *test)
 	host->v27_methods = methods;
 	KUNIT_EXPECT_TRUE(test, dcp_t6041_dpms_capable(host));
 	/* T6040 (M4 Pro) has the same display-power block: capable too. */
-	host->t6041_power.t6040 = true;
+	host->t6041_power.relink_ext = true;
 	KUNIT_EXPECT_TRUE(test, dcp_t6041_dpms_capable(host));
-	host->t6041_power.t6040 = false;
+	host->t6041_power.relink_ext = false;
 	KUNIT_EXPECT_TRUE(test, dcp_dpms_power_cycles(host));
 
 #ifdef CONFIG_SUSPEND
@@ -402,7 +402,7 @@ static int dcp_t6041_desktop_stop_stub(struct apple_dcp *host, bool dpms)
 	return ctx->stop_ret;
 }
 
-static int dcp_t6041_desktop_start_stub(struct apple_dcp *host)
+static int dcp_t6041_desktop_start_stub(struct apple_dcp *host, bool cold)
 {
 	struct dcp_t6041_desktop_dpms_ctx *ctx = dcp_t6041_desktop_dpms_cur;
 
@@ -470,7 +470,7 @@ static void dcp_t6041_v26_6_desktop_dpms(struct kunit *test)
 	host->connector_type = DRM_MODE_CONNECTOR_eDP;
 	host->sleep_host_stop = true;
 	host->t6041_power.main_chain = &main_chain;
-	host->t6041_power.t6040 = true;
+	host->t6041_power.relink_ext = true;
 
 	WRITE_ONCE(dcp_sleep_host_stop, true);
 	WRITE_ONCE(dcp_t6041_host, host);
@@ -497,9 +497,9 @@ static void dcp_t6041_v26_6_desktop_dpms(struct kunit *test)
 	/* 26.6 desktop internal panel uses classic DPMS, not soft DPMS. */
 	KUNIT_EXPECT_FALSE(test, dcp_uses_soft_dpms(host));
 	KUNIT_EXPECT_TRUE(test, dcp_t6041_dpms_capable(host));
-	host->t6041_power.t6040 = false;
+	host->t6041_power.relink_ext = false;
 	KUNIT_EXPECT_TRUE(test, dcp_t6041_dpms_capable(host));
-	host->t6041_power.t6040 = true;
+	host->t6041_power.relink_ext = true;
 
 	/* Runtime DPMS off stops host/firmware in one pass without fallback _dcp_poweroff(). */
 	dcp_poweroff(&pdev);

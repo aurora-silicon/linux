@@ -807,6 +807,40 @@ pub(crate) trait GpuManager: Send + Sync {
     fn fw_power_off(&self);
 }
 
+/// Hibernation-restore containment, independent of GPU generation.
+///
+/// A resume from a hibernation image comes up on a fresh warm boot with the
+/// coprocessor reset, so the firmware state captured in the image is gone.
+/// Before a backend's runtime touches that dead firmware, the PM core's
+/// hibernation `.restore_noirq` gives each present GPU backend a chance to
+/// mark itself lost: a failed GPU restore then leaves the GPU unusable until
+/// reboot while the system stays alive -- never a mailbox poke, a warm
+/// restart or a page-table teardown against stale firmware state.
+///
+/// The default is a no-op, so a generation that has not opted in keeps its
+/// current behaviour. A generation opts in by overriding this hook to mark
+/// its device lost.
+///
+/// A generation that can boot its firmware again on the restored kernel's
+/// objects also overrides the other hooks: `.freeze` stops the firmware for
+/// the image, `.freeze_noirq` copies the memory the image needs to boot it
+/// again, and `.thaw` restarts it with its memory intact. On the restored
+/// kernel it boots the firmware cold once every device resumed, so that
+/// clients keep their contexts. Its containment then only
+/// applies to an image that carries no such copy.
+pub(crate) trait HibRestoreContain {
+    fn hib_restore_contain(&self) {}
+    /// `.freeze`: stop the firmware for the image. An error refuses the
+    /// hibernation.
+    fn hib_freeze(&self) -> Result {
+        Ok(())
+    }
+    /// `.freeze_noirq`: the last step before the image is taken.
+    fn hib_freeze_late(&self) {}
+    /// `.thaw`: the image is written or the hibernation failed.
+    fn hib_thaw(&self) {}
+}
+
 /// Private generic trait for functions that don't need to escape this module.
 trait GpuManagerPriv {
     /// Decrement the pending submission counter.

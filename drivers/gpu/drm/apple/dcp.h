@@ -201,8 +201,9 @@ void dcp_fabric_pm_unregister(void);
 bool dcp_hold_resume_event(struct platform_device *pdev);
 bool dcp_s2r_firmware_stopped(struct platform_device *pdev);
 int dcp_t6041_s2r_all(bool start);
+bool dcp_ext_relinks(struct apple_dcp *dcp);
+void dcp_t6041_hib_restore(void);
 int dcp_t6041_s2idle(bool start);
-bool dcp_t6040_relinks(struct apple_dcp *dcp);
 
 int iomfb_start_rtkit(struct apple_dcp *dcp);
 void iomfb_ext26_start(struct apple_dcp *dcp);
@@ -239,7 +240,7 @@ void dcp_hdmi_disconnect(struct apple_dcp *dcp);
 void dcp_fabric_hybrid_kick(struct apple_dcp *dcp, unsigned int delay_ms);
 void dcp_hdmi_yield_link(struct apple_dcp *dcp);
 void dcp_link_recovery_schedule(struct apple_dcp *dcp);
-void dcp_t6040_plug_done(struct apple_dcp *dcp, bool plug);
+void dcp_ext_plug_done(struct apple_dcp *dcp, bool plug);
 
 /* Desktop 26.6 dual-pipe peer (dcp-peer-v26_6.inc, included from dcp.c) */
 struct dptx_port;
