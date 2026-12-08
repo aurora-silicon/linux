@@ -453,9 +453,10 @@ static int apple_plane_atomic_check(struct drm_plane *plane,
 	struct drm_rect *dst, src;
 	struct apple_plane_layout layouts[DCP_SURF_MAX_PLANES];
 	u32 buf_size, src_w, src_h, dst_w, dst_h;
-	bool scaled;
+	bool scaled, indicator_relight;
 	int ret;
 
+	indicator_relight = to_apple_atomic_state(commit)->indicator_relight == plane;
 	new_plane_state = drm_atomic_get_new_plane_state(commit, plane);
 	to_apple_plane_state(new_plane_state)->has_scaled_dst = false;
 
@@ -465,6 +466,7 @@ static int apple_plane_atomic_check(struct drm_plane *plane,
 			drm_atomic_get_new_crtc_state(commit, old->crtc) : NULL;
 
 		switch (dcp_ind_plane_check(old, new_plane_state, old_crtc_new,
+					    indicator_relight ||
 					    commit == READ_ONCE(to_apple_plane(plane)->indicator_commit),
 					    &dcp_indicator_fb_funcs)) {
 		case DCP_IND_PLANE_REJECT:
@@ -521,7 +523,8 @@ static int apple_plane_atomic_check(struct drm_plane *plane,
 
 	/* Indicator coordinates always refer to native scanout, including in a scaled mode. */
 	if (to_apple_plane(plane)->indicator && target) {
-		ret = dcp_indicator_check_plane(target, new_plane_state, crtc_state, false);
+		ret = dcp_indicator_check_plane(target, new_plane_state, crtc_state,
+						indicator_relight);
 		if (ret || !new_plane_state->visible)
 			return ret;
 		return apple_plane_get_fb_layout(new_plane_state->fb,

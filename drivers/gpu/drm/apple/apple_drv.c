@@ -771,6 +771,7 @@ static void apple_crtc_atomic_disable(struct drm_crtc *crtc,
 
 	if (crtc_state->active_changed && !crtc_state->active) {
 		dcp_poweroff(apple_crtc->dcp);
+		dcp_indicator_display_blank(platform_get_drvdata(apple_crtc->dcp));
 		if (apple_crtc->fabric_held) {
 			apple_crtc->fabric_held = false;
 			apple_drm_fabric_release();
@@ -908,6 +909,7 @@ static void apple_atomic_state_clear(struct drm_atomic_commit *state)
 {
 	drm_atomic_commit_default_clear(state);
 	to_apple_atomic_state(state)->failed_routes = 0;
+	to_apple_atomic_state(state)->indicator_relight = NULL;
 }
 
 static void apple_atomic_state_free(struct drm_atomic_commit *state)
@@ -1223,6 +1225,7 @@ static int apple_atomic_check(struct drm_device *dev,
 	struct drm_crtc_state *crtc_state;
 	int i, ret;
 
+	to_apple_atomic_state(state)->indicator_relight = NULL;
 	ret = apple_drm_take_unplugged_crtcs(state);
 	if (ret)
 		return ret;
@@ -1259,11 +1262,18 @@ static int apple_atomic_check(struct drm_device *dev,
 
 	for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
 		struct drm_plane_state *plane_state;
+		struct apple_dcp *dcp;
 
 		if (t8132_ext_crtc(crtc) || !crtc->primary)
 			continue;
 		if (!crtc_state->enable || !crtc_state->active)
 			continue;
+		dcp = platform_get_drvdata(to_apple_crtc(crtc)->dcp);
+		if (!drm_atomic_get_old_crtc_state(state, crtc)->active) {
+			ret = dcp_indicator_check_relight(dcp, state, crtc, crtc_state);
+			if (ret)
+				return ret;
+		}
 		if (!dcp_boot_surface_pending(to_apple_crtc(crtc)->dcp))
 			continue;
 

@@ -335,6 +335,29 @@ static void indicator_lit_across_suspend_asks_again(struct kunit *test)
  * state: what counts as unchanged, as a clear, as the CRTC going off, and as
  * the kernel's own framebuffer.
  */
+static void indicator_dpms_relight_confirms_the_kept_request(struct kunit *test)
+{
+	struct dcp_indicator ind = {};
+	struct dcp_ind_presentation request;
+
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
+	request = ind.request;
+	dcp_ind_present_done(&ind, request);
+	KUNIT_ASSERT_TRUE(test, dcp_ind_confirmed(&ind, request));
+
+	dcp_ind_display_blank(&ind);
+	KUNIT_EXPECT_TRUE(test, dcp_ind_wants_relight(&ind));
+	KUNIT_EXPECT_FALSE(test, dcp_ind_confirmed(&ind, request));
+	dcp_ind_present_done(&ind, (struct dcp_ind_presentation){});
+	KUNIT_EXPECT_FALSE(test, dcp_ind_confirmed(&ind, request));
+	dcp_ind_present_done(&ind, request);
+	KUNIT_EXPECT_TRUE(test, dcp_ind_confirmed(&ind, request));
+
+	KUNIT_ASSERT_TRUE(test, dcp_ind_stop(&ind));
+	dcp_ind_display_blank(&ind);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_wants_relight(&ind));
+}
+
 static void indicator_plane_check_reads_the_plane_state(struct kunit *test)
 {
 	static const struct drm_framebuffer_funcs own_funcs, user_funcs;
@@ -755,6 +778,7 @@ static struct kunit_case indicator_cases[] = {
 	KUNIT_CASE(indicator_retry_ends_with_the_request),
 	KUNIT_CASE(indicator_survives_a_display_that_is_not_ready),
 	KUNIT_CASE(indicator_lit_across_suspend_asks_again),
+	KUNIT_CASE(indicator_dpms_relight_confirms_the_kept_request),
 	KUNIT_CASE(indicator_plane_reservation),
 	KUNIT_CASE(indicator_plane_check_reads_the_plane_state),
 	KUNIT_CASE(indicator_non_h17_slot_lifecycle),

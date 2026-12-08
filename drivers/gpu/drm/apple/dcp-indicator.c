@@ -265,6 +265,56 @@ place:
 	return 0;
 }
 
+int dcp_indicator_check_relight(struct apple_dcp *dcp, struct drm_atomic_commit *commit,
+				struct drm_crtc *crtc, struct drm_crtc_state *cs)
+{
+	struct dcp_camera_indicator *ci;
+	struct drm_plane *plane;
+	struct drm_plane_state *ps, *old;
+	int ret;
+
+	if (!dcp || !dcp->camera_ind.has_surf)
+		return 0;
+	ci = &dcp->camera_ind;
+	scoped_guard(spinlock_irqsave, &ci->lock) {
+		if (!dcp_ind_wants_relight(&ci->state))
+			return 0;
+		plane = ci->plane;
+	}
+	if (!plane)
+		return 0;
+
+	ps = drm_atomic_get_plane_state(commit, plane);
+	if (IS_ERR(ps))
+		return PTR_ERR(ps);
+	old = drm_atomic_get_old_plane_state(commit, plane);
+	/* Validate a compositor's original assignment before changing it. */
+	if (dcp_ind_plane_check(old, ps, cs, false, &dcp_indicator_fb_funcs) ==
+	    DCP_IND_PLANE_REJECT)
+		return -EINVAL;
+
+	ret = dcp_indicator_check_plane(dcp, ps, cs, true);
+	if (ret || !ps->visible)
+		return ret;
+	ret = drm_atomic_set_crtc_for_plane(ps, crtc);
+	if (ret)
+		return ret;
+	to_apple_atomic_state(commit)->indicator_relight = plane;
+	cs->planes_changed = true;
+	return 0;
+}
+
+void dcp_indicator_display_blank(struct apple_dcp *dcp)
+{
+	struct dcp_camera_indicator *ci;
+
+	if (!dcp || !dcp->camera_ind.has_surf)
+		return;
+	ci = &dcp->camera_ind;
+	guard(spinlock_irqsave)(&ci->lock);
+	dcp_ind_display_blank(&ci->state);
+}
+
 /* The atomic state the kernel itself commits: the camera outline, or nothing. */
 static int dcp_indicator_commit(struct apple_dcp *dcp, bool on, bool wait)
 {

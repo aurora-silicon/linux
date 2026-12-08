@@ -20,6 +20,8 @@ struct apple_atomic_state {
 	struct drm_atomic_commit base;
 	/* Failed route transactions suppress both CRTC enables in this commit. */
 	u32 failed_routes;
+	/* Reserved indicator plane added by the driver during CRTC activation. */
+	struct drm_plane *indicator_relight;
 };
 
 #define to_apple_atomic_state(s) container_of(s, struct apple_atomic_state, base)

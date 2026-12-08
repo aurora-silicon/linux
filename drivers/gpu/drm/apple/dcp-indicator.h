@@ -208,9 +208,21 @@ static inline void dcp_ind_display_resumed(struct dcp_indicator *ind, bool plane
 }
 
 /* Wanted but not on the panel: the next present after a rebind asks again. */
+static inline bool dcp_ind_wants_relight(const struct dcp_indicator *ind)
+{
+	return ind->request.mask && ind->fade != DCP_IND_FADE_OUT;
+}
+
 static inline bool dcp_ind_wants_resume(const struct dcp_indicator *ind)
 {
-	return ind->request.mask && ind->state == DCP_IND_OFF && ind->fade != DCP_IND_FADE_OUT;
+	return ind->state == DCP_IND_OFF && dcp_ind_wants_relight(ind);
+}
+
+/* DPMS leaves capture active but invalidates the last presentation. */
+static inline void dcp_ind_display_blank(struct dcp_indicator *ind)
+{
+	if (ind->state == DCP_IND_LIT)
+		ind->state = DCP_IND_PENDING;
 }
 
 /*

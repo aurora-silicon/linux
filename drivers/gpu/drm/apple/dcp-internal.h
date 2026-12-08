@@ -2270,6 +2270,9 @@ void dcp_indicator_release(struct apple_dcp *dcp);
 void dcp_indicator_attach_plane(struct apple_dcp *dcp, struct drm_plane *plane);
 int dcp_indicator_check_plane(struct apple_dcp *dcp, struct drm_plane_state *ps,
 			      const struct drm_crtc_state *cs, bool start);
+int dcp_indicator_check_relight(struct apple_dcp *dcp, struct drm_atomic_commit *commit,
+				struct drm_crtc *crtc, struct drm_crtc_state *cs);
+void dcp_indicator_display_blank(struct apple_dcp *dcp);
 void dcp_indicator_swap_done(struct apple_dcp *dcp, struct drm_framebuffer *slot_fb);
 bool dcp_indicator_swap_prepare(struct apple_dcp *dcp, bool touched,
 				struct drm_framebuffer *slot_fb);
