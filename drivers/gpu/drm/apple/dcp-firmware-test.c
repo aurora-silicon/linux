@@ -605,6 +605,10 @@ static void dcp_typec_routes_available_children(struct kunit *test)
 		.name = "dcp", .full_name = "dcp", .child = &routes,
 	};
 
+	of_node_init(&child);
+	of_node_init(&routes);
+	of_node_init(&parent);
+
 	/* Empty typec-routes container has no available route children. */
 	KUNIT_EXPECT_FALSE(test, dcp_has_available_typec_routes(&parent));
 
@@ -1601,3 +1605,4 @@ static struct kunit_suite dcp_firmware_suite = {
 };
 
 kunit_test_suite(dcp_firmware_suite);
+MODULE_IMPORT_NS("EXPORTED_FOR_KUNIT_TESTING");
