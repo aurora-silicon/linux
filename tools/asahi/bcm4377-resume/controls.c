@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 static bool timeout_during_resume;
+static bool resume_sync_saw_unquiesce_pending;
+static bool resume_sync_clears_unquiesce;
 static unsigned int hci_resumes;
 static int hci_resume_sync(struct hci_dev *h)
 {
 	hci_resumes++;
+	resume_sync_saw_unquiesce_pending = active->unquiesce_pending;
+	if (resume_sync_clears_unquiesce)
+		active->unquiesce_pending = false;
 	if (timeout_during_resume)
 		hci_cmd_timeout(&h->cmd_timer.work);
 	return resume_error;
@@ -371,7 +376,36 @@ int main(int argc,char **argv) {
 		assert(b.hci_quiesced && b.quiesced && quiesces == 2);
 		firmware_resume = true;
 		assert(!bcm4377_resume(&dev));
-		assert(!b.hci_quiesced && !b.quiesced && b.needs_reset && !unquiesces);
+		assert(!b.hci_quiesced && !b.quiesced && !b.unquiesce_pending && b.needs_reset && !unquiesces);
+		break;
+	case 66:
+		/* Reopen after close-path quiesce holds unquiesce_pending across ring
+		 * creation so bcm4377_enqueue() does not clobber UNQUIESCE with AWAKE,
+		 * and clears it once open_rings returns (both success and failure).
+		 * Retained resume likewise holds unquiesce_pending across hci_resume_dev(),
+		 * skipping the settle wait when a completion cleared it and waiting only
+		 * when no completion arrived. */
+		req_locked = true;
+		assert(!hci_dev_close_sync(&h));
+		assert(b.hci_quiesced && !b.unquiesce_pending);
+		assert(!hci_dev_open_sync(&h));
+		assert(open_rings_saw_unquiesce_pending && !b.unquiesce_pending && !b.hci_quiesced);
+		assert(!hci_dev_close_sync(&h));
+		rings_error = -ETIMEDOUT;
+		reset_error = -EIO;
+		assert(bcm4377_hci_open(&h) == -EIO);
+		assert(open_rings_saw_unquiesce_pending && !b.unquiesce_pending && b.needs_reset);
+		rings_error = 0;
+		reset_error = 0;
+		b.needs_reset = false;
+		h.flags |= HCI_UP;
+		req_locked = false;
+		resume_sync_clears_unquiesce = true;
+		resume_cycle(&dev);
+		assert(resume_sync_saw_unquiesce_pending && !b.unquiesce_pending && !unquiesce_waits);
+		resume_sync_clears_unquiesce = false;
+		resume_cycle(&dev);
+		assert(resume_sync_saw_unquiesce_pending && !b.unquiesce_pending && unquiesce_waits == 1);
 		break;
  default:abort();
  }
