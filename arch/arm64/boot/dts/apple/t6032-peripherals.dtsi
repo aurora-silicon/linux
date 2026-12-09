@@ -585,6 +585,28 @@
 		#size-cells = <0>;
 		status = "disabled";
 	};
+
+	/*
+	 * The DebugUSB DockChannel serial channel (ADT dockchannel-uart, as
+	 * on the T6031 J516c): block at 0x2_a052_8000 with one 0x10000 stride
+	 * per channel, interrupt window 0x2_a050_c000 (0x18), IRQ 707,
+	 * enable-sw-drain. Channel 1 and its data/config offsets follow the
+	 * T6041 J575c description of the same ADT layout. Nothing drives it
+	 * on T6032 yet, so it stays disabled.
+	 */
+	dockchannel_uart: serial@2a053c000 {
+		compatible = "apple,dockchannel-uart";
+		reg = <0x2 0xa053c000 0x0 0x4000>,
+		      <0x2 0xa0538000 0x0 0x4000>,
+		      <0x2 0xa050c000 0x0 0x18>;
+		reg-names = "data", "config", "irq";
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 0 707 IRQ_TYPE_LEVEL_HIGH>;
+		apple,channel = <1>;
+		apple,sw-drain;
+		apple,tx-never-wait;
+		status = "disabled";
+	};
 };
 
 &die1 {
