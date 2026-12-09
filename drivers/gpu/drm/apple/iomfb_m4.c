@@ -1031,9 +1031,14 @@ struct dcp_m4_runtime {
 	int queue_gen[32];
 	/* ... and the PM epoch it was received in (ext_pm_epoch) */
 	int queue_pm[32];
+	/* ... and the monotonic arrival timestamp of each queued word */
+	ktime_t queue_ts[32];
 	/* ... of the word last taken, and of the callback being handled */
 	int word_gen, cb_gen;
 	int word_pm, cb_pm;
+	ktime_t word_ts, cb_ts;
+	/* When the last panel swap's D590 came in; iomfb_m4_swap() clears it first */
+	ktime_t swap_done_ts;
 	/*
 	 * Host calls of our own (not remote: not made inside an async callback)
 	 * outstanding, and the PM epoch the innermost one was sent in
@@ -1197,11 +1202,13 @@ static void dcp_m4_runtime_receive(struct iomfb_m4 *dcp, u64 word)
 		dcp->error = ret = -ENOSPC;
 		dcp->ready = false;
 	} else {
-		r->queue_pm[(r->head + r->count) % ARRAY_SIZE(r->queue)] =
-			atomic_read(&dcp->ext_pm_epoch);
-		r->queue_gen[(r->head + r->count) % ARRAY_SIZE(r->queue)] =
-			atomic_read(&dcp->ext_sink_gen);
-		r->queue[(r->head + r->count++) % ARRAY_SIZE(r->queue)] = word;
+		unsigned int tail = (r->head + r->count) % ARRAY_SIZE(r->queue);
+
+		r->queue_pm[tail] = atomic_read(&dcp->ext_pm_epoch);
+		r->queue_gen[tail] = atomic_read(&dcp->ext_sink_gen);
+		r->queue_ts[tail] = ktime_get();
+		r->queue[tail] = word;
+		r->count++;
 		complete(&r->received);
 	}
 	spin_unlock_irqrestore(&dcp->state_lock, flags);
@@ -1231,9 +1238,13 @@ static int dcp_m4_runtime_next(struct dcp_m4_runtime *r, u64 *word, bool wait)
 	spin_lock_irqsave(&dcp->state_lock, flags);
 	ret = dcp->error ? dcp->error : !r->count ? -EPROTO : 0;
 	if (!ret) {
-		r->word_gen = r->queue_gen[r->head % ARRAY_SIZE(r->queue)];
-		r->word_pm = r->queue_pm[r->head % ARRAY_SIZE(r->queue)];
-		*word = r->queue[r->head++ % ARRAY_SIZE(r->queue)];
+		unsigned int idx = r->head % ARRAY_SIZE(r->queue);
+
+		r->word_gen = r->queue_gen[idx];
+		r->word_pm = r->queue_pm[idx];
+		r->word_ts = r->queue_ts[idx];
+		*word = r->queue[idx];
+		r->head++;
 		r->count--;
 	}
 	spin_unlock_irqrestore(&dcp->state_lock, flags);
@@ -1475,8 +1486,12 @@ static int dcp_m4_runtime_swap_done(void *cookie, u32 id)
 	struct dcp_m4_ext_done done = r->ext_done;
 	int ret, i, slot;
 
-	if (!r->dcp->external)
-		return dcp_m4_swap_record_done(&r->swap, id);
+	if (!r->dcp->external) {
+		ret = dcp_m4_swap_record_done(&r->swap, id);
+		if (!ret)
+			r->swap_done_ts = r->cb_ts;
+		return ret;
+	}
 	r->ext_done.valid = false;
 	/* Its payload unread: shown, and no earlier swap named. */
 	if (!done.valid)
@@ -2069,6 +2084,7 @@ static int dcp_m4_runtime_callback(struct dcp_m4_runtime *r, u64 word)
 	u64 ack;
 	const char *stage = "offset";
 	int ret, offset, gen, pm;
+	ktime_t ts;
 
 	dma_rmb();
 	ret = dcp_m4_callback_begin(&dcp->transaction, dcp->rpc, DCP_M4_RPC_SIZE, word, &packet);
@@ -2109,11 +2125,13 @@ static int dcp_m4_runtime_callback(struct dcp_m4_runtime *r, u64 word)
 		dev_dbg(dcp->dev, "Flagged D006 header=%12ph null-byte=%02x; ACK route=342\n",
 			 (u8 *)dcp->rpc + offset, input[80]);
 	stage = "dispatch";
-	/* This callback's word's sink generation, across nested calls. */
+	/* This callback's word's metadata, across nested calls. */
 	gen = r->cb_gen;
 	pm = r->cb_pm;
+	ts = r->cb_ts;
 	r->cb_gen = r->word_gen;
 	r->cb_pm = r->word_pm;
+	r->cb_ts = r->word_ts;
 	ret = -ENOENT;
 	if (dcp->external)
 		ret = dcp_m4_external_callback(r, packet.tag, packet.remote, snapshot,
@@ -2125,6 +2143,7 @@ static int dcp_m4_runtime_callback(struct dcp_m4_runtime *r, u64 word)
 					       input + packet.input_size, packet.output_size);
 	r->cb_gen = gen;
 	r->cb_pm = pm;
+	r->cb_ts = ts;
 	kfree(snapshot);
 	if (ret)
 		goto failed;
@@ -3829,6 +3848,8 @@ static int iomfb_m4_swap(struct iomfb_m4 *dcp, const struct dcp_m4_frame *frame)
 		prepared = dcp_backlight_prepare(dcp->owner, true, &present);
 	if (prepared && prepared != -EALREADY && prepared != -ENODATA)
 		return prepared;
+	/* Only this swap's own D590 sets it again (dcp_m4_runtime_swap_done()). */
+	dcp->runtime->swap_done_ts = 0;
 	ret = dcp_m4_runtime_swap_brightness(dcp->runtime, frame,
 					    !prepared, present.nits);
 	if (!prepared)
@@ -3915,9 +3936,12 @@ bool iomfb_m4_has_ctm(struct apple_dcp *owner)
 /*
  * The CRTC's colour matrix as of a commit (NULL: none), for the commit's own
  * frame or, with @present, for the frame on screen presented again. Nothing is
- * sent until the CRTC first has a matrix, nor for an unchanged one.
+ * sent until the CRTC first has a matrix, nor for an unchanged one. When it
+ * presents the frame again, *@presented (if given) gets the time that swap
+ * completed (its D590); it is left as it is when no swap is sent or it fails.
  */
-int iomfb_m4_set_ctm(struct apple_dcp *owner, const struct drm_color_ctm *ctm, bool present)
+int iomfb_m4_set_ctm(struct apple_dcp *owner, const struct drm_color_ctm *ctm,
+		     bool present, ktime_t *presented)
 {
 	struct iomfb_m4 *dcp = owner->v26_6;
 	u64 fw[9];
@@ -3943,10 +3967,13 @@ int iomfb_m4_set_ctm(struct apple_dcp *owner, const struct drm_color_ctm *ctm, b
 		ret = iomfb_m4_send_matrix(dcp);
 	if (!ret)
 		ret = iomfb_m4_swap(dcp, &dcp->active_frame);
-	if (ret)
+	if (ret) {
 		dcp_m4_failed(dcp, ret);
-	else
+	} else {
+		if (presented)
+			*presented = dcp->runtime->swap_done_ts ?: ktime_get();
 		iomfb_m4_idle_cache_kick(dcp);
+	}
 out:
 	mutex_unlock(&dcp->lock);
 	return ret;
@@ -4098,9 +4125,13 @@ static const struct attribute_group iomfb_m4_adapt_group = {
 	.attrs = iomfb_m4_adapt_attrs,
 };
 
-/* As iomfb_m4_present(), @dst_y panel rows down: a notch-free frame. */
+/*
+ * As iomfb_m4_present(), @dst_y panel rows down: a notch-free frame. *@presented
+ * (if given) gets the time the frame's swap completed (its D590); it is left as
+ * it is when the frame is not shown.
+ */
 int iomfb_m4_present_at(struct apple_dcp *owner, struct drm_framebuffer *fb,
-			dma_addr_t dva, size_t mapped, u32 dst_y)
+			dma_addr_t dva, size_t mapped, u32 dst_y, ktime_t *presented)
 {
 	struct iomfb_m4 *dcp = owner->v26_6;
 	struct drm_framebuffer *retire = NULL;
@@ -4155,6 +4186,8 @@ int iomfb_m4_present_at(struct apple_dcp *owner, struct drm_framebuffer *fb,
 		dcp_m4_failed(dcp, ret);
 		goto out;
 	}
+	if (presented)
+		*presented = dcp->runtime->swap_done_ts ?: ktime_get();
 	retire = dcp->active_fb;
 	dcp->active_fb = fb;
 	dcp->active_frame = frame;
@@ -4170,7 +4203,7 @@ out:
 int iomfb_m4_present(struct apple_dcp *owner, struct drm_framebuffer *fb,
 		     dma_addr_t dva, size_t mapped)
 {
-	return iomfb_m4_present_at(owner, fb, dva, mapped, 0);
+	return iomfb_m4_present_at(owner, fb, dva, mapped, 0, NULL);
 }
 
 int iomfb_m4_blank(struct apple_dcp *owner)

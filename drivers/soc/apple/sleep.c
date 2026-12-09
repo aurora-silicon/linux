@@ -479,6 +479,8 @@ struct apple_sleep_gate_coproc {
 	const char *path;
 	bool must_stop;
 	u32 ps;
+	/* Read-only firmware-owned PS word (PMGR2 PSD): inspected at the gate, never in ps_all. */
+	bool ps_ro;
 	/* Only with a proven-readable ASC RUN control, never an arbitrary status. */
 	bool allow_unstarted;
 	bool strict_unbound;
@@ -763,6 +765,9 @@ struct apple_sleep_soc {
 	unsigned int ncluster_cpu;
 	/* "cpu-start": a core's bit is BIT(cpu_start_stride * cluster + core). */
 	unsigned int cpu_start_stride;
+	/* Per-core PS word spacing for trace dumps (0: T8142's P at 0x30, stride 8). */
+	u32 cpu_ps_p_offset;
+	u32 cpu_ps_stride;
 	/*
 	 * "cpu-start", for a SoC whose clusters don't sit a fixed stride apart (T6040: E 0-3, P0
 	 * 4-9, P1 10-15): each cluster's first bit, a core's bit is then BIT(first + core) and
@@ -3035,6 +3040,7 @@ static void t8142_c1_6_report(struct device *dev)
 #define T8142_ED_CLUSTERS	2
 #define T8142_ED_CORES		6
 static void __iomem *t8142_ed[T8142_ED_CLUSTERS][T8142_ED_CORES];
+static unsigned int t8142_ed_affinity = 2;
 static bool sleep_ed_release = true;
 module_param_named(ed_release, sleep_ed_release, bool, 0644);
 MODULE_PARM_DESC(ed_release, "T8142: EDLAR unlock + EDPRCR := 0 before each core's last deep WFI");
@@ -3044,13 +3050,15 @@ static void t8142_ed_unmap(void *p)
 	iounmap((void __iomem *)p);
 }
 
-static void t8142_ed_map(struct device *dev)
+static void t8142_ed_map(struct device *dev, unsigned int cluster_affinity)
 {
 	unsigned int cpu, n = 0;
 
+	t8142_ed_affinity = cluster_affinity ?: 2;
 	for_each_possible_cpu(cpu) {
 		u64 mpidr = cpu_logical_map(cpu);
-		unsigned int c = MPIDR_AFFINITY_LEVEL(mpidr, 2), k = MPIDR_AFFINITY_LEVEL(mpidr, 0);
+		unsigned int c = MPIDR_AFFINITY_LEVEL(mpidr, t8142_ed_affinity);
+		unsigned int k = MPIDR_AFFINITY_LEVEL(mpidr, 0);
 		void __iomem *ed;
 
 		if (c >= T8142_ED_CLUSTERS || k >= T8142_ED_CORES || t8142_ed[c][k])
@@ -3074,7 +3082,8 @@ static void t8142_ed_report(struct device *dev)
 
 	for_each_possible_cpu(cpu) {
 		u64 mpidr = cpu_logical_map(cpu);
-		unsigned int c = MPIDR_AFFINITY_LEVEL(mpidr, 2), k = MPIDR_AFFINITY_LEVEL(mpidr, 0);
+		unsigned int c = MPIDR_AFFINITY_LEVEL(mpidr, t8142_ed_affinity);
+		unsigned int k = MPIDR_AFFINITY_LEVEL(mpidr, 0);
 		void __iomem *ed = (c < T8142_ED_CLUSTERS && k < T8142_ED_CORES) ? t8142_ed[c][k] : NULL;
 
 		if (ed)
@@ -3088,7 +3097,8 @@ static void t8142_ed_report(struct device *dev)
 static void t8142_ed_release(void)
 {
 	u64 mpidr = read_cpuid_mpidr();
-	unsigned int c = MPIDR_AFFINITY_LEVEL(mpidr, 2), k = MPIDR_AFFINITY_LEVEL(mpidr, 0);
+	unsigned int c = MPIDR_AFFINITY_LEVEL(mpidr, t8142_ed_affinity);
+	unsigned int k = MPIDR_AFFINITY_LEVEL(mpidr, 0);
 	void __iomem *ed;
 
 	if (!READ_ONCE(sleep_ed_release) || c >= T8142_ED_CLUSTERS || k >= T8142_ED_CORES)
@@ -3586,8 +3596,11 @@ static int sleep_cpu_on(u64 mpidr)
 	}
 	sleep_cpu_start_words(s, after);
 	if (s->soc->ops->deep_wfi_arm == t8142_deep_wfi_arm) {
-		/* T8142 core words: E k at 8k, P k at 0x30 + 8k; power gates at a 0x10 stride */
-		ps = readl(s->ps + (cluster ? 0x30 : 0) + 8 * core);
+		u32 p_off = s->soc->cpu_ps_p_offset ?: 0x30;
+		u32 stride = s->soc->cpu_ps_stride ?: 8;
+
+		/* Core PS: T8142 E 8k / P 0x30+8k; T8152 E 0x20k / P 0x100+0x20k. */
+		ps = readl(s->ps + (cluster ? p_off : 0) + stride * core);
 		gate = readl(s->pwrgate + (cluster ? 0x60 : 0) + 0x10 * core);
 		if (cluster < T8142_ED_CLUSTERS && core < T8142_ED_CORES && t8142_ed[cluster][core])
 			edprsr = readl_relaxed(t8142_ed[cluster][core] + T8142_ED_EDPRSR);
@@ -10279,7 +10292,7 @@ static int apple_sleep_probe(struct platform_device *pdev)
 		if (s->soc->ops->deep_wfi_arm == t8142_deep_wfi_arm && is_kernel_in_hyp_mode())
 			t8142_c1_6_report(dev);
 		if (s->soc->ops->deep_wfi_arm == t8142_deep_wfi_arm) {
-			t8142_ed_map(dev);
+			t8142_ed_map(dev, s->soc->cpu_cluster_affinity);
 			dcache_clean_poc((unsigned long)t8142_el1_wfi_stub,
 					 (unsigned long)t8142_el1_wfi_stub_end);
 			dev_info(dev, "probe: last WFI at %s (stub at PA %pa)\n",
@@ -12045,6 +12058,7 @@ static const struct apple_sleep_soc t8142_sleep_soc = {
 	.wake_last_word = GENMASK(11, 0),
 };
 
+#include "sleep-t8152.h"
 #include "sleep-t6000.h"
 #include "sleep-t8103.h"
 #include "sleep-t8122.h"
@@ -12061,6 +12075,7 @@ static const struct of_device_id apple_sleep_of_match[] = {
 	{ .compatible = "apple,t8140-sleep", .data = &t8140_sleep_soc },
 	{ .compatible = "apple,t8132-sleep", .data = &t8132_sleep_soc },
 	{ .compatible = "apple,t8142-sleep", .data = &t8142_sleep_soc },
+	{ .compatible = "apple,t8152-sleep", .data = &t8152_sleep_soc },
 	{ .compatible = "apple,t6040-sleep", .data = &t6040_sleep_soc },
 	{ .compatible = "apple,t6050-sleep", .data = &t6050_sleep_soc },
 	{ .compatible = "apple,t6050-j716c-sleep", .data = &t6050_j716c_sleep_soc },
