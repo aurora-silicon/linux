@@ -100,7 +100,12 @@ that must fail.
   stored fields, from the restore image's kernelcache) against
   `g14_v27_2_abi.rs`: the StartCompute/FinishCompute opcodes, the three record
   sizes, the G14G StartCompute word constants, and every literal-offset write
-  encode_compute makes into the Timestamp and FinishCompute records.
+  encode_compute makes into the Timestamp and FinishCompute records. The same
+  facts hold the StartVertex/FinalizeVertex and StartFragment/FinalizeFragment
+  records; against `g14_v27_2_render.rs` and `RENDER_G14G` the check proves the
+  opcodes encode_vertex/encode_fragment store, the Start record sizes
+  (`start_bytes`), FINALIZE_VERTEX_RECORD/FINALIZE_FRAGMENT_RECORD, and every
+  literal-offset write into those four records.
 
 - `gpu-image-check.py`: `drivers/gpu/drm/asahi/gpu-fw-images.json` (per
   firmware build, GPU image, role and silicon revision member, the loaded

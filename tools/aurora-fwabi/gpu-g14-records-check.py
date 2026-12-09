@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Check the G14G 27.2 compute stream records in drivers/gpu/drm/asahi/g14_v27_2_abi.rs
-against drivers/gpu/drm/asahi/gpu-g14-stream-records.json.
+"""Check the G14G 27.2 compute and render stream records in drivers/gpu/drm/asahi/g14_v27_2_abi.rs
+and g14_v27_2_render.rs against drivers/gpu/drm/asahi/gpu-g14-stream-records.json.
 
 The facts list, per build, the StartCompute, Timestamp and FinishCompute
-records the macOS GPU driver writes into a compute stream: the opcode at +0,
+records and the StartVertex/FinalizeVertex and StartFragment/FinalizeFragment
+records the macOS GPU driver writes into its streams: the opcode at +0,
 how far it advances its stream cursor past the record, and the fields it
 stores to. For every build with facts this check proves:
 
@@ -19,8 +20,14 @@ stores to. For every build with facts this check proves:
   LITERALS     every literal-offset write encode_compute makes into the
                Timestamp and FinishCompute records (`at + 0x..`,
                `finish + 0x..`) passes the same field test
+  RENDER       encode_vertex and encode_fragment store the macOS opcodes at
+               +0 of their Start and Finalize records, RENDER_G14G start_bytes
+               and FINALIZE_VERTEX_RECORD / FINALIZE_FRAGMENT_RECORD equal the
+               cursor advances, and every literal-offset write into a Start
+               record (`0x..`, `sv(0x..)?`, `sf(0x..)?`; G14G has no start
+               shift) or a Finalize record (`fin + 0x..`) passes the field test
 
-Usage: tools/aurora-fwabi/gpu-g14-records-check.py [--facts JSON] [--source FILE]
+Usage: tools/aurora-fwabi/gpu-g14-records-check.py [--facts JSON] [--source FILE] [--render FILE]
 """
 import argparse
 import json
@@ -30,6 +37,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / 'drivers/gpu/drm/asahi/g14_v27_2_abi.rs'
+RENDER_SOURCE = ROOT / 'drivers/gpu/drm/asahi/g14_v27_2_render.rs'
 FACTS = ROOT / 'drivers/gpu/drm/asahi/gpu-g14-stream-records.json'
 ENCODER = 'encode_compute'
 OPCODES = [('START_COMPUTE', 'start_compute'), ('FINISH_COMPUTE', 'finish_compute')]
@@ -50,8 +58,15 @@ FIELDS = [
 ]
 # encode_compute's record base variable -> record.
 LITERAL_BASES = {'at': 'timestamp', 'finish': 'finish_compute'}
+# render encoder -> (RENDER_G14G member, start record, finalize record, start helper, finalize size constant)
+RENDER = [
+    ('encode_vertex', 'vertex', 'start_vertex', 'finalize_vertex', 'sv', 'FINALIZE_VERTEX_RECORD'),
+    ('encode_fragment', 'fragment', 'start_fragment', 'finalize_fragment', 'sf', 'FINALIZE_FRAGMENT_RECORD'),
+]
+RENDER_LAYOUT = 'RENDER_G14G'
 BINDINGS = sorted({('g14_v27_2_abi.rs', s) for s, _ in OPCODES + SIZES} |
-                  {('g14_v27_2_abi.rs', f[1]) for f in FIELDS})
+                  {('g14_v27_2_abi.rs', f[1]) for f in FIELDS} |
+                  {('g14_v27_2_abi.rs', r[5]) for r in RENDER})
 
 
 def consts(text):
@@ -82,6 +97,28 @@ def literal_writes(body):
     return out
 
 
+def render_writes(body, helper):
+    """(opcodes, writes): opcodes {'start'|'finalize': value} from `put32(s, 0|fin, N)`;
+    writes [('start'|'finalize', offset, width)] of literal-offset puts and byte stores."""
+    ops, out = {}, []
+    for m in re.finditer(r'put32\(s,\s*(0|fin),\s*(0x[0-9a-fA-F_]+|\d+)\)', body):
+        ops['start' if m.group(1) == '0' else 'finalize'] = int(m.group(2).replace('_', ''), 0)
+    for m in re.finditer(r'put(32|64)\(s,\s*(?:(0x[0-9a-fA-F]+)|' + helper +
+                         r'\((0x[0-9a-fA-F]+)\)\?|fin\s*\+\s*(0x[0-9a-fA-F]+))\s*,', body):
+        rec = 'finalize' if m.group(4) else 'start'
+        out.append((rec, int(m.group(2) or m.group(3) or m.group(4), 16), int(m.group(1)) // 8))
+    for m in re.finditer(r's\[fin\s*\+\s*(0x[0-9a-fA-F]+)\]\s*=', body):
+        out.append(('finalize', int(m.group(1), 16), 1))
+    return ops, out
+
+
+def start_bytes(abi, member):
+    """RENDER_G14G.<member>.start_bytes, or None."""
+    body = re.search(r'const ' + RENDER_LAYOUT + r': RenderLayout = RenderLayout \{(.*?)\n\};', abi, re.S)
+    m = body and re.search(r'\b' + member + r': RenderCommand \{[^}]*?start_bytes: (0x[0-9a-fA-F_]+|\d+),', body.group(1))
+    return int(m.group(1).replace('_', ''), 0) if m else None
+
+
 def is_field(fields, off, width):
     """A field starts at off and holds width bytes, or an 8-byte word fills one half of a 16-byte store."""
     if any(o == off and z >= width for o, z in fields):
@@ -89,7 +126,38 @@ def is_field(fields, off, width):
     return width <= 8 and any(z == 16 and off in (o, o + 8) for o, z in fields)
 
 
-def check(text, facts):
+def check_render(abi, render, build, where, fields, errs):
+    rec, c = build['records'], consts(abi)
+    for enc, member, start, final, helper, size in RENDER:
+        body = fn_body(render, enc)
+        if body is None:
+            errs.append(f'{enc} not found in {RENDER_SOURCE.name}')
+            continue
+        if start not in rec or final not in rec:
+            errs.append(f'facts {where}: no {start}/{final} records')
+            continue
+        ops, writes = render_writes(body, helper)
+        for r, kind in ((start, 'start'), (final, 'finalize')):
+            if ops.get(kind) != rec[r]['opcode']:
+                errs.append(f'{enc} stores opcode {ops.get(kind)} for {r}, but the {where} driver stores {rec[r]["opcode"]}')
+            end = max(o + z for o, z in fields[r])
+            if end != int(rec[r]['advance'], 16):
+                errs.append(f'facts {where}: {r} fields end at {end:#x}, not at the advance {rec[r]["advance"]}')
+        sb, adv = start_bytes(abi, member), int(rec[start]['advance'], 16)
+        if sb != adv:
+            errs.append(f'{RENDER_LAYOUT}.{member}.start_bytes = {sb if sb is None else hex(sb)}, but the {where} driver advances {adv:#x} past {start}')
+        v, adv = c.get(size), int(rec[final]['advance'], 16)
+        if v != adv:
+            errs.append(f'{size} = {v if v is None else hex(v)}, but the {where} driver advances its stream {adv:#x} past {final}')
+        if not writes:
+            errs.append(f'{enc}: no literal-offset record writes found')
+        for kind, off, width in writes:
+            r = start if kind == 'start' else final
+            if not is_field(fields[r], off, width):
+                errs.append(f'{enc} writes {r} +{off:#x} ({width} bytes), not a field the {where} driver stores')
+
+
+def check(text, facts, render=None):
     errs = []
     c = consts(text)
     body = fn_body(text, ENCODER)
@@ -124,6 +192,8 @@ def check(text, facts):
         for r, off, width in lits:
             if not is_field(fields[r], off, width):
                 errs.append(f'{ENCODER} writes {r} +{off:#x} ({width} bytes), not a field the {where} driver stores')
+        if render is not None:
+            check_render(text, render, build, where, fields, errs)
     return errs
 
 
@@ -131,16 +201,19 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--facts', type=Path, default=FACTS)
     ap.add_argument('--source', type=Path, default=SOURCE)
+    ap.add_argument('--render', type=Path, default=RENDER_SOURCE)
     a = ap.parse_args()
-    text = a.source.read_text()
-    errs = check(text, json.loads(a.facts.read_text()))
+    text, render = a.source.read_text(), a.render.read_text()
+    errs = check(text, json.loads(a.facts.read_text()), render)
     for e in errs:
         print(f'FAIL: {e}')
     if errs:
         return 1
     lits = literal_writes(fn_body(text, ENCODER))
+    rw = sum(len(render_writes(fn_body(render, r[0]), r[4])[1]) for r in RENDER)
     print(f'PASS: {len(OPCODES)} opcodes, {len(SIZES)} record sizes, {len(FIELDS)} StartCompute words and '
-          f'{len(lits)} Timestamp/FinishCompute literal writes match the builder records')
+          f'{len(lits)} Timestamp/FinishCompute literal writes match the builder records; '
+          f'render: {2 * len(RENDER)} opcodes, {2 * len(RENDER)} record sizes and {rw} literal writes match')
     return 0
 
 

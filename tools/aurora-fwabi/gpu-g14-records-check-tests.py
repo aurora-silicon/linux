@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""The G14G 27.2 compute stream records must match what the macOS driver writes.
+"""The G14G 27.2 compute and render stream records must match what the macOS driver writes.
 
 Control: tools/aurora-fwabi/gpu-g14-records-check.py passes on this tree.
 Mutations prove each path is read: a changed StartCompute opcode, a changed
 FinishCompute size, a misplaced StartCompute word, a misplaced FinishCompute
 literal write, a facts cursor advance that moved, and a dropped facts field
-must each fail.
+must each fail; on the render side a changed Finalize opcode, a changed
+StartFragment size, a changed FinalizeFragment size, a misplaced Start or
+Finalize literal write and a dropped Finalize facts field must each fail.
 
 Usage: tools/aurora-fwabi/gpu-g14-records-check-tests.py [--mutation NAME]
 """
@@ -38,21 +40,31 @@ FACT_MUTATIONS = {
     'fact-advance': lambda f: rec(f, 'timestamp').__setitem__('advance', '0x50'),
     'fact-field': lambda f: rec(f, 'start_compute').__setitem__(
         'fields', [x for x in rec(f, 'start_compute')['fields'] if x[0] != '0x158']),
+    'render-fact-field': lambda f: rec(f, 'finalize_fragment').__setitem__(
+        'fields', [x for x in rec(f, 'finalize_fragment')['fields'] if x[0] != '0x9c']),
 }
 DRIVER_MUTATIONS = {
     'hand-opcode': lambda t: sub_const(t, 'START_COMPUTE', '13'),
     'hand-size': lambda t: sub_const(t, 'FINISH_COMPUTE_BYTES', '0x88'),
     'hand-field': lambda t: sub_const(t, 'START_SLOT', '0x32'),
     'hand-literal': lambda t: t.replace('put32(stream, finish + 0x5c,', 'put32(stream, finish + 0x5e,', 1),
+    'render-start-bytes': lambda t: t.replace('start_bytes: 0x1b4,', 'start_bytes: 0x1b8,', 1),
+    'render-size': lambda t: sub_const(t, 'FINALIZE_FRAGMENT_RECORD', '0xc0'),
+}
+RENDER_MUTATIONS = {
+    'render-opcode': lambda t: t.replace('put32(s, fin, 6);', 'put32(s, fin, 9);', 1),
+    'render-start-literal': lambda t: t.replace('put32(s, sf(0x60)?,', 'put32(s, sf(0x62)?,', 1),
+    'render-literal': lambda t: t.replace('put64(s, fin + 0x8d,', 'put64(s, fin + 0x8e,', 1),
 }
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--mutation', choices=sorted(FACT_MUTATIONS | DRIVER_MUTATIONS))
+    ap.add_argument('--mutation', choices=sorted(FACT_MUTATIONS | DRIVER_MUTATIONS | RENDER_MUTATIONS))
     a = ap.parse_args()
     facts = json.loads(chk.FACTS.read_text())
     text = chk.SOURCE.read_text()
+    render = chk.RENDER_SOURCE.read_text()
     if a.mutation in FACT_MUTATIONS:
         facts = copy.deepcopy(facts)
         FACT_MUTATIONS[a.mutation](facts)
@@ -60,13 +72,20 @@ def main():
         new = DRIVER_MUTATIONS[a.mutation](text)
         assert new != text, f'mutation {a.mutation} did not apply'
         text = new
-    errors = chk.check(text, facts)
+    if a.mutation in RENDER_MUTATIONS:
+        new = RENDER_MUTATIONS[a.mutation](render)
+        assert new != render, f'mutation {a.mutation} did not apply'
+        render = new
+    errors = chk.check(text, facts, render)
     print('\n'.join(errors))
     assert not errors, 'the G14G stream records differ from the builder records'
     lits = chk.literal_writes(chk.fn_body(text, chk.ENCODER))
     assert len(lits) >= 18, f'only {len(lits)} literal writes parsed'
+    rw = sum(len(chk.render_writes(chk.fn_body(render, r[0]), r[4])[1]) for r in chk.RENDER)
+    assert rw >= 67, f'only {rw} render literal writes parsed'
     assert ('g14_v27_2_abi.rs', 'START_SEQUENCE') in chk.BINDINGS
-    print(f'PASS: {len(chk.BINDINGS)} G14G stream constants bound, {len(lits)} literal writes checked')
+    assert ('g14_v27_2_abi.rs', 'FINALIZE_FRAGMENT_RECORD') in chk.BINDINGS
+    print(f'PASS: {len(chk.BINDINGS)} G14G stream constants bound, {len(lits)} compute and {rw} render literal writes checked')
     return 0
 
 
