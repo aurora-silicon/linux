@@ -12,6 +12,13 @@
 	cpuidle {
 		compatible = "apple,t8152-cpuidle", "apple,t8140-cpuidle";
 	};
+
+	cpu_pmu: pmu {
+		compatible = "apple,t8152-pmu";
+		interrupt-parent = <&aic>;
+		/* The AIC raises every cluster's PMU FIQ as this one. */
+		interrupts = <AIC_FIQ AIC_CPU_PMU_P IRQ_TYPE_LEVEL_HIGH>;
+	};
 };
 
 &{/soc} {
