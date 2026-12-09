@@ -270,6 +270,9 @@ def scan(roots):
     syms, paths = generated()
     aura_syms = aura_generated(roots['aura']) if roots.get('aura') else set()
     handoff = aura_handoff_classes(roots['aura']) if roots.get('aura') else None
+    # aura C sources are read without comments (aura's own c_strip keeps line numbers): a release named only in a
+    # comment ("no V27_0_1 exists") is no table row
+    strip = getattr(aura_module(roots['aura'])[0], 'c_strip', None) if roots.get('aura') else None
     rows = []
     listing = {k: files(v) for k, v in roots.items() if v}
     for area, which, path_re, line_re, status, owner, source in RULES:
@@ -281,6 +284,8 @@ def scan(roots):
                 continue
             try:
                 text = (roots[which] / path).read_text(errors='replace')
+                if which == 'aura' and strip and path.endswith(('.c', '.h')):
+                    text = strip(text)
             except (IsADirectoryError, FileNotFoundError):
                 continue
             for n, line in enumerate(text.splitlines(), 1):
