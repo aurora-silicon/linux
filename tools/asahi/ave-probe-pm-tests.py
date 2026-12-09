@@ -26,7 +26,7 @@ PREFIX = r'''
 #include <stdlib.h>
 struct ave_dev;
 struct device { bool enabled, suspended; unsigned supplier_refs; struct ave_dev *data;
-    const void *of_node; };
+    const void *of_node; void *pm_domain; };
 struct platform_device { struct device dev; };
 struct iommu_domain { unsigned type; };
 struct ave_dev { struct device *dev; const void *variant; int hw_lock;
@@ -99,7 +99,8 @@ static int devm_pm_runtime_enable(struct device *d)
 }
 static int ave_fw_probe(struct ave_dev *a)
 {
-    assert(!a->dev->enabled && a->dev->supplier_refs == (has_perf ? 8U : 7U));
+    unsigned want = a->dev->pm_domain ? 2U : (has_perf ? 8U : 7U);
+    assert(!a->dev->enabled && a->dev->supplier_refs == want);
     fw_probes++;
     return fw_error;
 }
@@ -121,7 +122,8 @@ static int ave_v4l2_register(struct ave_dev *a)
     return 0;
 }
 static void ave_debugfs_init(struct ave_dev *a) { (void)a; }
-static void ave_map_darts(struct ave_dev *a) { (void)a; }
+static int ave_map_darts(struct ave_dev *a) { (void)a; return 0; }
+static int ave_attach_dma_faults(struct ave_dev *a) { (void)a; return 0; }
 '''
 
 CASES = r'''
@@ -165,7 +167,13 @@ int main(void)
     assert(ave_probe(&p) == 0);
     assert(!p.dev.supplier_refs);
     has_perf = false;
-    puts("AVE probe PM: idle suppliers, immediate use, 10 cycles, 5 error paths and the perf domain passed");
+    /* A single-domain node (T8152) already has dev->pm_domain attached by the core. */
+    reset(&p);
+    p.dev.pm_domain = &domain;
+    p.dev.supplier_refs = 2;
+    assert(ave_probe(&p) == 0);
+    assert(!context.pd_list && state_updates == 1 && !p.dev.supplier_refs);
+    puts("AVE probe PM: idle suppliers, immediate use, 10 cycles, 5 error paths, perf and single-domain passed");
 }
 '''
 

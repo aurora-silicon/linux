@@ -139,8 +139,17 @@ int __cpu_up(unsigned int cpu, struct task_struct *idle)
 	 */
 	wait_for_completion_timeout(&cpu_running,
 				    msecs_to_jiffies(5000));
-	if (cpu_online(cpu))
+	if (cpu_online(cpu)) {
+		/*
+		 * The CPU has taken its task. Cleared, as kernels before 5.x did, so a core that
+		 * reaches __secondary_switched without a bring-up of its own waits in
+		 * __secondary_too_slow instead of running as this CPU a second time.
+		 */
+		WRITE_ONCE(secondary_data.task, NULL);
+		dcache_clean_inval_poc((unsigned long)&secondary_data,
+				       (unsigned long)&secondary_data + sizeof(secondary_data));
 		return 0;
+	}
 
 	pr_crit("CPU%u: failed to come online\n", cpu);
 	secondary_data.task = NULL;
@@ -1354,14 +1363,29 @@ bool smp_crash_stop_failed(void)
 }
 #endif
 
+/*
+ * The CPUs that have to leave the kernel are the others. A boot CPU whose node
+ * carries no enable-method (Apple boot objects describe only the secondaries'
+ * spin table) has no operations of its own: then every other possible CPU must
+ * have a way out.
+ */
 static bool have_cpu_die(void)
 {
 #ifdef CONFIG_HOTPLUG_CPU
-	int any_cpu = raw_smp_processor_id();
-	const struct cpu_operations *ops = get_cpu_ops(any_cpu);
+	int this_cpu = raw_smp_processor_id(), cpu;
+	const struct cpu_operations *ops = get_cpu_ops(this_cpu);
 
-	if (ops && ops->cpu_die)
-		return true;
+	if (ops)
+		return ops->cpu_die;
+
+	for_each_possible_cpu(cpu) {
+		if (cpu == this_cpu)
+			continue;
+		ops = get_cpu_ops(cpu);
+		if (!ops || !ops->cpu_die)
+			return false;
+	}
+	return num_possible_cpus() > 1;
 #endif
 	return false;
 }

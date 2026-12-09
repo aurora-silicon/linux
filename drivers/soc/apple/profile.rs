@@ -430,6 +430,26 @@ pub(crate) const T8122: PlatformProfile = PlatformProfile {
     ..T8112
 };
 
+/// MacBook Pro 14" M3 Pro (J514s). The J514s ADT (system firmware 27.0) records
+/// a pre-booted SEP (`sepfw-load-at-boot`), an `iop-sep,ascwrap-v6` SEP and
+/// its DART at the same addresses as T8122's, with the same BIT(40) aperture
+/// (`vm-base` 0x10000004000, `vm-size` 0xffff0000). The Mesa sensor is the
+/// `0x3352` part T8122 carries, on spi2 at `0x289108000`, 8 MHz, chip select
+/// 0. Its power is NUB GPIO 33 and its data-ready line AP GPIO 200.
+/// `/defaults` carries `cpx-encryption-mode = 2`.
+///
+/// Otherwise T8122's warm-registration profile. J514s on system firmware 27.0
+/// attaches, provisions the keybag, enrols, matches, and still matches after a
+/// reboot and after suspend; macOS Touch ID keeps working alongside it.
+pub(crate) const T6030: PlatformProfile = PlatformProfile {
+    name: "T6030",
+    sensor: SensorProfile {
+        controller_base: 0x2_8910_8000,
+        ..T8122.sensor
+    },
+    ..T8122
+};
+
 /// MacBook Pro 16" M4 Pro (J616s). The J616s ADT (26.6.2, 25G83) records a
 /// pre-booted SEP (`sepfw-load-at-boot`), an `iop-sep,ascwrap-v6` SEP whose
 /// DART aperture starts at the BIT(40) alias (`vm-base` 0x10000004000), and
@@ -501,22 +521,38 @@ pub(crate) const T8132: PlatformProfile = PlatformProfile {
     ..T8122
 };
 
-/// MacBook Air 15" M5 (J815). The J815 ADT (macOS 27.0 stub firmware) puts
+/// MacBook Air M5 (J813 and J815). Their ADTs (macOS 27.0 stub firmware) put
 /// the Mesa sensor (`V3`, the J700/J713/J714s generation) on spi2 at
 /// `0x3a5108000`, 8 MHz, chip select 0, with power on the NUB GPIO controller
 /// (pin 36) and data-ready on AP GPIO 200. The SEP is a pre-booted
 /// `iop-sep,ascwrap-v6` (`sepfw-booted`) behind a t8110 DART whose input
 /// aperture is the BIT(40) alias (`vm-base-0` 0x10000004000, `vm-size-0`
 /// 0xffff0000): the same SoC side as T8132 and T6050 (J714s, the M5 Pro).
-/// So this is T8132's profile with the sensor bus moved. On J815 the SEP
-/// attaches with it; the sensor session itself is not tested yet.
+/// So this is T8132's profile with the sensor bus moved. J813 was tested
+/// with explicit xart_guard=1; the inherited guard policy is unchanged.
 pub(crate) const T8142: PlatformProfile = PlatformProfile {
-    name: "T8142/J815",
+    name: "T8142/J813, J815",
     sensor: SensorProfile {
         controller_base: 0x3_a510_8000,
         ..T8132.sensor
     },
     ..T8132
+};
+
+/// MacBook Pro 14" M6 (J804). The J804 ADT (macOS 27.2) puts the Mesa sensor
+/// (`V3`, `sensor-id` 0x3356) on spi2 at `0x331108000`, 8 MHz, chip select 0,
+/// with power on the NUB GPIO controller (pin 37) and data-ready on AP GPIO
+/// 164. The SEP is a pre-booted `iop-sep,ascwrap-v8` (`sepfw-booted`) behind
+/// a Gen3 DART whose input aperture is the BIT(40) alias (`vm-base-0`
+/// 0x10000004000, `vm-size-0` 0xffff0000): the same SoC side as T8142 with the
+/// sensor bus moved.
+pub(crate) const T8152: PlatformProfile = PlatformProfile {
+    name: "T8152/J804",
+    sensor: SensorProfile {
+        controller_base: 0x3_3110_8000,
+        ..T8142.sensor
+    },
+    ..T8142
 };
 
 static_assert!(T8103.shmem_capacity == 0x30000);
@@ -534,6 +570,9 @@ static_assert!(T8112.sensor.controller_base == T8103.sensor.controller_base);
 static_assert!(T8122.shmem_capacity == T8112.shmem_capacity);
 static_assert!(T8122.sensor.controller_base == 0x2a1108000);
 static_assert!(T8122.wide_dma_mask);
+static_assert!(T6030.sensor.controller_base == 0x289108000);
+static_assert!(T6030.sensor.expected_id == T8122.sensor.expected_id);
+static_assert!(T6030.wide_dma_mask);
 static_assert!(T6040.sensor.controller_base == 0x429108000);
 static_assert!(T6040.sensor.expected_id == T8140.sensor.expected_id);
 static_assert!(T8132.sensor.controller_base == 0x3ad108000);
@@ -542,6 +581,9 @@ static_assert!(T8132.nonce_session && T8132.wide_dma_mask);
 static_assert!(T8142.sensor.controller_base == 0x3a5108000);
 static_assert!(T8142.sensor.expected_id == T8132.sensor.expected_id);
 static_assert!(T8142.nonce_session && T8142.wide_dma_mask);
+static_assert!(T8152.sensor.controller_base == 0x331108000);
+static_assert!(T8152.sensor.expected_id == T8142.sensor.expected_id);
+static_assert!(T8152.nonce_session && T8152.wide_dma_mask);
 
 /// Whether the machine root declares `compatible`.
 ///
@@ -611,8 +653,17 @@ fn t6020_uses_sepos13(iboot: Option<&[u8]>) -> bool {
         .is_some_and(|build| build < T6020_SEPOS13_BEFORE)
 }
 
-fn chosen_string(name: &CStr) -> Option<KVec<u8>> {
-    of::chosen()?.get_property::<KVec<u8>>(name).ok()
+/// `names` is the boot loader's `aurora,` name, then its old `asahi,` name.
+/// LEGACY-ASAHI(2027-02-28): drop the `asahi,` fallback once every supported
+/// aura writes the `aurora,` names.
+fn chosen_string(names: [&CStr; 2]) -> Option<KVec<u8>> {
+    let chosen = of::chosen()?;
+    names.iter().find_map(|name| {
+        chosen
+            .get_property::<KVec<u8>>(name)
+            .ok()
+            .filter(|v| v.first().is_some_and(|&b| b != 0))
+    })
 }
 
 /// A `/chosen` string for the log, without its NUL.
@@ -627,9 +678,9 @@ fn shown(raw: &Option<KVec<u8>>) -> &kernel::str::BStr {
 /// a missing property, keeps [`T6020`], so a machine that works today keeps
 /// the encoding it works with.
 fn t6020_profile() -> &'static PlatformProfile {
-    let iboot = chosen_string(c"asahi,iboot1-version");
-    let firmware = chosen_string(c"asahi,system-fw-version");
-    let os_firmware = chosen_string(c"asahi,os-fw-version");
+    let iboot = chosen_string([c"aurora,iboot1-version", c"asahi,iboot1-version"]);
+    let firmware = chosen_string([c"aurora,system-fw-version", c"asahi,system-fw-version"]);
+    let os_firmware = chosen_string([c"aurora,os-fw-version", c"asahi,os-fw-version"]);
     let sepos13 = t6020_uses_sepos13(iboot.as_deref());
     let profile = if sepos13 { &T6020_SEPOS13 } else { &T6020 };
     pr_info_once!(
@@ -648,8 +699,12 @@ fn t6020_profile() -> &'static PlatformProfile {
 
 /// Select the profile for the running machine. An unsupported SoC is refused
 /// rather than guessed at, so the driver cannot run a handshake with the wrong
-/// geometry.
+/// geometry. A device tree that does not describe the SEP (no `apple,sep`
+/// node) gets no profile either: there is nothing to enable or bind.
 pub(crate) fn detect() -> Result<&'static PlatformProfile> {
+    if crate::dt::sep_node().is_none() {
+        return Err(ENODEV);
+    }
     select(&machine_has, &t6020_profile)
 }
 
@@ -692,31 +747,47 @@ fn select(
     if has(b"apple,t8112") {
         return Ok(&T8112);
     }
-    // Only the boards whose ADTs were read: the other T8122 Macs (J433, J434,
-    // J504) share the SoC but their sensor wiring is unchecked.
-    if has(b"apple,t8122") && (has(b"apple,j613") || has(b"apple,j615")) {
+    // Every profile below is SoC facts: the SEP, its DART window and
+    // handshake, and the SPI controller the SoC wires to the Touch ID
+    // sensor. They hold on every board with the SoC, as they do for the
+    // SoCs above. Whether a board has a built-in sensor is not decided here:
+    // a sensor node the board's device tree describes is used as it is, and
+    // a board without a sensor (a Mac mini, Studio or iMac) has nothing on
+    // that bus, so the sensor probe finds no part and the SEP runs without
+    // biometrics, as on the M1 and M2 Mac minis. Whether a board has an
+    // enclave to attach to is the board device tree's call:
+    // `dt::enable_sep_and_dart` leaves the SEP disabled where the board keeps
+    // the SEP mailbox disabled.
+    if has(b"apple,t8122") {
         return Ok(&T8122);
     }
-    // The T6040 profile is tested on J614s and J616s.
-    if has(b"apple,t6040") && (has(b"apple,j616s") || has(b"apple,j614s")) {
+    // Selected by the SoC. The SEP, its DART and spi2 are T6030 blocks at the
+    // same addresses on every T6030 Mac. Whether a board has the sensor wired
+    // is the board device tree's job: a board enables sep_mbox, spi2 and the
+    // mesa node only once its ADT has been read (J514s today); on the others
+    // they stay disabled and nothing binds.
+    if has(b"apple,t6030") {
+        return Ok(&T6030);
+    }
+    if has(b"apple,t6040") {
         return Ok(&T6040);
     }
-    if has(b"apple,t6041") && (has(b"apple,j616c") || has(b"apple,j614c")) {
+    if has(b"apple,t6041") {
         return Ok(&T6041);
     }
-    if has(b"apple,t6050")
-        && (has(b"apple,j714s") || has(b"apple,k116s") || has(b"apple,j716c"))
-    {
+    if has(b"apple,t6050") {
         return Ok(&T6050);
     }
-    // Only the M4 MacBook Airs: the other T8132 Macs are unread.
-    if has(b"apple,t8132") && (has(b"apple,j713") || has(b"apple,j715")) {
+    if has(b"apple,t8132") {
         return Ok(&T8132);
     }
-    // The J815 and the J813, whose ADTs were read: both have the sensor (mesa) on spi2
-    // at 0x3a5108000.
-    if has(b"apple,t8142") && (has(b"apple,j815") || has(b"apple,j813")) {
+    // The J815 and J813 ADTs have the sensor (mesa) on spi2 at 0x3a5108000.
+    if has(b"apple,t8142") {
         return Ok(&T8142);
+    }
+    // The J804 ADT has the V3 sensor (mesa) on spi2 at 0x331108000.
+    if has(b"apple,t8152") {
+        return Ok(&T8152);
     }
     Err(ENODEV)
 }
@@ -725,6 +796,29 @@ fn select(
 #[::kernel::macros::kunit_tests(apple_sep_profile)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn t8142_sensor_boards_require_the_matching_soc() {
+        assert_eq!(T8142.xart_guard, 1);
+        let cases: [(&[u8], &[u8], bool); 8] = [
+            (b"apple,t8142", b"apple,j813", true),
+            (b"apple,t8142", b"apple,j815", true),
+            (b"apple,t8142", b"apple,j814", true),
+            (b"apple,t8142", b"apple,j704", true),
+            (b"apple,t8142", b"", true),
+            (b"", b"apple,j813", false),
+            (b"apple,t8132", b"apple,j813", false),
+            (b"apple,t6050", b"apple,j815", false),
+        ];
+        for (soc, board, admitted) in cases {
+            let has = |c: &[u8]| c == soc || c == board;
+            let selected = select(&has, &|| &T6020);
+            assert_eq!(
+                matches!(selected, Ok(profile) if profile.name == T8142.name),
+                admitted
+            );
+        }
+    }
 
     #[test]
     fn old_firmware_uses_the_legacy_key_store() {
@@ -781,28 +875,53 @@ mod tests {
         select(&has, &|| &T6020).ok().map(|p| p.name)
     }
 
+    /// The profile follows the SoC compatible alone; the board compatible
+    /// next to it changes nothing.
     #[test]
-    fn t8132_selection_is_limited_to_the_m4_airs() {
+    fn selection_follows_the_soc() {
         assert_eq!(picked(&[b"apple,j713", b"apple,t8132"]), Some(T8132.name));
         assert_eq!(picked(&[b"apple,j715", b"apple,t8132"]), Some(T8132.name));
-        assert_eq!(picked(&[b"apple,j604", b"apple,t8132"]), None);
-        assert_eq!(picked(&[b"apple,t8132"]), None);
-        assert_eq!(picked(&[b"apple,j613", b"apple,t8132"]), None);
-        assert_eq!(picked(&[b"apple,j713", b"apple,t8122"]), None);
+        assert_eq!(picked(&[b"apple,j604", b"apple,t8132"]), Some(T8132.name));
+        assert_eq!(picked(&[b"apple,j773g", b"apple,t8132"]), Some(T8132.name));
+        assert_eq!(picked(&[b"apple,j613", b"apple,t8132"]), Some(T8132.name));
+        assert_eq!(picked(&[b"apple,t8132"]), Some(T8132.name));
+        assert_eq!(picked(&[b"apple,j713", b"apple,t8122"]), Some(T8122.name));
         assert_eq!(picked(&[b"apple,j613", b"apple,t8122"]), Some(T8122.name));
+        assert_eq!(picked(&[b"apple,j504", b"apple,t8122"]), Some(T8122.name));
         assert_eq!(picked(&[b"apple,j700", b"apple,t8140"]), Some(T8140.name));
+        assert_eq!(picked(&[b"apple,j514s", b"apple,t6030"]), Some(T6030.name));
+        assert_eq!(picked(&[b"apple,j516s", b"apple,t6030"]), Some(T6030.name));
+        assert_eq!(picked(&[b"apple,t6030"]), Some(T6030.name));
         assert_eq!(picked(&[b"apple,j616s", b"apple,t6040"]), Some(T6040.name));
-        assert_eq!(picked(&[b"apple,t6040"]), None);
         assert_eq!(picked(&[b"apple,j614s", b"apple,t6040"]), Some(T6040.name));
+        assert_eq!(picked(&[b"apple,j773s", b"apple,t6040"]), Some(T6040.name));
+        assert_eq!(picked(&[b"apple,t6040"]), Some(T6040.name));
         assert_eq!(picked(&[b"apple,j616c", b"apple,t6041"]), Some(T6041.name));
         assert_eq!(picked(&[b"apple,j614c", b"apple,t6041"]), Some(T6041.name));
-        assert_eq!(picked(&[b"apple,t6041"]), None);
-        assert_eq!(picked(&[b"apple,j713", b"apple,t6041"]), None);
+        assert_eq!(picked(&[b"apple,j713", b"apple,t6041"]), Some(T6041.name));
         assert_eq!(picked(&[b"apple,j714s", b"apple,t6050"]), Some(T6050.name));
         assert_eq!(picked(&[b"apple,k116s", b"apple,t6050"]), Some(T6050.name));
         assert_eq!(picked(&[b"apple,j716c", b"apple,t6050"]), Some(T6050.name));
-        assert_eq!(picked(&[b"apple,j716c", b"apple,t6041"]), None);
-        assert_eq!(picked(&[b"apple,t6050"]), None);
+        assert_eq!(picked(&[b"apple,j716s", b"apple,t6050"]), Some(T6050.name));
+        assert_eq!(picked(&[b"apple,k114s", b"apple,t6050"]), Some(T6050.name));
+        assert_eq!(picked(&[b"apple,j716c", b"apple,t6041"]), Some(T6041.name));
+        assert_eq!(picked(&[b"apple,j813", b"apple,t8142"]), Some(T8142.name));
+        assert_eq!(picked(&[b"apple,j815", b"apple,t8142"]), Some(T8142.name));
+        assert_eq!(picked(&[b"apple,j704", b"apple,t8142"]), Some(T8142.name));
+        assert_eq!(picked(&[b"apple,j804", b"apple,t8152"]), Some(T8152.name));
+        assert_eq!(picked(&[b"apple,t8152"]), Some(T8152.name));
+        assert_eq!(picked(&[b"apple,j316s", b"apple,t6000"]), Some(T6000.name));
+        assert_eq!(picked(&[b"apple,j413", b"apple,t8112"]), Some(T8112.name));
+        assert_eq!(picked(&[b"apple,j713"]), None);
+        assert_eq!(picked(&[b"apple,t6002"]), None);
+    }
+
+    /// SoCs without a profile are still refused, whatever the board.
+    #[test]
+    fn unprofiled_socs_are_refused() {
+        assert_eq!(picked(&[b"apple,j375d", b"apple,t6002"]), None);
+        assert_eq!(picked(&[b"apple,j514c", b"apple,t6031"]), None);
+        assert_eq!(picked(&[]), None);
     }
 
     /// Touch ID has one path for every Mac. The retry limits, the lock
@@ -813,7 +932,7 @@ mod tests {
     /// profile naming one of the known Mesa revisions.
     #[test]
     fn every_touch_id_mac_gets_a_sensor_the_shared_path_decodes() {
-        let macs: [&[&[u8]]; 16] = [
+        let macs: [&[&[u8]]; 27] = [
             &[b"apple,j313", b"apple,t8103"],
             &[b"apple,j316s", b"apple,t6000"],
             &[b"apple,j316c", b"apple,t6001"],
@@ -823,13 +942,24 @@ mod tests {
             &[b"apple,j415", b"apple,t8112"],
             &[b"apple,j613", b"apple,t8122"],
             &[b"apple,j615", b"apple,t8122"],
+            &[b"apple,j514s", b"apple,t6030"],
             &[b"apple,j614s", b"apple,t6040"],
             &[b"apple,j616s", b"apple,t6040"],
             &[b"apple,j616c", b"apple,t6041"],
+            &[b"apple,j504", b"apple,t8122"],
+            &[b"apple,j614c", b"apple,t6041"],
             &[b"apple,j713", b"apple,t8132"],
+            &[b"apple,j715", b"apple,t8132"],
+            &[b"apple,j604", b"apple,t8132"],
             &[b"apple,j700", b"apple,t8140"],
             &[b"apple,j714s", b"apple,t6050"],
+            &[b"apple,j716s", b"apple,t6050"],
             &[b"apple,j716c", b"apple,t6050"],
+            &[b"apple,k116s", b"apple,t6050"],
+            &[b"apple,j704", b"apple,t8142"],
+            &[b"apple,j813", b"apple,t8142"],
+            &[b"apple,j815", b"apple,t8142"],
+            &[b"apple,j804", b"apple,t8152"],
         ];
         for compatibles in macs {
             let has = |c: &[u8]| compatibles.iter().any(|x| *x == c);
@@ -891,6 +1021,7 @@ mod dart_window_tests {
             &T6041,
             &T6050,
             &T8132,
+            &T8142,
         ] {
             assert_eq!(offset(profile.dart_window), 1 << 40);
             assert_eq!(range(profile.dart_window), (0, 1 << 32));
@@ -901,7 +1032,7 @@ mod dart_window_tests {
 /// The owner-qualified J613 OS-firmware lane; system firmware may differ.
 pub(crate) fn j613_26_6_2() -> bool {
     machine_has(b"apple,j613")
-        && chosen_string(c"asahi,os-fw-version")
+        && chosen_string([c"aurora,os-fw-version", c"asahi,os-fw-version"])
             .as_deref()
             .is_some_and(os_firmware_26_6_2)
 }

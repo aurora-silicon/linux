@@ -18,20 +18,23 @@
 #include <linux/page-flags.h>
 #include <linux/pfn.h>
 #include <linux/pm_runtime.h>
+#include <linux/sched.h>
 #include <linux/soc/apple/pmp.h>
+#include <linux/soc/apple/chosen.h>
 #include <linux/soc/apple/display.h>
+#include <linux/string.h>
 
 void asahi_g15_sha256(const u8 *data, size_t len, u8 *out);
-bool asahi_g15_board(void);
+void asahi_g15_sha256_update(void *sctx, const u8 *data, size_t len);
+void asahi_g15_sha256_stream(void (*feed)(void *sctx, void *arg),
+			     void *arg, u8 *out);
+void asahi_g15_current_comm(char *buf, size_t len);
 bool asahi_g15_machine(const char *compatible);
 void asahi_g15_hold_power(struct device *dev);
 void asahi_g15_release_power(struct device *dev);
 void asahi_g15_reprobe(void);
 void asahi_g15_report_loader_gpu(void);
 int asahi_g15_adt_phram(u64 *start, u64 *size);
-bool asahi_g15_ram_disjoint(u64 start, u64 size);
-bool asahi_g15_ram_within(u64 start, u64 size);
-unsigned int asahi_g15_memory_mode(u64 start, u64 size);
 void __iomem *asahi_g15_ioremap_wc(u64 start, size_t size);
 bool asahi_g15_dma_coherent(struct device *dev);
 int asahi_g15_pmp_prepare(struct device *dev);
@@ -51,11 +54,11 @@ bool asahi_g15_reserved_uat(u32 index, u64 start, u64 size);
 void asahi_g15_report_loader_gpu(void)
 {
 	static const struct {
-		const char *prop;
+		const char *key;
 		const char *compatible;
 	} socs[] = {
-		{ "asahi,t6031-gpu", "apple,agx-t6031" },
-		{ "asahi,t6030-gpu", "apple,agx-t6030" },
+		{ "t6031-gpu", "apple,agx-t6031" },
+		{ "t6030-gpu", "apple,agx-t6030" },
 	};
 	struct device_node *chosen, *np;
 	const char *value;
@@ -66,16 +69,30 @@ void asahi_g15_report_loader_gpu(void)
 	if (!chosen)
 		return;
 	for (i = 0; i < ARRAY_SIZE(socs); i++) {
-		if (!of_property_present(chosen, socs[i].prop))
-			continue;
+		static const char *const prefixes[] = { "aurora,", "asahi," };
+		char prop[AURORA_CHOSEN_NAME_MAX];
+		unsigned int p;
+
 		np = of_find_compatible_node(NULL, NULL, socs[i].compatible);
-		if (np && !of_device_is_available(np)) {
-			if (!of_property_read_string(chosen, socs[i].prop, &value))
+		if (!np || of_device_is_available(np)) {
+			of_node_put(np);
+			continue;
+		}
+		for (p = 0; p < ARRAY_SIZE(prefixes); p++) {
+			if (snprintf(prop, sizeof(prop), "%s%s", prefixes[p],
+				     socs[i].key) >= sizeof(prop))
+				break;
+			if (!of_property_read_string(chosen, prop, &value) &&
+			    value && value[0]) {
 				pr_info("asahi: G15: native G15 not started: the boot loader left the GPU node %pOF disabled (/chosen/%s = \"%s\")\n",
-					np, socs[i].prop, value);
-			else if (!of_property_read_u32(chosen, socs[i].prop, &cell))
+					np, prop, value);
+				break;
+			}
+			if (!of_property_read_u32(chosen, prop, &cell)) {
 				pr_info("asahi: G15: native G15 not started: the boot loader left the GPU node %pOF disabled (/chosen/%s = %u)\n",
-					np, socs[i].prop, cell);
+					np, prop, cell);
+				break;
+			}
 		}
 		of_node_put(np);
 	}
@@ -131,8 +148,7 @@ int asahi_g15_pmp_prepare(struct device *dev)
 {
 	int ret;
 
-	if (!asahi_g15_board() || !dev->of_node ||
-	    !of_device_is_compatible(dev->of_node, "apple,agx-t6030"))
+	if (!dev->of_node || !of_device_is_compatible(dev->of_node, "apple,agx-t6030"))
 		return -ENODEV;
 	/* DISP ACK alone does not prove the native DRM component set is up. */
 	/* The direct import waits for the display module to become LIVE; a
@@ -164,7 +180,7 @@ int asahi_g15_display_prepare(struct device *dev)
 		return ret;
 	np = of_find_compatible_node(NULL, NULL, "apple,t6031-display-subsystem");
 	if (!np || !of_device_is_available(np))
-		dev_info_once(dev, "G15: waiting for the T6031 native display, which this boot did not enable (it needs the boot loader's display handoff, and apple_t6031_display.enable=1 except on the J516C)\n");
+		dev_info_once(dev, "G15: waiting for the T6031 native display, which this boot did not enable (it needs the boot loader's display handoff)\n");
 	else
 		dev_info_once(dev, "G15: waiting for the T6031 native display to come up: the GPU firmware starts only after the display is published\n");
 	of_node_put(np);
@@ -173,8 +189,7 @@ int asahi_g15_display_prepare(struct device *dev)
 
 int asahi_g15_pmp_get(struct device *dev)
 {
-	if (!asahi_g15_board() || !dev->of_node ||
-	    !of_device_is_compatible(dev->of_node, "apple,agx-t6030"))
+	if (!dev->of_node || !of_device_is_compatible(dev->of_node, "apple,agx-t6030"))
 		return -ENODEV;
 	return apple_pmp_set_device_power(0x0f, 5, 1);
 
@@ -205,12 +220,20 @@ void asahi_g15_sha256(const u8 *data, size_t len, u8 *out)
 	sha256(data, len, out);
 }
 
-/* Whether this is a J514S/J516S T6030 board. */
-bool asahi_g15_board(void)
+void asahi_g15_sha256_update(void *sctx, const u8 *data, size_t len)
 {
-	return of_machine_is_compatible("apple,t6030") &&
-	       (of_machine_is_compatible("apple,j514s") ||
-		of_machine_is_compatible("apple,j516s"));
+	sha256_update(sctx, data, len);
+}
+
+/* Streaming SHA-256 for boot-filled TEXT normalization without a second copy. */
+void asahi_g15_sha256_stream(void (*feed)(void *sctx, void *arg),
+			     void *arg, u8 *out)
+{
+	struct sha256_ctx sctx;
+
+	sha256_init(&sctx);
+	feed(&sctx, arg);
+	sha256_final(&sctx, out);
 }
 
 /* Whether the machine carries this compatible (of_machine_is_compatible()). */
@@ -275,13 +298,6 @@ int asahi_g15_adt_phram(u64 *start, u64 *size)
 	return 0;
 }
 
-/* The range is disjoint from System RAM (ADT region admission). */
-bool asahi_g15_ram_disjoint(u64 start, u64 size)
-{
-	return region_intersects(start, size, IORESOURCE_SYSTEM_RAM, IORES_DESC_NONE) ==
-	       REGION_DISJOINT;
-}
-
 /*
  * Whether DMA mappings of the device skip cache maintenance. The G15 firmware
  * objects rely on the DMA mapping cleaning their pages to the point of
@@ -290,42 +306,6 @@ bool asahi_g15_ram_disjoint(u64 start, u64 size)
 bool asahi_g15_dma_coherent(struct device *dev)
 {
 	return dev_is_dma_coherent(dev);
-}
-
-/*
- * Every page must be valid, System RAM and still reserved from the allocator.
- * REGION_INTERSECTS alone also accepts RAM mixed with undefined memory holes.
- */
-bool asahi_g15_ram_within(u64 start, u64 size)
-{
-	u64 end, pa;
-
-	if (!size || !IS_ALIGNED(start, PAGE_SIZE) ||
-	    !IS_ALIGNED(size, PAGE_SIZE) || check_add_overflow(start, size, &end))
-		return false;
-	for (pa = start; pa < end; pa += PAGE_SIZE) {
-		unsigned long pfn = PHYS_PFN(pa);
-
-		if (!pfn_valid(pfn) || !page_is_ram(pfn) ||
-		    !PageReserved(pfn_to_page(pfn)))
-			return false;
-	}
-	return true;
-}
-
-/* One classification for every adopted-UAT and firmware-region CPU mapping. */
-unsigned int asahi_g15_memory_mode(u64 start, u64 size)
-{
-	u64 end;
-
-	if (!size || !IS_ALIGNED(start, PAGE_SIZE) ||
-	    !IS_ALIGNED(size, PAGE_SIZE) || check_add_overflow(start, size, &end))
-		return 0;
-	if (asahi_g15_ram_within(start, size))
-		return MEMREMAP_WB;
-	if (asahi_g15_ram_disjoint(start, size))
-		return MEMREMAP_WC;
-	return 0;
 }
 
 /* The inherited RTKit buffer inside firmware DATA. */
@@ -355,4 +335,19 @@ void asahi_g15_reprobe(void)
 	ret = driver_attach(drv);
 	if (ret)
 		pr_err("aurora-g15: activation attach failed: %d\n", ret);
+}
+
+/*
+ * Copy the thread-group leader's comm into a caller-owned buffer via
+ * get_task_comm() instead of reading task_struct::comm through a raw pointer.
+ * A concurrent rename can still yield a mixed name.
+ */
+void asahi_g15_current_comm(char *buf, size_t len)
+{
+	char comm[TASK_COMM_LEN];
+
+	if (!len)
+		return;
+	get_task_comm(comm, current->group_leader);
+	strscpy(buf, comm, len);
 }

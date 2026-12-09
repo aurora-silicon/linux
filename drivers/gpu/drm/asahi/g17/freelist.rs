@@ -62,15 +62,24 @@ struct RenderIdState {
 pub(crate) struct RenderIds {
     used: [AtomicU64; 2],
     available: Arc<super::availability::Availability>,
+    waiters: Option<Arc<super::availability::Availability>>,
     #[pin]
     state: Mutex<RenderIdState>,
 }
 impl RenderIds {
-    #[inline(never)]
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn new() -> Result<Arc<Self>> {
+        Self::with_waiters(None)
+    }
+
+    #[inline(never)]
+    pub(crate) fn with_waiters(
+        waiters: Option<Arc<super::availability::Availability>>,
+    ) -> Result<Arc<Self>> {
         Arc::pin_init(try_pin_init!(Self {
             used: [AtomicU64::new(0), AtomicU64::new(1 << 63)],
             available: super::availability::Availability::new()?,
+            waiters,
             state <- new_mutex!(RenderIdState {
                 leases: render_ids::State::new(),
                 cells: [const { None }; render_ids::COUNT],
@@ -78,8 +87,10 @@ impl RenderIds {
         }), GFP_KERNEL)
     }
 
-    pub(crate) fn availability(&self) -> &Arc<super::availability::Availability> {
-        &self.available
+    /// Whether at least one fixed render pool identity is free, without claiming it.
+    pub(crate) fn has_room(&self) -> bool {
+        self.used[0].load(Ordering::Acquire) != u64::MAX
+            || self.used[1].load(Ordering::Acquire) != u64::MAX
     }
 
     fn pin(self: &Arc<Self>, cell: &Arc<RenderIdCell>, assigned: impl FnOnce()) -> Result<RenderIdPin> {
@@ -95,10 +106,14 @@ impl RenderIds {
                 Err(_) => {}
             }
         }
-        let claim = state.leases.claim(cell.owner, |_| false).map_err(|error| match error {
-            render_ids::Error::Busy | render_ids::Error::PendingRelease => ENOSPC,
-            render_ids::Error::Overflow => EOVERFLOW,
-            _ => EIO,
+        let claim = state.leases.claim(cell.owner, |_| false).map_err(|error| {
+            let err = match error {
+                render_ids::Error::Busy | render_ids::Error::PendingRelease => ENOSPC,
+                render_ids::Error::Overflow => EOVERFLOW,
+                _ => EIO,
+            };
+
+            err
         })?;
         let index = usize::from(claim.lease.slot - render_ids::FIRST);
         state.cells[index] = Some(cell.clone());
@@ -236,6 +251,30 @@ impl RenderId {
         }
         Err(super::capacity::refused(super::capacity::Site::RenderPoolIds))
     }
+
+    /// Gives back a fixed render pool identity that was never published,
+    /// waking other waiters without ending the creator's own wait against `observed`.
+    pub(super) fn cancel(self, observed: u64) -> u64 {
+        let this = core::mem::ManuallyDrop::new(self);
+        // SAFETY: `this` is never used or dropped again, so both fields move out once.
+        let (kind, allocator) = unsafe {
+            (core::ptr::read(&this.kind), core::ptr::read(&this.allocator))
+        };
+        match kind {
+            RenderIdKind::Fixed(slot) => {
+                let bit = slot as usize - 129;
+                allocator.used[bit / 64].fetch_and(!(1u64 << (bit % 64)), Ordering::Release);
+                allocator
+                    .waiters
+                    .as_ref()
+                    .map_or(observed, |waiters| waiters.notify_own(observed))
+            }
+            RenderIdKind::Rebindable(cell) => {
+                allocator.close(&cell);
+                observed
+            }
+        }
+    }
 }
 impl Drop for RenderId {
     fn drop(&mut self) {
@@ -243,6 +282,9 @@ impl Drop for RenderId {
             RenderIdKind::Fixed(slot) => {
                 let bit = *slot as usize - 129;
                 self.allocator.used[bit / 64].fetch_and(!(1u64 << (bit % 64)), Ordering::Release);
+                if let Some(waiters) = &self.allocator.waiters {
+                    waiters.notify();
+                }
             }
             RenderIdKind::Rebindable(cell) => self.allocator.close(cell),
         }
@@ -332,8 +374,15 @@ pub(crate) struct Pages {
     /// The charge of an M5 backing sized by a client's request, released with it. It is the
     /// backing's only count: the backing itself is not counted as kernel memory.
     charge: Option<crate::memacct::Charge>,
+    /// Last field: bumps `LOWER_FREED` only after `backing` has unmapped its lower-VA span.
+    _freed: LowerFreed,
 }
-impl Drop for Pages {
+
+/// Drops after [`Pages::backing`] so [`lower_pressure`] clears only once the
+/// lower-VA span is actually free for another caller to place into.
+struct LowerFreed;
+
+impl Drop for LowerFreed {
     fn drop(&mut self) {
         LOWER_FREED.fetch_add(1, Ordering::AcqRel);
     }
@@ -342,7 +391,7 @@ impl Pages {
     fn new(alloc: &Allocator<'_>, blocks: usize, runs: RunLayout) -> Result<Self> {
         let size = TABLE_SIZE + blocks * FREE_LIST_BLOCK_SIZE;
         let backing = place_lower(size, || {
-            alloc.lower(
+            alloc.lower_pool(
                 size,
                 mmu::UAT_PGSZ as u64,
                 mmu::PROT_GPU_SHARED_RW,
@@ -358,6 +407,7 @@ impl Pages {
             backing,
             layout: PageLayout::Neo { blocks, runs },
             charge: None,
+            _freed: LowerFreed,
         })
     }
     /// Fresh compute backing at the admitted capacity, built off-lock, in the
@@ -407,7 +457,12 @@ impl Pages {
             None => (alloc.lower(size, mmu::UAT_PGSZ as u64,
                 mmu::PROT_GPU_SHARED_RW, CpuMap::WriteCombined)?, None),
         };
-        let mut pages = Self { backing, layout: PageLayout::M5(geometry), charge };
+        let mut pages = Self {
+            backing,
+            layout: PageLayout::M5(geometry),
+            charge,
+            _freed: LowerFreed,
+        };
         pages.populate_m5()?;
         Ok(pages)
     }
@@ -501,10 +556,17 @@ impl Pages {
     }
 }
 
+/// What one NEO free-list pool of `blocks` 1-MiB blocks takes of the shared
+/// lower window, with its guard page.
+pub(crate) const fn pool_span(blocks: usize) -> u64 {
+    TABLE_SIZE
+        .saturating_add(blocks.saturating_mul(FREE_LIST_BLOCK_SIZE))
+        .saturating_add(mmu::UAT_PGSZ) as u64
+}
+
 /// What one render pool of the smallest size takes of the shared lower
 /// window, with its guard.
-pub(crate) const RENDER_POOL_SPAN: u64 =
-    (TABLE_SIZE + RENDER_BLOCKS * FREE_LIST_BLOCK_SIZE + mmu::UAT_PGSZ) as u64;
+pub(crate) const RENDER_POOL_SPAN: u64 = pool_span(RENDER_BLOCKS);
 
 // The A18 Pro's shared pool window holds the smallest render pool for every execution context.
 const _: () = assert!(
@@ -1116,9 +1178,6 @@ impl ComputePool {
     pub(crate) fn descriptor(&self) -> Result<PoolDescriptor> {
         self.pages.as_ref().ok_or(EAGAIN)?.descriptor(self.id)
     }
-    pub(crate) fn completed_submissions(&self) -> Result<u64> {
-        Ok(u64::from_le_bytes(self.completed_bytes()?))
-    }
     fn completed_bytes(&self) -> Result<[u8; 8]> {
         let offset = if self.m5 { super::fw::m5::pool::completed_offset() } else { FreeListControl::COMPLETED };
         let pointer = self.control.pointer(offset, 8)?;
@@ -1233,7 +1292,9 @@ pub(crate) struct Owner {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum LeasePhase {
-    Preparing,
+    /// Active and/or preparing. `references == commands + preparing` with
+    /// `commands >= 2 * preparing`. When `references == 0`, `published` is
+    /// true and a final `FreeListRelease` is pending.
     Ready,
     /// No reference since the given time. The registration stays live so that
     /// the owner's next render reuses it without a control-ring release; the
@@ -1256,6 +1317,8 @@ pub(crate) struct Lease {
     generation: u64,
     references: u32,
     commands: u32,
+    preparing: u32,
+    published: bool,
     phase: LeasePhase,
     previous_release: Option<u32>,
 }
@@ -1271,7 +1334,9 @@ impl Lease {
                 generation: 0,
                 references: 3,
                 commands: 2,
-                phase: LeasePhase::Preparing,
+                preparing: 1,
+                published: false,
+                phase: LeasePhase::Ready,
                 previous_release: None,
             });
         };
@@ -1294,6 +1359,7 @@ impl Lease {
         }
         let references = previous.references.checked_add(3).ok_or(EOVERFLOW)?;
         let commands = previous.commands.checked_add(2).ok_or(EOVERFLOW)?;
+        let preparing = previous.preparing.checked_add(1).ok_or(EOVERFLOW)?;
         Ok(Self {
             owner,
             generation: if overlapping {
@@ -1303,7 +1369,9 @@ impl Lease {
             },
             references,
             commands,
-            phase: LeasePhase::Preparing,
+            preparing,
+            published: overlapping && previous.published,
+            phase: LeasePhase::Ready,
             previous_release: previous.release_witness(),
         })
     }
@@ -1320,9 +1388,14 @@ impl Lease {
             LeasePhase::ReleaseSent(_) | LeasePhase::Released
         ) && self.references == 0
             && self.commands == 0
+            && self.preparing == 0
     }
     pub(crate) fn released(&self) -> bool {
-        self.phase == LeasePhase::Released && self.previous_release.is_none()
+        self.phase == LeasePhase::Released
+            && self.previous_release.is_none()
+            && self.references == 0
+            && self.commands == 0
+            && self.preparing == 0
     }
     pub(crate) fn release_witness(&self) -> Option<u32> {
         match self.phase {
@@ -1333,12 +1406,46 @@ impl Lease {
 
     /// Publication retires preparation independently of the command references.
     pub(crate) fn retire_prepare(&mut self) -> Result {
-        if self.phase != LeasePhase::Preparing || self.references < 3 {
+        let reserved_refs = self.preparing.checked_mul(3).ok_or(EINVAL)?;
+        let reserved_cmds = self.preparing.checked_mul(2).ok_or(EINVAL)?;
+        if self.phase != LeasePhase::Ready
+            || self.preparing == 0
+            || self.references < reserved_refs
+            || self.commands < reserved_cmds
+        {
             return Err(EINVAL);
         }
+        self.preparing -= 1;
         self.references -= 1;
-        self.phase = LeasePhase::Ready;
+        self.published = true;
         Ok(())
+    }
+    /// Rolls back one unpublished `acquire()` without disturbing sibling
+    /// completions or observed release witnesses that occurred meanwhile.
+    /// If the rolled-back preparation held the last reference on an already
+    /// published generation, its final release becomes pending.
+    pub(crate) fn cancel_prepare(
+        &mut self,
+    ) -> Result<Option<super::fw::channels::FreeListRelease>> {
+        let reserved_refs = self.preparing.checked_mul(3).ok_or(EINVAL)?;
+        let reserved_cmds = self.preparing.checked_mul(2).ok_or(EINVAL)?;
+        if self.phase != LeasePhase::Ready
+            || self.preparing == 0
+            || self.references < reserved_refs
+            || self.commands < reserved_cmds
+        {
+            return Err(EINVAL);
+        }
+        self.preparing -= 1;
+        self.references -= 3;
+        self.commands -= 2;
+        if self.references == 0 && !self.published {
+            self.phase = match self.previous_release.take() {
+                Some(cursor) => LeasePhase::ReleaseSent(cursor),
+                None => LeasePhase::Released,
+            };
+        }
+        Ok(self.pending_release())
     }
     /// Fixed prepopulated pools never submit an asynchronous growth request.
     /// An incoming growth completion therefore cannot name a live request.
@@ -1355,7 +1462,13 @@ impl Lease {
         &mut self,
         linger: bool,
     ) -> Result<Option<super::fw::channels::FreeListRelease>> {
-        if self.phase != LeasePhase::Ready || self.references < 2 || self.commands < 2 {
+        let reserved_refs = self.preparing.checked_mul(3).ok_or(EINVAL)?;
+        let reserved_cmds = self.preparing.checked_mul(2).ok_or(EINVAL)?;
+        if self.phase != LeasePhase::Ready
+            || !self.published
+            || self.references < reserved_refs.saturating_add(2)
+            || self.commands < reserved_cmds.saturating_add(2)
+        {
             return Err(EINVAL);
         }
         self.references -= 2;
@@ -1379,7 +1492,7 @@ impl Lease {
         }
     }
     pub(crate) fn pending_release(&self) -> Option<super::fw::channels::FreeListRelease> {
-        (self.phase == LeasePhase::Ready && self.references == 0).then(|| {
+        (self.phase == LeasePhase::Ready && self.references == 0 && self.published).then(|| {
             super::fw::channels::FreeListRelease::new(self.generation, self.owner.buffer_slot)
         })
     }
@@ -1390,10 +1503,6 @@ impl Lease {
         }
         self.phase = LeasePhase::ReleaseSent(cursor);
         Ok(())
-    }
-    /// Only sent releases and inherited release witnesses consume cursors.
-    pub(crate) fn needs_release_observation(&self) -> bool {
-        self.previous_release.is_some() || matches!(self.phase, LeasePhase::ReleaseSent(_))
     }
 
     /// Observes all older release records passed by one consumer snapshot.
@@ -1434,6 +1543,23 @@ impl RenderIds {
         self.used[0].load(Ordering::Acquire).count_ones()
             + (self.used[1].load(Ordering::Acquire) & !(1u64 << 63)).count_ones()
     }
+
+    /// The firmware is stopped and every pair that named a lease is gone.
+    /// Leftover cells re-claim on the next pin; stale pins fail with StaleLease.
+    pub(crate) fn reset_to_probe(&self) {
+        let mut state = self.state.lock();
+        let cells = core::mem::replace(
+            &mut state.cells,
+            [const { None }; render_ids::COUNT],
+        );
+        state.leases = render_ids::State::new();
+        self.used[0].store(0, Ordering::Release);
+        self.used[1].store(1u64 << 63, Ordering::Release);
+        drop(state);
+        drop(cells);
+        self.available.notify();
+    }
+
 }
 
 #[kunit_tests(asahi_g17_render_id_capacity)]
@@ -1453,5 +1579,142 @@ mod capacity_tests {
             drop(pools);
             assert_eq!(ids.used(), 0);
         }
+    }
+
+    #[test]
+    fn fixed_render_id_drop_wakes_queue_waiters_and_cancel_avoids_self_wake() {
+        let waiters = crate::g17::availability::Availability::new().unwrap();
+        let ids = RenderIds::with_waiters(Some(waiters.clone())).unwrap();
+        let mut pools = KVec::with_capacity(127, GFP_KERNEL).unwrap();
+        for _ in 0..127 {
+            assert!(ids.has_room());
+            pools.push(RenderId::new(&ids).unwrap(), GFP_KERNEL).unwrap();
+        }
+        assert!(!ids.has_room());
+        let observed = waiters.observe();
+        assert!(matches!(RenderId::new(&ids), Err(ENOSPC)));
+        assert_eq!(waiters.observe(), observed);
+
+        drop(pools.pop());
+        assert!(ids.has_room());
+        let after_drop = waiters.observe();
+        assert_ne!(after_drop, observed);
+
+        let peer = waiters.observe();
+        let id = RenderId::new(&ids).unwrap();
+        let next = id.cancel(after_drop);
+        assert_eq!(next, waiters.observe());
+        assert_ne!(waiters.observe(), peer);
+        drop(pools);
+    }
+
+    fn owner(slot: u32, serial: u64) -> Owner {
+        Owner {
+            serial,
+            epoch: 1,
+            buffer_slot: slot,
+            control_va: 0x1000,
+            ring_va: 0x2000,
+            cookie: 0x3000,
+        }
+    }
+
+    #[test]
+    fn sibling_render_completes_while_direct_prepare_is_lent() {
+        let owner = owner(129, 1);
+        let mut lease = Lease::acquire(None, owner).unwrap();
+        // An unactivated preparation cannot complete as a render.
+        assert!(matches!(lease.complete_render(false), Err(EINVAL)));
+        lease.retire_prepare().unwrap();
+
+        // Sibling pair lends the same pool off-lock.
+        lease = Lease::acquire(Some(&lease), owner).unwrap();
+        assert_eq!(lease.generation(), 0);
+        // Active sibling completes while the direct preparation is still lent.
+        assert!(lease.complete_render(false).unwrap().is_none());
+        // No other published render remains until the lent preparation activates.
+        assert!(matches!(lease.complete_render(false), Err(EINVAL)));
+
+        lease.retire_prepare().unwrap();
+        let release = lease.complete_render(false).unwrap();
+        assert!(release.is_some());
+        assert!(lease.pending_release().is_some());
+    }
+
+    #[test]
+    fn rollback_after_sibling_completion_exposes_pending_release() {
+        let owner = owner(129, 1);
+        let mut lease = Lease::acquire(None, owner).unwrap();
+        lease.retire_prepare().unwrap();
+
+        // Sibling prepares off-lock, active sibling retires, then preparation rolls back.
+        lease = Lease::acquire(Some(&lease), owner).unwrap();
+        assert!(lease.complete_render(false).unwrap().is_none());
+        let release = lease.cancel_prepare().unwrap();
+        assert!(release.is_some());
+        assert!(lease.pending_release().is_some());
+        lease.mark_release_sent(4).unwrap();
+        assert!(lease.reacquirable());
+    }
+
+    #[test]
+    fn rollback_of_unpublished_generation_preserves_release_witness() {
+        let owner = owner(129, 1);
+        let mut lease = Lease::acquire(None, owner).unwrap();
+        assert!(lease.cancel_prepare().unwrap().is_none());
+        assert!(lease.released());
+        assert!(lease.pending_release().is_none());
+
+        // Publish and send release at cursor 5, then reacquire and observe consumption
+        // before rolling back the unpublished successor.
+        lease = Lease::acquire(Some(&lease), owner).unwrap();
+        lease.retire_prepare().unwrap();
+        assert!(lease.complete_render(false).unwrap().is_some());
+        lease.mark_release_sent(5).unwrap();
+
+        let mut unconsumed = Lease::acquire(Some(&lease), owner).unwrap();
+        assert!(unconsumed.cancel_prepare().unwrap().is_none());
+        assert!(unconsumed.reacquirable());
+        assert!(!unconsumed.released());
+        assert_eq!(unconsumed.release_witness(), Some(5));
+
+        let mut consumed = Lease::acquire(Some(&lease), owner).unwrap();
+        consumed.observe_releases(6, 6).unwrap();
+        assert!(consumed.cancel_prepare().unwrap().is_none());
+        assert!(consumed.released());
+        assert_eq!(consumed.release_witness(), None);
+    }
+    #[test]
+    fn lower_freed_guard_runs_after_backing_unmap() {
+        struct UnmapProbe {
+            unmapped: Arc<AtomicBool>,
+            freed_at_unmap: Arc<AtomicU64>,
+        }
+        impl Drop for UnmapProbe {
+            fn drop(&mut self) {
+                self.freed_at_unmap.store(LOWER_FREED.load(Ordering::Acquire), Ordering::Release);
+                self.unmapped.store(true, Ordering::Release);
+            }
+        }
+        struct Holder {
+            _backing: UnmapProbe,
+            _freed: LowerFreed,
+        }
+
+        let before = LOWER_FREED.load(Ordering::Acquire);
+        let unmapped = Arc::new(AtomicBool::new(false), GFP_KERNEL).unwrap();
+        let freed_at_unmap = Arc::new(AtomicU64::new(u64::MAX), GFP_KERNEL).unwrap();
+        let holder = Holder {
+            _backing: UnmapProbe {
+                unmapped: unmapped.clone(),
+                freed_at_unmap: freed_at_unmap.clone(),
+            },
+            _freed: LowerFreed,
+        };
+        drop(holder);
+        assert!(unmapped.load(Ordering::Acquire));
+        // Backing unmapped before LOWER_FREED was incremented; guard bumped it strictly after.
+        assert_eq!(freed_at_unmap.load(Ordering::Acquire), before);
+        assert_eq!(LOWER_FREED.load(Ordering::Acquire), before.wrapping_add(1));
     }
 }

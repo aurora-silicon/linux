@@ -48,6 +48,32 @@ static int combo_firmware(void *ctx, unsigned int active)
 {
 	return atc_firmware(ctx, active);
 }
+
+/*
+ * USB2PHY_SIG, bank 0 + 0x8. The USB2 PHY is the block of the older ATC PHYs (atc.c): the host and
+ * stop sequences use its USBCTL, CTL and MISCTUNE registers bit for bit, and the ADT's atc-phy
+ * tunable-host and tunable-device are the same two tuples as on T8103, T6040 and T6041: SIG
+ * bits 14:12 set for host, clear for device. A device session also forces VBUS detect and
+ * VBUS valid, as atc.c does on every generation: VBUS is the port controller's, not the PHY's.
+ * The role applies at every USB2 start (the host sequence's HOST tunable step) and in place on a
+ * running PHY (combo_usb2_mode()).
+ */
+#define COMBO_USB2_SIG			0x8
+#define COMBO_USB2_SIG_VBUS_FORCE	GENMASK(3, 0)
+#define COMBO_USB2_SIG_HOST		GENMASK(14, 12)
+
+static void combo_usb2_signature(struct t6050_dp *dp)
+{
+	void __iomem *sig = dp->banks[0] + COMBO_USB2_SIG;
+	u32 val = readl(sig);
+
+	if (dp->usb2_device)
+		val = (val & ~COMBO_USB2_SIG_HOST) | COMBO_USB2_SIG_VBUS_FORCE;
+	else
+		val |= COMBO_USB2_SIG_HOST;
+	writel(val, sig);
+}
+
 static int combo_tunable(void *ctx, unsigned int bank, const char *name)
 {
 	static const struct { u8 bank, index; const char *name; } common[] = {
@@ -71,6 +97,8 @@ static int combo_tunable(void *ctx, unsigned int bank, const char *name)
 	}
 	if (bank == 0 && !strcmp(name, "tunable_USB2PHY_HOST")) {
 		apple_tunable_apply(dp->banks[0], dp->usb2_host);
+		if (dp->usb2_device)
+			combo_usb2_signature(dp);
 		return 0;
 	}
 	for (unsigned int i = 0; i < ARRAY_SIZE(common); i++)
@@ -122,13 +150,13 @@ static void combo_pipe_fault(struct t6050_dp *dp, const char *what, int ret)
 /*
  * What the combo PHY gained for a deep sleep outside its sleep callbacks (a wrapper domain
  * still held at a stop is released, a safe state with a domain still held is stopped again,
- * the always-on domain's hold over the sleep) is in force on the boards with a T6050 sleep,
- * the J714s and the J716c. On another T6050 board the stop, the safe state and the probe are
+ * the always-on domain's hold over the sleep) is in force on the boards whose device tree
+ * describes a T6050 sleep. On another T6050 board the stop, the safe state and the probe are
  * as before.
  */
 static bool combo_sleep_board(void)
 {
-	return of_machine_is_compatible("apple,j714s") || of_machine_is_compatible("apple,j716c");
+	return apple_t6050_sleep_described();
 }
 
 static bool combo_domains_held(struct t6050_dp *dp)
@@ -241,6 +269,8 @@ static int combo_orientation(struct t6050_dp *dp, enum typec_orientation orienta
 	int ret;
 
 	guard(mutex)(&dp->lock);
+	if (dp->s2idle_frozen)
+		return -EBUSY;
 	if (dp->faulted)
 		return -EIO;
 	if (orientation != TYPEC_ORIENTATION_NONE && orientation != TYPEC_ORIENTATION_NORMAL &&
@@ -254,6 +284,33 @@ static int combo_orientation(struct t6050_dp *dp, enum typec_orientation orienta
 		dp->reverse = orientation == TYPEC_ORIENTATION_REVERSE;
 	}
 	return ret;
+}
+
+/*
+ * DisplayPort pin D comes to a port that runs USB 3: the USB 3 start (apple_t6050_usb3_init_*)
+ * is the pin D start (mf_*_init) step for step, so the lanes are already as pin D has them,
+ * USB 3 on one pair and the other pair free. Only the AUX channel is turned on, as macOS does
+ * there on the running PHY once the port controller reports pin D; the PHY's firmware, the
+ * PIPE and the USB controller run on. The port is then as a pin D start leaves it, so its
+ * stop is pin D's (atc_stop()).
+ */
+static int combo_dp2_join_usb(struct t6050_dp *dp)
+{
+	int ret;
+
+	lockdep_assert_held(&dp->lock);
+	ret = ATC_SEQUENCE(dp, aux_on);
+	if (ret) {
+		dev_err(dp->dev, "AUX on beside the running USB 3 failed (%d)\n", ret);
+		return ret;
+	}
+	dp->usb_prepared = false;
+	dp->multifunction = true;
+	dp->enabled = true;
+	dp->combo_mode = COMBO_DP2;
+	dev_info(dp->dev, "Type-C DP: 2 lanes beside the running USB 3, %s orientation\n",
+		 dp->reverse ? "reverse" : "normal");
+	return 0;
 }
 
 static int combo_mux(struct t6050_dp *dp, struct typec_mux_state *state)
@@ -281,6 +338,8 @@ static int combo_mux(struct t6050_dp *dp, struct typec_mux_state *state)
 		return -EOPNOTSUPP;
 	}
 	guard(mutex)(&dp->lock);
+	if (dp->s2idle_frozen)
+		return -EBUSY;
 	if (dp->faulted)
 		return -EIO;
 	/* SAFE with a domain still held: a sleep kept it, and nothing came back on the port. */
@@ -290,6 +349,8 @@ static int combo_mux(struct t6050_dp *dp, struct typec_mux_state *state)
 		return 0;
 	if (mode != COMBO_SAFE && dp->orientation == TYPEC_ORIENTATION_NONE)
 		return -ENOLINK;
+	if (mode == COMBO_DP2 && dp->combo_mode == COMBO_USB && dp->usb_prepared)
+		return combo_dp2_join_usb(dp);
 	/* A start right after a sleep finds the always-on side as the sleep kept it. */
 	ret = combo_stop(dp, mode != COMBO_SAFE && dp->aon_kept);
 	if (ret || mode == COMBO_SAFE)
@@ -375,6 +436,61 @@ static void combo_resume(struct t6050_dp *dp)
 }
 
 /*
+ * Suspend-to-idle leaves an active combo PHY running: t6050_dp_suspend_late()
+ * only quiesces for firmware sleep. Hold the active virtual genpd devices out
+ * of genpd_suspend_noirq() so phymxwrap (and common/usb/dp gates) are not
+ * powered off under the running PHY CPU. Close PHY mode and clock changes
+ * under the same mutex as the late snapshot, including work that can still
+ * run after the freezer. Reopen after noirq on resume or suspend unwind.
+ */
+static void combo_s2idle_hold(struct t6050_dp *dp)
+{
+	guard(mutex)(&dp->lock);
+	dp->s2idle_frozen = true;
+	if (dp->faulted || dp->combo_mode == COMBO_SAFE)
+		return;
+	for (unsigned int i = 0; i < dp->ndomains; i++) {
+		if (dp->domain[i].active &&
+		    !(i == 0 && dp->aon_syscore) &&
+		    !(dp->s2idle_domain_syscore & BIT(i))) {
+			dev_pm_syscore_device(dp->domain[i].dev, true);
+			dp->s2idle_domain_syscore |= BIT(i);
+		}
+	}
+	if (dp->dp_gates) {
+		for (unsigned int i = 0; i < ATC_DP_TUNNELS; i++) {
+			if (dp->dp_gate[i].active &&
+			    !(dp->s2idle_gate_syscore & BIT(i))) {
+				dev_pm_syscore_device(dp->dp_gate[i].dev, true);
+				dp->s2idle_gate_syscore |= BIT(i);
+			}
+		}
+	}
+}
+
+static void combo_s2idle_release(struct t6050_dp *dp)
+{
+	guard(mutex)(&dp->lock);
+	if (dp->s2idle_domain_syscore) {
+		for (unsigned int i = 0; i < dp->ndomains; i++) {
+			if (dp->s2idle_domain_syscore & BIT(i))
+				dev_pm_syscore_device(dp->domain[i].dev, false);
+		}
+		dp->s2idle_domain_syscore = 0;
+	}
+	if (dp->s2idle_gate_syscore) {
+		for (unsigned int i = 0; i < ATC_DP_TUNNELS; i++) {
+			if (dp->s2idle_gate_syscore & BIT(i))
+				dev_pm_syscore_device(dp->dp_gate[i].dev, false);
+		}
+		dp->s2idle_gate_syscore = 0;
+	}
+	dp->s2idle_frozen = false;
+	if (dp->s2idle_clock_stops)
+		queue_work(system_freezable_wq, &dp->s2idle_clock_work);
+}
+
+/*
  * A port in use keeps its always-on domain through a deep sleep: held out of the system
  * transition from before its prepare to after its complete, so the power domain is not
  * counted as suspended, and asked of the sleep driver, which lowers the word otherwise.
@@ -386,7 +502,8 @@ static int combo_pm_notify(struct notifier_block *nb, unsigned long action, void
 	guard(mutex)(&dp->lock);
 	switch (action) {
 	case PM_SUSPEND_PREPARE:
-		if (pm_suspend_default_s2idle() || dp->faulted || dp->aon_syscore ||
+		if (pm_suspend_default_s2idle() || pm_suspend_no_platform() ||
+		    dp->faulted || dp->aon_syscore ||
 		    dp->combo_mode == COMBO_SAFE || !dp->domain[0].active)
 			break;
 		if (!apple_sleep_usb_aon_keep(dp->port, true))
@@ -442,13 +559,34 @@ static int combo_usb2_start(struct t6050_dp *dp)
 static int combo_usb2_mode(struct phy *phy, enum phy_mode mode, int submode)
 {
 	struct t6050_dp *dp = phy_get_drvdata(phy);
+	bool device = mode == PHY_MODE_USB_DEVICE;
 
 	guard(mutex)(&dp->lock);
 	if (dp->faulted)
 		return -EIO;
-	if (mode != PHY_MODE_USB_HOST)
+	if (mode != PHY_MODE_USB_HOST && !device)
 		return -EOPNOTSUPP;
+	/*
+	 * The port's mode started USB2 before the controller chose its role (dwc3-apple selects
+	 * device mode before the core reset, xHCI host mode as its root hub starts): switch the
+	 * running PHY in place, as atc.c does. Back to host, the host tunable comes first again.
+	 */
+	if (device != dp->usb2_device) {
+		dp->usb2_device = device;
+		if (dp->usb2_active) {
+			if (!device)
+				apple_tunable_apply(dp->banks[0], dp->usb2_host);
+			combo_usb2_signature(dp);
+		}
+	}
 	return combo_usb2_start(dp);
+}
+
+/* Both roles: combo_usb2_mode() sets or clears the host signature. */
+static int combo_usb2_validate(struct phy *phy, enum phy_mode mode, int submode,
+			       union phy_configure_opts *opts)
+{
+	return mode == PHY_MODE_USB_HOST || mode == PHY_MODE_USB_DEVICE ? 0 : -EOPNOTSUPP;
 }
 
 static int combo_usb2_reset(struct phy *phy)
@@ -566,6 +704,9 @@ static int combo_usb3_poweroff(struct phy *phy)
 		if (!ret)
 			dp->usb2_active = false;
 	}
+	/* The controller's next session selects its role again; until then USB2 starts as host. */
+	if (!ret)
+		dp->usb2_device = false;
 	if (ret) {
 		dev_err(dp->dev, "USB3 power-off failed (%d)\n", ret);
 		dp->faulted = true;
@@ -573,7 +714,8 @@ static int combo_usb3_poweroff(struct phy *phy)
 	return ret ? -EIO : 0;
 }
 static const struct phy_ops combo_usb2_ops = {
-	.set_mode = combo_usb2_mode, .reset = combo_usb2_reset, .owner = THIS_MODULE,
+	.set_mode = combo_usb2_mode, .validate = combo_usb2_validate, .reset = combo_usb2_reset,
+	.owner = THIS_MODULE,
 };
 static const struct phy_ops combo_usb3_ops = {
 	.set_mode = combo_usb3_mode, .power_off = combo_usb3_poweroff, .owner = THIS_MODULE,
@@ -712,7 +854,11 @@ static int combo_setup(struct platform_device *pdev, struct t6050_dp *dp)
 			return PTR_ERR(dp->combo_phy[i]);
 		phy_set_drvdata(dp->combo_phy[i], dp);
 	}
-	/* A deep sleep's hold of the always-on domain: see combo_sleep_board(). */
+	/*
+	 * Deep-sleep hold of the always-on domain (board gate left for the
+	 * deep-sleep pass); s2idle hold runs for all T6050 combo PHYs in
+	 * t6050_dp_suspend_late() / t6050_dp_resume_early().
+	 */
 	if (!combo_sleep_board())
 		return 0;
 	dp->pm_nb.notifier_call = combo_pm_notify;
