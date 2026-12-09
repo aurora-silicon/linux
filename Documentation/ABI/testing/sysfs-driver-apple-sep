@@ -558,6 +558,10 @@ Description:
 		sends the storage-volume unmount notification followed by a
 		non-forced cached-state flush while xarm continues servicing
 		enclave-initiated writes, then closes the host xART store.
+		Nothing is sent on a kexec reboot (the enclave keeps running
+		for the next kernel) or on hibernation's final power-down
+		(the image is already written), and diag/xars keeps its value
+		then.
 
 		========	=============================================
 		pending		Bring-up has not ended yet.

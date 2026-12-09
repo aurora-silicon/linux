@@ -14,6 +14,7 @@
 #include <linux/device.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/kexec.h>
 #include <linux/kthread.h>
 #include <linux/module.h>
 #include <linux/mfd/syscon.h>
@@ -125,6 +126,13 @@ static int sep_reboot_notify(struct notifier_block *nb, unsigned long action,
 	void (*shutdown)(void) = READ_ONCE(sep_pm_shutdown);
 
 	if (!shutdown)
+		return NOTIFY_DONE;
+
+	/*
+	 * A kexec reboot is not a power transition: the enclave keeps running
+	 * and the next kernel attaches to it with the store still mounted.
+	 */
+	if (kexec_in_progress)
 		return NOTIFY_DONE;
 
 	switch (action) {

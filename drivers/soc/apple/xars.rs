@@ -31,9 +31,11 @@
 //! Linux implements this exact shutdown barrier from a blocking reboot
 //! notifier (`SYS_RESTART`, `SYS_HALT`, `SYS_POWER_OFF`), before
 //! `device_shutdown()`, while the mailbox, DART and NVMe gigalocker handle are
-//! still live. Nothing is sent on suspend, hibernation, panic or emergency
-//! restart, and nothing is sent when `xars` is absent, advertises an unknown
-//! buffer layout, or the xART store is read-only.
+//! still live. Nothing is sent on suspend, hibernation (including its final
+//! power-down after the image is written), a kexec reboot (the enclave keeps
+//! running for the next kernel), panic or emergency restart, and nothing is
+//! sent when `xars` is absent, advertises an unknown buffer layout, or the
+//! xART store is read-only.
 //!
 //! The command set is intentionally closed to [`ShutdownOp`]: there is no raw
 //! selector, no userspace interface, no forced flush, and no destructive
@@ -348,6 +350,20 @@ pub(crate) enum BarrierResult {
     CloseTimedOut,
 }
 
+/// The driver-state half of the barrier's preconditions. Hibernation's final
+/// power-down also reaches the reboot notifier: the image is already written,
+/// so an unmount and flush now would leave the enclave drained ahead of the
+/// store the resumed kernel brings back. `hibernating` stays set from
+/// `PM_HIBERNATION_PREPARE` until that power-down.
+pub(crate) fn state_allows_barrier(
+    shutting_down: bool,
+    ready: bool,
+    sleep_open: bool,
+    hibernating: bool,
+) -> bool {
+    !shutting_down && ready && sleep_open && !hibernating
+}
+
 /// Runs the orderly shutdown barrier once: `Idle -> Closing -> Completed`, or
 /// `Unavailable` / `Indeterminate` on precondition or protocol failure.
 ///
@@ -451,10 +467,12 @@ impl BarrierTransport for LiveBarrier<'_> {
     }
 
     fn preconditions_met(&self, deadline_ms: u64) -> bool {
-        !self.0.shutting_down.load(Relaxed)
-            && self.0.phase.load(Relaxed) == PHASE_READY
-            && self.0.sleep_gate() == pm::SleepGate::Open
-            && self.0.xars_offered()
+        state_allows_barrier(
+            self.0.shutting_down.load(Relaxed),
+            self.0.phase.load(Relaxed) == PHASE_READY,
+            self.0.sleep_gate() == pm::SleepGate::Open,
+            self.0.hibernating.load(Relaxed),
+        ) && self.0.xars_offered()
             && self
                 .0
                 .xars_with_store_until(deadline_ms, |store| {
@@ -749,6 +767,16 @@ mod tests {
         assert_eq!(flush.msg1, 0);
         // Non-forced flush only: force_flush byte must always be 0.
         assert_eq!(ShutdownOp::FlushCachedState.body(), &[0x00]);
+    }
+
+    #[test]
+    fn hibernation_and_driver_state_block_the_barrier() {
+        assert!(state_allows_barrier(false, true, true, false));
+        // Hibernation's final power-down: the image is already written.
+        assert!(!state_allows_barrier(false, true, true, true));
+        assert!(!state_allows_barrier(true, true, true, false));
+        assert!(!state_allows_barrier(false, false, true, false));
+        assert!(!state_allows_barrier(false, true, false, false));
     }
 
     #[test]
