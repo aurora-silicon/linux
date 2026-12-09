@@ -88,6 +88,11 @@ that must fail.
   word/pointer by access, for 26B123 after G18G_26B123_STATUS_CONFIG_BANDS.
   Every 26A428 scalar field of both objects below the last band must move
   onto a 26B123 field of the same size, which proves the band tables.
+  The FastDie controller offsets are checked as fields of the G17 policy
+  block (fw+0x2d8 on 25G83) and status config (fw+0xcd8). ALLOC lists size
+  constants that must equal an entry of a generated allocation table (the
+  M5 25G76 hardware-data, status config and AON PTD sizes; the J700 status
+  config offset, which follows status B).
 
 - `gpu-image-check.py`: `drivers/gpu/drm/asahi/gpu-fw-images.json` (per
   firmware build, GPU image, role and silicon revision member, the loaded

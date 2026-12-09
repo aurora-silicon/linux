@@ -1273,6 +1273,8 @@ SUITES = [
     ('fwabi-gpu-struct-hand-status-offset', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'hand-status-offset'], KILL),
     ('fwabi-gpu-struct-hand-band', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'hand-band'], KILL),
     ('fwabi-gpu-struct-hand-status-config-band', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'hand-status-config-band'], KILL),
+    ('fwabi-gpu-struct-fact-fastdie', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'fact-fastdie'], KILL),
+    ('fwabi-gpu-struct-hand-alloc', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'hand-alloc'], KILL),
     ('fwabi-gpu-struct-fact-hw-chip', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'fact-hw-chip'], KILL),
     ('fwabi-gpu-struct-fact-hw-ref', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'fact-hw-ref'], KILL),
     ('fwabi-gpu-struct-fact-hw-state', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'fact-hw-state'], KILL),
