@@ -736,3 +736,14 @@
 &stockholm {
 	enable-gpios = <&smc_pcio 0 GPIO_ACTIVE_HIGH>;
 };
+
+/*
+ * ADT /arm-io/aon-ptd ptd_data_table entries: "IFtb" (ver=1, start=0x62,
+ * slots=4) and "2PCR" (ver=1, start=0xbe, slots=1). Only the fourth (peek)
+ * aperture is read.
+ */
+&aon_ptd {
+	apple,battery-record = <0x49467462 1 0x62 4>;
+	apple,power-budget-record = <0x32504352 1 0xbe 1>;
+	status = "okay";
+};
