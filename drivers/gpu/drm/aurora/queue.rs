@@ -910,6 +910,9 @@ impl SksmPoolLayout {
 /// and the next checkout re-creates it (`restore_bulk`).
 pub(crate) struct SksmComputeGraph {
     fw: Arc<Firmware>,
+    /// The retained firmware objects' charge against the device memory budget
+    /// (`charge_retained`), held while the graph is pooled or quarantined too.
+    _retained_charge: gem::MemReservation,
     pub(crate) qid: u32,
     is_m5: bool,
     mapped_vm_id: u32,
@@ -970,6 +973,22 @@ struct SksmComputeBulk {
     pool_bo: ARef<AuroraBo>,
     /// `SksmComputeLayout::shmem_bytes` held against the device memory budget.
     _charge: gem::MemReservation,
+}
+
+/// Charge a graph's retained firmware objects against the same device memory budget as user
+/// BOs, once their sizes are known: a refusal frees them with the graph's other objects.
+fn charge_retained(
+    ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+    objs: &[&FwObj],
+    extra: Option<&FwObj>,
+) -> Result<gem::MemReservation> {
+    let mut bytes = extra.map_or(0, |o| o.size as u64);
+    for o in objs {
+        bytes += o.size as u64;
+    }
+    ddev.registration_data_with(|reg| {
+        gem::MemReservation::try_reserve(&reg.mem_bytes, bytes, reg.topo.memory_limit)
+    })
 }
 
 impl SksmComputeBulk {
@@ -1527,6 +1546,23 @@ impl SksmComputeGraph {
         };
         let fl_ctrl = fw.alloc_fw_obj(PAGE_SIZE, false)?;
         let fl_state = fw.alloc_fw_obj(PAGE_SIZE, false)?;
+        let retained_charge = charge_retained(
+            ddev,
+            &[
+                &kick_ring,
+                &descriptors,
+                &graph,
+                &support,
+                &records,
+                &ctx_state,
+                &preempt,
+                &usage,
+                &operand,
+                &fl_ctrl,
+                &fl_state,
+            ],
+            context_high.as_ref(),
+        )?;
         /* Compute free-list slots occupy 1..=128 as `qid + 1`; render pools occupy 129..=255. */
         let fl_slot = qid + 1;
 
@@ -1586,6 +1622,7 @@ impl SksmComputeGraph {
          * `unbind_vm` and its `Drop` remove all of its mappings before any page is freed. */
         let mut g = KBox::<Self>::new_uninit(GFP_KERNEL)?.write(Self {
             fw,
+            _retained_charge: retained_charge,
             qid,
             is_m5,
             mapped_vm_id: 0,
@@ -1891,6 +1928,9 @@ impl Drop for SksmComputeGraph {
 /// `RetiredBinding`), and the next checkout re-creates it (`restore_bulk`).
 pub(crate) struct SksmRenderGraph {
     fw: Arc<Firmware>,
+    /// The retained firmware objects' charge against the device memory budget
+    /// (`charge_retained`), held while the graph is pooled or quarantined too.
+    _retained_charge: gem::MemReservation,
     pub(crate) slot_id: u32,
     is_m5: bool,
     mapped_vm_id: u32,
@@ -2499,6 +2539,24 @@ impl SksmRenderGraph {
             /* Render FreeList (slots 129..=255) in 42-bit private window */
             let fl_ctrl = fw.alloc_fw_obj(PAGE_SIZE, false)?;
             let fl_state = fw.alloc_fw_obj(PAGE_SIZE, false)?;
+            let retained_charge = charge_retained(
+                ddev,
+                &[
+                    &ta_kick_ring,
+                    &fs_kick_ring,
+                    &descriptors,
+                    &queues,
+                    &ta_support,
+                    &fs_support,
+                    &records,
+                    &ctx_state,
+                    &pb_graph,
+                    &metrics,
+                    &fl_ctrl,
+                    &fl_state,
+                ],
+                None,
+            )?;
 
             /* Initialize WriteCombined ctx_state:
              *  +0x0000: Scheduler (16 KiB)
@@ -2571,6 +2629,7 @@ impl SksmRenderGraph {
              * before any page is freed. */
             Ok(KBox::<Self>::new_uninit(GFP_KERNEL)?.write(Self {
                 fw: fw.clone(),
+                _retained_charge: retained_charge,
                 slot_id,
                 is_m5,
                 mapped_vm_id: 0,
