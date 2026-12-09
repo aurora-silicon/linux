@@ -116,6 +116,17 @@ instance, and that dtsi comes from the restore image's ADT.
 `sleep-dt-check.py` (suite `fwabi-sleep-dt`) checks that each bound list is
 the same set, with no duplicates.
 
+The profiles also name single power-state words (`#define T8112_PS_GFX
+0x430`). `sleep-dt-check.py` binds each plain hex define of a `NAMED` prefix
+to the power-controller labelled `ps_<name>` under that prefix's PMGR
+instance (`DIE_NODE()` labels included): the value must equal the node's reg,
+and a label under another instance is an error. A complete binding (T8112)
+must bind every define of its prefix. T6020's west, east and AON words are
+partly outside `t602x-pmgr.dtsi` (the CPU complexes and the display
+sub-blocks); those print as unbound and stay PLANNED until they are bound to
+the restore-image ADT's `/arm-io/pmgr` `devices` by name. In the inventory a
+bound word is GENERATED and no longer counted in its file's CANNOT row.
+
 Where the DT lists only part of the PMGR, the list comes from the board's
 restore-image ADT instead. `sleep-adt-check.py` (suite `fwabi-sleep-adt`)
 binds those lists to `sleep-adt.json`, which holds per-board lists read from
