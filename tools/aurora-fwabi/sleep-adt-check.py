@@ -17,7 +17,18 @@ DeviceTree.<board>ap.im4p of the restore image) marks as OS-managed:
       clear and a nonzero id, in ADT order, except the CPU core domains
       (ECPU_n, PCPU_n) that the CPU sleep path owns.
 
-sleep-adt.json holds those per-board lists with the build they were read from,
+The profiles' named power-state words (#define T6020_PSE_DISP0_BE 0x290) are
+bound the same way where the DT has no node for them: each NAMED binding
+takes every plain hex define of a prefix and finds the pmgr1 "devices" entry
+of that name (48 bytes: u32 flags, ..., u8 at +10 = word index, u8 at +11 =
+ps-regs triple index, name at +32; the word is at the triple's offset + 8 *
+index of the triple's reg). On every named board the define must equal a
+word of that name in the binding's reg. ALIASES names the few defines whose
+name is not the ADT's.
+
+sleep-adt.json holds those per-board lists (and, for boards of a NAMED
+binding, the reg and word of each name the headers ask for) with the build
+they were read from,
 regenerated from the restore image with --from-adt (the pinned release first,
 then a later build for boards it does not carry); the check needs no restore
 image. Each binding names the
@@ -59,6 +70,25 @@ BINDINGS = [
 ]
 
 CPU_CORE = re.compile(r'[EP]CPU_\d+')
+
+T6020_BOARDS = ('j414s', 'j416s', 'j474s')
+T6021_BOARDS = ('j414c', 'j416c', 'j475c', 'j475d', 'j180d')
+T602X_PMGR = ('pmgr1,t6020', 'pmgr1,t6021')
+
+# (header under drivers/soc/apple, define prefix, ADT pmgr compatibles, ps-regs reg index, boards)
+NAMED = [
+    ('sleep-t6020.h', 'T6020_PS_', T602X_PMGR, 0, T6020_BOARDS + T6021_BOARDS),
+    ('sleep-t6020.h', 'T6020_PSA_', T602X_PMGR, 1, T6020_BOARDS + T6021_BOARDS),
+    ('sleep-t6020.h', 'T6020_PSE_', T602X_PMGR, 2, T6020_BOARDS + T6021_BOARDS),
+    ('sleep-t6020.h', 'T6020_PSG_', T602X_PMGR, 44, T6020_BOARDS + T6021_BOARDS),
+    ('sleep-t6020.h', 'T6021_PSS_', T602X_PMGR, 3, T6021_BOARDS),
+]
+
+# define -> ADT device name, where the define does not carry the ADT's name
+ALIASES = {
+    'T6020_PSA_LAST': 'MTP_DMA',
+    'T6020_PSE_APCIE_GPSHR': 'APCIE_GPSHR_SYS',
+}
 
 
 def adt_parse(b, o=0):
@@ -118,6 +148,37 @@ def ps_lists(adt):
     return props['compatible'].split(b'\0')[0].decode(), out
 
 
+def ps_names(adt, names):
+    """ADT bytes -> {name: [[reg, word offset], ...]} for the pmgr1 devices of these names."""
+    root, _ = adt_parse(adt)
+    pmgr = adt_child(root, 'arm-io', 'pmgr')
+    if not pmgr or 'ps-regs' not in pmgr[0] or 'devices' not in pmgr[0]:
+        raise ValueError('no /arm-io/pmgr ps-regs and devices')
+    regs, dev = pmgr[0]['ps-regs'], pmgr[0]['devices']
+    if len(regs) % 12 or len(dev) % 48:
+        raise ValueError('pmgr ps-regs or devices: not whole entries')
+    triples = [struct.unpack_from('<3I', regs, i) for i in range(0, len(regs), 12)]
+    out = {}
+    for i in range(0, len(dev), 48):
+        name = dev[i + 32:i + 48].split(b'\0')[0].decode()
+        if name not in names or dev[i + 11] >= len(triples):
+            continue
+        reg, off, _ = triples[dev[i + 11]]
+        out.setdefault(name, []).append([reg, off + 8 * dev[i + 10]])
+    return out
+
+
+def named_defines(root):
+    """(header, define, ADT name, value, binding) for every plain hex define of a NAMED prefix."""
+    out = []
+    for bind in NAMED:
+        header, prefix = bind[0], bind[1]
+        text = (root / SOC / header).read_text()
+        for m in re.finditer(rf'^#define ({re.escape(prefix)}([A-Z0-9_]+))[ \t]+(0x[0-9a-fA-F]+)[ \t]*$', text, re.M):
+            out.append((header, m[1], ALIASES.get(m[1], m[2]), int(m[3], 16), bind))
+    return out
+
+
 def board_name(adt):
     root, _ = adt_parse(adt)
     return root[0]['target-type'].split(b'\0')[0].decode().lower()
@@ -125,25 +186,54 @@ def board_name(adt):
 
 def from_adt(paths, build, root):
     """Write each board's lists from these DeviceTree payloads into DATA, tagged with build.
-    Boards not in this run keep their entry, so a board new in a later build can be added."""
+    Boards not in this run keep their entry, so a board new in a later build can be added.
+    Every payload left out is reported. A payload for a board already in DATA that no longer
+    reads as a bound PMGR is an error and nothing is written, so no entry goes stale silently."""
     socs = {c for _, _, c, _, _ in BINDINGS}
+    named = {}
+    for _, _, name, _, bind in named_defines(root):
+        for c in bind[2]:
+            named.setdefault(c, set()).add(name)
     path = root / DATA
     boards = json.loads(path.read_text())['boards'] if path.exists() else {}
-    n = 0
+    n, stale = 0, []
     for p in paths:
         adt = Path(p).read_bytes()
         try:
+            board = board_name(adt)
+        except (ValueError, KeyError, struct.error):
+            print(f'SKIP {p}: no target-type')
+            continue
+        try:
             compat, lists = ps_lists(adt)
-        except (ValueError, KeyError):
+            names = ({k: [[r, hex(o)] for r, o in v] for k, v in sorted(ps_names(adt, named[compat]).items())}
+                     if compat in named else None)
+        except (ValueError, KeyError, struct.error) as e:
+            why = f'does not parse: {e}'
+        else:
+            why = None if compat in socs or compat in named else f'{compat} has no binding'
+        if why:
+            if board in boards:
+                stale.append(f'{p}: board {board} is in {DATA} but its ADT {why}')
+            else:
+                print(f'SKIP {p}: {why}')
             continue
-        if compat not in socs:
-            continue
-        boards[board_name(adt)] = {'build': build, 'pmgr': compat,
-                                   'ps': {str(r): [hex(x) for x in v] for r, v in sorted(lists.items())}}
+        entry = {'build': build, 'pmgr': compat}
+        if compat in socs:
+            entry['ps'] = {str(r): [hex(x) for x in v] for r, v in sorted(lists.items())}
+        if compat in named:
+            entry['names'] = names
+        boards[board] = entry
         n += 1
+    if stale:
+        for s in stale:
+            print('ERROR', s)
+        print(f'{DATA} not written')
+        return 1
     lines = [f' {json.dumps(k)}: {json.dumps(v)}' for k, v in sorted(boards.items())]
     path.write_text('{"boards": {\n%s\n}}\n' % ',\n'.join(lines))
     print(f'{n} boards from build {build} -> {DATA}')
+    return 0
 
 
 def check(root):
@@ -183,7 +273,34 @@ def check(root):
                              f'list only {sorted(hex(x) for x in set(have) - want)}')
         if len(errors) != n_err:
             failed.add(name)
+    errors += named(root, boards)[0]
     return errors, notes, failed
+
+
+def named(root, boards=None):
+    """(errors, bound (header, define) pairs) of the NAMED bindings."""
+    if boards is None:
+        boards = json.loads((root / DATA).read_text())['boards']
+    errors, bound = [], set()
+    defs = named_defines(root)
+    for bind in NAMED:
+        if not any(d[4] is bind for d in defs):
+            errors.append(f'{bind[0]}: no {bind[1]}* defines')
+    for header, define, name, value, (_, _, compats, reg, want_boards) in defs:
+        bad = []
+        for board in want_boards:
+            b = boards.get(board)
+            if not b or b['pmgr'] not in compats or 'names' not in b:
+                bad.append(f'board {board} has no {"/".join(compats)} names in {DATA}')
+                continue
+            words = [(r, int(o, 16)) for r, o in b['names'].get(name, [])]
+            if (reg, value) not in words:
+                bad.append(f'{board} ADT {name} = {[(r, hex(o)) for r, o in words]}, not reg {reg} {value:#x}')
+        if bad:
+            errors += [f'{header}: {define}: {x}' for x in bad]
+        else:
+            bound.add((header, define))
+    return errors, bound
 
 
 def main():
@@ -196,14 +313,14 @@ def main():
     if a.from_adt:
         if not a.build or not a.adt:
             ap.error('--from-adt needs --build and DeviceTree payloads')
-        from_adt(a.adt, a.build, a.root)
-        return 0
+        return from_adt(a.adt, a.build, a.root)
     errors, notes, failed = check(a.root)
     for n in notes:
         print('NOTE', n)
     for e in errors:
         print('MISMATCH', e)
-    print(f'{len(BINDINGS) - len(failed)}/{len(BINDINGS)} power-state lists equal the ADT')
+    print(f'{len(BINDINGS) - len(failed)}/{len(BINDINGS)} power-state lists equal the ADT, '
+          f'{len(named(a.root)[1])}/{len(named_defines(a.root))} named power-state words equal it')
     return 1 if errors else 0
 
 

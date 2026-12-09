@@ -8,7 +8,10 @@ of the files with one change and must fail: a word dropped from a list, a
 power-controller added to the dtsi, a list word repeated, and two words
 joined into one expression (the list must hold integer literals only), a
 power-controller with a child node, and a node whose reg was renamed (every
-power-controller must give a plain top-level reg).
+power-controller must give a plain top-level reg). For the named power-state
+words: a define whose value differs from its node (named-value), a define
+moved to another PMGR instance's prefix (named-instance) and a define of a
+complete binding with no node (named-missing).
 
 Usage: tools/aurora-fwabi/sleep-dt-check-tests.py [--mutation NAME]
 """
@@ -54,7 +57,20 @@ def renamed_reg(t):
     return re.sub(r'(power-controller@100 \{[^{}]*?)\breg = ', r'\1vendor,saved-reg = ', t, count=1)
 
 
-MUTATIONS = {'drop-word': (H, drop_word), 'repeat-word': (H, repeat_word), 'expression': (H, expression),
+def named_value(t):
+    return re.sub(r'(#define T8112_PS_GFX\s+)0x430', r'\g<1>0x438', t, count=1)
+
+
+def named_instance(t):
+    return re.sub(r'#define T8112_PS_SBR\b', '#define T8112_AON_SBR', t, count=1)
+
+
+def named_missing(t):
+    return re.sub(r'#define T8112_PS_GFX\b', '#define T8112_PS_GFX_FWABI', t, count=1)
+
+
+MUTATIONS = {'named-value': (H, named_value), 'named-instance': (H, named_instance),
+             'named-missing': (H, named_missing), 'drop-word': (H, drop_word), 'repeat-word': (H, repeat_word), 'expression': (H, expression),
              'add-node': (D, add_node), 'child-node': (D, child_node), 'renamed-reg': (D, renamed_reg)}
 
 
@@ -65,7 +81,9 @@ def main():
     root = ROOT
     if a.mutation:
         root = Path(tempfile.mkdtemp(prefix='sleep-dt-check-'))
-        for rel in {Path(chk.SOC) / h for h, *_ in chk.BINDINGS} | {Path(chk.DTS) / d for _, _, d, _ in chk.BINDINGS}:
+        rels = {Path(chk.SOC) / h for h, *_ in chk.BINDINGS + chk.NAMED}
+        rels |= {Path(chk.DTS) / b[2] for b in chk.BINDINGS + chk.NAMED}
+        for rel in rels:
             (root / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(ROOT / rel, root / rel)
         rel, fn = MUTATIONS[a.mutation]
@@ -77,7 +95,11 @@ def main():
     print('\n'.join(errors))
     assert not errors, 'a power-state list differs from the device tree'
     assert len(chk.BINDINGS) >= 3
-    print(f'PASS: {len(chk.BINDINGS)} power-state lists equal their PMGR instance in the device tree')
+    _, bound, _ = chk.named(root)
+    t8112 = {n for h, n in bound if h == 'sleep-t8112.h'}
+    assert len(t8112) >= 32 and len(bound) >= 78, f'named words bound: {len(t8112)} T8112, {len(bound)} total'
+    print(f'PASS: {len(chk.BINDINGS)} power-state lists equal their PMGR instance in the device tree, '
+          f'{len(bound)} named power-state words equal their node')
     return 0
 
 

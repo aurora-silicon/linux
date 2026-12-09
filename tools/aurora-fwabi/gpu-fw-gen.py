@@ -4,8 +4,10 @@
 
 Each fact entry (firmware build, GPU) gives the 24-entry InitData allocation
 size table (indexed like the driver's ALLOC_* constants), the root version
-word and the main secondary kind. A build may say "same_as" another: its
-interface is unchanged.
+word and the main secondary kind. A GPU whose InitData the kext builds from
+fixed structures rather than an allocation table (`"model": "struct"`, the M3
+G15 family) has only the root version word. A build may say "same_as"
+another: its interface is unchanged.
 
 Default: print, per entry, the Rust constants the driver would include:
 
@@ -13,9 +15,12 @@ Default: print, per entry, the Rust constants the driver would include:
     pub(crate) const FWABI_<GPU>_<BUILD>_VERSION_WORD: u64 = ...;
     pub(crate) const FWABI_<GPU>_<BUILD>_MAIN_SECONDARY_KIND: u32 = ...;
 
+(a struct-model GPU gets the version word only).
+
 --check DIR compares the facts with the hand-written tables under DIR
 (drivers/gpu/drm/asahi): every binding below names a driver constant, array,
-u16 version array or fixed-size struct and the fact it must equal. Phase 1 of
+u16 version array, fixed-size struct or the `version` field of an InitData
+`Layout` constant, and the fact it must equal. Phase 1 of
 the move to generated tables: the facts must equal what the driver carries
 today. --coverage prints which facts no driver table carries yet.
 
@@ -50,12 +55,18 @@ BINDINGS = [
     ('g17/fw/initdata/v26b123.rs', 'MainConfig', 'struct', '26B123', 'G16X', 'MAIN_CONFIG'),
     ('g17/fw/initdata/v26b123.rs', 'PowerState', 'struct', '26B123', 'G16X', 'STATUS_CONFIG'),
     ('g17/fw/initdata/v26b123.rs', 'AonTable', 'struct', '26B123', 'G16X', 'AON_PTD'),
+    # M3 (G15, struct model): the root version word of the 27.2 InitData layouts.
+    ('g16/fw/initdata.rs', 'G15G_26B123', 'layout-version', '26B123', 'G15G', 'word'),
+    ('g16/fw/initdata.rs', 'G15S_26B123', 'layout-version', '26B123', 'G15S', 'word'),
+    # M4 (G16G, T8132, struct model): the root version word of the 27.2 InitData layout.
+    ('g16/fw/initdata.rs', 'V26B123', 'layout-version', '26B123', 'G16G', 'word'),
 ]
 
 # Known, deliberate differences between a GPU's facts and the table the driver gives it.
 NOTES = {
     ('26B123', 'G17G'): 'runs the common 26B123 table (G18G); its own POLICY is smaller (driver over-allocates)',
     ('26B123', 'G17P'): 'no 27.2 InitData path on main yet; the T8140 27.2 work is linux#5026',
+    ('26B123', 'G15C'): 'T6031/T6034 27.2 start not written yet (g16 t6031 LAYOUT has no InitData)',
 }
 
 
@@ -73,6 +84,10 @@ def load(path):
             continue
         chips = {}
         for gpu, e in b['chips'].items():
+            if e.get('model') == 'struct':
+                assert 'allocation_sizes' not in e, f'{gpu} {b["build"]}: struct model with an allocation table'
+                chips[gpu] = {'sizes': None, 'word': num(e['version_word']), 'kind': None}
+                continue
             sizes = [num(x) for x in e['allocation_sizes']]
             assert 0 < len(sizes) <= len(index), f'{gpu} {b["build"]}: {len(sizes)} sizes'
             chips[gpu] = {'sizes': sizes, 'word': num(e['version_word']), 'kind': e['main_secondary_kind']}
@@ -90,10 +105,12 @@ def emit(builds):
     for build, chips in builds.items():
         for gpu, e in sorted(chips.items()):
             p = f'FWABI_{gpu}_{build}'
-            body = ', '.join(f'{s:#06x}' for s in e['sizes'])
-            out.append(f"pub(crate) const {p}_ALLOCATION_SIZES: [usize; {len(e['sizes'])}] = [{body}];")
+            if e['sizes'] is not None:
+                body = ', '.join(f'{s:#06x}' for s in e['sizes'])
+                out.append(f"pub(crate) const {p}_ALLOCATION_SIZES: [usize; {len(e['sizes'])}] = [{body}];")
             out.append(f"pub(crate) const {p}_VERSION_WORD: u64 = {e['word']:#018x};")
-            out.append(f"pub(crate) const {p}_MAIN_SECONDARY_KIND: u32 = {e['kind']:#x};")
+            if e['kind'] is not None:
+                out.append(f"pub(crate) const {p}_MAIN_SECONDARY_KIND: u32 = {e['kind']:#x};")
     return '\n'.join(out) + '\n'
 
 
@@ -115,6 +132,11 @@ def driver_value(src, name, form):
         m = re.search(rf'static_assert!\(size_of::<{n}>\(\) == (0x[0-9a-fA-F_]+)\);', src) or \
             re.search(rf'struct {n}\(pub\(crate\) \[u8; (0x[0-9a-fA-F_]+)\]\);', src)
         return m and num(m[1])
+    if form == 'layout-version':
+        # The `version` field written in the Layout constant itself (not one it inherits).
+        m = re.search(rf'const {n}: Layout = Layout \{{\n(.*?)\n\}};', src, re.S)
+        v = m and re.findall(r'^    version: (0x[0-9a-fA-F_]+),$', m[1], re.M)
+        return num(v[0]) if v and len(v) == 1 else None
     raise ValueError(form)
 
 
@@ -127,6 +149,9 @@ def check(index, builds, root):
             errors.append(f'{path}: {name} not found')
             continue
         e = builds[build][gpu]
+        if fact != 'word' and e['sizes'] is None:
+            errors.append(f'{path}: {name}: {build} {gpu} is a struct-model GPU, it has no {fact} fact')
+            continue
         want = e['sizes'][index.index(fact)] if fact in index else e[fact]
         used.add((build, gpu))
         if have != want:
