@@ -55,8 +55,8 @@ merge, every generator check) on every macOS release the drivers support:
 and debug kits. It records the value the ingest computed for each firmware
 identity constant the drivers ship (DCP/PMP UUIDs, AVE CRCs, GPU digests, ANE
 pins), the DCP method tags of each build, and the GPU allocation tables and
-version words per build and chip. Report:
-`traces/fwabi/20261208-ipsw-validation/README.md` on the swarm store.
+version words per build and chip. Each row names the builds it was computed
+from and its verdict, so the file is its own report.
 
 `ipsw-sweep-check.py` (suite `fwabi-ipsw-sweep`) re-reads the constants from
 the tree. It fails when a swept constant changes value, a DCP method table
