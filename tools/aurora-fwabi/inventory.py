@@ -99,7 +99,8 @@ RULES = [
      'COMPUTED', f'{OWNER}: add the build to ave-fw-facts.json', 'ipsw'),
     ('AVE command layouts', 'linux', r'drivers/media/platform/apple/ave/ave-layout\.c$',
      r'(?:static )?const struct \w+ (\w+)\s*=',
-     'PLANNED', f'{OWNER}: AVE field-offset stage on the firmware images (the kext only confirms sizes)', 'ipsw'),
+     'PLANNED', f'{OWNER}: AVE field-offset stage (needs the 25G83 debug kit until a firmware-image '
+     'stage is proven)', 'kdk'),
     ('ANE code pins and preload windows', 'linux', r'drivers/accel/ane/ane_fw_platform\.c$',
      r'static const u8 (ane_\w+_code_\w+)\[\]',
      'COMPUTED', f'{OWNER}: add the build to ane-fw-facts.json', 'ipsw'),
@@ -118,7 +119,8 @@ RULES = [
     ('aura: GPU / display handoffs', 'aura',
      r'(src/kboot_gpu\.c|src/kboot_display_handoff\.c|src/kboot\.c|rust/src/gpu/initdata\.rs)$',
      r'\b(V\d+_\d+(?:_\d+)?|\d\dG\d+|2\d[A-C]\d{3,4})\b',
-     'PLANNED', f'{OWNER}: aura handoff generator (ORCH5 item 2); GPU layouts come from the struct stage',
+     'PLANNED', f'{OWNER}: aura handoff generator, emitting the per-build values aura hands the kernel; '
+     'GPU layouts come from the struct stage',
      'kdk'),
 ]
 

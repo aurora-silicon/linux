@@ -81,11 +81,19 @@ generator binding is not seen or a rule stops matching.
 Each rule also names its input: `ipsw` (the restore image alone),
 `kdk` (also needs the build's debug kit for kext symbols) or `live` (only a
 running machine has it; exactly the CANNOT rows). The summary prints
-`generated N/total, IPSW-only M/total`. The GPU table facts (allocation
-sizes, root version word, main secondary kind) come from the shipped
-kernelcaches without a debug kit, checked equal to the debug-kit ingest on
-26.6.2 (25G83) and 27.2 (26B123) for every Mac chip; only the struct stage
-(per-version field layouts) still reads debug-kit symbols.
+`generated N/total, IPSW-only M/total`.
+
+A rule is `ipsw` only after its ingest has run on restore-image inputs and
+matched the earlier result. For the GPU table facts (allocation sizes, root
+version word, main secondary kind) the check was a symbol-free scan of the
+shipped kernelcaches against the debug-kit ingest, on 26.6.2 (25G83) and
+27.2 (26B123). It covered every Mac chip with an allocation table (25G83:
+G16X, G17G, G17P, G17X; 26B123: the same plus G18G) and all three facts
+were equal. The values are the ones `ipsw-sweep.json` and
+`gpu-fw-facts.json` already carry. Like the rest of the ingest, the scanner
+reads Apple binaries and stays out of this tree; the tree keeps the facts
+and the `--check` bindings. The struct stage (per-version field layouts)
+and the AVE command layouts still read debug-kit symbols.
 
 ## A new SoC
 
@@ -93,10 +101,9 @@ The goal is that support for a new SoC or board starts from its restore image.
 Every fact a driver or aura needs falls in one of three bins:
 
 1. **Live ADT at boot.** iBoot adds or resizes these ADT fields on the user's
-   own Mac. List them with the iBoot-fill manifest: compare the restore-image
-   ADT with a live ADT of the same release from the nearest sibling in
-   aurora-silicon/adt-collection (`ibootfill.py`, kept with the M3 Ultra
-   validation on the swarm store). At 27.2 on T6030, T6031 and T6041 the set
+   own Mac. List them by comparing the restore-image ADT with a live ADT of
+   the same release from the nearest sibling in aurora-silicon/adt-collection:
+   a property whose size or value differs is iBoot-filled. At 27.2 on T6030, T6031 and T6041 the set
    was the atc-phyN tunables, the sgx power model and perf-states, the
    usb-drdN DRD lists, DART dapf, pmgr voltage-states, mcc, pci-bridgeN, acioN,
    the CPU frequencies and the nub `pre-loaded` flags. These need no
