@@ -1975,11 +1975,17 @@ impl Vm {
         pages: &[u64],
         attrs: u64,
     ) -> Result {
-        /* Every entry is cleaned as it is written (`map_page_raw`); on error the prefix
-         * mapped so far is unmapped again. */
-        self.inner.lock().pt.map_fw_pages(gva, pages, attrs)?;
+        /* Every entry is cleaned as it is written (`map_page_raw`). On error the prefix mapped
+         * so far is unmapped again and its emptied tables unlinked: the ASID is invalidated
+         * either way before they are freed (stock `rollback_failed_map`, mmu.rs:1164-1190). */
+        let (res, mut freed_l3) = {
+            let mut g = self.inner.lock();
+            let res = g.pt.map_fw_pages(gva, pages, attrs);
+            (res, g.pt.take_freed_pt())
+        };
         self.uat.tlbi_asid(self.asid);
-        Ok(())
+        self.free_reclaimed_l3(&mut freed_l3);
+        res
     }
 
     /// Map non-contiguous DMA pages into this VM's private kernel aperture (GPU RW).
@@ -2014,7 +2020,7 @@ impl Vm {
             }
             freed_l3 = g.pt.take_freed_pt();
         }
-        if any {
+        if any || !freed_l3.is_empty() {
             self.uat.tlbi_asid(self.asid);
         }
         self.free_reclaimed_l3(&mut freed_l3);

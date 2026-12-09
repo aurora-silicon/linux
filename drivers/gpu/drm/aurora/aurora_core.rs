@@ -279,7 +279,9 @@ mod tests {
         /* Only the table that maps nothing is reclaimed, and only once asked. */
         pt.reclaim_empty(va, size);
         assert_eq!(pt.pt_pages, base + 2);
-        assert_eq!(pt.take_freed_pt().len(), 1);
+        let freed = pt.take_freed_pt();
+        assert_eq!(freed.len(), 1);
+        uat::PgTable::free_pt_pages(core::ptr::null_mut(), freed);
         assert_ne!(pt.lookup(va), 0);
         assert_eq!(pt.unmap_range(va, size), 1);
         assert_eq!(pt.pt_pages, base + 1);
