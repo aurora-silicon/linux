@@ -2519,7 +2519,7 @@ static void dcp_prepare_clear_swap(struct apple_dcp *dcp, void *request)
 		swap->swap.swap_completed = swap->swap.swap_enabled;
 	}
 #if !DCP_FW_H17(DCP_FW_VER)
-	dcp_indicator_swap_prepare(dcp, true, NULL);
+	dcp_indicator_swap_prepare(dcp, NULL);
 #endif
 	swap->swap.bg_color = 0xFF000000;
 
@@ -3938,9 +3938,6 @@ static void dcp_swap_started(struct apple_dcp *dcp, void *data, void *cookie)
 			dcp_drm_crtc_vblank(dcp->crtc);
 		return;
 	}
-#if DCP_FW_H17(DCP_FW_VER)
-	iomfb_prepare_indicator_h17p(dcp);
-#endif
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
 	if (dcp_peer_start_second(dcp, resp))
 		return;
@@ -4978,10 +4975,8 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
 	struct drm_framebuffer *primary_fb = NULL;
 #endif
-#if !DCP_FW_H17(DCP_FW_VER)
-	struct drm_framebuffer *ind_slot_fb = NULL;
-	bool ind_slot_touched = false;
-#endif
+	struct dcp_indicator_frame *ind;
+	bool ind_clear;
 	struct drm_crtc_state *crtc_state;
 	struct DCP_FW_NAME(dcp_swap_submit_req) *req = &DCP_FW_SWAP(dcp);
 	int plane_idx, l;
@@ -5018,12 +5013,8 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 	 */
 	if (!dcp->surfaces_cleared) {
 		req->swap.swap_enabled = IOMFB_SET_BACKGROUND | 0x7;
-		if (dcp->camera_ind.has_surf) {
+		if (dcp->camera_ind.has_surf)
 			req->swap.swap_enabled |= BIT(dcp->camera_ind.surf);
-#if !DCP_FW_H17(DCP_FW_VER)
-			ind_slot_touched = true;
-#endif
-		}
 		req->swap.bg_color = 0xFF000000;
 		dcp->surfaces_cleared = true;
 	}
@@ -5038,12 +5029,6 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 
 		l = apl_plane->iomfb_surf;
 		req->swap.swap_enabled |= BIT(l);
-#if !DCP_FW_H17(DCP_FW_VER)
-		if (dcp->camera_ind.has_surf && l == (int)dcp->camera_ind.surf) {
-			ind_slot_touched = true;
-			ind_slot_fb = NULL;
-		}
-#endif
 
 		if (!new_state->fb || !new_state->visible)
 			continue;
@@ -5051,10 +5036,6 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		if (dcp_fb_mirror(dcp, new_state->fb))
 			continue;
 		req->surf_null[l] = false;
-#if !DCP_FW_H17(DCP_FW_VER)
-		if (dcp->camera_ind.has_surf && l == (int)dcp->camera_ind.surf)
-			ind_slot_fb = new_state->fb;
-#endif
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
 		if (!l)
 			primary_fb = new_state->fb;
@@ -5155,6 +5136,57 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 #endif
 	}
 
+	/*
+	 * The capture indicator: a slot of its own in every swap, filled from
+	 * the kernel's image whatever the planes did (dcp-indicator.c). The
+	 * slot is held by the swap: the H17 scanout snapshot or the non-H17
+	 * pending image keeps the image alive until it is off the panel.
+	 */
+	ind = dcp_indicator_swap_frame(dcp, crtc_state);
+	/* One reference goes to the swap's holder, this one covers the fill below. */
+	if (ind)
+		drm_framebuffer_get(&ind->fb);
+#if DCP_FW_H17(DCP_FW_VER)
+	{
+		bool was_shown;
+
+		if (!iomfb_scanout_set_indicator_h17p(dcp, ind, &was_shown)) {
+			dcp_indicator_frame_put(ind);
+			ind = NULL;
+		}
+		ind_clear = dcp_ind_slot_clears(ind, was_shown);
+	}
+#else
+	ind_clear = dcp_indicator_swap_prepare(dcp, ind);
+#endif
+	if (ind) {
+		l = dcp->camera_ind.surf;
+		req->swap.swap_enabled |= BIT(l);
+		req->surf_null[l] = false;
+		req->swap.src_rect[l] = ind->src;
+		req->swap.dst_rect[l] = ind->dst;
+		/* Native scanout coordinates, placed like the planes' (see above). */
+		req->swap.dst_rect[l].y += dcp->notch_height +
+			dcp_notch_offset(dcp_crtc_phys_mode(crtc_state),
+					 READ_ONCE(dcp->notch_panel_rows), dcp->notch_rows);
+		req->surf_iova[l] = ind->iova;
+		req->surf[l].base = ind->surf;
+#if DCP_FW_H17(DCP_FW_VER)
+		req->surf[l].base.surface_id = 0;
+#endif
+#if !DCP_FW_H17(DCP_FW_VER) && !DCP_FW_DESKTOP_26(DCP_FW_VER)
+		req->swap.surf_ids[l] = ind->surf.surface_id;
+#endif
+		req->surf[l].base.colorspace = dcp_panel_sdr_colorspace(
+			dcp->connector_type == DRM_MODE_CONNECTOR_eDP,
+			dcp->fw_compat == DCP_FIRMWARE_V_27_0, false,
+			req->surf[l].base.colorspace);
+		has_surface = 1;
+		dcp_indicator_frame_put(ind);
+	} else if (ind_clear) {
+		req->swap.swap_enabled |= BIT(dcp->camera_ind.surf);
+	}
+
 #if DCP_FW_H17(DCP_FW_VER)
 	/*
 	 * Keep sending an explicit slot-zero update until a displayed KMS
@@ -5168,7 +5200,7 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 #endif
 
 	if (!has_surface && !crtc_state->color_mgmt_changed) {
-		if (crtc_state->enable && crtc_state->active &&
+		if (crtc_state->enable && crtc_state->active && !ind_clear &&
 		    !crtc_state->planes_changed && !dcp->boot_surface_pending) {
 			schedule_work(&dcp->vblank_wq);
 			return;
@@ -5211,11 +5243,6 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 	}
 #endif
 
-#if !DCP_FW_H17(DCP_FW_VER)
-	if (dcp_indicator_swap_prepare(dcp, ind_slot_touched || req->clear,
-				       ind_slot_fb))
-		req->swap.swap_enabled |= BIT(dcp->camera_ind.surf);
-#endif
 
 	/* These fields should be set together */
 	req->swap.swap_completed = req->swap.swap_enabled;
