@@ -1194,6 +1194,8 @@ SUITES = [
     ('fwabi-sleep-dt-child-node', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py', '--mutation', 'child-node'], KILL),
     ('fwabi-sleep-dt-renamed-reg', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py', '--mutation', 'renamed-reg'], KILL),
     ('fwabi-sleep-dt-named-value', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py', '--mutation', 'named-value'], KILL),
+    ('fwabi-sleep-dt-m3-named-value', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py', '--mutation', 'm3-named-value'], KILL),
+    ('fwabi-sleep-dt-m3-value-word', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py', '--mutation', 'm3-value-word'], KILL),
     ('fwabi-sleep-dt-named-instance', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py', '--mutation', 'named-instance'], KILL),
     ('fwabi-sleep-dt-named-missing', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py', '--mutation', 'named-missing'], KILL),
     ('fwabi-sleep-adt', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py']),
