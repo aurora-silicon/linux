@@ -67,11 +67,14 @@ use kernel::{
     workqueue::{self, impl_has_work, new_work, Work, WorkItem},
 };
 
-// The display indicator gate of the module this is built into.
+// The display indicator gate and PCM owner of the module this is built into.
 unsafe extern "C" {
     #[cfg_attr(not(aop_lpai_shared), link_name = "apple_aop_lpai_indicator_set")]
     #[cfg_attr(aop_lpai_shared, link_name = "apple_t8152_lpai_indicator_set")]
     fn lpai_indicator_set(dev: *mut c_void, on: bool) -> i32;
+    #[cfg_attr(not(aop_lpai_shared), link_name = "apple_aop_lpai_pcm_owner")]
+    #[cfg_attr(aop_lpai_shared, link_name = "apple_t8152_lpai_pcm_owner")]
+    fn lpai_pcm_owner(dev: *mut c_void, pcm: *mut c_void) -> i32;
 }
 
 const EPIC_SUBTYPE_WRAPPED_CALL: u16 = 0x20;
@@ -1056,6 +1059,11 @@ impl LpaiCapture {
         if ret < 0 {
             dev_err!(self.dev, "unable to allocate the low-power PCM\n");
             return Err(Error::from_errno(ret));
+        }
+        // SAFETY: `card` is not registered yet and `pcm` is live.
+        let ret = unsafe { lpai_pcm_owner(self.dev.as_raw().cast(), pcm.cast()) };
+        if ret < 0 {
+            dev_warn!(self.dev, "lpai: indicator ownership not advertised: {}\n", ret);
         }
         // SAFETY: `pcm` was created above; the ops are static and the private
         // data is an `Arc` released by `pcm_free_private`.  A vmalloc buffer

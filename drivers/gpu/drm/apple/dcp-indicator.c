@@ -17,7 +17,6 @@
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_atomic_uapi.h>
 #include <drm/drm_blend.h>
-#include <drm/drm_drv.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_gem_dma_helper.h>
@@ -595,7 +594,7 @@ static void dcp_indicator_restore_active(struct apple_dcp *dcp)
 
 /*
  * Whether a CRTC of this DRM device other than @own is enabled. Takes each
- * CRTC lock in turn, so call it without ctl.
+ * CRTC lock in turn, after ctl as dcp_indicator_commit() does.
  */
 static bool dcp_other_display_lit(struct drm_device *drm, struct drm_crtc *own)
 {
@@ -614,18 +613,44 @@ static bool dcp_other_display_lit(struct drm_device *drm, struct drm_crtc *own)
 	return lit;
 }
 
+/*
+ * ctl held, the internal panel is off and refused the indicator. Admit the
+ * capture like one that started before the blank when another display is
+ * lit: its demand is kept, and the panel draws the indicator in its first
+ * frame when it lights again. Checked under ctl, so a release, a new
+ * admission or an indicator commit cannot interleave.
+ */
+static int dcp_capture_admit_panel_off(struct apple_dcp *dcp, unsigned int bit)
+{
+	struct dcp_camera_indicator *ci = &dcp->camera_ind;
+	struct drm_crtc *own = dcp->crtc ? &dcp->crtc->base : NULL;
+	int ret;
+
+	if (!dcp_ind_desktop_admits(true, dcp_other_display_lit(ci->plane->dev, own)))
+		return -ENODEV;
+	ci->active_mask |= bit;
+	dcp_indicator_restore_active(dcp);
+	scoped_guard(spinlock_irqsave, &ci->lock)
+		ret = ci->state.state == DCP_IND_OFF ? 0 : -EAGAIN;
+	if (ret) {
+		/* The panel lit meanwhile: admission needs its present. */
+		ci->active_mask &= ~bit;
+		dcp_indicator_restore_active(dcp);
+		return ret;
+	}
+	dev_dbg(dcp->dev, "capture %#x admitted with the internal panel off\n", bit);
+	return 0;
+}
+
 static int dcp_capture_set(struct device *dev, enum apple_dcp_capture_kind kind, bool on,
 			   bool desktop_ok)
 {
 	struct dcp_ind_presentation request;
 	struct dcp_camera_indicator *ci;
-	struct drm_device *drm = NULL;
-	struct drm_crtc *own = NULL;
 	struct apple_dcp *dcp;
 	unsigned int bit;
 	unsigned long deadline, now;
 	long waited;
-	bool lit;
 	int ret;
 
 	switch (kind) {
@@ -683,40 +708,9 @@ static int dcp_capture_set(struct device *dev, enum apple_dcp_capture_kind kind,
 			dcp_indicator_restore_active(dcp);
 			if (!desktop_ok)
 				return ret;
-			drm = ci->plane->dev;
-			drm_dev_get(drm);
-			own = dcp->crtc ? &dcp->crtc->base : NULL;
+			return dcp_capture_admit_panel_off(dcp, bit);
 		}
 		deadline = ci->deadline;
-	}
-
-	if (drm) {
-		lit = dcp_other_display_lit(drm, own);
-		drm_dev_put(drm);
-		if (!dcp_ind_desktop_admits(true, lit))
-			return -ENODEV;
-		/*
-		 * Admit it like a capture that started before the blank: its
-		 * demand is kept, and the panel draws the indicator in its
-		 * first frame when it lights again.
-		 */
-		guard(mutex)(&ci->ctl);
-		if (!ci->plane)
-			return -ENODEV;
-		if (ci->active_mask & bit)
-			return -EBUSY;
-		ci->active_mask |= bit;
-		dcp_indicator_restore_active(dcp);
-		scoped_guard(spinlock_irqsave, &ci->lock)
-			ret = ci->state.state == DCP_IND_OFF ? 0 : -EAGAIN;
-		if (ret) {
-			/* The panel lit meanwhile: admission needs its present. */
-			ci->active_mask &= ~bit;
-			dcp_indicator_restore_active(dcp);
-			return ret;
-		}
-		dev_dbg(dev, "capture source %d admitted with the internal panel off\n", kind);
-		return 0;
 	}
 
 	/* Swap completion and a deferred commit must be able to take their locks. */
