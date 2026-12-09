@@ -17,6 +17,7 @@ use kernel::drm::gem::{BaseObject, IntoGEMObject};
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
 use kernel::sync::{new_mutex, Arc, Mutex};
+use kernel::time::{Delta, Instant, Monotonic};
 use kernel::uapi;
 
 use crate::abi::{put_u32, put_u64};
@@ -51,6 +52,8 @@ const VALID_VM_PROT: u32 = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ
 const COMPUTE_POOL_BYTES: usize = 0x0200_0000; /* 32 MiB */
 const COMPUTE_STATE_BYTES: usize = 0x0002_0000; /* 128 KiB (8192 x 8 B seeds) */
 const COMPUTE_LIST_BYTES: usize = 0x0000_4000; /* 16 KiB (16 x 64 B rows) */
+/// UMA freelist seeds: one per 4 KiB of the 32 MiB pool.
+const UMA_SEEDS: usize = COMPUTE_POOL_BYTES / 0x1000;
 const COMPUTE_PREEMPT_BYTES: usize = 0x0000_4000;
 const COMPUTE_AUX_BYTES: usize = 0x0000_4000;
 const COMPUTE_CTX_STORE_BYTES: usize = 0x0004_0000; /* 256 KiB */
@@ -74,6 +77,11 @@ const R_AUX_GVA: u64 = 0x70_1203_0000;
 const R_PB_PAGES_GVA: u64 = 0x70_1204_0000;
 const R_PASS_BASE_GVA: u64 = 0x70_2000_0000;
 const R_PASS_STRIDE_GVA: u64 = 0x0080_0000;
+/// How long a Classic render pair stays idle before its allocators are rewritten for another VM:
+/// drm/asahi's G15 `DRAIN_IDLE_NS` (g15/pools/growth.rs), the idle time before it re-initializes
+/// its render allocators at a client boundary. A re-initialization there with no idle time
+/// faulted at the PB heap base at a client switch; with 50 ms of idle none did.
+pub(crate) const CLASSIC_REINIT_IDLE: Delta = Delta::from_millis(50);
 /* Each pass slot maps pre/heap/scene/aux/list/TPC/tilemap inside its first 3.5 MiB:
  * the tilemap at +0x28_0000 is the highest object and ends the span. */
 const R_PASS_SPAN_BYTES: u64 = 0x28_0000 + CLASSIC_TILEMAP_BYTES as u64;
@@ -165,8 +173,8 @@ pub(crate) struct ClassicRenderPool {
     fw: Arc<Firmware>,
     pb_heap_bo: ARef<AuroraBo>,
     uma_pool_bo: ARef<AuroraBo>,
-    _uma_state_bo: ARef<AuroraBo>,
-    _uma_list_bo: ARef<AuroraBo>,
+    uma_state_bo: ARef<AuroraBo>,
+    uma_list_bo: ARef<AuroraBo>,
     pb_heap_pages: KVec<u64>,
     uma_pool_pages: KVec<u64>,
     uma_state_pages: KVec<u64>,
@@ -175,14 +183,19 @@ pub(crate) struct ClassicRenderPool {
     uma_desc_fw: FwObj,
     uma_submitted_fw: FwObj,
     pb_pages_fw: FwObj,
-    _pb_blocks_fw: FwObj,
+    pb_blocks_fw: FwObj,
     pb_ring_fw: FwObj,
     pb_counter_fw: FwObj,
     pb_mgr_fw: FwObj,
     parameter_id: u32,
+    is_g15_abi: bool,
     uma_submitted: AtomicU64,
     last_reset_gen: AtomicU64,
     last_vm_id: AtomicU32,
+    /// `Vm::uid` of the VM whose data may be in the pool's client-visible pages (0 = none): the
+    /// pool is scrubbed before it is mapped into any other VM. Serialized by the leasing VM's
+    /// `classic_render_pipe`.
+    owner_vm_uid: AtomicU64,
     slots: KVec<ClassicRenderPassSlot>,
 }
 
@@ -243,9 +256,14 @@ struct VmInner {
     mappings: KVec<VmMapping>,
 }
 
+/// Source of `Vm::uid`. 64 bits never wrap in practice, unlike the 32-bit UAPI VM id.
+static NEXT_VM_UID: AtomicU64 = AtomicU64::new(1);
+
 #[pin_data(PinnedDrop)]
 pub(crate) struct Vm {
     pub(crate) id: u32,
+    /// Unique for the driver's lifetime; decides whether pooled pages change owner.
+    uid: u64,
     pub(crate) asid: u32,
     pub(crate) kernel_start: u64,
     pub(crate) kernel_end: u64,
@@ -345,9 +363,11 @@ impl Vm {
             }
         };
 
+        let uid = NEXT_VM_UID.fetch_add(1, Ordering::Relaxed);
         let vm = match Arc::pin_init(
             pin_init!(Self {
                 id,
+                uid,
                 asid,
                 kernel_start: kstart,
                 kernel_end: kend,
@@ -864,14 +884,151 @@ impl Vm {
         commit_res
     }
 
-    fn zero_internal_bo(bo: &AuroraBo, len: usize) {
-        if let Ok(vmap) = bo.owned_vmap::<0>() {
-            // SAFETY: `vmap.addr` covers `len <= bo.size()`.
-            unsafe {
-                core::ptr::write_bytes(vmap.addr.cast::<u8>(), 0, len);
-            }
-            shim::clean_range(vmap.addr.cast::<u8>(), len);
+    /// Zero the first `len` bytes of `bo` page by page (no vmap of the whole BO). Fails if the
+    /// pages cannot be pinned, so callers never hand unscrubbed pages to another VM.
+    fn zero_internal_bo(bo: &AuroraBo, len: usize) -> Result {
+        shim::gem_zero_range(bo.as_raw(), 0, len)
+    }
+
+    /// Seed a UMA freelist (8192 x 4 KiB pages of the 32 MiB pool at `pool_gva`) and its page
+    /// list (16 x 2 MiB rows), as a freshly created pool has them.
+    fn seed_uma_tables(state_bo: &AuroraBo, list_bo: &AuroraBo, pool_gva: u64) -> Result {
+        /* Encoded aside and copied page by page, like the SKSM pool tables. */
+        let mut st: KVVec<u8> = KVVec::with_capacity(COMPUTE_STATE_BYTES, GFP_KERNEL)?;
+        st.resize(COMPUTE_STATE_BYTES, 0, GFP_KERNEL)?;
+        for i in 0..UMA_SEEDS {
+            put_u64(&mut st, i * 8, pool_gva + (i as u64) * 0x1000);
         }
+        shim::gem_write_range(state_bo.as_raw(), 0, &st)?;
+        let mut pl: KVVec<u8> = KVVec::with_capacity(COMPUTE_LIST_BYTES, GFP_KERNEL)?;
+        pl.resize(COMPUTE_LIST_BYTES, 0, GFP_KERNEL)?;
+        for i in 0..16usize {
+            put_u64(
+                &mut pl,
+                i * 64,
+                (1u64 << 61) | (pool_gva + (i as u64) * 0x20_0000),
+            );
+        }
+        shim::gem_write_range(list_bo.as_raw(), 0, &pl)
+    }
+
+    /// Encode a fresh Classic render UMA manager into `d` (its whole page): slot `uma_slot`, the
+    /// freelist at `R_STATE_GVA` (an entry per 8 bytes of the state BO, `UMA_SEEDS` of them
+    /// seeds, all available) and the pool table at `R_LIST_GVA`, counter at `counter_va`. Every
+    /// other byte is zero, so none of the cursors firmware keeps here survives.
+    pub(crate) fn encode_classic_uma_manager(d: &mut [u8], desc_va: u64, uma_slot: u32, counter_va: u64) {
+        d.fill(0);
+        put_u64(d, 0x00, desc_va);
+        put_u32(d, 0x08, uma_slot);
+        put_u32(d, 0x10, 2);
+        put_u64(d, 0x14, R_STATE_GVA);
+        put_u32(d, 0x1c, (COMPUTE_STATE_BYTES / 8) as u32);
+        put_u32(d, 0x24, UMA_SEEDS as u32);
+        put_u32(d, 0x2c, UMA_SEEDS as u32);
+        put_u64(d, 0x30, R_LIST_GVA);
+        put_u32(d, 0x40, 4);
+        put_u32(d, 0x48, 128);
+        put_u64(d, 0x4c, counter_va);
+        put_u32(d, 0x84, 1);
+        put_u32(d, 0x94, 2);
+    }
+
+    /// Encode the Classic PB block list (one record per 128 KiB block of the PB heap) into `bb`.
+    pub(crate) fn encode_classic_pb_block_list(bb: &mut [u8]) {
+        let pb_compact = PB_HEAP_GVA - 0x10_0000_0000;
+        bb.fill(0);
+        for b in 0..PB_HEAP_BLOCKS {
+            let rec = (pb_compact + (b as u64) * 0x20000) / 0x8000;
+            put_u64(bb, (b as usize) * 8, rec);
+        }
+    }
+
+    /// Write every allocator object of a Classic render pair's pool as a new pool has it: the
+    /// render UMA freelist and pool table, UMA manager, counter and aux page, and the PB page
+    /// list, block list, block control, counter and manager. Firmware takes UMA seeds from the
+    /// freelist at cursors it keeps in the manager, so the freelist is only ever rewritten
+    /// together with its manager, as drm/asahi's G15 `Pools::init` does; these objects are
+    /// mapped uncached for the firmware, so no cached copy is written back over them. With
+    /// `uma_submitted` back at 0 the next render runs InitBM, as a new pool's first render does.
+    /// Runs when the pool is created and, with the pair drained and idle for
+    /// `CLASSIC_REINIT_IDLE`, before it is mapped into another VM.
+    fn init_classic_render_allocators(rp: &ClassicRenderPool) -> Result {
+        Self::seed_uma_tables(&rp.uma_state_bo, &rp.uma_list_bo, R_POOL_GVA)?;
+        Self::seed_pb_page_list(&rp.pb_pages_fw);
+        // SAFETY: `pb_blocks_fw` is a 0x8000-byte and every other object a 16 KiB coherent DMA
+        // allocation; the pair is idle and serialized by the leasing VM's `classic_render_pipe`.
+        unsafe {
+            Self::encode_classic_uma_manager(
+                core::slice::from_raw_parts_mut(rp.uma_desc_fw.cpu, PAGE_SIZE),
+                rp.uma_desc_fw.gpu_va,
+                33 + rp.parameter_id,
+                rp.uma_submitted_fw.gpu_va,
+            );
+            core::ptr::write_bytes(rp.uma_submitted_fw.cpu, 0, PAGE_SIZE);
+            core::ptr::write_bytes(rp.uma_aux_fw.cpu, 0, PAGE_SIZE);
+            Self::encode_classic_pb_block_list(core::slice::from_raw_parts_mut(rp.pb_blocks_fw.cpu, 0x8000));
+            let rr = core::slice::from_raw_parts_mut(rp.pb_ring_fw.cpu, PAGE_SIZE);
+            rr.fill(0);
+            put_u32(rr, 0, PB_HEAP_BLOCKS);
+            put_u32(rr, 4, PB_HEAP_BLOCKS);
+            let cc = core::slice::from_raw_parts_mut(rp.pb_counter_fw.cpu, PAGE_SIZE);
+            cc.fill(0);
+            put_u64(cc, 0, 1);
+            let mm = core::slice::from_raw_parts_mut(rp.pb_mgr_fw.cpu, PAGE_SIZE);
+            mm.fill(0);
+            crate::cmd::encode_classic_pb_manager(
+                mm,
+                rp.is_g15_abi,
+                rp.parameter_id,
+                rp.pb_pages_fw.gpu_va,
+                R_PB_PAGES_GVA,
+                rp.pb_blocks_fw.gpu_va,
+                rp.pb_ring_fw.gpu_va,
+                rp.pb_counter_fw.gpu_va,
+                PB_HEAP_BLOCKS,
+            );
+        }
+        for obj in [
+            &rp.uma_desc_fw,
+            &rp.uma_submitted_fw,
+            &rp.uma_aux_fw,
+            &rp.pb_blocks_fw,
+            &rp.pb_ring_fw,
+            &rp.pb_counter_fw,
+            &rp.pb_mgr_fw,
+        ] {
+            obj.clean_all();
+        }
+        rp.uma_submitted.store(0, Ordering::Release);
+        rp.last_vm_id.store(0, Ordering::Release);
+        shim::dsb_sy();
+        Ok(())
+    }
+
+    /// Sleep out what is left of `CLASSIC_REINIT_IDLE` since a render pair went idle (`since`;
+    /// `None` for a pair never given back), before its allocators are rewritten for another VM.
+    /// Process context, holding only this VM's render lock and the kicking queue's lock, which
+    /// neither interrupt handlers nor GPU recovery take.
+    pub(crate) fn wait_classic_reinit_idle(since: Option<Instant<Monotonic>>) {
+        if let Some(since) = since {
+            let left = CLASSIC_REINIT_IDLE - since.elapsed();
+            if left > Delta::ZERO {
+                kernel::time::delay::fsleep(left);
+            }
+        }
+    }
+
+    /// Seed the Classic PB page list (2048 x u32 32 KiB page records of the PB heap).
+    fn seed_pb_page_list(pb_pages_fw: &FwObj) {
+        let pb_compact = PB_HEAP_GVA - 0x10_0000_0000;
+        // SAFETY: `pb_pages_fw.cpu` is a 0x8000-byte coherent DMA object.
+        let pp = unsafe { core::slice::from_raw_parts_mut(pb_pages_fw.cpu, 0x8000) };
+        pp.fill(0);
+        for i in 0..(PB_HEAP_BLOCKS * 4) {
+            let rec = ((pb_compact + (i as u64) * 0x8000) / 0x8000) as u32;
+            put_u32(pp, (i as usize) * 4, rec);
+        }
+        pb_pages_fw.clean_all();
     }
 
     fn create_classic_compute_pool(fw: &Arc<Firmware>) -> Result<KBox<ClassicComputePool>> {
@@ -943,26 +1100,7 @@ impl Vm {
         let context_store_bo = gem::create_internal_bo(ddev, COMPUTE_CTX_STORE_BYTES, false)?;
 
         /* Seed this VM's private pool_state (8192 x 4 KiB freelist entries) & page_list (16 x 2 MiB rows) */
-        {
-            let st_map = pool_state_bo.owned_vmap::<0>()?;
-            // SAFETY: `st_map.addr` covers `COMPUTE_STATE_BYTES`.
-            let st = unsafe { core::slice::from_raw_parts_mut(st_map.addr.cast::<u8>(), COMPUTE_STATE_BYTES) };
-            st.fill(0);
-            for i in 0..8192usize {
-                put_u64(st, i * 8, C_POOL_GVA + (i as u64) * 0x1000);
-            }
-            shim::clean_range(st.as_mut_ptr(), COMPUTE_STATE_BYTES);
-        }
-        {
-            let pl_map = page_list_bo.owned_vmap::<0>()?;
-            // SAFETY: `pl_map.addr` covers `COMPUTE_LIST_BYTES`.
-            let pl = unsafe { core::slice::from_raw_parts_mut(pl_map.addr.cast::<u8>(), COMPUTE_LIST_BYTES) };
-            pl.fill(0);
-            for i in 0..16usize {
-                put_u64(pl, i * 64, (1u64 << 61) | (C_POOL_GVA + (i as u64) * 0x20_0000));
-            }
-            shim::clean_range(pl.as_mut_ptr(), COMPUTE_LIST_BYTES);
-        }
+        Self::seed_uma_tables(&pool_state_bo, &page_list_bo, C_POOL_GVA)?;
 
         let pool_pages = gem::bo_dma_pages(&pool_bo, bound_dev, 0, COMPUTE_POOL_BYTES as u64, false)?;
         let state_pages = gem::bo_dma_pages(&pool_state_bo, bound_dev, 0, COMPUTE_STATE_BYTES as u64, false)?;
@@ -1095,6 +1233,16 @@ impl Vm {
         let pair_id = st.pipe.pair_id;
         if self.classic_render_mapped_pair.load(Ordering::Acquire) != pair_id {
             let rp = st.pipe.pool.as_deref().ok_or(ENODEV)?;
+            /* The pair's pages may still hold another VM's data: scrub and re-seed them before
+             * they become visible here. On failure nothing is mapped and the owner is unchanged. */
+            let owner = rp.owner_vm_uid.load(Ordering::Acquire);
+            if owner != self.uid {
+                if owner != 0 {
+                    Self::wait_classic_reinit_idle(st.pipe.idle_since);
+                    Self::scrub_classic_render_slots(rp, true)?;
+                }
+                rp.owner_vm_uid.store(self.uid, Ordering::Release);
+            }
             let map_res: Result = (|| {
                 let mut g = self.inner.lock();
                 /* Every object lies inside a range of `CLASSIC_RENDER_CLIENT_RANGES`, which
@@ -1180,29 +1328,30 @@ impl Vm {
         guard.as_ref().and_then(|st| st.stamp_slot.latest_pending())
     }
 
-    /// Scrub idle per-pass buffers after GPU recovery or cross-VM pipe handover without
-    /// zeroing firmware-owned `uma_desc_fw` / `pb_mgr_fw` or seeded freelist tables.
-    fn scrub_classic_render_slots(rp: &ClassicRenderPool, full_handover: bool) {
+    /// Scrub idle per-pass buffers after GPU recovery (`full_handover == false`: TPC and scene
+    /// only), or return the pair to its freshly created state before it is mapped into a
+    /// different VM (`full_handover == true`): zero the PB heap, UMA pool and all pass buffers,
+    /// and write every allocator object as a new pool has it (`init_classic_render_allocators`):
+    /// the previous owner could write the UMA freelist and the page lists, and firmware keeps the
+    /// freelist cursors in the UMA manager. Fails if a BO cannot be mapped, so unscrubbed pages
+    /// are never handed over.
+    fn scrub_classic_render_slots(rp: &ClassicRenderPool, full_handover: bool) -> Result {
         if full_handover {
-            Self::zero_internal_bo(&rp.pb_heap_bo, PB_HEAP_BYTES);
-            Self::zero_internal_bo(&rp.uma_pool_bo, COMPUTE_POOL_BYTES);
-            // SAFETY: `uma_aux_fw.cpu` is a 16 KiB coherent DMA page.
-            unsafe {
-                core::ptr::write_bytes(rp.uma_aux_fw.cpu, 0, PAGE_SIZE);
+            Self::zero_internal_bo(&rp.pb_heap_bo, PB_HEAP_BYTES)?;
+            Self::zero_internal_bo(&rp.uma_pool_bo, COMPUTE_POOL_BYTES)?;
+            Self::init_classic_render_allocators(rp)?;
+            for sl in rp.slots.iter() {
+                Self::zero_internal_bo(&sl.pre0_bo, 0x4000)?;
+                Self::zero_internal_bo(&sl.pre1_bo, 0x4000)?;
+                Self::zero_internal_bo(&sl.pre2_bo, 0x4000)?;
+                Self::zero_internal_bo(&sl.heap_meta_bo, 0x4000)?;
+                Self::zero_internal_bo(&sl.aux_bo, 0x20000)?;
+                Self::zero_internal_bo(&sl.scene_list_bo, 0x4000)?;
+                Self::zero_internal_bo(&sl.tilemap_bo, CLASSIC_TILEMAP_BYTES)?;
             }
-            rp.uma_aux_fw.clean_all();
         }
         for sl in rp.slots.iter() {
-            if full_handover {
-                Self::zero_internal_bo(&sl.pre0_bo, 0x4000);
-                Self::zero_internal_bo(&sl.pre1_bo, 0x4000);
-                Self::zero_internal_bo(&sl.pre2_bo, 0x4000);
-                Self::zero_internal_bo(&sl.heap_meta_bo, 0x4000);
-                Self::zero_internal_bo(&sl.aux_bo, 0x20000);
-                Self::zero_internal_bo(&sl.scene_list_bo, 0x4000);
-                Self::zero_internal_bo(&sl.tilemap_bo, CLASSIC_TILEMAP_BYTES);
-            }
-            Self::zero_internal_bo(&sl.tpc_bo, CLASSIC_TPC_BYTES);
+            Self::zero_internal_bo(&sl.tpc_bo, CLASSIC_TPC_BYTES)?;
             // SAFETY: `scene_user_fw` (0x10000) and `scene_fw` (0x4000) are valid DMA pages.
             unsafe {
                 core::ptr::write_bytes(sl.scene_user_fw.cpu, 0, 0x10000);
@@ -1212,33 +1361,45 @@ impl Vm {
             sl.scene_fw.clean_all();
         }
         shim::dsb_sy();
+        Ok(())
+    }
+
+    /// Fallible part of a Classic render submission, run before it takes a completion stamp:
+    /// scrub the pass buffers if a GPU recovery happened since this pair's last render. Returns
+    /// the reset generation the pair is clean for, to be passed to `classic_render_acquire`.
+    /// Caller holds `self.classic_render_pipe`.
+    pub(crate) fn classic_render_prepare(rp: &ClassicRenderPool) -> Result<u64> {
+        let cur_rgen = rp.fw.reset_generation();
+        if rp.last_reset_gen.load(Ordering::Acquire) != cur_rgen {
+            Self::scrub_classic_render_slots(rp, false)?;
+        }
+        Ok(cur_rgen)
     }
 
     /// Advance this pair's device-lifetime Classic 27.2 Render UMA counter and select the next pass slot.
-    /// Caller holds `self.classic_render_pipe` so `uma_submitted`, `init_buffer`, and ring order stay atomic.
+    /// Caller holds `self.classic_render_pipe` so `uma_submitted`, `init_buffer`, and ring order stay atomic,
+    /// and passes the reset generation `classic_render_prepare` returned.
     /// Always emits `InitBM` on first use, after GPU recovery (`reset_gen` change), or whenever a
-    /// different VM takes over this render pipe pair (`vm_id` change), scrubbing all client-visible
-    /// pages on cross-VM handover.
+    /// different VM takes over this render pipe pair (`vm_id` change). Cross-VM scrubbing and the
+    /// allocator rewrite already happened in `ensure_classic_render_ready`, before the pair was
+    /// mapped into this VM; that rewrite also sets `uma_submitted` back to 0.
     #[inline]
     pub(crate) fn classic_render_acquire(
         rp: &ClassicRenderPool,
         vm_id: u32,
         rslot: usize,
+        prepared_rgen: u64,
     ) -> (ClassicRenderAcquire, bool) {
-        let cur_rgen = rp.fw.reset_generation();
-        let prev_rgen = rp.last_reset_gen.swap(cur_rgen, Ordering::AcqRel);
+        let reset_changed =
+            rp.last_reset_gen.swap(prepared_rgen, Ordering::AcqRel) != prepared_rgen;
         let prev_vm = rp.last_vm_id.swap(vm_id, Ordering::AcqRel);
-        let reset_changed = cur_rgen != prev_rgen;
-        let vm_changed = prev_vm != 0 && prev_vm != vm_id;
-        if reset_changed || vm_changed {
-            Self::scrub_classic_render_slots(rp, vm_changed);
-        }
         let prev = rp.uma_submitted.fetch_add(2, Ordering::Relaxed);
         let sub = prev + 2;
         let init_buffer = prev == 0 || reset_changed || prev_vm != vm_id;
         if init_buffer {
-            /* Reset uncached PB block-ring & counter before InitBM (never touch firmware-owned
-             * `pb_mgr_fw` or `uma_desc_fw` once exposed). */
+            /* Reset uncached PB block-ring & counter before InitBM (`pb_mgr_fw` and `uma_desc_fw`
+             * are only rewritten, with everything they describe, by
+             * `init_classic_render_allocators`). */
             // SAFETY: `pb_ring_fw` and `pb_counter_fw` are 16 KiB coherent DMA pages, serialized by `classic_render_pipe`.
             unsafe {
                 let rr = core::slice::from_raw_parts_mut(rp.pb_ring_fw.cpu, 0x40);
@@ -1295,39 +1456,16 @@ impl Vm {
     ) -> Result<KBox<ClassicRenderPool>> {
         let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
 
-        /* Allocated ONCE per `pair_id` (`0..CLASSIC_RENDER_MAX_PAIRS`) for the lifetime of
-         * `Firmware`, so `InitBM` runs once per pair (plus once after any GPU recovery) and
-         * `uma_submitted` remains strictly monotonic across VM churn. */
+        /* Allocated once per `pair_id` (`0..CLASSIC_RENDER_MAX_PAIRS`) for the lifetime of
+         * `Firmware`. InitBM runs at the pool's first render, after any GPU recovery and after an
+         * owner change, which rewrites every allocator object first. */
         let is_g15_abi = spec.is_classic_g15();
         let param_id = pair_id;
-        let uma_slot = 33 + param_id;
 
         let pb_heap_bo = gem::create_internal_bo(ddev, PB_HEAP_BYTES, false)?;
         let uma_pool_bo = gem::create_internal_bo(ddev, COMPUTE_POOL_BYTES, false)?;
         let uma_state_bo = gem::create_internal_bo(ddev, COMPUTE_STATE_BYTES, false)?;
         let uma_list_bo = gem::create_internal_bo(ddev, COMPUTE_LIST_BYTES, false)?;
-
-        /* Seed 32 MiB render UMA freelist (8192 x 4 KiB) & 16 x 2 MiB pool rows */
-        {
-            let st_map = uma_state_bo.owned_vmap::<0>()?;
-            // SAFETY: `st_map.addr` covers `COMPUTE_STATE_BYTES`.
-            let st = unsafe { core::slice::from_raw_parts_mut(st_map.addr.cast::<u8>(), COMPUTE_STATE_BYTES) };
-            st.fill(0);
-            for i in 0..8192usize {
-                put_u64(st, i * 8, R_POOL_GVA + (i as u64) * 0x1000);
-            }
-            shim::clean_range(st.as_mut_ptr(), COMPUTE_STATE_BYTES);
-        }
-        {
-            let pl_map = uma_list_bo.owned_vmap::<0>()?;
-            // SAFETY: `pl_map.addr` covers `COMPUTE_LIST_BYTES`.
-            let pl = unsafe { core::slice::from_raw_parts_mut(pl_map.addr.cast::<u8>(), COMPUTE_LIST_BYTES) };
-            pl.fill(0);
-            for i in 0..16usize {
-                put_u64(pl, i * 64, (1u64 << 61) | (R_POOL_GVA + (i as u64) * 0x20_0000));
-            }
-            shim::clean_range(pl.as_mut_ptr(), COMPUTE_LIST_BYTES);
-        }
 
         let pb_heap_pages = gem::bo_dma_pages(&pb_heap_bo, bound_dev, 0, PB_HEAP_BYTES as u64, false)?;
         let uma_pool_pages = gem::bo_dma_pages(&uma_pool_bo, bound_dev, 0, COMPUTE_POOL_BYTES as u64, false)?;
@@ -1342,71 +1480,6 @@ impl Vm {
         let pb_ring_fw = fw.alloc_fw_obj_nosync(PAGE_SIZE, false)?;
         let pb_counter_fw = fw.alloc_fw_obj_nosync(PAGE_SIZE, false)?;
         let pb_mgr_fw = fw.alloc_fw_obj_nosync(PAGE_SIZE, false)?;
-
-        /* Initialize Render UMA descriptor (COMPUTE_EXCLUSION = 0, slot 33 + param_id) */
-        // SAFETY: `uma_desc_fw.cpu` is a 16 KiB coherent DMA page.
-        unsafe {
-            let d = core::slice::from_raw_parts_mut(uma_desc_fw.cpu, 0xa0);
-            d.fill(0);
-            put_u64(d, 0x00, uma_desc_fw.gpu_va);
-            put_u32(d, 0x08, uma_slot);
-            put_u32(d, 0x10, 2);
-            put_u64(d, 0x14, R_STATE_GVA);
-            put_u32(d, 0x1c, 16384);
-            put_u32(d, 0x24, 8192);
-            put_u32(d, 0x2c, 8192);
-            put_u64(d, 0x30, R_LIST_GVA);
-            put_u32(d, 0x40, 4);
-            put_u32(d, 0x48, 128);
-            put_u64(d, 0x4c, uma_submitted_fw.gpu_va);
-            put_u32(d, 0x84, 1);
-            put_u32(d, 0x94, 2);
-        }
-
-        /* Seed PB page list (2048 x u32), block list (512 x u64), block_ctl, counter & PB manager */
-        let pb_compact = PB_HEAP_GVA - 0x10_0000_0000;
-        // SAFETY: `pb_pages_fw`, `pb_blocks_fw`, `pb_ring_fw`, `pb_counter_fw`, `pb_mgr_fw` are valid.
-        unsafe {
-            let pp = core::slice::from_raw_parts_mut(pb_pages_fw.cpu, 0x8000);
-            pp.fill(0);
-            for i in 0..(PB_HEAP_BLOCKS * 4) {
-                let rec = ((pb_compact + (i as u64) * 0x8000) / 0x8000) as u32;
-                put_u32(pp, (i as usize) * 4, rec);
-            }
-            let bb = core::slice::from_raw_parts_mut(pb_blocks_fw.cpu, 0x8000);
-            bb.fill(0);
-            for b in 0..PB_HEAP_BLOCKS {
-                let rec = (pb_compact + (b as u64) * 0x20000) / 0x8000;
-                put_u64(bb, (b as usize) * 8, rec);
-            }
-            let rr = core::slice::from_raw_parts_mut(pb_ring_fw.cpu, 0x40);
-            rr.fill(0);
-            put_u32(rr, 0, PB_HEAP_BLOCKS);
-            put_u32(rr, 4, PB_HEAP_BLOCKS);
-            let cc = core::slice::from_raw_parts_mut(pb_counter_fw.cpu, 0x40);
-            cc.fill(0);
-            put_u64(cc, 0, 1);
-            let mm = core::slice::from_raw_parts_mut(pb_mgr_fw.cpu, 0xc0);
-            crate::cmd::encode_classic_pb_manager(
-                mm,
-                is_g15_abi,
-                param_id,
-                pb_pages_fw.gpu_va,
-                R_PB_PAGES_GVA,
-                pb_blocks_fw.gpu_va,
-                pb_ring_fw.gpu_va,
-                pb_counter_fw.gpu_va,
-                PB_HEAP_BLOCKS,
-            );
-        }
-        uma_aux_fw.clean_all();
-        uma_desc_fw.clean_all();
-        uma_submitted_fw.clean_all();
-        pb_pages_fw.clean_all();
-        pb_blocks_fw.clean_all();
-        pb_ring_fw.clean_all();
-        pb_counter_fw.clean_all();
-        pb_mgr_fw.clean_all();
 
         let mut slots: KVec<ClassicRenderPassSlot> = KVec::with_capacity(CLASSIC_RENDER_SLOTS, GFP_KERNEL)?;
 
@@ -1484,13 +1557,13 @@ impl Vm {
 
         fw.sync_and_tlbi_fw();
 
-        Ok(KBox::new(
+        let pool = KBox::new(
             ClassicRenderPool {
                 fw: fw.clone(),
                 pb_heap_bo,
                 uma_pool_bo,
-                _uma_state_bo: uma_state_bo,
-                _uma_list_bo: uma_list_bo,
+                uma_state_bo,
+                uma_list_bo,
                 pb_heap_pages,
                 uma_pool_pages,
                 uma_state_pages,
@@ -1499,18 +1572,24 @@ impl Vm {
                 uma_desc_fw,
                 uma_submitted_fw,
                 pb_pages_fw,
-                _pb_blocks_fw: pb_blocks_fw,
+                pb_blocks_fw,
                 pb_ring_fw,
                 pb_counter_fw,
                 pb_mgr_fw,
                 parameter_id: param_id,
+                is_g15_abi,
                 uma_submitted: AtomicU64::new(0),
                 last_reset_gen: AtomicU64::new(fw.reset_generation()),
                 last_vm_id: AtomicU32::new(0),
+                owner_vm_uid: AtomicU64::new(0),
                 slots,
             },
             GFP_KERNEL,
-        )?)
+        )?;
+        /* Nothing firmware reads is written before this: it is the same write an owner change
+         * makes. */
+        Self::init_classic_render_allocators(&pool)?;
+        Ok(pool)
     }
 
     /// Map a contiguous DMA allocation into this VM's private kernel aperture `[0x70_0000_0000..0x71_0000_0000)`.

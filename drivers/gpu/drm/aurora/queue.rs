@@ -487,14 +487,14 @@ impl SksmRenderLayout {
 /// Layout of an SKSM USC private-memory pool BO: driver-seeded page tables in
 /// `[0, table_bytes)`, then `blocks` blocks of `blk_bytes` that the tables describe.
 #[derive(Copy, Clone)]
-struct SksmPoolLayout {
+pub(crate) struct SksmPoolLayout {
     is_m5: bool,
     is_render: bool,
     gva: u64,
-    blocks: usize,
-    blk_bytes: usize,
-    table_bytes: usize,
-    total: usize,
+    pub(crate) blocks: usize,
+    pub(crate) blk_bytes: usize,
+    pub(crate) table_bytes: usize,
+    pub(crate) total: usize,
 }
 
 /* G17P pool tables: 4 KiB page list then the per-block run list. */
@@ -503,7 +503,7 @@ const G17P_POOL_RUN_LIST_BYTES: usize = 0x1_0000;
 const G17P_POOL_BLOCK_BYTES: usize = 0x10_0000;
 
 impl SksmPoolLayout {
-    fn new(is_m5: bool, is_render: bool, gva: u64) -> Self {
+    pub(crate) fn new(is_m5: bool, is_render: bool, gva: u64) -> Self {
         if is_m5 {
             /* G17S pools use g17s_render_blocks geometry; compute keeps at most 8 blocks (32 MiB). */
             let blocks = if is_render {
@@ -545,12 +545,22 @@ impl SksmPoolLayout {
         (SKSM_M5_RENDER_DIR_ENTRIES as usize) * 8
     }
 
-    /// Write the pool's page tables (all of `[0, table_bytes)`) as a fresh pool has them.
+    /// Write the pool's page tables (all of `[0, table_bytes)`) into `bo` as a fresh pool
+    /// has them.
     fn seed_tables(&self, bo: &AuroraBo) -> Result {
-        let vmap = bo.owned_vmap::<0>()?;
-        // SAFETY: `vmap.addr` covers the whole BO and `table_bytes < total == bo.size()`.
-        let buf =
-            unsafe { core::slice::from_raw_parts_mut(vmap.addr.cast::<u8>(), self.table_bytes) };
+        if bo.size() < self.total {
+            return Err(EINVAL);
+        }
+        /* Encoded aside and copied page by page: no vmap of the whole (tens of MiB) pool. */
+        let mut buf: KVVec<u8> = KVVec::with_capacity(self.table_bytes, GFP_KERNEL)?;
+        buf.resize(self.table_bytes, 0, GFP_KERNEL)?;
+        self.encode_tables(&mut buf);
+        shim::gem_write_range(bo.as_raw(), 0, &buf)
+    }
+
+    /// Encode the pool's page tables into `buf` (`table_bytes` long).
+    pub(crate) fn encode_tables(&self, buf: &mut [u8]) {
+        let buf = &mut buf[..self.table_bytes];
         buf.fill(0);
         let blocks_gva = self.gva + self.table_bytes as u64;
         if self.is_m5 {
@@ -580,8 +590,6 @@ impl SksmPoolLayout {
                 }
             }
         }
-        shim::clean_range(buf.as_mut_ptr(), self.table_bytes);
-        Ok(())
     }
 
     /// Encode the pool's FreeList control/state and install it in firmware slot `fl_slot`.
@@ -669,7 +677,6 @@ pub(crate) struct SksmComputeGraph {
     pool_bo: ARef<AuroraBo>,
     pool_gva: u64,
     pool_bytes: usize,
-    pool_data_off: usize,
     fl_slot: u32,
     fl_gen: u64,
     item_prod: u32,
@@ -682,24 +689,77 @@ pub(crate) struct SksmComputeGraph {
     wn_active_mask: u64,
     wn_stamp: [u64; SKSM_WN_SLOTS],
     m5_installed: bool,
+    /// Whether the next kick names this QID's previous kick as its parent.
+    kick_parent: KickParent,
     kill_cookie: u64,
     quarantine_rgen: u64,
     pinned_vm: Option<Arc<Vm>>,
 }
 
-fn scrub_bo_range(bo: &AuroraBo, offset: usize, len: usize) {
-    if len == 0 || offset.saturating_add(len) > bo.size() {
-        return;
+/// Whether an SKSM compute queue's next kick names the QID's previous kick as its parent, as
+/// drm/asahi's G17 `KickQueue::previous` decides: a compute queue without a previous kick it
+/// may depend on names timestamp 0.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct KickParent {
+    previous: bool,
+}
+
+impl KickParent {
+    /// A freshly created graph: the QID's previous kick, if any, belonged to an earlier graph
+    /// whose context may have been killed, and its entry is not in this graph's kick ring.
+    pub(crate) const fn none() -> Self {
+        Self { previous: false }
     }
-    if let Ok(vmap) = bo.owned_vmap::<0>() {
-        // SAFETY: `offset + len <= bo.size()` within the owned vmap.
-        unsafe {
-            let p = vmap.addr.cast::<u8>().add(offset);
-            core::ptr::write_bytes(p, 0, len);
-            shim::clean_range(p, len);
-        }
+
+    /// Parent of the next kick, given the QID's previous kick timestamp `prev_ts`. Every later
+    /// kick names its predecessor until `clear`.
+    pub(crate) fn take(&mut self, prev_ts: u64) -> u64 {
+        let parent = if self.previous { prev_ts } else { 0 };
+        self.previous = true;
+        parent
+    }
+
+    /// Forget the previous kick (stock `clear_parent_after_recovery`): after a GPU recovery it
+    /// was killed and never completes; after a G17P owner change its kick ring entry and
+    /// descriptor were zeroed.
+    pub(crate) fn clear(&mut self) {
+        self.previous = false;
     }
 }
+
+/// Zero `[offset, offset + len)` of `bo` page by page. Fails, without handing anything over,
+/// when the range is out of bounds or the pages cannot be pinned, so callers never expose
+/// unscrubbed pages.
+fn scrub_bo_range(bo: &AuroraBo, offset: usize, len: usize) -> Result {
+    shim::gem_zero_range(bo.as_raw(), offset, len)
+}
+
+/// Zero a whole firmware object and write it back to memory.
+fn zero_fw_obj(obj: &FwObj) {
+    zero_fw_obj_except(obj, 0, 0);
+}
+
+/// Zero a firmware object except `[keep_off, keep_off + keep_len)` and write it back.
+fn zero_fw_obj_except(obj: &FwObj, keep_off: usize, keep_len: usize) {
+    if obj.cpu.is_null() || obj.size == 0 {
+        return;
+    }
+    let keep_off = keep_off.min(obj.size);
+    let keep_end = keep_off.saturating_add(keep_len).min(obj.size);
+    // SAFETY: both ranges lie within the `obj.size` bytes of coherent DMA memory at `obj.cpu`.
+    unsafe {
+        core::ptr::write_bytes(obj.cpu, 0, keep_off);
+        core::ptr::write_bytes(obj.cpu.add(keep_end), 0, obj.size - keep_end);
+    }
+    obj.clean_all();
+}
+
+/// Byte offset of the KickEntry for kick timestamp `ts` in a 256-entry kick ring.
+#[inline]
+fn kick_entry_off(ts: u64) -> usize {
+    ((ts & 0xff) as usize) * 0x200
+}
+
 
 /// Wrap-safe check whether firmware's item-ring `done` cursor has passed `end`
 /// given the host's current `prod` cursor modulo `SKSM_ITEM_RING_ENTRIES`.
@@ -899,31 +959,53 @@ impl SksmComputeGraph {
             || cur_rgen > self.quarantine_rgen
     }
 
-    fn scrub_client_pages(&self) {
-        // SAFETY: `preempt`, `usage`, `operand` are coherent DMA objects of their recorded sizes.
-        unsafe {
-            core::ptr::write_bytes(self.preempt.cpu, 0, self.preempt.size);
-            core::ptr::write_bytes(self.usage.cpu, 0, self.usage.size);
-            core::ptr::write_bytes(self.operand.cpu, 0, self.operand.size);
-        }
-        self.preempt.clean_all();
-        self.usage.clean_all();
-        self.operand.clean_all();
+    /// Return every page this graph maps into a client VM to its freshly created state: zero
+    /// the data pages and rewrite the pool page tables, which the previous owner could write.
+    /// Fails without changing ownership if a BO cannot be mapped for the scrub.
+    fn scrub_client_pages(&self) -> Result {
+        let pool = SksmPoolLayout::new(self.is_m5, false, self.pool_gva);
         scrub_bo_range(
             &self.pool_bo,
-            self.pool_data_off,
-            self.pool_bytes.saturating_sub(self.pool_data_off),
-        );
+            pool.table_bytes,
+            self.pool_bytes.saturating_sub(pool.table_bytes),
+        )?;
+        pool.seed_tables(&self.pool_bo)?;
+        zero_fw_obj(&self.preempt);
+        zero_fw_obj(&self.usage);
+        zero_fw_obj(&self.operand);
+        if !self.is_m5 {
+            /* G17P maps the kick ring and descriptors into the client VM read-write. Both are
+             * left as `create` leaves them, all zero: the next kick does not name the previous
+             * owner's last kick as its parent (`kick_parent`, cleared in `bind_vm`), so nothing
+             * reads them. */
+            zero_fw_obj(&self.kick_ring);
+            zero_fw_obj(&self.descriptors);
+        }
         shim::dsb_sy();
+        Ok(())
     }
 
     fn bind_vm(&mut self, bound_dev: &Device<Bound>, vm: &Vm) -> Result {
         if self.mapped_vm_id == vm.id {
             return Ok(());
         }
-        /* Scrub all client-visible data pages on cross-VM graph reuse (preserving seeded tables). */
-        self.scrub_client_pages();
+        /* Nothing the previous owner could read or write may reach the next one. */
+        self.scrub_client_pages()?;
+        if !self.is_m5 {
+            self.kick_parent.clear();
+        }
         self.map_ranges(bound_dev, vm, false)?;
+        if !self.is_m5 {
+            /* G17P: then, in `create`'s order, the freelist over the re-seeded pool tables is
+             * encoded and installed again, so it is exactly what a fresh graph has (the previous
+             * owner's was handed back with FreeListRelease when the graph was returned). M5
+             * keeps its freelist: J714s ran the whole handover row clean with that. */
+            self.layout()
+                .pool()
+                .install(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
+            self.fw.tlbi_fw_asids();
+            shim::dsb_sy();
+        }
         if self.mapped_asid != vm.asid {
             /* Clear QueueRecord::unk_38 on owner switch (matches QueueRecord::set_compute_owner). */
             if !self.is_m5 {
@@ -951,8 +1033,10 @@ impl SksmComputeGraph {
         if let Some(mut sc) = fw.take_sksm_comp_graph(qid) {
             let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
             if let Err(e) = sc.bind_vm(bound_dev, vm) {
+                /* Half reset: never back to the pool, where every later owner of this QID would
+                 * inherit it. Dropping it frees it; the next owner creates a fresh graph. */
                 sc.unbind_vm(vm);
-                fw.return_sksm_comp_graph(sc);
+                drop(sc);
                 return Err(e);
             }
             stamp_slot.set_base(sc.stamp_base);
@@ -1101,7 +1185,6 @@ impl SksmComputeGraph {
             pool_bo,
             pool_gva,
             pool_bytes: pool.total,
-            pool_data_off: pool.table_bytes,
             fl_slot,
             fl_gen: 1,
             item_prod: 0,
@@ -1114,6 +1197,7 @@ impl SksmComputeGraph {
             wn_active_mask: 0,
             wn_stamp: [0; SKSM_WN_SLOTS],
             m5_installed: false,
+            kick_parent: KickParent::none(),
             kill_cookie: 0,
             quarantine_rgen: 0,
             pinned_vm: None,
@@ -1296,7 +1380,6 @@ pub(crate) struct SksmRenderGraph {
     rpool_bo: ARef<AuroraBo>,
     rpool_gva: u64,
     rpool_bytes: usize,
-    rpool_data_off: usize,
     ta_item_prod: u32,
     fs_item_prod: u32,
     ta_rec_item_end: [Option<u32>; SKSM_RENDER_REC_SLOTS],
@@ -1394,34 +1477,97 @@ impl SksmRenderGraph {
             || cur_rgen > self.quarantine_rgen
     }
 
-    fn scrub_client_pages(&self) {
-        // SAFETY: `state_obj`, `metrics`, `target_rec` are valid coherent DMA objects.
-        unsafe {
-            core::ptr::write_bytes(self.state_obj.cpu, 0, self.state_obj.size);
-            core::ptr::write_bytes(self.metrics.cpu, 0, self.metrics.size);
-            core::ptr::write_bytes(self.target_rec.cpu, 0, self.target_rec.size);
-        }
-        self.state_obj.clean_all();
-        self.metrics.clean_all();
-        self.target_rec.clean_all();
-        scrub_bo_range(&self.pb_aux_bo, 0, 0x18000);
-        scrub_bo_range(&self.tvb_bo, 0, self.tvb_blocks * self.tvb_blk_bytes);
-        scrub_bo_range(&self.target_bo, 0, self.target_bytes);
+    /// Return every page this graph maps into a client VM to its freshly created state: zero
+    /// the data pages, kick rings and descriptors, and rewrite the render pool page tables and
+    /// the PB graph, which the previous owner could write. Fails without changing ownership
+    /// if a BO cannot be mapped for the scrub.
+    fn scrub_client_pages(&self) -> Result {
+        scrub_bo_range(&self.pb_aux_bo, 0, 0x18000)?;
+        scrub_bo_range(&self.tvb_bo, 0, self.tvb_blocks * self.tvb_blk_bytes)?;
+        scrub_bo_range(&self.target_bo, 0, self.target_bytes)?;
+        let rpool = SksmPoolLayout::new(self.is_m5, true, self.rpool_gva);
         scrub_bo_range(
             &self.rpool_bo,
-            self.rpool_data_off,
-            self.rpool_bytes.saturating_sub(self.rpool_data_off),
-        );
+            rpool.table_bytes,
+            self.rpool_bytes.saturating_sub(rpool.table_bytes),
+        )?;
+        rpool.seed_tables(&self.rpool_bo)?;
+        if self.is_m5 {
+            /* Read-only to the client on M5: the KickEntry the next kick names as its parent
+             * (TA and FS entries are both indexed by the TA queue's kick timestamp) stays as
+             * firmware last saw it. */
+            let parent = kick_entry_off(self.fw.qid_last_ts(self.ta_qid));
+            zero_fw_obj_except(&self.ta_kick_ring, parent, 0x200);
+            zero_fw_obj_except(&self.fs_kick_ring, parent, 0x200);
+        } else {
+            /* Read-write to the client on G17P: all zero, as `create` leaves them. A render kick
+             * always names `ts - 1`, the entry of a fresh ring too (drm/asahi's G17 synthetic
+             * parent), so the next owner's first kick needs nothing of the previous owner's. */
+            zero_fw_obj(&self.ta_kick_ring);
+            zero_fw_obj(&self.fs_kick_ring);
+        }
+        zero_fw_obj(&self.descriptors);
+        zero_fw_obj(&self.state_obj);
+        zero_fw_obj(&self.metrics);
+        zero_fw_obj(&self.target_rec);
+
+        let mut block_gvas = [0u64; 48];
+        let n = self.tvb_blocks.min(block_gvas.len());
+        for (i, bva) in block_gvas.iter_mut().take(n).enumerate() {
+            *bva = self.tvb_gva + (i as u64) * self.tvb_stride;
+        }
+        // SAFETY: `pb_graph.cpu` covers `pb_graph.size` bytes, the PB graph `create` encoded.
+        let pb = unsafe { core::slice::from_raw_parts_mut(self.pb_graph.cpu, self.pb_graph.size) };
+        if self.is_m5 {
+            /* M5: the client-writable page list only; firmware's PB state is reset through the
+             * control block the return path re-armed. */
+            let (pl_off, pl_bytes, _) = cmd::sksm_pb_page_list_geometry(self.is_m5);
+            cmd::encode_sksm_pb_page_list(pb, self.is_m5, &block_gvas[..n]);
+            self.pb_graph.clean_range(pl_off, pl_bytes);
+        } else {
+            /* G17P: the whole PB graph as `create` encodes it (page list, control, counter and
+             * scene state), installed again by `bind_vm`. */
+            cmd::encode_sksm_pb_graph(
+                pb,
+                self.is_m5,
+                self.pb_graph.gpu_va,
+                self.pb_page_list_client,
+                self.metrics_client_gva,
+                self.metrics.gpu_va,
+                &block_gvas[..n],
+                self.pb_scratch_gva,
+                self.pb_discard_gva,
+                self.pb_slot,
+            );
+            self.pb_graph.clean_all();
+        }
         shim::dsb_sy();
+        Ok(())
     }
 
     fn bind_vm(&mut self, bound_dev: &Device<Bound>, vm: &Vm) -> Result {
         if self.mapped_vm_id == vm.id {
             return Ok(());
         }
-        /* Scrub all client-visible data pages on cross-VM graph reuse (preserving seeded tables). */
-        self.scrub_client_pages();
+        /* Nothing the previous owner could read or write may reach the next one. */
+        self.scrub_client_pages()?;
         self.map_ranges(bound_dev, vm, false)?;
+        if !self.is_m5 {
+            /* G17P: then, in `create`'s order, the PB descriptor and the freelist over the
+             * re-encoded PB graph and pool tables are installed again, as for a fresh graph. M5
+             * keeps both: J714s ran the whole handover row clean with that. */
+            let (tvb_blocks, tvb_blk_bytes, _) = self.layout().tvb_geometry();
+            self.fw.sksm_install_pb_desc(
+                self.pb_slot,
+                self.pb_page_list_client,
+                (tvb_blocks * (tvb_blk_bytes / 0x8000)) as u32,
+            );
+            self.layout()
+                .pool()
+                .install(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
+            self.fw.tlbi_fw_asids();
+            shim::dsb_sy();
+        }
 
         if self.mapped_asid != vm.asid {
             self.needs_reconfig = true;
@@ -1444,8 +1590,11 @@ impl SksmRenderGraph {
         if let Some(mut sr) = existing {
             let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
             if let Err(e) = sr.bind_vm(bound_dev, vm) {
+                /* Half reset: never back to the pool. Dropping it frees it and its QIDs; the
+                 * slot is released empty, so the next owner creates a fresh graph. */
                 sr.unbind_vm(vm);
-                fw.return_sksm_render_graph(slot_id, Some(sr));
+                drop(sr);
+                fw.return_sksm_render_graph(slot_id, None);
                 return Err(e);
             }
             render_stamp_slot.set_base(sr.stamp_base);
@@ -1697,7 +1846,6 @@ impl SksmRenderGraph {
                 rpool_bo,
                 rpool_gva,
                 rpool_bytes: rpool.total,
-                rpool_data_off: rpool.table_bytes,
                 ta_item_prod: 0,
                 fs_item_prod: 0,
                 ta_rec_item_end: [None; SKSM_RENDER_REC_SLOTS],
@@ -2835,6 +2983,9 @@ impl Queue {
                     if sc.last_reset_gen != cur_rgen {
                         sc.last_reset_gen = cur_rgen;
                         sc.needs_reconfig = true;
+                        /* The recovery killed this queue's kicks still in flight: the next one
+                         * must not wait on them. */
+                        sc.kick_parent.clear();
                     }
                     let is_m5 = sc.is_m5;
                     let prio: u8 = 2;
@@ -3029,6 +3180,7 @@ impl Queue {
                         0
                     };
                     let ke_off = ((kick_ts & 0xff) as usize) * 0x200;
+                    let parent_ts = sc.kick_parent.take(prev_ts);
                     // SAFETY: `ke_off + 0x200 <= 0x20000`.
                     unsafe {
                         let ke = core::slice::from_raw_parts_mut(sc.kick_ring.cpu.add(ke_off), 0x200);
@@ -3037,7 +3189,7 @@ impl Queue {
                             self.qid,
                             prio,
                             kick_ts,
-                            prev_ts,
+                            parent_ts,
                             &comp_deps[..comp_deps_len],
                             desc_fw_va,
                             desc_low_va,
@@ -3088,8 +3240,10 @@ impl Queue {
                             let ann = core::slice::from_raw_parts_mut(rbase.add(0x800), 0x40);
                             cmd::encode_sksm_kick_announce(ann, self.qid, prio, 2, kick_ts);
                             if is_first {
+                                /* Names the same parent as the kick entry, as stock's
+                                 * `KickPredecessor` does. */
                                 let pred = core::slice::from_raw_parts_mut(rbase.add(0x400), 0x40);
-                                cmd::encode_sksm_kick_predecessor(pred, self.qid, prev_ts);
+                                cmd::encode_sksm_kick_predecessor(pred, self.qid, parent_ts);
                             }
                         }
                     }
@@ -3288,12 +3442,15 @@ impl Queue {
                     }
                 }
 
+                let prepared_rgen =
+                    Vm::classic_render_prepare(st.pipe.pool.as_deref().ok_or(ENODEV)?)?;
                 let (fence, stamp_val) =
                     st.stamp_slot.push_full(cmd.seq, false, g.progress_vmap_ptr, ts_writes)?;
                 let (acq, reset_changed) = Vm::classic_render_acquire(
                     st.pipe.pool.as_deref().ok_or(ENODEV)?,
                     self.vm.id,
                     rslot,
+                    prepared_rgen,
                 );
                 st.last_render_had_initbm = acq.init_buffer;
                 let geo = ClassicGeometry::new(&cmd.render, acq.heap_gva, self.num_clusters, self.spec.gpu_gen);

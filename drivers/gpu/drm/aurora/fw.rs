@@ -12,7 +12,7 @@ use kernel::dma_fence::{Fence, RawDmaFence};
 use kernel::error::to_result;
 use kernel::prelude::*;
 use kernel::sync::{new_mutex, new_spinlock_irq, Arc, Mutex, SpinLockIrq};
-use kernel::time::{delay::fsleep, Delta};
+use kernel::time::{delay::fsleep, Delta, Instant, Monotonic};
 
 use crate::abi::{
     self, AbiProfile, FwDevctlRec, FwEventRecord, FwRingState, SksmWorkSlot, put_u32, put_u64,
@@ -106,6 +106,9 @@ pub(crate) struct ClassicRenderPipe {
     pub(crate) slot_fs_head: [u32; crate::vm::CLASSIC_RENDER_SLOTS],
     pub(crate) registered: bool,
     pub(crate) pool: Option<KBox<crate::vm::ClassicRenderPool>>,
+    /// When the pair last went back to the pool idle (`return_classic_render_pipe`); `None`
+    /// until then.
+    pub(crate) idle_since: Option<Instant<Monotonic>>,
 }
 
 pub(crate) const CLASSIC_RENDER_MAX_PAIRS: usize = 20;
@@ -4470,6 +4473,7 @@ impl Firmware {
                     slot_fs_head: [0; crate::vm::CLASSIC_RENDER_SLOTS],
                     registered: false,
                     pool: None,
+                    idle_since: None,
                 },
                 GFP_KERNEL,
             )?)
@@ -4482,8 +4486,10 @@ impl Firmware {
         init_res
     }
 
-    /// Return an idle Classic 27.2 Render pipe pair to the device-lifetime pool without freeing it.
-    pub(crate) fn return_classic_render_pipe(&self, pipe: KBox<ClassicRenderPipe>) {
+    /// Return an idle Classic 27.2 Render pipe pair to the device-lifetime pool without freeing it,
+    /// noting when it went idle.
+    pub(crate) fn return_classic_render_pipe(&self, mut pipe: KBox<ClassicRenderPipe>) {
+        pipe.idle_since = Some(Instant::now());
         let id = pipe.pair_id as usize;
         if id < CLASSIC_RENDER_MAX_PAIRS {
             let mut pool = self.classic_render_pipes.lock();

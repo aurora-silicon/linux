@@ -12,12 +12,14 @@
 #include <linux/dma-fence.h>
 #include <linux/dma-fence-array.h>
 #include <linux/dma-mapping.h>
+#include <linux/highmem.h>
 #include <linux/io.h>
 #include <linux/jiffies.h>
 #include <linux/mm.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_reserved_mem.h>
+#include <linux/overflow.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
@@ -133,6 +135,8 @@ int aurora_shim_sgt_iter_pages(struct sg_table *sgt, u64 *phys_out,
 			       size_t max_pages);
 void aurora_shim_gem_set_ro_mmap(struct drm_gem_object *obj);
 int aurora_shim_vma_allow(struct drm_gem_object *obj, struct drm_file *file);
+int aurora_shim_gem_write_range(struct drm_gem_object *obj, size_t off,
+				const void *src, size_t len);
 void aurora_shim_vma_revoke(struct drm_gem_object *obj, struct drm_file *file);
 
 static int aurora_ro_gem_mmap(struct drm_gem_object *obj,
@@ -164,6 +168,52 @@ void aurora_shim_gem_set_ro_mmap(struct drm_gem_object *obj)
 		spin_unlock_irqrestore(&aurora_ro_funcs_lock, flags);
 	}
 	obj->funcs = &aurora_ro_shmem_funcs;
+}
+
+/*
+ * Copy @len bytes from @src (or zeros when @src is NULL) to @off in a shmem GEM
+ * object one page at a time and clean them to the point of coherency, for the
+ * GPU. Unlike a vmap of the whole object, this needs no large kernel mapping,
+ * which can fail under memory pressure for the tens of MiB the driver scrubs
+ * when pooled state changes owner. The pages are pinned for the device SG
+ * table, which the driver keeps for the object's lifetime anyway.
+ */
+int aurora_shim_gem_write_range(struct drm_gem_object *obj, size_t off,
+				const void *src, size_t len)
+{
+	struct drm_gem_shmem_object *shmem = to_drm_gem_shmem_obj(obj);
+	struct sg_table *sgt;
+	size_t end;
+
+	if (!len)
+		return 0;
+	if (check_add_overflow(off, len, &end) || end > obj->size)
+		return -EINVAL;
+	sgt = drm_gem_shmem_get_pages_sgt(shmem);
+	if (IS_ERR(sgt))
+		return PTR_ERR(sgt);
+	if (!shmem->pages)
+		return -EINVAL;
+	while (off < end) {
+		size_t in = offset_in_page(off);
+		size_t n = min_t(size_t, PAGE_SIZE - in, end - off);
+		void *va = kmap_local_page(shmem->pages[off >> PAGE_SHIFT]);
+
+		if (src) {
+			memcpy(va + in, src, n);
+			src += n;
+		} else {
+			memset(va + in, 0, n);
+		}
+		aurora_shim_clean_range_nodsb(va + in, n);
+		kunmap_local(va);
+		off += n;
+		cond_resched();
+	}
+#ifdef CONFIG_ARM64
+	asm volatile("dsb sy" : : : "memory");
+#endif
+	return 0;
 }
 
 int aurora_shim_vma_allow(struct drm_gem_object *obj, struct drm_file *file)

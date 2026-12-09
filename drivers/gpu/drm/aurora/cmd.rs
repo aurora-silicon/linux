@@ -2127,6 +2127,33 @@ pub(crate) fn sksm_scene_registers(
 
 /// Initialize a G17P (`0x48000` B) or M5 (`0xc000` B) Parameter Buffer graph.
 #[allow(clippy::too_many_arguments)]
+/// `(offset, bytes, 32 KiB pages per TVB block)` of the PB page list inside the PB graph.
+/// This is the only part of the PB graph mapped into the client VM.
+pub(crate) const fn sksm_pb_page_list_geometry(is_m5: bool) -> (usize, usize, usize) {
+    if is_m5 {
+        (0x8000, 0x4000, 16)
+    } else {
+        (0x8000, 0x10000, 4)
+    }
+}
+
+/// (Re)write the PB page list of PB graph `out`: zero it, then list every 32 KiB page of the
+/// TVB blocks at `block_gvas`, as a fresh graph has it.
+pub(crate) fn encode_sksm_pb_page_list(out: &mut [u8], is_m5: bool, block_gvas: &[u64]) {
+    let (pages_off, page_bytes, pages_per_blk) = sksm_pb_page_list_geometry(is_m5);
+    out[pages_off..pages_off + page_bytes].fill(0);
+    for (idx, &bva) in block_gvas.iter().enumerate() {
+        let first_pg = (compact_va(bva) / 0x8000) as u32;
+        for pg in 0..pages_per_blk {
+            put_u32(
+                out,
+                pages_off + (idx * pages_per_blk + pg) * 4,
+                first_pg + (pg as u32),
+            );
+        }
+    }
+}
+
 pub(crate) fn encode_sksm_pb_graph(
     out: &mut [u8],
     is_m5: bool,
@@ -2175,16 +2202,9 @@ pub(crate) fn encode_sksm_pb_graph(
     let normal_pages = (normal_blocks * pages_per_blk) as u32;
 
     for (idx, &bva) in block_gvas.iter().enumerate() {
-        let first_pg = (compact_va(bva) / 0x8000) as u32;
-        put_u32(out, blocks_off + idx * 8, first_pg);
-        for pg in 0..pages_per_blk {
-            put_u32(
-                out,
-                pages_off + (idx * pages_per_blk + pg) * 4,
-                first_pg + (pg as u32),
-            );
-        }
+        put_u32(out, blocks_off + idx * 8, (compact_va(bva) / 0x8000) as u32);
     }
+    encode_sksm_pb_page_list(out, is_m5, block_gvas);
 
     let stats_va = fw_va + (control_off + 0x40) as u64;
     for idx in 0..SKSM_PB_SCENES {

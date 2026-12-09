@@ -1052,4 +1052,159 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_sksm_pool_tables_reseed() {
+        for (is_m5, is_render) in [(false, false), (false, true), (true, false), (true, true)] {
+            let gva = 0x70_0410_0000u64;
+            let l = queue::SksmPoolLayout::new(is_m5, is_render, gva);
+            assert!(l.table_bytes < l.total);
+            assert_eq!(l.total, l.table_bytes + l.blocks * l.blk_bytes);
+            let mut fresh: KVVec<u8> = KVVec::with_capacity(l.table_bytes, GFP_KERNEL).unwrap();
+            fresh.resize(l.table_bytes, 0, GFP_KERNEL).unwrap();
+            l.encode_tables(&mut fresh);
+            let first_block = gva + l.table_bytes as u64;
+            let rd = |b: &[u8], off: usize| u64::from_le_bytes(b[off..off + 8].try_into().unwrap());
+            /* Page entry 0 is the first page of block 0 on both formats. */
+            assert_eq!(rd(&fresh, 0), first_block);
+            /* A previous owner's planted address is undone by a re-seed. */
+            let mut dirty: KVVec<u8> = KVVec::with_capacity(l.table_bytes, GFP_KERNEL).unwrap();
+            dirty.resize(l.table_bytes, 0xa5, GFP_KERNEL).unwrap();
+            l.encode_tables(&mut dirty);
+            assert!(dirty[..] == fresh[..]);
+            if !is_m5 {
+                /* G17P run list: render rows are 0x40 apart, compute rows 8. */
+                let stride = if is_render { 0x40 } else { 8 };
+                let run1 = rd(&fresh, 0x20_0000 + stride);
+                assert_eq!(
+                    run1 & 0x0000_ffff_ffff_f000,
+                    first_block + l.blk_bytes as u64
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_pb_page_list_reseed() {
+        for is_m5 in [false, true] {
+            let total: usize = if is_m5 { 0xc000 } else { 0x48000 };
+            let nblocks = if is_m5 { 16 } else { 48 };
+            let stride: u64 = if is_m5 { 0x88000 } else { 0x28000 };
+            let mut blocks = [0u64; 48];
+            for (i, b) in blocks.iter_mut().take(nblocks).enumerate() {
+                *b = 0x10_02e0_0000 + (i as u64) * stride;
+            }
+            let mut fresh: KVVec<u8> = KVVec::with_capacity(total, GFP_KERNEL).unwrap();
+            fresh.resize(total, 0, GFP_KERNEL).unwrap();
+            cmd::encode_sksm_pb_graph(
+                &mut fresh,
+                is_m5,
+                0xffff_fe00_0010_0000,
+                0x10_0200_0000,
+                0x10_0202_0000,
+                0xffff_fe00_0020_0000,
+                &blocks[..nblocks],
+                0x10_0204_0000,
+                0x10_0206_0000,
+                3,
+            );
+            let mut graph: KVVec<u8> = KVVec::with_capacity(total, GFP_KERNEL).unwrap();
+            graph.extend_from_slice(&fresh, GFP_KERNEL).unwrap();
+            /* The page list alone (the part the client can write) re-encodes exactly. */
+            let (off, len, _) = cmd::sksm_pb_page_list_geometry(is_m5);
+            graph[off..off + len].fill(0xee);
+            cmd::encode_sksm_pb_page_list(&mut graph, is_m5, &blocks[..nblocks]);
+            assert!(graph[..] == fresh[..]);
+            /* An owner change re-encodes the whole graph: whatever firmware or the previous
+             * owner left anywhere in it, the result is the fresh graph. */
+            graph.fill(0xee);
+            cmd::encode_sksm_pb_graph(
+                &mut graph,
+                is_m5,
+                0xffff_fe00_0010_0000,
+                0x10_0200_0000,
+                0x10_0202_0000,
+                0xffff_fe00_0020_0000,
+                &blocks[..nblocks],
+                0x10_0204_0000,
+                0x10_0206_0000,
+                3,
+            );
+            assert!(graph[..] == fresh[..]);
+        }
+    }
+
+    #[test]
+    fn test_freelist_reencode_matches_fresh() {
+        /* The freelist control and state an owner change re-encodes are the fresh ones,
+         * whatever was in them before. */
+        for is_render in [false, true] {
+            let mut fresh = ([0u8; 0x80], [0u8; 0x40]);
+            let mut used = ([0xeeu8; 0x80], [0xeeu8; 0x40]);
+            for (c, st) in [(&mut fresh.0, &mut fresh.1), (&mut used.0, &mut used.1)] {
+                cmd::encode_sksm_freelist_g17p(c, st, 130, 0x70_6010_0000, 0x70_6030_0000, 0xffff_fe00_0030_0000, 48, is_render);
+            }
+            assert!(fresh.0 == used.0 && fresh.1 == used.1);
+            let mut fresh_m5 = [0u8; 0x100];
+            let mut used_m5 = [0xeeu8; 0x100];
+            for c in [&mut fresh_m5, &mut used_m5] {
+                cmd::encode_sksm_freelist_m5(c, 130, 0x12_0010_0000, 0x12_0011_0000, 0xffff_fe00_0030_0000, 16, 2048, 0x80_0000, 0x4000, is_render);
+            }
+            assert!(fresh_m5 == used_m5);
+        }
+    }
+
+    #[test]
+    fn test_classic_allocators_reencode_matches_fresh() {
+        /* An owner change writes the Classic UMA manager and PB block list exactly as a new pool
+         * has them, whatever firmware or the previous owner left there: no freelist cursor
+         * survives, and all of the freelist's seeds are available again. */
+        let mut fresh: KVVec<u8> = KVVec::with_capacity(chip::PAGE_SIZE, GFP_KERNEL).unwrap();
+        fresh.resize(chip::PAGE_SIZE, 0, GFP_KERNEL).unwrap();
+        let mut used: KVVec<u8> = KVVec::with_capacity(chip::PAGE_SIZE, GFP_KERNEL).unwrap();
+        used.resize(chip::PAGE_SIZE, 0xee, GFP_KERNEL).unwrap();
+        for d in [&mut fresh, &mut used] {
+            vm::Vm::encode_classic_uma_manager(d, 0xffff_fe00_0040_0000, 35, 0xffff_fe00_0041_0000);
+        }
+        assert!(fresh[..] == used[..]);
+        let word = |o: usize| u32::from_le_bytes([fresh[o], fresh[o + 1], fresh[o + 2], fresh[o + 3]]);
+        assert_eq!((word(0x08), word(0x1c), word(0x24), word(0x2c)), (35, 16384, 8192, 8192));
+        assert!(fresh[0x98..].iter().all(|&b| b == 0));
+
+        fresh.resize(0x8000, 0, GFP_KERNEL).unwrap();
+        used.resize(0x8000, 0xee, GFP_KERNEL).unwrap();
+        vm::Vm::encode_classic_pb_block_list(&mut fresh);
+        vm::Vm::encode_classic_pb_block_list(&mut used);
+        assert!(fresh[..] == used[..]);
+    }
+
+    #[test]
+    fn test_classic_reinit_idle_wait() {
+        /* An owner change rewrites a pair's allocators only after `CLASSIC_REINIT_IDLE` of idle:
+         * a pair never given back waits nothing, one just given back waits the whole interval,
+         * and one idle for longer waits nothing (never `fsleep` of a negative remainder). */
+        use kernel::time::{Instant, Monotonic};
+        let start = Instant::<Monotonic>::now();
+        vm::Vm::wait_classic_reinit_idle(None);
+        assert!(start.elapsed() < vm::CLASSIC_REINIT_IDLE);
+        let idle = Instant::<Monotonic>::now();
+        vm::Vm::wait_classic_reinit_idle(Some(idle));
+        assert!(idle.elapsed() >= vm::CLASSIC_REINIT_IDLE);
+        let again = Instant::<Monotonic>::now();
+        vm::Vm::wait_classic_reinit_idle(Some(idle));
+        assert!(again.elapsed() < vm::CLASSIC_REINIT_IDLE);
+    }
+
+    #[test]
+    fn test_compute_kick_parent() {
+        /* A fresh graph's first kick names no parent, even on a QID whose previous owner left
+         * kicks (timestamp 41); later kicks name their predecessor. */
+        let mut p = queue::KickParent::none();
+        assert_eq!(p.take(41), 0);
+        assert_eq!(p.take(42), 42);
+        /* After a recovery (or a G17P owner change) the killed or scrubbed kick is not named. */
+        p.clear();
+        assert_eq!(p.take(57), 0);
+        assert_eq!(p.take(58), 58);
+    }
 }
