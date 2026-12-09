@@ -721,6 +721,7 @@
 #include "t8152-j873-ane.dtsi"
 #include "t8152-j873-sep.dtsi"
 #include "t8152-j873-thermal.dtsi"
+#include "t8152-j873-hwmon-rails.dtsi"
 #include "t8152-j873-usb4.dtsi"
 #include "t8152-j873-sleep.dtsi"
 
