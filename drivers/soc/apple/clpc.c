@@ -97,6 +97,9 @@ enum apple_clpc_rail {
  *   all-core load (e.g. 7-Zip mtall ~915% CPU, ~88-96% per P-core on J604)
  *   from few-thread bursts while eliminating the ~6-9.5% 4464 MHz turbo
  *   leak seen with 20 ms sampling.
+ * - 80% of online CPUs busy in a slow cluster across the 100 ms window
+ *   (e.g. >= 5 of 6 E-cores on J604) gates apple,slow-cluster-busy-max-mhz
+ *   so partial-E workloads (4P+2E, 3P+3E) stay uncapped.
  * - 200 ms hold (two 100 ms windows) bridges brief I/O or lock dips between
  *   all-core blocks without spiking to single-core turbo, then releases
  *   promptly for subsequent single-thread work.
@@ -105,6 +108,7 @@ enum apple_clpc_rail {
  *   budget so a single ~120 MHz / ~1 W P-cluster OPP step does not oscillate).
  */
 #define APPLE_CLPC_ALL_CORE_BUSY_PCT	80
+#define APPLE_CLPC_SLOW_SAT_PCT		80
 #define APPLE_CLPC_ALL_CORE_HOLD_MS	200
 #define APPLE_CLPC_SUSTAINED_UP_PCT	92
 #define APPLE_CLPC_MAX_SUSTAINED_KEYS	4
@@ -408,6 +412,7 @@ struct apple_clpc {
 	/* Optional board DT sustained CPU-rail power limits (0 = off) */
 	smc_key sustained_keys[APPLE_CLPC_MAX_SUSTAINED_KEYS];
 	unsigned int nr_sustained_keys;
+	bool sustained_keys_validated;
 	unsigned int sustained_mw;
 	int sustained_power_mw;
 	bool has_all_core;
@@ -1617,6 +1622,69 @@ static int apple_clpc_read_power(struct apple_clpc *clpc)
 	return apple_clpc_read_smc_key_mw(clpc, clpc->power_key);
 }
 
+static int apple_clpc_smc_key_info(struct apple_smc *smc, smc_key key,
+				   struct apple_smc_key_info *info)
+{
+#if IS_BUILTIN(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(apple_clpc_smc_key_info, smc, key, info);
+#endif
+	if (!IS_ENABLED(CONFIG_MFD_MACSMC))
+		return -ENODEV;
+	return apple_smc_get_key_info(smc, key, info);
+}
+
+static bool apple_clpc_smc_key_is_flt(const struct apple_smc_key_info *info)
+{
+	return info->size == sizeof(u32) &&
+	       info->type_code == _SMC_KEY("flt ") &&
+	       (info->flags & APPLE_SMC_READABLE);
+}
+
+/*
+ * Verify every configured sustained-power SMC key exists, is readable, and has
+ * the 4-byte float ("flt ") type expected by apple_clpc_read_smc_key_mw().
+ * Called at probe when the SMC is already bound, and lazily on first SMC bind
+ * otherwise; any invalid key warns and disables sustained power regulation so
+ * garbage is never fed to the controller.
+ */
+static bool apple_clpc_validate_sustained_keys(struct apple_clpc *clpc)
+{
+	struct apple_smc *smc;
+	unsigned int i;
+
+	if (!clpc->nr_sustained_keys)
+		return false;
+	if (clpc->sustained_keys_validated)
+		return true;
+	smc = apple_clpc_smc(clpc);
+	if (!smc)
+		return false;
+
+	for (i = 0; i < clpc->nr_sustained_keys; i++) {
+		struct apple_smc_key_info info = {};
+		smc_key key = clpc->sustained_keys[i];
+		int ret;
+
+		ret = apple_clpc_smc_key_info(smc, key, &info);
+		if (ret || !apple_clpc_smc_key_is_flt(&info)) {
+			if (clpc->dev)
+				dev_warn(clpc->dev,
+					 "ignoring apple,sustained-power-key-ids[%u] \"%c%c%c%c\": %s\n",
+					 i, (char)(key >> 24),
+					 (char)(key >> 16), (char)(key >> 8),
+					 (char)key,
+					 ret ? "key lookup failed" :
+					       "not a readable flt key");
+			clpc->nr_sustained_keys = 0;
+			clpc->sustained_mw = 0;
+			return false;
+		}
+	}
+
+	clpc->sustained_keys_validated = true;
+	return true;
+}
+
 /* Sum of the CPU cluster SMC power keys in @sustained_keys, in mW. */
 static int apple_clpc_read_sustained_power(struct apple_clpc *clpc)
 {
@@ -1624,7 +1692,7 @@ static int apple_clpc_read_sustained_power(struct apple_clpc *clpc)
 	unsigned int i;
 	int mw;
 
-	if (!clpc->nr_sustained_keys)
+	if (!apple_clpc_validate_sustained_keys(clpc))
 		return -ENODEV;
 	for (i = 0; i < clpc->nr_sustained_keys; i++) {
 		mw = apple_clpc_read_smc_key_mw(clpc, clpc->sustained_keys[i]);
@@ -2019,10 +2087,20 @@ static unsigned int apple_clpc_sustained_step(struct cpufreq_policy *policy,
 	return cur_khz ? min(cur_khz, top_khz) : 0;
 }
 
+static bool apple_clpc_slow_cluster_saturated(const struct apple_clpc_cluster *cl)
+{
+	if (!cl->win_online)
+		return false;
+	return cl->all_core_held ||
+	       cl->win_nbusy * 100 >= cl->win_online * APPLE_CLPC_SLOW_SAT_PCT;
+}
+
 /*
- * Cap any cluster with a configured slow-cluster ceiling while a faster
- * cluster is busy outside the low-power profile. Slow-cluster-only workloads
- * (faster clusters idle) stay uncapped.
+ * Cap any cluster with a configured slow-cluster ceiling outside the
+ * low-power profile only while it is near saturation across the 100 ms window
+ * and a faster cluster is also busy across that 100 ms window. Both
+ * slow-cluster-only workloads (faster clusters idle) and partial slow-cluster
+ * workloads (e.g. 4P+2E or 3P+3E) stay uncapped.
  */
 static void apple_clpc_e_cap(struct apple_clpc *clpc,
 			     struct cpufreq_policy *const *policy)
@@ -2037,6 +2115,8 @@ static void apple_clpc_e_cap(struct apple_clpc *clpc,
 
 		if (!policy[i] || !cl->slow_busy_khz)
 			continue;
+		if (!apple_clpc_slow_cluster_saturated(cl))
+			continue;
 		for (j = 0; j < clpc->nr_clusters; j++) {
 			struct apple_clpc_cluster *other = &clpc->clusters[j];
 
@@ -2044,8 +2124,7 @@ static void apple_clpc_e_cap(struct apple_clpc *clpc,
 				continue;
 			if (policy[j]->cpuinfo.max_freq <= policy[i]->cpuinfo.max_freq)
 				continue;
-			if (other->win_nbusy || other->all_core_held ||
-			    other->busy >= APPLE_CLPC_ALL_CORE_BUSY_PCT) {
+			if (other->win_nbusy || other->all_core_held) {
 				faster_busy = true;
 				break;
 			}
@@ -2068,7 +2147,8 @@ static void apple_clpc_e_cap(struct apple_clpc *clpc,
  * cluster first, in the order of apple_clpc_steps_first(), then on the GPU's
  * cap. Outside the low-power profile, optional board DT ceilings apply while
  * all online CPUs of a cluster are busy across the 100 ms window (with 200 ms
- * release hysteresis), while a faster cluster is busy (slow-cluster cap), and
+ * release hysteresis), while a slow cluster is near saturation alongside a
+ * busy faster cluster across the 100 ms window (slow-cluster cap), and
  * while all-core load holds a faster cluster (sustained CPU rail power).
  */
 static void apple_clpc_profile_limit(struct apple_clpc *clpc)
@@ -2183,6 +2263,13 @@ static void apple_clpc_profile_limit(struct apple_clpc *clpc)
 		if (any_sustained) {
 			mw = apple_clpc_read_sustained_power(clpc);
 			clpc->power_reads++;
+			/*
+			 * Skip unchanged readings on purpose, matching the
+			 * low-power loop: SMC power keys refresh more slowly
+			 * than the 100 ms tick, so stepping on a repeated
+			 * value would step again before the reading reflects
+			 * the previous frequency change.
+			 */
 			if (mw >= 0 && mw != clpc->sustained_power_mw) {
 				clpc->power_updates++;
 				s_step = apple_clpc_sustained_step_dir(mw, clpc->sustained_mw);
@@ -3370,6 +3457,11 @@ static int apple_clpc_probe(struct platform_device *pdev)
 					return ret;
 			}
 		}
+	}
+	if (clpc->nr_sustained_keys && clpc->smc_np) {
+		apple_clpc_validate_sustained_keys(clpc);
+		if (!clpc->nr_sustained_keys)
+			clpc->has_all_core = apple_clpc_has_cluster_limits();
 	}
 	if (want_profile) {
 		const char *key;
@@ -5361,6 +5453,7 @@ static void apple_clpc_all_core_and_e_cap_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_clpc_all_core_khz(&clpc->clusters[1]), 3936000u);
 
 	/* All 6 E-cores busy with P idle stays completely uncapped (E-only untouched). */
+	clpc->clusters[0].win_nbusy = 6;
 	clpc->clusters[0].all_core_held = true;
 	clpc->clusters[0].max_khz = apple_clpc_all_core_khz(&clpc->clusters[0]);
 	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 0u);
@@ -5370,8 +5463,41 @@ static void apple_clpc_all_core_and_e_cap_test(struct kunit *test)
 	apple_clpc_e_cap(clpc, policies);
 	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 0u);
 
-	/* Busy P-cluster caps E-cluster to 2808 MHz, avoiding the 2892 MHz cliff. */
+	/* Transient 4 ms P spike without 100 ms P occupancy must not cap E. */
+	clpc->clusters[1].busy = 95;
+	apple_clpc_e_cap(clpc, policies);
+	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 0u);
+	clpc->clusters[1].busy = 0;
+
+	/* Partial E load (2/6 or 4/6 E-cores) with one P thread busy stays uncapped. */
+	clpc->clusters[0].all_core_held = false;
+	clpc->clusters[0].win_nbusy = 2;
 	clpc->clusters[1].win_nbusy = 1;
+	apple_clpc_e_cap(clpc, policies);
+	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 0u);
+
+	clpc->clusters[0].win_nbusy = 4;
+	apple_clpc_e_cap(clpc, policies);
+	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 0u);
+
+	/* Mixed 4P+2E (all P held busy, partial E) stays uncapped. */
+	clpc->clusters[0].win_nbusy = 2;
+	clpc->clusters[1].win_nbusy = 4;
+	clpc->clusters[1].all_core_held = true;
+	apple_clpc_e_cap(clpc, policies);
+	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 0u);
+
+	/* Near-saturated E (5/6 E-cores >= 80%) with busy P caps E to 2808 MHz. */
+	clpc->clusters[0].win_nbusy = 5;
+	clpc->clusters[1].win_nbusy = 1;
+	clpc->clusters[1].all_core_held = false;
+	apple_clpc_e_cap(clpc, policies);
+	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 2808000u);
+
+	/* Saturated E held from all-core with busy P caps E to 2808 MHz. */
+	clpc->clusters[0].max_khz = 0;
+	clpc->clusters[0].win_nbusy = 0;
+	clpc->clusters[0].all_core_held = true;
 	apple_clpc_e_cap(clpc, policies);
 	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 2808000u);
 
@@ -5389,6 +5515,90 @@ static void apple_clpc_all_core_and_e_cap_test(struct kunit *test)
 	clpc->low_power = false;
 	clpc->clusters[0].max_khz = 0;
 	KUNIT_EXPECT_FALSE(test, apple_clpc_board_limited(clpc));
+}
+
+static int apple_clpc_test_smc_key_info(struct apple_smc *smc, smc_key key,
+					struct apple_smc_key_info *info)
+{
+	if (key == _SMC_KEY("PP0b") || key == _SMC_KEY("PPbb")) {
+		info->type_code = _SMC_KEY("flt ");
+		info->size = sizeof(u32);
+		info->flags = APPLE_SMC_READABLE;
+		return 0;
+	}
+	if (key == _SMC_KEY("BADT")) {
+		info->type_code = _SMC_KEY("ui32");
+		info->size = sizeof(u32);
+		info->flags = APPLE_SMC_READABLE;
+		return 0;
+	}
+	return -ENOENT;
+}
+
+static void apple_clpc_sustained_key_validation_test(struct kunit *test)
+{
+	struct apple_smc_key_info good = {
+		.type_code = _SMC_KEY("flt "),
+		.size = sizeof(u32),
+		.flags = APPLE_SMC_READABLE,
+	};
+	struct apple_smc_key_info bad_type = {
+		.type_code = _SMC_KEY("ui32"),
+		.size = sizeof(u32),
+		.flags = APPLE_SMC_READABLE,
+	};
+	struct apple_smc_key_info bad_size = {
+		.type_code = _SMC_KEY("flt "),
+		.size = sizeof(u16),
+		.flags = APPLE_SMC_READABLE,
+	};
+	struct apple_smc_key_info unreadable = {
+		.type_code = _SMC_KEY("flt "),
+		.size = sizeof(u32),
+		.flags = 0,
+	};
+	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+	struct apple_smc *dummy_smc = kunit_kzalloc(test, sizeof(*dummy_smc), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	KUNIT_ASSERT_NOT_NULL(test, dummy_smc);
+
+	KUNIT_EXPECT_TRUE(test, apple_clpc_smc_key_is_flt(&good));
+	KUNIT_EXPECT_FALSE(test, apple_clpc_smc_key_is_flt(&bad_type));
+	KUNIT_EXPECT_FALSE(test, apple_clpc_smc_key_is_flt(&bad_size));
+	KUNIT_EXPECT_FALSE(test, apple_clpc_smc_key_is_flt(&unreadable));
+
+	kunit_activate_static_stub(test, apple_clpc_smc_key_info,
+				   apple_clpc_test_smc_key_info);
+
+	/* Valid readable flt keys pass and latch validation. */
+	clpc->smc = dummy_smc;
+	clpc->sustained_mw = 13500;
+	clpc->nr_sustained_keys = 2;
+	clpc->sustained_keys[0] = _SMC_KEY("PP0b");
+	clpc->sustained_keys[1] = _SMC_KEY("PPbb");
+	KUNIT_EXPECT_TRUE(test, apple_clpc_validate_sustained_keys(clpc));
+	KUNIT_EXPECT_TRUE(test, clpc->sustained_keys_validated);
+	KUNIT_EXPECT_EQ(test, clpc->nr_sustained_keys, 2u);
+	KUNIT_EXPECT_EQ(test, clpc->sustained_mw, 13500u);
+
+	/* Non-flt key disables sustained regulation. */
+	clpc->sustained_keys_validated = false;
+	clpc->sustained_keys[1] = _SMC_KEY("BADT");
+	KUNIT_EXPECT_FALSE(test, apple_clpc_validate_sustained_keys(clpc));
+	KUNIT_EXPECT_FALSE(test, clpc->sustained_keys_validated);
+	KUNIT_EXPECT_EQ(test, clpc->nr_sustained_keys, 0u);
+	KUNIT_EXPECT_EQ(test, clpc->sustained_mw, 0u);
+
+	/* Missing key disables sustained regulation. */
+	clpc->sustained_mw = 13500;
+	clpc->nr_sustained_keys = 2;
+	clpc->sustained_keys[0] = _SMC_KEY("PP0b");
+	clpc->sustained_keys[1] = _SMC_KEY("NOPE");
+	KUNIT_EXPECT_FALSE(test, apple_clpc_validate_sustained_keys(clpc));
+	KUNIT_EXPECT_FALSE(test, clpc->sustained_keys_validated);
+	KUNIT_EXPECT_EQ(test, clpc->nr_sustained_keys, 0u);
+	KUNIT_EXPECT_EQ(test, clpc->sustained_mw, 0u);
 }
 
 static void apple_clpc_t6050_gpu_fabric_test(struct kunit *test)
@@ -5696,6 +5906,7 @@ static struct kunit_case apple_clpc_policy_cases[] = {
 	KUNIT_CASE(apple_clpc_all_core_window_test),
 	KUNIT_CASE(apple_clpc_sustained_power_test),
 	KUNIT_CASE(apple_clpc_all_core_and_e_cap_test),
+	KUNIT_CASE(apple_clpc_sustained_key_validation_test),
 	KUNIT_CASE(apple_clpc_capacity_ceiling_test),
 	KUNIT_CASE(apple_clpc_energy_power_test),
 	KUNIT_CASE(apple_clpc_profile_reset_test),
