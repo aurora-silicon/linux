@@ -30,39 +30,53 @@ struct kunit_suite { const char *name; struct kunit_case *test_cases; };
 #define MIC 2u
 #define RAW 4u
 
-/* Strict mode with no display driver refuses: nomodeset, display unbound. */
+/* Strict mode refuses while the display driver that will show it is not bound. */
 static void cp_strict_no_provider_refuses(struct kunit *test)
 {
-	KUNIT_EXPECT_EQ(test, cp_admission_check(CP_MODE_STRICT, false, false, 0, CAM), -ENODEV);
-	KUNIT_EXPECT_EQ(test, cp_admission_check(CP_MODE_LOCKED, false, false, 0, MIC), -ENODEV);
+	KUNIT_EXPECT_EQ(test, cp_admission_check(CP_MODE_STRICT, false, false, false, 0, CAM), -ENODEV);
+	KUNIT_EXPECT_EQ(test, cp_admission_check(CP_MODE_LOCKED, false, false, false, 0, MIC), -ENODEV);
+}
+
+/*
+ * No provider by design (nomodeset, a disabled display): not applicable in
+ * every mode, admitted uncovered. A registered provider is never by design.
+ */
+static void cp_no_provider_by_design_admits(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, cp_admission_check(CP_MODE_STRICT, false, false, true, 0, CAM), 1);
+	KUNIT_EXPECT_EQ(test, cp_admission_check(CP_MODE_LOCKED, false, false, true, 0, RAW), 1);
+	KUNIT_EXPECT_EQ(test, cp_admission_check(CP_MODE_STRICT, false, false, true, CAM, CAM), -EBUSY);
+	KUNIT_EXPECT_EQ(test, cp_admission_check(CP_MODE_STRICT, true, false, true, 0, CAM),
+			-EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, cp_admission_check(CP_MODE_STRICT, true, true, true, 0, CAM), 0);
 }
 
 /* A display that cannot report its presents cannot confirm: strict refuses. */
 static void cp_strict_unconfirmable_provider_refuses(struct kunit *test)
 {
-	KUNIT_EXPECT_EQ(test, cp_admission_check(CP_MODE_STRICT, true, false, 0, CAM),
+	KUNIT_EXPECT_EQ(test, cp_admission_check(CP_MODE_STRICT, true, false, false, 0, CAM),
 			-EOPNOTSUPP);
-	KUNIT_EXPECT_EQ(test, cp_admission_check(CP_MODE_LOCKED, true, false, 0, RAW),
+	KUNIT_EXPECT_EQ(test, cp_admission_check(CP_MODE_LOCKED, true, false, false, 0, RAW),
 			-EOPNOTSUPP);
 }
 
 static void cp_strict_with_provider_goes_on(struct kunit *test)
 {
-	KUNIT_EXPECT_EQ(test, cp_admission_check(CP_MODE_STRICT, true, true, 0, CAM), 0);
-	KUNIT_EXPECT_EQ(test, cp_admission_check(CP_MODE_STRICT, true, true, CAM, MIC), 0);
+	KUNIT_EXPECT_EQ(test, cp_admission_check(CP_MODE_STRICT, true, true, false, 0, CAM), 0);
+	KUNIT_EXPECT_EQ(test, cp_admission_check(CP_MODE_STRICT, true, true, false, CAM, MIC), 0);
 }
 
 /* Mode off admits without asking anyone, display or not. */
 static void cp_off_admits_uncovered(struct kunit *test)
 {
-	KUNIT_EXPECT_EQ(test, cp_admission_check(CP_MODE_OFF, false, false, 0, CAM), 1);
-	KUNIT_EXPECT_EQ(test, cp_admission_check(CP_MODE_OFF, true, true, 0, CAM), 1);
+	KUNIT_EXPECT_EQ(test, cp_admission_check(CP_MODE_OFF, false, false, false, 0, CAM), 1);
+	KUNIT_EXPECT_EQ(test, cp_admission_check(CP_MODE_OFF, true, true, false, 0, CAM), 1);
 }
 
 static void cp_same_kind_twice_busy(struct kunit *test)
 {
-	KUNIT_EXPECT_EQ(test, cp_admission_check(CP_MODE_STRICT, true, true, CAM, CAM), -EBUSY);
-	KUNIT_EXPECT_EQ(test, cp_admission_check(CP_MODE_OFF, true, true, CAM, CAM), -EBUSY);
+	KUNIT_EXPECT_EQ(test, cp_admission_check(CP_MODE_STRICT, true, true, false, CAM, CAM), -EBUSY);
+	KUNIT_EXPECT_EQ(test, cp_admission_check(CP_MODE_OFF, true, true, false, CAM, CAM), -EBUSY);
 }
 
 /* Admitted only by the present that carried the request, never before. */
@@ -379,6 +393,7 @@ static void cp_release_while_lost(struct kunit *test)
 
 static struct kunit_case cp_sm_cases[] = {
 	KUNIT_CASE(cp_strict_no_provider_refuses),
+	KUNIT_CASE(cp_no_provider_by_design_admits),
 	KUNIT_CASE(cp_strict_unconfirmable_provider_refuses),
 	KUNIT_CASE(cp_strict_with_provider_goes_on),
 	KUNIT_CASE(cp_off_admits_uncovered),

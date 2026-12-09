@@ -34,6 +34,9 @@
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 
+#include <kunit/static_stub.h>
+#include <video/nomodeset.h>
+
 #include "capture_privacy_sm.h"
 
 static_assert((int)CP_STYLE_AUTO == (int)CAPTURE_PRIVACY_STYLE_AUTO);
@@ -175,6 +178,20 @@ static void cp_panel_put(struct cp_panel *panel)
 static bool cp_can_confirm(const struct capture_privacy_provider *p)
 {
 	return p && (p->caps & CAPTURE_PRIVACY_CAP_CONFIRM);
+}
+
+/*
+ * No provider can ever register for @fwnode: the user booted without display
+ * drivers (nomodeset), or the firmware disabled that display. Capture next to
+ * it is not gated: nothing could show an indicator, so the core admits it
+ * uncovered and the ownership ABI says "none".
+ */
+static bool cp_no_provider_by_design(struct fwnode_handle *fwnode)
+{
+	KUNIT_STATIC_STUB_REDIRECT(cp_no_provider_by_design, fwnode);
+	if (IS_ENABLED(CONFIG_VIDEO) && video_firmware_drivers_only())
+		return true;
+	return !fwnode_device_is_available(fwnode);
 }
 
 /*
@@ -668,9 +685,14 @@ capture_privacy_acquire(struct device *dev, struct fwnode_handle *fwnode,
 	mutex_lock(&panel->ctl);
 	mode = cp_mode_now();
 	p = panel->provider;
-	ret = cp_admission_check(mode, p, cp_can_confirm(p), panel->sm.active, kind);
+	ret = cp_admission_check(mode, p, cp_can_confirm(p),
+				 !p && cp_no_provider_by_design(fwnode), panel->sm.active, kind);
 	if (ret == 1) {
-		/* Mode off: not gated, not covered, nothing shown. */
+		/* Mode off, or not applicable: not gated, not covered, nothing shown. */
+		if (mode != CP_MODE_OFF) {
+			atomic_inc(&cp_uncovered);
+			dev_info(dev, "capture not gated: no display driver can show its indicator\n");
+		}
 		spin_lock_irqsave(&panel->lock, flags);
 		panel->sm.pending = kind;
 		spin_unlock_irqrestore(&panel->lock, flags);
@@ -782,6 +804,17 @@ bool capture_privacy_enforced(void)
 	return cp_mode_now() != CP_MODE_OFF;
 }
 EXPORT_SYMBOL_GPL(capture_privacy_enforced);
+
+/*
+ * Whether captures next to @fwnode are gated: the ownership ABI of their
+ * devices may claim "kernel" for their lifetime. False in mode 0, and where no
+ * display driver can ever show the indicator (nomodeset, a disabled display).
+ */
+bool capture_privacy_claims(struct fwnode_handle *fwnode)
+{
+	return fwnode && capture_privacy_enforced() && !cp_no_provider_by_design(fwnode);
+}
+EXPORT_SYMBOL_GPL(capture_privacy_claims);
 
 /* ---- policy knobs ---- */
 

@@ -13,8 +13,13 @@ Description:
 		1
 			Strict. A capture starts only once the display next
 			to the sensor has confirmed a presented frame carrying
-			the indicator. Refused when no display driver can show
-			it (none bound, or one that cannot report its presents).
+			the indicator. Refused while the display driver that
+			will show it is not bound, or when it cannot report its
+			presents. Not applicable where no display driver can
+			ever show it (booted with nomodeset, or the display is
+			disabled): such captures are admitted uncovered,
+			counted in "uncovered" and logged once per capture, and
+			their devices read "none".
 			Every time that display lights again (unblank, rebind,
 			resume) the indicator must be confirmed again; captures
 			running then are stopped if it is not.
@@ -61,11 +66,15 @@ What:		/sys/module/capture_privacy/parameters/uncovered
 Date:		December 2026
 Contact:	linux-kernel@vger.kernel.org
 Description:
-		Read-only. How many times since boot a lit display presented
-		a frame without the indicator a running capture needed (it
-		could not draw or place it). Each one is a broken invariant:
-		the first is logged, and in mode 1 or 2 the captures that the
-		kernel indicator covered are stopped.
+		Read-only. How many times since boot a capture ran without the
+		kernel's indicator although the mode gates it:
+
+		- a lit display presented a frame without the indicator a
+		  running capture needed (it could not draw or place it): a
+		  broken invariant, logged the first time, and the captures
+		  the kernel indicator covered are stopped;
+		- a capture was admitted where no display driver can ever
+		  show the indicator (nomodeset, a disabled display).
 
 What:		/sys/module/capture_privacy/parameters/position
 Date:		December 2026

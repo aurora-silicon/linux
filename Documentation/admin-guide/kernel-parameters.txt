@@ -715,7 +715,9 @@ Kernel parameters
 			Format: 0 | 1 | 2
 			0: off, capture is not gated and the desktop shows
 			its own indicator. 1: strict, capture starts only
-			once the display confirmed the indicator. 2: strict,
+			once the display confirmed the indicator (not
+			applicable under nomodeset: capture is then not
+			gated and reported uncovered). 2: strict,
 			with mode and panel_off locked until reboot.
 			Default: CONFIG_CAPTURE_PRIVACY_DEFAULT_MODE. At
 			runtime the mode can only be raised.
