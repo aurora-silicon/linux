@@ -890,11 +890,9 @@ struct isp_test_indicator_trace {
 	unsigned int set_off_at;
 	int fw_start_result;
 	int set_on_result;
-	struct platform_device *dcp_pdev;
-	unsigned int lookup_calls;
 };
 
-static int isp_test_indicator_set(struct device *dcp, bool on)
+static int isp_test_indicator_set(struct apple_isp *isp, bool on)
 {
 	struct kunit *test = kunit_get_current_test();
 	struct isp_test_indicator_trace *trace = test->priv;
@@ -905,15 +903,6 @@ static int isp_test_indicator_set(struct device *dcp, bool on)
 	}
 	trace->set_off_at = ++trace->order;
 	return 0;
-}
-
-static struct platform_device *isp_test_dcp_lookup(struct device_node *np)
-{
-	struct kunit *test = kunit_get_current_test();
-	struct isp_test_indicator_trace *trace = test->priv;
-
-	trace->lookup_calls++;
-	return trace->dcp_pdev;
 }
 
 static int isp_test_fw_start(struct apple_isp *isp, u32 chan)
@@ -943,7 +932,9 @@ static struct apple_isp *isp_test_indicator_alloc(struct kunit *test)
 {
 	struct apple_isp *isp = isp_test_capture_alloc(test);
 
-	isp->dcp = isp->dev;
+	/* Only its presence matters: the core is stubbed. */
+	isp->dcp_np = kunit_kzalloc(test, sizeof(*isp->dcp_np), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, isp->dcp_np);
 	isp->capture_indicator_required = true;
 	return isp;
 }
@@ -956,7 +947,7 @@ static void isp_test_indicator_refusal_keeps_channel_stopped(struct kunit *test)
 	int i;
 
 	test->priv = &trace;
-	kunit_activate_static_stub(test, apple_isp_dcp_indicator_set,
+	kunit_activate_static_stub(test, apple_isp_privacy_set,
 				   isp_test_indicator_set);
 	kunit_activate_static_stub(test, isp_cmd_ch_start, isp_test_fw_start);
 	for (i = 0; i < ARRAY_SIZE(refusals); i++) {
@@ -970,44 +961,80 @@ static void isp_test_indicator_refusal_keeps_channel_stopped(struct kunit *test)
 }
 
 /*
- * The DCP may probe after the ISP: it is looked up when a stream starts. A DCP
- * that is not there yet refuses that stream, and the next attempt
- * finds it. A bound DCP is not looked up again.
+ * The display may bind after the ISP: each stream asks the core again. A
+ * refusal (no display yet) leaves the channel stopped; the next stream that
+ * the core admits starts it, after the admission.
  */
-static void isp_test_dcp_bound_at_stream_start(struct kunit *test)
+static void isp_test_admission_retried_per_stream(struct kunit *test)
 {
-	struct apple_isp *isp = isp_test_capture_alloc(test);
-	struct isp_test_indicator_trace trace = {};
-	struct device_node np = {};
+	struct apple_isp *isp = isp_test_indicator_alloc(test);
+	struct isp_test_indicator_trace trace = { .set_on_result = -ENODEV };
 
-	isp->dcp = NULL;
-	isp->dcp_np = &np;
-	isp->capture_indicator_required = true;
 	test->priv = &trace;
-	kunit_activate_static_stub(test, apple_isp_dcp_lookup, isp_test_dcp_lookup);
-	kunit_activate_static_stub(test, apple_isp_dcp_indicator_set,
-				   isp_test_indicator_set);
+	kunit_activate_static_stub(test, apple_isp_privacy_set, isp_test_indicator_set);
 	kunit_activate_static_stub(test, isp_cmd_ch_start, isp_test_fw_start);
 
-	/* The DCP has not probed: the channel stays stopped. */
 	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), -ENODEV);
-	KUNIT_EXPECT_EQ(test, trace.lookup_calls, 1);
-	KUNIT_EXPECT_NULL(test, isp->dcp);
-	KUNIT_EXPECT_EQ(test, trace.set_on_at, 0);
+	KUNIT_EXPECT_EQ(test, trace.set_on_at, 1);
+	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 0);
+	KUNIT_EXPECT_FALSE(test, isp->capture_indicator_asserted);
+
+	trace.set_on_result = 0;
+	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), 0);
+	KUNIT_EXPECT_EQ(test, trace.set_on_at, 2);
+	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 3);
+	KUNIT_EXPECT_TRUE(test, isp->capture_indicator_asserted);
+}
+
+/*
+ * The stream start admits before any buffer reaches the firmware (Erik F5):
+ * the capture start that follows does not ask again, a refusal leaves
+ * nothing asserted, and a start that fails later gives the admission back.
+ */
+static void isp_test_admitted_before_buffers(struct kunit *test)
+{
+	struct apple_isp *isp = isp_test_indicator_alloc(test);
+	struct isp_test_indicator_trace trace = { .set_on_result = -ENODEV };
+
+	test->priv = &trace;
+	kunit_activate_static_stub(test, apple_isp_privacy_set, isp_test_indicator_set);
+	kunit_activate_static_stub(test, isp_cmd_ch_start, isp_test_fw_start);
+
+	KUNIT_EXPECT_EQ(test, apple_isp_capture_admit(isp), -ENODEV);
+	KUNIT_EXPECT_FALSE(test, isp->capture_indicator_asserted);
 	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 0);
 
-	/* It probed since: the next stream binds it and asks for the dot first. */
-	trace.dcp_pdev = kunit_kzalloc(test, sizeof(*trace.dcp_pdev), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, trace.dcp_pdev);
+	trace.set_on_result = 0;
+	KUNIT_EXPECT_EQ(test, apple_isp_capture_admit(isp), 0);
+	KUNIT_EXPECT_EQ(test, trace.set_on_at, 2);
+	KUNIT_EXPECT_TRUE(test, isp->capture_indicator_asserted);
+	/* Already admitted: the capture start goes straight to the firmware. */
 	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), 0);
-	KUNIT_EXPECT_EQ(test, trace.lookup_calls, 2);
-	KUNIT_EXPECT_PTR_EQ(test, isp->dcp, &trace.dcp_pdev->dev);
-	KUNIT_EXPECT_EQ(test, trace.set_on_at, 1);
-	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 2);
+	KUNIT_EXPECT_EQ(test, trace.set_on_at, 2);
+	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 3);
 
-	/* Bound: no further lookup. */
+	apple_isp_capture_unadmit(isp);
+	KUNIT_EXPECT_FALSE(test, isp->capture_indicator_asserted);
+	KUNIT_EXPECT_EQ(test, trace.set_off_at, 4);
+	/* Idempotent. */
+	apple_isp_capture_unadmit(isp);
+	KUNIT_EXPECT_EQ(test, trace.set_off_at, 4);
+}
+
+/* A revoked stream delivers nothing until a new stream is admitted. */
+static void isp_test_revoke_flags_stream(struct kunit *test)
+{
+	struct apple_isp *isp = isp_test_indicator_alloc(test);
+	struct isp_test_indicator_trace trace = {};
+
+	test->priv = &trace;
+	kunit_activate_static_stub(test, apple_isp_privacy_set, isp_test_indicator_set);
+	kunit_activate_static_stub(test, isp_cmd_ch_start, isp_test_fw_start);
 	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), 0);
-	KUNIT_EXPECT_EQ(test, trace.lookup_calls, 2);
+	apple_isp_privacy_revoke(isp);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(isp->privacy_revoked));
+	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(isp->privacy_revoked));
 }
 
 static void isp_test_no_indicator_refuses_capture(struct kunit *test)
@@ -1015,8 +1042,10 @@ static void isp_test_no_indicator_refuses_capture(struct kunit *test)
 	struct apple_isp *isp = isp_test_indicator_alloc(test);
 	struct isp_test_indicator_trace trace = {};
 
-	isp->dcp = NULL;
+	/* The phandle names no display node. */
+	isp->dcp_np = NULL;
 	test->priv = &trace;
+	kunit_activate_static_stub(test, apple_isp_privacy_set, isp_test_indicator_set);
 	kunit_activate_static_stub(test, isp_cmd_ch_start, isp_test_fw_start);
 	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), -ENODEV);
 	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 0);
@@ -1029,36 +1058,31 @@ static void isp_test_unconfigured_indicator_preserves_capture(struct kunit *test
 	struct isp_test_indicator_trace trace = {};
 
 	test->priv = &trace;
-	kunit_activate_static_stub(test, apple_isp_dcp_lookup, isp_test_dcp_lookup);
-	kunit_activate_static_stub(test, apple_isp_dcp_indicator_set,
+	kunit_activate_static_stub(test, apple_isp_privacy_set,
 				   isp_test_indicator_set);
 	kunit_activate_static_stub(test, isp_cmd_ch_start, isp_test_fw_start);
 	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), 0);
 	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 1);
-	KUNIT_EXPECT_EQ(test, trace.lookup_calls, 0);
 	KUNIT_EXPECT_EQ(test, trace.set_on_at, 0);
 	KUNIT_EXPECT_FALSE(test, isp->capture_indicator_asserted);
 }
 
-static bool isp_test_indicator_profile_unsupported(struct apple_isp *isp)
-{
-	return true;
-}
-
-static void isp_test_unsupported_indicator_preserves_capture(struct kunit *test)
+/*
+ * A display that cannot confirm the indicator (no completion hook) no
+ * longer admits the camera without one: strict mode refuses it.
+ */
+static void isp_test_unsupported_indicator_refuses(struct kunit *test)
 {
 	struct apple_isp *isp = isp_test_indicator_alloc(test);
 	struct isp_test_indicator_trace trace = { .set_on_result = -EOPNOTSUPP };
 
 	test->priv = &trace;
-	kunit_activate_static_stub(test, apple_isp_indicator_unsupported,
-				   isp_test_indicator_profile_unsupported);
-	kunit_activate_static_stub(test, apple_isp_dcp_indicator_set,
+	kunit_activate_static_stub(test, apple_isp_privacy_set,
 				   isp_test_indicator_set);
 	kunit_activate_static_stub(test, isp_cmd_ch_start, isp_test_fw_start);
-	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), 0);
+	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), -EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test, trace.set_on_at, 1);
-	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 2);
+	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 0);
 	KUNIT_EXPECT_FALSE(test, isp->capture_indicator_asserted);
 }
 
@@ -1068,7 +1092,7 @@ static void isp_test_indicator_on_precedes_stream(struct kunit *test)
 	struct isp_test_indicator_trace trace = {};
 
 	test->priv = &trace;
-	kunit_activate_static_stub(test, apple_isp_dcp_indicator_set,
+	kunit_activate_static_stub(test, apple_isp_privacy_set,
 				   isp_test_indicator_set);
 	kunit_activate_static_stub(test, isp_cmd_ch_start, isp_test_fw_start);
 	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), 0);
@@ -1090,7 +1114,7 @@ static void isp_test_stream_failure_lights_off(struct kunit *test)
 	struct isp_test_indicator_trace trace = { .fw_start_result = -ETIME };
 
 	test->priv = &trace;
-	kunit_activate_static_stub(test, apple_isp_dcp_indicator_set,
+	kunit_activate_static_stub(test, apple_isp_privacy_set,
 				   isp_test_indicator_set);
 	kunit_activate_static_stub(test, isp_cmd_ch_start, isp_test_fw_start);
 	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), -ETIME);
@@ -1389,7 +1413,7 @@ static void isp_test_failed_fw_stop_leaves_indicator_until_halt(struct kunit *te
 	isp->capture_indicator_asserted = true;
 	isp->fw_state = ISP_FW_RUNNING;
 	test->priv = &trace;
-	kunit_activate_static_stub(test, apple_isp_dcp_indicator_set,
+	kunit_activate_static_stub(test, apple_isp_privacy_set,
 				   isp_test_indicator_set);
 	kunit_activate_static_stub(test, isp_cmd_ch_stop, isp_test_fw_stop);
 	apple_isp_stop_capture(isp);
@@ -1755,10 +1779,12 @@ static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_snf_radial),
 	KUNIT_CASE(isp_test_setfile_platform_select),
 	KUNIT_CASE(isp_test_indicator_refusal_keeps_channel_stopped),
-	KUNIT_CASE(isp_test_dcp_bound_at_stream_start),
+	KUNIT_CASE(isp_test_admission_retried_per_stream),
+	KUNIT_CASE(isp_test_admitted_before_buffers),
+	KUNIT_CASE(isp_test_revoke_flags_stream),
 	KUNIT_CASE(isp_test_no_indicator_refuses_capture),
 	KUNIT_CASE(isp_test_unconfigured_indicator_preserves_capture),
-	KUNIT_CASE(isp_test_unsupported_indicator_preserves_capture),
+	KUNIT_CASE(isp_test_unsupported_indicator_refuses),
 	KUNIT_CASE(isp_test_indicator_on_precedes_stream),
 	KUNIT_CASE(isp_test_stream_failure_lights_off),
 	KUNIT_CASE(isp_test_failed_fw_stop_leaves_indicator_until_halt),

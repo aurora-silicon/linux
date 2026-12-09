@@ -5,6 +5,7 @@
  * Copyright (C) 2023 The Asahi Linux Contributors
  */
 
+#include <linux/capture_privacy.h>
 #include <linux/crc32.h>
 #include <linux/io.h>
 #include <linux/iommu.h>
@@ -983,8 +984,6 @@ static int apple_isp_pm_post_notify(struct notifier_block *nb, unsigned long eve
  */
 static struct device_node *apple_isp_indicator_node(struct device *dev)
 {
-	if (!IS_ENABLED(CONFIG_DRM_APPLE))
-		return NULL;
 	return of_parse_phandle(dev->of_node, "apple,camera-indicator", 0);
 }
 
@@ -1236,7 +1235,7 @@ destroy_wq:
 detach_genpd:
 	apple_isp_detach_genpd(isp);
 free_isp:
-	put_device(isp->dcp);
+	capture_privacy_release(isp->privacy);
 	of_node_put(isp->dcp_np);
 	kfree(isp->sensor_configs);
 	/* Nothing else can reach it before the video device is registered. */
@@ -1266,7 +1265,7 @@ static void apple_isp_remove(struct platform_device *pdev)
 	apple_isp_free_iommu(isp);
 	destroy_workqueue(isp->wq);
 	apple_isp_detach_genpd(isp);
-	put_device(isp->dcp);
+	capture_privacy_release(isp->privacy);
 	of_node_put(isp->dcp_np);
 	/* Freed now, or when the last open file is closed. */
 	v4l2_device_put(&isp->v4l2_dev);
