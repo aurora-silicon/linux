@@ -9,9 +9,8 @@
  * - Read-only per-VM status page and per-queue progress page (zero status/query ioctls).
  * - Split 64-bit TA/fragment queue-ordinal dependencies and hardware cross-queue waits.
  * - Async, single-lock, single-TLBI batched VM_BIND with native zero/scratch sparse tiles.
- * - Per-packet commit in KICK: zero-commit refusal leaves queue and out_syncs untouched;
- *   partial-commit failure drops tail packets and leaves out_syncs unsignalled (see
- *   struct drm_aurora_kick).
+ * - Per-packet commit in KICK: a retried KICK goes on where it stopped; a failed one gives
+ *   its out_syncs a fence carrying the failure (see struct drm_aurora_kick).
  * - Cumulative timeline syncobj outputs and kernel-side duplicate-wait coalescing.
  * - Native multi-pair render and multi-channel compute scheduling in kernel.
  */
@@ -343,31 +342,22 @@ struct drm_aurora_queue_destroy {
 /**
  * Lightweight 32-byte doorbell ioctl.
  *
- * Drains newly written packets in the shared submission ring up to
- * @prod_bytes (at most 32 packets per ioctl) and attaches optional
- * cross-process/dmabuf syncobjs.
+ * Drains every packet written to the shared submission ring up to
+ * @prod_bytes and attaches optional cross-process/dmabuf syncobjs. Packets
+ * are checked a batch at a time before any of them is committed, and the
+ * kernel advances progress->ring_cons past each committed packet, so a
+ * failure on a later packet never replays packets already committed.
  *
- * Per-packet commit and partial-failure contract:
- * - The kernel advances progress->ring_cons after each packet that is
- *   committed to hardware, so a failure on a later packet never replays
- *   packets that were already committed.
- * - When DRM_IOCTL_AURORA_KICK returns an error, the kernel does NOT
- *   attach or signal any out_syncs from that call:
- *   * If progress->ring_cons did not advance (zero packets committed),
- *     both the queue state and out_syncs are untouched and userspace
- *     may rewind its ring producer offset.
- *   * If progress->ring_cons advanced (partial commit), packets before
- *     progress->ring_cons are already in flight on the GPU and unconsumed
- *     tail packets between progress->ring_cons and prod_bytes were not
- *     submitted. Userspace must resync its producer offset to
- *     progress->ring_cons (dropping the unconsumed tail) rather than
- *     rewinding behind ring_cons. A subsequent zero-packet flush KICK
- *     (prod_bytes == progress->ring_cons) attaches the queue's cumulative
- *     completion fence for already-committed work only; a signalled
- *     out_sync from such a flush indicates completion of committed prefix
- *     packets, NOT execution of the dropped tail, so userspace must
- *     report the submission error and treat the VM/device as lost rather
- *     than consuming outputs of dropped packets.
+ * Errors:
+ * - EAGAIN, EINTR, ERESTARTSYS: nothing is lost. Call again with the same
+ *   arguments (drmIoctl does): the kernel goes on from progress->ring_cons
+ *   and attaches the out_syncs when the call completes.
+ * - Any other error: every out_sync gets a fence that signals once the
+ *   work committed before the error has completed, with an error status,
+ *   never plain success. Packets from progress->ring_cons on were not
+ *   submitted: userspace resyncs its producer offset to progress->ring_cons
+ *   and reports the submission as failed. Once anything was committed,
+ *   ENOMEM and ENOSPC are reported as EIO.
  */
 struct drm_aurora_kick {
 	__u32 queue_id;

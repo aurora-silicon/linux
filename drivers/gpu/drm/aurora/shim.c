@@ -10,6 +10,7 @@
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/dma-fence.h>
+#include <linux/dma-fence-array.h>
 #include <linux/dma-fence-unwrap.h>
 #include <linux/dma-mapping.h>
 #include <linux/highmem.h>
@@ -102,6 +103,9 @@ void aurora_shim_dsb_sy(void);
 bool aurora_shim_fence_is_signaled(struct dma_fence *fence);
 struct dma_fence *aurora_shim_fence_combine(struct dma_fence *a,
 					    struct dma_fence *b);
+struct dma_fence *aurora_shim_fence_failed(struct dma_fence *a,
+					   struct dma_fence *b,
+					   struct dma_fence *failed);
 void aurora_shim_tlbi_vmalle1os(void);
 void aurora_shim_tlbi_aside1os(u32 asid);
 void aurora_shim_tlbi_rvae1os_range(u32 asid, u64 va, u64 size);
@@ -905,6 +909,40 @@ struct dma_fence *aurora_shim_fence_combine(struct dma_fence *a,
 	 * what is left on a fresh context; NULL only on allocation failure.
 	 */
 	return dma_fence_unwrap_merge(a, b);
+}
+
+/*
+ * A fence that signals once @a and @b (either may be NULL) have, with the error
+ * of @failed, a fence that has signalled with an error: what a submission's
+ * outputs get when it failed after part of it was published. Signalling is
+ * enabled at once so the array takes @failed's error now; a lazily polled
+ * array would drop it. NULL on allocation failure.
+ */
+struct dma_fence *aurora_shim_fence_failed(struct dma_fence *a,
+					   struct dma_fence *b,
+					   struct dma_fence *failed)
+{
+	struct dma_fence_array *array;
+	struct dma_fence **fences;
+	int n = 0;
+
+	fences = kmalloc_array(3, sizeof(*fences), GFP_KERNEL);
+	if (!fences)
+		return NULL;
+	if (a)
+		fences[n++] = dma_fence_get(a);
+	if (b)
+		fences[n++] = dma_fence_get(b);
+	fences[n++] = dma_fence_get(failed);
+	array = dma_fence_array_create(n, fences, dma_fence_context_alloc(1), 1);
+	if (!array) {
+		while (n--)
+			dma_fence_put(fences[n]);
+		kfree(fences);
+		return NULL;
+	}
+	dma_fence_enable_signaling(&array->base);
+	return &array->base;
 }
 
 void aurora_shim_tlbi_vmalle1os(void)

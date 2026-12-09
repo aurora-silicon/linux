@@ -120,6 +120,11 @@ extern "C" {
         a: *mut bindings::dma_fence,
         b: *mut bindings::dma_fence,
     ) -> *mut bindings::dma_fence;
+    fn aurora_shim_fence_failed(
+        a: *mut bindings::dma_fence,
+        b: *mut bindings::dma_fence,
+        failed: *mut bindings::dma_fence,
+    ) -> *mut bindings::dma_fence;
     fn aurora_shim_tlbi_vmalle1os();
     fn aurora_shim_tlbi_aside1os(asid: u32);
     fn aurora_shim_tlbi_rvae1os_range(asid: u32, va: u64, size: u64);
@@ -628,6 +633,19 @@ pub(crate) fn fence_wait(fence: *mut bindings::dma_fence, slice_ms: u32) -> Resu
 pub(crate) fn fence_stub() -> kernel::dma_fence::Fence {
     // SAFETY: `dma_fence_get_stub` returns a new reference to a static, always-valid fence.
     unsafe { kernel::dma_fence::Fence::from_raw(bindings::dma_fence_get_stub()) }
+}
+
+/// A fence that ends once `a` and `b` (either may be null) have, with the error of `failed`, a
+/// fence that has ended with an error (`aurora_shim_fence_failed`); null only when the allocation
+/// fails.
+pub(crate) fn fence_failed(
+    a: *mut bindings::dma_fence,
+    b: *mut bindings::dma_fence,
+    failed: *mut bindings::dma_fence,
+) -> *mut bindings::dma_fence {
+    // SAFETY: caller passes live referenced (or null for `a`, `b`) `struct dma_fence` pointers;
+    // returns an owned reference to a new `dma_fence_array`, or null.
+    unsafe { aurora_shim_fence_failed(a, b, failed) }
 }
 
 /// Merge two fences (`dma_fence_unwrap_merge`); null only when the allocation fails.

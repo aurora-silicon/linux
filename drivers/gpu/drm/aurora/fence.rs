@@ -185,6 +185,17 @@ impl StampSlot {
         })
     }
 
+    /// A fence of this slot's context that has already ended with `err`.
+    pub(crate) fn ended_fence(&self, err: Error) -> Result<Fence> {
+        let fobj = self
+            .fence_ctx
+            .new_fence(0, AuroraFenceData { is_compute: true })?;
+        let fence = Fence::from_fence(&fobj);
+        fence.set_error(err);
+        fence.signal();
+        Ok(fence)
+    }
+
     #[inline]
     pub(crate) fn current_stamp(&self) -> u64 {
         self.inner.lock().next_stamp
