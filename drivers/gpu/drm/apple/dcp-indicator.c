@@ -211,7 +211,7 @@ dcp_indicator_draw(struct apple_dcp *dcp, struct dcp_ind_presentation shown,
 		use_dot = dcp_privacy_dot_layout(geo.mode_width, geo.mode_height, dcp->notch_rows,
 						 dcp_privacy_dot_scale(geo.mode_width,
 								       dcp->panel.width_mm),
-						 cutout, &dot);
+						 cutout, shown.dx_pt, shown.dy_pt, &dot);
 	if (use_dot) {
 		left = dot.x;
 		top = dot.y;
@@ -523,6 +523,8 @@ static int dcp_cp_show(struct capture_privacy_provider *p, u32 kinds, u64 gen,
 		.gen = kinds ? gen : 0,
 		.mask = kinds,
 		.shape = dcp_ind_shape(style, dcp_indicator_panel(dcp)),
+		.dx_pt = look->dx_pt,
+		.dy_pt = look->dy_pt,
 	};
 	lit = ci->lit;
 	bound = ci->bound;
