@@ -1047,7 +1047,7 @@ mod tests {
                 let lay = queue::SksmComputeLayout::new(is_m5, qid);
                 check(&lay.client_ranges(), &lay.lower_ranges());
             }
-            for pair in 0..16u32 {
+            for pair in 0..fw::SKSM_RENDER_GRAPH_SLOTS as u32 {
                 let lay = queue::SksmRenderLayout::new(is_m5, pair);
                 check(&lay.client_ranges(), &lay.lower_ranges());
                 let (n, blk, stride) = lay.tvb_geometry();
@@ -1072,7 +1072,7 @@ mod tests {
             for qid in 32..64u32 {
                 assert_eq!(queue::SksmComputeLayout::new(is_m5, qid).shmem_bytes(), compute_kib * 1024);
             }
-            for pair in 0..16u32 {
+            for pair in 0..fw::SKSM_RENDER_GRAPH_SLOTS as u32 {
                 assert_eq!(queue::SksmRenderLayout::new(is_m5, pair).shmem_bytes(), render_kib * 1024);
             }
         }
@@ -1271,6 +1271,43 @@ mod tests {
         p.clear();
         assert_eq!(p.take(57), 0);
         assert_eq!(p.take(58), 58);
+    }
+
+    #[test]
+    fn test_sksm_render_pairs() {
+        let comp_end = fw::SKSM_COMP_QID_BASE + fw::SKSM_COMP_GRAPH_SLOTS as u32;
+        let comp = fw::SKSM_COMP_QID_BASE..comp_end;
+        let mut seen = [0u64; 2];
+        for pair in 0..fw::SKSM_RENDER_GRAPH_SLOTS as u32 {
+            let (ta, fs) = fw::sksm_render_pair_qids(pair);
+            /* TA even, FS next; in the firmware's QID namespace; never a compute QID. */
+            assert_eq!(ta % 2, 0);
+            assert_eq!(fs, ta + 1);
+            assert!(fs < chip::MAX_QIDS);
+            assert!(!comp.contains(&ta) && !comp.contains(&fs));
+            assert_eq!(fw::sksm_render_pair_of(ta), pair);
+            for q in [ta, fs] {
+                let bit = 1u64 << (q % 64);
+                assert_eq!(seen[(q / 64) as usize] & bit, 0);
+                seen[(q / 64) as usize] |= bit;
+            }
+            /* The first 16 pairs keep the QIDs they had when they were the whole pool. */
+            if pair < 16 {
+                assert_eq!((ta, fs), (2 * pair, 2 * pair + 1));
+            } else {
+                assert!(ta >= 64);
+            }
+            /* PB descriptor (0x10 B) and render page pool descriptor (0x40 B on M5, 0x20 B on
+             * G17P) slots fit their one-page tables and stay above the compute free lists
+             * (`qid + 1` for QIDs below 64). */
+            let pb_slot = 2 + pair as usize;
+            let fl_slot = 129 + pair as usize;
+            assert!((pb_slot + 1) * 0x10 <= chip::PAGE_SIZE);
+            assert!((fl_slot + 1) * 0x40 <= chip::PAGE_SIZE);
+            assert!(fl_slot > comp_end as usize);
+        }
+        let qids = seen[0].count_ones() + seen[1].count_ones();
+        assert_eq!(qids, 2 * fw::SKSM_RENDER_GRAPH_SLOTS as u32);
     }
 
     #[test]

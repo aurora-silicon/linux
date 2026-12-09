@@ -1664,7 +1664,7 @@ pub(crate) struct SksmRenderGraph {
 impl SksmRenderGraph {
     #[inline]
     fn layout(&self) -> SksmRenderLayout {
-        SksmRenderLayout::new(self.is_m5, self.ta_qid >> 1)
+        SksmRenderLayout::new(self.is_m5, crate::fw::sksm_render_pair_of(self.ta_qid))
     }
 
     /// Every client-VM range this graph maps (from `SKSM_RENDER_MAPS`).
@@ -1956,7 +1956,7 @@ impl SksmRenderGraph {
         let policy: u16 = 2;
 
         let (ta_qid, fs_qid) = fw.alloc_render_qid_pair()?;
-        let pair_idx = ta_qid >> 1; /* 0..16 */
+        let pair_idx = crate::fw::sksm_render_pair_of(ta_qid); /* 0..SKSM_RENDER_GRAPH_SLOTS */
         let pb_slot = 2 + pair_idx;
         let fl_slot = 129 + pair_idx; /* [129..145), dedicated render pool range matching firmware */
 
@@ -2072,6 +2072,8 @@ impl SksmRenderGraph {
              *   JobListHead     @ +0xa000
              *   TA item ring    @ +0xc000, FS item ring    @ +0x10000 */
             let qrec_stride: usize = if is_m5 { 0x80 } else { 0xc0 };
+            /* Every QID's record ends below the TA PointerBlock, render QIDs above 64 included. */
+            const _: () = assert!(crate::chip::MAX_QIDS as usize * 0xc0 <= 0x9000);
             let ta_qoff = (ta_qid as usize) * qrec_stride;
             let fs_qoff = (fs_qid as usize) * qrec_stride;
             let qbase = queues.gpu_va;

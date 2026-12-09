@@ -125,10 +125,43 @@ pub(crate) struct ClassicRenderPipe {
 
 pub(crate) const CLASSIC_RENDER_MAX_PAIRS: usize = 20;
 pub(crate) const CLASSIC_COMP_MAX_PIPES: usize = 32;
+/// First SKSM compute QID.
+pub(crate) const SKSM_COMP_QID_BASE: u32 = 32;
 /// SKSM compute graphs, one per compute QID in `[32 .. 64)`.
 pub(crate) const SKSM_COMP_GRAPH_SLOTS: usize = 32;
-/// SKSM render graphs, one per `(TA, FS)` QID pair in `[0 .. 32)`.
+/// SKSM render graphs, one per `(TA, FS)` QID pair (`sksm_render_pair_qids`).
 pub(crate) const SKSM_RENDER_GRAPH_SLOTS: usize = 16;
+
+/// Render pairs in the QIDs below the compute QIDs; the others sit above them.
+const SKSM_LOW_RENDER_PAIRS: u32 = SKSM_COMP_QID_BASE / 2;
+
+/// `(TA, FS)` QIDs of SKSM render pair `pair` (`0 .. SKSM_RENDER_GRAPH_SLOTS`): the first
+/// `SKSM_LOW_RENDER_PAIRS` pairs take `[0 .. 32)`, the others `[64 .. 96)`, above the compute
+/// QIDs. TA is even and FS the next QID, so an installed QID never changes engine. Stock G17
+/// installs render pairs anywhere in the firmware's 128-QID namespace (`g17/kick.rs`
+/// `QueueIds::reserve`).
+pub(crate) const fn sksm_render_pair_qids(pair: u32) -> (u32, u32) {
+    let ta = if pair < SKSM_LOW_RENDER_PAIRS {
+        2 * pair
+    } else {
+        SKSM_COMP_QID_BASE + SKSM_COMP_GRAPH_SLOTS as u32 + 2 * (pair - SKSM_LOW_RENDER_PAIRS)
+    };
+    (ta, ta + 1)
+}
+
+/// The render pair whose TA QID is `ta_qid`: the inverse of `sksm_render_pair_qids`.
+pub(crate) const fn sksm_render_pair_of(ta_qid: u32) -> u32 {
+    if ta_qid < SKSM_COMP_QID_BASE {
+        ta_qid / 2
+    } else {
+        SKSM_LOW_RENDER_PAIRS + (ta_qid - SKSM_COMP_QID_BASE - SKSM_COMP_GRAPH_SLOTS as u32) / 2
+    }
+}
+
+const _: () = {
+    assert!(SKSM_RENDER_GRAPH_SLOTS <= u32::BITS as usize);
+    assert!(sksm_render_pair_qids(SKSM_RENDER_GRAPH_SLOTS as u32 - 1).1 < MAX_QIDS);
+};
 
 /// A Classic compute pipe whose last job had not finished when its queue was dropped. It keeps
 /// its QID, still counts against the file that created the queue, and pins the VM (ASID and
@@ -220,7 +253,7 @@ struct TvbGrowQueue {
 }
 
 struct SksmRenderGraphPool {
-    in_use: u16,
+    in_use: u32,
     graphs: [Option<KBox<crate::queue::SksmRenderGraph>>; SKSM_RENDER_GRAPH_SLOTS],
 }
 
@@ -4688,7 +4721,7 @@ impl Firmware {
         );
     }
 
-    /// Reserve the lowest free device-lifetime SKSM Render graph pool slot (0..16),
+    /// Reserve the lowest free device-lifetime SKSM Render graph pool slot,
     /// returning any warm graph to maximize reuse and bound memory footprint.
     pub(crate) fn checkout_sksm_render_slot(
         &self,
@@ -4696,8 +4729,8 @@ impl Firmware {
         self.reclaim_quarantined_sksm();
         let mut pool = self.sksm_render_graphs.lock();
         for id in 0..SKSM_RENDER_GRAPH_SLOTS as u32 {
-            if (pool.in_use & (1u16 << id)) == 0 {
-                pool.in_use |= 1u16 << id;
+            if (pool.in_use & (1u32 << id)) == 0 {
+                pool.in_use |= 1u32 << id;
                 let existing = pool.graphs[id as usize].take();
                 return Ok((id, existing));
             }
@@ -4738,7 +4771,7 @@ impl Firmware {
             if let Some(graph) = g {
                 pool.graphs[id] = Some(graph);
             }
-            pool.in_use &= !(1u16 << id);
+            pool.in_use &= !(1u32 << id);
         }
     }
 
@@ -5016,8 +5049,9 @@ impl Firmware {
     }
 
     /// Allocate a Compute (or Classic) QID from `[floor .. limit)` so SKSM Compute QIDs
-    /// never collide with Render TA/FS QIDs `[0 .. 32)`. On Classic, waits briefly if
-    /// all 32 device-lifetime compute pipes are transiently held by concurrent multi-device clients.
+    /// never collide with Render TA/FS QIDs (`sksm_render_pair_qids`). On Classic, waits briefly
+    /// if all 32 device-lifetime compute pipes are transiently held by concurrent multi-device
+    /// clients.
     pub(crate) fn alloc_qid(&self) -> Result<u32> {
         let is_classic = self.spec.is_classic();
         if is_classic {
@@ -5025,8 +5059,12 @@ impl Firmware {
         } else {
             self.reclaim_quarantined_sksm();
         }
-        let floor: u32 = if is_classic { 0 } else { 32 };
-        let limit: u32 = if is_classic { CLASSIC_COMP_MAX_PIPES as u32 } else { 64 };
+        let floor: u32 = if is_classic { 0 } else { SKSM_COMP_QID_BASE };
+        let limit: u32 = if is_classic {
+            CLASSIC_COMP_MAX_PIPES as u32
+        } else {
+            SKSM_COMP_QID_BASE + SKSM_COMP_GRAPH_SLOTS as u32
+        };
         let mut waited = 0u32;
         loop {
             {
@@ -5048,17 +5086,17 @@ impl Firmware {
         }
     }
 
-    /// Allocate a dedicated SKSM Render `(ta_qid, fs_qid)` pair from `[0 .. 32)`
-    /// (`ta_qid` even, `fs_qid = ta_qid + 1` odd) so installed QIDs never change engine
-    /// and stay in the low 64-QID bank (`0, 1` first).
+    /// Allocate a dedicated SKSM Render `(ta_qid, fs_qid)` pair: the lowest free pair of
+    /// `sksm_render_pair_qids` (`0, 1` first), so the first 16 render graphs keep `[0 .. 32)`.
     pub(crate) fn alloc_render_qid_pair(&self) -> Result<(u32, u32)> {
         let mut g = self.qids.lock();
         for pair in 0..SKSM_RENDER_GRAPH_SLOTS as u32 {
-            let ta = pair * 2;
-            let fs = ta + 1;
-            let mask = (1u64 << ta) | (1u64 << fs);
-            if (g.bitmap[0] & mask) == 0 {
-                g.bitmap[0] |= mask;
+            let (ta, fs) = sksm_render_pair_qids(pair);
+            /* `ta` is even, so both QIDs sit in the same bitmap word. */
+            let w = (ta / 64) as usize;
+            let mask = (1u64 << (ta % 64)) | (1u64 << (fs % 64));
+            if (g.bitmap[w] & mask) == 0 {
+                g.bitmap[w] |= mask;
                 return Ok((ta, fs));
             }
         }
