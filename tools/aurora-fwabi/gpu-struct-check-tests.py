@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""The G17P init-data fields must match what the macOS builder writes.
+"""The G17P/G18G init-data fields must match what the macOS builder writes.
 
-Control: tools/aurora-fwabi/gpu-struct-check.py passes on this tree, every
-J700G17P root and main write in the two encoders is classified, and the check
-proves the root sizes and the deliberately zero root field. Mutations prove
+Control: tools/aurora-fwabi/gpu-struct-check.py passes on this tree for the
+J700G17P, J873G18G26A428 and J873G18G26B123 facts, every root and main write
+in the two encoders is classified, and the check proves the root sizes and
+the deliberately zero root field. Mutations prove
 each path is read: a moved driver offset (ROOT_STATUS_A), a field dropped from
 the facts (the primary main mask), a facts store into the zero field, a
 changed root size, a facts store that covers a NOT_BUILT write, a new
 unclassified encoder write, and a driver write made in the wrong role (the
-bundle views on the secondary) must each fail.
+bundle views on the secondary), a dropped G18G secondary policy pointer and a
+shrunk G18G root size must each fail.
 
 Usage: tools/aurora-fwabi/gpu-struct-check-tests.py [--mutation NAME]
 """
@@ -27,12 +29,12 @@ chk = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(chk)
 
 
-def objects(facts):
-    return next(b for b in facts['builds'] if b['profile'] == chk.PROFILE)['objects']
+def objects(facts, profile='J700G17P'):
+    return next(b for b in facts['builds'] if b['profile'] == profile)['objects']
 
 
-def drop(facts, key, off):
-    objects(facts)[key] = [f for f in objects(facts)[key] if f[0] != off]
+def drop(facts, key, off, profile='J700G17P'):
+    objects(facts, profile)[key] = [f for f in objects(facts, profile)[key] if f[0] != off]
 
 
 def sub_const(text, name, value):
@@ -45,10 +47,12 @@ FACT_MUTATIONS = {
     'fact-mask': lambda f: drop(f, 'main_primary', '0x3e0'),
     'fact-zero-field': lambda f: objects(f)['root_primary'].append(['0x10', 8]),
     'fact-not-built': lambda f: objects(f)['main_primary'].append(['0x4c0', 4]),
+    'fact-g18g-policy': lambda f: drop(f, 'main_secondary', '0x481', 'J873G18G26B123'),
 }
 DRIVER_MUTATIONS = {
     'hand-offset': lambda t: sub_const(t, 'ROOT_STATUS_A', '0xa0'),
     'hand-root-size': lambda t: sub_const(t, 'ROOT_SIZE_SECONDARY', '0x0d0'),
+    'hand-g18g-root-size': lambda t: sub_const(t, 'G18G_26A428_ROOT_SIZE', '0xc0'),
     'hand-new-write': lambda t: t.replace('    put_u64(out, MAIN_REPEATED_1, repeated);\n',
                                           '    put_u64(out, MAIN_REPEATED_1, repeated);\n'
                                           '    put_u64(out, MAIN_REPEATED_1 + 0x8, repeated);\n', 1),
@@ -56,7 +60,7 @@ DRIVER_MUTATIONS = {
 TABLE_MUTATIONS = {
     'table-wrong-role': lambda: chk.WRITES.__setitem__(
         next(i for i, w in enumerate(chk.WRITES) if w[1] == 'MAIN_BUNDLE_VIEWS'),
-        ('main', 'MAIN_BUNDLE_VIEWS', 0, 5 * 8, chk.B)),
+        ('main', 'MAIN_BUNDLE_VIEWS', 0, 5 * 8, chk.B, chk.ALL)),
 }
 
 
@@ -80,10 +84,11 @@ def main():
     assert not errors, 'the G17P init-data layout differs from the builder fields'
     writes = chk.encoder_writes(text)
     assert ('ROOT_VERSION', 0) in writes and ('MAIN_REGION_VIEWS', 0x18) in writes, sorted(writes)
-    assert ('root_primary', 'ROOT_SIZE_PRIMARY') not in chk.BINDINGS
+    assert ('G18G_26A428_MAIN_SECONDARY_POLICY_PTR', 0) in writes, sorted(writes)
+    assert {b['profile'] for b in facts['builds']} >= {'J700G17P', 'J873G18G26A428', 'J873G18G26B123'}
     assert ('g18/fw/initdata.rs', 'ROOT_ZERO_10') in chk.BINDINGS
     assert ('g18/fw/initdata.rs', 'ROOT_SIZE_SECONDARY') in chk.BINDINGS
-    print(f'PASS: {len(writes)} classified encoder writes; {len(chk.BINDINGS)} G17P layout constants bound')
+    print(f'PASS: {len(writes)} classified encoder writes; {len(chk.BINDINGS)} G17P/G18G layout constants bound')
     return 0
 
 

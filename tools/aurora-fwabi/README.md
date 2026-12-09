@@ -63,11 +63,13 @@ that must fail.
 - `gpu-struct-check.py`: `drivers/gpu/drm/asahi/gpu-initdata-fields.json`
   (per firmware build, GPU and init-data object, the fields the macOS GPU
   driver stores to when it builds the init data, from the restore image's
-  kernelcache) against the G17P (J700, 25G83) root and main-configuration
-  encoders in `g18/fw/initdata.rs`. Every constant-addressed driver write must
-  lie inside fields the builder writes in the same role; the field the driver
-  leaves zero must be unwritten; each role's root size must end at its last
-  field. Writes the builder makes through computed addresses (channel table,
+  kernelcache) against the root and main-configuration encoders in
+  `g18/fw/initdata.rs` for each profile with facts: J700 G17P (25G83), J873
+  G18G (26A428, 26B123). Every constant-addressed driver write of that
+  profile must lie inside fields the builder writes in the same role; the
+  field the driver leaves zero must be unwritten; each root size must end at
+  its role's last field (G18G roots are 0xc8 for both roles, so the primary
+  root only has to hold its fields). Writes the builder makes through computed addresses (channel table,
   control ring) or that were measured at handoff are listed with a reason and
   fail the check if the facts start to cover them. A new encoder write must
   be classified.
