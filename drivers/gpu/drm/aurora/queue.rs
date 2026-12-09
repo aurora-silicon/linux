@@ -454,6 +454,8 @@ pub(crate) const SKSM_RENDER_MAPS: [GraphMap<RendObj>; 12] = [
 const SKSM_RENDER_COMPACT_BASE: u64 = 0x10_0200_0000;
 const SKSM_RENDER_COMPACT_SLICE: u64 = 0x0200_0000;
 const _: () = assert!(SKSM_RENDER_COMPACT_BASE + 32 * SKSM_RENDER_COMPACT_SLICE == TARGET_ARENA_START);
+/* One layout slot per render graph (`SksmRenderLayout::new` takes the pair index modulo 32). */
+const _: () = assert!(crate::fw::SKSM_RENDER_GRAPH_SLOTS == 32);
 
 /// GPU VA layout of the SKSM render graph of one `(TA, FS)` QID pair: where each object of
 /// `SKSM_RENDER_MAPS` sits and how large it is.
@@ -1958,7 +1960,7 @@ impl SksmRenderGraph {
         let (ta_qid, fs_qid) = fw.alloc_render_qid_pair()?;
         let pair_idx = crate::fw::sksm_render_pair_of(ta_qid); /* 0..SKSM_RENDER_GRAPH_SLOTS */
         let pb_slot = 2 + pair_idx;
-        let fl_slot = 129 + pair_idx; /* [129..145), dedicated render pool range matching firmware */
+        let fl_slot = 129 + pair_idx; /* [129..161), dedicated render pool range matching firmware */
 
         let res = (|| -> Result<KBox<Self>> {
             /* Every address and size below comes from the layout `SKSM_RENDER_MAPS` is walked with. */

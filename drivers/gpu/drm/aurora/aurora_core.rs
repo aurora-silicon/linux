@@ -1275,6 +1275,8 @@ mod tests {
 
     #[test]
     fn test_sksm_render_pairs() {
+        /* One render graph for every queue the device admits (one compute QID each). */
+        assert_eq!(fw::SKSM_RENDER_GRAPH_SLOTS, fw::SKSM_COMP_GRAPH_SLOTS);
         let comp_end = fw::SKSM_COMP_QID_BASE + fw::SKSM_COMP_GRAPH_SLOTS as u32;
         let comp = fw::SKSM_COMP_QID_BASE..comp_end;
         let mut seen = [0u64; 2];

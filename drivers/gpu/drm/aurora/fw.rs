@@ -130,7 +130,14 @@ pub(crate) const SKSM_COMP_QID_BASE: u32 = 32;
 /// SKSM compute graphs, one per compute QID in `[32 .. 64)`.
 pub(crate) const SKSM_COMP_GRAPH_SLOTS: usize = 32;
 /// SKSM render graphs, one per `(TA, FS)` QID pair (`sksm_render_pair_qids`).
-pub(crate) const SKSM_RENDER_GRAPH_SLOTS: usize = 16;
+///
+/// Every queue holds one compute QID for its lifetime, so the device admits at most
+/// `SKSM_COMP_GRAPH_SLOTS` queues. Stock G17 reserves one dedicated render pair for every open
+/// logical queue (drm/asahi `hw/t8140.rs` `queues`: "The QID budget reserves one physical pair
+/// per logical owner"; `g17/kick.rs` `render_fits`), so a queue's first render never waits for
+/// a pair other queues hold. Here that is one render graph for every queue the device admits;
+/// the render graphs' VA layouts (`SksmRenderLayout`) have exactly that many slots.
+pub(crate) const SKSM_RENDER_GRAPH_SLOTS: usize = SKSM_COMP_GRAPH_SLOTS;
 
 /// Render pairs in the QIDs below the compute QIDs; the others sit above them.
 const SKSM_LOW_RENDER_PAIRS: u32 = SKSM_COMP_QID_BASE / 2;
@@ -762,7 +769,7 @@ struct SksmTxState {
 }
 
 struct QidPool {
-    bitmap: [u64; 2], /* 128 QIDs: [0..32) render TA/FS pairs, [32..64) compute */
+    bitmap: [u64; 2], /* 128 QIDs: [0..32) and [64..96) render TA/FS pairs, [32..64) compute */
 }
 
 #[derive(Clone)]
