@@ -226,11 +226,15 @@ properties:
     $ref: /schemas/types.yaml#/definitions/uint32
     maximum: 3
     description: |
-      Swap slot the kernel reserves for the software camera indicator, a
-      kernel-owned overlay on the internal panel that the camera driver shows
-      while it streams, on a best-effort basis: the camera does not depend on
-      it. The slot must not be enabled in apple,iomfb-surfaces. Userspace cannot
-      use the slot. This is a software indicator, not a privacy guarantee.
+      Swap slot reserved for the capture privacy indicator on this board's
+      built-in panel: a slot the display firmware composites above every slot
+      enabled in apple,iomfb-surfaces, which must not enable it. While a
+      camera or microphone wired to this display (apple,camera-indicator,
+      apple,hpai-indicator, apple,lpai-indicator) captures, the kernel fills
+      the slot in every swap, and it admits a capture only once the firmware
+      reports a present that carried the indicator. Userspace never sees the
+      slot. The indicator protects against userspace on a trusted kernel, not
+      against the kernel or the display firmware.
 
   apple,power-lut-data-x:
     $ref: /schemas/types.yaml#/definitions/uint8-array
