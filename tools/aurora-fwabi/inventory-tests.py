@@ -5,8 +5,8 @@
 Control: tools/aurora-fwabi/inventory.py over this tree marks every GPU
 binding, every AVE facts entry and the DCP 27.2 table GENERATED, every
 kernel rule finds at least one site, no PLANNED row lacks an owner, every rule names
-its input (ipsw, kdk or live; live exactly for CANNOT), and no line is counted
-both by a symbol row and by its file's aggregate row.
+its input (ipsw, kdk or live; live exactly for CANNOT), and no source line is
+claimed by two rules (a site counted twice skews the coverage totals).
 """
 import importlib.util
 import sys
@@ -32,12 +32,12 @@ def main():
     bad = [a for a, _, _, _, status, _, source in inv.RULES
            if source not in ('ipsw', 'kdk', 'live') or (status == 'CANNOT') != (source == 'live')]
     assert not bad, f'rules whose input is unknown or disagrees with CANNOT: {bad}'
-    seen = defaultdict(set)
+    claims = defaultdict(set)
     for r in rows:
         for n in r['lines']:
-            seen[(r['path'], n)].add(r['symbol'])
-    twice = sorted(k for k, v in seen.items() if len(v) > 1 and any(s.endswith(' values') for s in v))
-    assert not twice, f'lines counted by a symbol row and a file aggregate row: {twice[:5]}'
+            claims[(r['repo'], r['path'], n)].add(r['area'])
+    twice = sorted((k, sorted(v)) for k, v in claims.items() if len(v) > 1)
+    assert not twice, f'lines two rules count (each site belongs to one rule): {twice[:5]}'
     print(f'PASS: {len(rows)} inventory rows, {len(gen)} GENERATED, every kernel rule matches')
     return 0
 
