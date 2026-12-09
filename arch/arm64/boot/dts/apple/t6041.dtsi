@@ -430,7 +430,6 @@
 		#mbox-cells = <0>;
 	};
 
-	/* ADT aop-spmi0 (J575c, J616c), at the T6040's address and IRQ */
 	/*
 	 * Blocks the T6041 shares with the T6040 at the same addresses, IRQs and
 	 * power gates (macOS 27.2 ADTs of J614c/J616c/J575c vs J614s/J616s), described
@@ -521,7 +520,16 @@
 		#address-cells = <2>;
 		#size-cells = <0>;
 		power-domains = <&ps_nub_spmi1>;
-		status = "disabled";
+		status = "okay";
+
+		/*
+		 * ADT spmi-chapelF1-b. The other PMIC on this bus
+		 * (spmi-spitfireE1-9, USID 9) has no binding yet.
+		 */
+		pmic@b {
+			compatible = "apple,chapel-pmic", "apple,spmi-nvmem";
+			reg = <0xb SPMI_USID>;
+		};
 	};
 
 	nub_spmi2: spmi@509094000 {
@@ -530,7 +538,11 @@
 		#address-cells = <2>;
 		#size-cells = <0>;
 		power-domains = <&ps_nub_spmi2>;
-		status = "disabled";
+		/*
+		 * Its PMICs (ADT spmi-portierC4-b and spmi-portierC2-a, USIDs
+		 * 0xb and 0xa) have no binding yet.
+		 */
+		status = "okay";
 	};
 
 	nub_spmi3: spmi@5090d4000 {
@@ -549,6 +561,7 @@
 		power-domains = <&ps_nub_spmi4>;
 	};
 
+	/* ADT aop-spmi0 (J575c, J616c), at the T6040's address and IRQ */
 	aop_spmi0: spmi@510914000 {
 		compatible = "apple,t6041-spmi", "apple,t8103-spmi";
 		reg = <0x5 0x10914000 0x0 0x100>;
@@ -1232,3 +1245,16 @@
 /* The USB4 routers and their PCIe tunnels, as on the M4 Pro: the J614c and J616c ADTs have the J616s's acio0-2, acio-cpu0-2, dart-acio0-2, apciec0-2 and dart-apciec0-2 (registers, interrupts, LSTX pins). They stay disabled until a board enables them. */
 #include "t6040-usb4.dtsi"
 #include "t6040-pciec.dtsi"
+
+/* The NUB SPMI buses 1 and 2 carry PMICs on every T6041 board. */
+&ps_nub_spmi_ahb {
+	status = "okay";
+};
+
+&ps_nub_spmi1 {
+	status = "okay";
+};
+
+&ps_nub_spmi2 {
+	status = "okay";
+};
