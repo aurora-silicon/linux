@@ -24,6 +24,20 @@
 };
 
 &{/soc} {
+	/*
+	 * System level cache planes: ADT mcc,t8152 reg[1] (amcc-reg-idx 1,
+	 * one AMCC, amcc-plane-enable-mask 0xf), four planes 0x40000 apart,
+	 * T8140's register layout (ways 0x2800, power 0x2804, allocation
+	 * disable 0x82c, flush 0x2844).
+	 */
+	mcc: memory-controller@220000000 {
+		compatible = "apple,t8152-mcc", "apple,t8140-mcc";
+		reg = <0x2 0x20000000 0x0 0x4000>,
+		      <0x2 0x20040000 0x0 0x4000>,
+		      <0x2 0x20080000 0x0 0x4000>,
+		      <0x2 0x200c0000 0x0 0x4000>;
+	};
+
 	pcie2_dart: iommu@38a000000 {
 		compatible = "apple,t8152-dart", "apple,t8110-dart";
 		reg = <0x3 0x8a000000 0x0 0x20000>;
