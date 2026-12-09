@@ -4391,6 +4391,12 @@ impl Firmware {
         if self.classic_recovery_active.swap(true, Ordering::AcqRel) {
             return;
         }
+        /* Consume what the event that started this recovery reported, whatever this recovery
+         * turns out to be: a later recovery that no RESTART names must not blame whoever holds
+         * that QID by then, even when this one never reaches phase 1. */
+        let finfo = self.classic_last_fault_info.swap(0, Ordering::AcqRel);
+        let faddr = self.classic_last_fault_addr.swap(0, Ordering::AcqRel);
+        let blamed_qid = self.classic_last_blamed_qid.swap(-1, Ordering::AcqRel);
         let priv_cpu = self.priv_cpu_ptr.load(Ordering::Acquire) as usize as *mut u8;
         if !priv_cpu.is_null() && self.healthy.load(Ordering::Acquire) {
             let is_classic = self.spec.is_classic();
@@ -4439,11 +4445,6 @@ impl Firmware {
                 shim::flush_inval_range(gen_ptr.cast::<u8>(), 64);
                 // SAFETY: `gen_ptr` is within live `priv_cluster`.
                 let fw_gen = u64::from_le(unsafe { core::ptr::read_volatile(gen_ptr) });
-                /* Consume what the event that started this recovery reported: a later
-                 * recovery that no RESTART names must not blame whoever holds that QID now. */
-                let finfo = self.classic_last_fault_info.swap(0, Ordering::AcqRel);
-                let faddr = self.classic_last_fault_addr.swap(0, Ordering::AcqRel);
-                let blamed_qid = self.classic_last_blamed_qid.swap(-1, Ordering::AcqRel);
                 /* Exact Apple UAT fault_info layout:
                  * bits [22:17] = vm_slot (ASID), [16:9] = unit_code, [8:7] = level,
                  * bit 4 = read (1=R, 0=W), [3:1] = reason, addr = fault_addr << 6. */
