@@ -75,6 +75,8 @@ def generated():
         if e:
             syms.add(('drivers/media/platform/apple/isp/isp-drv.h', e))
     paths.add('drivers/accel/ane/ane_fw_platform.c')
+    for r in json.loads((ROOT / 'drivers/accel/ane/ane-h16-preload-facts.json').read_text())['rules']:
+        syms.add(('drivers/accel/ane/ane_h16_boot_data.h', r['rule']))
     for name in module('ane-pin-check').check(ROOT)[1]:
         syms.add(('drivers/accel/ane/ane_fw_validate.h', name))
     for check in ('sleep-dt-check', 'sleep-adt-check'):
@@ -178,6 +180,9 @@ RULES = [
     ('ANE code pins and preload windows', 'linux', r'drivers/accel/ane/ane_fw_platform\.c$',
      r'static const u8 (ane_\w+_code_\w+)\[\]',
      'COMPUTED', f'{OWNER}: add the build to ane-fw-facts.json', 'ipsw'),
+    ('ANE H16 preload identity rules', 'linux', r'drivers/accel/ane/ane_h1\d_boot_data\.h$',
+     r'static const struct ane_h1\d_preload_rule (\w+)\s*=',
+     'COMPUTED', f'{OWNER}: H16 preload stage (iBoot-filled ranges zeroed); add the rule to ane-h16-preload-facts.json', 'ipsw'),
     ('ANE staged-loader image pins (13.5 stub)', 'linux', r'drivers/accel/ane/ane_fw_validate\.h$',
      r'static const struct ane_fw_image (\w+)\s*=',
      'COMPUTED', f'{OWNER}: add the image to ane-legacy-facts.json (ane-pin-check.py)', 'ipsw'),
