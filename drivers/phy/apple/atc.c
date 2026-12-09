@@ -919,6 +919,8 @@ struct atcphy_cio_sleep {
  *                 off for a PIPE or lane change and is not powered on again yet
  * @usb3_port_work: Retries the power-on of @usb3_port_off after a USB failure
  * @usb3_port_retries: Retries left for @usb3_port_work
+ * @pipe_retry_work: Retries the PIPE handoff that a fixed-hub host's start left owed
+ * @pipe_retries: Retries left for @pipe_retry_work
  * @sleep_finish_work: Ends a sleep for the controller, outside its device lock
  * @sleep_finish_kept: Whether the controller kept its state, for @sleep_finish_work
  * @mode: Current PHY operating mode
@@ -1084,6 +1086,8 @@ struct apple_atcphy {
 	bool usb3_port_off;
 	struct delayed_work usb3_port_work;
 	unsigned int usb3_port_retries;
+	struct delayed_work pipe_retry_work;
+	unsigned int pipe_retries;
 	struct work_struct sleep_finish_work;
 	struct completion sleep_finish_done;
 	bool sleep_finish_kept;
@@ -5699,6 +5703,7 @@ static int atcphy_usb3_route(struct apple_atcphy *atcphy, bool host)
 }
 
 static int atcphy_mux_switch(struct apple_atcphy *atcphy, enum atcphy_mode target_mode);
+static void atcphy_pipe_retry_queue(struct apple_atcphy *atcphy);
 
 static int atcphy_usb3_set_mode(struct phy *phy, enum phy_mode mode, int submode)
 {
@@ -5851,12 +5856,17 @@ static int atcphy_usb3_set_mode(struct phy *phy, enum phy_mode mode, int submode
 	 * the PIPE parked if that works: the Type-C mux update that restores
 	 * the lanes or retries the handoff routes the PIPE, with the
 	 * SuperSpeed port off. On a fixed-USB3 port the controller's next
-	 * power-on of this PHY tries again.
+	 * power-on of this PHY tries again. Where a mux update takes the
+	 * SuperSpeed port down around a PIPE change (see atcphy_usb3_pm_get()),
+	 * a handoff that is all that is owed is retried once the controller
+	 * runs, see atcphy_pipe_retry_work().
 	 */
 	if (atcphy_park_pipehandler(atcphy, false))
 		dev_warn(atcphy->dev, "Host starts with its PIPE not parked\n");
 	else
 		dev_dbg(atcphy->dev, "Host starts without USB3: %d\n", ret);
+	if (atcphy->fixed_usb2 && atcphy->hw->has_t8140_dp && !atcphy->mode_dirty)
+		atcphy_pipe_retry_queue(atcphy);
 	return 0;
 }
 
@@ -7823,6 +7833,62 @@ static int atcphy_mux_update(struct apple_atcphy *atcphy, const struct typec_mux
 	return atcphy_mux_update_to(atcphy, atcphy_typec_target_mode(atcphy, state));
 }
 
+/*
+ * xHCI routes the PIPE of a host behind a fixed hub from its probe, before xhci_run()
+ * starts the controller, and the halted controller doesn't acknowledge the PIPE lock. A
+ * host that starts with the mux already in USB3, after a rebind of its driver or a sleep
+ * that stopped it, so starts with the handoff owed (see atcphy_usb3_set_mode()). No
+ * Type-C event follows to retry it: the PIPE stays parked, and the next sleep stops the
+ * host for the handoff instead of keeping it in place. Retry it once the controller runs,
+ * as a mux update to the same mode does, with the SuperSpeed port off around it. The
+ * update takes the controller's device lock, which its probe holds, and needs its
+ * SuperSpeed root hub, which xHCI registers as it starts. Until then (-EAGAIN), and while
+ * the lock is still refused (-ETIMEDOUT), it is retried with the backoff of
+ * atcphy_usb3_port_retry().
+ */
+static void atcphy_pipe_retry_work(struct work_struct *work)
+{
+	struct apple_atcphy *atcphy = container_of(to_delayed_work(work), struct apple_atcphy,
+						   pipe_retry_work);
+	enum atcphy_mode mode;
+	unsigned int retry;
+	int ret;
+
+	scoped_guard(mutex, &atcphy->lock) {
+		if (!atcphy->host_active)
+			return;
+		mode = atcphy->typec_mode;
+	}
+	ret = atcphy_rpm_get(atcphy);
+	if (!ret) {
+		ret = atcphy_mux_update_to(atcphy, mode);
+		atcphy_rpm_put(atcphy);
+	}
+	if (!ret) {
+		dev_dbg(atcphy->dev, "PIPE handoff owed since the host start done: mode %d\n",
+			mode);
+		return;
+	}
+	scoped_guard(mutex, &atcphy->lock) {
+		if ((ret != -EAGAIN && ret != -ETIMEDOUT) || !atcphy->pipe_retries) {
+			dev_warn(atcphy->dev,
+				 "PIPE handoff owed since the host start not done: %d\n", ret);
+			return;
+		}
+		retry = ATCPHY_USB3_PORT_RETRIES - atcphy->pipe_retries--;
+	}
+	mod_delayed_work(system_freezable_wq, &atcphy->pipe_retry_work,
+			 atcphy_usb3_port_retry_delay(retry));
+}
+
+static void atcphy_pipe_retry_queue(struct apple_atcphy *atcphy)
+{
+	lockdep_assert_held(&atcphy->lock);
+	atcphy->pipe_retries = ATCPHY_USB3_PORT_RETRIES - 1;
+	mod_delayed_work(system_freezable_wq, &atcphy->pipe_retry_work,
+			 atcphy_usb3_port_retry_delay(0));
+}
+
 static void atcphy_cio_dp_usb3_apply_common(struct apple_atcphy *atcphy)
 {
 	const struct apple_tunable *t = atcphy->tunables.common[1];
@@ -9469,6 +9535,9 @@ static int atcphy_probe(struct platform_device *pdev)
 
 	/* Unpublish consumers first, then drain work before its resources are released. */
 	ret = devm_delayed_work_autocancel(dev, &atcphy->usb3_port_work, atcphy_usb3_port_work);
+	if (ret)
+		return ret;
+	ret = devm_delayed_work_autocancel(dev, &atcphy->pipe_retry_work, atcphy_pipe_retry_work);
 	if (ret)
 		return ret;
 	init_completion(&atcphy->sleep_finish_done);

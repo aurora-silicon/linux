@@ -288,6 +288,7 @@ static void atcphy_test_cancel_port_work(void *data)
 	struct apple_atcphy *atcphy = data;
 
 	cancel_delayed_work_sync(&atcphy->usb3_port_work);
+	cancel_delayed_work_sync(&atcphy->pipe_retry_work);
 }
 
 /*
@@ -302,6 +303,7 @@ static struct apple_atcphy *atcphy_test_alloc_fixed_hub(struct kunit *test)
 	int ret;
 
 	INIT_DELAYED_WORK(&atcphy->usb3_port_work, atcphy_usb3_port_work);
+	INIT_DELAYED_WORK(&atcphy->pipe_retry_work, atcphy_pipe_retry_work);
 	ret = kunit_add_action_or_reset(test, atcphy_test_cancel_port_work, atcphy);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 
@@ -1018,6 +1020,7 @@ static void atcphy_test_host_start_without_usb3(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, phy);
 	phy_set_drvdata(phy, atcphy);
+	kunit_activate_static_stub(test, atcphy_usb3_port_retry_delay, atcphy_test_retry_delay);
 	atcphy_test_fake_regs(test, atcphy);
 	atcphy->host_active = false;
 
@@ -1028,6 +1031,7 @@ static void atcphy_test_host_start_without_usb3(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, atcphy->host_active);
 	KUNIT_EXPECT_TRUE(test, atcphy->mode_dirty);
 	KUNIT_EXPECT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_DUMMY);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&atcphy->pipe_retry_work));
 
 	/* A handoff that cannot finish, as the PIPE lock is refused */
 	atcphy->mode_dirty = false;
@@ -1035,6 +1039,9 @@ static void atcphy_test_host_start_without_usb3(struct kunit *test)
 	atcphy->pipe_pending = true;
 	KUNIT_EXPECT_EQ(test, atcphy_usb3_set_mode(phy, PHY_MODE_USB_HOST, 0), 0);
 	KUNIT_EXPECT_TRUE(test, atcphy->pipe_pending);
+	/* Left on the USB3 backend, the PIPE has the lanes wait for the next mux update */
+	KUNIT_EXPECT_TRUE(test, atcphy->mode_dirty);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&atcphy->pipe_retry_work));
 
 	/* A Type-C port's controller still waits for the lanes */
 	atcphy = atcphy_test_alloc(test, false);
@@ -1216,6 +1223,80 @@ static void atcphy_test_boot_pipe_retry(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, atcphy_usb3_port_ready(atcphy));
 	KUNIT_EXPECT_FALSE(test, atcphy->usb3_port_off);
 	KUNIT_EXPECT_FALSE(test, atcphy->pipe_pending);
+}
+
+/* The controller as xHCI's probe finds it: halted, it doesn't acknowledge the lock */
+static int atcphy_test_lock_halted(struct apple_atcphy *atcphy)
+{
+	return -ETIMEDOUT;
+}
+
+/*
+ * A J700 host that starts after a rebind, or a sleep that stopped it, with the mux
+ * already in USB3: xHCI routes the PIPE before the controller runs, which refuses
+ * the lock. The host starts with the handoff owed, and it is retried as a mux update
+ * to the same mode, with the SuperSpeed port off, until it gets through.
+ */
+static void atcphy_test_host_start_pipe_retry(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_fixed_hub(test);
+	struct atcphy_test_steps *steps = atcphy_test_stub_steps(test);
+	struct phy *phy = kunit_kzalloc(test, sizeof(*phy), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, phy);
+	phy_set_drvdata(phy, atcphy);
+	kunit_activate_static_stub(test, atcphy_pipehandler_lock, atcphy_test_lock_halted);
+	atcphy_test_fake_regs(test, atcphy);
+	atcphy->mode = APPLE_ATCPHY_MODE_USB3;
+	atcphy->typec_mode = APPLE_ATCPHY_MODE_USB3;
+	atcphy->pipe_state = ATCPHY_PIPEHANDLER_STATE_DUMMY;
+
+	KUNIT_EXPECT_EQ(test, atcphy_usb3_set_mode(phy, PHY_MODE_USB_HOST, 0), 0);
+	KUNIT_EXPECT_TRUE(test, atcphy->host_active);
+	KUNIT_EXPECT_TRUE(test, atcphy->pipe_pending);
+	KUNIT_EXPECT_FALSE(test, atcphy->mode_dirty);
+	KUNIT_EXPECT_STREQ(test, steps->log, "");
+
+	/* Still refused: queued again */
+	steps->mode_ret = -ETIMEDOUT;
+	KUNIT_ASSERT_TRUE(test, cancel_delayed_work_sync(&atcphy->pipe_retry_work));
+	atcphy_pipe_retry_work(&atcphy->pipe_retry_work.work);
+	KUNIT_EXPECT_STREQ(test, steps->log, "g0m");
+
+	/* The controller runs: done, nothing queued */
+	steps->mode_ret = 0;
+	steps->mode_port_on = true;
+	memset(steps->log, 0, sizeof(steps->log));
+	KUNIT_ASSERT_TRUE(test, cancel_delayed_work_sync(&atcphy->pipe_retry_work));
+	atcphy_pipe_retry_work(&atcphy->pipe_retry_work.work);
+	KUNIT_EXPECT_STREQ(test, steps->log, "g0m1");
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&atcphy->pipe_retry_work));
+
+	/* No root hub yet: queued again while retries are left */
+	atcphy->usb3_port_off = false;
+	atcphy->pipe_retries = 1;
+	steps->pm_get_ret = -EAGAIN;
+	memset(steps->log, 0, sizeof(steps->log));
+	atcphy_pipe_retry_work(&atcphy->pipe_retry_work.work);
+	KUNIT_EXPECT_STREQ(test, steps->log, "g");
+	KUNIT_EXPECT_EQ(test, atcphy->pipe_retries, 0U);
+	KUNIT_ASSERT_TRUE(test, cancel_delayed_work_sync(&atcphy->pipe_retry_work));
+
+	/* Out of retries, or another error: given up */
+	atcphy_pipe_retry_work(&atcphy->pipe_retry_work.work);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&atcphy->pipe_retry_work));
+	atcphy->pipe_retries = 1;
+	steps->pm_get_ret = -ENODEV;
+	atcphy_pipe_retry_work(&atcphy->pipe_retry_work.work);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&atcphy->pipe_retry_work));
+
+	/* A host gone by then leaves nothing to retry */
+	atcphy->host_active = false;
+	steps->pm_get_ret = 0;
+	memset(steps->log, 0, sizeof(steps->log));
+	atcphy_pipe_retry_work(&atcphy->pipe_retry_work.work);
+	KUNIT_EXPECT_STREQ(test, steps->log, "");
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&atcphy->pipe_retry_work));
 }
 
 /*
@@ -1957,6 +2038,7 @@ static struct kunit_case atcphy_mux_test_cases[] = {
 	KUNIT_CASE(atcphy_test_legacy_stopped_reset),
 	KUNIT_CASE(atcphy_test_legacy_live_lock),
 	KUNIT_CASE(atcphy_test_host_start_without_usb3),
+	KUNIT_CASE(atcphy_test_host_start_pipe_retry),
 	KUNIT_CASE(atcphy_test_election_held_safe),
 	KUNIT_CASE(atcphy_test_election_held_usb),
 	KUNIT_CASE(atcphy_test_boot_pipe_retry),
