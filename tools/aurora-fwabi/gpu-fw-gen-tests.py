@@ -68,7 +68,7 @@ def main():
             else:
                 assert m and [int(x, 16) for x in m[2].split(', ')] == e['sizes'], (gpu, build)
             assert f"FWABI_{gpu}_{build}_VERSION_WORD: u64 = {e['word']:#018x};" in text, (gpu, build)
-    assert aliases == {'26B131': '26B123', '26B7124': '26B123', '26B7131': '26B123'}, aliases
+    assert aliases == {'26B131': '26B123', '26B7124': '26B123', '26B7131': '26B123', '25G83': '25G76'}, aliases
     print(f'PASS: {len(gen.BINDINGS)} driver bindings equal the GPU facts ({len(used)} build/GPU pairs)')
     return 0
 
