@@ -669,6 +669,9 @@
 #include "t8152-j873-pmc.dtsi"
 #include "t8152-j873-gpu.dtsi"
 #include "t8152-j873-avd.dtsi"
+#include "t8152-j873-ave.dtsi"
+#include "t8152-j873-prores.dtsi"
+#include "t8152-j873-jpeg.dtsi"
 
 &dwc3_0_dart {
 	reg = <0x4 0x03020000 0x0 0x20000>;
