@@ -591,8 +591,7 @@
 	 * on the T6031 J516c): block at 0x2_a052_8000 with one 0x10000 stride
 	 * per channel, interrupt window 0x2_a050_c000 (0x18), IRQ 707,
 	 * enable-sw-drain. Channel 1 and its data/config offsets follow the
-	 * T6041 J575c description of the same ADT layout. Nothing drives it
-	 * on T6032 yet, so it stays disabled.
+	 * T6041 J575c description of the same ADT layout.
 	 */
 	dockchannel_uart: serial@2a053c000 {
 		compatible = "apple,dockchannel-uart";
@@ -605,7 +604,6 @@
 		apple,channel = <1>;
 		apple,sw-drain;
 		apple,tx-never-wait;
-		status = "disabled";
 	};
 };
 
@@ -662,8 +660,9 @@
 	 * The low-power DisplayPort PHY of die 1 (ADT lpdptx-phy1,
 	 * dptx-phy,t8122, port-number 2): the T8122 PHY with its two windows
 	 * (dptx 0x22_b37c_0000 + 0x10000, core 0x22_b378_0000 + 0x4000) in the
-	 * die 1 DPTX_PHY power state. The ADT has no lpdptx-phy0. Nothing
-	 * drives it on T6032 yet, so it stays disabled.
+	 * die 1 DPTX_PHY power state. The ADT has no lpdptx-phy0. It is the
+	 * PHY in front of the board's DP-to-HDMI converter (ADT dp2hdmi-gpio1,
+	 * port-hdmi1).
 	 */
 	lpdptx_phy1_die1: phy@2b3780000 {
 		compatible = "apple,t6032-dptx-phy", "apple,t8122-dptx-phy",
@@ -674,7 +673,6 @@
 		power-domains = <&ps_dptx_phy_die1>;
 		#phy-cells = <0>;
 		#reset-cells = <0>;
-		status = "disabled";
 	};
 
 	ultra_dart_scaler20: iommu@407200000 {
@@ -1090,9 +1088,9 @@
 };
 
 /*
- * DPTX_PHY power states (ADT pmgr DPTX_PHY on both dies, parent SBR). Only
- * the disabled die 1 lpdptx PHY uses one, so both stay disabled, as on
- * T6041 J575c.
+ * DPTX_PHY power states (ADT pmgr DPTX_PHY on both dies, parent SBR). Die 0
+ * has no DisplayPort PHY in the ADT (no lpdptx-phy0), so its state has no
+ * consumer and stays disabled. Die 1's feeds lpdptx-phy1, the HDMI PHY.
  */
 &pmgr {
 	ps_dptx_phy: power-controller@490 {
@@ -1114,6 +1112,12 @@
 		#reset-cells = <0>;
 		label = "dptx_phy_die1";
 		power-domains = <&ps_sbr_die1>;
-		status = "disabled";
+		/*
+		 * No driver binds the T8122-type PHY yet, so an unused domain
+		 * would be powered off at late init, under a boot framebuffer
+		 * that iBoot may have lit over HDMI. Keep it on until DCP can
+		 * sequence it, as for dptx_phy_ps on the T602x Mac Studio.
+		 */
+		apple,always-on;
 	};
 };
