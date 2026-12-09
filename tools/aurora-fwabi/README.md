@@ -136,7 +136,9 @@ instance (`DIE_NODE()` labels included): the value must equal the node's reg,
 and a label under another instance is an error. A complete binding (T8112)
 must bind every define of its prefix (T8112, T8122). T6030's PS and AON words
 bind to `t6030-pmgr.dtsi` except `T6030_AON_NUB_FABRIC` and `T6030_PS_GPU_AFR`,
-which have no node there. `VALUES` lists the defines that are values written
+which have no node there; `sleep-adt-check.py` `NAMED` binds every T6030 PS
+and AON word to the J514s/J516s ADT (`T6030_PS_GPU_` = the GPU power-state
+block, ps-regs reg 44; a define belongs to the longest `NAMED` prefix). `VALUES` lists the defines that are values written
 to a word (`T8122_PS_AUTO_IDLE`, `T6030_PS_GPU_AFR_ON/_AUTO`). T6020's west, east and AON words are
 partly outside `t602x-pmgr.dtsi` (the CPU complexes and the display
 sub-blocks). `sleep-adt-check.py` `NAMED` binds every T6020/T6021 word to the
