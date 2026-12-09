@@ -823,19 +823,9 @@
 #include "t6050-j714s-left-usb4.dtsi"
 
 /*
- * The router's suppliers, which the J714s and K114s/K114c enable through their ATC2 router
- * include and this board has no other user of: CIO_AUSS's other parent, the CIO reconfig reset
- * (resets = <&cio_reconfig0 1>) and the AOP GPIO controller for the LSTX pin. Only pin 79 of the
- * AOP GPIO controller is exposed.
+ * The AOP GPIO controller for the router's LSTX pin. Only pin 79 of the AOP GPIO
+ * controller is exposed.
  */
-&ps_auss {
-	status = "okay";
-};
-
-&cio_reconfig0 {
-	status = "okay";
-};
-
 &pinctrl_aop {
 	status = "okay";
 };

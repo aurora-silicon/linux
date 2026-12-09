@@ -12,16 +12,6 @@
  * Until the boot loader fills them, the router, NHI, PHY CIO and DART tunables and the host
  * DROM are this board's, from its ADT (the DROM's router UUID from an earlier boot).
  */
-/* ATC2_CIO_AUSS's other parent; kept as the boot loader leaves it */
-&ps_auss {
-	status = "okay";
-};
-
-/* The CIO reconfig request, port 2 (clock gate CIO2_RECONFIG_V) */
-&cio_reconfig0 {
-	status = "okay";
-};
-
 /* The PHY's CIO80 RX_TOP tunables (ADT tunable_LN0/LN1_RX_TOP_CIO_DFLT); the other three are empty */
 &atc2_phy {
 	apple,tunable-lane0-rx-top-cio = <0x35c 0xe00 0x0>;
