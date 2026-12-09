@@ -1817,6 +1817,10 @@ static void tb_discover_tunnels(struct tb *tb)
 				parent->boot = true;
 				parent = tb_switch_parent(parent);
 			}
+		} else if (tb_tunnel_is_usb3(tunnel)) {
+			/* As for PCIe: the host follows a tunnel found enabled. */
+			if (tb_usb3_tunnel_activate_host(tunnel))
+				tb_tunnel_warn(tunnel, "failed to adopt USB3 host state\n");
 		} else if (tb_tunnel_is_dp(tunnel)) {
 			struct tb_port *in = tunnel->src_port;
 			struct tb_port *out = tunnel->dst_port;
@@ -3743,7 +3747,9 @@ static void tb_handle_hotplug(struct work_struct *work)
 			tb_switch_xhci_disconnect(sw);
 		} else {
 			tb_port_dbg(port,
-				   "got unplug event for disconnected port, ignoring\n");
+				   "got unplug event for disconnected port\n");
+			/* Link training can fail before a peer is discovered. */
+			tb_host_link_lost(tb, port);
 		}
 	} else if (port->remote) {
 		tb_port_dbg(port, "got plug event for connected port, ignoring\n");
@@ -4261,6 +4267,9 @@ static void tb_stop(struct tb *tb)
 		/* the host side of a DP tunnel goes away with us */
 		else if (tb_tunnel_is_dp(tunnel))
 			tb_dp_tunnel_deactivate_host(tunnel);
+		/* and that of a USB3 tunnel, while the host router still runs */
+		else if (tb_tunnel_is_usb3(tunnel))
+			tb_usb3_tunnel_deactivate_host(tunnel);
 		tb_tunnel_put(tunnel);
 	}
 	/*

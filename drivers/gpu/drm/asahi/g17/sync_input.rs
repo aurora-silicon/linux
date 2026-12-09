@@ -4,6 +4,7 @@
 //! because polling a container's status can signal it and run callbacks.
 
 use core::mem::MaybeUninit;
+use super::queue::budget::Budget;
 use kernel::{bindings, dma_fence::{Fence, RawDmaFence}, prelude::*};
 
 #[repr(C)]
@@ -167,14 +168,17 @@ pub(crate) struct Inputs {
     /// One fence for all of them, past [`super::job::MERGED_DEPENDENCIES`]: what each command's
     /// scheduler job waits on instead of every input.
     merged: Option<Fence>,
+    /// One unit of the queue's budget per fence the list holds, given back when the list goes.
+    _charge: Option<super::queue::budget::Charge>,
 }
 
 impl Inputs {
     /// `None` when there is nothing to wait for. Userspace sets the count, so the list is charged
     /// to the caller and needs no contiguous pages.
-    pub(crate) fn new<'a>(inputs: impl IntoIterator<Item = &'a Fence>)
-        -> Result<Option<kernel::sync::Arc<Self>>>
-    {
+    pub(crate) fn new<'a>(
+        inputs: impl IntoIterator<Item = &'a Fence>,
+        budget: Option<&kernel::sync::Arc<Budget>>,
+    ) -> Result<Option<kernel::sync::Arc<Self>>> {
         let mut fences = KVVec::new();
         for fence in inputs {
             // An input that already signalled without error orders nothing and has no status left
@@ -208,7 +212,8 @@ impl Inputs {
         } else {
             None
         };
-        Ok(Some(kernel::sync::Arc::new(Self { fences, merged }, GFP_KERNEL_ACCOUNT)?))
+        let _charge = budget.map(|budget| budget.charge(fences.len() + usize::from(merged.is_some())));
+        Ok(Some(kernel::sync::Arc::new(Self { fences, merged, _charge }, GFP_KERNEL_ACCOUNT)?))
     }
 
     #[cfg(CONFIG_KUNIT = "y")]
@@ -264,6 +269,7 @@ pub(crate) fn command_inputs<'a>(
     shared: Option<&kernel::sync::Arc<Inputs>>,
     inputs: impl Iterator<Item = &'a Fence> + Clone,
     covered: Option<impl Fn(&Fence) -> bool>,
+    budget: Option<&kernel::sync::Arc<Budget>>,
 ) -> Result<Option<CommandInputs>> {
     let Some(shared) = shared else {
         return Ok(None);
@@ -275,7 +281,9 @@ pub(crate) fn command_inputs<'a>(
         return Ok(Some(shared.for_command()?));
     }
     // Rare: the sources take over some inputs. Wait on the others only, in a list of its own.
-    Inputs::new(inputs.filter(|fence| !covered(fence)))?.map(|own| own.for_command()).transpose()
+    Inputs::new(inputs.filter(|fence| !covered(fence)), budget)?
+        .map(|own| own.for_command())
+        .transpose()
 }
 
 /// One command's share of its submission's [`Inputs`].
@@ -910,7 +918,7 @@ mod inputs_tests {
     fn commands_of_one_submission_share_its_inputs() {
         let contexts = contexts();
         let fences = unsignalled(&contexts, 64);
-        let inputs = Inputs::new(fences.iter()).unwrap().unwrap();
+        let inputs = Inputs::new(fences.iter(), None).unwrap().unwrap();
         let first = inputs.for_command().unwrap();
         let second = inputs.for_command().unwrap();
         // Every command still checks every input before publication.
@@ -922,10 +930,27 @@ mod inputs_tests {
     }
 
     #[test]
+    fn a_submissions_inputs_are_charged_once_until_its_last_command_goes() {
+        let contexts = contexts();
+        let fences = unsignalled(&contexts, 64);
+        let budget = crate::g17::queue::budget::Budget::new().unwrap();
+        let inputs = Inputs::new(fences.iter(), Some(&budget)).unwrap().unwrap();
+        // 64 fences and the merged one, however many commands share them.
+        assert_eq!(budget.used(), 65);
+        let first = inputs.for_command().unwrap();
+        let second = inputs.for_command().unwrap();
+        assert_eq!(budget.used(), 65);
+        drop((inputs, first));
+        assert_eq!(budget.used(), 65);
+        drop(second);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
     fn a_few_inputs_stay_separate_dependencies() {
         let contexts = contexts();
         let fences = unsignalled(&contexts, MERGED_DEPENDENCIES);
-        let inputs = Inputs::new(fences.iter()).unwrap().unwrap();
+        let inputs = Inputs::new(fences.iter(), None).unwrap().unwrap();
         let command = inputs.for_command().unwrap();
         assert_eq!(command.dependencies().len(), MERGED_DEPENDENCIES);
         for (dependency, fence) in command.dependencies().iter().zip(fences.iter()) {
@@ -937,7 +962,7 @@ mod inputs_tests {
     fn a_repeated_input_is_kept_once() {
         let contexts = contexts();
         let fence = Fence::from_fence(&independent(&contexts).unwrap());
-        let inputs = Inputs::new(core::iter::repeat(&fence).take(100)).unwrap().unwrap();
+        let inputs = Inputs::new(core::iter::repeat(&fence).take(100), None).unwrap().unwrap();
         assert_eq!(inputs.fences().len(), 1);
         assert_eq!(inputs.fences()[0].raw(), fence.raw());
     }
@@ -948,7 +973,7 @@ mod inputs_tests {
         let earlier = Fence::from_fence(&contexts.new_fence(0, CompletionFence).unwrap());
         let later = Fence::from_fence(&contexts.new_fence(0, CompletionFence).unwrap());
         let other = Fence::from_fence(&independent(&contexts).unwrap());
-        let inputs = Inputs::new([&later, &other, &earlier]).unwrap().unwrap();
+        let inputs = Inputs::new([&later, &other, &earlier], None).unwrap().unwrap();
         assert_eq!(inputs.fences().len(), 2);
         assert!(inputs.fences().iter().any(|fence| fence.raw() == later.raw()));
         assert!(inputs.fences().iter().any(|fence| fence.raw() == other.raw()));
@@ -959,7 +984,7 @@ mod inputs_tests {
         let contexts = contexts();
         let fences = unsignalled(&contexts, 2);
         let array = merge(&fences).unwrap();
-        let inputs = Inputs::new([&array, &fences[0], &fences[1]]).unwrap().unwrap();
+        let inputs = Inputs::new([&array, &fences[0], &fences[1]], None).unwrap().unwrap();
         assert_eq!(inputs.fences().len(), 2);
         for fence in fences.iter() {
             assert!(inputs.fences().iter().any(|kept| kept.raw() == fence.raw()));
@@ -975,15 +1000,15 @@ mod inputs_tests {
         heads.push(container.clone(), GFP_KERNEL).unwrap();
         let sources = Sources::new(heads, KVec::new(), KVec::new(), KVec::new(), Chain { links: KVec::new(), timestamp_waits: KVec::new(), submissions: KVec::new() }).unwrap();
         // The submission keeps the container's base fences, which the sources do not list.
-        let inputs = Inputs::new(core::iter::once(&container)).unwrap().unwrap();
+        let inputs = Inputs::new(core::iter::once(&container), None).unwrap().unwrap();
         assert!(inputs.fences().iter().all(|fence| !sources.contains_input(fence)));
         // Coverage is decided on the inputs as passed, so the command still waits on none.
         let covered = |fence: &Fence| sources.contains_input(fence);
-        assert!(command_inputs(Some(&inputs), core::iter::once(&container), Some(covered)).unwrap().is_none());
+        assert!(command_inputs(Some(&inputs), core::iter::once(&container), Some(covered), None).unwrap().is_none());
         // With an input the sources leave, the command waits on that one only, in its own list.
         let other = Fence::from_fence(&independent(&contexts).unwrap());
-        let both = Inputs::new([&container, &other]).unwrap().unwrap();
-        let own = command_inputs(Some(&both), [&container, &other].into_iter(), Some(covered))
+        let both = Inputs::new([&container, &other], None).unwrap().unwrap();
+        let own = command_inputs(Some(&both), [&container, &other].into_iter(), Some(covered), None)
             .unwrap()
             .unwrap();
         assert!(!own.shares_with(&both.for_command().unwrap()));
@@ -1000,7 +1025,7 @@ mod inputs_tests {
         failed.set_error(EIO);
         failed.signal();
         let failed = Fence::from_fence(&failed);
-        let inputs = Inputs::new([&later, &failed]).unwrap().unwrap();
+        let inputs = Inputs::new([&later, &failed], None).unwrap().unwrap();
         assert_eq!(inputs.fences().len(), 2);
     }
 
@@ -1010,13 +1035,13 @@ mod inputs_tests {
         let done = independent(&contexts).unwrap();
         done.signal();
         let done = Fence::from_fence(&done);
-        assert!(Inputs::new(core::iter::once(&done)).unwrap().is_none());
+        assert!(Inputs::new(core::iter::once(&done), None).unwrap().is_none());
         let failed = independent(&contexts).unwrap();
         failed.set_error(EIO);
         failed.signal();
         let failed = Fence::from_fence(&failed);
         // A failed input keeps its status for the command to consume.
-        let inputs = Inputs::new([&done, &failed]).unwrap().unwrap();
+        let inputs = Inputs::new([&done, &failed], None).unwrap().unwrap();
         assert_eq!(inputs.fences().len(), 1);
         assert_eq!(inputs.fences()[0].raw(), failed.raw());
     }

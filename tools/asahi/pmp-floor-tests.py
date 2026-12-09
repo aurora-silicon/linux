@@ -113,6 +113,18 @@ static int busy(void)
 	CHECK(pmp_floor_cpu_pct(100, 1000, 140, 1030) == 0);	/* idle > wall */
 	CHECK(pmp_floor_cpu_pct(100, 1000, 90, 1030) == 0);	/* idle went back */
 	CHECK(pmp_floor_cpu_pct(100, 1000, 100, 1000) == 0);	/* no time */
+	/* Firmware and host use the architectural counter. Delivery can be late. */
+	CHECK(!pmp_floor_fw_span(500, 1500, 3001, 3000, 1000));
+	CHECK(!pmp_floor_fw_span(1500, 2500, 3001, 3000, 1000));
+	CHECK(!pmp_floor_fw_span(2500, 3500, 3501, 3000, 1000));
+	CHECK(!pmp_floor_fw_span(3000, 3500, 3400, 3000, 1000));
+	CHECK(!pmp_floor_fw_span(3000, 3000, 3001, 3000, 1000));
+	CHECK(pmp_floor_fw_span(3000, 3100, 3110, 3000, 1000) == 100);
+	CHECK(!pmp_floor_fw_live(3100, 100, 3099));
+	CHECK(pmp_floor_fw_live(3100, 100, 3199));
+	CHECK(!pmp_floor_fw_live(3100, 100, 3200));
+	CHECK(pmp_floor_fw_span(3000, 6000, 6100, 3000, 1000) == 1000);
+	CHECK(!pmp_floor_fw_live(6000, 1000, 8000));
 	/* Large counters above ULLONG_MAX / 100 must not overflow busy * 100. */
 	CHECK(pmp_floor_busy_pct(~0ULL - 1, ~0ULL) == 99);
 	CHECK(pmp_floor_busy_pct((~0ULL / 100) * 100, ~0ULL) == 99);
@@ -554,8 +566,13 @@ struct workqueue_struct { int unused; } wq_, *system_freezable_power_efficient_w
 struct delayed_work { bool pending; int cpu; };
 struct pmp_floor_idle { struct delayed_work work; void *f; };
 struct pmp_floor {
-	bool enabled, stopped, suspended, faulted;
+	bool enabled, stopped, suspended, faulted, primed;
+	unsigned long next_sample;
+	int lock;
+	bool fw_demand;
 	struct { bool raised; } gov;
+	unsigned int gpu_pct;
+	struct { unsigned int gpu_busy_pct; } cfg;
 	struct delayed_work work;
 	struct pmp_floor_idle *idle;
 	struct hlist_node hp_node;
@@ -563,6 +580,13 @@ struct pmp_floor {
 };
 static bool online[NCPU], read_locked, hotplug_held, registered;
 static int fired[NCPU], removes;
+static bool pmp_floor_fw_demand(struct pmp_floor *f) { return f->fw_demand; }
+static unsigned long jiffies, samples;
+#define time_after_eq(a, b) ((long)((a) - (b)) >= 0)
+static void mutex_lock(int *lock) { assert(!*lock); *lock = 1; }
+static void mutex_unlock(int *lock) { assert(*lock); *lock = 0; }
+static bool apple_sleep_pmp_sram_ok(void) { return true; }
+static void pmp_floor_sample(struct pmp_floor *f) { samples++; f->primed = true; }
 static void cpus_read_lock(void) { assert(!read_locked && !hotplug_held); read_locked = true; }
 static void cpus_read_unlock(void) { assert(read_locked); read_locked = false; }
 static bool cpu_online(unsigned int cpu) { assert(read_locked); return online[cpu]; }
@@ -585,6 +609,7 @@ def hotplug_checks():
     src = SRC.read_text()
     fns = ''.join(block(src, f) for f in ('static bool pmp_floor_cancel_idle(',
                                           'static void pmp_floor_queue(',
+                                          'static void pmp_floor_run(',
                                           'static int pmp_floor_cpu_online(',
                                           'static int pmp_floor_cpu_offline(',
                                           'static void pmp_floor_hp_remove('))
@@ -605,7 +630,35 @@ static void run_only(struct pmp_floor *f, unsigned int cpu)
 int main(void)
 {
 	struct pmp_floor_idle idle[NCPU] = {0};
-	struct pmp_floor f = { .enabled = true, .idle = idle, .hp_state = 7 };
+	struct pmp_floor f = { .enabled = true, .idle = idle, .hp_state = 7,
+		.cfg.gpu_busy_pct = 40 };
+	/* A qualifying first GPU sample needs another timed sample on idle CPUs. */
+	f.gpu_pct = 60;
+	jiffies = 30;
+	pmp_floor_run(&f);
+	assert(samples == 1 && f.work.pending);
+	pmp_floor_run(&f);
+	jiffies = 59;
+	pmp_floor_run(&f);
+	assert(samples == 1);
+	jiffies = 60;
+	pmp_floor_run(&f);
+	assert(samples == 2);
+	/* Early timed work sees the newest report even before a due sample. */
+	f.work.pending = false;
+	f.gpu_pct = 0;
+	f.fw_demand = true;
+	jiffies = 61;
+	pmp_floor_run(&f);
+	assert(samples == 2 && f.work.pending);
+	f.fw_demand = false;
+	pmp_floor_queue(&f);
+	assert(f.work.pending);
+	f.gpu_pct = 0;
+	/* A firmware report may have queued this timer concurrently. */
+	pmp_floor_queue(&f);
+	assert(f.work.pending);
+	f.work.pending = false;
 	registered = true;
 	online[0] = true;				/* CPU0 only, at admission */
 	pmp_floor_queue(&f);

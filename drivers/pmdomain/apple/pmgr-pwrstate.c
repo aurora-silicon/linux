@@ -724,15 +724,16 @@ static int apple_pmgr_ps_suspend_noirq(struct device *dev)
  * its own order. A domain someone else raised before the sleep, and still at that
  * target, stays theirs.
  */
-static int apple_pmgr_ps_resume_noirq(struct device *dev)
+/*
+ * Put the hardware back to genpd's view of the domain. With @lower, a domain genpd
+ * has off is power-gated too; without it only one genpd has on is brought up.
+ */
+static void apple_pmgr_ps_resync(struct device *dev, bool lower)
 {
 	struct apple_pmgr_ps *ps = dev_get_drvdata(dev);
 	unsigned long flags;
 	u32 reg;
 	int ret;
-
-	if (!pm_resume_via_firmware() || ps->firmware_owned)
-		return 0;
 
 	/*
 	 * The wake resets each word's minimum state with the rest, and probe is the only
@@ -752,13 +753,16 @@ static int apple_pmgr_ps_resume_noirq(struct device *dev)
 
 	if (ps->inherited_on || ps->auto_managed || ps->sleep_driver_owned ||
 	    apple_sleep_domain_is_down(dev->of_node))
-		return 0;
+		return;
 
 	spin_lock_irqsave(&ps->genpd.slock, flags);
 	ret = regmap_read(ps->regmap, ps->offset, &reg);
 	if (!ret) {
 		if (ps->genpd.status == GENPD_STATE_OFF) {
 			u32 target = FIELD_GET(APPLE_PMGR_PS_TARGET, reg);
+
+			if (!lower)
+				goto unlock;
 
 			/*
 			 * Lowering an AOP-raised audio domain here leaves the internal
@@ -777,9 +781,36 @@ static int apple_pmgr_ps_resume_noirq(struct device *dev)
 							auto_enable);
 		}
 	}
+unlock:
 	spin_unlock_irqrestore(&ps->genpd.slock, flags);
 	if (ret)
 		dev_err(dev, "PS %s: resync after sleep failed: %d\n", ps->genpd.name, ret);
+}
+
+static int apple_pmgr_ps_resume_noirq(struct device *dev)
+{
+	struct apple_pmgr_ps *ps = dev_get_drvdata(dev);
+
+	if (!pm_resume_via_firmware() || ps->firmware_owned)
+		return 0;
+	apple_pmgr_ps_resync(dev, true);
+
+	return 0;
+}
+
+/*
+ * Hibernation restore. genpd powers a domain on only when the image has it off, but
+ * the boot that loaded the image may have gated one the image has on: one whose
+ * devices it didn't bind, at its restore quiesce. A register block in it stalls the
+ * bus at the first access. Domains are suppliers of their consumers, so this runs
+ * before any consumer's restore callbacks. Nothing is gated here.
+ */
+static int apple_pmgr_ps_restore_noirq(struct device *dev)
+{
+	struct apple_pmgr_ps *ps = dev_get_drvdata(dev);
+
+	if (!ps->firmware_owned)
+		apple_pmgr_ps_resync(dev, false);
 
 	return 0;
 }
@@ -1895,7 +1926,12 @@ arch_initcall(apple_pmgr_ps_auto_init);
 
 static const struct dev_pm_ops apple_pmgr_ps_pm_ops = {
 	LATE_SYSTEM_SLEEP_PM_OPS(apple_pmgr_ps_suspend_late, apple_pmgr_ps_resume_early)
-	NOIRQ_SYSTEM_SLEEP_PM_OPS(apple_pmgr_ps_suspend_noirq, apple_pmgr_ps_resume_noirq)
+	.suspend_noirq = pm_sleep_ptr(apple_pmgr_ps_suspend_noirq),
+	.resume_noirq = pm_sleep_ptr(apple_pmgr_ps_resume_noirq),
+	.freeze_noirq = pm_sleep_ptr(apple_pmgr_ps_suspend_noirq),
+	.thaw_noirq = pm_sleep_ptr(apple_pmgr_ps_resume_noirq),
+	.poweroff_noirq = pm_sleep_ptr(apple_pmgr_ps_suspend_noirq),
+	.restore_noirq = pm_sleep_ptr(apple_pmgr_ps_restore_noirq),
 };
 
 static struct platform_driver apple_pmgr_ps_driver = {

@@ -54,6 +54,7 @@
 
 #include "afk.h"
 #include "dcp.h"
+#include "dcp-display-metadata.h"
 #include "dcp-sdr-edid.h"
 #include "dptx-service.h"
 #include "dptxep.h"
@@ -71,6 +72,7 @@
 #include "dcp-m4-frame.h"
 #include "dcp-m4-peer.h"
 #include "dcp-refresh.h"
+#include "iomfb_plane.h"
 #include "parser.h"
 #include "t8132_ext_drm.h"
 
@@ -261,10 +263,15 @@ struct iomfb_m4 {
 	struct dcp_m4_frame active_frame;
 	u64 flips, blanks, brightness_swaps;
 	/*
-	 * The internal panel's white-point adaptation (True Tone) in S31.32
-	 * two's complement (row-major), whether it differs from identity, and
-	 * whether set_matrix (A423) is due.
+	 * The two matrices the panel's set_matrix (A423, location 9) carries as
+	 * one: the CRTC's colour matrix in the firmware's two's complement
+	 * Q32.32 and whether the CRTC ever asked for one (until then the
+	 * firmware keeps its own), and the white-point adaptation (True Tone)
+	 * in S31.32 two's complement and whether it differs from identity, all
+	 * row-major; and whether a change to either is still to be sent.
 	 */
+	u64 ctm[9];
+	bool ctm_set, ctm_pending;
 	struct work_struct adapt_work;
 	s64 adapt[9];
 	bool adapt_active, adapt_pending;
@@ -331,6 +338,8 @@ struct iomfb_m4 {
 	const struct drm_edid *ext_edid;
 	int ext_edid_link_gen;
 	unsigned int ext_edid_avserv_gen;
+	/* The primaries its frames carry, see iomfb_m4_ext_edid_published() */
+	u8 ext_colorspace;
 	/*
 	 * The sink generation, which a released route moves on (words received
 	 * before carry the old one and publish nothing); whether a
@@ -1022,9 +1031,14 @@ struct dcp_m4_runtime {
 	int queue_gen[32];
 	/* ... and the PM epoch it was received in (ext_pm_epoch) */
 	int queue_pm[32];
+	/* ... and the monotonic arrival timestamp of each queued word */
+	ktime_t queue_ts[32];
 	/* ... of the word last taken, and of the callback being handled */
 	int word_gen, cb_gen;
 	int word_pm, cb_pm;
+	ktime_t word_ts, cb_ts;
+	/* When the last panel swap's D590 came in; iomfb_m4_swap() clears it first */
+	ktime_t swap_done_ts;
 	/*
 	 * Host calls of our own (not remote: not made inside an async callback)
 	 * outstanding, and the PM epoch the innermost one was sent in
@@ -1188,11 +1202,13 @@ static void dcp_m4_runtime_receive(struct iomfb_m4 *dcp, u64 word)
 		dcp->error = ret = -ENOSPC;
 		dcp->ready = false;
 	} else {
-		r->queue_pm[(r->head + r->count) % ARRAY_SIZE(r->queue)] =
-			atomic_read(&dcp->ext_pm_epoch);
-		r->queue_gen[(r->head + r->count) % ARRAY_SIZE(r->queue)] =
-			atomic_read(&dcp->ext_sink_gen);
-		r->queue[(r->head + r->count++) % ARRAY_SIZE(r->queue)] = word;
+		unsigned int tail = (r->head + r->count) % ARRAY_SIZE(r->queue);
+
+		r->queue_pm[tail] = atomic_read(&dcp->ext_pm_epoch);
+		r->queue_gen[tail] = atomic_read(&dcp->ext_sink_gen);
+		r->queue_ts[tail] = ktime_get();
+		r->queue[tail] = word;
+		r->count++;
 		complete(&r->received);
 	}
 	spin_unlock_irqrestore(&dcp->state_lock, flags);
@@ -1222,9 +1238,13 @@ static int dcp_m4_runtime_next(struct dcp_m4_runtime *r, u64 *word, bool wait)
 	spin_lock_irqsave(&dcp->state_lock, flags);
 	ret = dcp->error ? dcp->error : !r->count ? -EPROTO : 0;
 	if (!ret) {
-		r->word_gen = r->queue_gen[r->head % ARRAY_SIZE(r->queue)];
-		r->word_pm = r->queue_pm[r->head % ARRAY_SIZE(r->queue)];
-		*word = r->queue[r->head++ % ARRAY_SIZE(r->queue)];
+		unsigned int idx = r->head % ARRAY_SIZE(r->queue);
+
+		r->word_gen = r->queue_gen[idx];
+		r->word_pm = r->queue_pm[idx];
+		r->word_ts = r->queue_ts[idx];
+		*word = r->queue[idx];
+		r->head++;
 		r->count--;
 	}
 	spin_unlock_irqrestore(&dcp->state_lock, flags);
@@ -1466,8 +1486,12 @@ static int dcp_m4_runtime_swap_done(void *cookie, u32 id)
 	struct dcp_m4_ext_done done = r->ext_done;
 	int ret, i, slot;
 
-	if (!r->dcp->external)
-		return dcp_m4_swap_record_done(&r->swap, id);
+	if (!r->dcp->external) {
+		ret = dcp_m4_swap_record_done(&r->swap, id);
+		if (!ret)
+			r->swap_done_ts = r->cb_ts;
+		return ret;
+	}
 	r->ext_done.valid = false;
 	/* Its payload unread: shown, and no earlier swap named. */
 	if (!done.valid)
@@ -2060,6 +2084,7 @@ static int dcp_m4_runtime_callback(struct dcp_m4_runtime *r, u64 word)
 	u64 ack;
 	const char *stage = "offset";
 	int ret, offset, gen, pm;
+	ktime_t ts;
 
 	dma_rmb();
 	ret = dcp_m4_callback_begin(&dcp->transaction, dcp->rpc, DCP_M4_RPC_SIZE, word, &packet);
@@ -2100,11 +2125,13 @@ static int dcp_m4_runtime_callback(struct dcp_m4_runtime *r, u64 word)
 		dev_dbg(dcp->dev, "Flagged D006 header=%12ph null-byte=%02x; ACK route=342\n",
 			 (u8 *)dcp->rpc + offset, input[80]);
 	stage = "dispatch";
-	/* This callback's word's sink generation, across nested calls. */
+	/* This callback's word's metadata, across nested calls. */
 	gen = r->cb_gen;
 	pm = r->cb_pm;
+	ts = r->cb_ts;
 	r->cb_gen = r->word_gen;
 	r->cb_pm = r->word_pm;
+	r->cb_ts = r->word_ts;
 	ret = -ENOENT;
 	if (dcp->external)
 		ret = dcp_m4_external_callback(r, packet.tag, packet.remote, snapshot,
@@ -2116,6 +2143,7 @@ static int dcp_m4_runtime_callback(struct dcp_m4_runtime *r, u64 word)
 					       input + packet.input_size, packet.output_size);
 	r->cb_gen = gen;
 	r->cb_pm = pm;
+	r->cb_ts = ts;
 	kfree(snapshot);
 	if (ret)
 		goto failed;
@@ -2431,6 +2459,9 @@ static int dcp_m4_runtime_swap_full(struct dcp_m4_runtime *r, bool primary,
 	if (!ret)
 		ret = dcp_m4_swap_encode_on(input, DCP_M4_SWAP_SIZE, id, primary, frame, upper,
 					    keep, brightness_change, nits, check, width, height);
+	if (!ret && ext)
+		dcp_m4_swap_set_colorspace(input, primary && frame, upper,
+					   READ_ONCE(dcp->ext_colorspace));
 	if (!ret && intent)
 		dcp_m4_swap_set_intent(input, intent, surface_id);
 	/*
@@ -3691,6 +3722,22 @@ const struct drm_edid *iomfb_m4_ext_edid(struct apple_dcp *owner)
 }
 
 /*
+ * The firmware converts a frame from the primaries it is tagged with to the
+ * sink's, and reads an untagged frame as sRGB. A compositor draws in the gamut
+ * of the EDID the connector publishes, so a Display P3 one's frames are tagged
+ * Display P3, as the panel's are, and any other's stay untagged.
+ */
+void iomfb_m4_ext_edid_published(struct apple_dcp *owner, const struct edid *edid)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+	bool p3 = edid && dcp_edid_has_color_space(edid, dcp_color_space_lookup("display-p3"));
+
+	if (dcp && dcp->external)
+		WRITE_ONCE(dcp->ext_colorspace,
+			   p3 ? DCP_COLORSPACE_P3_D65 : DCP_COLORSPACE_UNSPECIFIED);
+}
+
+/*
  * An adopted external DCP whose IOMFB session opened (A401, open, drain
  * and a healthy runtime) and has not failed since. Lock-free: the runtime is
  * published once and the session is retained until reboot.
@@ -3801,6 +3848,8 @@ static int iomfb_m4_swap(struct iomfb_m4 *dcp, const struct dcp_m4_frame *frame)
 		prepared = dcp_backlight_prepare(dcp->owner, true, &present);
 	if (prepared && prepared != -EALREADY && prepared != -ENODATA)
 		return prepared;
+	/* Only this swap's own D590 sets it again (dcp_m4_runtime_swap_done()). */
+	dcp->runtime->swap_done_ts = 0;
 	ret = dcp_m4_runtime_swap_brightness(dcp->runtime, frame,
 					    !prepared, present.nits);
 	if (!prepared)
@@ -3813,34 +3862,121 @@ static s64 iomfb_m4_adapt_clamp(s64 v)
 	return clamp_t(s64, v, -(4LL << 32), 4LL << 32);
 }
 
+/* The firmware may have lost the panel's matrix: the next send carries it again. */
+static void iomfb_m4_matrix_lost(struct iomfb_m4 *dcp)
+{
+	if (dcp->ctm_set)
+		dcp->ctm_pending = true;
+	if (dcp->adapt_active)
+		dcp->adapt_pending = true;
+}
+
 /*
- * Send the pending panel white-point adaptation matrix: set_matrix (A423) at
- * location 9, as iomfb_v26_6.c does. A refused matrix leaves the previous one
- * in place and frames go on; only a transport failure, which has failed the
- * session, is returned.
+ * The one matrix the panel takes: the white-point adaptation applied after the
+ * CRTC's colour matrix, adapt x ctm. The colour matrix is clamped to [-4.0,
+ * +4.0] as the adaptation is, so that each Q32.32 product, taken as a high and
+ * a low half, stays within s64; with either matrix the identity, the other one
+ * goes out unchanged.
  */
-static int iomfb_m4_send_adaptation(struct iomfb_m4 *dcp)
+static void iomfb_m4_matrix(const struct iomfb_m4 *dcp, u64 out[9])
+{
+	s64 c[9];
+	unsigned int i, j, k;
+
+	for (i = 0; i < 9; i++)
+		c[i] = dcp->ctm_set ? iomfb_m4_adapt_clamp((s64)dcp->ctm[i]) :
+				      (i % 4 == 0) ? 1LL << 32 : 0;
+	for (i = 0; i < 3; i++) {
+		for (j = 0; j < 3; j++) {
+			s64 sum = 0;
+
+			for (k = 0; k < 3; k++) {
+				s64 a = dcp->adapt[3 * i + k], v = c[3 * k + j];
+
+				sum += ((a * (v >> 16)) >> 16) + ((a * (v & 0xffff)) >> 32);
+			}
+			out[3 * i + j] = (u64)sum;
+		}
+	}
+}
+
+/*
+ * Send the panel's pending matrix: set_matrix (A423) at location 9, as
+ * iomfb_v26_6.c does, before the swap that is to show it or, for an adaptation
+ * alone, live. A refused matrix leaves the previous one in place and frames go
+ * on; only a transport failure, which has failed the session, is returned.
+ */
+static int iomfb_m4_send_matrix(struct iomfb_m4 *dcp)
 {
 	struct iomfb_set_matrix_req req = { .location = 9 };
 	struct iomfb_set_matrix_resp resp = {};
-	unsigned int i;
 	int ret;
 
 	lockdep_assert_held(&dcp->lock);
-	if (!dcp->adapt_pending)
+	if (!dcp->ctm_pending && !dcp->adapt_pending)
 		return 0;
-	for (i = 0; i < ARRAY_SIZE(req.matrix); i++)
-		req.matrix[i] = (u64)dcp->adapt[i];
+	iomfb_m4_matrix(dcp, req.matrix);
 	ret = dcp_m4_runtime_call(dcp->runtime, 423, false, &req, sizeof(req),
 				  &resp, sizeof(resp));
 	if (ret)
 		return ret;
+	dcp->ctm_pending = false;
 	dcp->adapt_pending = false;
 	if (resp.ret)
-		dev_warn_ratelimited(dcp->dev,
-				     "panel adaptation matrix not applied (status %u)\n",
+		dev_warn_ratelimited(dcp->dev, "colour matrix not applied (status %u)\n",
 				     resp.ret);
 	return 0;
+}
+
+bool iomfb_m4_has_ctm(struct apple_dcp *owner)
+{
+	return owner->v26_6 && !owner->v26_6->external;
+}
+
+/*
+ * The CRTC's colour matrix as of a commit (NULL: none), for the commit's own
+ * frame or, with @present, for the frame on screen presented again. Nothing is
+ * sent until the CRTC first has a matrix, nor for an unchanged one. When it
+ * presents the frame again, *@presented (if given) gets the time that swap
+ * completed (its D590); it is left as it is when no swap is sent or it fails.
+ */
+int iomfb_m4_set_ctm(struct apple_dcp *owner, const struct drm_color_ctm *ctm,
+		     bool present, ktime_t *presented)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+	u64 fw[9];
+	int ret = 0;
+
+	if (!dcp || dcp->external || !dcp->runtime)
+		return 0;
+	dcp_ctm_to_fw(fw, ctm);
+	mutex_lock(&dcp->lock);
+	if (!ctm && !dcp->ctm_set)
+		goto out;
+	if (!dcp->ctm_set || memcmp(fw, dcp->ctm, sizeof(fw))) {
+		memcpy(dcp->ctm, fw, sizeof(fw));
+		dcp->ctm_set = true;
+		dcp->ctm_pending = true;
+	}
+	/* Blanked or powered down: the frame that powers it up sends it. */
+	if (!present || !dcp->ctm_pending || !dcp->active_frame.dva || dcp->display_off ||
+	    dcp->gated || dcp->powered_off)
+		goto out;
+	ret = dcp_m4_runtime_live(dcp->runtime);
+	if (!ret)
+		ret = iomfb_m4_send_matrix(dcp);
+	if (!ret)
+		ret = iomfb_m4_swap(dcp, &dcp->active_frame);
+	if (ret) {
+		dcp_m4_failed(dcp, ret);
+	} else {
+		if (presented)
+			*presented = dcp->runtime->swap_done_ts ?: ktime_get();
+		iomfb_m4_idle_cache_kick(dcp);
+	}
+out:
+	mutex_unlock(&dcp->lock);
+	return ret;
 }
 
 static void iomfb_m4_adapt_work(struct work_struct *work)
@@ -3859,7 +3995,7 @@ static void iomfb_m4_adapt_work(struct work_struct *work)
 		goto out;
 	ret = dcp_m4_runtime_live(dcp->runtime);
 	if (!ret)
-		iomfb_m4_send_adaptation(dcp);
+		iomfb_m4_send_matrix(dcp);
 out:
 	mutex_unlock(&dcp->lock);
 }
@@ -3989,9 +4125,13 @@ static const struct attribute_group iomfb_m4_adapt_group = {
 	.attrs = iomfb_m4_adapt_attrs,
 };
 
-/* As iomfb_m4_present(), @dst_y panel rows down: a notch-free frame. */
+/*
+ * As iomfb_m4_present(), @dst_y panel rows down: a notch-free frame. *@presented
+ * (if given) gets the time the frame's swap completed (its D590); it is left as
+ * it is when the frame is not shown.
+ */
 int iomfb_m4_present_at(struct apple_dcp *owner, struct drm_framebuffer *fb,
-			dma_addr_t dva, size_t mapped, u32 dst_y)
+			dma_addr_t dva, size_t mapped, u32 dst_y, ktime_t *presented)
 {
 	struct iomfb_m4 *dcp = owner->v26_6;
 	struct drm_framebuffer *retire = NULL;
@@ -4033,8 +4173,8 @@ int iomfb_m4_present_at(struct apple_dcp *owner, struct drm_framebuffer *fb,
 	}
 	if (ret)
 		goto out;
-	/* A pending panel adaptation matrix goes out before the frame it shows with. */
-	ret = iomfb_m4_send_adaptation(dcp);
+	/* The panel's matrix goes out before the frame it is to be seen with. */
+	ret = iomfb_m4_send_matrix(dcp);
 	if (ret)
 		goto out;
 	/* Keep the source before the first work descriptor can become visible. */
@@ -4046,6 +4186,8 @@ int iomfb_m4_present_at(struct apple_dcp *owner, struct drm_framebuffer *fb,
 		dcp_m4_failed(dcp, ret);
 		goto out;
 	}
+	if (presented)
+		*presented = dcp->runtime->swap_done_ts ?: ktime_get();
 	retire = dcp->active_fb;
 	dcp->active_fb = fb;
 	dcp->active_frame = frame;
@@ -4061,7 +4203,7 @@ out:
 int iomfb_m4_present(struct apple_dcp *owner, struct drm_framebuffer *fb,
 		     dma_addr_t dva, size_t mapped)
 {
-	return iomfb_m4_present_at(owner, fb, dva, mapped, 0);
+	return iomfb_m4_present_at(owner, fb, dva, mapped, 0, NULL);
 }
 
 int iomfb_m4_blank(struct apple_dcp *owner)
@@ -4147,9 +4289,9 @@ static int dcp_m4_set_power_state(struct iomfb_m4 *dcp, bool on)
 		ret = -EIO;
 		dcp_m4_failed(dcp, ret);
 	}
-	/* The firmware may lose the adaptation matrix with the display off. */
-	if (!ret && !on && dcp->adapt_active)
-		dcp->adapt_pending = true;
+	/* The firmware may lose the panel's matrix with the display off. */
+	if (!ret && !on)
+		iomfb_m4_matrix_lost(dcp);
 	/* A display powered back up starts outside the idle cache. */
 	if (!ret && on) {
 		dcp->runtime->idle_state = 0;
@@ -4336,8 +4478,7 @@ static int iomfb_m4_power_ungate(struct iomfb_m4 *dcp)
 	if (ret)
 		goto fail;
 	WRITE_ONCE(dcp->gated, false);
-	if (dcp->adapt_active)
-		dcp->adapt_pending = true;
+	iomfb_m4_matrix_lost(dcp);
 
 	step = "A414";
 	ret = dcp_m4_runtime_call(r, 414, false, prepare, sizeof(prepare),
@@ -4395,8 +4536,9 @@ static_assert(sizeof(struct dcp_m4_mode_info_req) == 0x7c);
  * The colour element of a timing: RGB with the SDR gamma EOTF, not virtual,
  * not unsafe for the timing, at 8 bpc if the timing lists it as needing DSC;
  * the lowest depth offered (8 bpc if there is one); at that depth one that
- * needs no DSC over one that does, then sRGB/BT.709 colorimetry and full
- * range over others, then the higher score. Never PQ or HLG.
+ * needs no DSC over one that does, then Default RGB colorimetry (the sink's
+ * native gamut) over sRGB/BT.709 over others, then full range, then the higher
+ * score. Never PQ or HLG.
  */
 struct dcp_m4_ext_pick {
 	struct dcp_color_element best;
@@ -4405,9 +4547,14 @@ struct dcp_m4_ext_pick {
 
 static unsigned int dcp_m4_ext_color_rank(const struct dcp_color_element *e)
 {
-	return (e->colorimetry == DCP_COLORIMETRY_SRGB ||
-		e->colorimetry == DCP_COLORIMETRY_BT709 ? 2 : 0) +
-	       (e->range == DCP_COLOR_YCBCR_RANGE_FULL ? 1 : 0);
+	unsigned int space = 0;
+
+	if (e->colorimetry == DCP_COLORIMETRY_RGB)
+		space = 4;
+	else if (e->colorimetry == DCP_COLORIMETRY_SRGB ||
+		 e->colorimetry == DCP_COLORIMETRY_BT709)
+		space = 2;
+	return space + (e->range == DCP_COLOR_YCBCR_RANGE_FULL ? 1 : 0);
 }
 
 static void dcp_m4_ext_pick_color(void *data, const struct dcp_color_element *e)
@@ -7160,8 +7307,7 @@ int iomfb_m4_resume(struct apple_dcp *owner)
 		ret = dcp_m4_set_power_state(dcp, true);
 		if (!ret) {
 			dcp->powered_off = false;
-			if (dcp->adapt_active)
-				dcp->adapt_pending = true;
+			iomfb_m4_matrix_lost(dcp);
 		}
 	} else {
 		ret = dcp_m4_runtime_health(dcp->runtime);

@@ -60,7 +60,13 @@ def show(ref, path):
 
 def extract_body(source):
     start = source.index('#define APPLE_WDT_WD0_CUR_TIME')
-    end = source.index('static DEFINE_SIMPLE_DEV_PM_OPS')
+    for marker in ('static const struct dev_pm_ops apple_wdt_pm_ops',
+                   'static DEFINE_SIMPLE_DEV_PM_OPS'):
+        if marker in source:
+            end = source.index(marker)
+            break
+    else:
+        raise ValueError('apple_wdt.c: no PM ops table')
     return source[start:end]
 
 
@@ -103,6 +109,7 @@ def apply_mutation(body, t6050_helpers, mutation):
         return body.replace(needle, '\t/* omitted IRQ_STATUS clear */'), t6050_helpers
     if mutation == 'reconfig-before-bark':
         old = ('\twritel_relaxed(0, wdt->regs + APPLE_WDT_WD2_CTRL);\n'
+               '\t(void)readl(wdt->regs + APPLE_WDT_WD2_CTRL);\n'
                '\twritel_relaxed(U32_MAX, wdt->regs + APPLE_WDT_WD2_BITE_TIME);\n'
                '\twritel_relaxed(0, wdt->regs + APPLE_WDT_WD2_CUR_TIME);\n'
                '\twritel_relaxed(bark_ticks, wdt->regs + APPLE_WDT_WD2_BARK_TIME);\n'
@@ -114,6 +121,7 @@ def apply_mutation(body, t6050_helpers, mutation):
             raise SystemExit(f'mutation {mutation}: target pattern not found')
         new = ('\tapple_wdt_enable_reconfig(wdt);\n'
                '\twritel_relaxed(0, wdt->regs + APPLE_WDT_WD2_CTRL);\n'
+               '\t(void)readl(wdt->regs + APPLE_WDT_WD2_CTRL);\n'
                '\twritel_relaxed(U32_MAX, wdt->regs + APPLE_WDT_WD2_BITE_TIME);\n'
                '\twritel_relaxed(0, wdt->regs + APPLE_WDT_WD2_CUR_TIME);\n'
                '\twritel_relaxed(bark_ticks, wdt->regs + APPLE_WDT_WD2_BARK_TIME);\n'
@@ -147,21 +155,19 @@ def apply_mutation(body, t6050_helpers, mutation):
                           '\t}\n' + reg_block + '\treturn 0;')
         return mut, t6050_helpers
     if mutation == 'hwrunning-after-arm':
-        old = ('\t\t\tset_bit(WDOG_HW_RUNNING, &wdt->wdd.status);\n'
-               '\t\t\tapple_wdt_wd2_arm(wdt,\n'
-               '\t\t\t\t\t  apple_wdt_timeout_ticks(wdt, wdt->wdd.timeout));')
+        old = ('\t\t\t\tset_bit(WDOG_HW_RUNNING, &wdt->wdd.status);\n'
+               '\t\t\t\tapple_wdt_wd2_arm(wdt, apple_wdt_timeout_ticks(wdt, s));')
         if old not in body:
             raise SystemExit(f'mutation {mutation}: target pattern not found')
-        new = ('\t\t\tapple_wdt_wd2_arm(wdt,\n'
-               '\t\t\t\t\t  apple_wdt_timeout_ticks(wdt, wdt->wdd.timeout));\n'
-               '\t\t\tset_bit(WDOG_HW_RUNNING, &wdt->wdd.status);')
+        new = ('\t\t\t\tapple_wdt_wd2_arm(wdt, apple_wdt_timeout_ticks(wdt, s));\n'
+               '\t\t\t\tset_bit(WDOG_HW_RUNNING, &wdt->wdd.status);')
         return body.replace(old, new), t6050_helpers
     if mutation == 'no-wd1-adopt':
-        old = ('\t\tarmed = (wd1_ctrl & APPLE_WDT_CTRL_RESET_EN) ||\n'
-               '\t\t\t(wd2_ctrl & (APPLE_WDT_CTRL_IRQ_EN | APPLE_WDT_CTRL_RESET_EN));')
+        old = ('\t\t\tarmed = (wd1_ctrl & APPLE_WDT_CTRL_RESET_EN) ||\n'
+               '\t\t\t\t(wd2_ctrl & (APPLE_WDT_CTRL_IRQ_EN | APPLE_WDT_CTRL_RESET_EN));')
         if old not in body:
             raise SystemExit(f'mutation {mutation}: target pattern not found')
-        new = '\t\tarmed = !!(wd2_ctrl & (APPLE_WDT_CTRL_IRQ_EN | APPLE_WDT_CTRL_RESET_EN));'
+        new = '\t\t\tarmed = !!(wd2_ctrl & (APPLE_WDT_CTRL_IRQ_EN | APPLE_WDT_CTRL_RESET_EN));'
         return body.replace(old, new), t6050_helpers
     if mutation == 'no-t6050-wake-restore':
         old = ('\tif (s->aon_wdt_marked) {\n'
@@ -224,6 +230,32 @@ static inline void set_bit(unsigned int nr, volatile unsigned long *addr)
 static inline bool test_bit(unsigned int nr, const volatile unsigned long *addr)
 {
 	return (*addr & (1UL << nr)) != 0;
+}
+
+static inline void clear_bit(unsigned int nr, volatile unsigned long *addr)
+{
+	*addr &= ~(1UL << nr);
+}
+
+#define module_param(name, type, perm) _Static_assert(1, #name)
+#define MODULE_PARM_DESC(name, desc) _Static_assert(1, desc)
+
+/* The hibernation backstop's timebase; no control here enters a hibernation. */
+static u32 mock_timer_rate = 24000000;
+static u64 mock_counter;
+static long long mock_boottime;
+static inline u32 arch_timer_get_rate(void) { return mock_timer_rate; }
+static inline u64 arch_timer_read_counter(void) { return mock_counter; }
+static inline long long ktime_get_boottime_seconds(void) { return mock_boottime; }
+
+struct hibernation_backstop {
+	int (*arm)(void);
+	void (*disarm)(void);
+};
+static const struct hibernation_backstop *mock_backstop;
+static inline void hibernation_set_backstop(const struct hibernation_backstop *b)
+{
+	mock_backstop = b;
 }
 
 static inline bool IS_ERR(const void *ptr)
@@ -549,6 +581,8 @@ static bool apple_sleep_wdt_active(struct device *dev)
 
 #define dev_warn(dev, fmt, ...) do { mock_warns++; } while (0)
 #define dev_info(dev, fmt, ...) do { mock_infos++; } while (0)
+#define pr_info(fmt, ...) do { (void)sizeof(printf(fmt, ##__VA_ARGS__)); } while (0)
+#define pr_err(fmt, ...) do { mock_warns++; } while (0)
 '''
 
 T6050_PRELUDE = r'''
@@ -744,9 +778,12 @@ int main(void)
 	assert(wdd->ops->get_timeleft(wdd) == 60u);
 	assert(mmio_regs[0x2c / 4] == 0);
 	teardown_pdev(&pdev);
-	assert(teardown_order_len == 2);
+	/* The watchdog, then the hibernation backstop, then the sleep handoff */
+	assert(teardown_order_len == 3);
 	assert(teardown_order[0] == DEVM_WDT);
 	assert(teardown_order[1] == DEVM_ACTION);
+	assert(teardown_order[2] == DEVM_ACTION);
+	assert(mock_backstop == NULL);
 	assert(mock_sleep_owner == NULL);
 
 	/*
@@ -792,8 +829,10 @@ int main(void)
 	/* 3. Simple-reconfig WD2: probe clears armed WD1 and safely takes over hazardous WD2 */
 	reset_hw(true, 24000000UL, false);
 	mock_dt_timeout = 20; /* verify watchdog_init_timeout() runs before takeover */
+	/* A running WD2 bark is adopted as the restore backstop; keep the DT timeout here. */
+	hibernation_restore_timeout = 0;
 	expect_hw_running_before_wd2_write = true;
-	reconfig_reg = 0x000000a5u; /* unrelated bits must be preserved */
+	reconfig_reg = 0x000001a5u; /* bits 8+ must be preserved, the low byte is replaced */
 	mmio_regs[0x1c / 4] = BIT(2); /* legacy WD1 armed before probe */
 	mmio_regs[0x20 / 4] = 500u; /* hazardous: CUR >= BARK */
 	mmio_regs[0x24 / 4] = 1000u; /* stale short WD2_BITE */
@@ -803,10 +842,11 @@ int main(void)
 	expect_hw_running_before_wd2_write = false;
 	wdd = registered_wdd;
 	assert(mock_sleep_reg_res == &mock_wdt_res);
-	assert(mock_infos == 2); /* both legacy WD1 and WD2 RESET_EN takeover logged */
+	assert(mock_infos == 3); /* WD1 and WD2 RESET_EN takeover, and the running WD2 adopted as the restore backstop */
 	assert(mmio_regs[0x1c / 4] == 0); /* WD1 cleared */
 	assert(watchdog_hw_running(wdd));
-	assert(reconfig_reg == 0x00000095u);
+	assert(reconfig_reg == 0x00000118u);
+	hibernation_restore_timeout = APPLE_WDT_HIBERNATION_RESTORE_TIMEOUT_DEFAULT;
 	assert(mmio_regs[0x24 / 4] == U32_MAX);
 	assert(mmio_regs[0x2c / 4] == BIT(0));
 	assert(mmio_regs[0x28 / 4] == 20u * 24000000u);
@@ -819,7 +859,7 @@ int main(void)
 		int i_cur = find_write(false, 0x20, 0, i_bite);
 		int i_bark = find_write(false, 0x28, 20u * 24000000u, i_cur);
 		int i_clr = find_write(false, 0x2c, BIT(1), i_bark);
-		int i_reconfig = find_write(true, 0x2c, 0x00000095u, i_clr);
+		int i_reconfig = find_write(true, 0x2c, 0x00000118u, i_clr);
 		int i_en = find_write(false, 0x2c, BIT(0), i_reconfig);
 		assert(i_stop >= 0 && i_bite > i_stop && i_cur > i_bite && i_bark > i_cur);
 		assert(i_clr > i_bark && i_reconfig > i_clr && i_en > i_reconfig);
@@ -853,7 +893,7 @@ int main(void)
 	reconfig_reg = 0;
 	write_log_len = 0;
 	assert(apple_wdt_resume(&pdev.dev) == 0);
-	assert(reconfig_reg == BIT(4));
+	assert(reconfig_reg == (APPLE_WDT_RECONFIG_NO_AWL | APPLE_WDT_RECONFIG_WD2));
 	assert(mmio_regs[0x24 / 4] == U32_MAX);
 	assert(mmio_regs[0x28 / 4] == 15u * 24000000u);
 	assert(mmio_regs[0x20 / 4] == 0);
@@ -864,7 +904,7 @@ int main(void)
 		int i_cur = find_write(false, 0x20, 0, i_bite);
 		int i_bark = find_write(false, 0x28, 15u * 24000000u, i_cur);
 		int i_clr = find_write(false, 0x2c, BIT(1), i_bark);
-		int i_reconfig = find_write(true, 0x2c, BIT(4), i_clr);
+		int i_reconfig = find_write(true, 0x2c, APPLE_WDT_RECONFIG_NO_AWL | APPLE_WDT_RECONFIG_WD2, i_clr);
 		int i_en = find_write(false, 0x2c, BIT(0), i_reconfig);
 		assert(i_stop >= 0 && i_bite > i_stop && i_cur > i_bite && i_bark > i_cur);
 		assert(i_clr > i_bark && i_reconfig > i_clr && i_en > i_reconfig);
@@ -894,7 +934,7 @@ int main(void)
 	mmio_regs[0x2c / 4] = 0;
 	mock_sleep_restore(mock_sleep_data);
 	mock_sleep_active = false;
-	assert(reconfig_reg == BIT(4));
+	assert(reconfig_reg == (APPLE_WDT_RECONFIG_NO_AWL | APPLE_WDT_RECONFIG_WD2));
 	assert(mmio_regs[0x24 / 4] == U32_MAX);
 	assert(mmio_regs[0x28 / 4] == 15u * 24000000u);
 	assert(mmio_regs[0x20 / 4] == 0);
@@ -931,7 +971,7 @@ int main(void)
 	mdelay_total_ms = 0;
 	write_log_len = 0;
 	assert(wdd->ops->restart(wdd, 0, NULL) == 0);
-	assert(reconfig_reg == BIT(4));
+	assert(reconfig_reg == (APPLE_WDT_RECONFIG_NO_AWL | APPLE_WDT_RECONFIG_WD2));
 	assert(mmio_regs[0x24 / 4] == U32_MAX);
 	assert(mmio_regs[0x28 / 4] == 24000000u * 40u / 1000u);
 	assert(mmio_regs[0x2c / 4] == BIT(0));
@@ -943,16 +983,18 @@ int main(void)
 		int i_cur = find_write(false, 0x20, 0, i_bite);
 		int i_bark = find_write(false, 0x28, 24000000u * 40u / 1000u, i_cur);
 		int i_clr = find_write(false, 0x2c, BIT(1), i_bark);
-		int i_reconfig = find_write(true, 0x2c, BIT(4), i_clr);
+		int i_reconfig = find_write(true, 0x2c, APPLE_WDT_RECONFIG_NO_AWL | APPLE_WDT_RECONFIG_WD2, i_clr);
 		int i_en = find_write(false, 0x2c, BIT(0), i_reconfig);
 		assert(i_stop >= 0 && i_bite > i_stop && i_cur > i_bite && i_bark > i_cur);
 		assert(i_clr > i_bark && i_reconfig > i_clr && i_en > i_reconfig);
 	}
 	teardown_pdev(&pdev);
-	/* Verify devm unwinds watchdog before sleep handoff */
-	assert(teardown_order_len == 2);
+	/* Verify devm unwinds watchdog, then the hibernation backstop, then the sleep handoff */
+	assert(teardown_order_len == 3);
 	assert(teardown_order[0] == DEVM_WDT);
 	assert(teardown_order[1] == DEVM_ACTION);
+	assert(teardown_order[2] == DEVM_ACTION);
+	assert(mock_backstop == NULL);
 	assert(mock_sleep_restore == NULL);
 
 	/* 7b. Pre-probe legacy WD1 alone is adopted as WD2 simple-reconfig with HW_RUNNING */
@@ -965,7 +1007,7 @@ int main(void)
 	assert(mock_infos == 1);
 	assert(mmio_regs[0x1c / 4] == 0);
 	assert(watchdog_hw_running(wdd));
-	assert(reconfig_reg == BIT(4));
+	assert(reconfig_reg == (APPLE_WDT_RECONFIG_NO_AWL | APPLE_WDT_RECONFIG_WD2));
 	assert(mmio_regs[0x24 / 4] == U32_MAX);
 	assert(mmio_regs[0x28 / 4] == 30u * 24000000u);
 	assert(mmio_regs[0x2c / 4] == BIT(0));
@@ -980,7 +1022,7 @@ int main(void)
 	wdd = registered_wdd;
 	assert(mock_infos == 1);
 	assert(watchdog_hw_running(wdd));
-	assert(reconfig_reg == BIT(4));
+	assert(reconfig_reg == (APPLE_WDT_RECONFIG_NO_AWL | APPLE_WDT_RECONFIG_WD2));
 	assert(mmio_regs[0x2c / 4] == BIT(0));
 	teardown_pdev(&pdev);
 
@@ -1010,7 +1052,7 @@ int main(void)
 	wdd = registered_wdd;
 	assert(!watchdog_hw_running(wdd));
 	assert(mmio_regs[0x1c / 4] == 0);
-	assert(reconfig_reg == BIT(4));
+	assert(reconfig_reg == (APPLE_WDT_RECONFIG_NO_AWL | APPLE_WDT_RECONFIG_WD2));
 	assert(mmio_regs[0x24 / 4] == U32_MAX);
 	assert(mmio_regs[0x28 / 4] == (U32_MAX / 24000000u) * 24000000u);
 	assert(mmio_regs[0x2c / 4] == BIT(0));
@@ -1099,6 +1141,13 @@ def main():
         body, t6050_helpers = apply_mutation(body, t6050_helpers, args.mutation)
         t6050_part = T6050_PRELUDE + t6050_helpers
 
+    if args.old_ref:
+        # Older drivers have no restore backstop or low-byte policy; the controls still compile.
+        body += ('\n#ifndef APPLE_WDT_RECONFIG_NO_AWL\n#define APPLE_WDT_RECONFIG_NO_AWL BIT(3)\n'
+                 '#define APPLE_WDT_RECONFIG_WD2 BIT(4)\n#endif\n')
+        if 'hibernation_restore_timeout' not in body:
+            body += ('static unsigned int hibernation_restore_timeout;\n'
+                     '#define APPLE_WDT_HIBERNATION_RESTORE_TIMEOUT_DEFAULT 0\n')
     code = PREFIX + body + t6050_part + MAIN
 
     def run(out):

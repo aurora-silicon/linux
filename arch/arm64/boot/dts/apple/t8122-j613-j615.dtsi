@@ -53,6 +53,8 @@
 
 &aop_audio {
 	apple,machine-kind = "MacBook Air";
+	apple,hpai-indicator = <&dcp>;
+	apple,lpai-indicator = <&dcp>;
 };
 
 /* The sensor is on the logic board, in the base. */
@@ -126,6 +128,15 @@
  */
 &port00 {
 	supports-clkreq;
+};
+
+/*
+ * With WoWLAN armed for a deep sleep the SMC relays, the radio keeps running
+ * through it and its first BAR0 read after the link comes back completes (25 of
+ * 25 relayed deep sleeps on J613), so brcmfmac may keep WoWLAN across it.
+ */
+&wifi0 {
+	apple,wowl-deep-hot-resume;
 };
 
 &isp {
@@ -516,8 +527,17 @@
 	apple,camera-indicator-surface = <3>;
 };
 
+/* The SMC's wake reasons (J613 and J615 ADTs, smc-pmu event_name-bitN). */
+&smc {
+	apple,wake-reasons = <0 8 9 11 13 22 40 41 42 43 44 45 48>;
+	apple,wake-reason-names = "pwrbtn", "lid", "codec", "charger", "wifibt",
+				  "trackpadkeyboard", "acattach", "acdetach", "USB-C_plug",
+				  "USB2_plug", "USB2_wake", "aupo", "rtc";
+};
+
 &sleep {
 	apple,debug-port = <&hpm0>;
+	apple,wake-enable = <155 208>;
 	status = "okay";
 };
 

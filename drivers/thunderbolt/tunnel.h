@@ -70,6 +70,7 @@ enum tb_tunnel_state {
  * @host_dp_notified: The NHI glue was told this DP tunnel is up (Apple hosts)
  * @host_dp_activated: The NHI post-activation hook owns display-side state
  * @host_pci_activated: The NHI post-activation hook owns PCIe host state
+ * @host_usb3_activated: The NHI was told that this USB3 tunnel is up
  * @dprx_timeout: If set DPRX capabilities read poll work will timeout after this passes
  * @dprx_work: Worker that is scheduled to poll completion of DPRX capabilities read
  * @callback: Callback called when DP tunnel is fully activated
@@ -138,6 +139,7 @@ struct tb_tunnel {
 	bool host_dp_notified;
 	bool host_dp_activated;
 	bool host_pci_activated;
+	bool host_usb3_activated;
 	ktime_t dprx_timeout;
 	struct delayed_work dprx_work;
 	void (*callback)(struct tb_tunnel *tunnel, void *data);
@@ -153,6 +155,8 @@ struct tb_tunnel *tb_tunnel_alloc_pci(struct tb *tb, struct tb_port *up,
 				      struct tb_port *down);
 int tb_pci_tunnel_activate_host(struct tb_tunnel *tunnel);
 int tb_pci_tunnel_deactivate_host(struct tb_tunnel *tunnel);
+int tb_usb3_tunnel_activate_host(struct tb_tunnel *tunnel);
+void tb_usb3_tunnel_deactivate_host(struct tb_tunnel *tunnel);
 bool tb_tunnel_reserved_pci(struct tb_port *port, int *reserved_up,
 			    int *reserved_down);
 struct tb_tunnel *tb_tunnel_discover_dp(struct tb *tb, struct tb_port *in,

@@ -2016,6 +2016,138 @@ static void ane_h16_dmabuf_guard_test(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, ane_h16_dmabuf_mmap(&dmabuf, &vma), -EINVAL);
 }
 
+struct ane_h16_test_mmap_caller {
+	struct file *filp;
+	struct vm_area_struct *vma;
+	struct completion done;
+	int ret;
+};
+
+static int ane_h16_test_mmap_thread(void *data)
+{
+	struct ane_h16_test_mmap_caller *c = data;
+
+	c->ret = ane_h16_mmap_entered(c->filp, c->vma);
+	complete(&c->done);
+	return 0;
+}
+
+/*
+ * mmap() runs with current->mm->mmap_lock held for writing, so even on a
+ * blocking file descriptor it must never invoke a synchronous wake, enter a
+ * freezable system-sleep wait, or block on file/session locks.
+ */
+static void ane_h16_mmap_nonblocking_entry_test(struct kunit *test)
+{
+	struct ane_h16_load_node *n = ane_h16_load_node(test);
+	struct ane_h16_test_waker w = { .s = &n->s, .caller = current };
+	struct ane_h16_test_mmap_caller *caller;
+	struct drm_minor minor = { .dev = &n->a.drm };
+	struct vm_area_struct vma = {};
+	struct task_struct *thread;
+	unsigned long waited;
+	void *in_cpu, *out_cpu;
+
+	if (PAGE_SIZE != SZ_16K)
+		kunit_skip(test, "surface mmap requires 16 KiB pages");
+
+	KUNIT_ASSERT_NOT_NULL(test, n);
+	ane_h16_test_init_surfaces(test, n, &in_cpu, &out_cpu);
+	n->file.minor = &minor;
+	n->filp.private_data = &n->file;
+	n->s.ops = &ane_h16_test_wake_ops;
+	n->s.ctx = &w;
+	INIT_WORK(&n->a.wake_work, ane_h16_wake_work);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, ane_h16_test_wake_work_cancel,
+							&n->a.wake_work), 0);
+	WRITE_ONCE(n->a.wake_work_ready, true);
+	/* Blocking fd (no O_NONBLOCK): mmap still must not wait under mmap_lock. */
+	n->filp.f_flags = O_RDWR;
+
+	vma.vm_start = 0;
+	vma.vm_end = SZ_16K;
+	vma.vm_pgoff = DRM_ANE_H16_MMAP_OFFSET(0) >> PAGE_SHIFT;
+	vm_flags_init(&vma, VM_READ | VM_WRITE | VM_SHARED);
+
+	/* 1. Invalid requests fail -EINVAL before entry and never wake a parked engine. */
+	n->s.asleep = true;
+	n->s.parked = true;
+	n->f.program = NULL;
+	KUNIT_EXPECT_EQ(test, ane_h16_mmap_entered(&n->filp, &vma), -EINVAL);
+	n->f.program = &n->p;
+	vma.vm_pgoff = DRM_ANE_H16_MMAP_OFFSET(1) >> PAGE_SHIFT;
+	KUNIT_EXPECT_EQ(test, ane_h16_mmap_entered(&n->filp, &vma), -EINVAL);
+	flush_work(&n->a.wake_work);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(w.wakes), 0U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(n->s.parked));
+
+	/* 2. Valid blocking mmap on a parked engine returns -EAGAIN and queues wake_work. */
+	vma.vm_pgoff = DRM_ANE_H16_MMAP_OFFSET(0) >> PAGE_SHIFT;
+	KUNIT_EXPECT_EQ(test, ane_h16_mmap_entered(&n->filp, &vma), -EAGAIN);
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&n->f.lock));
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(n->s.lock));
+	flush_work(&n->a.wake_work);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(w.wakes), 1U);
+	KUNIT_EXPECT_PTR_NE(test, READ_ONCE(w.woken_by), w.caller);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(n->s.parked));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(n->s.asleep));
+
+	/* 3. A failed async wake surfaces its error once without queuing another wake. */
+	n->s.asleep = true;
+	n->s.parked = true;
+	atomic_set(&n->a.wake_err, -EIO);
+	KUNIT_EXPECT_EQ(test, ane_h16_mmap_entered(&n->filp, &vma), -EIO);
+	flush_work(&n->a.wake_work);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(w.wakes), 1U);
+
+	/* 4. System sleep (asleep && !parked) returns -EAGAIN immediately without freezing. */
+	n->s.asleep = true;
+	n->s.parked = false;
+	KUNIT_EXPECT_EQ(test, ane_h16_mmap_entered(&n->filp, &vma), -EAGAIN);
+	flush_work(&n->a.wake_work);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(w.wakes), 1U);
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&n->f.lock));
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(n->s.lock));
+
+	/* 5. Contended f->lock or s->lock returns -EAGAIN immediately instead of blocking. */
+	n->s.asleep = false;
+	n->s.parked = false;
+	caller = kunit_kzalloc(test, sizeof(*caller), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, caller);
+	caller->filp = &n->filp;
+	caller->vma = &vma;
+
+	init_completion(&caller->done);
+	mutex_lock(&n->f.lock);
+	thread = kthread_run(ane_h16_test_mmap_thread, caller, "ane-h16-test-mmap-f");
+	if (IS_ERR(thread)) {
+		mutex_unlock(&n->f.lock);
+		KUNIT_FAIL(test, "kthread_run: %ld", PTR_ERR(thread));
+		return;
+	}
+	waited = wait_for_completion_timeout(&caller->done, HZ * 2);
+	mutex_unlock(&n->f.lock);
+	if (!waited)
+		wait_for_completion(&caller->done);
+	KUNIT_EXPECT_GT(test, waited, 0UL);
+	KUNIT_EXPECT_EQ(test, caller->ret, -EAGAIN);
+
+	reinit_completion(&caller->done);
+	mutex_lock(n->s.lock);
+	thread = kthread_run(ane_h16_test_mmap_thread, caller, "ane-h16-test-mmap-s");
+	if (IS_ERR(thread)) {
+		mutex_unlock(n->s.lock);
+		KUNIT_FAIL(test, "kthread_run: %ld", PTR_ERR(thread));
+		return;
+	}
+	waited = wait_for_completion_timeout(&caller->done, HZ * 2);
+	mutex_unlock(n->s.lock);
+	if (!waited)
+		wait_for_completion(&caller->done);
+	KUNIT_EXPECT_GT(test, waited, 0UL);
+	KUNIT_EXPECT_EQ(test, caller->ret, -EAGAIN);
+}
+
 static struct kunit_case ane_h16_accel_cases[] = {
 	KUNIT_CASE(ane_h16_load_admission_test),
 	KUNIT_CASE(ane_h16_load_size_test),
@@ -2037,6 +2169,7 @@ static struct kunit_case ane_h16_accel_cases[] = {
 	KUNIT_CASE(ane_h16_accel_unplug_with_open_file_test),
 	KUNIT_CASE(ane_h16_exec_sync_unplug_during_wait_test),
 	KUNIT_CASE(ane_h16_dmabuf_guard_test),
+	KUNIT_CASE(ane_h16_mmap_nonblocking_entry_test),
 	{}
 };
 

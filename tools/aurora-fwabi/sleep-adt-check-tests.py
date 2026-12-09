@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""The sleep power-state lists must equal the restore image's ADT.
+
+Control: the ADT reader turns a synthetic pmgr1 ps-regs mask and a synthetic
+pmgr2 devices table into the expected lists (no_ps entries, id-0 entries and
+CPU core domains left out), and every binding of
+tools/aurora-fwabi/sleep-adt-check.py equals sleep-adt.json. Mutations run
+the check on a copy with one change and must fail: a word dropped from a
+header list, a header word repeated, a word dropped from a board's ADT list,
+and a bound board whose ADT names another PMGR.
+
+Usage: tools/aurora-fwabi/sleep-adt-check-tests.py [--mutation NAME]
+"""
+import argparse
+import importlib.util
+import json
+import re
+import shutil
+import struct
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+spec = importlib.util.spec_from_file_location('chk', ROOT / 'tools/aurora-fwabi/sleep-adt-check.py')
+chk = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(chk)
+
+
+def prop(name, value):
+    return name.encode().ljust(32, b'\0') + struct.pack('<I', len(value)) + value + b'\0' * (-len(value) % 4)
+
+
+def node(props, kids=()):
+    return struct.pack('<II', len(props), len(kids)) + b''.join(prop(k, v) for k, v in props) + b''.join(kids)
+
+
+def adt(pmgr):
+    return node([('name', b'device-tree\0'), ('target-type', b'J999\0')],
+                [node([('name', b'arm-io\0')], [pmgr])])
+
+
+def synthetic():
+    regs = struct.pack('<3I', 0, 0x0, 0b1011) + struct.pack('<3I', 1, 0x100, 1 << 31) + struct.pack('<3I', 0, 0x4000, 1)
+    lists = chk.ps_lists(adt(node([('name', b'pmgr\0'), ('compatible', b'pmgr1,t9999\0'), ('ps-regs', regs)])))
+    assert lists == ('pmgr1,t9999', {0: [0x0, 0x8, 0x18, 0x4000], 1: [0x1f8]}), lists
+
+    def dev(flags, word, ident, name):
+        return struct.pack('<8I', flags, 0, 0, 0, word, 0, ident << 16, 0) + name.encode().ljust(16, b'\0')
+    devices = b''.join([dev(0, 0x0, 1, 'ECPU_0'), dev(0, 0x160, 2, 'PCPU_3'), dev(0x10, 0x200, 3, 'GFX'),
+                        dev(0, 0x460, 4, 'AUX0'), dev(8, 0x480, 5, 'MSG'), dev(0, 0x1000000, 6, 'DEBUG'),
+                        dev(0, 0x1010100, 7, 'USB_AON'), dev(0, 0x0, 0, 'NOID'), dev(0x10, 0, 8, 'X-V')])
+    pmgr2 = node([('name', b'pmgr-child\0'), ('compatible', b'pmgr2,t9999\0'), ('devices', devices)])
+    lists = chk.ps_lists(adt(pmgr2))
+    assert lists == ('pmgr2,t9999', {0: [0x460, 0x480], 1: [0x0, 0x10100]}), lists
+    assert chk.board_name(adt(pmgr2)) == 'j999'
+
+
+def drop_word(t):
+    return re.sub(r'(t6030_ps_all\[\] = \{\s*0x0, )0x8, ', r'\1', t, count=1)
+
+
+def repeat_word(t):
+    return re.sub(r'(t8152_ps_aon_all\[\] = \{\s*)0x0, ', r'\g<1>0x0, 0x0, ', t, count=1)
+
+
+def adt_word(t):
+    d = json.loads(t)
+    d['boards']['j514s']['ps']['1'].remove('0xa0')
+    return json.dumps(d)
+
+
+def other_pmgr(t):
+    d = json.loads(t)
+    d['boards']['j804']['pmgr'] = 'pmgr1,t8152'
+    return json.dumps(d)
+
+
+MUTATIONS = {'drop-word': (Path(chk.SOC) / 'sleep-t6030.h', drop_word),
+             'repeat-word': (Path(chk.SOC) / 'sleep-t8152.h', repeat_word),
+             'adt-word': (Path(chk.DATA), adt_word), 'other-pmgr': (Path(chk.DATA), other_pmgr)}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--mutation', choices=sorted(MUTATIONS))
+    a = ap.parse_args()
+    synthetic()
+    root = ROOT
+    if a.mutation:
+        root = Path(tempfile.mkdtemp(prefix='sleep-adt-check-'))
+        for rel in {Path(chk.SOC) / h for h, *_ in chk.BINDINGS} | {Path(chk.DATA)}:
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(ROOT / rel, root / rel)
+        rel, fn = MUTATIONS[a.mutation]
+        before = (root / rel).read_text()
+        after = fn(before)
+        assert after != before, f'mutation {a.mutation} did not apply'
+        (root / rel).write_text(after)
+    errors, _, _ = chk.check(root)
+    print('\n'.join(errors))
+    assert not errors, 'a power-state list differs from the ADT'
+    assert len(chk.BINDINGS) >= 6
+    print(f'PASS: {len(chk.BINDINGS)} power-state lists equal the ADT of their boards')
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except AssertionError as e:
+        tb = e.__traceback__
+        while tb.tb_next:
+            tb = tb.tb_next
+        print(f'FAIL line {tb.tb_lineno} ({Path(tb.tb_frame.f_code.co_filename).name}): {e}')
+        sys.exit(1)
