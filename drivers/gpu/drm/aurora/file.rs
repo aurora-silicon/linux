@@ -41,6 +41,15 @@ pub(crate) enum QuotaKind {
     ClassicRenderPair,
 }
 
+impl QuotaKind {
+    /// Held for as long as the process keeps a VM, not given back between jobs: an ASID, and a
+    /// Classic render pair, which a VM keeps until its last queue detaches (stock
+    /// `queue_share.rs` `may_take_held`, :56-61).
+    pub(crate) const fn kept(self) -> bool {
+        matches!(self, Self::Vm | Self::ClassicRenderPair)
+    }
+}
+
 const QUOTA_KINDS: usize = 4;
 
 /// Entries of the device's pools one process holds.
@@ -131,7 +140,7 @@ impl FileQuota {
         let total = procs.iter().map(|p| p.held[k]).sum::<u32>();
         let idx = procs.iter().position(|p| p.key == key);
         let held = idx.map_or(0, |i| procs[i].held[k]);
-        if !may_take(held, total, self.pools[k], kind == QuotaKind::Vm) {
+        if !may_take(held, total, self.pools[k], kind.kept()) {
             return Err(ENOSPC);
         }
         match idx {

@@ -1961,6 +1961,16 @@ mod tests {
                 .push(quota.claim(QuotaKind::Queue).unwrap(), GFP_KERNEL)
                 .unwrap();
         }
+        /* A Classic render pair stays with its VM like an ASID: even alone, a process leaves
+         * the reserve, so a compositor started later still gets one. */
+        let pairs = quota.pool(QuotaKind::ClassicRenderPair);
+        let mut held_pairs: KVec<file::QuotaClaim> = KVec::new();
+        while let Ok(c) = quota.claim(QuotaKind::ClassicRenderPair) {
+            held_pairs.push(c, GFP_KERNEL).unwrap();
+        }
+        assert_eq!(held_pairs.len() as u32, pairs - share_reserve(pairs));
+        assert!(QuotaKind::Vm.kept() && QuotaKind::ClassicRenderPair.kept());
+        assert!(!QuotaKind::Queue.kept() && !QuotaKind::SksmRenderGraph.kept());
     }
 
     #[test]
