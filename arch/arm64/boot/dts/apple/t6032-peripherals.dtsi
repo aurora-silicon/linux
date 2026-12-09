@@ -1089,8 +1089,9 @@
 
 /*
  * DPTX_PHY power states (ADT pmgr DPTX_PHY on both dies, parent SBR). Die 0
- * has no DisplayPort PHY in the ADT (no lpdptx-phy0), so its state has no
- * consumer and stays disabled. Die 1's feeds lpdptx-phy1, the HDMI PHY.
+ * has no DisplayPort PHY in the ADT (no lpdptx-phy0), so nothing uses its
+ * state and it is powered off as unused. Die 1's feeds lpdptx-phy1, the
+ * HDMI PHY.
  */
 &pmgr {
 	ps_dptx_phy: power-controller@490 {
@@ -1100,7 +1101,6 @@
 		#reset-cells = <0>;
 		label = "dptx_phy";
 		power-domains = <&ps_sbr>;
-		status = "disabled";
 	};
 };
 
