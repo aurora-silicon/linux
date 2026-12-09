@@ -60,7 +60,7 @@ struct tb_tunnel { int unused; };
 struct device { void *data; };
 struct apple_cio { bool resume_had_peer, pcie_resume_expected, pcie_tunnel_requested,
  pcie_pm_prepared; int pcie_tunnel_lock; };
-struct apple_nhi { struct tb *tb; struct apple_cio *acio; void *cio_dart; bool cio_s2idle; };
+struct apple_nhi { struct tb *tb; struct apple_cio *acio; void *cio_dart; bool cio_s2idle; struct device *dev; };
 static struct tb_cm cm;
 static struct tb tb;
 static struct tb_nhi nhi;
@@ -71,7 +71,7 @@ static struct apple_nhi anhi;
 static struct device dev;
 static bool resume_recovery, client_awake, tunnel_alive, child_alive, lost;
 static int pm_suspend_target_state, cio_prepare_ret;
-static unsigned stage, cleanup_calls, scans, queues, pauses, unregistered, probes;
+static unsigned stage, cleanup_calls, scans, queues, pauses, unregistered, probes, warns;
 static unsigned locks, tb_locks, pc_locks, discovery, activations;
 static void lock(int *p)
 {
@@ -88,6 +88,7 @@ static void guard_mutex_unlock(int **p) { if (*p) unlock(*p); }
  for(int *scope __attribute__((cleanup(guard_##type##_unlock)))=guard_##type##_lock(x), *done=NULL; !done; done=scope)
 #define tb_switch_for_each_port(s,p) for ((p)=(s)->ports;(p);(p)=NULL)
 #define tb_dbg(...) ((void)0)
+#define dev_warn(d, ...) ((void)(d), warns++)
 static void *dev_get_drvdata(struct device *d) { return d->data; }
 static bool tb_port_is_null(struct tb_port *p) { return p != NULL; }
 static void apple_dpin_pause_retries(struct apple_cio *a)
@@ -144,7 +145,7 @@ static void setup(void)
  nhi=(struct tb_nhi){};
  resume_recovery=false; pm_suspend_target_state=PM_SUSPEND_TO_IDLE; cio_prepare_ret=0;
  client_awake=true; tunnel_alive=child_alive=true; lost=false;
- stage=cleanup_calls=scans=queues=pauses=unregistered=probes=0;
+ stage=cleanup_calls=scans=queues=pauses=unregistered=probes=warns=0;
  locks=tb_locks=pc_locks=discovery=activations=0;
 }
 static void resume(void) { lock(&tb.lock); assert(!tb_resume_noirq(&tb)); unlock(&tb.lock); }
@@ -182,7 +183,10 @@ int main(void)
  /* A failed CIO prepare undoes the bookkeeping, the expectation included. */
  setup(); resume_recovery=true; acio.pcie_tunnel_requested=true; cio_prepare_ret=-EBUSY;
  assert(apple_nhi_prepare(&dev)==-EBUSY && !acio.pcie_pm_prepared);
- assert(!acio.pcie_resume_expected && !locks); cases++;
+ assert(!acio.pcie_resume_expected && !locks && !warns); cases++;
+ /* A suspend-to-idle planned to take the CIO sleep says why its sleep fails (linux#5332). */
+ setup(); anhi.cio_dart=&anhi; anhi.cio_s2idle=true; cio_prepare_ret=-EBUSY;
+ assert(apple_nhi_prepare(&dev)==-EBUSY && !acio.pcie_pm_prepared && warns==1 && !locks); cases++;
  /* The stock resume is unchanged: it retires lost routes at once. */
  for (unsigned quirks=0;quirks<4;quirks++) {
   setup(); lost=quirks&1;
@@ -226,12 +230,13 @@ MUTATIONS = {
     'expect-from-every-sleep': ('if (cycles)', 'if (cycles || true)'),
     'native-sleep-unexpected': ('(anhi->cio_dart && (pm_suspend_target_state == PM_SUSPEND_MEM ||',
                                 '(false && (pm_suspend_target_state == PM_SUSPEND_MEM ||'),
-    'planned-s2idle-unexpected': ('READ_ONCE(anhi->cio_s2idle))', 'false)'),
+    'planned-s2idle-unexpected': ('READ_ONCE(anhi->cio_s2idle)));', 'false));'),
     'keep-expectation-on-failure': ('acio->pcie_resume_expected = expected;', '(void)expected;'),
     'stock-resume-defers': ('tb_resume_cleanup(tb);\n\ttb_restore_children(tb->root_switch);',
                             'tcm->resume_cleanup_pending = true;\n\ttb_restore_children(tb->root_switch);'),
     'repeat-cleanup': ('tcm->resume_cleanup_pending = false;', '/* leave pending */'),
     'skip-rescan': ('rescan = true;', 'rescan = false;'),
+    'silent-planned-refusal': ('if (READ_ONCE(anhi->cio_s2idle))\n\t\t\tdev_warn(', 'if (false)\n\t\t\tdev_warn('),
 }
 
 

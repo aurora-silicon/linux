@@ -165,7 +165,7 @@ struct apple_nhi {
 	struct device *cio_phy_dev;
 	int (*cio_phy_fn[5])(struct device *dev);
 	bool cio_t6050;
-	/* A suspend-to-idle planned to take the CIO sleep (apple_nhi_cio_pm_notify()) */
+	/* A suspend-to-idle planned to take the CIO sleep (apple_nhi_cio_s2idle_plan()) */
 	bool cio_s2idle;
 	struct device *cio_pcie;
 	struct device *dev;
