@@ -959,7 +959,14 @@ impl Vm {
                 .filter(|(op, _, _)| {
                     op.op != uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_UNMAP
                 })
-                .try_for_each(|(op, _, _)| g.pt.prepare(op.va, op.size));
+                .try_for_each(|(op, _, _)| {
+                    /* A batch can be killed between its ops here, before anything is written;
+                     * the write pass below never stops (stock pgtable.rs:1225-1263). */
+                    if shim::cond_resched_or_fatal() {
+                        return Err(EINTR);
+                    }
+                    g.pt.prepare(op.va, op.size)
+                });
             if let Err(e) = prepared {
                 g.pt.reclaim_empty(batch_lo, span);
                 freed_l3 = g.pt.take_freed_pt();
