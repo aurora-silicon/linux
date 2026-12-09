@@ -249,7 +249,6 @@ pub(crate) struct RenderEncodeParams<'a> {
 pub(crate) const SKSM_ITEM_RING_ENTRIES: u32 = 0x500;
 pub(crate) const SKSM_COMPUTE_QOS_CLASS: u8 = 0x08;
 pub(crate) const SKSM_G17P_COMPUTE_BLOCKS: usize = 21;
-pub(crate) const SKSM_M5_COMPUTE_BLOCKS: usize = 16;
 pub(crate) const SKSM_M5_BLOCK_BYTES: usize = 0x20_0000;
 pub(crate) const SKSM_M5_DIR_ENTRIES: u32 = 0x10000;
 
@@ -286,6 +285,10 @@ pub(crate) struct SksmComputeArgs {
     pub(crate) is_m5: bool,
     pub(crate) num_clusters: u32,
     pub(crate) matrix_ops: bool,
+    /// M5: resource-control word (`0x0d4a1`), the plan's resource flags.
+    pub(crate) resource_control: u64,
+    /// M5: first resource-policy word (`0x0a599`), the plan's pressure over `0x0040_0020`.
+    pub(crate) resource_policy: u64,
 }
 
 /// Encode wire-exact G17P HAL200 (26A428) ComputeDescriptor (0x1000-byte prefix).
@@ -427,9 +430,9 @@ pub(crate) fn encode_sksm_compute_m5(d: &mut [u8], a: &SksmComputeArgs) {
         rw.push(0x1a4e0, pre + 0x1b90);
         rw.push(0x1a4e8, pre + 0x1b98);
         rw.push(0x1a440, 0x1_5402_4201);
-        rw.push(0x0d4a1, 0x54b);
+        rw.push(0x0d4a1, a.resource_control);
         rw.push(0x0d411, 0x0002_0000_0001);
-        rw.push(0x0a599, 0x00f5_0040_0020);
+        rw.push(0x0a599, a.resource_policy);
         rw.push(0x1a458, dispatch);
         rw.push(0x101d9, 0x1c);
         rw.push(0x1a089, 0);

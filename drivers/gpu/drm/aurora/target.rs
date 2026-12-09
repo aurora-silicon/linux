@@ -321,27 +321,52 @@ pub(crate) const fn stamp_passed(current: u32, target: u32) -> bool {
     current.wrapping_sub(target) < 0x8000_0000
 }
 
-/// A grown records or TPC object: a GEM BO mapped read-write at `gva` in the owning client's
-/// VM and in the firmware's lower table, its VA held in the device arena and its bytes charged
-/// to the device memory budget. Dropping it removes the lower-table mapping and gives back the
-/// VA, then frees the BO and the charge; its owner removes the client mapping first.
+/// A grown records or TPC object (or an M5 compute pool grown for a plan): a GEM BO mapped
+/// read-write at `gva` in the owning client's VM and in the firmware's lower table, and charged
+/// to the device memory budget. Dropping it removes the lower-table mapping and, for VA from the
+/// grown-target arena, gives the VA back, then frees the BO and the charge; its owner removes
+/// the client mapping first.
 pub(crate) struct GrownObj {
     fw: Arc<Firmware>,
     pub(crate) gva: u64,
     pub(crate) bytes: u64,
+    /// `gva` came from the grown-target arena.
+    arena: bool,
     /// Kernel mapping of a records object, which the CPU clears before each render uses it.
     vmap: Option<VMapOwned<AuroraGemData, 0>>,
-    _bo: ARef<AuroraBo>,
+    bo: ARef<AuroraBo>,
     _charge: gem::MemReservation,
 }
 
 impl GrownObj {
-    /// Allocate, charge and map an object of `bytes` (page aligned) in `vm` and the lower table.
-    /// On failure nothing stays mapped, reserved or charged.
+    /// Allocate, charge and map an object of `bytes` (page aligned) in `vm` and the lower table
+    /// at VA from the grown-target arena. On failure nothing stays mapped, reserved or charged.
     fn new(
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         fw: &Arc<Firmware>,
         vm: &Vm,
+        bytes: u64,
+        cpu: bool,
+    ) -> Result<Self> {
+        Self::alloc(ddev, fw, vm, None, bytes, cpu)
+    }
+
+    /// As `new`, at `gva`, a range its caller owns.
+    pub(crate) fn new_at(
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        fw: &Arc<Firmware>,
+        vm: &Vm,
+        gva: u64,
+        bytes: u64,
+    ) -> Result<Self> {
+        Self::alloc(ddev, fw, vm, Some(gva), bytes, false)
+    }
+
+    fn alloc(
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        fw: &Arc<Firmware>,
+        vm: &Vm,
+        at: Option<u64>,
         bytes: u64,
         cpu: bool,
     ) -> Result<Self> {
@@ -356,13 +381,17 @@ impl GrownObj {
         let vmap = if cpu { Some(bo.owned_vmap::<0>()?) } else { None };
         let bound_dev: &kernel::device::Device<kernel::device::Bound> = ddev.as_ref().as_ref();
         let pages = gem::bo_dma_pages(&bo, bound_dev, 0, bytes, false)?;
-        let gva = fw.alloc_target_va(bytes)?;
+        let gva = match at {
+            Some(gva) => gva,
+            None => fw.alloc_target_va(bytes)?,
+        };
         let obj = Self {
             fw: fw.clone(),
             gva,
             bytes,
+            arena: at.is_none(),
             vmap,
-            _bo: bo,
+            bo,
             _charge: charge,
         };
         if let Err(e) = vm
@@ -376,6 +405,12 @@ impl GrownObj {
         Ok(obj)
     }
 
+    /// The object's BO.
+    #[inline]
+    pub(crate) fn bo(&self) -> &AuroraBo {
+        &self.bo
+    }
+
     /// Kernel address of the object's first byte, for a records object.
     #[inline]
     fn cpu(&self) -> Option<*mut u8> {
@@ -386,7 +421,9 @@ impl GrownObj {
 impl Drop for GrownObj {
     fn drop(&mut self) {
         self.fw.unmap_lower_range(self.gva, self.bytes);
-        self.fw.free_target_va(self.gva);
+        if self.arena {
+            self.fw.free_target_va(self.gva);
+        }
     }
 }
 

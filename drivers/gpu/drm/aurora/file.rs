@@ -211,6 +211,10 @@ impl AuroraFile {
             return Err(EINVAL);
         }
         reg.topo.fill_device_info(reg.spec, reg.fw.fw_version(), args);
+        if reg.compute_policy.is_some() {
+            args.feat_compat |=
+                uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_RESOURCES as u64;
+        }
         Ok(0)
     }
 
@@ -757,6 +761,7 @@ impl AuroraFile {
             claim,
             reg.spec,
             reg.topo.num_clusters_total,
+            reg.compute_policy,
             reg.fw.clone(),
             vm,
             queue_id,

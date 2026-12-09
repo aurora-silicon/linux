@@ -23,7 +23,7 @@ use crate::chip::{ChipSpec, DEFAULT_RING_BYTES, MAX_RING_BYTES, MIN_RING_BYTES, 
 use crate::cmd::{
     self, ClassicGeometry, ClassicPassRefs, ClassicRenderRefs, ComputeEncodeParams,
     SksmComputeArgs, SksmRenderArgs, SKSM_G17P_COMPUTE_BLOCKS, SKSM_G17P_RENDER_BLOCKS,
-    SKSM_ITEM_RING_ENTRIES, SKSM_M5_COMPUTE_BLOCKS,
+    SKSM_ITEM_RING_ENTRIES,
     SKSM_M5_RENDER_BLOCKS, SKSM_M5_RENDER_BLOCK_BYTES, SKSM_M5_RENDER_DIR_ENTRIES,
     SKSM_PB_FIRST_SCENE, SKSM_PB_SCENES,
 };
@@ -39,13 +39,17 @@ use crate::fw::{
     CL_USER_STAMP_OFF, CL_WORK_SLOTS, CL_WORK_SLOT_STRIDE,
 };
 use crate::gem::{self, AuroraBo};
+use crate::resources::{self, ComputePolicy, PoolGeometry};
 use crate::ring::{self, DecodedCmd};
 use crate::shim;
 use crate::target::{
-    SksmTargetLayout, SksmTargets, TargetRefusal, TpcGeometry, DEFAULT_RECORD_STRIDE,
+    GrownObj, SksmTargetLayout, SksmTargets, TargetRefusal, TpcGeometry, DEFAULT_RECORD_STRIDE,
     TARGET_ARENA_START,
 };
-use crate::vm::{Vm, CLASSIC_RENDER_SLOTS, CLASSIC_TILEMAP_BYTES, CLASSIC_TPC_BYTES};
+use crate::vm::{
+    Vm, CLASSIC_RENDER_SLOTS, CLASSIC_TILEMAP_BYTES, CLASSIC_TPC_BYTES, M5_CANONICAL_RESV_END,
+    M5_CANONICAL_RESV_START,
+};
 
 const MAX_IN_SYNCS: usize = 2048;
 const MAX_OUT_SYNCS: usize = 2048;
@@ -67,6 +71,41 @@ const SKSM_PB_AUX_BYTES: usize = 0x18000;
 const SKSM_GRAPH_CURSORS_OFF: usize = 0x8000;
 const SKSM_GRAPH_ITEMS_OFF: usize = 0x4000;
 const SKSM_SUPPORT_STAMP_OFF: usize = 0x300;
+
+/// Firmware priority class of every SKSM compute queue. Compute pool plans take the
+/// resident-kick count of this class (stock `M5Policy::plan_compute`).
+const SKSM_COMPUTE_PRIORITY: u8 = 2;
+
+/// Grown M5 compute pools live in the stock canonical arena (`mmu/layout.rs`
+/// `CANONICAL_RANGE`, kept from user binds in every M5 VM by `vm.rs`), above the compute
+/// and render control rings: one slot per SKSM compute QID (`qid & 31`; compute QIDs are
+/// `32..64`), split in two halves so a larger backing is mapped beside the one it replaces
+/// and a failed growth leaves the current backing in place.
+const M5_COMPUTE_POOL_ARENA: u64 = 0x84_0000_0000;
+const M5_COMPUTE_POOL_SLOT_BYTES: u64 = 0x6000_0000;
+const M5_COMPUTE_POOL_HALF_BYTES: u64 = M5_COMPUTE_POOL_SLOT_BYTES / 2;
+const _: () = {
+    assert!(M5_COMPUTE_POOL_ARENA >= M5_CANONICAL_RESV_START);
+    assert!(M5_COMPUTE_POOL_ARENA + 32 * M5_COMPUTE_POOL_SLOT_BYTES <= M5_CANONICAL_RESV_END);
+    assert!(M5_COMPUTE_POOL_HALF_BYTES % (PAGE_SIZE as u64) == 0);
+};
+
+/// Refuse a planned M5 compute pool that one half of its queue's arena slot cannot back.
+/// Stock refuses backing it cannot admit with ENOMEM as well.
+pub(crate) fn m5_compute_pool_fits(geometry: &PoolGeometry) -> Result {
+    if geometry.backing_bytes()? as u64 > M5_COMPUTE_POOL_HALF_BYTES {
+        return Err(ENOMEM);
+    }
+    Ok(())
+}
+
+/// An M5 compute queue's pool grown past its graph's default pool for a larger plan: a
+/// backing of `blocks` blocks (directory, block list and blocks in one BO) at a fixed VA of the
+/// queue's arena slot, charged to the device memory budget.
+struct GrownPool {
+    obj: GrownObj,
+    blocks: usize,
+}
 
 /// Size of per-queue firmware scratch buffer:
 ///  Classic 27.2 compute graph layout (inside first 0x5000 B):
@@ -568,22 +607,14 @@ const G17P_POOL_BLOCK_BYTES: usize = 0x10_0000;
 impl SksmPoolLayout {
     pub(crate) fn new(is_m5: bool, is_render: bool, gva: u64) -> Self {
         if is_m5 {
-            /* G17S pools use g17s_render_blocks geometry; compute keeps at most 8 blocks (32 MiB). */
+            /* G17S pools use g17s_render_blocks geometry; a compute pool starts with the stock
+             * default of 8 blocks (32 MiB) and grows to its queue's plans (`grow_m5_pool`). */
             let blocks = if is_render {
                 SKSM_M5_RENDER_BLOCKS
             } else {
-                SKSM_M5_COMPUTE_BLOCKS.min(8)
+                resources::DEFAULT_POOL_BLOCKS
             };
-            let table_bytes = Self::m5_dir_bytes() + PAGE_SIZE;
-            Self {
-                is_m5,
-                is_render,
-                gva,
-                blocks,
-                blk_bytes: SKSM_M5_RENDER_BLOCK_BYTES,
-                table_bytes,
-                total: table_bytes + blocks * SKSM_M5_RENDER_BLOCK_BYTES,
-            }
+            Self::m5_with_blocks(is_render, gva, blocks)
         } else {
             let blocks = if is_render {
                 SKSM_G17P_RENDER_BLOCKS
@@ -600,6 +631,21 @@ impl SksmPoolLayout {
                 table_bytes,
                 total: table_bytes + blocks * G17P_POOL_BLOCK_BYTES,
             }
+        }
+    }
+
+    /// An M5 (G17S) pool of `blocks` blocks at `gva`: the directory over the whole address
+    /// inventory, one page of block list, then the blocks (stock `PoolGeometry::g17s`).
+    pub(crate) const fn m5_with_blocks(is_render: bool, gva: u64, blocks: usize) -> Self {
+        let table_bytes = Self::m5_dir_bytes() + PAGE_SIZE;
+        Self {
+            is_m5: true,
+            is_render,
+            gva,
+            blocks,
+            blk_bytes: SKSM_M5_RENDER_BLOCK_BYTES,
+            table_bytes,
+            total: table_bytes + blocks * SKSM_M5_RENDER_BLOCK_BYTES,
         }
     }
 
@@ -709,6 +755,45 @@ impl SksmPoolLayout {
             fw.sksm_install_page_pool_g17p(fl_slot, self.gva, self.blocks);
         }
     }
+
+    /// M5: point a free-list control already in use at this pool and install the pool in the
+    /// same page-pool row (stock `ComputePool::initialize_control` and `install_compute_pool`),
+    /// keeping the control's firmware-completed counter (`pool::COMPLETED`, +0x74) and the
+    /// free-list state, as stock `write_pages` does when a compute pool's backing changes.
+    fn reinstall_m5(&self, fw: &Firmware, fl_slot: u32, fl_ctrl: &FwObj, fl_state: &FwObj) {
+        let freelist_gva = self.gva + Self::m5_dir_bytes() as u64;
+        // SAFETY: `fl_ctrl` is a 16 KiB coherent DMA page; only its first 0x100 bytes are used.
+        unsafe {
+            let mut completed = [0u8; 8];
+            shim::flush_inval_range(fl_ctrl.cpu.add(0x40), 64);
+            core::ptr::copy_nonoverlapping(fl_ctrl.cpu.add(0x74), completed.as_mut_ptr(), 8);
+            let cs = core::slice::from_raw_parts_mut(fl_ctrl.cpu, 0x100);
+            cmd::encode_sksm_freelist_m5(
+                cs,
+                fl_slot,
+                self.gva,
+                freelist_gva,
+                fl_state.gpu_va,
+                self.blocks as u32,
+                SKSM_M5_RENDER_DIR_ENTRIES,
+                self.blk_bytes,
+                PAGE_SIZE,
+                self.is_render,
+            );
+            cs[0x74..0x7c].copy_from_slice(&completed);
+        }
+        fl_ctrl.clean_range(0, 0x100);
+        fw.sksm_install_page_pool_m5(
+            fl_slot,
+            self.gva,
+            freelist_gva,
+            self.blocks,
+            SKSM_M5_RENDER_DIR_ENTRIES,
+            self.blk_bytes,
+            PAGE_SIZE,
+            true, /* G17S block descriptor format */
+        );
+    }
 }
 
 pub(crate) struct SksmComputeGraph {
@@ -740,6 +825,8 @@ pub(crate) struct SksmComputeGraph {
     pool_bo: ARef<AuroraBo>,
     pool_gva: u64,
     pool_bytes: usize,
+    /// M5: the pool a plan grew the queue to, in place of the default pool above.
+    grown_pool: Option<GrownPool>,
     fl_slot: u32,
     fl_gen: u64,
     item_prod: u32,
@@ -1006,9 +1093,13 @@ impl SksmComputeGraph {
         Ok(())
     }
 
-    /// Remove every mapping of this graph from `vm` (one TLBI). Never allocates.
+    /// Remove every mapping of this graph from `vm` (one TLBI), and free a grown pool, which
+    /// only `vm` maps: the graph leaves `vm` only once no kick may use it. Never allocates.
     pub(crate) fn unbind_vm(&mut self, vm: &Vm) {
         vm.unmap_internal_ranges(&self.client_ranges());
+        if let Some(p) = self.grown_pool.take() {
+            vm.unmap_internal_ranges(&[(p.obj.gva, p.obj.bytes)]);
+        }
         if self.mapped_vm_id == vm.id {
             self.mapped_vm_id = 0;
         }
@@ -1129,7 +1220,7 @@ impl SksmComputeGraph {
     ) -> Result<KBox<Self>> {
         let is_m5 = spec.is_m5_family();
         let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
-        let prio: u8 = 2;
+        let prio: u8 = SKSM_COMPUTE_PRIORITY;
         let policy: u16 = 2;
         /* Every address and size below comes from the layout `SKSM_COMPUTE_MAPS` is walked with. */
         let lay = SksmComputeLayout::new(is_m5, qid);
@@ -1261,6 +1352,7 @@ impl SksmComputeGraph {
             pool_bo,
             pool_gva,
             pool_bytes: pool.total,
+            grown_pool: None,
             fl_slot,
             fl_gen: 1,
             item_prod: 0,
@@ -1366,6 +1458,96 @@ impl SksmComputeGraph {
             }
         }
         Err(ETIMEDOUT)
+    }
+
+    /// Blocks of the pool in use: the grown pool's, or the default pool's.
+    fn pool_blocks(&self) -> usize {
+        self.grown_pool
+            .as_ref()
+            .map_or(self.layout().pool().blocks, |p| p.blocks)
+    }
+
+    /// Grow this M5 queue's private-memory pool to `geometry` when the pool in use holds fewer
+    /// blocks (stock `ComputeQueue::{begin_growth, finish_growth}`). The caller has retired every
+    /// compute kick of the queue. Once firmware has drained it, a free list firmware has seen is
+    /// released (`FreeListRelease`) before the larger pool's descriptor replaces it in the same
+    /// page-pool row. The larger pool sits in the queue's slot of the canonical arena, in the half
+    /// the pool in use does not, and is charged to the device memory budget. Any failure before
+    /// that install leaves the pool in use mapped and installed. Pools only grow while the queue
+    /// holds the graph: `restore_default_pool` and `unbind_vm` give the grown pool back when the
+    /// graph is checked in.
+    fn grow_m5_pool(
+        &mut self,
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        vm: &Vm,
+        geometry: &PoolGeometry,
+    ) -> Result {
+        if !self.is_m5 || self.mapped_vm_id != vm.id {
+            return Err(EINVAL);
+        }
+        if self.pool_blocks() >= geometry.blocks {
+            return Ok(());
+        }
+        m5_compute_pool_fits(geometry)?;
+        let mut polls = 0u32;
+        while !self.is_drained() {
+            if !self.fw.is_healthy() {
+                return Err(EIO);
+            }
+            if polls >= 10_000 {
+                return Err(ETIMEDOUT);
+            }
+            fsleep(Delta::from_micros(50));
+            polls += 1;
+        }
+        let slot = M5_COMPUTE_POOL_ARENA + u64::from(self.qid & 31) * M5_COMPUTE_POOL_SLOT_BYTES;
+        let gva = match &self.grown_pool {
+            Some(p) if p.obj.gva == slot => slot + M5_COMPUTE_POOL_HALF_BYTES,
+            _ => slot,
+        };
+        let pool = SksmPoolLayout::m5_with_blocks(false, gva, geometry.blocks);
+        if pool.total != geometry.backing_bytes()? {
+            return Err(EINVAL);
+        }
+        let obj = GrownObj::new_at(ddev, &self.fw, vm, gva, pool.total as u64)?;
+        let installed = pool.seed_tables(obj.bo()).and_then(|()| {
+            if self.submitted > 0 && !self.fw.sksm_release_freelist(self.fl_gen, self.fl_slot) {
+                return Err(EIO);
+            }
+            Ok(())
+        });
+        if let Err(e) = installed {
+            vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
+            return Err(e);
+        }
+        pool.reinstall_m5(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
+        self.fw.tlbi_fw_asids();
+        shim::dsb_sy();
+        let grown = GrownPool {
+            obj,
+            blocks: geometry.blocks,
+        };
+        if let Some(old) = self.grown_pool.replace(grown) {
+            vm.unmap_internal_ranges(&[(old.obj.gva, old.obj.bytes)]);
+        }
+        self.fw
+            .log_m5_compute_pool_grown(self.qid, vm.asid, geometry.blocks, gva);
+        Ok(())
+    }
+
+    /// Put the default pool back in the page-pool row and the free-list control, as growth
+    /// installs a larger one, so a graph checked back into the pool uses its default pool again.
+    /// At check-in only: after the queue's free list was released, or when the queue never
+    /// kicked. `unbind_vm` then frees the grown pool.
+    fn restore_default_pool(&mut self) {
+        if self.grown_pool.is_none() {
+            return;
+        }
+        self.layout()
+            .pool()
+            .reinstall_m5(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
+        self.fw.tlbi_fw_asids();
+        shim::dsb_sy();
     }
 
     fn is_drained(&self) -> bool {
@@ -2250,6 +2432,8 @@ pub(crate) struct Queue {
     pub(crate) vm: Arc<Vm>,
     spec: &'static ChipSpec,
     num_clusters: u32,
+    /// Compute private-memory planner (`DRM_AURORA_FEAT_COMPUTE_RESOURCES`).
+    compute_policy: Option<ComputePolicy>,
     fw: Arc<Firmware>,
     ring_bo: ARef<AuroraBo>,
     progress_bo: ARef<AuroraBo>,
@@ -2279,6 +2463,7 @@ impl Queue {
         qid_claim: QuotaClaim,
         spec: &'static ChipSpec,
         num_clusters: u32,
+        compute_policy: Option<ComputePolicy>,
         fw: Arc<Firmware>,
         vm: Arc<Vm>,
         id: u32,
@@ -2385,6 +2570,7 @@ impl Queue {
                 vm,
                 spec,
                 num_clusters: num_clusters.max(1),
+                compute_policy: if spec.is_m5_family() { compute_policy } else { None },
                 fw,
                 ring_bo,
                 progress_bo,
@@ -2667,10 +2853,27 @@ impl Queue {
         let mut pkts_processed: usize = 0;
         let mut tmp_cons = g.cons_bytes;
         let ring_mask = self.ring_bytes - 1;
+        let compute_resources = self
+            .compute_policy
+            .as_ref()
+            .map(|policy| ring::ComputeResources {
+                policy,
+                priority: SKSM_COMPUTE_PRIORITY,
+            });
         while pkts_processed < MAX_PKTS_PER_KICK {
-            match ring::read_next(ring_slice, ring_mask, &mut tmp_cons, prod_bytes)? {
+            match ring::read_next(
+                ring_slice,
+                ring_mask,
+                &mut tmp_cons,
+                prod_bytes,
+                compute_resources.as_ref(),
+            )? {
                 Some((cmd, is_nop)) => {
                     pkts_processed += 1;
+                    /* Refuse a plan no pool slot can back before anything is committed. */
+                    if cmd.has_resources {
+                        m5_compute_pool_fits(&cmd.compute_plan.geometry)?;
+                    }
                     if !is_nop {
                         cmds.push(cmd, GFP_KERNEL)?;
                     }
@@ -2821,6 +3024,49 @@ impl Queue {
                         }
                     } else {
                         break;
+                    }
+                }
+            }
+
+            /* A compute plan larger than this queue's M5 pool replaces the pool's backing, so
+             * every compute kick of the queue must retire first (stock `begin_growth` waits
+             * for an idle queue). Wait here, before the kick gate, like every other host wait. */
+            if is_compute && cmd.has_resources {
+                let held = g.sksm_compute.as_ref().map_or(0, |sc| sc.pool_blocks());
+                if held < cmd.compute_plan.geometry.blocks {
+                    while self.stamp_slot.in_flight() > 0 {
+                        if !self.fw.is_healthy() {
+                            self.stamp_slot.abort_all(EIO);
+                            self.render_stamp_slot.abort_all(EIO);
+                            return Err(EIO);
+                        }
+                        let Some(cf) = self.stamp_slot.latest_pending() else {
+                            break;
+                        };
+                        // SAFETY: `cf.raw()` is a live referenced `struct dma_fence`.
+                        let ret = unsafe {
+                            bindings::dma_fence_wait_timeout(
+                                cf.raw(),
+                                true,
+                                bindings::__msecs_to_jiffies(wait_ms) as isize,
+                            )
+                        };
+                        if ret <= 0 {
+                            if ret == 0 {
+                                self.fw.log_kick_timeout(
+                                    "m5_comp_pool_grow",
+                                    self.qid,
+                                    self.vm.asid,
+                                    self.stamp_slot.in_flight() as u32,
+                                    wait_ms,
+                                );
+                            }
+                            return Err(if ret < 0 {
+                                Error::from_errno(ret as i32)
+                            } else {
+                                ETIMEDOUT
+                            });
+                        }
                     }
                 }
             }
@@ -3136,6 +3382,12 @@ impl Queue {
                     g.last_was_compute = true;
                     fence
                 } else {
+                    if cmd.has_resources {
+                        /* Size the M5 pool for this packet's plan before its fence exists. */
+                        let sc: &mut SksmComputeGraph =
+                            &mut **g.sksm_compute.as_mut().ok_or(ENODEV)?;
+                        sc.grow_m5_pool(ddev, &self.vm, &cmd.compute_plan.geometry)?;
+                    }
                     let (fence, stamp_val) =
                         self.stamp_slot.push_full(cmd.seq, true, core::ptr::null_mut(), ts_writes)?;
                     let rollback = StampRollback::new(&self.stamp_slot, stamp_val);
@@ -3166,7 +3418,7 @@ impl Queue {
                         sc.kick_parent.clear();
                     }
                     let is_m5 = sc.is_m5;
-                    let prio: u8 = 2;
+                    let prio: u8 = SKSM_COMPUTE_PRIORITY;
                     let policy: u16 = 2;
                     let qos_class: u8 = if is_m5 { 4 } else { 0x0f };
                     let qos_share: u32 = 8192;
@@ -3335,6 +3587,16 @@ impl Queue {
                         is_m5,
                         num_clusters: self.num_clusters,
                         matrix_ops,
+                        resource_control: if cmd.has_resources {
+                            cmd.compute_plan.resource_control()
+                        } else {
+                            resources::DEFAULT_RESOURCE_CONTROL
+                        },
+                        resource_policy: if cmd.has_resources {
+                            cmd.compute_plan.resource_policy()
+                        } else {
+                            resources::DEFAULT_RESOURCE_POLICY
+                        },
                     };
 
                     // SAFETY: `desc_off + 0x1000 <= descriptors.size`.
@@ -4916,6 +5178,7 @@ impl PinnedDrop for Queue {
                             sc.rec_item_end = [None; SKSM_COMP_REC_SLOTS];
                             sc.desc_item_end = [None; SKSM_COMP_M5_DESC_SLOTS];
                             sc.needs_reconfig = true;
+                            sc.restore_default_pool();
                             sc.unbind_vm(&self.vm);
                             self.fw.return_sksm_comp_graph(sc);
                         } else {
@@ -4941,6 +5204,7 @@ impl PinnedDrop for Queue {
                             self.fw.quarantine_sksm_comp_graph(sc);
                         }
                     } else {
+                        sc.restore_default_pool();
                         sc.unbind_vm(&self.vm);
                         self.fw.return_sksm_comp_graph(sc);
                     }

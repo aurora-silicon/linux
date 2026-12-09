@@ -13,7 +13,9 @@
 use kernel::prelude::*;
 use kernel::uapi;
 
-pub(crate) const MAX_PKT_BYTES: u32 = 4096;
+use crate::resources::{ComputePlan, ComputePolicy, ComputeStorage};
+
+pub(crate) const MAX_PKT_BYTES: u32 = uapi::DRM_AURORA_MAX_PKT_BYTES;
 pub(crate) const MAX_SAMPLER_COUNT: u32 = 0x10000;
 pub(crate) const MAX_ATTACHMENT_SPANS: usize = 16;
 pub(crate) const MAX_CROSS_QUEUE_WAITS: usize = 8;
@@ -40,13 +42,29 @@ static_assert!(RENDER_SIZE == 280);
 static_assert!(core::mem::offset_of!(uapi::drm_aurora_pkt_render, isp_bgobjvals) == 188);
 static_assert!(core::mem::offset_of!(uapi::drm_aurora_pkt_render, rt_hash) == 192);
 const COMPUTE_SIZE: usize = core::mem::size_of::<uapi::drm_aurora_pkt_compute>();
+const RESOURCES_SIZE: usize = core::mem::size_of::<uapi::drm_aurora_sub_resources>();
+const PROGRAM_SIZE: usize = core::mem::size_of::<uapi::drm_aurora_compute_program>();
+/// Most compute programs one packet can carry within [`MAX_PKT_BYTES`].
+pub(crate) const MAX_COMPUTE_PROGRAMS: usize =
+    (MAX_PKT_BYTES as usize - HDR_SIZE - COMPUTE_SIZE - SUB_SIZE - RESOURCES_SIZE) / PROGRAM_SIZE;
 
 const _: () = {
     assert!(HDR_SIZE == 8);
     assert!(SUB_SIZE == 8);
     assert!(RENDER_SIZE % 8 == 0);
     assert!(COMPUTE_SIZE % 8 == 0);
+    assert!(RESOURCES_SIZE % 8 == 0);
+    assert!(PROGRAM_SIZE % 8 == 0);
+    assert!(MAX_COMPUTE_PROGRAMS >= 1 && MAX_COMPUTE_PROGRAMS <= u16::MAX as usize);
 };
+
+/// What a queue can plan from a compute packet's `DRM_AURORA_SUB_RESOURCES`: the device
+/// policy and the queue's firmware priority class. `None` refuses the sub-block.
+#[derive(Clone, Copy)]
+pub(crate) struct ComputeResources<'a> {
+    pub(crate) policy: &'a ComputePolicy,
+    pub(crate) priority: u8,
+}
 
 #[derive(Clone)]
 pub(crate) struct DecodedCmd {
@@ -62,6 +80,8 @@ pub(crate) struct DecodedCmd {
     pub(crate) ray_query: uapi::drm_aurora_sub_ray_query,
     pub(crate) has_resources: bool,
     pub(crate) resources: uapi::drm_aurora_sub_resources,
+    /// Set with `has_resources`: the folded plan of the listed compute programs.
+    pub(crate) compute_plan: ComputePlan,
     pub(crate) num_attachments: usize,
     pub(crate) attachments: [uapi::drm_aurora_attachment_span; MAX_ATTACHMENT_SPANS],
     pub(crate) num_cross_waits: usize,
@@ -70,7 +90,8 @@ pub(crate) struct DecodedCmd {
 
 impl DecodedCmd {
     pub(crate) fn zeroed() -> Self {
-        // SAFETY: all UAPI structs and fields are plain-old-data integers.
+        // SAFETY: all UAPI structs, `ComputePlan` and the remaining fields are plain-old-data
+        // integers and booleans, for which zero is valid.
         unsafe { core::mem::zeroed() }
     }
 }
@@ -120,8 +141,49 @@ fn copy_from_ring(dst: &mut [u8], ring_data: &[u8], ring_mask: u32, offset: u32)
     }
 }
 
-/// Validate and decode a private kernel-copied command packet.
-pub(crate) fn decode_packet(pkt: &[u8]) -> Result<DecodedCmd> {
+/// Validate one compute packet's `DRM_AURORA_SUB_RESOURCES` payload and fold its programs
+/// into a plan. Every field is checked before use; arithmetic on them is checked.
+fn decode_compute_resources(
+    pkt: &[u8],
+    pay_off: usize,
+    pay_len: usize,
+    count: u16,
+    res: &ComputeResources<'_>,
+) -> Result<(uapi::drm_aurora_sub_resources, ComputePlan)> {
+    let hdr: uapi::drm_aurora_sub_resources = read_pod(pkt, pay_off).ok_or(EINVAL)?;
+    if hdr.sma_units != 0
+        || hdr.mesh_storage_bytes != 0
+        || hdr.task_storage_bytes != 0
+        || hdr.scratch_bytes != 0
+        || hdr.program_count == 0
+        || hdr.program_count > MAX_COMPUTE_PROGRAMS as u64
+        || u64::from(count) != hdr.program_count
+    {
+        return Err(EINVAL);
+    }
+    let n = hdr.program_count as usize;
+    let want = n
+        .checked_mul(PROGRAM_SIZE)
+        .and_then(|b| b.checked_add(RESOURCES_SIZE))
+        .ok_or(EINVAL)?;
+    if pay_len != want {
+        return Err(EINVAL);
+    }
+    let mut demand = res.policy.demand();
+    for i in 0..n {
+        let entry: uapi::drm_aurora_compute_program =
+            read_pod(pkt, pay_off + RESOURCES_SIZE + i * PROGRAM_SIZE).ok_or(EINVAL)?;
+        demand.include(ComputeStorage::from_uapi(&entry)?)?;
+    }
+    Ok((hdr, res.policy.plan(&demand, res.priority)?))
+}
+
+/// Validate and decode a private kernel-copied command packet. `resources` is the queue's
+/// compute planner when the device implements `DRM_AURORA_FEAT_COMPUTE_RESOURCES`.
+pub(crate) fn decode_packet(
+    pkt: &[u8],
+    resources: Option<&ComputeResources<'_>>,
+) -> Result<DecodedCmd> {
     if pkt.len() < HDR_SIZE || (pkt.len() & 7) != 0 {
         return Err(EINVAL);
     }
@@ -202,8 +264,24 @@ pub(crate) fn decode_packet(pkt: &[u8]) -> Result<DecodedCmd> {
                 out.timestamps = read_pod(pkt, pay_off).ok_or(EINVAL)?;
                 out.has_timestamps = true;
             }
-            uapi::drm_aurora_sub_type_DRM_AURORA_SUB_RESOURCES
-            | uapi::drm_aurora_sub_type_DRM_AURORA_SUB_RAY_QUERY
+            uapi::drm_aurora_sub_type_DRM_AURORA_SUB_RESOURCES => {
+                let res = match resources {
+                    Some(res)
+                        if hdr.type_ as u32 == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE =>
+                    {
+                        res
+                    }
+                    _ => return Err(EOPNOTSUPP),
+                };
+                if out.has_resources {
+                    return Err(EINVAL);
+                }
+                let (rh, plan) = decode_compute_resources(pkt, pay_off, pay_len, sub.count, res)?;
+                out.resources = rh;
+                out.compute_plan = plan;
+                out.has_resources = true;
+            }
+            uapi::drm_aurora_sub_type_DRM_AURORA_SUB_RAY_QUERY
             | uapi::drm_aurora_sub_type_DRM_AURORA_SUB_ATTACHMENTS
             | uapi::drm_aurora_sub_type_DRM_AURORA_SUB_CROSS_QUEUE_WAIT => {
                 return Err(EOPNOTSUPP);
@@ -224,6 +302,7 @@ pub(crate) fn read_next(
     ring_mask: u32,
     cons: &mut u32,
     prod: u32,
+    resources: Option<&ComputeResources<'_>>,
 ) -> Result<Option<(DecodedCmd, bool)>> {
     if (prod & 7) != 0 || (*cons & 7) != 0 {
         return Err(EINVAL);
@@ -253,7 +332,7 @@ pub(crate) fn read_next(
         if hdr2.size_bytes != pkt_size {
             return Err(EINVAL);
         }
-        decode_packet(&stack_buf[..sz])?
+        decode_packet(&stack_buf[..sz], resources)?
     } else {
         let mut heap_buf = KVec::with_capacity(sz, GFP_KERNEL)?;
         heap_buf.resize(sz, 0, GFP_KERNEL)?;
@@ -262,7 +341,7 @@ pub(crate) fn read_next(
         if hdr2.size_bytes != pkt_size {
             return Err(EINVAL);
         }
-        decode_packet(&heap_buf[..sz])?
+        decode_packet(&heap_buf[..sz], resources)?
     };
 
     *cons = cons.wrapping_add(pkt_size);

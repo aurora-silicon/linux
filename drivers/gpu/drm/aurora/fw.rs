@@ -4015,6 +4015,24 @@ impl Firmware {
         }
     }
 
+    /// Note a grown M5 compute pool. A pool only grows while its queue holds the graph, so a
+    /// queue logs this a few times at most.
+    pub(crate) fn log_m5_compute_pool_grown(&self, qid: u32, asid: u32, blocks: usize, va: u64) {
+        if !self.raw_dev.is_null() {
+            // SAFETY: `raw_dev` is live for `Firmware` lifetime.
+            let dev: &kernel::device::Device =
+                unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+            dev_info!(
+                dev,
+                "M5 compute pool qid={} asid={} grown to {} blocks at {:#x}\n",
+                qid,
+                asid,
+                blocks,
+                va,
+            );
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn log_sksm_quarantine(
         &self,

@@ -43,8 +43,8 @@ const M5_COMP_RESV_START: u64 = 0x11_0400_0000;
 const M5_COMP_RESV_END: u64 = 0x11_8400_0000;
 const M5_REND_RESV_START: u64 = 0x12_0000_0000;
 const M5_REND_RESV_END: u64 = 0x13_0000_0000;
-const M5_CANONICAL_RESV_START: u64 = 0x80_0000_0000;
-const M5_CANONICAL_RESV_END: u64 = 0x90_0000_0000;
+pub(crate) const M5_CANONICAL_RESV_START: u64 = 0x80_0000_0000;
+pub(crate) const M5_CANONICAL_RESV_END: u64 = 0x90_0000_0000;
 
 const MAX_SPARSE_OP_BYTES: u64 = 1u64 << 30; /* 1 GiB per sparse/single-page bind op */
 const MAX_SPARSE_BATCH_BYTES: u64 = 2u64 << 30; /* 2 GiB total sparse bytes per VM_BIND batch */

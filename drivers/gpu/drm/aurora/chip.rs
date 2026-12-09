@@ -72,6 +72,11 @@ pub(crate) const CHIP_F_SKSM_AWAIT_ACK: u32 = 1 << 16;
 pub(crate) const CHIP_F_CLASSIC_G15_PWR: u32 = 1 << 17;
 pub(crate) const CHIP_F_ABI_FIXED_26_6: u32 = 1 << 18;
 pub(crate) const CHIP_F_REFINE_BY_HW_ID: u32 = 1 << 19;
+/// M5 compute packets plan their private-memory pool and resource words from the listed
+/// dispatch storage (`DRM_AURORA_FEAT_COMPUTE_RESOURCES`). Set where the compute pool's
+/// block size and address inventory (`SKSM_M5_RENDER_BLOCK_BYTES`,
+/// `SKSM_M5_RENDER_DIR_ENTRIES`) are this part's (stock J714 `render_pool`).
+pub(crate) const CHIP_F_M5_COMPUTE_RESOURCES: u32 = 1 << 20;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DoorbellKind {
@@ -821,7 +826,7 @@ pub(crate) static CHIPS: [ChipSpec; 20] = [
         CHIP_F_DUAL_ASC | CHIP_F_RAY_TRAVERSAL | CHIP_F_SHARED_RO_SPARSE
             | CHIP_F_PERSISTENT_GATING | CHIP_F_TYPED_DEPS | CHIP_F_CLEAN_TABLES
             | CHIP_F_M5_FW_PREP | CHIP_F_COPROC_BUFFERS | CHIP_F_G17_PIPE2_RENDER
-            | CHIP_F_SKSM_AWAIT_ACK | CHIP_F_REFINE_BY_HW_ID,
+            | CHIP_F_SKSM_AWAIT_ACK | CHIP_F_REFINE_BY_HW_ID | CHIP_F_M5_COMPUTE_RESOURCES,
         5, 62, SPARSE_RO_OFFSET_G17, 0x40000, regs::SKSM_TAG_HAL300_X, regs::SKSM_SHIFT_HAL300,
         0x0001_8244, 0x23_0000_0000, &MMIO_PROFILE_G17S, &AON_PTD_G17S,
     ),

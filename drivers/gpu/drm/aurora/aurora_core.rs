@@ -14,6 +14,7 @@ mod gem;
 mod initdata;
 mod queue;
 mod regs;
+mod resources;
 mod ring;
 mod shim;
 mod target;
@@ -142,7 +143,7 @@ mod tests {
             buf[(240 + i) & 255] = pkt[i];
         }
         let mut cons = 240u32;
-        let res = ring::read_next(&buf, 255, &mut cons, 240 + hdr.size_bytes).unwrap();
+        let res = ring::read_next(&buf, 255, &mut cons, 240 + hdr.size_bytes, None).unwrap();
         assert!(res.is_some());
         let (decoded, is_nop) = res.unwrap();
         assert!(!is_nop);
@@ -278,7 +279,7 @@ mod tests {
             core::ptr::copy_nonoverlapping((&hdr as *const uapi::drm_aurora_pkt_hdr).cast::<u8>(), pkt.as_mut_ptr(), hsz);
             core::ptr::copy_nonoverlapping((&bad_comp as *const uapi::drm_aurora_pkt_compute).cast::<u8>(), pkt.as_mut_ptr().add(hsz), csz);
         }
-        assert!(ring::decode_packet(&pkt[..hsz + csz]).is_err());
+        assert!(ring::decode_packet(&pkt[..hsz + csz], None).is_err());
 
         /* Unsupported TLV sub-block must return EOPNOTSUPP */
         let ssz = core::mem::size_of::<uapi::drm_aurora_sub_hdr>();
@@ -306,7 +307,10 @@ mod tests {
             core::ptr::copy_nonoverlapping((&ok_comp as *const uapi::drm_aurora_pkt_compute).cast::<u8>(), pkt.as_mut_ptr().add(hsz), csz);
             core::ptr::copy_nonoverlapping((&sub as *const uapi::drm_aurora_sub_hdr).cast::<u8>(), pkt.as_mut_ptr().add(hsz + csz), ssz);
         }
-        assert_eq!(ring::decode_packet(&pkt[..hsz + csz + ssz + rsz]).err(), Some(EOPNOTSUPP));
+        assert_eq!(
+            ring::decode_packet(&pkt[..hsz + csz + ssz + rsz], None).err(),
+            Some(EOPNOTSUPP)
+        );
 
         /* 2. Reserved internal VA apertures across Classic, G17P, and M5 */
         let m1 = chip::lookup_by_id(0x8103).unwrap();
@@ -403,6 +407,8 @@ mod tests {
                 is_m5: true,
                 num_clusters: 2,
                 matrix_ops: false,
+                resource_control: resources::DEFAULT_RESOURCE_CONTROL,
+                resource_policy: resources::DEFAULT_RESOURCE_POLICY,
             };
             cmd::encode_sksm_compute_m5(&mut d, &args);
             let sub_seq = u64::from_le_bytes([d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11]]);
@@ -445,8 +451,22 @@ mod tests {
             is_m5: true,
             num_clusters: 2,
             matrix_ops: true,
+            resource_control: 0x94b,
+            resource_policy: 0x200_0040_0020,
         };
         cmd::encode_sksm_compute_m5(&mut d, &margs);
+        /* The plan's resource words land in the main program's first resource writes. */
+        let reg_value = |d: &[u8], reg: u32| -> Option<u64> {
+            let n = u32::from_le_bytes([d[0x748], d[0x749], d[0x74a], d[0x74b]]) as usize;
+            (0..n).map(|i| 0x40 + i * 12).find_map(|o| {
+                let r = u32::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]]);
+                let mut v = [0u8; 8];
+                v.copy_from_slice(&d[o + 4..o + 12]);
+                (r == reg).then_some(u64::from_le_bytes(v))
+            })
+        };
+        assert_eq!(reg_value(&d, 0x0d4a1), Some(0x94b));
+        assert_eq!(reg_value(&d, 0x0a599), Some(0x200_0040_0020));
         assert_eq!(u16::from_le_bytes([d[0x18], d[0x19]]), 39);
         assert_eq!(u16::from_le_bytes([d[0x1e], d[0x1f]]), 42);
         assert_eq!(u32::from_le_bytes([d[0x748], d[0x749], d[0x74a], d[0x74b]]), 42);
@@ -722,7 +742,7 @@ mod tests {
     #[test]
     fn test_ring_hostile_packets_rejected() {
         /* Unaligned size, mismatched size, unknown type, zero-seq compute, truncated render */
-        assert!(ring::decode_packet(&[0u8; 4]).is_err());
+        assert!(ring::decode_packet(&[0u8; 4], None).is_err());
         let bad_type = uapi::drm_aurora_pkt_hdr {
             type_: 0xdead,
             flags: 0,
@@ -737,7 +757,7 @@ mod tests {
                 8,
             );
         }
-        assert!(ring::decode_packet(&raw).is_err());
+        assert!(ring::decode_packet(&raw, None).is_err());
 
         /* Truncated COMPUTE packet (header only, missing body) */
         let trunc_cl = uapi::drm_aurora_pkt_hdr {
@@ -753,7 +773,7 @@ mod tests {
                 8,
             );
         }
-        assert!(ring::decode_packet(&raw).is_err());
+        assert!(ring::decode_packet(&raw, None).is_err());
 
         /* Valid 8-byte NOP must succeed */
         let nop = uapi::drm_aurora_pkt_hdr {
@@ -769,7 +789,7 @@ mod tests {
                 8,
             );
         }
-        assert!(ring::decode_packet(&raw).is_ok());
+        assert!(ring::decode_packet(&raw, None).is_ok());
 
         /* Oversized framebuffer or invalid MSAA sample count in RENDER packet must fail */
         let hsz = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
@@ -801,7 +821,7 @@ mod tests {
                 rsz,
             );
         }
-        assert!(ring::decode_packet(&rbuf[..hsz + rsz]).is_err());
+        assert!(ring::decode_packet(&rbuf[..hsz + rsz], None).is_err());
 
         let bad_msaa = uapi::drm_aurora_pkt_render {
             seq: 1,
@@ -819,7 +839,7 @@ mod tests {
                 rsz,
             );
         }
-        assert!(ring::decode_packet(&rbuf[..hsz + rsz]).is_err());
+        assert!(ring::decode_packet(&rbuf[..hsz + rsz], None).is_err());
     }
 
     #[test]
@@ -1523,5 +1543,442 @@ mod tests {
         assert!(!vm::Vm::va_overlaps_reserved(neo, ks, ke, 0x10_8000_0000, 0x10_8000_4000));
         assert!(vm::Vm::va_overlaps_reserved(m5, ks, ke, 0x10_ffff_c000, 0x11_0000_0000));
         assert!(!vm::Vm::va_overlaps_reserved(m5, ks, ke, 0x11_0000_0000, 0x11_0000_4000));
+    }
+
+    /// Copy a POD UAPI value into `buf` at `off`; returns the offset after it.
+    fn put_pod<T: Copy>(buf: &mut [u8], off: usize, value: &T) -> usize {
+        let n = core::mem::size_of::<T>();
+        assert!(off + n <= buf.len());
+        // SAFETY: `T` is a plain-old-data UAPI struct and `off + n <= buf.len()`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                (value as *const T).cast::<u8>(),
+                buf.as_mut_ptr().add(off),
+                n,
+            );
+        }
+        off + n
+    }
+
+    fn program(
+        primary: u32,
+        secondary: u32,
+        linked: u32,
+        minimum: u32,
+        tg: u32,
+        threads: u32,
+    ) -> uapi::drm_aurora_compute_program {
+        uapi::drm_aurora_compute_program {
+            primary_bytes: primary,
+            secondary_bytes: secondary,
+            linked_bytes: linked,
+            minimum_primary_bytes: minimum,
+            threadgroup_bytes: tg,
+            threads,
+            flags: 0,
+            pad: 0,
+        }
+    }
+
+    /// A compute packet carrying one `DRM_AURORA_SUB_RESOURCES` block of `progs`. `edit`
+    /// may corrupt the sub-block header and payload header before they are written.
+    fn compute_resources_packet(
+        buf: &mut [u8],
+        progs: &[uapi::drm_aurora_compute_program],
+        edit: impl FnOnce(&mut uapi::drm_aurora_sub_hdr, &mut uapi::drm_aurora_sub_resources),
+    ) -> usize {
+        let hsz = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
+        let csz = core::mem::size_of::<uapi::drm_aurora_pkt_compute>();
+        let ssz = core::mem::size_of::<uapi::drm_aurora_sub_hdr>();
+        let rsz = core::mem::size_of::<uapi::drm_aurora_sub_resources>();
+        let psz = core::mem::size_of::<uapi::drm_aurora_compute_program>();
+        let sub_bytes = ssz + rsz + progs.len() * psz;
+        let total = hsz + csz + sub_bytes;
+        buf[..total].fill(0);
+        let hdr = uapi::drm_aurora_pkt_hdr {
+            type_: uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16,
+            flags: 0,
+            size_bytes: total as u32,
+        };
+        let body = uapi::drm_aurora_pkt_compute {
+            seq: 7,
+            cdm_ctrl_stream_base: 0x40_0000_4000,
+            cdm_ctrl_stream_end: 0x40_0000_8000,
+            ..Default::default()
+        };
+        let mut sub = uapi::drm_aurora_sub_hdr {
+            type_: uapi::drm_aurora_sub_type_DRM_AURORA_SUB_RESOURCES as u16,
+            count: progs.len() as u16,
+            size_bytes: sub_bytes as u32,
+        };
+        let mut res = uapi::drm_aurora_sub_resources {
+            program_count: progs.len() as u64,
+            ..Default::default()
+        };
+        edit(&mut sub, &mut res);
+        let mut off = put_pod(buf, 0, &hdr);
+        off = put_pod(buf, off, &body);
+        off = put_pod(buf, off, &sub);
+        off = put_pod(buf, off, &res);
+        for p in progs {
+            off = put_pod(buf, off, p);
+        }
+        off
+    }
+
+    /// The J714s topology the stock planner reference values below were taken with:
+    /// two clusters of ten enabled cores.
+    fn j714s_policy() -> resources::ComputePolicy {
+        resources::ComputePolicy::new(&[0x3ff, 0x3ff], 10).unwrap()
+    }
+
+    fn plan_of(
+        policy: &resources::ComputePolicy,
+        progs: &[[u32; 6]],
+        priority: u8,
+    ) -> Result<resources::ComputePlan> {
+        let mut demand = policy.demand();
+        for p in progs {
+            demand.include(resources::ComputeStorage {
+                primary_bytes: p[0],
+                secondary_bytes: p[1],
+                linked_bytes: p[2],
+                minimum_primary_bytes: p[3],
+                threadgroup_bytes: p[4],
+                threads: p[5],
+            })?;
+        }
+        policy.plan(&demand, priority)
+    }
+
+    #[test]
+    fn test_m5_compute_plan_matches_stock_policy() {
+        /* Reference values: stock drm/asahi g17 `M5Policy::plan_compute` (render_demand.rs,
+         * pool_budget.rs, pool.rs built unmodified for the host, J714 render_pool) on the same
+         * inputs: (minimum, ideal, blocks, resource flags, pressure, resource policy). */
+        let policy = j714s_policy();
+        let cases: [(&[[u32; 6]], u8, u64, u64, usize, u64, u32, u64); 6] = [
+            (
+                &[[0, 0, 0, 0, 0, 64]],
+                2,
+                0x180_0000,
+                0x380_0000,
+                14,
+                0x54b,
+                245,
+                0xf5_0040_0020,
+            ),
+            (
+                &[[0, 0, 0, 0, 32768, 1024]],
+                2,
+                0x200_0000,
+                0x380_0000,
+                14,
+                0x40054b,
+                258,
+                0x102_0040_0020,
+            ),
+            (
+                &[[256, 0, 0, 0, 0, 64]],
+                2,
+                0x180_0000,
+                0x480_0000,
+                18,
+                0x54b,
+                341,
+                0x155_0040_0020,
+            ),
+            (
+                &[[2048, 0, 0, 0, 0, 1024]],
+                2,
+                0x4c0_0000,
+                0xb00_0000,
+                44,
+                0x94b,
+                512,
+                0x200_0040_0020,
+            ),
+            (
+                &[[0, 0, 0, 0, 0, 64], [512, 128, 64, 256, 16384, 256]],
+                2,
+                0x1c0_0000,
+                0x400_0000,
+                16,
+                0x44054b,
+                307,
+                0x133_0040_0020,
+            ),
+            (
+                &[[2048, 0, 0, 0, 0, 1024]],
+                0,
+                0x540_0000,
+                0xb80_0000,
+                46,
+                0x94b,
+                512,
+                0x200_0040_0020,
+            ),
+        ];
+        for (progs, prio, minimum, ideal, blocks, flags, pressure, rpolicy) in cases {
+            let plan = plan_of(&policy, progs, prio).unwrap();
+            assert_eq!(plan.minimum_bytes, minimum);
+            assert_eq!(plan.ideal_bytes, ideal);
+            assert_eq!(plan.geometry.blocks, blocks);
+            assert_eq!(plan.geometry.directory_entries, 0x10_0000);
+            assert_eq!(plan.geometry.pages as usize, blocks * 0x400);
+            assert_eq!(plan.geometry.directory_bytes, 0x80_0000);
+            assert_eq!(plan.geometry.freelist_bytes, 0x4000);
+            assert_eq!(plan.resource_control(), flags);
+            assert_eq!(plan.pressure, pressure);
+            assert_eq!(plan.resource_policy(), rpolicy);
+        }
+        /* The dispatch words without a plan are the plan of an empty 64-thread program. */
+        let empty = plan_of(&policy, &[[0, 0, 0, 0, 0, 64]], 2).unwrap();
+        assert_eq!(
+            empty.resource_control(),
+            resources::DEFAULT_RESOURCE_CONTROL
+        );
+        assert_eq!(empty.resource_policy(), resources::DEFAULT_RESOURCE_POLICY);
+        /* A 16-core part (two clusters of eight). */
+        let p16 = resources::ComputePolicy::new(&[0xff, 0xff], 10).unwrap();
+        let plan = plan_of(&p16, &[[1024, 0, 0, 0, 0, 256]], 2).unwrap();
+        assert_eq!(
+            (plan.minimum_bytes, plan.ideal_bytes, plan.geometry.blocks),
+            (0x180_0000, 0x5c0_0000, 23)
+        );
+        assert_eq!((plan.resource_control(), plan.pressure), (0x54b, 512));
+        /* Stock refuses each of these. */
+        for bad in [
+            [0x80_0000, 0, 0, 0, 0, 64],
+            [0, 0, 0, 0, 114689, 32],
+            [0, 0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 4097],
+            [0, 0x8000, 0, 0, 0, 64],
+            [u32::MAX, 0, u32::MAX, 0, 0, 64],
+        ] {
+            assert_eq!(plan_of(&policy, &[bad], 2).err(), Some(EINVAL));
+        }
+        assert_eq!(
+            plan_of(&policy, &[[0, 0, 0, 0, 0, 64]], 4).err(),
+            Some(EINVAL)
+        );
+        /* No programs, no plan. */
+        assert_eq!(policy.plan(&policy.demand(), 2).err(), Some(EINVAL));
+        /* Topology the planner refuses. */
+        assert!(resources::ComputePolicy::new(&[], 10).is_err());
+        assert!(resources::ComputePolicy::new(&[0, 0], 10).is_err());
+        assert!(resources::ComputePolicy::new(&[0x3ff, 0x3ff], 4).is_err());
+        /* Pool geometry and the per-queue arena half: 189 blocks fit, 190 do not. */
+        assert!(resources::PoolGeometry::g17s(0).is_err());
+        assert!(resources::PoolGeometry::g17s(0x401).is_err());
+        assert!(queue::m5_compute_pool_fits(&resources::PoolGeometry::g17s(189).unwrap()).is_ok());
+        assert_eq!(
+            queue::m5_compute_pool_fits(&resources::PoolGeometry::g17s(190).unwrap()).err(),
+            Some(ENOMEM)
+        );
+        /* The default pool is stock's default geometry, and the graph's pool layout (tables
+         * and blocks) is the stock geometry's backing for every planned block count. */
+        let def = resources::PoolGeometry::g17s(resources::DEFAULT_POOL_BLOCKS).unwrap();
+        assert_eq!(
+            def.backing_bytes().unwrap(),
+            0x80_0000 + 0x4000 + 8 * 0x40_0000
+        );
+        let comp = queue::SksmComputeLayout::new(true, 32);
+        assert_eq!(comp.shmem_bytes(), def.backing_bytes().unwrap());
+        for blocks in [1usize, 8, 14, 40, 189] {
+            let lay = queue::SksmPoolLayout::m5_with_blocks(false, 0x84_0000_0000, blocks);
+            let geo = resources::PoolGeometry::g17s(blocks).unwrap();
+            assert_eq!(lay.total, geo.backing_bytes().unwrap());
+            assert_eq!(lay.table_bytes, geo.directory_bytes + geo.freelist_bytes);
+            assert_eq!(lay.blocks, geo.blocks);
+        }
+    }
+
+    #[test]
+    fn test_m5_compute_resources_decode() {
+        let policy = j714s_policy();
+        let res = ring::ComputeResources {
+            policy: &policy,
+            priority: 2,
+        };
+        let mixed = [
+            program(0, 0, 0, 0, 0, 64),
+            program(512, 128, 64, 256, 16384, 256),
+        ];
+        let mut buf: KVec<u8> =
+            KVec::with_capacity(uapi::DRM_AURORA_MAX_PKT_BYTES as usize, GFP_KERNEL).unwrap();
+        buf.resize(uapi::DRM_AURORA_MAX_PKT_BYTES as usize, 0, GFP_KERNEL)
+            .unwrap();
+
+        /* Valid block: folded into the stock plan of the same programs. */
+        let n = compute_resources_packet(&mut buf, &mixed, |_, _| {});
+        let cmd = ring::decode_packet(&buf[..n], Some(&res)).unwrap();
+        assert!(cmd.has_resources);
+        assert_eq!(cmd.resources.program_count, 2);
+        let want = plan_of(
+            &policy,
+            &[[0, 0, 0, 0, 0, 64], [512, 128, 64, 256, 16384, 256]],
+            2,
+        )
+        .unwrap();
+        assert_eq!(cmd.compute_plan, want);
+        /* Device without the feature: EOPNOTSUPP, as before. */
+        assert_eq!(ring::decode_packet(&buf[..n], None).err(), Some(EOPNOTSUPP));
+
+        /* Header and payload validation. */
+        let bad_edits: [&dyn Fn(&mut uapi::drm_aurora_sub_hdr, &mut uapi::drm_aurora_sub_resources);
+            8] = [
+            &|h, _| h.count = 1,
+            &|_, r| r.program_count = 1,
+            &|_, r| r.sma_units = 1,
+            &|_, r| r.mesh_storage_bytes = 1,
+            &|_, r| r.task_storage_bytes = 1,
+            &|_, r| r.scratch_bytes = 64,
+            &|h, r| {
+                h.count = 0;
+                r.program_count = 0;
+            },
+            &|h, r| {
+                h.count = 3;
+                r.program_count = 3;
+            },
+        ];
+        for edit in bad_edits {
+            let n = compute_resources_packet(&mut buf, &mixed, |h, r| edit(h, r));
+            assert_eq!(
+                ring::decode_packet(&buf[..n], Some(&res)).err(),
+                Some(EINVAL)
+            );
+        }
+        let mut flagged = mixed;
+        flagged[1].flags = 1;
+        let n = compute_resources_packet(&mut buf, &flagged, |_, _| {});
+        assert_eq!(
+            ring::decode_packet(&buf[..n], Some(&res)).err(),
+            Some(EINVAL)
+        );
+        let mut padded = mixed;
+        padded[0].pad = 1;
+        let n = compute_resources_packet(&mut buf, &padded, |_, _| {});
+        assert_eq!(
+            ring::decode_packet(&buf[..n], Some(&res)).err(),
+            Some(EINVAL)
+        );
+        let n = compute_resources_packet(&mut buf, &[program(0, 0, 0, 0, 0, 0)], |_, _| {});
+        assert_eq!(
+            ring::decode_packet(&buf[..n], Some(&res)).err(),
+            Some(EINVAL)
+        );
+        /* A demand the stock planner refuses. */
+        let n =
+            compute_resources_packet(&mut buf, &[program(0x80_0000, 0, 0, 0, 0, 64)], |_, _| {});
+        assert_eq!(
+            ring::decode_packet(&buf[..n], Some(&res)).err(),
+            Some(EINVAL)
+        );
+        /* Sub-block longer than its entries (8 trailing bytes inside the block). */
+        let n = compute_resources_packet(&mut buf, &mixed, |h, _| h.size_bytes += 8);
+        buf[4..8].copy_from_slice(&((n + 8) as u32).to_le_bytes());
+        buf[n..n + 8].fill(0);
+        assert_eq!(
+            ring::decode_packet(&buf[..n + 8], Some(&res)).err(),
+            Some(EINVAL)
+        );
+        /* Two RESOURCES blocks in one packet. */
+        let n = compute_resources_packet(&mut buf, &mixed[..1], |_, _| {});
+        let ssz = core::mem::size_of::<uapi::drm_aurora_sub_hdr>();
+        let sub_len = ssz
+            + core::mem::size_of::<uapi::drm_aurora_sub_resources>()
+            + core::mem::size_of::<uapi::drm_aurora_compute_program>();
+        let (head, tail) = buf.split_at_mut(n);
+        tail[..sub_len].copy_from_slice(&head[n - sub_len..n]);
+        buf[4..8].copy_from_slice(&((n + sub_len) as u32).to_le_bytes());
+        assert_eq!(
+            ring::decode_packet(&buf[..n + sub_len], Some(&res)).err(),
+            Some(EINVAL)
+        );
+
+        /* RESOURCES on a render packet stays unsupported. */
+        let hsz = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
+        let rsz = core::mem::size_of::<uapi::drm_aurora_pkt_render>();
+        let sub_bytes = ssz
+            + core::mem::size_of::<uapi::drm_aurora_sub_resources>()
+            + core::mem::size_of::<uapi::drm_aurora_compute_program>();
+        let rhdr = uapi::drm_aurora_pkt_hdr {
+            type_: uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16,
+            flags: 0,
+            size_bytes: (hsz + rsz + sub_bytes) as u32,
+        };
+        let render = uapi::drm_aurora_pkt_render {
+            seq: 1,
+            width_px: 64,
+            height_px: 64,
+            layers: 1,
+            samples: 1,
+            ..Default::default()
+        };
+        buf.fill(0);
+        let mut off = put_pod(&mut buf, 0, &rhdr);
+        off = put_pod(&mut buf, off, &render);
+        off = put_pod(
+            &mut buf,
+            off,
+            &uapi::drm_aurora_sub_hdr {
+                type_: uapi::drm_aurora_sub_type_DRM_AURORA_SUB_RESOURCES as u16,
+                count: 1,
+                size_bytes: sub_bytes as u32,
+            },
+        );
+        off = put_pod(
+            &mut buf,
+            off,
+            &uapi::drm_aurora_sub_resources {
+                program_count: 1,
+                ..Default::default()
+            },
+        );
+        off = put_pod(&mut buf, off, &program(0, 0, 0, 0, 0, 64));
+        assert_eq!(
+            ring::decode_packet(&buf[..off], Some(&res)).err(),
+            Some(EOPNOTSUPP)
+        );
+
+        /* The largest list a packet can carry decodes through the ring's heap path. */
+        assert_eq!(ring::MAX_COMPUTE_PROGRAMS, 124);
+        let mut many: KVec<uapi::drm_aurora_compute_program> = KVec::new();
+        for i in 0..ring::MAX_COMPUTE_PROGRAMS as u32 {
+            many.push(program(i * 16, 0, 0, 0, 0, 64), GFP_KERNEL)
+                .unwrap();
+        }
+        let n = compute_resources_packet(&mut buf, &many, |_, _| {});
+        assert!(n <= uapi::DRM_AURORA_MAX_PKT_BYTES as usize && n > 512);
+        let mut ring_mem: KVec<u8> = KVec::with_capacity(8192, GFP_KERNEL).unwrap();
+        ring_mem.resize(8192, 0, GFP_KERNEL).unwrap();
+        ring_mem[..n].copy_from_slice(&buf[..n]);
+        let mut cons = 0u32;
+        let (cmd, is_nop) = ring::read_next(&ring_mem, 8191, &mut cons, n as u32, Some(&res))
+            .unwrap()
+            .unwrap();
+        assert!(!is_nop && cmd.has_resources);
+        assert_eq!(
+            cmd.resources.program_count,
+            ring::MAX_COMPUTE_PROGRAMS as u64
+        );
+        let last = (ring::MAX_COMPUTE_PROGRAMS as u32 - 1) * 16;
+        /* Primary storage is the only dimension that varies, so the largest entry decides. */
+        assert_eq!(
+            cmd.compute_plan,
+            plan_of(&policy, &[[last, 0, 0, 0, 0, 64]], 2).unwrap()
+        );
+        /* One more entry no longer fits a packet. */
+        many.push(program(0, 0, 0, 0, 0, 64), GFP_KERNEL).unwrap();
+        let mut big: KVec<u8> = KVec::with_capacity(8192, GFP_KERNEL).unwrap();
+        big.resize(8192, 0, GFP_KERNEL).unwrap();
+        let n = compute_resources_packet(&mut big, &many, |_, _| {});
+        assert!(n > uapi::DRM_AURORA_MAX_PKT_BYTES as usize);
+        assert_eq!(
+            ring::decode_packet(&big[..n], Some(&res)).err(),
+            Some(EINVAL)
+        );
     }
 }

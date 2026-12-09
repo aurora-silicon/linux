@@ -19,6 +19,7 @@ use kernel::sync::aref::ARef;
 use kernel::sync::Arc;
 
 use crate::chip::{self, ChipSpec, OppTable, Topology};
+use crate::resources::ComputePolicy;
 use crate::file::AuroraFile;
 use crate::fw::Firmware;
 use crate::gem::AuroraGemData;
@@ -41,6 +42,9 @@ pub(crate) struct AuroraRegData<'a> {
     pub(crate) raw_dev: *mut bindings::device,
     pub(crate) spec: &'static ChipSpec,
     pub(crate) topo: Topology,
+    /// Compute private-memory planner; `Some` exactly where
+    /// `DRM_AURORA_FEAT_COMPUTE_RESOURCES` is reported.
+    pub(crate) compute_policy: Option<ComputePolicy>,
     pub(crate) uat: Arc<Uat>,
     pub(crate) fw: Arc<Firmware>,
     pub(crate) mem_bytes: AtomicI64,
@@ -227,6 +231,22 @@ impl platform::Driver for AuroraPlatformDriver {
             let sf_param = crate::module_parameters::soft_faults.value();
             let soft_faults = sf_param == 1 || (sf_param == 2 && spec.gpu_gen >= 16);
             let topo = Topology::discover(&mut spec, sgx.base, sgx.size, mem_pct, soft_faults);
+            let compute_policy = if spec.has_flag(crate::chip::CHIP_F_M5_COMPUTE_RESOURCES) {
+                let clusters = (topo.num_clusters_total as usize).min(topo.core_masks.len());
+                match ComputePolicy::new(&topo.core_masks[..clusters], topo.num_cores_per_cluster) {
+                    Ok(policy) => Some(policy),
+                    Err(e) => {
+                        dev_warn!(
+                            dev,
+                            "Aurora GPU: no compute resource policy for this topology ({:?})\n",
+                            e
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             let mut min_sram_uv = [0u32; 1];
             let sram_floor_mv = if crate::shim::of_read_u32_array(
                 raw_dev,
@@ -284,6 +304,7 @@ impl platform::Driver for AuroraPlatformDriver {
                     raw_dev,
                     spec,
                     topo,
+                    compute_policy,
                     uat: uat_reg,
                     fw: fw_reg,
                     mem_bytes: AtomicI64::new(0),
