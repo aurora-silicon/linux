@@ -69,6 +69,20 @@
 		#address-cells = <2>;
 		#size-cells = <0>;
 		status = "disabled";
+
+		/* ADT spmi-chapelF1-b */
+		pmic@b {
+			compatible = "apple,chapel-pmic", "apple,spmi-nvmem";
+			reg = <0xb SPMI_USID>;
+			read-only;
+		};
+
+		/* ADT spmi-spitfireE1-9 */
+		pmic@9 {
+			compatible = "apple,spitfire-pmic", "apple,spmi-nvmem";
+			reg = <0x9 SPMI_USID>;
+			read-only;
+		};
 	};
 
 	nub_spmi2: spmi@2a1094000 {
@@ -83,6 +97,20 @@
 		#address-cells = <2>;
 		#size-cells = <0>;
 		status = "disabled";
+
+		/* ADT spmi-sebringC1-a */
+		pmic@a {
+			compatible = "apple,sebring-pmic", "apple,spmi-nvmem";
+			reg = <0xa SPMI_USID>;
+			read-only;
+		};
+
+		/* ADT spmi-sebringC4-b */
+		pmic@b {
+			compatible = "apple,sebring-pmic", "apple,spmi-nvmem";
+			reg = <0xb SPMI_USID>;
+			read-only;
+		};
 	};
 
 	nub_spmi3: spmi@2a10d4000 {
@@ -97,6 +125,20 @@
 		#address-cells = <2>;
 		#size-cells = <0>;
 		status = "disabled";
+
+		/* ADT spmi-sebringC2-a */
+		pmic@a {
+			compatible = "apple,sebring-pmic", "apple,spmi-nvmem";
+			reg = <0xa SPMI_USID>;
+			read-only;
+		};
+
+		/* ADT spmi-sebringC3-b */
+		pmic@b {
+			compatible = "apple,sebring-pmic", "apple,spmi-nvmem";
+			reg = <0xb SPMI_USID>;
+			read-only;
+		};
 	};
 
 	nub_spmi4: spmi@2a1114000 {
@@ -111,6 +153,13 @@
 		#address-cells = <2>;
 		#size-cells = <0>;
 		status = "disabled";
+
+		/* ADT spmi-sebringC0-b */
+		pmic@b {
+			compatible = "apple,sebring-pmic", "apple,spmi-nvmem";
+			reg = <0xb SPMI_USID>;
+			read-only;
+		};
 	};
 
 	aop_spmi0: spmi@2a8894000 {

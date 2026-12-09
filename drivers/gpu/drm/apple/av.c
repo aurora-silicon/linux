@@ -1182,6 +1182,7 @@ enum av_iboot_service_kind {
 	AV_IBOOT_NONE = 0,
 	AV_IBOOT_AUDIO = 1,
 	AV_IBOOT_VIDEO = 2,
+	AV_IBOOT_CEC = 3,
 };
 
 static void av_iboot_init(struct apple_epic_service *service, const char *name,
@@ -1197,6 +1198,9 @@ static void av_iboot_init(struct apple_epic_service *service, const char *name,
 		av_video_init(service, name, class, unit);
 		if (ib)
 			dcp_iboot_av_started(ib);
+	} else if (name && strstr(name, "dcpav-cec-interface")) {
+		service->cookie = (void *)AV_IBOOT_CEC;
+		dcp_cec_service_init(service, name, class, unit);
 	} else {
 		service->cookie = (void *)AV_IBOOT_NONE;
 	}
@@ -1207,6 +1211,8 @@ static int av_iboot_report(struct apple_epic_service *service, u32 idx,
 {
 	if (service->cookie == (void *)AV_IBOOT_AUDIO)
 		return av_audiosrv_report(service, idx, data, data_size);
+	if (service->cookie == (void *)AV_IBOOT_CEC)
+		return dcp_cec_service_report(service, idx, data, data_size);
 	return 0;
 }
 
@@ -1216,6 +1222,8 @@ static void av_iboot_teardown(struct apple_epic_service *service)
 		av_audiosrv_teardown(service);
 	else if (service->cookie == (void *)AV_IBOOT_VIDEO)
 		av_video_teardown(service);
+	else if (service->cookie == (void *)AV_IBOOT_CEC)
+		dcp_cec_service_teardown(service);
 	else
 		afk_service_disable(service);
 }

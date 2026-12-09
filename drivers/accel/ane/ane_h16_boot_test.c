@@ -1483,7 +1483,8 @@ static void ane_h16_t8112_revision_test(struct kunit *test)
 /*
  * The J473 27.2 pin: its cells frame a preload of the J473 shape (tag at
  * value - 8, width at value - 4), the mutable ones normalize, and a preload
- * other than the measured one is refused.
+ * other than the measured one is refused. The rule computed from the 27.2
+ * image is tried first; the measured pin stays as the second profile.
  */
 static void ane_h16_t8112_preload_rule_test(struct kunit *test)
 {
@@ -1495,7 +1496,9 @@ static void ane_h16_t8112_preload_rule_test(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, text);
 	KUNIT_ASSERT_NOT_NULL(test, data);
-	KUNIT_EXPECT_PTR_EQ(test, ane_t8112_profiles_26b123[0].preload, r);
+	KUNIT_EXPECT_PTR_EQ(test, ane_t8112_profiles_26b123[0].preload,
+			    &ane_h14_preload_26b123_t8112);
+	KUNIT_EXPECT_PTR_EQ(test, ane_t8112_profiles_26b123[1].preload, r);
 	for (i = 0; i < r->cell_count; i++) {
 		memcpy(data + r->cells[i].value - 8, r->cells[i].tag, 4);
 		put_unaligned_le32(r->cells[i].width, data + r->cells[i].value - 4);
