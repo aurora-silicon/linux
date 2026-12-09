@@ -1241,6 +1241,13 @@ SUITES = [
     ('fwabi-gpu-gen-struct-size', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'struct-size'], KILL),
     ('fwabi-gpu-gen-drop-entry', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'drop-entry'], KILL),
     ('fwabi-gpu-gen-flip-g15-word', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'flip-g15-word'], KILL),
+    ('fwabi-gpu-image', FWABI, ['python3', '-I', '-B', 'gpu-image-check-tests.py']),
+    ('fwabi-gpu-image-fact-text', FWABI, ['python3', '-I', '-B', 'gpu-image-check-tests.py', '--mutation', 'fact-text'], KILL),
+    ('fwabi-gpu-image-fact-secondary', FWABI, ['python3', '-I', '-B', 'gpu-image-check-tests.py', '--mutation', 'fact-secondary'], KILL),
+    ('fwabi-gpu-image-fact-segment-va', FWABI, ['python3', '-I', '-B', 'gpu-image-check-tests.py', '--mutation', 'fact-segment-va'], KILL),
+    ('fwabi-gpu-image-hand-size', FWABI, ['python3', '-I', '-B', 'gpu-image-check-tests.py', '--mutation', 'hand-size'], KILL),
+    ('fwabi-gpu-image-base-layout', FWABI, ['python3', '-I', '-B', 'gpu-image-check-tests.py', '--mutation', 'base-layout'], KILL),
+    ('fwabi-gpu-image-unbound-build', FWABI, ['python3', '-I', '-B', 'gpu-image-check-tests.py', '--mutation', 'unbound-build'], KILL),
     # fwabi: the tree's firmware constants equal what the stored IPSW sweep computed for every supported release.
     ('fwabi-ipsw-sweep', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py']),
     ('fwabi-ipsw-sweep-swept-uuid', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py', '--mutation', 'swept-uuid'], KILL),
