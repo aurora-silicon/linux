@@ -2930,6 +2930,7 @@
 
 &isp {
 	apple,camera-indicator = <&dcp>;
+	apple,camera-privacy-led;
 	memory-region = <&isp_fw_text>, <&isp_fw_data>, <&isp_heap>;
 	memory-region-names = "text", "data", "heap";
 	apple,platform-id = <5>;

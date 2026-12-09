@@ -539,6 +539,11 @@
 /* The same T6050 camera as J716c (J714sAP ADT); the loader sets the J714s sensor type. */
 #include "t6050-isp.dtsi"
 
+/* This camera has a hardware in-use light. */
+&isp0 {
+	apple,camera-privacy-led;
+};
+
 /*
  * The J714s camera sizes: sensor config 8 (the 3040x2880 frame binned 2x2 to 1520x1440)
  * cropped and scaled by the ISP per size. Binning averages four pixels: indoors it shows

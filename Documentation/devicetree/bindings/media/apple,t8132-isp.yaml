@@ -136,7 +136,16 @@ properties:
       fact, set on every built-in camera that sits by a built-in panel,
       whether or not the Mac also has a camera light. Capture waits until the
       display reported a present carrying the indicator (see
-      Documentation/ABI/testing/sysfs-capture-privacy-indicator).
+      Documentation/ABI/testing/sysfs-capture-privacy-indicator). On a camera
+      with apple,camera-privacy-led only when the user asked for it.
+
+  apple,camera-privacy-led:
+    type: boolean
+    description:
+      The camera has a hardware in-use light next to the lens that comes on
+      whenever the sensor is powered, with no software involved. A hardware
+      fact. Absent on cameras without one (MacBook Neo, MacBook Pro with
+      PROLED display).
 
   apple,center-stage:
     type: boolean

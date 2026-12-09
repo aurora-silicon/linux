@@ -320,6 +320,11 @@
 
 #include "t6050-isp.dtsi"
 
+/* This camera has a hardware in-use light. */
+&isp0 {
+	apple,camera-privacy-led;
+};
+
 #include "t6050-j716c-gpu-panel.dtsi"
 
 #include "t6050-j716c-display.dtsi"

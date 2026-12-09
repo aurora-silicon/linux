@@ -236,7 +236,8 @@ ASAHI_TESTS = {
     'aop-audio-open-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-power-guard', 'no-dismiss', 'swap-dma-power-order'), out()),
     'mic-indicator-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
-        + mutations('--mutation', ('drop-hpai', 'drop-lpai', 'ungated-lp-ring', 'drop-notch-hpai', 'drop-notch-camera'), out('--output') + ['--dtc', '{dtc}']),
+        + mutations('--mutation', ('drop-hpai', 'drop-lpai', 'ungated-lp-ring', 'drop-notch-hpai', 'drop-notch-camera',
+                                                   'led-on-neo', 'drop-notch-led'), out('--output') + ['--dtc', '{dtc}']),
     'aop-bootargs-tests.py': [([], PASS)],
     # 24dc422773c9 registers another child device for each repeated service announcement.
     'aop-service-tests.py': [([], PASS),

@@ -340,6 +340,7 @@
 
 &isp {
 	apple,camera-indicator = <&dcp>;
+	apple,camera-privacy-led;
 	apple,platform-id = <1>;
 };
 

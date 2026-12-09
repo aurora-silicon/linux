@@ -303,6 +303,7 @@
 	apple,platform-id = <14>;
 	apple,temporal-filter = <1>;
 	apple,camera-indicator = <&dcp>;
+	apple,camera-privacy-led;
 };
 
 &pmp_report_isp_sys {

@@ -2,9 +2,12 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Check compiled AOP microphone indicator routes against the board policy.
 
-Every laptop gates its built-in camera on the built-in panel's indicator
+Every laptop routes its built-in camera to the built-in panel's indicator
 (apple,camera-indicator on every ISP node, enabled or left to the boot
-loader), and every AOP laptop gates its
+loader), and marks the cameras with a hardware in-use light
+(apple,camera-privacy-led: every laptop but the MacBook Neo and the PROLED
+MacBook Pros), which the kernel then gates only on request. Every AOP laptop
+gates its
 microphone array on the built-in panel's indicator
 (apple,hpai-indicator), and its low-power microphone (apple,lpai-indicator)
 wherever that capture PCM exists: on every AOP generation that has one, and
@@ -23,6 +26,8 @@ ROOT = Path(__file__).resolve().parents[2]
 DTS = "arch/arm64/boot/dts/apple"
 AUDIO = re.compile(r"apple,t\d+-aop-audio")
 ISP = re.compile(r"\"apple,t\d+-isp\"")
+# Laptops whose camera has no hardware in-use light: the panel indicator is its only one.
+NO_CAMERA_LIGHT = ("t8140-j700", "t6050-k114c", "t6050-k114s", "t6050-k116c", "t6050-k116s")
 # AOP generations without a low-power capture PCM: no lpai gate to describe.
 NO_LPAI = ("apple,t6050-aop-audio", "apple,t8142-aop-audio", "apple,t8152-aop-audio")
 def boards(tree):
@@ -47,6 +52,10 @@ def compile_dtb(tree, output, dtc, board, mutation):
         text += "\n&aop_audio { /delete-property/ apple,hpai-indicator; };\n"
     elif mutation == "drop-notch-camera" and board == "t8132-j713":
         text += "\n&isp { /delete-property/ apple,camera-indicator; };\n"
+    elif mutation == "led-on-neo" and board == "t8140-j700":
+        text += "\n&isp { apple,camera-privacy-led; };\n"
+    elif mutation == "drop-notch-led" and board == "t8132-j713":
+        text += "\n&isp { /delete-property/ apple,camera-privacy-led; };\n"
     dtb = output / f"{board}.dtb"
     subprocess.run([dtc, "-q", "-I", "dts", "-O", "dtb", "-o", str(dtb)],
                    input=text.encode("utf-8"), check=True)
@@ -74,7 +83,7 @@ def nodes(dts):
 
 
 def prop(body, name):
-    m = re.search(rf"^{re.escape(name)}(?:\s*=\s*(.*));$", body, re.M)
+    m = re.search(rf"^{re.escape(name)}(?:\s*=\s*(.*))?;$", body, re.M)
     return None if m is None else (m.group(1) or "")
 
 
@@ -86,8 +95,15 @@ def check(board, dts):
     problems = []
     for path, body in found:
         # Whatever its status: the boot loader enables the ISP on some boards.
-        if ISP.search(prop(body, "compatible") or "") and prop(body, "apple,camera-indicator") is None:
+        if not ISP.search(prop(body, "compatible") or ""):
+            continue
+        if prop(body, "apple,camera-indicator") is None:
             problems.append(f"{board}: {path} lacks apple,camera-indicator (camera ungated)")
+        light = prop(body, "apple,camera-privacy-led") is not None
+        if board in NO_CAMERA_LIGHT and light:
+            problems.append(f"{board}: {path} claims a camera light it does not have (camera ungated)")
+        elif board not in NO_CAMERA_LIGHT and not light:
+            problems.append(f"{board}: {path} lacks apple,camera-privacy-led (camera light not described)")
     audio = []
     for path, body in found:
         compatible = prop(body, "compatible") or ""
@@ -113,7 +129,7 @@ def main():
     parser.add_argument("--dtc", required=True)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--mutation", choices=("drop-hpai", "drop-lpai", "ungated-lp-ring", "drop-notch-hpai",
-                                                  "drop-notch-camera"))
+                                                  "drop-notch-camera", "led-on-neo", "drop-notch-led"))
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     tree = args.tree.resolve()

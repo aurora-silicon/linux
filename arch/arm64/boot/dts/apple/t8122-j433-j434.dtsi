@@ -96,6 +96,7 @@
 &isp {
 	apple,platform-id = <10>;
 	apple,camera-indicator = <&dcp>;
+	apple,camera-privacy-led;
 };
 
 #include "hwmon-fan-dual.dtsi"
