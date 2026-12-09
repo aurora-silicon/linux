@@ -1237,6 +1237,9 @@ impl Firmware {
             classic_recovery_work_cb,
             Arc::as_ptr(&fw) as *const Firmware as *mut c_void,
         );
+        if rw.is_null() {
+            return Err(ENOMEM);
+        }
         fw.classic_recovery_work
             .store(rw as usize as u64, Ordering::Release);
 
@@ -1247,6 +1250,9 @@ impl Firmware {
                 sksm_tvb_work_cb,
                 Arc::as_ptr(&fw) as *const Firmware as *mut c_void,
             );
+            if w.is_null() {
+                return Err(ENOMEM);
+            }
             fw.sksm_tvb_work.store(w as usize as u64, Ordering::Release);
             let sw = shim::delayed_work_alloc(
                 sksm_idle_shrink_work_cb,
@@ -2189,7 +2195,15 @@ impl Firmware {
         if self.crashed.load(Ordering::Acquire) != 0 {
             return Err(EIO);
         }
-        Ok(())
+        /* Stock g17 `wait_for_opening`: firmware that never retires its opening records is
+         * not running. */
+        if !self.raw_dev.is_null() {
+            // SAFETY: `raw_dev` is valid during probe.
+            let dev: &kernel::device::Device =
+                unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+            dev_err!(dev, "Firmware did not retire its opening records\n");
+        }
+        Err(ETIMEDOUT)
     }
 
     fn send_sksm_initdata(
@@ -4221,9 +4235,11 @@ impl Firmware {
                 shim::flush_inval_range(gen_ptr.cast::<u8>(), 64);
                 // SAFETY: `gen_ptr` is within live `priv_cluster`.
                 let fw_gen = u64::from_le(unsafe { core::ptr::read_volatile(gen_ptr) });
-                let finfo = self.classic_last_fault_info.load(Ordering::Acquire);
-                let faddr = self.classic_last_fault_addr.load(Ordering::Acquire);
-                let blamed_qid = self.classic_last_blamed_qid.load(Ordering::Acquire);
+                /* Consume what the event that started this recovery reported: a later
+                 * recovery that no RESTART names must not blame whoever holds that QID now. */
+                let finfo = self.classic_last_fault_info.swap(0, Ordering::AcqRel);
+                let faddr = self.classic_last_fault_addr.swap(0, Ordering::AcqRel);
+                let blamed_qid = self.classic_last_blamed_qid.swap(-1, Ordering::AcqRel);
                 /* Exact Apple UAT fault_info layout:
                  * bits [22:17] = vm_slot (ASID), [16:9] = unit_code, [8:7] = level,
                  * bit 4 = read (1=R, 0=W), [3:1] = reason, addr = fault_addr << 6. */
@@ -5243,11 +5259,11 @@ impl Firmware {
             return;
         }
         let was_healthy = self.healthy.swap(false, Ordering::AcqRel);
+        /* The IRQ stops queueing these now; they are freed once RTKit receive is stopped, so
+         * an event handler that already loaded a pointer never queues freed work. */
         let work =
             self.classic_recovery_work.swap(0, Ordering::AcqRel) as usize as *mut shim::WorkCtx;
-        shim::work_destroy(work);
         let tvb_work = self.sksm_tvb_work.swap(0, Ordering::AcqRel) as usize as *mut shim::WorkCtx;
-        shim::work_destroy(tvb_work);
         /* A queue dropped later may arm the shrink again; it then finds `shutdown_done` set.
          * `Firmware`'s drop frees the work item. */
         shim::delayed_work_cancel(self.sksm_shrink_work());
@@ -5445,6 +5461,8 @@ impl Firmware {
             tr.pub_renders.clear();
         }
         let _ = self.classic_comp_pool.lock().take();
+        shim::work_destroy(work);
+        shim::work_destroy(tvb_work);
     }
 }
 

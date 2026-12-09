@@ -3001,7 +3001,8 @@ impl Queue {
                 render_stamp_slot,
                 inner <- new_mutex!(QueueInner {
                     cons_bytes: 0,
-                    classic_comp,
+                    /* Set once the queue exists: a failed init returns the pipe below. */
+                    classic_comp: None,
                     sksm_compute: None,
                     sksm_render: None,
                     qid_claim: Some(qid_claim),
@@ -3023,10 +3024,15 @@ impl Queue {
         ) {
             Ok(q) => q,
             Err(e) => {
+                /* Firmware knows a Classic pipe: it goes back to the pool, never freed. */
+                if let Some(pipe) = classic_comp.take() {
+                    fw_for_err.return_classic_comp_pipe(pipe);
+                }
                 fw_for_err.free_qid(qid);
                 return Err(e);
             }
         };
+        q.inner.lock().classic_comp = classic_comp;
         q.vm.note_queue_attached();
         crate::shim::vma_allow(q.ring_bo.as_raw(), owner_file)?;
         crate::shim::vma_allow(q.progress_bo.as_raw(), owner_file)?;
@@ -3668,7 +3674,6 @@ impl Queue {
                 }
                 let ts_writes = self.resolve_timestamps(cmd, true)?;
                 if self.spec.is_classic() {
-                    let pool = self.vm.commit_classic_compute_pool(&self.fw)?;
                     let (fence, stamp_val) = self.stamp_slot.push_full(
                         cmd.seq,
                         true,
@@ -3676,6 +3681,9 @@ impl Queue {
                         ts_writes,
                     )?;
                     let rollback = StampRollback::new(&self.stamp_slot, stamp_val);
+                    /* Bumps the UMA "submitted" counter firmware reads: only once the
+                     * fence exists, so a failed push never leaves it one ahead. */
+                    let pool = self.vm.commit_classic_compute_pool(&self.fw)?;
                     let prior_render_bar = if cmd.compute.prior_render != 0 {
                         self.vm.classic_render_barrier_info()
                     } else {

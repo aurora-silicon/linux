@@ -265,6 +265,7 @@ struct aurora_pm_ctx *aurora_shim_pm_attach(struct device *dev,
 				goto err;
 			}
 			ctx->pds[i] = pd;
+			ctx->count = i + 1;
 			ctx->links[i] = device_link_add(
 				dev, pd,
 				DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME |
@@ -273,7 +274,6 @@ struct aurora_pm_ctx *aurora_shim_pm_attach(struct device *dev,
 				ret = -ENODEV;
 				goto err;
 			}
-			ctx->count = i + 1;
 		}
 	}
 
