@@ -60,6 +60,19 @@ that must fail.
   same slots as the M1 (G13G). The SoC windows (`Physical`) are not bound
   yet.
 
+- `gpu-image-check.py`: `drivers/gpu/drm/asahi/gpu-fw-images.json` (per
+  firmware build, GPU image, role and silicon revision member, the loaded
+  segments of the firmware image: offset from the first segment and size,
+  read from the image's own segment headers) against every driver block that
+  writes a firmware TEXT size: the g16 `FwLayout`s, the m3 `Layout`s and the
+  qualified `FirmwareBuild`s. TEXT size = the first segment, DATA size = the
+  span of the rest, segment VAs = `UPPER` + each offset; a two-role firmware
+  (primary then secondary) has the sums. A block that inherits fields with
+  `..BASE` is resolved, and `--list` fails on a block with a literal
+  text_size that no binding covers. The facts file also holds the builds and
+  images no driver block pins yet (13.x through 27.3 beta, G13 to G18), so a
+  new board's sizes are read from it, not measured.
+
 ## Adding a release
 
 `facts-update.py FACTS FRAGMENT` merges the facts an ingest emits for a new
