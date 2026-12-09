@@ -3126,6 +3126,8 @@ static const struct of_device_id apple_pmp_report_of_match[] = {
 	{ .compatible = "apple,t8132-pmp-v2-report", .data = &apple_pmp_offsets_t8132 },
 	{ .compatible = "apple,t8140-pmp-v2-report", .data = &apple_pmp_offsets_t8140 },
 	{ .compatible = "apple,t8142-pmp-v2-report", .data = &apple_pmp_offsets_t8142 },
+	/* T8152: the ADT's ptd-range lists T8142's entries at the same places. */
+	{ .compatible = "apple,t8152-pmp-v2-report", .data = &apple_pmp_offsets_t8142 },
 	{}
 };
 
