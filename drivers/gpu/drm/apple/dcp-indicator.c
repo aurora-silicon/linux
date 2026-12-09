@@ -350,14 +350,14 @@ static void dcp_indicator_presented(struct apple_dcp *dcp, struct dcp_indicator_
 
 /*
  * Swaps without an H17P scanout snapshot (older firmware, H17G): the swap
- * about to be submitted carries @frame (the
- * reference moves to the slot). Returns true when the swap must enable the
- * slot as a null surface to take the old image off the panel.
+ * about to be submitted carries @frame (the reference moves to the slot).
+ * Returns true when the swap must enable the slot as a null surface to take
+ * the old image off the panel.
  */
 bool dcp_indicator_swap_prepare(struct apple_dcp *dcp, struct dcp_indicator_frame *frame)
 {
 	struct dcp_camera_indicator *ci = &dcp->camera_ind;
-	struct dcp_indicator_frame *old;
+	struct dcp_indicator_frame *old, *stale = NULL;
 	unsigned long flags;
 	bool clears;
 
@@ -366,20 +366,46 @@ bool dcp_indicator_swap_prepare(struct apple_dcp *dcp, struct dcp_indicator_fram
 		return false;
 	}
 	spin_lock_irqsave(&ci->lock, flags);
+	/* Drawn before an unbind cleared the request: it must not outlive it. */
+	if (!ci->bound) {
+		stale = frame;
+		frame = NULL;
+	}
 	clears = dcp_ind_slot_clears(frame, ci->presented);
 	old = ci->pending;
 	ci->pending = frame;
+	ci->pending_armed = false;
 	spin_unlock_irqrestore(&ci->lock, flags);
 	dcp_indicator_frame_put(old);
+	dcp_indicator_frame_put(stale);
 	return clears;
 }
 
 /*
- * The swap completed; its image (or none) is now the panel's. @displayed: the
- * firmware reported it on screen (H17G), or cannot say (older firmware, whose
- * completions are presents). Only a displayed present confirms.
+ * The firmware started the prepared swap as @swap_id. Only that swap's
+ * completion promotes its image: a late completion of an earlier, aborted
+ * swap must not confirm what this one carries.
  */
-void dcp_indicator_swap_complete(struct apple_dcp *dcp, bool displayed)
+void dcp_indicator_swap_started(struct apple_dcp *dcp, u32 swap_id)
+{
+	struct dcp_camera_indicator *ci = &dcp->camera_ind;
+	unsigned long flags;
+
+	if (!ci->has_surf)
+		return;
+	spin_lock_irqsave(&ci->lock, flags);
+	ci->pending_id = swap_id;
+	ci->pending_armed = true;
+	spin_unlock_irqrestore(&ci->lock, flags);
+}
+
+/*
+ * Swap @swap_id completed; if it is the prepared one, its image (or none) is
+ * now the panel's. @displayed: the firmware reported it on screen (H17G), or
+ * cannot say (older firmware, whose completions are presents). Only a
+ * displayed present confirms.
+ */
+void dcp_indicator_swap_complete(struct apple_dcp *dcp, u32 swap_id, bool displayed)
 {
 	struct dcp_camera_indicator *ci = &dcp->camera_ind;
 	struct dcp_indicator_frame *old, *shown;
@@ -388,6 +414,11 @@ void dcp_indicator_swap_complete(struct apple_dcp *dcp, bool displayed)
 	if (!ci->has_surf)
 		return;
 	spin_lock_irqsave(&ci->lock, flags);
+	if (!ci->pending_armed || ci->pending_id != swap_id) {
+		spin_unlock_irqrestore(&ci->lock, flags);
+		return;
+	}
+	ci->pending_armed = false;
 	old = ci->presented;
 	ci->presented = ci->pending;
 	ci->pending = NULL;
@@ -411,6 +442,7 @@ void dcp_indicator_swap_abort(struct apple_dcp *dcp)
 	spin_lock_irqsave(&ci->lock, flags);
 	old = ci->pending;
 	ci->pending = NULL;
+	ci->pending_armed = false;
 	spin_unlock_irqrestore(&ci->lock, flags);
 	dcp_indicator_frame_put(old);
 }
@@ -428,6 +460,7 @@ void dcp_indicator_swap_reset(struct apple_dcp *dcp)
 	pending = ci->pending;
 	presented = ci->presented;
 	ci->pending = ci->presented = NULL;
+	ci->pending_armed = false;
 	spin_unlock_irqrestore(&ci->lock, flags);
 	dcp_indicator_frame_put(pending);
 	dcp_indicator_frame_put(presented);

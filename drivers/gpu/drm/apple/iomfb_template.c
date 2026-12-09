@@ -945,7 +945,7 @@ static void dcp_report_swap_complete(struct apple_dcp *dcp, u32 id, ktime_t now,
 		dcp_release_retained_framebuffers(dcp, id);
 		/* H17 firmware says whether the swap reached the screen; older firmware cannot. */
 		if (!dcp_indicator_scanout_held(dcp))
-			dcp_indicator_swap_complete(dcp, !DCP_FW_H17(DCP_FW_VER) || shown);
+			dcp_indicator_swap_complete(dcp, id, !DCP_FW_H17(DCP_FW_VER) || shown);
 		dcp_drm_crtc_page_flip(dcp, now);
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
 		if (shown) {
@@ -2656,6 +2656,8 @@ static void dcp_swap_clear_started(struct apple_dcp *dcp, void *data,
 
 	if (info)
 		info->swap_id = resp->swap_id;
+	if (!dcp_indicator_scanout_held(dcp))
+		dcp_indicator_swap_started(dcp, resp->swap_id);
 
 	if (!dcp_is_ext26(dcp))
 		dcp_h17p_prepare_swap(dcp);
@@ -3943,6 +3945,8 @@ static void dcp_swap_started(struct apple_dcp *dcp, void *data, void *cookie)
 			dcp_drm_crtc_vblank(dcp->crtc);
 		return;
 	}
+	if (!dcp_indicator_scanout_held(dcp))
+		dcp_indicator_swap_started(dcp, resp->swap_id);
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
 	if (dcp_peer_start_second(dcp, resp))
 		return;

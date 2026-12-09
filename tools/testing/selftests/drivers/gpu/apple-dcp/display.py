@@ -211,6 +211,8 @@ struct apple_dcp {
     struct dcp_camera_indicator {
         spinlock_t lock;
         struct dcp_indicator_frame *pending, *presented;
+        u32 pending_id;
+        bool pending_armed, bound;
         struct capture_privacy_provider cp;
         bool cp_registered;
         u32 surf;
@@ -269,6 +271,7 @@ static void dcp_swap_set_brightness(struct dcp_swap_rec *s, u32 nits) { s->bl_up
     'static struct dcp_indicator_frame *dcp_indicator_frame_get(',
     'static void dcp_indicator_presented(',
     'bool dcp_indicator_swap_prepare(',
+    'void dcp_indicator_swap_started(',
     'void dcp_indicator_swap_complete(',
     'void dcp_indicator_swap_abort(',
     'void dcp_indicator_swap_reset(',
@@ -289,7 +292,7 @@ int main(void)
 {
     struct dcp_indicator_frame a = frame(7, 1), b = frame(8, 1), c = frame(9, 1);
     struct apple_dcp dcp = {
-        .camera_ind = { .has_surf = true, .surf = 3, .cp_registered = true },
+        .camera_ind = { .has_surf = true, .surf = 3, .cp_registered = true, .bound = true },
         .desktop_complete = true,
     };
     struct dcp_camera_indicator *ci = &dcp.camera_ind;
@@ -300,17 +303,21 @@ int main(void)
 #if DCP_FW_H17(DCP_FW_VER)
     /* H17G: a completion the firmware did not put on screen confirms nothing. */
     assert(!dcp_indicator_swap_prepare(&dcp, &u));
+    dcp_indicator_swap_started(&dcp, 100);
     dcp_report_swap_complete(&dcp, 100, 0, false);
     assert(!ci->cp.reports && ci->presented == &u && u.fb.refs == 1);
     assert(dcp_indicator_swap_prepare(&dcp, NULL));
+    dcp_indicator_swap_started(&dcp, 101);
     dcp_report_swap_complete(&dcp, 101, 0, true);
     assert(!ci->cp.reports && !ci->presented && !u.fb.refs);
 #else
     /* Older firmware cannot say whether it was shown: a completion is a present. */
     assert(!dcp_indicator_swap_prepare(&dcp, &u));
+    dcp_indicator_swap_started(&dcp, 100);
     dcp_report_swap_complete(&dcp, 100, 0, false);
     assert(ci->cp.reports == 1 && ci->cp.confirmed == 6);
     assert(dcp_indicator_swap_prepare(&dcp, NULL));
+    dcp_indicator_swap_started(&dcp, 101);
     dcp_report_swap_complete(&dcp, 101, 0, false);
     assert(!ci->presented && !u.fb.refs);
     ci->cp.reports = 0;
@@ -319,12 +326,14 @@ int main(void)
 
     /* A swap without the image confirms nothing. */
     assert(!dcp_indicator_swap_prepare(&dcp, NULL));
+    dcp_indicator_swap_started(&dcp, 1);
     dcp_report_swap_complete(&dcp, 1, 0, true);
     assert(!ci->cp.reports && dcp.page_flips == 1);
 
     /* The swap carrying the image confirms its generation once it completed. */
     assert(!dcp_indicator_swap_prepare(&dcp, &a));
     assert(ci->pending == &a && !ci->cp.reports);
+    dcp_indicator_swap_started(&dcp, 2);
     dcp_report_swap_complete(&dcp, 2, 0, true);
     assert(ci->presented == &a && !ci->pending && a.fb.refs == 1);
     assert(ci->cp.reports == 1 && ci->cp.confirmed == 7 && dcp.page_flips == 2);
@@ -337,6 +346,7 @@ int main(void)
 
     /* The next swap without the image takes the shown one off: it clears the slot. */
     assert(dcp_indicator_swap_prepare(&dcp, NULL));
+    dcp_indicator_swap_started(&dcp, 3);
     dcp_report_swap_complete(&dcp, 3, 0, true);
     assert(!ci->presented && !a.fb.refs && ci->cp.reports == 1);
     /* Nothing shown, nothing to clear. */
@@ -345,6 +355,7 @@ int main(void)
     /* A frame that carries no indicator (mask 0) never confirms. */
     struct dcp_indicator_frame none = frame(10, 0);
     assert(!dcp_indicator_swap_prepare(&dcp, &none));
+    dcp_indicator_swap_started(&dcp, 4);
     dcp_report_swap_complete(&dcp, 4, 0, true);
     assert(ci->cp.reports == 1 && ci->presented == &none);
 
@@ -352,23 +363,44 @@ int main(void)
     dcp_prepare_clear_swap(&dcp, &dcp.swap_req);
     assert(dcp.swap_req.swap.swap_enabled & BIT(3));
     assert(dcp.swap_req.swap.swap_completed & BIT(3));
+    dcp_indicator_swap_started(&dcp, 5);
     dcp_report_swap_complete(&dcp, 5, 0, true);
     assert(!ci->presented && !none.fb.refs);
 
     /* Reset (sleep, shutdown) drops what is pending and what is shown. */
     struct dcp_indicator_frame d = frame(11, 1);
     assert(!dcp_indicator_swap_prepare(&dcp, &c));
+    dcp_indicator_swap_started(&dcp, 6);
     dcp_report_swap_complete(&dcp, 6, 0, true);
     assert(ci->cp.confirmed == 9 && ci->cp.reports == 2);
     assert(!dcp_indicator_swap_prepare(&dcp, &d));
     dcp_indicator_swap_reset(&dcp);
     assert(!ci->pending && !ci->presented && !c.fb.refs && !d.fb.refs);
 
+    /* A late completion of an earlier swap promotes nothing and confirms nothing. */
+    struct dcp_indicator_frame f = frame(13, 1);
+    assert(!dcp_indicator_swap_prepare(&dcp, &f));
+    dcp_indicator_swap_started(&dcp, 21);
+    dcp_report_swap_complete(&dcp, 20, 0, true);
+    assert(ci->pending == &f && !ci->presented && ci->cp.reports == 2);
+    /* Prepared but never started (rejected before the firmware took it). */
+    assert(!dcp_indicator_swap_prepare(&dcp, NULL));
+    assert(!f.fb.refs);
+    dcp_report_swap_complete(&dcp, 21, 0, true);
+    assert(!ci->presented && ci->cp.reports == 2);
+    /* An image drawn before an unbind cleared the request is dropped. */
+    struct dcp_indicator_frame g = frame(14, 1);
+    ci->bound = false;
+    assert(!dcp_indicator_swap_prepare(&dcp, &g));
+    assert(!g.fb.refs && !ci->pending);
+    ci->bound = true;
+
     /* No indicator slot: the image is dropped, nothing confirmed. */
     struct dcp_indicator_frame e = frame(12, 1);
     ci->has_surf = false;
     assert(!dcp_indicator_swap_prepare(&dcp, &e));
     assert(!e.fb.refs && !ci->pending);
+    dcp_indicator_swap_started(&dcp, 7);
     dcp_report_swap_complete(&dcp, 7, 0, true);
     assert(ci->cp.reports == 2);
     return 0;

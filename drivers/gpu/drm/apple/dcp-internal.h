@@ -685,8 +685,11 @@ struct dcp_camera_indicator {
 	unsigned int style;
 	/* The image drawn for want and the current geometry; NULL: none yet. */
 	struct dcp_indicator_frame *cur;
-	/* Non-H17 swaps: the image of the swap in flight and the one on the panel. */
+	/* Non-H17P swaps: the image of the swap in flight and the one on the panel. */
 	struct dcp_indicator_frame *pending, *presented;
+	/* The firmware's id for the swap carrying pending, once it started. */
+	u32 pending_id;
+	bool pending_armed;
 	/* The CRTC is enabled; show() reports -ENODEV otherwise. */
 	bool lit;
 	/* Bound to a DRM device with a CRTC; cleared at unbind. */
@@ -2317,7 +2320,8 @@ struct dcp_indicator_frame *dcp_indicator_swap_frame(struct apple_dcp *dcp,
 void dcp_indicator_frame_put(struct dcp_indicator_frame *frame);
 void dcp_indicator_uncovered(struct apple_dcp *dcp);
 bool dcp_indicator_swap_prepare(struct apple_dcp *dcp, struct dcp_indicator_frame *frame);
-void dcp_indicator_swap_complete(struct apple_dcp *dcp, bool displayed);
+void dcp_indicator_swap_started(struct apple_dcp *dcp, u32 swap_id);
+void dcp_indicator_swap_complete(struct apple_dcp *dcp, u32 swap_id, bool displayed);
 
 void dcp_indicator_swap_abort(struct apple_dcp *dcp);
 void dcp_indicator_swap_reset(struct apple_dcp *dcp);
