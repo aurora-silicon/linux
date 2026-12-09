@@ -170,6 +170,20 @@ const _: () = {
     assert!(sksm_render_pair_qids(SKSM_RENDER_GRAPH_SLOTS as u32 - 1).1 < MAX_QIDS);
 };
 
+/// The SKSM render pool slot a checkout takes, given the slots in use and those holding a pooled
+/// graph: the lowest free slot holding a graph, so a queue gets a warm graph whenever the pool has
+/// one, else the lowest free slot, where a graph is created. `None` when every slot is in use.
+pub(crate) const fn render_checkout_slot(in_use: u32, pooled: u32) -> Option<u32> {
+    let free = !in_use & (u32::MAX >> (u32::BITS - SKSM_RENDER_GRAPH_SLOTS as u32));
+    let warm = free & pooled;
+    let pick = if warm != 0 { warm } else { free };
+    if pick == 0 {
+        None
+    } else {
+        Some(pick.trailing_zeros())
+    }
+}
+
 /// A Classic compute pipe whose last job had not finished when its queue was dropped. It keeps
 /// its QID, still counts against the file that created the queue, and pins the VM (ASID and
 /// page tables) the job runs in until it is reclaimed.
@@ -4728,21 +4742,22 @@ impl Firmware {
         );
     }
 
-    /// Reserve the lowest free device-lifetime SKSM Render graph pool slot,
-    /// returning any warm graph to maximize reuse and bound memory footprint.
+    /// Reserve a device-lifetime SKSM Render graph pool slot (`render_checkout_slot`), returning
+    /// the warm graph it holds, if any.
     pub(crate) fn checkout_sksm_render_slot(
         &self,
     ) -> Result<(u32, Option<KBox<crate::queue::SksmRenderGraph>>)> {
         self.reclaim_quarantined_sksm();
         let mut pool = self.sksm_render_graphs.lock();
-        for id in 0..SKSM_RENDER_GRAPH_SLOTS as u32 {
-            if (pool.in_use & (1u32 << id)) == 0 {
-                pool.in_use |= 1u32 << id;
-                let existing = pool.graphs[id as usize].take();
-                return Ok((id, existing));
+        let mut pooled = 0u32;
+        for (id, g) in pool.graphs.iter().enumerate() {
+            if g.is_some() {
+                pooled |= 1u32 << id;
             }
         }
-        Err(ENOSPC)
+        let id = render_checkout_slot(pool.in_use, pooled).ok_or(ENOSPC)?;
+        pool.in_use |= 1u32 << id;
+        Ok((id, pool.graphs[id as usize].take()))
     }
 
     /// Reserve `bytes` of GPU VA in the grown-target arena for a render graph's records or TPC

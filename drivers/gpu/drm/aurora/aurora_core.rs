@@ -1313,6 +1313,25 @@ mod tests {
     }
 
     #[test]
+    fn test_sksm_render_checkout_prefers_warm() {
+        /* An empty pool: the lowest free slot, where the graph is then created. */
+        assert_eq!(fw::render_checkout_slot(0, 0), Some(0));
+        assert_eq!(fw::render_checkout_slot(0b0111, 0), Some(3));
+        /* A warm graph is taken before a lower empty slot... */
+        assert_eq!(fw::render_checkout_slot(0, 1 << 5), Some(5));
+        assert_eq!(fw::render_checkout_slot(0b0001, (1 << 9) | (1 << 4)), Some(4));
+        /* ...but never one in a slot in use (a slot in use holds no pooled graph; a quarantined
+         * graph keeps its slot in use). */
+        assert_eq!(fw::render_checkout_slot(1 << 4, 1 << 4), Some(0));
+        /* Every slot in use: ENOSPC; the last free slot is found, warm or not. */
+        let all = u32::MAX >> (u32::BITS - fw::SKSM_RENDER_GRAPH_SLOTS as u32);
+        assert_eq!(fw::render_checkout_slot(all, all), None);
+        let last = fw::SKSM_RENDER_GRAPH_SLOTS as u32 - 1;
+        assert_eq!(fw::render_checkout_slot(all & !(1 << last), 0), Some(last));
+        assert_eq!(fw::render_checkout_slot(all & !(1 << last), 1 << last), Some(last));
+    }
+
+    #[test]
     fn test_per_file_pool_shares() {
         /* No single file may hold a whole device-wide pool. */
         for c in chip::CHIPS.iter() {
