@@ -2675,6 +2675,12 @@ impl Gpu {
             "unsupported GPU firmware build: {}\n",
             measured.identity(builds.iter().flat_map(|build| build.images))
         );
+        // TEST ONLY (NEO-272): per-KiB digests of the normalized TEXT.
+        if let Some(chunks) = measured.chunk_digests(builds.iter().flat_map(|build| build.images)) {
+            for (i, d) in chunks.iter().enumerate() {
+                dev_info!(dev.as_ref(), "fwtext-chunk {:05x} {}\n", i * 1024, crate::fwid::Hex(d));
+            }
+        }
         // Builds that differ only in their core layout share an image: list each image once.
         // Compare by name and digest; the address of a `const`-promoted entry is not unique.
         let images = || builds.iter().flat_map(|build| build.images);

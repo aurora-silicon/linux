@@ -251,6 +251,38 @@ impl Measured {
     }
 }
 
+impl Measured {
+    /// TEST ONLY (NEO-272, never merged): a 4-byte SHA-256 prefix of each 1 KiB chunk of TEXT,
+    /// normalized as [`Self::identity`] does, to locate bytes that differ from the IPSW image.
+    pub(crate) fn chunk_digests(
+        &self,
+        builds: impl IntoIterator<Item = &'static FirmwareBuild>,
+    ) -> Option<KVVec<[u8; 4]>> {
+        let text_size = self.text.len() as u64;
+        let filled = builds
+            .into_iter()
+            .find(|build| build.text_size == text_size && !build.boot_filled.is_empty())
+            .map_or(&[][..], |build| build.boot_filled);
+        let records = Records::find(&self.text)?;
+        let mut copy = KVVec::from_elem(0u8, self.text.len(), GFP_KERNEL).ok()?;
+        copy.copy_from_slice(&self.text);
+        for off in records.as_slice().iter().flatten() {
+            let off = *off as usize;
+            copy.get_mut(off + 8..off + 16)?.fill(0);
+        }
+        for &(off, len) in filled {
+            let off = off as usize;
+            copy.get_mut(off..off.checked_add(len as usize)?)?.fill(0);
+        }
+        let mut out = KVVec::with_capacity(copy.len() / 1024 + 1, GFP_KERNEL).ok()?;
+        for chunk in copy.chunks(1024) {
+            let d = sha256(chunk);
+            out.push([d[0], d[1], d[2], d[3]], GFP_KERNEL).ok()?;
+        }
+        Some(out)
+    }
+}
+
 /// A measured identity, as a pinned [`FirmwareBuild`] would state it.
 pub(crate) struct Identity {
     text_size: u64,
