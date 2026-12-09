@@ -1109,6 +1109,17 @@
   },
   {
    "builds": [
+    "26B123",
+    "26B131"
+   ],
+   "file": "drivers/accel/ane/ane_fw_platform.c",
+   "kind": "ane-pin",
+   "name": "ane_t8152_code_26b123",
+   "value": "9966bec952431c88dd4aca12ee4d72917c4905f3563e6f740670db39e7fe822b",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
     "25G83"
    ],
    "file": "drivers/media/platform/apple/ave/ave.h",
