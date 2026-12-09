@@ -18,7 +18,23 @@ pub(crate) const MAX_ASIDS: usize = 64;
 pub(crate) const MAX_QIDS: u32 = 128;
 pub(crate) const MAX_CLUSTERS: usize = 64;
 pub(crate) const MAX_DIES: u32 = 4;
-pub(crate) const MAX_QUEUES_PER_FILE: u32 = 16;
+/// Largest share of a device-wide pool that one DRM file may hold: half. Entries count against
+/// the file while they are out of the pool, quarantined ones included, so one file cannot take
+/// a whole pool. This is a per-file limit only: a process that opens several files of the
+/// device gets a share in each.
+pub(crate) const fn per_file_share(pool: usize) -> usize {
+    pool / 2
+}
+
+/// Every queue holds one compute QID (a Classic compute pipe or an SKSM compute graph slot)
+/// for its lifetime, so the per-file queue cap is a share of the smaller of those pools.
+pub(crate) const MAX_QUEUES_PER_FILE: u32 = per_file_share(
+    if crate::fw::CLASSIC_COMP_MAX_PIPES < crate::fw::SKSM_COMP_GRAPH_SLOTS {
+        crate::fw::CLASSIC_COMP_MAX_PIPES
+    } else {
+        crate::fw::SKSM_COMP_GRAPH_SLOTS
+    },
+) as u32;
 pub(crate) const MAX_IN_FLIGHT: u32 = 64;
 pub(crate) const MIN_RING_BYTES: u32 = 16384;
 pub(crate) const MAX_RING_BYTES: u32 = 4 * 1024 * 1024;
@@ -151,6 +167,12 @@ pub(crate) struct ChipSpec {
 }
 
 impl ChipSpec {
+    /// Number of ASIDs (one per VM) available to clients.
+    #[inline]
+    pub(crate) const fn user_asid_count(&self) -> usize {
+        (self.last_user_asid - self.first_user_asid + 1) as usize
+    }
+
     #[inline]
     pub(crate) const fn has_flag(&self, f: u32) -> bool {
         (self.flags & f) != 0

@@ -10,7 +10,7 @@
 
 #![allow(dead_code)]
 
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU32, Ordering};
 use kernel::bindings;
 use kernel::dma_fence::{Fence, FenceChain, RawDmaFence};
 use kernel::drm;
@@ -22,32 +22,155 @@ use kernel::sync::{new_mutex, Arc, Mutex};
 use kernel::uapi;
 use kernel::uaccess::UserSlice;
 
-use crate::chip::MAX_QUEUES_PER_FILE;
+use crate::chip::{per_file_share, ChipSpec, MAX_QUEUES_PER_FILE};
 use crate::driver::{AuroraDrmDevice, AuroraDrmDriver, AuroraRegData};
 use crate::gem::{self, AuroraBo};
 use crate::queue::Queue;
 use crate::vm::Vm;
 
-const MAX_VMS_PER_FILE: usize = 16;
 const MAX_VM_BIND_OPS: usize = 1024;
 const MAX_KICK_SYNCS: usize = 4096;
+
+/// Every VM holds one ASID for its lifetime.
+#[inline]
+pub(crate) const fn max_vms_per_file(spec: &ChipSpec) -> usize {
+    per_file_share(spec.user_asid_count())
+}
+
+/// Device-wide pools whose entries a DRM file's VMs and queues hold, counted per file.
+///
+/// An entry counts against the file that took it for as long as it is out of its pool: a
+/// pipe, pair or graph the driver had to quarantine because its last job had not finished
+/// keeps its claim until it is reclaimed, and a VM keeps its claim until it is freed, even
+/// after `VM_DESTROY` while a queue still holds it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum QuotaKind {
+    /// A user ASID, held by a VM.
+    Vm,
+    /// A compute QID (a Classic compute pipe or an SKSM compute graph slot), held by a queue.
+    Queue,
+    /// An SKSM render graph (one `(TA, FS)` QID pair), held by a queue.
+    SksmRenderGraph,
+    /// A Classic render `(TA, FS)` pipe pair, held by a VM.
+    ClassicRenderPair,
+}
+
+/// Pool entries held by one DRM file's VMs, queues and quarantined pipes.
+pub(crate) struct FileQuota {
+    vm_cap: u32,
+    vms: AtomicU32,
+    queues: AtomicU32,
+    sksm_render_graphs: AtomicU32,
+    classic_render_pairs: AtomicU32,
+}
+
+impl FileQuota {
+    pub(crate) fn new(spec: &ChipSpec) -> Result<Arc<Self>> {
+        Ok(Arc::new(
+            Self {
+                vm_cap: max_vms_per_file(spec) as u32,
+                vms: AtomicU32::new(0),
+                queues: AtomicU32::new(0),
+                sksm_render_graphs: AtomicU32::new(0),
+                classic_render_pairs: AtomicU32::new(0),
+            },
+            GFP_KERNEL,
+        )?)
+    }
+
+    /// Per-file cap of `kind`: a share of its device-wide pool.
+    pub(crate) fn cap(&self, kind: QuotaKind) -> u32 {
+        match kind {
+            QuotaKind::Vm => self.vm_cap,
+            QuotaKind::Queue => MAX_QUEUES_PER_FILE,
+            QuotaKind::SksmRenderGraph => {
+                per_file_share(crate::fw::SKSM_RENDER_GRAPH_SLOTS) as u32
+            }
+            QuotaKind::ClassicRenderPair => {
+                per_file_share(crate::fw::CLASSIC_RENDER_MAX_PAIRS) as u32
+            }
+        }
+    }
+
+    fn counter(&self, kind: QuotaKind) -> &AtomicU32 {
+        match kind {
+            QuotaKind::Vm => &self.vms,
+            QuotaKind::Queue => &self.queues,
+            QuotaKind::SksmRenderGraph => &self.sksm_render_graphs,
+            QuotaKind::ClassicRenderPair => &self.classic_render_pairs,
+        }
+    }
+
+    /// Entries of `kind` this file holds now.
+    pub(crate) fn held(&self, kind: QuotaKind) -> u32 {
+        self.counter(kind).load(Ordering::Acquire)
+    }
+
+    /// Take one entry of `kind`, or fail with `ENOSPC` when the file already holds its share.
+    /// The entry is given back when the returned claim is dropped.
+    pub(crate) fn claim(self: &Arc<Self>, kind: QuotaKind) -> Result<QuotaClaim> {
+        let cap = self.cap(kind);
+        let ctr = self.counter(kind);
+        let mut cur = ctr.load(Ordering::Acquire);
+        loop {
+            if cur >= cap {
+                return Err(ENOSPC);
+            }
+            match ctr.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(seen) => cur = seen,
+            }
+        }
+        Ok(QuotaClaim {
+            quota: self.clone(),
+            kind,
+        })
+    }
+}
+
+/// One pool entry counted against a file's quota until dropped. It moves with the entry: into
+/// a quarantine slot when the driver has to keep the entry out of use.
+pub(crate) struct QuotaClaim {
+    quota: Arc<FileQuota>,
+    kind: QuotaKind,
+}
+
+impl Drop for QuotaClaim {
+    fn drop(&mut self) {
+        self.quota.counter(self.kind).fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// A VM in a file's VM list. Dropping it (`VM_DESTROY` or closing the file) tells the VM that
+/// userspace can no longer reach it.
+struct UserVm(Arc<Vm>);
+
+impl Drop for UserVm {
+    fn drop(&mut self) {
+        Vm::note_user_released(&self.0);
+    }
+}
 
 #[pin_data]
 pub(crate) struct AuroraFile {
     #[pin]
-    vms: Mutex<KVec<Arc<Vm>>>,
+    vms: Mutex<KVec<UserVm>>,
     #[pin]
     queues: Mutex<KVec<Arc<Queue>>>,
+    quota: Arc<FileQuota>,
 }
 
 impl drm::file::DriverFile for AuroraFile {
     type Driver = AuroraDrmDriver;
 
-    fn open(_device: &AuroraDrmDevice<drm::Registered>) -> Result<Pin<KBox<Self>>> {
+    fn open(device: &AuroraDrmDevice<drm::Registered>) -> Result<Pin<KBox<Self>>> {
+        let spec = device.registration_data_with(|reg| reg.spec);
+        let quota = FileQuota::new(spec)?;
         KBox::pin_init(
             pin_init!(Self {
                 vms <- new_mutex!(KVec::new()),
                 queues <- new_mutex!(KVec::new()),
+                quota,
             }),
             GFP_KERNEL,
         )
@@ -62,8 +185,8 @@ impl AuroraFile {
     fn find_vm(&self, vm_id: u32) -> Result<Arc<Vm>> {
         let g = self.vms.lock();
         g.iter()
-            .find(|v| v.id == vm_id)
-            .cloned()
+            .find(|v| v.0.id == vm_id)
+            .map(|v| v.0.clone())
             .ok_or(ENOENT)
     }
 
@@ -117,11 +240,8 @@ impl AuroraFile {
         if args.flags != 0 {
             return Err(EINVAL);
         }
-        {
-            if file.inner().vms.lock().len() >= MAX_VMS_PER_FILE {
-                return Err(ENOSPC);
-            }
-        }
+        /* The VM holds this claim (and its ASID) until it is freed. */
+        let claim = file.inner().quota.claim(QuotaKind::Vm)?;
         let vm_id = reg.next_vm_id.fetch_add(1, Ordering::Relaxed);
         let raw_file = (file as *const drm::File<Self>) as *mut bindings::drm_file;
         let vm = Vm::new(
@@ -130,6 +250,8 @@ impl AuroraFile {
             raw_file,
             reg.spec,
             reg.uat.clone(),
+            file.inner().quota.clone(),
+            claim,
             vm_id,
             args.kernel_start,
             args.kernel_end,
@@ -140,11 +262,7 @@ impl AuroraFile {
         let kend = vm.kernel_end;
 
         let inner = file.inner();
-        let mut g = inner.vms.lock();
-        if g.len() >= MAX_VMS_PER_FILE {
-            return Err(ENOSPC);
-        }
-        g.push(vm, GFP_KERNEL)?;
+        inner.vms.lock().push(UserVm(vm), GFP_KERNEL)?;
 
         args.vm_id = vm_id;
         args.kernel_start = kstart;
@@ -163,10 +281,14 @@ impl AuroraFile {
         if args.flags != 0 {
             return Err(EINVAL);
         }
-        let inner = file.inner();
-        let mut g = inner.vms.lock();
-        let pos = g.iter().position(|v| v.id == args.vm_id).ok_or(ENOENT)?;
-        let _removed = g.swap_remove(pos);
+        let removed = {
+            let inner = file.inner();
+            let mut g = inner.vms.lock();
+            let pos = g.iter().position(|v| v.0.id == args.vm_id).ok_or(ENOENT)?;
+            g.swap_remove(pos)
+        };
+        /* Outside the list lock: this may evict the VM's user mappings or free it. */
+        drop(removed);
         Ok(0)
     }
 
@@ -623,17 +745,16 @@ impl AuroraFile {
         if args.flags != 0 {
             return Err(EINVAL);
         }
-        {
-            if file.inner().queues.lock().len() >= MAX_QUEUES_PER_FILE as usize {
-                return Err(ENOSPC);
-            }
-        }
+        /* The queue holds this claim for its compute QID; a quarantine takes it over. */
+        let claim = file.inner().quota.claim(QuotaKind::Queue)?;
         let vm = file.inner().find_vm(args.vm_id)?;
         let queue_id = reg.next_queue_id.fetch_add(1, Ordering::Relaxed);
         let raw_file = (file as *const drm::File<Self>) as *mut bindings::drm_file;
         let q = Queue::new(
             dev,
             raw_file,
+            file.inner().quota.clone(),
+            claim,
             reg.spec,
             reg.topo.num_clusters_total,
             reg.fw.clone(),
@@ -648,12 +769,7 @@ impl AuroraFile {
         let prog_off = q.progress_mmap_offset;
         let ring_sz = q.ring_bytes;
 
-        let inner = file.inner();
-        let mut g = inner.queues.lock();
-        if g.len() >= MAX_QUEUES_PER_FILE as usize {
-            return Err(ENOSPC);
-        }
-        g.push(q, GFP_KERNEL)?;
+        file.inner().queues.lock().push(q, GFP_KERNEL)?;
 
         args.queue_id = queue_id;
         args.ring_bytes = ring_sz;

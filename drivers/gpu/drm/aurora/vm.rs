@@ -9,6 +9,7 @@
 
 #![allow(dead_code)]
 
+use core::mem::ManuallyDrop;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use kernel::bindings;
 use kernel::device::{Bound, Device};
@@ -24,6 +25,7 @@ use crate::abi::{put_u32, put_u64};
 use crate::chip::{ChipSpec, PAGE_SIZE};
 use crate::driver::AuroraDrmDevice;
 use crate::fence::{AuroraFenceData, StampSlot};
+use crate::file::{FileQuota, QuotaClaim, QuotaKind};
 use crate::fw::{
     ClassicRenderPipe, Firmware, FwObj, CL_R_FS_QSTATE_OFF, CL_R_FS_USER_STAMP_OFF,
     CL_R_TA_QSTATE_OFF, CL_R_TA_USER_STAMP_OFF,
@@ -249,10 +251,15 @@ pub(crate) struct VmClassicRenderState {
     pub(crate) pipe: KBox<ClassicRenderPipe>,
     pub(crate) stamp_slot: Arc<StampSlot>,
     pub(crate) last_render_had_initbm: bool,
+    /// The pair counts against the owning file's share of Classic render pairs; the claim moves
+    /// into the quarantine if the pair has to be kept out of use.
+    claim: QuotaClaim,
 }
 
 struct VmInner {
-    pt: PgTable,
+    /// Dropped explicitly in `Vm::drop` once the ASID no longer points at it, or leaked on
+    /// purpose while firmware may still walk it.
+    pt: ManuallyDrop<PgTable>,
     mappings: KVec<VmMapping>,
 }
 
@@ -270,6 +277,9 @@ pub(crate) struct Vm {
     raw_dev: *mut bindings::device,
     spec: &'static ChipSpec,
     uat: Arc<Uat>,
+    quota: Arc<FileQuota>,
+    /// This VM's ASID counts against the owning file until the VM is freed.
+    _claim: QuotaClaim,
     scratch_page_cpu: *mut u8,
     scratch_page_dma: u64,
     pub(crate) status_bo: ARef<AuroraBo>,
@@ -278,7 +288,10 @@ pub(crate) struct Vm {
     owner_file: *mut bindings::drm_file,
     fence_ctx: FenceContexts,
     active_queues: AtomicU32,
+    /// A firmware quarantine may hold this VM (set once, never cleared).
     quarantined: AtomicBool,
+    /// Userspace can no longer reach this VM: it was destroyed or its file was closed.
+    user_released: AtomicBool,
     sksm_wn_claims: AtomicU64,
     classic_render_mapped_pair: AtomicU32,
     #[pin]
@@ -302,6 +315,8 @@ impl Vm {
         owner_file: *mut bindings::drm_file,
         spec: &'static ChipSpec,
         uat: Arc<Uat>,
+        quota: Arc<FileQuota>,
+        claim: QuotaClaim,
         id: u32,
         req_kstart: u64,
         req_kend: u64,
@@ -374,6 +389,8 @@ impl Vm {
                 raw_dev,
                 spec,
                 uat,
+                quota,
+                _claim: claim,
                 scratch_page_cpu,
                 scratch_page_dma,
                 status_bo,
@@ -383,12 +400,13 @@ impl Vm {
                 fence_ctx,
                 active_queues: AtomicU32::new(0),
                 quarantined: AtomicBool::new(false),
+                user_released: AtomicBool::new(false),
                 sksm_wn_claims: AtomicU64::new(0),
                 classic_render_mapped_pair: AtomicU32::new(u32::MAX),
                 classic_compute_state <- new_mutex!(None),
                 classic_render_pipe <- new_mutex!(None),
                 inner <- new_mutex!(VmInner {
-                    pt,
+                    pt: ManuallyDrop::new(pt),
                     mappings: KVec::new(),
                 }),
             }),
@@ -433,18 +451,171 @@ impl Vm {
         }
     }
 
-    /// Detach a queue from this VM. If any queue quarantined this VM because its firmware
-    /// graph could not drain/release cleanly, remap all user VA mappings to the device scratch
-    /// page once the last active queue detaches so all user shmem BOs are freed immediately
-    /// while `TTB0[asid]` and internal kernel-hole PTEs stay valid for firmware.
-    pub(crate) fn note_queue_detached(&self, quarantine_vm: bool) {
+    /// Detach a queue from `vm`. `quarantine_vm` means the queue left a pipe or graph in a
+    /// firmware quarantine that now holds `vm`. When the last queue detaches, the VM gives back
+    /// its Classic render pair (quarantining it, which holds `vm` too, if its last job has not
+    /// finished).
+    pub(crate) fn note_queue_detached(vm: &Arc<Vm>, quarantine_vm: bool) {
         if quarantine_vm {
-            self.quarantined.store(true, Ordering::Release);
+            vm.quarantined.store(true, Ordering::Release);
         }
-        let prev = self.active_queues.fetch_sub(1, Ordering::AcqRel);
-        if prev == 1 && self.quarantined.load(Ordering::Acquire) {
+        let prev = vm.active_queues.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            Self::release_classic_render(vm);
+            vm.evict_if_abandoned();
+        }
+    }
+
+    /// Userspace can no longer reach `vm` (`VM_DESTROY` or file close).
+    pub(crate) fn note_user_released(vm: &Arc<Vm>) {
+        vm.user_released.store(true, Ordering::Release);
+        vm.evict_if_abandoned();
+    }
+
+    /// A VM that userspace has released and no queue uses can still be held by a firmware
+    /// quarantine, possibly for a long time. Its user mappings then go to its scratch page, so
+    /// user BOs are freed now, while `TTB0[asid]` and the internal PTEs stay valid for firmware.
+    /// A VM userspace still holds is never evicted: its mappings are its owner's to change.
+    fn evict_if_abandoned(&self) {
+        if self.user_released.load(Ordering::Acquire)
+            && self.quarantined.load(Ordering::Acquire)
+            && self.active_queues.load(Ordering::Acquire) == 0
+        {
             self.evict_user_mappings_to_scratch();
         }
+    }
+
+    /// Wait up to 12 s for a Classic GPU recovery in progress to finish.
+    fn wait_classic_recovery(fw: &Firmware) {
+        if fw.is_classic_recovering() {
+            for _ in 0..12_000 {
+                if !fw.is_classic_recovering() || !fw.is_healthy() {
+                    break;
+                }
+                kernel::time::delay::fsleep(kernel::time::Delta::from_millis(1));
+            }
+        }
+    }
+
+    /// Wait for a Classic render pair's TA and FS queues to drain (after any GPU recovery in
+    /// progress). False means a job may still be running.
+    fn drain_classic_render(st: &VmClassicRenderState) -> bool {
+        Self::wait_classic_recovery(&st.fw);
+        // SAFETY: offsets lie within `rgraph` (`CL_R_GRAPH_BYTES` = 0x9000).
+        unsafe {
+            let ta = st.fw.drain_classic_qstate(
+                st.pipe.rgraph.cpu.add(CL_R_TA_QSTATE_OFF),
+                st.pipe.rgraph.cpu.add(CL_R_TA_USER_STAMP_OFF),
+                st.pipe.last_target,
+            );
+            let fs = st.fw.drain_classic_qstate(
+                st.pipe.rgraph.cpu.add(CL_R_FS_QSTATE_OFF),
+                st.pipe.rgraph.cpu.add(CL_R_FS_USER_STAMP_OFF),
+                st.pipe.last_target,
+            );
+            ta && fs
+        }
+    }
+
+    /// Stop completion delivery for a Classic render pair's stamp slot and wait until no
+    /// hard-IRQ handler still holds it, so the slot is never torn down in IRQ context. Work the
+    /// FS completion stamp shows finished (its IRQ may not have been handled yet) retires as
+    /// done; only work it has not reached is cancelled.
+    fn retire_classic_render_slot(st: &mut VmClassicRenderState) {
+        st.fw.unregister_slot(st.pipe.fs_event_id);
+        // SAFETY: `CL_R_FS_USER_STAMP_OFF` lies within `rgraph` (`CL_R_GRAPH_BYTES` = 0x9000),
+        // the live stamp cell this slot was registered with.
+        unsafe {
+            st.fw.retire_to_user_stamp(
+                &st.stamp_slot,
+                st.pipe.rgraph.cpu.add(CL_R_FS_USER_STAMP_OFF),
+            );
+        }
+        st.stamp_slot.abort_all(ECANCELED);
+        st.stamp_slot.detach_pages();
+        st.fw.sync_irq_slot_readers();
+        st.pipe.stamp_base = st.stamp_slot.current_stamp();
+    }
+
+    /// Give back the VM's Classic render pair once no queue is attached. If its last job has
+    /// not finished, the pair stays mapped here and out of use, and the firmware quarantine
+    /// pins this VM (ASID and page tables) until the job is done or a GPU recovery retires it.
+    fn release_classic_render(vm: &Arc<Vm>) {
+        let mut guard = vm.classic_render_pipe.lock();
+        /* A queue that attached meanwhile keeps the pair. */
+        if vm.active_queues.load(Ordering::Acquire) != 0 {
+            return;
+        }
+        let Some(mut st) = guard.take() else {
+            return;
+        };
+        let drained = Self::drain_classic_render(&st);
+        Self::retire_classic_render_slot(&mut st);
+        let VmClassicRenderState {
+            fw, pipe, claim, ..
+        } = st;
+        if drained {
+            if vm
+                .classic_render_mapped_pair
+                .swap(u32::MAX, Ordering::AcqRel)
+                != u32::MAX
+            {
+                vm.unmap_classic_render_ranges();
+            }
+            fw.return_classic_render_pipe(pipe);
+        } else {
+            vm.quarantined.store(true, Ordering::Release);
+            /* The pair keeps counting against this VM's file until it is reclaimed. */
+            fw.quarantine_classic_render_pipe(pipe, vm.clone(), claim);
+        }
+    }
+
+    /// Called before this VM leases a render pair, without its render lock (the reclaim takes
+    /// it to unmap a pair). Gives back idle quarantined pairs. A pair this VM gave back while its
+    /// last job was still running stays quarantined and mapped here, at the addresses every pair
+    /// uses; another pair must not be mapped over it while that job may run. The lease waits
+    /// until that pair is reclaimed: its job finishes, or a GPU recovery retires it (a recovery
+    /// in progress reclaims when it ends, so none is polled meanwhile). A refused kick is a lost
+    /// device to Mesa, so the wait has no time limit; a fatal signal ends it (EINTR), and so does
+    /// firmware marked unhealthy with the pair still mapped (EIO, as the kick itself fails then).
+    fn reclaim_before_lease(&self, fw: &Firmware) -> Result {
+        fw.reclaim_quarantined_classic();
+        while self.classic_render_mapped_pair.load(Ordering::Acquire) != u32::MAX {
+            if !fw.is_healthy() {
+                return Err(EIO);
+            }
+            if shim::cond_resched_or_fatal() {
+                return Err(EINTR);
+            }
+            kernel::time::delay::fsleep(Delta::from_micros(crate::fw::CLASSIC_DRAIN_POLL_US));
+            if !fw.is_classic_recovering() {
+                fw.reclaim_quarantined_classic();
+            }
+        }
+        Ok(())
+    }
+
+    /// Called when firmware reclaims this VM's quarantined render pair `pair_id`: unmap it.
+    /// A VM leases no other pair while this one is still mapped (`reclaim_before_lease`).
+    pub(crate) fn release_quarantined_classic_render(&self, pair_id: u32) {
+        let _guard = self.classic_render_pipe.lock();
+        if self
+            .classic_render_mapped_pair
+            .compare_exchange(pair_id, u32::MAX, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.unmap_classic_render_ranges();
+        }
+    }
+
+    /// Refuse user binds once userspace released the VM (checked under `inner`): a bind that
+    /// raced with `VM_DESTROY` must not add mappings after an eviction to the scratch page.
+    #[inline]
+    fn check_user_reachable(&self) -> Result {
+        if self.user_released.load(Ordering::Acquire) {
+            return Err(ENOENT);
+        }
+        Ok(())
     }
 
     pub(crate) fn evict_user_mappings_to_scratch(&self) {
@@ -695,6 +866,7 @@ impl Vm {
         let mut dropped: KVec<VmMapping> = KVec::new();
         {
             let mut g = self.inner.lock();
+            self.check_user_reachable()?;
             g.mappings.reserve(4, GFP_KERNEL)?;
             dropped.reserve(g.mappings.len(), GFP_KERNEL)?;
             if single_page {
@@ -784,6 +956,7 @@ impl Vm {
         let mut freed_l3: KVec<(*mut u8, u64)> = KVec::new();
         let commit_res: Result = (|| {
             let mut g = self.inner.lock();
+            self.check_user_reachable()?;
             g.mappings.reserve(resolved.len().saturating_mul(2) + 4, GFP_KERNEL)?;
             dropped.reserve(g.mappings.len().saturating_add(resolved.len()), GFP_KERNEL)?;
             for (op, bo_opt, pages) in resolved.iter() {
@@ -1007,8 +1180,9 @@ impl Vm {
 
     /// Sleep out what is left of `CLASSIC_REINIT_IDLE` since a render pair went idle (`since`;
     /// `None` for a pair never given back), before its allocators are rewritten for another VM.
-    /// Process context, holding only this VM's render lock and the kicking queue's lock, which
-    /// neither interrupt handlers nor GPU recovery take.
+    /// Process context, holding only this VM's render lock and the kicking queue's lock: neither
+    /// is taken in interrupt context, and GPU recovery takes a VM's render lock only to unmap a
+    /// quarantined pair, which a VM leasing a pair does not have (`reclaim_before_lease`).
     pub(crate) fn wait_classic_reinit_idle(since: Option<Instant<Monotonic>>) {
         if let Some(since) = since {
             let left = CLASSIC_REINIT_IDLE - since.elapsed();
@@ -1192,8 +1366,18 @@ impl Vm {
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         fw: &Arc<Firmware>,
     ) -> Result<Arc<StampSlot>> {
+        let leasing = self.classic_render_pipe.lock().is_none();
+        if leasing {
+            self.reclaim_before_lease(fw)?;
+        }
         let mut guard = self.classic_render_pipe.lock();
         if guard.is_none() {
+            /* `reclaim_before_lease` left no pair mapped here, and none can be quarantined while
+             * this queue is attached. Never map a second pair over one still mapped. */
+            if self.classic_render_mapped_pair.load(Ordering::Acquire) != u32::MAX {
+                return Err(EBUSY);
+            }
+            let claim = self.quota.claim(QuotaKind::ClassicRenderPair)?;
             let pipe = fw.checkout_classic_render_pipe()?;
             let pair_id = pipe.pair_id;
             let slot = match Arc::pin_init(
@@ -1224,6 +1408,7 @@ impl Vm {
                 pipe,
                 stamp_slot: slot,
                 last_render_had_initbm: false,
+                claim,
             });
         }
         let st = (*guard).as_mut().ok_or(ENODEV)?;
@@ -1239,6 +1424,8 @@ impl Vm {
             if owner != self.uid {
                 if owner != 0 {
                     Self::wait_classic_reinit_idle(st.pipe.idle_since);
+                    /* Firmware may still use allocator state while it recovers. */
+                    Self::wait_classic_recovery(fw);
                     Self::scrub_classic_render_slots(rp, true)?;
                 }
                 rp.owner_vm_uid.store(self.uid, Ordering::Release);
@@ -1741,42 +1928,55 @@ impl Vm {
 #[pinned_drop]
 impl PinnedDrop for Vm {
     fn drop(self: Pin<&mut Self>) {
+        /* Set when firmware may still walk this address space: then the ASID, page tables and
+         * scratch page are deliberately leaked instead of freed or reused. */
+        let mut keep_address_space = false;
         if let Some(mut st) = self.classic_render_pipe.lock().take() {
-            if st.fw.is_classic_recovering() {
-                for _ in 0..12_000 {
-                    if !st.fw.is_classic_recovering() || !st.fw.is_healthy() {
-                        break;
-                    }
-                    kernel::time::delay::fsleep(kernel::time::Delta::from_millis(1));
+            /* Unreachable: only a kick on an attached queue leases a pair, every queue holds
+             * this VM, and the last queue to detach gives the pair back
+             * (`release_classic_render`). Should it happen anyway, the pair's last job may still
+             * run in this address space: the pair then stays out of use and the address space
+             * alive rather than either being freed. */
+            kernel::warn_on!(true);
+            let drained = Self::drain_classic_render(&st);
+            Self::retire_classic_render_slot(&mut st);
+            let VmClassicRenderState {
+                fw, pipe, claim, ..
+            } = st;
+            if drained {
+                if self
+                    .classic_render_mapped_pair
+                    .swap(u32::MAX, Ordering::AcqRel)
+                    != u32::MAX
+                {
+                    self.unmap_classic_render_ranges();
                 }
+                fw.return_classic_render_pipe(pipe);
+                drop(claim);
+            } else {
+                /* A VM cannot pin itself from its own drop: keep the pair out of use for good.
+                 * The leaked pair never returns to the pool, so it keeps counting too. */
+                keep_address_space = true;
+                core::mem::forget(claim);
+                let _ = KBox::into_raw(pipe);
             }
-            // SAFETY: offsets lie within `rgraph` (`CL_R_GRAPH_BYTES` = 0x9000).
-            unsafe {
-                st.fw.drain_classic_qstate(
-                    st.pipe.rgraph.cpu.add(CL_R_TA_QSTATE_OFF),
-                    st.pipe.rgraph.cpu.add(CL_R_TA_USER_STAMP_OFF),
-                    st.pipe.last_target,
-                );
-                st.fw.drain_classic_qstate(
-                    st.pipe.rgraph.cpu.add(CL_R_FS_QSTATE_OFF),
-                    st.pipe.rgraph.cpu.add(CL_R_FS_USER_STAMP_OFF),
-                    st.pipe.last_target,
-                );
-            }
-            st.fw.unregister_slot(st.pipe.fs_event_id);
-            st.stamp_slot.abort_all(ECANCELED);
-            st.stamp_slot.detach_pages();
-            if self.classic_render_mapped_pair.swap(u32::MAX, Ordering::AcqRel) != u32::MAX {
-                self.unmap_classic_render_ranges();
-            }
-            st.pipe.stamp_base = st.stamp_slot.current_stamp();
-            st.fw.return_classic_render_pipe(st.pipe);
         }
         if let Some(_comp) = self.classic_compute_state.lock().take() {
             self.unmap_internal_ranges(&CLASSIC_COMPUTE_CLIENT_RANGES);
         }
         crate::shim::vma_revoke(self.status_bo.as_raw(), self.owner_file);
+        if keep_address_space {
+            kernel::pr_warn_once!(
+                "drm_aurora: VM {} freed with GPU work still running; keeping its address space\n",
+                self.id
+            );
+            /* User BOs go away; the running job sees only the scratch page. */
+            self.evict_user_mappings_to_scratch();
+            return;
+        }
         self.uat.free_asid(self.asid);
         shim::dma_free(self.raw_dev, PAGE_SIZE, self.scratch_page_cpu, self.scratch_page_dma);
+        // SAFETY: the ASID no longer points at the page tables and nothing else uses them.
+        unsafe { ManuallyDrop::drop(&mut self.inner.lock().pt) };
     }
 }

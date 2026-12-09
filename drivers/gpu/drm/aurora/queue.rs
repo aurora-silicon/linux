@@ -29,7 +29,7 @@ use crate::cmd::{
 };
 use crate::driver::AuroraDrmDevice;
 use crate::fence::{StampSlot, TimestampWrite};
-use crate::file::AuroraFile;
+use crate::file::{AuroraFile, FileQuota, QuotaClaim, QuotaKind};
 use crate::fw::{
     ClassicCompPipe, Firmware, FwObj, CL_FW_STAMP_OFF, CL_NOTIFIER_OFF, CL_QINFO_OFF,
     CL_QSTATE_OFF, CL_RING_OFF, CL_R_FS_FW_STAMP_OFF, CL_R_FS_NOTIFIER_OFF, CL_R_FS_QINFO_OFF,
@@ -694,6 +694,8 @@ pub(crate) struct SksmComputeGraph {
     kill_cookie: u64,
     quarantine_rgen: u64,
     pinned_vm: Option<Arc<Vm>>,
+    /// While quarantined: the claim of the file whose queue left the graph there.
+    quarantine_claim: Option<QuotaClaim>,
 }
 
 /// Whether an SKSM compute queue's next kick names the QID's previous kick as its parent, as
@@ -1201,6 +1203,7 @@ impl SksmComputeGraph {
             kill_cookie: 0,
             quarantine_rgen: 0,
             pinned_vm: None,
+            quarantine_claim: None,
         });
 
         /* Phase 2: map into the client VM and the lower table. */
@@ -1394,6 +1397,8 @@ pub(crate) struct SksmRenderGraph {
     kill_cookie: u64,
     quarantine_rgen: u64,
     pinned_vm: Option<Arc<Vm>>,
+    /// While quarantined: the claim of the file whose queue left the graph there.
+    quarantine_claim: Option<QuotaClaim>,
 }
 
 impl SksmRenderGraph {
@@ -1860,6 +1865,7 @@ impl SksmRenderGraph {
                 kill_cookie: 0,
                 quarantine_rgen: 0,
                 pinned_vm: None,
+                quarantine_claim: None,
             }))
         })();
         let mut g = match res {
@@ -2072,6 +2078,10 @@ struct QueueInner {
     classic_comp: Option<KBox<ClassicCompPipe>>,
     sksm_compute: Option<KBox<SksmComputeGraph>>,
     sksm_render: Option<KBox<SksmRenderGraph>>,
+    /// The compute QID counts against the owning file's share of queues.
+    qid_claim: Option<QuotaClaim>,
+    /// The render graph counts against the owning file's share of SKSM render graphs.
+    sksm_render_claim: Option<QuotaClaim>,
     last_was_compute: bool,
     last_comp_kick: Option<(u32, u64)>,
     last_comp_visible: bool,
@@ -2110,6 +2120,7 @@ pub(crate) struct Queue {
     ring_bo: ARef<AuroraBo>,
     progress_bo: ARef<AuroraBo>,
     owner_file: *mut bindings::drm_file,
+    quota: Arc<FileQuota>,
     _ring_vmap: kernel::drm::gem::shmem::VMapOwned<gem::AuroraGemData, 0>,
     _progress_vmap: kernel::drm::gem::shmem::VMapOwned<gem::AuroraGemData, PAGE_SIZE>,
     _fw_scratch: Option<FwObj>,
@@ -2130,6 +2141,8 @@ impl Queue {
     pub(crate) fn new(
         ddev: &AuroraDrmDevice,
         owner_file: *mut bindings::drm_file,
+        quota: Arc<FileQuota>,
+        qid_claim: QuotaClaim,
         spec: &'static ChipSpec,
         num_clusters: u32,
         fw: Arc<Firmware>,
@@ -2242,6 +2255,7 @@ impl Queue {
                 ring_bo,
                 progress_bo,
                 owner_file,
+                quota,
                 _ring_vmap: ring_vmap,
                 _progress_vmap: progress_vmap,
                 _fw_scratch: fw_scratch,
@@ -2253,6 +2267,8 @@ impl Queue {
                     classic_comp,
                     sksm_compute: None,
                     sksm_render: None,
+                    qid_claim: Some(qid_claim),
+                    sksm_render_claim: None,
                     last_was_compute: true,
                     last_comp_kick: None,
                     last_comp_visible: false,
@@ -2834,6 +2850,7 @@ impl Queue {
                     let is_first = !pipe.registered;
                     pipe.submitted = pipe.submitted.wrapping_add(1);
                     pipe.last_target = target_stamp;
+                    pipe.last_rgen = self.fw.reset_generation();
 
                     let p = ComputeEncodeParams {
                         desc_low_va: work_low_va,
@@ -3467,6 +3484,7 @@ impl Queue {
                 let draw_uuid = (pipe.submitted as u32).wrapping_add(1);
                 pipe.submitted = pipe.submitted.wrapping_add(1);
                 pipe.last_target = target_stamp;
+                pipe.last_rgen = prepared_rgen;
 
                 let rw_off = rslot * CL_R_WORK_SLOT_STRIDE;
                 let ta_work_off = rw_off;
@@ -3783,6 +3801,7 @@ impl Queue {
             } else {
                 /* SKSM Render (G17P HAL200 & M5 HAL300) */
                 if g.sksm_render.is_none() {
+                    let claim = self.quota.claim(QuotaKind::SksmRenderGraph)?;
                     g.sksm_render = Some(SksmRenderGraph::checkout_or_create(
                         ddev,
                         self.fw.clone(),
@@ -3790,6 +3809,7 @@ impl Queue {
                         self.spec,
                         &self.render_stamp_slot,
                     )?);
+                    g.sksm_render_claim = Some(claim);
                 }
                 let ts_writes = self.resolve_timestamps(cmd, false)?;
                 let (fence, stamp_val) = self.render_stamp_slot.push_full(
@@ -4655,13 +4675,16 @@ impl Queue {
 #[pinned_drop]
 impl PinnedDrop for Queue {
     fn drop(self: Pin<&mut Self>) {
-        let (prog_ptr, comp_pipe, sksm_comp, sksm_rend) = {
+        /* Claims move into a quarantine with what they count, and are given back otherwise. */
+        let (prog_ptr, comp_pipe, sksm_comp, sksm_rend, mut qid_claim, mut rend_claim) = {
             let mut g = self.inner.lock();
             (
                 g.progress_vmap_ptr,
                 g.classic_comp.take(),
                 g.sksm_compute.take(),
                 g.sksm_render.take(),
+                g.qid_claim.take(),
+                g.sksm_render_claim.take(),
             )
         };
         if self.spec.is_classic() {
@@ -4671,18 +4694,27 @@ impl PinnedDrop for Queue {
         let mut quarantined_vm = false;
         if let Some(mut pipe) = comp_pipe {
             // SAFETY: offsets lie within `fw_scratch` (`CL_PIPE_SCRATCH_BYTES` = 0x5000).
-            unsafe {
+            let drained = unsafe {
                 self.fw.drain_classic_qstate(
                     pipe.fw_scratch.cpu.add(CL_QSTATE_OFF),
                     pipe.fw_scratch.cpu.add(CL_USER_STAMP_OFF),
                     pipe.last_target,
-                );
-            }
+                )
+            };
             self.fw.unregister_slot(self.event_id);
             self.stamp_slot.abort_all(ECANCELED);
             self.stamp_slot.detach_pages();
             pipe.stamp_base = self.stamp_slot.current_stamp();
-            self.fw.return_classic_comp_pipe(pipe);
+            if drained {
+                self.fw.return_classic_comp_pipe(pipe);
+            } else {
+                /* The last job may still run in this VM: keep the pipe and its QID out of use
+                 * and the VM (ASID, page tables) alive until firmware reclaims the pipe. */
+                keep_qid_quarantined = true;
+                quarantined_vm = true;
+                self.fw
+                    .quarantine_classic_comp_pipe(pipe, self.vm.clone(), qid_claim.take());
+            }
         } else {
             if self.fw.is_classic_recovering() {
                 for _ in 0..12_000 {
@@ -4734,7 +4766,8 @@ impl PinnedDrop for Queue {
                             sc.unbind_vm(&self.vm);
                             self.fw.return_sksm_comp_graph(sc);
                         } else {
-                            /* Release timed out: keep VM/ASID pinned (with user BOs evicted to scratch on last queue drop). */
+                            /* Release timed out: keep VM/ASID pinned (user BOs go to the scratch page
+                             * once userspace has released the VM and no queue uses it). */
                             let kill_cookie = ((self.qid as u64) + 1) | (sc.submitted.wrapping_add(1) << 16);
                             let _ = self.fw.sksm_context_kill(sc.ctx_state.gpu_va, kill_cookie);
                             self.fw.log_sksm_quarantine(
@@ -4749,6 +4782,7 @@ impl PinnedDrop for Queue {
                             sc.kill_cookie = kill_cookie;
                             sc.quarantine_rgen = self.fw.reset_generation();
                             sc.pinned_vm = Some(self.vm.clone());
+                            sc.quarantine_claim = qid_claim.take();
                             keep_qid_quarantined = true;
                             quarantined_vm = true;
                             self.fw.quarantine_sksm_comp_graph(sc);
@@ -4762,8 +4796,9 @@ impl PinnedDrop for Queue {
                      * so abandoned queues do not accumulate live scheduler state on RTKit. */
                     let kill_cookie = ((self.qid as u64) + 1) | (sc.submitted.wrapping_add(1) << 16);
                     let _ = self.fw.sksm_context_kill(sc.ctx_state.gpu_va, kill_cookie);
-                    /* Keep VM/ASID pinned (with user BOs evicted to scratch on last queue drop)
-                     * so firmware never triggers an unmapped-ASID recovery storm. */
+                    /* Keep VM/ASID pinned (user BOs go to the scratch page once userspace has
+                     * released the VM and no queue uses it) so firmware never triggers an
+                     * unmapped-ASID recovery storm. */
                     self.fw.log_sksm_quarantine(
                         "compute",
                         self.qid,
@@ -4776,6 +4811,7 @@ impl PinnedDrop for Queue {
                     sc.kill_cookie = kill_cookie;
                     sc.quarantine_rgen = self.fw.reset_generation();
                     sc.pinned_vm = Some(self.vm.clone());
+                    sc.quarantine_claim = qid_claim.take();
                     keep_qid_quarantined = true;
                     quarantined_vm = true;
                     self.fw.quarantine_sksm_comp_graph(sc);
@@ -4866,6 +4902,7 @@ impl PinnedDrop for Queue {
                             sr.kill_cookie = kill_cookie;
                             sr.quarantine_rgen = self.fw.reset_generation();
                             sr.pinned_vm = Some(self.vm.clone());
+                            sr.quarantine_claim = rend_claim.take();
                             quarantined_vm = true;
                             self.fw.quarantine_sksm_render_graph(slot_id, sr);
                         }
@@ -4892,6 +4929,7 @@ impl PinnedDrop for Queue {
                     sr.kill_cookie = kill_cookie;
                     sr.quarantine_rgen = self.fw.reset_generation();
                     sr.pinned_vm = Some(self.vm.clone());
+                    sr.quarantine_claim = rend_claim.take();
                     quarantined_vm = true;
                     self.fw.quarantine_sksm_render_graph(slot_id, sr);
                 } else {
@@ -4914,9 +4952,11 @@ impl PinnedDrop for Queue {
         self.render_stamp_slot.drain_retired_timestamps();
         crate::shim::vma_revoke(self.progress_bo.as_raw(), self.owner_file);
         crate::shim::vma_revoke(self.ring_bo.as_raw(), self.owner_file);
-        self.vm.note_queue_detached(quarantined_vm);
+        Vm::note_queue_detached(&self.vm, quarantined_vm);
         if !keep_qid_quarantined {
             self.fw.free_qid(self.qid);
         }
+        drop(rend_claim);
+        drop(qid_claim);
     }
 }

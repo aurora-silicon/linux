@@ -23,6 +23,7 @@ use crate::chip::{
     PAGE_SIZE,
 };
 use crate::fence::{FlushIdPool, StampSlot};
+use crate::file::QuotaClaim;
 use crate::initdata::{self, FwBuf, InitData};
 use crate::regs;
 use crate::shim::{self, AppleMbox, IoRegion};
@@ -71,6 +72,12 @@ pub(crate) const CL_R_WORK_SLOT_STRIDE: usize = 0x8000;
 pub(crate) const CL_R_WORK_TOTAL_BYTES: usize =
     crate::vm::CLASSIC_RENDER_SLOTS * CL_R_WORK_SLOT_STRIDE;
 
+/// How long a Classic pipe's last job is given to finish before the pipe is quarantined
+/// (`drain_classic_qstate`): `CLASSIC_DRAIN_POLLS` polls `CLASSIC_DRAIN_POLL_US` apart (0.5 s).
+/// A VM waiting for its quarantined render pair to be reclaimed polls at the same interval.
+pub(crate) const CLASSIC_DRAIN_POLLS: u32 = 2000;
+pub(crate) const CLASSIC_DRAIN_POLL_US: i64 = 250;
+
 /// Device-lifetime Classic 27.2 Compute pipe. Once registered with RTKit (`new_queue = 1`),
 /// its `qinfo` VA remains live in firmware until shutdown, so pipes are recycled across
 /// queues and NEVER unmapped or freed while firmware is running.
@@ -84,6 +91,8 @@ pub(crate) struct ClassicCompPipe {
     pub(crate) submitted: u64,
     pub(crate) stamp_base: u64,
     pub(crate) last_target: u32,
+    /// Reset generation when the job `last_target` names was submitted.
+    pub(crate) last_rgen: u64,
     pub(crate) registered: bool,
 }
 
@@ -101,6 +110,8 @@ pub(crate) struct ClassicRenderPipe {
     pub(crate) submitted: u64,
     pub(crate) stamp_base: u64,
     pub(crate) last_target: u32,
+    /// Reset generation when the job `last_target` names was submitted.
+    pub(crate) last_rgen: u64,
     pub(crate) slot_target: [u32; crate::vm::CLASSIC_RENDER_SLOTS],
     pub(crate) slot_ta_head: [u32; crate::vm::CLASSIC_RENDER_SLOTS],
     pub(crate) slot_fs_head: [u32; crate::vm::CLASSIC_RENDER_SLOTS],
@@ -117,6 +128,74 @@ pub(crate) const CLASSIC_COMP_MAX_PIPES: usize = 32;
 pub(crate) const SKSM_COMP_GRAPH_SLOTS: usize = 32;
 /// SKSM render graphs, one per `(TA, FS)` QID pair in `[0 .. 32)`.
 pub(crate) const SKSM_RENDER_GRAPH_SLOTS: usize = 16;
+
+/// A Classic compute pipe whose last job had not finished when its queue was dropped. It keeps
+/// its QID, still counts against the file that created the queue, and pins the VM (ASID and
+/// page tables) the job runs in until it is reclaimed.
+struct ClassicCompQuarantine {
+    pipe: KBox<ClassicCompPipe>,
+    vm: Arc<crate::vm::Vm>,
+    _claim: Option<QuotaClaim>,
+}
+
+/// A Classic render pair whose last job had not finished when its VM released it. It keeps its
+/// `in_use` bit, still counts against the VM's file, and pins the VM it runs in until it is
+/// reclaimed.
+struct ClassicRenderQuarantine {
+    pipe: KBox<ClassicRenderPipe>,
+    vm: Arc<crate::vm::Vm>,
+    _claim: Option<QuotaClaim>,
+}
+
+/// Take every entry of `slots` that `ready` accepts and pass it to `release` with no lock held
+/// (releasing an entry can drop the last reference to a VM, which may need the quarantine and
+/// pool locks). Candidates are found under one lock hold and recorded as bits; each is then
+/// re-checked and taken under its own short lock hold, so no array of entries is kept on the
+/// stack and nothing is allocated.
+fn reclaim_ready<T, const N: usize>(
+    slots: &Mutex<[Option<T>; N]>,
+    ready: impl Fn(&T) -> bool,
+    mut release: impl FnMut(T),
+) {
+    const_assert!(N <= 64);
+    let mut candidates = 0u64;
+    {
+        let q = slots.lock();
+        for (i, e) in q.iter().enumerate() {
+            if e.as_ref().is_some_and(&ready) {
+                candidates |= 1u64 << i;
+            }
+        }
+    }
+    while candidates != 0 {
+        let i = candidates.trailing_zeros() as usize;
+        candidates &= candidates - 1;
+        /* The entry may have been reclaimed, or the slot reused, since the scan. */
+        let taken = {
+            let mut q = slots.lock();
+            match q.get_mut(i) {
+                Some(e) if e.as_ref().is_some_and(&ready) => e.take(),
+                _ => None,
+            }
+        };
+        if let Some(e) = taken {
+            release(e);
+        }
+    }
+}
+
+/// Whether a quarantined Classic queue is done with its last job: firmware finished every ring
+/// entry (`ring_done`) and either the completion stamp confirms the job (`stamp_done`) or a GPU
+/// recovery has ended since it was submitted at reset generation `last_rgen` (a job killed by
+/// recovery never writes its stamp, and the recovery may have ended before the quarantine).
+pub(crate) fn classic_pipe_reclaimable(
+    ring_done: bool,
+    stamp_done: bool,
+    last_rgen: u64,
+    cur_rgen: u64,
+) -> bool {
+    ring_done && (stamp_done || cur_rgen > last_rgen)
+}
 
 struct ClassicRenderPipePool {
     in_use: u32,
@@ -742,6 +821,10 @@ pub(crate) struct Firmware {
     #[pin]
     classic_render_pipes: Mutex<ClassicRenderPipePool>,
     #[pin]
+    quarantined_classic_comp: Mutex<[Option<ClassicCompQuarantine>; CLASSIC_COMP_MAX_PIPES]>,
+    #[pin]
+    quarantined_classic_render: Mutex<[Option<ClassicRenderQuarantine>; CLASSIC_RENDER_MAX_PAIRS]>,
+    #[pin]
     classic_engine_track: Mutex<ClassicEngineTrack>,
     #[pin]
     sksm_comp_graphs: Mutex<[Option<KBox<crate::queue::SksmComputeGraph>>; SKSM_COMP_GRAPH_SLOTS]>,
@@ -888,6 +971,8 @@ impl Firmware {
                     next_hint: 0,
                     pipes: [const { None }; CLASSIC_RENDER_MAX_PAIRS],
                 }),
+                quarantined_classic_comp <- new_mutex!([const { None }; CLASSIC_COMP_MAX_PIPES]),
+                quarantined_classic_render <- new_mutex!([const { None }; CLASSIC_RENDER_MAX_PAIRS]),
                 classic_engine_track <- new_mutex!(ClassicEngineTrack {
                     active_comps: KVec::new(),
                     active_renders: KVec::new(),
@@ -2105,6 +2190,28 @@ impl Firmware {
         }
     }
 
+    /// The completion stamp in a pipe's `user_stamp` cell (24 bits, `stamp * 0x100` on the wire).
+    ///
+    /// # Safety
+    /// `p` must point to a live `user_stamp` cell of at least 64 bytes.
+    unsafe fn read_user_stamp(p: *mut u8) -> u64 {
+        shim::flush_inval_range(p, 64);
+        // SAFETY: the caller guarantees `p` is a live `user_stamp` cell.
+        let raw = u32::from_le(unsafe { core::ptr::read_volatile(p.cast::<u32>()) });
+        (raw / 0x100) as u64
+    }
+
+    /// Retire, from task context, every entry of `slot` that the `user_stamp` cell at
+    /// `stamp_cpu` shows finished, exactly as the completion IRQ would have.
+    ///
+    /// # Safety
+    /// `stamp_cpu` must point to the live `user_stamp` cell `slot` was registered with.
+    pub(crate) unsafe fn retire_to_user_stamp(&self, slot: &StampSlot, stamp_cpu: *mut u8) {
+        // SAFETY: guaranteed by the caller.
+        let hw_stamp = unsafe { Self::read_user_stamp(stamp_cpu) };
+        slot.retire_hardirq(hw_stamp, shim::timer_counter(), &self.completions_total);
+    }
+
     fn retire_qid_hardirq(&self, ev: u32, gpu_ts: u64) {
         if ev >= MAX_QIDS {
             return;
@@ -2113,11 +2220,8 @@ impl Firmware {
         let entry = self.slots.lock()[ev as usize].clone();
         if let Some(ent) = entry {
             let hw_stamp = if ent.user_stamp_cpu != 0 {
-                let p = ent.user_stamp_cpu as *mut u8;
-                shim::flush_inval_range(p, 64);
                 // SAFETY: `user_stamp_cpu` points to the queue's live uncached `user_stamp` cell.
-                let raw = u32::from_le(unsafe { core::ptr::read_volatile(p.cast::<u32>()) });
-                (raw / 0x100) as u64
+                unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) }
             } else {
                 u64::MAX
             };
@@ -4236,33 +4340,22 @@ impl Firmware {
                             }
                         }
                     }
-                    if !guilty.is_empty() {
-                        for slot in guilty.iter() {
-                            slot.note_fault_hardirq(
-                                kernel::uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT,
-                                fault_va,
-                                fault_unit,
-                                ((finfo >> 8) & 0xffff_ffff) as u32,
-                                rgen,
-                            );
-                            slot.abort_all(EIO);
-                        }
-                        for slot in bystanders.iter() {
-                            /* Cancel in-flight bystander work cleanly without faulting its VM. */
-                            slot.abort_all(ECANCELED);
-                        }
-                    } else {
-                        /* Unattributed fault: fault only currently in-flight slots. */
-                        for slot in bystanders.iter() {
-                            slot.note_fault_hardirq(
-                                kernel::uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT,
-                                fault_va,
-                                fault_unit,
-                                ((finfo >> 8) & 0xffff_ffff) as u32,
-                                rgen,
-                            );
-                            slot.abort_all(EIO);
-                        }
+                    /* Only a client firmware names (by queue or ASID) is faulted and sees the fault
+                     * address. Without a name nobody is blamed: in-flight work is cancelled and
+                     * every VM stays usable, since faulting a bystander would leave it unusable
+                     * for good and hand it another client's fault address. */
+                    for slot in guilty.iter() {
+                        slot.note_fault_hardirq(
+                            kernel::uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT,
+                            fault_va,
+                            fault_unit,
+                            ((finfo >> 8) & 0xffff_ffff) as u32,
+                            rgen,
+                        );
+                        slot.abort_all(EIO);
+                    }
+                    for slot in bystanders.iter() {
+                        slot.abort_all(ECANCELED);
                     }
                     if !is_classic {
                         self.reclaim_quarantined_sksm();
@@ -4271,6 +4364,10 @@ impl Firmware {
             }
         }
         self.classic_recovery_active.store(false, Ordering::Release);
+        if self.spec.is_classic() {
+            /* Outside the recovery window: dropping a pinned VM waits for recovery to end. */
+            self.reclaim_quarantined_classic();
+        }
     }
 
     /// Check out a device-lifetime Classic 27.2 Compute pipe for `qid` (`0..16`, events `15..=30`).
@@ -4340,6 +4437,7 @@ impl Firmware {
                 submitted: 0,
                 stamp_base: 0,
                 last_target: 0,
+                last_rgen: 0,
                 registered: false,
             },
             GFP_KERNEL,
@@ -4468,6 +4566,7 @@ impl Firmware {
                     submitted: 0,
                     stamp_base: 0,
                     last_target: 0,
+                    last_rgen: 0,
                     slot_target: [0; crate::vm::CLASSIC_RENDER_SLOTS],
                     slot_ta_head: [0; crate::vm::CLASSIC_RENDER_SLOTS],
                     slot_fs_head: [0; crate::vm::CLASSIC_RENDER_SLOTS],
@@ -4526,48 +4625,27 @@ impl Firmware {
     /// crossed a full GPU recovery (`reset_generation` advanced).
     pub(crate) fn reclaim_quarantined_sksm(&self) {
         let cur_rgen = self.reset_generation();
-
-        /* Take reclaimable graphs out under the lock, then drop them outside it: dropping a
-         * graph can drop the last reference to its pinned VM. */
-        let mut reclaimed_comp: [Option<KBox<crate::queue::SksmComputeGraph>>;
-            SKSM_COMP_GRAPH_SLOTS] = [const { None }; SKSM_COMP_GRAPH_SLOTS];
-        {
-            let mut q = self.quarantined_sksm_comp.lock();
-            for (slot, out) in q.iter_mut().zip(reclaimed_comp.iter_mut()) {
-                if slot
-                    .as_ref()
-                    .is_some_and(|g| g.can_reclaim(cur_rgen, |c| self.was_cookie_killed(c)))
-                {
-                    *out = slot.take();
-                }
-            }
-        }
-        for mut g in reclaimed_comp.into_iter().flatten() {
-            let qid = g.qid;
-            g.unbind_pinned_vm();
-            drop(g);
-            self.free_qid(qid);
-        }
-
-        let mut reclaimed_rend: [Option<KBox<crate::queue::SksmRenderGraph>>;
-            SKSM_RENDER_GRAPH_SLOTS] = [const { None }; SKSM_RENDER_GRAPH_SLOTS];
-        {
-            let mut q = self.quarantined_sksm_render.lock();
-            for (slot, out) in q.iter_mut().zip(reclaimed_rend.iter_mut()) {
-                if slot
-                    .as_ref()
-                    .is_some_and(|g| g.can_reclaim(cur_rgen, |c| self.was_cookie_killed(c)))
-                {
-                    *out = slot.take();
-                }
-            }
-        }
-        for mut g in reclaimed_rend.into_iter().flatten() {
-            let slot_id = g.slot_id;
-            g.unbind_pinned_vm();
-            drop(g);
-            self.return_sksm_render_graph(slot_id, None);
-        }
+        /* Dropping a graph can drop the last reference to its pinned VM: never under the lock. */
+        reclaim_ready(
+            &self.quarantined_sksm_comp,
+            |g| g.can_reclaim(cur_rgen, |c| self.was_cookie_killed(c)),
+            |mut g| {
+                let qid = g.qid;
+                g.unbind_pinned_vm();
+                drop(g);
+                self.free_qid(qid);
+            },
+        );
+        reclaim_ready(
+            &self.quarantined_sksm_render,
+            |g| g.can_reclaim(cur_rgen, |c| self.was_cookie_killed(c)),
+            |mut g| {
+                let slot_id = g.slot_id;
+                g.unbind_pinned_vm();
+                drop(g);
+                self.return_sksm_render_graph(slot_id, None);
+            },
+        );
     }
 
     /// Reserve the lowest free device-lifetime SKSM Render graph pool slot (0..16),
@@ -4645,36 +4723,185 @@ impl Firmware {
         }
     }
 
-    /// Drain a Classic 27.2 `qstate` (`DONE == READ == WRITE`) and completion stamp
-    /// before returning its pipe to the device-lifetime pool.
-    pub(crate) fn drain_classic_qstate(&self, qs_cpu: *mut u8, stamp_cpu: *mut u8, last_target: u32) {
-        if !self.spec.is_classic() || !self.is_healthy() || qs_cpu.is_null() {
-            return;
-        }
-        for _ in 0..2000 {
-            if !self.is_healthy() {
-                return;
-            }
-            // SAFETY: `qs_cpu` covers 0x60 bytes of valid DMA memory; `stamp_cpu` (when non-null) covers 64 bytes.
-            let done = unsafe {
-                shim::flush_inval_range(qs_cpu, 0x60);
-                let dn = u32::from_le(core::ptr::read_volatile(qs_cpu.cast::<u32>()));
-                let rd = u32::from_le(core::ptr::read_volatile(qs_cpu.add(0x30).cast::<u32>()));
-                let wr = u32::from_le(core::ptr::read_volatile(qs_cpu.add(0x40).cast::<u32>()));
-                let stamp_ok = if last_target == 0 || stamp_cpu.is_null() {
-                    true
-                } else {
-                    shim::flush_inval_range(stamp_cpu, 64);
-                    let cur = u32::from_le(core::ptr::read_volatile(stamp_cpu.cast::<u32>()));
-                    cur.wrapping_sub(last_target) < 0x8000_0000
-                };
-                dn == wr && rd == wr && stamp_ok
+    /// One non-blocking look at a Classic 27.2 `qstate` and completion stamp: returns
+    /// `(ring_done, stamp_done)`, where `ring_done` means firmware has consumed and finished every
+    /// ring entry (`DONE == READ == WRITE`) and `stamp_done` that the stamp reached `last_target`.
+    fn classic_qstate_state(qs_cpu: *mut u8, stamp_cpu: *mut u8, last_target: u32) -> (bool, bool) {
+        // SAFETY: `qs_cpu` covers 0x60 bytes of valid DMA memory; `stamp_cpu` (when non-null) covers 64 bytes.
+        unsafe {
+            shim::flush_inval_range(qs_cpu, 0x60);
+            let dn = u32::from_le(core::ptr::read_volatile(qs_cpu.cast::<u32>()));
+            let rd = u32::from_le(core::ptr::read_volatile(qs_cpu.add(0x30).cast::<u32>()));
+            let wr = u32::from_le(core::ptr::read_volatile(qs_cpu.add(0x40).cast::<u32>()));
+            let stamp_ok = if last_target == 0 || stamp_cpu.is_null() {
+                true
+            } else {
+                shim::flush_inval_range(stamp_cpu, 64);
+                let cur = u32::from_le(core::ptr::read_volatile(stamp_cpu.cast::<u32>()));
+                cur.wrapping_sub(last_target) < 0x8000_0000
             };
-            if done {
-                return;
-            }
-            fsleep(Delta::from_micros(250));
+            (dn == wr && rd == wr, stamp_ok)
         }
+    }
+
+    /// Wait up to 0.5 s for a Classic 27.2 `qstate` and completion stamp to drain. Returns true
+    /// when drained, or when firmware is not running (nothing can still use the pipe); false
+    /// means a job may still be running and the pipe must not be reused or its VM freed.
+    pub(crate) fn drain_classic_qstate(
+        &self,
+        qs_cpu: *mut u8,
+        stamp_cpu: *mut u8,
+        last_target: u32,
+    ) -> bool {
+        if !self.spec.is_classic() || qs_cpu.is_null() {
+            return true;
+        }
+        for _ in 0..CLASSIC_DRAIN_POLLS {
+            if !self.is_healthy() {
+                return true;
+            }
+            let (ring_done, stamp_done) =
+                Self::classic_qstate_state(qs_cpu, stamp_cpu, last_target);
+            if ring_done && stamp_done {
+                return true;
+            }
+            fsleep(Delta::from_micros(CLASSIC_DRAIN_POLL_US));
+        }
+        !self.is_healthy()
+    }
+
+    /// Whether a quarantined Classic pipe can be reused (`classic_pipe_reclaimable` for each of
+    /// its queues), given its last job's stamp target and the reset generation that job was
+    /// submitted at. Firmware that is no longer running cannot use the pipe either.
+    fn classic_quarantine_idle(
+        &self,
+        queues: &[(*mut u8, *mut u8)],
+        last_target: u32,
+        last_rgen: u64,
+    ) -> bool {
+        if !self.is_healthy() {
+            return true;
+        }
+        let cur_rgen = self.reset_generation();
+        queues.iter().all(|&(qs, stamp)| {
+            let (ring_done, stamp_done) = Self::classic_qstate_state(qs, stamp, last_target);
+            classic_pipe_reclaimable(ring_done, stamp_done, last_rgen, cur_rgen)
+        })
+    }
+
+    /// Keep an undrained Classic compute pipe (and its QID) out of use and pin `vm` until
+    /// `reclaim_quarantined_classic` finds it idle.
+    pub(crate) fn quarantine_classic_comp_pipe(
+        &self,
+        pipe: KBox<ClassicCompPipe>,
+        vm: Arc<crate::vm::Vm>,
+        claim: Option<QuotaClaim>,
+    ) {
+        let mut q = self.quarantined_classic_comp.lock();
+        match q.get_mut(pipe.qid as usize) {
+            Some(slot @ None) => {
+                *slot = Some(ClassicCompQuarantine {
+                    pipe,
+                    vm,
+                    _claim: claim,
+                })
+            }
+            _ => {
+                /* Unreachable while QIDs are unique; never free memory firmware may use. */
+                drop(q);
+                pr_warn!(
+                    "drm_aurora: classic compute pipe {} already quarantined, leaking it\n",
+                    pipe.qid
+                );
+                /* The leaked pipe never returns to the pool, so it keeps counting too. */
+                core::mem::forget(claim);
+                let _ = KBox::into_raw(pipe);
+                let _ = Arc::into_raw(vm);
+            }
+        }
+    }
+
+    /// Keep an undrained Classic render pair out of use (its `in_use` bit stays set) and pin
+    /// `vm` until `reclaim_quarantined_classic` finds it idle.
+    pub(crate) fn quarantine_classic_render_pipe(
+        &self,
+        pipe: KBox<ClassicRenderPipe>,
+        vm: Arc<crate::vm::Vm>,
+        claim: QuotaClaim,
+    ) {
+        let mut q = self.quarantined_classic_render.lock();
+        match q.get_mut(pipe.pair_id as usize) {
+            Some(slot @ None) => {
+                *slot = Some(ClassicRenderQuarantine {
+                    pipe,
+                    vm,
+                    _claim: Some(claim),
+                })
+            }
+            _ => {
+                /* Unreachable while pair ids are unique; never free memory firmware may use. */
+                drop(q);
+                pr_warn!(
+                    "drm_aurora: classic render pair {} already quarantined, leaking it\n",
+                    pipe.pair_id
+                );
+                /* The leaked pair never returns to the pool, so it keeps counting too. */
+                core::mem::forget(claim);
+                let _ = KBox::into_raw(pipe);
+                let _ = Arc::into_raw(vm);
+            }
+        }
+    }
+
+    /// Return quarantined Classic pipes whose work has finished to their pools and release the
+    /// VMs they pinned. Never call with a quarantine lock or the pipe pool locks held: dropping
+    /// a VM may need them.
+    pub(crate) fn reclaim_quarantined_classic(&self) {
+        reclaim_ready(
+            &self.quarantined_classic_comp,
+            |e| {
+                // SAFETY: offsets lie within `fw_scratch` (`CL_PIPE_SCRATCH_BYTES` = 0x5000).
+                let qs = unsafe {
+                    [(
+                        e.pipe.fw_scratch.cpu.add(CL_QSTATE_OFF),
+                        e.pipe.fw_scratch.cpu.add(CL_USER_STAMP_OFF),
+                    )]
+                };
+                self.classic_quarantine_idle(&qs, e.pipe.last_target, e.pipe.last_rgen)
+            },
+            |e| {
+                let ClassicCompQuarantine { pipe, vm, .. } = e;
+                let qid = pipe.qid;
+                self.return_classic_comp_pipe(pipe);
+                self.free_qid(qid);
+                drop(vm);
+            },
+        );
+        reclaim_ready(
+            &self.quarantined_classic_render,
+            |e| {
+                // SAFETY: offsets lie within `rgraph` (`CL_R_GRAPH_BYTES` = 0x9000).
+                let qs = unsafe {
+                    [
+                        (
+                            e.pipe.rgraph.cpu.add(CL_R_TA_QSTATE_OFF),
+                            e.pipe.rgraph.cpu.add(CL_R_TA_USER_STAMP_OFF),
+                        ),
+                        (
+                            e.pipe.rgraph.cpu.add(CL_R_FS_QSTATE_OFF),
+                            e.pipe.rgraph.cpu.add(CL_R_FS_USER_STAMP_OFF),
+                        ),
+                    ]
+                };
+                self.classic_quarantine_idle(&qs, e.pipe.last_target, e.pipe.last_rgen)
+            },
+            |e| {
+                let ClassicRenderQuarantine { pipe, vm, .. } = e;
+                vm.release_quarantined_classic_render(pipe.pair_id);
+                self.return_classic_render_pipe(pipe);
+                drop(vm);
+            },
+        );
     }
 
     #[inline]
@@ -4732,7 +4959,9 @@ impl Firmware {
     /// all 32 device-lifetime compute pipes are transiently held by concurrent multi-device clients.
     pub(crate) fn alloc_qid(&self) -> Result<u32> {
         let is_classic = self.spec.is_classic();
-        if !is_classic {
+        if is_classic {
+            self.reclaim_quarantined_classic();
+        } else {
             self.reclaim_quarantined_sksm();
         }
         let floor: u32 = if is_classic { 0 } else { 32 };
@@ -5065,6 +5294,19 @@ impl Firmware {
             let rend = core::mem::replace(
                 &mut *self.quarantined_sksm_render.lock(),
                 [const { None }; SKSM_RENDER_GRAPH_SLOTS],
+            );
+            drop(rend);
+        }
+        {
+            /* Firmware is stopped: nothing can still run in a quarantined pipe. */
+            let comp = core::mem::replace(
+                &mut *self.quarantined_classic_comp.lock(),
+                [const { None }; CLASSIC_COMP_MAX_PIPES],
+            );
+            drop(comp);
+            let rend = core::mem::replace(
+                &mut *self.quarantined_classic_render.lock(),
+                [const { None }; CLASSIC_RENDER_MAX_PAIRS],
             );
             drop(rend);
         }

@@ -1196,6 +1196,21 @@ mod tests {
     }
 
     #[test]
+    fn test_classic_quarantine_reclaim() {
+        /* The last job was submitted at reset generation 4, and the recovery to 5 that killed it
+         * ended before the release quarantined the pipe. Its stamp never lands, yet the pipe is
+         * reclaimable as soon as its rings are idle, without waiting for another recovery. */
+        assert!(fw::classic_pipe_reclaimable(true, false, 4, 5));
+        assert!(!fw::classic_pipe_reclaimable(false, false, 4, 5));
+        /* A job submitted after that recovery (at 5) keeps the pipe until its stamp lands or a
+         * later recovery ends, and busy rings keep it whatever the stamp or generation say. */
+        assert!(!fw::classic_pipe_reclaimable(true, false, 5, 5));
+        assert!(fw::classic_pipe_reclaimable(true, true, 5, 5));
+        assert!(fw::classic_pipe_reclaimable(true, false, 5, 6));
+        assert!(!fw::classic_pipe_reclaimable(false, true, 5, 6));
+    }
+
+    #[test]
     fn test_compute_kick_parent() {
         /* A fresh graph's first kick names no parent, even on a QID whose previous owner left
          * kicks (timestamp 41); later kicks name their predecessor. */
@@ -1206,5 +1221,54 @@ mod tests {
         p.clear();
         assert_eq!(p.take(57), 0);
         assert_eq!(p.take(58), 58);
+    }
+
+    #[test]
+    fn test_per_file_pool_shares() {
+        /* No single file may hold a whole device-wide pool. */
+        for c in chip::CHIPS.iter() {
+            let n = c.user_asid_count();
+            assert!(file::max_vms_per_file(c) >= 1);
+            assert!(file::max_vms_per_file(c) < n);
+        }
+        let q = chip::MAX_QUEUES_PER_FILE as usize;
+        assert!(q >= 1);
+        assert!(q < fw::CLASSIC_COMP_MAX_PIPES && q < fw::SKSM_COMP_GRAPH_SLOTS);
+
+        let spec = chip::lookup_by_id(0x8132).unwrap();
+        let quota = file::FileQuota::new(spec).unwrap();
+        assert_eq!(quota.cap(file::QuotaKind::Vm) as usize, file::max_vms_per_file(spec));
+        assert_eq!(quota.cap(file::QuotaKind::Queue), chip::MAX_QUEUES_PER_FILE);
+        let r = quota.cap(file::QuotaKind::SksmRenderGraph) as usize;
+        assert!(r >= 1 && r < fw::SKSM_RENDER_GRAPH_SLOTS);
+        let p = quota.cap(file::QuotaKind::ClassicRenderPair) as usize;
+        assert!(p >= 1 && p < fw::CLASSIC_RENDER_MAX_PAIRS);
+
+        /* Claims count up to the share, refuse beyond it, and give back on drop. */
+        for kind in [
+            file::QuotaKind::Vm,
+            file::QuotaKind::Queue,
+            file::QuotaKind::SksmRenderGraph,
+            file::QuotaKind::ClassicRenderPair,
+        ] {
+            let cap = quota.cap(kind);
+            let mut held: KVec<file::QuotaClaim> = KVec::new();
+            for _ in 0..cap {
+                held.push(quota.claim(kind).unwrap(), GFP_KERNEL).unwrap();
+            }
+            assert_eq!(quota.held(kind), cap);
+            assert_eq!(quota.claim(kind).err(), Some(ENOSPC));
+            /* A claim handed on (as to a quarantine slot) keeps counting until it is dropped. */
+            let quarantined: Option<file::QuotaClaim> = held.pop();
+            assert!(quarantined.is_some());
+            assert_eq!(quota.held(kind), cap);
+            assert_eq!(quota.claim(kind).err(), Some(ENOSPC));
+            drop(quarantined);
+            assert_eq!(quota.held(kind), cap - 1);
+            let again = quota.claim(kind).unwrap();
+            drop(again);
+            drop(held);
+            assert_eq!(quota.held(kind), 0);
+        }
     }
 }
