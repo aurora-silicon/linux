@@ -1233,6 +1233,8 @@ SUITES = [
     ('fwabi-sleep-adt-adt-word', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'adt-word'], KILL),
     ('fwabi-sleep-adt-other-pmgr', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'other-pmgr'], KILL),
     ('fwabi-sleep-adt-named-define', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'named-define'], KILL),
+    ('fwabi-sleep-adt-named-east-word', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'named-east-word'], KILL),
+    ('fwabi-sleep-adt-named-gpu-reg', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'named-gpu-reg'], KILL),
     ('fwabi-sleep-adt-named-adt-word', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'named-adt-word'], KILL),
     ('fwabi-sleep-adt-named-board', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'named-board'], KILL),
     ('fwabi-sleep-adt-m3-gpu-word', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'm3-gpu-word'], KILL),
