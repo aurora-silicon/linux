@@ -874,8 +874,6 @@
 		             <AIC_IRQ 1427 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 212 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 1512 IRQ_TYPE_LEVEL_HIGH>;
-		/* Shared status windows do not grant AP ownership. */
-		status = "disabled";
 	};
 
 	event_log_handler: event-log@308200000 {
@@ -946,8 +944,6 @@
 		             <AIC_IRQ 453 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 1212 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 1233 IRQ_TYPE_LEVEL_HIGH>;
-		/* Shared status windows do not grant AP ownership. */
-		status = "disabled";
 	};
 
 	esm: esm@4ca710000 {
