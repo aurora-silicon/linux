@@ -12,12 +12,14 @@ release aura's own check binds to a restore image, and none at all when that
 check reports an error; aura_handoff_classes() makes a checked DCP pin or GPU
 build row 'pin', drops comments, log text and profile names, makes switch
 cases, comparisons and a release a profile merely admits 'gate', and makes no
-row 'pin' when aura's check reports an error. sweep_bound() takes an identity
+row 'pin' when aura's check reports an error; a release named only in an aura
+comment is no row. sweep_bound() takes an identity
 constant only when the sweep computed exactly the tree's value from the build it
 names (MATCH), never a LOADED digest or a value the sweep does not have.
 """
 import importlib.util
 import json
+import subprocess
 import sys
 import tempfile
 from collections import defaultdict
@@ -110,8 +112,8 @@ def aura_handoff():
         (aura / 'tools/fwabi').mkdir(parents=True)
         (aura / 'src').mkdir()
         (aura / 'tools/fwabi/aura_fw_gen.py').write_text(AURA_HANDOFF_GEN.format(fail=fail))
-        (aura / 'tools/fwabi/firmware-facts.json').write_text('{}')
-        (aura / 'src/firmware.c').write_text('')
+        (aura / 'tools/fwabi/firmware-facts.json').write_text('{"os_releases": []}')
+        (aura / 'src/firmware.c').write_text('[V1_0] = {V1_0, "1.0"},\n/* {V1_2, "1.2"} has no row */\n')
         (aura / 'src/kboot.c').write_text(AURA_KBOOT)
         (aura / 'src/kboot_gpu.c').write_text(AURA_KBOOT_GPU)
         got = inv.aura_handoff_classes(aura)
@@ -120,6 +122,11 @@ def aura_handoff():
                                 (7, 'V12_3_1'): 'gate', (7, 'V27_0'): 'gate'},
                 'src/kboot_gpu.c': {(2, '26B123'): pin}}
         assert got == want, f'aura_handoff_classes with a {"failing" if fail else "passing"} check: {got}'
+        if not fail:
+            subprocess.run(['git', 'init', '-q', str(aura)], check=True)
+            subprocess.run(['git', '-C', str(aura), 'add', '-A'], check=True)
+            seen = {r['symbol'] for r in inv.scan({'linux': ROOT, 'aura': aura}) if r['path'] == 'src/firmware.c'}
+            assert seen == {'V1_0'}, f'aura firmware.c rows (a commented release must not count): {seen}'
 
 
 def sweep_binding():
