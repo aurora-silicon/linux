@@ -13647,6 +13647,15 @@ static int dcp_platform_suspend(struct device *dev)
 		dcp_hdmi_suspend(dcp);
 	}
 	/*
+	 * hw.s2r_park: nothing else powers the HDMI converter down for a deep sleep. With no
+	 * display released above (none attached, or the port routed to USB-C) it is still on:
+	 * power it down too. dcp_platform_resume() powers it up again.
+	 */
+	if (dcp_s2r_park_selected(dcp) && !dcp->s2r_hdmi_released && dcp->dp2hdmi_pwren) {
+		gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 0);
+		dev_dbg(dev, "HDMI: converter off for the deep sleep (no active link)\n");
+	}
+	/*
 	 * Set the device as a wakeup device, which forces its power
 	 * domains to stay on. We need this as we do not support full
 	 * shutdown properly yet.
@@ -13779,8 +13788,8 @@ static int dcp_platform_resume(struct device *dev)
 	if (READ_ONCE(dcp->ext_dead))
 		return 0;
 
-	/* A released display's converter first: it starts up while the firmware restarts. */
-	if (dcp->s2r_hdmi_released && dcp->dp2hdmi_pwren)
+	/* A converter powered down for the sleep first: it starts while the firmware restarts. */
+	if (dcp->s2r_phys_unheld && dcp->dp2hdmi_pwren)
 		gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 1);
 	dcp_s2r_unpark(dcp);
 	dcp->link_recovery_tries = 0;
