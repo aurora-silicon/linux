@@ -89,8 +89,13 @@ driver still carries a hand copy), PLANNED (no stage yet, owner named) or
 CANNOT (not in a restore image, reason named). GENERATED comes from the
 generators' own bindings. For aura, these are the `fw_versions[]` rows
 whose release aura's `tools/fwabi/aura_fw_gen.py` checks against the restore
-image's iBoot string, and only while that check passes. `INVENTORY.md` is its output; rerun it after a
-table moves. `inventory-tests.py` (suite `fwabi-inventory`) fails when a
+image's iBoot string, and the GPU/display handoff rows that its DCP pin and
+GPU digest checks prove, each only while that check passes. In the handoff
+files a release in a comment, a log string or a profile name is no row, and
+a switch case, a comparison or a release a profile merely admits is CANNOT
+(input `none`: behaviour, not a firmware value). `--aura` imports and runs
+that checkout's `aura_fw_gen.py`, so point it only at a checkout you trust.
+`INVENTORY.md` is its output; rerun it after a table moves. `inventory-tests.py` (suite `fwabi-inventory`) fails when a
 generator binding is not seen or a rule stops matching.
 
 Each rule also names its input: `ipsw` (the restore image alone),

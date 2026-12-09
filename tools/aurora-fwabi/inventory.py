@@ -14,7 +14,8 @@ and how it is (or is not) produced:
 
 Each rule also names the input its facts come from: 'ipsw' (the restore image
 alone: kernelcaches, firmware images, ADT), 'kdk' (also needs that build's
-debug kit for kext symbols) or 'live' (only a running machine has it). The
+debug kit for kext symbols), 'live' (only a running machine has it) or
+'none' (a version gate in code: behaviour, not a firmware value). The
 summary counts the rows that an IPSW alone covers.
 
 GENERATED is never asserted by hand: it comes from the generators' own
@@ -70,6 +71,15 @@ def generated():
         for header, name, *_ in module(check).BINDINGS:
             syms.add((f'drivers/soc/apple/{header}', name))
     return syms, paths
+
+
+# aura's C handoff sources and the version mentions aura_handoff_classes() sorts (the handoff rule's own regex).
+AURA_HANDOFF_C = ('src/kboot_gpu.c', 'src/kboot_display_handoff.c', 'src/kboot.c')
+AURA_HANDOFF_TOKEN = r'\b(V\d+_\d+(?:_\d+)?|\d\dG\d+|2\d[A-C]\d{3,4})\b'
+AURA_HANDOFF_AREA = 'aura: GPU / display handoffs'
+AURA_GATE = ('a version gate in aura (switch case, comparison or a profile\'s admitted release): behaviour '
+             'chosen per release, not a value a restore image holds')
+
 
 
 # (area, root, path regex, line regex (group 1 = symbol), status for an unbound match, owner/reason, input).
@@ -134,11 +144,11 @@ RULES = [
      r'\b(V\d+_\d+(?:_\d+)?)\b',
      'COMPUTED', f'{OWNER}: add the release to aura tools/fwabi/firmware-facts.json (its restore image\'s '
      'iBoot string); betas have no public restore image in the sweep', 'ipsw'),
-    ('aura: GPU / display handoffs', 'aura',
+    (AURA_HANDOFF_AREA, 'aura',
      r'(src/kboot_gpu\.c|src/kboot_display_handoff\.c|src/kboot\.c|rust/src/gpu/initdata\.rs)$',
-     r'\b(V\d+_\d+(?:_\d+)?|\d\dG\d+|2\d[A-C]\d{3,4})\b',
-     'PLANNED', f'{OWNER}: aura handoff generator, emitting the per-build values aura hands the kernel; '
-     'GPU layouts come from the struct stage',
+     AURA_HANDOFF_TOKEN,
+     'PLANNED', f'{OWNER}: bind the row to a restore-image check in aura tools/fwabi/aura_fw_gen.py; '
+     'GPU #[ver] field layouts come from the struct stage',
      'ipsw'),
 ]
 
@@ -148,17 +158,24 @@ def files(root):
     return out.split()
 
 
-def aura_generated(aura):
-    """(path, enum symbol) of each aura fw_versions row whose release aura_fw_gen.py checks against a
-    restore image: the row's release is in firmware-facts.json, so its iBoot string must equal the image's."""
+def aura_module(aura):
+    """aura's tools/fwabi/aura_fw_gen.py and its facts, or (None, None) when the checkout has no checker."""
     gen, facts = aura / 'tools/fwabi/aura_fw_gen.py', aura / 'tools/fwabi/firmware-facts.json'
     if not gen.exists() or not facts.exists():
-        return set()
+        return None, None
     spec = importlib.util.spec_from_file_location('aura_fw_gen', gen)
     m = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(m)
+    return m, m.load(facts)
+
+
+def aura_generated(aura):
+    """(path, enum symbol) of each aura fw_versions row whose release aura_fw_gen.py checks against a
+    restore image: the row's release is in firmware-facts.json, so its iBoot string must equal the image's."""
+    m, data = aura_module(aura)
+    if not m:
+        return set()
     source = (aura / 'src/firmware.c').read_text()
-    data = m.load(facts)
     vers, _, _ = m.rows(source)
     errors, _, _ = m.check(data, source)
     if errors:
@@ -168,9 +185,87 @@ def aura_generated(aura):
     return {('src/firmware.c', sym) for sym in enums}
 
 
+def aura_handoff_classes(aura):
+    """{path: {(line, symbol): class}} for the version mentions of aura's handoff sources (C files only).
+
+    A mention in a comment or in a call's string argument (log text) is no table entry: it has no class and the
+    inventory drops it. A mention in an initializer is 'pin' when that initializer holds a DCP image pin whose
+    release aura_fw_gen.py's DCP check proves against the restore images, or is a two-image GPU build row its
+    GPU digest check proves (and that check passes), else 'data'.
+    A bare release in an initializer that holds no image value (no pin, no UUID string) only selects which
+    releases a profile admits; it is 'gate' too, like any other mention: code that picks behaviour per release
+    (a switch case, a comparison), which no restore image holds. A profile's .name string is a label and is
+    dropped. Returns None when the checkout has no checker with these helpers."""
+    m, data = aura_module(aura)
+    need = ('c_strip', 'literal_sites', 'enclosing', 'pin_sites', 'dcp_check', 'rows', 'DCP_SOURCES')
+    if not m or not all(hasattr(m, n) for n in need):
+        return None
+    sources = {p: (aura / p).read_text() for p in AURA_HANDOFF_C if (aura / p).exists()}
+    try:
+        vers, _, _ = m.rows((aura / 'src/firmware.c').read_text())
+    except AssertionError:
+        vers = []
+    dcp = {p: s for p, s in sources.items() if p in m.DCP_SOURCES}
+    errors, _, _ = m.dcp_check(data, dcp, vers)
+    out = {}
+    for path, source in sources.items():
+        text = m.c_strip(source)
+        lits = m.literal_sites(text)
+        masked = list(text)
+        for a, b, _ in lits:
+            masked[a + 1:b - 1] = ' ' * (b - a - 2)
+        masked = re.sub(r'(?m)^[ \t]*#.*$', lambda x: ' ' * len(x[0]), ''.join(masked))
+        starts = [0]
+        for i, c in enumerate(text):
+            if c == '\n':
+                starts.append(i + 1)
+        pins = []
+        if path in dcp and not errors:
+            pins = [(line, rel) for line, _, rel, why in m.pin_sites(source) if why and rel]
+        if path == getattr(m, 'GPU_DIGEST_SOURCE', None) and hasattr(m, 'gpu_digest_check'):
+            gerr, grows = m.gpu_digest_check(data, source)
+            if not gerr:
+                pins += [(line, {build}) for line, build in grows]
+        classes = {}
+        for x in re.finditer(AURA_HANDOFF_TOKEN, text):
+            pos, sym = x.start(), x[1]
+            line = text.count('\n', 0, pos) + 1
+            lit = next(((a, b) for a, b, _ in lits if a < pos < b), None)
+            brace = m.enclosing(masked, pos, '{', '}')
+            paren = m.enclosing(masked, pos, '(', ')')
+            if lit and paren > brace:
+                continue                        # log text: a string argument of a call
+            before = masked[:brace].rstrip() if brace >= 0 else ''
+            init = brace >= 0 and paren < brace and before[-1:] in ('=', '{', ',')
+            if lit and not init:
+                continue
+            if lit and re.search(r'\.name\s*=\s*$', masked[max(0, lit[0] - 64):lit[0]]):
+                continue                        # a profile's name: a label, not a value
+            if not init:
+                cls = 'gate'
+            else:
+                depth, j = 1, brace + 1
+                while j < len(masked) and depth:
+                    depth += {'{': 1, '}': -1}.get(masked[j], 0)
+                    j += 1
+                first, last = masked.count('\n', 0, brace) + 1, masked.count('\n', 0, j) + 1
+                checked = any(first <= pl <= last and sym in rel for pl, rel in pins)
+                # a bare release in an initializer that pins no image selects which releases a profile admits:
+                # behaviour like a gate (admitting a release is a hardware-row call), no restore-image value
+                holds = any(first <= pl <= last for pl, _ in pins) or any(
+                    brace < a < j and re.fullmatch(r'[0-9A-Fa-f-]{36}', body) for a, _, body in lits)
+                cls = 'pin' if checked else 'data' if lit or holds else 'gate'
+            prev = classes.get((line, sym))
+            if prev is None or (prev, cls) in (('data', 'pin'), ('gate', 'data'), ('gate', 'pin')):
+                classes[(line, sym)] = cls
+        out[path] = classes
+    return out
+
+
 def scan(roots):
     syms, paths = generated()
     aura_syms = aura_generated(roots['aura']) if roots.get('aura') else set()
+    handoff = aura_handoff_classes(roots['aura']) if roots.get('aura') else None
     rows = []
     listing = {k: files(v) for k, v in roots.items() if v}
     for area, which, path_re, line_re, status, owner, source in RULES:
@@ -187,14 +282,21 @@ def scan(roots):
             for n, line in enumerate(text.splitlines(), 1):
                 for m in re.finditer(line_re, line):
                     sym = next((g for g in m.groups() if g is not None), '')
-                    hits[(path, sym)].append(n)
-        for (path, sym), lines in sorted(hits.items()):
+                    cls = None
+                    if area == AURA_HANDOFF_AREA and handoff is not None and path in handoff:
+                        cls = handoff[path].get((n, sym))
+                        if cls is None:
+                            continue            # a comment or log text, not a table entry
+                    hits[(path, sym, cls)].append(n)
+        for (path, sym, cls), lines in sorted(hits.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2] or '')):
             sym = sym or f'{len(lines)} values'
             done = ((which == 'linux' and ((path, sym) in syms or path in paths))
-                    or (which == 'aura' and (path, sym) in aura_syms))
+                    or (which == 'aura' and (path, sym) in aura_syms) or cls == 'pin')
+            st, note, inp = ('GENERATED', 'bound by a generator --check', source) if done else (status, owner, source)
+            if cls == 'gate':
+                st, note, inp = 'CANNOT', AURA_GATE, 'none'
             rows.append({'area': area, 'repo': which, 'path': path, 'symbol': sym, 'lines': lines,
-                         'status': 'GENERATED' if done else status, 'input': source,
-                         'note': 'bound by a generator --check' if done else owner})
+                         'status': st, 'input': inp, 'note': note})
     return rows
 
 
@@ -218,7 +320,8 @@ def render(rows, refs):
     out += ['| input | entries |', '|---|---|',
             f"| restore image alone (ipsw) | {inputs['ipsw']} |",
             f"| needs the build's debug kit (kdk) | {inputs['kdk']} |",
-            f"| running machine only (live) | {inputs['live']} |", '',
+            f"| running machine only (live) | {inputs['live']} |",
+            f"| none: behaviour, not a firmware value | {inputs['none']} |", '',
             f"Coverage: generated {total['GENERATED']}/{len(rows)}, IPSW-only {inputs['ipsw']}/{len(rows)}.", '']
     by_area = defaultdict(list)
     for r in rows:
