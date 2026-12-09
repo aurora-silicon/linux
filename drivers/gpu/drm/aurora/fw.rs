@@ -716,13 +716,16 @@ extern "C" fn classic_recovery_work_cb(ctx: *mut c_void) {
     fw.run_classic_recovery();
 }
 
-extern "C" fn sksm_tvb_work_cb(ctx: *mut c_void) {
+/// SKSM events answered in task context: TVB-grow replies, and graphs whose context firmware
+/// acknowledged killing (`EVENT_TAG_CTX_KILLED`), settled on that acknowledgement.
+extern "C" fn sksm_event_work_cb(ctx: *mut c_void) {
     if ctx.is_null() {
         return;
     }
     // SAFETY: `ctx` is `&Firmware` and `shutdown()` cancels this work before `Firmware` drops.
     let fw = unsafe { &*(ctx.cast::<Firmware>()) };
     fw.run_sksm_tvb_grow();
+    fw.reclaim_quarantined_sksm();
 }
 
 extern "C" fn sksm_idle_shrink_work_cb(ctx: *mut c_void) {
@@ -1009,7 +1012,7 @@ pub(crate) struct Firmware {
     classic_last_fault_info: AtomicU64,
     classic_last_fault_addr: AtomicU64,
     classic_last_blamed_qid: AtomicI32,
-    sksm_tvb_work: AtomicU64,
+    sksm_event_work: AtomicU64,
     /// The idle shrink of the SKSM graph pools (`run_sksm_idle_shrink`).
     sksm_shrink_work: AtomicU64,
     sksm_pb_token: AtomicU64,
@@ -1164,7 +1167,7 @@ impl Firmware {
                 classic_last_fault_info: AtomicU64::new(0),
                 classic_last_fault_addr: AtomicU64::new(0),
                 classic_last_blamed_qid: AtomicI32::new(-1),
-                sksm_tvb_work: AtomicU64::new(0),
+                sksm_event_work: AtomicU64::new(0),
                 sksm_shrink_work: AtomicU64::new(0),
                 sksm_pb_token: AtomicU64::new(1),
                 sksm_pblock_cpu: [const { AtomicU64::new(0) }; MAX_QIDS as usize],
@@ -1249,13 +1252,14 @@ impl Firmware {
             fw.boot_classic(topo, opp, asc)?;
         } else {
             let w = shim::work_alloc(
-                sksm_tvb_work_cb,
+                sksm_event_work_cb,
                 Arc::as_ptr(&fw).cast::<Firmware>() as *mut c_void,
             );
             if w.is_null() {
                 return Err(ENOMEM);
             }
-            fw.sksm_tvb_work.store(w as usize as u64, Ordering::Release);
+            fw.sksm_event_work
+                .store(w as usize as u64, Ordering::Release);
             let sw = shim::delayed_work_alloc(
                 sksm_idle_shrink_work_cb,
                 Arc::as_ptr(&fw).cast::<Firmware>() as *mut c_void,
@@ -2345,7 +2349,7 @@ impl Firmware {
                         }
                     }
                     let w =
-                        self.sksm_tvb_work.load(Ordering::Acquire) as usize as *mut shim::WorkCtx;
+                        self.sksm_event_work.load(Ordering::Acquire) as usize as *mut shim::WorkCtx;
                     let _ = shim::work_queue(w);
                 } else if !self.spec.is_classic() && tag == abi::EVENT_TAG_CTX_KILLED {
                     /* ContextKill (0x29) acknowledgement from firmware: record cookie(s) for quarantine reclaim. */
@@ -2355,14 +2359,21 @@ impl Firmware {
                     let w3 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[3]));
                     let c0 = u64::from(w0) | (u64::from(w1) << 32);
                     let c1 = u64::from(w2) | (u64::from(w3) << 32);
-                    let mut kc = self.killed_cookies.lock();
-                    for c in [c0, c1] {
-                        if c != 0 {
-                            let idx = kc.head & 63;
-                            kc.ring[idx] = c;
-                            kc.head = kc.head.wrapping_add(1);
+                    {
+                        let mut kc = self.killed_cookies.lock();
+                        for c in [c0, c1] {
+                            if c != 0 {
+                                let idx = kc.head & 63;
+                                kc.ring[idx] = c;
+                                kc.head = kc.head.wrapping_add(1);
+                            }
                         }
                     }
+                    /* Firmware runs nothing more of a killed context: settle its quarantined
+                     * graph now (stock `context_killed`, g17/runtime/events.rs:105-107). */
+                    let w =
+                        self.sksm_event_work.load(Ordering::Acquire) as usize as *mut shim::WorkCtx;
+                    let _ = shim::work_queue(w);
                 } else if !self.spec.is_classic() && tag == abi::EVENT_TAG_FAULT {
                     let mut words = [0u32; 17];
                     for (i, w) in words.iter_mut().enumerate() {
@@ -5312,7 +5323,8 @@ impl Firmware {
          * an event handler that already loaded a pointer never queues freed work. */
         let work =
             self.classic_recovery_work.swap(0, Ordering::AcqRel) as usize as *mut shim::WorkCtx;
-        let tvb_work = self.sksm_tvb_work.swap(0, Ordering::AcqRel) as usize as *mut shim::WorkCtx;
+        let tvb_work =
+            self.sksm_event_work.swap(0, Ordering::AcqRel) as usize as *mut shim::WorkCtx;
         /* A queue dropped later may arm the shrink again; it then finds `shutdown_done` set.
          * `Firmware`'s drop frees the work item. */
         shim::delayed_work_cancel(self.sksm_shrink_work());
