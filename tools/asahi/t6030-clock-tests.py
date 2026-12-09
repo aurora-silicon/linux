@@ -11,9 +11,11 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[2]
 FUNCTIONS = {
     'include/linux/soc/apple/dp-tunnel.h': [
-        'apple_dp_tunnel_t6030_pclk', 'apple_dp_tunnel_t8132_pclk',
+        'apple_dp_tunnel_t6030_pclk', 'apple_dp_tunnel_t6031_pclk',
+        'apple_dp_tunnel_t8132_pclk',
         'apple_dp_tunnel_pclks', 'apple_dp_tunnel_t8132_rate_ok'],
-    'drivers/gpu/drm/apple/dcp-fabric-core.h': ['dcp_fabric_t6030_pclk'],
+    'drivers/gpu/drm/apple/dcp-fabric-core.h': ['dcp_fabric_t6030_pclk',
+                                                'dcp_fabric_t6031_pclk'],
     'drivers/gpu/drm/apple/dcp-fabric-session.h': [
         'dcp_fabric_callback_valid', 'dcp_fabric_clock_refused'],
     'drivers/phy/apple/atc.c': [
