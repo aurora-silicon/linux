@@ -607,10 +607,6 @@
 
 #include "t6050-aop.dtsi"
 
-&aop_audio {
-	/delete-property/ apple,hpai-indicator;
-};
-
 /* macOS offers High Power mode on this machine */
 &clpc {
 	apple,high-power-mode;

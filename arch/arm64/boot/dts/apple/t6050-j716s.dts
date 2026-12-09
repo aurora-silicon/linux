@@ -814,10 +814,6 @@
 
 #include "t6050-aop.dtsi"
 
-&aop_audio {
-	/delete-property/ apple,hpai-indicator;
-};
-
 /*
  * Left-front port (ATC1): the USB4/Thunderbolt router and its PCIe tunnel. The J716sAP ADT's
  * /arm-io/acio1, acio-cpu1, dart-acio1, apciec1 and dart-apciec1 have the J714s's addresses,
