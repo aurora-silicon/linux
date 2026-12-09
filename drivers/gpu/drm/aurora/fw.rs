@@ -2418,9 +2418,9 @@ impl Firmware {
             }
         }
 
-        /* Drain firmware stats ring periodically (every 16 completions) so telemetry
-         * never backs up while avoiding 2 extra cache ops + DSB SY on every completion IRQ. */
-        if (self.completions_total.load(Ordering::Relaxed) & 0xf) == 0 {
+        /* Drain the firmware stats ring on every event pass, as stock does
+         * (g16/channel.rs): a count-based skip could leave it full indefinitely. */
+        {
             let stats_st =
                 self.stats_state_ptr.load(Ordering::Acquire) as usize as *mut FwRingState;
             if !stats_st.is_null() {
@@ -2561,6 +2561,15 @@ impl Firmware {
             ent.slot
                 .retire_hardirq(hw_stamp, gpu_ts, &self.completions_total);
         }
+    }
+
+    /// Whether any registered slot still has a submission firmware has not completed.
+    fn any_work_in_flight(&self) -> bool {
+        self.slots
+            .lock()
+            .iter()
+            .flatten()
+            .any(|e| e.slot.in_flight() > 0)
     }
 
     /// Stop completion delivery on `ev` and end every fence still pending on its slot: retire
@@ -4266,14 +4275,18 @@ impl Firmware {
                 shim::dsb_sy();
             };
 
-            /* Step 1: Wait up to 200 ms for firmware to park at phase == 1. */
+            /* Step 1: wait for firmware to park at phase 1, within stock's budget (Classic 1 s,
+             * g16/recovery/logic.rs RECOVERY_BUDGET_NS; SKSM 10 s, g17/recovery.rs). A notification
+             * with no work in flight that never reaches phase 1 is let go after 50 ms (stock
+             * phantom_phase0); with work in flight it is waited for. */
+            let budget_ms: u32 = if is_classic { 1000 } else { 10_000 };
             let mut phase = read_phase();
             let mut waited_ms = 0u32;
-            while phase == 0 && waited_ms < 200 && self.healthy.load(Ordering::Acquire) {
+            while phase == 0 && waited_ms < budget_ms && self.healthy.load(Ordering::Acquire) {
                 fsleep(Delta::from_millis(1));
                 waited_ms += 1;
                 phase = read_phase();
-                if phase == 0 && waited_ms >= 50 {
+                if phase == 0 && waited_ms >= 50 && !self.any_work_in_flight() {
                     break;
                 }
             }
