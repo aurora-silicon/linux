@@ -234,6 +234,7 @@
 		local-mac-address = [00 10 18 00 00 10];
 		apple,antenna-sku = "XX";
 		brcm,ccode-map-trivial;
+		wakeup-source;
 	};
 
 	bluetooth0: bluetooth@0,1 {
@@ -658,7 +659,6 @@
 
 #include "isp-imx558-cfg0.dtsi"
 
-#include "spi1-nvram.dtsi"
 #include "hwmon-common.dtsi"
 #include "hwmon-fan-dual.dtsi"
 #include "hwmon-laptop.dtsi"
@@ -670,4 +670,10 @@
 		reg = <0>;
 		status = "disabled";
 	};
+};
+
+/* Both microphones wait for the display's indicator. */
+&aop_audio {
+	apple,hpai-indicator = <&dcp>;
+	apple,lpai-indicator = <&dcp>;
 };

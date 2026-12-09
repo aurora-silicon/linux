@@ -60,16 +60,6 @@
 		ranges;
 	};
 
-	serial0: serial@429200000 {
-		compatible = "apple,s5l-uart";
-		reg = <0x4 0x29200000 0x0 0x1000>;
-		reg-io-width = <4>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1559 IRQ_TYPE_LEVEL_HIGH>;
-		clocks = <&clkref>, <&clkref>;
-		clock-names = "uart", "clk_uart_baud0";
-	};
-
 	/*
 	 * DockChannel channel 1, the console the USB debug link carries
 	 * (macvdmtool debugusb). ADT /arm-io/dockchannel-uart: block at
@@ -970,6 +960,8 @@
 };
 
 &smc {
+	/* VDD_CIO mask: bit 8 + bit 0 keeps port 0 powered for atc0_common at commit. */
+	apple,sleep-pmvc = <0x101>;
 	status = "okay";
 };
 
@@ -1176,6 +1168,7 @@
 		#iommu-cells = <1>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1733 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_apcie_sys_gp>;
 	};
 
 	/* ADT dart-apcie3: the DART of port 3 */
@@ -1185,6 +1178,7 @@
 		#iommu-cells = <1>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1751 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_apcie_sys_gp>;
 	};
 
 	/*
@@ -1204,10 +1198,17 @@
 		      <0x4 0x17020000 0x0 0x4000>,
 		      <0x4 0x17024000 0x0 0x4000>,
 		      <0x4 0x17028000 0x0 0x4000>,
-		      <0x4 0x1702c000 0x0 0x4000>;
+		      <0x4 0x1702c000 0x0 0x4000>,
+		      <0x4 0x16000000 0x0 0x1000000>,
+		      <0x4 0x15046200 0x0 0x4000>,
+		      <0x4 0x15044000 0x0 0x4000>,
+		      <0x4 0x17000000 0x0 0x40000>,
+		      <0x4 0x17040000 0x0 0x28000>;
 		reg-names = "config", "rc",
 			    "port0", "port1", "port2", "port3",
-			    "phy0", "phy1", "phy2", "phy3";
+			    "phy0", "phy1", "phy2", "phy3",
+			    "axi2af", "cio3pll", "clkgen",
+			    "phy-block", "phy-ip";
 		ranges = <0x43000000 0xb 0xc0000000 0xb 0xc0000000 0x0 0x20000000>,
 			 <0x02000000 0x0 0x80000000 0xb 0x80000000 0x0 0x40000000>;
 		pinctrl-names = "default";
@@ -1293,11 +1294,12 @@
 			};
 		};
 
-		/* ADT pci-bridge2/lan-10gb: AQC113, PERST AP pin 6, no power */
+		/* ADT pci-bridge2/lan-10gb: AQC113, PERST AP pin 6, no-refclk-gating, no power */
 		port02: pci@2,0 {
 			device_type = "pci";
 			reg = <0x1000 0 0 0 0>;
 			reset-gpios = <&pinctrl 6 GPIO_ACTIVE_LOW>;
+			apple,no-refclk-gating;
 			bus-range = <3 3>;
 			#address-cells = <3>;
 			#size-cells = <2>;
@@ -1439,6 +1441,7 @@
 			     <19 IRQ_TYPE_EDGE_RISING>;
 		interrupt-names = "irq", "select", "sleep", "wake";
 		apple,event-irq-in-sleep;
+		apple,sleep-ssps;
 
 		typec0: connector {
 			compatible = "usb-c-connector";
@@ -1469,6 +1472,7 @@
 			     <45 IRQ_TYPE_EDGE_RISING>;
 		interrupt-names = "irq", "select", "sleep", "wake";
 		apple,event-irq-in-sleep;
+		apple,sleep-ssps;
 		/* Retimer set up before Linux keeps SuperSpeed down until replugged. */
 		apple,reset-inherited-usb2-connection;
 		apple,debug-lock-key = "575J";
@@ -1502,6 +1506,7 @@
 			     <71 IRQ_TYPE_EDGE_RISING>;
 		interrupt-names = "irq", "select", "sleep", "wake";
 		apple,event-irq-in-sleep;
+		apple,sleep-ssps;
 		/* Retimer set up before Linux keeps SuperSpeed down until replugged. */
 		apple,reset-inherited-usb2-connection;
 		apple,debug-lock-key = "575J";
@@ -2042,6 +2047,105 @@
 	phandle = <&display>;
 };
 
+/*
+ * The internal DCP runs no panel here. The boot loader hands it over all the
+ * same, and the display driver keeps it as the sleep host, which stops every
+ * display processor before the display power chains go down (the J616c's).
+ */
+/ {
+	clk_disp0: clock-disp0 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <712000000>;
+		clock-output-names = "disp0";
+	};
+
+	dcp_power: display-power@5048a9c14 {
+		compatible = "apple,t6041-display-power";
+		reg = <0x5 0x048a9c14 0x0 0x8>,
+		      <0x5 0x022a1000 0x0 0x100>,
+		      <0x5 0x0282d000 0x0 0x1000>,
+		      <0x5 0x00578000 0x0 0x1000>,
+		      <0x4 0x03000100 0x0 0x10>;
+		reg-names = "pmc-dcp", "pwrgate", "pwrgate-aux", "gapf", "axi2af";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		chain@0 {
+			reg = <0>;
+			label = "ext3";
+			apple,dcp = <&dcpext3>;
+			apple,pwrgate-aux;
+			apple,gapf-offset = <0x740>;
+			apple,pwrgate-offsets = <0xfb4 0xfd8>;
+			power-domains = <&ps_dispext3_sys>, <&ps_dispext3_fe>, <&ps_dispext3_cpu>,
+					<&ps_dispext3_dbe>, <&ps_dpext3>, <&ps_dispext3_gp0>,
+					<&ps_dispext3_gp1>, <&ps_dispext3_gpl>, <&ps_dispext3_ppp>,
+					<&ps_dispext3_dsc>;
+		};
+
+		chain@1 {
+			reg = <1>;
+			label = "ext2";
+			apple,dcp = <&dcpext2>;
+			apple,pwrgate-aux;
+			apple,gapf-offset = <0xd80>;
+			apple,pwrgate-offsets = <0xb34 0xb58>;
+			power-domains = <&ps_dispext2_sys>, <&ps_dispext2_fe>, <&ps_dispext2_cpu>,
+					<&ps_dispext2_dbe>, <&ps_dpext2>, <&ps_dispext2_gp0>,
+					<&ps_dispext2_gp1>, <&ps_dispext2_gpl>, <&ps_dispext2_ppp>,
+					<&ps_dispext2_dsc>;
+		};
+
+		chain@2 {
+			reg = <2>;
+			label = "ext1";
+			apple,dcp = <&dcpext1>;
+			apple,pwrgate-aux;
+			apple,gapf-offset = <0xd00>;
+			apple,pwrgate-offsets = <0x6b4 0x6d8>;
+			power-domains = <&ps_dispext1_sys>, <&ps_dispext1_fe>, <&ps_dispext1_cpu>,
+					<&ps_dispext1_dbe>, <&ps_dpext1>, <&ps_dispext1_gp0>,
+					<&ps_dispext1_gp1>, <&ps_dispext1_gpl>, <&ps_dispext1_ppp>,
+					<&ps_dispext1_dsc>;
+		};
+
+		chain@3 {
+			reg = <3>;
+			label = "ext0";
+			apple,dcp = <&dcpext0>;
+			apple,pwrgate-aux;
+			apple,gapf-offset = <0x840>;
+			apple,pwrgate-offsets = <0x234 0x258>;
+			power-domains = <&ps_dispext0_sys>, <&ps_dispext0_fe>, <&ps_dispext0_cpu>,
+					<&ps_dispext0_dbe>, <&ps_dpext0>, <&ps_dispext0_gp0>,
+					<&ps_dispext0_gp1>, <&ps_dispext0_gpl>, <&ps_dispext0_ppp>,
+					<&ps_dispext0_dsc>;
+		};
+
+		chain@4 {
+			reg = <4>;
+			label = "main";
+			apple,main-chain;
+			apple,gapf-offset = <0x540>;
+			apple,pwrgate-offsets = <0x1c 0x60>;
+			apple,fabric-domain = <&ps_fab6_soc>;
+			power-domains = <&ps_disp_sys>, <&ps_disp_fe>, <&ps_disp_cpu>,
+					<&ps_disp_spi>, <&ps_disp_spmi>, <&ps_disp_dbe>,
+					<&ps_disp_dp>, <&ps_disp_gp0>, <&ps_disp_gp1>,
+					<&ps_disp_gpl>, <&ps_disp_cmb>, <&ps_disp_ppp>,
+					<&ps_disp_brc>, <&ps_disp_blc>;
+		};
+	};
+};
+
+&dcp {
+	apple,sleep-host-stop;
+	apple,display-power = <&dcp_power>;
+	clocks = <&clk_disp0>;
+	phandle = <&dcp>;
+};
+
 &disp0_piodma {
 	phandle = <&disp0_piodma>;
 };
@@ -2193,3 +2297,14 @@
 &scaler1 {
 	status = "okay";
 };
+
+/*
+ * USB4/Thunderbolt on back ports 1-3: typec0 (hpm0, ACIO0), typec1 (hpm1, ACIO1) and typec2
+ * (hpm2, ACIO2). The J575c ADT has acio0-3, acio-cpu0-3, dart-acio0-3 and apciec0-3; acio0-2 are
+ * the J616c's, and hpm0-2 sit where the J773s's do (0xc, 0xa, 0x8), which pairs them with
+ * ACIO0-2 there. The fourth port's router (ACIO3, hpm3 at 0x6) needs its own nodes and CIO reset
+ * slot (#2312). The routers' LSTX pins are in the AOP pin controller, which the HDMI display gate
+ * enables with its chain.
+ */
+#include "t604x-usb4-typec.dtsi"
+#include "t6040-usb4-routers.dtsi"

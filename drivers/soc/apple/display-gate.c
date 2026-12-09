@@ -27,7 +27,7 @@
  * and storage requests and starts the PMP when the display driver asks for
  * it. The PMP node needs this Mac's board and DRAM vendor ids and its PMP
  * tunables. A boot loader that copies them from the ADT into
- * /chosen/asahi,t6030-pmp gets the T6030 overlay with those values, on any
+ * /chosen/aurora,t6030-pmp gets the T6030 overlay with those values, on any
  * T6030 board; without them, only a J516S gets the PMP, from an overlay with
  * one J516S's values. Before any driver probes, the gate then
  *  - raises the minimum power state of the display domains (display
@@ -48,7 +48,7 @@
  * must be), so the gate adds no overlay there: it checks that the PMP
  * topology is complete and unused, and then completes it (see
  * gate_reuse_resolve()). There is no T8122 fallback: the boot loader must pass
- * this Mac's PMP values in /chosen/asahi,t8122-pmp, or nothing is enabled. A
+ * this Mac's PMP values in /chosen/aurora,t8122-pmp, or nothing is enabled. A
  * T8122 device tree without display nodes is normal and the gate says
  * nothing.
  *
@@ -56,19 +56,19 @@
  * apple,t6031-handoff, on every T6031 board whose boot loader marks it: the
  * marker is what says the display can be taken over, not the board. There
  * is no command-line switch: a boot loader that does not hand the display
- * over (aura's chosen.asahi,t6031-dcp=0) leaves no marker, and the display
+ * over (aura's chosen.aurora,t6031-dcp=0) leaves no marker, and the display
  * stays on the boot framebuffer. The T6031 GPU starts its firmware only
  * after this native display is up, so a display that is not handed over or
  * never comes up keeps the GPU off for that boot too. The PMP values must
  * come from the boot loader, in
- * /chosen/asahi,t6031-pmp; there is no fallback. Its PMP topology is
+ * /chosen/aurora,t6031-pmp; there is no fallback. Its PMP topology is
  * reused from the device tree, as on T8122. The T6031 display power
  * states nest the other way round (the DCP's DISP_FE under DISP_CPU under
  * DISP_SYS), and its PMP power states are in another PMGR block. On every
  * T6031 boot the gate also logs what the boot loader handed over, so that
  * a boot whose handoff is refused still records what was missing.
  *
- * On T6041 (the display coprocessor of the M4 Pro, apple,t6040) m1n1 hands
+ * On T6041 (the display coprocessor of the M4 Pro, apple,t6040) aura hands
  * over the DCP that iBoot leaves running. It marks the DCP, the display
  * subsystem and the DCP's piodma child with apple,t6041-handoff and names
  * the display firmware in apple,firmware-compat. There is no PMP to add or
@@ -114,6 +114,7 @@
 #include <linux/printk.h>
 #include <linux/slab.h>
 #include <linux/sizes.h>
+#include <linux/soc/apple/chosen.h>
 #include <linux/soc/apple/display.h>
 #include <linux/soc/apple/t8132.h>
 #include <linux/string.h>
@@ -188,7 +189,7 @@ static const char gate_t8122_pmp_uuid_27_2[] __initconst = "C6CCB960-AC83-34A2-9
 
 /*
  * The T6031 PMP image of the 14.x system firmware, as the J516C ADT names it
- * (iop-pmp-nub, passed on by the boot loader in /chosen/asahi,t6031-pmp). It
+ * (iop-pmp-nub, passed on by the boot loader in /chosen/aurora,t6031-pmp). It
  * is not the T6030 image.
  */
 static const char gate_t6031_pmp_uuid[] __initconst = "07FF4C5B-CB2E-3DE6-95FF-3B107D19B7AB";
@@ -212,7 +213,7 @@ struct gate_soc {
 	const char *marker;		/* set to <1> by the boot loader */
 	const char *pwrstate_compat;	/* the PMGR power states */
 	const char *dcp_full_name;	/* the DCP node the PMP overlay expects, under /soc */
-	const char *pmp_values;		/* the boot loader's PMP values for this Mac */
+	const char *pmp_values;		/* /chosen key: this Mac's PMP values */
 	const char *pmp_uuid;		/* the PMP image the PMP support is written for */
 	const char *pmp_uuid_alt;	/* another PMP image it takes, or NULL */
 	const char *report_compat;	/* the PMP report the overlay adds, or the reused one */
@@ -235,7 +236,7 @@ struct gate_soc {
 	u8 ps_chain[3];
 	bool pmp_ps_any_pmgr;		/* PMP and PMS_SRAM are not beside the DCP's power state */
 	bool describe;			/* log the boot loader's handoff on every boot */
-	const char *fw_uuids;		/* /chosen strings naming each firmware image */
+	const char *fw_uuids;		/* /chosen key of the strings naming each firmware image */
 	bool quiet_without_nodes;	/* no display nodes in the device tree is normal */
 	bool dcpext;			/* the external display processors and their DARTs */
 	/*
@@ -254,7 +255,7 @@ static const struct gate_soc gate_t6030 __initconst = {
 	.marker = "apple,t6030-handoff",
 	.pwrstate_compat = "apple,t6030-pmgr-pwrstate",
 	.dcp_full_name = "dcp@28ec00000",
-	.pmp_values = "/chosen/asahi,t6030-pmp",
+	.pmp_values = "t6030-pmp",
 	.pmp_uuid = gate_pmp_uuid,
 	.pmp_uuid_alt = gate_t6030_pmp_uuid_27_2,
 	.report_compat = "apple,t6030-pmp-v2-report",
@@ -282,7 +283,7 @@ static const struct gate_soc gate_t8122 __initconst = {
 	.marker = "apple,t8122-handoff",
 	.pwrstate_compat = "apple,t8122-pmgr-pwrstate",
 	.dcp_full_name = "dcp@28ec00000",
-	.pmp_values = "/chosen/asahi,t8122-pmp",
+	.pmp_values = "t8122-pmp",
 	.pmp_uuid = gate_t8122_pmp_uuid,
 	.pmp_uuid_alt = gate_t8122_pmp_uuid_27_2,
 	.report_compat = "apple,t8122-pmp-v2-report",
@@ -314,7 +315,7 @@ static const struct gate_soc gate_t6031 __initconst = {
 	.marker = "apple,t6031-handoff",
 	.pwrstate_compat = "apple,t6031-pmgr-pwrstate",
 	.dcp_full_name = "dcp@386c00000",
-	.pmp_values = "/chosen/asahi,t6031-pmp",
+	.pmp_values = "t6031-pmp",
 	.pmp_uuid = gate_t6031_pmp_uuid,
 	.pmp_uuid_alt = gate_t6031_pmp_uuid_27_2,
 	.report_compat = "apple,t6031-pmp-v2-report",
@@ -326,7 +327,7 @@ static const struct gate_soc gate_t6031 __initconst = {
 	.ps_chain = { PMP_PS_DISP_FE, PMP_PS_DISP_CPU, PMP_PS_DISP_SYS },
 	.pmp_ps_any_pmgr = true,
 	.describe = true,
-	.fw_uuids = "asahi,t6031-fw-uuids",
+	.fw_uuids = "t6031-fw-uuids",
 };
 
 static void __init gate_t6041_run(void);
@@ -767,7 +768,7 @@ static int __init gate_pmp_resolve(struct device_node **np, struct device_node *
 		return -ENODEV;
 	}
 
-	gate_pmp_values = of_find_node_by_path(gate_soc->pmp_values);
+	gate_pmp_values = aurora_chosen_find_node(gate_soc->pmp_values);
 	if (gate_pmp_values) {
 		const char *uuid = NULL;
 		u32 v;
@@ -993,6 +994,48 @@ static int __init gate_gpu_auto_pm(struct of_changeset *cs, struct device_node *
 }
 
 /*
+ * Wire T6030 CPU clusters to the PMP fast die-temperature effort report
+ * (lane 0 for EACC, lane 1 for PACC/ANE per fast-die-ctrl-ce-map) when
+ * CONFIG_APPLE_T6030_GPU_PMP_LINK opts the PMP into starting at probe.
+ */
+static int __init gate_cpufreq_fast_die(struct of_changeset *cs, struct device_node *report)
+{
+	struct device_node *np;
+	int ret = 0;
+
+	if (!IS_ENABLED(CONFIG_APPLE_T6030_GPU_PMP_LINK) || gate_soc != &gate_t6030 ||
+	    !report || !report->phandle)
+		return 0;
+
+	for_each_compatible_node(np, NULL, "apple,t6030-cluster-cpufreq") {
+		u64 addr;
+		u32 spec[2];
+
+		if (!of_device_is_available(np) ||
+		    of_property_present(np, "apple,fast-die-effort"))
+			continue;
+		if (of_property_read_reg(np, 0, &addr, NULL))
+			continue;
+
+		if (addr == 0x210e20000ULL)
+			spec[1] = 0;
+		else if (addr == 0x211e20000ULL)
+			spec[1] = 1;
+		else
+			continue;
+
+		spec[0] = report->phandle;
+		ret = of_changeset_add_prop_u32_array(cs, np, "apple,fast-die-effort",
+						      spec, ARRAY_SIZE(spec));
+		if (ret) {
+			of_node_put(np);
+			break;
+		}
+	}
+	return ret;
+}
+
+/*
  * The T6030 GPU's own PMP request (AGX, report@4), for a GPU linked to the PMP above: the GPU
  * driver holds it while its firmware runs and withdraws it before GFX goes off, as macOS does.
  */
@@ -1140,6 +1183,8 @@ static int __init gate_pmp_apply(struct device_node *dcp, struct device_node **p
 		ret = gate_gpu_pmp_link(&gate_pmp_cs, pmp);
 	if (!ret)
 		ret = gate_gpu_agx_entry(&gate_pmp_cs, report);
+	if (!ret)
+		ret = gate_cpufreq_fast_die(&gate_pmp_cs, report);
 	/* The DART and mailbox interrupt parent lives in the base tree. */
 	if (!ret)
 		ret = of_changeset_add_prop_u32(&gate_pmp_cs, dart, "interrupt-parent",
@@ -1207,9 +1252,6 @@ static int __init gate_pmp_apply(struct device_node *dcp, struct device_node **p
  *    ports never wait for a display mode switch nobody registers.
  * A boot loader that omits the memory handoff leaves the processor refused.
  */
-
-/* The T6030 DCP image of the 27.2 (26B123) system firmware: the panel's and both dcpext's. */
-#define GATE_T6030_DCP_UUID_27_2	"94D7C96F-63F6-3D8A-B208-B3D8E2D3621E"
 
 #define GATE_DCPEXT_MAX		4
 
@@ -1679,7 +1721,7 @@ static bool __init gate_ext_firmware_272(struct device_node *np)
 	       !of_property_read_u32_array(np, "apple,firmware-compat", ver, 3) &&
 	       ver[0] == 27 && ver[1] == 2 && ver[2] == 0 &&
 	       !of_property_read_string(np, "apple,firmware-uuid", &uuid) &&
-	       !strcmp(uuid, GATE_T6030_DCP_UUID_27_2);
+	       apple_t6030_dcp_uuid_v27_2(uuid);
 }
 
 static void __init gate_dcpext_one(struct device_node *np, const char *refuse)
@@ -1715,9 +1757,17 @@ static void __init gate_dcpext_one(struct device_node *np, const char *refuse)
 			gate_ext_refuse(np, "its firmware-compat is not 14.7.0");
 			goto put;
 		}
-		idle = true;
-	}
-	if (!idle) {
+		if (of_property_match_string(np, "reg-names", "disp-0") < 0) {
+			idle = true;
+		} else {
+			ret = gate_dispext_check(&ext);
+			if (ret && ret != -ENODEV)
+				gate_warn("%pOF: display DART handoff failed validation (%d)\n",
+					  np, ret);
+			if (!ext.scanout_ok)
+				idle = true;
+		}
+	} else {
 		ret = gate_dispext_check(&ext);
 		if (ret && ret != -ENODEV)
 			gate_warn("%pOF: display DART handoff failed validation (%d)\n", np, ret);
@@ -1815,7 +1865,7 @@ static void __init gate_describe(void)
 		  gate_version_text(dcp, "apple,firmware-version", version, sizeof(version)),
 		  uuid, regions, oslog);
 
-	values = of_find_node_by_path(gate_soc->pmp_values);
+	values = aurora_chosen_find_node(gate_soc->pmp_values);
 	if (values) {
 		of_property_read_string(values, "apple,tunable-uuid", &pmp_uuid);
 		for_each_property_of_node(values, prop)
@@ -1826,7 +1876,8 @@ static void __init gate_describe(void)
 			  gate_u32_text(values, "apple,dram-vendor-id", dvid, sizeof(dvid)),
 			  pmp_uuid, tunables, gate_soc->pmp_uuid);
 	} else {
-		gate_info("handoff: no PMP values (%s)\n", gate_soc->pmp_values);
+		gate_info("handoff: no PMP values (/chosen/aurora,%s or asahi,%s)\n",
+			  gate_soc->pmp_values, gate_soc->pmp_values);
 	}
 
 	resv = of_find_node_by_path("/reserved-memory");
@@ -1841,15 +1892,26 @@ static void __init gate_describe(void)
 	gate_info("handoff: %d dcp-oslog reservations\n", reserved);
 
 	if (gate_soc->fw_uuids) {
+		static const char *const prefixes[] = { "aurora,", "asahi," };
+		char name[AURORA_CHOSEN_NAME_MAX];
 		const char *image;
+		unsigned int p;
 
 		i = 0;
-		of_property_for_each_string(of_chosen, gate_soc->fw_uuids, prop, image) {
-			gate_info("handoff: firmware image %s\n", image);
-			i++;
+		for (p = 0; p < ARRAY_SIZE(prefixes) && !i; p++) {
+			if (snprintf(name, sizeof(name), "%s%s", prefixes[p],
+				     gate_soc->fw_uuids) >= sizeof(name))
+				break;
+			of_property_for_each_string(of_chosen, name, prop, image) {
+				if (!image[0])
+					continue;
+				gate_info("handoff: firmware image %s\n", image);
+				i++;
+			}
 		}
 		if (!i)
-			gate_info("handoff: no /chosen/%s\n", gate_soc->fw_uuids);
+			gate_info("handoff: no /chosen/aurora,%s or asahi,%s\n",
+				  gate_soc->fw_uuids, gate_soc->fw_uuids);
 	}
 
 	of_node_put(resv);
@@ -1893,7 +1955,14 @@ static void __init gate_describe(void)
  * disabled. Without the marker, with other firmware, or if anything does not
  * check out, all of them stay disabled and the ATC power states are left
  * alone. There is no command-line switch: a boot loader that does not mark
- * the firmware ready (aura's chosen.asahi,t8122-dcpext) keeps them disabled.
+ * the firmware ready (aura's chosen.aurora,t8122-dcpext) keeps them disabled.
+ *
+ * The same changeset enables the Type-C routes the device tree gives the
+ * internal DCP (J613: to the left-front port, for a second external display
+ * with the lid closed). They lead to ports that dcpext drives too, and only
+ * the display driver's lid handling makes them usable, which it has for the
+ * 14.7.0 firmware: they are enabled exactly when dcpext is and the internal
+ * DCP runs that firmware, and must be disabled until then.
  */
 /* The changeset that enabled the dcpext; only the KUnit test reverts it. */
 static struct of_changeset *gate_t8122_dcpext_cs __initdata;
@@ -2038,8 +2107,46 @@ static int __init gate_t8122_dcpext_shares_dart(struct device_node *np,
 	return fbdma ? 0 : -ENODEV;
 }
 
-static void __init gate_t8122_dcpext_one(struct device_node *np)
+/*
+ * The internal DCP's Type-C routes, which the gate enables together with
+ * dcpext: they must be disabled, and every crossbar the internal DCP switches
+ * must be one of dcpext's (@xbar), which the same changeset enables. Returns
+ * why not, or NULL. Without them the dcpext is enabled as it is without the
+ * routes in the device tree.
+ */
+static const char *__init gate_t8122_dcp_routes_bad(struct device_node *dcp,
+						    struct device_node *routes,
+						    struct device_node *const *xbar, int nxbar)
 {
+	struct device_node *route;
+	struct of_phandle_args args;
+	bool listed;
+	int i, n;
+
+	for_each_child_of_node(routes, route) {
+		if (!gate_disabled(route)) {
+			of_node_put(route);
+			return "the internal display's Type-C route is not disabled";
+		}
+	}
+	n = of_count_phandle_with_args(dcp, "mux-controls", "#mux-control-cells");
+	if (n < 1)
+		return "the internal display's Type-C route has no display crossbar";
+	for (i = 0; i < n; i++) {
+		if (of_parse_phandle_with_args(dcp, "mux-controls", "#mux-control-cells",
+					       i, &args))
+			return "the internal display's display crossbar is not described";
+		listed = gate_node_in(xbar, nxbar, args.np);
+		of_node_put(args.np);
+		if (!listed)
+			return "the internal display's display crossbar is not one of the dcpext's";
+	}
+	return NULL;
+}
+
+static void __init gate_t8122_dcpext_one(struct device_node *np, struct device_node *dcp)
+{
+	struct device_node *dcp_routes = NULL;
 	struct device_node *dart = NULL, *mbox = NULL, *piodma = NULL;
 	struct device_node *disp_dart = NULL, *ps = NULL, *ps_cpu = NULL;
 	struct device_node *entry = NULL, *link;
@@ -2153,6 +2260,19 @@ static void __init gate_t8122_dcpext_one(struct device_node *np)
 		goto put;
 	}
 
+	/* The driver follows the lid only on the 14.7.0 firmware. */
+	if (gate_ext_firmware_ok(dcp))
+		dcp_routes = of_get_child_by_name(dcp, "typec-routes");
+	if (dcp_routes) {
+		const char *why = gate_t8122_dcp_routes_bad(dcp, dcp_routes, xbar, nxbar);
+
+		/* The dcpext does not depend on them. */
+		if (why) {
+			gate_warn("%pOF: %s; the gate leaves its Type-C routes alone\n", dcp, why);
+			of_node_put(dcp_routes);
+			dcp_routes = NULL;
+		}
+	}
 	cs = gate_cs_alloc();
 	if (!cs) {
 		gate_ext_refuse(np, "out of memory");
@@ -2201,6 +2321,8 @@ static void __init gate_t8122_dcpext_one(struct device_node *np)
 		ret = of_changeset_update_prop_string(cs, np, "status", "okay");
 	if (!ret)
 		ret = gate_ext_routes(cs, np, "okay");
+	if (!ret && dcp_routes)
+		ret = gate_ext_routes(cs, dcp, "okay");
 	if (!ret && share_dart) {
 		ret = gate_display_add_dart(cs, disp_dart);
 		/* The shared domain maps what fbdma would, at the same addresses. */
@@ -2224,7 +2346,11 @@ static void __init gate_t8122_dcpext_one(struct device_node *np)
 	gate_t8122_dcpext_cs = cs;
 	gate_info("enabled %pOF with its Type-C routes, DARTs, mailbox, %d display crossbar(s), display DART %pOF %s the display subsystem, CPU power floor and PMP DISPEXT request; started by the display driver\n",
 		  np, nxbar, disp_dart, share_dart ? "in" : "kept out of");
+	if (dcp_routes)
+		gate_info("enabled the Type-C routes of %pOF with it, for a second external display with the lid closed\n",
+			  dcp);
 put:
+	of_node_put(dcp_routes);
 	for (i = 0; i < GATE_T8122_XBARS; i++) {
 		of_node_put(common[i]);
 		of_node_put(xbar[i]);
@@ -2239,14 +2365,15 @@ put:
 	of_node_put(dart);
 }
 
-static void __init gate_t8122_dcpext(bool panel, bool display_driver)
+/* @dcp: the internal DCP, if the internal display was handed over. */
+static void __init gate_t8122_dcpext(struct device_node *dcp, bool display_driver)
 {
 	const char *compat = gate_soc == &gate_t6031 ? "apple,t6031-dcpext"
 						     : "apple,t8122-dcpext";
 	struct device_node *np;
 
 	for_each_compatible_node(np, NULL, compat) {
-		if (!panel)
+		if (!dcp)
 			gate_ext_refuse(np, "the internal display was not handed over");
 		/*
 		 * Enabled routes make the Type-C ports wait for the display
@@ -2258,7 +2385,7 @@ static void __init gate_t8122_dcpext(bool panel, bool display_driver)
 		else if (IS_ENABLED(CONFIG_VIDEO) && video_firmware_drivers_only())
 			gate_ext_refuse(np, "nomodeset is on the command line");
 		else
-			gate_t8122_dcpext_one(np);
+			gate_t8122_dcpext_one(np, dcp);
 	}
 }
 
@@ -2283,7 +2410,7 @@ static void __init gate_run(bool display_driver)
 	if (gate_soc->dcpext)
 		gate_dcpext(panel ? NULL : "the internal display was not handed over");
 	if (gate_soc == &gate_t8122 || gate_soc == &gate_t6031)
-		gate_t8122_dcpext(panel, display_driver);
+		gate_t8122_dcpext(panel ? np[GATE_DCP] : NULL, display_driver);
 	gate_reuse_put();
 	of_node_put(aic);
 	for (i = 0; i < PMP_PS_NR; i++)
@@ -2335,8 +2462,9 @@ static void __init gate_t6041_internal(void)
 	ret = -EINVAL;
 	nodes[T6041_DISPLAY] = of_find_node_by_path("disp0");
 	nodes[T6041_PIODMA] = of_get_child_by_name(nodes[T6041_DCP], "piodma");
+	/* A Mac with no panel (the J575c) describes none: the DCP then runs without one. */
 	nodes[T6041_PANEL] = of_get_child_by_name(nodes[T6041_DCP], "panel");
-	if (!nodes[T6041_DISPLAY] || !nodes[T6041_PIODMA] || !nodes[T6041_PANEL] ||
+	if (!nodes[T6041_DISPLAY] || !nodes[T6041_PIODMA] ||
 	    !of_device_is_compatible(nodes[T6041_DISPLAY], gate_soc->display_compat) ||
 	    !gate_marked(nodes[T6041_DCP]) || !gate_marked(nodes[T6041_DISPLAY]) ||
 	    !gate_marked(nodes[T6041_PIODMA]))
@@ -2366,7 +2494,7 @@ static void __init gate_t6041_internal(void)
 		goto out;
 
 	for (i = 0; i < ARRAY_SIZE(t6041_enable); i++) {
-		if (!gate_disabled(nodes[t6041_enable[i]])) {
+		if (nodes[t6041_enable[i]] && !gate_disabled(nodes[t6041_enable[i]])) {
 			ret = -EBUSY;
 			goto out;
 		}
@@ -2385,8 +2513,9 @@ static void __init gate_t6041_internal(void)
 
 	of_changeset_init(&t6041_gate);
 	for (i = 0; i < ARRAY_SIZE(t6041_enable) && !ret; i++)
-		ret = of_changeset_update_prop_string(&t6041_gate, nodes[t6041_enable[i]],
-						      "status", "okay");
+		if (nodes[t6041_enable[i]])
+			ret = of_changeset_update_prop_string(&t6041_gate, nodes[t6041_enable[i]],
+							      "status", "okay");
 	if (!ret && gate_disabled(nodes[T6041_PIODMA]))
 		ret = of_changeset_update_prop_string(&t6041_gate, nodes[T6041_PIODMA],
 						      "status", "okay");

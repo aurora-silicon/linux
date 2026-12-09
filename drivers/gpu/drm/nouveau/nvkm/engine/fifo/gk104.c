@@ -267,9 +267,23 @@ gk104_engn_chsw(struct nvkm_engn *engn)
 	return false;
 }
 
+bool
+gk104_engn_idle(struct nvkm_engn *engn)
+{
+	u32 stat = nvkm_rd32(engn->runl->fifo->engine.subdev.device,
+			     0x002640 + (engn->id * 0x08));
+
+	/*
+	 * ENGINE_BUSY (31) | FAULTED (30) | ENG_RELOAD (29) |
+	 * CTXSW_IN_PROGRESS (15); resident idle CTX_STATUS_VALID (13) is OK.
+	 */
+	return stat != 0xffffffffU && !(stat & 0xe0008000U);
+}
+
 const struct nvkm_engn_func
 gk104_engn = {
 	.chsw = gk104_engn_chsw,
+	.idle = gk104_engn_idle,
 	.cxid = gk104_engn_cxid,
 	.mmu_fault_trigger = gf100_engn_mmu_fault_trigger,
 	.mmu_fault_triggered = gf100_engn_mmu_fault_triggered,
@@ -280,6 +294,7 @@ gk104_engn = {
 const struct nvkm_engn_func
 gk104_engn_ce = {
 	.chsw = gk104_engn_chsw,
+	.idle = gk104_engn_idle,
 	.cxid = gk104_engn_cxid,
 	.mmu_fault_trigger = gf100_engn_mmu_fault_trigger,
 	.mmu_fault_triggered = gf100_engn_mmu_fault_triggered,
@@ -654,7 +669,7 @@ gk104_fifo_intr(struct nvkm_inth *inth)
 	struct nvkm_fifo *fifo = container_of(inth, typeof(*fifo), engine.subdev.inth);
 	struct nvkm_subdev *subdev = &fifo->engine.subdev;
 	struct nvkm_device *device = subdev->device;
-	u32 mask = nvkm_rd32(device, 0x002140);
+	u32 mask = READ_ONCE(fifo->intr_en);
 	u32 stat = nvkm_rd32(device, 0x002100) & mask;
 
 	if (stat & 0x00000001) {
@@ -723,7 +738,7 @@ gk104_fifo_intr(struct nvkm_inth *inth)
 	if (stat) {
 		nvkm_error(subdev, "INTR %08x\n", stat);
 		spin_lock(&fifo->lock);
-		nvkm_mask(device, 0x002140, stat, 0x00000000);
+		gf100_fifo_intr_en_mask(fifo, stat, 0x00000000);
 		spin_unlock(&fifo->lock);
 		nvkm_wr32(device, 0x002100, stat);
 	}
@@ -749,7 +764,7 @@ gk104_fifo_init(struct nvkm_fifo *fifo)
 		nvkm_wr32(device, 0x002254, 0x10000000 | fifo->userd.bar1->addr >> 12);
 
 	nvkm_wr32(device, 0x002100, 0xffffffff);
-	nvkm_wr32(device, 0x002140, 0x7fffffff);
+	gf100_fifo_intr_en_init(fifo, 0x7fffffff);
 }
 
 int
@@ -798,6 +813,14 @@ gk104_fifo_runl_ctor(struct nvkm_fifo *fifo)
 	return 0;
 }
 
+bool
+gk104_fifo_sched_idle(struct nvkm_fifo *fifo)
+{
+	u32 stat = nvkm_rd32(fifo->engine.subdev.device, 0x00263c);
+
+	return stat != 0xffffffffU && !(stat & BIT(1));
+}
+
 int
 gk104_fifo_chid_nr(struct nvkm_fifo *fifo)
 {
@@ -812,6 +835,7 @@ gk104_fifo = {
 	.runl_ctor = gk104_fifo_runl_ctor,
 	.init = gk104_fifo_init,
 	.init_pbdmas = gk104_fifo_init_pbdmas,
+	.sched_idle = gk104_fifo_sched_idle,
 	.intr = gk104_fifo_intr,
 	.intr_mmu_fault_unit = gf100_fifo_intr_mmu_fault_unit,
 	.intr_ctxsw_timeout = gf100_fifo_intr_ctxsw_timeout,

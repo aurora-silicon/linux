@@ -902,7 +902,9 @@ struct apple_connector {''')
     state = state.replace('u64 typec_generation; unsigned int nr_modes;', '''u64 typec_generation; unsigned int nr_modes;
     struct apple_epic *dcpavservep;
     void *desktop;
-    int fw_compat,width_mm,height_mm,fixed_connector_type; unsigned notch_height;
+    int fw_compat,width_mm,height_mm,fixed_connector_type; int connector_type; unsigned notch_height;
+    /* No panel pipe with a Type-C route here. */
+    bool clamshell; void *fixed_connector;
     bool modes_lock,modes_admitted,modes_provisional,placeholder_retried,external_native; int external_held;
     u64 modes_generation,dimensions_generation; struct work_struct dimensions_wq;
     struct { int width_mm,height_mm; unsigned adj_height_mm; } panel;
@@ -945,6 +947,7 @@ static int missing_u32_property(void)
 #define DPAVSERV_ENDPOINT_V2 0x2a
 #define DRM_CONNECTOR_eDP 14
 #define DRM_MODE_CONNECTOR_eDP 14
+#define DRM_MODE_CONNECTOR_USB 20
 #define DCP_FW_VER 26
 #define DCP_FW_VERSION(a,b,c) (a)
 #define SZ_1M (1024*1024)
@@ -1046,6 +1049,8 @@ static void disable_work_sync(struct work_struct *w) { (void)w; }
 #endif
 /* Nor the desktop 26.6 firmware. */
 #define DCP_FIRMWARE_V_26_6_DESKTOP (DCP_FIRMWARE_H17P + 3)
+/* Nor firmware 13.5, which the catalogue helpers name for the panel's VRR range. */
+#define DCP_FIRMWARE_V_13_5 (DCP_FIRMWARE_H17P + 4)
 /* Nor firmware 27, which the catalogue helpers name for its externals' parse flags. */
 #ifndef DCP_FIRMWARE_V_27_0
 #define DCP_FIRMWARE_V_27_0 (DCP_FIRMWARE_H17P + 5)
@@ -1057,7 +1062,7 @@ static void disable_work_sync(struct work_struct *w) { (void)w; }
 #define DIV_ROUND_UP(n,d) (((n)+(d)-1)/(d))
 static void dcp_update_connector_dimensions(struct apple_dcp *d,struct drm_connector *c)
 { (void)c;assert(d->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP); }
-'''+firmware_lineage(root)+internal_inline(root,'dcp_fw_is_14_7')+r'''/* Off T6030 machines the direct crossbar output is not clocked separately. */
+'''+firmware_lineage(root)+internal_inline(root,'dcp_fw_is_14_7')+internal_inline(root,'dcp_fw_vrr_live')+r'''/* Off T6030 machines the direct crossbar output is not clocked separately. */
 static int __attribute__((unused)) dcp_direct_crossbar_link(struct apple_dcp *d,bool up) { (void)d;(void)up;return 0; }
 '''
     transport = '\n'.join(block(av,marker) for marker in [
@@ -1093,7 +1098,7 @@ static int __attribute__((unused)) dcp_direct_crossbar_link(struct apple_dcp *d,
                     + mode_helpers)
     # The desktop 26.6 VRR filter is gone once that firmware takes adaptive sync.
     vrr_filter = block(iomfb,'static bool dcp_mode_vrr_supported(')+'\n' if 'static bool dcp_mode_vrr_supported(' in iomfb else ''
-    publication = block(iomfb,'static void dcp_clear_connector_edid(')+'\n'+block(iomfb,'static void dcp_consume_edid_invalidation(')+mode_helpers+vrr_filter+block(iomfb,'int dcp_get_modes(')+block(iomfb,'static const struct dcp_display_mode *\ndcp_find_mode(')+block(iomfb,'bool lookup_mode(')
+    publication = block(iomfb,'static void dcp_clear_connector_edid(')+'\n'+block(iomfb,'static void dcp_consume_edid_invalidation(')+mode_helpers+vrr_filter+block(iomfb,'int dcp_get_modes(')+'\n/* No paced rates here (dcp_paced_rates() is a T6050 panel\'s): a mode runs its own timing. */\nstatic const struct dcp_display_mode *dcp_paced_base(struct apple_dcp *d, const struct dcp_display_mode *m, unsigned int n, const struct dcp_display_mode *found){(void)d;(void)m;(void)n;return found;}\n'+block(iomfb,'static const struct dcp_display_mode *\ndcp_find_mode(')+block(iomfb,'bool lookup_mode(')
     if 'dcp_edid_sdr(' in publication:
         # Keep extracting the real publication path, including its SDR helper.
         # Model only kernel allocation/DRM ownership at the host boundary.
@@ -1476,7 +1481,7 @@ static int dcp_tunnel_set_rate(struct apple_dcp *d,void *phy,...) {
     struct work_struct external_stop_work,vblank_wq;
     bool external_physically_absent,main_display,typec_crtc_off,external_cable,external_error,external_power_attempted,external_stopped;
     bool external_hotplug_pending,external_hotplug_connected,typec_poweron_hpd;
-    bool t6040_relinking,t6040_plug_wait,hdmi_crtc_off;
+    bool ext_relinking,ext_plug_wait,hdmi_crtc_off;
     u64 external_stop_generation,external_rx_generation,external_crtc_generation;
     unsigned swap_watchdog_retrains;int typec_iomfb_hpd_ready,typec_display_ready;''')
     stubs = r'''
@@ -1497,7 +1502,7 @@ static void av_service_unplug(struct apple_dcp *d) { (void)d; }
 #define queue_delayed_work(...) assert(!"HDMI standby hold in a Type-C scenario")
 #define cancel_delayed_work(...) assert(!"HDMI standby hold in a Type-C scenario")
 /* No T6040 sleep link work runs in this H17P scenario. */
-static void dcp_t6040_plug_done(struct apple_dcp *d,bool plug) { (void)d;(void)plug;assert(!"T6040 sleep link work in an H17P scenario"); }
+static void dcp_ext_plug_done(struct apple_dcp *d,bool plug) { (void)d;(void)plug;assert(!"T6040 sleep link work in an H17P scenario"); }
 '''
     dcp = (root / 'drivers/gpu/drm/apple/dcp.c').read_text()
     template = (root / 'drivers/gpu/drm/apple/iomfb_template.c').read_text()

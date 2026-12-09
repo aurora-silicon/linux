@@ -93,6 +93,7 @@ impl QosIds {
                 ids: self.clone(),
                 id: id as u8,
                 seen: AtomicBool::new(false),
+                returned: AtomicBool::new(false),
                 suppress_notify: AtomicBool::new(false),
             },
             GFP_KERNEL,
@@ -105,6 +106,8 @@ pub(super) struct QosLease {
     id: u8,
     /// The firmware may have seen this ID.
     seen: AtomicBool,
+    /// The ID went back to the device's pool.
+    returned: AtomicBool,
     /// Unpublished rollback: caller wakes via [`super::availability::Availability::notify_own`].
     suppress_notify: AtomicBool,
 }
@@ -119,9 +122,12 @@ impl QosLease {
             .as_ref()
             .map_or(observed, |waiters| waiters.notify_own(observed))
     }
-}
-impl Drop for QosLease {
-    fn drop(&mut self) {
+
+    /// Gives the ID back, once: early ([`Context::release_unpublished`]) or on drop.
+    fn give_back(&self) {
+        if self.returned.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let fence = if self.seen.load(Ordering::Acquire) {
             super::channel::control_fence()
         } else {
@@ -140,6 +146,11 @@ impl Drop for QosLease {
                 waiters.notify();
             }
         }
+    }
+}
+impl Drop for QosLease {
+    fn drop(&mut self) {
+        self.give_back();
     }
 }
 
@@ -178,6 +189,20 @@ impl WorkStorage {
             .load(Ordering::Relaxed);
         fence(Ordering::Acquire);
         Ok(completed >= self.counts[slot])
+    }
+    /// The firmware's completed count of node `word` and the kicks counted on it, for a timeout
+    /// report.
+    fn progress(&self, word: u32) -> Result<[u32; 2]> {
+        let slot = (word & 63) as usize;
+        if self.words.get(slot) != Some(&Some(word)) {
+            return Err(EINVAL);
+        }
+        let completed = self
+            .object
+            .word(slot * NODE_STRIDE + core::mem::offset_of!(fw::WorkNode, completed))?
+            .load(Ordering::Relaxed);
+        fence(Ordering::Acquire);
+        Ok([completed, self.counts[slot]])
     }
     fn change_count(&mut self, word: u32, kicks: u32, add: bool) -> Result<u32> {
         let slot = (word & 63) as usize;
@@ -225,7 +250,9 @@ impl core::ops::DerefMut for SchedulerStorage {
 }
 
 /// Firmware-visible pages of a context, retained by an installed queue whose
-/// last owner has exited (see [`Context::retain_firmware_pages`]).
+/// last owner has exited (see [`Context::retain_firmware_pages`]), and by a parked
+/// compute descriptor ring whose kicks may still complete in that context.
+#[derive(Clone)]
 pub(crate) struct FirmwarePages {
     _scheduler: Arc<SchedulerStorage>,
     _work: Arc<Mutex<WorkStorage>>,
@@ -284,6 +311,21 @@ impl Kill {
     }
 }
 
+struct ActiveRender {
+    generation: u64,
+    sequence: u64,
+    word: u64,
+    completion: Arc<super::completion::Completion>,
+}
+
+struct ActiveRenderState {
+    active_count: u32,
+    unrecorded: u32,
+    slot: Option<u8>,
+    fallback: bool,
+    entries: KVec<ActiveRender>,
+}
+
 pub(crate) struct Context {
     /// The GPU runs the M5 firmware's protocol.
     m5: bool,
@@ -316,14 +358,14 @@ pub(crate) struct Context {
     render_seen: AtomicBool,
     /// Number of currently active (published and unretired) render entries for this context.
     render_active: AtomicU32,
+    latest_render: Arc<Mutex<ActiveRenderState>>,
     qos: Arc<QosLease>,
     owner_pid: u32,
     states: WorkStates,
     /// Signalled when a work state returns; publishers that found none wait on it.
     state_returns: Arc<super::availability::Availability>,
-    /// The domain refused compute publishers wait on; signalled with `state_returns` when the
-    /// admission turn moves on.
-    compute_returns: Arc<super::availability::Availability>,
+    /// Per-context domain signalled only when `order.turn` advances.
+    work_turn: Arc<super::availability::Availability>,
     /// The order in which this context's ioctls take work-state nodes.
     order: Arc<Mutex<Order>>,
     /// Woken when `order`'s turn moves after a submitter waited on a full order window.
@@ -365,7 +407,6 @@ impl Context {
         owner_pid: u32,
         policy: Policy,
         state_returns: Arc<super::availability::Availability>,
-        compute_returns: Arc<super::availability::Availability>,
         share: Option<super::exec_share::Use>,
         render_id: Option<RenderId>,
     ) -> Result<Self> {
@@ -446,10 +487,27 @@ impl Context {
         let render_id =
             Arc::pin_init(new_mutex!(render_id, "G17 context render pool identity"), GFP_KERNEL)?;
         let order =
-            Arc::pin_init(new_mutex!(Order::new(), "G17 context admission order"), GFP_KERNEL)?;
+            Arc::pin_init(new_mutex!(Order::new()?, "G17 context admission order"), GFP_KERNEL)?;
         let kill = Arc::new(Kill::new(), GFP_KERNEL)?;
         let order_wait =
             Arc::pin_init(new_condvar!("G17 context admission order wait"), GFP_KERNEL)?;
+        let render_entries = KVec::with_capacity(
+            crate::hw::t8140::queues::RENDER_DEPTH_MAX as usize,
+            GFP_KERNEL,
+        )?;
+        let latest_render = Arc::pin_init(
+            new_mutex!(
+                ActiveRenderState {
+                    active_count: 0,
+                    unrecorded: 0,
+                    slot: None,
+                    fallback: false,
+                    entries: render_entries,
+                },
+                "G17 context latest render"
+            ),
+            GFP_KERNEL,
+        )?;
         Ok(Self {
             m5: alloc.uat.is_m5(),
             execution,
@@ -466,6 +524,7 @@ impl Context {
             compute_ordinal: AtomicU32::new(0),
             render_seen: AtomicBool::new(false),
             render_active: AtomicU32::new(0),
+            latest_render,
             qos,
             owner_pid,
             states: match &share {
@@ -473,7 +532,7 @@ impl Context {
                 None => WorkStates::new(),
             },
             state_returns,
-            compute_returns,
+            work_turn: super::availability::Availability::new()?,
             order,
             order_wait,
             work,
@@ -513,10 +572,133 @@ impl Context {
         self.render_active.load(Ordering::Acquire)
     }
     pub(crate) fn inc_render_active(&self) {
-        self.render_active.fetch_add(1, Ordering::AcqRel);
+        let mut state = self.latest_render.lock();
+        state.active_count += 1;
+        state.unrecorded += 1;
+        self.render_active
+            .store(state.active_count, Ordering::Release);
     }
     pub(crate) fn dec_render_active(&self) {
-        self.render_active.fetch_sub(1, Ordering::AcqRel);
+        self.dec_render_active_entry(None);
+    }
+    pub(crate) fn dec_render_active_entry(
+        &self,
+        recorded: Option<&Arc<super::completion::Completion>>,
+    ) {
+        let removed = {
+            let mut state = self.latest_render.lock();
+            let removed = match recorded {
+                Some(completion) => state
+                    .entries
+                    .iter()
+                    .position(|entry| Arc::ptr_eq(&entry.completion, completion))
+                    .map(|idx| state.entries.swap_remove(idx)),
+                None => {
+                    state.unrecorded = state.unrecorded.saturating_sub(1);
+                    None
+                }
+            };
+            state.active_count = state.active_count.saturating_sub(1);
+            self.render_active
+                .store(state.active_count, Ordering::Release);
+            if state.active_count == 0 {
+                state.fallback = false;
+                state.slot = None;
+                state.unrecorded = 0;
+            }
+            removed
+        };
+        // Active::drop still retains `self.packet` (and therefore its `Completion`) until
+        // after `Drop::drop` returns, so dropping `removed` here only decrements a live
+        // refcount and never destroys `Completion`.
+        drop(removed);
+    }
+
+    pub(crate) fn note_render_kick(
+        &self,
+        slot: u8,
+        generation: u64,
+        sequence: u64,
+        dep: Option<super::fw::kick::KickDependency>,
+        completion: &Arc<super::completion::Completion>,
+    ) {
+        let mut state = self.latest_render.lock();
+        state.unrecorded = state.unrecorded.saturating_sub(1);
+        if state.fallback {
+            return;
+        }
+        match (state.slot, dep) {
+            (None, Some(dep)) if state.entries.len() < state.entries.capacity() => {
+                state.slot = Some(slot);
+                let _ = state.entries.push_within_capacity(ActiveRender {
+                    generation,
+                    sequence,
+                    word: dep.word(),
+                    completion: completion.clone(),
+                });
+            }
+            (Some(prev_slot), Some(dep))
+                if prev_slot == slot && state.entries.len() < state.entries.capacity() =>
+            {
+                let _ = state.entries.push_within_capacity(ActiveRender {
+                    generation,
+                    sequence,
+                    word: dep.word(),
+                    completion: completion.clone(),
+                });
+            }
+            _ => {
+                state.fallback = true;
+            }
+        }
+    }
+
+    pub(crate) fn try_render_frontier(
+        &self,
+        generation: u64,
+        through: u64,
+        status: &Arc<super::status::VmStatus>,
+    ) -> Option<super::dependency::Frontier> {
+        let state = self.latest_render.lock();
+        if state.fallback || state.unrecorded != 0 {
+            return None;
+        }
+        let mut frontier = super::dependency::Frontier::new();
+        let mut mark_mask: u64 = 0;
+        for (idx, entry) in state.entries.iter().enumerate() {
+            if entry.generation != generation {
+                return None;
+            }
+            if !Arc::ptr_eq(entry.completion.status(), status) {
+                continue;
+            }
+            if !super::job::Order::contains(Some(through), entry.sequence) {
+                continue;
+            }
+            let fence_status = entry.completion.scheduler_fence_status();
+            if fence_status < 0 {
+                return None;
+            }
+            if fence_status == 0 {
+                if frontier
+                    .include(Some(through), entry.sequence, 0, entry.word)
+                    .is_err()
+                {
+                    return None;
+                }
+                if idx >= u64::BITS as usize {
+                    return None;
+                }
+                mark_mask |= 1u64 << idx;
+            }
+        }
+        let mut bits = mark_mask;
+        while bits != 0 {
+            let idx = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            state.entries[idx].completion.note_firmware_consumer();
+        }
+        Some(frontier)
     }
     pub(crate) fn note_compute_binding(&self, owned: bool) {
         if owned {
@@ -546,6 +728,29 @@ impl Context {
     }
     pub(crate) fn status(&self) -> &Arc<VmStatus> {
         &self.status
+    }
+
+    /// The firmware this context's VM was created for is gone
+    /// ([`crate::mmu::Vm::outlived_firmware`]). Its client is told, once, that the
+    /// device was lost, as after a restart.
+    pub(crate) fn outlived_firmware(&self) -> bool {
+        let outlived = self.vm().outlived_firmware();
+        if !outlived && self.execution.outlived_firmware() {
+            // The VM is kept and the queue is built again before it runs anything
+            // ([`Self::needs_rebuild`]); nothing of this context runs any more.
+            return true;
+        }
+        if outlived && self.status.get() == 0 {
+            self.status.record(EIO);
+        }
+        outlived
+    }
+    /// The firmware booted afresh and kept this context's VM: the queue goes on with a new
+    /// context on the same VM ([`crate::queue::Queue::needs_rebuild`]).
+    pub(crate) fn needs_rebuild(&self) -> bool {
+        self.status.get() == 0
+            && !self.vm().outlived_firmware()
+            && self.execution.outlived_firmware()
     }
     pub(crate) fn id(&self) -> u32 {
         self.execution.id()
@@ -606,6 +811,19 @@ impl Context {
     /// Non-zero identity shared by contexts in the same `exec_share`, or `0` when unshared.
     pub(crate) fn execution_share_id(&self) -> u64 {
         self.share.as_ref().map_or(0, |share| share.id())
+    }
+    /// Its queue closed before the firmware saw this context, and nothing of the queue can
+    /// publish any more. Returns the finite identities no firmware record can name: the
+    /// execution identity, the QoS ID and an unused render identity. A published context
+    /// returns its own once its scheduler release is consumed. Either way they do not wait
+    /// for the context's last reference, which a cancelled job keeps until its inputs signal.
+    pub(crate) fn release_unpublished(&self) {
+        if self.is_published() {
+            return;
+        }
+        self.release_execution();
+        self.qos.give_back();
+        self.release_render_id();
     }
     /// `other` runs in this context's shared execution context.
     pub(crate) fn shares_execution(&self, other: &Context) -> bool {
@@ -905,7 +1123,7 @@ pub(super) struct TestOrderWindow {
 #[cfg(CONFIG_KUNIT = "y")]
 impl TestOrderWindow {
     pub(super) fn new_full() -> Result<Self> {
-        let order = KBox::pin_init(new_mutex!(Order::new(), "G17 test order"), GFP_KERNEL)?;
+        let order = KBox::pin_init(new_mutex!(Order::new()?, "G17 test order"), GFP_KERNEL)?;
         let wait = KBox::pin_init(new_condvar!("G17 test order wait"), GFP_KERNEL)?;
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL)?;
         let first = {
@@ -934,6 +1152,14 @@ impl TestOrderWindow {
         };
         self.order.lock().leave(first).submitters
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WorkStateBusy {
+    /// An older ordinal of this context has not yet acquired or left its work state.
+    Order,
+    /// All 63 work-state nodes of this context (or execution share) are currently in use.
+    Full,
 }
 
 /// Shared by all engines of one ioctl. Queued work initially consumes no node.
@@ -974,24 +1200,29 @@ impl WorkStateLease {
     /// The ioctl's node, taking one for `engine`'s admission if it has none yet. EBUSY: an older
     /// ioctl still waits for its node (see `identity::Order`), or no node may be taken now
     /// (see `identity::may_take`); an older ioctl's admission or a return lets it try again.
-    pub(crate) fn acquire(&self, engine: Engine) -> Result<u32> {
+    pub(crate) fn acquire_detailed(
+        &self,
+        engine: Engine,
+    ) -> Result<core::result::Result<u32, WorkStateBusy>> {
         let current = self.word();
         if current != FREE {
-            return Ok(current);
+            return Ok(Ok(current));
         }
         // The work-storage lock serializes the decision with this context's other
         // admissions, and with the other engine of this ioctl taking its node.
         let mut work = self.context.work.lock();
         let current = self.word();
         if current != FREE {
-            return Ok(current);
+            return Ok(Ok(current));
         }
         let mut order = self.context.order.lock();
         if !order.admits(self.ordinal) {
-            return Err(EBUSY);
+            return Ok(Err(WorkStateBusy::Order));
         }
         let engine = engine.index();
-        let candidate = self.context.states.allocate(engine).ok_or(EBUSY)?;
+        let Some(candidate) = self.context.states.allocate(engine) else {
+            return Ok(Err(WorkStateBusy::Full));
+        };
         if let Err(error) = work.initialize(candidate) {
             self.context.release_state(candidate, engine);
             return Err(error);
@@ -1002,11 +1233,58 @@ impl WorkStateLease {
         drop(order);
         drop(work);
         self.context.notify_turn(wake);
-        Ok(candidate)
+        Ok(Ok(candidate))
     }
-    /// The domain a publisher samples before acquire() and waits on after EBUSY.
+    /// Speculatively acquires a work-state node at enqueue time for a command deferred only by
+    /// same-queue host timestamp waits (never external sync inputs), advancing `order.turn` so
+    /// independent subsequent commands can publish inline while ample nodes remain free.
+    pub(crate) fn try_preacquire(&self, engine: Engine) -> bool {
+        if self.word() != FREE {
+            return true;
+        }
+        if !self.context.states.has_headroom(24) {
+            return false;
+        }
+        let mut work = self.context.work.lock();
+        if self.word() != FREE {
+            return true;
+        }
+        if !self.context.states.has_headroom(24) {
+            return false;
+        }
+        let mut order = self.context.order.lock();
+        if !order.admits(self.ordinal) {
+            return false;
+        }
+        let engine = engine.index();
+        let Some(candidate) = self.context.states.allocate(engine) else {
+            return false;
+        };
+        if work.initialize(candidate).is_err() {
+            self.context.release_state(candidate, engine);
+            return false;
+        }
+        self.engine.store(engine as u8, Ordering::Relaxed);
+        self.word.store(candidate, Ordering::Release);
+        let wake = order.admit(self.ordinal);
+        drop(order);
+        drop(work);
+        self.context.notify_turn(wake);
+        true
+    }
+    pub(crate) fn acquire(&self, engine: Engine) -> Result<u32> {
+        match self.acquire_detailed(engine)? {
+            Ok(word) => Ok(word),
+            Err(_) => Err(EBUSY),
+        }
+    }
+    /// The domain signalled when a work-state node of this context is freed.
     pub(crate) fn returns(&self) -> &Arc<super::availability::Availability> {
         &self.context.state_returns
+    }
+    /// The per-context domain signalled when this context's `order.turn` advances.
+    pub(crate) fn turn_domain(&self) -> &Arc<super::availability::Availability> {
+        &self.context.work_turn
     }
     pub(crate) fn word(&self) -> u32 {
         self.word.load(Ordering::Acquire)
@@ -1038,6 +1316,23 @@ impl WorkStateLease {
             return Err(EINVAL);
         }
         self.context.work.lock().drained(word)
+    }
+    /// This ioctl's node word, the firmware's completed count on it and the kicks counted on
+    /// it, for a timeout report.
+    pub(crate) fn progress(&self) -> Result<[u32; 3]> {
+        let word = self.word();
+        if word == FREE {
+            return Err(EINVAL);
+        }
+        let [completed, counted] = self.context.work.lock().progress(word)?;
+        Ok([word, completed, counted])
+    }
+
+    /// The firmware owes this node's stamps now: every kick counted on it completed, and no
+    /// older node of the context is live. Until an older node drains the firmware withholds them
+    /// ([`Self::older_node`]).
+    pub(crate) fn stamps_due(&self) -> Result<bool> {
+        Ok(self.older_node().is_none() && self.drained()?)
     }
     pub(crate) fn add_submitted_kicks(&self, kicks: u32) -> Result<u32> {
         self.context
@@ -1113,11 +1408,10 @@ impl Context {
             self.state_returns.notify();
         }
     }
-    /// A refused publisher waits on its engine's domain. Bumping both once the turn moved past a
-    /// refusal means one that sampled before its refused acquire() never sleeps through it.
+    /// A refused publisher waits on this context's turn domain. Bumping it once the turn moves
+    /// past a refusal wakes only waiters of this context without polling the device event worker.
     fn pass_turn(&self) {
-        self.state_returns.notify();
-        self.compute_returns.notify();
+        self.work_turn.notify();
     }
     fn notify_turn(&self, wake: OrderWake) {
         if wake.publishers {
@@ -1247,6 +1541,30 @@ mod capacity_tests {
             assert_eq!(ids.used(), 0);
             assert_eq!(ids.state.lock().used, 3);
         }
+    }
+
+    #[test]
+    fn an_id_given_back_early_is_given_back_once() {
+        let ids = QosIds::new().unwrap();
+        let (early, other) = (ids.acquire().unwrap(), ids.acquire().unwrap());
+        assert_eq!(ids.used(), 2);
+        early.give_back();
+        early.give_back();
+        assert_eq!(ids.used(), 1);
+        let clock = ids.state.lock().clock;
+        // Every free ID is taken while the early holder lives, its own again among them.
+        let mut rest = KVec::with_capacity(QOS_IDS - 3, GFP_KERNEL).unwrap();
+        for _ in 0..QOS_IDS - 3 {
+            rest.push(ids.acquire().unwrap(), GFP_KERNEL).unwrap();
+        }
+        assert!(matches!(ids.acquire(), Err(ENOSPC)));
+        assert!(rest.iter().any(|lease| lease.id == early.id));
+        // Dropping the early holder gives nothing back: its ID is the new owner's.
+        drop(early);
+        assert_eq!(ids.used(), QOS_IDS as u32 - 2);
+        assert_eq!(ids.state.lock().clock, clock);
+        drop((other, rest));
+        assert_eq!(ids.used(), 0);
     }
 
     #[test]

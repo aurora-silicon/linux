@@ -34,11 +34,16 @@ MUTATIONS: dict[str, tuple[str, str]] = {
         "\t/* mutation: skip post-A500 iomfb_wait_channels_idle */\n"
         "\tapple_rtkit_poll(dcp->rtk);\n",
     ),
-    "skip-retry": (
+    "retry-on-refusal": (
+        "\tret = apple_rtkit_sleep_stop(dcp->rtk, control);\n"
+        "\tif (!ret)\n"
+        "\t\treturn 0;\n",
+        "\tret = apple_rtkit_sleep_stop(dcp->rtk, control);\n"
         "\tif (ret && !READ_ONCE(dcp->crashed) &&\n"
-        "\t    (readl(control) & APPLE_DCP_COPROC_CPU_CONTROL_RUN)) {\n",
-        "\tif (0 && ret && !READ_ONCE(dcp->crashed) &&\n"
-        "\t    (readl(control) & APPLE_DCP_COPROC_CPU_CONTROL_RUN)) {\n",
+        "\t    (readl(control) & APPLE_DCP_COPROC_CPU_CONTROL_RUN))\n"
+        "\t\tret = apple_rtkit_sleep_stop(dcp->rtk, control);\n"
+        "\tif (!ret)\n"
+        "\t\treturn 0;\n",
     ),
     "mark-live-crashed": (
         "\tif (running) {\n",
@@ -132,7 +137,6 @@ enum event_kind {
 	EV_UNPARK,
 	EV_A500,
 	EV_SLEEP_STOP,
-	EV_MSLEEP,
 	EV_IDLE_UNDO,
 	EV_PAUSE_ON,
 	EV_PAUSE_OFF,
@@ -238,11 +242,6 @@ static void usleep_range(unsigned long min, unsigned long max)
 	(void)max;
 }
 
-static void msleep(unsigned int ms)
-{
-	record(EV_MSLEEP, (int)ms);
-}
-
 static int apple_rtkit_poll(struct apple_rtkit *rtk)
 {
 	(void)rtk;
@@ -297,6 +296,7 @@ static int apple_rtkit_sleep_stop_wrap(struct apple_rtkit *rtk, void *control)
 
 static bool dcp_is_typec_output(struct apple_dcp *dcp) { return dcp->is_typec; }
 static int dcp_ext_idle_suspend(struct apple_dcp *dcp) { (void)dcp; return 0; }
+static bool dcp_ext_idle_failed_dark(struct apple_dcp *dcp) { (void)dcp; return false; }
 static int dcp_s2r_pmc_preflight(struct apple_dcp *dcp) { (void)dcp; return 0; }
 static bool dcp_s2r_stops_crashed(struct apple_dcp *dcp) { return dcp->crashed && dcp->rtk; }
 static int dcp_s2r_stop_crashed(struct apple_dcp *dcp)
@@ -468,40 +468,34 @@ int main(void)
 		       a500 > park && post_ch > a500 && stop > post_ch);
 	}
 
-	/* 2. First idle refused (-ETIME), retry after poll+flush+msleep(30) succeeds. */
+	/* 2. Duplicate connector deduplicated; a single refusal must not retry idle. */
 	reset_mocks();
 	init_dcp(&dcp, &dev, &rtk, &con, &tcon, &ep1, &ep2, &wq1, &wq2);
 	dcp.typec_connector = &con; /* duplicate connector deduplicated */
 	sleep_stop_plan[0] = -ETIME;
 	sleep_stop_plan[1] = 0;
 	ret = dcp_s2r_ext_suspend(&dcp);
-	assert(ret == 0);
+	assert(ret == -EBUSY);
 	assert(flush_work_calls == 1);
-	assert(sleep_stop_calls == 2);
-	assert(dcp.s2r_stopped && dcp.s2r_fw_down && !dcp.crashed);
-	assert(idle_undo_calls == 0);
-	{
-		int first = find_event_after(0, EV_SLEEP_STOP);
-		int slp = find_event_after(first + 1, EV_MSLEEP);
-		int second = find_event_after(slp + 1, EV_SLEEP_STOP);
-		assert(first >= 0 && slp > first && log_events[slp].arg == 30 && second > slp);
-	}
+	assert(sleep_stop_calls == 1);
+	assert(!dcp.s2r_stopped && !dcp.s2r_fw_down && !dcp.crashed);
+	assert(idle_undo_calls == 1);
 
 	/*
-	 * 3. Type-C external DCP refuses both idles while CPU still runs:
-	 * leave firmware alive (crashed=false), undo AP idle, restore presentation
+	 * 3. Type-C external DCP refuses idle while CPU still runs:
+	 * do not retry (avoids firmware "Invalid AP power" crash), leave
+	 * firmware alive (crashed=false), undo AP idle, restore presentation
 	 * and Type-C work, and ensure a second suspend does NOT cold-stop it.
 	 */
 	reset_mocks();
 	init_dcp(&dcp, &dev, &rtk, &con, &tcon, &ep1, &ep2, &wq1, &wq2);
 	dcp.is_typec = true;
 	sleep_stop_plan[0] = -ETIME;
-	sleep_stop_plan[1] = -ETIME;
 	ret = dcp_s2r_ext_suspend(&dcp);
 	assert(ret == -EBUSY);
 	assert(!dcp.crashed);
 	assert(!dcp.s2r_stopped && !dcp.s2r_fw_down);
-	assert(sleep_stop_calls == 2);
+	assert(sleep_stop_calls == 1);
 	assert(unpark_count == 1);
 	assert(idle_undo_calls == 1);
 	assert(unpause_calls == 1);
@@ -516,7 +510,7 @@ int main(void)
 	assert(stop_crashed_calls == 0);
 
 	/*
-	 * 4. Fixed HDMI-A primary DCP refuses both idles while CPU still runs:
+	 * 4. Fixed HDMI-A primary DCP refuses idle while CPU still runs:
 	 * reconnect fixed HDMI before re-enabling HDMI HPD IRQ, keep live.
 	 */
 	reset_mocks();
@@ -524,10 +518,10 @@ int main(void)
 	dcp.is_typec = false;
 	dcp.hdmi_hpd = &hpd;
 	sleep_stop_plan[0] = -ETIME;
-	sleep_stop_plan[1] = -ETIME;
 	ret = dcp_s2r_ext_suspend(&dcp);
 	assert(ret == -EBUSY);
 	assert(!dcp.crashed);
+	assert(sleep_stop_calls == 1);
 	assert(idle_undo_calls == 1);
 	assert(fixed_hdmi_reconnect_calls == 1);
 	assert(hdmi_irq_enable_calls == 1);
@@ -619,7 +613,7 @@ def main() -> int:
             return run.returncode if run.returncode > 0 else 1
 
     print(
-        "PASS dcp_s2r_ext_idle: pre-A500/pre-idle quiesce ordered; single idle retry; "
+        "PASS dcp_s2r_ext_idle: pre-A500/pre-idle quiesce ordered; no idle retry; "
         "live refusal preserves firmware and restores Type-C/HDMI; crash stays latched"
     )
     return 0

@@ -37,6 +37,7 @@
 
 &dcp {
 	apple,camera-indicator-surface = <3>;
+	apple,panel-camera-above-active-area;
 
 	panel: panel {
 		compatible = "apple,panel-j313", "apple,panel";
@@ -196,18 +197,11 @@
 				  "USB2_plug", "USB2_wake", "aupo", "rtc";
 };
 
-/* The port controllers' system power state: S3 before a firmware-driven sleep, S0 after it */
-&hpm0 {
-	apple,sleep-ssps;
-};
-
-&hpm1 {
-	apple,sleep-ssps;
-};
-
 &aop_audio {
 	apple,chassis-name = "J313";
 	apple,machine-kind = "MacBook Air";
+	apple,hpai-indicator = <&dcp>;
+	apple,lpai-indicator = <&dcp>;
 };
 
 / {
@@ -270,10 +264,6 @@
  */
 
 &smc_hwmon {
-	apple,soc-die-keys = "Te3b", "Tp2b", "Tp3b", "Tp4b",
-			     "Tp5b", "Tp7b", "Tp8b", "Tp9b";
-	apple,thermal-pressure-key = "mTPL";
-
 	temperature-TCMb {
 		apple,key-id = "TCMb";
 		label = "SoC Die TCMb";
@@ -383,7 +373,6 @@
 #include "isp-imx248.dtsi"
 
 &isp {
-	apple,camera-indicator = <&dcp>;
 	apple,platform-id = <1>;
 };
 

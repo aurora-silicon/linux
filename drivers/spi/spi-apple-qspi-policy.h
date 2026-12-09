@@ -129,7 +129,8 @@ static inline int apple_qspi_window_valid(unsigned int found,
 {
 	return found == 1 && reg_cells == 2 && !read_only && size &&
 		!(start % APPLE_QSPI_ERASE_SIZE) &&
-		!(size % APPLE_QSPI_NVRAM_BANK) && start + size <= 1ULL << 24;
+		!(size % APPLE_QSPI_NVRAM_BANK) &&
+		start <= (1ULL << 24) && size <= (1ULL << 24) - start;
 }
 
 /*
@@ -231,7 +232,7 @@ static inline int apple_qspi_protected_range(unsigned int mfr, unsigned int sr1,
 	int bottom = 0, sec = 0;
 	unsigned long long len;
 
-	if (!bp)
+	if (!bp || !size)
 		return 0;
 	if (mfr != APPLE_QSPI_MFR_GIGADEVICE) {
 		bottom = !!(sr1 & 0x20);
@@ -245,6 +246,10 @@ static inline int apple_qspi_protected_range(unsigned int mfr, unsigned int sr1,
 	} else {
 		len = (size >> 5) << (bp - 1);
 	}
+	if (len > size)
+		len = size;
+	if (!len)
+		return 0;
 	*start = bottom ? 0 : size - len;
 	*end = *start + len;
 	return 1;
@@ -269,14 +274,25 @@ static inline int apple_qspi_unprotected_banks(unsigned long long start,
 
 	*wstart = start;
 	*wend = end;
-	if (pe <= start || ps >= end)
-		return 1;
-	if (ps <= start)
-		*wstart = start + (pe - start + bank - 1) / bank * bank;
-	else if (pe >= end)
-		*wend = start + (ps - start) / bank * bank;
-	else
+	if (start >= end)
 		return 0;
+	if (ps >= pe || pe <= start || ps >= end)
+		return 1;
+	if (ps <= start) {
+		unsigned long long covered, banks;
+
+		if (pe >= end)
+			return 0;
+		covered = pe - start;
+		banks = covered / bank + !!(covered % bank);
+		if (banks > (end - start - 1) / bank)
+			return 0;
+		*wstart = start + banks * bank;
+	} else if (pe >= end) {
+		*wend = start + (ps - start) / bank * bank;
+	} else {
+		return 0;
+	}
 	return *wstart < *wend;
 }
 

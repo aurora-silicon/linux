@@ -91,6 +91,10 @@ jobs:
           python3 -O -m unittest tools/aurora-sep/tests/test_store_open_errors.py -v
           python3 -m unittest tools/aurora-sep/tests/test_identity_preservation.py -v
           python3 -O -m unittest tools/aurora-sep/tests/test_identity_preservation.py -v
+      - name: Test the sensor-present condition
+        run: |
+          python3 -m unittest tools/aurora-sep/tests/test_sep_sensor_present.py -v
+          python3 -O -m unittest tools/aurora-sep/tests/test_sep_sensor_present.py -v
       - name: Test sensor registration before capture
         run: python3 -m unittest tools/aurora-sep/tests/test_verify_bringup.py -v
       - name: Test capture wiping on rejected reads

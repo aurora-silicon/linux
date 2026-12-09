@@ -699,6 +699,9 @@
 				       <&ps_jpg>, <&ps_apcie_sys_gp>;
 		apple,full-part-detect-domains = <&ps_amcc24>, <&ps_amcc28>;
 	};
+
+	/* The USB4 router CPUs' mailboxes, as on the M4 Pro (ADT acio-cpu0-2). */
+#include "t604x-usb4-mbox.dtsi"
 };
 
 &pmgr {
@@ -1063,8 +1066,35 @@
 	status = "okay";
 };
 
+&ps_uart0 {
+	status = "okay";
+};
+
+&serial0 {
+	power-domains = <&ps_uart0>;
+};
+
 &ps_dpa_p {
 	status = "okay";
+};
+
+/*
+ * The internal PCIe DARTs sit in APCIE_SYS_GP (matching t6040.dtsi): iBoot
+ * leaves APCIE_GP and APCIE_SYS_GP on, and the PCIe driver keeps internal
+ * links up through suspend-to-idle.
+ */
+&ps_apcie_gp {
+	apple,always-on;
+	status = "okay";
+};
+
+&ps_apcie_sys_gp {
+	apple,always-on;
+	status = "okay";
+};
+
+&pcie_dart {
+	power-domains = <&ps_apcie_sys_gp>;
 };
 
 /* The SIO firmware drives the SPI, UART and DP audio shims: keep their parents on while active. */
@@ -1080,3 +1110,7 @@
 &sio_mbox {
 	status = "okay";
 };
+
+/* The USB4 routers and their PCIe tunnels, as on the M4 Pro: the J614c and J616c ADTs have the J616s's acio0-2, acio-cpu0-2, dart-acio0-2, apciec0-2 and dart-apciec0-2 (registers, interrupts, LSTX pins). They stay disabled until a board enables them. */
+#include "t6040-usb4.dtsi"
+#include "t6040-pciec.dtsi"

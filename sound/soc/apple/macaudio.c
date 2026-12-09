@@ -296,6 +296,12 @@ struct macaudio_snd_data {
 		bool is_sense;
 		/* the front-end that applies the software speaker gain */
 		bool sw_gain;
+		/*
+		 * The speaker back-ends (BIT_ULL of their link id) the start
+		 * this front-end's trigger admitted will start, while that
+		 * trigger runs and the stream plays (macaudio_fe_trigger())
+		 */
+		u64 spk_admitted_bes;
 
 		/* backend props */
 		bool is_speakers;
@@ -415,7 +421,7 @@ struct macaudio_snd_data {
 	bool speaker_volume_was_locked;
 	struct snd_kcontrol *speaker_lock_kctl;
 	struct snd_ctl_file *speaker_lock_owner;
-	u64 bes_active;
+	atomic64_t bes_active;
 	bool speaker_lock_timeout_enabled;
 	ktime_t speaker_lock_timeout;
 	ktime_t speaker_lock_remain;
@@ -1242,7 +1248,7 @@ static void macaudio_vlimit_update_work(struct work_struct *wrk)
 
 	/* An unlock here sets the kept volumes again: no volume write may race it */
 	down_read(&ma->card.snd_card->controls_rwsem);
-	if (ma->bes_active)
+	if (atomic64_read(&ma->bes_active))
 		macaudio_vlimit_enable_timeout(ma);
 	else
 		macaudio_vlimit_disable_timeout(ma);
@@ -3072,6 +3078,20 @@ static int macaudio_get_codec_idle_props(struct device_node *np,
 	return 0;
 }
 
+static bool macaudio_cpu_has_sense(const struct device_node *cpu_node)
+{
+	/*
+	 * MCA links do not use an AOP "spkr" DMA channel and always expose
+	 * Speaker Sense when speakers are protected. AOP-fed speaker nodes
+	 * advertise either a V/I "sense" channel or a digital "spkr-tap"
+	 * capture channel (T8140 / J700); sense-less AOP nodes (J873g, J773g)
+	 * omit both.
+	 */
+	return of_property_match_string(cpu_node, "dma-names", "spkr") < 0 ||
+	       of_property_match_string(cpu_node, "dma-names", "sense") >= 0 ||
+	       of_property_match_string(cpu_node, "dma-names", "spkr-tap") >= 0;
+}
+
 static int macaudio_parse_of(struct macaudio_snd_data *ma)
 {
 	struct device_node *codec = NULL;
@@ -3277,13 +3297,9 @@ static int macaudio_parse_of(struct macaudio_snd_data *ma)
 			link_props->is_headphones = !speakers;
 			if (speakers && ma->cfg->amp != AMP_SSM3515 &&
 			    (ma->cfg->safe_vol != 0 || ma->cfg->spk_v2_only) &&
-			    !ma->cfg->spk_fixed_ceiling) {
-				if (of_property_match_string(link->cpus->of_node,
-							     "dma-names", "spkr") < 0 ||
-				    of_property_match_string(link->cpus->of_node,
-							     "dma-names", "sense") >= 0)
-					ma->has_sense = 1;
-			}
+			    !ma->cfg->spk_fixed_ceiling &&
+			    macaudio_cpu_has_sense(link->cpus->of_node))
+				ma->has_sense = 1;
 			if (speakers && ma->cfg->spk_dai_fmt)
 				link->dai_fmt = ma->cfg->spk_dai_fmt;
 
@@ -3616,7 +3632,7 @@ static int macaudio_fe_prepare(struct snd_pcm_substream *substream)
  * buffer holds samples converted at the old gain, so the start is refused
  * and the stream has to be prepared again.
  */
-static int macaudio_fe_trigger(struct snd_pcm_substream *substream, int cmd)
+static int macaudio_fe_check_trigger(struct snd_pcm_substream *substream, int cmd)
 {
 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
 	struct macaudio_snd_data *ma = snd_soc_card_get_drvdata(rtd->card);
@@ -3642,6 +3658,46 @@ static int macaudio_fe_trigger(struct snd_pcm_substream *substream, int cmd)
 	return 0;
 }
 
+/* The speaker back-ends of a front-end, under its stream lock */
+static u64 macaudio_fe_speaker_bes(struct macaudio_snd_data *ma,
+				   struct snd_soc_pcm_runtime *fe, int stream)
+{
+	struct snd_soc_dpcm *dpcm;
+	unsigned int id;
+	u64 bes = 0;
+
+	for_each_dpcm_be(fe, stream, dpcm) {
+		id = dpcm->be->dai_link->id;
+		if (ma->link_props[id].is_speakers && !WARN_ON_ONCE(id >= BITS_PER_TYPE(u64)))
+			bes |= BIT_ULL(id);
+	}
+	return bes;
+}
+
+/*
+ * The start check, and for a playback start it passes, the speaker
+ * back-ends it admits: DPCM starts them next, inside this trigger
+ * (macaudio_be_start_admitted()). Any other trigger clears them.
+ */
+static int macaudio_fe_trigger(struct snd_pcm_substream *substream, int cmd)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	struct macaudio_snd_data *ma = snd_soc_card_get_drvdata(rtd->card);
+	int stream = substream->stream;
+	u64 *bes;
+	int ret;
+
+	if (!ma->has_speakers || stream != SNDRV_PCM_STREAM_PLAYBACK)
+		return macaudio_fe_check_trigger(substream, cmd);
+
+	bes = &ma->link_props[rtd->dai_link->id].spk_admitted_bes;
+	WRITE_ONCE(*bes, 0);
+	ret = macaudio_fe_check_trigger(substream, cmd);
+	if (!ret && macaudio_trigger_starts(cmd))
+		WRITE_ONCE(*bes, macaudio_fe_speaker_bes(ma, rtd, stream));
+	return ret;
+}
+
 /* The gate's -EPERM on every link of a card with speakers is a quiet refusal */
 static void macaudio_quiet_refusals(struct snd_soc_card *card)
 {
@@ -3653,6 +3709,32 @@ static void macaudio_quiet_refusals(struct snd_soc_card *card)
 }
 
 /*
+ * A speaker back-end may start: protection is granted, or the front-end whose
+ * trigger starts it admitted this start a moment before, under the same
+ * stream lock (DPCM triggers front-ends first, see macaudio_fe_links). By
+ * then that front-end's DMA runs: refusing here would leave it started
+ * behind a back-end DPCM keeps in PREPARE and never prepares again, and the
+ * next start of the stream fails. A grant withdrawn since the front-end's
+ * check stops the stream through macaudio_stop_speaker_playback(), which
+ * waits for this stream lock, as it does for a withdrawal after this check.
+ *
+ * The card's runtimes are fixed once it is bound; the back-end's front-end
+ * list is not (another front-end connects and frees its entries under its
+ * own stream lock), so the front-ends are found on the card's list.
+ */
+static bool macaudio_be_start_admitted(struct macaudio_snd_data *ma, unsigned int id,
+				       int stream)
+{
+	struct snd_soc_pcm_runtime *fe;
+
+	for_each_card_rtds(&ma->card, fe)
+		if (READ_ONCE(fe->dpcm[stream].runtime_update) == SND_SOC_DPCM_UPDATE_FE &&
+		    READ_ONCE(ma->link_props[fe->dai_link->id].spk_admitted_bes) & BIT_ULL(id))
+			return true;
+	return macaudio_spk_admitted(ma);
+}
+
+/*
  * The back-end's link trigger runs before its DAIs: a refused start starts
  * nothing. A grant withdrawn after this check stops the stream through
  * macaudio_stop_speaker_playback(), under the same stream lock.
@@ -3661,23 +3743,28 @@ static int macaudio_be_trigger(struct snd_pcm_substream *substream, int cmd)
 {
 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
 	struct macaudio_snd_data *ma = snd_soc_card_get_drvdata(rtd->card);
-	struct macaudio_link_props *props = &ma->link_props[rtd->dai_link->id];
+	unsigned int id = rtd->dai_link->id;
+	struct macaudio_link_props *props = &ma->link_props[id];
 
 	if (!props->is_speakers || substream->stream != SNDRV_PCM_STREAM_PLAYBACK)
 		return 0;
+
+	if (WARN_ON_ONCE(id >= BITS_PER_TYPE(s64)))
+		return -EINVAL;
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
-		if (macaudio_spk_leased(ma) && !macaudio_spk_admitted(ma))
+		if (macaudio_spk_leased(ma) &&
+		    !macaudio_be_start_admitted(ma, id, substream->stream))
 			return macaudio_spk_refuse(ma);
-		ma->bes_active |= BIT(rtd->dai_link->id);
+		atomic64_or(BIT_ULL(id), &ma->bes_active);
 		break;
 	case SNDRV_PCM_TRIGGER_SUSPEND:
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
 	case SNDRV_PCM_TRIGGER_STOP:
-		ma->bes_active &= ~BIT(rtd->dai_link->id);
+		atomic64_andnot(BIT_ULL(id), &ma->bes_active);
 		break;
 	default:
 		return -EINVAL;
@@ -5082,6 +5169,34 @@ static struct macaudio_platform_cfg macaudio_j575c_cfg = {
 };
 
 /*
+ * J773g (T8132, Mac mini M4): the J616s AOP speaker stream (six 32-bit
+ * playback slots in a 250-BCLK frame) feeding one mono SN012776 amp on the
+ * front slots. Its ADT audio-speaker stream lists no RX (sense) channel, so
+ * the audio node omits "sense" from dma-names and ma->has_sense stays false.
+ * The amp's operating level and DC-blocker setting come from the boot loader,
+ * and the speaker runs behind the v2 "Speaker Protection" lease only
+ * (spk_v2_only): without a live lease owner (speakerguardd v2, AID36 atsp),
+ * the volume stays at hardware mute (0) and speaker PCM starts are refused,
+ * with no legacy unlock fallback or guessed safe_vol. The headphone jack is a
+ * separate card.
+ */
+static struct macaudio_platform_cfg macaudio_j773g_cfg = {
+	.enable_speakers = true,
+	.amp = AMP_SN012776,
+	.speakers = SPKR_1W,
+	.stereo = false,
+	.fe_dai_names = { "j616-pcm-0", "j616-pcm-1", "j616-pcm-2" },
+	.dai_fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_CBC_CFC |
+		   SND_SOC_DAIFMT_GATED | SND_SOC_DAIFMT_NB_IF,
+	.secondary_bclk_ratio = 250,
+	.fe_cpu_is_platform = true,
+	/* No headphone codec on this card: the jack is a card of its own. */
+	.route_only_fes = BIT(0),
+	.speaker_fe_channels = 6,
+	.spk_v2_only = true,
+};
+
+/*
  * J773 (Mac mini, M4 Pro): one SN012776 on the AOP's speaker stream. The
  * speaker has not been brought up and has no protection profile, so keep it
  * off as on the J614s: the speaker link is not bound.
@@ -5258,6 +5373,8 @@ static const struct of_device_id macaudio_snd_device_id[]  = {
 	{ .compatible = "apple,j773-macaudio", .data = &macaudio_j575c_j773_cfg },
 	/* j773    -       cs42l84     -       the jack, a card of its own (AOP-fed) */
 	{ .compatible = "apple,j773-macaudio-jack", .data = &macaudio_j616_jack_cfg },
+	/* j773g   AID36   sn012776    15      1x 1W    (AOP-fed, no V/I sense, v2-only) */
+	{ .compatible = "apple,j773g-macaudio", .data = &macaudio_j773g_cfg },
 	/* j873    AID48   sn012776    15      1x 1W    (AOP-fed, no V/I sense) */
 	{ .compatible = "apple,j873-macaudio", .data = &macaudio_j873_cfg },
 	/* j775c   -       sn012776    -       1x 1W    (AOP-fed, no sense: speaker off) */
