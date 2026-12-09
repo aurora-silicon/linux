@@ -1,6 +1,6 @@
 {
  "kind": "gpu-g14-stream-records",
- "comment": "Stream records the macOS GPU driver writes for G14G compute, vertex (TA) and fragment (3D) submissions, per build: the record opcode stored at +0, how far the driver advances its stream cursor past the record ('advance', the record size), and the fields it stores to ([offset, size], record offsets; the Start records are built in a stack template copied behind the opcode). Computed from the GPU kernel extension in the restore image's kernelcache by tools/aurora-fwabi (private ingest). Offsets, sizes and opcodes only. Checked by tools/aurora-fwabi/gpu-g14-records-check.py.",
+ "comment": "Stream records the macOS GPU driver writes for G14G compute, vertex (TA) and fragment (3D) submissions, per build: the record opcode stored at +0 (Timestamp: 'start_opcode' when its start flag is set; stream_end: the word finishEncode stores at the end), how far the driver advances its stream cursor past the record ('advance', the record size), and the fields it stores to ([offset, size], record offsets; the Start records are built in a stack template copied behind the opcode). Computed from the GPU kernel extension in the restore image's kernelcache by tools/aurora-fwabi (private ingest). Offsets, sizes and opcodes only. Checked by tools/aurora-fwabi/gpu-g14-records-check.py.",
  "builds": [
   {
    "build": "26B123",
@@ -56,6 +56,8 @@
      ]
     },
     "timestamp": {
+     "opcode": 3,
+     "start_opcode": "0x80000003",
      "advance": "0x4c",
      "fields": [
       ["0x0", 4],
@@ -279,6 +281,13 @@
       ["0xb5", 4],
       ["0xb9", 2],
       ["0xbb", 1]
+     ]
+    },
+    "stream_end": {
+     "opcode": "0x40000002",
+     "advance": "0x4",
+     "fields": [
+      ["0x0", 4]
      ]
     }
    }

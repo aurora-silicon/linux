@@ -105,7 +105,10 @@ that must fail.
   records; against `g14_v27_2_render.rs` and `RENDER_G14G` the check proves the
   opcodes encode_vertex/encode_fragment store, the Start record sizes
   (`start_bytes`), FINALIZE_VERTEX_RECORD/FINALIZE_FRAGMENT_RECORD, and every
-  literal-offset write into those four records.
+  literal-offset write into those four records. Timestamp (3, 0x80000003 with
+  its start flag) and the end word finishEncode stores (0x40000002, 4 bytes)
+  bind TIMESTAMP, TIMESTAMP_START, STREAM_END, WORD_OP_BYTES and the render
+  timestamp_op.
 
 - `gpu-image-check.py`: `drivers/gpu/drm/asahi/gpu-fw-images.json` (per
   firmware build, GPU image, role and silicon revision member, the loaded

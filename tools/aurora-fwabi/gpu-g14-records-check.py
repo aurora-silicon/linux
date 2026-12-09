@@ -9,11 +9,12 @@ records the macOS GPU driver writes into its streams: the opcode at +0,
 how far it advances its stream cursor past the record, and the fields it
 stores to. For every build with facts this check proves:
 
-  OPCODES      START_COMPUTE and FINISH_COMPUTE equal the opcodes the driver
-               stores at +0
-  SIZES        START_COMPUTE_BYTES, TIMESTAMP_BYTES and FINISH_COMPUTE_BYTES
-               equal the cursor advance, and each record's last field ends
-               there
+  OPCODES      START_COMPUTE, TIMESTAMP, FINISH_COMPUTE and STREAM_END equal
+               the words the driver stores at +0, and TIMESTAMP |
+               TIMESTAMP_START equals the Timestamp word with its start flag
+  SIZES        START_COMPUTE_BYTES, TIMESTAMP_BYTES, FINISH_COMPUTE_BYTES and
+               WORD_OP_BYTES (the end word) equal the cursor advance, and each
+               record's last field ends there
   FIELDS       each StartCompute word constant (G14G, no start shift) is a
                builder field of its width: a field starts there, or an
                8-byte word sits in either half of a 16-byte store
@@ -25,7 +26,9 @@ stores to. For every build with facts this check proves:
                and FINALIZE_VERTEX_RECORD / FINALIZE_FRAGMENT_RECORD equal the
                cursor advances, and every literal-offset write into a Start
                record (`0x..`, `sv(0x..)?`, `sf(0x..)?`; G14G has no start
-               shift) or a Finalize record (`fin + 0x..`) passes the field test
+               shift) or a Finalize record (`fin + 0x..`) passes the field test;
+               the render timestamp_op stores both Timestamp words and its
+               `at + 0x..` writes pass the field test
 
 Usage: tools/aurora-fwabi/gpu-g14-records-check.py [--facts JSON] [--source FILE] [--render FILE]
 """
@@ -40,9 +43,12 @@ SOURCE = ROOT / 'drivers/gpu/drm/asahi/g14_v27_2_abi.rs'
 RENDER_SOURCE = ROOT / 'drivers/gpu/drm/asahi/g14_v27_2_render.rs'
 FACTS = ROOT / 'drivers/gpu/drm/asahi/gpu-g14-stream-records.json'
 ENCODER = 'encode_compute'
-OPCODES = [('START_COMPUTE', 'start_compute'), ('FINISH_COMPUTE', 'finish_compute')]
+OPCODES = [('START_COMPUTE', 'start_compute'), ('TIMESTAMP', 'timestamp'),
+           ('FINISH_COMPUTE', 'finish_compute'), ('STREAM_END', 'stream_end')]
 SIZES = [('START_COMPUTE_BYTES', 'start_compute'), ('TIMESTAMP_BYTES', 'timestamp'),
-         ('FINISH_COMPUTE_BYTES', 'finish_compute')]
+         ('FINISH_COMPUTE_BYTES', 'finish_compute'), ('WORD_OP_BYTES', 'stream_end')]
+START_FLAG = 'TIMESTAMP_START'
+RENDER_TIMESTAMP = 'timestamp_op'
 # (record, constant, width): the G14G StartCompute words encode_compute writes.
 FIELDS = [
     ('start_compute', 'START_POINTEE', 8),
@@ -64,15 +70,24 @@ RENDER = [
     ('encode_fragment', 'fragment', 'start_fragment', 'finalize_fragment', 'sf', 'FINALIZE_FRAGMENT_RECORD'),
 ]
 RENDER_LAYOUT = 'RENDER_G14G'
+# START_FLAG (`1 << 31`) is checked but is not an inventory row.
 BINDINGS = sorted({('g14_v27_2_abi.rs', s) for s, _ in OPCODES + SIZES} |
                   {('g14_v27_2_abi.rs', f[1]) for f in FIELDS} |
                   {('g14_v27_2_abi.rs', r[5]) for r in RENDER})
 
 
 def consts(text):
-    """{name: value} of `const NAME: usize|u32 = <int>;` lines."""
-    return {m.group(1): int(m.group(2).replace('_', ''), 0) for m in
-            re.finditer(r'^\s*(?:pub\(crate\) )?const (\w+): (?:usize|u32) = (0x[0-9a-fA-F_]+|\d[\d_]*);', text, re.M)}
+    """{name: value} of `const NAME: usize|u32 = <int>|1 << <int>;` lines."""
+    out = {}
+    for m in re.finditer(r'^\s*(?:pub\(crate\) )?const (\w+): (?:usize|u32) = '
+                         r'(?:(0x[0-9a-fA-F_]+|\d[\d_]*)|1 << (\d+));', text, re.M):
+        out[m.group(1)] = int(m.group(2).replace('_', ''), 0) if m.group(2) else 1 << int(m.group(3))
+    return out
+
+
+def num(v):
+    """A facts number: an int or a hex string."""
+    return v if isinstance(v, int) else int(v, 16)
 
 
 def fn_body(text, name):
@@ -126,8 +141,30 @@ def is_field(fields, off, width):
     return width <= 8 and any(z == 16 and off in (o, o + 8) for o, z in fields)
 
 
+def render_timestamp(body):
+    """((start word, word), [('timestamp', offset, width)]) of timestamp_op."""
+    m = re.search(r'put32\(\s*s,\s*at,\s*if start \{\s*(0x[0-9a-fA-F_]+|\d+)\s*\} else \{\s*(0x[0-9a-fA-F_]+|\d+)\s*\}', body)
+    words = tuple(int(x.replace('_', ''), 0) for x in m.groups()) if m else None
+    writes = [('timestamp', int(w.group(2), 16), int(w.group(1)) // 8) for w in
+              re.finditer(r'put(32|64)\(\s*s,\s*at\s*\+\s*(0x[0-9a-fA-F]+)\s*,', body)]
+    return words, writes
+
+
 def check_render(abi, render, build, where, fields, errs):
     rec, c = build['records'], consts(abi)
+    body = fn_body(render, RENDER_TIMESTAMP)
+    if body is None:
+        errs.append(f'{RENDER_TIMESTAMP} not found in {RENDER_SOURCE.name}')
+    else:
+        words, writes = render_timestamp(body)
+        want = (num(rec['timestamp']['start_opcode']), num(rec['timestamp']['opcode']))
+        if words != want:
+            errs.append(f'{RENDER_TIMESTAMP} stores {words and tuple(map(hex, words))}, but the {where} driver stores {tuple(map(hex, want))} (start, plain)')
+        if not writes:
+            errs.append(f'{RENDER_TIMESTAMP}: no literal-offset writes found')
+        for _, off, width in writes:
+            if not is_field(fields['timestamp'], off, width):
+                errs.append(f'{RENDER_TIMESTAMP} writes timestamp +{off:#x} ({width} bytes), not a field the {where} driver stores')
     for enc, member, start, final, helper, size in RENDER:
         body = fn_body(render, enc)
         if body is None:
@@ -138,7 +175,7 @@ def check_render(abi, render, build, where, fields, errs):
             continue
         ops, writes = render_writes(body, helper)
         for r, kind in ((start, 'start'), (final, 'finalize')):
-            if ops.get(kind) != rec[r]['opcode']:
+            if ops.get(kind) != num(rec[r]['opcode']):
                 errs.append(f'{enc} stores opcode {ops.get(kind)} for {r}, but the {where} driver stores {rec[r]["opcode"]}')
             end = max(o + z for o, z in fields[r])
             if end != int(rec[r]['advance'], 16):
@@ -176,8 +213,12 @@ def check(text, facts, render=None):
             return c.get(sym)
         for sym, r in OPCODES:
             v = val(sym)
-            if v is not None and v != rec[r]['opcode']:
-                errs.append(f'{sym} = {v}, but the {where} driver stores opcode {rec[r]["opcode"]} at +0 of {r}')
+            if v is not None and v != num(rec[r]['opcode']):
+                errs.append(f'{sym} = {v:#x}, but the {where} driver stores {num(rec[r]["opcode"]):#x} at +0 of {r}')
+        flag, ts = val(START_FLAG), c.get('TIMESTAMP')
+        if flag is not None and ts is not None and ts | flag != num(rec['timestamp']['start_opcode']):
+            errs.append(f'TIMESTAMP | {START_FLAG} = {ts | flag:#x}, but the {where} driver stores '
+                        f'{num(rec["timestamp"]["start_opcode"]):#x} for a start Timestamp')
         for sym, r in SIZES:
             v, adv = val(sym), int(rec[r]['advance'], 16)
             if v is not None and v != adv:
@@ -211,9 +252,10 @@ def main():
         return 1
     lits = literal_writes(fn_body(text, ENCODER))
     rw = sum(len(render_writes(fn_body(render, r[0]), r[4])[1]) for r in RENDER)
-    print(f'PASS: {len(OPCODES)} opcodes, {len(SIZES)} record sizes, {len(FIELDS)} StartCompute words and '
+    rw += len(render_timestamp(fn_body(render, RENDER_TIMESTAMP))[1])
+    print(f'PASS: {len(OPCODES) + 1} opcode words, {len(SIZES)} record sizes, {len(FIELDS)} StartCompute words and '
           f'{len(lits)} Timestamp/FinishCompute literal writes match the builder records; '
-          f'render: {2 * len(RENDER)} opcodes, {2 * len(RENDER)} record sizes and {rw} literal writes match')
+          f'render: {2 * len(RENDER) + 2} opcode words, {2 * len(RENDER)} record sizes and {rw} literal writes match')
     return 0
 
 

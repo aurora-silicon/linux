@@ -8,7 +8,9 @@ FinishCompute size, a misplaced StartCompute word, a misplaced FinishCompute
 literal write, a facts cursor advance that moved, and a dropped facts field
 must each fail; on the render side a changed Finalize opcode, a changed
 StartFragment size, a changed FinalizeFragment size, a misplaced Start or
-Finalize literal write and a dropped Finalize facts field must each fail.
+Finalize literal write and a dropped Finalize facts field must each fail;
+so must a changed Timestamp start flag, stream end word, end word size and
+render Timestamp word.
 
 Usage: tools/aurora-fwabi/gpu-g14-records-check-tests.py [--mutation NAME]
 """
@@ -50,11 +52,15 @@ DRIVER_MUTATIONS = {
     'hand-literal': lambda t: t.replace('put32(stream, finish + 0x5c,', 'put32(stream, finish + 0x5e,', 1),
     'render-start-bytes': lambda t: t.replace('start_bytes: 0x1b4,', 'start_bytes: 0x1b8,', 1),
     'render-size': lambda t: sub_const(t, 'FINALIZE_FRAGMENT_RECORD', '0xc0'),
+    'hand-start-flag': lambda t: t.replace('const TIMESTAMP_START: u32 = 1 << 31;', 'const TIMESTAMP_START: u32 = 1 << 30;', 1),
+    'hand-stream-end': lambda t: sub_const(t, 'STREAM_END', '0x4000_0003'),
+    'hand-word-op': lambda t: sub_const(t, 'WORD_OP_BYTES', '8'),
 }
 RENDER_MUTATIONS = {
     'render-opcode': lambda t: t.replace('put32(s, fin, 6);', 'put32(s, fin, 9);', 1),
     'render-start-literal': lambda t: t.replace('put32(s, sf(0x60)?,', 'put32(s, sf(0x62)?,', 1),
     'render-literal': lambda t: t.replace('put64(s, fin + 0x8d,', 'put64(s, fin + 0x8e,', 1),
+    'render-timestamp': lambda t: t.replace('if start { 0x8000_0003 } else { 3 }', 'if start { 0x8000_0004 } else { 3 }', 1),
 }
 
 
