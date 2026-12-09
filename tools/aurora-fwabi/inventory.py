@@ -101,10 +101,10 @@ RULES = [
      r'drivers/gpu/drm/asahi/(hw/t\d{4}\.rs|g1\d/hw\.rs)$',
      r'"(?:Apple GFX )?(\d\d[A-Z]\d+\w* (?:for T\d{4}|G1\d[A-Z] \(|\()[^"]*)"',
      'COMPUTED', f'{OWNER}: identity stage emits the key; admitting it is a hardware-row call', 'ipsw'),
-    ('GPU classic (g16) loaded-image layout per build', 'linux', r'drivers/gpu/drm/asahi/g16/hw\.rs$',
-     r'const (\w+): FwLayout = FwLayout \{',
-     'PLANNED', f'{OWNER}: struct stage for the loaded-image layout (g16/hw.rs FwLayout) from the firmware image',
-     'ipsw'),
+    ('GPU classic (g16) loaded-image behaviour per build (segment flags, start, PPL words, power byte)', 'linux',
+     r'drivers/gpu/drm/asahi/g16/hw\.rs$', r'const (\w+): FwLayout = FwLayout \{',
+     'PLANNED', f'{OWNER}: the sizes and segment VAs are bound by gpu-image-check.py (own rows); the rest is '
+     'firmware behaviour, from the image\'s start path', 'ipsw'),
     ('DCP / PMP firmware image UUIDs', 'linux',
      r'(include/linux/soc/apple/display\.h|drivers/soc/apple/display-gate\.c|drivers/gpu/drm/apple/.*\.[ch])$',
      r'#define (\w*UUID\w*)\s+"',
@@ -156,6 +156,28 @@ RULES = [
      'GPU layouts come from the struct stage',
      'ipsw'),
 ]
+
+
+IMAGE_AREA = 'GPU loaded-image sizes and segment VAs (per driver block)'
+
+
+def image_rows():
+    """One row per driver block with a hand-written text_size; GENERATED when gpu-image-check.py binds it."""
+    chk = module('gpu-image-check')
+    bound = {(p, l) for p, l, *_ in chk.BINDINGS}
+    rows = []
+    asahi = ROOT / 'drivers/gpu/drm/asahi'
+    for path, locs, line in chk.sites(asahi):
+        if any((path, l) in chk.IGNORE for l in locs):
+            continue
+        done = any((path, l) in bound for l in locs)
+        loc = locs[-1]
+        rows.append({'area': IMAGE_AREA, 'repo': 'linux', 'path': f'drivers/gpu/drm/asahi/{path}',
+                     'symbol': loc.strip('"'), 'lines': [line],
+                     'status': 'GENERATED' if done else 'COMPUTED', 'input': 'ipsw',
+                     'note': 'bound by a generator --check' if done else
+                     f'{OWNER}: bind it in gpu-image-check.py (gpu-fw-images.json has every image)'})
+    return rows
 
 
 def files(root):
@@ -215,6 +237,8 @@ def scan(roots):
             rows.append({'area': area, 'repo': which, 'path': path, 'symbol': sym, 'lines': lines,
                          'status': 'GENERATED' if done else status, 'input': source,
                          'note': 'bound by a generator --check' if done else owner})
+    if 'linux' in listing:
+        rows += image_rows()
     return rows
 
 
