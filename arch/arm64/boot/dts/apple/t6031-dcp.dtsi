@@ -122,6 +122,7 @@
 /* The PMP that reports here; started only after a display handoff. */
 &pmp_report {
 	apple,pmp = <&pmp>;
+	apple,cpu-memory-floor = <0x21 2 0x25 4>;
 };
 
 /*

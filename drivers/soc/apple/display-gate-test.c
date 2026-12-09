@@ -281,6 +281,8 @@ static void __init gt_expect_untouched(struct kunit *test)
 							     "apple,always-on"));
 		KUNIT_EXPECT_FALSE(test, of_property_present(gt_node(test, s->disp),
 							     "apple,soc-device-record"));
+		KUNIT_EXPECT_FALSE(test, of_property_present(gt_node(test, s->report),
+							     "apple,cpu-memory-floor"));
 	} else {
 		report = of_find_compatible_node(NULL, NULL, s->report_compat);
 		KUNIT_EXPECT_NULL(test, report);
@@ -320,6 +322,13 @@ static void __init gt_expect_enabled(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, of_property_read_bool(gt_node(test, s->disp),
 							    "apple,soc-device-record"),
 				s->soc->records);
+		KUNIT_EXPECT_EQ(test, of_property_present(gt_node(test, s->report),
+							  "apple,cpu-memory-floor"),
+				!!s->soc->cpu_memory_floor_cells);
+		if (s->soc->cpu_memory_floor_cells)
+			KUNIT_EXPECT_EQ(test, of_property_count_u32_elems(gt_node(test, s->report),
+									  "apple,cpu-memory-floor"),
+					(int)s->soc->cpu_memory_floor_cells);
 	} else {
 		KUNIT_EXPECT_NE(test, gate_pmp_ovcs, 0);
 	}

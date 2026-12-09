@@ -367,6 +367,28 @@ static inline unsigned int pmp_floor_name_count(const unsigned char *t, size_t l
 	return found;
 }
 
+/* Bitmask of CPU-client soc-device records (EACC0, PACC0, PACC1) in @ps_group. */
+static inline unsigned long long pmp_floor_cpu_ps_mask(const unsigned char *dev,
+						       size_t dlen,
+						       unsigned long long ps_group)
+{
+	unsigned long long mask = 0;
+	unsigned int idx;
+
+	if (!dev || !dlen || dlen % PMP_FLOOR_REC_SIZE || !ps_group)
+		return 0;
+	for (idx = 0; idx < 64 && (size_t)(idx + 1) * PMP_FLOOR_REC_SIZE <= dlen; idx++) {
+		const unsigned char *nm = dev + (size_t)idx * PMP_FLOOR_REC_SIZE +
+					  PMP_FLOOR_REC_NAME;
+
+		if (!memcmp(nm, "EACC0\0\0\0", 8) ||
+		    !memcmp(nm, "PACC0\0\0\0", 8) ||
+		    !memcmp(nm, "PACC1\0\0\0", 8))
+			mask |= BIT_ULL(idx);
+	}
+	return mask & ps_group;
+}
+
 /* The single range with @id, named @name, of at least @minimum entries. */
 static inline bool pmp_floor_range_find(const unsigned char *t, size_t len, unsigned int id,
 					const char *name, unsigned int minimum,

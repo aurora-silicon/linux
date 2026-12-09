@@ -360,6 +360,13 @@ static int admission(void)
 	put32(rng + PMP_FLOOR_RANGE_SIZE * 4 + 4, 0xfffffff0); REFUSED("ptd-range base out of range");
 	CHECK(!strcmp(pmp_floor_tables_check(dev, sizeof(dev), rng, sizeof(rng) - 1, &lay), "ptd-range table size"));
 	CHECK(!strcmp(pmp_floor_tables_check(dev, sizeof(dev), NULL, 0, &lay), "ptd-range table size"));
+	memcpy(dev + 9 * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_NAME, "PACC1", 5);
+	CHECK(pmp_floor_cpu_ps_mask(dev, sizeof(dev), BIT_ULL(6) | BIT_ULL(7) | BIT_ULL(8) | BIT_ULL(9)) ==
+	      (BIT_ULL(6) | BIT_ULL(7) | BIT_ULL(9)));
+	CHECK(pmp_floor_cpu_ps_mask(dev, sizeof(dev), BIT_ULL(7) | BIT_ULL(9)) == (BIT_ULL(7) | BIT_ULL(9)));
+	CHECK(pmp_floor_cpu_ps_mask(dev, sizeof(dev), 0) == 0);
+	CHECK(pmp_floor_cpu_ps_mask(NULL, 0, BIT_ULL(7)) == 0);
+	CHECK(pmp_floor_cpu_ps_mask(dev, sizeof(dev) - 1, BIT_ULL(7)) == 0);
 	return 0;
 }
 

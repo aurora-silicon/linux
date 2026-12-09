@@ -230,6 +230,8 @@ struct gate_soc {
 	const char *ans_entry;
 	const char *dispext_entry;
 	bool records;			/* PTD bits are soc-device records (T8122) */
+	const u32 *cpu_memory_floor;
+	size_t cpu_memory_floor_cells;
 	const char *fallback_board;	/* gets the fallback overlay without boot loader values */
 	const u8 *fallback_dtbo, *fallback_dtbo_end;
 	/* The DCP's power state and its parents, nearest first, as PMP_PS_*. */
@@ -306,6 +308,8 @@ static const struct gate_soc gate_t8122 __initconst = {
  * the image's SRAM layout before it starts the PMP. The internal display's
  * PMP request is bit 0x10.
  */
+static const u32 gate_t6031_cpu_memory_floor[] __initconst = { 0x21, 2, 0x25, 4 };
+
 static const struct gate_soc gate_t6031 __initconst = {
 	.machine = "apple,t6031",
 	.prefix = "apple-t6031-display: ",
@@ -328,6 +332,8 @@ static const struct gate_soc gate_t6031 __initconst = {
 	.pmp_ps_any_pmgr = true,
 	.describe = true,
 	.fw_uuids = "t6031-fw-uuids",
+	.cpu_memory_floor = gate_t6031_cpu_memory_floor,
+	.cpu_memory_floor_cells = ARRAY_SIZE(gate_t6031_cpu_memory_floor),
 };
 
 static void __init gate_t6041_run(void);
@@ -1106,6 +1112,12 @@ static int __init gate_reuse_apply(struct device_node **ps)
 	/* The current14 T8122 GPU needs an inner AGX vote from this Mac's PMP. */
 	if (!ret)
 		ret = gate_gpu_pmp_link(&gate_pmp_cs, r->pmp);
+	if (!ret && gate_soc->cpu_memory_floor_cells &&
+	    !of_property_present(r->report, "apple,cpu-memory-floor"))
+		ret = of_changeset_add_prop_u32_array(&gate_pmp_cs, r->report,
+						      "apple,cpu-memory-floor",
+						      gate_soc->cpu_memory_floor,
+						      gate_soc->cpu_memory_floor_cells);
 	/* The display domains' floor, applied by the PMGR driver when it probes. */
 	for (i = PMP_PS_DISP_SYS; i <= PMP_PS_DISP_CPU && !ret; i++)
 		ret = gate_set_u32(&gate_pmp_cs, ps[i], "apple,min-state", PMGR_PS_ACTIVE);
