@@ -115,6 +115,15 @@ enum apple_dcp_capture_kind {
 	APPLE_DCP_CAPTURE_LP_MIC,
 };
 
+/*
+ * apple_dcp_capture_start() admitted the capture while the internal panel is
+ * off and another display is lit. The capture is held like one admitted with
+ * a confirmed indicator (stop it the same way), but until the panel lights
+ * the kernel's indicator is on no lit screen: report the capture as not
+ * covered by the kernel, so the desktop shows its own.
+ */
+#define APPLE_DCP_CAPTURE_PANEL_OFF 2
+
 #if IS_REACHABLE(CONFIG_DRM_APPLE)
 int apple_dcp_capture_indicator_set(struct device *dcp, enum apple_dcp_capture_kind kind,
 				   bool on);
@@ -145,8 +154,9 @@ static inline int apple_dcp_camera_indicator_set(struct device *dcp, bool on)
 
 /*
  * For a capture device whose DT property @prop names the display that confirms
- * its indicator. Starting returns 0 once admitted by apple_dcp_capture_start()
- * (held until stopped), 1 when the device has no such property (admitted
+ * its indicator. Starting returns what apple_dcp_capture_start() returns (0 or
+ * APPLE_DCP_CAPTURE_PANEL_OFF: held until stopped), 1 when the device has no
+ * such property (admitted
  * without an indicator, nothing held), or a negative error.
  */
 static inline int apple_dcp_capture_gate_of(struct device *dev, const char *prop,
