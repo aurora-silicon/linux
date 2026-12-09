@@ -1338,6 +1338,18 @@ impl Uat {
 
     pub(crate) fn tlbi_range(&self, asid: u32, va: u64, size: u64) {
         self.tlbi_count.fetch_add(1, Ordering::Relaxed);
+        if self.spec.m5.is_some_and(|b| b.page_tlbi) {
+            /* One `tlbi vae1os` per page, the whole ASID past 2048 pages (stock mem.rs
+             * `tlbi_pages`, `PAGE_TLBI_MAX_PAGES`). */
+            let first = va >> PAGE_SHIFT;
+            let end = (va + size + (PAGE_SIZE as u64 - 1)) >> PAGE_SHIFT;
+            if end - first > 2048 {
+                shim::tlbi_aside1os(asid);
+            } else {
+                shim::tlbi_pages(asid, va, size);
+            }
+            return;
+        }
         let pages = size >> PAGE_SHIFT;
         if pages >= 2048 {
             shim::tlbi_aside1os(asid);

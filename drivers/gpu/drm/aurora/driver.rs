@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 //! Aurora DRM driver registration, platform probe/unbind, and Device Tree
-//! match table restricted to hardware-verified AGX families (G15S, G16G,
-//! G17P, and G17S).
+//! match table (G15S, G16G, G17P, and the T6050's G17S and G17C).
 
 use core::sync::atomic::{AtomicI64, AtomicU32};
 use kernel::bindings;
@@ -128,59 +127,15 @@ kernel::of_device_table!(
     OF_TABLE,
     <AuroraPlatformDriver as platform::Driver>::IdInfo,
     [
-        /* Verified on live silicon: M3 Pro (G15S), M4 (G16G), A18 Pro (G17P), M5 Pro (G17S). */
         (of::DeviceId::new(c"apple,agx-t6030"), 0x6030u32),
         (of::DeviceId::new(c"apple,agx-t8132"), 0x8132u32),
         (of::DeviceId::new(c"apple,agx-t8140"), 0x8140u32),
+        /* Every T6050 GPU node lists one of these (an M5 Max's starts with
+         * "apple,agx-g17c"); the ID registers select the board (stock driver.rs:218-224). */
         (of::DeviceId::new(c"apple,agx-t6050"), 0x6050u32),
         (of::DeviceId::new(c"apple,agx-g17s"), 0x6050u32),
     ]
 );
-
-/// Refuse fallback matches from unverified boards (e.g. G17C/G17D nodes whose
-/// compatible lists start with `"apple,agx-g17c"` / `"apple,agx-g17d"` and
-/// fall back to `"apple,agx-g17s"` / `"apple,agx-t6050"`).
-fn check_verified_primary_compat(raw_dev: *mut bindings::device) -> Result {
-    #[cfg(CONFIG_OF)]
-    {
-        // SAFETY: `raw_dev` is the probed platform device; `of_node` is valid for its lifetime.
-        let np = unsafe { (*raw_dev).of_node };
-        if np.is_null() {
-            return Err(ENODEV);
-        }
-        let mut primary: *const kernel::ffi::c_char = core::ptr::null();
-        // SAFETY: `np` is non-null; reading 1 string at index 0 writes a DT-owned
-        // NUL-terminated pointer into `primary` and returns 1 on success.
-        let rc = unsafe {
-            bindings::of_property_read_string_helper(
-                np,
-                c"compatible".as_char_ptr(),
-                &mut primary,
-                1,
-                0,
-            )
-        };
-        if rc != 1 || primary.is_null() {
-            return Err(ENODEV);
-        }
-        // SAFETY: `primary` is a valid NUL-terminated DT string property owned by `np`.
-        let compat = unsafe { CStr::from_char_ptr(primary) };
-        let verified = matches!(
-            compat.to_bytes(),
-            b"apple,agx-t6030"
-                | b"apple,agx-t8132"
-                | b"apple,agx-t8140"
-                | b"apple,agx-t6050"
-                | b"apple,agx-g17s"
-        );
-        if !verified {
-            return Err(ENODEV);
-        }
-    }
-    #[cfg(not(CONFIG_OF))]
-    let _ = raw_dev;
-    Ok(())
-}
 
 impl platform::Driver for AuroraPlatformDriver {
     type IdInfo = u32;
@@ -199,10 +154,9 @@ impl platform::Driver for AuroraPlatformDriver {
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
         let res: Result<Self::Data<'bound>> = (|| {
             let chip_id = *id_info.ok_or(ENODEV)?;
-            let spec = chip::lookup_by_id(chip_id).ok_or(ENODEV)?;
+            let mut spec = chip::lookup_by_id(chip_id).ok_or(ENODEV)?;
             let dev = pdev.as_ref();
             let raw_dev = dev.as_raw();
-            check_verified_primary_compat(raw_dev)?;
             // SAFETY: `pdev` embeds `struct device` at `bindings::platform_device::dev`.
             let raw_pdev =
                 unsafe { kernel::container_of!(raw_dev, bindings::platform_device, dev) };
@@ -211,10 +165,15 @@ impl platform::Driver for AuroraPlatformDriver {
             let clpc = ClpcGuard::get(raw_dev)?;
 
             /* Stage 1: Power domains & runtime PM */
+            let family = if chip_id == 0x6050 {
+                "Apple T6050, board from the ID registers"
+            } else {
+                spec.name
+            };
             dev_info!(
                 dev,
                 "Aurora GPU probe [1/5]: powering domains ({})\n",
-                spec.name
+                family
             );
             let pm = PmGuard::attach(
                 raw_dev,
@@ -234,9 +193,61 @@ impl platform::Driver for AuroraPlatformDriver {
             let sf_param = crate::module_parameters::soft_faults.value();
             let soft_faults = sf_param == 1 || (sf_param == 2 && spec.gpu_gen >= 16);
             let topo = Topology::discover(spec, sgx.base, sgx.size, mem_pct, soft_faults);
+            if chip_id == 0x6050 {
+                /* Every T6050 board binds the same node; the ID registers name the board (stock
+                 * hw/t6050.rs:439). Nothing has reached the firmware yet. */
+                spec = chip::select_t6050(topo.id_version_raw, topo.id_counts_raw).ok_or_else(
+                    || {
+                        dev_err!(
+                            dev,
+                            "Aurora GPU: no T6050 board for GPU family {:#x} variant {:#x} with {} dies (id={:#010x} counts={:#010x}); M5 Pro is variant 3 and M5 Max variant 4 on one die, and the M5 Ultra's G17D kick encodings and eight-cluster layouts are not implemented\n",
+                            (topo.id_version_raw >> 24) & 0xff,
+                            (topo.id_version_raw >> 16) & 0xff,
+                            topo.num_dies,
+                            topo.id_version_raw,
+                            topo.id_counts_raw,
+                        );
+                        ENODEV
+                    },
+                )?;
+                chip::select_m5_board(spec);
+            }
+            if let Some(board) = spec.m5 {
+                dev_info!(
+                    dev,
+                    "Aurora GPU: {} (board {}, ID variant {}, {} die(s)): {} clusters x {} cores, {} of {} cores enabled, revision {:#x}\n",
+                    spec.name,
+                    board.board,
+                    (topo.id_version_raw >> 16) & 0xff,
+                    topo.num_dies,
+                    topo.num_clusters_total,
+                    topo.num_cores_per_cluster,
+                    topo.num_cores_total,
+                    board.gpu_cores,
+                    topo.gpu_revision,
+                );
+                if topo.num_clusters_total != board.clusters
+                    || topo.num_clusters_total * topo.num_cores_per_cluster != board.gpu_cores
+                {
+                    dev_warn!(
+                        dev,
+                        "Aurora GPU: ID registers give {} x {} core slots, board {} has {} x {}\n",
+                        topo.num_clusters_total,
+                        topo.num_cores_per_cluster,
+                        board.board,
+                        board.clusters,
+                        board.gpu_cores / board.clusters.max(1),
+                    );
+                }
+            }
             let compute_policy = if spec.has_flag(crate::chip::CHIP_F_M5_COMPUTE_RESOURCES) {
                 let clusters = (topo.num_clusters_total as usize).min(topo.core_masks.len());
-                match ComputePolicy::new(&topo.core_masks[..clusters], topo.num_cores_per_cluster) {
+                let board = spec.m5.unwrap_or(&chip::M5_J714);
+                match ComputePolicy::new(
+                    board,
+                    &topo.core_masks[..clusters],
+                    topo.num_cores_per_cluster,
+                ) {
                     Ok(policy) => Some(policy),
                     Err(e) => {
                         dev_warn!(
@@ -262,7 +273,30 @@ impl platform::Driver for AuroraPlatformDriver {
             } else {
                 720
             };
-            let opp = OppTable::load(raw_dev, spec.is_classic(), sram_floor_mv);
+            let mut opp = OppTable::load(raw_dev, spec.is_classic(), sram_floor_mv);
+            if let Some(board) = spec.m5 {
+                opp.load_m5_rows(raw_dev, board);
+                match opp.m5_rows.map(|r| r.loader) {
+                    Some(Ok(changed)) => dev_info!(
+                        dev,
+                        "Aurora GPU: voltages from the boot loader's ADT tables: {} states differ from board {}'s\n",
+                        changed,
+                        board.board,
+                    ),
+                    Some(Err(chip::LoaderOppError::NotFilled)) => dev_info!(
+                        dev,
+                        "Aurora GPU: DT operating points not filled, board {}'s tables\n",
+                        board.board,
+                    ),
+                    Some(Err(why)) => dev_warn!(
+                        dev,
+                        "Aurora GPU: operating points not used ({:?}), board {}'s tables instead\n",
+                        why,
+                        board.board,
+                    ),
+                    None => {}
+                }
+            }
 
             /* Stage 3: UAT initialization */
             let uat = Uat::new(raw_dev, spec)?;
@@ -339,15 +373,34 @@ impl platform::Driver for AuroraPlatformDriver {
                 }
             };
 
+            let fw_ver = fw.fw_version();
+            let mut dt_ver = [0u32; 3];
+            let have_dt_ver =
+                crate::shim::of_read_u32_array(raw_dev, c"apple,firmware-version", &mut dt_ver)
+                    == 0;
+            let dt_ver_state = if have_dt_ver { "present" } else { "absent" };
             dev_info!(
                 dev,
-                "Aurora GPU probe [5/5]: {} ready (tier={}, hal={}, asids={}..={})\n",
+                "Aurora GPU probe [5/5]: {} ready (tier={}, hal={}, asids={}..={}, firmware profile {}.{}.{}, DT apple,firmware-version {})\n",
                 spec.name,
                 spec.sched_tier,
                 spec.hal_gen,
                 spec.first_user_asid,
                 spec.last_user_asid,
+                fw_ver.0,
+                fw_ver.1,
+                fw_ver.2,
+                dt_ver_state,
             );
+            if have_dt_ver {
+                dev_info!(
+                    dev,
+                    "Aurora GPU: DT apple,firmware-version = <{} {} {}>\n",
+                    dt_ver[0],
+                    dt_ver[1],
+                    dt_ver[2],
+                );
+            }
 
             Ok(AuroraPlatformData {
                 _drm_dev: drm_aref,

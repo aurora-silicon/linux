@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 //! Clean-slate, lean, lock-minimal Rust DRM GPU driver for Apple Silicon AGX
-//! (G15S, G16G, G17P, and G17S).
+//! (G15S, G16G, G17P, G17S, and G17C).
 
 mod abi;
 mod chip;
@@ -52,15 +52,76 @@ mod tests {
 
     #[test]
     fn test_chip_table_coverage() {
-        /* Exactly the four families the probe accepts (driver.rs `OF_TABLE`). */
-        assert_eq!(chip::CHIPS.len(), 4);
+        /* The families of driver.rs `OF_TABLE`; T6050 has two boards. */
+        assert_eq!(chip::CHIPS.len(), 5);
         for id in [0x6030, 0x8132, 0x8140, 0x6050] {
             assert!(chip::lookup_by_id(id).is_some());
         }
         assert!(chip::lookup_by_id(0x8103).is_none());
+        assert_eq!(chip::lookup_by_id(0x6050).unwrap().gpu_variant, 'S' as u32);
+
+        /* T6050 boards by ID register (stock hw/t6050.rs `config`): family 0xb, variant 3 (M5
+         * Pro) or 4 (M5 Max) on one die; the M5 Ultra (variant 6, two dies) has no board. */
+        /* id and counts as a J714s reads them (lean kit probe log). */
+        let pro = chip::select_t6050(0x0b03_1100, 0x0011_020a).unwrap();
+        assert_eq!(pro.gpu_variant, 'S' as u32);
+        assert!(core::ptr::eq(pro.m5.unwrap(), &chip::M5_J714));
+        let max = chip::select_t6050(0x0b04_1100, 0x0011_040a).unwrap();
+        assert_eq!((max.chip_id, max.gpu_variant), (0x6050, 'C' as u32));
+        assert!(core::ptr::eq(max.m5.unwrap(), &chip::M5_J716C));
+        assert!(chip::select_t6050(0x0b06_1100, 0x0002_040a).is_none());
+        assert!(chip::select_t6050(0x0b04_1100, 0x0002_040a).is_none());
+        assert!(chip::select_t6050(0x0a04_1100, 0x0001_040a).is_none());
 
         let m3p = chip::lookup_by_id(0x6030).unwrap();
         assert!(m3p.vm_start <= 0x1_0000_0000);
+    }
+
+    #[test]
+    fn test_m5_max_loader_voltages() {
+        let board = &chip::M5_J716C;
+        let table = board.perf_states.unwrap();
+        let mut hz = [0u64; 14];
+        let mut core = [[0u32; chip::M5_PERF_TABLES]; 14];
+        let mut sram = [[0u32; chip::M5_PERF_TABLES]; 14];
+        let mut cells = [4u32; 14];
+        let sram_cells = [4u32; 14];
+        let rows = |hz: &[u64], core: &[[u32; 4]], sram: &[[u32; 4]], cells: &[u32]| {
+            chip::M5PerfRows::with_loader_voltages(board, table, hz, core, sram, cells, &sram_cells)
+        };
+        /* The DT's zero placeholders: the board's tables. */
+        let r = rows(&hz, &core, &sram, &cells);
+        assert_eq!(r.loader, Err(chip::LoaderOppError::NotFilled));
+        assert_eq!(r.states, *table);
+        /* A filled table: this part's voltages, here 5 mV above the board's on table 2. */
+        for (i, st) in table.iter().enumerate() {
+            hz[i] = u64::from(st.0) * 1_000_000;
+            for t in 0..4 {
+                core[i][t] = st.1[t] * 1000 + if t == 2 { 5000 } else { 0 };
+                sram[i][t] = st.2[t] * 1000;
+            }
+        }
+        let r = rows(&hz, &core, &sram, &cells);
+        assert_eq!(r.loader, Ok(14));
+        assert_eq!(r.states[5].1, [740, 725, 730, 740]);
+        assert_eq!(r.states[13].2, table[13].2);
+        /* Three cells on a four-table board, a missing state, a frequency that is not the
+         * board's, a voltage 55 mV off: the board's tables whole. */
+        cells[7] = 3;
+        let r = rows(&hz, &core, &sram, &cells);
+        assert_eq!(r.loader, Err(chip::LoaderOppError::Shape));
+        assert_eq!(r.states, *table);
+        cells[7] = 4;
+        let r = rows(&hz[..13], &core[..13], &sram[..13], &cells[..13]);
+        assert_eq!(r.loader, Err(chip::LoaderOppError::Shape));
+        hz[3] += 1_000_000;
+        let r = rows(&hz, &core, &sram, &cells);
+        assert_eq!(r.loader, Err(chip::LoaderOppError::State(3)));
+        assert_eq!(r.states, *table);
+        hz[3] -= 1_000_000;
+        core[9][1] += 55_000;
+        let r = rows(&hz, &core, &sram, &cells);
+        assert_eq!(r.loader, Err(chip::LoaderOppError::Voltage(9)));
     }
 
     #[test]
@@ -469,8 +530,8 @@ mod tests {
                 0x11_0490_0000,
                 0xffff_fc20_0040_0000,
                 8,
-                cmd::SKSM_M5_RENDER_DIR_ENTRIES,
-                cmd::SKSM_M5_RENDER_BLOCK_BYTES,
+                chip::M5_J714.dir_entries(),
+                chip::M5_J714.block_bytes(),
                 chip::PAGE_SIZE,
                 is_render,
             );
@@ -586,6 +647,23 @@ mod tests {
             u32::from_le_bytes([d[0x748], d[0x749], d[0x74a], d[0x74b]]),
             42
         );
+        /* The M5 Pro's operand state (stock g17/fw/compute.rs:223 `TWO_BY_TEN`), then the M5
+         * Max's (`FOUR_BY_TEN`, :232). */
+        let op = margs.operand_gva;
+        assert_eq!(reg_value(&d, 0x0a5c9), Some(op + 0x1e000));
+        assert_eq!(reg_value(&d, 0x140a8), Some(op + 0x3d800));
+        let max_args = cmd::SksmComputeArgs {
+            num_clusters: 4,
+            ..margs
+        };
+        cmd::encode_sksm_compute_m5(&mut d, &max_args);
+        assert_eq!(reg_value(&d, 0x10229), Some(op + 0x78800));
+        assert_eq!(reg_value(&d, 0x140a8), Some(op + 0x7a800));
+        assert_eq!(reg_value(&d, 0x10099), Some(op + 0x3c405));
+        assert_eq!(reg_value(&d, 0x10091), Some(op + 0x78400));
+        assert_eq!(reg_value(&d, 0x0a5c1), Some(op + 5));
+        assert_eq!(reg_value(&d, 0x0a5c9), Some(op + 0x3c000));
+        cmd::encode_sksm_compute_m5(&mut d, &margs);
         let mut ke = [0u8; 0x200];
         cmd::encode_sksm_kick_entry(
             &mut ke,
@@ -1096,7 +1174,7 @@ mod tests {
     fn test_m5_region_c_freelist_and_canonical_resv() {
         let mut rc: KVec<u8> = KVec::with_capacity(0x1ca0, GFP_KERNEL).unwrap();
         rc.resize(0x1ca0, 0, GFP_KERNEL).unwrap();
-        initdata::encode_m5_region_c(&mut rc, 13, 0x1_8244);
+        initdata::encode_m5_region_c(&mut rc, 13, 0x1_8244, 3500);
         let rd32 = |off: usize| -> u32 { u32::from_le_bytes(rc[off..off + 4].try_into().unwrap()) };
         let rd16 = |off: usize| -> u16 { u16::from_le_bytes(rc[off..off + 2].try_into().unwrap()) };
         /* Base + common26 (+4 shift at 0x38) + M5 shifts */
@@ -2335,7 +2413,7 @@ mod tests {
     /// The J714s topology the stock planner reference values below were taken with:
     /// two clusters of ten enabled cores.
     fn j714s_policy() -> resources::ComputePolicy {
-        resources::ComputePolicy::new(&[0x3ff, 0x3ff], 10).unwrap()
+        resources::ComputePolicy::new(&chip::M5_J714, &[0x3ff, 0x3ff], 10).unwrap()
     }
 
     fn plan_of(
@@ -2447,7 +2525,7 @@ mod tests {
         );
         assert_eq!(empty.resource_policy(), resources::DEFAULT_RESOURCE_POLICY);
         /* A 16-core part (two clusters of eight). */
-        let p16 = resources::ComputePolicy::new(&[0xff, 0xff], 10).unwrap();
+        let p16 = resources::ComputePolicy::new(&chip::M5_J714, &[0xff, 0xff], 10).unwrap();
         let plan = plan_of(&p16, &[[1024, 0, 0, 0, 0, 256]], 2).unwrap();
         assert_eq!(
             (plan.minimum_bytes, plan.ideal_bytes, plan.geometry.blocks),
@@ -2472,32 +2550,63 @@ mod tests {
         /* No programs, no plan. */
         assert_eq!(policy.plan(&policy.demand(), 2).err(), Some(EINVAL));
         /* Topology the planner refuses. */
-        assert!(resources::ComputePolicy::new(&[], 10).is_err());
-        assert!(resources::ComputePolicy::new(&[0, 0], 10).is_err());
-        assert!(resources::ComputePolicy::new(&[0x3ff, 0x3ff], 4).is_err());
+        assert!(resources::ComputePolicy::new(&chip::M5_J714, &[], 10).is_err());
+        assert!(resources::ComputePolicy::new(&chip::M5_J714, &[0, 0], 10).is_err());
+        assert!(resources::ComputePolicy::new(&chip::M5_J714, &[0x3ff, 0x3ff], 4).is_err());
         /* Pool geometry and the per-queue arena half: 189 blocks fit, 190 do not. */
-        assert!(resources::PoolGeometry::g17s(0).is_err());
-        assert!(resources::PoolGeometry::g17s(0x401).is_err());
-        assert!(queue::m5_compute_pool_fits(&resources::PoolGeometry::g17s(189).unwrap()).is_ok());
+        let j714 = &chip::M5_J714;
+        assert!(resources::PoolGeometry::g17s(j714, 0).is_err());
+        assert!(resources::PoolGeometry::g17s(j714, 0x401).is_err());
+        assert!(
+            queue::m5_compute_pool_fits(&resources::PoolGeometry::g17s(j714, 189).unwrap()).is_ok()
+        );
         assert_eq!(
-            queue::m5_compute_pool_fits(&resources::PoolGeometry::g17s(190).unwrap()).err(),
+            queue::m5_compute_pool_fits(&resources::PoolGeometry::g17s(j714, 190).unwrap()).err(),
+            Some(ENOMEM)
+        );
+        /* M5 Max: 8 MiB blocks over an 8 GiB inventory (a 16 MiB directory). */
+        let j716c = &chip::M5_J716C;
+        assert!(resources::PoolGeometry::g17s(j716c, 0x401).is_err());
+        assert!(
+            queue::m5_compute_pool_fits(&resources::PoolGeometry::g17s(j716c, 93).unwrap()).is_ok()
+        );
+        assert_eq!(
+            queue::m5_compute_pool_fits(&resources::PoolGeometry::g17s(j716c, 94).unwrap()).err(),
             Some(ENOMEM)
         );
         /* The default pool is stock's default geometry, and the graph's pool layout (tables
          * and blocks) is the stock geometry's backing for every planned block count. */
-        let def = resources::PoolGeometry::g17s(resources::DEFAULT_POOL_BLOCKS).unwrap();
+        let def =
+            resources::PoolGeometry::g17s(j714, resources::default_pool_blocks(j714)).unwrap();
         assert_eq!(
             def.backing_bytes().unwrap(),
             0x80_0000 + 0x4000 + 8 * 0x40_0000
         );
+        let def_max =
+            resources::PoolGeometry::g17s(j716c, resources::default_pool_blocks(j716c)).unwrap();
+        assert_eq!(
+            def_max.backing_bytes().unwrap(),
+            0x100_0000 + 0x4000 + 4 * 0x80_0000
+        );
+        /* The probed board's default pool is what a compute graph allocates. */
+        let board = chip::m5_board();
         let comp = queue::SksmComputeLayout::new(true, 32);
-        assert_eq!(comp.shmem_bytes(), def.backing_bytes().unwrap());
-        for blocks in [1usize, 8, 14, 40, 189] {
-            let lay = queue::SksmPoolLayout::m5_with_blocks(false, 0x84_0000_0000, blocks);
-            let geo = resources::PoolGeometry::g17s(blocks).unwrap();
-            assert_eq!(lay.total, geo.backing_bytes().unwrap());
-            assert_eq!(lay.table_bytes, geo.directory_bytes + geo.freelist_bytes);
-            assert_eq!(lay.blocks, geo.blocks);
+        assert_eq!(
+            comp.shmem_bytes(),
+            resources::PoolGeometry::g17s(board, resources::default_pool_blocks(board))
+                .unwrap()
+                .backing_bytes()
+                .unwrap()
+        );
+        for board in [j714, j716c] {
+            for blocks in [1usize, 4, 8, 14, 40, 93] {
+                let lay =
+                    queue::SksmPoolLayout::m5_with_blocks(board, false, 0x84_0000_0000, blocks);
+                let geo = resources::PoolGeometry::g17s(board, blocks).unwrap();
+                assert_eq!(lay.total, geo.backing_bytes().unwrap());
+                assert_eq!(lay.table_bytes, geo.directory_bytes + geo.freelist_bytes);
+                assert_eq!(lay.blocks, geo.blocks);
+            }
         }
     }
 

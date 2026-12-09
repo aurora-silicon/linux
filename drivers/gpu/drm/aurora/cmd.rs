@@ -369,8 +369,11 @@ pub(crate) fn encode_sksm_compute_m5(d: &mut [u8], a: &SksmComputeArgs) {
     let key = (u64::from(a.context_id) << 8) | u64::from(a.work_state_word & 0x3f);
     let pre = a.preempt_gva;
     let op = a.operand_gva;
-    let region: u64 = 0x1e000; /* TWO_BY_TEN (M5 Pro 20-core) */
-    let aux_off: u64 = 0x3d800;
+    /* The board's operand state (stock `OperandState`): one bank of 0x1800 bytes per core slot,
+     * then the per-cluster tails. */
+    let operand = crate::chip::m5_operand(a.num_clusters);
+    let region: u64 = operand.bank;
+    let aux_off: u64 = operand.tail;
     let dispatch: u64 = if a.num_clusters > 4 {
         0x10c0_88fc
     } else {
@@ -1914,9 +1917,10 @@ pub(crate) fn encode_classic_fs_v26(
 pub(crate) const SKSM_TA_QOS_CLASS: u8 = 0x0c;
 pub(crate) const SKSM_FS_QOS_CLASS: u8 = 0x18;
 pub(crate) const SKSM_G17P_RENDER_BLOCKS: usize = 44;
-pub(crate) const SKSM_M5_RENDER_BLOCKS: usize = 16;
-pub(crate) const SKSM_M5_RENDER_BLOCK_BYTES: usize = 0x40_0000; /* 4 MiB */
-pub(crate) const SKSM_M5_RENDER_DIR_ENTRIES: u32 = 0x10_0000; /* 4 GiB inventory (8 MiB dir) */
+/// Bytes of the USC pool blocks of an M5 render graph: 16 of the M5 Pro's 4 MiB blocks. A board
+/// with larger blocks (`M5Board::render_pool`) holds the same bytes in fewer, so the pool and its
+/// directory stay inside the graph's 128 MiB slot.
+pub(crate) const SKSM_M5_RENDER_POOL_BYTES: usize = 16 * 0x40_0000;
 pub(crate) const SKSM_PB_SCENES: usize = 0x50;
 pub(crate) const SKSM_PB_FIRST_SCENE: usize = 1;
 

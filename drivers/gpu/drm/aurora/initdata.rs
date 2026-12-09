@@ -655,20 +655,36 @@ fn populate_m5_hwdata(
         put_u32(hw, m5_hw_reloc(0x25b4 + i * 4), u32::MAX);
     }
 
-    let n_states: u32 = (opp.count.saturating_sub(1)).clamp(1, 13) as u32;
-    let total_cores: u32 = (topo.num_clusters_total * topo.num_cores_per_cluster).max(1);
+    let board = spec.m5.unwrap_or(&crate::chip::M5_J714);
+    /* A board with its own table (`M5Board::perf_states`) takes its rows from it, with this
+     * part's loader voltages where they checked out (`OppTable::load_m5_rows`). */
+    let rows = opp.m5_rows.map(|r| r.states);
+    let n_states: u32 = match rows {
+        Some(r) => (r.len() - 1) as u32,
+        None => (opp.count.saturating_sub(1)).clamp(1, 13) as u32,
+    };
+    /* Core slots: the board's, whichever cores are fused off (stock `set_m5_core_counts`). */
+    let total_cores: u32 = board.gpu_cores;
     let enabled_cores: u32 = topo.num_cores_total.max(1);
     put_u32(hw, 0x0fb0, spec.chip_id);
     put_u32(hw, 0x0fb4, 1);
     put_u32(hw, 0x0fb8, 1);
     put_u32(hw, 0x10a4, total_cores); /* M5_HW_CORE_SLOTS */
-    put_u32(hw, 0x10d4, 0x18);
-    put_u32(hw, 0x10d8, 4);
+    put_u32(hw, 0x10d4, board.core_revision.0);
+    put_u32(hw, 0x10d8, board.core_revision.1);
     put_u32(hw, 0x10dc, total_cores);
     put_u32(hw, 0x10e0, n_states);
+    if let Some(mask) = board.mcc_mask {
+        put_u64(hw, 0x10a8, mask); /* active memory cache controllers */
+    }
+    if let Some((word, cores)) = board.topology_words {
+        put_u32(hw, 0x100c, word);
+        put_u32(hw, 0x1048, cores);
+    }
     put_u32(hw, 0x2660, 0);
     put_u32(hw, 0x268c, enabled_cores); /* M5_HW_ENABLED_CORES */
-    put_u32(hw, 0x26b0, 0x0020_0000); /* min parameter buffer (already post-insert offset) */
+    /* min parameter buffer (already post-insert offset) */
+    put_u32(hw, 0x26b0, board.min_parameter_buffer);
     put_u32(hw, 0x271c, 2000); /* pause timeout us (0x2714 + 8) */
     put_u32(hw, 0x2728, 0);
     put_u32(hw, 0x272c, 1); /* already post-insert offset */
@@ -676,17 +692,34 @@ fn populate_m5_hwdata(
     put_u32(hw, 0x283e + 8, 1);
 
     let max_idx = opp.count.saturating_sub(1);
-    let top = opp.freq_mhz[max_idx].max(1);
+    let top = match rows {
+        Some(r) => r[r.len() - 1].0.max(1),
+        None => opp.freq_mhz[max_idx].max(1),
+    };
     let used = (n_states as usize) + 1;
     for st in 0..used {
         let idx = st.min(max_idx);
-        let freq = opp.freq_mhz[idx];
+        let freq = match rows {
+            Some(r) => r[st].0,
+            None => opp.freq_mhz[idx],
+        };
         put_u32(hw, 0x10e4 + st * 4, freq);
         put_u32(hw, 0x1964 + st * 4, 0x3f82_8f5c); /* COMMON26_HW_PERF_SCALE */
         let rel = (freq * 100) / top;
         put_u32(hw, 0x1a24 + st * 4, rel); /* COMMON26_HW_PERF_RELATIVE_B */
         if opp.aux_count >= 2 {
             put_u32(hw, 0x1aa4 + st * 4, rel); /* M5_HW_AUX_RELATIVE_FREQUENCY */
+        }
+        if let Some(r) = rows {
+            /* HW lane n carries voltage table n, lanes past the board's tables table 0 (stock
+             * `encode_m5_hw_data`). */
+            let (_, core, sram) = r[st];
+            for lane in 0..16 {
+                let t = if lane < board.perf_tables { lane } else { 0 };
+                put_u32(hw, 0x1124 + (st * 16 + lane) * 4, core[t]);
+                put_u32(hw, 0x1524 + (st * 16 + lane) * 4, sram[t]);
+            }
+            continue;
         }
         let v0 = opp.volt_mv[idx];
         let s0 = opp.sram_mv[idx].max(v0).max(720);
@@ -932,6 +965,12 @@ fn populate_m5_hwdata(
         for &off in &[0x0a18usize, 0x0ad0, 0x44a4, 0x44a8, 0x44ac, 0x45e4] {
             put_u32(p, off, max_pwr);
         }
+        for &off in &[0x09f4usize, 0x45e0] {
+            put_u32(p, off, board.max_power_f32);
+        }
+        for &(off, val) in board.controller_words {
+            put_u32(p, off, val);
+        }
         put_u64(p, 0x8254, policy_state_va);
         put_u64(p, 0x11a1c, aon_ptd_va);
     }
@@ -942,11 +981,12 @@ fn populate_m5_hwdata(
     } else {
         0x0001_8244
     };
-    encode_m5_region_c(rc, n_states, max_pwr);
+    encode_m5_region_c(rc, n_states, max_pwr, board.idle_standby_us);
 }
 
-/// Encode the full M5 HAL300 RegionC policy/watchdog/power block (`0x1ca0` bytes).
-pub(crate) fn encode_m5_region_c(rc: &mut [u8], n_states: u32, max_pwr: u32) {
+/// Encode the full M5 HAL300 RegionC policy/watchdog/power block (`0x1ca0` bytes), with the
+/// board's idle standby timer (us).
+pub(crate) fn encode_m5_region_c(rc: &mut [u8], n_states: u32, max_pwr: u32, idle_standby_us: u32) {
     if rc.len() < 0x1ca0 {
         return;
     }
@@ -1036,7 +1076,7 @@ pub(crate) fn encode_m5_region_c(rc: &mut [u8], n_states: u32, max_pwr: u32) {
     put_u32(rc, 0x008c, n_states * 100);
     put_u32(rc, 0x0090, n_states * 100);
     put_u32(rc, 0x009c, (n_states + 1) * 100);
-    put_u32(rc, 0x07c8, 3500); /* J714 idle standby us */
+    put_u32(rc, 0x07c8, idle_standby_us); /* the board's idle standby, us (J714: 3500) */
     put_u32(rc, 0x07e4, 0x3f19_999a);
     put_u32(rc, 0x1c30, 250);
     const FW_UTIL: [u8; 32] = [

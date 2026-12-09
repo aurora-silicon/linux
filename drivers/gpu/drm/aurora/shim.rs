@@ -123,6 +123,7 @@ extern "C" {
     fn aurora_shim_tlbi_vmalle1os();
     fn aurora_shim_tlbi_aside1os(asid: u32);
     fn aurora_shim_tlbi_rvae1os_range(asid: u32, va: u64, size: u64);
+    fn aurora_shim_tlbi_pages(asid: u32, va: u64, size: u64);
     fn aurora_shim_zero_wc(ptr: *mut c_void, len: usize);
     fn aurora_shim_mbox_get(dev: *mut bindings::device, idx: c_int) -> *mut AppleMbox;
     fn aurora_shim_mbox_start_cpu(mbox: *mut AppleMbox) -> c_int;
@@ -159,6 +160,16 @@ extern "C" {
         volt1_mv: *mut u32,
         sram_floor_mv_out: *mut u32,
         lanes_out: *mut u32,
+        max_count: usize,
+    ) -> c_int;
+    fn aurora_shim_of_read_opp_cells(
+        dev: *mut bindings::device,
+        hz: *mut u64,
+        core_uv: *mut u32,
+        sram_uv: *mut u32,
+        cells: *mut u32,
+        sram_cells: *mut u32,
+        max_cells: usize,
         max_count: usize,
     ) -> c_int;
     fn aurora_shim_adt_read_gpu_opps(
@@ -639,6 +650,12 @@ pub(crate) fn tlbi_rvae1os_range(asid: u32, va: u64, size: u64) {
 }
 
 #[inline]
+pub(crate) fn tlbi_pages(asid: u32, va: u64, size: u64) {
+    // SAFETY: EL1 outer-shareable per-page TLB invalidation.
+    unsafe { aurora_shim_tlbi_pages(asid, va, size) };
+}
+
+#[inline]
 pub(crate) fn zero_region(ptr: *mut u8, len: usize, is_wb: bool) {
     if is_wb {
         // SAFETY: caller guarantees `[ptr, ptr + len)` is writable normal WB memory.
@@ -763,6 +780,43 @@ pub(crate) fn of_read_opps(
         (0, 1)
     } else {
         (n as usize, (lanes as usize).clamp(1, 2))
+    }
+}
+
+/// Every operating point of `dev`'s operating-points-v2 table with all its voltage cells, one
+/// row of `N` cells per entry; returns the entry count (`ENODEV` without a table, `EINVAL` for a
+/// malformed entry or more than `N` cells or than the slices hold).
+pub(crate) fn of_read_opp_cells<const N: usize>(
+    dev: *mut bindings::device,
+    hz: &mut [u64],
+    core_uv: &mut [[u32; N]],
+    sram_uv: &mut [[u32; N]],
+    cells: &mut [u32],
+    sram_cells: &mut [u32],
+) -> Result<usize> {
+    let max_n = hz
+        .len()
+        .min(core_uv.len())
+        .min(sram_uv.len())
+        .min(cells.len())
+        .min(sram_cells.len());
+    // SAFETY: every slice holds `max_n` entries; `[[u32; N]]` is `max_n * N` contiguous `u32`s.
+    let n = unsafe {
+        aurora_shim_of_read_opp_cells(
+            dev,
+            hz.as_mut_ptr(),
+            core_uv.as_mut_ptr().cast::<u32>(),
+            sram_uv.as_mut_ptr().cast::<u32>(),
+            cells.as_mut_ptr(),
+            sram_cells.as_mut_ptr(),
+            N,
+            max_n,
+        )
+    };
+    if n < 0 {
+        Err(Error::from_errno(n))
+    } else {
+        Ok(n as usize)
     }
 }
 

@@ -21,8 +21,7 @@ use crate::chip::{ChipSpec, DEFAULT_RING_BYTES, MAX_RING_BYTES, MIN_RING_BYTES, 
 use crate::cmd::{
     self, ClassicGeometry, ClassicPassRefs, ClassicRenderRefs, ComputeEncodeParams,
     SksmComputeArgs, SksmRenderArgs, SKSM_G17P_COMPUTE_BLOCKS, SKSM_G17P_RENDER_BLOCKS,
-    SKSM_ITEM_RING_ENTRIES, SKSM_M5_RENDER_BLOCKS, SKSM_M5_RENDER_BLOCK_BYTES,
-    SKSM_M5_RENDER_DIR_ENTRIES, SKSM_PB_FIRST_SCENE, SKSM_PB_SCENES,
+    SKSM_ITEM_RING_ENTRIES, SKSM_M5_RENDER_POOL_BYTES, SKSM_PB_FIRST_SCENE, SKSM_PB_SCENES,
 };
 use crate::driver::AuroraDrmDevice;
 use crate::fence::{StampSlot, TimestampWrite};
@@ -400,9 +399,22 @@ impl SksmComputeLayout {
         }
     }
 
+    /// Bytes of the operand-state object: the board's on M5 (`M5Board::operand`).
+    #[inline]
+    fn operand_bytes(&self) -> u64 {
+        if self.is_m5 {
+            crate::chip::m5_board().operand.size
+        } else {
+            0x14000
+        }
+    }
+
+    /// The USC pool follows the operand object, from the next MiB: `+0x10_0000` on the M5 Pro
+    /// and G17P, `+0x20_0000` on the M5 Max, whose operand state is 0x80000 bytes.
     #[inline]
     fn pool(&self) -> SksmPoolLayout {
-        SksmPoolLayout::new(self.is_m5, false, self.user_base + 0x0010_0000)
+        let off = (0x000a_0000 + self.operand_bytes() + 0xf_ffff) & !0xf_ffff;
+        SksmPoolLayout::new(self.is_m5, false, self.user_base + off)
     }
 
     /// `(gva, bytes)` of `obj`.
@@ -415,10 +427,7 @@ impl SksmComputeLayout {
             ),
             CompObj::Preempt => (self.user_base + 0x0008_0000, 0x4000),
             CompObj::Usage => (self.user_base + 0x0009_0000, PAGE_SIZE as u64),
-            CompObj::Operand => (
-                self.user_base + 0x000a_0000,
-                if self.is_m5 { 0x44000 } else { 0x14000 },
-            ),
+            CompObj::Operand => (self.user_base + 0x000a_0000, self.operand_bytes()),
             CompObj::Pool => {
                 let p = self.pool();
                 (p.gva, p.total as u64)
@@ -642,6 +651,8 @@ pub(crate) struct SksmPoolLayout {
     is_m5: bool,
     is_render: bool,
     gva: u64,
+    /// M5: directory entries (4 KiB pages) of the board's inventory.
+    dir_entries: u32,
     pub(crate) blocks: usize,
     pub(crate) blk_bytes: usize,
     pub(crate) table_bytes: usize,
@@ -656,14 +667,16 @@ const G17P_POOL_BLOCK_BYTES: usize = 0x10_0000;
 impl SksmPoolLayout {
     pub(crate) fn new(is_m5: bool, is_render: bool, gva: u64) -> Self {
         if is_m5 {
-            /* G17S pools use g17s_render_blocks geometry; a compute pool starts with the stock
-             * default of 8 blocks (32 MiB) and grows to its queue's plans (`grow_m5_pool`). */
+            /* G17S pools use g17s_render_blocks geometry in the board's blocks; a compute pool
+             * starts with the stock default of 32 MiB (eight M5 Pro blocks) and grows to its
+             * queue's plans (`grow_m5_pool`). */
+            let board = crate::chip::m5_board();
             let blocks = if is_render {
-                SKSM_M5_RENDER_BLOCKS
+                SKSM_M5_RENDER_POOL_BYTES / board.block_bytes()
             } else {
-                resources::DEFAULT_POOL_BLOCKS
+                resources::default_pool_blocks(board)
             };
-            Self::m5_with_blocks(is_render, gva, blocks)
+            Self::m5_with_blocks(board, is_render, gva, blocks)
         } else {
             let blocks = if is_render {
                 SKSM_G17P_RENDER_BLOCKS
@@ -675,6 +688,7 @@ impl SksmPoolLayout {
                 is_m5,
                 is_render,
                 gva,
+                dir_entries: 0,
                 blocks,
                 blk_bytes: G17P_POOL_BLOCK_BYTES,
                 table_bytes,
@@ -683,24 +697,33 @@ impl SksmPoolLayout {
         }
     }
 
-    /// An M5 (G17S) pool of `blocks` blocks at `gva`: the directory over the whole address
-    /// inventory, one page of block list, then the blocks (stock `PoolGeometry::g17s`).
-    pub(crate) const fn m5_with_blocks(is_render: bool, gva: u64, blocks: usize) -> Self {
-        let table_bytes = Self::m5_dir_bytes() + PAGE_SIZE;
+    /// An M5 (G17S) pool of `blocks` of `board`'s blocks at `gva`: the directory over the
+    /// board's whole address inventory, one page of block list, then the blocks (stock
+    /// `PoolGeometry::g17s`).
+    pub(crate) const fn m5_with_blocks(
+        board: &crate::chip::M5Board,
+        is_render: bool,
+        gva: u64,
+        blocks: usize,
+    ) -> Self {
+        let dir_entries = board.dir_entries();
+        let blk_bytes = board.block_bytes();
+        let table_bytes = (dir_entries as usize) * 8 + PAGE_SIZE;
         Self {
             is_m5: true,
             is_render,
             gva,
+            dir_entries,
             blocks,
-            blk_bytes: SKSM_M5_RENDER_BLOCK_BYTES,
+            blk_bytes,
             table_bytes,
-            total: table_bytes + blocks * SKSM_M5_RENDER_BLOCK_BYTES,
+            total: table_bytes + blocks * blk_bytes,
         }
     }
 
     #[inline]
-    const fn m5_dir_bytes() -> usize {
-        (SKSM_M5_RENDER_DIR_ENTRIES as usize) * 8
+    const fn m5_dir_bytes(&self) -> usize {
+        (self.dir_entries as usize) * 8
     }
 
     /// Write the pool's page tables (all of `[0, table_bytes)`) into `bo` as a fresh pool
@@ -723,7 +746,7 @@ impl SksmPoolLayout {
         let blocks_gva = self.gva + self.table_bytes as u64;
         if self.is_m5 {
             /* Per-page directory, then the freelist page of packed 8-byte raw block VAs. */
-            let dir_bytes = Self::m5_dir_bytes();
+            let dir_bytes = self.m5_dir_bytes();
             let pages_per_blk = self.blk_bytes / 0x1000;
             for blk in 0..self.blocks {
                 let bva = blocks_gva + (blk as u64) * (self.blk_bytes as u64);
@@ -753,7 +776,7 @@ impl SksmPoolLayout {
     /// Encode the pool's FreeList control/state and install it in firmware slot `fl_slot`.
     fn install(&self, fw: &Firmware, fl_slot: u32, fl_ctrl: &FwObj, fl_state: &FwObj) {
         if self.is_m5 {
-            let freelist_gva = self.gva + Self::m5_dir_bytes() as u64;
+            let freelist_gva = self.gva + self.m5_dir_bytes() as u64;
             // SAFETY: `fl_ctrl` & `fl_state` are 16 KiB coherent DMA pages.
             unsafe {
                 let cs = core::slice::from_raw_parts_mut(fl_ctrl.cpu, 0x100);
@@ -764,7 +787,7 @@ impl SksmPoolLayout {
                     freelist_gva,
                     fl_state.gpu_va,
                     self.blocks as u32,
-                    SKSM_M5_RENDER_DIR_ENTRIES,
+                    self.dir_entries,
                     self.blk_bytes,
                     PAGE_SIZE,
                     self.is_render,
@@ -778,7 +801,7 @@ impl SksmPoolLayout {
                 self.gva,
                 freelist_gva,
                 self.blocks,
-                SKSM_M5_RENDER_DIR_ENTRIES,
+                self.dir_entries,
                 self.blk_bytes,
                 PAGE_SIZE,
                 true, /* G17S block descriptor format */
@@ -829,7 +852,7 @@ impl SksmPoolLayout {
         fl_state: &FwObj,
         completed: [u8; 8],
     ) {
-        let freelist_gva = self.gva + Self::m5_dir_bytes() as u64;
+        let freelist_gva = self.gva + self.m5_dir_bytes() as u64;
         // SAFETY: `fl_ctrl` is a 16 KiB coherent DMA page; only its first 0x100 bytes are used.
         unsafe {
             let cs = core::slice::from_raw_parts_mut(fl_ctrl.cpu, 0x100);
@@ -840,7 +863,7 @@ impl SksmPoolLayout {
                 freelist_gva,
                 fl_state.gpu_va,
                 self.blocks as u32,
-                SKSM_M5_RENDER_DIR_ENTRIES,
+                self.dir_entries,
                 self.blk_bytes,
                 PAGE_SIZE,
                 self.is_render,
@@ -853,7 +876,7 @@ impl SksmPoolLayout {
             self.gva,
             freelist_gva,
             self.blocks,
-            SKSM_M5_RENDER_DIR_ENTRIES,
+            self.dir_entries,
             self.blk_bytes,
             PAGE_SIZE,
             true, /* G17S block descriptor format */
@@ -1705,7 +1728,8 @@ impl SksmComputeGraph {
             Some(p) if p.obj.gva == slot => slot + M5_COMPUTE_POOL_HALF_BYTES,
             _ => slot,
         };
-        let pool = SksmPoolLayout::m5_with_blocks(false, gva, geometry.blocks);
+        let pool =
+            SksmPoolLayout::m5_with_blocks(crate::chip::m5_board(), false, gva, geometry.blocks);
         if pool.total != geometry.backing_bytes()? {
             return Err(EINVAL);
         }

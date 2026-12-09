@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! Chip specifications for the GPUs the driver probes (M3 Pro, M4, A18 Pro, M5 Pro),
+//! Chip specifications for the GPUs the driver probes (M3 Pro, M4, A18 Pro, M5 Pro, M5 Max),
 //! live SGX MMIO topology discovery, DT OPP loading, and lockless GPU clock.
 
 use crate::regs;
 use crate::shim;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use kernel::bindings;
 use kernel::uapi;
 
@@ -119,6 +120,230 @@ pub(crate) struct ChipSpec {
     pub(crate) default_sgx_phys: u64,
     pub(crate) mmio: &'static MmioProfile,
     pub(crate) aon_ptd_records: &'static [[u32; 3]],
+    /// The T6050 board of an M5 HAL300 spec.
+    pub(crate) m5: Option<&'static M5Board>,
+}
+
+/// A compute queue's operand-state buffer on one T6050 board (stock drm/asahi
+/// `g17/fw/compute.rs` `OperandState`): one preemption bank of 0x1800 bytes per core slot, the
+/// offset of the per-cluster tails, and the buffer's size.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct M5Operand {
+    pub(crate) bank: u64,
+    pub(crate) tail: u64,
+    pub(crate) size: u64,
+}
+
+/// A main-domain performance state: MHz, then core and SRAM mV of each voltage table (stock
+/// `g17/fw/m5/initdata.rs` `M5PerfState`, here with the four tables of the largest board this
+/// driver binds).
+pub(crate) type M5PerfState = (u32, [u32; M5_PERF_TABLES], [u32; M5_PERF_TABLES]);
+/// Voltage tables an [`M5PerfState`] holds.
+pub(crate) const M5_PERF_TABLES: usize = 4;
+
+/// What the M5 HAL300 InitData and command encoders take per T6050 board. Every value is stock
+/// drm/asahi's for that board: `hw/t6050.rs` (`CONFIG`, `CONFIG_MAX`) and
+/// `g17/fw/m5/initdata.rs` (`J714`, `J716C`), at the lines cited.
+#[derive(Debug)]
+pub(crate) struct M5Board {
+    /// The board stock names the values after.
+    pub(crate) board: &'static str,
+    /// GPU variant field of the SGX ID version register (bits 23:16) and dies (ID counts
+    /// bits 19:16) that select the board (stock `hw/t6050.rs` `config`).
+    pub(crate) id_variant: u32,
+    pub(crate) num_dies: u32,
+    /// GPU clusters and core slots (all clusters' cores, fused-off ones included).
+    pub(crate) clusters: u32,
+    pub(crate) gpu_cores: u32,
+    /// The core type and firmware revision the HW data names.
+    pub(crate) core_revision: (u32, u32),
+    /// Voltage tables of the main GPU domain's operating points.
+    pub(crate) perf_tables: usize,
+    /// The board's main-domain states, which take the boot loader's voltages where it filled
+    /// the DT operating points (stock `M5PerfRows::with_loader_voltages`). `None` keeps the
+    /// two-lane DT reading the M5 Pro has always run with.
+    pub(crate) perf_states: Option<&'static [M5PerfState; 14]>,
+    /// The smallest parameter buffer, bytes.
+    pub(crate) min_parameter_buffer: u32,
+    /// Render block size and private-memory address inventory of the board's pools, bytes.
+    pub(crate) render_pool: (usize, u64),
+    /// Region C's idle standby timer, us.
+    pub(crate) idle_standby_us: u32,
+    /// Active memory cache controller mask where it differs from the template's 0xf.
+    pub(crate) mcc_mask: Option<u64>,
+    /// The two topology words (HW data +0x100c, +0x1048) where the board sets them.
+    pub(crate) topology_words: Option<(u32, u32)>,
+    /// The compute operand-state layout.
+    pub(crate) operand: M5Operand,
+    /// Whether the UAT invalidates a range one page at a time (`tlbi vae1os`) instead of with
+    /// range operations (stock `UatQuirks::page_tlbi`).
+    pub(crate) page_tlbi: bool,
+    /// The calibrated maximum power as an IEEE single (policy +0x9f4 and +0x45e0); the integer
+    /// maximum is `ChipSpec::max_power_budget`.
+    pub(crate) max_power_f32: u32,
+    /// The board's power-policy controller words over the J714 defaults, at their 26A428
+    /// policy offsets.
+    pub(crate) controller_words: &'static [(usize, u32)],
+}
+
+impl M5Board {
+    /// Render block size, bytes.
+    #[inline]
+    pub(crate) const fn block_bytes(&self) -> usize {
+        self.render_pool.0
+    }
+
+    /// Directory entries (4 KiB pages) of every pool: the board inventory, capped at what the
+    /// ring addressing allows and rounded down to whole blocks (stock `pool.rs`
+    /// `PoolGeometry::g17s`).
+    #[inline]
+    pub(crate) const fn dir_entries(&self) -> u32 {
+        let max = crate::resources::RING_MAX_PAGES << 12;
+        let inventory = if self.render_pool.1 < max {
+            self.render_pool.1
+        } else {
+            max
+        };
+        ((inventory & !(self.render_pool.0 as u64 - 1)) >> 12) as u32
+    }
+}
+
+/// The two-cluster operand state (stock `g17/fw/compute.rs:223` `OperandState::TWO_BY_TEN`).
+const OPERAND_TWO_BY_TEN: M5Operand = M5Operand {
+    bank: 0x1e000,
+    tail: 0x3d800,
+    size: 0x44000,
+};
+/// The four-cluster operand state (stock `g17/fw/compute.rs:232` `OperandState::FOUR_BY_TEN`).
+const OPERAND_FOUR_BY_TEN: M5Operand = M5Operand {
+    bank: 0x3c000,
+    tail: 0x7a800,
+    size: 0x80000,
+};
+
+/// M5 Pro: two clusters of ten cores (stock `g17/fw/m5/initdata.rs:2968` `J714`, `hw/t6050.rs:11`
+/// `CONFIG`). The values the driver has always given the M5 Pro.
+pub(crate) static M5_J714: M5Board = M5Board {
+    board: "J714",
+    id_variant: 3,
+    num_dies: 1,
+    clusters: 2,
+    gpu_cores: 20,
+    core_revision: (0x18, 4),
+    perf_tables: 2,
+    perf_states: None,
+    min_parameter_buffer: 0x0020_0000,
+    render_pool: (0x40_0000, 1 << 32),
+    idle_standby_us: 3500,
+    mcc_mask: None,
+    topology_words: None,
+    operand: OPERAND_TWO_BY_TEN,
+    page_tlbi: false,
+    max_power_f32: 0x47c1_2200,
+    controller_words: &[],
+};
+
+/// J716c ADT perf-states / perf-states-sram: four tables (0 == 3, 1 == 2) (stock
+/// `g17/fw/m5/initdata.rs:3704` `J716C_GPU_PERF_STATES`).
+#[rustfmt::skip]
+static J716C_GPU_PERF_STATES: [M5PerfState; 14] = [
+    (0, [125, 125, 125, 125], [775, 775, 775, 775]),
+    (338, [635, 635, 635, 635], [775, 775, 775, 775]),
+    (486, [655, 640, 640, 655], [775, 775, 775, 775]),
+    (636, [680, 665, 665, 680], [775, 775, 775, 775]),
+    (796, [730, 715, 715, 730], [775, 775, 775, 775]),
+    (888, [740, 725, 725, 740], [775, 775, 775, 775]),
+    (988, [775, 760, 760, 775], [775, 775, 775, 775]),
+    (1084, [785, 785, 785, 785], [785, 785, 785, 785]),
+    (1182, [805, 810, 810, 805], [805, 810, 810, 805]),
+    (1278, [840, 840, 840, 840], [840, 840, 840, 840]),
+    (1374, [875, 865, 865, 875], [875, 865, 865, 875]),
+    (1470, [920, 905, 905, 920], [920, 905, 905, 920]),
+    (1578, [995, 980, 980, 995], [995, 980, 980, 995]),
+    (1620, [1015, 1015, 1015, 1015], [1015, 1015, 1015, 1015]),
+];
+
+/// M5 Max: four clusters of ten cores (stock `g17/fw/m5/initdata.rs:3003` `J716C`,
+/// `hw/t6050.rs:154` `CONFIG_MAX`).
+pub(crate) static M5_J716C: M5Board = M5Board {
+    board: "J716C",
+    id_variant: 4,
+    num_dies: 1,
+    clusters: 4,
+    gpu_cores: 40,
+    core_revision: (0x19, 4),
+    perf_tables: 4,
+    perf_states: Some(&J716C_GPU_PERF_STATES),
+    min_parameter_buffer: 0x0030_0000,
+    render_pool: (0x80_0000, 1 << 33),
+    /* `idle_standby_us: None`: the image's 1500 us (initdata.rs:2939). */
+    idle_standby_us: 1500,
+    /* The ADT GPU node's active-mcc-bit-vector: eight memory cache controllers. */
+    mcc_mask: Some(0xff),
+    topology_words: Some((16, 40)),
+    operand: OPERAND_FOUR_BY_TEN,
+    /* `uat_quirks: CONFIG_ULTRA.uat_quirks` (hw/t6050.rs:177, page_tlbi: true at :345). */
+    page_tlbi: true,
+    max_power_f32: 0x483f_8080,
+    /* `encode_m5_policy_controller_defaults_j716c` (initdata.rs:4712): the J714 defaults with
+     * the reference part's leakage (clusters 0-3, base, AFR) and its AON PTD found masks. */
+    controller_words: &[
+        (0x121b0, 0x4524_9000),
+        (0x121b4, 0x451f_9000),
+        (0x121b8, 0x451f_9000),
+        (0x121bc, 0x4524_9000),
+        (0x12230, 0x434d_8000),
+        (0x12234, 0x434d_8000),
+        (0x12238, 0x434d_8000),
+        (0x1223c, 0x434d_8000),
+        (0x12280, 0x44b1_8000),
+        (0x11a64, 3),
+        (0x11a74, 1),
+    ],
+};
+
+const _: () = {
+    /* One compute operand bank holds 0x1800 bytes per core slot (stock hw/t6050.rs:431). */
+    assert!(M5_J714.operand.bank == M5_J714.gpu_cores as u64 * 0x1800);
+    assert!(M5_J716C.operand.bank == M5_J716C.gpu_cores as u64 * 0x1800);
+    /* The minimum parameter buffer is `32 + 16 x clusters` pages of 32 KiB (stock
+     * initdata.rs:3254, m5/target.rs `min_parameter_buffer_pages`). */
+    assert!(M5_J714.min_parameter_buffer == (32 + 16 * M5_J714.clusters) << 15);
+    assert!(M5_J716C.min_parameter_buffer == (32 + 16 * M5_J716C.clusters) << 15);
+    /* The M5 Pro's pools: 4 MiB blocks over a 4 GiB inventory (an 8 MiB directory). */
+    assert!(M5_J714.block_bytes() == 0x40_0000 && M5_J714.dir_entries() == 0x10_0000);
+    assert!(M5_J716C.block_bytes() == 0x80_0000 && M5_J716C.dir_entries() == 0x20_0000);
+};
+
+/// The boards of `CHIPS`' M5 specs, in the order [`select_m5_board`] indexes them.
+static M5_BOARDS: [&M5Board; 2] = [&M5_J714, &M5_J716C];
+/// Index into `M5_BOARDS` of the probed GPU's board (stock `pool::select_render_pool` keeps the
+/// probed board's pool geometry the same way). The J714 until a probe selects another.
+static M5_BOARD: AtomicUsize = AtomicUsize::new(0);
+
+/// The probed M5 GPU's board, whose pool geometry and operand layout the queue code uses.
+#[inline]
+pub(crate) fn m5_board() -> &'static M5Board {
+    M5_BOARDS[M5_BOARD.load(Ordering::Relaxed).min(M5_BOARDS.len() - 1)]
+}
+
+/// The operand state of the T6050 board with `clusters` clusters (stock `CoreLayout::
+/// operand_state`), the M5 Pro's for any other count.
+pub(crate) fn m5_operand(clusters: u32) -> M5Operand {
+    M5_BOARDS
+        .iter()
+        .find(|b| b.clusters == clusters)
+        .map_or(M5_J714.operand, |b| b.operand)
+}
+
+/// Make `spec`'s board the one [`m5_board`] returns. Called once, at probe, before any queue
+/// exists.
+pub(crate) fn select_m5_board(spec: &ChipSpec) {
+    if let Some(board) = spec.m5 {
+        if let Some(i) = M5_BOARDS.iter().position(|b| core::ptr::eq(*b, board)) {
+            M5_BOARD.store(i, Ordering::Relaxed);
+        }
+    }
 }
 
 impl ChipSpec {
@@ -327,11 +552,36 @@ static MMIO_PROFILE_G17S: MmioProfile = MmioProfile {
     empty_rw_mask: 0,
 };
 
+/// J714's windows with all eight AMCCs in slot 3 and four instances, one per cluster, in slots
+/// 20 and 24, where J714 has two at the same stride (stock `g17/fw/m5/initdata.rs:3856`
+/// `J716C_REGISTER_WINDOW_SPECS`).
+static MMIO_G17C_WINS: [MmioWin; 30] = {
+    let mut wins = MMIO_G17S_WINS;
+    assert!(wins[1].slot == 3 && wins[11].slot == 20 && wins[14].slot == 24);
+    wins[1].instances = 8;
+    wins[11].instances = 4;
+    wins[14].instances = 4;
+    wins
+};
+static MMIO_PROFILE_G17C: MmioProfile = MmioProfile {
+    windows: &MMIO_G17C_WINS,
+    max_slots: 60,
+    force_rw_pte: true,
+    empty_rw_mask: 0,
+};
+
 static AON_PTD_EMPTY: [[u32; 3]; 0] = [];
 static AON_PTD_G17S: [[u32; 3]; 3] = [
     [0x6730_5452, 0x0079_0001, 0x0000_1401],
     [0x6731_5452, 0x00bc_0001, 0x0000_1401],
     [0x7230_5452, 0x00ce_0001, 0x0000_1401],
+];
+/// J716c's rows tagged RT0g, RT1g and RT0r (stock `g17/fw/m5/initdata.rs:1894`
+/// `J716C_AON_RECORDS`).
+static AON_PTD_G17C: [[u32; 3]; 3] = [
+    [0x6730_5452, 0x0058_0001, 0x0000_1401],
+    [0x6731_5452, 0x00a3_0001, 0x0000_1401],
+    [0x7230_5452, 0x00b8_0001, 0x0000_1401],
 ];
 
 #[allow(clippy::too_many_arguments)]
@@ -374,6 +624,7 @@ const fn classic_42(
         default_sgx_phys,
         mmio,
         aon_ptd_records: &AON_PTD_EMPTY,
+        m5: None,
     }
 }
 
@@ -394,6 +645,7 @@ const fn sksm_spec(
     default_sgx_phys: u64,
     mmio: &'static MmioProfile,
     aon_ptd_records: &'static [[u32; 3]],
+    m5: Option<&'static M5Board>,
 ) -> ChipSpec {
     ChipSpec {
         name,
@@ -421,10 +673,11 @@ const fn sksm_spec(
         default_sgx_phys,
         mmio,
         aon_ptd_records,
+        m5,
     }
 }
 
-pub(crate) static CHIPS: [ChipSpec; 4] = [
+pub(crate) static CHIPS: [ChipSpec; 5] = [
     classic_42(
         "Apple G15S (M3 Pro)",
         0x6030,
@@ -467,6 +720,7 @@ pub(crate) static CHIPS: [ChipSpec; 4] = [
         0x04_8000_0000,
         &MMIO_PROFILE_G17P,
         &AON_PTD_EMPTY,
+        None,
     ),
     sksm_spec(
         "Apple G17S (M5 Pro)",
@@ -489,11 +743,55 @@ pub(crate) static CHIPS: [ChipSpec; 4] = [
         0x23_0000_0000,
         &MMIO_PROFILE_G17S,
         &AON_PTD_G17S,
+        Some(&M5_J714),
+    ),
+    /* Every T6050 board has chip ID 0x6050; the ID registers tell them apart (`select_t6050`).
+     * GPU variant C and HAL generation 300 (stock hw/t6050.rs:153). */
+    sksm_spec(
+        "Apple G17C (M5 Max)",
+        0x6050,
+        17,
+        'C',
+        300,
+        TIER_HAL300,
+        CHIP_F_DUAL_ASC
+            | CHIP_F_RAY_TRAVERSAL
+            | CHIP_F_CLEAN_TABLES
+            | CHIP_F_M5_FW_PREP
+            | CHIP_F_SKSM_AWAIT_ACK
+            | CHIP_F_M5_COMPUTE_RESOURCES,
+        5,
+        62,
+        SPARSE_RO_OFFSET_G17,
+        0x40000,
+        /* MAXIMUM_POWER, 196098 mW (stock g17/fw/m5/initdata.rs:4715). */
+        196_098,
+        0x23_0000_0000,
+        &MMIO_PROFILE_G17C,
+        &AON_PTD_G17C,
+        Some(&M5_J716C),
     ),
 ];
 
+/// The first spec with `chip_id`: for 0x6050 the M5 Pro's, which [`select_t6050`] refines.
 pub(crate) fn lookup_by_id(chip_id: u32) -> Option<&'static ChipSpec> {
     CHIPS.iter().find(|c| c.chip_id == chip_id)
+}
+
+/// The T6050 spec whose board the SGX ID registers name (stock `hw/t6050.rs:439` `config`:
+/// family 0xb, then the ID variant and the die count). `None` for a variant with no board here.
+pub(crate) fn select_t6050(id_version: u32, id_counts: u32) -> Option<&'static ChipSpec> {
+    let family = (id_version >> 24) & 0xff;
+    let variant = (id_version >> 16) & 0xff;
+    let dies = (id_counts >> 16) & 0xf;
+    if family != 0xb {
+        return None;
+    }
+    CHIPS.iter().find(|c| {
+        c.chip_id == 0x6050
+            && c.m5
+                .is_some_and(|b| b.id_variant == variant && b.num_dies == dies)
+    })
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -724,9 +1022,162 @@ pub(crate) struct OppTable {
     pub(crate) aux_freq_mhz: [u32; 16],
     pub(crate) aux_volt0_mv: [u32; 16],
     pub(crate) aux_volt1_mv: [u32; 16],
+    /// The HW data's main-domain rows on a board with its own table (`OppTable::load_m5_rows`).
+    pub(crate) m5_rows: Option<M5PerfRows>,
+}
+
+/// Why the boot loader's operating points were not taken (stock `g17/fw/m5/initdata.rs`
+/// `LoaderOppError`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LoaderOppError {
+    /// The DT table is still the zero placeholders: no loader filled it.
+    NotFilled,
+    /// The table has the wrong number of states or voltage cells.
+    Shape,
+    /// The state's frequency is not the board's.
+    State(usize),
+    /// The state's voltage is not whole mV or is far from the board's.
+    Voltage(usize),
+}
+
+/// How far a loader voltage may lie from the board's table (stock `LOADER_VOLTAGE_SLACK_MV`).
+const LOADER_VOLTAGE_SLACK_MV: u32 = 50;
+
+fn loader_mv(uv: u32, board_mv: u32) -> Option<u32> {
+    let mv = uv / 1000;
+    (uv % 1000 == 0 && mv != 0 && mv.abs_diff(board_mv) <= LOADER_VOLTAGE_SLACK_MV).then_some(mv)
+}
+
+/// The main-domain performance rows the HW data carries on a board with its own table: the
+/// board's states, with this part's voltages where the loader filled the DT, and the outcome:
+/// how many states differ from the board's, or why the loader's were not taken.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct M5PerfRows {
+    pub(crate) states: [M5PerfState; 14],
+    pub(crate) loader: Result<usize, LoaderOppError>,
+}
+
+impl M5PerfRows {
+    /// Stock `M5PerfRows::with_loader_voltages` (main domain) over the loader table `hz`,
+    /// `core_uv`, `sram_uv` (one row of [`M5_PERF_TABLES`] cells per state) with `cells` and
+    /// `sram_cells` cells per state. Every frequency must be the board's: only voltages are per
+    /// part. Any mismatch keeps the board's table whole.
+    pub(crate) fn with_loader_voltages(
+        board: &M5Board,
+        table: &'static [M5PerfState; 14],
+        hz: &[u64],
+        core_uv: &[[u32; M5_PERF_TABLES]],
+        sram_uv: &[[u32; M5_PERF_TABLES]],
+        cells: &[u32],
+        sram_cells: &[u32],
+    ) -> Self {
+        let states = *table;
+        let unfilled = hz.iter().all(|&h| h == 0)
+            && core_uv.iter().chain(sram_uv).flatten().all(|&uv| uv == 0);
+        let loader = if unfilled {
+            Err(LoaderOppError::NotFilled)
+        } else {
+            Self::take(board, &states, hz, core_uv, sram_uv, cells, sram_cells)
+        };
+        match loader {
+            Ok((rows, changed)) => Self {
+                states: rows,
+                loader: Ok(changed),
+            },
+            Err(why) => Self {
+                states,
+                loader: Err(why),
+            },
+        }
+    }
+
+    fn take(
+        board: &M5Board,
+        table: &[M5PerfState; 14],
+        hz: &[u64],
+        core_uv: &[[u32; M5_PERF_TABLES]],
+        sram_uv: &[[u32; M5_PERF_TABLES]],
+        cells: &[u32],
+        sram_cells: &[u32],
+    ) -> Result<([M5PerfState; 14], usize), LoaderOppError> {
+        let mut rows = *table;
+        if hz.len() != rows.len()
+            || core_uv.len() != hz.len()
+            || sram_uv.len() != hz.len()
+            || cells.len() != hz.len()
+            || sram_cells.len() != hz.len()
+        {
+            return Err(LoaderOppError::Shape);
+        }
+        for (state, row) in rows.iter_mut().enumerate() {
+            if cells[state] as usize != board.perf_tables
+                || sram_cells[state] as usize != board.perf_tables
+            {
+                return Err(LoaderOppError::Shape);
+            }
+            if hz[state] != u64::from(row.0) * 1_000_000 {
+                return Err(LoaderOppError::State(state));
+            }
+            for t in 0..board.perf_tables {
+                row.1[t] =
+                    loader_mv(core_uv[state][t], row.1[t]).ok_or(LoaderOppError::Voltage(state))?;
+                row.2[t] =
+                    loader_mv(sram_uv[state][t], row.2[t]).ok_or(LoaderOppError::Voltage(state))?;
+            }
+        }
+        let changed = rows
+            .iter()
+            .zip(table.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        Ok((rows, changed))
+    }
 }
 
 impl OppTable {
+    /// On a board with its own performance table, the HW data's main-domain rows: the board's
+    /// states with the voltages the loader read from this part's ADT into the DT operating
+    /// points, when every state and cell checks out (stock `g17/initdata/m5.rs`
+    /// `m5_perf_rows`).
+    pub(crate) fn load_m5_rows(&mut self, dev: *mut bindings::device, board: &M5Board) {
+        let Some(table) = board.perf_states else {
+            return;
+        };
+        const MAX: usize = 16;
+        let mut hz = [0u64; MAX];
+        let mut core_uv = [[0u32; M5_PERF_TABLES]; MAX];
+        let mut sram_uv = [[0u32; M5_PERF_TABLES]; MAX];
+        let mut cells = [0u32; MAX];
+        let mut sram_cells = [0u32; MAX];
+        let rows = match shim::of_read_opp_cells(
+            dev,
+            &mut hz,
+            &mut core_uv,
+            &mut sram_uv,
+            &mut cells,
+            &mut sram_cells,
+        ) {
+            Ok(n) => M5PerfRows::with_loader_voltages(
+                board,
+                table,
+                &hz[..n],
+                &core_uv[..n],
+                &sram_uv[..n],
+                &cells[..n],
+                &sram_cells[..n],
+            ),
+            Err(e) => M5PerfRows {
+                states: *table,
+                loader: Err(if e == kernel::error::code::ENODEV {
+                    LoaderOppError::NotFilled
+                } else {
+                    LoaderOppError::Shape
+                }),
+            },
+        };
+        self.m5_rows = Some(rows);
+    }
+
     pub(crate) fn load(dev: *mut bindings::device, is_classic: bool, sram_floor_mv: u32) -> Self {
         const DEF_FREQ: [u32; 9] = [0, 338, 444, 618, 796, 924, 1056, 1200, 1380];
         const DEF_VOLT: [u32; 9] = [600, 600, 620, 650, 690, 730, 780, 840, 900];
@@ -747,6 +1198,7 @@ impl OppTable {
             aux_freq_mhz: [0; 16],
             aux_volt0_mv: [0; 16],
             aux_volt1_mv: [0; 16],
+            m5_rows: None,
         };
 
         /* Classic 27.2 (G15/G16): prefer preserved bootloader ADT `/arm-io/sgx` first so

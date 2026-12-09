@@ -18,7 +18,7 @@
 use kernel::prelude::*;
 use kernel::uapi;
 
-use crate::cmd::{SKSM_M5_RENDER_BLOCK_BYTES, SKSM_M5_RENDER_DIR_ENTRIES};
+use crate::chip::M5Board;
 
 /// Configured G17S context storage per enabled core (stock `M5Policy::new` `CONTEXT_FLOOR`).
 const CONTEXT_FLOOR: u32 = 96;
@@ -34,30 +34,25 @@ pub(crate) const DEFAULT_RESOURCE_CONTROL: u64 = 0x54b;
 const RESOURCE_POLICY_LOW: u64 = 0x0040_0020;
 /// Resource-policy word of a dispatch without a plan (stock `plan.map_or(0xf5_0040_0020, ..)`).
 pub(crate) const DEFAULT_RESOURCE_POLICY: u64 = 0xf5_0040_0020;
-/// Blocks of a compute pool built without a plan (stock `compute_m5`: `PoolGeometry::g17s(8)`).
-pub(crate) const DEFAULT_POOL_BLOCKS: usize = 8;
+/// Bytes of a compute pool built without a plan: stock `compute_m5`'s `PoolGeometry::g17s(8)`
+/// on the M5 Pro, eight 4 MiB blocks. A board with larger blocks holds the same bytes in fewer
+/// ([`default_pool_blocks`]): eight of them and their directory would not fit a queue's 64 MiB
+/// window. A planned pool grows to what its dispatches need.
+pub(crate) const DEFAULT_POOL_BYTES: usize = 8 * 0x40_0000;
+
+/// Blocks of a compute pool built without a plan on `board`.
+pub(crate) const fn default_pool_blocks(board: &M5Board) -> usize {
+    DEFAULT_POOL_BYTES / board.block_bytes()
+}
 /// Largest private-memory directory the ring addressing allows, in 4 KiB pages (stock
 /// `pool.rs` `RING_MAX_PAGES`).
-const RING_MAX_PAGES: u64 = 0x3ff800;
+pub(crate) const RING_MAX_PAGES: u64 = 0x3ff800;
 /// GPU page of the directory and block-list allocations (stock `pool.rs` `GPU_PAGE`).
 const GPU_PAGE: usize = 0x4000;
-/// Board private-memory address inventory: the directory covers it, not the physical
-/// allocation (stock J714 `render_pool.1`).
-const POOL_INVENTORY_BYTES: u64 = (SKSM_M5_RENDER_DIR_ENTRIES as u64) << 12;
-
 const _: () = {
-    // The directory the driver installs for every M5 pool is the one stock derives from the
-    // board inventory (`PoolGeometry::g17s`).
-    let capped = if POOL_INVENTORY_BYTES < RING_MAX_PAGES << 12 {
-        POOL_INVENTORY_BYTES
-    } else {
-        RING_MAX_PAGES << 12
-    };
-    assert!(
-        (capped & !(SKSM_M5_RENDER_BLOCK_BYTES as u64 - 1)) >> 12
-            == SKSM_M5_RENDER_DIR_ENTRIES as u64
-    );
-    assert!(SKSM_M5_RENDER_BLOCK_BYTES.is_power_of_two());
+    assert!(crate::chip::M5_J714.block_bytes().is_power_of_two());
+    assert!(crate::chip::M5_J716C.block_bytes().is_power_of_two());
+    assert!(DEFAULT_POOL_BYTES % crate::chip::M5_J716C.block_bytes() == 0);
     assert!(core::mem::size_of::<uapi::drm_aurora_compute_program>() == 32);
     assert!(core::mem::size_of::<uapi::drm_aurora_sub_resources>() == 24);
 };
@@ -294,10 +289,12 @@ struct Budget {
     active_cores: u32,
     constant_pages: u32,
     active_kicks: u32,
+    /// The board's block size, which pools are sized in.
+    block: u64,
 }
 
 impl Budget {
-    fn new(core_masks: &[u64], ptc_floor: u32, active_kicks: u32) -> Result<Self> {
+    fn new(board: &M5Board, core_masks: &[u64], ptc_floor: u32, active_kicks: u32) -> Result<Self> {
         let mut active_cores = 0u32;
         let mut cluster_cores = 0u32;
         for mask in core_masks {
@@ -317,6 +314,7 @@ impl Budget {
             active_cores,
             constant_pages,
             active_kicks,
+            block: board.block_bytes() as u64,
         })
     }
 
@@ -338,8 +336,8 @@ impl Budget {
             let base = add(base, execution)?.checked_sub(reserved).ok_or(EINVAL)?;
             add(add(base, constant)?, per_kick)
         };
-        let ideal = aligned(size(request.ideal_bytes)?)?;
-        let minimum = aligned(size(request.minimum_bytes)?.min(ideal))?;
+        let ideal = aligned(size(request.ideal_bytes)?, self.block)?;
+        let minimum = aligned(size(request.minimum_bytes)?.min(ideal), self.block)?;
         if minimum == 0 || minimum > ideal {
             return Err(EINVAL);
         }
@@ -347,8 +345,7 @@ impl Budget {
     }
 }
 
-fn aligned(bytes: u64) -> Result<u64> {
-    let block = SKSM_M5_RENDER_BLOCK_BYTES as u64;
+fn aligned(bytes: u64, block: u64) -> Result<u64> {
     Ok(add(bytes, block - 1)? & !(block - 1))
 }
 
@@ -364,6 +361,8 @@ fn round_page(bytes: usize) -> Result<usize> {
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(crate) struct PoolGeometry {
     pub(crate) blocks: usize,
+    /// The board's block size (stock `render_block_bytes()`).
+    pub(crate) block_bytes: usize,
     pub(crate) directory_entries: u32,
     pub(crate) pages: u32,
     pub(crate) directory_bytes: usize,
@@ -371,10 +370,13 @@ pub(crate) struct PoolGeometry {
 }
 
 impl PoolGeometry {
-    pub(crate) fn g17s(blocks: usize) -> Result<Self> {
-        let directory_entries = SKSM_M5_RENDER_DIR_ENTRIES;
+    /// `blocks` of `board`'s blocks over its inventory (stock `PoolGeometry::g17s` with the
+    /// board's `render_pool`).
+    pub(crate) fn g17s(board: &M5Board, blocks: usize) -> Result<Self> {
+        let directory_entries = board.dir_entries();
+        let block_bytes = board.block_bytes();
         let pages = blocks
-            .checked_mul(SKSM_M5_RENDER_BLOCK_BYTES / 0x1000)
+            .checked_mul(block_bytes / 0x1000)
             .and_then(|n| u32::try_from(n).ok())
             .ok_or(EINVAL)?;
         if blocks == 0 || pages > directory_entries {
@@ -388,6 +390,7 @@ impl PoolGeometry {
         }
         Ok(Self {
             blocks,
+            block_bytes,
             directory_entries,
             pages,
             directory_bytes,
@@ -398,7 +401,7 @@ impl PoolGeometry {
     /// Bytes of one backing holding the directory, the block list and every block.
     pub(crate) fn backing_bytes(&self) -> Result<usize> {
         self.blocks
-            .checked_mul(SKSM_M5_RENDER_BLOCK_BYTES)
+            .checked_mul(self.block_bytes)
             .and_then(|n| n.checked_add(self.directory_bytes))
             .and_then(|n| n.checked_add(self.freelist_bytes))
             .ok_or(EINVAL)
@@ -430,21 +433,27 @@ impl ComputePlan {
 /// Frozen device topology and queue policy (stock `M5Policy`, compute half). No allocation.
 #[derive(Clone, Copy)]
 pub(crate) struct ComputePolicy {
+    board: &'static M5Board,
     demand: ComputeDemand,
     budgets: [Budget; 2],
 }
 
 impl ComputePolicy {
     /// `core_masks` holds the enabled cores of each physical cluster (from the SGX core-mask
-    /// registers); `cores_per_cluster` is the nominal count.
-    pub(crate) fn new(core_masks: &[u64], cores_per_cluster: u32) -> Result<Self> {
+    /// registers); `cores_per_cluster` is the nominal count. Pools are sized in `board`'s blocks.
+    pub(crate) fn new(
+        board: &'static M5Board,
+        core_masks: &[u64],
+        cores_per_cluster: u32,
+    ) -> Result<Self> {
         let clusters = u32::try_from(core_masks.len()).map_err(|_| EINVAL)?;
         let nominal = cores_per_cluster.checked_mul(clusters).ok_or(EINVAL)?;
         Ok(Self {
+            board,
             demand: ComputeDemand::new(core_masks, nominal, CONTEXT_FLOOR)?,
             budgets: [
-                Budget::new(core_masks, CONTEXT_FLOOR, 3)?,
-                Budget::new(core_masks, CONTEXT_FLOOR, 2)?,
+                Budget::new(board, core_masks, CONTEXT_FLOOR, 3)?,
+                Budget::new(board, core_masks, CONTEXT_FLOOR, 2)?,
             ],
         })
     }
@@ -463,15 +472,15 @@ impl ComputePolicy {
             _ => return Err(EINVAL),
         };
         let (minimum_bytes, ideal_bytes) = budget.sizes(demand.requirements()?)?;
-        if ideal_bytes % SKSM_M5_RENDER_BLOCK_BYTES as u64 != 0 {
+        let block = self.board.block_bytes() as u64;
+        if ideal_bytes % block != 0 {
             return Err(EINVAL);
         }
-        let blocks =
-            usize::try_from(ideal_bytes / SKSM_M5_RENDER_BLOCK_BYTES as u64).map_err(|_| EINVAL)?;
+        let blocks = usize::try_from(ideal_bytes / block).map_err(|_| EINVAL)?;
         Ok(ComputePlan {
             minimum_bytes,
             ideal_bytes,
-            geometry: PoolGeometry::g17s(blocks)?,
+            geometry: PoolGeometry::g17s(self.board, blocks)?,
             resource_flags: demand.resource_flags()?,
             pressure: (demand.pressure / active_kicks).clamp(96, 512),
         })

@@ -105,6 +105,7 @@ struct dma_fence *aurora_shim_fence_combine(struct dma_fence *a,
 void aurora_shim_tlbi_vmalle1os(void);
 void aurora_shim_tlbi_aside1os(u32 asid);
 void aurora_shim_tlbi_rvae1os_range(u32 asid, u64 va, u64 size);
+void aurora_shim_tlbi_pages(u32 asid, u64 va, u64 size);
 void aurora_shim_zero_wc(void *ptr, size_t len);
 struct apple_mbox *aurora_shim_mbox_get(struct device *dev, int idx);
 int aurora_shim_mbox_start_cpu(struct apple_mbox *mbox);
@@ -125,6 +126,9 @@ int aurora_shim_of_read_aux_opps(struct device *dev, u32 *freq_mhz,
 				 u32 *volt0_mv, u32 *volt1_mv,
 				 u32 *sram_floor_mv_out, u32 *lanes_out,
 				 size_t max_count);
+int aurora_shim_of_read_opp_cells(struct device *dev, u64 *hz, u32 *core_uv,
+				  u32 *sram_uv, u32 *cells, u32 *sram_cells,
+				  size_t max_cells, size_t max_count);
 int aurora_shim_clpc_get(struct device *dev, struct aurora_clpc_ctx **out);
 bool aurora_shim_clpc_has_gpu(const struct aurora_clpc_ctx *ctx);
 void aurora_shim_clpc_set_effort(struct aurora_clpc_ctx *ctx, void *effort_ptr);
@@ -983,6 +987,27 @@ void aurora_shim_tlbi_rvae1os_range(u32 asid, u64 va, u64 size)
 #endif
 }
 
+/*
+ * Invalidate [va, va + size) one 16 KiB page at a time with `tlbi vae1os`, for GPUs whose UAT
+ * policy takes no range operations (stock drm/asahi mem.rs tlbi_pages).
+ */
+void aurora_shim_tlbi_pages(u32 asid, u64 va, u64 size)
+{
+#ifdef CONFIG_ARM64
+	u64 page = va >> 14;
+	u64 end = (va + size + 16383) >> 14;
+
+	aurora_shim_dsb_sy();
+	for (; page < end; page++)
+		aurora_shim_tlbi_vae1os(asid, page << 14);
+	aurora_shim_dsb_sy();
+#else
+	(void)asid;
+	(void)va;
+	(void)size;
+#endif
+}
+
 void aurora_shim_zero_wc(void *ptr, size_t len)
 {
 	memset_io((void __iomem __force *)ptr, 0, len);
@@ -1181,6 +1206,59 @@ int aurora_shim_of_read_opps(struct device *dev, u32 *freq_mhz, u32 *volt_mv,
 	if (lanes_out)
 		*lanes_out = lanes;
 	return n;
+}
+
+/*
+ * Every entry of the GPU's operating-points-v2 table in DT order, with all its voltage cells
+ * (stock drm/asahi g17/initdata/m5.rs m5_loader_opps): opp-hz into hz[n], opp-microvolt into
+ * core_uv[n * max_cells ...] and opp-microvolt-sram (optional) into sram_uv[n * max_cells ...],
+ * their cell counts into cells[n] and sram_cells[n]. Returns the entry count, -ENODEV without a
+ * table, or -EINVAL for an entry without opp-hz or opp-microvolt, with more than max_cells
+ * cells, or past max_count entries.
+ */
+int aurora_shim_of_read_opp_cells(struct device *dev, u64 *hz, u32 *core_uv,
+				  u32 *sram_uv, u32 *cells, u32 *sram_cells,
+				  size_t max_cells, size_t max_count)
+{
+	struct device_node *opp_np, *child;
+	int n = 0, ret = 0;
+
+	if (!dev || !dev->of_node)
+		return -ENODEV;
+	opp_np = of_parse_phandle(dev->of_node, "operating-points-v2", 0);
+	if (!opp_np)
+		return -ENODEV;
+
+	for_each_child_of_node(opp_np, child) {
+		int nc, ns;
+
+		if ((size_t)n >= max_count) {
+			ret = -EINVAL;
+			of_node_put(child);
+			break;
+		}
+		nc = of_property_count_u32_elems(child, "opp-microvolt");
+		ns = of_property_count_u32_elems(child, "opp-microvolt-sram");
+		if (ns == -EINVAL)
+			ns = 0;
+		if (nc <= 0 || (size_t)nc > max_cells || ns < 0 ||
+		    (size_t)ns > max_cells ||
+		    of_property_read_u64(child, "opp-hz", &hz[n]) ||
+		    of_property_read_u32_array(child, "opp-microvolt",
+					       &core_uv[n * max_cells], nc) ||
+		    (ns && of_property_read_u32_array(child, "opp-microvolt-sram",
+						      &sram_uv[n * max_cells],
+						      ns))) {
+			ret = -EINVAL;
+			of_node_put(child);
+			break;
+		}
+		cells[n] = nc;
+		sram_cells[n] = ns;
+		n++;
+	}
+	of_node_put(opp_np);
+	return ret ? ret : n;
 }
 
 int aurora_shim_of_read_aux_opps(struct device *dev, u32 *freq_mhz,
