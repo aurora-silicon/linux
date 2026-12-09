@@ -1690,8 +1690,10 @@ static int atcphy_pipehandler_lock_live(struct apple_atcphy *atcphy)
 	/* A controller held in reset or clamped clocks nothing: no ACK can come. */
 	aon = readl(atcphy->regs.pipehandler + PIPEHANDLER_AON_GEN);
 	if (!(aon & PIPEHANDLER_AON_GEN_DWC3_RESET_N) ||
-	    (aon & PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN))
+	    (aon & PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN)) {
+		dev_dbg(atcphy->dev, "Pipehandler lock refused, controller held: aon=%#x\n", aon);
 		return -ETIMEDOUT;
+	}
 
 	return atcphy_pipehandler_lock_timeout(atcphy, PIPEHANDLER_LOCK_LIVE_ACK_TIMEOUT_US);
 }
