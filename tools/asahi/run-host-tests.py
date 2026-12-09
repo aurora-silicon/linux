@@ -1196,6 +1196,8 @@ SUITES = [
     ('fwabi-dcp-push-sizes-clone-names', FWABI, ['python3', '-I', '-B', 'dcp-push-sizes-tests.py', '--mutation', 'clone-names'], KILL),
     ('fwabi-dcp-push-sizes-map-literals', FWABI, ['python3', '-I', '-B', 'dcp-push-sizes-tests.py', '--mutation', 'map-literals'], KILL),
     ('fwabi-inventory', FWABI, ['python3', '-I', '-B', 'inventory-tests.py']),
+    # fwabi: INVENTORY.md equals a fresh inventory.py run (kernel rows; line numbers not compared).
+    ('fwabi-inventory-current', FWABI, ['python3', '-I', '-B', 'inventory.py', '--check', 'INVENTORY.md']),
     # fwabi: the ANE staged-loader image pins equal the facts computed from the 13.5 restore image.
     ('fwabi-ane-pin', FWABI, ['python3', '-I', '-B', 'ane-pin-check-tests.py']),
     ('fwabi-ane-pin-sha-byte', FWABI, ['python3', '-I', '-B', 'ane-pin-check-tests.py', '--mutation', 'sha-byte'], KILL),
