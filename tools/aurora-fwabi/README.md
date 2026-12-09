@@ -78,6 +78,49 @@ generators' own bindings. `INVENTORY.md` is its output; rerun it after a
 table moves. `inventory-tests.py` (suite `fwabi-inventory`) fails when a
 generator binding is not seen or a rule stops matching.
 
+Each rule also names its input: `ipsw` (the restore image alone),
+`kdk` (also needs the build's debug kit for kext symbols) or `live` (only a
+running machine has it; exactly the CANNOT rows). The summary prints
+`generated N/total, IPSW-only M/total`.
+
+A rule is `ipsw` only after its ingest has run on restore-image inputs and
+matched the earlier result. For the GPU table facts (allocation sizes, root
+version word, main secondary kind) the check was a symbol-free scan of the
+shipped kernelcaches against the debug-kit ingest, on 26.6.2 (25G83) and
+27.2 (26B123). It covered every Mac chip with an allocation table (25G83:
+G16X, G17G, G17P, G17X; 26B123: the same plus G18G) and all three facts
+were equal. The values are the ones `ipsw-sweep.json` and
+`gpu-fw-facts.json` already carry. Like the rest of the ingest, the scanner
+reads Apple binaries and stays out of this tree; the tree keeps the facts
+and the `--check` bindings. The struct stage (per-version field layouts)
+and the AVE command layouts still read debug-kit symbols.
+
+## A new SoC
+
+The goal is that support for a new SoC or board starts from its restore image.
+Every fact a driver or aura needs falls in one of three bins:
+
+1. **Live ADT at boot.** iBoot adds or resizes these ADT fields on the user's
+   own Mac. List them by comparing the restore-image ADT with a live ADT of
+   the same release from the nearest sibling in aurora-silicon/adt-collection:
+   a property whose size or value differs is iBoot-filled. At 27.2 on T6030, T6031 and T6041 the set
+   was the atc-phyN tunables, the sgx power model and perf-states, the
+   usb-drdN DRD lists, DART dapf, pmgr voltage-states, mcc, pci-bridgeN, acioN,
+   the CPU frequencies and the nub `pre-loaded` flags. These need no
+   precompute. Each one needs a reader in aura or the kernel that copies it at
+   boot, keyed on the block's compatible or the DT reg-names, never on a board
+   node path. A field without a reader is a bug to file, not a trace to take.
+2. **Computed from the restore image.** Everything else: the image ADT (nodes,
+   regs, IRQs, MSI layout, DART IRQs checked by the in-ADT pairing and
+   die-offset rules), the kernelcache name scan (which ADT names a driver
+   reads; a lower bound, since names built at run time are missed) and these
+   generators (firmware identities, digests, CRCs, tables). Before a new
+   method is trusted on a new SoC, prove it against an oracle on hardware we
+   own.
+3. **Behaviour.** Code paths, not data: bring-up order, quirk sets and
+   coprocessor sequences. Infer what is possible and reduce the rest to the
+   smallest proof row, ideally one boot that covers several of them.
+
 ## DCP payload sizes
 
 `dcp-push-sizes.py BUILD` is the size half of the DCP check. It needs a build
