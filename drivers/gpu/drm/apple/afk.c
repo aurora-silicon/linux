@@ -3621,6 +3621,29 @@ int afk_send_epic(struct apple_dcp_afkep *ep, u32 channel, u16 tag,
 				   payload, payload_len, 0, NULL);
 }
 
+/**
+ * afk_service_report - send a report to the firmware on @service
+ * @service: the service the report is for
+ * @stype: the EPIC subtype
+ * @payload: the report, starting with its service-call header
+ * @payload_len: its length
+ *
+ * A compact endpoint takes it in compact framing (category 0, the bare
+ * service-call header DCP uses for its own reports); a classic EPIC
+ * notify there is not a frame the firmware can parse.
+ */
+int afk_service_report(struct apple_epic_service *service, u8 stype,
+		       const void *payload, size_t payload_len)
+{
+	struct apple_dcp_afkep *ep = service->ep;
+
+	if (READ_ONCE(ep->compact))
+		return afk_send_compact(ep, service->channel, stype, 0, payload,
+					payload_len, payload_len);
+	return afk_send_epic(ep, service->channel, 0, EPIC_TYPE_NOTIFY,
+			     EPIC_CAT_REPORT, stype, payload, payload_len);
+}
+
 /* AFKV2: the OPEN of a service whose provider sends it itself (open_later). */
 int afk_service_open(struct apple_epic_service *service)
 {

@@ -235,9 +235,8 @@ static void dcp_hdcp_report(void *ctx, enum dcp_hdcp_progress_code code,
 	msg.call.data_len = cpu_to_le32(sizeof(msg.report));
 	msg.call.magic = cpu_to_le32(EPIC_SERVICE_CALL_MAGIC);
 	dcp_hdcp_report_encode(&msg.report, code, active, repeater, encrypted);
-	ret = afk_send_epic(service->ep, service->channel, 0, EPIC_TYPE_NOTIFY,
-			    EPIC_CAT_REPORT, EPIC_SUBTYPE_STD_SERVICE, &msg,
-			    sizeof(msg));
+	ret = afk_service_report(service, EPIC_SUBTYPE_STD_SERVICE, &msg,
+				 sizeof(msg));
 	if (ret)
 		dev_dbg(h->dcp->dev, "HDCP: progress %#x not reported: %d\n",
 			code, ret);
