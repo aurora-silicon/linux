@@ -1001,6 +1001,34 @@
 		interrupts = <AIC_IRQ 1959 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_scodec>;
 	};
+
+	/*
+	 * Second ProRes engine (ADT /arm-io/apr1), outside the SCODEC block:
+	 * engine and wrapper windows only, its own one-stream DART and the
+	 * PRORES power domain, which also resets it. The driver runs it only
+	 * with its per-machine apple/prores-t6041-standalone-init.bin.
+	 */
+	apr1: video-codec@585000000 {
+		compatible = "apple,t6041-prores", "apple,prores";
+		reg = <0x5 0x85000000 0x0 0x4000>,
+		      <0x5 0x84000000 0x0 0x1000000>;
+		reg-names = "core", "wrapper";
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 2010 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_prores>;
+		iommus = <&apr1_dart 0>;
+		resets = <&ps_prores>;
+	};
+
+	apr1_dart: iommu@585020000 {
+		compatible = "apple,t6041-dart", "apple,t8110-dart";
+		reg = <0x5 0x85020000 0x0 0xc000>;
+		#iommu-cells = <1>;
+		apple,dma-range = <0x100 0x0 0x300 0x0>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 2007 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_prores>;
+	};
 };
 
 /*
@@ -1047,6 +1075,11 @@
 
 #include "t6041-pmgr.dtsi"
 #include "t6041-sleep-pmgr.dtsi"
+
+/* apr1 runs in the PRORES domain (sleep-pmgr has it disabled by default). */
+&ps_prores {
+	status = "okay";
+};
 
 /*
  * The loader uses these aliases to enable SIO after placing its firmware
