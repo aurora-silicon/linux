@@ -66,3 +66,16 @@ Description:
 		could not draw or place it). Each one is a broken invariant:
 		the first is logged, and in mode 1 or 2 the captures that the
 		kernel indicator covered are stopped.
+
+What:		/sys/module/capture_privacy/parameters/position
+Date:		December 2026
+Contact:	linux-kernel@vger.kernel.org
+Description:
+		Read/write (root). A desktop's hint for where the indicator
+		dot goes: "<dx>,<dy>", in points from the display's default
+		place (right of the notch, centred in its rows), each within
+		+-1000. Each display clamps it to where its indicator may be
+		(inside the top bar, clear of the cutout and the panel edge);
+		it never hides or lowers the indicator. Changes apply at once,
+		in a single presented frame, also at mode 2. The boot default
+		is 0,0 or capture_privacy.position=.

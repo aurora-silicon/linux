@@ -48,6 +48,16 @@ enum capture_privacy_cover {
 	CAPTURE_PRIVACY_COVER_DESKTOP,
 };
 
+/*
+ * How the indicator looks: its style, and where the desktop would like the
+ * dot (points relative to the provider's default place). The provider clamps
+ * the position to its own bounds; it never hides or lowers the indicator.
+ */
+struct capture_privacy_look {
+	enum capture_privacy_style style;
+	s16 dx_pt, dy_pt;
+};
+
 struct capture_privacy_provider;
 
 struct capture_privacy_provider_ops {
@@ -58,13 +68,13 @@ struct capture_privacy_provider_ops {
 	 * another negative error when the indicator cannot be shown. Called
 	 * with the core's panel lock held, never from a provider callback.
 	 *
-	 * Called again with an unchanged @kinds and @gen when the style
+	 * Called again with an unchanged @kinds and @gen when the look
 	 * changes: the provider swaps the old image for the new one within a
 	 * single present, so no frame lacks the indicator, and reports that
 	 * present for @gen as usual. On an error the old image stays.
 	 */
 	int (*show)(struct capture_privacy_provider *p, u32 kinds, u64 gen,
-		    enum capture_privacy_style style);
+		    const struct capture_privacy_look *look);
 	/* Optional: whether another display the user can see is lit. */
 	bool (*other_output_lit)(struct capture_privacy_provider *p);
 };
