@@ -27,7 +27,12 @@ that must fail.
   u16 interface-version array, fixed-size structs) across `g17/fw/m5/`,
   `g18/fw/` and `g17/fw/initdata/v26b123.rs`. `--coverage` lists the facts no
   driver table carries yet (27.2: G17P, the T8140 work). A build marked
-  `same_as` has the same interface as another (27.2.1 = 27.2).
+  `same_as` has the same interface as another (27.2.1 = 27.2). The M3 GPUs
+  (G15G, G15S, G15C) build InitData from fixed structures, not an allocation
+  table (`"model": "struct"`), so their facts are the root version word only;
+  the check binds it to the `version` of the G15G/G15S 27.2 `Layout` in
+  `g16/fw/initdata.rs`. The G15C word (T6031/T6034) is computed but no driver
+  layout uses it yet.
 - `isp-fw-gen.py`: `drivers/media/platform/apple/isp/isp-fw-facts.json` (the
   opcode the ISP firmware's own command table gives each command, and the
   size of the set-file-load command the macOS camera driver builds per
@@ -37,6 +42,16 @@ that must fail.
   set-file-load command is 0x14 bytes (32-bit address) on 12.x and 0x18
   (64-bit) from 13.5 on. A release the driver does not admit is listed, not
   failed (it falls back to the 12.x layout, which such firmware refuses).
+
+- `gpu-regslot-check.py`: `drivers/gpu/drm/asahi/gpu-regslot-facts.json`
+  (per firmware build and GPU class, the register-table slots whose window
+  is an offset into the GPU's SGX block, from the restore image's
+  kernelcache) against the 27.2 register tables in `hw/t*.rs`. Every
+  computed slot must be in the table as `Sgx(offset)` with its size and a
+  relative address equal to the offset; a non-zero relative address the
+  class does not have fails. The M1 Pro/Max/Ultra class (G13X) carries the
+  same slots as the M1 (G13G). The SoC windows (`Physical`) are not bound
+  yet.
 
 ## Adding a release
 
@@ -55,8 +70,8 @@ merge, every generator check) on every macOS release the drivers support:
 and debug kits. It records the value the ingest computed for each firmware
 identity constant the drivers ship (DCP/PMP UUIDs, AVE CRCs, GPU digests, ANE
 pins), the DCP method tags of each build, and the GPU allocation tables and
-version words per build and chip. Report:
-`traces/fwabi/20261208-ipsw-validation/README.md` on the swarm store.
+version words per build and chip. Each row names the builds it was computed
+from and its verdict, so the file is its own report.
 
 `ipsw-sweep-check.py` (suite `fwabi-ipsw-sweep`) re-reads the constants from
 the tree. It fails when a swept constant changes value, a DCP method table
@@ -67,6 +82,14 @@ sweep has not seen, or a changed per-board loaded-image GPU digest (the
 reproduces it), is a warning; `--strict` makes warnings fail. Refresh the
 file with the private sweep after a release; do not hand-edit it.
 
+The suite runs strict, so a firmware pin cannot land without its sweep row:
+a new AVE CRC, ANE code pin or GPU digest with no row fails. It also fails
+when inventory.py lists an identity pin (UUID, AVE build key, ANE code pin,
+GPU build) that the check does not read, so a pin written in a spelling the
+check misses cannot skip the sweep. A pin PR re-exports `ipsw-sweep.json` in
+the same PR. Its host-tests run must also postdate the last change to this
+directory on main: linux#5032 merged on a run older than the check itself.
+
 ## Inventory
 
 `inventory.py [--aura DIR] [--out FILE]` lists every firmware-version-dependent
@@ -74,7 +97,9 @@ table in the kernel (and an aura checkout) with its file and line, marked
 GENERATED (a generator --check binds it), COMPUTED (fwabi computes it, the
 driver still carries a hand copy), PLANNED (no stage yet, owner named) or
 CANNOT (not in a restore image, reason named). GENERATED comes from the
-generators' own bindings. `INVENTORY.md` is its output; rerun it after a
+generators' own bindings. For aura, these are the `fw_versions[]` rows
+whose release aura's `tools/fwabi/aura_fw_gen.py` checks against the restore
+image's iBoot string, and only while that check passes. `INVENTORY.md` is its output; rerun it after a
 table moves. `inventory-tests.py` (suite `fwabi-inventory`) fails when a
 generator binding is not seen or a rule stops matching.
 
@@ -92,8 +117,65 @@ G16X, G17G, G17P, G17X; 26B123: the same plus G18G) and all three facts
 were equal. The values are the ones `ipsw-sweep.json` and
 `gpu-fw-facts.json` already carry. Like the rest of the ingest, the scanner
 reads Apple binaries and stays out of this tree; the tree keeps the facts
-and the `--check` bindings. The struct stage (per-version field layouts)
-and the AVE command layouts still read debug-kit symbols.
+and the `--check` bindings.
+
+The stages that read kext symbols (the GPU struct stage's per-version field
+layouts, the AVE command layouts) need no debug kit either. The shipped
+release kernelcache keeps each kext's symbol table and function starts. A
+kext extracted from it is the same input as the debug kit's copy: the same
+function symbols at the same offsets, and every code word equal except the
+page offsets the kernelcache link rewrites and the debug kit's own call
+stubs. This held for the GPU kexts the struct stage reads (G13G, G13X,
+G14G, G14X on 13.5 (22G74) and 27.2 (26B123)) and for the encoder kext on
+26.6.2 (25G83). The struct stage run on the extracted kexts gave the same
+field layouts as the debug-kit run in every region it maps (16 regions,
+4 chips).
+
+## Sleep power-state lists
+
+Some suspend-to-RAM profiles (`drivers/soc/apple/sleep-t*.h`) carry lists of
+every PMGR power-state word: the entry saves and lowers them, and the wake
+restores them. These lists are not captured from a running Mac. They are the
+power-controller nodes that the SoC's pmgr dtsi gives under one PMGR
+instance, and that dtsi comes from the restore image's ADT.
+`sleep-dt-check.py` (suite `fwabi-sleep-dt`) checks that each bound list is
+the same set, with no duplicates.
+
+The profiles also name single power-state words (`#define T8112_PS_GFX
+0x430`). `sleep-dt-check.py` binds each plain hex define of a `NAMED` prefix
+to the power-controller labelled `ps_<name>` under that prefix's PMGR
+instance (`DIE_NODE()` labels included): the value must equal the node's reg,
+and a label under another instance is an error. A complete binding (T8112)
+must bind every define of its prefix. T6020's west, east and AON words are
+partly outside `t602x-pmgr.dtsi` (the CPU complexes and the display
+sub-blocks). `sleep-adt-check.py` `NAMED` binds every T6020/T6021 word to the
+restore-image ADT by name: the pmgr1 `devices` entry of that name gives a
+`ps-regs` triple and a word index, and the word is at the triple's offset +
+8 * index of the triple's reg (`ALIASES` maps the two defines that do not
+carry the ADT's name). The data is in `sleep-adt.json` under each board's
+`names`; all eight M2 Pro/Max/Ultra boards agree at 26B123 (the ps-south
+words on the Max/Ultra boards only). In the inventory a bound word is
+GENERATED and no longer counted in its file's CANNOT row.
+
+Where the DT lists only part of the PMGR, the list comes from the board's
+restore-image ADT instead. `sleep-adt-check.py` (suite `fwabi-sleep-adt`)
+binds those lists to `sleep-adt.json`, which holds per-board lists read from
+the restore image:
+
+- pmgr1 (`/arm-io/pmgr`): `ps-regs` triples (reg index, offset, mask). Each
+  set bit k marks the word at offset + 8 * k. This is why T6030's lists skip
+  the memory-controller domains and include 0x0-0x68: they follow the mask,
+  not the device table.
+- pmgr2 (`/arm-io/pmgr-child`, T8152): the 48-byte `devices` entries with
+  no_ps (flag 0x10) clear, split by the block in the top byte of the PS word,
+  without the CPU core domains.
+
+Regenerate with `sleep-adt-check.py --from-adt --build BUILD DeviceTree.bin...`
+using the im4p payloads (`ipsw extract --dtree`, then `ipsw img4 im4p
+extract`). Start from the pinned release, then add a later build for boards it
+does not carry. A bound list must equal every named board's list. Other boards
+of the same SoC that differ are printed as notes: a SoC-wide profile is not
+proven on them.
 
 ## A new SoC
 
