@@ -17,7 +17,7 @@
   "26B8125": "27.2",
   "26C5035r": "27.3 beta 1"
  },
- "driver_ref": "c70ed2c0",
+ "driver_ref": "aa57e2ab",
  "gpu_abi": {
   "25G76": {
    "G16X": {
@@ -1789,16 +1789,6 @@
   },
   {
    "builds": [
-    "26B8125"
-   ],
-   "file": "drivers/gpu/drm/asahi/hw/t6050.rs",
-   "kind": "gpu-sha256",
-   "name": "26B8125 for T6050 G17C, primary then secondary",
-   "value": "38ffcbc0a235d6620c7efd35e2822b6bd928bb1d4781b893416de6662b41826c",
-   "verdict": "MATCH"
-  },
-  {
-   "builds": [
     "26B123",
     "26B131"
    ],
@@ -1836,6 +1826,16 @@
    ],
    "file": "drivers/gpu/drm/asahi/hw/t6050.rs",
    "kind": "gpu-sha256",
+   "name": "26B8125 for T6050 G17C, primary then secondary",
+   "value": "38ffcbc0a235d6620c7efd35e2822b6bd928bb1d4781b893416de6662b41826c",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
+    "26B8125"
+   ],
+   "file": "drivers/gpu/drm/asahi/hw/t6050.rs",
+   "kind": "gpu-sha256",
    "name": "26B8125 for T6050 G17S, primary then secondary",
    "value": "af68d034a3f006b43dab661b825f12598cb86e4d2a0e3844f14fa5059f38f6cb",
    "verdict": "MATCH"
@@ -1857,18 +1857,17 @@
    "file": "drivers/gpu/drm/asahi/hw/t8140.rs",
    "kind": "gpu-sha256",
    "name": "25G83 for T8140 G17P, primary then secondary",
-   "value": "c88c3f2872d5fc12355f421486d0db9de0888765abe9620d2887179f67989206",
+   "value": "d993b76378fa7cab3080f8f00bc5316e86e9ea1401c0b8e17993356949284272",
    "verdict": "MATCH"
   },
   {
    "builds": [
-    "26B123",
-    "26B131"
+    "26B123"
    ],
    "file": "drivers/gpu/drm/asahi/hw/t8140.rs",
    "kind": "gpu-sha256",
    "name": "26B123 for T8140 G17P, primary then secondary",
-   "value": "fdecca8b92358d89136f69da5e90e5bde50a6478f647456c79ac4784685a36e1",
+   "value": "8a8ffccd32d6962003f31488872a9c08c631a2c53af8654d2615f074c6d07ec7",
    "verdict": "MATCH"
   },
   {
@@ -5615,7 +5614,7 @@
   ]
  },
  "note": "Values computed from Apple restore images and debug kits by the firmware-ABI ingest; traces/fwabi/20261208-ipsw-validation/README.md. Regenerate with the private sweep, do not hand-edit.",
- "run": "r20261209-m6-272",
+ "run": "r20261210-neo272",
  "tables": {
   "iomfb_h17p.c:dcp_methods": [
    "25F84",
