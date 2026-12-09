@@ -463,7 +463,6 @@ struct apple_dcp_hw_data {
     bool afk_name_fallback, v27_early_stop, v27_idle_cache, only_120hz_modes;
     /* Read by the DRM start's ready wait, not by dcp_apply_dt_profile(). */
     unsigned int ready_timeout_ms;
-    bool no_fw27_panel_pq;
     bool pinned_dual_stream;
     bool fw27_xrgb_alpha_only, fw27_xrgb_x_alpha;
     const struct dcp_s2r_layout *s2r_layout;
