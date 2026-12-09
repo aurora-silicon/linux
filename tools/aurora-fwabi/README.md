@@ -96,6 +96,15 @@ that must fail.
   `m5/initdata.rs` and `g17/fw/m5/initdata.rs` that has the name of a proven
   constant must equal it (58 copies, MAIN_SECONDARY_KIND among them).
 
+- `gpu-ver-layout-check.py`: the per-version (`#[ver]`) fields of the classic
+  firmware structs (`drivers/gpu/drm/asahi/fw/`) against `gpu-ver-fields.json`,
+  the offsets and widths of the kext's loads and stores to each covered object
+  in every (G, V) combination `rust/macros/versions.rs` instantiates (12.3 21E230,
+  12.4 21F2081 and 13.5 22G74 kernelcaches). Every access must start a field of
+  that combination's layout. Every `#[ver]` field must be needed by the facts
+  (flipping its condition makes an access miss), or it must be listed with a reason. A source file whose
+  every `#[ver]` is such a field is bound (today: `fw/workqueue.rs`, QueueInfo).
+
 - `gpu-struct-layout-check.py`: the G17 table-model firmware structs against
   `gpu-initdata-fields.json`. It computes each struct's repr(C) layout from
   the Rust definition: HwData25G83 at the 25G83 hardware data,
