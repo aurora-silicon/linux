@@ -1424,10 +1424,11 @@ impl SksmComputeGraph {
                 return Err(e);
             }
             if let Err(e) = sc.bind_vm(bound_dev, vm) {
-                /* Half reset: never back to the pool, where every later owner of this QID would
-                 * inherit it. Dropping it frees it; the next owner creates a fresh graph. */
+                /* Firmware's install of the QID still names this graph: never free it. Unbound,
+                 * it keeps no owner (`mapped_vm_id` stays clear), so the next checkout scrubs
+                 * and maps it again from the start. */
                 sc.unbind_vm(vm);
-                drop(sc);
+                fw.return_sksm_comp_graph(sc);
                 return Err(e);
             }
             stamp_slot.set_base(sc.stamp_base);
@@ -2345,11 +2346,10 @@ impl SksmRenderGraph {
                 return Err(e);
             }
             if let Err(e) = sr.bind_vm(bound_dev, vm) {
-                /* Half reset: never back to the pool. Dropping it frees it and its QIDs; the
-                 * slot is released empty, so the next owner creates a fresh graph. */
+                /* Firmware's install of the pair still names this graph: never free it. Unbound,
+                 * it keeps no owner, so the next checkout scrubs and maps it again. */
                 sr.unbind_vm(vm);
-                drop(sr);
-                fw.return_sksm_render_graph(slot_id, None);
+                fw.return_sksm_render_graph(slot_id, Some(sr));
                 return Err(e);
             }
             render_stamp_slot.set_base(sr.stamp_base);
