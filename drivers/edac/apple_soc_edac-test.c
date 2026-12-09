@@ -219,15 +219,17 @@ static int edac_test_init(struct kunit *test)
 }
 
 static const char *const edac_test_error_compatibles[] = {
-	"apple,t6000-error-handler",
+	"apple,t6000-error-handler", "apple,t6030-error-handler",
 	"apple,t6041-error-handler", "apple,t8103-error-handler",
-	"apple,t8112-error-handler", "apple,t8140-error-handler",
+	"apple,t8112-error-handler", "apple,t8122-error-handler",
+	"apple,t8132-error-handler", "apple,t8140-error-handler",
 };
 
 static const char *const edac_test_event_compatibles[] = {
-	"apple,t6000-event-log",
-	"apple,t6041-event-log", "apple,t8112-event-log",
-	"apple,t8140-event-log",
+	"apple,t6000-event-log", "apple,t6030-event-log",
+	"apple,t6031-event-log", "apple,t6041-event-log",
+	"apple,t8112-event-log", "apple,t8122-event-log",
+	"apple,t8132-event-log", "apple,t8140-event-log",
 };
 
 static const struct apple_soc_edac_hw *edac_test_hw(struct kunit *test,
@@ -277,6 +279,92 @@ static void edac_test_source_t6041(struct kunit *test)
 	};
 	const struct apple_soc_edac_hw *hw =
 		edac_test_hw(test, "apple,t6041-error-handler");
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++)
+		edac_test_expect_source(test, hw, cases[i].index, cases[i].name);
+}
+
+static void edac_test_source_t6030(struct kunit *test)
+{
+	static const struct {
+		unsigned int index;
+		const char *name;
+	} cases[] = {
+		{ 0, "sep" }, { 7, "sep" },
+		{ 8, NULL }, { 9, NULL }, /* AMCC */
+		{ 10, "ioa" }, { 13, "ioa" },
+		{ 14, NULL }, { 37, NULL }, /* DCS */
+		{ 38, "ni0" }, { 44, "ni6" }, { 50, "ni12" },
+		{ 51, NULL }, { 53, NULL }, /* NSC/NSI */
+		{ 54, NULL }, { UINT_MAX, NULL },
+	};
+	const struct apple_soc_edac_hw *hw =
+		edac_test_hw(test, "apple,t6030-error-handler");
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++)
+		edac_test_expect_source(test, hw, cases[i].index, cases[i].name);
+}
+
+static void edac_test_source_t8122(struct kunit *test)
+{
+	static const struct {
+		unsigned int index;
+		const char *name;
+	} cases[] = {
+		{ 0, "sep" }, { 7, "sep" },
+		{ 8, NULL }, { 9, NULL }, /* AMCC */
+		{ 10, "ioa" }, { 11, "ioa" },
+		{ 12, NULL }, { 27, NULL }, /* DCS */
+		{ 28, "ni0" }, { 32, "ni4" }, { 36, "ni8" },
+		{ 37, NULL }, { 38, NULL }, /* NSC/NSI */
+		{ 39, NULL }, { UINT_MAX, NULL },
+	};
+	const struct apple_soc_edac_hw *hw =
+		edac_test_hw(test, "apple,t8122-error-handler");
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++)
+		edac_test_expect_source(test, hw, cases[i].index, cases[i].name);
+}
+
+static void edac_test_has_irq(struct kunit *test)
+{
+	struct apple_soc_edac_irq irqs[6] = {
+		[0] = { .source = "sep", .irq = 100 },
+		[2] = { .source = NULL, .irq = 101 },
+		[3] = { .source = "sep", .irq = 102 },
+		[5] = { .source = "ioa", .irq = 103 },
+	};
+	struct apple_soc_edac edac = { .irqs = irqs };
+
+	KUNIT_EXPECT_FALSE(test, apple_soc_edac_has_irq(&edac, 0, 100));
+	KUNIT_EXPECT_TRUE(test, apple_soc_edac_has_irq(&edac, 4, 100));
+	KUNIT_EXPECT_TRUE(test, apple_soc_edac_has_irq(&edac, 4, 102));
+	/* Unclaimed entries do not shadow a later claimed IRQ. */
+	KUNIT_EXPECT_FALSE(test, apple_soc_edac_has_irq(&edac, 4, 101));
+	/* Entries at or past @count are not inspected. */
+	KUNIT_EXPECT_FALSE(test, apple_soc_edac_has_irq(&edac, 3, 102));
+	KUNIT_EXPECT_FALSE(test, apple_soc_edac_has_irq(&edac, 5, 103));
+	KUNIT_EXPECT_TRUE(test, apple_soc_edac_has_irq(&edac, 6, 103));
+}
+
+static void edac_test_source_t8132(struct kunit *test)
+{
+	static const struct {
+		unsigned int index;
+		const char *name;
+	} cases[] = {
+		{ 0, "sep" }, { 8, "sep" }, { 9, "pmgr" },
+		{ 10, NULL }, { 11, NULL }, /* AMCC */
+		{ 12, NULL }, { 19, NULL }, /* DCS */
+		{ 20, "ni0" }, { 25, "ni5" }, { 29, "ni9" },
+		{ 30, NULL }, { 33, NULL }, /* NSI */
+		{ 34, NULL }, { UINT_MAX, NULL },
+	};
+	const struct apple_soc_edac_hw *hw =
+		edac_test_hw(test, "apple,t8132-error-handler");
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(cases); i++)
@@ -422,7 +510,7 @@ static void edac_test_of_match(struct kunit *test)
 				    "%s", id->compatible);
 		n++;
 	}
-	KUNIT_EXPECT_EQ(test, n, 9U);
+	KUNIT_EXPECT_EQ(test, n, 16U);
 }
 
 static bool edac_test_t6041(struct edac_test_ctx *ctx, bool *error,
@@ -686,10 +774,17 @@ static void edac_test_irq_no_status(struct kunit *test)
 		{ "apple,t6041-error-handler", 3 },		/* sep */
 		{ "apple,t6041-error-handler", 27 },	/* sram */
 		{ "apple,t6000-error-handler", 33 },	/* ni0, no status on T6000 */
+		{ "apple,t6030-error-handler", 38 },	/* ni0, no status on T6030 */
 		{ "apple,t8103-error-handler", 2 },		/* sep */
 		{ "apple,t8112-error-handler", 2 },		/* sep */
+		{ "apple,t8122-error-handler", 28 },	/* ni0, no status on T8122 */
+		{ "apple,t8132-error-handler", 20 },	/* ni0, no status on T8132 */
 		{ "apple,t8140-error-handler", 24 },	/* nsi */
 		{ "apple,t6000-event-log", 0 },
+		{ "apple,t6030-event-log", 25 },
+		{ "apple,t6031-event-log", 25 },
+		{ "apple,t8122-event-log", 12 },
+		{ "apple,t8132-event-log", 11 },
 		{ "apple,t8140-event-log", 8 },
 	};
 	unsigned int i;
@@ -841,7 +936,23 @@ static void edac_test_open_wake_windows(struct kunit *test)
 	edac.irqs = irqs;
 	irqs[2].source = "event-log";
 	irqs[2].wake_latched = true;
+	irqs[2].irq = EDAC_TEST_IRQ;
+	irqs[2].irq_enabled = true;
+	irqs[2].backoff_ms = APPLE_SOC_EDAC_BACKOFF_MS;
+	mutex_init(&irqs[2].irq_lock);
+	INIT_DELAYED_WORK(&irqs[2].rearm, apple_soc_edac_rearm);
+	KUNIT_ASSERT_EQ(test, 0, kunit_add_action_or_reset(test,
+							   edac_test_cancel,
+							   &irqs[2]));
 	irqs[3].source = "event-log";
+	irqs[3].irq = EDAC_TEST_IRQ;
+	irqs[3].irq_enabled = true;
+	irqs[3].backoff_ms = APPLE_SOC_EDAC_BACKOFF_MS;
+	mutex_init(&irqs[3].irq_lock);
+	INIT_DELAYED_WORK(&irqs[3].rearm, apple_soc_edac_rearm);
+	KUNIT_ASSERT_EQ(test, 0, kunit_add_action_or_reset(test,
+							   edac_test_cancel,
+							   &irqs[3]));
 	irqs[5].wake_latched = true;	/* not claimed: no source */
 	/* Last unmasked long before the sleep: the window is timed from the wake. */
 	irqs[2].armed_jiffies = jiffies - 10 * msecs_to_jiffies(APPLE_SOC_EDAC_BACKOFF_MAX_MS);
@@ -1378,12 +1489,256 @@ static void edac_test_teardown_enabled_and_pending(struct kunit *test)
 	kunit_release_action(test, edac_test_sim_cleanup, sim);
 }
 
+struct edac_test_wake_sim {
+	struct apple_soc_edac_hw hw;
+	struct apple_soc_edac edac;
+	struct apple_soc_edac_irq irqs[2];
+	struct irq_domain *domain;
+	int virq[2];
+	bool irq_requested[2];
+	struct completion exited[2];
+};
+
+static irqreturn_t edac_test_wake_sim_thread(int irq, void *data)
+{
+	struct apple_soc_edac_irq *irq_data = data;
+	struct edac_test_wake_sim *sim =
+		container_of(irq_data->edac, struct edac_test_wake_sim, edac);
+	irqreturn_t ret = apple_soc_edac_irq_thread(irq, irq_data);
+
+	complete(&sim->exited[irq_data->index]);
+	return ret;
+}
+
+static void edac_test_wake_sim_cleanup(void *data)
+{
+	struct edac_test_wake_sim *sim = data;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(sim->irqs); i++) {
+		if (sim->irqs[i].source)
+			disable_delayed_work_sync(&sim->irqs[i].rearm);
+		if (sim->irq_requested[i]) {
+			free_irq(sim->virq[i], &sim->irqs[i]);
+			sim->irq_requested[i] = false;
+		}
+		if (sim->virq[i] > 0) {
+			irq_dispose_mapping(sim->virq[i]);
+			sim->virq[i] = 0;
+		}
+		if (sim->irqs[i].source)
+			mutex_destroy(&sim->irqs[i].irq_lock);
+	}
+	if (sim->domain) {
+		irq_domain_remove_sim(sim->domain);
+		sim->domain = NULL;
+	}
+	if (sim->edac.dci) {
+		edac_device_free_ctl_info(sim->edac.dci);
+		sim->edac.dci = NULL;
+	}
+}
+
+static struct edac_test_wake_sim *edac_test_wake_sim_setup(struct kunit *test)
+{
+	struct edac_test_ctx *ctx = test->priv;
+	struct edac_test_wake_sim *sim;
+	struct irq_domain *domain;
+	unsigned int i;
+	int ret;
+
+	sim = kunit_kzalloc(test, sizeof(*sim), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sim);
+	KUNIT_ASSERT_EQ(test, 0,
+			kunit_add_action_or_reset(test,
+						  edac_test_wake_sim_cleanup,
+						  sim));
+
+	sim->hw.num_irqs = ARRAY_SIZE(sim->irqs);
+	sim->edac.dev = ctx->dev;
+	sim->edac.hw = &sim->hw;
+	sim->edac.irqs = sim->irqs;
+	sim->edac.dci = edac_device_alloc_ctl_info(0, "apple_soc_edac_wake",
+						   1, "platform", 1, 0, 0);
+	KUNIT_ASSERT_NOT_NULL(test, sim->edac.dci);
+	sim->edac.dci->dev = ctx->dev;
+	sim->edac.dci->ctl_name = APPLE_SOC_EDAC_NAME;
+	sim->edac.dci->dev_name = dev_name(ctx->dev);
+	sim->edac.dci->log_ue = 0;
+	sim->edac.dci->panic_on_ue = 0;
+
+	domain = irq_domain_create_sim(NULL, ARRAY_SIZE(sim->irqs));
+	KUNIT_ASSERT_FALSE(test, IS_ERR(domain));
+	sim->domain = domain;
+
+	for (i = 0; i < ARRAY_SIZE(sim->irqs); i++) {
+		struct apple_soc_edac_irq *irq_data = &sim->irqs[i];
+
+		init_completion(&sim->exited[i]);
+		sim->virq[i] = irq_create_mapping(sim->domain, i);
+		KUNIT_ASSERT_GT(test, sim->virq[i], 0);
+
+		irq_data->edac = &sim->edac;
+		irq_data->source = "event-log";
+		irq_data->index = i;
+		irq_data->irq = sim->virq[i];
+		irq_data->backoff_ms = APPLE_SOC_EDAC_BACKOFF_MS;
+		irq_data->armed_jiffies = jiffies;
+		irq_data->wake_latched = (i == 0);
+		mutex_init(&irq_data->irq_lock);
+		INIT_DELAYED_WORK(&irq_data->rearm, apple_soc_edac_rearm);
+
+		ret = request_threaded_irq(sim->virq[i], NULL,
+					   edac_test_wake_sim_thread,
+					   IRQF_ONESHOT | IRQF_NO_AUTOEN,
+					   "apple-soc-edac-wake-kunit",
+					   irq_data);
+		KUNIT_ASSERT_EQ(test, ret, 0);
+		sim->irq_requested[i] = true;
+
+		mutex_lock(&irq_data->irq_lock);
+		irq_data->irq_enabled = true;
+		enable_irq(sim->virq[i]);
+		mutex_unlock(&irq_data->irq_lock);
+	}
+
+	return sim;
+}
+
+/*
+ * A wake-latched source masked after exhausting retries on a previous wake
+ * must be re-enabled and have its backoff reset on the next system wake; a
+ * non-wake-latched source masked after exhausting retries must stay masked.
+ */
+static void edac_test_wake_reenables_exhausted_source(struct kunit *test)
+{
+	struct edac_test_wake_sim *sim = edac_test_wake_sim_setup(test);
+	struct irq_data *d0 = irq_get_irq_data(sim->virq[0]);
+	struct irq_data *d1 = irq_get_irq_data(sim->virq[1]);
+	u32 ue_before;
+
+	KUNIT_ASSERT_NOT_NULL(test, d0);
+	KUNIT_ASSERT_NOT_NULL(test, d1);
+
+	/* Exhaust retries on both sources (0: wake-latched, 1: normal). */
+	sim->irqs[0].wake_window = true;
+	sim->irqs[0].retries = APPLE_SOC_EDAC_MAX_RETRIES;
+	sim->irqs[0].backoff_ms = APPLE_SOC_EDAC_BACKOFF_MAX_MS;
+	sim->irqs[1].retries = APPLE_SOC_EDAC_MAX_RETRIES;
+	sim->irqs[1].backoff_ms = APPLE_SOC_EDAC_BACKOFF_MAX_MS;
+
+	KUNIT_ASSERT_EQ(test,
+			irq_set_irqchip_state(sim->virq[0],
+					      IRQCHIP_STATE_PENDING, true),
+			0);
+	KUNIT_ASSERT_EQ(test,
+			irq_set_irqchip_state(sim->virq[1],
+					      IRQCHIP_STATE_PENDING, true),
+			0);
+	KUNIT_ASSERT_NE(test,
+			wait_for_completion_timeout(&sim->exited[0],
+						    msecs_to_jiffies(2000)),
+			0UL);
+	KUNIT_ASSERT_NE(test,
+			wait_for_completion_timeout(&sim->exited[1],
+						    msecs_to_jiffies(2000)),
+			0UL);
+	synchronize_irq(sim->virq[0]);
+	synchronize_irq(sim->virq[1]);
+	KUNIT_ASSERT_TRUE(test, irqd_irq_disabled(d0));
+	KUNIT_ASSERT_TRUE(test, irqd_irq_disabled(d1));
+	KUNIT_ASSERT_FALSE(test, delayed_work_pending(&sim->irqs[0].rearm));
+	KUNIT_ASSERT_FALSE(test, delayed_work_pending(&sim->irqs[1].rearm));
+
+	/* Next system wake must re-arm only the wake-latched source. */
+	apple_soc_edac_open_wake_windows(&sim->edac);
+	KUNIT_EXPECT_TRUE(test, sim->irqs[0].wake_window);
+	KUNIT_EXPECT_TRUE(test, sim->irqs[0].irq_enabled);
+	KUNIT_EXPECT_FALSE(test, irqd_irq_disabled(d0));
+	KUNIT_EXPECT_EQ(test, sim->irqs[0].retries, 0U);
+	KUNIT_EXPECT_EQ(test, sim->irqs[0].backoff_ms,
+			APPLE_SOC_EDAC_BACKOFF_MS);
+
+	/* Non-wake-latched exhausted source must remain masked and untouched. */
+	KUNIT_EXPECT_FALSE(test, sim->irqs[1].wake_window);
+	KUNIT_EXPECT_FALSE(test, sim->irqs[1].irq_enabled);
+	KUNIT_EXPECT_TRUE(test, irqd_irq_disabled(d1));
+	KUNIT_EXPECT_EQ(test, sim->irqs[1].retries,
+			APPLE_SOC_EDAC_MAX_RETRIES + 1);
+	KUNIT_EXPECT_EQ(test, sim->irqs[1].backoff_ms,
+			APPLE_SOC_EDAC_BACKOFF_MAX_MS);
+
+	/* Once the wake window closes, a fresh hardware error must report. */
+	sim->irqs[0].armed_jiffies = jiffies -
+		msecs_to_jiffies(APPLE_SOC_EDAC_BACKOFF_MAX_MS) - 1;
+	ue_before = sim->edac.dci->counters.ue_count;
+	reinit_completion(&sim->exited[0]);
+	KUNIT_ASSERT_EQ(test,
+			irq_set_irqchip_state(sim->virq[0],
+					      IRQCHIP_STATE_PENDING, true),
+			0);
+	KUNIT_EXPECT_NE(test,
+			wait_for_completion_timeout(&sim->exited[0],
+						    msecs_to_jiffies(2000)),
+			0UL);
+	synchronize_irq(sim->virq[0]);
+	KUNIT_EXPECT_EQ(test, sim->edac.dci->counters.ue_count, ue_before + 1);
+}
+
+/*
+ * A wake arriving while a wake-latched source is mid-backoff cancels the
+ * pending rearm work, resets backoff state, and unmasks the line once.
+ * A subsequent wake while already enabled keeps IRQ disable depth balanced.
+ */
+static void edac_test_wake_cancels_pending_rearm(struct kunit *test)
+{
+	struct edac_test_wake_sim *sim = edac_test_wake_sim_setup(test);
+	struct irq_data *d0 = irq_get_irq_data(sim->virq[0]);
+
+	KUNIT_ASSERT_NOT_NULL(test, d0);
+
+	sim->irqs[0].wake_window = true;
+	KUNIT_ASSERT_EQ(test,
+			irq_set_irqchip_state(sim->virq[0],
+					      IRQCHIP_STATE_PENDING, true),
+			0);
+	KUNIT_ASSERT_NE(test,
+			wait_for_completion_timeout(&sim->exited[0],
+						    msecs_to_jiffies(2000)),
+			0UL);
+	synchronize_irq(sim->virq[0]);
+	KUNIT_ASSERT_TRUE(test, irqd_irq_disabled(d0));
+	KUNIT_ASSERT_TRUE(test, delayed_work_pending(&sim->irqs[0].rearm));
+	KUNIT_ASSERT_EQ(test, sim->irqs[0].retries, 1U);
+	KUNIT_ASSERT_EQ(test, sim->irqs[0].backoff_ms,
+			2 * APPLE_SOC_EDAC_BACKOFF_MS);
+
+	apple_soc_edac_open_wake_windows(&sim->edac);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&sim->irqs[0].rearm));
+	KUNIT_EXPECT_TRUE(test, sim->irqs[0].irq_enabled);
+	KUNIT_EXPECT_FALSE(test, irqd_irq_disabled(d0));
+	KUNIT_EXPECT_EQ(test, sim->irqs[0].retries, 0U);
+	KUNIT_EXPECT_EQ(test, sim->irqs[0].backoff_ms,
+			APPLE_SOC_EDAC_BACKOFF_MS);
+
+	/* Positive control: wake while already enabled must not double-enable. */
+	apple_soc_edac_open_wake_windows(&sim->edac);
+	KUNIT_EXPECT_FALSE(test, irqd_irq_disabled(d0));
+	disable_irq(sim->virq[0]);
+	KUNIT_EXPECT_TRUE(test, irqd_irq_disabled(d0));
+	enable_irq(sim->virq[0]);
+}
+
 static struct kunit_case apple_soc_edac_test_cases[] = {
 	KUNIT_CASE(edac_test_source_t6041),
 	KUNIT_CASE(edac_test_irq_wake_window),
 	KUNIT_CASE(edac_test_irq_wake_window_closes),
 	KUNIT_CASE(edac_test_open_wake_windows),
 	KUNIT_CASE(edac_test_source_edges),
+	KUNIT_CASE(edac_test_source_t6030),
+	KUNIT_CASE(edac_test_source_t8122),
+	KUNIT_CASE(edac_test_source_t8132),
+	KUNIT_CASE(edac_test_has_irq),
 	KUNIT_CASE(edac_test_tables),
 	KUNIT_CASE(edac_test_t6041_status_lines),
 	KUNIT_CASE(edac_test_t8140_ni_table),
@@ -1417,6 +1772,8 @@ static struct kunit_case apple_soc_edac_test_cases[] = {
 	KUNIT_CASE(edac_test_teardown_races_irq_thread_rearm),
 	KUNIT_CASE(edac_test_teardown_syncs_running_irq_thread),
 	KUNIT_CASE(edac_test_teardown_enabled_and_pending),
+	KUNIT_CASE(edac_test_wake_reenables_exhausted_source),
+	KUNIT_CASE(edac_test_wake_cancels_pending_rearm),
 	{}
 };
 

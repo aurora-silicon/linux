@@ -99,14 +99,32 @@ struct dcp_hdmi {
 	struct delayed_work unplug_work;
 };
 
-static bool dcp_hdmi_link_up(struct apple_dcp *dcp)
+/*
+ * Desktop 26.x keeps dptxport[0] connected while idle and marks the DRM
+ * connector connected only after mode export, seconds into the HBR3 polling
+ * window. In process context, check the HPD GPIO directly once DCP has booted
+ * so the converter's FRL service requests are forwarded before mode export.
+ */
+static bool dcp_hdmi_early(struct apple_dcp *dcp, bool poll)
 {
+	struct apple_connector *con = READ_ONCE(dcp->connector);
+
+	return poll && dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP &&
+	       READ_ONCE(dcp->active) &&
+	       (!con || !READ_ONCE(con->connected)) &&
+	       dcp_hdmi_port_attached(dcp);
+}
+
+static bool dcp_hdmi_link_up(struct apple_dcp *dcp, bool early)
+{
+	struct apple_connector *con = READ_ONCE(dcp->connector);
+
 	/*
 	 * Desktop 26.x keeps dptxport[0] connected while idle so its firmware
 	 * is ready for hotplug; only an attached sink raises IRQ_HPD pulses.
 	 */
-	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP &&
-	    (!dcp->connector || !READ_ONCE(dcp->connector->connected)))
+	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP && !early &&
+	    (!con || !READ_ONCE(con->connected)))
 		return false;
 
 	/* A Type-C display that borrowed this pipeline has its own HPD. */
@@ -139,15 +157,22 @@ static void dcp_hdmi_work(struct work_struct *work)
 	unsigned long until = READ_ONCE(hdmi->poll_until);
 	bool pulse = atomic_xchg(&hdmi->pulses, 0) > 0;
 	bool poll = until && time_before(jiffies, until);
+	bool early;
 	int ret;
 
 	if ((!pulse && !poll) || READ_ONCE(hdmi->unsupported))
 		return;
+	early = dcp_hdmi_early(dcp, poll);
 	/* The link rate can be set before the connection is marked up. */
-	if (!dcp_hdmi_link_up(dcp))
+	if (!dcp_hdmi_link_up(dcp, early))
 		goto next;
 
 	ret = dcp_hdmi_sink_irq(dcp);
+	if (ret && early) {
+		/* Never let a refusal before mode export stop forwarding. */
+		dev_dbg(dcp->dev, "HDMI: early converter service request: %d\n", ret);
+		goto next;
+	}
 	if (ret) {
 		dev_warn_ratelimited(dcp->dev,
 				     "HDMI: converter service request not delivered: %d\n",
@@ -161,10 +186,11 @@ static void dcp_hdmi_work(struct work_struct *work)
 	if (!hdmi->announced) {
 		hdmi->announced = true;
 		dev_info(dcp->dev, "HDMI: forwarding converter service requests (%s)\n",
-			 pulse ? "HPD pulse" : "HBR3 link");
+			 pulse ? "HPD pulse" :
+			 early ? "HBR3 link, before mode export" : "HBR3 link");
 	} else {
 		dev_dbg(dcp->dev, "HDMI: converter service request (%s)\n",
-			pulse ? "HPD pulse" : "poll");
+			pulse ? "HPD pulse" : early ? "early poll" : "poll");
 	}
 
 next:
@@ -231,7 +257,7 @@ bool dcp_hdmi_hpd_edge(struct apple_dcp *dcp)
 	if (!hdmi || !hdmi->timed_edges || READ_ONCE(hdmi->unsupported))
 		return false;
 
-	if (!dcp_hdmi_link_up(dcp)) {
+	if (!dcp_hdmi_link_up(dcp, false)) {
 		spin_lock_irqsave(&hdmi->lock, flags);
 		if (hdmi->falling_ns || hdmi->late_rising || hdmi->claimed_ns) {
 			hdmi->falling_ns = 0;
@@ -458,6 +484,15 @@ void dcp_hdmi_link_configured(struct apple_dcp *dcp, u32 link_rate)
 		WRITE_ONCE(hdmi->poll_until, 0);
 		return;
 	}
+	/*
+	 * Desktop 26.x configures a pre-boot HBR3 link before DCP finishes
+	 * booting and tears it down ~500 ms later before re-enumerating the
+	 * converter and configuring the real HBR3 link. Ignore the pre-boot
+	 * configuration so early polling starts only on the post-boot link.
+	 */
+	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP &&
+	    !READ_ONCE(dcp->active))
+		return;
 
 	until = jiffies + msecs_to_jiffies(DCP_HDMI_SERVICE_WINDOW_MS);
 	WRITE_ONCE(hdmi->poll_until, until ?: 1);

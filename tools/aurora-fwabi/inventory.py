@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""List every firmware-version-dependent table in the kernel (and aura) with its status.
+
+Each rule below names where a kind of firmware-dependent value is defined
+and how it is (or is not) produced:
+
+  GENERATED  a generator's --check in this directory binds it to a facts file
+             (the value is proven equal to what fwabi computes)
+  COMPUTED   fwabi computes it from the restore image, but the driver still
+             carries a hand copy (no generator binds it yet)
+  PLANNED    no fwabi stage yet; the owner column says who builds it
+  CANNOT     not derivable from a restore image; the reason column says why
+
+Each rule also names the input its facts come from: 'ipsw' (the restore image
+alone: kernelcaches, firmware images, ADT), 'kdk' (also needs that build's
+debug kit for kext symbols) or 'live' (only a running machine has it). The
+summary counts the rows that an IPSW alone covers.
+
+GENERATED is never asserted by hand: it comes from the generators' own
+bindings (gpu-fw-gen.py BINDINGS, the AVE/ANE facts files and the DCP method
+tables of dcp-fw-gen.py BINDINGS).
+
+Usage: tools/aurora-fwabi/inventory.py [--aura DIR] [--out FILE]
+"""
+import argparse
+import importlib.util
+import json
+import re
+import subprocess
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+HERE = Path(__file__).resolve().parent
+OWNER = 'FW-ABI-COMPUTE'
+
+
+def module(name):
+    spec = importlib.util.spec_from_file_location(name.replace('-', '_'), HERE / f'{name}.py')
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def generated():
+    """Symbols a generator's --check proves, as (path, symbol) pairs or whole paths."""
+    syms, paths = set(), set()
+    gpu = module('gpu-fw-gen')
+    for path, name, *_ in gpu.BINDINGS:
+        syms.add((f'drivers/gpu/drm/asahi/{path}', name))
+    ave = json.loads((ROOT / 'drivers/media/platform/apple/ave/ave-fw-facts.json').read_text())
+    for e in ave['builds']:
+        syms.add(('drivers/media/platform/apple/ave/ave.h',
+                  f"AVE_FW_TEXT_CRC_{e['soc'].upper()}_{e['build'].upper()}"))
+    for source, table, _ in module('dcp-fw-gen').BINDINGS:
+        syms.add((f'drivers/gpu/drm/apple/{source}', table))
+    isp = module('isp-fw-gen')
+    rules = isp.version_rules((ROOT / 'drivers/media/platform/apple/isp/isp-drv.c').read_text())
+    for r in json.loads((ROOT / 'drivers/media/platform/apple/isp/isp-fw-facts.json').read_text())['set_file_load']:
+        e = isp.admitted(rules, r['release'])
+        if e:
+            syms.add(('drivers/media/platform/apple/isp/isp-drv.h', e))
+    paths.add('drivers/accel/ane/ane_fw_platform.c')
+    return syms, paths
+
+
+# (area, root, path regex, line regex (group 1 = symbol), status for an unbound match, owner/reason, input).
+RULES = [
+    ('GPU table model: allocation sizes, version words, secondary kind', 'linux',
+     r'drivers/gpu/drm/asahi/.*\.rs$',
+     r'const (\w*(?:ALLOCATION_SIZES|VERSION_WORD|SECONDARY_KIND|INTERFACE_VERSION)\w*)\b',
+     'COMPUTED', f'{OWNER}: add the build to gpu-fw-facts.json (kernelcache scan, no debug kit)', 'ipsw'),
+    ('GPU table model: fixed-size firmware objects', 'linux',
+     r'drivers/gpu/drm/asahi/g17/fw/initdata/v\w+\.rs$',
+     r'(?:struct (\w+)\(pub\(crate\) \[u8; 0x|static_assert!\(size_of::<(\w+)>\(\) == 0x)',
+     'PLANNED', f'{OWNER}: struct stage; these are field layouts inside HW_DATA, POLICY and REGION_C, '
+     'not allocation sizes', 'kdk'),
+    ('GPU struct model: per-version fields (#[ver])', 'linux',
+     r'drivers/gpu/drm/asahi/.*\.rs$', r'(#\[ver\()',
+     'PLANNED', f'{OWNER}: struct stage (shift runs) -> generated field layouts', 'kdk'),
+    ('GPU identity: qualified firmware builds', 'linux',
+     r'drivers/gpu/drm/asahi/(hw/t\d{4}\.rs|g1\d/hw\.rs)$',
+     r'"(?:Apple GFX )?(\d\d[A-Z]\d+\w* for T\d{4}[^"]*)"',
+     'COMPUTED', f'{OWNER}: identity stage emits the key; admitting it is a hardware-row call', 'ipsw'),
+    ('DCP / PMP firmware image UUIDs', 'linux',
+     r'(include/linux/soc/apple/display\.h|drivers/soc/apple/display-gate\.c|drivers/gpu/drm/apple/.*\.[ch])$',
+     r'#define (\w*UUID\w*)\s+"',
+     'COMPUTED', f'{OWNER}: identity stage emits the key; admitting it is a hardware-row call', 'ipsw'),
+    ('DCP method tables', 'linux', r'drivers/gpu/drm/apple/[\w-]+\.(?:c|h|inc)$',
+     r'static const struct dcp_method_entry (\w+)\[',
+     'COMPUTED', f'{OWNER}: DCP stage on that release\'s kernelcache, then add the interface to dcp-fw-facts.json', 'ipsw'),
+    ('DCP firmware interface versions', 'linux', r'drivers/gpu/drm/apple/version_utils\.h$',
+     r'\b(DCP_FIRMWARE_V_\w+)\b\s*[,=]',
+     'COMPUTED', f'{OWNER}: DCP stage maps each release\'s compat string to an interface', 'ipsw'),
+    ('AVE firmware build keys', 'linux', r'drivers/media/platform/apple/ave/ave\.h$',
+     r'#define (AVE_FW_TEXT_CRC_\w+)\b',
+     'COMPUTED', f'{OWNER}: add the build to ave-fw-facts.json', 'ipsw'),
+    ('AVE command layouts', 'linux', r'drivers/media/platform/apple/ave/ave-layout\.c$',
+     r'(?:static )?const struct \w+ (\w+)\s*=',
+     'PLANNED', f'{OWNER}: AVE field-offset stage (needs the 25G83 debug kit until a firmware-image '
+     'stage is proven)', 'kdk'),
+    ('ANE code pins and preload windows', 'linux', r'drivers/accel/ane/ane_fw_platform\.c$',
+     r'static const u8 (ane_\w+_code_\w+)\[\]',
+     'COMPUTED', f'{OWNER}: add the build to ane-fw-facts.json', 'ipsw'),
+    ('ISP firmware interface versions', 'linux', r'drivers/media/platform/apple/isp/isp-drv\.h$',
+     r'\b(ISP_FIRMWARE_V_\w+)\b\s*[,=]',
+     'COMPUTED', f'{OWNER}: add the release to isp-fw-facts.json (its camera driver\'s set-file-load size)', 'ipsw'),
+    ('PMP SRAM keep windows', 'linux', r'drivers/soc/apple/pmp\.rs$',
+     r'(sram_backup)\s*:',
+     'COMPUTED', f'{OWNER}: pmp stage (__DATA window per image); generator not written', 'ipsw'),
+    ('Sleep / PMGR restore values', 'linux', r'drivers/soc/apple/sleep-t\d+\w*\.h$',
+     r'^(?:static const|#define)()',
+     'CANNOT', 'register values captured from a running macOS; not in the restore image', 'live'),
+    ('aura: OS firmware version table', 'aura', r'src/firmware\.[ch]$',
+     r'\b(V\d+_\d+(?:_\d+)?)\b',
+     'COMPUTED', f'{OWNER}: iBoot release string per restore image (ingest checks it today)', 'ipsw'),
+    ('aura: GPU / display handoffs', 'aura',
+     r'(src/kboot_gpu\.c|src/kboot_display_handoff\.c|src/kboot\.c|rust/src/gpu/initdata\.rs)$',
+     r'\b(V\d+_\d+(?:_\d+)?|\d\dG\d+|2\d[A-C]\d{3,4})\b',
+     'PLANNED', f'{OWNER}: aura handoff generator, emitting the per-build values aura hands the kernel; '
+     'GPU layouts come from the struct stage',
+     'kdk'),
+]
+
+
+def files(root):
+    out = subprocess.run(['git', '-C', str(root), 'ls-files'], capture_output=True, text=True, check=True).stdout
+    return out.split()
+
+
+def scan(roots):
+    syms, paths = generated()
+    rows = []
+    listing = {k: files(v) for k, v in roots.items() if v}
+    for area, which, path_re, line_re, status, owner, source in RULES:
+        if which not in listing:
+            continue
+        hits = defaultdict(list)
+        for path in listing[which]:
+            if not re.search(path_re, path):
+                continue
+            try:
+                text = (roots[which] / path).read_text(errors='replace')
+            except (IsADirectoryError, FileNotFoundError):
+                continue
+            for n, line in enumerate(text.splitlines(), 1):
+                for m in re.finditer(line_re, line):
+                    sym = next((g for g in m.groups() if g is not None), '')
+                    hits[(path, sym)].append(n)
+        for (path, sym), lines in sorted(hits.items()):
+            sym = sym or f'{len(lines)} values'
+            done = which == 'linux' and ((path, sym) in syms or path in paths)
+            rows.append({'area': area, 'repo': which, 'path': path, 'symbol': sym, 'lines': lines,
+                         'status': 'GENERATED' if done else status, 'input': source,
+                         'note': 'bound by a generator --check' if done else owner})
+    return rows
+
+
+def render(rows, refs):
+    out = ['# Firmware-version-dependent tables: inventory', '',
+           'Generated by `tools/aurora-fwabi/inventory.py` on ' + ', '.join(f'{k} {v}' for k, v in refs.items()) + '.',
+           'GENERATED = a generator --check proves it equal to the computed facts; COMPUTED = fwabi computes it, '
+           'the driver still carries a hand copy; PLANNED = no stage yet (owner given); CANNOT = not in a '
+           'restore image (reason given).', '']
+    total = defaultdict(int)
+    for r in rows:
+        total[r['status']] += 1
+    out.append('| status | entries |')
+    out.append('|---|---|')
+    for s in ('GENERATED', 'COMPUTED', 'PLANNED', 'CANNOT'):
+        out.append(f'| {s} | {total[s]} |')
+    out.append('')
+    inputs = defaultdict(int)
+    for r in rows:
+        inputs[r['input']] += 1
+    out += ['| input | entries |', '|---|---|',
+            f"| restore image alone (ipsw) | {inputs['ipsw']} |",
+            f"| needs the build's debug kit (kdk) | {inputs['kdk']} |",
+            f"| running machine only (live) | {inputs['live']} |", '',
+            f"Coverage: generated {total['GENERATED']}/{len(rows)}, IPSW-only {inputs['ipsw']}/{len(rows)}.", '']
+    by_area = defaultdict(list)
+    for r in rows:
+        by_area[r['area']].append(r)
+    for area, rs in by_area.items():
+        out += [f'## {area}', '', '| where | symbol | status | owner / reason |', '|---|---|---|---|']
+        for r in rs:
+            ln = r['lines']
+            where = f"{r['repo']}:{r['path']}:{ln[0]}" + (f' (+{len(ln) - 1})' if len(ln) > 1 else '')
+            out.append(f"| `{where}` | `{r['symbol']}` | {r['status']} | {r['note']} |")
+        out.append('')
+    return '\n'.join(out)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--aura', type=Path, help='an aura checkout (adds the aura rows)')
+    ap.add_argument('--out', type=Path)
+    a = ap.parse_args()
+    roots = {'linux': ROOT, 'aura': a.aura}
+    refs = {k: subprocess.run(['git', '-C', str(v), 'rev-parse', '--short=12', 'HEAD'],
+                              capture_output=True, text=True).stdout.strip() for k, v in roots.items() if v}
+    text = render(scan(roots), refs)
+    if a.out:
+        a.out.write_text(text + '\n')
+    else:
+        print(text)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

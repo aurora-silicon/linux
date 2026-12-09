@@ -288,3 +288,4 @@
 	};
 };
 
+#include "macbook-air-15-camera-cutout.dtsi"

@@ -2116,13 +2116,23 @@ impl SepData {
     /// Brings the sensor up as Touch ID is activated. Returns whether the
     /// attach fell short and a late retry should follow.
     fn attach_bringup(&self) -> bool {
-        if !self.profile.nonce_session && !sensor::is_bound() {
-            dev_warn_ratelimited!(
-                self.dev,
-                "sbio: no sensor bound at attach; catacomb restore ran but capture is unavailable\n"
-            );
-            diag::sensor_attach(registration::AttachState::NotReady);
-            return false;
+        if !sensor::is_bound() {
+            let (state, late) =
+                registration::unbound_attach(self.profile.nonce_session, dt::no_biometric_sensor());
+            diag::sensor_attach(state);
+            if late {
+                dev_warn_ratelimited!(
+                    self.dev,
+                    "sensor: no sensor bound at attach; retrying in {} s\n",
+                    LATE_ATTACH_DELAY_MS / 1000
+                );
+            } else {
+                dev_warn_ratelimited!(
+                    self.dev,
+                    "sbio: no sensor bound at attach; catacomb restore ran but capture is unavailable\n"
+                );
+            }
+            return late;
         }
         let outcome = self.bring_sensor_online_retrying(
             c"attach-time",
@@ -2179,6 +2189,20 @@ impl SepData {
             // An enrol or a verify got there first.
             diag::sensor_attach(registration::AttachState::Attached);
             this.capture_end();
+            return;
+        }
+        if !sensor::is_bound() {
+            if dt::no_biometric_sensor() {
+                dev_warn_ratelimited!(
+                    this.dev,
+                    "sensor: absent at late attach; capture unavailable\n"
+                );
+                diag::sensor_attach(registration::AttachState::NotReady);
+                this.capture_end();
+                return;
+            }
+            this.capture_end();
+            Self::defer_late_attach(this);
             return;
         }
         dev_info_ratelimited!(
@@ -2745,6 +2769,9 @@ impl SepData {
         if !self.prepare_verify_sensor(token_bytes) {
             return;
         }
+        // From here the sensor captures: a press on it must not reach the
+        // power key. Not before, so a refusal opens no window.
+        let _reading = crate::sensor::Reading::begin();
 
         // Each verify matches under its own unlock evaluation: a context whose
         // preflight leaves a biometric match outstanding, carried in the image
@@ -3318,6 +3345,8 @@ impl SepData {
         if !self.prepare_enrolment_sensor() {
             return;
         }
+        // As in run_verify(): only once the sensor captures.
+        let _reading = crate::sensor::Reading::begin();
 
         let Some(open) = self.begin_enrolment_on_enclave() else {
             dev_err_ratelimited!(self.dev, "enrol: the enclave would not start an enrolment; see the preceding step\n");

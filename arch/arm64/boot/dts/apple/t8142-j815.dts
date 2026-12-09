@@ -418,21 +418,12 @@
 };
 
 /*
- * The MagSafe 3 port's PD controller: ADT hpm5 on nub-spmi-a0, SID 8, port-type
- * 0x11. It has no USB data path, so it gets no connector node; tipd registers a
- * Type-C port and a power supply for it, as on J714s. The bus is polled on
- * T8142, so like hpm0 and hpm1 it has no interrupts. Its ADT features-supported
- * is <3>, "Power In" only: no liquid detection.
+ * The MagSafe 3 port's PD controller (t8142-magsafe.dtsi, from t8142-j813-usb.dtsi)
+ * follows the system's sleep and its rules, as on hpm0/hpm1 and J714s's hpm5.
  */
-&nub_spmi_a0 {
-	hpm5: usb-pd@8 {
-		compatible = "apple,sn201202x";
-		reg = <0x8 SPMI_USID>;
-		apple,no-liquid-detection;
-		/* Follow the system's sleep and its rules, as on hpm0/hpm1 and J714s's hpm5. */
-		apple,sleep-ssps;
-		apple,sleep-ssps-rules;
-	};
+&hpm5 {
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
 };
 
 #include "t8142-j813-j815-sleep.dtsi"
@@ -451,3 +442,5 @@
  * display ADMACs, as on the J813, whose ADT these blocks match.
  */
 #include "t8142-j813-dpaudio.dtsi"
+
+#include "macbook-air-15-camera-cutout.dtsi"

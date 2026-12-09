@@ -24,6 +24,7 @@
 
 &wifi0 {
 	brcm,board-type = "apple,okinawa";
+	wakeup-source;
 };
 
 &bluetooth0 {
