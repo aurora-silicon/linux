@@ -940,7 +940,6 @@ struct QidPool {
     bitmap: [u64; 2], /* 128 QIDs: [0..32) and [64..96) render TA/FS pairs, [32..64) compute */
 }
 
-#[derive(Clone)]
 struct SlotEntry {
     slot: Arc<StampSlot>,
     user_stamp_cpu: usize,
@@ -5264,17 +5263,17 @@ impl Firmware {
         self.reset_gen.load(Ordering::Acquire)
     }
 
+    /// End every registered slot's pending fences with `err` (EIO also marks every VM lost).
+    /// Each slot is acted on under `slots`, as the recovery loop does: once `finish_slot` took it
+    /// out, nothing here writes through its VM status page, which may be unmapped right after.
     pub(crate) fn abort_all_slots(&self, err: Error) {
         let mark_lost = err == EIO;
         let rgen = self.reset_generation();
         for i in 0..(MAX_QIDS as usize) {
-            let slot = {
-                let g = self.slots.lock();
-                g[i].as_ref().map(|e| e.slot.clone())
-            };
-            if let Some(s) = slot {
+            let slots = self.slots.lock();
+            if let Some(ent) = slots[i].as_ref() {
                 if mark_lost {
-                    s.note_fault_hardirq(
+                    ent.slot.note_fault_hardirq(
                         kernel::uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_LOST,
                         0,
                         0,
@@ -5282,7 +5281,7 @@ impl Firmware {
                         rgen,
                     );
                 }
-                s.abort_all(err);
+                ent.slot.abort_all(err);
             }
         }
     }
