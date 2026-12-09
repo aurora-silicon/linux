@@ -284,8 +284,8 @@ const REGISTERS_V27_2_T6021: &[RegisterV27_2] = {
     ]
 };
 
-/// The memory caches the T6021 GPU uses: every MCC (0xff), the mask the G14X firmware
-/// defaults to for T6021.
+/// The memory caches the T6021 GPU uses, one bit per MCC: every MCC (0xff), as T6020's mask
+/// is every one of its 4.
 #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
 const ACTIVE_MCCS_V27_2_T6021: u64 = (1 << MCC_COUNT_T6021) - 1;
 
