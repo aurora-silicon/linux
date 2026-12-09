@@ -2426,7 +2426,7 @@ static void dwc3_apple_sleep_stop_work(struct work_struct *work)
 
 	appledwc->sleep_stop_ret = dwc3_apple_sleep_prepare_work(appledwc);
 	appledwc->sleep_stop_end = ktime_get();
-	complete(&appledwc->sleep_stop_done);
+	complete_all(&appledwc->sleep_stop_done);
 }
 
 /* A role change deferred by the sleep, applied once the controller is back. */
