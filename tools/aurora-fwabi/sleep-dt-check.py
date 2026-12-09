@@ -16,8 +16,8 @@ to the power-controller labelled ps_<name> (lower case) under its PMGR
 instance: the define must equal that node's reg. A define whose label is in
 another instance, or whose value differs, is an error. A binding marked
 complete must bind every define with its prefix; otherwise a define with no
-such node is listed as unbound (it is not in the DT; it stays a planned
-input from the restore-image ADT).
+such node is listed as unbound (it is not in the DT; sleep-adt-check.py
+binds it to the restore-image ADT by name).
 
 Usage: tools/aurora-fwabi/sleep-dt-check.py [--root DIR]
 """
@@ -42,7 +42,7 @@ BINDINGS = [
 NAMED = [
     ('sleep-t8112.h', 'T8112_PS_', 't8112-pmgr.dtsi', 'pmgr', True),
     ('sleep-t8112.h', 'T8112_AON_', 't8112-pmgr.dtsi', 'pmgr_mini', True),
-    # t602x-pmgr.dtsi lists part of each PMGR instance; the other words are ADT-only.
+    # t602x-pmgr.dtsi lists part of each PMGR instance; sleep-adt-check.py NAMED binds every word.
     ('sleep-t6020.h', 'T6020_PS_', 't602x-pmgr.dtsi', 'pmgr', False),
     ('sleep-t6020.h', 'T6020_PSE_', 't602x-pmgr.dtsi', 'pmgr_east', False),
     ('sleep-t6020.h', 'T6020_PSA_', 't602x-pmgr.dtsi', 'pmgr_mini', False),
