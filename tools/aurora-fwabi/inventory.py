@@ -77,6 +77,8 @@ def generated():
         syms.add((f'drivers/gpu/drm/asahi/{path}', name))
     for path, name in module('gpu-g14-records-check').BINDINGS:
         syms.add((f'drivers/gpu/drm/asahi/{path}', name))
+    for path, name in module('gpu-struct-layout-check').BINDINGS:
+        syms.add((f'drivers/gpu/drm/asahi/{path}', name))
     ave = json.loads((ROOT / 'drivers/media/platform/apple/ave/ave-fw-facts.json').read_text())
     for e in ave['builds']:
         syms.add(('drivers/media/platform/apple/ave/ave.h',
