@@ -1842,54 +1842,43 @@ mod tests {
     }
 
     #[test]
-    fn test_per_file_pool_shares() {
-        /* No single file may hold a whole device-wide pool. */
-        for c in chip::CHIPS.iter() {
-            let n = c.user_asid_count();
-            assert!(file::max_vms_per_file(c) >= 1);
-            assert!(file::max_vms_per_file(c) < n);
-        }
-        let q = chip::MAX_QUEUES_PER_FILE as usize;
-        assert!(q >= 1);
-        assert!(q < fw::CLASSIC_COMP_MAX_PIPES && q < fw::SKSM_COMP_GRAPH_SLOTS);
+    fn test_process_pool_shares() {
+        use file::{may_take, share_reserve, QuotaKind};
+        /* Stock `queue_share.rs`: half a pool always; more only while an eighth stays free for
+         * the others or nobody else holds any; ASIDs always leave that eighth. */
+        assert!(may_take(0, 31, 32, false));
+        assert!(may_take(16, 16, 32, false));
+        assert!(!may_take(16, 28, 32, false));
+        assert!(may_take(16, 20, 32, false));
+        assert!(may_take(27, 27, 32, true));
+        assert!(!may_take(28, 28, 32, true));
+        assert_eq!(share_reserve(20), 2);
+        assert_eq!(share_reserve(4), 1);
 
         let spec = chip::lookup_by_id(0x8132).unwrap();
         let quota = file::FileQuota::new(spec).unwrap();
-        assert_eq!(
-            quota.cap(file::QuotaKind::Vm) as usize,
-            file::max_vms_per_file(spec)
-        );
-        assert_eq!(quota.cap(file::QuotaKind::Queue), chip::MAX_QUEUES_PER_FILE);
-        let r = quota.cap(file::QuotaKind::SksmRenderGraph) as usize;
-        assert!(r >= 1 && r < fw::SKSM_RENDER_GRAPH_SLOTS);
-        let p = quota.cap(file::QuotaKind::ClassicRenderPair) as usize;
-        assert!(p >= 1 && p < fw::CLASSIC_RENDER_MAX_PAIRS);
-
-        /* Claims count up to the share, refuse beyond it, and give back on drop. */
-        for kind in [
-            file::QuotaKind::Vm,
-            file::QuotaKind::Queue,
-            file::QuotaKind::SksmRenderGraph,
-            file::QuotaKind::ClassicRenderPair,
-        ] {
-            let cap = quota.cap(kind);
-            let mut held: KVec<file::QuotaClaim> = KVec::new();
-            for _ in 0..cap {
-                held.push(quota.claim(kind).unwrap(), GFP_KERNEL).unwrap();
-            }
-            assert_eq!(quota.held(kind), cap);
-            assert_eq!(quota.claim(kind).err(), Some(ENOSPC));
-            /* A claim handed on (as to a quarantine slot) keeps counting until it is dropped. */
-            let quarantined: Option<file::QuotaClaim> = held.pop();
-            assert!(quarantined.is_some());
-            assert_eq!(quota.held(kind), cap);
-            assert_eq!(quota.claim(kind).err(), Some(ENOSPC));
-            drop(quarantined);
-            assert_eq!(quota.held(kind), cap - 1);
-            let again = quota.claim(kind).unwrap();
-            drop(again);
-            drop(held);
-            assert_eq!(quota.held(kind), 0);
+        let vms = quota.pool(QuotaKind::Vm);
+        assert_eq!(vms as usize, spec.user_asid_count());
+        assert_eq!(quota.pool(QuotaKind::Queue), chip::MAX_QUEUE_POOL);
+        let mut held: KVec<file::QuotaClaim> = KVec::new();
+        while let Ok(c) = quota.claim(QuotaKind::Vm) {
+            held.push(c, GFP_KERNEL).unwrap();
+        }
+        assert_eq!(held.len() as u32, vms - share_reserve(vms));
+        assert_eq!(quota.held(QuotaKind::Vm), vms - share_reserve(vms));
+        /* A claim handed on (as to a quarantine slot) keeps counting until it is dropped. */
+        let quarantined = held.pop().unwrap();
+        assert_eq!(quota.claim(QuotaKind::Vm).err(), Some(ENOSPC));
+        drop(quarantined);
+        drop(quota.claim(QuotaKind::Vm).unwrap());
+        drop(held);
+        assert_eq!(quota.held(QuotaKind::Vm), 0);
+        /* A process alone may hold a whole queue pool (the pool itself refuses more). */
+        let mut queues: KVec<file::QuotaClaim> = KVec::new();
+        for _ in 0..chip::MAX_QUEUE_POOL {
+            queues
+                .push(quota.claim(QuotaKind::Queue).unwrap(), GFP_KERNEL)
+                .unwrap();
         }
     }
 

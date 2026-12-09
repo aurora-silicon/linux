@@ -8,17 +8,18 @@
 //!   - `KICK`: brief per-file lookup lock -> drop -> per-queue `Mutex`.
 //!   - ZERO global device mutex on any ioctl hot path.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::Ordering;
 use kernel::bindings;
 use kernel::drm;
 use kernel::drm::gem::BaseObject;
+use kernel::mm::Mm;
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
 use kernel::sync::{new_mutex, Arc, Mutex};
 use kernel::uaccess::UserSlice;
 use kernel::uapi;
 
-use crate::chip::{per_file_share, ChipSpec, MAX_QUEUES_PER_FILE};
+use crate::chip::{ChipSpec, MAX_QUEUE_POOL};
 use crate::driver::{AuroraDrmDevice, AuroraDrmDriver, AuroraRegData};
 use crate::gem::{self, AuroraBo};
 use crate::queue::Queue;
@@ -27,18 +28,7 @@ use crate::vm::Vm;
 const MAX_VM_BIND_OPS: usize = 1024;
 const MAX_KICK_SYNCS: usize = 4096;
 
-/// Every VM holds one ASID for its lifetime.
-#[inline]
-pub(crate) const fn max_vms_per_file(spec: &ChipSpec) -> usize {
-    per_file_share(spec.user_asid_count())
-}
-
-/// Device-wide pools whose entries a DRM file's VMs and queues hold, counted per file.
-///
-/// An entry counts against the file that took it for as long as it is out of its pool: a
-/// pipe, pair or graph the driver had to quarantine because its last job had not finished
-/// keeps its claim until it is reclaimed, and a VM keeps its claim until it is freed, even
-/// after `VM_DESTROY` while a queue still holds it.
+/// Device-wide pools whose entries VMs and queues hold.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum QuotaKind {
     /// A user ASID, held by a VM.
@@ -51,88 +41,142 @@ pub(crate) enum QuotaKind {
     ClassicRenderPair,
 }
 
-/// Pool entries held by one DRM file's VMs, queues and quarantined pipes.
+const QUOTA_KINDS: usize = 4;
+
+/// Entries of the device's pools one process holds.
+struct ProcessShare {
+    /// The process's `mm_struct` address, 0 for a kernel thread.
+    key: usize,
+    /// Keeps the `mm_struct`, and with it `key`, from being reused while entries count.
+    _mm: Option<ARef<Mm>>,
+    held: [u32; QUOTA_KINDS],
+}
+
+/// Entries kept free for the other processes once one process holds half of a `pool`.
+#[inline]
+pub(crate) const fn share_reserve(pool: u32) -> u32 {
+    let r = pool / 8;
+    if r == 0 {
+        1
+    } else {
+        r
+    }
+}
+
+/// Whether a process holding `held` of the `total` entries of a `pool` counted device-wide may
+/// take another (stock `queue_share.rs` `may_take`). A process may always hold half of the
+/// pool; beyond that it needs `share_reserve` left free for the others, unless no other process
+/// holds any (`held == total`). Entries a process keeps for as long as it keeps a VM (`keep`,
+/// stock `may_take_held`) always leave the reserve, so a client started before the compositor
+/// cannot take every ASID.
+#[inline]
+pub(crate) const fn may_take(held: u32, total: u32, pool: u32, keep: bool) -> bool {
+    held < pool / 2
+        || (!keep && held == total)
+        || pool.saturating_sub(total.saturating_add(1)) >= share_reserve(pool)
+}
+
+/// The device's pools shared between processes, as stock `queue_share.rs` shares queues.
+///
+/// Entries count, device-wide, against the process (its `mm`) that took them, for as long as
+/// they are out of their pool: a pipe, pair or graph the driver had to quarantine keeps its
+/// claim until it is reclaimed, and a VM keeps its claim until it is freed, even after
+/// `VM_DESTROY` while a queue still holds it. Opening the device again changes nothing.
+#[pin_data]
 pub(crate) struct FileQuota {
-    vm_cap: u32,
-    vms: AtomicU32,
-    queues: AtomicU32,
-    sksm_render_graphs: AtomicU32,
-    classic_render_pairs: AtomicU32,
+    pools: [u32; QUOTA_KINDS],
+    #[pin]
+    processes: Mutex<KVec<ProcessShare>>,
 }
 
 impl FileQuota {
     pub(crate) fn new(spec: &ChipSpec) -> Result<Arc<Self>> {
-        Ok(Arc::new(
-            Self {
-                vm_cap: max_vms_per_file(spec) as u32,
-                vms: AtomicU32::new(0),
-                queues: AtomicU32::new(0),
-                sksm_render_graphs: AtomicU32::new(0),
-                classic_render_pairs: AtomicU32::new(0),
-            },
+        Arc::pin_init(
+            pin_init!(Self {
+                pools: [
+                    spec.user_asid_count() as u32,
+                    MAX_QUEUE_POOL,
+                    crate::fw::SKSM_RENDER_GRAPH_SLOTS as u32,
+                    crate::fw::CLASSIC_RENDER_MAX_PAIRS as u32,
+                ],
+                processes <- new_mutex!(KVec::new()),
+            }),
             GFP_KERNEL,
-        )?)
+        )
     }
 
-    /// Per-file cap of `kind`: a share of its device-wide pool.
-    pub(crate) fn cap(&self, kind: QuotaKind) -> u32 {
-        match kind {
-            QuotaKind::Vm => self.vm_cap,
-            QuotaKind::Queue => MAX_QUEUES_PER_FILE,
-            QuotaKind::SksmRenderGraph => per_file_share(crate::fw::SKSM_RENDER_GRAPH_SLOTS) as u32,
-            QuotaKind::ClassicRenderPair => {
-                per_file_share(crate::fw::CLASSIC_RENDER_MAX_PAIRS) as u32
-            }
-        }
+    /// Size of the device-wide pool of `kind`.
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn pool(&self, kind: QuotaKind) -> u32 {
+        self.pools[kind as usize]
     }
 
-    fn counter(&self, kind: QuotaKind) -> &AtomicU32 {
-        match kind {
-            QuotaKind::Vm => &self.vms,
-            QuotaKind::Queue => &self.queues,
-            QuotaKind::SksmRenderGraph => &self.sksm_render_graphs,
-            QuotaKind::ClassicRenderPair => &self.classic_render_pairs,
-        }
-    }
-
-    /// Entries of `kind` this file holds now.
+    /// Entries of `kind` the current process holds now.
     #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn held(&self, kind: QuotaKind) -> u32 {
-        self.counter(kind).load(Ordering::Acquire)
+        let key = current_key().0;
+        self.processes
+            .lock()
+            .iter()
+            .find(|p| p.key == key)
+            .map_or(0, |p| p.held[kind as usize])
     }
 
-    /// Take one entry of `kind`, or fail with `ENOSPC` when the file already holds its share.
-    /// The entry is given back when the returned claim is dropped.
+    /// Take one entry of `kind` for the current process, or fail with `ENOSPC` when `may_take`
+    /// refuses it. The entry is given back when the returned claim is dropped.
     pub(crate) fn claim(self: &Arc<Self>, kind: QuotaKind) -> Result<QuotaClaim> {
-        let cap = self.cap(kind);
-        let ctr = self.counter(kind);
-        let mut cur = ctr.load(Ordering::Acquire);
-        loop {
-            if cur >= cap {
-                return Err(ENOSPC);
-            }
-            match ctr.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => break,
-                Err(seen) => cur = seen,
+        let (key, mm) = current_key();
+        let k = kind as usize;
+        let mut procs = self.processes.lock();
+        let total = procs.iter().map(|p| p.held[k]).sum::<u32>();
+        let idx = procs.iter().position(|p| p.key == key);
+        let held = idx.map_or(0, |i| procs[i].held[k]);
+        if !may_take(held, total, self.pools[k], kind == QuotaKind::Vm) {
+            return Err(ENOSPC);
+        }
+        match idx {
+            Some(i) => procs[i].held[k] += 1,
+            None => {
+                let mut held = [0; QUOTA_KINDS];
+                held[k] = 1;
+                procs.push(ProcessShare { key, _mm: mm, held }, GFP_KERNEL)?;
             }
         }
         Ok(QuotaClaim {
             quota: self.clone(),
+            key,
             kind,
         })
     }
 }
 
-/// One pool entry counted against a file's quota until dropped. It moves with the entry: into
-/// a quarantine slot when the driver has to keep the entry out of use.
+/// The current process's key and an `mm` reference that keeps it from being reused.
+fn current_key() -> (usize, Option<ARef<Mm>>) {
+    let mm = kernel::current!().mm().map(|mm| ARef::from(&**mm));
+    (mm.as_ref().map_or(0, |mm| mm.as_raw() as usize), mm)
+}
+
+/// One pool entry counted against the process that took it until dropped. It moves with the
+/// entry: into a quarantine slot when the driver has to keep the entry out of use.
 pub(crate) struct QuotaClaim {
     quota: Arc<FileQuota>,
+    key: usize,
     kind: QuotaKind,
 }
 
 impl Drop for QuotaClaim {
     fn drop(&mut self) {
-        self.quota.counter(self.kind).fetch_sub(1, Ordering::AcqRel);
+        let gone = {
+            let mut procs = self.quota.processes.lock();
+            let Some(i) = procs.iter().position(|p| p.key == self.key) else {
+                return;
+            };
+            let k = self.kind as usize;
+            procs[i].held[k] = procs[i].held[k].saturating_sub(1);
+            (procs[i].held == [0; QUOTA_KINDS]).then(|| procs.swap_remove(i))
+        };
+        /* The `mm` reference goes outside the lock. */
+        drop(gone);
     }
 }
 
@@ -159,8 +203,7 @@ impl drm::file::DriverFile for AuroraFile {
     type Driver = AuroraDrmDriver;
 
     fn open(device: &AuroraDrmDevice<drm::Registered>) -> Result<Pin<KBox<Self>>> {
-        let spec = device.registration_data_with(|reg| reg.spec);
-        let quota = FileQuota::new(spec)?;
+        let quota = device.registration_data_with(|reg| reg.quota.clone());
         KBox::pin_init(
             pin_init!(Self {
                 vms <- new_mutex!(KVec::new()),

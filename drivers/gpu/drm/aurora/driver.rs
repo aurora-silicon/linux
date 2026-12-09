@@ -48,6 +48,8 @@ pub(crate) struct AuroraRegData<'a> {
     pub(crate) mem_bytes: AtomicI64,
     pub(crate) next_vm_id: AtomicU32,
     pub(crate) next_queue_id: AtomicU32,
+    /// The device's pools shared between processes.
+    pub(crate) quota: Arc<crate::file::FileQuota>,
     _marker: core::marker::PhantomData<&'a ()>,
 }
 
@@ -311,6 +313,7 @@ impl platform::Driver for AuroraPlatformDriver {
                 let drm_aref: ARef<AuroraDrmDevice> = (&*drm_unreg).into();
                 let uat_reg = uat.clone();
                 let fw_reg = fw.clone();
+                let quota = crate::file::FileQuota::new(spec)?;
                 let reg_init = pin_init!(AuroraRegData {
                     raw_dev,
                     spec,
@@ -321,6 +324,7 @@ impl platform::Driver for AuroraPlatformDriver {
                     mem_bytes: AtomicI64::new(0),
                     next_vm_id: AtomicU32::new(1),
                     next_queue_id: AtomicU32::new(1),
+                    quota,
                     _marker: core::marker::PhantomData,
                 });
                 // SAFETY: `reg` is stored in `AuroraPlatformData<'bound>` and dropped on unbind.
