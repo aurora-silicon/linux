@@ -5,6 +5,7 @@
 #include <linux/math.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/soc/apple/capture-privacy.h>
 #include <linux/soc/apple/display.h>
 #include <linux/string.h>
 #include <linux/sysfs.h>
@@ -560,6 +561,12 @@ static void isp_vb2_buf_queue(struct vb2_buffer *vb)
 static void apple_isp_capture_notify(struct apple_isp *isp)
 {
 	sysfs_notify(&isp->dev->kobj, NULL, "capture_active");
+	if (!isp->capture_indicator_required)
+		return;
+	if (video_is_registered(&isp->vdev))
+		sysfs_notify(&isp->vdev.dev.kobj, NULL, "capture_privacy_indicator");
+	if (video_is_registered(&isp->desk_vdev))
+		sysfs_notify(&isp->desk_vdev.dev.kobj, NULL, "capture_privacy_indicator");
 }
 
 static int apple_isp_start_streaming(struct apple_isp *isp)
@@ -1433,9 +1440,8 @@ static void isp_init_exposure_ctrls(struct apple_isp *isp)
 
 /*
  * Present on the capture nodes of a camera that the board gates on the
- * display's indicator: "kernel" while every frame needs the indicator
- * confirmed on the panel, "none" once the display turned out to be a profile
- * that admits the camera without one. See
+ * display's indicator. During capture, "kernel" requires confirmed coverage
+ * on the built-in panel. See
  * Documentation/ABI/testing/sysfs-capture-privacy-indicator.
  */
 static ssize_t capture_privacy_indicator_show(struct device *dev,
@@ -1443,8 +1449,14 @@ static ssize_t capture_privacy_indicator_show(struct device *dev,
 {
 	struct apple_isp *isp = video_get_drvdata(to_video_device(dev));
 
-	return sysfs_emit(buf, "%s\n",
-			  apple_isp_indicator_unsupported(isp) ? "none" : "kernel");
+	if (apple_capture_privacy_bypassed() || apple_isp_indicator_unsupported(isp))
+		return sysfs_emit(buf, "none\n");
+
+	if (test_bit(ISP_STATE_STREAMING, &isp->state) &&
+	    !apple_dcp_capture_indicator_visible(READ_ONCE(isp->dcp), APPLE_DCP_CAPTURE_CAMERA))
+		return sysfs_emit(buf, "none\n");
+
+	return sysfs_emit(buf, "kernel\n");
 }
 static DEVICE_ATTR_RO(capture_privacy_indicator);
 
