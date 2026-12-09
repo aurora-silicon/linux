@@ -1631,6 +1631,13 @@
 					};
 				};
 			};
+
+			/* ADT spmi-spitfireE1 */
+			pmic@9 {
+				compatible = "apple,spitfire-pmic", "apple,spmi-nvmem";
+				reg = <0x9 SPMI_USID>;
+				read-only;
+			};
 		};
 
 		nub_spmi_a0: spmi@364908000 {
