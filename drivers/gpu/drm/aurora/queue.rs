@@ -3219,37 +3219,15 @@ impl Queue {
             }
         }
 
-        /* Wait on input fences before taking per-queue submission lock */
-        let wait_ms = self.wait_timeout_ms();
+        /* Wait on input fences before taking the queue lock, before anything is committed. */
         for f in core::iter::Iterator::chain(
             stack_wait[..stack_wait_len].iter().flatten(),
             heap_wait.iter(),
         ) {
-            if shim::fence_is_signaled(f.raw()) {
-                continue;
-            }
-            // SAFETY: `f.raw()` is a live referenced `struct dma_fence`.
-            let ret = unsafe {
-                bindings::dma_fence_wait_timeout(
-                    f.raw(),
-                    true,
-                    bindings::__msecs_to_jiffies(wait_ms) as isize,
-                )
-            };
-            if ret < 0 {
-                return Err(Error::from_errno(ret as i32));
-            }
-            if ret == 0 {
-                self.fw.log_kick_timeout(
-                    "in_sync",
-                    self.qid,
-                    self.vm.asid,
-                    self.stamp_slot.in_flight() as u32,
-                    wait_ms,
-                );
-                return Err(ETIMEDOUT);
-            }
+            shim::fence_wait(f.raw())?;
         }
+        /* Bound on waits for this queue's own work below (backpressure, pool growth). */
+        let wait_ms = self.wait_timeout_ms();
 
         /* Phase 2: Per-queue lock — decode all pending packets transactionally */
         let mut g = self.inner.lock();

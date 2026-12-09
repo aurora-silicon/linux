@@ -443,29 +443,8 @@ impl AuroraFile {
         }
 
         /* Wait on input syncobjs before mutating page tables */
-        if !wait_fences.is_empty() {
-            let wait_ms = crate::module_parameters::hang_timeout_ms
-                .value()
-                .clamp(500, 60_000);
-            for f in wait_fences.iter() {
-                if crate::shim::fence_is_signaled(f.raw()) {
-                    continue;
-                }
-                // SAFETY: `f.raw()` is a live referenced `struct dma_fence`.
-                let ret = unsafe {
-                    bindings::dma_fence_wait_timeout(
-                        f.raw(),
-                        true,
-                        bindings::__msecs_to_jiffies(wait_ms) as isize,
-                    )
-                };
-                if ret < 0 {
-                    return Err(Error::from_errno(ret as i32));
-                }
-                if ret == 0 {
-                    return Err(ETIMEDOUT);
-                }
-            }
+        for f in wait_fences.iter() {
+            crate::shim::fence_wait(f.raw())?;
         }
 
         let bound_dev: &kernel::device::Device<kernel::device::Bound> = dev.as_ref().as_ref();
