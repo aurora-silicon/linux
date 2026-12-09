@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Check the G17P/G18G init-data root and main-configuration layout in
+"""Check the G17P/G17G/G18G init-data layout in
 drivers/gpu/drm/asahi/g18/fw/initdata.rs against
 drivers/gpu/drm/asahi/gpu-initdata-fields.json.
 
 The facts list, per build and object, the fields ([offset, size]) the macOS
 GPU driver stores to when it builds the init data, and the driver profile
 (RootProfile) that build is. For every profile with facts (J700G17P = 25G83,
-J873G18G26A428 = 26A428, J873G18G26B123 = 26B123) this check proves:
+J813G17G25G76 = 25G76, J873G18G26A428 = 26A428, J873G18G26B123 = 26B123)
+this check proves:
 
   WRITES       every field the driver's root and main encoders write for that
                profile (the constant plus an addend, a width, the roles) lies

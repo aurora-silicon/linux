@@ -3,7 +3,7 @@
 """The G17P/G18G init-data fields must match what the macOS builder writes.
 
 Control: tools/aurora-fwabi/gpu-struct-check.py passes on this tree for the
-J700G17P, J873G18G26A428 and J873G18G26B123 facts, every root and main write
+J700G17P, J813G17G25G76, J873G18G26A428 and J873G18G26B123 facts, every root and main write
 in the two encoders is classified, and the check proves the root sizes and
 the deliberately zero root field. Mutations prove
 each path is read: a moved driver offset (ROOT_STATUS_A), a field dropped from
@@ -11,7 +11,7 @@ the facts (the primary main mask), a facts store into the zero field, a
 changed root size, a facts store that covers a NOT_BUILT write, a new
 unclassified encoder write, and a driver write made in the wrong role (the
 bundle views on the secondary), a dropped G18G secondary policy pointer and a
-shrunk G18G root size must each fail. Hardware data and region C: a dropped
+shrunk G18G root size and a dropped J813 primary main mask must each fail. Hardware data and region C: a dropped
 chip-id field, a dropped callee-filled range (G18G relative ladder A), a
 facts store into the zero firmware-state word, a dropped region C counter
 field, a moved G18G perf offset and a new unclassified hardware-data write
@@ -61,6 +61,7 @@ FACT_MUTATIONS = {
     'fact-zero-field': lambda f: objects(f)['root_primary'].append(['0x10', 8]),
     'fact-not-built': lambda f: objects(f)['main_primary'].append(['0x4c0', 4]),
     'fact-g18g-policy': lambda f: drop(f, 'main_secondary', '0x481', 'J873G18G26B123'),
+    'fact-j813-mask': lambda f: drop(f, 'main_primary', '0x3e0', 'J813G17G25G76'),
     'fact-hw-chip': lambda f: hw_drop(f, 'hw_data', '0xe90'),
     'fact-hw-ref': lambda f: hw(f, 'hw_data', 'J873G18G26B123')['refs'].remove('0x19e4'),
     'fact-hw-state': lambda f: hw(f, 'hw_data')['fields'].append(['0x2630', 4]),
@@ -106,7 +107,7 @@ def main():
     writes = chk.encoder_writes(text)
     assert ('ROOT_VERSION', 0) in writes and ('MAIN_REGION_VIEWS', 0x18) in writes, sorted(writes)
     assert ('G18G_26A428_MAIN_SECONDARY_POLICY_PTR', 0) in writes, sorted(writes)
-    assert {b['profile'] for b in facts['builds']} >= {'J700G17P', 'J873G18G26A428', 'J873G18G26B123'}
+    assert {b['profile'] for b in facts['builds']} >= {'J700G17P', 'J813G17G25G76', 'J873G18G26A428', 'J873G18G26B123'}
     assert ('g18/fw/initdata.rs', 'ROOT_ZERO_10') in chk.BINDINGS
     assert ('g18/fw/initdata.rs', 'ROOT_SIZE_SECONDARY') in chk.BINDINGS
     assert ('g18/fw/initdata.rs', 'G18G_26A428_HW_PERF_ROW_STRIDE') in chk.BINDINGS

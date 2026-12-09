@@ -64,8 +64,8 @@ that must fail.
   (per firmware build, GPU and init-data object, the fields the macOS GPU
   driver stores to when it builds the init data, from the restore image's
   kernelcache) against the root and main-configuration encoders in
-  `g18/fw/initdata.rs` for each profile with facts: J700 G17P (25G83), J873
-  G18G (26A428, 26B123). Every constant-addressed driver write of that
+  `g18/fw/initdata.rs` for each profile with facts: J700 G17P (25G83), J813
+  G17G (25G76), J873 G18G (26A428, 26B123). Every constant-addressed driver write of that
   profile must lie inside fields the builder writes in the same role; the
   field the driver leaves zero must be unwritten; each root size must end at
   its role's last field (G18G roots are 0xc8 for both roles, so the primary
