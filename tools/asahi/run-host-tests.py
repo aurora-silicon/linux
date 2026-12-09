@@ -1181,6 +1181,11 @@ SUITES = [
     ('fwabi-dcp-push-sizes-clone-names', FWABI, ['python3', '-I', '-B', 'dcp-push-sizes-tests.py', '--mutation', 'clone-names'], KILL),
     ('fwabi-dcp-push-sizes-map-literals', FWABI, ['python3', '-I', '-B', 'dcp-push-sizes-tests.py', '--mutation', 'map-literals'], KILL),
     ('fwabi-inventory', FWABI, ['python3', '-I', '-B', 'inventory-tests.py']),
+    # fwabi: the sleep profiles' power-state lists equal the PMGR power-controllers of the device tree.
+    ('fwabi-sleep-dt', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py']),
+    ('fwabi-sleep-dt-drop-word', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py', '--mutation', 'drop-word'], KILL),
+    ('fwabi-sleep-dt-repeat-word', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py', '--mutation', 'repeat-word'], KILL),
+    ('fwabi-sleep-dt-add-node', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py', '--mutation', 'add-node'], KILL),
     ('fwabi-facts-update', FWABI, ['python3', '-I', '-B', 'facts-update-tests.py']),
     ('fwabi-facts-update-overwrite', FWABI, ['python3', '-I', '-B', 'facts-update-tests.py', '--mutation', 'overwrite'], KILL),
     ('fwabi-facts-update-duplicate', FWABI, ['python3', '-I', '-B', 'facts-update-tests.py', '--mutation', 'duplicate'], KILL),
