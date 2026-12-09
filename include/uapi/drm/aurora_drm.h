@@ -57,6 +57,20 @@ enum drm_aurora_cap_flags {
 	DRM_AURORA_CAP_HIGH_PRIORITY	= 1ULL << 3,
 };
 
+/**
+ * Backward-compatible extensions reported in drm_aurora_device_info.feat_compat.
+ *
+ * DRM_AURORA_FEAT_COMPUTE_RESOURCES: DRM_AURORA_PKT_COMPUTE packets accept one
+ * DRM_AURORA_SUB_RESOURCES sub-block listing the storage of every linked
+ * dispatch in the command stream (struct drm_aurora_sub_resources followed by
+ * struct drm_aurora_compute_program entries). The kernel sizes the queue's
+ * private-memory pool and the dispatch resource words from it. Without this
+ * bit, any DRM_AURORA_SUB_RESOURCES sub-block is refused with EOPNOTSUPP.
+ */
+enum drm_aurora_feat_compat_flags {
+	DRM_AURORA_FEAT_COMPUTE_RESOURCES	= 1ULL << 0,
+};
+
 enum drm_aurora_sched_tier {
 	DRM_AURORA_TIER_CLASSIC		= 1, /* M1/M2 (27.2), M3, M4 base */
 	DRM_AURORA_TIER_SKSM_HAL200	= 2, /* M4 Pro/Max, A18 Pro */
@@ -362,6 +376,12 @@ struct drm_aurora_kick {
  * Shared-Ring Command Packets & TLV Sub-Blocks (Zero Dead Bytes)
  * ========================================================================= */
 
+/*
+ * Largest packet (header, body and every sub-block) the kernel decodes;
+ * a larger drm_aurora_pkt_hdr.size_bytes is refused with EINVAL.
+ */
+#define DRM_AURORA_MAX_PKT_BYTES	4096
+
 enum drm_aurora_pkt_type {
 	DRM_AURORA_PKT_NOP		= 0, /* Ring-wrap padding */
 	DRM_AURORA_PKT_RENDER		= 1,
@@ -508,6 +528,18 @@ struct drm_aurora_sub_ray_query {
 	__u32 pad;
 };
 
+/**
+ * DRM_AURORA_SUB_RESOURCES payload.
+ *
+ * On a DRM_AURORA_PKT_COMPUTE packet of a device reporting
+ * DRM_AURORA_FEAT_COMPUTE_RESOURCES: sma_units, mesh_storage_bytes,
+ * task_storage_bytes and scratch_bytes must be zero, program_count is at
+ * least 1, the sub-block header's count equals program_count, and exactly
+ * program_count struct drm_aurora_compute_program entries follow (the whole
+ * packet stays within DRM_AURORA_MAX_PKT_BYTES). At most one such sub-block
+ * per packet. Anything else is refused with EINVAL; the sub-block on any
+ * other packet type or device is refused with EOPNOTSUPP.
+ */
 struct drm_aurora_sub_resources {
 	__u32 sma_units;
 	__u32 mesh_storage_bytes;
@@ -515,6 +547,25 @@ struct drm_aurora_sub_resources {
 	__u32 scratch_bytes;
 	__u64 program_count;
 	/* Followed by variable descriptor entries if needed by HAL300/400 */
+};
+
+/**
+ * struct drm_aurora_compute_program - Storage of one linked compute dispatch.
+ *
+ * List each distinct dispatch profile of the compute packet's command stream.
+ * The kernel evaluates every entry separately and combines their demands
+ * before publishing the packet. All sizes are bytes. Mirrors
+ * struct drm_asahi_compute_program, padded to 8 bytes.
+ */
+struct drm_aurora_compute_program {
+	__u32 primary_bytes;		/* Per-thread primary storage */
+	__u32 secondary_bytes;		/* Per-thread secondary storage */
+	__u32 linked_bytes;		/* Additional primary storage after linking */
+	__u32 minimum_primary_bytes;	/* Minimum primary storage across variants */
+	__u32 threadgroup_bytes;	/* Storage shared by a workgroup */
+	__u32 threads;			/* Invocations in a workgroup (> 0) */
+	__u32 flags;			/* MBZ */
+	__u32 pad;			/* MBZ */
 };
 
 struct drm_aurora_attachment_span {
