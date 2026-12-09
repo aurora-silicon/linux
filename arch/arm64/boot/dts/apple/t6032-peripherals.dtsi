@@ -141,42 +141,6 @@
 		reg = <0x3 0xc5044000 0x0 0x4000>;
 	};
 
-	ultra_dart_apciec00: iommu@721008000 {
-		compatible = "apple,t6031-dart", "apple,t8110-dart";
-		reg = <0x7 0x21008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 0 1348 IRQ_TYPE_LEVEL_HIGH>;
-		#iommu-cells = <1>;
-		status = "disabled";
-	};
-
-	ultra_dart_apciec10: iommu@b21008000 {
-		compatible = "apple,t6031-dart", "apple,t8110-dart";
-		reg = <0xb 0x21008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 0 1376 IRQ_TYPE_LEVEL_HIGH>;
-		#iommu-cells = <1>;
-		status = "disabled";
-	};
-
-	ultra_dart_apciec20: iommu@f21008000 {
-		compatible = "apple,t6031-dart", "apple,t8110-dart";
-		reg = <0xf 0x21008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 0 1404 IRQ_TYPE_LEVEL_HIGH>;
-		#iommu-cells = <1>;
-		status = "disabled";
-	};
-
-	ultra_dart_apciec30: iommu@1321008000 {
-		compatible = "apple,t6031-dart", "apple,t8110-dart";
-		reg = <0x13 0x21008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 0 1432 IRQ_TYPE_LEVEL_HIGH>;
-		#iommu-cells = <1>;
-		status = "disabled";
-	};
-
 	/* Keep disabled: internal PCIe PIODMA stalls under ASPM L1.2 (#3345). */
 	ultra_apcie0_piodma: dma-controller@594010000 {
 		compatible = "apple,t6032-pcie-piodma", "apple,pcie-piodma";
@@ -751,24 +715,6 @@
 	ultra_dart_ave33: filter@3c5044000 {
 		compatible = "apple,t6032-dapf", "apple,dapf";
 		reg = <0x3 0xc5044000 0x0 0x4000>;
-	};
-
-	ultra_dart_apciec40: iommu@721008000 {
-		compatible = "apple,t6031-dart", "apple,t8110-dart";
-		reg = <0x7 0x21008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1 1348 IRQ_TYPE_LEVEL_HIGH>;
-		#iommu-cells = <1>;
-		status = "disabled";
-	};
-
-	ultra_dart_apciec50: iommu@b21008000 {
-		compatible = "apple,t6031-dart", "apple,t8110-dart";
-		reg = <0xb 0x21008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1 1376 IRQ_TYPE_LEVEL_HIGH>;
-		#iommu-cells = <1>;
-		status = "disabled";
 	};
 
 	ultra_apciec4_piodma: dma-controller@722000000 {
