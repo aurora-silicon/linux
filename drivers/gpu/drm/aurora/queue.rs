@@ -3006,8 +3006,8 @@ impl Queue {
             return Err(EINVAL);
         }
 
-        let total_ring_bo_size =
-            (uapi::DRM_AURORA_RING_DATA_OFFSET as usize) + (ring_bytes as usize);
+        /* The ring holds only packets. */
+        let total_ring_bo_size = ring_bytes as usize;
         let ring_bo = gem::create_internal_bo(ddev, total_ring_bo_size, false)?;
         let ring_mmap_offset = ring_bo.create_mmap_offset()?;
         let ring_vmap = ring_bo.owned_vmap::<0>()?;
@@ -3044,7 +3044,7 @@ impl Queue {
 
         let vm_status_ptr = vm.status_page_ptr();
         let stamp_slot = match Arc::pin_init(
-            StampSlot::new_with_base(qid, stamp_base, prog_ptr, vm_status_ptr),
+            StampSlot::new_with_base(qid, stamp_base, vm_status_ptr),
             GFP_KERNEL,
         ) {
             Ok(s) => s,
@@ -3056,17 +3056,17 @@ impl Queue {
                 return Err(e);
             }
         };
-        let render_stamp_slot =
-            match Arc::pin_init(StampSlot::new(qid, prog_ptr, vm_status_ptr), GFP_KERNEL) {
-                Ok(s) => s,
-                Err(e) => {
-                    if let Some(pipe) = classic_comp.take() {
-                        fw.return_classic_comp_pipe(pipe);
-                    }
-                    fw.free_qid(qid);
-                    return Err(e);
+        let render_stamp_slot = match Arc::pin_init(StampSlot::new(qid, vm_status_ptr), GFP_KERNEL)
+        {
+            Ok(s) => s,
+            Err(e) => {
+                if let Some(pipe) = classic_comp.take() {
+                    fw.return_classic_comp_pipe(pipe);
                 }
-            };
+                fw.free_qid(qid);
+                return Err(e);
+            }
+        };
 
         let failed = match stamp_slot.ended_fence(EIO) {
             Ok(f) => f,
@@ -3579,14 +3579,9 @@ impl Queue {
             return Err(EINVAL);
         }
 
-        // SAFETY: the ring BO's vmap covers `DRM_AURORA_RING_DATA_OFFSET + ring_bytes` bytes.
-        let ring_data_ptr = unsafe {
-            g.ring_vmap_ptr
-                .add(uapi::DRM_AURORA_RING_DATA_OFFSET as usize)
-        };
-        // SAFETY: `ring_data_ptr` covers `self.ring_bytes` bytes of the pinned shmem BO.
+        // SAFETY: the ring BO's vmap covers `self.ring_bytes` bytes of the pinned shmem BO.
         let ring_slice =
-            unsafe { core::slice::from_raw_parts(ring_data_ptr, self.ring_bytes as usize) };
+            unsafe { core::slice::from_raw_parts(g.ring_vmap_ptr, self.ring_bytes as usize) };
 
         let ring_mask = self.ring_bytes - 1;
         let compute_resources = self
@@ -4089,12 +4084,7 @@ impl Queue {
 
                     let fence = if is_compute {
                         if self.spec.is_classic() {
-                            let (fence, stamp_val) = self.stamp_slot.push_full(
-                                cmd.seq,
-                                true,
-                                core::ptr::null_mut(),
-                                ts_writes,
-                            )?;
+                            let (fence, stamp_val) = self.stamp_slot.push_full(true, ts_writes)?;
                             let rollback = StampRollback::new(&self.stamp_slot, stamp_val);
                             /* Bumps the UMA "submitted" counter firmware reads: only once the
                              * fence exists, so a failed push never leaves it one ahead. */
@@ -4245,12 +4235,7 @@ impl Queue {
                             g.last_was_compute = true;
                             fence
                         } else {
-                            let (fence, stamp_val) = self.stamp_slot.push_full(
-                                cmd.seq,
-                                true,
-                                core::ptr::null_mut(),
-                                ts_writes,
-                            )?;
+                            let (fence, stamp_val) = self.stamp_slot.push_full(true, ts_writes)?;
                             let rollback = StampRollback::new(&self.stamp_slot, stamp_val);
                             /* SKSM Compute (G17P HAL200 / M5 HAL300) */
                             let comp_prior_render = if cmd.compute.prior_render != 0
@@ -4613,12 +4598,7 @@ impl Queue {
                         let render_in_flight = st.stamp_slot.in_flight() > 0;
                         let rslot = (st.pipe.submitted as usize) % CLASSIC_RENDER_SLOTS;
 
-                        let (fence, stamp_val) = st.stamp_slot.push_full(
-                            cmd.seq,
-                            false,
-                            g.progress_vmap_ptr,
-                            ts_writes,
-                        )?;
+                        let (fence, stamp_val) = st.stamp_slot.push_full(false, ts_writes)?;
                         let rollback = StampRollback::new(&st.stamp_slot, stamp_val);
                         let (acq, reset_changed) = Vm::classic_render_acquire(
                             st.pipe.pool.as_deref().ok_or(ENODEV)?,
@@ -4992,12 +4972,8 @@ impl Queue {
                         fence
                     } else {
                         /* SKSM Render (G17P HAL200 & M5 HAL300); the pre-check took the graph. */
-                        let (fence, stamp_val) = self.render_stamp_slot.push_full(
-                            cmd.seq,
-                            false,
-                            core::ptr::null_mut(),
-                            ts_writes,
-                        )?;
+                        let (fence, stamp_val) =
+                            self.render_stamp_slot.push_full(false, ts_writes)?;
                         let rollback = StampRollback::new(&self.render_stamp_slot, stamp_val);
                         let prior_comp_kick = if self.stamp_slot.in_flight() > 0 {
                             g.last_comp_kick
@@ -5812,10 +5788,9 @@ impl Queue {
 impl PinnedDrop for Queue {
     fn drop(self: Pin<&mut Self>) {
         /* Claims move into a quarantine with what they count, and are given back otherwise. */
-        let (prog_ptr, comp_pipe, sksm_comp, sksm_rend, mut qid_claim, mut rend_claim) = {
+        let (comp_pipe, sksm_comp, sksm_rend, mut qid_claim, mut rend_claim) = {
             let mut g = self.inner.lock();
             (
-                g.progress_vmap_ptr,
                 g.classic_comp.take(),
                 g.sksm_compute.take(),
                 g.sksm_render.take(),
@@ -5823,9 +5798,6 @@ impl PinnedDrop for Queue {
                 g.sksm_render_claim.take(),
             )
         };
-        if self.spec.is_classic() {
-            self.vm.detach_classic_render_progress(prog_ptr);
-        }
         let mut keep_qid_quarantined = false;
         let mut quarantined_vm = false;
         if let Some(mut pipe) = comp_pipe {
@@ -5837,7 +5809,6 @@ impl PinnedDrop for Queue {
                     pipe.last_target,
                 )
             };
-            self.stamp_slot.detach_progress_ptr(prog_ptr);
             pipe.stamp_base = self.stamp_slot.current_stamp();
             if drained {
                 self.fw.finish_slot(self.event_id);
@@ -5875,7 +5846,6 @@ impl PinnedDrop for Queue {
                         fsleep(Delta::from_micros(50));
                     }
                 }
-                self.stamp_slot.detach_progress_ptr(prog_ptr);
                 self.vm.release_sksm_wn_mask(sc.wn_active_mask);
                 sc.wn_active_mask = 0;
                 sc.wn_stamp = [0; SKSM_WN_SLOTS];
@@ -5986,7 +5956,6 @@ impl PinnedDrop for Queue {
                         fsleep(Delta::from_micros(50));
                     }
                 }
-                self.render_stamp_slot.detach_progress_ptr(prog_ptr);
                 self.vm.release_sksm_wn_mask(sr.wn_active_mask);
                 sr.wn_active_mask = 0;
                 sr.wn_stamp = [0; SKSM_WN_SLOTS];
@@ -6098,8 +6067,6 @@ impl PinnedDrop for Queue {
         }
         /* A slot still registered (its pipe or graph quarantined) keeps its pending fences;
          * only the progress page, freed with this queue, is detached from it. */
-        self.stamp_slot.detach_progress_ptr(prog_ptr);
-        self.render_stamp_slot.detach_progress_ptr(prog_ptr);
         self.stamp_slot.drain_retired_timestamps();
         self.render_stamp_slot.drain_retired_timestamps();
         crate::shim::vma_revoke(self.progress_bo.as_raw(), self.owner_file);

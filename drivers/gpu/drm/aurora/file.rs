@@ -266,16 +266,14 @@ impl AuroraFile {
     /* 2. DRM_IOCTL_AURORA_GET_TIME (LOCKLESS) */
     pub(crate) fn get_time(
         _dev: &AuroraDrmDevice<drm::Registered>,
-        reg: &AuroraRegData<'_>,
+        _reg: &AuroraRegData<'_>,
         args: &mut uapi::drm_aurora_get_time,
         _file: &drm::File<Self>,
     ) -> Result<u32> {
         if args.flags != 0 {
             return Err(EINVAL);
         }
-        let (ticks, ns) = reg.topo.read_time();
-        args.gpu_timestamp = ticks;
-        args.tv_nsec = ns;
+        args.gpu_timestamp = crate::shim::timer_counter();
         Ok(0)
     }
 
@@ -304,7 +302,6 @@ impl AuroraFile {
             vm_id,
             args.kernel_start,
             args.kernel_end,
-            reg.fw.reset_generation(),
         )?;
         let status_off = vm.status_mmap_offset;
         let kstart = vm.kernel_start;
@@ -348,13 +345,7 @@ impl AuroraFile {
         args: &mut uapi::drm_aurora_vm_bind,
         file: &drm::File<Self>,
     ) -> Result<u32> {
-        if args.flags != 0
-            || args.pad0 != 0
-            || args.pad1 != 0
-            || args.pad2 != 0
-            || args.num_ops == 0
-            || (args.num_ops as usize) > MAX_VM_BIND_OPS
-        {
+        if args.flags != 0 || args.num_ops == 0 || (args.num_ops as usize) > MAX_VM_BIND_OPS {
             return Err(EINVAL);
         }
         let expected_stride = core::mem::size_of::<uapi::drm_aurora_vm_bind_op>() as u32;
@@ -447,17 +438,6 @@ impl AuroraFile {
             reg.topo.memory_limit,
         )?;
         let aligned_size = bo.size() as u64;
-        let has_ro_shadow = bind_on_create && args.bind_ro_shadow_va != 0;
-        if has_ro_shadow {
-            let pri_end = args.bind_va.checked_add(aligned_size).ok_or(EINVAL)?;
-            let ro_end = args
-                .bind_ro_shadow_va
-                .checked_add(aligned_size)
-                .ok_or(EINVAL)?;
-            if args.bind_va < ro_end && args.bind_ro_shadow_va < pri_end {
-                return Err(EINVAL);
-            }
-        }
 
         if bind_on_create {
             if let Some(ref vm) = vm_opt {
@@ -472,28 +452,6 @@ impl AuroraFile {
                     args.bind_prot,
                     false,
                 )?;
-                if has_ro_shadow {
-                    let ro_prot =
-                        args.bind_prot & !uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE;
-                    if let Err(e) = vm.bind_bo(
-                        bound_dev,
-                        &bo,
-                        args.bind_ro_shadow_va,
-                        0,
-                        aligned_size,
-                        ro_prot,
-                        false,
-                    ) {
-                        let unmap = uapi::drm_aurora_vm_bind_op {
-                            op: uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_UNMAP,
-                            va: args.bind_va,
-                            size: aligned_size,
-                            ..Default::default()
-                        };
-                        let _ = vm.bind_batch(bound_dev, &[(unmap, None)]);
-                        return Err(e);
-                    }
-                }
             }
         }
 
@@ -510,18 +468,7 @@ impl AuroraFile {
                             size: aligned_size,
                             ..Default::default()
                         };
-                        if has_ro_shadow {
-                            let unmap_ro = uapi::drm_aurora_vm_bind_op {
-                                op: uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_UNMAP,
-                                va: args.bind_ro_shadow_va,
-                                size: aligned_size,
-                                ..Default::default()
-                            };
-                            let _ =
-                                vm.bind_batch(bound_dev, &[(unmap_pri, None), (unmap_ro, None)]);
-                        } else {
-                            let _ = vm.bind_batch(bound_dev, &[(unmap_pri, None)]);
-                        }
+                        let _ = vm.bind_batch(bound_dev, &[(unmap_pri, None)]);
                     }
                 }
                 return Err(e);
@@ -631,41 +578,7 @@ impl AuroraFile {
         Ok(0)
     }
 
-    /* 9. DRM_IOCTL_AURORA_GEM_CONTROL */
-    pub(crate) fn gem_control(
-        _dev: &AuroraDrmDevice<drm::Registered>,
-        _reg: &AuroraRegData<'_>,
-        args: &mut uapi::drm_aurora_gem_control,
-        file: &drm::File<Self>,
-    ) -> Result<u32> {
-        if args.pad != 0 {
-            return Err(EINVAL);
-        }
-        let bo = AuroraBo::lookup_handle(file, args.handle)?;
-        match args.op {
-            uapi::drm_aurora_gem_control_op_DRM_AURORA_GEM_CTRL_MADVISE_WILLNEED => {
-                if bo.userptr.is_some() {
-                    return Err(EINVAL);
-                }
-                args.retained = u32::from(bo.madvise(0));
-            }
-            uapi::drm_aurora_gem_control_op_DRM_AURORA_GEM_CTRL_MADVISE_DONTNEED => {
-                if bo.userptr.is_some() {
-                    return Err(EINVAL);
-                }
-                let retained = bo.madvise(1);
-                args.retained = u32::from(retained);
-            }
-            uapi::drm_aurora_gem_control_op_DRM_AURORA_GEM_CTRL_RESIDENCY_NORMAL
-            | uapi::drm_aurora_gem_control_op_DRM_AURORA_GEM_CTRL_RESIDENCY_KEEP => {
-                args.retained = 1;
-            }
-            _ => return Err(EINVAL),
-        }
-        Ok(0)
-    }
-
-    /* 10. DRM_IOCTL_AURORA_QUEUE_CREATE */
+    /* 9. DRM_IOCTL_AURORA_QUEUE_CREATE */
     pub(crate) fn queue_create(
         dev: &AuroraDrmDevice<drm::Registered>,
         reg: &AuroraRegData<'_>,
@@ -713,7 +626,7 @@ impl AuroraFile {
         Ok(0)
     }
 
-    /* 11. DRM_IOCTL_AURORA_QUEUE_DESTROY */
+    /* 10. DRM_IOCTL_AURORA_QUEUE_DESTROY */
     pub(crate) fn queue_destroy(
         _dev: &AuroraDrmDevice<drm::Registered>,
         _reg: &AuroraRegData<'_>,
@@ -733,7 +646,7 @@ impl AuroraFile {
         Ok(0)
     }
 
-    /* 12. DRM_IOCTL_AURORA_KICK (32-byte doorbell, zero global lock) */
+    /* 11. DRM_IOCTL_AURORA_KICK (32-byte doorbell, zero global lock) */
     pub(crate) fn kick(
         dev: &AuroraDrmDevice<drm::Registered>,
         _reg: &AuroraRegData<'_>,

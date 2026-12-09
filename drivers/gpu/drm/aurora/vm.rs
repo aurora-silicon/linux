@@ -359,7 +359,6 @@ impl Vm {
         id: u32,
         req_kstart: u64,
         req_kend: u64,
-        reset_gen: u64,
     ) -> Result<Arc<Self>> {
         let mask = (PAGE_SIZE as u64) - 1;
         let (kstart, kend) = if req_kstart == 0 && req_kend == 0 {
@@ -398,7 +397,6 @@ impl Vm {
                 &raw mut (*ptr).status,
                 uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_OK,
             );
-            core::ptr::write_volatile(&raw mut (*ptr).reset_generation, reset_gen);
         }
 
         let (scratch_page_cpu, scratch_page_dma) = shim::pt_alloc(raw_dev).ok_or(ENOMEM)?;
@@ -1405,12 +1403,7 @@ impl Vm {
             let pipe = fw.checkout_classic_render_pipe()?;
             let pair_id = pipe.pair_id;
             let slot = match Arc::pin_init(
-                StampSlot::new_with_base(
-                    pair_id,
-                    pipe.stamp_base,
-                    core::ptr::null_mut(),
-                    self.status_page_ptr(),
-                ),
+                StampSlot::new_with_base(pair_id, pipe.stamp_base, self.status_page_ptr()),
                 GFP_KERNEL,
             ) {
                 Ok(s) => s,
@@ -1617,16 +1610,6 @@ impl Vm {
                 None
             }
         })
-    }
-
-    pub(crate) fn detach_classic_render_progress(&self, ptr: *mut uapi::drm_aurora_queue_progress) {
-        if ptr.is_null() {
-            return;
-        }
-        let guard = self.classic_render_pipe.lock();
-        if let Some(ref st) = *guard {
-            st.stamp_slot.detach_progress_ptr(ptr);
-        }
     }
 
     pub(crate) fn abort_classic_render_slot(&self, err: Error) {

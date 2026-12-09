@@ -7,8 +7,8 @@
  * Design invariants (always-on, never feature-negotiated):
  * - Async shared-memory submission rings mapped per queue (zero payload copy_from_user).
  * - Read-only per-VM status page and per-queue progress page (zero status/query ioctls).
- * - Split 64-bit TA/fragment queue-ordinal dependencies and hardware cross-queue waits.
- * - Async, single-lock, single-TLBI batched VM_BIND with native zero/scratch sparse tiles.
+ * - Per-stage (TA, fragment) waits on the queue's previous render or compute.
+ * - Synchronous, single-lock, single-TLBI batched VM_BIND with zero/scratch sparse tiles.
  * - Per-packet commit in KICK: a retried KICK goes on where it stopped; a failed one gives
  *   its out_syncs a fence carrying the failure (see struct drm_aurora_kick).
  * - Cumulative timeline syncobj outputs and kernel-side duplicate-wait coalescing.
@@ -24,9 +24,6 @@
 extern "C" {
 #endif
 
-#define DRM_AURORA_UAPI_VERSION_MAJOR 2
-#define DRM_AURORA_UAPI_VERSION_MINOR 0
-
 /* IOCTL command numbers (relative to DRM_COMMAND_BASE) */
 #define DRM_AURORA_GET_INFO		0x00
 #define DRM_AURORA_GET_TIME		0x01
@@ -36,10 +33,9 @@ extern "C" {
 #define DRM_AURORA_GEM_CREATE		0x05
 #define DRM_AURORA_GEM_USERPTR		0x06
 #define DRM_AURORA_GEM_MMAP_OFFSET	0x07
-#define DRM_AURORA_GEM_CONTROL		0x08
-#define DRM_AURORA_QUEUE_CREATE		0x09
-#define DRM_AURORA_QUEUE_DESTROY	0x0a
-#define DRM_AURORA_KICK			0x0b
+#define DRM_AURORA_QUEUE_CREATE		0x08
+#define DRM_AURORA_QUEUE_DESTROY	0x09
+#define DRM_AURORA_KICK			0x0a
 
 /* =========================================================================
  * Device Info (GET_INFO)
@@ -51,7 +47,6 @@ extern "C" {
  */
 enum drm_aurora_cap_flags {
 	DRM_AURORA_CAP_SOFT_FAULTS	= 1ULL << 0,
-	DRM_AURORA_CAP_RAY_TRAVERSAL	= 1ULL << 2,
 };
 
 /**
@@ -59,8 +54,8 @@ enum drm_aurora_cap_flags {
  *
  * DRM_AURORA_FEAT_COMPUTE_RESOURCES: DRM_AURORA_PKT_COMPUTE packets accept one
  * DRM_AURORA_SUB_RESOURCES sub-block listing the storage of every linked
- * dispatch in the command stream (struct drm_aurora_sub_resources followed by
- * struct drm_aurora_compute_program entries). The kernel sizes the queue's
+ * dispatch in the command stream (struct drm_aurora_compute_program entries).
+ * The kernel sizes the queue's
  * private-memory pool and the dispatch resource words from it. Without this
  * bit, any DRM_AURORA_SUB_RESOURCES sub-block is refused with EOPNOTSUPP.
  */
@@ -96,8 +91,6 @@ struct drm_aurora_device_info {
 	__u32 num_dies;
 	__u32 num_clusters_total;
 	__u32 num_cores_per_cluster;
-	__u32 num_frags_per_cluster;
-	__u32 num_gps_per_cluster;
 	__u32 num_cores_total;
 	__u64 core_masks[64];
 
@@ -120,16 +113,14 @@ struct drm_aurora_device_info {
 	__u64 client_memory_limit;
 	__u64 timestamp_freq_hz;
 
-	/* Dynamic capabilities & forward-compatible extension masks */
+	/* Dynamic capabilities & backward-compatible extensions */
 	__u64 caps;			/* enum drm_aurora_cap_flags */
-	__u64 feat_compat;		/* Optional backward-compatible extensions */
-	__u64 feat_incompat;		/* Breaking extensions (0 in v2.0) */
+	__u64 feat_compat;		/* enum drm_aurora_feat_compat_flags */
 };
 
 struct drm_aurora_get_time {
 	__u64 flags;			/* MBZ */
 	__u64 gpu_timestamp;		/* Monotonic counter in timestamp_freq_hz ticks */
-	__u64 tv_nsec;			/* Scaled monotonic nanoseconds */
 };
 
 /* =========================================================================
@@ -148,11 +139,7 @@ enum drm_aurora_vm_status_code {
  */
 struct drm_aurora_vm_status_page {
 	__u32 status;			/* enum drm_aurora_vm_status_code */
-	__u32 fault_count;
-	__u64 last_fault_va;
-	__u32 last_fault_unit;
-	__u32 last_fault_flags;
-	__u64 reset_generation;
+	__u32 pad;
 };
 
 struct drm_aurora_vm_create {
@@ -214,10 +201,6 @@ struct drm_aurora_vm_bind {
 	__u32 num_ops;
 	__u32 op_stride;		/* sizeof(struct drm_aurora_vm_bind_op) */
 	__u64 ops_ptr;			/* Pointer to drm_aurora_vm_bind_op[num_ops] */
-	/* MBZ. VM_BIND is synchronous: it returns once the batch is applied. */
-	__u32 pad0;
-	__u32 pad1;
-	__u64 pad2;
 };
 
 /* =========================================================================
@@ -236,7 +219,6 @@ struct drm_aurora_gem_create {
 	__u32 flags;			/* enum drm_aurora_gem_flags */
 	__u32 vm_id;			/* Required if VM_PRIVATE or BIND_ON_CREATE */
 	__u64 bind_va;			/* Optional initial GPU VA if BIND_ON_CREATE */
-	__u64 bind_ro_shadow_va;	/* Optional RO sparse shadow VA (0 = none) */
 	__u32 bind_prot;		/* enum drm_aurora_vm_bind_prot */
 	__u32 handle;			/* Output: GEM handle */
 };
@@ -257,25 +239,6 @@ struct drm_aurora_gem_mmap_offset {
 	__u64 offset;			/* Output: mmap offset */
 };
 
-/*
- * The driver has no shrinker: every BO stays resident. RESIDENCY_NORMAL and
- * RESIDENCY_KEEP are accepted and change nothing; MADVISE reports whether the
- * BO's pages are retained.
- */
-enum drm_aurora_gem_control_op {
-	DRM_AURORA_GEM_CTRL_MADVISE_WILLNEED	= 0,
-	DRM_AURORA_GEM_CTRL_MADVISE_DONTNEED	= 1,
-	DRM_AURORA_GEM_CTRL_RESIDENCY_NORMAL	= 2,
-	DRM_AURORA_GEM_CTRL_RESIDENCY_KEEP	= 3,
-};
-
-struct drm_aurora_gem_control {
-	__u32 handle;
-	__u32 op;			/* enum drm_aurora_gem_control_op */
-	__u32 retained;			/* Output: 1 if backing pages retained (MADVISE) */
-	__u32 pad;
-};
-
 /* =========================================================================
  * Queues, Shared Submission Ring & RO Progress Page (QUEUE_CREATE / KICK)
  * ========================================================================= */
@@ -293,33 +256,12 @@ enum drm_aurora_queue_priority {
 };
 
 /**
- * Read-only 16 KiB page mapped by userspace via progress_mmap_offset.
- * Updated directly in raw hard-IRQ upon hardware stamp retirement.
+ * Read-only 16 KiB page mapped by userspace via progress_mmap_offset. The submit
+ * ring (ring_mmap_offset, ring_bytes long) holds only command packets.
  */
 struct drm_aurora_queue_progress {
-	__u64 completed_seq;		/* Monotonic completed sequence (all engines) */
-	__u64 completed_render_seq;	/* Monotonic completed render (3D) sequence */
-	__u64 completed_compute_seq;	/* Monotonic completed compute (CDM) sequence */
 	__u32 ring_cons;		/* Kernel consumer byte offset in submit ring */
-	__u32 status;			/* 0 = OK, else enum drm_aurora_vm_status_code */
-	__u64 last_gpu_timestamp;	/* Latest hardware completion counter */
-};
-
-/**
- * Header occupying page 0 of the RW shared submission ring (ring_mmap_offset).
- * Command packets occupy bytes [16384, 16384 + ring_mask + 1).
- */
-#define DRM_AURORA_RING_DATA_OFFSET 16384
-
-enum drm_aurora_ring_hdr_flags {
-	DRM_AURORA_RING_FLAG_NEEDS_KICK	= 1U << 0,
-};
-
-struct drm_aurora_submit_ring_hdr {
-	__u32 prod;			/* Userspace monotonic byte offset (release store) */
-	__u32 ring_mask;		/* ring_data_bytes - 1 (power of 2) */
-	__u32 flags;			/* Kernel-written hint flags */
-	__u32 reserved;
+	__u32 pad;
 };
 
 struct drm_aurora_queue_create {
@@ -393,7 +335,7 @@ struct drm_aurora_pkt_hdr {
 
 enum drm_aurora_sub_type {
 	DRM_AURORA_SUB_RESOURCES	= 1, /* M5 compute dispatch storage */
-	DRM_AURORA_SUB_TIMESTAMPS	= 3, /* Direct GPU BO VA timestamp writes */
+	DRM_AURORA_SUB_TIMESTAMPS	= 2, /* Direct GPU BO VA timestamp writes */
 };
 
 struct drm_aurora_sub_hdr {
@@ -410,14 +352,10 @@ struct drm_aurora_usc_stage {
 };
 
 enum drm_aurora_render_flags {
-	DRM_AURORA_RENDER_VERTEX_SCRATCH	= 1U << 0,
-	DRM_AURORA_RENDER_PROCESS_EMPTY_TILES	= 1U << 1,
-	DRM_AURORA_RENDER_NO_VERTEX_CLUSTERING	= 1U << 2,
-	DRM_AURORA_RENDER_DBIAS_IS_INT		= 1U << 3,
-	DRM_AURORA_RENDER_FEW_PRIMITIVES	= 1U << 4,
-	DRM_AURORA_RENDER_SHADER_WRITES		= 1U << 5,
-	DRM_AURORA_RENDER_WHOLE_ATTACHMENTS	= 1U << 6,
-	DRM_AURORA_RENDER_MESH_OUTPUT		= 1U << 7,
+	DRM_AURORA_RENDER_PROCESS_EMPTY_TILES	= 1U << 0,
+	DRM_AURORA_RENDER_DBIAS_IS_INT		= 1U << 1,
+	DRM_AURORA_RENDER_FEW_PRIMITIVES	= 1U << 2,
+	DRM_AURORA_RENDER_SHADER_WRITES		= 1U << 3,
 };
 
 /**
@@ -425,11 +363,14 @@ enum drm_aurora_render_flags {
  * Optional TLV sub-blocks follow at offset sizeof(drm_aurora_pkt_hdr) + sizeof(drm_aurora_pkt_render).
  */
 struct drm_aurora_pkt_render {
-	__u64 seq;			/* Monotonic caller-assigned queue sequence (> 0) */
-	__u64 ta_prior_render;		/* 0 = none; else wait for render seq before TA */
-	__u64 ta_prior_compute;		/* 0 = none; else wait for compute seq before TA */
-	__u64 frag_prior_render;	/* 0 = none; else wait for render seq before 3D */
-	__u64 frag_prior_compute;	/* 0 = none; else wait for compute seq before 3D */
+	/*
+	 * Non-zero: wait for the queue's previous render (or compute) before TA
+	 * (or 3D) starts.
+	 */
+	__u64 ta_prior_render;
+	__u64 ta_prior_compute;
+	__u64 frag_prior_render;
+	__u64 frag_prior_compute;
 
 	__u64 vdm_ctrl_stream_base;
 	__u64 isp_scissor_base;
@@ -441,7 +382,6 @@ struct drm_aurora_pkt_render {
 	__u64 stencil_base;
 	__u64 stencil_comp_base;
 	__u64 zls_ctrl;
-	__u64 pad1;			/* MBZ */
 	__u64 ppp_ctrl;
 	__u64 ppp_multisamplectl;
 
@@ -467,7 +407,6 @@ struct drm_aurora_pkt_render {
 	 * otherwise it passes the whole value to firmware unchanged.
 	 */
 	__u32 isp_bgobjvals;
-	__u64 pad2;			/* MBZ */
 
 	struct drm_aurora_usc_stage bg;
 	struct drm_aurora_usc_stage eot;
@@ -480,19 +419,16 @@ struct drm_aurora_pkt_render {
 };
 
 enum drm_aurora_compute_flags {
-	DRM_AURORA_COMPUTE_AS_BUILD		= 1U << 0,
-	DRM_AURORA_COMPUTE_USES_MATRIX		= 1U << 1,
-	DRM_AURORA_COMPUTE_USES_TEXTURE_STATE	= 1U << 2,
-	DRM_AURORA_COMPUTE_VISIBLE_COMPLETION	= 1U << 3,
+	DRM_AURORA_COMPUTE_USES_MATRIX		= 1U << 0,
+	DRM_AURORA_COMPUTE_VISIBLE_COMPLETION	= 1U << 1,
 };
 
 /**
  * Base compute packet (immediately follows drm_aurora_pkt_hdr).
  */
 struct drm_aurora_pkt_compute {
-	__u64 seq;			/* Monotonic caller-assigned queue sequence (> 0) */
-	__u64 prior_render;		/* 0 = none; else wait for render seq */
-	__u64 prior_compute;		/* 0 = none; else wait for compute seq */
+	__u64 prior_render;		/* Non-zero: wait for the queue's previous render */
+	__u64 prior_compute;		/* Non-zero: wait for the queue's previous compute */
 	__u64 cdm_ctrl_stream_base;
 	__u64 cdm_ctrl_stream_end;
 	__u32 compute_flags;		/* enum drm_aurora_compute_flags */
@@ -513,26 +449,16 @@ struct drm_aurora_sub_timestamps {
 	__u64 compute_end_va;
 };
 
-/**
- * DRM_AURORA_SUB_RESOURCES payload.
+/*
+ * DRM_AURORA_SUB_RESOURCES payload: an array of struct drm_aurora_compute_program,
+ * the sub-block header's count long (at least 1).
  *
  * On a DRM_AURORA_PKT_COMPUTE packet of a device reporting
- * DRM_AURORA_FEAT_COMPUTE_RESOURCES: sma_units, mesh_storage_bytes,
- * task_storage_bytes and scratch_bytes must be zero, program_count is at
- * least 1, the sub-block header's count equals program_count, and exactly
- * program_count struct drm_aurora_compute_program entries follow (the whole
- * packet stays within DRM_AURORA_MAX_PKT_BYTES). At most one such sub-block
- * per packet. Anything else is refused with EINVAL; the sub-block on any
+ * DRM_AURORA_FEAT_COMPUTE_RESOURCES, at most one per packet; the whole packet stays
+ * within DRM_AURORA_MAX_PKT_BYTES. It describes that packet only: nothing carries
+ * over to the next one. Anything else is refused with EINVAL; the sub-block on any
  * other packet type or device is refused with EOPNOTSUPP.
  */
-struct drm_aurora_sub_resources {
-	__u32 sma_units;
-	__u32 mesh_storage_bytes;
-	__u32 task_storage_bytes;
-	__u32 scratch_bytes;
-	__u64 program_count;
-	/* Followed by variable descriptor entries if needed by HAL300/400 */
-};
 
 /**
  * struct drm_aurora_compute_program - Storage of one linked compute dispatch.
@@ -575,8 +501,6 @@ enum {
 		DRM_IOWR(DRM_COMMAND_BASE + DRM_AURORA_GEM_USERPTR, struct drm_aurora_gem_userptr),
 	DRM_IOCTL_AURORA_GEM_MMAP_OFFSET =
 		DRM_IOWR(DRM_COMMAND_BASE + DRM_AURORA_GEM_MMAP_OFFSET, struct drm_aurora_gem_mmap_offset),
-	DRM_IOCTL_AURORA_GEM_CONTROL =
-		DRM_IOWR(DRM_COMMAND_BASE + DRM_AURORA_GEM_CONTROL, struct drm_aurora_gem_control),
 	DRM_IOCTL_AURORA_QUEUE_CREATE =
 		DRM_IOWR(DRM_COMMAND_BASE + DRM_AURORA_QUEUE_CREATE, struct drm_aurora_queue_create),
 	DRM_IOCTL_AURORA_QUEUE_DESTROY =

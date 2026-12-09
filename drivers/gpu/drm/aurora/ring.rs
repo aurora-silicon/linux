@@ -16,40 +16,31 @@ use crate::resources::{ComputePlan, ComputePolicy, ComputeStorage};
 pub(crate) const MAX_PKT_BYTES: u32 = uapi::DRM_AURORA_MAX_PKT_BYTES;
 pub(crate) const MAX_SAMPLER_COUNT: u32 = 0x10000;
 
-const VALID_RENDER_FLAGS: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_VERTEX_SCRATCH
-    | uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_PROCESS_EMPTY_TILES
-    | uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_NO_VERTEX_CLUSTERING
+const VALID_RENDER_FLAGS: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_PROCESS_EMPTY_TILES
     | uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_DBIAS_IS_INT
     | uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_FEW_PRIMITIVES
-    | uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_SHADER_WRITES
-    | uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS
-    | uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT;
+    | uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_SHADER_WRITES;
 
-const VALID_COMPUTE_FLAGS: u32 = uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_AS_BUILD
-    | uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_USES_MATRIX
-    | uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_USES_TEXTURE_STATE
+const VALID_COMPUTE_FLAGS: u32 = uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_USES_MATRIX
     | uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_VISIBLE_COMPLETION;
 
 const HDR_SIZE: usize = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
 const SUB_SIZE: usize = core::mem::size_of::<uapi::drm_aurora_sub_hdr>();
 const RENDER_SIZE: usize = core::mem::size_of::<uapi::drm_aurora_pkt_render>();
-/* `isp_bgobjvals` took the place of `stencil_clear_value` and `pad0[3]`: same size and layout. */
-static_assert!(RENDER_SIZE == 280);
-static_assert!(core::mem::offset_of!(uapi::drm_aurora_pkt_render, isp_bgobjvals) == 188);
-static_assert!(core::mem::offset_of!(uapi::drm_aurora_pkt_render, pad2) == 192);
+static_assert!(RENDER_SIZE == 256);
+static_assert!(core::mem::offset_of!(uapi::drm_aurora_pkt_render, bg) == 176);
 const COMPUTE_SIZE: usize = core::mem::size_of::<uapi::drm_aurora_pkt_compute>();
-const RESOURCES_SIZE: usize = core::mem::size_of::<uapi::drm_aurora_sub_resources>();
+static_assert!(COMPUTE_SIZE == 56);
 const PROGRAM_SIZE: usize = core::mem::size_of::<uapi::drm_aurora_compute_program>();
 /// Most compute programs one packet can carry within [`MAX_PKT_BYTES`].
 pub(crate) const MAX_COMPUTE_PROGRAMS: usize =
-    (MAX_PKT_BYTES as usize - HDR_SIZE - COMPUTE_SIZE - SUB_SIZE - RESOURCES_SIZE) / PROGRAM_SIZE;
+    (MAX_PKT_BYTES as usize - HDR_SIZE - COMPUTE_SIZE - SUB_SIZE) / PROGRAM_SIZE;
 
 const _: () = {
     assert!(HDR_SIZE == 8);
     assert!(SUB_SIZE == 8);
     assert!(RENDER_SIZE % 8 == 0);
     assert!(COMPUTE_SIZE % 8 == 0);
-    assert!(RESOURCES_SIZE % 8 == 0);
     assert!(PROGRAM_SIZE % 8 == 0);
     assert!(MAX_COMPUTE_PROGRAMS >= 1 && MAX_COMPUTE_PROGRAMS <= u16::MAX as usize);
 };
@@ -66,14 +57,12 @@ pub(crate) struct ComputeResources<'a> {
 pub(crate) struct DecodedCmd {
     pub(crate) pkt_type: u16,
     pub(crate) flags: u16,
-    pub(crate) seq: u64,
     pub(crate) end_cons: u32,
     pub(crate) render: uapi::drm_aurora_pkt_render,
     pub(crate) compute: uapi::drm_aurora_pkt_compute,
     pub(crate) has_timestamps: bool,
     pub(crate) timestamps: uapi::drm_aurora_sub_timestamps,
     pub(crate) has_resources: bool,
-    pub(crate) resources: uapi::drm_aurora_sub_resources,
     /// Set with `has_resources`: the folded plan of the listed compute programs.
     pub(crate) compute_plan: ComputePlan,
 }
@@ -131,41 +120,27 @@ fn copy_from_ring(dst: &mut [u8], ring_data: &[u8], ring_mask: u32, offset: u32)
     }
 }
 
-/// Validate one compute packet's `DRM_AURORA_SUB_RESOURCES` payload and fold its programs
-/// into a plan. Every field is checked before use; arithmetic on them is checked.
+/// Validate one compute packet's `DRM_AURORA_SUB_RESOURCES` payload, `count` compute programs
+/// (stock's bare program array), and fold them into a plan. Every field is checked before use;
+/// arithmetic on them is checked.
 fn decode_compute_resources(
     pkt: &[u8],
     pay_off: usize,
     pay_len: usize,
     count: u16,
     res: &ComputeResources<'_>,
-) -> Result<(uapi::drm_aurora_sub_resources, ComputePlan)> {
-    let hdr: uapi::drm_aurora_sub_resources = read_pod(pkt, pay_off).ok_or(EINVAL)?;
-    if hdr.sma_units != 0
-        || hdr.mesh_storage_bytes != 0
-        || hdr.task_storage_bytes != 0
-        || hdr.scratch_bytes != 0
-        || hdr.program_count == 0
-        || hdr.program_count > MAX_COMPUTE_PROGRAMS as u64
-        || u64::from(count) != hdr.program_count
-    {
-        return Err(EINVAL);
-    }
-    let n = hdr.program_count as usize;
-    let want = n
-        .checked_mul(PROGRAM_SIZE)
-        .and_then(|b| b.checked_add(RESOURCES_SIZE))
-        .ok_or(EINVAL)?;
-    if pay_len != want {
+) -> Result<ComputePlan> {
+    let n = usize::from(count);
+    if n == 0 || n > MAX_COMPUTE_PROGRAMS || pay_len != n * PROGRAM_SIZE {
         return Err(EINVAL);
     }
     let mut demand = res.policy.demand();
     for i in 0..n {
         let entry: uapi::drm_aurora_compute_program =
-            read_pod(pkt, pay_off + RESOURCES_SIZE + i * PROGRAM_SIZE).ok_or(EINVAL)?;
+            read_pod(pkt, pay_off + i * PROGRAM_SIZE).ok_or(EINVAL)?;
         demand.include(ComputeStorage::from_uapi(&entry)?)?;
     }
-    Ok((hdr, res.policy.plan(&demand, res.priority)?))
+    res.policy.plan(&demand, res.priority)
 }
 
 /// Validate and decode a private kernel-copied command packet. `resources` is the queue's
@@ -194,8 +169,7 @@ pub(crate) fn decode_packet(
             const MAX_FB_DIM: u32 = 16384;
             const MAX_FB_LAYERS: u16 = 2048;
             let r: uapi::drm_aurora_pkt_render = read_pod(pkt, off).ok_or(EINVAL)?;
-            if r.seq == 0
-                || r.width_px == 0
+            if r.width_px == 0
                 || r.height_px == 0
                 || r.width_px > MAX_FB_DIM
                 || r.height_px > MAX_FB_DIM
@@ -204,8 +178,6 @@ pub(crate) fn decode_packet(
                 || (r.render_flags & !VALID_RENDER_FLAGS) != 0
                 || r.sampler_count > MAX_SAMPLER_COUNT
                 || r.pad_sampler != 0
-                || r.pad1 != 0
-                || r.pad2 != 0
                 || r.bg.pad != 0
                 || r.eot.pad != 0
                 || r.partial_bg.pad != 0
@@ -213,14 +185,12 @@ pub(crate) fn decode_packet(
             {
                 return Err(EINVAL);
             }
-            out.seq = r.seq;
             out.render = r;
             off += RENDER_SIZE;
         }
         uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE => {
             let c: uapi::drm_aurora_pkt_compute = read_pod(pkt, off).ok_or(EINVAL)?;
-            if c.seq == 0
-                || c.cdm_ctrl_stream_base == 0
+            if c.cdm_ctrl_stream_base == 0
                 || (c.compute_flags & !VALID_COMPUTE_FLAGS) != 0
                 || c.pad != 0
                 || c.pad1 != 0
@@ -228,7 +198,6 @@ pub(crate) fn decode_packet(
             {
                 return Err(EINVAL);
             }
-            out.seq = c.seq;
             out.compute = c;
             off += COMPUTE_SIZE;
         }
@@ -271,9 +240,7 @@ pub(crate) fn decode_packet(
                 if out.has_resources {
                     return Err(EINVAL);
                 }
-                let (rh, plan) = decode_compute_resources(pkt, pay_off, pay_len, sub.count, res)?;
-                out.resources = rh;
-                out.compute_plan = plan;
+                out.compute_plan = decode_compute_resources(pkt, pay_off, pay_len, sub.count, res)?;
                 out.has_resources = true;
             }
             _ => return Err(EINVAL),

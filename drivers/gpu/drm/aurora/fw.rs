@@ -2617,10 +2617,6 @@ impl Firmware {
                 if ent.slot.fail_entry(u64::from(stamp / 0x100), EIO) {
                     ent.slot.note_fault_hardirq(
                         kernel::uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT,
-                        0,
-                        0,
-                        0,
-                        self.reset_generation(),
                     );
                 }
             }
@@ -4584,7 +4580,7 @@ impl Firmware {
                 }
 
                 let recovered = cur == 3;
-                let rgen = if recovered {
+                if recovered {
                     /* Step 3: Resume firmware (`phase = 0`) and publish new reset generation. */
                     write_phase(0);
                     let r = self.reset_gen.fetch_add(1, Ordering::AcqRel) + 1;
@@ -4600,7 +4596,6 @@ impl Firmware {
                             r,
                         );
                     }
-                    r
                 } else {
                     if !self.raw_dev.is_null() {
                         // SAFETY: `raw_dev` is live for `Firmware` lifetime.
@@ -4615,8 +4610,7 @@ impl Firmware {
                     }
                     /* Firmware failed to finish recovery. */
                     self.fail_stop("GPU recovery did not reach phase 3");
-                    self.reset_generation()
-                };
+                }
 
                 /* Step 4: Now that firmware has resumed (and `reset_gen` is updated),
                  * fault ONLY the guilty client(s) matching `blamed_qid` or `fault_asid`
@@ -4645,10 +4639,6 @@ impl Firmware {
                         if guilty {
                             ent.slot.note_fault_hardirq(
                                 kernel::uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT,
-                                fault_va,
-                                fault_unit,
-                                ((finfo >> 8) & 0xffff_ffff) as u32,
-                                rgen,
                             );
                             ent.slot.abort_all(EIO);
                         } else {
@@ -5511,17 +5501,12 @@ impl Firmware {
     /// out, nothing here writes through its VM status page, which may be unmapped right after.
     pub(crate) fn abort_all_slots(&self, err: Error) {
         let mark_lost = err == EIO;
-        let rgen = self.reset_generation();
         for i in 0..(MAX_QIDS as usize) {
             let slots = self.slots.lock();
             if let Some(ent) = slots[i].as_ref() {
                 if mark_lost {
                     ent.slot.note_fault_hardirq(
                         kernel::uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_LOST,
-                        0,
-                        0,
-                        0,
-                        rgen,
                     );
                 }
                 ent.slot.abort_all(err);

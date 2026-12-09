@@ -87,8 +87,6 @@ impl drm::driver::Driver for AuroraDrmDriver {
             ioctl::AUTH | ioctl::RENDER_ALLOW, crate::file::AuroraFile::gem_userptr),
         (AURORA_GEM_MMAP_OFFSET, drm_aurora_gem_mmap_offset,
             ioctl::AUTH | ioctl::RENDER_ALLOW, crate::file::AuroraFile::gem_mmap_offset),
-        (AURORA_GEM_CONTROL,     drm_aurora_gem_control,
-            ioctl::AUTH | ioctl::RENDER_ALLOW, crate::file::AuroraFile::gem_control),
         (AURORA_QUEUE_CREATE,    drm_aurora_queue_create,
             ioctl::AUTH | ioctl::RENDER_ALLOW, crate::file::AuroraFile::queue_create),
         (AURORA_QUEUE_DESTROY,   drm_aurora_queue_destroy,

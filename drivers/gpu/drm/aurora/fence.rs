@@ -3,7 +3,6 @@
 //! Lock-minimal per-QID hard-IRQ stamp-to-fence retirement ring and
 //! avoid-ID hardware flush slot allocator.
 
-use core::sync::atomic::Ordering;
 use kernel::dma_fence::{Fence, FenceContexts, FenceObject, FenceOps, RawDmaFence};
 use kernel::drm::gem::{BaseObject, IntoGEMObject};
 use kernel::prelude::*;
@@ -97,12 +96,9 @@ impl FenceOps for AuroraFenceData {
 
 struct StampEntry {
     stamp_value: u64,
-    user_seq: u64,
     fence: Option<Fence>,
-    is_compute: bool,
     /// Firmware reported this command failed and stores no stamp for it (`fail_entry`).
     failed: Option<Error>,
-    progress_ptr: *mut uapi::drm_aurora_queue_progress,
     timestamps: Option<KVec<TimestampWrite>>,
 }
 
@@ -110,11 +106,8 @@ impl StampEntry {
     const fn empty() -> Self {
         Self {
             stamp_value: 0,
-            user_seq: 0,
             fence: None,
-            is_compute: false,
             failed: None,
-            progress_ptr: core::ptr::null_mut(),
             timestamps: None,
         }
     }
@@ -128,11 +121,10 @@ struct StampSlotInner {
     ring: [StampEntry; STAMP_RING_SIZE],
     retired_ts: [Option<KVec<TimestampWrite>>; STAMP_RING_SIZE],
     retired_ts_len: usize,
-    progress_ptr: *mut uapi::drm_aurora_queue_progress,
     vm_status_ptr: *mut uapi::drm_aurora_vm_status_page,
 }
 
-// SAFETY: `progress_ptr` and `vm_status_ptr` point to pinned shmem vmaps detached under `SpinLockIrq` before drop.
+// SAFETY: `vm_status_ptr` points to a pinned shmem vmap detached under `SpinLockIrq` before drop.
 unsafe impl Send for StampSlotInner {}
 
 /// Per-QID O(1) retirement state.
@@ -156,16 +148,14 @@ unsafe impl Send for StampSlot {}
 impl StampSlot {
     pub(crate) fn new(
         qid: u32,
-        progress_ptr: *mut uapi::drm_aurora_queue_progress,
         vm_status_ptr: *mut uapi::drm_aurora_vm_status_page,
     ) -> impl PinInit<Self, Error> {
-        Self::new_with_base(qid, 0, progress_ptr, vm_status_ptr)
+        Self::new_with_base(qid, 0, vm_status_ptr)
     }
 
     pub(crate) fn new_with_base(
         qid: u32,
         base_stamp: u64,
-        progress_ptr: *mut uapi::drm_aurora_queue_progress,
         vm_status_ptr: *mut uapi::drm_aurora_vm_status_page,
     ) -> impl PinInit<Self, Error> {
         try_pin_init!(Self {
@@ -179,7 +169,6 @@ impl StampSlot {
                 ring: [const { StampEntry::empty() }; STAMP_RING_SIZE],
                 retired_ts: [const { None }; STAMP_RING_SIZE],
                 retired_ts_len: 0,
-                progress_ptr,
                 vm_status_ptr,
             }),
         })
@@ -206,14 +195,9 @@ impl StampSlot {
         self.inner.lock().retired_stamp
     }
 
-    /// Synchronize with hard-IRQ handlers and detach pinned status/progress page pointers before drop.
+    /// Synchronize with hard-IRQ handlers and detach the pinned VM status page before drop.
     pub(crate) fn detach_pages(&self) {
-        let mut g = self.inner.lock();
-        g.progress_ptr = core::ptr::null_mut();
-        g.vm_status_ptr = core::ptr::null_mut();
-        for e in g.ring.iter_mut() {
-            e.progress_ptr = core::ptr::null_mut();
-        }
+        self.inner.lock().vm_status_ptr = core::ptr::null_mut();
     }
 
     #[inline]
@@ -225,66 +209,25 @@ impl StampSlot {
         }
     }
 
-    /// Detach a single queue's progress page pointer from any pending entries on a shared slot.
-    pub(crate) fn detach_progress_ptr(&self, ptr: *mut uapi::drm_aurora_queue_progress) {
-        if ptr.is_null() {
-            return;
-        }
-        let mut g = self.inner.lock();
-        if g.progress_ptr == ptr {
-            g.progress_ptr = core::ptr::null_mut();
-        }
-        for e in g.ring.iter_mut() {
-            if e.progress_ptr == ptr {
-                e.progress_ptr = core::ptr::null_mut();
-            }
-        }
-    }
-
-    /// Record a GPU fault or device loss directly into RO user status pages in hard-IRQ context.
-    pub(crate) fn note_fault_hardirq(
-        &self,
-        vm_status: u32,
-        fault_va: u64,
-        unit: u32,
-        flags: u32,
-        reset_gen: u64,
-    ) {
+    /// Record a GPU fault or device loss in the RO VM status page, in any context.
+    pub(crate) fn note_fault_hardirq(&self, vm_status: u32) {
         let g = self.inner.lock();
-        if !g.vm_status_ptr.is_null() {
-            let ptr = g.vm_status_ptr;
-            // SAFETY: `vm_status_ptr` is valid while attached under `SpinLockIrq`.
-            unsafe {
-                let prev = core::ptr::read_volatile(&raw const (*ptr).fault_count);
-                core::ptr::write_volatile(&raw mut (*ptr).fault_count, prev.wrapping_add(1));
-                core::ptr::write_volatile(&raw mut (*ptr).last_fault_va, fault_va);
-                core::ptr::write_volatile(&raw mut (*ptr).last_fault_unit, unit);
-                core::ptr::write_volatile(&raw mut (*ptr).last_fault_flags, flags);
-                core::ptr::write_volatile(&raw mut (*ptr).reset_generation, reset_gen);
-                core::sync::atomic::fence(Ordering::Release);
-                core::ptr::write_volatile(&raw mut (*ptr).status, vm_status);
-            }
+        let ptr = g.vm_status_ptr;
+        if !ptr.is_null() {
+            // SAFETY: `vm_status_ptr` is valid while attached under `SpinLockIrq`, held here.
+            unsafe { core::ptr::write_volatile(&raw mut (*ptr).status, vm_status) };
         }
-        if !g.progress_ptr.is_null() {
-            let prog = g.progress_ptr;
-            // SAFETY: `progress_ptr` is valid while attached under `SpinLockIrq`.
-            unsafe {
-                core::sync::atomic::fence(Ordering::Release);
-                core::ptr::write_volatile(&raw mut (*prog).status, vm_status);
-            }
-        }
+        drop(g);
     }
 
     #[cfg(CONFIG_KUNIT = "y")]
-    pub(crate) fn push(&self, user_seq: u64, is_compute: bool) -> Result<(Fence, u64)> {
-        self.push_full(user_seq, is_compute, core::ptr::null_mut(), None)
+    pub(crate) fn push(&self, is_compute: bool) -> Result<(Fence, u64)> {
+        self.push_full(is_compute, None)
     }
 
     pub(crate) fn push_full(
         &self,
-        user_seq: u64,
         is_compute: bool,
-        progress_ptr: *mut uapi::drm_aurora_queue_progress,
         timestamps: Option<KVec<TimestampWrite>>,
     ) -> Result<(Fence, u64)> {
         /* Allocate dma_fence BEFORE taking SpinLockIrq (new_fence uses GFP_KERNEL). */
@@ -305,11 +248,8 @@ impl StampSlot {
             &mut g.ring[idx],
             StampEntry {
                 stamp_value: stamp,
-                user_seq,
                 fence: Some(fence.clone()),
-                is_compute,
                 failed: None,
-                progress_ptr,
                 timestamps,
             },
         );
@@ -335,7 +275,6 @@ impl StampSlot {
             }
             let fence = g.ring[idx].fence.take();
             let timestamps = g.ring[idx].timestamps.take();
-            g.ring[idx].progress_ptr = core::ptr::null_mut();
             g.head = g.head.wrapping_sub(1);
             g.next_stamp = g.next_stamp.wrapping_sub(1);
             (fence, timestamps)
@@ -439,7 +378,6 @@ impl StampSlot {
                     g.retired_stamp = g.retired_stamp.wrapping_add(u64::from(delta));
                 }
             }
-            let prog = g.progress_ptr;
 
             /* In order: an entry retires once its stamp was reached, or, failed, once every
              * entry before it retired. */
@@ -453,10 +391,6 @@ impl StampSlot {
                 if stamp > g.retired_stamp {
                     g.retired_stamp = stamp;
                 }
-                let seq = g.ring[idx].user_seq;
-                let is_cl = g.ring[idx].is_compute;
-                let entry_prog = g.ring[idx].progress_ptr;
-                g.ring[idx].progress_ptr = core::ptr::null_mut();
                 if let Some(ts_list) = g.ring[idx].timestamps.take() {
                     if failed.is_none() {
                         let ts_val = if gpu_ts != 0 { gpu_ts } else { 1 };
@@ -480,35 +414,6 @@ impl StampSlot {
                 to_signal[retired as usize] = fence;
                 g.tail = g.tail.wrapping_add(1);
                 retired += 1;
-
-                let dst_prog = if !entry_prog.is_null() {
-                    entry_prog
-                } else {
-                    prog
-                };
-                if !dst_prog.is_null() {
-                    // SAFETY: `dst_prog` is a valid pinned 16 KiB RO-to-user progress page.
-                    unsafe {
-                        core::ptr::write_volatile(&raw mut (*dst_prog).completed_seq, seq);
-                        if is_cl {
-                            core::ptr::write_volatile(
-                                &raw mut (*dst_prog).completed_compute_seq,
-                                seq,
-                            );
-                        } else {
-                            core::ptr::write_volatile(
-                                &raw mut (*dst_prog).completed_render_seq,
-                                seq,
-                            );
-                        }
-                        if gpu_ts != 0 {
-                            core::ptr::write_volatile(
-                                &raw mut (*dst_prog).last_gpu_timestamp,
-                                gpu_ts,
-                            );
-                        }
-                    }
-                }
             }
         }
 

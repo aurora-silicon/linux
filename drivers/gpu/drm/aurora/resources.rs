@@ -54,7 +54,6 @@ const _: () = {
     assert!(crate::chip::M5_J716C.block_bytes().is_power_of_two());
     assert!(DEFAULT_POOL_BYTES % crate::chip::M5_J716C.block_bytes() == 0);
     assert!(core::mem::size_of::<uapi::drm_aurora_compute_program>() == 32);
-    assert!(core::mem::size_of::<uapi::drm_aurora_sub_resources>() == 24);
 };
 
 fn add(a: u64, b: u64) -> Result<u64> {

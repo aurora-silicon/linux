@@ -161,7 +161,6 @@ mod tests {
                 as u32,
         };
         let body = uapi::drm_aurora_pkt_compute {
-            seq: 42,
             cdm_ctrl_stream_base: 0x10_0000_4000,
             cdm_ctrl_stream_end: 0x10_0000_8000,
             ..Default::default()
@@ -192,7 +191,6 @@ mod tests {
         assert!(res.is_some());
         let (decoded, is_nop) = res.unwrap();
         assert!(!is_nop);
-        assert_eq!(decoded.seq, 42);
         assert_eq!(decoded.compute.cdm_ctrl_stream_base, 0x10_0000_4000);
         assert_eq!(cons, 240 + hdr.size_bytes);
     }
@@ -377,7 +375,6 @@ mod tests {
             size_bytes: (hsz + csz) as u32,
         };
         let bad_comp = uapi::drm_aurora_pkt_compute {
-            seq: 1,
             cdm_ctrl_stream_base: 0x10_0000_4000,
             sampler_count: u32::MAX,
             ..Default::default()
@@ -402,7 +399,6 @@ mod tests {
         let ssz = core::mem::size_of::<uapi::drm_aurora_sub_hdr>();
         let rsz = 40usize;
         let ok_comp = uapi::drm_aurora_pkt_compute {
-            seq: 1,
             cdm_ctrl_stream_base: 0x10_0000_4000,
             sampler_count: 16,
             ..Default::default()
@@ -499,18 +495,13 @@ mod tests {
 
         /* 4. 24-bit completion stamp wrap-around */
         let slot = kernel::sync::Arc::pin_init(
-            fence::StampSlot::new_with_base(
-                1,
-                0x00ff_fffe,
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-            ),
+            fence::StampSlot::new_with_base(1, 0x00ff_fffe, core::ptr::null_mut()),
             GFP_KERNEL,
         )
         .unwrap();
-        let (_, s1) = slot.push(1, true).unwrap();
-        let (_, s2) = slot.push(2, true).unwrap();
-        let (_, s3) = slot.push(3, true).unwrap();
+        let (_, s1) = slot.push(true).unwrap();
+        let (_, s2) = slot.push(true).unwrap();
+        let (_, s3) = slot.push(true).unwrap();
         assert_eq!(s1, 0x00ff_ffff);
         assert_eq!(s2, 0x0100_0000);
         assert_eq!(s3, 0x0100_0001);
@@ -910,62 +901,31 @@ mod tests {
 
     #[test]
     fn test_stamp_slot_fault_publish_and_detach() {
-        let mut prog: uapi::drm_aurora_queue_progress = Default::default();
         let mut vm_st: uapi::drm_aurora_vm_status_page = Default::default();
         let slot = kernel::sync::Arc::pin_init(
-            fence::StampSlot::new(
-                7,
-                core::ptr::from_mut(&mut prog),
-                core::ptr::from_mut(&mut vm_st),
-            ),
+            fence::StampSlot::new(7, core::ptr::from_mut(&mut vm_st)),
             GFP_KERNEL,
         )
         .unwrap();
 
-        slot.note_fault_hardirq(
-            uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT,
-            0x10_dead_c000,
-            0x2a,
-            0x1357,
-            3,
-        );
+        slot.note_fault_hardirq(uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT);
         assert_eq!(
             vm_st.status,
-            uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT
-        );
-        assert_eq!(vm_st.fault_count, 1);
-        assert_eq!(vm_st.last_fault_va, 0x10_dead_c000);
-        assert_eq!(vm_st.last_fault_unit, 0x2a);
-        assert_eq!(vm_st.last_fault_flags, 0x1357);
-        assert_eq!(vm_st.reset_generation, 3);
-        assert_eq!(
-            prog.status,
             uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT
         );
 
         /* After detach_pages(), subsequent hard-IRQ fault notifications must not touch pages */
         slot.detach_pages();
-        slot.note_fault_hardirq(
-            uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_LOST,
-            0x99_0000_0000,
-            0xff,
-            0xffff,
-            4,
-        );
+        slot.note_fault_hardirq(uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_LOST);
         assert_eq!(
             vm_st.status,
-            uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT
-        );
-        assert_eq!(vm_st.fault_count, 1);
-        assert_eq!(
-            prog.status,
             uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT
         );
     }
 
     #[test]
     fn test_ring_hostile_packets_rejected() {
-        /* Unaligned size, mismatched size, unknown type, zero-seq compute, truncated render */
+        /* Unaligned size, mismatched size, unknown type, truncated compute */
         assert!(ring::decode_packet(&[0u8; 4], None).is_err());
         let bad_type = uapi::drm_aurora_pkt_hdr {
             type_: 0xdead,
@@ -1025,7 +985,6 @@ mod tests {
             size_bytes: (hsz + rsz) as u32,
         };
         let bad_r = uapi::drm_aurora_pkt_render {
-            seq: 1,
             width_px: 65536,
             height_px: 64,
             layers: 1,
@@ -1048,7 +1007,6 @@ mod tests {
         assert!(ring::decode_packet(&rbuf[..hsz + rsz], None).is_err());
 
         let bad_msaa = uapi::drm_aurora_pkt_render {
-            seq: 1,
             width_px: 64,
             height_px: 64,
             layers: 1,
@@ -1979,12 +1937,12 @@ mod tests {
     fn test_stamp_rollback_before_publish() {
         use kernel::dma_fence::RawDmaFence;
         let slot = kernel::sync::Arc::pin_init(
-            fence::StampSlot::new_with_base(9, 0x10, core::ptr::null_mut(), core::ptr::null_mut()),
+            fence::StampSlot::new_with_base(9, 0x10, core::ptr::null_mut()),
             GFP_KERNEL,
         )
         .unwrap();
-        let (f1, s1) = slot.push(1, true).unwrap();
-        let (f2, s2) = slot.push(2, true).unwrap();
+        let (f1, s1) = slot.push(true).unwrap();
+        let (f2, s2) = slot.push(true).unwrap();
         assert_eq!((s1, s2), (0x11, 0x12));
         /* Only the newest entry can be rolled back. */
         assert!(!slot.rollback(s1, ECANCELED));
@@ -1993,7 +1951,7 @@ mod tests {
         assert!(!shim::fence_is_signaled(f1.raw()));
         assert_eq!(slot.in_flight(), 1);
         /* The next submission reuses the stamp firmware never saw. */
-        let (_f3, s3) = slot.push(3, true).unwrap();
+        let (_f3, s3) = slot.push(true).unwrap();
         assert_eq!(s3, 0x12);
         /* Firmware completing 0x12 now retires the real work, not the rolled-back entry. */
         assert_eq!(slot.retire_hardirq(0x12, 1), 2);
@@ -2005,13 +1963,13 @@ mod tests {
     fn test_fault_fails_only_the_named_entry() {
         use kernel::dma_fence::RawDmaFence;
         let slot = kernel::sync::Arc::pin_init(
-            fence::StampSlot::new_with_base(9, 0x10, core::ptr::null_mut(), core::ptr::null_mut()),
+            fence::StampSlot::new_with_base(9, 0x10, core::ptr::null_mut()),
             GFP_KERNEL,
         )
         .unwrap();
-        let (f1, s1) = slot.push(1, true).unwrap();
-        let (f2, s2) = slot.push(2, true).unwrap();
-        let (f3, s3) = slot.push(3, true).unwrap();
+        let (f1, s1) = slot.push(true).unwrap();
+        let (f2, s2) = slot.push(true).unwrap();
+        let (f3, s3) = slot.push(true).unwrap();
         /* Firmware reports the failed command by the stamp it would have stored. The command
          * before it may still run (a tiling error under the previous fragment pass): nothing
          * ends until that one's stamp arrives. */
@@ -2034,13 +1992,13 @@ mod tests {
         assert_eq!(slot.retire_hardirq(s3, 1), 1);
         assert_eq!(slot.in_flight(), 0);
         /* A failed entry keeps its error when everything is aborted. */
-        let (f4, s4) = slot.push(4, true).unwrap();
+        let (f4, s4) = slot.push(true).unwrap();
         assert!(slot.fail_entry(s4, EIO));
         assert!(shim::fence_is_signaled(f4.raw()));
         // SAFETY: the fence is a live reference.
         unsafe { assert_eq!((*f4.raw()).error, EIO.to_errno()) };
-        let (f5, s5) = slot.push(5, true).unwrap();
-        let (f6, _) = slot.push(6, true).unwrap();
+        let (f5, s5) = slot.push(true).unwrap();
+        let (f6, _) = slot.push(true).unwrap();
         assert!(slot.fail_entry(s5 + 1, EIO));
         slot.abort_all(ECANCELED);
         // SAFETY: the fences are live references.
@@ -2433,17 +2391,16 @@ mod tests {
     }
 
     /// A compute packet carrying one `DRM_AURORA_SUB_RESOURCES` block of `progs`. `edit`
-    /// may corrupt the sub-block header and payload header before they are written.
+    /// may corrupt the sub-block header before it is written.
     fn compute_resources_packet(
         buf: &mut [u8],
         progs: &[uapi::drm_aurora_compute_program],
-        edit: impl FnOnce(&mut uapi::drm_aurora_sub_hdr, &mut uapi::drm_aurora_sub_resources),
+        edit: impl FnOnce(&mut uapi::drm_aurora_sub_hdr),
     ) -> usize {
         let hsz = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
         let csz = core::mem::size_of::<uapi::drm_aurora_pkt_compute>();
         let ssz = core::mem::size_of::<uapi::drm_aurora_sub_hdr>();
-        let rsz = core::mem::size_of::<uapi::drm_aurora_sub_resources>();
-        let sub_bytes = ssz + rsz + core::mem::size_of_val(progs);
+        let sub_bytes = ssz + core::mem::size_of_val(progs);
         let total = hsz + csz + sub_bytes;
         buf[..total].fill(0);
         let hdr = uapi::drm_aurora_pkt_hdr {
@@ -2452,7 +2409,6 @@ mod tests {
             size_bytes: total as u32,
         };
         let body = uapi::drm_aurora_pkt_compute {
-            seq: 7,
             cdm_ctrl_stream_base: 0x40_0000_4000,
             cdm_ctrl_stream_end: 0x40_0000_8000,
             ..Default::default()
@@ -2462,15 +2418,10 @@ mod tests {
             count: progs.len() as u16,
             size_bytes: sub_bytes as u32,
         };
-        let mut res = uapi::drm_aurora_sub_resources {
-            program_count: progs.len() as u64,
-            ..Default::default()
-        };
-        edit(&mut sub, &mut res);
+        edit(&mut sub);
         let mut off = put_pod(buf, 0, &hdr);
         off = put_pod(buf, off, &body);
         off = put_pod(buf, off, &sub);
-        off = put_pod(buf, off, &res);
         for p in progs {
             off = put_pod(buf, off, p);
         }
@@ -2694,10 +2645,9 @@ mod tests {
             .unwrap();
 
         /* Valid block: folded into the stock plan of the same programs. */
-        let n = compute_resources_packet(&mut buf, &mixed, |_, _| {});
+        let n = compute_resources_packet(&mut buf, &mixed, |_| {});
         let cmd = ring::decode_packet(&buf[..n], Some(&res)).unwrap();
         assert!(cmd.has_resources);
-        assert_eq!(cmd.resources.program_count, 2);
         let want = plan_of(
             &policy,
             &[[0, 0, 0, 0, 0, 64], [512, 128, 64, 256, 16384, 256]],
@@ -2710,27 +2660,10 @@ mod tests {
 
         /* Header and payload validation. */
         #[allow(clippy::type_complexity)]
-        let bad_edits: [&dyn Fn(
-            &mut uapi::drm_aurora_sub_hdr,
-            &mut uapi::drm_aurora_sub_resources,
-        ); 8] = [
-            &|h, _| h.count = 1,
-            &|_, r| r.program_count = 1,
-            &|_, r| r.sma_units = 1,
-            &|_, r| r.mesh_storage_bytes = 1,
-            &|_, r| r.task_storage_bytes = 1,
-            &|_, r| r.scratch_bytes = 64,
-            &|h, r| {
-                h.count = 0;
-                r.program_count = 0;
-            },
-            &|h, r| {
-                h.count = 3;
-                r.program_count = 3;
-            },
-        ];
+        let bad_edits: [&dyn Fn(&mut uapi::drm_aurora_sub_hdr); 3] =
+            [&|h| h.count = 1, &|h| h.count = 0, &|h| h.count = 3];
         for edit in bad_edits {
-            let n = compute_resources_packet(&mut buf, &mixed, |h, r| edit(h, r));
+            let n = compute_resources_packet(&mut buf, &mixed, edit);
             assert_eq!(
                 ring::decode_packet(&buf[..n], Some(&res)).err(),
                 Some(EINVAL)
@@ -2738,32 +2671,31 @@ mod tests {
         }
         let mut flagged = mixed;
         flagged[1].flags = 1;
-        let n = compute_resources_packet(&mut buf, &flagged, |_, _| {});
+        let n = compute_resources_packet(&mut buf, &flagged, |_| {});
         assert_eq!(
             ring::decode_packet(&buf[..n], Some(&res)).err(),
             Some(EINVAL)
         );
         let mut padded = mixed;
         padded[0].pad = 1;
-        let n = compute_resources_packet(&mut buf, &padded, |_, _| {});
+        let n = compute_resources_packet(&mut buf, &padded, |_| {});
         assert_eq!(
             ring::decode_packet(&buf[..n], Some(&res)).err(),
             Some(EINVAL)
         );
-        let n = compute_resources_packet(&mut buf, &[program(0, 0, 0, 0, 0, 0)], |_, _| {});
+        let n = compute_resources_packet(&mut buf, &[program(0, 0, 0, 0, 0, 0)], |_| {});
         assert_eq!(
             ring::decode_packet(&buf[..n], Some(&res)).err(),
             Some(EINVAL)
         );
         /* A demand the stock planner refuses. */
-        let n =
-            compute_resources_packet(&mut buf, &[program(0x80_0000, 0, 0, 0, 0, 64)], |_, _| {});
+        let n = compute_resources_packet(&mut buf, &[program(0x80_0000, 0, 0, 0, 0, 64)], |_| {});
         assert_eq!(
             ring::decode_packet(&buf[..n], Some(&res)).err(),
             Some(EINVAL)
         );
         /* Sub-block longer than its entries (8 trailing bytes inside the block). */
-        let n = compute_resources_packet(&mut buf, &mixed, |h, _| h.size_bytes += 8);
+        let n = compute_resources_packet(&mut buf, &mixed, |h| h.size_bytes += 8);
         buf[4..8].copy_from_slice(&((n + 8) as u32).to_le_bytes());
         buf[n..n + 8].fill(0);
         assert_eq!(
@@ -2771,11 +2703,9 @@ mod tests {
             Some(EINVAL)
         );
         /* Two RESOURCES blocks in one packet. */
-        let n = compute_resources_packet(&mut buf, &mixed[..1], |_, _| {});
+        let n = compute_resources_packet(&mut buf, &mixed[..1], |_| {});
         let ssz = core::mem::size_of::<uapi::drm_aurora_sub_hdr>();
-        let sub_len = ssz
-            + core::mem::size_of::<uapi::drm_aurora_sub_resources>()
-            + core::mem::size_of::<uapi::drm_aurora_compute_program>();
+        let sub_len = ssz + core::mem::size_of::<uapi::drm_aurora_compute_program>();
         let (head, tail) = buf.split_at_mut(n);
         tail[..sub_len].copy_from_slice(&head[n - sub_len..n]);
         buf[4..8].copy_from_slice(&((n + sub_len) as u32).to_le_bytes());
@@ -2787,16 +2717,13 @@ mod tests {
         /* RESOURCES on a render packet stays unsupported. */
         let hsz = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
         let rsz = core::mem::size_of::<uapi::drm_aurora_pkt_render>();
-        let sub_bytes = ssz
-            + core::mem::size_of::<uapi::drm_aurora_sub_resources>()
-            + core::mem::size_of::<uapi::drm_aurora_compute_program>();
+        let sub_bytes = ssz + core::mem::size_of::<uapi::drm_aurora_compute_program>();
         let rhdr = uapi::drm_aurora_pkt_hdr {
             type_: uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16,
             flags: 0,
             size_bytes: (hsz + rsz + sub_bytes) as u32,
         };
         let render = uapi::drm_aurora_pkt_render {
-            seq: 1,
             width_px: 64,
             height_px: 64,
             layers: 1,
@@ -2815,14 +2742,6 @@ mod tests {
                 size_bytes: sub_bytes as u32,
             },
         );
-        off = put_pod(
-            &mut buf,
-            off,
-            &uapi::drm_aurora_sub_resources {
-                program_count: 1,
-                ..Default::default()
-            },
-        );
         off = put_pod(&mut buf, off, &program(0, 0, 0, 0, 0, 64));
         assert_eq!(
             ring::decode_packet(&buf[..off], Some(&res)).err(),
@@ -2830,26 +2749,30 @@ mod tests {
         );
 
         /* The largest list a packet can carry decodes through the ring's heap path. */
-        assert_eq!(ring::MAX_COMPUTE_PROGRAMS, 124);
+        /* (16384 - packet header - compute body - sub-block header) / 32. */
+        assert_eq!(ring::MAX_COMPUTE_PROGRAMS, 509);
         let mut many: KVec<uapi::drm_aurora_compute_program> = KVec::new();
         for i in 0..ring::MAX_COMPUTE_PROGRAMS as u32 {
             many.push(program(i * 16, 0, 0, 0, 0, 64), GFP_KERNEL)
                 .unwrap();
         }
-        let n = compute_resources_packet(&mut buf, &many, |_, _| {});
+        let n = compute_resources_packet(&mut buf, &many, |_| {});
         assert!(n <= uapi::DRM_AURORA_MAX_PKT_BYTES as usize && n > 512);
-        let mut ring_mem: KVec<u8> = KVec::with_capacity(8192, GFP_KERNEL).unwrap();
-        ring_mem.resize(8192, 0, GFP_KERNEL).unwrap();
+        let ring_bytes = 2 * uapi::DRM_AURORA_MAX_PKT_BYTES as usize;
+        let mut ring_mem: KVec<u8> = KVec::with_capacity(ring_bytes, GFP_KERNEL).unwrap();
+        ring_mem.resize(ring_bytes, 0, GFP_KERNEL).unwrap();
         ring_mem[..n].copy_from_slice(&buf[..n]);
         let mut cons = 0u32;
-        let (cmd, is_nop) = ring::read_next(&ring_mem, 8191, &mut cons, n as u32, Some(&res))
-            .unwrap()
-            .unwrap();
+        let (cmd, is_nop) = ring::read_next(
+            &ring_mem,
+            ring_bytes as u32 - 1,
+            &mut cons,
+            n as u32,
+            Some(&res),
+        )
+        .unwrap()
+        .unwrap();
         assert!(!is_nop && cmd.has_resources);
-        assert_eq!(
-            cmd.resources.program_count,
-            ring::MAX_COMPUTE_PROGRAMS as u64
-        );
         let last = (ring::MAX_COMPUTE_PROGRAMS as u32 - 1) * 16;
         /* Primary storage is the only dimension that varies, so the largest entry decides. */
         assert_eq!(
@@ -2858,9 +2781,9 @@ mod tests {
         );
         /* One more entry no longer fits a packet. */
         many.push(program(0, 0, 0, 0, 0, 64), GFP_KERNEL).unwrap();
-        let mut big: KVec<u8> = KVec::with_capacity(8192, GFP_KERNEL).unwrap();
-        big.resize(8192, 0, GFP_KERNEL).unwrap();
-        let n = compute_resources_packet(&mut big, &many, |_, _| {});
+        let mut big: KVec<u8> = KVec::with_capacity(ring_bytes, GFP_KERNEL).unwrap();
+        big.resize(ring_bytes, 0, GFP_KERNEL).unwrap();
+        let n = compute_resources_packet(&mut big, &many, |_| {});
         assert!(n > uapi::DRM_AURORA_MAX_PKT_BYTES as usize);
         assert_eq!(
             ring::decode_packet(&big[..n], Some(&res)).err(),

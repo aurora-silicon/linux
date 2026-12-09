@@ -802,16 +802,12 @@ pub(crate) struct Topology {
     pub(crate) num_dies: u32,
     pub(crate) num_clusters_total: u32,
     pub(crate) num_cores_per_cluster: u32,
-    pub(crate) num_frags_per_cluster: u32,
-    pub(crate) num_gps_per_cluster: u32,
     pub(crate) num_cores_total: u32,
     pub(crate) core_masks: [u64; MAX_CLUSTERS],
     pub(crate) total_system_ram: u64,
     pub(crate) memory_limit: u64,
     pub(crate) client_memory_limit: u64,
     pub(crate) timestamp_freq_hz: u64,
-    pub(crate) ts_mult: u32,
-    pub(crate) ts_shift: u32,
     pub(crate) runtime_caps: u64,
 }
 
@@ -830,16 +826,12 @@ impl Topology {
             num_dies: 1,
             num_clusters_total: 1,
             num_cores_per_cluster: 8,
-            num_frags_per_cluster: 1,
-            num_gps_per_cluster: 1,
             num_cores_total: 0,
             core_masks: [0; MAX_CLUSTERS],
             total_system_ram: 0,
             memory_limit: 0,
             client_memory_limit: 0,
             timestamp_freq_hz: shim::timer_freq(),
-            ts_mult: 1,
-            ts_shift: 0,
             runtime_caps: 0,
         };
 
@@ -901,35 +893,7 @@ impl Topology {
         if soft_faults {
             t.runtime_caps |= u64::from(uapi::drm_aurora_cap_flags_DRM_AURORA_CAP_SOFT_FAULTS);
         }
-        if spec.has_flag(CHIP_F_RAY_TRAVERSAL) {
-            t.runtime_caps |= u64::from(uapi::drm_aurora_cap_flags_DRM_AURORA_CAP_RAY_TRAVERSAL);
-        }
-
-        /* Precompute (mult, shift) for lockless tick -> ns conversion */
-        let freq = if t.timestamp_freq_hz != 0 {
-            t.timestamp_freq_hz
-        } else {
-            24_000_000
-        };
-        let mut shift = 32u32;
-        let mut mult = 1u64;
-        while shift > 0 {
-            mult = (1_000_000_000u64 << shift) / freq;
-            if mult <= u64::from(u32::MAX) {
-                break;
-            }
-            shift -= 1;
-        }
-        t.ts_mult = mult as u32;
-        t.ts_shift = shift;
         t
-    }
-
-    #[inline]
-    pub(crate) fn read_time(&self) -> (u64, u64) {
-        let ticks = shim::timer_counter();
-        let ns = ((u128::from(ticks) * u128::from(self.ts_mult)) >> self.ts_shift) as u64;
-        (ticks, ns)
     }
 
     pub(crate) fn fill_device_info(
@@ -954,8 +918,6 @@ impl Topology {
             num_dies: self.num_dies,
             num_clusters_total: self.num_clusters_total,
             num_cores_per_cluster: self.num_cores_per_cluster,
-            num_frags_per_cluster: self.num_frags_per_cluster,
-            num_gps_per_cluster: self.num_gps_per_cluster,
             num_cores_total: self.num_cores_total,
             core_masks: self.core_masks,
             vm_page_size: PAGE_SIZE as u32,
@@ -976,7 +938,6 @@ impl Topology {
             timestamp_freq_hz: self.timestamp_freq_hz,
             caps: self.runtime_caps,
             feat_compat: 0,
-            feat_incompat: 0,
         };
     }
 }
