@@ -38,7 +38,15 @@ def array(text, name):
     m = re.search(rf'static const u32 {re.escape(name)}\[\]\s*=\s*\{{(.*?)\}};', strip_comments(text), re.S)
     if not m:
         return None
-    return [int(x, 0) for x in re.findall(r'0x[0-9a-fA-F]+|\b\d+\b', m[1])]
+    # Only plain integer literals, one per element: anything else (an expression, a macro) would make the
+    # literals read here differ from the compiled array.
+    items = [x.strip() for x in m[1].split(',')]
+    if items and items[-1] == '':
+        items.pop()
+    for x in items:
+        if not re.fullmatch(r'(0[xX][0-9a-fA-F]+|[1-9]\d*|0)[uU]?', x):
+            raise ValueError(f'{name}: element {x!r} is not an integer literal')
+    return [int(x.rstrip('uU'), 0) for x in items]
 
 
 def instances(text):
@@ -46,8 +54,11 @@ def instances(text):
     out = {}
     for m in re.finditer(r'^&(\w+)\s*\{(.*?)^\};', strip_comments(text), re.S | re.M):
         offs = out.setdefault(m[1], [])
-        for n in re.finditer(r'power-controller@([0-9a-fA-F]+)\s*\{[^{}]*?reg\s*=\s*<\s*(0x[0-9a-fA-F]+|\d+)', m[2]):
-            unit, reg = int(n[1], 16), int(n[2], 0)
+        for n in re.finditer(r'power-controller@([0-9a-fA-F]+)\s*\{([^{}]*)\}', m[2]):
+            r = re.search(r'\breg\s*=\s*<\s*(0x[0-9a-fA-F]+|\d+)\s+(0x[0-9a-fA-F]+|\d+)\s*>\s*;', n[2])
+            if not r:
+                raise ValueError(f'power-controller@{n[1]}: no plain <offset size> reg')
+            unit, reg = int(n[1], 16), int(r[1], 0)
             if unit != reg:
                 raise ValueError(f'power-controller@{n[1]}: unit address != reg {reg:#x}')
             offs.append(reg)
@@ -57,11 +68,19 @@ def instances(text):
 def check(root):
     errors = []
     for header, name, dtsi, inst in BINDINGS:
-        have = array((root / SOC / header).read_text(), name)
+        try:
+            have = array((root / SOC / header).read_text(), name)
+        except ValueError as e:
+            errors.append(f'{header}: {e}')
+            continue
         if have is None:
             errors.append(f'{header}: {name} not found')
             continue
-        want = instances((root / DTS / dtsi).read_text()).get(inst)
+        try:
+            want = instances((root / DTS / dtsi).read_text()).get(inst)
+        except ValueError as e:
+            errors.append(f'{dtsi}: {e}')
+            continue
         if not want:
             errors.append(f'{dtsi}: no power-controller nodes under &{inst}')
             continue

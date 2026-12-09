@@ -5,7 +5,8 @@
 Control: every binding of tools/aurora-fwabi/sleep-dt-check.py finds its list
 and its PMGR instance and they are equal. Mutations run the check on a copy
 of the files with one change and must fail: a word dropped from a list, a
-power-controller added to the dtsi, and a list word repeated.
+power-controller added to the dtsi, a list word repeated, and two words
+joined into one expression (the list must hold integer literals only).
 
 Usage: tools/aurora-fwabi/sleep-dt-check-tests.py [--mutation NAME]
 """
@@ -34,11 +35,16 @@ def repeat_word(t):
     return re.sub(r'(t8112_ps_aon_all\[\] = \{\s*)0x58, ', r'\g<1>0x58, 0x58, ', t, count=1)
 
 
+def expression(t):
+    return re.sub(r'(t8112_ps_all\[\] = \{\s*0x100), ', r'\1 + ', t, count=1)
+
+
 def add_node(t):
     return t.replace('&pmgr {', '&pmgr {\n\tps_fwabi_test: power-controller@4ff8 {\n\t\treg = <0x4ff8 4>;\n\t};', 1)
 
 
-MUTATIONS = {'drop-word': (H, drop_word), 'repeat-word': (H, repeat_word), 'add-node': (D, add_node)}
+MUTATIONS = {'drop-word': (H, drop_word), 'repeat-word': (H, repeat_word), 'expression': (H, expression),
+             'add-node': (D, add_node)}
 
 
 def main():
