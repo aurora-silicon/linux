@@ -385,8 +385,31 @@ impl StampSlot {
         gpu_ts: u64,
         completions_total: &AtomicU64,
     ) -> u32 {
+        self.retire_to(hw_stamp, gpu_ts, completions_total, None)
+    }
+
+    /// Like `retire_hardirq`, but the entry `hw_stamp` names failed with `err` (firmware reports
+    /// a faulted command by the stamp it would have stored): earlier entries retire as done.
+    pub(crate) fn fail_hardirq(
+        &self,
+        hw_stamp: u64,
+        gpu_ts: u64,
+        completions_total: &AtomicU64,
+        err: Error,
+    ) -> u32 {
+        self.retire_to(hw_stamp, gpu_ts, completions_total, Some(err))
+    }
+
+    fn retire_to(
+        &self,
+        hw_stamp: u64,
+        gpu_ts: u64,
+        completions_total: &AtomicU64,
+        fail_last: Option<Error>,
+    ) -> u32 {
         let mut retired = 0u32;
         let mut to_signal: [Option<Fence>; STAMP_RING_SIZE] = [const { None }; STAMP_RING_SIZE];
+        let mut failed: Option<Fence> = None;
 
         {
             let mut g = self.inner.lock();
@@ -422,7 +445,11 @@ impl StampSlot {
                         g.ring[idx].timestamps = Some(ts_list);
                     }
                 }
-                to_signal[retired as usize] = g.ring[idx].fence.take();
+                if fail_last.is_some() && g.ring[idx].stamp_value == retired_val {
+                    failed = g.ring[idx].fence.take();
+                } else {
+                    to_signal[retired as usize] = g.ring[idx].fence.take();
+                }
                 g.tail = g.tail.wrapping_add(1);
                 retired += 1;
 
@@ -462,6 +489,10 @@ impl StampSlot {
             if let Some(fence) = f.take() {
                 fence.signal();
             }
+        }
+        if let (Some(fence), Some(err)) = (failed, fail_last) {
+            fence.set_error(err);
+            fence.signal();
         }
         if retired != 0 {
             completions_total.fetch_add(retired as u64, Ordering::Relaxed);

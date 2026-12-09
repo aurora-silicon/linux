@@ -2374,7 +2374,15 @@ impl Firmware {
                             let w = self.classic_recovery_work.load(Ordering::Acquire) as usize
                                 as *mut shim::WorkCtx;
                             let _ = shim::work_queue(w);
-                        } else if tag == abi::EVENT_TAG_FAULT && w2 < MAX_QIDS {
+                        } else if tag == abi::EVENT_TAG_FAULT
+                            && !self.spec.is_m5_family()
+                            && w2 < MAX_QIDS
+                            && (w3 & 0xff) == 0
+                        {
+                            /* G17P compute fault (stock g17/fw/channels.rs decodes type 7 only
+                             * off M5, and only with a QID and a stamp-shaped `w3`). `w3` is the
+                             * stamp the faulted command would have stored: earlier work retires
+                             * as done, that command fails (stock marks it guilty). */
                             let slots = self.slots.lock();
                             if let Some(ent) = slots[w2 as usize].as_ref() {
                                 ent.slot.note_fault_hardirq(
@@ -2384,10 +2392,11 @@ impl Firmware {
                                     (finfo & 0xffff_ffff) as u32,
                                     self.reset_generation(),
                                 );
-                                ent.slot.retire_hardirq(
+                                ent.slot.fail_hardirq(
                                     (w3 / 0x100) as u64,
                                     gpu_ts,
                                     &self.completions_total,
+                                    EIO,
                                 );
                             }
                         }

@@ -1920,6 +1920,32 @@ mod tests {
         assert_eq!(slot.in_flight(), 0);
     }
 
+    #[test]
+    fn test_fault_fails_only_the_named_entry() {
+        use kernel::dma_fence::RawDmaFence;
+        let slot = kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(9, 0x10, core::ptr::null_mut(), core::ptr::null_mut()),
+            GFP_KERNEL,
+        )
+        .unwrap();
+        let (f1, _) = slot.push(1, true).unwrap();
+        let (f2, s2) = slot.push(2, true).unwrap();
+        let (f3, _) = slot.push(3, true).unwrap();
+        let total = core::sync::atomic::AtomicU64::new(0);
+        /* Firmware reports the faulted command by the stamp it would have stored. */
+        assert_eq!(slot.fail_hardirq(s2, 1, &total, EIO), 2);
+        assert!(shim::fence_is_signaled(f1.raw()));
+        assert!(shim::fence_is_signaled(f2.raw()));
+        assert!(!shim::fence_is_signaled(f3.raw()));
+        // SAFETY: the fences are live references.
+        unsafe {
+            assert_eq!((*f1.raw()).error, 0);
+            assert_eq!((*f2.raw()).error, EIO.to_errno());
+        }
+        assert_eq!(slot.in_flight(), 1);
+        slot.abort_all(ECANCELED);
+    }
+
     fn render_target(
         w: u32,
         h: u32,
