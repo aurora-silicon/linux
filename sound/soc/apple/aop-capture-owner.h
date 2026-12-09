@@ -21,13 +21,6 @@
 #include <linux/sysfs.h>
 #include <sound/pcm.h>
 
-static ssize_t capture_privacy_indicator_show(struct device *dev,
-					      struct device_attribute *attr, char *buf)
-{
-	return sysfs_emit(buf, "kernel\n");
-}
-static DEVICE_ATTR_RO(capture_privacy_indicator);
-
 static DEFINE_MUTEX(aop_capture_owner_lock);
 
 /*
@@ -41,10 +34,31 @@ struct aop_capture_activity {
 	const char *prop;
 	struct device *pcm;
 	bool active;
+	/* Admitted while the internal panel was off: the desktop's to show. */
+	bool desktop;
 };
 
 #define AOP_CAPTURE_ACTIVITY_SLOTS 2
 static struct aop_capture_activity aop_capture_activity[AOP_CAPTURE_ACTIVITY_SLOTS];
+
+/*
+ * "kernel", except while a capture that was admitted with the internal panel
+ * off runs: its indicator is on no lit screen, so "none".
+ */
+static ssize_t capture_privacy_indicator_show(struct device *dev,
+					      struct device_attribute *attr, char *buf)
+{
+	bool desktop = false;
+	unsigned int i;
+
+	scoped_guard(mutex, &aop_capture_owner_lock)
+		for (i = 0; i < AOP_CAPTURE_ACTIVITY_SLOTS; i++)
+			if (aop_capture_activity[i].pcm == dev)
+				desktop = aop_capture_activity[i].active &&
+					  aop_capture_activity[i].desktop;
+	return sysfs_emit(buf, desktop ? "none\n" : "kernel\n");
+}
+static DEVICE_ATTR_RO(capture_privacy_indicator);
 
 static ssize_t capture_active_show(struct device *dev, struct device_attribute *attr,
 				   char *buf)
@@ -68,9 +82,11 @@ static void aop_capture_activity_drop(void *data)
 	*slot = (struct aop_capture_activity){};
 }
 
-/* Record an admission or a release and wake pollers of capture_active. */
-static void aop_capture_activity_set(struct device *mic, const char *prop, bool active)
+/* Record an admission or a release and wake pollers of what changed. */
+static void aop_capture_activity_set(struct device *mic, const char *prop, bool active,
+				     bool desktop)
 {
+	bool active_changed = false, owner_changed = false;
 	struct device *pcm = NULL;
 	unsigned int i;
 
@@ -78,27 +94,41 @@ static void aop_capture_activity_set(struct device *mic, const char *prop, bool 
 		for (i = 0; i < AOP_CAPTURE_ACTIVITY_SLOTS; i++) {
 			struct aop_capture_activity *slot = &aop_capture_activity[i];
 
-			if (slot->mic != mic || strcmp(slot->prop, prop) || slot->active == active)
+			if (slot->mic != mic || strcmp(slot->prop, prop))
 				continue;
+			active_changed = slot->active != active;
+			owner_changed = (slot->active && slot->desktop) != (active && desktop);
 			slot->active = active;
-			pcm = get_device(slot->pcm);
+			slot->desktop = desktop;
+			if (active_changed || owner_changed)
+				pcm = get_device(slot->pcm);
 			break;
 		}
 	}
-	if (pcm) {
+	if (!pcm)
+		return;
+	if (owner_changed)
+		sysfs_notify(&pcm->kobj, NULL, "capture_privacy_indicator");
+	if (active_changed)
 		sysfs_notify(&pcm->kobj, NULL, "capture_active");
-		put_device(pcm);
-	}
+	put_device(pcm);
 }
 
-/* apple_dcp_capture_gate_of() for a microphone that may carry capture_active. */
+/*
+ * apple_dcp_capture_gate_of() for a microphone that may carry the attributes.
+ * The drivers hold 0 (admitted, held until stopped); 1 holds nothing.
+ */
 static int aop_capture_gate(struct device *mic, const char *prop,
 			    enum apple_dcp_capture_kind kind, bool on)
 {
 	int ret = apple_dcp_capture_gate_of(mic, prop, kind, on);
 
+	if (on && ret == APPLE_DCP_CAPTURE_PANEL_OFF) {
+		aop_capture_activity_set(mic, prop, true, true);
+		return 0;
+	}
 	if (!ret)
-		aop_capture_activity_set(mic, prop, on);
+		aop_capture_activity_set(mic, prop, on, false);
 	return ret;
 }
 
