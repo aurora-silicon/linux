@@ -30,6 +30,7 @@ int asahi_g17_asc_reset(struct device *dev);
 int asahi_g17_power_word(struct device *dev, u32 *val, bool *active);
 int asahi_g17_power_raise(struct device *dev, u32 saved);
 int asahi_g17_power_auto_on(struct device *dev, u32 saved);
+int asahi_g17_power_auto_state(struct device *dev, u32 ps_auto);
 int asahi_g16_register_pm_notify(struct device *dev,
 				 void (*post_suspend)(struct device *dev));
 #endif
