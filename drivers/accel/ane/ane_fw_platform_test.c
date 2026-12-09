@@ -398,7 +398,14 @@ static void ane_t8152_platform_test(struct kunit *test)
 							    p->preload_dva));
 	KUNIT_ASSERT_NOT_NULL(test, p->next_build);
 	KUNIT_EXPECT_NULL(test, p->next_build->next_build);
-	KUNIT_EXPECT_NOT_NULL(test, p->next_build->text_pin);
+	KUNIT_EXPECT_NOT_NULL(test, p->next_build->text_code_pin);
+	KUNIT_EXPECT_NULL(test, p->next_build->text_pin);
+	KUNIT_EXPECT_LT(test, (u64)p->next_build->text_env[0].offset +
+			p->next_build->text_env[0].size,
+			(u64)p->next_build->text_env[1].offset + 1);
+	KUNIT_EXPECT_LE(test, (u64)p->next_build->text_env[1].offset +
+			p->next_build->text_env[1].size,
+			p->next_build->preload_size[0]);
 	KUNIT_EXPECT_TRUE(test, ane_fw_preload_ranges_valid(p->next_build, phys,
 							    p->next_build->preload_size,
 							    p->next_build->preload_dva));

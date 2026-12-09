@@ -751,6 +751,10 @@
 
 #include "t6050-aop.dtsi"
 
+&aop_audio {
+	/delete-property/ apple,hpai-indicator;
+};
+
 &aop_accel {
 	label = "accel-base";
 };
