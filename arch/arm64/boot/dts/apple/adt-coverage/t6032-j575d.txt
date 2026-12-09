@@ -45,7 +45,7 @@
 /arm-io/sio1/iop-sio1-nub - -> WAIVED: Coprocessor firmware endpoint (RTKit nub); hosting coprocessor is inventoried separately.
 /arm-io/dart-sio1 0x2391004000 -> /soc@2200000000/iommu@391004000
 /arm-io/dart-sio1/mapper-sio1 - -> /soc@2200000000/iommu@391004000
-/arm-io/apcie1 0x2580000000 -> MISSING
+/arm-io/apcie1 0x2580000000 -> /soc@2200000000/pcie@580000000
 /arm-io/displaymanager - -> MISSING
 /arm-io/i2c0 0x391010000 -> /soc@200000000/i2c@391010000
 /arm-io/i2c0/gen-lock-hub /arm-io/i2c0@0x20 -> MISSING
