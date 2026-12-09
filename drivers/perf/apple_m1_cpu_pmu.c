@@ -841,6 +841,16 @@ static int t6050_pmu_get_event_idx(struct pmu_hw_events *cpuc,
 	return __m1_pmu_get_event_idx(cpuc, t6050_pmu_event_affinity(evtype));
 }
 
+static int t8152_pmu_get_event_idx(struct pmu_hw_events *cpuc,
+				   struct perf_event *event)
+{
+	unsigned int evtype = event->hw.config_base & M4_PMU_CFG_EVENT;
+
+	return __m1_pmu_get_event_idx(cpuc,
+				      t6050_pmu_event_affinity(evtype) &
+				      M4_PMU_CNTR_MASK);
+}
+
 static int m3_pmu_get_event_idx(struct pmu_hw_events *cpuc,
 				struct perf_event *event)
 {
@@ -976,12 +986,13 @@ static void m1_pmu_init_pmceid(struct arm_pmu *pmu)
 
 static void m1_pmu_reset(void *info)
 {
+	struct arm_pmu *cpu_pmu = info;
 	int i;
 
 	__m1_pmu_set_mode(PMCR0_IMODE_OFF);
 	apple_pmu_wfi_freeze_set(false);
 
-	for (i = 0; i < M1_PMU_NR_COUNTERS; i++) {
+	for_each_set_bit(i, cpu_pmu->cntr_mask, M1_PMU_NR_COUNTERS) {
 		m1_pmu_disable_counter(i);
 		m1_pmu_disable_counter_interrupt(i);
 		m1_pmu_write_hw_counter(0, i);
@@ -1172,6 +1183,28 @@ static int t8142_pmu_init(struct arm_pmu *cpu_pmu)
 	return ret;
 }
 
+/*
+ * The M6 (T8152) cores share the T6050/T8142 16-bit event numbering and
+ * counter-7 / counter-2..7 affinities on both E and P clusters, but only
+ * expose counters 0-7: PMC8 stays at zero for every event tried and PMC9
+ * raises an undefined instruction exception. Restrict the counter mask and
+ * allocator to counters 0-7 so neither counter is ever touched.
+ */
+static int t8152_pmu_init(struct arm_pmu *cpu_pmu)
+{
+	int ret = t6050_pmu_init(cpu_pmu);
+
+	if (ret)
+		return ret;
+
+	cpu_pmu->name		= "apple_t8152_pmu";
+	cpu_pmu->get_event_idx	= t8152_pmu_get_event_idx;
+
+	bitmap_zero(cpu_pmu->cntr_mask, ARMPMU_MAX_HWEVENTS);
+	bitmap_from_u64(cpu_pmu->cntr_mask, M4_PMU_CNTR_MASK);
+	return 0;
+}
+
 static int m4_pmu_t8132_init(struct arm_pmu *cpu_pmu)
 {
 	cpu_pmu->name = "apple_t8132_pmu";
@@ -1192,6 +1225,7 @@ static const struct of_device_id m1_pmu_of_device_ids[] = {
 	{ .compatible = "apple,t6040-pmu",	.data = m4_pmu_t6040_init, },
 	{ .compatible = "apple,t6050-pmu",	.data = t6050_pmu_init, },
 	{ .compatible = "apple,t8142-pmu",	.data = t8142_pmu_init, },
+	{ .compatible = "apple,t8152-pmu",	.data = t8152_pmu_init, },
 	{ .compatible = "apple,avalanche-pmu",	.data = m2_pmu_avalanche_init, },
 	{ .compatible = "apple,blizzard-pmu",	.data = m2_pmu_blizzard_init, },
 	{ .compatible = "apple,icestorm-pmu",	.data = m1_pmu_ice_init, },
