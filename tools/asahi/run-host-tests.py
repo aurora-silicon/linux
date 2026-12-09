@@ -1300,6 +1300,8 @@ SUITES = [
     ('fwabi-gpu-struct-fact-region-c', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'fact-region-c'], KILL),
     ('fwabi-gpu-struct-hand-hw-offset', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'hand-hw-offset'], KILL),
     ('fwabi-gpu-struct-hand-hw-new-write', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'hand-hw-new-write'], KILL),
+    ('fwabi-gpu-struct-copy-m5', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'copy-m5'], KILL),
+    ('fwabi-gpu-struct-copy-g17', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'copy-g17'], KILL),
     # fwabi: the tree's firmware constants equal what the stored IPSW sweep computed for every supported release.
     ('fwabi-ipsw-sweep', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py']),
     ('fwabi-ipsw-sweep-swept-uuid', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py', '--mutation', 'swept-uuid'], KILL),

@@ -92,7 +92,9 @@ that must fail.
   block (fw+0x2d8 on 25G83) and status config (fw+0xcd8). ALLOC lists size
   constants that must equal an entry of a generated allocation table (the
   M5 25G76 hardware-data, status config and AON PTD sizes; the J700 status
-  config offset, which follows status B).
+  config offset, which follows status B). COPIES: every constant of
+  `m5/initdata.rs` and `g17/fw/m5/initdata.rs` that has the name of a proven
+  constant must equal it (58 copies, MAIN_SECONDARY_KIND among them).
 
 - `gpu-g14-records-check.py`: `drivers/gpu/drm/asahi/gpu-g14-stream-records.json`
   (per build, the StartCompute, Timestamp and FinishCompute records the macOS

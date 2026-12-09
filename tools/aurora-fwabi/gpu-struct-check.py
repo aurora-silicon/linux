@@ -62,6 +62,11 @@ size. 16-byte vector stores are block clears and copies whose split the
 compiler chooses, so they are not compared. Fields past the last band are
 listed by --list.
 
+COPIES: the M5 and G17 table-model builders (m5/initdata.rs,
+g17/fw/m5/initdata.rs) keep their own copies of many of these constants.
+Each usize constant there that has the name of a constant this check proves
+must have the same value, so a copy that drifts fails here.
+
 Usage: tools/aurora-fwabi/gpu-struct-check.py [--facts JSON] [--source FILE] [--list]
 """
 import argparse
@@ -225,6 +230,10 @@ BINDINGS = sorted({('g18/fw/initdata.rs', w[1]) for w in WRITES + UNWRITTEN} |
                   {('g18/fw/initdata.rs', s[1]) for s in SIZES} |
                   {('g18/fw/initdata.rs', c) for h in HW if h[3] != 'not_built' for c in h[1] if '[' not in c} |
                   {('g18/fw/initdata.rs', a[0]) for a in ALLOC})
+# Builders that keep their own copy of these constants (the M5 / G17 table-model initdata). A copy
+# of a constant this check proves must equal it; COPIES_STEM is where the copies live.
+COPY_FILES = ('m5/initdata.rs', 'g17/fw/m5/initdata.rs')
+COPIES_STEM = ROOT / 'drivers/gpu/drm/asahi'
 
 
 def consts(text):
@@ -234,6 +243,19 @@ def consts(text):
     for m in re.finditer(r'^\s*(?:pub\(crate\) )?const (\w+): \[usize; \d+\] = \[([0-9a-fA-Fx_,\s]+)\];', text, re.M):
         for i, v in enumerate(x.strip() for x in m.group(2).split(',') if x.strip()):
             out[f'{m.group(1)}[{i}]'] = int(v.replace('_', ''), 0)
+    return out
+
+
+def copies(text, stem=None):
+    """[(file, symbol, copy value, value)]: each usize constant of COPY_FILES that shares its name with a
+    proven constant of text (the g18 source)."""
+    stem = stem or COPIES_STEM
+    c = consts(text)
+    proven = {s for _, s in BINDINGS} & set(c)
+    out = []
+    for f in COPY_FILES:
+        mine = consts((stem / f).read_text())
+        out += [(f, s, mine[s], c[s]) for s in sorted(proven & set(mine))]
     return out
 
 
@@ -439,7 +461,12 @@ def check(text, facts):
             errs.append(f'{sym} / {table}[{index}]: not found in {SOURCE.name}')
         elif c[sym] != c[key]:
             errs.append(f'{sym} = {c[sym]:#x}, but {table}[{index}] = {c[key]:#x}')
+    errs += [f'{f}: {s} = {v:#x}, but the proven g18/fw/initdata.rs value is {w:#x}' for f, s, v, w in copies(text) if v != w]
     return errs, notes
+
+
+# The inventory view of the copies: each one is bound because it must equal a proven value.
+BINDINGS = sorted(set(BINDINGS) | {(f, s) for f, s, _, _ in copies(SOURCE.read_text())})
 
 
 def main():
@@ -448,7 +475,9 @@ def main():
     ap.add_argument('--source', type=Path, default=SOURCE)
     ap.add_argument('--list', action='store_true', help='also print builder fields the driver does not write')
     a = ap.parse_args()
-    errs, notes = check(a.source.read_text(), json.loads(a.facts.read_text()))
+    text = a.source.read_text()
+    errs, notes = check(text, json.loads(a.facts.read_text()))
+    cp = copies(text)
     if a.list:
         print('\n'.join(notes))
     for e in errs:
@@ -459,7 +488,8 @@ def main():
     nb = sum(1 for h in HW if h[3] == 'not_built')
     print(f'PASS: {len(WRITES)} driver writes, {len(UNWRITTEN)} zero field and {len(SIZES)} root sizes match the '
           f'builder fields of {", ".join(profs)}; {len(NOT_BUILT)} writes not built directly (reasons listed); '
-          f'hardware data, region C, status B, status config, policy: {len(HW) - nb} offsets bound, {nb} not built (reasons listed)')
+          f'hardware data, region C, status B, status config, policy: {len(HW) - nb} offsets bound, {nb} not built (reasons listed); '
+          f'{len(cp)} copies in {", ".join(COPY_FILES)} equal the proven values')
     return 0
 
 
