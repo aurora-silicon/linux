@@ -2415,7 +2415,7 @@ impl Firmware {
                         *w = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[i]));
                     }
                     self.sksm_event7_hardirq(&words, gpu_ts);
-                } else {
+                } else if tag == abi::EVENT_TAG_RESTART {
                     let w0 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[0]));
                     let w1 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[1]));
                     let w2 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[2]));
@@ -2437,19 +2437,37 @@ impl Firmware {
                             tag, w0, w1, w2, w3, finfo, faddr,
                         );
                     }
-                    if tag == abi::EVENT_TAG_FAULT || tag == abi::EVENT_TAG_RESTART {
-                        self.fault_count.fetch_add(1, Ordering::Relaxed);
-                        if self.spec.is_classic() || tag == abi::EVENT_TAG_RESTART {
-                            self.classic_last_fault_info.store(finfo, Ordering::Release);
-                            self.classic_last_fault_addr.store(faddr, Ordering::Release);
-                            if tag == abi::EVENT_TAG_RESTART {
-                                self.classic_last_blamed_qid
-                                    .store(w2 as i32, Ordering::Release);
-                            }
-                            let w = self.classic_recovery_work.load(Ordering::Acquire) as usize
-                                as *mut shim::WorkCtx;
-                            let _ = shim::work_queue(w);
-                        }
+                    self.fault_count.fetch_add(1, Ordering::Relaxed);
+                    self.classic_last_fault_info.store(finfo, Ordering::Release);
+                    self.classic_last_fault_addr.store(faddr, Ordering::Release);
+                    self.classic_last_blamed_qid
+                        .store(w2 as i32, Ordering::Release);
+                    let w = self.classic_recovery_work.load(Ordering::Acquire) as usize
+                        as *mut shim::WorkCtx;
+                    let _ = shim::work_queue(w);
+                } else {
+                    /* Any other record. Stock G17 consumes it unread (g17/fw/channels.rs
+                     * `Event::Unknown`). Stock G16, which runs both Classic parts, accepts only
+                     * kinds 1 and 4, logs any other in full and fail-stops (g16/event.rs:273-292,
+                     * g16/poll.rs:232-235): no recovery is started for it. */
+                    let mut words = [0u32; 17];
+                    for (i, w) in words.iter_mut().enumerate() {
+                        *w = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[i]));
+                    }
+                    let classic = self.spec.is_classic();
+                    if !self.raw_dev.is_null() && (classic || self.allow_fw_event_log()) {
+                        let dev: &kernel::device::Device =
+                            kernel::device::Device::from_raw(self.raw_dev);
+                        let w = words;
+                        dev_warn!(
+                            dev,
+                            "fw event tag={} w=[{:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x}]\n",
+                            tag, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10],
+                            w[11], w[12], w[13], w[14], w[15], w[16],
+                        );
+                    }
+                    if classic {
+                        self.fail_stop("unexpected firmware event");
                     }
                 }
                 cons = cons.wrapping_add(1) & 0xff;
@@ -5260,6 +5278,22 @@ impl Firmware {
     #[inline]
     pub(crate) fn reset_generation(&self) -> u64 {
         self.reset_gen.load(Ordering::Acquire)
+    }
+
+    /// Stop using firmware that broke its protocol (stock `fail_stop`, g16/poll.rs:232-235): no
+    /// new work, every fence ends with EIO and every VM reads lost, while everything firmware
+    /// may still use stays allocated until it stops (`stopped`). Any context.
+    pub(crate) fn fail_stop(&self, why: &str) {
+        if !self.healthy.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        if !self.raw_dev.is_null() {
+            // SAFETY: `raw_dev` is live for `Firmware` lifetime.
+            let dev: &kernel::device::Device =
+                unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+            dev_err!(dev, "GPU stopped: {}\n", why);
+        }
+        self.abort_all_slots(EIO);
     }
 
     /// End every registered slot's pending fences with `err` (EIO also marks every VM lost).
