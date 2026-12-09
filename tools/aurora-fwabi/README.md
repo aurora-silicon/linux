@@ -1,6 +1,6 @@
 # fwabi: firmware tables from facts files
 
-Drivers for Apple coprocessors (ANE, AVE, DCP, GPU) carry per-firmware-build
+Drivers for Apple coprocessors (ANE, AVE, DCP, GPU, ISP) carry per-firmware-build
 tables: code pins, preload sizes, command sizes, method numbers. fwabi
 computes these facts from each macOS restore image and writes them to a facts
 file next to the driver. The generators here turn a facts file into the C or
@@ -17,8 +17,9 @@ that must fail.
   build CRC defines (`ave.h`) and build rows (`ave-drv.c`); the check also
   covers variants that carry their sizes in `.fw_text_size`/`.fw_data_size`.
 - `dcp-fw-gen.py`: `drivers/gpu/drm/apple/dcp-fw-facts.json` (method tags and
-  payload sizes per firmware interface) to a method shape table; the check
-  proves every tag in `iomfb_v27.c`'s 27.2 table is a method of that interface.
+  payload sizes per firmware interface) to a method shape table; `--all`
+  proves every tag of each driver method table (`BINDINGS`) is a method of
+  its interface.
 - `gpu-fw-gen.py`: `drivers/gpu/drm/asahi/gpu-fw-facts.json` (per firmware
   build and GPU: the 24-entry InitData allocation size table, the root
   version word, the main secondary kind) to Rust constants. The check binds
@@ -27,6 +28,15 @@ that must fail.
   `g18/fw/` and `g17/fw/initdata/v26b123.rs`. `--coverage` lists the facts no
   driver table carries yet (27.2: G17P, the T8140 work). A build marked
   `same_as` has the same interface as another (27.2.1 = 27.2).
+- `isp-fw-gen.py`: `drivers/media/platform/apple/isp/isp-fw-facts.json` (the
+  opcode the ISP firmware's own command table gives each command, and the
+  size of the set-file-load command the macOS camera driver builds per
+  release) checked against `isp-cmd.h`, the 0x14/0x18 set-file-load layout
+  switch in `isp-cmd.c` and the release mapping in `isp_read_fw_version()`.
+  The opcodes are the same in every ISP image from 12.4 to 27.2.1; the
+  set-file-load command is 0x14 bytes (32-bit address) on 12.x and 0x18
+  (64-bit) from 13.5 on. A release the driver does not admit is listed, not
+  failed (it falls back to the 12.x layout, which such firmware refuses).
 
 ## Adding a release
 
@@ -45,8 +55,8 @@ merge, every generator check) on every macOS release the drivers support:
 and debug kits. It records the value the ingest computed for each firmware
 identity constant the drivers ship (DCP/PMP UUIDs, AVE CRCs, GPU digests, ANE
 pins), the DCP method tags of each build, and the GPU allocation tables and
-version words per build and chip. Report:
-`traces/fwabi/20261208-ipsw-validation/README.md` on the swarm store.
+version words per build and chip. Each row names the builds it was computed
+from and its verdict, so the file is its own report.
 
 `ipsw-sweep-check.py` (suite `fwabi-ipsw-sweep`) re-reads the constants from
 the tree. It fails when a swept constant changes value, a DCP method table
@@ -68,6 +78,90 @@ generators' own bindings. `INVENTORY.md` is its output; rerun it after a
 table moves. `inventory-tests.py` (suite `fwabi-inventory`) fails when a
 generator binding is not seen or a rule stops matching.
 
+Each rule also names its input: `ipsw` (the restore image alone),
+`kdk` (also needs the build's debug kit for kext symbols) or `live` (only a
+running machine has it; exactly the CANNOT rows). The summary prints
+`generated N/total, IPSW-only M/total`.
+
+A rule is `ipsw` only after its ingest has run on restore-image inputs and
+matched the earlier result. For the GPU table facts (allocation sizes, root
+version word, main secondary kind) the check was a symbol-free scan of the
+shipped kernelcaches against the debug-kit ingest, on 26.6.2 (25G83) and
+27.2 (26B123). It covered every Mac chip with an allocation table (25G83:
+G16X, G17G, G17P, G17X; 26B123: the same plus G18G) and all three facts
+were equal. The values are the ones `ipsw-sweep.json` and
+`gpu-fw-facts.json` already carry. Like the rest of the ingest, the scanner
+reads Apple binaries and stays out of this tree; the tree keeps the facts
+and the `--check` bindings.
+
+The stages that read kext symbols (the GPU struct stage's per-version field
+layouts, the AVE command layouts) need no debug kit either. The shipped
+release kernelcache keeps each kext's symbol table and function starts. A
+kext extracted from it is the same input as the debug kit's copy: the same
+function symbols at the same offsets, and every code word equal except the
+page offsets the kernelcache link rewrites and the debug kit's own call
+stubs. This held for the GPU kexts the struct stage reads (G13G, G13X,
+G14G, G14X on 13.5 (22G74) and 27.2 (26B123)) and for the encoder kext on
+26.6.2 (25G83). The struct stage run on the extracted kexts gave the same
+field layouts as the debug-kit run in every region it maps (16 regions,
+4 chips).
+
+## Sleep power-state lists
+
+Some suspend-to-RAM profiles (`drivers/soc/apple/sleep-t*.h`) carry lists of
+every PMGR power-state word: the entry saves and lowers them, and the wake
+restores them. These lists are not captured from a running Mac. They are the
+power-controller nodes that the SoC's pmgr dtsi gives under one PMGR
+instance, and that dtsi comes from the restore image's ADT.
+`sleep-dt-check.py` (suite `fwabi-sleep-dt`) checks that each bound list is
+the same set, with no duplicates.
+
+Where the DT lists only part of the PMGR, the list comes from the board's
+restore-image ADT instead. `sleep-adt-check.py` (suite `fwabi-sleep-adt`)
+binds those lists to `sleep-adt.json`, which holds per-board lists read from
+the restore image:
+
+- pmgr1 (`/arm-io/pmgr`): `ps-regs` triples (reg index, offset, mask). Each
+  set bit k marks the word at offset + 8 * k. This is why T6030's lists skip
+  the memory-controller domains and include 0x0-0x68: they follow the mask,
+  not the device table.
+- pmgr2 (`/arm-io/pmgr-child`, T8152): the 48-byte `devices` entries with
+  no_ps (flag 0x10) clear, split by the block in the top byte of the PS word,
+  without the CPU core domains.
+
+Regenerate with `sleep-adt-check.py --from-adt --build BUILD DeviceTree.bin...`
+using the im4p payloads (`ipsw extract --dtree`, then `ipsw img4 im4p
+extract`). Start from the pinned release, then add a later build for boards it
+does not carry. A bound list must equal every named board's list. Other boards
+of the same SoC that differ are printed as notes: a SoC-wide profile is not
+proven on them.
+
+## A new SoC
+
+The goal is that support for a new SoC or board starts from its restore image.
+Every fact a driver or aura needs falls in one of three bins:
+
+1. **Live ADT at boot.** iBoot adds or resizes these ADT fields on the user's
+   own Mac. List them by comparing the restore-image ADT with a live ADT of
+   the same release from the nearest sibling in aurora-silicon/adt-collection:
+   a property whose size or value differs is iBoot-filled. At 27.2 on T6030, T6031 and T6041 the set
+   was the atc-phyN tunables, the sgx power model and perf-states, the
+   usb-drdN DRD lists, DART dapf, pmgr voltage-states, mcc, pci-bridgeN, acioN,
+   the CPU frequencies and the nub `pre-loaded` flags. These need no
+   precompute. Each one needs a reader in aura or the kernel that copies it at
+   boot, keyed on the block's compatible or the DT reg-names, never on a board
+   node path. A field without a reader is a bug to file, not a trace to take.
+2. **Computed from the restore image.** Everything else: the image ADT (nodes,
+   regs, IRQs, MSI layout, DART IRQs checked by the in-ADT pairing and
+   die-offset rules), the kernelcache name scan (which ADT names a driver
+   reads; a lower bound, since names built at run time are missed) and these
+   generators (firmware identities, digests, CRCs, tables). Before a new
+   method is trusted on a new SoC, prove it against an oracle on hardware we
+   own.
+3. **Behaviour.** Code paths, not data: bring-up order, quirk sets and
+   coprocessor sequences. Infer what is possible and reduce the rest to the
+   smallest proof row, ideally one boot that covers several of them.
+
 ## DCP payload sizes
 
 `dcp-push-sizes.py BUILD` is the size half of the DCP check. It needs a build
@@ -78,13 +172,8 @@ constant input and output length, source line) in an ELF section, compiles
 it, and compares each call of a 27.2 table method with the firmware's sizes
 in `dcp-fw-facts.json`. No kernel change and no hardware are needed.
 
-First run (27.2 facts, 46 call sites): 42 agree. The four that do not:
+Current run (27.2 facts, 46 call sites): 43 agree. The three that do not:
 
-- `iomfb_template.c` `IOMFB_THUNK_INOUT(abort_swaps_dcp)`, A529: the driver
-  pushes 20 bytes and expects 20 back; the 27.2 firmware method takes 8 and
-  returns 4 (the `iomfb_abort_swaps_dcp_req_v26_6` shape). The first 8 bytes
-  of the driver's request are the client address, and no caller reads the
-  reply, so today it only over-sends.
 - Three `dcpep_swap_submit` (A458) calls with the 7472-byte
   `dcp_swap_submit_req_v27_a407`: these run only with the J714s A407 table
   (`dcp->v27_a407`), not the 27.2 table, so the comparison does not apply.
@@ -98,24 +187,46 @@ First run (27.2 facts, 46 call sites): 42 agree. The four that do not:
 |---|---|---|---|
 | `iomfb_v12_3.c` | 12.3 (21E230) | `dcp_methods` | 24: 16 ok, 8 no-fact |
 | `iomfb_v13_3.c` | 13.5 (22G74) | `dcp_methods` | 25: 17 ok, 8 no-fact |
-| `iomfb_h17p.c` | 26.6.2-h17p (25F84, 25G76, 25G83) | `dcp_methods` | 45: 31 ok, 12 not-in-table, 2 not-compiled |
+| `iomfb_v14_7_tpl.c` | 14.7 (23H124, 23J30, 23J220) | `dcp_methods` | 24: 17 ok, 5 no-fact, 1 MISMATCH (`abort_swaps_dcp`, as on 27.x), 1 not-compiled |
+| `iomfb_v26_6_desktop.c` | 26.6.2 (25F84, 25G76, 25G83) | `dcp_methods` | 31: 31 ok |
+| `dcp.c` `--only dcp-peer-v26_6.inc` | 26.6.2 | `dcp_methods` (`--table-source iomfb_v26_6_desktop.c`) | 27: 25 ok, 2 not-in-table (the peer helpers' own push, tag set at run time) |
+| `dcp.c` `--only 'dcp-peer-*v27.inc'` | 27.2 (`--tag-table dcp_methods_27_0`); 27.0 (no `--tag-table`: `iomfb_v27_tag()` sends 27.0 tags unchanged) | `dcp_methods_27_2` / `_0` (`--table-source iomfb_v27.c`) | 38: 27.2 33 ok, 4 not-in-table (3 run-time tags, the helper's own push), 1 no-fact (the J714s A407 entry, sent as written; 27.2 has no A407); 27.0 34 ok, 4 not-in-table |
+| `iomfb_h17p.c` | 26.6.2-h17p (25F84, 25G76, 25G83) | `dcp_methods` | 45: 32 ok, 11 not-in-table, 2 not-compiled |
 | `iomfb_v27.c` | 27.0 (26A428) | `dcp_methods_27_0` | 46: 41 ok, 4 MISMATCH (the same four calls, 27.0 tags A408/A479), 1 not-in-table |
 | `iomfb_v27.c` | 27.2 (26B123, 26B131) | `dcp_methods_27_2` | 46: 42 ok, 4 MISMATCH (above) |
 | `iomfb_v27.c` | 27.3 (26C5035r) | `dcp_methods_27_3` | 46: 19 ok, 27 not-in-table |
 
+- A call through a method entry of its own (`.tag = { 'A', '4', '0', '6' }`,
+  or filled in by `iomfb_v27_tag()`) or a peer helper with a literal tag
+  (`dcp_peer_call()`, `dcp_peer_video_call()`, ...) is compared by that tag.
+  The 27.x peer code writes 27.0 tags; `--tag-table dcp_methods_27_0` maps
+  the renumbered ones (recorded as `~Annn`: filled in by `iomfb_v27_tag()` or
+  passed to a renumbering peer helper) to the engine table, as
+  `iomfb_v27_tag()` does. An entry declared with a character tag is sent as
+  written and compared as written. On 27.3 the peer
+  methods are not in the table (37 of 38 not-in-table), so the driver
+  refuses them there.
 - no-fact: the 12.x/13.x kernel scan cannot bound the payload of some
   methods (39 of 171 in 12.3, 45 of 192 in 13.5); the facts list them with
   null sizes rather than guess, so the method-table check still covers them.
 - not-compiled: the call sits in a function the compiler drops, so it is not
-  in the object; it is listed, never compared.
+  in the object; it is listed on stderr, never compared. A call whose
+  enclosing function the object does define but whose record is missing is a
+  read-back error, not not-compiled. On 26.6.2-h17p the two are
+  `iomfb_last_client_close()` and `iomfb_abort_swaps_dcp()`.
 - The SoC display driver of H17P (A18 Pro) numbers its SoC methods
   differently from every other SoC (its A030 is the others' A033, and so on
   through A041). An interface's methods are therefore the union of the other
-  SoCs' sets and the family set; H17P has its own interface (`-h17p`), which
-  `iomfb_h17p.c` uses. A build belongs to one interface in the facts file, so
-  the 27.x H17P sets are not in it. Checked against them separately, the
-  shared 27.2 table puts five SoC calls on different H17P methods:
-  `dcpep_setup_video_limits` (A027), `dcpep_pipe_cfg_031` (A033),
-  `dcpep_dfb_query` (A035), `dcpep_get_dfb_info` (A036) and
-  `dcpep_get_dfb_compression_info` (A037). That matters only if those calls
-  run on an H17P DCP with 27.x firmware.
+  SoCs' sets and the family set; H17P has its own interfaces (`-h17p`, with
+  `"soc": "H17P"`), and `iomfb_h17p.c` uses 26.6.2-h17p. A build is in one
+  interface per SoC group, so 25F84, 25G76 and 25G83 are in both 26.6.2 and
+  26.6.2-h17p, and the 27.x builds are in 27.0-h17p, 27.2-h17p and 27.3-h17p
+  as well.
+  Checked against those, the shared 27.x tables put five SoC calls on
+  different H17P methods: `dcpep_setup_video_limits` (A027),
+  `dcpep_pipe_cfg_031` (A033), `dcpep_dfb_query` (A035), `dcpep_get_dfb_info`
+  (A036) and `dcpep_get_dfb_compression_info` (A037). (The swap submit
+  MISMATCH there, driver 7472 against 4084, is the same one as on the
+  default 27.0/27.2 interfaces, not a sixth difference.) No H17P DCP runs
+  those tables today: T8140
+  stays on its pinned H17P backend whatever the firmware.

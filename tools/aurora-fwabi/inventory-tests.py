@@ -4,7 +4,8 @@
 
 Control: tools/aurora-fwabi/inventory.py over this tree marks every GPU
 binding, every AVE facts entry and the DCP 27.2 table GENERATED, every
-kernel rule finds at least one site, and no PLANNED row lacks an owner.
+kernel rule finds at least one site, no PLANNED row lacks an owner, and every rule names
+its input (ipsw, kdk or live; live exactly for CANNOT).
 """
 import importlib.util
 import sys
@@ -26,6 +27,9 @@ def main():
     empty = [a for a, which, *_ in inv.RULES if which == 'linux' and a not in areas]
     assert not empty, f'rules that match nothing: {empty}'
     assert all(r['note'] for r in rows if r['status'] in ('PLANNED', 'CANNOT'))
+    bad = [a for a, _, _, _, status, _, source in inv.RULES
+           if source not in ('ipsw', 'kdk', 'live') or (status == 'CANNOT') != (source == 'live')]
+    assert not bad, f'rules whose input is unknown or disagrees with CANNOT: {bad}'
     print(f'PASS: {len(rows)} inventory rows, {len(gen)} GENERATED, every kernel rule matches')
     return 0
 

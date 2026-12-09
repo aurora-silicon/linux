@@ -83,6 +83,8 @@
  */
 #define APR_ENCODE_MAX_INFLIGHT	1
 
+#define APRI_T6031_FIRMWARE_NAME	"apple/prores-t6031-init.bin"
+#define APRI_T6031_FIRMWARE_SIZE	2128
 #define APRI_T6041_FIRMWARE_NAME	"apple/prores-t6041-init.bin"
 #define APRI_T6041_FIRMWARE_SIZE	2728
 #define APRI_T6050_FIRMWARE_NAME	"apple/prores-t6050-init.bin"
@@ -97,6 +99,13 @@
 #define APRI_CORE_COUNT		80
 #define APRI_WRAPPER_COUNT	62
 #define APRI_CONTROL_COUNT	12
+/*
+ * T6031 and T6032 (M3 Max, M3 Ultra) have T6041's three blocks with fewer
+ * rows in each: 52 system, 65 core and 57 wrapper.
+ */
+#define APRI_T6031_SYSTEM_COUNT		52
+#define APRI_T6031_CORE_COUNT		65
+#define APRI_T6031_WRAPPER_COUNT	57
 /* T8132 brings up its AXI wrapper with fewer rows than T6041 */
 #define APRI_T8132_WRAPPER_COUNT	48
 /* T8142's AXI-to-fabric wrapper takes 38 rows where T6041 and T6050 take 62. */
@@ -270,6 +279,7 @@ int apr_build_raw_decode_desc(const struct apr_raw_decode_frame *f, u8 *desc);
 int apr_parse_frame(const u8 *data, size_t bytes, struct apr_prores_info *info);
 int apr_check_output(const u8 *out, size_t capacity, u32 *frame_bytes);
 int apr_parse_raw_frame(const u8 *data, size_t bytes, struct apr_raw_info *info);
+extern const struct apri_layout apri_t6031;
 extern const struct apri_layout apri_t6041;
 extern const struct apri_layout apri_t6050;
 extern const struct apri_layout apri_t8132;

@@ -1901,6 +1901,17 @@ pub(super) fn wake_for_compute_waiter() {
     }
 }
 
+/// `arch_scale_cpu_capacity()` of `cpu`: `SCHED_CAPACITY_SCALE` on the most capable CPUs, and on
+/// every CPU where nothing describes their capacities.
+fn cpu_capacity(cpu: kernel::cpu::CpuId) -> u32 {
+    unsafe extern "C" {
+        fn asahi_cpu_capacity(cpu: u32) -> u32;
+    }
+    // SAFETY: `cpu` is a valid CPU ID by its type invariant; the C function only reads the
+    // per-CPU capacity.
+    unsafe { asahi_cpu_capacity(cpu.as_u32()) }
+}
+
 impl Shared {
     fn set_full_effort_published(&self, full: bool) {
         if !self.tracks_effort_wake || self.full_effort_published.load(Ordering::Relaxed) == full {
@@ -2040,19 +2051,27 @@ impl Shared {
         }
     }
 
-    /// Whether each scheduler's submit queue should be restricted to the creating CPU's cluster
-    /// (all but single-die M5).
+    /// Whether each scheduler's submit queue should be restricted to the most capable CPUs (all
+    /// but single-die M5).
     pub(super) fn pin_scheduler_cluster(&self) -> bool {
         self.pin_scheduler_cluster
     }
 
     /// Records the publishing CPU for the event work's placement.
+    ///
+    /// A CPU below the highest capacity is recorded only while no submitter is: the event work is
+    /// aimed at the recorded CPU, and one publication from an efficiency core, made while the
+    /// submitting thread passes through it, would otherwise move the completion handling there.
     fn note_submitter(&self) {
-        let cpu = kernel::cpu::CpuId::current().as_u32();
+        let cpu = kernel::cpu::CpuId::current();
+        let recorded = self.submitter.load(Ordering::Relaxed);
         // The completion side reads this line; write it only when the submitter moves.
-        if self.submitter.load(Ordering::Relaxed) != cpu {
-            self.submitter.store(cpu, Ordering::Relaxed);
+        if recorded == cpu.as_u32()
+            || (recorded != u32::MAX && cpu_capacity(cpu) < kernel::bindings::SCHED_CAPACITY_SCALE)
+        {
+            return;
         }
+        self.submitter.store(cpu.as_u32(), Ordering::Relaxed);
     }
 
     fn submitter(&self) -> Option<kernel::cpu::CpuId> {

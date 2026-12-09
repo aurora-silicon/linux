@@ -529,6 +529,10 @@
 /* The camera. The loader sets the platform ID from the ADT isp0 sensor-type (0x73). */
 #include "t6050-isp.dtsi"
 
+&isp0 {
+	/delete-property/ apple,camera-indicator;
+};
+
 /*
  * The left-front port's USB4/Thunderbolt router (acio1) with its PCIe and DP tunnels, and the
  * left-back port (ATC0: USB 2/3, hpm0, router, tunnels), as on the K114c: the J714cAP ADT's
@@ -562,3 +566,5 @@
 };
 
 #include "t6050-aop.dtsi"
+
+#include "macbook-pro-14-lcd-camera-cutout.dtsi"

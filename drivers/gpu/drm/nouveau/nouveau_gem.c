@@ -76,11 +76,70 @@ error_unlock:
 	return ret;
 }
 
+/*
+ * Pin FB active for the lifetime of a userspace BAR1-mappable VRAM mapping so
+ * runtime idle MCLK park (FB_PAUSE) never collides with live CPU BAR1 reads or
+ * writes. Note: this tracks VMA lifetimes rather than individual accesses (so
+ * persistent device-local mappings keep MCLK unparked), and kernel-side BAR
+ * mappings (vmap/kmap, fence reads of VRAM BOs) are left for a follow-up.
+ */
+static void nouveau_ttm_vram_mmap_get(struct ttm_buffer_object *bo)
+{
+	struct nouveau_bo *nvbo = nouveau_bo(bo);
+	struct nouveau_drm *drm = nouveau_bdev(bo->bdev);
+
+	if ((nvbo->valid_domains & NOUVEAU_GEM_DOMAIN_VRAM) && nvxx_fb(drm))
+		nvkm_ram_fb_active_get(nvxx_fb(drm)->ram);
+}
+
+static void nouveau_ttm_vram_mmap_put(struct ttm_buffer_object *bo)
+{
+	struct nouveau_bo *nvbo = nouveau_bo(bo);
+	struct nouveau_drm *drm = nouveau_bdev(bo->bdev);
+
+	if ((nvbo->valid_domains & NOUVEAU_GEM_DOMAIN_VRAM) && nvxx_fb(drm))
+		nvkm_ram_fb_active_put(nvxx_fb(drm)->ram);
+}
+
+static void nouveau_ttm_vm_open(struct vm_area_struct *vma)
+{
+	ttm_bo_vm_open(vma);
+	nouveau_ttm_vram_mmap_get(vma->vm_private_data);
+}
+
+static void nouveau_ttm_vm_close(struct vm_area_struct *vma)
+{
+	nouveau_ttm_vram_mmap_put(vma->vm_private_data);
+	ttm_bo_vm_close(vma);
+}
+
+static int nouveau_ttm_vm_access(struct vm_area_struct *vma, unsigned long addr,
+				 void *buf, int len, int write)
+{
+	struct ttm_buffer_object *bo = vma->vm_private_data;
+	int ret;
+
+	nouveau_ttm_vram_mmap_get(bo);
+	ret = ttm_bo_vm_access(vma, addr, buf, len, write);
+	nouveau_ttm_vram_mmap_put(bo);
+	return ret;
+}
+
+static int nouveau_gem_object_mmap(struct drm_gem_object *gem,
+				   struct vm_area_struct *vma)
+{
+	int ret = drm_gem_ttm_mmap(gem, vma);
+
+	if (!ret)
+		nouveau_ttm_vram_mmap_get(vma->vm_private_data);
+	return ret;
+}
+
 static const struct vm_operations_struct nouveau_ttm_vm_ops = {
 	.fault = nouveau_ttm_fault,
-	.open = ttm_bo_vm_open,
-	.close = ttm_bo_vm_close,
-	.access = ttm_bo_vm_access
+	.open = nouveau_ttm_vm_open,
+	.close = nouveau_ttm_vm_close,
+	.access = nouveau_ttm_vm_access
 };
 
 void
@@ -262,7 +321,7 @@ const struct drm_gem_object_funcs nouveau_gem_object_funcs = {
 	.get_sg_table = nouveau_gem_prime_get_sg_table,
 	.vmap = drm_gem_ttm_vmap,
 	.vunmap = drm_gem_ttm_vunmap,
-	.mmap = drm_gem_ttm_mmap,
+	.mmap = nouveau_gem_object_mmap,
 	.vm_ops = &nouveau_ttm_vm_ops,
 };
 

@@ -521,6 +521,126 @@ static void indicator_only_confirms_current_request(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_LIT);
 }
 
+/* The microphone array is admitted only once a present carried its red. */
+static void hq_mic_admitted_only_after_its_present(struct kunit *test)
+{
+	struct dcp_ind_presentation hq;
+	struct dcp_indicator ind = {};
+	unsigned int active = 0;
+
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_HQ_MIC), 0);
+	hq = ind.request;
+	/* Requested but not shown: no sample may be admitted yet. */
+	KUNIT_EXPECT_FALSE(test, dcp_ind_capture_admit(&ind, hq, DCP_PRIVACY_HQ_MIC, &active));
+	dcp_ind_present_done(&ind, (struct dcp_ind_presentation){});
+	KUNIT_EXPECT_FALSE(test, dcp_ind_capture_admit(&ind, hq, DCP_PRIVACY_HQ_MIC, &active));
+	KUNIT_EXPECT_EQ(test, active, 0);
+
+	dcp_ind_present_done(&ind, hq);
+	KUNIT_EXPECT_TRUE(test, dcp_ind_capture_admit(&ind, hq, DCP_PRIVACY_HQ_MIC, &active));
+	KUNIT_EXPECT_EQ(test, active, DCP_PRIVACY_HQ_MIC);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(active, 0, 300 * DCP_PRIVACY_UNIT, false),
+			DCP_PRIVACY_RED);
+}
+
+/* With the panel off nothing is presented, so the array is refused. */
+static void hq_mic_refused_without_a_display(struct kunit *test)
+{
+	struct dcp_ind_presentation hq, lp, mixed;
+	struct dcp_indicator ind = {};
+	unsigned int active = 0;
+
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_HQ_MIC), 0);
+	dcp_ind_suspend(&ind);
+	hq = ind.request;
+	KUNIT_EXPECT_FALSE(test, dcp_ind_capture_admit(&ind, hq, DCP_PRIVACY_HQ_MIC, &active));
+	KUNIT_EXPECT_EQ(test, active, 0);
+	dcp_ind_end(&ind);
+
+	/* An admitted low-power capture keeps running; the array still waits. */
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_RAW_MIC), 0);
+	lp = ind.request;
+	dcp_ind_present_done(&ind, lp);
+	KUNIT_ASSERT_EQ(test, dcp_ind_capture_admit(&ind, lp, DCP_PRIVACY_RAW_MIC, &active), true);
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, active | DCP_PRIVACY_HQ_MIC), 0);
+	mixed = ind.request;
+	dcp_ind_suspend(&ind);
+	dcp_ind_present_done(&ind, mixed);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_capture_admit(&ind, mixed, DCP_PRIVACY_HQ_MIC, &active));
+	KUNIT_EXPECT_EQ(test, active, DCP_PRIVACY_RAW_MIC);
+}
+
+/*
+ * Internal panel off: (a) an admitted capture keeps its demand across the
+ * blank and asks again when the panel relights; (b) a new capture is admitted
+ * only while another display is lit, and joins the kept demand the same way;
+ * (c) with no display lit it stays refused.
+ */
+static void hq_mic_panel_off_policy(struct kunit *test)
+{
+	struct dcp_ind_presentation hq;
+	struct dcp_indicator ind = {};
+	unsigned int active = 0;
+
+	/* (a) */
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_HQ_MIC), 0);
+	hq = ind.request;
+	dcp_ind_present_done(&ind, hq);
+	KUNIT_ASSERT_TRUE(test, dcp_ind_capture_admit(&ind, hq, DCP_PRIVACY_HQ_MIC, &active));
+	dcp_ind_suspend(&ind);
+	KUNIT_EXPECT_EQ(test, active, DCP_PRIVACY_HQ_MIC);
+	KUNIT_EXPECT_EQ(test, ind.request.mask, DCP_PRIVACY_HQ_MIC);
+	KUNIT_EXPECT_TRUE(test, dcp_ind_wants_resume(&ind));
+
+	/* (b): the low-power microphone starts while the panel is still off. */
+	KUNIT_EXPECT_TRUE(test, dcp_ind_desktop_admits(true, true));
+	active |= DCP_PRIVACY_RAW_MIC;
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, active), 0);
+	dcp_ind_suspend(&ind);
+	KUNIT_EXPECT_EQ(test, ind.request.mask, DCP_PRIVACY_HQ_MIC | DCP_PRIVACY_RAW_MIC);
+	KUNIT_EXPECT_TRUE(test, dcp_ind_wants_resume(&ind));
+
+	/* (c), and a lit internal panel never skips its own confirmation. */
+	KUNIT_EXPECT_FALSE(test, dcp_ind_desktop_admits(true, false));
+	KUNIT_EXPECT_FALSE(test, dcp_ind_desktop_admits(false, true));
+}
+
+/* Both microphones split the outline red and orange, and either may leave. */
+static void hq_mic_joins_and_leaves_a_microphone_mix(struct kunit *test)
+{
+	const int unit = DCP_PRIVACY_UNIT, width = 300 * DCP_PRIVACY_UNIT;
+	struct dcp_ind_presentation lp, mixed, alone;
+	struct dcp_indicator ind = {};
+	unsigned int active = 0;
+
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_RAW_MIC), 0);
+	lp = ind.request;
+	dcp_ind_present_done(&ind, lp);
+	KUNIT_ASSERT_EQ(test, dcp_ind_capture_admit(&ind, lp, DCP_PRIVACY_RAW_MIC, &active), true);
+
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, active | DCP_PRIVACY_HQ_MIC), 0);
+	mixed = ind.request;
+	/* The earlier orange-only present does not admit the array. */
+	dcp_ind_present_done(&ind, lp);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_capture_admit(&ind, mixed, DCP_PRIVACY_HQ_MIC, &active));
+	dcp_ind_present_done(&ind, mixed);
+	KUNIT_EXPECT_TRUE(test, dcp_ind_capture_admit(&ind, mixed, DCP_PRIVACY_HQ_MIC, &active));
+	KUNIT_EXPECT_EQ(test, active, DCP_PRIVACY_HQ_MIC | DCP_PRIVACY_RAW_MIC);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(active, 0, width, false), DCP_PRIVACY_RED);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(active, width - unit, width, false),
+			DCP_PRIVACY_ORANGE);
+
+	/* The array closes: the low-power owner stays and its orange alone is shown. */
+	active &= ~DCP_PRIVACY_HQ_MIC;
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, active), 0);
+	alone = ind.request;
+	dcp_ind_present_done(&ind, alone);
+	KUNIT_EXPECT_TRUE(test, dcp_ind_confirmed(&ind, alone));
+	KUNIT_EXPECT_EQ(test, alone.mask, DCP_PRIVACY_RAW_MIC);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(alone.mask, 0, width, false),
+			DCP_PRIVACY_ORANGE);
+}
+
 static void privacy_layout_tracks_scanout(struct kunit *test)
 {
 	const struct dcp_privacy_rect notch = { 1125, 0, 310, 58, 0, 20 };
@@ -567,17 +687,17 @@ static void privacy_colours_blend_only_at_the_seams(struct kunit *test)
 			DCP_PRIVACY_GREEN);
 
 	mask |= DCP_PRIVACY_RAW_MIC;
-	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(mask, 86 * unit, width, false),
+	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(mask, 93 * unit, width, false),
 			DCP_PRIVACY_RED);
 	KUNIT_EXPECT_TRUE(test, dcp_privacy_colour(mask, 100 * unit, width, false) !=
 			  DCP_PRIVACY_ORANGE);
-	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(mask, 114 * unit, width, false),
+	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(mask, 107 * unit, width, false),
 			DCP_PRIVACY_ORANGE);
-	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(mask, 186 * unit, width, false),
+	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(mask, 193 * unit, width, false),
 			DCP_PRIVACY_ORANGE);
 	KUNIT_EXPECT_TRUE(test, dcp_privacy_colour(mask, 200 * unit, width, false) !=
 			  DCP_PRIVACY_GREEN);
-	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(mask, 214 * unit, width, false),
+	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(mask, 207 * unit, width, false),
 			DCP_PRIVACY_GREEN);
 	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(DCP_PRIVACY_HQ_MIC, 0, width, false), 0xcf5665U);
 	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(DCP_PRIVACY_RAW_MIC, 0, width, false), 0xd98847U);
@@ -599,7 +719,7 @@ static void privacy_closed_outline_blends_across_the_join(struct kunit *test)
 	top = g.aperture.y * unit;
 	left = g.aperture.x * unit;
 	length = 2 * g.half_length;
-	blend = length * 9 / 200;
+	blend = length * 9 / 400;
 	KUNIT_EXPECT_EQ(test, dcp_privacy_outline_position(&g, x, top), 0);
 	KUNIT_EXPECT_EQ(test, dcp_privacy_outline_position(&g, x, top + pill.height * unit),
 			g.half_length);
@@ -611,6 +731,33 @@ static void privacy_closed_outline_blends_across_the_join(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(mask, length - blend, length, true),
 			DCP_PRIVACY_GREEN);
 	KUNIT_EXPECT_EQ(test, dcp_privacy_arc_offset(16, 16, 100), 50);
+}
+
+static void privacy_blend_budget_is_shared_by_all_joins(struct kunit *test)
+{
+	const int length = 300 * DCP_PRIVACY_UNIT;
+	unsigned int count, closed;
+
+	for (count = 2; count <= 3; count++) {
+		unsigned int mask = DCP_PRIVACY_HQ_MIC | DCP_PRIVACY_CAMERA;
+
+		if (count == 3)
+			mask |= DCP_PRIVACY_RAW_MIC;
+
+		for (closed = 0; closed <= 1; closed++) {
+			int along, mixed = 0;
+
+			for (along = 0; along < length; along++) {
+				unsigned int rgb = dcp_privacy_colour(mask, along, length, closed);
+
+				if (rgb != DCP_PRIVACY_RED && rgb != DCP_PRIVACY_GREEN &&
+				    (count == 2 || rgb != DCP_PRIVACY_ORANGE))
+					mixed++;
+			}
+			KUNIT_EXPECT_TRUE(test, mixed * 100 > length * 8);
+			KUNIT_EXPECT_TRUE(test, mixed * 100 <= length * 9);
+		}
+	}
 }
 
 static void privacy_backing_covers_the_shape_and_glow(struct kunit *test)
@@ -759,11 +906,16 @@ static struct kunit_case indicator_cases[] = {
 	KUNIT_CASE(indicator_plane_check_reads_the_plane_state),
 	KUNIT_CASE(indicator_non_h17_slot_lifecycle),
 	KUNIT_CASE(indicator_only_confirms_current_request),
+	KUNIT_CASE(hq_mic_admitted_only_after_its_present),
+	KUNIT_CASE(hq_mic_refused_without_a_display),
+	KUNIT_CASE(hq_mic_joins_and_leaves_a_microphone_mix),
+	KUNIT_CASE(hq_mic_panel_off_policy),
 	KUNIT_CASE(indicator_fades_only_after_presentation),
 	KUNIT_CASE(indicator_restart_reverses_fade_out),
 	KUNIT_CASE(privacy_layout_tracks_scanout),
 	KUNIT_CASE(privacy_colours_blend_only_at_the_seams),
 	KUNIT_CASE(privacy_closed_outline_blends_across_the_join),
+	KUNIT_CASE(privacy_blend_budget_is_shared_by_all_joins),
 	KUNIT_CASE(privacy_backing_covers_the_shape_and_glow),
 	KUNIT_CASE(privacy_notch_has_two_sides_and_no_top_line),
 	KUNIT_CASE(privacy_fade_keeps_the_backing_opaque),

@@ -5,7 +5,9 @@
 #include <linux/math.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/soc/apple/display.h>
 #include <linux/string.h>
+#include <linux/sysfs.h>
 #include <linux/unaligned.h>
 
 #include <media/media-device.h>
@@ -1429,6 +1431,43 @@ static void isp_init_exposure_ctrls(struct apple_isp *isp)
 					V4L2_CTRL_FLAG_VOLATILE;
 }
 
+/*
+ * Present on the capture nodes of a camera that the board gates on the
+ * display's indicator: "kernel" while every frame needs the indicator
+ * confirmed on the panel, "none" once the display turned out to be a profile
+ * that admits the camera without one. See
+ * Documentation/ABI/testing/sysfs-capture-privacy-indicator.
+ */
+static ssize_t capture_privacy_indicator_show(struct device *dev,
+					      struct device_attribute *attr, char *buf)
+{
+	struct apple_isp *isp = video_get_drvdata(to_video_device(dev));
+
+	return sysfs_emit(buf, "%s\n",
+			  apple_isp_indicator_unsupported(isp) ? "none" : "kernel");
+}
+static DEVICE_ATTR_RO(capture_privacy_indicator);
+
+static struct attribute *apple_isp_owner_attrs[] = {
+	&dev_attr_capture_privacy_indicator.attr,
+	NULL
+};
+
+static const struct attribute_group apple_isp_owner_group = {
+	.attrs = apple_isp_owner_attrs,
+};
+
+static const struct attribute_group *apple_isp_owner_groups[] = {
+	&apple_isp_owner_group,
+	NULL
+};
+
+static bool apple_isp_indicator_owned(struct apple_isp *isp)
+{
+	return isp->capture_indicator_required &&
+	       apple_dcp_capture_owned_of(isp->dev->of_node, "apple,camera-indicator");
+}
+
 int apple_isp_setup_video(struct apple_isp *isp)
 {
 	struct video_device *vdev = &isp->vdev;
@@ -1560,6 +1599,8 @@ int apple_isp_setup_video(struct apple_isp *isp)
 	vdev->lock = &isp->video_lock;
 	strscpy(vdev->name, APPLE_ISP_DEVICE_NAME, sizeof(vdev->name));
 	video_set_drvdata(vdev, isp);
+	if (apple_isp_indicator_owned(isp))
+		vdev->dev.groups = apple_isp_owner_groups;
 
 	err = video_register_device(vdev, VFL_TYPE_VIDEO, 0);
 	if (err) {
@@ -1586,6 +1627,8 @@ int apple_isp_setup_video(struct apple_isp *isp)
 		strscpy(desk_vdev->name, APPLE_ISP_DESK_CARD_NAME,
 			sizeof(desk_vdev->name));
 		video_set_drvdata(desk_vdev, isp);
+		if (apple_isp_indicator_owned(isp))
+			desk_vdev->dev.groups = apple_isp_owner_groups;
 
 		err = video_register_device(desk_vdev, VFL_TYPE_VIDEO, -1);
 		if (err) {
