@@ -20,7 +20,7 @@ summary counts the rows that an IPSW alone covers.
 GENERATED is never asserted by hand: it comes from the generators' own
 bindings (gpu-fw-gen.py BINDINGS, the AVE/ANE facts files, the DCP method
 tables of dcp-fw-gen.py BINDINGS and the sleep power-state lists of
-sleep-dt-check.py BINDINGS).
+sleep-dt-check.py and sleep-adt-check.py BINDINGS).
 
 Usage: tools/aurora-fwabi/inventory.py [--aura DIR] [--out FILE]
 """
@@ -64,8 +64,9 @@ def generated():
         if e:
             syms.add(('drivers/media/platform/apple/isp/isp-drv.h', e))
     paths.add('drivers/accel/ane/ane_fw_platform.c')
-    for header, name, *_ in module('sleep-dt-check').BINDINGS:
-        syms.add((f'drivers/soc/apple/{header}', name))
+    for check in ('sleep-dt-check', 'sleep-adt-check'):
+        for header, name, *_ in module(check).BINDINGS:
+            syms.add((f'drivers/soc/apple/{header}', name))
     return syms, paths
 
 
@@ -112,9 +113,9 @@ RULES = [
     ('PMP SRAM keep windows', 'linux', r'drivers/soc/apple/pmp\.rs$',
      r'(sram_backup)\s*:',
      'COMPUTED', f'{OWNER}: pmp stage (__DATA window per image); generator not written', 'ipsw'),
-    ('Sleep: PMGR power-state lists', 'linux', r'drivers/soc/apple/sleep-t\d+\w*\.h$',
+    ('Sleep: PMGR power-state lists', 'linux', r'drivers/soc/apple/sleep(?:-t\d+[\w-]*)?\.[ch]$',
      r'^static const u32 (t\d+\w*_ps\w*_all)\[\]',
-     'PLANNED', f'{OWNER}: bind in sleep-dt-check.py (against the ADT when the DT lists only part of the PMGR)',
+     'PLANNED', f'{OWNER}: bind in sleep-adt-check.py (add the SoC\'s boards to sleep-adt.json) or sleep-dt-check.py',
      'ipsw'),
     ('Sleep / PMGR restore values', 'linux', r'drivers/soc/apple/sleep-t\d+\w*\.h$',
      r'^(?:static const(?! u32 t\d+\w*_ps\w*_all\[)|#define)()',

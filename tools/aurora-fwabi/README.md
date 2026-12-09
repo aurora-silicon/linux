@@ -114,10 +114,27 @@ restores them. These lists are not captured from a running Mac. They are the
 power-controller nodes that the SoC's pmgr dtsi gives under one PMGR
 instance, and that dtsi comes from the restore image's ADT.
 `sleep-dt-check.py` (suite `fwabi-sleep-dt`) checks that each bound list is
-the same set, with no duplicates. The other lists in those headers are
-deliberate selections rather than copies of the DT (T6030 leaves out its
-memory-controller domains and adds words the DT does not describe), so they
-stay PLANNED until a check against the ADT replaces it.
+the same set, with no duplicates.
+
+Where the DT lists only part of the PMGR, the list comes from the board's
+restore-image ADT instead. `sleep-adt-check.py` (suite `fwabi-sleep-adt`)
+binds those lists to `sleep-adt.json`, which holds per-board lists read from
+the restore image:
+
+- pmgr1 (`/arm-io/pmgr`): `ps-regs` triples (reg index, offset, mask). Each
+  set bit k marks the word at offset + 8 * k. This is why T6030's lists skip
+  the memory-controller domains and include 0x0-0x68: they follow the mask,
+  not the device table.
+- pmgr2 (`/arm-io/pmgr-child`, T8152): the 48-byte `devices` entries with
+  no_ps (flag 0x10) clear, split by the block in the top byte of the PS word,
+  without the CPU core domains.
+
+Regenerate with `sleep-adt-check.py --from-adt --build BUILD DeviceTree.bin...`
+using the im4p payloads (`ipsw extract --dtree`, then `ipsw img4 im4p
+extract`). Start from the pinned release, then add a later build for boards it
+does not carry. A bound list must equal every named board's list. Other boards
+of the same SoC that differ are printed as notes: a SoC-wide profile is not
+proven on them.
 
 ## A new SoC
 
