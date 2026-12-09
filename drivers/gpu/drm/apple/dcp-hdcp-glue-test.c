@@ -53,6 +53,23 @@ static void glue_match_by_name(struct kunit *test)
 	/* Without HDCP on this processor nothing is taken. */
 	g = glue_new(test, false);
 	KUNIT_EXPECT_NULL(test, dcp_hdcp_match_service(&g->ep, "dcpdp-device-epic", false));
+
+	/* T8152 announced names carry a role prefix and may truncate at 31 chars. */
+	g = glue_new(test, true);
+	g->dcp.hw.afk_announced_names = true;
+	ops = dcp_hdcp_match_service(&g->ep, "dispext0:dcpdp-device-epic:0", false);
+	KUNIT_ASSERT_NOT_NULL(test, ops);
+	KUNIT_EXPECT_PTR_EQ(test, (void *)ops->init, (void *)dcp_hdcp_relay_init);
+	ops = dcp_hdcp_match_service(&g->ep, "dispext0:dcpdptx-hdcp-interface", false);
+	KUNIT_ASSERT_NOT_NULL(test, ops);
+	KUNIT_EXPECT_PTR_EQ(test, (void *)ops->init, (void *)dcp_hdcp_iface_init);
+	ops = dcp_hdcp_match_service(&g->ep, "dispext0:dcpdptx-hdcp-auth-sess", false);
+	KUNIT_ASSERT_NOT_NULL(test, ops);
+	KUNIT_EXPECT_PTR_EQ(test, (void *)ops->call_v2, (void *)dcp_hdcp_session_call);
+	KUNIT_EXPECT_NULL(test, dcp_hdcp_match_service(&g->ep,
+						       "dispext0:dcpdptx-hdcp-auth-ses", false));
+	KUNIT_EXPECT_NULL(test, dcp_hdcp_match_service(&g->ep,
+						       "dispext0:dcpav-device-epic:0", false));
 }
 
 static void glue_session_without_hdcp_declines(struct kunit *test)
@@ -333,6 +350,39 @@ static void glue_compact_session_pair_kept(struct kunit *test)
 	destroy_workqueue(g->h.wq);
 }
 
+/* iBoot connector state drives dcp_hdcp_want() when dcp->connector is NULL. */
+static void glue_iboot_want_and_connector(struct kunit *test)
+{
+	struct glue_fixture *g = glue_new(test, true);
+	struct dcp_iboot *ib = kunit_kzalloc(test, sizeof(*ib), GFP_KERNEL);
+	bool want = true;
+	u8 type = 9;
+
+	KUNIT_ASSERT_NOT_NULL(test, ib);
+	ib->dcp = &g->dcp;
+	g->dcp.iboot = ib;
+
+	KUNIT_EXPECT_PTR_EQ(test, dcp_hdcp_drm_connector(&g->h), &ib->connector);
+
+	/* Unattached: want stays false. */
+	ib->hdcp_want = true;
+	ib->hdcp_type = DRM_MODE_HDCP_CONTENT_TYPE1;
+	dcp_hdcp_want(&g->h, &want, &type);
+	KUNIT_EXPECT_FALSE(test, want);
+	KUNIT_EXPECT_EQ(test, type, DRM_MODE_HDCP_CONTENT_TYPE1);
+
+	/* Attached and desired: want becomes true with the requested type. */
+	ib->hdcp_attached = true;
+	dcp_hdcp_want(&g->h, &want, &type);
+	KUNIT_EXPECT_TRUE(test, want);
+	KUNIT_EXPECT_EQ(test, type, DRM_MODE_HDCP_CONTENT_TYPE1);
+
+	/* Undesired again: want clears. */
+	ib->hdcp_want = false;
+	dcp_hdcp_want(&g->h, &want, &type);
+	KUNIT_EXPECT_FALSE(test, want);
+}
+
 static struct kunit_case dcp_hdcp_glue_cases[] = {
 	KUNIT_CASE(glue_match_by_name),
 	KUNIT_CASE(glue_session_without_hdcp_declines),
@@ -342,6 +392,7 @@ static struct kunit_case dcp_hdcp_glue_cases[] = {
 	KUNIT_CASE(glue_fini_unpublishes),
 	KUNIT_CASE(glue_session_supersede_retires_slot),
 	KUNIT_CASE(glue_compact_session_pair_kept),
+	KUNIT_CASE(glue_iboot_want_and_connector),
 	{ }
 };
 
