@@ -52,6 +52,39 @@ nvkm_fifo_ctxsw_in_progress(struct nvkm_engine *engine)
 }
 
 void
+nvkm_fifo_active_masks(struct nvkm_fifo *fifo, u32 *engn_mask,
+		       u32 *runl_mask, u32 *runq_mask)
+{
+	struct nvkm_runl *runl;
+	struct nvkm_engn *engn;
+	struct nvkm_runq *runq;
+	u32 emask = 0, rmask = 0, qmask = 0;
+
+	if (fifo) {
+		nvkm_runl_foreach(runl, fifo) {
+			if (runl->id >= 0 && runl->id < 32)
+				rmask |= BIT(runl->id);
+			nvkm_runl_foreach_engn(engn, runl) {
+				if (engn->func->chsw && engn->id >= 0 && engn->id < 32)
+					emask |= BIT(engn->id);
+			}
+		}
+
+		nvkm_runq_foreach(runq, fifo) {
+			if (runq->id >= 0 && runq->id < 32)
+				qmask |= BIT(runq->id);
+		}
+	}
+
+	if (engn_mask)
+		*engn_mask = emask;
+	if (runl_mask)
+		*runl_mask = rmask;
+	if (runq_mask)
+		*runq_mask = qmask;
+}
+
+void
 nvkm_fifo_pause(struct nvkm_fifo *fifo, unsigned long *flags)
 {
 	return fifo->func->pause(fifo, flags);
