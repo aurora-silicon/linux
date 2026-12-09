@@ -888,26 +888,6 @@
 			63 2e 00 06 02 69 4f 53 00 00 00 00];
 };
 
-&ps_atc2_cio {
-	status = "okay";
-};
-
-&ps_atc2_cio_pcie {
-	status = "okay";
-};
-
-&ps_atc2_cio_usb {
-	status = "okay";
-};
-
-&ps_atc2_cio_auss {
-	status = "okay";
-};
-
-&ps_atc2_pcie {
-	status = "okay";
-};
-
 &acio2_mbox {
 	status = "okay";
 };
