@@ -296,6 +296,86 @@ static void t8152_lower_io(struct apple_sleep *s)
 	sleep_note(s, 0x63);
 }
 
+static void t8152_clean_va_ptables(unsigned long start, unsigned long len)
+{
+	unsigned long addr = start & PAGE_MASK;
+	unsigned long end = PAGE_ALIGN(start + len);
+
+	for (; addr < end; addr += PAGE_SIZE) {
+		pgd_t *pgdp = pgd_offset_k(addr);
+		p4d_t *p4dp;
+		pud_t *pudp;
+		pmd_t *pmdp;
+		pte_t *ptep;
+
+		dcache_clean_poc((unsigned long)pgdp & PAGE_MASK,
+				 ((unsigned long)pgdp & PAGE_MASK) + PAGE_SIZE);
+		if (pgd_none(*pgdp) || pgd_bad(*pgdp))
+			continue;
+		p4dp = p4d_offset(pgdp, addr);
+		if ((unsigned long)p4dp != (unsigned long)pgdp)
+			dcache_clean_poc((unsigned long)p4dp & PAGE_MASK,
+					 ((unsigned long)p4dp & PAGE_MASK) + PAGE_SIZE);
+		if (p4d_none(*p4dp) || p4d_bad(*p4dp))
+			continue;
+		pudp = pud_offset(p4dp, addr);
+		dcache_clean_poc((unsigned long)pudp & PAGE_MASK,
+				 ((unsigned long)pudp & PAGE_MASK) + PAGE_SIZE);
+		if (pud_none(*pudp) || pud_bad(*pudp) || pud_leaf(*pudp))
+			continue;
+		pmdp = pmd_offset(pudp, addr);
+		dcache_clean_poc((unsigned long)pmdp & PAGE_MASK,
+				 ((unsigned long)pmdp & PAGE_MASK) + PAGE_SIZE);
+		if (pmd_none(*pmdp) || pmd_bad(*pmdp) || pmd_leaf(*pmdp))
+			continue;
+		ptep = pte_offset_kernel(pmdp, addr);
+		if (ptep)
+			dcache_clean_poc((unsigned long)ptep & PAGE_MASK,
+					 ((unsigned long)ptep & PAGE_MASK) + PAGE_SIZE);
+	}
+}
+
+static void t8152_pre_commit(struct apple_sleep *s)
+{
+	unsigned int i, stash_n = mpidr_hash_size();
+
+	t8132_pre_commit(s);
+	dcache_clean_poc((unsigned long)current, (unsigned long)current + sizeof(*current));
+	t8152_clean_va_ptables((unsigned long)current, sizeof(*current));
+	t8152_clean_va_ptables((unsigned long)task_stack_page(current), THREAD_SIZE);
+	t8152_clean_va_ptables((unsigned long)s, sizeof(*s));
+	if (sleep_save_stash) {
+		unsigned long base = (unsigned long)sleep_save_stash;
+
+		t8152_clean_va_ptables(base, stash_n * sizeof(*sleep_save_stash));
+		dcache_clean_poc(base, base + stash_n * sizeof(*sleep_save_stash));
+		for (i = 0; i < stash_n; i++) {
+			unsigned long entry = READ_ONCE(sleep_save_stash[i]);
+
+			if (entry) {
+				t8152_clean_va_ptables(entry, sizeof(struct sleep_stack_data));
+				dcache_clean_poc(entry, entry + sizeof(struct sleep_stack_data));
+			}
+		}
+	}
+	if (s->ps_commit && s->soc->ps_all.count)
+		dcache_clean_poc((unsigned long)s->ps_commit,
+				 (unsigned long)(s->ps_commit + s->soc->ps_all.count));
+	if (s->ps_aon_commit && s->soc->ps_aon_all.count)
+		dcache_clean_poc((unsigned long)s->ps_aon_commit,
+				 (unsigned long)(s->ps_aon_commit + s->soc->ps_aon_all.count));
+	dcache_clean_poc((unsigned long)t8152_psd_saved,
+			 (unsigned long)t8152_psd_saved + sizeof(t8152_psd_saved));
+	dcache_clean_poc((unsigned long)t8142_alarm,
+			 (unsigned long)t8142_alarm + sizeof(t8142_alarm));
+	dcache_clean_poc((unsigned long)&t8142_alarm_ok,
+			 (unsigned long)(&t8142_alarm_ok + 1));
+	dcache_clean_poc((unsigned long)&t8142_post_ret,
+			 (unsigned long)(&t8142_post_ret + 1));
+	dcache_clean_poc((unsigned long)&t8142_alarm_counter,
+			 (unsigned long)(&t8142_alarm_counter + 1));
+}
+
 static void t8152_last_mile(struct apple_sleep *s)
 {
 	const struct apple_sleep_soc *soc = s->soc;
@@ -304,24 +384,13 @@ static void t8152_last_mile(struct apple_sleep *s)
 
 	sleep_note(s, 0x64);
 
-	/* Snapshot memory controllers and clock slots before tearing them down. */
+	/* Snapshot memory controllers before tearing them down. */
 	t8142_mem_save(s);
-	t8142_clk_save(s);
 
 	/* Secondary WDT off (0x3082b8008 = 0) and PMC voter 1 = 0 (0x302804000). */
 	writel(0, s->aon_misc + 0x08);
 	if (s->pmc_voters)
 		writel(0, s->pmc_voters + PMC_VOTER_STRIDE);
-
-	/* Stop mem-clk counter bank (0x30003c000: 0x30001 -> 0x30000) if running. */
-	if (s->mem_clk) {
-		u32 v = readl(s->mem_clk);
-
-		if (v) {
-			s->mem_clk_saved = v;
-			writel(v & ~1U, s->mem_clk);
-		}
-	}
 
 	/* Clear AMCC bits 0..7 (traced on J804 macOS 27.2.1: 0xff -> 0x00). */
 	for (plane = 0; plane < soc->namcc; plane++) {
@@ -340,29 +409,43 @@ static void t8152_last_mile(struct apple_sleep *s)
 		}
 	}
 
-	/* Step down MCC enables and lanes. */
+	/* Step down MCC enables and lanes symmetrically with t8142_mem_restore(). */
 	for (ch = 0; ch < soc->nmcc; ch++) {
 		if (!s->mcc[ch])
 			continue;
-		for (n = 0; n < 4; n++) {
-			u32 v = readl(s->mcc[ch] + MCC_ENABLES);
-
-			if (v & BIT(n))
-				writel(v & ~BIT(n), s->mcc[ch] + MCC_ENABLES);
-		}
+		t8132_mcc_step_down(s->mcc[ch] + MCC_ENABLES);
 	}
 	for (pass = 0; pass < 2; pass++) {
 		for (ch = 0; ch < soc->nmcc; ch++) {
-			if (!s->mcc[ch])
+			void __iomem *mcc = s->mcc[ch];
+
+			if (!mcc)
 				continue;
 			for (n = 2 * pass; n < 2 * pass + 2; n++) {
-				u32 v = readl(s->mcc[ch] + MCC_LANES);
-
-				if (v & MCC_LANE(n))
-					writel(v & ~MCC_LANE(n), s->mcc[ch] + MCC_LANES);
+				if (!(readl(mcc + MCC_LANES) & MCC_LANE(n)))
+					continue;
+				writel(readl(mcc + T8142_MCC_LANE_EXTRA),
+				       mcc + T8142_MCC_LANE_EXTRA);
+				writel(readl(mcc + MCC_LANES_MASK), mcc + MCC_LANES_MASK);
+				writel(readl(mcc + MCC_LANES) | MCC_LANE_STROBE(n),
+				       mcc + MCC_LANES);
+				writel(readl(mcc + MCC_LANES) & ~MCC_LANE(n), mcc + MCC_LANES);
 			}
 		}
 	}
+
+	/* Stop mem-clk counter bank (0x30003c000: 0x30001 -> 0x30000), then save clk slots. */
+	if (s->mem_clk) {
+		u32 v = readl(s->mem_clk);
+
+		s->mem_clk_saved = v;
+		if (v)
+			writel(v & ~1U, s->mem_clk);
+	}
+	t8142_clk_save(s);
+
+	/* Prepare PMU RTC alarm before quiescing complexes and CPU PSD slots. */
+	t8142_alarm_prepare(s);
 
 	/* Quiesce the 3 PMGR2 complexes (0x300760000..0x300762000, poll +0x88 bit 0). */
 	if (s->cluster && s->cluster_len >= 0x208c) {
@@ -380,32 +463,37 @@ static void t8152_last_mile(struct apple_sleep *s)
 	t8152_psd_quiesce(s);
 
 	/*
-	 * Commit-digest PMU notes (0x8308..0x831f):
+	 * Commit-digest PMU notes (0x8308..0x831f, only when apple_sleep.pmu_notes=1):
 	 *  +0..+3:  0xa5, 0x65, pmu_note_ver=0x21, qflags
 	 *  +4..+7:  awake_ret, resp0_hi (0x01=ACK,0x02/0x04=NACK), dcp_rem (0x74..0x80), ext_rem (ext0<<4|ext1)
 	 *  +8..+11: blocking_slot (lo, hi), active_count (lo, hi)
 	 *  +12..+15: psd_lowered, psd_fail_mask, sep_ps_lo, sep_ps_hi
 	 *  +16..+20: first_fail_slot, first_fail_st, psd_dbg_assert_lo, psd_dbg_id_lo, alarm_ok
 	 */
-	t8142_commit_digest(s);
-	t8142_alarm_prepare(s);
-	sleep_note_at(s, 2, 0x21);
-	sleep_note_at(s, 3, qflags);
-	sleep_note_at(s, 4, t8152_awake_ret ? 0xff : 0x00);
-	sleep_note_at(s, 5, (t8152_awake_resp[0] >> 16) & 0xff);
-	sleep_note_at(s, 6, t8152_psd_disp_rem[0]);
-	sleep_note_at(s, 7, ((t8152_psd_disp_rem[1] & 0xf) << 4) | (t8152_psd_disp_rem[2] & 0xf));
-	sleep_note_at(s, 8, t8152_awake_resp[1] & 0xff);
-	sleep_note_at(s, 9, (t8152_awake_resp[1] >> 8) & 0xff);
-	sleep_note_at(s, 10, (t8152_awake_resp[1] >> 16) & 0xff);
-	sleep_note_at(s, 11, (t8152_awake_resp[1] >> 24) & 0xff);
-	sleep_note_at(s, 12, t8152_psd_lowered);
-	sleep_note_at(s, 13, t8152_psd_fail_mask);
-	sleep_note_at(s, 16, t8152_psd_first_fail);
-	sleep_note_at(s, 17, t8152_psd_first_fail_st);
-	sleep_note_at(s, 18, t8152_psd_dbg_assert & 0xff);
-	sleep_note_at(s, 19, t8152_psd_dbg_id & 0xff);
-	sleep_note_at(s, 20, t8142_alarm_ok);
+	if (sleep_notes_on(s)) {
+		u32 sep_ps = readl(s->ps + soc->ps.sep);
+
+		sleep_note_at(s, 2, 0x21);
+		sleep_note_at(s, 3, qflags);
+		sleep_note_at(s, 4, t8152_awake_ret ? 0xff : 0x00);
+		sleep_note_at(s, 5, (t8152_awake_resp[0] >> 16) & 0xff);
+		sleep_note_at(s, 6, t8152_psd_disp_rem[0]);
+		sleep_note_at(s, 7, ((t8152_psd_disp_rem[1] & 0xf) << 4) |
+				    (t8152_psd_disp_rem[2] & 0xf));
+		sleep_note_at(s, 8, t8152_awake_resp[1] & 0xff);
+		sleep_note_at(s, 9, (t8152_awake_resp[1] >> 8) & 0xff);
+		sleep_note_at(s, 10, (t8152_awake_resp[1] >> 16) & 0xff);
+		sleep_note_at(s, 11, (t8152_awake_resp[1] >> 24) & 0xff);
+		sleep_note_at(s, 12, t8152_psd_lowered);
+		sleep_note_at(s, 13, t8152_psd_fail_mask);
+		sleep_note_at(s, 14, sep_ps & 0xff);
+		sleep_note_at(s, 15, (sep_ps >> 24) & 0xff);
+		sleep_note_at(s, 16, t8152_psd_first_fail);
+		sleep_note_at(s, 17, t8152_psd_first_fail_st);
+		sleep_note_at(s, 18, t8152_psd_dbg_assert & 0xff);
+		sleep_note_at(s, 19, t8152_psd_dbg_id & 0xff);
+		sleep_note_at(s, 20, t8142_alarm_ok);
+	}
 
 	/* Save OS-managed PS words and clear the 8 AON wake-time words. */
 	sleep_ps_save(s);
@@ -422,6 +510,8 @@ static void t8152_wake(struct apple_sleep *s)
 	u32 val;
 	int i;
 
+	sleep_note(s, 0x70);
+
 	if (t8142_alarm_ok)
 		pr_info("apple-sleep: T8152 PMU alarm after the timer: %d (counter %llu, compare %u)\n",
 			t8142_post_ret, t8142_alarm_counter, get_unaligned_le32(t8142_alarm));
@@ -436,6 +526,7 @@ static void t8152_wake(struct apple_sleep *s)
 	}
 
 	t8152_psd_restore(s);
+	sleep_note(s, 0x71);
 
 	for (i = 0; i < ARRAY_SIZE(soc->pwrgate_wake); i++) {
 		void __iomem *reg = s->pwrgate + soc->pwrgate_wake[i];
@@ -471,6 +562,7 @@ static void t8152_wake(struct apple_sleep *s)
 		writel(1, s->acc_e);
 		writel(1, s->acc_p);
 	}
+	sleep_note(s, 0x72);
 
 	if (s->aon_wdt_marked) {
 		writel(s->aon_wdt_saved, s->aon_misc + AON_WDT_SLEEP);
@@ -478,6 +570,7 @@ static void t8152_wake(struct apple_sleep *s)
 	}
 	apple_sleep_set_wd2(s, WDT_SUSPEND_SECS);
 	t8142_cpu_burst(s);
+	sleep_note(s, 0x73);
 
 	sleep_apcie_ports_mark_down(s);
 	s->pins_lost = s->pins_saved_valid;
@@ -494,7 +587,7 @@ static const struct apple_sleep_ops t8152_sleep_ops = {
 	.lower_io = t8152_lower_io,
 	.last_mile = t8152_last_mile,
 	.resume = t8152_resume_stub,
-	.pre_commit = t8132_pre_commit,
+	.pre_commit = t8152_pre_commit,
 	.post_timer = t8142_post_timer,
 	.macos_off_at_commit = t8152_macos_off_at_commit,
 	.wake = t8152_wake,
