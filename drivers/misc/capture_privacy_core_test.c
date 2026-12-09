@@ -5,6 +5,7 @@
  * the mode the way the command line does.
  */
 #include <kunit/device.h>
+#include <kunit/static_stub.h>
 #include <kunit/test.h>
 #include <linux/delay.h>
 #include <linux/property.h>
@@ -179,7 +180,7 @@ static void cp_drain(struct cp_test_ctx *ctx)
 	flush_delayed_work(&panel->watch);
 }
 
-/* Fail closed: strict with no display driver at all (nomodeset). */
+/* Fail closed: strict while the display driver that will show it is not bound. */
 static void cp_core_no_provider(struct kunit *test)
 {
 	struct cp_test_ctx *ctx = test->priv;
@@ -187,9 +188,67 @@ static void cp_core_no_provider(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, PTR_ERR(cp_acq(ctx, CAPTURE_PRIVACY_CAMERA)), -ENODEV);
 	KUNIT_EXPECT_EQ(test, PTR_ERR(cp_acq(ctx, CAPTURE_PRIVACY_MIC)), -ENODEV);
 	KUNIT_EXPECT_FALSE(test, capture_privacy_kernel_covers(ctx->fw));
+	/* It is expected to bind: the devices keep claiming "kernel". */
+	KUNIT_EXPECT_TRUE(test, capture_privacy_claims(ctx->fw));
 }
 
-/* Fail closed: a display without a completion hook (H17G) cannot confirm. */
+static bool cp_test_by_design(struct fwnode_handle *fwnode)
+{
+	return true;
+}
+
+/*
+ * Not applicable: no display driver can ever show the indicator (nomodeset,
+ * a disabled display). Admitted uncovered and counted, in every gated mode,
+ * and the devices claim nothing.
+ */
+static void cp_core_no_provider_by_design(struct kunit *test)
+{
+	struct cp_test_ctx *ctx = test->priv;
+	struct capture_privacy_handle *h, *m;
+	int before = atomic_read(&cp_uncovered);
+
+	kunit_activate_static_stub(test, cp_no_provider_by_design, cp_test_by_design);
+	KUNIT_EXPECT_FALSE(test, capture_privacy_claims(ctx->fw));
+	h = cp_acq(ctx, CAPTURE_PRIVACY_CAMERA);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(h));
+	KUNIT_EXPECT_EQ(test, capture_privacy_cover(h), CAPTURE_PRIVACY_COVER_NONE);
+	KUNIT_EXPECT_EQ(test, atomic_read(&cp_uncovered), before + 1);
+	KUNIT_EXPECT_EQ(test, ctx->fake.shows, 0);
+	KUNIT_EXPECT_FALSE(test, capture_privacy_kernel_covers(ctx->fw));
+	/* The same kind twice is still busy. */
+	KUNIT_EXPECT_EQ(test, PTR_ERR(cp_acq(ctx, CAPTURE_PRIVACY_CAMERA)), -EBUSY);
+	cp_mode = CP_MODE_LOCKED;
+	m = cp_acq(ctx, CAPTURE_PRIVACY_MIC);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(m));
+	KUNIT_EXPECT_EQ(test, capture_privacy_cover(m), CAPTURE_PRIVACY_COVER_NONE);
+	KUNIT_EXPECT_EQ(test, atomic_read(&cp_uncovered), before + 2);
+	capture_privacy_release(m);
+	capture_privacy_release(h);
+	/* Mode off claims nothing either, and counts nothing. */
+	cp_mode = CP_MODE_OFF;
+	h = cp_acq(ctx, CAPTURE_PRIVACY_CAMERA);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(h));
+	KUNIT_EXPECT_EQ(test, atomic_read(&cp_uncovered), before + 2);
+	capture_privacy_release(h);
+}
+
+/* A registered display is never "by design": it gates as usual. */
+static void cp_core_by_design_needs_no_provider(struct kunit *test)
+{
+	struct cp_test_ctx *ctx = test->priv;
+	struct capture_privacy_handle *h;
+
+	kunit_activate_static_stub(test, cp_no_provider_by_design, cp_test_by_design);
+	cp_lit(test, ctx);
+	h = cp_acq(ctx, CAPTURE_PRIVACY_CAMERA);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(h));
+	KUNIT_EXPECT_EQ(test, capture_privacy_cover(h), CAPTURE_PRIVACY_COVER_KERNEL);
+	KUNIT_EXPECT_EQ(test, ctx->fake.shows, 1);
+	capture_privacy_release(h);
+}
+
+/* Fail closed: a registered display that cannot report presents cannot confirm. */
 static void cp_core_unconfirmable(struct kunit *test)
 {
 	struct cp_test_ctx *ctx = test->priv;
@@ -748,6 +807,8 @@ static void cp_core_async_lost_during_wait(struct kunit *test)
 
 static struct kunit_case cp_core_cases[] = {
 	KUNIT_CASE(cp_core_no_provider),
+	KUNIT_CASE(cp_core_no_provider_by_design),
+	KUNIT_CASE(cp_core_by_design_needs_no_provider),
 	KUNIT_CASE(cp_core_unconfirmable),
 	KUNIT_CASE(cp_core_unbound),
 	KUNIT_CASE(cp_core_admit_and_release),

@@ -128,6 +128,7 @@ void capture_privacy_release(struct capture_privacy_handle *h);
 enum capture_privacy_cover capture_privacy_cover(struct capture_privacy_handle *h);
 bool capture_privacy_kernel_covers(struct fwnode_handle *panel);
 bool capture_privacy_enforced(void);
+bool capture_privacy_claims(struct fwnode_handle *panel);
 #else
 static inline int capture_privacy_provider_register(struct capture_privacy_provider *p)
 {
@@ -163,6 +164,11 @@ static inline bool capture_privacy_kernel_covers(struct fwnode_handle *panel)
 }
 
 static inline bool capture_privacy_enforced(void)
+{
+	return false;
+}
+
+static inline bool capture_privacy_claims(struct fwnode_handle *panel)
 {
 	return false;
 }

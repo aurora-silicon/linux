@@ -44,6 +44,7 @@ reachable through ALSA, but desktop audio stacks do not list it as an input.
 
 Where the display has a capture indicator, opening either PCM is refused
 until the indicator is shown (red for the HQAI, orange for the LPMic). With
-``capture_privacy.mode=0`` the PCMs open ungated and their
-``capture_privacy_indicator`` attribute reads ``none``; see
+``capture_privacy.mode=0``, or where no display driver can ever show it
+(booted with ``nomodeset``, or the display disabled), the PCMs open ungated
+and their ``capture_privacy_indicator`` attribute reads ``none``; see
 Documentation/ABI/testing/sysfs-capture-privacy-indicator.

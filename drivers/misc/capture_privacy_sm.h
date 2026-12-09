@@ -94,18 +94,23 @@ static inline u32 cp_sm_want(const struct cp_sm *sm)
 
 /*
  * The first gate, before any provider is asked. @have_provider: a provider is
- * registered for the panel; @can_confirm: it reports completed presents.
- * Returns 0 to go on with a show(), 1 to admit uncovered (mode off), or the
- * refusal.
+ * registered for the panel; @can_confirm: it reports completed presents;
+ * @by_design: no provider can ever register for it (no display driver by the
+ * user's choice, or a display the firmware disabled). Returns 0 to go on with
+ * a show(), 1 to admit uncovered (mode off, or nothing that could show an
+ * indicator), or the refusal.
  */
 static inline int cp_admission_check(enum cp_mode mode, bool have_provider,
-				     bool can_confirm, u32 active, u32 kind)
+				     bool can_confirm, bool by_design, u32 active, u32 kind)
 {
 	if (active & kind)
 		return -EBUSY;
 	if (mode == CP_MODE_OFF)
 		return 1;
-	/* Strict: no display driver, nothing can be shown. */
+	/* Not applicable: admitted, reported uncovered, the desktop shows its own. */
+	if (!have_provider && by_design)
+		return 1;
+	/* Strict: the display driver is not there (yet); nothing can be shown. */
 	if (!have_provider)
 		return -ENODEV;
 	/* Strict: a display that cannot report its presents cannot confirm. */

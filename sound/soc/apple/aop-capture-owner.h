@@ -315,8 +315,9 @@ static int aop_capture_pcm_mark_owner(struct device *dev, struct snd_pcm *pcm,
 {
 	struct aop_capture_gate_slot *gate;
 	struct aop_capture_activity *slot;
+	struct device_node *np;
 	struct device *kdev;
-	bool no_indicator_route;
+	bool no_indicator_route, claimed;
 	int ret;
 
 	if (!dev || !pcm)
@@ -332,10 +333,13 @@ static int aop_capture_pcm_mark_owner(struct device *dev, struct snd_pcm *pcm,
 			if (ret)
 				return ret;
 		}
+		/* Mode off, or no display driver can ever show it: the desktop shows its own. */
+		np = of_parse_phandle(dev->of_node, prop, 0);
+		claimed = capture_privacy_claims(of_fwnode_handle(np));
+		of_node_put(np);
+		if (!claimed)
+			return 0;
 	}
-	/* Mode off: the kernel claims nothing on a routed microphone, the desktop shows its own. */
-	if (!no_indicator_route && !capture_privacy_enforced())
-		return 0;
 	kdev = pcm->streams[SNDRV_PCM_STREAM_CAPTURE].dev;
 	if (!kdev)
 		return 0;
