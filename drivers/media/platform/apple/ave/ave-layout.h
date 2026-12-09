@@ -239,6 +239,7 @@ struct ave_start_layout {
 	u32 hevc_rc_270c;
 	u32 hevc_rc_9604;
 	u32 hevc_rc_9608;
+	u32 hevc_rc_960c;
 	u32 hevc_profile_a;
 	u32 hevc_compat_a;
 	u32 hevc_8bit_a;
