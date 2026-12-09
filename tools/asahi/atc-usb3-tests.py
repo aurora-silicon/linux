@@ -600,7 +600,7 @@ static void fixed_ss_handover_before_reset_release(void) {
  /* The reset is released only after the lanes and the PIPE came up, which a power-off took down. */
  reset(ATCPHY_GENERATION_T8132,false);hw.usb2_only=true;p.t8132_ss=true;p.fixed_usb2=p.fixed_ss=true;
  p.typec_mode=APPLE_ATCPHY_MODE_USB3_DP;
- set32(memory+PIPEHANDLER_AON_GEN,PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN);
+ writel(PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN,memory+PIPEHANDLER_AON_GEN);
  assert(!atcphy_dwc3_reset_deassert(&p.rcdev,0));
  assert(fixed_ss_starts==1&&readl(memory+PIPEHANDLER_AON_GEN)==PIPEHANDLER_AON_GEN_DWC3_RESET_N);
  /* Without the lanes the release is as before. */
