@@ -60,6 +60,18 @@ that must fail.
   same slots as the M1 (G13G). The SoC windows (`Physical`) are not bound
   yet.
 
+- `gpu-struct-check.py`: `drivers/gpu/drm/asahi/gpu-initdata-fields.json`
+  (per firmware build, GPU and init-data object, the fields the macOS GPU
+  driver stores to when it builds the init data, from the restore image's
+  kernelcache) against the G17P (J700, 25G83) root and main-configuration
+  encoders in `g18/fw/initdata.rs`. Every constant-addressed driver write must
+  lie inside fields the builder writes in the same role; the field the driver
+  leaves zero must be unwritten; each role's root size must end at its last
+  field. Writes the builder makes through computed addresses (channel table,
+  control ring) or that were measured at handoff are listed with a reason and
+  fail the check if the facts start to cover them. A new encoder write must
+  be classified.
+
 - `gpu-image-check.py`: `drivers/gpu/drm/asahi/gpu-fw-images.json` (per
   firmware build, GPU image, role and silicon revision member, the loaded
   segments of the firmware image: offset from the first segment and size,
