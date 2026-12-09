@@ -200,6 +200,8 @@
 &aop_audio {
 	apple,chassis-name = "J313";
 	apple,machine-kind = "MacBook Air";
+	apple,hpai-indicator = <&dcp>;
+	apple,lpai-indicator = <&dcp>;
 };
 
 / {

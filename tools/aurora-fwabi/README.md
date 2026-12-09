@@ -27,7 +27,12 @@ that must fail.
   u16 interface-version array, fixed-size structs) across `g17/fw/m5/`,
   `g18/fw/` and `g17/fw/initdata/v26b123.rs`. `--coverage` lists the facts no
   driver table carries yet (27.2: G17P, the T8140 work). A build marked
-  `same_as` has the same interface as another (27.2.1 = 27.2).
+  `same_as` has the same interface as another (27.2.1 = 27.2). The M3 GPUs
+  (G15G, G15S, G15C) build InitData from fixed structures, not an allocation
+  table (`"model": "struct"`), so their facts are the root version word only;
+  the check binds it to the `version` of the G15G/G15S 27.2 `Layout` in
+  `g16/fw/initdata.rs`. The G15C word (T6031/T6034) is computed but no driver
+  layout uses it yet.
 - `isp-fw-gen.py`: `drivers/media/platform/apple/isp/isp-fw-facts.json` (the
   opcode the ISP firmware's own command table gives each command, and the
   size of the set-file-load command the macOS camera driver builds per
@@ -92,8 +97,49 @@ G16X, G17G, G17P, G17X; 26B123: the same plus G18G) and all three facts
 were equal. The values are the ones `ipsw-sweep.json` and
 `gpu-fw-facts.json` already carry. Like the rest of the ingest, the scanner
 reads Apple binaries and stays out of this tree; the tree keeps the facts
-and the `--check` bindings. The struct stage (per-version field layouts)
-and the AVE command layouts still read debug-kit symbols.
+and the `--check` bindings.
+
+The stages that read kext symbols (the GPU struct stage's per-version field
+layouts, the AVE command layouts) need no debug kit either. The shipped
+release kernelcache keeps each kext's symbol table and function starts. A
+kext extracted from it is the same input as the debug kit's copy: the same
+function symbols at the same offsets, and every code word equal except the
+page offsets the kernelcache link rewrites and the debug kit's own call
+stubs. This held for the GPU kexts the struct stage reads (G13G, G13X,
+G14G, G14X on 13.5 (22G74) and 27.2 (26B123)) and for the encoder kext on
+26.6.2 (25G83). The struct stage run on the extracted kexts gave the same
+field layouts as the debug-kit run in every region it maps (16 regions,
+4 chips).
+
+## Sleep power-state lists
+
+Some suspend-to-RAM profiles (`drivers/soc/apple/sleep-t*.h`) carry lists of
+every PMGR power-state word: the entry saves and lowers them, and the wake
+restores them. These lists are not captured from a running Mac. They are the
+power-controller nodes that the SoC's pmgr dtsi gives under one PMGR
+instance, and that dtsi comes from the restore image's ADT.
+`sleep-dt-check.py` (suite `fwabi-sleep-dt`) checks that each bound list is
+the same set, with no duplicates.
+
+Where the DT lists only part of the PMGR, the list comes from the board's
+restore-image ADT instead. `sleep-adt-check.py` (suite `fwabi-sleep-adt`)
+binds those lists to `sleep-adt.json`, which holds per-board lists read from
+the restore image:
+
+- pmgr1 (`/arm-io/pmgr`): `ps-regs` triples (reg index, offset, mask). Each
+  set bit k marks the word at offset + 8 * k. This is why T6030's lists skip
+  the memory-controller domains and include 0x0-0x68: they follow the mask,
+  not the device table.
+- pmgr2 (`/arm-io/pmgr-child`, T8152): the 48-byte `devices` entries with
+  no_ps (flag 0x10) clear, split by the block in the top byte of the PS word,
+  without the CPU core domains.
+
+Regenerate with `sleep-adt-check.py --from-adt --build BUILD DeviceTree.bin...`
+using the im4p payloads (`ipsw extract --dtree`, then `ipsw img4 im4p
+extract`). Start from the pinned release, then add a later build for boards it
+does not carry. A bound list must equal every named board's list. Other boards
+of the same SoC that differ are printed as notes: a SoC-wide profile is not
+proven on them.
 
 ## A new SoC
 

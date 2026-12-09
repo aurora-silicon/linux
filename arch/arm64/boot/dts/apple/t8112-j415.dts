@@ -211,6 +211,8 @@
 
 &aop_audio {
 	apple,chassis-name = "J415";
+	apple,hpai-indicator = <&dcp>;
+	apple,lpai-indicator = <&dcp>;
 	apple,machine-kind = "MacBook Air";
 };
 
@@ -327,7 +329,6 @@
 &isp {
 	apple,platform-id = <15>;
 	apple,temporal-filter = <1>;
-	apple,camera-indicator = <&dcp>;
 };
 
 &pmp_report_isp_sys {

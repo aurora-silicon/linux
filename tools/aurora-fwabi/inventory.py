@@ -18,8 +18,9 @@ debug kit for kext symbols) or 'live' (only a running machine has it). The
 summary counts the rows that an IPSW alone covers.
 
 GENERATED is never asserted by hand: it comes from the generators' own
-bindings (gpu-fw-gen.py BINDINGS, the AVE/ANE facts files and the DCP method
-tables of dcp-fw-gen.py BINDINGS).
+bindings (gpu-fw-gen.py BINDINGS, the AVE/ANE facts files, the DCP method
+tables of dcp-fw-gen.py BINDINGS and the sleep power-state lists of
+sleep-dt-check.py and sleep-adt-check.py BINDINGS).
 
 Usage: tools/aurora-fwabi/inventory.py [--aura DIR] [--out FILE]
 """
@@ -63,6 +64,9 @@ def generated():
         if e:
             syms.add(('drivers/media/platform/apple/isp/isp-drv.h', e))
     paths.add('drivers/accel/ane/ane_fw_platform.c')
+    for check in ('sleep-dt-check', 'sleep-adt-check'):
+        for header, name, *_ in module(check).BINDINGS:
+            syms.add((f'drivers/soc/apple/{header}', name))
     return syms, paths
 
 
@@ -72,18 +76,26 @@ RULES = [
      r'drivers/gpu/drm/asahi/.*\.rs$',
      r'const (\w*(?:ALLOCATION_SIZES|VERSION_WORD|SECONDARY_KIND|INTERFACE_VERSION)\w*)\b',
      'COMPUTED', f'{OWNER}: add the build to gpu-fw-facts.json (kernelcache scan, no debug kit)', 'ipsw'),
+    ('GPU struct model: InitData layout version words', 'linux',
+     r'drivers/gpu/drm/asahi/g16/fw/initdata\.rs$', r'^pub\(crate\) const (\w+): Layout = Layout \{',
+     'COMPUTED', f"{OWNER}: add the GPU's root version word to gpu-fw-facts.json (struct model, kernelcache scan)",
+     'ipsw'),
     ('GPU table model: fixed-size firmware objects', 'linux',
      r'drivers/gpu/drm/asahi/g17/fw/initdata/v\w+\.rs$',
      r'(?:struct (\w+)\(pub\(crate\) \[u8; 0x|static_assert!\(size_of::<(\w+)>\(\) == 0x)',
      'PLANNED', f'{OWNER}: struct stage; these are field layouts inside HW_DATA, POLICY and REGION_C, '
-     'not allocation sizes', 'kdk'),
+     'not allocation sizes', 'ipsw'),
     ('GPU struct model: per-version fields (#[ver])', 'linux',
      r'drivers/gpu/drm/asahi/.*\.rs$', r'(#\[ver\()',
-     'PLANNED', f'{OWNER}: struct stage (shift runs) -> generated field layouts', 'kdk'),
+     'PLANNED', f'{OWNER}: struct stage (shift runs) -> generated field layouts', 'ipsw'),
     ('GPU identity: qualified firmware builds', 'linux',
      r'drivers/gpu/drm/asahi/(hw/t\d{4}\.rs|g1\d/hw\.rs)$',
-     r'"(?:Apple GFX )?(\d\d[A-Z]\d+\w* for T\d{4}[^"]*)"',
+     r'"(?:Apple GFX )?(\d\d[A-Z]\d+\w* (?:for T\d{4}|G1\d[A-Z] \(|\()[^"]*)"',
      'COMPUTED', f'{OWNER}: identity stage emits the key; admitting it is a hardware-row call', 'ipsw'),
+    ('GPU classic (g16) loaded-image layout per build', 'linux', r'drivers/gpu/drm/asahi/g16/hw\.rs$',
+     r'const (\w+): FwLayout = FwLayout \{',
+     'PLANNED', f'{OWNER}: struct stage for the loaded-image layout (g16/hw.rs FwLayout) from the firmware image',
+     'ipsw'),
     ('DCP / PMP firmware image UUIDs', 'linux',
      r'(include/linux/soc/apple/display\.h|drivers/soc/apple/display-gate\.c|drivers/gpu/drm/apple/.*\.[ch])$',
      r'#define (\w*UUID\w*)\s+"',
@@ -99,8 +111,7 @@ RULES = [
      'COMPUTED', f'{OWNER}: add the build to ave-fw-facts.json', 'ipsw'),
     ('AVE command layouts', 'linux', r'drivers/media/platform/apple/ave/ave-layout\.c$',
      r'(?:static )?const struct \w+ (\w+)\s*=',
-     'PLANNED', f'{OWNER}: AVE field-offset stage (needs the 25G83 debug kit until a firmware-image '
-     'stage is proven)', 'kdk'),
+     'PLANNED', f'{OWNER}: AVE field-offset stage on the encoder kext as shipped in the kernelcache', 'ipsw'),
     ('ANE code pins and preload windows', 'linux', r'drivers/accel/ane/ane_fw_platform\.c$',
      r'static const u8 (ane_\w+_code_\w+)\[\]',
      'COMPUTED', f'{OWNER}: add the build to ane-fw-facts.json', 'ipsw'),
@@ -110,8 +121,12 @@ RULES = [
     ('PMP SRAM keep windows', 'linux', r'drivers/soc/apple/pmp\.rs$',
      r'(sram_backup)\s*:',
      'COMPUTED', f'{OWNER}: pmp stage (__DATA window per image); generator not written', 'ipsw'),
+    ('Sleep: PMGR power-state lists', 'linux', r'drivers/soc/apple/sleep(?:-t\d+[\w-]*)?\.[ch]$',
+     r'^static const u32 (t\d+\w*_ps\w*_all)\[\]',
+     'PLANNED', f'{OWNER}: bind in sleep-adt-check.py (add the SoC\'s boards to sleep-adt.json) or sleep-dt-check.py',
+     'ipsw'),
     ('Sleep / PMGR restore values', 'linux', r'drivers/soc/apple/sleep-t\d+\w*\.h$',
-     r'^(?:static const|#define)()',
+     r'^(?:static const(?! u32 t\d+\w*_ps\w*_all\[)|#define)()',
      'CANNOT', 'register values captured from a running macOS; not in the restore image', 'live'),
     ('aura: OS firmware version table', 'aura', r'src/firmware\.[ch]$',
      r'\b(V\d+_\d+(?:_\d+)?)\b',
@@ -121,7 +136,7 @@ RULES = [
      r'\b(V\d+_\d+(?:_\d+)?|\d\dG\d+|2\d[A-C]\d{3,4})\b',
      'PLANNED', f'{OWNER}: aura handoff generator, emitting the per-build values aura hands the kernel; '
      'GPU layouts come from the struct stage',
-     'kdk'),
+     'ipsw'),
 ]
 
 
