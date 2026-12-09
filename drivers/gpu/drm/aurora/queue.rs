@@ -4,8 +4,6 @@
 //! pre-commit refusal, shared-memory ring ingestion, syncobj wait/signal
 //! management, and direct Classic 27.2 / SKSM hardware dispatch.
 
-#![allow(dead_code)]
-
 use core::sync::atomic::Ordering;
 use kernel::bindings;
 use kernel::device::{Bound, Device};
@@ -121,12 +119,6 @@ struct GrownPool {
 ///   - +0x25000: SeqBuf ring (8 slots * 0x1000 = 0x8000)
 ///   - +0x2d000: Preemption / scratch (0x3000)
 const QUEUE_FW_SCRATCH_BYTES: usize = 0x30000;
-const WORK_SLOTS: usize = 8;
-const WORK_SLOT_STRIDE: usize = 0x4000;
-const SEQ_SLOT_STRIDE: usize = 0x1000;
-const WORK_RING_OFF: usize = 0x5000;
-const SEQ_RING_OFF: usize = 0x25000;
-const PREEMPT_OFF: usize = 0x2d000;
 
 /// Rolls back a pushed completion stamp if the submission fails before its work is published
 /// to firmware, so the entry never retires as a success for work that did not run.
@@ -2816,7 +2808,6 @@ impl Drop for SksmRenderGraph {
 
 struct QueueInner {
     cons_bytes: u32,
-    work_cursor: usize,
     classic_comp: Option<KBox<ClassicCompPipe>>,
     sksm_compute: Option<KBox<SksmComputeGraph>>,
     sksm_render: Option<KBox<SksmRenderGraph>>,
@@ -2831,10 +2822,6 @@ struct QueueInner {
     pending_render_ts: bool,
     pending_comp_ts: bool,
     last_sksm_reset_gen: u64,
-    last_flush_id: Option<u32>,
-    last_render_seq: u64,
-    last_compute_seq: u64,
-    kick_seq: u64,
     destroyed: bool,
     cmds_scratch: KVec<DecodedCmd>,
     ring_vmap_ptr: *mut u8,
@@ -3011,7 +2998,6 @@ impl Queue {
                 render_stamp_slot,
                 inner <- new_mutex!(QueueInner {
                     cons_bytes: 0,
-                    work_cursor: 0,
                     classic_comp,
                     sksm_compute: None,
                     sksm_render: None,
@@ -3024,10 +3010,6 @@ impl Queue {
                     pending_render_ts: false,
                     pending_comp_ts: false,
                     last_sksm_reset_gen: 0,
-                    last_flush_id: None,
-                    last_render_seq: 0,
-                    last_compute_seq: 0,
-                    kick_seq: 0,
                     destroyed: false,
                     cmds_scratch: KVec::new(),
                     ring_vmap_ptr: ring_ptr,
@@ -3670,10 +3652,6 @@ impl Queue {
                 return Err(EIO);
             }
 
-            g.work_cursor = g.work_cursor.wrapping_add(1);
-            g.kick_seq = g.kick_seq.wrapping_add(1);
-            let kick_id = g.kick_seq;
-
             let fence = if is_compute {
                 if !self.spec.is_classic() && g.sksm_compute.is_none() {
                     g.sksm_compute = Some(SksmComputeGraph::checkout_or_create(
@@ -3750,14 +3728,11 @@ impl Queue {
                         /* TTB1 firmware-written timestamp pointers must remain kernel-owned */
                         ts_start_va: 0,
                         ts_end_va: 0,
-                        kick_id,
                         context_id: self.vm.asid,
-                        qid: self.qid,
                         stamp_val: target_stamp,
                         event_slot: self.event_id,
                         uma_slot: pool.uma_slot,
                         compute_index: comp_idx,
-                        is_hal300: false,
                         is_g15s: is_g15_abi,
                     };
 
@@ -3846,7 +3821,6 @@ impl Queue {
                         return Err(EIO);
                     }
                     self.fw.classic_note_compute(self.vm.id, fence.clone());
-                    g.last_compute_seq = cmd.seq;
                     g.last_was_compute = true;
                     fence
                 } else {
@@ -4061,8 +4035,6 @@ impl Queue {
                         kick_ts,
                         kick_count,
                         stamp_val: target_stamp,
-                        submit_seq: kick_id,
-                        is_m5,
                         num_clusters: self.num_clusters,
                         matrix_ops,
                         resource_control: if cmd.has_resources {
@@ -4325,7 +4297,6 @@ impl Queue {
                     if cmd.has_timestamps {
                         g.pending_comp_ts = true;
                     }
-                    g.last_compute_seq = cmd.seq;
                     g.last_was_compute = true;
                     fence
                 }
@@ -4779,8 +4750,6 @@ impl Queue {
                 }
                 drop(rp_guard);
                 self.fw.classic_note_render(self.vm.id, fence.clone());
-
-                g.last_render_seq = cmd.seq;
                 g.last_was_compute = false;
                 fence
             } else {
@@ -5151,7 +5120,6 @@ impl Queue {
                     num_clusters,
                     fragment_busy,
                     work_state_word: wn_word,
-                    force_fs_notify: cmd.has_timestamps,
                 };
 
                 // SAFETY: `desc_off + 0x8000 <= descriptors.size`.
@@ -5601,7 +5569,6 @@ impl Queue {
                 if cmd.has_timestamps {
                     g.pending_render_ts = true;
                 }
-                g.last_render_seq = cmd.seq;
                 g.last_was_compute = false;
                 fence
             };

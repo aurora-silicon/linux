@@ -8,8 +8,6 @@
 //! out of shared memory into a private kernel buffer before ANY header, size,
 //! VA, or TLV field is validated or consumed by the hardware encoder.
 
-#![allow(dead_code)]
-
 use kernel::prelude::*;
 use kernel::uapi;
 
@@ -17,8 +15,6 @@ use crate::resources::{ComputePlan, ComputePolicy, ComputeStorage};
 
 pub(crate) const MAX_PKT_BYTES: u32 = uapi::DRM_AURORA_MAX_PKT_BYTES;
 pub(crate) const MAX_SAMPLER_COUNT: u32 = 0x10000;
-pub(crate) const MAX_ATTACHMENT_SPANS: usize = 16;
-pub(crate) const MAX_CROSS_QUEUE_WAITS: usize = 8;
 
 const VALID_RENDER_FLAGS: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_VERTEX_SCRATCH
     | uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_PROCESS_EMPTY_TILES
@@ -76,16 +72,10 @@ pub(crate) struct DecodedCmd {
     pub(crate) compute: uapi::drm_aurora_pkt_compute,
     pub(crate) has_timestamps: bool,
     pub(crate) timestamps: uapi::drm_aurora_sub_timestamps,
-    pub(crate) has_ray_query: bool,
-    pub(crate) ray_query: uapi::drm_aurora_sub_ray_query,
     pub(crate) has_resources: bool,
     pub(crate) resources: uapi::drm_aurora_sub_resources,
     /// Set with `has_resources`: the folded plan of the listed compute programs.
     pub(crate) compute_plan: ComputePlan,
-    pub(crate) num_attachments: usize,
-    pub(crate) attachments: [uapi::drm_aurora_attachment_span; MAX_ATTACHMENT_SPANS],
-    pub(crate) num_cross_waits: usize,
-    pub(crate) cross_waits: [uapi::drm_aurora_cross_queue_wait; MAX_CROSS_QUEUE_WAITS],
 }
 
 impl DecodedCmd {

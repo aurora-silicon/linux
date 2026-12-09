@@ -2,8 +2,6 @@
 
 //! Apple AGX GPU MMIO register offsets and bit definitions (G13–G18).
 
-#![allow(dead_code)]
-
 /* ASC CPU control */
 pub(crate) const ASC_CPU_CONTROL: usize = 0x0044;
 pub(crate) const ASC_CPU_STATUS: usize = 0x0048;
@@ -32,22 +30,7 @@ pub(crate) const SGX_SCRATCH_BASE: usize = 0x00d6_0000;
 pub(crate) const SGX_SCRATCH_READY: usize = 0x00d6_0060;
 pub(crate) const SGX_SCRATCH_STATUS: usize = 0x00d6_40c0;
 
-/* SKSM hostport doorbell & KSM run-set registers */
-pub(crate) const SGX_HOSTPORT_BASE: usize = 0x0000_4090;
-pub(crate) const SGX_HOSTPORT_DATA: usize = 0x0000_4098;
-pub(crate) const KSM_REG_RUN_SET_LO: usize = 0x0002_1068;
-pub(crate) const SKSM_HAL400_KICK_BASE: usize = 0x00d2_8800;
-pub(crate) const SKSM_HAL400_VALIDATE_OFF: usize = 0x00d2_a878;
-
-/* SKSM hostport kick-advance tag bases & QID shifts */
-pub(crate) const SKSM_TAG_HAL200: u64 = 0x0000_0400_0002_1018;
-pub(crate) const SKSM_TAG_HAL300_G: u64 = 0x0000_0800_0002_1018;
-pub(crate) const SKSM_TAG_HAL300_X: u64 = 0x0020_0800_0002_1018;
-pub(crate) const SKSM_SHIFT_HAL200: u32 = 43;
-pub(crate) const SKSM_SHIFT_HAL300: u32 = 44;
-
 /* RTKit firmware endpoints & verified mailbox message framing */
-pub(crate) const EP_CRASHLOG: u8 = 0x01;
 pub(crate) const EP_FIRMWARE: u8 = 0x20;
 pub(crate) const EP_DOORBELL: u8 = 0x21;
 

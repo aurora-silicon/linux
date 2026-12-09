@@ -70,23 +70,6 @@ mod tests {
     }
 
     #[test]
-    fn test_layout_band_relocator() {
-        let bands = [
-            abi::LayoutBand {
-                threshold: 0x100,
-                delta: 0x10,
-            },
-            abi::LayoutBand {
-                threshold: 0x200,
-                delta: -0x08,
-            },
-        ];
-        assert_eq!(abi::translate_offset(0x80, &bands), 0x80);
-        assert_eq!(abi::translate_offset(0x100, &bands), 0x110);
-        assert_eq!(abi::translate_offset(0x240, &bands), 0x248);
-    }
-
-    #[test]
     fn test_uat_pte_encoding_and_slc() {
         let rw = uat::encode_user_pte(
             0x4000_0000,
@@ -160,16 +143,6 @@ mod tests {
     }
 
     #[test]
-    fn test_flush_id_pool_avoid() {
-        let pool = kernel::sync::Arc::pin_init(fence::FlushIdPool::new(), GFP_KERNEL).unwrap();
-        let a = pool.alloc(None).unwrap();
-        pool.free(a);
-        let b = pool.alloc(Some(a)).unwrap();
-        assert_ne!(a, b);
-        pool.free(b);
-    }
-
-    #[test]
     fn test_cmd_encoders() {
         let mut buf: KVec<u8> = KVec::with_capacity(0x1000, GFP_KERNEL).unwrap();
         buf.resize(0x1000, 0, GFP_KERNEL).unwrap();
@@ -181,17 +154,12 @@ mod tests {
             usc_exec_base: 0x10_0000_0000,
             preempt_va: 0xffff_fc20_0020_0000,
             stamp_va: 0xffff_fc20_0030_0000,
-            kick_id: 1,
             context_id: 5,
-            qid: 7,
             stamp_val: 0x100,
             event_slot: 15,
             uma_slot: 1,
             ..Default::default()
         };
-        cmd::encode_sksm_compute(&mut buf, &p);
-        assert_eq!(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]), 3);
-        assert_eq!(u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]), 5);
         cmd::encode_classic_compute(&mut buf, None, &p);
         assert_eq!(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]), 3);
         assert_eq!(u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]), 5);
@@ -199,7 +167,7 @@ mod tests {
 
     #[test]
     fn test_uat_batch_map_and_unmap() {
-        let mut pt = uat::PgTable::new(core::ptr::null_mut(), 42, 42).unwrap();
+        let mut pt = uat::PgTable::new(core::ptr::null_mut(), 42).unwrap();
         let prot = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ
             | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE
             | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_CACHED;
@@ -516,8 +484,6 @@ mod tests {
                 kick_ts: (kc as u64) + 1,
                 kick_count: kc,
                 stamp_val: (kc + 1) * 0x100,
-                submit_seq: (kc as u64) + 1,
-                is_m5: true,
                 num_clusters: 2,
                 matrix_ops: false,
                 resource_control: resources::DEFAULT_RESOURCE_CONTROL,
@@ -560,8 +526,6 @@ mod tests {
             kick_ts: 1,
             kick_count: 0,
             stamp_val: 0x100,
-            submit_seq: 1,
-            is_m5: true,
             num_clusters: 2,
             matrix_ops: true,
             resource_control: 0x94b,
@@ -761,7 +725,6 @@ mod tests {
                 num_clusters: 2,
                 fragment_busy: false,
                 work_state_word: 0x40,
-                force_fs_notify: false,
             };
             cmd::encode_sksm_render_m5(&mut ta, &mut fs, &rargs);
             let n_ta = u32::from_le_bytes([ta[0x768], ta[0x769], ta[0x76a], ta[0x76b]]) as usize;
@@ -881,24 +844,6 @@ mod tests {
     }
 
     #[test]
-    fn test_flush_id_pool_exhaustion_and_avoid_fallback() {
-        let pool = kernel::sync::Arc::pin_init(fence::FlushIdPool::new(), GFP_KERNEL).unwrap();
-        let mut ids = [0u32; fence::FLUSH_ID_COUNT];
-        for slot in ids.iter_mut() {
-            *slot = pool.alloc(None).unwrap();
-        }
-        /* Pool is full: next alloc must fail with ENOSPC */
-        assert!(pool.alloc(None).is_err());
-        /* Free exactly one slot and request it as avoid_id: must fall back to that slot */
-        let only = ids[17];
-        pool.free(only);
-        assert_eq!(pool.alloc(Some(only)).unwrap(), only);
-        for &id in ids.iter() {
-            pool.free(id);
-        }
-    }
-
-    #[test]
     fn test_ring_hostile_packets_rejected() {
         /* Unaligned size, mismatched size, unknown type, zero-seq compute, truncated render */
         assert!(ring::decode_packet(&[0u8; 4], None).is_err());
@@ -1003,7 +948,7 @@ mod tests {
 
     #[test]
     fn test_uat_sparse_single_page_and_permissions() {
-        let mut pt = uat::PgTable::new(core::ptr::null_mut(), 42, 42).unwrap();
+        let mut pt = uat::PgTable::new(core::ptr::null_mut(), 42).unwrap();
         let ro = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ;
         let wo = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE;
         let none = 0u32;

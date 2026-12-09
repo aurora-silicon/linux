@@ -8,8 +8,6 @@
 //!   - `KICK`: brief per-file lookup lock -> drop -> per-queue `Mutex`.
 //!   - ZERO global device mutex on any ioctl hot path.
 
-#![allow(dead_code)]
-
 use core::sync::atomic::{AtomicU32, Ordering};
 use kernel::bindings;
 use kernel::dma_fence::{Fence, FenceChain, RawDmaFence};
@@ -100,6 +98,7 @@ impl FileQuota {
     }
 
     /// Entries of `kind` this file holds now.
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn held(&self, kind: QuotaKind) -> u32 {
         self.counter(kind).load(Ordering::Acquire)
     }

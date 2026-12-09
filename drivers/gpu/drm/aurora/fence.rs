@@ -3,8 +3,6 @@
 //! Lock-minimal per-QID hard-IRQ stamp-to-fence retirement ring and
 //! avoid-ID hardware flush slot allocator.
 
-#![allow(dead_code)]
-
 use core::sync::atomic::{AtomicU64, Ordering};
 use kernel::dma_fence::{Fence, FenceContexts, FenceObject, FenceOps, RawDmaFence};
 use kernel::drm::gem::{BaseObject, IntoGEMObject};
@@ -78,65 +76,7 @@ impl Drop for TimestampWrite {
 pub(crate) const STAMP_RING_SIZE: usize = 64;
 const STAMP_RING_MASK: usize = STAMP_RING_SIZE - 1;
 
-pub(crate) const FLUSH_ID_COUNT: usize = 64;
-
-/// Hardware flush-ID allocator with `avoid_id` to prevent consecutive
-/// SKSM passes from falsely serializing on the same hardware flush slot.
-#[pin_data]
-pub(crate) struct FlushIdPool {
-    #[pin]
-    inner: SpinLockIrq<FlushIdInner>,
-}
-
-struct FlushIdInner {
-    in_use: u64,
-    next_hint: u32,
-}
-
-impl FlushIdPool {
-    pub(crate) fn new() -> impl PinInit<Self> {
-        pin_init!(Self {
-            inner <- new_spinlock_irq!(FlushIdInner {
-                in_use: 0,
-                next_hint: 0,
-            }),
-        })
-    }
-
-    pub(crate) fn alloc(&self, avoid_id: Option<u32>) -> Result<u32> {
-        let mut g = self.inner.lock();
-        let mut fallback = None;
-        for step in 0..FLUSH_ID_COUNT {
-            let id = ((g.next_hint as usize + step) % FLUSH_ID_COUNT) as u32;
-            if (g.in_use & (1u64 << id)) == 0 {
-                if avoid_id == Some(id) {
-                    if fallback.is_none() {
-                        fallback = Some(id);
-                    }
-                    continue;
-                }
-                g.in_use |= 1u64 << id;
-                g.next_hint = (id + 1) % (FLUSH_ID_COUNT as u32);
-                return Ok(id);
-            }
-        }
-        if let Some(id) = fallback {
-            g.in_use |= 1u64 << id;
-            g.next_hint = (id + 1) % (FLUSH_ID_COUNT as u32);
-            return Ok(id);
-        }
-        Err(ENOSPC)
-    }
-
-    pub(crate) fn free(&self, id: u32) {
-        if (id as usize) < FLUSH_ID_COUNT {
-            self.inner.lock().in_use &= !(1u64 << id);
-        }
-    }
-}
-
 pub(crate) struct AuroraFenceData {
-    pub(crate) qid: u32,
     pub(crate) is_compute: bool,
 }
 
@@ -321,17 +261,9 @@ impl StampSlot {
         }
     }
 
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn push(&self, user_seq: u64, is_compute: bool) -> Result<(Fence, u64)> {
         self.push_full(user_seq, is_compute, core::ptr::null_mut(), None)
-    }
-
-    pub(crate) fn push_with_progress(
-        &self,
-        user_seq: u64,
-        is_compute: bool,
-        progress_ptr: *mut uapi::drm_aurora_queue_progress,
-    ) -> Result<(Fence, u64)> {
-        self.push_full(user_seq, is_compute, progress_ptr, None)
     }
 
     pub(crate) fn push_full(
@@ -342,13 +274,9 @@ impl StampSlot {
         timestamps: Option<KVec<TimestampWrite>>,
     ) -> Result<(Fence, u64)> {
         /* Allocate dma_fence BEFORE taking SpinLockIrq (new_fence uses GFP_KERNEL). */
-        let fobj = self.fence_ctx.new_fence(
-            0,
-            AuroraFenceData {
-                qid: self.qid,
-                is_compute,
-            },
-        )?;
+        let fobj = self
+            .fence_ctx
+            .new_fence(0, AuroraFenceData { is_compute })?;
         let fence = Fence::from_fence(&fobj);
         let mut g = self.inner.lock();
         if g.head.wrapping_sub(g.tail) >= STAMP_RING_SIZE {
@@ -441,13 +369,9 @@ impl StampSlot {
     }
 
     pub(crate) fn new_signaled_fence(&self) -> Result<Fence> {
-        let fobj = self.fence_ctx.new_fence(
-            0,
-            AuroraFenceData {
-                qid: self.qid,
-                is_compute: false,
-            },
-        )?;
+        let fobj = self
+            .fence_ctx
+            .new_fence(0, AuroraFenceData { is_compute: false })?;
         let fence = Fence::from_fence(&fobj);
         fence.signal();
         Ok(fence)

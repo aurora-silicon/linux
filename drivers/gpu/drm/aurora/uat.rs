@@ -3,8 +3,6 @@
 //! 16 KiB 3-level ARM64/Apple UAT page tables, PPL V2/V3 handoff,
 //! PublishedRoots L1[2] adoption, dual-ASC mirroring, and coalesced TLBI.
 
-#![allow(dead_code)]
-
 use core::sync::atomic::{AtomicU64, Ordering};
 use kernel::bindings;
 use kernel::prelude::*;
@@ -148,8 +146,6 @@ struct L2Entry {
 
 pub(crate) struct PgTable {
     dev: *mut bindings::device,
-    pub(crate) ias_bits: u8,
-    pub(crate) oas_bits: u8,
     pub(crate) l1_count: usize,
     pub(crate) l1_cpu: *mut u64,
     pub(crate) l1_dma: u64,
@@ -168,24 +164,21 @@ pub(crate) struct PgTable {
 unsafe impl Send for PgTable {}
 
 impl PgTable {
-    pub(crate) fn new(dev: *mut bindings::device, ias_bits: u8, oas_bits: u8) -> Result<Self> {
-        Self::new_inner(dev, ias_bits, oas_bits, false, usize::MAX)
+    pub(crate) fn new(dev: *mut bindings::device, ias_bits: u8) -> Result<Self> {
+        Self::new_inner(dev, ias_bits, false, usize::MAX)
     }
 
-    pub(crate) fn new_user(dev: *mut bindings::device, ias_bits: u8, oas_bits: u8) -> Result<Self> {
-        Self::new_inner(dev, ias_bits, oas_bits, true, MAX_PT_PAGES_PER_VM)
+    pub(crate) fn new_user(dev: *mut bindings::device, ias_bits: u8) -> Result<Self> {
+        Self::new_inner(dev, ias_bits, true, MAX_PT_PAGES_PER_VM)
     }
 
     fn new_inner(
         dev: *mut bindings::device,
         ias_bits: u8,
-        oas_bits: u8,
         accounted: bool,
         max_pt_pages: usize,
     ) -> Result<Self> {
-        let ias = if ias_bits == 0 { 42 } else { ias_bits };
-        let oas = if oas_bits == 0 { 42 } else { oas_bits };
-        let l1_count = if ias <= 39 {
+        let l1_count = if ias_bits <= 39 {
             L1_ENTRIES_39BIT
         } else {
             L1_ENTRIES_42BIT
@@ -203,8 +196,6 @@ impl PgTable {
 
         Ok(Self {
             dev,
-            ias_bits: ias,
-            oas_bits: oas,
             l1_count,
             l1_cpu: l1_cpu.cast::<u64>(),
             l1_dma,
@@ -638,6 +629,7 @@ impl PgTable {
         unmapped
     }
 
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn lookup(&self, va: u64) -> u64 {
         let l1 = ((va >> L1_SHIFT) as usize) & (self.l1_count - 1);
         let l2 = ((va >> L2_SHIFT) as usize) & (PT_ENTRIES - 1);
@@ -788,8 +780,8 @@ impl Uat {
         let (zero_page_cpu, zero_page_dma) = shim::dma_alloc(dev, PAGE_SIZE).ok_or(ENOMEM)?;
         let (scratch_page_cpu, scratch_page_dma) = shim::dma_alloc(dev, PAGE_SIZE).ok_or(ENOMEM)?;
 
-        let mut kpt = PgTable::new(dev, spec.ias_bits, spec.oas_bits)?;
-        let mut klpt = PgTable::new(dev, spec.ias_bits, spec.oas_bits)?;
+        let mut kpt = PgTable::new(dev, spec.ias_bits)?;
+        let mut klpt = PgTable::new(dev, spec.ias_bits)?;
         if spec.is_m5_family() {
             /* Pre-populate M5 kernel-lower top-level L2 links before firmware starts:
              * entry 1 (0x10.. compact/pool), entry 7 (0x70.. descriptor/completion tables),

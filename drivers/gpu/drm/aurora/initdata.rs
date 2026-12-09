@@ -5,8 +5,6 @@
 //!   - SKSM HAL200 (26A428: A18 Pro T8140, M4 Pro/Max)
 //!   - SKSM HAL300 (27.0/27.2/27.3: M5 Pro/Max/Ultra)
 
-#![allow(dead_code)]
-
 use crate::abi::{
     self, fill_words, put_u16, put_u32, put_u64, AbiProfile, FwChanEntry, FwDevctlRec,
     FwEventRecord, FwRegmapEntry, FwRingState, FwRoot, FwUatLevel, SksmWorkSlot,
@@ -284,7 +282,6 @@ pub(crate) struct FwBuf {
     pub(crate) cpu: *mut u8,
     pub(crate) pages_ptr: *const u64,
     pub(crate) nr_pages: usize,
-    pub(crate) dma: u64,
     pub(crate) gpu_va: u64,
     pub(crate) size: usize,
 }
@@ -295,7 +292,6 @@ impl FwBuf {
             cpu: core::ptr::null_mut(),
             pages_ptr: core::ptr::null(),
             nr_pages: 0,
-            dma: 0,
             gpu_va: 0,
             size: 0,
         }
@@ -343,7 +339,6 @@ pub(crate) struct InitData {
     pub(crate) policy: FwBuf,
     pub(crate) qos: FwBuf,
     pub(crate) zero_page: FwBuf,
-    pub(crate) stamp_page: FwBuf,
     pub(crate) pb_desc: FwBuf,
     pub(crate) page_pool_desc: FwBuf,
     pub(crate) comp_ring0: FwBuf,

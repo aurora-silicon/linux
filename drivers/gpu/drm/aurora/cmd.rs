@@ -3,8 +3,6 @@
 //! Wire-exact firmware command encoders for SKSM (HAL200/HAL300) and
 //! Classic 27.2 (M3/M4) compute and render (TA + Fragment) submissions.
 
-#![allow(dead_code)]
-
 use crate::abi::{put_u16, put_u32, put_u64};
 use kernel::uapi;
 
@@ -16,16 +14,6 @@ const fn compact_va(va: u64) -> u64 {
         va - COMPACT_USER_BASE
     } else {
         va
-    }
-}
-
-#[inline]
-const fn tile_count(px: u32) -> u32 {
-    let t = px.div_ceil(32);
-    if t == 0 {
-        1
-    } else {
-        t
     }
 }
 
@@ -79,14 +67,11 @@ pub(crate) struct ComputeEncodeParams {
     pub(crate) stamp_va: u64,
     pub(crate) ts_start_va: u64,
     pub(crate) ts_end_va: u64,
-    pub(crate) kick_id: u64,
     pub(crate) context_id: u32,
-    pub(crate) qid: u32,
     pub(crate) stamp_val: u32,
     pub(crate) event_slot: u32,
     pub(crate) uma_slot: u32,
     pub(crate) compute_index: u32,
-    pub(crate) is_hal300: bool,
     pub(crate) is_g15s: bool,
 }
 
@@ -223,33 +208,6 @@ pub(crate) fn encode_classic_barrier(
     put_u32(dst, 0x3c, u32::from(hold));
 }
 
-pub(crate) struct RenderEncodeParams<'a> {
-    pub(crate) ta_desc_low_va: u64,
-    pub(crate) ta_desc_fw_va: u64,
-    pub(crate) frag_desc_low_va: u64,
-    pub(crate) frag_desc_fw_va: u64,
-    pub(crate) ta_seq_fw_va: u64,
-    pub(crate) frag_seq_fw_va: u64,
-    pub(crate) usc_exec_base: u64,
-    pub(crate) ta_stamp_va: u64,
-    pub(crate) frag_stamp_va: u64,
-    pub(crate) ta_kick_id: u64,
-    pub(crate) frag_kick_id: u64,
-    pub(crate) ts_ta_start_va: u64,
-    pub(crate) ts_ta_end_va: u64,
-    pub(crate) ts_frag_start_va: u64,
-    pub(crate) ts_frag_end_va: u64,
-    pub(crate) context_id: u32,
-    pub(crate) ta_qid: u32,
-    pub(crate) frag_qid: u32,
-    pub(crate) ta_stamp_val: u32,
-    pub(crate) frag_stamp_val: u32,
-    pub(crate) ta_event_slot: u32,
-    pub(crate) frag_event_slot: u32,
-    pub(crate) is_hal300: bool,
-    pub(crate) pkt: &'a uapi::drm_aurora_pkt_render,
-}
-
 /* =========================================================================
  * Wire-Exact SKSM Compute Encoders (G17P HAL200 & M5 HAL300)
  * ========================================================================= */
@@ -257,8 +215,6 @@ pub(crate) struct RenderEncodeParams<'a> {
 pub(crate) const SKSM_ITEM_RING_ENTRIES: u32 = 0x500;
 pub(crate) const SKSM_COMPUTE_QOS_CLASS: u8 = 0x08;
 pub(crate) const SKSM_G17P_COMPUTE_BLOCKS: usize = 21;
-pub(crate) const SKSM_M5_BLOCK_BYTES: usize = 0x20_0000;
-pub(crate) const SKSM_M5_DIR_ENTRIES: u32 = 0x10000;
 
 const SKSM_COMP_PRED_ID: u32 = 0x0100_01d7;
 const SKSM_COMP_CURR_ID: u32 = 0x0200_01dc;
@@ -289,8 +245,6 @@ pub(crate) struct SksmComputeArgs {
     pub(crate) kick_ts: u64,
     pub(crate) kick_count: u32,
     pub(crate) stamp_val: u32,
-    pub(crate) submit_seq: u64,
-    pub(crate) is_m5: bool,
     pub(crate) num_clusters: u32,
     pub(crate) matrix_ops: bool,
     /// M5: resource-control word (`0x0d4a1`), the plan's resource flags.
@@ -828,119 +782,6 @@ pub(crate) fn encode_sksm_freelist_m5(
     }
 }
 
-/// Legacy single-descriptor SKSM Compute encoder (kept for KUnit tests).
-pub(crate) fn encode_sksm_compute(d: &mut [u8], p: &ComputeEncodeParams) {
-    d[..0x1000].fill(0);
-    let ctx_key = (p.context_id as u64) << 8;
-
-    put_u32(d, 0x000, 3);
-    put_u64(d, 0x004, p.kick_id);
-    put_u32(d, 0x00c, p.context_id);
-
-    if p.is_hal300 {
-        put_u16(d, 0x018, 37);
-        put_u16(d, 0x01a, 39);
-        put_u16(d, 0x01c, 39);
-        put_u16(d, 0x01e, 40);
-    } else {
-        put_u16(d, 0x018, 39);
-        put_u16(d, 0x01a, 40);
-        put_u16(d, 0x01c, 40);
-        put_u16(d, 0x01e, 41);
-    }
-
-    let n_main = {
-        let mut rw = RegWriter::new(d, 0x040);
-        rw.push(0x1a510, p.preempt_va);
-        rw.push(0x1a420, p.cdm_base_va);
-        rw.push(0x1a4d0, p.preempt_va + 0x1b80);
-        rw.push(0x1a4d8, p.preempt_va + 0x1b88);
-        rw.push(0x1a4e0, p.preempt_va + 0x1b90);
-        rw.push(0x1a4e8, p.preempt_va + 0x1b98);
-        if !p.is_hal300 {
-            rw.push(0x10071, p.usc_exec_base);
-            rw.push(0x11841, 0);
-            rw.push(0x11849, 0);
-            rw.push(0x11f81, 0);
-        }
-        rw.push(0x1a440, 0x1_5402_4201);
-        if p.is_hal300 {
-            rw.push(0x0d4a1, 0x54b);
-        }
-        rw.push(0x0d411, 0x2_0000_0001);
-        rw.push(
-            0x0a599,
-            if p.is_hal300 {
-                0xf5_0040_0020
-            } else {
-                0x60_0040_0020
-            },
-        );
-        rw.push(0x1a458, 0x10c0_8860);
-        rw.push(0x101d9, 0x1c);
-        rw.push(0x1a089, 0);
-        rw.push(0x1a091, 0);
-        rw.push(0x1a059, 0);
-        rw.push(0x1a061, 0);
-        rw.push(0x1a0b9, 0);
-        rw.push(0x1a0c1, 0);
-        rw.push(0x101d1, 0);
-        rw.push(0x0d479, 0);
-        rw.push(0x1a0e9, 8);
-        rw.push(0x1a141, 0);
-        rw.push(0x107a1, 0x00ff_0000);
-        rw.push(0x10201, ctx_key);
-        rw.push(0x10428, ctx_key);
-        rw.push(0x1a440, 0x1_5402_4209);
-        rw.push(0x0a599, 0x60_0040_0020);
-        rw.count
-    };
-
-    let main_sz = if p.is_hal300 {
-        n_main
-    } else {
-        ((n_main * 12) << 16) | n_main
-    };
-    put_u64(d, 0x040 + 0x700, p.desc_low_va + 0x040);
-    put_u32(d, 0x040 + 0x708, main_sz);
-
-    let n_alt = {
-        let mut rw = RegWriter::new(d, 0x760);
-        rw.push(0x10099, 0);
-        rw.push(0x10091, 0);
-        rw.push(0x0a5c1, 0);
-        rw.push(0x0a5c9, 0);
-        rw.count
-    };
-    let alt_sz = if p.is_hal300 {
-        n_alt
-    } else {
-        ((n_alt * 12) << 16) | n_alt
-    };
-    put_u64(d, 0x760 + 0x700, p.desc_low_va + 0x760);
-    put_u32(d, 0x760 + 0x708, alt_sz);
-
-    put_u64(d, 0xed8, p.preempt_va);
-    put_u64(d, 0xee0, p.cdm_end_va);
-    put_u64(d, 0xf08, 0x1_5402_4201);
-    put_u32(d, 0xf28, u32::MAX);
-    put_u64(d, 0xf40, p.stamp_va);
-    put_u64(d, 0xf48, p.stamp_va);
-    put_u32(d, 0xf50, p.stamp_val);
-    put_u32(d, 0xf54, p.qid);
-    put_u64(d, 0xf60, p.kick_id);
-    put_u64(d, 0xf8c, p.ts_start_va);
-    put_u64(d, 0xf94, p.ts_end_va);
-
-    if p.is_hal300 {
-        put_u64(d, 0xfcd, 1);
-    } else {
-        put_u16(d, 0xfb0, 0x1a);
-        put_u32(d, 0xfba, 0xe0a0_0001);
-        d[0xfc5] = 0x9f;
-    }
-}
-
 /// Encode Classic 27.2 (26B123 G16G & G15S) Compute work image (`0x1000`+ B)
 /// and `0x300`-byte microsequence (mirrored at `w[0x900..0xc00]` and written
 /// to `seq_out` when provided).
@@ -1176,91 +1017,6 @@ pub(crate) fn encode_classic_compute(
     }
 }
 
-/// Encode SKSM TA descriptor (0xa00 B, tag = 0).
-pub(crate) fn encode_sksm_ta(d: &mut [u8], p: &RenderEncodeParams<'_>) {
-    let r = p.pkt;
-    d[..0xa00].fill(0);
-
-    let tx = tile_count(r.width_px);
-    let ty = tile_count(r.height_px);
-    let mt_x = tx.div_ceil(4) as u64;
-    let mt_y = ty.div_ceil(4) as u64;
-    let pixels = ((r.width_px - 1) as u64) | (((r.height_px - 1) as u64) << 16);
-    let screen = ((tx - 1) as u64) | (((ty - 1) as u64) << 12);
-    let vdm_off = compact_va(r.vdm_ctrl_stream_base) & !3;
-    let (x_blocks, y_blocks) = if p.is_hal300 {
-        (
-            (3 * mt_x) | ((2 * mt_x) << 10) | (mt_x << 20),
-            (3 * mt_y) | ((2 * mt_y) << 10) | (mt_y << 20),
-        )
-    } else {
-        (
-            (3 * mt_x) | ((2 * mt_x) << 9) | (mt_x << 18),
-            (3 * mt_y) | ((2 * mt_y) << 9) | (mt_y << 18),
-        )
-    };
-
-    put_u32(d, 0x000, 0);
-    put_u64(d, 0x004, p.ta_kick_id * 2 + 1);
-    put_u32(d, 0x00c, p.context_id);
-
-    let n = {
-        let mut rw = RegWriter::new(d, 0x060);
-        if !p.is_hal300 {
-            rw.push(0x01748, 1);
-        }
-        rw.push(0x1c880, vdm_off);
-        rw.push(0x10121, r.ppp_ctrl);
-        rw.push(0x10139, r.ppp_multisamplectl);
-        rw.push(
-            0x10131,
-            if p.is_hal300 {
-                0x88
-            } else {
-                r.ppp_multisamplectl
-            },
-        );
-        rw.push(0x10129, pixels);
-        rw.push(0x101b9, screen);
-        rw.push(0x1c069, x_blocks);
-        rw.push(0x1c071, y_blocks);
-        if p.is_hal300 {
-            rw.push(0x1ca50, screen);
-            rw.push(0x1ca70, x_blocks);
-            rw.push(0x1ca78, y_blocks);
-            rw.push(0x1c898, 0x700);
-            rw.push(0x1c898, 0x701);
-        } else {
-            rw.push(0x1c898, 0);
-            rw.push(0x1c898, 1);
-            rw.push(0x01740, 1);
-        }
-        rw.count
-    };
-
-    put_u16(d, 0x038, (if n > 2 { n - 2 } else { n }) as u16);
-    put_u16(d, 0x03a, n as u16);
-    put_u16(d, 0x03c, n as u16);
-    put_u64(d, 0x760, p.ta_desc_low_va + 0x060);
-    put_u32(d, 0x768, if p.is_hal300 { n } else { ((n * 12) << 16) | n });
-
-    put_u32(d, 0x79c, p.frag_qid);
-    put_u32(d, 0x7a0, p.frag_stamp_val);
-    put_u64(d, 0x7a8, p.frag_kick_id & 0x00ff_ffff_ffff);
-    if p.is_hal300 {
-        put_u64(d, 0x85e, 0x701);
-    }
-    put_u32(d, 0x876, u32::MAX);
-    put_u64(d, 0x8a6, p.ta_stamp_va);
-    put_u64(d, 0x8ae, p.ta_stamp_va);
-    put_u32(d, 0x8b6, p.ta_stamp_val);
-    put_u32(d, 0x8ba, p.ta_qid);
-    put_u64(d, 0x8c6, p.ta_kick_id & 0x00ff_ffff_ffff);
-    put_u64(d, 0x8fe, p.ts_ta_start_va);
-    put_u64(d, 0x906, p.ts_ta_end_va);
-    d[if p.is_hal300 { 0x936 } else { 0x93c }] = 1;
-}
-
 /// ISP background-object value of a render packet: `isp_bgobjvals` as given when it sets any of
 /// bits 31:8, else its stencil clear value (bits 7:0) with the default upper bits 0x300.
 #[inline]
@@ -1271,129 +1027,6 @@ pub(crate) fn isp_bgobjvals(pkt: &uapi::drm_aurora_pkt_render) -> u32 {
     } else {
         0x300 | (v & 0xff)
     }
-}
-
-/// Encode SKSM Fragment descriptor (0x2240 B, tag = 1).
-pub(crate) fn encode_sksm_frag(d: &mut [u8], p: &RenderEncodeParams<'_>) {
-    let r = p.pkt;
-    d[..0x2240].fill(0);
-
-    let tx = tile_count(r.width_px);
-    let ty = tile_count(r.height_px);
-    let screen = ((tx - 1) as u64) | (((ty - 1) as u64) << 12);
-    let bg_va = p.usc_exec_base + r.bg.usc_offset as u64;
-    let eot_va = p.usc_exec_base + r.eot.usc_offset as u64;
-    let pbg_va = p.usc_exec_base + r.partial_bg.usc_offset as u64;
-    let peot_va = p.usc_exec_base + r.partial_eot.usc_offset as u64;
-
-    put_u32(d, 0x000, 1);
-    put_u64(d, 0x004, p.frag_kick_id * 2);
-    put_u32(d, 0x00c, p.context_id);
-    put_u64(d, 0x048, r.ppp_multisamplectl);
-    put_u32(d, 0x050, r.samples.max(1) as u32);
-    put_u32(d, 0x078, tx * ty);
-
-    let n = {
-        let mut rw = RegWriter::new(d, 0x0a0);
-        if !p.is_hal300 {
-            rw.push(0x01739, 1);
-        }
-        rw.push(0x15369, r.bg.rsrc_spec);
-        rw.push(0x15371, bg_va);
-        rw.push(0x15379, r.eot.rsrc_spec);
-        rw.push(0x15381, eot_va);
-        if p.is_hal300 {
-            rw.push(0x153b1, r.eot.rsrc_spec << 32);
-            rw.push(0x153b9, eot_va);
-        }
-        if !p.is_hal300 {
-            rw.push(0x15109, r.isp_scissor_base & !3);
-            rw.push(0x15101, r.isp_dbias_base & !3);
-        }
-        rw.push(0x15131, r.isp_merge_upper_x as u64);
-        rw.push(0x15139, r.isp_merge_upper_y as u64);
-        rw.push(0x15211, ((r.height_px as u64) << 32) | (r.width_px as u64));
-        rw.push(0x15311, r.isp_oclqry_base & !15);
-        rw.push(0x15319, r.zls_ctrl);
-        rw.push(0x15321, r.isp_zls_pixels as u64);
-        rw.push(0x15301, r.depth_clear_value as u64);
-        rw.push(0x15309, ((r.isp_bgobjvals & 0xff) as u64) | 0x300);
-        rw.push(0x15349, 0x0404_0404);
-        rw.push(0x15329, r.depth_base);
-        rw.push(0x15331, r.depth_base);
-        rw.push(0x15339, r.stencil_base);
-        rw.push(0x15341, r.stencil_base);
-        rw.push(0x15401, r.depth_stride_bytes as u64);
-        rw.push(0x15409, r.stencil_stride_bytes as u64);
-        rw.push(0x10019, r.ppp_multisamplectl);
-
-        if p.is_hal300 {
-            rw.push(0x16471, screen);
-            rw.push(0x16138, 0x8860);
-            let ts = 0x20_0003_6011 | (((tx - 1) as u64) << 42) | (((ty - 1) as u64) << 52);
-            rw.push(0x16068, ts);
-            rw.push(0x160a8, 0x20);
-            rw.push(0x16068, 0x40000);
-        } else {
-            rw.push(0x100d9, screen);
-            rw.push(0x100b8, 0x8860);
-            let ts = 0x20_0003_717f | (((tx - 1) as u64) << 44) | (((ty - 1) as u64) << 53);
-            rw.push(0x16068, ts);
-            rw.push(0x16020, 1);
-            rw.push(0x16020, 0);
-            rw.push(0x16068, 0x40000);
-            rw.push(0x01731, 1);
-        }
-        rw.count
-    };
-
-    put_u16(d, 0x080, (if n > 4 { n - 4 } else { n }) as u16);
-    put_u16(d, 0x082, (if n > 2 { n - 2 } else { n }) as u16);
-    put_u16(d, 0x084, (if n > 2 { n - 2 } else { n }) as u16);
-    put_u16(d, 0x088, n as u16);
-    put_u64(d, 0x0a0 + 0x700, p.frag_desc_low_va + 0x0a0);
-    put_u32(
-        d,
-        0x0a0 + 0x708,
-        if p.is_hal300 { n } else { ((n * 12) << 16) | n },
-    );
-
-    put_u64(d, 0x1d20, r.isp_dbias_base & !3);
-    put_u64(d, 0x1d30, r.isp_scissor_base & !3);
-    put_u64(d, 0x1d40, r.isp_oclqry_base & !15);
-    put_u64(d, 0x1e78, r.bg.rsrc_spec);
-    put_u64(d, 0x1e80, bg_va);
-    put_u64(d, 0x1ea8, r.partial_bg.rsrc_spec);
-    put_u64(d, 0x1eb0, pbg_va);
-    put_u64(d, 0x1eb8, r.zls_ctrl);
-    put_u32(d, 0x1ec0, 0x0404_0404);
-    put_u64(d, 0x1ec8, r.depth_base);
-    put_u64(d, 0x1ed0, r.depth_stride_bytes as u64);
-    put_u64(d, 0x1ed8, r.depth_comp_stride_bytes as u64);
-    put_u64(d, 0x1ef0, r.depth_comp_base);
-    put_u64(d, 0x1ef8, r.stencil_base);
-    put_u64(d, 0x1f00, r.stencil_stride_bytes as u64);
-    put_u64(d, 0x1f08, r.stencil_comp_stride_bytes as u64);
-    put_u64(d, 0x1f20, r.stencil_comp_base);
-    put_u32(d, 0x1f48, r.width_px);
-    put_u32(d, 0x1f4c, r.height_px);
-    put_u64(d, 0x1f50, 0x10_0000);
-    put_u64(d, 0x1f74, r.eot.rsrc_spec << 32);
-    put_u64(d, 0x1f7c, eot_va);
-    put_u64(d, 0x1f94, r.partial_eot.rsrc_spec << 32);
-    put_u64(d, 0x1f9c, peot_va);
-    put_u32(d, 0x1fa8, r.depth_clear_value);
-    put_u32(d, 0x1fb0, r.sample_size_bytes as u32);
-
-    put_u32(d, 0x2110, u32::MAX);
-    put_u64(d, 0x2140, p.frag_stamp_va);
-    put_u64(d, 0x2148, p.frag_stamp_va);
-    put_u32(d, 0x2150, p.frag_stamp_val);
-    put_u32(d, 0x2154, p.frag_qid);
-    put_u64(d, 0x2160, p.frag_kick_id & 0x00ff_ffff_ffff);
-    put_u64(d, 0x2198, p.ts_frag_start_va);
-    put_u64(d, 0x21a0, p.ts_frag_end_va);
-    d[if p.is_hal300 { 0x21d0 } else { 0x21d6 }] = 1;
 }
 
 #[derive(Copy, Clone, Default)]
@@ -1439,12 +1072,6 @@ pub(crate) struct ClassicPassRefs {
 
 #[derive(Copy, Clone, Default)]
 pub(crate) struct ClassicGeometry {
-    pub(crate) tx: u32,
-    pub(crate) ty: u32,
-    pub(crate) bx: u32,
-    pub(crate) by: u32,
-    pub(crate) sx: u32,
-    pub(crate) sy: u32,
     pub(crate) pixels: u32,
     pub(crate) screen: u32,
     pub(crate) blocks: u32,
@@ -1531,12 +1158,6 @@ impl ClassicGeometry {
             | (((utile_config & 0xf000) as u64) << 28);
 
         Self {
-            tx,
-            ty,
-            bx,
-            by,
-            sx,
-            sy,
             pixels: w.wrapping_sub(1) | (h.wrapping_sub(1) << 16),
             screen: tx.wrapping_sub(1) | (ty.wrapping_sub(1) << 12),
             blocks: bx * by,
@@ -2290,141 +1911,6 @@ pub(crate) fn encode_classic_fs_v26(
     }
 }
 
-/// Encode Classic 27.2 TA descriptor (0x940 B) + microsequence (0x300 B).
-pub(crate) fn encode_classic_ta(w: &mut [u8], seq: &mut [u8], p: &RenderEncodeParams<'_>) {
-    let r = p.pkt;
-    w[..0x940].fill(0);
-    seq[..0x300].fill(0);
-
-    let tx = tile_count(r.width_px);
-    let ty = tile_count(r.height_px);
-    let screen = ((tx - 1) as u64) | (((ty - 1) as u64) << 12);
-
-    put_u32(w, 0x000, 0);
-    put_u32(w, 0x00c, p.context_id);
-    let n = {
-        let mut rw = RegWriter::new(w, 0x040);
-        rw.push(0x1c880, compact_va(r.vdm_ctrl_stream_base) & !3);
-        rw.push(0x10121, 2 | (r.ppp_ctrl & 0x201));
-        rw.push(0x10139, r.ppp_multisamplectl);
-        rw.push(0x10131, 0x88);
-        rw.push(
-            0x10129,
-            ((r.width_px - 1) as u64) | (((r.height_px - 1) as u64) << 16),
-        );
-        rw.push(0x101b9, screen);
-        rw.push(0x12099, 0x1c);
-        rw.push(0x101e1, 0x1c);
-        rw.count
-    };
-
-    put_u64(w, 0x740, p.ta_desc_low_va + 0x040);
-    put_u16(w, 0x748, n as u16);
-    put_u16(w, 0x74a, (n * 12) as u16);
-    put_u64(w, 0x770, p.ta_seq_fw_va);
-    put_u32(w, 0x778, 0x300);
-    put_u32(w, 0x77c, p.frag_event_slot);
-    put_u32(w, 0x780, p.ta_stamp_val);
-    put_u64(w, 0x878, p.ta_stamp_va);
-    put_u64(w, 0x880, p.ta_stamp_va);
-    put_u32(w, 0x888, p.ta_stamp_val);
-    put_u32(w, 0x88c, p.ta_event_slot);
-    put_u32(w, 0x894, 1);
-    put_u64(w, 0x917, 1);
-
-    put_u32(seq, 0x000, 5);
-    put_u64(seq, 0x014, p.ta_desc_fw_va + 0x040);
-    put_u32(seq, 0x044, p.context_id);
-    put_u32(seq, 0x048, 1);
-    put_u32(seq, 0x1cc, 0x8000_0003);
-    put_u32(seq, 0x218, 1);
-    put_u32(seq, 0x21c, 3);
-    put_u32(seq, 0x268, 6);
-    put_u64(seq, 0x268 + 0x48, p.ta_stamp_va);
-    put_u32(seq, 0x268 + 0x50, p.ta_stamp_val);
-    put_u64(seq, 0x268 + 0x85, p.ta_desc_fw_va + 0x91f);
-    put_u32(seq, 0x2fc, 0x4000_0002);
-}
-
-/// Encode Classic 27.2 Fragment descriptor (0xca0 B) + microsequence (0x340 B).
-pub(crate) fn encode_classic_fs(w: &mut [u8], seq: &mut [u8], p: &RenderEncodeParams<'_>) {
-    let r = p.pkt;
-    w[..0xca0].fill(0);
-    seq[..0x340].fill(0);
-
-    let tx = tile_count(r.width_px);
-    let ty = tile_count(r.height_px);
-    let screen = ((tx - 1) as u64) | (((ty - 1) as u64) << 12);
-    let bg_va = p.usc_exec_base + r.bg.usc_offset as u64;
-    let eot_va = p.usc_exec_base + r.eot.usc_offset as u64;
-
-    put_u32(w, 0x000, 1);
-    put_u32(w, 0x00c, p.context_id);
-    put_u64(w, 0x014, p.frag_seq_fw_va);
-    put_u32(w, 0x01c, 0x340);
-    put_u32(w, 0x048, 0x88);
-    put_u32(w, 0x050, 1);
-    put_u32(w, 0x068, r.isp_merge_upper_x as u32);
-    put_u32(w, 0x06c, r.isp_merge_upper_y as u32);
-    put_u32(w, 0x078, tx * ty);
-
-    let n = {
-        let mut rw = RegWriter::new(w, 0x080);
-        rw.push(0x15379, r.eot.rsrc_spec);
-        rw.push(0x15381, eot_va);
-        rw.push(0x15369, r.bg.rsrc_spec);
-        rw.push(0x15371, bg_va);
-        rw.push(0x10019, r.ppp_multisamplectl);
-        rw.push(0x100d9, screen);
-        rw.push(0x15109, r.isp_scissor_base & !3);
-        rw.push(0x15101, r.isp_dbias_base & !3);
-        rw.push(0x15211, ((r.height_px as u64) << 32) | (r.width_px as u64));
-        rw.push(0x15319, r.zls_ctrl);
-        rw.push(0x15329, r.depth_base);
-        rw.push(0x15339, r.stencil_base);
-        rw.push(0x120a1, 0x1c);
-        rw.push(0x101e9, 0x1c);
-        rw.count
-    };
-
-    put_u64(w, 0x780, p.frag_desc_low_va + 0x080);
-    put_u16(w, 0x788, n as u16);
-    put_u16(w, 0x78a, (n * 12) as u16);
-    put_u64(w, 0x7a0, r.isp_dbias_base & !3);
-    put_u64(w, 0x7b0, r.isp_scissor_base & !3);
-    put_u64(w, 0x7c0, r.isp_oclqry_base & !15);
-    put_u64(w, 0x8f8, r.bg.rsrc_spec);
-    put_u64(w, 0x900, bg_va);
-    put_u64(w, 0x938, r.zls_ctrl);
-    put_u64(w, 0x940, 0x0404_0404);
-    put_u64(w, 0x948, r.depth_base);
-    put_u64(w, 0x978, r.stencil_base);
-    put_u64(w, 0x9f4, r.eot.rsrc_spec);
-    put_u64(w, 0x9fc, eot_va);
-
-    put_u64(w, 0xbc0, p.frag_stamp_va);
-    put_u64(w, 0xbc8, p.frag_stamp_va);
-    put_u32(w, 0xbd0, p.frag_stamp_val);
-    put_u32(w, 0xbd4, p.frag_event_slot);
-    put_u32(w, 0xbdc, 1);
-    put_u64(w, 0xc5f, 1);
-    w[0xc8b] = 1;
-
-    put_u32(seq, 0x000, 7);
-    put_u64(seq, 0x014, p.frag_desc_fw_va + 0x080);
-    put_u32(seq, 0x05c, p.context_id);
-    put_u32(seq, 0x060, 1);
-    put_u32(seq, 0x1e4, 0x8000_0003);
-    put_u32(seq, 0x230, 1);
-    put_u32(seq, 0x234, 3);
-    put_u32(seq, 0x280, 8);
-    put_u64(seq, 0x280 + 0x0c, p.frag_stamp_va);
-    put_u32(seq, 0x280 + 0x14, p.frag_stamp_val);
-    put_u64(seq, 0x280 + 0xa5, p.frag_desc_fw_va + 0xc67);
-    put_u32(seq, 0x280 + 0xad, p.frag_event_slot);
-    put_u32(seq, 0x334, 0x4000_0002);
-}
-
 /* =========================================================================
  * Wire-Exact SKSM Render (TA + Fragment) Encoders (G17P HAL200 & M5 HAL300)
  * ========================================================================= */
@@ -2758,7 +2244,6 @@ pub(crate) struct SksmRenderArgs<'a> {
     pub(crate) num_clusters: u32,
     pub(crate) fragment_busy: bool,
     pub(crate) work_state_word: u32,
-    pub(crate) force_fs_notify: bool,
 }
 
 struct SksmRenderPassDerived {

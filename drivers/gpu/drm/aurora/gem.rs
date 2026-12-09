@@ -3,8 +3,6 @@
 //! Aurora GEM shmem buffer objects, accurate memory accounting (fixing
 //! internal-BO underflow), userptr pinning, and RO mmap ACL enforcement.
 
-#![allow(dead_code)]
-
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use kernel::bindings;
 use kernel::drm::gem::{self, shmem, BaseObject, IntoGEMObject};

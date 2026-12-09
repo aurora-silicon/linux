@@ -3,8 +3,6 @@
 //! Data-driven Apple Silicon GPU chip specifications (M1–M6 + A18 Pro),
 //! live SGX MMIO topology discovery, DT OPP loading, and lockless GPU clock.
 
-#![allow(dead_code)]
-
 use crate::regs;
 use crate::shim;
 use kernel::bindings;
@@ -79,19 +77,6 @@ pub(crate) const CHIP_F_REFINE_BY_HW_ID: u32 = 1 << 19;
 pub(crate) const CHIP_F_M5_COMPUTE_RESOURCES: u32 = 1 << 20;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum DoorbellKind {
-    Mailbox,
-    HostPort,
-    KsmfeDirect,
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum TvbMode {
-    Legacy,
-    Uma,
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum UatMode {
     PplHandoff,
     PublishedRoots,
@@ -135,14 +120,11 @@ pub(crate) struct MmioProfile {
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct ChipSpec {
     pub(crate) name: &'static str,
-    pub(crate) compatible: &'static str,
     pub(crate) chip_id: u32,
     pub(crate) gpu_gen: u32,
     pub(crate) gpu_variant: u32,
     pub(crate) hal_gen: u32,
     pub(crate) sched_tier: u32,
-    pub(crate) doorbell_kind: DoorbellKind,
-    pub(crate) tvb_mode: TvbMode,
     pub(crate) uat_mode: UatMode,
     pub(crate) classic_abi: ClassicWireAbi,
     pub(crate) host_block: HostBlockMode,
@@ -151,7 +133,6 @@ pub(crate) struct ChipSpec {
     pub(crate) oas_bits: u8,
     pub(crate) first_user_asid: u32,
     pub(crate) last_user_asid: u32,
-    pub(crate) max_qids: u32,
     pub(crate) max_tile_buffer_bytes: u32,
     pub(crate) max_mesh_workgroups: u32,
     pub(crate) max_power_budget: u32,
@@ -162,10 +143,6 @@ pub(crate) struct ChipSpec {
     pub(crate) fw_host_va_base: u64,
     pub(crate) sparse_ro_offset: u64,
     pub(crate) secondary_root_offset: u64,
-    pub(crate) hostport_tag_base: u64,
-    pub(crate) hostport_qid_shift: u32,
-    pub(crate) ksmfe_kick_base: usize,
-    pub(crate) kick_validate_off: usize,
     pub(crate) default_sgx_phys: u64,
     pub(crate) mmio: &'static MmioProfile,
     pub(crate) aon_ptd_records: &'static [[u32; 3]],
@@ -689,7 +666,6 @@ static AON_PTD_G17D: [[u32; 3]; 6] = [
 
 const fn classic_39(
     name: &'static str,
-    compatible: &'static str,
     chip_id: u32,
     gpu_gen: u32,
     variant: char,
@@ -700,14 +676,11 @@ const fn classic_39(
 ) -> ChipSpec {
     ChipSpec {
         name,
-        compatible,
         chip_id,
         gpu_gen,
         gpu_variant: variant as u32,
         hal_gen: 100,
         sched_tier: TIER_CLASSIC,
-        doorbell_kind: DoorbellKind::Mailbox,
-        tvb_mode: TvbMode::Legacy,
         uat_mode: UatMode::PplHandoff,
         classic_abi: ClassicWireAbi::G15,
         host_block: HostBlockMode::Standard13,
@@ -716,7 +689,6 @@ const fn classic_39(
         oas_bits,
         first_user_asid: 1,
         last_user_asid: 63,
-        max_qids: 0,
         max_tile_buffer_bytes: 32768,
         max_mesh_workgroups: 0,
         max_power_budget: 0,
@@ -727,10 +699,6 @@ const fn classic_39(
         fw_host_va_base: HOST_VA_39BIT,
         sparse_ro_offset: 0,
         secondary_root_offset: 0,
-        hostport_tag_base: 0,
-        hostport_qid_shift: 0,
-        ksmfe_kick_base: 0,
-        kick_validate_off: 0,
         default_sgx_phys,
         mmio,
         aon_ptd_records: &AON_PTD_EMPTY,
@@ -740,7 +708,6 @@ const fn classic_39(
 #[allow(clippy::too_many_arguments)]
 const fn classic_42(
     name: &'static str,
-    compatible: &'static str,
     chip_id: u32,
     gpu_gen: u32,
     variant: char,
@@ -754,14 +721,11 @@ const fn classic_42(
 ) -> ChipSpec {
     ChipSpec {
         name,
-        compatible,
         chip_id,
         gpu_gen,
         gpu_variant: variant as u32,
         hal_gen,
         sched_tier: TIER_CLASSIC,
-        doorbell_kind: DoorbellKind::Mailbox,
-        tvb_mode: TvbMode::Uma,
         uat_mode: UatMode::PplHandoff,
         classic_abi,
         host_block,
@@ -774,7 +738,6 @@ const fn classic_42(
         oas_bits: 42,
         first_user_asid: 1,
         last_user_asid: 63,
-        max_qids: 0,
         max_tile_buffer_bytes: max_tile,
         max_mesh_workgroups: 1024,
         max_power_budget: 0,
@@ -785,10 +748,6 @@ const fn classic_42(
         fw_host_va_base: HOST_VA_42BIT,
         sparse_ro_offset: 0,
         secondary_root_offset: 0,
-        hostport_tag_base: 0,
-        hostport_qid_shift: 0,
-        ksmfe_kick_base: 0,
-        kick_validate_off: 0,
         default_sgx_phys,
         mmio,
         aon_ptd_records: &AON_PTD_EMPTY,
@@ -798,7 +757,6 @@ const fn classic_42(
 #[allow(clippy::too_many_arguments)]
 const fn sksm_spec(
     name: &'static str,
-    compatible: &'static str,
     chip_id: u32,
     gpu_gen: u32,
     variant: char,
@@ -809,8 +767,6 @@ const fn sksm_spec(
     last_asid: u32,
     sparse_ro: u64,
     sec_root_off: u64,
-    tag_base: u64,
-    qid_shift: u32,
     max_power_budget: u32,
     default_sgx_phys: u64,
     mmio: &'static MmioProfile,
@@ -819,18 +775,11 @@ const fn sksm_spec(
     let is_hal400 = hal_gen >= 400;
     ChipSpec {
         name,
-        compatible,
         chip_id,
         gpu_gen,
         gpu_variant: variant as u32,
         hal_gen,
         sched_tier,
-        doorbell_kind: if is_hal400 {
-            DoorbellKind::KsmfeDirect
-        } else {
-            DoorbellKind::HostPort
-        },
-        tvb_mode: TvbMode::Uma,
         uat_mode: if is_hal400 {
             UatMode::NoPeerRoots
         } else {
@@ -843,7 +792,6 @@ const fn sksm_spec(
         oas_bits: 42,
         first_user_asid: first_asid,
         last_user_asid: last_asid,
-        max_qids: MAX_QIDS,
         max_tile_buffer_bytes: 65536,
         max_mesh_workgroups: if hal_gen >= 300 { 2048 } else { 1024 },
         max_power_budget,
@@ -854,18 +802,6 @@ const fn sksm_spec(
         fw_host_va_base: HOST_VA_42BIT,
         sparse_ro_offset: sparse_ro,
         secondary_root_offset: sec_root_off,
-        hostport_tag_base: tag_base,
-        hostport_qid_shift: qid_shift,
-        ksmfe_kick_base: if is_hal400 {
-            regs::SKSM_HAL400_KICK_BASE
-        } else {
-            0
-        },
-        kick_validate_off: if is_hal400 {
-            regs::SKSM_HAL400_VALIDATE_OFF
-        } else {
-            regs::KSM_REG_RUN_SET_LO
-        },
         default_sgx_phys,
         mmio,
         aon_ptd_records,
@@ -875,7 +811,6 @@ const fn sksm_spec(
 pub(crate) static CHIPS: [ChipSpec; 20] = [
     classic_39(
         "Apple G13G (M1)",
-        "apple,agx-t8103",
         0x8103,
         13,
         'G',
@@ -886,7 +821,6 @@ pub(crate) static CHIPS: [ChipSpec; 20] = [
     ),
     classic_39(
         "Apple G13S (M1 Pro)",
-        "apple,agx-t6000",
         0x6000,
         13,
         'S',
@@ -897,7 +831,6 @@ pub(crate) static CHIPS: [ChipSpec; 20] = [
     ),
     classic_39(
         "Apple G13C (M1 Max)",
-        "apple,agx-t6001",
         0x6001,
         13,
         'C',
@@ -908,7 +841,6 @@ pub(crate) static CHIPS: [ChipSpec; 20] = [
     ),
     classic_39(
         "Apple G13D (M1 Ultra)",
-        "apple,agx-t6002",
         0x6002,
         13,
         'D',
@@ -919,7 +851,6 @@ pub(crate) static CHIPS: [ChipSpec; 20] = [
     ),
     classic_39(
         "Apple G14G (M2)",
-        "apple,agx-t8112",
         0x8112,
         14,
         'G',
@@ -930,7 +861,6 @@ pub(crate) static CHIPS: [ChipSpec; 20] = [
     ),
     classic_39(
         "Apple G14S (M2 Pro)",
-        "apple,agx-t6020",
         0x6020,
         14,
         'S',
@@ -941,7 +871,6 @@ pub(crate) static CHIPS: [ChipSpec; 20] = [
     ),
     classic_39(
         "Apple G14C (M2 Max)",
-        "apple,agx-t6021",
         0x6021,
         14,
         'C',
@@ -952,7 +881,6 @@ pub(crate) static CHIPS: [ChipSpec; 20] = [
     ),
     classic_39(
         "Apple G14D (M2 Ultra)",
-        "apple,agx-t6022",
         0x6022,
         14,
         'D',
@@ -963,7 +891,6 @@ pub(crate) static CHIPS: [ChipSpec; 20] = [
     ),
     classic_42(
         "Apple G15G (M3)",
-        "apple,agx-t8122",
         0x8122,
         15,
         'G',
@@ -977,7 +904,6 @@ pub(crate) static CHIPS: [ChipSpec; 20] = [
     ),
     classic_42(
         "Apple G15S (M3 Pro)",
-        "apple,agx-t6030",
         0x6030,
         15,
         'S',
@@ -991,7 +917,6 @@ pub(crate) static CHIPS: [ChipSpec; 20] = [
     ),
     classic_42(
         "Apple G15C (M3 Max)",
-        "apple,agx-t6031",
         0x6031,
         15,
         'C',
@@ -1005,7 +930,6 @@ pub(crate) static CHIPS: [ChipSpec; 20] = [
     ),
     classic_42(
         "Apple G16G (M4)",
-        "apple,agx-t8132",
         0x8132,
         16,
         'G',
@@ -1019,7 +943,6 @@ pub(crate) static CHIPS: [ChipSpec; 20] = [
     ),
     sksm_spec(
         "Apple G16S (M4 Pro)",
-        "apple,agx-t6040",
         0x6040,
         16,
         'S',
@@ -1030,8 +953,6 @@ pub(crate) static CHIPS: [ChipSpec; 20] = [
         62,
         0,
         0,
-        regs::SKSM_TAG_HAL200,
-        regs::SKSM_SHIFT_HAL200,
         0,
         0x02_8800_0000,
         &MMIO_PROFILE_G16S,
@@ -1039,7 +960,6 @@ pub(crate) static CHIPS: [ChipSpec; 20] = [
     ),
     sksm_spec(
         "Apple G16C (M4 Max)",
-        "apple,agx-t6041",
         0x6041,
         16,
         'C',
@@ -1050,8 +970,6 @@ pub(crate) static CHIPS: [ChipSpec; 20] = [
         62,
         0,
         0,
-        regs::SKSM_TAG_HAL200,
-        regs::SKSM_SHIFT_HAL200,
         0,
         0x02_8800_0000,
         &MMIO_PROFILE_G16C,
@@ -1059,7 +977,6 @@ pub(crate) static CHIPS: [ChipSpec; 20] = [
     ),
     sksm_spec(
         "Apple G17P (A18 Pro)",
-        "apple,agx-t8140",
         0x8140,
         17,
         'P',
@@ -1075,8 +992,6 @@ pub(crate) static CHIPS: [ChipSpec; 20] = [
         62,
         0,
         0x40000,
-        regs::SKSM_TAG_HAL200,
-        regs::SKSM_SHIFT_HAL200,
         0,
         0x04_8000_0000,
         &MMIO_PROFILE_G17P,
@@ -1084,7 +999,6 @@ pub(crate) static CHIPS: [ChipSpec; 20] = [
     ),
     sksm_spec(
         "Apple G17G (M5)",
-        "apple,agx-t8142",
         0x8142,
         17,
         'G',
@@ -1102,8 +1016,6 @@ pub(crate) static CHIPS: [ChipSpec; 20] = [
         62,
         SPARSE_RO_OFFSET_G17,
         0x40000,
-        regs::SKSM_TAG_HAL300_G,
-        regs::SKSM_SHIFT_HAL300,
         0x0001_8244,
         0x05_8000_0000,
         &MMIO_PROFILE_G17G,
@@ -1111,7 +1023,6 @@ pub(crate) static CHIPS: [ChipSpec; 20] = [
     ),
     sksm_spec(
         "Apple G17S (M5 Pro)",
-        "apple,agx-g17s",
         0x6050,
         17,
         'S',
@@ -1133,8 +1044,6 @@ pub(crate) static CHIPS: [ChipSpec; 20] = [
         62,
         SPARSE_RO_OFFSET_G17,
         0x40000,
-        regs::SKSM_TAG_HAL300_X,
-        regs::SKSM_SHIFT_HAL300,
         0x0001_8244,
         0x23_0000_0000,
         &MMIO_PROFILE_G17S,
@@ -1142,7 +1051,6 @@ pub(crate) static CHIPS: [ChipSpec; 20] = [
     ),
     sksm_spec(
         "Apple G17C (M5 Max)",
-        "apple,agx-g17c",
         0x6051,
         17,
         'C',
@@ -1163,8 +1071,6 @@ pub(crate) static CHIPS: [ChipSpec; 20] = [
         62,
         SPARSE_RO_OFFSET_G17,
         0x40000,
-        regs::SKSM_TAG_HAL300_X,
-        regs::SKSM_SHIFT_HAL300,
         0x0002_fe02,
         0x23_0000_0000,
         &MMIO_PROFILE_G17C,
@@ -1172,7 +1078,6 @@ pub(crate) static CHIPS: [ChipSpec; 20] = [
     ),
     sksm_spec(
         "Apple G17D (M5 Ultra)",
-        "apple,agx-g17d",
         0x6052,
         17,
         'D',
@@ -1193,8 +1098,6 @@ pub(crate) static CHIPS: [ChipSpec; 20] = [
         62,
         SPARSE_RO_OFFSET_G17,
         0x40000,
-        regs::SKSM_TAG_HAL300_X,
-        regs::SKSM_SHIFT_HAL300,
         0x0006_0000,
         0x23_0000_0000,
         &MMIO_PROFILE_G17D,
@@ -1202,7 +1105,6 @@ pub(crate) static CHIPS: [ChipSpec; 20] = [
     ),
     sksm_spec(
         "Apple G18G (M6)",
-        "apple,agx-t8152",
         0x8152,
         18,
         'G',
@@ -1219,8 +1121,6 @@ pub(crate) static CHIPS: [ChipSpec; 20] = [
         63,
         SPARSE_RO_OFFSET_G17,
         0x40000,
-        0,
-        0,
         0x0001_8244,
         0x05_8000_0000,
         &MMIO_PROFILE_G18G,

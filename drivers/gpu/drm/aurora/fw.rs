@@ -3,8 +3,6 @@
 //! Firmware memory pool, RTKit dual-ASC / Classic 27.2 boot runtime,
 //! direct lockless doorbell submission, and hard-IRQ event retirement.
 
-#![allow(dead_code)]
-
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use kernel::bindings;
@@ -18,11 +16,10 @@ use crate::abi::{
     self, put_u32, put_u64, AbiProfile, FwDevctlRec, FwEventRecord, FwRingState, SksmWorkSlot,
 };
 use crate::chip::{
-    ChipSpec, DoorbellKind, HostBlockMode, OppTable, Topology, UatMode, CHIP_F_AXI2AF,
-    CHIP_F_DUAL_ASC, CHIP_F_FABRIC_BRIDGE, CHIP_F_M5_FW_PREP, CHIP_F_SKSM_AWAIT_ACK, MAX_QIDS,
-    PAGE_SIZE,
+    ChipSpec, HostBlockMode, OppTable, Topology, UatMode, CHIP_F_AXI2AF, CHIP_F_DUAL_ASC,
+    CHIP_F_FABRIC_BRIDGE, CHIP_F_M5_FW_PREP, CHIP_F_SKSM_AWAIT_ACK, MAX_QIDS, PAGE_SIZE,
 };
-use crate::fence::{FlushIdPool, StampSlot};
+use crate::fence::StampSlot;
 use crate::file::QuotaClaim;
 use crate::initdata::{self, FwBuf, InitData};
 use crate::regs;
@@ -32,10 +29,8 @@ use crate::uat::{
     Uat, PTE_FW_CACHED_RW, PTE_FW_SHARED_RW, PTE_GPU_FW_SHARED_RW, PTE_GPU_SHARED_RW,
 };
 
-const FW_INITDATA_MAGIC_PREFIX: u64 = 0x0081_0000_0000_0000;
 const FW_ADDR_LOW44_MASK: u64 = 0x0000_0fff_ffff_ffff;
 const CLASSIC_DOORBELL_PREFIX: u64 = 0x0083_0000_0000_0000;
-const CLASSIC_DEVCTL_INIT_DB: u64 = 0x0083_0000_0000_0011;
 const CLASSIC_DEVCTL_DB: u64 = 0x0084_0000_0000_0011;
 
 /* Classic 27.2 device-lifetime persistent compute pipe offsets (`0x5000` B scratch) */
@@ -398,7 +393,6 @@ pub(crate) fn classic_pipe_reclaimable(
 
 struct ClassicRenderPipePool {
     in_use: u32,
-    next_hint: u32,
     pipes: [Option<KBox<ClassicRenderPipe>>; CLASSIC_RENDER_MAX_PAIRS],
 }
 
@@ -473,7 +467,6 @@ pub(crate) struct FwObj {
     handle: *mut shim::FwMemHandle,
     pub(crate) cpu: *mut u8,
     pub(crate) pages: KVec<u64>,
-    pub(crate) dma: u64,
     pub(crate) gpu_va: u64,
     pub(crate) lower_va: u64,
     pub(crate) size: usize,
@@ -491,7 +484,6 @@ impl FwObj {
             cpu: self.cpu,
             pages_ptr: self.pages.as_ptr(),
             nr_pages: self.pages.len(),
-            dma: self.dma,
             gpu_va: self.gpu_va,
             size: self.size,
         }
@@ -638,7 +630,6 @@ impl FwPool {
         } else {
             shim::fw_alloc(self.dev, size).ok_or(ENOMEM)?
         };
-        let dma = pages.first().copied().unwrap_or(0);
         let gpu_va = {
             let mut g = self.inner.lock();
             if let Some(pos) = g.free_list.iter().position(|&(_, sz)| sz == size) {
@@ -668,7 +659,6 @@ impl FwPool {
             handle,
             cpu,
             pages,
-            dma,
             gpu_va,
             lower_va: 0,
             size,
@@ -913,7 +903,6 @@ struct OwnedInitData {
     _qos: Option<FwObj>,
     _zero_page: Option<FwObj>,
     _compute_sched: Option<FwObj>,
-    _stamp_page: FwObj,
     _pb_desc: Option<FwObj>,
     _page_pool_desc: Option<FwObj>,
     _comp_ring0: Option<FwObj>,
@@ -1071,8 +1060,6 @@ pub(crate) struct Firmware {
     qids: SpinLockIrq<QidPool>,
     qid_ts: [AtomicU64; MAX_QIDS as usize],
     #[pin]
-    flush_ids: FlushIdPool,
-    #[pin]
     killed_cookies: SpinLockIrq<KilledCookies>,
     #[pin]
     slots: SpinLockIrq<[Option<SlotEntry>; MAX_QIDS as usize]>,
@@ -1191,7 +1178,6 @@ impl Firmware {
                 classic_comp_pipes <- new_mutex!([const { None }; CLASSIC_COMP_MAX_PIPES]),
                 classic_render_pipes <- new_mutex!(ClassicRenderPipePool {
                     in_use: 0,
-                    next_hint: 0,
                     pipes: [const { None }; CLASSIC_RENDER_MAX_PAIRS],
                 }),
                 quarantined_classic_comp <- new_mutex!([const { None }; CLASSIC_COMP_MAX_PIPES]),
@@ -1242,7 +1228,6 @@ impl Firmware {
                     bitmap: [0; 2],
                 }),
                 qid_ts: [const { AtomicU64::new(0) }; MAX_QIDS as usize],
-                flush_ids <- FlushIdPool::new(),
                 killed_cookies <- new_spinlock_irq!(KilledCookies {
                     ring: [0u64; 64],
                     head: 0,
@@ -1308,7 +1293,6 @@ impl Firmware {
         let priv_cluster = self.pool.alloc(0x90000, PTE_FW_SHARED_RW)?;
         let hwdata_b = self.pool.alloc(0x8000, PTE_FW_SHARED_RW)?;
         let policy = self.pool.alloc(0x4000, PTE_FW_SHARED_RW)?;
-        let stamp_page = self.pool.alloc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW)?;
         let lower_uma = self.pool.alloc(0x8000, PTE_GPU_FW_SHARED_RW)?;
         let lower_param = self.pool.alloc(0x8000, PTE_GPU_FW_SHARED_RW)?;
 
@@ -1324,7 +1308,6 @@ impl Firmware {
             policy: policy.as_fw_buf(),
             qos: FwBuf::empty(),
             zero_page: FwBuf::empty(),
-            stamp_page: stamp_page.as_fw_buf(),
             pb_desc: FwBuf::empty(),
             page_pool_desc: FwBuf::empty(),
             comp_ring0: FwBuf::empty(),
@@ -1382,7 +1365,6 @@ impl Firmware {
             _qos: None,
             _zero_page: None,
             _compute_sched: None,
-            _stamp_page: stamp_page,
             _pb_desc: None,
             _page_pool_desc: None,
             _comp_ring0: None,
@@ -1415,9 +1397,6 @@ impl Firmware {
             put_u64(cs, 0x20, 0x0002_0000_0000_0000);
             put_u64(cs, 0x30, 0x0000_0000_ff00_0000);
         }
-        let stamp_page = self
-            .pool
-            .alloc_raw_wc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true)?;
         let pb_desc = self
             .pool
             .alloc_raw_wc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true)?;
@@ -1458,7 +1437,6 @@ impl Firmware {
             policy: policy.as_fw_buf(),
             qos: qos.as_fw_buf(),
             zero_page: zero_page.as_fw_buf(),
-            stamp_page: stamp_page.as_fw_buf(),
             pb_desc: pb_desc.as_fw_buf(),
             page_pool_desc: page_pool_desc.as_fw_buf(),
             comp_ring0: comp_ring0.as_fw_buf(),
@@ -1542,7 +1520,6 @@ impl Firmware {
             _qos: Some(qos),
             _zero_page: Some(zero_page),
             _compute_sched: Some(compute_sched),
-            _stamp_page: stamp_page,
             _pb_desc: Some(pb_desc),
             _page_pool_desc: Some(page_pool_desc),
             _comp_ring0: Some(comp_ring0),
@@ -2785,77 +2762,6 @@ impl Firmware {
         shim::dsb_sy();
     }
 
-    /// Register a KSM queue slot via SGX host-port mailbox MMIO (only on Mailbox-registration builds).
-    /// Refuses with EAGAIN if cores are power-gated (`SGX + 0xe01000 & 0xf == 0`) to never hang AXI.
-    pub(crate) fn sksm_register_ksm_queue(
-        &self,
-        qid: u32,
-        ring_low_va: u64,
-        dm: u32,
-        prio: u8,
-    ) -> Result {
-        if qid >= 128 || self.sgx_base.is_null() || self.sgx_size <= 0xe01004 {
-            return Err(EINVAL);
-        }
-        // SAFETY: bounds checked above (`self.sgx_size > 0xe01004`).
-        let core_pwr =
-            unsafe { core::ptr::read_volatile(self.sgx_base.add(0xe01000).cast::<u32>()) };
-        if (core_pwr & 0xf) == 0 {
-            return Err(EAGAIN);
-        }
-        const KSM_MAILBOX_TAG: usize = 0x4090;
-        const KSM_MAILBOX_DATA: usize = 0x4098;
-        const KSM_MAILBOX_FLAGS: u64 = (1 << 42) | (1 << 53);
-        const KSM_SLOT_DESCRIPTOR: u64 = 0x21008;
-        const KSM_SLOT_TIMESTAMP: u64 = 0x21020;
-        const KSM_SELECT: usize = 0x103a8;
-        const KSM_RUN_SET: usize = 0x21068;
-        const KSM_RUN_CLEAR: usize = 0x21078;
-        const KSM_RUNNING: [usize; 2] = [0x21038, 0x21040];
-
-        let term = (3u64 * (4 - u64::from(prio)) + 0x3fe).wrapping_shl(54);
-        let desc = (((dm as u64) + 1) << 60) | (ring_low_va & 0x0000_07ff_ffff_ffe0) | term;
-        let tag = |reg: u64| reg | KSM_MAILBOX_FLAGS | ((qid as u64) << 43);
-        let bit = 1u64 << (qid & 63);
-        let (low, high) = if qid < 64 { (bit, 0u64) } else { (0u64, bit) };
-        let running = KSM_RUNNING[usize::from(qid >= 64)];
-
-        let _tx = self.sksm_tx.lock();
-        // SAFETY: bounds checked above (`self.sgx_size > 0x21088`).
-        unsafe {
-            let rd64 = |off: usize| core::ptr::read_volatile(self.sgx_base.add(off).cast::<u64>());
-            let wr64 = |off: usize, val: u64| {
-                core::ptr::write_volatile(self.sgx_base.add(off).cast::<u64>(), val);
-            };
-            if rd64(running) & bit != 0 {
-                wr64(KSM_RUN_CLEAR + 8, high);
-                wr64(KSM_RUN_CLEAR, low);
-            }
-            wr64(KSM_MAILBOX_TAG, tag(KSM_SLOT_DESCRIPTOR));
-            wr64(KSM_MAILBOX_DATA, desc);
-            wr64(KSM_MAILBOX_TAG, tag(KSM_SLOT_TIMESTAMP));
-            let _ = rd64(KSM_MAILBOX_DATA);
-            wr64(KSM_MAILBOX_TAG, tag(KSM_SLOT_DESCRIPTOR));
-            let mut rb = rd64(KSM_MAILBOX_DATA);
-            if rb != desc {
-                wr64(KSM_SELECT, qid as u64);
-                wr64(KSM_SLOT_DESCRIPTOR as usize, desc);
-                rb = rd64(KSM_SLOT_DESCRIPTOR as usize);
-            }
-            if rb != desc {
-                return Err(EIO);
-            }
-            if rd64(running) & bit == 0 {
-                wr64(KSM_RUN_SET + 8, high);
-                wr64(KSM_RUN_SET, low);
-            }
-            wr64(KSM_MAILBOX_TAG, tag(KSM_SLOT_TIMESTAMP));
-            let _ = rd64(KSM_MAILBOX_DATA);
-        }
-        shim::dsb_sy();
-        Ok(())
-    }
-
     /// Issue an M5 host-port compute configuration and/or kick advance with core gating held.
     pub(crate) fn sksm_submit_m5_compute(
         &self,
@@ -3619,14 +3525,6 @@ impl Firmware {
         Ok(())
     }
 
-    /// Map a physically contiguous DMA range into context-0 lower TTB0 VA space.
-    pub(crate) fn map_lower_contig(&self, lower_gva: u64, dma: u64, size: u64) -> Result {
-        self.uat
-            .map_lower_fw_range(lower_gva, dma, size, PTE_GPU_SHARED_RW)?;
-        self.uat.sync_and_mirror();
-        Ok(())
-    }
-
     /// Map non-contiguous pages into context-0 lower TTB0 VA space.
     pub(crate) fn map_lower_pages(&self, lower_gva: u64, pages: &[u64]) -> Result {
         for (i, &pa) in pages.iter().enumerate() {
@@ -3646,50 +3544,6 @@ impl Firmware {
         self.uat.sync_and_mirror();
         for asid in 0..4u32 {
             self.uat.tlbi_asid(asid);
-        }
-    }
-
-    /// Submit one SKSM work slot & ring direct HostPort / KSMFE doorbell.
-    pub(crate) fn submit_sksm_work(&self, qid: u32, desc_va: u64, is_compute: bool) -> Result {
-        let dm = if is_compute { 2 } else { 0 };
-        self.submit_sksm_work_slot(2, dm, desc_va, qid, 1, false)?;
-        self.ring_sksm_doorbell(qid);
-        Ok(())
-    }
-
-    #[inline]
-    fn ring_sksm_doorbell(&self, qid: u32) {
-        if self.sgx_base.is_null() {
-            return;
-        }
-        match self.spec.doorbell_kind {
-            DoorbellKind::HostPort => {
-                if self.sgx_size >= (regs::SGX_HOSTPORT_DATA + 8) as u64 {
-                    let val = self.spec.hostport_tag_base
-                        | ((qid as u64) << self.spec.hostport_qid_shift);
-                    // SAFETY: bounds checked above.
-                    unsafe {
-                        core::ptr::write_volatile(
-                            self.sgx_base.add(regs::SGX_HOSTPORT_BASE).cast::<u64>(),
-                            val,
-                        );
-                        core::ptr::write_volatile(
-                            self.sgx_base.add(regs::SGX_HOSTPORT_DATA).cast::<u64>(),
-                            1,
-                        );
-                    }
-                }
-            }
-            DoorbellKind::KsmfeDirect => {
-                let off = self.spec.ksmfe_kick_base + (qid as usize) * 8;
-                if self.sgx_size >= (off + 8) as u64 {
-                    // SAFETY: bounds checked above.
-                    unsafe {
-                        core::ptr::write_volatile(self.sgx_base.add(off).cast::<u64>(), 1);
-                    }
-                }
-            }
-            DoorbellKind::Mailbox => {}
         }
     }
 
@@ -5596,11 +5450,6 @@ impl Firmware {
     #[inline]
     pub(crate) fn reset_generation(&self) -> u64 {
         self.reset_gen.load(Ordering::Acquire)
-    }
-
-    #[inline]
-    pub(crate) fn completions_counter(&self) -> &AtomicU64 {
-        &self.completions_total
     }
 
     pub(crate) fn abort_all_slots(&self, err: Error) {

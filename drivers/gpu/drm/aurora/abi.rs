@@ -3,8 +3,6 @@
 //! Data-driven firmware ABI profiles, LayoutBand offset relocator, and
 //! compile-time-verified wire structures (zero proc-macro codegen).
 
-#![allow(dead_code)]
-
 use crate::chip::ChipSpec;
 use crate::shim;
 use kernel::bindings;
@@ -37,7 +35,6 @@ pub(crate) const EVENT_TAG_RESTART: u32 = 4;
 pub(crate) const EVENT_TAG_TVB_GROW: u32 = 6;
 pub(crate) const EVENT_TAG_FAULT: u32 = 7;
 pub(crate) const EVENT_TAG_CTX_KILLED: u32 = 12;
-pub(crate) const EVENT_RING_SLOTS: u32 = 256;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FwAbiId {
@@ -48,61 +45,13 @@ pub(crate) enum FwAbiId {
 }
 
 #[derive(Copy, Clone, Debug)]
-pub(crate) struct LayoutBand {
-    pub(crate) threshold: u32,
-    pub(crate) delta: i32,
-}
-
-#[inline]
-pub(crate) fn translate_offset(base_offset: u32, bands: &[LayoutBand]) -> u32 {
-    let mut cur = base_offset as i64;
-    for b in bands {
-        if base_offset >= b.threshold {
-            cur += b.delta as i64;
-        }
-    }
-    if cur < 0 {
-        0
-    } else {
-        cur as u32
-    }
-}
-
-#[derive(Copy, Clone, Debug)]
 pub(crate) struct AbiProfile {
     pub(crate) abi_id: FwAbiId,
     pub(crate) major: u32,
     pub(crate) minor: u32,
     pub(crate) patch: u32,
     pub(crate) initdata_root_size: usize,
-    pub(crate) hwdata_a_size: usize,
-    pub(crate) hwdata_b_size: usize,
-    pub(crate) policy_size: usize,
-    pub(crate) queue_record_size: usize,
-    pub(crate) kick_entry_size: usize,
-    pub(crate) hwdata_bands: &'static [LayoutBand],
 }
-
-static BANDS_26_6_2: [LayoutBand; 2] = [
-    LayoutBand {
-        threshold: 0x1800,
-        delta: -0x20,
-    },
-    LayoutBand {
-        threshold: 0x2400,
-        delta: -0x10,
-    },
-];
-
-static BANDS_27_0: [LayoutBand; 1] = [LayoutBand {
-    threshold: 0x2400,
-    delta: -0x08,
-}];
-
-static BANDS_27_3: [LayoutBand; 1] = [LayoutBand {
-    threshold: 0x2720,
-    delta: 0x04,
-}];
 
 static PROFILE_CLASSIC_27_2: AbiProfile = AbiProfile {
     abi_id: FwAbiId::V27_2,
@@ -110,12 +59,6 @@ static PROFILE_CLASSIC_27_2: AbiProfile = AbiProfile {
     minor: 2,
     patch: 0,
     initdata_root_size: 0x4000,
-    hwdata_a_size: 0x2790,
-    hwdata_b_size: 0x6c48,
-    policy_size: 0x0e4c,
-    queue_record_size: 0x24c0,
-    kick_entry_size: 0x0018,
-    hwdata_bands: &[],
 };
 
 static PROFILE_HAL200_26_6_2: AbiProfile = AbiProfile {
@@ -124,12 +67,6 @@ static PROFILE_HAL200_26_6_2: AbiProfile = AbiProfile {
     minor: 6,
     patch: 2,
     initdata_root_size: 0xc000,
-    hwdata_a_size: 0x3db4,
-    hwdata_b_size: 0x2dc0,
-    policy_size: 0x1000,
-    queue_record_size: 0x00c0,
-    kick_entry_size: 0x0200,
-    hwdata_bands: &BANDS_26_6_2,
 };
 
 static PROFILE_HAL200_27_2: AbiProfile = AbiProfile {
@@ -138,12 +75,6 @@ static PROFILE_HAL200_27_2: AbiProfile = AbiProfile {
     minor: 2,
     patch: 0,
     initdata_root_size: 0xc000,
-    hwdata_a_size: 0x3db4,
-    hwdata_b_size: 0x2dc0,
-    policy_size: 0x1000,
-    queue_record_size: 0x00c0,
-    kick_entry_size: 0x0200,
-    hwdata_bands: &[],
 };
 
 static PROFILE_HAL300_27_0: AbiProfile = AbiProfile {
@@ -152,12 +83,6 @@ static PROFILE_HAL300_27_0: AbiProfile = AbiProfile {
     minor: 0,
     patch: 0,
     initdata_root_size: 0xc000,
-    hwdata_a_size: 0x2850,
-    hwdata_b_size: 0x126b0,
-    policy_size: 0x1ca0,
-    queue_record_size: 0x0080,
-    kick_entry_size: 0x0200,
-    hwdata_bands: &BANDS_27_0,
 };
 
 static PROFILE_HAL300_27_2: AbiProfile = AbiProfile {
@@ -166,12 +91,6 @@ static PROFILE_HAL300_27_2: AbiProfile = AbiProfile {
     minor: 2,
     patch: 0,
     initdata_root_size: 0xc000,
-    hwdata_a_size: 0x2850,
-    hwdata_b_size: 0x12728,
-    policy_size: 0x1ca0,
-    queue_record_size: 0x0080,
-    kick_entry_size: 0x0200,
-    hwdata_bands: &[],
 };
 
 static PROFILE_HAL300_27_3: AbiProfile = AbiProfile {
@@ -180,12 +99,6 @@ static PROFILE_HAL300_27_3: AbiProfile = AbiProfile {
     minor: 3,
     patch: 0,
     initdata_root_size: 0xc000,
-    hwdata_a_size: 0x2854,
-    hwdata_b_size: 0x12728,
-    policy_size: 0x1ca0,
-    queue_record_size: 0x0080,
-    kick_entry_size: 0x0200,
-    hwdata_bands: &BANDS_27_3,
 };
 
 pub(crate) fn select_profile(spec: &ChipSpec, abi_id: FwAbiId) -> &'static AbiProfile {
@@ -452,16 +365,6 @@ const _: () = {
     assert!(core::mem::size_of::<SksmNotification>() == 0x18);
     assert!(core::mem::size_of::<FwRegPair>() == 12);
 };
-
-#[inline]
-pub(crate) const fn sksm_comp_qid(ctrl: u64) -> u32 {
-    ((ctrl >> 9) & 0x7f) as u32
-}
-
-#[inline]
-pub(crate) const fn sksm_comp_kick(ctrl: u64) -> u64 {
-    (((ctrl >> 8) & 0x00ff_ffff_ff00) | ((ctrl >> 48) & 0xff)) & 0x00ff_ffff_ffff
-}
 
 /* Unaligned little-endian buffer helpers */
 #[inline]

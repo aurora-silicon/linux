@@ -7,8 +7,6 @@
 //! own `Mutex<VmInner>` and `PgTable`, so concurrent clients bind completely
 //! in parallel.
 
-#![allow(dead_code)]
-
 use core::mem::ManuallyDrop;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use kernel::alloc::kvec::PushError;
@@ -246,7 +244,6 @@ pub(crate) struct ClassicComputePoolRefs {
     pub(crate) counter_fw: u64,
     pub(crate) its_fw: u64,
     pub(crate) uma_slot: u32,
-    pub(crate) submitted: u64,
 }
 
 /// Device-lifetime TTB1-only Classic 27.2 compute UMA manager state.
@@ -400,7 +397,7 @@ impl Vm {
         let fence_ctx = FenceContexts::new(1, c"aurora-vm", kernel::static_lock_class!())?;
         let (scratch_page_cpu, scratch_page_dma) = shim::pt_alloc(raw_dev).ok_or(ENOMEM)?;
         shim::clean_range(scratch_page_cpu, PAGE_SIZE);
-        let pt = match PgTable::new_user(raw_dev, spec.ias_bits, spec.oas_bits) {
+        let pt = match PgTable::new_user(raw_dev, spec.ias_bits) {
             Ok(pt) => pt,
             Err(e) => {
                 shim::dma_free(raw_dev, PAGE_SIZE, scratch_page_cpu, scratch_page_dma);
@@ -681,13 +678,9 @@ impl Vm {
     }
 
     pub(crate) fn new_signaled_fence(&self) -> Result<Fence> {
-        let fobj = self.fence_ctx.new_fence(
-            0,
-            AuroraFenceData {
-                qid: self.id,
-                is_compute: false,
-            },
-        )?;
+        let fobj = self
+            .fence_ctx
+            .new_fence(0, AuroraFenceData { is_compute: false })?;
         let fence = Fence::from_fence(&fobj);
         fence.signal();
         Ok(fence)
@@ -868,48 +861,6 @@ impl Vm {
             }
         }
         Ok(had_overlap)
-    }
-
-    /// Unbind all mappings referencing `bo_raw` (called from `DriverObject::close`),
-    /// issuing one coalesced TLBI. Every removed mapping references the same BO, so keeping one
-    /// of their references until after the TLBI keeps its pages alive without any allocation.
-    pub(crate) fn unbind_bo(&self, bo_raw: *const bindings::drm_gem_object) {
-        let mut keep: Option<ARef<AuroraBo>> = None;
-        let mut freed_l3: KVec<(*mut u8, u64)>;
-        let mut min_va = u64::MAX;
-        let mut max_end = 0u64;
-        {
-            let mut g = self.inner.lock();
-            let mut i = 0usize;
-            while i < g.mappings.len() {
-                let matches = g.mappings[i]
-                    ._bo
-                    .as_ref()
-                    .is_some_and(|b| b.as_raw() as *const _ == bo_raw);
-                if matches {
-                    let mut m = g.mappings.swap_remove(i);
-                    let end = m.va.saturating_add(m.size);
-                    g.pt.unmap_range(m.va, m.size);
-                    min_va = min_va.min(m.va);
-                    max_end = max_end.max(end);
-                    if keep.is_none() {
-                        keep = m._bo.take();
-                    }
-                    /* `m` may still hold a reference here, never the last one: `keep` has one. */
-                } else {
-                    i += 1;
-                }
-            }
-            if max_end > min_va {
-                shim::dsb_sy();
-            }
-            freed_l3 = g.pt.take_freed_pt();
-        }
-        if max_end > min_va {
-            self.uat.tlbi_range(self.asid, min_va, max_end - min_va);
-        }
-        self.free_reclaimed_l3(&mut freed_l3);
-        drop(keep);
     }
 
     pub(crate) fn bind_bo(
@@ -1506,7 +1457,6 @@ impl Vm {
             counter_fw: p.counter_fw.gpu_va,
             its_fw: p.its_fw.gpu_va,
             uma_slot: p.uma_slot,
-            submitted: sub,
         })
     }
 
@@ -2003,17 +1953,6 @@ impl Vm {
         Ok(pool)
     }
 
-    /// Map a contiguous DMA allocation into this VM's private kernel aperture `[0x70_0000_0000..0x71_0000_0000)`.
-    pub(crate) fn map_internal_contig(&self, gva: u64, dma: u64, size: u64) -> Result {
-        {
-            let mut g = self.inner.lock();
-            g.pt.map_fw_range(gva, dma, size, PTE_GPU_SHARED_RW)?;
-            g.pt.clean_all();
-        }
-        self.uat.tlbi_asid(self.asid);
-        Ok(())
-    }
-
     /// Map non-contiguous DMA pages into this VM's private kernel aperture with explicit PTE attrs.
     pub(crate) fn map_internal_pages_with_prot(
         &self,
@@ -2138,31 +2077,6 @@ impl Vm {
             }
         }
         None
-    }
-
-    pub(crate) fn note_fault(
-        &self,
-        status: u32,
-        fault_va: u64,
-        unit: u32,
-        flags: u32,
-        reset_gen: u64,
-    ) {
-        let ptr = self
-            .status_vmap
-            .addr
-            .cast::<uapi::drm_aurora_vm_status_page>();
-        // SAFETY: `status_vmap` is valid for the lifetime of `Vm`.
-        unsafe {
-            let prev = core::ptr::read_volatile(&raw const (*ptr).fault_count);
-            core::ptr::write_volatile(&raw mut (*ptr).fault_count, prev.wrapping_add(1));
-            core::ptr::write_volatile(&raw mut (*ptr).last_fault_va, fault_va);
-            core::ptr::write_volatile(&raw mut (*ptr).last_fault_unit, unit);
-            core::ptr::write_volatile(&raw mut (*ptr).last_fault_flags, flags);
-            core::ptr::write_volatile(&raw mut (*ptr).reset_generation, reset_gen);
-            core::sync::atomic::fence(Ordering::Release);
-            core::ptr::write_volatile(&raw mut (*ptr).status, status);
-        }
     }
 }
 

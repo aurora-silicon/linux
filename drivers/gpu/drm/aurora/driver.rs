@@ -4,8 +4,6 @@
 //! match table restricted to hardware-verified AGX families (G15S, G16G,
 //! G17P, and G17S).
 
-#![allow(dead_code)]
-
 use core::sync::atomic::{AtomicI64, AtomicU32};
 use kernel::bindings;
 use kernel::device::{Core, DeviceContext};

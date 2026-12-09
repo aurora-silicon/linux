@@ -2,8 +2,6 @@
 
 //! Safe Rust wrappers around the minimal `shim.c` FFI glue.
 
-#![allow(dead_code)]
-
 use core::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
 use kernel::bindings;
 use kernel::error::{from_err_ptr, to_result, Result};
@@ -115,7 +113,6 @@ extern "C" {
     fn aurora_shim_clean_range(addr: *const c_void, len: usize);
     fn aurora_shim_clean_range_nodsb(addr: *const c_void, len: usize);
     fn aurora_shim_flush_inval_range(addr: *const c_void, len: usize);
-    fn aurora_shim_flush_inval_range_nodsb(addr: *const c_void, len: usize);
     fn aurora_shim_dsb_sy();
     fn aurora_shim_fence_is_signaled(fence: *mut bindings::dma_fence) -> bool;
     fn aurora_shim_fence_combine(
@@ -359,12 +356,6 @@ impl IoRegion {
         // SAFETY: callers check `off + 4 <= self.size`.
         unsafe { core::ptr::write_volatile(self.base.add(off).cast::<u32>(), val) }
     }
-
-    #[inline]
-    pub(crate) fn write64(&self, off: usize, val: u64) {
-        // SAFETY: callers check `off + 8 <= self.size`.
-        unsafe { core::ptr::write_volatile(self.base.add(off).cast::<u64>(), val) }
-    }
 }
 
 impl Drop for IoRegion {
@@ -567,12 +558,6 @@ pub(crate) fn clean_range_nodsb(addr: *const u8, len: usize) {
 pub(crate) fn flush_inval_range(addr: *const u8, len: usize) {
     // SAFETY: caller guarantees `[addr, addr + len)` is a mapped kernel range.
     unsafe { aurora_shim_flush_inval_range(addr.cast::<c_void>(), len) };
-}
-
-#[inline]
-pub(crate) fn flush_inval_range_nodsb(addr: *const u8, len: usize) {
-    // SAFETY: caller guarantees `[addr, addr + len)` is a mapped kernel range.
-    unsafe { aurora_shim_flush_inval_range_nodsb(addr.cast::<c_void>(), len) };
 }
 
 #[inline]
