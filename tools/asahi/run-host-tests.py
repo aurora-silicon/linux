@@ -236,7 +236,7 @@ ASAHI_TESTS = {
     'aop-audio-open-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-power-guard', 'no-dismiss', 'swap-dma-power-order'), out()),
     'mic-indicator-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
-        + mutations('--mutation', ('drop-hpai', 'drop-lpai'), out('--output') + ['--dtc', '{dtc}']),
+        + mutations('--mutation', ('drop-hpai', 'drop-lpai', 'restore-led-hpai'), out('--output') + ['--dtc', '{dtc}']),
     'aop-bootargs-tests.py': [([], PASS)],
     # 24dc422773c9 registers another child device for each repeated service announcement.
     'aop-service-tests.py': [([], PASS),
@@ -1197,6 +1197,13 @@ SUITES = [
     ('fwabi-ane-pin-expression', FWABI, ['python3', '-I', '-B', 'ane-pin-check-tests.py', '--mutation', 'expression'], KILL),
     ('fwabi-ane-pin-no-row', FWABI, ['python3', '-I', '-B', 'ane-pin-check-tests.py', '--mutation', 'no-row'], KILL),
     # fwabi: the sleep profiles' power-state lists equal the PMGR power-controllers of the device tree.
+    ('fwabi-gpu-regslot', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py']),
+    ('fwabi-gpu-regslot-hand-size', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'hand-size'], KILL),
+    ('fwabi-gpu-regslot-hand-drop', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'hand-drop'], KILL),
+    ('fwabi-gpu-regslot-hand-relative', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'hand-relative'], KILL),
+    ('fwabi-gpu-regslot-hand-extra', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'hand-extra'], KILL),
+    ('fwabi-gpu-regslot-hand-expression', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'hand-expression'], KILL),
+    ('fwabi-gpu-regslot-fact-offset', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'fact-offset'], KILL),
     ('fwabi-sleep-dt', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py']),
     ('fwabi-sleep-dt-drop-word', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py', '--mutation', 'drop-word'], KILL),
     ('fwabi-sleep-dt-repeat-word', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py', '--mutation', 'repeat-word'], KILL),

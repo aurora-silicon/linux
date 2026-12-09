@@ -50,6 +50,16 @@ that must fail.
   (64-bit) from 13.5 on. A release the driver does not admit is listed, not
   failed (it falls back to the 12.x layout, which such firmware refuses).
 
+- `gpu-regslot-check.py`: `drivers/gpu/drm/asahi/gpu-regslot-facts.json`
+  (per firmware build and GPU class, the register-table slots whose window
+  is an offset into the GPU's SGX block, from the restore image's
+  kernelcache) against the 27.2 register tables in `hw/t*.rs`. Every
+  computed slot must be in the table as `Sgx(offset)` with its size and a
+  relative address equal to the offset; a non-zero relative address the
+  class does not have fails. The M1 Pro/Max/Ultra class (G13X) carries the
+  same slots as the M1 (G13G). The SoC windows (`Physical`) are not bound
+  yet.
+
 ## Adding a release
 
 `facts-update.py FACTS FRAGMENT` merges the facts an ingest emits for a new
