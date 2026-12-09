@@ -12,7 +12,9 @@ nested structs) and proves:
 
   LAYOUTS      every scalar field of the struct (the first element of each array:
                arrays are written in loops and the facts carry the array start)
-               is, in the build's object at the struct's base:
+               is, in the build's object at the struct's base (HwData25G83 and
+               AuxPerfTable in the 25G83 hardware data; RegisterTable at +0x640
+               of the 26A428 and 26B123 hardware data):
                  start      a builder field, array start or callee-filled offset
                  inside     (unk_* fields only) inside bytes the builder stores
                  callee     inside a struct- or array-typed field that starts at
@@ -49,10 +51,14 @@ LAYOUTS = [
     ('HwData25G83', V25G83, '25G83', 'hw_data', 0),
     ('AuxPerfTable', V25G83, '25G83', 'hw_data', ('HwData25G83', 'cs_perf')),
     ('AuxPerfTable', V25G83, '25G83', 'hw_data', ('HwData25G83', 'afr_perf')),
+    # HwData26B123::init copies the table to +0x640; the G18G builder fills it in a loop (array starts)
+    ('RegisterTable', V26B123, '26A428', 'hw_data', 0x640),
+    ('RegisterTable', V26B123, '26B123', 'hw_data', 0x640),
 ]
 # struct -> {field path: reason}; a path ends in '[0].' for array elements.
 UNWRITTEN = {
     'HwData25G83': {'register_map[0].unk_24': 'RegisterMapEntry::unk_24, zero in every slot'},
+    'RegisterTable': {'entries[0].unk_24': 'RegisterMapEntry::unk_24, zero in every slot'},
 }
 _RINGS = ('the builder hands hw+0x2614 to a virtual callee in initFirmwareData; '
           'the completion-ring block after it is filled there')

@@ -98,8 +98,9 @@ that must fail.
 
 - `gpu-struct-layout-check.py`: the G17 table-model firmware structs against
   `gpu-initdata-fields.json`. It computes each struct's repr(C) layout from
-  the Rust definition: HwData25G83 at the 25G83 hardware data, and
-  AuxPerfTable at both of its places in it. Every scalar field must be a builder
+  the Rust definition: HwData25G83 at the 25G83 hardware data,
+  AuxPerfTable at both of its places in it, and RegisterTable at +0x640 of the
+  26A428 and 26B123 hardware data (filled by the builder in a 60-entry loop). Every scalar field must be a builder
   field, array start or callee-filled offset. The exceptions are unk_* fields
   inside stored bytes and the listed unwritten or not-built fields (each with a
   reason). RegionCPrefix: every legacy (25G83, 25G76) region C field must land,

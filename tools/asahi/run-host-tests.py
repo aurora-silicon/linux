@@ -1269,6 +1269,7 @@ SUITES = [
     ('fwabi-gpu-struct-layout-fact-field', FWABI, ['python3', '-I', '-B', 'gpu-struct-layout-check-tests.py', '--mutation', 'fact-field'], KILL),
     ('fwabi-gpu-struct-layout-fact-dropped-stored', FWABI, ['python3', '-I', '-B', 'gpu-struct-layout-check-tests.py', '--mutation', 'fact-dropped-stored'], KILL),
     ('fwabi-gpu-struct-layout-fact-unwritten-stored', FWABI, ['python3', '-I', '-B', 'gpu-struct-layout-check-tests.py', '--mutation', 'fact-unwritten-stored'], KILL),
+    ('fwabi-gpu-struct-layout-fact-register-entry', FWABI, ['python3', '-I', '-B', 'gpu-struct-layout-check-tests.py', '--mutation', 'fact-register-entry'], KILL),
     ('fwabi-gpu-g14-records', FWABI, ['python3', '-I', '-B', 'gpu-g14-records-check-tests.py']),
     ('fwabi-gpu-g14-records-fact-advance', FWABI, ['python3', '-I', '-B', 'gpu-g14-records-check-tests.py', '--mutation', 'fact-advance'], KILL),
     ('fwabi-gpu-g14-records-fact-field', FWABI, ['python3', '-I', '-B', 'gpu-g14-records-check-tests.py', '--mutation', 'fact-field'], KILL),
