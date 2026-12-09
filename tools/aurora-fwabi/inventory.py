@@ -150,6 +150,13 @@ RULES = [
      r'drivers/gpu/drm/asahi/(?:g14_v27_2(?:_abi|_render)?|gpu/v27_2)\.rs$',
      r'^\s*(?:pub\(crate\) )?const ([A-Z][A-Z0-9_]+): (?:usize|u64|u32|u16|u8) = 0x[0-9a-fA-F_]+;',
      'PLANNED', f'{OWNER}: struct stage on the 27.2 G14 kext (kernelcache), then bind these offsets', 'ipsw'),
+    # Decimal firmware-side values in the same files: ring and channel indices, ring geometry, command and stream
+    # opcodes, register-list and stamp layouts, aux P-state table layout and InitData controller words. Driver
+    # policy (timeouts, retries, quarantine limit, pool size, test-only constants) is left out on purpose.
+    ('GPU G14 27.2 runtime: firmware-side decimal values', 'linux',
+     r'drivers/gpu/drm/asahi/(?:g14_v27_2(?:_abi|_render)?|gpu/v27_2)\.rs$',
+     r'^\s*(?:pub\(crate\) )?const (COMPUTE|PRIORITY_GROUP|PRIORITY_ROW|RENDER_GROUP|TILER|FRAGMENT|EVENT_RING|LOG_RINGS|TRACE_RING|STATISTICS_RING|TRACE_RECORDS|RING_RECORDS|FILTER_STAGES|ALARM_ENABLE|GROW_REPLY|RENDER_STAMP_PAIR|COMPUTE_QUEUE_INDEX|EVENT_SLOTS|COMPUTE_COMMAND|START_COMPUTE|TIMESTAMP|FINISH_COMPUTE|WORD_OP_BYTES|REGISTER_LIST_ENTRIES|REGISTER_WRITE_BYTES|PARAMETERS_UNK_58|AUX_PSTATE_ROWS|AUX_PSTATE_LANES|AUX_PSTATE_TOP|AUX_PSTATE_CAP|AUX_PSTATE_FREQUENCY): (?:usize|u64|u32|u16|u8) = [0-9][0-9_]*;',
+     'PLANNED', f'{OWNER}: struct stage on the 27.2 G14 kext (kernelcache), then bind these values', 'ipsw'),
     ('GPU identity: qualified firmware builds', 'linux',
      r'drivers/gpu/drm/asahi/(hw/t\d{4}\.rs|g1\d/hw\.rs)$',
      r'"(?:Apple GFX )?(\d\d[A-Z]\d+\w* (?:for T\d{4}|G1\d[A-Z] \(|\()[^"]*)"',
