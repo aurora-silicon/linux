@@ -4547,35 +4547,27 @@ impl Firmware {
                  * fault ONLY the guilty client(s) matching `blamed_qid` or `fault_asid`
                  * and cancel innocent bystander fences without faulting their VMs. */
                 if recovered {
-                    let mut guilty = [0u64; 2];
-                    {
-                        let slots = self.slots.lock();
-                        for (qid, slot_opt) in slots.iter().enumerate() {
-                            let Some(ent) = slot_opt else { continue };
-                            if (blamed_qid >= 0
-                                && (qid as u32 == blamed_qid as u32
-                                    || ent.aux_qid == blamed_qid as u32))
-                                || (fault_asid != 0 && ent.asid == fault_asid)
-                            {
-                                guilty[qid / 64] |= 1u64 << (qid % 64);
-                            }
-                        }
-                    }
                     /* Only a client firmware names (by queue or ASID) is faulted and sees the fault
                      * address. Without a name nobody is blamed: in-flight work is cancelled and
                      * every VM stays usable, since faulting a bystander would leave it unusable
                      * for good and hand it another client's fault address. Work a stamp cell
-                     * shows finished retires as done first. */
+                     * shows finished retires as done first. Guilt is decided under the same lock
+                     * hold that acts on the slot, so a QID registered again in between is never
+                     * blamed for its previous owner. */
                     for qid in 0..MAX_QIDS as usize {
                         let slots = self.slots.lock();
                         let Some(ent) = slots[qid].as_ref() else {
                             continue;
                         };
+                        let guilty = (blamed_qid >= 0
+                            && (qid as u32 == blamed_qid as u32
+                                || ent.aux_qid == blamed_qid as u32))
+                            || (fault_asid != 0 && ent.asid == fault_asid);
                         // SAFETY: as in `retire_qid_hardirq`.
                         let hw_stamp =
                             unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) };
                         ent.slot.retire_hardirq(hw_stamp, shim::timer_counter());
-                        if guilty[qid / 64] & (1u64 << (qid % 64)) != 0 {
+                        if guilty {
                             ent.slot.note_fault_hardirq(
                                 kernel::uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT,
                                 fault_va,
