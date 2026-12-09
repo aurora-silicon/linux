@@ -326,6 +326,9 @@ pub(crate) struct Shared {
     pub(crate) active_render_vms: Arc<AtomicU32>,
     /// The GFX power state word from before a system sleep.
     sleep_ps: AtomicU32,
+    /// Firmware-managed GFX idle power-off (`FwLayout::idle_power_off`): the wake raises the
+    /// domain as the boot does and turns automatic PM back on after the firmware restart.
+    idle_power_off: bool,
     /// Monotonic sleep/wake epoch for statistics telemetry invalidation across system sleep.
     pub(crate) sleep_epoch: AtomicU64,
     /// The stop left to a system sleep's commit, until `.complete` finishes it.
@@ -816,6 +819,7 @@ impl Gpu {
                 next_pb_slot: AtomicU32::new(0),
                 active_render_vms,
                 sleep_ps: AtomicU32::new(0),
+                idle_power_off: admitted.adt.layout.idle_power_off,
                 sleep_epoch: AtomicU64::new(0),
                 sleep_commit: AtomicPtr::new(core::ptr::null_mut()),
                 events,

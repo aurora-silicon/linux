@@ -35,6 +35,11 @@ use super::regs::{self, ASC_RUN};
 use super::{Firmware, Gpu, Shared};
 use crate::driver::{AsahiPlatformDriverData, SleepOps};
 
+/// The automatic power state field (bits 27:24) of the GFX power state word.
+const PS_AUTO_MASK: u32 = 0xf << 24;
+/// Automatic power management enable (bit 28) of the GFX power state word.
+const PS_AUTO_ENABLE: u32 = 1 << 28;
+
 /// Time work in flight gets to finish before the sleep is refused.
 const DRAIN_NS: u64 = 3_000_000_000;
 const DRAIN_TICK_MS: i64 = 2;
@@ -64,7 +69,7 @@ extern "C" {
     fn asahi_g17_power_lower(dev: *mut core::ffi::c_void) -> core::ffi::c_int;
     fn asahi_g17_power_raise(dev: *mut core::ffi::c_void, saved: u32) -> core::ffi::c_int;
     fn asahi_g17_power_auto_on(dev: *mut core::ffi::c_void, saved: u32) -> core::ffi::c_int;
-    fn asahi_g17_power_auto_state(dev: *mut core::ffi::c_void, ps_auto: u32) -> core::ffi::c_int;
+    fn asahi_g17_power_auto_idle(dev: *mut core::ffi::c_void) -> core::ffi::c_int;
     fn asahi_g16_register_pm_notify(
         dev: *mut core::ffi::c_void,
         post_suspend: unsafe extern "C" fn(*mut bindings::device),
@@ -119,16 +124,14 @@ impl Firmware {
                 true,
             ) {
                 Ok(()) | Err(EAGAIN) => {
-                    // The wake raised the domain with the word saved while busy (automatic
-                    // state active); put back the idle automatic state the boot leaves, or
-                    // the domain never gates again after the sleep.
+                    // As the boot does after READY: automatic PM back on, idle state 0.
                     // SAFETY: `dev` is the live GPU device, its domain on.
                     let ret =
-                        unsafe { asahi_g17_power_auto_state(self.session.dev.as_raw().cast(), 0) };
+                        unsafe { asahi_g17_power_auto_idle(self.session.dev.as_raw().cast()) };
                     if ret != 0 {
                         dev_warn!(
                             self.session.dev.as_ref(),
-                            "G16: post-sleep idle automatic state: {}\n",
+                            "G16: post-sleep automatic PM: {}\n",
                             ret
                         );
                     }
@@ -185,7 +188,14 @@ impl Shared {
     }
 
     fn raise_domain(&self) -> Result {
-        let saved = self.sleep_ps.load(Ordering::Relaxed);
+        let mut saved = self.sleep_ps.load(Ordering::Relaxed);
+        if self.idle_power_off {
+            // Saved while busy: automatic state active (0xf), automatic PM on. Replayed, the
+            // domain never gates again after the wake (seen on J615: 0x1f0023ff for good).
+            // Raise it as the boot leaves it instead, automatic state 0 and automatic PM
+            // off; sleep_restart() turns automatic PM back on once the firmware is up.
+            saved &= !(PS_AUTO_MASK | PS_AUTO_ENABLE);
+        }
         // SAFETY: `dev` is the live GPU device.
         kernel::error::to_result(unsafe { asahi_g16_tvm_enable(self.dev.as_raw().cast()) })?;
         // SAFETY: `dev` is the live GPU device.
