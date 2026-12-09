@@ -12,7 +12,9 @@ release aura's own check binds to a restore image, and none at all when that
 check reports an error; aura_handoff_classes() makes a checked DCP pin or GPU
 build row 'pin', drops comments, log text and profile names, makes switch
 cases, comparisons and a release a profile merely admits 'gate', and makes no
-row 'pin' when aura's check reports an error.
+row 'pin' when aura's check reports an error. sweep_bound() takes an identity
+constant only when the sweep computed exactly the tree's value from the build it
+names (MATCH), never a LOADED digest or a value the sweep does not have.
 """
 import importlib.util
 import json
@@ -120,8 +122,20 @@ def aura_handoff():
         assert got == want, f'aura_handoff_classes with a {"failing" if fail else "passing"} check: {got}'
 
 
+def sweep_binding():
+    g = ('gpu-sha256', 'drivers/gpu/drm/asahi/hw/t1.rs', 'Apple GFX 1A1 for T1')
+    u = ('uuid', 'drivers/gpu/drm/apple/d.h', 'D_UUID')
+    sweep = {'identity': [{'kind': g[0], 'file': g[1], 'name': g[2], 'value': 'aa', 'verdict': 'MATCH'},
+                          {'kind': u[0], 'file': u[1], 'name': u[2], 'value': 'U1', 'verdict': 'MATCH'}]}
+    assert inv.sweep_bound(sweep, {g: {'aa'}, u: {'U1'}}) == {(g[1], '1A1 for T1'), (u[1], 'D_UUID')}
+    assert inv.sweep_bound(sweep, {g: {'ab'}, u: {'U1', 'U2'}}) == set(), 'a value the sweep does not have was bound'
+    sweep['identity'][0]['verdict'] = 'LOADED'
+    assert inv.sweep_bound(sweep, {g: {'aa'}}) == set(), 'a LOADED digest was bound'
+
+
 def main():
     aura_binding()
+    sweep_binding()
     aura_handoff()
     rows = inv.scan({'linux': ROOT, 'aura': None})
     syms, _ = inv.generated()
