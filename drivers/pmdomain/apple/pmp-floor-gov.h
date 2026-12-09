@@ -127,6 +127,24 @@ static inline unsigned int pmp_floor_clamp(unsigned int v, unsigned int lo, unsi
 	return v < lo ? lo : v > hi ? hi : v;
 }
 
+/* Only measurements wholly inside this admission epoch belong to the owner. */
+static inline unsigned long long pmp_floor_fw_span(unsigned long long start,
+						   unsigned long long end,
+						   unsigned long long now,
+						   unsigned long long admitted,
+						   unsigned int hz)
+{
+	if (!hz || start < admitted || end <= start || end > now)
+		return 0;
+	return end - start < hz ? end - start : hz;
+}
+
+static inline bool pmp_floor_fw_live(unsigned long long end, unsigned long long span,
+				     unsigned long long now)
+{
+	return now >= end && now - end < span;
+}
+
 /* Share of @wall spent busy, in percent, 0..100. */
 static inline unsigned int pmp_floor_busy_pct(unsigned long long busy, unsigned long long wall)
 {

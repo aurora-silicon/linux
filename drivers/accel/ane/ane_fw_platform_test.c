@@ -349,6 +349,63 @@ static void ane_t8142_bridge_ops_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ane_fw_bridge_op_apply(0x00000001U, &b27_0->bridge_ops[24]),
 			0x00000000U);
 }
+
+/*
+ * M6 (T8152) H18G: four Gen3 DARTs (revision 0x300), three DAPF records,
+ * shifted IPI/scratch block, telemetry at +0x19cc000, no host CE step, and
+ * 26A434 preload layout with two ordered TEXT environment sections.
+ */
+static void ane_t8152_platform_test(struct kunit *test)
+{
+	const struct ane_fw_platform *p = &ane_t8152_platform;
+	u64 phys[] = { 0x100000000, 0x200000000 };
+
+	KUNIT_EXPECT_EQ(test, p->soc, 0x8152U);
+	KUNIT_EXPECT_EQ(test, p->chip_family, 18U);
+	KUNIT_EXPECT_EQ(test, p->ane_type, 0x310U);
+	KUNIT_EXPECT_EQ(test, p->hwx_subtype, 11U);
+	KUNIT_EXPECT_EQ(test, p->owner, ANE_FW_OWNER_EXCLAVE);
+	KUNIT_EXPECT_TRUE(test, ane_fw_platform_staged(p));
+	KUNIT_EXPECT_EQ(test, p->reg_count, 4U);
+	KUNIT_EXPECT_EQ(test, p->reg_sizes[1], 0x1c000U);
+	KUNIT_EXPECT_EQ(test, p->reg_sizes[3], 0x80U);
+	KUNIT_EXPECT_STREQ(test, p->reg_names[3], "mailbox");
+	KUNIT_EXPECT_TRUE(test, p->postoffice_mbox);
+	KUNIT_EXPECT_FALSE(test, ane_h17_platform.postoffice_mbox);
+	KUNIT_EXPECT_EQ(test, p->scratch, 0x18a0024U);
+	KUNIT_EXPECT_EQ(test, p->doorbell, 0x18a4000U);
+	KUNIT_EXPECT_EQ(test, p->irq_status, 0x18ac000U);
+	KUNIT_EXPECT_EQ(test, p->irq_ack, 0x18b0000U);
+	KUNIT_EXPECT_EQ(test, ane_fw_telemetry_offset(p), 0x19cc000U);
+	KUNIT_EXPECT_EQ(test, ane_fw_telemetry_offset(&ane_h17_platform), 0x196c000U);
+	KUNIT_EXPECT_TRUE(test, p->no_ce);
+	KUNIT_EXPECT_FALSE(test, ane_h17_platform.no_ce);
+	KUNIT_EXPECT_STREQ(test, p->dart_compatible, "apple,t8152-ane-dart");
+	KUNIT_EXPECT_EQ(test, p->dart_revision, 0x300U);
+	KUNIT_EXPECT_EQ(test, ane_fw_dart_count(p), 4U);
+	KUNIT_EXPECT_EQ(test, ane_fw_dart_count(&ane_h17_platform), 3U);
+	KUNIT_EXPECT_EQ(test, p->dapf_count, 3);
+	KUNIT_EXPECT_EQ(test, p->pmgr_sys, 0x9e0U);
+	KUNIT_EXPECT_EQ(test, p->pmgr_cpu, 0xc000U);
+	KUNIT_EXPECT_EQ(test, p->pmgr_subblock, 0xc020U);
+	KUNIT_EXPECT_NOT_NULL(test, p->text_code_pin);
+	KUNIT_EXPECT_LT(test, (u64)p->text_env[0].offset + p->text_env[0].size,
+			(u64)p->text_env[1].offset + 1);
+	KUNIT_EXPECT_LE(test, (u64)p->text_env[1].offset + p->text_env[1].size,
+			p->preload_size[0]);
+	KUNIT_EXPECT_TRUE(test, ane_fw_preload_ranges_valid(p, phys,
+							    p->preload_size,
+							    p->preload_dva));
+	KUNIT_ASSERT_NOT_NULL(test, p->next_build);
+	KUNIT_EXPECT_NULL(test, p->next_build->next_build);
+	KUNIT_EXPECT_NOT_NULL(test, p->next_build->text_pin);
+	KUNIT_EXPECT_TRUE(test, ane_fw_preload_ranges_valid(p->next_build, phys,
+							    p->next_build->preload_size,
+							    p->next_build->preload_dva));
+	KUNIT_EXPECT_FALSE(test, ane_fw_preload_ranges_valid(p, phys,
+							     p->next_build->preload_size,
+							     p->next_build->preload_dva));
+}
 #endif
 
 static struct kunit_case ane_fw_platform_cases[] = {
@@ -360,6 +417,7 @@ static struct kunit_case ane_fw_platform_cases[] = {
 	KUNIT_CASE(ane_t8132_builds_test),
 	KUNIT_CASE(ane_t6050_builds_test),
 	KUNIT_CASE(ane_t8142_bridge_ops_test),
+	KUNIT_CASE(ane_t8152_platform_test),
 #endif
 	KUNIT_CASE(ane_platform_staged_bind_test),
 	KUNIT_CASE(ane_platform_sleep_path_test),

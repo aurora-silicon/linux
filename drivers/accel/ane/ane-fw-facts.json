@@ -43,6 +43,24 @@
     ]
    ],
    "code_pin": "9b57486790ff41458e1d334634ed3653a4b4d3cdf443e2177d956d111da7f4c2"
+  },
+  {
+   "soc": "t8152",
+   "build": "26a434",
+   "text_size": "0xc4000",
+   "data_size": "0x2ac000",
+   "text_dva": "0x10000000000",
+   "env": [
+    [
+     "0xbcd00",
+     "0x4000"
+    ],
+    [
+     "0xc0d00",
+     "0x20"
+    ]
+   ],
+   "code_pin": "c1333551d2eb80a0ebe21847bc3450256b6f9c2b72b7ea33ef9e414a753e0a44"
   }
  ]
 }

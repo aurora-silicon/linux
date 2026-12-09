@@ -110,6 +110,13 @@ properties:
           - const: apple,t8132-pciec
           - const: apple,t8122-pciec
           - const: apple,t8103-pciec
+      - description:
+          T6032, whose bridges have the T8122 register windows and the
+          T6040 interrupt set
+        items:
+          - const: apple,t6032-pciec
+          - const: apple,t8122-pciec
+          - const: apple,t8103-pciec
       - const: apple,t6040-pciec
 
   apple,managed-sids:
@@ -606,7 +613,9 @@ allOf:
             properties:
               compatible:
                 contains:
-                  const: apple,t6040-pciec
+                  enum:
+                    - apple,t6032-pciec
+                    - apple,t6040-pciec
           then:
             properties:
               reg:

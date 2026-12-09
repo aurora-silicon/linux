@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Every laptop with built-in AOP microphones gates them on its display's indicator.
+"""Check compiled AOP microphone indicator routes against the interim board policy.
 
-Compiles each Apple board DTS listed in the Makefile. For every board whose
-root says chassis-type = "laptop" and that enables an AOP audio node, the node
-must carry apple,hpai-indicator (the microphone array), and
-apple,lpai-indicator (the low-power microphone) unless the AOP generation has
-no low-power capture PCM (T6050, T8142, T8152). A missing property leaves that
-microphone ungated.
+Camera-light laptops delegate the on-screen microphone indicator to the
+compositor. The other AOP laptops must keep the array route and the low-power
+route where the capture PCM exists. Both classes are checked on compiled DTBs,
+including inherited properties on board variants.
 """
 
 import argparse
@@ -21,6 +19,18 @@ DTS = "arch/arm64/boot/dts/apple"
 AUDIO = re.compile(r"apple,t\d+-aop-audio")
 # AOP generations without a low-power capture PCM: no lpai gate to describe.
 NO_LPAI = ("apple,t6050-aop-audio", "apple,t8142-aop-audio", "apple,t8152-aop-audio")
+# Board identities covered by the camera-light policy in Linux #5169.
+DESKTOP_MIC_BOARDS = {
+    "apple,j293", "apple,j313", "apple,j314c", "apple,j314s", "apple,j316c",
+    "apple,j316s", "apple,j413", "apple,j414c", "apple,j414s", "apple,j415",
+    "apple,j416c", "apple,j416s", "apple,j433", "apple,j434", "apple,j456",
+    "apple,j457", "apple,j493", "apple,j504", "apple,j514c", "apple,j514m",
+    "apple,j514s", "apple,j516c", "apple,j516m", "apple,j516s", "apple,j604",
+    "apple,j613", "apple,j614c", "apple,j614s", "apple,j615", "apple,j616c",
+    "apple,j616s", "apple,j623", "apple,j624", "apple,j704", "apple,j713",
+    "apple,j714c", "apple,j714s", "apple,j715", "apple,j716c", "apple,j716s",
+    "apple,j813", "apple,j815",
+}
 
 
 def boards(tree):
@@ -35,10 +45,12 @@ def compile_dtb(tree, output, dtc, board, mutation):
         "-I", str(tree / "scripts/dtc/include-prefixes"),
         "-x", "assembler-with-cpp", str(source),
     ]).decode("utf-8")
-    if mutation == "drop-hpai" and board == "t8112-j413":
+    if mutation == "drop-hpai" and board == "t6050-k114s":
         text += "\n&aop_audio { /delete-property/ apple,hpai-indicator; };\n"
-    elif mutation == "drop-lpai" and board == "t6040-j616s":
+    elif mutation == "drop-lpai" and board == "t8140-j700":
         text += "\n&aop_audio { /delete-property/ apple,lpai-indicator; };\n"
+    elif mutation == "restore-led-hpai" and board == "t8132-j713":
+        text += "\n&aop_audio { apple,hpai-indicator = <&dcp>; };\n"
     dtb = output / f"{board}.dtb"
     subprocess.run([dtc, "-q", "-I", "dts", "-O", "dtb", "-o", str(dtb)],
                    input=text.encode("utf-8"), check=True)
@@ -83,12 +95,19 @@ def check(board, dts):
             audio.append((path, body, compatible))
     if not audio:
         return None
+    desktop = bool(DESKTOP_MIC_BOARDS.intersection(re.findall(r'"([^"]+)"',
+                                                               prop(root, "compatible") or "")))
     problems = []
     for path, body, compatible in audio:
-        if prop(body, "apple,hpai-indicator") is None:
+        hpai = prop(body, "apple,hpai-indicator") is not None
+        lpai = prop(body, "apple,lpai-indicator") is not None
+        if desktop:
+            if hpai or lpai:
+                problems.append(f"{board}: {path} still has a kernel microphone indicator route")
+            continue
+        if not hpai:
             problems.append(f"{board}: {path} lacks apple,hpai-indicator (array ungated)")
-        needs_lpai = not any(c in compatible for c in NO_LPAI)
-        if needs_lpai and prop(body, "apple,lpai-indicator") is None:
+        if not lpai and not any(c in compatible for c in NO_LPAI):
             problems.append(f"{board}: {path} lacks apple,lpai-indicator (low-power mic ungated)")
     return problems
 
@@ -98,7 +117,7 @@ def main():
     parser.add_argument("--tree", type=Path, default=ROOT)
     parser.add_argument("--dtc", required=True)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--mutation", choices=("drop-hpai", "drop-lpai"))
+    parser.add_argument("--mutation", choices=("drop-hpai", "drop-lpai", "restore-led-hpai"))
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     tree = args.tree.resolve()
@@ -116,7 +135,7 @@ def main():
         print(f"Assertion failed: {p}", file=sys.stderr)
     if problems:
         return 1
-    print(f"{checked} laptop boards: every enabled AOP audio node is gated on the display indicator")
+    print(f"{checked} laptop boards: all enabled AOP audio nodes match the indicator routing policy")
     return 0
 
 

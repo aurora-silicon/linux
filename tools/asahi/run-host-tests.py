@@ -104,7 +104,12 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('drop-disp-active-guard',
                                    'drop-idle-hysteresis',
                                    'drop-unpark-on-pin',
-                                   'unpark-while-busy'), out()),
+                                   'unpark-while-busy',
+                                   'drop-fb-active-guard',
+                                   'drop-pfifo-chsw-guard',
+                                   'drop-runlist-pending-guard',
+                                   'drop-pbdma-valid-guard',
+                                   'skip-bad0-engine-status'), out()),
     'nouveau-gp10x-iccsense-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-fxp8-8',
                                    'drop-signed-shunt',
@@ -229,7 +234,7 @@ ASAHI_TESTS = {
     'aop-audio-open-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-power-guard', 'no-dismiss', 'swap-dma-power-order'), out()),
     'mic-indicator-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
-        + mutations('--mutation', ('drop-hpai', 'drop-lpai'), out('--output') + ['--dtc', '{dtc}']),
+        + mutations('--mutation', ('drop-hpai', 'drop-lpai', 'restore-led-hpai'), out('--output') + ['--dtc', '{dtc}']),
     'aop-bootargs-tests.py': [([], PASS)],
     # 24dc422773c9 registers another child device for each repeated service announcement.
     'aop-service-tests.py': [([], PASS),
@@ -1180,6 +1185,19 @@ SUITES = [
     ('fwabi-dcp-push-sizes-clone-names', FWABI, ['python3', '-I', '-B', 'dcp-push-sizes-tests.py', '--mutation', 'clone-names'], KILL),
     ('fwabi-dcp-push-sizes-map-literals', FWABI, ['python3', '-I', '-B', 'dcp-push-sizes-tests.py', '--mutation', 'map-literals'], KILL),
     ('fwabi-inventory', FWABI, ['python3', '-I', '-B', 'inventory-tests.py']),
+    # fwabi: the sleep profiles' power-state lists equal the PMGR power-controllers of the device tree.
+    ('fwabi-sleep-dt', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py']),
+    ('fwabi-sleep-dt-drop-word', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py', '--mutation', 'drop-word'], KILL),
+    ('fwabi-sleep-dt-repeat-word', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py', '--mutation', 'repeat-word'], KILL),
+    ('fwabi-sleep-dt-expression', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py', '--mutation', 'expression'], KILL),
+    ('fwabi-sleep-dt-add-node', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py', '--mutation', 'add-node'], KILL),
+    ('fwabi-sleep-dt-child-node', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py', '--mutation', 'child-node'], KILL),
+    ('fwabi-sleep-dt-renamed-reg', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py', '--mutation', 'renamed-reg'], KILL),
+    ('fwabi-sleep-adt', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py']),
+    ('fwabi-sleep-adt-drop-word', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'drop-word'], KILL),
+    ('fwabi-sleep-adt-repeat-word', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'repeat-word'], KILL),
+    ('fwabi-sleep-adt-adt-word', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'adt-word'], KILL),
+    ('fwabi-sleep-adt-other-pmgr', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'other-pmgr'], KILL),
     ('fwabi-facts-update', FWABI, ['python3', '-I', '-B', 'facts-update-tests.py']),
     ('fwabi-facts-update-overwrite', FWABI, ['python3', '-I', '-B', 'facts-update-tests.py', '--mutation', 'overwrite'], KILL),
     ('fwabi-facts-update-duplicate', FWABI, ['python3', '-I', '-B', 'facts-update-tests.py', '--mutation', 'duplicate'], KILL),
