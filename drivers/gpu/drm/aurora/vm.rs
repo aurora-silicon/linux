@@ -553,23 +553,11 @@ impl Vm {
         }
     }
 
-    /// Stop completion delivery for a Classic render pair's stamp slot and wait until no
-    /// hard-IRQ handler still holds it, so the slot is never torn down in IRQ context. Work the
-    /// FS completion stamp shows finished (its IRQ may not have been handled yet) retires as
-    /// done; only work it has not reached is cancelled.
+    /// End a drained Classic render pair's fences (`Firmware::finish_slot`): work its FS
+    /// completion stamp shows finished retires as done, anything else is cancelled.
     fn retire_classic_render_slot(st: &mut VmClassicRenderState) {
-        st.fw.unregister_slot(st.pipe.fs_event_id);
-        // SAFETY: `CL_R_FS_USER_STAMP_OFF` lies within `rgraph` (`CL_R_GRAPH_BYTES` = 0x9000),
-        // the live stamp cell this slot was registered with.
-        unsafe {
-            st.fw.retire_to_user_stamp(
-                &st.stamp_slot,
-                st.pipe.rgraph.cpu.add(CL_R_FS_USER_STAMP_OFF),
-            );
-        }
-        st.stamp_slot.abort_all(ECANCELED);
+        st.fw.finish_slot(st.pipe.fs_event_id);
         st.stamp_slot.detach_pages();
-        st.fw.sync_irq_slot_readers();
         st.pipe.stamp_base = st.stamp_slot.current_stamp();
     }
 
@@ -586,7 +574,14 @@ impl Vm {
             return;
         };
         let drained = Self::drain_classic_render(&st);
-        Self::retire_classic_render_slot(&mut st);
+        if drained {
+            Self::retire_classic_render_slot(&mut st);
+        } else {
+            /* The job may still run: its fences stay pending, and the pair's slot stays
+             * registered so they end when it completes or a GPU recovery drops it. The
+             * quarantine reclaim finishes the slot. */
+            st.pipe.stamp_base = st.stamp_slot.current_stamp();
+        }
         let VmClassicRenderState {
             fw, pipe, claim, ..
         } = st;
@@ -2009,7 +2004,12 @@ impl PinnedDrop for Vm {
              * alive rather than either being freed. */
             kernel::warn_on!(true);
             let drained = Self::drain_classic_render(&st);
-            Self::retire_classic_render_slot(&mut st);
+            if drained {
+                Self::retire_classic_render_slot(&mut st);
+            } else {
+                /* The registration outlives this VM's status page. */
+                st.stamp_slot.detach_pages();
+            }
             let VmClassicRenderState {
                 fw, pipe, claim, ..
             } = st;

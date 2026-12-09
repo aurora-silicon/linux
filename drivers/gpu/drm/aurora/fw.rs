@@ -1006,7 +1006,6 @@ pub(crate) struct Firmware {
     classic_recovery_work: AtomicU64,
     classic_recovery_active: AtomicBool,
     kick_in_flight: AtomicU32,
-    irq_slot_readers: AtomicU32,
     classic_last_fault_info: AtomicU64,
     classic_last_fault_addr: AtomicU64,
     classic_last_blamed_qid: AtomicI32,
@@ -1161,7 +1160,6 @@ impl Firmware {
                 classic_recovery_work: AtomicU64::new(0),
                 classic_recovery_active: AtomicBool::new(false),
                 kick_in_flight: AtomicU32::new(0),
-                irq_slot_readers: AtomicU32::new(0),
                 classic_last_fault_info: AtomicU64::new(0),
                 classic_last_fault_addr: AtomicU64::new(0),
                 classic_last_blamed_qid: AtomicI32::new(-1),
@@ -2377,9 +2375,8 @@ impl Firmware {
                                 as *mut shim::WorkCtx;
                             let _ = shim::work_queue(w);
                         } else if tag == abi::EVENT_TAG_FAULT && w2 < MAX_QIDS {
-                            self.irq_slot_readers.fetch_add(1, Ordering::AcqRel);
-                            let entry = self.slots.lock()[w2 as usize].clone();
-                            if let Some(ent) = entry {
+                            let slots = self.slots.lock();
+                            if let Some(ent) = slots[w2 as usize].as_ref() {
                                 ent.slot.note_fault_hardirq(
                                     kernel::uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT,
                                     faddr << 6,
@@ -2392,9 +2389,7 @@ impl Firmware {
                                     gpu_ts,
                                     &self.completions_total,
                                 );
-                                drop(ent);
                             }
-                            self.irq_slot_readers.fetch_sub(1, Ordering::Release);
                         }
                     }
                 }
@@ -2486,15 +2481,6 @@ impl Firmware {
         }
     }
 
-    pub(crate) fn sync_irq_slot_readers(&self) {
-        for _ in 0..200 {
-            if self.irq_slot_readers.load(Ordering::Acquire) == 0 {
-                break;
-            }
-            fsleep(Delta::from_micros(50));
-        }
-    }
-
     /// The completion stamp in a pipe's `user_stamp` cell (24 bits, `stamp * 0x100` on the wire).
     ///
     /// # Safety
@@ -2506,35 +2492,39 @@ impl Firmware {
         (raw / 0x100) as u64
     }
 
-    /// Retire, from task context, every entry of `slot` that the `user_stamp` cell at
-    /// `stamp_cpu` shows finished, exactly as the completion IRQ would have.
-    ///
-    /// # Safety
-    /// `stamp_cpu` must point to the live `user_stamp` cell `slot` was registered with.
-    pub(crate) unsafe fn retire_to_user_stamp(&self, slot: &StampSlot, stamp_cpu: *mut u8) {
-        // SAFETY: guaranteed by the caller.
-        let hw_stamp = unsafe { Self::read_user_stamp(stamp_cpu) };
-        slot.retire_hardirq(hw_stamp, shim::timer_counter(), &self.completions_total);
-    }
-
+    /// Retire `ev`'s slot up to its stamp cell. Runs under `slots`, so `unregister_slot` (and
+    /// `finish_slot`) is a barrier: once it returns, no IRQ uses the slot or its stamp cell.
     fn retire_qid_hardirq(&self, ev: u32, gpu_ts: u64) {
         if ev >= MAX_QIDS {
             return;
         }
-        self.irq_slot_readers.fetch_add(1, Ordering::AcqRel);
-        let entry = self.slots.lock()[ev as usize].clone();
-        if let Some(ent) = entry {
-            let hw_stamp = if ent.user_stamp_cpu != 0 {
-                // SAFETY: `user_stamp_cpu` points to the queue's live uncached `user_stamp` cell.
-                unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) }
-            } else {
-                u64::MAX
-            };
+        let slots = self.slots.lock();
+        if let Some(ent) = slots[ev as usize].as_ref() {
+            // SAFETY: a registered `user_stamp_cpu` is the pipe's or graph's live stamp cell; it
+            // outlives the registration.
+            let hw_stamp = unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) };
             ent.slot
                 .retire_hardirq(hw_stamp, gpu_ts, &self.completions_total);
-            drop(ent);
         }
-        self.irq_slot_readers.fetch_sub(1, Ordering::Release);
+    }
+
+    /// Stop completion delivery on `ev` and end every fence still pending on its slot: retire
+    /// what the stamp cell shows finished, and cancel the rest. Call only once firmware can no
+    /// longer run that work (it drained, was killed, or a GPU recovery dropped it): a fence
+    /// never ends while its job may still run.
+    pub(crate) fn finish_slot(&self, ev: u32) {
+        if ev >= MAX_QIDS {
+            return;
+        }
+        let Some(ent) = self.slots.lock()[ev as usize].take() else {
+            return;
+        };
+        // SAFETY: as in `retire_qid_hardirq`; the caller still holds the pipe or graph.
+        let hw_stamp = unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) };
+        ent.slot
+            .retire_hardirq(hw_stamp, shim::timer_counter(), &self.completions_total);
+        ent.slot.abort_all(ECANCELED);
+        ent.slot.drain_retired_timestamps();
     }
 
     /// Submit one 0x18-byte `SubmitRecord` to Classic 27.2 channel `ch` (0=TA, 1=FS, 2=Compute)
@@ -4323,39 +4313,50 @@ impl Firmware {
                  * fault ONLY the guilty client(s) matching `blamed_qid` or `fault_asid`
                  * and cancel innocent bystander fences without faulting their VMs. */
                 if recovered {
-                    let mut guilty: KVec<Arc<StampSlot>> = KVec::new();
-                    let mut bystanders: KVec<Arc<StampSlot>> = KVec::new();
+                    let mut guilty = [0u64; 2];
                     {
                         let slots = self.slots.lock();
                         for (qid, slot_opt) in slots.iter().enumerate() {
                             let Some(ent) = slot_opt else { continue };
-                            let is_guilty = (blamed_qid >= 0
+                            if (blamed_qid >= 0
                                 && (qid as u32 == blamed_qid as u32
                                     || ent.aux_qid == blamed_qid as u32))
-                                || (fault_asid != 0 && ent.asid == fault_asid);
-                            if is_guilty {
-                                let _ = guilty.push(ent.slot.clone(), GFP_ATOMIC);
-                            } else if ent.slot.in_flight() > 0 {
-                                let _ = bystanders.push(ent.slot.clone(), GFP_ATOMIC);
+                                || (fault_asid != 0 && ent.asid == fault_asid)
+                            {
+                                guilty[qid / 64] |= 1u64 << (qid % 64);
                             }
                         }
                     }
                     /* Only a client firmware names (by queue or ASID) is faulted and sees the fault
                      * address. Without a name nobody is blamed: in-flight work is cancelled and
                      * every VM stays usable, since faulting a bystander would leave it unusable
-                     * for good and hand it another client's fault address. */
-                    for slot in guilty.iter() {
-                        slot.note_fault_hardirq(
-                            kernel::uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT,
-                            fault_va,
-                            fault_unit,
-                            ((finfo >> 8) & 0xffff_ffff) as u32,
-                            rgen,
+                     * for good and hand it another client's fault address. Work a stamp cell
+                     * shows finished retires as done first. */
+                    for qid in 0..MAX_QIDS as usize {
+                        let slots = self.slots.lock();
+                        let Some(ent) = slots[qid].as_ref() else {
+                            continue;
+                        };
+                        // SAFETY: as in `retire_qid_hardirq`.
+                        let hw_stamp =
+                            unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) };
+                        ent.slot.retire_hardirq(
+                            hw_stamp,
+                            shim::timer_counter(),
+                            &self.completions_total,
                         );
-                        slot.abort_all(EIO);
-                    }
-                    for slot in bystanders.iter() {
-                        slot.abort_all(ECANCELED);
+                        if guilty[qid / 64] & (1u64 << (qid % 64)) != 0 {
+                            ent.slot.note_fault_hardirq(
+                                kernel::uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT,
+                                fault_va,
+                                fault_unit,
+                                ((finfo >> 8) & 0xffff_ffff) as u32,
+                                rgen,
+                            );
+                            ent.slot.abort_all(EIO);
+                        } else {
+                            ent.slot.abort_all(ECANCELED);
+                        }
                     }
                     if !is_classic {
                         self.reclaim_quarantined_sksm();
@@ -4636,6 +4637,7 @@ impl Firmware {
             |g| g.can_reclaim(cur_rgen, |c| self.was_cookie_killed(c)),
             |mut g| {
                 let qid = g.qid;
+                self.finish_slot(qid);
                 g.unbind_pinned_vm();
                 drop(g);
                 self.free_qid(qid);
@@ -4646,6 +4648,7 @@ impl Firmware {
             |g| g.can_reclaim(cur_rgen, |c| self.was_cookie_killed(c)),
             |mut g| {
                 let slot_id = g.slot_id;
+                self.finish_slot(g.fs_qid);
                 g.unbind_pinned_vm();
                 drop(g);
                 self.return_sksm_render_graph(slot_id, None);
@@ -4965,6 +4968,7 @@ impl Firmware {
             |e| {
                 let ClassicCompQuarantine { pipe, vm, .. } = e;
                 let qid = pipe.qid;
+                self.finish_slot(pipe.event_id);
                 self.return_classic_comp_pipe(pipe);
                 self.free_qid(qid);
                 drop(vm);
@@ -4990,6 +4994,7 @@ impl Firmware {
             },
             |e| {
                 let ClassicRenderQuarantine { pipe, vm, .. } = e;
+                self.finish_slot(pipe.fs_event_id);
                 vm.release_quarantined_classic_render(pipe.pair_id);
                 self.return_classic_render_pipe(pipe);
                 drop(vm);
@@ -5149,19 +5154,13 @@ impl Firmware {
         asid: u32,
         aux_qid: u32,
     ) {
-        if ev < MAX_QIDS {
+        if ev < MAX_QIDS && user_stamp_cpu != 0 {
             self.slots.lock()[ev as usize] = Some(SlotEntry {
                 slot,
                 user_stamp_cpu,
                 asid,
                 aux_qid,
             });
-        }
-    }
-
-    pub(crate) fn unregister_slot(&self, ev: u32) {
-        if ev < MAX_QIDS {
-            self.slots.lock()[ev as usize] = None;
         }
     }
 

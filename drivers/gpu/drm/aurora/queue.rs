@@ -1808,6 +1808,8 @@ impl PooledGraph for SksmComputeGraph {
 
 impl Drop for SksmComputeGraph {
     fn drop(&mut self) {
+        /* Before the pinned VM (whose status page the slot writes) and the stamp cell go. */
+        self.fw.finish_slot(self.qid);
         self.unbind_pinned_vm();
         self.fw.unregister_sksm_pblock(self.qid);
         self.fw.unmap_lower_ranges(&self.layout().lower_ranges());
@@ -1844,7 +1846,7 @@ pub(crate) struct SksmRenderGraph {
     last_reset_gen: u64,
     needs_reconfig: bool,
     ta_qid: u32,
-    fs_qid: u32,
+    pub(crate) fs_qid: u32,
     pb_slot: u32,
     pb_token: u64,
     fl_slot: u32,
@@ -2797,10 +2799,11 @@ impl PooledGraph for SksmRenderGraph {
 
 impl Drop for SksmRenderGraph {
     fn drop(&mut self) {
+        /* Before the pinned VM (whose status page the slot writes) and the stamp cell go. */
+        self.fw.finish_slot(self.fs_qid);
         self.unbind_pinned_vm();
         self.fw.unregister_sksm_pblock(self.ta_qid);
         self.fw.unregister_sksm_pblock(self.fs_qid);
-        self.fw.unregister_slot(self.fs_qid);
         self.fw.unmap_lower_ranges(&self.lower_ranges());
         /* The objects then remove their own lower aliases, and `_qids` frees the QIDs last. */
     }
@@ -5582,10 +5585,11 @@ impl Queue {
         Ok(())
     }
 
+    /// `QUEUE_DESTROY`: refuse further kicks. As in stock (`file.rs` queue_destroy), the
+    /// queue's fences end only through completion or a GPU recovery, never here; dropping the
+    /// queue returns or quarantines its pipes and graphs.
     pub(crate) fn destroy(&self) {
         self.inner.lock().destroyed = true;
-        self.stamp_slot.abort_all(ECANCELED);
-        self.render_stamp_slot.abort_all(ECANCELED);
     }
 }
 
@@ -5618,13 +5622,14 @@ impl PinnedDrop for Queue {
                     pipe.last_target,
                 )
             };
-            self.fw.unregister_slot(self.event_id);
-            self.stamp_slot.abort_all(ECANCELED);
-            self.stamp_slot.detach_pages();
+            self.stamp_slot.detach_progress_ptr(prog_ptr);
             pipe.stamp_base = self.stamp_slot.current_stamp();
             if drained {
+                self.fw.finish_slot(self.event_id);
                 self.fw.return_classic_comp_pipe(pipe);
             } else {
+                /* The slot stays registered: the job's fence ends when it completes or a GPU
+                 * recovery drops it, and the quarantine reclaim finishes the slot. */
                 /* The last job may still run in this VM: keep the pipe and its QID out of use
                  * and the VM (ASID, page tables) alive until firmware reclaims the pipe. */
                 keep_qid_quarantined = true;
@@ -5655,9 +5660,7 @@ impl PinnedDrop for Queue {
                         fsleep(Delta::from_micros(50));
                     }
                 }
-                self.fw.unregister_slot(self.qid);
-                self.stamp_slot.abort_all(ECANCELED);
-                self.stamp_slot.detach_pages();
+                self.stamp_slot.detach_progress_ptr(prog_ptr);
                 self.vm.release_sksm_wn_mask(sc.wn_active_mask);
                 sc.wn_active_mask = 0;
                 sc.wn_stamp = [0; SKSM_WN_SLOTS];
@@ -5670,6 +5673,7 @@ impl PinnedDrop for Queue {
                         let fl_ok =
                             sched_ok && self.fw.sksm_release_freelist(sc.fl_gen, sc.fl_slot);
                         if fl_ok {
+                            self.fw.finish_slot(self.qid);
                             /* Re-seed scheduler header & WorkHead and advance fl_gen/wn_next for the next VM. */
                             // SAFETY: `ctx_state` is 48 KiB WriteCombined DMA memory.
                             unsafe {
@@ -5711,6 +5715,7 @@ impl PinnedDrop for Queue {
                             self.fw.quarantine_sksm_comp_graph(sc);
                         }
                     } else {
+                        self.fw.finish_slot(self.qid);
                         sc.restore_default_pool();
                         sc.unbind_vm(&self.vm);
                         self.fw.return_sksm_comp_graph(sc);
@@ -5741,13 +5746,10 @@ impl PinnedDrop for Queue {
                     quarantined_vm = true;
                     self.fw.quarantine_sksm_comp_graph(sc);
                 } else {
+                    self.fw.finish_slot(self.qid);
                     sc.unbind_vm(&self.vm);
                     drop(sc);
                 }
-            } else {
-                self.fw.unregister_slot(self.qid);
-                self.stamp_slot.abort_all(ECANCELED);
-                self.stamp_slot.detach_pages();
             }
             if let Some(mut sr) = sksm_rend {
                 let mut drained = sr.is_drained();
@@ -5763,11 +5765,7 @@ impl PinnedDrop for Queue {
                         fsleep(Delta::from_micros(50));
                     }
                 }
-                self.fw.unregister_slot(sr.fs_qid);
-                self.render_stamp_slot.abort_all(ECANCELED);
-                self.stamp_slot.drain_retired_timestamps();
-                self.render_stamp_slot.drain_retired_timestamps();
-                self.render_stamp_slot.detach_pages();
+                self.render_stamp_slot.detach_progress_ptr(prog_ptr);
                 self.vm.release_sksm_wn_mask(sr.wn_active_mask);
                 sr.wn_active_mask = 0;
                 sr.wn_stamp = [0; SKSM_WN_SLOTS];
@@ -5781,6 +5779,7 @@ impl PinnedDrop for Queue {
                         let fl_ok =
                             sched_ok && self.fw.sksm_release_freelist(sr.fl_gen, sr.fl_slot);
                         if fl_ok {
+                            self.fw.finish_slot(sr.fs_qid);
                             /* Firmware consumed SchedulerStateRelease & FreeListRelease:
                              * re-seed the scheduler header, arm PB Control.reset=1, and renew
                              * pb_token & fl_gen so the next VM cleanly rebinds this graph. */
@@ -5836,6 +5835,7 @@ impl PinnedDrop for Queue {
                             self.fw.quarantine_sksm_render_graph(slot_id, sr);
                         }
                     } else {
+                        self.fw.finish_slot(sr.fs_qid);
                         sr.unbind_vm(&self.vm);
                         self.fw.return_sksm_render_graph(slot_id, Some(sr));
                     }
@@ -5862,21 +5862,17 @@ impl PinnedDrop for Queue {
                     quarantined_vm = true;
                     self.fw.quarantine_sksm_render_graph(slot_id, sr);
                 } else {
+                    self.fw.finish_slot(sr.fs_qid);
                     sr.unbind_vm(&self.vm);
                     drop(sr);
                     self.fw.return_sksm_render_graph(slot_id, None);
                 }
             }
         }
-        self.stamp_slot.abort_all(ECANCELED);
-        self.render_stamp_slot.abort_all(ECANCELED);
-        self.stamp_slot.drain_retired_timestamps();
-        self.render_stamp_slot.drain_retired_timestamps();
-        self.stamp_slot.detach_pages();
-        self.render_stamp_slot.detach_pages();
-        /* Ensure no concurrent hard-IRQ handler still holds a cloned Arc<StampSlot>
-         * before Queue drops (preventing StampSlot/timestamp teardown in IRQ context). */
-        self.fw.sync_irq_slot_readers();
+        /* A slot still registered (its pipe or graph quarantined) keeps its pending fences;
+         * only the progress page, freed with this queue, is detached from it. */
+        self.stamp_slot.detach_progress_ptr(prog_ptr);
+        self.render_stamp_slot.detach_progress_ptr(prog_ptr);
         self.stamp_slot.drain_retired_timestamps();
         self.render_stamp_slot.drain_retired_timestamps();
         crate::shim::vma_revoke(self.progress_bo.as_raw(), self.owner_file);

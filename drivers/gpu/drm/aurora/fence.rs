@@ -377,8 +377,8 @@ impl StampSlot {
         Ok(fence)
     }
 
-    /// Retire all completed stamps up to `hw_stamp` directly in raw hard-IRQ.
-    /// Returns number of fences retired.
+    /// Retire every pending entry up to the 24-bit hardware stamp `hw_stamp` (`raw / 0x100`),
+    /// in any context. Returns the number of fences retired.
     pub(crate) fn retire_hardirq(
         &self,
         hw_stamp: u64,
@@ -390,18 +390,13 @@ impl StampSlot {
 
         {
             let mut g = self.inner.lock();
-            let retired_val = if hw_stamp == u64::MAX {
-                g.retired_stamp = g.next_stamp;
-                g.retired_stamp
-            } else {
-                /* Extend 24-bit hardware stamp (`raw / 0x100`) monotonically across wraps. */
-                let delta = (hw_stamp as u32).wrapping_sub(g.retired_stamp as u32) & 0x00ff_ffff;
-                if delta == 0 || delta >= 0x0080_0000 {
-                    return 0;
-                }
-                g.retired_stamp = g.retired_stamp.wrapping_add(delta as u64);
-                g.retired_stamp
-            };
+            /* Extend 24-bit hardware stamp (`raw / 0x100`) monotonically across wraps. */
+            let delta = (hw_stamp as u32).wrapping_sub(g.retired_stamp as u32) & 0x00ff_ffff;
+            if delta == 0 || delta >= 0x0080_0000 {
+                return 0;
+            }
+            g.retired_stamp = g.retired_stamp.wrapping_add(delta as u64);
+            let retired_val = g.retired_stamp;
             let prog = g.progress_ptr;
 
             while g.tail != g.head {
