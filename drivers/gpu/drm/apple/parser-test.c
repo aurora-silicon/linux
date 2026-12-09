@@ -2458,8 +2458,10 @@ static void parser_panel_j604_m4_edid(struct kunit *test)
 
 	KUNIT_EXPECT_EQ(test, be16_to_cpu(raw->product_id.manufacturer_name), 0x0610U);
 	KUNIT_EXPECT_EQ(test, raw->extensions, (u8)1);
-	KUNIT_EXPECT_EQ(test, raw->input, (u8)DRM_EDID_INPUT_DIGITAL);
-	KUNIT_EXPECT_EQ(test, raw->features, (u8)DRM_EDID_FEATURE_PREFERRED_TIMING);
+	KUNIT_EXPECT_EQ(test, raw->input,
+			(u8)(DRM_EDID_INPUT_DIGITAL | DRM_EDID_DIGITAL_DEPTH_10));
+	KUNIT_EXPECT_EQ(test, raw->features,
+			(u8)(DRM_EDID_FEATURE_PREFERRED_TIMING | DRM_EDID_FEATURE_CONTINUOUS_FREQ));
 	KUNIT_EXPECT_TRUE(test,
 			  dcp_edid_has_color_space(raw, dcp_color_space_lookup("display-p3")));
 	KUNIT_EXPECT_NE(test, raw->red_x, (u8)0);
@@ -2490,7 +2492,10 @@ static void parser_panel_j604_m4_edid(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cta[12], (u8)160);
 	KUNIT_EXPECT_EQ(test, cta[13], (u8)138);
 
-	/* Verify DRM parsed HDR sink metadata. */
+	/* Verify DRM parsed bit depth, VRR range and HDR sink metadata. */
+	KUNIT_EXPECT_EQ(test, connector->display_info.bpc, 10U);
+	KUNIT_EXPECT_EQ(test, connector->display_info.monitor_range.min_vfreq, (u16)24);
+	KUNIT_EXPECT_EQ(test, connector->display_info.monitor_range.max_vfreq, (u16)121);
 	KUNIT_EXPECT_EQ(test, connector->display_info.hdr_sink_metadata.hdmi_type1.eotf, (u8)0x05);
 	KUNIT_EXPECT_EQ(test, connector->display_info.hdr_sink_metadata.hdmi_type1.metadata_type,
 			(u8)0x01);

@@ -606,6 +606,8 @@ const struct drm_edid *dcp_panel_edid(const struct dcp_display_metadata *metadat
 	block.version = 1;
 	block.revision = 4;
 	block.input = DRM_EDID_INPUT_DIGITAL;
+	if (metadata->pq)
+		block.input |= DRM_EDID_DIGITAL_DEPTH_10;
 	block.width_cm = dimensions.width_cm;
 	block.height_cm = dimensions.height_cm;
 	block.gamma = 0xff;
@@ -616,6 +618,8 @@ const struct drm_edid *dcp_panel_edid(const struct dcp_display_metadata *metadat
 	/* Missing or malformed optional colour data leaves the identity usable. */
 	dcp_panel_color(&block, metadata, target);
 	block.features = DRM_EDID_FEATURE_PREFERRED_TIMING;
+	if (metadata->vrr_min_hz)
+		block.features |= DRM_EDID_FEATURE_CONTINUOUS_FREQ;
 	memset(block.standard_timings, 1, sizeof(block.standard_timings));
 	snprintf(name, sizeof(name), "%.3s %04x", metadata->manufacturer, metadata->product);
 	ret = dcp_metadata_text(&block.detailed_timings[1], EDID_DETAIL_MONITOR_NAME,
