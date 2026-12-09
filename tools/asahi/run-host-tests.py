@@ -882,6 +882,14 @@ ASAHI_TESTS = {
                                    'block-firmware-early', 'skip-compute-producer-check',
                                    'skip-render-producer-check', 'copy-try-early-bool',
                                    'host-deps-skip-shared'), []),
+    'g17-inline-doorbell-coalesce-tests.py': [([], PASS)]
+        + mutations('--mutation', ('drop-guard-drop-flush', 'drop-rt-sched-flush',
+                                   'drop-render-fallback-flush',
+                                   'drop-compute-fallback-flush',
+                                   'skip-generation-check',
+                                   'clear-mismatched-pending',
+                                   'ring-new-before-flush-mismatch',
+                                   'drop-lease-before-matching-ring'), []),
     'g17-m5-rt-scheduler-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-wdog-slot-guard', 'drop-deadline-check', 'drop-in-task-guard'), []),
     'g17-direct-stage-prefixes-tests.py': [([], PASS)]
