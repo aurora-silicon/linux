@@ -464,7 +464,8 @@ static const struct v4l2_m2m_ops asc_m2m_ops = {
  */
 /*
  * MSR23 builds its jobs (apple-scaler-msr23.c) for B,G,R,A, NV12, NV16, NV24,
- * P010 and GREY. The older engines never offer the MSR23-only formats.
+ * P010, GREY and Apple lossless 4:2:0 (AL8V). The older engines never offer
+ * the MSR23-only formats.
  */
 static bool asc_fmt_ok(const struct apple_scaler *asc, const struct asc_format *f)
 {
@@ -479,6 +480,7 @@ static bool asc_fmt_ok(const struct apple_scaler *asc, const struct asc_format *
 		case V4L2_PIX_FMT_NV24:
 		case V4L2_PIX_FMT_P010:
 		case V4L2_PIX_FMT_GREY:
+		case V4L2_PIX_FMT_APPLE_L8V0:
 			return true;
 		}
 		return false;
@@ -1621,6 +1623,7 @@ static void msr23_sub(u32 v4l2, u32 *hs, u32 *vs)
 	case V4L2_PIX_FMT_NV12:
 	case V4L2_PIX_FMT_NV12M:
 	case V4L2_PIX_FMT_P010:
+	case V4L2_PIX_FMT_APPLE_L8V0:
 		*hs = 2;
 		*vs = 2;
 		return;
@@ -1641,10 +1644,18 @@ static void msr23_pic(struct msr23_pic *p, const struct v4l2_pix_format_mplane *
 {
 	u32 hs, vs;
 
-	msr23_sub(f->pixelformat, &hs, &vs);
 	p->fourcc = f->pixelformat;
 	p->width = f->width;
 	p->height = f->height;
+	if (f->pixelformat == V4L2_PIX_FMT_APPLE_L8V0) {
+		struct asc_lossless_geom g;
+
+		asc_lossless_geom(f->width, f->height, &g);
+		p->stride[0] = g.y_pitch;
+		p->stride[1] = g.c_pitch;
+		return;
+	}
+	msr23_sub(f->pixelformat, &hs, &vs);
 	p->stride[0] = f->plane_fmt[0].bytesperline;
 	if (!hs)
 		p->stride[1] = 0;
@@ -1675,8 +1686,10 @@ static bool msr23_full(const struct v4l2_pix_format_mplane *f)
 static int msr23_job_of(const struct apple_scaler_ctx *ctx, struct msr23_job *job)
 {
 	const struct v4l2_pix_format_mplane *s = &ctx->src, *d = &ctx->dst;
-	bool ys = v4l2_is_format_yuv(v4l2_format_info(s->pixelformat));
-	bool yd = v4l2_is_format_yuv(v4l2_format_info(d->pixelformat));
+	const struct asc_format *sf = asc_find_format(s->pixelformat);
+	const struct asc_format *df = asc_find_format(d->pixelformat);
+	bool ys = sf ? sf->yuv : v4l2_is_format_yuv(v4l2_format_info(s->pixelformat));
+	bool yd = df ? df->yuv : v4l2_is_format_yuv(v4l2_format_info(d->pixelformat));
 	const struct v4l2_pix_format_mplane *y = ys ? s : d;
 
 	if (ys && yd && (msr23_enc(s) != msr23_enc(d) || msr23_full(s) != msr23_full(d)))
@@ -1767,10 +1780,33 @@ static int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx, struct vb2_b
 	/* NC0 at the start of the spill buffer, NC1 after it */
 	msr23_ptr(img, MSR23_PTR_NC0, spill_iova);
 	msr23_ptr(img, MSR23_PTR_NC1, spill_iova + (dma_addr_t)out.nc0 * MSR23_NC_PAGE);
-	for (k = 0; k < out.planes[0]; k++)
-		msr23_ptr(img, MSR23_PTR_SRC(k), msr23_plane(&ctx->src, src, k));
-	for (k = 0; k < out.planes[1]; k++)
-		msr23_ptr(img, MSR23_PTR_DST(k), msr23_plane(&ctx->dst, dst, k) + out.dst_off[k]);
+	if (ctx->src.pixelformat == V4L2_PIX_FMT_APPLE_L8V0) {
+		struct asc_lossless_geom g;
+		dma_addr_t base = vb2_dma_contig_plane_dma_addr(src, 0);
+
+		asc_lossless_geom(ctx->src.width, ctx->src.height, &g);
+		msr23_ptr(img, MSR23_PTR_SRC(0), base);
+		msr23_ptr(img, MSR23_PTR_SRC(1), base + g.c);
+		msr23_ptr(img, MSR23_PTR_SRC_META(0), base + g.y_meta);
+		msr23_ptr(img, MSR23_PTR_SRC_META(1), base + g.c_meta);
+	} else {
+		for (k = 0; k < out.planes[0]; k++)
+			msr23_ptr(img, MSR23_PTR_SRC(k), msr23_plane(&ctx->src, src, k));
+	}
+	if (ctx->dst.pixelformat == V4L2_PIX_FMT_APPLE_L8V0) {
+		struct asc_lossless_geom g;
+		dma_addr_t base = vb2_dma_contig_plane_dma_addr(dst, 0);
+
+		asc_lossless_geom(ctx->dst.width, ctx->dst.height, &g);
+		msr23_ptr(img, MSR23_PTR_DST(0), base);
+		msr23_ptr(img, MSR23_PTR_DST(1), base + g.c);
+		msr23_ptr(img, MSR23_PTR_DST_META(0), base + g.y_meta);
+		msr23_ptr(img, MSR23_PTR_DST_META(1), base + g.c_meta);
+	} else {
+		for (k = 0; k < out.planes[1]; k++)
+			msr23_ptr(img, MSR23_PTR_DST(k),
+				  msr23_plane(&ctx->dst, dst, k) + out.dst_off[k]);
+	}
 	/*
 	 * Block 0 +0x60 is the frame id too: it must equal the record's word 1
 	 * (the tiler refuses a job where they differ).

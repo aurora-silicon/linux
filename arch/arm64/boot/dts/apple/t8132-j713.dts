@@ -273,3 +273,5 @@
 &hpm1 {
 	apple,no-data-role-swap;
 };
+
+#include "macbook-air-13-camera-cutout.dtsi"

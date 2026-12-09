@@ -15,7 +15,7 @@
   "26B8125": "27.2",
   "26C5035r": "27.3 beta 1"
  },
- "driver_ref": "b1c4e5c6",
+ "driver_ref": "62ac1529",
  "gpu_abi": {
   "25G76": {
    "G16X": {
@@ -1100,6 +1100,14 @@
    "verdict": "MATCH"
   },
   {
+   "builds": [],
+   "file": "drivers/accel/ane/ane_fw_platform.c",
+   "kind": "ane-pin",
+   "name": "ane_t8152_code_26a434",
+   "value": "c1333551d2eb80a0ebe21847bc3450256b6f9c2b72b7ea33ef9e414a753e0a44",
+   "verdict": "LOADED-NOSHAPE"
+  },
+  {
    "builds": [
     "25G83"
    ],
@@ -1118,6 +1126,16 @@
    "kind": "ave-crc",
    "name": "AVE_FW_TEXT_CRC_T6000_26B123",
    "value": "0x24812842",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
+    "22G74"
+   ],
+   "file": "drivers/media/platform/apple/ave/ave.h",
+   "kind": "ave-crc",
+   "name": "AVE_FW_TEXT_CRC_T6001_6070",
+   "value": "0x65d16c38",
    "verdict": "MATCH"
   },
   {
@@ -1502,6 +1520,16 @@
    "kind": "gpu-sha256",
    "name": "Apple GFX 26B123 G15S (build b000, iBoot-filled ranges zeroed)",
    "value": "31c7c77a2485887b662ea22de6ccc5f9f687a24b07bdbddf95211a06cd5f573b",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
+    "25G83"
+   ],
+   "file": "drivers/gpu/drm/asahi/hw/t6040.rs",
+   "kind": "gpu-sha256",
+   "name": "Apple GFX 25G83 for T6040 (build b000, iBoot-filled ranges zeroed)",
+   "value": "05634f4a10b968b1ffef3108c31a1dc04aca8e4fe21c6d72e3ce800f33810eae",
    "verdict": "MATCH"
   },
   {
@@ -4973,7 +5001,7 @@
   ]
  },
  "note": "Values computed from Apple restore images and debug kits by the firmware-ABI ingest; traces/fwabi/20261208-ipsw-validation/README.md. Regenerate with the private sweep, do not hand-edit.",
- "run": "20261208",
+ "run": "20261209",
  "tables": {
   "iomfb_h17p.c:dcp_methods": [
    "25F84",

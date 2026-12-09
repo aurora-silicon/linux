@@ -1260,3 +1260,5 @@
 };
 
 #include "t8142-j813-usb4.dtsi"
+
+#include "macbook-air-13-camera-cutout.dtsi"
