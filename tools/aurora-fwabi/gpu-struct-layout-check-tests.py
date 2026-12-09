@@ -31,6 +31,9 @@ V26 = 'drivers/gpu/drm/asahi/' + chk.V26B123
 SOURCE_MUTATIONS = {
     'hand-padding': (V25, '    pub(crate) unk_e88: [u8; 8],', '    pub(crate) unk_e88: [u8; 0xc],'),
     'hand-aux': (V25, '    pub(crate) max_state: [u32; 2],', '    pub(crate) max_state: [u64; 2],'),
+    # A u8 scalar is checked like any other scalar (only u8 arrays are opaque spacers).
+    'hand-u8': (V25, '    pub(crate) unk_2618: [u8; 4],',
+                '    pub(crate) unk_2618: u8,\n    pub(crate) unk_2619: [u8; 3],'),
     'hand-prefix-split': (V26, 'self.0[0x3c..].copy_from_slice(&old[0x38..0xffc]);',
                           'self.0[0x40..].copy_from_slice(&old[0x38..0xff8]);'),
     'hand-prefix-word': (V26, 'self.0[0x9dc..0x9e0].copy_from_slice(&50u32.to_le_bytes());',
