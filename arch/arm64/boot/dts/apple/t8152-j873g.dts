@@ -736,6 +736,15 @@
 	apple,power-key-id = "PHPC";
 	/* Tell the SMC when the low-power platform profile is on. */
 	apple,low-power-smc-notice;
+	/*
+	 * T8152 GPU busy-share memory-state ladder on J873g: DCS 1, 2, 5, 7
+	 * and fabric 0, 0, 1, 4 at 160, 500 and 800 permille. The top column
+	 * matches apple_clpc_hw_t8152's DCS 7 / fabric 4 GPU floor so
+	 * saturated GPU workloads keep full memory bandwidth while light
+	 * compositing drops to DCS 1 / fabric 0.
+	 */
+	apple,gpu-busy-memory-states = <1 2 5 7>, <0 0 1 4>;
+	apple,gpu-busy-permille = <160 500 800>;
 };
 
 &pmp_report {

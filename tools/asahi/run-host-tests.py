@@ -512,6 +512,10 @@ ASAHI_TESTS = {
                                    'split-teardown-no-clear-clock-held'), []),
     'dcp-bw-scratch-window-tests.py': [([], PASS)] + mutations('--mutation', ('old-check', 'start-only'), []),
     'clpc-gpu-demand-tests.py': [([], PASS)],
+    'g18-demand-tests.py': [([], PASS)]
+        + mutations('--mutation', ('no-idle-reset', 'no-long-lift',
+                                   'no-high-duty-lift', 'no-window-charge',
+                                   'no-recheck-cancel'), []),
     'clpc-gpu-get-tests.py': [(out(), PASS)],
     'clpc-ane-cpu-opp-tests.py': [([], PASS)] + mutations('--mutation', ('any-cpu', 'hz', 'leak', 'u32', 'no-parent'), []),
     'clpc-high-power-cleanup-tests.py': [(out(), PASS),
