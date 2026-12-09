@@ -369,26 +369,55 @@ static inline int dcp_privacy_dot_scale(int width, int width_mm)
 	return scale < 1 ? 1 : scale > 4 ? 4 : scale;
 }
 
+#define DCP_PRIVACY_DOT_EDGE_PT		2
+
+static inline int dcp_privacy_clamp(int v, int lo, int hi)
+{
+	return v < lo ? lo : v > hi ? hi : v;
+}
+
 /*
  * Lay the dot out next to @notch (native scanout pixels, the notch rows
- * scanned out at the top: @notch_rows tall). False when it does not fit.
+ * scanned out at the top: @notch_rows tall), moved by the desktop's hint
+ * (@dx_pt, @dy_pt points). The hint is clamped: the dot stays wholly inside
+ * the notch rows, clear of the notch and 2 pt from the panel's sides; a hint
+ * into the notch puts it beside the notch on the nearer side. False when it
+ * does not fit at all.
  */
 static inline bool dcp_privacy_dot_layout(int width, int height, int notch_rows, int scale,
 					  const struct dcp_privacy_rect *notch,
-					  struct dcp_privacy_dot *d)
+					  int dx_pt, int dy_pt, struct dcp_privacy_dot *d)
 {
 	const int unit = DCP_PRIVACY_UNIT;
 	int diameter = DCP_PRIVACY_DOT_PT * scale;
 	int gap = DCP_PRIVACY_DOT_GAP_PT * scale;
 	int bar = notch_rows > 0 ? notch_rows : notch->height;
+	int r = diameter * unit / 2;
+	int edge = DCP_PRIVACY_DOT_EDGE_PT * scale * unit;
+	int lo = notch->x * unit - r, hi = (notch->x + notch->width) * unit + r;
+	int min_cx = edge + r, max_cx = width * unit - edge - r;
 	/* Centre in units, on the panel. */
-	int cx = (notch->x + notch->width + gap) * unit + diameter * unit / 2;
-	int cy = bar * unit / 2;
+	int cx = (notch->x + notch->width + gap) * unit + r + dx_pt * scale * unit;
+	int cy = bar * unit / 2 + dy_pt * scale * unit;
 	int left, top;
 
 	if (scale < 1 || diameter < 2 || bar < diameter || width < DCP_PRIVACY_MIN_SURFACE ||
 	    height < DCP_PRIVACY_MIN_SURFACE || width > 16384 || height > 16384)
 		return false;
+	cy = dcp_privacy_clamp(cy, r, bar * unit - r);
+	cx = dcp_privacy_clamp(cx, min_cx, max_cx);
+	/* Never over the notch: beside it, on the nearer side that has room. */
+	if (cx > lo && cx < hi) {
+		bool left_side = cx - lo < hi - cx;
+
+		if (left_side && lo < min_cx)
+			left_side = false;
+		if (!left_side && hi > max_cx)
+			left_side = true;
+		cx = left_side ? lo : hi;
+		if (cx < min_cx || cx > max_cx)
+			return false;
+	}
 	/* One pixel of edge on each side, for the anti-aliased rim. */
 	left = cx / unit - diameter / 2 - 1;
 	top = cy / unit - diameter / 2 - 1;
@@ -401,9 +430,9 @@ static inline bool dcp_privacy_dot_layout(int width, int height, int notch_rows,
 		d->width = DCP_PRIVACY_MIN_SURFACE;
 	if (d->height < DCP_PRIVACY_MIN_SURFACE)
 		d->height = DCP_PRIVACY_MIN_SURFACE;
-	if (left < 0 || top < 0 || left + d->width > width || top + d->height > height)
-		return false;
-	/* The image keeps its minimum size; the dot sits at its left and top. */
+	/* The image keeps its minimum size and stays on the panel; the dot sits in it. */
+	left = dcp_privacy_clamp(left, 0, width - d->width);
+	top = dcp_privacy_clamp(top, 0, height - d->height);
 	d->x = left;
 	d->y = top;
 	d->cx = cx - left * unit;

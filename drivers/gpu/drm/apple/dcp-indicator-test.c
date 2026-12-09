@@ -306,7 +306,7 @@ static const struct dcp_privacy_rect test_notch = { 1312, 0, 400, 74, 0, 20 };
 
 static bool dot_for(struct kunit *test, struct dcp_privacy_dot *d)
 {
-	bool ok = dcp_privacy_dot_layout(3024, 1964, 74, 2, &test_notch, d);
+	bool ok = dcp_privacy_dot_layout(3024, 1964, 74, 2, &test_notch, 0, 0, d);
 
 	KUNIT_EXPECT_TRUE(test, ok);
 	return ok;
@@ -345,8 +345,65 @@ static void dot_sits_next_to_the_notch(struct kunit *test)
 	{
 		const struct dcp_privacy_rect edge = { 2990, 0, 30, 74, 0, 0 };
 
-		KUNIT_EXPECT_FALSE(test, dcp_privacy_dot_layout(3024, 1964, 74, 2, &edge, &d));
+		KUNIT_EXPECT_TRUE(test, dcp_privacy_dot_layout(3024, 1964, 74, 2, &edge, 0, 0, &d));
+		/* No room on the right: beside the notch on its left. */
+		KUNIT_EXPECT_EQ(test, d.x * DCP_PRIVACY_UNIT + d.cx, (2990 - 6) * DCP_PRIVACY_UNIT);
 	}
+}
+
+static int dot_centre_x(const struct dcp_privacy_dot *d)
+{
+	return (d->x * DCP_PRIVACY_UNIT + d->cx) / DCP_PRIVACY_UNIT;
+}
+
+static int dot_centre_y(const struct dcp_privacy_dot *d)
+{
+	return (d->y * DCP_PRIVACY_UNIT + d->cy) / DCP_PRIVACY_UNIT;
+}
+
+/* The desktop's hint moves the dot, within the top bar and never over the notch. */
+static void dot_position_hint_is_clamped(struct kunit *test)
+{
+	struct dcp_privacy_dot d;
+
+	/* 10 pt right, 5 pt down: 20 px and 10 px on a 2x panel. */
+	KUNIT_ASSERT_TRUE(test, dcp_privacy_dot_layout(3024, 1964, 74, 2, &test_notch, 10, 5, &d));
+	KUNIT_EXPECT_EQ(test, dot_centre_x(&d), 1734 + 20);
+	KUNIT_EXPECT_EQ(test, dot_centre_y(&d), 37 + 10);
+	/* Far down: the dot's bottom stays in the notch rows. */
+	KUNIT_ASSERT_TRUE(test, dcp_privacy_dot_layout(3024, 1964, 74, 2, &test_notch, 0, 900, &d));
+	KUNIT_EXPECT_EQ(test, dot_centre_y(&d), 74 - 6);
+	/* Far up: its top stays at the panel's top. */
+	KUNIT_ASSERT_TRUE(test, dcp_privacy_dot_layout(3024, 1964, 74, 2, &test_notch, 0, -900, &d));
+	KUNIT_EXPECT_EQ(test, dot_centre_y(&d), 6);
+	/* Into the notch, nearer its left side: beside it on the left. */
+	KUNIT_ASSERT_TRUE(test, dcp_privacy_dot_layout(3024, 1964, 74, 2, &test_notch, -200, 0, &d));
+	KUNIT_EXPECT_EQ(test, dot_centre_x(&d), 1312 - 6);
+	/* Into the notch, nearer its right side: beside it on the right. */
+	KUNIT_ASSERT_TRUE(test, dcp_privacy_dot_layout(3024, 1964, 74, 2, &test_notch, -20, 0, &d));
+	KUNIT_EXPECT_EQ(test, dot_centre_x(&d), 1712 + 6);
+	/* Past the panel's right side: 2 pt from it. */
+	KUNIT_ASSERT_TRUE(test, dcp_privacy_dot_layout(3024, 1964, 74, 2, &test_notch, 900, 0, &d));
+	KUNIT_EXPECT_EQ(test, dot_centre_x(&d), 3024 - 4 - 6);
+	/* Past the left side: 2 pt from it. */
+	KUNIT_ASSERT_TRUE(test, dcp_privacy_dot_layout(3024, 1964, 74, 2, &test_notch, -1000, 0, &d));
+	KUNIT_EXPECT_EQ(test, dot_centre_x(&d), 4 + 6);
+	/* Still drawn whole: the centre pixel is solid. */
+	KUNIT_EXPECT_EQ(test, dot_px(&d, DCP_PRIVACY_CAMERA, 0, 0), 0xff000000U | DCP_PRIVACY_GREEN);
+}
+
+/* The look is part of an image: a moved dot is a new image. */
+static void indicator_image_carries_the_hint(struct kunit *test)
+{
+	struct dcp_ind_presentation want = { .gen = 3, .mask = CAM, .dx_pt = 4 };
+	struct dcp_ind_presentation have = want;
+
+	KUNIT_EXPECT_TRUE(test, dcp_ind_image_current(have, want));
+	have.dx_pt = 0;
+	KUNIT_EXPECT_FALSE(test, dcp_ind_image_current(have, want));
+	have = want;
+	have.dy_pt = -1;
+	KUNIT_EXPECT_FALSE(test, dcp_ind_image_current(have, want));
 }
 
 static void dot_one_source_is_solid(struct kunit *test)
@@ -445,6 +502,8 @@ static struct kunit_case indicator_cases[] = {
 	KUNIT_CASE(dot_three_sources_conic_thirds),
 	KUNIT_CASE(dot_conic_angle_is_clockwise_from_up),
 	KUNIT_CASE(dot_empty_mask_draws_nothing),
+	KUNIT_CASE(dot_position_hint_is_clamped),
+	KUNIT_CASE(indicator_image_carries_the_hint),
 	{}
 };
 

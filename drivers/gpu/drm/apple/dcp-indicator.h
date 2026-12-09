@@ -17,6 +17,7 @@
 typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
+typedef int16_t s16;
 #else
 #include <linux/types.h>
 #endif
@@ -28,6 +29,8 @@ struct dcp_ind_presentation {
 	u32 mask;
 	/* Resolved enum dcp_ind_shape. */
 	u32 shape;
+	/* The desktop's position hint, in points (capture_privacy.position). */
+	s16 dx_pt, dy_pt;
 };
 
 /* What the panel geometry draws for a style; see dcp_ind_shape(). */
@@ -78,12 +81,12 @@ static inline bool dcp_ind_same_geometry(struct dcp_ind_geometry a, struct dcp_i
 	       a.scanout_y == b.scanout_y && a.premultiplied == b.premultiplied;
 }
 
-/* Whether an image drawn as @have can be presented for the request @want. */
+/* Whether an image drawn as @have can be presented for the request @want (and its look). */
 static inline bool dcp_ind_image_current(struct dcp_ind_presentation have,
 					 struct dcp_ind_presentation want)
 {
 	return have.mask && have.gen == want.gen && have.mask == want.mask &&
-	       have.shape == want.shape;
+	       have.shape == want.shape && have.dx_pt == want.dx_pt && have.dy_pt == want.dy_pt;
 }
 
 /*
