@@ -77,7 +77,14 @@ T602X_PMGR = ('pmgr1,t6020', 'pmgr1,t6021')
 T6030_BOARDS = ('j514s', 'j516s')
 
 # (header under drivers/soc/apple, define prefix, ADT pmgr compatibles, ps-regs reg index, boards)
+T600X_BOARDS = ('j314s', 'j316s', 'j314c', 'j316c', 'j375c', 'j375d')
+T600X_PMGR = ('pmgr1,t6000', 'pmgr1,t6001')
+
 NAMED = [
+    # M1 Pro/Max/Ultra: the plain words on reg 0, AON_<name> on reg 1, EAST_<name> on reg 2.
+    ('sleep-t6000.h', 'T6000_PS_', T600X_PMGR, 0, T600X_BOARDS),
+    ('sleep-t6000.h', 'T6000_PS_AON_', T600X_PMGR, 1, T600X_BOARDS),
+    ('sleep-t6000.h', 'T6000_PS_EAST_', T600X_PMGR, 2, T600X_BOARDS),
     ('sleep-t6020.h', 'T6020_PS_', T602X_PMGR, 0, T6020_BOARDS + T6021_BOARDS),
     ('sleep-t6020.h', 'T6020_PSA_', T602X_PMGR, 1, T6020_BOARDS + T6021_BOARDS),
     ('sleep-t6020.h', 'T6020_PSE_', T602X_PMGR, 2, T6020_BOARDS + T6021_BOARDS),
