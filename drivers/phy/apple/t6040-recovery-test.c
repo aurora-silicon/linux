@@ -506,5 +506,52 @@ static struct kunit_suite t6040_usb2_mode_test_suite = {
 	.test_cases = t6040_usb2_mode_test_cases,
 };
 
+#define T6040_USB3_ALL_REGIONS	(BIT(T6040_USB3_NR_REGIONS) - 1)
+
+/* T6040/T6041: all seven windows; any one that is missing leaves USB2. */
+static void t6040_usb3_regions_full_test(struct kunit *test)
+{
+	int i;
+
+	KUNIT_EXPECT_EQ(test, t6040_usb3_missing_region(T6040_USB3_ALL_REGIONS,
+							T6040_USB3_ALL_REGIONS), -1);
+	/* Described but not mapped: always fatal, tunable-only or not. */
+	for (i = 0; i < T6040_USB3_NR_REGIONS; i++) {
+		unsigned long mapped = T6040_USB3_ALL_REGIONS & ~BIT(i);
+
+		KUNIT_EXPECT_EQ(test, t6040_usb3_missing_region(T6040_USB3_ALL_REGIONS, mapped), i);
+	}
+}
+
+/* T6032: no axi2af-lioa and no common-cfg window in reg-names, so no tunable for them. */
+static void t6040_usb3_regions_t6032_test(struct kunit *test)
+{
+	unsigned long t6032 = T6040_USB3_ALL_REGIONS &
+			      ~(BIT(T6040_USB3_AXI2AF_LIOA) | BIT(T6040_USB3_COMMON_CFG));
+
+	KUNIT_EXPECT_EQ(test, t6040_usb3_missing_region(t6032, t6032), -1);
+	/* core, cfg and cpu cannot be left out. */
+	KUNIT_EXPECT_EQ(test, t6040_usb3_missing_region(t6032 & ~BIT(T6040_USB3_CORE),
+							t6032 & ~BIT(T6040_USB3_CORE)),
+			T6040_USB3_CORE);
+	KUNIT_EXPECT_EQ(test, t6040_usb3_missing_region(t6032 & ~BIT(T6040_USB3_CFG),
+							t6032 & ~BIT(T6040_USB3_CFG)),
+			T6040_USB3_CFG);
+	KUNIT_EXPECT_EQ(test, t6040_usb3_missing_region(t6032 & ~BIT(T6040_USB3_CPU),
+							t6032 & ~BIT(T6040_USB3_CPU)),
+			T6040_USB3_CPU);
+}
+
+static struct kunit_case t6040_usb3_region_test_cases[] = {
+	KUNIT_CASE(t6040_usb3_regions_full_test),
+	KUNIT_CASE(t6040_usb3_regions_t6032_test),
+	{}
+};
+
+static struct kunit_suite t6040_usb3_region_test_suite = {
+	.name = "phy-apple-t6040-usb3-regions",
+	.test_cases = t6040_usb3_region_test_cases,
+};
+
 kunit_test_suites(&t6040_recovery_test_suite, &t6040_sleep_test_suite,
-		  &t6040_usb2_mode_test_suite);
+		  &t6040_usb2_mode_test_suite, &t6040_usb3_region_test_suite);

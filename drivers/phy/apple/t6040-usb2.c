@@ -325,6 +325,35 @@ static const char * const t6040_usb3_region_names[T6040_USB3_NR_REGIONS] = {
 };
 
 /*
+ * The windows the driver touches only to apply their tunable. A PHY whose
+ * device tree leaves one out of reg-names has no tunable for it either: the
+ * T6032 PHY has neither axi2af-lioa nor common-cfg, and its ADT carries
+ * neither table. core, cfg and cpu are always required.
+ */
+#define T6040_USB3_TUNABLE_ONLY_REGIONS					\
+	(BIT(T6040_USB3_AXI2AF) | BIT(T6040_USB3_AXI2AF_LIOA) |		\
+	 BIT(T6040_USB3_FABRIC) | BIT(T6040_USB3_COMMON_CFG))
+
+/*
+ * The first window USB3 cannot do without, given the windows reg-names
+ * describes (@named) and those that mapped (@mapped), or -1 if none is
+ * missing. A described window that failed to map always counts.
+ */
+static int t6040_usb3_missing_region(unsigned long named, unsigned long mapped)
+{
+	int i;
+
+	for (i = 0; i < T6040_USB3_NR_REGIONS; i++) {
+		if (mapped & BIT(i))
+			continue;
+		if (!(named & BIT(i)) && (T6040_USB3_TUNABLE_ONLY_REGIONS & BIT(i)))
+			continue;
+		return i;
+	}
+	return -1;
+}
+
+/*
  * The ADT tables AppleT6040TypeCPhy applies at every USB3 power-on (mode 4),
  * in its order; the device tree carries them per port, as calibration.
  */
@@ -3361,7 +3390,9 @@ static int t6040_usb3_probe(struct t6040_usb2_phy *tphy, struct platform_device 
 		.set = t6040_usb3_sw_set,
 	};
 	struct typec_switch_dev *sw;
+	unsigned long named, mapped;
 	struct resource *ph;
+	int missing;
 	size_t i;
 	int ret;
 
@@ -3389,12 +3420,20 @@ static int t6040_usb3_probe(struct t6040_usb2_phy *tphy, struct platform_device 
 		return 0;
 	}
 
+	named = 0;
+	mapped = 0;
 	for (i = 0; i < T6040_USB3_NR_REGIONS; i++) {
-		if (!tphy->regs[i]) {
-			dev_warn(dev, "USB3: no \"%s\" region, USB2 only\n",
-				 t6040_usb3_region_names[i]);
-			return 0;
-		}
+		if (platform_get_resource_byname(pdev, IORESOURCE_MEM,
+						 t6040_usb3_region_names[i]))
+			named |= BIT(i);
+		if (tphy->regs[i])
+			mapped |= BIT(i);
+	}
+	missing = t6040_usb3_missing_region(named, mapped);
+	if (missing >= 0) {
+		dev_warn(dev, "USB3: no \"%s\" region, USB2 only\n",
+			 t6040_usb3_region_names[missing]);
+		return 0;
 	}
 	tphy->cpu_data = platform_get_resource_byname(pdev, IORESOURCE_MEM, "cpu-data");
 	ph = platform_get_resource_byname(pdev, IORESOURCE_MEM, "pipehandler");
@@ -3404,6 +3443,11 @@ static int t6040_usb3_probe(struct t6040_usb2_phy *tphy, struct platform_device 
 	}
 
 	for (i = 0; i < T6040_USB3_NR_TUNABLES; i++) {
+		/* A window the device tree leaves out has no tunable to apply. */
+		if (!tphy->regs[t6040_usb3_tunable_list[i].region]) {
+			tphy->tunables[i] = NULL;
+			continue;
+		}
 		tphy->tunables[i] =
 			devm_apple_tunable_parse(dev, dev->of_node, t6040_usb3_tunable_list[i].prop,
 						 tphy->res[t6040_usb3_tunable_list[i].region]);
