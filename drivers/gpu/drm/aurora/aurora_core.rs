@@ -1088,6 +1088,19 @@ mod tests {
     }
 
     #[test]
+    fn test_isp_bgobjvals() {
+        /* Bits 7:0 alone (the stencil clear value) get the default upper bits; a full value
+         * passes through unchanged. */
+        let mut pkt = uapi::drm_aurora_pkt_render {
+            isp_bgobjvals: 0x5a,
+            ..Default::default()
+        };
+        assert_eq!(cmd::isp_bgobjvals(&pkt), 0x35a);
+        pkt.isp_bgobjvals = 0x0012_345a;
+        assert_eq!(cmd::isp_bgobjvals(&pkt), 0x0012_345a);
+    }
+
+    #[test]
     fn test_pb_page_list_reseed() {
         for is_m5 in [false, true] {
             let total: usize = if is_m5 { 0xc000 } else { 0x48000 };

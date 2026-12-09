@@ -447,8 +447,12 @@ struct drm_aurora_pkt_render {
 	__u32 stencil_stride_bytes;
 	__u32 stencil_comp_stride_bytes;
 	__u32 depth_clear_value;
-	__u8  stencil_clear_value;
-	__u8  pad0[3];
+	/*
+	 * ISP background-object value for the render. Bits 7:0 are the stencil
+	 * clear value. If bits 31:8 are zero, the kernel uses 0x300 | bits 7:0;
+	 * otherwise it passes the whole value to firmware unchanged.
+	 */
+	__u32 isp_bgobjvals;
 	__u64 rt_hash;			/* Render-target identity hash for multi-pair affinity */
 
 	struct drm_aurora_usc_stage bg;

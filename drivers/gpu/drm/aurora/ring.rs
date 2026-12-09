@@ -35,6 +35,10 @@ const VALID_COMPUTE_FLAGS: u32 = uapi::drm_aurora_compute_flags_DRM_AURORA_COMPU
 const HDR_SIZE: usize = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
 const SUB_SIZE: usize = core::mem::size_of::<uapi::drm_aurora_sub_hdr>();
 const RENDER_SIZE: usize = core::mem::size_of::<uapi::drm_aurora_pkt_render>();
+/* `isp_bgobjvals` took the place of `stencil_clear_value` and `pad0[3]`: same size and layout. */
+static_assert!(RENDER_SIZE == 280);
+static_assert!(core::mem::offset_of!(uapi::drm_aurora_pkt_render, isp_bgobjvals) == 188);
+static_assert!(core::mem::offset_of!(uapi::drm_aurora_pkt_render, rt_hash) == 192);
 const COMPUTE_SIZE: usize = core::mem::size_of::<uapi::drm_aurora_pkt_compute>();
 
 const _: () = {

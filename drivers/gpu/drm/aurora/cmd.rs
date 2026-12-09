@@ -1166,6 +1166,18 @@ pub(crate) fn encode_sksm_ta(d: &mut [u8], p: &RenderEncodeParams<'_>) {
     d[if p.is_hal300 { 0x936 } else { 0x93c }] = 1;
 }
 
+/// ISP background-object value of a render packet: `isp_bgobjvals` as given when it sets any of
+/// bits 31:8, else its stencil clear value (bits 7:0) with the default upper bits 0x300.
+#[inline]
+pub(crate) fn isp_bgobjvals(pkt: &uapi::drm_aurora_pkt_render) -> u32 {
+    let v = pkt.isp_bgobjvals;
+    if (v & 0xffff_ff00) != 0 {
+        v
+    } else {
+        0x300 | (v & 0xff)
+    }
+}
+
 /// Encode SKSM Fragment descriptor (0x2240 B, tag = 1).
 pub(crate) fn encode_sksm_frag(d: &mut [u8], p: &RenderEncodeParams<'_>) {
     let r = p.pkt;
@@ -1210,7 +1222,7 @@ pub(crate) fn encode_sksm_frag(d: &mut [u8], p: &RenderEncodeParams<'_>) {
         rw.push(0x15319, r.zls_ctrl);
         rw.push(0x15321, r.isp_zls_pixels as u64);
         rw.push(0x15301, r.depth_clear_value as u64);
-        rw.push(0x15309, (r.stencil_clear_value as u64) | 0x300);
+        rw.push(0x15309, ((r.isp_bgobjvals & 0xff) as u64) | 0x300);
         rw.push(0x15349, 0x0404_0404);
         rw.push(0x15329, r.depth_base);
         rw.push(0x15331, r.depth_base);
@@ -1733,17 +1745,7 @@ pub(crate) fn encode_classic_fs_v26(
     let eot_va = r.usc_base.wrapping_add((pkt.eot.usc_offset & !7) as u64);
     let pbg_va = r.usc_base.wrapping_add((pkt.partial_bg.usc_offset & !7) as u64);
     let peot_va = r.usc_base.wrapping_add((pkt.partial_eot.usc_offset & !7) as u64);
-    let raw_bgobjvals = u32::from_le_bytes([
-        pkt.stencil_clear_value,
-        pkt.pad0[0],
-        pkt.pad0[1],
-        pkt.pad0[2],
-    ]);
-    let bgobjvals: u64 = if (raw_bgobjvals & 0xffff_ff00) != 0 {
-        raw_bgobjvals as u64
-    } else {
-        0x300 | (pkt.stencil_clear_value as u64)
-    };
+    let bgobjvals = isp_bgobjvals(pkt) as u64;
     let wh: u64 = ((pkt.height_px as u64) << 32) | (pkt.width_px as u64);
     let rt_win: u64 = 0xff0000 | (1 << 9);
 
@@ -2443,17 +2445,7 @@ impl SksmRenderPassDerived {
             aux_fb_flags |= 1;
         }
 
-        let raw_bgobjvals = u32::from_le_bytes([
-            pkt.stencil_clear_value,
-            pkt.pad0[0],
-            pkt.pad0[1],
-            pkt.pad0[2],
-        ]);
-        let stencil_clear = if (raw_bgobjvals & 0xffff_ff00) != 0 {
-            raw_bgobjvals
-        } else {
-            0x300 | (pkt.stencil_clear_value as u32)
-        };
+        let stencil_clear = isp_bgobjvals(pkt);
 
         Self {
             tiles_x,
