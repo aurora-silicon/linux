@@ -6829,10 +6829,10 @@ static int apple_dart_probe(struct platform_device *pdev)
 		dart->cold_gen3_sids = BIT(0);
 		dart->cold_gen3_4level = true;
 	}
-	/* Stream 1 (AES) of the T8152 SIO Gen3 instance (four-level 42-bit tables). */
+	/* Streams 0 (SIO) and 1 (AES) of the T8152 SIO Gen3 instance (four-level 42-bit tables). */
 	if (cold_sio) {
 		dart->cold_gen3 = true;
-		dart->cold_gen3_sids = BIT(1);
+		dart->cold_gen3_sids = BIT(0) | BIT(1);
 		dart->cold_gen3_4level = true;
 	}
 	if (cold_isoc) {
