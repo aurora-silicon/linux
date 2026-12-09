@@ -742,6 +742,21 @@
 	status = "okay";
 
 	/*
+	 * AVE is soc-device record 19 (0x13), DVFS ordinal 9 -> SOC-DEV-DVFS
+	 * entry 0x40 (0x37 + 9). Its performance request votes the SOC rail
+	 * through the PMP's static PMC voter agent while encoding.
+	 */
+	pmp_report_ave: report@13 {
+		compatible = "apple,t8152-pmp-v2-report-entry",
+			     "apple,t8140-pmp-v2-report-entry";
+		reg = <0x13>;
+		label = "pmp-ave";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_ave>;
+		apple,dvfs = <0x40 2>;
+	};
+
+	/*
 	 * AVD is soc-device record 20 (0x14), DVFS ordinal 10 -> SOC-DEV-DVFS
 	 * entry 0x41 (0x37 + 10). Its performance request votes the SOC rail
 	 * through the PMP's static PMC voter agent during demanding decode.
@@ -755,6 +770,11 @@
 		power-domains = <&ps_avd>;
 		apple,dvfs = <0x41 2>;
 	};
+};
+
+&ave {
+	power-domains = <&ps_ave>, <&pmp_report_ave>;
+	power-domain-names = "core", "perf";
 };
 
 &avd {
