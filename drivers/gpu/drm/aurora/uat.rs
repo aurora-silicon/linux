@@ -1225,15 +1225,19 @@ impl Uat {
         Ok(slot as u32)
     }
 
-    pub(crate) fn free_asid(&self, asid: u32) {
+    /// Detach `asid` from its page tables and make it reusable. Returns false if the firmware
+    /// handoff lock could not be taken: the TTBAT entry then still points at the page tables,
+    /// which the caller must keep, and the ASID stays allocated so it is never reused.
+    #[must_use]
+    pub(crate) fn free_asid(&self, asid: u32) -> bool {
         if asid < self.spec.first_user_asid || asid > self.spec.last_user_asid {
-            return;
+            return true;
         }
         let slot = asid as usize;
         let use_ppl = self.spec.uat_mode == UatMode::PplHandoff && self.handoff_from_dt;
         if use_ppl && !self.ppl_lock() {
             /* Do not modify TTBAT or recycle this ASID without holding the firmware handoff lock. */
-            return;
+            return false;
         }
         // SAFETY: `slot < MAX_ASIDS`.
         unsafe {
@@ -1248,6 +1252,7 @@ impl Uat {
         }
         self.asids.lock().bitmap &= !(1u64 << slot);
         self.tlbi_asid(asid);
+        true
     }
 
     /// Diagnostic readback of TTBAT slot `asid` and handoff `(cur_slot, unk2)`.

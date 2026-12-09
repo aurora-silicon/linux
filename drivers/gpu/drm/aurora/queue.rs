@@ -85,6 +85,37 @@ const WORK_RING_OFF: usize = 0x5000;
 const SEQ_RING_OFF: usize = 0x25000;
 const PREEMPT_OFF: usize = 0x2d000;
 
+/// Rolls back a pushed completion stamp if the submission fails before its work is published
+/// to firmware, so the entry never retires as a success for work that did not run.
+struct StampRollback<'a> {
+    slot: &'a StampSlot,
+    stamp: u64,
+    armed: bool,
+}
+
+impl<'a> StampRollback<'a> {
+    fn new(slot: &'a StampSlot, stamp: u64) -> Self {
+        Self {
+            slot,
+            stamp,
+            armed: true,
+        }
+    }
+
+    /// The work is about to be published: from here on the stamp belongs to firmware.
+    fn commit(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StampRollback<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.slot.rollback(self.stamp, ECANCELED);
+        }
+    }
+}
+
 #[inline]
 fn pages_span(pages: &[u64]) -> u64 {
     (pages.len() as u64) * (PAGE_SIZE as u64)
@@ -2825,12 +2856,14 @@ impl Queue {
                     let pool = self.vm.commit_classic_compute_pool(&self.fw)?;
                     let (fence, stamp_val) =
                         self.stamp_slot.push_full(cmd.seq, true, core::ptr::null_mut(), ts_writes)?;
+                    let rollback = StampRollback::new(&self.stamp_slot, stamp_val);
                     let prior_render_bar = if cmd.compute.prior_render != 0 {
                         self.vm.classic_render_barrier_info()
                     } else {
                         None
                     };
                     let pipe: &mut ClassicCompPipe = &mut **g.classic_comp.as_mut().ok_or(ENODEV)?;
+                    rollback.commit();
                     let cwork = &pipe.work_obj;
                     let scratch = &pipe.fw_scratch;
                     let cslot = (pipe.submitted as usize) % CL_WORK_SLOTS;
@@ -2978,6 +3011,7 @@ impl Queue {
                 } else {
                     let (fence, stamp_val) =
                         self.stamp_slot.push_full(cmd.seq, true, core::ptr::null_mut(), ts_writes)?;
+                    let rollback = StampRollback::new(&self.stamp_slot, stamp_val);
                     /* SKSM Compute (G17P HAL200 / M5 HAL300) */
                     let cur_rgen = self.fw.reset_generation();
                     if g.last_sksm_reset_gen != cur_rgen {
@@ -3081,9 +3115,6 @@ impl Queue {
                     }
 
                     let is_first = sc.submitted == 0;
-                    let emit_cfg = !is_m5 && (is_first || sc.needs_reconfig);
-                    sc.needs_reconfig = false;
-                    let (prev_ts, kick_ts) = self.fw.qid_next_ts(self.qid);
                     let kick_count = sc.submitted as u32;
                     let dslot = (sc.submitted as usize) % sc.desc_slots;
                     let rslot = (sc.submitted as usize) % SKSM_COMP_REC_SLOTS;
@@ -3099,6 +3130,12 @@ impl Queue {
                         stamp_val,
                         1,
                     )?;
+                    /* Nothing below fails before the work is published. The kick timestamp is
+                     * taken only now, so a failed attempt never leaves a gap in the chain. */
+                    rollback.commit();
+                    let emit_cfg = !is_m5 && (is_first || sc.needs_reconfig);
+                    sc.needs_reconfig = false;
+                    let (prev_ts, kick_ts) = self.fw.qid_next_ts(self.qid);
                     sc.submitted = sc.submitted.wrapping_add(1);
                     let wn_off = 0x4000 + wn_idx * 0x100;
                     let work_node_va = sc.ctx_state.gpu_va + wn_off as u64;
@@ -3463,12 +3500,14 @@ impl Queue {
                     Vm::classic_render_prepare(st.pipe.pool.as_deref().ok_or(ENODEV)?)?;
                 let (fence, stamp_val) =
                     st.stamp_slot.push_full(cmd.seq, false, g.progress_vmap_ptr, ts_writes)?;
+                let rollback = StampRollback::new(&st.stamp_slot, stamp_val);
                 let (acq, reset_changed) = Vm::classic_render_acquire(
                     st.pipe.pool.as_deref().ok_or(ENODEV)?,
                     self.vm.id,
                     rslot,
                     prepared_rgen,
                 );
+                rollback.commit();
                 st.last_render_had_initbm = acq.init_buffer;
                 let geo = ClassicGeometry::new(&cmd.render, acq.heap_gva, self.num_clusters, self.spec.gpu_gen);
                 let pipe: &mut crate::fw::ClassicRenderPipe = &mut *st.pipe;
@@ -3818,6 +3857,7 @@ impl Queue {
                     core::ptr::null_mut(),
                     ts_writes,
                 )?;
+                let rollback = StampRollback::new(&self.render_stamp_slot, stamp_val);
                 let cur_rgen = self.fw.reset_generation();
                 if g.last_sksm_reset_gen != cur_rgen {
                     g.last_sksm_reset_gen = cur_rgen;
@@ -3946,11 +3986,6 @@ impl Queue {
 
                 let ordinal = sr.submitted;
                 let is_first = ordinal == 0;
-                let emit_cfg = !is_m5 && (is_first || sr.needs_reconfig);
-                sr.needs_reconfig = false;
-                let (prev_ts, kick_ts) = self.fw.qid_next_ts(sr.ta_qid);
-                let _ = self.fw.qid_next_ts(sr.fs_qid);
-                let pass_seq = (kick_ts & 0xff) as u8;
                 let rslot = (ordinal as usize) % SKSM_RENDER_SLOTS;
                 let rec_slot = (ordinal as usize) % SKSM_RENDER_REC_SLOTS;
                 sr.wait_rec_consumed(rec_slot)?;
@@ -3965,6 +4000,14 @@ impl Queue {
                     stamp_val,
                     2,
                 )?;
+                /* Nothing below fails before the work is published. The kick timestamps are
+                 * taken only now, so a failed attempt never leaves a gap in the chain. */
+                rollback.commit();
+                let emit_cfg = !is_m5 && (is_first || sr.needs_reconfig);
+                sr.needs_reconfig = false;
+                let (prev_ts, kick_ts) = self.fw.qid_next_ts(sr.ta_qid);
+                let _ = self.fw.qid_next_ts(sr.fs_qid);
+                let pass_seq = (kick_ts & 0xff) as u8;
                 sr.submitted = sr.submitted.wrapping_add(1);
                 let wn_off = 0x4000 + wn_idx * 0x100;
                 let kick_record_va = sr.ctx_state.gpu_va + wn_off as u64;

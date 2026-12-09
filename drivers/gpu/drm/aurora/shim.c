@@ -25,6 +25,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/scatterlist.h>
 #include <linux/sched.h>
+#include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -127,10 +128,11 @@ void aurora_shim_clpc_put(struct aurora_clpc_ctx *ctx);
 int aurora_shim_userptr_pin(struct device *dev, u64 userptr, u64 size,
 			    bool readonly, struct page ***pages_out,
 			    unsigned long *nr_pages_out,
-			    struct sg_table **sgt_out);
+			    struct sg_table **sgt_out,
+			    struct mm_struct **mm_out);
 void aurora_shim_userptr_unpin(struct device *dev, struct page **pages,
 			       unsigned long nr_pages, struct sg_table *sgt,
-			       bool readonly);
+			       bool readonly, struct mm_struct *mm);
 int aurora_shim_sgt_iter_pages(struct sg_table *sgt, u64 *phys_out,
 			       size_t max_pages);
 void aurora_shim_gem_set_ro_mmap(struct drm_gem_object *obj);
@@ -1719,13 +1721,22 @@ void aurora_shim_clpc_put(struct aurora_clpc_ctx *ctx)
 	kfree(ctx);
 }
 
+/*
+ * Long-term pins of the caller's pages are added to its mm->pinned_vm (VmPin), which
+ * other long-term pinners (RDMA, VFIO, io_uring) compare with RLIMIT_MEMLOCK. Like the
+ * other DRM drivers that pin user memory for buffer objects (asahi, i915, etnaviv), this
+ * driver does not itself refuse pins over RLIMIT_MEMLOCK; the GPU memory limit bounds them.
+ * The mm is kept (mmgrab) so the count is given back to the same mm on unpin.
+ */
 int aurora_shim_userptr_pin(struct device *dev, u64 userptr, u64 size,
 			    bool readonly, struct page ***pages_out,
 			    unsigned long *nr_pages_out,
-			    struct sg_table **sgt_out)
+			    struct sg_table **sgt_out,
+			    struct mm_struct **mm_out)
 {
 	unsigned long nr_pages = size >> PAGE_SHIFT;
 	unsigned int gup_flags = FOLL_LONGTERM | (readonly ? 0 : FOLL_WRITE);
+	struct mm_struct *mm = current->mm;
 	struct page **pages;
 	struct sg_table *sgt;
 	long pinned;
@@ -1734,6 +1745,8 @@ int aurora_shim_userptr_pin(struct device *dev, u64 userptr, u64 size,
 	if (!nr_pages || !dev || (size & ~PAGE_MASK) ||
 	    (userptr & ~PAGE_MASK) || nr_pages > INT_MAX)
 		return -EINVAL;
+	if (!mm)
+		return -EFAULT;
 
 	pages = kvmalloc_array(nr_pages, sizeof(*pages), GFP_KERNEL);
 	if (!pages)
@@ -1778,15 +1791,19 @@ int aurora_shim_userptr_pin(struct device *dev, u64 userptr, u64 size,
 		return ret;
 	}
 
+	mmgrab(mm);
+	atomic64_add(nr_pages, &mm->pinned_vm);
+
 	*pages_out = pages;
 	*nr_pages_out = nr_pages;
 	*sgt_out = sgt;
+	*mm_out = mm;
 	return 0;
 }
 
 void aurora_shim_userptr_unpin(struct device *dev, struct page **pages,
 			       unsigned long nr_pages, struct sg_table *sgt,
-			       bool readonly)
+			       bool readonly, struct mm_struct *mm)
 {
 	if (sgt) {
 		if (dev)
@@ -1800,6 +1817,10 @@ void aurora_shim_userptr_unpin(struct device *dev, struct page **pages,
 	if (pages) {
 		unpin_user_pages_dirty_lock(pages, nr_pages, !readonly);
 		kvfree(pages);
+	}
+	if (mm) {
+		atomic64_sub(nr_pages, &mm->pinned_vm);
+		mmdrop(mm);
 	}
 }
 

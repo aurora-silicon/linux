@@ -172,6 +172,7 @@ extern "C" {
         pages_out: *mut *mut *mut bindings::page,
         nr_pages_out: *mut c_ulong,
         sgt_out: *mut *mut bindings::sg_table,
+        mm_out: *mut *mut bindings::mm_struct,
     ) -> c_int;
     fn aurora_shim_userptr_unpin(
         dev: *mut bindings::device,
@@ -179,6 +180,7 @@ extern "C" {
         nr_pages: c_ulong,
         sgt: *mut bindings::sg_table,
         readonly: bool,
+        mm: *mut bindings::mm_struct,
     );
     fn aurora_shim_sgt_iter_pages(
         sgt: *mut bindings::sg_table,
@@ -766,6 +768,8 @@ pub(crate) struct UserptrPin {
     pub(crate) nr_pages: c_ulong,
     pub(crate) sgt: *mut bindings::sg_table,
     pub(crate) readonly: bool,
+    /// The pinning process's mm (held with `mmgrab`), whose `pinned_vm` counts the pages.
+    mm: *mut bindings::mm_struct,
 }
 
 // SAFETY: Pinned pages + DMA-mapped sg_table are owned by the GEM BO and freed on drop.
@@ -783,9 +787,19 @@ impl UserptrPin {
         let mut pages = core::ptr::null_mut();
         let mut nr_pages = 0;
         let mut sgt = core::ptr::null_mut();
+        let mut mm = core::ptr::null_mut();
         // SAFETY: `dev` is valid and output pointers are valid locals.
         to_result(unsafe {
-            aurora_shim_userptr_pin(dev, userptr, size, readonly, &mut pages, &mut nr_pages, &mut sgt)
+            aurora_shim_userptr_pin(
+                dev,
+                userptr,
+                size,
+                readonly,
+                &mut pages,
+                &mut nr_pages,
+                &mut sgt,
+                &mut mm,
+            )
         })?;
         Ok(Self {
             dev,
@@ -793,6 +807,7 @@ impl UserptrPin {
             nr_pages,
             sgt,
             readonly,
+            mm,
         })
     }
 }
@@ -801,7 +816,14 @@ impl Drop for UserptrPin {
     fn drop(&mut self) {
         // SAFETY: fields were populated by `aurora_shim_userptr_pin`.
         unsafe {
-            aurora_shim_userptr_unpin(self.dev, self.pages, self.nr_pages, self.sgt, self.readonly);
+            aurora_shim_userptr_unpin(
+                self.dev,
+                self.pages,
+                self.nr_pages,
+                self.sgt,
+                self.readonly,
+                self.mm,
+            );
         }
     }
 }

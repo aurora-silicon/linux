@@ -11,6 +11,7 @@
 
 use core::mem::ManuallyDrop;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use kernel::alloc::kvec::PushError;
 use kernel::bindings;
 use kernel::device::{Bound, Device};
 use kernel::dma_fence::{Fence, FenceContexts, RawDmaFence};
@@ -414,7 +415,9 @@ impl Vm {
         ) {
             Ok(vm) => vm,
             Err(e) => {
-                uat_for_err.free_asid(asid);
+                /* No work ever ran under this ASID; if it cannot be detached it just stays
+                 * allocated and is never reused. */
+                let _ = uat_for_err.free_asid(asid);
                 shim::dma_free(raw_dev, PAGE_SIZE, scratch_page_cpu, scratch_page_dma);
                 return Err(e);
             }
@@ -741,6 +744,10 @@ impl Vm {
         }
     }
 
+    /// Remove `[va, va + size)` from `mappings`, trimming or splitting partly covered ones.
+    /// Fully covered mappings move to `dropped` so their BO references outlive the caller's
+    /// TLBI. Both vectors must have spare capacity reserved by the caller (one split and one
+    /// removal per existing mapping at most): nothing here allocates.
     pub(crate) fn clear_overlapping_mappings(
         mappings: &mut KVec<VmMapping>,
         dropped: &mut KVec<VmMapping>,
@@ -762,7 +769,12 @@ impl Vm {
             had_overlap = true;
             if m_va >= va && m_end <= end {
                 let removed = mappings.swap_remove(i);
-                let _ = dropped.push(removed, GFP_KERNEL);
+                if let Err(PushError(m)) = dropped.push_within_capacity(removed) {
+                    /* Unreachable with the reservations the callers make. Dropping the BO
+                     * reference before the TLBI could free pages the GPU still reaches. */
+                    kernel::pr_warn_once!("drm_aurora: unbind list full, leaking a BO reference\n");
+                    core::mem::forget(m);
+                }
             } else if m_va < va && m_end > end {
                 /* Hole punched in middle: keep left in place, append right tail */
                 let right_bo = mappings[i]._bo.clone();
@@ -800,22 +812,22 @@ impl Vm {
         }
         for s in splits[..n_splits].iter_mut() {
             if let Some(m) = s.take() {
-                mappings.push(m, GFP_KERNEL)?;
+                mappings.push_within_capacity(m).map_err(|_| ENOMEM)?;
             }
         }
         Ok(had_overlap)
     }
 
     /// Unbind all mappings referencing `bo_raw` (called from `DriverObject::close`),
-    /// issuing one coalesced TLBI and dropping BO references outside `self.inner.lock()`.
+    /// issuing one coalesced TLBI. Every removed mapping references the same BO, so keeping one
+    /// of their references until after the TLBI keeps its pages alive without any allocation.
     pub(crate) fn unbind_bo(&self, bo_raw: *const bindings::drm_gem_object) {
-        let mut dropped: KVec<VmMapping> = KVec::new();
+        let mut keep: Option<ARef<AuroraBo>> = None;
         let mut freed_l3: KVec<(*mut u8, u64)>;
         let mut min_va = u64::MAX;
         let mut max_end = 0u64;
         {
             let mut g = self.inner.lock();
-            let _ = dropped.reserve(g.mappings.len(), GFP_KERNEL);
             let mut i = 0usize;
             while i < g.mappings.len() {
                 let matches = g.mappings[i]
@@ -823,12 +835,15 @@ impl Vm {
                     .as_ref()
                     .is_some_and(|b| b.as_raw() as *const _ == bo_raw);
                 if matches {
-                    let m = g.mappings.swap_remove(i);
+                    let mut m = g.mappings.swap_remove(i);
                     let end = m.va.saturating_add(m.size);
                     g.pt.unmap_range(m.va, m.size);
                     min_va = min_va.min(m.va);
                     max_end = max_end.max(end);
-                    let _ = dropped.push(m, GFP_KERNEL);
+                    if keep.is_none() {
+                        keep = m._bo.take();
+                    }
+                    /* `m` may still hold a reference here, never the last one: `keep` has one. */
                 } else {
                     i += 1;
                 }
@@ -842,7 +857,7 @@ impl Vm {
             self.uat.tlbi_range(self.asid, min_va, max_end - min_va);
         }
         self.free_reclaimed_l3(&mut freed_l3);
-        drop(dropped);
+        drop(keep);
     }
 
     pub(crate) fn bind_bo(
@@ -957,8 +972,11 @@ impl Vm {
         let commit_res: Result = (|| {
             let mut g = self.inner.lock();
             self.check_user_reachable()?;
-            g.mappings.reserve(resolved.len().saturating_mul(2) + 4, GFP_KERNEL)?;
-            dropped.reserve(g.mappings.len().saturating_add(resolved.len()), GFP_KERNEL)?;
+            /* Each op adds at most two mappings (itself and one split remainder); every mapping,
+             * old or added by this batch, can be removed at most once. */
+            let added = resolved.len().saturating_mul(2);
+            g.mappings.reserve(added + 4, GFP_KERNEL)?;
+            dropped.reserve(g.mappings.len().saturating_add(added), GFP_KERNEL)?;
             for (op, bo_opt, pages) in resolved.iter() {
                 let end = op.va + op.size;
 
@@ -1970,11 +1988,20 @@ impl PinnedDrop for Vm {
                 "drm_aurora: VM {} freed with GPU work still running; keeping its address space\n",
                 self.id
             );
-            /* User BOs go away; the running job sees only the scratch page. */
+        } else if !self.uat.free_asid(self.asid) {
+            /* The TTBAT entry still points at these page tables: they must outlive it. */
+            kernel::pr_warn_once!(
+                "drm_aurora: could not detach ASID {} from its page tables; keeping them\n",
+                self.asid
+            );
+            keep_address_space = true;
+        }
+        if keep_address_space {
+            /* User BOs go away; anything still walking these tables sees only the scratch
+             * page, which is kept along with the tables and the ASID. */
             self.evict_user_mappings_to_scratch();
             return;
         }
-        self.uat.free_asid(self.asid);
         shim::dma_free(self.raw_dev, PAGE_SIZE, self.scratch_page_cpu, self.scratch_page_dma);
         // SAFETY: the ASID no longer points at the page tables and nothing else uses them.
         unsafe { ManuallyDrop::drop(&mut self.inner.lock().pt) };

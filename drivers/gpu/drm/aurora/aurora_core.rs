@@ -224,6 +224,9 @@ mod tests {
     fn test_vm_mapping_trim_and_split() {
         let mut maps: KVec<vm::VmMapping> = KVec::new();
         let mut dropped: KVec<vm::VmMapping> = KVec::new();
+        /* Callers reserve room for splits and removals; clearing itself never allocates. */
+        maps.reserve(8, GFP_KERNEL).unwrap();
+        dropped.reserve(8, GFP_KERNEL).unwrap();
         let rw = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ
             | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE;
         maps.push(vm::VmMapping { va: 0x10000, size: 0x40000, bo_offset: 0, prot: rw, single_page: false, _bo: None }, GFP_KERNEL).unwrap();
@@ -1270,5 +1273,32 @@ mod tests {
             drop(held);
             assert_eq!(quota.held(kind), 0);
         }
+    }
+
+    #[test]
+    fn test_stamp_rollback_before_publish() {
+        use kernel::dma_fence::RawDmaFence;
+        let slot = kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(9, 0x10, core::ptr::null_mut(), core::ptr::null_mut()),
+            GFP_KERNEL,
+        )
+        .unwrap();
+        let (f1, s1) = slot.push(1, true).unwrap();
+        let (f2, s2) = slot.push(2, true).unwrap();
+        assert_eq!((s1, s2), (0x11, 0x12));
+        /* Only the newest entry can be rolled back. */
+        assert!(!slot.rollback(s1, ECANCELED));
+        assert!(slot.rollback(s2, ECANCELED));
+        assert!(shim::fence_is_signaled(f2.raw()));
+        assert!(!shim::fence_is_signaled(f1.raw()));
+        assert_eq!(slot.in_flight(), 1);
+        /* The next submission reuses the stamp firmware never saw. */
+        let (_f3, s3) = slot.push(3, true).unwrap();
+        assert_eq!(s3, 0x12);
+        /* Firmware completing 0x12 now retires the real work, not the rolled-back entry. */
+        let total = core::sync::atomic::AtomicU64::new(0);
+        assert_eq!(slot.retire_hardirq(0x12, 1, &total), 2);
+        assert!(!slot.rollback(s3, ECANCELED));
+        assert_eq!(slot.in_flight(), 0);
     }
 }

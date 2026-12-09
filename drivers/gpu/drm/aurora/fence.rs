@@ -373,6 +373,36 @@ impl StampSlot {
         Ok((fence, stamp))
     }
 
+    /// Undo the `push_full()` that returned `stamp` when its work never reached firmware, so the
+    /// next submission reuses the stamp instead of this entry later retiring as a success. The
+    /// entry's fence is signaled with `err`. Does nothing, and returns false, unless `stamp` is
+    /// still the newest pending entry (for example after `abort_all()` took it).
+    pub(crate) fn rollback(&self, stamp: u64, err: Error) -> bool {
+        let (fence, timestamps) = {
+            let mut g = self.inner.lock();
+            if g.head == g.tail || g.next_stamp != stamp {
+                return false;
+            }
+            let idx = g.head.wrapping_sub(1) & STAMP_RING_MASK;
+            if g.ring[idx].stamp_value != stamp {
+                return false;
+            }
+            let fence = g.ring[idx].fence.take();
+            let timestamps = g.ring[idx].timestamps.take();
+            g.ring[idx].progress_ptr = core::ptr::null_mut();
+            g.head = g.head.wrapping_sub(1);
+            g.next_stamp = g.next_stamp.wrapping_sub(1);
+            (fence, timestamps)
+        };
+        /* Task context: the timestamp vmaps may be released here. */
+        drop(timestamps);
+        if let Some(f) = fence {
+            f.set_error(err);
+            f.signal();
+        }
+        true
+    }
+
     /// Release retired timestamp BO vmaps strictly in sleepable task context.
     pub(crate) fn drain_retired_timestamps(&self) {
         let mut to_drop: [Option<KVec<TimestampWrite>>; STAMP_RING_SIZE] =
