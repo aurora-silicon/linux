@@ -1288,7 +1288,7 @@ impl SksmComputeGraph {
                 &self.fl_state,
             );
         }
-        self.fw.tlbi_fw_asids();
+        self.fw.sync_and_tlbi_fw();
         shim::dsb_sy();
         Ok(())
     }
@@ -1362,7 +1362,7 @@ impl SksmComputeGraph {
             self.layout()
                 .pool()
                 .install(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
-            self.fw.tlbi_fw_asids();
+            self.fw.sync_and_tlbi_fw();
             shim::dsb_sy();
         }
         if self.mapped_asid != vm.asid {
@@ -1579,7 +1579,7 @@ impl SksmComputeGraph {
 
         /* Phase 3: nothing below can fail. */
         pool.install(&g.fw, fl_slot, &g.fl_ctrl, &g.fl_state);
-        g.fw.tlbi_fw_asids();
+        g.fw.sync_and_tlbi_fw();
         shim::dsb_sy();
 
         /* Bind hard-IRQ completion stamp pointer & recovery PointerBlock */
@@ -1718,7 +1718,7 @@ impl SksmComputeGraph {
             return Err(e);
         }
         pool.reinstall_m5(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
-        self.fw.tlbi_fw_asids();
+        self.fw.sync_and_tlbi_fw();
         shim::dsb_sy();
         let grown = GrownPool {
             obj,
@@ -1743,7 +1743,7 @@ impl SksmComputeGraph {
         self.layout()
             .pool()
             .reinstall_m5(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
-        self.fw.tlbi_fw_asids();
+        self.fw.sync_and_tlbi_fw();
         shim::dsb_sy();
     }
 
@@ -2106,7 +2106,7 @@ impl SksmRenderGraph {
                 submitted,
             );
         }
-        self.fw.tlbi_fw_asids();
+        self.fw.sync_and_tlbi_fw();
         shim::dsb_sy();
         Ok(())
     }
@@ -2287,7 +2287,7 @@ impl SksmRenderGraph {
             self.layout()
                 .pool()
                 .install(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
-            self.fw.tlbi_fw_asids();
+            self.fw.sync_and_tlbi_fw();
             shim::dsb_sy();
         }
 
@@ -2592,7 +2592,7 @@ impl SksmRenderGraph {
         g.layout()
             .pool()
             .install(&fw, fl_slot, &g.fl_ctrl, &g.fl_state);
-        fw.tlbi_fw_asids();
+        fw.sync_and_tlbi_fw();
         shim::dsb_sy();
 
         /* Hard-IRQ retirement triggers on fs_qid completion stamp; track TA & FS PointerBlocks */

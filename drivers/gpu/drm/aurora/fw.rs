@@ -3494,14 +3494,6 @@ impl Firmware {
         Ok(())
     }
 
-    /// Invalidate firmware ASIDs 0..4 after publishing new SKSM compute objects.
-    pub(crate) fn tlbi_fw_asids(&self) {
-        self.uat.sync_and_mirror();
-        for asid in 0..4u32 {
-            self.uat.tlbi_asid(asid);
-        }
-    }
-
     pub(crate) fn alloc_fw_obj(&self, size: usize, gpu_accessible: bool) -> Result<FwObj> {
         let pte = if gpu_accessible {
             PTE_GPU_FW_SHARED_RW
@@ -5073,6 +5065,8 @@ impl Firmware {
         );
     }
 
+    /// Publish kernel page-table changes to firmware: mirror the L1 into the secondary ASC's
+    /// and invalidate every ASID's translations (`tlbi vmalle1os`).
     #[inline]
     pub(crate) fn sync_and_tlbi_fw(&self) {
         self.uat.sync_and_mirror();

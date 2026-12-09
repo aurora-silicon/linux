@@ -1331,7 +1331,6 @@ impl Vm {
             ]) {
                 Self::map_within(&mut g.pt, range, range.0, pages)?;
             }
-            g.pt.clean_all();
             Ok(())
         })();
         if let Err(e) = map_res {
@@ -1486,7 +1485,6 @@ impl Vm {
                         Self::map_within(&mut g.pt, span, base_va, pages)?;
                     }
                 }
-                g.pt.clean_all();
                 Ok(())
             })();
             if let Err(e) = map_res {
@@ -1877,18 +1875,9 @@ impl Vm {
         pages: &[u64],
         attrs: u64,
     ) -> Result {
-        {
-            let mut g = self.inner.lock();
-            for (i, &pa) in pages.iter().enumerate() {
-                g.pt.map_fw_range(
-                    gva + (i as u64) * (PAGE_SIZE as u64),
-                    pa,
-                    PAGE_SIZE as u64,
-                    attrs,
-                )?;
-            }
-            g.pt.clean_all();
-        }
+        /* Every entry is cleaned as it is written (`map_page_raw`); on error the prefix
+         * mapped so far is unmapped again. */
+        self.inner.lock().pt.map_fw_pages(gva, pages, attrs)?;
         self.uat.tlbi_asid(self.asid);
         Ok(())
     }

@@ -420,7 +420,7 @@ impl GrownObj {
             vm.unmap_internal_ranges(&[(gva, bytes)]);
             return Err(e);
         }
-        fw.tlbi_fw_asids();
+        fw.sync_and_tlbi_fw();
         Ok(obj)
     }
 
