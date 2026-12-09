@@ -16,7 +16,10 @@ Each rule also names the input its facts come from: 'ipsw' (the restore image
 alone: kernelcaches, firmware images, ADT), 'kdk' (also needs that build's
 debug kit for kext symbols), 'live' (only a running machine has it) or
 'none' (a version gate in code: behaviour, not a firmware value). The
-summary counts the rows that an IPSW alone covers.
+summary counts the rows that an IPSW alone covers. An aura version gate names
+a release of aura's src/firmware.c and takes that definition row's status and
+input (fold_gates): the behaviour stays a choice, and the release it names is
+what an image settles.
 
 GENERATED is never asserted by hand: it comes from the generators' own
 bindings (gpu-fw-gen.py BINDINGS, the AVE/ANE facts files, the DCP method
@@ -142,6 +145,7 @@ AURA_NO_IMAGE = {
     'V26_7': 'security update, OTA only; Apple no longer offers the OTA',
     'V26_7_1': 'security update, OTA only; Apple no longer offers the OTA',
 }
+AURA_GATE_FOLD = 'a version gate in aura (behaviour per release); the release it names is'
 AURA_GATE = ('a version gate in aura (switch case, comparison or a profile\'s admitted release): behaviour '
              'chosen per release, not a value a restore image holds')
 
@@ -428,9 +432,22 @@ def scan(roots):
                 st, note, inp = 'CANNOT', f'iBoot string read on a running Mac: {AURA_NO_IMAGE[sym]}', 'live'
             rows.append({'area': area, 'repo': which, 'path': path, 'symbol': sym, 'lines': lines,
                          'status': st, 'input': inp, 'note': note})
+    fold_gates(rows)
     if 'linux' in listing:
         rows += image_rows()
     return rows
+
+
+def fold_gates(rows):
+    """An aura version gate names a release of src/firmware.c: it takes that definition's status
+    (GENERATED when the release's boot-loader string is generated from its restore image), with a
+    note naming the definition. A gate on a release with no definition row stays CANNOT."""
+    defs = {r['symbol']: r for r in rows if r['area'] == AURA_OS_AREA and r['path'] == 'src/firmware.c'}
+    for r in rows:
+        d = defs.get(r['symbol']) if r['note'] == AURA_GATE else None
+        if d is not None:
+            r['status'], r['input'] = d['status'], d['input']
+            r['note'] = f"{AURA_GATE_FOLD} {d['status']} at src/firmware.c:{d['lines'][0]}"
 
 
 def render(rows, refs):
