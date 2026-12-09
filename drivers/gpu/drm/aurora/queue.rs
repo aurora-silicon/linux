@@ -2656,6 +2656,24 @@ impl Queue {
                     if probe_geo.tpc_bytes > CLASSIC_TPC_BYTES as u64
                         || probe_geo.tilemap_bytes > CLASSIC_TILEMAP_BYTES as u64
                     {
+                        /* A pass slot's tile map and TPC are fixed (`vm.rs`): report the one
+                         * the target does not fit. */
+                        let (need, avail) = if probe_geo.tilemap_bytes > CLASSIC_TILEMAP_BYTES as u64 {
+                            (probe_geo.tilemap_bytes, CLASSIC_TILEMAP_BYTES as u64)
+                        } else {
+                            (probe_geo.tpc_bytes, CLASSIC_TPC_BYTES as u64)
+                        };
+                        self.fw.warn_render_target(
+                            E2BIG,
+                            &cmd.render,
+                            &shim::RenderTargetBytes {
+                                tilemap: probe_geo.tilemap_bytes,
+                                record: probe_geo.tilemap_bytes,
+                                tpc: probe_geo.tpc_bytes,
+                                need,
+                                avail,
+                            },
+                        );
                         return Err(E2BIG);
                     }
                     let rslot_arc = self.vm.ensure_classic_render_ready(ddev, &self.fw)?;
@@ -2686,6 +2704,24 @@ impl Queue {
                 if heap_off.saturating_add(0x200) > SKSM_TARGET_REC_STRIDE as u64
                     || tpc_raw > 0x0020_0000
                 {
+                    /* Report the per-slot record or the TPC the target does not fit. */
+                    let record = heap_off.saturating_add(0x200);
+                    let (need, avail) = if record > SKSM_TARGET_REC_STRIDE as u64 {
+                        (record, SKSM_TARGET_REC_STRIDE as u64)
+                    } else {
+                        (tpc_raw, 0x0020_0000)
+                    };
+                    self.fw.warn_render_target(
+                        E2BIG,
+                        &cmd.render,
+                        &shim::RenderTargetBytes {
+                            tilemap: tilemap_bytes,
+                            record,
+                            tpc: tpc_raw,
+                            need,
+                            avail,
+                        },
+                    );
                     return Err(E2BIG);
                 }
             }

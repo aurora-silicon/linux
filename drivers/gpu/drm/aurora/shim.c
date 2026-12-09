@@ -142,6 +142,10 @@ int aurora_shim_vma_allow(struct drm_gem_object *obj, struct drm_file *file);
 int aurora_shim_gem_write_range(struct drm_gem_object *obj, size_t off,
 				const void *src, size_t len);
 void aurora_shim_vma_revoke(struct drm_gem_object *obj, struct drm_file *file);
+void aurora_shim_warn_render_target(struct device *dev, int err, u32 width,
+				    u32 height, u32 layers, u32 samples,
+				    u32 utile_w, u32 utile_h, u64 tilemap,
+				    u64 record, u64 tpc, u64 need, u64 avail);
 
 static int aurora_ro_gem_mmap(struct drm_gem_object *obj,
 			      struct vm_area_struct *vma)
@@ -1858,4 +1862,23 @@ int aurora_shim_sgt_iter_pages(struct sg_table *sgt, u64 *phys_out,
 		}
 	}
 	return (int)n;
+}
+
+/*
+ * Report a KICK refused because of its render target's geometry: the target's
+ * size, the tile map, target record and TPC bytes it needs, the bytes of target
+ * state it needed and what was available, with the submitting task. Rate
+ * limited per call site, so a client that keeps submitting the target cannot
+ * flood the log.
+ */
+void aurora_shim_warn_render_target(struct device *dev, int err, u32 width,
+				    u32 height, u32 layers, u32 samples,
+				    u32 utile_w, u32 utile_h, u64 tilemap,
+				    u64 record, u64 tpc, u64 need, u64 avail)
+{
+	dev_warn_ratelimited(dev,
+			     "KICK %pe: render target %ux%u layers=%u samples=%u utile=%ux%u tilemap=%#llx record=%#llx tpc=%#llx need=%#llx avail=%#llx [%s:%d]\n",
+			     ERR_PTR(err), width, height, layers, samples,
+			     utile_w, utile_h, tilemap, record, tpc, need, avail,
+			     current->comm, task_pid_nr(current));
 }

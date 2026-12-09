@@ -3993,6 +3993,19 @@ impl Firmware {
         }
     }
 
+    /// Rate-limited warning for a KICK refused with `err` because of the geometry of `pkt`'s
+    /// render target.
+    pub(crate) fn warn_render_target(
+        &self,
+        err: Error,
+        pkt: &kernel::uapi::drm_aurora_pkt_render,
+        bytes: &shim::RenderTargetBytes,
+    ) {
+        if !self.raw_dev.is_null() {
+            shim::warn_render_target(self.raw_dev, err, pkt, bytes);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn log_sksm_quarantine(
         &self,

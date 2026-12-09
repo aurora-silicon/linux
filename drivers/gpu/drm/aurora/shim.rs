@@ -203,6 +203,21 @@ extern "C" {
         obj: *mut bindings::drm_gem_object,
         file: *mut bindings::drm_file,
     );
+    fn aurora_shim_warn_render_target(
+        dev: *mut bindings::device,
+        err: c_int,
+        width: u32,
+        height: u32,
+        layers: u32,
+        samples: u32,
+        utile_w: u32,
+        utile_h: u32,
+        tilemap: u64,
+        record: u64,
+        tpc: u64,
+        need: u64,
+        avail: u64,
+    );
 }
 
 pub(crate) struct PmGuard(*mut PmCtx);
@@ -906,4 +921,44 @@ pub(crate) fn vma_allow(obj: *mut bindings::drm_gem_object, file: *mut bindings:
 pub(crate) fn vma_revoke(obj: *mut bindings::drm_gem_object, file: *mut bindings::drm_file) {
     // SAFETY: `obj` and `file` are live DRM objects (or tag pointer for revoke).
     unsafe { aurora_shim_vma_revoke(obj, file) };
+}
+
+/// Tile map, target record and TPC bytes a render target needs, the bytes of target state it
+/// needed and what was available.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct RenderTargetBytes {
+    pub(crate) tilemap: u64,
+    pub(crate) record: u64,
+    pub(crate) tpc: u64,
+    pub(crate) need: u64,
+    pub(crate) avail: u64,
+}
+
+/// Rate-limited warning for a KICK refused with `err` because of the geometry of `pkt`'s render
+/// target, naming the target, the bytes it needs and the submitting task.
+pub(crate) fn warn_render_target(
+    dev: *mut bindings::device,
+    err: Error,
+    pkt: &kernel::uapi::drm_aurora_pkt_render,
+    bytes: &RenderTargetBytes,
+) {
+    // SAFETY: `dev` is the live GPU device; the call only formats its integer arguments and the
+    // current task's name and PID.
+    unsafe {
+        aurora_shim_warn_render_target(
+            dev,
+            err.to_errno(),
+            pkt.width_px,
+            pkt.height_px,
+            u32::from(pkt.layers),
+            u32::from(pkt.samples),
+            u32::from(pkt.utile_width_px),
+            u32::from(pkt.utile_height_px),
+            bytes.tilemap,
+            bytes.record,
+            bytes.tpc,
+            bytes.need,
+            bytes.avail,
+        )
+    };
 }
