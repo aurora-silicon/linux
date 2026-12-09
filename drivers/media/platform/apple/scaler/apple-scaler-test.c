@@ -1731,6 +1731,233 @@ static void asc_test_msr23_lossless(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
 }
 
+static void t_expect_reg(struct kunit *test, const struct asc_reg *w, int n,
+			 u32 off, u32 val)
+{
+	bool found;
+	u32 got = t_final(w, n, off, &found);
+
+	KUNIT_EXPECT_TRUE_MSG(test, found, "register %#x not written", off);
+	KUNIT_EXPECT_EQ_MSG(test, got, val, "register %#x", off);
+}
+
+static void asc_test_job_msr10(struct kunit *test)
+{
+	struct asc_reg *w = kunit_kcalloc(test, ASC_JOB_MAX_WRITES, sizeof(*w), GFP_KERNEL);
+	struct asc_lossless_geom g;
+	struct asc_csc csc;
+	struct asc_job job = {};
+	bool found;
+	u32 off;
+	int n;
+
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	KUNIT_ASSERT_EQ(test, asc_csc_compute(V4L2_YCBCR_ENC_709,
+					      V4L2_QUANTIZATION_LIM_RANGE, true, &csc), 0);
+
+	/* NV12 BT.709 -> ARGB32 (640x480, 1:1): 32-bit DMA layout shifted vs MSR12+. */
+	job = (struct asc_job){
+		.src = {
+			.fmt = asc_find_format(V4L2_PIX_FMT_NV12M),
+			.width = 640, .height = 480,
+			.dva = { 0xffc00000U, 0xffc4b000U },
+			.stride = { 640, 640 },
+		},
+		.dst = {
+			.fmt = asc_find_format(V4L2_PIX_FMT_ARGB32),
+			.width = 640, .height = 480,
+			.dva = { 0xffa00000U },
+			.stride = { 640 * 4 },
+		},
+		.csc = &csc,
+		.transform_id = 0x14,
+		.msr10 = true,
+	};
+	n = asc_job_build(&job, w, ASC_JOB_MAX_WRITES);
+	KUNIT_ASSERT_GT(test, n, 0);
+	KUNIT_EXPECT_EQ(test, w[n - 1].off, ASC_START);
+	KUNIT_EXPECT_EQ(test, w[n - 1].val, 1U);
+	KUNIT_EXPECT_EQ(test, w[n - 2].off, ASC_PRE_START);
+
+	/* RDMA registers shifted -0x24 relative to MSR12+. */
+	t_expect_reg(test, w, n, 0x180, 0xc);
+	t_expect_reg(test, w, n, 0x184, 0x1);
+	t_expect_reg(test, w, n, 0x188, 0x6);
+	t_expect_reg(test, w, n, 0x18c, 0x0);
+	t_expect_reg(test, w, n, 0x190, 0x0);
+	t_expect_reg(test, w, n, 0x194, 0xffc00000);
+	t_expect_reg(test, w, n, 0x198, 0xffc4b000);
+	t_expect_reg(test, w, n, 0x1b4, 640);
+	t_expect_reg(test, w, n, 0x1b8, 640);
+	t_expect_reg(test, w, n, 0x1c4, 0);
+	t_expect_reg(test, w, n, 0x1c8, 0);
+	t_expect_reg(test, w, n, 0x1cc, 0);
+	t_expect_reg(test, w, n, 0x1d4, 0x03000102);
+	t_expect_reg(test, w, n, 0x1d8, 640);
+	t_expect_reg(test, w, n, 0x1dc, 480);
+	t_expect_reg(test, w, n, 0x1e0, 0x0007d311);
+	t_expect_reg(test, w, n, 0x1f0, 0x00000707);
+	t_expect_reg(test, w, n, 0x200, 0x00000020);
+	t_expect_reg(test, w, n, 0x210, 640);
+	t_expect_reg(test, w, n, 0x214, 320);
+	t_expect_reg(test, w, n, 0x218, 640);
+	t_expect_reg(test, w, n, 0x220, 480);
+	t_expect_reg(test, w, n, 0x224, 240);
+	t_expect_reg(test, w, n, 0x228, 480);
+
+	/* WDMA registers shifted -0x18 relative to MSR12+, with bit 11 set. */
+	t_expect_reg(test, w, n, 0x280, 0x1);
+	t_expect_reg(test, w, n, 0x284, 0x081e);
+	t_expect_reg(test, w, n, 0x288, 0x0800);
+	t_expect_reg(test, w, n, 0x28c, 0x0800);
+	t_expect_reg(test, w, n, 0x290, 0xffa00000);
+	t_expect_reg(test, w, n, 0x294, 0);
+	t_expect_reg(test, w, n, 0x298, 0);
+	t_expect_reg(test, w, n, 0x2a8, 2560);
+	t_expect_reg(test, w, n, 0x2ac, 0);
+	t_expect_reg(test, w, n, 0x2b0, 0);
+	t_expect_reg(test, w, n, 0x2b4, 0);
+	t_expect_reg(test, w, n, 0x2b8, 0);
+	t_expect_reg(test, w, n, 0x2bc, 0);
+	t_expect_reg(test, w, n, 0x2c0, 0x03020100);
+	t_expect_reg(test, w, n, 0x2c4, 640);
+	t_expect_reg(test, w, n, 0x2c8, 480);
+	t_expect_reg(test, w, n, 0x2cc, 0x000ac211);
+	t_expect_reg(test, w, n, 0x2d8, 0x0c0ac207);
+	t_expect_reg(test, w, n, 0x2e4, 0x04000620);
+	t_expect_reg(test, w, n, 0x2f0, 640);
+	t_expect_reg(test, w, n, 0x2f4, 640);
+	t_expect_reg(test, w, n, 0x2f8, 640);
+	t_expect_reg(test, w, n, 0x2fc, 480);
+	t_expect_reg(test, w, n, 0x300, 480);
+	t_expect_reg(test, w, n, 0x304, 480);
+
+	/* MSR12+-only DMA tail and MSR20-only registers must not be written. */
+	for (off = 0x22c; off <= 0x254; off += 4) {
+		t_final(w, n, off, &found);
+		KUNIT_EXPECT_FALSE_MSG(test, found, "MSR10 wrote MSR12+ RDMA reg %#x", off);
+	}
+	for (off = 0x308; off <= 0x31c; off += 4) {
+		t_final(w, n, off, &found);
+		KUNIT_EXPECT_FALSE_MSG(test, found, "MSR10 wrote MSR12+ WDMA reg %#x", off);
+	}
+	t_final(w, n, 0x2e300, &found);
+	KUNIT_EXPECT_FALSE(test, found);
+	t_final(w, n, 0x2e318, &found);
+	KUNIT_EXPECT_FALSE(test, found);
+
+	/* 1-plane RGB -> RGB writes 3 plane/stride slots per side in 32-bit layout. */
+	job.src = (struct asc_image){
+		.fmt = asc_find_format(V4L2_PIX_FMT_ARGB32),
+		.width = 640, .height = 480,
+		.dva = { 0xffc00000U },
+		.stride = { 2560 },
+	};
+	job.csc = NULL;
+	n = asc_job_build(&job, w, ASC_JOB_MAX_WRITES);
+	KUNIT_ASSERT_GT(test, n, 0);
+	t_expect_reg(test, w, n, 0x194, 0xffc00000);
+	t_expect_reg(test, w, n, 0x198, 0);
+	t_expect_reg(test, w, n, 0x19c, 0);
+	t_expect_reg(test, w, n, 0x1b4, 2560);
+	t_expect_reg(test, w, n, 0x1b8, 0);
+	t_expect_reg(test, w, n, 0x1bc, 0);
+
+	/* NV12 <-> AL8V lossless on MSR10 uses 32-bit metadata slots (0x1a4 / 0x29c). */
+	asc_lossless_geom(1920, 1080, &g);
+	{
+		const u32 lin = 0xf0000000U, cmp = 0xf1000000U;
+		struct asc_image nv12 = {
+			.fmt = asc_find_format(V4L2_PIX_FMT_NV12),
+			.width = 1920, .height = 1080,
+			.dva = { lin, lin + 1920 * 1080 },
+			.stride = { 1920, 1920 },
+		};
+		struct asc_image l8 = {
+			.fmt = asc_find_format(V4L2_PIX_FMT_APPLE_L8V0),
+			.width = 1920, .height = 1080,
+			.dva = { cmp, cmp + g.c },
+			.meta = { cmp + g.y_meta, cmp + g.c_meta },
+			.stride = { g.y_pitch, g.c_pitch },
+		};
+
+		job = (struct asc_job){ .src = nv12, .dst = l8, .msr10 = true };
+		n = asc_job_build(&job, w, ASC_JOB_MAX_WRITES);
+		KUNIT_ASSERT_GT(test, n, 0);
+		t_expect_reg(test, w, n, 0x284, 0x0878);
+		t_expect_reg(test, w, n, 0x288, 0x0846);
+		t_expect_reg(test, w, n, 0x28c, 0x0840);
+		t_expect_reg(test, w, n, 0x290, cmp);
+		t_expect_reg(test, w, n, 0x294, cmp + g.c);
+		t_expect_reg(test, w, n, 0x29c, cmp + g.y_meta);
+		t_expect_reg(test, w, n, 0x2a0, cmp + g.c_meta);
+		t_expect_reg(test, w, n, 0x2a8, g.y_pitch);
+		t_expect_reg(test, w, n, 0x2ac, g.c_pitch);
+
+		/* Lossless destination metadata above 32 bits is rejected on MSR10. */
+		job.dst.meta[1] = 0x100000000ULL;
+		KUNIT_EXPECT_EQ(test, asc_job_build(&job, w, ASC_JOB_MAX_WRITES), -EINVAL);
+
+		job = (struct asc_job){ .src = l8, .dst = nv12, .msr10 = true };
+		n = asc_job_build(&job, w, ASC_JOB_MAX_WRITES);
+		KUNIT_ASSERT_GT(test, n, 0);
+		t_expect_reg(test, w, n, 0x184, 0x78);
+		t_expect_reg(test, w, n, 0x188, 0x46);
+		t_expect_reg(test, w, n, 0x18c, 0x40);
+		t_expect_reg(test, w, n, 0x190, 0x40);
+		t_expect_reg(test, w, n, 0x194, cmp);
+		t_expect_reg(test, w, n, 0x198, cmp + g.c);
+		t_expect_reg(test, w, n, 0x1a4, cmp + g.y_meta);
+		t_expect_reg(test, w, n, 0x1a8, cmp + g.c_meta);
+		t_expect_reg(test, w, n, 0x1b4, g.y_pitch);
+		t_expect_reg(test, w, n, 0x1b8, g.c_pitch);
+
+		/* Lossless source metadata above 32 bits is rejected on MSR10. */
+		job.src.meta[0] = 0x100000000ULL;
+		KUNIT_EXPECT_EQ(test, asc_job_build(&job, w, ASC_JOB_MAX_WRITES), -EINVAL);
+	}
+
+	/* Scaled NV12 1080p -> 720p on MSR10. */
+	job = (struct asc_job){
+		.src = {
+			.fmt = asc_find_format(V4L2_PIX_FMT_NV12),
+			.width = 1920, .height = 1080,
+			.dva = { 0xf0000000U, 0xf0200000U },
+			.stride = { 1920, 1920 },
+		},
+		.dst = {
+			.fmt = asc_find_format(V4L2_PIX_FMT_NV12),
+			.width = 1280, .height = 720,
+			.dva = { 0xf1000000U, 0xf1100000U },
+			.stride = { 1280, 1280 },
+		},
+		.msr10 = true,
+	};
+	n = asc_job_build(&job, w, ASC_JOB_MAX_WRITES);
+	KUNIT_ASSERT_GT(test, n, 0);
+	t_expect_reg(test, w, n, 0x1d8, 1920);
+	t_expect_reg(test, w, n, 0x1dc, 1080);
+	t_expect_reg(test, w, n, 0x2c4, 1280);
+	t_expect_reg(test, w, n, 0x2c8, 720);
+	t_expect_reg(test, w, n, 0x1000, 0x1e3);
+	t_expect_reg(test, w, n, 0x2000, 0x1e3);
+	t_expect_reg(test, w, n, 0x100c, 0x600000);
+	t_expect_reg(test, w, n, 0x200c, 0x600000);
+
+	/* Contradictory flags and 64-bit plane DVAs are rejected on MSR10. */
+	job.msr20 = true;
+	KUNIT_EXPECT_EQ(test, asc_job_build(&job, w, ASC_JOB_MAX_WRITES), -EINVAL);
+	job.msr20 = false;
+	job.src.dva[0] = 0x100000000ULL;
+	KUNIT_EXPECT_EQ(test, asc_job_build(&job, w, ASC_JOB_MAX_WRITES), -EINVAL);
+	job.src.dva[0] = 0xf0000000U;
+	job.src.dva[1] = 0x100000000ULL;
+	KUNIT_EXPECT_EQ(test, asc_job_build(&job, w, ASC_JOB_MAX_WRITES), -EINVAL);
+	job.src.dva[1] = 0xf0200000U;
+	job.dst.dva[0] = 0x100000000ULL;
+	KUNIT_EXPECT_EQ(test, asc_job_build(&job, w, ASC_JOB_MAX_WRITES), -EINVAL);
+}
+
 static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE_PARAM(asc_test_csc, asc_csc_gen_params),
 	KUNIT_CASE(asc_test_csc_rejects),
@@ -1757,6 +1984,7 @@ static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE(asc_test_job_stride_and_align_bounds),
 	KUNIT_CASE(asc_test_fill_al8v_yuv_colorimetry),
 	KUNIT_CASE(asc_test_msr23_lossless),
+	KUNIT_CASE(asc_test_job_msr10),
 	{}
 };
 
