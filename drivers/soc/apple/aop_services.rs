@@ -12,7 +12,10 @@ use kernel::{prelude::*, soc::apple::aop::EPICService};
 
 /// The announced names of the services that get a device, and the device's
 /// name. Each device name appears once.
-const DEVICES: [(&[u8], &CStr); 7] = [
+///
+/// The voice trigger's device has no device-tree node: its driver binds by
+/// name, on every Mac whose firmware announces the service.
+const DEVICES: [(&[u8], &CStr); 8] = [
     (b"aop-audio", c"audio"),
     (b"las", c"las"),
     (b"als", c"als"),
@@ -20,6 +23,7 @@ const DEVICES: [(&[u8], &CStr); 7] = [
     (b"gyro", c"gyro"),
     (b"devmotion6", c"devmotion6"),
     (b"als-temp", c"als-temp"),
+    (b"aop-voicetrigger", c"aop_voicetrigger"),
 ];
 
 /// The services that have a device, registered or queued for registration,
