@@ -13,17 +13,24 @@
 #define EPROBE_DEFER 517
 #define PMP_REPORT_READY 1
 #define DL_FLAG_AUTOREMOVE_CONSUMER 1
+#define OF_RECONFIG_REMOVE_PROPERTY 1
 #define BIT_ULL(n) (1ULL << (n))
 typedef uint64_t u64;
 typedef uint32_t u32;
 typedef uint16_t u16;
 typedef uint8_t u8;
+struct property {
+	int unused;
+};
 struct device_node {
 	const char *compatible;
 	bool available, has_reg, has_pmp, has_report, no_ack;
+	bool has_g16_handoff;
 	int reg_cells, pmp_cells, report_cells, refs;
 	u32 reg, phandle;
 	struct device_node *pmp, *report, *child, *sibling, *parent;
+	struct device_node *power_domain;
+	struct property *no_auto_pm;
 };
 struct device {
 	struct device_node *of_node;
@@ -36,14 +43,24 @@ struct platform_device {
 struct device_link {
 	int unused;
 };
+
+struct of_changeset_entry {
+	struct of_changeset_entry *next;
+	unsigned long action;
+	struct property *prop;
+};
 struct of_changeset {
-	int unused;
+	struct {
+		struct of_changeset_entry *first;
+	} entries;
 };
 struct gate_soc {
 	int id;
 };
 struct apple_pmp_report_offsets {
 	unsigned int status, actual, tgt_read, tgt_write;
+	unsigned int fast_die, fast_die_lanes, update, dvfs_first, dvfs_count;
+	bool fast_die_wide;
 	bool starts_pmp, devices_ordered;
 	/* Request deferral (T8112 only): T6030 never sets it. */
 	bool defer_requests;
@@ -136,6 +153,9 @@ static const struct gate_soc gate_t6030 = { 6030 }, gate_t8122 = { 8122 },
 			     other_soc = { 0 };
 static const struct gate_soc *gate_soc;
 static struct device_node supplier_node, other_node, gpu, extra_gpu;
+static struct device_node gfx_domain;
+static struct property gfx_hold;
+static struct of_changeset_entry gfx_removal;
 static struct device_node report14, extra_report, report25, entry7, entry17;
 static struct device_node *nodes[9];
 static struct device supplier, consumer;
@@ -153,6 +173,7 @@ static struct device *pmp_device;
 /* Set only while the PMP is stopped for a system sleep, which this test never does. */
 static bool pmp_asleep;
 static int pmp_lock, ready_calls, add_calls, add_result;
+static int remove_calls;
 static int poll_calls, device_locked, power_calls, power_result, link_calls;
 static int find_calls, lockable, present_device, link_ok;
 static int case_count;
@@ -225,6 +246,8 @@ static bool of_property_present(const struct device_node *node,
 {
 	if (!strcmp(prop, "apple,pmp"))
 		return node->has_pmp;
+	if (!strcmp(prop, "apple,g16-handoff-version"))
+		return node->has_g16_handoff;
 	assert(!strcmp(prop, "apple,pmp-report"));
 	return node->has_report;
 }
@@ -259,6 +282,8 @@ static struct device_node *of_parse_phandle(struct device_node *node,
 		return node->has_pmp && node->pmp_cells >= 1 ?
 			       of_node_get(node->pmp) :
 			       NULL;
+	if (!strcmp(prop, "power-domains"))
+		return of_node_get(node->power_domain);
 	assert(!strcmp(prop, "apple,pmp-report"));
 	return node->has_report && node->report_cells >= 1 ?
 		       of_node_get(node->report) :
@@ -272,6 +297,25 @@ static int of_changeset_add_prop_u32(struct of_changeset *cs,
 	assert(value == supplier_node.phandle);
 	add_calls++;
 	return add_result;
+}
+static struct property *of_find_property(const struct device_node *node,
+					 const char *name, int *lenp)
+{
+	assert(!strcmp(name, "apple,no-auto-pm") && !lenp);
+	return node ? node->no_auto_pm : NULL;
+}
+static int of_changeset_remove_property(struct of_changeset *cs,
+					struct device_node *node,
+					struct property *prop)
+{
+	assert(cs && node == &gfx_domain && prop == &gfx_hold);
+	assert(add_calls == 1 && !add_result);
+	gfx_removal = (struct of_changeset_entry){
+		.action = OF_RECONFIG_REMOVE_PROPERTY, .prop = prop
+	};
+	cs->entries.first = &gfx_removal;
+	remove_calls++;
+	return 0;
 }
 
 static bool pmp_sram_ok = true;
@@ -439,6 +483,7 @@ static void balanced(void)
 {
 	for (size_t i = 0; i < sizeof(nodes) / sizeof(nodes[0]); i++)
 		assert(!nodes[i]->refs);
+	assert(!gfx_domain.refs);
 	assert(!managed_start.waiters);
 	assert(!supplier.refs && !consumer.refs && !native_report.dev.refs &&
 	       !passive_report.dev.refs);
@@ -456,6 +501,7 @@ static void reset(void)
 	gpu = (struct device_node){ .compatible = "apple,agx-t6030",
 				    .available = true };
 	extra_gpu = (struct device_node){ 0 };
+	gfx_domain = (struct device_node){ .no_auto_pm = &gfx_hold };
 	report14 =
 		(struct device_node){ .compatible = "apple,t6030-pmp-v2-report",
 				      .available = true,
@@ -514,6 +560,7 @@ static void reset(void)
 	pmp_device = &supplier;
 	pmp_data = (void *)1;
 	ready_calls = add_calls = add_result = poll_calls = 0;
+	remove_calls = 0;
 	power_calls = power_result = link_calls = find_calls = 0;
 	gfx_check_result = gfx_check_calls = gfx_set_calls = 0;
 	lockable = present_device = link_ok = 1;
@@ -556,6 +603,9 @@ int main(void)
 	(void)of_machine_is_compatible;
 	(void)of_property_read_bool;
 	(void)of_property_present;
+	(void)of_find_property;
+	(void)of_changeset_remove_property;
+	(void)gate_gpu_auto_pm;
 	(void)gate_find_one;
 	(void)apple_pmp_report_t6030_entry;
 	(void)apple_pmp_report_wait_t6030_14;
@@ -794,6 +844,26 @@ int main(void)
 	assert(gate_gpu_pmp_link(&cs, &supplier_node) == 0 && !add_calls);
 	balanced();
 	case_count++;
+	/* A hold the link dropped is not dropped again in that changeset. */
+	reset();
+	cs = (struct of_changeset){ 0 };
+	gpu.has_g16_handoff = true;
+	gpu.power_domain = &gfx_domain;
+	assert(gate_gpu_pmp_link(&cs, &supplier_node) == 0 &&
+	       add_calls == 1 && remove_calls == 1);
+	assert(gate_gpu_auto_pm(&cs, &gpu) == 0 && remove_calls == 1);
+	balanced();
+	case_count++;
+	/* The link left it: dropped once. */
+	reset();
+	cs = (struct of_changeset){ 0 };
+	gpu.power_domain = &gfx_domain;
+	assert(gate_gpu_pmp_link(&cs, &supplier_node) == 0 &&
+	       add_calls == 1 && !remove_calls);
+	assert(gate_gpu_auto_pm(&cs, &gpu) == 0 && remove_calls == 1);
+	assert(gate_gpu_auto_pm(&cs, &gpu) == 0 && remove_calls == 1);
+	balanced();
+	case_count++;
 #else
 	assert(gate_gpu_pmp_link(&cs, &supplier_node) == 0 && !find_calls);
 	balanced();
@@ -806,9 +876,30 @@ int main(void)
 	gpu.has_pmp = true;
 	gpu.pmp_cells = 2;
 	gpu.pmp = &supplier_node;
-	assert(gate_gpu_pmp_link(&cs, &supplier_node) == 0 && !add_calls);
+	gpu.has_g16_handoff = true;
+	gpu.power_domain = &gfx_domain;
+	assert(gate_gpu_pmp_link(&cs, &supplier_node) == 0 &&
+	       !add_calls && !remove_calls);
 	balanced();
 	case_count++;
+#if CONFIG_APPLE_T8122_GPU_PMP_LINK
+	/* Drop the GFX hold only on handoff and after queuing the missing link. */
+	reset();
+	t8122();
+	gpu.power_domain = &gfx_domain;
+	assert(gate_gpu_pmp_link(&cs, &supplier_node) == 0 &&
+	       add_calls == 1 && !remove_calls);
+	balanced();
+	case_count++;
+	reset();
+	t8122();
+	gpu.has_g16_handoff = true;
+	gpu.power_domain = &gfx_domain;
+	assert(gate_gpu_pmp_link(&cs, &supplier_node) == 0 &&
+	       add_calls == 1 && remove_calls == 1);
+	balanced();
+	case_count++;
+#endif
 	/* Actual existing consumer link uses the exact supplier and balances refs. */
 	reset();
 	gpu.has_pmp = true;

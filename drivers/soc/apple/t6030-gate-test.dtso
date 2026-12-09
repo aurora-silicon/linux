@@ -16,7 +16,7 @@
 
 		__overlay__ {
 			chosen {
-				asahi,t6030-pmp {
+				aurora,t6030-pmp {
 					apple,board-id = <0x4321>;
 					apple,dram-vendor-id = <0x6>;
 					apple,tunable-uuid = "2F4EB4C4-001B-3ACF-A9A0-68D8E42FC3A7";
@@ -140,6 +140,18 @@
 					iommus = <&t6030_disp0_dart 0>;
 					status = "disabled";
 					apple,t6030-handoff = <1>;
+				};
+
+				cpufreq@210e20000 {
+					compatible = "apple,t6030-cluster-cpufreq", "apple,t8112-cluster-cpufreq";
+					reg = <0x2 0x10e20000 0x0 0x1000>;
+					#performance-domain-cells = <0>;
+				};
+
+				cpufreq@211e20000 {
+					compatible = "apple,t6030-cluster-cpufreq", "apple,t8112-cluster-cpufreq";
+					reg = <0x2 0x11e20000 0x0 0x1000>;
+					#performance-domain-cells = <0>;
 				};
 			};
 		};

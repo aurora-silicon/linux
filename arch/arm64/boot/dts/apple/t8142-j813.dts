@@ -110,10 +110,6 @@
 	status = "okay";
 };
 
-&cpu_pmu {
-	status = "okay";
-};
-
 &dockchannel {
 	status = "okay";
 };
@@ -206,29 +202,6 @@
 #include "t8142-j813-dcpext.dtsi"
 #include "t8142-j813-dpaudio.dtsi"
 
-&{/reserved-memory} {
-	/*
-	 * Both roles' __TEXT, contiguous (ADT gfx-asc and gfx1-asc segment-ranges),
-	 * which the driver identifies before it starts the firmware. Fixed at the
-	 * macOS 27.0 address like fw-data, until the bootloader fills it in; under
-	 * 27.2 (26B123) iBoot loads it at 0x100_00e5_4000 and the DATA at
-	 * 0x100_0245_8000.
-	 */
-	gpu_fw_text: fw-text {
-		reg = <0x100 0x00e44000 0x0 0x9c000>;
-		no-map;
-	};
-};
-
-&gpu {
-	memory-region = <&uat_ttbs>, <&uat_pagetables>, <&uat_handoff>,
-			<&uat_l2_pagetables>, <&gfx_data>, <&gfx1_data>,
-			<&gpu_fw_data>, <&gpu_fw_text>;
-	memory-region-names = "ttbs", "pagetables", "handoff",
-			      "shared-l2", "gfx-data", "gfx1-data", "fw-data",
-			      "fw-text";
-};
-
 /* Touch ID uses SPI2, with power on NUB GPIO 36 and data ready on AP GPIO 200. */
 &pmgr {
 	ps_spi2: power-controller@440 {
@@ -285,6 +258,15 @@
 };
 
 &hpm1 {
+	apple,sleep-ssps-rules;
+};
+
+/*
+ * The MagSafe 3 port's PD controller (t8142-magsafe.dtsi) follows the system's sleep and
+ * its rules, as on hpm0/hpm1 and on the J815.
+ */
+&hpm5 {
+	apple,sleep-ssps;
 	apple,sleep-ssps-rules;
 };
 
@@ -1278,3 +1260,5 @@
 };
 
 #include "t8142-j813-usb4.dtsi"
+
+#include "macbook-air-13-camera-cutout.dtsi"

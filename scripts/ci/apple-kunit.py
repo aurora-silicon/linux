@@ -39,6 +39,9 @@ SUITES = [
     ('trusted-keys', 'security/keys/trusted-keys/tests/.kunitconfig', False,
      ['security/keys/trusted-keys/', 'include/keys/trusted*'], []),
     ('spi-hid-apple', 'drivers/hid/spi-hid/.kunitconfig', False, ['drivers/hid/spi-hid/'], []),
+    ('hid-magicmouse', 'drivers/hid/hid-magicmouse.kunitconfig', False,
+     ['drivers/hid/hid-magicmouse*', 'drivers/hid/hid-apple-mtp-haptic*'],
+     ['hid-magicmouse*']),
     ('pmgr-pwrstate', 'drivers/pmdomain/apple/.kunitconfig.pmgr-pwrstate', False, ['drivers/pmdomain/apple/'], []),
     ('macaudio', 'sound/soc/apple/macaudio.kunitconfig', False, ['sound/soc/apple/', 'sound/core/control.c'],
      ['--timeout=180', 'apple-speaker-*']),
@@ -51,6 +54,8 @@ SUITES = [
     ('scaler', MEDIA + 'scaler/.kunitconfig', False, [MEDIA + 'scaler/'], []),
     ('isp', MEDIA + 'isp/.kunitconfig', False, [MEDIA + 'isp/'], []),
     ('apple-sio', 'drivers/dma/apple-sio.kunitconfig', False, ['drivers/dma/apple-sio*'], []),
+    ('centauri', 'drivers/net/wireless/apple/centauri/centauri.kunitconfig', False,
+     ['drivers/net/wireless/apple/centauri/'], ['apple-centauri-wifi*']),
     ('mt7932', 'drivers/net/wireless/mediatek/mt7932/mt7932.kunitconfig', False,
      ['drivers/net/wireless/mediatek/mt7932/', 'drivers/pci/controller/pcie-apple*', 'include/linux/mt7932.h',
       'include/linux/soc/apple/pci-apple-piodma.h', 'net/wireless/', 'include/net/cfg80211.h'],
@@ -60,6 +65,9 @@ SUITES = [
      ['drivers/soc/apple/*.rs', 'drivers/soc/apple/*_shim*', 'drivers/soc/apple/sep*', 'include/linux/apple-sep*',
       'include/uapi/linux/apple-sep.h', 'rust/'], ['apple_sep*']),
     ('aop', 'drivers/soc/apple/aop.kunitconfig', True, ['drivers/soc/apple/aop*', 'rust/'], ['apple_aop*']),
+    ('aop-capture-gate', 'sound/soc/apple/aop_audio.kunitconfig', True,
+     ['sound/soc/apple/aop_capture_gate.rs', 'sound/soc/apple/*capture-indicator*', 'include/linux/soc/apple/display.h',
+      'rust/'], ['snd_soc_apple_aop_capture_gate']),
 ]
 SMOKE = ['dcp-topology', 'asahi']
 # Code every KUnit kernel builds: the smoke set covers it.

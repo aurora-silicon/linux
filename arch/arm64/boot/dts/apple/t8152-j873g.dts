@@ -26,6 +26,8 @@
 
 	aliases {
 		serial0 = &dockchannel;
+		/* aura's dt_set_sep(): sepfw reserved, boot-object manifests published */
+		sep = &sep;
 	};
 
 	chosen {
@@ -563,9 +565,9 @@
 #include "t8152-j873-n1.dtsi"
 
 #include "t8152-j873-pmc.dtsi"
-#include "t8152-j873-qspi.dtsi"
 
 #include "t8152-peripherals.dtsi"
+#include "t8152-j873-qspi.dtsi"
 
 /* Retain the register view published by this board's live hardware capture. */
 &error_handler {
@@ -694,5 +696,25 @@
 #include "t8152-j873-dcp.dtsi"
 #include "t8152-j873-dpaudio.dtsi"
 #include "t8152-j873-avd.dtsi"
+#include "t8152-j873-ave.dtsi"
+#include "t8152-j873-jpeg.dtsi"
+#include "t8152-j873-prores.dtsi"
+#include "t8152-j873-ane.dtsi"
+#include "t8152-j873-sep.dtsi"
 #include "t8152-j873-thermal.dtsi"
 #include "t8152-j873-usb4.dtsi"
+#include "t8152-j873-sleep.dtsi"
+
+/*
+ * The low-power profile holds PHPC (Heatpipe Power, live under Linux on
+ * J873g; PZC0/PZC1 read 0) at the boot loader's apple,low-power-mw (9000 mW
+ * from the J873g ADT) with the CPU ceiling from apple,low-power-frequency-max-mhz
+ * (3504 MHz, rounded up to the 3696 MHz P/M OPP). Leave apple,low-power-gpu-cap
+ * unset until G18 implements a GPU power cap consumer.
+ */
+&clpc {
+	apple,smc = <&smc>;
+	apple,power-key-id = "PHPC";
+	/* Tell the SMC when the low-power platform profile is on. */
+	apple,low-power-smc-notice;
+};

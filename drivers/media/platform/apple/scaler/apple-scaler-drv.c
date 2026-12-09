@@ -10,14 +10,15 @@
  * driver builds each job's register image and queues it to the firmware.
  *
  * The OUTPUT queue takes the source image, the CAPTURE queue the result.
- * The MMIO engines convert between formats at the same size: Y'CbCr <->
- * R'G'B' with the colorimetry of the Y'CbCr side, chroma resampling and
- * alpha fill. MSR23 converts and scales (up to 4x either way per axis). It
- * also reads a crop of the source (OUTPUT crop selection), writes into a
- * rectangle of the destination (CAPTURE compose selection), rotates in
- * quarter turns and mirrors (V4L2_CID_ROTATE, _HFLIP, _VFLIP: the mirrors
- * apply to the rotated picture).
+ * Every engine converts (Y'CbCr <-> R'G'B' with the colorimetry of the
+ * Y'CbCr side, chroma resampling, alpha fill) and scales, up to 4x either
+ * way per axis, with generated polyphase filters. MSR23 also reads a crop
+ * of the source (OUTPUT crop selection), writes into a rectangle of the
+ * destination (CAPTURE compose selection), rotates in quarter turns and
+ * mirrors (V4L2_CID_ROTATE, _HFLIP, _VFLIP: the mirrors apply to the
+ * rotated picture).
  */
+#include <kunit/visibility.h>
 #include <linux/crc32.h>
 #include <linux/delay.h>
 #include <linux/ktime.h>
@@ -31,12 +32,14 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
 #include <linux/reset.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
+#include <linux/soc/apple/dart.h>
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
 
@@ -66,6 +69,7 @@
  * struct apple_scaler_variant - per-SoC engine description
  * @hw_version: MSR hardware-version of this SoC (from the hardware description)
  * @num_reg: number of register apertures the binding describes
+ * @msr10: the engine uses the MSR10 32-bit DMA address register layout
  * @msr20: the engine has the MSR20-generation control block
  * @fw_fronted: hardware-version 23 and later: jobs go through firmware queues
  *	(see asc_v23_probe())
@@ -77,6 +81,7 @@
 struct apple_scaler_variant {
 	u32 hw_version;
 	unsigned int num_reg;
+	bool msr10;
 	bool msr20;
 	bool fw_fronted;
 	const char *fw_name;
@@ -95,6 +100,7 @@ struct apple_scaler {
 	const struct apple_scaler_variant *variant;
 	struct dev_pm_domain_list *pd_list;
 	struct reset_control *rst;
+	struct device *dart;
 	struct mutex lock;	/* serialises ioctls and queue state */
 	struct v4l2_device v4l2_dev;
 	struct video_device vdev;
@@ -120,6 +126,7 @@ struct apple_scaler_ctx {
 	 * whichever queue is set first.
 	 */
 	u32 dst_ycbcr_req, dst_quant_req;
+	u32 dst_width_req, dst_height_req;
 	u32 sequence;
 
 	/* MSR23 geometry: the source region read, the destination region written. */
@@ -180,15 +187,39 @@ static int asc_hw_init(struct apple_scaler *asc)
 
 /*
  * Reset the engine; if it does not go idle, fall back to the PMGR reset of
- * its power domain and try once more.
+ * its power domain and try once more. The scaler's DART shares that PMGR
+ * domain, so save its translation state before pulsing the reset and restore
+ * it afterwards; otherwise the reset wipes the live TTBRs behind apple-dart's
+ * back and the next autosuspend saves zeros until reboot.
  */
 static int asc_reset_engine(struct apple_scaler *asc)
 {
 	int ret = asc_hw_init(asc);
+	int rst_ret, dart_ret;
 
-	if (ret && asc->rst && !reset_control_reset(asc->rst))
-		ret = asc_hw_init(asc);
-	return ret;
+	if (!ret || !asc->rst || !asc->dart)
+		return ret;
+
+	dart_ret = apple_dart_state_save(asc->dart);
+	if (dart_ret) {
+		dev_err_ratelimited(asc->dev,
+				    "failed to save DART state before PMGR reset: %d\n",
+				    dart_ret);
+		return dart_ret;
+	}
+
+	rst_ret = reset_control_reset(asc->rst);
+	dart_ret = apple_dart_state_restore(asc->dart);
+	if (dart_ret) {
+		dev_err_ratelimited(asc->dev,
+				    "failed to restore DART state after PMGR reset: %d\n",
+				    dart_ret);
+		return dart_ret;
+	}
+	if (rst_ret)
+		return rst_ret;
+
+	return asc_hw_init(asc);
 }
 
 static void asc_complete(struct apple_scaler *asc, struct apple_scaler_ctx *ctx, int err,
@@ -394,6 +425,7 @@ static void asc_device_run(void *priv)
 	spin_lock_irqsave(&asc->hw_lock, flags);
 	/* Job tags as the engine is driven on macOS: a counter above bit 3, bit 2 set. */
 	job.transform_id = (++asc->transform_id << 3) | BIT(2);
+	job.msr10 = asc->variant->msr10;
 	job.msr20 = asc->variant->msr20;
 	n = asc_job_build(&job, asc->writes, ARRAY_SIZE(asc->writes));
 	if (n < 0) {
@@ -427,14 +459,16 @@ static const struct v4l2_m2m_ops asc_m2m_ops = {
 /* ---- formats ---------------------------------------------------------- */
 
 /*
- * Fill in a format the engine can take. The CAPTURE side has the OUTPUT
- * size (no scaling yet). The Y'CbCr side of a conversion carries the
+ * Fill in a format the engine can take. The CAPTURE side keeps its own size
+ * within the scale range of the OUTPUT size (the lossless layout only at
+ * the OUTPUT size). The Y'CbCr side of a conversion carries the
  * colorimetry; the R'G'B' side is full range with the same primaries and
  * transfer function, since the engine converts only the encoding.
  */
 /*
  * MSR23 builds its jobs (apple-scaler-msr23.c) for B,G,R,A, NV12, NV16, NV24,
- * P010 and GREY. The older engines never offer the MSR23-only formats.
+ * P010, GREY and Apple lossless 4:2:0 (AL8V). The older engines never offer
+ * the MSR23-only formats.
  */
 static bool asc_fmt_ok(const struct apple_scaler *asc, const struct asc_format *f)
 {
@@ -449,6 +483,7 @@ static bool asc_fmt_ok(const struct apple_scaler *asc, const struct asc_format *
 		case V4L2_PIX_FMT_NV24:
 		case V4L2_PIX_FMT_P010:
 		case V4L2_PIX_FMT_GREY:
+		case V4L2_PIX_FMT_APPLE_L8V0:
 			return true;
 		}
 		return false;
@@ -456,13 +491,12 @@ static bool asc_fmt_ok(const struct apple_scaler *asc, const struct asc_format *
 	return !f->msr23_only;
 }
 
-static void asc_fill(const struct apple_scaler *asc, struct v4l2_pix_format_mplane *pix,
-		     const struct v4l2_pix_format_mplane *ref, u32 default_fourcc)
+static int asc_fill(const struct apple_scaler *asc, struct v4l2_pix_format_mplane *pix,
+		    const struct v4l2_pix_format_mplane *ref, u32 default_fourcc)
 {
 	const struct asc_format *f = asc_find_format(pix->pixelformat);
-	/* MSR23 scales: its CAPTURE side keeps its own size. */
-	bool own = asc->variant->fw_fronted || !ref;
-	u32 w = own ? pix->width : ref->width, h = own ? pix->height : ref->height;
+	const struct asc_format *rf = ref ? asc_find_format(ref->pixelformat) : NULL;
+	u32 w = pix->width, h = pix->height;
 	struct v4l2_pix_format_mplane in = *pix;
 
 	if (!asc_fmt_ok(asc, f) && asc->variant->fw_fronted)
@@ -474,7 +508,18 @@ static void asc_fill(const struct apple_scaler *asc, struct v4l2_pix_format_mpla
 		/* the builder's range: even sizes, 64 to 4096 */
 		w = clamp_t(u32, ALIGN(w, 2), MSR23_MIN_SIZE, MSR23_MAX_WIDTH);
 		h = clamp_t(u32, ALIGN(h, 2), MSR23_MIN_SIZE, MSR23_MAX_WIDTH);
+	} else if (ref && (f->lossless || (rf && rf->lossless))) {
+		w = ref->width;
+		h = ref->height;
+		if (!IS_ALIGNED(w, f->hsub) || !IS_ALIGNED(h, f->vsub))
+			return -EINVAL;
 	} else {
+		if (ref) {
+			w = clamp(w, DIV_ROUND_UP(ref->width, ASC_MAX_SCALE),
+				  ref->width * ASC_MAX_SCALE);
+			h = clamp(h, DIV_ROUND_UP(ref->height, ASC_MAX_SCALE),
+				  ref->height * ASC_MAX_SCALE);
+		}
 		w = clamp_t(u32, ALIGN(w, f->hsub), ASC_MIN_SIZE, ASC_MAX_SIZE);
 		h = clamp_t(u32, ALIGN(h, f->vsub), ASC_MIN_SIZE, ASC_MAX_SIZE);
 	}
@@ -509,7 +554,7 @@ static void asc_fill(const struct apple_scaler *asc, struct v4l2_pix_format_mpla
 	}
 	if (f->yuv) {
 		pix->ycbcr_enc = in.ycbcr_enc;
-		if (ref && v4l2_is_format_yuv(v4l2_format_info(ref->pixelformat)))
+		if (rf && rf->yuv)
 			pix->ycbcr_enc = ref->ycbcr_enc;
 		if (pix->ycbcr_enc == V4L2_YCBCR_ENC_DEFAULT)
 			pix->ycbcr_enc = V4L2_MAP_YCBCR_ENC_DEFAULT(pix->colorspace);
@@ -518,7 +563,7 @@ static void asc_fill(const struct apple_scaler *asc, struct v4l2_pix_format_mpla
 		    pix->ycbcr_enc != V4L2_YCBCR_ENC_BT2020)
 			pix->ycbcr_enc = V4L2_YCBCR_ENC_709;
 		pix->quantization = in.quantization;
-		if (ref && v4l2_is_format_yuv(v4l2_format_info(ref->pixelformat)))
+		if (rf && rf->yuv)
 			pix->quantization = ref->quantization;
 		if (pix->quantization == V4L2_QUANTIZATION_DEFAULT)
 			pix->quantization = V4L2_QUANTIZATION_LIM_RANGE;
@@ -528,7 +573,30 @@ static void asc_fill(const struct apple_scaler *asc, struct v4l2_pix_format_mpla
 	}
 	if (pix->xfer_func == V4L2_XFER_FUNC_DEFAULT)
 		pix->xfer_func = V4L2_MAP_XFER_FUNC_DEFAULT(pix->colorspace);
+	return 0;
 }
+
+#if IS_ENABLED(CONFIG_KUNIT)
+int asc_fill_fmt_kunit(struct v4l2_pix_format_mplane *pix,
+		       const struct v4l2_pix_format_mplane *ref,
+		       u32 default_fourcc, bool fw_fronted)
+{
+	const struct apple_scaler_variant variant = {
+		.fw_fronted = fw_fronted,
+	};
+	struct apple_scaler *asc;
+	int ret;
+
+	asc = kzalloc_obj(*asc);
+	if (!asc)
+		return -ENOMEM;
+	asc->variant = &variant;
+	ret = asc_fill(asc, pix, ref, default_fourcc);
+	kfree(asc);
+	return ret;
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_fill_fmt_kunit);
+#endif
 
 static struct v4l2_rect asc_full_rect(const struct v4l2_pix_format_mplane *pix)
 {
@@ -606,61 +674,81 @@ static int asc_g_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 	return 0;
 }
 
+static int asc_try_fmt_pair(const struct apple_scaler_ctx *ctx,
+			    struct v4l2_pix_format_mplane *src,
+			    struct v4l2_pix_format_mplane *dst)
+{
+	int ret;
+
+	ret = asc_fill(ctx->asc, src, NULL, V4L2_PIX_FMT_NV12M);
+	if (ret)
+		return ret;
+
+	/*
+	 * Reapply the original CAPTURE request against the new OUTPUT format.
+	 * The old OUTPUT may have supplied different bounds or colorimetry.
+	 */
+	*dst = ctx->dst;
+	dst->ycbcr_enc = ctx->dst_ycbcr_req;
+	dst->quantization = ctx->dst_quant_req;
+	if (!ctx->asc->variant->fw_fronted) {
+		dst->width = ctx->dst_width_req ?: src->width;
+		dst->height = ctx->dst_height_req ?: src->height;
+	}
+	return asc_fill(ctx->asc, dst, src, V4L2_PIX_FMT_ARGB32);
+}
+
 static int asc_try_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 {
-	asc_fill(asc_file_to_ctx(file)->asc, &f->fmt.pix_mp, NULL, V4L2_PIX_FMT_NV12M);
-	return 0;
+	struct v4l2_pix_format_mplane dst;
+
+	return asc_try_fmt_pair(asc_file_to_ctx(file), &f->fmt.pix_mp, &dst);
 }
 
 static int asc_try_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 {
 	struct apple_scaler_ctx *ctx = asc_file_to_ctx(file);
 
-	asc_fill(ctx->asc, &f->fmt.pix_mp, &ctx->src, V4L2_PIX_FMT_ARGB32);
-	return 0;
+	return asc_fill(ctx->asc, &f->fmt.pix_mp, &ctx->src, V4L2_PIX_FMT_ARGB32);
 }
 
 static int asc_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 {
 	struct apple_scaler_ctx *ctx = asc_file_to_ctx(file);
-	u32 w, h;
+	struct v4l2_pix_format_mplane dst;
+	int ret;
 
 	if (vb2_is_busy(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx)) ||
 	    vb2_is_busy(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx)))
 		return -EBUSY;
-	asc_fill(asc_file_to_ctx(file)->asc, &f->fmt.pix_mp, NULL, V4L2_PIX_FMT_NV12M);
-	w = ctx->src.width;
-	h = ctx->src.height;
+	ret = asc_try_fmt_pair(ctx, &f->fmt.pix_mp, &dst);
+	if (ret)
+		return ret;
+
+	asc_fit_rect(&ctx->crop, ctx->src.width, ctx->src.height, &f->fmt.pix_mp);
+	asc_fit_rect(&ctx->compose, ctx->dst.width, ctx->dst.height, &dst);
 	ctx->src = f->fmt.pix_mp;
-	asc_fit_rect(&ctx->crop, w, h, &ctx->src);
-	/*
-	 * Re-derive CAPTURE from the new source, with the matrix and range it was asked for: a
-	 * CAPTURE format set before this (v4l2-ctl sets CAPTURE first) took them from the previous
-	 * source, the open-time NV12 default.
-	 */
-	ctx->dst.ycbcr_enc = ctx->dst_ycbcr_req;
-	ctx->dst.quantization = ctx->dst_quant_req;
-	w = ctx->dst.width;
-	h = ctx->dst.height;
-	asc_fill(ctx->asc, &ctx->dst, &ctx->src, V4L2_PIX_FMT_ARGB32);
-	asc_fit_rect(&ctx->compose, w, h, &ctx->dst);
+	ctx->dst = dst;
 	return 0;
 }
 
 static int asc_s_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 {
 	struct apple_scaler_ctx *ctx = asc_file_to_ctx(file);
-	u32 w, h;
+	struct v4l2_pix_format_mplane req = f->fmt.pix_mp;
+	int ret;
 
 	if (vb2_is_busy(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx)))
 		return -EBUSY;
-	ctx->dst_ycbcr_req = f->fmt.pix_mp.ycbcr_enc;
-	ctx->dst_quant_req = f->fmt.pix_mp.quantization;
-	asc_fill(ctx->asc, &f->fmt.pix_mp, &ctx->src, V4L2_PIX_FMT_ARGB32);
-	w = ctx->dst.width;
-	h = ctx->dst.height;
+	ret = asc_fill(ctx->asc, &f->fmt.pix_mp, &ctx->src, V4L2_PIX_FMT_ARGB32);
+	if (ret)
+		return ret;
+	ctx->dst_ycbcr_req = req.ycbcr_enc;
+	ctx->dst_quant_req = req.quantization;
+	ctx->dst_width_req = req.width;
+	ctx->dst_height_req = req.height;
+	asc_fit_rect(&ctx->compose, ctx->dst.width, ctx->dst.height, &f->fmt.pix_mp);
 	ctx->dst = f->fmt.pix_mp;
-	asc_fit_rect(&ctx->compose, w, h, &ctx->dst);
 	return 0;
 }
 
@@ -1538,6 +1626,7 @@ static void msr23_sub(u32 v4l2, u32 *hs, u32 *vs)
 	case V4L2_PIX_FMT_NV12:
 	case V4L2_PIX_FMT_NV12M:
 	case V4L2_PIX_FMT_P010:
+	case V4L2_PIX_FMT_APPLE_L8V0:
 		*hs = 2;
 		*vs = 2;
 		return;
@@ -1558,10 +1647,18 @@ static void msr23_pic(struct msr23_pic *p, const struct v4l2_pix_format_mplane *
 {
 	u32 hs, vs;
 
-	msr23_sub(f->pixelformat, &hs, &vs);
 	p->fourcc = f->pixelformat;
 	p->width = f->width;
 	p->height = f->height;
+	if (f->pixelformat == V4L2_PIX_FMT_APPLE_L8V0) {
+		struct asc_lossless_geom g;
+
+		asc_lossless_geom(f->width, f->height, &g);
+		p->stride[0] = g.y_pitch;
+		p->stride[1] = g.c_pitch;
+		return;
+	}
+	msr23_sub(f->pixelformat, &hs, &vs);
 	p->stride[0] = f->plane_fmt[0].bytesperline;
 	if (!hs)
 		p->stride[1] = 0;
@@ -1592,8 +1689,10 @@ static bool msr23_full(const struct v4l2_pix_format_mplane *f)
 static int msr23_job_of(const struct apple_scaler_ctx *ctx, struct msr23_job *job)
 {
 	const struct v4l2_pix_format_mplane *s = &ctx->src, *d = &ctx->dst;
-	bool ys = v4l2_is_format_yuv(v4l2_format_info(s->pixelformat));
-	bool yd = v4l2_is_format_yuv(v4l2_format_info(d->pixelformat));
+	const struct asc_format *sf = asc_find_format(s->pixelformat);
+	const struct asc_format *df = asc_find_format(d->pixelformat);
+	bool ys = sf ? sf->yuv : v4l2_is_format_yuv(v4l2_format_info(s->pixelformat));
+	bool yd = df ? df->yuv : v4l2_is_format_yuv(v4l2_format_info(d->pixelformat));
 	const struct v4l2_pix_format_mplane *y = ys ? s : d;
 
 	if (ys && yd && (msr23_enc(s) != msr23_enc(d) || msr23_full(s) != msr23_full(d)))
@@ -1684,10 +1783,33 @@ static int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx, struct vb2_b
 	/* NC0 at the start of the spill buffer, NC1 after it */
 	msr23_ptr(img, MSR23_PTR_NC0, spill_iova);
 	msr23_ptr(img, MSR23_PTR_NC1, spill_iova + (dma_addr_t)out.nc0 * MSR23_NC_PAGE);
-	for (k = 0; k < out.planes[0]; k++)
-		msr23_ptr(img, MSR23_PTR_SRC(k), msr23_plane(&ctx->src, src, k));
-	for (k = 0; k < out.planes[1]; k++)
-		msr23_ptr(img, MSR23_PTR_DST(k), msr23_plane(&ctx->dst, dst, k) + out.dst_off[k]);
+	if (ctx->src.pixelformat == V4L2_PIX_FMT_APPLE_L8V0) {
+		struct asc_lossless_geom g;
+		dma_addr_t base = vb2_dma_contig_plane_dma_addr(src, 0);
+
+		asc_lossless_geom(ctx->src.width, ctx->src.height, &g);
+		msr23_ptr(img, MSR23_PTR_SRC(0), base);
+		msr23_ptr(img, MSR23_PTR_SRC(1), base + g.c);
+		msr23_ptr(img, MSR23_PTR_SRC_META(0), base + g.y_meta);
+		msr23_ptr(img, MSR23_PTR_SRC_META(1), base + g.c_meta);
+	} else {
+		for (k = 0; k < out.planes[0]; k++)
+			msr23_ptr(img, MSR23_PTR_SRC(k), msr23_plane(&ctx->src, src, k));
+	}
+	if (ctx->dst.pixelformat == V4L2_PIX_FMT_APPLE_L8V0) {
+		struct asc_lossless_geom g;
+		dma_addr_t base = vb2_dma_contig_plane_dma_addr(dst, 0);
+
+		asc_lossless_geom(ctx->dst.width, ctx->dst.height, &g);
+		msr23_ptr(img, MSR23_PTR_DST(0), base);
+		msr23_ptr(img, MSR23_PTR_DST(1), base + g.c);
+		msr23_ptr(img, MSR23_PTR_DST_META(0), base + g.y_meta);
+		msr23_ptr(img, MSR23_PTR_DST_META(1), base + g.c_meta);
+	} else {
+		for (k = 0; k < out.planes[1]; k++)
+			msr23_ptr(img, MSR23_PTR_DST(k),
+				  msr23_plane(&ctx->dst, dst, k) + out.dst_off[k]);
+	}
 	/*
 	 * Block 0 +0x60 is the frame id too: it must equal the record's word 1
 	 * (the tiler refuses a job where they differ).
@@ -2021,13 +2143,18 @@ static int asc_register_video(struct apple_scaler *asc)
 	vdev->v4l2_dev = &asc->v4l2_dev;
 	vdev->vfl_dir = VFL_DIR_M2M;
 	vdev->device_caps = V4L2_CAP_VIDEO_M2M_MPLANE | V4L2_CAP_STREAMING;
-	/* crop and compose: MSR23 only (the MMIO engines convert at the same size) */
+	/* crop and compose: MSR23 only (the MMIO engines read and write whole pictures) */
 	if (!asc->variant->fw_fronted) {
 		v4l2_disable_ioctl(vdev, VIDIOC_G_SELECTION);
 		v4l2_disable_ioctl(vdev, VIDIOC_S_SELECTION);
 	}
 	video_set_drvdata(vdev, asc);
 	return video_register_device(vdev, VFL_TYPE_VIDEO, APPLE_M2M_VIDEO_NR);
+}
+
+static void asc_put_device(void *dev)
+{
+	put_device(dev);
 }
 
 static int asc_probe(struct platform_device *pdev)
@@ -2086,8 +2213,28 @@ static int asc_probe(struct platform_device *pdev)
 	asc->rst = devm_reset_control_get_optional_exclusive(dev, NULL);
 	if (IS_ERR(asc->rst))
 		return dev_err_probe(dev, PTR_ERR(asc->rst), "failed to get reset\n");
+	if (asc->rst) {
+		struct of_phandle_args iommu_spec;
 
-	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(64));
+		if (!of_parse_phandle_with_args(dev->of_node, "iommus", "#iommu-cells", 0,
+						&iommu_spec)) {
+			struct platform_device *dart_pdev;
+
+			dart_pdev = of_find_device_by_node(iommu_spec.np);
+			of_node_put(iommu_spec.np);
+			if (dart_pdev) {
+				asc->dart = &dart_pdev->dev;
+				ret = devm_add_action_or_reset(dev, asc_put_device, asc->dart);
+				if (ret)
+					return ret;
+			}
+		}
+		if (!asc->dart)
+			dev_warn(dev, "no DART device for PMGR reset recovery\n");
+	}
+
+	ret = dma_set_mask_and_coherent(dev,
+					asc->variant->msr10 ? DMA_BIT_MASK(32) : DMA_BIT_MASK(64));
 	if (ret)
 		return ret;
 
@@ -2120,10 +2267,11 @@ static void asc_remove(struct platform_device *pdev)
 	video_unregister_device(&asc->vdev);
 }
 
-/* M1: one engine with no PIODMA-side register range. */
+/* M1: one engine with no PIODMA-side register range and 32-bit DMA address slots. */
 static const struct apple_scaler_variant apple_scaler_t8103 = {
 	.hw_version = 10,
 	.num_reg = 2,
+	.msr10 = true,
 };
 
 static const struct apple_scaler_variant apple_scaler_t6000 = {
@@ -2134,6 +2282,24 @@ static const struct apple_scaler_variant apple_scaler_t6000 = {
 static const struct apple_scaler_variant apple_scaler_t8112 = {
 	.hw_version = 13,
 	.num_reg = 3,
+};
+
+/* M2 Pro/Max/Ultra: 0x28000 MSR aperture, three register ranges, pre-MSR20 control block. */
+static const struct apple_scaler_variant apple_scaler_t6020 = {
+	.hw_version = 14,
+	.num_reg = 3,
+};
+
+/* M3: 0x30000 MSR aperture, three register ranges, pre-MSR20 control block. */
+static const struct apple_scaler_variant apple_scaler_t8122 = {
+	.hw_version = 16,
+	.num_reg = 3,
+};
+
+/* M3 Pro/Max/Ultra: 0x30000 MSR aperture, four register ranges, pre-MSR20 control block. */
+static const struct apple_scaler_variant apple_scaler_t6030 = {
+	.hw_version = 17,
+	.num_reg = 4,
 };
 
 /* M4: the first engine with the MSR20 control block. */
@@ -2166,14 +2332,37 @@ static const struct apple_scaler_variant apple_scaler_t8142 = {
 	.num_powerup = ARRAY_SIZE(msr23_t8142_powerup),
 };
 
+/*
+ * M5 Pro/Max: MSR hardware-version 24, two engines with T8142's register layout
+ * and firmware interface. The pre-loaded core starts after T8142's power-up
+ * writes, and jobs built for MSR23 run unchanged.
+ */
+static const struct apple_scaler_variant apple_scaler_t6050 = {
+	.hw_version = 24,
+	.num_reg = 10,
+	.msr20 = true,
+	.fw_fronted = true,
+	.fw_name = "apple/msr-t6050.bin",
+	.powerup = msr23_t8142_powerup,
+	.num_powerup = ARRAY_SIZE(msr23_t8142_powerup),
+};
+
 static const struct of_device_id asc_of_match[] = {
 	{ .compatible = "apple,t8103-scaler", .data = &apple_scaler_t8103 },
 	{ .compatible = "apple,t6000-scaler", .data = &apple_scaler_t6000 },
 	{ .compatible = "apple,t8112-scaler", .data = &apple_scaler_t8112 },
+	{ .compatible = "apple,t6020-scaler", .data = &apple_scaler_t6020 },
+	{ .compatible = "apple,t6021-scaler", .data = &apple_scaler_t6020 },
+	{ .compatible = "apple,t6022-scaler", .data = &apple_scaler_t6020 },
+	{ .compatible = "apple,t8122-scaler", .data = &apple_scaler_t8122 },
+	{ .compatible = "apple,t6030-scaler", .data = &apple_scaler_t6030 },
+	{ .compatible = "apple,t6031-scaler", .data = &apple_scaler_t6030 },
+	{ .compatible = "apple,t6032-scaler", .data = &apple_scaler_t6030 },
 	{ .compatible = "apple,t8132-scaler", .data = &apple_scaler_t8132 },
 	{ .compatible = "apple,t6041-scaler", .data = &apple_scaler_t6041 },
 	{ .compatible = "apple,t8140-scaler", .data = &apple_scaler_t8140 },
 	{ .compatible = "apple,t8142-scaler", .data = &apple_scaler_t8142 },
+	{ .compatible = "apple,t6050-scaler", .data = &apple_scaler_t6050 },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, asc_of_match);
@@ -2192,3 +2381,4 @@ module_platform_driver(asc_driver);
 MODULE_DESCRIPTION("Apple silicon scaler and colour-space converter");
 MODULE_LICENSE("GPL");
 MODULE_FIRMWARE("apple/msr-t8142.bin");
+MODULE_FIRMWARE("apple/msr-t6050.bin");

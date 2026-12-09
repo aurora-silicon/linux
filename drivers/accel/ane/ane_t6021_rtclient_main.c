@@ -1516,9 +1516,9 @@ static int ane_t6021_unload_cmd(void *ctx, u16 opcode, u32 fw_prog, u32 fw_proc)
 	if (!command || atomic_read(&ane_t6021_quarantined))
 		return -ENODEV;
 	memset(command->cpu, 0, SZ_16K);
-	*(u32 *)((u8 *)command->cpu + 0x08) = cpu_to_le32(fw_prog);
+	*(__le32 *)((u8 *)command->cpu + 0x08) = cpu_to_le32(fw_prog);
 	if (opcode == ANE_T6021_CMD_TERMINATE_PROCESS)
-		*(u32 *)((u8 *)command->cpu + 0x0c) = cpu_to_le32(fw_proc);
+		*(__le32 *)((u8 *)command->cpu + 0x0c) = cpu_to_le32(fw_proc);
 	/* A failed command has already quarantined and tried a restart. */
 	ret = ane_rtclient_command(ane, command, length, opcode, 1, 3000);
 	if (ret)
@@ -1706,7 +1706,7 @@ static int ane_rtclient_send_load(struct ane_rtclient *ane,
 	cmd = command->cpu;
 	memset(cmd, 0, SZ_16K);
 	ane_t6021_load_records(cmd, p);
-	*(u32 *)(cmd + 0x1b8) = cpu_to_le32(U32_MAX);
+	*(__le32 *)(cmd + 0x1b8) = cpu_to_le32(U32_MAX);
 	/* The LOAD command is 0x1C0 bytes: the nine 0x30 records end at
 	 * 0x1b8, ProgramId at +0x1b8, 8 bytes of zero tail.
 	 */
@@ -1715,7 +1715,7 @@ static int ane_rtclient_send_load(struct ane_rtclient *ane,
 				   1, 5000);
 	if (ret)
 		return ret;
-	fw_prog = le32_to_cpu(*(u32 *)(cmd + 0x1b8));
+	fw_prog = le32_to_cpu(*(__le32 *)(cmd + 0x1b8));
 	/* A LOAD acked without an id leaves the program HELD. */
 	if (fw_prog == U32_MAX)
 		return -EPROTO;
@@ -1748,13 +1748,13 @@ static int ane_t6021_prog_create_op(void *ctx, struct ane_t6021_prog *p)
 		return -ENODEV;
 	cmd = command->cpu;
 	memset(cmd, 0, SZ_16K);
-	*(u32 *)(cmd + 0x08) = cpu_to_le32(p->fw_prog_id);
-	*(u32 *)(cmd + 0x0c) = cpu_to_le32(U32_MAX);
+	*(__le32 *)(cmd + 0x08) = cpu_to_le32(p->fw_prog_id);
+	*(__le32 *)(cmd + 0x0c) = cpu_to_le32(U32_MAX);
 	ret = ane_rtclient_command(ane, command, 0x10, CSNE_CMD_CREATE_PROCESS,
 				   1, 3000);
 	if (ret)
 		return ret;
-	fw_proc = le32_to_cpu(*(u32 *)(cmd + 0x0c));
+	fw_proc = le32_to_cpu(*(__le32 *)(cmd + 0x0c));
 	if (fw_proc == U32_MAX)
 		return -EPROTO;
 	p->fw_proc_id = fw_proc;
@@ -2269,12 +2269,12 @@ static int ane_rtclient_procedure_call(struct ane_rtclient *ane,
 	{
 		u8 *cmd = command->cpu;
 
-		*(u32 *)(cmd + 0x08) = cpu_to_le32(program->fw_prog_id);
-		*(u32 *)(cmd + 0x0c) = cpu_to_le32(program->fw_proc_id);
-		*(u64 *)(cmd + 0x10) = cpu_to_le64(0);
-		*(u32 *)(cmd + 0x18) = cpu_to_le32(user->priority);
-		*(u64 *)(cmd + 0x20) = cpu_to_le64(ANE_CALL_COOKIE);
-		*(u32 *)(cmd + 0x28) = cpu_to_le32(user->count);
+		*(__le32 *)(cmd + 0x08) = cpu_to_le32(program->fw_prog_id);
+		*(__le32 *)(cmd + 0x0c) = cpu_to_le32(program->fw_proc_id);
+		*(__le64 *)(cmd + 0x10) = cpu_to_le64(0);
+		*(__le32 *)(cmd + 0x18) = cpu_to_le32(user->priority);
+		*(__le64 *)(cmd + 0x20) = cpu_to_le64(ANE_CALL_COOKIE);
+		*(__le32 *)(cmd + 0x28) = cpu_to_le32(user->count);
 		for (i = 0; i < user->count; i++) {
 			struct ane_t6021_bo *bo = NULL, *b;
 			u64 slot_base = 0x60 + (u64)i * 0x30;
@@ -2298,14 +2298,14 @@ static int ane_rtclient_procedure_call(struct ane_rtclient *ane,
 			ane_t6021_bo_publish(bo);
 			iova = bo->dma;
 			mutex_unlock(&ane_t6021_bo_lock);
-			*(u32 *)(cmd + slot_base + 0x00) = cpu_to_le32(1);
-			*(u32 *)(cmd + slot_base + 0x04) =
+			*(__le32 *)(cmd + slot_base + 0x00) = cpu_to_le32(1);
+			*(__le32 *)(cmd + slot_base + 0x04) =
 				cpu_to_le32(ios[i].buffer_id);
-			*(u32 *)(cmd + slot_base + 0x08) =
+			*(__le32 *)(cmd + slot_base + 0x08) =
 				cpu_to_le32(ios[i].type);
-			*(u64 *)(cmd + slot_base + 0x18) =
+			*(__le64 *)(cmd + slot_base + 0x18) =
 				cpu_to_le64(iova);
-			*(u64 *)(cmd + slot_base + 0x20) =
+			*(__le64 *)(cmd + slot_base + 0x20) =
 				cpu_to_le64(ios[i].size);
 		}
 		/* Drain the CPU write buffers so the input BOs the user
@@ -4553,6 +4553,14 @@ static const struct ane_t602x_soc ane_t8122_soc = {
 	.platform = &ane_t8122_platform,
 };
 
+static const struct ane_t602x_soc ane_t6030_soc = {
+	.platform = &ane_t6030_platform,
+};
+
+static const struct ane_t602x_soc ane_t6031_soc = {
+	.platform = &ane_t6031_platform,
+};
+
 static const struct ane_t602x_soc ane_h16_soc = {
 	.platform = &ane_h16_platform,
 };
@@ -4573,6 +4581,10 @@ static const struct ane_t602x_soc ane_t8142_soc = {
 	.platform = &ane_t8142_platform,
 };
 
+static const struct ane_t602x_soc ane_t8152_soc = {
+	.platform = &ane_t8152_platform,
+};
+
 static const struct of_device_id ane_rtclient_of_match[] = {
 	{ .compatible = "apple,t6020-ane", .data = &ane_t6020_soc },
 	{ .compatible = "apple,t6021-ane", .data = &ane_t6021_soc },
@@ -4584,6 +4596,9 @@ static const struct of_device_id ane_rtclient_of_match[] = {
 	{ .compatible = "apple,t8140-ane", .data = &ane_h17_soc },
 	{ .compatible = "apple,t6050-ane", .data = &ane_t6050_soc },
 	{ .compatible = "apple,t8142-ane", .data = &ane_t8142_soc },
+	{ .compatible = "apple,t8152-ane", .data = &ane_t8152_soc },
+	{ .compatible = "apple,t6030-ane", .data = &ane_t6030_soc },
+	{ .compatible = "apple,t6031-ane", .data = &ane_t6031_soc },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, ane_rtclient_of_match);
