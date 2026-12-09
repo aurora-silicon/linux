@@ -654,7 +654,6 @@
 
 &isp {
 	apple,platform-id = <9>;
-	apple,camera-indicator = <&dcp>;
 };
 
 #include "isp-imx558-cfg0.dtsi"
