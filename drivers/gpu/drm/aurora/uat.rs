@@ -13,7 +13,6 @@ use crate::chip::{ChipSpec, UatMode, MAX_ASIDS, PAGE_SHIFT, PAGE_SIZE};
 use crate::shim::{self, ReservedRegion};
 
 pub(crate) const PT_ENTRIES: usize = PAGE_SIZE / 8; // 2048
-pub(crate) const MAX_PT_PAGES_PER_VM: usize = 4096; // 64 MiB PT budget (~128 GiB mapped VA)
 pub(crate) const L1_SHIFT: u32 = 36;
 pub(crate) const L2_SHIFT: u32 = 25;
 pub(crate) const L3_SHIFT: u32 = 14;
@@ -155,8 +154,6 @@ pub(crate) struct PgTable {
     pub(crate) clean_tables: bool,
     pub(crate) accounted: bool,
     pub(crate) pt_pages: usize,
-    pub(crate) max_pt_pages: usize,
-    pub(crate) mapped_pages: u64,
     l2: KVec<Option<L2Entry>>,
     freed_pt: KVec<(*mut u8, u64)>,
 }
@@ -166,14 +163,15 @@ unsafe impl Send for PgTable {}
 
 impl PgTable {
     pub(crate) fn new(dev: *mut bindings::device) -> Result<Self> {
-        Self::new_inner(dev, false, usize::MAX)
+        Self::new_inner(dev, false)
     }
 
+    /// A client VM's tables: every table page is charged to the caller's memory cgroup.
     pub(crate) fn new_user(dev: *mut bindings::device) -> Result<Self> {
-        Self::new_inner(dev, true, MAX_PT_PAGES_PER_VM)
+        Self::new_inner(dev, true)
     }
 
-    fn new_inner(dev: *mut bindings::device, accounted: bool, max_pt_pages: usize) -> Result<Self> {
+    fn new_inner(dev: *mut bindings::device, accounted: bool) -> Result<Self> {
         let l1_count = L1_ENTRIES;
         let mut l2 = KVec::with_capacity(l1_count, GFP_KERNEL)?;
         for _ in 0..l1_count {
@@ -196,17 +194,12 @@ impl PgTable {
             clean_tables: true,
             accounted,
             pt_pages: 1,
-            max_pt_pages,
-            mapped_pages: 0,
             l2,
             freed_pt: KVec::new(),
         })
     }
 
     fn alloc_pt_page(&mut self) -> Result<(*mut u8, u64)> {
-        if self.pt_pages >= self.max_pt_pages {
-            return Err(ENOMEM);
-        }
         let pair = if self.accounted {
             shim::pt_alloc(self.dev).ok_or(ENOMEM)?
         } else {
@@ -379,7 +372,6 @@ impl PgTable {
             shim::clean_range(unsafe { tbl.add(l3).cast::<u8>() }, 8);
         }
         if (old & PTE_VALID) == 0 {
-            self.mapped_pages += 1;
             if let Some(ref mut entry) = self.l2[l1] {
                 entry.l3_mapped[l2] = entry.l3_mapped[l2].saturating_add(1);
             }
@@ -387,58 +379,73 @@ impl PgTable {
         Ok(())
     }
 
-    pub(crate) fn map_user_pages(&mut self, va: u64, pages: &[u64], prot: u32) -> Result<bool> {
+    /// Allocate every L2/L3 table `[va, va + size)` needs, so that a following `write_user`
+    /// over that range cannot fail. Stops with `EINTR` when a fatal signal is pending. Writes
+    /// no leaf entry: on error, tables allocated so far stay linked and empty until
+    /// `reclaim_empty` frees them.
+    pub(crate) fn prepare(&mut self, va: u64, size: u64) -> Result {
         let mask = (PAGE_SIZE as u64) - 1;
-        if pages.is_empty() || (va & mask) != 0 {
+        let end = va.checked_add(size).ok_or(EINVAL)?;
+        if size == 0 || (va & mask) != 0 || (size & mask) != 0 {
             return Err(EINVAL);
         }
-        let mut had_existing = false;
-        let mut idx = 0usize;
-        while idx < pages.len() {
-            if idx != 0 && shim::cond_resched_or_fatal() {
-                self.unmap_range(va, (idx as u64) * (PAGE_SIZE as u64));
+        let mut cur = va;
+        while cur < end {
+            if cur != va && shim::cond_resched_or_fatal() {
                 return Err(EINTR);
+            }
+            let l1 = ((cur >> L1_SHIFT) as usize) & (self.l1_count - 1);
+            let l2 = ((cur >> L2_SHIFT) as usize) & (PT_ENTRIES - 1);
+            self.get_l3(l1, l2, true)?;
+            cur = (cur | ((1u64 << L2_SHIFT) - 1)) + 1;
+        }
+        Ok(())
+    }
+
+    /// Write user leaf entries over `[va, va + size)`, which `prepare` has covered. `phys`
+    /// gives the physical address of page `i`. Never fails and never stops on a signal, so
+    /// a range is either written completely or, if `prepare` failed, not at all.
+    pub(crate) fn write_user(
+        &mut self,
+        va: u64,
+        size: u64,
+        prot: u32,
+        phys: impl Fn(usize) -> u64,
+    ) {
+        let total_pages = (size / (PAGE_SIZE as u64)) as usize;
+        let mut idx = 0usize;
+        while idx < total_pages {
+            if idx != 0 {
+                shim::cond_resched();
             }
             let cur = va + (idx as u64) * (PAGE_SIZE as u64);
             let l1 = ((cur >> L1_SHIFT) as usize) & (self.l1_count - 1);
             let l2 = ((cur >> L2_SHIFT) as usize) & (PT_ENTRIES - 1);
             let l3 = ((cur >> L3_SHIFT) as usize) & (PT_ENTRIES - 1);
-            let tbl = match self.get_l3(l1, l2, true) {
-                Ok(t) => t,
-                Err(e) => {
-                    if idx != 0 {
-                        self.unmap_range(va, (idx as u64) * (PAGE_SIZE as u64));
-                    }
-                    return Err(e);
-                }
+            let run = (PT_ENTRIES - l3).min(total_pages - idx);
+            let tbl = match self.l2[l1].as_ref() {
+                Some(entry) => entry.l3_cpu[l2],
+                None => core::ptr::null_mut(),
             };
-            let run = (PT_ENTRIES - l3).min(pages.len() - idx);
+            if tbl.is_null() {
+                /* `prepare` allocated every table of the range. */
+                kernel::pr_warn_once!("drm_aurora: page-table write over an unprepared range\n");
+                idx += run;
+                continue;
+            }
             let mut newly_mapped = 0u16;
             for j in 0..run {
-                let pa = pages[idx + j];
-                if (pa & mask) != 0 {
-                    if let Some(ref mut entry) = self.l2[l1] {
-                        entry.l3_mapped[l2] = entry.l3_mapped[l2].saturating_add(newly_mapped);
-                    }
-                    self.unmap_range(va, ((idx + j) as u64) * (PAGE_SIZE as u64));
-                    return Err(EINVAL);
-                }
-                let pte = encode_user_pte(pa, prot);
+                let pte = encode_user_pte(phys(idx + j), prot);
                 // SAFETY: `l3 + j < PT_ENTRIES` and `tbl` is a valid L3 page.
                 let old = unsafe { core::ptr::read_volatile(tbl.add(l3 + j)) };
                 // SAFETY: `l3 + j < PT_ENTRIES` and `tbl` is a valid L3 page.
                 unsafe { core::ptr::write_volatile(tbl.add(l3 + j), pte) };
                 if (old & PTE_VALID) == 0 {
-                    self.mapped_pages += 1;
                     newly_mapped += 1;
-                } else {
-                    had_existing = true;
                 }
             }
-            if newly_mapped != 0 {
-                if let Some(ref mut entry) = self.l2[l1] {
-                    entry.l3_mapped[l2] = entry.l3_mapped[l2].saturating_add(newly_mapped);
-                }
+            if let Some(ref mut entry) = self.l2[l1] {
+                entry.l3_mapped[l2] = entry.l3_mapped[l2].saturating_add(newly_mapped);
             }
             if self.clean_tables {
                 // SAFETY: `[l3 .. l3 + run)` lies within the L3 page.
@@ -446,9 +453,24 @@ impl PgTable {
             }
             idx += run;
         }
-        Ok(had_existing)
     }
 
+    /// `prepare` then `write_user` for page list `pages`.
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn map_user_pages(&mut self, va: u64, pages: &[u64], prot: u32) -> Result {
+        let mask = (PAGE_SIZE as u64) - 1;
+        if pages.is_empty() || pages.iter().any(|&pa| (pa & mask) != 0) {
+            return Err(EINVAL);
+        }
+        let size = (pages.len() as u64) * (PAGE_SIZE as u64);
+        self.prepare(va, size)?;
+        self.write_user(va, size, prot, |i| pages[i]);
+        Ok(())
+    }
+
+    /// `prepare` then `write_user` for a physically contiguous range, or for one page repeated
+    /// over the whole range (`single_page`).
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn map_user_range(
         &mut self,
         va: u64,
@@ -456,64 +478,19 @@ impl PgTable {
         size: u64,
         prot: u32,
         single_page: bool,
-    ) -> Result<bool> {
-        let mask = (PAGE_SIZE as u64) - 1;
-        if size == 0 || (va & mask) != 0 || (size & mask) != 0 || (phys & mask) != 0 {
+    ) -> Result {
+        if (phys & ((PAGE_SIZE as u64) - 1)) != 0 {
             return Err(EINVAL);
         }
-        let mut had_existing = false;
-        let total_pages = (size / (PAGE_SIZE as u64)) as usize;
-        let mut idx = 0usize;
-        while idx < total_pages {
-            if idx != 0 && shim::cond_resched_or_fatal() {
-                self.unmap_range(va, (idx as u64) * (PAGE_SIZE as u64));
-                return Err(EINTR);
+        self.prepare(va, size)?;
+        self.write_user(va, size, prot, |i| {
+            if single_page {
+                phys
+            } else {
+                phys + (i as u64) * (PAGE_SIZE as u64)
             }
-            let cur = va + (idx as u64) * (PAGE_SIZE as u64);
-            let l1 = ((cur >> L1_SHIFT) as usize) & (self.l1_count - 1);
-            let l2 = ((cur >> L2_SHIFT) as usize) & (PT_ENTRIES - 1);
-            let l3 = ((cur >> L3_SHIFT) as usize) & (PT_ENTRIES - 1);
-            let tbl = match self.get_l3(l1, l2, true) {
-                Ok(t) => t,
-                Err(e) => {
-                    if idx != 0 {
-                        self.unmap_range(va, (idx as u64) * (PAGE_SIZE as u64));
-                    }
-                    return Err(e);
-                }
-            };
-            let run = (PT_ENTRIES - l3).min(total_pages - idx);
-            let mut newly_mapped = 0u16;
-            for j in 0..run {
-                let pa = if single_page {
-                    phys
-                } else {
-                    phys + ((idx + j) as u64) * (PAGE_SIZE as u64)
-                };
-                let pte = encode_user_pte(pa, prot);
-                // SAFETY: `l3 + j < PT_ENTRIES` and `tbl` is a valid L3 page.
-                let old = unsafe { core::ptr::read_volatile(tbl.add(l3 + j)) };
-                // SAFETY: `l3 + j < PT_ENTRIES` and `tbl` is a valid L3 page.
-                unsafe { core::ptr::write_volatile(tbl.add(l3 + j), pte) };
-                if (old & PTE_VALID) == 0 {
-                    self.mapped_pages += 1;
-                    newly_mapped += 1;
-                } else {
-                    had_existing = true;
-                }
-            }
-            if newly_mapped != 0 {
-                if let Some(ref mut entry) = self.l2[l1] {
-                    entry.l3_mapped[l2] = entry.l3_mapped[l2].saturating_add(newly_mapped);
-                }
-            }
-            if self.clean_tables {
-                // SAFETY: `[l3 .. l3 + run)` lies within the L3 page.
-                shim::clean_range_nodsb(unsafe { tbl.add(l3).cast::<u8>() }, run * 8);
-            }
-            idx += run;
-        }
-        Ok(had_existing)
+        });
+        Ok(())
     }
 
     pub(crate) fn map_fw_range(&mut self, va: u64, phys: u64, size: u64, attrs: u64) -> Result {
@@ -553,7 +530,18 @@ impl PgTable {
         Ok(())
     }
 
+    /// Clear the leaf entries of `[va, va + size)` and queue L3 tables left empty on
+    /// `freed_pt` (freed by the caller after its TLB invalidation). Returns the number of
+    /// entries cleared. Never fails and never stops on a signal.
     pub(crate) fn unmap_range(&mut self, va: u64, size: u64) -> u64 {
+        let n = self.clear_range(va, size);
+        self.reclaim_empty(va, size);
+        n
+    }
+
+    /// `unmap_range` without freeing empty tables: within a VM_BIND batch a later op may
+    /// write into a table an earlier one emptied (`bind_batch` reclaims once at the end).
+    pub(crate) fn clear_range(&mut self, va: u64, size: u64) -> u64 {
         let mask = (PAGE_SIZE as u64) - 1;
         if size == 0 || (va & mask) != 0 || (size & mask) != 0 {
             return 0;
@@ -563,62 +551,78 @@ impl PgTable {
         let mut unmapped = 0u64;
         while idx < total_pages {
             if idx != 0 {
-                let _ = shim::cond_resched_or_fatal();
+                shim::cond_resched();
             }
             let cur = va + (idx as u64) * (PAGE_SIZE as u64);
             let l1 = ((cur >> L1_SHIFT) as usize) & (self.l1_count - 1);
             let l2 = ((cur >> L2_SHIFT) as usize) & (PT_ENTRIES - 1);
             let l3 = ((cur >> L3_SHIFT) as usize) & (PT_ENTRIES - 1);
             let run = (PT_ENTRIES - l3).min(total_pages - idx);
-            if let Ok(tbl) = self.get_l3(l1, l2, false) {
-                if !tbl.is_null() {
-                    let mut cleared = 0u16;
-                    for j in 0..run {
-                        // SAFETY: `l3 + j < PT_ENTRIES` and `tbl` is a valid L3 page.
-                        let old = unsafe { core::ptr::read_volatile(tbl.add(l3 + j)) };
-                        if (old & PTE_VALID) != 0 {
-                            // SAFETY: `l3 + j < PT_ENTRIES` and `tbl` is a valid L3 page.
-                            unsafe { core::ptr::write_volatile(tbl.add(l3 + j), 0) };
-                            self.mapped_pages = self.mapped_pages.saturating_sub(1);
-                            unmapped += 1;
-                            cleared += 1;
-                        }
-                    }
-                    if cleared != 0 {
-                        if self.clean_tables {
-                            // SAFETY: `[l3 .. l3 + run)` lies within the L3 page.
-                            shim::clean_range_nodsb(unsafe { tbl.add(l3).cast::<u8>() }, run * 8);
-                        }
-                        if let Some(ref mut entry) = self.l2[l1] {
-                            entry.l3_mapped[l2] = entry.l3_mapped[l2].saturating_sub(cleared);
-                            if entry.l3_mapped[l2] == 0 {
-                                let dma = entry.l3_dma[l2];
-                                if self
-                                    .freed_pt
-                                    .push((tbl.cast::<u8>(), dma), GFP_KERNEL)
-                                    .is_ok()
-                                {
-                                    // SAFETY: `l2 < PT_ENTRIES` and `entry.cpu` is a valid L2 page.
-                                    unsafe { core::ptr::write_volatile(entry.cpu.add(l2), 0) };
-                                    if self.clean_tables {
-                                        // SAFETY: inside L2 page.
-                                        shim::clean_range_nodsb(
-                                            unsafe { entry.cpu.add(l2).cast::<u8>() },
-                                            8,
-                                        );
-                                    }
-                                    entry.l3_cpu[l2] = core::ptr::null_mut();
-                                    entry.l3_dma[l2] = 0;
-                                    self.pt_pages = self.pt_pages.saturating_sub(1);
-                                }
-                            }
-                        }
-                    }
+            idx += run;
+            let Some(entry) = self.l2[l1].as_mut() else {
+                continue;
+            };
+            let tbl = entry.l3_cpu[l2];
+            if tbl.is_null() {
+                continue;
+            }
+            let mut cleared = 0u16;
+            for j in 0..run {
+                // SAFETY: `l3 + j < PT_ENTRIES` and `tbl` is a valid L3 page.
+                let old = unsafe { core::ptr::read_volatile(tbl.add(l3 + j)) };
+                if (old & PTE_VALID) != 0 {
+                    // SAFETY: `l3 + j < PT_ENTRIES` and `tbl` is a valid L3 page.
+                    unsafe { core::ptr::write_volatile(tbl.add(l3 + j), 0) };
+                    cleared += 1;
                 }
             }
-            idx += run;
+            if cleared != 0 {
+                entry.l3_mapped[l2] = entry.l3_mapped[l2].saturating_sub(cleared);
+                unmapped += u64::from(cleared);
+                if self.clean_tables {
+                    // SAFETY: `[l3 .. l3 + run)` lies within the L3 page.
+                    shim::clean_range_nodsb(unsafe { tbl.add(l3).cast::<u8>() }, run * 8);
+                }
+            }
         }
         unmapped
+    }
+
+    /// Unlink the owned L3 tables of `[va, va + size)` that map nothing and queue them on
+    /// `freed_pt`. A table stays linked if the list cannot grow.
+    pub(crate) fn reclaim_empty(&mut self, va: u64, size: u64) {
+        let Some(end) = va.checked_add(size) else {
+            return;
+        };
+        let mut cur = va;
+        while cur < end {
+            let l1 = ((cur >> L1_SHIFT) as usize) & (self.l1_count - 1);
+            let l2 = ((cur >> L2_SHIFT) as usize) & (PT_ENTRIES - 1);
+            cur = (cur | ((1u64 << L2_SHIFT) - 1)) + 1;
+            let Some(entry) = self.l2[l1].as_mut() else {
+                continue;
+            };
+            let tbl = entry.l3_cpu[l2];
+            if tbl.is_null() || entry.l3_mapped[l2] != 0 {
+                continue;
+            }
+            if self
+                .freed_pt
+                .push((tbl.cast::<u8>(), entry.l3_dma[l2]), GFP_KERNEL)
+                .is_err()
+            {
+                continue;
+            }
+            // SAFETY: `l2 < PT_ENTRIES` and `entry.cpu` is a valid L2 page.
+            unsafe { core::ptr::write_volatile(entry.cpu.add(l2), 0) };
+            if self.clean_tables {
+                // SAFETY: inside the L2 page.
+                shim::clean_range_nodsb(unsafe { entry.cpu.add(l2).cast::<u8>() }, 8);
+            }
+            entry.l3_cpu[l2] = core::ptr::null_mut();
+            entry.l3_dma[l2] = 0;
+            self.pt_pages = self.pt_pages.saturating_sub(1);
+        }
     }
 
     #[cfg(CONFIG_KUNIT = "y")]

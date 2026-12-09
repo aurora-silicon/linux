@@ -44,8 +44,6 @@ const M5_REND_RESV_END: u64 = 0x13_0000_0000;
 pub(crate) const M5_CANONICAL_RESV_START: u64 = 0x80_0000_0000;
 pub(crate) const M5_CANONICAL_RESV_END: u64 = 0x90_0000_0000;
 
-const MAX_SPARSE_OP_BYTES: u64 = 1u64 << 30; /* 1 GiB per sparse/single-page bind op */
-const MAX_SPARSE_BATCH_BYTES: u64 = 2u64 << 30; /* 2 GiB total sparse bytes per VM_BIND batch */
 const VALID_VM_PROT: u32 = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ
     | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE
     | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_CACHED;
@@ -662,12 +660,10 @@ impl Vm {
         let evicted = {
             let mut g = self.inner.lock();
             let old = core::mem::take(&mut g.mappings);
+            let scratch = self.scratch_page_dma;
+            /* A listed mapping's tables exist: this rewrite cannot fail or stop half-way. */
             for m in old.iter() {
-                let _ =
-                    g.pt.map_user_range(m.va, self.scratch_page_dma, m.size, rw, true);
-            }
-            if !old.is_empty() {
-                g.pt.clean_all();
+                g.pt.write_user(m.va, m.size, rw, |_| scratch);
             }
             old
         };
@@ -798,7 +794,7 @@ impl Vm {
         dropped: &mut KVVec<VmMapping>,
         va: u64,
         size: u64,
-    ) -> Result<bool> {
+    ) -> bool {
         let end = va.saturating_add(size);
         let mut splits: [Option<VmMapping>; 4] = [const { None }; 4];
         let mut n_splits = 0usize;
@@ -857,12 +853,21 @@ impl Vm {
         }
         for s in splits[..n_splits].iter_mut() {
             if let Some(m) = s.take() {
-                mappings.push_within_capacity(m).map_err(|_| ENOMEM)?;
+                if let Err(PushError(m)) = mappings.push_within_capacity(m) {
+                    /* Unreachable with the reservations the callers make. Keep the BO
+                     * reference: the remainder's PTEs still point at its pages. */
+                    kernel::pr_warn_once!(
+                        "drm_aurora: mapping list full, leaking a BO reference\n"
+                    );
+                    core::mem::forget(m);
+                }
             }
         }
-        Ok(had_overlap)
+        had_overlap
     }
 
+    /// Map `size` bytes of `bo` at `va`: a one-op `bind_batch`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn bind_bo(
         &self,
         bound_dev: &Device<Bound>,
@@ -873,95 +878,54 @@ impl Vm {
         prot: u32,
         single_page: bool,
     ) -> Result {
-        self.validate_va(va, size)?;
-        Self::validate_user_prot(prot, true)?;
-        Self::validate_bo_prot(bo, prot)?;
-        if single_page && size > MAX_SPARSE_OP_BYTES {
-            return Err(EINVAL);
-        }
-        let eff_prot = Self::effective_bo_prot(bo, prot);
-        let pages = gem::bo_dma_pages(bo, bound_dev, bo_offset, size, single_page)?;
-        let mut dropped: KVVec<VmMapping> = KVVec::new();
-        {
-            let mut g = self.inner.lock();
-            self.check_user_reachable()?;
-            g.mappings.reserve(4, GFP_KERNEL)?;
-            /* Only mappings overlapping the new one can be removed. */
-            dropped.reserve(
-                Self::count_overlapping(&g.mappings, va, va.saturating_add(size)),
-                GFP_KERNEL,
-            )?;
-            if single_page {
-                let _ = g.pt.map_user_range(va, pages[0], size, eff_prot, true)?;
+        let op = uapi::drm_aurora_vm_bind_op {
+            op: if single_page {
+                uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_SINGLE_PAGE
             } else {
-                let _ = g.pt.map_user_pages(va, &pages, eff_prot)?;
-            }
-            let _ = Self::clear_overlapping_mappings(&mut g.mappings, &mut dropped, va, size)?;
-            g.mappings.push(
-                VmMapping {
-                    va,
-                    size,
-                    bo_offset,
-                    prot: eff_prot,
-                    single_page,
-                    _bo: Some(bo.clone()),
-                },
-                GFP_KERNEL,
-            )?;
-        }
-        /* Apple UAT caches negative (unmapped) translations, so invalidate the
-         * mapped range even for fresh 0 -> valid PTE installations. */
-        self.uat.tlbi_range(self.asid, va, size);
-        drop(dropped);
-        Ok(())
+                uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP
+            },
+            prot,
+            bo_offset,
+            va,
+            size,
+            ..Default::default()
+        };
+        self.bind_batch(bound_dev, &[(op, Some(bo.clone()))])
     }
 
-    /// Execute an entire VM_BIND batch under ONE per-VM lock and ONE coalesced TLBI.
+    /// Apply a VM_BIND batch under one VM lock.
+    ///
+    /// Every op is validated and its pages resolved first. Under the lock, every table the
+    /// batch writes into is allocated (`PgTable::prepare`); only then are leaf entries and the
+    /// mapping list changed, in a pass that cannot fail or stop on a signal. A failed batch
+    /// therefore changes nothing a client can observe. The batch's whole span is invalidated
+    /// (Apple UAT caches negative translations, so fresh maps need it too), and emptied tables
+    /// and replaced BO references are released only after that.
     pub(crate) fn bind_batch(
         &self,
         bound_dev: &Device<Bound>,
         ops: &[(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>)],
     ) -> Result {
-        /* Phase 1: Validate all ops & resolve DMA pages BEFORE taking VM lock */
         let mut resolved: KVVec<(
             uapi::drm_aurora_vm_bind_op,
             Option<ARef<AuroraBo>>,
             KVVec<u64>,
         )> = KVVec::with_capacity(ops.len(), GFP_KERNEL)?;
-        let mut sparse_total: u64 = 0;
-
         for (op, bo_opt) in ops {
             self.validate_va(op.va, op.size)?;
             let pages = match op.op {
-                uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP => {
+                uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP
+                | uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_SINGLE_PAGE => {
+                    let single_page = op.op
+                        == uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_SINGLE_PAGE;
                     Self::validate_user_prot(op.prot, true)?;
                     let bo = bo_opt.as_ref().ok_or(EINVAL)?;
                     Self::validate_bo_prot(bo, op.prot)?;
-                    gem::bo_dma_pages(bo, bound_dev, op.bo_offset, op.size, false)?
-                }
-                uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_SINGLE_PAGE => {
-                    Self::validate_user_prot(op.prot, true)?;
-                    if op.size > MAX_SPARSE_OP_BYTES {
-                        return Err(EINVAL);
-                    }
-                    sparse_total = sparse_total.saturating_add(op.size);
-                    if sparse_total > MAX_SPARSE_BATCH_BYTES {
-                        return Err(EINVAL);
-                    }
-                    let bo = bo_opt.as_ref().ok_or(EINVAL)?;
-                    Self::validate_bo_prot(bo, op.prot)?;
-                    gem::bo_dma_pages(bo, bound_dev, op.bo_offset, op.size, true)?
+                    gem::bo_dma_pages(bo, bound_dev, op.bo_offset, op.size, single_page)?
                 }
                 uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_ZERO
                 | uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_SCRATCH => {
                     Self::validate_user_prot(op.prot, false)?;
-                    if op.size > MAX_SPARSE_OP_BYTES {
-                        return Err(EINVAL);
-                    }
-                    sparse_total = sparse_total.saturating_add(op.size);
-                    if sparse_total > MAX_SPARSE_BATCH_BYTES {
-                        return Err(EINVAL);
-                    }
                     KVVec::new()
                 }
                 uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_UNMAP => {
@@ -972,21 +936,21 @@ impl Vm {
             };
             resolved.push((*op, bo_opt.clone(), pages), GFP_KERNEL)?;
         }
+        if resolved.is_empty() {
+            return Ok(());
+        }
 
         /* Every op lies in [batch_lo, batch_hi) (`validate_va` rejected overflowing ranges). */
         let (batch_lo, batch_hi) = resolved
             .iter()
             .fold((u64::MAX, 0u64), |(lo, hi), (op, _, _)| {
-                (lo.min(op.va), hi.max(op.va.saturating_add(op.size)))
+                (lo.min(op.va), hi.max(op.va + op.size))
             });
+        let span = batch_hi - batch_lo;
 
-        /* Phase 2: Commit all PTE mutations under ONE per-VM lock */
-        let mut min_va = u64::MAX;
-        let mut max_end = 0u64;
-        let mut needs_tlbi = false;
         let mut dropped: KVVec<VmMapping> = KVVec::new();
         let mut freed_l3: KVec<(*mut u8, u64)> = KVec::new();
-        let commit_res: Result = (|| {
+        let res: Result = (|| {
             let mut g = self.inner.lock();
             self.check_user_reachable()?;
             /* Each op adds at most two mappings (itself and one split remainder); every mapping,
@@ -996,134 +960,85 @@ impl Vm {
             /* Only existing mappings overlapping the batch's span can be removed. */
             let existing = Self::count_overlapping(&g.mappings, batch_lo, batch_hi);
             dropped.reserve(existing.saturating_add(added), GFP_KERNEL)?;
-            for (op, bo_opt, pages) in resolved.iter() {
-                let end = op.va + op.size;
 
-                match op.op {
+            let prepared = resolved
+                .iter()
+                .filter(|(op, _, _)| {
+                    op.op != uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_UNMAP
+                })
+                .try_for_each(|(op, _, _)| g.pt.prepare(op.va, op.size));
+            if let Err(e) = prepared {
+                g.pt.reclaim_empty(batch_lo, span);
+                freed_l3 = g.pt.take_freed_pt();
+                return Err(e);
+            }
+
+            for (op, bo_opt, pages) in resolved.iter() {
+                let mapped_bo = match op.op {
                     uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP => {
-                        let eff_prot = bo_opt
+                        let prot = bo_opt
                             .as_ref()
                             .map_or(op.prot, |b| Self::effective_bo_prot(b, op.prot));
-                        if g.pt.map_user_pages(op.va, pages, eff_prot)? {
-                            needs_tlbi = true;
-                        }
-                        if Self::clear_overlapping_mappings(
-                            &mut g.mappings,
-                            &mut dropped,
-                            op.va,
-                            op.size,
-                        )? {
-                            needs_tlbi = true;
-                        }
-                        g.mappings.push(
-                            VmMapping {
-                                va: op.va,
-                                size: op.size,
-                                bo_offset: op.bo_offset,
-                                prot: eff_prot,
-                                single_page: false,
-                                _bo: bo_opt.clone(),
-                            },
-                            GFP_KERNEL,
-                        )?;
+                        g.pt.write_user(op.va, op.size, prot, |i| pages[i]);
+                        Some((prot, false))
                     }
                     uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_SINGLE_PAGE => {
-                        let eff_prot = bo_opt
+                        let prot = bo_opt
                             .as_ref()
                             .map_or(op.prot, |b| Self::effective_bo_prot(b, op.prot));
-                        if g.pt
-                            .map_user_range(op.va, pages[0], op.size, eff_prot, true)?
-                        {
-                            needs_tlbi = true;
-                        }
-                        if Self::clear_overlapping_mappings(
-                            &mut g.mappings,
-                            &mut dropped,
-                            op.va,
-                            op.size,
-                        )? {
-                            needs_tlbi = true;
-                        }
-                        g.mappings.push(
-                            VmMapping {
-                                va: op.va,
-                                size: op.size,
-                                bo_offset: op.bo_offset,
-                                prot: eff_prot,
-                                single_page: true,
-                                _bo: bo_opt.clone(),
-                            },
-                            GFP_KERNEL,
-                        )?;
+                        g.pt.write_user(op.va, op.size, prot, |_| pages[0]);
+                        Some((prot, true))
                     }
                     uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_ZERO => {
                         let ro = (op.prot
                             & !uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE)
                             | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ;
-                        if g.pt
-                            .map_user_range(op.va, self.uat.zero_page_dma, op.size, ro, true)?
-                        {
-                            needs_tlbi = true;
-                        }
-                        if Self::clear_overlapping_mappings(
-                            &mut g.mappings,
-                            &mut dropped,
-                            op.va,
-                            op.size,
-                        )? {
-                            needs_tlbi = true;
-                        }
+                        let zero = self.uat.zero_page_dma;
+                        g.pt.write_user(op.va, op.size, ro, |_| zero);
+                        None
                     }
                     uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_SCRATCH => {
                         let rw = op.prot
                             | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ
                             | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE;
-                        if g.pt
-                            .map_user_range(op.va, self.scratch_page_dma, op.size, rw, true)?
-                        {
-                            needs_tlbi = true;
-                        }
-                        if Self::clear_overlapping_mappings(
-                            &mut g.mappings,
-                            &mut dropped,
-                            op.va,
-                            op.size,
-                        )? {
-                            needs_tlbi = true;
-                        }
+                        let scratch = self.scratch_page_dma;
+                        g.pt.write_user(op.va, op.size, rw, |_| scratch);
+                        None
                     }
-                    uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_UNMAP => {
-                        g.pt.unmap_range(op.va, op.size);
-                        let _ = Self::clear_overlapping_mappings(
-                            &mut g.mappings,
-                            &mut dropped,
-                            op.va,
-                            op.size,
-                        )?;
-                        needs_tlbi = true;
+                    _ => {
+                        g.pt.clear_range(op.va, op.size);
+                        None
                     }
-                    _ => {}
+                };
+                Self::clear_overlapping_mappings(&mut g.mappings, &mut dropped, op.va, op.size);
+                if let Some((prot, single_page)) = mapped_bo {
+                    let m = VmMapping {
+                        va: op.va,
+                        size: op.size,
+                        bo_offset: op.bo_offset,
+                        prot,
+                        single_page,
+                        _bo: bo_opt.clone(),
+                    };
+                    if let Err(PushError(m)) = g.mappings.push_within_capacity(m) {
+                        /* Unreachable with the reservation above. Keep the BO reference:
+                         * the range's PTEs point at its pages. */
+                        kernel::pr_warn_once!(
+                            "drm_aurora: mapping list full, leaking a BO reference\n"
+                        );
+                        core::mem::forget(m);
+                    }
                 }
-                min_va = min_va.min(op.va);
-                max_end = max_end.max(end);
             }
-            if max_end > min_va {
-                shim::dsb_sy();
-            }
+            g.pt.reclaim_empty(batch_lo, span);
             freed_l3 = g.pt.take_freed_pt();
             Ok(())
         })();
 
-        /* Phase 3: Always coalesce-invalidate the touched range — Apple UAT can
-         * cache negative (unmapped) translations, so fresh 0 -> valid maps need TLBI too.
-         * Free reclaimed empty L3 tables and evicted BOs strictly AFTER TLBI. */
-        let _ = needs_tlbi;
-        if max_end > min_va {
-            self.uat.tlbi_range(self.asid, min_va, max_end - min_va);
-        }
+        self.uat.tlbi_range(self.asid, batch_lo, span);
         self.free_reclaimed_l3(&mut freed_l3);
         drop(dropped);
-        commit_res
+        res
     }
 
     /// Zero the first `len` bytes of `bo` page by page (no vmap of the whole BO). Fails if the

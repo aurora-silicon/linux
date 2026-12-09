@@ -396,6 +396,12 @@ pub(crate) fn cond_resched_or_fatal() -> bool {
     unsafe { aurora_shim_cond_resched_or_fatal() }
 }
 
+/// Reschedule if needed, ignoring pending signals (page-table writes never stop half-way).
+#[inline]
+pub(crate) fn cond_resched() {
+    let _ = cond_resched_or_fatal();
+}
+
 #[inline]
 pub(crate) fn dma_free(dev: *mut bindings::device, size: usize, cpu: *mut u8, dma: u64) {
     if !cpu.is_null() {

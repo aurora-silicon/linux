@@ -192,6 +192,40 @@ mod tests {
     }
 
     #[test]
+    fn test_pt_prepare_write_clear_reclaim() {
+        let mut pt = uat::PgTable::new(core::ptr::null_mut()).unwrap();
+        let rw = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ
+            | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE;
+        /* Two pages on each side of a 32 MiB L3 boundary: two L3 tables (and one L2). */
+        let va = 0x1_0200_0000u64 - 2 * 16384;
+        let size = 4 * 16384u64;
+        let base = pt.pt_pages;
+        pt.prepare(va, size).unwrap();
+        assert_eq!(pt.pt_pages, base + 3);
+        assert_eq!(pt.lookup(va), 0);
+        pt.write_user(va, size, rw, |i| 0x4000_0000 + (i as u64) * 16384);
+        for i in 0..4u64 {
+            assert_eq!(
+                pt.lookup(va + i * 16384) & uat::PTE_ADDR_MASK,
+                0x4000_0000 + i * 16384
+            );
+        }
+        /* Clearing keeps the tables: a later op of the same batch may write into them. */
+        assert_eq!(pt.clear_range(va, size), 4);
+        assert_eq!(pt.pt_pages, base + 3);
+        pt.write_user(va, 16384, rw, |_| 0x5000_0000);
+        assert_eq!(pt.lookup(va) & uat::PTE_ADDR_MASK, 0x5000_0000);
+        /* Only the table that maps nothing is reclaimed, and only once asked. */
+        pt.reclaim_empty(va, size);
+        assert_eq!(pt.pt_pages, base + 2);
+        assert_eq!(pt.take_freed_pt().len(), 1);
+        assert_ne!(pt.lookup(va), 0);
+        assert_eq!(pt.unmap_range(va, size), 1);
+        assert_eq!(pt.pt_pages, base + 1);
+        uat::PgTable::free_pt_pages(core::ptr::null_mut(), pt.take_freed_pt());
+    }
+
+    #[test]
     fn test_vm_mapping_trim_and_split() {
         let mut maps: KVVec<vm::VmMapping> = KVVec::new();
         let mut dropped: KVVec<vm::VmMapping> = KVVec::new();
@@ -225,19 +259,28 @@ mod tests {
         )
         .unwrap();
         /* Non-overlapping probe returns false */
-        assert!(
-            !vm::Vm::clear_overlapping_mappings(&mut maps, &mut dropped, 0x90000, 0x10000).unwrap()
-        );
+        assert!(!vm::Vm::clear_overlapping_mappings(
+            &mut maps,
+            &mut dropped,
+            0x90000,
+            0x10000
+        ));
         assert!(dropped.is_empty());
         /* Punch a middle hole [0x20000..0x30000) -> splits first mapping into two */
-        assert!(
-            vm::Vm::clear_overlapping_mappings(&mut maps, &mut dropped, 0x20000, 0x10000).unwrap()
-        );
+        assert!(vm::Vm::clear_overlapping_mappings(
+            &mut maps,
+            &mut dropped,
+            0x20000,
+            0x10000
+        ));
         assert_eq!(maps.len(), 3);
         /* Trim right side of second mapping and fully cover right tail of first */
-        assert!(
-            vm::Vm::clear_overlapping_mappings(&mut maps, &mut dropped, 0x30000, 0x40000).unwrap()
-        );
+        assert!(vm::Vm::clear_overlapping_mappings(
+            &mut maps,
+            &mut dropped,
+            0x30000,
+            0x40000
+        ));
         assert_eq!(maps.len(), 2);
         assert_eq!(dropped.len(), 1);
         assert!(maps.iter().any(|m| m.va == 0x10000 && m.size == 0x10000));
@@ -956,13 +999,11 @@ mod tests {
         assert_ne!(pte_none & (1u64 << 54), 0);
 
         /* Single-page sparse zero mapping replicates one PA across 4 virtual pages */
-        assert!(!pt
-            .map_user_range(0x1_0000_0000, 0x6000_0000, 4 * 16384, ro, true)
-            .unwrap());
-        /* Replacing a live sparse PTE with a real mapping MUST report had_existing=true for TLBI */
-        assert!(pt
-            .map_user_range(0x1_0000_0000, 0x7000_0000, 16384, ro, true)
-            .unwrap());
+        pt.map_user_range(0x1_0000_0000, 0x6000_0000, 4 * 16384, ro, true)
+            .unwrap();
+        /* Replacing a live sparse PTE with a real mapping */
+        pt.map_user_range(0x1_0000_0000, 0x7000_0000, 16384, ro, true)
+            .unwrap();
         assert_eq!(pt.lookup(0x1_0000_0000) & uat::PTE_ADDR_MASK, 0x7000_0000);
         for i in 1..4u64 {
             let pte = pt.lookup(0x1_0000_0000 + i * 16384);
