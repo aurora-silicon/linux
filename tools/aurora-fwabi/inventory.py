@@ -21,7 +21,7 @@ CANNOT ('none'); its note also gives the status of the src/firmware.c release
 it names (fold_gates).
 
 GENERATED is never asserted by hand: it comes from the generators' own
-bindings (gpu-fw-gen.py BINDINGS, the AVE/ANE facts files, the DCP method
+bindings (gpu-fw-gen.py BINDINGS, the source files whose #[ver] fields gpu-ver-layout-check.py proves, the AVE/ANE facts files, the DCP method
 tables of dcp-fw-gen.py BINDINGS and the backend labels its --labels binds, the ANE staged-loader pins ane-pin-check.py binds, the sleep power-state lists of
 sleep-dt-check.py and sleep-adt-check.py BINDINGS, and the named power-state
 words sleep-dt-check.py and sleep-adt-check.py bind) and from the identity
@@ -80,6 +80,8 @@ def generated():
     for path, name in module('gpu-g14-records-check').BINDINGS:
         syms.add((f'drivers/gpu/drm/asahi/{path}', name))
     for path, name in module('gpu-struct-layout-check').BINDINGS:
+        syms.add((f'drivers/gpu/drm/asahi/{path}', name))
+    for path, name in module('gpu-ver-layout-check').BINDINGS:
         syms.add((f'drivers/gpu/drm/asahi/{path}', name))
     ave = json.loads((ROOT / 'drivers/media/platform/apple/ave/ave-fw-facts.json').read_text())
     for e in ave['builds']:
