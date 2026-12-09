@@ -86,8 +86,12 @@ RULES = [
      'PLANNED', f'{OWNER}: struct stage (shift runs) -> generated field layouts', 'ipsw'),
     ('GPU identity: qualified firmware builds', 'linux',
      r'drivers/gpu/drm/asahi/(hw/t\d{4}\.rs|g1\d/hw\.rs)$',
-     r'"(?:Apple GFX )?(\d\d[A-Z]\d+\w* for T\d{4}[^"]*)"',
+     r'"(?:Apple GFX )?(\d\d[A-Z]\d+\w* (?:for T\d{4}|G1\d[A-Z] \(|\()[^"]*)"',
      'COMPUTED', f'{OWNER}: identity stage emits the key; admitting it is a hardware-row call', 'ipsw'),
+    ('GPU classic (g16) firmware ABI per build', 'linux', r'drivers/gpu/drm/asahi/g16/(?:fw/initdata|hw)\.rs$',
+     r'pub\(crate\) const (\w+): (?:Layout|FwLayout) = (?:Layout|FwLayout) \{',
+     'PLANNED', f'{OWNER}: struct stage for the classic InitData objects (g16/fw/initdata.rs Layout runs) and the '
+     'loaded-image layout (g16/hw.rs FwLayout) from the firmware image', 'ipsw'),
     ('DCP / PMP firmware image UUIDs', 'linux',
      r'(include/linux/soc/apple/display\.h|drivers/soc/apple/display-gate\.c|drivers/gpu/drm/apple/.*\.[ch])$',
      r'#define (\w*UUID\w*)\s+"',
