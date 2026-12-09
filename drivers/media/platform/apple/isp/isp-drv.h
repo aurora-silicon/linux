@@ -409,6 +409,8 @@ struct apple_isp {
 	struct device_node *dcp_np;
 	struct capture_privacy_handle *privacy;
 	bool capture_indicator_required;
+	/* The camera has its own hardware in-use light (apple,camera-privacy-led). */
+	bool camera_light;
 	bool capture_indicator_asserted;
 	/* The indicator can no longer be shown: no frame is delivered. */
 	bool privacy_revoked;

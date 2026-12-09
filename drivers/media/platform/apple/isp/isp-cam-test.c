@@ -961,6 +961,28 @@ static void isp_test_indicator_refusal_keeps_channel_stopped(struct kunit *test)
 }
 
 /*
+ * A camera with its own in-use light streams without asking the core while
+ * capture_privacy.camera is auto: the light is its indicator.
+ */
+static void isp_test_camera_light_streams_ungated(struct kunit *test)
+{
+	struct apple_isp *isp = isp_test_indicator_alloc(test);
+	struct isp_test_indicator_trace trace = { .set_on_result = -ENODEV };
+
+	if (!capture_privacy_camera_gated(false) || capture_privacy_camera_gated(true))
+		kunit_skip(test, "capture_privacy.camera is not auto");
+	isp->camera_light = true;
+	test->priv = &trace;
+	kunit_activate_static_stub(test, apple_isp_privacy_set, isp_test_indicator_set);
+	kunit_activate_static_stub(test, isp_cmd_ch_start, isp_test_fw_start);
+
+	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), 0);
+	KUNIT_EXPECT_EQ(test, trace.set_on_at, 0);
+	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 1);
+	KUNIT_EXPECT_FALSE(test, isp->capture_indicator_asserted);
+}
+
+/*
  * The display may bind after the ISP: each stream asks the core again. A
  * refusal (no display yet) leaves the channel stopped; the next stream that
  * the core admits starts it, after the admission.
@@ -1779,6 +1801,7 @@ static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_snf_radial),
 	KUNIT_CASE(isp_test_setfile_platform_select),
 	KUNIT_CASE(isp_test_indicator_refusal_keeps_channel_stopped),
+	KUNIT_CASE(isp_test_camera_light_streams_ungated),
 	KUNIT_CASE(isp_test_admission_retried_per_stream),
 	KUNIT_CASE(isp_test_admitted_before_buffers),
 	KUNIT_CASE(isp_test_revoke_flags_stream),

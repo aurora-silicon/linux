@@ -1433,7 +1433,8 @@ static void isp_init_exposure_ctrls(struct apple_isp *isp)
 /*
  * Present on a camera next to a panel: "kernel" while capture_privacy.mode
  * gates it (no frame without the indicator confirmed on that panel), "none"
- * in mode 0 and where no display driver can show it (nomodeset). See
+ * in mode 0, where no display driver can show it (nomodeset), and on a camera
+ * with its own in-use light unless capture_privacy.camera=on. See
  * Documentation/ABI/testing/sysfs-capture-privacy-indicator.
  */
 static ssize_t capture_privacy_indicator_show(struct device *dev,
@@ -1442,7 +1443,8 @@ static ssize_t capture_privacy_indicator_show(struct device *dev,
 	struct apple_isp *isp = video_get_drvdata(to_video_device(dev));
 
 	return sysfs_emit(buf, "%s\n",
-			  capture_privacy_claims(of_fwnode_handle(isp->dcp_np)) ?
+			  capture_privacy_claims(of_fwnode_handle(isp->dcp_np)) &&
+			  capture_privacy_camera_gated(isp->camera_light) ?
 			  "kernel" : "none");
 }
 static DEVICE_ATTR_RO(capture_privacy_indicator);

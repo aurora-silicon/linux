@@ -1929,6 +1929,9 @@ int apple_isp_capture_admit(struct apple_isp *isp)
 
 	if (!isp->capture_indicator_required)
 		return 0;
+	/* A camera with its own in-use light is gated only on request. */
+	if (!isp->capture_indicator_asserted && !capture_privacy_camera_gated(isp->camera_light))
+		return 0;
 	/* A revoked admission is no admission: give it back and ask again. */
 	if (isp->capture_indicator_asserted && READ_ONCE(isp->privacy_revoked))
 		apple_isp_indicator_end(isp);

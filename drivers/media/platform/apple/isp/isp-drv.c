@@ -1010,6 +1010,7 @@ static int apple_isp_probe(struct platform_device *pdev)
 	isp->hw = of_device_get_match_data(dev);
 	isp->capture_indicator_required =
 		of_property_present(dev->of_node, "apple,camera-indicator");
+	isp->camera_light = of_property_read_bool(dev->of_node, "apple,camera-privacy-led");
 	isp->dcp_np = apple_isp_indicator_node(dev);
 	platform_set_drvdata(pdev, isp);
 	dev_set_drvdata(dev, isp);

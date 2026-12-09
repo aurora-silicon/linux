@@ -28,14 +28,18 @@ Description:
 			The kernel makes no claim: capture_privacy.mode is 0, or
 			no display driver can ever show the indicator for this
 			device (booted with nomodeset, or its display is
-			disabled). Captures are not gated.
+			disabled), or the device is a camera with its own
+			hardware in-use light and capture_privacy.camera is
+			"auto" (the light is its indicator). Captures are not
+			gated.
 			An AOP microphone PCM with no indicator route reads
 			"none" continuously; its capture activity
 			(capture_active) remains available to userspace.
 
 		The file is created with the device, so it is visible to the
 		device's "add" uevent. Camera nodes keep their value for the
-		device's lifetime. A microphone PCM also reads "none" while a
+		device's lifetime, except that a camera with a light reads
+		"kernel" once capture_privacy.camera is raised to "on". A microphone PCM also reads "none" while a
 		capture runs that the kernel does not cover (the panel is dark),
 		and "kernel" again once the panel shows its indicator or the
 		capture stopped; its changes wake poll(2) with POLLPRI.
@@ -71,7 +75,11 @@ Description:
 		low-power microphone PCM of the AOP audio card, when the device
 		tree wires them to the internal display (apple,camera-indicator,
 		apple,hpai-indicator, apple,lpai-indicator) and that display
-		declares an indicator surface.
+		declares an indicator surface. Every Apple silicon laptop and
+		iMac camera except the MacBook Neo's and the PROLED MacBook
+		Pros' has a green in-use light (apple,camera-privacy-led), so
+		it reads "none" unless capture_privacy.camera=on; their
+		microphones are always gated.
 		The microphone PCMs also expose the attributes when their
 		indicator routes are absent.
 
