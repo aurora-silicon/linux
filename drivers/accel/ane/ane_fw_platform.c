@@ -829,12 +829,25 @@ static const u8 ane_t8152_code_26b123[] = {
 	0x06, 0x70, 0xdb, 0x39, 0xe7, 0xfe, 0x82, 0x2b,
 };
 
+/*
+ * The macOS 27.2 build of the J804 and J833ct (26B7124, and 27.2.1 26B7131):
+ * the same h18_ane0_fw_kirkland_j8xx code, preload and env as 26B123. Only
+ * the image UUID and build strings differ, so its code pin differs.
+ */
+static const u8 ane_t8152_code_26b7124[] = {
+	0xa3, 0x0b, 0xf7, 0x80, 0xb6, 0x75, 0x9b, 0x43,
+	0xf5, 0xfd, 0x62, 0x8d, 0x07, 0x34, 0x0c, 0x4b,
+	0xfa, 0x75, 0x3e, 0xd2, 0xce, 0x3b, 0x19, 0x26,
+	0x03, 0x24, 0x16, 0x96, 0xd0, 0x3f, 0xfa, 0xd7,
+};
+
 static const struct ane_fw_platform ane_t8152_platform_26b123 = {
 	ANE_T8152_PLATFORM,
-	.build_name = "27.2 26B123",
+	.build_name = "27.2 26B123/26B7124",
 	.preload_dva = { 0x10000000000, 0x100000c0000 },
 	.preload_size = { 0xc0000, 0x2ac000 },
 	.text_code_pin = ane_t8152_code_26b123,
+	.text_code_pin_alt = ane_t8152_code_26b7124,
 	.text_env = { { 0xba840, 0x4000 }, { 0xbe840, 0x20 } },
 };
 

@@ -667,6 +667,30 @@ static void pmp_fast_die_t8142_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, offs->starts_pmp);
 }
 
+static void pmp_fast_die_t8152_test(struct kunit *test)
+{
+	const struct apple_pmp_report_offsets *offs = NULL;
+	const struct of_device_id *id;
+
+	for (id = apple_pmp_report_of_match; id->compatible[0]; id++)
+		if (!strcmp(id->compatible, "apple,t8152-pmp-v2-report"))
+			offs = id->data;
+	KUNIT_ASSERT_NOT_NULL(test, offs);
+
+	KUNIT_EXPECT_EQ(test, offs->status, 1 * 16);
+	KUNIT_EXPECT_EQ(test, offs->fast_die, 15 * 16);
+	KUNIT_EXPECT_EQ(test, offs->fast_die_lanes, 2);
+	KUNIT_EXPECT_TRUE(test, offs->fast_die_wide);
+	KUNIT_EXPECT_EQ(test, offs->tgt_read, 39 * 16);
+	KUNIT_EXPECT_EQ(test, offs->tgt_write, offs->update + 39 * 8);
+	KUNIT_EXPECT_EQ(test, offs->actual, 47 * 16);
+	KUNIT_EXPECT_EQ(test, offs->dvfs_first, 55);
+	KUNIT_EXPECT_EQ(test, offs->dvfs_first + offs->dvfs_count - 1, 70);
+	KUNIT_EXPECT_TRUE(test, offs->running_any);
+	KUNIT_EXPECT_TRUE(test, offs->defer_requests);
+	KUNIT_EXPECT_FALSE(test, offs->starts_pmp);
+}
+
 /*
  * After apple_pmp_report_mark_crashed_list() marks a report crashed on an
  * isolated list, apple_pmp_report_running() returns false even while the SRAM
@@ -726,6 +750,7 @@ static struct kunit_case pmp_fast_die_cases[] = {
 	KUNIT_CASE(pmp_fast_die_lookup_test),
 	KUNIT_CASE(pmp_fast_die_t6030_test),
 	KUNIT_CASE(pmp_fast_die_t8142_test),
+	KUNIT_CASE(pmp_fast_die_t8152_test),
 	KUNIT_CASE(pmp_report_mark_crashed_test),
 	{}
 };
