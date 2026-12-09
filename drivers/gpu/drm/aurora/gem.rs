@@ -241,14 +241,16 @@ pub(crate) fn create_userptr_bo(
     )
 }
 
-/// Extract the DMA physical address list (16 KiB UAT pages) for a GEM BO.
+/// Extract the DMA physical address list (16 KiB UAT pages) for a GEM BO. One entry per page
+/// of the range, so binding a large BO needs hundreds of KiB: kvmalloc-backed, so it never
+/// needs a high-order contiguous allocation.
 pub(crate) fn bo_dma_pages(
     bo: &AuroraBo,
     bound_dev: &kernel::device::Device<kernel::device::Bound>,
     bo_offset: u64,
     size: u64,
     single_page: bool,
-) -> Result<KVec<u64>> {
+) -> Result<KVVec<u64>> {
     let mask = (PAGE_SIZE as u64) - 1;
     if size == 0 || (bo_offset & mask) != 0 || (size & mask) != 0 {
         return Err(EINVAL);
@@ -265,7 +267,7 @@ pub(crate) fn bo_dma_pages(
     }
 
     if let Some(ref up) = bo.userptr {
-        let mut all = KVec::with_capacity(total_bo_pages, GFP_KERNEL)?;
+        let mut all = KVVec::with_capacity(total_bo_pages, GFP_KERNEL)?;
         all.resize(total_bo_pages, 0u64, GFP_KERNEL)?;
         let got = shim::sgt_iter_pages(up.sgt, &mut all)?;
         if start_page + n_pages > got {
@@ -274,7 +276,7 @@ pub(crate) fn bo_dma_pages(
         if start_page == 0 && n_pages == total_bo_pages {
             return Ok(all);
         }
-        let mut out = KVec::with_capacity(n_pages, GFP_KERNEL)?;
+        let mut out = KVVec::with_capacity(n_pages, GFP_KERNEL)?;
         for &p in &all[start_page..start_page + n_pages] {
             out.push(p, GFP_KERNEL)?;
         }
@@ -282,7 +284,7 @@ pub(crate) fn bo_dma_pages(
     }
 
     let sgt = bo.sg_table(bound_dev)?;
-    let mut out = KVec::with_capacity(n_pages, GFP_KERNEL)?;
+    let mut out = KVVec::with_capacity(n_pages, GFP_KERNEL)?;
     let end_page = start_page + n_pages;
     let mut page_idx = 0usize;
     for entry in sgt.iter() {

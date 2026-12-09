@@ -152,14 +152,14 @@ struct ClassicRenderPassSlot {
     scene_list_bo: ARef<AuroraBo>,
     tpc_bo: ARef<AuroraBo>,
     tilemap_bo: ARef<AuroraBo>,
-    pre0_pages: KVec<u64>,
-    pre1_pages: KVec<u64>,
-    pre2_pages: KVec<u64>,
-    heap_meta_pages: KVec<u64>,
-    aux_pages: KVec<u64>,
-    scene_list_pages: KVec<u64>,
-    tpc_pages: KVec<u64>,
-    tilemap_pages: KVec<u64>,
+    pre0_pages: KVVec<u64>,
+    pre1_pages: KVVec<u64>,
+    pre2_pages: KVVec<u64>,
+    heap_meta_pages: KVVec<u64>,
+    aux_pages: KVVec<u64>,
+    scene_list_pages: KVVec<u64>,
+    tpc_pages: KVVec<u64>,
+    tilemap_pages: KVVec<u64>,
     scene_user_fw: FwObj,
     scene_fw: FwObj,
     tpc_fw: u64,
@@ -178,10 +178,10 @@ pub(crate) struct ClassicRenderPool {
     uma_pool_bo: ARef<AuroraBo>,
     uma_state_bo: ARef<AuroraBo>,
     uma_list_bo: ARef<AuroraBo>,
-    pb_heap_pages: KVec<u64>,
-    uma_pool_pages: KVec<u64>,
-    uma_state_pages: KVec<u64>,
-    uma_list_pages: KVec<u64>,
+    pb_heap_pages: KVVec<u64>,
+    uma_pool_pages: KVVec<u64>,
+    uma_state_pages: KVVec<u64>,
+    uma_list_pages: KVVec<u64>,
     uma_aux_fw: FwObj,
     uma_desc_fw: FwObj,
     uma_submitted_fw: FwObj,
@@ -261,7 +261,9 @@ struct VmInner {
     /// Dropped explicitly in `Vm::drop` once the ASID no longer points at it, or leaked on
     /// purpose while firmware may still walk it.
     pt: ManuallyDrop<PgTable>,
-    mappings: KVec<VmMapping>,
+    /// Grows with the client's bindings (thousands in long-running processes): kvmalloc-backed,
+    /// so it never needs a high-order contiguous allocation.
+    mappings: KVVec<VmMapping>,
 }
 
 /// Source of `Vm::uid`. 64 bits never wrap in practice, unlike the 32-bit UAPI VM id.
@@ -408,7 +410,7 @@ impl Vm {
                 classic_render_pipe <- new_mutex!(None),
                 inner <- new_mutex!(VmInner {
                     pt: ManuallyDrop::new(pt),
-                    mappings: KVec::new(),
+                    mappings: KVVec::new(),
                 }),
             }),
             GFP_KERNEL,
@@ -744,13 +746,21 @@ impl Vm {
         }
     }
 
+    /// Number of `mappings` overlapping `[va, end)`: the most a clear of that range can remove.
+    fn count_overlapping(mappings: &[VmMapping], va: u64, end: u64) -> usize {
+        mappings
+            .iter()
+            .filter(|m| m.va < end && m.va.saturating_add(m.size) > va)
+            .count()
+    }
+
     /// Remove `[va, va + size)` from `mappings`, trimming or splitting partly covered ones.
     /// Fully covered mappings move to `dropped` so their BO references outlive the caller's
     /// TLBI. Both vectors must have spare capacity reserved by the caller (one split and one
     /// removal per existing mapping at most): nothing here allocates.
     pub(crate) fn clear_overlapping_mappings(
-        mappings: &mut KVec<VmMapping>,
-        dropped: &mut KVec<VmMapping>,
+        mappings: &mut KVVec<VmMapping>,
+        dropped: &mut KVVec<VmMapping>,
         va: u64,
         size: u64,
     ) -> Result<bool> {
@@ -878,12 +888,13 @@ impl Vm {
         }
         let eff_prot = Self::effective_bo_prot(bo, prot);
         let pages = gem::bo_dma_pages(bo, bound_dev, bo_offset, size, single_page)?;
-        let mut dropped: KVec<VmMapping> = KVec::new();
+        let mut dropped: KVVec<VmMapping> = KVVec::new();
         {
             let mut g = self.inner.lock();
             self.check_user_reachable()?;
             g.mappings.reserve(4, GFP_KERNEL)?;
-            dropped.reserve(g.mappings.len(), GFP_KERNEL)?;
+            /* Only mappings overlapping the new one can be removed. */
+            dropped.reserve(Self::count_overlapping(&g.mappings, va, va.saturating_add(size)), GFP_KERNEL)?;
             if single_page {
                 let _ = g.pt.map_user_range(va, pages[0], size, eff_prot, true)?;
             } else {
@@ -916,8 +927,8 @@ impl Vm {
         ops: &[(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>)],
     ) -> Result {
         /* Phase 1: Validate all ops & resolve DMA pages BEFORE taking VM lock */
-        let mut resolved: KVec<(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>, KVec<u64>)> =
-            KVec::with_capacity(ops.len(), GFP_KERNEL)?;
+        let mut resolved: KVVec<(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>, KVVec<u64>)> =
+            KVVec::with_capacity(ops.len(), GFP_KERNEL)?;
         let mut sparse_total: u64 = 0;
 
         for (op, bo_opt) in ops {
@@ -952,22 +963,27 @@ impl Vm {
                     if sparse_total > MAX_SPARSE_BATCH_BYTES {
                         return Err(EINVAL);
                     }
-                    KVec::new()
+                    KVVec::new()
                 }
                 uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_UNMAP => {
                     Self::validate_user_prot(op.prot, false)?;
-                    KVec::new()
+                    KVVec::new()
                 }
                 _ => return Err(EINVAL),
             };
             resolved.push((*op, bo_opt.clone(), pages), GFP_KERNEL)?;
         }
 
+        /* Every op lies in [batch_lo, batch_hi) (`validate_va` rejected overflowing ranges). */
+        let (batch_lo, batch_hi) = resolved.iter().fold((u64::MAX, 0u64), |(lo, hi), (op, _, _)| {
+            (lo.min(op.va), hi.max(op.va.saturating_add(op.size)))
+        });
+
         /* Phase 2: Commit all PTE mutations under ONE per-VM lock */
         let mut min_va = u64::MAX;
         let mut max_end = 0u64;
         let mut needs_tlbi = false;
-        let mut dropped: KVec<VmMapping> = KVec::new();
+        let mut dropped: KVVec<VmMapping> = KVVec::new();
         let mut freed_l3: KVec<(*mut u8, u64)> = KVec::new();
         let commit_res: Result = (|| {
             let mut g = self.inner.lock();
@@ -976,7 +992,9 @@ impl Vm {
              * old or added by this batch, can be removed at most once. */
             let added = resolved.len().saturating_mul(2);
             g.mappings.reserve(added + 4, GFP_KERNEL)?;
-            dropped.reserve(g.mappings.len().saturating_add(added), GFP_KERNEL)?;
+            /* Only existing mappings overlapping the batch's span can be removed. */
+            let existing = Self::count_overlapping(&g.mappings, batch_lo, batch_hi);
+            dropped.reserve(existing.saturating_add(added), GFP_KERNEL)?;
             for (op, bo_opt, pages) in resolved.iter() {
                 let end = op.va + op.size;
 

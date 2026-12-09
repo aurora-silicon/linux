@@ -222,8 +222,8 @@ mod tests {
 
     #[test]
     fn test_vm_mapping_trim_and_split() {
-        let mut maps: KVec<vm::VmMapping> = KVec::new();
-        let mut dropped: KVec<vm::VmMapping> = KVec::new();
+        let mut maps: KVVec<vm::VmMapping> = KVVec::new();
+        let mut dropped: KVVec<vm::VmMapping> = KVVec::new();
         /* Callers reserve room for splits and removals; clearing itself never allocates. */
         maps.reserve(8, GFP_KERNEL).unwrap();
         dropped.reserve(8, GFP_KERNEL).unwrap();
