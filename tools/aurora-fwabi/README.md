@@ -27,7 +27,12 @@ that must fail.
   u16 interface-version array, fixed-size structs) across `g17/fw/m5/`,
   `g18/fw/` and `g17/fw/initdata/v26b123.rs`. `--coverage` lists the facts no
   driver table carries yet (27.2: G17P, the T8140 work). A build marked
-  `same_as` has the same interface as another (27.2.1 = 27.2).
+  `same_as` has the same interface as another (27.2.1 = 27.2). The M3 GPUs
+  (G15G, G15S, G15C) build InitData from fixed structures, not an allocation
+  table (`"model": "struct"`), so their facts are the root version word only;
+  the check binds it to the `version` of the G15G/G15S 27.2 `Layout` in
+  `g16/fw/initdata.rs`. The G15C word (T6031/T6034) is computed but no driver
+  layout uses it yet.
 - `isp-fw-gen.py`: `drivers/media/platform/apple/isp/isp-fw-facts.json` (the
   opcode the ISP firmware's own command table gives each command, and the
   size of the set-file-load command the macOS camera driver builds per

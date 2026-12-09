@@ -35,6 +35,7 @@ MUTATIONS = {
     'secondary-kind': lambda f: chip(f, 'G17G').update(main_secondary_kind=4),
     'struct-size': lambda f: chip(f, 'G16X')['allocation_sizes'].__setitem__(13, '0x6d0'),
     'drop-entry': lambda f: chip(f, 'G17X')['allocation_sizes'].pop(),
+    'flip-g15-word': lambda f: chip(f, 'G15S').update(version_word=hex(int(chip(f, 'G15S')['version_word'], 16) ^ 1 << 20)),
 }
 
 
@@ -56,13 +57,16 @@ def main():
     assert not errors, 'the facts differ from the driver tables'
     bound = {(b, g) for _, _, _, b, g, _ in gen.BINDINGS}
     assert used == bound, f'unchecked bindings: {bound - used}'
-    assert {'G16X', 'G17G', 'G17X', 'G18G'} <= {g for _, g in used}, used
+    assert {'G15G', 'G15S', 'G16X', 'G17G', 'G17X', 'G18G'} <= {g for _, g in used}, used
     # The generated constants carry the facts back unchanged.
     text = gen.emit(builds)
     for build, chips in builds.items():
         for gpu, e in chips.items():
             m = re.search(rf'FWABI_{gpu}_{build}_ALLOCATION_SIZES: \[usize; (\d+)\] = \[([^\]]*)\]', text)
-            assert m and [int(x, 16) for x in m[2].split(', ')] == e['sizes'], (gpu, build)
+            if e['sizes'] is None:
+                assert not m and f'FWABI_{gpu}_{build}_MAIN_SECONDARY_KIND' not in text, (gpu, build)
+            else:
+                assert m and [int(x, 16) for x in m[2].split(', ')] == e['sizes'], (gpu, build)
             assert f"FWABI_{gpu}_{build}_VERSION_WORD: u64 = {e['word']:#018x};" in text, (gpu, build)
     assert aliases == {'26B131': '26B123'}, aliases
     print(f'PASS: {len(gen.BINDINGS)} driver bindings equal the GPU facts ({len(used)} build/GPU pairs)')
