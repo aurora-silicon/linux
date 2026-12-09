@@ -99,6 +99,20 @@ def sweep_bound(sweep=None, have=None):
 AURA_HANDOFF_C = ('src/kboot_gpu.c', 'src/kboot_display_handoff.c', 'src/kboot.c')
 AURA_HANDOFF_TOKEN = r'\b(V\d+_\d+(?:_\d+)?|\d\dG\d+|2\d[A-C]\d{3,4})\b'
 AURA_HANDOFF_AREA = 'aura: GPU / display handoffs'
+AURA_OS_AREA = 'aura: OS firmware version table'
+# aura fw_versions rows whose iBoot string no restore image gives (checked 2026-12-09): no full restore image was
+# published, and the OTA either has an encrypted iBoot or is no longer offered. Their string is read on a running Mac.
+AURA_NO_IMAGE = {
+    'V11_0': 'shipped preinstalled (20A2411); no restore image in the public list',
+    'V12_0': 'never released as a restore image (12.0.1 was the first)',
+    'V12_6_8': 'security update, OTA only; Apple no longer offers the OTA',
+    'V12_7_1': 'security update, OTA only; Apple no longer offers the OTA',
+    'V13_6_1': 'security update, OTA only; Apple no longer offers the OTA',
+    'V14_7': 'OTA only (23H124) and its iBoot image is encrypted',
+    'V14_8_3': 'OTA only (23J220) and its iBoot image is encrypted',
+    'V26_7': 'security update, OTA only; Apple no longer offers the OTA',
+    'V26_7_1': 'security update, OTA only; Apple no longer offers the OTA',
+}
 AURA_GATE = ('a version gate in aura (switch case, comparison or a profile\'s admitted release): behaviour '
              'chosen per release, not a value a restore image holds')
 
@@ -166,7 +180,7 @@ RULES = [
     ('Sleep / PMGR restore values', 'linux', r'drivers/soc/apple/sleep-t\d+\w*\.h$',
      r'^(?:static const(?! u32 t\d+\w*_ps\w*_all\[)|#define)()',
      'CANNOT', 'register values captured from a running macOS; not in the restore image', 'live'),
-    ('aura: OS firmware version table', 'aura', r'src/firmware\.c$',
+    (AURA_OS_AREA, 'aura', r'src/firmware\.c$',
      r'\b(V\d+_\d+(?:_\d+)?)\b',
      'COMPUTED', f'{OWNER}: add the release to aura tools/fwabi/firmware-facts.json (its restore image\'s '
      'iBoot string); betas have no public restore image in the sweep', 'ipsw'),
@@ -327,6 +341,8 @@ def scan(roots):
             st, note, inp = ('GENERATED', 'bound by a generator --check', source) if done else (status, owner, source)
             if cls == 'gate':
                 st, note, inp = 'CANNOT', AURA_GATE, 'none'
+            if area == AURA_OS_AREA and not done and sym in AURA_NO_IMAGE:
+                st, note, inp = 'CANNOT', f'iBoot string read on a running Mac: {AURA_NO_IMAGE[sym]}', 'live'
             rows.append({'area': area, 'repo': which, 'path': path, 'symbol': sym, 'lines': lines,
                          'status': st, 'input': inp, 'note': note})
     return rows
