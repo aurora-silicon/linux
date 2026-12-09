@@ -55,6 +55,10 @@ static bool cp_mode_cmdline;
 /* Times a lit panel presented a frame without the indicator a capture needed. */
 static atomic_t cp_uncovered = ATOMIC_INIT(0);
 static unsigned long cp_timeout = HZ;
+/* The desktop's position hint for the dot, in points; see cp_position_set(). */
+static int cp_dx_pt, cp_dy_pt;
+#define CP_POSITION_MAX_PT	1000
+
 static int cp_panel_off = IS_ENABLED(CONFIG_CAPTURE_PRIVACY_PANEL_OFF_CONTINUE) ?
 			  CP_PANEL_OFF_CONTINUE : CP_PANEL_OFF_REVOKE;
 
@@ -99,6 +103,15 @@ static void cp_watch(struct work_struct *work);
 static enum cp_mode cp_mode_now(void)
 {
 	return READ_ONCE(cp_mode);
+}
+
+static struct capture_privacy_look cp_look_now(void)
+{
+	return (struct capture_privacy_look){
+		.style = READ_ONCE(cp_style),
+		.dx_pt = READ_ONCE(cp_dx_pt),
+		.dy_pt = READ_ONCE(cp_dy_pt),
+	};
 }
 
 /* Panel-off policy revoke: only meaningful while the kernel gates capture. */
@@ -171,6 +184,7 @@ static bool cp_can_confirm(const struct capture_privacy_provider *p)
  */
 static int cp_show(struct cp_panel *panel, u64 *genp)
 {
+	struct capture_privacy_look look;
 	struct capture_privacy_provider *p = panel->provider;
 	unsigned long flags;
 	u64 gen;
@@ -189,7 +203,8 @@ static int cp_show(struct cp_panel *panel, u64 *genp)
 	/* The mode is never lowered at runtime: in mode off nothing was ever shown. */
 	if (cp_mode_now() == CP_MODE_OFF)
 		return 0;
-	ret = p->ops->show(p, mask, gen, READ_ONCE(cp_style));
+	look = cp_look_now();
+	ret = p->ops->show(p, mask, gen, &look);
 	if (ret == -ENODEV) {
 		spin_lock_irqsave(&panel->lock, flags);
 		if (panel->sm.gen == gen)
@@ -826,6 +841,7 @@ static const char * const cp_style_names[] = {
  */
 static int cp_restyle(struct cp_panel *panel)
 {
+	struct capture_privacy_look look;
 	struct capture_privacy_provider *p;
 	unsigned long flags;
 	u64 gen;
@@ -844,7 +860,8 @@ static int cp_restyle(struct cp_panel *panel)
 	spin_unlock_irqrestore(&panel->lock, flags);
 	if (!mask)
 		return 0;
-	ret = p->ops->show(p, mask, gen, READ_ONCE(cp_style));
+	look = cp_look_now();
+	ret = p->ops->show(p, mask, gen, &look);
 	/* A panel that went dark meanwhile: the lost event handles it. */
 	if (ret == -ENODEV)
 		return 0;
@@ -889,6 +906,51 @@ static const struct kernel_param_ops cp_style_ops = {
 };
 module_param_cb(style, &cp_style_ops, &cp_style, 0644);
 MODULE_PARM_DESC(style, "auto (per display), outline or dot; switchable at any time");
+
+/*
+ * The desktop's hint for where the dot goes: "<dx>,<dy>" in points from the
+ * display's default place. Root sets it once (a distro per desktop) at boot
+ * or at runtime; each display clamps it to where its indicator may be. It
+ * changes the look only, like the style, so it is never locked.
+ */
+static int cp_position_set(const char *val, const struct kernel_param *kp)
+{
+	struct cp_panel *panel;
+	int dx, dy, ret, err;
+
+	if (sscanf(val, "%d,%d", &dx, &dy) != 2 ||
+	    abs(dx) > CP_POSITION_MAX_PT || abs(dy) > CP_POSITION_MAX_PT)
+		return -EINVAL;
+	if (system_state == SYSTEM_BOOTING) {
+		cp_dx_pt = dx;
+		cp_dy_pt = dy;
+		return 0;
+	}
+	guard(mutex)(&cp_lock);
+	if (dx == cp_dx_pt && dy == cp_dy_pt)
+		return 0;
+	WRITE_ONCE(cp_dx_pt, dx);
+	WRITE_ONCE(cp_dy_pt, dy);
+	ret = 0;
+	list_for_each_entry(panel, &cp_panels, node) {
+		err = cp_restyle(panel);
+		if (err && !ret)
+			ret = err;
+	}
+	return ret;
+}
+
+static int cp_position_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%d,%d\n", READ_ONCE(cp_dx_pt), READ_ONCE(cp_dy_pt));
+}
+
+static const struct kernel_param_ops cp_position_ops = {
+	.set = cp_position_set,
+	.get = cp_position_get,
+};
+module_param_cb(position, &cp_position_ops, NULL, 0644);
+MODULE_PARM_DESC(position, "desktop hint for the dot: <dx>,<dy> points; clamped by the display");
 
 static const char * const cp_panel_off_names[] = {
 	[CP_PANEL_OFF_CONTINUE] = "continue",

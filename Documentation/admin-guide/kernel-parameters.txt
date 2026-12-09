@@ -728,6 +728,11 @@ Kernel parameters
 			CONFIG_CAPTURE_PRIVACY_PANEL_OFF_CONTINUE. At runtime
 			it can only go from continue to revoke.
 
+	capture_privacy.position=
+			[KNL] Desktop hint for the indicator dot: <dx>,<dy>
+			in points from its default place; each display
+			clamps it. Default: 0,0. Changeable at runtime.
+
 	capture_privacy.style=
 			[KNL] Indicator style: auto | outline | dot.
 			auto: each display's default (a dot next to a notch).

@@ -18,6 +18,7 @@ struct cp_fake {
 	u32 mask;
 	u64 gen;
 	enum capture_privacy_style style;
+	s16 dx_pt, dy_pt;
 	/* Each show() is the image of the next presented frame. */
 	struct { u32 mask; u64 gen; enum capture_privacy_style style; } frame[16];
 	unsigned int frames;
@@ -32,15 +33,17 @@ struct cp_test_ctx {
 	struct fwnode_handle *fw;
 	struct device *dev;
 	struct cp_fake fake;
-	int saved_mode, saved_style, saved_panel_off;
+	int saved_mode, saved_style, saved_panel_off, saved_dx, saved_dy;
 	unsigned long saved_timeout;
 	unsigned int revoked;
 	enum capture_privacy_cover cover;
 };
 
 static int cp_fake_show(struct capture_privacy_provider *p, u32 kinds, u64 gen,
-			enum capture_privacy_style style)
+			const struct capture_privacy_look *look)
 {
+	enum capture_privacy_style style = look->style;
+
 	struct cp_fake *f = container_of(p, struct cp_fake, p);
 
 	f->shows++;
@@ -49,6 +52,8 @@ static int cp_fake_show(struct capture_privacy_provider *p, u32 kinds, u64 gen,
 	f->mask = kinds;
 	f->gen = gen;
 	f->style = style;
+	f->dx_pt = look->dx_pt;
+	f->dy_pt = look->dy_pt;
 	if (f->frames < ARRAY_SIZE(f->frame)) {
 		f->frame[f->frames].mask = kinds;
 		f->frame[f->frames].gen = gen;
@@ -127,6 +132,8 @@ static int cp_core_init(struct kunit *test)
 	ctx->saved_style = cp_style;
 	ctx->saved_timeout = cp_timeout;
 	ctx->saved_panel_off = cp_panel_off;
+	ctx->saved_dx = cp_dx_pt;
+	ctx->saved_dy = cp_dy_pt;
 	cp_mode = CP_MODE_STRICT;
 	cp_timeout = msecs_to_jiffies(30);
 	/* Most cases look at what a relight does to captures that ran on. */
@@ -146,6 +153,8 @@ static void cp_core_exit(struct kunit *test)
 	cp_style = ctx->saved_style;
 	cp_timeout = ctx->saved_timeout;
 	cp_panel_off = ctx->saved_panel_off;
+	cp_dx_pt = ctx->saved_dx;
+	cp_dy_pt = ctx->saved_dy;
 	fwnode_remove_software_node(ctx->fw);
 }
 
@@ -437,6 +446,39 @@ static void cp_core_panel_off_raise_dark(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cp_panel_off_set("revoke", NULL), 0);
 	cp_drain(ctx);
 	KUNIT_EXPECT_EQ(test, ctx->revoked, 1);
+	capture_privacy_release(h);
+}
+
+/* The position hint moves the running indicator like a style change: same request, no gap. */
+static void cp_core_position_hint(struct kunit *test)
+{
+	struct cp_test_ctx *ctx = test->priv;
+	struct capture_privacy_handle *h;
+	char *buf = kunit_kzalloc(test, PAGE_SIZE, GFP_KERNEL);
+	unsigned int first;
+	u64 gen;
+
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	cp_lit(test, ctx);
+	h = cp_acq(ctx, CAPTURE_PRIVACY_CAMERA);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(h));
+	first = ctx->fake.frames;
+	gen = ctx->fake.gen;
+	KUNIT_ASSERT_EQ(test, cp_mode_set("2", NULL), 0);
+	KUNIT_EXPECT_EQ(test, cp_position_set("-12,3", NULL), 0);
+	KUNIT_EXPECT_EQ(test, ctx->fake.dx_pt, -12);
+	KUNIT_EXPECT_EQ(test, ctx->fake.dy_pt, 3);
+	KUNIT_EXPECT_EQ(test, ctx->fake.frames, first + 1);
+	KUNIT_EXPECT_EQ(test, ctx->fake.frame[first].mask, CAPTURE_PRIVACY_CAMERA);
+	KUNIT_EXPECT_EQ(test, ctx->fake.frame[first].gen, gen);
+	KUNIT_EXPECT_EQ(test, cp_position_get(buf, NULL), 6);
+	KUNIT_EXPECT_STREQ(test, buf, "-12,3\n");
+	/* Unchanged: no present. */
+	KUNIT_EXPECT_EQ(test, cp_position_set("-12,3", NULL), 0);
+	KUNIT_EXPECT_EQ(test, ctx->fake.frames, first + 1);
+	KUNIT_EXPECT_EQ(test, cp_position_set("5", NULL), -EINVAL);
+	KUNIT_EXPECT_EQ(test, cp_position_set("2000,0", NULL), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ctx->revoked, 0);
 	capture_privacy_release(h);
 }
 
@@ -733,6 +775,7 @@ static struct kunit_case cp_core_cases[] = {
 	KUNIT_CASE(cp_core_panel_off_knob),
 	KUNIT_CASE(cp_core_panel_off_raise_dark),
 	KUNIT_CASE(cp_core_style_flip_active),
+	KUNIT_CASE(cp_core_position_hint),
 	KUNIT_CASE(cp_core_uncovered_revokes),
 	KUNIT_CASE(cp_core_uncovered_mode_off),
 	{}

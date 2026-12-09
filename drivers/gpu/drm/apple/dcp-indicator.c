@@ -518,8 +518,10 @@ static struct apple_dcp *dcp_from_cp(struct capture_privacy_provider *p)
  * lights.
  */
 static int dcp_cp_show(struct capture_privacy_provider *p, u32 kinds, u64 gen,
-		       enum capture_privacy_style style)
+		       const struct capture_privacy_look *look)
 {
+	enum capture_privacy_style style = look->style;
+
 	struct apple_dcp *dcp = dcp_from_cp(p);
 	struct dcp_camera_indicator *ci = &dcp->camera_ind;
 	unsigned long flags;
