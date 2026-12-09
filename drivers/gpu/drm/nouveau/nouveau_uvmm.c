@@ -1526,12 +1526,8 @@ nouveau_uvmm_bind_job_run(struct nouveau_job *job)
 {
 	struct nouveau_uvmm_bind_job *bind_job = to_uvmm_bind_job(job);
 	struct nouveau_uvmm *uvmm = nouveau_cli_uvmm(job->cli);
-	struct nvkm_fb *fb = nvxx_fb(job->cli->drm);
 	struct bind_job_op *op;
 	int ret = 0;
-
-	if (fb && fb->ram)
-		gp100_ram_vram_mmap_get(fb->ram);
 
 	list_for_each_op(op, &bind_job->ops) {
 		switch (op->op) {
@@ -1554,8 +1550,6 @@ nouveau_uvmm_bind_job_run(struct nouveau_job *job)
 	}
 
 out:
-	if (fb && fb->ram)
-		gp100_ram_vram_mmap_put(fb->ram);
 	if (ret)
 		NV_PRINTK(err, job->cli, "bind job failed: %d\n", ret);
 	return ERR_PTR(ret);
@@ -1825,9 +1819,6 @@ nouveau_uvmm_ioctl_vm_bind(struct drm_device *dev,
 
 	if (unlikely(!nouveau_cli_uvmm_locked(cli)))
 		return -ENOSYS;
-
-	if (nvxx_fb(cli->drm) && nvxx_fb(cli->drm)->ram)
-		gp100_ram_idle_touch(nvxx_fb(cli->drm)->ram);
 
 	ret = nouveau_uvmm_vm_bind_ucopy(&args, req);
 	if (ret)

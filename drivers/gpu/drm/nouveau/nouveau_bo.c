@@ -1208,22 +1208,15 @@ nouveau_bo_move(struct ttm_buffer_object *bo, bool evict,
 			return -EMULTIHOP;
 		}
 		if (nvxx_fb(drm) && nvxx_fb(drm)->ram)
-			gp100_ram_vram_mmap_get(nvxx_fb(drm)->ram);
+			gp100_ram_idle_touch(nvxx_fb(drm)->ram);
 		ret = nouveau_bo_move_m2mf(bo, evict, ctx,
 					   new_reg);
-		if (ret) {
-			/* Fallback to software copy (BAR1/BAR2 memcpy). */
-			ret = ttm_bo_move_memcpy(bo, ctx, new_reg);
-		}
-		if (nvxx_fb(drm) && nvxx_fb(drm)->ram)
-			gp100_ram_vram_mmap_put(nvxx_fb(drm)->ram);
-	} else {
-		if (nvxx_fb(drm) && nvxx_fb(drm)->ram)
-			gp100_ram_vram_mmap_get(nvxx_fb(drm)->ram);
+	} else
+		ret = -ENODEV;
+
+	if (ret) {
 		/* Fallback to software copy. */
 		ret = ttm_bo_move_memcpy(bo, ctx, new_reg);
-		if (nvxx_fb(drm) && nvxx_fb(drm)->ram)
-			gp100_ram_vram_mmap_put(nvxx_fb(drm)->ram);
 	}
 
 out:

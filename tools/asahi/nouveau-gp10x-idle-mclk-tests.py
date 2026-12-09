@@ -67,21 +67,6 @@ def build_source(mutation: str | None) -> str:
         new = "\tmutex_unlock(&gr->mclk_lock);"
         assert old in ram_disp_and_park, "mutation target missing"
         ram_disp_and_park = ram_disp_and_park.replace(old, new, 1)
-    elif mutation == "drop-vram-mmap-guard":
-        old = "atomic_read(&gr->vram_mmap_count) > 0)) ||"
-        new = "(0 && atomic_read(&gr->vram_mmap_count) > 0))) ||"
-        assert old in ram_disp_and_park, "mutation target missing"
-        ram_disp_and_park = ram_disp_and_park.replace(old, new, 1)
-    elif mutation == "drop-pfifo-chsw-guard":
-        old = "(st & GP100_PFIFO_ENGINE_ACTIVE)))"
-        new = "(st & GP100_PFIFO_ENGINE_BUSY)))"
-        assert old in ram_disp_and_park, "mutation target missing"
-        ram_disp_and_park = ram_disp_and_park.replace(old, new, 1)
-    elif mutation == "drop-runlist-pending-guard":
-        old = "(rl & GP100_PFIFO_RUNLIST_PENDING)))"
-        new = "0))"
-        assert old in ram_disp_and_park, "mutation target missing"
-        ram_disp_and_park = ram_disp_and_park.replace(old, new, 1)
     elif mutation is not None:
         raise ValueError(f"unknown mutation: {mutation}")
 
@@ -110,18 +95,9 @@ typedef uint64_t u64;
 #define GP100_PPWR_OUTPUT_CLR		0x10a7e4
 #define GP100_PPWR_OUTPUT_STAT		0x10a7c4
 #define GP100_PPWR_FB_PAUSE		BIT(2)
-#define GP100_PFIFO_RUNLIST_STATUS(i)	(0x002284 + ((i) * 0x08))
-#define GP100_PFIFO_RUNLIST_PENDING	BIT(20)
-#define GP100_PFIFO_PREEMPT_STATUS	0x002634
-#define GP100_PFIFO_PREEMPT_PENDING	BIT(20)
-#define GP100_PFIFO_SCHED_STATUS	0x00263c
-#define GP100_PFIFO_SCHED_CHSW		BIT(1)
 #define GP100_PFIFO_ENGINE_STATUS(i)	(0x002640 + ((i) * 0x08))
 #define GP100_PFIFO_ENGINE_BUSY		BIT(31)
-#define GP100_PFIFO_ENGINE_ACTIVE	0xe0008000U
 #define GP100_PFIFO_FB_IFACE		0x0026f0
-#define GP100_PFIFO_PBDMA_STATUS(i)	(0x003080 + ((i) * 0x04))
-#define GP100_PFIFO_PBDMA_CHSW		BIT(15)
 #define GP100_PGRAPH_BUSY		0x40060c
 #define GP100_PGRAPH_STATUS		0x400700
 #define GP100_FBPA_TRAIN_CMD_STOP	0x000c0000U
@@ -141,15 +117,7 @@ static unsigned long mock_jiffies = 10000;
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define smp_mb() __sync_synchronize()
-#define smp_mb__before_atomic() __sync_synchronize()
-#define smp_mb__after_atomic() __sync_synchronize()
 #define likely(x) (x)
-#define WARN_ON_ONCE(cond) assert(!(cond))
-
-typedef struct { int v; } atomic_t;
-static inline int atomic_read(const atomic_t *a) { return a->v; }
-static inline void atomic_inc(atomic_t *a) { a->v++; }
-static inline int atomic_dec_return(atomic_t *a) { return --a->v; }
 
 #define GP100_MCLK_IDLE_PARK_MS		3000U
 #define GP100_MCLK_IDLE_NORM_MAX	50U
@@ -190,7 +158,6 @@ struct gp100_ram_idle {
 	u32 high_mhz;
 	u32 high_200;
 	unsigned long last_active_jiffies;
-	atomic_t vram_mmap_count;
 	bool use_drampll;
 	bool idle_park_ready;
 	bool parked;
@@ -202,10 +169,6 @@ struct mock_hw {
 	u32 pmc_enable;
 	u32 pgraph_busy;
 	u32 engine_status[8];
-	u32 runlist_status[8];
-	u32 pbdma_status[8];
-	u32 preempt_status;
-	u32 sched_status;
 	u32 pdisp_cap;
 	u32 head_arm[4];
 	u32 head_asy[4];
@@ -241,15 +204,9 @@ static u32 nvkm_rd32(struct nvkm_device *dev, u32 addr)
 	if (addr == 0x000200) return dev->hw.pmc_enable;
 	if (addr == GP100_PGRAPH_STATUS) return 0;
 	if (addr == GP100_PGRAPH_BUSY) return dev->hw.pgraph_busy;
-	if (addr == GP100_PFIFO_PREEMPT_STATUS) return dev->hw.preempt_status;
-	if (addr == GP100_PFIFO_SCHED_STATUS) return dev->hw.sched_status;
 	for (i = 0; i < 8; i++) {
 		if (addr == GP100_PFIFO_ENGINE_STATUS(i))
 			return dev->hw.engine_status[i];
-		if (addr == GP100_PFIFO_RUNLIST_STATUS(i))
-			return dev->hw.runlist_status[i];
-		if (addr == GP100_PFIFO_PBDMA_STATUS(i))
-			return dev->hw.pbdma_status[i];
 	}
 	if (addr == GP100_PFIFO_FB_IFACE) return dev->hw.pfifo_fb_iface;
 	if (addr == GP100_PDISP_CAP) return dev->hw.pdisp_cap;
@@ -480,50 +437,6 @@ static void test_park_unpark_transitions(void)
 	assert(dev.hw.fb_pause_sets == 0);
 	dev.hw.engine_status[2] = 0;
 
-	/*
-	 * PFIFO context-switch (CTXSW_IN_PROGRESS bit 15 / ENG_RELOAD bit 29),
-	 * runlist pending, preempt pending, sched CHSW, or PBDMA CHSW MUST
-	 * refuse park.
-	 */
-	dev.hw.engine_status[1] = 0x00008000U;
-	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
-	assert(dev.hw.fb_pause_sets == 0);
-	dev.hw.engine_status[1] = 0x20000000U;
-	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
-	assert(dev.hw.fb_pause_sets == 0);
-	dev.hw.engine_status[1] = 0;
-
-	dev.hw.runlist_status[0] = GP100_PFIFO_RUNLIST_PENDING;
-	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
-	assert(dev.hw.fb_pause_sets == 0);
-	dev.hw.runlist_status[0] = 0;
-
-	dev.hw.preempt_status = GP100_PFIFO_PREEMPT_PENDING;
-	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
-	assert(dev.hw.fb_pause_sets == 0);
-	dev.hw.preempt_status = 0;
-
-	dev.hw.sched_status = GP100_PFIFO_SCHED_CHSW;
-	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
-	assert(dev.hw.fb_pause_sets == 0);
-	dev.hw.sched_status = 0;
-
-	dev.hw.pbdma_status[0] = GP100_PFIFO_PBDMA_CHSW;
-	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
-	assert(dev.hw.fb_pause_sets == 0);
-	dev.hw.pbdma_status[0] = 0;
-
-	/*
-	 * Resident idle context (CTX_STATUS_VALID = 0x2000, bit 13) with
-	 * ENGINE_IDLE and CTXSW=0, plus unimplemented PRI slots reading
-	 * 0xbad00200 (as on GP104 runlist 7 and PBDMAs 4..7), MUST still
-	 * allow headless idle park!
-	 */
-	dev.hw.engine_status[0] = 0x00002000U;
-	dev.hw.pbdma_status[0] = 0x00002000U;
-	dev.hw.runlist_status[7] = 0xbad00200U;
-	dev.hw.pbdma_status[4] = 0xbad00200U;
-
 	/* Recent submission touch MUST refuse idle park until quiet window passes */
 	gp100_ram_idle_touch(&ram);
 	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
@@ -566,27 +479,6 @@ static void test_park_unpark_transitions(void)
 
 	/* Lockless mark_busy (kernel fence emit) extends quiet window */
 	gp100_ram_idle_mark_busy(&ram);
-	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
-	mock_jiffies += 3000;
-
-	/*
-	 * Active BAR1 VRAM mmap MUST block idle park (even past quiet window)
-	 * and synchronously unpark if already parked; closing it re-arms quiet.
-	 */
-	assert(gp100_ram_set_idle_park(&ram, true) == 0);
-	assert(gp100_ram_is_idle_parked(&ram) == true);
-	gp100_ram_vram_mmap_get(&ram);
-	assert(gp100_ram_is_idle_parked(&ram) == false);
-	assert(dev.hw.mclk_mhz == 3337);
-	mock_jiffies += 10000;
-	{
-		int pauses_before = dev.hw.fb_pause_sets;
-
-		assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
-		assert(dev.hw.fb_pause_sets == pauses_before);
-		assert(gp100_ram_is_idle_parked(&ram) == false);
-	}
-	gp100_ram_vram_mmap_put(&ram);
 	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
 	mock_jiffies += 3000;
 
