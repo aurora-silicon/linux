@@ -104,10 +104,18 @@ table in the kernel (and an aura checkout) with its file and line, marked
 GENERATED (a generator --check binds it), COMPUTED (fwabi computes it, the
 driver still carries a hand copy), PLANNED (no stage yet, owner named) or
 CANNOT (not in a restore image, reason named). GENERATED comes from the
-generators' own bindings. For aura, these are the `fw_versions[]` rows
+generators' own bindings and from the identity constants (DCP/PMP UUIDs,
+GPU digests, AVE keys) that `ipsw-sweep-check.py` binds: the sweep computed
+exactly the tree's value from the build it names (MATCH). Per-board
+loaded-image digests only warn there, so they stay COMPUTED. For aura, these are the `fw_versions[]` rows
 whose release aura's `tools/fwabi/aura_fw_gen.py` checks against the restore
-image's iBoot string, and only while that check passes. `INVENTORY.md` is its output; rerun it after a
-table moves. `inventory-tests.py` (suite `fwabi-inventory`) fails when a
+image's iBoot string, and the GPU/display handoff rows that its DCP pin and
+GPU digest checks prove, each only while that check passes. In the handoff
+files a release in a comment, a log string or a profile name is no row, and
+a switch case, a comparison or a release a profile merely admits is CANNOT
+(input `none`: behaviour, not a firmware value). `--aura` imports and runs
+that checkout's `aura_fw_gen.py`, so point it only at a checkout you trust.
+`INVENTORY.md` is its output; rerun it after a table moves. `inventory-tests.py` (suite `fwabi-inventory`) fails when a
 generator binding is not seen or a rule stops matching.
 
 Each rule also names its input: `ipsw` (the restore image alone),
@@ -153,7 +161,12 @@ The profiles also name single power-state words (`#define T8112_PS_GFX
 to the power-controller labelled `ps_<name>` under that prefix's PMGR
 instance (`DIE_NODE()` labels included): the value must equal the node's reg,
 and a label under another instance is an error. A complete binding (T8112)
-must bind every define of its prefix. T6020's west, east and AON words are
+must bind every define of its prefix (T8112, T8122). T6030's PS and AON words
+bind to `t6030-pmgr.dtsi` except `T6030_AON_NUB_FABRIC` and `T6030_PS_GPU_AFR`,
+which have no node there; `sleep-adt-check.py` `NAMED` binds every T6030 PS
+and AON word to the J514s/J516s ADT (`T6030_PS_GPU_` = the GPU power-state
+block, ps-regs reg 44; a define belongs to the longest `NAMED` prefix). `VALUES` lists the defines that are values written
+to a word (`T8122_PS_AUTO_IDLE`, `T6030_PS_GPU_AFR_ON/_AUTO`). T6020's west, east and AON words are
 partly outside `t602x-pmgr.dtsi` (the CPU complexes and the display
 sub-blocks). `sleep-adt-check.py` `NAMED` binds every T6020/T6021 word to the
 restore-image ADT by name: the pmgr1 `devices` entry of that name gives a

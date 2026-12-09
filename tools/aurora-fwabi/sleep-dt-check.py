@@ -18,6 +18,8 @@ another instance, or whose value differs, is an error. A binding marked
 complete must bind every define with its prefix; otherwise a define with no
 such node is listed as unbound (it is not in the DT; sleep-adt-check.py
 binds it to the restore-image ADT by name).
+VALUES lists the few prefixed defines that are values written to a word
+(T8122_PS_AUTO_IDLE), not word offsets; they are not bound.
 
 Usage: tools/aurora-fwabi/sleep-dt-check.py [--root DIR]
 """
@@ -48,7 +50,14 @@ NAMED = [
     ('sleep-t6020.h', 'T6020_PSA_', 't602x-pmgr.dtsi', 'pmgr_mini', False),
     ('sleep-t6020.h', 'T6020_PSG_', 't602x-pmgr.dtsi', 'pmgr_gfx', True),
     ('sleep-t6020.h', 'T6021_PSS_', 't602x-pmgr.dtsi', 'pmgr_south', True),
+    ('sleep-t8122.h', 'T8122_PS_', 't8122-pmgr.dtsi', 'pmgr', True),
+    ('sleep-t8122.h', 'T8122_AON_', 't8122-pmgr.dtsi', 'pmgr_mini', True),
+    ('sleep-t6030.h', 'T6030_PS_', 't6030-pmgr.dtsi', 'pmgr', False),
+    ('sleep-t6030.h', 'T6030_AON_', 't6030-pmgr.dtsi', 'pmgr_mini', False),
 ]
+
+# defines with a NAMED prefix that are values written to a word, not word offsets
+VALUES = {'T8122_PS_AUTO_IDLE', 'T6030_PS_GPU_AFR_ON', 'T6030_PS_GPU_AFR_AUTO'}
 
 
 def strip_comments(text):
@@ -161,6 +170,8 @@ def named(root):
         if not defs:
             errors.append(f'{header}: no {prefix}* defines')
         for name, value in sorted(defs.items()):
+            if name in VALUES:
+                continue
             label = 'ps_' + name[len(prefix):].lower()
             node = nodes.get(label)
             if node is None:
