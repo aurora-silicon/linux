@@ -600,18 +600,27 @@ pub(crate) fn fence_is_signaled(fence: *mut bindings::dma_fence) -> bool {
 }
 
 #[inline]
-/// Wait for `fence` interruptibly and without a time limit, as a dependency does in stock (a
-/// slow dependency is not an error; a signal ends the wait with `ERESTARTSYS`).
-pub(crate) fn fence_wait(fence: *mut bindings::dma_fence) -> Result {
+/// Wait for `fence` interruptibly for at most `slice_ms`. A dependency that is slower is not an
+/// error, as a dependency in stock never is: `EAGAIN`, which `drmIoctl` retries, so the caller
+/// leaves its ioctl (and the device's unplug SRCU read section) between slices while the wait
+/// as a whole has no limit. A signal ends the wait with `ERESTARTSYS`.
+pub(crate) fn fence_wait(fence: *mut bindings::dma_fence, slice_ms: u32) -> Result {
     if fence_is_signaled(fence) {
         return Ok(());
     }
-    // SAFETY: the caller holds a reference to `fence`; `isize::MAX` is MAX_SCHEDULE_TIMEOUT.
-    let ret = unsafe { bindings::dma_fence_wait_timeout(fence, true, isize::MAX) };
-    if ret < 0 {
-        return Err(Error::from_errno(ret as i32));
+    // SAFETY: the caller holds a reference to `fence`.
+    let ret = unsafe {
+        bindings::dma_fence_wait_timeout(
+            fence,
+            true,
+            bindings::__msecs_to_jiffies(slice_ms) as isize,
+        )
+    };
+    match ret {
+        r if r < 0 => Err(Error::from_errno(r as i32)),
+        0 => Err(EAGAIN),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// The kernel's always-signaled stub fence (`dma_fence_get_stub`), for an out-sync with no

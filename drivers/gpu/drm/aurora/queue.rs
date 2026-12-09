@@ -3222,15 +3222,17 @@ impl Queue {
             }
         }
 
-        /* Wait on input fences before taking the queue lock, before anything is committed. */
+        /* Bound on each wait below: in-fences, and this queue's own work (backpressure, pool
+         * growth). */
+        let wait_ms = self.wait_timeout_ms();
+        /* Wait on input fences before taking the queue lock, before anything is committed, in
+         * slices: a slow one returns EAGAIN, which drmIoctl retries (`shim::fence_wait`). */
         for f in core::iter::Iterator::chain(
             stack_wait[..stack_wait_len].iter().flatten(),
             heap_wait.iter(),
         ) {
-            shim::fence_wait(f.raw())?;
+            shim::fence_wait(f.raw(), wait_ms)?;
         }
-        /* Bound on waits for this queue's own work below (backpressure, pool growth). */
-        let wait_ms = self.wait_timeout_ms();
 
         /* Phase 2: Per-queue lock — decode all pending packets transactionally */
         let mut g = self.inner.lock();
