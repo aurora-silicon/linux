@@ -716,6 +716,12 @@ Kernel parameters
 			trust validation.
 			format: { id:<keyid> | builtin }
 
+	capture_privacy.camera=
+			[KNL] Which cameras capture_privacy.mode gates:
+			auto | on. auto: only cameras without a hardware
+			in-use light. on: every camera. Default: auto. At
+			runtime it can only go from auto to on.
+
 	capture_privacy.mode=
 			[KNL] Capture privacy policy for cameras and
 			microphones gated by a display indicator.

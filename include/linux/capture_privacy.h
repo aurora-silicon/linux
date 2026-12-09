@@ -129,6 +129,7 @@ enum capture_privacy_cover capture_privacy_cover(struct capture_privacy_handle *
 bool capture_privacy_kernel_covers(struct fwnode_handle *panel);
 bool capture_privacy_enforced(void);
 bool capture_privacy_claims(struct fwnode_handle *panel);
+bool capture_privacy_camera_gated(bool hw_light);
 #else
 static inline int capture_privacy_provider_register(struct capture_privacy_provider *p)
 {
@@ -171,6 +172,11 @@ static inline bool capture_privacy_enforced(void)
 static inline bool capture_privacy_claims(struct fwnode_handle *panel)
 {
 	return false;
+}
+
+static inline bool capture_privacy_camera_gated(bool hw_light)
+{
+	return !hw_light;
 }
 #endif
 

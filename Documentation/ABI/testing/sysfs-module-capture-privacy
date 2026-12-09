@@ -24,8 +24,8 @@ Description:
 			resume) the indicator must be confirmed again; captures
 			running then are stopped if it is not.
 		2
-			Strict, and mode and panel_off are locked until
-			reboot. The style stays switchable.
+			Strict, and mode, panel_off and camera are locked
+			until reboot. The style stays switchable.
 
 		Writes can only raise the mode (0 -> 1 -> 2); lowering it
 		fails with EPERM, and every write fails with EPERM at 2. The
@@ -61,6 +61,23 @@ Description:
 		captures that ran on across its blank. The boot default comes
 		from CONFIG_CAPTURE_PRIVACY_PANEL_OFF_CONTINUE (revoke unless
 		set) and capture_privacy.panel_off=. No effect at mode 0.
+
+What:		/sys/module/capture_privacy/parameters/camera
+Date:		December 2026
+Contact:	linux-kernel@vger.kernel.org
+Description:
+		Read/write (root). Which cameras the mode gates. "auto" (the
+		default) gates only cameras without a hardware in-use light: a
+		camera whose firmware description says it has one (the light
+		next to the lens that comes on whenever the sensor is powered)
+		is not gated, the panel shows no camera indicator for it, and
+		its capture_privacy_indicator file reads "none". "on" gates
+		every camera like one without a light. Microphones are gated
+		whatever this says. This is the one setting that opts a camera
+		with a light in. Writes can only go from "auto" to "on" (EPERM
+		otherwise), and every write fails with EPERM at mode 2; a raise
+		applies from each camera's next stream. The boot default is
+		capture_privacy.camera=. No effect at mode 0.
 
 What:		/sys/module/capture_privacy/parameters/uncovered
 Date:		December 2026

@@ -313,6 +313,24 @@ static void cp_panel_off_raise_only(struct kunit *test)
 			-EINVAL);
 }
 
+/* camera: a camera with its own light is gated only once opted in; auto -> on only. */
+static void cp_camera_light_opt_in(struct kunit *test)
+{
+	KUNIT_EXPECT_TRUE(test, cp_camera_gated(CP_CAMERA_AUTO, false));
+	KUNIT_EXPECT_FALSE(test, cp_camera_gated(CP_CAMERA_AUTO, true));
+	KUNIT_EXPECT_TRUE(test, cp_camera_gated(CP_CAMERA_ON, false));
+	KUNIT_EXPECT_TRUE(test, cp_camera_gated(CP_CAMERA_ON, true));
+
+	KUNIT_EXPECT_EQ(test, cp_camera_change(CP_MODE_STRICT, CP_CAMERA_AUTO, CP_CAMERA_ON), 0);
+	KUNIT_EXPECT_EQ(test, cp_camera_change(CP_MODE_OFF, CP_CAMERA_AUTO, CP_CAMERA_ON), 0);
+	KUNIT_EXPECT_EQ(test, cp_camera_change(CP_MODE_STRICT, CP_CAMERA_ON, CP_CAMERA_AUTO),
+			-EPERM);
+	KUNIT_EXPECT_EQ(test, cp_camera_change(CP_MODE_STRICT, CP_CAMERA_ON, CP_CAMERA_ON), 0);
+	KUNIT_EXPECT_EQ(test, cp_camera_change(CP_MODE_LOCKED, CP_CAMERA_AUTO, CP_CAMERA_ON),
+			-EPERM);
+	KUNIT_EXPECT_EQ(test, cp_camera_change(CP_MODE_STRICT, CP_CAMERA_AUTO, 2), -EINVAL);
+}
+
 /* Raised to revoke while dark: what ran on across the blank stops, the rest stays. */
 static void cp_panel_off_raised_revokes_continued(struct kunit *test)
 {
@@ -417,6 +435,7 @@ static struct kunit_case cp_sm_cases[] = {
 	KUNIT_CASE(cp_desktop_cover_to_kernel),
 	KUNIT_CASE(cp_mode_raise_only),
 	KUNIT_CASE(cp_panel_off_raise_only),
+	KUNIT_CASE(cp_camera_light_opt_in),
 	KUNIT_CASE(cp_panel_off_raised_revokes_continued),
 	KUNIT_CASE(cp_ready_clears_continued),
 	KUNIT_CASE(cp_uncovered_revokes_kernel_covered),

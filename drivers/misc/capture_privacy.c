@@ -64,6 +64,7 @@ static int cp_dx_pt, cp_dy_pt;
 
 static int cp_panel_off = IS_ENABLED(CONFIG_CAPTURE_PRIVACY_PANEL_OFF_CONTINUE) ?
 			  CP_PANEL_OFF_CONTINUE : CP_PANEL_OFF_REVOKE;
+static int cp_camera = CP_CAMERA_AUTO;
 
 struct cp_panel {
 	struct list_head node;
@@ -816,6 +817,17 @@ bool capture_privacy_claims(struct fwnode_handle *fwnode)
 }
 EXPORT_SYMBOL_GPL(capture_privacy_claims);
 
+/*
+ * Whether a camera is gated at all: cameras with their own hardware in-use
+ * light only when capture_privacy.camera=on. Read at each stream start, so a
+ * raise applies from the next stream.
+ */
+bool capture_privacy_camera_gated(bool hw_light)
+{
+	return cp_camera_gated(READ_ONCE(cp_camera), hw_light);
+}
+EXPORT_SYMBOL_GPL(capture_privacy_camera_gated);
+
 /* ---- policy knobs ---- */
 
 static int cp_mode_set(const char *val, const struct kernel_param *kp)
@@ -1030,6 +1042,43 @@ static const struct kernel_param_ops cp_panel_off_ops = {
 module_param_cb(panel_off, &cp_panel_off_ops, &cp_panel_off, 0644);
 MODULE_PARM_DESC(panel_off, "revoke or continue running captures when the panel goes dark; raise only");
 
+static const char * const cp_camera_names[] = {
+	[CP_CAMERA_AUTO] = "auto",
+	[CP_CAMERA_ON] = "on",
+};
+
+static int cp_camera_set(const char *val, const struct kernel_param *kp)
+{
+	int want = sysfs_match_string(cp_camera_names, val);
+	int ret;
+
+	if (want < 0)
+		return -EINVAL;
+	if (system_state == SYSTEM_BOOTING) {
+		cp_camera = want;
+		return 0;
+	}
+	guard(mutex)(&cp_lock);
+	ret = cp_camera_change(cp_mode, cp_camera, want);
+	if (ret || want == cp_camera)
+		return ret;
+	WRITE_ONCE(cp_camera, want);
+	pr_info("cameras with an in-use light are gated too from their next stream\n");
+	return 0;
+}
+
+static int cp_camera_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%s\n", cp_camera_names[READ_ONCE(cp_camera)]);
+}
+
+static const struct kernel_param_ops cp_camera_ops = {
+	.set = cp_camera_set,
+	.get = cp_camera_get,
+};
+module_param_cb(camera, &cp_camera_ops, &cp_camera, 0644);
+MODULE_PARM_DESC(camera, "auto: gate only cameras without an in-use light; on: every camera; raise only");
+
 static int cp_uncovered_get(char *buf, const struct kernel_param *kp)
 {
 	return sysfs_emit(buf, "%d\n", atomic_read(&cp_uncovered));
@@ -1062,10 +1111,11 @@ static int __init capture_privacy_init(void)
 		else
 			cp_mode = CP_MODE_OFF;
 	}
-	pr_info("mode %d (%s), style %s, panel off: %s\n", cp_mode,
+	pr_info("mode %d (%s), style %s, panel off: %s, camera: %s\n", cp_mode,
 		cp_mode == CP_MODE_OFF ? "off: desktops show their own indicator" :
 		cp_mode == CP_MODE_STRICT ? "strict" : "strict, locked",
-		cp_style_names[cp_style], cp_panel_off_names[cp_panel_off]);
+		cp_style_names[cp_style], cp_panel_off_names[cp_panel_off],
+		cp_camera_names[cp_camera]);
 	return 0;
 }
 core_initcall(capture_privacy_init);

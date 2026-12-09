@@ -342,4 +342,32 @@ static inline int cp_panel_off_change(enum cp_mode mode, enum cp_panel_off cur, 
 	return 0;
 }
 
+/*
+ * Cameras with their own hardware in-use light (the green LED next to the
+ * lens) need no indicator on the panel: the light already shows capture.
+ * They are gated only when the user opted in (capture_privacy.camera=on).
+ * Cameras without one are always gated. Microphones have no such light.
+ */
+enum cp_camera {
+	CP_CAMERA_AUTO = 0,
+	/* Every camera, light or not. Only ever raised to this at runtime. */
+	CP_CAMERA_ON = 1,
+};
+
+static inline bool cp_camera_gated(enum cp_camera setting, bool hw_light)
+{
+	return !hw_light || setting == CP_CAMERA_ON;
+}
+
+static inline int cp_camera_change(enum cp_mode mode, enum cp_camera cur, long want)
+{
+	if (want < CP_CAMERA_AUTO || want > CP_CAMERA_ON)
+		return -EINVAL;
+	if (mode == CP_MODE_LOCKED)
+		return -EPERM;
+	if (want < cur)
+		return -EPERM;
+	return 0;
+}
+
 #endif /* CAPTURE_PRIVACY_SM_H */
