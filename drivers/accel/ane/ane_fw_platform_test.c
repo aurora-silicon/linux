@@ -401,6 +401,12 @@ static void ane_t8152_platform_test(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, p->next_build->next_build);
 	KUNIT_EXPECT_NOT_NULL(test, p->next_build->text_code_pin);
 	KUNIT_EXPECT_NULL(test, p->next_build->text_pin);
+	/* 26B7124 (J804, J833ct) shares 26B123's layout, with its own code pin */
+	KUNIT_ASSERT_NOT_NULL(test, p->next_build->text_code_pin_alt);
+	KUNIT_EXPECT_NE(test, memcmp(p->next_build->text_code_pin,
+				     p->next_build->text_code_pin_alt,
+				     SHA256_DIGEST_SIZE), 0);
+	KUNIT_EXPECT_NULL(test, p->text_code_pin_alt);
 	KUNIT_EXPECT_LT(test, (u64)p->next_build->text_env[0].offset +
 			p->next_build->text_env[0].size,
 			(u64)p->next_build->text_env[1].offset + 1);

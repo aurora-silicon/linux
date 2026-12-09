@@ -60,6 +60,82 @@ that must fail.
   same slots as the M1 (G13G). The SoC windows (`Physical`) are not bound
   yet.
 
+- `gpu-struct-check.py`: `drivers/gpu/drm/asahi/gpu-initdata-fields.json`
+  (per firmware build, GPU and init-data object, the fields the macOS GPU
+  driver stores to when it builds the init data, from the restore image's
+  kernelcache) against the root and main-configuration encoders in
+  `g18/fw/initdata.rs` for each profile with facts: J700 G17P (25G83), J813
+  G17G (25G76), J873 G18G (26A428, 26B123). Every constant-addressed driver write of that
+  profile must lie inside fields the builder writes in the same role; the
+  field the driver leaves zero must be unwritten; each root size must end at
+  its role's last field (G18G roots are 0xc8 for both roles, so the primary
+  root only has to hold its fields). Writes the builder makes through computed addresses (channel table,
+  control ring) or that were measured at handoff are listed with a reason and
+  fail the check if the facts start to cover them. A new encoder write must
+  be classified. The hardware-data object and region C ('hw_objects': direct
+  stores, register-indexed array starts, and offsets the builder hands to a
+  callee that fills them) are checked from the HW table: a field must start
+  at the driver's offset and hold its width; per-entry tables and ladders
+  filled in loops must start where the builder starts an array or a filled
+  range; firmware-owned words the driver leaves zero must be unwritten. Every
+  constant offset in encode_hw_data and encode_g18g_26a428_hw_data must be
+  in HW. Primary status B, which the firmware and the macOS driver share at
+  run time, is checked by access: the macOS driver must load or store exactly
+  at the driver's offset with the same width (FW-control state/ring, config
+  header, link word/pointer, the G18G recovery epoch/state/host/command/
+  reason/detail). The G18G policy pointers are checked as fields, for 26B123
+  after the driver's G18G_26B123_POLICY_BANDS; the G18G status config link
+  word/pointer by access, for 26B123 after G18G_26B123_STATUS_CONFIG_BANDS.
+  Every 26A428 scalar field of both objects below the last band must move
+  onto a 26B123 field of the same size, which proves the band tables.
+  The FastDie controller offsets are checked as fields of the G17 policy
+  block (fw+0x2d8 on 25G83) and status config (fw+0xcd8). ALLOC lists size
+  constants that must equal an entry of a generated allocation table (the
+  M5 25G76 hardware-data, status config and AON PTD sizes; the J700 status
+  config offset, which follows status B). COPIES: every constant of
+  `m5/initdata.rs` and `g17/fw/m5/initdata.rs` that has the name of a proven
+  constant must equal it (58 copies, MAIN_SECONDARY_KIND among them).
+
+- `gpu-struct-layout-check.py`: the G17 table-model firmware structs against
+  `gpu-initdata-fields.json`. It computes each struct's repr(C) layout from
+  the Rust definition: HwData25G83 at the 25G83 hardware data,
+  AuxPerfTable at both of its places in it, and RegisterTable at +0x640 of the
+  26A428 and 26B123 hardware data (filled by the builder in a 60-entry loop). Every scalar field must be a builder
+  field, array start or callee-filled offset. The exceptions are unk_* fields
+  inside stored bytes and the listed unwritten or not-built fields (each with a
+  reason). RegionCPrefix: every legacy (25G83, 25G76) region C field must land,
+  after the driver's +4 split at +0x38, on a G18G (26A428, 26B123) builder field,
+  apart from two listed drops; the three words it writes must be G18G fields.
+
+- `gpu-g14-records-check.py`: `drivers/gpu/drm/asahi/gpu-g14-stream-records.json`
+  (per build, the StartCompute, Timestamp and FinishCompute records the macOS
+  GPU driver writes into a G14G compute stream: opcode, cursor advance and
+  stored fields, from the restore image's kernelcache) against
+  `g14_v27_2_abi.rs`: the StartCompute/FinishCompute opcodes, the three record
+  sizes, the G14G StartCompute word constants, and every literal-offset write
+  encode_compute makes into the Timestamp and FinishCompute records. The same
+  facts hold the StartVertex/FinalizeVertex and StartFragment/FinalizeFragment
+  records; against `g14_v27_2_render.rs` and `RENDER_G14G` the check proves the
+  opcodes encode_vertex/encode_fragment store, the Start record sizes
+  (`start_bytes`), FINALIZE_VERTEX_RECORD/FINALIZE_FRAGMENT_RECORD, and every
+  literal-offset write into those four records. Timestamp (3, 0x80000003 with
+  its start flag) and the end word finishEncode stores (0x40000002, 4 bytes)
+  bind TIMESTAMP, TIMESTAMP_START, STREAM_END, WORD_OP_BYTES and the render
+  timestamp_op.
+
+- `gpu-image-check.py`: `drivers/gpu/drm/asahi/gpu-fw-images.json` (per
+  firmware build, GPU image, role and silicon revision member, the loaded
+  segments of the firmware image: offset from the first segment and size,
+  read from the image's own segment headers) against every driver block that
+  writes a firmware TEXT size: the g16 `FwLayout`s, the m3 `Layout`s and the
+  qualified `FirmwareBuild`s. TEXT size = the first segment, DATA size = the
+  span of the rest, segment VAs = `UPPER` + each offset; a two-role firmware
+  (primary then secondary) has the sums. A block that inherits fields with
+  `..BASE` is resolved, and `--list` fails on a block with a literal
+  text_size that no binding covers. The facts file also holds the builds and
+  images no driver block pins yet (13.x through 27.3 beta, G13 to G18), so a
+  new board's sizes are read from it, not measured.
+
 ## Adding a release
 
 `facts-update.py FACTS FRAGMENT` merges the facts an ingest emits for a new
@@ -104,11 +180,23 @@ table in the kernel (and an aura checkout) with its file and line, marked
 GENERATED (a generator --check binds it), COMPUTED (fwabi computes it, the
 driver still carries a hand copy), PLANNED (no stage yet, owner named) or
 CANNOT (not in a restore image, reason named). GENERATED comes from the
-generators' own bindings. For aura, these are the `fw_versions[]` rows
+generators' own bindings and from the identity constants (DCP/PMP UUIDs,
+GPU digests, AVE keys) that `ipsw-sweep-check.py` binds: the sweep computed
+exactly the tree's value from the build it names (MATCH). Per-board
+loaded-image digests only warn there, so they stay COMPUTED. For aura, these are the `fw_versions[]` rows
 whose release aura's `tools/fwabi/aura_fw_gen.py` checks against the restore
-image's iBoot string, and only while that check passes. `INVENTORY.md` is its output; rerun it after a
-table moves. `inventory-tests.py` (suite `fwabi-inventory`) fails when a
-generator binding is not seen or a rule stops matching.
+image's iBoot string, and the GPU/display handoff rows that its DCP pin and
+GPU digest checks prove, each only while that check passes. In the handoff
+files a release in a comment, a log string or a profile name is no row, and
+a switch case, a comparison or a release a profile merely admits is CANNOT
+(input `none`: behaviour, not a firmware value). `--aura` imports and runs
+that checkout's `aura_fw_gen.py`, so point it only at a checkout you trust.
+`INVENTORY.md` is its output; rerun it after a table moves. `inventory-tests.py` (suite `fwabi-inventory`) fails when a
+generator binding is not seen or a rule stops matching. `inventory.py --check INVENTORY.md` (suite
+`fwabi-inventory-current`) fails when the file differs from a fresh run: host-tests has no aura checkout, so it
+compares the kernel rows only (area, file, symbol, site count, status, note; not line numbers, which any edit above
+a table moves). With `--aura` it compares the whole file except the `Generated by` line. Regenerate with
+`inventory.py --aura <aura main checkout> --out INVENTORY.md` in the PR that changes a row.
 
 Each rule also names its input: `ipsw` (the restore image alone),
 `kdk` (also needs the build's debug kit for kext symbols) or `live` (only a
@@ -153,7 +241,12 @@ The profiles also name single power-state words (`#define T8112_PS_GFX
 to the power-controller labelled `ps_<name>` under that prefix's PMGR
 instance (`DIE_NODE()` labels included): the value must equal the node's reg,
 and a label under another instance is an error. A complete binding (T8112)
-must bind every define of its prefix. T6020's west, east and AON words are
+must bind every define of its prefix (T8112, T8122). T6030's PS and AON words
+bind to `t6030-pmgr.dtsi` except `T6030_AON_NUB_FABRIC` and `T6030_PS_GPU_AFR`,
+which have no node there; `sleep-adt-check.py` `NAMED` binds every T6030 PS
+and AON word to the J514s/J516s ADT (`T6030_PS_GPU_` = the GPU power-state
+block, ps-regs reg 44; a define belongs to the longest `NAMED` prefix). `VALUES` lists the defines that are values written
+to a word (`T8122_PS_AUTO_IDLE`, `T6030_PS_GPU_AFR_ON/_AUTO`). T6020's west, east and AON words are
 partly outside `t602x-pmgr.dtsi` (the CPU complexes and the display
 sub-blocks). `sleep-adt-check.py` `NAMED` binds every T6020/T6021 word to the
 restore-image ADT by name: the pmgr1 `devices` entry of that name gives a

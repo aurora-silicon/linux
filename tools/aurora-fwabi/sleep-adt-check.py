@@ -74,14 +74,26 @@ CPU_CORE = re.compile(r'[EP]CPU_\d+')
 T6020_BOARDS = ('j414s', 'j416s', 'j474s')
 T6021_BOARDS = ('j414c', 'j416c', 'j475c', 'j475d', 'j180d')
 T602X_PMGR = ('pmgr1,t6020', 'pmgr1,t6021')
+T6030_BOARDS = ('j514s', 'j516s')
 
 # (header under drivers/soc/apple, define prefix, ADT pmgr compatibles, ps-regs reg index, boards)
+T600X_BOARDS = ('j314s', 'j316s', 'j314c', 'j316c', 'j375c', 'j375d')
+T600X_PMGR = ('pmgr1,t6000', 'pmgr1,t6001')
+
 NAMED = [
+    # M1 Pro/Max/Ultra: the plain words on reg 0, AON_<name> on reg 1, EAST_<name> on reg 2.
+    ('sleep-t6000.h', 'T6000_PS_', T600X_PMGR, 0, T600X_BOARDS),
+    ('sleep-t6000.h', 'T6000_PS_AON_', T600X_PMGR, 1, T600X_BOARDS),
+    ('sleep-t6000.h', 'T6000_PS_EAST_', T600X_PMGR, 2, T600X_BOARDS),
     ('sleep-t6020.h', 'T6020_PS_', T602X_PMGR, 0, T6020_BOARDS + T6021_BOARDS),
     ('sleep-t6020.h', 'T6020_PSA_', T602X_PMGR, 1, T6020_BOARDS + T6021_BOARDS),
     ('sleep-t6020.h', 'T6020_PSE_', T602X_PMGR, 2, T6020_BOARDS + T6021_BOARDS),
     ('sleep-t6020.h', 'T6020_PSG_', T602X_PMGR, 44, T6020_BOARDS + T6021_BOARDS),
     ('sleep-t6020.h', 'T6021_PSS_', T602X_PMGR, 3, T6021_BOARDS),
+    ('sleep-t6030.h', 'T6030_PS_', ('pmgr1,t6030',), 0, T6030_BOARDS),
+    ('sleep-t6030.h', 'T6030_AON_', ('pmgr1,t6030',), 1, T6030_BOARDS),
+    # the GPU power-state block (ps-regs reg 44): AFR
+    ('sleep-t6030.h', 'T6030_PS_GPU_', ('pmgr1,t6030',), 44, T6030_BOARDS),
 ]
 
 # define -> ADT device name, where the define does not carry the ADT's name
@@ -169,12 +181,17 @@ def ps_names(adt, names):
 
 
 def named_defines(root):
-    """(header, define, ADT name, value, binding) for every plain hex define of a NAMED prefix."""
+    """(header, define, ADT name, value, binding) for every plain hex define of a NAMED prefix.
+    A define belongs to the longest NAMED prefix of its header; sleep-dt-check.py VALUES
+    (values written to a word, not word offsets) are skipped."""
     out = []
     for bind in NAMED:
         header, prefix = bind[0], bind[1]
         text = (root / SOC / header).read_text()
+        longer = [b[1] for b in NAMED if b[0] == header and len(b[1]) > len(prefix) and b[1].startswith(prefix)]
         for m in re.finditer(rf'^#define ({re.escape(prefix)}([A-Z0-9_]+))[ \t]+(0x[0-9a-fA-F]+)[ \t]*$', text, re.M):
+            if m[1] in _dt.VALUES or any(m[1].startswith(x) for x in longer):
+                continue
             out.append((header, m[1], ALIASES.get(m[1], m[2]), int(m[3], 16), bind))
     return out
 
