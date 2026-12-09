@@ -153,6 +153,20 @@ static const struct apple_soc_edac_range t8132_error_ranges[] = {
 	{ 29, 1, "ni9" },
 };
 
+/* From the ADT's niN-metadata and macOS's T8132 NI decoder tables */
+static const struct apple_soc_edac_ni t8132_ni[] = {
+	{ 20,  9, 0x0e00, 0x1ffdfff },	/* ni0 */
+	{ 21, 10, 0x0e00, 0x1ffdfff },	/* ni1 */
+	{ 22, 11, 0x1700, 0x1ffdfff },	/* ni2 */
+	{ 23, 12, 0x1700, 0x1ffdfff },	/* ni3 */
+	{ 24, 13, 0x1400, 0x1ffdfff },	/* ni4 */
+	{ 25, 14, 0x0d00, 0x1ffdfff },	/* ni5 */
+	{ 26, 15, 0x1700, 0x1ffdfff },	/* ni6 */
+	{ 27, 16, 0x0d00, 0x1ffdfff },	/* ni7 */
+	{ 28, 17, 0x4158, 0x1 },	/* ni8 */
+	{ 29, 18, 0x4084, 0x1 },	/* ni9 */
+};
+
 static const struct apple_soc_edac_range t8140_error_ranges[] = {
 	{ 4, 1, "pmgr" },
 	{ 5, 9, "sep" },
@@ -216,6 +230,8 @@ static const struct apple_soc_edac_hw t8122_error_hw = {
 static const struct apple_soc_edac_hw t8132_error_hw = {
 	.ranges = t8132_error_ranges,
 	.nranges = ARRAY_SIZE(t8132_error_ranges),
+	.ni = t8132_ni,
+	.nni = ARRAY_SIZE(t8132_ni),
 	.num_irqs = 34,
 };
 
