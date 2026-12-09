@@ -1141,6 +1141,12 @@ enum drm_asahi_bind_flags {
 	 * (G17 PublishedRoots and G18/T8152 is_no_peer: the PTEs are downgraded
 	 * to uncached and TLB-invalidated before unmap). Elsewhere the bind
 	 * fails with -EOPNOTSUPP.
+	 *
+	 * Where the flag is accepted, binding a userptr object
+	 * (DRM_IOCTL_ASAHI_GEM_USERPTR) or a PRIME-imported dma-buf with it
+	 * fails with -EINVAL: those pages belong to the caller's address space
+	 * or to another exporter, so the driver cannot control later CPU
+	 * writes to them.
 	 */
 	DRM_ASAHI_BIND_CACHED = (1L << 5),
 };
