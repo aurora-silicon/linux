@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /* Shared SoC resources; firmware ownership and enables need qualification. */
 
+#include <dt-bindings/spmi/spmi.h>
+
 / {
 	/*
 	 * As on T8140, the OS cannot request core power-down on T8152 (no
@@ -1137,5 +1139,38 @@
 		iommus = <&scaler0_dart 0>, <&scaler0_dart 1>;
 		/* PMGR2 clock, power and reset providers need qualification. */
 		status = "disabled";
+	};
+
+	/*
+	 * ADT /arm-io/aop-spmi0 (gen 4, AIC IRQ 609, as T8142's at 532 and
+	 * T6050's at 620). Boards whose ADT supplies the Stockholm enable line
+	 * wire enable-gpios on &stockholm and enable this bus.
+	 */
+	aop_spmi0: spmi@310914000 {
+		compatible = "apple,t8152-spmi", "apple,t8142-spmi";
+		reg = <0x3 0x10914000 0x0 0x4000>,
+		      <0x3 0x10904000 0x0 0x4000>,
+		      <0x3 0x10900000 0x0 0x4000>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+		#interrupt-cells = <2>;
+		interrupt-controller;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 609 IRQ_TYPE_LEVEL_HIGH>;
+		status = "disabled";
+
+		/*
+		 * ADT aop-spmi0/stockholm-spmi: nfccModel 96 at follower 9,
+		 * follower interrupts 224-230, as on T8142 and T6050.
+		 */
+		stockholm: nfc@9 {
+			compatible = "apple,stockholm-nci";
+			reg = <9 SPMI_USID>;
+			interrupt-parent = <&aop_spmi0>;
+			interrupts = <229 IRQ_TYPE_EDGE_RISING>,
+				     <230 IRQ_TYPE_EDGE_RISING>,
+				     <227 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "host-wake", "data-ready", "error";
+		};
 	};
 };
