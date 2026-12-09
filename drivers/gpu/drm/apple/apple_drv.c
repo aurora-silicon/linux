@@ -2926,16 +2926,16 @@ err:
 	return ret;
 }
 
-#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132)
 /*
- * The J713 loader describes the boot framebuffer only as a simple-framebuffer
- * node; its display subsystem has no "framebuffer" memory region.  Take the
- * aperture from the single available simple-framebuffer.
+ * The J713 and T8152 (J804) loaders describe the boot framebuffer only as a
+ * simple-framebuffer node; their display subsystem has no "framebuffer" memory
+ * region.  Take the aperture from the single available simple-framebuffer.
  */
 static bool apple_boot_fb_only(struct device *dev)
 {
 	return (of_device_is_compatible(dev->of_node, "apple,t8132-display-subsystem") ||
-		of_device_is_compatible(dev->of_node, "apple,t8132-display-diagnostics")) &&
+		of_device_is_compatible(dev->of_node, "apple,t8132-display-diagnostics") ||
+		of_device_is_compatible(dev->of_node, "apple,t8152-display-subsystem")) &&
 	       of_property_match_string(dev->of_node, "memory-region-names",
 					"framebuffer") < 0;
 }
@@ -2959,7 +2959,6 @@ static int apple_get_boot_fb_resource(struct device *dev, struct resource *fb_r)
 		dev_err(dev, "no boot framebuffer aperture: %d\n", ret);
 	return ret;
 }
-#endif
 
 static const struct of_device_id apple_dcp_id_tbl[] = {
 	{ .compatible = "apple,dcp" },
@@ -3248,11 +3247,9 @@ static int apple_drm_init(struct device *dev)
 	if (ret)
 		return ret;
 
-#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132)
 	if (apple_boot_fb_only(dev))
 		ret = apple_get_boot_fb_resource(dev, &fb_r);
 	else
-#endif
 		ret = apple_get_fb_resource(dev, "framebuffer", &fb_r);
 	if (ret)
 		return ret;
