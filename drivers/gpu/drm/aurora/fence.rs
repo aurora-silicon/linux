@@ -285,15 +285,22 @@ impl StampSlot {
         g.next_stamp = g.next_stamp.wrapping_add(1);
         let stamp = g.next_stamp;
         let idx = g.head & STAMP_RING_MASK;
-        g.ring[idx] = StampEntry {
-            stamp_value: stamp,
-            user_seq,
-            fence: Some(fence.clone()),
-            is_compute,
-            progress_ptr,
-            timestamps,
-        };
+        /* A retired entry can still hold timestamp vmaps (the retired list was full when it
+         * retired): release them after unlocking, since vunmap may sleep. */
+        let old = core::mem::replace(
+            &mut g.ring[idx],
+            StampEntry {
+                stamp_value: stamp,
+                user_seq,
+                fence: Some(fence.clone()),
+                is_compute,
+                progress_ptr,
+                timestamps,
+            },
+        );
         g.head = g.head.wrapping_add(1);
+        drop(g);
+        drop(old);
         Ok((fence, stamp))
     }
 

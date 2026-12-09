@@ -3070,17 +3070,9 @@ impl Queue {
             if va == 0 {
                 continue;
             }
-            if let Some((bo, off)) = self.vm.lookup_bo_at_va(va) {
-                out.push(TimestampWrite::new(bo, off)?, GFP_KERNEL)?;
-            } else if self.fw.allow_fw_event_log() {
-                pr_warn!(
-                    "drm_aurora: timestamp VA {:#x} not found in VM {} (asid={} compute={})\n",
-                    va,
-                    self.vm.id,
-                    self.vm.asid,
-                    is_compute,
-                );
-            }
+            /* A cell no mapping backs would silently never be written. */
+            let (bo, off) = self.vm.lookup_bo_at_va(va).ok_or(EINVAL)?;
+            out.push(TimestampWrite::new(bo, off)?, GFP_KERNEL)?;
         }
         if out.is_empty() {
             Ok(None)
