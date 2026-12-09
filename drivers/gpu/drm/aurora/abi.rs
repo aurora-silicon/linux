@@ -35,6 +35,30 @@ pub(crate) const EVENT_TAG_TVB_GROW: u32 = 6;
 pub(crate) const EVENT_TAG_FAULT: u32 = 7;
 pub(crate) const EVENT_TAG_CTX_KILLED: u32 = 12;
 
+/// SKSM firmware event 7 (`EVENT_TAG_FAULT`), decoded as stock g17/fw/channels.rs decodes it
+/// for G17P firmware. Stock's other type-7 layout, the 25G83 channel error, belongs to the M4
+/// Pro firmware, which no supported part runs.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SksmEvent7 {
+    /// A compute command of queue `qid` faulted and stored no completion stamp; `stamp` is the
+    /// value (`stamp * 0x100` on the wire) it would have stored.
+    ComputeFault { qid: u32, stamp: u32 },
+    /// Any other layout: logged and consumed, never acted on.
+    Unknown,
+}
+
+/// Decode event 7 from the words that follow its tag (stock `words[1..]`): the queue is
+/// `words[2]` (below 128) and the stamp `words[3]`, whose low byte must be zero.
+pub(crate) const fn decode_sksm_event7(words: &[u32]) -> SksmEvent7 {
+    if words.len() < 4 || words[2] >= 128 || (words[3] & 0xff) != 0 {
+        return SksmEvent7::Unknown;
+    }
+    SksmEvent7::ComputeFault {
+        qid: words[2],
+        stamp: words[3],
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FwAbiId {
     V26_6_2,

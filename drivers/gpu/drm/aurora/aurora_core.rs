@@ -1946,6 +1946,29 @@ mod tests {
         slot.abort_all(ECANCELED);
     }
 
+    /// Mirrors stock g17/fw/channels.rs `a_compute_fault_names_its_queue_and_stamp` and
+    /// `an_unrecognized_type_7_layout_stays_unknown` (words after the tag).
+    #[test]
+    fn test_sksm_event7_decode() {
+        use abi::SksmEvent7;
+        assert_eq!(
+            abi::decode_sksm_event7(&[1, 2, 0x39, 0x300, 0xffff_fc00, 1]),
+            SksmEvent7::ComputeFault {
+                qid: 0x39,
+                stamp: 0x300
+            }
+        );
+        assert_eq!(
+            abi::decode_sksm_event7(&[1, 2, 128, 0x300]),
+            SksmEvent7::Unknown
+        );
+        assert_eq!(
+            abi::decode_sksm_event7(&[1, 2, 9, 0x301]),
+            SksmEvent7::Unknown
+        );
+        assert_eq!(abi::decode_sksm_event7(&[1, 2]), SksmEvent7::Unknown);
+    }
+
     fn render_target(
         w: u32,
         h: u32,

@@ -1059,6 +1059,8 @@ pub(crate) struct Firmware {
     qid_ts: [AtomicU64; MAX_QIDS as usize],
     #[pin]
     killed_cookies: SpinLockIrq<KilledCookies>,
+    /// Set once the first SKSM event 7 of this boot is logged in full.
+    event7_logged: AtomicBool,
     #[pin]
     slots: SpinLockIrq<[Option<SlotEntry>; MAX_QIDS as usize]>,
     #[pin]
@@ -1227,6 +1229,7 @@ impl Firmware {
                     ring: [0u64; 64],
                     head: 0,
                 }),
+                event7_logged: AtomicBool::new(false),
                 slots <- new_spinlock_irq!([const { None }; MAX_QIDS as usize]),
                 event_lock <- new_spinlock_irq!(()),
             }),
@@ -2354,6 +2357,12 @@ impl Firmware {
                             kc.head = kc.head.wrapping_add(1);
                         }
                     }
+                } else if !self.spec.is_classic() && tag == abi::EVENT_TAG_FAULT {
+                    let mut words = [0u32; 17];
+                    for (i, w) in words.iter_mut().enumerate() {
+                        *w = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[i]));
+                    }
+                    self.sksm_event7_hardirq(&words, gpu_ts);
                 } else {
                     let w0 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[0]));
                     let w1 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[1]));
@@ -2388,31 +2397,6 @@ impl Firmware {
                             let w = self.classic_recovery_work.load(Ordering::Acquire) as usize
                                 as *mut shim::WorkCtx;
                             let _ = shim::work_queue(w);
-                        } else if tag == abi::EVENT_TAG_FAULT
-                            && !self.spec.is_m5_family()
-                            && w2 < MAX_QIDS
-                            && (w3 & 0xff) == 0
-                        {
-                            /* G17P compute fault (stock g17/fw/channels.rs decodes type 7 only
-                             * off M5, and only with a QID and a stamp-shaped `w3`). `w3` is the
-                             * stamp the faulted command would have stored: earlier work retires
-                             * as done, that command fails (stock marks it guilty). */
-                            let slots = self.slots.lock();
-                            if let Some(ent) = slots[w2 as usize].as_ref() {
-                                ent.slot.note_fault_hardirq(
-                                    kernel::uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT,
-                                    faddr << 6,
-                                    ((finfo >> 9) & 0xff) as u32,
-                                    (finfo & 0xffff_ffff) as u32,
-                                    self.reset_generation(),
-                                );
-                                ent.slot.fail_hardirq(
-                                    (w3 / 0x100) as u64,
-                                    gpu_ts,
-                                    &self.completions_total,
-                                    EIO,
-                                );
-                            }
                         }
                     }
                 }
@@ -2447,6 +2431,46 @@ impl Firmware {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    /// SKSM firmware event 7 (`abi::decode_sksm_event7`). The first one of a boot is logged in
+    /// full, outside any rate limit: its payload is the evidence for this event on M5, where
+    /// stock consumes it unread. A validated compute fault blames only the named queue: its VM is
+    /// marked faulted, earlier work retires as done and the faulted command fails with EIO (stock
+    /// G17P marks it guilty). It never takes the device down.
+    fn sksm_event7_hardirq(&self, words: &[u32; 17], gpu_ts: u64) {
+        self.fault_count.fetch_add(1, Ordering::Relaxed);
+        let first = !self.event7_logged.swap(true, Ordering::AcqRel);
+        if !self.raw_dev.is_null() && (first || self.allow_fw_event_log()) {
+            // SAFETY: `raw_dev` is live for `Firmware` lifetime.
+            let dev: &kernel::device::Device =
+                unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+            let w = words;
+            dev_warn!(
+                dev,
+                "fw event 7 w=[{:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x}]\n",
+                w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12],
+                w[13], w[14], w[15], w[16],
+            );
+        }
+        if let abi::SksmEvent7::ComputeFault { qid, stamp } = abi::decode_sksm_event7(words) {
+            let slots = self.slots.lock();
+            if let Some(ent) = slots[qid as usize].as_ref() {
+                ent.slot.note_fault_hardirq(
+                    kernel::uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT,
+                    0,
+                    0,
+                    0,
+                    self.reset_generation(),
+                );
+                ent.slot.fail_hardirq(
+                    u64::from(stamp / 0x100),
+                    gpu_ts,
+                    &self.completions_total,
+                    EIO,
+                );
             }
         }
     }
