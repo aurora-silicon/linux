@@ -5,7 +5,9 @@
 Camera-light laptops delegate the on-screen microphone indicator to the
 compositor. The other AOP laptops must keep the array route and the low-power
 route where the capture PCM exists. Both classes are checked on compiled DTBs,
-including inherited properties on board variants.
+including inherited properties on board variants. A node that describes the
+low-power microphone's ring (its DART stream, `iommus`) exposes that capture
+PCM, so it needs the low-power route too.
 """
 
 import argparse
@@ -17,8 +19,6 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 DTS = "arch/arm64/boot/dts/apple"
 AUDIO = re.compile(r"apple,t\d+-aop-audio")
-# AOP generations without a low-power capture PCM: no lpai gate to describe.
-NO_LPAI = ("apple,t6050-aop-audio", "apple,t8142-aop-audio", "apple,t8152-aop-audio")
 # Board identities covered by the camera-light policy in Linux #5169.
 DESKTOP_MIC_BOARDS = {
     "apple,j293", "apple,j313", "apple,j314c", "apple,j314s", "apple,j316c",
@@ -49,6 +49,8 @@ def compile_dtb(tree, output, dtc, board, mutation):
         text += "\n&aop_audio { /delete-property/ apple,hpai-indicator; };\n"
     elif mutation == "drop-lpai" and board == "t8140-j700":
         text += "\n&aop_audio { /delete-property/ apple,lpai-indicator; };\n"
+    elif mutation == "ungated-lp-ring" and board == "t6050-k114s":
+        text += "\n&aop_audio { iommus = <&aop_dart 9>; /delete-property/ apple,lpai-indicator; };\n"
     elif mutation == "restore-led-hpai" and board == "t8132-j713":
         text += "\n&aop_audio { apple,hpai-indicator = <&dcp>; };\n"
     dtb = output / f"{board}.dtb"
@@ -107,7 +109,7 @@ def check(board, dts):
             continue
         if not hpai:
             problems.append(f"{board}: {path} lacks apple,hpai-indicator (array ungated)")
-        if not lpai and not any(c in compatible for c in NO_LPAI):
+        if not lpai and prop(body, "iommus") is not None:
             problems.append(f"{board}: {path} lacks apple,lpai-indicator (low-power mic ungated)")
     return problems
 
@@ -117,7 +119,7 @@ def main():
     parser.add_argument("--tree", type=Path, default=ROOT)
     parser.add_argument("--dtc", required=True)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--mutation", choices=("drop-hpai", "drop-lpai", "restore-led-hpai"))
+    parser.add_argument("--mutation", choices=("drop-hpai", "drop-lpai", "ungated-lp-ring", "restore-led-hpai"))
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     tree = args.tree.resolve()
