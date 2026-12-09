@@ -1022,8 +1022,9 @@ mod tests {
                     (m.entropy == at).then_some(digest)
                 })
             };
-            // The header fields and both boot-filled sections of each role.
-            assert_eq!(image.boot_filled.len(), 8);
+            // The header fields and both boot-filled sections of each role, and on T8140 the
+            // two tunable tables after each role's records.
+            assert!(matches!(image.boot_filled.len(), 8 | 12));
             let (t, d, e, h) = (
                 image.text_size,
                 image.data_size,
