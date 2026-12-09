@@ -39,6 +39,7 @@
 
 #include "afk.h"
 #include "av.h"
+#include "cec.h"
 #include "dcp.h"
 #include "dcp-internal.h"
 #include "ibootep.h"
@@ -619,6 +620,7 @@ static void dcp_iboot_detach(struct dcp_iboot *ib)
 	WRITE_ONCE(dcp->quiescing, true);
 	cancel_delayed_work_sync(&ib->av_work);
 	dcp_iboot_kms_stop(ib);
+	dcp_cec_unregister(dcp);
 	av_audiosrv_quiesce(dcp);
 	afk_quiesce(dcp->avep);
 	afk_quiesce(dcp->ibootep);
@@ -802,6 +804,8 @@ register_kms:
 	ret = dcp_iboot_kms_init(ib);
 	if (ret)
 		return ret;
+	if (disp->hdmi || of_property_present(dev->of_node, "apple,hdmi"))
+		dcp->fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
 #if IS_ENABLED(CONFIG_DRM_APPLE_AUDIO)
 	if (hdmi_audio) {
 		ret = avep_init(dcp);
@@ -809,6 +813,13 @@ register_kms:
 			dev_warn(dev, "DP/HDMI audio init failed: %d\n", ret);
 	}
 #endif
+	if (IS_ERR_OR_NULL(dcp->avep)) {
+		ret = dcp_cec_init_avep(dcp);
+		if (ret)
+			dev_warn(dev, "HDMI CEC endpoint init failed: %d\n",
+				 ret);
+	}
+	dcp_cec_register_connector(dcp, &ib->connector);
 	if (sink) {
 		ret = dcp_iboot_set_boot_mode(ib);
 		if (ret)
