@@ -173,9 +173,14 @@ impl PgTable {
 
     fn new_inner(dev: *mut bindings::device, accounted: bool) -> Result<Self> {
         let l1_count = L1_ENTRIES;
-        let mut l2 = KVec::with_capacity(l1_count, GFP_KERNEL)?;
+        let gfp = if accounted {
+            GFP_KERNEL_ACCOUNT
+        } else {
+            GFP_KERNEL
+        };
+        let mut l2 = KVec::with_capacity(l1_count, gfp)?;
         for _ in 0..l1_count {
-            l2.push(None, GFP_KERNEL)?;
+            l2.push(None, gfp)?;
         }
         let (l1_cpu, l1_dma) = if accounted {
             shim::pt_alloc(dev).ok_or(ENOMEM)?
@@ -207,6 +212,29 @@ impl PgTable {
         };
         self.pt_pages += 1;
         Ok(pair)
+    }
+
+    /// Allocation flags for this table's bookkeeping: a client VM's is charged to the caller's
+    /// memory cgroup, like its table pages.
+    fn gfp(&self) -> kernel::alloc::Flags {
+        if self.accounted {
+            GFP_KERNEL_ACCOUNT
+        } else {
+            GFP_KERNEL
+        }
+    }
+
+    /// The per-L2 index of its L3 tables (CPU and DMA addresses, mapped-entry counts).
+    #[allow(clippy::type_complexity)]
+    fn alloc_l3_index(&self) -> Result<(KVec<*mut u64>, KVec<u64>, KVec<u16>)> {
+        let gfp = self.gfp();
+        let mut l3_cpu = KVec::new();
+        let mut l3_dma = KVec::new();
+        let mut l3_mapped = KVec::new();
+        l3_cpu.resize(PT_ENTRIES, core::ptr::null_mut(), gfp)?;
+        l3_dma.resize(PT_ENTRIES, 0, gfp)?;
+        l3_mapped.resize(PT_ENTRIES, 0, gfp)?;
+        Ok((l3_cpu, l3_dma, l3_mapped))
     }
 
     /// Take deferred empty L3 pages to free strictly AFTER TLBI completes.
@@ -243,14 +271,7 @@ impl PgTable {
         if idx >= self.l1_count {
             return Err(EINVAL);
         }
-        let mut l3_cpu = KVec::with_capacity(PT_ENTRIES, GFP_KERNEL)?;
-        let mut l3_dma = KVec::with_capacity(PT_ENTRIES, GFP_KERNEL)?;
-        let mut l3_mapped = KVec::with_capacity(PT_ENTRIES, GFP_KERNEL)?;
-        for _ in 0..PT_ENTRIES {
-            l3_cpu.push(core::ptr::null_mut(), GFP_KERNEL)?;
-            l3_dma.push(0, GFP_KERNEL)?;
-            l3_mapped.push(0, GFP_KERNEL)?;
-        }
+        let (mut l3_cpu, mut l3_dma, mut l3_mapped) = self.alloc_l3_index()?;
 
         if let Some(old) = self.l2[idx].take() {
             if migrate && !old.cpu.is_null() && old.cpu != cpu {
@@ -291,14 +312,7 @@ impl PgTable {
         if let Some(ref e) = self.l2[idx] {
             return Ok(e.dma);
         }
-        let mut l3_cpu = KVec::with_capacity(PT_ENTRIES, GFP_KERNEL)?;
-        let mut l3_dma = KVec::with_capacity(PT_ENTRIES, GFP_KERNEL)?;
-        let mut l3_mapped = KVec::with_capacity(PT_ENTRIES, GFP_KERNEL)?;
-        for _ in 0..PT_ENTRIES {
-            l3_cpu.push(core::ptr::null_mut(), GFP_KERNEL)?;
-            l3_dma.push(0, GFP_KERNEL)?;
-            l3_mapped.push(0, GFP_KERNEL)?;
-        }
+        let (l3_cpu, l3_dma, l3_mapped) = self.alloc_l3_index()?;
         let (cpu, dma) = self.alloc_pt_page()?;
         if self.clean_tables {
             shim::clean_range(cpu, PAGE_SIZE);
@@ -594,6 +608,7 @@ impl PgTable {
         let Some(end) = va.checked_add(size) else {
             return;
         };
+        let gfp = self.gfp();
         let mut cur = va;
         while cur < end {
             let l1 = ((cur >> L1_SHIFT) as usize) & (self.l1_count - 1);
@@ -608,7 +623,7 @@ impl PgTable {
             }
             if self
                 .freed_pt
-                .push((tbl.cast::<u8>(), entry.l3_dma[l2]), GFP_KERNEL)
+                .push((tbl.cast::<u8>(), entry.l3_dma[l2]), gfp)
                 .is_err()
             {
                 continue;

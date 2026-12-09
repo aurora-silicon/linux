@@ -111,6 +111,14 @@ pub(crate) const CLASSIC_RENDER_POOL_BYTES: usize = {
         + CLASSIC_RENDER_SLOTS * slot
 };
 
+/// Shmem bytes of one VM's Classic compute pool (pool, its state and list, preemption buffer and
+/// context store), charged to the device memory budget like user BOs.
+const CLASSIC_COMPUTE_VM_BYTES: usize = COMPUTE_POOL_BYTES
+    + COMPUTE_STATE_BYTES
+    + COMPUTE_LIST_BYTES
+    + COMPUTE_PREEMPT_BYTES
+    + COMPUTE_CTX_STORE_BYTES;
+
 /* Each pass slot maps pre/heap/scene/aux/list/TPC/tilemap inside its first 3.5 MiB:
  * the tilemap at +0x28_0000 is the highest object and ends the span. */
 const R_PASS_SPAN_BYTES: u64 = 0x28_0000 + CLASSIC_TILEMAP_BYTES as u64;
@@ -257,6 +265,8 @@ pub(crate) struct ClassicComputePool {
 
 /// Per-VM private Classic 27.2 compute TTB0 backing pages.
 struct VmClassicComputeState {
+    /// The pool's pages, counted against the device memory budget as user BOs are.
+    _charge: gem::MemReservation,
     _pool_bo: ARef<AuroraBo>,
     _pool_state_bo: ARef<AuroraBo>,
     _page_list_bo: ARef<AuroraBo>,
@@ -1242,6 +1252,14 @@ impl Vm {
             return Ok(());
         }
         let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
+        /* Count the pool against the same budget as user BOs before allocating any of it. */
+        let charge = ddev.registration_data_with(|reg| {
+            gem::MemReservation::try_reserve(
+                &reg.mem_bytes,
+                CLASSIC_COMPUTE_VM_BYTES as u64,
+                reg.topo.memory_limit,
+            )
+        })?;
         let pool_bo = gem::create_internal_bo(ddev, COMPUTE_POOL_BYTES, false)?;
         let pool_state_bo = gem::create_internal_bo(ddev, COMPUTE_STATE_BYTES, false)?;
         let page_list_bo = gem::create_internal_bo(ddev, COMPUTE_LIST_BYTES, false)?;
@@ -1289,6 +1307,7 @@ impl Vm {
          * mapping and handing ownership to this VM. */
         let state = KBox::new(
             VmClassicComputeState {
+                _charge: charge,
                 _pool_bo: pool_bo,
                 _pool_state_bo: pool_state_bo,
                 _page_list_bo: page_list_bo,
