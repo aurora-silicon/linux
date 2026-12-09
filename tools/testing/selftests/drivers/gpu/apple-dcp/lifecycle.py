@@ -1224,8 +1224,8 @@ def converter(root):
     keep the converter powered as before. A sleep path that switches the
     GPIO itself leaves it neither on for good nor off at a connect, and the
     firmware restart after a deep sleep, which powers it up itself, queues
-    the power-down again, as do the end of a lend and the replug after a
-    firmware 27 sleep.
+    the power-down again, as do the end of a lend, the replug after a
+    firmware 27 sleep and the restart of a native 27.2 external DCP.
     """
     restart = apple_function(root, 'dcp_s2r_restart_done')
     on = 'gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 1);'
@@ -1241,6 +1241,15 @@ def converter(root):
         replug = block(sleep, 'static void dcp_v27_ext_replug(')
         assert replug_call in replug and idle in replug[replug.index(replug_call):], \
             'dcp_v27_ext_replug'
+    ext272 = root / 'drivers/gpu/drm/apple/dcp-t6030-ext272.inc'
+    native = ext272.read_text() if ext272.exists() else ''
+    reinit_call = 'dcp_fabric_hdmi_reinit(dcp, '
+    if reinit_call in native:
+        resume = block(native, 'static int dcp_ext272_resume(')
+        irq_on = 'dcp_s2r_hdmi_irq_enable(dcp);'
+        assert reinit_call in resume and irq_on in resume[resume.index(reinit_call):], \
+            'dcp_ext272_resume'
+        assert idle in resume[resume.index(irq_on):], 'dcp_ext272_resume'
     names = ('dcp_hdmi_converter_managed', 'dcp_hdmi_converter_set',
              'dcp_fabric_hdmi_converter_wake', 'dcp_fabric_hdmi_converter_idle',
              'dcp_hdmi_converter_off_work')
