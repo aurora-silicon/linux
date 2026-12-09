@@ -20,6 +20,8 @@ typedef int64_t s64;
 #define READ_ONCE(v) (v)
 #define WRITE_ONCE(v, x) ((v) = (x))
 #define EXPORT_SYMBOL_GPL(n)
+#define PM_SUSPEND_ON 0
+#define PM_SUSPEND_TO_IDLE 1
 #define PM_SUSPEND_MEM 3
 /* The MMIO mock records write order synchronously. */
 #define wmb() ((void)0)
@@ -163,6 +165,8 @@ struct apple_nhi {
 	struct device *cio_phy_dev;
 	int (*cio_phy_fn[5])(struct device *dev);
 	bool cio_t6050;
+	/* A suspend-to-idle planned to take the CIO sleep (apple_nhi_cio_pm_notify()) */
+	bool cio_s2idle;
 	struct device *cio_pcie;
 	struct device *dev;
 	struct tb *tb;
@@ -929,6 +933,31 @@ int main(void)
 	assert(!apple_pcie_cio_resume(&pc) && !darts[1].off);
 	apple_nhi_cio_complete(&nhi);
 	clean();
+	cases++;
+	/*
+	 * A suspend-to-idle keeps the link: nothing is prepared, not even the connection
+	 * manager's part, unless the NHI planned the CIO sleep for it (linux#5299). A planned
+	 * one then takes the whole CIO sleep, as a deep sleep does.
+	 */
+	setup();
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+	assert(!apple_nhi_cio_prepare(&nhi) && !nhi.cio_prepared && !tb.prepares &&
+	       !phy.prepared && !darts[0].active && !cio.native_sleep);
+	clean();
+	nhi.cio_s2idle = true;
+	assert(!apple_nhi_cio_prepare(&nhi) && nhi.cio_prepared && pc.cio_prepared);
+	assert(!apple_pcie_cio_suspend(&pc));
+	assert(!apple_nhi_cio_suspend(&nhi));
+	assert(nhi.cio_pd_suspended == 15 && phy.changed);
+	assert(!apple_nhi_cio_resume(&nhi));
+	assert(!apple_pcie_cio_resume(&pc) && resets == 1);
+	apple_nhi_cio_complete(&nhi);
+	nhi.cio_s2idle = false;
+	clean();
+	/* Outside a system sleep the port refuses a transaction of its own */
+	pm_suspend_target_state = PM_SUSPEND_ON;
+	assert(apple_pcie_tunnel_cio_prepare(&pdev.dev) == -EOPNOTSUPP && !pc.cio_prepared);
+	pm_suspend_target_state = PM_SUSPEND_MEM;
 	cases++;
 	printf("PASS %u native CIO ownership cases\n", cases);
 }

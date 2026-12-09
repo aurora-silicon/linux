@@ -2637,8 +2637,14 @@ static int dwc3_apple_pm_notify(struct notifier_block *nb, unsigned long action,
 	}
 	appledwc->sleep_phase = DWC3_APPLE_SLEEP_PREPARING;
 	appledwc->sleep_stay_stopped = stay_stopped;
-	/* A "freeze" is a suspend-to-idle with deep as the default too: the host stays. */
-	appledwc->sleep_deep = !pm_suspend_default_s2idle() && !pm_suspend_no_platform();
+	/*
+	 * A "freeze" is a suspend-to-idle with deep as the default too: the host stays. Unless
+	 * the port's router takes its CIO sleep for it, which powers the PHY down as a deep sleep
+	 * does: the host stops as for one (planned by the router's owner, whose notifier runs
+	 * ahead of this one).
+	 */
+	appledwc->sleep_deep = (!pm_suspend_default_s2idle() && !pm_suspend_no_platform()) ||
+			       apple_atcphy_cio_sleep_planned(appledwc->usb2_phy);
 	/*
 	 * A hibernation image is restored after a reboot, with the controller reset and set up
 	 * by the kernel that loaded the image, if at all: no host is kept across it. It is

@@ -68,6 +68,74 @@ static int apple_nhi_cio_router_wake(struct tb_nhi *nhi)
 	return ret;
 }
 
+/*
+ * A suspend-to-idle keeps a port's tunnels up, and with them whatever runs behind its PCIe
+ * tunnel: nothing there is reset. That is not enough for a function whose driver put it in a
+ * state that only a reset or a power cycle ends (NVIDIA's suspend without S0ix, as for S3: its
+ * resume then finds the GPU as it left it, which takes the GPU, the dock's PCIe switch and the
+ * PCIe-C port down, linux#5299). macOS has no other sleep than the CIO one for a port with a
+ * PCIe tunnel. So a suspend-to-idle takes the CIO sleep too, as a deep sleep does, on a port
+ * whose CIO sleep power-cycles the router and that has a PCIe tunnel up: the tunnel is
+ * drained and reset, and the PCIe link trains again from a cold port at the wake, which resets
+ * the dock and what is behind it. A port with no PCIe tunnel keeps its link up through the
+ * suspend-to-idle as before.
+ */
+static bool apple_nhi_cio_s2idle_wanted(struct apple_nhi *anhi)
+{
+	struct apple_cio *acio = anhi->acio;
+	struct platform_device *pcie;
+
+	if (!anhi->cio_dart || !anhi->cio_cycles)
+		return false;
+	scoped_guard(mutex, &acio->lock)
+		if (acio->removing || acio->resume_recovery_failed || !acio->current_cable_info)
+			return false;
+	scoped_guard(mutex, &acio->pcie_tunnel_lock)
+		pcie = apple_cio_find_pcie_tunnel(acio);
+	if (!pcie)
+		return false;
+	put_device(&pcie->dev);
+	return true;
+}
+
+/*
+ * PM_SUSPEND_PREPARE, ahead of the USB controllers' notifiers: a suspend-to-idle that takes the
+ * CIO sleep says so to the port's PHY, whose controller then stops its host as for a deep
+ * sleep. A "freeze" is a suspend-to-idle with deep as the default too (pm_suspend_no_platform()
+ * is already set for it). The plan ends with the sleep, refused or not.
+ */
+static int apple_nhi_cio_pm_notify(struct notifier_block *nb, unsigned long event,
+				   void *unused)
+{
+	struct apple_nhi *anhi = container_of(nb, struct apple_nhi, cio_pm_nb);
+	bool plan;
+
+	switch (event) {
+	case PM_SUSPEND_PREPARE:
+		plan = pm_suspend_no_platform() && apple_nhi_cio_s2idle_wanted(anhi);
+		break;
+	case PM_POST_SUSPEND:
+		plan = false;
+		break;
+	default:
+		return NOTIFY_DONE;
+	}
+	if (!plan && !READ_ONCE(anhi->cio_s2idle))
+		return NOTIFY_DONE;
+	WRITE_ONCE(anhi->cio_s2idle, plan);
+	apple_atcphy_cio_sleep_plan(anhi->cio_phy, plan);
+	if (plan)
+		dev_info(anhi->dev, "suspend-to-idle with a PCIe tunnel up: the port takes its CIO sleep, as for a deep sleep\n");
+	return NOTIFY_DONE;
+}
+
+static void apple_nhi_cio_pm_unregister(void *data)
+{
+	struct apple_nhi *anhi = data;
+
+	unregister_pm_notifier(&anhi->cio_pm_nb);
+}
+
 static int apple_nhi_cio_bind_owner(struct apple_nhi *anhi)
 {
 	struct of_phandle_args args;
@@ -94,7 +162,14 @@ static int apple_nhi_cio_bind_owner(struct apple_nhi *anhi)
 	anhi->cio_phy = phy;
 	anhi->ops.router_sleep = apple_nhi_cio_router_sleep;
 	anhi->ops.router_wake = apple_nhi_cio_router_wake;
-	return 0;
+	anhi->cio_cycles = true;
+	/* Ahead of the USB controllers' default-priority notifiers, see above. */
+	anhi->cio_pm_nb.notifier_call = apple_nhi_cio_pm_notify;
+	anhi->cio_pm_nb.priority = 120;
+	ret = register_pm_notifier(&anhi->cio_pm_nb);
+	if (ret)
+		return ret;
+	return devm_add_action_or_reset(anhi->dev, apple_nhi_cio_pm_unregister, anhi);
 }
 
 /*
@@ -493,7 +568,10 @@ static int apple_nhi_cio_prepare(struct apple_nhi *anhi)
 	struct platform_device *pcie;
 	int ret, release;
 
-	if (!anhi->cio_dart || pm_suspend_target_state != PM_SUSPEND_MEM)
+	/* Every deep sleep, and a suspend-to-idle planned to take it: apple_nhi_cio_pm_notify() */
+	if (!anhi->cio_dart ||
+	    (pm_suspend_target_state != PM_SUSPEND_MEM &&
+	     (pm_suspend_target_state != PM_SUSPEND_TO_IDLE || !READ_ONCE(anhi->cio_s2idle))))
 		return 0;
 	scoped_guard(mutex, &acio->lock) {
 		if (!acio->rtk || !acio->current_cable_info || acio->removing ||

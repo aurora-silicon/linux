@@ -60,7 +60,7 @@ struct tb_tunnel { int unused; };
 struct device { void *data; };
 struct apple_cio { bool resume_had_peer, pcie_resume_expected, pcie_tunnel_requested,
  pcie_pm_prepared; int pcie_tunnel_lock; };
-struct apple_nhi { struct tb *tb; struct apple_cio *acio; void *cio_dart; };
+struct apple_nhi { struct tb *tb; struct apple_cio *acio; void *cio_dart; bool cio_s2idle; };
 static struct tb_cm cm;
 static struct tb tb;
 static struct tb_nhi nhi;
@@ -161,12 +161,18 @@ int main(void)
    assert(tb_locks==optional && pc_locks==1); cases++;
   }
  }
- /* The J713's native deep sleep power-cycles the router: it expects the tunnel back. */
+ /*
+  * The J713's native deep sleep power-cycles the router: it expects the tunnel back. So
+  * does a suspend-to-idle planned to take that CIO sleep (linux#5299); an unplanned one
+  * keeps the link and expects nothing.
+  */
  for (unsigned deep=0;deep<2;deep++) {
-  setup(); anhi.cio_dart=&anhi; acio.pcie_tunnel_requested=true;
-  pm_suspend_target_state=deep ? PM_SUSPEND_MEM : PM_SUSPEND_TO_IDLE;
-  assert(!apple_nhi_prepare(&dev) && acio.pcie_pm_prepared);
-  assert(acio.pcie_resume_expected==!!deep); cases++;
+  for (unsigned planned=0;planned<2;planned++) {
+   setup(); anhi.cio_dart=&anhi; acio.pcie_tunnel_requested=true; anhi.cio_s2idle=planned;
+   pm_suspend_target_state=deep ? PM_SUSPEND_MEM : PM_SUSPEND_TO_IDLE;
+   assert(!apple_nhi_prepare(&dev) && acio.pcie_pm_prepared);
+   assert(acio.pcie_resume_expected==(deep || planned)); cases++;
+  }
  }
  /* No sleep drops an expectation an earlier one left unresolved. */
  for (unsigned optional=0;optional<2;optional++) {
@@ -218,8 +224,9 @@ MUTATIONS = {
     'skip-pcie-prepare': ('acio->pcie_pm_prepared = true;', 'acio->pcie_pm_prepared = false;'),
     'lose-prior-pcie-expectation': ('acio->pcie_resume_expected |=', 'acio->pcie_resume_expected ='),
     'expect-from-every-sleep': ('if (cycles)', 'if (cycles || true)'),
-    'native-sleep-unexpected': ('(anhi->cio_dart && pm_suspend_target_state == PM_SUSPEND_MEM)',
-                                'false'),
+    'native-sleep-unexpected': ('(anhi->cio_dart && (pm_suspend_target_state == PM_SUSPEND_MEM ||',
+                                '(false && (pm_suspend_target_state == PM_SUSPEND_MEM ||'),
+    'planned-s2idle-unexpected': ('READ_ONCE(anhi->cio_s2idle))', 'false)'),
     'keep-expectation-on-failure': ('acio->pcie_resume_expected = expected;', '(void)expected;'),
     'stock-resume-defers': ('tb_resume_cleanup(tb);\n\ttb_restore_children(tb->root_switch);',
                             'tcm->resume_cleanup_pending = true;\n\ttb_restore_children(tb->root_switch);'),

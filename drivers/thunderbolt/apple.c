@@ -1613,6 +1613,14 @@ struct apple_nhi {
 	int (*cio_phy_usb)(struct device *dev, enum apple_t6050_cio_usb step);
 	ktime_t cio_test_asleep;	/* TEST (sv6t11): the firmware's state word read asleep */
 	bool cio_t6050;
+	/*
+	 * The bound CIO sleep power-cycles the router, and so the tunnels' far ends too: it
+	 * also stands in for a suspend-to-idle with a PCIe tunnel up (see cio_s2idle).
+	 */
+	bool cio_cycles;
+	/* This suspend-to-idle takes the CIO sleep: planned at PM_SUSPEND_PREPARE */
+	bool cio_s2idle;
+	struct notifier_block cio_pm_nb;
 	struct device *cio_pcie;
 	u8 cio_pd_suspended;
 	bool cio_prepared, cio_rtk_off, cio_cycled;
@@ -3308,11 +3316,13 @@ static int apple_nhi_prepare(struct device *dev)
 	bool recovery = READ_ONCE(resume_recovery);
 	/*
 	 * Only a sleep that may cost the router its tunnels expects them back:
-	 * one with resume recovery, as before, and the J713's native deep sleep,
-	 * which power-cycles the router.
+	 * one with resume recovery, as before, and the native CIO sleep, which
+	 * power-cycles the router: every deep sleep, and a suspend-to-idle planned
+	 * to take it.
 	 */
 	bool cycles = recovery ||
-		      (anhi->cio_dart && pm_suspend_target_state == PM_SUSPEND_MEM);
+		      (anhi->cio_dart && (pm_suspend_target_state == PM_SUSPEND_MEM ||
+					  READ_ONCE(anhi->cio_s2idle)));
 	bool expected;
 	int ret;
 
