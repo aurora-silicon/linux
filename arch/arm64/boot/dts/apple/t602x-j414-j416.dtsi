@@ -556,6 +556,7 @@
 
 &isp {
 	apple,platform-id = <7>;
+	apple,camera-indicator = <&dcp>;
 	/delete-node/ sensor-presets; /* Override j31[46] below */
 };
 

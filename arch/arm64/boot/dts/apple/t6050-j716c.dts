@@ -320,9 +320,6 @@
 
 #include "t6050-isp.dtsi"
 
-&isp0 {
-	/delete-property/ apple,camera-indicator;
-};
 #include "t6050-j716c-gpu-panel.dtsi"
 
 #include "t6050-j716c-display.dtsi"

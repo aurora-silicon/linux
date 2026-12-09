@@ -339,6 +339,7 @@
 #include "isp-imx248.dtsi"
 
 &isp {
+	apple,camera-indicator = <&dcp>;
 	apple,platform-id = <1>;
 };
 
