@@ -314,7 +314,6 @@
 
 &isp {
 	apple,platform-id = <4>;
-	apple,camera-indicator = <&dcp>;
 };
 
 /* Touch ID; its data-ready line (AP GPIO 199) is left out, so it polls. */
