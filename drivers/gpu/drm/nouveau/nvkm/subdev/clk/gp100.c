@@ -2514,7 +2514,8 @@ gp100_clk_fini(struct nvkm_clk *base)
 	mutex_unlock(&clk->lock);
 	if (!gp100_clk_device_lost(base)) {
 		gp100_clk_restore_boot(clk);
-		if (device->fb && device->fb->ram)
+		if (device->fb && device->fb->ram &&
+		    gp100_ram_idle_park_supported(device->fb->ram))
 			gp100_ram_force_boot_mclk(device->fb->ram);
 	}
 }
