@@ -63,6 +63,7 @@ mod replay;
 mod reports;
 mod runtime;
 mod sleep;
+mod slc;
 pub(crate) mod stats;
 pub(crate) mod status;
 mod teardown;

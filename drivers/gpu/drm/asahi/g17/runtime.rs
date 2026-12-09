@@ -5556,8 +5556,9 @@ impl super::Firmware {
             .filter_map(|entry| entry.queue.as_deref_mut())
         {
             let busy = !queue.channel_free();
-            queue.recycle_killed()?;
-            queue.recycle_quarantined_idle()?;
+            if queue.recycle_killed()? || queue.recycle_quarantined_idle()? {
+                queue.retain_ring_until_stop(&self.pool);
+            }
             if deferred.vacated_room() {
                 let park_room = self.queues.parked.len() < compute::MAX_PARKED;
                 if let Some(mut vacated) = queue.take_recycled_ring(withheld, park_room) {
