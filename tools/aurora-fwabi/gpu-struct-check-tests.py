@@ -28,6 +28,7 @@ import importlib.util
 import json
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -90,6 +91,11 @@ DRIVER_MUTATIONS = {
                                           '    put_u64(out, MAIN_REPEATED_1, repeated);\n'
                                           '    put_u64(out, MAIN_REPEATED_1 + 0x8, repeated);\n', 1),
 }
+# (file under drivers/gpu/drm/asahi, old text, new text): a copy that drifts from the proven value.
+COPY_MUTATIONS = {
+    'copy-m5': ('m5/initdata.rs', 'const MAIN_SECONDARY_KIND: usize = 0x300;', 'const MAIN_SECONDARY_KIND: usize = 0x304;'),
+    'copy-g17': ('g17/fw/m5/initdata.rs', 'const MAIN_SECONDARY_KIND: usize = 0x300;', 'const MAIN_SECONDARY_KIND: usize = 0x308;'),
+}
 TABLE_MUTATIONS = {
     'table-wrong-role': lambda: chk.WRITES.__setitem__(
         next(i for i, w in enumerate(chk.WRITES) if w[1] == 'MAIN_BUNDLE_VIEWS'),
@@ -99,7 +105,7 @@ TABLE_MUTATIONS = {
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--mutation', choices=sorted(FACT_MUTATIONS | DRIVER_MUTATIONS | TABLE_MUTATIONS))
+    ap.add_argument('--mutation', choices=sorted(FACT_MUTATIONS | DRIVER_MUTATIONS | TABLE_MUTATIONS | COPY_MUTATIONS))
     a = ap.parse_args()
     facts = json.loads(chk.FACTS.read_text())
     text = chk.SOURCE.read_text()
@@ -112,6 +118,19 @@ def main():
         text = new
     if a.mutation in TABLE_MUTATIONS:
         TABLE_MUTATIONS[a.mutation]()
+    tmp = None
+    if a.mutation in COPY_MUTATIONS:
+        f, old, new = COPY_MUTATIONS[a.mutation]
+        tmp = tempfile.TemporaryDirectory()
+        for name in chk.COPY_FILES:
+            dst = Path(tmp.name) / name
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            src = (chk.COPIES_STEM / name).read_text()
+            if name == f:
+                assert src.count(old) == 1, f'mutation {a.mutation} did not apply'
+                src = src.replace(old, new)
+            dst.write_text(src)
+        chk.COPIES_STEM = Path(tmp.name)
     errors, notes = chk.check(text, facts)
     print('\n'.join(errors))
     assert not errors, 'the G17P init-data layout differs from the builder fields'
@@ -132,6 +151,9 @@ def main():
     assert ('g18/fw/initdata.rs', 'G18G_26A428_STATUS_CONFIG_LINK_PTR') in chk.BINDINGS
     assert ('g18/fw/initdata.rs', 'FASTDIE_LIVE_KI_DT') in chk.BINDINGS
     assert ('g18/fw/initdata.rs', 'M5_25G76_HW_DATA_SIZE') in chk.BINDINGS
+    assert ('m5/initdata.rs', 'MAIN_SECONDARY_KIND') in chk.BINDINGS
+    assert ('g17/fw/m5/initdata.rs', 'MAIN_SECONDARY_KIND') in chk.BINDINGS
+    assert len(chk.copies(text)) >= 58, f'only {len(chk.copies(text))} copies found'
     print(f'PASS: {len(writes)} classified encoder writes; {len(chk.BINDINGS)} G17P/G18G layout constants bound')
     return 0
 
