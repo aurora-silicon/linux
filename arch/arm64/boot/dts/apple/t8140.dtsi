@@ -467,6 +467,18 @@
 			status = "disabled";
 		};
 
+		/*
+		 * The primary's and the secondary's __TEXT, which iBoot loads
+		 * back to back. The loader fills reg with their span and enables
+		 * it; the GPU driver identifies the firmware build from it. Left
+		 * disabled, the driver admits only the 26.6.2 build, unmeasured.
+		 */
+		gpu_fw_text: fw-text {
+			reg = <0 0 0 0>;
+			no-map;
+			status = "disabled";
+		};
+
 		/* Only reserved: the GPU node does not reference it */
 		uat_l2_pagetables: uat-l2-pagetables {
 			reg = <0 0 0 0>;
@@ -1516,9 +1528,9 @@
 			mboxes = <&gfx_mbox>, <&gfx1_mbox>;
 			power-domains = <&ps_gfx>;
 			memory-region = <&uat_ttbs>, <&uat_pagetables>,
-					<&uat_handoff>, <&gpu_fw_data>;
+					<&uat_handoff>, <&gpu_fw_data>, <&gpu_fw_text>;
 			memory-region-names = "ttbs", "pagetables", "handoff",
-					      "fw-data";
+					      "fw-data", "fw-text";
 			operating-points-v2 = <&gpu_opp>;
 			apple,clpc = <&clpc>;
 			apple,pmp-report-entry = <&pmp_report_gfx>;

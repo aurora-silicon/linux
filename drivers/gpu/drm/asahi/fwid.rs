@@ -975,11 +975,18 @@ mod tests {
     #[test]
     fn t8140_identifies_current_and_26b123_graphs() {
         use crate::g17::fw::m5::initdata::RootProfile;
-        let crate::g17::fw::variant::Firmware::Identified(builds) =
+        let crate::g17::fw::variant::Firmware::IdentifiedOrUnmeasured { builds, unmeasured } =
             crate::hw::t8140::CONFIG.firmware
         else {
             panic!("T8140 must identify its loaded firmware");
         };
+        // Only the 25G83 build may run unmeasured, with the configuration it always had.
+        assert_eq!(unmeasured.os_version, [26, 6, 2]);
+        assert!(unmeasured.config.is_none());
+        assert_eq!(
+            unmeasured.images[0].text_sha256,
+            builds[1].images[0].text_sha256
+        );
         assert_eq!(builds.len(), 2);
         assert_eq!(builds[0].os_version, [27, 2, 0]);
         assert_eq!(builds[1].os_version, [26, 6, 2]);

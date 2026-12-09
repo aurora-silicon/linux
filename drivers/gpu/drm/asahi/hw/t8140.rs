@@ -12,7 +12,11 @@ use crate::hw::{GpuGen, GpuVariant};
 
 /// Static configuration of the T8140 GPU. The exact loaded firmware selects the graph below.
 pub(crate) const CONFIG: Config = Config {
-    firmware: crate::g17::fw::variant::Firmware::Identified(&BUILDS),
+    // Loaders before the J700 fw-text region kept running the 25G83 image unidentified.
+    firmware: crate::g17::fw::variant::Firmware::IdentifiedOrUnmeasured {
+        builds: &BUILDS,
+        unmeasured: &BUILD_25G83,
+    },
     ..BASE
 };
 
