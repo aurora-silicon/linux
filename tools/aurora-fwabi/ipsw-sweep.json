@@ -1024,6 +1024,7 @@
   "ABI_ALLOCATION_SIZES_26B123_M5",
   "COMMON26B123_INITDATA_VERSION_WORD",
   "COMMON26_INITDATA_VERSION_WORD",
+  "G17P26B123_INITDATA_VERSION_WORD",
   "G18G_26A428_INITDATA_VERSION_WORD",
   "G18G_26B123_INITDATA_VERSION_WORD",
   "INITDATA_VERSION_WORD",
@@ -1723,6 +1724,27 @@
    "kind": "gpu-sha256",
    "name": "26C5035r for T6050 G17C, primary then secondary",
    "value": "543f7cf9bda372d9bc24b34013b05854409eced9f8019334f509ce6472c9e912",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
+    "25G83"
+   ],
+   "file": "drivers/gpu/drm/asahi/hw/t8140.rs",
+   "kind": "gpu-sha256",
+   "name": "25G83 for T8140 G17P, primary then secondary",
+   "value": "c88c3f2872d5fc12355f421486d0db9de0888765abe9620d2887179f67989206",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
+    "26B123",
+    "26B131"
+   ],
+   "file": "drivers/gpu/drm/asahi/hw/t8140.rs",
+   "kind": "gpu-sha256",
+   "name": "26B123 for T8140 G17P, primary then secondary",
+   "value": "fdecca8b92358d89136f69da5e90e5bde50a6478f647456c79ac4784685a36e1",
    "verdict": "MATCH"
   },
   {
