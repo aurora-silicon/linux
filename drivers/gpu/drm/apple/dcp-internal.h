@@ -210,8 +210,8 @@ struct dcp_channel {
 	 */
 	bool command[DCP_MAX_CALL_DEPTH];
 	/*
-	 * Callback records are copied out of the shared buffer once, into
-	 * @cb_shadow at the same offset, and handled only from that copy: the
+	 * Callback records are copied once into a private slot in @cb_shadow
+	 * for their call depth and handled only from that copy: the
 	 * firmware can rewrite shared memory at any time. A callback's reply
 	 * is built in the copy and written back once, to @cb_reply (in the
 	 * shared record), when the callback is acked. NULL for command frames.
@@ -1674,6 +1674,8 @@ struct apple_dcp {
 	/* Lets a test answer IOMFB method calls in place of the firmware. */
 	void (*test_push)(struct apple_dcp *dcp, const struct dcp_method_entry *call,
 			  dcp_callback_t cb, void *cookie);
+#endif
+#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST) || IS_ENABLED(CONFIG_DRM_APPLE_PARSER_KUNIT_TEST)
 	/* Lets a test intercept or fail mailbox sends in dcp_send_message_ret(). */
 	int (*test_send)(struct apple_dcp *dcp, u8 endpoint, u64 message);
 #endif
