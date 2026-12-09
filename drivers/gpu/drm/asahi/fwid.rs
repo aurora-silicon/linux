@@ -520,12 +520,55 @@ mod tests {
         ];
         for (i, digest) in digests.into_iter().enumerate() {
             let found = measured(build.images, 0x138000, &[[0x59839, 0x5991c]], digest).unwrap();
-            assert!(core::ptr::eq(found, &build.images[i]));
+            // images[0] is the boot-filled rule entry; the per-board digests follow it.
+            assert!(core::ptr::eq(found, &build.images[i + 1]));
             assert!(measured(build.images, 0x13c000, &[[0x59839, 0x5991c]], digest).is_none());
             assert!(measured(build.images, 0x138000, &[[0x5c8df, 0x5c9c2]], digest).is_none());
             assert!(lookup(build.images, 0x60001, 0x138000, |_| Some(digest)).is_none());
         }
         assert!(measured(build.images, 0x138000, &[[0x59839, 0x5991c]], [0; 32]).is_none());
+    }
+
+    #[test]
+    fn t6040_25g83_zeroes_what_iboot_fills() {
+        let crate::g17::fw::variant::Firmware::Identified(builds) =
+            crate::hw::t6040::CONFIG.firmware
+        else {
+            panic!("T6040 must identify its loaded firmware");
+        };
+        let images = builds
+            .iter()
+            .find(|b| b.os_version == [26, 6, 2])
+            .unwrap()
+            .images;
+        let filled = crate::hw::t6040::BOOT_FILLED_25G83;
+        let build = &images[0];
+        assert_eq!(build.boot_filled, filled);
+        let [gkts, ecap] = build.entropy[0];
+        assert!(filled
+            .iter()
+            .all(|&(offset, len)| u64::from(offset) + u64::from(len) <= build.text_size));
+        // The header's per-boot word and DATA address, then one value per parameter record:
+        // each follows its 8-byte tag and length, back to back from the GKTS record.
+        assert_eq!(filled[..2], [(0x224, 4), (0x23c, 8)]);
+        let mut next = gkts;
+        for &(off, len) in &filled[2..filled.len() - 4] {
+            assert_eq!(off, next + 8);
+            next = off + len;
+        }
+        assert_eq!(next, 0x59839 + 0x231);
+        assert!(filled.contains(&(gkts + 8, 8)));
+        assert!(filled.contains(&(ecap + 8, 8)));
+        // Then each tunable table's count byte and body, 0x350 bytes from its header.
+        for (i, table) in [next, next + 0x350].into_iter().enumerate() {
+            let at = filled.len() - 4 + 2 * i;
+            assert_eq!(filled[at..at + 2], [(table + 3, 1), (table + 4, 0x34c)]);
+        }
+        // The rule entry's own digest resolves to it, and only on this DATA size and layout.
+        let found = measured(images, 0x138000, &[[gkts, ecap]], build.text_sha256).unwrap();
+        assert!(core::ptr::eq(found, build));
+        assert!(measured(images, 0x13c000, &[[gkts, ecap]], build.text_sha256).is_none());
+        assert!(measured(images, 0x138000, &[[0x5c8df, 0x5c9c2]], build.text_sha256).is_none());
     }
 
     #[test]

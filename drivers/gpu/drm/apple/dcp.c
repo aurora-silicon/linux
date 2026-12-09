@@ -2045,9 +2045,9 @@ VISIBLE_IF_KUNIT void dcp_swap_watchdog(struct work_struct *work)
 	if (!iomfb_retire_dropped_present_h17p(dcp))
 		return;
 
-	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP &&
-	    READ_ONCE(dcp->vrr_enabled)) {
-		WRITE_ONCE(dcp->desktop->vrr_failed, true);
+	if ((dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP &&
+	     READ_ONCE(dcp->vrr_enabled)) || dcp_vrr_live_armed(dcp)) {
+		WRITE_ONCE(dcp->vrr_failed, true);
 		WRITE_ONCE(dcp->vrr_enabled, false);
 		dev_warn(dcp->dev, "adaptive swap timed out, restoring fixed refresh\n");
 	}
@@ -2068,10 +2068,12 @@ void dcp_swap_watchdog_arm(struct apple_dcp *dcp)
 	 * for instance while it wakes from standby after DPMS on.  Unwatched,
 	 * the dropped present holds the IOMFB queue until its ten second
 	 * timeout, which declares the coprocessor crashed, and the mode set
-	 * that would bring the display back waits behind it.
+	 * that would bring the display back waits behind it.  A panel's
+	 * adaptive swaps are watched too: one that does not complete restores
+	 * fixed refresh.
 	 */
 	if (dcp_is_typec_output(dcp) || !dcp_has_panel(dcp) ||
-	    dcp_desktop_swap_watched(dcp)) {
+	    dcp_desktop_swap_watched(dcp) || dcp_vrr_live_armed(dcp)) {
 		dcp->swap_watchdog_deadline = jiffies +
 			msecs_to_jiffies(DCP_SWAP_WATCHDOG_MS);
 		mod_delayed_work(system_dfl_wq, &dcp->swap_watchdog_wq,
@@ -2679,13 +2681,16 @@ int dcp_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *commi
 		return -EINVAL;
 
 	/*
-	 * On desktop 26.6 firmware the panel takes VRR_ENABLED with the next
-	 * frame, without a mode set (see dcp_vrr_update()), once a mode set
-	 * has armed adaptive sync.  An adopted boot mode starts fixed
-	 * (!dcp->vrr_enabled), so enabling VRR_ENABLED the first time still
-	 * needs one mode set; other template pipes change adaptive sync inside
-	 * iomfb_modeset() via a full mode set, except firmware 27 panels which
-	 * do not re-modeset on VRR.
+	 * A panel that takes VRR_ENABLED live (dcp_vrr_live()) changes it with
+	 * the next frame, without a mode set (see dcp_vrr_update()), once a
+	 * mode set has armed adaptive sync: every mode set of a VRR timing
+	 * does.  Compositors toggle VRR_ENABLED in page flips that do not
+	 * allow a mode set, and a forced one fails them.  On desktop 26.6 an
+	 * adopted boot mode starts fixed (!dcp->vrr_enabled), so enabling
+	 * VRR_ENABLED the first time still needs one mode set there; firmware
+	 * 13.5 sets the mode of every enable.  Other template pipes change
+	 * adaptive sync inside iomfb_modeset() via a full mode set, except
+	 * firmware 27 panels which do not re-modeset on VRR.
 	 */
 	if (READ_ONCE(dcp->iomfb_template_pq) &&
 	    !(dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
@@ -2693,7 +2698,8 @@ int dcp_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *commi
 	    crtc_state->enable &&
 	    !(dcp_vrr_live(dcp) &&
 	      (READ_ONCE(dcp->vrr_enabled) || !crtc_state->vrr_enabled ||
-	       (dcp->desktop && READ_ONCE(dcp->desktop->vrr_failed))))) {
+	       READ_ONCE(dcp->vrr_failed) ||
+	       dcp->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP))) {
 		struct drm_crtc_state *old =
 			drm_atomic_get_old_crtc_state(commit, crtc);
 
@@ -5769,6 +5775,11 @@ void dcp_clamshell_leaving(struct apple_dcp *dcp, struct apple_connector *connec
 /*
  * A DRM client probed @connector (forced detection) and was told @connected:
  * what the steps of the hand-back wait for.
+ *
+ * dcp_lid_dcp is read without dcp_lid_lock here, and the work is queued after
+ * that. The unbind needs no more than cancel_work_sync() against this: the
+ * DRM device is unplugged and shut down (apple_drm_uninit()), or unregistered
+ * on a failed bind, before the components unbind, so no probe is in flight.
  */
 void dcp_clamshell_probed(struct apple_connector *connector, bool connected)
 {
@@ -5909,6 +5920,12 @@ static void dcp_clamshell_handback_work(struct work_struct *work)
 	dcp_typec_handback_done(dcp);
 }
 
+/*
+ * The handler takes every SW_LID switch that has a parent device, and
+ * dcp_lid_closed holds what the last one said: a second switch would
+ * overwrite the first, and one that goes away leaves its state behind. That
+ * fits these machines, whose only lid switch is the SMC's.
+ */
 static void dcp_lid_event(struct input_handle *handle, unsigned int type,
 			  unsigned int code, int value)
 {
@@ -6603,6 +6620,7 @@ void dcp_poweron(struct platform_device *pdev)
 	}
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP)
 		dcp->desktop->ext_pipe_off = false;
+	WRITE_ONCE(dcp->ext272_pipe_off, false);
 
 	dcp_ext_hold(dcp);
 
@@ -8636,6 +8654,26 @@ static void dcp_read_notch(struct apple_dcp *dcp)
 {
 	of_property_read_u32(dcp->dev->of_node, "apple,notch-height", &dcp->notch_rows);
 	dcp->notch_rows = min_t(u32, dcp->notch_rows, MAX_NOTCH_HEIGHT);
+	dcp->camera_above_active_area = !dcp->notch_rows &&
+		of_property_read_bool(dcp->dev->of_node, "apple,panel-camera-above-active-area");
+	if (of_property_count_u32_elems(dcp->dev->of_node, "apple,panel-cutout") == 8) {
+		u32 cells[8];
+
+		if (!of_property_read_u32_array(dcp->dev->of_node, "apple,panel-cutout",
+						cells, ARRAY_SIZE(cells))) {
+			struct dcp_panel_cutout cutout = {
+				.panel_width = cells[0], .panel_height = cells[1],
+				.x = cells[2], .y = cells[3],
+				.width = cells[4], .height = cells[5],
+				.top_radius = cells[6], .bottom_radius = cells[7],
+			};
+
+			if (dcp_panel_cutout_valid(&cutout, dcp->notch_rows))
+				dcp->cutout = cutout;
+			else
+				dev_warn(dcp->dev, "invalid panel cutout geometry\n");
+		}
+	}
 	dcp->notch_policy = boot_show_notch() ? DCP_NOTCH_SHOWN : DCP_NOTCH_HIDDEN;
 	if (!dcp_notch_dynamic(dcp) && dcp->notch_policy == DCP_NOTCH_HIDDEN)
 		dcp->notch_height = dcp->notch_rows;
@@ -16077,7 +16115,7 @@ static void dcp_hib_quiesce(struct apple_dcp *dcp)
 	d->trial_modeset_ok = false;
 	d->poweron_result = 0;
 	d->present_pending = false;
-	d->vrr_min_sent = 0;
+	dcp->vrr_floor.sent = 0;
 }
 
 /*
@@ -17349,6 +17387,30 @@ static const struct of_device_id of_match[] = {
 	{}
 };
 MODULE_DEVICE_TABLE(of, of_match);
+
+bool apple_dcp_camera_indicator_unsupported(const struct device_node *np)
+{
+	struct device *dev;
+	struct apple_dcp *dcp;
+	bool unsupported = false;
+
+	if (!np)
+		return false;
+	dev = bus_find_device_by_of_node(&platform_bus_type, np);
+	if (!dev)
+		return false;
+
+	scoped_guard(device, dev) {
+		if (dev->driver == &apple_platform_driver.driver) {
+			dcp = dev_get_drvdata(dev);
+			unsupported = dcp && dcp_camera_indicator_unsupported(&dcp->hw);
+		}
+	}
+	put_device(dev);
+
+	return unsupported;
+}
+EXPORT_SYMBOL_GPL(apple_dcp_camera_indicator_unsupported);
 
 static struct platform_driver apple_platform_driver = {
 	.driver_managed_dma = true,

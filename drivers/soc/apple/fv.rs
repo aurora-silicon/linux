@@ -1164,6 +1164,9 @@ impl SepData {
         // A nonzero status (-25 for a retired record) means no record.
         let gone = |e| if e == EACCES { ENOENT } else { e };
         let bag_uuid = self.fv_blob_uuid(volume_uuid, volume_key).map_err(gone)?;
+        // The mount check and the retire below cannot race a mount: every
+        // fv export, load_class_keys on the mount path included, runs under
+        // the fv call lock (apple_sep_fv_call()).
         let mounted = self
             .fv_volumes
             .lock()

@@ -211,6 +211,8 @@
 
 &aop_audio {
 	apple,chassis-name = "J415";
+	apple,hpai-indicator = <&dcp>;
+	apple,lpai-indicator = <&dcp>;
 	apple,machine-kind = "MacBook Air";
 };
 
@@ -337,3 +339,5 @@
 
 #include "t8112-j415-peripherals.dtsi"
 #include "t8112-j413-j415-j493-sleep.dtsi"
+
+#include "macbook-air-15-camera-cutout.dtsi"

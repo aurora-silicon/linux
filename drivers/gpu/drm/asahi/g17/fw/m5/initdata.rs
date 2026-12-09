@@ -2266,6 +2266,13 @@ pub(crate) const M5_STATUS_CONFIG_LINK_WORD: usize = 0x774;
 
 pub(crate) const M5_STATUS_CONFIG_LINK_PTR: usize = 0x778;
 
+/// Fast host power-target words in the M5 status config (inside the unshifted
+/// `0x000..0x1dc` band across all M5 firmware layouts): enable flag, target in mW,
+/// and policy reason word.
+pub(crate) const M5_STATUS_CONFIG_POWER_TARGET_ENABLE: usize = 0x128;
+pub(crate) const M5_STATUS_CONFIG_POWER_TARGET_MW: usize = 0x12c;
+pub(crate) const M5_STATUS_CONFIG_POWER_TARGET_REASON: usize = 0x144;
+
 /// Submission-history period and slot count (two u64), its generation word and its per-slot
 /// bytes in the status config, at 26A428 offsets.
 pub(crate) const M5_STATUS_CONFIG_HISTORY: usize = 0x73c;
