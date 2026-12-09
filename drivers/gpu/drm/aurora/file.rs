@@ -209,6 +209,8 @@ pub(crate) struct AuroraFile {
     quota: Arc<FileQuota>,
     /// Busy time of this file's commands, from firmware ticks (SKSM only).
     usage: Arc<EngineTime>,
+    /// Memory of the BOs this file created.
+    mem: Arc<gem::FileMem>,
     /// Engines with busy time in fdinfo: none on Classic, whose firmware ticks the driver
     /// does not read; render and compute on G17P, whose render ticks span the whole pass;
     /// and tiling too on M5.
@@ -234,12 +236,14 @@ impl drm::file::DriverFile for AuroraFile {
             G17P
         };
         let usage = Arc::new(EngineTime::new(), GFP_KERNEL)?;
+        let mem = Arc::new(gem::FileMem::new(), GFP_KERNEL)?;
         KBox::pin_init(
             pin_init!(Self {
                 vms <- new_mutex!(KVec::new()),
                 queues <- new_mutex!(KVec::new()),
                 quota,
                 usage,
+                mem,
                 engines,
             }),
             GFP_KERNEL,
@@ -248,6 +252,15 @@ impl drm::file::DriverFile for AuroraFile {
 
     fn as_raw(&self) -> *mut bindings::drm_file {
         core::ptr::null_mut()
+    }
+
+    fn memory_stats(&self) -> Option<drm::file::MemoryStats> {
+        let (total, resident) = self.mem.bytes();
+        Some(drm::file::MemoryStats {
+            private: total,
+            resident: Some(resident),
+            ..Default::default()
+        })
     }
 
     fn engine_stats(&self, mut emit: impl FnMut(&CStr, u64)) {
@@ -465,6 +478,7 @@ impl AuroraFile {
             owner_vm_id,
             &reg.mem_bytes,
             reg.topo.memory_limit,
+            &file.inner().mem,
         )?;
         let aligned_size = bo.size() as u64;
 
@@ -551,6 +565,7 @@ impl AuroraFile {
             owner_vm_id,
             &reg.mem_bytes,
             reg.topo.memory_limit,
+            &file.inner().mem,
         )?;
         if bind_on_create {
             if let Some(ref vm) = vm_opt {

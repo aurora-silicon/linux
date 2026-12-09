@@ -3,20 +3,49 @@
 //! Aurora GEM shmem buffer objects, accurate memory accounting (fixing
 //! internal-BO underflow), userptr pinning, and RO mmap ACL enforcement.
 
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kernel::bindings;
 use kernel::drm::gem::{self, shmem, BaseObject, IntoGEMObject};
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
+use kernel::sync::Arc;
 use kernel::uapi;
 
 use crate::chip::PAGE_SIZE;
 use crate::driver::{AuroraDrmDevice, AuroraDrmDriver};
 use crate::shim::{self, UserptrPin};
 
+/// The memory of the BOs a DRM file created, for its fdinfo: every byte, and those whose pages
+/// are pinned (a userptr's at once, a shmem BO's once its pages were first mapped for the GPU;
+/// nothing unpins them before the BO is freed).
+pub(crate) struct FileMem {
+    total: AtomicU64,
+    resident: AtomicU64,
+}
+
+impl FileMem {
+    pub(crate) const fn new() -> Self {
+        Self {
+            total: AtomicU64::new(0),
+            resident: AtomicU64::new(0),
+        }
+    }
+
+    /// `(total, resident)` bytes.
+    pub(crate) fn bytes(&self) -> (u64, u64) {
+        (
+            self.total.load(Ordering::Relaxed),
+            self.resident.load(Ordering::Relaxed),
+        )
+    }
+}
+
 pub(crate) struct MemReservation {
     bytes: i64,
     counter: *const core::sync::atomic::AtomicI64,
+    /// The creating file's tally, and whether this BO counts as resident in it.
+    file: Option<Arc<FileMem>>,
+    resident: AtomicBool,
 }
 
 // SAFETY: `counter` points to the DRM device's `AtomicI64`, which outlives all GEM BOs.
@@ -29,6 +58,18 @@ impl MemReservation {
         Self {
             bytes: 0,
             counter: core::ptr::null(),
+            file: None,
+            resident: AtomicBool::new(false),
+        }
+    }
+
+    /// Count this BO's pages as resident in its file's tally, once.
+    fn note_resident(&self) {
+        if let Some(file) = self.file.as_ref() {
+            if !self.resident.swap(true, Ordering::Relaxed) {
+                file.resident
+                    .fetch_add(self.bytes as u64, Ordering::Relaxed);
+            }
         }
     }
 
@@ -36,6 +77,25 @@ impl MemReservation {
         counter: &core::sync::atomic::AtomicI64,
         bytes: u64,
         limit: u64,
+    ) -> Result<Self> {
+        Self::reserve(counter, bytes, limit, None)
+    }
+
+    /// `try_reserve` for a BO `file` created, counted in its fdinfo.
+    fn try_reserve_for(
+        counter: &core::sync::atomic::AtomicI64,
+        bytes: u64,
+        limit: u64,
+        file: &Arc<FileMem>,
+    ) -> Result<Self> {
+        Self::reserve(counter, bytes, limit, Some(file))
+    }
+
+    fn reserve(
+        counter: &core::sync::atomic::AtomicI64,
+        bytes: u64,
+        limit: u64,
+        file: Option<&Arc<FileMem>>,
     ) -> Result<Self> {
         let add = i64::try_from(bytes).map_err(|_| ENOMEM)?;
         let mut cur = counter.load(Ordering::Relaxed);
@@ -47,9 +107,14 @@ impl MemReservation {
             let next = cur.checked_add(add).ok_or(ENOMEM)?;
             match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
                 Ok(_) => {
+                    if let Some(file) = file {
+                        file.total.fetch_add(bytes, Ordering::Relaxed);
+                    }
                     return Ok(Self {
                         bytes: add,
                         counter: core::ptr::from_ref(counter),
+                        file: file.cloned(),
+                        resident: AtomicBool::new(false),
                     });
                 }
                 Err(actual) => cur = actual,
@@ -66,6 +131,13 @@ impl Drop for MemReservation {
                 (*self.counter).fetch_sub(self.bytes, Ordering::Relaxed);
             }
         }
+        if let Some(file) = self.file.as_ref() {
+            let bytes = self.bytes as u64;
+            file.total.fetch_sub(bytes, Ordering::Relaxed);
+            if *self.resident.get_mut() {
+                file.resident.fetch_sub(bytes, Ordering::Relaxed);
+            }
+        }
     }
 }
 
@@ -76,7 +148,7 @@ pub(crate) struct AuroraGemData {
     pub(crate) readonly_mmap: bool,
     pub(crate) userptr: Option<UserptrPin>,
     pub(crate) size_bytes: usize,
-    _reservation: MemReservation,
+    reservation: MemReservation,
 }
 
 // SAFETY: Interior state is immutable, atomic, or owned RAII (`MemReservation`/`UserptrPin`).
@@ -104,7 +176,7 @@ impl gem::DriverObject for AuroraGemData {
             readonly_mmap: args.readonly_mmap,
             userptr: args.userptr,
             size_bytes: size,
-            _reservation: args.reservation,
+            reservation: args.reservation,
         })
     }
 
@@ -150,9 +222,11 @@ pub(crate) fn create_user_bo(
     owner_vm_id: u32,
     dev_mem_counter: &core::sync::atomic::AtomicI64,
     memory_limit: u64,
+    file_mem: &Arc<FileMem>,
 ) -> Result<ARef<AuroraBo>> {
     let aligned = align_bo_size(size)?;
-    let reservation = MemReservation::try_reserve(dev_mem_counter, aligned as u64, memory_limit)?;
+    let reservation =
+        MemReservation::try_reserve_for(dev_mem_counter, aligned as u64, memory_limit, file_mem)?;
     let map_wc = (flags & uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_WRITEBACK) == 0;
     AuroraBo::new(
         ddev,
@@ -208,12 +282,16 @@ pub(crate) fn create_userptr_bo(
     owner_vm_id: u32,
     dev_mem_counter: &core::sync::atomic::AtomicI64,
     memory_limit: u64,
+    file_mem: &Arc<FileMem>,
 ) -> Result<ARef<AuroraBo>> {
     let mask = (PAGE_SIZE as u64) - 1;
     if size == 0 || (userptr & mask) != 0 || (size & mask) != 0 {
         return Err(EINVAL);
     }
-    let reservation = MemReservation::try_reserve(dev_mem_counter, size, memory_limit)?;
+    let reservation =
+        MemReservation::try_reserve_for(dev_mem_counter, size, memory_limit, file_mem)?;
+    /* The pin below holds every page. */
+    reservation.note_resident();
     let readonly = (flags & uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_USERPTR_RO) != 0;
     let pin = UserptrPin::pin(raw_dev, userptr, size, readonly)?;
     AuroraBo::new(
@@ -279,6 +357,8 @@ pub(crate) fn bo_dma_pages(
     }
 
     let sgt = bo.sg_table(bound_dev)?;
+    /* The table pins every page of the BO until it is freed. */
+    bo.reservation.note_resident();
     let mut out = KVVec::with_capacity(n_pages, GFP_KERNEL)?;
     let end_page = start_page + n_pages;
     let mut page_idx = 0usize;
