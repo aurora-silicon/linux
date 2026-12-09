@@ -61,7 +61,11 @@ pub(crate) fn translate_offset(base_offset: u32, bands: &[LayoutBand]) -> u32 {
             cur += b.delta as i64;
         }
     }
-    if cur < 0 { 0 } else { cur as u32 }
+    if cur < 0 {
+        0
+    } else {
+        cur as u32
+    }
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -80,17 +84,25 @@ pub(crate) struct AbiProfile {
 }
 
 static BANDS_26_6_2: [LayoutBand; 2] = [
-    LayoutBand { threshold: 0x1800, delta: -0x20 },
-    LayoutBand { threshold: 0x2400, delta: -0x10 },
+    LayoutBand {
+        threshold: 0x1800,
+        delta: -0x20,
+    },
+    LayoutBand {
+        threshold: 0x2400,
+        delta: -0x10,
+    },
 ];
 
-static BANDS_27_0: [LayoutBand; 1] = [
-    LayoutBand { threshold: 0x2400, delta: -0x08 },
-];
+static BANDS_27_0: [LayoutBand; 1] = [LayoutBand {
+    threshold: 0x2400,
+    delta: -0x08,
+}];
 
-static BANDS_27_3: [LayoutBand; 1] = [
-    LayoutBand { threshold: 0x2720, delta: 0x04 },
-];
+static BANDS_27_3: [LayoutBand; 1] = [LayoutBand {
+    threshold: 0x2720,
+    delta: 0x04,
+}];
 
 static PROFILE_CLASSIC_27_2: AbiProfile = AbiProfile {
     abi_id: FwAbiId::V27_2,

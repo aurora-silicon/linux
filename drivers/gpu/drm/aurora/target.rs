@@ -36,7 +36,8 @@ pub(crate) const M5_SEGMENTS: u64 = 64;
 /// groups (`gtp[6]`) and tiler trailer (`gtp[7]`). The default TPC object has always placed them
 /// so; stock sizes them `0x100 * 64`, `groups * 0x300 + 0x680`, `groups * 0x5c0`,
 /// `8 * 64 * (pb groups)` and `0x80`, which these slots hold for every cluster count.
-const M5_TAIL_SLICES: [(usize, u64); 5] = [(2, 0), (4, 0x4000), (5, 0x8000), (6, 0xc000), (7, 0x1_0000)];
+const M5_TAIL_SLICES: [(usize, u64); 5] =
+    [(2, 0), (4, 0x4000), (5, 0x8000), (6, 0xc000), (7, 0x1_0000)];
 /// Bytes of the M5 slices after the segment tile maps.
 const M5_TAIL_BYTES: u64 = 0x4_0000;
 
@@ -51,7 +52,11 @@ pub(crate) const TARGET_ARENA_START: u64 = 0x10_4200_0000;
 /// keeps out of its compact alias heap for the kernel (`AGX_G17P_VDM_ALIAS_RESERVED_END`,
 /// `agx_va_runtime_hole.h`).
 pub(crate) const fn target_arena_end(is_m5: bool) -> u64 {
-    if is_m5 { 0x11_0000_0000 } else { 0x10_8000_0000 }
+    if is_m5 {
+        0x11_0000_0000
+    } else {
+        0x10_8000_0000
+    }
 }
 
 /// G17P: the largest target record and TPC stock accepts (`hw/t8140.rs` `TARGET_RECORD_MAX`
@@ -72,7 +77,8 @@ fn sat_mul(a: u64, b: u64) -> u64 {
 /// `v` rounded up to the power of two `align`, `u64::MAX` when that overflows.
 #[inline]
 pub(crate) fn align_up(v: u64, align: u64) -> u64 {
-    v.checked_add(align - 1).map_or(u64::MAX, |x| x & !(align - 1))
+    v.checked_add(align - 1)
+        .map_or(u64::MAX, |x| x & !(align - 1))
 }
 
 /// What one render's target needs. Arithmetic saturates at `u64::MAX`, which no object holds,
@@ -166,7 +172,10 @@ impl TpcGeometry {
         if !is_m5 {
             return align_up(self.tpc, PAGE_SIZE as u64);
         }
-        let slices = sat_add(sat_add(self.tpc, sat_mul(M5_SEGMENTS, self.segment)), M5_TAIL_BYTES);
+        let slices = sat_add(
+            sat_add(self.tpc, sat_mul(M5_SEGMENTS, self.segment)),
+            M5_TAIL_BYTES,
+        );
         align_up(slices, PAGE_SIZE as u64)
     }
 
@@ -271,7 +280,9 @@ pub(crate) struct Growth {
 impl Growth {
     /// Bytes of the objects this growth allocates.
     pub(crate) fn bytes(&self, is_m5: bool) -> u64 {
-        let rec = self.stride.map_or(0, |s| sat_mul(s, SKSM_RENDER_SLOTS as u64));
+        let rec = self
+            .stride
+            .map_or(0, |s| sat_mul(s, SKSM_RENDER_SLOTS as u64));
         sat_add(rec, self.geometry.map_or(0, |g| g.bytes(is_m5)))
     }
 }
@@ -309,7 +320,11 @@ pub(crate) fn plan_growth(
         stride: (layout.record > stride).then_some(layout.record_stride().max(stride)),
         geometry: (!geometry.holds(layout, is_m5)).then_some(TpcGeometry {
             tpc: align_up(layout.tpc, PAGE_SIZE as u64).max(geometry.tpc),
-            segment: if is_m5 { layout.segment.max(geometry.segment) } else { 0 },
+            segment: if is_m5 {
+                layout.segment.max(geometry.segment)
+            } else {
+                0
+            },
         }),
     })
 }
@@ -378,7 +393,11 @@ impl GrownObj {
         if bo.size() as u64 != bytes {
             return Err(EINVAL);
         }
-        let vmap = if cpu { Some(bo.owned_vmap::<0>()?) } else { None };
+        let vmap = if cpu {
+            Some(bo.owned_vmap::<0>()?)
+        } else {
+            None
+        };
         let bound_dev: &kernel::device::Device<kernel::device::Bound> = ddev.as_ref().as_ref();
         let pages = gem::bo_dma_pages(&bo, bound_dev, 0, bytes, false)?;
         let gva = match at {
@@ -533,14 +552,22 @@ impl SksmTargets {
             need,
             avail: fw.target_arena_free(),
         };
-        let growth = plan_growth(self.stride, &self.geometry, layout, is_m5, fw.target_arena_bytes())
-            .map_err(|e| refuse(e, growth_from_default(layout, is_m5).bytes(is_m5)))?;
+        let growth = plan_growth(
+            self.stride,
+            &self.geometry,
+            layout,
+            is_m5,
+            fw.target_arena_bytes(),
+        )
+        .map_err(|e| refuse(e, growth_from_default(layout, is_m5).bytes(is_m5)))?;
         if growth == Growth::default() {
             return Ok(());
         }
         let need = growth.bytes(is_m5);
         if busy.is_some() {
-            self.retired.reserve(2, GFP_KERNEL).map_err(|_| refuse(ENOMEM, need))?;
+            self.retired
+                .reserve(2, GFP_KERNEL)
+                .map_err(|_| refuse(ENOMEM, need))?;
         }
         if let Some(geometry) = growth.geometry {
             let obj = GrownObj::new(ddev, fw, vm, geometry.bytes(is_m5), false)

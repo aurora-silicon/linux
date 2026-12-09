@@ -19,8 +19,8 @@ use kernel::drm::syncobj::SyncObj;
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
 use kernel::sync::{new_mutex, Arc, Mutex};
-use kernel::uapi;
 use kernel::uaccess::UserSlice;
+use kernel::uapi;
 
 use crate::chip::{per_file_share, ChipSpec, MAX_QUEUES_PER_FILE};
 use crate::driver::{AuroraDrmDevice, AuroraDrmDriver, AuroraRegData};
@@ -83,9 +83,7 @@ impl FileQuota {
         match kind {
             QuotaKind::Vm => self.vm_cap,
             QuotaKind::Queue => MAX_QUEUES_PER_FILE,
-            QuotaKind::SksmRenderGraph => {
-                per_file_share(crate::fw::SKSM_RENDER_GRAPH_SLOTS) as u32
-            }
+            QuotaKind::SksmRenderGraph => per_file_share(crate::fw::SKSM_RENDER_GRAPH_SLOTS) as u32,
             QuotaKind::ClassicRenderPair => {
                 per_file_share(crate::fw::CLASSIC_RENDER_MAX_PAIRS) as u32
             }
@@ -192,10 +190,7 @@ impl AuroraFile {
 
     fn find_queue(&self, queue_id: u32) -> Result<Arc<Queue>> {
         let g = self.queues.lock();
-        g.iter()
-            .find(|q| q.id == queue_id)
-            .cloned()
-            .ok_or(ENOENT)
+        g.iter().find(|q| q.id == queue_id).cloned().ok_or(ENOENT)
     }
 
     /* 1. DRM_IOCTL_AURORA_GET_INFO (LOCKLESS) */
@@ -210,7 +205,8 @@ impl AuroraFile {
         if req_size != 0 && req_size < expected {
             return Err(EINVAL);
         }
-        reg.topo.fill_device_info(reg.spec, reg.fw.fw_version(), args);
+        reg.topo
+            .fill_device_info(reg.spec, reg.fw.fw_version(), args);
         if reg.compute_policy.is_some() {
             args.feat_compat |=
                 uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_RESOURCES as u64;
@@ -380,7 +376,10 @@ impl AuroraFile {
                                 return Err(EINVAL);
                             }
                             let chain = FenceChain::new()?;
-                            out_objs.push((obj, s.sync_type, s.timeline_value, Some(chain)), GFP_KERNEL)?;
+                            out_objs.push(
+                                (obj, s.sync_type, s.timeline_value, Some(chain)),
+                                GFP_KERNEL,
+                            )?;
                         }
                         uapi::drm_aurora_sync_type_DRM_AURORA_SYNC_TIMELINE_CUMULATIVE => {
                             if s.timeline_value == 0 || anchor_idx.is_some() {
@@ -388,7 +387,10 @@ impl AuroraFile {
                             }
                             let chain = FenceChain::new()?;
                             anchor_idx = Some(oi);
-                            out_objs.push((obj, s.sync_type, s.timeline_value, Some(chain)), GFP_KERNEL)?;
+                            out_objs.push(
+                                (obj, s.sync_type, s.timeline_value, Some(chain)),
+                                GFP_KERNEL,
+                            )?;
                         }
                         _ => return Err(EINVAL),
                     }
@@ -514,8 +516,7 @@ impl AuroraFile {
 
         let bind_on_create =
             (args.flags & uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_BIND_ON_CREATE) != 0;
-        let vm_private =
-            (args.flags & uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_VM_PRIVATE) != 0;
+        let vm_private = (args.flags & uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_VM_PRIVATE) != 0;
         let owner_vm_id = if vm_private { args.vm_id } else { 0 };
 
         let vm_opt = if bind_on_create || vm_private {
@@ -539,7 +540,10 @@ impl AuroraFile {
         let has_ro_shadow = bind_on_create && args.bind_ro_shadow_va != 0;
         if has_ro_shadow {
             let pri_end = args.bind_va.checked_add(aligned_size).ok_or(EINVAL)?;
-            let ro_end = args.bind_ro_shadow_va.checked_add(aligned_size).ok_or(EINVAL)?;
+            let ro_end = args
+                .bind_ro_shadow_va
+                .checked_add(aligned_size)
+                .ok_or(EINVAL)?;
             if args.bind_va < ro_end && args.bind_ro_shadow_va < pri_end {
                 return Err(EINVAL);
             }
@@ -549,7 +553,15 @@ impl AuroraFile {
             if let Some(ref vm) = vm_opt {
                 let bound_dev: &kernel::device::Device<kernel::device::Bound> =
                     dev.as_ref().as_ref();
-                vm.bind_bo(bound_dev, &bo, args.bind_va, 0, aligned_size, args.bind_prot, false)?;
+                vm.bind_bo(
+                    bound_dev,
+                    &bo,
+                    args.bind_va,
+                    0,
+                    aligned_size,
+                    args.bind_prot,
+                    false,
+                )?;
                 if has_ro_shadow {
                     let ro_prot =
                         args.bind_prot & !uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE;
@@ -595,7 +607,8 @@ impl AuroraFile {
                                 size: aligned_size,
                                 ..Default::default()
                             };
-                            let _ = vm.bind_batch(bound_dev, &[(unmap_pri, None), (unmap_ro, None)]);
+                            let _ =
+                                vm.bind_batch(bound_dev, &[(unmap_pri, None), (unmap_ro, None)]);
                         } else {
                             let _ = vm.bind_batch(bound_dev, &[(unmap_pri, None)]);
                         }
@@ -624,10 +637,8 @@ impl AuroraFile {
         }
         let bind_on_create =
             (args.flags & uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_BIND_ON_CREATE) != 0;
-        let vm_private =
-            (args.flags & uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_VM_PRIVATE) != 0;
-        let readonly =
-            (args.flags & uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_USERPTR_RO) != 0;
+        let vm_private = (args.flags & uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_VM_PRIVATE) != 0;
+        let readonly = (args.flags & uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_USERPTR_RO) != 0;
         if bind_on_create
             && readonly
             && (args.bind_prot & uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE) != 0
@@ -659,7 +670,15 @@ impl AuroraFile {
             if let Some(ref vm) = vm_opt {
                 let bound_dev: &kernel::device::Device<kernel::device::Bound> =
                     dev.as_ref().as_ref();
-                vm.bind_bo(bound_dev, &bo, args.bind_va, 0, args.size, args.bind_prot, false)?;
+                vm.bind_bo(
+                    bound_dev,
+                    &bo,
+                    args.bind_va,
+                    0,
+                    args.size,
+                    args.bind_prot,
+                    false,
+                )?;
             }
         }
         args.handle = match bo.create_handle(file) {
@@ -844,10 +863,7 @@ impl AuroraFile {
                 unsafe { core::mem::zeroed() };
             // SAFETY: `stack_syncs` is contiguous POD memory covering `total * sz` bytes.
             let raw_bytes = unsafe {
-                core::slice::from_raw_parts_mut(
-                    stack_syncs.as_mut_ptr().cast::<u8>(),
-                    total * sz,
-                )
+                core::slice::from_raw_parts_mut(stack_syncs.as_mut_ptr().cast::<u8>(), total * sz)
             };
             reader.read_slice(raw_bytes)?;
             q.kick(
@@ -870,7 +886,13 @@ impl AuroraFile {
             syncs.push(s, GFP_KERNEL)?;
         }
 
-        q.kick(dev, file, args.prod_bytes, &syncs[..in_count], &syncs[in_count..])?;
+        q.kick(
+            dev,
+            file,
+            args.prod_bytes,
+            &syncs[..in_count],
+            &syncs[in_count..],
+        )?;
         Ok(0)
     }
 }

@@ -215,8 +215,26 @@ const TIER_HAL300: u32 = uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL300
 const TIER_HAL400: u32 = uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL400;
 
 /* Declarative SoC MMIO register-map profiles (SGX-relative entries use live DT sgx.phys) */
-const fn w(slot: u8, instances: u8, rw: bool, sgx_rel: bool, phys_or_off: u64, elem_size: u32, stride: u32, tag: u32) -> MmioWin {
-    MmioWin { slot, instances, rw, sgx_rel, phys_or_off, elem_size, stride, tag }
+const fn w(
+    slot: u8,
+    instances: u8,
+    rw: bool,
+    sgx_rel: bool,
+    phys_or_off: u64,
+    elem_size: u32,
+    stride: u32,
+    tag: u32,
+) -> MmioWin {
+    MmioWin {
+        slot,
+        instances,
+        rw,
+        sgx_rel,
+        phys_or_off,
+        elem_size,
+        stride,
+        tag,
+    }
 }
 
 static MMIO_G13G_WINS: [MmioWin; 14] = [
@@ -236,9 +254,19 @@ static MMIO_G13G_WINS: [MmioWin; 14] = [
     w(44, 1, true, true, 0x00d8_0000, 0x05000, 0, 0),
 ];
 static MMIO_PROFILE_G13G: MmioProfile = MmioProfile {
-    windows: &MMIO_G13G_WINS, max_slots: 60, force_rw_pte: false,
-    empty_rw_mask: (1u64 << 6) | (3u64 << 7) | (7u64 << 25) | (1u64 << 33) | (3u64 << 35)
-        | (1u64 << 39) | (3u64 << 42) | (0xfu64 << 45) | (0xfu64 << 52) | (1u64 << 58),
+    windows: &MMIO_G13G_WINS,
+    max_slots: 60,
+    force_rw_pte: false,
+    empty_rw_mask: (1u64 << 6)
+        | (3u64 << 7)
+        | (7u64 << 25)
+        | (1u64 << 33)
+        | (3u64 << 35)
+        | (1u64 << 39)
+        | (3u64 << 42)
+        | (0xfu64 << 45)
+        | (0xfu64 << 52)
+        | (1u64 << 58),
 };
 
 static MMIO_G14G_WINS: [MmioWin; 15] = [
@@ -259,9 +287,18 @@ static MMIO_G14G_WINS: [MmioWin; 15] = [
     w(44, 1, true, true, 0x00d8_0000, 0x08000, 0, 0),
 ];
 static MMIO_PROFILE_G14G: MmioProfile = MmioProfile {
-    windows: &MMIO_G14G_WINS, max_slots: 60, force_rw_pte: false,
-    empty_rw_mask: (1u64 << 2) | (7u64 << 5) | (7u64 << 25) | (3u64 << 35) | (3u64 << 38)
-        | (3u64 << 42) | (0xfu64 << 45) | (0xfu64 << 52) | (1u64 << 58),
+    windows: &MMIO_G14G_WINS,
+    max_slots: 60,
+    force_rw_pte: false,
+    empty_rw_mask: (1u64 << 2)
+        | (7u64 << 5)
+        | (7u64 << 25)
+        | (3u64 << 35)
+        | (3u64 << 38)
+        | (3u64 << 42)
+        | (0xfu64 << 45)
+        | (0xfu64 << 52)
+        | (1u64 << 58),
 };
 
 static MMIO_G14X_WINS: [MmioWin; 20] = [
@@ -287,9 +324,18 @@ static MMIO_G14X_WINS: [MmioWin; 20] = [
     w(44, 1, true, true, 0x00e0_8000, 0x08000, 0, 0),
 ];
 static MMIO_PROFILE_G14X: MmioProfile = MmioProfile {
-    windows: &MMIO_G14X_WINS, max_slots: 60, force_rw_pte: false,
-    empty_rw_mask: (1u64 << 2) | (0xfu64 << 5) | (7u64 << 25) | (1u64 << 32) | (1u64 << 35)
-        | (1u64 << 43) | (0xfu64 << 45) | (0xfu64 << 52) | (1u64 << 58),
+    windows: &MMIO_G14X_WINS,
+    max_slots: 60,
+    force_rw_pte: false,
+    empty_rw_mask: (1u64 << 2)
+        | (0xfu64 << 5)
+        | (7u64 << 25)
+        | (1u64 << 32)
+        | (1u64 << 35)
+        | (1u64 << 43)
+        | (0xfu64 << 45)
+        | (0xfu64 << 52)
+        | (1u64 << 58),
 };
 
 static MMIO_G15G_WINS: [MmioWin; 16] = [
@@ -311,8 +357,15 @@ static MMIO_G15G_WINS: [MmioWin; 16] = [
     w(45, 1, true, true, 0x00e1_c000, 0x04000, 0, 0x00e1_c000),
 ];
 static MMIO_PROFILE_G15G: MmioProfile = MmioProfile {
-    windows: &MMIO_G15G_WINS, max_slots: 60, force_rw_pte: false,
-    empty_rw_mask: (1u64 << 2) | (7u64 << 5) | (1u64 << 35) | (3u64 << 38) | (3u64 << 42) | (7u64 << 46),
+    windows: &MMIO_G15G_WINS,
+    max_slots: 60,
+    force_rw_pte: false,
+    empty_rw_mask: (1u64 << 2)
+        | (7u64 << 5)
+        | (1u64 << 35)
+        | (3u64 << 38)
+        | (3u64 << 42)
+        | (7u64 << 46),
 };
 
 static MMIO_G15X_WINS: [MmioWin; 23] = [
@@ -341,9 +394,18 @@ static MMIO_G15X_WINS: [MmioWin; 23] = [
     w(48, 1, true, true, 0x00e6_0000, 0x00050, 0, 0x00e6_0000),
 ];
 static MMIO_PROFILE_G15X: MmioProfile = MmioProfile {
-    windows: &MMIO_G15X_WINS, max_slots: 60, force_rw_pte: false,
-    empty_rw_mask: (1u64 << 2) | (0xfu64 << 5) | (7u64 << 25) | (1u64 << 32) | (1u64 << 35)
-        | (1u64 << 43) | (3u64 << 46) | (0xfu64 << 52) | (1u64 << 58),
+    windows: &MMIO_G15X_WINS,
+    max_slots: 60,
+    force_rw_pte: false,
+    empty_rw_mask: (1u64 << 2)
+        | (0xfu64 << 5)
+        | (7u64 << 25)
+        | (1u64 << 32)
+        | (1u64 << 35)
+        | (1u64 << 43)
+        | (3u64 << 46)
+        | (0xfu64 << 52)
+        | (1u64 << 58),
 };
 
 static MMIO_G16G_WINS: [MmioWin; 18] = [
@@ -367,7 +429,10 @@ static MMIO_G16G_WINS: [MmioWin; 18] = [
     w(46, 1, true, true, 0x00e1_f800, 0x04000, 0, 0),
 ];
 static MMIO_PROFILE_G16G: MmioProfile = MmioProfile {
-    windows: &MMIO_G16G_WINS, max_slots: 60, force_rw_pte: false, empty_rw_mask: 0,
+    windows: &MMIO_G16G_WINS,
+    max_slots: 60,
+    force_rw_pte: false,
+    empty_rw_mask: 0,
 };
 
 static MMIO_G16S_WINS: [MmioWin; 25] = [
@@ -398,7 +463,10 @@ static MMIO_G16S_WINS: [MmioWin; 25] = [
     w(43, 1, true, true, 0x00e6_0000, 0x00058, 0, 0x00e6_0000),
 ];
 static MMIO_PROFILE_G16S: MmioProfile = MmioProfile {
-    windows: &MMIO_G16S_WINS, max_slots: 53, force_rw_pte: true, empty_rw_mask: 0,
+    windows: &MMIO_G16S_WINS,
+    max_slots: 53,
+    force_rw_pte: true,
+    empty_rw_mask: 0,
 };
 
 static MMIO_G16C_WINS: [MmioWin; 25] = {
@@ -407,7 +475,10 @@ static MMIO_G16C_WINS: [MmioWin; 25] = {
     wins
 };
 static MMIO_PROFILE_G16C: MmioProfile = MmioProfile {
-    windows: &MMIO_G16C_WINS, max_slots: 53, force_rw_pte: true, empty_rw_mask: 0,
+    windows: &MMIO_G16C_WINS,
+    max_slots: 53,
+    force_rw_pte: true,
+    empty_rw_mask: 0,
 };
 
 static MMIO_G17P_WINS: [MmioWin; 18] = [
@@ -431,9 +502,17 @@ static MMIO_G17P_WINS: [MmioWin; 18] = [
     w(41, 1, true, true, 0x00e1_f800, 0x04000, 0, 0),
 ];
 static MMIO_PROFILE_G17P: MmioProfile = MmioProfile {
-    windows: &MMIO_G17P_WINS, max_slots: 53, force_rw_pte: true,
-    empty_rw_mask: (1u64 << 2) | (0xfu64 << 5) | (1u64 << 30) | (3u64 << 33) | (3u64 << 37)
-        | (3u64 << 42) | (0xfu64 << 46) | (1u64 << 52),
+    windows: &MMIO_G17P_WINS,
+    max_slots: 53,
+    force_rw_pte: true,
+    empty_rw_mask: (1u64 << 2)
+        | (0xfu64 << 5)
+        | (1u64 << 30)
+        | (3u64 << 33)
+        | (3u64 << 37)
+        | (3u64 << 42)
+        | (0xfu64 << 46)
+        | (1u64 << 52),
 };
 
 static MMIO_G17G_WINS: [MmioWin; 22] = [
@@ -461,9 +540,19 @@ static MMIO_G17G_WINS: [MmioWin; 22] = [
     w(56, 1, false, true, 0x0001_4400, 0x00400, 0, 0x0001_4400),
 ];
 static MMIO_PROFILE_G17G: MmioProfile = MmioProfile {
-    windows: &MMIO_G17G_WINS, max_slots: 60, force_rw_pte: true,
-    empty_rw_mask: (1u64 << 2) | (7u64 << 5) | (7u64 << 25) | (1u64 << 35) | (3u64 << 38)
-        | (3u64 << 42) | (1u64 << 45) | (1u64 << 48) | (0xfu64 << 52) | (1u64 << 58),
+    windows: &MMIO_G17G_WINS,
+    max_slots: 60,
+    force_rw_pte: true,
+    empty_rw_mask: (1u64 << 2)
+        | (7u64 << 5)
+        | (7u64 << 25)
+        | (1u64 << 35)
+        | (3u64 << 38)
+        | (3u64 << 42)
+        | (1u64 << 45)
+        | (1u64 << 48)
+        | (0xfu64 << 52)
+        | (1u64 << 58),
 };
 
 static MMIO_G17S_WINS: [MmioWin; 30] = [
@@ -499,7 +588,10 @@ static MMIO_G17S_WINS: [MmioWin; 30] = [
     w(58, 1, true, true, 0x00e7_3800, 0x04000, 0, 0),
 ];
 static MMIO_PROFILE_G17S: MmioProfile = MmioProfile {
-    windows: &MMIO_G17S_WINS, max_slots: 60, force_rw_pte: true, empty_rw_mask: 0,
+    windows: &MMIO_G17S_WINS,
+    max_slots: 60,
+    force_rw_pte: true,
+    empty_rw_mask: 0,
 };
 
 static MMIO_G17C_WINS: [MmioWin; 30] = {
@@ -511,7 +603,10 @@ static MMIO_G17C_WINS: [MmioWin; 30] = {
     wins
 };
 static MMIO_PROFILE_G17C: MmioProfile = MmioProfile {
-    windows: &MMIO_G17C_WINS, max_slots: 60, force_rw_pte: true, empty_rw_mask: 0,
+    windows: &MMIO_G17C_WINS,
+    max_slots: 60,
+    force_rw_pte: true,
+    empty_rw_mask: 0,
 };
 
 static MMIO_G17D_WINS: [MmioWin; 32] = {
@@ -527,7 +622,10 @@ static MMIO_G17D_WINS: [MmioWin; 32] = {
     wins
 };
 static MMIO_PROFILE_G17D: MmioProfile = MmioProfile {
-    windows: &MMIO_G17D_WINS, max_slots: 60, force_rw_pte: true, empty_rw_mask: 0,
+    windows: &MMIO_G17D_WINS,
+    max_slots: 60,
+    force_rw_pte: true,
+    empty_rw_mask: 0,
 };
 
 static MMIO_G18G_WINS: [MmioWin; 21] = [
@@ -554,9 +652,18 @@ static MMIO_G18G_WINS: [MmioWin; 21] = [
     w(49, 1, false, true, 0x00e1_8000, 0x04000, 0, 0x00e1_8000),
 ];
 static MMIO_PROFILE_G18G: MmioProfile = MmioProfile {
-    windows: &MMIO_G18G_WINS, max_slots: 60, force_rw_pte: true,
-    empty_rw_mask: (1u64 << 2) | (0xfu64 << 5) | (7u64 << 25) | (3u64 << 38)
-        | (3u64 << 42) | (1u64 << 45) | (3u64 << 47) | (0xfu64 << 52) | (1u64 << 58),
+    windows: &MMIO_G18G_WINS,
+    max_slots: 60,
+    force_rw_pte: true,
+    empty_rw_mask: (1u64 << 2)
+        | (0xfu64 << 5)
+        | (7u64 << 25)
+        | (3u64 << 38)
+        | (3u64 << 42)
+        | (1u64 << 45)
+        | (3u64 << 47)
+        | (0xfu64 << 52)
+        | (1u64 << 58),
 };
 
 static AON_PTD_EMPTY: [[u32; 3]; 0] = [];
@@ -766,95 +873,358 @@ const fn sksm_spec(
 }
 
 pub(crate) static CHIPS: [ChipSpec; 20] = [
-    classic_39("Apple G13G (M1)", "apple,agx-t8103", 0x8103, 13, 'G', 40, CHIP_F_PACKED_PARAMS, 0x02_0400_0000, &MMIO_PROFILE_G13G),
-    classic_39("Apple G13S (M1 Pro)", "apple,agx-t6000", 0x6000, 13, 'S', 42, 0, 0x02_0400_0000, &MMIO_PROFILE_G13G),
-    classic_39("Apple G13C (M1 Max)", "apple,agx-t6001", 0x6001, 13, 'C', 42, 0, 0x02_0400_0000, &MMIO_PROFILE_G13G),
-    classic_39("Apple G13D (M1 Ultra)", "apple,agx-t6002", 0x6002, 13, 'D', 42, 0, 0x02_0400_0000, &MMIO_PROFILE_G13G),
-    classic_39("Apple G14G (M2)", "apple,agx-t8112", 0x8112, 14, 'G', 40, CHIP_F_PACKED_PARAMS, 0x02_0400_0000, &MMIO_PROFILE_G14G),
-    classic_39("Apple G14S (M2 Pro)", "apple,agx-t6020", 0x6020, 14, 'S', 42, 0, 0x02_0400_0000, &MMIO_PROFILE_G14X),
-    classic_39("Apple G14C (M2 Max)", "apple,agx-t6021", 0x6021, 14, 'C', 42, 0, 0x02_0400_0000, &MMIO_PROFILE_G14X),
-    classic_39("Apple G14D (M2 Ultra)", "apple,agx-t6022", 0x6022, 14, 'D', 42, 0, 0x02_0400_0000, &MMIO_PROFILE_G14X),
-    classic_42(
-        "Apple G15G (M3)", "apple,agx-t8122", 0x8122, 15, 'G', 100,
-        ClassicWireAbi::G15, HostBlockMode::Standard13, 49152, CHIP_F_CLASSIC_G15_PWR,
-        0x02_9000_0000, &MMIO_PROFILE_G15G,
+    classic_39(
+        "Apple G13G (M1)",
+        "apple,agx-t8103",
+        0x8103,
+        13,
+        'G',
+        40,
+        CHIP_F_PACKED_PARAMS,
+        0x02_0400_0000,
+        &MMIO_PROFILE_G13G,
+    ),
+    classic_39(
+        "Apple G13S (M1 Pro)",
+        "apple,agx-t6000",
+        0x6000,
+        13,
+        'S',
+        42,
+        0,
+        0x02_0400_0000,
+        &MMIO_PROFILE_G13G,
+    ),
+    classic_39(
+        "Apple G13C (M1 Max)",
+        "apple,agx-t6001",
+        0x6001,
+        13,
+        'C',
+        42,
+        0,
+        0x02_0400_0000,
+        &MMIO_PROFILE_G13G,
+    ),
+    classic_39(
+        "Apple G13D (M1 Ultra)",
+        "apple,agx-t6002",
+        0x6002,
+        13,
+        'D',
+        42,
+        0,
+        0x02_0400_0000,
+        &MMIO_PROFILE_G13G,
+    ),
+    classic_39(
+        "Apple G14G (M2)",
+        "apple,agx-t8112",
+        0x8112,
+        14,
+        'G',
+        40,
+        CHIP_F_PACKED_PARAMS,
+        0x02_0400_0000,
+        &MMIO_PROFILE_G14G,
+    ),
+    classic_39(
+        "Apple G14S (M2 Pro)",
+        "apple,agx-t6020",
+        0x6020,
+        14,
+        'S',
+        42,
+        0,
+        0x02_0400_0000,
+        &MMIO_PROFILE_G14X,
+    ),
+    classic_39(
+        "Apple G14C (M2 Max)",
+        "apple,agx-t6021",
+        0x6021,
+        14,
+        'C',
+        42,
+        0,
+        0x02_0400_0000,
+        &MMIO_PROFILE_G14X,
+    ),
+    classic_39(
+        "Apple G14D (M2 Ultra)",
+        "apple,agx-t6022",
+        0x6022,
+        14,
+        'D',
+        42,
+        0,
+        0x02_0400_0000,
+        &MMIO_PROFILE_G14X,
     ),
     classic_42(
-        "Apple G15S (M3 Pro)", "apple,agx-t6030", 0x6030, 15, 'S', 100,
-        ClassicWireAbi::G15, HostBlockMode::MultiCluster3, 49152, 0,
-        0x02_9000_0000, &MMIO_PROFILE_G15X,
+        "Apple G15G (M3)",
+        "apple,agx-t8122",
+        0x8122,
+        15,
+        'G',
+        100,
+        ClassicWireAbi::G15,
+        HostBlockMode::Standard13,
+        49152,
+        CHIP_F_CLASSIC_G15_PWR,
+        0x02_9000_0000,
+        &MMIO_PROFILE_G15G,
     ),
     classic_42(
-        "Apple G15C (M3 Max)", "apple,agx-t6031", 0x6031, 15, 'C', 100,
-        ClassicWireAbi::G15, HostBlockMode::MultiCluster3, 49152, 0,
-        0x02_9000_0000, &MMIO_PROFILE_G15X,
+        "Apple G15S (M3 Pro)",
+        "apple,agx-t6030",
+        0x6030,
+        15,
+        'S',
+        100,
+        ClassicWireAbi::G15,
+        HostBlockMode::MultiCluster3,
+        49152,
+        0,
+        0x02_9000_0000,
+        &MMIO_PROFILE_G15X,
     ),
     classic_42(
-        "Apple G16G (M4)", "apple,agx-t8132", 0x8132, 16, 'G', 200,
-        ClassicWireAbi::G16, HostBlockMode::Standard13, 65536, CHIP_F_AXI2AF | CHIP_F_PMP_GPU_PREP,
-        0x03_0000_0000, &MMIO_PROFILE_G16G,
+        "Apple G15C (M3 Max)",
+        "apple,agx-t6031",
+        0x6031,
+        15,
+        'C',
+        100,
+        ClassicWireAbi::G15,
+        HostBlockMode::MultiCluster3,
+        49152,
+        0,
+        0x02_9000_0000,
+        &MMIO_PROFILE_G15X,
+    ),
+    classic_42(
+        "Apple G16G (M4)",
+        "apple,agx-t8132",
+        0x8132,
+        16,
+        'G',
+        200,
+        ClassicWireAbi::G16,
+        HostBlockMode::Standard13,
+        65536,
+        CHIP_F_AXI2AF | CHIP_F_PMP_GPU_PREP,
+        0x03_0000_0000,
+        &MMIO_PROFILE_G16G,
     ),
     sksm_spec(
-        "Apple G16S (M4 Pro)", "apple,agx-t6040", 0x6040, 16, 'S', 200, TIER_HAL200,
+        "Apple G16S (M4 Pro)",
+        "apple,agx-t6040",
+        0x6040,
+        16,
+        'S',
+        200,
+        TIER_HAL200,
         CHIP_F_RAY_TRAVERSAL | CHIP_F_CLEAN_TABLES | CHIP_F_PAGE_TLBI | CHIP_F_COPROC_BUFFERS,
-        5, 62, 0, 0, regs::SKSM_TAG_HAL200, regs::SKSM_SHIFT_HAL200,
-        0, 0x02_8800_0000, &MMIO_PROFILE_G16S, &AON_PTD_EMPTY,
+        5,
+        62,
+        0,
+        0,
+        regs::SKSM_TAG_HAL200,
+        regs::SKSM_SHIFT_HAL200,
+        0,
+        0x02_8800_0000,
+        &MMIO_PROFILE_G16S,
+        &AON_PTD_EMPTY,
     ),
     sksm_spec(
-        "Apple G16C (M4 Max)", "apple,agx-t6041", 0x6041, 16, 'C', 200, TIER_HAL200,
+        "Apple G16C (M4 Max)",
+        "apple,agx-t6041",
+        0x6041,
+        16,
+        'C',
+        200,
+        TIER_HAL200,
         CHIP_F_RAY_TRAVERSAL | CHIP_F_CLEAN_TABLES | CHIP_F_PAGE_TLBI | CHIP_F_COPROC_BUFFERS,
-        5, 62, 0, 0, regs::SKSM_TAG_HAL200, regs::SKSM_SHIFT_HAL200,
-        0, 0x02_8800_0000, &MMIO_PROFILE_G16C, &AON_PTD_EMPTY,
+        5,
+        62,
+        0,
+        0,
+        regs::SKSM_TAG_HAL200,
+        regs::SKSM_SHIFT_HAL200,
+        0,
+        0x02_8800_0000,
+        &MMIO_PROFILE_G16C,
+        &AON_PTD_EMPTY,
     ),
     sksm_spec(
-        "Apple G17P (A18 Pro)", "apple,agx-t8140", 0x8140, 17, 'P', 200, TIER_HAL200,
-        CHIP_F_DUAL_ASC | CHIP_F_RAY_TRAVERSAL | CHIP_F_FABRIC_BRIDGE | CHIP_F_COPROC_BUFFERS
-            | CHIP_F_SKSM_AWAIT_ACK | CHIP_F_ABI_FIXED_26_6,
-        5, 62, 0, 0x40000, regs::SKSM_TAG_HAL200, regs::SKSM_SHIFT_HAL200,
-        0, 0x04_8000_0000, &MMIO_PROFILE_G17P, &AON_PTD_EMPTY,
+        "Apple G17P (A18 Pro)",
+        "apple,agx-t8140",
+        0x8140,
+        17,
+        'P',
+        200,
+        TIER_HAL200,
+        CHIP_F_DUAL_ASC
+            | CHIP_F_RAY_TRAVERSAL
+            | CHIP_F_FABRIC_BRIDGE
+            | CHIP_F_COPROC_BUFFERS
+            | CHIP_F_SKSM_AWAIT_ACK
+            | CHIP_F_ABI_FIXED_26_6,
+        5,
+        62,
+        0,
+        0x40000,
+        regs::SKSM_TAG_HAL200,
+        regs::SKSM_SHIFT_HAL200,
+        0,
+        0x04_8000_0000,
+        &MMIO_PROFILE_G17P,
+        &AON_PTD_EMPTY,
     ),
     sksm_spec(
-        "Apple G17G (M5)", "apple,agx-t8142", 0x8142, 17, 'G', 300, TIER_HAL300,
-        CHIP_F_DUAL_ASC | CHIP_F_RAY_TRAVERSAL | CHIP_F_SHARED_RO_SPARSE
-            | CHIP_F_PERSISTENT_GATING | CHIP_F_TYPED_DEPS | CHIP_F_M5_FW_PREP
-            | CHIP_F_COPROC_BUFFERS | CHIP_F_SKSM_AWAIT_ACK,
-        5, 62, SPARSE_RO_OFFSET_G17, 0x40000, regs::SKSM_TAG_HAL300_G, regs::SKSM_SHIFT_HAL300,
-        0x0001_8244, 0x05_8000_0000, &MMIO_PROFILE_G17G, &AON_PTD_G17G,
-    ),
-    sksm_spec(
-        "Apple G17S (M5 Pro)", "apple,agx-g17s", 0x6050, 17, 'S', 300, TIER_HAL300,
-        CHIP_F_DUAL_ASC | CHIP_F_RAY_TRAVERSAL | CHIP_F_SHARED_RO_SPARSE
-            | CHIP_F_PERSISTENT_GATING | CHIP_F_TYPED_DEPS | CHIP_F_CLEAN_TABLES
-            | CHIP_F_M5_FW_PREP | CHIP_F_COPROC_BUFFERS | CHIP_F_G17_PIPE2_RENDER
-            | CHIP_F_SKSM_AWAIT_ACK | CHIP_F_REFINE_BY_HW_ID | CHIP_F_M5_COMPUTE_RESOURCES,
-        5, 62, SPARSE_RO_OFFSET_G17, 0x40000, regs::SKSM_TAG_HAL300_X, regs::SKSM_SHIFT_HAL300,
-        0x0001_8244, 0x23_0000_0000, &MMIO_PROFILE_G17S, &AON_PTD_G17S,
-    ),
-    sksm_spec(
-        "Apple G17C (M5 Max)", "apple,agx-g17c", 0x6051, 17, 'C', 300, TIER_HAL300,
-        CHIP_F_DUAL_ASC | CHIP_F_RAY_TRAVERSAL | CHIP_F_SHARED_RO_SPARSE
-            | CHIP_F_PERSISTENT_GATING | CHIP_F_TYPED_DEPS | CHIP_F_CLEAN_TABLES
-            | CHIP_F_PAGE_TLBI | CHIP_F_M5_FW_PREP | CHIP_F_COPROC_BUFFERS
-            | CHIP_F_G17_PIPE2_RENDER | CHIP_F_SKSM_AWAIT_ACK,
-        5, 62, SPARSE_RO_OFFSET_G17, 0x40000, regs::SKSM_TAG_HAL300_X, regs::SKSM_SHIFT_HAL300,
-        0x0002_fe02, 0x23_0000_0000, &MMIO_PROFILE_G17C, &AON_PTD_G17C,
-    ),
-    sksm_spec(
-        "Apple G17D (M5 Ultra)", "apple,agx-g17d", 0x6052, 17, 'D', 300, TIER_HAL300,
-        CHIP_F_DUAL_ASC | CHIP_F_RAY_TRAVERSAL | CHIP_F_SHARED_RO_SPARSE
-            | CHIP_F_PERSISTENT_GATING | CHIP_F_TYPED_DEPS | CHIP_F_CLEAN_TABLES
-            | CHIP_F_PAGE_TLBI | CHIP_F_M5_FW_PREP | CHIP_F_COPROC_BUFFERS
-            | CHIP_F_G17_PIPE2_RENDER | CHIP_F_SKSM_AWAIT_ACK,
-        5, 62, SPARSE_RO_OFFSET_G17, 0x40000, regs::SKSM_TAG_HAL300_X, regs::SKSM_SHIFT_HAL300,
-        0x0006_0000, 0x23_0000_0000, &MMIO_PROFILE_G17D, &AON_PTD_G17D,
-    ),
-    sksm_spec(
-        "Apple G18G (M6)", "apple,agx-t8152", 0x8152, 18, 'G', 400, TIER_HAL400,
-        CHIP_F_DUAL_ASC | CHIP_F_RAY_TRAVERSAL | CHIP_F_SHARED_RO_SPARSE
-            | CHIP_F_PERSISTENT_GATING | CHIP_F_TYPED_DEPS | CHIP_F_COPROC_BUFFERS
+        "Apple G17G (M5)",
+        "apple,agx-t8142",
+        0x8142,
+        17,
+        'G',
+        300,
+        TIER_HAL300,
+        CHIP_F_DUAL_ASC
+            | CHIP_F_RAY_TRAVERSAL
+            | CHIP_F_SHARED_RO_SPARSE
+            | CHIP_F_PERSISTENT_GATING
+            | CHIP_F_TYPED_DEPS
+            | CHIP_F_M5_FW_PREP
+            | CHIP_F_COPROC_BUFFERS
             | CHIP_F_SKSM_AWAIT_ACK,
-        3, 63, SPARSE_RO_OFFSET_G17, 0x40000, 0, 0,
-        0x0001_8244, 0x05_8000_0000, &MMIO_PROFILE_G18G, &AON_PTD_G17G,
+        5,
+        62,
+        SPARSE_RO_OFFSET_G17,
+        0x40000,
+        regs::SKSM_TAG_HAL300_G,
+        regs::SKSM_SHIFT_HAL300,
+        0x0001_8244,
+        0x05_8000_0000,
+        &MMIO_PROFILE_G17G,
+        &AON_PTD_G17G,
+    ),
+    sksm_spec(
+        "Apple G17S (M5 Pro)",
+        "apple,agx-g17s",
+        0x6050,
+        17,
+        'S',
+        300,
+        TIER_HAL300,
+        CHIP_F_DUAL_ASC
+            | CHIP_F_RAY_TRAVERSAL
+            | CHIP_F_SHARED_RO_SPARSE
+            | CHIP_F_PERSISTENT_GATING
+            | CHIP_F_TYPED_DEPS
+            | CHIP_F_CLEAN_TABLES
+            | CHIP_F_M5_FW_PREP
+            | CHIP_F_COPROC_BUFFERS
+            | CHIP_F_G17_PIPE2_RENDER
+            | CHIP_F_SKSM_AWAIT_ACK
+            | CHIP_F_REFINE_BY_HW_ID
+            | CHIP_F_M5_COMPUTE_RESOURCES,
+        5,
+        62,
+        SPARSE_RO_OFFSET_G17,
+        0x40000,
+        regs::SKSM_TAG_HAL300_X,
+        regs::SKSM_SHIFT_HAL300,
+        0x0001_8244,
+        0x23_0000_0000,
+        &MMIO_PROFILE_G17S,
+        &AON_PTD_G17S,
+    ),
+    sksm_spec(
+        "Apple G17C (M5 Max)",
+        "apple,agx-g17c",
+        0x6051,
+        17,
+        'C',
+        300,
+        TIER_HAL300,
+        CHIP_F_DUAL_ASC
+            | CHIP_F_RAY_TRAVERSAL
+            | CHIP_F_SHARED_RO_SPARSE
+            | CHIP_F_PERSISTENT_GATING
+            | CHIP_F_TYPED_DEPS
+            | CHIP_F_CLEAN_TABLES
+            | CHIP_F_PAGE_TLBI
+            | CHIP_F_M5_FW_PREP
+            | CHIP_F_COPROC_BUFFERS
+            | CHIP_F_G17_PIPE2_RENDER
+            | CHIP_F_SKSM_AWAIT_ACK,
+        5,
+        62,
+        SPARSE_RO_OFFSET_G17,
+        0x40000,
+        regs::SKSM_TAG_HAL300_X,
+        regs::SKSM_SHIFT_HAL300,
+        0x0002_fe02,
+        0x23_0000_0000,
+        &MMIO_PROFILE_G17C,
+        &AON_PTD_G17C,
+    ),
+    sksm_spec(
+        "Apple G17D (M5 Ultra)",
+        "apple,agx-g17d",
+        0x6052,
+        17,
+        'D',
+        300,
+        TIER_HAL300,
+        CHIP_F_DUAL_ASC
+            | CHIP_F_RAY_TRAVERSAL
+            | CHIP_F_SHARED_RO_SPARSE
+            | CHIP_F_PERSISTENT_GATING
+            | CHIP_F_TYPED_DEPS
+            | CHIP_F_CLEAN_TABLES
+            | CHIP_F_PAGE_TLBI
+            | CHIP_F_M5_FW_PREP
+            | CHIP_F_COPROC_BUFFERS
+            | CHIP_F_G17_PIPE2_RENDER
+            | CHIP_F_SKSM_AWAIT_ACK,
+        5,
+        62,
+        SPARSE_RO_OFFSET_G17,
+        0x40000,
+        regs::SKSM_TAG_HAL300_X,
+        regs::SKSM_SHIFT_HAL300,
+        0x0006_0000,
+        0x23_0000_0000,
+        &MMIO_PROFILE_G17D,
+        &AON_PTD_G17D,
+    ),
+    sksm_spec(
+        "Apple G18G (M6)",
+        "apple,agx-t8152",
+        0x8152,
+        18,
+        'G',
+        400,
+        TIER_HAL400,
+        CHIP_F_DUAL_ASC
+            | CHIP_F_RAY_TRAVERSAL
+            | CHIP_F_SHARED_RO_SPARSE
+            | CHIP_F_PERSISTENT_GATING
+            | CHIP_F_TYPED_DEPS
+            | CHIP_F_COPROC_BUFFERS
+            | CHIP_F_SKSM_AWAIT_ACK,
+        3,
+        63,
+        SPARSE_RO_OFFSET_G17,
+        0x40000,
+        0,
+        0,
+        0x0001_8244,
+        0x05_8000_0000,
+        &MMIO_PROFILE_G18G,
+        &AON_PTD_G17G,
     ),
 ];
 
@@ -864,7 +1234,12 @@ pub(crate) fn lookup_by_id(chip_id: u32) -> Option<&'static ChipSpec> {
 
 /// Refine a shared multi-variant DT compatible (such as `gpu,t6050`) to its exact
 /// architectural variant (`S`/`C`/`D`) using live SGX hardware ID registers.
-fn refine_by_hw_id(spec: &'static ChipSpec, family: u32, hw_variant: u32, num_dies: u32) -> &'static ChipSpec {
+fn refine_by_hw_id(
+    spec: &'static ChipSpec,
+    family: u32,
+    hw_variant: u32,
+    num_dies: u32,
+) -> &'static ChipSpec {
     if !spec.has_flag(CHIP_F_REFINE_BY_HW_ID) {
         return spec;
     }
@@ -878,7 +1253,11 @@ fn refine_by_hw_id(spec: &'static ChipSpec, family: u32, hw_variant: u32, num_di
     let expected_gen = if family == 0x0b { 17 } else { spec.gpu_gen };
     CHIPS
         .iter()
-        .find(|c| c.gpu_gen == expected_gen && c.hal_gen == spec.hal_gen && c.gpu_variant == target_variant)
+        .find(|c| {
+            c.gpu_gen == expected_gen
+                && c.hal_gen == spec.hal_gen
+                && c.gpu_variant == target_variant
+        })
         .unwrap_or(spec)
 }
 
@@ -1081,7 +1460,11 @@ impl Topology {
 
 fn unpack_core_masks(t: &mut Topology, gpu_gen: u32, raw: &[u32; 3]) {
     let width = t.num_cores_per_cluster.clamp(1, 64);
-    let stride = if gpu_gen == 15 && width <= 10 { 10 } else { width };
+    let stride = if gpu_gen == 15 && width <= 10 {
+        10
+    } else {
+        width
+    };
     let mut bit_pos = 0u32;
     for c in 0..(t.num_clusters_total as usize).min(MAX_CLUSTERS) {
         let mut mask = 0u64;
@@ -1247,7 +1630,9 @@ impl OppTable {
                     opp.volt_mv[i] = opp.volt_mv[i].max(opp.volt_mv[i - 1]);
                     opp.sram_mv[i] = opp.sram_mv[i].max(opp.volt_mv[i]).max(opp.sram_mv[i - 1]);
                     opp.volt1_mv[i] = opp.volt1_mv[i].max(opp.volt1_mv[i - 1]);
-                    opp.sram1_mv[i] = opp.sram1_mv[i].max(opp.volt1_mv[i]).max(opp.sram1_mv[i - 1]);
+                    opp.sram1_mv[i] = opp.sram1_mv[i]
+                        .max(opp.volt1_mv[i])
+                        .max(opp.sram1_mv[i - 1]);
                 }
                 opp.count = n;
                 return opp;

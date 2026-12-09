@@ -106,7 +106,9 @@ impl gem::DriverObject for AuroraGemData {
             flags: args.flags,
             owner_vm_id: args.owner_vm_id,
             readonly_mmap: args.readonly_mmap,
-            residency: AtomicU32::new(uapi::drm_aurora_gem_control_op_DRM_AURORA_GEM_CTRL_RESIDENCY_NORMAL),
+            residency: AtomicU32::new(
+                uapi::drm_aurora_gem_control_op_DRM_AURORA_GEM_CTRL_RESIDENCY_NORMAL
+            ),
             purged: AtomicBool::new(false),
             userptr: args.userptr,
             size_bytes: size,
@@ -124,10 +126,7 @@ impl gem::DriverObject for AuroraGemData {
         })
     }
 
-    fn close(
-        _obj: &<Self::Driver as kernel::drm::Driver>::Object,
-        _file: &gem::DriverFile<Self>,
-    ) {
+    fn close(_obj: &<Self::Driver as kernel::drm::Driver>::Object, _file: &gem::DriverFile<Self>) {
         /* VM mappings hold an `ARef<AuroraBo>` and remain valid until explicit
          * `VM_BIND(UNMAP)` or `VM_DESTROY`, so closing a GEM handle never rips
          * live PTEs out from under in-flight GPU work. */
@@ -262,7 +261,10 @@ pub(crate) fn bo_dma_pages(
         usize::try_from(size >> 14).map_err(|_| EINVAL)?
     };
     let total_bo_pages = bo.size() >> 14;
-    if start_page.checked_add(n_pages).is_none_or(|e| e > total_bo_pages) {
+    if start_page
+        .checked_add(n_pages)
+        .is_none_or(|e| e > total_bo_pages)
+    {
         return Err(EINVAL);
     }
 

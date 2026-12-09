@@ -19,10 +19,10 @@ use kernel::sync::aref::ARef;
 use kernel::sync::Arc;
 
 use crate::chip::{self, ChipSpec, OppTable, Topology};
-use crate::resources::ComputePolicy;
 use crate::file::AuroraFile;
 use crate::fw::Firmware;
 use crate::gem::AuroraGemData;
+use crate::resources::ComputePolicy;
 use crate::shim::{ClpcGuard, IoRegion, PmGuard};
 use crate::uat::Uat;
 
@@ -133,7 +133,7 @@ kernel::of_device_table!(
         (of::DeviceId::new(c"apple,agx-t8132"), 0x8132u32),
         (of::DeviceId::new(c"apple,agx-t8140"), 0x8140u32),
         (of::DeviceId::new(c"apple,agx-t6050"), 0x6050u32),
-        (of::DeviceId::new(c"apple,agx-g17s"),  0x6050u32),
+        (of::DeviceId::new(c"apple,agx-g17s"), 0x6050u32),
     ]
 );
 
@@ -204,15 +204,18 @@ impl platform::Driver for AuroraPlatformDriver {
             let raw_dev = dev.as_raw();
             check_verified_primary_compat(raw_dev)?;
             // SAFETY: `pdev` embeds `struct device` at `bindings::platform_device::dev`.
-            let raw_pdev = unsafe {
-                kernel::container_of!(raw_dev, bindings::platform_device, dev)
-            };
+            let raw_pdev =
+                unsafe { kernel::container_of!(raw_dev, bindings::platform_device, dev) };
 
             /* Acquire optional CLPC GPU demand handle before powering GPU (honors -EPROBE_DEFER) */
             let clpc = ClpcGuard::get(raw_dev)?;
 
             /* Stage 1: Power domains & runtime PM */
-            dev_info!(dev, "Aurora GPU probe [1/5]: powering domains ({})\n", spec.name);
+            dev_info!(
+                dev,
+                "Aurora GPU probe [1/5]: powering domains ({})\n",
+                spec.name
+            );
             let pm = PmGuard::attach(
                 raw_dev,
                 spec.is_classic(),
@@ -252,7 +255,8 @@ impl platform::Driver for AuroraPlatformDriver {
                 raw_dev,
                 c"apple,min-sram-microvolt",
                 &mut min_sram_uv,
-            ) == 0 && min_sram_uv[0] >= 100_000
+            ) == 0
+                && min_sram_uv[0] >= 100_000
             {
                 min_sram_uv[0] / 1000
             } else {
@@ -283,7 +287,16 @@ impl platform::Driver for AuroraPlatformDriver {
 
             /* Stage 4: RTKit firmware boot */
             dev_info!(dev, "Aurora GPU probe [4/5]: starting RTKit firmware\n");
-            let fw = Firmware::boot(raw_dev, raw_pdev, spec, &topo, &opp, uat.clone(), &asc, &sgx)?;
+            let fw = Firmware::boot(
+                raw_dev,
+                raw_pdev,
+                spec,
+                &topo,
+                &opp,
+                uat.clone(),
+                &asc,
+                &sgx,
+            )?;
             /* Stopped GPU firmware does not start again on this boot (Classic re-probes time
              * out on the GFX power domain, G17P fails RTKit endpoint discovery), and it calls
              * back into this module: keep the module loaded until reboot. */

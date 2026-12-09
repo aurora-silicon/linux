@@ -7,9 +7,10 @@
 
 #![allow(dead_code)]
 
-use crate::abi::{self, AbiProfile, FwChanEntry, FwDevctlRec, FwEventRecord, FwRegmapEntry,
-                 FwRingState, FwRoot, FwUatLevel, SksmWorkSlot, fill_words, put_u16, put_u32,
-                 put_u64};
+use crate::abi::{
+    self, fill_words, put_u16, put_u32, put_u64, AbiProfile, FwChanEntry, FwDevctlRec,
+    FwEventRecord, FwRegmapEntry, FwRingState, FwRoot, FwUatLevel, SksmWorkSlot,
+};
 use crate::chip::{
     ChipSpec, OppTable, Topology, CHIP_F_CLASSIC_G15_PWR, CHIP_F_DUAL_ASC, PAGE_MASK, PAGE_SHIFT,
     PAGE_SIZE,
@@ -178,6 +179,7 @@ pub(crate) fn fill_fw_root(
  * Complete G17P (T8140 / A18 Pro) Word Tables (Eliminates agfMTRAlarmHandler!)
  * ========================================================================= */
 
+#[rustfmt::skip]
 static G17P_POWER_HEAD: &[(usize, u32, usize)] = &[
     (0x4, 0x5dc00, 2), (0x10, 4, 1), (0x14, 0x3f80_0000, 1), (0x2c, 1, 2),
     (0x40, 0x64, 1), (0x44, 1, 1), (0x48, 0x3e8, 1), (0x50, 0x64, 1),
@@ -202,6 +204,7 @@ static G17P_POWER_HEAD: &[(usize, u32, usize)] = &[
     (0x1c94, 0xff00_0000, 1), (0x1c98, 0xff7f_ff7f, 74),
 ];
 
+#[rustfmt::skip]
 static G17P_POWER_TAIL: &[(usize, u32, usize)] = &[
     (0x0, 0xff7f_ff7f, 181), (0x2d4, 0x007f_ff7f, 1), (0x4d8, 0x4780_0000, 1),
     (0x4dc, 0x4220_0000, 1), (0x4e0, 0x447a_0000, 1), (0x4e4, 0x5be, 1),
@@ -234,6 +237,7 @@ static G17P_POWER_TAIL: &[(usize, u32, usize)] = &[
     (0xfc8, 0x28, 1), (0xfcc, 0x3e8, 1),
 ];
 
+#[rustfmt::skip]
 static G17P_POWER_STATE: &[(usize, u32, usize)] = &[
     (0x10, 0xf, 1), (0x14, 0x3f00_0000, 1), (0x18, 0x4088_0000, 1),
     (0x1c, 0x28, 1), (0x20, 1, 1), (0xc8, 11000, 1), (0xcc, 8000, 1),
@@ -251,6 +255,7 @@ static G17P_POWER_STATE: &[(usize, u32, usize)] = &[
     (0x620, 0x384, 1),
 ];
 
+#[rustfmt::skip]
 static G17P_HW_AUX: &[(usize, u32, usize)] = &[
     (0xac, 6, 1), (0xb8, 1, 1), (0x174, 0xac00_0000, 1), (0x178, 0xe800_000d, 1),
     (0x17c, 0xb800_0003, 1), (0x180, 0xe800_000b, 1), (0x184, 0xe800_0003, 1),
@@ -265,6 +270,7 @@ static G17P_HW_AUX: &[(usize, u32, usize)] = &[
     (0x37f4, 0x4406_8000, 1), (0x3834, 0x41c9_999a, 1), (0x38e0, 0x186a, 1),
 ];
 
+#[rustfmt::skip]
 static G17P_SEC_CFG: &[(usize, u32, usize)] = &[
     (0x14, 1, 1), (0x2c, 1, 2), (0x40, 1, 1), (0x4c, 1, 1), (0x50, 0x186a, 1),
 ];
@@ -317,7 +323,11 @@ impl FwBuf {
         let start = byte_off >> PAGE_SHIFT;
         let count = (byte_len + PAGE_SIZE - 1) >> PAGE_SHIFT;
         let end = start.saturating_add(count).min(all.len());
-        if start >= end { &[] } else { &all[start..end] }
+        if start >= end {
+            &[]
+        } else {
+            &all[start..end]
+        }
     }
 }
 
@@ -371,22 +381,20 @@ fn populate_g17p_hwdata(
     qos_va: u64,
 ) {
     const UNK_E0: [u16; 24] = [
-        0x2008, 0, 0, 0, 0, 0x2008, 0, 0, 0, 0, 0x2008, 0,
-        0x24cb, 0, 0x2cfa, 0xc98a, 0x24cb, 0xf4f6, 0xe917, 0x1877,
-        0x24cb, 0x38d9, 0, 0xbdab,
+        0x2008, 0, 0, 0, 0, 0x2008, 0, 0, 0, 0, 0x2008, 0, 0x24cb, 0, 0x2cfa, 0xc98a, 0x24cb,
+        0xf4f6, 0xe917, 0x1877, 0x24cb, 0x38d9, 0, 0xbdab,
     ];
     const UNK_2D8: [u16; 12] = [
-        0x2000, 0xfff8, 0x2cdb, 0xd32d, 0x2000, 0xf500,
-        0xe926, 0x21da, 0x2000, 0x38b6, 8, 0xc742,
+        0x2000, 0xfff8, 0x2cdb, 0xd32d, 0x2000, 0xf500, 0xe926, 0x21da, 0x2000, 0x38b6, 8, 0xc742,
     ];
     const UNK_3E0: [u16; 24] = [
-        0x7fe0, 0, 0, 0, 0, 0x7fe0, 0, 0, 0, 0, 0x7fe0, 0,
-        0x8000, 0, 0, 0, 0, 0x8000, 0, 0, 0, 0, 0x8000, 0,
+        0x7fe0, 0, 0, 0, 0, 0x7fe0, 0, 0, 0, 0, 0x7fe0, 0, 0x8000, 0, 0, 0, 0, 0x8000, 0, 0, 0, 0,
+        0x8000, 0,
     ];
     const UNK_5D8: [u16; 12] = [
-        0x2645, 0x4b23, 0x0e98, 0, 0xea5f, 0xd5a2,
-        0x3fff, 0x4000, 0x4000, 0xca5e, 0xf5a2, 0x4000,
+        0x2645, 0x4b23, 0x0e98, 0, 0xea5f, 0xd5a2, 0x3fff, 0x4000, 0x4000, 0xca5e, 0xf5a2, 0x4000,
     ];
+    #[rustfmt::skip]
     const FIXED: &[(usize, u32)] = &[
         (0x0e94, 1), (0x0e98, 1), (0x0ea0, 1), (0x0ea4, 1), (0x0eb8, 1),
         (0x0ec0, 1), (0x0ec8, 1), (0x0ed0, 0x5dc0), (0x0ed4, 1), (0x0ed8, 0x10),
@@ -411,23 +419,43 @@ fn populate_g17p_hwdata(
     put_u64(hw, 0x20, 0x2ff_ffff_8000);
     put_u64(hw, 0x28, 0xffff_fc21_8140_0000);
 
-    for (i, &v) in UNK_E0.iter().enumerate() { put_u16(hw, 0xe0 + i * 2, v); }
-    for (i, &v) in UNK_2D8.iter().enumerate() { put_u16(hw, 0x2d8 + i * 2, v); }
-    for (i, &v) in UNK_3E0.iter().enumerate() { put_u16(hw, 0x3e0 + i * 2, v); }
-    for (i, &v) in UNK_5D8.iter().enumerate() { put_u16(hw, 0x5d8 + i * 2, v); }
+    for (i, &v) in UNK_E0.iter().enumerate() {
+        put_u16(hw, 0xe0 + i * 2, v);
+    }
+    for (i, &v) in UNK_2D8.iter().enumerate() {
+        put_u16(hw, 0x2d8 + i * 2, v);
+    }
+    for (i, &v) in UNK_3E0.iter().enumerate() {
+        put_u16(hw, 0x3e0 + i * 2, v);
+    }
+    for (i, &v) in UNK_5D8.iter().enumerate() {
+        put_u16(hw, 0x5d8 + i * 2, v);
+    }
 
     put_u32(hw, 0xe90, spec.chip_id);
-    for &(off, val) in FIXED { put_u32(hw, off, val); }
+    for &(off, val) in FIXED {
+        put_u32(hw, off, val);
+    }
     put_u16(hw, 0x258e, 12);
-    for i in 0..12 { put_u32(hw, 0x25b4 + i * 4, u32::MAX); }
+    for i in 0..12 {
+        put_u32(hw, 0x25b4 + i * 4, u32::MAX);
+    }
 
     /* PerfGroup A (+0xfc4) & PerfGroup B (+0x1cd8) using exact 16-OPP t8140 mapping */
     put_u32(hw, 0xfc4, 10);
     put_u32(hw, 0x1cd8, 10);
     let max_idx = opp.count.saturating_sub(1);
     for i in 0..11 {
-        let ia = if opp.count >= 16 { STATES_A[i] } else { i.min(max_idx) };
-        let ib = if opp.count >= 16 { STATES_B[i] } else { i.min(max_idx) };
+        let ia = if opp.count >= 16 {
+            STATES_A[i]
+        } else {
+            i.min(max_idx)
+        };
+        let ib = if opp.count >= 16 {
+            STATES_B[i]
+        } else {
+            i.min(max_idx)
+        };
 
         put_u32(hw, 0xfc4 + 4 + i * 4, opp.freq_mhz[ia]);
         put_u32(hw, 0x1cd8 + 4 + i * 4, opp.freq_mhz[ib]);
@@ -548,9 +576,14 @@ const fn m5_hw_reloc(off: usize) -> usize {
     } else {
         off + 0x12c
     };
-    if base >= 0x267c { base + 8 } else { base }
+    if base >= 0x267c {
+        base + 8
+    } else {
+        base
+    }
 }
 
+#[rustfmt::skip]
 static M5_STATUS_CONFIG_WORDS: &[(usize, u32)] = &[
     (0x010, 0x0000_001f), (0x014, 0x3e0a_3d71), (0x018, 0x401a_e148),
     (0x01c, 0x0000_0028), (0x020, 0x0000_0001), (0x0c8, 0x0000_2af8),
@@ -583,6 +616,7 @@ fn populate_m5_hwdata(
     policy_state_va: u64,
     aon_ptd_va: u64,
 ) {
+    #[rustfmt::skip]
     const M5_PLAT: &[(usize, u32)] = &[
         (0x0004, 0x0000_006f), (0x0008, 0xffc0_0000), (0x0014, 0x0000_0010),
         (0x001c, 0x0000_0010), (0x0020, 0xffff_8000), (0x0024, 0x0000_02ff),
@@ -659,21 +693,53 @@ fn populate_m5_hwdata(
         let s1 = opp.sram1_mv[idx].max(v1).max(720);
         for lane in 0..16 {
             let use_l1 = opp.lanes >= 2 && lane == 1;
-            put_u32(hw, 0x1124 + (st * 16 + lane) * 4, if use_l1 { v1 } else { v0 });
-            put_u32(hw, 0x1524 + (st * 16 + lane) * 4, if use_l1 { s1 } else { s0 });
+            put_u32(
+                hw,
+                0x1124 + (st * 16 + lane) * 4,
+                if use_l1 { v1 } else { v0 },
+            );
+            put_u32(
+                hw,
+                0x1524 + (st * 16 + lane) * 4,
+                if use_l1 { s1 } else { s0 },
+            );
         }
     }
     const RELATIVE_POWER_MAIN: [u32; 16] = [
-        0x0000_0000, 0x4106_f651, 0x413e_a3b9, 0x4180_c1c6,
-        0x41b4_33fc, 0x41cc_af2d, 0x41f7_a8ee, 0x4210_4b59,
-        0x4228_d2f7, 0x4249_56c5, 0x426d_29a9, 0x428d_a278,
-        0x42b4_e595, 0x42c8_0000, 0x0000_0000, 0x0000_0000,
+        0x0000_0000,
+        0x4106_f651,
+        0x413e_a3b9,
+        0x4180_c1c6,
+        0x41b4_33fc,
+        0x41cc_af2d,
+        0x41f7_a8ee,
+        0x4210_4b59,
+        0x4228_d2f7,
+        0x4249_56c5,
+        0x426d_29a9,
+        0x428d_a278,
+        0x42b4_e595,
+        0x42c8_0000,
+        0x0000_0000,
+        0x0000_0000,
     ];
     const RELATIVE_POWER_AUX: [u32; 16] = [
-        0x0000_0000, 0x4105_a0ed, 0x414a_36f5, 0x418b_74a8,
-        0x41c1_510d, 0x41df_97fb, 0x420b_e387, 0x4223_193c,
-        0x423c_c4e6, 0x4260_4354, 0x427e_f922, 0x4295_7243,
-        0x42b6_ec22, 0x42c8_0000, 0x0000_0000, 0x0000_0000,
+        0x0000_0000,
+        0x4105_a0ed,
+        0x414a_36f5,
+        0x418b_74a8,
+        0x41c1_510d,
+        0x41df_97fb,
+        0x420b_e387,
+        0x4223_193c,
+        0x423c_c4e6,
+        0x4260_4354,
+        0x427e_f922,
+        0x4295_7243,
+        0x42b6_ec22,
+        0x42c8_0000,
+        0x0000_0000,
+        0x0000_0000,
     ];
     for i in 0..16usize {
         put_u32(hw, 0x19e4 + i * 4, RELATIVE_POWER_MAIN[i]);
@@ -759,6 +825,7 @@ fn populate_m5_hwdata(
         for i in 0..512usize {
             put_u16(p, 0x1cab + i * 2, i16::MAX as u16);
         }
+        #[rustfmt::skip]
         const M5_POL_CTRL: &[(usize, u32)] = &[
             (0x09cc, 0x0000_0271), (0x09d8, 0x3f7f_2e9f), (0x09e0, 0x3b51_6154),
             (0x09e8, 0x3ca5_9586), (0x09f4, 0x47c1_2200), (0x09f8, 0x40a9_0fdb),
@@ -832,10 +899,32 @@ fn populate_m5_hwdata(
             put_u32(p, off, val);
         }
         for &off in &[
-            0x0a08usize, 0x0a0c, 0x0a4c, 0x0ac0, 0x0b90, 0x22d8, 0x2390, 0x2394,
-            0x23d4, 0x2d68, 0x2d6c, 0x2dac, 0x4124, 0x45d4, 0x45d8, 0x4618,
-            0x4764, 0x4820, 0x49b8, 0x49bc, 0x4a98, 0x4a9c, 0x4b04, 0x4b08,
-            0x4b14, 0x4b48,
+            0x0a08usize,
+            0x0a0c,
+            0x0a4c,
+            0x0ac0,
+            0x0b90,
+            0x22d8,
+            0x2390,
+            0x2394,
+            0x23d4,
+            0x2d68,
+            0x2d6c,
+            0x2dac,
+            0x4124,
+            0x45d4,
+            0x45d8,
+            0x4618,
+            0x4764,
+            0x4820,
+            0x49b8,
+            0x49bc,
+            0x4a98,
+            0x4a9c,
+            0x4b04,
+            0x4b08,
+            0x4b14,
+            0x4b48,
         ] {
             put_u32(p, off, max_pct);
         }
@@ -868,9 +957,8 @@ pub(crate) fn encode_m5_region_c(rc: &mut [u8], n_states: u32, max_pwr: u32) {
     put_u32(rc, 0x0034, 1);
     put_u32(rc, 0x003c, 0x78);
     const RC_RUN_0054: [u8; 24] = [
-        0xff, 0xff, 0x28, 0x00, 0xff, 0xff, 0x00, 0x00,
-        0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00,
-        0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00,
+        0xff, 0xff, 0x28, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00,
     ];
     rc[0x0054..0x006c].copy_from_slice(&RC_RUN_0054);
     put_u32(rc, 0x0078, 1);
@@ -880,10 +968,20 @@ pub(crate) fn encode_m5_region_c(rc: &mut [u8], n_states: u32, max_pwr: u32) {
     put_u32(rc, 0x0098, 0x03e8);
 
     const RC_RUN_07C4: [u32; 14] = [
-        0x0000_07d0, 0x3f80_0000, 0x3f4c_cccd, 0x3e4c_cccd,
-        0x3f66_6666, 0x3dcc_cccd, 0x3e80_0000, 0x3f19_999a,
-        0x3f66_6666, 0x0000_0006, 0x0000_0001, 0x0000_0001,
-        0x0000_0064, 0x0000_0064,
+        0x0000_07d0,
+        0x3f80_0000,
+        0x3f4c_cccd,
+        0x3e4c_cccd,
+        0x3f66_6666,
+        0x3dcc_cccd,
+        0x3e80_0000,
+        0x3f19_999a,
+        0x3f66_6666,
+        0x0000_0006,
+        0x0000_0001,
+        0x0000_0001,
+        0x0000_0064,
+        0x0000_0064,
     ];
     for (i, &w) in RC_RUN_07C4.iter().enumerate() {
         put_u32(rc, 0x07c4 + i * 4, w);
@@ -941,8 +1039,8 @@ pub(crate) fn encode_m5_region_c(rc: &mut [u8], n_states: u32, max_pwr: u32) {
     put_u32(rc, 0x07e4, 0x3f19_999a);
     put_u32(rc, 0x1c30, 250);
     const FW_UTIL: [u8; 32] = [
-        1, 0, 0, 0, 0, 2, 2, 1, 1, 40, 10, 1, 1, 1, 2, 40,
-        10, 1, 1, 1, 2, 40, 10, 1, 1, 1, 1, 40, 10, 1, 1, 0,
+        1, 0, 0, 0, 0, 2, 2, 1, 1, 40, 10, 1, 1, 1, 2, 40, 10, 1, 1, 1, 2, 40, 10, 1, 1, 1, 1, 40,
+        10, 1, 1, 0,
     ];
     rc[0x09e8..0x0a08].copy_from_slice(&FW_UTIL);
 }
@@ -969,16 +1067,15 @@ pub(crate) fn populate_sksm_bundle(
     let pwr_state_off: usize = if is_m5 { 0x00ea80 } else { 0x00e780 };
 
     const M5_WORK_OFFS: [usize; 12] = [
-        0x1cb80, 0x22b80, 0x28b80, 0x1b380, 0x21380, 0x27380,
-        0x19b80, 0x1fb80, 0x25b80, 0x18380, 0x1e380, 0x24380,
+        0x1cb80, 0x22b80, 0x28b80, 0x1b380, 0x21380, 0x27380, 0x19b80, 0x1fb80, 0x25b80, 0x18380,
+        0x1e380, 0x24380,
     ];
     const HAL200_WORK_OFFS: [usize; 12] = [
-        0x10dc0, 0x16dc0, 0x1cdc0, 0x0f5c0, 0x155c0, 0x1b5c0,
-        0x0ddc0, 0x13dc0, 0x19dc0, 0x0c5c0, 0x125c0, 0x185c0,
+        0x10dc0, 0x16dc0, 0x1cdc0, 0x0f5c0, 0x155c0, 0x1b5c0, 0x0ddc0, 0x13dc0, 0x19dc0, 0x0c5c0,
+        0x125c0, 0x185c0,
     ];
     const GRID_OFFS: [usize; 12] = [
-        0x0c0, 0x1c0, 0x2c0, 0x080, 0x180, 0x280,
-        0x040, 0x140, 0x240, 0x000, 0x100, 0x200,
+        0x0c0, 0x1c0, 0x2c0, 0x080, 0x180, 0x280, 0x040, 0x140, 0x240, 0x000, 0x100, 0x200,
     ];
     const M5_VIEWS: [u64; 5] = [0x2880, 0x34c0, 0x4540, 0x17a40, 0x17ac0];
     const HAL200_VIEWS: [u64; 5] = [0x2740, 0x3380, 0x4400, 0xbc80, 0xbd00];
@@ -998,13 +1095,22 @@ pub(crate) fn populate_sksm_bundle(
         put_u64(pp, 0x08, 0x3d40_0000_3400);
         put_u64(pp, 0x10, 0x1d00);
         let c_pages: u64 = 21 * 0x100;
-        put_u64(pp, 0x20, (0x4_0000u64 << 41) | (LOW_COMPUTE_POOL_PAGE_LIST >> 7));
+        put_u64(
+            pp,
+            0x20,
+            (0x4_0000u64 << 41) | (LOW_COMPUTE_POOL_PAGE_LIST >> 7),
+        );
         put_u64(pp, 0x28, c_pages << 33);
         put_u64(pp, 0x30, c_pages);
 
         if let Some(u) = uat {
-            let _ = u.map_lower_fw_pages(LOW_PB_DESCRIPTORS, out.pb_desc.pages(), PTE_GPU_SHARED_RW);
-            let _ = u.map_lower_fw_pages(LOW_PAGE_POOL_DESCRIPTORS, out.page_pool_desc.pages(), PTE_GPU_SHARED_RW);
+            let _ =
+                u.map_lower_fw_pages(LOW_PB_DESCRIPTORS, out.pb_desc.pages(), PTE_GPU_SHARED_RW);
+            let _ = u.map_lower_fw_pages(
+                LOW_PAGE_POOL_DESCRIPTORS,
+                out.page_pool_desc.pages(),
+                PTE_GPU_SHARED_RW,
+            );
             if is_m5 {
                 for slot in 0..4u64 {
                     let off = slot * 0x2_8000;
@@ -1015,8 +1121,16 @@ pub(crate) fn populate_sksm_bundle(
                     );
                 }
             } else {
-                let _ = u.map_lower_fw_pages(LOW_COMPLETION_RINGS[0], out.comp_ring0.pages(), PTE_GPU_SHARED_RW);
-                let _ = u.map_lower_fw_pages(LOW_COMPLETION_RINGS[1], out.comp_ring1.pages(), PTE_GPU_SHARED_RW);
+                let _ = u.map_lower_fw_pages(
+                    LOW_COMPLETION_RINGS[0],
+                    out.comp_ring0.pages(),
+                    PTE_GPU_SHARED_RW,
+                );
+                let _ = u.map_lower_fw_pages(
+                    LOW_COMPLETION_RINGS[1],
+                    out.comp_ring1.pages(),
+                    PTE_GPU_SHARED_RW,
+                );
             }
         }
     }
@@ -1054,13 +1168,17 @@ pub(crate) fn populate_sksm_bundle(
             out.comp_ring0.gpu_va,
             out.comp_ring1.gpu_va,
             out.qos.gpu_va,
-            out.lower_uma.gpu_va, /* 16 KiB-aligned M5 kick_shared */
+            out.lower_uma.gpu_va,            /* 16 KiB-aligned M5 kick_shared */
             pva + sec_aux_status_off as u64, /* M5 policy_state */
-            out.region_a.gpu_va + 0x2000, /* M5 AON PTD */
+            out.region_a.gpu_va + 0x2000,    /* M5 AON PTD */
         );
     }
 
-    let work_offs = if is_m5 { &M5_WORK_OFFS } else { &HAL200_WORK_OFFS };
+    let work_offs = if is_m5 {
+        &M5_WORK_OFFS
+    } else {
+        &HAL200_WORK_OFFS
+    };
     let views = if is_m5 { &M5_VIEWS } else { &HAL200_VIEWS };
 
     /* Primary MainConfig */
@@ -1078,17 +1196,47 @@ pub(crate) fn populate_sksm_bundle(
 
     for ch in 0..12 {
         let st_va = pva + GRID_OFFS[ch] as u64;
-        put_ch(bundle, pri_mc_off, ch, [st_va, st_va + 0x10, st_va + 0x20, bva + work_offs[ch] as u64]);
+        put_ch(
+            bundle,
+            pri_mc_off,
+            ch,
+            [
+                st_va,
+                st_va + 0x10,
+                st_va + 0x20,
+                bva + work_offs[ch] as u64,
+            ],
+        );
         // SAFETY: offsets are inside `priv_cluster` and `bundle` allocations.
         unsafe {
             out.work_states[ch] = out.priv_cluster.cpu.add(GRID_OFFS[ch]).cast();
             out.work_rings[ch] = out.bundle.cpu.add(work_offs[ch]).cast();
         }
     }
-    put_ch(bundle, pri_mc_off, 12, [pva + 0x300, pva + 0x310, pva + 0x320, bva + (pri_mc_off + 0x4c0) as u64]);
+    put_ch(
+        bundle,
+        pri_mc_off,
+        12,
+        [
+            pva + 0x300,
+            pva + 0x310,
+            pva + 0x320,
+            bva + (pri_mc_off + 0x4c0) as u64,
+        ],
+    );
     let psa = pva + pri_status_a_off as u64;
-    put_ch(bundle, pri_mc_off, 13, [psa + 0x40, psa + 0x2c0, psa + 0x80, psa + 0x4ac0]);
-    put_ch(bundle, pri_mc_off, 14, [psa + 0x240, psa + 0xa6ac0, psa + 0x280, psa + 0xafac0]);
+    put_ch(
+        bundle,
+        pri_mc_off,
+        13,
+        [psa + 0x40, psa + 0x2c0, psa + 0x80, psa + 0x4ac0],
+    );
+    put_ch(
+        bundle,
+        pri_mc_off,
+        14,
+        [psa + 0x240, psa + 0xa6ac0, psa + 0x280, psa + 0xafac0],
+    );
     put_ch(bundle, pri_mc_off, 15, [psa + 0x2d2c0, 0, 0, 0]);
 
     for (i, &v) in views.iter().enumerate() {
@@ -1116,18 +1264,45 @@ pub(crate) fn populate_sksm_bundle(
     put_u64(bundle, sec_mc_off + 0x008, bva + rep_off as u64);
     put_u64(bundle, sec_mc_off + 0x010, bva + rep_off as u64);
     let sc = pva + sec_ctrl_off as u64;
-    put_ch(bundle, sec_mc_off, 12, [sc, sc + 0x10, sc + 0x20, bva + (sec_mc_off + 0x4c0) as u64]);
+    put_ch(
+        bundle,
+        sec_mc_off,
+        12,
+        [sc, sc + 0x10, sc + 0x20, bva + (sec_mc_off + 0x4c0) as u64],
+    );
     let ssa = pva + sec_status_a_off as u64;
-    put_ch(bundle, sec_mc_off, 13, [ssa + 0x40, ssa + 0x2c0, ssa + 0x80, ssa + 0x4ac0]);
-    put_ch(bundle, sec_mc_off, 14, [ssa + 0x240, ssa + 0xa6ac0, ssa + 0x280, ssa + 0xafac0]);
+    put_ch(
+        bundle,
+        sec_mc_off,
+        13,
+        [ssa + 0x40, ssa + 0x2c0, ssa + 0x80, ssa + 0x4ac0],
+    );
+    put_ch(
+        bundle,
+        sec_mc_off,
+        14,
+        [ssa + 0x240, ssa + 0xa6ac0, ssa + 0x280, ssa + 0xafac0],
+    );
     put_ch(bundle, sec_mc_off, 15, [ssa + 0x2d2c0, 0, 0, 0]);
     put_u64(bundle, sec_mc_off + 0x2d8, LOW_PB_DESCRIPTORS);
     put_u64(bundle, sec_mc_off + 0x2e8, LOW_PAGE_POOL_DESCRIPTORS);
     put_u32(bundle, sec_mc_off + 0x300, if is_m5 { 0x0c } else { 0x04 });
-    put_u64(bundle, sec_mc_off + if is_m5 { 0x481 } else { 0x471 }, bva + policy_off as u64);
+    put_u64(
+        bundle,
+        sec_mc_off + if is_m5 { 0x481 } else { 0x471 },
+        bva + policy_off as u64,
+    );
 
     /* Opening DevCtl records & producer = 1 */
-    put_u32(bundle, pri_mc_off + 0x4c0, if is_m5 { abi::DEVCTL_M5_OPEN_PRI } else { abi::DEVCTL_HAL200_OPEN_PRI });
+    put_u32(
+        bundle,
+        pri_mc_off + 0x4c0,
+        if is_m5 {
+            abi::DEVCTL_M5_OPEN_PRI
+        } else {
+            abi::DEVCTL_HAL200_OPEN_PRI
+        },
+    );
     put_u32(bundle, sec_mc_off + 0x4c0, abi::DEVCTL_SKSM_OPEN_SEC);
     put_u32(priv_buf, 0x300 + 0x20, 1);
     put_u32(priv_buf, sec_ctrl_off + 0x20, 1);
@@ -1144,7 +1319,11 @@ pub(crate) fn populate_sksm_bundle(
         put_u64(priv_buf, 0x340 + 0x4ac8, out.fwctl.gpu_va + 0x40);
         put_u32(priv_buf, 0x340 + 0xe714, 1);
         put_u32(priv_buf, 0x340 + 0xe71c, 0);
-        put_u64(priv_buf, 0x340 + 0xe720, status_b_va + (cfg_rel + 0x774) as u64);
+        put_u64(
+            priv_buf,
+            0x340 + 0xe720,
+            status_b_va + (cfg_rel + 0x774) as u64,
+        );
         for &(off, val) in M5_STATUS_CONFIG_WORDS {
             put_u32(priv_buf, pwr_state_off + off, val);
         }
@@ -1158,7 +1337,10 @@ pub(crate) fn populate_sksm_bundle(
         put_u64(priv_buf, 0x340 + 0x48e0, out.fwctl.gpu_va);
         put_u64(priv_buf, 0x340 + 0x48e8, out.fwctl.gpu_va + 0x40);
         put_u32(priv_buf, 0x340 + 0xe434, 1);
-        fill_words(&mut priv_buf[pwr_state_off..pwr_state_off + 0x6c0], G17P_POWER_STATE);
+        fill_words(
+            &mut priv_buf[pwr_state_off..pwr_state_off + 0x6c0],
+            G17P_POWER_STATE,
+        );
         if sec_cfg_off + 0x80 <= priv_buf.len() {
             fill_words(&mut priv_buf[sec_cfg_off..sec_cfg_off + 0x80], G17P_SEC_CFG);
         }
@@ -1216,30 +1398,49 @@ pub(crate) fn populate_sksm_bundle(
 
 #[inline]
 const fn c27_main_off(off: usize) -> usize {
-    if off < 0x640 { off }
-    else if off < 0xe90 { off + 0x118 }
-    else if off < 0xebc { off + 0x120 }
-    else if off < 0x25b4 { off + 0x11c }
-    else if off < 0x263c { off + 0x120 }
-    else { off + 0x124 }
+    if off < 0x640 {
+        off
+    } else if off < 0xe90 {
+        off + 0x118
+    } else if off < 0xebc {
+        off + 0x120
+    } else if off < 0x25b4 {
+        off + 0x11c
+    } else if off < 0x263c {
+        off + 0x120
+    } else {
+        off + 0x124
+    }
 }
 
 #[inline]
 const fn c27_glob_off(off: usize, is_g15: bool) -> usize {
-    if off < 0x38 { off }
-    else if is_g15 && off >= 0xe28 { off + 5 }
-    else { off + 4 }
+    if off < 0x38 {
+        off
+    } else if is_g15 && off >= 0xe28 {
+        off + 5
+    } else {
+        off + 4
+    }
 }
 
 #[inline]
 const fn c27_pwr_off(off: usize) -> usize {
-    if off < 0x9c { off }
-    else if off < 0x28b0 { off + 0x10 }
-    else if off < 0x2d08 { off + 0x28 }
-    else if off < 0x3b50 { off + 0x20 }
-    else if off < 0x62c4 { off + 0x48 }
-    else if off < 0x63cc { off + 0x28 }
-    else { off + 0x6a8 }
+    if off < 0x9c {
+        off
+    } else if off < 0x28b0 {
+        off + 0x10
+    } else if off < 0x2d08 {
+        off + 0x28
+    } else if off < 0x3b50 {
+        off + 0x20
+    } else if off < 0x62c4 {
+        off + 0x48
+    } else if off < 0x63cc {
+        off + 0x28
+    } else {
+        off + 0x6a8
+    }
 }
 
 pub(crate) fn populate_classic_bundle(
@@ -1250,16 +1451,16 @@ pub(crate) fn populate_classic_bundle(
     num_cores_total: u32,
     out: &mut InitData,
 ) {
+    #[rustfmt::skip]
     const GLOB_FIXED: &[(usize, u32)] = &[
         (0x0024, 3000), (0x0078, 1), (0x0998, 40), (0x099c, 10),
         (0x09a0, 250), (0x09b8, 2), (0x09bc, 40), (0x09c0, 5),
         (0x09c8, 750), (0x09cc, 800), (0x0e28, 3),
     ];
     const PWR_CEILING_OFFS: &[usize] = &[
-        0x09f0, 0x09f4, 0x0a38, 0x0aa8, 0x0aac, 0x0af0,
-        0x0b78, 0x0b7c, 0x0b80, 0x0bc0, 0x22b0, 0x22b4,
-        0x22f8, 0x2210, 0x2870, 0x2a3c, 0x2b84, 0x2b88,
-        0x2b8c, 0x2bcc, 0x2c40, 0x2c44, 0x2c88, 0x279e,
+        0x09f0, 0x09f4, 0x0a38, 0x0aa8, 0x0aac, 0x0af0, 0x0b78, 0x0b7c, 0x0b80, 0x0bc0, 0x22b0,
+        0x22b4, 0x22f8, 0x2210, 0x2870, 0x2a3c, 0x2b84, 0x2b88, 0x2b8c, 0x2bcc, 0x2c40, 0x2c44,
+        0x2c88, 0x279e,
     ];
 
     let is_g15_abi = spec.is_classic_g15();
@@ -1278,18 +1479,45 @@ pub(crate) fn populate_classic_bundle(
         spec.default_sgx_phys
     };
     let scratch_va = FW_SCRATCH_VA_42BIT;
-    let scratch_ptr = if is_mc_hb { scratch_va + 0x12068 } else { scratch_va };
+    let scratch_ptr = if is_mc_hb {
+        scratch_va + 0x12068
+    } else {
+        scratch_va
+    };
 
     if let Some(u) = uat {
         if !out.lower_uma.cpu.is_null() && !out.lower_param.cpu.is_null() {
-            let _ = u.map_lower_fw_pages(CLASSIC_LOWER_UMA_VA, out.lower_uma.pages(), PTE_GPU_FW_SHARED_RW);
-            let _ = u.map_lower_fw_pages(CLASSIC_LOWER_PARAM_VA, out.lower_param.pages(), PTE_GPU_FW_SHARED_RW);
+            let _ = u.map_lower_fw_pages(
+                CLASSIC_LOWER_UMA_VA,
+                out.lower_uma.pages(),
+                PTE_GPU_FW_SHARED_RW,
+            );
+            let _ = u.map_lower_fw_pages(
+                CLASSIC_LOWER_PARAM_VA,
+                out.lower_param.pages(),
+                PTE_GPU_FW_SHARED_RW,
+            );
         }
         if is_mc_hb {
-            let _ = u.map_kernel_fw_range(scratch_va - spec.ttb1_base, sgx_base_pa + 0xd6_0000, 0x14000, PTE_FW_SHARED_RW);
-            let _ = u.map_kernel_fw_range((scratch_va + 0x18000) - spec.ttb1_base, sgx_base_pa + 0xd7_4000, 0x0c000, PTE_FW_SHARED_RW);
+            let _ = u.map_kernel_fw_range(
+                scratch_va - spec.ttb1_base,
+                sgx_base_pa + 0xd6_0000,
+                0x14000,
+                PTE_FW_SHARED_RW,
+            );
+            let _ = u.map_kernel_fw_range(
+                (scratch_va + 0x18000) - spec.ttb1_base,
+                sgx_base_pa + 0xd7_4000,
+                0x0c000,
+                PTE_FW_SHARED_RW,
+            );
         } else {
-            let _ = u.map_kernel_fw_range(scratch_va - spec.ttb1_base, sgx_base_pa + 0xd6_0000, 0x08000, PTE_FW_SHARED_RW);
+            let _ = u.map_kernel_fw_range(
+                scratch_va - spec.ttb1_base,
+                sgx_base_pa + 0xd6_0000,
+                0x08000,
+                PTE_FW_SHARED_RW,
+            );
         }
     }
 
@@ -1313,7 +1541,11 @@ pub(crate) fn populate_classic_bundle(
         let o = rt + 0x20 + i * 0x20;
         put_u64(bundle, o, st_va);
         put_u64(bundle, o + 8, st_va + comp_off);
-        put_u64(bundle, o + 16, if ring_hdr != 0 { rg_va } else { st_va + 0x20 });
+        put_u64(
+            bundle,
+            o + 16,
+            if ring_hdr != 0 { rg_va } else { st_va + 0x20 },
+        );
         put_u64(bundle, o + 24, rg_va + ring_hdr);
     }
     put_u64(bundle, rt + 0x1a0, pva);
@@ -1362,8 +1594,16 @@ pub(crate) fn populate_classic_bundle(
     put_u32(bundle, c27_main_off(0x0ed4), 1);
     put_u32(bundle, c27_main_off(0x0ed8), 8);
     put_u32(bundle, c27_main_off(0x0ee0), 1);
-    put_u64(bundle, c27_main_off(0x0f24), if is_mc_hb { 4 } else { 0x0000_0006_0700_2004 });
-    put_u32(bundle, c27_main_off(0x0fc0), if is_mc_hb { 20 } else { opp.count as u32 });
+    put_u64(
+        bundle,
+        c27_main_off(0x0f24),
+        if is_mc_hb { 4 } else { 0x0000_0006_0700_2004 },
+    );
+    put_u32(
+        bundle,
+        c27_main_off(0x0fc0),
+        if is_mc_hb { 20 } else { opp.count as u32 },
+    );
     put_u32(bundle, c27_main_off(0x0fc4), ceiling as u32);
 
     for i in 0..=ceiling {
@@ -1375,8 +1615,16 @@ pub(crate) fn populate_classic_bundle(
         };
         put_u32(bundle, c27_main_off(0x1808 + i * 4), aux_f);
         for core in 0..16 {
-            put_u32(bundle, c27_main_off(0x1008 + (i * 16 + core) * 4), opp.volt_mv[i]);
-            put_u32(bundle, c27_main_off(0x1408 + (i * 16 + core) * 4), opp.sram_mv[i]);
+            put_u32(
+                bundle,
+                c27_main_off(0x1008 + (i * 16 + core) * 4),
+                opp.volt_mv[i],
+            );
+            put_u32(
+                bundle,
+                c27_main_off(0x1408 + (i * 16 + core) * 4),
+                opp.sram_mv[i],
+            );
         }
     }
     put_u32(bundle, c27_main_off(0x2544), if is_mc_hb { 5 } else { 4 });
@@ -1385,7 +1633,11 @@ pub(crate) fn populate_classic_bundle(
     put_u32(bundle, c27_main_off(0x2550), 7);
     put_u32(bundle, c27_main_off(0x2554), 7);
     put_u32(bundle, c27_main_off(0x2568), if is_mc_hb { 0 } else { 8 });
-    put_u32(bundle, c27_main_off(0x2570), if is_mc_hb { num_cores_total } else { 1 });
+    put_u32(
+        bundle,
+        c27_main_off(0x2570),
+        if is_mc_hb { num_cores_total } else { 1 },
+    );
     put_u32(bundle, c27_main_off(0x259c), 1);
     if is_mc_hb {
         put_u32(bundle, 0x275c, 1);

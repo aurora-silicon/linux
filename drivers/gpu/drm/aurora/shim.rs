@@ -211,10 +211,7 @@ extern "C" {
         src: *const c_void,
         len: usize,
     ) -> c_int;
-    fn aurora_shim_vma_revoke(
-        obj: *mut bindings::drm_gem_object,
-        file: *mut bindings::drm_file,
-    );
+    fn aurora_shim_vma_revoke(obj: *mut bindings::drm_gem_object, file: *mut bindings::drm_file);
     fn aurora_shim_warn_render_target(
         dev: *mut bindings::device,
         err: c_int,
@@ -740,7 +737,11 @@ pub(crate) fn of_read_opps(
             max_n,
         )
     };
-    if n < 0 { (0, 1) } else { (n as usize, (lanes as usize).clamp(1, 2)) }
+    if n < 0 {
+        (0, 1)
+    } else {
+        (n as usize, (lanes as usize).clamp(1, 2))
+    }
 }
 
 #[inline]
@@ -794,7 +795,11 @@ pub(crate) fn adt_read_gpu_opps(
             max_n,
         )
     };
-    if n < 0 { 0 } else { n as usize }
+    if n < 0 {
+        0
+    } else {
+        n as usize
+    }
 }
 
 pub(crate) struct ClpcGuard(*mut ClpcCtx);
@@ -955,15 +960,20 @@ pub(crate) fn gem_zero_range(obj: *mut bindings::drm_gem_object, off: usize, len
 }
 
 /// Copy `src` to byte `off` of a shmem GEM object page by page and clean it for the GPU.
-pub(crate) fn gem_write_range(obj: *mut bindings::drm_gem_object, off: usize, src: &[u8]) -> Result {
+pub(crate) fn gem_write_range(
+    obj: *mut bindings::drm_gem_object,
+    off: usize,
+    src: &[u8],
+) -> Result {
     // SAFETY: `obj` is a live shmem GEM object and `src` is valid for `src.len()` bytes.
-    to_result(unsafe {
-        aurora_shim_gem_write_range(obj, off, src.as_ptr().cast(), src.len())
-    })
+    to_result(unsafe { aurora_shim_gem_write_range(obj, off, src.as_ptr().cast(), src.len()) })
 }
 
 #[inline]
-pub(crate) fn vma_allow(obj: *mut bindings::drm_gem_object, file: *mut bindings::drm_file) -> Result {
+pub(crate) fn vma_allow(
+    obj: *mut bindings::drm_gem_object,
+    file: *mut bindings::drm_file,
+) -> Result {
     // SAFETY: `obj` and `file` are live DRM objects.
     to_result(unsafe { aurora_shim_vma_allow(obj, file) })
 }

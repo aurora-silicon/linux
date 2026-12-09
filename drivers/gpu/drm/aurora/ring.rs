@@ -258,7 +258,9 @@ pub(crate) fn decode_packet(
 
         match sub.type_ as u32 {
             uapi::drm_aurora_sub_type_DRM_AURORA_SUB_TIMESTAMPS => {
-                if sub.count > 1 || pay_len != core::mem::size_of::<uapi::drm_aurora_sub_timestamps>() {
+                if sub.count > 1
+                    || pay_len != core::mem::size_of::<uapi::drm_aurora_sub_timestamps>()
+                {
                     return Err(EINVAL);
                 }
                 out.timestamps = read_pod(pkt, pay_off).ok_or(EINVAL)?;
@@ -320,7 +322,11 @@ pub(crate) fn read_next(
     let hdr: uapi::drm_aurora_pkt_hdr = read_pod(&hdr_bytes, 0).ok_or(EINVAL)?;
     let pkt_size = hdr.size_bytes;
 
-    if pkt_size < HDR_SIZE as u32 || pkt_size > avail || pkt_size > MAX_PKT_BYTES || (pkt_size & 7) != 0 {
+    if pkt_size < HDR_SIZE as u32
+        || pkt_size > avail
+        || pkt_size > MAX_PKT_BYTES
+        || (pkt_size & 7) != 0
+    {
         return Err(EINVAL);
     }
 

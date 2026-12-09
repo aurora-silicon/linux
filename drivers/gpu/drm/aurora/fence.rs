@@ -321,11 +321,7 @@ impl StampSlot {
         }
     }
 
-    pub(crate) fn push(
-        &self,
-        user_seq: u64,
-        is_compute: bool,
-    ) -> Result<(Fence, u64)> {
+    pub(crate) fn push(&self, user_seq: u64, is_compute: bool) -> Result<(Fence, u64)> {
         self.push_full(user_seq, is_compute, core::ptr::null_mut(), None)
     }
 
@@ -439,7 +435,9 @@ impl StampSlot {
         if g.head == g.tail {
             return None;
         }
-        g.ring[g.head.wrapping_sub(1) & STAMP_RING_MASK].fence.clone()
+        g.ring[g.head.wrapping_sub(1) & STAMP_RING_MASK]
+            .fence
+            .clone()
     }
 
     pub(crate) fn new_signaled_fence(&self) -> Result<Fence> {
@@ -509,18 +507,31 @@ impl StampSlot {
                 g.tail = g.tail.wrapping_add(1);
                 retired += 1;
 
-                let dst_prog = if !entry_prog.is_null() { entry_prog } else { prog };
+                let dst_prog = if !entry_prog.is_null() {
+                    entry_prog
+                } else {
+                    prog
+                };
                 if !dst_prog.is_null() {
                     // SAFETY: `dst_prog` is a valid pinned 16 KiB RO-to-user progress page.
                     unsafe {
                         core::ptr::write_volatile(&raw mut (*dst_prog).completed_seq, seq);
                         if is_cl {
-                            core::ptr::write_volatile(&raw mut (*dst_prog).completed_compute_seq, seq);
+                            core::ptr::write_volatile(
+                                &raw mut (*dst_prog).completed_compute_seq,
+                                seq,
+                            );
                         } else {
-                            core::ptr::write_volatile(&raw mut (*dst_prog).completed_render_seq, seq);
+                            core::ptr::write_volatile(
+                                &raw mut (*dst_prog).completed_render_seq,
+                                seq,
+                            );
                         }
                         if gpu_ts != 0 {
-                            core::ptr::write_volatile(&raw mut (*dst_prog).last_gpu_timestamp, gpu_ts);
+                            core::ptr::write_volatile(
+                                &raw mut (*dst_prog).last_gpu_timestamp,
+                                gpu_ts,
+                            );
                         }
                     }
                 }

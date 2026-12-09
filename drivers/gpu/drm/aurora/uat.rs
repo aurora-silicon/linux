@@ -51,10 +51,22 @@ pub(crate) const PTE_FW_CACHED_RW: u64 =
     PTE_VALID | PTE_PAGE | PTE_AP_FW | PTE_ATTR_CACHED | PTE_AF | PTE_UXN | PTE_GPU_ACCESS;
 pub(crate) const PTE_FW_SHARED_RW: u64 =
     PTE_VALID | PTE_PAGE | PTE_AP_FW | PTE_ATTR_UNCACHED | PTE_AF | PTE_UXN | PTE_GPU_ACCESS;
-pub(crate) const PTE_GPU_FW_SHARED_RW: u64 =
-    PTE_VALID | PTE_PAGE | PTE_AP_FW_GPU | PTE_ATTR_UNCACHED | PTE_AF | PTE_PXN | PTE_UXN | PTE_GPU_ACCESS;
-pub(crate) const PTE_GPU_SHARED_RW: u64 =
-    PTE_VALID | PTE_PAGE | PTE_AP_GPU | PTE_ATTR_UNCACHED | PTE_AF | PTE_NG | PTE_UXN | PTE_GPU_ACCESS;
+pub(crate) const PTE_GPU_FW_SHARED_RW: u64 = PTE_VALID
+    | PTE_PAGE
+    | PTE_AP_FW_GPU
+    | PTE_ATTR_UNCACHED
+    | PTE_AF
+    | PTE_PXN
+    | PTE_UXN
+    | PTE_GPU_ACCESS;
+pub(crate) const PTE_GPU_SHARED_RW: u64 = PTE_VALID
+    | PTE_PAGE
+    | PTE_AP_GPU
+    | PTE_ATTR_UNCACHED
+    | PTE_AF
+    | PTE_NG
+    | PTE_UXN
+    | PTE_GPU_ACCESS;
 pub(crate) const PTE_GPU_SHARED_RO: u64 =
     PTE_VALID | PTE_PAGE | PTE_AP_GPU | PTE_ATTR_UNCACHED | PTE_AF | PTE_NG | PTE_GPU_ACCESS;
 
@@ -173,7 +185,11 @@ impl PgTable {
     ) -> Result<Self> {
         let ias = if ias_bits == 0 { 42 } else { ias_bits };
         let oas = if oas_bits == 0 { 42 } else { oas_bits };
-        let l1_count = if ias <= 39 { L1_ENTRIES_39BIT } else { L1_ENTRIES_42BIT };
+        let l1_count = if ias <= 39 {
+            L1_ENTRIES_39BIT
+        } else {
+            L1_ENTRIES_42BIT
+        };
         let mut l2 = KVec::with_capacity(l1_count, GFP_KERNEL)?;
         for _ in 0..l1_count {
             l2.push(None, GFP_KERNEL)?;
@@ -241,7 +257,13 @@ impl PgTable {
         self.l1_is_wb = is_wb;
     }
 
-    pub(crate) fn adopt_l2(&mut self, idx: usize, cpu: *mut u64, dma: u64, migrate: bool) -> Result {
+    pub(crate) fn adopt_l2(
+        &mut self,
+        idx: usize,
+        cpu: *mut u64,
+        dma: u64,
+        migrate: bool,
+    ) -> Result {
         if idx >= self.l1_count {
             return Err(EINVAL);
         }
@@ -333,11 +355,7 @@ impl PgTable {
             }
             self.prealloc_l2(l1)?;
         }
-        let need_alloc = self.l2[l1]
-            .as_ref()
-            .ok_or(ENOMEM)?
-            .l3_cpu[l2_idx]
-            .is_null();
+        let need_alloc = self.l2[l1].as_ref().ok_or(ENOMEM)?.l3_cpu[l2_idx].is_null();
         if need_alloc {
             if !create {
                 return Ok(core::ptr::null_mut());
@@ -592,12 +610,19 @@ impl PgTable {
                             entry.l3_mapped[l2] = entry.l3_mapped[l2].saturating_sub(cleared);
                             if entry.l3_mapped[l2] == 0 {
                                 let dma = entry.l3_dma[l2];
-                                if self.freed_pt.push((tbl.cast::<u8>(), dma), GFP_KERNEL).is_ok() {
+                                if self
+                                    .freed_pt
+                                    .push((tbl.cast::<u8>(), dma), GFP_KERNEL)
+                                    .is_ok()
+                                {
                                     // SAFETY: `l2 < PT_ENTRIES` and `entry.cpu` is a valid L2 page.
                                     unsafe { core::ptr::write_volatile(entry.cpu.add(l2), 0) };
                                     if self.clean_tables {
                                         // SAFETY: inside L2 page.
-                                        shim::clean_range_nodsb(unsafe { entry.cpu.add(l2).cast::<u8>() }, 8);
+                                        shim::clean_range_nodsb(
+                                            unsafe { entry.cpu.add(l2).cast::<u8>() },
+                                            8,
+                                        );
                                     }
                                     entry.l3_cpu[l2] = core::ptr::null_mut();
                                     entry.l3_dma[l2] = 0;
@@ -645,7 +670,10 @@ impl PgTable {
     }
 
     pub(crate) fn l2_dma(&self, idx: usize) -> u64 {
-        self.l2.get(idx).and_then(|o| o.as_ref()).map_or(0, |e| e.dma)
+        self.l2
+            .get(idx)
+            .and_then(|o| o.as_ref())
+            .map_or(0, |e| e.dma)
     }
 }
 
@@ -773,7 +801,11 @@ impl Uat {
         let mut secondary_l1_cpu = core::ptr::null_mut();
 
         if let Some(ref pt) = mem_pagetables {
-            let clear_start = if spec.uat_mode == UatMode::PublishedRoots { 3 } else { 2 };
+            let clear_start = if spec.uat_mode == UatMode::PublishedRoots {
+                3
+            } else {
+                2
+            };
             kpt.adopt_l1(pt.cpu.cast::<u64>(), pt.phys, pt.is_wb);
             for i in clear_start..kpt.l1_count {
                 // SAFETY: `i < kpt.l1_count` inside L1 page.
@@ -785,7 +817,11 @@ impl Uat {
                 && pt.size >= spec.secondary_root_offset + (PAGE_SIZE as u64)
             {
                 // SAFETY: bounds checked against `pt.size`.
-                secondary_l1_cpu = unsafe { pt.cpu.add(spec.secondary_root_offset as usize).cast::<u64>() };
+                secondary_l1_cpu = unsafe {
+                    pt.cpu
+                        .add(spec.secondary_root_offset as usize)
+                        .cast::<u64>()
+                };
                 for i in clear_start..kpt.l1_count {
                     // SAFETY: inside secondary L1 page.
                     unsafe { core::ptr::write_volatile(secondary_l1_cpu.add(i), 0) };
@@ -838,12 +874,24 @@ impl Uat {
         if spec.uat_mode != UatMode::PplHandoff || !handoff_from_dt {
             // SAFETY: `ttbat_cpu` holds `MAX_ASIDS` entries.
             unsafe {
-                core::ptr::write_volatile(&raw mut (*ttbat_cpu).ttb0, (klpt.l1_dma | PTE_VALID).to_le());
-                core::ptr::write_volatile(&raw mut (*ttbat_cpu).ttb1, (kpt.l1_dma | PTE_VALID).to_le());
+                core::ptr::write_volatile(
+                    &raw mut (*ttbat_cpu).ttb0,
+                    (klpt.l1_dma | PTE_VALID).to_le(),
+                );
+                core::ptr::write_volatile(
+                    &raw mut (*ttbat_cpu).ttb1,
+                    (kpt.l1_dma | PTE_VALID).to_le(),
+                );
                 if spec.uat_mode == UatMode::PublishedRoots {
                     let e1 = ttbat_cpu.add(1);
-                    core::ptr::write_volatile(&raw mut (*e1).ttb0, (klpt.l1_dma | PTE_VALID | (1u64 << 48)).to_le());
-                    core::ptr::write_volatile(&raw mut (*e1).ttb1, (kpt.l1_dma | PTE_VALID | (1u64 << 48)).to_le());
+                    core::ptr::write_volatile(
+                        &raw mut (*e1).ttb0,
+                        (klpt.l1_dma | PTE_VALID | (1u64 << 48)).to_le(),
+                    );
+                    core::ptr::write_volatile(
+                        &raw mut (*e1).ttb1,
+                        (kpt.l1_dma | PTE_VALID | (1u64 << 48)).to_le(),
+                    );
                 }
             }
         }
@@ -890,8 +938,16 @@ impl Uat {
         )
     }
 
-    pub(crate) fn map_kernel_fw_range(&self, va_rel: u64, phys: u64, size: u64, attrs: u64) -> Result {
-        self.kernel_pt.lock().map_fw_range(va_rel, phys, size, attrs)
+    pub(crate) fn map_kernel_fw_range(
+        &self,
+        va_rel: u64,
+        phys: u64,
+        size: u64,
+        attrs: u64,
+    ) -> Result {
+        self.kernel_pt
+            .lock()
+            .map_fw_range(va_rel, phys, size, attrs)
     }
 
     pub(crate) fn map_kernel_fw_pages(&self, va_rel: u64, pages: &[u64], attrs: u64) -> Result {
@@ -912,7 +968,9 @@ impl Uat {
     }
 
     pub(crate) fn map_lower_fw_range(&self, va: u64, phys: u64, size: u64, attrs: u64) -> Result {
-        self.kernel_lower_pt.lock().map_fw_range(va, phys, size, attrs)
+        self.kernel_lower_pt
+            .lock()
+            .map_fw_range(va, phys, size, attrs)
     }
 
     pub(crate) fn map_lower_fw_pages(&self, va: u64, pages: &[u64], attrs: u64) -> Result {
@@ -947,7 +1005,11 @@ impl Uat {
         {
             return PPL_MAGIC_V3;
         }
-        if self.spec.gpu_gen >= 15 { PPL_MAGIC_V3 } else { PPL_MAGIC_V2 }
+        if self.spec.gpu_gen >= 15 {
+            PPL_MAGIC_V3
+        } else {
+            PPL_MAGIC_V2
+        }
     }
 
     fn ppl_lock(&self) -> bool {
@@ -1062,8 +1124,14 @@ impl Uat {
 
         // SAFETY: `ttbat_cpu` is valid for slot 0.
         unsafe {
-            core::ptr::write_volatile(&raw mut (*self.ttbat_cpu).ttb0, (klpt.l1_dma | PTE_VALID).to_le());
-            core::ptr::write_volatile(&raw mut (*self.ttbat_cpu).ttb1, (kpt.l1_dma | PTE_VALID).to_le());
+            core::ptr::write_volatile(
+                &raw mut (*self.ttbat_cpu).ttb0,
+                (klpt.l1_dma | PTE_VALID).to_le(),
+            );
+            core::ptr::write_volatile(
+                &raw mut (*self.ttbat_cpu).ttb1,
+                (kpt.l1_dma | PTE_VALID).to_le(),
+            );
         }
         shim::clean_range(self.ttbat_cpu.cast::<u8>(), PAGE_SIZE);
         shim::tlbi_vmalle1os();
@@ -1278,7 +1346,9 @@ impl Uat {
                     core::mem::size_of::<UatHandoff>(),
                 );
                 (
-                    u32::from_le(core::ptr::read_volatile(&raw const (*self.handoff_cpu).cur_slot)),
+                    u32::from_le(core::ptr::read_volatile(
+                        &raw const (*self.handoff_cpu).cur_slot,
+                    )),
                     core::ptr::read_volatile(&raw const (*self.handoff_cpu).unk2),
                 )
             }
@@ -1330,10 +1400,20 @@ impl PinnedDrop for Uat {
     fn drop(self: Pin<&mut Self>) {
         shim::dma_free(self.dev, PAGE_SIZE, self.zero_page_cpu, self.zero_page_dma);
         if !self.handoff_from_dt {
-            shim::dma_free(self.dev, PAGE_SIZE, self.handoff_cpu.cast::<u8>(), self.handoff_dma);
+            shim::dma_free(
+                self.dev,
+                PAGE_SIZE,
+                self.handoff_cpu.cast::<u8>(),
+                self.handoff_dma,
+            );
         }
         if !self.ttbat_from_dt {
-            shim::dma_free(self.dev, PAGE_SIZE, self.ttbat_cpu.cast::<u8>(), self.ttbat_dma);
+            shim::dma_free(
+                self.dev,
+                PAGE_SIZE,
+                self.ttbat_cpu.cast::<u8>(),
+                self.ttbat_dma,
+            );
         }
     }
 }

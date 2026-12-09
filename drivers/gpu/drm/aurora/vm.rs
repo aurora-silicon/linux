@@ -390,7 +390,10 @@ impl Vm {
         // SAFETY: `status_vmap` is a 16 KiB pinned mapping owned by `Vm`.
         unsafe {
             core::ptr::write_bytes(ptr.cast::<u8>(), 0, PAGE_SIZE);
-            core::ptr::write_volatile(&raw mut (*ptr).status, uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_OK);
+            core::ptr::write_volatile(
+                &raw mut (*ptr).status,
+                uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_OK,
+            );
             core::ptr::write_volatile(&raw mut (*ptr).reset_generation, reset_gen);
         }
 
@@ -477,7 +480,8 @@ impl Vm {
     #[inline]
     pub(crate) fn release_sksm_wn(&self, idx: usize) {
         if idx < 63 {
-            self.sksm_wn_claims.fetch_and(!(1u64 << idx), Ordering::Release);
+            self.sksm_wn_claims
+                .fetch_and(!(1u64 << idx), Ordering::Release);
         }
     }
 
@@ -662,7 +666,8 @@ impl Vm {
             let mut g = self.inner.lock();
             let old = core::mem::take(&mut g.mappings);
             for m in old.iter() {
-                let _ = g.pt.map_user_range(m.va, self.scratch_page_dma, m.size, rw, true);
+                let _ =
+                    g.pt.map_user_range(m.va, self.scratch_page_dma, m.size, rw, true);
             }
             if !old.is_empty() {
                 g.pt.clean_all();
@@ -931,7 +936,10 @@ impl Vm {
             self.check_user_reachable()?;
             g.mappings.reserve(4, GFP_KERNEL)?;
             /* Only mappings overlapping the new one can be removed. */
-            dropped.reserve(Self::count_overlapping(&g.mappings, va, va.saturating_add(size)), GFP_KERNEL)?;
+            dropped.reserve(
+                Self::count_overlapping(&g.mappings, va, va.saturating_add(size)),
+                GFP_KERNEL,
+            )?;
             if single_page {
                 let _ = g.pt.map_user_range(va, pages[0], size, eff_prot, true)?;
             } else {
@@ -964,8 +972,11 @@ impl Vm {
         ops: &[(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>)],
     ) -> Result {
         /* Phase 1: Validate all ops & resolve DMA pages BEFORE taking VM lock */
-        let mut resolved: KVVec<(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>, KVVec<u64>)> =
-            KVVec::with_capacity(ops.len(), GFP_KERNEL)?;
+        let mut resolved: KVVec<(
+            uapi::drm_aurora_vm_bind_op,
+            Option<ARef<AuroraBo>>,
+            KVVec<u64>,
+        )> = KVVec::with_capacity(ops.len(), GFP_KERNEL)?;
         let mut sparse_total: u64 = 0;
 
         for (op, bo_opt) in ops {
@@ -1012,9 +1023,11 @@ impl Vm {
         }
 
         /* Every op lies in [batch_lo, batch_hi) (`validate_va` rejected overflowing ranges). */
-        let (batch_lo, batch_hi) = resolved.iter().fold((u64::MAX, 0u64), |(lo, hi), (op, _, _)| {
-            (lo.min(op.va), hi.max(op.va.saturating_add(op.size)))
-        });
+        let (batch_lo, batch_hi) = resolved
+            .iter()
+            .fold((u64::MAX, 0u64), |(lo, hi), (op, _, _)| {
+                (lo.min(op.va), hi.max(op.va.saturating_add(op.size)))
+            });
 
         /* Phase 2: Commit all PTE mutations under ONE per-VM lock */
         let mut min_va = u64::MAX;
@@ -1043,7 +1056,12 @@ impl Vm {
                         if g.pt.map_user_pages(op.va, pages, eff_prot)? {
                             needs_tlbi = true;
                         }
-                        if Self::clear_overlapping_mappings(&mut g.mappings, &mut dropped, op.va, op.size)? {
+                        if Self::clear_overlapping_mappings(
+                            &mut g.mappings,
+                            &mut dropped,
+                            op.va,
+                            op.size,
+                        )? {
                             needs_tlbi = true;
                         }
                         g.mappings.push(
@@ -1062,10 +1080,17 @@ impl Vm {
                         let eff_prot = bo_opt
                             .as_ref()
                             .map_or(op.prot, |b| Self::effective_bo_prot(b, op.prot));
-                        if g.pt.map_user_range(op.va, pages[0], op.size, eff_prot, true)? {
+                        if g.pt
+                            .map_user_range(op.va, pages[0], op.size, eff_prot, true)?
+                        {
                             needs_tlbi = true;
                         }
-                        if Self::clear_overlapping_mappings(&mut g.mappings, &mut dropped, op.va, op.size)? {
+                        if Self::clear_overlapping_mappings(
+                            &mut g.mappings,
+                            &mut dropped,
+                            op.va,
+                            op.size,
+                        )? {
                             needs_tlbi = true;
                         }
                         g.mappings.push(
@@ -1081,12 +1106,20 @@ impl Vm {
                         )?;
                     }
                     uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_ZERO => {
-                        let ro = (op.prot & !uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE)
+                        let ro = (op.prot
+                            & !uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE)
                             | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ;
-                        if g.pt.map_user_range(op.va, self.uat.zero_page_dma, op.size, ro, true)? {
+                        if g.pt
+                            .map_user_range(op.va, self.uat.zero_page_dma, op.size, ro, true)?
+                        {
                             needs_tlbi = true;
                         }
-                        if Self::clear_overlapping_mappings(&mut g.mappings, &mut dropped, op.va, op.size)? {
+                        if Self::clear_overlapping_mappings(
+                            &mut g.mappings,
+                            &mut dropped,
+                            op.va,
+                            op.size,
+                        )? {
                             needs_tlbi = true;
                         }
                     }
@@ -1094,16 +1127,28 @@ impl Vm {
                         let rw = op.prot
                             | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ
                             | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE;
-                        if g.pt.map_user_range(op.va, self.scratch_page_dma, op.size, rw, true)? {
+                        if g.pt
+                            .map_user_range(op.va, self.scratch_page_dma, op.size, rw, true)?
+                        {
                             needs_tlbi = true;
                         }
-                        if Self::clear_overlapping_mappings(&mut g.mappings, &mut dropped, op.va, op.size)? {
+                        if Self::clear_overlapping_mappings(
+                            &mut g.mappings,
+                            &mut dropped,
+                            op.va,
+                            op.size,
+                        )? {
                             needs_tlbi = true;
                         }
                     }
                     uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_UNMAP => {
                         g.pt.unmap_range(op.va, op.size);
-                        let _ = Self::clear_overlapping_mappings(&mut g.mappings, &mut dropped, op.va, op.size)?;
+                        let _ = Self::clear_overlapping_mappings(
+                            &mut g.mappings,
+                            &mut dropped,
+                            op.va,
+                            op.size,
+                        )?;
                         needs_tlbi = true;
                     }
                     _ => {}
@@ -1162,7 +1207,12 @@ impl Vm {
     /// freelist at `R_STATE_GVA` (an entry per 8 bytes of the state BO, `UMA_SEEDS` of them
     /// seeds, all available) and the pool table at `R_LIST_GVA`, counter at `counter_va`. Every
     /// other byte is zero, so none of the cursors firmware keeps here survives.
-    pub(crate) fn encode_classic_uma_manager(d: &mut [u8], desc_va: u64, uma_slot: u32, counter_va: u64) {
+    pub(crate) fn encode_classic_uma_manager(
+        d: &mut [u8],
+        desc_va: u64,
+        uma_slot: u32,
+        counter_va: u64,
+    ) {
         d.fill(0);
         put_u64(d, 0x00, desc_va);
         put_u32(d, 0x08, uma_slot);
@@ -1212,7 +1262,10 @@ impl Vm {
             );
             core::ptr::write_bytes(rp.uma_submitted_fw.cpu, 0, PAGE_SIZE);
             core::ptr::write_bytes(rp.uma_aux_fw.cpu, 0, PAGE_SIZE);
-            Self::encode_classic_pb_block_list(core::slice::from_raw_parts_mut(rp.pb_blocks_fw.cpu, 0x8000));
+            Self::encode_classic_pb_block_list(core::slice::from_raw_parts_mut(
+                rp.pb_blocks_fw.cpu,
+                0x8000,
+            ));
             let rr = core::slice::from_raw_parts_mut(rp.pb_ring_fw.cpu, PAGE_SIZE);
             rr.fill(0);
             put_u32(rr, 0, PB_HEAP_BLOCKS);
@@ -1349,11 +1402,36 @@ impl Vm {
         /* Seed this VM's private pool_state (8192 x 4 KiB freelist entries) & page_list (16 x 2 MiB rows) */
         Self::seed_uma_tables(&pool_state_bo, &page_list_bo, C_POOL_GVA)?;
 
-        let pool_pages = gem::bo_dma_pages(&pool_bo, bound_dev, 0, COMPUTE_POOL_BYTES as u64, false)?;
-        let state_pages = gem::bo_dma_pages(&pool_state_bo, bound_dev, 0, COMPUTE_STATE_BYTES as u64, false)?;
-        let list_pages = gem::bo_dma_pages(&page_list_bo, bound_dev, 0, COMPUTE_LIST_BYTES as u64, false)?;
-        let preempt_pages = gem::bo_dma_pages(&preempt_bo, bound_dev, 0, COMPUTE_PREEMPT_BYTES as u64, false)?;
-        let ctx_pages = gem::bo_dma_pages(&context_store_bo, bound_dev, 0, COMPUTE_CTX_STORE_BYTES as u64, false)?;
+        let pool_pages =
+            gem::bo_dma_pages(&pool_bo, bound_dev, 0, COMPUTE_POOL_BYTES as u64, false)?;
+        let state_pages = gem::bo_dma_pages(
+            &pool_state_bo,
+            bound_dev,
+            0,
+            COMPUTE_STATE_BYTES as u64,
+            false,
+        )?;
+        let list_pages = gem::bo_dma_pages(
+            &page_list_bo,
+            bound_dev,
+            0,
+            COMPUTE_LIST_BYTES as u64,
+            false,
+        )?;
+        let preempt_pages = gem::bo_dma_pages(
+            &preempt_bo,
+            bound_dev,
+            0,
+            COMPUTE_PREEMPT_BYTES as u64,
+            false,
+        )?;
+        let ctx_pages = gem::bo_dma_pages(
+            &context_store_bo,
+            bound_dev,
+            0,
+            COMPUTE_CTX_STORE_BYTES as u64,
+            false,
+        )?;
         let aux_fw = fw.alloc_fw_obj_nosync(COMPUTE_AUX_BYTES, true)?;
         fw.sync_and_tlbi_fw();
         aux_fw.clean_all();
@@ -1486,7 +1564,12 @@ impl Vm {
         }
         let st = (*guard).as_mut().ok_or(ENODEV)?;
         if st.pipe.pool.is_none() {
-            st.pipe.pool = Some(Self::create_classic_render_pool(ddev, fw, self.spec, st.pipe.pair_id)?);
+            st.pipe.pool = Some(Self::create_classic_render_pool(
+                ddev,
+                fw,
+                self.spec,
+                st.pipe.pair_id,
+            )?);
         }
         let pair_id = st.pipe.pair_id;
         if self.classic_render_mapped_pair.load(Ordering::Acquire) != pair_id {
@@ -1517,7 +1600,11 @@ impl Vm {
                 ]) {
                     Self::map_within(&mut g.pt, range, range.0, pages)?;
                 }
-                for (sl, &span) in rp.slots.iter().zip(CLASSIC_RENDER_CLIENT_RANGES[6..].iter()) {
+                for (sl, &span) in rp
+                    .slots
+                    .iter()
+                    .zip(CLASSIC_RENDER_CLIENT_RANGES[6..].iter())
+                {
                     for (base_va, pages) in [
                         (sl.pre_gva[0], sl.pre0_pages.as_slice()),
                         (sl.pre_gva[1], sl.pre1_pages.as_slice()),
@@ -1543,7 +1630,8 @@ impl Vm {
                 return Err(e);
             }
             self.uat.tlbi_asid(self.asid);
-            self.classic_render_mapped_pair.store(pair_id, Ordering::Release);
+            self.classic_render_mapped_pair
+                .store(pair_id, Ordering::Release);
         }
         Ok(st.stamp_slot.clone())
     }
@@ -1736,10 +1824,19 @@ impl Vm {
         let uma_state_bo = gem::create_internal_bo(ddev, COMPUTE_STATE_BYTES, false)?;
         let uma_list_bo = gem::create_internal_bo(ddev, COMPUTE_LIST_BYTES, false)?;
 
-        let pb_heap_pages = gem::bo_dma_pages(&pb_heap_bo, bound_dev, 0, PB_HEAP_BYTES as u64, false)?;
-        let uma_pool_pages = gem::bo_dma_pages(&uma_pool_bo, bound_dev, 0, COMPUTE_POOL_BYTES as u64, false)?;
-        let uma_state_pages = gem::bo_dma_pages(&uma_state_bo, bound_dev, 0, COMPUTE_STATE_BYTES as u64, false)?;
-        let uma_list_pages = gem::bo_dma_pages(&uma_list_bo, bound_dev, 0, COMPUTE_LIST_BYTES as u64, false)?;
+        let pb_heap_pages =
+            gem::bo_dma_pages(&pb_heap_bo, bound_dev, 0, PB_HEAP_BYTES as u64, false)?;
+        let uma_pool_pages =
+            gem::bo_dma_pages(&uma_pool_bo, bound_dev, 0, COMPUTE_POOL_BYTES as u64, false)?;
+        let uma_state_pages = gem::bo_dma_pages(
+            &uma_state_bo,
+            bound_dev,
+            0,
+            COMPUTE_STATE_BYTES as u64,
+            false,
+        )?;
+        let uma_list_pages =
+            gem::bo_dma_pages(&uma_list_bo, bound_dev, 0, COMPUTE_LIST_BYTES as u64, false)?;
 
         let uma_aux_fw = fw.alloc_fw_obj_nosync(PAGE_SIZE, true)?;
         let uma_desc_fw = fw.alloc_fw_obj_nosync(PAGE_SIZE, false)?;
@@ -1750,7 +1847,8 @@ impl Vm {
         let pb_counter_fw = fw.alloc_fw_obj_nosync(PAGE_SIZE, false)?;
         let pb_mgr_fw = fw.alloc_fw_obj_nosync(PAGE_SIZE, false)?;
 
-        let mut slots: KVec<ClassicRenderPassSlot> = KVec::with_capacity(CLASSIC_RENDER_SLOTS, GFP_KERNEL)?;
+        let mut slots: KVec<ClassicRenderPassSlot> =
+            KVec::with_capacity(CLASSIC_RENDER_SLOTS, GFP_KERNEL)?;
 
         for s in 0..CLASSIC_RENDER_SLOTS {
             let base = R_PASS_BASE_GVA + (s as u64) * R_PASS_STRIDE_GVA;
@@ -1771,20 +1869,57 @@ impl Vm {
             let tpc_bo = gem::create_internal_bo(ddev, CLASSIC_PASS_SLOT_BOS[6], false)?;
             let tilemap_bo = gem::create_internal_bo(ddev, CLASSIC_PASS_SLOT_BOS[7], false)?;
 
-            let pre0_pages =
-                gem::bo_dma_pages(&pre0_bo, bound_dev, 0, CLASSIC_PASS_SLOT_BOS[0] as u64, false)?;
-            let pre1_pages =
-                gem::bo_dma_pages(&pre1_bo, bound_dev, 0, CLASSIC_PASS_SLOT_BOS[1] as u64, false)?;
-            let pre2_pages =
-                gem::bo_dma_pages(&pre2_bo, bound_dev, 0, CLASSIC_PASS_SLOT_BOS[2] as u64, false)?;
-            let heap_meta_pages =
-                gem::bo_dma_pages(&heap_meta_bo, bound_dev, 0, CLASSIC_PASS_SLOT_BOS[3] as u64, false)?;
-            let aux_pages =
-                gem::bo_dma_pages(&aux_bo, bound_dev, 0, CLASSIC_PASS_SLOT_BOS[4] as u64, false)?;
-            let scene_list_pages =
-                gem::bo_dma_pages(&scene_list_bo, bound_dev, 0, CLASSIC_PASS_SLOT_BOS[5] as u64, false)?;
-            let tpc_pages = gem::bo_dma_pages(&tpc_bo, bound_dev, 0, CLASSIC_TPC_BYTES as u64, false)?;
-            let tilemap_pages = gem::bo_dma_pages(&tilemap_bo, bound_dev, 0, CLASSIC_TILEMAP_BYTES as u64, false)?;
+            let pre0_pages = gem::bo_dma_pages(
+                &pre0_bo,
+                bound_dev,
+                0,
+                CLASSIC_PASS_SLOT_BOS[0] as u64,
+                false,
+            )?;
+            let pre1_pages = gem::bo_dma_pages(
+                &pre1_bo,
+                bound_dev,
+                0,
+                CLASSIC_PASS_SLOT_BOS[1] as u64,
+                false,
+            )?;
+            let pre2_pages = gem::bo_dma_pages(
+                &pre2_bo,
+                bound_dev,
+                0,
+                CLASSIC_PASS_SLOT_BOS[2] as u64,
+                false,
+            )?;
+            let heap_meta_pages = gem::bo_dma_pages(
+                &heap_meta_bo,
+                bound_dev,
+                0,
+                CLASSIC_PASS_SLOT_BOS[3] as u64,
+                false,
+            )?;
+            let aux_pages = gem::bo_dma_pages(
+                &aux_bo,
+                bound_dev,
+                0,
+                CLASSIC_PASS_SLOT_BOS[4] as u64,
+                false,
+            )?;
+            let scene_list_pages = gem::bo_dma_pages(
+                &scene_list_bo,
+                bound_dev,
+                0,
+                CLASSIC_PASS_SLOT_BOS[5] as u64,
+                false,
+            )?;
+            let tpc_pages =
+                gem::bo_dma_pages(&tpc_bo, bound_dev, 0, CLASSIC_TPC_BYTES as u64, false)?;
+            let tilemap_pages = gem::bo_dma_pages(
+                &tilemap_bo,
+                bound_dev,
+                0,
+                CLASSIC_TILEMAP_BYTES as u64,
+                false,
+            )?;
 
             /* G15S reads `tpc_gva` from TTB0; only G16G needs a TTB1 firmware TPC alias. */
             let tpc_fw = if is_g15_abi {
@@ -1880,7 +2015,12 @@ impl Vm {
     }
 
     /// Map non-contiguous DMA pages into this VM's private kernel aperture with explicit PTE attrs.
-    pub(crate) fn map_internal_pages_with_prot(&self, gva: u64, pages: &[u64], attrs: u64) -> Result {
+    pub(crate) fn map_internal_pages_with_prot(
+        &self,
+        gva: u64,
+        pages: &[u64],
+        attrs: u64,
+    ) -> Result {
         {
             let mut g = self.inner.lock();
             for (i, &pa) in pages.iter().enumerate() {
@@ -1954,7 +2094,9 @@ impl Vm {
 
     #[inline]
     pub(crate) fn status_page_ptr(&self) -> *mut uapi::drm_aurora_vm_status_page {
-        self.status_vmap.addr.cast::<uapi::drm_aurora_vm_status_page>()
+        self.status_vmap
+            .addr
+            .cast::<uapi::drm_aurora_vm_status_page>()
     }
 
     #[inline]
@@ -1998,8 +2140,18 @@ impl Vm {
         None
     }
 
-    pub(crate) fn note_fault(&self, status: u32, fault_va: u64, unit: u32, flags: u32, reset_gen: u64) {
-        let ptr = self.status_vmap.addr.cast::<uapi::drm_aurora_vm_status_page>();
+    pub(crate) fn note_fault(
+        &self,
+        status: u32,
+        fault_va: u64,
+        unit: u32,
+        flags: u32,
+        reset_gen: u64,
+    ) {
+        let ptr = self
+            .status_vmap
+            .addr
+            .cast::<uapi::drm_aurora_vm_status_page>();
         // SAFETY: `status_vmap` is valid for the lifetime of `Vm`.
         unsafe {
             let prev = core::ptr::read_volatile(&raw const (*ptr).fault_count);
@@ -2073,7 +2225,12 @@ impl PinnedDrop for Vm {
             self.evict_user_mappings_to_scratch();
             return;
         }
-        shim::dma_free(self.raw_dev, PAGE_SIZE, self.scratch_page_cpu, self.scratch_page_dma);
+        shim::dma_free(
+            self.raw_dev,
+            PAGE_SIZE,
+            self.scratch_page_cpu,
+            self.scratch_page_dma,
+        );
         // SAFETY: the ASID no longer points at the page tables and nothing else uses them.
         unsafe { ManuallyDrop::drop(&mut self.inner.lock().pt) };
     }

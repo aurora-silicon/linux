@@ -15,7 +15,7 @@ use kernel::sync::{new_mutex, new_spinlock_irq, Arc, Mutex, SpinLockIrq};
 use kernel::time::{delay::fsleep, Delta, Instant, Monotonic};
 
 use crate::abi::{
-    self, AbiProfile, FwDevctlRec, FwEventRecord, FwRingState, SksmWorkSlot, put_u32, put_u64,
+    self, put_u32, put_u64, AbiProfile, FwDevctlRec, FwEventRecord, FwRingState, SksmWorkSlot,
 };
 use crate::chip::{
     ChipSpec, DoorbellKind, HostBlockMode, OppTable, Topology, UatMode, CHIP_F_AXI2AF,
@@ -502,7 +502,11 @@ impl FwObj {
         let start = byte_off >> crate::chip::PAGE_SHIFT;
         let count = (byte_len + PAGE_SIZE - 1) >> crate::chip::PAGE_SHIFT;
         let end = start.saturating_add(count).min(self.pages.len());
-        if start >= end { &[] } else { &self.pages[start..end] }
+        if start >= end {
+            &[]
+        } else {
+            &self.pages[start..end]
+        }
     }
 
     pub(crate) fn clean_all(&self) {
@@ -530,7 +534,8 @@ impl Drop for FwObj {
     fn drop(&mut self) {
         if let Some(pool) = self.pool.take() {
             if self.lower_va != 0 && self.size != 0 {
-                pool.uat.unmap_lower_fw_range(self.lower_va, self.size as u64);
+                pool.uat
+                    .unmap_lower_fw_range(self.lower_va, self.size as u64);
             }
             pool.recycle(self.gpu_va, self.size);
         }
@@ -562,7 +567,11 @@ unsafe impl Send for FwPool {}
 unsafe impl Sync for FwPool {}
 
 impl FwPool {
-    fn new(dev: *mut bindings::device, spec: &'static ChipSpec, uat: Arc<Uat>) -> Result<Arc<Self>> {
+    fn new(
+        dev: *mut bindings::device,
+        spec: &'static ChipSpec,
+        uat: Arc<Uat>,
+    ) -> Result<Arc<Self>> {
         /* Place host FW allocations starting at fw_host_va_base + 0x1000_0000 (cleanly clear of FW mappings) */
         let start = spec.fw_host_va_base + 0x0010_0000;
         Arc::pin_init(
@@ -691,7 +700,8 @@ impl FwPool {
         let base_rel = gpu_va.wrapping_sub(self.spec.ttb1_base);
         for (i, &pa) in pages.iter().enumerate() {
             let rel = base_rel + (i as u64) * (PAGE_SIZE as u64);
-            self.uat.map_kernel_fw_range(rel, pa, PAGE_SIZE as u64, pte_attrs)?;
+            self.uat
+                .map_kernel_fw_range(rel, pa, PAGE_SIZE as u64, pte_attrs)?;
         }
         self.uat.sync_and_mirror();
         Ok(gpu_va)
@@ -734,11 +744,7 @@ unsafe extern "C" fn sksm_idle_shrink_work_cb(ctx: *mut c_void) {
     fw.run_sksm_idle_shrink();
 }
 
-unsafe extern "C" fn rtkit_crashed_cb(
-    cookie: *mut c_void,
-    _crashlog: *const c_void,
-    _size: usize,
-) {
+unsafe extern "C" fn rtkit_crashed_cb(cookie: *mut c_void, _crashlog: *const c_void, _size: usize) {
     if cookie.is_null() {
         return;
     }
@@ -753,16 +759,15 @@ unsafe extern "C" fn rtkit_crashed_cb(
     if !fw.raw_dev.is_null() {
         // SAFETY: `raw_dev` is valid for Firmware lifetime.
         let dev: &kernel::device::Device = unsafe { kernel::device::Device::from_raw(fw.raw_dev) };
-        dev_err!(dev, "Aurora GPU firmware crashed; aborting in-flight fences\n");
+        dev_err!(
+            dev,
+            "Aurora GPU firmware crashed; aborting in-flight fences\n"
+        );
     }
     fw.abort_all_slots(EIO);
 }
 
-unsafe extern "C" fn rtkit_recv_early_cb(
-    cookie: *mut c_void,
-    ep: u8,
-    msg: u64,
-) -> bool {
+unsafe extern "C" fn rtkit_recv_early_cb(cookie: *mut c_void, ep: u8, msg: u64) -> bool {
     if cookie.is_null() {
         return false;
     }
@@ -823,7 +828,10 @@ unsafe extern "C" fn rtkit_shmem_setup_cb(
         return ENOMEM.to_errno();
     };
     let rel = va.wrapping_sub(fw.spec.ttb1_base);
-    if let Err(e) = fw.uat.map_kernel_fw_range(rel, dma, size as u64, PTE_FW_SHARED_RW) {
+    if let Err(e) = fw
+        .uat
+        .map_kernel_fw_range(rel, dma, size as u64, PTE_FW_SHARED_RW)
+    {
         shim::dma_free(fw.raw_dev, size, cpu, dma);
         return e.to_errno();
     }
@@ -1259,8 +1267,7 @@ impl Firmware {
                 sksm_tvb_work_cb,
                 Arc::as_ptr(&fw) as *const Firmware as *mut c_void,
             );
-            fw.sksm_tvb_work
-                .store(w as usize as u64, Ordering::Release);
+            fw.sksm_tvb_work.store(w as usize as u64, Ordering::Release);
             let sw = shim::delayed_work_alloc(
                 sksm_idle_shrink_work_cb,
                 Arc::as_ptr(&fw) as *const Firmware as *mut c_void,
@@ -1283,7 +1290,9 @@ impl Firmware {
 
     fn reserve_rtkit_iova(&self, size: usize) -> Result<u64> {
         let aligned = ((size + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)) as u64;
-        let va = self.rtkit_iova_cursor.fetch_add(aligned + PAGE_SIZE as u64, Ordering::Relaxed);
+        let va = self
+            .rtkit_iova_cursor
+            .fetch_add(aligned + PAGE_SIZE as u64, Ordering::Relaxed);
         Ok(va)
     }
 
@@ -1292,7 +1301,9 @@ impl Firmware {
         let root = self.pool.alloc(p.initdata_root_size, PTE_FW_SHARED_RW)?;
         let region_a = self.pool.alloc(0x4000, PTE_FW_SHARED_RW)?;
         let fwctl = self.pool.alloc(0x4000, PTE_FW_SHARED_RW)?;
-        let log_buf = self.pool.alloc(initdata::CLASSIC_LOG_BUF_SIZE, PTE_FW_SHARED_RW)?;
+        let log_buf = self
+            .pool
+            .alloc(initdata::CLASSIC_LOG_BUF_SIZE, PTE_FW_SHARED_RW)?;
         let bundle = self.pool.alloc(0x8000, PTE_FW_CACHED_RW)?;
         let priv_cluster = self.pool.alloc(0x90000, PTE_FW_SHARED_RW)?;
         let hwdata_b = self.pool.alloc(0x8000, PTE_FW_SHARED_RW)?;
@@ -1384,7 +1395,9 @@ impl Firmware {
 
     fn alloc_and_init_sksm(&self, topo: &Topology, opp: &OppTable) -> Result<OwnedInitData> {
         let p = self.profile;
-        let root = self.pool.alloc_raw_wc(p.initdata_root_size, PTE_FW_SHARED_RW, true)?;
+        let root = self
+            .pool
+            .alloc_raw_wc(p.initdata_root_size, PTE_FW_SHARED_RW, true)?;
         let region_a = self.pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?;
         let fwctl = self.pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?;
         let log_buf = self.pool.alloc(0x10000, PTE_FW_SHARED_RW)?;
@@ -1402,15 +1415,29 @@ impl Firmware {
             put_u64(cs, 0x20, 0x0002_0000_0000_0000);
             put_u64(cs, 0x30, 0x0000_0000_ff00_0000);
         }
-        let stamp_page = self.pool.alloc_raw_wc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true)?;
-        let pb_desc = self.pool.alloc_raw_wc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true)?;
-        let page_pool_desc = self.pool.alloc_raw_wc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true)?;
+        let stamp_page = self
+            .pool
+            .alloc_raw_wc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true)?;
+        let pb_desc = self
+            .pool
+            .alloc_raw_wc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true)?;
+        let page_pool_desc = self
+            .pool
+            .alloc_raw_wc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true)?;
         let comp_ring0 = self.pool.alloc(
-            if self.spec.is_m5_family() { 0xa0000 } else { 0x24000 },
+            if self.spec.is_m5_family() {
+                0xa0000
+            } else {
+                0x24000
+            },
             PTE_GPU_FW_SHARED_RW,
         )?;
         let comp_ring1 = self.pool.alloc(
-            if self.spec.is_m5_family() { PAGE_SIZE } else { 0x24000 },
+            if self.spec.is_m5_family() {
+                PAGE_SIZE
+            } else {
+                0x24000
+            },
             PTE_GPU_FW_SHARED_RW,
         )?;
         let kick_shared = if self.spec.is_m5_family() {
@@ -1436,10 +1463,9 @@ impl Firmware {
             page_pool_desc: page_pool_desc.as_fw_buf(),
             comp_ring0: comp_ring0.as_fw_buf(),
             comp_ring1: comp_ring1.as_fw_buf(),
-            lower_uma: kick_shared.as_ref().map_or(
-                FwBuf::empty(),
-                |k| k.as_fw_buf(),
-            ),
+            lower_uma: kick_shared
+                .as_ref()
+                .map_or(FwBuf::empty(), |k| k.as_fw_buf()),
             lower_param: FwBuf::empty(),
             pri_ctrl_state: core::ptr::null_mut(),
             sec_ctrl_state: core::ptr::null_mut(),
@@ -1480,16 +1506,23 @@ impl Firmware {
             ks.clean_all();
         }
 
-        self.sksm_zero_cpu.store(zero_page.cpu as usize as u64, Ordering::Release);
-        self.sksm_csched_va.store(compute_sched.gpu_va, Ordering::Release);
-        self.sksm_qos_cpu.store(qos.cpu as usize as u64, Ordering::Release);
-        self.sksm_pp_cpu.store(page_pool_desc.cpu as usize as u64, Ordering::Release);
-        self.sksm_pb_cpu.store(pb_desc.cpu as usize as u64, Ordering::Release);
-        self.sksm_policy_cpu.store(policy.cpu as usize as u64, Ordering::Release);
+        self.sksm_zero_cpu
+            .store(zero_page.cpu as usize as u64, Ordering::Release);
+        self.sksm_csched_va
+            .store(compute_sched.gpu_va, Ordering::Release);
+        self.sksm_qos_cpu
+            .store(qos.cpu as usize as u64, Ordering::Release);
+        self.sksm_pp_cpu
+            .store(page_pool_desc.cpu as usize as u64, Ordering::Release);
+        self.sksm_pb_cpu
+            .store(pb_desc.cpu as usize as u64, Ordering::Release);
+        self.sksm_policy_cpu
+            .store(policy.cpu as usize as u64, Ordering::Release);
         if self.spec.is_m5_family() {
             // SAFETY: `priv_cluster` is `0x180000` bytes; M5 `status_config` starts at `0x00ea80`.
             let sc_ptr = unsafe { priv_cluster.cpu.add(0x00ea80) };
-            self.m5_status_cfg_cpu.store(sc_ptr as usize as u64, Ordering::Release);
+            self.m5_status_cfg_cpu
+                .store(sc_ptr as usize as u64, Ordering::Release);
         }
         {
             let mut tx = self.sksm_tx.lock();
@@ -1520,7 +1553,12 @@ impl Firmware {
         })
     }
 
-    fn init_rtkit_instance(&self, mbox_idx: i32, is_secondary: bool, classic: bool) -> Result<*mut bindings::apple_rtkit> {
+    fn init_rtkit_instance(
+        &self,
+        mbox_idx: i32,
+        is_secondary: bool,
+        classic: bool,
+    ) -> Result<*mut bindings::apple_rtkit> {
         let cookie = KBox::new(
             RtkitCookie {
                 fw: self as *const Self,
@@ -1529,7 +1567,11 @@ impl Firmware {
             GFP_KERNEL,
         )?;
         let cookie_raw = KBox::into_raw(cookie);
-        let ops = if classic { &CLASSIC_RTKIT_OPS } else { &SKSM_RTKIT_OPS };
+        let ops = if classic {
+            &CLASSIC_RTKIT_OPS
+        } else {
+            &SKSM_RTKIT_OPS
+        };
 
         // SAFETY: `raw_dev`, `cookie_raw`, and static `ops` remain valid until `apple_rtkit_free`.
         let rtk = unsafe {
@@ -1576,8 +1618,7 @@ impl Firmware {
 
     fn classic_publish_host_block(&self) {
         const G16G_OFFS: [usize; 13] = [
-            0x00, 0x20, 0x40, 0x08, 0x28, 0x48,
-            0x10, 0x30, 0x50, 0x18, 0x38, 0x58, 0x60,
+            0x00, 0x20, 0x40, 0x08, 0x28, 0x48, 0x10, 0x30, 0x50, 0x18, 0x38, 0x58, 0x60,
         ];
         const G15S_OFFS: [usize; 3] = [0x00, 0x1808, 0x3010];
 
@@ -1597,7 +1638,9 @@ impl Firmware {
         if !is_mc_hb {
             // SAFETY: bounds checked above.
             unsafe {
-                let _ = core::ptr::read_volatile(self.sgx_base.add(regs::SGX_SCRATCH_STATUS).cast::<u32>());
+                let _ = core::ptr::read_volatile(
+                    self.sgx_base.add(regs::SGX_SCRATCH_STATUS).cast::<u32>(),
+                );
                 let r = self.sgx_base.add(regs::SGX_SCRATCH_READY).cast::<u32>();
                 let _ = core::ptr::read_volatile(r);
                 core::ptr::write_volatile(r, 1);
@@ -1632,10 +1675,14 @@ impl Firmware {
         let ctrl_state = owned.data.pri_ctrl_state;
         let devctl_ring = owned.data.pri_devctl_ring;
         let ready_word = owned.data.ready_ctrl_word;
-        self.event_state_ptr.store(owned.data.event_state as usize as u64, Ordering::Release);
-        self.event_ring_ptr.store(owned.data.event_ring as usize as u64, Ordering::Release);
-        self.sec_event_state_ptr
-            .store(owned.data.sec_event_state as usize as u64, Ordering::Release);
+        self.event_state_ptr
+            .store(owned.data.event_state as usize as u64, Ordering::Release);
+        self.event_ring_ptr
+            .store(owned.data.event_ring as usize as u64, Ordering::Release);
+        self.sec_event_state_ptr.store(
+            owned.data.sec_event_state as usize as u64,
+            Ordering::Release,
+        );
         self.sec_event_ring_ptr
             .store(owned.data.sec_event_ring as usize as u64, Ordering::Release);
         // SAFETY: `priv_cluster` is 0x90000 bytes; stats ring state sits at +0x00c0.
@@ -1643,8 +1690,12 @@ impl Firmware {
             unsafe { owned.data.priv_cluster.cpu.add(0x00c0) } as usize as u64,
             Ordering::Release,
         );
-        self.priv_cpu_ptr.store(owned.data.priv_cluster.cpu as usize as u64, Ordering::Release);
-        self.priv_gpu_va.store(owned.data.priv_cluster.gpu_va, Ordering::Release);
+        self.priv_cpu_ptr.store(
+            owned.data.priv_cluster.cpu as usize as u64,
+            Ordering::Release,
+        );
+        self.priv_gpu_va
+            .store(owned.data.priv_cluster.gpu_va, Ordering::Release);
         *self.init_store.lock() = Some(owned);
 
         self.uat.pre_run_ppl_bootstrap();
@@ -1713,10 +1764,22 @@ impl Firmware {
         self.wait_classic_devctl(ctrl_state, ready_word, 1, true)?;
 
         /* 2. Submit IMPORT_GLOBALS (0x35) & wait cons/comp >= 2 */
-        self.submit_classic_devctl_rec(rtk, ctrl_state, devctl_ring, abi::DEVCTL_IMPORT_GLOBALS, 0)?;
+        self.submit_classic_devctl_rec(
+            rtk,
+            ctrl_state,
+            devctl_ring,
+            abi::DEVCTL_IMPORT_GLOBALS,
+            0,
+        )?;
 
         /* 3. Submit IDLE_POWER_OFF (0x0a, arg0=0 hold awake) & wait cons/comp >= 3 */
-        self.submit_classic_devctl_rec(rtk, ctrl_state, devctl_ring, abi::DEVCTL_IDLE_POWER_OFF, 0)?;
+        self.submit_classic_devctl_rec(
+            rtk,
+            ctrl_state,
+            devctl_ring,
+            abi::DEVCTL_IDLE_POWER_OFF,
+            0,
+        )?;
 
         /* 4. Arm receive doorbell & confirm firmware settles cleanly */
         self.send_classic_devctl_doorbell(rtk, recv_db)?;
@@ -1741,7 +1804,10 @@ impl Firmware {
                     // SAFETY: `policy` (`globals`) is a live 16 KiB coherent DMA buffer.
                     unsafe {
                         for off in [0x8cusize, 0x90, 0x9c] {
-                            core::ptr::write_volatile(pol.add(off).cast::<u32>(), pstate_val.to_le());
+                            core::ptr::write_volatile(
+                                pol.add(off).cast::<u32>(),
+                                pstate_val.to_le(),
+                            );
                         }
                         shim::clean_range(pol.add(0x80), 64);
                     }
@@ -1751,7 +1817,8 @@ impl Firmware {
         }
         if !self.raw_dev.is_null() {
             // SAFETY: `raw_dev` is live during probe.
-            let dev: &kernel::device::Device = unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+            let dev: &kernel::device::Device =
+                unsafe { kernel::device::Device::from_raw(self.raw_dev) };
             dev_info!(
                 dev,
                 "Classic 27.2 pstate ceiling raised to S{} ({} MHz, selector={})\n",
@@ -1820,13 +1887,14 @@ impl Firmware {
             let (ctx, qread) = unsafe {
                 (
                     u32::from_le(core::ptr::read_volatile(reg.cpu.cast::<u32>())),
-                    u32::from_le(core::ptr::read_volatile(reg.cpu.add(0x0100 + 0x30).cast::<u32>())),
+                    u32::from_le(core::ptr::read_volatile(
+                        reg.cpu.add(0x0100 + 0x30).cast::<u32>(),
+                    )),
                 )
             };
             ctx_word = ctx;
-            let ctx_ok = (ctx & 0xff) != 0xff
-                && ((ctx >> 8) & 0xff) != 0xff
-                && ((ctx >> 16) & 0xff) == 4;
+            let ctx_ok =
+                (ctx & 0xff) != 0xff && ((ctx >> 8) & 0xff) != 0xff && ((ctx >> 16) & 0xff) == 4;
             if ctx_ok && qread == 1 {
                 registered = true;
                 break;
@@ -1837,11 +1905,13 @@ impl Firmware {
         if !registered {
             return Err(ETIMEDOUT);
         }
-        self.classic_sched_ctx_va.store(sched_ctx_va, Ordering::Release);
+        self.classic_sched_ctx_va
+            .store(sched_ctx_va, Ordering::Release);
         *self.classic_boot_graph.lock() = Some(reg);
 
         // SAFETY: `raw_dev` is live during probe.
-        let dev: &kernel::device::Device = unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+        let dev: &kernel::device::Device =
+            unsafe { kernel::device::Device::from_raw(self.raw_dev) };
         dev_info!(
             dev,
             "Classic 27.2 scheduler context registered (sched_ctx={:#x}, state={:#x})\n",
@@ -1918,9 +1988,13 @@ impl Firmware {
             let (cons, comp, ready) = unsafe {
                 let c = u32::from_le(core::ptr::read_volatile(&raw const (*ctrl_state).consumer));
                 let k = if is_g15_abi {
-                    u32::from_le(core::ptr::read_volatile(ctrl_state.cast::<u8>().add(8).cast::<u32>()))
+                    u32::from_le(core::ptr::read_volatile(
+                        ctrl_state.cast::<u8>().add(8).cast::<u32>(),
+                    ))
                 } else {
-                    u32::from_le(core::ptr::read_volatile(&raw const (*ctrl_state).completion))
+                    u32::from_le(core::ptr::read_volatile(
+                        &raw const (*ctrl_state).completion,
+                    ))
                 };
                 let r = if check_ready && !ready_word.is_null() {
                     shim::flush_inval_range(ready_word.cast::<u8>(), 4);
@@ -1931,7 +2005,10 @@ impl Firmware {
                 (c, k, r)
             };
             if cons >= target && comp >= target && ready == 1 {
-                if !check_ready || { stable_ms += 1; stable_ms >= 50 } {
+                if !check_ready || {
+                    stable_ms += 1;
+                    stable_ms >= 50
+                } {
                     return Ok(());
                 }
             } else {
@@ -2032,7 +2109,8 @@ impl Firmware {
         if self.spec.uat_mode == UatMode::PublishedRoots {
             let (roots, fw_l2) = self.uat.post_wake_adopt_published_roots()?;
             // SAFETY: `raw_dev` is valid during probe.
-            let dev: &kernel::device::Device = unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+            let dev: &kernel::device::Device =
+                unsafe { kernel::device::Device::from_raw(self.raw_dev) };
             dev_info!(
                 dev,
                 "UAT PublishedRoots adopted: root[0..2]={:#x} {:#x} {:#x} (fw_l2={:#x})\n",
@@ -2047,20 +2125,32 @@ impl Firmware {
         let root_va = owned.data.root.gpu_va;
         let pri_ctrl = owned.data.pri_ctrl_state;
         let sec_ctrl = owned.data.sec_ctrl_state;
-        self.event_state_ptr.store(owned.data.event_state as usize as u64, Ordering::Release);
-        self.event_ring_ptr.store(owned.data.event_ring as usize as u64, Ordering::Release);
-        self.sec_event_state_ptr
-            .store(owned.data.sec_event_state as usize as u64, Ordering::Release);
+        self.event_state_ptr
+            .store(owned.data.event_state as usize as u64, Ordering::Release);
+        self.event_ring_ptr
+            .store(owned.data.event_ring as usize as u64, Ordering::Release);
+        self.sec_event_state_ptr.store(
+            owned.data.sec_event_state as usize as u64,
+            Ordering::Release,
+        );
         self.sec_event_ring_ptr
             .store(owned.data.sec_event_ring as usize as u64, Ordering::Release);
-        let pri_status_a_off: usize = if self.spec.is_m5_family() { 0x00f200 } else { 0x00ee40 };
+        let pri_status_a_off: usize = if self.spec.is_m5_family() {
+            0x00f200
+        } else {
+            0x00ee40
+        };
         // SAFETY: `priv_cluster` is 0x180000 bytes; SKSM stats state sits at `pri_status_a_off + 0x280`.
         self.stats_state_ptr.store(
             unsafe { owned.data.priv_cluster.cpu.add(pri_status_a_off + 0x280) } as usize as u64,
             Ordering::Release,
         );
-        self.priv_cpu_ptr.store(owned.data.priv_cluster.cpu as usize as u64, Ordering::Release);
-        self.priv_gpu_va.store(owned.data.priv_cluster.gpu_va, Ordering::Release);
+        self.priv_cpu_ptr.store(
+            owned.data.priv_cluster.cpu as usize as u64,
+            Ordering::Release,
+        );
+        self.priv_gpu_va
+            .store(owned.data.priv_cluster.gpu_va, Ordering::Release);
         *self.init_store.lock() = Some(owned);
         self.uat.sync_and_mirror();
         self.sksm_postboot_hw_setup();
@@ -2104,21 +2194,21 @@ impl Firmware {
                 // SAFETY: valid coherent pointer.
                 unsafe {
                     u32::from_le(core::ptr::read_volatile(&raw const (*pri_ctrl).consumer)) == 1
-                        && u32::from_le(core::ptr::read_volatile(&raw const (*pri_ctrl).completion)) == 1
+                        && u32::from_le(core::ptr::read_volatile(&raw const (*pri_ctrl).completion))
+                            == 1
                 }
             } else {
                 true
             };
-            let sec_ok = !dual_asc
-                || sec_ctrl.is_null()
-                || {
-                    shim::flush_inval_range(sec_ctrl.cast::<u8>(), core::mem::size_of::<FwRingState>());
-                    // SAFETY: valid coherent pointer.
-                    unsafe {
-                        u32::from_le(core::ptr::read_volatile(&raw const (*sec_ctrl).consumer)) == 1
-                            && u32::from_le(core::ptr::read_volatile(&raw const (*sec_ctrl).completion)) == 1
-                    }
-                };
+            let sec_ok = !dual_asc || sec_ctrl.is_null() || {
+                shim::flush_inval_range(sec_ctrl.cast::<u8>(), core::mem::size_of::<FwRingState>());
+                // SAFETY: valid coherent pointer.
+                unsafe {
+                    u32::from_le(core::ptr::read_volatile(&raw const (*sec_ctrl).consumer)) == 1
+                        && u32::from_le(core::ptr::read_volatile(&raw const (*sec_ctrl).completion))
+                            == 1
+                }
+            };
             if pri_ok && sec_ok {
                 return Ok(());
             }
@@ -2227,7 +2317,8 @@ impl Firmware {
                 if tag == abi::EVENT_TAG_STAMP {
                     /* 128-bit event completion bitmask across words[0..4] */
                     for w in 0..4usize {
-                        let mut bits = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[w]));
+                        let mut bits =
+                            u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[w]));
                         while bits != 0 {
                             let b = bits.trailing_zeros();
                             bits &= bits - 1;
@@ -2258,7 +2349,8 @@ impl Firmware {
                             q.head = next_head;
                         }
                     }
-                    let w = self.sksm_tvb_work.load(Ordering::Acquire) as usize as *mut shim::WorkCtx;
+                    let w =
+                        self.sksm_tvb_work.load(Ordering::Acquire) as usize as *mut shim::WorkCtx;
                     let _ = shim::work_queue(w);
                 } else if !self.spec.is_classic() && tag == abi::EVENT_TAG_CTX_KILLED {
                     /* ContextKill (0x29) acknowledgement from firmware: record cookie(s) for quarantine reclaim. */
@@ -2304,10 +2396,11 @@ impl Firmware {
                             self.classic_last_fault_info.store(finfo, Ordering::Release);
                             self.classic_last_fault_addr.store(faddr, Ordering::Release);
                             if tag == abi::EVENT_TAG_RESTART {
-                                self.classic_last_blamed_qid.store(w2 as i32, Ordering::Release);
+                                self.classic_last_blamed_qid
+                                    .store(w2 as i32, Ordering::Release);
                             }
-                            let w = self.classic_recovery_work.load(Ordering::Acquire)
-                                as usize as *mut shim::WorkCtx;
+                            let w = self.classic_recovery_work.load(Ordering::Acquire) as usize
+                                as *mut shim::WorkCtx;
                             let _ = shim::work_queue(w);
                         } else if tag == abi::EVENT_TAG_FAULT && w2 < MAX_QIDS {
                             self.irq_slot_readers.fetch_add(1, Ordering::AcqRel);
@@ -2320,7 +2413,11 @@ impl Firmware {
                                     (finfo & 0xffff_ffff) as u32,
                                     self.reset_generation(),
                                 );
-                                ent.slot.retire_hardirq((w3 / 0x100) as u64, gpu_ts, &self.completions_total);
+                                ent.slot.retire_hardirq(
+                                    (w3 / 0x100) as u64,
+                                    gpu_ts,
+                                    &self.completions_total,
+                                );
                                 drop(ent);
                             }
                             self.irq_slot_readers.fetch_sub(1, Ordering::Release);
@@ -2340,16 +2437,22 @@ impl Firmware {
         /* Drain firmware stats ring periodically (every 16 completions) so telemetry
          * never backs up while avoiding 2 extra cache ops + DSB SY on every completion IRQ. */
         if (self.completions_total.load(Ordering::Relaxed) & 0xf) == 0 {
-            let stats_st = self.stats_state_ptr.load(Ordering::Acquire) as usize as *mut FwRingState;
+            let stats_st =
+                self.stats_state_ptr.load(Ordering::Acquire) as usize as *mut FwRingState;
             if !stats_st.is_null() {
                 shim::flush_inval_range(stats_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
                 // SAFETY: `stats_st` is a valid device-lifetime `FwRingState`.
                 unsafe {
-                    let sc = u32::from_le(core::ptr::read_volatile(&raw const (*stats_st).consumer));
-                    let sp = u32::from_le(core::ptr::read_volatile(&raw const (*stats_st).producer));
+                    let sc =
+                        u32::from_le(core::ptr::read_volatile(&raw const (*stats_st).consumer));
+                    let sp =
+                        u32::from_le(core::ptr::read_volatile(&raw const (*stats_st).producer));
                     if sc != sp && sp < 256 {
                         core::ptr::write_volatile(&raw mut (*stats_st).consumer, sp.to_le());
-                        shim::clean_range(stats_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
+                        shim::clean_range(
+                            stats_st.cast::<u8>(),
+                            core::mem::size_of::<FwRingState>(),
+                        );
                     }
                 }
             }
@@ -2453,7 +2556,8 @@ impl Firmware {
             } else {
                 u64::MAX
             };
-            ent.slot.retire_hardirq(hw_stamp, gpu_ts, &self.completions_total);
+            ent.slot
+                .retire_hardirq(hw_stamp, gpu_ts, &self.completions_total);
             drop(ent);
         }
         self.irq_slot_readers.fetch_sub(1, Ordering::Release);
@@ -2609,12 +2713,20 @@ impl Firmware {
             put_u64(p, 0x10, pages | ((dir_entries as u64) << 32));
             put_u64(p, 0x18, 0);
             if is_render {
-                put_u64(p, 0x20, (freelist_gva >> 6) | (((block_bytes as u64) >> 12) << 44));
+                put_u64(
+                    p,
+                    0x20,
+                    (freelist_gva >> 6) | (((block_bytes as u64) >> 12) << 44),
+                );
                 put_u64(p, 0x28, blocks as u64);
                 put_u64(p, 0x30, 0);
                 put_u64(p, 0x38, blocks as u64);
             } else {
-                put_u64(p, 0x20, (freelist_gva >> 6) | (((freelist_bytes as u64) >> 12) << 44));
+                put_u64(
+                    p,
+                    0x20,
+                    (freelist_gva >> 6) | (((freelist_bytes as u64) >> 12) << 44),
+                );
                 put_u64(p, 0x28, 0);
                 put_u64(p, 0x30, 0);
                 put_u64(p, 0x38, 0);
@@ -2686,7 +2798,8 @@ impl Firmware {
             return Err(EINVAL);
         }
         // SAFETY: bounds checked above (`self.sgx_size > 0xe01004`).
-        let core_pwr = unsafe { core::ptr::read_volatile(self.sgx_base.add(0xe01000).cast::<u32>()) };
+        let core_pwr =
+            unsafe { core::ptr::read_volatile(self.sgx_base.add(0xe01000).cast::<u32>()) };
         if (core_pwr & 0xf) == 0 {
             return Err(EAGAIN);
         }
@@ -2752,7 +2865,10 @@ impl Firmware {
         configure: bool,
         advance: bool,
     ) -> Result {
-        if qid >= 128 || self.sgx_base.is_null() || self.sgx_size <= (regs::SGX_G17_GATING_CTRL + 4) as u64 {
+        if qid >= 128
+            || self.sgx_base.is_null()
+            || self.sgx_size <= (regs::SGX_G17_GATING_CTRL + 4) as u64
+        {
             return Err(EINVAL);
         }
         let tag = 0x0020_0800_0002_1008u64 | ((qid as u64) << 44);
@@ -2764,7 +2880,8 @@ impl Firmware {
         let _tx = self.sksm_tx.lock();
         if !self.raw_dev.is_null() && configure && advance {
             // SAFETY: `raw_dev` is valid for Firmware lifetime.
-            let dev: &kernel::device::Device = unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+            let dev: &kernel::device::Device =
+                unsafe { kernel::device::Device::from_raw(self.raw_dev) };
             let core_pwr = if self.sgx_size > 0xe01004 {
                 // SAFETY: bounds checked above.
                 unsafe { core::ptr::read_volatile(self.sgx_base.add(0xe01000).cast::<u32>()) }
@@ -2774,7 +2891,11 @@ impl Firmware {
             dev_dbg!(
                 dev,
                 "m5 compute kick qid={} prio={} tag={:#x} payload={:#x} core_pwr={:#x}\n",
-                qid, prio, tag, payload, core_pwr,
+                qid,
+                prio,
+                tag,
+                payload,
+                core_pwr,
             );
         }
         // SAFETY: bounds checked above.
@@ -2884,7 +3005,8 @@ impl Firmware {
             return;
         }
         // SAFETY: `raw_dev` is valid for Firmware lifetime.
-        let dev: &kernel::device::Device = unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+        let dev: &kernel::device::Device =
+            unsafe { kernel::device::Device::from_raw(self.raw_dev) };
         let (ttb0, ttb1, ho_slot, ho_unk2) = self.uat.diag_slot_state(asid);
         let priv_cpu = self.priv_cpu_ptr.load(Ordering::Acquire) as usize as *mut u8;
         let (rec_st, rec_reason, prog) = if !priv_cpu.is_null() {
@@ -2892,9 +3014,15 @@ impl Firmware {
             unsafe {
                 shim::flush_inval_range(priv_cpu.add(0x340 + 0x4aa0), 0x80);
                 (
-                    u32::from_le(core::ptr::read_volatile(priv_cpu.add(0x340 + 0x4ae0).cast::<u32>())),
-                    u32::from_le(core::ptr::read_volatile(priv_cpu.add(0x340 + 0x4aac).cast::<u32>())),
-                    u32::from_le(core::ptr::read_volatile(priv_cpu.add(0x340 + 0x4b00).cast::<u32>())),
+                    u32::from_le(core::ptr::read_volatile(
+                        priv_cpu.add(0x340 + 0x4ae0).cast::<u32>(),
+                    )),
+                    u32::from_le(core::ptr::read_volatile(
+                        priv_cpu.add(0x340 + 0x4aac).cast::<u32>(),
+                    )),
+                    u32::from_le(core::ptr::read_volatile(
+                        priv_cpu.add(0x340 + 0x4b00).cast::<u32>(),
+                    )),
                 )
             }
         } else {
@@ -2913,23 +3041,24 @@ impl Firmware {
         } else {
             (0, 0)
         };
-        let (pwr, ksm_run, ksm_hi, finfo, faddr) = if !self.sgx_base.is_null() && self.sgx_size > 0xe01004 {
-            // SAFETY: bounds checked above.
-            unsafe {
-                let p = core::ptr::read_volatile(self.sgx_base.add(0xe01000).cast::<u32>());
-                if (p & 0xf) != 0 {
-                    let kr = core::ptr::read_volatile(self.sgx_base.add(0x21038).cast::<u64>());
-                    let kh = core::ptr::read_volatile(self.sgx_base.add(0x21040).cast::<u64>());
-                    let fi = core::ptr::read_volatile(self.sgx_base.add(0xd8c0).cast::<u64>());
-                    let fa = core::ptr::read_volatile(self.sgx_base.add(0xd8c8).cast::<u64>());
-                    (p, kr, kh, fi, fa)
-                } else {
-                    (p, 0, 0, 0, 0)
+        let (pwr, ksm_run, ksm_hi, finfo, faddr) =
+            if !self.sgx_base.is_null() && self.sgx_size > 0xe01004 {
+                // SAFETY: bounds checked above.
+                unsafe {
+                    let p = core::ptr::read_volatile(self.sgx_base.add(0xe01000).cast::<u32>());
+                    if (p & 0xf) != 0 {
+                        let kr = core::ptr::read_volatile(self.sgx_base.add(0x21038).cast::<u64>());
+                        let kh = core::ptr::read_volatile(self.sgx_base.add(0x21040).cast::<u64>());
+                        let fi = core::ptr::read_volatile(self.sgx_base.add(0xd8c0).cast::<u64>());
+                        let fa = core::ptr::read_volatile(self.sgx_base.add(0xd8c8).cast::<u64>());
+                        (p, kr, kh, fi, fa)
+                    } else {
+                        (p, 0, 0, 0, 0)
+                    }
                 }
-            }
-        } else {
-            (0, 0, 0, 0, 0)
-        };
+            } else {
+                (0, 0, 0, 0, 0)
+            };
         dev_info!(
             dev,
             "m5 stall diag qid={} asid={} fl={} item={}/{} stamp={:#x} rec={}/{} prog={:#x} ev={}/{} pwr={:#x} ksm_run={:#x}/{:#x} fi={:#x} fa={:#x} ttb=({:#x},{:#x}) ho=({:#x},{}) ke={:#x} fld={} cmd=({:#x}..{:#x},f={:#x})\n",
@@ -2982,10 +3111,17 @@ impl Firmware {
                     core::hint::spin_loop();
                     continue;
                 }
-                let w0 = u32::from_le(core::ptr::read_volatile(base.add(OFF_HIST).cast::<u32>())) as u64;
-                let w1 = u32::from_le(core::ptr::read_volatile(base.add(OFF_HIST + 4).cast::<u32>())) as u64;
-                let w2 = u32::from_le(core::ptr::read_volatile(base.add(OFF_HIST + 8).cast::<u32>())) as u64;
-                let w3 = u32::from_le(core::ptr::read_volatile(base.add(OFF_HIST + 12).cast::<u32>())) as u64;
+                let w0 =
+                    u32::from_le(core::ptr::read_volatile(base.add(OFF_HIST).cast::<u32>())) as u64;
+                let w1 = u32::from_le(core::ptr::read_volatile(
+                    base.add(OFF_HIST + 4).cast::<u32>(),
+                )) as u64;
+                let w2 = u32::from_le(core::ptr::read_volatile(
+                    base.add(OFF_HIST + 8).cast::<u32>(),
+                )) as u64;
+                let w3 = u32::from_le(core::ptr::read_volatile(
+                    base.add(OFF_HIST + 12).cast::<u32>(),
+                )) as u64;
                 core::sync::atomic::fence(Ordering::Acquire);
                 let g1 = u32::from_le(core::ptr::read_volatile(base.add(OFF_GEN).cast::<u32>()));
                 if g0 != g1 {
@@ -3091,7 +3227,11 @@ impl Firmware {
         if pol_cpu.is_null() {
             return;
         }
-        let tally_off: usize = if self.spec.is_m5_family() { 0x1c99 } else { 0x0e51 };
+        let tally_off: usize = if self.spec.is_m5_family() {
+            0x1c99
+        } else {
+            0x0e51
+        };
         // SAFETY: `pol_cpu` covers 0x4000 bytes (`tally_off + 4 <= 0x4000`); serialized by `sksm_tx`.
         unsafe {
             shim::flush_inval_range(pol_cpu.add(tally_off & !63), 128);
@@ -3126,7 +3266,10 @@ impl Firmware {
             unsafe {
                 let rec = ring.add(prod as usize);
                 core::ptr::write_bytes(rec, 0, 1);
-                core::ptr::write_volatile(&raw mut (*rec).opcode, abi::DEVCTL_IDLE_POWER_OFF.to_le());
+                core::ptr::write_volatile(
+                    &raw mut (*rec).opcode,
+                    abi::DEVCTL_IDLE_POWER_OFF.to_le(),
+                );
                 core::ptr::write_volatile(&raw mut (*rec).arg0, u32::from(!hold).to_le());
                 shim::clean_range(rec.cast::<u8>(), core::mem::size_of::<FwDevctlRec>());
 
@@ -3207,7 +3350,8 @@ impl Firmware {
         self.sksm_devctl_power_hold(true)?;
         let res = (|| -> Result {
             // SAFETY: bounds checked above.
-            let pwr = unsafe { core::ptr::read_volatile(self.sgx_base.add(0xe01000).cast::<u32>()) };
+            let pwr =
+                unsafe { core::ptr::read_volatile(self.sgx_base.add(0xe01000).cast::<u32>()) };
             if (pwr & 0xf) == 0 {
                 return Err(EAGAIN);
             }
@@ -3477,7 +3621,8 @@ impl Firmware {
 
     /// Map a physically contiguous DMA range into context-0 lower TTB0 VA space.
     pub(crate) fn map_lower_contig(&self, lower_gva: u64, dma: u64, size: u64) -> Result {
-        self.uat.map_lower_fw_range(lower_gva, dma, size, PTE_GPU_SHARED_RW)?;
+        self.uat
+            .map_lower_fw_range(lower_gva, dma, size, PTE_GPU_SHARED_RW)?;
         self.uat.sync_and_mirror();
         Ok(())
     }
@@ -3520,7 +3665,8 @@ impl Firmware {
         match self.spec.doorbell_kind {
             DoorbellKind::HostPort => {
                 if self.sgx_size >= (regs::SGX_HOSTPORT_DATA + 8) as u64 {
-                    let val = self.spec.hostport_tag_base | ((qid as u64) << self.spec.hostport_qid_shift);
+                    let val = self.spec.hostport_tag_base
+                        | ((qid as u64) << self.spec.hostport_qid_shift);
                     // SAFETY: bounds checked above.
                     unsafe {
                         core::ptr::write_volatile(
@@ -3596,7 +3742,11 @@ impl Firmware {
         Ok(obj)
     }
 
-    pub(crate) fn alloc_fw_obj_with_lower_nosync(&self, size: usize, lower_gva: u64) -> Result<FwObj> {
+    pub(crate) fn alloc_fw_obj_with_lower_nosync(
+        &self,
+        size: usize,
+        lower_gva: u64,
+    ) -> Result<FwObj> {
         let mut obj = self.pool.alloc_nosync(size, PTE_GPU_FW_SHARED_RW)?;
         self.uat
             .map_lower_fw_pages(lower_gva, &obj.pages, PTE_GPU_FW_SHARED_RW)?;
@@ -3646,7 +3796,8 @@ impl Firmware {
                 // SAFETY: `ring` has 256 0x40-byte `FwDevctlRec` slots.
                 unsafe {
                     let rec = ring.add(prod as usize).cast::<u8>();
-                    let slice = core::slice::from_raw_parts_mut(rec, core::mem::size_of::<FwDevctlRec>());
+                    let slice =
+                        core::slice::from_raw_parts_mut(rec, core::mem::size_of::<FwDevctlRec>());
                     slice.fill(0);
                     put_u32(slice, 0x00, abi::DEVCTL_TVB_GROW_REPLY);
                     put_u32(slice, 0x04, 0); /* grew = 0 -> clean partial render */
@@ -3774,9 +3925,8 @@ impl Firmware {
             }
             shim::flush_inval_range(ctrl_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
             // SAFETY: `ctrl_st` is a valid device-lifetime `FwRingState`.
-            let cons = unsafe {
-                u32::from_le(core::ptr::read_volatile(&raw const (*ctrl_st).consumer))
-            };
+            let cons =
+                unsafe { u32::from_le(core::ptr::read_volatile(&raw const (*ctrl_st).consumer)) };
             if (cons.wrapping_sub(next) & 0xff) < 128 {
                 return true;
             }
@@ -3851,9 +4001,8 @@ impl Firmware {
             }
             shim::flush_inval_range(ctrl_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
             // SAFETY: `ctrl_st` is a valid device-lifetime `FwRingState`.
-            let cons = unsafe {
-                u32::from_le(core::ptr::read_volatile(&raw const (*ctrl_st).consumer))
-            };
+            let cons =
+                unsafe { u32::from_le(core::ptr::read_volatile(&raw const (*ctrl_st).consumer)) };
             if (cons.wrapping_sub(next) & 0xff) < 128 {
                 return true;
             }
@@ -3930,9 +4079,8 @@ impl Firmware {
             }
             shim::flush_inval_range(ctrl_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
             // SAFETY: `ctrl_st` is a valid device-lifetime `FwRingState`.
-            let cons = unsafe {
-                u32::from_le(core::ptr::read_volatile(&raw const (*ctrl_st).consumer))
-            };
+            let cons =
+                unsafe { u32::from_le(core::ptr::read_volatile(&raw const (*ctrl_st).consumer)) };
             if (cons.wrapping_sub(next) & 0xff) < 128 {
                 return true;
             }
@@ -4387,28 +4535,29 @@ impl Firmware {
                                 u64::from_le(core::ptr::read_volatile(sb.add(0x18).cast::<u64>())),
                             )
                         };
-                        let (b0_i, b0_a, b1_i, b1_a) = if !self.sgx_base.is_null() && self.sgx_size > 0xd8d0 {
-                            // SAFETY: `sgx_base` covers `0xd800..0xd8d0` and firmware is halted in phase 1.
-                            unsafe {
-                                let sel_ptr = self.sgx_base.add(0xd800).cast::<u64>();
-                                let fi_ptr = self.sgx_base.add(0xd8c0).cast::<u64>();
-                                let fa_ptr = self.sgx_base.add(0xd8c8).cast::<u64>();
-                                let saved = core::ptr::read_volatile(sel_ptr);
-                                core::ptr::write_volatile(sel_ptr, 0);
-                                shim::dsb_sy();
-                                let i0 = core::ptr::read_volatile(fi_ptr);
-                                let a0 = core::ptr::read_volatile(fa_ptr);
-                                core::ptr::write_volatile(sel_ptr, 1);
-                                shim::dsb_sy();
-                                let i1 = core::ptr::read_volatile(fi_ptr);
-                                let a1 = core::ptr::read_volatile(fa_ptr);
-                                core::ptr::write_volatile(sel_ptr, saved);
-                                shim::dsb_sy();
-                                (i0, a0, i1, a1)
-                            }
-                        } else {
-                            (0, 0, 0, 0)
-                        };
+                        let (b0_i, b0_a, b1_i, b1_a) =
+                            if !self.sgx_base.is_null() && self.sgx_size > 0xd8d0 {
+                                // SAFETY: `sgx_base` covers `0xd800..0xd8d0` and firmware is halted in phase 1.
+                                unsafe {
+                                    let sel_ptr = self.sgx_base.add(0xd800).cast::<u64>();
+                                    let fi_ptr = self.sgx_base.add(0xd8c0).cast::<u64>();
+                                    let fa_ptr = self.sgx_base.add(0xd8c8).cast::<u64>();
+                                    let saved = core::ptr::read_volatile(sel_ptr);
+                                    core::ptr::write_volatile(sel_ptr, 0);
+                                    shim::dsb_sy();
+                                    let i0 = core::ptr::read_volatile(fi_ptr);
+                                    let a0 = core::ptr::read_volatile(fa_ptr);
+                                    core::ptr::write_volatile(sel_ptr, 1);
+                                    shim::dsb_sy();
+                                    let i1 = core::ptr::read_volatile(fi_ptr);
+                                    let a1 = core::ptr::read_volatile(fa_ptr);
+                                    core::ptr::write_volatile(sel_ptr, saved);
+                                    shim::dsb_sy();
+                                    (i0, a0, i1, a1)
+                                }
+                            } else {
+                                (0, 0, 0, 0)
+                            };
                         let blamed_asid = if blamed_qid >= 0 && (blamed_qid as u32) < MAX_QIDS {
                             self.slots.lock()[blamed_qid as usize]
                                 .as_ref()
@@ -4527,34 +4676,44 @@ impl Firmware {
                                 shim::flush_inval_range(p, 64);
                                 (
                                     u32::from_le(core::ptr::read_volatile(p.cast::<u32>())),
-                                    u32::from_le(core::ptr::read_volatile(p.add(0x10).cast::<u32>())),
+                                    u32::from_le(core::ptr::read_volatile(
+                                        p.add(0x10).cast::<u32>(),
+                                    )),
                                 )
                             }
                         } else {
                             (0, 0)
                         };
-                        let (pb_done, pb_read, pb_prod, pb_tgt) =
-                            if !is_classic && blamed_qid >= 0 && (blamed_qid as u32) < MAX_QIDS {
-                                let pb = self.sksm_pblock_cpu[blamed_qid as usize]
-                                    .load(Ordering::Acquire)
-                                    as usize as *mut u8;
-                                if !pb.is_null() {
-                                    shim::flush_inval_range(pb, 0x80);
-                                    // SAFETY: `pb` points to a retained 0x80-byte coherent PointerBlock.
-                                    unsafe {
-                                        (
-                                            u32::from_le(core::ptr::read_volatile(pb.cast::<u32>())),
-                                            u32::from_le(core::ptr::read_volatile(pb.add(0x30).cast::<u32>())),
-                                            u32::from_le(core::ptr::read_volatile(pb.add(0x40).cast::<u32>())),
-                                            u32::from_le(core::ptr::read_volatile(pb.add(0x50).cast::<u32>())),
-                                        )
-                                    }
-                                } else {
-                                    (u32::MAX, u32::MAX, u32::MAX, u32::MAX)
+                        let (pb_done, pb_read, pb_prod, pb_tgt) = if !is_classic
+                            && blamed_qid >= 0
+                            && (blamed_qid as u32) < MAX_QIDS
+                        {
+                            let pb = self.sksm_pblock_cpu[blamed_qid as usize]
+                                .load(Ordering::Acquire)
+                                as usize as *mut u8;
+                            if !pb.is_null() {
+                                shim::flush_inval_range(pb, 0x80);
+                                // SAFETY: `pb` points to a retained 0x80-byte coherent PointerBlock.
+                                unsafe {
+                                    (
+                                        u32::from_le(core::ptr::read_volatile(pb.cast::<u32>())),
+                                        u32::from_le(core::ptr::read_volatile(
+                                            pb.add(0x30).cast::<u32>(),
+                                        )),
+                                        u32::from_le(core::ptr::read_volatile(
+                                            pb.add(0x40).cast::<u32>(),
+                                        )),
+                                        u32::from_le(core::ptr::read_volatile(
+                                            pb.add(0x50).cast::<u32>(),
+                                        )),
+                                    )
                                 }
                             } else {
-                                (0, 0, 0, 0)
-                            };
+                                (u32::MAX, u32::MAX, u32::MAX, u32::MAX)
+                            }
+                        } else {
+                            (0, 0, 0, 0)
+                        };
                         dev_err!(
                             dev,
                             "{} GPU recovery timed out waiting for phase 3 (phase={} host_rec={} prog={:#x}->{:#x} kicks={} pblocks={} blamed={} pb=[done={} rd={} prod={} tgt={}])\n",
@@ -5291,19 +5450,31 @@ impl Firmware {
     #[inline]
     pub(crate) fn classic_ta_activity_va(&self) -> u64 {
         let base = self.priv_gpu_va.load(Ordering::Acquire);
-        if base != 0 { base + 0x2c004 } else { 0 }
+        if base != 0 {
+            base + 0x2c004
+        } else {
+            0
+        }
     }
 
     #[inline]
     pub(crate) fn classic_fs_activity_va(&self) -> u64 {
         let base = self.priv_gpu_va.load(Ordering::Acquire);
-        if base != 0 { base + 0x2d008 } else { 0 }
+        if base != 0 {
+            base + 0x2d008
+        } else {
+            0
+        }
     }
 
     #[inline]
     pub(crate) fn classic_compute_activity_va(&self) -> u64 {
         let base = self.priv_gpu_va.load(Ordering::Acquire);
-        if base != 0 { base + 0x2f000 } else { 0 }
+        if base != 0 {
+            base + 0x2f000
+        } else {
+            0
+        }
     }
 
     /// Allocate a Compute (or Classic) QID from `[floor .. limit)` so SKSM Compute QIDs
@@ -5487,7 +5658,8 @@ impl Firmware {
             return;
         }
         let was_healthy = self.healthy.swap(false, Ordering::AcqRel);
-        let work = self.classic_recovery_work.swap(0, Ordering::AcqRel) as usize as *mut shim::WorkCtx;
+        let work =
+            self.classic_recovery_work.swap(0, Ordering::AcqRel) as usize as *mut shim::WorkCtx;
         shim::work_destroy(work);
         let tvb_work = self.sksm_tvb_work.swap(0, Ordering::AcqRel) as usize as *mut shim::WorkCtx;
         shim::work_destroy(tvb_work);
@@ -5508,7 +5680,9 @@ impl Firmware {
              * so Classic 27.2 GPU rails quiesce cleanly before ps_gfx power-gates. */
             let devctl = {
                 let guard = self.init_store.lock();
-                guard.as_ref().map(|o| (o.data.pri_ctrl_state, o.data.pri_devctl_ring))
+                guard
+                    .as_ref()
+                    .map(|o| (o.data.pri_ctrl_state, o.data.pri_devctl_ring))
             };
             if let Some((ctrl_state, devctl_ring)) = devctl {
                 let _ = self.submit_classic_devctl_rec(
