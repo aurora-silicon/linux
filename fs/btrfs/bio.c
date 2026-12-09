@@ -802,6 +802,7 @@ static bool btrfs_submit_chunk(struct btrfs_bio *bbio, int mirror_num)
 	u64 map_length = length;
 	struct btrfs_io_context *bioc = NULL;
 	struct btrfs_io_stripe smap;
+	bool separate_read = false;
 	blk_status_t status;
 	int ret;
 
@@ -832,8 +833,10 @@ static bool btrfs_submit_chunk(struct btrfs_bio *bbio, int mirror_num)
 	map_length = min(map_length, length);
 	if (bbio->can_use_append)
 		map_length = btrfs_append_map_length(bbio, map_length);
-	if (btrfs_read_needs_verify(bbio))
-		map_length = min_t(u64, map_length, BTRFS_VERIFY_READ_PART);
+	if (map_length > BTRFS_VERIFY_READ_PART && btrfs_read_needs_verify(bbio)) {
+		map_length = BTRFS_VERIFY_READ_PART;
+		separate_read = bbio->sync_direct_read;
+	}
 
 	if (map_length < length) {
 		struct btrfs_bio *split;
@@ -847,6 +850,13 @@ static bool btrfs_submit_chunk(struct btrfs_bio *bbio, int mirror_num)
 		}
 		bbio = split;
 		bio = &bbio->bio;
+		/*
+		 * A blocking reader waits for checksum verification too. Keep
+		 * this part independently completable so its checksums can be
+		 * verified while later data is still transferring.
+		 */
+		if (separate_read)
+			bio->bi_opf |= REQ_NOMERGE;
 	}
 
 	/*

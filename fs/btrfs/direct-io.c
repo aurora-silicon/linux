@@ -20,6 +20,7 @@ struct btrfs_dio_data {
 	bool data_space_reserved;
 	bool nocow_done;
 	bool updated_isize;
+	bool sync_direct_read;
 };
 
 struct btrfs_dio_private {
@@ -491,7 +492,10 @@ static int btrfs_dio_iomap_begin(struct inode *inode, loff_t start,
 		}
 	}
 
-	memset(dio_data, 0, sizeof(*dio_data));
+	/* Clear the per-extent state, keeping the completion mode of the read. */
+	*dio_data = (struct btrfs_dio_data) {
+		.sync_direct_read = dio_data->sync_direct_read,
+	};
 
 	/*
 	 * We always try to allocate data space and must do it before locking
@@ -833,6 +837,7 @@ static void btrfs_dio_submit_io(const struct iomap_iter *iter, struct bio *bio,
 	btrfs_bio_init(bbio, BTRFS_I(iter->inode), file_offset,
 		       btrfs_dio_end_io, bio->bi_private);
 
+	bbio->sync_direct_read = dio_data->sync_direct_read;
 	dip->file_offset = file_offset;
 	dip->bytes = bio->bi_iter.bi_size;
 
@@ -875,7 +880,7 @@ static const struct iomap_dio_ops btrfs_dio_ops = {
 static ssize_t btrfs_dio_read(struct kiocb *iocb, struct iov_iter *iter,
 			      size_t done_before)
 {
-	struct btrfs_dio_data data = { 0 };
+	struct btrfs_dio_data data = { .sync_direct_read = is_sync_kiocb(iocb) };
 
 	return iomap_dio_rw(iocb, iter, &btrfs_dio_iomap_ops, &btrfs_dio_ops,
 			    IOMAP_DIO_PARTIAL | IOMAP_DIO_FSBLOCK_ALIGNED, &data, done_before);
