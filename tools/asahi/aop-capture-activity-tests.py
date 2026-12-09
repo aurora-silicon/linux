@@ -15,7 +15,8 @@ PCM directly (raw ALSA, no sound server):
   owner "none", and wakes both; its release restores "kernel";
 - a refusal (no display lit) reads 0 and wakes nobody;
 - a failed release keeps 1, a release reads 0 and wakes pollers;
-- an ungated board (1) changes nothing;
+- a missing route admits capture, keeps owner "none" and reports activity
+  until confirmed release for both microphones;
 - after the microphone device unbinds, the slot is gone.
 
 --no-notify, --activate-on-refusal and --always-kernel are mutants the tests
@@ -152,16 +153,28 @@ int main(void)
 	assert(aop_capture_gate(&mic, HQ, APPLE_DCP_CAPTURE_HQ_MIC, false) == 0);
 	assert(!strcmp(show(&hq), "0\n") && hq.kobj.notified == 4);
 
-	/* A board that does not wire the gate. */
+	/* Missing routes delegate both indicators to the compositor. */
+	aop_capture_activity[0].no_indicator_route = true;
+	aop_capture_activity[1].no_indicator_route = true;
+	assert(!strcmp(owner(&hq), "none\n") && !strcmp(owner(&lp), "none\n"));
 	answer = 1;
-	assert(aop_capture_gate(&mic, HQ, APPLE_DCP_CAPTURE_HQ_MIC, true) == 1);
-	assert(!strcmp(show(&hq), "0\n") && hq.kobj.notified == 4);
+	assert(aop_capture_gate(&mic, HQ, APPLE_DCP_CAPTURE_HQ_MIC, true) == 0);
+	assert(aop_capture_gate(&mic, LP, APPLE_DCP_CAPTURE_LP_MIC, true) == 0);
+	assert(!strcmp(show(&hq), "1\n") && hq.kobj.notified == 5);
+	assert(!strcmp(show(&lp), "1\n") && lp.kobj.notified == 1);
+	assert(!strcmp(owner(&hq), "none\n") && hq.kobj.owner_notified == 2);
+	assert(!strcmp(owner(&lp), "none\n") && lp.kobj.owner_notified == 0);
+	assert(aop_capture_gate(&mic, HQ, APPLE_DCP_CAPTURE_HQ_MIC, false) == 0);
+	assert(aop_capture_gate(&mic, LP, APPLE_DCP_CAPTURE_LP_MIC, false) == 0);
+	assert(!strcmp(show(&hq), "0\n") && hq.kobj.notified == 6);
+	assert(!strcmp(show(&lp), "0\n") && lp.kobj.notified == 2);
+	assert(!strcmp(owner(&hq), "none\n") && !strcmp(owner(&lp), "none\n"));
 
 	/* The microphone device unbinds: its slot is gone. */
 	aop_capture_activity_drop(&aop_capture_activity[0]);
 	answer = 0;
 	assert(aop_capture_gate(&mic, HQ, APPLE_DCP_CAPTURE_HQ_MIC, true) == 0);
-	assert(!strcmp(show(&hq), "0\n") && hq.kobj.notified == 4);
+	assert(!strcmp(show(&hq), "0\n") && hq.kobj.notified == 6);
 
 	assert(hq.refs == 0 && lp.refs == 0);
 	puts("PASS: capture_active and ownership follow admission and release, raw ALSA included");
