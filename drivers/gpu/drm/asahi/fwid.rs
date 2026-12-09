@@ -572,6 +572,52 @@ mod tests {
     }
 
     #[test]
+    fn t6040_26b123_zeroes_what_iboot_fills() {
+        let crate::g17::fw::variant::Firmware::Identified(builds) =
+            crate::hw::t6040::CONFIG.firmware
+        else {
+            panic!("T6040 must identify its loaded firmware");
+        };
+        let images = builds
+            .iter()
+            .find(|b| b.os_version == [27, 2, 0])
+            .unwrap()
+            .images;
+        let filled = crate::hw::t6040::BOOT_FILLED_26B123;
+        let build = &images[0];
+        assert_eq!(build.boot_filled, filled);
+        let [gkts, ecap] = build.entropy[0];
+        assert!(filled
+            .iter()
+            .all(|&(offset, len)| u64::from(offset) + u64::from(len) <= build.text_size));
+        // Same shape as 25G83: the header's per-boot word and DATA address, then one value per
+        // parameter record back to back from the GKTS record, then the two tunable tables.
+        assert_eq!(filled[..2], [(0x224, 4), (0x23c, 8)]);
+        let mut next = gkts;
+        for &(off, len) in &filled[2..filled.len() - 4] {
+            assert_eq!(off, next + 8);
+            next = off + len;
+        }
+        assert_eq!(next, 0x5d88c + 0x231);
+        assert!(filled.contains(&(gkts + 8, 8)));
+        assert!(filled.contains(&(ecap + 8, 8)));
+        for (i, table) in [next, next + 0x350].into_iter().enumerate() {
+            let at = filled.len() - 4 + 2 * i;
+            assert_eq!(filled[at..at + 2], [(table + 3, 1), (table + 4, 0x34c)]);
+        }
+        // The rule entry's own digest resolves to it, and only on this DATA size and layout.
+        let admit = |text, data, entropy: [[u32; 2]; 1]| {
+            lookup(images, text, data, |b| {
+                (b.entropy == entropy).then_some(build.text_sha256)
+            })
+        };
+        assert!(core::ptr::eq(admit(0x64000, 0xcc000, [[gkts, ecap]]).unwrap(), build));
+        assert!(admit(0x64000, 0x138000, [[gkts, ecap]]).is_none());
+        assert!(admit(0x60000, 0xcc000, [[gkts, ecap]]).is_none());
+        assert!(admit(0x64000, 0xcc000, [[0x59839, 0x5991c]]).is_none());
+    }
+
+    #[test]
     fn t6040_26b123_admits_only_its_image() {
         let crate::g17::fw::variant::Firmware::Identified(builds) =
             crate::hw::t6040::CONFIG.firmware
@@ -649,6 +695,25 @@ mod tests {
                 assert!(measured(build.images, 0x13c000, entropy, digest).is_none());
             }
         }
+        // The first 26B123 image is the shipped one, with what iBoot fills zeroed.
+        let filled = crate::hw::t6041::BOOT_FILLED_26B123;
+        let shipped = &builds[3].images[0];
+        assert_eq!(shipped.boot_filled, filled);
+        assert!(builds[3].images[1..].iter().all(|image| image.boot_filled.is_empty()));
+        let [gkts, ecap] = shipped.entropy[0];
+        assert_eq!(filled[..2], [(0x224, 4), (0x23c, 8)]);
+        // One value per parameter record, each after its 8-byte tag and length, back to back.
+        let mut next = gkts;
+        for &(off, len) in &filled[2..filled.len() - 4] {
+            assert_eq!(off, next + 8);
+            next = off + len;
+        }
+        assert!(filled.contains(&(gkts + 8, 8)) && filled.contains(&(ecap + 8, 8)));
+        // Then each tunable table's count byte and body.
+        for (i, table) in [next, next + 0x350].into_iter().enumerate() {
+            let at = filled.len() - 4 + 2 * i;
+            assert_eq!(filled[at..at + 2], [(table + 3, 1), (table + 4, 0x34c)]);
+        }
         for image in builds[3].images {
             let digest = image.text_sha256;
             let found = lookup(builds[3].images, image.text_size, image.data_size, |_| {
@@ -689,8 +754,11 @@ mod tests {
         assert_eq!(g83_32.windows.len(), map.len());
         let b123_40 = builds[3].config.unwrap();
         assert_eq!(b123_40.core_layout.cores, Some((4, 40)));
+        // Both restart the GPU after a real sleep; without it every deep sleep is refused.
+        assert!(b123_40.sleep_restart);
         let b123_32 = builds[4].config.unwrap();
         assert_eq!(b123_32.core_layout.cores, Some((4, 32)));
+        assert!(b123_32.sleep_restart);
         assert_eq!(b123_32.windows.len(), map.len());
     }
 

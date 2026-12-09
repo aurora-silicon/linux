@@ -1057,19 +1057,19 @@
 };
 
 &pcie_ge {
-	status = "ok";
+	status = "okay";
 };
 
 &pcie_ge_dart {
-	status = "ok";
+	status = "okay";
 };
 
 &pcie_ge_die1 {
-	status = "ok";
+	status = "okay";
 };
 
 &pcie_ge_dart_die1 {
-	status = "ok";
+	status = "okay";
 };
 
 /*

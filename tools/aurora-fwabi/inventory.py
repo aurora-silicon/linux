@@ -75,6 +75,8 @@ def generated():
         if e:
             syms.add(('drivers/media/platform/apple/isp/isp-drv.h', e))
     paths.add('drivers/accel/ane/ane_fw_platform.c')
+    for r in json.loads((ROOT / 'drivers/accel/ane/ane-h16-preload-facts.json').read_text())['rules']:
+        syms.add(('drivers/accel/ane/ane_h16_boot_data.h', r['rule']))
     for name in module('ane-pin-check').check(ROOT)[1]:
         syms.add(('drivers/accel/ane/ane_fw_validate.h', name))
     for check in ('sleep-dt-check', 'sleep-adt-check'):
@@ -146,6 +148,17 @@ RULES = [
     ('GPU struct model: per-version fields (#[ver])', 'linux',
      r'drivers/gpu/drm/asahi/.*\.rs$', r'(#\[ver\()',
      'PLANNED', f'{OWNER}: struct stage (shift runs) -> generated field layouts', 'ipsw'),
+    ('GPU G14 27.2 runtime: firmware record offsets and sizes', 'linux',
+     r'drivers/gpu/drm/asahi/(?:g14_v27_2(?:_abi|_render)?|gpu/v27_2)\.rs$',
+     r'^\s*(?:pub\(crate\) )?const ([A-Z][A-Z0-9_]+): (?:usize|u64|u32|u16|u8) = 0x[0-9a-fA-F_]+;',
+     'PLANNED', f'{OWNER}: struct stage on the 27.2 G14 kext (kernelcache), then bind these offsets', 'ipsw'),
+    # Decimal firmware-side values in the same files: ring and channel indices, ring geometry, command and stream
+    # opcodes, register-list and stamp layouts, aux P-state table layout and InitData controller words. Driver
+    # policy (timeouts, retries, quarantine limit, pool size, test-only constants) is left out on purpose.
+    ('GPU G14 27.2 runtime: firmware-side decimal values', 'linux',
+     r'drivers/gpu/drm/asahi/(?:g14_v27_2(?:_abi|_render)?|gpu/v27_2)\.rs$',
+     r'^\s*(?:pub\(crate\) )?const (COMPUTE|PRIORITY_GROUP|PRIORITY_ROW|RENDER_GROUP|TILER|FRAGMENT|EVENT_RING|LOG_RINGS|TRACE_RING|STATISTICS_RING|TRACE_RECORDS|RING_RECORDS|FILTER_STAGES|ALARM_ENABLE|GROW_REPLY|RENDER_STAMP_PAIR|COMPUTE_QUEUE_INDEX|EVENT_SLOTS|COMPUTE_COMMAND|START_COMPUTE|TIMESTAMP|FINISH_COMPUTE|WORD_OP_BYTES|REGISTER_LIST_ENTRIES|REGISTER_WRITE_BYTES|PARAMETERS_UNK_58|AUX_PSTATE_ROWS|AUX_PSTATE_LANES|AUX_PSTATE_TOP|AUX_PSTATE_CAP|AUX_PSTATE_FREQUENCY): (?:usize|u64|u32|u16|u8) = [0-9][0-9_]*;',
+     'PLANNED', f'{OWNER}: struct stage on the 27.2 G14 kext (kernelcache), then bind these values', 'ipsw'),
     ('GPU identity: qualified firmware builds', 'linux',
      r'drivers/gpu/drm/asahi/(hw/t\d{4}\.rs|g1\d/hw\.rs)$',
      r'"(?:Apple GFX )?(\d\d[A-Z]\d+\w* (?:for T\d{4}|G1\d[A-Z] \(|\()[^"]*)"',
@@ -174,6 +187,9 @@ RULES = [
     ('ANE code pins and preload windows', 'linux', r'drivers/accel/ane/ane_fw_platform\.c$',
      r'static const u8 (ane_\w+_code_\w+)\[\]',
      'COMPUTED', f'{OWNER}: add the build to ane-fw-facts.json', 'ipsw'),
+    ('ANE H16 preload identity rules', 'linux', r'drivers/accel/ane/ane_h1\d_boot_data\.h$',
+     r'static const struct ane_h1\d_preload_rule (\w+)\s*=',
+     'COMPUTED', f'{OWNER}: H16 preload stage (iBoot-filled ranges zeroed); add the rule to ane-h16-preload-facts.json', 'ipsw'),
     ('ANE staged-loader image pins (13.5 stub)', 'linux', r'drivers/accel/ane/ane_fw_validate\.h$',
      r'static const struct ane_fw_image (\w+)\s*=',
      'COMPUTED', f'{OWNER}: add the image to ane-legacy-facts.json (ane-pin-check.py)', 'ipsw'),

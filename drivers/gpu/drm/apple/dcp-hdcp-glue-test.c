@@ -53,6 +53,23 @@ static void glue_match_by_name(struct kunit *test)
 	/* Without HDCP on this processor nothing is taken. */
 	g = glue_new(test, false);
 	KUNIT_EXPECT_NULL(test, dcp_hdcp_match_service(&g->ep, "dcpdp-device-epic", false));
+
+	/* T8152 announced names carry a role prefix and may truncate at 31 chars. */
+	g = glue_new(test, true);
+	g->dcp.hw.afk_announced_names = true;
+	ops = dcp_hdcp_match_service(&g->ep, "dispext0:dcpdp-device-epic:0", false);
+	KUNIT_ASSERT_NOT_NULL(test, ops);
+	KUNIT_EXPECT_PTR_EQ(test, (void *)ops->init, (void *)dcp_hdcp_relay_init);
+	ops = dcp_hdcp_match_service(&g->ep, "dispext0:dcpdptx-hdcp-interface", false);
+	KUNIT_ASSERT_NOT_NULL(test, ops);
+	KUNIT_EXPECT_PTR_EQ(test, (void *)ops->init, (void *)dcp_hdcp_iface_init);
+	ops = dcp_hdcp_match_service(&g->ep, "dispext0:dcpdptx-hdcp-auth-sess", false);
+	KUNIT_ASSERT_NOT_NULL(test, ops);
+	KUNIT_EXPECT_PTR_EQ(test, (void *)ops->call_v2, (void *)dcp_hdcp_session_call);
+	KUNIT_EXPECT_NULL(test, dcp_hdcp_match_service(&g->ep,
+						       "dispext0:dcpdptx-hdcp-auth-ses", false));
+	KUNIT_EXPECT_NULL(test, dcp_hdcp_match_service(&g->ep,
+						       "dispext0:dcpav-device-epic:0", false));
 }
 
 static void glue_session_without_hdcp_declines(struct kunit *test)
@@ -265,6 +282,107 @@ static void glue_session_supersede_retires_slot(struct kunit *test)
 	destroy_workqueue(g->h.wq);
 }
 
+/*
+ * A compact announcement names no protocol version: the two sessions DCP
+ * announces on one link-up both arrive as HDCP 2.2. The earlier one stays
+ * enabled (DCP closes it before it powers the pipe down) but is never
+ * authenticated; a third announcement of that poweron retires the oldest,
+ * and the first of a later poweron retires both.
+ */
+static void glue_compact_session_pair_kept(struct kunit *test)
+{
+	struct glue_fixture *g = glue_new(test, true);
+	const struct apple_epic_service_ops *sess_ops;
+	struct apple_epic_service *s;
+	const char *cut = "dcpdptx-hdcp-auth-sess";
+	unsigned int i;
+
+	s = kunit_kcalloc(test, 5, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	mutex_init(&g->h.lock);
+	spin_lock_init(&g->h.svc_lock);
+	init_waitqueue_head(&g->h.ev_wq);
+	g->h.wq = alloc_ordered_workqueue("hdcp-pair-test", 0);
+	KUNIT_ASSERT_NOT_NULL(test, g->h.wq);
+	INIT_WORK(&g->h.teardown_work, dcp_hdcp_teardown_work);
+	INIT_WORK(&g->h.prop_work, dcp_hdcp_prop_work);
+	sess_ops = dcp_hdcp_match_service(&g->ep, cut, true);
+	KUNIT_ASSERT_NOT_NULL(test, sess_ops);
+
+	for (i = 0; i < 5; i++) {
+		spin_lock_init(&s[i].lock);
+		KUNIT_ASSERT_TRUE(test, afk_service_reinit(&s[i], &g->ep, sess_ops, 5 + 2 * i));
+		s[i].power_gen = i < 3 ? 1 : 2;
+	}
+
+	/* One link-up: the compact path passes the name as the class. */
+	sess_ops->init(&s[0], cut, cut, 0);
+	sess_ops->init(&s[1], cut, cut, 0);
+	KUNIT_EXPECT_PTR_EQ(test, g->h.hdcp2, &s[1]);
+	KUNIT_EXPECT_PTR_EQ(test, g->h.hdcp2_sibling, &s[0]);
+	KUNIT_EXPECT_TRUE(test, s[0].enabled);
+	KUNIT_EXPECT_TRUE(test, s[1].enabled);
+	KUNIT_EXPECT_TRUE(test, dcp_hdcp_declines(&g->h, &s[0]));
+	KUNIT_EXPECT_FALSE(test, dcp_hdcp_declines(&g->h, &s[1]));
+
+	/* A relink in the same poweron: only the latest two stay. */
+	sess_ops->init(&s[2], cut, cut, 0);
+	KUNIT_EXPECT_FALSE(test, s[0].enabled);
+	KUNIT_EXPECT_TRUE(test, s[1].enabled);
+	KUNIT_EXPECT_PTR_EQ(test, g->h.hdcp2_sibling, &s[1]);
+	KUNIT_EXPECT_PTR_EQ(test, g->h.hdcp2, &s[2]);
+
+	/* The next poweron retires the previous pair. */
+	sess_ops->init(&s[3], cut, cut, 0);
+	KUNIT_EXPECT_FALSE(test, s[1].enabled);
+	KUNIT_EXPECT_FALSE(test, s[2].enabled);
+	KUNIT_EXPECT_NULL(test, g->h.hdcp2_sibling);
+	KUNIT_EXPECT_PTR_EQ(test, g->h.hdcp2, &s[3]);
+
+	/* A session that names its version keeps the old retire-on-supersede rule. */
+	s[4].power_gen = 2;
+	sess_ops->init(&s[4], "dcpdptx-hdcp-auth-session", "AppleDCPDPTXHDCP2Controller", 0);
+	KUNIT_EXPECT_FALSE(test, s[3].enabled);
+	KUNIT_EXPECT_NULL(test, g->h.hdcp2_sibling);
+	KUNIT_EXPECT_PTR_EQ(test, g->h.hdcp2, &s[4]);
+
+	flush_workqueue(g->h.wq);
+	destroy_workqueue(g->h.wq);
+}
+
+/* iBoot connector state drives dcp_hdcp_want() when dcp->connector is NULL. */
+static void glue_iboot_want_and_connector(struct kunit *test)
+{
+	struct glue_fixture *g = glue_new(test, true);
+	struct dcp_iboot *ib = kunit_kzalloc(test, sizeof(*ib), GFP_KERNEL);
+	bool want = true;
+	u8 type = 9;
+
+	KUNIT_ASSERT_NOT_NULL(test, ib);
+	ib->dcp = &g->dcp;
+	g->dcp.iboot = ib;
+
+	KUNIT_EXPECT_PTR_EQ(test, dcp_hdcp_drm_connector(&g->h), &ib->connector);
+
+	/* Unattached: want stays false. */
+	ib->hdcp_want = true;
+	ib->hdcp_type = DRM_MODE_HDCP_CONTENT_TYPE1;
+	dcp_hdcp_want(&g->h, &want, &type);
+	KUNIT_EXPECT_FALSE(test, want);
+	KUNIT_EXPECT_EQ(test, type, DRM_MODE_HDCP_CONTENT_TYPE1);
+
+	/* Attached and desired: want becomes true with the requested type. */
+	ib->hdcp_attached = true;
+	dcp_hdcp_want(&g->h, &want, &type);
+	KUNIT_EXPECT_TRUE(test, want);
+	KUNIT_EXPECT_EQ(test, type, DRM_MODE_HDCP_CONTENT_TYPE1);
+
+	/* Undesired again: want clears. */
+	ib->hdcp_want = false;
+	dcp_hdcp_want(&g->h, &want, &type);
+	KUNIT_EXPECT_FALSE(test, want);
+}
+
 static struct kunit_case dcp_hdcp_glue_cases[] = {
 	KUNIT_CASE(glue_match_by_name),
 	KUNIT_CASE(glue_session_without_hdcp_declines),
@@ -273,6 +391,8 @@ static struct kunit_case dcp_hdcp_glue_cases[] = {
 	KUNIT_CASE(glue_stale_teardown_skipped),
 	KUNIT_CASE(glue_fini_unpublishes),
 	KUNIT_CASE(glue_session_supersede_retires_slot),
+	KUNIT_CASE(glue_compact_session_pair_kept),
+	KUNIT_CASE(glue_iboot_want_and_connector),
 	{ }
 };
 

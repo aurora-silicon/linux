@@ -128,6 +128,9 @@ static unsigned dummy_muxes, pending_seen_at_unlock;
 static unsigned usb2_power_off_calls;
 static unsigned fixed_ss_starts;
 static unsigned ack_on;
+/* The PIPE handoff retry runs from a work item once the controller runs; only its queueing is modeled. */
+static unsigned pipe_retries_queued;
+static void atcphy_pipe_retry_queue(struct apple_atcphy *a) { (void)a; pipe_retries_queued++; }
 static int check_ret, bist_ret, unlock_ret, configure_ret;
 static bool concurrent_override_change;
 static bool model_t8132_off, model_t8132_usb2, model_t8132_usb3, model_t8132_pipe;
@@ -243,6 +246,7 @@ static void reset(enum atcphy_generation generation, bool t8140) {
     dummy_muxes = pending_seen_at_unlock = 0;
     usb2_power_off_calls = 0;
     fixed_ss_starts = 0;
+    pipe_retries_queued = 0;
     ack_on = 1;
     check_ret = bist_ret = unlock_ret = configure_ret = 0;
     concurrent_override_change = false;
@@ -748,6 +752,23 @@ static void role_after_typec_mux(void) {
  * returns the timeout for its caller to report, and retry, while a lock that
  * is only best-effort goes on and says so once.
  */
+/*
+ * A J700 fixed-hub host whose start, with the controller still halted, leaves only the
+ * PIPE handoff owed queues its retry. Dirty lanes wait for the next mux update, other PHYs
+ * have no root-hub-locked mux update to retry with, and a start that routes owes nothing.
+ */
+static void fixed_hub_start_queues_handoff_retry(void) {
+ for(unsigned neo=0;neo<2;neo++) for(unsigned dirty=0;dirty<2;dirty++) {
+  reset(ATCPHY_GENERATION_T8122,neo);p.fixed_usb2=true;p.mode=APPLE_ATCPHY_MODE_USB3;p.mode_dirty=dirty;ack_on=0;
+  assert(!atcphy_usb3_set_mode(&phy,PHY_MODE_USB_HOST,0));
+  assert(p.host_active&&p.pipe_state==ATCPHY_PIPEHANDLER_STATE_DUMMY);
+  assert(p.pipe_pending==!dirty);
+  assert(pipe_retries_queued==(neo&&!dirty));
+ }
+ reset(ATCPHY_GENERATION_T8122,true);p.fixed_usb2=true;p.mode=APPLE_ATCPHY_MODE_USB3;
+ assert(!atcphy_usb3_set_mode(&phy,PHY_MODE_USB_HOST,0));
+ assert(p.pipe_state==ATCPHY_PIPEHANDLER_STATE_USB3&&!p.pipe_pending&&!pipe_retries_queued);
+}
 static void lock_timeout_left_to_caller(void) {
  for(unsigned neo=0;neo<2;neo++) {
  reset(ATCPHY_GENERATION_T8122,neo);p.mode=APPLE_ATCPHY_MODE_USB3;ack_on=0;
@@ -778,6 +799,7 @@ int main(void) {
  TEST(canceled_lane_change_reconnects);TEST(role_finishes_pending);TEST(target_failure_preserves_reconnect);TEST(nonusb_commit_clears_retry);TEST(dp_assignment_d_retains_usb3);TEST(modern_safe_refusal_retained);
  TEST(fixed_hub_host_dispatch);TEST(reset_release_retries_before_writes);TEST(reset_assert_failure_and_stop);TEST(power_off_preserves_dp_and_finishes_pending);TEST(usb_stop_keeps_cio_until_mux_disconnect);TEST(setup_known_reset_clears_obligations);TEST(target_mode_table_and_dirty);
  TEST(lock_timeout_left_to_caller);TEST(fixed_ss_handover_before_reset_release);
+ TEST(fixed_hub_start_queues_handoff_retry);
  printf("%u ATCPHY USB3 host cases passed\n",tests);
 }
 '''
