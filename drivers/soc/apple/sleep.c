@@ -934,6 +934,36 @@ struct apple_sleep_soc {
 	bool smc_before_peers;
 };
 
+/*
+ * With radio_retrain: a root port of the shared APCIe block whose link only the loader trains,
+ * under a generic ECAM host. Its link is stopped at the commit and trained again at the wake
+ * (sleep_gen4_port_stop(), sleep_gen4_port_train()): the radio's port 0, and on boards that
+ * describe it, the SD card reader's port 2.
+ */
+struct sleep_gen4_port {
+	const char *name;
+	void __iomem *port;
+	void __iomem *lane;
+	void __iomem *cfg;
+	struct apple_tunable *port_tunable;
+	struct apple_tunable *rc_tunable[3];
+	/* PERST# on an AP pin */
+	int perst;
+	bool perst_low;
+	/* CLKREQ# on an AP pin and its function, or -1 for a pin the train leaves alone */
+	int clkreq;
+	u32 clkreq_func;
+	/* The root port's max-link-speed, or 0 to keep what the tables set */
+	u32 max_speed;
+	/* The bus behind the root port */
+	u8 bus;
+	bool trainable;
+	int train_ret;
+	/* The stop at the commit, and its first timeout */
+	int stop_ret;
+	const char *stop_step;
+};
+
 struct apple_sleep {
 	struct device *dev;
 	const struct apple_sleep_soc *soc;
@@ -1253,18 +1283,10 @@ struct apple_sleep {
 	void __iomem *acc_e;
 	void __iomem *acc_p;
 	int cluster_p_ret;
-	/* With radio_retrain: the radio's PCIe host, and its port's blocks and tables */
+	/* With radio_retrain: the radio's PCIe host, and the ports the loader trains under it */
 	struct device_node *radio_host_np;
-	void __iomem *radio_port;
-	void __iomem *radio_lane;
-	void __iomem *radio_cfg;
-	struct apple_tunable *radio_port_tunable;
-	struct apple_tunable *radio_rc_tunable[3];
-	bool radio_trainable;
-	int radio_train_ret;
-	/* The radio's port stop at the commit (sleep_radio_port_stop()), and its first timeout */
-	int radio_stop_ret;
-	const char *radio_stop_step;
+	struct sleep_gen4_port radio;
+	struct sleep_gen4_port sd;
 	/* With wdt_wd1: WD1's control and bite time at .begin, put back at .end */
 	u32 wd1_saved_ctl, wd1_saved_bite;
 	bool wd1_saved;
@@ -1980,6 +2002,13 @@ void apple_sleep_restore_pins(void)
 		bool perst_high;
 
 		if (test_bit(pin, s->pins_skip))
+			continue;
+		/*
+		 * The SD reader's PERST#, released by its port's train before this: even rewriting
+		 * the value it holds pulses the line, the GL9755 resets and its link drops back to
+		 * Detect. (The radio's N1 rides the same pulse out.)
+		 */
+		if (s->sd.trainable && pin == s->sd.perst)
 			continue;
 		if (apple_sleep_pcie_pwren_hold_perst(s, pin, &perst_high))
 			want = (want & ~(PIN_MODE | PIN_MODE_HI | PIN_DATA)) |
@@ -4426,6 +4455,8 @@ static bool apple_sleep_wake_admitted(const struct apple_sleep_soc *soc, const u
 	return true;
 }
 
+static bool sleep_gen4_port_up(struct apple_sleep *s, struct sleep_gen4_port *p);
+
 /* The last checks, then the stray words lowered: what has stopped may not return until a wake. */
 static int apple_sleep_refuse(struct apple_sleep *s)
 {
@@ -4498,7 +4529,7 @@ static int apple_sleep_refuse(struct apple_sleep *s)
 
 	sleep_note(s, 0x21);
 	/* Its first config access after the power loss would hang on the untrained link. */
-	if (s->radio_host_np && !s->radio_trainable) {
+	if (s->radio_host_np && !s->radio.trainable) {
 		struct platform_device *host = of_find_device_by_node(s->radio_host_np);
 
 		if (host && READ_ONCE(host->dev.driver)) {
@@ -4508,6 +4539,11 @@ static int apple_sleep_refuse(struct apple_sleep *s)
 		}
 		if (host)
 			put_device(&host->dev);
+	}
+	/* Likewise a described SD reader port the loader brought up. */
+	if (s->sd.port && !s->sd.trainable && sleep_gen4_port_up(s, &s->sd)) {
+		dev_err(s->dev, "refused: the SD reader's PCIe link is up, and its port can't be trained again after a real sleep\n");
+		refused = true;
 	}
 
 	sleep_note(s, 0x22);
@@ -5356,10 +5392,23 @@ static void sleep_apcie_gen4_pll_off(struct apple_sleep *s)
  * of the block's domains still on: the PHY stopped, the AUS5 domains off inside an UP-bit
  * window (only once the PHY's first clock request is down), the PLLs off, the AXI enables
  * cleared. Then the gate loop: gates 4 down to 0, SYS_ST, ST, SYS_GP, GP, ANS. PHY_SW is
- * left on, as macOS leaves it. The radio's port is stopped first (sleep_radio_port_stop()),
- * and its link is trained again after the wake (apple_sleep_radio_train()).
+ * left on, as macOS leaves it. The ports the loader trains are stopped first
+ * (sleep_gen4_port_stop()), and their links are trained again after the wake
+ * (sleep_gen4_port_train()).
  */
-static int sleep_radio_port_stop(struct apple_sleep *s);
+static int sleep_gen4_port_stop(struct apple_sleep *s, struct sleep_gen4_port *p);
+
+static void sleep_gen4_port_lower(struct apple_sleep *s, struct sleep_gen4_port *p, bool on)
+{
+	if (!p->trainable)
+		return;
+	if (on) {
+		p->stop_ret = sleep_gen4_port_stop(s, p);
+	} else {
+		p->stop_step = "shared block already off";
+		p->stop_ret = -ENOLINK;
+	}
+}
 
 static void apple_sleep_lower_apcie_gen4(struct apple_sleep *s)
 {
@@ -5370,13 +5419,9 @@ static void apple_sleep_lower_apcie_gen4(struct apple_sleep *s)
 		  sleep_ps_on(s, d->apcie_phy_sw);
 	bool clk0;
 
-	/* The radio's port first: its link runs on this block's PHY. */
-	if (s->radio_trainable && on) {
-		s->radio_stop_ret = sleep_radio_port_stop(s);
-	} else if (s->radio_trainable) {
-		s->radio_stop_step = "shared block already off";
-		s->radio_stop_ret = -ENOLINK;
-	}
+	/* The trained ports first: their links run on this block's PHY. */
+	sleep_gen4_port_lower(s, &s->sd, on);
+	sleep_gen4_port_lower(s, &s->radio, on);
 
 	if (on && s->apcie_phy && s->apcie_phy_ip && sleep_ps_on(s, d->apcie_aus5_aon) &&
 	    sleep_ps_on(s, d->apcie_aus5)) {
@@ -5535,6 +5580,13 @@ static int apple_sleep_raise_apcie_gen4(struct apple_sleep *s)
 	if (ret)
 		return ret;
 
+	/*
+	 * J704's SD reader port only leaves its busy state after a reset with this word clear,
+	 * as aura clears it at boot before the PHY comes up (j813_n1.c).
+	 */
+	if (s->sd.trainable)
+		writel(0, s->apcie_rc + APCIE_RC_ZERO);
+
 	/* _apcieGPInit: the PHY table, then its reference PLL's clock-good. */
 	apple_tunable_apply(s->apcie_phy, s->apcie_phy_tunable);
 	ret = readl_poll_timeout_atomic(common, val, val & BIT(31), 1, APCIE_POLL_US);
@@ -5591,6 +5643,17 @@ static int apple_sleep_raise_apcie_gen4(struct apple_sleep *s)
 #define RADIO_CFG_BUSES		0x18
 #define RADIO_CFG_RO_WR		0x8bc
 #define RADIO_LINK_US		1000000
+/* The root port's link capabilities (PCIe capability at 0x70) and the DesignWare port logic */
+#define GEN4_CFG_LNKCAP		(0x70 + PCI_EXP_LNKCAP)
+#define GEN4_CFG_LNKCAP2	(0x70 + PCI_EXP_LNKCAP2)
+#define GEN4_CFG_LNKCTL2	(0x70 + PCI_EXP_LNKCTL2)
+#define GEN4_CFG_LINK_CTRL	0x710
+#define GEN4_CFG_LINK_MODE	GENMASK(21, 16)
+#define GEN4_CFG_WIDTH_SPEED	0x80c
+#define GEN4_CFG_WIDTH		GENMASK(12, 8)
+#define GEN4_CFG_SPEED_CHANGE	BIT(17)
+#define PIN_PERIPH		GENMASK(6, 5)
+#define PIN_INPUT_EN		BIT(9)
 
 /* APCIECoreRCGen4Port::_resetPortHardware */
 static const u32 radio_port_reset[][2] = {
@@ -5600,41 +5663,67 @@ static const u32 radio_port_reset[][2] = {
 	{ 0x140, 0x10 },	{ 0x144, 0x253770 },	{ 0x834, 0 },		{ 0x83c, 0 },
 };
 
-static void sleep_radio_perst(struct apple_sleep *s, bool asserted)
+static void sleep_gen4_perst(struct apple_sleep *s, struct sleep_gen4_port *p, bool asserted)
 {
-	void __iomem *reg = s->pins + PIN_REG(s->radio_perst);
-	bool high = asserted == !s->radio_perst_low;
+	void __iomem *reg = s->pins + PIN_REG(p->perst);
+	bool high = asserted == !p->perst_low;
 
 	writel((readl(reg) & ~(PIN_MODE | PIN_DATA)) | FIELD_PREP(PIN_MODE, PIN_MODE_OUT) |
 	       (high ? PIN_DATA : 0), reg);
 }
 
 /*
- * After the power loss the radio's link is down, and the generic host's first config
- * access to it would hang. Trained again as aura does it at boot, after the shared block
- * (apple_sleep_raise_apcie_gen4()): the radio held in reset, the port's reset values and
- * table, its application clock, the lane's reference clock buffer, PERST# released, the
- * root port's tables with its read-only registers opened, then the LTSSM. The SMC's N1
- * reset at boot isn't repeated: the SMC keeps its state across the sleep, as T8140's
- * radio keeps its rail. macOS 27.2.1's AppleCentauriManager doesn't repeat it at a wake
- * either: its function-reset (SMC gP13) runs at start, at shutdown, and to recover a
- * crashed driver or a chip found in ROM, after two tries of function-warm_reset (SMC
- * 'bpli'). Never run after a sleep.
+ * The root port's link speed and width as aura sets them at boot from the ADT (J704's SD
+ * reader: one lane at its endpoint's speed), with the read-only registers open, and the
+ * directed speed change it asks for.
  */
-static int apple_sleep_radio_train(struct apple_sleep *s)
+static void sleep_gen4_port_speed(struct sleep_gen4_port *p)
 {
-	void __iomem *port = s->radio_port, *lane = s->radio_lane, *cfg = s->radio_cfg;
+	void __iomem *cfg = p->cfg;
+	u32 speed = p->max_speed;
+	u16 ctl2;
+
+	writel((readl(cfg + GEN4_CFG_LNKCAP) & ~(PCI_EXP_LNKCAP_SLS | PCI_EXP_LNKCAP_MLW)) |
+	       FIELD_PREP(PCI_EXP_LNKCAP_SLS, speed) | FIELD_PREP(PCI_EXP_LNKCAP_MLW, 1),
+	       cfg + GEN4_CFG_LNKCAP);
+	writel((readl(cfg + GEN4_CFG_LNKCAP2) & ~PCI_EXP_LNKCAP2_SLS) |
+	       FIELD_PREP(PCI_EXP_LNKCAP2_SLS, (1 << speed) - 1), cfg + GEN4_CFG_LNKCAP2);
+	ctl2 = readw(cfg + GEN4_CFG_LNKCTL2);
+	writew((ctl2 & ~PCI_EXP_LNKCTL2_TLS) | FIELD_PREP(PCI_EXP_LNKCTL2_TLS, speed),
+	       cfg + GEN4_CFG_LNKCTL2);
+	writel((readl(cfg + GEN4_CFG_LINK_CTRL) & ~GEN4_CFG_LINK_MODE) |
+	       FIELD_PREP(GEN4_CFG_LINK_MODE, 1), cfg + GEN4_CFG_LINK_CTRL);
+	writel((readl(cfg + GEN4_CFG_WIDTH_SPEED) & ~GEN4_CFG_WIDTH) |
+	       FIELD_PREP(GEN4_CFG_WIDTH, 1) | GEN4_CFG_SPEED_CHANGE, cfg + GEN4_CFG_WIDTH_SPEED);
+}
+
+/*
+ * After the power loss the port's link is down, and the generic host's first config
+ * access to it would hang. Trained again as aura does it at boot, after the shared block
+ * (apple_sleep_raise_apcie_gen4()): the endpoint held in reset, the port's reset values and
+ * table, its application clock, the lane's reference clock buffer, CLKREQ# back on the
+ * port, PERST# released, the root port's tables with its read-only registers opened, then
+ * the LTSSM. The SMC's N1 reset at boot isn't repeated: the SMC keeps its state across the
+ * sleep, as T8140's radio keeps its rail. macOS 27.2.1's AppleCentauriManager doesn't repeat
+ * it at a wake either: its function-reset (SMC gP13) runs at start, at shutdown, and to
+ * recover a crashed driver or a chip found in ROM, after two tries of function-warm_reset
+ * (SMC 'bpli'). The SD reader's power (SMC function-sd_pwr_en) is likewise left as the
+ * loader set it.
+ */
+static int sleep_gen4_port_train(struct apple_sleep *s, struct sleep_gen4_port *p)
+{
+	void __iomem *port = p->port, *lane = p->lane, *cfg = p->cfg;
 	unsigned int i;
 	u32 val;
 	int ret;
 
 	if (!sleep_ps_on(s, s->soc->ps.gpio))
 		return -ENODEV;
-	sleep_radio_perst(s, true);
+	sleep_gen4_perst(s, p, true);
 
 	for (i = 0; i < ARRAY_SIZE(radio_port_reset); i++)
 		writel(radio_port_reset[i][1], port + radio_port_reset[i][0]);
-	apple_tunable_apply(port, s->radio_port_tunable);
+	apple_tunable_apply(port, p->port_tunable);
 	writel(readl(port + RADIO_PORT_APPCLK) | BIT(0), port + RADIO_PORT_APPCLK);
 
 	/* APCIECoreRCGen4Port::_initializeRefclkBuffer */
@@ -5653,8 +5742,15 @@ static int apple_sleep_radio_train(struct apple_sleep *s)
 	/* T(refclk-to-PERST#) */
 	udelay(1000);
 
+	/* A deep sleep resets every pin: CLKREQ# back to the port before the endpoint starts. */
+	if (p->clkreq >= 0) {
+		void __iomem *reg = s->pins + PIN_REG(p->clkreq);
+
+		writel((readl(reg) & ~(PIN_PERIPH | PIN_INPUT_EN)) |
+		       FIELD_PREP(PIN_PERIPH, p->clkreq_func) | PIN_INPUT_EN, reg);
+	}
 	writel(readl(port + RADIO_PORT_PERST) | BIT(0), port + RADIO_PORT_PERST);
-	sleep_radio_perst(s, false);
+	sleep_gen4_perst(s, p, false);
 	ret = readl_poll_timeout_atomic(port + RADIO_PORT_PIPE_STS, val, val & BIT(0), 1,
 					APCIE_POLL_US * 2);
 	if (!ret)
@@ -5669,8 +5765,10 @@ static int apple_sleep_radio_train(struct apple_sleep *s)
 
 	/* _initializeRootComplex: its tables need the read-only registers open. */
 	writel(readl(cfg + RADIO_CFG_RO_WR) | BIT(0), cfg + RADIO_CFG_RO_WR);
-	for (i = 0; i < ARRAY_SIZE(s->radio_rc_tunable); i++)
-		apple_tunable_apply(cfg, s->radio_rc_tunable[i]);
+	for (i = 0; i < ARRAY_SIZE(p->rc_tunable); i++)
+		apple_tunable_apply(cfg, p->rc_tunable[i]);
+	if (p->max_speed)
+		sleep_gen4_port_speed(p);
 	writel(readl(cfg + RADIO_CFG_RO_WR) & ~BIT(0), cfg + RADIO_CFG_RO_WR);
 	writel(1, port + RADIO_PORT_LTSSMCTL);
 	ret = readl_poll_timeout_atomic(port + RADIO_PORT_LINKSTS, val,
@@ -5679,7 +5777,7 @@ static int apple_sleep_radio_train(struct apple_sleep *s)
 		return ret;
 
 	/* The root port's buses as the loader set them; the PCI core restores the rest. */
-	writel(0x00010100, cfg + RADIO_CFG_BUSES);
+	writel((p->bus << 16) | (p->bus << 8), cfg + RADIO_CFG_BUSES);
 	/* PCIe's 100 ms from PERST# release to the first configuration request */
 	mdelay(100);
 
@@ -5702,19 +5800,25 @@ static int apple_sleep_radio_train(struct apple_sleep *s)
 #define RADIO_CFG_LTSSM_L1_IDLE	0x14
 
 /* One of disablePortHardware's waits: macOS logs a timeout and goes on, and so does this. */
-static int sleep_radio_poll(struct apple_sleep *s, const char *step, void __iomem *reg,
-			    u32 mask, u32 want, unsigned int us)
+static int sleep_gen4_poll(struct sleep_gen4_port *p, const char *step, void __iomem *reg,
+			   u32 mask, u32 want, unsigned int us)
 {
 	u32 val;
 	int ret = readl_poll_timeout_atomic(reg, val, (val & mask) == want, 1, us);
 
-	if (ret && !s->radio_stop_step)
-		s->radio_stop_step = step;
+	if (ret && !p->stop_step)
+		p->stop_step = step;
 	return ret;
 }
 
+static bool sleep_gen4_port_up(struct apple_sleep *s, struct sleep_gen4_port *p)
+{
+	return sleep_ps_on(s, s->soc->ps.apcie_gp) && sleep_ps_on(s, s->soc->ps.apcie_sys_gp) &&
+	       (readl(p->port + RADIO_PORT_LINKSTS) & RADIO_PORT_LINKSTS_UP);
+}
+
 /*
- * The reverse of apple_sleep_radio_train(), just before the shared block's PHY stops and its
+ * The reverse of sleep_gen4_port_train(), just before the shared block's PHY stops and its
  * power goes, in disablePortHardware's order (27.2.1 AppleT8142PCIe; its timeouts in
  * brackets): PORT_STS's link reset flag (10 ms), the outstanding transactions drained
  * (10 ms), the PERST# guard bit, the link out of L1 (errata #55), PHY_STATUS_ALL0 (5 ms),
@@ -5726,42 +5830,42 @@ static int sleep_radio_poll(struct apple_sleep *s, const char *step, void __iome
  * kept, until the wake's train releases it. Before this the N1 saw its link vanish with
  * PERST# released. Derived from the binary, never run.
  */
-static int sleep_radio_port_stop(struct apple_sleep *s)
+static int sleep_gen4_port_stop(struct apple_sleep *s, struct sleep_gen4_port *p)
 {
-	void __iomem *port = s->radio_port, *lane = s->radio_lane, *cfg = s->radio_cfg;
+	void __iomem *port = p->port, *lane = p->lane, *cfg = p->cfg;
 	void __iomem *perst = port + RADIO_PORT_PERST;
 	u32 val;
 	int ret = 0, err;
 
 	/* A port the loader never brought up has no link to stop. */
 	if (!(readl(port + RADIO_PORT_STATUS) & BIT(0))) {
-		s->radio_stop_step = "port not ready";
+		p->stop_step = "port not ready";
 		ret = -ENOLINK;
 		goto pin;
 	}
 
-	ret |= sleep_radio_poll(s, "PORT_STS link reset", port + RADIO_PORT_STATUS,
+	ret |= sleep_gen4_poll(p, "PORT_STS link reset", port + RADIO_PORT_STATUS,
 				RADIO_PORT_STATUS_RESET, RADIO_PORT_STATUS_RESET, 10000);
 	err = readl_poll_timeout_atomic(port + RADIO_PORT_OUTS_TRANS, val,
 					!(val & GENMASK(8, 0)) || !(val & GENMASK(23, 16)),
 					1, 10000);
-	if (err && !s->radio_stop_step)
-		s->radio_stop_step = "OUTS_TRANS_STS";
+	if (err && !p->stop_step)
+		p->stop_step = "OUTS_TRANS_STS";
 	ret |= err;
 	writel(readl(port + RADIO_PORT_PERST_GUARD) | BIT(8), port + RADIO_PORT_PERST_GUARD);
 
 	err = read_poll_timeout_atomic(readl, val,
 				       FIELD_GET(RADIO_CFG_LTSSM, val) != RADIO_CFG_LTSSM_L1_IDLE,
 				       5, 5000, false, cfg + RADIO_CFG_DEBUG0);
-	if (err && !s->radio_stop_step)
-		s->radio_stop_step = "LTSSM stuck in L1 idle";
+	if (err && !p->stop_step)
+		p->stop_step = "LTSSM stuck in L1 idle";
 	ret |= err;
-	ret |= sleep_radio_poll(s, "PHY_STATUS_ALL0", port + RADIO_PORT_LINKSTS,
+	ret |= sleep_gen4_poll(p, "PHY_STATUS_ALL0", port + RADIO_PORT_LINKSTS,
 				RADIO_PORT_LINKSTS_PHY_ALL0, RADIO_PORT_LINKSTS_PHY_ALL0, 5000);
-	ret |= sleep_radio_poll(s, "LANE_PIPE_RESET_STATUS", port + RADIO_PORT_PIPE_STS, BIT(0),
+	ret |= sleep_gen4_poll(p, "LANE_PIPE_RESET_STATUS", port + RADIO_PORT_PIPE_STS, BIT(0),
 				BIT(0), 10000);
 	writel(readl(perst) | BIT(24), perst);
-	ret |= sleep_radio_poll(s, "LANE_UCTRL_IDLE_ACK", port + RADIO_PORT_PIPE_STS, BIT(16),
+	ret |= sleep_gen4_poll(p, "LANE_UCTRL_IDLE_ACK", port + RADIO_PORT_PIPE_STS, BIT(16),
 				BIT(16), 2000);
 	writel(readl(perst) | BIT(16), perst);
 	udelay(1);
@@ -5779,11 +5883,11 @@ static int sleep_radio_port_stop(struct apple_sleep *s)
 
 	writel(~0, port + RADIO_PORT_INTSTAT);
 	writel(readl(port + RADIO_PORT_APPCLK) & ~BIT(0), port + RADIO_PORT_APPCLK);
-	ret |= sleep_radio_poll(s, "port stop", port + RADIO_PORT_STATUS, BIT(0), 0, 250000);
+	ret |= sleep_gen4_poll(p, "port stop", port + RADIO_PORT_STATUS, BIT(0), 0, 250000);
 	ret = ret ? -ETIMEDOUT : 0;
 pin:
 	if (sleep_ps_on(s, s->soc->ps.gpio))
-		sleep_radio_perst(s, true);
+		sleep_gen4_perst(s, p, true);
 	return ret;
 }
 
@@ -8448,6 +8552,20 @@ static bool apple_sleep_smc_woke_alone(struct apple_sleep *s)
 	return any;
 }
 
+static void sleep_gen4_port_report(struct apple_sleep *s, struct sleep_gen4_port *p)
+{
+	if (!p->trainable)
+		return;
+	if (p->stop_ret)
+		dev_warn(s->dev, "the %s's port stop at the commit: first timeout at %s: %d\n",
+			 p->name, p->stop_step ?: "?", p->stop_ret);
+	if (p->train_ret)
+		dev_err(s->dev, "the %s's PCIe link did not train after the wake: %d\n", p->name,
+			p->train_ret);
+	else
+		dev_info(s->dev, "the %s's PCIe link trained again after the wake\n", p->name);
+}
+
 static void apple_sleep_report(void)
 {
 	struct apple_sleep *s = apple_sleep;
@@ -8506,14 +8624,8 @@ static void apple_sleep_report(void)
 		dev_err(s->dev, "other CPUs did not stop: %d\n", s->cpus_stop_ret);
 	if (s->cluster_p_ret)
 		dev_err(s->dev, "P complex did not come back on: %d\n", s->cluster_p_ret);
-	if (s->radio_trainable && s->radio_stop_ret)
-		dev_warn(s->dev, "the radio's port stop at the commit: first timeout at %s: %d\n",
-			 s->radio_stop_step ?: "?", s->radio_stop_ret);
-	if (s->radio_trainable && s->radio_train_ret)
-		dev_err(s->dev, "the radio's PCIe link did not train after the wake: %d\n",
-			s->radio_train_ret);
-	else if (s->radio_trainable)
-		dev_info(s->dev, "the radio's PCIe link trained again after the wake\n");
+	sleep_gen4_port_report(s, &s->radio);
+	sleep_gen4_port_report(s, &s->sd);
 	if (s->cluster_e_ret || s->cluster_ave_ret || s->cluster_ave_commit_ret)
 		dev_err(s->dev, "cluster power timed out: E %d AVE %d, AVE at the commit %d\n",
 			s->cluster_e_ret, s->cluster_ave_ret, s->cluster_ave_commit_ret);
@@ -9545,50 +9657,103 @@ out:
 }
 
 /*
- * T8142's radio port: its blocks with the shared block's ("apple,apcie": radio-port,
- * radio-lane and radio-cfg, the root port's configuration space), the loader's tables for
- * them, and its PERST# ("apple,radio-perst", on the AP pins). All of it, or the port isn't
- * trained again and a real sleep is refused while its host is held.
+ * A T8142 root port the loader trains: its blocks with the shared block's ("apple,apcie":
+ * <name>-port, <name>-lane and <name>-cfg, the root port's configuration space), the loader's
+ * tables for them, its PERST# ("apple,<name>-perst", on the AP pins) and optionally its
+ * CLKREQ# ("apple,<name>-clkreq": the AP pin and its function). The radio's host describes
+ * the root port (pci@<slot>,0), with the bus behind it and optionally its max-link-speed.
+ * All of it, or the port isn't trained again: a real sleep is then refused while its link
+ * is held.
  */
+static void apple_sleep_map_gen4_port(struct apple_sleep *s, struct device_node *np,
+				      struct device_node *pins, struct sleep_gen4_port *p,
+				      const char *name, const char *label, unsigned int slot)
+{
+	static const char *const rc[] = { "rc", "rc-gen3", "rc-gen4" };
+	struct device_node *root = NULL, *child;
+	struct of_phandle_args args;
+	char reg[24], prop[40];
+	u32 bus[2], clkreq[2], speed;
+	unsigned int i;
+
+	for_each_available_child_of_node(s->radio_host_np, child) {
+		if (of_pci_get_devfn(child) == PCI_DEVFN(slot, 0)) {
+			root = child;
+			break;
+		}
+	}
+	if (!root)
+		return;
+	p->name = label;
+	p->perst = -1;
+	p->clkreq = -1;
+	p->bus = !of_property_read_u32_array(root, "bus-range", bus, 2) ? bus[0] : slot + 1;
+	/* The standard property, as of_pci_get_max_link_speed() reads it */
+	if (!of_property_read_u32(root, "max-link-speed", &speed) && speed && speed <= 4)
+		p->max_speed = speed;
+	of_node_put(root);
+
+	snprintf(reg, sizeof(reg), "%s-port", name);
+	snprintf(prop, sizeof(prop), "apple,tunable-%s-port", name);
+	p->port = apple_sleep_apcie_block(s, np, reg, prop, &p->port_tunable);
+	snprintf(reg, sizeof(reg), "%s-lane", name);
+	p->lane = apple_sleep_apcie_block(s, np, reg, NULL, NULL);
+	snprintf(reg, sizeof(reg), "%s-cfg", name);
+	p->cfg = apple_sleep_apcie_block(s, np, reg, NULL, NULL);
+	for (i = 0; i < ARRAY_SIZE(rc); i++) {
+		snprintf(prop, sizeof(prop), "apple,tunable-%s-%s", name, rc[i]);
+		p->rc_tunable[i] = apple_sleep_apcie_tunable(s, np, reg, prop);
+	}
+
+	snprintf(prop, sizeof(prop), "apple,%s-perst", name);
+	if (!of_parse_phandle_with_args(s->dev->of_node, prop, "#gpio-cells", 0, &args)) {
+		if (args.np == pins && args.args_count >= 2 && args.args[0] < s->npins &&
+		    !test_bit(args.args[0], s->pins_skip)) {
+			p->perst = args.args[0];
+			p->perst_low = args.args[1] & GPIO_ACTIVE_LOW;
+		}
+		of_node_put(args.np);
+	}
+	/* The radio's line may come from its host's port instead (apple_sleep_find_radio_perst()) */
+	if (p->perst < 0 && !slot && s->radio_perst >= 0) {
+		p->perst = s->radio_perst;
+		p->perst_low = s->radio_perst_low;
+	}
+	snprintf(prop, sizeof(prop), "apple,%s-clkreq", name);
+	if (!of_property_read_u32_array(s->dev->of_node, prop, clkreq, 2) &&
+	    clkreq[0] < s->npins && !test_bit(clkreq[0], s->pins_skip) &&
+	    clkreq[1] <= FIELD_MAX(PIN_PERIPH)) {
+		p->clkreq = clkreq[0];
+		p->clkreq_func = clkreq[1];
+	}
+
+	p->trainable = p->port && p->lane && p->cfg && p->port_tunable && p->rc_tunable[0] &&
+		       p->rc_tunable[1] && p->rc_tunable[2] && p->perst >= 0;
+	if (!p->trainable)
+		dev_info(s->dev, "the %s's port can't be trained after a sleep: a real sleep is refused while its link is held\n",
+			 label);
+}
+
 static void apple_sleep_map_radio(struct apple_sleep *s)
 {
-	static const char *const rc[] = {
-		"apple,tunable-radio-rc", "apple,tunable-radio-rc-gen3", "apple,tunable-radio-rc-gen4",
-	};
 	struct device_node *np, *pins;
-	struct of_phandle_args args;
-	unsigned int i;
 
 	if (!s->soc->radio_retrain || !s->radio_host_np || !s->pins)
 		return;
 	np = of_parse_phandle(s->dev->of_node, "apple,apcie", 0);
 	if (!np)
 		return;
-	s->radio_port = apple_sleep_apcie_block(s, np, "radio-port", "apple,tunable-radio-port",
-						&s->radio_port_tunable);
-	s->radio_lane = apple_sleep_apcie_block(s, np, "radio-lane", NULL, NULL);
-	s->radio_cfg = apple_sleep_apcie_block(s, np, "radio-cfg", NULL, NULL);
-	for (i = 0; i < ARRAY_SIZE(rc); i++)
-		s->radio_rc_tunable[i] = apple_sleep_apcie_tunable(s, np, "radio-cfg", rc[i]);
-	of_node_put(np);
-
 	pins = of_parse_phandle(s->dev->of_node, "apple,pinctrl", 0);
-	if (!of_parse_phandle_with_args(s->dev->of_node, "apple,radio-perst", "#gpio-cells", 0,
-					&args)) {
-		if (args.np == pins && args.args_count >= 2 && args.args[0] < s->npins &&
-		    !test_bit(args.args[0], s->pins_skip)) {
-			s->radio_perst = args.args[0];
-			s->radio_perst_low = args.args[1] & GPIO_ACTIVE_LOW;
-		}
-		of_node_put(args.np);
+	apple_sleep_map_gen4_port(s, np, pins, &s->radio, "radio", "radio", 0);
+	/* J704's SD card reader, on port 2 of the same host */
+	if (of_property_match_string(np, "reg-names", "sd-port") >= 0)
+		apple_sleep_map_gen4_port(s, np, pins, &s->sd, "sd", "SD reader", 2);
+	if (s->radio.perst >= 0) {
+		s->radio_perst = s->radio.perst;
+		s->radio_perst_low = s->radio.perst_low;
 	}
 	of_node_put(pins);
-
-	s->radio_trainable = s->radio_port && s->radio_lane && s->radio_cfg &&
-			     s->radio_port_tunable && s->radio_rc_tunable[0] &&
-			     s->radio_rc_tunable[1] && s->radio_rc_tunable[2] && s->radio_perst >= 0;
-	if (!s->radio_trainable)
-		dev_info(s->dev, "the radio's port can't be trained after a sleep: a real sleep is refused while its host is bound\n");
+	of_node_put(np);
 }
 
 static void apple_sleep_map_debug_port(struct apple_sleep *s)
@@ -11710,10 +11875,13 @@ static void t8142_wake(struct apple_sleep *s)
 
 	if (s->pcie_ans_stopped)
 		s->pcie_ans_on_ret = apple_sleep_raise_apcie(s);
-	/* Before the PCI core restores the radio's functions, which needs the link. */
-	if (s->radio_trainable)
-		s->radio_train_ret = s->pcie_ans_stopped && !s->pcie_ans_on_ret ?
-				     apple_sleep_radio_train(s) : -ENOLINK;
+	/* Before the PCI core restores the ports' functions, which needs the links. */
+	if (s->radio.trainable)
+		s->radio.train_ret = s->pcie_ans_stopped && !s->pcie_ans_on_ret ?
+				     sleep_gen4_port_train(s, &s->radio) : -ENOLINK;
+	if (s->sd.trainable)
+		s->sd.train_ret = s->pcie_ans_stopped && !s->pcie_ans_on_ret ?
+				  sleep_gen4_port_train(s, &s->sd) : -ENOLINK;
 	sleep_apcie_ports_mark_down(s);
 	s->pins_lost = s->pins_saved_valid;
 }
