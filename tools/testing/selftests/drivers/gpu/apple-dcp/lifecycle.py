@@ -1224,7 +1224,8 @@ def converter(root):
     keep the converter powered as before. A sleep path that switches the
     GPIO itself leaves it neither on for good nor off at a connect, and the
     firmware restart after a deep sleep, which powers it up itself, queues
-    the power-down again, as does the end of a lend.
+    the power-down again, as do the end of a lend and the replug after a
+    firmware 27 sleep.
     """
     restart = apple_function(root, 'dcp_s2r_restart_done')
     on = 'gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 1);'
@@ -1233,6 +1234,13 @@ def converter(root):
     release = apple_function(root, 'dcp_typec_route_deactivate')
     back = 'dcp->connector_type = dcp->fixed_connector_type;'
     assert back in release and idle in release[release.index(back):], 'dcp_typec_route_deactivate'
+    v27 = root / 'drivers/gpu/drm/apple/dcp-v27-sleep.inc'
+    sleep = v27.read_text() if v27.exists() else ''
+    replug_call = 'dcp_v27_hdmi_replug(dcp, '
+    if replug_call in sleep:
+        replug = block(sleep, 'static void dcp_v27_ext_replug(')
+        assert replug_call in replug and idle in replug[replug.index(replug_call):], \
+            'dcp_v27_ext_replug'
     names = ('dcp_hdmi_converter_managed', 'dcp_hdmi_converter_set',
              'dcp_fabric_hdmi_converter_wake', 'dcp_fabric_hdmi_converter_idle',
              'dcp_hdmi_converter_off_work')
