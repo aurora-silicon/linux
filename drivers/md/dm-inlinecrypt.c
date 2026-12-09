@@ -533,7 +533,12 @@ static void inlinecrypt_status(struct dm_target *ti, status_type_t type,
 	case STATUSTYPE_TABLE:
 		DMEMIT("%s ", ctx->cipher_string);
 		if (ctx->key_ref) {
-			DMEMIT("%s", ctx->key_ref);
+			/* dm_split_args() consumes one escaping backslash. */
+			for (i = 0; ctx->key_ref[i]; i++) {
+				if (ctx->key_ref[i] == '\\')
+					DMEMIT("\\");
+				DMEMIT("%c", ctx->key_ref[i]);
+			}
 		} else {
 			for (i = 0; i < ctx->key.size; i++)
 				DMEMIT("%02x", ctx->key.bytes[i]);
