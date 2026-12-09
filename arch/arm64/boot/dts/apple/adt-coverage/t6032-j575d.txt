@@ -106,7 +106,7 @@
 /arm-io/acio-phy-cpu5/iop-aciophy5-nub - -> WAIVED: Coprocessor firmware endpoint (RTKit nub); hosting coprocessor is inventoried separately.
 /arm-io/acio-phy-cpu6 0x2f03148000 -> /soc@2200000000/mailbox@f03148000
 /arm-io/acio-phy-cpu6/iop-aciophy6-nub - -> WAIVED: Coprocessor firmware endpoint (RTKit nub); hosting coprocessor is inventoried separately.
-/arm-io/acio-phy-cpu7 0x3303148000 -> MISSING
+/arm-io/acio-phy-cpu7 0x3303148000 -> /soc@2200000000/mailbox@1303148000
 /arm-io/acio-phy-cpu7/iop-aciophy7-nub - -> WAIVED: Coprocessor firmware endpoint (RTKit nub); hosting coprocessor is inventoried separately.
 /arm-io/apciec0 0x730000000 -> /usb4-pcie-tunnel-0/pcie@730000000
 /arm-io/apciec0/pcic0-bridge - -> /usb4-pcie-tunnel-0/pcie@730000000/pci@0,0
