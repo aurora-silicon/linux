@@ -996,6 +996,15 @@ mod tests {
         assert_eq!((b123.text_size, b123.data_size), (0x9c000, 0x188000));
         assert_eq!((g83.text_size, g83.data_size), (0x98000, 0x260000));
         assert_ne!(b123.text_sha256, g83.text_sha256);
+        for image in [b123, g83] {
+            for &[gkts, _] in image.entropy {
+                // The record block, then the count byte and body of the two tunable tables
+                // after it (0x350 apart); the tables' 3-byte headers stay in the digest.
+                assert!(image.boot_filled.contains(&(gkts, 0x231)));
+                assert!(image.boot_filled.contains(&(gkts + 0x231 + 3, 0x34d)));
+                assert!(image.boot_filled.contains(&(gkts + 0x231 + 0x350 + 3, 0x34d)));
+            }
+        }
 
         assert!(builds[1].config.is_none());
         let config = builds[0].config.expect("26B123 needs its own graph");
