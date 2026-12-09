@@ -7,7 +7,8 @@ Mutations prove each path is read: a HwData25G83 field moved by a padding
 change, an AuxPerfTable field widened, a RegionCPrefix split moved, a written
 RegionCPrefix word moved, a dropped builder field, a listed-dropped legacy
 field the G18G builder stores again, and a listed-unwritten field the builder
-starts to store must each fail.
+starts to store must each fail; so must a dropped 26B123 register-table entry
+offset.
 
 Usage: tools/aurora-fwabi/gpu-struct-layout-check-tests.py [--mutation NAME]
 """
@@ -54,6 +55,8 @@ FACT_MUTATIONS = {
     'fact-field': lambda f: drop(f, '25G83', 'hw_data', 0xe90),
     'fact-dropped-stored': lambda f: add(f, '26B123', 'region_c', 0x270, 8),
     'fact-unwritten-stored': lambda f: add(f, '25G83', 'hw_data', 0x664, 4),
+    'fact-register-entry': lambda f: build(f, '26B123')['hw_objects']['hw_data'].__setitem__(
+        'arrays', [x for x in build(f, '26B123')['hw_objects']['hw_data']['arrays'] if x[0] != '0x654']),
 }
 
 
@@ -78,9 +81,10 @@ def main():
     errors, n, p = chk.check(root, facts)
     print('\n'.join(errors))
     assert not errors, 'the G17 firmware structs differ from the builder facts'
-    assert n >= 90, f'only {n} struct fields checked'
+    assert n >= 104, f'only {n} struct fields checked'
     assert p >= 900, f'only {p} region C moves checked'
     assert (chk.V25G83, 'HwData25G83') in chk.BINDINGS and (chk.V26B123, 'RegionCPrefix') in chk.BINDINGS
+    assert (chk.V26B123, 'RegisterTable') in chk.BINDINGS
     print(f'PASS: {n} struct fields and {p} region C moves checked; {len(chk.BINDINGS)} structs bound')
     return 0
 
