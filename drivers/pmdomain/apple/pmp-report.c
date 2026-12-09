@@ -3075,15 +3075,20 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t6041 = {
 
 /*
  * T8132 (M4): the PMP node's ptd-range table names PTD entries 1 (PMP-STATUS),
- * 392 (SOC-DEV-PS-REQ), 400 (SOC-DEV-PS-ACK) and 465 (FAST-DIE-CE, two
- * lanes). Its fast-die-ctrl-ce-map puts the EACC loop on lane 0 and the PACC
- * and ANE loops on lane 1, and the clpc node's ptd-ranges include it. A boot
- * trace of macOS under the hypervisor reads FAST-DIE-CE as one 128-bit access
- * and no PTD word 32 bits wide, so the effort is read as a 64-bit word.
+ * 392 (SOC-DEV-PS-REQ), 400 (SOC-DEV-PS-ACK), 408..431 (SOC-DEV-DVFS) and
+ * 465 (FAST-DIE-CE, two lanes). Reads are 16 bytes per entry from the base
+ * and writes 8 bytes per entry from base + 0x10000. Its fast-die-ctrl-ce-map
+ * puts the EACC loop on lane 0 and the PACC and ANE loops on lane 1, and the
+ * clpc node's ptd-ranges include it. A boot trace of macOS under the hypervisor
+ * reads FAST-DIE-CE as one 128-bit access and no PTD word 32 bits wide, so the
+ * effort is read as a 64-bit word.
  */
 static const struct apple_pmp_report_offsets apple_pmp_offsets_t8132 = {
 	.tgt_read = 0x1880,
 	.tgt_write = 0x10c40,
+	.update = 0x10000,
+	.dvfs_first = 408,
+	.dvfs_count = 24,
 	.actual = 0x1900,
 	.status = 0x10,
 	.fast_die = 0x1d10,
