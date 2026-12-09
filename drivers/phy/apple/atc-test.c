@@ -1241,6 +1241,15 @@ static int atcphy_test_pm_get_mode_changed(struct apple_atcphy *atcphy,
 	return 0;
 }
 
+/* An unplug that ran while the update waited for the root hub */
+static int atcphy_test_pm_get_unplugged(struct apple_atcphy *atcphy, struct atcphy_usb3_pm *pm)
+{
+	atcphy_test_step('g');
+	guard(mutex)(&atcphy->lock);
+	atcphy->typec_mode = APPLE_ATCPHY_MODE_OFF;
+	return 0;
+}
+
 /*
  * A J700 host that starts after a rebind, or a sleep that stopped it, with the mux
  * already in USB3: xHCI routes the PIPE before the controller runs, which refuses
@@ -1324,6 +1333,51 @@ static void atcphy_test_host_start_pipe_retry(struct kunit *test)
 	atcphy_pipe_retry_work(&atcphy->pipe_retry_work.work);
 	KUNIT_EXPECT_STREQ(test, steps->log, "");
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&atcphy->pipe_retry_work));
+}
+
+/*
+ * After a sleep in place the SuperSpeed side applies the mode from before the sleep again,
+ * and may wait for the root hub behind a Type-C update. One that changed the mode meanwhile,
+ * a DisplayPort entry or an unplug, wins: the lanes don't switch back.
+ */
+static void atcphy_test_sleep_ss_up_mode_changed(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_fixed_hub(test);
+	struct atcphy_test_steps *steps = atcphy_test_stub_steps(test);
+
+	/* The wake left USB2 set up, so USB3 is owed, behind a DisplayPort entry */
+	atcphy->mode = APPLE_ATCPHY_MODE_USB2;
+	atcphy->typec_mode = APPLE_ATCPHY_MODE_USB3;
+	atcphy->sleep_ss_down = true;
+	steps->mode_port_on = true;
+	kunit_activate_static_stub(test, atcphy_usb3_pm_get, atcphy_test_pm_get_mode_changed);
+	atcphy_sleep_ss_up(atcphy);
+	KUNIT_EXPECT_FALSE(test, atcphy->sleep_ss_down);
+	KUNIT_EXPECT_STREQ(test, steps->log, "g");
+	KUNIT_EXPECT_EQ(test, atcphy->typec_mode, APPLE_ATCPHY_MODE_USB3_DP);
+	KUNIT_EXPECT_FALSE(test, atcphy->usb3_port_off);
+	KUNIT_EXPECT_FALSE(test, atcphy_test_run_retry(atcphy));
+
+	/* The same behind an unplug */
+	memset(steps->log, 0, sizeof(steps->log));
+	atcphy->typec_mode = APPLE_ATCPHY_MODE_USB3;
+	atcphy->sleep_ss_down = true;
+	kunit_activate_static_stub(test, atcphy_usb3_pm_get, atcphy_test_pm_get_unplugged);
+	atcphy_sleep_ss_up(atcphy);
+	KUNIT_EXPECT_FALSE(test, atcphy->sleep_ss_down);
+	KUNIT_EXPECT_STREQ(test, steps->log, "g");
+	KUNIT_EXPECT_EQ(test, atcphy->typec_mode, APPLE_ATCPHY_MODE_OFF);
+	KUNIT_EXPECT_FALSE(test, atcphy->usb3_port_off);
+	KUNIT_EXPECT_FALSE(test, atcphy_test_run_retry(atcphy));
+
+	/* With the mode unchanged it is applied as before */
+	memset(steps->log, 0, sizeof(steps->log));
+	atcphy->typec_mode = APPLE_ATCPHY_MODE_USB3;
+	atcphy->sleep_ss_down = true;
+	kunit_activate_static_stub(test, atcphy_usb3_pm_get, atcphy_test_pm_get);
+	atcphy_sleep_ss_up(atcphy);
+	KUNIT_EXPECT_STREQ(test, steps->log, "g0m1");
+	KUNIT_EXPECT_EQ(test, atcphy->typec_mode, APPLE_ATCPHY_MODE_USB3);
 }
 
 /*
@@ -2066,6 +2120,7 @@ static struct kunit_case atcphy_mux_test_cases[] = {
 	KUNIT_CASE(atcphy_test_legacy_live_lock),
 	KUNIT_CASE(atcphy_test_host_start_without_usb3),
 	KUNIT_CASE(atcphy_test_host_start_pipe_retry),
+	KUNIT_CASE(atcphy_test_sleep_ss_up_mode_changed),
 	KUNIT_CASE(atcphy_test_election_held_safe),
 	KUNIT_CASE(atcphy_test_election_held_usb),
 	KUNIT_CASE(atcphy_test_boot_pipe_retry),
