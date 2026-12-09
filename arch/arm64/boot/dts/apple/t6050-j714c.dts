@@ -567,4 +567,8 @@
 
 #include "t6050-aop.dtsi"
 
+&aop_audio {
+	/delete-property/ apple,hpai-indicator;
+};
+
 #include "macbook-pro-14-lcd-camera-cutout.dtsi"

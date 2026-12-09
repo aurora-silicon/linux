@@ -19,8 +19,14 @@ summary counts the rows that an IPSW alone covers.
 
 GENERATED is never asserted by hand: it comes from the generators' own
 bindings (gpu-fw-gen.py BINDINGS, the AVE/ANE facts files, the DCP method
-tables of dcp-fw-gen.py BINDINGS and the sleep power-state lists of
-sleep-dt-check.py and sleep-adt-check.py BINDINGS).
+tables of dcp-fw-gen.py BINDINGS, the sleep power-state lists of
+sleep-dt-check.py and sleep-adt-check.py BINDINGS, and the named power-state
+words sleep-dt-check.py and sleep-adt-check.py bind). With --aura, the aura
+release rows that aura's tools/fwabi/aura_fw_gen.py checks against a restore
+image's iBoot string are GENERATED too.
+
+A rule whose symbol group is empty counts the lines it matches as one row per
+file; a line a symbol rule already claimed is not counted again there.
 
 Usage: tools/aurora-fwabi/inventory.py [--aura DIR] [--out FILE]
 """
@@ -67,6 +73,9 @@ def generated():
     for check in ('sleep-dt-check', 'sleep-adt-check'):
         for header, name, *_ in module(check).BINDINGS:
             syms.add((f'drivers/soc/apple/{header}', name))
+    for check in ('sleep-dt-check', 'sleep-adt-check'):
+        for header, name in module(check).named(ROOT)[1]:
+            syms.add((f'drivers/soc/apple/{header}', name))
     return syms, paths
 
 
@@ -76,6 +85,10 @@ RULES = [
      r'drivers/gpu/drm/asahi/.*\.rs$',
      r'const (\w*(?:ALLOCATION_SIZES|VERSION_WORD|SECONDARY_KIND|INTERFACE_VERSION)\w*)\b',
      'COMPUTED', f'{OWNER}: add the build to gpu-fw-facts.json (kernelcache scan, no debug kit)', 'ipsw'),
+    ('GPU struct model: InitData layout version words', 'linux',
+     r'drivers/gpu/drm/asahi/g16/fw/initdata\.rs$', r'^pub\(crate\) const (\w+): Layout = Layout \{',
+     'COMPUTED', f"{OWNER}: add the GPU's root version word to gpu-fw-facts.json (struct model, kernelcache scan)",
+     'ipsw'),
     ('GPU table model: fixed-size firmware objects', 'linux',
      r'drivers/gpu/drm/asahi/g17/fw/initdata/v\w+\.rs$',
      r'(?:struct (\w+)\(pub\(crate\) \[u8; 0x|static_assert!\(size_of::<(\w+)>\(\) == 0x)',
@@ -86,8 +99,12 @@ RULES = [
      'PLANNED', f'{OWNER}: struct stage (shift runs) -> generated field layouts', 'ipsw'),
     ('GPU identity: qualified firmware builds', 'linux',
      r'drivers/gpu/drm/asahi/(hw/t\d{4}\.rs|g1\d/hw\.rs)$',
-     r'"(?:Apple GFX )?(\d\d[A-Z]\d+\w* for T\d{4}[^"]*)"',
+     r'"(?:Apple GFX )?(\d\d[A-Z]\d+\w* (?:for T\d{4}|G1\d[A-Z] \(|\()[^"]*)"',
      'COMPUTED', f'{OWNER}: identity stage emits the key; admitting it is a hardware-row call', 'ipsw'),
+    ('GPU classic (g16) loaded-image layout per build', 'linux', r'drivers/gpu/drm/asahi/g16/hw\.rs$',
+     r'const (\w+): FwLayout = FwLayout \{',
+     'PLANNED', f'{OWNER}: struct stage for the loaded-image layout (g16/hw.rs FwLayout) from the firmware image',
+     'ipsw'),
     ('DCP / PMP firmware image UUIDs', 'linux',
      r'(include/linux/soc/apple/display\.h|drivers/soc/apple/display-gate\.c|drivers/gpu/drm/apple/.*\.[ch])$',
      r'#define (\w*UUID\w*)\s+"',
@@ -110,6 +127,10 @@ RULES = [
     ('ISP firmware interface versions', 'linux', r'drivers/media/platform/apple/isp/isp-drv\.h$',
      r'\b(ISP_FIRMWARE_V_\w+)\b\s*[,=]',
      'COMPUTED', f'{OWNER}: add the release to isp-fw-facts.json (its camera driver\'s set-file-load size)', 'ipsw'),
+    ('GPU firmware 27.2 register tables', 'linux', r'drivers/gpu/drm/asahi/hw/t\w+\.rs$',
+     r'const (REGISTERS_V27_2\w*): &\[RegisterV27_2\]',
+     'COMPUTED', f'{OWNER}: SGX-relative slots bound by gpu-regslot-check.py; the SoC windows (Physical) '
+     'are still hand-placed (physical-slot stage next)', 'ipsw'),
     ('PMP SRAM keep windows', 'linux', r'drivers/soc/apple/pmp\.rs$',
      r'(sram_backup)\s*:',
      'COMPUTED', f'{OWNER}: pmp stage (__DATA window per image); generator not written', 'ipsw'),
@@ -117,12 +138,17 @@ RULES = [
      r'^static const u32 (t\d+\w*_ps\w*_all)\[\]',
      'PLANNED', f'{OWNER}: bind in sleep-adt-check.py (add the SoC\'s boards to sleep-adt.json) or sleep-dt-check.py',
      'ipsw'),
+    ('Sleep: named PMGR power-state words', 'linux', r'drivers/soc/apple/sleep-t\d+\w*\.h$',
+     r'^#define (T\d+_(?:PS[A-Z]?|AON)_[A-Z0-9_]+)[ \t]+0x[0-9a-fA-F]+[ \t]*$',
+     'PLANNED', f'{OWNER}: bind in sleep-dt-check.py NAMED (DT label ps_<name>), or in sleep-adt-check.py NAMED '
+     '(restore-image ADT /arm-io/pmgr devices by name) where the DT has no node', 'ipsw'),
     ('Sleep / PMGR restore values', 'linux', r'drivers/soc/apple/sleep-t\d+\w*\.h$',
      r'^(?:static const(?! u32 t\d+\w*_ps\w*_all\[)|#define)()',
      'CANNOT', 'register values captured from a running macOS; not in the restore image', 'live'),
-    ('aura: OS firmware version table', 'aura', r'src/firmware\.[ch]$',
+    ('aura: OS firmware version table', 'aura', r'src/firmware\.c$',
      r'\b(V\d+_\d+(?:_\d+)?)\b',
-     'COMPUTED', f'{OWNER}: iBoot release string per restore image (ingest checks it today)', 'ipsw'),
+     'COMPUTED', f'{OWNER}: add the release to aura tools/fwabi/firmware-facts.json (its restore image\'s '
+     'iBoot string); betas have no public restore image in the sweep', 'ipsw'),
     ('aura: GPU / display handoffs', 'aura',
      r'(src/kboot_gpu\.c|src/kboot_display_handoff\.c|src/kboot\.c|rust/src/gpu/initdata\.rs)$',
      r'\b(V\d+_\d+(?:_\d+)?|\d\dG\d+|2\d[A-C]\d{3,4})\b',
@@ -137,10 +163,32 @@ def files(root):
     return out.split()
 
 
+def aura_generated(aura):
+    """(path, enum symbol) of each aura fw_versions row whose release aura_fw_gen.py checks against a
+    restore image: the row's release is in firmware-facts.json, so its iBoot string must equal the image's."""
+    gen, facts = aura / 'tools/fwabi/aura_fw_gen.py', aura / 'tools/fwabi/firmware-facts.json'
+    if not gen.exists() or not facts.exists():
+        return set()
+    spec = importlib.util.spec_from_file_location('aura_fw_gen', gen)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    source = (aura / 'src/firmware.c').read_text()
+    data = m.load(facts)
+    vers, _, _ = m.rows(source)
+    errors, _, _ = m.check(data, source)
+    if errors:
+        return set()
+    released = {r['release'] for r in data['os_releases']}
+    enums = {sym for sym, name, *_ in vers if name in released}
+    return {('src/firmware.c', sym) for sym in enums}
+
+
 def scan(roots):
     syms, paths = generated()
+    aura_syms = aura_generated(roots['aura']) if roots.get('aura') else set()
     rows = []
     listing = {k: files(v) for k, v in roots.items() if v}
+    claimed = set()
     for area, which, path_re, line_re, status, owner, source in RULES:
         if which not in listing:
             continue
@@ -155,10 +203,15 @@ def scan(roots):
             for n, line in enumerate(text.splitlines(), 1):
                 for m in re.finditer(line_re, line):
                     sym = next((g for g in m.groups() if g is not None), '')
+                    if not sym and (which, path, n) in claimed:
+                        continue
+                    if sym:
+                        claimed.add((which, path, n))
                     hits[(path, sym)].append(n)
         for (path, sym), lines in sorted(hits.items()):
             sym = sym or f'{len(lines)} values'
-            done = which == 'linux' and ((path, sym) in syms or path in paths)
+            done = ((which == 'linux' and ((path, sym) in syms or path in paths))
+                    or (which == 'aura' and (path, sym) in aura_syms))
             rows.append({'area': area, 'repo': which, 'path': path, 'symbol': sym, 'lines': lines,
                          'status': 'GENERATED' if done else status, 'input': source,
                          'note': 'bound by a generator --check' if done else owner})

@@ -17,7 +17,7 @@
   "26B8125": "27.2",
   "26C5035r": "27.3 beta 1"
  },
- "driver_ref": "8641f091",
+ "driver_ref": "91c8d7ae",
  "gpu_abi": {
   "25G76": {
    "G16X": {
@@ -1190,17 +1190,6 @@
   },
   {
    "builds": [
-    "26B7124",
-    "26B7131"
-   ],
-   "file": "drivers/accel/ane/ane_fw_platform.c",
-   "kind": "ane-pin",
-   "name": "ane_t8152_code_26b7124",
-   "value": "a30bf780b6759b43f5fd628d07340c4bfa753ed2ce3b192603241696d03ffad7",
-   "verdict": "MATCH"
-  },
-  {
-   "builds": [
     "25G83"
    ],
    "file": "drivers/media/platform/apple/ave/ave.h",
@@ -1418,6 +1407,17 @@
    "kind": "ave-crc",
    "name": "AVE_FW_TEXT_CRC_T8152_26B123",
    "value": "0x90325b61",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
+    "26B7124",
+    "26B7131"
+   ],
+   "file": "drivers/media/platform/apple/ave/ave.h",
+   "kind": "ave-crc",
+   "name": "AVE_FW_TEXT_CRC_T8152_26B7124",
+   "value": "0x535c446a",
    "verdict": "MATCH"
   },
   {
@@ -1762,6 +1762,16 @@
    "kind": "gpu-sha256",
    "name": "26A428 for T6050, primary then secondary",
    "value": "c35354407602484404aa6fc946cdd24cb82c64a8bbd107a49479a08ce9cc8251",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
+    "26B8125"
+   ],
+   "file": "drivers/gpu/drm/asahi/hw/t6050.rs",
+   "kind": "gpu-sha256",
+   "name": "26B8125 for T6050 G17C, primary then secondary",
+   "value": "38ffcbc0a235d6620c7efd35e2822b6bd928bb1d4781b893416de6662b41826c",
    "verdict": "MATCH"
   },
   {
@@ -5561,7 +5571,7 @@
   ]
  },
  "note": "Values computed from Apple restore images and debug kits by the firmware-ABI ingest; traces/fwabi/20261208-ipsw-validation/README.md. Regenerate with the private sweep, do not hand-edit.",
- "run": "r20261209-m6-272-ane",
+ "run": "r20261209-m6-272",
  "tables": {
   "iomfb_h17p.c:dcp_methods": [
    "25F84",
