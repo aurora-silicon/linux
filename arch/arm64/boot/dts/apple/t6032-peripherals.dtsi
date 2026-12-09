@@ -658,6 +658,25 @@
 		status = "disabled";
 	};
 
+	/*
+	 * The low-power DisplayPort PHY of die 1 (ADT lpdptx-phy1,
+	 * dptx-phy,t8122, port-number 2): the T8122 PHY with its two windows
+	 * (dptx 0x22_b37c_0000 + 0x10000, core 0x22_b378_0000 + 0x4000) in the
+	 * die 1 DPTX_PHY power state. The ADT has no lpdptx-phy0. Nothing
+	 * drives it on T6032 yet, so it stays disabled.
+	 */
+	lpdptx_phy1_die1: phy@2b3780000 {
+		compatible = "apple,t6032-dptx-phy", "apple,t8122-dptx-phy",
+			     "apple,dptx-phy";
+		reg = <0x2 0xb3780000 0x0 0x4000>,
+		      <0x2 0xb37c0000 0x0 0x10000>;
+		reg-names = "core", "dptx";
+		power-domains = <&ps_dptx_phy_die1>;
+		#phy-cells = <0>;
+		#reset-cells = <0>;
+		status = "disabled";
+	};
+
 	ultra_dart_scaler20: iommu@407200000 {
 		compatible = "apple,t6031-dart", "apple,t8110-dart";
 		reg = <0x4 0x07200000 0x0 0x4000>;
@@ -1066,6 +1085,35 @@
 	ultra_clocks: clocks {
 		compatible = "apple,t6032-pmgr-clocks", "apple,pmgr-clocks";
 		#clock-cells = <1>;
+		status = "disabled";
+	};
+};
+
+/*
+ * DPTX_PHY power states (ADT pmgr DPTX_PHY on both dies, parent SBR). Only
+ * the disabled die 1 lpdptx PHY uses one, so both stay disabled, as on
+ * T6041 J575c.
+ */
+&pmgr {
+	ps_dptx_phy: power-controller@490 {
+		compatible = "apple,t6031-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x490 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "dptx_phy";
+		power-domains = <&ps_sbr>;
+		status = "disabled";
+	};
+};
+
+&pmgr_die1 {
+	ps_dptx_phy_die1: power-controller@490 {
+		compatible = "apple,t6031-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x490 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "dptx_phy_die1";
+		power-domains = <&ps_sbr_die1>;
 		status = "disabled";
 	};
 };
