@@ -4,7 +4,7 @@
 
 #![allow(dead_code)]
 
-use core::ffi::{c_char, c_int, c_ulong, c_void};
+use core::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
 use kernel::bindings;
 use kernel::error::{from_err_ptr, to_result, Result};
 use kernel::prelude::*;
@@ -31,6 +31,11 @@ pub(crate) struct FwMemHandle {
 
 #[repr(C)]
 pub(crate) struct WorkCtx {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+pub(crate) struct DelayedWorkCtx {
     _opaque: [u8; 0],
 }
 
@@ -95,6 +100,13 @@ extern "C" {
     ) -> *mut WorkCtx;
     fn aurora_shim_work_queue(work_ctx: *mut WorkCtx) -> bool;
     fn aurora_shim_work_destroy(work_ctx: *mut WorkCtx);
+    fn aurora_shim_delayed_work_alloc(
+        fn_cb: unsafe extern "C" fn(*mut c_void),
+        ctx: *mut c_void,
+    ) -> *mut DelayedWorkCtx;
+    fn aurora_shim_delayed_work_arm(dwork_ctx: *mut DelayedWorkCtx, delay_ms: c_uint) -> bool;
+    fn aurora_shim_delayed_work_cancel(dwork_ctx: *mut DelayedWorkCtx);
+    fn aurora_shim_delayed_work_destroy(dwork_ctx: *mut DelayedWorkCtx);
     fn aurora_shim_gem_vmap(
         obj: *mut bindings::drm_gem_object,
         cookie_out: *mut *mut GemVmapCookie,
@@ -478,6 +490,45 @@ pub(crate) fn work_destroy(work_ctx: *mut WorkCtx) {
     if !work_ctx.is_null() {
         // SAFETY: `work_ctx` was returned by `work_alloc`.
         unsafe { aurora_shim_work_destroy(work_ctx) };
+    }
+}
+
+/// A delayed work item running `fn_cb(ctx)` on `system_dfl_wq`; null on allocation failure.
+#[inline]
+pub(crate) fn delayed_work_alloc(
+    fn_cb: unsafe extern "C" fn(*mut c_void),
+    ctx: *mut c_void,
+) -> *mut DelayedWorkCtx {
+    // SAFETY: caller ensures `ctx` remains valid until `delayed_work_destroy` completes.
+    unsafe { aurora_shim_delayed_work_alloc(fn_cb, ctx) }
+}
+
+/// Run `dwork_ctx` after `delay_ms`; does nothing while it is pending (the earlier expiry stands).
+/// Never sleeps.
+#[inline]
+pub(crate) fn delayed_work_arm(dwork_ctx: *mut DelayedWorkCtx, delay_ms: u32) -> bool {
+    if dwork_ctx.is_null() {
+        return false;
+    }
+    // SAFETY: `dwork_ctx` was returned by `delayed_work_alloc` and not yet destroyed.
+    unsafe { aurora_shim_delayed_work_arm(dwork_ctx, delay_ms) }
+}
+
+/// Cancel a pending run and wait for a running one. Sleeps.
+#[inline]
+pub(crate) fn delayed_work_cancel(dwork_ctx: *mut DelayedWorkCtx) {
+    if !dwork_ctx.is_null() {
+        // SAFETY: `dwork_ctx` was returned by `delayed_work_alloc` and not yet destroyed.
+        unsafe { aurora_shim_delayed_work_cancel(dwork_ctx) };
+    }
+}
+
+/// Cancel and wait as `delayed_work_cancel`, then free the work item. Sleeps.
+#[inline]
+pub(crate) fn delayed_work_destroy(dwork_ctx: *mut DelayedWorkCtx) {
+    if !dwork_ctx.is_null() {
+        // SAFETY: `dwork_ctx` was returned by `delayed_work_alloc`.
+        unsafe { aurora_shim_delayed_work_destroy(dwork_ctx) };
     }
 }
 

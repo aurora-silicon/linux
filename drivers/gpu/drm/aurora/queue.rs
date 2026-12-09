@@ -31,12 +31,12 @@ use crate::driver::AuroraDrmDevice;
 use crate::fence::{StampSlot, TimestampWrite};
 use crate::file::{AuroraFile, FileQuota, QuotaClaim, QuotaKind};
 use crate::fw::{
-    ClassicCompPipe, Firmware, FwObj, CL_FW_STAMP_OFF, CL_NOTIFIER_OFF, CL_QINFO_OFF,
+    ClassicCompPipe, Firmware, FwObj, PooledGraph, CL_FW_STAMP_OFF, CL_NOTIFIER_OFF, CL_QINFO_OFF,
     CL_QSTATE_OFF, CL_RING_OFF, CL_R_FS_FW_STAMP_OFF, CL_R_FS_NOTIFIER_OFF, CL_R_FS_QINFO_OFF,
     CL_R_FS_QSTATE_OFF, CL_R_FS_RING_OFF, CL_R_FS_USER_STAMP_OFF, CL_R_TA_FW_STAMP_OFF,
     CL_R_TA_NOTIFIER_OFF, CL_R_TA_QINFO_OFF, CL_R_TA_QSTATE_OFF, CL_R_TA_RING_OFF,
     CL_R_TA_USER_STAMP_OFF, CL_R_THRESHOLD_OFF, CL_R_WORK_SLOT_STRIDE, CL_THRESHOLD_OFF,
-    CL_USER_STAMP_OFF, CL_WORK_SLOTS, CL_WORK_SLOT_STRIDE,
+    CL_USER_STAMP_OFF, CL_WORK_SLOTS, CL_WORK_SLOT_STRIDE, SKSM_GRAPH_IDLE_SHRINK,
 };
 use crate::gem::{self, AuroraBo};
 use crate::resources::{self, ComputePolicy, PoolGeometry};
@@ -181,21 +181,39 @@ pub(crate) enum ClientPerm {
 /// One range a pooled graph maps. It goes into the client VM with the permission for the chip
 /// family and, when `lower` is set, into the firmware lower table at creation. Objects allocated
 /// with their own lower-table alias remove it themselves and have `lower == false`.
+///
+/// `bulk` objects are what the idle shrink frees of a pooled graph and the next checkout
+/// re-creates at the same addresses; the others belong to the graph's retained set, which stays
+/// for its QID or render pair for the device's lifetime (`SksmComputeGraph`, `SksmRenderGraph`).
 #[derive(Copy, Clone)]
 pub(crate) struct GraphMap<O> {
     pub(crate) obj: O,
     m5: ClientPerm,
     g17p: ClientPerm,
     pub(crate) lower: bool,
+    pub(crate) bulk: bool,
 }
 
 impl<O: Copy> GraphMap<O> {
-    const fn new(obj: O, m5: ClientPerm, g17p: ClientPerm, lower: bool) -> Self {
+    /// An object of the graph's retained set.
+    const fn retained(obj: O, m5: ClientPerm, g17p: ClientPerm, lower: bool) -> Self {
         Self {
             obj,
             m5,
             g17p,
             lower,
+            bulk: false,
+        }
+    }
+
+    /// An object of the graph's bulk.
+    const fn bulk(obj: O, m5: ClientPerm, g17p: ClientPerm, lower: bool) -> Self {
+        Self {
+            obj,
+            m5,
+            g17p,
+            lower,
+            bulk: true,
         }
     }
 
@@ -226,6 +244,19 @@ fn table_ranges<O: Copy, const N: usize>(
         }
     }
     out
+}
+
+/// `ranges` of `maps` (from `table_ranges`) with the entries of the retained set made `(0, 0)`.
+fn bulk_only<O: Copy, const N: usize>(
+    maps: &[GraphMap<O>; N],
+    mut ranges: [(u64, u64); N],
+) -> [(u64, u64); N] {
+    for (r, m) in ranges.iter_mut().zip(maps.iter()) {
+        if !m.bulk {
+            *r = (0, 0);
+        }
+    }
+    ranges
 }
 
 /// Where the pages of one graph mapping come from.
@@ -322,15 +353,22 @@ pub(crate) enum CompObj {
     Pool,
 }
 
-/// Every range an SKSM compute graph maps. Creation, `bind_vm`, `client_ranges` and
-/// `lower_ranges` all walk this one table, so what is mapped and what is unmapped cannot drift.
+/// Every range an SKSM compute graph maps. Creation, `bind_vm`, `client_ranges`, `lower_ranges`
+/// and the idle shrink all walk this one table, so what is mapped and what is unmapped cannot
+/// drift. The USC pool is the bulk; the kick ring, descriptors and queue state pages stay with the
+/// QID (`SksmComputeGraph`).
 pub(crate) const SKSM_COMPUTE_MAPS: [GraphMap<CompObj>; 6] = [
-    GraphMap::new(CompObj::KickRing, ClientPerm::None, ClientPerm::FwRw, false),
-    GraphMap::new(CompObj::Descriptors, ClientPerm::None, ClientPerm::FwRw, false),
-    GraphMap::new(CompObj::Preempt, ClientPerm::Rw, ClientPerm::FwRw, false),
-    GraphMap::new(CompObj::Usage, ClientPerm::Rw, ClientPerm::FwRw, false),
-    GraphMap::new(CompObj::Operand, ClientPerm::Rw, ClientPerm::FwRw, false),
-    GraphMap::new(CompObj::Pool, ClientPerm::Rw, ClientPerm::Rw, true),
+    GraphMap::retained(CompObj::KickRing, ClientPerm::None, ClientPerm::FwRw, false),
+    GraphMap::retained(
+        CompObj::Descriptors,
+        ClientPerm::None,
+        ClientPerm::FwRw,
+        false,
+    ),
+    GraphMap::retained(CompObj::Preempt, ClientPerm::Rw, ClientPerm::FwRw, false),
+    GraphMap::retained(CompObj::Usage, ClientPerm::Rw, ClientPerm::FwRw, false),
+    GraphMap::retained(CompObj::Operand, ClientPerm::Rw, ClientPerm::FwRw, false),
+    GraphMap::bulk(CompObj::Pool, ClientPerm::Rw, ClientPerm::Rw, true),
 ];
 
 /// GPU VA layout of the SKSM compute graph of one QID: where each object of
@@ -404,14 +442,19 @@ impl SksmComputeLayout {
     }
 
     /// Shmem bytes a compute graph allocates (its USC pool BO; everything else is firmware
-    /// memory). The graph is pooled for the device's lifetime and charged to the device memory
-    /// budget like user BOs.
+    /// memory), all of it in the graph's bulk. The bulk holds this charge against the device
+    /// memory budget, like user BOs, and gives it back when the idle shrink frees it.
     pub(crate) fn shmem_bytes(&self) -> usize {
         self.pool().total
     }
 
     pub(crate) fn lower_ranges(&self) -> [(u64, u64); SKSM_COMPUTE_MAPS.len()] {
         table_ranges(&SKSM_COMPUTE_MAPS, self.is_m5, true, |o| self.range(o))
+    }
+
+    /// The lower-table ranges of the bulk, which the idle shrink unmaps before freeing it.
+    pub(crate) fn bulk_lower_ranges(&self) -> [(u64, u64); SKSM_COMPUTE_MAPS.len()] {
+        bulk_only(&SKSM_COMPUTE_MAPS, self.lower_ranges())
     }
 }
 
@@ -432,21 +475,29 @@ pub(crate) enum RendObj {
     Pool,
 }
 
-/// Every range an SKSM render graph maps. Creation, `bind_vm`, `client_ranges` and
-/// `lower_ranges` all walk this one table, so what is mapped and what is unmapped cannot drift.
+/// Every range an SKSM render graph maps. Creation, `bind_vm`, `client_ranges`, `lower_ranges`
+/// and the idle shrink all walk this one table, so what is mapped and what is unmapped cannot
+/// drift. The per-render state, PB scratch and discard pages, TVB, target records, TPC and USC
+/// pool are the bulk; the kick rings, descriptors and the PB graph's page list and metrics stay
+/// with the pair (`SksmRenderGraph`).
 pub(crate) const SKSM_RENDER_MAPS: [GraphMap<RendObj>; 12] = [
-    GraphMap::new(RendObj::TaKickRing, ClientPerm::Ro, ClientPerm::FwRw, false),
-    GraphMap::new(RendObj::FsKickRing, ClientPerm::Ro, ClientPerm::FwRw, false),
-    GraphMap::new(RendObj::Descriptors, ClientPerm::Ro, ClientPerm::FwRw, false),
-    GraphMap::new(RendObj::State, ClientPerm::Rw, ClientPerm::Rw, false),
-    GraphMap::new(RendObj::PbPageList, ClientPerm::Rw, ClientPerm::Rw, true),
-    GraphMap::new(RendObj::Metrics, ClientPerm::Rw, ClientPerm::Rw, false),
-    GraphMap::new(RendObj::PbScratch, ClientPerm::Rw, ClientPerm::Rw, true),
-    GraphMap::new(RendObj::PbDiscard, ClientPerm::Rw, ClientPerm::Rw, true),
-    GraphMap::new(RendObj::Tvb, ClientPerm::Rw, ClientPerm::Rw, true),
-    GraphMap::new(RendObj::TargetRec, ClientPerm::Rw, ClientPerm::Rw, false),
-    GraphMap::new(RendObj::Tpc, ClientPerm::Rw, ClientPerm::Rw, true),
-    GraphMap::new(RendObj::Pool, ClientPerm::Rw, ClientPerm::Rw, true),
+    GraphMap::retained(RendObj::TaKickRing, ClientPerm::Ro, ClientPerm::FwRw, false),
+    GraphMap::retained(RendObj::FsKickRing, ClientPerm::Ro, ClientPerm::FwRw, false),
+    GraphMap::retained(
+        RendObj::Descriptors,
+        ClientPerm::Ro,
+        ClientPerm::FwRw,
+        false,
+    ),
+    GraphMap::bulk(RendObj::State, ClientPerm::Rw, ClientPerm::Rw, false),
+    GraphMap::retained(RendObj::PbPageList, ClientPerm::Rw, ClientPerm::Rw, true),
+    GraphMap::retained(RendObj::Metrics, ClientPerm::Rw, ClientPerm::Rw, false),
+    GraphMap::bulk(RendObj::PbScratch, ClientPerm::Rw, ClientPerm::Rw, true),
+    GraphMap::bulk(RendObj::PbDiscard, ClientPerm::Rw, ClientPerm::Rw, true),
+    GraphMap::bulk(RendObj::Tvb, ClientPerm::Rw, ClientPerm::Rw, true),
+    GraphMap::bulk(RendObj::TargetRec, ClientPerm::Rw, ClientPerm::Rw, false),
+    GraphMap::bulk(RendObj::Tpc, ClientPerm::Rw, ClientPerm::Rw, true),
+    GraphMap::bulk(RendObj::Pool, ClientPerm::Rw, ClientPerm::Rw, true),
 ];
 
 /// The render graphs' compact-window slices: 32 x 32 MiB from here. Grown target objects take
@@ -577,14 +628,19 @@ impl SksmRenderLayout {
     }
 
     /// Shmem bytes a render graph allocates: PB scratch and discard, TVB, TPC (and GTP
-    /// slices) and its USC pool. The graph is pooled for the device's lifetime and charged to
-    /// the device memory budget like user BOs.
+    /// slices) and its USC pool, all of it in the graph's bulk. The bulk holds this charge against
+    /// the device memory budget, like user BOs, and gives it back when the idle shrink frees it.
     pub(crate) fn shmem_bytes(&self) -> usize {
         SKSM_PB_AUX_BYTES + self.tvb_bytes() + self.target_bytes() + self.pool().total
     }
 
     pub(crate) fn lower_ranges(&self) -> [(u64, u64); SKSM_RENDER_MAPS.len()] {
         table_ranges(&SKSM_RENDER_MAPS, self.is_m5, true, |o| self.range(o))
+    }
+
+    /// The lower-table ranges of the bulk, which the idle shrink unmaps before freeing it.
+    pub(crate) fn bulk_lower_ranges(&self) -> [(u64, u64); SKSM_RENDER_MAPS.len()] {
+        bulk_only(&SKSM_RENDER_MAPS, self.lower_ranges())
     }
 }
 
@@ -763,12 +819,28 @@ impl SksmPoolLayout {
     /// keeping the control's firmware-completed counter (`pool::COMPLETED`, +0x74) and the
     /// free-list state, as stock `write_pages` does when a compute pool's backing changes.
     fn reinstall_m5(&self, fw: &Firmware, fl_slot: u32, fl_ctrl: &FwObj, fl_state: &FwObj) {
+        let mut completed = [0u8; 8];
+        // SAFETY: `fl_ctrl` is a 16 KiB coherent DMA page; `0x74 + 8` is inside its first 0x100.
+        unsafe {
+            shim::flush_inval_range(fl_ctrl.cpu.add(0x40), 64);
+            core::ptr::copy_nonoverlapping(fl_ctrl.cpu.add(0x74), completed.as_mut_ptr(), 8);
+        }
+        self.reinstall_m5_completed(fw, fl_slot, fl_ctrl, fl_state, completed);
+    }
+
+    /// As `reinstall_m5`, with the control's firmware-completed counter set to `completed`
+    /// (little endian) and the free-list state kept.
+    fn reinstall_m5_completed(
+        &self,
+        fw: &Firmware,
+        fl_slot: u32,
+        fl_ctrl: &FwObj,
+        fl_state: &FwObj,
+        completed: [u8; 8],
+    ) {
         let freelist_gva = self.gva + Self::m5_dir_bytes() as u64;
         // SAFETY: `fl_ctrl` is a 16 KiB coherent DMA page; only its first 0x100 bytes are used.
         unsafe {
-            let mut completed = [0u8; 8];
-            shim::flush_inval_range(fl_ctrl.cpu.add(0x40), 64);
-            core::ptr::copy_nonoverlapping(fl_ctrl.cpu.add(0x74), completed.as_mut_ptr(), 8);
             let cs = core::slice::from_raw_parts_mut(fl_ctrl.cpu, 0x100);
             cmd::encode_sksm_freelist_m5(
                 cs,
@@ -798,6 +870,24 @@ impl SksmPoolLayout {
     }
 }
 
+/// The SKSM compute graph of one compute QID: its retained set and its bulk.
+///
+/// The retained set is every object firmware's install of the QID names, directly or through the
+/// queue record, and the queue state pages its descriptors name: the kick ring and descriptors,
+/// `graph` (QueueRecord, PointerBlocks, JobList, item ring), the support (stamp) page, the
+/// configuration and announcement records, the scheduler page and work storage (`ctx_state`,
+/// which the QID's QoS row also names), the preemption, usage and operand pages, the G17P queue
+/// context, and the free-list control and state. It stays allocated, at the same addresses and
+/// with its content, for the device's lifetime once created: stock keeps an installed compute
+/// queue's graph, kick ring and state pages (`g17/queue/compute.rs` `Queue`, `clear_client_state`;
+/// `g17/kick.rs` `Queue`, "An installed queue's permanent ring"), the scheduler page and work
+/// storage its record names after its owner exits (`retained_owner`; `g17/context.rs`
+/// `retain_firmware_pages`), and the free-list control and state its record names until
+/// processor stop (`g17/freelist.rs` `ComputePool`).
+///
+/// The bulk is the USC pool (`SksmComputeBulk`). The idle shrink frees it once the queue's free
+/// list was released, as stock gives an idle queue's pool pages back (`ComputePool::take_pages`),
+/// and the next checkout re-creates it (`restore_bulk`).
 pub(crate) struct SksmComputeGraph {
     fw: Arc<Firmware>,
     pub(crate) qid: u32,
@@ -824,7 +914,8 @@ pub(crate) struct SksmComputeGraph {
     context_high: Option<FwObj>,
     fl_ctrl: FwObj,
     fl_state: FwObj,
-    pool_bo: ARef<AuroraBo>,
+    /// The USC pool, `None` once the idle shrink freed it.
+    bulk: Option<SksmComputeBulk>,
     pool_gva: u64,
     pool_bytes: usize,
     /// M5: the pool a plan grew the queue to, in place of the default pool above.
@@ -848,8 +939,40 @@ pub(crate) struct SksmComputeGraph {
     pinned_vm: Option<Arc<Vm>>,
     /// While quarantined: the claim of the file whose queue left the graph there.
     quarantine_claim: Option<QuotaClaim>,
+}
+
+/// The bulk of an SKSM compute graph: its USC pool at the QID's fixed GPU VA, with the shmem
+/// charge for it.
+struct SksmComputeBulk {
+    pool_bo: ARef<AuroraBo>,
     /// `SksmComputeLayout::shmem_bytes` held against the device memory budget.
     _charge: gem::MemReservation,
+}
+
+impl SksmComputeBulk {
+    /// Charge, allocate and seed the bulk of the graph laid out at `lay`, for `create` and
+    /// `restore_bulk` alike.
+    fn new(
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        lay: &SksmComputeLayout,
+    ) -> Result<Self> {
+        /* Count the graph's shmem against the same budget as user BOs before allocating any. */
+        let charge = ddev.registration_data_with(|reg| {
+            gem::MemReservation::try_reserve(
+                &reg.mem_bytes,
+                lay.shmem_bytes() as u64,
+                reg.topo.memory_limit,
+            )
+        })?;
+        /* USC private-memory pool BO (non-contiguous shmem pages) with seeded page tables */
+        let pool = lay.pool();
+        let pool_bo = gem::create_internal_bo(ddev, pool.total, false)?;
+        pool.seed_tables(&pool_bo)?;
+        Ok(Self {
+            pool_bo,
+            _charge: charge,
+        })
+    }
 }
 
 /// Whether an SKSM compute queue's next kick names the QID's previous kick as its parent, as
@@ -1064,16 +1187,20 @@ impl SksmComputeGraph {
         self.layout().client_ranges()
     }
 
-    /// Where the pages of `obj` come from.
-    fn pages_of(&self, obj: CompObj) -> MapPages<'_> {
-        match obj {
+    /// Where the pages of `obj` come from. `EINVAL` for the pool of a shrunk graph.
+    fn pages_of(&self, obj: CompObj) -> Result<MapPages<'_>> {
+        Ok(match obj {
             CompObj::KickRing => MapPages::Pages(&self.kick_ring.pages),
             CompObj::Descriptors => MapPages::Pages(&self.descriptors.pages),
             CompObj::Preempt => MapPages::Pages(&self.preempt.pages),
             CompObj::Usage => MapPages::Pages(&self.usage.pages),
             CompObj::Operand => MapPages::Pages(&self.operand.pages),
-            CompObj::Pool => MapPages::Bo(&self.pool_bo, 0, self.pool_bytes),
-        }
+            CompObj::Pool => MapPages::Bo(
+                &self.bulk.as_ref().ok_or(EINVAL)?.pool_bo,
+                0,
+                self.pool_bytes,
+            ),
+        })
     }
 
     /// Map every entry of `SKSM_COMPUTE_MAPS` into `vm` and, at creation (`with_lower`), into
@@ -1089,9 +1216,70 @@ impl SksmComputeGraph {
                 lay.range(m.obj),
                 m.perm(self.is_m5),
                 with_lower && m.lower,
-                self.pages_of(m.obj),
+                self.pages_of(m.obj)?,
             )?;
         }
+        Ok(())
+    }
+
+    /// Map the bulk's entries of `SKSM_COMPUTE_MAPS` into the firmware lower table, as creation
+    /// does (`bind_vm` maps them into the client VM). On error the caller frees the bulk.
+    fn map_bulk_lower(&self, bound_dev: &Device<Bound>, vm: &Vm) -> Result {
+        let lay = self.layout();
+        for m in SKSM_COMPUTE_MAPS.iter().filter(|m| m.bulk && m.lower) {
+            map_graph_range(
+                vm,
+                &self.fw,
+                bound_dev,
+                lay.range(m.obj),
+                ClientPerm::None,
+                true,
+                self.pages_of(m.obj)?,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Free the bulk of a pooled graph firmware has finished with (the idle shrink): its
+    /// lower-table aliases go, with a TLBI, before its pages, then its charge goes back. A pooled
+    /// graph is unbound from every client VM, and the retained set is untouched.
+    fn free_bulk(&mut self) {
+        if self.bulk.is_some() {
+            self.fw
+                .unmap_lower_ranges(&self.layout().bulk_lower_ranges());
+            self.bulk = None;
+        }
+    }
+
+    /// Re-create the bulk of a graph the idle shrink left with its retained set, as `create`
+    /// creates it (`SksmComputeBulk::new`), and map its lower-table alias. On M5 the new pool then
+    /// goes into the QID's free-list control and page-pool row as stock re-arms an idle queue's
+    /// pool with fresh backing: the control header is rewritten for the new pages, carrying the
+    /// firmware-completed counter, the state object (the host submitted counter) is kept, and the
+    /// page-pool descriptor row is rewritten (`g17/freelist.rs` `ComputePool::rearm`,
+    /// `write_pages`; `g17/queue/compute.rs` `Queue::rearm`). On G17P, `bind_vm` encodes and
+    /// installs the free list for every owner, as `create` does. On failure the graph is left as
+    /// it was, shrunk.
+    fn restore_bulk(&mut self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, vm: &Vm) -> Result {
+        if self.bulk.is_some() {
+            return Ok(());
+        }
+        let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
+        self.bulk = Some(SksmComputeBulk::new(ddev, &self.layout())?);
+        if let Err(e) = self.map_bulk_lower(bound_dev, vm) {
+            self.free_bulk();
+            return Err(e);
+        }
+        if self.is_m5 {
+            self.layout().pool().reinstall_m5(
+                &self.fw,
+                self.fl_slot,
+                &self.fl_ctrl,
+                &self.fl_state,
+            );
+        }
+        self.fw.tlbi_fw_asids();
+        shim::dsb_sy();
         Ok(())
     }
 
@@ -1123,13 +1311,14 @@ impl SksmComputeGraph {
     /// the data pages and rewrite the pool page tables, which the previous owner could write.
     /// Fails without changing ownership if a BO cannot be mapped for the scrub.
     fn scrub_client_pages(&self) -> Result {
+        let pool_bo = &self.bulk.as_ref().ok_or(EINVAL)?.pool_bo;
         let pool = SksmPoolLayout::new(self.is_m5, false, self.pool_gva);
         scrub_bo_range(
-            &self.pool_bo,
+            pool_bo,
             pool.table_bytes,
             self.pool_bytes.saturating_sub(pool.table_bytes),
         )?;
-        pool.seed_tables(&self.pool_bo)?;
+        pool.seed_tables(pool_bo)?;
         zero_fw_obj(&self.preempt);
         zero_fw_obj(&self.usage);
         zero_fw_obj(&self.operand);
@@ -1192,6 +1381,12 @@ impl SksmComputeGraph {
     ) -> Result<KBox<Self>> {
         if let Some(mut sc) = fw.take_sksm_comp_graph(qid) {
             let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
+            /* A graph the idle shrink left with its retained set gets its bulk back first. */
+            if let Err(e) = sc.restore_bulk(ddev, vm) {
+                /* Back to the pool as it was: its retained set stays with the QID. */
+                fw.return_sksm_comp_graph(sc);
+                return Err(e);
+            }
             if let Err(e) = sc.bind_vm(bound_dev, vm) {
                 /* Half reset: never back to the pool, where every later owner of this QID would
                  * inherit it. Dropping it frees it; the next owner creates a fresh graph. */
@@ -1234,17 +1429,10 @@ impl SksmComputeGraph {
         let pool = lay.pool();
         let pool_gva = pool.gva;
 
-        /* Count the graph's shmem against the same budget as user BOs before allocating any. */
-        let charge = ddev.registration_data_with(|reg| {
-            gem::MemReservation::try_reserve(
-                &reg.mem_bytes,
-                lay.shmem_bytes() as u64,
-                reg.topo.memory_limit,
-            )
-        })?;
-
-        /* Phase 1: allocate and seed every backing object. Objects allocated with a lower-table
-         * alias remove that alias themselves when dropped. Nothing is in the client VM yet. */
+        /* Phase 1: allocate and seed every backing object, the bulk (charged first) then the
+         * retained set. Objects allocated with a lower-table alias remove that alias themselves
+         * when dropped. Nothing is in the client VM yet. */
+        let bulk = SksmComputeBulk::new(ddev, &lay)?;
         let kick_ring = fw.alloc_fw_obj_with_lower(kick_bytes as usize, kick_gva)?;
         let desc_slots = lay.desc_slots();
         let descriptors = if is_m5 {
@@ -1268,10 +1456,6 @@ impl SksmComputeGraph {
         let fl_state = fw.alloc_fw_obj(PAGE_SIZE, false)?;
         /* Compute free-list slots occupy 1..=128 as `qid + 1`; render pools occupy 129..=255. */
         let fl_slot = qid + 1;
-
-        /* USC private-memory pool BO (non-contiguous shmem pages) with seeded page tables */
-        let pool_bo = gem::create_internal_bo(ddev, pool.total, false)?;
-        pool.seed_tables(&pool_bo)?;
 
         /* Initialize WriteCombined ctx_state:
          *  +0x0000: Scheduler (16 KiB)
@@ -1351,7 +1535,7 @@ impl SksmComputeGraph {
             context_high,
             fl_ctrl,
             fl_state,
-            pool_bo,
+            bulk: Some(bulk),
             pool_gva,
             pool_bytes: pool.total,
             grown_pool: None,
@@ -1372,7 +1556,6 @@ impl SksmComputeGraph {
             quarantine_rgen: 0,
             pinned_vm: None,
             quarantine_claim: None,
-            _charge: charge,
         });
 
         /* Phase 2: map into the client VM and the lower table. */
@@ -1580,6 +1763,18 @@ impl SksmComputeGraph {
     }
 }
 
+impl PooledGraph for SksmComputeGraph {
+    fn warm(&self) -> bool {
+        self.bulk.is_some()
+    }
+    fn firmware_done(&self) -> bool {
+        self.is_drained()
+    }
+    fn shrink(&mut self) {
+        self.free_bulk();
+    }
+}
+
 impl Drop for SksmComputeGraph {
     fn drop(&mut self) {
         self.unbind_pinned_vm();
@@ -1588,6 +1783,26 @@ impl Drop for SksmComputeGraph {
     }
 }
 
+/// The SKSM render graph of one `(TA, FS)` render pair: its retained set and its bulk.
+///
+/// The retained set is every object firmware's install of the pair names, directly or through
+/// its queue records: both kick rings, the descriptors, `queues` (both QueueRecords, the
+/// PointerBlocks, the JobList and both item rings), both support (stamp) pages, the
+/// configuration and announcement records, the scheduler page and work storage (`ctx_state`,
+/// which the pair's QoS row also names), the PB graph (the pair's PB descriptor names its page
+/// list), the metrics page the PB graph names, and the free-list control and state. It stays
+/// allocated, at the same addresses and with its content, for the device's lifetime once
+/// created, and with it the pair's QIDs. Stock keeps a render ring's storage for the device's
+/// lifetime once an entry was written (`g17/kick.rs` `RenderRings`: "Written rings stay
+/// retired"), keeps a parked pair's installed addresses and last scheduler page
+/// (`g17/queue/render/parked.rs` `ParkedPair`), and keeps a render pool's control and state
+/// objects when it gives its backing back (`g17/freelist.rs` `RenderPool::vacate`).
+///
+/// The bulk is the per-render state, the PB scratch and discard pages, the TVB, the target
+/// records and TPC, and the USC pool (`SksmRenderBulk`). The idle shrink frees it once the pair's
+/// free list was released, as stock gives a vacated render pool's backing back
+/// (`RenderPool::vacate`) and drops a parked pair's per-binding memory (`ParkedPair`,
+/// `RetiredBinding`), and the next checkout re-creates it (`restore_bulk`).
 pub(crate) struct SksmRenderGraph {
     fw: Arc<Firmware>,
     pub(crate) slot_id: u32,
@@ -1623,24 +1838,20 @@ pub(crate) struct SksmRenderGraph {
     metrics_client_gva: u64,
     pb_scratch_gva: u64,
     pb_discard_gva: u64,
-    pb_aux_bo: ARef<AuroraBo>,
-    tvb_bo: ARef<AuroraBo>,
     tvb_gva: u64,
     tvb_blocks: usize,
     tvb_blk_bytes: usize,
     tvb_stride: u64,
-    state_obj: FwObj,
     state_gva: u64,
-    target_rec: FwObj,
     target_rec_gva: u64,
-    target_bo: ARef<AuroraBo>,
     target_bytes: usize,
     tpc_gva: u64,
-    /// The records and TPC object renders use: the default objects above, or grown ones.
+    /// The records and TPC object renders use: the bulk's default objects, or grown ones.
     targets: SksmTargets,
     fl_ctrl: FwObj,
     fl_state: FwObj,
-    rpool_bo: ARef<AuroraBo>,
+    /// `None` once the idle shrink freed it.
+    bulk: Option<SksmRenderBulk>,
     rpool_gva: u64,
     rpool_bytes: usize,
     ta_item_prod: u32,
@@ -1659,10 +1870,67 @@ pub(crate) struct SksmRenderGraph {
     pinned_vm: Option<Arc<Vm>>,
     /// While quarantined: the claim of the file whose queue left the graph there.
     quarantine_claim: Option<QuotaClaim>,
-    /// `SksmRenderLayout::shmem_bytes` held against the device memory budget.
-    _charge: gem::MemReservation,
     /// `ta_qid` and `fs_qid`. Last, so they go back only after every other field is dropped.
     _qids: RenderQids,
+}
+
+/// The bulk of an SKSM render graph, at the pair's fixed GPU VAs, with the shmem charge for it.
+struct SksmRenderBulk {
+    /// Per-slot deflake, TA and FS status and aux_fb (`SKSM_RENDER_SLOTS` x 0x18000).
+    state_obj: FwObj,
+    /// PB scratch, then PB discard pages.
+    pb_aux_bo: ARef<AuroraBo>,
+    tvb_bo: ARef<AuroraBo>,
+    /// Per-slot target records (`SKSM_RENDER_SLOTS` x `DEFAULT_RECORD_STRIDE`).
+    target_rec: FwObj,
+    /// TPC (and, on M5, GTP slices).
+    target_bo: ARef<AuroraBo>,
+    rpool_bo: ARef<AuroraBo>,
+    /// `SksmRenderLayout::shmem_bytes` held against the device memory budget.
+    _charge: gem::MemReservation,
+}
+
+impl SksmRenderBulk {
+    /// Charge, allocate and seed the bulk of the graph laid out at `lay`, for `create` and
+    /// `restore_bulk` alike. The state and target records objects come with their lower-table
+    /// aliases, which they remove when dropped.
+    fn new(
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        fw: &Firmware,
+        lay: &SksmRenderLayout,
+    ) -> Result<Self> {
+        /* Count the graph's shmem against the same budget as user BOs before allocating any. */
+        let charge = ddev.registration_data_with(|reg| {
+            gem::MemReservation::try_reserve(
+                &reg.mem_bytes,
+                lay.shmem_bytes() as u64,
+                reg.topo.memory_limit,
+            )
+        })?;
+        let (state_gva, state_bytes) = lay.range(RendObj::State);
+        let state_obj = fw.alloc_fw_obj_with_lower(state_bytes as usize, state_gva)?;
+        let pb_aux_bo = gem::create_internal_bo(ddev, SKSM_PB_AUX_BYTES, false)?;
+        /* TVB parameter blocks, mapped with 32 KiB guard pages in the compact window */
+        let tvb_bo = gem::create_internal_bo(ddev, lay.tvb_bytes(), false)?;
+        /* Target records for tilemap/layermeta/heapmeta, followed by TPC (+ M5 GTP slices)
+         * cleanly past them (below the TVB). */
+        let (target_gva, target_rec_bytes) = lay.range(RendObj::TargetRec);
+        let target_rec = fw.alloc_fw_obj_with_lower(target_rec_bytes as usize, target_gva)?;
+        let target_bo = gem::create_internal_bo(ddev, lay.target_bytes(), false)?;
+        /* Render USC pool with seeded page tables */
+        let rpool = lay.pool();
+        let rpool_bo = gem::create_internal_bo(ddev, rpool.total, false)?;
+        rpool.seed_tables(&rpool_bo)?;
+        Ok(Self {
+            state_obj,
+            pb_aux_bo,
+            tvb_bo,
+            target_rec,
+            target_bo,
+            rpool_bo,
+            _charge: charge,
+        })
+    }
 }
 
 /// An SKSM render graph's `(TA, FS)` QIDs, given back to the allocator when dropped.
@@ -1702,29 +1970,30 @@ impl SksmRenderGraph {
         self.layout().lower_ranges()
     }
 
-    /// Where the pages of `obj` come from.
-    fn pages_of(&self, obj: RendObj) -> MapPages<'_> {
-        match obj {
+    /// Where the pages of `obj` come from. `EINVAL` for a bulk object of a shrunk graph.
+    fn pages_of(&self, obj: RendObj) -> Result<MapPages<'_>> {
+        let bulk = || self.bulk.as_ref().ok_or(EINVAL);
+        Ok(match obj {
             RendObj::TaKickRing => MapPages::Pages(&self.ta_kick_ring.pages),
             RendObj::FsKickRing => MapPages::Pages(&self.fs_kick_ring.pages),
             RendObj::Descriptors => MapPages::Pages(&self.descriptors.pages),
-            RendObj::State => MapPages::Pages(&self.state_obj.pages),
+            RendObj::State => MapPages::Pages(&bulk()?.state_obj.pages),
             RendObj::PbPageList => {
                 MapPages::Pages(self.pb_graph.pages_slice(0x8000, self.pb_page_bytes as usize))
             }
             RendObj::Metrics => MapPages::Pages(&self.metrics.pages),
-            RendObj::PbScratch => MapPages::Bo(&self.pb_aux_bo, 0, 4 * PAGE_SIZE),
-            RendObj::PbDiscard => MapPages::Bo(&self.pb_aux_bo, 4 * PAGE_SIZE, 2 * PAGE_SIZE),
+            RendObj::PbScratch => MapPages::Bo(&bulk()?.pb_aux_bo, 0, 4 * PAGE_SIZE),
+            RendObj::PbDiscard => MapPages::Bo(&bulk()?.pb_aux_bo, 4 * PAGE_SIZE, 2 * PAGE_SIZE),
             RendObj::Tvb => MapPages::Blocks {
-                bo: &self.tvb_bo,
+                bo: &bulk()?.tvb_bo,
                 n: self.tvb_blocks,
                 blk: self.tvb_blk_bytes,
                 stride: self.tvb_stride,
             },
-            RendObj::TargetRec => MapPages::Pages(&self.target_rec.pages),
-            RendObj::Tpc => MapPages::Bo(&self.target_bo, 0, self.target_bytes),
-            RendObj::Pool => MapPages::Bo(&self.rpool_bo, 0, self.rpool_bytes),
-        }
+            RendObj::TargetRec => MapPages::Pages(&bulk()?.target_rec.pages),
+            RendObj::Tpc => MapPages::Bo(&bulk()?.target_bo, 0, self.target_bytes),
+            RendObj::Pool => MapPages::Bo(&bulk()?.rpool_bo, 0, self.rpool_bytes),
+        })
     }
 
     /// Map every entry of `SKSM_RENDER_MAPS` into `vm` and, at creation (`with_lower`), into
@@ -1740,9 +2009,87 @@ impl SksmRenderGraph {
                 lay.range(m.obj),
                 m.perm(self.is_m5),
                 with_lower && m.lower,
-                self.pages_of(m.obj),
+                self.pages_of(m.obj)?,
             )?;
         }
+        Ok(())
+    }
+
+    /// Map the bulk's entries of `SKSM_RENDER_MAPS` into the firmware lower table, as creation
+    /// does (`bind_vm` maps them into the client VM). On error the caller frees the bulk.
+    fn map_bulk_lower(&self, bound_dev: &Device<Bound>, vm: &Vm) -> Result {
+        let lay = self.layout();
+        for m in SKSM_RENDER_MAPS.iter().filter(|m| m.bulk && m.lower) {
+            map_graph_range(
+                vm,
+                &self.fw,
+                bound_dev,
+                lay.range(m.obj),
+                ClientPerm::None,
+                true,
+                self.pages_of(m.obj)?,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Free the bulk of a pooled graph firmware has finished with (the idle shrink): its
+    /// lower-table aliases go, with a TLBI, before its pages (the state and target records
+    /// objects remove their own as they drop), then its charge goes back. A pooled graph is
+    /// unbound from every client VM, its grown target objects already freed, and the retained
+    /// set is untouched.
+    fn free_bulk(&mut self) {
+        if self.bulk.is_some() {
+            self.fw
+                .unmap_lower_ranges(&self.layout().bulk_lower_ranges());
+            self.bulk = None;
+        }
+    }
+
+    /// Re-create the bulk of a graph the idle shrink left with its retained set, as `create`
+    /// creates it (`SksmRenderBulk::new`), and map its lower-table aliases. On M5 the PB
+    /// descriptor is then installed as `create` installs it, over the PB page list the pair
+    /// kept, and the new pool goes into the pair's free-list control and page-pool row as stock
+    /// repopulates a re-armed render pool: the control header is rewritten for the new pages with
+    /// the firmware-completed counter set to the host submitted counter the kept state object
+    /// holds (`g17/freelist.rs` `RenderPool::rearm`, `repopulate`). On G17P, `bind_vm` installs
+    /// the PB descriptor and the free list for every owner, as `create` does. On failure the
+    /// graph is left as it was, shrunk.
+    fn restore_bulk(&mut self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, vm: &Vm) -> Result {
+        if self.bulk.is_some() {
+            return Ok(());
+        }
+        let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
+        let lay = self.layout();
+        self.bulk = Some(SksmRenderBulk::new(ddev, &self.fw, &lay)?);
+        if let Err(e) = self.map_bulk_lower(bound_dev, vm) {
+            self.free_bulk();
+            return Err(e);
+        }
+        if self.is_m5 {
+            let (tvb_blocks, tvb_blk_bytes, _) = lay.tvb_geometry();
+            self.fw.sksm_install_pb_desc(
+                self.pb_slot,
+                self.pb_page_list_client,
+                (tvb_blocks * (tvb_blk_bytes / 0x8000)) as u32,
+            );
+            let mut submitted = [0u8; 8];
+            // SAFETY: `fl_state` is a 16 KiB coherent DMA page; the host submitted counter is
+            // its first u64, little endian.
+            unsafe {
+                shim::flush_inval_range(self.fl_state.cpu, 64);
+                core::ptr::copy_nonoverlapping(self.fl_state.cpu, submitted.as_mut_ptr(), 8);
+            }
+            lay.pool().reinstall_m5_completed(
+                &self.fw,
+                self.fl_slot,
+                &self.fl_ctrl,
+                &self.fl_state,
+                submitted,
+            );
+        }
+        self.fw.tlbi_fw_asids();
+        shim::dsb_sy();
         Ok(())
     }
 
@@ -1801,12 +2148,12 @@ impl SksmRenderGraph {
         self.targets.ensure(ddev, &self.fw, vm, layout, busy)
     }
 
-    /// GPU VA and kernel address of the records object renders use.
+    /// GPU VA and kernel address of the records object renders use: a grown one, or `bulk`'s.
     #[inline]
-    fn records_in_use(&self) -> (u64, *mut u8) {
+    fn records_in_use(&self, bulk: &SksmRenderBulk) -> (u64, *mut u8) {
         self.targets
             .records()
-            .unwrap_or((self.target_rec_gva, self.target_rec.cpu))
+            .unwrap_or((self.target_rec_gva, bulk.target_rec.cpu))
     }
 
     /// GPU VA of the TPC object renders use.
@@ -1832,16 +2179,17 @@ impl SksmRenderGraph {
     /// the PB graph, which the previous owner could write. Fails without changing ownership
     /// if a BO cannot be mapped for the scrub.
     fn scrub_client_pages(&self) -> Result {
-        scrub_bo_range(&self.pb_aux_bo, 0, SKSM_PB_AUX_BYTES)?;
-        scrub_bo_range(&self.tvb_bo, 0, self.tvb_blocks * self.tvb_blk_bytes)?;
-        scrub_bo_range(&self.target_bo, 0, self.target_bytes)?;
+        let bulk = self.bulk.as_ref().ok_or(EINVAL)?;
+        scrub_bo_range(&bulk.pb_aux_bo, 0, SKSM_PB_AUX_BYTES)?;
+        scrub_bo_range(&bulk.tvb_bo, 0, self.tvb_blocks * self.tvb_blk_bytes)?;
+        scrub_bo_range(&bulk.target_bo, 0, self.target_bytes)?;
         let rpool = SksmPoolLayout::new(self.is_m5, true, self.rpool_gva);
         scrub_bo_range(
-            &self.rpool_bo,
+            &bulk.rpool_bo,
             rpool.table_bytes,
             self.rpool_bytes.saturating_sub(rpool.table_bytes),
         )?;
-        rpool.seed_tables(&self.rpool_bo)?;
+        rpool.seed_tables(&bulk.rpool_bo)?;
         if self.is_m5 {
             /* Read-only to the client on M5: the KickEntry the next kick names as its parent
              * (TA and FS entries are both indexed by the TA queue's kick timestamp) stays as
@@ -1857,9 +2205,9 @@ impl SksmRenderGraph {
             zero_fw_obj(&self.fs_kick_ring);
         }
         zero_fw_obj(&self.descriptors);
-        zero_fw_obj(&self.state_obj);
+        zero_fw_obj(&bulk.state_obj);
         zero_fw_obj(&self.metrics);
-        zero_fw_obj(&self.target_rec);
+        zero_fw_obj(&bulk.target_rec);
 
         let mut block_gvas = [0u64; 48];
         let n = self.tvb_blocks.min(block_gvas.len());
@@ -1939,6 +2287,12 @@ impl SksmRenderGraph {
         let (slot_id, existing) = fw.checkout_sksm_render_slot()?;
         if let Some(mut sr) = existing {
             let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
+            /* A graph the idle shrink left with its retained set gets its bulk back first. */
+            if let Err(e) = sr.restore_bulk(ddev, vm) {
+                /* Back to its slot as it was: its retained set stays with the pair. */
+                fw.return_sksm_render_graph(slot_id, Some(sr));
+                return Err(e);
+            }
             if let Err(e) = sr.bind_vm(bound_dev, vm) {
                 /* Half reset: never back to the pool. Dropping it frees it and its QIDs; the
                  * slot is released empty, so the next owner creates a fresh graph. */
@@ -1991,8 +2345,8 @@ impl SksmRenderGraph {
             let (metrics_client_gva, metrics_bytes) = lay.range(RendObj::Metrics);
             let (pb_scratch_gva, _) = lay.range(RendObj::PbScratch);
             let (pb_discard_gva, _) = lay.range(RendObj::PbDiscard);
-            let (state_gva, state_bytes) = lay.range(RendObj::State);
-            let (target_gva, target_rec_bytes) = lay.range(RendObj::TargetRec);
+            let (state_gva, _) = lay.range(RendObj::State);
+            let (target_gva, _) = lay.range(RendObj::TargetRec);
             let (tvb_gva, _) = lay.range(RendObj::Tvb);
             let (ta_kick_gva, ta_kick_bytes) = lay.range(RendObj::TaKickRing);
             let (fs_kick_gva, fs_kick_bytes) = lay.range(RendObj::FsKickRing);
@@ -2000,17 +2354,10 @@ impl SksmRenderGraph {
             let rpool = lay.pool();
             let rpool_gva = rpool.gva;
 
-            /* Count the graph's shmem against the same budget as user BOs before allocating any. */
-            let charge = ddev.registration_data_with(|reg| {
-                gem::MemReservation::try_reserve(
-                    &reg.mem_bytes,
-                    lay.shmem_bytes() as u64,
-                    reg.topo.memory_limit,
-                )
-            })?;
-
-            /* Phase 1: allocate and seed every backing object. Objects allocated with a lower
-             * alias remove it themselves when dropped. Nothing is in the client VM yet. */
+            /* Phase 1: allocate and seed every backing object, the bulk (charged first) then the
+             * retained set. Objects allocated with a lower alias remove it themselves when
+             * dropped. Nothing is in the client VM yet. */
+            let bulk = SksmRenderBulk::new(ddev, &fw, &lay)?;
             let ta_kick_ring = fw.alloc_fw_obj_with_lower(ta_kick_bytes as usize, ta_kick_gva)?;
             let fs_kick_ring = fw.alloc_fw_obj_with_lower(fs_kick_bytes as usize, fs_kick_gva)?;
             let descriptors = fw.alloc_fw_obj_with_lower(desc_bytes as usize, desc_gva)?;
@@ -2020,18 +2367,13 @@ impl SksmRenderGraph {
             let records = fw.alloc_fw_obj(SKSM_RENDER_REC_SLOTS * SKSM_RENDER_REC_STRIDE, false)?;
             let ctx_state = fw.alloc_fw_obj_wc(0xc000, false)?;
 
-            /* Per-slot deflake + ta_status + fs_status + aux_fb (4 x 0x18000 = 384 KiB) */
-            let state_obj = fw.alloc_fw_obj_with_lower(state_bytes as usize, state_gva)?;
-
             /* Parameter Buffer Graph + compact aliases for page_list, metrics, scratch, discard */
             let pb_bytes: usize = if is_m5 { 0xc000 } else { 0x48000 };
             let pb_graph = fw.alloc_fw_obj(pb_bytes, true)?;
             let metrics = fw.alloc_fw_obj_with_lower(metrics_bytes as usize, metrics_client_gva)?;
-            let pb_aux_bo = gem::create_internal_bo(ddev, SKSM_PB_AUX_BYTES, false)?;
 
             /* TVB parameter blocks mapped with 32 KiB guard pages in compact window */
             let (tvb_blocks, tvb_blk_bytes, tvb_stride) = lay.tvb_geometry();
-            let tvb_bo = gem::create_internal_bo(ddev, lay.tvb_bytes(), false)?;
             let mut block_gvas = [0u64; 48];
             for (i, bva) in block_gvas.iter_mut().take(tvb_blocks).enumerate() {
                 *bva = tvb_gva + (i as u64) * tvb_stride;
@@ -2055,19 +2397,13 @@ impl SksmRenderGraph {
             }
             pb_graph.clean_all();
 
-            /* Per-slot target records (8 x 128 KiB = 1 MiB) for tilemap/layermeta/heapmeta,
-             * followed by TPC (+ M5 GTP slices) cleanly past target_rec (below tvb_gva). */
-            let target_rec = fw.alloc_fw_obj_with_lower(target_rec_bytes as usize, target_gva)?;
             let target_rec_gva = target_gva;
             let (tpc_gva, _) = lay.range(RendObj::Tpc);
             let target_bytes = lay.target_bytes();
-            let target_bo = gem::create_internal_bo(ddev, target_bytes, false)?;
 
             /* Render FreeList (slots 129..=255) in 42-bit private window */
             let fl_ctrl = fw.alloc_fw_obj(PAGE_SIZE, false)?;
             let fl_state = fw.alloc_fw_obj(PAGE_SIZE, false)?;
-            let rpool_bo = gem::create_internal_bo(ddev, rpool.total, false)?;
-            rpool.seed_tables(&rpool_bo)?;
 
             /* Initialize WriteCombined ctx_state:
              *  +0x0000: Scheduler (16 KiB)
@@ -2173,23 +2509,18 @@ impl SksmRenderGraph {
                 metrics_client_gva,
                 pb_scratch_gva,
                 pb_discard_gva,
-                pb_aux_bo,
-                tvb_bo,
                 tvb_gva,
                 tvb_blocks,
                 tvb_blk_bytes,
                 tvb_stride,
-                state_obj,
                 state_gva,
-                target_rec,
                 target_rec_gva,
-                target_bo,
                 target_bytes,
                 tpc_gva,
                 targets: SksmTargets::new(is_m5),
                 fl_ctrl,
                 fl_state,
-                rpool_bo,
+                bulk: Some(bulk),
                 rpool_gva,
                 rpool_bytes: rpool.total,
                 ta_item_prod: 0,
@@ -2207,7 +2538,6 @@ impl SksmRenderGraph {
                 quarantine_rgen: 0,
                 pinned_vm: None,
                 quarantine_claim: None,
-                _charge: charge,
                 _qids: RenderQids {
                     fw: fw.clone(),
                     ta: ta_qid,
@@ -2404,6 +2734,18 @@ impl SksmRenderGraph {
             ));
             fs_cur.wrapping_sub(self.last_target_stamp) < 0x8000_0000
         }
+    }
+}
+
+impl PooledGraph for SksmRenderGraph {
+    fn warm(&self) -> bool {
+        self.bulk.is_some()
+    }
+    fn firmware_done(&self) -> bool {
+        self.is_drained()
+    }
+    fn shrink(&mut self) {
+        self.free_bulk();
     }
 }
 
@@ -4392,6 +4734,9 @@ impl Queue {
                     sr.needs_reconfig = false;
                 }
 
+                /* A graph a queue holds always has its bulk (`checkout_or_create`). */
+                let bulk = sr.bulk.as_ref().ok_or(ENODEV)?;
+                let state_obj = &bulk.state_obj;
                 let ordinal = sr.submitted;
                 let is_first = ordinal == 0;
                 let rslot = (ordinal as usize) % SKSM_RENDER_SLOTS;
@@ -4436,9 +4781,9 @@ impl Queue {
                 let state_off = rslot * SKSM_STATE_SLOT_STRIDE;
                 let deflake_va = sr.state_gva + state_off as u64;
                 let ta_status_va = deflake_va + 0x4000;
-                let ta_usage_fw_va = sr.state_obj.gpu_va + state_off as u64 + 0x4000;
+                let ta_usage_fw_va = state_obj.gpu_va + state_off as u64 + 0x4000;
                 let fs_status_va = deflake_va + 0x8000;
-                let fs_status_fw_va = sr.state_obj.gpu_va + state_off as u64 + 0x8000;
+                let fs_status_fw_va = state_obj.gpu_va + state_off as u64 + 0x8000;
                 let aux_fb_va = deflake_va + 0xc000;
 
                 let num_clusters: u32 = self.num_clusters;
@@ -4446,24 +4791,24 @@ impl Queue {
                 /* Clear per-pass TA & FS status words, scrub 32 KiB aux_fb only on fresh/VM-switched slot, and write viewport */
                 // SAFETY: offsets lie inside `SKSM_STATE_SLOT_STRIDE` (`0x18000`) of `state_obj`.
                 unsafe {
-                    core::ptr::write_bytes(sr.state_obj.cpu.add(state_off + 0x4000), 0, 64);
-                    core::ptr::write_bytes(sr.state_obj.cpu.add(state_off + 0x8000), 0, 64);
-                    sr.state_obj.clean_range_nodsb(state_off + 0x4000, 64);
-                    sr.state_obj.clean_range_nodsb(state_off + 0x8000, 64);
+                    core::ptr::write_bytes(state_obj.cpu.add(state_off + 0x4000), 0, 64);
+                    core::ptr::write_bytes(state_obj.cpu.add(state_off + 0x8000), 0, 64);
+                    state_obj.clean_range_nodsb(state_off + 0x4000, 64);
+                    state_obj.clean_range_nodsb(state_off + 0x8000, 64);
                     if sr.aux_fb_dirty[rslot] {
-                        core::ptr::write_bytes(sr.state_obj.cpu.add(state_off + 0xc000), 0, 0x8000);
-                        sr.state_obj.clean_range_nodsb(state_off + 0xc000, 0x8000);
+                        core::ptr::write_bytes(state_obj.cpu.add(state_off + 0xc000), 0, 0x8000);
+                        state_obj.clean_range_nodsb(state_off + 0xc000, 0x8000);
                         sr.aux_fb_dirty[rslot] = false;
                     }
                     if !is_m5 {
-                        let vp = core::slice::from_raw_parts_mut(sr.state_obj.cpu.add(state_off + 0x900), 0x28);
+                        let vp = core::slice::from_raw_parts_mut(state_obj.cpu.add(state_off + 0x900), 0x28);
                         cmd::encode_sksm_viewport(vp, cmd.render.width_px.max(1), cmd.render.height_px.max(1), 0x0c00);
-                        sr.state_obj.clean_range_nodsb(state_off + 0x900, 0x40);
+                        state_obj.clean_range_nodsb(state_off + 0x900, 0x40);
                     } else if num_clusters <= 4 {
                         let vp_off = if num_clusters == 4 { 0x1000 } else { 0x9c0 };
-                        let vp = core::slice::from_raw_parts_mut(sr.state_obj.cpu.add(state_off + vp_off), 0x28);
+                        let vp = core::slice::from_raw_parts_mut(state_obj.cpu.add(state_off + vp_off), 0x28);
                         cmd::encode_sksm_viewport(vp, cmd.render.width_px.max(1), cmd.render.height_px.max(1), 0x3000);
-                        sr.state_obj.clean_range_nodsb(state_off + vp_off, 0x40);
+                        state_obj.clean_range_nodsb(state_off + vp_off, 0x40);
                     }
                 }
 
@@ -4531,7 +4876,7 @@ impl Queue {
                 let layout = render_layout.ok_or(EINVAL)?;
                 let (tilemap_va, layermeta_va, heapmeta_va) = {
                     let stride = sr.targets.stride() as usize;
-                    let (rec_gva, rec_cpu) = sr.records_in_use();
+                    let (rec_gva, rec_cpu) = sr.records_in_use(bulk);
                     let base_off = rslot * stride;
                     let base_va = rec_gva + base_off as u64;
                     let rec_used = layout.record_span() as usize;
@@ -5402,6 +5747,11 @@ impl PinnedDrop for Queue {
         Vm::note_queue_detached(&self.vm, quarantined_vm);
         if !keep_qid_quarantined {
             self.fw.free_qid(self.qid);
+        }
+        if !self.spec.is_classic() {
+            /* The graphs returned above, and any pooled compute graph of the QID freed above,
+             * can now go idle. */
+            self.fw.arm_sksm_idle_shrink(SKSM_GRAPH_IDLE_SHRINK);
         }
         drop(rend_claim);
         drop(qid_claim);

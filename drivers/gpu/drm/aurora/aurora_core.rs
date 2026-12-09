@@ -1314,21 +1314,315 @@ mod tests {
 
     #[test]
     fn test_sksm_render_checkout_prefers_warm() {
-        /* An empty pool: the lowest free slot, where the graph is then created. */
-        assert_eq!(fw::render_checkout_slot(0, 0), Some(0));
-        assert_eq!(fw::render_checkout_slot(0b0111, 0), Some(3));
+        /* `render_checkout_slot(in_use, warm, pooled)`: `warm` slots hold a warm graph, `pooled`
+         * ones any graph, warm or shrunk to its retained set. An empty pool: the lowest free slot,
+         * where the graph is then created. */
+        assert_eq!(fw::render_checkout_slot(0, 0, 0), Some(0));
+        assert_eq!(fw::render_checkout_slot(0b0111, 0, 0), Some(3));
         /* A warm graph is taken before a lower empty slot... */
-        assert_eq!(fw::render_checkout_slot(0, 1 << 5), Some(5));
-        assert_eq!(fw::render_checkout_slot(0b0001, (1 << 9) | (1 << 4)), Some(4));
+        assert_eq!(fw::render_checkout_slot(0, 1 << 5, 1 << 5), Some(5));
+        let two = (1 << 9) | (1 << 4);
+        assert_eq!(fw::render_checkout_slot(0b0001, two, two), Some(4));
         /* ...but never one in a slot in use (a slot in use holds no pooled graph; a quarantined
          * graph keeps its slot in use). */
-        assert_eq!(fw::render_checkout_slot(1 << 4, 1 << 4), Some(0));
-        /* Every slot in use: ENOSPC; the last free slot is found, warm or not. */
+        assert_eq!(fw::render_checkout_slot(1 << 4, 1 << 4, 1 << 4), Some(0));
+        /* A warm graph is taken before a lower shrunk one, and a shrunk one, whose bulk is then
+         * re-created, before a lower empty slot. */
+        assert_eq!(
+            fw::render_checkout_slot(0, 1 << 6, (1 << 2) | (1 << 6)),
+            Some(6)
+        );
+        assert_eq!(
+            fw::render_checkout_slot(1 << 6, 1 << 6, (1 << 2) | (1 << 6)),
+            Some(2)
+        );
+        assert_eq!(fw::render_checkout_slot(0b0001, 0, 1 << 3), Some(3));
+        /* Every slot in use: ENOSPC; the last free slot is found, warm, shrunk or empty. */
         let all = u32::MAX >> (u32::BITS - fw::SKSM_RENDER_GRAPH_SLOTS as u32);
-        assert_eq!(fw::render_checkout_slot(all, all), None);
+        assert_eq!(fw::render_checkout_slot(all, all, all), None);
         let last = fw::SKSM_RENDER_GRAPH_SLOTS as u32 - 1;
-        assert_eq!(fw::render_checkout_slot(all & !(1 << last), 0), Some(last));
-        assert_eq!(fw::render_checkout_slot(all & !(1 << last), 1 << last), Some(last));
+        let rest = all & !(1 << last);
+        assert_eq!(fw::render_checkout_slot(rest, 0, 0), Some(last));
+        assert_eq!(
+            fw::render_checkout_slot(rest, 1 << last, 1 << last),
+            Some(last)
+        );
+        assert_eq!(fw::render_checkout_slot(rest, 0, 1 << last), Some(last));
+    }
+
+    /// A pooled graph for the `IdlePool` tests: its retained set (a page whose address and
+    /// content must survive the shrink; dropping it counts in `kept`), its bulk (dropping it
+    /// counts in `bulk`), and whether firmware has finished with it.
+    struct TestGraph<'a> {
+        retained: KBox<TestRetained<'a>>,
+        bulk: Option<TestBulk<'a>>,
+        done: bool,
+    }
+    struct TestRetained<'a> {
+        bytes: [u8; 64],
+        drops: &'a core::sync::atomic::AtomicU32,
+    }
+    struct TestBulk<'a>(&'a core::sync::atomic::AtomicU32);
+    impl Drop for TestRetained<'_> {
+        fn drop(&mut self) {
+            self.drops
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    impl Drop for TestBulk<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    impl fw::PooledGraph for TestGraph<'_> {
+        fn warm(&self) -> bool {
+            self.bulk.is_some()
+        }
+        fn firmware_done(&self) -> bool {
+            self.done
+        }
+        fn shrink(&mut self) {
+            self.bulk = None;
+        }
+    }
+
+    #[test]
+    fn test_sksm_idle_shrink() {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        use fw::ShrinkStep::{Shrunk, Wait};
+        use kernel::time::{Delta, Instant, Monotonic};
+
+        let ms = Delta::from_millis;
+        let (kept, bulks) = (AtomicU32::new(0), AtomicU32::new(0));
+        let g = |done: bool| TestGraph {
+            retained: KBox::new(
+                TestRetained {
+                    bytes: [0; 64],
+                    drops: &kept,
+                },
+                GFP_KERNEL,
+            )
+            .unwrap(),
+            bulk: Some(TestBulk(&bulks)),
+            done,
+        };
+        let t0 = Instant::<Monotonic>::now();
+
+        /* Stock G16's idle time before its shrink. */
+        assert_eq!(fw::SKSM_GRAPH_IDLE_SHRINK, ms(5000));
+
+        /* An empty pool: nothing to free and nothing to wait for. */
+        let mut pool = fw::IdlePool::<TestGraph<'_>, 8>::new();
+        assert_eq!(pool.shrink_step(t0, 0), Wait(None));
+
+        /* Graphs go back to slots 1, 2, 4 and 6. Before the idle time nothing is freed and the
+         * shrink waits for the rest of it. */
+        for i in [1, 2, 4, 6] {
+            pool.put(i, g(true), t0);
+        }
+        assert_eq!(pool.occupied(), 0b0101_0110);
+        assert_eq!(pool.warm(), 0b0101_0110);
+        assert_eq!(pool.shrink_step(t0 + ms(3000), 0), Wait(Some(ms(2000))));
+        pool.put(7, g(true), t0 + ms(4000));
+        /* At 5 s the bulk of the graphs idle since t0 goes, one per step, all but the floor: the
+         * lowest warm one, which the next checkout takes. Slot 7, back at 4 s, has 4 s left.
+         * Every graph keeps its slot and its retained set. */
+        let t5 = t0 + ms(5000);
+        assert_eq!(pool.shrink_step(t5, 0), Shrunk(2));
+        assert_eq!(pool.shrink_step(t5, 0), Shrunk(4));
+        assert_eq!(pool.shrink_step(t5, 0), Shrunk(6));
+        assert_eq!(pool.shrink_step(t5, 0), Wait(Some(ms(4000))));
+        assert_eq!(pool.warm(), (1 << 1) | (1 << 7));
+        assert_eq!(pool.occupied(), 0b1101_0110);
+        assert_eq!(pool.shrink_step(t0 + ms(9000), 0), Shrunk(7));
+        /* The floor stays warm however long it idles, and nothing is left to wait for. */
+        assert_eq!(pool.shrink_step(t0 + ms(600_000), 0), Wait(None));
+        assert_eq!(pool.warm(), 1 << 1);
+        assert_eq!(pool.occupied(), 0b1101_0110);
+        assert_eq!(
+            fw::render_checkout_slot(0, pool.warm() as u32, pool.occupied() as u32),
+            Some(1)
+        );
+        assert_eq!(bulks.load(Ordering::Relaxed), 4);
+        assert_eq!(kept.load(Ordering::Relaxed), 0);
+
+        /* A shrunk graph a checkout takes gets its bulk back and idles from when it goes back. */
+        let mut out = pool.take(6).unwrap();
+        assert!(out.bulk.is_none());
+        out.bulk = Some(TestBulk(&bulks));
+        pool.put(6, out, t0 + ms(600_000));
+        assert_eq!(pool.shrink_step(t0 + ms(600_001), 0), Wait(Some(ms(4999))));
+        /* Teardown frees both warm graphs' bulk and every retained set. */
+        pool.clear();
+        assert_eq!(bulks.load(Ordering::Relaxed), 6);
+        assert_eq!(kept.load(Ordering::Relaxed), 5);
+
+        /* A checkout always wins over the shrink. */
+        let mut pool = fw::IdlePool::<TestGraph<'_>, 8>::new();
+        for i in [0, 1, 2] {
+            pool.put(i, g(true), t0);
+        }
+        /* A graph checked out is the queue's: no shrink step sees it again. */
+        let out = pool.take(1);
+        assert!(out.is_some());
+        /* A slot held by a checkout (a render slot in use, a compute QID a queue holds) keeps its
+         * graph warm however long it idles, and the floor is the lowest warm graph no checkout
+         * holds. */
+        let t10 = t0 + ms(10_000);
+        assert_eq!(pool.shrink_step(t10, 1 << 0), Wait(None));
+        assert_eq!(pool.warm(), (1 << 0) | (1 << 2));
+        /* Once the holder lets go, slot 0 is the floor again and slot 2 shrinks. */
+        assert_eq!(pool.shrink_step(t10, 0), Shrunk(2));
+        assert_eq!(pool.shrink_step(t10, 0), Wait(None));
+        /* The graph checked out goes back and idles from then on. */
+        if let Some(out) = out {
+            pool.put(1, out, t10);
+        }
+        assert_eq!(pool.shrink_step(t0 + ms(12_000), 0), Wait(Some(ms(3000))));
+        assert_eq!(pool.shrink_step(t0 + ms(15_000), 0), Shrunk(1));
+        assert_eq!(pool.warm(), 1 << 0);
+        assert_eq!(pool.occupied(), 0b0111);
+
+        /* A graph firmware has not finished with is never shrunk, nor waited for. */
+        pool.put(3, g(false), t0);
+        assert_eq!(pool.shrink_step(t10, 0), Wait(None));
+        assert_eq!(pool.warm(), (1 << 0) | (1 << 3));
+        pool.clear();
+        assert_eq!(bulks.load(Ordering::Relaxed), 6 + 4);
+        assert_eq!(kept.load(Ordering::Relaxed), 5 + 4);
+    }
+
+    #[test]
+    fn test_sksm_shrink_keeps_retained_set() {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        use fw::ShrinkStep::{Shrunk, Wait};
+        use kernel::time::{Delta, Instant, Monotonic};
+        use queue::{CompObj, RendObj};
+
+        /* The shrink frees exactly the bulk of a graph's map table: a compute graph's USC pool,
+         * and a render graph's per-render state, PB scratch and discard, TVB, target records,
+         * TPC and USC pool. Kick rings, descriptors, compute queue state pages, the PB page list
+         * and metrics stay with the QID or pair. */
+        for m in queue::SKSM_COMPUTE_MAPS.iter() {
+            assert_eq!(m.bulk, m.obj == CompObj::Pool);
+        }
+        for m in queue::SKSM_RENDER_MAPS.iter() {
+            let kept = matches!(
+                m.obj,
+                RendObj::TaKickRing
+                    | RendObj::FsKickRing
+                    | RendObj::Descriptors
+                    | RendObj::PbPageList
+                    | RendObj::Metrics
+            );
+            assert_eq!(m.bulk, !kept);
+        }
+        /* The lower-table ranges the shrink unmaps, and a checkout maps again, are lower-table
+         * ranges of the graph, and none of the retained set's: the PB page list's lower alias
+         * stays, and the objects with their own lower alias are not in the lower table here. */
+        for is_m5 in [false, true] {
+            let check = |lower: &[(u64, u64)], bulk: &[(u64, u64)], kept: &[(u64, u64)]| {
+                for (i, &(va, n)) in bulk.iter().enumerate() {
+                    if n != 0 {
+                        assert_eq!(lower[i], (va, n));
+                    }
+                }
+                for &(kva, kn) in kept.iter().filter(|r| r.1 != 0) {
+                    for &(va, n) in bulk.iter().filter(|r| r.1 != 0) {
+                        assert!(kva + kn <= va || va + n <= kva);
+                    }
+                }
+            };
+            for qid in 32..64u32 {
+                let lay = queue::SksmComputeLayout::new(is_m5, qid);
+                let kept: KVec<(u64, u64)> = queue::SKSM_COMPUTE_MAPS
+                    .iter()
+                    .filter(|m| !m.bulk)
+                    .map(|m| lay.range(m.obj))
+                    .fold(KVec::new(), |mut v, r| {
+                        v.push(r, GFP_KERNEL).unwrap();
+                        v
+                    });
+                assert_eq!(lay.bulk_lower_ranges(), lay.lower_ranges());
+                check(&lay.lower_ranges(), &lay.bulk_lower_ranges(), &kept);
+            }
+            for pair in 0..fw::SKSM_RENDER_GRAPH_SLOTS as u32 {
+                let lay = queue::SksmRenderLayout::new(is_m5, pair);
+                let kept: KVec<(u64, u64)> = queue::SKSM_RENDER_MAPS
+                    .iter()
+                    .filter(|m| !m.bulk)
+                    .map(|m| lay.range(m.obj))
+                    .fold(KVec::new(), |mut v, r| {
+                        v.push(r, GFP_KERNEL).unwrap();
+                        v
+                    });
+                check(&lay.lower_ranges(), &lay.bulk_lower_ranges(), &kept);
+                assert!(!lay
+                    .bulk_lower_ranges()
+                    .contains(&lay.range(RendObj::PbPageList)));
+                assert!(lay.lower_ranges().contains(&lay.range(RendObj::PbPageList)));
+            }
+        }
+
+        /* In the pool, a shrunk graph keeps its retained set, at the same address and with the
+         * same content, and the next checkout gets that same set back with a new bulk. */
+        let ms = Delta::from_millis;
+        let (kept, bulks) = (AtomicU32::new(0), AtomicU32::new(0));
+        let t0 = Instant::<Monotonic>::now();
+        let mut pool = fw::IdlePool::<TestGraph<'_>, 4>::new();
+        let mut addrs = [core::ptr::null::<TestRetained<'_>>(); 3];
+        for (i, addr) in addrs.iter_mut().enumerate() {
+            let mut bytes = [0u8; 64];
+            for (k, b) in bytes.iter_mut().enumerate() {
+                *b = (i * 64 + k) as u8;
+            }
+            let retained = KBox::new(
+                TestRetained {
+                    bytes,
+                    drops: &kept,
+                },
+                GFP_KERNEL,
+            )
+            .unwrap();
+            *addr = &*retained;
+            let graph = TestGraph {
+                retained,
+                bulk: Some(TestBulk(&bulks)),
+                done: true,
+            };
+            pool.put(i, graph, t0);
+        }
+        let t5 = t0 + ms(5000);
+        assert_eq!(pool.shrink_step(t5, 0), Shrunk(1));
+        assert_eq!(pool.shrink_step(t5, 0), Shrunk(2));
+        assert_eq!(pool.shrink_step(t5, 0), Wait(None));
+        assert_eq!(bulks.load(Ordering::Relaxed), 2);
+        assert_eq!(kept.load(Ordering::Relaxed), 0);
+        for (i, &addr) in addrs.iter().enumerate() {
+            let mut graph = pool.take(i).unwrap();
+            assert_eq!(graph.bulk.is_some(), i == 0);
+            assert!(core::ptr::eq(&*graph.retained, addr));
+            for (k, &b) in graph.retained.bytes.iter().enumerate() {
+                assert_eq!(b, (i * 64 + k) as u8);
+            }
+            /* The checkout re-creates the bulk; the retained set is what it was. */
+            if graph.bulk.is_none() {
+                graph.bulk = Some(TestBulk(&bulks));
+            }
+            assert!(core::ptr::eq(&*graph.retained, addr));
+            pool.put(i, graph, t5);
+        }
+        assert_eq!(pool.warm(), 0b0111);
+        assert_eq!(kept.load(Ordering::Relaxed), 0);
+        /* The shrink frees the bulk again, never the retained set, which goes only with the
+         * device. */
+        let t10 = t0 + ms(10_000);
+        assert_eq!(pool.shrink_step(t10, 0), Shrunk(1));
+        assert_eq!(pool.shrink_step(t10, 0), Shrunk(2));
+        assert_eq!(kept.load(Ordering::Relaxed), 0);
+        pool.clear();
+        assert_eq!(bulks.load(Ordering::Relaxed), 5);
+        assert_eq!(kept.load(Ordering::Relaxed), 3);
     }
 
     #[test]

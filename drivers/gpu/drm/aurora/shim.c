@@ -87,6 +87,10 @@ void aurora_shim_fw_free(void *handle);
 void *aurora_shim_work_alloc(void (*fn)(void *), void *ctx);
 bool aurora_shim_work_queue(void *work_ctx);
 void aurora_shim_work_destroy(void *work_ctx);
+void *aurora_shim_delayed_work_alloc(void (*fn)(void *), void *ctx);
+bool aurora_shim_delayed_work_arm(void *dwork_ctx, unsigned int delay_ms);
+void aurora_shim_delayed_work_cancel(void *dwork_ctx);
+void aurora_shim_delayed_work_destroy(void *dwork_ctx);
 void *aurora_shim_gem_vmap(struct drm_gem_object *obj, void **cookie_out);
 void aurora_shim_gem_vunmap(struct drm_gem_object *obj, void *cookie);
 void aurora_shim_clean_range(const void *addr, size_t len);
@@ -720,6 +724,68 @@ void aurora_shim_work_destroy(void *work_ctx)
 	if (!item)
 		return;
 	cancel_work_sync(&item->work);
+	kfree(item);
+}
+
+struct aurora_dwork_ctx {
+	struct delayed_work dwork;
+	void (*fn)(void *);
+	void *ctx;
+};
+
+static void aurora_dwork_trampoline(struct work_struct *w)
+{
+	struct aurora_dwork_ctx *item =
+		container_of(to_delayed_work(w), struct aurora_dwork_ctx, dwork);
+
+	item->fn(item->ctx);
+}
+
+void *aurora_shim_delayed_work_alloc(void (*fn)(void *), void *ctx)
+{
+	struct aurora_dwork_ctx *item;
+
+	if (!fn)
+		return NULL;
+	item = kzalloc(sizeof(*item), GFP_KERNEL);
+	if (!item)
+		return NULL;
+	INIT_DELAYED_WORK(&item->dwork, aurora_dwork_trampoline);
+	item->fn = fn;
+	item->ctx = ctx;
+	return item;
+}
+
+/*
+ * Run the work on system_dfl_wq after delay_ms. While it is pending this does nothing, so the
+ * earlier expiry stands. Never sleeps.
+ */
+bool aurora_shim_delayed_work_arm(void *dwork_ctx, unsigned int delay_ms)
+{
+	struct aurora_dwork_ctx *item = dwork_ctx;
+
+	if (!item)
+		return false;
+	return queue_delayed_work(system_dfl_wq, &item->dwork,
+				  msecs_to_jiffies(delay_ms));
+}
+
+/* Cancel a pending run and wait for a running one; a later arm queues it again. */
+void aurora_shim_delayed_work_cancel(void *dwork_ctx)
+{
+	struct aurora_dwork_ctx *item = dwork_ctx;
+
+	if (item)
+		cancel_delayed_work_sync(&item->dwork);
+}
+
+void aurora_shim_delayed_work_destroy(void *dwork_ctx)
+{
+	struct aurora_dwork_ctx *item = dwork_ctx;
+
+	if (!item)
+		return;
+	cancel_delayed_work_sync(&item->dwork);
 	kfree(item);
 }
 

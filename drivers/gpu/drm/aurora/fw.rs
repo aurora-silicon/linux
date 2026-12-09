@@ -170,17 +170,161 @@ const _: () = {
     assert!(sksm_render_pair_qids(SKSM_RENDER_GRAPH_SLOTS as u32 - 1).1 < MAX_QIDS);
 };
 
-/// The SKSM render pool slot a checkout takes, given the slots in use and those holding a pooled
-/// graph: the lowest free slot holding a graph, so a queue gets a warm graph whenever the pool has
-/// one, else the lowest free slot, where a graph is created. `None` when every slot is in use.
-pub(crate) const fn render_checkout_slot(in_use: u32, pooled: u32) -> Option<u32> {
+/// The SKSM render pool slot a checkout takes, given the slots in use, those holding a warm pooled
+/// graph and those holding any pooled graph (warm, or shrunk to its retained set by the idle
+/// shrink): the lowest free slot holding a warm graph, so a queue gets one whenever the pool has
+/// one; else the lowest free slot holding a shrunk graph, whose bulk is then re-created; else the
+/// lowest free slot, where a graph is created. `None` when every slot is in use.
+pub(crate) const fn render_checkout_slot(in_use: u32, warm: u32, pooled: u32) -> Option<u32> {
     let free = !in_use & (u32::MAX >> (u32::BITS - SKSM_RENDER_GRAPH_SLOTS as u32));
-    let warm = free & pooled;
-    let pick = if warm != 0 { warm } else { free };
+    let pick = if free & warm != 0 {
+        free & warm
+    } else if free & pooled != 0 {
+        free & pooled
+    } else {
+        free
+    };
     if pick == 0 {
         None
     } else {
         Some(pick.trailing_zeros())
+    }
+}
+
+/// How long a pooled SKSM graph sits unused before the idle shrink frees its bulk: drm/asahi's G16
+/// `IDLE_SHRINK_MS` (5000 ms, `g16/pools/uma_shrink.rs`), the render quiescence after which its
+/// `Shared::run_uma_shrink` (`g16/mod.rs`) gives an idle VM's render pool memory back.
+pub(crate) const SKSM_GRAPH_IDLE_SHRINK: Delta = Delta::from_millis(5000);
+
+/// A pooled SKSM graph as the idle shrink sees it: its retained set, which stays allocated for its
+/// QID or render pair for the device's lifetime, and its bulk, which the shrink frees and the next
+/// checkout re-creates (`SksmComputeGraph`, `SksmRenderGraph`).
+pub(crate) trait PooledGraph {
+    /// The graph holds its bulk.
+    fn warm(&self) -> bool;
+    /// Firmware has finished with the graph (`is_drained`).
+    fn firmware_done(&self) -> bool;
+    /// Free the bulk and keep the retained set. Never allocates.
+    fn shrink(&mut self);
+}
+
+impl<T: PooledGraph> PooledGraph for KBox<T> {
+    fn warm(&self) -> bool {
+        (**self).warm()
+    }
+    fn firmware_done(&self) -> bool {
+        (**self).firmware_done()
+    }
+    fn shrink(&mut self) {
+        (**self).shrink()
+    }
+}
+
+/// A graph back in its pool, and when it went back.
+struct Idle<G> {
+    graph: G,
+    since: Instant<Monotonic>,
+}
+
+/// A device-lifetime pool of SKSM graphs that no queue holds: at most one in each of its `N`
+/// slots (`N <= 64`), each with the time it went back.
+///
+/// The idle shrink (`shrink_step`) frees the bulk of graphs that have sat here for
+/// `SKSM_GRAPH_IDLE_SHRINK`, down to a warm floor of one graph, and leaves each one's retained set
+/// in its slot. Stock's idle shrink likewise takes a render pool down to its permanent base
+/// (`uma_shrink::BASE_PAGES`) and never to nothing, so the next render needs no allocation first.
+/// A graph is the smallest unit here, so the floor is one warm graph.
+pub(crate) struct IdlePool<G, const N: usize> {
+    slots: [Option<Idle<G>>; N],
+}
+
+/// What the idle shrink did with an `IdlePool`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ShrinkStep {
+    /// It freed the bulk of the graph in the slot named, which keeps its retained set there.
+    Shrunk(usize),
+    /// Nothing to free now. Look again after the delay, when the next warm graph above the floor
+    /// has been idle long enough; with `None`, only once another graph goes back.
+    Wait(Option<Delta>),
+}
+
+impl<G: PooledGraph, const N: usize> IdlePool<G, N> {
+    pub(crate) const fn new() -> Self {
+        const_assert!(N <= u64::BITS as usize);
+        Self {
+            slots: [const { None }; N],
+        }
+    }
+
+    /// Put `graph` into slot `i`, idle from `now`.
+    pub(crate) fn put(&mut self, i: usize, graph: G, now: Instant<Monotonic>) {
+        if let Some(slot) = self.slots.get_mut(i) {
+            *slot = Some(Idle { graph, since: now });
+        }
+    }
+
+    /// Take slot `i`'s graph out, for a checkout.
+    pub(crate) fn take(&mut self, i: usize) -> Option<G> {
+        self.slots.get_mut(i)?.take().map(|e| e.graph)
+    }
+
+    /// The slots holding a graph, warm or shrunk.
+    pub(crate) fn occupied(&self) -> u64 {
+        self.slots_where(|_| true)
+    }
+
+    /// The slots holding a warm graph.
+    pub(crate) fn warm(&self) -> u64 {
+        self.slots_where(PooledGraph::warm)
+    }
+
+    fn slots_where(&self, f: impl Fn(&G) -> bool) -> u64 {
+        let mut mask = 0u64;
+        for (i, slot) in self.slots.iter().enumerate() {
+            if slot.as_ref().is_some_and(|e| f(&e.graph)) {
+                mask |= 1u64 << i;
+            }
+        }
+        mask
+    }
+
+    /// Free every graph (device teardown).
+    pub(crate) fn clear(&mut self) {
+        for slot in self.slots.iter_mut() {
+            *slot = None;
+        }
+    }
+
+    /// The idle shrink's next step at `now`.
+    ///
+    /// Slots in `held` belong to a checkout (a render slot in use, a compute QID a queue holds),
+    /// so the shrink leaves their graphs alone: a checkout always wins over the shrink. Of the
+    /// other warm graphs, the lowest-numbered one is the warm floor and stays: for render, the
+    /// one the next checkout takes (`render_checkout_slot`). Any other warm graph idle for
+    /// `SKSM_GRAPH_IDLE_SHRINK` has its bulk freed in its slot once `firmware_done` confirms
+    /// that firmware has finished with it; one it does not confirm stays warm.
+    pub(crate) fn shrink_step(&mut self, now: Instant<Monotonic>, held: u64) -> ShrinkStep {
+        let unheld = self.warm() & !held;
+        /* Every unheld warm graph but the floor, the lowest one. */
+        let mut rest = unheld & unheld.wrapping_sub(1);
+        let mut next: Option<Delta> = None;
+        while rest != 0 {
+            let i = rest.trailing_zeros() as usize;
+            rest &= rest - 1;
+            let Some(e) = self.slots.get_mut(i).and_then(Option::as_mut) else {
+                continue;
+            };
+            let left = SKSM_GRAPH_IDLE_SHRINK - (now - e.since);
+            if left.is_negative() || left.is_zero() {
+                if e.graph.firmware_done() {
+                    e.graph.shrink();
+                    return ShrinkStep::Shrunk(i);
+                }
+            } else {
+                next = Some(next.map_or(left, |n| n.min(left)));
+            }
+        }
+        ShrinkStep::Wait(next)
     }
 }
 
@@ -275,7 +419,7 @@ struct TvbGrowQueue {
 
 struct SksmRenderGraphPool {
     in_use: u32,
-    graphs: [Option<KBox<crate::queue::SksmRenderGraph>>; SKSM_RENDER_GRAPH_SLOTS],
+    graphs: IdlePool<KBox<crate::queue::SksmRenderGraph>, SKSM_RENDER_GRAPH_SLOTS>,
 }
 
 /// Device-wide Classic 27.2 cross-VM engine activity tracker:
@@ -581,6 +725,15 @@ unsafe extern "C" fn sksm_tvb_work_cb(ctx: *mut c_void) {
     fw.run_sksm_tvb_grow();
 }
 
+unsafe extern "C" fn sksm_idle_shrink_work_cb(ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` is `&Firmware`, and `Firmware`'s drop cancels and frees this work first.
+    let fw = unsafe { &*(ctx.cast::<Firmware>()) };
+    fw.run_sksm_idle_shrink();
+}
+
 unsafe extern "C" fn rtkit_crashed_cb(
     cookie: *mut c_void,
     _crashlog: *const c_void,
@@ -861,6 +1014,8 @@ pub(crate) struct Firmware {
     classic_last_fault_addr: AtomicU64,
     classic_last_blamed_qid: AtomicI32,
     sksm_tvb_work: AtomicU64,
+    /// The idle shrink of the SKSM graph pools (`run_sksm_idle_shrink`).
+    sksm_shrink_work: AtomicU64,
     sksm_pb_token: AtomicU64,
     sksm_pblock_cpu: [AtomicU64; MAX_QIDS as usize],
     last_m5_render_diag: [AtomicU64; 10],
@@ -882,7 +1037,7 @@ pub(crate) struct Firmware {
     #[pin]
     classic_engine_track: Mutex<ClassicEngineTrack>,
     #[pin]
-    sksm_comp_graphs: Mutex<[Option<KBox<crate::queue::SksmComputeGraph>>; SKSM_COMP_GRAPH_SLOTS]>,
+    sksm_comp_graphs: Mutex<IdlePool<KBox<crate::queue::SksmComputeGraph>, SKSM_COMP_GRAPH_SLOTS>>,
     #[pin]
     sksm_render_graphs: Mutex<SksmRenderGraphPool>,
     #[pin]
@@ -1018,6 +1173,7 @@ impl Firmware {
                 classic_last_fault_addr: AtomicU64::new(0),
                 classic_last_blamed_qid: AtomicI32::new(-1),
                 sksm_tvb_work: AtomicU64::new(0),
+                sksm_shrink_work: AtomicU64::new(0),
                 sksm_pb_token: AtomicU64::new(1),
                 sksm_pblock_cpu: [const { AtomicU64::new(0) }; MAX_QIDS as usize],
                 last_m5_render_diag: [const { AtomicU64::new(0) }; 10],
@@ -1038,10 +1194,10 @@ impl Firmware {
                     pub_comps: KVec::new(),
                     pub_renders: KVec::new(),
                 }),
-                sksm_comp_graphs <- new_mutex!([const { None }; SKSM_COMP_GRAPH_SLOTS]),
+                sksm_comp_graphs <- new_mutex!(IdlePool::new()),
                 sksm_render_graphs <- new_mutex!(SksmRenderGraphPool {
                     in_use: 0,
-                    graphs: [const { None }; SKSM_RENDER_GRAPH_SLOTS],
+                    graphs: IdlePool::new(),
                 }),
                 quarantined_sksm_comp <- new_mutex!([const { None }; SKSM_COMP_GRAPH_SLOTS]),
                 quarantined_sksm_render <- new_mutex!([const { None }; SKSM_RENDER_GRAPH_SLOTS]),
@@ -1105,6 +1261,15 @@ impl Firmware {
             );
             fw.sksm_tvb_work
                 .store(w as usize as u64, Ordering::Release);
+            let sw = shim::delayed_work_alloc(
+                sksm_idle_shrink_work_cb,
+                Arc::as_ptr(&fw) as *const Firmware as *mut c_void,
+            );
+            if sw.is_null() {
+                return Err(ENOMEM);
+            }
+            fw.sksm_shrink_work
+                .store(sw as usize as u64, Ordering::Release);
             fw.boot_sksm(topo, opp, asc)?;
         }
 
@@ -4696,22 +4861,27 @@ impl Firmware {
         &self,
         qid: u32,
     ) -> Option<KBox<crate::queue::SksmComputeGraph>> {
-        let idx = qid.checked_sub(32)? as usize;
-        if idx < SKSM_COMP_GRAPH_SLOTS {
-            self.sksm_comp_graphs.lock()[idx].take()
-        } else {
-            None
+        let idx = qid.checked_sub(SKSM_COMP_QID_BASE)? as usize;
+        self.sksm_comp_graphs.lock().take(idx)
+    }
+
+    /// Return an idle SKSM Compute graph to the device-lifetime pool without freeing its FW VAs,
+    /// noting when it went idle for the idle shrink.
+    pub(crate) fn return_sksm_comp_graph(&self, g: KBox<crate::queue::SksmComputeGraph>) {
+        if let Some(idx) = g.qid.checked_sub(SKSM_COMP_QID_BASE) {
+            let i = idx as usize;
+            if i < SKSM_COMP_GRAPH_SLOTS {
+                self.sksm_comp_graphs.lock().put(i, g, Instant::now());
+            }
         }
     }
 
-    /// Return an idle SKSM Compute graph to the device-lifetime pool without freeing its FW VAs.
-    pub(crate) fn return_sksm_comp_graph(&self, g: KBox<crate::queue::SksmComputeGraph>) {
-        if let Some(idx) = g.qid.checked_sub(32) {
-            let i = idx as usize;
-            if i < SKSM_COMP_GRAPH_SLOTS {
-                self.sksm_comp_graphs.lock()[i] = Some(g);
-            }
-        }
+    /// Slots of the compute graph pool whose QID a queue holds (`alloc_qid`): that queue is the
+    /// only one that can check the graph out.
+    fn sksm_comp_qids_held(&self) -> u64 {
+        const_assert!(SKSM_COMP_QID_BASE as usize + SKSM_COMP_GRAPH_SLOTS <= u64::BITS as usize);
+        let word = self.qids.lock().bitmap[0];
+        (word >> SKSM_COMP_QID_BASE) & (u64::MAX >> (u64::BITS as usize - SKSM_COMP_GRAPH_SLOTS))
     }
 
     /// Reclaim quarantined SKSM compute/render graphs whose firmware contexts have
@@ -4743,21 +4913,18 @@ impl Firmware {
     }
 
     /// Reserve a device-lifetime SKSM Render graph pool slot (`render_checkout_slot`), returning
-    /// the warm graph it holds, if any.
+    /// the graph it holds, if any: warm, or shrunk to its retained set by the idle shrink.
     pub(crate) fn checkout_sksm_render_slot(
         &self,
     ) -> Result<(u32, Option<KBox<crate::queue::SksmRenderGraph>>)> {
         self.reclaim_quarantined_sksm();
         let mut pool = self.sksm_render_graphs.lock();
-        let mut pooled = 0u32;
-        for (id, g) in pool.graphs.iter().enumerate() {
-            if g.is_some() {
-                pooled |= 1u32 << id;
-            }
-        }
-        let id = render_checkout_slot(pool.in_use, pooled).ok_or(ENOSPC)?;
+        /* `SKSM_RENDER_GRAPH_SLOTS <= u32::BITS`: every occupied slot fits in a `u32`. */
+        let warm = pool.graphs.warm() as u32;
+        let pooled = pool.graphs.occupied() as u32;
+        let id = render_checkout_slot(pool.in_use, warm, pooled).ok_or(ENOSPC)?;
         pool.in_use |= 1u32 << id;
-        Ok((id, pool.graphs[id as usize].take()))
+        Ok((id, pool.graphs.take(id as usize)))
     }
 
     /// Reserve `bytes` of GPU VA in the grown-target arena for a render graph's records or TPC
@@ -4781,7 +4948,8 @@ impl Firmware {
         self.sksm_target_arena.lock().largest_free()
     }
 
-    /// Return a SKSM Render graph (or release an unused slot on error/fault) to the pool.
+    /// Return a SKSM Render graph (or release an unused slot on error/fault) to the pool, noting
+    /// when it went idle for the idle shrink.
     pub(crate) fn return_sksm_render_graph(
         &self,
         slot_id: u32,
@@ -4791,9 +4959,77 @@ impl Firmware {
         if id < SKSM_RENDER_GRAPH_SLOTS {
             let mut pool = self.sksm_render_graphs.lock();
             if let Some(graph) = g {
-                pool.graphs[id] = Some(graph);
+                pool.graphs.put(id, graph, Instant::now());
             }
             pool.in_use &= !(1u32 << id);
+        }
+    }
+
+    /// Run the idle shrink after `delay`, or at its earlier expiry while it is armed (that run
+    /// then re-arms for what is left). Never sleeps.
+    pub(crate) fn arm_sksm_idle_shrink(&self, delay: Delta) {
+        let ms = delay.as_millis_ceil().clamp(1, i64::from(u32::MAX)) as u32;
+        shim::delayed_work_arm(self.sksm_shrink_work(), ms);
+    }
+
+    fn sksm_shrink_work(&self) -> *mut shim::DelayedWorkCtx {
+        self.sksm_shrink_work.load(Ordering::Acquire) as usize as *mut shim::DelayedWorkCtx
+    }
+
+    /// Free the bulk of the pooled SKSM graphs left idle for `SKSM_GRAPH_IDLE_SHRINK`, down to a
+    /// warm floor of one compute and one render graph (`IdlePool::shrink_step`), then re-arm for
+    /// the next graph still counting down; a queue dropped later arms it for the rest. Runs from
+    /// `sksm_shrink_work` on `system_dfl_wq`, in process context, under no spinlock.
+    ///
+    /// A graph is in a pool only once firmware is done with it: drained, with its scheduler state
+    /// and free list released (`SchedulerStateRelease`, `FreeListRelease`) if it ran anything,
+    /// and unbound from its client VM (any grown target objects or compute pool freed with it).
+    /// Stock gives an idle queue's pool backing back after the same release and keeps the rest
+    /// (`g17/freelist.rs` `ComputePool::take_pages`, `RenderPool::vacate`). The shrink frees a
+    /// graph's bulk only (`SksmComputeGraph::shrink`, `SksmRenderGraph::shrink`): the lower-table
+    /// aliases go, with a TLBI, before the pages, then the budget charge goes back. The retained
+    /// set, which firmware's install of the graph's QID or pair names, stays in the slot with its
+    /// PointerBlocks registered. Each step holds the pool lock, so a checkout of that slot waits
+    /// for it and then gets the graph, retained set and all. Graphs of quarantined queues are
+    /// never in a pool (their QIDs and render slots stay held).
+    fn run_sksm_idle_shrink(&self) {
+        let mut next = loop {
+            if self.shutdown_done.load(Ordering::Acquire) || !self.is_healthy() {
+                return;
+            }
+            /* Each step runs outside a recovery (the kick gate): a recovery restarts the
+             * firmware's installed queues, and the step changes the lower table under one. */
+            let Ok(_gate) = self.enter_kick_gate() else {
+                return;
+            };
+            let mut pool = self.sksm_comp_graphs.lock();
+            let held = self.sksm_comp_qids_held();
+            match pool.shrink_step(Instant::now(), held) {
+                ShrinkStep::Shrunk(_) => {}
+                ShrinkStep::Wait(w) => break w,
+            }
+        };
+        loop {
+            if self.shutdown_done.load(Ordering::Acquire) || !self.is_healthy() {
+                return;
+            }
+            let Ok(_gate) = self.enter_kick_gate() else {
+                return;
+            };
+            let mut pool = self.sksm_render_graphs.lock();
+            let held = u64::from(pool.in_use);
+            match pool.graphs.shrink_step(Instant::now(), held) {
+                ShrinkStep::Shrunk(_) => {}
+                ShrinkStep::Wait(w) => {
+                    if let Some(w) = w {
+                        next = Some(next.map_or(w, |n| n.min(w)));
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some(delay) = next {
+            self.arm_sksm_idle_shrink(delay);
         }
     }
 
@@ -5255,6 +5491,9 @@ impl Firmware {
         shim::work_destroy(work);
         let tvb_work = self.sksm_tvb_work.swap(0, Ordering::AcqRel) as usize as *mut shim::WorkCtx;
         shim::work_destroy(tvb_work);
+        /* A queue dropped later may arm the shrink again; it then finds `shutdown_done` set.
+         * `Firmware`'s drop frees the work item. */
+        shim::delayed_work_cancel(self.sksm_shrink_work());
         self.abort_all_slots(ENODEV);
         self.release_m5_gating_hold();
 
@@ -5393,17 +5632,10 @@ impl Firmware {
         for slot in self.sksm_pblock_cpu.iter() {
             slot.store(0, Ordering::Release);
         }
-        {
-            let mut cg = self.sksm_comp_graphs.lock();
-            for slot in cg.iter_mut() {
-                let _ = slot.take();
-            }
-        }
+        self.sksm_comp_graphs.lock().clear();
         {
             let mut rg = self.sksm_render_graphs.lock();
-            for slot in rg.graphs.iter_mut() {
-                let _ = slot.take();
-            }
+            rg.graphs.clear();
             rg.in_use = 0;
         }
         {
@@ -5461,5 +5693,8 @@ impl Firmware {
 impl PinnedDrop for Firmware {
     fn drop(self: Pin<&mut Self>) {
         self.shutdown();
+        /* No queue is left to arm the idle shrink: free its work item. */
+        let sw = self.sksm_shrink_work.swap(0, Ordering::AcqRel);
+        shim::delayed_work_destroy(sw as usize as *mut shim::DelayedWorkCtx);
     }
 }
