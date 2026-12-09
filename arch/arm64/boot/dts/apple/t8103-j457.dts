@@ -108,6 +108,8 @@
 	apple,chassis-name = "J457";
 	apple,machine-kind = "iMac";
 	apple,no-beamforming;
+	apple,hpai-indicator = <&dcp>;
+	apple,lpai-indicator = <&dcp>;
 };
 
 / {

@@ -42,6 +42,7 @@
 //! Copyright (C) 2026 The Aurora Silicon Contributors
 
 use core::{
+    ffi::c_void,
     mem,
     ptr,
     slice, //
@@ -99,7 +100,19 @@ use kernel::{
     }, //
 };
 
+use crate::aop_capture_gate::CaptureGate;
 use crate::aop_lid::MicLid;
+
+unsafe extern "C" {
+    fn apple_aop_lpai_indicator_set(dev: *mut c_void, on: bool) -> i32;
+    fn apple_aop_hpai_indicator_set(dev: *mut c_void, on: bool) -> i32;
+    fn apple_aop_lpai_pcm_owner(dev: *mut c_void, pcm: *mut c_void) -> i32;
+    fn apple_aop_hpai_pcm_owner(dev: *mut c_void, pcm: *mut c_void) -> i32;
+}
+
+/// Marks a capture PCM of the unregistered card as shown by the kernel's
+/// indicator when its microphone's gate is wired (aop-capture-indicator.c).
+type PcmOwner = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
 
 const EPIC_SUBTYPE_WRAPPED_CALL: u16 = 0x20;
 const EPIC_SUBTYPE_PRODUCER_REPORT: u16 = 0x20;
@@ -501,6 +514,9 @@ struct SndSocT8140AopData {
     spkr_want_run: AtomicFlag,
     /// A microphone-array stream has been triggered and not yet stopped.
     hpai_want_run: AtomicFlag,
+    /// The microphones' admission through the display indicator.
+    lpai_gate: CaptureGate,
+    hpai_gate: CaptureGate,
     /// The array's rail (ADT function-input_power_enable), held while its
     /// service runs.
     #[pin]
@@ -760,6 +776,16 @@ impl SndSocT8140AopData {
         Ok(())
     }
 
+    /// Retries the `idle` a failed [`Self::lpai_run_put`] left undone,
+    /// returning whether lpai is idle now.
+    fn lpai_idle(&self) -> bool {
+        let mut run = self.lpai_run.lock();
+        if run.running && run.users == 0 && self.set_power(POWER_STATE_IDLE).is_ok() {
+            run.running = false;
+        }
+        !run.running
+    }
+
     // ---- the back-end services ----
 
     /// Property 202 with the service's sequence and a 24 MHz timestamp;
@@ -987,6 +1013,9 @@ impl SndSocT8140AopData {
         if !self.hpai_want_run.load(Relaxed) || self.hpai.running.load(Relaxed) {
             return Ok(());
         }
+        if !self.hpai_gate.admitted() {
+            return Err(EPERM);
+        }
         // As macOS does: the rail, then the stream. A failed start drops it again.
         let supply = Regulator::<regulator::Enabled>::get(&self.dev, c"mic")?;
         self.service_run(&self.hpai)?;
@@ -1003,11 +1032,31 @@ impl SndSocT8140AopData {
         unsafe { bindings::flush_work(Work::raw_get(&self.hpai_start_work)) };
     }
 
+    /// `pw0 ` if running.  Unlike [`Self::service_stop`], a failed stop
+    /// leaves the service marked running, so the indicator stays.
+    fn hpai_stop(&self) -> bool {
+        if !self.hpai.running.load(Relaxed) {
+            return true;
+        }
+        match self.service_set_power(&self.hpai, SPKR_POWER_STATE_PW0) {
+            Ok(()) => {
+                self.hpai.running.store(false, Relaxed);
+                true
+            }
+            Err(e) => {
+                dev_err!(self.dev, "hpai: pw0 failed: {:?}\n", e);
+                false
+            }
+        }
+    }
+
     fn hpai_shutdown(&self) {
         self.flush_hpai_start();
+        let stopped = self.hpai_stop();
         self.service_shutdown(&self.hpai, &self.hpai_domains());
         // As macOS does: the stream's stop, then the rail.
         *self.hpai_supply.lock() = None;
+        self.hpai_gate.release(&self.dev, stopped);
     }
 
     // ---- internal speakers: the spkr service on LEAP TX0 (leap-ns ADMAC
@@ -1086,13 +1135,18 @@ impl SndSocT8140AopData {
     /// the sleep. Each one's next prepare or start asks for it again.
     fn sleep_stop(&self) {
         if self.powered.xchg(false, Relaxed) {
-            if let Err(e) = self.lpai_run_put() {
+            let stopped = self.lpai_run_put();
+            if let Err(e) = &stopped {
                 dev_err!(self.dev, "unable to return lpai to idle: {:?}\n", e);
             }
+            self.lpai_gate.release(&self.dev, stopped.is_ok());
         }
         self.flush_hpai_start();
-        self.service_stop(&self.hpai);
+        // Not service_stop(): a failed `pw0 ` must leave the array marked
+        // running, so its next prepare retries the stop before readmission.
+        let stopped = self.hpai_stop();
         *self.hpai_supply.lock() = None;
+        self.hpai_gate.release(&self.dev, stopped);
         if let Err(e) = self.spkr_prepare() {
             dev_err!(self.dev, "spkr: stop failed: {:?}\n", e);
         }
@@ -1345,7 +1399,9 @@ unsafe extern "C" fn lpai_pcm_close(substream: *mut bindings::snd_pcm_substream)
         st.substream = ptr::null_mut();
     }
     if data.powered.xchg(false, Relaxed) {
-        if let Err(e) = data.lpai_run_put() {
+        let stopped = data.lpai_run_put();
+        data.lpai_gate.release(&data.dev, stopped.is_ok());
+        if let Err(e) = stopped {
             dev_err!(data.dev, "unable to return lpai to idle\n");
             return e.to_errno();
         }
@@ -1372,8 +1428,13 @@ unsafe extern "C" fn lpai_pcm_prepare(substream: *mut bindings::snd_pcm_substrea
         data.hw_ptr_frames.store(0, Release);
     }
     if !data.powered.load(Relaxed) {
+        // Refused: the stream stays set up and trigger START refuses it.
+        if !data.lpai_gate.admit_at_prepare(&data.dev, || data.lpai_idle()) {
+            return 0;
+        }
         if let Err(e) = data.lpai_run_get() {
             dev_err!(data.dev, "unable to run lpai\n");
+            data.lpai_gate.release(&data.dev, true);
             return e.to_errno();
         }
         data.powered.store(true, Relaxed);
@@ -1396,6 +1457,9 @@ unsafe extern "C" fn lpai_pcm_trigger(
     let data = unsafe { pcm_data(substream) };
     match cmd as u32 {
         bindings::SNDRV_PCM_TRIGGER_START | bindings::SNDRV_PCM_TRIGGER_RESUME => {
+            if !data.lpai_gate.admitted() {
+                return EPERM.to_errno();
+            }
             data.running.store(true, Relaxed);
             0
         }
@@ -1499,15 +1563,32 @@ unsafe extern "C" fn hpai_pcm_close(substream: *mut bindings::snd_pcm_substream)
     ret
 }
 
-/// Nothing to arm before the trigger: the dmaengine runtime was set up at
-/// open, and the DMA start followed by the queued firmware run belong to
-/// trigger.  ALSA calls the prepare op unconditionally, so it must exist:
-/// without it the first hpai prepare jumped to address 0.
+/// The trigger commands that let the stream move samples.
+fn starts(cmd: i32) -> bool {
+    matches!(
+        cmd as u32,
+        bindings::SNDRV_PCM_TRIGGER_START
+            | bindings::SNDRV_PCM_TRIGGER_RESUME
+            | bindings::SNDRV_PCM_TRIGGER_PAUSE_RELEASE
+    )
+}
+
+/// Admission through the display indicator, which may sleep: the dmaengine
+/// runtime was set up at open, and the DMA start followed by the queued
+/// firmware run belong to trigger.  (ALSA calls the prepare op
+/// unconditionally, so it must exist: without it the first hpai prepare
+/// jumped to address 0.)
 ///
 /// # Safety
 ///
-/// Called by ALSA with a live substream of this card's PCM.
-unsafe extern "C" fn hpai_pcm_prepare(_substream: *mut bindings::snd_pcm_substream) -> i32 {
+/// Called by ALSA with a live substream of this card's PCM, whose private
+/// data is the driver's `Arc`.
+unsafe extern "C" fn hpai_pcm_prepare(substream: *mut bindings::snd_pcm_substream) -> i32 {
+    // SAFETY: ALSA calls this op with a live substream of the HPAI PCM.
+    let data = unsafe { pcm_data(substream) };
+    // The array runs only after its first trigger START: admit it first.  A
+    // refusal leaves the stream set up; trigger START refuses it.
+    data.hpai_gate.admit_at_prepare(&data.dev, || data.hpai_stop());
     0
 }
 
@@ -1524,6 +1605,9 @@ unsafe extern "C" fn hpai_pcm_trigger(
 ) -> i32 {
     // SAFETY: ALSA calls this op with a live substream of the HPAI PCM.
     let data = unsafe { pcm_data(substream) };
+    if starts(cmd) && !data.hpai_gate.admitted() {
+        return EPERM.to_errno();
+    }
     // SAFETY: the substream is live and its dmaengine runtime was set up by
     // `snd_dmaengine_pcm_open` in `hpai_pcm_open`.
     let ret = unsafe { bindings::snd_dmaengine_pcm_trigger(substream, cmd) };
@@ -2791,8 +2875,20 @@ impl SndSocT8140AopDriver {
             return Err(e);
         }
 
-        this.new_pcm(0, c"lpai", c"Low-Power Microphone", &Self::LPAI_OPS)?;
-        this.new_pcm(1, c"hpai", c"High-Quality Microphone", &Self::HPAI_OPS)?;
+        this.new_pcm(
+            0,
+            c"lpai",
+            c"Low-Power Microphone",
+            &Self::LPAI_OPS,
+            apple_aop_lpai_pcm_owner,
+        )?;
+        this.new_pcm(
+            1,
+            c"hpai",
+            c"High-Quality Microphone",
+            &Self::HPAI_OPS,
+            apple_aop_hpai_pcm_owner,
+        )?;
 
         // Both microphones' jack: unplugged while a lid is closed.
         data.mic.attach(&data.dev, this.card)?;
@@ -2832,6 +2928,7 @@ impl SndSocT8140AopDriver {
         id: &'static core::ffi::CStr,
         name: &'static core::ffi::CStr,
         ops: &'static bindings::snd_pcm_ops,
+        owner: PcmOwner,
     ) -> Result<()> {
         let mut pcm = ptr::null_mut();
         // SAFETY: `card` was created by `snd_card_new`; `pcm` receives the new PCM.
@@ -2840,6 +2937,16 @@ impl SndSocT8140AopDriver {
         if ret < 0 {
             dev_err!(self.data.dev, "unable to allocate PCM {}\n", device);
             return Err(Error::from_errno(ret));
+        }
+        // SAFETY: the card is not registered yet and `pcm` is live.
+        let ret = unsafe { owner(self.data.dev.as_raw().cast(), pcm.cast()) };
+        if ret < 0 {
+            dev_warn!(
+                self.data.dev,
+                "PCM {}: indicator ownership not advertised: {}\n",
+                device,
+                ret
+            );
         }
         // SAFETY: `pcm` was created by `snd_pcm_new` above; the ops are static and the private
         // data is an `Arc` released by `pcm_free_private`.
@@ -3032,6 +3139,8 @@ impl SndSocT8140AopDriver {
                 pd_rx0,
                 spkr_want_run: AtomicFlag::new(false),
                 hpai_want_run: AtomicFlag::new(false),
+                lpai_gate: CaptureGate::new("lpai", apple_aop_lpai_indicator_set),
+                hpai_gate: CaptureGate::new("hpai", apple_aop_hpai_indicator_set),
                 hpai_supply <- new_mutex!(None),
                 spkr_volume: Atomic::new(SPKR_VOLUME_MAX),
                 spkr_full_scale: AtomicFlag::new(false),

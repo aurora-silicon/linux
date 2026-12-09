@@ -33,7 +33,7 @@
 //!
 //! Copyright (C) 2026 The Aurora Silicon Contributors
 
-use core::{mem, ptr, slice};
+use core::{ffi::c_void, mem, ptr, slice};
 
 use kernel::{
     bindings,
@@ -51,7 +51,13 @@ use kernel::{
         SpinLock, //
     },
     types::ForeignOwnable,
+    workqueue::{self, impl_has_work, new_work, Work, WorkItem},
 };
+
+unsafe extern "C" {
+    fn apple_aop_lpai_indicator_set(dev: *mut c_void, on: bool) -> i32;
+    fn apple_aop_lpai_pcm_owner(dev: *mut c_void, pcm: *mut c_void) -> i32;
+}
 
 const EPIC_SUBTYPE_WRAPPED_CALL: u16 = 0x20;
 /// The audio service's report that carries low-power microphone samples.
@@ -576,6 +582,13 @@ pub(crate) struct LpaiCapture {
     sequence: Atomic<u32>,
     /// The PCM holds `runn`.
     powered: AtomicFlag,
+    indicator_held: AtomicFlag,
+    stop_pending: AtomicFlag,
+    #[pin]
+    stop_work: Work<Self>,
+    /// Closes work submission before detach flushes it.
+    #[pin]
+    stop_enabled: SpinLock<bool>,
     /// The stream is triggered (set and cleared under the ALSA stream lock,
     /// read by the report path).
     running: AtomicFlag,
@@ -583,11 +596,28 @@ pub(crate) struct LpaiCapture {
     /// buffer, loaded with acquire by the pointer callback.
     hw_ptr_frames: Atomic<u32>,
     warnings: [AtomicFlag; WARN_COUNT],
-    /// Serializes power requests and their read-back.
+    /// Serializes indicator ownership and the firmware power commands.
     #[pin]
     power: Mutex<()>,
     #[pin]
     stream: SpinLock<StreamState>,
+}
+
+impl_has_work! {
+    impl HasWork<Self> for LpaiCapture { self.stop_work }
+}
+
+impl WorkItem for LpaiCapture {
+    type Pointer = Arc<Self>;
+
+    fn run(this: Arc<Self>) {
+        let _power = this.power.lock();
+        if this.stop_pending.load(Acquire) {
+            if let Err(err) = this.stop_gated_capture() {
+                dev_err!(this.dev, "lpai: indicator held after stop failed: {:?}\n", err);
+            }
+        }
+    }
 }
 
 impl LpaiCapture {
@@ -780,6 +810,10 @@ impl LpaiCapture {
                 power_dev_id,
                 sequence: Atomic::new(0),
                 powered: AtomicFlag::new(false),
+                indicator_held: AtomicFlag::new(false),
+                stop_pending: AtomicFlag::new(false),
+                stop_work <- new_work!("LpaiCapture::stop_work"),
+                stop_enabled <- new_spinlock!(true),
                 running: AtomicFlag::new(false),
                 hw_ptr_frames: Atomic::new(0),
                 warnings: [const { AtomicFlag::new(false) }; WARN_COUNT],
@@ -802,12 +836,38 @@ impl LpaiCapture {
 
     /// Stops report delivery; returns once no report callback runs.
     pub(crate) fn detach(&self) {
+        *self.stop_enabled.lock() = false;
         self.running.store(false, Relaxed);
         self.adata.remove_report_listener(&self.service, self.subtype);
+        // SAFETY: self owns the work item. New submissions are disabled.
+        unsafe { bindings::flush_work(Work::raw_get(&self.stop_work)) };
+        let _power = self.power.lock();
+        if let Err(err) = self.stop_gated_capture() {
+            dev_err!(self.dev, "lpai: indicator held after detach stop failed: {:?}\n", err);
+        }
+    }
+
+    // Caller holds power. A refused idle keeps ownership and blocks restarts.
+    fn stop_gated_capture(&self) -> Result<()> {
+        if !self.indicator_held.load(Relaxed) {
+            self.stop_pending.store(false, Release);
+            return Ok(());
+        }
+        self.powered.store(false, Release);
+        // A final reader of the old running flag may still be copying a report.
+        drop(self.stream.lock());
+        self.set_power(POWER_STATE_IDLE)?;
+        // SAFETY: self owns the device reference, and power serializes the lease.
+        let ret = unsafe { apple_aop_lpai_indicator_set(self.dev.as_raw().cast(), false) };
+        if ret < 0 {
+            return Err(Error::from_errno(ret));
+        }
+        self.indicator_held.store(false, Release);
+        self.stop_pending.store(false, Release);
+        Ok(())
     }
 
     fn set_power(&self, state: u32) -> Result<()> {
-        let _guard = self.power.lock();
         let sequence = self.sequence.fetch_add(1, Relaxed).wrapping_add(1);
         let req = PowerRequest {
             dev_id: self.power_dev_id,
@@ -847,6 +907,11 @@ impl LpaiCapture {
         if ret < 0 {
             dev_err!(self.dev, "unable to allocate the low-power PCM\n");
             return Err(Error::from_errno(ret));
+        }
+        // SAFETY: `card` is not registered yet and `pcm` is live.
+        let ret = unsafe { apple_aop_lpai_pcm_owner(self.dev.as_raw().cast(), pcm.cast()) };
+        if ret < 0 {
+            dev_warn!(self.dev, "lpai: indicator ownership not advertised: {}\n", ret);
         }
         // SAFETY: `pcm` was created above; the ops are static and the private
         // data is an `Arc` released by `pcm_free_private`.  A vmalloc buffer
@@ -1089,6 +1154,10 @@ unsafe extern "C" fn pcm_close(substream: *mut bindings::snd_pcm_substream) -> i
     let data = unsafe { pcm_data(substream) };
     data.running.store(false, Relaxed);
     data.stream.lock().substream = ptr::null_mut();
+    let _power = data.power.lock();
+    if data.indicator_held.load(Relaxed) {
+        return data.stop_gated_capture().map_or_else(|err| err.to_errno(), |()| 0);
+    }
     if data.powered.xchg(false, Relaxed) {
         if let Err(e) = data.set_power(POWER_STATE_IDLE) {
             return e.to_errno();
@@ -1112,29 +1181,59 @@ unsafe extern "C" fn pcm_prepare(substream: *mut bindings::snd_pcm_substream) ->
         st.copied = None;
         data.hw_ptr_frames.store(0, Release);
     }
-    if !data.powered.load(Relaxed) {
-        if let Err(e) = data.set_power(POWER_STATE_RUN) {
-            // Leave the firmware idle when its answer was a refusal or a
-            // state other than `runn`.
-            let _ = data.set_power(POWER_STATE_IDLE);
-            return e.to_errno();
+    let _power = data.power.lock();
+    if !*data.stop_enabled.lock() {
+        return ENODEV.to_errno();
+    }
+    if data.stop_pending.load(Acquire) || !data.powered.load(Acquire) {
+        if let Err(err) = data.stop_gated_capture() {
+            return err.to_errno();
         }
-        data.powered.store(true, Relaxed);
+
+        // SAFETY: the PCM holds the live device and this is a sleepable ALSA op.
+        let gate = unsafe { apple_aop_lpai_indicator_set(data.dev.as_raw().cast(), true) };
+        if gate < 0 {
+            // The stream stays set up, so a client that prepares it while the
+            // panel is off keeps the device: trigger START refuses it (EPERM)
+            // until a prepare after the panel is back gets the present.
+            dev_warn!(data.dev, "lpai: capture refused by display indicator: {}\n", gate);
+            return 0;
+        }
+        data.indicator_held.store(gate == 0, Release);
+
+        if let Err(err) = data.set_power(POWER_STATE_RUN) {
+            if gate == 0 {
+                let _ = data.stop_gated_capture();
+            } else {
+                let _ = data.set_power(POWER_STATE_IDLE);
+            }
+            return err.to_errno();
+        }
+        data.powered.store(true, Release);
     }
     0
 }
 
-/// Called with the ALSA stream lock held: only the run flag changes here.
+/// Called with the ALSA stream lock held. Firmware power changes may sleep.
 unsafe extern "C" fn pcm_trigger(substream: *mut bindings::snd_pcm_substream, cmd: i32) -> i32 {
     // SAFETY: ALSA calls this op with a live substream of the PCM.
     let data = unsafe { pcm_data(substream) };
     match cmd as u32 {
         bindings::SNDRV_PCM_TRIGGER_START | bindings::SNDRV_PCM_TRIGGER_RESUME => {
+            let enabled = data.stop_enabled.lock();
+            if !*enabled || data.stop_pending.load(Acquire) || !data.powered.load(Acquire) {
+                return EPERM.to_errno();
+            }
             data.running.store(true, Relaxed);
             0
         }
         bindings::SNDRV_PCM_TRIGGER_STOP | bindings::SNDRV_PCM_TRIGGER_SUSPEND => {
             data.running.store(false, Relaxed);
+            let enabled = data.stop_enabled.lock();
+            if *enabled && data.indicator_held.load(Acquire) {
+                data.stop_pending.store(true, Release);
+                let _ = workqueue::system_dfl().enqueue::<_, 0>(Arc::from(data));
+            }
             0
         }
         _ => EINVAL.to_errno(),
@@ -1147,7 +1246,13 @@ unsafe extern "C" fn pcm_sync_stop(substream: *mut bindings::snd_pcm_substream) 
     // SAFETY: ALSA calls this op with a live substream of the PCM.
     let data = unsafe { pcm_data(substream) };
     drop(data.stream.lock());
-    0
+    let _power = data.power.lock();
+    data.stop_gated_capture().map_or_else(|err| err.to_errno(), |()| 0)
+}
+
+unsafe extern "C" fn pcm_hw_free(substream: *mut bindings::snd_pcm_substream) -> i32 {
+    // SAFETY: ALSA has stopped the live substream before freeing its buffer.
+    unsafe { pcm_sync_stop(substream) }
 }
 
 unsafe extern "C" fn pcm_pointer(
@@ -1172,7 +1277,7 @@ static PCM_OPS: bindings::snd_pcm_ops = bindings::snd_pcm_ops {
     pointer: Some(pcm_pointer),
     ioctl: None,
     hw_params: None,
-    hw_free: None,
+    hw_free: Some(pcm_hw_free),
     sync_stop: Some(pcm_sync_stop),
     get_time_info: None,
     fill_silence: None,

@@ -442,3 +442,5 @@
  * display ADMACs, as on the J813, whose ADT these blocks match.
  */
 #include "t8142-j813-dpaudio.dtsi"
+
+#include "macbook-air-15-camera-cutout.dtsi"

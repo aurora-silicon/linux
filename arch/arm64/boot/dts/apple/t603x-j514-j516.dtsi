@@ -671,3 +671,9 @@
 		status = "disabled";
 	};
 };
+
+/* Both microphones wait for the display's indicator. */
+&aop_audio {
+	apple,hpai-indicator = <&dcp>;
+	apple,lpai-indicator = <&dcp>;
+};

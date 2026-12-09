@@ -566,3 +566,5 @@
 };
 
 #include "t6050-aop.dtsi"
+
+#include "macbook-pro-14-lcd-camera-cutout.dtsi"
