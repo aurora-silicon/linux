@@ -108,7 +108,9 @@ ASAHI_TESTS = {
                                    'drop-fb-active-guard',
                                    'drop-pfifo-chsw-guard',
                                    'drop-runlist-pending-guard',
-                                   'drop-pbdma-valid-guard',
+                                   'drop-pbdma-status-busy-check',
+                                   'narrow-pbdma-sem-mask',
+                                   'drop-sched-runlist-fetch-guard',
                                    'skip-bad0-engine-status'), out()),
     'nouveau-gp10x-iccsense-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-fxp8-8',
