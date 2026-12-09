@@ -21,6 +21,7 @@ use kernel::uapi;
 
 use crate::chip::{ChipSpec, MAX_QUEUE_POOL};
 use crate::driver::{AuroraDrmDevice, AuroraDrmDriver, AuroraRegData};
+use crate::fence::{EngineTime, ENGINE_COMPUTE, ENGINE_RENDER, ENGINE_TILING};
 use crate::gem::{self, AuroraBo};
 use crate::queue::Queue;
 use crate::vm::Vm;
@@ -206,18 +207,40 @@ pub(crate) struct AuroraFile {
     #[pin]
     queues: Mutex<KVec<Arc<Queue>>>,
     quota: Arc<FileQuota>,
+    /// Busy time of this file's commands, from firmware ticks (SKSM only).
+    usage: Arc<EngineTime>,
+    /// Engines with busy time in fdinfo: none on Classic, whose firmware ticks the driver
+    /// does not read; render and compute on G17P, whose render ticks span the whole pass;
+    /// and tiling too on M5.
+    engines: &'static [(&'static CStr, usize)],
 }
 
 impl drm::file::DriverFile for AuroraFile {
     type Driver = AuroraDrmDriver;
 
     fn open(device: &AuroraDrmDevice<drm::Registered>) -> Result<Pin<KBox<Self>>> {
-        let quota = device.registration_data_with(|reg| reg.quota.clone());
+        const G17P: &[(&CStr, usize)] = &[(c"render", ENGINE_RENDER), (c"compute", ENGINE_COMPUTE)];
+        const M5: &[(&CStr, usize)] = &[
+            (c"render", ENGINE_RENDER),
+            (c"compute", ENGINE_COMPUTE),
+            (c"tiling", ENGINE_TILING),
+        ];
+        let (quota, spec) = device.registration_data_with(|reg| (reg.quota.clone(), reg.spec));
+        let engines = if spec.is_classic() {
+            &[]
+        } else if spec.is_m5_family() {
+            M5
+        } else {
+            G17P
+        };
+        let usage = Arc::new(EngineTime::new(), GFP_KERNEL)?;
         KBox::pin_init(
             pin_init!(Self {
                 vms <- new_mutex!(KVec::new()),
                 queues <- new_mutex!(KVec::new()),
                 quota,
+                usage,
+                engines,
             }),
             GFP_KERNEL,
         )
@@ -225,6 +248,12 @@ impl drm::file::DriverFile for AuroraFile {
 
     fn as_raw(&self) -> *mut bindings::drm_file {
         core::ptr::null_mut()
+    }
+
+    fn engine_stats(&self, mut emit: impl FnMut(&CStr, u64)) {
+        for &(name, engine) in self.engines {
+            emit(name, self.usage.ns(engine));
+        }
     }
 }
 
@@ -611,6 +640,7 @@ impl AuroraFile {
             queue_id,
             args.usc_exec_base,
             args.compute_timeout_ms,
+            &file.inner().usage,
             args.ring_bytes,
         )?;
         let ring_off = q.ring_mmap_offset;

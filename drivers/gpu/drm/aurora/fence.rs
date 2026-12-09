@@ -7,7 +7,7 @@ use kernel::dma_fence::{Fence, FenceContexts, FenceObject, FenceOps, RawDmaFence
 use kernel::drm::gem::{BaseObject, IntoGEMObject};
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
-use kernel::sync::{new_spinlock_irq, SpinLockIrq};
+use kernel::sync::{new_spinlock_irq, Arc, SpinLockIrq};
 use kernel::uapi;
 
 use crate::gem::AuroraBo;
@@ -21,6 +21,9 @@ pub(crate) struct TimestampWrite {
     cpu: *mut u8,
     offset: usize,
     is_wb: bool,
+    /// Which firmware tick the cell takes (`FwTimes::read`): 0 and 1 the first stage's
+    /// (tiling or compute) start and end, 2 and 3 the fragment stage's.
+    which: usize,
 }
 
 // SAFETY: `TimestampWrite` holds an `ARef<AuroraBo>` and an active `drm_gem_shmem_vmap`
@@ -28,8 +31,8 @@ pub(crate) struct TimestampWrite {
 unsafe impl Send for TimestampWrite {}
 
 impl TimestampWrite {
-    pub(crate) fn new(bo: ARef<AuroraBo>, offset: usize) -> Result<Self> {
-        if offset.checked_add(8).is_none_or(|e| e > bo.size()) {
+    pub(crate) fn new(bo: ARef<AuroraBo>, offset: usize, which: usize) -> Result<Self> {
+        if offset.checked_add(8).is_none_or(|e| e > bo.size()) || which > 3 {
             return Err(EINVAL);
         }
         let is_wb = (bo.flags & uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_WRITEBACK) != 0;
@@ -40,6 +43,7 @@ impl TimestampWrite {
             cpu,
             offset,
             is_wb,
+            which,
         })
     }
 
@@ -72,6 +76,93 @@ impl Drop for TimestampWrite {
     }
 }
 
+/// Where firmware writes a command's start and end ticks: a record the queue owns, keeps
+/// mapped while the command can retire, and zeroes before each use (stock
+/// g17/queue/render/memory.rs:799-829).
+#[derive(Clone, Copy)]
+pub(crate) enum FwTimes {
+    /// None: the command's user timestamp cells get the retirement time.
+    None,
+    /// Compute: `[start, end]`.
+    Compute(*const u64),
+    /// G17P render: the pass's `[start, end]`, stock's `[start, start, start, end]`.
+    G17pRender(*const u64),
+    /// M5 render: `[tiling start, tiling end, fragment start, fragment end]`.
+    M5Render(*const u64),
+}
+
+impl FwTimes {
+    /// `[first stage start, end, fragment start, end]` in timer ticks, or `None` when firmware
+    /// left a stage unset or a stage ends before it starts. Compute fills only the first stage.
+    fn read(self) -> Option<[u64; 4]> {
+        let (p, words) = match self {
+            Self::None => return None,
+            Self::Compute(p) | Self::G17pRender(p) => (p, 2),
+            Self::M5Render(p) => (p, 4),
+        };
+        /* Firmware wrote the record behind the CPU cache; the kick left it clean. */
+        shim::flush_inval_range(p.cast::<u8>(), words * 8);
+        let mut w = [0u64; 4];
+        for (i, v) in w.iter_mut().take(words).enumerate() {
+            // SAFETY: the record is `words` u64s long and mapped while the command can retire.
+            *v = u64::from_le(unsafe { core::ptr::read_volatile(p.add(i)) });
+        }
+        let t = match self {
+            Self::G17pRender(_) => [w[0], w[0], w[0], w[1]],
+            _ => w,
+        };
+        let stage_ok = |s: u64, e: u64| s != 0 && e >= s;
+        let ok = match self {
+            Self::Compute(_) => stage_ok(t[0], t[1]),
+            _ => stage_ok(t[0], t[1]) && stage_ok(t[2], t[3]),
+        };
+        ok.then_some(t)
+    }
+}
+
+/// Engines of a DRM file's busy time (`EngineTime`).
+pub(crate) const ENGINE_TILING: usize = 0;
+pub(crate) const ENGINE_RENDER: usize = 1;
+pub(crate) const ENGINE_COMPUTE: usize = 2;
+
+/// A DRM file's busy time per engine in ns, charged at retirement from the firmware ticks of
+/// each command that completed (stock usage.rs `Client::add`).
+pub(crate) struct EngineTime {
+    ns: [core::sync::atomic::AtomicU64; 3],
+}
+
+impl EngineTime {
+    pub(crate) const fn new() -> Self {
+        Self {
+            ns: [const { core::sync::atomic::AtomicU64::new(0) }; 3],
+        }
+    }
+
+    pub(crate) fn ns(&self, engine: usize) -> u64 {
+        self.ns[engine].load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn add(&self, engine: usize, start: u64, end: u64) {
+        let freq = shim::timer_freq();
+        if end <= start || freq == 0 {
+            return;
+        }
+        let ticks = end - start;
+        let ns = (ticks / freq) * 1_000_000_000 + (ticks % freq) * 1_000_000_000 / freq;
+        self.ns[engine].fetch_add(ns, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Charge a retired command's `ticks` (`FwTimes::read`).
+    fn charge(&self, is_compute: bool, t: &[u64; 4]) {
+        if is_compute {
+            self.add(ENGINE_COMPUTE, t[0], t[1]);
+        } else {
+            self.add(ENGINE_TILING, t[0], t[1]);
+            self.add(ENGINE_RENDER, t[2], t[3]);
+        }
+    }
+}
+
 pub(crate) const STAMP_RING_SIZE: usize = 64;
 const STAMP_RING_MASK: usize = STAMP_RING_SIZE - 1;
 
@@ -100,6 +191,8 @@ struct StampEntry {
     /// Firmware reported this command failed and stores no stamp for it (`fail_entry`).
     failed: Option<Error>,
     timestamps: Option<KVec<TimestampWrite>>,
+    is_compute: bool,
+    fw_times: FwTimes,
 }
 
 impl StampEntry {
@@ -109,6 +202,8 @@ impl StampEntry {
             fence: None,
             failed: None,
             timestamps: None,
+            is_compute: false,
+            fw_times: FwTimes::None,
         }
     }
 }
@@ -122,9 +217,12 @@ struct StampSlotInner {
     retired_ts: [Option<KVec<TimestampWrite>>; STAMP_RING_SIZE],
     retired_ts_len: usize,
     vm_status_ptr: *mut uapi::drm_aurora_vm_status_page,
+    /// The owning file's busy time, charged from firmware ticks (`set_usage`).
+    usage: Option<Arc<EngineTime>>,
 }
 
-// SAFETY: `vm_status_ptr` points to a pinned shmem vmap detached under `SpinLockIrq` before drop.
+// SAFETY: `vm_status_ptr` points to a pinned shmem vmap detached under `SpinLockIrq` before drop;
+// `FwTimes` records stay mapped while their entries can retire.
 unsafe impl Send for StampSlotInner {}
 
 /// Per-QID O(1) retirement state.
@@ -170,6 +268,7 @@ impl StampSlot {
                 retired_ts: [const { None }; STAMP_RING_SIZE],
                 retired_ts_len: 0,
                 vm_status_ptr,
+                usage: None,
             }),
         })
     }
@@ -193,6 +292,11 @@ impl StampSlot {
     #[inline]
     pub(crate) fn retired_stamp(&self) -> u64 {
         self.inner.lock().retired_stamp
+    }
+
+    /// Charge the firmware ticks of this slot's retired commands to `usage`.
+    pub(crate) fn set_usage(&self, usage: Arc<EngineTime>) {
+        self.inner.lock().usage = Some(usage);
     }
 
     /// Synchronize with hard-IRQ handlers and detach the pinned VM status page before drop.
@@ -222,13 +326,15 @@ impl StampSlot {
 
     #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn push(&self, is_compute: bool) -> Result<(Fence, u64)> {
-        self.push_full(is_compute, None)
+        self.push_full(is_compute, None, FwTimes::None)
     }
 
+    /// Queue a command; `fw_times` is where firmware writes its ticks, if it does.
     pub(crate) fn push_full(
         &self,
         is_compute: bool,
         timestamps: Option<KVec<TimestampWrite>>,
+        fw_times: FwTimes,
     ) -> Result<(Fence, u64)> {
         /* Allocate dma_fence BEFORE taking SpinLockIrq (new_fence uses GFP_KERNEL). */
         let fobj = self
@@ -251,6 +357,8 @@ impl StampSlot {
                 fence: Some(fence.clone()),
                 failed: None,
                 timestamps,
+                is_compute,
+                fw_times,
             },
         );
         g.head = g.head.wrapping_add(1);
@@ -391,11 +499,21 @@ impl StampSlot {
                 if stamp > g.retired_stamp {
                     g.retired_stamp = stamp;
                 }
+                /* A completed command's firmware ticks go to its user timestamp cells and its
+                 * file's busy time; without them the cells get the retirement time. */
+                let ticks = if failed.is_none() {
+                    g.ring[idx].fw_times.read()
+                } else {
+                    None
+                };
+                if let (Some(t), Some(usage)) = (ticks.as_ref(), g.usage.as_ref()) {
+                    usage.charge(g.ring[idx].is_compute, t);
+                }
                 if let Some(ts_list) = g.ring[idx].timestamps.take() {
                     if failed.is_none() {
                         let ts_val = if gpu_ts != 0 { gpu_ts } else { 1 };
                         for tw in ts_list.iter() {
-                            tw.write_hardirq(ts_val);
+                            tw.write_hardirq(ticks.map_or(ts_val, |t| t[tw.which]));
                         }
                     }
                     if g.retired_ts_len < STAMP_RING_SIZE {

@@ -2008,6 +2008,47 @@ mod tests {
         }
     }
 
+    /// A completed SKSM command charges its file the firmware ticks of its record, as stock
+    /// `Client::add` (usage.rs): compute its pair, M5 render tiling and fragment, G17P render
+    /// its whole pass to fragment. A stage firmware left unset charges nothing.
+    #[test]
+    fn test_fw_times_charge_engine_time() {
+        use fence::{EngineTime, FwTimes, ENGINE_COMPUTE, ENGINE_RENDER, ENGINE_TILING};
+        let freq = shim::timer_freq();
+        assert!(freq != 0);
+        let ns =
+            |ticks: u64| (ticks / freq) * 1_000_000_000 + (ticks % freq) * 1_000_000_000 / freq;
+        let usage = kernel::sync::Arc::new(EngineTime::new(), GFP_KERNEL).unwrap();
+        let slot = kernel::sync::Arc::pin_init(
+            fence::StampSlot::new(3, core::ptr::null_mut()),
+            GFP_KERNEL,
+        )
+        .unwrap();
+        slot.set_usage(usage.clone());
+
+        let comp: [u64; 2] = [1000, 1000 + freq];
+        let m5: [u64; 4] = [5000, 5000 + freq / 2, 6000, 6000 + 3 * freq];
+        let g17p: [u64; 2] = [9000, 9000 + freq / 4];
+        let unset: [u64; 4] = [0, 77, 100, 200];
+        let (_, _) = slot
+            .push_full(true, None, FwTimes::Compute(comp.as_ptr()))
+            .unwrap();
+        let (_, _) = slot
+            .push_full(false, None, FwTimes::M5Render(m5.as_ptr()))
+            .unwrap();
+        let (_, _) = slot
+            .push_full(false, None, FwTimes::G17pRender(g17p.as_ptr()))
+            .unwrap();
+        let (_, s4) = slot
+            .push_full(false, None, FwTimes::M5Render(unset.as_ptr()))
+            .unwrap();
+        assert_eq!(slot.retire_hardirq(s4, 1), 4);
+
+        assert_eq!(usage.ns(ENGINE_COMPUTE), 1_000_000_000);
+        assert_eq!(usage.ns(ENGINE_TILING), ns(freq / 2));
+        assert_eq!(usage.ns(ENGINE_RENDER), 3_000_000_000 + ns(freq / 4));
+    }
+
     /// Mirrors stock g17/fw/channels.rs `a_compute_fault_names_its_queue_and_stamp`,
     /// `an_unrecognized_type_7_layout_stays_unknown` and
     /// `v25g83_does_not_accept_an_unqualified_fault_witness` (words after the tag), with M5

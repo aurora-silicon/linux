@@ -24,7 +24,7 @@ use crate::cmd::{
     SKSM_ITEM_RING_ENTRIES, SKSM_M5_RENDER_POOL_BYTES, SKSM_PB_FIRST_SCENE, SKSM_PB_SCENES,
 };
 use crate::driver::AuroraDrmDevice;
-use crate::fence::{StampSlot, TimestampWrite};
+use crate::fence::{EngineTime, FwTimes, StampSlot, TimestampWrite};
 use crate::file::{AuroraFile, FileQuota, QuotaClaim, QuotaKind};
 use crate::fw::{
     ClassicCompPipe, Firmware, FwObj, PooledGraph, SubmitRing, CL_FW_STAMP_OFF, CL_NOTIFIER_OFF,
@@ -64,6 +64,9 @@ pub(crate) const SKSM_RENDER_SLOTS: usize = 8;
 const SKSM_RENDER_REC_SLOTS: usize = 32;
 const SKSM_RENDER_DESC_STRIDE: usize = 0x8000;
 const SKSM_RENDER_REC_STRIDE: usize = 0x4000;
+/// Offset in a compute or render record of the ticks firmware writes for its command
+/// (`FwTimes`): compute and G17P `[start, end]`, M5 render tiling then fragment pairs.
+const SKSM_REC_TS_OFF: usize = 0x1000;
 const SKSM_STATE_SLOT_STRIDE: usize = 0x18000;
 /// SKSM render PB scratch (64 KiB) and discard (32 KiB) BO.
 const SKSM_PB_AUX_BYTES: usize = 0x18000;
@@ -2997,6 +3000,7 @@ impl Queue {
         id: u32,
         usc_exec_base: u64,
         compute_timeout_ms: u32,
+        usage: &Arc<EngineTime>,
         req_ring_bytes: u32,
     ) -> Result<Arc<Self>> {
         let ring_bytes = if req_ring_bytes == 0 {
@@ -3070,6 +3074,12 @@ impl Queue {
                 return Err(e);
             }
         };
+
+        /* Firmware writes SKSM commands' ticks (`FwTimes`); they count as the file's busy time. */
+        if !spec.is_classic() {
+            stamp_slot.set_usage(usage.clone());
+            render_stamp_slot.set_usage(usage.clone());
+        }
 
         let failed = match stamp_slot.ended_fence(EIO) {
             Ok(f) => f,
@@ -3174,13 +3184,13 @@ impl Queue {
             ]
         };
         let mut out: KVec<TimestampWrite> = KVec::new();
-        for &va in vas.iter() {
+        for (which, &va) in vas.iter().enumerate() {
             if va == 0 {
                 continue;
             }
             /* A cell no mapping backs would silently never be written. */
             let (bo, off) = self.vm.lookup_bo_at_va(va).ok_or(EINVAL)?;
-            out.push(TimestampWrite::new(bo, off)?, GFP_KERNEL)?;
+            out.push(TimestampWrite::new(bo, off, which)?, GFP_KERNEL)?;
         }
         if out.is_empty() {
             Ok(None)
@@ -4116,7 +4126,8 @@ impl Queue {
 
                     let fence = if is_compute {
                         if self.spec.is_classic() {
-                            let (fence, stamp_val) = self.stamp_slot.push_full(true, ts_writes)?;
+                            let (fence, stamp_val) =
+                                self.stamp_slot.push_full(true, ts_writes, FwTimes::None)?;
                             let rollback = StampRollback::new(&self.stamp_slot, stamp_val);
                             /* Bumps the UMA "submitted" counter firmware reads: only once the
                              * fence exists, so a failed push never leaves it one ahead. */
@@ -4267,7 +4278,15 @@ impl Queue {
                             g.last_was_compute = true;
                             fence
                         } else {
-                            let (fence, stamp_val) = self.stamp_slot.push_full(true, ts_writes)?;
+                            /* Firmware writes the command's ticks into its record (`ts_va`). */
+                            let fw_times = g.sksm_compute.as_ref().map_or(FwTimes::None, |sc| {
+                                let rslot = (sc.submitted as usize) % SKSM_COMP_REC_SLOTS;
+                                let at = rslot * SKSM_COMP_REC_STRIDE + SKSM_REC_TS_OFF;
+                                // SAFETY: `at + 0x10 <= records.size`.
+                                FwTimes::Compute(unsafe { sc.records.cpu.add(at) }.cast::<u64>())
+                            });
+                            let (fence, stamp_val) =
+                                self.stamp_slot.push_full(true, ts_writes, fw_times)?;
                             let rollback = StampRollback::new(&self.stamp_slot, stamp_val);
                             /* SKSM Compute (G17P HAL200 / M5 HAL300) */
                             let comp_prior_render = if cmd.compute.prior_render != 0
@@ -4315,7 +4334,7 @@ impl Queue {
                             let cfg_va = sc.records.gpu_va + rec_off as u64;
                             let pred_va = sc.records.gpu_va + (rec_off + 0x400) as u64;
                             let ann_va = sc.records.gpu_va + (rec_off + 0x800) as u64;
-                            let ts_va = sc.records.gpu_va + (rec_off + 0x1000) as u64;
+                            let ts_va = sc.records.gpu_va + (rec_off + SKSM_REC_TS_OFF) as u64;
                             let target_stamp = (stamp_val as u32).wrapping_mul(0x100);
                             sc.last_target_stamp = target_stamp;
                             let support_va = sc.support.gpu_va;
@@ -4439,9 +4458,12 @@ impl Queue {
                             sc.kick_ring.clean_range_nodsb(ke_off, 0x200);
 
                             /* Write QueueConfig (only when needed) & Announce/Notification records */
-                            // SAFETY: `rec_off + 0x1000 <= records.size`.
+                            // SAFETY: `rec_off + SKSM_REC_TS_OFF + 0x10 <= records.size`.
                             unsafe {
                                 let rbase = sc.records.cpu.add(rec_off);
+                                /* No ticks until firmware writes this command's (`FwTimes`). */
+                                core::ptr::write_bytes(rbase.add(SKSM_REC_TS_OFF), 0, 0x10);
+                                shim::flush_inval_range(rbase.add(SKSM_REC_TS_OFF), 0x10);
                                 if is_m5 || emit_cfg {
                                     let cfg = core::slice::from_raw_parts_mut(rbase, 0xc0);
                                     cmd::encode_sksm_queue_config(
@@ -4630,7 +4652,8 @@ impl Queue {
                         let render_in_flight = st.stamp_slot.in_flight() > 0;
                         let rslot = (st.pipe.submitted as usize) % CLASSIC_RENDER_SLOTS;
 
-                        let (fence, stamp_val) = st.stamp_slot.push_full(false, ts_writes)?;
+                        let (fence, stamp_val) =
+                            st.stamp_slot.push_full(false, ts_writes, FwTimes::None)?;
                         let rollback = StampRollback::new(&st.stamp_slot, stamp_val);
                         let (acq, reset_changed) = Vm::classic_render_acquire(
                             st.pipe.pool.as_deref().ok_or(ENODEV)?,
@@ -5004,8 +5027,21 @@ impl Queue {
                         fence
                     } else {
                         /* SKSM Render (G17P HAL200 & M5 HAL300); the pre-check took the graph. */
-                        let (fence, stamp_val) =
-                            self.render_stamp_slot.push_full(false, ts_writes)?;
+                        /* Firmware writes the pass's ticks into its record (`ts_va`). */
+                        let fw_times = g.sksm_render.as_ref().map_or(FwTimes::None, |sr| {
+                            let rslot = (sr.submitted as usize) % SKSM_RENDER_REC_SLOTS;
+                            let at = rslot * SKSM_RENDER_REC_STRIDE + SKSM_REC_TS_OFF;
+                            // SAFETY: `at + 0x20 <= records.size`.
+                            let p = unsafe { sr.records.cpu.add(at) }.cast::<u64>();
+                            if sr.is_m5 {
+                                FwTimes::M5Render(p)
+                            } else {
+                                FwTimes::G17pRender(p)
+                            }
+                        });
+                        let (fence, stamp_val) = self
+                            .render_stamp_slot
+                            .push_full(false, ts_writes, fw_times)?;
                         let rollback = StampRollback::new(&self.render_stamp_slot, stamp_val);
                         let prior_comp_kick = if self.stamp_slot.in_flight() > 0 {
                             g.last_comp_kick
@@ -5067,7 +5103,7 @@ impl Queue {
                         let fs_cfg_va = sr.records.gpu_va + (rec_off + 0x100) as u64;
                         let ta_ann_va = sr.records.gpu_va + (rec_off + 0x200) as u64;
                         let fs_ann_va = sr.records.gpu_va + (rec_off + 0x300) as u64;
-                        let ts_va = sr.records.gpu_va + (rec_off + 0x1000) as u64;
+                        let ts_va = sr.records.gpu_va + (rec_off + SKSM_REC_TS_OFF) as u64;
 
                         let state_off = rslot * SKSM_STATE_SLOT_STRIDE;
                         let deflake_va = sr.state_gva + state_off as u64;
@@ -5290,9 +5326,12 @@ impl Queue {
 
                         /* Write QueueConfig & Announce/Notification records before item publication */
                         let prev_seed = prev_ts | (u64::from(pass_seq.wrapping_sub(1)) << 40);
-                        // SAFETY: `rec_off + 0x1000 <= records.size`.
+                        // SAFETY: `rec_off + SKSM_REC_TS_OFF + 0x20 <= records.size`.
                         unsafe {
                             let rbase = sr.records.cpu.add(rec_off);
+                            /* No ticks until firmware writes this pass's (`FwTimes`). */
+                            core::ptr::write_bytes(rbase.add(SKSM_REC_TS_OFF), 0, 0x20);
+                            shim::flush_inval_range(rbase.add(SKSM_REC_TS_OFF), 0x20);
                             if emit_cfg {
                                 let ta_cfg = core::slice::from_raw_parts_mut(rbase, 0xc0);
                                 cmd::encode_sksm_queue_config(
