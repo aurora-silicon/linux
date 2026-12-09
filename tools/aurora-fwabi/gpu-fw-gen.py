@@ -58,6 +58,8 @@ BINDINGS = [
     # M3 (G15, struct model): the root version word of the 27.2 InitData layouts.
     ('g16/fw/initdata.rs', 'G15G_26B123', 'layout-version', '26B123', 'G15G', 'word'),
     ('g16/fw/initdata.rs', 'G15S_26B123', 'layout-version', '26B123', 'G15S', 'word'),
+    # M4 (G16G, T8132, struct model): the root version word of the 27.2 InitData layout.
+    ('g16/fw/initdata.rs', 'V26B123', 'layout-version', '26B123', 'G16G', 'word'),
     # 26.6 (25G76; 25G83 is the same interface): J813 G17G, J700 G17P (RootProfile::J700G17P) and the
     # M4 Pro/Max G16X interface version (g17/fw/initdata.rs, v25g83).
     ('g17/fw/m5/initdata.rs', 'ABI_ALLOCATION_SIZES_25G76', 'array', '25G76', 'G17G', 'sizes'),

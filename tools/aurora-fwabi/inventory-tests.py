@@ -7,9 +7,14 @@ binding, every AVE facts entry and the DCP 27.2 table GENERATED, every
 kernel rule finds at least one site, no PLANNED row lacks an owner, every rule names
 its input (ipsw, kdk or live; live exactly for CANNOT), and no source line is
 claimed by two rules (a site counted twice skews the coverage totals).
+With a synthetic aura tree, aura_generated() takes the fw_versions rows whose
+release aura's own check binds to a restore image, and none at all when that
+check reports an error.
 """
 import importlib.util
+import json
 import sys
+import tempfile
 from collections import defaultdict
 from pathlib import Path
 
@@ -19,7 +24,35 @@ inv = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(inv)
 
 
+AURA_GEN = '''
+import json, re
+from pathlib import Path
+FAIL = {fail}
+def load(path):
+    return json.loads(Path(path).read_text())
+def rows(source):
+    return re.findall(r'\\[(V\\w+)\\]\\s*=\\s*\\{{\\s*V\\w+\\s*,\\s*"([^"]+)"', source), [], []
+def check(facts, source):
+    return (['row differs'] if FAIL else []), 0, 0
+'''
+
+
+def aura_binding():
+    for fail in (False, True):
+        aura = Path(tempfile.mkdtemp(prefix='inv-aura-'))
+        (aura / 'tools/fwabi').mkdir(parents=True)
+        (aura / 'src').mkdir()
+        (aura / 'tools/fwabi/aura_fw_gen.py').write_text(AURA_GEN.format(fail=fail))
+        (aura / 'tools/fwabi/firmware-facts.json').write_text(json.dumps(
+            {'os_releases': [{'release': '1.0', 'build': '1A1', 'iboot': 'iBoot-1'}]}))
+        (aura / 'src/firmware.c').write_text('[V1_0] = {V1_0, "1.0"}, [V1_1] = {V1_1, "1.1"},\n')
+        got = inv.aura_generated(aura)
+        want = set() if fail else {('src/firmware.c', 'V1_0')}
+        assert got == want, f'aura_generated with a {"failing" if fail else "passing"} check: {got}'
+
+
 def main():
+    aura_binding()
     rows = inv.scan({'linux': ROOT, 'aura': None})
     syms, _ = inv.generated()
     gen = {(r['path'], r['symbol']) for r in rows if r['status'] == 'GENERATED'}

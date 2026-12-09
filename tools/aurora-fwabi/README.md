@@ -28,10 +28,10 @@ that must fail.
   `g18/fw/` and `g17/fw/initdata/v26b123.rs`. `--coverage` lists the facts no
   driver table carries yet (27.2: G17P, the T8140 work). A build marked
   `same_as` has the same interface as another (27.2.1 = 27.2). The M3 GPUs
-  (G15G, G15S, G15C) build InitData from fixed structures, not an allocation
-  table (`"model": "struct"`), so their facts are the root version word only;
-  the check binds it to the `version` of the G15G/G15S 27.2 `Layout` in
-  `g16/fw/initdata.rs`. The G15C word (T6031/T6034) is computed but no driver
+  (G15G, G15S, G15C) and the M4 G16G (T8132) build InitData from fixed
+  structures, not an allocation table (`"model": "struct"`), so their facts
+  are the root version word only; the check binds it to the `version` of the
+  G15G/G15S 27.2 `Layout` and of `V26B123` (G16G) in `g16/fw/initdata.rs`. The G15C word (T6031/T6034) is computed but no driver
   layout uses it yet.
 - `isp-fw-gen.py`: `drivers/media/platform/apple/isp/isp-fw-facts.json` (the
   opcode the ISP firmware's own command table gives each command, and the
@@ -97,7 +97,9 @@ table in the kernel (and an aura checkout) with its file and line, marked
 GENERATED (a generator --check binds it), COMPUTED (fwabi computes it, the
 driver still carries a hand copy), PLANNED (no stage yet, owner named) or
 CANNOT (not in a restore image, reason named). GENERATED comes from the
-generators' own bindings. `INVENTORY.md` is its output; rerun it after a
+generators' own bindings. For aura, these are the `fw_versions[]` rows
+whose release aura's `tools/fwabi/aura_fw_gen.py` checks against the restore
+image's iBoot string, and only while that check passes. `INVENTORY.md` is its output; rerun it after a
 table moves. `inventory-tests.py` (suite `fwabi-inventory`) fails when a
 generator binding is not seen or a rule stops matching.
 
@@ -138,6 +140,22 @@ power-controller nodes that the SoC's pmgr dtsi gives under one PMGR
 instance, and that dtsi comes from the restore image's ADT.
 `sleep-dt-check.py` (suite `fwabi-sleep-dt`) checks that each bound list is
 the same set, with no duplicates.
+
+The profiles also name single power-state words (`#define T8112_PS_GFX
+0x430`). `sleep-dt-check.py` binds each plain hex define of a `NAMED` prefix
+to the power-controller labelled `ps_<name>` under that prefix's PMGR
+instance (`DIE_NODE()` labels included): the value must equal the node's reg,
+and a label under another instance is an error. A complete binding (T8112)
+must bind every define of its prefix. T6020's west, east and AON words are
+partly outside `t602x-pmgr.dtsi` (the CPU complexes and the display
+sub-blocks). `sleep-adt-check.py` `NAMED` binds every T6020/T6021 word to the
+restore-image ADT by name: the pmgr1 `devices` entry of that name gives a
+`ps-regs` triple and a word index, and the word is at the triple's offset +
+8 * index of the triple's reg (`ALIASES` maps the two defines that do not
+carry the ADT's name). The data is in `sleep-adt.json` under each board's
+`names`; all eight M2 Pro/Max/Ultra boards agree at 26B123 (the ps-south
+words on the Max/Ultra boards only). In the inventory a bound word is
+GENERATED and no longer counted in its file's CANNOT row.
 
 Where the DT lists only part of the PMGR, the list comes from the board's
 restore-image ADT instead. `sleep-adt-check.py` (suite `fwabi-sleep-adt`)
