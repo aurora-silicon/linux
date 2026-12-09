@@ -946,7 +946,37 @@ static const struct ane_h16_preload_rule ane_h14_preload_26b123_j473 = {
 	},
 };
 
+/*
+ * The M2 (T8112) 27.2 (26B123; 26B131 ships the same image) preload, computed
+ * from the restore image's h14_ane_fw_bia_j4xx, which every T8112 board (J413,
+ * J415, J473, J493) loads: the bootloader fills the TEXT environment section
+ * (H14 has text_env only), every patchbay record value and the tunables
+ * section, so those are zeroed and one digest names the build on every T8112
+ * board. Both J473 27.2 preloads normalize to it.
+ */
+static const struct ane_h16_preload_rule ane_h14_preload_26b123_t8112 = {
+	.patchbay_start = 0x6328,
+	.patchbay_end = 0x6569,
+	.text_zero_start = 0xd524d,
+	.text_zero_end = 0xd526d,
+	.zero_start = 0x18570,
+	.zero_end = 0x18b20,
+	.text_size = 0xd8000,
+	.data_size = 0x614000,
+	.digest = {
+		0x9f, 0xfc, 0xc4, 0xee, 0x40, 0x5d, 0x10, 0x5a,
+		0xe2, 0x64, 0x5c, 0xc7, 0xae, 0x1b, 0x16, 0xef,
+		0x3b, 0xe6, 0xc2, 0x34, 0xd6, 0xb4, 0xb7, 0xb8,
+		0xd7, 0xf7, 0x1c, 0xf1, 0x37, 0x53, 0x3b, 0x98,
+	},
+};
+
 static const struct ane_h16_profile ane_t8112_profiles_26b123[] __maybe_unused = {
+	{
+		.identity = "H14 T8112 27.2 26B123 (iBoot-filled ranges zeroed)",
+		.preload = &ane_h14_preload_26b123_t8112,
+		.build = &ane_h14_build_t8112_26b123,
+	},
 	{
 		.identity = "H14 T8112 27.2 26B123 J473",
 		.preload = &ane_h14_preload_26b123_j473,

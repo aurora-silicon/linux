@@ -27,6 +27,19 @@
    "records": 42,
    "data_zero": ["0x17c80", "0x18320"],
    "digest": "c738fd71cf2e6624dc9925a4ce5cc8567f12d0004d374713770dd649975de20f"
+  },
+  {
+   "soc": "t8112",
+   "build": "26b123",
+   "also": ["26B131"],
+   "rule": "ane_h14_preload_26b123_t8112",
+   "text_size": "0xd8000",
+   "data_size": "0x614000",
+   "text_zero": ["0xd524d", "0xd526d"],
+   "patchbay": ["0x6328", "0x6569"],
+   "records": 40,
+   "data_zero": ["0x18570", "0x18b20"],
+   "digest": "9ffcc4ee405d105ae2645cc7ae1b16ef3be6c234d6b4b7b8d7f71cf137533b98"
   }
  ]
 }
