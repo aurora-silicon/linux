@@ -1916,7 +1916,7 @@ int apple_isp_start_capture(struct apple_isp *isp)
 	int err;
 
 	/* Boards that declare the indicator require a confirmed present. */
-	if (isp->capture_indicator_required) {
+	if (isp->capture_indicator_required && !apple_dcp_capture_uses_desktop_of(isp->dcp_np)) {
 		apple_isp_indicator_bind(isp);
 		err = apple_isp_camera_indicator(isp) ?
 			apple_isp_dcp_indicator_set(isp->dcp, true) : -ENODEV;

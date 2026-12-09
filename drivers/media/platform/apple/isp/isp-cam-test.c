@@ -3,6 +3,7 @@
 #include <kunit/test.h>
 #include <kunit/static_stub.h>
 #include <kunit/device.h>
+#include <linux/soc/apple/display.h>
 #include "isp-ipc.h"
 
 static void isp_test_sensor_geometry(struct kunit *test)
@@ -1010,6 +1011,55 @@ static void isp_test_dcp_bound_at_stream_start(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, trace.lookup_calls, 2);
 }
 
+static void isp_test_panel_class_controls_gate(struct kunit *test)
+{
+	struct apple_isp *isp = isp_test_indicator_alloc(test);
+	struct isp_test_indicator_trace trace = { .set_on_result = -ENODEV };
+	__be32 cutout[] = {
+		cpu_to_be32(2560), cpu_to_be32(1664), cpu_to_be32(1125), cpu_to_be32(0),
+		cpu_to_be32(310), cpu_to_be32(58), cpu_to_be32(0), cpu_to_be32(20),
+	};
+	struct property prop = {
+		.name = "apple,panel-cutout", .value = cutout, .length = sizeof(cutout),
+	};
+	struct device_node node = { .properties = &prop };
+
+	if (!IS_ENABLED(CONFIG_OF)) {
+		kunit_skip(test, "device tree is disabled");
+		return;
+	}
+	isp->dcp_np = &node;
+	test->priv = &trace;
+	kunit_activate_static_stub(test, apple_isp_dcp_indicator_set,
+				   isp_test_indicator_set);
+	kunit_activate_static_stub(test, isp_cmd_ch_start, isp_test_fw_start);
+
+	/* A detached pill keeps the gate. */
+	cutout[3] = cpu_to_be32(16);
+	KUNIT_EXPECT_FALSE(test, apple_dcp_capture_uses_desktop_of(&node));
+	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), -ENODEV);
+	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 0);
+
+	/* So does a panel that lacks a valid aperture tuple. */
+	cutout[3] = cpu_to_be32(0);
+	prop.length -= sizeof(cutout[0]);
+	KUNIT_EXPECT_FALSE(test, apple_dcp_capture_uses_desktop_of(&node));
+	node.properties = NULL;
+	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), -ENODEV);
+	KUNIT_EXPECT_EQ(test, trace.set_on_at, 2);
+	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 0);
+
+	/* The notch streams even with the DCP unavailable. */
+	prop.length = sizeof(cutout);
+	node.properties = &prop;
+	isp->dcp = NULL;
+	KUNIT_EXPECT_TRUE(test, apple_dcp_capture_uses_desktop_of(&node));
+	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), 0);
+	KUNIT_EXPECT_EQ(test, trace.set_on_at, 2);
+	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 3);
+	KUNIT_EXPECT_FALSE(test, isp->capture_indicator_asserted);
+}
+
 static void isp_test_no_indicator_refuses_capture(struct kunit *test)
 {
 	struct apple_isp *isp = isp_test_indicator_alloc(test);
@@ -1756,6 +1806,7 @@ static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_setfile_platform_select),
 	KUNIT_CASE(isp_test_indicator_refusal_keeps_channel_stopped),
 	KUNIT_CASE(isp_test_dcp_bound_at_stream_start),
+	KUNIT_CASE(isp_test_panel_class_controls_gate),
 	KUNIT_CASE(isp_test_no_indicator_refuses_capture),
 	KUNIT_CASE(isp_test_unconfigured_indicator_preserves_capture),
 	KUNIT_CASE(isp_test_unsupported_indicator_preserves_capture),

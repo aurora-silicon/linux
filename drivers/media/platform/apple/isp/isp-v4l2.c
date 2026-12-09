@@ -1444,6 +1444,7 @@ static ssize_t capture_privacy_indicator_show(struct device *dev,
 	struct apple_isp *isp = video_get_drvdata(to_video_device(dev));
 
 	return sysfs_emit(buf, "%s\n",
+			  apple_dcp_capture_uses_desktop_of(isp->dcp_np) ||
 			  apple_isp_indicator_unsupported(isp) ? "none" : "kernel");
 }
 static DEVICE_ATTR_RO(capture_privacy_indicator);
@@ -1465,7 +1466,8 @@ static const struct attribute_group *apple_isp_owner_groups[] = {
 static bool apple_isp_indicator_owned(struct apple_isp *isp)
 {
 	return isp->capture_indicator_required &&
-	       apple_dcp_capture_owned_of(isp->dev->of_node, "apple,camera-indicator");
+	       apple_dcp_capture_reports_owner_of(isp->dev->of_node, "apple,camera-indicator",
+						  NULL);
 }
 
 int apple_isp_setup_video(struct apple_isp *isp)

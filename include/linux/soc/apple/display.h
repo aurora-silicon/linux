@@ -2,6 +2,7 @@
 #ifndef _LINUX_SOC_APPLE_DISPLAY_H_
 #define _LINUX_SOC_APPLE_DISPLAY_H_
 
+#include <linux/array_size.h>
 #include <linux/errno.h>
 #include <linux/kconfig.h>
 #include <linux/of.h>
@@ -147,6 +148,25 @@ static inline bool apple_dcp_camera_indicator_unsupported(const struct device_no
 }
 #endif
 
+/* The desktop handles capture indicators for housings that meet the top edge. */
+static inline bool apple_dcp_capture_uses_desktop_of(const struct device_node *np)
+{
+	u32 cutout[8];
+
+	if (!np || !of_device_is_available(np) ||
+	    of_property_read_variable_u32_array(np, "apple,panel-cutout", cutout,
+						     ARRAY_SIZE(cutout), ARRAY_SIZE(cutout)) < 0)
+		return false;
+
+	/* apple,panel-cutout: panel width/height, x/y, width/height, corner radii. */
+	return cutout[3] == 0 && cutout[6] == 0 && cutout[4] && cutout[5] &&
+	       cutout[2] < cutout[0] && cutout[4] <= cutout[0] - cutout[2] &&
+	       cutout[5] < cutout[1] && cutout[7] <= cutout[4] / 2 && cutout[7] <= cutout[5];
+}
+
+/* Capture is admitted to the desktop without reserving a DCP indicator. */
+#define APPLE_DCP_CAPTURE_DESKTOP 3
+
 static inline int apple_dcp_camera_indicator_set(struct device *dcp, bool on)
 {
 	return apple_dcp_capture_indicator_set(dcp, APPLE_DCP_CAPTURE_CAMERA, on);
@@ -156,8 +176,8 @@ static inline int apple_dcp_camera_indicator_set(struct device *dcp, bool on)
  * For a capture device whose DT property @prop names the display that confirms
  * its indicator. Starting returns what apple_dcp_capture_start() returns (0 or
  * APPLE_DCP_CAPTURE_PANEL_OFF: held until stopped), 1 when the device has no
- * such property (admitted
- * without an indicator, nothing held), or a negative error.
+ * such property (admitted without an indicator), APPLE_DCP_CAPTURE_DESKTOP when
+ * the panel delegates the indicator to the desktop, or a negative error.
  */
 static inline int apple_dcp_capture_gate_of(struct device *dev, const char *prop,
 					    enum apple_dcp_capture_kind kind, bool on)
@@ -173,6 +193,11 @@ static inline int apple_dcp_capture_gate_of(struct device *dev, const char *prop
 	if (!node)
 		return on ? -ENODEV : 0;
 
+	if (apple_dcp_capture_uses_desktop_of(node)) {
+		of_node_put(node);
+		return on ? APPLE_DCP_CAPTURE_DESKTOP : 0;
+	}
+
 	dcp = of_find_device_by_node(node);
 	of_node_put(node);
 	if (!dcp)
@@ -185,26 +210,28 @@ static inline int apple_dcp_capture_gate_of(struct device *dev, const char *prop
 }
 
 /*
- * Whether the kernel shows the indicator for every sample of a capture device
- * whose DT property @prop names its display: that display is available and
- * declares an indicator surface. The device's gate then refuses capture while
- * the display cannot confirm the indicator. A camera on a display profile
- * without a completion hook is admitted without one: callers check
- * apple_dcp_camera_indicator_unsupported() for that once the display is bound.
+ * Whether this capture device can report ownership for the display wired by
+ * @prop. A desktop-managed panel reports "none" even before its DCP binds.
+ * Otherwise a declared indicator surface supplies the kernel gate.
  */
-static inline bool apple_dcp_capture_owned_of(const struct device_node *np,
-					      const char *prop)
+static inline bool apple_dcp_capture_reports_owner_of(const struct device_node *np,
+						      const char *prop, bool *desktop)
 {
 	struct device_node *dcp;
-	bool owned;
+	bool display_available, uses_desktop, reports_owner;
 
-	if (!IS_REACHABLE(CONFIG_DRM_APPLE) || !np)
+	if (!np)
 		return false;
 	dcp = of_parse_phandle(np, prop, 0);
-	owned = dcp && of_device_is_available(dcp) &&
-		of_property_present(dcp, "apple,camera-indicator-surface");
+	display_available = dcp && of_device_is_available(dcp);
+	uses_desktop = apple_dcp_capture_uses_desktop_of(dcp);
+	reports_owner = uses_desktop ||
+		(display_available && IS_REACHABLE(CONFIG_DRM_APPLE) &&
+		 of_property_present(dcp, "apple,camera-indicator-surface"));
 	of_node_put(dcp);
-	return owned;
+	if (desktop)
+		*desktop = uses_desktop;
+	return reports_owner;
 }
 
 /* T8122 internal DCP image shipped with macOS 27.2 (26B123). */

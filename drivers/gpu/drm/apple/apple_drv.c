@@ -1821,14 +1821,17 @@ static bool apple_dcp_owns_capture_indicator(struct apple_dcp *dcp)
 }
 
 /*
- * Present when the kernel draws the capture indicator on this panel itself,
- * for every built-in capture device, so a desktop does not draw a second
- * one beside it.
+ * Report whether the kernel or the desktop draws the indicator on this panel
+ * for built-in capture devices.
  */
 static ssize_t capture_privacy_indicator_show(struct device *kdev,
 					      struct device_attribute *attr, char *buf)
 {
-	return sysfs_emit(buf, "kernel\n");
+	struct drm_connector *connector = dev_get_drvdata(kdev);
+	struct apple_dcp *dcp = apple_connector_panel_dcp(connector);
+
+	return sysfs_emit(buf, dcp && apple_dcp_capture_uses_desktop_of(dcp->dev->of_node) ?
+			  "none\n" : "kernel\n");
 }
 static DEVICE_ATTR_RO(capture_privacy_indicator);
 
@@ -1852,7 +1855,8 @@ static int apple_connector_late_register(struct drm_connector *connector)
 		if (ret)
 			goto remove_cutout;
 	}
-	if (dcp && apple_dcp_owns_capture_indicator(dcp)) {
+	if (dcp && (apple_dcp_capture_uses_desktop_of(dcp->dev->of_node) ||
+		    apple_dcp_owns_capture_indicator(dcp))) {
 		ret = device_create_file(connector->kdev, &dev_attr_capture_privacy_indicator);
 		if (ret)
 			goto remove_camera;
