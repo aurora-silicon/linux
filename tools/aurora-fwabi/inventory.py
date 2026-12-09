@@ -20,7 +20,9 @@ summary counts the rows that an IPSW alone covers.
 GENERATED is never asserted by hand: it comes from the generators' own
 bindings (gpu-fw-gen.py BINDINGS, the AVE/ANE facts files, the DCP method
 tables of dcp-fw-gen.py BINDINGS and the sleep power-state lists of
-sleep-dt-check.py and sleep-adt-check.py BINDINGS).
+sleep-dt-check.py and sleep-adt-check.py BINDINGS). With --aura, the aura
+release rows that aura's tools/fwabi/aura_fw_gen.py checks against a restore
+image's iBoot string are GENERATED too.
 
 Usage: tools/aurora-fwabi/inventory.py [--aura DIR] [--out FILE]
 """
@@ -128,9 +130,10 @@ RULES = [
     ('Sleep / PMGR restore values', 'linux', r'drivers/soc/apple/sleep-t\d+\w*\.h$',
      r'^(?:static const(?! u32 t\d+\w*_ps\w*_all\[)|#define)()',
      'CANNOT', 'register values captured from a running macOS; not in the restore image', 'live'),
-    ('aura: OS firmware version table', 'aura', r'src/firmware\.[ch]$',
+    ('aura: OS firmware version table', 'aura', r'src/firmware\.c$',
      r'\b(V\d+_\d+(?:_\d+)?)\b',
-     'COMPUTED', f'{OWNER}: iBoot release string per restore image (ingest checks it today)', 'ipsw'),
+     'COMPUTED', f'{OWNER}: add the release to aura tools/fwabi/firmware-facts.json (its restore image\'s '
+     'iBoot string); betas have no public restore image in the sweep', 'ipsw'),
     ('aura: GPU / display handoffs', 'aura',
      r'(src/kboot_gpu\.c|src/kboot_display_handoff\.c|src/kboot\.c|rust/src/gpu/initdata\.rs)$',
      r'\b(V\d+_\d+(?:_\d+)?|\d\dG\d+|2\d[A-C]\d{3,4})\b',
@@ -145,8 +148,29 @@ def files(root):
     return out.split()
 
 
+def aura_generated(aura):
+    """(path, enum symbol) of each aura fw_versions row whose release aura_fw_gen.py checks against a
+    restore image: the row's release is in firmware-facts.json, so its iBoot string must equal the image's."""
+    gen, facts = aura / 'tools/fwabi/aura_fw_gen.py', aura / 'tools/fwabi/firmware-facts.json'
+    if not gen.exists() or not facts.exists():
+        return set()
+    spec = importlib.util.spec_from_file_location('aura_fw_gen', gen)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    source = (aura / 'src/firmware.c').read_text()
+    data = m.load(facts)
+    vers, _, _ = m.rows(source)
+    errors, _, _ = m.check(data, source)
+    if errors:
+        return set()
+    released = {r['release'] for r in data['os_releases']}
+    enums = {sym for sym, name, *_ in vers if name in released}
+    return {('src/firmware.c', sym) for sym in enums}
+
+
 def scan(roots):
     syms, paths = generated()
+    aura_syms = aura_generated(roots['aura']) if roots.get('aura') else set()
     rows = []
     listing = {k: files(v) for k, v in roots.items() if v}
     for area, which, path_re, line_re, status, owner, source in RULES:
@@ -166,7 +190,8 @@ def scan(roots):
                     hits[(path, sym)].append(n)
         for (path, sym), lines in sorted(hits.items()):
             sym = sym or f'{len(lines)} values'
-            done = which == 'linux' and ((path, sym) in syms or path in paths)
+            done = ((which == 'linux' and ((path, sym) in syms or path in paths))
+                    or (which == 'aura' and (path, sym) in aura_syms))
             rows.append({'area': area, 'repo': which, 'path': path, 'symbol': sym, 'lines': lines,
                          'status': 'GENERATED' if done else status, 'input': source,
                          'note': 'bound by a generator --check' if done else owner})
