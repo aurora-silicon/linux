@@ -375,10 +375,11 @@ static int ave_start_surfaces(struct ave_session *sess, u8 *cmd,
 			    sess->ref_a[i].size);
 		ave_put_buf(fw, cmd, &l->ref_b, i, &sess->ref_b[i],
 			    sess->ref_b[i].size);
-		ave_put_buf(fw, cmd, &l->ref_c, i, &sess->ref_c[i],
-			    sess->ref_c[i].size);
+		ave_write_surface(fw, cmd, &l->ref_c, i,
+				  sess->ref_c[i].dma + sess->ref_c_meta,
+				  sess->ref_c[i].size);
 		ave_write_surface(fw, cmd, &l->ref_c_alias, i,
-				  sess->ref_c[i].dma, 0);
+				  sess->ref_c[i].dma, sess->ref_c_meta);
 		ave_put_buf(fw, cmd, &l->ref_d, i, &sess->ref_d[i],
 			    sess->ref_d[i].size);
 	}
@@ -388,8 +389,10 @@ static int ave_start_surfaces(struct ave_session *sess, u8 *cmd,
 		ave_put32(cmd, l->lfs_count, p->refs);
 		ave_put32(cmd, l->slots_count, p->slots);
 		ave_put32(cmd, l->meta_count, p->slots);
-		ave_put32(cmd, l->mb_count, p->rc_mode == 3 ? 3 : 1);
-		if (p->rc_mode == 3)
+		bool three_mb = p->rc_mode == 3 || p->gen19;
+
+		ave_put32(cmd, l->mb_count, three_mb ? 3 : 1);
+		if (three_mb)
 			for (unsigned int i = 0; i < 2; i++)
 				ave_put_buf(fw, cmd, &l->mb, i + 1,
 					    &sess->mb_extra[i],
@@ -423,6 +426,9 @@ static int ave_start_surfaces(struct ave_session *sess, u8 *cmd,
 			ave_write_surface(fw, cmd, &l->tiles[i], 1, 0, 0);
 		}
 	}
+	if (l->lrs_neighbor_mv.address && sess->lrs_neighbor_mv.dma)
+		ave_put_buf(fw, cmd, &l->lrs_neighbor_mv, 0,
+			    &sess->lrs_neighbor_mv, sess->lrs_neighbor_mv.size);
 	if (hevc)
 		for (unsigned int i = 0; i < 2; i++)
 			ave_put_buf(fw, cmd, &l->hevc_extra, i,
@@ -544,6 +550,17 @@ static void ave_start_put8(u8 *cmd, u32 off, u8 val)
 /* IPPP selects 0..3; IbP selects 0..6 and has a possible index-7 arm. */
 #define AVE_6070_HEVC_RPS_SETS_LOW_DELAY	4
 #define AVE_6070_HEVC_RPS_SETS_REORDER	8
+/* HEVC SPS VUI fields relative to l->hevc_vui (ITU-T H.265 Annex E). */
+#define AVE_HEVC_VUI_PRESENT			0x00	/* u8 */
+#define AVE_HEVC_VUI_VIDEO_SIGNAL_PRESENT	0x11	/* u8 */
+#define AVE_HEVC_VUI_VIDEO_FORMAT		0x14	/* u32 */
+#define AVE_HEVC_VUI_FULL_RANGE			0x18	/* u32 */
+#define AVE_HEVC_VUI_COLOUR_DESC_PRESENT	0x1c	/* u8 */
+#define AVE_HEVC_VUI_COLOUR_PRIMARIES		0x20	/* u32 */
+#define AVE_HEVC_VUI_TRANSFER_CHAR		0x24	/* u32 */
+#define AVE_HEVC_VUI_MATRIX_COEFFS		0x28	/* u32 */
+#define AVE_HEVC_VUI_VIDEO_FORMAT_UNSPECIFIED	5
+
 /* HEVC Start constants (H.265 A.3 and 7.4.3.2). */
 #define AVE_6070_HEVC_INPUT_CHROMA_FROM_SPS 16 /* bits [4:2] = 4: use SPS format */
 #define AVE_6070_HEVC_CHROMA_420		1  /* H.265 chroma_format_idc */
@@ -791,7 +808,7 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 		hevc ? depth == 8 :
 		       0);
 	ave_start_put32(cmd, l->geometry_mode,
-			(hevc ? 0x40 : 0) | (cq ? 0 : 2));
+			(hevc ? 0x40 : 0) | (cq || p->gen19 ? 0 : 2));
 	ave_start_put32(cmd, l->geometry_depth, depth);
 	ave_start_put32(cmd, l->const_214, 0x39d);
 	ave_start_put32(cmd, l->const_218, 0x18);
@@ -851,7 +868,7 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 	ave_start_put64(cmd, l->f64_2c0, AVE_F64_NEG | ave_f64(1, 1));
 	ave_start_put64(cmd, l->f64_2c8, AVE_F64_NEG | ave_f64(1, 1));
 	if (cq && fw->kind == AVE_LAYOUT_6070) {
-		min_qp = 0;
+		min_qp = depth == 10 ? -AVE_QP_BD_OFFSET_10 : 0;
 		max_qp = 51;
 	}
 	ave_start_put32(cmd, l->min_qp, min_qp);
@@ -885,6 +902,8 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 	ave_start_put32(cmd, l->codec_flags, hevc ? 0x2000002 : 2);
 	ave_start_put32(cmd, l->bit_depth, depth);
 	ave_start_put8(cmd, l->ref_compression, 1);
+	/* Select unpacked 16-bit-per-sample 10-bit input (P010) on 6070. */
+	ave_start_put8(cmd, l->pixel_packing, 1);
 	/* A reordered 6070 picture has two active references and needs both MEs. */
 	ave_start_put16(cmd, l->multi_me,
 			p->bframes && fw->kind == AVE_LAYOUT_6070 ? 1 : 0);
@@ -902,7 +921,6 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 		/* Explicit P/B types make the adaptive type selector unnecessary. */
 		ave_start_put8(cmd, l->h264_adapt_b,
 			       fw->kind == AVE_LAYOUT_6070 ? 0 : p->bframes);
-		ave_start_put8(cmd, l->h264_pixel_packing, 1);
 		ave_start_put32(cmd, l->h264_transform_mode, p->high ? 2 : 0);
 		if (l->h264_skip_mode)
 			ave_put16(cmd, l->h264_skip_mode, AVE_AVC_RECON_SKIP_MODE);
@@ -1023,9 +1041,9 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 	ave_start_put32(cmd, l->hevc_profile_a, p->profile);
 	ave_start_put32(cmd, l->hevc_profile_b, p->profile);
 	if (fw->kind == AVE_LAYOUT_6070) {
-		cmd[l->hevc_compat_a + 1] = 1;
+		cmd[l->hevc_compat_a + 1] = depth == 8;
 		cmd[l->hevc_compat_a + 2] = 1;
-		cmd[l->hevc_compat_b + 1] = 1;
+		cmd[l->hevc_compat_b + 1] = depth == 8;
 		cmd[l->hevc_compat_b + 2] = 1;
 		cmd[l->hevc_8bit_a] = 1;
 		cmd[l->hevc_8bit_a + 2] = 1;
@@ -1057,8 +1075,10 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 							 p->level);
 	ave_start_put32(cmd, l->hevc_width, p->cw);
 	ave_start_put32(cmd, l->hevc_height, p->ch);
-	ave_start_put32(cmd, l->hevc_width_ctb, DIV_ROUND_UP(p->cw, 32));
-	ave_start_put32(cmd, l->hevc_height_ctb, DIV_ROUND_UP(p->ch, 32));
+	ave_start_put32(cmd, l->hevc_width_ctb,
+			DIV_ROUND_UP(p->cw, p->gen19 ? 64 : 32));
+	ave_start_put32(cmd, l->hevc_height_ctb,
+			DIV_ROUND_UP(p->ch, p->gen19 ? 64 : 32));
 	ave_start_put32(cmd, l->hevc_conf, crop);
 	ave_start_put32(cmd, l->hevc_conf_left, 0);
 	ave_start_put32(cmd, l->hevc_conf_right, crop_r);
@@ -1103,7 +1123,7 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 	ave_start_put8(cmd, l->hevc_sps_sublayer_info, 1);
 	ave_start_put32(cmd, l->hevc_sps_max_latency, 0);
 	ave_start_put32(cmd, l->hevc_sps_log2_min_cb, 0);
-	ave_start_put32(cmd, l->hevc_sps_log2_diff_cb, 2);
+	ave_start_put32(cmd, l->hevc_sps_log2_diff_cb, p->gen19 ? 3 : 2);
 	ave_start_put32(cmd, l->hevc_sps_log2_min_tb, 0);
 	ave_start_put32(cmd, l->hevc_sps_log2_diff_tb, 3);
 	ave_start_put32(cmd, l->hevc_sps_depth_inter, 1);
@@ -1111,6 +1131,21 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 	ave_start_put8(cmd, l->hevc_sps_scaling_enabled, 0);
 	ave_start_put8(cmd, l->hevc_sps_sao, 1);
 	ave_start_put8(cmd, l->hevc_sps_tmvp, 0);
+	if (l->hevc_vui && p->vui_color) {
+		cmd[l->hevc_vui + AVE_HEVC_VUI_PRESENT] = 1;
+		cmd[l->hevc_vui + AVE_HEVC_VUI_VIDEO_SIGNAL_PRESENT] = 1;
+		ave_put32(cmd, l->hevc_vui + AVE_HEVC_VUI_VIDEO_FORMAT,
+			  AVE_HEVC_VUI_VIDEO_FORMAT_UNSPECIFIED);
+		ave_put32(cmd, l->hevc_vui + AVE_HEVC_VUI_FULL_RANGE,
+			  p->vui_full_range);
+		cmd[l->hevc_vui + AVE_HEVC_VUI_COLOUR_DESC_PRESENT] = 1;
+		ave_put32(cmd, l->hevc_vui + AVE_HEVC_VUI_COLOUR_PRIMARIES,
+			  p->vui_primaries);
+		ave_put32(cmd, l->hevc_vui + AVE_HEVC_VUI_TRANSFER_CHAR,
+			  p->vui_transfer);
+		ave_put32(cmd, l->hevc_vui + AVE_HEVC_VUI_MATRIX_COEFFS,
+			  p->vui_matrix);
+	}
 	ave_start_put8(cmd, l->hevc_sps_fw_header, 1);
 	ave_start_put32(cmd, l->hevc_sps_header_len, 0);
 	ave_start_put32(cmd, l->hevc_pps_extra_slice_bits, 0);
@@ -1246,9 +1281,9 @@ int ave_build_process(struct ave_ctx *ctx, u8 *cmd, size_t len,
 			}
 		}
 		ave_put32(cmd, l->pic_size, 0xf68);
-		if (p->bit_depth == 8) {
+		if (!p->bit_depth || p->bit_depth == 8 || p->bit_depth == 10) {
 			recon = ave_6070_recon_layout(p->width, p->height,
-						      p->bit_depth);
+						      p->bit_depth ?: 8);
 			ave_write_recon_selection(cmd, &l->current_recon,
 						  &sess->ref_a[pic.current_ref], &recon);
 			ave_put64(cmd, l->current_colocated,

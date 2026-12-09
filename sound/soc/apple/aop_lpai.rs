@@ -2,10 +2,11 @@
 
 //! The low-power microphone (`lpai`) of the PDM AOP audio firmware
 //!
-//! A capture-only PCM next to the high-power array, on the same card.  The
+//! A capture-only PCM next to the high-power array, on the same card (device
+//! 1, "LPMic", see Documentation/sound/soc/apple-microphones.rst).  The
 //! low-power microphone is the always-available microphone the firmware runs
-//! for listening; it is a developer device: UCM does not offer it, so it is
-//! never a desktop source or the default input.
+//! for listening.  It is a developer device, reached through ALSA behind its
+//! own capture indicator; desktops never list it as an input.
 //!
 //! On T8112 and T6000 class firmware the samples come inline in the audio
 //! service's own reports (EPIC report subtype 0xee).  Each report is a packet
@@ -26,10 +27,16 @@
 //! report after a start only sets the position, so audio from before the start
 //! is never copied.
 //!
+//! Samples the driver cannot deliver in order (a producer that lapped the
+//! consumer, stepped back, or skipped ahead) are a capture overrun: the
+//! stream stops with an xrun, as for any capture device that lost data, and
+//! the application's prepare restarts it at the producer.
+//!
 //! Copyright (C) 2026 The Aurora Silicon Contributors
 
-use core::{mem, ptr, slice};
+use core::{ffi::c_void, mem, ptr, slice};
 
+use crate::aop_mic as mic;
 use kernel::{
     bindings,
     device,
@@ -46,7 +53,13 @@ use kernel::{
         SpinLock, //
     },
     types::ForeignOwnable,
+    workqueue::{self, impl_has_work, new_work, Work, WorkItem},
 };
+
+unsafe extern "C" {
+    fn apple_aop_lpai_indicator_set(dev: *mut c_void, on: bool) -> i32;
+    fn apple_aop_lpai_pcm_owner(dev: *mut c_void, pcm: *mut c_void) -> i32;
+}
 
 const EPIC_SUBTYPE_WRAPPED_CALL: u16 = 0x20;
 /// The audio service's report that carries low-power microphone samples.
@@ -112,7 +125,8 @@ const STREAM_STATUS_BYTES: u32 = 48;
 /// timebase; the architected counter may run at a different rate.
 const AOP_TIMEBASE_HZ: u64 = 24_000_000;
 
-/// The ALSA side: periods of 10 ms to 64 KiB, and a preallocated buffer that
+/// The ALSA side: periods of 10 ms to 64 KiB (and never shorter than one
+/// firmware report, see [`period_range`]), and a preallocated buffer that
 /// holds several seconds of the largest format the firmware describes.
 const PERIOD_MS_MIN: u32 = 10;
 const PERIOD_BYTES_MAX: usize = 0x10000;
@@ -129,11 +143,10 @@ const RING_BYTES_MAX: usize = 64 << 20;
 
 /// Warning classes, one message per class and driver instance.
 const WARN_MALFORMED: usize = 0;
-const WARN_GAP: usize = 1;
+const WARN_LOST: usize = 1;
 const WARN_BACKWARDS: usize = 2;
-const WARN_OVERRUN: usize = 3;
-const WARN_CURSOR: usize = 4;
-const WARN_COUNT: usize = 5;
+const WARN_CURSOR: usize = 3;
+const WARN_COUNT: usize = 4;
 
 fn le_u32(buf: &[u8], off: usize) -> Option<u32> {
     let b = buf.get(off..off.checked_add(4)?)?;
@@ -423,8 +436,10 @@ pub(crate) fn parse_ring_report(report: &[u8], frame_bytes: usize) -> Option<(u6
 /// What the consumer at `copied` does with a ring producer position.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum RingStep {
-    /// Take the position without copying (first report, backwards, overrun).
-    Rebase,
+    /// The first report after a start: take the position without copying.
+    Start,
+    /// The producer stepped back or lapped the consumer: samples are lost.
+    Lost,
     Copy(usize),
 }
 
@@ -448,39 +463,62 @@ pub(crate) fn ring_geometry(format: &StreamFormat, frames: u64, quantum: u64) ->
     Some(bytes)
 }
 
-pub(crate) fn ring_step(copied: Option<u64>, absolute: u64, ring_bytes: usize) -> RingStep {
+/// The PCM's period range in bytes, `(min, max)`, for `format` when the
+/// firmware hands the samples over `report_bytes` at a time (0: in reports of
+/// any size, the inline stream).  A period is at least [`PERIOD_MS_MIN`] of
+/// frames and at least one report: the producer moves a whole report at once,
+/// so a buffer of [`PERIODS_MIN`] periods always has room for the next report
+/// while the application reads the last one.  A shorter buffer could never
+/// take a report and would overrun on every one.  `None` when no buffer of
+/// [`PERIODS_MIN`] periods fits [`BUFFER_BYTES_MAX`].
+pub(crate) fn period_range(format: &StreamFormat, report_bytes: usize) -> Option<(usize, usize)> {
+    let min = format.period_bytes_min()?.max(report_bytes);
+    if min.checked_mul(PERIODS_MIN as usize)? > BUFFER_BYTES_MAX {
+        return None;
+    }
+    Some((min, PERIOD_BYTES_MAX.max(min)))
+}
+
+/// A step of a full ALSA buffer or more is lost too: copying it would wrap
+/// the buffer over what was just copied, and the pointer would advance by
+/// less than the producer did.
+pub(crate) fn ring_step(
+    copied: Option<u64>,
+    absolute: u64,
+    ring_bytes: usize,
+    buffer_bytes: usize,
+) -> RingStep {
     match copied {
-        Some(c) if absolute >= c && ((absolute - c) as usize) < ring_bytes => {
+        None => RingStep::Start,
+        Some(c)
+            if absolute >= c
+                && absolute - c < ring_bytes as u64
+                && absolute - c < buffer_bytes as u64 =>
+        {
             RingStep::Copy((absolute - c) as usize)
         }
-        _ => RingStep::Rebase,
+        Some(_) => RingStep::Lost,
     }
 }
 
-/// What a sample span means for a consumer at `copied`: the bytes of the
-/// span to skip (already copied), and whether a gap was crossed.
+/// What a sample span means for a consumer at `copied`.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Continuity {
-    /// Copy the span from `skip` bytes in.
-    Copy { skip: usize, gap: bool },
+    /// Copy the span from `skip` bytes in (already copied).
+    Copy { skip: usize },
+    /// The span starts after what was copied: the samples between are lost.
+    Gap,
     /// The whole span is older than what was copied.
     Stale,
 }
 
 pub(crate) fn continuity(copied: Option<u64>, span: &SampleSpan) -> Continuity {
     match copied {
-        None => Continuity::Copy {
-            skip: 0,
-            gap: false,
-        },
+        None => Continuity::Copy { skip: 0 },
         Some(c) if span.end <= c => Continuity::Stale,
-        Some(c) if span.start >= c => Continuity::Copy {
-            skip: 0,
-            gap: span.start > c,
-        },
+        Some(c) if span.start > c => Continuity::Gap,
         Some(c) => Continuity::Copy {
             skip: (c - span.start) as usize,
-            gap: false,
         },
     }
 }
@@ -524,8 +562,9 @@ unsafe impl Send for StreamState {}
 enum Source {
     /// In the sample reports themselves.
     Inline,
-    /// In a host ring of `ring_bytes` the firmware produces into.
-    Ring { ring: Arc<SourceRing>, ring_bytes: usize },
+    /// In a host ring of `ring_bytes` the firmware produces into,
+    /// `report_bytes` at a time.
+    Ring { ring: Arc<SourceRing>, ring_bytes: usize, report_bytes: usize },
 }
 
 /// The low-power microphone capture of one AOP audio device.
@@ -535,6 +574,8 @@ pub(crate) struct LpaiCapture {
     adata: Arc<dyn AOP>,
     service: EPICService,
     format: StreamFormat,
+    /// The PCM's period range in bytes, see [`period_range`].
+    periods: (usize, usize),
     source: Source,
     /// The report subtype the listener takes.
     subtype: u16,
@@ -543,6 +584,13 @@ pub(crate) struct LpaiCapture {
     sequence: Atomic<u32>,
     /// The PCM holds `runn`.
     powered: AtomicFlag,
+    indicator_held: AtomicFlag,
+    stop_pending: AtomicFlag,
+    #[pin]
+    stop_work: Work<Self>,
+    /// Closes work submission before detach flushes it.
+    #[pin]
+    stop_enabled: SpinLock<bool>,
     /// The stream is triggered (set and cleared under the ALSA stream lock,
     /// read by the report path).
     running: AtomicFlag,
@@ -550,11 +598,28 @@ pub(crate) struct LpaiCapture {
     /// buffer, loaded with acquire by the pointer callback.
     hw_ptr_frames: Atomic<u32>,
     warnings: [AtomicFlag; WARN_COUNT],
-    /// Serializes power requests and their read-back.
+    /// Serializes indicator ownership and the firmware power commands.
     #[pin]
     power: Mutex<()>,
     #[pin]
     stream: SpinLock<StreamState>,
+}
+
+impl_has_work! {
+    impl HasWork<Self> for LpaiCapture { self.stop_work }
+}
+
+impl WorkItem for LpaiCapture {
+    type Pointer = Arc<Self>;
+
+    fn run(this: Arc<Self>) {
+        let _power = this.power.lock();
+        if this.stop_pending.load(Acquire) {
+            if let Err(err) = this.stop_gated_capture() {
+                dev_err!(this.dev, "lpai: indicator held after stop failed: {:?}\n", err);
+            }
+        }
+    }
 }
 
 impl LpaiCapture {
@@ -671,6 +736,16 @@ impl LpaiCapture {
             dev_err!(dev, "invalid lpai ring geometry: {} frames, {} per report\n", frames, quantum);
             return Err(EIO);
         };
+        // A report is at most half the ring, which `ring_geometry` bounds.
+        let report_bytes = quantum as usize * format.frame_bytes();
+        if period_range(&format, report_bytes).is_none() {
+            dev_warn!(
+                dev,
+                "lpai: reports of {} bytes do not fit the PCM buffer, no low-power PCM\n",
+                report_bytes
+            );
+            return Ok(None);
+        }
         let ring = adata.bound_ring(bus, ring_bytes, &mut |iova, len| {
             let req = AudioSetDeviceProp::new(
                 AUDIO_DEV_IO_BUFFER,
@@ -702,7 +777,7 @@ impl LpaiCapture {
             adata,
             service,
             format,
-            Source::Ring { ring, ring_bytes },
+            Source::Ring { ring, ring_bytes, report_bytes },
             EPIC_SUBTYPE_PROPERTY_CHANGE,
             0,
         )
@@ -718,17 +793,29 @@ impl LpaiCapture {
         subtype: u16,
         power_dev_id: u32,
     ) -> Result<Arc<Self>> {
+        // The inline reports have no fixed size; `StreamFormat::parse` only
+        // yields formats with a period range, and `new_ring` checked its own.
+        let report_bytes = match &source {
+            Source::Inline => 0,
+            Source::Ring { report_bytes, .. } => *report_bytes,
+        };
+        let periods = period_range(&format, report_bytes).ok_or(EINVAL)?;
         let this = Arc::pin_init(
             try_pin_init!(Self {
                 dev: dev.clone(),
                 adata: adata.clone(),
                 service,
                 format,
+                periods,
                 source,
                 subtype,
                 power_dev_id,
                 sequence: Atomic::new(0),
                 powered: AtomicFlag::new(false),
+                indicator_held: AtomicFlag::new(false),
+                stop_pending: AtomicFlag::new(false),
+                stop_work <- new_work!("LpaiCapture::stop_work"),
+                stop_enabled <- new_spinlock!(true),
                 running: AtomicFlag::new(false),
                 hw_ptr_frames: Atomic::new(0),
                 warnings: [const { AtomicFlag::new(false) }; WARN_COUNT],
@@ -751,12 +838,38 @@ impl LpaiCapture {
 
     /// Stops report delivery; returns once no report callback runs.
     pub(crate) fn detach(&self) {
+        *self.stop_enabled.lock() = false;
         self.running.store(false, Relaxed);
         self.adata.remove_report_listener(&self.service, self.subtype);
+        // SAFETY: self owns the work item. New submissions are disabled.
+        unsafe { bindings::flush_work(Work::raw_get(&self.stop_work)) };
+        let _power = self.power.lock();
+        if let Err(err) = self.stop_gated_capture() {
+            dev_err!(self.dev, "lpai: indicator held after detach stop failed: {:?}\n", err);
+        }
+    }
+
+    // Caller holds power. A refused idle keeps ownership and blocks restarts.
+    fn stop_gated_capture(&self) -> Result<()> {
+        if !self.indicator_held.load(Relaxed) {
+            self.stop_pending.store(false, Release);
+            return Ok(());
+        }
+        self.powered.store(false, Release);
+        // A final reader of the old running flag may still be copying a report.
+        drop(self.stream.lock());
+        self.set_power(POWER_STATE_IDLE)?;
+        // SAFETY: self owns the device reference, and power serializes the lease.
+        let ret = unsafe { apple_aop_lpai_indicator_set(self.dev.as_raw().cast(), false) };
+        if ret < 0 {
+            return Err(Error::from_errno(ret));
+        }
+        self.indicator_held.store(false, Release);
+        self.stop_pending.store(false, Release);
+        Ok(())
     }
 
     fn set_power(&self, state: u32) -> Result<()> {
-        let _guard = self.power.lock();
         let sequence = self.sequence.fetch_add(1, Relaxed).wrapping_add(1);
         let req = PowerRequest {
             dev_id: self.power_dev_id,
@@ -792,10 +905,17 @@ impl LpaiCapture {
     pub(crate) fn new_pcm(self: &Arc<Self>, card: *mut bindings::snd_card, device: i32) -> Result {
         let mut pcm = ptr::null_mut();
         // SAFETY: `card` is a live, unregistered card; `pcm` receives the new PCM.
-        let ret = unsafe { bindings::snd_pcm_new(card, c"lpai".as_ptr(), device, 0, 1, &mut pcm) };
+        let ret = unsafe {
+            bindings::snd_pcm_new(card, mic::LPMIC_PCM_ID.as_ptr(), device, 0, 1, &mut pcm)
+        };
         if ret < 0 {
             dev_err!(self.dev, "unable to allocate the low-power PCM\n");
             return Err(Error::from_errno(ret));
+        }
+        // SAFETY: `card` is not registered yet and `pcm` is live.
+        let ret = unsafe { apple_aop_lpai_pcm_owner(self.dev.as_raw().cast(), pcm.cast()) };
+        if ret < 0 {
+            dev_warn!(self.dev, "lpai: indicator ownership not advertised: {}\n", ret);
         }
         // SAFETY: `pcm` was created above; the ops are static and the private
         // data is an `Arc` released by `pcm_free_private`.  A vmalloc buffer
@@ -805,7 +925,7 @@ impl LpaiCapture {
             (*pcm).private_data = self.clone().into_foreign().cast();
             (*pcm).private_free = Some(pcm_free_private);
             (*pcm).info_flags = 0;
-            let name = c"Low-Power Microphone".to_bytes_with_nul();
+            let name = mic::LPMIC_PCM_NAME.to_bytes_with_nul();
             let dst = &mut (*pcm).name;
             let n = name.len().min(dst.len());
             for (d, s) in dst.iter_mut().zip(name[..n].iter()) {
@@ -819,13 +939,12 @@ impl LpaiCapture {
                 BUFFER_BYTES_MAX,
             );
         }
-        Ok(())
+        // SAFETY: `card` is live and not registered yet.
+        unsafe { mic::add_component(card, device, self.format.channels, self.format.rate) }
     }
 
     fn hw(&self) -> bindings::snd_pcm_hardware {
-        // `StreamFormat::new` only yields formats with a minimum period in
-        // 1..=PERIOD_BYTES_MAX.
-        let period_min = self.format.period_bytes_min().unwrap_or(PERIOD_BYTES_MAX);
+        let (period_min, period_max) = self.periods;
         bindings::snd_pcm_hardware {
             info: bindings::SNDRV_PCM_INFO_MMAP
                 | bindings::SNDRV_PCM_INFO_MMAP_VALID
@@ -841,7 +960,7 @@ impl LpaiCapture {
             channels_max: self.format.channels,
             buffer_bytes_max: BUFFER_BYTES_MAX,
             period_bytes_min: period_min,
-            period_bytes_max: PERIOD_BYTES_MAX,
+            period_bytes_max: period_max,
             periods_min: PERIODS_MIN,
             periods_max: (BUFFER_BYTES_MAX / period_min) as u32,
             fifo_size: 0,
@@ -867,15 +986,25 @@ impl LpaiCapture {
         if !self.running.load(Relaxed) || st.substream.is_null() || st.buffer_bytes == 0 {
             return Ok(());
         }
-        let len = match ring_step(st.copied, absolute, ring_bytes) {
-            RingStep::Rebase => {
-                if let Some(c) = st.copied {
-                    let class = if absolute < c { WARN_BACKWARDS } else { WARN_OVERRUN };
-                    if self.warn_once(class) {
-                        dev_warn!(self.dev, "lpai ring position lost, continuing at the producer\n");
-                    }
-                }
+        let len = match ring_step(st.copied, absolute, ring_bytes, st.buffer_bytes) {
+            RingStep::Start => {
                 st.copied = Some(absolute);
+                return Ok(());
+            }
+            RingStep::Lost => {
+                let c = st.copied.unwrap_or(absolute);
+                let class = if absolute < c { WARN_BACKWARDS } else { WARN_LOST };
+                if self.warn_once(class) {
+                    dev_warn!(
+                        self.dev,
+                        "lpai ring producer at {} with {} copied (ring {}, buffer {} bytes): overrun\n",
+                        absolute,
+                        c,
+                        ring_bytes,
+                        st.buffer_bytes
+                    );
+                }
+                Self::overrun(&st);
                 return Ok(());
             }
             RingStep::Copy(0) => return Ok(()),
@@ -901,6 +1030,15 @@ impl LpaiCapture {
         Ok(())
     }
 
+    /// Stops the stream with an xrun: the samples the producer announced
+    /// cannot be delivered in order.  Called under the stream state lock,
+    /// which the trigger callback (run under the ALSA stream lock) never
+    /// takes: the order `snd_pcm_period_elapsed()` already uses here.
+    fn overrun(st: &StreamState) {
+        // SAFETY: the substream is valid while registered in the state.
+        unsafe { bindings::snd_pcm_stop_xrun(st.substream) };
+    }
+
     fn advance(&self, st: &mut StreamState, absolute: u64, new_ptr: usize, len: usize) {
         st.hw_ptr_bytes = new_ptr;
         st.copied = Some(absolute);
@@ -917,7 +1055,7 @@ impl LpaiCapture {
 
 impl ReportListener for LpaiCapture {
     fn process_report(&self, _subtype: u16, report: &[u8]) -> Result<()> {
-        if let Source::Ring { ring, ring_bytes } = &self.source {
+        if let Source::Ring { ring, ring_bytes, .. } = &self.source {
             return self.process_ring_report(ring, *ring_bytes, report);
         }
         let frame = self.format.frame_bytes();
@@ -942,19 +1080,26 @@ impl ReportListener for LpaiCapture {
                 }
                 return Ok(());
             }
-            Continuity::Copy { skip, gap } => {
-                if gap && self.warn_once(WARN_GAP) {
-                    dev_warn!(self.dev, "lpai stream gap, continuing at the new position\n");
+            Continuity::Gap => {
+                if self.warn_once(WARN_LOST) {
+                    dev_warn!(
+                        self.dev,
+                        "lpai report starts at {} with {} copied: overrun\n",
+                        span.start,
+                        st.copied.unwrap_or(0)
+                    );
                 }
-                skip
+                Self::overrun(&st);
+                return Ok(());
             }
+            Continuity::Copy { skip } => skip,
         };
         let samples = &report[span.offset + skip..span.offset + span.len];
         if samples.len() >= st.buffer_bytes {
-            if self.warn_once(WARN_OVERRUN) {
-                dev_warn!(self.dev, "lpai report larger than the ALSA buffer\n");
+            if self.warn_once(WARN_LOST) {
+                dev_warn!(self.dev, "lpai report larger than the ALSA buffer: overrun\n");
             }
-            st.copied = Some(span.end);
+            Self::overrun(&st);
             return Ok(());
         }
         // SAFETY: the substream is registered in the stream state, which
@@ -1014,6 +1159,10 @@ unsafe extern "C" fn pcm_close(substream: *mut bindings::snd_pcm_substream) -> i
     let data = unsafe { pcm_data(substream) };
     data.running.store(false, Relaxed);
     data.stream.lock().substream = ptr::null_mut();
+    let _power = data.power.lock();
+    if data.indicator_held.load(Relaxed) {
+        return data.stop_gated_capture().map_or_else(|err| err.to_errno(), |()| 0);
+    }
     if data.powered.xchg(false, Relaxed) {
         if let Err(e) = data.set_power(POWER_STATE_IDLE) {
             return e.to_errno();
@@ -1037,29 +1186,59 @@ unsafe extern "C" fn pcm_prepare(substream: *mut bindings::snd_pcm_substream) ->
         st.copied = None;
         data.hw_ptr_frames.store(0, Release);
     }
-    if !data.powered.load(Relaxed) {
-        if let Err(e) = data.set_power(POWER_STATE_RUN) {
-            // Leave the firmware idle when its answer was a refusal or a
-            // state other than `runn`.
-            let _ = data.set_power(POWER_STATE_IDLE);
-            return e.to_errno();
+    let _power = data.power.lock();
+    if !*data.stop_enabled.lock() {
+        return ENODEV.to_errno();
+    }
+    if data.stop_pending.load(Acquire) || !data.powered.load(Acquire) {
+        if let Err(err) = data.stop_gated_capture() {
+            return err.to_errno();
         }
-        data.powered.store(true, Relaxed);
+
+        // SAFETY: the PCM holds the live device and this is a sleepable ALSA op.
+        let gate = unsafe { apple_aop_lpai_indicator_set(data.dev.as_raw().cast(), true) };
+        if gate < 0 {
+            // The stream stays set up, so a client that prepares it while the
+            // panel is off keeps the device: trigger START refuses it (EPERM)
+            // until a prepare after the panel is back gets the present.
+            dev_warn!(data.dev, "lpai: capture refused by display indicator: {}\n", gate);
+            return 0;
+        }
+        data.indicator_held.store(gate == 0, Release);
+
+        if let Err(err) = data.set_power(POWER_STATE_RUN) {
+            if gate == 0 {
+                let _ = data.stop_gated_capture();
+            } else {
+                let _ = data.set_power(POWER_STATE_IDLE);
+            }
+            return err.to_errno();
+        }
+        data.powered.store(true, Release);
     }
     0
 }
 
-/// Called with the ALSA stream lock held: only the run flag changes here.
+/// Called with the ALSA stream lock held. Firmware power changes may sleep.
 unsafe extern "C" fn pcm_trigger(substream: *mut bindings::snd_pcm_substream, cmd: i32) -> i32 {
     // SAFETY: ALSA calls this op with a live substream of the PCM.
     let data = unsafe { pcm_data(substream) };
     match cmd as u32 {
         bindings::SNDRV_PCM_TRIGGER_START | bindings::SNDRV_PCM_TRIGGER_RESUME => {
+            let enabled = data.stop_enabled.lock();
+            if !*enabled || data.stop_pending.load(Acquire) || !data.powered.load(Acquire) {
+                return EPERM.to_errno();
+            }
             data.running.store(true, Relaxed);
             0
         }
         bindings::SNDRV_PCM_TRIGGER_STOP | bindings::SNDRV_PCM_TRIGGER_SUSPEND => {
             data.running.store(false, Relaxed);
+            let enabled = data.stop_enabled.lock();
+            if *enabled && data.indicator_held.load(Acquire) {
+                data.stop_pending.store(true, Release);
+                let _ = workqueue::system_dfl().enqueue::<_, 0>(Arc::from(data));
+            }
             0
         }
         _ => EINVAL.to_errno(),
@@ -1072,7 +1251,13 @@ unsafe extern "C" fn pcm_sync_stop(substream: *mut bindings::snd_pcm_substream) 
     // SAFETY: ALSA calls this op with a live substream of the PCM.
     let data = unsafe { pcm_data(substream) };
     drop(data.stream.lock());
-    0
+    let _power = data.power.lock();
+    data.stop_gated_capture().map_or_else(|err| err.to_errno(), |()| 0)
+}
+
+unsafe extern "C" fn pcm_hw_free(substream: *mut bindings::snd_pcm_substream) -> i32 {
+    // SAFETY: ALSA has stopped the live substream before freeing its buffer.
+    unsafe { pcm_sync_stop(substream) }
 }
 
 unsafe extern "C" fn pcm_pointer(
@@ -1097,7 +1282,7 @@ static PCM_OPS: bindings::snd_pcm_ops = bindings::snd_pcm_ops {
     pointer: Some(pcm_pointer),
     ioctl: None,
     hw_params: None,
-    hw_free: None,
+    hw_free: Some(pcm_hw_free),
     sync_stop: Some(pcm_sync_stop),
     get_time_info: None,
     fill_silence: None,
@@ -1159,10 +1344,10 @@ mod tests {
     #[test]
     fn continuity_follows_the_absolute_byte_count() {
         let span = |start, end| SampleSpan { start, end, offset: 0, len: (end - start) as usize };
-        assert_eq!(continuity(None, &span(60, 120)), Continuity::Copy { skip: 0, gap: false });
-        assert_eq!(continuity(Some(60), &span(60, 120)), Continuity::Copy { skip: 0, gap: false });
-        assert_eq!(continuity(Some(30), &span(60, 120)), Continuity::Copy { skip: 0, gap: true });
-        assert_eq!(continuity(Some(90), &span(60, 120)), Continuity::Copy { skip: 30, gap: false });
+        assert_eq!(continuity(None, &span(60, 120)), Continuity::Copy { skip: 0 });
+        assert_eq!(continuity(Some(60), &span(60, 120)), Continuity::Copy { skip: 0 });
+        assert_eq!(continuity(Some(30), &span(60, 120)), Continuity::Gap);
+        assert_eq!(continuity(Some(90), &span(60, 120)), Continuity::Copy { skip: 30 });
         assert_eq!(continuity(Some(120), &span(60, 120)), Continuity::Stale);
     }
 
@@ -1266,6 +1451,35 @@ mod tests {
         assert!(StreamFormat::parse_ring(&format(204900, 8, 4)).is_none());
     }
 
+    #[test]
+    fn a_period_holds_at_least_one_report() {
+        // Inline reports: 10 ms to 64 KiB.
+        let f = StreamFormat::parse(&format(16000, 3, 2)).unwrap();
+        assert_eq!(period_range(&f, 0), Some((960, PERIOD_BYTES_MAX)));
+        // T6041: 0.2 s reports of 16 kHz, three 4-byte channels.  A 20 ms
+        // (3840-byte) buffer is refused; two reports is the shortest.
+        let f = StreamFormat::parse_ring(&format(16000, 3, 4)).unwrap();
+        let (min, max) = period_range(&f, 3200 * 12).unwrap();
+        assert_eq!((min, max), (38400, PERIOD_BYTES_MAX));
+        assert!(min * PERIODS_MIN as usize > 3840);
+        // Reports shorter than 10 ms leave the 10 ms floor.
+        assert_eq!(period_range(&f, 120), Some((1920, PERIOD_BYTES_MAX)));
+        // A report above the longest period becomes the only period size.
+        assert_eq!(period_range(&f, 0x18000), Some((0x18000, 0x18000)));
+        // Two reports must fit the buffer.
+        let half = BUFFER_BYTES_MAX / 2;
+        assert_eq!(period_range(&f, half), Some((half, half)));
+        assert_eq!(period_range(&f, BUFFER_BYTES_MAX / 2 + 1), None);
+        // Every geometry `ring_geometry` takes has a non-empty period range
+        // or is refused here, never a range the buffer cannot hold.
+        for quantum in [1, 160, 3200, 6400, 21845, 21846, 32000] {
+            if let Some((min, max)) = period_range(&f, quantum * 12) {
+                assert!(min <= max && min >= quantum * 12);
+                assert!(min * PERIODS_MIN as usize <= BUFFER_BYTES_MAX);
+            }
+        }
+    }
+
     fn change(last_frame: u64, cursor: u64, property: u32) -> [u8; CHANGE_REPORT_MIN] {
         let mut r = [0u8; CHANGE_REPORT_MIN];
         r[CHANGE_MAGIC..CHANGE_MAGIC + 4].copy_from_slice(&PROPERTY_CHANGE_MAGIC.to_le_bytes());
@@ -1287,12 +1501,21 @@ mod tests {
     }
 
     #[test]
-    fn the_ring_consumer_starts_at_the_producer_and_rebases_on_loss() {
-        assert_eq!(ring_step(None, 38400, 768000), RingStep::Rebase);
-        assert_eq!(ring_step(Some(38400), 76800, 768000), RingStep::Copy(38400));
-        assert_eq!(ring_step(Some(76800), 38400, 768000), RingStep::Rebase);
-        assert_eq!(ring_step(Some(0), 768000, 768000), RingStep::Rebase);
-        assert_eq!(ring_step(Some(0), 767988, 768000), RingStep::Copy(767988));
+    fn the_ring_consumer_starts_at_the_producer_and_reports_loss() {
+        const BUF: usize = 1 << 20;
+        assert_eq!(ring_step(None, 38400, 768000, BUF), RingStep::Start);
+        assert_eq!(ring_step(Some(38400), 76800, 768000, BUF), RingStep::Copy(38400));
+        assert_eq!(ring_step(Some(76800), 38400, 768000, BUF), RingStep::Lost);
+        assert_eq!(ring_step(Some(0), 768000, 768000, BUF), RingStep::Lost);
+        assert_eq!(ring_step(Some(0), 767988, 768000, BUF), RingStep::Copy(767988));
+    }
+
+    #[test]
+    fn a_step_of_a_full_alsa_buffer_is_lost() {
+        // A 20 ms buffer at 16 kHz mono S16 is 640 bytes.
+        assert_eq!(ring_step(Some(0), 639, 768000, 640), RingStep::Copy(639));
+        assert_eq!(ring_step(Some(0), 640, 768000, 640), RingStep::Lost);
+        assert_eq!(ring_step(Some(1000), 38400, 768000, 640), RingStep::Lost);
     }
 
     #[test]

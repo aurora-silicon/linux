@@ -9,11 +9,6 @@ def oslog(root):
     source = (root / 'drivers/soc/apple/rtkit.c').read_text()
     constants = '\n'.join(line for line in source.splitlines()
                           if line.startswith('#define APPLE_RTKIT_OSLOG_'))
-    # The echo's predicate, where the receiver is built on one.
-    helpers = ''.join(block(source, marker) + '\n'
-                      for marker in ('static bool apple_rtkit_oslog_unanswered(',
-                                     'static bool apple_rtkit_oslog_echoed(')
-                      if marker in source)
     return r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -27,7 +22,7 @@ typedef uint8_t u8;
 #define APPLE_RTKIT_EP_OSLOG 8
 struct buffer { unsigned sentinel; unsigned size; };
 /* v27_rx_failed: read only by the J714s firmware 27 sleep; a failed echo sets it. */
-struct apple_rtkit { void *dev; struct buffer oslog_buffer; bool oslog_inherited, sync_syslog_ack, oslog_echo; u64 oslog_owed; bool v27_rx_failed; };
+struct apple_rtkit { void *dev; struct buffer oslog_buffer; bool sync_syslog_ack, oslog_echo; u64 oslog_owed; bool v27_rx_failed; };
 #define cmpxchg(p,o,n) __sync_val_compare_and_swap((p),(o),(n))
 #define WRITE_ONCE(x,v) ((x)=(v))
 /* As the shared Apple configuration builds it. */
@@ -35,8 +30,6 @@ struct apple_rtkit { void *dev; struct buffer oslog_buffer; bool oslog_inherited
 #define IS_ENABLED(option) (option)
 static unsigned warnings, notifications, requests, acks, errors;
 static u64 observed;
-static bool neo, m5;
-#define of_machine_is_compatible(s) ((!strcmp(s,"apple,t8140") && neo) || (!strcmp(s,"apple,t8142") && m5))
 #define dev_warn(dev,fmt,msg) do { (void)(dev); (void)(fmt); warnings++; observed=(msg); } while (0)
 #define dev_warn_ratelimited(dev,fmt,msg) dev_warn(dev,fmt,msg)
 #define dev_dbg(dev,fmt,msg) do { (void)(dev); (void)(fmt); notifications++; observed=(msg); } while (0)
@@ -45,12 +38,12 @@ static int __attribute__((unused)) apple_rtkit_send_message(struct apple_rtkit *
 { (void)rtk; assert(ep==8 && !completion && !atomic); acks++; observed=msg; return 0; }
 static void apple_rtkit_common_rx_get_buffer(struct apple_rtkit *rtk, struct buffer *b, u8 ep, u64 msg)
 { assert(b==&rtk->oslog_buffer && ep==8); requests++; observed=msg; }
-''' + constants + '\n' + helpers + block(source, 'static void apple_rtkit_oslog_rx(') + r'''
+''' + constants + '\n' + block(source, 'static void apple_rtkit_oslog_rx(') + r'''
 static void reset(void) { warnings=notifications=requests=acks=errors=0; observed=0; }
 int main(void)
 {
+    /* Echo off: a client turned it off, or the node has apple,sync-syslog-ack. */
     struct apple_rtkit rtk={.oslog_buffer={.sentinel=0x12345678}};
-    neo=true;
     for (u8 type=2; type<=5; type++) {
         for (unsigned edge=0; edge<2; edge++) {
             u64 msg=((u64)type<<56) | (edge ? ((1ULL<<56)-1) : 0);
@@ -72,28 +65,30 @@ int main(void)
     assert(requests==1 && !warnings && !notifications && observed==(1ULL<<56));
     puts("PASS buffer requests retain existing dispatch");
 #ifdef APPLE_RTKIT_OSLOG_LOG
-    /* Other machines acknowledge only admitted channel-zero counters. */
-    neo=m5=false;
-    reset(); apple_rtkit_oslog_rx(&rtk,2ULL<<56);
-    assert(warnings==1 && !acks && !notifications);
-    for (unsigned inherited=0; inherited<2; inherited++) {
-        rtk.oslog_buffer.size=inherited ? 0 : 4096;
-        rtk.oslog_inherited=inherited;
-        reset(); apple_rtkit_oslog_rx(&rtk,(2ULL<<56)|UINT32_MAX);
-        assert(acks==1 && !warnings && observed==((2ULL<<56)|UINT32_MAX));
-        reset(); apple_rtkit_oslog_rx(&rtk,(2ULL<<56)|(1ULL<<32));
-        assert(warnings==1 && !acks);
+    /* Echo on (every RTKit by default): the exact counter goes back, whatever its
+     * channel bits and whether or not a buffer was negotiated. */
+    rtk.oslog_echo=true;
+    const u64 counters[]={2ULL<<56, (2ULL<<56)|UINT32_MAX, (2ULL<<56)|(1ULL<<32), (2ULL<<56)|((1ULL<<56)-1)};
+    for (unsigned buffer=0; buffer<2; buffer++) {
+        rtk.oslog_buffer.size=buffer ? 4096 : 0;
+        for (unsigned i=0; i<sizeof(counters)/sizeof(counters[0]); i++) {
+            rtk.oslog_owed=counters[i];
+            reset(); apple_rtkit_oslog_rx(&rtk,counters[i]);
+            assert(acks==1 && !warnings && !errors && observed==counters[i] && !rtk.oslog_owed);
+        }
     }
-    /* Each tested platform policy overrides channel and buffer admission. */
-    rtk.oslog_inherited=false;
-    for (unsigned policy=0; policy<3; policy++) {
-        neo=policy==0; m5=policy==1; rtk.sync_syslog_ack=policy==2;
-        reset(); apple_rtkit_oslog_rx(&rtk,(2ULL<<56)|(1ULL<<32));
-        assert(notifications==1 && !warnings && !acks);
-    }
-    puts("PASS channel-zero ACK admission and Neo/M5/synchronous no-ACK policies");
-#else
-    (void)neo; (void)m5;
+    /* A polled idle that echoed it first, or a newer counter queued behind it. */
+    rtk.oslog_owed=0;
+    reset(); apple_rtkit_oslog_rx(&rtk,(2ULL<<56)|7);
+    assert(!acks && !warnings && !errors);
+    rtk.oslog_owed=(2ULL<<56)|8;
+    reset(); apple_rtkit_oslog_rx(&rtk,(2ULL<<56)|7);
+    assert(!acks && rtk.oslog_owed==((2ULL<<56)|8));
+    /* The policy is the echo flag alone, with apple,sync-syslog-ack too. */
+    rtk.sync_syslog_ack=true; rtk.oslog_echo=false;
+    reset(); apple_rtkit_oslog_rx(&rtk,(2ULL<<56)|8);
+    assert(notifications==1 && !warnings && !acks);
+    puts("PASS channel-zero counters echoed by default, dropped where the echo is off");
 #endif
     return 0;
 }
@@ -223,12 +218,19 @@ def _v27_prelude(root):
     """Host stand-ins for OF and legacy board checks, then the live selector."""
     display_h = (root / 'include/linux/soc/apple/display.h').read_text()
     uuid_defines = [line for line in display_h.splitlines()
-                    if line.startswith(('#define APPLE_T6031_DCP_26B123_UUID ',
+                    if line.startswith(('#define APPLE_T6030_DCP_26B123_UUID ',
+                                        '#define APPLE_T6030_DCP_26B131_UUID ',
+                                        '#define APPLE_T6031_DCP_26B123_UUID ',
+                                        '#define APPLE_T6031_DCP_26B131_UUID ',
                                         '#define APPLE_T6041_DCP_26B123_UUID ',
+                                        '#define APPLE_T6041_DCP_26B131_UUID ',
                                         '#define APPLE_T8122_DCP_26B123_UUID ',
-                                        '#define APPLE_T8132_DCP_26B123_UUID '))]
-    assert len(uuid_defines) == 4
+                                        '#define APPLE_T8122_DCP_26B131_UUID ',
+                                        '#define APPLE_T8132_DCP_26B123_UUID ',
+                                        '#define APPLE_T8132_DCP_26B131_UUID '))]
+    assert len(uuid_defines) == 10
     helpers = ('static inline bool apple_dcp_image_v27_2(',
+               'static inline bool apple_t8132_dcp_any_v27_2(',
                'static inline bool apple_t8132_dcp_v27_2(',
                'static inline bool apple_t6041_dcp_any_v27_2(',
                'static inline bool apple_t6041_dcp_v27_2(',
@@ -238,7 +240,9 @@ def _v27_prelude(root):
                'static inline bool apple_t6031_dcpext_v27_2(',
                'static inline bool apple_t8122_dcp_v27_2(',
                'static inline bool\napple_t8122_dcpext_v27_2_for_internal(',
-               'static inline bool apple_t8122_dcpext_v27_2(')
+               'static inline bool apple_t8122_dcpext_v27_2(',
+               'static inline bool apple_t6030_dcp_uuid_v27_2(',
+               'static inline bool apple_t6030_dcpext_v27_2(')
     # The T8132 27.2 dcpext admission: by processor and image, never by board. No
     # of_machine_is_compatible() exists in these units, so neither it nor the display.h
     # helpers can depend on the machine.
@@ -410,6 +414,17 @@ static int of_property_read_u32(const struct device_node *np, const char *name, 
 }
 static const struct dcp_v14_board *iomfb_v14_7_board(struct device *dev) { return NULL; }
 static const char *iomfb_v14_7_board_name(const struct dcp_v14_board *board) { return ""; }
+static int of_property_match_string(const struct device_node *np,
+                                    const char *prop, const char *val)
+{
+    (void)np; (void)prop; (void)val;
+    return -ENOENT;
+}
+static bool dcp_t6030_ext_native(const struct device_node *np)
+{
+    (void)np;
+    return false;
+}
 static bool ext26;
 static bool dcp_ext26_admitted(struct device_node *np) { return ext26; }
 ''' + helper + '\n' + methods_decl + '\n' + v27_tables + '\n' + selector + '\n'
@@ -446,7 +461,10 @@ struct apple_dcp_hw_data {
     u8 firmware_dma_bits;
     /* Set in the T6030/T6031/T8122 profiles, not read by dcp_apply_dt_profile(). */
     bool afk_name_fallback, v27_early_stop, v27_idle_cache, only_120hz_modes;
+    /* Read by the DRM start's ready wait, not by dcp_apply_dt_profile(). */
+    unsigned int ready_timeout_ms;
     bool no_fw27_panel_pq;
+    bool pinned_dual_stream;
     bool fw27_xrgb_alpha_only, fw27_xrgb_x_alpha;
     const struct dcp_s2r_layout *s2r_layout;
 };
@@ -571,11 +589,17 @@ int main(void)
     assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_V_27_0);
 
     for (unsigned ext = 0; ext < 2; ext++) {
-        /* Reject missing, multi-string, or non-26B123 firmware UUIDs (including 26B131). */
+        /* Admit macOS 27.2.1 (26B131) on both internal and external T6041 DCP. */
+        reset_t6041_26b123(ext);
+        node.uuid = APPLE_T6041_DCP_26B131_UUID;
+        assert(apple_t6041_dcp_v27_2(&node) == !ext);
+        assert(apple_t6041_dcpext_v27_2(&node) == !!ext);
+        assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_V_27_0);
+
+        /* Reject missing, multi-string, or unknown firmware UUIDs. */
         reset_t6041_26b123(ext); node.uuid_count = 0; expect_rejected();
         reset_t6041_26b123(ext); node.uuid_count = 2; expect_rejected();
         reset_t6041_26b123(ext); node.uuid = "00000000-0000-0000-0000-000000000000"; expect_rejected();
-        reset_t6041_26b123(ext); node.uuid = "71F140DC-F18D-31B3-9772-537A5CC8400D"; expect_rejected();
 
         /* Reject malformed or non-27.2.0 firmware/compat tuples. */
         reset_t6041_26b123(ext); node.fw_cells = 2; expect_rejected();
@@ -608,6 +632,28 @@ int main(void)
     assert(apple_t8122_dcp_v27_2(&node));
     assert(!apple_t6041_dcp_v27_2(&node));
     assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_V_27_0);
+    /* macOS 27.2.1 (26B131) ships a new T8122 image on the same 27.2.0 protocol. */
+    node.uuid = APPLE_T8122_DCP_26B131_UUID;
+    assert(apple_t8122_dcp_v27_2(&node));
+    assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_V_27_0);
+    /* Another SoC's 26B131 image is not it. */
+    node.uuid = APPLE_T6031_DCP_26B131_UUID;
+    assert(!apple_t8122_dcp_v27_2(&node));
+    assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_UNKNOWN);
+    /* T6031 admits its own 26B123 and 26B131 images, and not T8122's. */
+    node.compatible = "apple,t6031-dcp";
+    assert(apple_t6031_dcp_v27_2(&node));
+    node.uuid = APPLE_T6031_DCP_26B123_UUID;
+    assert(apple_t6031_dcp_v27_2(&node));
+    node.uuid = APPLE_T8122_DCP_26B131_UUID;
+    assert(!apple_t6031_dcp_v27_2(&node));
+    node.compatible = "apple,t8122-dcp";
+    node.uuid = APPLE_T8122_DCP_26B123_UUID;
+    /* T6030 images: 26B123 and 26B131 only. */
+    assert(apple_t6030_dcp_uuid_v27_2(APPLE_T6030_DCP_26B123_UUID));
+    assert(apple_t6030_dcp_uuid_v27_2(APPLE_T6030_DCP_26B131_UUID));
+    assert(!apple_t6030_dcp_uuid_v27_2(APPLE_T6031_DCP_26B131_UUID));
+    assert(!apple_t6030_dcp_uuid_v27_2("00000000-0000-0000-0000-000000000000"));
     node.compatible = "apple,t8122-dcpext";
     assert(!apple_t8122_dcp_v27_2(&node));
     assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_UNKNOWN);
@@ -675,6 +721,12 @@ int main(void)
     assert(!apple_t6041_dcpext_v27_2(&node));
     assert(apple_t8132_dcpext_v27_2(&node));
     assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_V_27_0);
+    /* macOS 27.2.1 (26B131) T8132 DCP image is admitted on dcpext too. */
+    node.uuid = APPLE_T8132_DCP_26B131_UUID;
+    assert(!apple_t6041_dcpext_v27_2(&node));
+    assert(apple_t8132_dcpext_v27_2(&node));
+    assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_V_27_0);
+    node.uuid = APPLE_T8132_DCP_26B123_UUID;
     /* The internal DCP without clocks or M4 handoff is refused. */
     node.compatible = "apple,t8132-dcp";
     assert(!apple_t8132_dcpext_v27_2(&node));
@@ -732,6 +784,12 @@ int main(void)
     node.compat[1] = 0; assert(!apple_t8132_dcp_v27_2(&node));
     assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_UNKNOWN);
     node.compat[1] = 2; assert(apple_t8132_dcp_v27_2(&node));
+    /* macOS 27.2.1 (26B131) T8132 DCP image is admitted on internal dcp too. */
+    node.uuid = APPLE_T8132_DCP_26B131_UUID;
+    assert(apple_t8132_dcp_v27_2(&node));
+    assert(!apple_t8132_dcpext_v27_2(&node));
+    assert(!apple_t6041_dcp_v27_2(&node));
+    assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_V_27_0);
     node.clock_ids = false;
 
     dev.hw = &hw;
@@ -790,6 +848,10 @@ int main(void)
     dcpext.uuid = APPLE_T8122_DCP_26B123_UUID; dcpext.uuid_count = 1;
     expect(true, DCP_FIRMWARE_V_27_0);
     puts("PASS T8122 dcpext on 27.2 beside the 26B123 internal DCP runs the 27.2 table");
+
+    /* And beside an internal DCP handed over on the 27.2.1 (26B131) image. */
+    reset(); dcp.uuid = APPLE_T8122_DCP_26B131_UUID; expect(true, DCP_FIRMWARE_V_27_0);
+    puts("PASS T8122 dcpext on 27.2 beside the 26B131 internal DCP runs the 27.2 table");
 
     /* Only beside an internal DCP handed over on the 27.2 image. */
     reset(); dcp.uuid = APPLE_T6041_DCP_26B123_UUID; expect(false, DCP_FIRMWARE_UNKNOWN);

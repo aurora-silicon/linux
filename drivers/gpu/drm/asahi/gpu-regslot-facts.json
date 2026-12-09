@@ -1,0 +1,59 @@
+{
+  "kind": "gpu-regslots",
+  "comment": "GPU firmware register-table slots whose window is an offset into the GPU's SGX block, per firmware build and GPU class, computed from the restore image's kernelcache. Entries are [slot, offset, size]. Checked against the hand REGISTERS_V27_2 tables by tools/aurora-fwabi/gpu-regslot-check.py.",
+  "builds": [
+    {
+      "build": "26B123",
+      "release": "27.2",
+      "classes": {
+        "G13G": {
+          "sgx_relative": [
+            [17, "0x0", "0x20000"],
+            [40, "0xd00000", "0x4000"],
+            [31, "0xd04000", "0xc000"],
+            [34, "0xd10000", "0x4000"],
+            [38, "0xd18000", "0x4000"],
+            [32, "0xd61000", "0x1000"],
+            [37, "0xe10000", "0x1000"]
+          ]
+        },
+        "G13X": {
+          "sgx_relative": [
+            [17, "0x0", "0x20000"],
+            [40, "0xd00000", "0x4000"],
+            [31, "0xd04000", "0xc000"],
+            [34, "0xd10000", "0x4000"],
+            [38, "0xd18000", "0x4000"],
+            [32, "0xd61000", "0x1000"],
+            [37, "0xe10000", "0x1000"]
+          ]
+        },
+        "G14G": {
+          "sgx_relative": [
+            [17, "0x0", "0x20000"],
+            [40, "0xd00000", "0x4000"],
+            [31, "0xd04000", "0xc000"],
+            [34, "0xd10000", "0x4000"],
+            [32, "0xd61000", "0x1000"],
+            [33, "0xe0c000", "0x4000"],
+            [37, "0xe10000", "0x1000"]
+          ]
+        },
+        "G14X": {
+          "sgx_relative": [
+            [17, "0x0", "0x20000"],
+            [31, "0xd04000", "0x8000"],
+            [34, "0xd10000", "0x4000"],
+            [36, "0xd40000", "0x4000"],
+            [38, "0xd44000", "0x4000"],
+            [39, "0xd4c000", "0x200"],
+            [33, "0xd50000", "0x4000"],
+            [37, "0xd60000", "0x20000"],
+            [42, "0xe00000", "0x4000"],
+            [40, "0xe40000", "0x4000"]
+          ]
+        }
+      }
+    }
+  ]
+}

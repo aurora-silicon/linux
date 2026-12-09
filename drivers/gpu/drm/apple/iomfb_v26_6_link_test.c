@@ -25,9 +25,18 @@ struct v26_link_test_ctx {
 	unsigned int alloc_count;
 	unsigned int free_count;
 	bool send_bad_ready;
+	bool send_ready_and_cb;
+	bool send_bad_then_ready;
+	u64 ready_cb_msg;
+	void *ready_cb_out;
 };
 
 static struct v26_link_test_ctx *v26_test_ctx;
+
+static u64 v26_link_test_queue_cb(struct kunit *test, struct dcp_v26_link *link,
+				  u32 tag, u8 stream, bool remote, u32 offset,
+				  u32 in_val, u32 in_size, u32 out_size,
+				  void **out_slot);
 
 static void v26_link_test_cleanup_alloc(void *data)
 {
@@ -89,6 +98,29 @@ static int v26_stub_send_message(struct dcp_v26_link *link, u64 message)
 	if (ctx->send_bad_ready) {
 		ctx->pending_reply = 0xbad00001ULL;
 		schedule_work(&ctx->reply_work);
+		return 0;
+	}
+
+	if (ctx->send_ready_and_cb && (message & 0xff) == APPLE_DCP_LINK_MSG_INIT) {
+		/*
+		 * Deliver READY immediately followed by a valid firmware
+		 * callback before dcp_v26_link_start() wakes and takes lock.
+		 */
+		dcp_v26_link_receive(link, DCP_V26_LINK_READY_MSG);
+		ctx->ready_cb_msg = v26_link_test_queue_cb(ctx->test, link,
+							   DCP_V26_TAG('D', 1),
+							   0, false, 0, 1, 4, 4,
+							   &ctx->ready_cb_out);
+		return 0;
+	}
+
+	if (ctx->send_bad_then_ready && (message & 0xff) == APPLE_DCP_LINK_MSG_INIT) {
+		/*
+		 * Bad handshake message followed by READY before start() wakes:
+		 * the protocol error must stick rather than being overwritten.
+		 */
+		dcp_v26_link_receive(link, 0xbad00001ULL);
+		dcp_v26_link_receive(link, DCP_V26_LINK_READY_MSG);
 		return 0;
 	}
 
@@ -338,12 +370,115 @@ static void dcp_v26_link_set_idle_work_null_test(struct kunit *test)
 	dcp_v26_link_reset(&ctx->link);
 }
 
+static void dcp_v26_link_ready_callback_race_test(struct kunit *test)
+{
+	struct v26_link_test_ctx *ctx =
+		v26_link_test_init_ctx(test, "v26-link-ready-race", false);
+
+	ctx->alloc_dva = 0x100000;
+	ctx->send_ready_and_cb = true;
+
+	KUNIT_ASSERT_EQ(test, dcp_v26_link_start(&ctx->link), 0);
+	KUNIT_EXPECT_FALSE(test, dcp_v26_link_failed(&ctx->link));
+	KUNIT_EXPECT_TRUE(test, ctx->link.enabled);
+	KUNIT_EXPECT_EQ(test, ctx->link.callback_count, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->link.event_count, 1U);
+
+	KUNIT_EXPECT_EQ(test, dcp_v26_link_pump(&ctx->link, 0, v26_fifo_cb, ctx), 0);
+	KUNIT_EXPECT_FALSE(test, dcp_v26_link_failed(&ctx->link));
+	KUNIT_EXPECT_EQ(test, ctx->link.callback_count, 0U);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->ready_cb_out);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(ctx->ready_cb_out), 0x11223344U);
+	KUNIT_ASSERT_GE(test, ctx->sent_count, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->sent[1],
+			apple_dcp_link_rpc_reply(ctx->ready_cb_msg));
+}
+
+static void dcp_v26_link_bad_ready_sticks_test(struct kunit *test)
+{
+	struct v26_link_test_ctx *ctx;
+
+	/* Spurious READY before RPC memory exists must not arm or complete start(). */
+	ctx = v26_link_test_init_ctx(test, "v26-link-prealloc-rx", false);
+	dcp_v26_link_receive(&ctx->link, DCP_V26_LINK_READY_MSG);
+	KUNIT_EXPECT_FALSE(test, ctx->link.enabled);
+	KUNIT_EXPECT_FALSE(test, completion_done(&ctx->link.ready));
+
+	/* Bad READY followed by valid READY before start() wakes must stay failed. */
+	ctx = v26_link_test_init_ctx(test, "v26-link-bad-then-ready", false);
+	ctx->alloc_dva = 0x100000;
+	ctx->send_bad_then_ready = true;
+	KUNIT_EXPECT_EQ(test, dcp_v26_link_start(&ctx->link), -EPROTO);
+	KUNIT_EXPECT_TRUE(test, dcp_v26_link_failed(&ctx->link));
+	KUNIT_EXPECT_FALSE(test, ctx->link.enabled);
+}
+
+static void dcp_v26_link_pump_failure_no_spin_test(struct kunit *test)
+{
+	struct v26_link_test_ctx *ctx =
+		v26_link_test_init_ctx(test, "v26-link-pump-fail", true);
+	unsigned long start;
+
+	/* Unknown tag makes v26_fifo_cb return -EINVAL; pump must fail the link. */
+	v26_link_test_queue_cb(test, &ctx->link, DCP_V26_TAG('D', 99),
+			       0, false, 0, 0, 0, 4, NULL);
+	KUNIT_EXPECT_EQ(test, dcp_v26_link_pump(&ctx->link, 0, v26_fifo_cb, ctx),
+			-EINVAL);
+	KUNIT_EXPECT_TRUE(test, dcp_v26_link_failed(&ctx->link));
+
+	/* A subsequent outer call must return promptly instead of busy-spinning 5s. */
+	start = jiffies;
+	KUNIT_EXPECT_EQ(test,
+			dcp_v26_link_call(&ctx->link, DCP_V26_TAG('A', 1),
+					  NULL, 0, NULL, 0, 0, v26_fifo_cb, ctx),
+			-EIO);
+	KUNIT_EXPECT_LT(test, jiffies_to_msecs(jiffies - start), 1000U);
+
+	/*
+	 * Even if an orphaned callback slot exists with no queued events, an
+	 * outer call must not spin until the 5-second call deadline.
+	 */
+	dcp_v26_link_reset(&ctx->link);
+	ctx->link.callback_count = 1;
+	start = jiffies;
+	KUNIT_EXPECT_EQ(test,
+			dcp_v26_link_call(&ctx->link, DCP_V26_TAG('A', 1),
+					  NULL, 0, NULL, 0, 0, v26_fifo_cb, ctx),
+			-EBUSY);
+	KUNIT_EXPECT_LT(test, jiffies_to_msecs(jiffies - start), 1000U);
+	dcp_v26_link_reset(&ctx->link);
+}
+
+static void dcp_v26_link_call_null_buf_test(struct kunit *test)
+{
+	struct v26_link_test_ctx *ctx =
+		v26_link_test_init_ctx(test, "v26-link-null-buf", true);
+	__le32 in_val = cpu_to_le32(0x12345678U);
+
+	KUNIT_EXPECT_EQ(test,
+			dcp_v26_link_call(&ctx->link, DCP_V26_TAG('A', 1),
+					  NULL, sizeof(in_val), NULL, 0, 0,
+					  v26_fifo_cb, ctx),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			dcp_v26_link_call(&ctx->link, DCP_V26_TAG('A', 1),
+					  &in_val, sizeof(in_val), NULL, sizeof(u32), 0,
+					  v26_fifo_cb, ctx),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, ctx->sent_count, 0U);
+	KUNIT_EXPECT_FALSE(test, dcp_v26_link_failed(&ctx->link));
+}
+
 static struct kunit_case dcp_v26_link_cases[] = {
 	KUNIT_CASE(dcp_v26_link_multi_callback_fifo_test),
 	KUNIT_CASE(dcp_v26_link_nested_call_side_test),
 	KUNIT_CASE(dcp_v26_link_start_cleanup_test),
 	KUNIT_CASE(dcp_v26_link_callback_depth_limit_test),
 	KUNIT_CASE(dcp_v26_link_set_idle_work_null_test),
+	KUNIT_CASE(dcp_v26_link_ready_callback_race_test),
+	KUNIT_CASE(dcp_v26_link_bad_ready_sticks_test),
+	KUNIT_CASE(dcp_v26_link_pump_failure_no_spin_test),
+	KUNIT_CASE(dcp_v26_link_call_null_buf_test),
 	{}
 };
 

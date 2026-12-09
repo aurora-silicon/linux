@@ -87,6 +87,19 @@ static const struct hwx_target *hwx_target(u32 subtype)
 			.allow_slot5_table = true,
 			.allow_zero_scratch_text_flags = true,
 		},
+		{
+			.subtype = ANE_HWX_SUBTYPE_H18,
+			.linear = 0x8a0,
+			.mixed = 0x8c0,
+			.header_words = 9,
+			.trailer_bar = 4,
+			.register_valid = ane_h16_register_valid,
+			.has_perf_record = true,
+			.allow_zero_prologue = true,
+			.allow_stabs_note = true,
+			.allow_slot5_table = true,
+			.allow_zero_scratch_text_flags = true,
+		},
 	};
 	unsigned int i;
 

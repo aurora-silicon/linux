@@ -168,6 +168,7 @@ struct avd_decoded_buffer {
 	struct list_head ref_node;
 
 	union {
+		bool h264_intra;
 		struct avd_vp9_decoded_buffer_info vp9;
 		struct avd_hevc_decoded_buffer_info hevc;
 		struct avd_av1_decoded_buffer_info av1;
@@ -306,6 +307,8 @@ struct avd_dev {
 	struct dev_pm_domain_list *pd_list;
 
 	struct mutex vdev_lock;
+	/* Set under both req_queue_mutex and vdev_lock after registration. */
+	bool ready;
 
 	/* queue_lock protects slot state/tag and job_ready observations. */
 	spinlock_t queue_lock;
@@ -503,6 +506,12 @@ int avd_vp9_kunit_error_done_preserves_last(bool *last_preserved,
 int avd_vp9_kunit_bad_tiles_preserves_state(int *run_ret,
 					    bool *fctx_preserved,
 					    bool *seg_preserved);
+bool avd_vp9_ref_scale_valid(u32 ref_w, u32 ref_h, u32 dst_w, u32 dst_h);
+int avd_vp9_kunit_bad_ref_preserves_state(u32 ref_w, u32 ref_h,
+					  u32 dst_w, u32 dst_h,
+					  int *run_ret,
+					  bool *fctx_preserved,
+					  bool *seg_preserved);
 const struct avd_coded_fmt_desc *avd_find_coded_fmt_desc(struct avd_ctx *ctx,
 							 u32 fourcc);
 enum avd_image_fmt avd_stored_image_fmt(struct avd_ctx *ctx,

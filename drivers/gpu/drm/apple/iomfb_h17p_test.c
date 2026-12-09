@@ -5,6 +5,7 @@
 #include <linux/module.h>
 #include <linux/unaligned.h>
 
+#include "dcp-internal.h"
 #include "iomfb_h17p.h"
 
 static void h17p_surface_wire_test(struct kunit *test)
@@ -304,9 +305,28 @@ static void h17p_interchange_surface_wire_test(struct kunit *test)
 			477184U);
 }
 
+static void h17p_surface_element_geometry_hw_data_test(struct kunit *test)
+{
+	struct apple_dcp *dcp;
+
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+
+	dcp->fw_compat = DCP_FIRMWARE_H17P;
+	KUNIT_EXPECT_FALSE(test, dcp_surface_element_geometry(dcp));
+
+	dcp->hw.surface_element_geometry = true;
+	KUNIT_EXPECT_TRUE(test, dcp_surface_element_geometry(dcp));
+
+	dcp->hw.surface_element_geometry = false;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	KUNIT_EXPECT_TRUE(test, dcp_surface_element_geometry(dcp));
+}
+
 static struct kunit_case h17p_present_cases[] = {
 	KUNIT_CASE(h17p_surface_wire_test),
 	KUNIT_CASE(h17p_interchange_surface_wire_test),
+	KUNIT_CASE(h17p_surface_element_geometry_hw_data_test),
 	KUNIT_CASE(h17p_opaque_x_parameter_test),
 	KUNIT_CASE(h17p_callback_bounds_test),
 	KUNIT_CASE(h17p_present_abort_test),

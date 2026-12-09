@@ -86,6 +86,9 @@ struct apple_clpc {
     enum platform_profile_option profile;
     unsigned long power_next, ane_until;
     unsigned low_power_khz, low_power_mw, ane_qos_khz, nr_clusters, agent, mask, saved_floor;
+    unsigned nr_energy_regs;
+    /* the SMC's last power reading, -1 = none yet (reset on a low-power profile change) */
+    int smc_power_mw;
     struct freq_qos_request ane_qos;
     struct cluster clusters[2];
     struct vote vote[APPLE_CLPC_RAILS];
@@ -294,7 +297,7 @@ def main():
     # This is the action whose callback runs after devres removes the profile.
     assert source.index('devm_add_action_or_reset(dev, apple_clpc_stop, clpc)') < source.index(
         'devm_platform_profile_register(dev,')
-    defines = '\n'.join(re.findall(r'^#define APPLE_CLPC_(?:ZETM_\w+|FLOAT_ONE)\s+[^\n]+', source, re.M))
+    defines = '\n'.join(re.findall(r'^#define APPLE_CLPC_(?:ZETM_\w+|FLOAT_ONE|IDLE_OFF)\s+[^\n]+', source, re.M))
     # Older sources have one High Power writer; newer ones one writer for the whole mode.
     notice = 'static int apple_clpc_send_mode(' in source
     if notice:

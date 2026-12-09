@@ -39,6 +39,13 @@ pub(super) struct Preparation {
 }
 
 impl Pools {
+
+    /// The firmware is stopped and every pair that named a lease is gone.
+    pub(super) fn abandon_for_cold_boot(&mut self) {
+        for lease in self.leases.iter_mut() {
+            *lease = None;
+        }
+    }
     pub(super) fn new() -> Result<Self> {
         let mut leases = KVec::with_capacity(POOLS, GFP_KERNEL)?;
         for _ in 0..POOLS {

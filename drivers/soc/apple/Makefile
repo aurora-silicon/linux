@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
+obj-$(CONFIG_ARCH_APPLE) += capture-privacy.o
 obj-$(CONFIG_APPLE_MCC_BOOT_DMA) += mcc-boot-dma.o
 
 obj-$(CONFIG_APPLE_J613_DISPLAY_SYNC) += j613-display.o
@@ -27,7 +28,7 @@ apple-sleep-y = sleep.o sleep-perf-step.o
 obj-$(CONFIG_APPLE_SOC_SLEEP) += t6041-sleep.o
 
 obj-$(CONFIG_APPLE_RTKIT) += apple-rtkit.o
-apple-rtkit-y = rtkit.o rtkit-crashlog.o
+apple-rtkit-y = rtkit.o rtkit-crashlog.o rtkit-hib-handoff.o
 
 obj-$(CONFIG_APPLE_RTKIT_HELPER) += apple-rtkit-helper.o
 apple-rtkit-helper-y = rtkit-helper.o
@@ -86,3 +87,7 @@ obj-$(CONFIG_APPLE_ADT_SYSFS) += adt-sysfs.o
 obj-$(CONFIG_APPLE_ADT_SYSFS_KUNIT_TEST) += adt-sysfs-test.o
 
 obj-$(CONFIG_APPLE_AURORA_BOOT_SECURITY) += aurora-boot-security.o
+obj-$(CONFIG_APPLE_AURA_HIBERNATE) += aura-hibernate.o
+ifeq ($(CONFIG_APPLE_AURORA_BOOT_SECURITY_KUNIT_TEST),m)
+obj-m += aurora-boot-security-test.o
+endif

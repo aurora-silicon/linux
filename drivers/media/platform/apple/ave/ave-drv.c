@@ -52,6 +52,21 @@ static const struct ave_coproc_regs ave_coproc_6070 = {
 };
 
 /*
+ * The M1 Pro (T6000) and the M1 Max (T6001) die 0 encoders, both
+ * apple,t6000-ave, start the same way and speak the 6070.11.1 command
+ * layout, but the macOS 13.5 (22G74) stub preloads each chip's own build of
+ * that firmware: the M1 Max's has TEXT 0xec000 and DATA 0x134000. The
+ * segment sizes select the build. Both builds have the TEXT->DATA link cell
+ * at 0x423c, and each one's TEXT CRC, with that cell hashed as zero, must
+ * match.
+ */
+static const struct ave_fw_build ave_t6000_builds[] = {
+	{ "22G74", 0xd0000, 0x128000, 0x460c7a7c },
+	/* The M1 Max's build */
+	{ "22G74", 0xec000, 0x134000, AVE_FW_TEXT_CRC_T6001_6070 },
+};
+
+/*
  * The M1 Pro/Max (T6000/T6001) with the macOS 27.2 (26B123) stub, as on the
  * MacBook Pro (J316c): iBoot preloads shared TEXT 0x13c000 and per-engine
  * DATA 0x134000, filling the 64-bit link cell at TEXT 0x423c with the DATA
@@ -79,12 +94,11 @@ static const struct ave_variant ave_t6000_26b123 = {
 
 const struct ave_variant ave_t6000 = {
 	.regs = &ave_coproc_6070,
-	.fw_text_size = 0xd0000,
-	.fw_data_size = 0x128000,
+	.builds = ave_t6000_builds,
+	.build_count = ARRAY_SIZE(ave_t6000_builds),
 	.boot_device_id = 14,
 	.device_type = 11,
 	.lfs_ref_scale = 1,
-	.text_crc = 0x460c7a7c,
 	.boot_arg_value = 0x400,
 	.timebase_multiplier = 1000000,
 	.text_link_cell = 0x423c,
@@ -173,12 +187,13 @@ const struct ave_variant ave_t6022 = {
 };
 
 /*
- * The M1 (T8103) with the macOS 27.2 stub, as on the MacBook Air (J313): the
- * bootloader preloads TEXT 0x114000 and DATA 0x128000 and, as it does for the
- * M1 Pro's and M2's 6070 builds, fills the 64-bit cell at TEXT 0x423c with
- * the firmware's alias of DATA (the low 32 bits are DATA's DART address); the
- * cell is zero in the image, and with it zeroed the TEXT CRC is b6616340. It
- * is the M1 encoder's build of the firmware the M2 and M3 run on 27.2
+ * The M1 (T8103) with the macOS 27.2 stub, as on the MacBook Air (J313) and
+ * Mac mini (J274): the bootloader preloads TEXT 0x114000 and DATA 0x128000
+ * and, as it does for the M1 Pro's and M2's 6070 builds, fills the 64-bit
+ * cell at TEXT 0x423c with the firmware's alias of DATA (the low 32 bits are
+ * DATA's DART address); on J274 it also sets the 32-bit per-boot word at TEXT
+ * 0x4224, which J313 leaves zero. With both zeroed the TEXT CRC is b6616340.
+ * It is the M1 encoder's build of the firmware the M2 and M3 run on 27.2
  * (9013.55.1), and it starts the way theirs do:
  * the boot configuration handshake as device 7 with handshake type 7, the
  * 26B123 command layout, codec clocks ungated by clearing the mailbox idle
@@ -204,6 +219,7 @@ const struct ave_variant ave_t8103 = {
 	.lfs_ref_scale = 2,
 	.text_crc = AVE_FW_TEXT_CRC_T8103_26B123,
 	.text_link_cell = 0x423c,
+	.text_boot_word = 0x4224,
 	.mbox_idle = 0x38,
 	.restore_data_first = true,
 	.boot_qualified = true,
@@ -220,10 +236,13 @@ const struct ave_variant ave_t8103 = {
  * start are the M4 Pro's. The word at TEXT 0x4224 is left zero by the
  * J616c's loader; a loader that sets it is retried with it zeroed. Both
  * encoders take this build; only the first (ADT ave0) has run it, as the
- * loader leaves the second disabled.
+ * loader leaves the second disabled. The M4 Pro's 27.2 build has the same
+ * TEXT size and start, its own TEXT CRC and the M4 Pro's 0x12c000 DATA.
  */
 static const struct ave_fw_build ave_t6041_26b123_builds[] = {
 	{ "26B123", 0x154000, 0x130000, AVE_FW_TEXT_CRC_T6041_26B123, 0x4224 },
+	/* The M4 Pro's (J616s): DATA 0x12c000, as on 25G83 */
+	{ "26B123", 0x154000, 0x12c000, AVE_FW_TEXT_CRC_T6040_26B123, 0x4224 },
 };
 
 static const struct ave_variant ave_t6041_26b123 = {
@@ -269,20 +288,23 @@ const struct ave_variant ave_t6041 = {
 };
 
 /*
- * The M3 (T8122) with the macOS 26.6.2 (25G83) stub, as on the MacBook Air
- * (J613): the bootloader preloads TEXT 0x128000 and DATA 0x128000. Its boot
- * device IDs and command layout are not qualified yet, so this build binds
- * probe-only: it checks the handoff and releases the encoder's power domains
- * at runtime suspend while refusing to start the coprocessor or encode.
+ * The M3 (T8122) with unqualified stub builds, as on the MacBook Air (J613):
+ * - macOS 26.6.2 (25G83): TEXT 0x128000, DATA 0x128000
+ * - os-fw 14.7:           TEXT 0xe4000,  DATA 0x128000
+ * Their boot device IDs and command layouts are not qualified yet, so these
+ * builds bind probe-only: the driver checks the handoff and releases the
+ * encoder's power domains at runtime suspend while refusing to start the
+ * coprocessor or encode.
  */
-static const struct ave_fw_build ave_t8122_25g83_builds[] = {
+static const struct ave_fw_build ave_t8122_probe_builds[] = {
 	{ "25G83", 0x128000, 0x128000, 0 },
+	{ "14.7", 0xe4000, 0x128000, 0 },
 };
 
-static const struct ave_variant ave_t8122_25g83 = {
+static const struct ave_variant ave_t8122_probe_only = {
 	.regs = &ave_coproc_6070,
-	.builds = ave_t8122_25g83_builds,
-	.build_count = ARRAY_SIZE(ave_t8122_25g83_builds),
+	.builds = ave_t8122_probe_builds,
+	.build_count = ARRAY_SIZE(ave_t8122_probe_builds),
 	.lfs_ref_scale = 2,
 };
 
@@ -295,7 +317,8 @@ static const struct ave_variant ave_t8122_25g83 = {
  * and speaks the 26B123 command layout. Its codec clocks stay gated until the
  * mailbox idle word is cleared, and the bootloader's code base (marked valid)
  * is left as it is. DATA is restored from the boot snapshot before every start.
- * The 26.6.2 stub's build, selected by its segment sizes, is ave_t8122_25g83.
+ * Unqualified stub builds (25G83, 14.7), selected by segment sizes, are in
+ * ave_t8122_probe_only.
  */
 const struct ave_variant ave_t8122 = {
 	.regs = &ave_coproc_6070,
@@ -312,7 +335,7 @@ const struct ave_variant ave_t8122 = {
 	.mbox_idle = 0x38,
 	.restore_data_first = true,
 	.boot_qualified = true,
-	.next_build = &ave_t8122_25g83,
+	.next_build = &ave_t8122_probe_only,
 };
 
 /*
@@ -457,6 +480,33 @@ static const struct ave_variant ave_t8142 = {
 	.device_type = 27,
 	.lfs_ref_scale = 2,
 	.text_crc = AVE_FW_TEXT_CRC_T8142_26A428,
+	.mbox_idle = 0x118,
+	.boot_qualified = true,
+};
+
+/*
+ * The M6 (T8152) with the macOS 27.2 (26B123) stub, as on the Mac mini
+ * (J873g): TEXT 0x14c000 (CRC 90325b61) and DATA 0x12c000. Uses device 30
+ * (handshake type 30), the v40 coprocessor register layout, SVE mailbox idle
+ * at +0x118, and the 26B123 command layout. The J804/J833ct 27.2 build
+ * (26B7124, also 27.2.1 26B7131) is the same code under another CRC.
+ */
+static const struct ave_fw_build ave_t8152_builds[] = {
+	{ "26B123", 0x14c000, 0x12c000, AVE_FW_TEXT_CRC_T8152_26B123, 0x4224 },
+	{ "26B7124", 0x14c000, 0x12c000, AVE_FW_TEXT_CRC_T8152_26B7124, 0x4224 },
+};
+
+static const struct ave_variant ave_t8152 = {
+	.regs = &ave_coproc_v40,
+	.builds = ave_t8152_builds,
+	.build_count = ARRAY_SIZE(ave_t8152_builds),
+	.boot_device_id = 30,
+	.boot_arg_value = AVE_COPROC_BOOT_ARG_VALUE,
+	.timebase_multiplier = 1,
+	.vcbar_mask = U64_MAX,
+	.vcbar_flags = AVE_COPROC_VCBAR_VALID,
+	.device_type = 30,
+	.lfs_ref_scale = 2,
 	.mbox_idle = 0x118,
 	.boot_qualified = true,
 };
@@ -651,6 +701,17 @@ static int ave_dart_audit_show(struct seq_file *m, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(ave_dart_audit);
 
+static int ave_fw_log_debugfs_show(struct seq_file *m, void *unused)
+{
+	struct ave_dev *ave = m->private;
+
+	mutex_lock(&ave->hw_lock);
+	ave_fw_log_show(ave, m);
+	mutex_unlock(&ave->hw_lock);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(ave_fw_log_debugfs);
+
 static void ave_debugfs_init(struct ave_dev *ave)
 {
 	static const char *const names[2][AVE_IMAGE_COUNT] = {
@@ -672,6 +733,8 @@ static void ave_debugfs_init(struct ave_dev *ave)
 	debugfs_create_file("inject_wedge", 0200, ave->debugfs, ave,
 			    &ave_inject_wedge_fops);
 	debugfs_create_file("dart_audit", 0400, ave->debugfs, ave, &ave_dart_audit_fops);
+	debugfs_create_file("fw_log", 0400, ave->debugfs, ave, &ave_fw_log_debugfs_fops);
+	debugfs_create_u8("fw_log_level", 0600, ave->debugfs, &ave->fw_log_level);
 	for (unsigned int c = 0; c < 2; c++)
 		for (unsigned int k = 0; k < AVE_IMAGE_COUNT; k++) {
 			struct debugfs_blob_wrapper *blob;
@@ -755,7 +818,8 @@ static int ave_map_darts(struct ave_dev *ave)
 			of_node_put(args.np);
 			return ret;
 		}
-		if (!of_device_is_compatible(args.np, "apple,t8110-dart") ||
+		if ((!of_device_is_compatible(args.np, "apple,t8110-dart") &&
+		     !of_device_is_compatible(args.np, "apple,t8152-ave-dart")) ||
 		    args.args_count != 1 || args.args[0] >= 32 ||
 		    of_address_to_resource(args.np, 0, &res)) {
 			of_node_put(args.np);
@@ -874,9 +938,12 @@ static int ave_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	ret = devm_pm_domain_attach_list(dev, &pd_data, &ave->pd_list);
-	if (ret < 0)
-		return dev_err_probe(dev, ret, "cannot attach power domains\n");
+	if (!dev->pm_domain) {
+		ret = devm_pm_domain_attach_list(dev, &pd_data, &ave->pd_list);
+		if (ret < 0)
+			return dev_err_probe(dev, ret,
+					     "cannot attach power domains\n");
+	}
 
 	ret = ave_attach_dma_faults(ave);
 	if (ret)
@@ -1035,6 +1102,7 @@ static const struct of_device_id ave_of_match[] = {
 	{ .compatible = "apple,t8132-ave", .data = &ave_t8132 },
 	{ .compatible = "apple,t8140-ave", .data = &ave_t8140 },
 	{ .compatible = "apple,t8142-ave", .data = &ave_t8142 },
+	{ .compatible = "apple,t8152-ave", .data = &ave_t8152 },
 	{}
 };
 MODULE_DEVICE_TABLE(of, ave_of_match);

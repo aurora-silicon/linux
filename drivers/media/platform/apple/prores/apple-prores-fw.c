@@ -34,6 +34,30 @@ static_assert(APRI_T8142_FIRMWARE_SIZE ==
 	      (APRI_SYSTEM_COUNT + APRI_CORE_COUNT + APRI_T8142_WRAPPER_COUNT +
 	       APRI_CONTROL_COUNT) * APRI_ENTRY_SIZE);
 
+static_assert(APRI_T8152_FIRMWARE_SIZE ==
+	      APRI_HEADER_SIZE + APRI_T8152_BLOCKS * APRI_BLOCK_HEADER_SIZE +
+	      (APRI_SYSTEM_COUNT + APRI_CORE_COUNT + APRI_T8152_WRAPPER_COUNT +
+	       APRI_CONTROL_COUNT) * APRI_ENTRY_SIZE);
+
+static_assert(APRI_T6031_FIRMWARE_SIZE ==
+	      APRI_HEADER_SIZE + APRI_T6041_BLOCKS * APRI_BLOCK_HEADER_SIZE +
+	      (APRI_T6031_SYSTEM_COUNT + APRI_T6031_CORE_COUNT +
+	       APRI_T6031_WRAPPER_COUNT) * APRI_ENTRY_SIZE);
+
+/*
+ * T6031 and T6032 have T6041's three blocks and windows. Both chips, and both
+ * T6032 dies, program the same tables, so one container serves them all.
+ */
+const struct apri_layout apri_t6031 = {
+	.soc = 0x6031,
+	.blocks = APRI_T6041_BLOCKS,
+	.size = APRI_T6031_FIRMWARE_SIZE,
+	.counts = { APRI_T6031_SYSTEM_COUNT, APRI_T6031_CORE_COUNT,
+		    APRI_T6031_WRAPPER_COUNT },
+	.limits = { 0x4000, 0x4000, 0x1000000 },
+};
+EXPORT_SYMBOL_IF_KUNIT(apri_t6031);
+
 const struct apri_layout apri_t6041 = {
 	.soc = 0x6041,
 	.blocks = APRI_T6041_BLOCKS,
@@ -77,6 +101,20 @@ const struct apri_layout apri_t8142 = {
 	.limits = { 0x4000, 0x4000, 0x1000000, 0x4000 },
 };
 EXPORT_SYMBOL_IF_KUNIT(apri_t8142);
+
+/*
+ * T8152 has T8142's four APRI blocks, with 0 EL1 AXI-to-fabric wrapper rows
+ * (the SCODEC AXI-to-fabric bridge is owned by PMGR2 PSD firmware).
+ */
+const struct apri_layout apri_t8152 = {
+	.soc = 0x8152,
+	.blocks = APRI_T8152_BLOCKS,
+	.size = APRI_T8152_FIRMWARE_SIZE,
+	.counts = { APRI_SYSTEM_COUNT, APRI_CORE_COUNT, APRI_T8152_WRAPPER_COUNT,
+		    APRI_CONTROL_COUNT },
+	.limits = { 0x4000, 0x4000, 0x1000000, 0x4000 },
+};
+EXPORT_SYMBOL_IF_KUNIT(apri_t8152);
 
 static bool apri_offset_seen(const struct apr_init_block *block, u32 offset)
 {

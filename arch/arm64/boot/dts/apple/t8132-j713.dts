@@ -83,6 +83,12 @@
 &aop_audio {
 	apple,chassis-name = "J713";
 	apple,machine-kind = "MacBook Air";
+	/*
+	 * The low-power microphone ring: the stream of the ADT's
+	 * lp-mic-io-buffer-device (dart-aop mapper-admac-base-ns, shared
+	 * with admac1).
+	 */
+	iommus = <&aop_dart 8>;
 };
 
 /*
@@ -260,3 +266,18 @@
 	memory-region = <&dcpext1_text>, <&dcpext1_data>, <&dcpext1_heap>;
 	memory-region-names = "text", "data", "heap";
 };
+
+/*
+ * SWDF/SWUF can stay busy without end in CMD1 on the J713's SN201202x
+ * controllers (reproduced against a dual-role PD partner), wedging
+ * subsequent SWSr/LOCK/SSPS commands with -EBUSY until controller reset.
+ */
+&hpm0 {
+	apple,no-data-role-swap;
+};
+
+&hpm1 {
+	apple,no-data-role-swap;
+};
+
+#include "macbook-air-13-camera-cutout.dtsi"

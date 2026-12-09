@@ -334,6 +334,7 @@ impl Shared {
                                 }
                             }
                             firmware.power.release_clpc_now();
+                            firmware.events.invalidate_statistics();
                             self.active_flights.store(0, Ordering::Release);
                             Ok(())
                         } else {
@@ -390,12 +391,15 @@ impl Shared {
                                 );
                             }
                         }
-                        firmware.sleep_restart(held)
+                        firmware.sleep_restart(held).map(|()| {
+                            firmware.events.invalidate_statistics();
+                        })
                     })
                 }
                 _ => self.raise_domain(),
             }
         };
+        self.sleep_epoch.fetch_add(1, Ordering::AcqRel);
         self.sleeping.store(false, Ordering::Release);
         match result {
             Ok(()) => {
@@ -496,6 +500,10 @@ impl Gpu {
         let _ = self.shared.sleep_up(held, restore_sram);
     }
 }
+
+/// g16 has not opted into hibernation-restore containment; it keeps its
+/// current behaviour via the no-op default.
+impl crate::gpu::HibRestoreContain for Gpu {}
 
 /// # Safety
 ///

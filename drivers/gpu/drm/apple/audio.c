@@ -356,7 +356,7 @@ static int dcpaud_rule_channels(struct snd_pcm_hw_params *params,
 
 static int dcpaud_refine_fmt_mask(struct snd_mask *m, u64 mask)
 {
-	struct snd_mask mask_mask;
+	struct snd_mask mask_mask = { };
 
 	if (!mask)
 		return -EINVAL;
