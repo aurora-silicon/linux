@@ -87,6 +87,16 @@
 #define APRI_T6031_FIRMWARE_SIZE	2128
 #define APRI_T6041_FIRMWARE_NAME	"apple/prores-t6041-init.bin"
 #define APRI_T6041_FIRMWARE_SIZE	2728
+/*
+ * The ProRes engine outside the SCODEC block (T6031/T6032 apr1 and apr3,
+ * T6041 apr1) has only its core and wrapper windows. Its own container keeps
+ * the three-block layout with an empty system block, the core rows of the
+ * SCODEC engine and the rows of its own AXI-to-fabric wrapper.
+ */
+#define APRI_T6031_STANDALONE_FIRMWARE_NAME	"apple/prores-t6031-standalone-init.bin"
+#define APRI_T6031_STANDALONE_FIRMWARE_SIZE	1240
+#define APRI_T6041_STANDALONE_FIRMWARE_NAME	"apple/prores-t6041-standalone-init.bin"
+#define APRI_T6041_STANDALONE_FIRMWARE_SIZE	1564
 #define APRI_T6050_FIRMWARE_NAME	"apple/prores-t6050-init.bin"
 #define APRI_T6050_FIRMWARE_SIZE	2880
 #define APRI_T8132_FIRMWARE_NAME	"apple/prores-t8132-init.bin"
@@ -106,6 +116,8 @@
 #define APRI_T6031_SYSTEM_COUNT		52
 #define APRI_T6031_CORE_COUNT		65
 #define APRI_T6031_WRAPPER_COUNT	57
+#define APRI_T6031_STANDALONE_WRAPPER_COUNT	35
+#define APRI_T6041_STANDALONE_WRAPPER_COUNT	47
 /* T8132 brings up its AXI wrapper with fewer rows than T6041 */
 #define APRI_T8132_WRAPPER_COUNT	48
 /* T8142's AXI-to-fabric wrapper takes 38 rows where T6041 and T6050 take 62. */
@@ -280,7 +292,9 @@ int apr_parse_frame(const u8 *data, size_t bytes, struct apr_prores_info *info);
 int apr_check_output(const u8 *out, size_t capacity, u32 *frame_bytes);
 int apr_parse_raw_frame(const u8 *data, size_t bytes, struct apr_raw_info *info);
 extern const struct apri_layout apri_t6031;
+extern const struct apri_layout apri_t6031_standalone;
 extern const struct apri_layout apri_t6041;
+extern const struct apri_layout apri_t6041_standalone;
 extern const struct apri_layout apri_t6050;
 extern const struct apri_layout apri_t8132;
 extern const struct apri_layout apri_t8142;
