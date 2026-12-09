@@ -10,6 +10,7 @@
 #include <linux/soc/apple/j613-display.h>
 #include <kunit/visibility.h>
 #include <linux/aperture.h>
+#include <linux/capture_privacy.h>
 #include <linux/component.h>
 #include <linux/completion.h>
 #include <linux/dma-fence.h>
