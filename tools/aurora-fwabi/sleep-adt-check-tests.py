@@ -8,7 +8,9 @@ CPU core domains left out), and every binding of
 tools/aurora-fwabi/sleep-adt-check.py equals sleep-adt.json. Mutations run
 the check on a copy with one change and must fail: a word dropped from a
 header list, a header word repeated, a word dropped from a board's ADT list,
-and a bound board whose ADT names another PMGR. The control also regenerates
+a bound board whose ADT names another PMGR, a profile that reads its lists
+from the ADT given a table back (or its .ps_adt dropped), and a board of such
+a profile whose ADT list is empty. The control also regenerates
 into a copy: a payload of an unbound SoC is skipped, and a payload of a board
 already in the data that no longer parses fails without writing; a payload
 of an unbound SoC or without a target-type is reported as SKIP.
@@ -111,9 +113,26 @@ def other_pmgr(t):
     return json.dumps(d)
 
 
+def adt_table(t):
+    return re.sub(r'(\t\.ps_adt = true,\n)', r'\1\t.ps_aon_all = SLEEP_WORDS(t8122_ps_all),\n', t, count=1)
+
+
+def adt_flag(t):
+    return re.sub(r'\t\.ps_adt = true,\n', '', t, count=1)
+
+
+def adt_empty(t):
+    d = json.loads(t)
+    d['boards']['j433']['ps']['1'] = []
+    return json.dumps(d)
+
+
 MUTATIONS = {'drop-word': (Path(chk.SOC) / 'sleep-t6030.h', drop_word),
              'repeat-word': (Path(chk.SOC) / 'sleep-t8152.h', repeat_word),
-             'adt-word': (Path(chk.DATA), adt_word), 'other-pmgr': (Path(chk.DATA), other_pmgr)}
+             'adt-word': (Path(chk.DATA), adt_word), 'other-pmgr': (Path(chk.DATA), other_pmgr),
+             'adt-table': (Path(chk.SOC) / 'sleep-t8122.h', adt_table),
+             'adt-flag': (Path(chk.SOC) / 'sleep.c', adt_flag),
+             'adt-empty': (Path(chk.DATA), adt_empty)}
 
 
 def main():
@@ -125,7 +144,8 @@ def main():
     root = ROOT
     if a.mutation:
         root = Path(tempfile.mkdtemp(prefix='sleep-adt-check-'))
-        for rel in {Path(chk.SOC) / h for h, *_ in chk.BINDINGS} | {Path(chk.DATA)}:
+        for rel in ({Path(chk.SOC) / h for h, *_ in chk.BINDINGS} |
+                    {Path(chk.SOC) / h for h, *_ in chk.ADT_PROFILES} | {Path(chk.DATA)}):
             (root / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(ROOT / rel, root / rel)
         rel, fn = MUTATIONS[a.mutation]
@@ -136,8 +156,9 @@ def main():
     errors, _, _ = chk.check(root)
     print('\n'.join(errors))
     assert not errors, 'a power-state list differs from the ADT'
-    assert len(chk.BINDINGS) >= 6
-    print(f'PASS: {len(chk.BINDINGS)} power-state lists equal the ADT of their boards')
+    assert len(chk.BINDINGS) >= 4 and len(chk.ADT_PROFILES) >= 2
+    print(f'PASS: {len(chk.BINDINGS)} power-state lists equal the ADT of their boards, '
+          f'{len(chk.ADT_PROFILES)} profiles read theirs from the ADT')
     return 0
 
 

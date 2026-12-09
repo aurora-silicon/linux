@@ -811,6 +811,11 @@ struct apple_sleep_soc {
 	/* Every power word, saved at the commit and checked at the wake */
 	struct apple_sleep_words ps_all;
 	struct apple_sleep_words ps_aon_all;
+	/*
+	 * ps_all and ps_aon_all, each one left empty above, are the board's: every word the
+	 * live ADT's /arm-io/pmgr "ps-regs" marks in "ps" and in "ps-aon", read at the probe.
+	 */
+	bool ps_adt;
 	/* On at macOS's commit and left off by Linux */
 	struct apple_sleep_words ps_macos_on;
 	/* Off at macOS's commit, in the order it lowers them */
@@ -1019,6 +1024,9 @@ struct apple_sleep {
 	u16 extra_lowered;
 	/* bits 0-15 extra_off's words, bit 31 a display's ADMA */
 	u32 extra_stuck;
+	/* The board's full lists: the SoC's, or with ps_adt those the live ADT marks */
+	struct apple_sleep_words ps_all;
+	struct apple_sleep_words ps_aon_all;
 	/* For each word of ps_all and ps_aon_all: at the commit, as the wake found it, late */
 	u32 *ps_commit;
 	u32 *ps_aon_commit;
@@ -5905,7 +5913,7 @@ static void apple_sleep_set_wd2(struct apple_sleep *s, unsigned int secs)
 
 static void sleep_ps_save(struct apple_sleep *s)
 {
-	const struct apple_sleep_words *all = &s->soc->ps_all, *aon = &s->soc->ps_aon_all;
+	const struct apple_sleep_words *all = &s->ps_all, *aon = &s->ps_aon_all;
 	int i;
 
 	for (i = 0; i < all->count; i++)
@@ -5958,7 +5966,7 @@ static int sleep_ps_restore(void __iomem *reg, u32 saved)
 /* Whether the domain at @offset was on as the wake found it. */
 static bool sleep_ps_woke_on(struct apple_sleep *s, u32 offset)
 {
-	const struct apple_sleep_words *all = &s->soc->ps_all;
+	const struct apple_sleep_words *all = &s->ps_all;
 	int i = sleep_ps_find(all->offset, all->count, offset);
 
 	return i >= 0 && FIELD_GET(PS_ACTUAL, s->ps_woke[i]);
@@ -5987,9 +5995,8 @@ static bool sleep_ps_dropped(u32 saved, u32 woke)
 
 static void sleep_ps_rewake_begin(struct apple_sleep *s)
 {
-	const struct apple_sleep_soc *soc = s->soc;
-	const u32 *all = soc->ps_all.offset, *aon = soc->ps_aon_all.offset;
-	unsigned int n = soc->ps_all.count, naon = soc->ps_aon_all.count;
+	const u32 *all = s->ps_all.offset, *aon = s->ps_aon_all.offset;
+	unsigned int n = s->ps_all.count, naon = s->ps_aon_all.count;
 	int i;
 
 	memset(s->ps_done, 0, n * sizeof(*s->ps_done));
@@ -6007,14 +6014,13 @@ static void sleep_ps_rewake_begin(struct apple_sleep *s)
 static void sleep_ps_rewake_words(struct apple_sleep *s, const struct apple_sleep_words *order,
 				  bool aon)
 {
-	const struct apple_sleep_soc *soc = s->soc;
 	int i, j;
 
 	for (j = 0; j < order->count; j++) {
 		u32 offset = order->offset[j] & ~SLEEP_PS_WAKE_AON;
 
 		if (aon || (order->offset[j] & SLEEP_PS_WAKE_AON)) {
-			i = sleep_ps_find(soc->ps_aon_all.offset, soc->ps_aon_all.count, offset);
+			i = sleep_ps_find(s->ps_aon_all.offset, s->ps_aon_all.count, offset);
 			if (i < 0 || s->ps_aon_done[i] ||
 			    !FIELD_GET(PS_TARGET, s->ps_aon_commit[i]))
 				continue;
@@ -6023,7 +6029,7 @@ static void sleep_ps_rewake_words(struct apple_sleep *s, const struct apple_slee
 			if (sleep_ps_restore(s->ps_aon + offset, s->ps_aon_commit[i]))
 				s->ps_aon_late[i] = true;
 		} else {
-			i = sleep_ps_find(soc->ps_all.offset, soc->ps_all.count, offset);
+			i = sleep_ps_find(s->ps_all.offset, s->ps_all.count, offset);
 			if (i < 0 || s->ps_done[i] || !FIELD_GET(PS_TARGET, s->ps_commit[i]))
 				continue;
 			s->ps_done[i] = true;
@@ -6036,15 +6042,15 @@ static void sleep_ps_rewake_words(struct apple_sleep *s, const struct apple_slee
 
 static void sleep_ps_rewake_settle(struct apple_sleep *s)
 {
-	const u32 *all = s->soc->ps_all.offset, *aon = s->soc->ps_aon_all.offset;
+	const u32 *all = s->ps_all.offset, *aon = s->ps_aon_all.offset;
 	int i, pass;
 
 	for (pass = 0; pass < PS_REWAKE_PASSES; pass++) {
-		for (i = 0; i < s->soc->ps_all.count; i++)
+		for (i = 0; i < s->ps_all.count; i++)
 			if (s->ps_late[i])
 				s->ps_late[i] = sleep_ps_restore(sleep_power_reg(s, all[i]),
 								 s->ps_commit[i]);
-		for (i = 0; i < s->soc->ps_aon_all.count; i++)
+		for (i = 0; i < s->ps_aon_all.count; i++)
 			if (s->ps_aon_late[i])
 				s->ps_aon_late[i] = sleep_ps_restore(s->ps_aon + aon[i],
 								     s->ps_aon_commit[i]);
@@ -6053,9 +6059,8 @@ static void sleep_ps_rewake_settle(struct apple_sleep *s)
 
 static void sleep_ps_rewake_rest(struct apple_sleep *s)
 {
-	const struct apple_sleep_soc *soc = s->soc;
-	const u32 *all = soc->ps_all.offset, *aon = soc->ps_aon_all.offset;
-	unsigned int n = soc->ps_all.count, naon = soc->ps_aon_all.count;
+	const u32 *all = s->ps_all.offset, *aon = s->ps_aon_all.offset;
+	unsigned int n = s->ps_all.count, naon = s->ps_aon_all.count;
 	bool *redo = s->ps_late, *redo_aon = s->ps_aon_late;
 	bool *done = s->ps_done, *done_aon = s->ps_aon_done;
 	int i, pass;
@@ -6128,7 +6133,7 @@ static void sleep_ps_report_off(struct apple_sleep *s, const char *name,
 
 static void sleep_ps_rewake_report(struct apple_sleep *s)
 {
-	const struct apple_sleep_words *all = &s->soc->ps_all, *aon = &s->soc->ps_aon_all;
+	const struct apple_sleep_words *all = &s->ps_all, *aon = &s->ps_aon_all;
 	int i;
 
 	sleep_ps_report_off(s, "PMGR", all, s->ps_commit, s->ps_woke);
@@ -7862,8 +7867,8 @@ static int apple_sleep_enter(suspend_state_t state)
 		 * digest can only count; aon: every word on without AUTO_ENABLE.
 		 */
 		if (s->soc->ops->macos_off_at_commit) {
-			const struct apple_sleep_words *all = &s->soc->ps_all;
-			const struct apple_sleep_words *aon = &s->soc->ps_aon_all;
+			const struct apple_sleep_words *all = &s->ps_all;
+			const struct apple_sleep_words *aon = &s->ps_aon_all;
 			/* Interrupts are off here: no allocation. */
 			static char line[1024];
 			int i, n = 0;
@@ -9711,17 +9716,26 @@ static unsigned int apple_sleep_undescribed(struct apple_sleep *s)
 	return missing;
 }
 
-/* The books kept for each word of the SoC's lists */
+#include "sleep-adt.h"
+
+/* The books kept for each word of the board's lists */
 static int apple_sleep_alloc_books(struct apple_sleep *s)
 {
 	const struct apple_sleep_soc *soc = s->soc;
-	unsigned int n = soc->ps_all.count, naon = soc->ps_aon_all.count;
 	struct device *dev = s->dev;
+	unsigned int n, naon;
+	int ret;
 
 	/* One bit, and one gate, for each */
 	if (soc->nstray > BITS_PER_LONG || soc->ngate_coprocs > SLEEP_GATES_MAX ||
 	    soc->nps_wr_dis > SLEEP_PS_WR_DIS_MAX)
 		return dev_err_probe(dev, -EINVAL, "the SoC's lists are too long\n");
+
+	ret = apple_sleep_ps_lists(s);
+	if (ret)
+		return ret;
+	n = s->ps_all.count;
+	naon = s->ps_aon_all.count;
 
 	s->ps_on_saved = devm_kcalloc(dev, soc->ps_macos_on.count, sizeof(u32), GFP_KERNEL);
 	s->ps_off_saved = devm_kcalloc(dev, soc->ps_macos_off.count, sizeof(u32), GFP_KERNEL);
@@ -10165,6 +10179,9 @@ static int apple_sleep_probe(struct platform_device *pdev)
 	s->soc = of_device_get_match_data(dev);
 	if (!s->soc)
 		return -ENODEV;
+	/* The SoC's, until apple_sleep_alloc_books() reads a SoC with ps_adt's from the ADT */
+	s->ps_all = s->soc->ps_all;
+	s->ps_aon_all = s->soc->ps_aon_all;
 	/*
 	 * A machine whose firmware has been through full sleeps and wakes on an untested SoC's
 	 * path says so in its node: deep sleep is offered, is the default, and commits, with the
@@ -10581,35 +10598,6 @@ static const struct apple_sleep_word t8132_stray_words[] = {
 	{ "AVD_SYS", 0x580 }, { "VENC_SYS", 0x308 }, { "GFX", 0x250 }, { "JPG", 0x578 },
 };
 
-/* Every power word in the J713's ADT, as t8140_ps_all[] is T8140's. */
-static const u32 t8132_ps_all[] = {
-	0x0, 0x8, 0x10, 0x18, 0x20, 0x28, 0x30, 0x38, 0x40, 0x48,
-	0x50, 0x58, 0x100, 0x108, 0x110, 0x118, 0x120, 0x128, 0x130, 0x138,
-	0x140, 0x148, 0x150, 0x158, 0x160, 0x168, 0x170, 0x178, 0x180, 0x188,
-	0x190, 0x198, 0x1a0, 0x1a8, 0x1b0, 0x1b8, 0x1c0, 0x1c8, 0x1d0, 0x1d8,
-	0x1e0, 0x1e8, 0x228, 0x230, 0x238, 0x240, 0x248, 0x250, 0x258, 0x260,
-	0x268, 0x270, 0x278, 0x280, 0x288, 0x290, 0x298, 0x2a0, 0x2a8, 0x2b0,
-	0x2b8, 0x2c0, 0x2c8, 0x2d0, 0x2d8, 0x2e0, 0x2e8, 0x2f0, 0x2f8, 0x300,
-	0x308, 0x310, 0x318, 0x320, 0x328, 0x330, 0x338, 0x340, 0x348, 0x350,
-	0x358, 0x360, 0x368, 0x370, 0x378, 0x380, 0x388, 0x390, 0x398, 0x3a0,
-	0x3a8, 0x3b0, 0x3b8, 0x3c0, 0x3c8, 0x3d0, 0x3d8, 0x3e0, 0x3e8, 0x3f0,
-	0x3f8, 0x400, 0x408, 0x410, 0x418, 0x420, 0x428, 0x430, 0x438, 0x440,
-	0x448, 0x450, 0x458, 0x460, 0x468, 0x470, 0x478, 0x480, 0x488, 0x490,
-	0x498, 0x4a0, 0x4a8, 0x4b0, 0x4b8, 0x4c0, 0x4c8, 0x4d0, 0x4d8, 0x4e0,
-	0x4e8, 0x4f0, 0x530, 0x538, 0x540, 0x548, 0x550, 0x558, 0x560, 0x568,
-	0x570, 0x578, 0x580, 0xc00, 0x4000, 0x4008, 0x4010, 0x4018, 0x8000, 0x8008,
-	0x8010, 0x8018, 0x8020, 0xc000, 0xc008, 0xc010, 0xc018, 0x10000,
-};
-
-static const u32 t8132_ps_aon_all[] = {
-	0x0, 0x58, 0x60, 0x68, 0x70, 0x78, 0x80, 0x88, 0x90, 0x98,
-	0xa0, 0xa8, 0xb0, 0xb8, 0xc0, 0xc8, 0xd0, 0xd8, 0xe0, 0xe8,
-	0x4020, 0x4090, 0x40b8, 0x40c0, 0x40c8, 0x40d0, 0x40d8, 0x40e0, 0x40e8, 0x40f0,
-	0x40f8, 0x4100, 0x4108, 0x4110, 0x4118, 0x4120, 0x4128, 0x4130, 0x4138, 0x4140,
-	0x4148, 0x4150, 0x4158, 0x4160, 0x4168, 0x8028, 0x8030, 0x8038, 0x8040, 0x8048,
-	0x8080, 0x8088,
-};
-
 static const u32 t8132_ps_wake_order[] = {
 	0xc00, 0x110, 0x118, 0x120, 0x178, 0x2d0, 0x2d8, 0x2e0,
 	0x3c8, 0x3d0, 0x3d8, 0x3e0, 0x3e8, 0x3f0, 0x488, 0x490,
@@ -10758,8 +10746,8 @@ static const struct apple_sleep_soc t8132_sleep_soc = {
 	.pwrgate_wake = { 0x000, 0x060 },
 	.pwrgate_cpm = { 0x0a0, 0x0a8 },
 	.pwrgate_disp = { { 0x104c, 0x1070 }, { 0x16cc, 0x16f0 }, { 0x1b4c, 0x1b70 } },
-	.ps_all = SLEEP_WORDS(t8132_ps_all),
-	.ps_aon_all = SLEEP_WORDS(t8132_ps_aon_all),
+	/* Every word the board's ADT marks in "ps" and "ps-aon" */
+	.ps_adt = true,
 	.ps_macos_on = SLEEP_WORDS(t8132_ps_macos_on),
 	.ps_macos_off = SLEEP_WORDS(t8132_ps_macos_off),
 	.ps_aon_macos_off = SLEEP_WORDS(t8132_ps_aon_macos_off),
@@ -11061,7 +11049,7 @@ static bool t8142_macos_untraced(u32 offset)
 
 static void t8142_commit_digest(struct apple_sleep *s)
 {
-	const struct apple_sleep_words *all = &s->soc->ps_all, *aon = &s->soc->ps_aon_all;
+	const struct apple_sleep_words *all = &s->ps_all, *aon = &s->ps_aon_all;
 	u8 noauto = 0, untraced = 0, first[1] = { 0xff }, aon_noauto = 0, aon_first = 0xff;
 	unsigned int i;
 	u32 v;
