@@ -1731,6 +1731,44 @@
 		power-domains = <&ps_apcie_sys_gp>;
 	};
 
+	/* ADT /arm-io/apcie0-piodma. */
+	apcie0_piodma: dma@410030000 {
+		compatible = "apple,t6041-pcie-piodma", "apple,pcie-piodma";
+		reg = <0x4 0x10030000 0x0 0x4000>,
+		      <0x4 0x10034000 0x0 0x4000>,
+		      <0x4 0x10038000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1725 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&pcie_dart 17>;
+		status = "okay";
+	};
+
+	/* ADT /arm-io/apcie1-piodma. */
+	apcie1_piodma: dma@411030000 {
+		compatible = "apple,t6041-pcie-piodma", "apple,pcie-piodma";
+		reg = <0x4 0x11030000 0x0 0x4000>,
+		      <0x4 0x11034000 0x0 0x4000>,
+		      <0x4 0x11038000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1734 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&apcie1_dart 17>;
+		status = "okay";
+	};
+
+	/* ADT /arm-io/spi4, with the panel TCON (dp855) under it, as on T6040. */
+	spi4: spi@429110000 {
+		compatible = "apple,t6041-spi", "apple,t8103-spi";
+		reg = <0x4 0x29110000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1571 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&clkref>;
+		power-domains = <&ps_spi4>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		/* Panel/TCON control belongs to the display firmware. */
+		status = "disabled";
+	};
+
 	pcie0: pcie@1cb0000000 {
 		compatible = "apple,t6041-pcie", "apple,t6020-pcie";
 		reg = <0x1c 0xb0000000 0x0 0x1000000>,
