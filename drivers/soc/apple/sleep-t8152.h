@@ -427,8 +427,12 @@ static void t8152_wake(struct apple_sleep *s)
 			t8142_post_ret, t8142_alarm_counter, get_unaligned_le32(t8142_alarm));
 
 	if (s->cluster && s->cluster_len >= 0x208c) {
-		for (i = 0; i < soc->ncluster_cpu; i++)
+		for (i = 0; i < soc->ncluster_cpu; i++) {
 			writel(1, s->cluster + soc->cluster_cpu[i]);
+			readl_poll_timeout_atomic(s->cluster + soc->cluster_cpu[i] + 0x88,
+						  val, !(val & BIT(0)), 1,
+						  CLUSTER_TIMEOUT_US);
+		}
 	}
 
 	t8152_psd_restore(s);
