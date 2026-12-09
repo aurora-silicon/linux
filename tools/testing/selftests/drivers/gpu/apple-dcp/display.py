@@ -209,8 +209,13 @@ struct dcp_swap_submit_req_test {
 };
 #define DCP_FW_SWAP(d) ((d)->swap_req)
 enum { DCP_IOMFB_METHODS_DEFAULT = 0, DCP_IOMFB_METHODS_H17G = 1 };
+struct capture_privacy_provider { u64 confirmed; };
+static void capture_privacy_presented(struct capture_privacy_provider *p, u64 gen) { p->confirmed = gen; }
 struct apple_dcp {
     struct dcp_camera_indicator {
+        struct capture_privacy_provider cp;
+        bool cp_registered;
+        u64 cp_gen;
         struct dcp_indicator state;
         struct dcp_ind_slot slot;
         spinlock_t lock;

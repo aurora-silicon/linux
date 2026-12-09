@@ -2,6 +2,7 @@
 #ifndef _LINUX_SOC_APPLE_DISPLAY_H_
 #define _LINUX_SOC_APPLE_DISPLAY_H_
 
+#include <linux/capture_privacy.h>
 #include <linux/errno.h>
 #include <linux/kconfig.h>
 #include <linux/of.h>
@@ -198,7 +199,8 @@ static inline bool apple_dcp_capture_owned_of(const struct device_node *np,
 	struct device_node *dcp;
 	bool owned;
 
-	if (!IS_REACHABLE(CONFIG_DRM_APPLE) || !np)
+	/* Mode off: the kernel claims nothing, the desktop shows its own. */
+	if (!IS_REACHABLE(CONFIG_DRM_APPLE) || !np || !capture_privacy_enforced())
 		return false;
 	dcp = of_parse_phandle(np, prop, 0);
 	owned = dcp && of_device_is_available(dcp) &&

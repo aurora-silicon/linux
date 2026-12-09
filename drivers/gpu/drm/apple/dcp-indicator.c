@@ -54,6 +54,7 @@ int dcp_indicator_probe(struct apple_dcp *dcp)
 
 	if (of_property_read_u32(dcp->dev->of_node, "apple,camera-indicator-surface", &surf))
 		return 0;
+	ci->described = true;
 	/* The swap_done hook that confirms the indicator is on the non-H17G presents only. */
 	if (dcp_camera_indicator_unsupported(&dcp->hw)) {
 		dev_warn(dcp->dev, "no camera indicator: this DCP profile has no swap_done hook\n");
@@ -81,6 +82,11 @@ void dcp_indicator_release(struct apple_dcp *dcp)
 	struct dcp_camera_indicator *ci = &dcp->camera_ind;
 	unsigned long flags;
 
+	/* Before the plane goes: the core may still ask this display to show. */
+	if (ci->cp_registered) {
+		capture_privacy_provider_unregister(&ci->cp);
+		ci->cp_registered = false;
+	}
 	if (!ci->has_surf)
 		return;
 	scoped_guard(mutex, &ci->ctl) {
@@ -562,36 +568,6 @@ static void dcp_indicator_stop(struct apple_dcp *dcp)
 		dcp_indicator_off(dcp);
 }
 
-static bool dcp_indicator_presented(struct dcp_camera_indicator *ci,
-				    struct dcp_ind_presentation request)
-{
-	guard(spinlock_irqsave)(&ci->lock);
-	return dcp_ind_confirmed(&ci->state, request);
-}
-
-/* ctl held. On a failed admission or a release, keep all surviving owners. */
-static void dcp_indicator_restore_active(struct apple_dcp *dcp)
-{
-	struct dcp_camera_indicator *ci = &dcp->camera_ind;
-	int ret;
-
-	if (!ci->active_mask) {
-		dcp_indicator_stop(dcp);
-		return;
-	}
-	if (ci->plane) {
-		ret = dcp_indicator_request(dcp, ci->active_mask);
-		if (!ret || ret == -EBUSY)
-			return;
-		dev_warn(dcp->dev, "capture indicator mix restore failed: %d\n", ret);
-	}
-
-	/* Keep the demand across display unbind or modeset failure. */
-	guard(spinlock_irqsave)(&ci->lock);
-	dcp_ind_suspend(&ci->state);
-	ci->state.request.mask = ci->active_mask;
-}
-
 /*
  * Whether a CRTC of this DRM device other than @own is enabled. Takes each
  * CRTC lock in turn, after ctl as dcp_indicator_commit() does.
@@ -613,121 +589,195 @@ static bool dcp_other_display_lit(struct drm_device *drm, struct drm_crtc *own)
 	return lit;
 }
 
-/*
- * ctl held, the internal panel is off and refused the indicator. Admit the
- * capture like one that started before the blank when another display is
- * lit: its demand is kept, and the panel draws the indicator in its first
- * frame when it lights again. Checked under ctl, so a release, a new
- * admission or an indicator commit cannot interleave.
- */
-static int dcp_capture_admit_panel_off(struct apple_dcp *dcp, unsigned int bit)
+/* ---- capture privacy provider ---- */
+
+static struct apple_dcp *dcp_from_cp(struct capture_privacy_provider *p)
 {
+	return container_of(p, struct apple_dcp, camera_ind.cp);
+}
+
+/*
+ * The core asks for @kinds as its presentation @gen. Every call is a new
+ * request, even for the mask already shown: the core re-arms after a relight
+ * and needs a present that happened after it. Returns -ENODEV while the panel
+ * is off; the request is kept and drawn in the first frame when it lights.
+ */
+static int dcp_cp_show(struct capture_privacy_provider *p, u32 kinds, u64 gen,
+		       enum capture_privacy_style style)
+{
+	struct apple_dcp *dcp = dcp_from_cp(p);
 	struct dcp_camera_indicator *ci = &dcp->camera_ind;
-	struct drm_crtc *own = dcp->crtc ? &dcp->crtc->base : NULL;
+	unsigned long flags;
+	bool off;
 	int ret;
 
-	if (!dcp_ind_desktop_admits(true, dcp_other_display_lit(ci->plane->dev, own)))
+	guard(mutex)(&ci->ctl);
+	if (!kinds) {
+		scoped_guard(spinlock_irqsave, &ci->lock)
+			ci->cp_gen = gen;
+		cancel_delayed_work(&ci->watch);
+		dcp_indicator_stop(dcp);
+		return 0;
+	}
+	if (!ci->plane)
 		return -ENODEV;
-	ci->active_mask |= bit;
-	dcp_indicator_restore_active(dcp);
-	scoped_guard(spinlock_irqsave, &ci->lock)
-		ret = ci->state.state == DCP_IND_OFF ? 0 : -EAGAIN;
+
+	spin_lock_irqsave(&ci->lock, flags);
+	ret = dcp_ind_show(&ci->state, kinds);
+	if (!ret) {
+		ci->cp_gen = gen;
+		trace_dcp_capture_indicator(dcp, ci->state.request.generation, kinds, false);
+	}
+	spin_unlock_irqrestore(&ci->lock, flags);
+	if (ret)
+		return ret;
+
+	ret = dcp_ind_apply(&ci->state, true, &dcp_indicator_ops, dcp);
 	if (ret) {
-		/* The panel lit meanwhile: admission needs its present. */
-		ci->active_mask &= ~bit;
-		dcp_indicator_restore_active(dcp);
+		dcp_indicator_end(dcp);
 		return ret;
 	}
-	dev_dbg(dcp->dev, "capture %#x admitted with the internal panel off\n", bit);
-	return APPLE_DCP_CAPTURE_PANEL_OFF;
+	scoped_guard(spinlock_irqsave, &ci->lock)
+		off = dcp_ind_wants_resume(&ci->state);
+	return off ? -ENODEV : 0;
+}
+
+static bool dcp_cp_other_output_lit(struct capture_privacy_provider *p)
+{
+	struct apple_dcp *dcp = dcp_from_cp(p);
+	struct dcp_camera_indicator *ci = &dcp->camera_ind;
+	struct drm_crtc *own = dcp->crtc ? &dcp->crtc->base : NULL;
+
+	guard(mutex)(&ci->ctl);
+	return ci->plane && dcp_other_display_lit(ci->plane->dev, own);
+}
+
+static const struct capture_privacy_provider_ops dcp_cp_ops = {
+	.show = dcp_cp_show,
+	.other_output_lit = dcp_cp_other_output_lit,
+};
+
+/*
+ * From the DRM bind, once the indicator plane exists. A display the DT wires
+ * capture devices to registers even when its firmware profile cannot report
+ * presents (H17G): strict mode then refuses those captures for that reason,
+ * instead of for a missing display.
+ */
+void dcp_indicator_bind(struct apple_dcp *dcp)
+{
+	struct dcp_camera_indicator *ci = &dcp->camera_ind;
+	int ret;
+
+	if (!ci->described || ci->cp_registered)
+		return;
+	/* Without the CRTC every capture this display serves would be refused. */
+	if (WARN(!dcp->crtc, "%s: capture indicator bound before its CRTC\n", dev_name(dcp->dev)))
+		return;
+	ci->cp.panel = of_fwnode_handle(dcp->dev->of_node);
+	ci->cp.ops = &dcp_cp_ops;
+	ci->cp.caps = ci->has_surf ? CAPTURE_PRIVACY_CAP_CONFIRM : 0;
+	ret = capture_privacy_provider_register(&ci->cp);
+	if (ret) {
+		dev_warn(dcp->dev, "capture privacy provider not registered: %d\n", ret);
+		return;
+	}
+	ci->cp_registered = true;
+}
+
+/* CRTC enable/disable: every relight re-arms the running captures in the core. */
+void dcp_indicator_crtc_lit(struct apple_dcp *dcp, bool lit)
+{
+	struct dcp_camera_indicator *ci;
+
+	if (!dcp)
+		return;
+	ci = &dcp->camera_ind;
+	if (!ci->cp_registered)
+		return;
+	if (lit)
+		capture_privacy_output_ready(&ci->cp);
+	else
+		capture_privacy_output_lost(&ci->cp);
+}
+
+/*
+ * The capture API of the first indicator series, kept until its users call
+ * the capture privacy core themselves. One handle per display and kind.
+ */
+struct dcp_compat_handle {
+	struct device_node *np;
+	unsigned int bit;
+	struct capture_privacy_handle *h;
+};
+
+static DEFINE_MUTEX(dcp_compat_lock);
+static struct dcp_compat_handle dcp_compat[8];
+
+static struct dcp_compat_handle *dcp_compat_find(struct device_node *np, unsigned int bit)
+{
+	struct dcp_compat_handle *free = NULL;
+	unsigned int i;
+
+	lockdep_assert_held(&dcp_compat_lock);
+	for (i = 0; i < ARRAY_SIZE(dcp_compat); i++) {
+		if (dcp_compat[i].h && dcp_compat[i].np == np && dcp_compat[i].bit == bit)
+			return &dcp_compat[i];
+		if (!dcp_compat[i].h && !free)
+			free = &dcp_compat[i];
+	}
+	return free;
 }
 
 static int dcp_capture_set(struct device *dev, enum apple_dcp_capture_kind kind, bool on,
 			   bool desktop_ok)
 {
-	struct dcp_ind_presentation request;
-	struct dcp_camera_indicator *ci;
-	struct apple_dcp *dcp;
+	struct capture_privacy_handle *h;
+	struct dcp_compat_handle *slot;
+	enum capture_privacy_cover cover;
 	unsigned int bit;
-	unsigned long deadline, now;
-	long waited;
-	int ret;
 
 	switch (kind) {
 	case APPLE_DCP_CAPTURE_CAMERA:
-		bit = DCP_PRIVACY_CAMERA;
+		bit = CAPTURE_PRIVACY_CAMERA;
 		break;
 	case APPLE_DCP_CAPTURE_HQ_MIC:
-		bit = DCP_PRIVACY_HQ_MIC;
+		bit = CAPTURE_PRIVACY_MIC;
 		break;
 	case APPLE_DCP_CAPTURE_LP_MIC:
-		bit = DCP_PRIVACY_RAW_MIC;
+		bit = CAPTURE_PRIVACY_MIC_RAW;
 		break;
 	default:
 		return -EINVAL;
 	}
 
-	/* Serialize all capture owners and keep the DCP bound during admission. */
-	guard(device)(dev);
-	dcp = dev_get_drvdata(dev);
-	if (!dcp || !dev->driver)
-		return on ? -ENODEV : 0;
-	ci = &dcp->camera_ind;
-	if (!ci->has_surf) {
-		/* H17G has no completion hook for camera indication yet. */
-		if (on && kind == APPLE_DCP_CAPTURE_CAMERA &&
-		    dcp_camera_indicator_unsupported(&dcp->hw))
-			return -EOPNOTSUPP;
-		return on ? -ENODEV : 0;
-	}
-
-	scoped_guard(mutex, &ci->ctl) {
-		if (!on) {
-			if (ci->active_mask & bit) {
-				ci->active_mask &= ~bit;
-				dcp_indicator_restore_active(dcp);
-			}
-			return 0;
+	guard(mutex)(&dcp_compat_lock);
+	slot = dcp_compat_find(dev->of_node, bit);
+	if (!on) {
+		if (slot && slot->h) {
+			capture_privacy_release(slot->h);
+			*slot = (struct dcp_compat_handle){};
 		}
-		if (!ci->plane)
+		return 0;
+	}
+	if (!slot)
+		return -ENOSPC;
+	if (slot->h)
+		return -EBUSY;
+
+	h = capture_privacy_acquire(dev, of_fwnode_handle(dev->of_node), bit, NULL, NULL);
+	if (IS_ERR(h)) {
+		/* The microphones of the first series knew no unsupported display. */
+		if (PTR_ERR(h) == -EOPNOTSUPP && kind != APPLE_DCP_CAPTURE_CAMERA)
 			return -ENODEV;
-		if (ci->active_mask & bit)
-			return -EBUSY;
-
-		ret = dcp_indicator_request(dcp, ci->active_mask | bit);
-		if (ret && ret != -EBUSY) {
-			dcp_indicator_restore_active(dcp);
-			return ret;
-		}
-		scoped_guard(spinlock_irqsave, &ci->lock) {
-			request = ci->state.request;
-			ret = ci->state.state == DCP_IND_OFF ? -ENODEV : 0;
-		}
-		if (ret) {
-			/* The internal panel is off. */
-			dcp_indicator_restore_active(dcp);
-			if (!desktop_ok)
-				return ret;
-			return dcp_capture_admit_panel_off(dcp, bit);
-		}
-		deadline = ci->deadline;
+		return PTR_ERR(h);
 	}
-
-	/* Swap completion and a deferred commit must be able to take their locks. */
-	now = jiffies;
-	waited = wait_event_killable_timeout(ci->presented, dcp_indicator_presented(ci, request),
-					     time_after(deadline, now) ? deadline - now : 0);
-
-	guard(mutex)(&ci->ctl);
-	if (waited > 0) {
-		guard(spinlock_irqsave)(&ci->lock);
-		if (dcp_ind_capture_admit(&ci->state, request, bit, &ci->active_mask))
-			return 0;
+	cover = capture_privacy_cover(h);
+	if (cover == CAPTURE_PRIVACY_COVER_DESKTOP && !desktop_ok) {
+		capture_privacy_release(h);
+		return -ENODEV;
 	}
-	ret = waited < 0 ? waited : -ETIMEDOUT;
-	dcp_indicator_restore_active(dcp);
-	dev_warn_ratelimited(dev, "capture indicator refused source %d: %d\n", kind, ret);
-	return ret;
+	*slot = (struct dcp_compat_handle){ .np = dev->of_node, .bit = bit, .h = h };
+	return cover == CAPTURE_PRIVACY_COVER_DESKTOP ? APPLE_DCP_CAPTURE_PANEL_OFF : 0;
 }
 
 /*
@@ -743,13 +793,9 @@ EXPORT_SYMBOL_GPL(apple_dcp_capture_indicator_set);
 
 /*
  * Admit a new capture; stop it with apple_dcp_capture_indicator_set(..., false).
- * Returns 0 once the internal panel confirmed the indicator. While the
- * internal panel is off and another display is lit, returns
- * APPLE_DCP_CAPTURE_PANEL_OFF: admitted and held, the user works on that
- * display where the desktop shows its own indicator, and the internal panel
- * carries the kernel's in its first frame when it lights again. With no
- * display lit, nobody could see any indicator: -ENODEV. Other refusals as for
- * apple_dcp_capture_indicator_set().
+ * Returns 0 once the internal panel confirmed the indicator, or
+ * APPLE_DCP_CAPTURE_PANEL_OFF when the capture privacy core admitted it for
+ * the desktop with the internal panel off. Errors as the core's admission.
  */
 int apple_dcp_capture_start(struct device *dev, enum apple_dcp_capture_kind kind)
 {
@@ -775,6 +821,8 @@ static void dcp_indicator_swap_done_locked(struct apple_dcp *dcp,
 	dcp_ind_present_done(&ci->state, shown);
 	if (pending && ci->state.state == DCP_IND_LIT) {
 		trace_dcp_capture_indicator(dcp, shown.generation, shown.mask, true);
+		if (ci->cp_registered)
+			capture_privacy_presented(&ci->cp, ci->cp_gen);
 		wake_up_all(&ci->presented);
 		if (ci->state.fade == DCP_IND_FADE_IN)
 			queue_delayed_work(system_percpu_wq, &ci->fade, IND_FADE_INTERVAL);

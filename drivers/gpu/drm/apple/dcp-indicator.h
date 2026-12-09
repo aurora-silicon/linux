@@ -76,6 +76,23 @@ static inline int dcp_ind_begin(struct dcp_indicator *ind, unsigned int mask)
 	return 0;
 }
 
+/*
+ * Show @mask as a new request even when it is the mask already asked for: a
+ * re-arm (relight, rebind, a mode raise) must be confirmed by a new present,
+ * not by one that completed before. The level is kept.
+ */
+static inline int dcp_ind_show(struct dcp_indicator *ind, unsigned int mask)
+{
+	if (!mask)
+		return -EINVAL;
+	if (ind->state == DCP_IND_OFF || ind->request.mask != mask)
+		return dcp_ind_begin(ind, mask);
+	ind->state = DCP_IND_PENDING;
+	ind->request.generation++;
+	ind->retry = DCP_IND_RETRY_NONE;
+	return 0;
+}
+
 /* A swap for an older request or a different mask cannot confirm this request. */
 static inline void dcp_ind_present_done(struct dcp_indicator *ind,
 					struct dcp_ind_presentation shown)
