@@ -222,13 +222,72 @@
 		status = "disabled";
 	};
 
+	pmgr: power-management@300700000 {
+		compatible = "apple,t8152-pmgr", "apple,t8103-pmgr",
+			     "syscon", "simple-mfd";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		/* ADT pmgr reg[32]: power states up to DISP_CPU at 0x14000 */
+		reg = <0x3 0x700000 0x0 0x1c000>;
+
+		ps_msr_ase_core: power-controller@ee0 {
+			compatible = "apple,t8152-pmgr-pwrstate",
+				     "apple,t8103-pmgr-pwrstate";
+			reg = <0xee0 4>;
+			#power-domain-cells = <0>;
+			#reset-cells = <0>;
+			label = "msr_ase_core";
+			power-domains = <&ps_msr>;
+		};
+	};
+
+	/* Image scaler (MSR26): PSD service 49, Gen3 DART streams 0..1. */
+	ps_msr: power-controller@303a13100 {
+		compatible = "apple,t8152-psd";
+		reg = <0x3 0x03a13100 0x0 0x100>;
+		#power-domain-cells = <0>;
+		label = "msr";
+	};
+
 	scaler0_dart: iommu@3a7260000 {
-		compatible = "apple,t8152-dart", "apple,t8110-dart";
-		reg = <0x3 0xa7260000 0x0 0x20000>;
+		compatible = "apple,t8152-scaler-dart";
+		reg = <0x3 0xa7260000 0x0 0x20000>, <0x2 0x680 0x0 0x10>;
+		reg-names = "dart", "tlbi";
 		interrupts = <AIC_IRQ 1360 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
-		/* A dedicated scaler-DART gate mapping is not published by this ADT. */
-		status = "disabled";
+		power-domains = <&ps_msr>;
+		/* 2-GiB window at 1 << 40 matching MSR23/MSR26 24-bit block offsets. */
+		apple,dma-range = <0x100 0x0 0x0 0x80000000>;
+		apple,tunable = <
+			0x20c 0x80000121 0x80000121
+			0x220 0xf0f 0xf0f
+			0x224 0xffff 0x909
+			0x240 0x3f00 0xa00
+			0x250 0x7 0x1
+			0x300 0x1f31 0x1
+			0x308 0x3ffffffc 0x10000000
+			0x310 0x3ffffffc 0x3ffffffc
+			0x800 0xf007f 0xf0000
+			0x804 0xf007f 0xf0000
+			0x808 0xf007f 0xf0000
+			0x80c 0xf007f 0xf0000
+			0x810 0xf007f 0xf0000
+			0x814 0xf007f 0xf0000
+			0x818 0xf007f 0xf0000
+			0x81c 0xf007f 0xf0000
+			0x820 0xf007f 0xf0000
+			0x824 0xf007f 0xf0000
+			0x828 0xf007f 0xf0000
+			0x82c 0xf007f 0xf0000
+			0x830 0xf007f 0xf0000
+			0x834 0xf007f 0xf0000
+			0x838 0xf007f 0xf0000
+			0x83c 0xf007f 0xf0000
+			0x840 0xf007f 0xf0000
+			0x844 0xf007f 0xf0000
+			0x4600 0x2 0x2
+			0x260 0x3f00 0x1400
+		>;
 	};
 
 	/* JPEG engines: PSD services 48 (jpeg0) and 83 (jpeg1), Gen3 DART streams 0..1. */
@@ -1134,8 +1193,7 @@
 		             <AIC_IRQ 269 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 309 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 229 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_msr>, <&ps_msr_ase_core>;
 		iommus = <&scaler0_dart 0>, <&scaler0_dart 1>;
-		/* PMGR2 clock, power and reset providers need qualification. */
-		status = "disabled";
 	};
 };
