@@ -336,13 +336,16 @@
 	 * pcIO outputs:
 	 *  0: trackpad AFE reset (ADT function-afe-reset pKW8('pcIO', 0x10000, 0x1c0000))
 	 *  1: SDXC reader power (ADT pcie-sdreader function-sd_pwr_en pKW8('pcIO', 0x0, 0x190000))
+	 *  2: Stockholm NFC VEN enable (ADT stockholm function-enable
+	 *     pKW8('pcIO', 0x800000, 0x160000))
 	 */
 	smc_pcio: gpio {
 		compatible = "apple,smc-pcio-gpio";
 		gpio-controller;
 		#gpio-cells = <2>;
 		apple,output-commands = /bits/ 64 <0x001c000000010000>,
-					/bits/ 64 <0x0019000000000000>;
+					/bits/ 64 <0x0019000000000000>,
+					/bits/ 64 <0x0016000000800000>;
 	};
 
 	smc_hwmon: hwmon {
@@ -1003,17 +1006,6 @@
 };
 
 &pmgr {
-	/* On at handoff; the I2C controllers below hang off it. */
-	ps_sio: power-controller@840 {
-		compatible = "apple,t8152-pmgr-pwrstate",
-			     "apple,t8103-pmgr-pwrstate";
-		reg = <0x840 4>;
-		#power-domain-cells = <0>;
-		#reset-cells = <0>;
-		label = "sio";
-		apple,always-on;
-	};
-
 	ps_i2c1: power-controller@cc0 {
 		compatible = "apple,t8152-pmgr-pwrstate",
 			     "apple,t8103-pmgr-pwrstate";
@@ -1094,14 +1086,9 @@
 };
 
 /*
- * ADT dart-sbr (sbr_dart in t8152-peripherals.dtsi): stream 4 carries MTP's
- * SCMMailbox rings. iBoot leaves pre-boot streams translating without setting
- * the lock bit.
+ * ADT dart-sbr (sbr_dart in t8152-peripherals.dtsi) is enabled SoC-wide:
+ * stream 4 carries MTP's SCMMailbox rings and stream 6 carries PMP.
  */
-&sbr_dart {
-	apple,retain-translation;
-	status = "okay";
-};
 
 &mtp_mbox {
 	status = "okay";
@@ -1330,45 +1317,11 @@
 	};
 };
 
-/*
- * Power Management Processor (PMP, ADT /arm-io/pmp):
- *  - post-office mailbox 0 at 0x316020000 (ADT interrupts [299, 259, 219])
- *  - SRAM at 0x300500000 (0xd0000), ASC at 0x300e00000, dart-sbr stream 6
- *    (slot 17 via apple,dma-range, leaving firmware-owned slot 16 untouched)
- *  - aura's dt_set_pmp_t8152() populates apple,board-id, apple,dram-vendor-id,
- *    apple,dram-capacity, and apple,tunable-* from /arm-io/pmp/iop-pmp-nub.
- */
-&{/soc} {
-	pmp_mbox: mailbox@316020000 {
-		compatible = "apple,t8152-ascwrap-v8-mailbox";
-		reg = <0x3 0x16020000 0x0 0x80>;
-		interrupts = <AIC_IRQ 299 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 259 IRQ_TYPE_LEVEL_HIGH>;
-		interrupt-names = "send-empty", "recv-not-empty";
-		#mbox-cells = <0>;
-	};
-
-	pmp: pmp@300500000 {
-		compatible = "apple,t8152-pmp-v2";
-		reg = <0x3 0x00500000 0x0 0xd0000>,
-		      <0x3 0x00e00000 0x0 0x4000>;
-		reg-names = "pmp", "asc";
-		mboxes = <&pmp_mbox>;
-		mbox-names = "mbox";
-		iommus = <&sbr_dart 6>;
-		apple,dma-range = /bits/ 64 <0x11000000000 0x1000000000>;
-		apple,pmc = <1>;
-		apple,pmc-pmgr = <31>;
-		apple,sram-keep = <0x3a000 0x79000>;
-	};
-};
-
-&pmc {
-	apple,pmp = <&pmp>;
-	apple,pmp-voter = <0>;
-};
-
 #include "t8152-j873-usb4.dtsi"
 #include "t8152-j804-dcpext.dtsi"
+
+&stockholm {
+	enable-gpios = <&smc_pcio 2 GPIO_ACTIVE_HIGH>;
+};
 
 /* Unexposed chassis port instances remain described and disabled. */

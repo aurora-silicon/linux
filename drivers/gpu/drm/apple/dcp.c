@@ -10930,6 +10930,7 @@ static int dcp_platform_probe_iboot(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	dcp->dev = dev;
+	spin_lock_init(&dcp->afk_tx_lock);
 	dcp->hw = *(struct apple_dcp_hw_data *)of_device_get_match_data(dev);
 	dcp->fw_compat = dcp->hw.firmware_compat;
 	ret = iommu_device_use_default_domain(dev);
@@ -17394,14 +17395,16 @@ bool apple_dcp_camera_indicator_unsupported(const struct device_node *np)
 	struct apple_dcp *dcp;
 	bool unsupported = false;
 
-	if (!np)
+	if (!apple_dcp_camera_indicator_described(np))
 		return false;
 	dev = bus_find_device_by_of_node(&platform_bus_type, np);
 	if (!dev)
-		return false;
+		return true;
 
 	scoped_guard(device, dev) {
-		if (dev->driver == &apple_platform_driver.driver) {
+		if (!dev->driver) {
+			unsupported = true;
+		} else if (dev->driver == &apple_platform_driver.driver) {
 			dcp = dev_get_drvdata(dev);
 			unsupported = dcp && dcp_camera_indicator_unsupported(&dcp->hw);
 		}

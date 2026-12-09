@@ -730,9 +730,4 @@ static inline unsigned int isp_num_meta(struct apple_isp *isp)
 	return isp_is_p010(isp) ? 8 : ISP_MAX_BUFFERS;
 }
 
-static inline bool apple_isp_camera_indicator(const struct apple_isp *isp)
-{
-	return !!isp->dcp;
-}
-
 #endif /* __ISP_DRV_H__ */

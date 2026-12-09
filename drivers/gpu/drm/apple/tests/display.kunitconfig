@@ -16,3 +16,5 @@ CONFIG_SND=y
 CONFIG_DMADEVICES=y
 CONFIG_DRM_APPLE_AUDIO=y
 CONFIG_DRM_APPLE_DCP_T6030_AUDIO=y
+# The firmware message parsers and the IOMFB callback dispatcher (iomfb-parser-test.c).
+CONFIG_DRM_APPLE_PARSER_KUNIT_TEST=y

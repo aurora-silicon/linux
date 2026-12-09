@@ -204,3 +204,30 @@
 		nonposted-mmio;
 	};
 };
+
+/*
+ * The PHY coprocessor mailbox of die 1 ATC3 (ADT acio-phy-cpu7): the ADT
+ * lists acio-phy-cpu0-7, one per ATC position on both dies, but atc-phy,
+ * usb-drd and acio only for the six wired ports (die 0 ATC0-3, die 1
+ * ATC0-1). acio-phy-cpu6 is die 1 ATC2, described with that port in
+ * t6032-atcphy.dtsi and disabled by the board; acio-phy-cpu7 is die 1 ATC3,
+ * the die 1 copy of atcphy3_mbox above (interrupts + 4096: 4983-4986).
+ * Die 1 ATC3 has no PHY, controller or router on J575d, so it stays
+ * disabled.
+ */
+&die1 {
+	atcphy3_mbox_die1: mailbox@1303148000 {
+		compatible = "apple,t6031-asc-mailbox", "apple,asc-mailbox-v4";
+		reg = <0x13 0x03148000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1 887 IRQ_TYPE_LEVEL_HIGH>,
+			<AIC_IRQ 1 888 IRQ_TYPE_LEVEL_HIGH>,
+			<AIC_IRQ 1 889 IRQ_TYPE_LEVEL_HIGH>,
+			<AIC_IRQ 1 890 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "send-not-empty",
+			"recv-empty", "recv-not-empty";
+		#mbox-cells = <0>;
+		power-domains = <&ps_atc3_phymxwrap_die1>;
+		status = "disabled";
+	};
+};

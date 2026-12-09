@@ -977,14 +977,12 @@ static int apple_isp_pm_post_notify(struct notifier_block *nb, unsigned long eve
 
 /*
  * The node of the DCP presenting the software camera indicator
- * (apple,camera-indicator). A board that provides this property requires a
- * confirmed present before streaming. The DCP device is looked up when a
- * stream starts, since it may probe after the ISP.
+ * (apple,camera-indicator). A working provider requires a confirmed present
+ * before streaming. Look up the device at stream start so a DCP that binds
+ * after the ISP can still provide the indicator.
  */
 static struct device_node *apple_isp_indicator_node(struct device *dev)
 {
-	if (!IS_ENABLED(CONFIG_DRM_APPLE))
-		return NULL;
 	return of_parse_phandle(dev->of_node, "apple,camera-indicator", 0);
 }
 
