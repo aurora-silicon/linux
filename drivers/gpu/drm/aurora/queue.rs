@@ -2871,7 +2871,8 @@ impl Queue {
         compute_timeout_ms: u32,
         req_ring_bytes: u32,
     ) -> Result<Arc<Self>> {
-        if priority > uapi::drm_aurora_queue_priority_DRM_AURORA_PRIORITY_REALTIME {
+        /* Every queue runs at one firmware priority: HIGH and REALTIME would be ignored. */
+        if priority > uapi::drm_aurora_queue_priority_DRM_AURORA_PRIORITY_NORMAL {
             return Err(EINVAL);
         }
         let ring_bytes = if req_ring_bytes == 0 {

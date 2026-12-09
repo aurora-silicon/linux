@@ -52,9 +52,7 @@ extern "C" {
  */
 enum drm_aurora_cap_flags {
 	DRM_AURORA_CAP_SOFT_FAULTS	= 1ULL << 0,
-	DRM_AURORA_CAP_COMPUTE_ONLY	= 1ULL << 1,
 	DRM_AURORA_CAP_RAY_TRAVERSAL	= 1ULL << 2,
-	DRM_AURORA_CAP_HIGH_PRIORITY	= 1ULL << 3,
 };
 
 /**
@@ -72,10 +70,9 @@ enum drm_aurora_feat_compat_flags {
 };
 
 enum drm_aurora_sched_tier {
-	DRM_AURORA_TIER_CLASSIC		= 1, /* M1/M2 (27.2), M3, M4 base */
-	DRM_AURORA_TIER_SKSM_HAL200	= 2, /* M4 Pro/Max, A18 Pro */
-	DRM_AURORA_TIER_SKSM_HAL300	= 3, /* M5 series */
-	DRM_AURORA_TIER_SKSM_HAL400	= 4, /* M6 series */
+	DRM_AURORA_TIER_CLASSIC		= 1, /* M3 Pro, M4 (firmware 27.2) */
+	DRM_AURORA_TIER_SKSM_HAL200	= 2, /* A18 Pro */
+	DRM_AURORA_TIER_SKSM_HAL300	= 3, /* M5 Pro */
 };
 
 struct drm_aurora_device_info {
@@ -143,8 +140,6 @@ struct drm_aurora_get_time {
 enum drm_aurora_vm_status_code {
 	DRM_AURORA_VM_STATUS_OK		= 0,
 	DRM_AURORA_VM_STATUS_FAULT	= 1,
-	DRM_AURORA_VM_STATUS_TIMEOUT	= 2,
-	DRM_AURORA_VM_STATUS_KILLED	= 3,
 	DRM_AURORA_VM_STATUS_LOST	= 4,
 };
 
@@ -220,9 +215,10 @@ struct drm_aurora_vm_bind {
 	__u32 num_ops;
 	__u32 op_stride;		/* sizeof(struct drm_aurora_vm_bind_op) */
 	__u64 ops_ptr;			/* Pointer to drm_aurora_vm_bind_op[num_ops] */
-	__u32 in_sync_count;
-	__u32 out_sync_count;
-	__u64 syncs_ptr;		/* Pointer to drm_aurora_sync[in + out] */
+	/* MBZ. VM_BIND is synchronous: it returns once the batch is applied. */
+	__u32 pad0;
+	__u32 pad1;
+	__u64 pad2;
 };
 
 /* =========================================================================
@@ -262,6 +258,11 @@ struct drm_aurora_gem_mmap_offset {
 	__u64 offset;			/* Output: mmap offset */
 };
 
+/*
+ * The driver has no shrinker: every BO stays resident. RESIDENCY_NORMAL and
+ * RESIDENCY_KEEP are accepted and change nothing; MADVISE reports whether the
+ * BO's pages are retained.
+ */
 enum drm_aurora_gem_control_op {
 	DRM_AURORA_GEM_CTRL_MADVISE_WILLNEED	= 0,
 	DRM_AURORA_GEM_CTRL_MADVISE_DONTNEED	= 1,
@@ -280,6 +281,11 @@ struct drm_aurora_gem_control {
  * Queues, Shared Submission Ring & RO Progress Page (QUEUE_CREATE / KICK)
  * ========================================================================= */
 
+/*
+ * Every queue runs at one firmware priority: LOW and NORMAL are accepted, HIGH
+ * and REALTIME are refused with EINVAL (as stock refuses HIGH on a GPU that
+ * does not support it).
+ */
 enum drm_aurora_queue_priority {
 	DRM_AURORA_PRIORITY_LOW		= 0,
 	DRM_AURORA_PRIORITY_NORMAL	= 1,
@@ -377,10 +383,11 @@ struct drm_aurora_kick {
  * ========================================================================= */
 
 /*
- * Largest packet (header, body and every sub-block) the kernel decodes;
- * a larger drm_aurora_pkt_hdr.size_bytes is refused with EINVAL.
+ * Largest packet (header, body and every sub-block) the kernel decodes, the
+ * smallest submit ring a queue can have; a larger drm_aurora_pkt_hdr.size_bytes
+ * is refused with EINVAL.
  */
-#define DRM_AURORA_MAX_PKT_BYTES	4096
+#define DRM_AURORA_MAX_PKT_BYTES	16384
 
 enum drm_aurora_pkt_type {
 	DRM_AURORA_PKT_NOP		= 0, /* Ring-wrap padding */
@@ -395,11 +402,8 @@ struct drm_aurora_pkt_hdr {
 };
 
 enum drm_aurora_sub_type {
-	DRM_AURORA_SUB_RESOURCES	= 1, /* Unified M5/M6 shader/SMA resource demand */
-	DRM_AURORA_SUB_RAY_QUERY	= 2, /* Dynamic RT scratch / intersection state */
+	DRM_AURORA_SUB_RESOURCES	= 1, /* M5 compute dispatch storage */
 	DRM_AURORA_SUB_TIMESTAMPS	= 3, /* Direct GPU BO VA timestamp writes */
-	DRM_AURORA_SUB_ATTACHMENTS	= 4, /* Render-target footprint / hash hints */
-	DRM_AURORA_SUB_CROSS_QUEUE_WAIT	= 5, /* Direct intra-VM GPU-side queue wait */
 };
 
 struct drm_aurora_sub_hdr {
@@ -447,7 +451,7 @@ struct drm_aurora_pkt_render {
 	__u64 stencil_base;
 	__u64 stencil_comp_base;
 	__u64 zls_ctrl;
-	__u64 zls_partial_ctrl;		/* Explicit partial-render ZLS control */
+	__u64 pad1;			/* MBZ */
 	__u64 ppp_ctrl;
 	__u64 ppp_multisamplectl;
 
@@ -473,7 +477,7 @@ struct drm_aurora_pkt_render {
 	 * otherwise it passes the whole value to firmware unchanged.
 	 */
 	__u32 isp_bgobjvals;
-	__u64 rt_hash;			/* Render-target identity hash for multi-pair affinity */
+	__u64 pad2;			/* MBZ */
 
 	struct drm_aurora_usc_stage bg;
 	struct drm_aurora_usc_stage eot;
@@ -519,15 +523,6 @@ struct drm_aurora_sub_timestamps {
 	__u64 compute_end_va;
 };
 
-struct drm_aurora_sub_ray_query {
-	__u64 scs_layout;
-	__u64 cdm_aux_allocation;
-	__u64 intersection_program_va;
-	__u64 intersection_data_va;
-	__u32 intersection_flags;
-	__u32 pad;
-};
-
 /**
  * DRM_AURORA_SUB_RESOURCES payload.
  *
@@ -566,19 +561,6 @@ struct drm_aurora_compute_program {
 	__u32 threads;			/* Invocations in a workgroup (> 0) */
 	__u32 flags;			/* MBZ */
 	__u32 pad;			/* MBZ */
-};
-
-struct drm_aurora_attachment_span {
-	__u64 base_va;
-	__u64 size_bytes;
-	__u32 flags;
-	__u32 pad;
-};
-
-struct drm_aurora_cross_queue_wait {
-	__u32 src_queue_id;		/* Another queue in the same VM */
-	__u32 stage_mask;		/* bit 0 = TA/compute, bit 1 = fragment */
-	__u64 src_seq;			/* Monotonic sequence in src_queue_id */
 };
 
 /* =========================================================================

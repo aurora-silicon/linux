@@ -3,7 +3,7 @@
 //! Aurora GEM shmem buffer objects, accurate memory accounting (fixing
 //! internal-BO underflow), userptr pinning, and RO mmap ACL enforcement.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::Ordering;
 use kernel::bindings;
 use kernel::drm::gem::{self, shmem, BaseObject, IntoGEMObject};
 use kernel::prelude::*;
@@ -74,8 +74,6 @@ pub(crate) struct AuroraGemData {
     pub(crate) flags: u32,
     pub(crate) owner_vm_id: u32,
     pub(crate) readonly_mmap: bool,
-    pub(crate) residency: AtomicU32,
-    pub(crate) purged: AtomicBool,
     pub(crate) userptr: Option<UserptrPin>,
     pub(crate) size_bytes: usize,
     _reservation: MemReservation,
@@ -104,10 +102,6 @@ impl gem::DriverObject for AuroraGemData {
             flags: args.flags,
             owner_vm_id: args.owner_vm_id,
             readonly_mmap: args.readonly_mmap,
-            residency: AtomicU32::new(
-                uapi::drm_aurora_gem_control_op_DRM_AURORA_GEM_CTRL_RESIDENCY_NORMAL
-            ),
-            purged: AtomicBool::new(false),
             userptr: args.userptr,
             size_bytes: size,
             _reservation: args.reservation,

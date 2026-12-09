@@ -12,8 +12,8 @@
 //! requirements}`), `fw/m5/pool_budget.rs` (`RenderBudget::{new, sizes}`, `Sizes::geometry`),
 //! `fw/m5/pool.rs` (`PoolGeometry::g17s`) and `render_resources.rs`
 //! (`M5Policy::{new, plan_compute}`), including every constant. Only the compute path
-//! without SCS scratch is ported: the ray-query SCS layout (`DRM_AURORA_SUB_RAY_QUERY`)
-//! stays refused, so `compute_scs_requirements` would never add to the request.
+//! without SCS scratch is ported: the UAPI has no ray-query SCS layout, so
+//! `compute_scs_requirements` would never add to the request.
 
 use kernel::prelude::*;
 use kernel::uapi;

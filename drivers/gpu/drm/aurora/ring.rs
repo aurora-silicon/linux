@@ -36,7 +36,7 @@ const RENDER_SIZE: usize = core::mem::size_of::<uapi::drm_aurora_pkt_render>();
 /* `isp_bgobjvals` took the place of `stencil_clear_value` and `pad0[3]`: same size and layout. */
 static_assert!(RENDER_SIZE == 280);
 static_assert!(core::mem::offset_of!(uapi::drm_aurora_pkt_render, isp_bgobjvals) == 188);
-static_assert!(core::mem::offset_of!(uapi::drm_aurora_pkt_render, rt_hash) == 192);
+static_assert!(core::mem::offset_of!(uapi::drm_aurora_pkt_render, pad2) == 192);
 const COMPUTE_SIZE: usize = core::mem::size_of::<uapi::drm_aurora_pkt_compute>();
 const RESOURCES_SIZE: usize = core::mem::size_of::<uapi::drm_aurora_sub_resources>();
 const PROGRAM_SIZE: usize = core::mem::size_of::<uapi::drm_aurora_compute_program>();
@@ -204,6 +204,8 @@ pub(crate) fn decode_packet(
                 || (r.render_flags & !VALID_RENDER_FLAGS) != 0
                 || r.sampler_count > MAX_SAMPLER_COUNT
                 || r.pad_sampler != 0
+                || r.pad1 != 0
+                || r.pad2 != 0
                 || r.bg.pad != 0
                 || r.eot.pad != 0
                 || r.partial_bg.pad != 0
@@ -272,11 +274,6 @@ pub(crate) fn decode_packet(
                 out.resources = rh;
                 out.compute_plan = plan;
                 out.has_resources = true;
-            }
-            uapi::drm_aurora_sub_type_DRM_AURORA_SUB_RAY_QUERY
-            | uapi::drm_aurora_sub_type_DRM_AURORA_SUB_ATTACHMENTS
-            | uapi::drm_aurora_sub_type_DRM_AURORA_SUB_CROSS_QUEUE_WAIT => {
-                return Err(EOPNOTSUPP);
             }
             _ => return Err(EINVAL),
         }

@@ -335,9 +335,9 @@ mod tests {
         }
         assert!(ring::decode_packet(&pkt[..hsz + csz], None).is_err());
 
-        /* Unsupported TLV sub-block must return EOPNOTSUPP */
+        /* An undefined TLV sub-block type (2 was never implemented) is refused */
         let ssz = core::mem::size_of::<uapi::drm_aurora_sub_hdr>();
-        let rsz = core::mem::size_of::<uapi::drm_aurora_sub_ray_query>();
+        let rsz = 40usize;
         let ok_comp = uapi::drm_aurora_pkt_compute {
             seq: 1,
             cdm_ctrl_stream_base: 0x10_0000_4000,
@@ -350,7 +350,7 @@ mod tests {
             size_bytes: (hsz + csz + ssz + rsz) as u32,
         };
         let sub = uapi::drm_aurora_sub_hdr {
-            type_: uapi::drm_aurora_sub_type_DRM_AURORA_SUB_RAY_QUERY as u16,
+            type_: 2,
             count: 1,
             size_bytes: (ssz + rsz) as u32,
         };
@@ -375,7 +375,7 @@ mod tests {
         }
         assert_eq!(
             ring::decode_packet(&pkt[..hsz + csz + ssz + rsz], None).err(),
-            Some(EOPNOTSUPP)
+            Some(EINVAL)
         );
 
         /* 2. Reserved internal VA apertures across Classic, G17P, and M5 */

@@ -550,7 +550,7 @@ impl Topology {
             timestamp_freq_hz: shim::timer_freq(),
             ts_mult: 1,
             ts_shift: 0,
-            runtime_caps: uapi::drm_aurora_cap_flags_DRM_AURORA_CAP_HIGH_PRIORITY as u64,
+            runtime_caps: 0,
         };
 
         if !sgx_base.is_null() && sgx_size >= 0x00e0_2000 {

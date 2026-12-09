@@ -10,10 +10,8 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use kernel::bindings;
-use kernel::dma_fence::{Fence, FenceChain, RawDmaFence};
 use kernel::drm;
 use kernel::drm::gem::BaseObject;
-use kernel::drm::syncobj::SyncObj;
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
 use kernel::sync::{new_mutex, Arc, Mutex};
@@ -291,20 +289,20 @@ impl AuroraFile {
         Ok(0)
     }
 
-    /* 5. DRM_IOCTL_AURORA_VM_BIND (single per-VM lock + single coalesced TLBI + optional syncs) */
+    /* 5. DRM_IOCTL_AURORA_VM_BIND (synchronous: single per-VM lock, single coalesced TLBI) */
     pub(crate) fn vm_bind(
         dev: &AuroraDrmDevice<drm::Registered>,
         _reg: &AuroraRegData<'_>,
         args: &mut uapi::drm_aurora_vm_bind,
         file: &drm::File<Self>,
     ) -> Result<u32> {
-        if args.flags != 0 || args.num_ops == 0 || (args.num_ops as usize) > MAX_VM_BIND_OPS {
-            return Err(EINVAL);
-        }
-        let total_syncs = (args.in_sync_count as usize)
-            .checked_add(args.out_sync_count as usize)
-            .ok_or(EINVAL)?;
-        if total_syncs > MAX_KICK_SYNCS || (total_syncs > 0 && args.syncs_ptr == 0) {
+        if args.flags != 0
+            || args.pad0 != 0
+            || args.pad1 != 0
+            || args.pad2 != 0
+            || args.num_ops == 0
+            || (args.num_ops as usize) > MAX_VM_BIND_OPS
+        {
             return Err(EINVAL);
         }
         let expected_stride = core::mem::size_of::<uapi::drm_aurora_vm_bind_op>() as u32;
@@ -317,93 +315,6 @@ impl AuroraFile {
         };
 
         let vm = file.inner().find_vm(args.vm_id)?;
-
-        /* Validate and look up optional wait/signal syncobjs upfront before mutating page tables */
-        let in_count = args.in_sync_count as usize;
-        let out_count = args.out_sync_count as usize;
-        let mut wait_fences: KVec<Fence> = KVec::with_capacity(in_count, GFP_KERNEL)?;
-        let mut out_objs: KVec<(SyncObj, u32, u64, Option<FenceChain>)> =
-            KVec::with_capacity(out_count, GFP_KERNEL)?;
-        let mut anchor_idx: Option<usize> = None;
-
-        if total_syncs > 0 {
-            let sync_sz = core::mem::size_of::<uapi::drm_aurora_sync>();
-            let mut sreader = UserSlice::new(
-                kernel::uaccess::UserPtr::from_addr(args.syncs_ptr as usize),
-                total_syncs * sync_sz,
-            )
-            .reader();
-            for idx in 0..total_syncs {
-                let mut raw = [0u8; core::mem::size_of::<uapi::drm_aurora_sync>()];
-                sreader.read_slice(&mut raw)?;
-                // SAFETY: `drm_aurora_sync` is a UAPI POD struct.
-                let s: uapi::drm_aurora_sync =
-                    unsafe { core::ptr::read_unaligned(raw.as_ptr().cast()) };
-                let obj = SyncObj::lookup_handle(file, s.handle)?;
-                if idx < in_count {
-                    match s.sync_type {
-                        uapi::drm_aurora_sync_type_DRM_AURORA_SYNC_SYNCOBJ => {
-                            if s.timeline_value != 0 {
-                                return Err(EINVAL);
-                            }
-                            if let Some(f) = obj.fence_get() {
-                                wait_fences.push(f, GFP_KERNEL)?;
-                            }
-                        }
-                        uapi::drm_aurora_sync_type_DRM_AURORA_SYNC_TIMELINE_SYNCOBJ => {
-                            if s.timeline_value != 0 {
-                                if let Some(f) = obj.fence_get() {
-                                    if let Some(found) = f.chain_find_seqno(s.timeline_value)? {
-                                        wait_fences.push(found, GFP_KERNEL)?;
-                                    }
-                                }
-                            }
-                        }
-                        _ => return Err(EINVAL),
-                    }
-                } else {
-                    let oi = idx - in_count;
-                    match s.sync_type {
-                        uapi::drm_aurora_sync_type_DRM_AURORA_SYNC_SYNCOBJ => {
-                            if s.timeline_value != 0 {
-                                return Err(EINVAL);
-                            }
-                            out_objs.push((obj, s.sync_type, 0, None), GFP_KERNEL)?;
-                        }
-                        uapi::drm_aurora_sync_type_DRM_AURORA_SYNC_TIMELINE_SYNCOBJ => {
-                            if s.timeline_value == 0 {
-                                return Err(EINVAL);
-                            }
-                            let chain = FenceChain::new()?;
-                            out_objs.push(
-                                (obj, s.sync_type, s.timeline_value, Some(chain)),
-                                GFP_KERNEL,
-                            )?;
-                        }
-                        uapi::drm_aurora_sync_type_DRM_AURORA_SYNC_TIMELINE_CUMULATIVE => {
-                            if s.timeline_value == 0 || anchor_idx.is_some() {
-                                return Err(EINVAL);
-                            }
-                            let chain = FenceChain::new()?;
-                            anchor_idx = Some(oi);
-                            out_objs.push(
-                                (obj, s.sync_type, s.timeline_value, Some(chain)),
-                                GFP_KERNEL,
-                            )?;
-                        }
-                        _ => return Err(EINVAL),
-                    }
-                }
-            }
-            if let Some(aidx) = anchor_idx {
-                let anchor_raw = out_objs[aidx].0.as_raw();
-                for (i, (obj, _, _, _)) in out_objs.iter().enumerate() {
-                    if i != aidx && obj.as_raw() == anchor_raw {
-                        return Err(EINVAL);
-                    }
-                }
-            }
-        }
 
         let mut reader = UserSlice::new(
             kernel::uaccess::UserPtr::from_addr(args.ops_ptr as usize),
@@ -442,39 +353,8 @@ impl AuroraFile {
             ops.push((op, bo_opt), GFP_KERNEL)?;
         }
 
-        /* Wait on input syncobjs before mutating page tables */
-        for f in wait_fences.iter() {
-            crate::shim::fence_wait(f.raw())?;
-        }
-
         let bound_dev: &kernel::device::Device<kernel::device::Bound> = dev.as_ref().as_ref();
         vm.bind_batch(bound_dev, &ops)?;
-
-        /* Signal output syncobjs once page-table updates and TLBI are complete */
-        if !out_objs.is_empty() {
-            let final_fence = crate::shim::fence_stub();
-            let exported_fence = if let Some(aidx) = anchor_idx {
-                let (ref obj, _, point, ref mut chain_opt) = out_objs[aidx];
-                if let Some(chain) = chain_opt.take() {
-                    obj.add_point(chain, &final_fence, point);
-                }
-                obj.fence_get().unwrap_or_else(|| final_fence.clone())
-            } else {
-                final_fence.clone()
-            };
-            for (i, (obj, stype, point, chain_opt)) in out_objs.into_iter().enumerate() {
-                if Some(i) == anchor_idx {
-                    continue;
-                }
-                if stype == uapi::drm_aurora_sync_type_DRM_AURORA_SYNC_TIMELINE_SYNCOBJ {
-                    if let Some(chain) = chain_opt {
-                        obj.add_point(chain, &final_fence, point);
-                    }
-                } else {
-                    obj.replace_fence(Some(&exported_fence));
-                }
-            }
-        }
         Ok(0)
     }
 
@@ -715,9 +595,7 @@ impl AuroraFile {
                 if bo.userptr.is_some() {
                     return Err(EINVAL);
                 }
-                let retained = bo.madvise(0);
-                bo.purged.store(!retained, Ordering::Relaxed);
-                args.retained = u32::from(retained);
+                args.retained = u32::from(bo.madvise(0));
             }
             uapi::drm_aurora_gem_control_op_DRM_AURORA_GEM_CTRL_MADVISE_DONTNEED => {
                 if bo.userptr.is_some() {
@@ -728,7 +606,6 @@ impl AuroraFile {
             }
             uapi::drm_aurora_gem_control_op_DRM_AURORA_GEM_CTRL_RESIDENCY_NORMAL
             | uapi::drm_aurora_gem_control_op_DRM_AURORA_GEM_CTRL_RESIDENCY_KEEP => {
-                bo.residency.store(args.op, Ordering::Relaxed);
                 args.retained = 1;
             }
             _ => return Err(EINVAL),
