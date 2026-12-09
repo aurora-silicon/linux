@@ -254,6 +254,7 @@ static const struct atcphy_mode_configuration *
 atcphy_get_mode_config(struct apple_atcphy *a, enum atcphy_mode m) { (void)a; (void)m; assert(0); return 0; }
 static inline bool pm_runtime_status_suspended(struct device *d) { (void)d; return rpm_suspended; }
 static inline int atcphy_restore_after_pd_off(struct apple_atcphy *a) { (void)a; return 0; }
+static inline bool atcphy_t8152_resume_fw(struct apple_atcphy *a) { (void)a; return false; }
 static inline void atcphy_rpm_sync_locked(struct apple_atcphy *a) { (void)a; }
 static int atcphy_configure_t8132(struct apple_atcphy *atcphy, enum atcphy_mode mode);
 static int atcphy_configure(struct apple_atcphy *atcphy, enum atcphy_mode mode) { return atcphy_configure_t8132(atcphy, mode); }
