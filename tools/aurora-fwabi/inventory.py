@@ -142,8 +142,13 @@ AURA_GATE = ('a version gate in aura (switch case, comparison or a profile\'s ad
 RULES = [
     ('GPU table model: allocation sizes, version words, secondary kind', 'linux',
      r'drivers/gpu/drm/asahi/.*\.rs$',
-     r'const (\w*(?:ALLOCATION_SIZES|VERSION_WORD|SECONDARY_KIND|INTERFACE_VERSION)\w*)\b',
+     r'const (\w*(?:ALLOCATION_SIZES|VERSION_WORD|SECONDARY_KIND|INTERFACE_VERSION)\w*)\b(?!: usize)',
      'COMPUTED', f'{OWNER}: add the build to gpu-fw-facts.json (kernelcache scan, no debug kit)', 'ipsw'),
+    ('GPU table model: InitData field offsets and sizes', 'linux',
+     r'drivers/gpu/drm/asahi/(?:g17/fw/m5/initdata|g18/fw/initdata|m5/initdata|g17/fw/initdata/v\w+)\.rs$',
+     r'^(?:pub\(crate\) )?const (\w+): usize = 0x',
+     'PLANNED', f'{OWNER}: struct stage on the table-model builders (field offsets inside the InitData '
+     'objects; the object sizes are already bound through the allocation tables)', 'ipsw'),
     ('GPU struct model: InitData layout version words', 'linux',
      r'drivers/gpu/drm/asahi/g16/fw/initdata\.rs$', r'^pub\(crate\) const (\w+): Layout = Layout \{',
      'COMPUTED', f"{OWNER}: add the GPU's root version word to gpu-fw-facts.json (struct model, kernelcache scan)",
