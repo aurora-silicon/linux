@@ -1185,6 +1185,15 @@ SUITES = [
     ('fwabi-dcp-push-sizes-clone-names', FWABI, ['python3', '-I', '-B', 'dcp-push-sizes-tests.py', '--mutation', 'clone-names'], KILL),
     ('fwabi-dcp-push-sizes-map-literals', FWABI, ['python3', '-I', '-B', 'dcp-push-sizes-tests.py', '--mutation', 'map-literals'], KILL),
     ('fwabi-inventory', FWABI, ['python3', '-I', '-B', 'inventory-tests.py']),
+    # fwabi: the ANE staged-loader image pins equal the facts computed from the 13.5 restore image.
+    ('fwabi-ane-pin', FWABI, ['python3', '-I', '-B', 'ane-pin-check-tests.py']),
+    ('fwabi-ane-pin-sha-byte', FWABI, ['python3', '-I', '-B', 'ane-pin-check-tests.py', '--mutation', 'sha-byte'], KILL),
+    ('fwabi-ane-pin-seg-size', FWABI, ['python3', '-I', '-B', 'ane-pin-check-tests.py', '--mutation', 'seg-size'], KILL),
+    ('fwabi-ane-pin-rtk', FWABI, ['python3', '-I', '-B', 'ane-pin-check-tests.py', '--mutation', 'rtk'], KILL),
+    ('fwabi-ane-pin-tunables', FWABI, ['python3', '-I', '-B', 'ane-pin-check-tests.py', '--mutation', 'tunables'], KILL),
+    ('fwabi-ane-pin-ncmds', FWABI, ['python3', '-I', '-B', 'ane-pin-check-tests.py', '--mutation', 'ncmds'], KILL),
+    ('fwabi-ane-pin-expression', FWABI, ['python3', '-I', '-B', 'ane-pin-check-tests.py', '--mutation', 'expression'], KILL),
+    ('fwabi-ane-pin-no-row', FWABI, ['python3', '-I', '-B', 'ane-pin-check-tests.py', '--mutation', 'no-row'], KILL),
     # fwabi: the sleep profiles' power-state lists equal the PMGR power-controllers of the device tree.
     ('fwabi-sleep-dt', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py']),
     ('fwabi-sleep-dt-drop-word', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py', '--mutation', 'drop-word'], KILL),

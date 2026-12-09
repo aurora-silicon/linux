@@ -28,6 +28,13 @@ that must fail.
   `g18/fw/` and `g17/fw/initdata/v26b123.rs`. `--coverage` lists the facts no
   driver table carries yet (27.2: G17P, the T8140 work). A build marked
   `same_as` has the same interface as another (27.2.1 = 27.2).
+- `ane-pin-check.py`: `drivers/accel/ane/ane-legacy-facts.json` (the ANE
+  images a 13.5 boot stub preloads: payload size and SHA-256, the Mach-O
+  header, both segments, the five `__rtk_patch` record addresses and the ASC
+  tunables block) checked against the pinned `ane_fw_image` structs of
+  `ane_fw_validate.h` (selene for T6020/T6021/T6022, bia for T8112), which
+  the T602x staged loader validates and patches. The 27.x images carry none
+  of those symbols, so they have no row: the staged loader is 13.5 only.
 - `isp-fw-gen.py`: `drivers/media/platform/apple/isp/isp-fw-facts.json` (the
   opcode the ISP firmware's own command table gives each command, and the
   size of the set-file-load command the macOS camera driver builds per
