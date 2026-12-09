@@ -62,6 +62,18 @@
      ],
      "version_word": "0x0c8a836f039404b8"
     },
+    "G16G": {
+     "model": "struct",
+     "models": [
+      "Mac16,1",
+      "Mac16,2",
+      "Mac16,3",
+      "Mac16,10",
+      "Mac16,12",
+      "Mac16,13"
+     ],
+     "version_word": "0x0c8a836f039204b8"
+    },
     "G16X": {
      "models": [
       "Mac16,5_6_7_8_9_11"
