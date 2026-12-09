@@ -496,8 +496,73 @@ static void t6040_usb2_device_needs_tunables_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t6040_usb2_validate(phy, PHY_MODE_USB_HOST, 0, NULL), 0);
 }
 
+/*
+ * A start after a stop powers USB2 before the controller's reset release on
+ * every port, not only on one in CIO: the core's soft reset needs it either way
+ * (linux#5237: USB-C at USB3 dead after its partner dropped).
+ */
+static void t6040_usb2_first_any_port_test(struct kunit *test)
+{
+	struct t6040_usb2_phy *tphy = kunit_kzalloc(test, sizeof(*tphy), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, tphy);
+	tphy->mode = PHY_MODE_USB_HOST;
+	/* The first start after boot: USB2 runs as the boot loader left it. */
+	KUNIT_EXPECT_FALSE(test, t6040_usb2_needs_first(tphy, false));
+
+	/* After a stop of a port without CIO, in either role. */
+	tphy->usb2_first = true;
+	KUNIT_EXPECT_FALSE(test, tphy->cio_up);
+	KUNIT_EXPECT_TRUE(test, t6040_usb2_needs_first(tphy, false));
+	tphy->mode = PHY_MODE_USB_DEVICE;
+	KUNIT_EXPECT_TRUE(test, t6040_usb2_needs_first(tphy, false));
+
+	/* In CIO, as before. */
+	tphy->cio_up = true;
+	KUNIT_EXPECT_TRUE(test, t6040_usb2_needs_first(tphy, false));
+
+	/* Already powered, or no USB2 mode: nothing to do. */
+	tphy->powered = true;
+	KUNIT_EXPECT_FALSE(test, t6040_usb2_needs_first(tphy, false));
+	tphy->powered = false;
+	tphy->mode = PHY_MODE_USB_OTG;
+	KUNIT_EXPECT_FALSE(test, t6040_usb2_needs_first(tphy, false));
+
+	/* After a loss of SoC power, on any port. */
+	tphy->mode = PHY_MODE_USB_HOST;
+	tphy->cio_up = false;
+	tphy->usb2_first = false;
+	tphy->usb2_cold = true;
+	KUNIT_EXPECT_TRUE(test, t6040_usb2_needs_first(tphy, false));
+
+	/* USB2 found off at the start, with no stop seen by this driver. */
+	tphy->usb2_cold = false;
+	KUNIT_EXPECT_FALSE(test, t6040_usb2_needs_first(tphy, false));
+	KUNIT_EXPECT_TRUE(test, t6040_usb2_needs_first(tphy, true));
+	tphy->powered = true;
+	KUNIT_EXPECT_FALSE(test, t6040_usb2_needs_first(tphy, true));
+}
+
+/* Whether USB2 runs, from its control register: as left at boot, or by a power-off. */
+static void t6040_usb2_ctl_off_test(struct kunit *test)
+{
+	/* Running: only the APB reset released, as at the end of the host sequence. */
+	KUNIT_EXPECT_FALSE(test, t6040_usb2_ctl_off(T6040_USB2_CTL_APB_RESET_N));
+	/* t6040_usb2_off_locked(): port reset, SIDDQ, PHY reset. */
+	KUNIT_EXPECT_TRUE(test, t6040_usb2_ctl_off(T6040_USB2_CTL_APB_RESET_N |
+						    T6040_USB2_CTL_PORT_RESET |
+						    T6040_USB2_CTL_SIDDQ |
+						    T6040_USB2_CTL_RESET));
+	KUNIT_EXPECT_TRUE(test, t6040_usb2_ctl_off(T6040_USB2_CTL_SIDDQ));
+	KUNIT_EXPECT_TRUE(test, t6040_usb2_ctl_off(T6040_USB2_CTL_RESET));
+	/* An unclocked bank says nothing. */
+	KUNIT_EXPECT_FALSE(test, t6040_usb2_ctl_off(U32_MAX));
+}
+
 static struct kunit_case t6040_usb2_mode_test_cases[] = {
 	KUNIT_CASE(t6040_usb2_device_needs_tunables_test),
+	KUNIT_CASE(t6040_usb2_first_any_port_test),
+	KUNIT_CASE(t6040_usb2_ctl_off_test),
 	{}
 };
 
