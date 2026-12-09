@@ -551,6 +551,45 @@ const struct drm_edid *dcp_panel_edid(const struct dcp_display_metadata *metadat
 			preferred = mode.type & DRM_MODE_TYPE_PREFERRED;
 		}
 	}
+	/*
+	 * A single-timing high-refresh panel (such as a 120 Hz M4 panel whose
+	 * pixel clock exceeds EDID 1.4's 655.35 MHz 16-bit DTD limit) still
+	 * needs one representable identity DTD: halve the clock until it fits
+	 * while keeping the exact active area, blanking and range limits from
+	 * the real timing. The fallback DTD's refresh rate is a fraction of
+	 * the panel's real one; modes come from the DCP catalog, while the
+	 * range descriptor carries the real pixel-clock ceiling (encoding the
+	 * native timing requires a DisplayID Type VII extension follow-up).
+	 */
+	if (!timing) {
+		u32 fallback_h = U32_MAX;
+
+		for (unsigned int i = 0; i < count; i++) {
+			struct drm_display_mode mode = modes[i].mode;
+			struct detailed_timing candidate = {};
+
+			if (mode.clock <= 655350)
+				continue;
+			while (mode.clock > 655350)
+				mode.clock /= 2;
+			mode.clock = DIV_ROUND_CLOSEST(mode.clock, 10) * 10;
+			ret = dcp_panel_identity_timing(&candidate, &mode, &dimensions);
+			if (!ret &&
+			    (!timing || (!preferred && (mode.type & DRM_MODE_TYPE_PREFERRED)))) {
+				struct detailed_pixel_timing *pixel = &candidate.data.pixel_data;
+
+				pixel->width_mm_lo = width_mm;
+				pixel->height_mm_lo = height_mm;
+				pixel->width_height_mm_hi = (width_mm >> 8) << 4 | height_mm >> 8;
+				block.detailed_timings[0] = candidate;
+				timing = true;
+				preferred = mode.type & DRM_MODE_TYPE_PREFERRED;
+				fallback_h = (u32)mode.clock / mode.htotal;
+			}
+		}
+		if (timing)
+			min_h = min(min_h, fallback_h);
+	}
 	if (!timing || clock > 2550000)
 		return ERR_PTR(-ERANGE);
 	/* A swap-paced panel takes any rate down to its lowest, not only its timings'. */
