@@ -1661,6 +1661,28 @@ pub(crate) struct SksmRenderGraph {
     quarantine_claim: Option<QuotaClaim>,
     /// `SksmRenderLayout::shmem_bytes` held against the device memory budget.
     _charge: gem::MemReservation,
+    /// `ta_qid` and `fs_qid`. Last, so they go back only after every other field is dropped.
+    _qids: RenderQids,
+}
+
+/// An SKSM render graph's `(TA, FS)` QIDs, given back to the allocator when dropped.
+///
+/// The QIDs pick the pair, and the pair picks the lower-table VAs of the graph's objects
+/// (`SksmRenderLayout`). Objects allocated with a lower alias remove it when they are dropped,
+/// after `Drop for SksmRenderGraph` has run. Held as the graph's last field, the QIDs are free
+/// only once all of those aliases are gone: a graph created on the same pair meanwhile cannot
+/// have its own aliases removed by this one's objects.
+struct RenderQids {
+    fw: Arc<Firmware>,
+    ta: u32,
+    fs: u32,
+}
+
+impl Drop for RenderQids {
+    fn drop(&mut self) {
+        self.fw.free_qid(self.ta);
+        self.fw.free_qid(self.fs);
+    }
 }
 
 impl SksmRenderGraph {
@@ -2186,6 +2208,11 @@ impl SksmRenderGraph {
                 pinned_vm: None,
                 quarantine_claim: None,
                 _charge: charge,
+                _qids: RenderQids {
+                    fw: fw.clone(),
+                    ta: ta_qid,
+                    fs: fs_qid,
+                },
             }))
         })();
         let mut g = match res {
@@ -2387,8 +2414,7 @@ impl Drop for SksmRenderGraph {
         self.fw.unregister_sksm_pblock(self.fs_qid);
         self.fw.unregister_slot(self.fs_qid);
         self.fw.unmap_lower_ranges(&self.lower_ranges());
-        self.fw.free_qid(self.ta_qid);
-        self.fw.free_qid(self.fs_qid);
+        /* The objects then remove their own lower aliases, and `_qids` frees the QIDs last. */
     }
 }
 
