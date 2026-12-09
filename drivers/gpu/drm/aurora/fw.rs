@@ -2877,16 +2877,7 @@ impl Firmware {
             return Err(ENODEV);
         }
         let prod = tx.work_prod[ch] & 0xff;
-        /* Backpressure if the 256-slot outer work ring is nearly full under burst traffic. */
-        for _ in 0..2000u32 {
-            shim::flush_inval_range(st.cast::<u8>(), core::mem::size_of::<FwRingState>());
-            // SAFETY: `st` is a valid device-lifetime `FwRingState`.
-            let cons = unsafe { u32::from_le(core::ptr::read_volatile(&raw const (*st).consumer)) };
-            if ((prod.wrapping_sub(cons)) & 0xff) < 240 || !self.is_healthy() {
-                break;
-            }
-            core::hint::spin_loop();
-        }
+        self.wait_work_room(st, prod, 1)?;
         // SAFETY: `prod < 256` inside 256-slot SKSM work ring.
         unsafe {
             let slot = ring.add(prod as usize);
@@ -2903,6 +2894,34 @@ impl Firmware {
             shim::clean_range(st.cast::<u8>(), core::mem::size_of::<FwRingState>());
         }
         Ok(())
+    }
+
+    /// Wait until the 256-slot work ring `st` has room for `slots` records after producer
+    /// `prod`. Firmware has two consumers per ring (+0x0 and +0x10); a slot is free only once
+    /// both passed it (stock g17 `work_ready`: the next producer differs from both). A full
+    /// ring is waited out, never overwritten. Stock refuses a full ring with EBUSY before its
+    /// submission commits; here the kick has committed its stamp, so a full ring waits for
+    /// firmware to consume, which it does while healthy (a hang ends in recovery, which marks
+    /// firmware unhealthy if it cannot finish).
+    fn wait_work_room(&self, st: *mut FwRingState, prod: u32, slots: u32) -> Result {
+        loop {
+            shim::flush_inval_range(st.cast::<u8>(), core::mem::size_of::<FwRingState>());
+            // SAFETY: `st` is a valid device-lifetime `FwRingState`.
+            let (cons, cons_b) = unsafe {
+                (
+                    u32::from_le(core::ptr::read_volatile(&raw const (*st).consumer)),
+                    u32::from_le(core::ptr::read_volatile(&raw const (*st).completion)),
+                )
+            };
+            let free = |c: u32| c.wrapping_sub(prod).wrapping_sub(1) & 0xff;
+            if free(cons).min(free(cons_b)) >= slots {
+                return Ok(());
+            }
+            if !self.is_healthy() {
+                return Err(EIO);
+            }
+            fsleep(Delta::from_micros(10));
+        }
     }
 
     /// Attach optional CLPC GPU demand context (owned by `AuroraPlatformData`).
@@ -3374,6 +3393,8 @@ impl Firmware {
         let n_fs = (p_fs + 1) & 0xff;
         let p_ta = tx.work_prod[ch_ta] & 0xff;
         let n_ta = (p_ta + 1) & 0xff;
+        self.wait_work_room(st_fs, p_fs, 1)?;
+        self.wait_work_room(st_ta, p_ta, 1)?;
         // SAFETY: `p_fs, p_ta < 256` inside 256-slot SKSM work rings.
         unsafe {
             let s_fs = ring_fs.add(p_fs as usize);
@@ -3435,6 +3456,7 @@ impl Firmware {
         let p0 = tx.work_prod[ch] & 0xff;
         let p1 = (p0 + 1) & 0xff;
         let next = (p0 + 2) & 0xff;
+        self.wait_work_room(st, p0, 2)?;
         // SAFETY: `p0, p1 < 256` inside 256-slot SKSM work ring.
         unsafe {
             for (idx, qva, qid, end, first) in [
