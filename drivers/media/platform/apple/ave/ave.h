@@ -251,6 +251,13 @@ enum ave_opcode {
  */
 #define AVE_FW_TEXT_CRC_T6022_6070 0xc74f7bcc
 
+/*
+ * The M1 Max (T6001) build of encoder firmware 6070.11.1, as the macOS 13.5
+ * stub preloads it: TEXT 0xec000, DATA 0x134000. The TEXT CRC with the
+ * TEXT->DATA link cell at 0x423c zeroed.
+ */
+#define AVE_FW_TEXT_CRC_T6001_6070 0x65d16c38
+
 struct ave_ctx;
 
 /* Register offsets for the shared 0x40 coprocessor architecture. */
@@ -556,6 +563,9 @@ struct ave_frame_result {
 #define AVE_NEIGHBOUR_SETS 4
 #define AVE_6070_LOWRES_RESULTS 4
 #define AVE_6070_AVC_ENTROPY_TILES 2
+
+/* H.265 QpBdOffsetY/C for 10-bit (6 * (10 - 8)). */
+#define AVE_QP_BD_OFFSET_10 12
 
 /* Fixed 6070 host-interface allocations, independent of picture geometry. */
 #define AVE_6070_CLIENT_MEM_BYTES SZ_1M

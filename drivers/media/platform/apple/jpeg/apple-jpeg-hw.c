@@ -574,6 +574,15 @@ const struct apple_jpeg_variant apple_jpeg_t8112 = {
 };
 EXPORT_SYMBOL_IF_KUNIT(apple_jpeg_t8112);
 
+const struct apple_jpeg_variant apple_jpeg_t6020 = {
+	.layout = &aj_wide64,
+	.hwrev_mask = AJ_HWREV_MASK,
+	.hwrev = AJ_HWREV_T6020,
+	.int_done_mask = BIT(31) | BIT(30),
+	.decode = true,
+};
+EXPORT_SYMBOL_IF_KUNIT(apple_jpeg_t6020);
+
 const struct apple_jpeg_variant apple_jpeg_t8122 = {
 	.layout = &aj_wide64,
 	.hwrev_mask = AJ_HWREV_MASK,

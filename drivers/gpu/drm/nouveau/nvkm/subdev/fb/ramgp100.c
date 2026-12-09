@@ -28,6 +28,7 @@
 #include <linux/math64.h>
 #include <linux/mutex.h>
 
+#include <engine/fifo.h>
 #include <subdev/bios.h>
 #include <subdev/bios/bit.h>
 #include <subdev/bios/gpio.h>
@@ -63,8 +64,6 @@
 #define GP100_PPWR_OUTPUT_CLR		0x10a7e4
 #define GP100_PPWR_OUTPUT_STAT		0x10a7c4
 #define GP100_PPWR_FB_PAUSE		BIT(2)
-#define GP100_PFIFO_ENGINE_STATUS(i)	(0x002640 + ((i) * 0x08))
-#define GP100_PFIFO_ENGINE_BUSY		BIT(31)
 #define GP100_PFIFO_FB_IFACE		0x0026f0
 #define GP100_PGRAPH_BUSY		0x40060c
 #define GP100_PGRAPH_STATUS		0x400700
@@ -1916,6 +1915,7 @@ struct gp100_ram_idle {
 	u32 high_mhz;
 	u32 high_200;
 	unsigned long last_active_jiffies;
+	atomic_t fb_active_count;
 	bool use_drampll;
 	bool idle_park_ready;
 	bool parked;
@@ -2270,7 +2270,6 @@ gp100_ram_display_active(struct nvkm_device *device)
 static bool
 gp100_ram_engines_idle(struct nvkm_device *device)
 {
-	unsigned int i;
 	u32 pmc, gr_stat;
 
 	/* Reading PGRAPH_STATUS flushes PFIFO_ENGINE_STATUS (0x002640). */
@@ -2286,14 +2285,7 @@ gp100_ram_engines_idle(struct nvkm_device *device)
 			return false;
 	}
 
-	for (i = 0; i < 8; i++) {
-		u32 st = nvkm_rd32(device, GP100_PFIFO_ENGINE_STATUS(i));
-
-		if (st == 0xffffffffU || (st & GP100_PFIFO_ENGINE_BUSY))
-			return false;
-	}
-
-	return true;
+	return nvkm_fifo_idle(device->fifo);
 }
 
 static bool
@@ -2376,11 +2368,15 @@ gp100_ram_set_idle_park_locked(struct nvkm_ram *ram, bool park, bool force)
 
 		/*
 		 * Never pause FB while a recent submission is pending, any
+		 * BAR1-mappable VRAM BO is CPU-mapped or an active FIFO/MMU
+		 * operation holds an fb_active pin (BAR1 reads bypass
+		 * PFIFO_FB_IFACE and return 0xffffffff during FB_PAUSE), any
 		 * display CRTC/SOR is scanning out, or any engine is active.
 		 * Thermal-safety boot-clock parking (force=true) runs during
 		 * device init before userspace opens and skips the quiet wait.
 		 */
 		if ((!force && time_is_after_jiffies(quiet_until)) ||
+		    atomic_read(&gr->fb_active_count) > 0 ||
 		    gp100_ram_display_active(device) ||
 		    !gp100_ram_engines_idle(device)) {
 			WRITE_ONCE(gr->transitioning, false);
@@ -2650,6 +2646,49 @@ gp100_ram_idle_touch(struct nvkm_ram *ram)
 	mutex_unlock(&gr->mclk_lock);
 }
 
+/*
+ * ram->gp100_idle is allocated once during gp100_ram_init() before any
+ * userspace mapping or FIFO submission can exist and freed only in
+ * gp100_ram_dtor(), so get/put pairs always observe the same pointer.
+ */
+void
+gp100_ram_fb_active_get(struct nvkm_ram *ram)
+{
+	struct gp100_ram_idle *gr;
+
+	if (!ram || !ram->gp100_idle)
+		return;
+
+	gr = ram->gp100_idle;
+	atomic_inc(&gr->fb_active_count);
+	/*
+	 * Pairs with smp_mb() in gp100_ram_set_idle_park_locked(): either any
+	 * concurrent parker sees fb_active_count > 0 and aborts before
+	 * FB_PAUSE, or we observe parked/transitioning and synchronize via
+	 * gp100_ram_idle_touch() before proceeding.
+	 */
+	smp_mb__after_atomic();
+	gp100_ram_idle_touch(ram);
+}
+
+void
+gp100_ram_fb_active_put(struct nvkm_ram *ram)
+{
+	struct gp100_ram_idle *gr;
+
+	if (!ram || !ram->gp100_idle)
+		return;
+
+	gr = ram->gp100_idle;
+	WRITE_ONCE(gr->last_active_jiffies, jiffies);
+	/*
+	 * Publish last_active_jiffies before decrementing so idle park waits
+	 * the full quiet window after the last active pin drops.
+	 */
+	smp_mb__before_atomic();
+	WARN_ON_ONCE(atomic_dec_return(&gr->fb_active_count) < 0);
+}
+
 int
 gp100_ram_init(struct nvkm_ram *ram)
 {
@@ -2746,6 +2785,8 @@ gp100_ram = {
 	.probe_fbpa_amount = gp100_ram_probe_fbpa,
 	.dtor = gp100_ram_dtor,
 	.init = gp100_ram_init,
+	.fb_active_get = gp100_ram_fb_active_get,
+	.fb_active_put = gp100_ram_fb_active_put,
 };
 
 int

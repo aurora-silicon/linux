@@ -378,10 +378,25 @@ static void apple_pmp_test_dark_fast(struct kunit *test)
 	const u64 ms = 1000000ULL;
 	unsigned int pass;
 
-	KUNIT_EXPECT_TRUE(test, apple_pmp_dark_fast(-ENODATA, false));
-	KUNIT_EXPECT_FALSE(test, apple_pmp_dark_fast(-ENODATA, true));
-	KUNIT_EXPECT_FALSE(test, apple_pmp_dark_fast(0, false));
-	KUNIT_EXPECT_FALSE(test, apple_pmp_dark_fast(-EIO, false));
+	const u64 real = 1000 * ms;
+	const u64 hold_ns = APPLE_PMP_GATED_HOLD_NS;
+
+	KUNIT_EXPECT_TRUE(test, apple_pmp_dark_fast(-ENODATA, false, real, real));
+	KUNIT_EXPECT_FALSE(test, apple_pmp_dark_fast(-ENODATA, true, real, real));
+	KUNIT_EXPECT_FALSE(test, apple_pmp_dark_fast(0, false, real, real));
+	KUNIT_EXPECT_FALSE(test, apple_pmp_dark_fast(-EIO, false, real, real));
+	/* Idle: slow until the dark span outlasts the busy hold, then fast. */
+	KUNIT_EXPECT_FALSE(test, apple_pmp_dark_fast(-ENODATA, true, real,
+						     real + hold_ns - 1));
+	KUNIT_EXPECT_TRUE(test, apple_pmp_dark_fast(-ENODATA, true, real,
+						    real + hold_ns));
+	KUNIT_EXPECT_TRUE(test, apple_pmp_dark_fast(-ENODATA, true, real,
+						    real + hold_ns + APPLE_PMP_DARK_FAST_NS - 1));
+	/* ...and slow again once the window has passed. */
+	KUNIT_EXPECT_FALSE(test, apple_pmp_dark_fast(-ENODATA, true, real,
+						     real + hold_ns + APPLE_PMP_DARK_FAST_NS));
+	KUNIT_EXPECT_FALSE(test, apple_pmp_dark_fast(-ENODATA, true, 0, real));
+	KUNIT_EXPECT_FALSE(test, apple_pmp_dark_fast(0, true, real, real + hold_ns));
 
 	for (pass = 0; pass < 2; pass++) {
 		struct apple_pmp_gated_hold hold;
@@ -404,7 +419,8 @@ static void apple_pmp_test_dark_fast(struct kunit *test)
 				faults++;
 			else
 				worst = max(worst, t - hold.real_valid_ns);
-			t += pass && apple_pmp_dark_fast(raw, false) ? 5 * ms : 100 * ms;
+			t += pass && apple_pmp_dark_fast(raw, false, hold.dark_ns, t) ?
+			     5 * ms : 100 * ms;
 		}
 		if (pass) {
 			KUNIT_EXPECT_EQ(test, faults, 0U);
@@ -415,6 +431,129 @@ static void apple_pmp_test_dark_fast(struct kunit *test)
 			KUNIT_EXPECT_EQ(test, reads, 0U);
 		}
 	}
+}
+
+/*
+ * An idle machine whose sensors read valid for 10 ms of every 300 ms, with
+ * the 100 ms slow polls always landing in the dark part. Slow sampling alone
+ * never reads them again and loses the hold at APPLE_PMP_GATED_IDLE_CAP_NS;
+ * fast sampling once a dark span outlasts the busy hold finds the next burst
+ * and goes back to the slow cadence.
+ */
+static void apple_pmp_test_dark_fast_idle(struct kunit *test)
+{
+	const u64 ms = 1000000ULL, end = 61000 * ms;
+	unsigned int pass;
+
+	for (pass = 0; pass < 2; pass++) {
+		struct apple_pmp_gated_hold hold;
+		unsigned int faults = 0, reads = 0, polls = 0;
+		u64 t = 1000 * ms, worst = 0;
+		long mc = 45000;
+
+		apple_pmp_gated_hold_reset(&hold);
+		KUNIT_EXPECT_EQ(test, apple_pmp_gated_hold_sample(&hold, t, &mc, 0, true), 0);
+		t += 50 * ms;
+		while (t < end) {
+			u64 phase, dark = hold.dark_ns;
+			int raw;
+
+			div64_u64_rem(t, 300 * ms, &phase);
+			raw = phase < 10 * ms ? 0 : -ENODATA;
+			mc = 45000;
+			reads += !raw;
+			polls++;
+			if (apple_pmp_gated_hold_sample(&hold, t, &mc, raw, true))
+				faults++;
+			else
+				worst = max(worst, t - hold.real_valid_ns);
+			t += pass && apple_pmp_dark_fast(raw, true, dark, t) ?
+			     5 * ms : 100 * ms;
+		}
+		if (pass) {
+			KUNIT_EXPECT_EQ(test, faults, 0U);
+			KUNIT_EXPECT_GT(test, reads, 0U);
+			KUNIT_EXPECT_LE(test, worst, APPLE_PMP_GATED_HOLD_NS + 400 * ms);
+			/* Mostly slow: well under a quarter of an all-fast run. */
+			KUNIT_EXPECT_LT(test, polls, (unsigned int)div64_u64(end, 5 * ms) / 4);
+		} else {
+			KUNIT_EXPECT_GT(test, faults, 0U);
+			KUNIT_EXPECT_EQ(test, reads, 0U);
+		}
+	}
+}
+
+/*
+ * An idle machine whose sensors go dark for good after one real reading. The
+ * hold fails closed at APPLE_PMP_GATED_IDLE_CAP_NS, which clears
+ * real_valid_ns; the poll must still go back to the slow cadence after one
+ * APPLE_PMP_DARK_FAST_NS window. A wake restarts the dark span and allows one
+ * more window.
+ */
+static void apple_pmp_test_dark_fast_gone(struct kunit *test)
+{
+	const u64 ms = 1000000ULL, start = 1000 * ms, end = 61000 * ms;
+	const u64 window_end = start + APPLE_PMP_GATED_HOLD_NS + APPLE_PMP_DARK_FAST_NS;
+	struct apple_pmp_gated_hold hold;
+	unsigned int faults = 0, polls = 0, fast = 0, late_fast = 0;
+	u64 t = start, wake;
+	long mc = 45000;
+
+	apple_pmp_gated_hold_reset(&hold);
+	KUNIT_EXPECT_EQ(test, apple_pmp_gated_hold_sample(&hold, t, &mc, 0, true), 0);
+	t += 50 * ms;
+	while (t < end) {
+		u64 dark = hold.dark_ns;
+		bool f;
+
+		mc = 45000;
+		polls++;
+		if (apple_pmp_gated_hold_sample(&hold, t, &mc, -ENODATA, true))
+			faults++;
+		f = apple_pmp_dark_fast(-ENODATA, true, dark, t);
+		fast += f;
+		late_fast += f && t >= window_end;
+		t += f ? 5 * ms : 100 * ms;
+	}
+	KUNIT_EXPECT_GT(test, faults, 0U);
+	KUNIT_EXPECT_EQ(test, hold.real_valid_ns, 0ULL);
+	KUNIT_EXPECT_EQ(test, late_fast, 0U);
+	KUNIT_EXPECT_LE(test, fast, (unsigned int)div64_u64(APPLE_PMP_DARK_FAST_NS, 5 * ms) + 1);
+	/* One window of fast polls plus slow polls: far from an all-fast run. */
+	KUNIT_EXPECT_LT(test, polls, (unsigned int)div64_u64(end - start, 100 * ms) +
+				     (unsigned int)div64_u64(APPLE_PMP_DARK_FAST_NS, 5 * ms) + 2);
+
+	wake = t + 1000 * ms;
+	apple_pmp_gated_hold_resume(&hold, wake);
+	KUNIT_EXPECT_FALSE(test, apple_pmp_dark_fast(-ENODATA, true, hold.dark_ns, wake));
+	KUNIT_EXPECT_TRUE(test, apple_pmp_dark_fast(-ENODATA, true, hold.dark_ns,
+						    wake + APPLE_PMP_GATED_HOLD_NS));
+	KUNIT_EXPECT_FALSE(test, apple_pmp_dark_fast(-ENODATA, true, hold.dark_ns,
+						     wake + APPLE_PMP_GATED_HOLD_NS +
+						     APPLE_PMP_DARK_FAST_NS));
+}
+
+static void apple_pmp_test_dark_fast_gpu_busy(struct kunit *test)
+{
+	bool idle_gpu = apple_pmp_die_idle(true, 0, 43);
+	bool busy_gpu = apple_pmp_die_idle(true, 0, 1630);
+	bool threshold_gpu = apple_pmp_die_idle(true, 0, APPLE_PMP_GPU_BUSY_MW);
+	bool stale_err = apple_pmp_die_idle(true, -ENODATA, 1630);
+	/* Inside the busy hold of a dark span, so idle stays on the slow cadence. */
+	const u64 real = 1000000000ULL;
+
+	/*
+	 * When CPUs are idle but a valid GPU rail reading meets or exceeds
+	 * APPLE_PMP_GPU_BUSY_MW, gated hold uses the 2 s busy cap, so dark
+	 * sampling must switch to the fast cadence rather than stay on the
+	 * 100 ms slow poll. A failed rail read keeps the stale value and does
+	 * not force fast dark polling.
+	 */
+	KUNIT_EXPECT_FALSE(test, apple_pmp_dark_fast(-ENODATA, idle_gpu, real, real));
+	KUNIT_EXPECT_TRUE(test, apple_pmp_dark_fast(-ENODATA, busy_gpu, real, real));
+	KUNIT_EXPECT_TRUE(test, apple_pmp_dark_fast(-ENODATA, threshold_gpu, real, real));
+	KUNIT_EXPECT_FALSE(test, apple_pmp_dark_fast(-ENODATA, stale_err, real, real));
+	KUNIT_EXPECT_FALSE(test, apple_pmp_dark_fast(0, busy_gpu, real, real));
 }
 
 static void apple_pmp_test_die_idle(struct kunit *test)
@@ -777,6 +916,9 @@ static struct kunit_case apple_pmp_policy_cases[] = {
 	KUNIT_CASE(apple_pmp_test_gpu_attachment),
 	KUNIT_CASE(apple_pmp_test_gated_hold),
 	KUNIT_CASE(apple_pmp_test_dark_fast),
+	KUNIT_CASE(apple_pmp_test_dark_fast_idle),
+	KUNIT_CASE(apple_pmp_test_dark_fast_gone),
+	KUNIT_CASE(apple_pmp_test_dark_fast_gpu_busy),
 	KUNIT_CASE(apple_pmp_test_die_idle),
 	KUNIT_CASE(apple_pmp_test_dark_idle_rate),
 	KUNIT_CASE(apple_pmp_test_cpu_idle_tracker),
