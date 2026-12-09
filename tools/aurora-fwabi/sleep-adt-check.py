@@ -125,25 +125,43 @@ def board_name(adt):
 
 def from_adt(paths, build, root):
     """Write each board's lists from these DeviceTree payloads into DATA, tagged with build.
-    Boards not in this run keep their entry, so a board new in a later build can be added."""
+    Boards not in this run keep their entry, so a board new in a later build can be added.
+    Every payload left out is reported. A payload for a board already in DATA that no longer
+    reads as a bound PMGR is an error and nothing is written, so no entry goes stale silently."""
     socs = {c for _, _, c, _, _ in BINDINGS}
     path = root / DATA
     boards = json.loads(path.read_text())['boards'] if path.exists() else {}
-    n = 0
+    n, stale = 0, []
     for p in paths:
         adt = Path(p).read_bytes()
         try:
+            board = board_name(adt)
+        except (ValueError, KeyError, struct.error, UnicodeDecodeError):
+            board = None
+        try:
             compat, lists = ps_lists(adt)
-        except (ValueError, KeyError):
+        except (ValueError, KeyError, struct.error, UnicodeDecodeError) as e:
+            why = f'does not parse: {e}'
+        else:
+            why = None if compat in socs else f'{compat} has no binding'
+        if why:
+            if board in boards:
+                stale.append(f'{p}: board {board} is in {DATA} but its ADT {why}')
+            else:
+                print(f'SKIP {p}: {why}')
             continue
-        if compat not in socs:
-            continue
-        boards[board_name(adt)] = {'build': build, 'pmgr': compat,
-                                   'ps': {str(r): [hex(x) for x in v] for r, v in sorted(lists.items())}}
+        boards[board] = {'build': build, 'pmgr': compat,
+                         'ps': {str(r): [hex(x) for x in v] for r, v in sorted(lists.items())}}
         n += 1
+    if stale:
+        for s in stale:
+            print('ERROR', s)
+        print(f'{DATA} not written')
+        return 1
     lines = [f' {json.dumps(k)}: {json.dumps(v)}' for k, v in sorted(boards.items())]
     path.write_text('{"boards": {\n%s\n}}\n' % ',\n'.join(lines))
     print(f'{n} boards from build {build} -> {DATA}')
+    return 0
 
 
 def check(root):
@@ -196,8 +214,7 @@ def main():
     if a.from_adt:
         if not a.build or not a.adt:
             ap.error('--from-adt needs --build and DeviceTree payloads')
-        from_adt(a.adt, a.build, a.root)
-        return 0
+        return from_adt(a.adt, a.build, a.root)
     errors, notes, failed = check(a.root)
     for n in notes:
         print('NOTE', n)

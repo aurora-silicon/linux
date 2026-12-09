@@ -8,7 +8,9 @@ CPU core domains left out), and every binding of
 tools/aurora-fwabi/sleep-adt-check.py equals sleep-adt.json. Mutations run
 the check on a copy with one change and must fail: a word dropped from a
 header list, a header word repeated, a word dropped from a board's ADT list,
-and a bound board whose ADT names another PMGR.
+and a bound board whose ADT names another PMGR. The control also regenerates
+into a copy: a payload of an unbound SoC is skipped, and a payload of a board
+already in the data that no longer parses fails without writing.
 
 Usage: tools/aurora-fwabi/sleep-adt-check-tests.py [--mutation NAME]
 """
@@ -57,6 +59,28 @@ def synthetic():
     assert chk.board_name(adt(pmgr2)) == 'j999'
 
 
+def regenerate():
+    """--from-adt reports what it leaves out and never lets a known board go stale."""
+    tmp = Path(tempfile.mkdtemp(prefix='sleep-adt-gen-'))
+    (tmp / chk.DATA).parent.mkdir(parents=True)
+    shutil.copy(ROOT / chk.DATA, tmp / chk.DATA)
+    before = (tmp / chk.DATA).read_text()
+
+    def payload(target, pmgr):
+        b = adt(pmgr).replace(b'J999\0', target.encode() + b'\0')
+        f = tmp / f'{target}.bin'
+        f.write_bytes(b)
+        return str(f)
+    other = payload('J998', node([('name', b'pmgr\0'), ('compatible', b'pmgr1,t9999\0'),
+                                  ('ps-regs', struct.pack('<3I', 0, 0, 1))]))
+    broken = payload('J804', node([('name', b'pmgr-child\0'), ('compatible', b'pmgr2,t8152\0'),
+                                   ('devices', b'\0' * 47)]))
+    assert chk.from_adt([other], 'TEST', tmp) == 0
+    assert (tmp / chk.DATA).read_text() == before, 'an unbound SoC was written'
+    assert chk.from_adt([broken], 'TEST', tmp) == 1, 'a known board that no longer parses was skipped'
+    assert (tmp / chk.DATA).read_text() == before, 'the data was written despite a stale board'
+
+
 def drop_word(t):
     return re.sub(r'(t6030_ps_all\[\] = \{\s*0x0, )0x8, ', r'\1', t, count=1)
 
@@ -87,6 +111,7 @@ def main():
     ap.add_argument('--mutation', choices=sorted(MUTATIONS))
     a = ap.parse_args()
     synthetic()
+    regenerate()
     root = ROOT
     if a.mutation:
         root = Path(tempfile.mkdtemp(prefix='sleep-adt-check-'))
