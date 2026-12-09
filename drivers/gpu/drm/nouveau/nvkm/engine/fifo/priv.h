@@ -150,6 +150,7 @@ void gk104_runq_init(struct nvkm_runq *);
 bool gk104_runq_intr(struct nvkm_runq *, struct nvkm_runl *);
 extern const struct nvkm_bitfield gk104_runq_intr_0_names[];
 bool gk104_runq_idle(struct nvkm_runq *);
+bool gk104_runq_busy(struct nvkm_runq *runq);
 extern const struct nvkm_engn_func gk104_engn;
 bool gk104_engn_chsw(struct nvkm_engn *);
 bool gk104_engn_idle(struct nvkm_engn *engn);

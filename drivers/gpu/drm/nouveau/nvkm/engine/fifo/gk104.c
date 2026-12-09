@@ -308,6 +308,41 @@ gk104_runq_idle(struct nvkm_runq *runq)
 	return !(nvkm_rd32(device, 0x003080 + (runq->id * 4)) & 0x0000e000);
 }
 
+bool
+gk104_runq_busy(struct nvkm_runq *runq)
+{
+	struct nvkm_device *device = runq->fifo->engine.subdev.device;
+	u32 stat = nvkm_rd32(device, 0x003080 + (runq->id * 4));
+	u32 pbdma;
+
+	if (stat == 0xffffffffU)
+		return true;
+
+	/*
+	 * NV_PFIFO_PBDMA_STATUS(i) bits 15:13 = CHAN_STATUS:
+	 *   0 = INVALID (no channel bound)
+	 *   1 = VALID   (resident channel; remains set while idle)
+	 *   5/6/7 = CHSW_LOAD / CHSW_SAVE / CHSW_SWITCH (bit 15 set)
+	 * Unlike gk104_runq_idle() (used after preempt to wait for INVALID),
+	 * a live idle GPU keeps kernel/client channels resident (VALID).
+	 * When VALID, check NV_PPBDMA_STATUS(i) (0x040100 + i * 0x2000:
+	 * GPF[3:0], GPP[7:4], PBP[11:8], MP[15:12], PBDMA[31:28]):
+	 *   0 = EMPTY, 1 = SUSPENDED (idle/scheduler-suspended; GP104 idle
+	 *   reads 0x10011111), 2 = BLOCKED, 8 = BUSY.
+	 * Treat any non-EMPTY/non-SUSPENDED stage (0xe000eeeeU) or 0xffffffffU
+	 * as busy so active GP/PB fetch or method processing blocks idle park.
+	 */
+	if (stat & 0x00008000U)
+		return true;
+	if (!(stat & 0x00006000U))
+		return false;
+	if ((stat & 0x0000e000U) != 0x00002000U)
+		return true;
+
+	pbdma = nvkm_rd32(device, 0x040100 + (runq->id * 0x2000));
+	return pbdma == 0xffffffffU || (pbdma & 0xe000eeeeU) != 0U;
+}
+
 static const struct nvkm_bitfield
 gk104_runq_intr_1_names[] = {
 	{ 0x00000001, "HCE_RE_ILLEGAL_OP" },
@@ -413,6 +448,7 @@ gk104_runq = {
 	.intr = gk104_runq_intr,
 	.intr_0_names = gk104_runq_intr_0_names,
 	.idle = gk104_runq_idle,
+	.busy = gk104_runq_busy,
 };
 
 void
@@ -818,7 +854,8 @@ gk104_fifo_sched_idle(struct nvkm_fifo *fifo)
 {
 	u32 stat = nvkm_rd32(fifo->engine.subdev.device, 0x00263c);
 
-	return stat != 0xffffffffU && !(stat & BIT(1));
+	/* NV_PFIFO_SCHED_STATUS: CHSW (bit 1) | RUNLIST_FETCH (bit 2). */
+	return stat != 0xffffffffU && !(stat & (BIT(1) | BIT(2)));
 }
 
 int
