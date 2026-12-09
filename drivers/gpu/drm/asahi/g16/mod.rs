@@ -758,7 +758,8 @@ impl Gpu {
             performance.frequency[..performance.count].iter().copied(),
         );
         let max_pstate = state_frequencies.map_or(0, |s| s.max_pstate());
-        let sample_at_startup = admitted.adt.layout.powered.is_some() && power.arm_startup_sampling();
+        let sample_at_startup =
+            admitted.adt.layout.idle_power_off && power.arm_startup_sampling();
         let data = admitted.adt.data.clone();
         // pin_init exposes initialized fields by name, so `dev` is shadowed after
         // the platform-device field. Retain the typed DRM device before that point.
