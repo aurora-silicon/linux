@@ -6170,6 +6170,14 @@ F:	kernel/capability.c
 F:	security/commoncap.c
 F:	security/commoncap_test.c
 
+CAPTURE PRIVACY INDICATOR CORE
+M:	Ryan Murray <ryan@aurorasilicon.org>
+L:	asahi@lists.linux.dev
+S:	Maintained
+F:	Documentation/ABI/testing/sysfs-module-capture-privacy
+F:	drivers/misc/capture_privacy*
+F:	include/linux/capture_privacy.h
+
 CAPELLA MICROSYSTEMS LIGHT SENSOR DRIVER
 M:	Kevin Tsai <ktsai@capellamicro.com>
 S:	Maintained
