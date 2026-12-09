@@ -4440,6 +4440,11 @@ impl Firmware {
                     break;
                 }
             }
+            if phase == 0 && waited_ms >= budget_ms {
+                /* Work in flight and firmware never parked within the budget: stop the device,
+                 * as stock does (g16/recovery.rs:579-613), rather than leave it as it was. */
+                self.fail_stop("GPU recovery did not reach phase 1 within its budget");
+            }
 
             if phase == 1 && self.healthy.load(Ordering::Acquire) {
                 shim::flush_inval_range(gen_ptr.cast::<u8>(), 64);
@@ -4533,9 +4538,8 @@ impl Firmware {
                             cur,
                         );
                     }
-                    /* Firmware failed to finish recovery: mark unhealthy and abort all slots. */
-                    self.healthy.store(false, Ordering::Release);
-                    self.abort_all_slots(EIO);
+                    /* Firmware failed to finish recovery. */
+                    self.fail_stop("GPU recovery did not reach phase 3");
                     self.reset_generation()
                 };
 
