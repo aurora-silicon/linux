@@ -104,22 +104,6 @@ struct GrownPool {
     blocks: usize,
 }
 
-/// Size of per-queue firmware scratch buffer:
-///  Classic 27.2 compute graph layout (inside first 0x5000 B):
-///   - +0x0000: user_stamp (u32, uncached, read by hard-IRQ on event completion)
-///   - +0x0040: fw_stamp (u32, uncached, updated by FINALIZE)
-///   - +0x0080: threshold (24 B, +0x00 = 1)
-///   - +0x0100: qstate (0x60 B, +0x50 CAP = 256)
-///   - +0x0180: job_list (0x18 B, +0x08 = self_va)
-///   - +0x0200: ring (256 x u64 = 0x800 B work-VA ring)
-///   - +0x1000: notifier page (0x1000 B; compute record at +0x400)
-///   - +0x2000: qinfo (0x24c0 B)
-///  SKSM & render work slots:
-///   - +0x5000: Work descriptor ring (8 slots * 0x4000 = 0x20000)
-///   - +0x25000: SeqBuf ring (8 slots * 0x1000 = 0x8000)
-///   - +0x2d000: Preemption / scratch (0x3000)
-const QUEUE_FW_SCRATCH_BYTES: usize = 0x30000;
-
 /// Rolls back a pushed completion stamp if the submission fails before its work is published
 /// to firmware, so the entry never retires as a success for work that did not run.
 struct StampRollback<'a> {
@@ -2857,7 +2841,6 @@ pub(crate) struct Queue {
     quota: Arc<FileQuota>,
     _ring_vmap: kernel::drm::gem::shmem::VMapOwned<gem::AuroraGemData, 0>,
     _progress_vmap: kernel::drm::gem::shmem::VMapOwned<gem::AuroraGemData, PAGE_SIZE>,
-    _fw_scratch: Option<FwObj>,
     pub(crate) stamp_slot: Arc<StampSlot>,
     pub(crate) render_stamp_slot: Arc<StampSlot>,
     #[pin]
@@ -2922,30 +2905,22 @@ impl Queue {
         }
 
         let qid = fw.alloc_qid()?;
-        let (event_id, fw_scratch, mut classic_comp, user_stamp_cpu, stamp_base) =
-            if spec.is_classic() {
-                let pipe = match fw.checkout_classic_comp_pipe(qid) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        fw.free_qid(qid);
-                        return Err(e);
-                    }
-                };
-                let ev = pipe.event_id;
-                let cpu = (pipe.fw_scratch.cpu as usize) + CL_USER_STAMP_OFF;
-                let base = pipe.stamp_base;
-                (ev, None, Some(pipe), cpu, base)
-            } else {
-                let scratch = match fw.alloc_fw_obj_nosync(QUEUE_FW_SCRATCH_BYTES, true) {
-                    Ok(o) => o,
-                    Err(e) => {
-                        fw.free_qid(qid);
-                        return Err(e);
-                    }
-                };
-                fw.sync_and_tlbi_fw();
-                (qid, Some(scratch), None, 0, 0)
+        let (event_id, mut classic_comp, user_stamp_cpu, stamp_base) = if spec.is_classic() {
+            let pipe = match fw.checkout_classic_comp_pipe(qid) {
+                Ok(p) => p,
+                Err(e) => {
+                    fw.free_qid(qid);
+                    return Err(e);
+                }
             };
+            let ev = pipe.event_id;
+            let cpu = (pipe.fw_scratch.cpu as usize) + CL_USER_STAMP_OFF;
+            let base = pipe.stamp_base;
+            (ev, Some(pipe), cpu, base)
+        } else {
+            /* SKSM firmware state lives in the queue's graphs, checked out at its first kick. */
+            (qid, None, 0, 0)
+        };
 
         let vm_status_ptr = vm.status_page_ptr();
         let stamp_slot = match Arc::pin_init(
@@ -2996,7 +2971,6 @@ impl Queue {
                 quota,
                 _ring_vmap: ring_vmap,
                 _progress_vmap: progress_vmap,
-                _fw_scratch: fw_scratch,
                 stamp_slot,
                 render_stamp_slot,
                 inner <- new_mutex!(QueueInner {
