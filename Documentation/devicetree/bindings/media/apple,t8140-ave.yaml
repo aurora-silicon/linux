@@ -210,19 +210,6 @@ allOf:
             compatible:
               contains:
                 enum:
-                  - apple,t6020-ave
-                  - apple,t6021-ave
-                  - apple,t6022-ave
-        then:
-          properties:
-            power-domains:
-              maxItems: 1
-            power-domain-names: false
-      - if:
-          properties:
-            compatible:
-              contains:
-                enum:
                   - apple,t6041-ave
                   - apple,t6050-ave
                   - apple,t8132-ave
