@@ -5,7 +5,7 @@
 #include <linux/gcd.h>
 #include <linux/of_platform.h>
 #include <linux/unaligned.h>
-#include <linux/soc/apple/display.h>
+#include <linux/capture_privacy.h>
 #include <kunit/static_stub.h>
 
 #include "isp-ane.h"
@@ -1869,66 +1869,95 @@ void apple_isp_wdt_stop(struct apple_isp *isp)
 }
 
 /*
- * The DCP contract function is implemented by the DRM side. This wrapper is
- * the seam the KUnit tests stub, and the only caller of the contract.
+ * The capture privacy core is told by the display when it can no longer show
+ * the indicator: no further frame reaches userspace. Runs under the core's
+ * lock, so it only flags and errors the queue.
  */
-static int apple_isp_dcp_indicator_set(struct device *dcp, bool on)
+static void apple_isp_privacy_revoke(void *data)
 {
-	KUNIT_STATIC_STUB_REDIRECT(apple_isp_dcp_indicator_set, dcp, on);
-	return apple_dcp_camera_indicator_set(dcp, on);
+	struct apple_isp *isp = data;
+	unsigned long flags;
+
+	WRITE_ONCE(isp->privacy_revoked, true);
+	spin_lock_irqsave(&isp->buf_lock, flags);
+	if (test_bit(ISP_STATE_STREAMING, &isp->state))
+		vb2_queue_error(isp->active_vbq ?: &isp->vbq);
+	spin_unlock_irqrestore(&isp->buf_lock, flags);
+}
+
+static const struct capture_privacy_consumer_ops apple_isp_privacy_ops = {
+	.revoke = apple_isp_privacy_revoke,
+};
+
+/* The only caller of the capture privacy core, and the seam the KUnit tests stub. */
+static int apple_isp_privacy_set(struct apple_isp *isp, bool on)
+{
+	struct capture_privacy_handle *h;
+
+	KUNIT_STATIC_STUB_REDIRECT(apple_isp_privacy_set, isp, on);
+	if (!on) {
+		capture_privacy_release(isp->privacy);
+		isp->privacy = NULL;
+		return 0;
+	}
+	h = capture_privacy_acquire(isp->dev, of_fwnode_handle(isp->dcp_np),
+				    CAPTURE_PRIVACY_CAMERA, &apple_isp_privacy_ops, isp);
+	if (IS_ERR(h))
+		return PTR_ERR(h);
+	isp->privacy = h;
+	return 0;
 }
 
 static void apple_isp_indicator_end(struct apple_isp *isp)
 {
 	if (!isp->capture_indicator_asserted)
 		return;
-	apple_isp_dcp_indicator_set(isp->dcp, false);
+	apple_isp_privacy_set(isp, false);
 	isp->capture_indicator_asserted = false;
 }
 
-static struct platform_device *apple_isp_dcp_lookup(struct device_node *np)
+/*
+ * A camera next to a panel streams only once the capture privacy core
+ * admitted it: in strict mode after the display confirmed the indicator,
+ * refused when no display can (none bound, or one that cannot report its
+ * presents). The stream start calls this before any buffer reaches the
+ * firmware; it does nothing for a stream already admitted and not revoked.
+ */
+int apple_isp_capture_admit(struct apple_isp *isp)
 {
-	KUNIT_STATIC_STUB_REDIRECT(apple_isp_dcp_lookup, np);
-	return of_find_device_by_node(np);
+	int err;
+
+	if (!isp->capture_indicator_required)
+		return 0;
+	/* A revoked admission is no admission: give it back and ask again. */
+	if (isp->capture_indicator_asserted && READ_ONCE(isp->privacy_revoked))
+		apple_isp_indicator_end(isp);
+	if (isp->capture_indicator_asserted)
+		return 0;
+	WRITE_ONCE(isp->privacy_revoked, false);
+	err = isp->dcp_np ? apple_isp_privacy_set(isp, true) : -ENODEV;
+	if (err) {
+		dev_warn_ratelimited(isp->dev,
+				     "camera capture refused: indicator unavailable (%d)\n", err);
+		return err;
+	}
+	isp->capture_indicator_asserted = true;
+	return 0;
 }
 
-/* The DCP may probe after the ISP, so it is looked up when a stream starts. */
-static void apple_isp_indicator_bind(struct apple_isp *isp)
+/* A stream that failed to start after its admission gives it back. */
+void apple_isp_capture_unadmit(struct apple_isp *isp)
 {
-	struct platform_device *pdev;
-
-	if (isp->dcp || !isp->dcp_np)
-		return;
-	pdev = apple_isp_dcp_lookup(isp->dcp_np);
-	if (!pdev)
-		return;
-	isp->dcp = &pdev->dev;
-}
-
-bool apple_isp_indicator_unsupported(struct apple_isp *isp)
-{
-	KUNIT_STATIC_STUB_REDIRECT(apple_isp_indicator_unsupported, isp);
-	return apple_dcp_camera_indicator_unsupported(isp->dcp_np);
+	apple_isp_indicator_end(isp);
 }
 
 int apple_isp_start_capture(struct apple_isp *isp)
 {
 	int err;
 
-	/* Boards that declare the indicator require a confirmed present. */
-	if (isp->capture_indicator_required) {
-		apple_isp_indicator_bind(isp);
-		err = apple_isp_camera_indicator(isp) ?
-			apple_isp_dcp_indicator_set(isp->dcp, true) : -ENODEV;
-		/* Only the bound DCP can report the unsupported profile. */
-		if (err && (err != -EOPNOTSUPP || !apple_isp_indicator_unsupported(isp))) {
-			dev_warn_ratelimited(isp->dev,
-					     "camera capture refused: indicator unavailable (%d)\n",
-					     err);
-			return err;
-		}
-		isp->capture_indicator_asserted = !err;
-	}
+	err = apple_isp_capture_admit(isp);
+	if (err)
+		return err;
 
 	/* Serviced from before the channel starts... */
 	apple_isp_wdt_start(isp);
