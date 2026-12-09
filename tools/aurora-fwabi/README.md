@@ -33,6 +33,13 @@ that must fail.
   are the root version word only; the check binds it to the `version` of the
   G15G/G15S 27.2 `Layout` and of `V26B123` (G16G) in `g16/fw/initdata.rs`. The G15C word (T6031/T6034) is computed but no driver
   layout uses it yet.
+- `ane-pin-check.py`: `drivers/accel/ane/ane-legacy-facts.json` (the ANE
+  images a 13.5 boot stub preloads: payload size and SHA-256, the Mach-O
+  header, both segments, the five `__rtk_patch` record addresses and the ASC
+  tunables block) checked against the pinned `ane_fw_image` structs of
+  `ane_fw_validate.h` (selene for T6020/T6021/T6022, bia for T8112), which
+  the T602x staged loader validates and patches. The 27.x images carry none
+  of those symbols, so they have no row: the staged loader is 13.5 only.
 - `isp-fw-gen.py`: `drivers/media/platform/apple/isp/isp-fw-facts.json` (the
   opcode the ISP firmware's own command table gives each command, and the
   size of the set-file-load command the macOS camera driver builds per

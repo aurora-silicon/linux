@@ -15,6 +15,8 @@
 #include <linux/cleanup.h>
 #include <linux/device.h>
 #include <linux/mutex.h>
+#include <linux/printk.h>
+#include <linux/soc/apple/capture-privacy.h>
 #include <linux/soc/apple/display.h>
 #include <linux/string.h>
 #include <linux/sysfs.h>
@@ -42,14 +44,18 @@ struct aop_capture_activity {
 static struct aop_capture_activity aop_capture_activity[AOP_CAPTURE_ACTIVITY_SLOTS];
 
 /*
- * "none" without an indicator route or during a capture admitted with the
- * internal panel unlit. Otherwise the PCM reports "kernel".
+ * "none" without an indicator route, under the boot-time bypass, or during
+ * a capture admitted with the internal panel unlit. Otherwise the PCM
+ * reports "kernel".
  */
 static ssize_t capture_privacy_indicator_show(struct device *dev,
 					      struct device_attribute *attr, char *buf)
 {
 	bool desktop = false;
 	unsigned int i;
+
+	if (apple_capture_privacy_bypassed())
+		return sysfs_emit(buf, "none\n");
 
 	scoped_guard(mutex, &aop_capture_owner_lock)
 		for (i = 0; i < AOP_CAPTURE_ACTIVITY_SLOTS; i++)
@@ -123,8 +129,17 @@ static void aop_capture_activity_set(struct device *mic, const char *prop, bool 
 static int aop_capture_gate(struct device *mic, const char *prop,
 			    enum apple_dcp_capture_kind kind, bool on)
 {
-	int ret = apple_dcp_capture_gate_of(mic, prop, kind, on);
+	int ret;
 
+	if (apple_capture_privacy_bypassed()) {
+		if (on)
+			pr_warn_once("Apple microphone capture with the kernel privacy indicator bypassed\n");
+		/* The boot flag is fixed, so neither start nor stop takes a DCP slot. */
+		aop_capture_activity_set(mic, prop, on, false);
+		return 0;
+	}
+
+	ret = apple_dcp_capture_gate_of(mic, prop, kind, on);
 	/* No DCP route. Hold the capture activity until the firmware stops. */
 	if (ret == 1) {
 		aop_capture_activity_set(mic, prop, on, false);

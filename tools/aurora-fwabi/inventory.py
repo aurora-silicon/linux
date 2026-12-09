@@ -19,7 +19,7 @@ summary counts the rows that an IPSW alone covers.
 
 GENERATED is never asserted by hand: it comes from the generators' own
 bindings (gpu-fw-gen.py BINDINGS, the AVE/ANE facts files, the DCP method
-tables of dcp-fw-gen.py BINDINGS, the sleep power-state lists of
+tables of dcp-fw-gen.py BINDINGS, the ANE staged-loader pins ane-pin-check.py binds, the sleep power-state lists of
 sleep-dt-check.py and sleep-adt-check.py BINDINGS, and the named power-state
 words sleep-dt-check.py and sleep-adt-check.py bind). With --aura, the aura
 release rows that aura's tools/fwabi/aura_fw_gen.py checks against a restore
@@ -70,6 +70,8 @@ def generated():
         if e:
             syms.add(('drivers/media/platform/apple/isp/isp-drv.h', e))
     paths.add('drivers/accel/ane/ane_fw_platform.c')
+    for name in module('ane-pin-check').check(ROOT)[1]:
+        syms.add(('drivers/accel/ane/ane_fw_validate.h', name))
     for check in ('sleep-dt-check', 'sleep-adt-check'):
         for header, name, *_ in module(check).BINDINGS:
             syms.add((f'drivers/soc/apple/{header}', name))
@@ -124,6 +126,9 @@ RULES = [
     ('ANE code pins and preload windows', 'linux', r'drivers/accel/ane/ane_fw_platform\.c$',
      r'static const u8 (ane_\w+_code_\w+)\[\]',
      'COMPUTED', f'{OWNER}: add the build to ane-fw-facts.json', 'ipsw'),
+    ('ANE staged-loader image pins (13.5 stub)', 'linux', r'drivers/accel/ane/ane_fw_validate\.h$',
+     r'static const struct ane_fw_image (\w+)\s*=',
+     'COMPUTED', f'{OWNER}: add the image to ane-legacy-facts.json (ane-pin-check.py)', 'ipsw'),
     ('ISP firmware interface versions', 'linux', r'drivers/media/platform/apple/isp/isp-drv\.h$',
      r'\b(ISP_FIRMWARE_V_\w+)\b\s*[,=]',
      'COMPUTED', f'{OWNER}: add the release to isp-fw-facts.json (its camera driver\'s set-file-load size)', 'ipsw'),
