@@ -219,6 +219,19 @@ properties:
     $ref: /schemas/types.yaml#/definitions/uint32
     description: Die of the DPTX connection target, 0 if absent.
 
+  apple,hdcp-channels:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 1
+    maxItems: 2
+    items:
+      maximum: 0x10e
+    description:
+      The Secure Enclave's HDCP interface channels assigned to this display
+      coprocessor, as the Apple Device Tree gives them. The first is the HDCP
+      2.2 transmitter channel of its external output. On multi-die SoCs bits 8
+      and up hold the die number. Absent when the coprocessor has no HDCP
+      transmitter.
+
   "#address-cells":
     const: 2
 
