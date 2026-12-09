@@ -2854,7 +2854,6 @@ pub(crate) struct Queue {
     pub(crate) id: u32,
     pub(crate) qid: u32,
     event_id: u32,
-    pub(crate) priority: u32,
     pub(crate) usc_exec_base: u64,
     pub(crate) compute_timeout_ms: u32,
     pub(crate) ring_bytes: u32,
@@ -2897,15 +2896,10 @@ impl Queue {
         fw: Arc<Firmware>,
         vm: Arc<Vm>,
         id: u32,
-        priority: u32,
         usc_exec_base: u64,
         compute_timeout_ms: u32,
         req_ring_bytes: u32,
     ) -> Result<Arc<Self>> {
-        /* Every queue runs at one firmware priority: HIGH and REALTIME would be ignored. */
-        if priority > uapi::drm_aurora_queue_priority_DRM_AURORA_PRIORITY_NORMAL {
-            return Err(EINVAL);
-        }
         let ring_bytes = if req_ring_bytes == 0 {
             DEFAULT_RING_BYTES
         } else {
@@ -2984,7 +2978,6 @@ impl Queue {
                 id,
                 qid,
                 event_id,
-                priority,
                 usc_exec_base,
                 compute_timeout_ms,
                 ring_bytes,

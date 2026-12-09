@@ -672,12 +672,17 @@ impl AuroraFile {
         args: &mut uapi::drm_aurora_queue_create,
         file: &drm::File<Self>,
     ) -> Result<u32> {
-        if args.flags != 0 {
+        /* Every queue runs at one firmware priority: HIGH and REALTIME would be ignored. Refused
+         * before any claim, as stock checks the request first (file.rs:2056-2087), so a process
+         * at its share asking for HIGH sees EINVAL, not ENOSPC. */
+        if args.flags != 0
+            || args.priority > uapi::drm_aurora_queue_priority_DRM_AURORA_PRIORITY_NORMAL
+        {
             return Err(EINVAL);
         }
+        let vm = file.inner().find_vm(args.vm_id)?;
         /* The queue holds this claim for its compute QID; a quarantine takes it over. */
         let claim = file.inner().quota.claim(QuotaKind::Queue)?;
-        let vm = file.inner().find_vm(args.vm_id)?;
         let queue_id = reg.next_queue_id.fetch_add(1, Ordering::Relaxed);
         let raw_file = core::ptr::from_ref::<drm::File<Self>>(file) as *mut bindings::drm_file;
         let q = Queue::new(
@@ -691,7 +696,6 @@ impl AuroraFile {
             reg.fw.clone(),
             vm,
             queue_id,
-            args.priority,
             args.usc_exec_base,
             args.compute_timeout_ms,
             args.ring_bytes,
