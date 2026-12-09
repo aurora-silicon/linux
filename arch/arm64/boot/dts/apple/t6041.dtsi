@@ -522,13 +522,18 @@
 		power-domains = <&ps_nub_spmi1>;
 		status = "okay";
 
-		/*
-		 * ADT spmi-chapelF1-b. The other PMIC on this bus
-		 * (spmi-spitfireE1-9, USID 9) has no binding yet.
-		 */
+		/* ADT spmi-chapelF1-b */
 		pmic@b {
 			compatible = "apple,chapel-pmic", "apple,spmi-nvmem";
 			reg = <0xb SPMI_USID>;
+			read-only;
+		};
+
+		/* ADT spmi-spitfireE1-9 */
+		pmic@9 {
+			compatible = "apple,spitfire-pmic", "apple,spmi-nvmem";
+			reg = <0x9 SPMI_USID>;
+			read-only;
 		};
 	};
 
@@ -538,11 +543,21 @@
 		#address-cells = <2>;
 		#size-cells = <0>;
 		power-domains = <&ps_nub_spmi2>;
-		/*
-		 * Its PMICs (ADT spmi-portierC4-b and spmi-portierC2-a, USIDs
-		 * 0xb and 0xa) have no binding yet.
-		 */
 		status = "okay";
+
+		/* ADT spmi-portierC4-b */
+		pmic@b {
+			compatible = "apple,portier-pmic", "apple,spmi-nvmem";
+			reg = <0xb SPMI_USID>;
+			read-only;
+		};
+
+		/* ADT spmi-portierC2-a */
+		pmic@a {
+			compatible = "apple,portier-pmic", "apple,spmi-nvmem";
+			reg = <0xa SPMI_USID>;
+			read-only;
+		};
 	};
 
 	nub_spmi3: spmi@5090d4000 {
@@ -551,6 +566,20 @@
 		#address-cells = <2>;
 		#size-cells = <0>;
 		power-domains = <&ps_nub_spmi3>;
+
+		/* ADT spmi-portierC3-b */
+		pmic@b {
+			compatible = "apple,portier-pmic", "apple,spmi-nvmem";
+			reg = <0xb SPMI_USID>;
+			read-only;
+		};
+
+		/* ADT spmi-portierC1-a */
+		pmic@a {
+			compatible = "apple,portier-pmic", "apple,spmi-nvmem";
+			reg = <0xa SPMI_USID>;
+			read-only;
+		};
 	};
 
 	nub_spmi4: spmi@509114000 {
@@ -559,6 +588,13 @@
 		#address-cells = <2>;
 		#size-cells = <0>;
 		power-domains = <&ps_nub_spmi4>;
+
+		/* ADT spmi-portierC0-b */
+		pmic@b {
+			compatible = "apple,portier-pmic", "apple,spmi-nvmem";
+			reg = <0xb SPMI_USID>;
+			read-only;
+		};
 	};
 
 	/* ADT aop-spmi0 (J575c, J616c), at the T6040's address and IRQ */
