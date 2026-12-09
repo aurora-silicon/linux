@@ -10064,7 +10064,9 @@ static struct apple_atcphy *atcphy_from_usb2_phy(struct phy *phy)
 /*
  * After a sleep in place the PHY goes back to what the mux last asked for. The wake set the
  * block up in its mode again and the controller's core routed the PIPE, so a mux update is
- * left only if the mux changed during the sleep or that setup failed.
+ * left only if the mux changed during the sleep or that setup failed. That update is a
+ * retry: it may wait for the SuperSpeed root hub behind a Type-C update, and yields to one
+ * that changed the mode meanwhile, such as a DisplayPort entry or an unplug.
  */
 static void atcphy_sleep_ss_up(struct apple_atcphy *atcphy)
 {
@@ -10088,7 +10090,7 @@ static void atcphy_sleep_ss_up(struct apple_atcphy *atcphy)
 		}
 	}
 	if (update) {
-		ret = atcphy_mux_update_to(atcphy, mode);
+		ret = __atcphy_mux_update_to(atcphy, mode, true);
 		/* Nothing else applies the mode again before the next Type-C event. */
 		if (ret)
 			dev_warn(atcphy->dev, "mode %d not applied again after the sleep: %d\n",
