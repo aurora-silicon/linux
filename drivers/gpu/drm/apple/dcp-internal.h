@@ -10,6 +10,7 @@
 #include "dcp-notch.h"
 #include "dcp-scale.h"
 #include <linux/soc/apple/panel-notch.h>
+#include <drm/drm_framebuffer.h>
 #include <drm/drm_mode.h>
 #include <linux/atomic.h>
 #include <linux/backlight.h>
@@ -660,30 +661,49 @@ bool dcp_panel_metadata_current(struct apple_dcp *dcp, u64 generation);
 
 void dcp_s2r_dart_power(struct apple_dcp *dcp, u32 on);
 
-/* Kernel-owned software camera indicator; see dcp-indicator.c. */
+/*
+ * One immutable indicator image, described for DCP once when it is drawn.
+ * Swaps reference it while the firmware may scan it out.
+ */
+struct dcp_indicator_frame {
+	/* drm_gem_fb_destroy() frees this allocation through fb. */
+	struct drm_framebuffer fb;
+	struct dcp_ind_presentation shown;
+	struct dcp_ind_geometry geometry;
+	struct dcp_surface surf;
+	u64 iova;
+	struct dcp_rect src;
+	/* In native scanout coordinates; the swap adds the notch rows. */
+	struct dcp_rect dst;
+};
+
+/* Kernel-owned capture indicator surface; see dcp-indicator.c. */
 struct dcp_camera_indicator {
-	struct dcp_indicator state;
-	struct dcp_ind_slot slot;
+	/* Guards want, cur, pending and presented; taken in swap paths. */
 	spinlock_t lock;
-	struct mutex ctl;
-	/* The stream owners hold these bits until capture has drained. */
-	unsigned int active_mask;
-	wait_queue_head_t presented;
-	struct delayed_work watch;
-	struct delayed_work fade;
-	struct work_struct resume;
-	struct work_struct retry;
-	unsigned long deadline;
-	struct drm_plane *plane;
+	/* Serializes drawing a new image. */
+	struct mutex build;
+	/* A swap of the CRTC so that the panel shows what is wanted now. */
+	struct work_struct kick;
+	/* What every swap must carry, as the capture privacy core asked. */
+	struct dcp_ind_presentation want;
+	unsigned int style;
+	/* The image drawn for want and the current geometry; NULL: none yet. */
+	struct dcp_indicator_frame *cur;
+	/* Non-H17 swaps: the image of the swap in flight and the one on the panel. */
+	struct dcp_indicator_frame *pending, *presented;
+	/* The CRTC is enabled; show() reports -ENODEV otherwise. */
+	bool lit;
+	/* Bound to a DRM device with a CRTC; cleared at unbind. */
+	bool bound;
+	enum dcp_ind_panel panel;
 	u32 surf;
 	bool has_surf;
-	/* The DT wires capture devices to this display (apple,camera-indicator-surface). */
+	/* The DT wires capture devices to this display. */
 	bool described;
 	/* This display as a capture privacy provider; see dcp_indicator_bind(). */
 	struct capture_privacy_provider cp;
 	bool cp_registered;
-	/* The core's generation of the current request, reported when it is presented. */
-	u64 cp_gen;
 };
 
 struct dcp_s2r_test_ops;
@@ -1949,7 +1969,8 @@ bool dcp_firmware_metadata_current(struct apple_dcp *dcp, u64 generation);
 const struct drm_edid *dcp_firmware_edid(struct apple_dcp *dcp, u64 *generation,
 					 u32 *defaults);
 
-void iomfb_prepare_indicator_h17p(struct apple_dcp *dcp);
+bool iomfb_scanout_set_indicator_h17p(struct apple_dcp *dcp,
+				       struct dcp_indicator_frame *frame, bool *was_shown);
 void iomfb_scanout_complete_h17p(struct apple_dcp *dcp, bool shown);
 void iomfb_present_backlight_h17p(struct apple_dcp *dcp);
 void iomfb_present_matrix_h17p(struct apple_dcp *dcp);
@@ -2294,19 +2315,17 @@ void dcp_panel_edid_receive(struct apple_dcp *dcp, const void *blob, size_t len)
 
 int dcp_indicator_probe(struct apple_dcp *dcp);
 void dcp_indicator_release(struct apple_dcp *dcp);
-void dcp_indicator_attach_plane(struct apple_dcp *dcp, struct drm_plane *plane);
-int dcp_indicator_check_plane(struct apple_dcp *dcp, struct drm_plane_state *ps,
-			      const struct drm_crtc_state *cs, bool start);
-void dcp_indicator_swap_done(struct apple_dcp *dcp, struct drm_framebuffer *slot_fb);
-bool dcp_indicator_swap_prepare(struct apple_dcp *dcp, bool touched,
-				struct drm_framebuffer *slot_fb);
+void dcp_indicator_bind(struct apple_dcp *dcp);
+void dcp_indicator_crtc_lit(struct apple_dcp *dcp, bool lit);
+struct dcp_indicator_frame *dcp_indicator_swap_frame(struct apple_dcp *dcp,
+						     const struct drm_crtc_state *cs);
+void dcp_indicator_frame_put(struct dcp_indicator_frame *frame);
+void dcp_indicator_uncovered(struct apple_dcp *dcp);
+bool dcp_indicator_swap_prepare(struct apple_dcp *dcp, struct dcp_indicator_frame *frame);
 void dcp_indicator_swap_complete(struct apple_dcp *dcp);
 void dcp_indicator_swap_abort(struct apple_dcp *dcp);
 void dcp_indicator_swap_reset(struct apple_dcp *dcp);
-void dcp_indicator_display_resumed(struct apple_dcp *dcp);
-void dcp_indicator_bind(struct apple_dcp *dcp);
-void dcp_indicator_crtc_lit(struct apple_dcp *dcp, bool lit);
-extern const struct drm_framebuffer_funcs dcp_indicator_fb_funcs;
+void dcp_indicator_swap_done(struct apple_dcp *dcp, struct drm_framebuffer *slot_fb);
 
 /*
  * A swap the firmware completed with shown set, recorded for the commit after a T6041 wake:

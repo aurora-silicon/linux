@@ -8,17 +8,20 @@ import rate
 
 
 def indicator_dpms(root):
+    '''H17: the scanout snapshot holds the indicator image while it may be on the panel.'''
     source = (root / 'drivers/gpu/drm/apple/iomfb.c').read_text()
     return r'''
 #include <assert.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <string.h>
 #define SWAP_SURFACES 4
 #define BIT(i) (1U << (i))
 #define IOMFB_SET_BACKGROUND BIT(31)
 #define lockdep_assert_held(lock) ((void)(lock))
-#define scoped_guard(kind, lock) for (int once = ((void)(lock), 1); once; once = 0)
+#define kfree(p) ((void)(p))
 struct drm_framebuffer { unsigned int refs; };
+struct dcp_indicator_frame { struct drm_framebuffer fb; };
 struct dcp_swap_submit_req_h17p {
     struct {
         unsigned int swap_enabled, swap_completed, bg_color;
@@ -32,12 +35,7 @@ struct iomfb_scanout_h17p {
     struct dcp_swap_submit_req_h17p request;
 };
 struct apple_dcp {
-    struct dcp_camera_indicator {
-        bool has_surf;
-        unsigned int surf;
-        int lock;
-        struct { struct { unsigned int mask; } request; } state;
-    } camera_ind;
+    struct dcp_camera_indicator { bool has_surf; unsigned int surf; } camera_ind;
     struct { struct dcp_swap_submit_req_h17p h17p; } swap;
     struct { int lock; struct iomfb_scanout_h17p *scanout, *next_scanout; } iomfb;
 };
@@ -46,86 +44,100 @@ static void drm_framebuffer_put(struct drm_framebuffer *fb)
     assert(fb->refs);
     fb->refs--;
 }
-static void iomfb_scanout_release_h17p(struct iomfb_scanout_h17p *scanout)
+static void dcp_indicator_frame_put(struct dcp_indicator_frame *frame)
 {
-    if (scanout)
-        for (unsigned int i = 0; i < SWAP_SURFACES; ++i)
-            if (scanout->fb[i])
-                drm_framebuffer_put(scanout->fb[i]);
+    if (frame)
+        drm_framebuffer_put(&frame->fb);
 }
+static unsigned int uncovered, done;
 static struct drm_framebuffer *confirmed;
+static void dcp_indicator_uncovered(struct apple_dcp *dcp)
+{
+    (void)dcp;
+    uncovered++;
+}
 static void dcp_indicator_swap_done(struct apple_dcp *dcp, struct drm_framebuffer *fb)
 {
     assert(dcp->camera_ind.has_surf);
+    done++;
     confirmed = fb;
 }
 ''' + '\n'.join(block(source, name) for name in (
-    'static void iomfb_null_surface_h17p(',
-    'void iomfb_prepare_indicator_h17p(',
-    'static void iomfb_retire_indicator_h17p(',
+    'static void iomfb_scanout_release_h17p(',
+    'bool iomfb_scanout_set_indicator_h17p(',
     'void iomfb_scanout_complete_h17p(',
 )) + r'''
 int main(void)
 {
-    struct drm_framebuffer desktop = { 1 }, dot = { 2 };
-    struct iomfb_scanout_h17p old = { .fb = { [3] = &dot } };
-    struct iomfb_scanout_h17p next = { .fb = { [0] = &desktop, [3] = &dot } };
+    struct drm_framebuffer desktop = { 2 };
+    struct dcp_indicator_frame a = { { 1 } }, b = { { 1 } };
+    struct iomfb_scanout_h17p old = {}, next = { .fb = { [0] = &desktop } };
+    struct iomfb_scanout_h17p next2 = { .fb = { [0] = &desktop } }, next3 = {};
     struct apple_dcp dcp = {
         .camera_ind = { .has_surf = true, .surf = 3 },
         .iomfb = { .scanout = &old, .next_scanout = &next },
-        .swap.h17p = {
-            .swap.swap_enabled = BIT(0),
-            .swap.swap_completed = BIT(0),
-            .surf_null = { false, true, true, true },
-        },
     };
-    iomfb_prepare_indicator_h17p(&dcp);
-    assert(dcp.swap.h17p.swap.swap_enabled == (BIT(0) | BIT(3)));
-    assert(dcp.swap.h17p.swap.swap_completed == dcp.swap.h17p.swap.swap_enabled);
-    assert(old.fb[3] == &dot && dot.refs == 2);
-    confirmed = &dot;
+    bool was_shown = true;
+
+    /* The snapshot of the swap takes the image's reference. */
+    assert(iomfb_scanout_set_indicator_h17p(&dcp, &a, &was_shown));
+    assert(!was_shown && next.fb[3] == &a.fb && a.fb.refs == 1);
+    dcp.swap.h17p.swap.swap_enabled = BIT(0) | BIT(3);
     iomfb_scanout_complete_h17p(&dcp, true);
     assert(dcp.iomfb.scanout == &next && !dcp.iomfb.next_scanout);
-    assert(!next.fb[3] && !dot.refs && !confirmed);
-    assert(next.request.surf_null[3] && !(next.request.swap.swap_enabled & BIT(3)));
-    assert(next.fb[0] == &desktop && desktop.refs == 1);
-    assert(next.request.swap.swap_enabled == BIT(0));
+    assert(done == 1 && confirmed == &a.fb && a.fb.refs == 1);
+    /* A replay (brightness) re-presents the pinned image. */
+    assert(next.request.swap.swap_enabled == (BIT(0) | BIT(3)));
+    assert(!next.request.surf_null[3] && next.request.swap.swap_completed == next.request.swap.swap_enabled);
 
-    /* An unshown completion still retires the old scanout. */
-    old = (struct iomfb_scanout_h17p) { .fb = { [3] = &dot } };
-    dot.refs = 1;
-    dcp.camera_ind.state.request.mask = BIT(0);
-    dcp.iomfb.next_scanout = &old;
-    dcp.swap.h17p.swap.swap_enabled = BIT(3);
-    dcp.swap.h17p.surf_null[3] = false;
+    /* The next swap without the image: the panel showed one, the slot clears. */
+    dcp.iomfb.next_scanout = &next2;
+    assert(!iomfb_scanout_set_indicator_h17p(&dcp, NULL, &was_shown));
+    assert(was_shown && !next2.fb[3]);
+    dcp.swap.h17p.swap.swap_enabled = BIT(0) | BIT(3);
+    iomfb_scanout_complete_h17p(&dcp, true);
+    assert(done == 2 && !confirmed);
+    /* The image is released once the swap that took it off completed. */
+    assert(!a.fb.refs && desktop.refs == 1);
+    assert(next2.request.surf_null[3] && next2.request.swap.swap_enabled == BIT(0));
+    assert(uncovered == 0);
+
+    /* An unshown completion confirms nothing. */
+    dcp.iomfb.next_scanout = &next3;
+    assert(iomfb_scanout_set_indicator_h17p(&dcp, &b, &was_shown) && !was_shown);
     iomfb_scanout_complete_h17p(&dcp, false);
-    assert(dcp.iomfb.scanout == &old && !dcp.iomfb.next_scanout);
-    assert(!desktop.refs && dot.refs == 1 && !confirmed);
+    assert(done == 2 && b.fb.refs == 1 && dcp.iomfb.scanout == &next3);
 
-    dcp.iomfb.scanout = &next;
-    /* A brightness or wake replay shares the retained scanout, with no next one. */
-    dot.refs = 1;
-    next.fb[3] = &dot;
-    next.request.surf_null[3] = false;
-    next.request.surf_iova[3] = 42;
-    next.request.swap.swap_enabled |= BIT(3);
-    dcp.swap.h17p = next.request;
-    dcp.camera_ind.state.request.mask = BIT(0);
-    iomfb_prepare_indicator_h17p(&dcp);
-    assert(!dcp.swap.h17p.surf_null[3] && dcp.swap.h17p.surf_iova[3] == 42);
-    dcp.camera_ind.state.request.mask = 0;
-    iomfb_prepare_indicator_h17p(&dcp);
-    assert(dcp.swap.h17p.surf_null[3] && !dcp.swap.h17p.surf_iova[3]);
-    assert(next.fb[3] == &dot && dot.refs == 1);
-    iomfb_retire_indicator_h17p(&dcp, &next);
-    assert(!next.fb[3] && !dot.refs && !next.request.surf_iova[3]);
-    assert(next.request.surf_null[3] && next.request.swap.swap_enabled == BIT(0));
+    /* A later image replaces an earlier one in the same snapshot. */
+    struct dcp_indicator_frame c = { { 1 } }, d = { { 1 } };
+    struct iomfb_scanout_h17p next4 = {};
+    dcp.iomfb.next_scanout = &next4;
+    assert(iomfb_scanout_set_indicator_h17p(&dcp, &c, &was_shown) && was_shown);
+    assert(iomfb_scanout_set_indicator_h17p(&dcp, &d, &was_shown));
+    assert(!c.fb.refs && d.fb.refs == 1 && next4.fb[3] == &d.fb);
+
+    /* No snapshot to hold it: not carried, released, and reported uncovered. */
+    struct dcp_indicator_frame e = { { 1 } };
+    dcp.iomfb.next_scanout = NULL;
+    assert(!iomfb_scanout_set_indicator_h17p(&dcp, &e, &was_shown));
+    assert(!e.fb.refs && uncovered == 1);
+    /* Nothing wanted and nothing to hold it: nothing to report. */
+    assert(!iomfb_scanout_set_indicator_h17p(&dcp, NULL, &was_shown));
+    assert(uncovered == 1);
+
+    /* No indicator slot on this display: the same. */
+    struct dcp_indicator_frame f = { { 1 } };
+    dcp.camera_ind.has_surf = false;
+    dcp.iomfb.next_scanout = &next4;
+    assert(!iomfb_scanout_set_indicator_h17p(&dcp, &f, &was_shown));
+    assert(!was_shown && !f.fb.refs && uncovered == 2 && next4.fb[3] == &d.fb);
     return 0;
 }
 '''
 
 
 def indicator_non_h17(root, desktop26=True):
+    '''Non-H17: the slot's pending and presented images, and what confirms the core.'''
     tpl = (root / 'drivers/gpu/drm/apple/iomfb_template.c').read_text()
     ind_c = (root / 'drivers/gpu/drm/apple/dcp-indicator.c').read_text()
     ind_h = (root / 'drivers/gpu/drm/apple/dcp-indicator.h').read_text()
@@ -140,10 +152,8 @@ def indicator_non_h17(root, desktop26=True):
 #include <stdint.h>
 #include <string.h>
 typedef uint8_t u8;
-typedef uint16_t u16;
-typedef uint32_t u32;
-typedef uint64_t u64;
 typedef int64_t ktime_t;
+#define DCP_IND_USERSPACE 1
 #define BIT(i) (1U << (i))
 #define SWAP_SURFACES 4
 #define IOMFB_SET_BACKGROUND BIT(31)
@@ -157,44 +167,28 @@ typedef int64_t ktime_t;
 #define DCP_FW_DESKTOP_26(ver) (((ver) & DCP_FW_DESKTOP) && ((ver) & ~DCP_FW_DESKTOP) >= DCP_FW_VERSION(26, 0, 0))
 #define DCP_FW_LAYOUT_14_7(ver) ((ver) >= DCP_FW_VERSION(14, 7, 0) && !DCP_FW_H17(ver))
 #define DCP_FW_VER {fw_ver}
-#define DCP_IND_USERSPACE 1
-#define DCP_PRIVACY_CAMERA BIT(0)
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
-struct drm_crtc {{ int unused; }};
-struct drm_framebuffer_funcs {{ int unused; }};
-struct drm_framebuffer {{ const struct drm_framebuffer_funcs *funcs; }};
-struct drm_plane_state {{
-    struct drm_framebuffer *fb;
-    struct drm_crtc *crtc;
-    int crtc_x, crtc_y;
-    unsigned int crtc_w, crtc_h;
-    u32 src_x, src_y, src_w, src_h;
-    u16 alpha, pixel_blend_mode;
-    unsigned int rotation;
-}};
-struct drm_crtc_state {{ bool active; }};
 ''' + ind_h + r'''
-struct work_struct { int queued; };
-struct delayed_work { int queued; };
-struct drm_plane { int unused; };
-#define IND_FADE_INTERVAL 24
-#define system_percpu_wq NULL
-#define trace_dcp_capture_indicator(dcp, generation, mask, present) ((void)0)
-static void queue_delayed_work(void *queue, struct delayed_work *work, unsigned int delay)
-{
-    assert(!queue && delay == IND_FADE_INTERVAL);
-    work->queued++;
-}
+struct drm_crtc { int unused; };
+struct drm_framebuffer_funcs { int unused; };
+struct drm_framebuffer { const struct drm_framebuffer_funcs *funcs; unsigned int refs; };
+static void drm_framebuffer_get(struct drm_framebuffer *fb) { fb->refs++; }
+static void drm_framebuffer_put(struct drm_framebuffer *fb) { assert(fb->refs); fb->refs--; }
 static const struct drm_framebuffer_funcs dcp_indicator_fb_funcs;
 struct dcp_indicator_frame {
     struct drm_framebuffer fb;
-    struct dcp_ind_presentation presentation;
+    struct dcp_ind_presentation shown;
 };
 typedef int spinlock_t;
 #define spin_lock_irqsave(l, f) do { (void)(l); (f) = 0; } while (0)
 #define spin_unlock_irqrestore(l, f) do { (void)(l); (void)(f); } while (0)
-static void schedule_work(struct work_struct *w) { w->queued++; }
-static void wake_up_all(unsigned int *wakeups) { (*wakeups)++; }
+#define trace_dcp_capture_indicator(dcp, generation, mask, present) ((void)0)
+struct capture_privacy_provider { u64 confirmed; unsigned int reports; };
+static void capture_privacy_presented(struct capture_privacy_provider *p, u64 gen)
+{
+    p->confirmed = gen;
+    p->reports++;
+}
 struct dcp_swap_rec {
     u32 swap_enabled, swap_completed, bg_color;
     u32 bl_unk, bl_value, bl_update;
@@ -209,20 +203,12 @@ struct dcp_swap_submit_req_test {
 };
 #define DCP_FW_SWAP(d) ((d)->swap_req)
 enum { DCP_IOMFB_METHODS_DEFAULT = 0, DCP_IOMFB_METHODS_H17G = 1 };
-struct capture_privacy_provider { u64 confirmed; };
-static void capture_privacy_presented(struct capture_privacy_provider *p, u64 gen) { p->confirmed = gen; }
 struct apple_dcp {
     struct dcp_camera_indicator {
+        spinlock_t lock;
+        struct dcp_indicator_frame *pending, *presented;
         struct capture_privacy_provider cp;
         bool cp_registered;
-        u64 cp_gen;
-        struct dcp_indicator state;
-        struct dcp_ind_slot slot;
-        spinlock_t lock;
-        struct work_struct resume;
-        struct delayed_work fade;
-        unsigned int presented;
-        struct drm_plane *plane;
         u32 surf;
         bool has_surf;
     } camera_ind;
@@ -261,8 +247,10 @@ static void drm_crtc_add_crc_entry(struct drm_crtc *c, bool h, u32 f, u32 *crc) 
 static bool dcp_has_panel(struct apple_dcp *dcp) { (void)dcp; return true; }
 static void dcp_swap_set_brightness(struct dcp_swap_rec *s, u32 nits) { s->bl_update = 1; s->bl_value = nits; }
 ''' + '\n'.join(block(ind_c, name) for name in (
-    'static struct dcp_ind_presentation dcp_indicator_frame_presentation(',
-    'static void dcp_indicator_swap_done_locked(',
+    'static struct dcp_indicator_frame *dcp_indicator_frame_of(',
+    'void dcp_indicator_frame_put(',
+    'static struct dcp_indicator_frame *dcp_indicator_frame_get(',
+    'static void dcp_indicator_presented(',
     'bool dcp_indicator_swap_prepare(',
     'void dcp_indicator_swap_complete(',
     'void dcp_indicator_swap_abort(',
@@ -271,93 +259,77 @@ static void dcp_swap_set_brightness(struct dcp_swap_rec *s, u32 nits) { s->bl_up
     'static void dcp_report_swap_complete(',
     'static void dcp_prepare_clear_swap(',
 )) + r'''
+static struct dcp_indicator_frame frame(u64 gen, u32 mask)
+{
+    return (struct dcp_indicator_frame){
+        .fb = { .funcs = &dcp_indicator_fb_funcs, .refs = 1 },
+        .shown = { .gen = gen, .mask = mask },
+    };
+}
+
 int main(void)
 {
-    struct drm_plane plane = {};
-    struct dcp_indicator_frame indicator = { .fb.funcs = &dcp_indicator_fb_funcs };
+    struct dcp_indicator_frame a = frame(7, 1), b = frame(8, 1), c = frame(9, 1);
     struct apple_dcp dcp = {
-        .camera_ind = {
-            .has_surf = true,
-            .surf = 3,
-            .plane = &plane,
-        },
+        .camera_ind = { .has_surf = true, .surf = 3, .cp_registered = true },
         .desktop_complete = true,
     };
+    struct dcp_camera_indicator *ci = &dcp.camera_ind;
 
-    /* Indicator requested, primary-only present must not confirm it. */
-    assert(dcp_ind_begin(&dcp.camera_ind.state, DCP_PRIVACY_CAMERA) == 0);
-    assert(!dcp_indicator_swap_prepare(&dcp, false, NULL));
+    /* A swap without the image confirms nothing. */
+    assert(!dcp_indicator_swap_prepare(&dcp, NULL));
     dcp_report_swap_complete(&dcp, 1, 0, true);
-    assert(dcp.camera_ind.state.state == DCP_IND_PENDING);
-    assert(!dcp.camera_ind.slot.presented.mask);
-    assert(dcp.camera_ind.presented == 0);
-    assert(dcp.page_flips == 1);
+    assert(!ci->cp.reports && dcp.page_flips == 1);
 
-    /* Present carrying indicator fb on slot 3 confirms DCP_IND_LIT. */
-    indicator.presentation = dcp.camera_ind.state.request;
-    assert(!dcp_indicator_swap_prepare(&dcp, true, &indicator.fb));
+    /* The swap carrying the image confirms its generation once it completed. */
+    assert(!dcp_indicator_swap_prepare(&dcp, &a));
+    assert(ci->pending == &a && !ci->cp.reports);
     dcp_report_swap_complete(&dcp, 2, 0, true);
-    assert(dcp.camera_ind.state.state == DCP_IND_LIT);
-    assert(dcp_ind_same_presentation(dcp.camera_ind.slot.presented,
-                                     indicator.presentation));
-    assert(dcp.page_flips == 2);
-    assert(dcp.camera_ind.presented == 1);
-    assert(dcp.camera_ind.fade.queued == 1);
+    assert(ci->presented == &a && !ci->pending && a.fb.refs == 1);
+    assert(ci->cp.reports == 1 && ci->cp.confirmed == 7 && dcp.page_flips == 2);
 
-    /* An untouched primary flip keeps the presented indicator stamp. */
-    assert(!dcp_indicator_swap_prepare(&dcp, false, NULL));
+    /* A rejected or timed-out swap confirms nothing and keeps what is shown. */
+    assert(!dcp_indicator_swap_prepare(&dcp, &b));
+    dcp_indicator_swap_abort(&dcp);
+    assert(!b.fb.refs && !ci->pending && ci->presented == &a);
+    assert(ci->cp.reports == 1);
+
+    /* The next swap without the image takes the shown one off: it clears the slot. */
+    assert(dcp_indicator_swap_prepare(&dcp, NULL));
     dcp_report_swap_complete(&dcp, 3, 0, true);
-    assert(dcp_ind_same_presentation(dcp.camera_ind.slot.presented,
-                                     indicator.presentation));
+    assert(!ci->presented && !a.fb.refs && ci->cp.reports == 1);
+    /* Nothing shown, nothing to clear. */
+    assert(!dcp_indicator_swap_prepare(&dcp, NULL));
 
-    /* Clear swap includes indicator slot bit and clears pending. */
+    /* A frame that carries no indicator (mask 0) never confirms. */
+    struct dcp_indicator_frame none = frame(10, 0);
+    assert(!dcp_indicator_swap_prepare(&dcp, &none));
+    dcp_report_swap_complete(&dcp, 4, 0, true);
+    assert(ci->cp.reports == 1 && ci->presented == &none);
+
+    /* The clear swap (power-off) takes the slot down with the rest. */
     dcp_prepare_clear_swap(&dcp, &dcp.swap_req);
     assert(dcp.swap_req.swap.swap_enabled & BIT(3));
     assert(dcp.swap_req.swap.swap_completed & BIT(3));
-    assert(dcp.swap_req.surf_null[3]);
-    dcp_report_swap_complete(&dcp, 4, 0, true);
-    assert(!dcp.camera_ind.slot.presented.mask);
-
-    /* Rejected/watchdogged indicator swap does not falsely confirm next primary swap. */
-    dcp_ind_end(&dcp.camera_ind.state);
-    assert(dcp_ind_begin(&dcp.camera_ind.state, DCP_PRIVACY_CAMERA) == 0);
-    indicator.presentation = dcp.camera_ind.state.request;
-    assert(!dcp_indicator_swap_prepare(&dcp, true, &indicator.fb));
-    dcp_indicator_swap_abort(&dcp);
-    assert(!dcp_indicator_swap_prepare(&dcp, false, NULL));
     dcp_report_swap_complete(&dcp, 5, 0, true);
-    assert(dcp.camera_ind.state.state == DCP_IND_PENDING);
-    assert(!dcp.camera_ind.slot.presented.mask);
+    assert(!ci->presented && !none.fb.refs);
 
-    /* Kept request after suspend/rebind schedules resume on first completed present. */
-    dcp_ind_suspend(&dcp.camera_ind.state);
-    assert(dcp_ind_wants_resume(&dcp.camera_ind.state));
-    assert(dcp.camera_ind.resume.queued == 0);
-    assert(!dcp_indicator_swap_prepare(&dcp, false, NULL));
+    /* Reset (sleep, shutdown) drops what is pending and what is shown. */
+    struct dcp_indicator_frame d = frame(11, 1);
+    assert(!dcp_indicator_swap_prepare(&dcp, &c));
     dcp_report_swap_complete(&dcp, 6, 0, true);
-    assert(dcp.camera_ind.resume.queued == 1);
-
-    /* Stopped indicator still retained on slot forces null-layer update. */
-    dcp_ind_end(&dcp.camera_ind.state);
-    assert(dcp_ind_begin(&dcp.camera_ind.state, DCP_PRIVACY_CAMERA) == 0);
-    indicator.presentation = dcp.camera_ind.state.request;
-    assert(!dcp_indicator_swap_prepare(&dcp, true, &indicator.fb));
-    dcp_report_swap_complete(&dcp, 7, 0, true);
-    assert(dcp_ind_same_presentation(dcp.camera_ind.slot.presented,
-                                     indicator.presentation));
-    dcp_ind_end(&dcp.camera_ind.state);
-    assert(dcp_indicator_swap_prepare(&dcp, false, NULL));
-    dcp_report_swap_complete(&dcp, 8, 0, true);
-    assert(!dcp.camera_ind.slot.presented.mask);
-
-    /* Reset drops presented and pending. */
-    assert(dcp_ind_begin(&dcp.camera_ind.state, DCP_PRIVACY_CAMERA) == 0);
-    indicator.presentation = dcp.camera_ind.state.request;
-    assert(!dcp_indicator_swap_prepare(&dcp, true, &indicator.fb));
-    dcp_report_swap_complete(&dcp, 9, 0, true);
+    assert(ci->cp.confirmed == 9 && ci->cp.reports == 2);
+    assert(!dcp_indicator_swap_prepare(&dcp, &d));
     dcp_indicator_swap_reset(&dcp);
-    assert(!dcp.camera_ind.slot.presented.mask);
-    assert(!dcp.camera_ind.slot.pending.mask);
+    assert(!ci->pending && !ci->presented && !c.fb.refs && !d.fb.refs);
+
+    /* No indicator slot: the image is dropped, nothing confirmed. */
+    struct dcp_indicator_frame e = frame(12, 1);
+    ci->has_surf = false;
+    assert(!dcp_indicator_swap_prepare(&dcp, &e));
+    assert(!e.fb.refs && !ci->pending);
+    dcp_report_swap_complete(&dcp, 7, 0, true);
+    assert(ci->cp.reports == 2);
     return 0;
 }
 '''
