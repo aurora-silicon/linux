@@ -2312,7 +2312,13 @@ static int pcie_peer_domain_mps(struct pci_dev *dev, int mps)
 			/*
 			 * A bound driver may have traffic in flight: leave
 			 * the domain as it is rather than change its MPS or
-			 * the MPS of a port above it.
+			 * the MPS of a port above it.  A port bound to
+			 * portdrv counts as bound, so a nested switch keeps
+			 * the domain as it is even with no endpoint driver.
+			 * The check and the lowering are two walks without
+			 * the device locks: a driver that binds between them
+			 * (a module loaded during a hot-plug scan) can still
+			 * see its MPS lowered.
 			 */
 			p.lower = mps;
 			pci_walk_bus(usp->subordinate, pcie_peer_mps_walk, &p);
@@ -2320,7 +2326,7 @@ static int pcie_peer_domain_mps(struct pci_dev *dev, int mps)
 			if (p.apply)
 				pci_walk_bus(usp->subordinate, pcie_peer_mps_walk, &p);
 			else
-				pci_warn(dev, "Max Payload Size %d, but peers below %s with drivers bound keep a larger one; peer-to-peer TLPs to this device may be malformed\n",
+				pci_warn(dev, "Max Payload Size %d, but peers below %s with a driver (or port service) bound keep a larger one; peer-to-peer TLPs to this device may be malformed\n",
 					 mps, pci_name(usp));
 		}
 		return mps;
