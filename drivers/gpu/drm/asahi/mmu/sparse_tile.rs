@@ -30,12 +30,9 @@ impl SparseTile {
         if page.is_null() { return Err(ENOMEM); }
         // SAFETY: page is a live allocation returned above.
         let physical = unsafe { kernel::bindings::page_to_phys(page) } as u64;
-        let tile = Arc::new(Self { page, physical }, GFP_KERNEL);
-        if tile.is_err() {
-            // SAFETY: The allocation above was not published anywhere.
-            unsafe { kernel::bindings::__free_pages(page, Self::ORDER) };
-        }
-        Ok(tile?)
+        // `Arc::new` takes `Self` by value and drops it on allocation failure,
+        // so `Drop` owns `__free_pages` on every path from here on.
+        Ok(Arc::new(Self { page, physical }, GFP_KERNEL)?)
     }
 
     pub(super) fn physical(&self) -> u64 { self.physical }
