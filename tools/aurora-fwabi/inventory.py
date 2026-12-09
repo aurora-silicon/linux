@@ -173,7 +173,7 @@ RULES = [
      r'static const u8 (ane_\w+_code_\w+)\[\]',
      'COMPUTED', f'{OWNER}: add the build to ane-fw-facts.json', 'ipsw'),
     ('ISP firmware interface versions', 'linux', r'drivers/media/platform/apple/isp/isp-drv\.h$',
-     r'\b(ISP_FIRMWARE_V_\w+)\b\s*[,=]',
+     r'\b(ISP_FIRMWARE_V_(?!UNKNOWN\b)\w+)\b\s*[,=]',
      'COMPUTED', f'{OWNER}: add the release to isp-fw-facts.json (its camera driver\'s set-file-load size)', 'ipsw'),
     ('GPU firmware 27.2 register tables', 'linux', r'drivers/gpu/drm/asahi/hw/t\w+\.rs$',
      r'const (REGISTERS_V27_2\w*): &\[RegisterV27_2\]',
