@@ -266,6 +266,18 @@
    "build": "25G76",
    "release": "26.6.1",
    "chips": {
+    "G16G": {
+     "model": "struct",
+     "models": [
+      "Mac16,1",
+      "Mac16,2",
+      "Mac16,3",
+      "Mac16,10",
+      "Mac16,12",
+      "Mac16,13"
+     ],
+     "version_word": "0x0c89c357839204b8"
+    },
     "G16X": {
      "models": [
       "Mac16,5_6_7_8_9_11"
