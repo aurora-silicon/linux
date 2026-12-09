@@ -2,10 +2,11 @@
 
 //! The low-power microphone (`lpai`) of the PDM AOP audio firmware
 //!
-//! A capture-only PCM next to the high-power array, on the same card.  The
+//! A capture-only PCM next to the high-power array, on the same card (device
+//! 1, "LPMic", see Documentation/sound/soc/apple-microphones.rst).  The
 //! low-power microphone is the always-available microphone the firmware runs
-//! for listening; it is a developer device: UCM does not offer it, so it is
-//! never a desktop source or the default input.
+//! for listening.  It is a developer device, reached through ALSA behind its
+//! own capture indicator; desktops never list it as an input.
 //!
 //! On T8112 and T6000 class firmware the samples come inline in the audio
 //! service's own reports (EPIC report subtype 0xee).  Each report is a packet
@@ -35,6 +36,7 @@
 
 use core::{ffi::c_void, mem, ptr, slice};
 
+use crate::aop_mic as mic;
 use kernel::{
     bindings,
     device,
@@ -903,7 +905,9 @@ impl LpaiCapture {
     pub(crate) fn new_pcm(self: &Arc<Self>, card: *mut bindings::snd_card, device: i32) -> Result {
         let mut pcm = ptr::null_mut();
         // SAFETY: `card` is a live, unregistered card; `pcm` receives the new PCM.
-        let ret = unsafe { bindings::snd_pcm_new(card, c"lpai".as_ptr(), device, 0, 1, &mut pcm) };
+        let ret = unsafe {
+            bindings::snd_pcm_new(card, mic::LPMIC_PCM_ID.as_ptr(), device, 0, 1, &mut pcm)
+        };
         if ret < 0 {
             dev_err!(self.dev, "unable to allocate the low-power PCM\n");
             return Err(Error::from_errno(ret));
@@ -921,7 +925,7 @@ impl LpaiCapture {
             (*pcm).private_data = self.clone().into_foreign().cast();
             (*pcm).private_free = Some(pcm_free_private);
             (*pcm).info_flags = 0;
-            let name = c"Low-Power Microphone".to_bytes_with_nul();
+            let name = mic::LPMIC_PCM_NAME.to_bytes_with_nul();
             let dst = &mut (*pcm).name;
             let n = name.len().min(dst.len());
             for (d, s) in dst.iter_mut().zip(name[..n].iter()) {
@@ -935,7 +939,8 @@ impl LpaiCapture {
                 BUFFER_BYTES_MAX,
             );
         }
-        Ok(())
+        // SAFETY: `card` is live and not registered yet.
+        unsafe { mic::add_component(card, device, self.format.channels, self.format.rate) }
     }
 
     fn hw(&self) -> bindings::snd_pcm_hardware {

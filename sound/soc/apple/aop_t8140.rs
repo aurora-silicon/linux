@@ -48,6 +48,7 @@ use core::{
     slice, //
 };
 
+use crate::aop_mic as mic;
 use kernel::{
     bindings,
     c_str,
@@ -1329,8 +1330,8 @@ impl ReportListener for SndSocT8140AopData {
     }
 }
 
-// ---- the driver's own card: the low-power microphone (PCM 0) and the
-// microphone array (PCM 1) ----
+// ---- the driver's own card: the microphone array (PCM 0) and the
+// low-power microphone (PCM 1) ----
 
 /// The driver data behind one of this card's PCMs.
 ///
@@ -2850,23 +2851,21 @@ impl SndSocT8140AopDriver {
             dev_err!(data.dev, "unable to allocate the sound card\n");
             return Err(Error::from_errno(ret));
         }
-        // Named like the other AOP audio cards: Apple<chassis><interface>.
+        // The built-in microphone card: the same names on every Mac.
         let chassis = fwnode
             .property_read::<CString>(c_str!("apple,chassis-name"))
             .required_by(&data.dev)?;
         let machine_kind = fwnode
             .property_read::<CString>(c_str!("apple,machine-kind"))
             .required_by(&data.dev)?;
-        let id_str = CString::try_from_fmt(fmt!("Apple{}AOP", *chassis))?;
-        let shortname = CString::try_from_fmt(fmt!("{} {} AOP", *machine_kind, *chassis))?;
-        let longname = CString::try_from_fmt(fmt!("{} {} AOP Audio", *machine_kind, *chassis))?;
+        let names = mic::CardNames::new(&machine_kind, &chassis)?;
         // SAFETY: `card` was created by `snd_card_new` above and is not
         // registered yet, so nothing else accesses it.
         let card = unsafe { &mut *this.card };
-        let named = copy_str(&mut card.driver, c"t8140-aop-audio".to_bytes_with_nul())
-            .and_then(|()| copy_str(&mut card.id, id_str.to_bytes_with_nul()))
-            .and_then(|()| copy_str(&mut card.shortname, shortname.to_bytes_with_nul()))
-            .and_then(|()| copy_str(&mut card.longname, longname.to_bytes_with_nul()));
+        let named = copy_str(&mut card.driver, mic::CARD_DRIVER.to_bytes_with_nul())
+            .and_then(|()| copy_str(&mut card.id, names.id.to_bytes_with_nul()))
+            .and_then(|()| copy_str(&mut card.shortname, names.name.to_bytes_with_nul()))
+            .and_then(|()| copy_str(&mut card.longname, names.name.to_bytes_with_nul()));
         if let Err(e) = named {
             dev_err!(
                 data.dev,
@@ -2876,18 +2875,22 @@ impl SndSocT8140AopDriver {
         }
 
         this.new_pcm(
-            0,
-            c"lpai",
-            c"Low-Power Microphone",
-            &Self::LPAI_OPS,
-            apple_aop_lpai_pcm_owner,
+            mic::HQAI_DEVICE,
+            mic::HQAI_PCM_ID,
+            mic::HQAI_PCM_NAME,
+            &Self::HPAI_OPS,
+            HPAI_CHANNELS,
+            HPAI_RATE,
+            apple_aop_hpai_pcm_owner,
         )?;
         this.new_pcm(
-            1,
-            c"hpai",
-            c"High-Quality Microphone",
-            &Self::HPAI_OPS,
-            apple_aop_hpai_pcm_owner,
+            mic::LPMIC_DEVICE,
+            mic::LPMIC_PCM_ID,
+            mic::LPMIC_PCM_NAME,
+            &Self::LPAI_OPS,
+            LPAI_CHANNELS,
+            LPAI_RATE,
+            apple_aop_lpai_pcm_owner,
         )?;
 
         // Both microphones' jack: unplugged while a lid is closed.
@@ -2928,6 +2931,8 @@ impl SndSocT8140AopDriver {
         id: &'static core::ffi::CStr,
         name: &'static core::ffi::CStr,
         ops: &'static bindings::snd_pcm_ops,
+        channels: u32,
+        rate: u32,
         owner: PcmOwner,
     ) -> Result<()> {
         let mut pcm = ptr::null_mut();
@@ -2959,7 +2964,7 @@ impl SndSocT8140AopDriver {
         self.pcms[device as usize] = pcm;
         // SAFETY: as above.
         copy_str(unsafe { &mut (*pcm).name }, name.to_bytes_with_nul())?;
-        if device == 0 {
+        if device == mic::LPMIC_DEVICE {
             // The low-power microphone's buffer is filled by the driver from
             // the source ring; the array's is set up on its DMA device at
             // open.
@@ -2974,7 +2979,8 @@ impl SndSocT8140AopDriver {
                 );
             }
         }
-        Ok(())
+        // SAFETY: `card` is live and not registered yet.
+        unsafe { mic::add_component(self.card, device, channels, rate) }
     }
 
     /// A system sleep: stop the card's own streams, then whatever the firmware runs for them
@@ -3296,14 +3302,14 @@ mod name_tests {
     #[test]
     fn a_name_that_fits_is_copied_with_its_nul() {
         let mut field = [0xffu8; 16];
-        assert!(copy_str(&mut field, c"AppleJ700AOP".to_bytes_with_nul()).is_ok());
-        assert_eq!(&field[..13], b"AppleJ700AOP\0");
+        assert!(copy_str(&mut field, c"AppleJ700Mic".to_bytes_with_nul()).is_ok());
+        assert_eq!(&field[..13], b"AppleJ700Mic\0");
     }
 
     #[test]
     fn a_name_longer_than_its_field_is_refused() {
         let mut field = [0u8; 16];
-        let long = c"AppleJ700LongerChassisAOP".to_bytes_with_nul();
+        let long = c"AppleJ700LongerChassisMic".to_bytes_with_nul();
         assert!(copy_str(&mut field, long).is_err());
         assert_eq!(field, [0u8; 16]);
     }

@@ -350,6 +350,7 @@
 #include "t6031-die0.dtsi"
 #include "t6031-dieX.dtsi"
 #include "t6031-pmgr.dtsi"
+#include "t6032-atcphy.dtsi"
 #include "t6031-gpio-pins.dtsi"
 
 #undef DIE
@@ -363,6 +364,7 @@
 #include "t6031-dieX.dtsi"
 #include "t6031-nvme.dtsi"
 #include "t6031-pmgr.dtsi"
+#include "t6032-atcphy.dtsi"
 
 /delete-node/ &ps_pmp_die1;
 
@@ -466,3 +468,6 @@
 
 #include "t6032-atc3.dtsi"
 #include "t6032-peripherals.dtsi"
+#include "t6032-coprocessors.dtsi"
+#include "t6032-usb4.dtsi"
+#include "t6032-dpxbar.dtsi"

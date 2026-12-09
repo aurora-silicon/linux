@@ -669,7 +669,7 @@ gk104_fifo_intr(struct nvkm_inth *inth)
 	struct nvkm_fifo *fifo = container_of(inth, typeof(*fifo), engine.subdev.inth);
 	struct nvkm_subdev *subdev = &fifo->engine.subdev;
 	struct nvkm_device *device = subdev->device;
-	u32 mask = nvkm_rd32(device, 0x002140);
+	u32 mask = READ_ONCE(fifo->intr_en);
 	u32 stat = nvkm_rd32(device, 0x002100) & mask;
 
 	if (stat & 0x00000001) {
@@ -738,7 +738,7 @@ gk104_fifo_intr(struct nvkm_inth *inth)
 	if (stat) {
 		nvkm_error(subdev, "INTR %08x\n", stat);
 		spin_lock(&fifo->lock);
-		nvkm_mask(device, 0x002140, stat, 0x00000000);
+		gf100_fifo_intr_en_mask(fifo, stat, 0x00000000);
 		spin_unlock(&fifo->lock);
 		nvkm_wr32(device, 0x002100, stat);
 	}
@@ -764,7 +764,7 @@ gk104_fifo_init(struct nvkm_fifo *fifo)
 		nvkm_wr32(device, 0x002254, 0x10000000 | fifo->userd.bar1->addr >> 12);
 
 	nvkm_wr32(device, 0x002100, 0xffffffff);
-	nvkm_wr32(device, 0x002140, 0x7fffffff);
+	gf100_fifo_intr_en_init(fifo, 0x7fffffff);
 }
 
 int

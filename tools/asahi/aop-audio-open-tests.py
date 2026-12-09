@@ -73,6 +73,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::{Acquire, Relaxed, Rele
 const POWER_STATE_OFF: u32 = 0x69646c65;
 const POWER_STATE_IDLE: u32 = 0x70773120;
 const POWER_STATE_ON: u32 = 0x70777264;
+// The HQAI layout constants the PCM hardware initialiser uses, copied from aop_audio.rs.
+__HQAI_CONSTS__
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Error(i32);
@@ -587,6 +589,17 @@ fn success_dismisses_guards_and_increments_open_streams() {
 '''
 
 
+def hqai_consts(src: str) -> str:
+    """The HQAI_* constants aop_pcm_open()'s hardware initialiser uses, as aop_audio.rs defines them."""
+    out = []
+    for name in ('HQAI_CHANNELS', 'HQAI_RATE'):
+        m = re.search(rf'^const {name}: u32 = [0-9_]+;$', src, re.M)
+        if not m:
+            raise RuntimeError(f'{name} not found in {AOP_AUDIO}')
+        out.append(m.group(0))
+    return '\n'.join(out)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path)
@@ -599,7 +612,7 @@ def main() -> int:
     src = AOP_AUDIO.read_text(encoding='utf-8')
     fn_src = extract_fn(src, 'unsafe extern "C" fn aop_pcm_open(')
     fn_src = apply_mutation(fn_src, args.mutation)
-    code = HARNESS.replace('__AOP_PCM_OPEN__', fn_src)
+    code = HARNESS.replace('__AOP_PCM_OPEN__', fn_src).replace('__HQAI_CONSTS__', hqai_consts(src))
 
     rustc = os.environ.get('RUSTC', 'rustc')
     with tempfile.TemporaryDirectory(prefix='aop-audio-open-') as tmp:
