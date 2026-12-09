@@ -1094,14 +1094,9 @@
 };
 
 /*
- * ADT dart-sbr (sbr_dart in t8152-peripherals.dtsi): stream 4 carries MTP's
- * SCMMailbox rings. iBoot leaves pre-boot streams translating without setting
- * the lock bit.
+ * ADT dart-sbr (sbr_dart in t8152-peripherals.dtsi) is enabled SoC-wide:
+ * stream 4 carries MTP's SCMMailbox rings and stream 6 carries PMP.
  */
-&sbr_dart {
-	apple,retain-translation;
-	status = "okay";
-};
 
 &mtp_mbox {
 	status = "okay";
@@ -1328,44 +1323,6 @@
 		gpio-ranges = <&pinctrl_aop 0 0 77>;
 		apple,npins = <77>;
 	};
-};
-
-/*
- * Power Management Processor (PMP, ADT /arm-io/pmp):
- *  - post-office mailbox 0 at 0x316020000 (ADT interrupts [299, 259, 219])
- *  - SRAM at 0x300500000 (0xd0000), ASC at 0x300e00000, dart-sbr stream 6
- *    (slot 17 via apple,dma-range, leaving firmware-owned slot 16 untouched)
- *  - aura's dt_set_pmp_t8152() populates apple,board-id, apple,dram-vendor-id,
- *    apple,dram-capacity, and apple,tunable-* from /arm-io/pmp/iop-pmp-nub.
- */
-&{/soc} {
-	pmp_mbox: mailbox@316020000 {
-		compatible = "apple,t8152-ascwrap-v8-mailbox";
-		reg = <0x3 0x16020000 0x0 0x80>;
-		interrupts = <AIC_IRQ 299 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 259 IRQ_TYPE_LEVEL_HIGH>;
-		interrupt-names = "send-empty", "recv-not-empty";
-		#mbox-cells = <0>;
-	};
-
-	pmp: pmp@300500000 {
-		compatible = "apple,t8152-pmp-v2";
-		reg = <0x3 0x00500000 0x0 0xd0000>,
-		      <0x3 0x00e00000 0x0 0x4000>;
-		reg-names = "pmp", "asc";
-		mboxes = <&pmp_mbox>;
-		mbox-names = "mbox";
-		iommus = <&sbr_dart 6>;
-		apple,dma-range = /bits/ 64 <0x11000000000 0x1000000000>;
-		apple,pmc = <1>;
-		apple,pmc-pmgr = <31>;
-		apple,sram-keep = <0x3a000 0x79000>;
-	};
-};
-
-&pmc {
-	apple,pmp = <&pmp>;
-	apple,pmp-voter = <0>;
 };
 
 #include "t8152-j873-usb4.dtsi"
