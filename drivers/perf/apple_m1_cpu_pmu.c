@@ -21,6 +21,7 @@
 #include <asm/perf_event.h>
 
 #define M1_PMU_NR_COUNTERS		10
+#define T8152_PMU_NR_COUNTERS		8
 
 #define M1_PMU_CFG_EVENT		GENMASK(7, 0)
 
@@ -984,21 +985,30 @@ static void m1_pmu_init_pmceid(struct arm_pmu *pmu)
 	}
 }
 
-static void m1_pmu_reset(void *info)
+static void __m1_pmu_reset(unsigned int nr_counters)
 {
-	struct arm_pmu *cpu_pmu = info;
 	int i;
 
 	__m1_pmu_set_mode(PMCR0_IMODE_OFF);
 	apple_pmu_wfi_freeze_set(false);
 
-	for_each_set_bit(i, cpu_pmu->cntr_mask, M1_PMU_NR_COUNTERS) {
+	for (i = 0; i < nr_counters; i++) {
 		m1_pmu_disable_counter(i);
 		m1_pmu_disable_counter_interrupt(i);
 		m1_pmu_write_hw_counter(0, i);
 	}
 
 	isb();
+}
+
+static void m1_pmu_reset(void *info)
+{
+	__m1_pmu_reset(M1_PMU_NR_COUNTERS);
+}
+
+static void t8152_pmu_reset(void *info)
+{
+	__m1_pmu_reset(T8152_PMU_NR_COUNTERS);
 }
 
 static int m1_pmu_set_event_filter(struct hw_perf_event *event,
@@ -1187,8 +1197,9 @@ static int t8142_pmu_init(struct arm_pmu *cpu_pmu)
  * The M6 (T8152) cores share the T6050/T8142 16-bit event numbering and
  * counter-7 / counter-2..7 affinities on both E and P clusters, but only
  * expose counters 0-7: PMC8 stays at zero for every event tried and PMC9
- * raises an undefined instruction exception. Restrict the counter mask and
- * allocator to counters 0-7 so neither counter is ever touched.
+ * raises an undefined instruction exception. Restrict the counter mask,
+ * allocator, and reset callback to counters 0-7 so neither counter is
+ * touched, while leaving m1_pmu_reset() untouched for older variants.
  */
 static int t8152_pmu_init(struct arm_pmu *cpu_pmu)
 {
@@ -1199,6 +1210,7 @@ static int t8152_pmu_init(struct arm_pmu *cpu_pmu)
 
 	cpu_pmu->name		= "apple_t8152_pmu";
 	cpu_pmu->get_event_idx	= t8152_pmu_get_event_idx;
+	cpu_pmu->reset		= t8152_pmu_reset;
 
 	bitmap_zero(cpu_pmu->cntr_mask, ARMPMU_MAX_HWEVENTS);
 	bitmap_from_u64(cpu_pmu->cntr_mask, M4_PMU_CNTR_MASK);

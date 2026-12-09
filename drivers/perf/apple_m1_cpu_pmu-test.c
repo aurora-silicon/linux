@@ -137,6 +137,7 @@ struct m1pmu_test_variant {
 			     struct perf_event *event);
 	int (*map_pmuv3_event)(unsigned int eventsel);
 	void (*enable)(struct perf_event *event);
+	void (*reset)(void *info);
 	const struct attribute_group *events;
 	const struct attribute_group *formats;
 	u32 evt_flag;
@@ -145,53 +146,53 @@ struct m1pmu_test_variant {
 static const struct m1pmu_test_variant m1pmu_test_variants[] = {
 	{ "apple,icestorm-pmu", "apple_icestorm_pmu", GENMASK(9, 0),
 	  m1_pmu_map_event, m1_pmu_get_event_idx, m1_pmu_map_pmuv3_event,
-	  m1_pmu_enable_event, &m1_pmu_events_attr_group,
+	  m1_pmu_enable_event, m1_pmu_reset, &m1_pmu_events_attr_group,
 	  &m1_pmu_format_attr_group, ARMPMU_EVT_47BIT },
 	{ "apple,firestorm-pmu", "apple_firestorm_pmu", GENMASK(9, 0),
 	  m1_pmu_map_event, m1_pmu_get_event_idx, m1_pmu_map_pmuv3_event,
-	  m1_pmu_enable_event, &m1_pmu_events_attr_group,
+	  m1_pmu_enable_event, m1_pmu_reset, &m1_pmu_events_attr_group,
 	  &m1_pmu_format_attr_group, ARMPMU_EVT_47BIT },
 	{ "apple,avalanche-pmu", "apple_avalanche_pmu", GENMASK(9, 0),
 	  m2_pmu_map_event, m1_pmu_get_event_idx, m1_pmu_map_pmuv3_event,
-	  m1_pmu_enable_event, &m1_pmu_events_attr_group,
+	  m1_pmu_enable_event, m1_pmu_reset, &m1_pmu_events_attr_group,
 	  &m1_pmu_format_attr_group, ARMPMU_EVT_63BIT },
 	{ "apple,blizzard-pmu", "apple_blizzard_pmu", GENMASK(9, 0),
 	  m2_pmu_map_event, m1_pmu_get_event_idx, m1_pmu_map_pmuv3_event,
-	  m1_pmu_enable_event, &m1_pmu_events_attr_group,
+	  m1_pmu_enable_event, m1_pmu_reset, &m1_pmu_events_attr_group,
 	  &m1_pmu_format_attr_group, ARMPMU_EVT_63BIT },
 	{ "apple,t6030-pmu", "apple_t6030_pmu", GENMASK(9, 0),
 	  m3_pmu_map_event, m3_pmu_get_event_idx, m3_pmu_map_pmuv3_event,
-	  m4_pmu_enable_event, &m3_pmu_events_attr_group,
+	  m4_pmu_enable_event, m1_pmu_reset, &m3_pmu_events_attr_group,
 	  &m4_pmu_format_attr_group, ARMPMU_EVT_63BIT },
 	{ "apple,t8122-pmu", "apple_t8122_pmu", GENMASK(9, 0),
 	  m3_pmu_map_event, m3_pmu_get_event_idx, m3_pmu_map_pmuv3_event,
-	  m4_pmu_enable_event, &m3_pmu_events_attr_group,
+	  m4_pmu_enable_event, m1_pmu_reset, &m3_pmu_events_attr_group,
 	  &m4_pmu_format_attr_group, ARMPMU_EVT_63BIT },
 	{ "apple,t8132-pmu", "apple_t8132_pmu", GENMASK(7, 0),
 	  m4_pmu_map_event, m4_pmu_get_event_idx, m4_pmu_map_pmuv3_event,
-	  m4_pmu_enable_event, &m4_pmu_events_attr_group,
+	  m4_pmu_enable_event, m1_pmu_reset, &m4_pmu_events_attr_group,
 	  &m4_pmu_format_attr_group, ARMPMU_EVT_63BIT },
 	{ "apple,t8140-pmu", "apple_t8140_pmu", GENMASK(7, 0),
 	  m4_pmu_map_event, m4_pmu_get_event_idx, m4_pmu_map_pmuv3_event,
-	  m4_pmu_enable_event, &m4_pmu_events_attr_group,
+	  m4_pmu_enable_event, m1_pmu_reset, &m4_pmu_events_attr_group,
 	  &m4_pmu_format_attr_group, ARMPMU_EVT_63BIT },
 	{ "apple,t6040-pmu", "apple_t6040_pmu", GENMASK(7, 0),
 	  m4_pmu_map_event, m4_pmu_get_event_idx, m4_pmu_map_pmuv3_event,
-	  m4_pmu_enable_event, &m4_pmu_events_attr_group,
+	  m4_pmu_enable_event, m1_pmu_reset, &m4_pmu_events_attr_group,
 	  &m4_pmu_format_attr_group, ARMPMU_EVT_63BIT },
 	{ "apple,t6050-pmu", "apple_t6050_pmu", GENMASK(9, 0),
 	  t6050_pmu_map_event, t6050_pmu_get_event_idx,
-	  t6050_pmu_map_pmuv3_event, m4_pmu_enable_event,
+	  t6050_pmu_map_pmuv3_event, m4_pmu_enable_event, m1_pmu_reset,
 	  &t6050_pmu_events_attr_group, &m4_pmu_format_attr_group,
 	  ARMPMU_EVT_63BIT },
 	{ "apple,t8142-pmu", "apple_t8142_pmu", GENMASK(9, 0),
 	  t6050_pmu_map_event, t6050_pmu_get_event_idx,
-	  t6050_pmu_map_pmuv3_event, m4_pmu_enable_event,
+	  t6050_pmu_map_pmuv3_event, m4_pmu_enable_event, m1_pmu_reset,
 	  &t6050_pmu_events_attr_group, &m4_pmu_format_attr_group,
 	  ARMPMU_EVT_63BIT },
 	{ "apple,t8152-pmu", "apple_t8152_pmu", GENMASK(7, 0),
 	  t6050_pmu_map_event, t8152_pmu_get_event_idx,
-	  t6050_pmu_map_pmuv3_event, m4_pmu_enable_event,
+	  t6050_pmu_map_pmuv3_event, m4_pmu_enable_event, t8152_pmu_reset,
 	  &t6050_pmu_events_attr_group, &m4_pmu_format_attr_group,
 	  ARMPMU_EVT_63BIT },
 };
@@ -245,7 +246,7 @@ static void m1pmu_test_variant_init(struct kunit *test)
 			    (void *)m1_pmu_set_event_filter);
 	KUNIT_EXPECT_PTR_EQ(test, (void *)pmu->disable,
 			    (void *)m1_pmu_disable_event);
-	KUNIT_EXPECT_PTR_EQ(test, (void *)pmu->reset, (void *)m1_pmu_reset);
+	KUNIT_EXPECT_PTR_EQ(test, (void *)pmu->reset, (void *)v->reset);
 	KUNIT_EXPECT_PTR_EQ(test, (void *)pmu->handle_irq,
 			    (void *)m1_pmu_handle_irq);
 	KUNIT_EXPECT_PTR_EQ(test, pmu->attr_groups[ARMPMU_ATTR_GROUP_EVENTS],
