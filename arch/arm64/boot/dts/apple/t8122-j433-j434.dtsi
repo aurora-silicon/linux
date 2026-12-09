@@ -34,6 +34,10 @@
 	status = "okay";
 };
 
+&apcie1_piodma {
+	status = "okay";
+};
+
 /* The mics and the ambient light sensor, as on the M1 iMacs; untested here. */
 &aop_mbox {
 	status = "okay";
