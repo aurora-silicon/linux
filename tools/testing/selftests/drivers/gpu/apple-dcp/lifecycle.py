@@ -75,8 +75,10 @@ static int dcp_dptx_connect(struct apple_dcp *d, unsigned port)
  return connect_result;
 }
 static int dcp_dptx_connect_raw(struct apple_dcp *d, unsigned port, void *unused,
-                              struct dcp_fabric_session *s, bool cable, bool recovery)
-{ assert(!unused && s->id == 1 && cable && !recovery); return dcp_dptx_connect(d, port); }
+                              struct dcp_fabric_session *s, bool cable, bool recovery,
+                              bool cold_converter)
+{ assert(!unused && s->id == 1 && cable && !recovery && !cold_converter);
+  return dcp_dptx_connect(d, port); }
 static int dcp_dptx_connect_tile(struct apple_dcp *d)
 { assert(!d->hpd_mutex); tiles++; return 0; }
 ''' + defines + '\n' + production + r'''
