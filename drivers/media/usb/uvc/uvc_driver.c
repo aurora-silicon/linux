@@ -2263,8 +2263,10 @@ static bool uvc_insta360_restart_after_reset(struct uvc_device *dev)
 
 /*
  * A powered Link can also arrive in this state after another host owned it.
- * Each failed bulk URB is retired by the completion handler. Request one
- * reset only when the whole queue has stopped and the mic endpoint is active.
+ * Count all -EPROTO completions since the stream started, even when
+ * successful transfers occurred between them. Each error retires one URB.
+ * The count therefore reaches UVC_URBS only once per stream start, when
+ * the entire bulk queue has stopped. Recover if the mic endpoint is active.
  */
 void uvc_insta360_bulk_error(struct uvc_streaming *stream)
 {
@@ -2281,7 +2283,8 @@ void uvc_insta360_bulk_error(struct uvc_streaming *stream)
 		struct usb_host_endpoint *ep = READ_ONCE(udev->ep_in[i]);
 
 		/* On the Link the microphone is the only isochronous input. */
-		if (ep && usb_endpoint_is_isoc_in(&ep->desc)) {
+		if (ep && usb_endpoint_is_isoc_in(&ep->desc) &&
+		    READ_ONCE(udev->state) != USB_STATE_NOTATTACHED) {
 			usb_queue_reset_device(dev->intf);
 			return;
 		}
