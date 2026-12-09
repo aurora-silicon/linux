@@ -65,7 +65,13 @@ listed by --list.
 COPIES: the M5 and G17 table-model builders (m5/initdata.rs,
 g17/fw/m5/initdata.rs) keep their own copies of many of these constants.
 Each usize constant there that has the name of a constant this check proves
-must have the same value, so a copy that drifts fails here.
+must have the same value, so a copy that drifts fails here. A shared name
+alone does not make it the same field: the copy must also be used the same
+way as the proven constant (the same put_u16/32/64 widths and addends and
+byte-index writes), so a constant that only reuses the name, for a field of
+another width or position, fails too. Reads are not compared: a builder may
+validate its output and another may not. A copy neither builder writes (a
+size) is compared by value only.
 
 Usage: tools/aurora-fwabi/gpu-struct-check.py [--facts JSON] [--source FILE] [--list]
 """
@@ -257,6 +263,31 @@ def copies(text, stem=None):
         mine = consts((stem / f).read_text())
         out += [(f, s, mine[s], c[s]) for s in sorted(proven & set(mine))]
     return out
+
+
+def uses(text, name):
+    """How text writes the constant name: {(access, addend)} of its put_u* calls (access = put16..put64) and
+    byte-index writes (byte)."""
+    out = set()
+    for m in re.finditer(r'\b(put)_u(16|32|64)\(\s*[\w.&]+,\s*' + re.escape(name) +
+                         r'(?:\s*\+\s*(0x[0-9a-fA-F]+|\d+))?\s*[,)]', text):
+        out.add((m.group(1) + m.group(2), int(m.group(3), 0) if m.group(3) else 0))
+    if re.search(r'\[\s*' + re.escape(name) + r'\s*\]\s*=[^=]', text):
+        out.add(('byte', 0))
+    return out
+
+
+def copy_use_errors(text, stem=None):
+    """Errors for each copy (copies()) whose file uses it differently from text (the g18 source)."""
+    stem = stem or COPIES_STEM
+    errs = []
+    for f, s, _, _ in copies(text, stem):
+        base = s.split('[')[0]
+        mine, proven = uses((stem / f).read_text(), base), uses(text, base)
+        if mine != proven:
+            errs.append(f'{f}: {base} is written as {sorted(mine)}, but the proven g18/fw/initdata.rs constant as '
+                        f'{sorted(proven)}: the shared name is not the same field')
+    return errs
 
 
 def fn_body(text, name):
@@ -462,6 +493,7 @@ def check(text, facts):
         elif c[sym] != c[key]:
             errs.append(f'{sym} = {c[sym]:#x}, but {table}[{index}] = {c[key]:#x}')
     errs += [f'{f}: {s} = {v:#x}, but the proven g18/fw/initdata.rs value is {w:#x}' for f, s, v, w in copies(text) if v != w]
+    errs += copy_use_errors(text)
     return errs, notes
 
 
@@ -489,7 +521,7 @@ def main():
     print(f'PASS: {len(WRITES)} driver writes, {len(UNWRITTEN)} zero field and {len(SIZES)} root sizes match the '
           f'builder fields of {", ".join(profs)}; {len(NOT_BUILT)} writes not built directly (reasons listed); '
           f'hardware data, region C, status B, status config, policy: {len(HW) - nb} offsets bound, {nb} not built (reasons listed); '
-          f'{len(cp)} copies in {", ".join(COPY_FILES)} equal the proven values')
+          f'{len(cp)} copies in {", ".join(COPY_FILES)} equal the proven values and are written the same way')
     return 0
 
 

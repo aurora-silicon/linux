@@ -10,8 +10,11 @@ offsets it hands to a callee that fills them. This check computes each struct's
 layout from its Rust definition (repr(C) or repr(C, packed); u8..u64, arrays,
 nested structs) and proves:
 
-  LAYOUTS      every scalar field of the struct (the first element of each array:
-               arrays are written in loops and the facts carry the array start)
+  LAYOUTS      every scalar field of the struct, u8 included (the first element of
+               each array: arrays are written in loops and the facts carry the
+               array start; a u8 array is an opaque byte run and is not checked,
+               since the driver uses it only to fill space up to the next field,
+               whose offset is checked)
                is, in the build's object at the struct's base (HwData25G83 and
                AuxPerfTable in the 25G83 hardware data; RegisterTable at +0x640
                of the 26A428 and 26B123 hardware data):
@@ -152,7 +155,7 @@ class Layouts:
             if inner in self.structs:
                 path = pre + f + ('[0].' if array else '.')
                 out += [(p, q, w, (base + o, size)) for p, q, w, _ in self.scalars(inner, base + o, path)]
-            elif inner in SCALARS and inner != 'u8':
+            elif inner in SCALARS and not (array and inner == 'u8'):
                 out.append((pre + f, base + o, SCALARS[inner], (base + o, size) if array else None))
         return out
 
