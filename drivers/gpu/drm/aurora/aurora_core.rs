@@ -187,11 +187,13 @@ mod tests {
             buf[(240 + i) & 255] = pkt[i];
         }
         let mut cons = 240u32;
+        let mut pkt_buf = [0u8; 256];
         let res = ring::read_next(
             &buf,
             255,
             &mut cons,
             240 + hdr.size_bytes,
+            &mut pkt_buf,
             &ring::RenderLimits::KUNIT,
             None,
         )
@@ -2914,11 +2916,17 @@ mod tests {
         ring_mem.resize(ring_bytes, 0, GFP_KERNEL).unwrap();
         ring_mem[..n].copy_from_slice(&buf[..n]);
         let mut cons = 0u32;
+        let mut pkt_buf: KVec<u8> =
+            KVec::with_capacity(ring::MAX_PKT_BYTES as usize, GFP_KERNEL).unwrap();
+        pkt_buf
+            .resize(ring::MAX_PKT_BYTES as usize, 0, GFP_KERNEL)
+            .unwrap();
         let (cmd, is_nop) = ring::read_next(
             &ring_mem,
             ring_bytes as u32 - 1,
             &mut cons,
             n as u32,
+            &mut pkt_buf,
             &ring::RenderLimits::KUNIT,
             Some(&res),
         )

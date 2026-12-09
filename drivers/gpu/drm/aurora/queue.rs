@@ -2937,6 +2937,8 @@ struct QueueInner {
     last_sksm_reset_gen: u64,
     destroyed: bool,
     cmds_scratch: KVec<DecodedCmd>,
+    /// The private copy each packet is decoded from (`ring::read_next`), `MAX_PKT_BYTES` long.
+    pkt_buf: KVec<u8>,
     ring_vmap_ptr: *mut u8,
     progress_vmap_ptr: *mut uapi::drm_aurora_queue_progress,
 }
@@ -3014,6 +3016,8 @@ impl Queue {
 
         /* The ring holds only packets. */
         let total_ring_bo_size = ring_bytes as usize;
+        let mut pkt_buf = KVec::with_capacity(ring::MAX_PKT_BYTES as usize, GFP_KERNEL)?;
+        pkt_buf.resize(ring::MAX_PKT_BYTES as usize, 0, GFP_KERNEL)?;
         let ring_bo = gem::create_internal_bo(ddev, total_ring_bo_size, false)?;
         let ring_mmap_offset = ring_bo.create_mmap_offset()?;
         let ring_vmap = ring_bo.owned_vmap::<0>()?;
@@ -3133,6 +3137,7 @@ impl Queue {
                     last_sksm_reset_gen: 0,
                     destroyed: false,
                     cmds_scratch: KVec::new(),
+                    pkt_buf,
                     ring_vmap_ptr: ring_ptr,
                     progress_vmap_ptr: prog_ptr,
                 }),
@@ -3636,33 +3641,30 @@ impl Queue {
         let is_g15_abi = self.spec.is_classic_g15();
         let mut last_fence: Option<Fence> = None;
         let mut cmds = core::mem::take(&mut g.cmds_scratch);
+        let mut pkt_buf = core::mem::take(&mut g.pkt_buf);
         let res: Result = (|| loop {
             cmds.clear();
             let mut tmp_cons = g.cons_bytes;
             let mut drained = true;
-            loop {
-                match ring::read_next(
-                    ring_slice,
-                    ring_mask,
-                    &mut tmp_cons,
-                    prod_bytes,
-                    &render_limits,
-                    compute_resources.as_ref(),
-                )? {
-                    Some((cmd, is_nop)) => {
-                        /* Refuse a plan no pool slot can back before anything is committed. */
-                        if cmd.has_resources {
-                            m5_compute_pool_fits(&cmd.compute_plan.geometry)?;
-                        }
-                        if !is_nop {
-                            cmds.push(cmd, GFP_KERNEL)?;
-                            if cmds.len() == KICK_BATCH {
-                                drained = false;
-                                break;
-                            }
-                        }
+            while let Some((cmd, is_nop)) = ring::read_next(
+                ring_slice,
+                ring_mask,
+                &mut tmp_cons,
+                prod_bytes,
+                &mut pkt_buf,
+                &render_limits,
+                compute_resources.as_ref(),
+            )? {
+                /* Refuse a plan no pool slot can back before anything is committed. */
+                if cmd.has_resources {
+                    m5_compute_pool_fits(&cmd.compute_plan.geometry)?;
+                }
+                if !is_nop {
+                    cmds.push(cmd, GFP_KERNEL)?;
+                    if cmds.len() == KICK_BATCH {
+                        drained = false;
+                        break;
                     }
-                    None => break,
                 }
             }
 
@@ -5743,6 +5745,7 @@ impl Queue {
         })();
         cmds.clear();
         g.cmds_scratch = cmds;
+        g.pkt_buf = pkt_buf;
         let last_was_compute = g.last_was_compute;
         drop(g);
 

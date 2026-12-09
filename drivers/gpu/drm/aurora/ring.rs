@@ -37,6 +37,8 @@ pub(crate) const MAX_COMPUTE_PROGRAMS: usize =
     (MAX_PKT_BYTES as usize - HDR_SIZE - COMPUTE_SIZE - SUB_SIZE) / PROGRAM_SIZE;
 
 const _: () = {
+    /* Every packet fits the smallest ring a queue can have. */
+    assert!(MAX_PKT_BYTES <= crate::chip::MIN_RING_BYTES);
     assert!(HDR_SIZE == 8);
     assert!(SUB_SIZE == 8);
     assert!(RENDER_SIZE % 8 == 0);
@@ -333,6 +335,7 @@ pub(crate) fn read_next(
     ring_mask: u32,
     cons: &mut u32,
     prod: u32,
+    pkt_buf: &mut [u8],
     limits: &RenderLimits,
     resources: Option<&ComputeResources<'_>>,
 ) -> Result<Option<(DecodedCmd, bool)>> {
@@ -360,25 +363,14 @@ pub(crate) fn read_next(
         return Err(EINVAL);
     }
 
-    let sz = pkt_size as usize;
-    let mut cmd = if sz <= 512 {
-        let mut stack_buf = [0u8; 512];
-        copy_from_ring(&mut stack_buf[..sz], ring_data, ring_mask, *cons);
-        let hdr2: uapi::drm_aurora_pkt_hdr = read_pod(&stack_buf[..sz], 0).ok_or(EINVAL)?;
-        if hdr2.size_bytes != pkt_size {
-            return Err(EINVAL);
-        }
-        decode_packet(&stack_buf[..sz], limits, resources)?
-    } else {
-        let mut heap_buf = KVec::with_capacity(sz, GFP_KERNEL)?;
-        heap_buf.resize(sz, 0, GFP_KERNEL)?;
-        copy_from_ring(&mut heap_buf[..sz], ring_data, ring_mask, *cons);
-        let hdr2: uapi::drm_aurora_pkt_hdr = read_pod(&heap_buf[..sz], 0).ok_or(EINVAL)?;
-        if hdr2.size_bytes != pkt_size {
-            return Err(EINVAL);
-        }
-        decode_packet(&heap_buf[..sz], limits, resources)?
-    };
+    /* Decode a private copy: userspace can rewrite the shared ring at any time. */
+    let pkt = pkt_buf.get_mut(..pkt_size as usize).ok_or(EINVAL)?;
+    copy_from_ring(pkt, ring_data, ring_mask, *cons);
+    let hdr2: uapi::drm_aurora_pkt_hdr = read_pod(pkt, 0).ok_or(EINVAL)?;
+    if hdr2.size_bytes != pkt_size {
+        return Err(EINVAL);
+    }
+    let mut cmd = decode_packet(pkt, limits, resources)?;
 
     *cons = cons.wrapping_add(pkt_size);
     cmd.end_cons = *cons;
