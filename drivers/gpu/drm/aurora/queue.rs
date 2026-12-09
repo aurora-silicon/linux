@@ -3625,6 +3625,7 @@ impl Queue {
             unsafe { core::slice::from_raw_parts(g.ring_vmap_ptr, self.ring_bytes as usize) };
 
         let ring_mask = self.ring_bytes - 1;
+        let render_limits = ring::RenderLimits::of(self.spec);
         let compute_resources = self
             .compute_policy
             .as_ref()
@@ -3645,6 +3646,7 @@ impl Queue {
                     ring_mask,
                     &mut tmp_cons,
                     prod_bytes,
+                    &render_limits,
                     compute_resources.as_ref(),
                 )? {
                     Some((cmd, is_nop)) => {

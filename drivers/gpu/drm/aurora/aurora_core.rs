@@ -187,7 +187,15 @@ mod tests {
             buf[(240 + i) & 255] = pkt[i];
         }
         let mut cons = 240u32;
-        let res = ring::read_next(&buf, 255, &mut cons, 240 + hdr.size_bytes, None).unwrap();
+        let res = ring::read_next(
+            &buf,
+            255,
+            &mut cons,
+            240 + hdr.size_bytes,
+            &ring::RenderLimits::KUNIT,
+            None,
+        )
+        .unwrap();
         assert!(res.is_some());
         let (decoded, is_nop) = res.unwrap();
         assert!(!is_nop);
@@ -393,7 +401,7 @@ mod tests {
                 csz,
             );
         }
-        assert!(ring::decode_packet(&pkt[..hsz + csz], None).is_err());
+        assert!(ring::decode_packet(&pkt[..hsz + csz], &ring::RenderLimits::KUNIT, None).is_err());
 
         /* An undefined TLV sub-block type (2 was never implemented) is refused */
         let ssz = core::mem::size_of::<uapi::drm_aurora_sub_hdr>();
@@ -433,7 +441,12 @@ mod tests {
             );
         }
         assert_eq!(
-            ring::decode_packet(&pkt[..hsz + csz + ssz + rsz], None).err(),
+            ring::decode_packet(
+                &pkt[..hsz + csz + ssz + rsz],
+                &ring::RenderLimits::KUNIT,
+                None
+            )
+            .err(),
             Some(EINVAL)
         );
 
@@ -926,7 +939,7 @@ mod tests {
     #[test]
     fn test_ring_hostile_packets_rejected() {
         /* Unaligned size, mismatched size, unknown type, truncated compute */
-        assert!(ring::decode_packet(&[0u8; 4], None).is_err());
+        assert!(ring::decode_packet(&[0u8; 4], &ring::RenderLimits::KUNIT, None).is_err());
         let bad_type = uapi::drm_aurora_pkt_hdr {
             type_: 0xdead,
             flags: 0,
@@ -941,7 +954,7 @@ mod tests {
                 8,
             );
         }
-        assert!(ring::decode_packet(&raw, None).is_err());
+        assert!(ring::decode_packet(&raw, &ring::RenderLimits::KUNIT, None).is_err());
 
         /* Truncated COMPUTE packet (header only, missing body) */
         let trunc_cl = uapi::drm_aurora_pkt_hdr {
@@ -957,7 +970,7 @@ mod tests {
                 8,
             );
         }
-        assert!(ring::decode_packet(&raw, None).is_err());
+        assert!(ring::decode_packet(&raw, &ring::RenderLimits::KUNIT, None).is_err());
 
         /* Valid 8-byte NOP must succeed */
         let nop = uapi::drm_aurora_pkt_hdr {
@@ -973,7 +986,7 @@ mod tests {
                 8,
             );
         }
-        assert!(ring::decode_packet(&raw, None).is_ok());
+        assert!(ring::decode_packet(&raw, &ring::RenderLimits::KUNIT, None).is_ok());
 
         /* Oversized framebuffer or invalid MSAA sample count in RENDER packet must fail */
         let hsz = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
@@ -1004,7 +1017,7 @@ mod tests {
                 rsz,
             );
         }
-        assert!(ring::decode_packet(&rbuf[..hsz + rsz], None).is_err());
+        assert!(ring::decode_packet(&rbuf[..hsz + rsz], &ring::RenderLimits::KUNIT, None).is_err());
 
         let bad_msaa = uapi::drm_aurora_pkt_render {
             width_px: 64,
@@ -1021,7 +1034,96 @@ mod tests {
                 rsz,
             );
         }
-        assert!(ring::decode_packet(&rbuf[..hsz + rsz], None).is_err());
+        assert!(ring::decode_packet(&rbuf[..hsz + rsz], &ring::RenderLimits::KUNIT, None).is_err());
+    }
+
+    /// Render packets are checked as stock checks them (g17/command.rs:850-880,
+    /// g16/command.rs:1260-1290): utile shape, sample count, tile-buffer size, layers and the
+    /// VDM and scissor bases, and on Classic the ZLS and PPP control bits.
+    #[test]
+    fn test_render_limits_match_stock() {
+        let hsz = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
+        let rsz = core::mem::size_of::<uapi::drm_aurora_pkt_render>();
+        let decode = |r: &uapi::drm_aurora_pkt_render, lim: &ring::RenderLimits| {
+            let mut buf = [0u8; 512];
+            let hdr = uapi::drm_aurora_pkt_hdr {
+                type_: uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16,
+                flags: 0,
+                size_bytes: (hsz + rsz) as u32,
+            };
+            let off = put_pod(&mut buf, 0, &hdr);
+            put_pod(&mut buf, off, r);
+            ring::decode_packet(&buf[..hsz + rsz], lim, None).map(|_| ())
+        };
+        let good = uapi::drm_aurora_pkt_render {
+            width_px: 64,
+            height_px: 64,
+            layers: 1,
+            samples: 4,
+            sample_size_bytes: 8,
+            utile_width_px: 32,
+            utile_height_px: 16,
+            vdm_ctrl_stream_base: 0x10_1000_0000,
+            isp_scissor_base: 0x10_1000_1000,
+            zls_ctrl: 0x0400_0022,
+            ppp_ctrl: 0x203,
+            ..Default::default()
+        };
+        let m5 = ring::RenderLimits::KUNIT;
+        let g17p = ring::RenderLimits {
+            samples8: false,
+            ..m5
+        };
+        let classic = ring::RenderLimits {
+            samples8: false,
+            classic: true,
+            ..m5
+        };
+        for lim in [&m5, &g17p, &classic] {
+            assert!(decode(&good, lim).is_ok());
+        }
+        let bad: [&dyn Fn(&mut uapi::drm_aurora_pkt_render); 9] = [
+            &|r| r.utile_width_px = 16,
+            &|r| r.samples = 0,
+            &|r| r.samples = 3,
+            &|r| r.layers = 0,
+            &|r| r.sample_size_bytes = 64,
+            &|r| r.vdm_ctrl_stream_base = 0,
+            &|r| r.vdm_ctrl_stream_base |= 2,
+            &|r| r.isp_scissor_base = 0,
+            &|r| r.isp_scissor_base |= 1,
+        ];
+        for edit in bad {
+            let mut r = good;
+            edit(&mut r);
+            for lim in [&m5, &g17p, &classic] {
+                assert_eq!(decode(&r, lim).err(), Some(EINVAL));
+            }
+        }
+        /* 8 samples on M5 only; a 4-byte aligned scissor base on Classic only. */
+        let mut r = good;
+        r.samples = 8;
+        r.sample_size_bytes = 4;
+        assert!(decode(&r, &m5).is_ok());
+        assert_eq!(decode(&r, &g17p).err(), Some(EINVAL));
+        let mut r = good;
+        r.isp_scissor_base += 4;
+        assert!(decode(&r, &classic).is_ok());
+        assert_eq!(decode(&r, &m5).err(), Some(EINVAL));
+        /* Classic: ZLS load/store bits in pairs, known bits only; PPP and ZLS pixel bits. */
+        let classic_bad: [&dyn Fn(&mut uapi::drm_aurora_pkt_render); 5] = [
+            &|r| r.zls_ctrl = 0x2,
+            &|r| r.zls_ctrl |= 1,
+            &|r| r.zls_ctrl = (r.zls_ctrl & !(3 << 25)) | (1 << 25),
+            &|r| r.ppp_ctrl = 0x4,
+            &|r| r.isp_zls_pixels = 0x8000_0000,
+        ];
+        for edit in classic_bad {
+            let mut r = good;
+            edit(&mut r);
+            assert_eq!(decode(&r, &classic).err(), Some(EINVAL));
+            assert!(decode(&r, &m5).is_ok());
+        }
     }
 
     #[test]
@@ -2687,7 +2789,7 @@ mod tests {
 
         /* Valid block: folded into the stock plan of the same programs. */
         let n = compute_resources_packet(&mut buf, &mixed, |_| {});
-        let cmd = ring::decode_packet(&buf[..n], Some(&res)).unwrap();
+        let cmd = ring::decode_packet(&buf[..n], &ring::RenderLimits::KUNIT, Some(&res)).unwrap();
         assert!(cmd.has_resources);
         let want = plan_of(
             &policy,
@@ -2697,7 +2799,10 @@ mod tests {
         .unwrap();
         assert_eq!(cmd.compute_plan, want);
         /* Device without the feature: EOPNOTSUPP, as before. */
-        assert_eq!(ring::decode_packet(&buf[..n], None).err(), Some(EOPNOTSUPP));
+        assert_eq!(
+            ring::decode_packet(&buf[..n], &ring::RenderLimits::KUNIT, None).err(),
+            Some(EOPNOTSUPP)
+        );
 
         /* Header and payload validation. */
         #[allow(clippy::type_complexity)]
@@ -2706,7 +2811,7 @@ mod tests {
         for edit in bad_edits {
             let n = compute_resources_packet(&mut buf, &mixed, edit);
             assert_eq!(
-                ring::decode_packet(&buf[..n], Some(&res)).err(),
+                ring::decode_packet(&buf[..n], &ring::RenderLimits::KUNIT, Some(&res)).err(),
                 Some(EINVAL)
             );
         }
@@ -2714,25 +2819,25 @@ mod tests {
         flagged[1].flags = 1;
         let n = compute_resources_packet(&mut buf, &flagged, |_| {});
         assert_eq!(
-            ring::decode_packet(&buf[..n], Some(&res)).err(),
+            ring::decode_packet(&buf[..n], &ring::RenderLimits::KUNIT, Some(&res)).err(),
             Some(EINVAL)
         );
         let mut padded = mixed;
         padded[0].pad = 1;
         let n = compute_resources_packet(&mut buf, &padded, |_| {});
         assert_eq!(
-            ring::decode_packet(&buf[..n], Some(&res)).err(),
+            ring::decode_packet(&buf[..n], &ring::RenderLimits::KUNIT, Some(&res)).err(),
             Some(EINVAL)
         );
         let n = compute_resources_packet(&mut buf, &[program(0, 0, 0, 0, 0, 0)], |_| {});
         assert_eq!(
-            ring::decode_packet(&buf[..n], Some(&res)).err(),
+            ring::decode_packet(&buf[..n], &ring::RenderLimits::KUNIT, Some(&res)).err(),
             Some(EINVAL)
         );
         /* A demand the stock planner refuses. */
         let n = compute_resources_packet(&mut buf, &[program(0x80_0000, 0, 0, 0, 0, 64)], |_| {});
         assert_eq!(
-            ring::decode_packet(&buf[..n], Some(&res)).err(),
+            ring::decode_packet(&buf[..n], &ring::RenderLimits::KUNIT, Some(&res)).err(),
             Some(EINVAL)
         );
         /* Sub-block longer than its entries (8 trailing bytes inside the block). */
@@ -2740,7 +2845,7 @@ mod tests {
         buf[4..8].copy_from_slice(&((n + 8) as u32).to_le_bytes());
         buf[n..n + 8].fill(0);
         assert_eq!(
-            ring::decode_packet(&buf[..n + 8], Some(&res)).err(),
+            ring::decode_packet(&buf[..n + 8], &ring::RenderLimits::KUNIT, Some(&res)).err(),
             Some(EINVAL)
         );
         /* Two RESOURCES blocks in one packet. */
@@ -2751,7 +2856,7 @@ mod tests {
         tail[..sub_len].copy_from_slice(&head[n - sub_len..n]);
         buf[4..8].copy_from_slice(&((n + sub_len) as u32).to_le_bytes());
         assert_eq!(
-            ring::decode_packet(&buf[..n + sub_len], Some(&res)).err(),
+            ring::decode_packet(&buf[..n + sub_len], &ring::RenderLimits::KUNIT, Some(&res)).err(),
             Some(EINVAL)
         );
 
@@ -2769,6 +2874,11 @@ mod tests {
             height_px: 64,
             layers: 1,
             samples: 1,
+            sample_size_bytes: 8,
+            utile_width_px: 32,
+            utile_height_px: 32,
+            vdm_ctrl_stream_base: 0x10_1000_0000,
+            isp_scissor_base: 0x10_1000_1000,
             ..Default::default()
         };
         buf.fill(0);
@@ -2785,7 +2895,7 @@ mod tests {
         );
         off = put_pod(&mut buf, off, &program(0, 0, 0, 0, 0, 64));
         assert_eq!(
-            ring::decode_packet(&buf[..off], Some(&res)).err(),
+            ring::decode_packet(&buf[..off], &ring::RenderLimits::KUNIT, Some(&res)).err(),
             Some(EOPNOTSUPP)
         );
 
@@ -2809,6 +2919,7 @@ mod tests {
             ring_bytes as u32 - 1,
             &mut cons,
             n as u32,
+            &ring::RenderLimits::KUNIT,
             Some(&res),
         )
         .unwrap()
@@ -2827,7 +2938,7 @@ mod tests {
         let n = compute_resources_packet(&mut big, &many, |_| {});
         assert!(n > uapi::DRM_AURORA_MAX_PKT_BYTES as usize);
         assert_eq!(
-            ring::decode_packet(&big[..n], Some(&res)).err(),
+            ring::decode_packet(&big[..n], &ring::RenderLimits::KUNIT, Some(&res)).err(),
             Some(EINVAL)
         );
     }

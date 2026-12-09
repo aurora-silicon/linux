@@ -1102,7 +1102,7 @@ impl ClassicGeometry {
         let w = r.width_px.max(1);
         let h = r.height_px.max(1);
         let l = u32::from(r.layers).max(1);
-        let samples = u32::from(r.samples).max(1);
+        let samples = u32::from(r.samples);
         let log2s = samples.ilog2();
         let uw = if r.utile_width_px == 16 { 16u32 } else { 32u32 };
         let uh = if r.utile_height_px == 16 {
@@ -2280,7 +2280,7 @@ impl SksmRenderPassDerived {
         let w = u64::from(pkt.width_px.max(1));
         let h = u64::from(pkt.height_px.max(1));
         let layers = u64::from(pkt.layers).max(1);
-        let samples = u64::from(pkt.samples).max(1);
+        let samples = u64::from(pkt.samples);
         let samples_log2 = (samples as u32).ilog2().min(3) as u8;
         let uw = if pkt.utile_width_px == 16 {
             16u64

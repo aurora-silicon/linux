@@ -45,6 +45,79 @@ const _: () = {
     assert!(MAX_COMPUTE_PROGRAMS >= 1 && MAX_COMPUTE_PROGRAMS <= u16::MAX as usize);
 };
 
+/// What a render packet may ask of the chip (stock `g17/command.rs:850-880` for SKSM,
+/// `g16/command.rs:1260-1290` for Classic).
+#[derive(Clone, Copy)]
+pub(crate) struct RenderLimits {
+    /// Tile buffer bytes a utile may use: sample size x utile area x samples.
+    pub(crate) max_tile_buffer: u32,
+    /// 8 samples per pixel (M5).
+    pub(crate) samples8: bool,
+    /// Classic: the ISP scissor base is 4-byte aligned, and `ppp_ctrl`, `zls_ctrl` and
+    /// `isp_zls_pixels` carry only the bits stock passes.
+    pub(crate) classic: bool,
+}
+
+impl RenderLimits {
+    pub(crate) fn of(spec: &crate::chip::ChipSpec) -> Self {
+        Self {
+            max_tile_buffer: spec.max_tile_buffer_bytes,
+            samples8: spec.is_m5_family(),
+            classic: spec.is_classic(),
+        }
+    }
+
+    fn check(&self, r: &uapi::drm_aurora_pkt_render) -> Result {
+        let samples_ok = matches!(r.samples, 1 | 2 | 4) || (self.samples8 && r.samples == 8);
+        let utile_ok = matches!(
+            (r.utile_width_px, r.utile_height_px),
+            (16, 16) | (32, 16) | (32, 32)
+        );
+        let tile_buffer = u64::from(r.sample_size_bytes)
+            * u64::from(r.utile_width_px)
+            * u64::from(r.utile_height_px)
+            * u64::from(r.samples);
+        let scissor_align = if self.classic { 3 } else { 7 };
+        if !samples_ok
+            || !utile_ok
+            || r.layers == 0
+            || tile_buffer > u64::from(self.max_tile_buffer)
+            || r.vdm_ctrl_stream_base == 0
+            || r.vdm_ctrl_stream_base & 3 != 0
+            || r.isp_scissor_base == 0
+            || r.isp_scissor_base & scissor_align != 0
+        {
+            return Err(EINVAL);
+        }
+        if self.classic {
+            let z = r.zls_ctrl;
+            let bit = |n: u32| (z >> n) & 1;
+            if r.ppp_ctrl & !0x203 != 0
+                || z & !0x0000_0000_060c_c1fe != 0
+                || r.isp_zls_pixels & 0xc000_0000 != 0
+                || !matches!((z >> 25) & 3, 0 | 2)
+                || bit(1) != bit(5)
+                || bit(2) != bit(6)
+                || bit(3) != bit(7)
+                || bit(4) != bit(8)
+            {
+                return Err(EINVAL);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(CONFIG_KUNIT = "y")]
+impl RenderLimits {
+    /// An M5-like chip, for tests.
+    pub(crate) const KUNIT: Self = Self {
+        max_tile_buffer: 65536,
+        samples8: true,
+        classic: false,
+    };
+}
+
 /// What a queue can plan from a compute packet's `DRM_AURORA_SUB_RESOURCES`: the device
 /// policy and the queue's firmware priority class. `None` refuses the sub-block.
 #[derive(Clone, Copy)]
@@ -147,6 +220,7 @@ fn decode_compute_resources(
 /// compute planner when the device implements `DRM_AURORA_FEAT_COMPUTE_RESOURCES`.
 pub(crate) fn decode_packet(
     pkt: &[u8],
+    limits: &RenderLimits,
     resources: Option<&ComputeResources<'_>>,
 ) -> Result<DecodedCmd> {
     if pkt.len() < HDR_SIZE || (pkt.len() & 7) != 0 {
@@ -174,7 +248,6 @@ pub(crate) fn decode_packet(
                 || r.width_px > MAX_FB_DIM
                 || r.height_px > MAX_FB_DIM
                 || r.layers > MAX_FB_LAYERS
-                || !matches!(r.samples, 0 | 1 | 2 | 4)
                 || (r.render_flags & !VALID_RENDER_FLAGS) != 0
                 || r.sampler_count > MAX_SAMPLER_COUNT
                 || r.pad_sampler != 0
@@ -185,6 +258,7 @@ pub(crate) fn decode_packet(
             {
                 return Err(EINVAL);
             }
+            limits.check(&r)?;
             out.render = r;
             off += RENDER_SIZE;
         }
@@ -259,6 +333,7 @@ pub(crate) fn read_next(
     ring_mask: u32,
     cons: &mut u32,
     prod: u32,
+    limits: &RenderLimits,
     resources: Option<&ComputeResources<'_>>,
 ) -> Result<Option<(DecodedCmd, bool)>> {
     if (prod & 7) != 0 || (*cons & 7) != 0 {
@@ -293,7 +368,7 @@ pub(crate) fn read_next(
         if hdr2.size_bytes != pkt_size {
             return Err(EINVAL);
         }
-        decode_packet(&stack_buf[..sz], resources)?
+        decode_packet(&stack_buf[..sz], limits, resources)?
     } else {
         let mut heap_buf = KVec::with_capacity(sz, GFP_KERNEL)?;
         heap_buf.resize(sz, 0, GFP_KERNEL)?;
@@ -302,7 +377,7 @@ pub(crate) fn read_next(
         if hdr2.size_bytes != pkt_size {
             return Err(EINVAL);
         }
-        decode_packet(&heap_buf[..sz], resources)?
+        decode_packet(&heap_buf[..sz], limits, resources)?
     };
 
     *cons = cons.wrapping_add(pkt_size);
