@@ -27,6 +27,7 @@
 	chassis-type = "laptop";
 
 	aliases {
+		dcp = &dcp;
 		serial0 = &dockchannel;
 		/* kboot fills the N1's factory addresses from /chosen through these */
 		wifi0 = &n1_alpha;
@@ -318,6 +319,10 @@
 #include "t6050-touchid.dtsi"
 
 #include "t6050-isp.dtsi"
+
+&isp0 {
+	/delete-property/ apple,camera-indicator;
+};
 #include "t6050-j716c-gpu-panel.dtsi"
 
 #include "t6050-j716c-display.dtsi"

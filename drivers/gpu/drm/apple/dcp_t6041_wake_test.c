@@ -172,6 +172,7 @@ static void dcp_t6041_dpms_policy(struct kunit *test)
 	mutex_init(&host->s2r_prewarm_lock);
 	INIT_WORK(&host->s2r_prewarm_work, dcp_t6041_wake_test_noop_work);
 	INIT_DELAYED_WORK(&host->s2r_prewarm_off_wq, dcp_t6041_wake_test_noop_work);
+	INIT_DELAYED_WORK(&host->dpms_ext_wq, dcp_t6041_wake_test_noop_work);
 	dev_set_drvdata(&dev, host);
 	host->dev = &dev;
 	host->rtk = (struct apple_rtkit *)0x1;
@@ -460,6 +461,7 @@ static void dcp_t6041_v26_6_desktop_dpms(struct kunit *test)
 	mutex_init(&host->s2r_prewarm_lock);
 	INIT_WORK(&host->s2r_prewarm_work, dcp_t6041_desktop_noop_work);
 	INIT_DELAYED_WORK(&host->s2r_prewarm_off_wq, dcp_t6041_desktop_noop_work);
+	INIT_DELAYED_WORK(&host->dpms_ext_wq, dcp_t6041_desktop_noop_work);
 	INIT_DELAYED_WORK(&host->swap_watchdog_wq, dcp_t6041_desktop_noop_work);
 	platform_set_drvdata(&pdev, host);
 	host->dev = &pdev.dev;

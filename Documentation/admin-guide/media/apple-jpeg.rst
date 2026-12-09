@@ -28,9 +28,9 @@ Compatible           Layout     Masked HWREV              Decode
 apple,t8103-jpeg      legacy32   0x0d0013                  yes
 apple,t6000-jpeg      legacy32   0x0d0013                  yes
 apple,t8112-jpeg      wide64     0x0e0008                  yes
-apple,t6020-jpeg      wide64     0x0e0008                  yes
-apple,t6021-jpeg      wide64     0x0e0008                  yes
-apple,t6022-jpeg      wide64     0x0e0008                  yes
+apple,t6020-jpeg      wide64     0x0e0010                  yes
+apple,t6021-jpeg      wide64     0x0e0010                  yes
+apple,t6022-jpeg      wide64     0x0e0010                  yes
 apple,t8122-jpeg      wide64     0x0f0008                  yes
 apple,t6030-jpeg      wide64     0x0f0008                  yes
 apple,t6031-jpeg      wide64     0x0f0008                  yes
@@ -43,9 +43,11 @@ apple,t8142-jpeg      wide64     0x110010                  no
 ===================  =========  ========================  ========
 
 On the wide64 engines the HWREV readback equals the hardware description's
-``hw-type`` with the stepping nibble masked (read back on T8112, T8122, T6030,
-T6041, T8140, T8142, and T6050). T8132 has the T6041 identity and shares its
-data. T8142 (read back on a J815) has the T6050 identity and shares its data:
+``hw-type`` with the stepping nibble masked (read back on T8112, T6020, T8122,
+T6030, T6041, T8140, T8142, and T6050). T6020's engines read ``0x0e0010``, not
+T8112's ``0x0e0008``; T6021 and T6022 bind the T6020 data without a readback.
+T8132 has the T6041 identity and shares its data. T8142 (read back on a J815)
+has the T6050 identity and shares its data:
 macOS 27.2.1 programs its engines with T6050's reset image and job sequence,
 write for write. T6050 and T8142 use the T6050 job layout and remain
 encode-only until their decode layout is qualified. T8103 binds the T6000

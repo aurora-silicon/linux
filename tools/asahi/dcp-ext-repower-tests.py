@@ -48,7 +48,7 @@ struct apple_connector { bool connected; };
 struct dcp_desktop_state { bool ext_pipe_off; };
 struct apple_dcp {
 	int fw_compat;
-	bool main_display, listed;
+	bool main_display, listed, ext272_pipe_off;
 	struct { bool valid; } mode_state;
 	struct dcp_desktop_state *desktop;
 	struct apple_connector *connector;
@@ -153,6 +153,15 @@ int main(void)
 	dcp.fw_compat = DCP_FIRMWARE_V_27_0;
 	dcp_desktop_ext_repower(&dcp, &test_crtc.base, &commit);
 	assert(powerons == 0 && modesets == 0);
+
+	/* T6030 firmware-27.2 external pipe re-power after S2R warm restart. */
+	fresh();
+	dcp.fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp.desktop = NULL;
+	dcp.ext272_pipe_off = true;
+	dcp_desktop_ext_repower(&dcp, &test_crtc.base, &commit);
+	assert(powerons == 1 && modesets == 1);
+
 	puts("desktop 26.x external pipe re-power PASS");
 	return 0;
 }
