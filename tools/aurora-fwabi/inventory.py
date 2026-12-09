@@ -22,7 +22,7 @@ it names (fold_gates).
 
 GENERATED is never asserted by hand: it comes from the generators' own
 bindings (gpu-fw-gen.py BINDINGS, the AVE/ANE facts files, the DCP method
-tables of dcp-fw-gen.py BINDINGS, the ANE staged-loader pins ane-pin-check.py binds, the sleep power-state lists of
+tables of dcp-fw-gen.py BINDINGS and the backend labels its --labels binds, the ANE staged-loader pins ane-pin-check.py binds, the sleep power-state lists of
 sleep-dt-check.py and sleep-adt-check.py BINDINGS, and the named power-state
 words sleep-dt-check.py and sleep-adt-check.py bind) and from the identity
 constants ipsw-sweep-check.py binds to ipsw-sweep.json (DCP/PMP UUIDs, GPU
@@ -85,8 +85,11 @@ def generated():
     for e in ave['builds']:
         syms.add(('drivers/media/platform/apple/ave/ave.h',
                   f"AVE_FW_TEXT_CRC_{e['soc'].upper()}_{e['build'].upper()}"))
-    for source, table, _ in module('dcp-fw-gen').BINDINGS:
+    dcp = module('dcp-fw-gen')
+    for source, table, _ in dcp.BINDINGS:
         syms.add((f'drivers/gpu/drm/apple/{source}', table))
+    for label, *_ in dcp.tree_labels()[0]:
+        syms.add(('drivers/gpu/drm/apple/version_utils.h', label))
     isp = module('isp-fw-gen')
     rules = isp.version_rules((ROOT / 'drivers/media/platform/apple/isp/isp-drv.c').read_text())
     for r in json.loads((ROOT / 'drivers/media/platform/apple/isp/isp-fw-facts.json').read_text())['set_file_load']:
@@ -202,8 +205,9 @@ RULES = [
      'COMPUTED', f'{OWNER}: DCP stage on that release\'s kernelcache, then add the interface to dcp-fw-facts.json', 'ipsw'),
     ('DCP firmware interface versions', 'linux', r'drivers/gpu/drm/apple/version_utils\.h$',
      r'\b(DCP_FIRMWARE_V_\w+)\b\s*[,=]',
-     'CANNOT', 'a driver backend label: dcp_check_firmware_version() picks it in code per SoC and handoff; the '
-     'per-release facts behind it are the method tables dcp-fw-gen.py binds', 'none'),
+     'CANNOT', 'a driver backend label: dcp_check_firmware_version() picks it in code per SoC and handoff; '
+     'dcp-fw-gen.py --labels binds it once its backend has a method table bound to an interface of its release',
+     'none'),
     ('AVE firmware build keys', 'linux', r'drivers/media/platform/apple/ave/ave\.h$',
      r'#define (AVE_FW_TEXT_CRC_\w+)\b',
      'COMPUTED', f'{OWNER}: add the build to ave-fw-facts.json', 'ipsw'),
