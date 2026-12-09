@@ -923,10 +923,10 @@
 /arm-io/pmp0/iop-pmp0-nub - -> WAIVED: Coprocessor firmware endpoint (RTKit nub); hosting coprocessor is inventoried separately.
 /arm-io/dart-pmp0 0x290300000 -> /soc@200000000/iommu@290300000
 /arm-io/dart-pmp0/mapper-pmp0 - -> /soc@200000000/iommu@290300000
-/arm-io/pmp1 0x2290c00000 -> MISSING
+/arm-io/pmp1 0x2290c00000 -> /soc@2200000000/pmp@290700000
 /arm-io/pmp1/iop-pmp1-nub - -> WAIVED: Coprocessor firmware endpoint (RTKit nub); hosting coprocessor is inventoried separately.
-/arm-io/dart-pmp1 0x2290300000 -> MISSING
-/arm-io/dart-pmp1/mapper-pmp1 - -> MISSING
+/arm-io/dart-pmp1 0x2290300000 -> /soc@2200000000/iommu@290300000
+/arm-io/dart-pmp1/mapper-pmp1 - -> /soc@2200000000/iommu@290300000
 /arm-io/sep 0x38a400000 -> /soc@200000000/sep@38a400000
 /arm-io/sep/iop-sep-nub - -> WAIVED: Coprocessor firmware endpoint (RTKit nub); hosting coprocessor is inventoried separately.
 /arm-io/dart-sep 0x388ac0000 -> /soc@200000000/iommu@388ac0000

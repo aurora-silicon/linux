@@ -366,8 +366,6 @@
 #include "t6031-pmgr.dtsi"
 #include "t6032-atcphy.dtsi"
 
-/delete-node/ &ps_pmp_die1;
-
 #undef DIE
 #undef DIE_NO
 #undef SOC_NODE
