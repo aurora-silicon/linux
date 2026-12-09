@@ -407,11 +407,12 @@ static int apple_drm_fbdev_probe(struct drm_fb_helper *helper,
 			continue;
 		dcp = platform_get_drvdata(to_apple_crtc(crtc)->dcp);
 		if (dcp->fw_compat == DCP_FIRMWARE_H17P ||
-		    dcp->fw_compat == DCP_FIRMWARE_V_27_0) {
+		    dcp->fw_compat == DCP_FIRMWARE_V_27_0 ||
+		    iomfb_is_m4(dcp)) {
 			/*
-			 * H17P and firmware 27 apply the stored fourth byte as
-			 * straight alpha: an XRGB console with X = 0 stays black.
-			 * ARGB makes fbcon write it opaque.
+			 * H17P, firmware 27 and M4 (26.6.2) apply the stored
+			 * fourth byte as straight alpha: an XRGB console with
+			 * X = 0 stays black. ARGB makes fbcon write it opaque.
 			 */
 			sizes->surface_bpp = 32;
 			sizes->surface_depth = 32;
@@ -1769,6 +1770,68 @@ static ssize_t camera_above_active_area_show(struct device *kdev,
 }
 static DEVICE_ATTR_RO(camera_above_active_area);
 
+static bool apple_dcp_capture_wired(struct device_node *np, const char *prop,
+				    const struct device_node *dcp)
+{
+	struct device_node *target = of_parse_phandle(np, prop, 0);
+	bool wired = target == dcp;
+
+	of_node_put(target);
+	return wired;
+}
+
+/*
+ * Microphone drivers whose card never offers a low-power microphone: the
+ * array is the only built-in capture there.
+ */
+static const char *const apple_aop_audio_without_lpai[] = {
+	"apple,t6050-aop-audio",
+	"apple,t8142-aop-audio",
+	"apple,t8152-aop-audio",
+	NULL
+};
+
+/*
+ * Whether the kernel shows the indicator for every built-in capture device
+ * on this panel: the camera, the microphone array and, where the machine
+ * has one, the low-power microphone must all be gated on this display.
+ */
+static bool apple_dcp_owns_capture_indicator(struct apple_dcp *dcp)
+{
+	const struct device_node *dcp_np = dcp->dev->of_node;
+	bool camera = false, array = false, ungated = false;
+	struct device_node *np;
+
+	if (!dcp->camera_ind.has_surf)
+		return false;
+	for_each_node_with_property(np, "apple,camera-indicator")
+		if (of_device_is_available(np) &&
+		    apple_dcp_capture_wired(np, "apple,camera-indicator", dcp_np))
+			camera = true;
+	for_each_node_with_property(np, "apple,hpai-indicator") {
+		if (!of_device_is_available(np) ||
+		    !apple_dcp_capture_wired(np, "apple,hpai-indicator", dcp_np))
+			continue;
+		array = true;
+		if (!apple_dcp_capture_wired(np, "apple,lpai-indicator", dcp_np) &&
+		    !of_device_compatible_match(np, apple_aop_audio_without_lpai))
+			ungated = true;
+	}
+	return camera && array && !ungated;
+}
+
+/*
+ * Present when the kernel draws the capture indicator on this panel itself,
+ * for every built-in capture device, so a desktop does not draw a second
+ * one beside it.
+ */
+static ssize_t capture_privacy_indicator_show(struct device *kdev,
+					      struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "kernel\n");
+}
+static DEVICE_ATTR_RO(capture_privacy_indicator);
+
 static int apple_connector_late_register(struct drm_connector *connector)
 {
 	struct apple_dcp *dcp = apple_connector_panel_dcp(connector);
@@ -1789,9 +1852,16 @@ static int apple_connector_late_register(struct drm_connector *connector)
 		if (ret)
 			goto remove_cutout;
 	}
+	if (dcp && apple_dcp_owns_capture_indicator(dcp)) {
+		ret = device_create_file(connector->kdev, &dev_attr_capture_privacy_indicator);
+		if (ret)
+			goto remove_camera;
+	}
 	ret = apple_connector_backlight_late_register(to_apple_connector(connector));
 	if (!ret)
 		return 0;
+	device_remove_file(connector->kdev, &dev_attr_capture_privacy_indicator);
+remove_camera:
 	device_remove_file(connector->kdev, &dev_attr_camera_above_active_area);
 remove_cutout:
 	device_remove_file(connector->kdev, &dev_attr_cutout_geometry);
@@ -1804,6 +1874,7 @@ static void apple_connector_early_unregister(struct drm_connector *connector)
 {
 	apple_connector_backlight_early_unregister(to_apple_connector(connector));
 	/* Nothing if they were never created. */
+	device_remove_file(connector->kdev, &dev_attr_capture_privacy_indicator);
 	device_remove_file(connector->kdev, &dev_attr_camera_above_active_area);
 	device_remove_file(connector->kdev, &dev_attr_cutout_geometry);
 	device_remove_file(connector->kdev, &dev_attr_notch);

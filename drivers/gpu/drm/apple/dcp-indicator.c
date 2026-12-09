@@ -592,30 +592,83 @@ static void dcp_indicator_restore_active(struct apple_dcp *dcp)
 	ci->state.request.mask = ci->active_mask;
 }
 
-int apple_dcp_capture_indicator_set(struct device *dev, enum apple_dcp_capture_kind kind,
-				   bool on)
+/*
+ * Whether a CRTC of this DRM device other than @own is enabled. Takes each
+ * CRTC lock in turn, after ctl as dcp_indicator_commit() does.
+ */
+static bool dcp_other_display_lit(struct drm_device *drm, struct drm_crtc *own)
+{
+	struct drm_crtc *crtc;
+	bool lit = false;
+
+	drm_for_each_crtc(crtc, drm) {
+		if (crtc == own)
+			continue;
+		drm_modeset_lock(&crtc->mutex, NULL);
+		lit = crtc->state && crtc->state->active;
+		drm_modeset_unlock(&crtc->mutex);
+		if (lit)
+			break;
+	}
+	return lit;
+}
+
+static unsigned int dcp_capture_bit(enum apple_dcp_capture_kind kind)
+{
+	switch (kind) {
+	case APPLE_DCP_CAPTURE_CAMERA:
+		return DCP_PRIVACY_CAMERA;
+	case APPLE_DCP_CAPTURE_HQ_MIC:
+		return DCP_PRIVACY_HQ_MIC;
+	case APPLE_DCP_CAPTURE_LP_MIC:
+		return DCP_PRIVACY_RAW_MIC;
+	default:
+		return 0;
+	}
+}
+
+/*
+ * ctl held, the internal panel is off and refused the indicator. Admit the
+ * capture like one that started before the blank when another display is
+ * lit: its demand is kept, and the panel draws the indicator in its first
+ * frame when it lights again. Checked under ctl, so a release, a new
+ * admission or an indicator commit cannot interleave.
+ */
+static int dcp_capture_admit_panel_off(struct apple_dcp *dcp, unsigned int bit)
+{
+	struct dcp_camera_indicator *ci = &dcp->camera_ind;
+	struct drm_crtc *own = dcp->crtc ? &dcp->crtc->base : NULL;
+	int ret;
+
+	if (!dcp_ind_desktop_admits(true, dcp_other_display_lit(ci->plane->dev, own)))
+		return -ENODEV;
+	ci->active_mask |= bit;
+	dcp_indicator_restore_active(dcp);
+	scoped_guard(spinlock_irqsave, &ci->lock)
+		ret = ci->state.state == DCP_IND_OFF ? 0 : -EAGAIN;
+	if (ret) {
+		/* The panel lit meanwhile: admission needs its present. */
+		ci->active_mask &= ~bit;
+		dcp_indicator_restore_active(dcp);
+		return ret;
+	}
+	dev_dbg(dcp->dev, "capture %#x admitted with the internal panel off\n", bit);
+	return APPLE_DCP_CAPTURE_PANEL_OFF;
+}
+
+static int dcp_capture_set(struct device *dev, enum apple_dcp_capture_kind kind, bool on,
+			   bool desktop_ok)
 {
 	struct dcp_ind_presentation request;
 	struct dcp_camera_indicator *ci;
 	struct apple_dcp *dcp;
-	unsigned int bit;
+	unsigned int bit = dcp_capture_bit(kind);
 	unsigned long deadline, now;
 	long waited;
 	int ret;
 
-	switch (kind) {
-	case APPLE_DCP_CAPTURE_CAMERA:
-		bit = DCP_PRIVACY_CAMERA;
-		break;
-	case APPLE_DCP_CAPTURE_HQ_MIC:
-		bit = DCP_PRIVACY_HQ_MIC;
-		break;
-	case APPLE_DCP_CAPTURE_LP_MIC:
-		bit = DCP_PRIVACY_RAW_MIC;
-		break;
-	default:
+	if (!bit)
 		return -EINVAL;
-	}
 
 	/* Serialize all capture owners and keep the DCP bound during admission. */
 	guard(device)(dev);
@@ -660,8 +713,11 @@ int apple_dcp_capture_indicator_set(struct device *dev, enum apple_dcp_capture_k
 			ret = ci->state.state == DCP_IND_OFF ? -ENODEV : 0;
 		}
 		if (ret) {
+			/* The internal panel is off. */
 			dcp_indicator_restore_active(dcp);
-			return ret;
+			if (!desktop_ok)
+				return ret;
+			return dcp_capture_admit_panel_off(dcp, bit);
 		}
 		deadline = ci->deadline;
 	}
@@ -682,7 +738,54 @@ int apple_dcp_capture_indicator_set(struct device *dev, enum apple_dcp_capture_k
 	dev_warn_ratelimited(dev, "capture indicator refused source %d: %d\n", kind, ret);
 	return ret;
 }
+
+/*
+ * Old contract: @on admits only once the internal panel confirmed the
+ * indicator (0) and refuses with -ENODEV while that panel is off.
+ */
+int apple_dcp_capture_indicator_set(struct device *dev, enum apple_dcp_capture_kind kind,
+				   bool on)
+{
+	return dcp_capture_set(dev, kind, on, false);
+}
 EXPORT_SYMBOL_GPL(apple_dcp_capture_indicator_set);
+
+/*
+ * Admit a new capture; stop it with apple_dcp_capture_indicator_set(..., false).
+ * Returns 0 once the internal panel confirmed the indicator. While the
+ * internal panel is off and another display is lit, returns
+ * APPLE_DCP_CAPTURE_PANEL_OFF: admitted and held, the user works on that
+ * display where the desktop shows its own indicator, and the internal panel
+ * carries the kernel's in its first frame when it lights again. With no
+ * display lit, nobody could see any indicator: -ENODEV. Other refusals as for
+ * apple_dcp_capture_indicator_set().
+ */
+int apple_dcp_capture_start(struct device *dev, enum apple_dcp_capture_kind kind)
+{
+	return dcp_capture_set(dev, kind, true, true);
+}
+EXPORT_SYMBOL_GPL(apple_dcp_capture_start);
+
+/* Current coverage of a running capture, independent of its held demand. */
+bool apple_dcp_capture_indicator_visible(struct device *dev, enum apple_dcp_capture_kind kind)
+{
+	struct dcp_camera_indicator *ci;
+	struct apple_dcp *dcp;
+	unsigned int bit = dcp_capture_bit(kind);
+
+	if (!dev || !bit)
+		return false;
+	guard(device)(dev);
+	dcp = dev_get_drvdata(dev);
+	if (!dev->driver || !dcp || !dcp->camera_ind.has_surf)
+		return false;
+
+	ci = &dcp->camera_ind;
+	guard(mutex)(&ci->ctl);
+	guard(spinlock_irqsave)(&ci->lock);
+	return dcp_ind_capture_visible(&ci->state, ci->active_mask, bit);
+}
+EXPORT_SYMBOL_GPL(apple_dcp_capture_indicator_visible);
 
 static struct dcp_ind_presentation dcp_indicator_frame_presentation(struct drm_framebuffer *fb)
 {

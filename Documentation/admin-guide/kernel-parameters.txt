@@ -561,8 +561,8 @@ Kernel parameters
 			idle loop as elsewhere.
 
 	apple_privacy.dangerous_bypass=
-			[ARM64,EARLY] Allow Apple camera capture with the
-			kernel privacy indicator bypassed. Unsafe and intended
+			[ARM64,EARLY] Allow Apple camera and microphone capture
+			with the kernel privacy indicators bypassed. Unsafe and intended
 			for testing only. Set to 1 to enable, or 0 (default) to
 			keep normal admission. Enabling it taints the kernel
 			with TAINT_USER and logs warnings at boot and capture

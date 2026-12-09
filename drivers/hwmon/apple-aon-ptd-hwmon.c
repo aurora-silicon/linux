@@ -343,6 +343,7 @@ static int apple_ptd_probe(struct platform_device *pdev)
 static const struct of_device_id apple_ptd_of_match[] = {
 	{ .compatible = "apple,t6041-aon-ptd" },
 	{ .compatible = "apple,t6050-aon-ptd" },
+	{ .compatible = "apple,t8132-aon-ptd" },
 	{ .compatible = "apple,t8142-aon-ptd" },
 	{}
 };

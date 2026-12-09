@@ -175,6 +175,8 @@
 
 &aop_audio {
 	apple,chassis-name = "J504";
+	apple,hpai-indicator = <&dcp>;
+	apple,lpai-indicator = <&dcp>;
 	apple,machine-kind = "MacBook Pro";
 };
 
@@ -340,3 +342,5 @@
 		status = "disabled";
 	};
 };
+
+#include "macbook-pro-14-lcd-camera-cutout.dtsi"

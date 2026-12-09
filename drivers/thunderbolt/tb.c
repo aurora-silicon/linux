@@ -3747,7 +3747,9 @@ static void tb_handle_hotplug(struct work_struct *work)
 			tb_switch_xhci_disconnect(sw);
 		} else {
 			tb_port_dbg(port,
-				   "got unplug event for disconnected port, ignoring\n");
+				   "got unplug event for disconnected port\n");
+			/* Link training can fail before a peer is discovered. */
+			tb_host_link_lost(tb, port);
 		}
 	} else if (port->remote) {
 		tb_port_dbg(port, "got plug event for connected port, ignoring\n");

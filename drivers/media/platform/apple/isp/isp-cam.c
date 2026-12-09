@@ -1875,8 +1875,14 @@ void apple_isp_wdt_stop(struct apple_isp *isp)
  */
 static int apple_isp_dcp_indicator_set(struct device *dcp, bool on)
 {
+	int ret;
+
 	KUNIT_STATIC_STUB_REDIRECT(apple_isp_dcp_indicator_set, dcp, on);
-	return apple_dcp_camera_indicator_set(dcp, on);
+	if (!on || !IS_REACHABLE(CONFIG_DRM_APPLE))
+		return apple_dcp_camera_indicator_set(dcp, on);
+	ret = apple_dcp_capture_start(dcp, APPLE_DCP_CAPTURE_CAMERA);
+	/* Both success values hold a demand released by the usual stop path. */
+	return ret == APPLE_DCP_CAPTURE_PANEL_OFF ? 0 : ret;
 }
 
 static void apple_isp_indicator_end(struct apple_isp *isp)

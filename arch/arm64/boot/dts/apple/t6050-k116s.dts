@@ -289,7 +289,7 @@
 
 /*
  * The AOP, its sensors and the microphone array (t6050-aop.dtsi). The chassis name is the
- * microphone card's identity (AppleK116HPAI).
+ * microphone card's identity (AppleK116Mic).
  */
 &aop_audio {
 	apple,chassis-name = "K116";

@@ -952,7 +952,7 @@ static void isp_test_indicator_refusal_keeps_channel_stopped(struct kunit *test)
 {
 	struct apple_isp *isp = isp_test_indicator_alloc(test);
 	struct isp_test_indicator_trace trace = {};
-	const int refusals[] = { -EIO, -ENODEV, -ETIMEDOUT };
+	const int refusals[] = { -EIO, -ENODEV, -EAGAIN, -ETIMEDOUT };
 	int i;
 
 	test->priv = &trace;

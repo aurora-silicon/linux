@@ -12,9 +12,15 @@ and how it is (or is not) produced:
   PLANNED    no fwabi stage yet; the owner column says who builds it
   CANNOT     not derivable from a restore image; the reason column says why
 
+Each rule also names the input its facts come from: 'ipsw' (the restore image
+alone: kernelcaches, firmware images, ADT), 'kdk' (also needs that build's
+debug kit for kext symbols) or 'live' (only a running machine has it). The
+summary counts the rows that an IPSW alone covers.
+
 GENERATED is never asserted by hand: it comes from the generators' own
-bindings (gpu-fw-gen.py BINDINGS, the AVE/ANE facts files and the DCP 27.2
-table that dcp-fw-gen.py checks).
+bindings (gpu-fw-gen.py BINDINGS, the AVE/ANE facts files, the DCP method
+tables of dcp-fw-gen.py BINDINGS and the sleep power-state lists of
+sleep-dt-check.py BINDINGS).
 
 Usage: tools/aurora-fwabi/inventory.py [--aura DIR] [--out FILE]
 """
@@ -49,63 +55,79 @@ def generated():
     for e in ave['builds']:
         syms.add(('drivers/media/platform/apple/ave/ave.h',
                   f"AVE_FW_TEXT_CRC_{e['soc'].upper()}_{e['build'].upper()}"))
-    syms.add(('drivers/gpu/drm/apple/iomfb_v27.c', 'dcp_methods_27_2'))
+    for source, table, _ in module('dcp-fw-gen').BINDINGS:
+        syms.add((f'drivers/gpu/drm/apple/{source}', table))
+    isp = module('isp-fw-gen')
+    rules = isp.version_rules((ROOT / 'drivers/media/platform/apple/isp/isp-drv.c').read_text())
+    for r in json.loads((ROOT / 'drivers/media/platform/apple/isp/isp-fw-facts.json').read_text())['set_file_load']:
+        e = isp.admitted(rules, r['release'])
+        if e:
+            syms.add(('drivers/media/platform/apple/isp/isp-drv.h', e))
     paths.add('drivers/accel/ane/ane_fw_platform.c')
+    for header, name, *_ in module('sleep-dt-check').BINDINGS:
+        syms.add((f'drivers/soc/apple/{header}', name))
     return syms, paths
 
 
-# (area, root, path regex, line regex (group 1 = symbol), status for an unbound match, owner/reason).
+# (area, root, path regex, line regex (group 1 = symbol), status for an unbound match, owner/reason, input).
 RULES = [
     ('GPU table model: allocation sizes, version words, secondary kind', 'linux',
      r'drivers/gpu/drm/asahi/.*\.rs$',
      r'const (\w*(?:ALLOCATION_SIZES|VERSION_WORD|SECONDARY_KIND|INTERFACE_VERSION)\w*)\b',
-     'COMPUTED', f'{OWNER}: add the build to gpu-fw-facts.json (needs that build\'s debug kit)'),
+     'COMPUTED', f'{OWNER}: add the build to gpu-fw-facts.json (kernelcache scan, no debug kit)', 'ipsw'),
     ('GPU table model: fixed-size firmware objects', 'linux',
      r'drivers/gpu/drm/asahi/g17/fw/initdata/v\w+\.rs$',
      r'(?:struct (\w+)\(pub\(crate\) \[u8; 0x|static_assert!\(size_of::<(\w+)>\(\) == 0x)',
-     'COMPUTED', f'{OWNER}: bind in gpu-fw-gen.py'),
+     'PLANNED', f'{OWNER}: struct stage; these are field layouts inside HW_DATA, POLICY and REGION_C, '
+     'not allocation sizes', 'ipsw'),
     ('GPU struct model: per-version fields (#[ver])', 'linux',
      r'drivers/gpu/drm/asahi/.*\.rs$', r'(#\[ver\()',
-     'PLANNED', f'{OWNER}: struct stage (shift runs) -> generated field layouts'),
+     'PLANNED', f'{OWNER}: struct stage (shift runs) -> generated field layouts', 'ipsw'),
     ('GPU identity: qualified firmware builds', 'linux',
      r'drivers/gpu/drm/asahi/(hw/t\d{4}\.rs|g1\d/hw\.rs)$',
      r'"(?:Apple GFX )?(\d\d[A-Z]\d+\w* for T\d{4}[^"]*)"',
-     'COMPUTED', f'{OWNER}: identity stage emits the key; admitting it is a hardware-row call'),
+     'COMPUTED', f'{OWNER}: identity stage emits the key; admitting it is a hardware-row call', 'ipsw'),
     ('DCP / PMP firmware image UUIDs', 'linux',
      r'(include/linux/soc/apple/display\.h|drivers/soc/apple/display-gate\.c|drivers/gpu/drm/apple/.*\.[ch])$',
      r'#define (\w*UUID\w*)\s+"',
-     'COMPUTED', f'{OWNER}: identity stage emits the key; admitting it is a hardware-row call'),
-    ('DCP method tables', 'linux', r'drivers/gpu/drm/apple/iomfb_v[\w]+\.c$',
+     'COMPUTED', f'{OWNER}: identity stage emits the key; admitting it is a hardware-row call', 'ipsw'),
+    ('DCP method tables', 'linux', r'drivers/gpu/drm/apple/[\w-]+\.(?:c|h|inc)$',
      r'static const struct dcp_method_entry (\w+)\[',
-     'COMPUTED', f'{OWNER}: DCP stage on that release\'s kernelcache, then add the interface to dcp-fw-facts.json'),
+     'COMPUTED', f'{OWNER}: DCP stage on that release\'s kernelcache, then add the interface to dcp-fw-facts.json', 'ipsw'),
     ('DCP firmware interface versions', 'linux', r'drivers/gpu/drm/apple/version_utils\.h$',
      r'\b(DCP_FIRMWARE_V_\w+)\b\s*[,=]',
-     'COMPUTED', f'{OWNER}: DCP stage maps each release\'s compat string to an interface'),
+     'COMPUTED', f'{OWNER}: DCP stage maps each release\'s compat string to an interface', 'ipsw'),
     ('AVE firmware build keys', 'linux', r'drivers/media/platform/apple/ave/ave\.h$',
      r'#define (AVE_FW_TEXT_CRC_\w+)\b',
-     'COMPUTED', f'{OWNER}: add the build to ave-fw-facts.json'),
+     'COMPUTED', f'{OWNER}: add the build to ave-fw-facts.json', 'ipsw'),
     ('AVE command layouts', 'linux', r'drivers/media/platform/apple/ave/ave-layout\.c$',
      r'(?:static )?const struct \w+ (\w+)\s*=',
-     'PLANNED', f'{OWNER}: AVE field-offset stage (needs the 25G83 debug kit)'),
+     'PLANNED', f'{OWNER}: AVE field-offset stage on the encoder kext as shipped in the kernelcache', 'ipsw'),
     ('ANE code pins and preload windows', 'linux', r'drivers/accel/ane/ane_fw_platform\.c$',
      r'static const u8 (ane_\w+_code_\w+)\[\]',
-     'COMPUTED', f'{OWNER}: add the build to ane-fw-facts.json'),
+     'COMPUTED', f'{OWNER}: add the build to ane-fw-facts.json', 'ipsw'),
     ('ISP firmware interface versions', 'linux', r'drivers/media/platform/apple/isp/isp-drv\.h$',
      r'\b(ISP_FIRMWARE_V_\w+)\b\s*[,=]',
-     'PLANNED', f'{OWNER}: ISP stage (same model as the DCP method tables)'),
+     'COMPUTED', f'{OWNER}: add the release to isp-fw-facts.json (its camera driver\'s set-file-load size)', 'ipsw'),
     ('PMP SRAM keep windows', 'linux', r'drivers/soc/apple/pmp\.rs$',
      r'(sram_backup)\s*:',
-     'COMPUTED', f'{OWNER}: pmp stage (__DATA window per image); generator not written'),
+     'COMPUTED', f'{OWNER}: pmp stage (__DATA window per image); generator not written', 'ipsw'),
+    ('Sleep: PMGR power-state lists', 'linux', r'drivers/soc/apple/sleep-t\d+\w*\.h$',
+     r'^static const u32 (t\d+\w*_ps\w*_all)\[\]',
+     'PLANNED', f'{OWNER}: bind in sleep-dt-check.py (against the ADT when the DT lists only part of the PMGR)',
+     'ipsw'),
     ('Sleep / PMGR restore values', 'linux', r'drivers/soc/apple/sleep-t\d+\w*\.h$',
-     r'^(?:static const|#define)()',
-     'CANNOT', 'register values captured from a running macOS; not in the restore image'),
+     r'^(?:static const(?! u32 t\d+\w*_ps\w*_all\[)|#define)()',
+     'CANNOT', 'register values captured from a running macOS; not in the restore image', 'live'),
     ('aura: OS firmware version table', 'aura', r'src/firmware\.[ch]$',
      r'\b(V\d+_\d+(?:_\d+)?)\b',
-     'COMPUTED', f'{OWNER}: iBoot release string per restore image (ingest checks it today)'),
+     'COMPUTED', f'{OWNER}: iBoot release string per restore image (ingest checks it today)', 'ipsw'),
     ('aura: GPU / display handoffs', 'aura',
      r'(src/kboot_gpu\.c|src/kboot_display_handoff\.c|src/kboot\.c|rust/src/gpu/initdata\.rs)$',
      r'\b(V\d+_\d+(?:_\d+)?|\d\dG\d+|2\d[A-C]\d{3,4})\b',
-     'PLANNED', f'{OWNER}: aura handoff generator (ORCH5 item 2)'),
+     'PLANNED', f'{OWNER}: aura handoff generator, emitting the per-build values aura hands the kernel; '
+     'GPU layouts come from the struct stage',
+     'ipsw'),
 ]
 
 
@@ -118,7 +140,7 @@ def scan(roots):
     syms, paths = generated()
     rows = []
     listing = {k: files(v) for k, v in roots.items() if v}
-    for area, which, path_re, line_re, status, owner in RULES:
+    for area, which, path_re, line_re, status, owner, source in RULES:
         if which not in listing:
             continue
         hits = defaultdict(list)
@@ -137,7 +159,7 @@ def scan(roots):
             sym = sym or f'{len(lines)} values'
             done = which == 'linux' and ((path, sym) in syms or path in paths)
             rows.append({'area': area, 'repo': which, 'path': path, 'symbol': sym, 'lines': lines,
-                         'status': 'GENERATED' if done else status,
+                         'status': 'GENERATED' if done else status, 'input': source,
                          'note': 'bound by a generator --check' if done else owner})
     return rows
 
@@ -156,6 +178,14 @@ def render(rows, refs):
     for s in ('GENERATED', 'COMPUTED', 'PLANNED', 'CANNOT'):
         out.append(f'| {s} | {total[s]} |')
     out.append('')
+    inputs = defaultdict(int)
+    for r in rows:
+        inputs[r['input']] += 1
+    out += ['| input | entries |', '|---|---|',
+            f"| restore image alone (ipsw) | {inputs['ipsw']} |",
+            f"| needs the build's debug kit (kdk) | {inputs['kdk']} |",
+            f"| running machine only (live) | {inputs['live']} |", '',
+            f"Coverage: generated {total['GENERATED']}/{len(rows)}, IPSW-only {inputs['ipsw']}/{len(rows)}.", '']
     by_area = defaultdict(list)
     for r in rows:
         by_area[r['area']].append(r)

@@ -27,7 +27,7 @@
  * and storage requests and starts the PMP when the display driver asks for
  * it. The PMP node needs this Mac's board and DRAM vendor ids and its PMP
  * tunables. A boot loader that copies them from the ADT into
- * /chosen/asahi,t6030-pmp gets the T6030 overlay with those values, on any
+ * /chosen/aurora,t6030-pmp gets the T6030 overlay with those values, on any
  * T6030 board; without them, only a J516S gets the PMP, from an overlay with
  * one J516S's values. Before any driver probes, the gate then
  *  - raises the minimum power state of the display domains (display
@@ -48,7 +48,7 @@
  * must be), so the gate adds no overlay there: it checks that the PMP
  * topology is complete and unused, and then completes it (see
  * gate_reuse_resolve()). There is no T8122 fallback: the boot loader must pass
- * this Mac's PMP values in /chosen/asahi,t8122-pmp, or nothing is enabled. A
+ * this Mac's PMP values in /chosen/aurora,t8122-pmp, or nothing is enabled. A
  * T8122 device tree without display nodes is normal and the gate says
  * nothing.
  *
@@ -56,19 +56,19 @@
  * apple,t6031-handoff, on every T6031 board whose boot loader marks it: the
  * marker is what says the display can be taken over, not the board. There
  * is no command-line switch: a boot loader that does not hand the display
- * over (aura's chosen.asahi,t6031-dcp=0) leaves no marker, and the display
+ * over (aura's chosen.aurora,t6031-dcp=0) leaves no marker, and the display
  * stays on the boot framebuffer. The T6031 GPU starts its firmware only
  * after this native display is up, so a display that is not handed over or
  * never comes up keeps the GPU off for that boot too. The PMP values must
  * come from the boot loader, in
- * /chosen/asahi,t6031-pmp; there is no fallback. Its PMP topology is
+ * /chosen/aurora,t6031-pmp; there is no fallback. Its PMP topology is
  * reused from the device tree, as on T8122. The T6031 display power
  * states nest the other way round (the DCP's DISP_FE under DISP_CPU under
  * DISP_SYS), and its PMP power states are in another PMGR block. On every
  * T6031 boot the gate also logs what the boot loader handed over, so that
  * a boot whose handoff is refused still records what was missing.
  *
- * On T6041 (the display coprocessor of the M4 Pro, apple,t6040) m1n1 hands
+ * On T6041 (the display coprocessor of the M4 Pro, apple,t6040) aura hands
  * over the DCP that iBoot leaves running. It marks the DCP, the display
  * subsystem and the DCP's piodma child with apple,t6041-handoff and names
  * the display firmware in apple,firmware-compat. There is no PMP to add or
@@ -189,7 +189,7 @@ static const char gate_t8122_pmp_uuid_27_2[] __initconst = "C6CCB960-AC83-34A2-9
 
 /*
  * The T6031 PMP image of the 14.x system firmware, as the J516C ADT names it
- * (iop-pmp-nub, passed on by the boot loader in /chosen/asahi,t6031-pmp). It
+ * (iop-pmp-nub, passed on by the boot loader in /chosen/aurora,t6031-pmp). It
  * is not the T6030 image.
  */
 static const char gate_t6031_pmp_uuid[] __initconst = "07FF4C5B-CB2E-3DE6-95FF-3B107D19B7AB";
@@ -1955,7 +1955,7 @@ static void __init gate_describe(void)
  * disabled. Without the marker, with other firmware, or if anything does not
  * check out, all of them stay disabled and the ATC power states are left
  * alone. There is no command-line switch: a boot loader that does not mark
- * the firmware ready (aura's chosen.asahi,t8122-dcpext) keeps them disabled.
+ * the firmware ready (aura's chosen.aurora,t8122-dcpext) keeps them disabled.
  *
  * The same changeset enables the Type-C routes the device tree gives the
  * internal DCP (J613: to the left-front port, for a second external display
