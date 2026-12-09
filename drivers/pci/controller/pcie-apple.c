@@ -434,6 +434,7 @@ static const struct hw_info t8152_hw = {
 	.refbuf_off		= true,
 	.pipe_rst		= true,
 	.no_inc_mrrs		= true,
+	.host_resumes_dart	= true,
 };
 
 /*
@@ -795,6 +796,7 @@ struct apple_pcie_port {
 	/* Conventional port: link up when the sleep began, and found down after it */
 	bool			hib_link_up;
 	bool			hib_cold;
+	bool			hib_config_blocked;
 	/* Set up again after the sleep: its link keeps L1.2 off from then on */
 	bool			hib_retrained;
 	bool			l1_2_off;
@@ -3492,9 +3494,12 @@ static int apple_pcie_t6030_link_port_dart(struct apple_pcie_port *port)
 	struct device *dev = port->pcie->dev;
 	struct of_phandle_args iommu = {};
 	struct platform_device *pdev;
+	u32 bus;
 	int ret;
 
-	ret = of_map_iommu_id(dev->of_node, (port->idx + 1) << 8, &iommu);
+	if (of_property_read_u32_index(port->np, "bus-range", 0, &bus))
+		bus = port->idx + 1;
+	ret = of_map_iommu_id(dev->of_node, PCI_DEVID(bus, 0), &iommu);
 	if (ret || !iommu.np)
 		return ret ?: -ENODEV;
 	pdev = of_find_device_by_node(iommu.np);
@@ -4696,6 +4701,23 @@ static bool apple_pcie_t8132_port_lost(struct apple_pcie *pcie, struct pci_bus *
 	return false;
 }
 
+static bool apple_pcie_hib_config_blocked(struct apple_pcie *pcie,
+					  struct pci_bus *bus,
+					  unsigned int devfn)
+{
+	struct apple_pcie_port *port;
+
+	for (; !pci_is_root_bus(bus); bus = bus->parent) {
+		if (!bus->self)
+			return false;
+		devfn = bus->self->devfn;
+	}
+	list_for_each_entry(port, &pcie->ports, entry)
+		if (port->idx == PCI_SLOT(devfn))
+			return READ_ONCE(port->hib_config_blocked);
+	return false;
+}
+
 static void __iomem *apple_pcie_map_bus(struct pci_bus *bus,
 				      unsigned int devfn, int where)
 {
@@ -4739,6 +4761,8 @@ static void __iomem *apple_pcie_map_bus(struct pci_bus *bus,
 		return NULL;
 	}
 	if (pcie->t8132_sleep && apple_pcie_t8132_port_lost(pcie, bus, devfn))
+		return NULL;
+	if (apple_pcie_hib_config_blocked(pcie, bus, devfn))
 		return NULL;
 	if (!pcie->hw->root_bus_only)
 		return pci_ecam_map_bus(bus, devfn, where);
@@ -9437,7 +9461,7 @@ static int apple_pcie_hib_rpm_pin_cb(struct pci_dev *parent, void *data)
 			break;
 		}
 	}
-	if (!child)
+	if (!child || !apple_pcie_hib_link_present(parent, child))
 		return 0;
 
 	ret = apple_pcie_hib_rpm_add(pcie, parent, &walk->added);
@@ -9957,7 +9981,7 @@ static int apple_pcie_hib_disable_l1ss_cb(struct pci_dev *parent, void *data)
 			break;
 		}
 	}
-	if (!child)
+	if (!child || !apple_pcie_hib_link_present(parent, child))
 		return 0;
 
 	/* Skip an absent/unpowered link cleanly (0xffffffff); fail on config read errors. */
@@ -10459,10 +10483,34 @@ static bool apple_pcie_s2r_reinit(struct apple_pcie *pcie)
 	       !pcie->hw->root_bus_only;
 }
 
+static bool apple_pcie_rc_running(struct apple_pcie *pcie)
+{
+	return !pcie->base ||
+	       (readl(pcie->base + CORE_RC_CTL) & CORE_RC_CTL_RUN);
+}
+
+static void apple_pcie_hib_disconnect_port(struct apple_pcie *pcie,
+					   struct apple_pcie_port *port)
+{
+	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
+	struct pci_dev *rp;
+
+	if (!bridge || !bridge->bus)
+		return;
+	rp = pci_get_slot(bridge->bus, PCI_DEVFN(port->idx, 0));
+	if (!rp)
+		return;
+	if (rp->subordinate)
+		pci_walk_bus(rp->subordinate, pci_dev_set_disconnected, NULL);
+	pci_dev_set_disconnected(rp, NULL);
+	pci_dev_put(rp);
+}
+
 /* What only the port registers hold. */
 static void apple_pcie_hib_save(struct apple_pcie *pcie)
 {
 	struct apple_pcie_port *port;
+	bool rc_up = apple_pcie_rc_running(pcie);
 	int i;
 
 	mutex_lock(&pcie->lock);
@@ -10474,9 +10522,13 @@ static void apple_pcie_hib_save(struct apple_pcie *pcie)
 		 * apple_pcie_resume() masks and restores the port.
 		 */
 		apple_pcie_port_disable_irq(port);
-		port->hib_link_up = apple_pcie_port_readl(port, PORT_LINKSTS) & PORT_LINKSTS_UP;
 		port->hib_cold = false;
 		port->hib_retrained = false;
+		if (!rc_up || READ_ONCE(port->hib_config_blocked)) {
+			port->hib_link_up = false;
+			continue;
+		}
+		port->hib_link_up = apple_pcie_port_readl(port, PORT_LINKSTS) & PORT_LINKSTS_UP;
 		port->saved_intmask = apple_pcie_port_readl(port, PORT_INTMSK);
 		for_each_set_bit(i, port->sid_map, port->sid_map_sz)
 			port->saved_rid2sid[i] =
@@ -10639,15 +10691,18 @@ static void apple_pcie_hib_restore_noirq(struct apple_pcie *pcie, const char *wh
 {
 	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
 	struct apple_pcie_port *port;
+	bool rc_up = apple_pcie_rc_running(pcie);
 	bool cold = false;
 
 	apple_pcie_hib_free_fns(pcie);
 	list_for_each_entry(port, &pcie->ports, entry) {
 		if (!port->hib_link_up)
 			continue;
-		if (apple_pcie_port_readl(port, PORT_LINKSTS) & PORT_LINKSTS_UP)
+		if (rc_up && (apple_pcie_port_readl(port, PORT_LINKSTS) & PORT_LINKSTS_UP))
 			continue;
 		port->hib_cold = true;
+		if (defer_bringup || !rc_up)
+			WRITE_ONCE(port->hib_config_blocked, true);
 		cold = true;
 		dev_info(pcie->dev, "%s: %pOF lost its link, setting it up again\n",
 			 what, port->np);
@@ -11001,6 +11056,20 @@ static int apple_pcie_hib_resume(struct device *dev, const char *what,
 			apple_pcie_port_enable_irq(port);
 		return 0;
 	}
+	if (!apple_pcie_rc_running(pcie)) {
+		dev_warn(dev, "%s: RC stopped (ctl=%#x stat=%#x); keeping cold ports disconnected\n",
+			 what, readl(pcie->base + CORE_RC_CTL),
+			 readl(pcie->base + CORE_RC_STAT));
+		list_for_each_entry(port, &pcie->ports, entry) {
+			if (port->hib_cold) {
+				WRITE_ONCE(port->hib_config_blocked, true);
+				apple_pcie_hib_disconnect_port(pcie, port);
+				port->hib_cold = false;
+			}
+		}
+		apple_pcie_hib_free_fns(pcie);
+		return 0;
+	}
 	list_for_each_entry(port, &pcie->ports, entry) {
 		if (port->sleep_clock_failed)
 			continue;
@@ -11014,6 +11083,8 @@ static int apple_pcie_hib_resume(struct device *dev, const char *what,
 			if (!require_fw_resume)
 				apple_pcie_tunnel_restore_irq_hw(port);
 			apple_pcie_hib_rid2sid(pcie, port);
+			if (port->cold_dart)
+				apple_dart_host_resume(port->cold_dart);
 			if (!require_fw_resume)
 				apple_pcie_port_writel(port, port->saved_intmask,
 						       PORT_INTMSK);
@@ -11026,6 +11097,8 @@ static int apple_pcie_hib_resume(struct device *dev, const char *what,
 				what, port->np, ret);
 			apple_pcie_port_writel(port, ~0, PORT_INTMSK);
 			apple_pcie_port_writel(port, ~0, PORT_INTSTAT);
+			WRITE_ONCE(port->hib_config_blocked, true);
+			apple_pcie_hib_disconnect_port(pcie, port);
 			port->hib_cold = false;
 			apple_pcie_port_enable_irq(port);
 			continue;
@@ -11041,6 +11114,11 @@ static int apple_pcie_hib_resume(struct device *dev, const char *what,
 	 */
 	if (trained)
 		msleep(100);
+
+	/* Re-open ECAM for trained cold ports before restoring their bridges. */
+	list_for_each_entry(port, &pcie->ports, entry)
+		if (port->hib_cold)
+			WRITE_ONCE(port->hib_config_blocked, false);
 
 	/* Reopen each bridge before restoring any downstream config or ASPM. */
 	list_for_each_entry(fn, &pcie->hib_fns, entry) {

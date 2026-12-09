@@ -422,7 +422,9 @@ struct apple_dart {
 	 */
 	bool display_unpowered;
 	bool restore_pending;
+	bool sleep_clears_lock;
 	DECLARE_BITMAP(display_tcr_four, DART_MAX_STREAMS);
+	bool display_tcr_cached;
 	/* T8020: its enabled streams and translations, saved at the display's power-down */
 	u32 display_enable;
 	bool display_saved;
@@ -441,6 +443,7 @@ struct apple_dart {
 	unsigned int dapf_saved_count;
 
 	int irq;
+	bool host_irq_disabled;
 	struct clk_bulk_data *clks;
 	int num_clks;
 
@@ -6098,6 +6101,7 @@ static void apple_dart_free_irq(struct apple_dart *dart)
 {
 	if (dart->irq < 0)
 		return;
+	dart->host_irq_disabled = false;
 	if (!dart->preserve_display) {
 		free_irq(dart->irq, dart);
 		return;
@@ -6964,9 +6968,17 @@ static int apple_dart_probe(struct platform_device *pdev)
 			return PTR_ERR(dart->gapf);
 		dart->gapf_protect = BIT(bit);
 	}
-	dart->restore_on_power_up = cold_ane_gen3 ||
+	dart->restore_on_power_up = cold_ane_gen3 || cold_avd || cold_ave ||
+				    cold_jpeg || cold_apr || cold_isoc ||
+				    of_device_is_compatible(dev->of_node,
+							    "apple,t8152-acio-dart") ||
+				    of_device_is_compatible(dev->of_node,
+							    "apple,t8152-pciec-dart") ||
 				    of_property_read_bool(dev->of_node,
 							  "apple,restore-on-power-up");
+	dart->sleep_clears_lock = dart->hw->sleep_clears_lock ||
+				  (of_device_is_compatible(dev->of_node, "apple,t8152-dart") &&
+				   of_property_present(dev->of_node, "apple,retain-translation"));
 	ret = apple_dart_dapf_parse(pdev, dart);
 	if (ret)
 		return ret;
@@ -7375,6 +7387,16 @@ params_done:
 	dart->fw_handoff = apple_dart_fw_handoff_enabled(dart);
 	/* Only a locked DART takes the range invalidates apple_dart_t8110_tlb_wait() waits out. */
 	dart->display_scanout = dart->locked && apple_dart_display_scanout(dev->of_node);
+	/* Locked DART TCR_4LEVEL bits are immutable after boot; cache them while powered. */
+	if (dart->locked && !dart->cold_gen3 && dart->hw->tcr_4level) {
+		unsigned int sid;
+
+		for (sid = 0; sid < dart->num_streams; sid++)
+			__assign_bit(sid, dart->display_tcr_four,
+				     apple_dart_readl(dart, DART_TCR(dart, sid)) &
+				     dart->hw->tcr_4level);
+		dart->display_tcr_cached = true;
+	}
 	/*
 	 * Preserve our retained-root path when no reserved-table handoff exists.
 	 * T6050's boot loader leaves every display DART locked on four-level
@@ -8272,7 +8294,7 @@ static __maybe_unused int apple_dart_suspend(struct device *dev)
 		 * Unless a sleep takes the lock with the registers. Saved at every suspend:
 		 * a DART that is runtime suspended when the system sleeps isn't asked again.
 		 */
-		if (!dart->hw->sleep_clears_lock)
+		if (!dart->sleep_clears_lock)
 			return 0;
 		dart->save_lock = apple_dart_readl(dart, dart->hw->lock);
 		for (idx = 0; idx < BITS_TO_U32(dart->num_streams); idx++)
@@ -8783,6 +8805,10 @@ static __maybe_unused int apple_dart_resume_noirq(struct device *dev)
 	    (pm_resume_via_firmware() || apple_sleep_s2idle_apcie_lowered())) {
 		scoped_guard(spinlock_irqsave, &dart->lock)
 			WRITE_ONCE(dart->commands_gated, true);
+		if (dart->irq >= 0 && !dart->host_irq_disabled) {
+			disable_irq_nosync(dart->irq);
+			dart->host_irq_disabled = true;
+		}
 		return pm_runtime_force_resume(dev);
 	}
 
@@ -8878,10 +8904,15 @@ int apple_dart_host_resume(struct device *dev)
 	scoped_guard(spinlock_irqsave, &dart->lock)
 		WRITE_ONCE(dart->commands_gated, false);
 	ret = apple_dart_resume(dev);
-	if (ret)
+	if (ret) {
 		dev_err(dev, "restore after its host came back failed: %d\n", ret);
-	else
+	} else {
+		if (dart->host_irq_disabled) {
+			dart->host_irq_disabled = false;
+			enable_irq(dart->irq);
+		}
 		dev_info(dev, "restored after its host came back\n");
+	}
 	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_dart_host_resume);
@@ -9747,10 +9778,12 @@ static int apple_dart_display_dark_enter(struct apple_dart *dart)
 	bool entered = false;
 
 	if (!READ_ONCE(dart->display_dark)) {
-		for (sid = 0; sid < dart->num_streams; sid++)
-			__assign_bit(sid, dart->display_tcr_four,
-				     readl(dart->regs + DART_TCR(dart, sid)) &
-				     dart->hw->tcr_4level);
+		if (!dart->display_tcr_cached) {
+			for (sid = 0; sid < dart->num_streams; sid++)
+				__assign_bit(sid, dart->display_tcr_four,
+					     readl(dart->regs + DART_TCR(dart, sid)) &
+					     dart->hw->tcr_4level);
+		}
 		spin_lock_irqsave(&dart->managed_lock, flags);
 		if (!dart->display_dark) {
 			WRITE_ONCE(dart->display_dark, true);
@@ -10076,6 +10109,10 @@ int apple_dart_display_streams(struct device *dev, u32 streams, bool on, bool fl
 		return apple_dart_t8020_display_streams(dart, streams, on, flush);
 	if (of_device_is_compatible(dev->of_node, "apple,t8112-dart"))
 		return apple_dart_t8112_display_streams(dart, streams, on, flush);
+	/* Gen3 display DARTs are SPTM-locked; mark dark without touching T8110 regs. */
+	if (dart->hw->gen3)
+		return on ? apple_dart_display_dark_exit(dart) :
+			    apple_dart_display_dark_enter(dart);
 
 	if (on) {
 		apple_dart_gapf_protect(dart);
