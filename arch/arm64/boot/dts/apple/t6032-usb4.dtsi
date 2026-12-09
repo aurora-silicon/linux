@@ -29,8 +29,8 @@
  * the DART and OE fabric tunables are not carried here. aura fills
  * apple,tunable-{rc,fabric,debug} through the usb4-N-pcie alias, the root
  * port's apple,tunable, and apple,tunable-pcie-adapter through
- * usb4-N-pcie-adapter. Routers and tunnels stay disabled until a driver
- * path for this SoC is proven.
+ * usb4-N-pcie-adapter. The board enables the routers
+ * (t6032-usb4-routers.dtsi); the tunnels stay disabled, owned by their router.
  */
 
 / {

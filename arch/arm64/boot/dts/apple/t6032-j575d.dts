@@ -139,6 +139,7 @@
 };
 
 #include "t6032-j575d-usbc.dtsi"
+#include "t6032-usb4-routers.dtsi"
 #include "hwmon-common.dtsi"
 #include "hwmon-fan-dual.dtsi"
 
