@@ -17,6 +17,7 @@ pub(crate) const ROOT_VER_HAL300_27_2: u64 = 0x0c8e_4339_8728_04c0;
 
 /* Verified DevCtl opcodes */
 pub(crate) const DEVCTL_TVB_GROW_REPLY: u32 = 0x08;
+pub(crate) const DEVCTL_CHANNEL_ERROR_ACK: u32 = 0x09;
 pub(crate) const DEVCTL_IDLE_POWER_OFF: u32 = 0x0a;
 pub(crate) const DEVCTL_M5_SCHED_RELEASE: u32 = 0x13;
 pub(crate) const DEVCTL_G17P_SCHED_RELEASE: u32 = 0x14;
@@ -35,22 +36,56 @@ pub(crate) const EVENT_TAG_TVB_GROW: u32 = 6;
 pub(crate) const EVENT_TAG_FAULT: u32 = 7;
 pub(crate) const EVENT_TAG_CTX_KILLED: u32 = 12;
 
-/// SKSM firmware event 7 (`EVENT_TAG_FAULT`), decoded as stock g17/fw/channels.rs decodes it
-/// for G17P firmware. Stock's other type-7 layout, the 25G83 channel error, belongs to the M4
-/// Pro firmware, which no supported part runs.
+/// The last engine a channel error names: 0 tiling, 1 fragment, 2 compute (stock
+/// g17/fw/channels.rs `Engine`).
+pub(crate) const ENGINE_COMPUTE: u32 = 2;
+
+/// SKSM firmware event 7 (`EVENT_TAG_FAULT`), decoded as stock g17/fw/channels.rs
+/// `EventRecord::decode_for` does: one layout, `[7, class, engine, qid, stamp]`, read two ways.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SksmEvent7 {
-    /// A compute command of queue `qid` faulted and stored no completion stamp; `stamp` is the
-    /// value (`stamp * 0x100` on the wire) it would have stored.
+    /// G17P (A18 Pro, 26A428): a compute command of queue `qid` faulted and stored no
+    /// completion stamp; `stamp` is the value (`stamp * 0x100` on the wire) it would have stored.
     ComputeFault { qid: u32, stamp: u32 },
+    /// M5: firmware stopped the command of physical queue `qid` on `engine` whose stamp would
+    /// be `stamp`, with an error of `class`, and keeps the queue's error state until the host
+    /// acknowledges it (`DEVCTL_CHANNEL_ERROR_ACK`). Stock reads tag 7 so for its 26B123-family
+    /// DevCtl firmware (graph 25G83); M5 27.2 is a 26B123 build with that DevCtl family
+    /// (`M5SchedulerStateRelease` 0x13, "M5 and 26B123 encoding"), while stock still consumes
+    /// M5's tag 7 unread, which leaves the queue stuck.
+    ChannelError {
+        class: u32,
+        engine: u32,
+        qid: u32,
+        stamp: u32,
+    },
     /// Any other layout: logged and consumed, never acted on.
     Unknown,
 }
 
-/// Decode event 7 from the words that follow its tag (stock `words[1..]`): the queue is
-/// `words[2]` (below 128) and the stamp `words[3]`, whose low byte must be zero.
-pub(crate) const fn decode_sksm_event7(words: &[u32]) -> SksmEvent7 {
-    if words.len() < 4 || words[2] >= 128 || (words[3] & 0xff) != 0 {
+/// 25G83 channel-error classes run from zero up to this bound.
+const CHANNEL_ERROR_CLASSES: u32 = 5;
+
+/// Decode event 7 from the words that follow its tag (stock `words[1..]`): the class is
+/// `words[0]`, the engine `words[1]`, the queue `words[2]` (below 128) and the stamp `words[3]`.
+/// G17P (`m5 == false`) reads stock's compute fault, whose stamp's low byte must be zero; M5
+/// reads the 25G83 channel error, with stock's bounds on class and engine.
+pub(crate) const fn decode_sksm_event7(words: &[u32], m5: bool) -> SksmEvent7 {
+    if words.len() < 4 || words[2] >= 128 {
+        return SksmEvent7::Unknown;
+    }
+    if m5 {
+        if words[0] >= CHANNEL_ERROR_CLASSES || words[1] > ENGINE_COMPUTE {
+            return SksmEvent7::Unknown;
+        }
+        return SksmEvent7::ChannelError {
+            class: words[0],
+            engine: words[1],
+            qid: words[2],
+            stamp: words[3],
+        };
+    }
+    if (words[3] & 0xff) != 0 {
         return SksmEvent7::Unknown;
     }
     SksmEvent7::ComputeFault {

@@ -1997,11 +1997,18 @@ mod tests {
             GFP_KERNEL,
         )
         .unwrap();
-        let (f1, _) = slot.push(1, true).unwrap();
+        let (f1, s1) = slot.push(1, true).unwrap();
         let (f2, s2) = slot.push(2, true).unwrap();
-        let (f3, _) = slot.push(3, true).unwrap();
-        /* Firmware reports the faulted command by the stamp it would have stored. */
-        assert_eq!(slot.fail_hardirq(s2, 1, EIO), 2);
+        let (f3, s3) = slot.push(3, true).unwrap();
+        /* Firmware reports the failed command by the stamp it would have stored. The command
+         * before it may still run (a tiling error under the previous fragment pass): nothing
+         * ends until that one's stamp arrives. */
+        assert!(slot.fail_entry(s2, EIO));
+        assert!(!shim::fence_is_signaled(f1.raw()));
+        assert!(!shim::fence_is_signaled(f2.raw()));
+        assert_eq!(slot.in_flight(), 3);
+        /* Its predecessor's stamp retires it, then the failed command ends with the error. */
+        assert_eq!(slot.retire_hardirq(s1, 1), 2);
         assert!(shim::fence_is_signaled(f1.raw()));
         assert!(shim::fence_is_signaled(f2.raw()));
         assert!(!shim::fence_is_signaled(f3.raw()));
@@ -2010,31 +2017,79 @@ mod tests {
             assert_eq!((*f1.raw()).error, 0);
             assert_eq!((*f2.raw()).error, EIO.to_errno());
         }
-        assert_eq!(slot.in_flight(), 1);
+        /* A later stamp still retires the work after it; an unknown stamp changes nothing. */
+        assert!(!slot.fail_entry(s3 + 1, EIO));
+        assert_eq!(slot.retire_hardirq(s3, 1), 1);
+        assert_eq!(slot.in_flight(), 0);
+        /* A failed entry keeps its error when everything is aborted. */
+        let (f4, s4) = slot.push(4, true).unwrap();
+        assert!(slot.fail_entry(s4, EIO));
+        assert!(shim::fence_is_signaled(f4.raw()));
+        // SAFETY: the fence is a live reference.
+        unsafe { assert_eq!((*f4.raw()).error, EIO.to_errno()) };
+        let (f5, s5) = slot.push(5, true).unwrap();
+        let (f6, _) = slot.push(6, true).unwrap();
+        assert!(slot.fail_entry(s5 + 1, EIO));
         slot.abort_all(ECANCELED);
+        // SAFETY: the fences are live references.
+        unsafe {
+            assert_eq!((*f5.raw()).error, ECANCELED.to_errno());
+            assert_eq!((*f6.raw()).error, EIO.to_errno());
+        }
     }
 
-    /// Mirrors stock g17/fw/channels.rs `a_compute_fault_names_its_queue_and_stamp` and
-    /// `an_unrecognized_type_7_layout_stays_unknown` (words after the tag).
+    /// Mirrors stock g17/fw/channels.rs `a_compute_fault_names_its_queue_and_stamp`,
+    /// `an_unrecognized_type_7_layout_stays_unknown` and
+    /// `v25g83_does_not_accept_an_unqualified_fault_witness` (words after the tag), with M5
+    /// reading the 25G83 channel error.
     #[test]
     fn test_sksm_event7_decode() {
         use abi::SksmEvent7;
+        let fault = [1, 2, 0x39, 0x300, 0xffff_fc00, 1];
         assert_eq!(
-            abi::decode_sksm_event7(&[1, 2, 0x39, 0x300, 0xffff_fc00, 1]),
+            abi::decode_sksm_event7(&fault, false),
             SksmEvent7::ComputeFault {
                 qid: 0x39,
                 stamp: 0x300
             }
         );
         assert_eq!(
-            abi::decode_sksm_event7(&[1, 2, 128, 0x300]),
+            abi::decode_sksm_event7(&fault, true),
+            SksmEvent7::ChannelError {
+                class: 1,
+                engine: abi::ENGINE_COMPUTE,
+                qid: 0x39,
+                stamp: 0x300
+            }
+        );
+        assert_eq!(
+            abi::decode_sksm_event7(&[0, 1, 46, 0x301], true),
+            SksmEvent7::ChannelError {
+                class: 0,
+                engine: 1, /* fragment */
+                qid: 46,
+                stamp: 0x301
+            }
+        );
+        for m5 in [false, true] {
+            assert_eq!(
+                abi::decode_sksm_event7(&[1, 2, 128, 0x300], m5),
+                SksmEvent7::Unknown
+            );
+            assert_eq!(abi::decode_sksm_event7(&[1, 2], m5), SksmEvent7::Unknown);
+        }
+        assert_eq!(
+            abi::decode_sksm_event7(&[1, 2, 9, 0x301], false),
             SksmEvent7::Unknown
         );
         assert_eq!(
-            abi::decode_sksm_event7(&[1, 2, 9, 0x301]),
+            abi::decode_sksm_event7(&[5, 0, 1, 0x301], true),
             SksmEvent7::Unknown
         );
-        assert_eq!(abi::decode_sksm_event7(&[1, 2]), SksmEvent7::Unknown);
+        assert_eq!(
+            abi::decode_sksm_event7(&[0, 3, 1, 0x301], true),
+            SksmEvent7::Unknown
+        );
     }
 
     fn render_target(

@@ -1617,7 +1617,11 @@ impl SksmComputeGraph {
             vm.asid,
             u32::MAX,
         );
-        g.fw.register_sksm_pblock(qid, (g.graph.cpu as usize) + SKSM_GRAPH_CURSORS_OFF);
+        g.fw.register_sksm_queue(
+            qid,
+            g.graph.gpu_va,
+            (g.graph.cpu as usize) + SKSM_GRAPH_CURSORS_OFF,
+        );
         g.last_reset_gen = g.fw.reset_generation();
         Ok(g)
     }
@@ -1823,7 +1827,7 @@ impl Drop for SksmComputeGraph {
         /* Before the pinned VM (whose status page the slot writes) and the stamp cell go. */
         self.fw.finish_slot(self.qid);
         self.unbind_pinned_vm();
-        self.fw.unregister_sksm_pblock(self.qid);
+        self.fw.unregister_sksm_queue(self.qid);
         self.fw.unmap_lower_ranges(&self.layout().lower_ranges());
     }
 }
@@ -2630,8 +2634,8 @@ impl SksmRenderGraph {
             vm.asid,
             ta_qid,
         );
-        fw.register_sksm_pblock(ta_qid, (g.queues.cpu as usize) + 0x9000);
-        fw.register_sksm_pblock(fs_qid, (g.queues.cpu as usize) + 0x9080);
+        fw.register_sksm_queue(ta_qid, g.ta_qva, (g.queues.cpu as usize) + 0x9000);
+        fw.register_sksm_queue(fs_qid, g.fs_qva, (g.queues.cpu as usize) + 0x9080);
         g.last_reset_gen = fw.reset_generation();
         Ok(g)
     }
@@ -2813,8 +2817,8 @@ impl Drop for SksmRenderGraph {
         /* Before the pinned VM (whose status page the slot writes) and the stamp cell go. */
         self.fw.finish_slot(self.fs_qid);
         self.unbind_pinned_vm();
-        self.fw.unregister_sksm_pblock(self.ta_qid);
-        self.fw.unregister_sksm_pblock(self.fs_qid);
+        self.fw.unregister_sksm_queue(self.ta_qid);
+        self.fw.unregister_sksm_queue(self.fs_qid);
         self.fw.unmap_lower_ranges(&self.lower_ranges());
         /* The objects then remove their own lower aliases, and `_qids` frees the QIDs last. */
     }

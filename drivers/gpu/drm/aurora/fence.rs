@@ -100,6 +100,8 @@ struct StampEntry {
     user_seq: u64,
     fence: Option<Fence>,
     is_compute: bool,
+    /// Firmware reported this command failed and stores no stamp for it (`fail_entry`).
+    failed: Option<Error>,
     progress_ptr: *mut uapi::drm_aurora_queue_progress,
     timestamps: Option<KVec<TimestampWrite>>,
 }
@@ -111,6 +113,7 @@ impl StampEntry {
             user_seq: 0,
             fence: None,
             is_compute: false,
+            failed: None,
             progress_ptr: core::ptr::null_mut(),
             timestamps: None,
         }
@@ -294,6 +297,7 @@ impl StampSlot {
                 user_seq,
                 fence: Some(fence.clone()),
                 is_compute,
+                failed: None,
                 progress_ptr,
                 timestamps,
             },
@@ -378,44 +382,76 @@ impl StampSlot {
     /// Retire every pending entry up to the 24-bit hardware stamp `hw_stamp` (`raw / 0x100`),
     /// in any context. Returns the number of fences retired.
     pub(crate) fn retire_hardirq(&self, hw_stamp: u64, gpu_ts: u64) -> u32 {
-        self.retire_to(hw_stamp, gpu_ts, None)
+        self.retire_to(Some(hw_stamp), gpu_ts)
     }
 
-    /// Like `retire_hardirq`, but the entry `hw_stamp` names failed with `err` (firmware reports
-    /// a faulted command by the stamp it would have stored): earlier entries retire as done.
-    pub(crate) fn fail_hardirq(&self, hw_stamp: u64, gpu_ts: u64, err: Error) -> u32 {
-        self.retire_to(hw_stamp, gpu_ts, Some(err))
+    /// The command whose 24-bit hardware stamp would be `hw_stamp` failed with `err`: firmware
+    /// stores no stamp for it (stock g17/fw/channels.rs `ComputeFault`/`ChannelError`). Its fence
+    /// ends with `err` once every earlier entry has retired, now or when their stamps arrive;
+    /// nothing earlier is retired here, as it may still run (a tiling error while the previous
+    /// fragment pass runs). Any context. Returns whether the command was pending.
+    pub(crate) fn fail_entry(&self, hw_stamp: u64, err: Error) -> bool {
+        {
+            let mut g = self.inner.lock();
+            let delta = (hw_stamp as u32).wrapping_sub(g.retired_stamp as u32) & 0x00ff_ffff;
+            if delta == 0 || delta >= 0x0080_0000 {
+                return false;
+            }
+            let target = g.retired_stamp.wrapping_add(u64::from(delta));
+            let mut i = g.tail;
+            loop {
+                if i == g.head {
+                    return false;
+                }
+                let idx = i & STAMP_RING_MASK;
+                if g.ring[idx].stamp_value == target {
+                    g.ring[idx].failed = Some(err);
+                    break;
+                }
+                i = i.wrapping_add(1);
+            }
+        }
+        self.retire_to(None, 0);
+        true
     }
 
-    fn retire_to(&self, hw_stamp: u64, gpu_ts: u64, fail_last: Option<Error>) -> u32 {
+    fn retire_to(&self, hw_stamp: Option<u64>, gpu_ts: u64) -> u32 {
         let mut retired = 0u32;
         let mut to_signal: [Option<Fence>; STAMP_RING_SIZE] = [const { None }; STAMP_RING_SIZE];
-        let mut failed: Option<Fence> = None;
 
         {
             let mut g = self.inner.lock();
             /* Extend 24-bit hardware stamp (`raw / 0x100`) monotonically across wraps. */
-            let delta = (hw_stamp as u32).wrapping_sub(g.retired_stamp as u32) & 0x00ff_ffff;
-            if delta == 0 || delta >= 0x0080_0000 {
-                return 0;
+            if let Some(hw) = hw_stamp {
+                let delta = (hw as u32).wrapping_sub(g.retired_stamp as u32) & 0x00ff_ffff;
+                if delta != 0 && delta < 0x0080_0000 {
+                    g.retired_stamp = g.retired_stamp.wrapping_add(u64::from(delta));
+                }
             }
-            g.retired_stamp = g.retired_stamp.wrapping_add(u64::from(delta));
-            let retired_val = g.retired_stamp;
             let prog = g.progress_ptr;
 
+            /* In order: an entry retires once its stamp was reached, or, failed, once every
+             * entry before it retired. */
             while g.tail != g.head {
                 let idx = g.tail & STAMP_RING_MASK;
-                if g.ring[idx].stamp_value > retired_val {
+                let failed = g.ring[idx].failed.take();
+                let stamp = g.ring[idx].stamp_value;
+                if failed.is_none() && stamp > g.retired_stamp {
                     break;
+                }
+                if stamp > g.retired_stamp {
+                    g.retired_stamp = stamp;
                 }
                 let seq = g.ring[idx].user_seq;
                 let is_cl = g.ring[idx].is_compute;
                 let entry_prog = g.ring[idx].progress_ptr;
                 g.ring[idx].progress_ptr = core::ptr::null_mut();
                 if let Some(ts_list) = g.ring[idx].timestamps.take() {
-                    let ts_val = if gpu_ts != 0 { gpu_ts } else { 1 };
-                    for tw in ts_list.iter() {
-                        tw.write_hardirq(ts_val);
+                    if failed.is_none() {
+                        let ts_val = if gpu_ts != 0 { gpu_ts } else { 1 };
+                        for tw in ts_list.iter() {
+                            tw.write_hardirq(ts_val);
+                        }
                     }
                     if g.retired_ts_len < STAMP_RING_SIZE {
                         let ridx = g.retired_ts_len;
@@ -426,11 +462,11 @@ impl StampSlot {
                         g.ring[idx].timestamps = Some(ts_list);
                     }
                 }
-                if fail_last.is_some() && g.ring[idx].stamp_value == retired_val {
-                    failed = g.ring[idx].fence.take();
-                } else {
-                    to_signal[retired as usize] = g.ring[idx].fence.take();
+                let fence = g.ring[idx].fence.take();
+                if let (Some(f), Some(err)) = (fence.as_ref(), failed) {
+                    f.set_error(err);
                 }
+                to_signal[retired as usize] = fence;
                 g.tail = g.tail.wrapping_add(1);
                 retired += 1;
 
@@ -471,10 +507,6 @@ impl StampSlot {
                 fence.signal();
             }
         }
-        if let (Some(fence), Some(err)) = (failed, fail_last) {
-            fence.set_error(err);
-            fence.signal();
-        }
         retired
     }
 
@@ -494,14 +526,18 @@ impl StampSlot {
                         g.ring[idx].timestamps = Some(ts_list);
                     }
                 }
-                to_signal[count] = g.ring[idx].fence.take();
+                /* A command firmware reported failed keeps its own error. */
+                let e = g.ring[idx].failed.take().unwrap_or(err);
+                if let Some(f) = g.ring[idx].fence.take() {
+                    f.set_error(e);
+                    to_signal[count] = Some(f);
+                }
                 g.tail = g.tail.wrapping_add(1);
                 count += 1;
             }
         }
         for f in to_signal[..count].iter_mut() {
             if let Some(fence) = f.take() {
-                fence.set_error(err);
                 fence.signal();
             }
         }

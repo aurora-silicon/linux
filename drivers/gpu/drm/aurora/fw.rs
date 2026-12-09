@@ -411,6 +411,22 @@ struct TvbGrowQueue {
     tail: usize,
 }
 
+/// A `ChannelErrorAck` to post (stock g17/fw/channels.rs): the engine, the queue record the
+/// firmware runs it from, and the stamp the event named.
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
+struct ChannelAck {
+    engine: u32,
+    queue_va: u64,
+    stamp: u32,
+}
+
+/// Channel errors (M5 event 7) not yet acknowledged, oldest first.
+struct ChannelAcks {
+    ring: [ChannelAck; 16],
+    head: usize,
+    tail: usize,
+}
+
 struct SksmRenderGraphPool {
     in_use: u32,
     graphs: IdlePool<KBox<crate::queue::SksmRenderGraph>, SKSM_RENDER_GRAPH_SLOTS>,
@@ -754,6 +770,7 @@ extern "C" fn sksm_event_work_cb(ctx: *mut c_void) {
     }
     // SAFETY: `ctx` is `&Firmware` and `shutdown()` disables this work before `Firmware` drops.
     let fw = unsafe { &*(ctx.cast::<Firmware>()) };
+    fw.post_channel_error_acks();
     fw.run_sksm_tvb_grow();
     fw.reclaim_quarantined_sksm();
 }
@@ -1050,6 +1067,8 @@ pub(crate) struct Firmware {
     sksm_shrink_work: AtomicU64,
     sksm_pb_token: AtomicU64,
     sksm_pblock_cpu: [AtomicU64; MAX_QIDS as usize],
+    /// The QueueRecord firmware runs each SKSM QID from, named by a `ChannelErrorAck`.
+    sksm_queue_va: [AtomicU64; MAX_QIDS as usize],
 
     #[pin]
     init_store: Mutex<Option<OwnedInitData>>,
@@ -1095,6 +1114,12 @@ pub(crate) struct Firmware {
     qid_ts: [AtomicU64; MAX_QIDS as usize],
     #[pin]
     killed_cookies: SpinLockIrq<KilledCookies>,
+    #[pin]
+    channel_acks: SpinLockIrq<ChannelAcks>,
+    /// Serializes posting `channel_acks`, so an ack taken off the queue is posted before anyone
+    /// else finds the queue empty (`post_channel_error_acks`).
+    #[pin]
+    channel_ack_post: Mutex<()>,
     /// Set once the first SKSM event 7 of this boot is logged in full.
     event7_logged: AtomicBool,
     #[pin]
@@ -1205,6 +1230,7 @@ impl Firmware {
                 sksm_shrink_work: AtomicU64::new(0),
                 sksm_pb_token: AtomicU64::new(1),
                 sksm_pblock_cpu: [const { AtomicU64::new(0) }; MAX_QIDS as usize],
+                sksm_queue_va: [const { AtomicU64::new(0) }; MAX_QIDS as usize],
                 init_store <- new_mutex!(None),
                 classic_boot_graph <- new_mutex!(None),
                 classic_comp_pool <- new_mutex!(None),
@@ -1266,6 +1292,12 @@ impl Firmware {
                     ring: [0u64; 64],
                     head: 0,
                 }),
+                channel_acks <- new_spinlock_irq!(ChannelAcks {
+                    ring: [ChannelAck::default(); 16],
+                    head: 0,
+                    tail: 0,
+                }),
+                channel_ack_post <- new_mutex!(()),
                 event7_logged: AtomicBool::new(false),
                 slots <- new_spinlock_irq!([const { None }; MAX_QIDS as usize]),
                 event_lock <- new_spinlock_irq!(()),
@@ -2506,10 +2538,12 @@ impl Firmware {
     }
 
     /// SKSM firmware event 7 (`abi::decode_sksm_event7`). The first one of a boot is logged in
-    /// full, outside any rate limit: its payload is the evidence for this event on M5, where
-    /// stock consumes it unread. A validated compute fault blames only the named queue: its VM is
-    /// marked faulted, earlier work retires as done and the faulted command fails with EIO (stock
-    /// G17P marks it guilty). It never takes the device down.
+    /// full, outside any rate limit. A compute command it names fails with EIO and its VM is
+    /// marked faulted, once the work before it retired (`StampSlot::fail_entry`); it never takes
+    /// the device down. G17P reports a compute fault (stock g17/event.rs `ComputeFault`); M5 a
+    /// channel error, which firmware keeps the queue stopped for until the host acknowledges it,
+    /// so a `ChannelErrorAck` is queued as stock does for its channel errors (g17/event.rs
+    /// `ChannelError`, g17/runtime/render/grow.rs `queue_channel_error`).
     fn sksm_event7_hardirq(&self, words: &[u32; 17], gpu_ts: u64) {
         self.fault_count.fetch_add(1, Ordering::Relaxed);
         let first = !self.event7_logged.swap(true, Ordering::AcqRel);
@@ -2525,19 +2559,218 @@ impl Firmware {
                 w[13], w[14], w[15], w[16],
             );
         }
-        if let abi::SksmEvent7::ComputeFault { qid, stamp } = abi::decode_sksm_event7(words) {
+        let (qid, stamp, engine) = match abi::decode_sksm_event7(words, self.spec.is_m5_family()) {
+            abi::SksmEvent7::ComputeFault { qid, stamp } => (qid, stamp, None),
+            abi::SksmEvent7::ChannelError {
+                engine, qid, stamp, ..
+            } => (qid, stamp, Some(engine)),
+            abi::SksmEvent7::Unknown => return,
+        };
+        /* Stock fails a command only on a compute queue (g17/runtime/events.rs:108-116, the
+         * channel error's `compute_fault` only for the compute engine, g17/event.rs:89-97). */
+        let compute = (SKSM_COMP_QID_BASE..SKSM_COMP_QID_BASE + SKSM_COMP_GRAPH_SLOTS as u32)
+            .contains(&qid)
+            && engine.is_none_or(|e| e == abi::ENGINE_COMPUTE);
+        if compute {
             let slots = self.slots.lock();
             if let Some(ent) = slots[qid as usize].as_ref() {
-                ent.slot.note_fault_hardirq(
-                    kernel::uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT,
-                    0,
-                    0,
-                    0,
-                    self.reset_generation(),
-                );
-                ent.slot.fail_hardirq(u64::from(stamp / 0x100), gpu_ts, EIO);
+                /* Work the stamp cell shows finished retires first; the named command fails
+                 * only if it is one this queue has pending, and only then is its VM faulted. */
+                // SAFETY: as in `retire_qid_hardirq`.
+                let hw_stamp = unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) };
+                ent.slot.retire_hardirq(hw_stamp, gpu_ts);
+                if ent.slot.fail_entry(u64::from(stamp / 0x100), EIO) {
+                    ent.slot.note_fault_hardirq(
+                        kernel::uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT,
+                        0,
+                        0,
+                        0,
+                        self.reset_generation(),
+                    );
+                }
             }
         }
+        /* M5: the acknowledgement follows the lead's steer, not stock, which consumes M5's
+         * tag 7 unread (g17/fw/channels.rs:188-196); stock acknowledges channel errors of every
+         * engine on its 26B123-family firmware. */
+        let Some(engine) = engine else {
+            return;
+        };
+        let queue_va = self.sksm_queue_va[qid as usize].load(Ordering::Acquire);
+        if queue_va == 0 {
+            /* Stock logs an error of a queue no longer bound and acknowledges nothing. */
+            return;
+        }
+        let ack = ChannelAck {
+            engine,
+            queue_va,
+            stamp,
+        };
+        {
+            let mut q = self.channel_acks.lock();
+            let mut i = q.tail;
+            while i != q.head {
+                if q.ring[i] == ack {
+                    return;
+                }
+                i = (i + 1) % q.ring.len();
+            }
+            let next = (q.head + 1) % q.ring.len();
+            if next == q.tail {
+                drop(q);
+                pr_warn!("drm_aurora: channel error acknowledgements full, dropping one\n");
+                return;
+            }
+            let h = q.head;
+            q.ring[h] = ack;
+            q.head = next;
+        }
+        let w = self.sksm_event_work.load(Ordering::Acquire) as usize as *mut shim::WorkCtx;
+        let _ = shim::work_queue(w);
+    }
+
+    /// Post every queued `ChannelErrorAck` (`DEVCTL_CHANNEL_ERROR_ACK`, M5 event 7) on the
+    /// primary DevCtl ring, oldest first; firmware releases the named queue's error state when
+    /// it consumes one (stock g17/runtime/render/grow.rs `flush_channel_errors`). Runs from the
+    /// DevCtl work, and before a queue's graphs are released or killed, so an acknowledgement
+    /// always precedes the release of its queue on the ring.
+    pub(crate) fn post_channel_error_acks(&self) {
+        let _post = self.channel_ack_post.lock();
+        loop {
+            let ack = {
+                let mut q = self.channel_acks.lock();
+                if q.head == q.tail {
+                    return;
+                }
+                let a = q.ring[q.tail];
+                q.tail = (q.tail + 1) % q.ring.len();
+                a
+            };
+            let posted = self.sksm_devctl_post_waiting(true, |r| {
+                put_u32(r, 0x00, abi::DEVCTL_CHANNEL_ERROR_ACK);
+                put_u32(r, 0x04, ack.engine);
+                put_u64(r, 0x08, ack.queue_va);
+                put_u64(r, 0x10, u64::from(ack.stamp));
+            });
+            if !self.raw_dev.is_null() {
+                // SAFETY: `raw_dev` is live for `Firmware` lifetime.
+                let dev: &kernel::device::Device =
+                    unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                dev_warn!(
+                    dev,
+                    "channel error engine={} queue={:#x} stamp={:#x}: ack {}\n",
+                    ack.engine,
+                    ack.queue_va,
+                    ack.stamp,
+                    if posted.is_ok() {
+                        "posted"
+                    } else {
+                        "not posted"
+                    },
+                );
+            }
+        }
+    }
+
+    /// Post one record on the primary SKSM DevCtl ring and ring its doorbell. `fill` writes the
+    /// record, zeroed first. `asserts_power` counts it toward `POWER_ASSERT_TALLY`: every opcode
+    /// but `FreeListRelease` and `M5SchedulerStateRelease` (stock g17/fw/channels.rs
+    /// `DeviceControlOp::asserts_gpu_power`). A full ring is refused with EBUSY, never
+    /// overwritten (stock `Rings::publish_control`). Returns the producer after the record:
+    /// firmware has consumed it once its consumer passed that.
+    fn sksm_devctl_post(&self, asserts_power: bool, fill: impl FnOnce(&mut [u8])) -> Result<u32> {
+        if !self.is_healthy() {
+            return Err(EIO);
+        }
+        let rtk = self.rtk_pri.load(Ordering::Acquire) as *mut bindings::apple_rtkit;
+        let (ctrl_st, ring) = {
+            let store = self.init_store.lock();
+            let owned = store.as_ref().ok_or(ENODEV)?;
+            (owned.data.pri_ctrl_state, owned.data.pri_devctl_ring)
+        };
+        if rtk.is_null() || ctrl_st.is_null() || ring.is_null() {
+            return Err(ENODEV);
+        }
+        let next = {
+            let mut tx = self.sksm_tx.lock();
+            let prod = tx.devctl_prod & 0xff;
+            shim::flush_inval_range(ctrl_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
+            // SAFETY: `ctrl_st` is a valid device-lifetime `FwRingState`.
+            let cons =
+                unsafe { u32::from_le(core::ptr::read_volatile(&raw const (*ctrl_st).consumer)) };
+            let next = (prod + 1) & 0xff;
+            if next == cons & 0xff {
+                return Err(EBUSY);
+            }
+            // SAFETY: `ring` has 256 0x40-byte `FwDevctlRec` slots; `prod < 256`.
+            unsafe {
+                let rec = ring.add(prod as usize).cast::<u8>();
+                let slice =
+                    core::slice::from_raw_parts_mut(rec, core::mem::size_of::<FwDevctlRec>());
+                slice.fill(0);
+                fill(slice);
+                shim::clean_range(rec, core::mem::size_of::<FwDevctlRec>());
+                if asserts_power {
+                    self.inc_sksm_power_assert_tally();
+                }
+                shim::dsb_sy();
+                tx.devctl_prod = next;
+                core::ptr::write_volatile(&raw mut (*ctrl_st).producer, next.to_le());
+                shim::clean_range(ctrl_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
+                shim::dsb_sy();
+            }
+            next
+        };
+        // SAFETY: `rtk` is live.
+        to_result(unsafe {
+            bindings::apple_rtkit_send_message(
+                rtk,
+                regs::EP_DOORBELL,
+                CLASSIC_DEVCTL_DB,
+                core::ptr::null_mut(),
+                false,
+            )
+        })?;
+        Ok(next)
+    }
+
+    /// `sksm_devctl_post`, waiting out a full ring as `sksm_context_kill` waits for its record:
+    /// up to 200 ms while firmware stays healthy. Only for posts from task context outside the
+    /// kick gate.
+    fn sksm_devctl_post_waiting(
+        &self,
+        asserts_power: bool,
+        fill: impl Fn(&mut [u8]),
+    ) -> Result<u32> {
+        let mut polls = 0u32;
+        loop {
+            match self.sksm_devctl_post(asserts_power, &fill) {
+                Err(e) if e == EBUSY && polls < 4000 => {
+                    polls += 1;
+                    fsleep(Delta::from_micros(50));
+                }
+                r => return r,
+            }
+        }
+    }
+
+    /// Whether firmware consumed the DevCtl record `sksm_devctl_post` returned `next` for.
+    fn sksm_devctl_consumed(&self, next: u32) -> bool {
+        let ctrl_st = {
+            let store = self.init_store.lock();
+            match store.as_ref() {
+                Some(owned) => owned.data.pri_ctrl_state,
+                None => return false,
+            }
+        };
+        if ctrl_st.is_null() {
+            return false;
+        }
+        shim::flush_inval_range(ctrl_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
+        // SAFETY: `ctrl_st` is a valid device-lifetime `FwRingState`.
+        let cons =
+            unsafe { u32::from_le(core::ptr::read_volatile(&raw const (*ctrl_st).consumer)) };
+        (cons.wrapping_sub(next) & 0xff) < 128
     }
 
     pub(crate) fn allow_fw_event_log(&self) -> bool {
@@ -3583,24 +3816,6 @@ impl Firmware {
     /// Primary DevCtl so firmware cleanly performs a partial render instead of
     /// stalling TA forever waiting for host growth.
     fn run_sksm_tvb_grow(&self) {
-        if !self.is_healthy() {
-            return;
-        }
-        let rtk = self.rtk_pri.load(Ordering::Acquire) as *mut bindings::apple_rtkit;
-        if rtk.is_null() {
-            return;
-        }
-        let (ctrl_st, ring) = {
-            let store = self.init_store.lock();
-            match store.as_ref() {
-                Some(owned) => (owned.data.pri_ctrl_state, owned.data.pri_devctl_ring),
-                None => return,
-            }
-        };
-        if ctrl_st.is_null() || ring.is_null() {
-            return;
-        }
-
         loop {
             if !self.is_healthy() {
                 break;
@@ -3614,47 +3829,16 @@ impl Firmware {
                 q.tail = (q.tail + 1) & 31;
                 q.ring[idx]
             };
-
-            {
-                let mut tx = self.sksm_tx.lock();
-                let prod = tx.devctl_prod & 0xff;
-                // SAFETY: `ring` has 256 0x40-byte `FwDevctlRec` slots.
-                unsafe {
-                    let rec = ring.add(prod as usize).cast::<u8>();
-                    let slice =
-                        core::slice::from_raw_parts_mut(rec, core::mem::size_of::<FwDevctlRec>());
-                    slice.fill(0);
-                    put_u32(slice, 0x00, abi::DEVCTL_TVB_GROW_REPLY);
-                    put_u32(slice, 0x04, 0); /* grew = 0 -> clean partial render */
-                    put_u32(slice, 0x08, req.buffer_slot);
-                    put_u32(slice, 0x0c, req.vm_slot as u32);
-                    put_u32(slice, 0x10, req.counter);
-                    put_u32(slice, 0x14, req.subpipe);
-                    put_u64(slice, 0x18, req.halt_count);
-                    shim::clean_range(rec, core::mem::size_of::<FwDevctlRec>());
-
-                    /* `TvbGrowReply` (0x08) counts toward `POWER_ASSERT_TALLY`. */
-                    self.inc_sksm_power_assert_tally();
-                    shim::dsb_sy();
-
-                    let next = (prod + 1) & 0xff;
-                    tx.devctl_prod = next;
-                    core::ptr::write_volatile(&raw mut (*ctrl_st).producer, next.to_le());
-                    shim::clean_range(ctrl_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
-                    shim::dsb_sy();
-                }
-            }
-
-            // SAFETY: `rtk` is live.
-            let _ = unsafe {
-                bindings::apple_rtkit_send_message(
-                    rtk,
-                    regs::EP_DOORBELL,
-                    CLASSIC_DEVCTL_DB,
-                    core::ptr::null_mut(),
-                    false,
-                )
-            };
+            /* `TvbGrowReply` (0x08) counts toward `POWER_ASSERT_TALLY`. */
+            let _ = self.sksm_devctl_post_waiting(true, |r| {
+                put_u32(r, 0x00, abi::DEVCTL_TVB_GROW_REPLY);
+                put_u32(r, 0x04, 0); /* grew = 0 -> clean partial render */
+                put_u32(r, 0x08, req.buffer_slot);
+                put_u32(r, 0x0c, req.vm_slot as u32);
+                put_u32(r, 0x10, req.counter);
+                put_u32(r, 0x14, req.subpipe);
+                put_u64(r, 0x18, req.halt_count);
+            });
         }
     }
 
@@ -3665,6 +3849,8 @@ impl Firmware {
         if !self.is_healthy() || sched_cpu.is_null() || sched_va == 0 {
             return false;
         }
+        /* An acknowledgement of a channel error of this queue goes first. */
+        self.post_channel_error_acks();
         let rtk = self.rtk_pri.load(Ordering::Acquire) as *mut bindings::apple_rtkit;
         if rtk.is_null() {
             return false;
@@ -3839,74 +4025,23 @@ impl Firmware {
     /// Ask firmware to stop an undrained SKSM context (`ContextKill = 0x29`) on teardown
     /// so abandoned hung queues do not accumulate live scheduler state on RTKit.
     pub(crate) fn sksm_context_kill(&self, sched_va: u64, cookie: u64) -> bool {
-        if !self.is_healthy() || sched_va == 0 || cookie == 0 {
+        if sched_va == 0 || cookie == 0 {
             return false;
         }
-        let rtk = self.rtk_pri.load(Ordering::Acquire) as *mut bindings::apple_rtkit;
-        if rtk.is_null() {
+        /* An acknowledgement of a channel error of these queues goes first. */
+        self.post_channel_error_acks();
+        let Ok(next) = self.sksm_devctl_post_waiting(true, |r| {
+            put_u32(r, 0x00, abi::DEVCTL_CONTEXT_KILL);
+            put_u64(r, 0x04, sched_va);
+            put_u64(r, 0x0c, cookie);
+        }) else {
             return false;
-        }
-        let (ctrl_st, ring) = {
-            let store = self.init_store.lock();
-            match store.as_ref() {
-                Some(owned) => (owned.data.pri_ctrl_state, owned.data.pri_devctl_ring),
-                None => return false,
-            }
         };
-        if ctrl_st.is_null() || ring.is_null() {
-            return false;
-        }
-
-        let next = {
-            let mut tx = self.sksm_tx.lock();
-            let prod = tx.devctl_prod & 0xff;
-            // SAFETY: `ring` has 256 0x40-byte `FwDevctlRec` slots.
-            unsafe {
-                let rec = ring.add(prod as usize).cast::<u8>();
-                let slice =
-                    core::slice::from_raw_parts_mut(rec, core::mem::size_of::<FwDevctlRec>());
-                slice.fill(0);
-                put_u32(slice, 0x00, abi::DEVCTL_CONTEXT_KILL);
-                put_u64(slice, 0x04, sched_va);
-                put_u64(slice, 0x0c, cookie);
-                shim::clean_range(rec, core::mem::size_of::<FwDevctlRec>());
-
-                /* `ContextKill` (0x29) asserts GPU power and increments `POWER_ASSERT_TALLY`. */
-                self.inc_sksm_power_assert_tally();
-                shim::dsb_sy();
-
-                let n = (prod + 1) & 0xff;
-                tx.devctl_prod = n;
-                core::ptr::write_volatile(&raw mut (*ctrl_st).producer, n.to_le());
-                shim::clean_range(ctrl_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
-                shim::dsb_sy();
-                n
-            }
-        };
-
-        // SAFETY: `rtk` is live.
-        if unsafe {
-            bindings::apple_rtkit_send_message(
-                rtk,
-                regs::EP_DOORBELL,
-                CLASSIC_DEVCTL_DB,
-                core::ptr::null_mut(),
-                false,
-            )
-        } != 0
-        {
-            return false;
-        }
-
         for _ in 0..4000 {
             if !self.is_healthy() {
                 return false;
             }
-            shim::flush_inval_range(ctrl_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
-            // SAFETY: `ctrl_st` is a valid device-lifetime `FwRingState`.
-            let cons =
-                unsafe { u32::from_le(core::ptr::read_volatile(&raw const (*ctrl_st).consumer)) };
-            if (cons.wrapping_sub(next) & 0xff) < 128 {
+            if self.sksm_devctl_consumed(next) {
                 return true;
             }
             fsleep(Delta::from_micros(50));
@@ -4120,18 +4255,21 @@ impl Firmware {
         }
     }
 
-    /// Register a retained SKSM queue's 0x80-byte `PointerBlock` CPU address for `qid`
-    /// so `phase 1 -> 2` recovery can publish `recovery_target (+0x50) = producer (+0x40)`.
-    pub(crate) fn register_sksm_pblock(&self, qid: u32, pblock_cpu: usize) {
+    /// Register a retained SKSM queue of `qid`: its QueueRecord's GPU VA (named by a
+    /// `ChannelErrorAck`) and its 0x80-byte `PointerBlock` CPU address, so `phase 1 -> 2` recovery
+    /// can publish `recovery_target (+0x50) = producer (+0x40)`.
+    pub(crate) fn register_sksm_queue(&self, qid: u32, queue_va: u64, pblock_cpu: usize) {
         if qid < MAX_QIDS {
+            self.sksm_queue_va[qid as usize].store(queue_va, Ordering::Release);
             self.sksm_pblock_cpu[qid as usize].store(pblock_cpu as u64, Ordering::Release);
         }
     }
 
-    /// Clear a SKSM queue's `PointerBlock` pointer on final device teardown.
-    pub(crate) fn unregister_sksm_pblock(&self, qid: u32) {
+    /// Forget a SKSM queue of `qid` once its retained set is freed.
+    pub(crate) fn unregister_sksm_queue(&self, qid: u32) {
         if qid < MAX_QIDS {
             self.sksm_pblock_cpu[qid as usize].store(0, Ordering::Release);
+            self.sksm_queue_va[qid as usize].store(0, Ordering::Release);
         }
     }
 
