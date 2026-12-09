@@ -380,12 +380,12 @@ int asahi_g17_power_raise(struct device *dev, u32 saved)
 }
 
 /*
- * Automatic power management back on with the idle automatic state (0), once the firmware
- * is back. For firmware-managed idle power-off the wake raises the domain as the boot does
- * (automatic state 0, automatic PM off) and only turns automatic PM on here, as the boot
- * does after READY. The gated flags are write-one-to-clear, so they are written as 0.
+ * The automatic state (bits 27:24) alone, with the firmware back up. For firmware-managed
+ * idle power-off: the wake replays the word saved while busy (automatic state active), and
+ * the restarted firmware only raises the automatic state for work, so the domain would never
+ * gate again. This puts back the state the boot leaves before the firmware owns the domain.
  */
-int asahi_g17_power_auto_idle(struct device *dev)
+int asahi_g17_power_auto_state(struct device *dev, u32 ps_auto)
 {
 	struct regmap *regmap;
 	u32 offset, val;
@@ -394,10 +394,10 @@ int asahi_g17_power_auto_idle(struct device *dev)
 	ret = asahi_g17_ps(dev, &regmap, &offset);
 	if (ret)
 		return ret;
-	ret = regmap_update_bits(regmap, offset, PS_AUTO_ENABLE | PS_AUTO | PS_FLAGS,
-				 PS_AUTO_ENABLE);
+	ret = regmap_update_bits(regmap, offset, PS_AUTO, FIELD_PREP(PS_AUTO, ps_auto & 0xf));
 	if (!ret && !regmap_read(regmap, offset, &val))
-		dev_info(dev, "GPU domain automatic PM back after the wake: %#x\n", val);
+		dev_info(dev, "GPU domain automatic state %u after the wake: %#x\n",
+			 ps_auto & 0xf, val);
 	return ret;
 }
 
