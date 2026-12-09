@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Every laptop with built-in AOP microphones gates them on its display's indicator.
+
+Compiles each Apple board DTS listed in the Makefile. For every board whose
+root says chassis-type = "laptop" and that enables an AOP audio node, the node
+must carry apple,hpai-indicator (the microphone array), and
+apple,lpai-indicator (the low-power microphone) unless the AOP generation has
+no low-power capture PCM (T6050, T8142, T8152). A missing property leaves that
+microphone ungated.
+"""
+
+import argparse
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+DTS = "arch/arm64/boot/dts/apple"
+AUDIO = re.compile(r"apple,t\d+-aop-audio")
+# AOP generations without a low-power capture PCM: no lpai gate to describe.
+NO_LPAI = ("apple,t6050-aop-audio", "apple,t8142-aop-audio", "apple,t8152-aop-audio")
+
+
+def boards(tree):
+    text = (tree / DTS / "Makefile").read_text(encoding="utf-8")
+    return sorted(set(re.findall(r"^dtb-\$\(CONFIG_ARCH_APPLE\)\s*\+=\s*(\S+)\.dtb", text, re.M)))
+
+
+def compile_dtb(tree, output, dtc, board, mutation):
+    source = tree / DTS / f"{board}.dts"
+    text = subprocess.check_output([
+        "cpp", "-nostdinc", "-undef", "-D__DTS__",
+        "-I", str(tree / "scripts/dtc/include-prefixes"),
+        "-x", "assembler-with-cpp", str(source),
+    ]).decode("utf-8")
+    if mutation == "drop-hpai" and board == "t8112-j413":
+        text += "\n&aop_audio { /delete-property/ apple,hpai-indicator; };\n"
+    elif mutation == "drop-lpai" and board == "t6040-j616s":
+        text += "\n&aop_audio { /delete-property/ apple,lpai-indicator; };\n"
+    dtb = output / f"{board}.dtb"
+    subprocess.run([dtc, "-q", "-I", "dts", "-O", "dtb", "-o", str(dtb)],
+                   input=text.encode("utf-8"), check=True)
+    return subprocess.check_output([dtc, "-q", "-I", "dtb", "-O", "dts", str(dtb)]).decode("utf-8")
+
+
+def nodes(dts):
+    """(path, body) for every node, body without its child nodes."""
+    stack, out = [], []
+    bodies = []
+    for line in dts.splitlines():
+        s = line.strip()
+        m = re.match(r"^([^\s{}]+)\s*\{$", s)
+        if m:
+            name = m.group(1)
+            stack.append("" if name == "/" else name)
+            bodies.append([])
+        elif s == "};":
+            path = "/".join(stack) or "/"
+            out.append((path if path.startswith("/") else "/" + path, "\n".join(bodies.pop())))
+            stack.pop()
+        elif bodies:
+            bodies[-1].append(s)
+    return out
+
+
+def prop(body, name):
+    m = re.search(rf"^{re.escape(name)}(?:\s*=\s*(.*));$", body, re.M)
+    return None if m is None else (m.group(1) or "")
+
+
+def check(board, dts):
+    found = nodes(dts)
+    root = next(body for path, body in found if path == "/")
+    if prop(root, "chassis-type") != '"laptop"':
+        return None
+    audio = []
+    for path, body in found:
+        compatible = prop(body, "compatible") or ""
+        status = prop(body, "status")
+        if AUDIO.search(compatible) and status in (None, '"okay"', '"ok"'):
+            audio.append((path, body, compatible))
+    if not audio:
+        return None
+    problems = []
+    for path, body, compatible in audio:
+        if prop(body, "apple,hpai-indicator") is None:
+            problems.append(f"{board}: {path} lacks apple,hpai-indicator (array ungated)")
+        needs_lpai = not any(c in compatible for c in NO_LPAI)
+        if needs_lpai and prop(body, "apple,lpai-indicator") is None:
+            problems.append(f"{board}: {path} lacks apple,lpai-indicator (low-power mic ungated)")
+    return problems
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tree", type=Path, default=ROOT)
+    parser.add_argument("--dtc", required=True)
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--mutation", choices=("drop-hpai", "drop-lpai"))
+    args = parser.parse_args()
+    args.output.mkdir(parents=True, exist_ok=True)
+    tree = args.tree.resolve()
+
+    problems, checked = [], 0
+    for board in boards(tree):
+        result = check(board, compile_dtb(tree, args.output, args.dtc, board, args.mutation))
+        if result is None:
+            continue
+        checked += 1
+        problems += result
+    if checked == 0:
+        problems.append("no laptop board with AOP audio found")
+    for p in problems:
+        print(f"Assertion failed: {p}", file=sys.stderr)
+    if problems:
+        return 1
+    print(f"{checked} laptop boards: every enabled AOP audio node is gated on the display indicator")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

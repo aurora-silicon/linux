@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
-snd-soc-aop-y		:= aop_audio.o
+snd-soc-aop-y		:= aop_audio.o aop-capture-indicator.o
 obj-$(CONFIG_SND_SOC_APPLE_AOP_AUDIO)	+= snd-soc-aop.o
 
-snd-soc-t8152-aop-audio-y	:= t8152_aop_audio.o
+snd-soc-t8152-aop-audio-y	:= t8152_aop_audio.o t8152-capture-indicator.o
 obj-$(CONFIG_SND_SOC_APPLE_T8152_AOP_AUDIO)	+= snd-soc-t8152-aop-audio.o
 # aop_lid.rs is built into both modules; its KUnit suite runs from snd-soc-aop.
-RUSTFLAGS_t8152_aop_audio.o += --cfg aop_lid_shared
+RUSTFLAGS_t8152_aop_audio.o += --cfg aop_lid_shared --cfg aop_capture_gate_shared
 
 snd-soc-apple-mca-y	:= mca.o
 
