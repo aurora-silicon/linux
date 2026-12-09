@@ -139,9 +139,10 @@ def gate_fold():
     rows = [rel('V12_3', 'GENERATED'), rel('V14_7', 'CANNOT'), gate('V12_3'), gate('V14_7'), gate('V9_9')]
     inv.fold_gates(rows)
     got = {(r['symbol'], r['status'], r['input']) for r in rows[2:]}
-    want = {('V12_3', 'GENERATED', 'ipsw'), ('V14_7', 'CANNOT', 'live'), ('V9_9', 'CANNOT', 'none')}
-    assert got == want, f'gate folding: {got}'
+    want = {('V12_3', 'CANNOT', 'none'), ('V14_7', 'CANNOT', 'none'), ('V9_9', 'CANNOT', 'none')}
+    assert got == want, f'a gate keeps CANNOT/none whatever its release: {got}'
     assert rows[2]['note'].endswith('GENERATED at src/firmware.c:9'), rows[2]['note']
+    assert rows[3]['note'].endswith('CANNOT at src/firmware.c:9'), rows[3]['note']
     assert rows[4]['note'] == inv.AURA_GATE, 'a gate with no definition keeps its reason'
 
 
