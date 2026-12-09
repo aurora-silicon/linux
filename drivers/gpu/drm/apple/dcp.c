@@ -1811,7 +1811,7 @@ const struct drm_edid *dcp_panel_edid_snapshot(struct apple_dcp *dcp,
 	*generation = id->generation;
 	spin_unlock_irqrestore(&dcp->metadata.lock, flags);
 	/* PQ content is shown as EDR up to the peak (see dcp_edr_prepare()). */
-	if (READ_ONCE(dcp->panel.peak_nits) && dcp_fw_panel_decodes_pq(dcp)) {
+	if (READ_ONCE(dcp->panel.peak_nits)) {
 		metadata.pq = true;
 		metadata.static_metadata_type1 = true;
 		metadata.bt2020_rgb = true;
@@ -5089,8 +5089,8 @@ bool dcp_panel_edr(struct platform_device *pdev)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
 
-	return dcp_fw_swap_has_edr(dcp) && dcp_fw_panel_decodes_pq(dcp) &&
-	       dcp_has_panel(dcp) && dcp->panel.edr_ceiling;
+	return dcp_fw_swap_has_edr(dcp) && dcp_has_panel(dcp) &&
+	       dcp->panel.edr_ceiling;
 }
 
 /* External connectors driven by iomfb_template support full colour selection. */
@@ -17181,8 +17181,6 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6030 = {
 	.s2r_layout = &dcp_s2r_t6030,
 	/* Firmware 27: the boot timing only, as on T6050, see dcp_mode_settable(). */
 	.only_120hz_modes = true,
-	/* Firmware 27.2 panel path decodes ST 2084 with sRGB*100 saturation (#4171). */
-	.no_fw27_panel_pq = true,
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t8122 = {
