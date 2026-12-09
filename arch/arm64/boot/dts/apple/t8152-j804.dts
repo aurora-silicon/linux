@@ -33,6 +33,8 @@
 		rtc1 = &pmu_rtc;
 		/* aura's dt_set_sep(): sepfw reserved, boot-object manifests published */
 		sep = &sep;
+		/* aura's dt_setup_sio(): firmware segments and high-window tables */
+		sio = &sio;
 		/* Filled by the loader from ADT /chosen mac-address-*. */
 		wifi0 = &n1_alpha;
 		bluetooth0 = &n1_beta;

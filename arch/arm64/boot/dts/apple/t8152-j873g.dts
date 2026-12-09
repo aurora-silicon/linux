@@ -29,6 +29,8 @@
 		serial0 = &dockchannel;
 		/* aura's dt_set_sep(): sepfw reserved, boot-object manifests published */
 		sep = &sep;
+		/* aura's dt_setup_sio(): firmware segments + protocol-10 tables */
+		sio = &sio;
 	};
 
 	chosen {
