@@ -3570,6 +3570,44 @@ impl Queue {
                 }
             }
 
+            /* Room on the firmware work rings, reserved before the kick gate and the stamp commit
+             * (stock g17/port.rs:351-362): posting then never waits, and a ring that stays full
+             * returns EAGAIN, which drmIoctl retries, with nothing of this packet committed. An
+             * M5 install that the kick may have to publish first takes its own room. */
+            let mut work_room = None;
+            let mut work_room2 = None;
+            if !self.spec.is_classic() {
+                let rgen = self.fw.reset_generation();
+                if is_compute {
+                    let install = g
+                        .sksm_compute
+                        .as_ref()
+                        .map_or(self.spec.is_m5_family(), |sc| {
+                            sc.is_m5
+                                && (!sc.m5_installed
+                                    || sc.needs_reconfig
+                                    || sc.last_reset_gen != rgen)
+                        });
+                    work_room = Some(self.fw.reserve_work_room(
+                        usize::from(SKSM_COMPUTE_PRIORITY) * 3 + 2,
+                        1 + u32::from(install),
+                    )?);
+                } else {
+                    let sr = g.sksm_render.as_ref().ok_or(ENODEV)?;
+                    if sr.is_m5 {
+                        let install =
+                            !sr.m5_installed || sr.needs_reconfig || sr.last_reset_gen != rgen;
+                        work_room = Some(
+                            self.fw
+                                .reserve_work_room(2 * 3 + 2, 2 + 2 * u32::from(install))?,
+                        );
+                    } else {
+                        work_room = Some(self.fw.reserve_work_room(2 * 3 + 1, 1)?);
+                        work_room2 = Some(self.fw.reserve_work_room(2 * 3, 1)?);
+                    }
+                }
+            }
+
             /* Classic cross-VM waits run before enter_kick_gate so recovery never stalls on them,
              * and keep an atomic publish claim alive until classic_note_{compute,render}() runs. */
             let _classic_guard = if self.spec.is_classic() {
@@ -3864,13 +3902,12 @@ impl Queue {
                         sc.append_item(cfg_va);
                         sc.publish_item_prod();
                         self.fw.submit_sksm_work_slot(
-                            prio,
-                            2,
+                            work_room.as_mut().ok_or(ENODEV)?,
                             sc.graph.gpu_va,
                             self.qid,
                             sc.item_prod as u16,
                             !reconfig,
-                        )?;
+                        );
                         let _ = self.fw.sksm_submit_m5_compute(
                             self.qid,
                             sc.kick_gva,
@@ -4161,13 +4198,12 @@ impl Queue {
                         sc.rec_item_end[rslot] = Some(sc.item_prod);
                         sc.desc_item_end[dslot] = Some(sc.item_prod);
                         self.fw.submit_sksm_work_slot(
-                            prio,
-                            2,
+                            work_room.as_mut().ok_or(ENODEV)?,
                             sc.graph.gpu_va,
                             self.qid,
                             sc.item_prod as u16,
                             is_first,
-                        )?;
+                        );
                         self.fw.ring_sksm_mailbox_doorbell(2, prio)?;
                     } else {
                         self.fw.sksm_qos_publish(
@@ -4184,13 +4220,12 @@ impl Queue {
                         sc.rec_item_end[rslot] = Some(sc.item_prod);
                         sc.desc_item_end[dslot] = Some(sc.item_prod);
                         self.fw.submit_sksm_work_slot(
-                            prio,
-                            2,
+                            work_room.as_mut().ok_or(ENODEV)?,
                             sc.graph.gpu_va,
                             self.qid,
                             sc.item_prod as u16,
                             false,
-                        )?;
+                        );
                         self.fw.sksm_submit_m5_compute(
                             self.qid,
                             sc.kick_gva,
@@ -4765,16 +4800,15 @@ impl Queue {
                     sr.append_fs_item(fs_cfg_va);
                     sr.publish_item_prods();
                     self.fw.submit_sksm_work_pair_m5(
-                        prio,
+                        work_room.as_mut().ok_or(ENODEV)?,
                         sr.fs_qva,
                         sr.fs_qid,
                         sr.fs_item_prod as u16,
-                        !reconfig,
                         sr.ta_qva,
                         sr.ta_qid,
                         sr.ta_item_prod as u16,
                         !reconfig,
-                    )?;
+                    );
                     self.fw.ring_sksm_mailbox_doorbell(2, prio)?;
                     let (t_ta, t_fs) = (sr.ta_item_prod, sr.fs_item_prod);
                     let mut ok = false;
@@ -5285,16 +5319,16 @@ impl Queue {
                         self.fw.sksm_release_render_power_hold();
                     }
                     self.fw.submit_sksm_work_pair_g17p(
-                        prio,
+                        work_room.as_mut().ok_or(ENODEV)?,
+                        work_room2.as_mut().ok_or(ENODEV)?,
                         sr.fs_qva,
                         sr.fs_qid,
                         sr.fs_item_prod as u16,
-                        is_first,
                         sr.ta_qva,
                         sr.ta_qid,
                         sr.ta_item_prod as u16,
                         is_first,
-                    )?;
+                    );
                     self.fw.ring_sksm_mailbox_doorbell(0, prio)?;
                 } else {
                     /* M5 HAL300 render submission */
@@ -5408,16 +5442,15 @@ impl Queue {
                         sr.ta_rec_item_end[rec_slot] = Some(sr.ta_item_prod);
                         sr.fs_rec_item_end[rec_slot] = Some(sr.fs_item_prod);
                         self.fw.submit_sksm_work_pair_m5(
-                            prio,
+                            work_room.as_mut().ok_or(ENODEV)?,
                             sr.fs_qva,
                             sr.fs_qid,
                             sr.fs_item_prod as u16,
-                            false,
                             sr.ta_qva,
                             sr.ta_qid,
                             sr.ta_item_prod as u16,
                             false,
-                        )?;
+                        );
                         self.fw.note_m5_submission_history(2);
                         self.fw.ring_sksm_mailbox_doorbell(2, prio)?;
                     }

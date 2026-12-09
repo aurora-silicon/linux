@@ -449,6 +449,36 @@ impl Drop for ClassicSubmitGuard<'_> {
 }
 
 /// RAII exclusion guard preventing concurrent ring/PointerBlock mutation during firmware recovery.
+/// Room on an SKSM outer work ring (`prio * 3 + dm`), reserved by a kick before it commits its
+/// stamp (`Firmware::reserve_work_room`), so posting never waits for firmware, never sleeps
+/// holding `sksm_tx` and never overwrites a slot firmware has not read. Room not posted into goes
+/// back on drop.
+pub(crate) struct WorkRoom<'a> {
+    fw: &'a Firmware,
+    ch: usize,
+    n: u32,
+}
+
+impl WorkRoom<'_> {
+    /// Use one reserved slot. Caller holds `sksm_tx`.
+    fn take(&mut self, tx: &mut SksmTxState) -> usize {
+        if self.n > 0 {
+            self.n -= 1;
+            tx.work_reserved[self.ch] = tx.work_reserved[self.ch].saturating_sub(1);
+        }
+        self.ch
+    }
+}
+
+impl Drop for WorkRoom<'_> {
+    fn drop(&mut self) {
+        if self.n > 0 {
+            let mut tx = self.fw.sksm_tx.lock();
+            tx.work_reserved[self.ch] = tx.work_reserved[self.ch].saturating_sub(self.n);
+        }
+    }
+}
+
 pub(crate) struct KickGateGuard<'a> {
     fw: &'a Firmware,
 }
@@ -927,6 +957,8 @@ struct ClassicTxState {
 
 struct SksmTxState {
     work_prod: [u32; 12],
+    /// Work-ring slots reserved by kicks that have not posted yet (`reserve_work_room`).
+    work_reserved: [u32; 12],
     work_states: [*mut FwRingState; 12],
     work_rings: [*mut SksmWorkSlot; 12],
     devctl_prod: u32,
@@ -1214,6 +1246,7 @@ impl Firmware {
                 }),
                 sksm_tx <- new_mutex!(SksmTxState {
                     work_prod: [0; 12],
+                    work_reserved: [0; 12],
                     work_states: [core::ptr::null_mut(); 12],
                     work_rings: [core::ptr::null_mut(); 12],
                     devctl_prod: 1,
@@ -2874,72 +2907,92 @@ impl Firmware {
         Ok(())
     }
 
-    /// Append one 0x18-byte `SksmWorkSlot` into the `(prio, dm)` outer work ring.
-    pub(crate) fn submit_sksm_work_slot(
-        &self,
-        prio: u8,
-        dm: u32,
+    /// Reserve `n` slots on SKSM outer work ring `ch` (`prio * 3 + dm`). A slot is free once both
+    /// firmware consumers (+0x0 and +0x10) passed it (stock g17/initdata.rs `work_ready`: the next
+    /// producer differs from both). A ring that stays full for 10 ms is refused with EAGAIN, before
+    /// anything of the kick is committed, as stock refuses before its commit (g17/port.rs:351-362,
+    /// g17/initdata.rs:977-980); `drmIoctl` retries it. Nothing sleeps holding `sksm_tx`, so
+    /// TVB-grow replies and ContextKill never wait behind a full ring.
+    pub(crate) fn reserve_work_room(&self, ch: usize, n: u32) -> Result<WorkRoom<'_>> {
+        for _ in 0..40 {
+            if !self.is_healthy() {
+                return Err(EIO);
+            }
+            {
+                let mut tx = self.sksm_tx.lock();
+                let st = tx.work_states.get(ch).copied().ok_or(EINVAL)?;
+                if st.is_null() || tx.work_rings[ch].is_null() {
+                    return Err(ENODEV);
+                }
+                shim::flush_inval_range(st.cast::<u8>(), core::mem::size_of::<FwRingState>());
+                // SAFETY: `st` is a valid device-lifetime `FwRingState`.
+                let (cons, cons_b) = unsafe {
+                    (
+                        u32::from_le(core::ptr::read_volatile(&raw const (*st).consumer)),
+                        u32::from_le(core::ptr::read_volatile(&raw const (*st).completion)),
+                    )
+                };
+                let prod = tx.work_prod[ch] & 0xff;
+                let free = |c: u32| c.wrapping_sub(prod).wrapping_sub(1) & 0xff;
+                if free(cons).min(free(cons_b)) >= tx.work_reserved[ch] + n {
+                    tx.work_reserved[ch] += n;
+                    return Ok(WorkRoom { fw: self, ch, n });
+                }
+            }
+            fsleep(Delta::from_micros(250));
+        }
+        Err(EAGAIN)
+    }
+
+    /// Write one 0x18-byte `SksmWorkSlot` at producer `prod` of work ring `ch`, and return the
+    /// next producer. Caller holds `sksm_tx` and reserved the slot.
+    fn write_work_slot(
+        tx: &SksmTxState,
+        ch: usize,
+        prod: u32,
         queue_va: u64,
         qid: u32,
         items_end: u16,
         first: bool,
-    ) -> Result {
-        if prio >= 4 || dm >= 3 || qid >= 128 {
-            return Err(EINVAL);
-        }
-        let ch = (prio as usize) * 3 + (dm as usize);
-        let mut tx = self.sksm_tx.lock();
-        let st = tx.work_states[ch];
-        let ring = tx.work_rings[ch];
-        if st.is_null() || ring.is_null() {
-            return Err(ENODEV);
-        }
-        let prod = tx.work_prod[ch] & 0xff;
-        self.wait_work_room(st, prod, 1)?;
-        // SAFETY: `prod < 256` inside 256-slot SKSM work ring.
+    ) -> u32 {
+        // SAFETY: `reserve_work_room` checked the ring; `prod < 256`.
         unsafe {
-            let slot = ring.add(prod as usize);
+            let slot = tx.work_rings[ch].add(prod as usize);
             core::ptr::write_bytes(slot, 0, 1);
             core::ptr::write_volatile(&raw mut (*slot).queue_va, queue_va.to_le());
-            core::ptr::write_volatile(&raw mut (*slot).data_master, dm.to_le());
+            core::ptr::write_volatile(&raw mut (*slot).data_master, ((ch % 3) as u32).to_le());
             core::ptr::write_volatile(&raw mut (*slot).items_end, items_end.to_le());
             core::ptr::write_volatile(&raw mut (*slot).qid, qid as u8);
             core::ptr::write_volatile(&raw mut (*slot).first, u8::from(first));
             shim::clean_range(slot.cast::<u8>(), core::mem::size_of::<SksmWorkSlot>());
-            let next = (prod + 1) & 0xff;
-            tx.work_prod[ch] = next;
-            core::ptr::write_volatile(&raw mut (*st).producer, next.to_le());
-            shim::clean_range(st.cast::<u8>(), core::mem::size_of::<FwRingState>());
         }
-        Ok(())
+        (prod + 1) & 0xff
     }
 
-    /// Wait until the 256-slot work ring `st` has room for `slots` records after producer
-    /// `prod`. Firmware has two consumers per ring (+0x0 and +0x10); a slot is free only once
-    /// both passed it (stock g17 `work_ready`: the next producer differs from both). A full
-    /// ring is waited out, never overwritten. Stock refuses a full ring with EBUSY before its
-    /// submission commits; here the kick has committed its stamp, so a full ring waits for
-    /// firmware to consume, which it does while healthy (a hang ends in recovery, which marks
-    /// firmware unhealthy if it cannot finish).
-    fn wait_work_room(&self, st: *mut FwRingState, prod: u32, slots: u32) -> Result {
-        loop {
-            shim::flush_inval_range(st.cast::<u8>(), core::mem::size_of::<FwRingState>());
-            // SAFETY: `st` is a valid device-lifetime `FwRingState`.
-            let (cons, cons_b) = unsafe {
-                (
-                    u32::from_le(core::ptr::read_volatile(&raw const (*st).consumer)),
-                    u32::from_le(core::ptr::read_volatile(&raw const (*st).completion)),
-                )
-            };
-            let free = |c: u32| c.wrapping_sub(prod).wrapping_sub(1) & 0xff;
-            if free(cons).min(free(cons_b)) >= slots {
-                return Ok(());
-            }
-            if !self.is_healthy() {
-                return Err(EIO);
-            }
-            fsleep(Delta::from_micros(10));
-        }
+    /// Publish producer `next` of work ring `ch`. Caller holds `sksm_tx`.
+    fn publish_work_prod(tx: &mut SksmTxState, ch: usize, next: u32) {
+        let st = tx.work_states[ch];
+        tx.work_prod[ch] = next;
+        // SAFETY: `st` is the ring's valid device-lifetime `FwRingState`.
+        unsafe { core::ptr::write_volatile(&raw mut (*st).producer, next.to_le()) };
+        shim::clean_range(st.cast::<u8>(), core::mem::size_of::<FwRingState>());
+        shim::dsb_sy();
+    }
+
+    /// Post one `SksmWorkSlot` for queue `qid` into reserved room on its outer work ring.
+    pub(crate) fn submit_sksm_work_slot(
+        &self,
+        room: &mut WorkRoom<'_>,
+        queue_va: u64,
+        qid: u32,
+        items_end: u16,
+        first: bool,
+    ) {
+        let mut tx = self.sksm_tx.lock();
+        let ch = room.take(&mut tx);
+        let prod = tx.work_prod[ch] & 0xff;
+        let next = Self::write_work_slot(&tx, ch, prod, queue_va, qid, items_end, first);
+        Self::publish_work_prod(&mut tx, ch, next);
     }
 
     /// Attach optional CLPC GPU demand context (owned by `AuroraPlatformData`).
@@ -3380,123 +3433,54 @@ impl Firmware {
         }
     }
 
-    /// Atomically publish a G17P render outer pair (FS on `dm=1`, TA on `dm=0`):
-    /// write both `SksmWorkSlot` bodies before advancing FS producer then TA producer.
+    /// Post a G17P render pair's outer work slots into reserved room: both bodies, then the FS
+    /// producer, then the TA producer.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn submit_sksm_work_pair_g17p(
         &self,
-        prio: u8,
+        fs_room: &mut WorkRoom<'_>,
+        ta_room: &mut WorkRoom<'_>,
         fs_qva: u64,
         fs_qid: u32,
         fs_end: u16,
-        fs_first: bool,
         ta_qva: u64,
         ta_qid: u32,
         ta_end: u16,
-        ta_first: bool,
-    ) -> Result {
-        if prio >= 4 || fs_qid >= 128 || ta_qid >= 128 {
-            return Err(EINVAL);
-        }
-        let ch_ta = (prio as usize) * 3;
-        let ch_fs = ch_ta + 1;
+        first: bool,
+    ) {
         let mut tx = self.sksm_tx.lock();
-        let st_fs = tx.work_states[ch_fs];
-        let ring_fs = tx.work_rings[ch_fs];
-        let st_ta = tx.work_states[ch_ta];
-        let ring_ta = tx.work_rings[ch_ta];
-        if st_fs.is_null() || ring_fs.is_null() || st_ta.is_null() || ring_ta.is_null() {
-            return Err(ENODEV);
-        }
+        let ch_fs = fs_room.take(&mut tx);
+        let ch_ta = ta_room.take(&mut tx);
         let p_fs = tx.work_prod[ch_fs] & 0xff;
-        let n_fs = (p_fs + 1) & 0xff;
         let p_ta = tx.work_prod[ch_ta] & 0xff;
-        let n_ta = (p_ta + 1) & 0xff;
-        self.wait_work_room(st_fs, p_fs, 1)?;
-        self.wait_work_room(st_ta, p_ta, 1)?;
-        // SAFETY: `p_fs, p_ta < 256` inside 256-slot SKSM work rings.
-        unsafe {
-            let s_fs = ring_fs.add(p_fs as usize);
-            core::ptr::write_bytes(s_fs, 0, 1);
-            core::ptr::write_volatile(&raw mut (*s_fs).queue_va, fs_qva.to_le());
-            core::ptr::write_volatile(&raw mut (*s_fs).data_master, 1u32.to_le());
-            core::ptr::write_volatile(&raw mut (*s_fs).items_end, fs_end.to_le());
-            core::ptr::write_volatile(&raw mut (*s_fs).qid, fs_qid as u8);
-            core::ptr::write_volatile(&raw mut (*s_fs).first, u8::from(fs_first));
-            shim::clean_range(s_fs.cast::<u8>(), core::mem::size_of::<SksmWorkSlot>());
-
-            let s_ta = ring_ta.add(p_ta as usize);
-            core::ptr::write_bytes(s_ta, 0, 1);
-            core::ptr::write_volatile(&raw mut (*s_ta).queue_va, ta_qva.to_le());
-            core::ptr::write_volatile(&raw mut (*s_ta).data_master, 0u32.to_le());
-            core::ptr::write_volatile(&raw mut (*s_ta).items_end, ta_end.to_le());
-            core::ptr::write_volatile(&raw mut (*s_ta).qid, ta_qid as u8);
-            core::ptr::write_volatile(&raw mut (*s_ta).first, u8::from(ta_first));
-            shim::clean_range(s_ta.cast::<u8>(), core::mem::size_of::<SksmWorkSlot>());
-
-            shim::dsb_sy();
-            tx.work_prod[ch_fs] = n_fs;
-            core::ptr::write_volatile(&raw mut (*st_fs).producer, n_fs.to_le());
-            shim::clean_range(st_fs.cast::<u8>(), core::mem::size_of::<FwRingState>());
-            shim::dsb_sy();
-            tx.work_prod[ch_ta] = n_ta;
-            core::ptr::write_volatile(&raw mut (*st_ta).producer, n_ta.to_le());
-            shim::clean_range(st_ta.cast::<u8>(), core::mem::size_of::<FwRingState>());
-            shim::dsb_sy();
-        }
-        Ok(())
+        let n_fs = Self::write_work_slot(&tx, ch_fs, p_fs, fs_qva, fs_qid, fs_end, first);
+        let n_ta = Self::write_work_slot(&tx, ch_ta, p_ta, ta_qva, ta_qid, ta_end, first);
+        shim::dsb_sy();
+        Self::publish_work_prod(&mut tx, ch_fs, n_fs);
+        Self::publish_work_prod(&mut tx, ch_ta, n_ta);
     }
 
-    /// Atomically append an M5 render pair (FS first, then TA) onto the shared Compute outer ring
-    /// (`dm = 2`) and advance producer by `+2` in a single store.
+    /// Post an M5 render pair (FS first, then TA) into two reserved slots of the shared compute
+    /// outer ring (`dm = 2`), advancing its producer by 2 in a single store.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn submit_sksm_work_pair_m5(
         &self,
-        prio: u8,
+        room: &mut WorkRoom<'_>,
         fs_qva: u64,
         fs_qid: u32,
         fs_end: u16,
-        fs_first: bool,
         ta_qva: u64,
         ta_qid: u32,
         ta_end: u16,
-        ta_first: bool,
-    ) -> Result {
-        if prio >= 4 || fs_qid >= 128 || ta_qid >= 128 {
-            return Err(EINVAL);
-        }
-        let ch = (prio as usize) * 3 + 2; /* shared Compute outer ring */
+        first: bool,
+    ) {
         let mut tx = self.sksm_tx.lock();
-        let st = tx.work_states[ch];
-        let ring = tx.work_rings[ch];
-        if st.is_null() || ring.is_null() {
-            return Err(ENODEV);
-        }
+        let ch = room.take(&mut tx);
+        let _ = room.take(&mut tx);
         let p0 = tx.work_prod[ch] & 0xff;
-        let p1 = (p0 + 1) & 0xff;
-        let next = (p0 + 2) & 0xff;
-        self.wait_work_room(st, p0, 2)?;
-        // SAFETY: `p0, p1 < 256` inside 256-slot SKSM work ring.
-        unsafe {
-            for (idx, qva, qid, end, first) in [
-                (p0, fs_qva, fs_qid, fs_end, fs_first),
-                (p1, ta_qva, ta_qid, ta_end, ta_first),
-            ] {
-                let slot = ring.add(idx as usize);
-                core::ptr::write_bytes(slot, 0, 1);
-                core::ptr::write_volatile(&raw mut (*slot).queue_va, qva.to_le());
-                core::ptr::write_volatile(&raw mut (*slot).data_master, 2u32.to_le());
-                core::ptr::write_volatile(&raw mut (*slot).items_end, end.to_le());
-                core::ptr::write_volatile(&raw mut (*slot).qid, qid as u8);
-                core::ptr::write_volatile(&raw mut (*slot).first, u8::from(first));
-                shim::clean_range(slot.cast::<u8>(), core::mem::size_of::<SksmWorkSlot>());
-            }
-            tx.work_prod[ch] = next;
-            core::ptr::write_volatile(&raw mut (*st).producer, next.to_le());
-            shim::clean_range(st.cast::<u8>(), core::mem::size_of::<FwRingState>());
-            shim::dsb_sy();
-        }
-        Ok(())
+        let p1 = Self::write_work_slot(&tx, ch, p0, fs_qva, fs_qid, fs_end, first);
+        let next = Self::write_work_slot(&tx, ch, p1, ta_qva, ta_qid, ta_end, first);
+        Self::publish_work_prod(&mut tx, ch, next);
     }
 
     /// Map non-contiguous pages into context-0 lower TTB0 VA space.
