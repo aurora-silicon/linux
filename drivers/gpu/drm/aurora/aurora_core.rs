@@ -1043,6 +1043,19 @@ mod tests {
             assert!(m.perm(true) != queue::ClientPerm::FwRw);
         }
 
+        /* One Classic render pair's pool is what J773g measured pinned per pair (124,688 kB). */
+        assert_eq!(vm::CLASSIC_RENDER_POOL_BYTES, 124_688 * 1024);
+        /* The shmem each pooled SKSM graph charges is what idle J714s and J700 pinned per graph
+         * after a run (four compute and three render graphs, all clients gone). */
+        for (is_m5, compute_kib, render_kib) in [(true, 40_976, 92_528), (false, 23_616, 55_456)] {
+            for qid in 32..64u32 {
+                assert_eq!(queue::SksmComputeLayout::new(is_m5, qid).shmem_bytes(), compute_kib * 1024);
+            }
+            for pair in 0..16u32 {
+                assert_eq!(queue::SksmRenderLayout::new(is_m5, pair).shmem_bytes(), render_kib * 1024);
+            }
+        }
+
         /* Each Classic pass-slot span covers its tilemap (the highest object) and never reaches
          * the next slot. */
         let ranges = &vm::CLASSIC_RENDER_CLIENT_RANGES;

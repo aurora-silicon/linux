@@ -34,7 +34,7 @@ impl MemReservation {
         }
     }
 
-    fn try_reserve(
+    pub(crate) fn try_reserve(
         counter: &core::sync::atomic::AtomicI64,
         bytes: u64,
         limit: u64,

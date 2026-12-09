@@ -59,6 +59,8 @@ const SKSM_RENDER_DESC_STRIDE: usize = 0x8000;
 const SKSM_RENDER_REC_STRIDE: usize = 0x4000;
 const SKSM_STATE_SLOT_STRIDE: usize = 0x18000;
 const SKSM_TARGET_REC_STRIDE: usize = 0x20000;
+/// SKSM render PB scratch (64 KiB) and discard (32 KiB) BO.
+const SKSM_PB_AUX_BYTES: usize = 0x18000;
 const SKSM_GRAPH_CURSORS_OFF: usize = 0x8000;
 const SKSM_GRAPH_ITEMS_OFF: usize = 0x4000;
 const SKSM_SUPPORT_STAMP_OFF: usize = 0x300;
@@ -359,6 +361,13 @@ impl SksmComputeLayout {
         table_ranges(&SKSM_COMPUTE_MAPS, self.is_m5, false, |o| self.range(o))
     }
 
+    /// Shmem bytes a compute graph allocates (its USC pool BO; everything else is firmware
+    /// memory). The graph is pooled for the device's lifetime and charged to the device memory
+    /// budget like user BOs.
+    pub(crate) fn shmem_bytes(&self) -> usize {
+        self.pool().total
+    }
+
     pub(crate) fn lower_ranges(&self) -> [(u64, u64); SKSM_COMPUTE_MAPS.len()] {
         table_ranges(&SKSM_COMPUTE_MAPS, self.is_m5, true, |o| self.range(o))
     }
@@ -508,6 +517,20 @@ impl SksmRenderLayout {
 
     pub(crate) fn client_ranges(&self) -> [(u64, u64); SKSM_RENDER_MAPS.len()] {
         table_ranges(&SKSM_RENDER_MAPS, self.is_m5, false, |o| self.range(o))
+    }
+
+    /// Bytes of the TVB BO: its blocks back to back (the guard pages are only in the VA).
+    #[inline]
+    pub(crate) fn tvb_bytes(&self) -> usize {
+        let (n, blk, _) = self.tvb_geometry();
+        n * blk
+    }
+
+    /// Shmem bytes a render graph allocates: PB scratch and discard, TVB, TPC (and GTP
+    /// slices) and its USC pool. The graph is pooled for the device's lifetime and charged to
+    /// the device memory budget like user BOs.
+    pub(crate) fn shmem_bytes(&self) -> usize {
+        SKSM_PB_AUX_BYTES + self.tvb_bytes() + self.target_bytes() + self.pool().total
     }
 
     pub(crate) fn lower_ranges(&self) -> [(u64, u64); SKSM_RENDER_MAPS.len()] {
@@ -727,6 +750,8 @@ pub(crate) struct SksmComputeGraph {
     pinned_vm: Option<Arc<Vm>>,
     /// While quarantined: the claim of the file whose queue left the graph there.
     quarantine_claim: Option<QuotaClaim>,
+    /// `SksmComputeLayout::shmem_bytes` held against the device memory budget.
+    _charge: gem::MemReservation,
 }
 
 /// Whether an SKSM compute queue's next kick names the QID's previous kick as its parent, as
@@ -1107,6 +1132,15 @@ impl SksmComputeGraph {
         let pool = lay.pool();
         let pool_gva = pool.gva;
 
+        /* Count the graph's shmem against the same budget as user BOs before allocating any. */
+        let charge = ddev.registration_data_with(|reg| {
+            gem::MemReservation::try_reserve(
+                &reg.mem_bytes,
+                lay.shmem_bytes() as u64,
+                reg.topo.memory_limit,
+            )
+        })?;
+
         /* Phase 1: allocate and seed every backing object. Objects allocated with a lower-table
          * alias remove that alias themselves when dropped. Nothing is in the client VM yet. */
         let kick_ring = fw.alloc_fw_obj_with_lower(kick_bytes as usize, kick_gva)?;
@@ -1235,6 +1269,7 @@ impl SksmComputeGraph {
             quarantine_rgen: 0,
             pinned_vm: None,
             quarantine_claim: None,
+            _charge: charge,
         });
 
         /* Phase 2: map into the client VM and the lower table. */
@@ -1430,6 +1465,8 @@ pub(crate) struct SksmRenderGraph {
     pinned_vm: Option<Arc<Vm>>,
     /// While quarantined: the claim of the file whose queue left the graph there.
     quarantine_claim: Option<QuotaClaim>,
+    /// `SksmRenderLayout::shmem_bytes` held against the device memory budget.
+    _charge: gem::MemReservation,
 }
 
 impl SksmRenderGraph {
@@ -1518,7 +1555,7 @@ impl SksmRenderGraph {
     /// the PB graph, which the previous owner could write. Fails without changing ownership
     /// if a BO cannot be mapped for the scrub.
     fn scrub_client_pages(&self) -> Result {
-        scrub_bo_range(&self.pb_aux_bo, 0, 0x18000)?;
+        scrub_bo_range(&self.pb_aux_bo, 0, SKSM_PB_AUX_BYTES)?;
         scrub_bo_range(&self.tvb_bo, 0, self.tvb_blocks * self.tvb_blk_bytes)?;
         scrub_bo_range(&self.target_bo, 0, self.target_bytes)?;
         let rpool = SksmPoolLayout::new(self.is_m5, true, self.rpool_gva);
@@ -1686,6 +1723,15 @@ impl SksmRenderGraph {
             let rpool = lay.pool();
             let rpool_gva = rpool.gva;
 
+            /* Count the graph's shmem against the same budget as user BOs before allocating any. */
+            let charge = ddev.registration_data_with(|reg| {
+                gem::MemReservation::try_reserve(
+                    &reg.mem_bytes,
+                    lay.shmem_bytes() as u64,
+                    reg.topo.memory_limit,
+                )
+            })?;
+
             /* Phase 1: allocate and seed every backing object. Objects allocated with a lower
              * alias remove it themselves when dropped. Nothing is in the client VM yet. */
             let ta_kick_ring = fw.alloc_fw_obj_with_lower(ta_kick_bytes as usize, ta_kick_gva)?;
@@ -1704,12 +1750,11 @@ impl SksmRenderGraph {
             let pb_bytes: usize = if is_m5 { 0xc000 } else { 0x48000 };
             let pb_graph = fw.alloc_fw_obj(pb_bytes, true)?;
             let metrics = fw.alloc_fw_obj_with_lower(metrics_bytes as usize, metrics_client_gva)?;
-            let pb_aux_bo = gem::create_internal_bo(ddev, 0x18000, false)?; /* 64K scratch + 32K discard */
+            let pb_aux_bo = gem::create_internal_bo(ddev, SKSM_PB_AUX_BYTES, false)?;
 
             /* TVB parameter blocks mapped with 32 KiB guard pages in compact window */
             let (tvb_blocks, tvb_blk_bytes, tvb_stride) = lay.tvb_geometry();
-            let tvb_total = tvb_blocks * tvb_blk_bytes;
-            let tvb_bo = gem::create_internal_bo(ddev, tvb_total, false)?;
+            let tvb_bo = gem::create_internal_bo(ddev, lay.tvb_bytes(), false)?;
             let mut block_gvas = [0u64; 48];
             for (i, bva) in block_gvas.iter_mut().take(tvb_blocks).enumerate() {
                 *bva = tvb_gva + (i as u64) * tvb_stride;
@@ -1897,6 +1942,7 @@ impl SksmRenderGraph {
                 quarantine_rgen: 0,
                 pinned_vm: None,
                 quarantine_claim: None,
+                _charge: charge,
             }))
         })();
         let mut g = match res {

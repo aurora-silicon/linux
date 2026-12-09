@@ -85,6 +85,36 @@ const R_PASS_STRIDE_GVA: u64 = 0x0080_0000;
 /// its render allocators at a client boundary. A re-initialization there with no idle time
 /// faulted at the PB heap base at a client switch; with 50 ms of idle none did.
 pub(crate) const CLASSIC_REINIT_IDLE: Delta = Delta::from_millis(50);
+/// Shmem BOs of one Classic render pass slot, in allocation order: pre 0..2, heap metadata, aux,
+/// scene list, TPC and tilemap.
+const CLASSIC_PASS_SLOT_BOS: [usize; 8] = [
+    0x4000,
+    0x4000,
+    0x4000,
+    0x4000,
+    0x20000,
+    0x4000,
+    CLASSIC_TPC_BYTES,
+    CLASSIC_TILEMAP_BYTES,
+];
+
+/// Shmem bytes of one Classic render pair's pool (PB heap, UMA pool, state and list, and the
+/// pass slots). The pool lives as long as the device; it is charged to the device memory budget
+/// like user BOs.
+pub(crate) const CLASSIC_RENDER_POOL_BYTES: usize = {
+    let mut slot = 0;
+    let mut i = 0;
+    while i < CLASSIC_PASS_SLOT_BOS.len() {
+        slot += CLASSIC_PASS_SLOT_BOS[i];
+        i += 1;
+    }
+    PB_HEAP_BYTES
+        + COMPUTE_POOL_BYTES
+        + COMPUTE_STATE_BYTES
+        + COMPUTE_LIST_BYTES
+        + CLASSIC_RENDER_SLOTS * slot
+};
+
 /* Each pass slot maps pre/heap/scene/aux/list/TPC/tilemap inside its first 3.5 MiB:
  * the tilemap at +0x28_0000 is the highest object and ends the span. */
 const R_PASS_SPAN_BYTES: u64 = 0x28_0000 + CLASSIC_TILEMAP_BYTES as u64;
@@ -200,6 +230,8 @@ pub(crate) struct ClassicRenderPool {
     /// `classic_render_pipe`.
     owner_vm_uid: AtomicU64,
     slots: KVec<ClassicRenderPassSlot>,
+    /// `CLASSIC_RENDER_POOL_BYTES` held against the device memory budget.
+    _charge: gem::MemReservation,
 }
 
 #[derive(Copy, Clone)]
@@ -1564,12 +1596,12 @@ impl Vm {
             Self::zero_internal_bo(&rp.uma_pool_bo, COMPUTE_POOL_BYTES)?;
             Self::init_classic_render_allocators(rp)?;
             for sl in rp.slots.iter() {
-                Self::zero_internal_bo(&sl.pre0_bo, 0x4000)?;
-                Self::zero_internal_bo(&sl.pre1_bo, 0x4000)?;
-                Self::zero_internal_bo(&sl.pre2_bo, 0x4000)?;
-                Self::zero_internal_bo(&sl.heap_meta_bo, 0x4000)?;
-                Self::zero_internal_bo(&sl.aux_bo, 0x20000)?;
-                Self::zero_internal_bo(&sl.scene_list_bo, 0x4000)?;
+                Self::zero_internal_bo(&sl.pre0_bo, CLASSIC_PASS_SLOT_BOS[0])?;
+                Self::zero_internal_bo(&sl.pre1_bo, CLASSIC_PASS_SLOT_BOS[1])?;
+                Self::zero_internal_bo(&sl.pre2_bo, CLASSIC_PASS_SLOT_BOS[2])?;
+                Self::zero_internal_bo(&sl.heap_meta_bo, CLASSIC_PASS_SLOT_BOS[3])?;
+                Self::zero_internal_bo(&sl.aux_bo, CLASSIC_PASS_SLOT_BOS[4])?;
+                Self::zero_internal_bo(&sl.scene_list_bo, CLASSIC_PASS_SLOT_BOS[5])?;
                 Self::zero_internal_bo(&sl.tilemap_bo, CLASSIC_TILEMAP_BYTES)?;
             }
         }
@@ -1685,6 +1717,15 @@ impl Vm {
         let is_g15_abi = spec.is_classic_g15();
         let param_id = pair_id;
 
+        /* Count the pool against the same budget as user BOs before allocating any of it. */
+        let charge = ddev.registration_data_with(|reg| {
+            gem::MemReservation::try_reserve(
+                &reg.mem_bytes,
+                CLASSIC_RENDER_POOL_BYTES as u64,
+                reg.topo.memory_limit,
+            )
+        })?;
+
         let pb_heap_bo = gem::create_internal_bo(ddev, PB_HEAP_BYTES, false)?;
         let uma_pool_bo = gem::create_internal_bo(ddev, COMPUTE_POOL_BYTES, false)?;
         let uma_state_bo = gem::create_internal_bo(ddev, COMPUTE_STATE_BYTES, false)?;
@@ -1716,21 +1757,27 @@ impl Vm {
             let tpc_gva = base + 0x080000;
             let tilemap_gva = base + 0x280000;
 
-            let pre0_bo = gem::create_internal_bo(ddev, 0x4000, false)?;
-            let pre1_bo = gem::create_internal_bo(ddev, 0x4000, false)?;
-            let pre2_bo = gem::create_internal_bo(ddev, 0x4000, false)?;
-            let heap_meta_bo = gem::create_internal_bo(ddev, 0x4000, false)?;
-            let aux_bo = gem::create_internal_bo(ddev, 0x20000, false)?;
-            let scene_list_bo = gem::create_internal_bo(ddev, 0x4000, false)?;
-            let tpc_bo = gem::create_internal_bo(ddev, CLASSIC_TPC_BYTES, false)?;
-            let tilemap_bo = gem::create_internal_bo(ddev, CLASSIC_TILEMAP_BYTES, false)?;
+            let pre0_bo = gem::create_internal_bo(ddev, CLASSIC_PASS_SLOT_BOS[0], false)?;
+            let pre1_bo = gem::create_internal_bo(ddev, CLASSIC_PASS_SLOT_BOS[1], false)?;
+            let pre2_bo = gem::create_internal_bo(ddev, CLASSIC_PASS_SLOT_BOS[2], false)?;
+            let heap_meta_bo = gem::create_internal_bo(ddev, CLASSIC_PASS_SLOT_BOS[3], false)?;
+            let aux_bo = gem::create_internal_bo(ddev, CLASSIC_PASS_SLOT_BOS[4], false)?;
+            let scene_list_bo = gem::create_internal_bo(ddev, CLASSIC_PASS_SLOT_BOS[5], false)?;
+            let tpc_bo = gem::create_internal_bo(ddev, CLASSIC_PASS_SLOT_BOS[6], false)?;
+            let tilemap_bo = gem::create_internal_bo(ddev, CLASSIC_PASS_SLOT_BOS[7], false)?;
 
-            let pre0_pages = gem::bo_dma_pages(&pre0_bo, bound_dev, 0, 0x4000, false)?;
-            let pre1_pages = gem::bo_dma_pages(&pre1_bo, bound_dev, 0, 0x4000, false)?;
-            let pre2_pages = gem::bo_dma_pages(&pre2_bo, bound_dev, 0, 0x4000, false)?;
-            let heap_meta_pages = gem::bo_dma_pages(&heap_meta_bo, bound_dev, 0, 0x4000, false)?;
-            let aux_pages = gem::bo_dma_pages(&aux_bo, bound_dev, 0, 0x20000, false)?;
-            let scene_list_pages = gem::bo_dma_pages(&scene_list_bo, bound_dev, 0, 0x4000, false)?;
+            let pre0_pages =
+                gem::bo_dma_pages(&pre0_bo, bound_dev, 0, CLASSIC_PASS_SLOT_BOS[0] as u64, false)?;
+            let pre1_pages =
+                gem::bo_dma_pages(&pre1_bo, bound_dev, 0, CLASSIC_PASS_SLOT_BOS[1] as u64, false)?;
+            let pre2_pages =
+                gem::bo_dma_pages(&pre2_bo, bound_dev, 0, CLASSIC_PASS_SLOT_BOS[2] as u64, false)?;
+            let heap_meta_pages =
+                gem::bo_dma_pages(&heap_meta_bo, bound_dev, 0, CLASSIC_PASS_SLOT_BOS[3] as u64, false)?;
+            let aux_pages =
+                gem::bo_dma_pages(&aux_bo, bound_dev, 0, CLASSIC_PASS_SLOT_BOS[4] as u64, false)?;
+            let scene_list_pages =
+                gem::bo_dma_pages(&scene_list_bo, bound_dev, 0, CLASSIC_PASS_SLOT_BOS[5] as u64, false)?;
             let tpc_pages = gem::bo_dma_pages(&tpc_bo, bound_dev, 0, CLASSIC_TPC_BYTES as u64, false)?;
             let tilemap_pages = gem::bo_dma_pages(&tilemap_bo, bound_dev, 0, CLASSIC_TILEMAP_BYTES as u64, false)?;
 
@@ -1806,6 +1853,7 @@ impl Vm {
                 last_vm_id: AtomicU32::new(0),
                 owner_vm_uid: AtomicU64::new(0),
                 slots,
+                _charge: charge,
             },
             GFP_KERNEL,
         )?;
