@@ -7670,11 +7670,15 @@ static int atcphy_mux_set_locked(struct apple_atcphy *atcphy, enum atcphy_mode t
 }
 
 /* Whether an update to @target_mode has nothing left to do, recording the request if so */
-static bool atcphy_mux_done(struct apple_atcphy *atcphy, enum atcphy_mode target_mode)
+static bool atcphy_mux_done(struct apple_atcphy *atcphy, enum atcphy_mode target_mode,
+			    bool retry)
 {
 	enum atcphy_mode eff_mode;
 
 	guard(mutex)(&atcphy->lock);
+	/* A retry yields to a Type-C update that changed the mode while it waited. */
+	if (retry && atcphy->typec_mode != target_mode)
+		return true;
 	if (!atcphy_mux_is_noop(atcphy, target_mode))
 		return false;
 	eff_mode = atcphy->usb2_device ?
@@ -7685,7 +7689,14 @@ static bool atcphy_mux_done(struct apple_atcphy *atcphy, enum atcphy_mode target
 	return true;
 }
 
-static int atcphy_mux_update_to(struct apple_atcphy *atcphy, enum atcphy_mode target_mode)
+/*
+ * Apply @target_mode. A @retry applies again the mode the mux last asked for, on the PHY's own
+ * account rather than for a Type-C event: it yields to a Type-C update that changed the mode
+ * before it started or while it waited for the SuperSpeed root hub, instead of switching the
+ * lanes back to a mode the mux no longer asks for.
+ */
+static int __atcphy_mux_update_to(struct apple_atcphy *atcphy, enum atcphy_mode target_mode,
+				  bool retry)
 {
 	struct atcphy_usb3_pm pm = {};
 	bool in_mode, port_on, usb_err = true;
@@ -7698,6 +7709,8 @@ static int atcphy_mux_update_to(struct apple_atcphy *atcphy, enum atcphy_mode ta
 					       atcphy_mux_check(atcphy, target_mode)) ?
 			eff_mode : target_mode;
 
+		if (retry && atcphy->typec_mode != target_mode)
+			return 0;
 		if (atcphy->cio_sleep.prepared)
 			return atcphy_mux_is_noop(atcphy, target_mode) ? 0 : -EBUSY;
 		if ((eff_mode != atcphy->mode || atcphy->mode_dirty) && !atcphy->t8132_failed &&
@@ -7774,7 +7787,7 @@ static int atcphy_mux_update_to(struct apple_atcphy *atcphy, enum atcphy_mode ta
 	 * Another update holds the root hub for the whole of its change. One that finished
 	 * while this one waited may have left nothing to do: don't cycle the port again.
 	 */
-	if (atcphy_mux_done(atcphy, target_mode))
+	if (atcphy_mux_done(atcphy, target_mode, retry))
 		goto put;
 
 	/*
@@ -7828,6 +7841,11 @@ out:
 	return ret;
 }
 
+static int atcphy_mux_update_to(struct apple_atcphy *atcphy, enum atcphy_mode target_mode)
+{
+	return __atcphy_mux_update_to(atcphy, target_mode, false);
+}
+
 static int atcphy_mux_update(struct apple_atcphy *atcphy, const struct typec_mux_state *state)
 {
 	return atcphy_mux_update_to(atcphy, atcphy_typec_target_mode(atcphy, state));
@@ -7844,7 +7862,8 @@ static int atcphy_mux_update(struct apple_atcphy *atcphy, const struct typec_mux
  * update takes the controller's device lock, which its probe holds, and needs its
  * SuperSpeed root hub, which xHCI registers as it starts. Until then (-EAGAIN), and while
  * the lock is still refused (-ETIMEDOUT), it is retried with the backoff of
- * atcphy_usb3_port_retry().
+ * atcphy_usb3_port_retry(). A Type-C update that changes the mode meanwhile, such as a
+ * DisplayPort entry or an unplug, wins: the retry then does nothing.
  */
 static void atcphy_pipe_retry_work(struct work_struct *work)
 {
@@ -7861,7 +7880,7 @@ static void atcphy_pipe_retry_work(struct work_struct *work)
 	}
 	ret = atcphy_rpm_get(atcphy);
 	if (!ret) {
-		ret = atcphy_mux_update_to(atcphy, mode);
+		ret = __atcphy_mux_update_to(atcphy, mode, true);
 		atcphy_rpm_put(atcphy);
 	}
 	if (!ret) {

@@ -1231,6 +1231,16 @@ static int atcphy_test_lock_halted(struct apple_atcphy *atcphy)
 	return -ETIMEDOUT;
 }
 
+/* A Type-C update into DisplayPort that ran while the retry waited for the root hub */
+static int atcphy_test_pm_get_mode_changed(struct apple_atcphy *atcphy,
+					   struct atcphy_usb3_pm *pm)
+{
+	atcphy_test_step('g');
+	guard(mutex)(&atcphy->lock);
+	atcphy->typec_mode = APPLE_ATCPHY_MODE_USB3_DP;
+	return 0;
+}
+
 /*
  * A J700 host that starts after a rebind, or a sleep that stopped it, with the mux
  * already in USB3: xHCI routes the PIPE before the controller runs, which refuses
@@ -1288,6 +1298,23 @@ static void atcphy_test_host_start_pipe_retry(struct kunit *test)
 	atcphy->pipe_retries = 1;
 	steps->pm_get_ret = -ENODEV;
 	atcphy_pipe_retry_work(&atcphy->pipe_retry_work.work);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&atcphy->pipe_retry_work));
+
+	/* A Type-C update that changed the mode first wins: the retry does nothing */
+	atcphy->typec_mode = APPLE_ATCPHY_MODE_USB3_DP;
+	steps->pm_get_ret = 0;
+	memset(steps->log, 0, sizeof(steps->log));
+	KUNIT_EXPECT_EQ(test, __atcphy_mux_update_to(atcphy, APPLE_ATCPHY_MODE_USB3, true), 0);
+	KUNIT_EXPECT_STREQ(test, steps->log, "");
+
+	/* So does one that changed it while the retry waited for the root hub */
+	atcphy->typec_mode = APPLE_ATCPHY_MODE_USB3;
+	kunit_activate_static_stub(test, atcphy_usb3_pm_get, atcphy_test_pm_get_mode_changed);
+	atcphy->pipe_retries = 1;
+	atcphy_pipe_retry_work(&atcphy->pipe_retry_work.work);
+	KUNIT_EXPECT_STREQ(test, steps->log, "g");
+	KUNIT_EXPECT_EQ(test, atcphy->mode, APPLE_ATCPHY_MODE_USB3);
+	KUNIT_EXPECT_EQ(test, atcphy->typec_mode, APPLE_ATCPHY_MODE_USB3_DP);
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&atcphy->pipe_retry_work));
 
 	/* A host gone by then leaves nothing to retry */
