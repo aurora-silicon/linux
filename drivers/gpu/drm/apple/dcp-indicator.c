@@ -613,6 +613,20 @@ static bool dcp_other_display_lit(struct drm_device *drm, struct drm_crtc *own)
 	return lit;
 }
 
+static unsigned int dcp_capture_bit(enum apple_dcp_capture_kind kind)
+{
+	switch (kind) {
+	case APPLE_DCP_CAPTURE_CAMERA:
+		return DCP_PRIVACY_CAMERA;
+	case APPLE_DCP_CAPTURE_HQ_MIC:
+		return DCP_PRIVACY_HQ_MIC;
+	case APPLE_DCP_CAPTURE_LP_MIC:
+		return DCP_PRIVACY_RAW_MIC;
+	default:
+		return 0;
+	}
+}
+
 /*
  * ctl held, the internal panel is off and refused the indicator. Admit the
  * capture like one that started before the blank when another display is
@@ -648,27 +662,19 @@ static int dcp_capture_set(struct device *dev, enum apple_dcp_capture_kind kind,
 	struct dcp_ind_presentation request;
 	struct dcp_camera_indicator *ci;
 	struct apple_dcp *dcp;
-	unsigned int bit;
+	unsigned int bit = dcp_capture_bit(kind);
 	unsigned long deadline, now;
 	long waited;
 	int ret;
 
-	switch (kind) {
-	case APPLE_DCP_CAPTURE_CAMERA:
-		bit = DCP_PRIVACY_CAMERA;
-		break;
-	case APPLE_DCP_CAPTURE_HQ_MIC:
-		bit = DCP_PRIVACY_HQ_MIC;
-		break;
-	case APPLE_DCP_CAPTURE_LP_MIC:
-		bit = DCP_PRIVACY_RAW_MIC;
-		break;
-	default:
+	if (!bit)
 		return -EINVAL;
-	}
 
 	/* Serialize all capture owners and keep the DCP bound during admission. */
 	guard(device)(dev);
+	/* An unbound DCP has no camera indicator provider. */
+	if (on && kind == APPLE_DCP_CAPTURE_CAMERA && !dev->driver)
+		return -EOPNOTSUPP;
 	dcp = dev_get_drvdata(dev);
 	if (!dcp || !dev->driver)
 		return on ? -ENODEV : 0;
@@ -697,6 +703,9 @@ static int dcp_capture_set(struct device *dev, enum apple_dcp_capture_kind kind,
 		ret = dcp_indicator_request(dcp, ci->active_mask | bit);
 		if (ret && ret != -EBUSY) {
 			dcp_indicator_restore_active(dcp);
+			/* Only an unsupported provider may allow camera capture. */
+			if (kind == APPLE_DCP_CAPTURE_CAMERA && ret == -EOPNOTSUPP)
+				return -EIO;
 			return ret;
 		}
 		scoped_guard(spinlock_irqsave, &ci->lock) {
@@ -756,6 +765,27 @@ int apple_dcp_capture_start(struct device *dev, enum apple_dcp_capture_kind kind
 	return dcp_capture_set(dev, kind, true, true);
 }
 EXPORT_SYMBOL_GPL(apple_dcp_capture_start);
+
+/* Current coverage of a running capture, independent of its held demand. */
+bool apple_dcp_capture_indicator_visible(struct device *dev, enum apple_dcp_capture_kind kind)
+{
+	struct dcp_camera_indicator *ci;
+	struct apple_dcp *dcp;
+	unsigned int bit = dcp_capture_bit(kind);
+
+	if (!dev || !bit)
+		return false;
+	guard(device)(dev);
+	dcp = dev_get_drvdata(dev);
+	if (!dev->driver || !dcp || !dcp->camera_ind.has_surf)
+		return false;
+
+	ci = &dcp->camera_ind;
+	guard(mutex)(&ci->ctl);
+	guard(spinlock_irqsave)(&ci->lock);
+	return dcp_ind_capture_visible(&ci->state, ci->active_mask, bit);
+}
+EXPORT_SYMBOL_GPL(apple_dcp_capture_indicator_visible);
 
 static struct dcp_ind_presentation dcp_indicator_frame_presentation(struct drm_framebuffer *fb)
 {
