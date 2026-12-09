@@ -190,6 +190,9 @@ def aura_generated(aura):
 
 def scan(roots):
     syms, paths = generated()
+    # Values written to a power-state word, not words: no firmware dependence to track.
+    sleep = module('sleep-adt-check')
+    not_fw = {(f'drivers/soc/apple/{h}', d) for h in {b[0] for b in sleep.NAMED} for d in sleep.NOT_WORDS}
     aura_syms = aura_generated(roots['aura']) if roots.get('aura') else set()
     rows = []
     listing = {k: files(v) for k, v in roots.items() if v}
@@ -214,6 +217,8 @@ def scan(roots):
                         claimed.add((which, path, n))
                     hits[(path, sym)].append(n)
         for (path, sym), lines in sorted(hits.items()):
+            if (path, sym) in not_fw:
+                continue
             sym = sym or f'{len(lines)} values'
             done = ((which == 'linux' and ((path, sym) in syms or path in paths))
                     or (which == 'aura' and (path, sym) in aura_syms))

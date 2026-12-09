@@ -127,6 +127,16 @@ def named_define(t):
     return re.sub(r'(#define T6020_PS_DISPEXT1_BE\s+)0x328', r'\g<1>0x330', t, count=1)
 
 
+def named_east_word(t):
+    # A word of a longer prefix (T6000_PS_EAST_: reg 2) is bound by that prefix, not T6000_PS_.
+    return re.sub(r'(#define T6000_PS_EAST_SIO\s+)0x180', r'\g<1>0x188', t, count=1)
+
+
+def named_alias_reg(t):
+    # An alias that names its own reg (T6030_PS_GPU_AFR: AFR on reg 44) is checked there.
+    return re.sub(r'(#define T6030_PS_GPU_AFR\s+)0x100', r'\g<1>0x108', t, count=1)
+
+
 def named_adt_word(t):
     d = json.loads(t)
     d['boards']['j475d']['names']['DISP0_BRC'] = [[2, '0x2d8']]
@@ -143,7 +153,9 @@ MUTATIONS = {'named-define': (Path(chk.SOC) / 'sleep-t6020.h', named_define),
              'named-adt-word': (Path(chk.DATA), named_adt_word), 'named-board': (Path(chk.DATA), named_board),
              'drop-word': (Path(chk.SOC) / 'sleep-t6030.h', drop_word),
              'repeat-word': (Path(chk.SOC) / 'sleep-t8152.h', repeat_word),
-             'adt-word': (Path(chk.DATA), adt_word), 'other-pmgr': (Path(chk.DATA), other_pmgr)}
+             'adt-word': (Path(chk.DATA), adt_word), 'other-pmgr': (Path(chk.DATA), other_pmgr),
+             'named-east-word': (Path(chk.SOC) / 'sleep-t6000.h', named_east_word),
+             'named-alias-reg': (Path(chk.SOC) / 'sleep-t6030.h', named_alias_reg)}
 
 
 def main():

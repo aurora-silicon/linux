@@ -23,8 +23,11 @@ takes every plain hex define of a prefix and finds the pmgr1 "devices" entry
 of that name (48 bytes: u32 flags, ..., u8 at +10 = word index, u8 at +11 =
 ps-regs triple index, name at +32; the word is at the triple's offset + 8 *
 index of the triple's reg). On every named board the define must equal a
-word of that name in the binding's reg. ALIASES names the few defines whose
-name is not the ADT's.
+word of that name in the binding's reg. A define is bound by the longest
+prefix of its header that matches it (T6000_PS_EAST_SIO is SIO's reg 2
+word). ALIASES names the few defines whose name is not the ADT's (and the
+reg, for a word outside its prefix's reg); NOT_WORDS lists the values a
+prefix also names that are written to a word, not words.
 
 sleep-adt.json holds those per-board lists (and, for boards of a NAMED
 binding, the reg and word of each name the headers ask for) with the build
@@ -75,20 +78,39 @@ T6020_BOARDS = ('j414s', 'j416s', 'j474s')
 T6021_BOARDS = ('j414c', 'j416c', 'j475c', 'j475d', 'j180d')
 T602X_PMGR = ('pmgr1,t6020', 'pmgr1,t6021')
 
-# (header under drivers/soc/apple, define prefix, ADT pmgr compatibles, ps-regs reg index, boards)
+T600X_BOARDS = ('j314s', 'j316s', 'j314c', 'j316c', 'j375c', 'j375d')
+T600X_PMGR = ('pmgr1,t6000', 'pmgr1,t6001')
+T6030_BOARDS = ('j514s', 'j516s')
+T8122_BOARDS = ('j433', 'j434', 'j504', 'j613', 'j615')
+
+# (header under drivers/soc/apple, define prefix, ADT pmgr compatibles, ps-regs reg index, boards).
+# A define is bound by the longest prefix of its header that matches it (T6000_PS_AON_MSG is
+# AON_MSG's reg 1 word, not the reg 0 word of a device named AON_MSG).
 NAMED = [
+    ('sleep-t6000.h', 'T6000_PS_', T600X_PMGR, 0, T600X_BOARDS),
+    ('sleep-t6000.h', 'T6000_PS_AON_', T600X_PMGR, 1, T600X_BOARDS),
+    ('sleep-t6000.h', 'T6000_PS_EAST_', T600X_PMGR, 2, T600X_BOARDS),
     ('sleep-t6020.h', 'T6020_PS_', T602X_PMGR, 0, T6020_BOARDS + T6021_BOARDS),
     ('sleep-t6020.h', 'T6020_PSA_', T602X_PMGR, 1, T6020_BOARDS + T6021_BOARDS),
     ('sleep-t6020.h', 'T6020_PSE_', T602X_PMGR, 2, T6020_BOARDS + T6021_BOARDS),
     ('sleep-t6020.h', 'T6020_PSG_', T602X_PMGR, 44, T6020_BOARDS + T6021_BOARDS),
     ('sleep-t6020.h', 'T6021_PSS_', T602X_PMGR, 3, T6021_BOARDS),
+    ('sleep-t6030.h', 'T6030_PS_', ('pmgr1,t6030',), 0, T6030_BOARDS),
+    ('sleep-t6030.h', 'T6030_AON_', ('pmgr1,t6030',), 1, T6030_BOARDS),
+    ('sleep-t8122.h', 'T8122_PS_', ('pmgr1,t8122',), 0, T8122_BOARDS),
+    ('sleep-t8122.h', 'T8122_AON_', ('pmgr1,t8122',), 1, T8122_BOARDS),
 ]
 
-# define -> ADT device name, where the define does not carry the ADT's name
+# define -> ADT device name, or (name, ps-regs reg index) for a word outside its prefix's reg,
+# where the define does not carry the ADT's name
 ALIASES = {
     'T6020_PSA_LAST': 'MTP_DMA',
     'T6020_PSE_APCIE_GPSHR': 'APCIE_GPSHR_SYS',
+    'T6030_PS_GPU_AFR': ('AFR', 44),
 }
+
+# Defines of a NAMED prefix that are values written to a power-state word, not words.
+NOT_WORDS = {'T6030_PS_GPU_AFR_ON', 'T6030_PS_GPU_AFR_AUTO', 'T8122_PS_AUTO_IDLE'}
 
 
 def adt_parse(b, o=0):
@@ -173,9 +195,16 @@ def named_defines(root):
     out = []
     for bind in NAMED:
         header, prefix = bind[0], bind[1]
+        longer = [b[1] for b in NAMED if b[0] == header and b[1] != prefix and b[1].startswith(prefix)]
         text = (root / SOC / header).read_text()
         for m in re.finditer(rf'^#define ({re.escape(prefix)}([A-Z0-9_]+))[ \t]+(0x[0-9a-fA-F]+)[ \t]*$', text, re.M):
-            out.append((header, m[1], ALIASES.get(m[1], m[2]), int(m[3], 16), bind))
+            if m[1] in NOT_WORDS or any(m[1].startswith(p) for p in longer):
+                continue
+            name = ALIASES.get(m[1], m[2])
+            reg = bind[3]
+            if isinstance(name, tuple):
+                name, reg = name
+            out.append((header, m[1], name, int(m[3], 16), bind[:3] + (reg,) + bind[4:]))
     return out
 
 
@@ -284,7 +313,7 @@ def named(root, boards=None):
     errors, bound = [], set()
     defs = named_defines(root)
     for bind in NAMED:
-        if not any(d[4] is bind for d in defs):
+        if not any(d[4][:2] == bind[:2] for d in defs):
             errors.append(f'{bind[0]}: no {bind[1]}* defines')
     for header, define, name, value, (_, _, compats, reg, want_boards) in defs:
         bad = []
