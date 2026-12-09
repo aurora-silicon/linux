@@ -12,11 +12,11 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use kernel::alloc::kvec::PushError;
 use kernel::bindings;
 use kernel::device::{Bound, Device};
-use kernel::dma_fence::Fence;
+use kernel::dma_fence::{Fence, RawDmaFence};
 use kernel::drm::gem::{BaseObject, IntoGEMObject};
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
-use kernel::sync::{new_mutex, Arc, Mutex};
+use kernel::sync::{new_mutex, Arc, Mutex, MutexGuard};
 use kernel::time::{Delta, Instant, Monotonic};
 use kernel::uapi;
 
@@ -26,8 +26,8 @@ use crate::driver::AuroraDrmDevice;
 use crate::fence::StampSlot;
 use crate::file::{FileQuota, QuotaClaim, QuotaKind};
 use crate::fw::{
-    ClassicRenderPipe, Firmware, FwObj, CL_R_FS_QSTATE_OFF, CL_R_FS_USER_STAMP_OFF,
-    CL_R_TA_QSTATE_OFF, CL_R_TA_USER_STAMP_OFF,
+    ClassicRenderPipe, Firmware, FwObj, CLASSIC_DRAIN_POLLS, CLASSIC_DRAIN_POLL_US,
+    CL_R_FS_QSTATE_OFF, CL_R_FS_USER_STAMP_OFF, CL_R_TA_QSTATE_OFF, CL_R_TA_USER_STAMP_OFF,
 };
 use crate::gem::{self, AuroraBo};
 use crate::shim;
@@ -1378,11 +1378,11 @@ impl Vm {
 
     /// Lazily lease this VM's single Classic 27.2 Render `(TA, FS)` pipe pair from `Firmware`,
     /// initialize that pair's device-lifetime PB/UMA pool once, and map its pages into this VM.
-    pub(crate) fn ensure_classic_render_ready(
+    fn ensure_classic_render_ready(
         &self,
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         fw: &Arc<Firmware>,
-    ) -> Result<Arc<StampSlot>> {
+    ) -> Result {
         let leasing = self.classic_render_pipe.lock().is_none();
         if leasing {
             self.reclaim_before_lease(fw)?;
@@ -1498,7 +1498,100 @@ impl Vm {
             self.classic_render_mapped_pair
                 .store(pair_id, Ordering::Release);
         }
-        Ok(st.stamp_slot.clone())
+        Ok(())
+    }
+
+    /// Whether firmware is done with pass slot `rslot`'s last job: both TA and FS completion
+    /// stamps and both ring read cursors passed it. The FS stamp ends the job's fence; the TA
+    /// stamp (written by RTKit's TA notifier from `ta_work + 0x878`) and the read cursors follow,
+    /// and FS's own-TA barrier waits on `ta_fw_stamp`, so all four are checked before
+    /// `rwork[rslot]` or `scene[rslot]` is rewritten.
+    fn classic_pass_slot_retired(pipe: &ClassicRenderPipe, rslot: usize) -> bool {
+        let target = pipe.slot_target[rslot];
+        let rg = pipe.rgraph.cpu;
+        // SAFETY: offsets lie within `rgraph` (`CL_R_GRAPH_BYTES`).
+        let (ta_st, fs_st, ta_rd, fs_rd) = unsafe {
+            shim::flush_inval_range(rg.add(CL_R_TA_USER_STAMP_OFF), 64);
+            shim::flush_inval_range(rg.add(CL_R_FS_USER_STAMP_OFF), 64);
+            shim::flush_inval_range(rg.add(CL_R_TA_QSTATE_OFF), 0x60);
+            shim::flush_inval_range(rg.add(CL_R_FS_QSTATE_OFF), 0x60);
+            let rd = |off: usize| u32::from_le(core::ptr::read_volatile(rg.add(off).cast::<u32>()));
+            (
+                rd(CL_R_TA_USER_STAMP_OFF),
+                rd(CL_R_FS_USER_STAMP_OFF),
+                rd(CL_R_TA_QSTATE_OFF + 0x30),
+                rd(CL_R_FS_QSTATE_OFF + 0x30),
+            )
+        };
+        ta_st.wrapping_sub(target) < 0x8000_0000
+            && fs_st.wrapping_sub(target) < 0x8000_0000
+            && (ta_rd.wrapping_sub(pipe.slot_ta_head[rslot]) & 0xff) < 0x80
+            && (fs_rd.wrapping_sub(pipe.slot_fs_head[rslot]) & 0xff) < 0x80
+    }
+
+    /// Lease and map this VM's Classic render pair if needed, then lock it for one render once
+    /// the pass slot that render uses is free, and scrub the pass buffers if a GPU recovery
+    /// happened since the pair's last render (`classic_render_prepare`). A slot is reused only
+    /// after its last job retired, as stock does (`g16/slots.rs`); a recovery since that job
+    /// dropped it. The wait sleeps on the pair's oldest pending fence with the lock dropped,
+    /// bounded by `wait_ms` like every wait on the queue's own work; a timeout fails the kick
+    /// before anything is committed. Returns the locked pair and the reset generation it is
+    /// clean for.
+    pub(crate) fn lock_classic_render(
+        &self,
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        fw: &Arc<Firmware>,
+        wait_ms: u32,
+    ) -> Result<(MutexGuard<'_, Option<VmClassicRenderState>>, u64)> {
+        self.ensure_classic_render_ready(ddev, fw)?;
+        let mut polls = 0u32;
+        loop {
+            if !fw.is_healthy() {
+                return Err(EIO);
+            }
+            let guard = self.classic_render_pipe.lock();
+            let st = guard.as_ref().ok_or(ENODEV)?;
+            st.stamp_slot.drain_retired_timestamps();
+            let rp = st.pipe.pool.as_deref().ok_or(ENODEV)?;
+            let rslot = (st.pipe.submitted as usize) % CLASSIC_RENDER_SLOTS;
+            let busy = st.pipe.slot_target[rslot] != 0
+                && rp.last_reset_gen.load(Ordering::Acquire) == fw.reset_generation()
+                && !Self::classic_pass_slot_retired(&st.pipe, rslot);
+            if !busy {
+                let prepared_rgen = Self::classic_render_prepare(rp)?;
+                return Ok((guard, prepared_rgen));
+            }
+            let oldest = st.stamp_slot.oldest_pending();
+            let in_flight = st.stamp_slot.in_flight() as u32;
+            let pair = st.pipe.pair_id;
+            drop(guard);
+            if let Some(f) = oldest {
+                // SAFETY: `f.raw()` is a live referenced `struct dma_fence`.
+                let ret = unsafe {
+                    bindings::dma_fence_wait_timeout(
+                        f.raw(),
+                        true,
+                        bindings::__msecs_to_jiffies(wait_ms) as isize,
+                    )
+                };
+                if ret < 0 {
+                    return Err(Error::from_errno(ret as i32));
+                }
+                if ret == 0 {
+                    fw.log_kick_timeout("classic_pass_slot", pair, self.asid, in_flight, wait_ms);
+                    return Err(ETIMEDOUT);
+                }
+            } else {
+                /* The job's fence ended with its FS stamp; the TA stamp and the read cursors
+                 * follow within the drain budget a finishing pipe gets. */
+                if polls >= CLASSIC_DRAIN_POLLS {
+                    fw.log_kick_timeout("classic_pass_slot", pair, self.asid, 0, 500);
+                    return Err(ETIMEDOUT);
+                }
+                polls += 1;
+                kernel::time::delay::fsleep(Delta::from_micros(CLASSIC_DRAIN_POLL_US));
+            }
+        }
     }
 
     /// Return `(fs_user_stamp_va, last_target, fs_event_id, had_initbm)` for an optional
@@ -1581,7 +1674,7 @@ impl Vm {
     /// scrub the pass buffers if a GPU recovery happened since this pair's last render. Returns
     /// the reset generation the pair is clean for, to be passed to `classic_render_acquire`.
     /// Caller holds `self.classic_render_pipe`.
-    pub(crate) fn classic_render_prepare(rp: &ClassicRenderPool) -> Result<u64> {
+    fn classic_render_prepare(rp: &ClassicRenderPool) -> Result<u64> {
         let cur_rgen = rp.fw.reset_generation();
         if rp.last_reset_gen.load(Ordering::Acquire) != cur_rgen {
             Self::scrub_classic_render_slots(rp, false)?;

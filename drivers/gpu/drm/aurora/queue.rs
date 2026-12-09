@@ -3307,7 +3307,7 @@ impl Queue {
             let mut render_layout: Option<SksmTargetLayout> = None;
 
             /* Pre-validate Classic render geometry & ensure per-VM render/compute backing before backpressure */
-            let mut classic_ren_slot: Option<Arc<StampSlot>> = None;
+            let mut classic_render = None;
             if self.spec.is_classic() {
                 if is_compute {
                     if g.classic_comp.is_none() {
@@ -3341,8 +3341,8 @@ impl Queue {
                         );
                         return Err(E2BIG);
                     }
-                    let rslot_arc = self.vm.ensure_classic_render_ready(ddev, &self.fw)?;
-                    classic_ren_slot = Some(rslot_arc);
+                    /* The pair's pass slot is free from here to the publish. */
+                    classic_render = Some(self.vm.lock_classic_render(ddev, &self.fw, wait_ms)?);
                 }
             } else if !is_compute {
                 /* Back the target before pushing fences or entering the kick gate: take the
@@ -3378,18 +3378,10 @@ impl Queue {
             }
 
             /* Backpressure (run BEFORE enter_kick_gate so blocked waits never hold kick_in_flight
-             * across firmware recovery). Keep 2 guard slots on Classic render so firmware finishes
-             * TA notifier & FS retirement before any pass slot can be reused. */
-            {
+             * across firmware recovery). A Classic render waited for its pass slot above. */
+            if !self.spec.is_classic() || is_compute {
                 let (slot_ref, cap): (&StampSlot, usize) = if self.spec.is_classic() {
-                    if is_compute {
-                        (&self.stamp_slot, CL_WORK_SLOTS.saturating_sub(1).max(1))
-                    } else {
-                        (
-                            classic_ren_slot.as_deref().ok_or(ENODEV)?,
-                            CLASSIC_RENDER_SLOTS.saturating_sub(2).max(1),
-                        )
-                    }
+                    (&self.stamp_slot, CL_WORK_SLOTS.saturating_sub(1).max(1))
                 } else if is_compute {
                     (&self.stamp_slot, SKSM_COMP_SLOTS.saturating_sub(1).max(1))
                 } else {
@@ -4287,69 +4279,11 @@ impl Queue {
                     None
                 };
                 let ts_writes = self.resolve_timestamps(cmd, false)?;
-                let mut rp_guard = self.vm.classic_render_pipe.lock();
+                let (mut rp_guard, prepared_rgen) = classic_render.take().ok_or(ENODEV)?;
                 let st = (*rp_guard).as_mut().ok_or(ENODEV)?;
-                st.stamp_slot.drain_retired_timestamps();
                 let render_in_flight = st.stamp_slot.in_flight() > 0;
                 let rslot = (st.pipe.submitted as usize) % CLASSIC_RENDER_SLOTS;
 
-                /* Classic 27.2 slot retirement guard: `FS`'s own-TA barrier waits on `ta_fw_stamp`,
-                 * NOT `ta_user_stamp` (which RTKit's TA notifier service writes asynchronously from
-                 * `ta_work + 0x878`). Never overwrite or zero `rwork[rslot]` / `scene[rslot]` until
-                 * BOTH TA & FS user stamps AND TA & FS ring READ pointers have passed the previous
-                 * occupant of `rslot`. */
-                let prev_slot_target = st.pipe.slot_target[rslot];
-                if prev_slot_target != 0 && self.fw.is_healthy() {
-                    let prev_ta_head = st.pipe.slot_ta_head[rslot];
-                    let prev_fs_head = st.pipe.slot_fs_head[rslot];
-                    let rg_cpu = st.pipe.rgraph.cpu;
-                    let mut retired = false;
-                    for iter in 0..10_200u32 {
-                        if !self.fw.is_healthy() {
-                            break;
-                        }
-                        // SAFETY: offsets lie within `rgraph` (`CL_R_GRAPH_BYTES`).
-                        let (ta_st, fs_st, ta_rd, fs_rd) = unsafe {
-                            shim::flush_inval_range(rg_cpu.add(CL_R_TA_USER_STAMP_OFF), 64);
-                            shim::flush_inval_range(rg_cpu.add(CL_R_FS_USER_STAMP_OFF), 64);
-                            shim::flush_inval_range(rg_cpu.add(CL_R_TA_QSTATE_OFF), 0x60);
-                            shim::flush_inval_range(rg_cpu.add(CL_R_FS_QSTATE_OFF), 0x60);
-                            (
-                                u32::from_le(core::ptr::read_volatile(
-                                    rg_cpu.add(CL_R_TA_USER_STAMP_OFF).cast::<u32>(),
-                                )),
-                                u32::from_le(core::ptr::read_volatile(
-                                    rg_cpu.add(CL_R_FS_USER_STAMP_OFF).cast::<u32>(),
-                                )),
-                                u32::from_le(core::ptr::read_volatile(
-                                    rg_cpu.add(CL_R_TA_QSTATE_OFF + 0x30).cast::<u32>(),
-                                )),
-                                u32::from_le(core::ptr::read_volatile(
-                                    rg_cpu.add(CL_R_FS_QSTATE_OFF + 0x30).cast::<u32>(),
-                                )),
-                            )
-                        };
-                        let ta_done = ta_st.wrapping_sub(prev_slot_target) < 0x8000_0000;
-                        let fs_done = fs_st.wrapping_sub(prev_slot_target) < 0x8000_0000;
-                        let ta_ring_done = (ta_rd.wrapping_sub(prev_ta_head) & 0xff) < 0x80;
-                        let fs_ring_done = (fs_rd.wrapping_sub(prev_fs_head) & 0xff) < 0x80;
-                        if ta_done && fs_done && ta_ring_done && fs_ring_done {
-                            retired = true;
-                            break;
-                        }
-                        if iter < 200 {
-                            core::hint::spin_loop();
-                        } else {
-                            fsleep(Delta::from_micros(50));
-                        }
-                    }
-                    if !retired && !self.fw.is_healthy() {
-                        return Err(EIO);
-                    }
-                }
-
-                let prepared_rgen =
-                    Vm::classic_render_prepare(st.pipe.pool.as_deref().ok_or(ENODEV)?)?;
                 let (fence, stamp_val) =
                     st.stamp_slot
                         .push_full(cmd.seq, false, g.progress_vmap_ptr, ts_writes)?;
