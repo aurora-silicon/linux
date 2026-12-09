@@ -351,6 +351,10 @@ static const struct ave_mctf_layout ave_mctf_layouts[] = {
 	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T6050_26C5035, 12, false),
 	/* M5 (T8142), macOS 27.2 (26B123): not yet tested on hardware */
 	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T8142_26B123, 12, false),
+	/* M6 (T8152, J873g), macOS 27.2 (26B123): 26B123 layout, stream 12 */
+	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T8152_26B123, 12, true),
+	/* M6 (T8152, J804/J833ct), macOS 27.2 (26B7124): not yet tested on hardware */
+	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T8152_26B7124, 12, false),
 };
 
 const struct ave_mctf_layout *ave_mctf_layout_for_crc(u32 text_crc)
