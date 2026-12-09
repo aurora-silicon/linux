@@ -8,6 +8,7 @@
  */
 /dts-v1/;
 
+#include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/interrupt-controller/apple-aic.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/spmi/spmi.h>
@@ -28,6 +29,8 @@
 		serial0 = &dockchannel;
 		/* aura's dt_set_sep(): sepfw reserved, boot-object manifests published */
 		sep = &sep;
+		/* aura's dt_setup_sio(): firmware segments + protocol-10 tables */
+		sio = &sio;
 	};
 
 	chosen {
@@ -415,11 +418,15 @@
 			compatible = "apple,t8152-cluster-cpufreq";
 			reg = <2 0x10e20000 0 0x1000>;
 			#performance-domain-cells = <0>;
+			/* ADT fast-die-ctrl-ce-map lane 0: EACC. */
+			apple,fast-die-effort = <&pmp_report 0>;
 		};
 		m6_pm_cpufreq: performance-controller@211e20000 {
 			compatible = "apple,t8152-cluster-cpufreq";
 			reg = <2 0x11e20000 0 0x1000>;
 			#performance-domain-cells = <0>;
+			/* ADT fast-die-ctrl-ce-map lane 1: PACC_ANE. */
+			apple,fast-die-effort = <&pmp_report 1>;
 		};
 
 		/*
@@ -527,6 +534,18 @@
 				nvmem-cell-names = "rtc_offset";
 			};
 
+			/*
+			 * pcIO outputs:
+			 *  0: Stockholm NFC VEN enable (ADT stockholm
+			 *     function-enable pKW8('pcIO', 0x800000, 0x160000))
+			 */
+			smc_pcio: gpio {
+				compatible = "apple,smc-pcio-gpio";
+				gpio-controller;
+				#gpio-cells = <2>;
+				apple,output-commands = /bits/ 64 <0x0016000000800000>;
+			};
+
 			m6_smc_hwmon: hwmon {
 				compatible = "apple,smc-hwmon";
 				#thermal-sensor-cells = <1>;
@@ -565,9 +584,9 @@
 #include "t8152-j873-n1.dtsi"
 
 #include "t8152-j873-pmc.dtsi"
-#include "t8152-j873-qspi.dtsi"
 
 #include "t8152-peripherals.dtsi"
+#include "t8152-j873-qspi.dtsi"
 
 /* Retain the register view published by this board's live hardware capture. */
 &error_handler {
@@ -699,9 +718,11 @@
 #include "t8152-j873-ave.dtsi"
 #include "t8152-j873-jpeg.dtsi"
 #include "t8152-j873-prores.dtsi"
+#include "t8152-j873-ane.dtsi"
 #include "t8152-j873-sep.dtsi"
 #include "t8152-j873-thermal.dtsi"
 #include "t8152-j873-usb4.dtsi"
+#include "t8152-j873-sleep.dtsi"
 
 /*
  * The low-power profile holds PHPC (Heatpipe Power, live under Linux on
@@ -715,4 +736,106 @@
 	apple,power-key-id = "PHPC";
 	/* Tell the SMC when the low-power platform profile is on. */
 	apple,low-power-smc-notice;
+};
+
+&pmp_report {
+	status = "okay";
+
+	/*
+	 * AVE is soc-device record 19 (0x13), DVFS ordinal 9 -> SOC-DEV-DVFS
+	 * entry 0x40 (0x37 + 9). Its performance request votes the SOC rail
+	 * through the PMP's static PMC voter agent while encoding.
+	 */
+	pmp_report_ave: report@13 {
+		compatible = "apple,t8152-pmp-v2-report-entry",
+			     "apple,t8140-pmp-v2-report-entry";
+		reg = <0x13>;
+		label = "pmp-ave";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_ave>;
+		apple,dvfs = <0x40 2>;
+	};
+
+	/*
+	 * AVD is soc-device record 20 (0x14), DVFS ordinal 10 -> SOC-DEV-DVFS
+	 * entry 0x41 (0x37 + 10). Its performance request votes the SOC rail
+	 * through the PMP's static PMC voter agent during demanding decode.
+	 */
+	pmp_report_avd: report@14 {
+		compatible = "apple,t8152-pmp-v2-report-entry",
+			     "apple,t8140-pmp-v2-report-entry";
+		reg = <0x14>;
+		label = "pmp-avd";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_avd>;
+		apple,dvfs = <0x41 2>;
+	};
+
+	/*
+	 * Both JPEG engines share soc-device record 22 (0x16), DVFS ordinal 12
+	 * -> SOC-DEV-DVFS entry 0x43 (0x37 + 12).
+	 */
+	pmp_report_jpg: report@16 {
+		compatible = "apple,t8152-pmp-v2-report-entry",
+			     "apple,t8140-pmp-v2-report-entry";
+		reg = <0x16>;
+		label = "pmp-jpg";
+		#power-domain-cells = <0>;
+		apple,dvfs = <0x43 2>;
+	};
+
+	/*
+	 * ProRes (SCODEC) is soc-device record 23 (0x17), DVFS ordinal 13 ->
+	 * SOC-DEV-DVFS entry 0x44 (0x37 + 13).
+	 */
+	pmp_report_prores: report@17 {
+		compatible = "apple,t8152-pmp-v2-report-entry",
+			     "apple,t8140-pmp-v2-report-entry";
+		reg = <0x17>;
+		label = "pmp-prores";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_scodec>;
+		apple,dvfs = <0x44 2>;
+	};
+};
+
+&ave {
+	power-domains = <&ps_ave>, <&pmp_report_ave>;
+	power-domain-names = "core", "perf";
+};
+
+&avd {
+	power-domains = <&ps_avd>, <&pmp_report_avd>;
+	power-domain-names = "core", "perf";
+};
+
+&jpeg0 {
+	power-domains = <&ps_jpg0>, <&pmp_report_jpg>;
+	power-domain-names = "core", "perf";
+};
+
+&jpeg1 {
+	power-domains = <&ps_jpg1>, <&pmp_report_jpg>;
+	power-domain-names = "core", "perf";
+};
+
+&apr {
+	power-domains = <&ps_scodec>, <&pmp_report_prores>;
+	power-domain-names = "core", "perf";
+};
+
+/* Stockholm NFC: VEN enable line via SMC pcIO (aop_spmi0 enabled SoC-wide). */
+&stockholm {
+	enable-gpios = <&smc_pcio 0 GPIO_ACTIVE_HIGH>;
+};
+
+/*
+ * ADT /arm-io/aon-ptd ptd_data_table entries: "IFtb" (ver=1, start=0x62,
+ * slots=4) and "2PCR" (ver=1, start=0xbe, slots=1). Only the fourth (peek)
+ * aperture is read.
+ */
+&aon_ptd {
+	apple,battery-record = <0x49467462 1 0x62 4>;
+	apple,power-budget-record = <0x32504352 1 0xbe 1>;
+	status = "okay";
 };

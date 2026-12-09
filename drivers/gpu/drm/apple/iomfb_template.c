@@ -410,6 +410,8 @@ static void dcp_edr_prepare_v27(struct apple_dcp *dcp, struct dcp_swap_v27 *swap
 	next = dcp_edr_next_timed(cur, target, cap, prev_sdr, sdr, us);
 	dcp->edr_step = now;
 	bri = (u64)sdr * next / DCP_EDR_UNITY;
+	/* No BLM settle for the frame this swap shows (iomfb_v27_blm_on_displayed()). */
+	WRITE_ONCE(dcp->v27_blm_edr, true);
 	swap->brightness_update = 1;
 	swap->brightness_nits = dcp_binary64_ratio(bri, 1);
 	swap->bl_flags[2] = 1;
@@ -3510,6 +3512,10 @@ static void dcpep_cb_hotplug(struct apple_dcp *dcp, u64 *connected)
 	}
 	if (*connected && READ_ONCE(dcp->hdmi_crtc_off))
 		cancel_delayed_work(&dcp->hdmi_off_unplug_wq);
+	/* The firmware shuts a desktop external pipe down with its display. */
+	if (!(*connected) && !dcp->main_display &&
+	    dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp->desktop_external)
+		WRITE_ONCE(dcp->ext272_pipe_off, true);
 	/*
 	 * T6040 S2R: the unplug an external output reports when its link and pipe go down for
 	 * the sleep. The display is still there, and the link work after the wake brings it
@@ -4925,8 +4931,14 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	 * mode state invalid and queued frames held, so recovery sets the CM
 	 * mode and the surface tags together. H17G has no IOMFB queue for it
 	 * (-EOPNOTSUPP) and keeps the firmware's mode and the BT.2020 tag.
+	 *
+	 * The black picture was seen on the fixed HDMI output. A Type-C
+	 * DisplayPort output (native or tunnelled) showed PQ correctly in the
+	 * firmware's own mode and shows it over-exposed since A007(0) is
+	 * sent, so it keeps the firmware's mode and the BT.2020 tag.
 	 */
 	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && !dcp_has_panel(dcp) && !paired &&
+	    !dcp_is_typec_output(dcp) &&
 	    dcp->output_pq && dcp_methods[dcpep_v27_cm_mode_a007].tag[0]) {
 		ret = dcp_v27_set_cm_mode(dcp, 0);
 		if (ret && ret != -EOPNOTSUPP) {

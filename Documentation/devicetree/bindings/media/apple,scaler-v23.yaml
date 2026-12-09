@@ -21,8 +21,8 @@ description: |
   gate belongs to that DART, rather than the scaler functional domains.
   Keep the device disabled until its firmware handoff, clocks,
   power and reset ownership have been qualified. They have been on
-  T8142 and T6050, whose firmware cores the OS starts from the image
-  the boot loader pre-loads.
+  T8142, T6050 and T8152, whose firmware cores the OS starts from the
+  image the boot loader pre-loads.
 
 properties:
   compatible:
@@ -113,9 +113,10 @@ allOf:
             const: apple,t8152-scaler
     then:
       properties:
-        status:
-          const: disabled
+        power-domains:
+          minItems: 2
+          maxItems: 2
       required:
-        - status
+        - power-domains
 
 additionalProperties: false

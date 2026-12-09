@@ -488,10 +488,12 @@ static const struct ave_variant ave_t8142 = {
  * The M6 (T8152) with the macOS 27.2 (26B123) stub, as on the Mac mini
  * (J873g): TEXT 0x14c000 (CRC 90325b61) and DATA 0x12c000. Uses device 30
  * (handshake type 30), the v40 coprocessor register layout, SVE mailbox idle
- * at +0x118, and the 26B123 command layout.
+ * at +0x118, and the 26B123 command layout. The J804/J833ct 27.2 build
+ * (26B7124, also 27.2.1 26B7131) is the same code under another CRC.
  */
 static const struct ave_fw_build ave_t8152_builds[] = {
 	{ "26B123", 0x14c000, 0x12c000, AVE_FW_TEXT_CRC_T8152_26B123, 0x4224 },
+	{ "26B7124", 0x14c000, 0x12c000, AVE_FW_TEXT_CRC_T8152_26B7124, 0x4224 },
 };
 
 static const struct ave_variant ave_t8152 = {
@@ -762,6 +764,7 @@ static void ave_debugfs_init(struct ave_dev *ave)
  */
 static const char *const ave_pd_names[] = { "dma", "pipe4", "pipe5", "me0",
 					    "me1", "perf" };
+static const char *const ave_core_pd_names[] = { "core", "perf" };
 
 /*
  * Map the address filter a DART of the encoder names ("dapf"), read-only,
@@ -896,11 +899,15 @@ static int ave_attach_dma_faults(struct ave_dev *ave)
 static int ave_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	bool core_pd = of_property_match_string(dev->of_node,
+						"power-domain-names",
+						"core") >= 0;
 	bool perf = of_property_match_string(dev->of_node, "power-domain-names",
 					     "perf") >= 0;
 	const struct dev_pm_domain_attach_data pd_data = {
-		.pd_names = ave_pd_names,
-		.num_pd_names = ARRAY_SIZE(ave_pd_names) - !perf,
+		.pd_names = core_pd ? ave_core_pd_names : ave_pd_names,
+		.num_pd_names = (core_pd ? ARRAY_SIZE(ave_core_pd_names) :
+				 ARRAY_SIZE(ave_pd_names)) - !perf,
 		.pd_flags = PD_FLAG_DEV_LINK_ON,
 	};
 	struct ave_dev *ave;

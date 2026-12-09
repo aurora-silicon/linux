@@ -412,6 +412,7 @@ struct apple_dcp {
 	     typec_follow_retiring, typec_work_enabled, crashed, t8132_release_late,
 	     external_link_ready, external_error, placeholder_retried, main_display, rtkit_adopted,
 	     ext_idle_paused;
+	bool desktop_external, ext272_pipe_off;
 	int fixed_connector_type;
 	void *hdmi_hpd;
 	int connector_type, external_retries;

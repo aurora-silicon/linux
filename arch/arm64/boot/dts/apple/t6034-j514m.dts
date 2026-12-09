@@ -88,3 +88,5 @@
 		reg = <0x8>;
 	};
 };
+
+#include "macbook-pro-14-lcd-camera-cutout.dtsi"

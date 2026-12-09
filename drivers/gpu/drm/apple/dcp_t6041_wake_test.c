@@ -650,11 +650,92 @@ static void dcp_t6041_v26_6_desktop_dpms(struct kunit *test)
 	dcp_t6041_s2idle_down = saved_s2idle;
 }
 
+/*
+ * Verify T604x host-stop external DCP relinking and pipe-off helpers:
+ * - dcp_ext_relinks() follows relink_ext on T6040 and DT chain->dcp phandles on T6041.
+ * - dcp_ext_chain() maps DT phandles on T6041 and peer_endpoint 1..4 on T6040.
+ * - dcp_external_pipe_off() applies to both desktop-26.6 and v27 desktop-external DCPs.
+ */
+static void dcp_t6041_ext_relink_policy(struct kunit *test)
+{
+	struct apple_dcp *host = kunit_kzalloc(test, sizeof(*host), GFP_KERNEL);
+	struct apple_dcp *ext = kunit_kzalloc(test, sizeof(*ext), GFP_KERNEL);
+	struct dcp_desktop_state *desktop = kunit_kzalloc(test, sizeof(*desktop), GFP_KERNEL);
+	struct device_node ext_node = { .phandle = 0x101 };
+	struct device ext_dev = { .of_node = &ext_node };
+	struct platform_device pdev = {};
+	struct dcp_t6041_chain chains[] = {
+		{ .name = "ext3", .dcp = 0x104 },
+		{ .name = "ext2", .dcp = 0x103 },
+		{ .name = "ext1", .dcp = 0x102 },
+		{ .name = "ext0", .dcp = 0x101 },
+		{ .name = "main", .is_main = true },
+	};
+	struct apple_dcp *saved_host = dcp_t6041_host;
+
+	KUNIT_ASSERT_NOT_NULL(test, host);
+	KUNIT_ASSERT_NOT_NULL(test, ext);
+	KUNIT_ASSERT_NOT_NULL(test, desktop);
+
+	ext->dev = &ext_dev;
+	ext->desktop = desktop;
+	host->t6041_power.chains = chains;
+	host->t6041_power.num_chains = ARRAY_SIZE(chains);
+	WRITE_ONCE(dcp_t6041_host, host);
+
+	/* T6041 (!relink_ext): external relinking is driven by chain->dcp phandles. */
+	KUNIT_EXPECT_FALSE(test, dcp_ext_relinks(host));
+	KUNIT_EXPECT_TRUE(test, dcp_ext_relinks(ext));
+	KUNIT_EXPECT_PTR_EQ(test, dcp_ext_chain(host, ext), &chains[3]);
+	ext_node.phandle = 0x104;
+	KUNIT_EXPECT_PTR_EQ(test, dcp_ext_chain(host, ext), &chains[0]);
+	ext_node.phandle = 0x999;
+	KUNIT_EXPECT_FALSE(test, dcp_ext_relinks(ext));
+	KUNIT_EXPECT_PTR_EQ(test, dcp_ext_chain(host, ext), NULL);
+
+	/* T6040 (relink_ext): maps peer_endpoint 1..4 to ext0..ext3 and skips 0/out-of-range. */
+	host->t6041_power.relink_ext = true;
+	KUNIT_EXPECT_TRUE(test, dcp_ext_relinks(host));
+	KUNIT_EXPECT_TRUE(test, dcp_ext_relinks(ext));
+
+	ext->peer_endpoint = 0;
+	KUNIT_EXPECT_PTR_EQ(test, dcp_ext_chain(host, ext), NULL);
+	ext->peer_endpoint = 1;
+	KUNIT_EXPECT_PTR_EQ(test, dcp_ext_chain(host, ext), &chains[3]);
+	ext->peer_endpoint = 2;
+	KUNIT_EXPECT_PTR_EQ(test, dcp_ext_chain(host, ext), &chains[2]);
+	ext->peer_endpoint = 3;
+	KUNIT_EXPECT_PTR_EQ(test, dcp_ext_chain(host, ext), &chains[1]);
+	ext->peer_endpoint = 4;
+	KUNIT_EXPECT_PTR_EQ(test, dcp_ext_chain(host, ext), &chains[0]);
+	ext->peer_endpoint = 5;
+	KUNIT_EXPECT_PTR_EQ(test, dcp_ext_chain(host, ext), NULL);
+
+	platform_set_drvdata(&pdev, ext);
+	desktop->ext_pipe_off = true;
+	ext->fw_compat = DCP_FIRMWARE_V_26_6_DESKTOP;
+	KUNIT_EXPECT_TRUE(test, dcp_external_pipe_off(&pdev));
+	ext->main_display = true;
+	KUNIT_EXPECT_FALSE(test, dcp_external_pipe_off(&pdev));
+	ext->main_display = false;
+	ext->fw_compat = DCP_FIRMWARE_V_27_0;
+	ext->ext272_pipe_off = true;
+	ext->desktop_external = false;
+	KUNIT_EXPECT_FALSE(test, dcp_external_pipe_off(&pdev));
+	ext->desktop_external = true;
+	KUNIT_EXPECT_TRUE(test, dcp_external_pipe_off(&pdev));
+	ext->ext272_pipe_off = false;
+	KUNIT_EXPECT_FALSE(test, dcp_external_pipe_off(&pdev));
+
+	WRITE_ONCE(dcp_t6041_host, saved_host);
+}
+
 static struct kunit_case dcp_t6041_wake_cases[] = {
 	KUNIT_CASE(dcp_t6041_wake_shown_swap),
 	KUNIT_CASE(dcp_t6041_s2idle_guards),
 	KUNIT_CASE(dcp_t6041_dpms_policy),
 	KUNIT_CASE(dcp_t6041_v26_6_desktop_dpms),
+	KUNIT_CASE(dcp_t6041_ext_relink_policy),
 	{}
 };
 

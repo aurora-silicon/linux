@@ -157,6 +157,16 @@
    "text_size": "0x14c000",
    "data_size": "0x12c000",
    "text_crc": "0x90325b61"
+  },
+  {
+   "soc": "t8152",
+   "build": "26B7124",
+   "also": [
+    "26B7131"
+   ],
+   "text_size": "0x14c000",
+   "data_size": "0x12c000",
+   "text_crc": "0x535c446a"
   }
  ]
 }
