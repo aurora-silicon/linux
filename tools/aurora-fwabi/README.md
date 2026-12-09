@@ -60,6 +60,35 @@ that must fail.
   same slots as the M1 (G13G). The SoC windows (`Physical`) are not bound
   yet.
 
+- `gpu-struct-check.py`: `drivers/gpu/drm/asahi/gpu-initdata-fields.json`
+  (per firmware build, GPU and init-data object, the fields the macOS GPU
+  driver stores to when it builds the init data, from the restore image's
+  kernelcache) against the root and main-configuration encoders in
+  `g18/fw/initdata.rs` for each profile with facts: J700 G17P (25G83), J813
+  G17G (25G76), J873 G18G (26A428, 26B123). Every constant-addressed driver write of that
+  profile must lie inside fields the builder writes in the same role; the
+  field the driver leaves zero must be unwritten; each root size must end at
+  its role's last field (G18G roots are 0xc8 for both roles, so the primary
+  root only has to hold its fields). Writes the builder makes through computed addresses (channel table,
+  control ring) or that were measured at handoff are listed with a reason and
+  fail the check if the facts start to cover them. A new encoder write must
+  be classified. The hardware-data object and region C ('hw_objects': direct
+  stores, register-indexed array starts, and offsets the builder hands to a
+  callee that fills them) are checked from the HW table: a field must start
+  at the driver's offset and hold its width; per-entry tables and ladders
+  filled in loops must start where the builder starts an array or a filled
+  range; firmware-owned words the driver leaves zero must be unwritten. Every
+  constant offset in encode_hw_data and encode_g18g_26a428_hw_data must be
+  in HW. Primary status B, which the firmware and the macOS driver share at
+  run time, is checked by access: the macOS driver must load or store exactly
+  at the driver's offset with the same width (FW-control state/ring, config
+  header, link word/pointer, the G18G recovery epoch/state/host/command/
+  reason/detail). The G18G policy pointers are checked as fields, for 26B123
+  after the driver's G18G_26B123_POLICY_BANDS; the G18G status config link
+  word/pointer by access, for 26B123 after G18G_26B123_STATUS_CONFIG_BANDS.
+  Every 26A428 scalar field of both objects below the last band must move
+  onto a 26B123 field of the same size, which proves the band tables.
+
 - `gpu-image-check.py`: `drivers/gpu/drm/asahi/gpu-fw-images.json` (per
   firmware build, GPU image, role and silicon revision member, the loaded
   segments of the firmware image: offset from the first segment and size,
