@@ -52,7 +52,11 @@ Description:
 		The guarantee is against userspace on a trusted kernel: a
 		compositor, a DRM master or any process that can open the
 		device cannot remove, move or cover the indicator, which is
-		not a DRM object. It is not a guarantee against the kernel, the
+		not a DRM object. Colour stages that apply after blending (a
+		CRTC colour matrix or gamma table) are checked against the
+		indicator's colours: a setting that would make it too dark
+		to see is treated as the panel not showing it. It is not a
+		guarantee against the kernel, the
 		display firmware, or root rebooting with capture_privacy.mode=0
 		(which this file then reports as "none").
 

@@ -535,4 +535,69 @@ static inline unsigned int dcp_privacy_dot_pixel(const struct dcp_privacy_dot *d
 	return (unsigned int)alpha << 24 | rgb;
 }
 
+static inline unsigned int dcp_privacy_luma(unsigned int r, unsigned int g,
+					    unsigned int b)
+{
+	return (54 * r + 183 * g + 19 * b) >> 8;
+}
+
+/*
+ * The CRTC colour matrix (and on desktop firmware the gamma table) apply
+ * after blending, so they reach the indicator's slot too. Whether @rgb is
+ * still visible through them: its luma keeps a quarter of what it had and
+ * at least an eighth of full scale. @ctm is DRM's S31.32 sign-magnitude
+ * matrix (NULL: identity); @lut holds @lut_len entries of 16-bit red, green,
+ * blue at @lut_stride u16s apart (NULL: none).
+ */
+static inline bool dcp_privacy_colour_survives(unsigned int rgb, const u64 *ctm,
+					       const u16 *lut, unsigned int lut_len,
+					       unsigned int lut_stride)
+{
+	unsigned int in[3] = { (rgb >> 16) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff };
+	unsigned int out[3], c, k;
+
+	for (c = 0; c < 3; c++) {
+		s64 sum = 0;
+
+		for (k = 0; k < 3 && ctm; k++) {
+			u64 m = ctm[c * 3 + k];
+			u64 mag = m & ~(1ULL << 63);
+			s64 term;
+
+			/* Anything past 256.0 saturates the channel anyway. */
+			if (mag > (1ULL << 40))
+				mag = 1ULL << 40;
+			term = (s64)((mag * in[k]) >> 32);
+			sum += (m >> 63) ? -term : term;
+		}
+		if (!ctm)
+			sum = in[c];
+		out[c] = sum < 0 ? 0 : sum > 255 ? 255 : (unsigned int)sum;
+		if (lut && lut_len)
+			out[c] = lut[(out[c] * (lut_len - 1) + 127) / 255 * lut_stride + c] >> 8;
+	}
+	c = dcp_privacy_luma(out[0], out[1], out[2]);
+	return c * 4 >= dcp_privacy_luma(in[0], in[1], in[2]) && c >= 32;
+}
+
+/* Every colour the indicator for @mask uses survives the CRTC colour stages. */
+static inline bool dcp_privacy_mask_survives(unsigned int mask, const u64 *ctm,
+					     const u16 *lut, unsigned int lut_len,
+					     unsigned int lut_stride)
+{
+	static const struct { unsigned int bit, rgb; } colours[] = {
+		{ DCP_PRIVACY_CAMERA, DCP_PRIVACY_GREEN },
+		{ DCP_PRIVACY_HQ_MIC, DCP_PRIVACY_RED },
+		{ DCP_PRIVACY_RAW_MIC, DCP_PRIVACY_ORANGE },
+	};
+	unsigned int i;
+
+	for (i = 0; i < 3; i++)
+		if ((mask & colours[i].bit) &&
+		    !dcp_privacy_colour_survives(colours[i].rgb, ctm, lut,
+						 lut_len, lut_stride))
+			return false;
+	return true;
+}
+
 #endif /* APPLE_DCP_PRIVACY_RENDER_H */
