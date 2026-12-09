@@ -920,9 +920,19 @@ impl Uat {
     }
 
     pub(crate) fn unmap_lower_fw_range(&self, va: u64, size: u64) {
+        self.unmap_lower_fw_ranges(&[(va, size)]);
+    }
+
+    /// Unmap several lower-table ranges under one lock and one TLBI, freeing emptied tables
+    /// only after the invalidation.
+    pub(crate) fn unmap_lower_fw_ranges(&self, ranges: &[(u64, u64)]) {
         let freed = {
             let mut klpt = self.kernel_lower_pt.lock();
-            let _ = klpt.unmap_range(va, size);
+            for &(va, size) in ranges {
+                if va != 0 && size != 0 {
+                    let _ = klpt.unmap_range(va, size);
+                }
+            }
             shim::dsb_sy();
             klpt.take_freed_pt()
         };

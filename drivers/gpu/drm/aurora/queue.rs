@@ -85,6 +85,561 @@ const WORK_RING_OFF: usize = 0x5000;
 const SEQ_RING_OFF: usize = 0x25000;
 const PREEMPT_OFF: usize = 0x2d000;
 
+#[inline]
+fn pages_span(pages: &[u64]) -> u64 {
+    (pages.len() as u64) * (PAGE_SIZE as u64)
+}
+
+/// Client-VM permission of one graph mapping.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) enum ClientPerm {
+    /// Not mapped into the client VM.
+    None,
+    /// GPU read-write.
+    Rw,
+    /// GPU read-only.
+    Ro,
+    /// Firmware and GPU read-write.
+    FwRw,
+}
+
+/// One range a pooled graph maps. It goes into the client VM with the permission for the chip
+/// family and, when `lower` is set, into the firmware lower table at creation. Objects allocated
+/// with their own lower-table alias remove it themselves and have `lower == false`.
+#[derive(Copy, Clone)]
+pub(crate) struct GraphMap<O> {
+    pub(crate) obj: O,
+    m5: ClientPerm,
+    g17p: ClientPerm,
+    pub(crate) lower: bool,
+}
+
+impl<O: Copy> GraphMap<O> {
+    const fn new(obj: O, m5: ClientPerm, g17p: ClientPerm, lower: bool) -> Self {
+        Self {
+            obj,
+            m5,
+            g17p,
+            lower,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn perm(&self, is_m5: bool) -> ClientPerm {
+        if is_m5 { self.m5 } else { self.g17p }
+    }
+}
+
+/// The `(gva, bytes)` ranges of `maps` that go into the client VM (`lower == false`) or into the
+/// firmware lower table (`lower == true`); entries that do not are `(0, 0)`. Fixed size, so
+/// teardown never allocates.
+fn table_ranges<O: Copy, const N: usize>(
+    maps: &[GraphMap<O>; N],
+    is_m5: bool,
+    lower: bool,
+    range: impl Fn(O) -> (u64, u64),
+) -> [(u64, u64); N] {
+    let mut out = [(0u64, 0u64); N];
+    for (r, m) in out.iter_mut().zip(maps.iter()) {
+        let used = if lower {
+            m.lower
+        } else {
+            m.perm(is_m5) != ClientPerm::None
+        };
+        if used {
+            *r = range(m.obj);
+        }
+    }
+    out
+}
+
+/// Where the pages of one graph mapping come from.
+enum MapPages<'a> {
+    /// Pages of a firmware object.
+    Pages(&'a [u64]),
+    /// `len` bytes of a BO from byte `off`.
+    Bo(&'a AuroraBo, usize, usize),
+    /// `n` blocks of `blk` bytes of a BO, one every `stride` bytes of GPU VA.
+    Blocks {
+        bo: &'a AuroraBo,
+        n: usize,
+        blk: usize,
+        stride: u64,
+    },
+}
+
+/// Map `pages` at `gva` into `vm` with `perm` and, if `lower`, into the firmware lower table.
+fn map_pages_at(vm: &Vm, fw: &Firmware, gva: u64, pages: &[u64], perm: ClientPerm, lower: bool) -> Result {
+    match perm {
+        ClientPerm::None => {}
+        ClientPerm::Rw => vm.map_internal_pages(gva, pages)?,
+        ClientPerm::Ro => vm.map_internal_ro_pages(gva, pages)?,
+        ClientPerm::FwRw => vm.map_internal_fw_pages(gva, pages)?,
+    }
+    if lower {
+        fw.map_lower_pages(gva, pages)?;
+    }
+    Ok(())
+}
+
+/// Map one table entry. Its pages must lie inside `(gva, bytes)`, the range teardown unmaps,
+/// or nothing is mapped and `EINVAL` is returned.
+fn map_graph_range(
+    vm: &Vm,
+    fw: &Firmware,
+    bound_dev: &Device<Bound>,
+    (gva, bytes): (u64, u64),
+    perm: ClientPerm,
+    lower: bool,
+    src: MapPages<'_>,
+) -> Result {
+    if perm == ClientPerm::None && !lower {
+        return Ok(());
+    }
+    match src {
+        MapPages::Pages(pages) => {
+            if pages.is_empty() || pages_span(pages) > bytes {
+                return Err(EINVAL);
+            }
+            map_pages_at(vm, fw, gva, pages, perm, lower)
+        }
+        MapPages::Bo(bo, off, len) => {
+            if len as u64 > bytes {
+                return Err(EINVAL);
+            }
+            let pages = gem::bo_dma_pages(bo, bound_dev, off as u64, len as u64, false)?;
+            if pages_span(&pages) > bytes {
+                return Err(EINVAL);
+            }
+            map_pages_at(vm, fw, gva, &pages, perm, lower)
+        }
+        MapPages::Blocks { bo, n, blk, stride } => {
+            let span = (n as u64)
+                .checked_sub(1)
+                .and_then(|k| k.checked_mul(stride))
+                .and_then(|s| s.checked_add(blk as u64))
+                .ok_or(EINVAL)?;
+            if span > bytes || blk == 0 || blk % PAGE_SIZE != 0 || (blk as u64) > stride {
+                return Err(EINVAL);
+            }
+            let total = n.checked_mul(blk).ok_or(EINVAL)?;
+            let pages = gem::bo_dma_pages(bo, bound_dev, 0, total as u64, false)?;
+            let per_blk = blk / PAGE_SIZE;
+            if pages.len() != n * per_blk {
+                return Err(EINVAL);
+            }
+            for (i, blk_pages) in pages.chunks(per_blk).enumerate() {
+                map_pages_at(vm, fw, gva + (i as u64) * stride, blk_pages, perm, lower)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Objects an SKSM compute graph maps.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) enum CompObj {
+    KickRing,
+    Descriptors,
+    Preempt,
+    Usage,
+    Operand,
+    Pool,
+}
+
+/// Every range an SKSM compute graph maps. Creation, `bind_vm`, `client_ranges` and
+/// `lower_ranges` all walk this one table, so what is mapped and what is unmapped cannot drift.
+pub(crate) const SKSM_COMPUTE_MAPS: [GraphMap<CompObj>; 6] = [
+    GraphMap::new(CompObj::KickRing, ClientPerm::None, ClientPerm::FwRw, false),
+    GraphMap::new(CompObj::Descriptors, ClientPerm::None, ClientPerm::FwRw, false),
+    GraphMap::new(CompObj::Preempt, ClientPerm::Rw, ClientPerm::FwRw, false),
+    GraphMap::new(CompObj::Usage, ClientPerm::Rw, ClientPerm::FwRw, false),
+    GraphMap::new(CompObj::Operand, ClientPerm::Rw, ClientPerm::FwRw, false),
+    GraphMap::new(CompObj::Pool, ClientPerm::Rw, ClientPerm::Rw, true),
+];
+
+/// GPU VA layout of the SKSM compute graph of one QID: where each object of
+/// `SKSM_COMPUTE_MAPS` sits and how large it is.
+#[derive(Copy, Clone)]
+pub(crate) struct SksmComputeLayout {
+    is_m5: bool,
+    ctrl_base: u64,
+    user_base: u64,
+}
+
+impl SksmComputeLayout {
+    pub(crate) fn new(is_m5: bool, qid: u32) -> Self {
+        let slot = (qid as u64) & 31;
+        let (ctrl_base, user_base) = if is_m5 {
+            /* M5: control rings in canonical arena [0x80_0400_0000..0x80_8400_0000) above Mesa's
+             * [0x60..0x80] RO shadow; GPU-visible runtime & USC pool in [0x11_0400_0000..0x11_8400_0000). */
+            (
+                0x80_0400_0000 + slot * 0x0400_0000,
+                0x11_0400_0000 + slot * 0x0400_0000,
+            )
+        } else {
+            /* G17P: 32 x 32 MiB inside Mesa's [0x70_0000_0000..0x71_0000_0000) hole. */
+            let b = 0x70_0400_0000 + slot * 0x0200_0000;
+            (b, b)
+        };
+        Self {
+            is_m5,
+            ctrl_base,
+            user_base,
+        }
+    }
+
+    #[inline]
+    fn desc_slots(&self) -> usize {
+        if self.is_m5 {
+            SKSM_COMP_M5_DESC_SLOTS
+        } else {
+            SKSM_COMP_SLOTS
+        }
+    }
+
+    #[inline]
+    fn pool(&self) -> SksmPoolLayout {
+        SksmPoolLayout::new(self.is_m5, false, self.user_base + 0x0010_0000)
+    }
+
+    /// `(gva, bytes)` of `obj`.
+    pub(crate) fn range(&self, obj: CompObj) -> (u64, u64) {
+        match obj {
+            CompObj::KickRing => (self.ctrl_base, 0x20000),
+            CompObj::Descriptors => (
+                self.ctrl_base + 0x0004_0000,
+                (self.desc_slots() * SKSM_COMP_DESC_STRIDE) as u64,
+            ),
+            CompObj::Preempt => (self.user_base + 0x0008_0000, 0x4000),
+            CompObj::Usage => (self.user_base + 0x0009_0000, PAGE_SIZE as u64),
+            CompObj::Operand => (
+                self.user_base + 0x000a_0000,
+                if self.is_m5 { 0x44000 } else { 0x14000 },
+            ),
+            CompObj::Pool => {
+                let p = self.pool();
+                (p.gva, p.total as u64)
+            }
+        }
+    }
+
+    pub(crate) fn client_ranges(&self) -> [(u64, u64); SKSM_COMPUTE_MAPS.len()] {
+        table_ranges(&SKSM_COMPUTE_MAPS, self.is_m5, false, |o| self.range(o))
+    }
+
+    pub(crate) fn lower_ranges(&self) -> [(u64, u64); SKSM_COMPUTE_MAPS.len()] {
+        table_ranges(&SKSM_COMPUTE_MAPS, self.is_m5, true, |o| self.range(o))
+    }
+}
+
+/// Objects an SKSM render graph maps.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) enum RendObj {
+    TaKickRing,
+    FsKickRing,
+    Descriptors,
+    State,
+    PbPageList,
+    Metrics,
+    PbScratch,
+    PbDiscard,
+    Tvb,
+    TargetRec,
+    Tpc,
+    Pool,
+}
+
+/// Every range an SKSM render graph maps. Creation, `bind_vm`, `client_ranges` and
+/// `lower_ranges` all walk this one table, so what is mapped and what is unmapped cannot drift.
+pub(crate) const SKSM_RENDER_MAPS: [GraphMap<RendObj>; 12] = [
+    GraphMap::new(RendObj::TaKickRing, ClientPerm::Ro, ClientPerm::FwRw, false),
+    GraphMap::new(RendObj::FsKickRing, ClientPerm::Ro, ClientPerm::FwRw, false),
+    GraphMap::new(RendObj::Descriptors, ClientPerm::Ro, ClientPerm::FwRw, false),
+    GraphMap::new(RendObj::State, ClientPerm::Rw, ClientPerm::Rw, false),
+    GraphMap::new(RendObj::PbPageList, ClientPerm::Rw, ClientPerm::Rw, true),
+    GraphMap::new(RendObj::Metrics, ClientPerm::Rw, ClientPerm::Rw, false),
+    GraphMap::new(RendObj::PbScratch, ClientPerm::Rw, ClientPerm::Rw, true),
+    GraphMap::new(RendObj::PbDiscard, ClientPerm::Rw, ClientPerm::Rw, true),
+    GraphMap::new(RendObj::Tvb, ClientPerm::Rw, ClientPerm::Rw, true),
+    GraphMap::new(RendObj::TargetRec, ClientPerm::Rw, ClientPerm::Rw, false),
+    GraphMap::new(RendObj::Tpc, ClientPerm::Rw, ClientPerm::Rw, true),
+    GraphMap::new(RendObj::Pool, ClientPerm::Rw, ClientPerm::Rw, true),
+];
+
+/// GPU VA layout of the SKSM render graph of one `(TA, FS)` QID pair: where each object of
+/// `SKSM_RENDER_MAPS` sits and how large it is.
+#[derive(Copy, Clone)]
+pub(crate) struct SksmRenderLayout {
+    is_m5: bool,
+    cbase: u64,
+    ctrl_base: u64,
+    pool_gva: u64,
+}
+
+impl SksmRenderLayout {
+    pub(crate) fn new(is_m5: bool, pair_idx: u32) -> Self {
+        let slot = (pair_idx as u64) & 31;
+        /* Compact-window layout inside [0x10_0200_0000 .. 0x10_4200_0000) (32 x 32 MiB slices,
+         * cleanly inside Mesa's reserved [0x10_0200_0000 .. 0x10_8000_0000) G17P arena and
+         * M5 [0x10_0000_0000 .. 0x11_0000_0000) compact_range, clear of G17P VDM alias heap). */
+        let cbase = 0x10_0200_0000u64 + slot * 0x0200_0000;
+        /* Private 42-bit arena:
+         *  - M5: control rings & descriptors in canonical arena [0x81_0000_0000..0x82_0000_0000)
+         *        (above Mesa's [0x60..0x80] RO shadow, aliased RO into client VMs);
+         *        render USC pool in VM auxiliary_range [0x12_0000_0000..0x13_0000_0000).
+         *  - G17P: 32 x 64 MiB inside Mesa's [0x70_0000_0000..0x71_0000_0000) hole at
+         *        [0x70_6000_0000..0x70_e000_0000), disjoint from Compute [0x70_0400_0000..0x70_4400_0000). */
+        let (ctrl_base, pool_gva) = if is_m5 {
+            (
+                0x81_0000_0000u64 + slot * 0x0800_0000,
+                0x12_0000_0000u64 + slot * 0x0800_0000,
+            )
+        } else {
+            let rb = 0x70_6000_0000u64 + slot * 0x0400_0000;
+            (rb, rb + 0x0010_0000)
+        };
+        Self {
+            is_m5,
+            cbase,
+            ctrl_base,
+            pool_gva,
+        }
+    }
+
+    /// Bytes of the PB page list aliased into the client VM.
+    #[inline]
+    pub(crate) fn pb_page_bytes(&self) -> u64 {
+        if self.is_m5 { 0x4000 } else { 0x10000 }
+    }
+
+    /// TVB `(blocks, block bytes, GPU VA stride)`: blocks sit at `stride` intervals with unmapped
+    /// guard pages between them.
+    #[inline]
+    pub(crate) fn tvb_geometry(&self) -> (usize, usize, u64) {
+        if self.is_m5 {
+            (16, 0x80000, 0x88000)
+        } else {
+            (48, 0x20000, 0x28000)
+        }
+    }
+
+    /// Bytes of the TPC (and, on M5, GTP slices) BO.
+    #[inline]
+    pub(crate) fn target_bytes(&self) -> usize {
+        if self.is_m5 { 0x00a4_0000 } else { 0x0020_0000 }
+    }
+
+    #[inline]
+    fn pool(&self) -> SksmPoolLayout {
+        SksmPoolLayout::new(self.is_m5, true, self.pool_gva)
+    }
+
+    /// `(gva, bytes)` of `obj`.
+    pub(crate) fn range(&self, obj: RendObj) -> (u64, u64) {
+        let target_gva = self.cbase + 0x0020_0000;
+        match obj {
+            RendObj::TaKickRing => (self.ctrl_base, 0x20000),
+            RendObj::FsKickRing => (self.ctrl_base + 0x0004_0000, 0x20000),
+            RendObj::Descriptors => (
+                self.ctrl_base + 0x0008_0000,
+                (SKSM_RENDER_SLOTS * SKSM_RENDER_DESC_STRIDE) as u64,
+            ),
+            RendObj::State => (
+                self.cbase + 0x0008_0000,
+                (SKSM_RENDER_SLOTS * SKSM_STATE_SLOT_STRIDE) as u64,
+            ),
+            RendObj::PbPageList => (self.cbase, self.pb_page_bytes()),
+            RendObj::Metrics => (self.cbase + 0x0002_0000, PAGE_SIZE as u64),
+            RendObj::PbScratch => (self.cbase + 0x0004_0000, 4 * PAGE_SIZE as u64),
+            RendObj::PbDiscard => (self.cbase + 0x0006_0000, 2 * PAGE_SIZE as u64),
+            RendObj::Tvb => {
+                let (n, blk, stride) = self.tvb_geometry();
+                (
+                    self.cbase + 0x00e0_0000,
+                    ((n - 1) as u64) * stride + blk as u64,
+                )
+            }
+            RendObj::TargetRec => (
+                target_gva,
+                (SKSM_RENDER_SLOTS * SKSM_TARGET_REC_STRIDE) as u64,
+            ),
+            RendObj::Tpc => (
+                target_gva + (SKSM_RENDER_SLOTS * SKSM_TARGET_REC_STRIDE) as u64,
+                self.target_bytes() as u64,
+            ),
+            RendObj::Pool => {
+                let p = self.pool();
+                (p.gva, p.total as u64)
+            }
+        }
+    }
+
+    pub(crate) fn client_ranges(&self) -> [(u64, u64); SKSM_RENDER_MAPS.len()] {
+        table_ranges(&SKSM_RENDER_MAPS, self.is_m5, false, |o| self.range(o))
+    }
+
+    pub(crate) fn lower_ranges(&self) -> [(u64, u64); SKSM_RENDER_MAPS.len()] {
+        table_ranges(&SKSM_RENDER_MAPS, self.is_m5, true, |o| self.range(o))
+    }
+}
+
+/// Layout of an SKSM USC private-memory pool BO: driver-seeded page tables in
+/// `[0, table_bytes)`, then `blocks` blocks of `blk_bytes` that the tables describe.
+#[derive(Copy, Clone)]
+struct SksmPoolLayout {
+    is_m5: bool,
+    is_render: bool,
+    gva: u64,
+    blocks: usize,
+    blk_bytes: usize,
+    table_bytes: usize,
+    total: usize,
+}
+
+/* G17P pool tables: 4 KiB page list then the per-block run list. */
+const G17P_POOL_PAGE_LIST_BYTES: usize = 0x20_0000;
+const G17P_POOL_RUN_LIST_BYTES: usize = 0x1_0000;
+const G17P_POOL_BLOCK_BYTES: usize = 0x10_0000;
+
+impl SksmPoolLayout {
+    fn new(is_m5: bool, is_render: bool, gva: u64) -> Self {
+        if is_m5 {
+            /* G17S pools use g17s_render_blocks geometry; compute keeps at most 8 blocks (32 MiB). */
+            let blocks = if is_render {
+                SKSM_M5_RENDER_BLOCKS
+            } else {
+                SKSM_M5_COMPUTE_BLOCKS.min(8)
+            };
+            let table_bytes = Self::m5_dir_bytes() + PAGE_SIZE;
+            Self {
+                is_m5,
+                is_render,
+                gva,
+                blocks,
+                blk_bytes: SKSM_M5_RENDER_BLOCK_BYTES,
+                table_bytes,
+                total: table_bytes + blocks * SKSM_M5_RENDER_BLOCK_BYTES,
+            }
+        } else {
+            let blocks = if is_render {
+                SKSM_G17P_RENDER_BLOCKS
+            } else {
+                SKSM_G17P_COMPUTE_BLOCKS
+            };
+            let table_bytes = G17P_POOL_PAGE_LIST_BYTES + G17P_POOL_RUN_LIST_BYTES;
+            Self {
+                is_m5,
+                is_render,
+                gva,
+                blocks,
+                blk_bytes: G17P_POOL_BLOCK_BYTES,
+                table_bytes,
+                total: table_bytes + blocks * G17P_POOL_BLOCK_BYTES,
+            }
+        }
+    }
+
+    #[inline]
+    const fn m5_dir_bytes() -> usize {
+        (SKSM_M5_RENDER_DIR_ENTRIES as usize) * 8
+    }
+
+    /// Write the pool's page tables (all of `[0, table_bytes)`) as a fresh pool has them.
+    fn seed_tables(&self, bo: &AuroraBo) -> Result {
+        let vmap = bo.owned_vmap::<0>()?;
+        // SAFETY: `vmap.addr` covers the whole BO and `table_bytes < total == bo.size()`.
+        let buf =
+            unsafe { core::slice::from_raw_parts_mut(vmap.addr.cast::<u8>(), self.table_bytes) };
+        buf.fill(0);
+        let blocks_gva = self.gva + self.table_bytes as u64;
+        if self.is_m5 {
+            /* Per-page directory, then the freelist page of packed 8-byte raw block VAs. */
+            let dir_bytes = Self::m5_dir_bytes();
+            let pages_per_blk = self.blk_bytes / 0x1000;
+            for blk in 0..self.blocks {
+                let bva = blocks_gva + (blk as u64) * (self.blk_bytes as u64);
+                put_u64(buf, dir_bytes + blk * 8, bva);
+                for pg in 0..pages_per_blk {
+                    put_u64(
+                        buf,
+                        (blk * pages_per_blk + pg) * 8,
+                        bva + (pg as u64) * 0x1000,
+                    );
+                }
+            }
+        } else {
+            /* Render RunLayout::Render uses a 0x40-byte (8-qword) run stride, compute 8 bytes. */
+            let run_stride = if self.is_render { 0x40 } else { 8 };
+            for blk in 0..self.blocks {
+                let bva = blocks_gva + (blk as u64) * (self.blk_bytes as u64);
+                let run = (bva & 0x0000_ffff_ffff_f000) | (0x100u64 << 52);
+                put_u64(buf, G17P_POOL_PAGE_LIST_BYTES + blk * run_stride, run);
+                for pg in 0..0x100usize {
+                    put_u64(buf, (blk * 0x100 + pg) * 8, bva + (pg as u64) * 0x1000);
+                }
+            }
+        }
+        shim::clean_range(buf.as_mut_ptr(), self.table_bytes);
+        Ok(())
+    }
+
+    /// Encode the pool's FreeList control/state and install it in firmware slot `fl_slot`.
+    fn install(&self, fw: &Firmware, fl_slot: u32, fl_ctrl: &FwObj, fl_state: &FwObj) {
+        if self.is_m5 {
+            let freelist_gva = self.gva + Self::m5_dir_bytes() as u64;
+            // SAFETY: `fl_ctrl` & `fl_state` are 16 KiB coherent DMA pages.
+            unsafe {
+                let cs = core::slice::from_raw_parts_mut(fl_ctrl.cpu, 0x100);
+                cmd::encode_sksm_freelist_m5(
+                    cs,
+                    fl_slot,
+                    self.gva,
+                    freelist_gva,
+                    fl_state.gpu_va,
+                    self.blocks as u32,
+                    SKSM_M5_RENDER_DIR_ENTRIES,
+                    self.blk_bytes,
+                    PAGE_SIZE,
+                    self.is_render,
+                );
+                core::ptr::write_bytes(fl_state.cpu, 0, 0x40);
+            }
+            fl_ctrl.clean_range(0, 0x100);
+            fl_state.clean_range(0, 0x40);
+            fw.sksm_install_page_pool_m5(
+                fl_slot,
+                self.gva,
+                freelist_gva,
+                self.blocks,
+                SKSM_M5_RENDER_DIR_ENTRIES,
+                self.blk_bytes,
+                PAGE_SIZE,
+                true, /* G17S block descriptor format */
+            );
+        } else {
+            // SAFETY: `fl_ctrl` & `fl_state` are 16 KiB coherent DMA pages.
+            unsafe {
+                let cs = core::slice::from_raw_parts_mut(fl_ctrl.cpu, 0x80);
+                let ss = core::slice::from_raw_parts_mut(fl_state.cpu, 0x40);
+                cmd::encode_sksm_freelist_g17p(
+                    cs,
+                    ss,
+                    fl_slot,
+                    self.gva,
+                    self.gva + G17P_POOL_PAGE_LIST_BYTES as u64,
+                    fl_state.gpu_va,
+                    self.blocks as u32,
+                    self.is_render,
+                );
+            }
+            fl_ctrl.clean_range(0, 0x80);
+            fl_state.clean_range(0, 0x40);
+            fw.sksm_install_page_pool_g17p(fl_slot, self.gva, self.blocks);
+        }
+    }
+}
+
 pub(crate) struct SksmComputeGraph {
     fw: Arc<Firmware>,
     pub(crate) qid: u32,
@@ -283,20 +838,50 @@ unsafe fn seed_sksm_ctx_state_wc(ctx_cpu: *mut u8, ctx_gpu_va: u64, zero_all: bo
 }
 
 impl SksmComputeGraph {
-    pub(crate) fn unbind_vm(&mut self, vm: &Vm) {
-        let mut ranges = [
-            (self.preempt_gva, self.preempt.size as u64),
-            (self.usage_gva, self.usage.size as u64),
-            (self.operand_gva, self.operand.size as u64),
-            (self.pool_gva, self.pool_bytes as u64),
-            (0u64, 0u64),
-            (0u64, 0u64),
-        ];
-        if !self.is_m5 {
-            ranges[4] = (self.kick_gva, self.kick_ring.size as u64);
-            ranges[5] = (self.desc_gva, self.descriptors.size as u64);
+    #[inline]
+    fn layout(&self) -> SksmComputeLayout {
+        SksmComputeLayout::new(self.is_m5, self.qid)
+    }
+
+    /// Every client-VM range this graph maps (from `SKSM_COMPUTE_MAPS`).
+    fn client_ranges(&self) -> [(u64, u64); SKSM_COMPUTE_MAPS.len()] {
+        self.layout().client_ranges()
+    }
+
+    /// Where the pages of `obj` come from.
+    fn pages_of(&self, obj: CompObj) -> MapPages<'_> {
+        match obj {
+            CompObj::KickRing => MapPages::Pages(&self.kick_ring.pages),
+            CompObj::Descriptors => MapPages::Pages(&self.descriptors.pages),
+            CompObj::Preempt => MapPages::Pages(&self.preempt.pages),
+            CompObj::Usage => MapPages::Pages(&self.usage.pages),
+            CompObj::Operand => MapPages::Pages(&self.operand.pages),
+            CompObj::Pool => MapPages::Bo(&self.pool_bo, 0, self.pool_bytes),
         }
-        vm.unmap_internal_ranges(&ranges);
+    }
+
+    /// Map every entry of `SKSM_COMPUTE_MAPS` into `vm` and, at creation (`with_lower`), into
+    /// the firmware lower table. On error the caller unmaps with `unbind_vm` (and, at creation,
+    /// by dropping the graph).
+    fn map_ranges(&self, bound_dev: &Device<Bound>, vm: &Vm, with_lower: bool) -> Result {
+        let lay = self.layout();
+        for m in SKSM_COMPUTE_MAPS.iter() {
+            map_graph_range(
+                vm,
+                &self.fw,
+                bound_dev,
+                lay.range(m.obj),
+                m.perm(self.is_m5),
+                with_lower && m.lower,
+                self.pages_of(m.obj),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Remove every mapping of this graph from `vm` (one TLBI). Never allocates.
+    pub(crate) fn unbind_vm(&mut self, vm: &Vm) {
+        vm.unmap_internal_ranges(&self.client_ranges());
         if self.mapped_vm_id == vm.id {
             self.mapped_vm_id = 0;
         }
@@ -338,19 +923,7 @@ impl SksmComputeGraph {
         }
         /* Scrub all client-visible data pages on cross-VM graph reuse (preserving seeded tables). */
         self.scrub_client_pages();
-        if !self.is_m5 {
-            vm.map_internal_fw_pages(self.kick_gva, &self.kick_ring.pages)?;
-            vm.map_internal_fw_pages(self.desc_gva, &self.descriptors.pages)?;
-            vm.map_internal_fw_pages(self.preempt_gva, &self.preempt.pages)?;
-            vm.map_internal_fw_pages(self.usage_gva, &self.usage.pages)?;
-            vm.map_internal_fw_pages(self.operand_gva, &self.operand.pages)?;
-        } else {
-            vm.map_internal_pages(self.preempt_gva, &self.preempt.pages)?;
-            vm.map_internal_pages(self.usage_gva, &self.usage.pages)?;
-            vm.map_internal_pages(self.operand_gva, &self.operand.pages)?;
-        }
-        let pages = gem::bo_dma_pages(&self.pool_bo, bound_dev, 0, self.pool_bytes as u64, false)?;
-        vm.map_internal_pages(self.pool_gva, &pages)?;
+        self.map_ranges(bound_dev, vm, false)?;
         if self.mapped_asid != vm.asid {
             /* Clear QueueRecord::unk_38 on owner switch (matches QueueRecord::set_compute_owner). */
             if !self.is_m5 {
@@ -407,188 +980,45 @@ impl SksmComputeGraph {
         let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
         let prio: u8 = 2;
         let policy: u16 = 2;
-        let (ctrl_base, user_base) = if is_m5 {
-            /* M5: control rings in canonical arena [0x80_0400_0000..0x80_8400_0000) above Mesa's
-             * [0x60..0x80] RO shadow; GPU-visible runtime & USC pool in [0x11_0400_0000..0x11_8400_0000). */
-            (
-                0x80_0400_0000 + ((qid as u64) & 31) * 0x0400_0000,
-                0x11_0400_0000 + ((qid as u64) & 31) * 0x0400_0000,
-            )
-        } else {
-            /* G17P: 32 x 32 MiB inside Mesa's [0x70_0000_0000..0x71_0000_0000) hole. */
-            let b = 0x70_0400_0000 + ((qid as u64) & 31) * 0x0200_0000;
-            (b, b)
-        };
-        let kick_gva = ctrl_base;
-        let desc_gva = ctrl_base + 0x0004_0000;
-        let preempt_gva = user_base + 0x0008_0000;
-        let usage_gva = user_base + 0x0009_0000;
-        let operand_gva = user_base + 0x000a_0000;
-        let pool_gva = user_base + 0x0010_0000;
+        /* Every address and size below comes from the layout `SKSM_COMPUTE_MAPS` is walked with. */
+        let lay = SksmComputeLayout::new(is_m5, qid);
+        let (kick_gva, kick_bytes) = lay.range(CompObj::KickRing);
+        let (desc_gva, desc_bytes) = lay.range(CompObj::Descriptors);
+        let (preempt_gva, preempt_bytes) = lay.range(CompObj::Preempt);
+        let (usage_gva, usage_bytes) = lay.range(CompObj::Usage);
+        let (operand_gva, operand_bytes) = lay.range(CompObj::Operand);
+        let pool = lay.pool();
+        let pool_gva = pool.gva;
 
-        let kick_ring = fw.alloc_fw_obj_with_lower(0x20000, kick_gva)?;
-        if !is_m5 {
-            vm.map_internal_fw_pages(kick_gva, &kick_ring.pages)?;
-        }
-
-        let desc_slots = if is_m5 { SKSM_COMP_M5_DESC_SLOTS } else { SKSM_COMP_SLOTS };
+        /* Phase 1: allocate and seed every backing object. Objects allocated with a lower-table
+         * alias remove that alias themselves when dropped. Nothing is in the client VM yet. */
+        let kick_ring = fw.alloc_fw_obj_with_lower(kick_bytes as usize, kick_gva)?;
+        let desc_slots = lay.desc_slots();
         let descriptors = if is_m5 {
-            fw.alloc_fw_obj_with_lower_wc(desc_slots * SKSM_COMP_DESC_STRIDE, desc_gva)?
+            fw.alloc_fw_obj_with_lower_wc(desc_bytes as usize, desc_gva)?
         } else {
-            fw.alloc_fw_obj_with_lower(desc_slots * SKSM_COMP_DESC_STRIDE, desc_gva)?
+            fw.alloc_fw_obj_with_lower(desc_bytes as usize, desc_gva)?
         };
-        if !is_m5 {
-            vm.map_internal_fw_pages(desc_gva, &descriptors.pages)?;
-        }
-
         let graph = fw.alloc_fw_obj_wc(0xc000, false)?;
         let support = fw.alloc_fw_obj(if is_m5 { PAGE_SIZE } else { 0xc000 }, false)?;
         let records = fw.alloc_fw_obj(SKSM_COMP_REC_SLOTS * SKSM_COMP_REC_STRIDE, false)?;
         let ctx_state = fw.alloc_fw_obj_wc(0xc000, false)?;
-
-        let preempt = fw.alloc_fw_obj_with_lower(0x4000, preempt_gva)?;
-        if !is_m5 {
-            vm.map_internal_fw_pages(preempt_gva, &preempt.pages)?;
-        } else {
-            vm.map_internal_pages(preempt_gva, &preempt.pages)?;
-        }
-
-        let usage = fw.alloc_fw_obj_with_lower(PAGE_SIZE, usage_gva)?;
-        if !is_m5 {
-            vm.map_internal_fw_pages(usage_gva, &usage.pages)?;
-        } else {
-            vm.map_internal_pages(usage_gva, &usage.pages)?;
-        }
-
-        let operand_bytes: usize = if is_m5 { 0x44000 } else { 0x14000 };
-        let operand = fw.alloc_fw_obj_with_lower(operand_bytes, operand_gva)?;
-        if !is_m5 {
-            vm.map_internal_fw_pages(operand_gva, &operand.pages)?;
-        } else {
-            vm.map_internal_pages(operand_gva, &operand.pages)?;
-        }
-
+        let preempt = fw.alloc_fw_obj_with_lower(preempt_bytes as usize, preempt_gva)?;
+        let usage = fw.alloc_fw_obj_with_lower(usage_bytes as usize, usage_gva)?;
+        let operand = fw.alloc_fw_obj_with_lower(operand_bytes as usize, operand_gva)?;
         let context_high = if is_m5 {
             None
         } else {
             Some(fw.alloc_fw_obj(0x20000, false)?)
         };
-
         let fl_ctrl = fw.alloc_fw_obj(PAGE_SIZE, false)?;
         let fl_state = fw.alloc_fw_obj(PAGE_SIZE, false)?;
         /* Compute free-list slots occupy 1..=128 as `qid + 1`; render pools occupy 129..=255. */
         let fl_slot = qid + 1;
 
-        /* Allocate USC private-memory pool BO (non-contiguous shmem pages) */
-        let (pool_bo, pool_bytes, pool_data_off) = if is_m5 {
-            /* G17S compute pools use g17s_render_blocks geometry (8 blocks = 32 MiB, 4 MiB blocks) */
-            let m5_blocks: usize = SKSM_M5_COMPUTE_BLOCKS.min(8);
-            let m5_blk_bytes: usize = SKSM_M5_RENDER_BLOCK_BYTES;
-            let m5_dir_entries: u32 = SKSM_M5_RENDER_DIR_ENTRIES;
-            let dir_bytes = (m5_dir_entries as usize) * 8;
-            let fl_bytes = PAGE_SIZE;
-            let total = dir_bytes + fl_bytes + m5_blocks * m5_blk_bytes;
-            let bo = gem::create_internal_bo(ddev, total, false)?;
-            let dir_gva = pool_gva;
-            let freelist_gva = pool_gva + dir_bytes as u64;
-            let blocks_gva = freelist_gva + fl_bytes as u64;
-            {
-                let vmap = bo.owned_vmap::<0>()?;
-                // SAFETY: `vmap.addr` covers `dir_bytes + fl_bytes`.
-                let buf = unsafe { core::slice::from_raw_parts_mut(vmap.addr.cast::<u8>(), dir_bytes + fl_bytes) };
-                buf.fill(0);
-                let pages_per_blk = m5_blk_bytes / 0x1000;
-                for blk in 0..m5_blocks {
-                    let bva = blocks_gva + (blk as u64) * (m5_blk_bytes as u64);
-                    put_u64(buf, dir_bytes + blk * 8, bva);
-                    for pg in 0..pages_per_blk {
-                        put_u64(buf, (blk * pages_per_blk + pg) * 8, bva + (pg as u64) * 0x1000);
-                    }
-                }
-                shim::clean_range(buf.as_mut_ptr(), dir_bytes + fl_bytes);
-            }
-            let pages = gem::bo_dma_pages(&bo, bound_dev, 0, total as u64, false)?;
-            vm.map_internal_pages(pool_gva, &pages)?;
-            fw.map_lower_pages(pool_gva, &pages)?;
-
-            // SAFETY: `fl_ctrl` & `fl_state` are 16 KiB coherent DMA pages.
-            unsafe {
-                let cs = core::slice::from_raw_parts_mut(fl_ctrl.cpu, 0x100);
-                cmd::encode_sksm_freelist_m5(
-                    cs,
-                    fl_slot,
-                    dir_gva,
-                    freelist_gva,
-                    fl_state.gpu_va,
-                    m5_blocks as u32,
-                    m5_dir_entries,
-                    m5_blk_bytes,
-                    fl_bytes,
-                    false,
-                );
-                core::ptr::write_bytes(fl_state.cpu, 0, 0x40);
-            }
-            fl_ctrl.clean_range(0, 0x100);
-            fl_state.clean_range(0, 0x40);
-            fw.sksm_install_page_pool_m5(
-                fl_slot,
-                dir_gva,
-                freelist_gva,
-                m5_blocks,
-                m5_dir_entries,
-                m5_blk_bytes,
-                fl_bytes,
-                true, /* G17S block descriptor format */
-            );
-            (bo, total, dir_bytes + fl_bytes)
-        } else {
-            let page_list_bytes: usize = 0x20_0000;
-            let run_list_bytes: usize = 0x1_0000;
-            let table_bytes = page_list_bytes + run_list_bytes;
-            let total = table_bytes + SKSM_G17P_COMPUTE_BLOCKS * 0x10_0000;
-            let bo = gem::create_internal_bo(ddev, total, false)?;
-            let page_list_gva = pool_gva;
-            let run_list_gva = pool_gva + page_list_bytes as u64;
-            let blocks_gva = pool_gva + table_bytes as u64;
-            {
-                let vmap = bo.owned_vmap::<0>()?;
-                // SAFETY: `vmap.addr` covers `table_bytes`.
-                let buf = unsafe { core::slice::from_raw_parts_mut(vmap.addr.cast::<u8>(), table_bytes) };
-                buf.fill(0);
-                for blk in 0..SKSM_G17P_COMPUTE_BLOCKS {
-                    let bva = blocks_gva + (blk as u64) * 0x10_0000;
-                    let run = (bva & 0x0000_ffff_ffff_f000) | (0x100u64 << 52);
-                    put_u64(buf, page_list_bytes + blk * 8, run);
-                    for pg in 0..0x100usize {
-                        put_u64(buf, (blk * 0x100 + pg) * 8, bva + (pg as u64) * 0x1000);
-                    }
-                }
-                shim::clean_range(buf.as_mut_ptr(), table_bytes);
-            }
-            let pages = gem::bo_dma_pages(&bo, bound_dev, 0, total as u64, false)?;
-            vm.map_internal_pages(pool_gva, &pages)?;
-            fw.map_lower_pages(pool_gva, &pages)?;
-
-            // SAFETY: `fl_ctrl` & `fl_state` are 16 KiB coherent DMA pages.
-            unsafe {
-                let cs = core::slice::from_raw_parts_mut(fl_ctrl.cpu, 0x80);
-                let ss = core::slice::from_raw_parts_mut(fl_state.cpu, 0x40);
-                cmd::encode_sksm_freelist_g17p(
-                    cs,
-                    ss,
-                    fl_slot,
-                    page_list_gva,
-                    run_list_gva,
-                    fl_state.gpu_va,
-                    SKSM_G17P_COMPUTE_BLOCKS as u32,
-                    false,
-                );
-            }
-            fl_ctrl.clean_range(0, 0x80);
-            fl_state.clean_range(0, 0x40);
-            fw.sksm_install_page_pool_g17p(fl_slot, page_list_gva, SKSM_G17P_COMPUTE_BLOCKS);
-            (bo, total, table_bytes)
-        };
+        /* USC private-memory pool BO (non-contiguous shmem pages) with seeded page tables */
+        let pool_bo = gem::create_internal_bo(ddev, pool.total, false)?;
+        pool.seed_tables(&pool_bo)?;
 
         /* Initialize WriteCombined ctx_state:
          *  +0x0000: Scheduler (16 KiB)
@@ -639,69 +1069,79 @@ impl SksmComputeGraph {
             );
         }
         graph.clean_all();
-        fw.tlbi_fw_asids();
+
+        /* The graph owns every backing object before anything is mapped: if mapping fails,
+         * `unbind_vm` and its `Drop` remove all of its mappings before any page is freed. */
+        let mut g = KBox::<Self>::new_uninit(GFP_KERNEL)?.write(Self {
+            fw,
+            qid,
+            is_m5,
+            mapped_vm_id: 0,
+            mapped_asid: vm.asid,
+            stamp_base: 0,
+            last_reset_gen: 0,
+            needs_reconfig: false,
+            kick_ring,
+            kick_gva,
+            descriptors,
+            desc_gva,
+            graph,
+            support,
+            records,
+            ctx_state,
+            preempt,
+            preempt_gva,
+            usage,
+            usage_gva,
+            operand,
+            operand_gva,
+            context_high,
+            fl_ctrl,
+            fl_state,
+            pool_bo,
+            pool_gva,
+            pool_bytes: pool.total,
+            pool_data_off: pool.table_bytes,
+            fl_slot,
+            fl_gen: 1,
+            item_prod: 0,
+            desc_slots,
+            rec_item_end: [None; SKSM_COMP_REC_SLOTS],
+            desc_item_end: [None; SKSM_COMP_M5_DESC_SLOTS],
+            last_target_stamp: 0,
+            submitted: 0,
+            wn_next: 0x40,
+            wn_active_mask: 0,
+            wn_stamp: [0; SKSM_WN_SLOTS],
+            m5_installed: false,
+            kill_cookie: 0,
+            quarantine_rgen: 0,
+            pinned_vm: None,
+        });
+
+        /* Phase 2: map into the client VM and the lower table. */
+        if let Err(e) = g.map_ranges(bound_dev, vm, true) {
+            g.unbind_vm(vm);
+            return Err(e);
+        }
+        g.mapped_vm_id = vm.id;
+
+        /* Phase 3: nothing below can fail. */
+        pool.install(&g.fw, fl_slot, &g.fl_ctrl, &g.fl_state);
+        g.fw.tlbi_fw_asids();
         shim::dsb_sy();
 
         /* Bind hard-IRQ completion stamp pointer & recovery PointerBlock */
-        fw.register_slot(
+        g.fw.register_slot(
             qid,
             stamp_slot.clone(),
-            (support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF,
+            (g.support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF,
             vm.asid,
             u32::MAX,
         );
-        fw.register_sksm_pblock(qid, (graph.cpu as usize) + SKSM_GRAPH_CURSORS_OFF);
-        let rgen = fw.reset_generation();
-
-        Ok(KBox::new(
-            Self {
-                fw,
-                qid,
-                is_m5,
-                mapped_vm_id: vm.id,
-                mapped_asid: vm.asid,
-                stamp_base: 0,
-                last_reset_gen: rgen,
-                needs_reconfig: false,
-                kick_ring,
-                kick_gva,
-                descriptors,
-                desc_gva,
-                graph,
-                support,
-                records,
-                ctx_state,
-                preempt,
-                preempt_gva,
-                usage,
-                usage_gva,
-                operand,
-                operand_gva,
-                context_high,
-                fl_ctrl,
-                fl_state,
-                pool_bo,
-                pool_gva,
-                pool_bytes,
-                pool_data_off,
-                fl_slot,
-                fl_gen: 1,
-                item_prod: 0,
-                desc_slots,
-                rec_item_end: [None; SKSM_COMP_REC_SLOTS],
-                desc_item_end: [None; SKSM_COMP_M5_DESC_SLOTS],
-                last_target_stamp: 0,
-                submitted: 0,
-                wn_next: 0x40,
-                wn_active_mask: 0,
-                wn_stamp: [0; SKSM_WN_SLOTS],
-                m5_installed: false,
-                kill_cookie: 0,
-                quarantine_rgen: 0,
-                pinned_vm: None,
-            },
-            GFP_KERNEL,
-        )?)
+        g.fw.register_sksm_pblock(qid, (g.graph.cpu as usize) + SKSM_GRAPH_CURSORS_OFF);
+        g.last_reset_gen = g.fw.reset_generation();
+        Ok(g)
     }
 
     fn append_item(&mut self, item_va: u64) {
@@ -798,7 +1238,7 @@ impl Drop for SksmComputeGraph {
     fn drop(&mut self) {
         self.unbind_pinned_vm();
         self.fw.unregister_sksm_pblock(self.qid);
-        self.fw.unmap_lower_range(self.pool_gva, self.pool_bytes as u64);
+        self.fw.unmap_lower_ranges(&self.layout().lower_ranges());
     }
 }
 
@@ -874,29 +1314,69 @@ pub(crate) struct SksmRenderGraph {
 }
 
 impl SksmRenderGraph {
+    #[inline]
+    fn layout(&self) -> SksmRenderLayout {
+        SksmRenderLayout::new(self.is_m5, self.ta_qid >> 1)
+    }
+
+    /// Every client-VM range this graph maps (from `SKSM_RENDER_MAPS`).
+    fn client_ranges(&self) -> [(u64, u64); SKSM_RENDER_MAPS.len()] {
+        self.layout().client_ranges()
+    }
+
+    /// Lower-table aliases `create` maps directly (from `SKSM_RENDER_MAPS`; objects allocated
+    /// with their own lower alias remove it when dropped).
+    fn lower_ranges(&self) -> [(u64, u64); SKSM_RENDER_MAPS.len()] {
+        self.layout().lower_ranges()
+    }
+
+    /// Where the pages of `obj` come from.
+    fn pages_of(&self, obj: RendObj) -> MapPages<'_> {
+        match obj {
+            RendObj::TaKickRing => MapPages::Pages(&self.ta_kick_ring.pages),
+            RendObj::FsKickRing => MapPages::Pages(&self.fs_kick_ring.pages),
+            RendObj::Descriptors => MapPages::Pages(&self.descriptors.pages),
+            RendObj::State => MapPages::Pages(&self.state_obj.pages),
+            RendObj::PbPageList => {
+                MapPages::Pages(self.pb_graph.pages_slice(0x8000, self.pb_page_bytes as usize))
+            }
+            RendObj::Metrics => MapPages::Pages(&self.metrics.pages),
+            RendObj::PbScratch => MapPages::Bo(&self.pb_aux_bo, 0, 4 * PAGE_SIZE),
+            RendObj::PbDiscard => MapPages::Bo(&self.pb_aux_bo, 4 * PAGE_SIZE, 2 * PAGE_SIZE),
+            RendObj::Tvb => MapPages::Blocks {
+                bo: &self.tvb_bo,
+                n: self.tvb_blocks,
+                blk: self.tvb_blk_bytes,
+                stride: self.tvb_stride,
+            },
+            RendObj::TargetRec => MapPages::Pages(&self.target_rec.pages),
+            RendObj::Tpc => MapPages::Bo(&self.target_bo, 0, self.target_bytes),
+            RendObj::Pool => MapPages::Bo(&self.rpool_bo, 0, self.rpool_bytes),
+        }
+    }
+
+    /// Map every entry of `SKSM_RENDER_MAPS` into `vm` and, at creation (`with_lower`), into
+    /// the firmware lower table. On error the caller unmaps with `unbind_vm` (and, at creation,
+    /// by dropping the graph).
+    fn map_ranges(&self, bound_dev: &Device<Bound>, vm: &Vm, with_lower: bool) -> Result {
+        let lay = self.layout();
+        for m in SKSM_RENDER_MAPS.iter() {
+            map_graph_range(
+                vm,
+                &self.fw,
+                bound_dev,
+                lay.range(m.obj),
+                m.perm(self.is_m5),
+                with_lower && m.lower,
+                self.pages_of(m.obj),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Remove every mapping of this graph from `vm` (one TLBI). Never allocates.
     pub(crate) fn unbind_vm(&mut self, vm: &Vm) {
-        let mut ranges: KVec<(u64, u64)> = KVec::new();
-        let _ = ranges.reserve(12 + self.tvb_blocks, GFP_KERNEL);
-        let _ = ranges.push((self.ta_kick_gva, self.ta_kick_ring.size as u64), GFP_KERNEL);
-        let _ = ranges.push((self.fs_kick_gva, self.fs_kick_ring.size as u64), GFP_KERNEL);
-        let _ = ranges.push((self.desc_gva, self.descriptors.size as u64), GFP_KERNEL);
-        for &(va, sz) in &[
-            (self.state_gva, self.state_obj.size as u64),
-            (self.pb_page_list_client, self.pb_page_bytes),
-            (self.metrics_client_gva, self.metrics.size as u64),
-            (self.pb_scratch_gva, 4 * PAGE_SIZE as u64),
-            (self.pb_discard_gva, 2 * PAGE_SIZE as u64),
-            (self.target_rec_gva, self.target_rec.size as u64),
-            (self.tpc_gva, self.target_bytes as u64),
-            (self.rpool_gva, self.rpool_bytes as u64),
-        ] {
-            let _ = ranges.push((va, sz), GFP_KERNEL);
-        }
-        for i in 0..self.tvb_blocks {
-            let bva = self.tvb_gva + (i as u64) * self.tvb_stride;
-            let _ = ranges.push((bva, self.tvb_blk_bytes as u64), GFP_KERNEL);
-        }
-        vm.unmap_internal_ranges(&ranges);
+        vm.unmap_internal_ranges(&self.client_ranges());
         if self.mapped_vm_id == vm.id {
             self.mapped_vm_id = 0;
         }
@@ -941,40 +1421,7 @@ impl SksmRenderGraph {
         }
         /* Scrub all client-visible data pages on cross-VM graph reuse (preserving seeded tables). */
         self.scrub_client_pages();
-        if self.is_m5 {
-            vm.map_internal_ro_pages(self.ta_kick_gva, &self.ta_kick_ring.pages)?;
-            vm.map_internal_ro_pages(self.fs_kick_gva, &self.fs_kick_ring.pages)?;
-            vm.map_internal_ro_pages(self.desc_gva, &self.descriptors.pages)?;
-        } else {
-            vm.map_internal_fw_pages(self.ta_kick_gva, &self.ta_kick_ring.pages)?;
-            vm.map_internal_fw_pages(self.fs_kick_gva, &self.fs_kick_ring.pages)?;
-            vm.map_internal_fw_pages(self.desc_gva, &self.descriptors.pages)?;
-        }
-        vm.map_internal_pages(self.state_gva, &self.state_obj.pages)?;
-        vm.map_internal_pages(
-            self.pb_page_list_client,
-            self.pb_graph.pages_slice(0x8000, self.pb_page_bytes as usize),
-        )?;
-        vm.map_internal_pages(self.metrics_client_gva, &self.metrics.pages)?;
-        let pb_aux_pages = gem::bo_dma_pages(&self.pb_aux_bo, bound_dev, 0, 0x18000, false)?;
-        vm.map_internal_pages(self.pb_scratch_gva, &pb_aux_pages[..4])?;
-        vm.map_internal_pages(self.pb_discard_gva, &pb_aux_pages[4..6])?;
-
-        let tvb_total = self.tvb_blocks * self.tvb_blk_bytes;
-        let tvb_pages = gem::bo_dma_pages(&self.tvb_bo, bound_dev, 0, tvb_total as u64, false)?;
-        let pages_per_tvb_blk = self.tvb_blk_bytes / PAGE_SIZE;
-        for i in 0..self.tvb_blocks {
-            let bva = self.tvb_gva + (i as u64) * self.tvb_stride;
-            let sl = &tvb_pages[i * pages_per_tvb_blk..(i + 1) * pages_per_tvb_blk];
-            vm.map_internal_pages(bva, sl)?;
-        }
-        vm.map_internal_pages(self.target_rec_gva, &self.target_rec.pages)?;
-        let target_pages =
-            gem::bo_dma_pages(&self.target_bo, bound_dev, 0, self.target_bytes as u64, false)?;
-        vm.map_internal_pages(self.tpc_gva, &target_pages)?;
-        let rpool_pages =
-            gem::bo_dma_pages(&self.rpool_bo, bound_dev, 0, self.rpool_bytes as u64, false)?;
-        vm.map_internal_pages(self.rpool_gva, &rpool_pages)?;
+        self.map_ranges(bound_dev, vm, false)?;
 
         if self.mapped_asid != vm.asid {
             self.needs_reconfig = true;
@@ -1039,60 +1486,26 @@ impl SksmRenderGraph {
         let fl_slot = 129 + pair_idx; /* [129..145), dedicated render pool range matching firmware */
 
         let res = (|| -> Result<KBox<Self>> {
-            /* Compact-window layout inside [0x10_0200_0000 .. 0x10_4200_0000) (32 x 32 MiB slices,
-             * cleanly inside Mesa's reserved [0x10_0200_0000 .. 0x10_8000_0000) G17P arena and
-             * M5 [0x10_0000_0000 .. 0x11_0000_0000) compact_range, clear of G17P VDM alias heap). */
-            let cbase = 0x10_0200_0000u64 + ((pair_idx as u64) & 31) * 0x0200_0000;
-            let pb_page_list_client = cbase;
-            let metrics_client_gva = cbase + 0x0002_0000;
-            let pb_scratch_gva = cbase + 0x0004_0000;
-            let pb_discard_gva = cbase + 0x0006_0000;
-            let state_gva = cbase + 0x0008_0000;
-            let target_gva = cbase + 0x0020_0000;
-            let tvb_gva = cbase + 0x00e0_0000;
+            /* Every address and size below comes from the layout `SKSM_RENDER_MAPS` is walked with. */
+            let lay = SksmRenderLayout::new(is_m5, pair_idx);
+            let (pb_page_list_client, pb_page_bytes) = lay.range(RendObj::PbPageList);
+            let (metrics_client_gva, metrics_bytes) = lay.range(RendObj::Metrics);
+            let (pb_scratch_gva, _) = lay.range(RendObj::PbScratch);
+            let (pb_discard_gva, _) = lay.range(RendObj::PbDiscard);
+            let (state_gva, state_bytes) = lay.range(RendObj::State);
+            let (target_gva, target_rec_bytes) = lay.range(RendObj::TargetRec);
+            let (tvb_gva, _) = lay.range(RendObj::Tvb);
+            let (ta_kick_gva, ta_kick_bytes) = lay.range(RendObj::TaKickRing);
+            let (fs_kick_gva, fs_kick_bytes) = lay.range(RendObj::FsKickRing);
+            let (desc_gva, desc_bytes) = lay.range(RendObj::Descriptors);
+            let rpool = lay.pool();
+            let rpool_gva = rpool.gva;
 
-            /* Private 42-bit arena:
-             *  - M5: control rings & descriptors in canonical arena [0x81_0000_0000..0x82_0000_0000)
-             *        (above Mesa's [0x60..0x80] RO shadow, aliased RO into client VMs);
-             *        render USC pool in VM auxiliary_range [0x12_0000_0000..0x13_0000_0000).
-             *  - G17P: 32 x 64 MiB inside Mesa's [0x70_0000_0000..0x71_0000_0000) hole at
-             *        [0x70_6000_0000..0x70_e000_0000), disjoint from Compute [0x70_0400_0000..0x70_4400_0000). */
-            let (ctrl_rbase, rpool_gva) = if is_m5 {
-                (
-                    0x81_0000_0000u64 + ((pair_idx as u64) & 31) * 0x0800_0000,
-                    0x12_0000_0000u64 + ((pair_idx as u64) & 31) * 0x0800_0000,
-                )
-            } else {
-                let rb = 0x70_6000_0000u64 + ((pair_idx as u64) & 31) * 0x0400_0000;
-                (rb, rb + 0x0010_0000)
-            };
-            let ta_kick_gva = ctrl_rbase;
-            let fs_kick_gva = ctrl_rbase + 0x0004_0000;
-            let desc_gva = ctrl_rbase + 0x0008_0000;
-
-            let ta_kick_ring = fw.alloc_fw_obj_with_lower(0x20000, ta_kick_gva)?;
-            if is_m5 {
-                vm.map_internal_ro_pages(ta_kick_gva, &ta_kick_ring.pages)?;
-            } else {
-                vm.map_internal_fw_pages(ta_kick_gva, &ta_kick_ring.pages)?;
-            }
-            let fs_kick_ring = fw.alloc_fw_obj_with_lower(0x20000, fs_kick_gva)?;
-            if is_m5 {
-                vm.map_internal_ro_pages(fs_kick_gva, &fs_kick_ring.pages)?;
-            } else {
-                vm.map_internal_fw_pages(fs_kick_gva, &fs_kick_ring.pages)?;
-            }
-
-            let descriptors = fw.alloc_fw_obj_with_lower(
-                SKSM_RENDER_SLOTS * SKSM_RENDER_DESC_STRIDE,
-                desc_gva,
-            )?;
-            if is_m5 {
-                vm.map_internal_ro_pages(desc_gva, &descriptors.pages)?;
-            } else {
-                vm.map_internal_fw_pages(desc_gva, &descriptors.pages)?;
-            }
-
+            /* Phase 1: allocate and seed every backing object. Objects allocated with a lower
+             * alias remove it themselves when dropped. Nothing is in the client VM yet. */
+            let ta_kick_ring = fw.alloc_fw_obj_with_lower(ta_kick_bytes as usize, ta_kick_gva)?;
+            let fs_kick_ring = fw.alloc_fw_obj_with_lower(fs_kick_bytes as usize, fs_kick_gva)?;
+            let descriptors = fw.alloc_fw_obj_with_lower(desc_bytes as usize, desc_gva)?;
             let queues = fw.alloc_fw_obj_wc(0x1c000, false)?;
             let ta_support = fw.alloc_fw_obj(PAGE_SIZE, false)?;
             let fs_support = fw.alloc_fw_obj(PAGE_SIZE, false)?;
@@ -1100,47 +1513,21 @@ impl SksmRenderGraph {
             let ctx_state = fw.alloc_fw_obj_wc(0xc000, false)?;
 
             /* Per-slot deflake + ta_status + fs_status + aux_fb (4 x 0x18000 = 384 KiB) */
-            let state_obj = fw.alloc_fw_obj_with_lower(
-                SKSM_RENDER_SLOTS * SKSM_STATE_SLOT_STRIDE,
-                state_gva,
-            )?;
-            vm.map_internal_pages(state_gva, &state_obj.pages)?;
+            let state_obj = fw.alloc_fw_obj_with_lower(state_bytes as usize, state_gva)?;
 
             /* Parameter Buffer Graph + compact aliases for page_list, metrics, scratch, discard */
             let pb_bytes: usize = if is_m5 { 0xc000 } else { 0x48000 };
-            let pb_page_bytes: u64 = if is_m5 { 0x4000 } else { 0x10000 };
             let pb_graph = fw.alloc_fw_obj(pb_bytes, true)?;
-            let pb_pages_sl = pb_graph.pages_slice(0x8000, pb_page_bytes as usize);
-            vm.map_internal_pages(pb_page_list_client, pb_pages_sl)?;
-            fw.map_lower_pages(pb_page_list_client, pb_pages_sl)?;
-
-            let metrics = fw.alloc_fw_obj_with_lower(PAGE_SIZE, metrics_client_gva)?;
-            vm.map_internal_pages(metrics_client_gva, &metrics.pages)?;
-
+            let metrics = fw.alloc_fw_obj_with_lower(metrics_bytes as usize, metrics_client_gva)?;
             let pb_aux_bo = gem::create_internal_bo(ddev, 0x18000, false)?; /* 64K scratch + 32K discard */
-            let pb_aux_pages = gem::bo_dma_pages(&pb_aux_bo, bound_dev, 0, 0x18000, false)?;
-            vm.map_internal_pages(pb_scratch_gva, &pb_aux_pages[..4])?;
-            fw.map_lower_pages(pb_scratch_gva, &pb_aux_pages[..4])?;
-            vm.map_internal_pages(pb_discard_gva, &pb_aux_pages[4..6])?;
-            fw.map_lower_pages(pb_discard_gva, &pb_aux_pages[4..6])?;
 
             /* TVB parameter blocks mapped with 32 KiB guard pages in compact window */
-            let (tvb_blocks, tvb_blk_bytes, tvb_stride): (usize, usize, u64) = if is_m5 {
-                (16, 0x80000, 0x88000)
-            } else {
-                (48, 0x20000, 0x28000)
-            };
+            let (tvb_blocks, tvb_blk_bytes, tvb_stride) = lay.tvb_geometry();
             let tvb_total = tvb_blocks * tvb_blk_bytes;
             let tvb_bo = gem::create_internal_bo(ddev, tvb_total, false)?;
-            let tvb_pages = gem::bo_dma_pages(&tvb_bo, bound_dev, 0, tvb_total as u64, false)?;
-            let pages_per_tvb_blk = tvb_blk_bytes / PAGE_SIZE;
             let mut block_gvas = [0u64; 48];
-            for i in 0..tvb_blocks {
-                let bva = tvb_gva + (i as u64) * tvb_stride;
-                block_gvas[i] = bva;
-                let sl = &tvb_pages[i * pages_per_tvb_blk..(i + 1) * pages_per_tvb_blk];
-                vm.map_internal_pages(bva, sl)?;
-                fw.map_lower_pages(bva, sl)?;
+            for (i, bva) in block_gvas.iter_mut().take(tvb_blocks).enumerate() {
+                *bva = tvb_gva + (i as u64) * tvb_stride;
             }
 
             // SAFETY: `pb_graph.cpu` covers `pb_bytes`.
@@ -1160,24 +1547,14 @@ impl SksmRenderGraph {
                 );
             }
             pb_graph.clean_all();
-            let tvb_pages_32k = (tvb_blocks * (tvb_blk_bytes / 0x8000)) as u32;
-            fw.sksm_install_pb_desc(pb_slot, pb_page_list_client, tvb_pages_32k);
 
             /* Per-slot target records (8 x 128 KiB = 1 MiB) for tilemap/layermeta/heapmeta,
              * followed by TPC (+ M5 GTP slices) cleanly past target_rec (below tvb_gva). */
-            let target_rec = fw.alloc_fw_obj_with_lower(
-                SKSM_RENDER_SLOTS * SKSM_TARGET_REC_STRIDE,
-                target_gva,
-            )?;
-            vm.map_internal_pages(target_gva, &target_rec.pages)?;
+            let target_rec = fw.alloc_fw_obj_with_lower(target_rec_bytes as usize, target_gva)?;
             let target_rec_gva = target_gva;
-
-            let tpc_gva = target_gva + (SKSM_RENDER_SLOTS * SKSM_TARGET_REC_STRIDE) as u64;
-            let target_bytes: usize = if is_m5 { 0x00a4_0000 } else { 0x0020_0000 };
+            let (tpc_gva, _) = lay.range(RendObj::Tpc);
+            let target_bytes = lay.target_bytes();
             let target_bo = gem::create_internal_bo(ddev, target_bytes, false)?;
-            let target_pages = gem::bo_dma_pages(&target_bo, bound_dev, 0, target_bytes as u64, false)?;
-            vm.map_internal_pages(tpc_gva, &target_pages)?;
-            fw.map_lower_pages(tpc_gva, &target_pages)?;
             let gtp_gva: [u64; 8] = if is_m5 {
                 [
                     tpc_gva,
@@ -1196,117 +1573,8 @@ impl SksmRenderGraph {
             /* Render FreeList (slots 129..=255) in 42-bit private window */
             let fl_ctrl = fw.alloc_fw_obj(PAGE_SIZE, false)?;
             let fl_state = fw.alloc_fw_obj(PAGE_SIZE, false)?;
-            let (rpool_bo, rpool_bytes, rpool_data_off) = if is_m5 {
-                let dir_bytes = (SKSM_M5_RENDER_DIR_ENTRIES as usize) * 8;
-                let fl_bytes = PAGE_SIZE;
-                let total = dir_bytes + fl_bytes + SKSM_M5_RENDER_BLOCKS * SKSM_M5_RENDER_BLOCK_BYTES;
-                let bo = gem::create_internal_bo(ddev, total, false)?;
-                let dir_gva = rpool_gva;
-                let freelist_gva = rpool_gva + dir_bytes as u64;
-                let blocks_gva = freelist_gva + fl_bytes as u64;
-                {
-                    let vmap = bo.owned_vmap::<0>()?;
-                    // SAFETY: `vmap.addr` covers `dir_bytes + fl_bytes`.
-                    let buf = unsafe {
-                        core::slice::from_raw_parts_mut(vmap.addr.cast::<u8>(), dir_bytes + fl_bytes)
-                    };
-                    buf.fill(0);
-                    let pages_per_blk = SKSM_M5_RENDER_BLOCK_BYTES / 0x1000;
-                    for blk in 0..SKSM_M5_RENDER_BLOCKS {
-                        let bva = blocks_gva + (blk as u64) * (SKSM_M5_RENDER_BLOCK_BYTES as u64);
-                        /* M5 Render freelist uses packed 8-byte raw block VAs */
-                        put_u64(buf, dir_bytes + blk * 8, bva);
-                        for pg in 0..pages_per_blk {
-                            put_u64(buf, (blk * pages_per_blk + pg) * 8, bva + (pg as u64) * 0x1000);
-                        }
-                    }
-                    shim::clean_range(buf.as_mut_ptr(), dir_bytes + fl_bytes);
-                }
-                let pages = gem::bo_dma_pages(&bo, bound_dev, 0, total as u64, false)?;
-                vm.map_internal_pages(rpool_gva, &pages)?;
-                fw.map_lower_pages(rpool_gva, &pages)?;
-
-                // SAFETY: `fl_ctrl` & `fl_state` are 16 KiB coherent DMA pages.
-                unsafe {
-                    let cs = core::slice::from_raw_parts_mut(fl_ctrl.cpu, 0x100);
-                    cmd::encode_sksm_freelist_m5(
-                        cs,
-                        fl_slot,
-                        dir_gva,
-                        freelist_gva,
-                        fl_state.gpu_va,
-                        SKSM_M5_RENDER_BLOCKS as u32,
-                        SKSM_M5_RENDER_DIR_ENTRIES,
-                        SKSM_M5_RENDER_BLOCK_BYTES,
-                        fl_bytes,
-                        true,
-                    );
-                    core::ptr::write_bytes(fl_state.cpu, 0, 0x40);
-                }
-                fl_ctrl.clean_range(0, 0x100);
-                fl_state.clean_range(0, 0x40);
-                fw.sksm_install_page_pool_m5(
-                    fl_slot,
-                    dir_gva,
-                    freelist_gva,
-                    SKSM_M5_RENDER_BLOCKS,
-                    SKSM_M5_RENDER_DIR_ENTRIES,
-                    SKSM_M5_RENDER_BLOCK_BYTES,
-                    fl_bytes,
-                    true,
-                );
-                (bo, total, dir_bytes + fl_bytes)
-            } else {
-                let page_list_bytes: usize = 0x20_0000;
-                let run_list_bytes: usize = 0x1_0000;
-                let table_bytes = page_list_bytes + run_list_bytes;
-                let total = table_bytes + SKSM_G17P_RENDER_BLOCKS * 0x10_0000;
-                let bo = gem::create_internal_bo(ddev, total, false)?;
-                let page_list_gva = rpool_gva;
-                let run_list_gva = rpool_gva + page_list_bytes as u64;
-                let blocks_gva = rpool_gva + table_bytes as u64;
-                {
-                    let vmap = bo.owned_vmap::<0>()?;
-                    // SAFETY: `vmap.addr` covers `table_bytes`.
-                    let buf = unsafe {
-                        core::slice::from_raw_parts_mut(vmap.addr.cast::<u8>(), table_bytes)
-                    };
-                    buf.fill(0);
-                    for blk in 0..SKSM_G17P_RENDER_BLOCKS {
-                        let bva = blocks_gva + (blk as u64) * 0x10_0000;
-                        let run = (bva & 0x0000_ffff_ffff_f000) | (0x100u64 << 52);
-                        /* G17P Render RunLayout::Render uses 0x40-byte (8-qword) stride */
-                        put_u64(buf, page_list_bytes + blk * 0x40, run);
-                        for pg in 0..0x100usize {
-                            put_u64(buf, (blk * 0x100 + pg) * 8, bva + (pg as u64) * 0x1000);
-                        }
-                    }
-                    shim::clean_range(buf.as_mut_ptr(), table_bytes);
-                }
-                let pages = gem::bo_dma_pages(&bo, bound_dev, 0, total as u64, false)?;
-                vm.map_internal_pages(rpool_gva, &pages)?;
-                fw.map_lower_pages(rpool_gva, &pages)?;
-
-                // SAFETY: `fl_ctrl` & `fl_state` are 16 KiB coherent DMA pages.
-                unsafe {
-                    let cs = core::slice::from_raw_parts_mut(fl_ctrl.cpu, 0x80);
-                    let ss = core::slice::from_raw_parts_mut(fl_state.cpu, 0x40);
-                    cmd::encode_sksm_freelist_g17p(
-                        cs,
-                        ss,
-                        fl_slot,
-                        page_list_gva,
-                        run_list_gva,
-                        fl_state.gpu_va,
-                        SKSM_G17P_RENDER_BLOCKS as u32,
-                        true,
-                    );
-                }
-                fl_ctrl.clean_range(0, 0x80);
-                fl_state.clean_range(0, 0x40);
-                fw.sksm_install_page_pool_g17p(fl_slot, page_list_gva, SKSM_G17P_RENDER_BLOCKS);
-                (bo, total, table_bytes)
-            };
+            let rpool_bo = gem::create_internal_bo(ddev, rpool.total, false)?;
+            rpool.seed_tables(&rpool_bo)?;
 
             /* Initialize WriteCombined ctx_state:
              *  +0x0000: Scheduler (16 KiB)
@@ -1372,101 +1640,116 @@ impl SksmRenderGraph {
             }
             queues.clean_all();
 
-            fw.tlbi_fw_asids();
-            shim::dsb_sy();
-
-            /* Hard-IRQ retirement triggers on fs_qid completion stamp; track TA & FS PointerBlocks */
-            fw.register_slot(
-                fs_qid,
-                render_stamp_slot.clone(),
-                (fs_support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF,
-                vm.asid,
+            /* The graph owns every backing object, and from here on both QIDs, before anything
+             * is mapped: if mapping fails, `unbind_vm` and its `Drop` remove all of its mappings
+             * before any page is freed. */
+            Ok(KBox::<Self>::new_uninit(GFP_KERNEL)?.write(Self {
+                fw: fw.clone(),
+                slot_id,
+                is_m5,
+                mapped_vm_id: 0,
+                mapped_asid: vm.asid,
+                stamp_base: 0,
+                last_reset_gen: 0,
+                needs_reconfig: false,
                 ta_qid,
-            );
-            fw.register_sksm_pblock(ta_qid, (queues.cpu as usize) + 0x9000);
-            fw.register_sksm_pblock(fs_qid, (queues.cpu as usize) + 0x9080);
-            let rgen = fw.reset_generation();
-
-            Ok(KBox::new(
-                Self {
-                    fw: fw.clone(),
-                    slot_id,
-                    is_m5,
-                    mapped_vm_id: vm.id,
-                    mapped_asid: vm.asid,
-                    stamp_base: 0,
-                    last_reset_gen: rgen,
-                    needs_reconfig: false,
-                    ta_qid,
-                    fs_qid,
-                    pb_slot,
-                    pb_token: fw.next_pb_token(),
-                    fl_slot,
-                    fl_gen: 1,
-                    ta_kick_ring,
-                    ta_kick_gva,
-                    fs_kick_ring,
-                    fs_kick_gva,
-                    descriptors,
-                    desc_gva,
-                    queues,
-                    ta_qva,
-                    fs_qva,
-                    ta_support,
-                    fs_support,
-                    records,
-                    ctx_state,
-                    pb_graph,
-                    pb_page_list_client,
-                    pb_page_bytes,
-                    metrics,
-                    metrics_client_gva,
-                    pb_scratch_gva,
-                    pb_discard_gva,
-                    pb_aux_bo,
-                    tvb_bo,
-                    tvb_gva,
-                    tvb_blocks,
-                    tvb_blk_bytes,
-                    tvb_stride,
-                    state_obj,
-                    state_gva,
-                    target_rec,
-                    target_rec_gva,
-                    target_bo,
-                    target_bytes,
-                    tpc_gva,
-                    gtp_gva,
-                    fl_ctrl,
-                    fl_state,
-                    rpool_bo,
-                    rpool_gva,
-                    rpool_bytes,
-                    rpool_data_off,
-                    ta_item_prod: 0,
-                    fs_item_prod: 0,
-                    ta_rec_item_end: [None; SKSM_RENDER_REC_SLOTS],
-                    fs_rec_item_end: [None; SKSM_RENDER_REC_SLOTS],
-                    last_target_stamp: 0,
-                    submitted: 0,
-                    wn_next: 0x40,
-                    wn_active_mask: 0,
-                    wn_stamp: [0; SKSM_WN_SLOTS],
-                    m5_installed: false,
-                    aux_fb_dirty: [true; SKSM_RENDER_SLOTS],
-                    kill_cookie: 0,
-                    quarantine_rgen: 0,
-                    pinned_vm: None,
-                },
-                GFP_KERNEL,
-            )?)
+                fs_qid,
+                pb_slot,
+                pb_token: fw.next_pb_token(),
+                fl_slot,
+                fl_gen: 1,
+                ta_kick_ring,
+                ta_kick_gva,
+                fs_kick_ring,
+                fs_kick_gva,
+                descriptors,
+                desc_gva,
+                queues,
+                ta_qva,
+                fs_qva,
+                ta_support,
+                fs_support,
+                records,
+                ctx_state,
+                pb_graph,
+                pb_page_list_client,
+                pb_page_bytes,
+                metrics,
+                metrics_client_gva,
+                pb_scratch_gva,
+                pb_discard_gva,
+                pb_aux_bo,
+                tvb_bo,
+                tvb_gva,
+                tvb_blocks,
+                tvb_blk_bytes,
+                tvb_stride,
+                state_obj,
+                state_gva,
+                target_rec,
+                target_rec_gva,
+                target_bo,
+                target_bytes,
+                tpc_gva,
+                gtp_gva,
+                fl_ctrl,
+                fl_state,
+                rpool_bo,
+                rpool_gva,
+                rpool_bytes: rpool.total,
+                rpool_data_off: rpool.table_bytes,
+                ta_item_prod: 0,
+                fs_item_prod: 0,
+                ta_rec_item_end: [None; SKSM_RENDER_REC_SLOTS],
+                fs_rec_item_end: [None; SKSM_RENDER_REC_SLOTS],
+                last_target_stamp: 0,
+                submitted: 0,
+                wn_next: 0x40,
+                wn_active_mask: 0,
+                wn_stamp: [0; SKSM_WN_SLOTS],
+                m5_installed: false,
+                aux_fb_dirty: [true; SKSM_RENDER_SLOTS],
+                kill_cookie: 0,
+                quarantine_rgen: 0,
+                pinned_vm: None,
+            }))
         })();
+        let mut g = match res {
+            Ok(g) => g,
+            Err(e) => {
+                fw.free_qid(ta_qid);
+                fw.free_qid(fs_qid);
+                return Err(e);
+            }
+        };
 
-        if res.is_err() {
-            fw.free_qid(ta_qid);
-            fw.free_qid(fs_qid);
+        /* Phase 2: map into the client VM and the lower table. */
+        if let Err(e) = g.map_ranges(bound_dev, vm, true) {
+            g.unbind_vm(vm);
+            return Err(e);
         }
-        res
+        g.mapped_vm_id = vm.id;
+
+        /* Phase 3: nothing below can fail. */
+        let (tvb_blocks, tvb_blk_bytes, _) = g.layout().tvb_geometry();
+        let tvb_pages_32k = (tvb_blocks * (tvb_blk_bytes / 0x8000)) as u32;
+        fw.sksm_install_pb_desc(pb_slot, g.pb_page_list_client, tvb_pages_32k);
+        g.layout().pool().install(&fw, fl_slot, &g.fl_ctrl, &g.fl_state);
+        fw.tlbi_fw_asids();
+        shim::dsb_sy();
+
+        /* Hard-IRQ retirement triggers on fs_qid completion stamp; track TA & FS PointerBlocks */
+        fw.register_slot(
+            fs_qid,
+            render_stamp_slot.clone(),
+            (g.fs_support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF,
+            vm.asid,
+            ta_qid,
+        );
+        fw.register_sksm_pblock(ta_qid, (g.queues.cpu as usize) + 0x9000);
+        fw.register_sksm_pblock(fs_qid, (g.queues.cpu as usize) + 0x9080);
+        g.last_reset_gen = fw.reset_generation();
+        Ok(g)
     }
 
     fn append_ta_item(&mut self, item_va: u64) {
@@ -1629,18 +1912,7 @@ impl Drop for SksmRenderGraph {
         self.fw.unregister_sksm_pblock(self.ta_qid);
         self.fw.unregister_sksm_pblock(self.fs_qid);
         self.fw.unregister_slot(self.fs_qid);
-        self.fw.unmap_lower_range(self.rpool_gva, self.rpool_bytes as u64);
-        self.fw.unmap_lower_range(self.pb_page_list_client, self.pb_page_bytes);
-        self.fw.unmap_lower_range(self.metrics_client_gva, self.metrics.size as u64);
-        self.fw.unmap_lower_range(self.pb_scratch_gva, 4 * PAGE_SIZE as u64);
-        self.fw.unmap_lower_range(self.pb_discard_gva, 2 * PAGE_SIZE as u64);
-        for i in 0..self.tvb_blocks {
-            self.fw.unmap_lower_range(
-                self.tvb_gva + (i as u64) * self.tvb_stride,
-                self.tvb_blk_bytes as u64,
-            );
-        }
-        self.fw.unmap_lower_range(self.tpc_gva, self.target_bytes as u64);
+        self.fw.unmap_lower_ranges(&self.lower_ranges());
         self.fw.free_qid(self.ta_qid);
         self.fw.free_qid(self.fs_qid);
     }

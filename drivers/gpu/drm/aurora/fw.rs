@@ -110,6 +110,10 @@ pub(crate) struct ClassicRenderPipe {
 
 pub(crate) const CLASSIC_RENDER_MAX_PAIRS: usize = 20;
 pub(crate) const CLASSIC_COMP_MAX_PIPES: usize = 32;
+/// SKSM compute graphs, one per compute QID in `[32 .. 64)`.
+pub(crate) const SKSM_COMP_GRAPH_SLOTS: usize = 32;
+/// SKSM render graphs, one per `(TA, FS)` QID pair in `[0 .. 32)`.
+pub(crate) const SKSM_RENDER_GRAPH_SLOTS: usize = 16;
 
 struct ClassicRenderPipePool {
     in_use: u32,
@@ -134,7 +138,7 @@ struct TvbGrowQueue {
 
 struct SksmRenderGraphPool {
     in_use: u16,
-    graphs: [Option<KBox<crate::queue::SksmRenderGraph>>; 16],
+    graphs: [Option<KBox<crate::queue::SksmRenderGraph>>; SKSM_RENDER_GRAPH_SLOTS],
 }
 
 /// Device-wide Classic 27.2 cross-VM engine activity tracker:
@@ -737,13 +741,18 @@ pub(crate) struct Firmware {
     #[pin]
     classic_engine_track: Mutex<ClassicEngineTrack>,
     #[pin]
-    sksm_comp_graphs: Mutex<[Option<KBox<crate::queue::SksmComputeGraph>>; 32]>,
+    sksm_comp_graphs: Mutex<[Option<KBox<crate::queue::SksmComputeGraph>>; SKSM_COMP_GRAPH_SLOTS]>,
     #[pin]
     sksm_render_graphs: Mutex<SksmRenderGraphPool>,
     #[pin]
-    quarantined_sksm_comp: Mutex<KVec<KBox<crate::queue::SksmComputeGraph>>>,
+    /* Indexed like `sksm_comp_graphs`: a quarantined graph keeps its QID, so each index holds at
+     * most one graph and quarantining never needs an allocation that could fail. */
+    quarantined_sksm_comp:
+        Mutex<[Option<KBox<crate::queue::SksmComputeGraph>>; SKSM_COMP_GRAPH_SLOTS]>,
     #[pin]
-    quarantined_sksm_render: Mutex<KVec<KBox<crate::queue::SksmRenderGraph>>>,
+    /* Indexed by render slot id, which a quarantined graph keeps (its `in_use` bit stays set). */
+    quarantined_sksm_render:
+        Mutex<[Option<KBox<crate::queue::SksmRenderGraph>>; SKSM_RENDER_GRAPH_SLOTS]>,
     #[pin]
     sksm_tvb_queue: SpinLockIrq<TvbGrowQueue>,
     #[pin]
@@ -882,13 +891,13 @@ impl Firmware {
                     pub_comps: KVec::new(),
                     pub_renders: KVec::new(),
                 }),
-                sksm_comp_graphs <- new_mutex!([const { None }; 32]),
+                sksm_comp_graphs <- new_mutex!([const { None }; SKSM_COMP_GRAPH_SLOTS]),
                 sksm_render_graphs <- new_mutex!(SksmRenderGraphPool {
                     in_use: 0,
-                    graphs: [const { None }; 16],
+                    graphs: [const { None }; SKSM_RENDER_GRAPH_SLOTS],
                 }),
-                quarantined_sksm_comp <- new_mutex!(KVec::new()),
-                quarantined_sksm_render <- new_mutex!(KVec::new()),
+                quarantined_sksm_comp <- new_mutex!([const { None }; SKSM_COMP_GRAPH_SLOTS]),
+                quarantined_sksm_render <- new_mutex!([const { None }; SKSM_RENDER_GRAPH_SLOTS]),
                 sksm_tvb_queue <- new_spinlock_irq!(TvbGrowQueue {
                     ring: [TvbGrowReq {
                         vm_slot: 0,
@@ -4489,7 +4498,7 @@ impl Firmware {
         qid: u32,
     ) -> Option<KBox<crate::queue::SksmComputeGraph>> {
         let idx = qid.checked_sub(32)? as usize;
-        if idx < 32 {
+        if idx < SKSM_COMP_GRAPH_SLOTS {
             self.sksm_comp_graphs.lock()[idx].take()
         } else {
             None
@@ -4500,7 +4509,7 @@ impl Firmware {
     pub(crate) fn return_sksm_comp_graph(&self, g: KBox<crate::queue::SksmComputeGraph>) {
         if let Some(idx) = g.qid.checked_sub(32) {
             let i = idx as usize;
-            if i < 32 {
+            if i < SKSM_COMP_GRAPH_SLOTS {
                 self.sksm_comp_graphs.lock()[i] = Some(g);
             }
         }
@@ -4512,40 +4521,42 @@ impl Firmware {
     pub(crate) fn reclaim_quarantined_sksm(&self) {
         let cur_rgen = self.reset_generation();
 
-        let mut reclaimed_comp: KVec<KBox<crate::queue::SksmComputeGraph>> = KVec::new();
+        /* Take reclaimable graphs out under the lock, then drop them outside it: dropping a
+         * graph can drop the last reference to its pinned VM. */
+        let mut reclaimed_comp: [Option<KBox<crate::queue::SksmComputeGraph>>;
+            SKSM_COMP_GRAPH_SLOTS] = [const { None }; SKSM_COMP_GRAPH_SLOTS];
         {
             let mut q = self.quarantined_sksm_comp.lock();
-            let mut i = 0usize;
-            while i < q.len() {
-                if q[i].can_reclaim(cur_rgen, |c| self.was_cookie_killed(c)) {
-                    let g = q.swap_remove(i);
-                    let _ = reclaimed_comp.push(g, GFP_KERNEL);
-                } else {
-                    i += 1;
+            for (slot, out) in q.iter_mut().zip(reclaimed_comp.iter_mut()) {
+                if slot
+                    .as_ref()
+                    .is_some_and(|g| g.can_reclaim(cur_rgen, |c| self.was_cookie_killed(c)))
+                {
+                    *out = slot.take();
                 }
             }
         }
-        for mut g in reclaimed_comp.into_iter() {
+        for mut g in reclaimed_comp.into_iter().flatten() {
             let qid = g.qid;
             g.unbind_pinned_vm();
             drop(g);
             self.free_qid(qid);
         }
 
-        let mut reclaimed_rend: KVec<KBox<crate::queue::SksmRenderGraph>> = KVec::new();
+        let mut reclaimed_rend: [Option<KBox<crate::queue::SksmRenderGraph>>;
+            SKSM_RENDER_GRAPH_SLOTS] = [const { None }; SKSM_RENDER_GRAPH_SLOTS];
         {
             let mut q = self.quarantined_sksm_render.lock();
-            let mut i = 0usize;
-            while i < q.len() {
-                if q[i].can_reclaim(cur_rgen, |c| self.was_cookie_killed(c)) {
-                    let g = q.swap_remove(i);
-                    let _ = reclaimed_rend.push(g, GFP_KERNEL);
-                } else {
-                    i += 1;
+            for (slot, out) in q.iter_mut().zip(reclaimed_rend.iter_mut()) {
+                if slot
+                    .as_ref()
+                    .is_some_and(|g| g.can_reclaim(cur_rgen, |c| self.was_cookie_killed(c)))
+                {
+                    *out = slot.take();
                 }
             }
         }
-        for mut g in reclaimed_rend.into_iter() {
+        for mut g in reclaimed_rend.into_iter().flatten() {
             let slot_id = g.slot_id;
             g.unbind_pinned_vm();
             drop(g);
@@ -4560,7 +4571,7 @@ impl Firmware {
     ) -> Result<(u32, Option<KBox<crate::queue::SksmRenderGraph>>)> {
         self.reclaim_quarantined_sksm();
         let mut pool = self.sksm_render_graphs.lock();
-        for id in 0..16u32 {
+        for id in 0..SKSM_RENDER_GRAPH_SLOTS as u32 {
             if (pool.in_use & (1u16 << id)) == 0 {
                 pool.in_use |= 1u16 << id;
                 let existing = pool.graphs[id as usize].take();
@@ -4577,7 +4588,7 @@ impl Firmware {
         g: Option<KBox<crate::queue::SksmRenderGraph>>,
     ) {
         let id = slot_id as usize;
-        if id < 16 {
+        if id < SKSM_RENDER_GRAPH_SLOTS {
             let mut pool = self.sksm_render_graphs.lock();
             if let Some(graph) = g {
                 pool.graphs[id] = Some(graph);
@@ -4586,20 +4597,46 @@ impl Firmware {
         }
     }
 
-    /// Quarantine an undrained SKSM Render graph until device shutdown so its firmware
-    /// `pb_slot` is never rebound to another VM and its DMA objects stay mapped.
+    /// Quarantine an undrained SKSM Render graph until it can be reclaimed, so its firmware
+    /// `pb_slot` is never rebound to another VM and its DMA objects stay mapped. The render
+    /// slot's `in_use` bit stays set until `reclaim_quarantined_sksm` returns it.
     pub(crate) fn quarantine_sksm_render_graph(
         &self,
-        _slot_id: u32,
+        slot_id: u32,
         g: KBox<crate::queue::SksmRenderGraph>,
     ) {
-        let _ = self.quarantined_sksm_render.lock().push(g, GFP_KERNEL);
+        let mut q = self.quarantined_sksm_render.lock();
+        match q.get_mut(slot_id as usize) {
+            Some(slot @ None) => *slot = Some(g),
+            _ => {
+                /* Unreachable while slot ids are unique; never free memory firmware may use. */
+                drop(q);
+                pr_warn!(
+                    "drm_aurora: render slot {} already quarantined, leaking graph\n",
+                    slot_id
+                );
+                let _ = KBox::into_raw(g);
+            }
+        }
     }
 
-    /// Quarantine an undrained SKSM Compute graph until device shutdown so its QID
+    /// Quarantine an undrained SKSM Compute graph until it can be reclaimed, so its QID
     /// and DMA objects are never reused while firmware may still reference them.
     pub(crate) fn quarantine_sksm_comp_graph(&self, g: KBox<crate::queue::SksmComputeGraph>) {
-        let _ = self.quarantined_sksm_comp.lock().push(g, GFP_KERNEL);
+        let idx = g.qid.wrapping_sub(32) as usize;
+        let mut q = self.quarantined_sksm_comp.lock();
+        match q.get_mut(idx) {
+            Some(slot @ None) => *slot = Some(g),
+            _ => {
+                /* Unreachable while QIDs are unique; never free memory firmware may use. */
+                drop(q);
+                pr_warn!(
+                    "drm_aurora: compute qid {} already quarantined, leaking graph\n",
+                    g.qid
+                );
+                let _ = KBox::into_raw(g);
+            }
+        }
     }
 
     /// Drain a Classic 27.2 `qstate` (`DONE == READ == WRITE`) and completion stamp
@@ -4642,7 +4679,13 @@ impl Firmware {
     pub(crate) fn unmap_lower_range(&self, va: u64, size: u64) {
         if va != 0 && size != 0 {
             self.uat.unmap_lower_fw_range(va, size);
-            self.uat.tlbi_all();
+        }
+    }
+
+    /// Unmap several context-0 lower-table ranges with one coalesced TLBI.
+    pub(crate) fn unmap_lower_ranges(&self, ranges: &[(u64, u64)]) {
+        if !ranges.is_empty() {
+            self.uat.unmap_lower_fw_ranges(ranges);
         }
     }
 
@@ -4714,7 +4757,7 @@ impl Firmware {
     /// and stay in the low 64-QID bank (`0, 1` first).
     pub(crate) fn alloc_render_qid_pair(&self) -> Result<(u32, u32)> {
         let mut g = self.qids.lock();
-        for pair in 0..16u32 {
+        for pair in 0..SKSM_RENDER_GRAPH_SLOTS as u32 {
             let ta = pair * 2;
             let fs = ta + 1;
             let mask = (1u64 << ta) | (1u64 << fs);
@@ -5007,8 +5050,18 @@ impl Firmware {
             }
             rg.in_use = 0;
         }
-        self.quarantined_sksm_comp.lock().clear();
-        self.quarantined_sksm_render.lock().clear();
+        {
+            let comp = core::mem::replace(
+                &mut *self.quarantined_sksm_comp.lock(),
+                [const { None }; SKSM_COMP_GRAPH_SLOTS],
+            );
+            drop(comp);
+            let rend = core::mem::replace(
+                &mut *self.quarantined_sksm_render.lock(),
+                [const { None }; SKSM_RENDER_GRAPH_SLOTS],
+            );
+            drop(rend);
+        }
         {
             let mut cp = self.classic_comp_pipes.lock();
             for slot in cp.iter_mut() {

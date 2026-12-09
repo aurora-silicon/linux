@@ -74,6 +74,40 @@ const R_AUX_GVA: u64 = 0x70_1203_0000;
 const R_PB_PAGES_GVA: u64 = 0x70_1204_0000;
 const R_PASS_BASE_GVA: u64 = 0x70_2000_0000;
 const R_PASS_STRIDE_GVA: u64 = 0x0080_0000;
+/* Each pass slot maps pre/heap/scene/aux/list/TPC/tilemap inside its first 3.5 MiB:
+ * the tilemap at +0x28_0000 is the highest object and ends the span. */
+const R_PASS_SPAN_BYTES: u64 = 0x28_0000 + CLASSIC_TILEMAP_BYTES as u64;
+
+/// Every client-VM range a Classic render pair maps (`ensure_classic_render_ready`): the six
+/// pool ranges plus one span per pass slot. Built without allocation so teardown cannot fail.
+pub(crate) const CLASSIC_RENDER_CLIENT_RANGES: [(u64, u64); 6 + CLASSIC_RENDER_SLOTS] = {
+    let mut r = [(0u64, 0u64); 6 + CLASSIC_RENDER_SLOTS];
+    r[0] = (PB_HEAP_GVA, PB_HEAP_BYTES as u64);
+    r[1] = (R_POOL_GVA, COMPUTE_POOL_BYTES as u64);
+    r[2] = (R_STATE_GVA, COMPUTE_STATE_BYTES as u64);
+    r[3] = (R_LIST_GVA, COMPUTE_LIST_BYTES as u64);
+    r[4] = (R_AUX_GVA, PAGE_SIZE as u64);
+    r[5] = (R_PB_PAGES_GVA, 0x8000);
+    let mut s = 0;
+    while s < CLASSIC_RENDER_SLOTS {
+        r[6 + s] = (
+            R_PASS_BASE_GVA + (s as u64) * R_PASS_STRIDE_GVA,
+            R_PASS_SPAN_BYTES,
+        );
+        s += 1;
+    }
+    r
+};
+
+/// Every client-VM range of a VM's private Classic compute pool (`ensure_classic_compute_mapped`).
+const CLASSIC_COMPUTE_CLIENT_RANGES: [(u64, u64); 6] = [
+    (C_POOL_GVA, COMPUTE_POOL_BYTES as u64),
+    (C_STATE_GVA, COMPUTE_STATE_BYTES as u64),
+    (C_LIST_GVA, COMPUTE_LIST_BYTES as u64),
+    (C_PREEMPT_GVA, COMPUTE_PREEMPT_BYTES as u64),
+    (C_CTX_STORE_GVA, COMPUTE_CTX_STORE_BYTES as u64),
+    (C_AUX_GVA, COMPUTE_AUX_BYTES as u64),
+];
 
 #[derive(Copy, Clone)]
 pub(crate) struct ClassicRenderAcquire {
@@ -939,34 +973,9 @@ impl Vm {
         fw.sync_and_tlbi_fw();
         aux_fw.clean_all();
 
-        let map_res: Result = (|| {
-            let mut g = self.inner.lock();
-            for (base_va, pages) in [
-                (C_POOL_GVA, pool_pages.as_slice()),
-                (C_STATE_GVA, state_pages.as_slice()),
-                (C_LIST_GVA, list_pages.as_slice()),
-                (C_PREEMPT_GVA, preempt_pages.as_slice()),
-                (C_CTX_STORE_GVA, ctx_pages.as_slice()),
-                (C_AUX_GVA, aux_fw.pages.as_slice()),
-            ] {
-                g.pt.map_fw_pages(base_va, pages, PTE_GPU_SHARED_RW)?;
-            }
-            g.pt.clean_all();
-            Ok(())
-        })();
-        if let Err(e) = map_res {
-            self.unmap_internal_ranges(&[
-                (C_POOL_GVA, COMPUTE_POOL_BYTES as u64),
-                (C_STATE_GVA, COMPUTE_STATE_BYTES as u64),
-                (C_LIST_GVA, COMPUTE_LIST_BYTES as u64),
-                (C_PREEMPT_GVA, COMPUTE_PREEMPT_BYTES as u64),
-                (C_CTX_STORE_GVA, COMPUTE_CTX_STORE_BYTES as u64),
-                (C_AUX_GVA, COMPUTE_AUX_BYTES as u64),
-            ]);
-            return Err(e);
-        }
-        self.uat.tlbi_asid(self.asid);
-        *st_guard = Some(KBox::new(
+        /* Box the backing objects before mapping them, so nothing can fail between the
+         * mapping and handing ownership to this VM. */
+        let state = KBox::new(
             VmClassicComputeState {
                 _pool_bo: pool_bo,
                 _pool_state_bo: pool_state_bo,
@@ -976,7 +985,31 @@ impl Vm {
                 aux_fw,
             },
             GFP_KERNEL,
-        )?);
+        )?;
+
+        let map_res: Result = (|| {
+            let mut g = self.inner.lock();
+            /* In `CLASSIC_COMPUTE_CLIENT_RANGES` order, which teardown unmaps. */
+            for (&range, pages) in CLASSIC_COMPUTE_CLIENT_RANGES.iter().zip([
+                pool_pages.as_slice(),
+                state_pages.as_slice(),
+                list_pages.as_slice(),
+                preempt_pages.as_slice(),
+                ctx_pages.as_slice(),
+                state.aux_fw.pages.as_slice(),
+            ]) {
+                Self::map_within(&mut g.pt, range, range.0, pages)?;
+            }
+            g.pt.clean_all();
+            Ok(())
+        })();
+        if let Err(e) = map_res {
+            /* Unmap (with TLBI) before `state` frees the pages. */
+            self.unmap_internal_ranges(&CLASSIC_COMPUTE_CLIENT_RANGES);
+            return Err(e);
+        }
+        self.uat.tlbi_asid(self.asid);
+        *st_guard = Some(state);
         Ok(())
     }
 
@@ -1062,19 +1095,21 @@ impl Vm {
         let pair_id = st.pipe.pair_id;
         if self.classic_render_mapped_pair.load(Ordering::Acquire) != pair_id {
             let rp = st.pipe.pool.as_deref().ok_or(ENODEV)?;
-            {
+            let map_res: Result = (|| {
                 let mut g = self.inner.lock();
-                for (base_va, pages) in [
-                    (PB_HEAP_GVA, rp.pb_heap_pages.as_slice()),
-                    (R_POOL_GVA, rp.uma_pool_pages.as_slice()),
-                    (R_STATE_GVA, rp.uma_state_pages.as_slice()),
-                    (R_LIST_GVA, rp.uma_list_pages.as_slice()),
-                    (R_AUX_GVA, rp.uma_aux_fw.pages.as_slice()),
-                    (R_PB_PAGES_GVA, rp.pb_pages_fw.pages.as_slice()),
-                ] {
-                    g.pt.map_fw_pages(base_va, pages, PTE_GPU_SHARED_RW)?;
+                /* Every object lies inside a range of `CLASSIC_RENDER_CLIENT_RANGES`, which
+                 * teardown unmaps: the six pool ranges in order, then one span per pass slot. */
+                for (&range, pages) in CLASSIC_RENDER_CLIENT_RANGES.iter().zip([
+                    rp.pb_heap_pages.as_slice(),
+                    rp.uma_pool_pages.as_slice(),
+                    rp.uma_state_pages.as_slice(),
+                    rp.uma_list_pages.as_slice(),
+                    rp.uma_aux_fw.pages.as_slice(),
+                    rp.pb_pages_fw.pages.as_slice(),
+                ]) {
+                    Self::map_within(&mut g.pt, range, range.0, pages)?;
                 }
-                for sl in rp.slots.iter() {
+                for (sl, &span) in rp.slots.iter().zip(CLASSIC_RENDER_CLIENT_RANGES[6..].iter()) {
                     for (base_va, pages) in [
                         (sl.pre_gva[0], sl.pre0_pages.as_slice()),
                         (sl.pre_gva[1], sl.pre1_pages.as_slice()),
@@ -1086,10 +1121,18 @@ impl Vm {
                         (sl.tilemap_gva, sl.tilemap_pages.as_slice()),
                         (sl.scene_user_gva, sl.scene_user_fw.pages.as_slice()),
                     ] {
-                        g.pt.map_fw_pages(base_va, pages, PTE_GPU_SHARED_RW)?;
+                        Self::map_within(&mut g.pt, span, base_va, pages)?;
                     }
                 }
                 g.pt.clean_all();
+                Ok(())
+            })();
+            if let Err(e) = map_res {
+                /* Remove the partial mapping. The VM keeps the leased pair unmapped: the next
+                 * render maps it again from the start, and when the VM gives the pair back
+                 * nothing of it is left mapped here. */
+                self.unmap_classic_render_ranges();
+                return Err(e);
             }
             self.uat.tlbi_asid(self.asid);
             self.classic_render_mapped_pair.store(pair_id, Ordering::Release);
@@ -1537,36 +1580,21 @@ impl Vm {
         self.free_reclaimed_l3(&mut freed_l3);
     }
 
+    /// Map `pages` at `va` with `PTE_GPU_SHARED_RW`, refusing (`EINVAL`, nothing mapped) unless
+    /// they lie inside `range`, the range teardown unmaps.
+    fn map_within(pt: &mut PgTable, (r_va, r_size): (u64, u64), va: u64, pages: &[u64]) -> Result {
+        let span = (pages.len() as u64)
+            .checked_mul(PAGE_SIZE as u64)
+            .ok_or(EINVAL)?;
+        let end = va.checked_add(span).ok_or(EINVAL)?;
+        if va < r_va || end > r_va.saturating_add(r_size) {
+            return Err(EINVAL);
+        }
+        pt.map_fw_pages(va, pages, PTE_GPU_SHARED_RW)
+    }
+
     fn unmap_classic_render_ranges(&self) {
-        let mut ranges: KVec<(u64, u64)> = KVec::new();
-        let _ = ranges.reserve(6 + CLASSIC_RENDER_SLOTS * 9, GFP_KERNEL);
-        for &(va, sz) in &[
-            (PB_HEAP_GVA, PB_HEAP_BYTES as u64),
-            (R_POOL_GVA, COMPUTE_POOL_BYTES as u64),
-            (R_STATE_GVA, COMPUTE_STATE_BYTES as u64),
-            (R_LIST_GVA, COMPUTE_LIST_BYTES as u64),
-            (R_AUX_GVA, PAGE_SIZE as u64),
-            (R_PB_PAGES_GVA, 0x8000u64),
-        ] {
-            let _ = ranges.push((va, sz), GFP_KERNEL);
-        }
-        for s in 0..CLASSIC_RENDER_SLOTS {
-            let base = R_PASS_BASE_GVA + (s as u64) * R_PASS_STRIDE_GVA;
-            for &(va, sz) in &[
-                (base, 0x4000u64),
-                (base + 0x4000, 0x4000),
-                (base + 0x8000, 0x4000),
-                (base + 0x10000, 0x4000),
-                (base + 0x20000, 0x10000),
-                (base + 0x30000, 0x20000),
-                (base + 0x50000, 0x4000),
-                (base + 0x080000, CLASSIC_TPC_BYTES as u64),
-                (base + 0x280000, CLASSIC_TILEMAP_BYTES as u64),
-            ] {
-                let _ = ranges.push((va, sz), GFP_KERNEL);
-            }
-        }
-        self.unmap_internal_ranges(&ranges);
+        self.unmap_internal_ranges(&CLASSIC_RENDER_CLIENT_RANGES);
     }
 
     #[inline]
@@ -1666,14 +1694,7 @@ impl PinnedDrop for Vm {
             st.fw.return_classic_render_pipe(st.pipe);
         }
         if let Some(_comp) = self.classic_compute_state.lock().take() {
-            self.unmap_internal_ranges(&[
-                (C_POOL_GVA, COMPUTE_POOL_BYTES as u64),
-                (C_STATE_GVA, COMPUTE_STATE_BYTES as u64),
-                (C_LIST_GVA, COMPUTE_LIST_BYTES as u64),
-                (C_PREEMPT_GVA, COMPUTE_PREEMPT_BYTES as u64),
-                (C_CTX_STORE_GVA, COMPUTE_CTX_STORE_BYTES as u64),
-                (C_AUX_GVA, COMPUTE_AUX_BYTES as u64),
-            ]);
+            self.unmap_internal_ranges(&CLASSIC_COMPUTE_CLIENT_RANGES);
         }
         crate::shim::vma_revoke(self.status_bo.as_raw(), self.owner_file);
         self.uat.free_asid(self.asid);

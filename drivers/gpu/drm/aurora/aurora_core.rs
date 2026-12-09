@@ -981,4 +981,75 @@ mod tests {
         assert!(vm::Vm::va_overlaps_reserved(m5, 0x10_0000_0000, 0x10_0200_0000, 0x81_0000_0000, 0x81_0004_0000));
         assert!(!vm::Vm::va_overlaps_reserved(m5, 0x10_0000_0000, 0x10_0200_0000, 0x71_0000_0000, 0x71_0004_0000));
     }
+
+    /// `ranges` (non-zero entries) must be page aligned and pairwise disjoint.
+    fn assert_disjoint_aligned(ranges: &[(u64, u64)]) {
+        let mask = (chip::PAGE_SIZE as u64) - 1;
+        for (i, &(a, an)) in ranges.iter().enumerate() {
+            if an == 0 {
+                continue;
+            }
+            assert_eq!(a & mask, 0);
+            assert_eq!(an & mask, 0);
+            for &(b, bn) in ranges[i + 1..].iter() {
+                assert!(bn == 0 || a + an <= b || b + bn <= a);
+            }
+        }
+    }
+
+    #[test]
+    fn test_graph_range_tables_and_classic_spans() {
+        /* Every range a pooled SKSM graph maps comes from one table: the client and lower-table
+         * ranges teardown unmaps are page aligned and disjoint, each lower-table range is also
+         * a client range (so one unbind plus the graph's drop removes both), all of it sits in
+         * VA the driver reserves from user VM_BIND, and graphs of different QIDs never overlap. */
+        let m5 = chip::lookup_by_id(0x6050).unwrap();
+        let g17p = chip::lookup_by_id(0x8140).unwrap();
+        let page = chip::PAGE_SIZE as u64;
+        for (spec, is_m5) in [(g17p, false), (m5, true)] {
+            let mut all: KVec<(u64, u64)> = KVec::new();
+            let mut check = |client: &[(u64, u64)], lower: &[(u64, u64)]| {
+                assert_disjoint_aligned(client);
+                for &(va, n) in lower.iter().filter(|r| r.1 != 0) {
+                    assert!(client.contains(&(va, n)));
+                }
+                for &(va, n) in client.iter().filter(|r| r.1 != 0) {
+                    assert!(vm::Vm::va_overlaps_reserved(spec, 0, 0, va, va + page));
+                    assert!(vm::Vm::va_overlaps_reserved(spec, 0, 0, va + n - page, va + n));
+                    all.push((va, n), GFP_KERNEL).unwrap();
+                }
+            };
+            for qid in 32..64u32 {
+                let lay = queue::SksmComputeLayout::new(is_m5, qid);
+                check(&lay.client_ranges(), &lay.lower_ranges());
+            }
+            for pair in 0..16u32 {
+                let lay = queue::SksmRenderLayout::new(is_m5, pair);
+                check(&lay.client_ranges(), &lay.lower_ranges());
+                let (n, blk, stride) = lay.tvb_geometry();
+                assert!(n >= 1 && blk as u64 <= stride);
+                assert_eq!(lay.range(queue::RendObj::Tvb).1, (n as u64 - 1) * stride + blk as u64);
+            }
+            assert_disjoint_aligned(&all);
+        }
+        /* M5 client VMs never get firmware-writable graph pages. */
+        for m in queue::SKSM_COMPUTE_MAPS.iter() {
+            assert!(m.perm(true) != queue::ClientPerm::FwRw);
+        }
+        for m in queue::SKSM_RENDER_MAPS.iter() {
+            assert!(m.perm(true) != queue::ClientPerm::FwRw);
+        }
+
+        /* Each Classic pass-slot span covers its tilemap (the highest object) and never reaches
+         * the next slot. */
+        let ranges = &vm::CLASSIC_RENDER_CLIENT_RANGES;
+        assert_eq!(ranges.len(), 6 + vm::CLASSIC_RENDER_SLOTS);
+        for s in 0..vm::CLASSIC_RENDER_SLOTS {
+            let (base, size) = ranges[6 + s];
+            assert!(size >= 0x28_0000 + vm::CLASSIC_TILEMAP_BYTES as u64);
+            if s + 1 < vm::CLASSIC_RENDER_SLOTS {
+                assert!(base + size <= ranges[7 + s].0);
+            }
+        }
+    }
 }
