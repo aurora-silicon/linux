@@ -355,7 +355,8 @@ patternProperties:
           clusters' frequency ceilings between their all-core ceiling and
           their sustained frequency floor (apple,sustained-frequency-min-mhz,
           or max(low-power ceiling, half of max frequency) if unset),
-          releasing immediately when all-core load ends.
+          holding the cap for 200 ms after the last busy window before
+          releasing.
 
       apple,power-key-id:
         $ref: /schemas/types.yaml#/definitions/string
