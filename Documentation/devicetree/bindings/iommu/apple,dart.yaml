@@ -40,6 +40,7 @@ properties:
           - apple,t8152-jpeg-dart
           - apple,t8152-apr-dart
           - apple,t8152-ane-dart
+          - apple,t8152-scaler-dart
           - apple,t8152-disp-isoc-dart
           - apple,t8152-sep-dart
       - items:
@@ -416,6 +417,7 @@ allOf:
               - apple,t8152-jpeg-dart
               - apple,t8152-apr-dart
               - apple,t8152-ane-dart
+              - apple,t8152-scaler-dart
               - apple,t8152-disp-isoc-dart
               - apple,t8152-sep-dart
     then:
@@ -470,6 +472,7 @@ allOf:
               - apple,t8152-jpeg-dart
               - apple,t8152-apr-dart
               - apple,t8152-ane-dart
+              - apple,t8152-scaler-dart
     then:
       required:
         - power-domains
