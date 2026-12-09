@@ -1003,7 +1003,6 @@ pub(crate) struct Firmware {
     fw_event_log_budget: AtomicU32,
     fw_event_log_last_tick: AtomicU64,
     reset_gen: AtomicU64,
-    completions_total: AtomicU64,
     classic_recovery_work: AtomicU64,
     classic_recovery_active: AtomicBool,
     kick_in_flight: AtomicU32,
@@ -1159,7 +1158,6 @@ impl Firmware {
                 fw_event_log_budget: AtomicU32::new(16),
                 fw_event_log_last_tick: AtomicU64::new(0),
                 reset_gen: AtomicU64::new(0),
-                completions_total: AtomicU64::new(0),
                 classic_recovery_work: AtomicU64::new(0),
                 classic_recovery_active: AtomicBool::new(false),
                 kick_in_flight: AtomicU32::new(0),
@@ -2473,12 +2471,7 @@ impl Firmware {
                     0,
                     self.reset_generation(),
                 );
-                ent.slot.fail_hardirq(
-                    u64::from(stamp / 0x100),
-                    gpu_ts,
-                    &self.completions_total,
-                    EIO,
-                );
+                ent.slot.fail_hardirq(u64::from(stamp / 0x100), gpu_ts, EIO);
             }
         }
     }
@@ -2558,8 +2551,7 @@ impl Firmware {
             // SAFETY: a registered `user_stamp_cpu` is the pipe's or graph's live stamp cell; it
             // outlives the registration.
             let hw_stamp = unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) };
-            ent.slot
-                .retire_hardirq(hw_stamp, gpu_ts, &self.completions_total);
+            ent.slot.retire_hardirq(hw_stamp, gpu_ts);
         }
     }
 
@@ -2585,8 +2577,7 @@ impl Firmware {
         };
         // SAFETY: as in `retire_qid_hardirq`; the caller still holds the pipe or graph.
         let hw_stamp = unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) };
-        ent.slot
-            .retire_hardirq(hw_stamp, shim::timer_counter(), &self.completions_total);
+        ent.slot.retire_hardirq(hw_stamp, shim::timer_counter());
         ent.slot.abort_all(ECANCELED);
         ent.slot.drain_retired_timestamps();
     }
@@ -4425,11 +4416,7 @@ impl Firmware {
                         // SAFETY: as in `retire_qid_hardirq`.
                         let hw_stamp =
                             unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) };
-                        ent.slot.retire_hardirq(
-                            hw_stamp,
-                            shim::timer_counter(),
-                            &self.completions_total,
-                        );
+                        ent.slot.retire_hardirq(hw_stamp, shim::timer_counter());
                         if guilty[qid / 64] & (1u64 << (qid % 64)) != 0 {
                             ent.slot.note_fault_hardirq(
                                 kernel::uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT,

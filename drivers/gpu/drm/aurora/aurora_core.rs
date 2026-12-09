@@ -445,7 +445,6 @@ mod tests {
             GFP_KERNEL,
         )
         .unwrap();
-        let total = core::sync::atomic::AtomicU64::new(0);
         let (_, s1) = slot.push(1, true).unwrap();
         let (_, s2) = slot.push(2, true).unwrap();
         let (_, s3) = slot.push(3, true).unwrap();
@@ -453,7 +452,7 @@ mod tests {
         assert_eq!(s2, 0x0100_0000);
         assert_eq!(s3, 0x0100_0001);
         /* Firmware reports wrapped 24-bit stamp = 1 (corresponding to 0x0100_0001) */
-        let retired = slot.retire_hardirq(1, 1234, &total);
+        let retired = slot.retire_hardirq(1, 1234);
         assert_eq!(retired, 3);
         assert_eq!(slot.in_flight(), 0);
         assert_eq!(slot.retired_stamp(), 0x0100_0001);
@@ -1907,8 +1906,7 @@ mod tests {
         let (_f3, s3) = slot.push(3, true).unwrap();
         assert_eq!(s3, 0x12);
         /* Firmware completing 0x12 now retires the real work, not the rolled-back entry. */
-        let total = core::sync::atomic::AtomicU64::new(0);
-        assert_eq!(slot.retire_hardirq(0x12, 1, &total), 2);
+        assert_eq!(slot.retire_hardirq(0x12, 1), 2);
         assert!(!slot.rollback(s3, ECANCELED));
         assert_eq!(slot.in_flight(), 0);
     }
@@ -1924,9 +1922,8 @@ mod tests {
         let (f1, _) = slot.push(1, true).unwrap();
         let (f2, s2) = slot.push(2, true).unwrap();
         let (f3, _) = slot.push(3, true).unwrap();
-        let total = core::sync::atomic::AtomicU64::new(0);
         /* Firmware reports the faulted command by the stamp it would have stored. */
-        assert_eq!(slot.fail_hardirq(s2, 1, &total, EIO), 2);
+        assert_eq!(slot.fail_hardirq(s2, 1, EIO), 2);
         assert!(shim::fence_is_signaled(f1.raw()));
         assert!(shim::fence_is_signaled(f2.raw()));
         assert!(!shim::fence_is_signaled(f3.raw()));
