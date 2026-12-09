@@ -481,6 +481,53 @@ static void dot_empty_mask_draws_nothing(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dot_px(&d, 0, 0, 0), 0);
 }
 
+#define CTM_ONE		(1ULL << 32)
+#define CTM_NEG		(1ULL << 63)
+/* @pm thousandths of one. */
+#define CTM(pm)		((u64)(pm) * CTM_ONE / 1000)
+
+static void privacy_colour_matrix_cannot_hide_the_indicator(struct kunit *test)
+{
+	const unsigned int all = DCP_PRIVACY_CAMERA | DCP_PRIVACY_HQ_MIC |
+				 DCP_PRIVACY_RAW_MIC;
+	u64 identity[9] = { CTM_ONE, 0, 0, 0, CTM_ONE, 0, 0, 0, CTM_ONE };
+	u64 zero[9] = {};
+	u64 dim[9] = { CTM(100), 0, 0, 0, CTM(100), 0, 0, 0, CTM(100) };
+	/* A warm night-light matrix and a greyscale one keep it visible. */
+	u64 warm[9] = { CTM_ONE, 0, 0, 0, CTM(800), 0, 0, 0, CTM(450) };
+	u64 grey[9] = { CTM(213), CTM(715), CTM(72),
+			CTM(213), CTM(715), CTM(72),
+			CTM(213), CTM(715), CTM(72) };
+	u64 negative[9] = { CTM_NEG | CTM_ONE, 0, 0, 0, CTM_NEG | CTM_ONE, 0,
+			    0, 0, CTM_NEG | CTM_ONE };
+	/* Only the indicator's own channel off: the camera's green goes dark. */
+	u64 no_green[9] = { CTM_ONE, 0, 0, 0, 0, 0, 0, 0, CTM_ONE };
+	/* Huge gains saturate instead of overflowing. */
+	u64 huge[9] = { ~CTM_NEG, 0, 0, 0, ~CTM_NEG, 0, 0, 0, ~CTM_NEG };
+	static u16 lut[256][4];
+	static const u16 black[256][4];
+	unsigned int i;
+
+	for (i = 0; i < 256; i++)
+		lut[i][0] = lut[i][1] = lut[i][2] = i * 257;
+
+	KUNIT_EXPECT_TRUE(test, dcp_privacy_mask_survives(all, NULL, NULL, 0, 4));
+	KUNIT_EXPECT_TRUE(test, dcp_privacy_mask_survives(all, identity, NULL, 0, 4));
+	KUNIT_EXPECT_TRUE(test, dcp_privacy_mask_survives(all, warm, NULL, 0, 4));
+	KUNIT_EXPECT_TRUE(test, dcp_privacy_mask_survives(all, grey, NULL, 0, 4));
+	KUNIT_EXPECT_TRUE(test, dcp_privacy_mask_survives(all, huge, NULL, 0, 4));
+	KUNIT_EXPECT_FALSE(test, dcp_privacy_mask_survives(all, zero, NULL, 0, 4));
+	KUNIT_EXPECT_FALSE(test, dcp_privacy_mask_survives(all, dim, NULL, 0, 4));
+	KUNIT_EXPECT_FALSE(test, dcp_privacy_mask_survives(all, negative, NULL, 0, 4));
+	KUNIT_EXPECT_FALSE(test, dcp_privacy_mask_survives(DCP_PRIVACY_CAMERA,
+							  no_green, NULL, 0, 4));
+	/* The gamma table applies after the matrix. */
+	KUNIT_EXPECT_TRUE(test, dcp_privacy_mask_survives(all, identity, &lut[0][0], 256, 4));
+	KUNIT_EXPECT_FALSE(test, dcp_privacy_mask_survives(all, NULL, &black[0][0], 256, 4));
+	/* Nothing requested, nothing to hide. */
+	KUNIT_EXPECT_TRUE(test, dcp_privacy_mask_survives(0, zero, &black[0][0], 256, 4));
+}
+
 static struct kunit_case indicator_cases[] = {
 	KUNIT_CASE(indicator_shape_per_panel_class),
 	KUNIT_CASE(indicator_image_matches_request),
@@ -504,6 +551,7 @@ static struct kunit_case indicator_cases[] = {
 	KUNIT_CASE(dot_empty_mask_draws_nothing),
 	KUNIT_CASE(dot_position_hint_is_clamped),
 	KUNIT_CASE(indicator_image_carries_the_hint),
+	KUNIT_CASE(privacy_colour_matrix_cannot_hide_the_indicator),
 	{}
 };
 

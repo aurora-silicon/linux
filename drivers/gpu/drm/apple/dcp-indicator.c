@@ -272,6 +272,23 @@ dcp_indicator_draw(struct apple_dcp *dcp, struct dcp_ind_presentation shown,
 }
 
 /*
+ * The CRTC's colour matrix and gamma table apply after blending, to the
+ * indicator's slot as to every other: a DRM master could black it out and
+ * still have its presents confirmed. Such a swap carries no image and the
+ * core is told the panel is uncovered.
+ */
+static bool dcp_indicator_colour_visible(const struct drm_crtc_state *cs, u32 mask)
+{
+	const struct drm_color_ctm *ctm = cs->ctm ? cs->ctm->data : NULL;
+	const struct drm_color_lut *lut = cs->gamma_lut ? cs->gamma_lut->data : NULL;
+
+	static_assert(sizeof(struct drm_color_lut) == 4 * sizeof(u16));
+	return dcp_privacy_mask_survives(mask, ctm ? ctm->matrix : NULL,
+					 lut ? &lut->red : NULL,
+					 lut ? drm_color_lut_size(cs->gamma_lut) : 0, 4);
+}
+
+/*
  * The image the swap of @cs must carry, with a reference for the swap; NULL
  * when nothing is wanted. Called from the swap builder for every swap of the
  * CRTC. A request or geometry the current image does not match is drawn here,
@@ -297,7 +314,18 @@ struct dcp_indicator_frame *dcp_indicator_swap_frame(struct apple_dcp *dcp,
 	    dcp_ind_same_geometry(ci->cur->geometry, geo))
 		frame = dcp_indicator_frame_get(ci->cur);
 	spin_unlock_irqrestore(&ci->lock, flags);
-	if (frame || !want.mask)
+	if (!want.mask) {
+		dcp_indicator_frame_put(frame);
+		return NULL;
+	}
+	if (!dcp_indicator_colour_visible(cs, want.mask)) {
+		dcp_indicator_frame_put(frame);
+		dev_warn_ratelimited(dcp->dev,
+				     "capture indicator: hidden by the CRTC colour matrix or gamma\n");
+		dcp_indicator_uncovered(dcp);
+		return NULL;
+	}
+	if (frame)
 		return frame;
 
 	guard(mutex)(&ci->build);
