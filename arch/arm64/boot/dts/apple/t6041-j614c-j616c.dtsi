@@ -141,16 +141,6 @@
 		reg = <0 0 0 0>;
 	};
 
-	serial0: serial@429200000 {
-		compatible = "apple,s5l-uart";
-		reg = <0x4 0x29200000 0x0 0x1000>;
-		reg-io-width = <4>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1559 IRQ_TYPE_LEVEL_HIGH>;
-		clocks = <&clkref>, <&clkref>;
-		clock-names = "uart", "clk_uart_baud0";
-	};
-
 	clk_disp0: clock-disp0 {
 		compatible = "fixed-clock";
 		#clock-cells = <0>;
@@ -2749,7 +2739,6 @@
 };
 
 &isp {
-	apple,camera-indicator = <&dcp>;
 	memory-region = <&isp_fw_text>, <&isp_fw_data>, <&isp_heap>;
 	memory-region-names = "text", "data", "heap";
 	apple,platform-id = <5>;

@@ -565,9 +565,9 @@
 #include "t8152-j873-n1.dtsi"
 
 #include "t8152-j873-pmc.dtsi"
-#include "t8152-j873-qspi.dtsi"
 
 #include "t8152-peripherals.dtsi"
+#include "t8152-j873-qspi.dtsi"
 
 /* Retain the register view published by this board's live hardware capture. */
 &error_handler {
@@ -699,9 +699,11 @@
 #include "t8152-j873-ave.dtsi"
 #include "t8152-j873-jpeg.dtsi"
 #include "t8152-j873-prores.dtsi"
+#include "t8152-j873-ane.dtsi"
 #include "t8152-j873-sep.dtsi"
 #include "t8152-j873-thermal.dtsi"
 #include "t8152-j873-usb4.dtsi"
+#include "t8152-j873-sleep.dtsi"
 
 /*
  * The low-power profile holds PHPC (Heatpipe Power, live under Linux on

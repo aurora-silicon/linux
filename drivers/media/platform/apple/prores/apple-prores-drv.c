@@ -1364,6 +1364,26 @@ static const struct apr_variant apr_t6041 = {
 	.apri = &apri_t6041,
 };
 
+/*
+ * T6031 and T6032 (M3 Max, M3 Ultra): the SCODEC ProRes engine of T6030's
+ * generation, with the core, wrapper and aux windows and one interrupt. No
+ * built-in rows: the per-machine file carries all three blocks.
+ */
+static const struct apr_variant apr_t6031 = {
+	.build_desc = apr_build_desc_v0,
+	.stats = {
+		{ APR_REG_STATS0_LO, APR_REG_STATS0_HI, APR_REG_STATS0_SIZE },
+		{ APR_REG_STATS1_LO, APR_REG_STATS1_HI, APR_REG_STATS1_SIZE },
+	},
+	.reg_names = { "core", "wrapper", "aux" },
+	.num_regs = 3,
+	.num_irqs = 1,
+	.ring_bytes = APR_RING_BYTES,
+	.desc_bytes = APR_DESC_BYTES,
+	.firmware_name = APRI_T6031_FIRMWARE_NAME,
+	.apri = &apri_t6031,
+};
+
 /* T6041's engine and windows, with T8132's own wrapper table; no built-in rows. */
 static const struct apr_variant apr_t8132 = {
 	.build_desc = apr_build_desc,
@@ -3529,6 +3549,19 @@ static int apr_probe(struct platform_device *pdev)
 	apr->variant = of_device_get_match_data(dev);
 	if (!apr->variant)
 		return -ENODEV;
+	/*
+	 * One compatible can name engines with fewer windows than its variant
+	 * drives: T6031 and T6032 also have a second ProRes engine without the
+	 * SCODEC-system window. Leave such an engine alone.
+	 */
+	for (i = 0; i < apr->variant->num_regs; i++) {
+		if (of_property_match_string(dev->of_node, "reg-names",
+					     apr->variant->reg_names[i]) < 0) {
+			dev_info(dev, "no \"%s\" window, engine not used\n",
+				 apr->variant->reg_names[i]);
+			return -ENODEV;
+		}
+	}
 	ret = apr_select_tunables(apr);
 	if (ret)
 		return ret;
@@ -3757,6 +3790,8 @@ EXPORT_SYMBOL_IF_KUNIT(apr_kunit_get_watchdog_state);
 static const struct of_device_id apr_of_match[] = {
 	{ .compatible = "apple,t6000-prores", .data = &apr_t6000 },
 	{ .compatible = "apple,t6030-prores", .data = &apr_t8122 },
+	{ .compatible = "apple,t6031-prores", .data = &apr_t6031 },
+	{ .compatible = "apple,t6032-prores", .data = &apr_t6031 },
 	{ .compatible = "apple,t6041-prores", .data = &apr_t6041 },
 	{ .compatible = "apple,t6050-prores", .data = &apr_t6050 },
 	{ .compatible = "apple,t8112-prores", .data = &apr_t8112 },
@@ -3782,6 +3817,7 @@ module_platform_driver(apr_driver);
 
 MODULE_DESCRIPTION("Apple ProRes codec");
 MODULE_LICENSE("GPL");
+MODULE_FIRMWARE(APRI_T6031_FIRMWARE_NAME);
 MODULE_FIRMWARE(APRI_T6041_FIRMWARE_NAME);
 MODULE_FIRMWARE(APRI_T6050_FIRMWARE_NAME);
 MODULE_FIRMWARE(APRI_T8132_FIRMWARE_NAME);

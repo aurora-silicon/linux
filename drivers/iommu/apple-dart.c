@@ -6689,6 +6689,7 @@ static int apple_dart_probe(struct platform_device *pdev)
 	bool cold_ane_gen3 = of_device_is_compatible(dev->of_node, "apple,t8152-ane-dart");
 	bool cold_isoc = of_device_is_compatible(dev->of_node, "apple,t8152-disp-isoc-dart");
 	bool cold_sep = of_device_is_compatible(dev->of_node, "apple,t8152-sep-dart");
+	bool cold_sio = of_device_is_compatible(dev->of_node, "apple,t8152-sio-dart");
 
 	/*
 	 * Classify any T8132 display DART from the handoff of the DCP node
@@ -6820,6 +6821,12 @@ static int apple_dart_probe(struct platform_device *pdev)
 	if (cold_sep) {
 		dart->cold_gen3 = true;
 		dart->cold_gen3_sids = BIT(0);
+		dart->cold_gen3_4level = true;
+	}
+	/* Stream 1 (AES) of the T8152 SIO Gen3 instance (four-level 42-bit tables). */
+	if (cold_sio) {
+		dart->cold_gen3 = true;
+		dart->cold_gen3_sids = BIT(1);
 		dart->cold_gen3_4level = true;
 	}
 	if (cold_isoc) {
@@ -7315,6 +7322,7 @@ params_done:
 			      (dart->num_streams != 16 || !dev->pm_domain) :
 		      cold_jpeg ? (dart->num_streams != 2 || !dev->pm_domain) :
 		      cold_sep ? (dart->num_streams != 3) :
+		      cold_sio ? (dart->num_streams != 6) :
 		      cold_isoc ? (dart->num_streams < 31 || dart->num_streams > 32 ||
 				   !dev->pm_domain) :
 		      dart->num_streams != 32) ||
@@ -9243,6 +9251,7 @@ static const struct of_device_id apple_dart_of_match[] = {
 	{ .compatible = "apple,t8152-ane-dart", .data = &apple_dart_hw_gen3 },
 	{ .compatible = "apple,t8152-disp-isoc-dart", .data = &apple_dart_hw_gen3 },
 	{ .compatible = "apple,t8152-sep-dart", .data = &apple_dart_hw_gen3 },
+	{ .compatible = "apple,t8152-sio-dart", .data = &apple_dart_hw_gen3 },
 	{ .compatible = "apple,t8152-acio-dart", .data = &apple_dart_hw_gen3 },
 	{ .compatible = "apple,t8152-pciec-dart", .data = &apple_dart_hw_gen3 },
 	{ .compatible = "apple,t8103-dart", .data = &apple_dart_hw_t8103 },

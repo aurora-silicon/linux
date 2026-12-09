@@ -1,6 +1,6 @@
 {
  "kind": "gpu",
- "comment": "GPU InitData interface facts per firmware build and GPU, computed from the restore image (sizes, the root version word, the main secondary kind). Index names are the driver ALLOC_* constants (g17/fw/m5/initdata.rs).",
+ "comment": "GPU InitData interface facts per firmware build and GPU, computed from the restore image (sizes, the root version word, the main secondary kind; a \"struct\" model GPU, whose kext builds InitData from fixed structures, has the version word only). Index names are the driver ALLOC_* constants (g17/fw/m5/initdata.rs).",
  "allocation_index": [
   "HW_DATA",
   "BLOCK_C18",
@@ -32,6 +32,48 @@
    "build": "26B123",
    "release": "27.2",
    "chips": {
+    "G15C": {
+     "model": "struct",
+     "models": [
+      "Mac15,8",
+      "Mac15,9",
+      "Mac15,10",
+      "Mac15,11",
+      "Mac15,14"
+     ],
+     "version_word": "0x0c8a836f049604b8"
+    },
+    "G15G": {
+     "model": "struct",
+     "models": [
+      "Mac15,3",
+      "Mac15,4",
+      "Mac15,5",
+      "Mac15,12",
+      "Mac15,13"
+     ],
+     "version_word": "0x0c8a836f039404b8"
+    },
+    "G15S": {
+     "model": "struct",
+     "models": [
+      "Mac15,6",
+      "Mac15,7"
+     ],
+     "version_word": "0x0c8a836f039404b8"
+    },
+    "G16G": {
+     "model": "struct",
+     "models": [
+      "Mac16,1",
+      "Mac16,2",
+      "Mac16,3",
+      "Mac16,10",
+      "Mac16,12",
+      "Mac16,13"
+     ],
+     "version_word": "0x0c8a836f039204b8"
+    },
     "G16X": {
      "models": [
       "Mac16,5_6_7_8_9_11"
@@ -207,6 +249,18 @@
    "release": "27.2.1",
    "same_as": "26B123",
    "comment": "GPU firmware and the InitData builder are unchanged from 26B123 (normalized firmware digests equal for every GPU)."
+  },
+  {
+   "build": "26B7124",
+   "release": "27.2",
+   "same_as": "26B123",
+   "comment": "The 27.2 build for Mac18,1 and Mac18,2 (J804, J833ct); it ships only G18G. The kernelcache gives the same G18G allocation sizes, root version word and secondary kind as 26B123, and the firmware is the same RTKit release (3514.41.1)."
+  },
+  {
+   "build": "26B7131",
+   "release": "27.2.1",
+   "same_as": "26B123",
+   "comment": "The 27.2.1 build for Mac18,1 and Mac18,2. GPU firmware and the InitData builder are unchanged from 26B7124, so equal to 26B123 (kernelcache scan)."
   }
  ]
 }

@@ -122,7 +122,7 @@ struct apple_atcphy {
     bool t8132_ss, t8132_common_owned, t8132_suspended, t8132_failed, host_active, dwc3_running;
     bool ss_tunables, mode_dirty, pipe_pending, swap_lanes, usb_off_pending, usb_off_drained, usb2_device;
     unsigned dp_usb_context_valid, dp_usb_context_dirty;
-    bool cio_tunables, t8132_dp_alt, fixed_usb2, fixed_ss, hibernated, pd_was_off, pd_state_forgotten, idle_rpm;
+    bool cio_tunables, cio_powered, t8132_dp_alt, fixed_usb2, fixed_ss, hibernated, pd_was_off, pd_state_forgotten, idle_rpm;
     bool t8103_dummy_pending, t8103_usb3_workaround, fixed_usb3, cio_only;
     struct device *pd_hold;
     bool pd_hold_sleep, pd_hold_released;
@@ -465,6 +465,13 @@ int main(void)
     assert(atcphy_suspend(&dev)==-EBUSY);
     init(&a); a.mode_dirty=true;
     assert(atcphy_suspend(&dev)==-EBUSY && !a.t8132_common_owned);
+    /* Deep sleep tears down an idle non-CIO common epoch once DWC3 is stopped. */
+    init(&a);
+    assert(!atcphy_configure_t8132(&a,APPLE_ATCPHY_MODE_USB3));
+    pm_suspend_target_state=PM_SUSPEND_MEM;
+    assert(!atcphy_suspend(&dev) && !a.t8132_common_owned && a.t8132_suspended);
+    assert(!atcphy_resume(&dev) && !a.t8132_suspended);
+    pm_suspend_target_state=0;
     init(&a); a.t8132_ss=a.ss_tunables=false; a.mode_dirty=true;
     assert(!atcphy_suspend(&dev) && !a.t8132_suspended);
     struct atcphy_hw old_hw=hw; old_hw.gen=ATCPHY_GENERATION_T8103;
