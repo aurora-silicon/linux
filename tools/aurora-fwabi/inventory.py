@@ -19,10 +19,14 @@ summary counts the rows that an IPSW alone covers.
 
 GENERATED is never asserted by hand: it comes from the generators' own
 bindings (gpu-fw-gen.py BINDINGS, the AVE/ANE facts files, the DCP method
-tables of dcp-fw-gen.py BINDINGS and the sleep power-state lists of
-sleep-dt-check.py and sleep-adt-check.py BINDINGS). With --aura, the aura
+tables of dcp-fw-gen.py BINDINGS, the sleep power-state lists of
+sleep-dt-check.py and sleep-adt-check.py BINDINGS, and the named power-state
+words sleep-dt-check.py and sleep-adt-check.py bind). With --aura, the aura
 release rows that aura's tools/fwabi/aura_fw_gen.py checks against a restore
 image's iBoot string are GENERATED too.
+
+A rule whose symbol group is empty counts the lines it matches as one row per
+file; a line a symbol rule already claimed is not counted again there.
 
 Usage: tools/aurora-fwabi/inventory.py [--aura DIR] [--out FILE]
 """
@@ -68,6 +72,9 @@ def generated():
     paths.add('drivers/accel/ane/ane_fw_platform.c')
     for check in ('sleep-dt-check', 'sleep-adt-check'):
         for header, name, *_ in module(check).BINDINGS:
+            syms.add((f'drivers/soc/apple/{header}', name))
+    for check in ('sleep-dt-check', 'sleep-adt-check'):
+        for header, name in module(check).named(ROOT)[1]:
             syms.add((f'drivers/soc/apple/{header}', name))
     return syms, paths
 
@@ -131,6 +138,10 @@ RULES = [
      r'^static const u32 (t\d+\w*_ps\w*_all)\[\]',
      'PLANNED', f'{OWNER}: bind in sleep-adt-check.py (add the SoC\'s boards to sleep-adt.json) or sleep-dt-check.py',
      'ipsw'),
+    ('Sleep: named PMGR power-state words', 'linux', r'drivers/soc/apple/sleep-t\d+\w*\.h$',
+     r'^#define (T\d+_(?:PS[A-Z]?|AON)_[A-Z0-9_]+)[ \t]+0x[0-9a-fA-F]+[ \t]*$',
+     'PLANNED', f'{OWNER}: bind in sleep-dt-check.py NAMED (DT label ps_<name>), or in sleep-adt-check.py NAMED '
+     '(restore-image ADT /arm-io/pmgr devices by name) where the DT has no node', 'ipsw'),
     ('Sleep / PMGR restore values', 'linux', r'drivers/soc/apple/sleep-t\d+\w*\.h$',
      r'^(?:static const(?! u32 t\d+\w*_ps\w*_all\[)|#define)()',
      'CANNOT', 'register values captured from a running macOS; not in the restore image', 'live'),
@@ -177,6 +188,7 @@ def scan(roots):
     aura_syms = aura_generated(roots['aura']) if roots.get('aura') else set()
     rows = []
     listing = {k: files(v) for k, v in roots.items() if v}
+    claimed = set()
     for area, which, path_re, line_re, status, owner, source in RULES:
         if which not in listing:
             continue
@@ -191,6 +203,10 @@ def scan(roots):
             for n, line in enumerate(text.splitlines(), 1):
                 for m in re.finditer(line_re, line):
                     sym = next((g for g in m.groups() if g is not None), '')
+                    if not sym and (which, path, n) in claimed:
+                        continue
+                    if sym:
+                        claimed.add((which, path, n))
                     hits[(path, sym)].append(n)
         for (path, sym), lines in sorted(hits.items()):
             sym = sym or f'{len(lines)} values'
