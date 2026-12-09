@@ -415,14 +415,16 @@ int main(int argc,char **argv) {
 		wake_irq_error = -EOPNOTSUPP;
 		firmware_suspend = true;
 		pm_suspend_target_state = PM_SUSPEND_MEM;
-		assert(!bcm4377_hci_wakeup(&h));
+		/* The HCI filter is still programmed; only the IRQ stays unarmed. */
+		assert(bcm4377_hci_wakeup(&h));
 		assert(!bcm4377_suspend(&dev));
 		assert(!wake_irq_calls && !b.wake_armed && !pci_save_calls);
 		assert(b.quiesced && quiesces == 1);
 		assert(!bcm4377_resume(&dev));
 		firmware_suspend = false;
+		/* The HCI core asks at PM_SUSPEND_PREPARE, before the target is set. */
 		pm_suspend_target_state = PM_SUSPEND_ON;
-		assert(!bcm4377_hci_wakeup(&h));
+		assert(bcm4377_hci_wakeup(&h));
 		pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
 		wake_irq_error = 0;
 		assert(bcm4377_hci_wakeup(&h));

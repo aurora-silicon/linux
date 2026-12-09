@@ -3017,11 +3017,17 @@ static bool bcm4377_may_wakeup(struct device *dev)
 	       pm_suspend_target_state == PM_SUSPEND_TO_IDLE;
 }
 
+/*
+ * The HCI core asks from its PM_SUSPEND_PREPARE notifier, before
+ * pm_suspend_target_state is set, so this can't tell s2idle from deep sleep.
+ * Programming the event filter before a deep sleep is harmless: only
+ * __bcm4377_suspend() arms the wake IRQ, and it checks the target state.
+ */
 static bool bcm4377_hci_wakeup(struct hci_dev *hdev)
 {
 	struct bcm4377_data *bcm4377 = hci_get_drvdata(hdev);
 
-	return bcm4377_may_wakeup(&bcm4377->pdev->dev);
+	return device_may_wakeup(&bcm4377->pdev->dev);
 }
 
 static struct workqueue_struct *bcm4377_reset_wq;
