@@ -53,6 +53,12 @@ def build_source(mutation: str | None) -> str:
     fn_wait = extract_function(timer_c, "nvkm_timer_wait_test")
     fn_sec2_fini = extract_function(sec2_c, "nvkm_sec2_fini")
     fn_ttm_fault = extract_function(gem_c, "nouveau_ttm_fault")
+    fn_vram_mmap_get = extract_function(gem_c, "nouveau_ttm_vram_mmap_get")
+    fn_vram_mmap_put = extract_function(gem_c, "nouveau_ttm_vram_mmap_put")
+    fn_vm_open = extract_function(gem_c, "nouveau_ttm_vm_open")
+    fn_vm_close = extract_function(gem_c, "nouveau_ttm_vm_close")
+    fn_vm_access = extract_function(gem_c, "nouveau_ttm_vm_access")
+    fn_gem_mmap = extract_function(gem_c, "nouveau_gem_object_mmap")
     fn_gem_del = extract_function(gem_c, "nouveau_gem_object_del")
     fn_gem_close = extract_function(gem_c, "nouveau_gem_object_close")
     fn_prime_pin = extract_function(prime_c, "nouveau_gem_prime_pin")
@@ -104,6 +110,26 @@ def build_source(mutation: str | None) -> str:
         fn_intr = fn_intr.replace(
             "if (unlikely(all_ones) && nvkm_rd32(device, 0x000000) == 0xffffffff) {",
             "if (((void)all_ones, 0)) {",
+        )
+    elif mutation == "drop-vm-open-unplug-guard":
+        fn_vm_open = fn_vm_open.replace(
+            "if (drm_dev_enter(bo->base.dev, &idx)) {",
+            "if (((void)bo, idx = 42, 1)) {",
+        )
+    elif mutation == "drop-vm-close-unplug-guard":
+        fn_vm_close = fn_vm_close.replace(
+            "if (drm_dev_enter(bo->base.dev, &idx)) {",
+            "if (((void)bo, idx = 42, 1)) {",
+        )
+    elif mutation == "drop-vm-access-unplug-guard":
+        fn_vm_access = fn_vm_access.replace(
+            "if (!drm_dev_enter(bo->base.dev, &idx))\n\t\treturn -EIO;",
+            "idx = 42;",
+        )
+    elif mutation == "drop-gem-mmap-unplug-guard":
+        fn_gem_mmap = fn_gem_mmap.replace(
+            "if (!drm_dev_enter(gem->dev, &idx))\n\t\treturn -ENODEV;",
+            "idx = 42;",
         )
 
     return f"""
@@ -355,13 +381,23 @@ struct ttm_buffer_object {{
 	void *sg;
 }};
 
+struct nvkm_ram {{
+	bool freed;
+}};
+
+struct nvkm_fb {{
+	struct nvkm_ram *ram;
+}};
+
 struct nouveau_drm {{
 	struct drm_device *dev;
+	struct nvkm_fb *fb;
 	bool freed;
 }};
 
 struct nouveau_bo {{
 	struct ttm_buffer_object bo;
+	u32 valid_domains;
 	bool no_share;
 	struct drm_gem_object *r_obj;
 }};
@@ -392,13 +428,16 @@ struct nouveau_vma {{
 }};
 
 #define NVIF_CLASS_VMM_NV50 0x50
+#define NOUVEAU_GEM_DOMAIN_VRAM 2
 #define NOUVEAU_GEM_DOMAIN_GART 4
 #define nouveau_gem_object(g) ((struct nouveau_bo *)(g))
+#define nouveau_bo(b) ((struct nouveau_bo *)(b))
 #define nouveau_bdev(bd) ((bd) ? (bd)->drm : NULL)
 #define nouveau_cli(fp) ((fp)->cli)
 #define nouveau_cli_vmm(c) (&(c)->vmm)
 #define nouveau_cli_uvmm(c) ((void)0, NULL)
 
+static int g_gem_get_calls;
 static int g_gem_release_calls;
 static int g_prime_destroy_calls;
 static int g_kfree_calls;
@@ -406,10 +445,36 @@ static int g_ttm_bo_fini_calls;
 static int g_gem_unmap_calls;
 static int g_prime_pin_calls;
 static int g_prime_unpin_calls;
+static int g_fb_active_get_calls;
+static int g_fb_active_put_calls;
+static int g_ttm_vm_open_calls;
+static int g_ttm_vm_close_calls;
+static int g_ttm_vm_access_calls;
+static int g_gem_ttm_mmap_calls;
 static struct nouveau_vma *g_found_vma;
+
+static struct nvkm_fb *nvxx_fb(struct nouveau_drm *drm)
+{{
+	assert(drm != NULL);
+	assert(!drm->freed);
+	return drm->fb;
+}}
+
+static void nvkm_ram_fb_active_get(struct nvkm_ram *ram)
+{{
+	assert(ram != NULL && !ram->freed);
+	g_fb_active_get_calls++;
+}}
+
+static void nvkm_ram_fb_active_put(struct nvkm_ram *ram)
+{{
+	assert(ram != NULL && !ram->freed);
+	g_fb_active_put_calls++;
+}}
 
 static bool drm_gem_is_imported(struct drm_gem_object *g) {{ return g->imported; }}
 static void drm_prime_gem_destroy(struct drm_gem_object *g, void *sg) {{ (void)g; (void)sg; g_prime_destroy_calls++; }}
+static void drm_gem_object_get(struct drm_gem_object *g) {{ (void)g; g_gem_get_calls++; }}
 static void drm_gem_object_put(struct drm_gem_object *g) {{ (void)g; }}
 static void drm_gem_object_release(struct drm_gem_object *g) {{ (void)g; g_gem_release_calls++; }}
 static void kfree(const void *p) {{ (void)p; g_kfree_calls++; }}
@@ -510,6 +575,51 @@ static vm_fault_t ttm_bo_vm_dummy_page(struct vm_fault *vmf, pgprot_t prot)
 	return VM_FAULT_NOPAGE;
 }}
 
+static void ttm_bo_vm_open(struct vm_area_struct *vma)
+{{
+	struct ttm_buffer_object *bo = vma->vm_private_data;
+
+	assert(!bo->base.dev->unplugged);
+	assert(!bo->bdev->drm->freed);
+	g_ttm_vm_open_calls++;
+	drm_gem_object_get(&bo->base);
+}}
+
+static void ttm_bo_vm_close(struct vm_area_struct *vma)
+{{
+	struct ttm_buffer_object *bo = vma->vm_private_data;
+
+	g_ttm_vm_close_calls++;
+	drm_gem_object_put(&bo->base);
+	vma->vm_private_data = NULL;
+}}
+
+static int ttm_bo_vm_access(struct vm_area_struct *vma, unsigned long addr,
+			    void *buf, int len, int write)
+{{
+	struct ttm_buffer_object *bo = vma->vm_private_data;
+
+	(void)addr;
+	(void)buf;
+	(void)write;
+	assert(!bo->base.dev->unplugged);
+	assert(!bo->bdev->drm->freed);
+	g_ttm_vm_access_calls++;
+	return len;
+}}
+
+static int drm_gem_ttm_mmap(struct drm_gem_object *gem,
+			    struct vm_area_struct *vma)
+{{
+	struct ttm_buffer_object *bo = &nouveau_gem_object(gem)->bo;
+
+	assert(!gem->dev->unplugged);
+	assert(!bo->bdev->drm->freed);
+	vma->vm_private_data = bo;
+	g_gem_ttm_mmap_calls++;
+	return 0;
+}}
+
 static int g_intr_unarm_calls;
 static int g_intr_rearm_calls;
 static int g_intr_block_calls;
@@ -591,6 +701,18 @@ static const struct nvkm_device_func mock_func = {{
 {fn_sec2_fini}
 
 {fn_ttm_fault}
+
+{fn_vram_mmap_get}
+
+{fn_vram_mmap_put}
+
+{fn_vm_open}
+
+{fn_vm_close}
+
+{fn_vm_access}
+
+{fn_gem_mmap}
 
 {fn_gem_del}
 
@@ -800,6 +922,65 @@ int main(void)
 	assert(dev.boot0_reads == 0);
 	assert(g_intr_unarm_calls == 0);
 
+	/* Post-unplug VMA open/close/access and mmap must not touch freed drm/ram */
+	struct nvkm_ram vram_ram = {{ .freed = true }};
+	struct nvkm_fb vram_fb = {{ .ram = &vram_ram }};
+	struct drm_device ddev3 = {{ .unplugged = true, .dev = &pci_dev }};
+	struct nouveau_drm vram_drm = {{ .dev = &ddev3, .fb = &vram_fb, .freed = true }};
+	struct ttm_device vram_bdev = {{ .drm = &vram_drm }};
+	struct nouveau_bo vram_bo = {{
+		.bo = {{ .base = {{ .dev = &ddev3, .resv = &resv }}, .bdev = &vram_bdev }},
+		.valid_domains = NOUVEAU_GEM_DOMAIN_VRAM,
+	}};
+	struct vm_area_struct vram_vma = {{ .vm_private_data = &vram_bo.bo }};
+	char access_buf[4] = {{ 0 }};
+
+	g_gem_get_calls = 0;
+	g_fb_active_get_calls = g_fb_active_put_calls = 0;
+	g_ttm_vm_open_calls = g_ttm_vm_close_calls = g_ttm_vm_access_calls = 0;
+	g_gem_ttm_mmap_calls = 0;
+
+	nouveau_ttm_vm_open(&vram_vma);
+	assert(g_ttm_vm_open_calls == 0);
+	assert(g_fb_active_get_calls == 0);
+	assert(g_gem_get_calls == 1);
+
+	assert(nouveau_ttm_vm_access(&vram_vma, 0, access_buf, 4, 0) == -EIO);
+	assert(g_ttm_vm_access_calls == 0);
+	assert(g_fb_active_get_calls == 0);
+	assert(g_fb_active_put_calls == 0);
+
+	assert(nouveau_gem_object_mmap(&vram_bo.bo.base, &vram_vma) == -ENODEV);
+	assert(g_gem_ttm_mmap_calls == 0);
+	assert(g_fb_active_get_calls == 0);
+
+	nouveau_ttm_vm_close(&vram_vma);
+	assert(g_fb_active_put_calls == 0);
+	assert(g_ttm_vm_close_calls == 1);
+	assert(vram_vma.vm_private_data == NULL);
+
+	/* Live device VMA open/close/access and mmap still pin/unpin FB active */
+	ddev3.unplugged = false;
+	vram_drm.freed = false;
+	vram_ram.freed = false;
+	assert(nouveau_gem_object_mmap(&vram_bo.bo.base, &vram_vma) == 0);
+	assert(g_gem_ttm_mmap_calls == 1);
+	assert(g_fb_active_get_calls == 1);
+	assert(vram_vma.vm_private_data == &vram_bo.bo);
+
+	nouveau_ttm_vm_open(&vram_vma);
+	assert(g_ttm_vm_open_calls == 1);
+	assert(g_fb_active_get_calls == 2);
+
+	assert(nouveau_ttm_vm_access(&vram_vma, 0, access_buf, 4, 0) == 4);
+	assert(g_ttm_vm_access_calls == 1);
+	assert(g_fb_active_get_calls == 3);
+	assert(g_fb_active_put_calls == 1);
+
+	nouveau_ttm_vm_close(&vram_vma);
+	assert(g_fb_active_put_calls == 2);
+	assert(g_ttm_vm_close_calls == 2);
+
 	printf("nouveau-surprise-removal-tests: ALL PASSED\\n");
 	return 0;
 }}
@@ -821,6 +1002,10 @@ def main() -> int:
             "drop-gem-del-unplug-guard",
             "always-read-boot0",
             "drop-intr-all-ones-check",
+            "drop-vm-open-unplug-guard",
+            "drop-vm-close-unplug-guard",
+            "drop-vm-access-unplug-guard",
+            "drop-gem-mmap-unplug-guard",
         ],
     )
     args = ap.parse_args()

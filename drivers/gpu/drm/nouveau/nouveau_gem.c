@@ -103,13 +103,27 @@ static void nouveau_ttm_vram_mmap_put(struct ttm_buffer_object *bo)
 
 static void nouveau_ttm_vm_open(struct vm_area_struct *vma)
 {
-	ttm_bo_vm_open(vma);
-	nouveau_ttm_vram_mmap_get(vma->vm_private_data);
+	struct ttm_buffer_object *bo = vma->vm_private_data;
+	int idx;
+
+	if (drm_dev_enter(bo->base.dev, &idx)) {
+		ttm_bo_vm_open(vma);
+		nouveau_ttm_vram_mmap_get(bo);
+		drm_dev_exit(idx);
+	} else {
+		drm_gem_object_get(&bo->base);
+	}
 }
 
 static void nouveau_ttm_vm_close(struct vm_area_struct *vma)
 {
-	nouveau_ttm_vram_mmap_put(vma->vm_private_data);
+	struct ttm_buffer_object *bo = vma->vm_private_data;
+	int idx;
+
+	if (drm_dev_enter(bo->base.dev, &idx)) {
+		nouveau_ttm_vram_mmap_put(bo);
+		drm_dev_exit(idx);
+	}
 	ttm_bo_vm_close(vma);
 }
 
@@ -117,21 +131,30 @@ static int nouveau_ttm_vm_access(struct vm_area_struct *vma, unsigned long addr,
 				 void *buf, int len, int write)
 {
 	struct ttm_buffer_object *bo = vma->vm_private_data;
-	int ret;
+	int idx, ret;
+
+	if (!drm_dev_enter(bo->base.dev, &idx))
+		return -EIO;
 
 	nouveau_ttm_vram_mmap_get(bo);
 	ret = ttm_bo_vm_access(vma, addr, buf, len, write);
 	nouveau_ttm_vram_mmap_put(bo);
+	drm_dev_exit(idx);
 	return ret;
 }
 
 static int nouveau_gem_object_mmap(struct drm_gem_object *gem,
 				   struct vm_area_struct *vma)
 {
-	int ret = drm_gem_ttm_mmap(gem, vma);
+	int idx, ret;
 
+	if (!drm_dev_enter(gem->dev, &idx))
+		return -ENODEV;
+
+	ret = drm_gem_ttm_mmap(gem, vma);
 	if (!ret)
 		nouveau_ttm_vram_mmap_get(vma->vm_private_data);
+	drm_dev_exit(idx);
 	return ret;
 }
 
