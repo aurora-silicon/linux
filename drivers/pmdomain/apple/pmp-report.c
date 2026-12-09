@@ -116,6 +116,8 @@ struct apple_pmp_report_offsets {
 	bool floor_all_clients;
 	bool floor_confirm;
 	bool start_at_probe;
+	/* Deep sleep: the CPU memory floor is published from .prepare to .suspend. */
+	bool floor_through_sleep_entry;
 };
 
 struct apple_pmp_start;
@@ -1903,6 +1905,8 @@ struct pmp_floor {
 	/* The DVFS-STATE response follows the floor (J613). */
 	bool confirm;
 	bool admitted, enabled, stopped, suspended, faulted;
+	/* Published by .prepare for a deep sleep, not by demand; .suspend drops it. */
+	bool sleep_raised;
 	const char *why;	/* refusal or fault reason */
 	unsigned int start_polls;
 	u64 initial, word, writes;
@@ -2780,6 +2784,54 @@ static void apple_pmp_report_shutdown(struct platform_device *pdev)
 		pmp_floor_stop(rep->floor, "shutdown");
 }
 
+/*
+ * Deep sleep entry on T6030. On macOS 27.2 (J516s, an external display on
+ * DCPEXT0), the CPU clients' DVFS requests are still up when the external DCP
+ * powers down for the sleep; macOS ramps them down over the next 0.3 s, then
+ * leaves the PMP alone for 0.9 s before its no-demand votes and the commit.
+ * An idle Linux has had its floor at level 0 for seconds by then, and the wake
+ * from such a sleep often hangs. Publish the floor here, before any device suspends; tasks
+ * and the governor's freezable work are frozen, so it stays up until
+ * .suspend, which runs after the display coprocessors' and publishes level 0
+ * as before. The commit comes seconds later.
+ */
+static int apple_pmp_report_prepare(struct device *dev)
+{
+	struct apple_pmp_report *rep = dev_get_drvdata(dev);
+	struct pmp_floor *f = rep ? rep->floor : NULL;
+
+	if (!f || !rep->offsets->floor_through_sleep_entry || !pm_suspend_via_firmware())
+		return 0;
+	mutex_lock(&f->lock);
+	if (f->admitted && f->enabled && !f->stopped && !f->faulted && !f->gov.raised) {
+		u64 now = ktime_get_ns();
+
+		f->gov.raised = true;
+		f->sleep_raised = true;
+		pmp_floor_raise(f, now);
+		dev_info(f->dev, "memory floor published for the sleep entry, word %#llx\n",
+			 f->word);
+	}
+	mutex_unlock(&f->lock);
+	return 0;
+}
+
+/* A sleep that ended before .suspend: the governor drops the floor when it finds no demand. */
+static void apple_pmp_report_complete(struct device *dev)
+{
+	struct apple_pmp_report *rep = dev_get_drvdata(dev);
+	struct pmp_floor *f = rep ? rep->floor : NULL;
+
+	if (!f)
+		return;
+	mutex_lock(&f->lock);
+	if (f->sleep_raised) {
+		f->sleep_raised = false;
+		pmp_floor_queue(f);
+	}
+	mutex_unlock(&f->lock);
+}
+
 /* System sleep: publish level 0 first, and sample again after resume. */
 static int apple_pmp_report_suspend(struct device *dev)
 {
@@ -2790,6 +2842,7 @@ static int apple_pmp_report_suspend(struct device *dev)
 		return 0;
 	mutex_lock(&f->lock);
 	WRITE_ONCE(f->suspended, true);
+	f->sleep_raised = false;
 	pmp_floor_fw_enable(f, false);
 	if (f->admitted && !f->stopped)
 		pmp_floor_release(f, ktime_get_ns(), "suspend");
@@ -2815,8 +2868,11 @@ static int apple_pmp_report_resume(struct device *dev)
 	return 0;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(apple_pmp_report_pm_ops, apple_pmp_report_suspend,
-				apple_pmp_report_resume);
+static const struct dev_pm_ops apple_pmp_report_pm_ops = {
+	.prepare = apple_pmp_report_prepare,
+	.complete = apple_pmp_report_complete,
+	SYSTEM_SLEEP_PM_OPS(apple_pmp_report_suspend, apple_pmp_report_resume)
+};
 
 /*
  * Whether to wait for the PMP to run. A report that names an enabled PMP in
@@ -2983,6 +3039,7 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t6030 = {
 	 * PMP running too, whether or not a display or GPU driver asks for it.
 	 */
 	.start_at_probe = true,
+	.floor_through_sleep_entry = true,
 	/*
 	 * macOS keeps bit 16 (storage/ANS, 0x10000) set in the request word
 	 * across the sleep commit; withdrawing it in suspend_late drops the
