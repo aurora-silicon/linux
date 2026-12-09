@@ -4,7 +4,8 @@
 
 The sweep (tools/aurora-fwabi/ipsw-sweep.json) records, for every macOS
 firmware generation the drivers support, the values the firmware-ABI ingest
-computed from Apple's restore images and debug kits:
+computed from Apple's restore images (and, for builds swept before the
+kernelcache scan was proven, their debug kits; see README.md, Inventory):
 
   identity   every firmware identity constant the drivers ship (DCP/PMP UUIDs,
              AVE TEXT CRCs, GPU normalized TEXT digests, ANE code pins), its

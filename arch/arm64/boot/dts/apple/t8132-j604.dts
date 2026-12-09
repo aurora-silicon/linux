@@ -852,6 +852,8 @@
 	};
 };
 
+#include "macbook-pro-14-lcd-camera-cutout.dtsi"
+
 /*
  * J604 CLPC per-cluster all-core and sustained CPU-rail limits (applied
  * outside the low-power platform profile, i.e. balanced and performance on

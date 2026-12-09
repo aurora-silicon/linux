@@ -56,6 +56,25 @@ static_assert(offsetof(struct DCP_FW_NAME(dcp_swap), flags1) == 0x40);
 #define DCP_FW_SWAP(dcp) DCP_FW_UNION((dcp)->swap)
 #endif
 
+/*
+ * Desktop 26.6 (A469) and 27.x (27.0 A479, 27.2 A529) take an 8-byte client
+ * identity and return a 4-byte status for abort_swaps_dcp instead of the
+ * 20/20-byte io_user_client layout used on 12.3 and 13.3. Leave 14.7 on the
+ * 20/20-byte structs until its sizes are recorded in dcp-fw-facts.json and
+ * verified on 14.7 hardware.
+ */
+#define DCP_FW_SHORT_ABORT_SWAPS(ver) \
+	(DCP_FW_DESKTOP_26(ver) || \
+	 (((ver) & ~DCP_FW_DESKTOP) >= DCP_FW_VERSION(27, 0, 0)))
+
+#if DCP_FW_SHORT_ABORT_SWAPS(DCP_FW_VER)
+#define dcp_abort_swaps_req_t		struct iomfb_abort_swaps_dcp_req_v26_6
+static_assert(sizeof(struct iomfb_abort_swaps_dcp_req_v26_6) == 0x8);
+static_assert(sizeof(struct iomfb_abort_swaps_dcp_resp_v26_6) == 0x4);
+#else
+#define dcp_abort_swaps_req_t		struct iomfb_abort_swaps_dcp_req
+#endif
+
 #if DCP_FW_DESKTOP_26(DCP_FW_VER)
 enum dcp_power_transition {
 	DCP_POWER_TRANSITION_NONE,
@@ -66,7 +85,6 @@ enum dcp_power_transition {
 
 /* The records of this instance that differ from the shared ones. */
 #define dcp_bool_arg_t			struct dcp_bool_arg
-#define dcp_abort_swaps_req_t		struct iomfb_abort_swaps_dcp_req_v26_6
 #define dcp_read_edt_data_resp_t	struct dcp_read_edt_data_resp_v26_6
 #define dcp_swap_intent_t		struct dcp_swap_complete_intent_gated_v26_6
 
@@ -277,8 +295,6 @@ static_assert(sizeof(struct DCP_FW_NAME(dcp_map_reg_req)) == 0x10);
 static_assert(sizeof(struct dcp_set_parameter_dcp) == 0x28);
 static_assert(sizeof(struct dcp_get_mode_info_req_v26_6) == 0x7c);
 static_assert(sizeof(struct dcp_get_mode_info_resp_v26_6) == 0x74);
-static_assert(sizeof(struct iomfb_abort_swaps_dcp_req_v26_6) == 0x8);
-static_assert(sizeof(struct iomfb_abort_swaps_dcp_resp_v26_6) == 0x4);
 static_assert(sizeof(struct dcp_swap_complete_intent_gated_v26_6) == 0x14);
 static_assert(sizeof(struct dcp_read_edt_data_resp_v26_6) == 0x24);
 static_assert(sizeof(struct dcp_hotplug_req_v26_6) == 0x58);
@@ -291,7 +307,6 @@ static_assert(sizeof(struct dcp_set_frame_sync_props_req_v26_6_desktop) == 0x54)
 static_assert(sizeof(struct dcp_set_frame_sync_props_resp_v26_6_desktop) == 0x50);
 #else
 #define dcp_bool_arg_t			u32
-#define dcp_abort_swaps_req_t		struct iomfb_abort_swaps_dcp_req
 #define dcp_read_edt_data_resp_t	struct dcp_read_edt_data_resp
 #define dcp_swap_intent_t		struct dcp_swap_complete_intent_gated
 #endif
@@ -318,16 +333,18 @@ DCP_THUNK_OUT(iomfb_a358_vi_set_temperature_hint, iomfbep_a358_vi_set_temperatur
 IOMFB_THUNK_INOUT(set_matrix);
 IOMFB_THUNK_INOUT(get_color_remap_mode);
 IOMFB_THUNK_INOUT(last_client_close);
-#if DCP_FW_DESKTOP_26(DCP_FW_VER)
+#if DCP_FW_SHORT_ABORT_SWAPS(DCP_FW_VER)
 DCP_THUNK_INOUT(iomfb_abort_swaps_dcp, iomfbep_abort_swaps_dcp,
 		struct iomfb_abort_swaps_dcp_req_v26_6,
 		struct iomfb_abort_swaps_dcp_resp_v26_6);
+#else
+IOMFB_THUNK_INOUT(abort_swaps_dcp);
+#endif
+#if DCP_FW_DESKTOP_26(DCP_FW_VER)
 /* The A414/A474 slots of the shared table, see dcp_wake_state_req. */
 DCP_THUNK_INOUT(dcp_prepare_wake, dcpep_pipe_cfg_414,
 		struct dcp_wake_state_req_v26_6, u64);
 DCP_THUNK_OUT(dcp_finish_wake, dcpep_pipe_query_474, u32);
-#else
-IOMFB_THUNK_INOUT(abort_swaps_dcp);
 #endif
 
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
@@ -3122,11 +3139,15 @@ void DCP_FW_NAME(iomfb_poweroff)(struct apple_dcp *dcp)
 	struct DCP_FW_NAME(dcp_swap_start_req) swap_req =
 		dcp_swap_start_request(dcp);
 #else
+#if DCP_FW_SHORT_ABORT_SWAPS(DCP_FW_VER)
+	dcp_abort_swaps_req_t abort_req = { 0 };
+#else
 	dcp_abort_swaps_req_t abort_req = {
 		.client = {
 			.flag2 = 1,
 		},
 	};
+#endif
 	struct DCP_FW_NAME(dcp_swap_start_req) swap_req = { 0 };
 #endif
 	struct dcp_swap_cookie *cookie;
@@ -3352,6 +3373,8 @@ void DCP_FW_NAME(iomfb_sleep)(struct apple_dcp *dcp)
 #if DCP_FW_DESKTOP_26(DCP_FW_VER)
 	/* abort_swaps, last_client_close, set_power_state(0) as for sleep */
 	dcp_abort_swaps_req_t req = dcp_abort_swaps_request(dcp);
+#elif DCP_FW_SHORT_ABORT_SWAPS(DCP_FW_VER)
+	dcp_abort_swaps_req_t req = { 0 };
 #else
 	dcp_abort_swaps_req_t req = {
 		.client = {
@@ -4881,8 +4904,14 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	 * mode state invalid and queued frames held, so recovery sets the CM
 	 * mode and the surface tags together. H17G has no IOMFB queue for it
 	 * (-EOPNOTSUPP) and keeps the firmware's mode and the BT.2020 tag.
+	 *
+	 * The black picture was seen on the fixed HDMI output. A Type-C
+	 * DisplayPort output (native or tunnelled) showed PQ correctly in the
+	 * firmware's own mode and shows it over-exposed since A007(0) is
+	 * sent, so it keeps the firmware's mode and the BT.2020 tag.
 	 */
 	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && !dcp_has_panel(dcp) && !paired &&
+	    !dcp_is_typec_output(dcp) &&
 	    dcp->output_pq && dcp_methods[dcpep_v27_cm_mode_a007].tag[0]) {
 		ret = dcp_v27_set_cm_mode(dcp, 0);
 		if (ret && ret != -EOPNOTSUPP) {

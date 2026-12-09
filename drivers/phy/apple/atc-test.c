@@ -1401,6 +1401,28 @@ static void atcphy_test_t8132_rpm_busy(struct kunit *test)
 }
 
 #ifdef CONFIG_SUSPEND
+struct atcphy_test_suspend_off {
+	unsigned int calls;
+	int ret;
+};
+
+static int atcphy_test_suspend_off_stub(struct apple_atcphy *atcphy,
+					enum atcphy_mode mode)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct atcphy_test_suspend_off *st = test->priv;
+
+	lockdep_assert_held(&atcphy->lock);
+	st->calls++;
+	if (mode != APPLE_ATCPHY_MODE_OFF)
+		return -EINVAL;
+	if (st->ret)
+		return st->ret;
+	atcphy->mode = APPLE_ATCPHY_MODE_OFF;
+	atcphy->t8132_common_owned = false;
+	return 0;
+}
+
 /*
  * An epoch with DWC3 running, or in CIO mode with the domain held, survives
  * suspend-to-idle only; without either, or incomplete, never.
@@ -1458,6 +1480,47 @@ static void atcphy_test_t8132_system_suspend(struct kunit *test)
 	pm_suspend_target_state = PM_SUSPEND_MEM;
 	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), -EBUSY);
 	KUNIT_EXPECT_FALSE(test, atcphy->pd_hold_sleep);
+
+	/*
+	 * Deep sleep with an idle non-CIO common epoch (e.g. DP-alt re-entered
+	 * after resume while DWC3 stayed stopped on back-to-back suspend)
+	 * tears the common block down cleanly instead of refusing with -EBUSY.
+	 */
+	{
+		struct atcphy_test_suspend_off st = {};
+
+		test->priv = &st;
+		kunit_activate_static_stub(test, atcphy_configure,
+					   atcphy_test_suspend_off_stub);
+		atcphy->mode = APPLE_ATCPHY_MODE_DP;
+		atcphy->t8132_common_owned = true;
+		atcphy->dwc3_running = false;
+		atcphy->cio_powered = false;
+		atcphy->pipe_pending = false;
+		atcphy->pipe_state = ATCPHY_PIPEHANDLER_STATE_DUMMY;
+		atcphy->t8132_failed = false;
+		KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), 0);
+		KUNIT_EXPECT_EQ(test, st.calls, 1U);
+		KUNIT_EXPECT_FALSE(test, atcphy->t8132_common_owned);
+		KUNIT_EXPECT_TRUE(test, atcphy->t8132_suspended);
+		KUNIT_EXPECT_EQ(test, atcphy_resume(atcphy->dev), 0);
+		KUNIT_EXPECT_FALSE(test, atcphy->t8132_suspended);
+
+		/* Teardown failure propagates and leaves the PHY unsuspended. */
+		atcphy->mode = APPLE_ATCPHY_MODE_DP;
+		atcphy->t8132_common_owned = true;
+		st.ret = -EIO;
+		KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), -EIO);
+		KUNIT_EXPECT_EQ(test, st.calls, 2U);
+		KUNIT_EXPECT_FALSE(test, atcphy->t8132_suspended);
+
+		/* Failed-controller state must not enter teardown. */
+		st.ret = 0;
+		atcphy->t8132_failed = true;
+		KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), -EBUSY);
+		KUNIT_EXPECT_EQ(test, st.calls, 2U);
+		kunit_deactivate_static_stub(test, atcphy_configure);
+	}
 
 	pm_suspend_target_state = target;
 }
