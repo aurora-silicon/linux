@@ -763,7 +763,6 @@ impl Gpu {
         let max_pstate = state_frequencies.map_or(0, |s| s.max_pstate());
         let sample_at_startup =
             admitted.adt.layout.idle_power_off && power.arm_startup_sampling();
-        let idle_power_off = admitted.adt.layout.idle_power_off;
         let data = admitted.adt.data.clone();
         // pin_init exposes initialized fields by name, so `dev` is shadowed after
         // the platform-device field. Retain the typed DRM device before that point.
@@ -820,7 +819,7 @@ impl Gpu {
                 next_pb_slot: AtomicU32::new(0),
                 active_render_vms,
                 sleep_ps: AtomicU32::new(0),
-                idle_power_off,
+                idle_power_off: admitted.adt.layout.idle_power_off,
                 sleep_epoch: AtomicU64::new(0),
                 sleep_commit: AtomicPtr::new(core::ptr::null_mut()),
                 events,
