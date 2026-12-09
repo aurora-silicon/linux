@@ -2921,7 +2921,11 @@ static int dcp_t8132_wait_teardown_answers(struct apple_dcp *dcp, u32 port,
 
 /*
  * Firmware 27: the display hardware of a T8132 dcpext driven as a pipeline
- * of the DRM device, not by the M4 backend.
+ * of the DRM device, not by the M4 backend. The hold-until-answered and
+ * owed-release retry paths stay keyed on this helper because T8132 firmware
+ * 27.2 completes release_display asynchronously after a withdrawn tunnel and
+ * refuses subsequent display requests until that release finishes, whereas
+ * other V2 display processors remain on their proven send-once release path.
  */
 static bool dcp_t8132_fw27(const struct apple_dcp *dcp)
 {

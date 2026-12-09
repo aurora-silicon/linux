@@ -965,7 +965,11 @@ static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 				 * idle already: a tunnel whose Activate never
 				 * came (or was refused) must still release its
 				 * pipeline instead of keeping it owned for
-				 * good on -EOPNOTSUPP.
+				 * good on -EOPNOTSUPP. When route->mux_index
+				 * is nonzero, dcp_dpxbar_tunnel_select_source(active_xbar, -1)
+				 * below still requests the T602X tunnel
+				 * source-selector reset (ignoring -EOPNOTSUPP
+				 * on never-selected T6030-flow outputs).
 				 */
 				if (ret == -EOPNOTSUPP &&
 				    (dcp_dpxbar_idle_unselected(route->active_xbar) ||

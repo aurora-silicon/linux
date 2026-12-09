@@ -1492,10 +1492,14 @@ EXPORT_SYMBOL_GPL(apple_dpxbar_clocks_on_link);
  * apple_dpxbar_idle_unselected() - is a never-selected output already idle?
  * @mux: a display crossbar output
  *
- * Crossbars that do not support preselect (the T8142 and T602X layouts) write
- * an output's connection only when it is selected and skip disconnect register
- * writes for an unselected output, so an unselected output is idle already
- * (T602X still resets any tunnel source selector separately).
+ * Crossbars that do not support preselect (the T8142 and T602X layouts,
+ * including T6020, T8122, T6030, T6041, T6050, T8132 and T8142) write an
+ * output's connection only when it is selected and skip disconnect register
+ * writes for an unselected output, so an unselected output is idle already.
+ * On T602X layouts, teardown still requests a tunnel source-selector reset via
+ * apple_dpxbar_tunnel_select_source(mux, -1) when a nonzero source index was
+ * set (returning -EOPNOTSUPP without writing on never-selected T6030-flow
+ * runtime-PM outputs).
  *
  * Return: true for such an output, false otherwise (including %NULL).
  */
