@@ -15,7 +15,9 @@
 #include <linux/cleanup.h>
 #include <linux/device.h>
 #include <linux/mutex.h>
-#include <linux/soc/apple/display.h>
+#include <linux/capture_privacy.h>
+#include <linux/of.h>
+#include <linux/workqueue.h>
 #include <linux/string.h>
 #include <linux/sysfs.h>
 #include <sound/pcm.h>
@@ -117,26 +119,155 @@ static void aop_capture_activity_set(struct device *mic, const char *prop, bool 
 }
 
 /*
- * apple_dcp_capture_gate_of() for a microphone that may carry the attributes.
- * The drivers hold 0 (admitted, held until stopped); 1 holds nothing.
+ * The capture privacy admissions of the microphones, one per microphone node
+ * and gate property. The PCM is known once its owner is marked; a revoke
+ * disconnects its capture stream from a work item, outside the core's lock
+ * and with the PCM's open mutex, as snd_pcm_open() takes them the other way.
+ */
+struct aop_capture_gate_slot {
+	struct device *mic;
+	const char *prop;
+	struct capture_privacy_handle *h;
+	struct snd_pcm *pcm;
+	struct work_struct revoke;
+};
+
+#define AOP_CAPTURE_GATE_SLOTS 2
+static struct aop_capture_gate_slot aop_capture_gates[AOP_CAPTURE_GATE_SLOTS];
+static DEFINE_MUTEX(aop_capture_gate_lock);
+
+static void aop_capture_revoke_work(struct work_struct *work)
+{
+	struct aop_capture_gate_slot *slot =
+		container_of(work, struct aop_capture_gate_slot, revoke);
+	struct snd_pcm_substream *ss;
+	struct snd_pcm *pcm = READ_ONCE(slot->pcm);
+
+	if (!pcm)
+		return;
+	guard(mutex)(&pcm->open_mutex);
+	ss = pcm->streams[SNDRV_PCM_STREAM_CAPTURE].substream;
+	if (!ss || !ss->runtime)
+		return;
+	/* Disconnected: no more samples, and the client must reopen to be admitted again. */
+	scoped_guard(pcm_stream_lock_irq, ss)
+		snd_pcm_stop(ss, SNDRV_PCM_STATE_DISCONNECTED);
+}
+
+static void aop_capture_privacy_revoke(void *data)
+{
+	struct aop_capture_gate_slot *slot = data;
+
+	schedule_work(&slot->revoke);
+}
+
+static void aop_capture_activity_set(struct device *mic, const char *prop, bool active,
+				     bool desktop);
+
+static void aop_capture_privacy_cover(void *data, enum capture_privacy_cover cover)
+{
+	struct aop_capture_gate_slot *slot = data;
+
+	aop_capture_activity_set(slot->mic, slot->prop, true,
+				 cover != CAPTURE_PRIVACY_COVER_KERNEL);
+}
+
+static const struct capture_privacy_consumer_ops aop_capture_privacy_ops = {
+	.revoke = aop_capture_privacy_revoke,
+	.cover_changed = aop_capture_privacy_cover,
+};
+
+/* aop_capture_gate_lock held. The slot of @mic's @prop, or a free one. */
+static struct aop_capture_gate_slot *aop_capture_gate_slot(struct device *mic, const char *prop)
+{
+	struct aop_capture_gate_slot *free = NULL;
+	unsigned int i;
+
+	for (i = 0; i < AOP_CAPTURE_GATE_SLOTS; i++) {
+		struct aop_capture_gate_slot *slot = &aop_capture_gates[i];
+
+		if (slot->mic == mic && !strcmp(slot->prop, prop))
+			return slot;
+		if (!slot->mic && !free)
+			free = slot;
+	}
+	if (free) {
+		*free = (struct aop_capture_gate_slot){ .mic = mic, .prop = prop };
+		INIT_WORK(&free->revoke, aop_capture_revoke_work);
+	}
+	return free;
+}
+
+/*
+ * Admit (@on) or release a microphone whose node may wire its gate through
+ * @prop to the display next to it. Returns 0 once admitted or released (a node
+ * that wires no gate only holds its capture activity), or a negative error:
+ * -ENODEV while no display can show the indicator, -ETIMEDOUT when it was
+ * not confirmed in time. The drivers hold 0 until the firmware confirmed the
+ * microphone stopped.
  */
 static int aop_capture_gate(struct device *mic, const char *prop,
-			    enum apple_dcp_capture_kind kind, bool on)
+			    enum capture_privacy_kind kind, bool on)
 {
-	int ret = apple_dcp_capture_gate_of(mic, prop, kind, on);
+	struct capture_privacy_handle *h;
+	struct aop_capture_gate_slot *slot;
+	struct device_node *np;
+	bool desktop;
 
-	/* No DCP route. Hold the capture activity until the firmware stops. */
-	if (ret == 1) {
+	/* No indicator route: hold the capture activity until the firmware stops. */
+	if (!of_property_present(mic->of_node, prop)) {
 		aop_capture_activity_set(mic, prop, on, false);
 		return 0;
 	}
-	if (on && ret == APPLE_DCP_CAPTURE_PANEL_OFF) {
-		aop_capture_activity_set(mic, prop, true, true);
-		return 0;
+
+	scoped_guard(mutex, &aop_capture_gate_lock) {
+		slot = aop_capture_gate_slot(mic, prop);
+		if (!slot)
+			return on ? -ENOSPC : 0;
+		if (!on) {
+			if (!slot->h)
+				return 0;
+			capture_privacy_release(slot->h);
+			slot->h = NULL;
+			break;
+		}
+		if (slot->h)
+			return -EBUSY;
+		np = of_parse_phandle(mic->of_node, prop, 0);
+		if (!np)
+			return -ENODEV;
+		h = capture_privacy_acquire(mic, of_fwnode_handle(np), kind,
+					    &aop_capture_privacy_ops, slot);
+		of_node_put(np);
+		/* The drivers know -ENODEV (no indicator) and -ETIMEDOUT. */
+		if (IS_ERR(h))
+			return PTR_ERR(h) == -ETIMEDOUT ? -ETIMEDOUT : -ENODEV;
+		slot->h = h;
+		desktop = capture_privacy_cover(h) != CAPTURE_PRIVACY_COVER_KERNEL;
 	}
-	if (!ret)
-		aop_capture_activity_set(mic, prop, on, false);
-	return ret;
+	aop_capture_activity_set(mic, prop, on, on && desktop);
+	return 0;
+}
+
+/* The microphone's capture PCM, for a revoke to stop. */
+static void aop_capture_gate_pcm(struct device *mic, const char *prop, struct snd_pcm *pcm)
+{
+	struct aop_capture_gate_slot *slot;
+
+	guard(mutex)(&aop_capture_gate_lock);
+	slot = aop_capture_gate_slot(mic, prop);
+	if (slot)
+		WRITE_ONCE(slot->pcm, pcm);
+}
+
+static void aop_capture_gate_drop(void *data)
+{
+	struct aop_capture_gate_slot *slot = data;
+
+	cancel_work_sync(&slot->revoke);
+	guard(mutex)(&aop_capture_gate_lock);
+	capture_privacy_release(slot->h);
+	*slot = (struct aop_capture_gate_slot){};
 }
 
 static struct attribute *aop_capture_owner_attrs[] = {
@@ -182,6 +313,7 @@ static int aop_capture_owner_groups_for(const struct attribute_group *const *cor
 static int aop_capture_pcm_mark_owner(struct device *dev, struct snd_pcm *pcm,
 				      const char *prop)
 {
+	struct aop_capture_gate_slot *gate;
 	struct aop_capture_activity *slot;
 	struct device *kdev;
 	bool no_indicator_route;
@@ -190,7 +322,19 @@ static int aop_capture_pcm_mark_owner(struct device *dev, struct snd_pcm *pcm,
 	if (!dev || !pcm)
 		return 0;
 	no_indicator_route = !of_property_present(dev->of_node, prop);
-	if (!no_indicator_route && !apple_dcp_capture_owned_of(dev->of_node, prop))
+	if (!no_indicator_route) {
+		/* Known to a revoke whatever the mode: it can be raised at runtime. */
+		aop_capture_gate_pcm(dev, prop, pcm);
+		scoped_guard(mutex, &aop_capture_gate_lock)
+			gate = aop_capture_gate_slot(dev, prop);
+		if (gate) {
+			ret = devm_add_action(dev, aop_capture_gate_drop, gate);
+			if (ret)
+				return ret;
+		}
+	}
+	/* Mode off: the kernel claims nothing on a routed microphone, the desktop shows its own. */
+	if (!no_indicator_route && !capture_privacy_enforced())
 		return 0;
 	kdev = pcm->streams[SNDRV_PCM_STREAM_CAPTURE].dev;
 	if (!kdev)
