@@ -69,6 +69,7 @@
  * struct apple_scaler_variant - per-SoC engine description
  * @hw_version: MSR hardware-version of this SoC (from the hardware description)
  * @num_reg: number of register apertures the binding describes
+ * @msr10: the engine uses the MSR10 32-bit DMA address register layout
  * @msr20: the engine has the MSR20-generation control block
  * @fw_fronted: hardware-version 23 and later: jobs go through firmware queues
  *	(see asc_v23_probe())
@@ -80,6 +81,7 @@
 struct apple_scaler_variant {
 	u32 hw_version;
 	unsigned int num_reg;
+	bool msr10;
 	bool msr20;
 	bool fw_fronted;
 	const char *fw_name;
@@ -423,6 +425,7 @@ static void asc_device_run(void *priv)
 	spin_lock_irqsave(&asc->hw_lock, flags);
 	/* Job tags as the engine is driven on macOS: a counter above bit 3, bit 2 set. */
 	job.transform_id = (++asc->transform_id << 3) | BIT(2);
+	job.msr10 = asc->variant->msr10;
 	job.msr20 = asc->variant->msr20;
 	n = asc_job_build(&job, asc->writes, ARRAY_SIZE(asc->writes));
 	if (n < 0) {
@@ -2230,7 +2233,8 @@ static int asc_probe(struct platform_device *pdev)
 			dev_warn(dev, "no DART device for PMGR reset recovery\n");
 	}
 
-	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(64));
+	ret = dma_set_mask_and_coherent(dev,
+					asc->variant->msr10 ? DMA_BIT_MASK(32) : DMA_BIT_MASK(64));
 	if (ret)
 		return ret;
 
@@ -2263,10 +2267,11 @@ static void asc_remove(struct platform_device *pdev)
 	video_unregister_device(&asc->vdev);
 }
 
-/* M1: one engine with no PIODMA-side register range. */
+/* M1: one engine with no PIODMA-side register range and 32-bit DMA address slots. */
 static const struct apple_scaler_variant apple_scaler_t8103 = {
 	.hw_version = 10,
 	.num_reg = 2,
+	.msr10 = true,
 };
 
 static const struct apple_scaler_variant apple_scaler_t6000 = {
