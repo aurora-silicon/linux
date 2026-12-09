@@ -29,9 +29,10 @@ encoders must be in WRITES or NOT_BUILT, so a new driver write cannot go
 unchecked. --list also prints the fields the builder writes that the driver
 does not.
 
-The hardware-data object and region C (facts 'hw_objects': direct stores,
-register-indexed array starts and the offsets the builder hands to a callee
-that fills them) are checked per profile from HW:
+The hardware-data object, region C, the primary status B and the G18G policy
+block (facts 'hw_objects': direct stores, register-indexed array starts, the
+offsets the builder hands to a callee that fills them, and for status B every
+load and store the driver makes) are checked per profile from HW:
 
   field        a builder field starts at the offset (sum of constants) and the
                write's width lies wholly inside fields the builder stores to
@@ -41,12 +42,20 @@ that fills them) are checked per profile from HW:
   start        the offset is where the builder starts an array, hands the
                address to a filling callee, or starts a field (per-entry
                tables and ladders written in loops)
+  access       the macOS driver loads or stores exactly there with that width
+               (status B: shared with the firmware at run time)
   unwritten    the driver leaves it zero and the builder never stores to it
   not_built    the builder does not store it directly (reason given); fails
                if the facts start to cover it
 
-Every constant a hardware-data encoder (HW_ENCODERS) passes as the offset of a
-put_u16/put_u32/put_u64 must appear in HW.
+Every constant an encoder in HW_ENCODERS passes as the offset of a
+put_u16/put_u32/put_u64 into its object must appear in HW.
+
+BANDS: the driver encodes the 26B123 policy block at 26A428 offsets and moves
+it with G18G_26B123_POLICY_BANDS. HW offsets for 26B123 are moved through the
+bands before the check, and every 26A428 builder field below the last band's
+end must move onto a 26B123 builder field of the same size (fields past the
+last band are listed by --list).
 
 Usage: tools/aurora-fwabi/gpu-struct-check.py [--facts JSON] [--source FILE] [--list]
 """
@@ -62,6 +71,7 @@ FACTS = ROOT / 'drivers/gpu/drm/asahi/gpu-initdata-fields.json'
 ENCODERS = ('encode_root_for_profile', 'encode_main_config_for_profile')
 P, S, B = ('primary',), ('secondary',), ('primary', 'secondary')
 J700 = ('J700G17P',)
+J813 = ('J813G17G25G76',)
 G18G = ('J873G18G26A428', 'J873G18G26B123')
 NOT_G18G = ('J700G17P', 'J813G17G25G76')
 ALL = NOT_G18G + G18G
@@ -114,7 +124,10 @@ NOT_BUILT = [
     ('main', 'MAIN_PRIMARY_SCALAR_32C', 0, 4, P, J700, 'J700-only scalar measured at handoff; no direct builder store'),
     ('main', 'MAIN_PRIMARY_SCALAR_344', 0, 4, P, J700, 'J700-only scalar measured at handoff; no direct builder store'),
 ]
-HW_ENCODERS = {'encode_hw_data': J700, 'encode_g18g_26a428_hw_data': G18G}
+# encoder: the name of the object buffer it writes.
+HW_ENCODERS = {'encode_hw_data': 'out', 'encode_g18g_26a428_hw_data': 'out', 'encode_primary_status_b': 'out',
+               'encode_m5_25g76_primary_status_b': 'out', 'encode_g18g_26a428_primary_status_b': 'out',
+               'encode_g18g_26a428_bundle_policy': 'policy'}
 # (object, constants summed, width, mode, profiles[, reason]): hardware-data object and region C.
 HW = [
     ('hw_data', ('HW_REGISTER_MAP_OFFSET',), 0x24, 'field', J700),   # first entry: phys, VA, size x2, +0x18, flag
@@ -155,7 +168,28 @@ HW = [
     ('hw_data', ('G18G_26A428_QOS_POINTER_OFFSET',), 8, 'field', G18G),
     ('region_c', ('REGION_C_GPU_CORE_PWR_ASSERT_COUNTER_OFFSET',), 4, 'field', J700),   # unaligned u32
     ('region_c', ('REGION_C_REQUIRED_OFFSET',), 1, 'unwritten', J700),
+    ('status_b', ('PRIMARY_STATUS_B_FWCTL_STATE',), 8, 'access', J700 + J813),
+    ('status_b', ('PRIMARY_STATUS_B_FWCTL_RING',), 8, 'access', J700 + J813),
+    ('status_b', ('PRIMARY_STATUS_B_CONFIG_HEADER',), 4, 'access', J700 + J813),
+    ('status_b', ('PRIMARY_STATUS_B_CONFIG_OFFSET',), 4, 'not_built', J700 + J813,
+     'start of the configuration runs, copied as data; the builder has no direct store there'),
+    ('status_b', ('G18G_26A428_STATUS_B_FWCTL_STATE',), 8, 'access', G18G),
+    ('status_b', ('G18G_26A428_STATUS_B_FWCTL_RING',), 8, 'access', G18G),
+    ('status_b', ('G18G_26A428_STATUS_B_CONFIG_HEADER',), 4, 'access', G18G),
+    ('status_b', ('G18G_26A428_STATUS_B_LINK_WORD',), 4, 'access', G18G),
+    ('status_b', ('G18G_26A428_STATUS_B_LINK_PTR',), 8, 'access', G18G),
+    ('status_b', ('G18G_26A428_STATUS_B_RECOVERY_EPOCH',), 8, 'access', G18G),
+    ('status_b', ('G18G_26A428_STATUS_B_RECOVERY_STATE',), 4, 'access', G18G),
+    ('status_b', ('G18G_26A428_STATUS_B_RECOVERY_HOST',), 4, 'access', G18G),
+    ('status_b', ('G18G_26A428_STATUS_B_RECOVERY_COMMAND',), 4, 'access', G18G),
+    ('status_b', ('G18G_26A428_STATUS_B_RECOVERY_REASON',), 4, 'access', G18G),
+    ('status_b', ('G18G_26A428_STATUS_B_RECOVERY_DETAIL',), 8, 'access', G18G),
+    ('policy', ('G18G_26A428_POLICY_STATE_PTR',), 8, 'field', G18G),
+    ('policy', ('G18G_26A428_POLICY_AON_PTD_PTR',), 8, 'field', G18G),
+    ('policy', ('G18G_26A428_POLICY_BOOT_TIMESTAMP',), 8, 'field', G18G),
 ]
+# (object, profile): (band table, profile whose offsets the driver encodes at).
+BANDS = {('policy', 'J873G18G26B123'): ('G18G_26B123_POLICY_BANDS', 'J873G18G26A428')}
 # The generated-inventory view: (file under drivers/gpu/drm/asahi, symbol) this check proves.
 BINDINGS = sorted({('g18/fw/initdata.rs', w[1]) for w in WRITES + UNWRITTEN} |
                   {('g18/fw/initdata.rs', s[1]) for s in SIZES} |
@@ -212,19 +246,51 @@ def touched(fields, start, width):
     return any(o < start + width and start < o + z for o, z in fields)
 
 
+def bands(text, name):
+    """[(start, end, delta)] of `const NAME: &[LayoutBand] = &[band(start, end, delta, ..), ..];`, or None."""
+    m = re.search(r'const ' + re.escape(name) + r': &\[LayoutBand\] = &\[(.*?)\];', text, re.S)
+    if not m:
+        return None
+    return [(int(a, 0), int(b, 0), int(d, 0)) for a, b, d in
+            re.findall(r'band\(\s*(0x[0-9a-fA-F]+|\d+),\s*(0x[0-9a-fA-F]+|\d+),\s*(-?0x[0-9a-fA-F]+|-?\d+),', m.group(1))]
+
+
+def relocate(table, off):
+    return next((off + d for a, b, d in table if a <= off < b), None)
+
+
 def hw_encoder_symbols(text):
     """{encoder: constants passed as the offset of a put_u16/u32/u64 in that hardware-data encoder}."""
     out = {}
-    for name in HW_ENCODERS:
+    for name, buf in HW_ENCODERS.items():
         body = fn_body(text, name)
         if body is None:
             raise SystemExit(f'gpu-struct-check: {name} not found in {SOURCE.name}')
-        out[name] = set(re.findall(r'put_u(?:16|32|64)\(\s*out,\s*([A-Z][A-Z0-9_]+)', body))
+        out[name] = set(re.findall(r'put_u(?:16|32|64)\(\s*' + buf + r',\s*([A-Z][A-Z0-9_]+)', body))
     return out
 
 
-def check_hw(text, facts, c, errs):
-    """Check HW against the facts' hw_objects; append to errs."""
+def check_hw(text, facts, c, errs, notes):
+    """Check HW and BANDS against the facts' hw_objects; append to errs/notes."""
+    tables = {}
+    for (o, prof), (name, src) in BANDS.items():
+        tables[(o, prof)] = bands(text, name)
+        if not tables[(o, prof)]:
+            errs.append(f'{name}: no band table in {SOURCE.name}')
+            continue
+        by = {b['profile']: b for b in facts['builds']}
+        if prof not in by or src not in by:
+            continue
+        frm = [(int(a, 16), z) for a, z in by[src]['hw_objects'][o]['fields']]
+        to = {(int(a, 16), z) for a, z in by[prof]['hw_objects'][o]['fields']}
+        last = max(b for _, b, _ in tables[(o, prof)])
+        for f, z in frm:
+            r = relocate(tables[(o, prof)], f)
+            if f >= last:
+                notes.append(f'{o} {src} {f:#x}/{z} lies past the last {name} band ({last:#x})')
+            elif r is None or (r, z) not in to:
+                errs.append(f'{name}: the {src} {o} field {f:#x}/{z} moves to '
+                            f'{"no band" if r is None else hex(r)}, not a {prof} builder field')
     for build in facts['builds']:
         prof, where = build['profile'], f'{build["build"]} {build["gpu"]}'
         hw = build.get('hw_objects')
@@ -241,10 +307,18 @@ def check_hw(text, facts, c, errs):
                 errs.append(f'facts {where} have no hw object {o}')
                 continue
             v, name = sum(c[x] for x in syms), ' + '.join(syms)
+            if tables.get((o, prof)):
+                r = relocate(tables[(o, prof)], v)
+                if r is None:
+                    errs.append(f'{name} = {v:#x}: no {BANDS[(o, prof)][0]} band moves it ({prof})')
+                    continue
+                v, name = r, f'{name} (moved by {BANDS[(o, prof)][0]})'
             fields = [(int(a, 16), z) for a, z in hw[o]['fields']]
             starts = ({int(a, 16) for a, _ in hw[o]['arrays']} | {int(a, 16) for a in hw[o]['refs']} |
                       {a for a, _ in fields})
+            access = {(int(a, 16), z) for a, z, _ in hw[o].get('access', [])}
             bad = {'field': lambda: not covered(fields, v, width) or v not in {a for a, _ in fields},
+                   'access': lambda: (v, width) not in access,
                    'inside': lambda: not covered(fields, v, width),
                    'start': lambda: v not in starts,
                    'unwritten': lambda: touched(fields, v, width) or v in starts,
@@ -252,6 +326,8 @@ def check_hw(text, facts, c, errs):
             if bad:
                 errs.append({'field': f'{name} = {v:#x} ({width} bytes) is not a field the {where} builder writes '
                                       f'in {o} ({prof})',
+                             'access': f'{name} = {v:#x} ({width} bytes): the {where} driver makes no {width}-byte '
+                                       f'load or store there in {o} ({prof})',
                              'inside': f'{name} = {v:#x} ({width} bytes) is not inside fields the {where} builder '
                                        f'writes in {o} ({prof})',
                              'start': f'{name} = {v:#x} is not where the {where} builder starts an array, field or '
@@ -323,7 +399,7 @@ def check(text, facts):
     for sym, add in sorted(encoder_writes(text) - known):
         errs.append(f'{sym}{f" + {add:#x}" if add else ""}: an encoder write this check does not classify '
                     f'(add it to WRITES or NOT_BUILT)')
-    check_hw(text, facts, c, errs)
+    check_hw(text, facts, c, errs, notes)
     return errs, notes
 
 
@@ -344,7 +420,7 @@ def main():
     nb = sum(1 for h in HW if h[3] == 'not_built')
     print(f'PASS: {len(WRITES)} driver writes, {len(UNWRITTEN)} zero field and {len(SIZES)} root sizes match the '
           f'builder fields of {", ".join(profs)}; {len(NOT_BUILT)} writes not built directly (reasons listed); '
-          f'hardware data + region C: {len(HW) - nb} offsets bound, {nb} not built (reasons listed)')
+          f'hardware data, region C, status B, policy: {len(HW) - nb} offsets bound, {nb} not built (reasons listed)')
     return 0
 
 

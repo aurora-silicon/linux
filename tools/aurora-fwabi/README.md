@@ -79,7 +79,13 @@ that must fail.
   filled in loops must start where the builder starts an array or a filled
   range; firmware-owned words the driver leaves zero must be unwritten. Every
   constant offset in encode_hw_data and encode_g18g_26a428_hw_data must be
-  in HW.
+  in HW. Primary status B, which the firmware and the macOS driver share at
+  run time, is checked by access: the macOS driver must load or store exactly
+  at the driver's offset with the same width (FW-control state/ring, config
+  header, link word/pointer, the G18G recovery epoch/state/host/command/
+  reason/detail). The G18G policy pointers are checked as fields, for 26B123
+  after the driver's G18G_26B123_POLICY_BANDS; every 26A428 policy field
+  below the last band must move onto a 26B123 field.
 
 - `gpu-image-check.py`: `drivers/gpu/drm/asahi/gpu-fw-images.json` (per
   firmware build, GPU image, role and silicon revision member, the loaded

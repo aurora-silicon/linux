@@ -15,7 +15,8 @@ shrunk G18G root size and a dropped J813 primary main mask must each fail. Hardw
 chip-id field, a dropped callee-filled range (G18G relative ladder A), a
 facts store into the zero firmware-state word, a dropped region C counter
 field, a moved G18G perf offset and a new unclassified hardware-data write
-must each fail.
+must each fail. Status B and policy: a dropped status B access, a moved
+recovery word and a wrong 26B123 policy band delta must each fail.
 
 Usage: tools/aurora-fwabi/gpu-struct-check-tests.py [--mutation NAME]
 """
@@ -62,6 +63,7 @@ FACT_MUTATIONS = {
     'fact-not-built': lambda f: objects(f)['main_primary'].append(['0x4c0', 4]),
     'fact-g18g-policy': lambda f: drop(f, 'main_secondary', '0x481', 'J873G18G26B123'),
     'fact-j813-mask': lambda f: drop(f, 'main_primary', '0x3e0', 'J813G17G25G76'),
+    'fact-status-access': lambda f: hw(f, 'status_b', 'J873G18G26A428')['access'].remove(['0x4ad0', 8, 'ls']),
     'fact-hw-chip': lambda f: hw_drop(f, 'hw_data', '0xe90'),
     'fact-hw-ref': lambda f: hw(f, 'hw_data', 'J873G18G26B123')['refs'].remove('0x19e4'),
     'fact-hw-state': lambda f: hw(f, 'hw_data')['fields'].append(['0x2630', 4]),
@@ -71,6 +73,9 @@ DRIVER_MUTATIONS = {
     'hand-offset': lambda t: sub_const(t, 'ROOT_STATUS_A', '0xa0'),
     'hand-root-size': lambda t: sub_const(t, 'ROOT_SIZE_SECONDARY', '0x0d0'),
     'hand-g18g-root-size': lambda t: sub_const(t, 'G18G_26A428_ROOT_SIZE', '0xc0'),
+    'hand-status-offset': lambda t: sub_const(t, 'G18G_26A428_STATUS_B_RECOVERY_HOST', '0x4af4'),
+    'hand-band': lambda t: t.replace('band(0x2fb4, 0x6da0, 0x18, Evidence::KextProven)',
+                                     'band(0x2fb4, 0x6da0, 0x10, Evidence::KextProven)', 1),
     'hand-hw-offset': lambda t: sub_const(t, 'G18G_26A428_HW_PERF_SCALE', '0x1966'),
     'hand-hw-new-write': lambda t: t.replace('    put_u32(out, HW_CHIP_ID_OFFSET, HW_CHIP_ID_T8140);\n',
                                              '    put_u32(out, HW_CHIP_ID_OFFSET, HW_CHIP_ID_T8140);\n'
@@ -114,6 +119,9 @@ def main():
     assert ('g18/fw/initdata.rs', 'HW_PERF_VOLTAGE_DELTA') in chk.BINDINGS
     assert ('g18/fw/initdata.rs', 'G17P_SKSM_QID_CONFIG_2700_OFFSET') not in chk.BINDINGS  # not built
     assert all('hw_objects' in b for b in facts['builds']), 'every build carries hardware-data facts'
+    assert all('access' in b['hw_objects']['status_b'] for b in facts['builds']), 'status B access facts'
+    assert ('g18/fw/initdata.rs', 'G18G_26A428_STATUS_B_RECOVERY_EPOCH') in chk.BINDINGS
+    assert chk.bands(text, 'G18G_26B123_POLICY_BANDS'), 'the 26B123 policy bands parse'
     print(f'PASS: {len(writes)} classified encoder writes; {len(chk.BINDINGS)} G17P/G18G layout constants bound')
     return 0
 
