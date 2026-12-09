@@ -20,9 +20,8 @@ int apple_aop_lpai_pcm_owner(struct device *dev, struct snd_pcm *pcm);
 int apple_aop_hpai_pcm_owner(struct device *dev, struct snd_pcm *pcm);
 
 /*
- * Return 1 when the node does not wire the gate for this microphone, 0 once
- * the indicator is confirmed (on) or released (off), or a negative error:
- * -ENODEV while the internal panel cannot show it.
+ * Return 0 when capture activity is held or released. A wired gate can
+ * refuse admission with a negative error if the panel cannot show it.
  */
 int apple_aop_lpai_indicator_set(struct device *dev, bool on)
 {
@@ -37,8 +36,7 @@ int apple_aop_hpai_indicator_set(struct device *dev, bool on)
 }
 
 /*
- * Before snd_card_register(): advertise the indicator on the microphone's
- * capture PCM when the gate above is wired to a display that shows it.
+ * Before snd_card_register(): advertise ownership on the capture PCM.
  */
 int apple_aop_lpai_pcm_owner(struct device *dev, struct snd_pcm *pcm)
 {

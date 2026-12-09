@@ -3,8 +3,8 @@ What:		/sys/class/video4linux/video<N>/capture_privacy_indicator
 Date:		December 2026
 Contact:	linux-sound@vger.kernel.org, linux-media@vger.kernel.org
 Description:
-		Read-only. Present on a capture device whose driver keeps a
-		capture privacy indicator for it in the kernel. Reads:
+		Read-only. Present on a capture device that reports whether
+		its driver provides a capture privacy indicator. Reads:
 
 		kernel
 			The device delivers no sample until the kernel has
@@ -21,12 +21,15 @@ Description:
 			lit, starting it fails.
 		none
 			The device captures without the kernel's indicator.
+			An AOP microphone with no display indicator route
+			reports "none" continuously. Its capture activity
+			remains available to userspace.
 
 		The file is created with the device, so it is visible to the
-		device's "add" uevent. "kernel" holds for the device's
-		lifetime, with two exceptions: a camera whose display turns
-		out, once it binds, to have no way to confirm the indicator
-		reads "none" from then on; and a microphone reads "none"
+		device's "add" uevent. When the kernel initially owns the
+		indicator, a camera whose display turns out, once it binds,
+		to have no way to confirm the indicator reads "none" from
+		then on. A kernel-owned microphone reads "none"
 		while a capture runs that was admitted with the built-in
 		panel powered down (its indicator is then on no lit
 		screen), and "kernel" again once that capture stopped. A
@@ -56,7 +59,8 @@ Description:
 		device tree wires them to the internal display
 		(apple,camera-indicator, apple,hpai-indicator,
 		apple,lpai-indicator) and that display declares an indicator
-		surface.
+		surface. The microphone PCMs also expose the attributes
+		when their indicator routes are absent.
 
 What:		/sys/class/sound/pcmC<card>D<device>c/capture_active
 Date:		December 2026
