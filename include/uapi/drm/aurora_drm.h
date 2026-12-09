@@ -9,8 +9,9 @@
  * - Read-only per-VM status page and per-queue progress page (zero status/query ioctls).
  * - Per-stage (TA, fragment) waits on the queue's previous render or compute.
  * - Synchronous, single-lock, single-TLBI batched VM_BIND with zero/scratch sparse tiles.
- * - Per-packet commit in KICK: a retried KICK goes on where it stopped; a failed one gives
- *   its out_syncs a fence carrying the failure (see struct drm_aurora_kick).
+ * - Per-packet commit in KICK: a retried KICK goes on where it stopped, a refused one
+ *   changes nothing, and a failed one gives its out_syncs a fence carrying the failure
+ *   (see struct drm_aurora_kick).
  * - Cumulative timeline syncobj outputs and kernel-side duplicate-wait coalescing.
  * - Native multi-pair render and multi-channel compute scheduling in kernel.
  */
@@ -294,12 +295,15 @@ struct drm_aurora_queue_destroy {
  * - EAGAIN, EINTR, ERESTARTSYS: nothing is lost. Call again with the same
  *   arguments (drmIoctl does): the kernel goes on from progress->ring_cons
  *   and attaches the out_syncs when the call completes.
- * - Any other error: every out_sync gets a fence that signals once the
- *   work committed before the error has completed, with an error status,
- *   never plain success. Packets from progress->ring_cons on were not
- *   submitted: userspace resyncs its producer offset to progress->ring_cons
- *   and reports the submission as failed. Once anything was committed,
- *   ENOMEM and ENOSPC are reported as EIO.
+ * - ENOMEM, ENOSPC: a refusal. No packet of the submission was committed
+ *   and no out_sync was changed; userspace may report the error and submit
+ *   again. Once anything was committed, these are reported as EIO.
+ * - Any other error: unless the syncs themselves were refused, every
+ *   out_sync gets a fence that signals once the work committed before the
+ *   error has completed, with an error status, never plain success.
+ *   Packets from progress->ring_cons on were not submitted: userspace
+ *   resyncs its producer offset to progress->ring_cons and reports the
+ *   submission as failed.
  */
 struct drm_aurora_kick {
 	__u32 queue_id;

@@ -2969,6 +2969,9 @@ pub(crate) struct Queue {
     /// Ended with EIO: the failure a failed kick's out-syncs carry (`failed_fence`), allocated
     /// up front so that installing it cannot fail.
     failed: Fence,
+    /// The last kick returned to be retried (EAGAIN or a signal) after it committed a packet:
+    /// the retry has published work even when it commits none itself.
+    resumed_published: core::sync::atomic::AtomicBool,
     #[pin]
     inner: Mutex<QueueInner>,
 }
@@ -3103,6 +3106,7 @@ impl Queue {
                 stamp_slot,
                 render_stamp_slot,
                 failed,
+                resumed_published: core::sync::atomic::AtomicBool::new(false),
                 inner <- new_mutex!(QueueInner {
                     cons_bytes: 0,
                     /* Set once the queue exists: a failed init returns the pipe below. */
@@ -3445,12 +3449,7 @@ impl Queue {
         }
         self.stamp_slot.drain_retired_timestamps();
         self.render_stamp_slot.drain_retired_timestamps();
-        if !self.fw.is_healthy() {
-            return Err(ENODEV);
-        }
-        if self.vm.is_faulted() {
-            return Err(EIO);
-        }
+        let resumed = self.resumed_published.load(Ordering::Relaxed);
 
         /* Phase 1: Look up and validate all input & output syncobjs upfront
          * (stack-backed fast path for <= 4 syncs avoids kmalloc/kfree per kick) */
@@ -3555,6 +3554,25 @@ impl Queue {
             }
         }
 
+        /* From here on the outputs are known: every failure goes through `kick_failed`. */
+        let stopped = if !self.fw.is_healthy() {
+            Some(ENODEV)
+        } else if self.vm.is_faulted() {
+            Some(EIO)
+        } else {
+            None
+        };
+        if let Some(e) = stopped {
+            return self.kick_failed(
+                e,
+                resumed,
+                &mut stack_out,
+                stack_out_len,
+                heap_out,
+                anchor_idx,
+            );
+        }
+
         /* Bound on each wait below: in-fences, and this queue's own work (backpressure, pool
          * growth). */
         let wait_ms = self.wait_timeout_ms();
@@ -3564,19 +3582,33 @@ impl Queue {
             stack_wait[..stack_wait_len].iter().flatten(),
             heap_wait.iter(),
         ) {
-            shim::fence_wait(f.raw(), wait_ms)?;
+            if let Err(e) = shim::fence_wait(f.raw(), wait_ms) {
+                return self.kick_failed(
+                    e,
+                    resumed,
+                    &mut stack_out,
+                    stack_out_len,
+                    heap_out,
+                    anchor_idx,
+                );
+            }
         }
 
         /* Phase 2: per-queue lock. Every pending packet is taken, `KICK_BATCH` decoded and
          * checked at a time before any of them commits. */
         let mut g = self.inner.lock();
-        if g.destroyed {
-            return Err(ENODEV);
-        }
-
         let pending = prod_bytes.wrapping_sub(g.cons_bytes);
-        if pending > self.ring_bytes {
-            return Err(EINVAL);
+        if g.destroyed || pending > self.ring_bytes {
+            let e = if g.destroyed { ENODEV } else { EINVAL };
+            drop(g);
+            return self.kick_failed(
+                e,
+                resumed,
+                &mut stack_out,
+                stack_out_len,
+                heap_out,
+                anchor_idx,
+            );
         }
 
         // SAFETY: the ring BO's vmap covers `self.ring_bytes` bytes of the pinned shmem BO.
@@ -5690,24 +5722,17 @@ impl Queue {
         let last_was_compute = g.last_was_compute;
         drop(g);
 
-        /* A failed kick leaves its out-syncs alone only when it is retried (EAGAIN and signals:
-         * drmIoctl calls it again and it goes on from `cons_bytes`). Otherwise every out-sync gets
-         * a fence that ends once the work this queue published has, carrying the error, so an
-         * exported fence never reports plain success for work that was dropped (stock
-         * g17/fence.rs:1864-1911 `fail_unsubmitted`, `Outputs`). Allocation and capacity
-         * failures after a packet was published are EIO, as stock's `submit_result`. */
         if let Err(e) = res {
-            if e == EAGAIN || e == EINTR || e == ERESTARTSYS {
-                return Err(e);
-            }
-            let failed = self.failed_fence(last_fence.is_some());
-            attach_out_syncs(&mut stack_out, stack_out_len, heap_out, anchor_idx, failed)?;
-            return Err(if last_fence.is_some() && (e == ENOMEM || e == ENOSPC) {
-                EIO
-            } else {
-                e
-            });
+            return self.kick_failed(
+                e,
+                resumed || last_fence.is_some(),
+                &mut stack_out,
+                stack_out_len,
+                heap_out,
+                anchor_idx,
+            );
         }
+        self.resumed_published.store(false, Ordering::Relaxed);
 
         /* Attach cumulative fence covering BOTH Compute and Render engines on this queue
          * so out_syncs never signal early while the other engine still has work in flight.
@@ -5729,10 +5754,15 @@ impl Queue {
                  * engine still runs. */
                 let raw = shim::fence_combine(cf.raw(), rf.raw());
                 if raw.is_null() {
-                    /* Published already: the outputs carry the failure, as below. */
-                    let failed = self.failed_fence(true);
-                    attach_out_syncs(&mut stack_out, stack_out_len, heap_out, anchor_idx, failed)?;
-                    return Err(EIO);
+                    /* Published already: the outputs carry the failure. */
+                    return self.kick_failed(
+                        EIO,
+                        true,
+                        &mut stack_out,
+                        stack_out_len,
+                        heap_out,
+                        anchor_idx,
+                    );
                 }
                 // SAFETY: `fence_combine` returns an owned `struct dma_fence` reference.
                 unsafe { Fence::from_raw(raw) }
@@ -5748,6 +5778,40 @@ impl Queue {
             anchor_idx,
             final_fence,
         )
+    }
+
+    /// A kick failed with `e` once its syncs were looked up; `published` if it, or the earlier
+    /// call it retries, committed a packet. A failure to be retried (EAGAIN and signals:
+    /// drmIoctl calls the KICK again, which goes on from `cons_bytes`) leaves the out-syncs
+    /// alone, and so does a refusal (ENOMEM, ENOSPC) with nothing published, which the caller
+    /// may report and submit again (stock DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED,
+    /// file.rs:2220-2223). Any other failure gives every out-sync a fence that ends once the
+    /// published work has, carrying the error, so an exported fence never reports plain success
+    /// for work that was dropped (g17/fence.rs:1864-1911 `fail_unsubmitted`, `Outputs`); ENOMEM
+    /// and ENOSPC after a commit are EIO (`submit_result`).
+    fn kick_failed(
+        &self,
+        e: Error,
+        published: bool,
+        stack_out: &mut [Option<OutSync>; 4],
+        stack_out_len: usize,
+        heap_out: KVec<OutSync>,
+        anchor_idx: Option<usize>,
+    ) -> Result {
+        if e == EAGAIN || e == EINTR || e == ERESTARTSYS {
+            if published {
+                self.resumed_published.store(true, Ordering::Relaxed);
+            }
+            return Err(e);
+        }
+        self.resumed_published.store(false, Ordering::Relaxed);
+        let refusal = e == ENOMEM || e == ENOSPC;
+        if refusal && !published {
+            return Err(e);
+        }
+        let failed = self.failed_fence(published);
+        attach_out_syncs(stack_out, stack_out_len, heap_out, anchor_idx, failed)?;
+        Err(if refusal { EIO } else { e })
     }
 
     /// The fence a failed kick's out-syncs get: once `published` work exists, one that ends
