@@ -871,6 +871,7 @@ static const struct of_device_id apple_mcc_of_match[] = {
 	{ .compatible = "apple,t8122-mcc", .data = &apple_mcc_t8122_hw },
 	{ .compatible = "apple,t8132-mcc", .data = &apple_mcc_t8132_hw },
 	{ .compatible = "apple,t8142-mcc", .data = &apple_mcc_ways_off_hw },
+	{ .compatible = "apple,t8152-mcc", .data = &apple_mcc_ways_off_hw },
 	{ .compatible = "apple,t6041-mcc", .data = &apple_mcc_ways_off_hw },
 	{ .compatible = "apple,t8140-mcc", .data = &apple_mcc_t8140_hw },
 	{ .compatible = "apple,t6050-mcc", .data = &apple_mcc_t8140_hw },

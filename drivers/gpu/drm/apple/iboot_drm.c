@@ -40,6 +40,7 @@
 #include <drm/drm_vblank_helper.h>
 
 #include "av.h"
+#include "cec.h"
 #include "dcp-internal.h"
 #include "ibootep.h"
 #include "iomfb_iboot.h"
@@ -521,8 +522,11 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 		 * answers, and before SET_MODE: reading it borrows the AUX path
 		 * while the firmware does no AUX.
 		 */
-		if (hpd && ib->nr_tmodes)
+		if (hpd && ib->nr_tmodes) {
 			dcp_iboot_update_edid(ib);
+			if (disp->hdmi || disp->on_hdmi)
+				dcp_cec_poll_edid(dcp);
+		}
 		/*
 		 * A fast reconnect can finish before userspace disables the CRTC.
 		 * Restore its requested state even though unplug powered it off.

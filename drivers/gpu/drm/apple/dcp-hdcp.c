@@ -83,6 +83,13 @@ struct dcp_hdcp {
 	u32 hdcp1_channel;
 	struct apple_epic_service *hdcp2;
 	u32 hdcp2_channel;
+	/*
+	 * The classless compact session announced just before hdcp2 in the same
+	 * DCP poweron: another protocol version's, which the firmware closes
+	 * before it powers down. Kept to answer that, never authenticated.
+	 */
+	struct apple_epic_service *hdcp2_sibling;
+	u32 hdcp2_sibling_channel;
 	unsigned long ev_bits;
 	/* The device service was asked for a session (query) and not yet told it ended. */
 	bool dev_begun;
@@ -652,6 +659,21 @@ static bool dcp_hdcp_is_hdcp1(struct dcp_hdcp *h, struct apple_epic_service *ser
 }
 
 /*
+ * Whether @service is a session this driver doesn't authenticate on: one DCP
+ * announced as HDCP 1.x, or the classless sibling kept only to be closed.
+ */
+static bool dcp_hdcp_declines(struct dcp_hdcp *h, struct apple_epic_service *service)
+{
+	unsigned long flags;
+	bool ret;
+
+	spin_lock_irqsave(&h->svc_lock, flags);
+	ret = h->hdcp1 == service || h->hdcp2_sibling == service;
+	spin_unlock_irqrestore(&h->svc_lock, flags);
+	return ret;
+}
+
+/*
  * Drop an active session from the link policy and advance the generation so a
  * late authentication result cannot match a renewal, then tear down encryption
  * and republish the Content Protection property.
@@ -674,16 +696,17 @@ static void dcp_hdcp_session_drop(struct dcp_hdcp *h)
  * the latest session for HDCP 1.x and HDCP 2.2 separately so each new
  * announcement retires its predecessor and returns the AFK slot to the pool.
  * A session without a class is taken for HDCP 2.2: the receiver registers it
- * reads decide.
+ * reads decide. A compact announcement names no version, so the latest two
+ * of one poweron are kept (see hdcp2_sibling).
  */
 static void dcp_hdcp_session_init(struct apple_epic_service *service,
 				  const char *name, const char *class, s64 unit)
 {
 	struct dcp_hdcp *h = dcp_hdcp_of(service);
-	struct apple_epic_service *old = NULL;
+	struct apple_epic_service *old = NULL, *old_sibling = NULL;
 	bool hdcp1, was_active = false;
 	unsigned long flags;
-	u32 old_channel = 0;
+	u32 old_channel = 0, old_sibling_channel = 0;
 
 	if (!h)
 		return;
@@ -701,14 +724,36 @@ static void dcp_hdcp_session_init(struct apple_epic_service *service,
 	} else {
 		if (h->hdcp1 == service)
 			h->hdcp1 = NULL;
-		if (h->hdcp2 && h->hdcp2 != service) {
+		if (h->hdcp2_sibling == service)
+			h->hdcp2_sibling = NULL;
+		/*
+		 * A compact announcement names no protocol version, so the two
+		 * sessions DCP announces together on one link-up (one per
+		 * version) both land here. The earlier one is kept as the
+		 * sibling: DCP sends it AUTH_CLOSE before it powers the pipe
+		 * down, and a retired channel can't answer that, which stalls
+		 * the power-off (setPowerState(0) times out on a T6040
+		 * external DCP at suspend). Only the latest two stay.
+		 */
+		if (h->hdcp2 && h->hdcp2 != service &&
+		    !(class && strstr(class, "HDCP2")) &&
+		    h->hdcp2->ep == service->ep &&
+		    READ_ONCE(h->hdcp2->power_gen) == READ_ONCE(service->power_gen)) {
+			old_sibling = h->hdcp2_sibling;
+			old_sibling_channel = h->hdcp2_sibling_channel;
+			h->hdcp2_sibling = h->hdcp2;
+			h->hdcp2_sibling_channel = h->hdcp2_channel;
+		} else if (h->hdcp2 && h->hdcp2 != service) {
 			old = h->hdcp2;
 			old_channel = h->hdcp2_channel;
-			if (h->session == old) {
-				h->closed = true;
-				h->session = NULL;
-				was_active = true;
-			}
+			old_sibling = h->hdcp2_sibling;
+			old_sibling_channel = h->hdcp2_sibling_channel;
+			h->hdcp2_sibling = NULL;
+		}
+		if (h->session && (h->session == old || h->session == old_sibling)) {
+			h->closed = true;
+			h->session = NULL;
+			was_active = true;
 		}
 		h->hdcp2 = service;
 		h->hdcp2_channel = service->channel;
@@ -718,6 +763,8 @@ static void dcp_hdcp_session_init(struct apple_epic_service *service,
 		dcp_hdcp_session_drop(h);
 	if (old)
 		afk_service_retire_channel(old, old_channel);
+	if (old_sibling && old_sibling != old)
+		afk_service_retire_channel(old_sibling, old_sibling_channel);
 	if (hdcp1)
 		dev_dbg(h->dcp->dev, "HDCP: HDCP 1.x session announced, declined\n");
 }
@@ -734,7 +781,7 @@ static int dcp_hdcp_session_call(struct apple_epic_service *service, u16 group,
 	if (h && !group && command == DCP_HDCP_AUTH_OPEN) {
 		mutex_lock(&h->lock);
 		dcp_hdcp_sync_locked(h);
-		accept = !dcp_hdcp_is_hdcp1(h, service) &&
+		accept = !dcp_hdcp_declines(h, service) &&
 			 dcp_hdcp_open(&h->link, h->gen, jiffies);
 		if (accept)
 			h->session_gen = h->gen;
@@ -800,6 +847,8 @@ static void dcp_hdcp_session_teardown(struct apple_epic_service *service)
 		h->hdcp1 = NULL;
 	if (h->hdcp2 == service)
 		h->hdcp2 = NULL;
+	if (h->hdcp2_sibling == service)
+		h->hdcp2_sibling = NULL;
 	ours = h->session == service;
 	if (ours) {
 		h->closed = true;

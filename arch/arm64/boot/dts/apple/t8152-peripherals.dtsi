@@ -25,6 +25,20 @@
 
 &{/soc} {
 	/*
+	 * System level cache planes: ADT mcc,t8152 reg[1] (amcc-reg-idx 1,
+	 * one AMCC, amcc-plane-enable-mask 0xf), four planes 0x40000 apart,
+	 * T8140's register layout (ways 0x2800, power 0x2804, allocation
+	 * disable 0x82c, flush 0x2844).
+	 */
+	mcc: memory-controller@220000000 {
+		compatible = "apple,t8152-mcc", "apple,t8140-mcc";
+		reg = <0x2 0x20000000 0x0 0x4000>,
+		      <0x2 0x20040000 0x0 0x4000>,
+		      <0x2 0x20080000 0x0 0x4000>,
+		      <0x2 0x200c0000 0x0 0x4000>;
+	};
+
+	/*
 	 * The CPU clusters' power-gate enables in /arm-io/pmgr-child
 	 * reg[34]: EACC at +0x0 and PACC0 at +0x60.
 	 */
@@ -885,8 +899,6 @@
 		             <AIC_IRQ 1427 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 212 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 1512 IRQ_TYPE_LEVEL_HIGH>;
-		/* Shared status windows do not grant AP ownership. */
-		status = "disabled";
 	};
 
 	event_log_handler: event-log@308200000 {
@@ -957,8 +969,6 @@
 		             <AIC_IRQ 453 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 1212 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 1233 IRQ_TYPE_LEVEL_HIGH>;
-		/* Shared status windows do not grant AP ownership. */
-		status = "disabled";
 	};
 
 	esm: esm@4ca710000 {
