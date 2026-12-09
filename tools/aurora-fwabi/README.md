@@ -104,10 +104,18 @@ table in the kernel (and an aura checkout) with its file and line, marked
 GENERATED (a generator --check binds it), COMPUTED (fwabi computes it, the
 driver still carries a hand copy), PLANNED (no stage yet, owner named) or
 CANNOT (not in a restore image, reason named). GENERATED comes from the
-generators' own bindings. For aura, these are the `fw_versions[]` rows
+generators' own bindings and from the identity constants (DCP/PMP UUIDs,
+GPU digests, AVE keys) that `ipsw-sweep-check.py` binds: the sweep computed
+exactly the tree's value from the build it names (MATCH). Per-board
+loaded-image digests only warn there, so they stay COMPUTED. For aura, these are the `fw_versions[]` rows
 whose release aura's `tools/fwabi/aura_fw_gen.py` checks against the restore
-image's iBoot string, and only while that check passes. `INVENTORY.md` is its output; rerun it after a
-table moves. `inventory-tests.py` (suite `fwabi-inventory`) fails when a
+image's iBoot string, and the GPU/display handoff rows that its DCP pin and
+GPU digest checks prove, each only while that check passes. In the handoff
+files a release in a comment, a log string or a profile name is no row, and
+a switch case, a comparison or a release a profile merely admits is CANNOT
+(input `none`: behaviour, not a firmware value). `--aura` imports and runs
+that checkout's `aura_fw_gen.py`, so point it only at a checkout you trust.
+`INVENTORY.md` is its output; rerun it after a table moves. `inventory-tests.py` (suite `fwabi-inventory`) fails when a
 generator binding is not seen or a rule stops matching.
 
 Each rule also names its input: `ipsw` (the restore image alone),
