@@ -4243,52 +4243,6 @@ impl Queue {
                         )?;
                         self.fw.note_m5_submission_history(1);
                         self.fw.ring_sksm_mailbox_doorbell(2, prio)?;
-                        if is_first && crate::module_parameters::debug_mask.value() != 0 {
-                            let mut st_val = 0u32;
-                            for _ in 0..200 {
-                                // SAFETY: `support.cpu + SKSM_SUPPORT_STAMP_OFF` is a valid u32 cell.
-                                st_val = unsafe {
-                                    shim::flush_inval_range(
-                                        sc.support.cpu.add(SKSM_SUPPORT_STAMP_OFF),
-                                        64,
-                                    );
-                                    u32::from_le(core::ptr::read_volatile(
-                                        sc.support.cpu.add(SKSM_SUPPORT_STAMP_OFF).cast::<u32>(),
-                                    ))
-                                };
-                                if st_val != 0 {
-                                    break;
-                                }
-                                fsleep(Delta::from_micros(1000));
-                            }
-                            if st_val == 0 {
-                                // SAFETY: `ke_off + 0x138` and `fl_ctrl + 0x74` lie within mapped DMA objects.
-                                let (ke_ev, fl_done) = unsafe {
-                                    shim::flush_inval_range(sc.fl_ctrl.cpu.add(0x40), 64);
-                                    (
-                                        u64::from_le(core::ptr::read_volatile(
-                                            sc.kick_ring.cpu.add(ke_off + 0x138).cast::<u64>(),
-                                        )),
-                                        u32::from_le(core::ptr::read_volatile(
-                                            sc.fl_ctrl.cpu.add(0x74).cast::<u32>(),
-                                        )),
-                                    )
-                                };
-                                self.fw.log_m5_stall_diag(
-                                    self.qid,
-                                    self.vm.asid,
-                                    sc.fl_slot,
-                                    sc.item_prod,
-                                    sc.read_item_done(),
-                                    st_val,
-                                    ke_ev,
-                                    fl_done,
-                                    cmd.compute.cdm_ctrl_stream_base,
-                                    cmd.compute.cdm_ctrl_stream_end,
-                                    cmd.compute.compute_flags,
-                                );
-                            }
-                        }
                     }
                     g.last_comp_kick = Some((self.qid, kick_ts));
                     g.last_comp_visible = (cmd.compute.compute_flags
@@ -5387,7 +5341,6 @@ impl Queue {
                     self.fw.ring_sksm_mailbox_doorbell(0, prio)?;
                 } else {
                     /* M5 HAL300 render submission */
-                    self.fw.note_m5_render_diag(&cmd.render, self.usc_exec_base);
                     // SAFETY: `ke_off + 0x200 <= 0x20000` and accounting cells are coherent.
                     unsafe {
                         let ta_ke =
@@ -5510,57 +5463,6 @@ impl Queue {
                         )?;
                         self.fw.note_m5_submission_history(2);
                         self.fw.ring_sksm_mailbox_doorbell(2, prio)?;
-                    }
-                    if is_first && crate::module_parameters::debug_mask.value() != 0 {
-                        let mut fs_st = 0u32;
-                        for _ in 0..200 {
-                            // SAFETY: `fs_support.cpu + SKSM_SUPPORT_STAMP_OFF` is a valid u32 cell.
-                            fs_st = unsafe {
-                                shim::flush_inval_range(
-                                    sr.fs_support.cpu.add(SKSM_SUPPORT_STAMP_OFF),
-                                    64,
-                                );
-                                u32::from_le(core::ptr::read_volatile(
-                                    sr.fs_support.cpu.add(SKSM_SUPPORT_STAMP_OFF).cast::<u32>(),
-                                ))
-                            };
-                            if fs_st != 0 {
-                                break;
-                            }
-                            fsleep(Delta::from_micros(1000));
-                        }
-                        if fs_st == 0 {
-                            let (d_ta, d_fs) = sr.read_pair_done();
-                            // SAFETY: `ta_support.cpu + SKSM_SUPPORT_STAMP_OFF` and `fl_ctrl + 0x74` are valid cells.
-                            let (ta_st, fl_done) = unsafe {
-                                shim::flush_inval_range(
-                                    sr.ta_support.cpu.add(SKSM_SUPPORT_STAMP_OFF),
-                                    64,
-                                );
-                                shim::flush_inval_range(sr.fl_ctrl.cpu.add(0x40), 64);
-                                (
-                                    u32::from_le(core::ptr::read_volatile(
-                                        sr.ta_support.cpu.add(SKSM_SUPPORT_STAMP_OFF).cast::<u32>(),
-                                    )),
-                                    u32::from_le(core::ptr::read_volatile(
-                                        sr.fl_ctrl.cpu.add(0x74).cast::<u32>(),
-                                    )),
-                                )
-                            };
-                            self.fw.log_m5_stall_diag(
-                                sr.fs_qid,
-                                self.vm.asid,
-                                sr.fl_slot,
-                                (sr.ta_item_prod << 16) | sr.fs_item_prod,
-                                (d_ta << 16) | d_fs,
-                                (ta_st << 16) | (fs_st & 0xffff),
-                                1u64 << 62,
-                                fl_done,
-                                cmd.render.vdm_ctrl_stream_base,
-                                cmd.render.ppp_ctrl,
-                                cmd.render.render_flags,
-                            );
-                        }
                     }
                 }
 

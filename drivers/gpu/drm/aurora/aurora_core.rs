@@ -40,10 +40,6 @@ kernel::module_platform_driver! {
             default: 5000,
             description: "Hardware hang timeout in milliseconds",
         },
-        debug_mask: u32 {
-            default: 0,
-            description: "Debug trace bitmask (0=quiet)",
-        },
     },
 }
 

@@ -1305,41 +1305,6 @@ impl Uat {
         true
     }
 
-    /// Diagnostic readback of TTBAT slot `asid` and handoff `(cur_slot, unk2)`.
-    pub(crate) fn diag_slot_state(&self, asid: u32) -> (u64, u64, u32, u8) {
-        let (t0, t1) = if (asid as usize) < MAX_ASIDS && !self.ttbat_cpu.is_null() {
-            // SAFETY: `asid < MAX_ASIDS` inside `ttbat_cpu`.
-            unsafe {
-                let e = self.ttbat_cpu.add(asid as usize);
-                shim::flush_inval_range(e.cast::<u8>(), core::mem::size_of::<TtbatEntry>());
-                (
-                    u64::from_le(core::ptr::read_volatile(&raw const (*e).ttb0)),
-                    u64::from_le(core::ptr::read_volatile(&raw const (*e).ttb1)),
-                )
-            }
-        } else {
-            (0, 0)
-        };
-        let (hs, hu) = if !self.handoff_cpu.is_null() {
-            // SAFETY: valid handoff mapping.
-            unsafe {
-                shim::flush_inval_range(
-                    self.handoff_cpu.cast::<u8>(),
-                    core::mem::size_of::<UatHandoff>(),
-                );
-                (
-                    u32::from_le(core::ptr::read_volatile(
-                        &raw const (*self.handoff_cpu).cur_slot,
-                    )),
-                    core::ptr::read_volatile(&raw const (*self.handoff_cpu).unk2),
-                )
-            }
-        } else {
-            (0, 0)
-        };
-        (t0, t1, hs, hu)
-    }
-
     #[inline]
     pub(crate) fn tlbi_all(&self) {
         self.tlbi_count.fetch_add(1, Ordering::Relaxed);

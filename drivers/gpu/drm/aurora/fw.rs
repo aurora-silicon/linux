@@ -1015,7 +1015,6 @@ pub(crate) struct Firmware {
     sksm_shrink_work: AtomicU64,
     sksm_pb_token: AtomicU64,
     sksm_pblock_cpu: [AtomicU64; MAX_QIDS as usize],
-    last_m5_render_diag: [AtomicU64; 10],
 
     #[pin]
     init_store: Mutex<Option<OwnedInitData>>,
@@ -1170,7 +1169,6 @@ impl Firmware {
                 sksm_shrink_work: AtomicU64::new(0),
                 sksm_pb_token: AtomicU64::new(1),
                 sksm_pblock_cpu: [const { AtomicU64::new(0) }; MAX_QIDS as usize],
-                last_m5_render_diag: [const { AtomicU64::new(0) }; 10],
                 init_store <- new_mutex!(None),
                 classic_boot_graph <- new_mutex!(None),
                 classic_comp_pool <- new_mutex!(None),
@@ -2783,26 +2781,6 @@ impl Firmware {
         let (low, high) = if qid < 64 { (bit, 0u64) } else { (0u64, bit) };
 
         let _tx = self.sksm_tx.lock();
-        if !self.raw_dev.is_null() && configure && advance {
-            // SAFETY: `raw_dev` is valid for Firmware lifetime.
-            let dev: &kernel::device::Device =
-                unsafe { kernel::device::Device::from_raw(self.raw_dev) };
-            let core_pwr = if self.sgx_size > 0xe01004 {
-                // SAFETY: bounds checked above.
-                unsafe { core::ptr::read_volatile(self.sgx_base.add(0xe01000).cast::<u32>()) }
-            } else {
-                0
-            };
-            dev_dbg!(
-                dev,
-                "m5 compute kick qid={} prio={} tag={:#x} payload={:#x} core_pwr={:#x}\n",
-                qid,
-                prio,
-                tag,
-                payload,
-                core_pwr,
-            );
-        }
         // SAFETY: bounds checked above.
         unsafe {
             let gating_ptr = self.sgx_base.add(regs::SGX_G17_GATING_CTRL).cast::<u32>();
@@ -2888,87 +2866,6 @@ impl Firmware {
             shim::clean_range(st.cast::<u8>(), core::mem::size_of::<FwRingState>());
         }
         Ok(())
-    }
-
-    /// Diagnostic snapshot of M5 firmware/KSM/UAT/event state when a first kick stalls.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn log_m5_stall_diag(
-        &self,
-        qid: u32,
-        asid: u32,
-        fl_slot: u32,
-        item_prod: u32,
-        item_done: u32,
-        stamp: u32,
-        ke_ev: u64,
-        fl_done: u32,
-        cmd_base: u64,
-        cmd_end: u64,
-        cflags: u32,
-    ) {
-        if self.raw_dev.is_null() {
-            return;
-        }
-        // SAFETY: `raw_dev` is valid for Firmware lifetime.
-        let dev: &kernel::device::Device =
-            unsafe { kernel::device::Device::from_raw(self.raw_dev) };
-        let (ttb0, ttb1, ho_slot, ho_unk2) = self.uat.diag_slot_state(asid);
-        let priv_cpu = self.priv_cpu_ptr.load(Ordering::Acquire) as usize as *mut u8;
-        let (rec_st, rec_reason, prog) = if !priv_cpu.is_null() {
-            // SAFETY: `priv_cluster` is 0x180000 bytes; status_b sits at +0x340.
-            unsafe {
-                shim::flush_inval_range(priv_cpu.add(0x340 + 0x4aa0), 0x80);
-                (
-                    u32::from_le(core::ptr::read_volatile(
-                        priv_cpu.add(0x340 + 0x4ae0).cast::<u32>(),
-                    )),
-                    u32::from_le(core::ptr::read_volatile(
-                        priv_cpu.add(0x340 + 0x4aac).cast::<u32>(),
-                    )),
-                    u32::from_le(core::ptr::read_volatile(
-                        priv_cpu.add(0x340 + 0x4b00).cast::<u32>(),
-                    )),
-                )
-            }
-        } else {
-            (0, 0, 0)
-        };
-        let ev_st = self.event_state_ptr.load(Ordering::Acquire) as usize as *mut u8;
-        let (ev_cons, ev_prod) = if !ev_st.is_null() {
-            // SAFETY: valid device-lifetime event state (`consumer @ +0x00, producer @ +0x20`).
-            unsafe {
-                shim::flush_inval_range(ev_st, core::mem::size_of::<FwRingState>());
-                (
-                    u32::from_le(core::ptr::read_volatile(ev_st.cast::<u32>())),
-                    u32::from_le(core::ptr::read_volatile(ev_st.add(0x20).cast::<u32>())),
-                )
-            }
-        } else {
-            (0, 0)
-        };
-        let (pwr, ksm_run, ksm_hi, finfo, faddr) =
-            if !self.sgx_base.is_null() && self.sgx_size > 0xe01004 {
-                // SAFETY: bounds checked above.
-                unsafe {
-                    let p = core::ptr::read_volatile(self.sgx_base.add(0xe01000).cast::<u32>());
-                    if (p & 0xf) != 0 {
-                        let kr = core::ptr::read_volatile(self.sgx_base.add(0x21038).cast::<u64>());
-                        let kh = core::ptr::read_volatile(self.sgx_base.add(0x21040).cast::<u64>());
-                        let fi = core::ptr::read_volatile(self.sgx_base.add(0xd8c0).cast::<u64>());
-                        let fa = core::ptr::read_volatile(self.sgx_base.add(0xd8c8).cast::<u64>());
-                        (p, kr, kh, fi, fa)
-                    } else {
-                        (p, 0, 0, 0, 0)
-                    }
-                }
-            } else {
-                (0, 0, 0, 0, 0)
-            };
-        dev_info!(
-            dev,
-            "m5 stall diag qid={} asid={} fl={} item={}/{} stamp={:#x} rec={}/{} prog={:#x} ev={}/{} pwr={:#x} ksm_run={:#x}/{:#x} fi={:#x} fa={:#x} ttb=({:#x},{:#x}) ho=({:#x},{}) ke={:#x} fld={} cmd=({:#x}..{:#x},f={:#x})\n",
-            qid, asid, fl_slot, item_done, item_prod, stamp, rec_st, rec_reason, prog, ev_cons, ev_prod, pwr, ksm_run, ksm_hi, finfo, faddr, ttb0, ttb1, ho_slot, ho_unk2, ke_ev, fl_done, cmd_base, cmd_end, cflags,
-        );
     }
 
     /// Attach optional CLPC GPU demand context (owned by `AuroraPlatformData`).
@@ -4163,39 +4060,6 @@ impl Firmware {
         }
     }
 
-    pub(crate) fn note_m5_render_diag(
-        &self,
-        p: &kernel::uapi::drm_aurora_pkt_render,
-        usc_base: u64,
-    ) {
-        let geom = ((p.width_px as u64) << 48)
-            | ((p.height_px as u64) << 32)
-            | ((p.layers as u64) << 16)
-            | (p.samples as u64);
-        self.last_m5_render_diag[0].store(geom, Ordering::Relaxed);
-        self.last_m5_render_diag[1].store(p.render_flags as u64, Ordering::Relaxed);
-        self.last_m5_render_diag[2].store(p.vdm_ctrl_stream_base, Ordering::Relaxed);
-        self.last_m5_render_diag[3].store(
-            usc_base.wrapping_add((p.bg.usc_offset & !7) as u64),
-            Ordering::Relaxed,
-        );
-        self.last_m5_render_diag[4].store(
-            usc_base.wrapping_add((p.eot.usc_offset & !7) as u64),
-            Ordering::Relaxed,
-        );
-        self.last_m5_render_diag[5].store(p.isp_scissor_base, Ordering::Relaxed);
-        self.last_m5_render_diag[6].store(p.isp_dbias_base, Ordering::Relaxed);
-        self.last_m5_render_diag[7].store(p.zls_ctrl, Ordering::Relaxed);
-        let extra = u64::from(p.depth_base != 0)
-            | (u64::from(p.stencil_base != 0) << 1)
-            | ((p.utile_width_px as u64) << 8)
-            | ((p.utile_height_px as u64) << 16)
-            | ((p.sample_size_bytes as u64) << 24)
-            | ((p.sampler_count as u64) << 40);
-        self.last_m5_render_diag[8].store(extra, Ordering::Relaxed);
-        self.last_m5_render_diag[9].store(p.isp_oclqry_base, Ordering::Relaxed);
-    }
-
     pub(crate) fn log_kick_timeout(
         &self,
         site: &str,
@@ -4375,84 +4239,18 @@ impl Firmware {
                     // SAFETY: `raw_dev` is live for `Firmware` lifetime.
                     let dev: &kernel::device::Device =
                         unsafe { kernel::device::Device::from_raw(self.raw_dev) };
-                    if is_m5 {
-                        // SAFETY: `status_b + 0x4aa0..0x4ac0` lies inside `priv_cluster`.
-                        let (walked, slot_w, reason, detail, slot_mask) = unsafe {
-                            let sb = priv_cpu.add(0x340 + 0x4aa0);
-                            shim::flush_inval_range(sb, 64);
-                            (
-                                u32::from_le(core::ptr::read_volatile(sb.cast::<u32>())),
-                                u32::from_le(core::ptr::read_volatile(sb.add(0x08).cast::<u32>())),
-                                u32::from_le(core::ptr::read_volatile(sb.add(0x0c).cast::<u32>())),
-                                u64::from_le(core::ptr::read_volatile(sb.add(0x10).cast::<u64>())),
-                                u64::from_le(core::ptr::read_volatile(sb.add(0x18).cast::<u64>())),
-                            )
-                        };
-                        let (b0_i, b0_a, b1_i, b1_a) =
-                            if !self.sgx_base.is_null() && self.sgx_size > 0xd8d0 {
-                                // SAFETY: `sgx_base` covers `0xd800..0xd8d0` and firmware is halted in phase 1.
-                                unsafe {
-                                    let sel_ptr = self.sgx_base.add(0xd800).cast::<u64>();
-                                    let fi_ptr = self.sgx_base.add(0xd8c0).cast::<u64>();
-                                    let fa_ptr = self.sgx_base.add(0xd8c8).cast::<u64>();
-                                    let saved = core::ptr::read_volatile(sel_ptr);
-                                    core::ptr::write_volatile(sel_ptr, 0);
-                                    shim::dsb_sy();
-                                    let i0 = core::ptr::read_volatile(fi_ptr);
-                                    let a0 = core::ptr::read_volatile(fa_ptr);
-                                    core::ptr::write_volatile(sel_ptr, 1);
-                                    shim::dsb_sy();
-                                    let i1 = core::ptr::read_volatile(fi_ptr);
-                                    let a1 = core::ptr::read_volatile(fa_ptr);
-                                    core::ptr::write_volatile(sel_ptr, saved);
-                                    shim::dsb_sy();
-                                    (i0, a0, i1, a1)
-                                }
-                            } else {
-                                (0, 0, 0, 0)
-                            };
-                        let blamed_asid = if blamed_qid >= 0 && (blamed_qid as u32) < MAX_QIDS {
-                            self.slots.lock()[blamed_qid as usize]
-                                .as_ref()
-                                .map_or(u32::MAX, |e| e.asid)
-                        } else {
-                            u32::MAX
-                        };
-                        let geom = self.last_m5_render_diag[0].load(Ordering::Relaxed);
-                        dev_warn!(
-                            dev,
-                            "M5 HAL300 recovery gen={} blamed_qid={} blamed_asid={} asid={} unit={:#x} {} L{} rsn={} va={:#x} rec_rsn={} walked={} slot_word={:#x} slot_mask={:#x} detail={:#x} b0=[{:#x},{:#x}] b1=[{:#x},{:#x}]\n",
-                            fw_gen, blamed_qid, blamed_asid, fault_asid, fault_unit, fault_rw, fault_level, fault_reason, fault_va, reason, walked, slot_w, slot_mask, detail, b0_i, b0_a, b1_i, b1_a,
-                        );
-                        let extra = self.last_m5_render_diag[8].load(Ordering::Relaxed);
-                        dev_warn!(
-                            dev,
-                            "M5 last render: {}x{} L={} S={} ut={}x{} ssz={} smpl={} zs={} flags={:#x} vdm={:#x} bg={:#x} eot={:#x} scis={:#x} dbias={:#x} ocl={:#x} zls={:#x}\n",
-                            (geom >> 48) & 0xffff,
-                            (geom >> 32) & 0xffff,
-                            (geom >> 16) & 0xffff,
-                            geom & 0xffff,
-                            (extra >> 8) & 0xff,
-                            (extra >> 16) & 0xff,
-                            (extra >> 24) & 0xffff,
-                            (extra >> 40) & 0xffff,
-                            extra & 3,
-                            self.last_m5_render_diag[1].load(Ordering::Relaxed),
-                            self.last_m5_render_diag[2].load(Ordering::Relaxed),
-                            self.last_m5_render_diag[3].load(Ordering::Relaxed),
-                            self.last_m5_render_diag[4].load(Ordering::Relaxed),
-                            self.last_m5_render_diag[5].load(Ordering::Relaxed),
-                            self.last_m5_render_diag[6].load(Ordering::Relaxed),
-                            self.last_m5_render_diag[9].load(Ordering::Relaxed),
-                            self.last_m5_render_diag[7].load(Ordering::Relaxed),
-                        );
-                    } else {
-                        dev_warn!(
-                            dev,
-                            "G17P HAL200 recovery gen={} blamed_qid={} asid={} unit={:#x} {} L{} rsn={} va={:#x} fault_info={:#x}\n",
-                            fw_gen, blamed_qid, fault_asid, fault_unit, fault_rw, fault_level, fault_reason, fault_va, finfo,
-                        );
-                    }
+                    dev_warn!(
+                        dev,
+                        "recovery gen={} blamed_qid={} asid={} unit={:#x} {} L{} rsn={} va={:#x}\n",
+                        fw_gen,
+                        blamed_qid,
+                        fault_asid,
+                        fault_unit,
+                        fault_rw,
+                        fault_level,
+                        fault_reason,
+                        fault_va,
+                    );
                 }
 
                 /* Wait for any in-progress host kick publishers to drain out of rings/PointerBlocks
@@ -4467,23 +4265,9 @@ impl Firmware {
                 /* On SKSM (G17P HAL200 & M5 HAL300), publish PointerBlock[+0x50] = producer
                  * on all retained queues BEFORE acknowledging phase = 2 so firmware drops
                  * interrupted work instead of replaying it (G17P) or stalling in phase 2 (M5). */
-                let updated_pblocks = if !is_classic {
-                    self.publish_sksm_recovery_targets()
-                } else {
-                    0
-                };
-
-                /* Snapshot M5 progress word before acknowledging phase = 2. */
-                let prog_before = if is_m5 {
-                    // SAFETY: `status_b + 0x4b00` lies inside `priv_cluster`.
-                    unsafe {
-                        let p = priv_cpu.add(0x340 + 0x4b00);
-                        shim::flush_inval_range(p, 64);
-                        u32::from_le(core::ptr::read_volatile(p.cast::<u32>()))
-                    }
-                } else {
-                    0
-                };
+                if !is_classic {
+                    self.publish_sksm_recovery_targets();
+                }
 
                 /* Step 2: Complete the full firmware halt/cleanup/resume handshake
                  * (`phase 2 -> wait phase 3 -> phase 0`) BEFORE waking callers by
@@ -4522,66 +4306,11 @@ impl Firmware {
                         // SAFETY: `raw_dev` is live for `Firmware` lifetime.
                         let dev: &kernel::device::Device =
                             unsafe { kernel::device::Device::from_raw(self.raw_dev) };
-                        let (hrec, prog) = if is_m5 {
-                            // SAFETY: `status_b + 0x4af0..0x4b10` lies inside `priv_cluster`.
-                            unsafe {
-                                let p = priv_cpu.add(0x340 + 0x4af0);
-                                shim::flush_inval_range(p, 64);
-                                (
-                                    u32::from_le(core::ptr::read_volatile(p.cast::<u32>())),
-                                    u32::from_le(core::ptr::read_volatile(
-                                        p.add(0x10).cast::<u32>(),
-                                    )),
-                                )
-                            }
-                        } else {
-                            (0, 0)
-                        };
-                        let (pb_done, pb_read, pb_prod, pb_tgt) = if !is_classic
-                            && blamed_qid >= 0
-                            && (blamed_qid as u32) < MAX_QIDS
-                        {
-                            let pb = self.sksm_pblock_cpu[blamed_qid as usize]
-                                .load(Ordering::Acquire)
-                                as usize as *mut u8;
-                            if !pb.is_null() {
-                                shim::flush_inval_range(pb, 0x80);
-                                // SAFETY: `pb` points to a retained 0x80-byte coherent PointerBlock.
-                                unsafe {
-                                    (
-                                        u32::from_le(core::ptr::read_volatile(pb.cast::<u32>())),
-                                        u32::from_le(core::ptr::read_volatile(
-                                            pb.add(0x30).cast::<u32>(),
-                                        )),
-                                        u32::from_le(core::ptr::read_volatile(
-                                            pb.add(0x40).cast::<u32>(),
-                                        )),
-                                        u32::from_le(core::ptr::read_volatile(
-                                            pb.add(0x50).cast::<u32>(),
-                                        )),
-                                    )
-                                }
-                            } else {
-                                (u32::MAX, u32::MAX, u32::MAX, u32::MAX)
-                            }
-                        } else {
-                            (0, 0, 0, 0)
-                        };
                         dev_err!(
                             dev,
-                            "{} GPU recovery timed out waiting for phase 3 (phase={} host_rec={} prog={:#x}->{:#x} kicks={} pblocks={} blamed={} pb=[done={} rd={} prod={} tgt={}])\n",
+                            "{} GPU recovery timed out waiting for phase 3 (phase={})\n",
                             kind,
                             cur,
-                            hrec,
-                            prog_before,
-                            prog,
-                            self.kick_in_flight.load(Ordering::Acquire),
-                            updated_pblocks,
-                            blamed_qid,
-                            pb_done,
-                            pb_read,
-                            pb_prod,
-                            pb_tgt,
                         );
                     }
                     /* Firmware failed to finish recovery: mark unhealthy and abort all slots. */
