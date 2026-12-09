@@ -90,6 +90,12 @@ static inline bool dcp_ind_confirmed(const struct dcp_indicator *ind,
 	return ind->state == DCP_IND_LIT && dcp_ind_same_presentation(ind->request, request);
 }
 
+static inline bool dcp_ind_capture_visible(const struct dcp_indicator *ind,
+					   unsigned int active, unsigned int bit)
+{
+	return ind->state == DCP_IND_LIT && (active & ind->request.mask & bit);
+}
+
 /* Only the confirmed mix can add a new owner. A refusal changes no owners. */
 static inline bool dcp_ind_capture_admit(const struct dcp_indicator *ind,
 					struct dcp_ind_presentation request,
