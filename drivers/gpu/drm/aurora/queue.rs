@@ -27,12 +27,13 @@ use crate::driver::AuroraDrmDevice;
 use crate::fence::{StampSlot, TimestampWrite};
 use crate::file::{AuroraFile, FileQuota, QuotaClaim, QuotaKind};
 use crate::fw::{
-    ClassicCompPipe, Firmware, FwObj, PooledGraph, CL_FW_STAMP_OFF, CL_NOTIFIER_OFF, CL_QINFO_OFF,
-    CL_QSTATE_OFF, CL_RING_OFF, CL_R_FS_FW_STAMP_OFF, CL_R_FS_NOTIFIER_OFF, CL_R_FS_QINFO_OFF,
-    CL_R_FS_QSTATE_OFF, CL_R_FS_RING_OFF, CL_R_FS_USER_STAMP_OFF, CL_R_TA_FW_STAMP_OFF,
-    CL_R_TA_NOTIFIER_OFF, CL_R_TA_QINFO_OFF, CL_R_TA_QSTATE_OFF, CL_R_TA_RING_OFF,
-    CL_R_TA_USER_STAMP_OFF, CL_R_THRESHOLD_OFF, CL_R_WORK_SLOT_STRIDE, CL_THRESHOLD_OFF,
-    CL_USER_STAMP_OFF, CL_WORK_SLOTS, CL_WORK_SLOT_STRIDE, SKSM_GRAPH_IDLE_SHRINK,
+    ClassicCompPipe, Firmware, FwObj, PooledGraph, SubmitRing, CL_FW_STAMP_OFF, CL_NOTIFIER_OFF,
+    CL_QINFO_OFF, CL_QSTATE_OFF, CL_RING_OFF, CL_R_FS_FW_STAMP_OFF, CL_R_FS_NOTIFIER_OFF,
+    CL_R_FS_QINFO_OFF, CL_R_FS_QSTATE_OFF, CL_R_FS_RING_OFF, CL_R_FS_USER_STAMP_OFF,
+    CL_R_TA_FW_STAMP_OFF, CL_R_TA_NOTIFIER_OFF, CL_R_TA_QINFO_OFF, CL_R_TA_QSTATE_OFF,
+    CL_R_TA_RING_OFF, CL_R_TA_USER_STAMP_OFF, CL_R_THRESHOLD_OFF, CL_R_WORK_SLOT_STRIDE,
+    CL_THRESHOLD_OFF, CL_USER_STAMP_OFF, CL_WORK_SLOTS, CL_WORK_SLOT_STRIDE,
+    SKSM_GRAPH_IDLE_SHRINK,
 };
 use crate::gem::{self, AuroraBo};
 use crate::resources::{self, ComputePolicy, PoolGeometry};
@@ -946,6 +947,9 @@ pub(crate) struct SksmComputeGraph {
     wn_active_mask: u64,
     wn_stamp: [u64; SKSM_WN_SLOTS],
     m5_installed: bool,
+    /// The item producer an M5 install was published up to, until firmware consumed it
+    /// (`Queue::install_m5_compute`, `Queue::install_m5_render`).
+    m5_install_end: Option<u32>,
     /// Whether the next kick names this QID's previous kick as its parent.
     kick_parent: KickParent,
     kill_cookie: u64,
@@ -1097,20 +1101,49 @@ fn reclaim_sksm_wns(
     }
 }
 
-/// Allocate the next monotonic SKSM `WorkNode` word (`0x40, 0x41, ..., 0x7e, 0x80, ...`,
+/// A `WorkNode` index claimed in its VM for one kick (`alloc_sksm_wn`), before the kick gate. It
+/// goes back on drop unless the kick, having committed its stamp, records it in its graph (`keep`).
+struct WnClaim<'a> {
+    vm: &'a Vm,
+    idx: usize,
+    word: u32,
+}
+
+impl WnClaim<'_> {
+    /// Record the claim in the graph's mask, to be reclaimed once `stamp` retired.
+    fn keep(
+        self,
+        active_mask: &mut u64,
+        stamps: &mut [u64; SKSM_WN_SLOTS],
+        stamp: u64,
+    ) -> (u32, usize) {
+        *active_mask |= 1u64 << self.idx;
+        stamps[self.idx] = stamp;
+        let claimed = (self.word, self.idx);
+        core::mem::forget(self);
+        claimed
+    }
+}
+
+impl Drop for WnClaim<'_> {
+    fn drop(&mut self) {
+        self.vm.release_sksm_wn(self.idx);
+    }
+}
+
+/// Claim the next monotonic SKSM `WorkNode` word (`0x40, 0x41, ..., 0x7e, 0x80, ...`,
 /// skipping `idx == 63`) that is unused across all queues sharing `vm`'s ASID.
 #[allow(clippy::too_many_arguments)]
-fn alloc_sksm_wn(
+fn alloc_sksm_wn<'a>(
     fw: &Firmware,
-    vm: &Vm,
+    vm: &'a Vm,
     stamp_slot: &StampSlot,
     ctx_cpu: *mut u8,
     wn_next: &mut u32,
     active_mask: &mut u64,
     stamps: &mut [u64; SKSM_WN_SLOTS],
-    stamp_val: u64,
     min_comp: u32,
-) -> Result<(u32, usize)> {
+) -> Result<WnClaim<'a>> {
     reclaim_sksm_wns(
         ctx_cpu,
         vm,
@@ -1129,9 +1162,7 @@ fn alloc_sksm_wn(
                 continue;
             }
             if vm.try_claim_sksm_wn(idx) {
-                *active_mask |= 1u64 << idx;
-                stamps[idx] = stamp_val;
-                return Ok((word, idx));
+                return Ok(WnClaim { vm, idx, word });
             }
         }
         if !fw.is_healthy() {
@@ -1590,6 +1621,7 @@ impl SksmComputeGraph {
             wn_active_mask: 0,
             wn_stamp: [0; SKSM_WN_SLOTS],
             m5_installed: false,
+            m5_install_end: None,
             kick_parent: KickParent::none(),
             kill_cookie: 0,
             quarantine_rgen: 0,
@@ -1913,6 +1945,9 @@ pub(crate) struct SksmRenderGraph {
     wn_active_mask: u64,
     wn_stamp: [u64; SKSM_WN_SLOTS],
     m5_installed: bool,
+    /// The item producer an M5 install was published up to, until firmware consumed it
+    /// (`Queue::install_m5_compute`, `Queue::install_m5_render`).
+    m5_install_end: Option<(u32, u32)>,
     aux_fb_dirty: [bool; SKSM_RENDER_SLOTS],
     kill_cookie: u64,
     quarantine_rgen: u64,
@@ -2588,6 +2623,7 @@ impl SksmRenderGraph {
                 wn_active_mask: 0,
                 wn_stamp: [0; SKSM_WN_SLOTS],
                 m5_installed: false,
+                m5_install_end: None,
                 aux_fb_dirty: [true; SKSM_RENDER_SLOTS],
                 kill_cookie: 0,
                 quarantine_rgen: 0,
@@ -3090,6 +3126,239 @@ impl Queue {
         }
     }
 
+    /// M5: install this queue's compute channel, or configure it again after a GPU recovery or
+    /// an owner change, before its next kick. The configuration is published inside the kick gate
+    /// and the item producer it ends at is recorded; firmware consuming it is waited for outside
+    /// the gate, bounded like every wait on the queue's own work. A timeout keeps the recorded
+    /// end, so a later kick waits for that install instead of publishing a second one (stock
+    /// g17/queue/compute.rs:3816-3856, `install_m5`, which records `m5_install` and retries).
+    /// False: a GPU recovery ran meanwhile, and the kick prepares again.
+    fn install_m5_compute(
+        &self,
+        sc: &mut SksmComputeGraph,
+        rgen: u64,
+        wait_ms: u32,
+    ) -> Result<bool> {
+        let prio = SKSM_COMPUTE_PRIORITY;
+        loop {
+            if let Some(end) = sc.m5_install_end {
+                let mut done = false;
+                for _ in 0..wait_ms {
+                    if sc.read_item_done() == end {
+                        done = true;
+                        break;
+                    }
+                    if self.fw.reset_generation() != rgen {
+                        sc.m5_install_end = None;
+                        return Ok(false);
+                    }
+                    if !self.fw.is_healthy() {
+                        return Err(EIO);
+                    }
+                    fsleep(Delta::from_millis(1));
+                }
+                if !done {
+                    self.fw.log_kick_timeout(
+                        "m5_comp_install",
+                        self.qid,
+                        self.vm.asid,
+                        self.stamp_slot.in_flight() as u32,
+                        wait_ms,
+                    );
+                    return Err(ETIMEDOUT);
+                }
+                sc.m5_install_end = None;
+                sc.m5_installed = true;
+            }
+            if !sc.is_m5 || (sc.m5_installed && !sc.needs_reconfig) {
+                return Ok(true);
+            }
+            let mut room = self
+                .fw
+                .reserve_room(SubmitRing::Sksm(usize::from(prio) * 3 + 2), 1)?;
+            let _gate = self.fw.enter_kick_gate()?;
+            if self.fw.reset_generation() != rgen {
+                return Ok(false);
+            }
+            let reconfig = sc.m5_installed;
+            let cfg_va = sc.records.gpu_va;
+            // SAFETY: `records.cpu` covers `0xc0` bytes.
+            unsafe {
+                let cfg = core::slice::from_raw_parts_mut(sc.records.cpu, 0xc0);
+                cmd::encode_sksm_queue_config(
+                    cfg,
+                    sc.kick_gva,
+                    sc.kick_ring.gpu_va,
+                    self.qid,
+                    !reconfig,
+                    prio,
+                    2, /* Compute */
+                    2, /* policy */
+                    self.vm.asid,
+                    0,
+                    u64::MAX,
+                    u32::MAX,
+                    sc.ctx_state.gpu_va,
+                    self.qid,
+                    true,
+                    1,
+                    0,
+                    u64::MAX,
+                    u32::MAX,
+                    u32::MAX,
+                    None,
+                    true,
+                );
+            }
+            sc.records.clean_range(0, 0xc0);
+            sc.append_item(cfg_va);
+            sc.publish_item_prod();
+            self.fw.submit_sksm_work_slot(
+                &mut room,
+                sc.graph.gpu_va,
+                self.qid,
+                sc.item_prod as u16,
+                !reconfig,
+            );
+            let _ = self
+                .fw
+                .sksm_submit_m5_compute(self.qid, sc.kick_gva, prio, !reconfig, false);
+            self.fw.published_or_lost(
+                self.fw.ring_sksm_mailbox_doorbell(2, prio),
+                "M5 compute install doorbell refused",
+            );
+            sc.needs_reconfig = false;
+            sc.m5_install_end = Some(sc.item_prod);
+        }
+    }
+
+    /// M5: install this queue's render pair, or configure it again, as `install_m5_compute` does
+    /// for compute: published inside the kick gate, its end recorded, and waited for outside it.
+    fn install_m5_render(&self, sr: &mut SksmRenderGraph, rgen: u64, wait_ms: u32) -> Result<bool> {
+        let prio: u8 = 2;
+        loop {
+            if let Some(end) = sr.m5_install_end {
+                let mut done = false;
+                for _ in 0..wait_ms {
+                    if sr.read_pair_done() == end {
+                        done = true;
+                        break;
+                    }
+                    if self.fw.reset_generation() != rgen {
+                        sr.m5_install_end = None;
+                        return Ok(false);
+                    }
+                    if !self.fw.is_healthy() {
+                        return Err(EIO);
+                    }
+                    fsleep(Delta::from_millis(1));
+                }
+                if !done {
+                    self.fw.log_kick_timeout(
+                        "m5_rend_install",
+                        sr.fs_qid,
+                        self.vm.asid,
+                        self.render_stamp_slot.in_flight() as u32,
+                        wait_ms,
+                    );
+                    return Err(ETIMEDOUT);
+                }
+                sr.m5_install_end = None;
+                sr.m5_installed = true;
+            }
+            if !sr.is_m5 || (sr.m5_installed && !sr.needs_reconfig) {
+                return Ok(true);
+            }
+            let mut room = self
+                .fw
+                .reserve_room(SubmitRing::Sksm(usize::from(prio) * 3 + 2), 2)?;
+            let _gate = self.fw.enter_kick_gate()?;
+            if self.fw.reset_generation() != rgen {
+                return Ok(false);
+            }
+            let reconfig = sr.m5_installed;
+            let ta_cfg_va = sr.records.gpu_va;
+            let fs_cfg_va = sr.records.gpu_va + 0x100;
+            let seed_ts = self.fw.qid_last_ts(sr.ta_qid);
+            let init_seed = seed_ts | ((seed_ts & 0xff) << 40);
+            let scheduler_va = sr.ctx_state.gpu_va;
+            let pb_va = sr.pb_graph.gpu_va;
+            // SAFETY: `records.cpu` covers `0x200` bytes.
+            unsafe {
+                let ta_cfg = core::slice::from_raw_parts_mut(sr.records.cpu, 0xc0);
+                cmd::encode_sksm_queue_config(
+                    ta_cfg,
+                    sr.ta_kick_gva,
+                    sr.ta_kick_ring.gpu_va,
+                    sr.ta_qid,
+                    !reconfig,
+                    prio,
+                    0, /* TA */
+                    2, /* policy */
+                    self.vm.asid,
+                    sr.fl_ctrl.gpu_va,
+                    sr.fl_gen,
+                    sr.fl_slot,
+                    scheduler_va,
+                    sr.ta_qid,
+                    true,
+                    1,
+                    pb_va,
+                    sr.pb_token,
+                    sr.pb_slot,
+                    sr.pb_slot, /* M5 puts pb_slot in fragment_qid */
+                    Some(init_seed),
+                    true,
+                );
+                let fs_cfg = core::slice::from_raw_parts_mut(sr.records.cpu.add(0x100), 0xc0);
+                cmd::encode_sksm_queue_config(
+                    fs_cfg,
+                    sr.fs_kick_gva,
+                    sr.fs_kick_ring.gpu_va,
+                    sr.fs_qid,
+                    !reconfig,
+                    prio,
+                    1, /* FS */
+                    2, /* policy */
+                    self.vm.asid,
+                    sr.fl_ctrl.gpu_va,
+                    sr.fl_gen,
+                    sr.fl_slot,
+                    scheduler_va,
+                    sr.ta_qid,
+                    true,
+                    1,
+                    0,
+                    u64::MAX,
+                    u32::MAX,
+                    u32::MAX,
+                    Some(init_seed),
+                    true,
+                );
+            }
+            sr.records.clean_range(0, 0x200);
+            sr.append_ta_item(ta_cfg_va);
+            sr.append_fs_item(fs_cfg_va);
+            sr.publish_item_prods();
+            self.fw.submit_sksm_work_pair_m5(
+                &mut room,
+                sr.fs_qva,
+                sr.fs_qid,
+                sr.fs_item_prod as u16,
+                sr.ta_qva,
+                sr.ta_qid,
+                sr.ta_item_prod as u16,
+                !reconfig,
+            );
+            self.fw.published_or_lost(
+                self.fw.ring_sksm_mailbox_doorbell(2, prio),
+                "M5 render install doorbell refused",
+            );
+            sr.needs_reconfig = false;
+            sr.m5_install_end = Some((sr.ta_item_prod, sr.fs_item_prod));
+        }
+    }
+
     /// Transactional kick: validate all syncs and decode up to 32 packets BEFORE
     /// mutating ring consumer or touching hardware.
     pub(crate) fn kick(
@@ -3289,161 +3558,283 @@ impl Queue {
         let is_g15_abi = self.spec.is_classic_g15();
 
         for cmd in cmds.iter() {
-            if !self.fw.is_healthy() {
-                self.stamp_slot.abort_all(EIO);
-                self.render_stamp_slot.abort_all(EIO);
-                if self.spec.is_classic() {
-                    self.vm.abort_classic_render_slot(EIO);
-                }
-                return Err(EIO);
-            }
-            if self.vm.is_faulted() {
-                return Err(EIO);
-            }
-            let is_compute =
-                cmd.pkt_type == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
-            /* An SKSM render's target layout, computed once by the pre-check below. */
-            let mut render_layout: Option<SksmTargetLayout> = None;
-
-            /* Pre-validate Classic render geometry & ensure per-VM render/compute backing before backpressure */
-            let mut classic_render = None;
-            if self.spec.is_classic() {
-                if is_compute {
-                    if g.classic_comp.is_none() {
-                        return Err(ENODEV);
+            /* Prepared again from the start if a GPU recovery runs before the kick gate. */
+            let fence = 'retry: loop {
+                let prep_rgen = self.fw.reset_generation();
+                if !self.fw.is_healthy() {
+                    self.stamp_slot.abort_all(EIO);
+                    self.render_stamp_slot.abort_all(EIO);
+                    if self.spec.is_classic() {
+                        self.vm.abort_classic_render_slot(EIO);
                     }
-                    self.vm.ensure_classic_compute_mapped(ddev, &self.fw)?;
-                } else {
-                    let probe_geo =
-                        ClassicGeometry::new(&cmd.render, 0, self.num_clusters, self.spec.gpu_gen);
-                    if probe_geo.tpc_bytes > CLASSIC_TPC_BYTES as u64
-                        || probe_geo.tilemap_bytes > CLASSIC_TILEMAP_BYTES as u64
-                    {
-                        /* A pass slot's tile map and TPC are fixed (`vm.rs`): report the one
-                         * the target does not fit. */
-                        let (need, avail) =
-                            if probe_geo.tilemap_bytes > CLASSIC_TILEMAP_BYTES as u64 {
-                                (probe_geo.tilemap_bytes, CLASSIC_TILEMAP_BYTES as u64)
-                            } else {
-                                (probe_geo.tpc_bytes, CLASSIC_TPC_BYTES as u64)
-                            };
+                    return Err(EIO);
+                }
+                if self.vm.is_faulted() {
+                    return Err(EIO);
+                }
+                let is_compute =
+                    cmd.pkt_type == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
+                /* An SKSM render's target layout, computed once by the pre-check below. */
+                let mut render_layout: Option<SksmTargetLayout> = None;
+
+                /* Pre-validate Classic render geometry & ensure per-VM render/compute backing before backpressure */
+                let mut classic_render = None;
+                if self.spec.is_classic() {
+                    if is_compute {
+                        if g.classic_comp.is_none() {
+                            return Err(ENODEV);
+                        }
+                        self.vm.ensure_classic_compute_mapped(ddev, &self.fw)?;
+                    } else {
+                        let probe_geo = ClassicGeometry::new(
+                            &cmd.render,
+                            0,
+                            self.num_clusters,
+                            self.spec.gpu_gen,
+                        );
+                        if probe_geo.tpc_bytes > CLASSIC_TPC_BYTES as u64
+                            || probe_geo.tilemap_bytes > CLASSIC_TILEMAP_BYTES as u64
+                        {
+                            /* A pass slot's tile map and TPC are fixed (`vm.rs`): report the one
+                             * the target does not fit. */
+                            let (need, avail) =
+                                if probe_geo.tilemap_bytes > CLASSIC_TILEMAP_BYTES as u64 {
+                                    (probe_geo.tilemap_bytes, CLASSIC_TILEMAP_BYTES as u64)
+                                } else {
+                                    (probe_geo.tpc_bytes, CLASSIC_TPC_BYTES as u64)
+                                };
+                            self.fw.warn_render_target(
+                                E2BIG,
+                                &cmd.render,
+                                &shim::RenderTargetBytes {
+                                    tilemap: probe_geo.tilemap_bytes,
+                                    record: probe_geo.tilemap_bytes,
+                                    tpc: probe_geo.tpc_bytes,
+                                    need,
+                                    avail,
+                                },
+                            );
+                            return Err(E2BIG);
+                        }
+                        /* The pair's pass slot is free from here to the publish. */
+                        classic_render =
+                            Some(self.vm.lock_classic_render(ddev, &self.fw, wait_ms)?);
+                    }
+                } else if !is_compute {
+                    /* Back the target before pushing fences or entering the kick gate: take the
+                     * render graph and grow its records and TPC object if they do not hold it. */
+                    let layout = SksmTargetLayout::new(&cmd.render, self.num_clusters);
+                    if g.sksm_render.is_none() {
+                        let claim = self.quota.claim(QuotaKind::SksmRenderGraph)?;
+                        g.sksm_render = Some(SksmRenderGraph::checkout_or_create(
+                            ddev,
+                            self.fw.clone(),
+                            &self.vm,
+                            self.spec,
+                            &self.render_stamp_slot,
+                        )?);
+                        g.sksm_render_claim = Some(claim);
+                    }
+                    let sr: &mut SksmRenderGraph = &mut **g.sksm_render.as_mut().ok_or(ENODEV)?;
+                    if let Err(r) = sr.ensure_targets(ddev, &self.vm, &layout) {
                         self.fw.warn_render_target(
-                            E2BIG,
+                            r.err,
                             &cmd.render,
                             &shim::RenderTargetBytes {
-                                tilemap: probe_geo.tilemap_bytes,
-                                record: probe_geo.tilemap_bytes,
-                                tpc: probe_geo.tpc_bytes,
-                                need,
-                                avail,
+                                tilemap: layout.tilemap,
+                                record: layout.record,
+                                tpc: layout.tpc,
+                                need: r.need,
+                                avail: r.avail,
                             },
                         );
-                        return Err(E2BIG);
+                        return Err(r.err);
                     }
-                    /* The pair's pass slot is free from here to the publish. */
-                    classic_render = Some(self.vm.lock_classic_render(ddev, &self.fw, wait_ms)?);
+                    render_layout = Some(layout);
                 }
-            } else if !is_compute {
-                /* Back the target before pushing fences or entering the kick gate: take the
-                 * render graph and grow its records and TPC object if they do not hold it. */
-                let layout = SksmTargetLayout::new(&cmd.render, self.num_clusters);
-                if g.sksm_render.is_none() {
-                    let claim = self.quota.claim(QuotaKind::SksmRenderGraph)?;
-                    g.sksm_render = Some(SksmRenderGraph::checkout_or_create(
-                        ddev,
-                        self.fw.clone(),
-                        &self.vm,
-                        self.spec,
-                        &self.render_stamp_slot,
-                    )?);
-                    g.sksm_render_claim = Some(claim);
-                }
-                let sr: &mut SksmRenderGraph = &mut **g.sksm_render.as_mut().ok_or(ENODEV)?;
-                if let Err(r) = sr.ensure_targets(ddev, &self.vm, &layout) {
-                    self.fw.warn_render_target(
-                        r.err,
-                        &cmd.render,
-                        &shim::RenderTargetBytes {
-                            tilemap: layout.tilemap,
-                            record: layout.record,
-                            tpc: layout.tpc,
-                            need: r.need,
-                            avail: r.avail,
-                        },
-                    );
-                    return Err(r.err);
-                }
-                render_layout = Some(layout);
-            }
 
-            /* Backpressure (run BEFORE enter_kick_gate so blocked waits never hold kick_in_flight
-             * across firmware recovery). A Classic render waited for its pass slot above. */
-            if !self.spec.is_classic() || is_compute {
-                let (slot_ref, cap): (&StampSlot, usize) = if self.spec.is_classic() {
-                    (&self.stamp_slot, CL_WORK_SLOTS.saturating_sub(1).max(1))
-                } else if is_compute {
-                    (&self.stamp_slot, SKSM_COMP_SLOTS.saturating_sub(1).max(1))
-                } else {
-                    (
-                        &self.render_stamp_slot,
-                        SKSM_RENDER_SLOTS.saturating_sub(1).max(1),
-                    )
-                };
-                while slot_ref.in_flight() >= cap {
-                    if !self.fw.is_healthy() {
-                        self.stamp_slot.abort_all(EIO);
-                        self.render_stamp_slot.abort_all(EIO);
-                        if self.spec.is_classic() {
-                            self.vm.abort_classic_render_slot(EIO);
-                        }
-                        return Err(EIO);
-                    }
-                    if let Some(old_f) = slot_ref.oldest_pending() {
-                        // SAFETY: `old_f.raw()` is a live referenced `struct dma_fence`.
-                        let ret = unsafe {
-                            bindings::dma_fence_wait_timeout(
-                                old_f.raw(),
-                                true,
-                                bindings::__msecs_to_jiffies(wait_ms) as isize,
-                            )
-                        };
-                        if ret <= 0 {
-                            if ret == 0 {
-                                self.fw.log_kick_timeout(
-                                    "backpressure",
-                                    self.qid,
-                                    self.vm.asid,
-                                    slot_ref.in_flight() as u32,
-                                    wait_ms,
-                                );
-                            }
-                            return Err(if ret < 0 {
-                                Error::from_errno(ret as i32)
-                            } else {
-                                ETIMEDOUT
-                            });
-                        }
+                /* Backpressure (run BEFORE enter_kick_gate so blocked waits never hold kick_in_flight
+                 * across firmware recovery). A Classic render waited for its pass slot above. */
+                if !self.spec.is_classic() || is_compute {
+                    let (slot_ref, cap): (&StampSlot, usize) = if self.spec.is_classic() {
+                        (&self.stamp_slot, CL_WORK_SLOTS.saturating_sub(1).max(1))
+                    } else if is_compute {
+                        (&self.stamp_slot, SKSM_COMP_SLOTS.saturating_sub(1).max(1))
                     } else {
-                        break;
-                    }
-                }
-            }
-
-            /* A compute plan larger than this queue's M5 pool replaces the pool's backing, so
-             * every compute kick of the queue must retire first (stock `begin_growth` waits
-             * for an idle queue). Wait here, before the kick gate, like every other host wait. */
-            if is_compute && cmd.has_resources {
-                let held = g.sksm_compute.as_ref().map_or(0, |sc| sc.pool_blocks());
-                if held < cmd.compute_plan.geometry.blocks {
-                    while self.stamp_slot.in_flight() > 0 {
+                        (
+                            &self.render_stamp_slot,
+                            SKSM_RENDER_SLOTS.saturating_sub(1).max(1),
+                        )
+                    };
+                    while slot_ref.in_flight() >= cap {
                         if !self.fw.is_healthy() {
                             self.stamp_slot.abort_all(EIO);
                             self.render_stamp_slot.abort_all(EIO);
+                            if self.spec.is_classic() {
+                                self.vm.abort_classic_render_slot(EIO);
+                            }
                             return Err(EIO);
                         }
-                        let Some(cf) = self.stamp_slot.latest_pending() else {
+                        if let Some(old_f) = slot_ref.oldest_pending() {
+                            // SAFETY: `old_f.raw()` is a live referenced `struct dma_fence`.
+                            let ret = unsafe {
+                                bindings::dma_fence_wait_timeout(
+                                    old_f.raw(),
+                                    true,
+                                    bindings::__msecs_to_jiffies(wait_ms) as isize,
+                                )
+                            };
+                            if ret <= 0 {
+                                if ret == 0 {
+                                    self.fw.log_kick_timeout(
+                                        "backpressure",
+                                        self.qid,
+                                        self.vm.asid,
+                                        slot_ref.in_flight() as u32,
+                                        wait_ms,
+                                    );
+                                }
+                                return Err(if ret < 0 {
+                                    Error::from_errno(ret as i32)
+                                } else {
+                                    ETIMEDOUT
+                                });
+                            }
+                        } else {
                             break;
-                        };
+                        }
+                    }
+                }
+
+                /* A compute plan larger than this queue's M5 pool replaces the pool's backing, so
+                 * every compute kick of the queue must retire first (stock `begin_growth` waits
+                 * for an idle queue). Wait here, before the kick gate, like every other host wait. */
+                if is_compute && cmd.has_resources {
+                    let held = g.sksm_compute.as_ref().map_or(0, |sc| sc.pool_blocks());
+                    if held < cmd.compute_plan.geometry.blocks {
+                        while self.stamp_slot.in_flight() > 0 {
+                            if !self.fw.is_healthy() {
+                                self.stamp_slot.abort_all(EIO);
+                                self.render_stamp_slot.abort_all(EIO);
+                                return Err(EIO);
+                            }
+                            let Some(cf) = self.stamp_slot.latest_pending() else {
+                                break;
+                            };
+                            // SAFETY: `cf.raw()` is a live referenced `struct dma_fence`.
+                            let ret = unsafe {
+                                bindings::dma_fence_wait_timeout(
+                                    cf.raw(),
+                                    true,
+                                    bindings::__msecs_to_jiffies(wait_ms) as isize,
+                                )
+                            };
+                            if ret <= 0 {
+                                if ret == 0 {
+                                    self.fw.log_kick_timeout(
+                                        "m5_comp_pool_grow",
+                                        self.qid,
+                                        self.vm.asid,
+                                        self.stamp_slot.in_flight() as u32,
+                                        wait_ms,
+                                    );
+                                }
+                                return Err(if ret < 0 {
+                                    Error::from_errno(ret as i32)
+                                } else {
+                                    ETIMEDOUT
+                                });
+                            }
+                        }
+                    }
+                }
+
+                /* Host-published timestamp barrier (SKSM): when an earlier render or compute kick
+                 * carries host-written retirement timestamps (e.g. query pools or stamped VkEvents)
+                 * that have not yet retired, wait for its completion fence BEFORE entering the kick
+                 * gate so `TimestampWrite::write_hardirq()` has written and cleaned the timestamp
+                 * memory before a dependent compute dispatch (such as a GPU VkEvent poll) reads it. */
+                if !self.spec.is_classic() && is_compute {
+                    if g.pending_render_ts {
+                        if self.render_stamp_slot.in_flight() == 0 {
+                            g.pending_render_ts = false;
+                        } else if cmd.compute.prior_render != 0 {
+                            if let Some(rf) = self.render_stamp_slot.latest_pending() {
+                                // SAFETY: `rf.raw()` is a live referenced `struct dma_fence`.
+                                let ret = unsafe {
+                                    bindings::dma_fence_wait_timeout(
+                                        rf.raw(),
+                                        true,
+                                        bindings::__msecs_to_jiffies(wait_ms) as isize,
+                                    )
+                                };
+                                if ret <= 0 {
+                                    if ret == 0 {
+                                        self.fw.log_kick_timeout(
+                                            "ts_render_wait",
+                                            self.qid,
+                                            self.vm.asid,
+                                            self.render_stamp_slot.in_flight() as u32,
+                                            wait_ms,
+                                        );
+                                    }
+                                    return Err(if ret < 0 {
+                                        Error::from_errno(ret as i32)
+                                    } else {
+                                        ETIMEDOUT
+                                    });
+                                }
+                            }
+                            if self.render_stamp_slot.in_flight() == 0 {
+                                g.pending_render_ts = false;
+                            }
+                        }
+                    }
+                    if g.pending_comp_ts {
+                        if self.stamp_slot.in_flight() == 0 {
+                            g.pending_comp_ts = false;
+                        } else if cmd.compute.prior_compute != 0 {
+                            if let Some(cf) = self.stamp_slot.latest_pending() {
+                                // SAFETY: `cf.raw()` is a live referenced `struct dma_fence`.
+                                let ret = unsafe {
+                                    bindings::dma_fence_wait_timeout(
+                                        cf.raw(),
+                                        true,
+                                        bindings::__msecs_to_jiffies(wait_ms) as isize,
+                                    )
+                                };
+                                if ret <= 0 {
+                                    if ret == 0 {
+                                        self.fw.log_kick_timeout(
+                                            "ts_comp_wait",
+                                            self.qid,
+                                            self.vm.asid,
+                                            self.stamp_slot.in_flight() as u32,
+                                            wait_ms,
+                                        );
+                                    }
+                                    return Err(if ret < 0 {
+                                        Error::from_errno(ret as i32)
+                                    } else {
+                                        ETIMEDOUT
+                                    });
+                                }
+                            }
+                            if self.stamp_slot.in_flight() == 0 {
+                                g.pending_comp_ts = false;
+                            }
+                        }
+                    }
+                } else if self.spec.is_m5_family()
+                    && (cmd.render.ta_prior_compute != 0 || cmd.render.frag_prior_compute != 0)
+                    && self.stamp_slot.in_flight() > 0
+                    && !g.last_comp_visible
+                {
+                    /* On M5 (HAL300), a firmware KickEntry dependency on an in-flight compute kick
+                     * is only coherent when the producer compute kick carried VISIBLE_COMPLETION
+                     * (device-visible cache flush at CDM end). Otherwise wait on the host before
+                     * entering the kick gate so the producer compute writes are globally visible. */
+                    if let Some(cf) = self.stamp_slot.latest_pending() {
                         // SAFETY: `cf.raw()` is a live referenced `struct dma_fence`.
                         let ret = unsafe {
                             bindings::dma_fence_wait_timeout(
@@ -3455,7 +3846,7 @@ impl Queue {
                         if ret <= 0 {
                             if ret == 0 {
                                 self.fw.log_kick_timeout(
-                                    "m5_comp_pool_grow",
+                                    "m5_comp_vis_wait",
                                     self.qid,
                                     self.vm.asid,
                                     self.stamp_slot.in_flight() as u32,
@@ -3470,1956 +3861,1723 @@ impl Queue {
                         }
                     }
                 }
-            }
 
-            /* Host-published timestamp barrier (SKSM): when an earlier render or compute kick
-             * carries host-written retirement timestamps (e.g. query pools or stamped VkEvents)
-             * that have not yet retired, wait for its completion fence BEFORE entering the kick
-             * gate so `TimestampWrite::write_hardirq()` has written and cleaned the timestamp
-             * memory before a dependent compute dispatch (such as a GPU VkEvent poll) reads it. */
-            if !self.spec.is_classic() && is_compute {
-                if g.pending_render_ts {
-                    if self.render_stamp_slot.in_flight() == 0 {
-                        g.pending_render_ts = false;
-                    } else if cmd.compute.prior_render != 0 {
-                        if let Some(rf) = self.render_stamp_slot.latest_pending() {
-                            // SAFETY: `rf.raw()` is a live referenced `struct dma_fence`.
-                            let ret = unsafe {
-                                bindings::dma_fence_wait_timeout(
-                                    rf.raw(),
-                                    true,
-                                    bindings::__msecs_to_jiffies(wait_ms) as isize,
-                                )
-                            };
-                            if ret <= 0 {
-                                if ret == 0 {
-                                    self.fw.log_kick_timeout(
-                                        "ts_render_wait",
-                                        self.qid,
-                                        self.vm.asid,
-                                        self.render_stamp_slot.in_flight() as u32,
-                                        wait_ms,
-                                    );
-                                }
-                                return Err(if ret < 0 {
-                                    Error::from_errno(ret as i32)
-                                } else {
-                                    ETIMEDOUT
-                                });
-                            }
-                        }
-                        if self.render_stamp_slot.in_flight() == 0 {
-                            g.pending_render_ts = false;
-                        }
-                    }
-                }
-                if g.pending_comp_ts {
-                    if self.stamp_slot.in_flight() == 0 {
-                        g.pending_comp_ts = false;
-                    } else if cmd.compute.prior_compute != 0 {
-                        if let Some(cf) = self.stamp_slot.latest_pending() {
-                            // SAFETY: `cf.raw()` is a live referenced `struct dma_fence`.
-                            let ret = unsafe {
-                                bindings::dma_fence_wait_timeout(
-                                    cf.raw(),
-                                    true,
-                                    bindings::__msecs_to_jiffies(wait_ms) as isize,
-                                )
-                            };
-                            if ret <= 0 {
-                                if ret == 0 {
-                                    self.fw.log_kick_timeout(
-                                        "ts_comp_wait",
-                                        self.qid,
-                                        self.vm.asid,
-                                        self.stamp_slot.in_flight() as u32,
-                                        wait_ms,
-                                    );
-                                }
-                                return Err(if ret < 0 {
-                                    Error::from_errno(ret as i32)
-                                } else {
-                                    ETIMEDOUT
-                                });
-                            }
-                        }
-                        if self.stamp_slot.in_flight() == 0 {
-                            g.pending_comp_ts = false;
-                        }
-                    }
-                }
-            } else if self.spec.is_m5_family()
-                && (cmd.render.ta_prior_compute != 0 || cmd.render.frag_prior_compute != 0)
-                && self.stamp_slot.in_flight() > 0
-                && !g.last_comp_visible
-            {
-                /* On M5 (HAL300), a firmware KickEntry dependency on an in-flight compute kick
-                 * is only coherent when the producer compute kick carried VISIBLE_COMPLETION
-                 * (device-visible cache flush at CDM end). Otherwise wait on the host before
-                 * entering the kick gate so the producer compute writes are globally visible. */
-                if let Some(cf) = self.stamp_slot.latest_pending() {
-                    // SAFETY: `cf.raw()` is a live referenced `struct dma_fence`.
-                    let ret = unsafe {
-                        bindings::dma_fence_wait_timeout(
-                            cf.raw(),
-                            true,
-                            bindings::__msecs_to_jiffies(wait_ms) as isize,
-                        )
-                    };
-                    if ret <= 0 {
-                        if ret == 0 {
-                            self.fw.log_kick_timeout(
-                                "m5_comp_vis_wait",
-                                self.qid,
-                                self.vm.asid,
-                                self.stamp_slot.in_flight() as u32,
-                                wait_ms,
-                            );
-                        }
-                        return Err(if ret < 0 {
-                            Error::from_errno(ret as i32)
-                        } else {
-                            ETIMEDOUT
-                        });
-                    }
-                }
-            }
-
-            /* Room on the firmware work rings, reserved before the kick gate and the stamp commit
-             * (stock g17/port.rs:351-362): posting then never waits, and a ring that stays full
-             * returns EAGAIN, which drmIoctl retries, with nothing of this packet committed. An
-             * M5 install that the kick may have to publish first takes its own room. */
-            let mut work_room = None;
-            let mut work_room2 = None;
-            if !self.spec.is_classic() {
-                let rgen = self.fw.reset_generation();
-                if is_compute {
-                    let install = g
-                        .sksm_compute
-                        .as_ref()
-                        .map_or(self.spec.is_m5_family(), |sc| {
-                            sc.is_m5
-                                && (!sc.m5_installed
-                                    || sc.needs_reconfig
-                                    || sc.last_reset_gen != rgen)
-                        });
-                    work_room = Some(self.fw.reserve_work_room(
-                        usize::from(SKSM_COMPUTE_PRIORITY) * 3 + 2,
-                        1 + u32::from(install),
-                    )?);
-                } else {
-                    let sr = g.sksm_render.as_ref().ok_or(ENODEV)?;
-                    if sr.is_m5 {
-                        let install =
-                            !sr.m5_installed || sr.needs_reconfig || sr.last_reset_gen != rgen;
-                        work_room = Some(
-                            self.fw
-                                .reserve_work_room(2 * 3 + 2, 2 + 2 * u32::from(install))?,
-                        );
-                    } else {
-                        work_room = Some(self.fw.reserve_work_room(2 * 3 + 1, 1)?);
-                        work_room2 = Some(self.fw.reserve_work_room(2 * 3, 1)?);
-                    }
-                }
-            }
-
-            /* Classic cross-VM waits run before enter_kick_gate so recovery never stalls on them,
-             * and keep an atomic publish claim alive until classic_note_{compute,render}() runs. */
-            let _classic_guard = if self.spec.is_classic() {
-                if is_compute {
-                    Some(self.fw.classic_begin_compute(self.vm.id, wait_ms)?)
-                } else {
-                    Some(self.fw.classic_begin_render(self.vm.id, wait_ms)?)
-                }
-            } else {
-                None
-            };
-
-            let _kick_guard = match self.fw.enter_kick_gate() {
-                Ok(guard) => guard,
-                Err(e) => {
-                    if !self.fw.is_healthy() {
-                        self.stamp_slot.abort_all(EIO);
-                        self.render_stamp_slot.abort_all(EIO);
-                        if self.spec.is_classic() {
-                            self.vm.abort_classic_render_slot(EIO);
-                        }
-                    }
-                    return Err(e);
-                }
-            };
-            if !self.fw.is_healthy() {
-                self.stamp_slot.abort_all(EIO);
-                self.render_stamp_slot.abort_all(EIO);
+                /* Everything that waits, allocates or can fail runs here, before the kick gate and the
+                 * stamp commit: the graph, pool growth, an M5 install, the descriptor and record
+                 * slots, a WorkNode, room on the firmware rings, the timestamp cells and the G17P
+                 * power hold. After the commit nothing fails (stock g17/mod.rs:955-975). */
+                let ts_writes = self.resolve_timestamps(cmd, is_compute)?;
+                let mut room;
+                let mut room2 = None;
+                let mut wn = None;
+                let mut render_power = None;
+                let mut prior_render_bar = None;
                 if self.spec.is_classic() {
-                    self.vm.abort_classic_render_slot(EIO);
-                }
-                return Err(EIO);
-            }
-            if self.vm.is_faulted() {
-                return Err(EIO);
-            }
-
-            let fence = if is_compute {
-                if !self.spec.is_classic() && g.sksm_compute.is_none() {
-                    g.sksm_compute = Some(SksmComputeGraph::checkout_or_create(
-                        ddev,
-                        &self.fw,
-                        &self.vm,
-                        self.spec,
-                        self.qid,
-                        &self.stamp_slot,
-                    )?);
-                }
-                let ts_writes = self.resolve_timestamps(cmd, true)?;
-                if self.spec.is_classic() {
-                    let (fence, stamp_val) = self.stamp_slot.push_full(
-                        cmd.seq,
-                        true,
-                        core::ptr::null_mut(),
-                        ts_writes,
-                    )?;
-                    let rollback = StampRollback::new(&self.stamp_slot, stamp_val);
-                    /* Bumps the UMA "submitted" counter firmware reads: only once the
-                     * fence exists, so a failed push never leaves it one ahead. */
-                    let pool = self.vm.commit_classic_compute_pool(&self.fw)?;
-                    let prior_render_bar = if cmd.compute.prior_render != 0 {
-                        self.vm.classic_render_barrier_info()
+                    if is_compute {
+                        if cmd.compute.prior_render != 0 {
+                            prior_render_bar = self.vm.classic_render_barrier_info();
+                        }
+                        room = Some(self.fw.reserve_room(SubmitRing::Classic(2), 1)?);
                     } else {
-                        None
-                    };
-                    let pipe: &mut ClassicCompPipe =
-                        &mut **g.classic_comp.as_mut().ok_or(ENODEV)?;
-                    rollback.commit();
-                    let cwork = &pipe.work_obj;
-                    let scratch = &pipe.fw_scratch;
-                    let cslot = (pipe.submitted as usize) % CL_WORK_SLOTS;
-                    let cw_off = cslot * CL_WORK_SLOT_STRIDE;
-                    let cs_off = cw_off + 0x2000;
-                    let cb_off = cw_off + 0x3000; /* per-slot isolated barrier */
-                    let work_fw_va = cwork.gpu_va + cw_off as u64;
-                    let work_low_va = pipe.work_gva + cw_off as u64;
-                    let seq_fw_va = cwork.gpu_va + cs_off as u64;
-                    let barrier_fw_va = cwork.gpu_va + cb_off as u64;
-                    let stamp_va = scratch.gpu_va + CL_USER_STAMP_OFF as u64;
-                    let qinfo_va = scratch.gpu_va + CL_QINFO_OFF as u64;
-                    let notifier_va = scratch.gpu_va + (CL_NOTIFIER_OFF + 0x400) as u64;
-                    let fw_stamp_va = scratch.gpu_va + CL_FW_STAMP_OFF as u64;
-                    let target_stamp = (stamp_val as u32).wrapping_mul(0x100);
-                    let comp_idx = pipe.submitted as u32;
-                    let is_first = !pipe.registered;
-                    pipe.submitted = pipe.submitted.wrapping_add(1);
-                    pipe.last_target = target_stamp;
-                    pipe.last_rgen = self.fw.reset_generation();
-
-                    let p = ComputeEncodeParams {
-                        desc_low_va: work_low_va,
-                        desc_fw_va: work_fw_va,
-                        seq_fw_va,
-                        qinfo_fw_va: qinfo_va,
-                        notifier_fw_va: notifier_va,
-                        fw_stamp_va,
-                        stats_fw_va: self.fw.classic_compute_activity_va(),
-                        descriptor_fw_va: pool.descriptor_fw,
-                        counter_fw_va: pool.counter_fw,
-                        its_fw_va: pool.its_fw,
-                        aux_fw_va: pool.aux_fw,
-                        aux_gva: pool.aux_gva,
-                        context_store_gva: pool.context_store_gva,
-                        pool_state_gva: pool.pool_state_gva,
-                        page_list_gva: pool.page_list_gva,
-                        cdm_base_va: cmd.compute.cdm_ctrl_stream_base,
-                        cdm_end_va: cmd.compute.cdm_ctrl_stream_end,
-                        sampler_heap_va: cmd.compute.sampler_heap,
-                        sampler_count: cmd.compute.sampler_count,
-                        usc_exec_base: self.usc_exec_base,
-                        preempt_va: pool.preempt_gva,
-                        stamp_va,
-                        /* TTB1 firmware-written timestamp pointers must remain kernel-owned */
-                        ts_start_va: 0,
-                        ts_end_va: 0,
-                        context_id: self.vm.asid,
-                        stamp_val: target_stamp,
-                        event_slot: self.event_id,
-                        uma_slot: pool.uma_slot,
-                        compute_index: comp_idx,
-                        is_g15s: is_g15_abi,
-                    };
-
-                    // SAFETY: `cw_off + 0x3040 <= CL_WORK_TOTAL_BYTES`.
-                    unsafe {
-                        let w_dst = core::slice::from_raw_parts_mut(cwork.cpu.add(cw_off), 0x1000);
-                        let s_dst = core::slice::from_raw_parts_mut(cwork.cpu.add(cs_off), 0x300);
-                        cmd::encode_classic_compute(w_dst, Some(s_dst), &p);
+                        room = Some(self.fw.reserve_room(SubmitRing::Classic(1), 1)?);
+                        room2 = Some(self.fw.reserve_room(SubmitRing::Classic(0), 1)?);
                     }
-                    cwork.clean_range(cw_off, 0xc00);
-                    cwork.clean_range(cs_off, 0x300);
-                    shim::dsb_sy();
-
-                    /* Optional FS -> Compute hardware barrier (waiting on VM FS user_stamp).
-                     * G15S requires Hold=1 on all cross-engine barriers; G16G requires Hold=1
-                     * whenever the producer render carried InitBM. */
-                    let mut c_head = pipe.head;
-                    if let Some((fs_user_stamp_va, fs_target, fs_ev, fs_had_initbm)) =
-                        prior_render_bar
-                    {
-                        // SAFETY: `cb_off + 0x40 <= CL_WORK_TOTAL_BYTES`.
-                        unsafe {
-                            let bd = core::slice::from_raw_parts_mut(cwork.cpu.add(cb_off), 0x40);
-                            cmd::encode_classic_barrier(
-                                bd,
-                                fs_user_stamp_va,
-                                fs_target,
-                                fs_ev,
-                                target_stamp,
-                                is_g15_abi || fs_had_initbm,
-                            );
-                        }
-                        cwork.clean_range(cb_off, 0x40);
-                        let ridx = (c_head & 0xff) as usize;
-                        c_head = (c_head + 1) & 0xff;
-                        // SAFETY: `CL_RING_OFF + ridx * 8` is inside `fw_scratch`.
-                        unsafe {
-                            core::ptr::write_volatile(
-                                scratch.cpu.add(CL_RING_OFF + ridx * 8).cast::<u64>(),
-                                barrier_fw_va.to_le(),
-                            );
-                            scratch.clean_range(CL_RING_OFF + ridx * 8, 64);
-                        }
-                    }
-
-                    /* Append work FW VA, advance notifier threshold, and publish qstate.WRITE */
-                    let ring_idx = (c_head & 0xff) as usize;
-                    let next_head = (c_head + 1) & 0xff;
-                    pipe.head = next_head;
-                    // SAFETY: `CL_RING_OFF + ring_idx * 8`, `CL_THRESHOLD_OFF`, `CL_QSTATE_OFF + 0x40` lie inside `fw_scratch`.
-                    unsafe {
-                        core::ptr::write_volatile(
-                            scratch.cpu.add(CL_RING_OFF + ring_idx * 8).cast::<u64>(),
-                            work_fw_va.to_le(),
-                        );
-                        scratch.clean_range_nodsb(CL_RING_OFF + ring_idx * 8, 64);
-                        core::ptr::write_volatile(
-                            scratch.cpu.add(CL_THRESHOLD_OFF).cast::<u32>(),
-                            (stamp_val as u32).to_le(),
-                        );
-                        scratch.clean_range_nodsb(CL_THRESHOLD_OFF, 64);
-                        shim::dsb_sy();
-                        core::ptr::write_volatile(
-                            scratch.cpu.add(CL_QSTATE_OFF + 0x40).cast::<u32>(),
-                            next_head.to_le(),
-                        );
-                        scratch.clean_range(CL_QSTATE_OFF, 0x60);
-                        shim::dsb_sy();
-                    }
-
-                    if let Err(e) = self.fw.submit_classic_work(
-                        2, /* compute channel */
-                        qinfo_va,
-                        next_head as u16,
-                        self.event_id as u8,
-                        is_first,
-                    ) {
-                        self.stamp_slot.abort_all(e);
-                        self.vm.abort_classic_render_slot(e);
-                        return Err(e);
-                    }
-                    pipe.registered = true;
-                    if !self.fw.is_healthy() {
-                        self.stamp_slot.abort_all(EIO);
-                        self.vm.abort_classic_render_slot(EIO);
-                        return Err(EIO);
-                    }
-                    self.fw.classic_note_compute(self.vm.id, fence.clone());
-                    g.last_was_compute = true;
-                    fence
                 } else {
-                    if cmd.has_resources {
-                        /* Size the M5 pool for this packet's plan before its fence exists. */
-                        let sc: &mut SksmComputeGraph =
-                            &mut **g.sksm_compute.as_mut().ok_or(ENODEV)?;
-                        sc.grow_m5_pool(ddev, &self.vm, &cmd.compute_plan.geometry)?;
-                    }
-                    let (fence, stamp_val) = self.stamp_slot.push_full(
-                        cmd.seq,
-                        true,
-                        core::ptr::null_mut(),
-                        ts_writes,
-                    )?;
-                    let rollback = StampRollback::new(&self.stamp_slot, stamp_val);
-                    /* SKSM Compute (G17P HAL200 / M5 HAL300) */
-                    let cur_rgen = self.fw.reset_generation();
-                    if g.last_sksm_reset_gen != cur_rgen {
-                        g.last_sksm_reset_gen = cur_rgen;
+                    if g.last_sksm_reset_gen != prep_rgen {
+                        g.last_sksm_reset_gen = prep_rgen;
                         g.last_comp_kick = None;
                         g.last_comp_visible = false;
                         g.last_fs_kick = None;
                     }
-                    let comp_prior_render = if cmd.compute.prior_render != 0
-                        && self.render_stamp_slot.in_flight() > 0
-                    {
-                        /* On M5 (HAL300), cross-engine FS -> Compute MUST use class 1
-                         * (COMPLETION_DEPENDENCY), not class 2 (COMPUTE_PIPELINED_DEPENDENCY). */
-                        let dep_class = if self.spec.is_m5_family() { 1u64 } else { 2u64 };
-                        g.last_fs_kick.map(|(fqid, fts)| (fqid, fts, dep_class))
-                    } else {
-                        None
-                    };
-                    let sc: &mut SksmComputeGraph = &mut **g.sksm_compute.as_mut().ok_or(ENODEV)?;
-                    if sc.last_reset_gen != cur_rgen {
-                        sc.last_reset_gen = cur_rgen;
-                        sc.needs_reconfig = true;
-                        /* The recovery killed this queue's kicks still in flight: the next one
-                         * must not wait on them. */
-                        sc.kick_parent.clear();
-                    }
-                    let is_m5 = sc.is_m5;
-                    let prio: u8 = SKSM_COMPUTE_PRIORITY;
-                    let policy: u16 = 2;
-                    let qos_class: u8 = if is_m5 { 4 } else { 0x0f };
-                    let qos_share: u32 = 8192;
-                    let qos_slot = self.qid;
-                    let scheduler_va = sc.ctx_state.gpu_va;
-
-                    /* M5 first-time empty channel installation (or cross-ASID reconfig) */
-                    if is_m5 && (!sc.m5_installed || sc.needs_reconfig) {
-                        let reconfig = sc.m5_installed;
-                        let cfg_va = sc.records.gpu_va;
-                        // SAFETY: `records.cpu` covers `0xc0` bytes.
-                        unsafe {
-                            let cfg = core::slice::from_raw_parts_mut(sc.records.cpu, 0xc0);
-                            cmd::encode_sksm_queue_config(
-                                cfg,
-                                sc.kick_gva,
-                                sc.kick_ring.gpu_va,
+                    if is_compute {
+                        if g.sksm_compute.is_none() {
+                            g.sksm_compute = Some(SksmComputeGraph::checkout_or_create(
+                                ddev,
+                                &self.fw,
+                                &self.vm,
+                                self.spec,
                                 self.qid,
-                                !reconfig,
-                                prio,
-                                2, /* Compute */
-                                policy,
-                                self.vm.asid,
-                                0,
-                                u64::MAX,
-                                u32::MAX,
-                                scheduler_va,
-                                qos_slot,
-                                true,
-                                1,
-                                0,
-                                u64::MAX,
-                                u32::MAX,
-                                u32::MAX,
-                                None,
-                                true,
-                            );
+                                &self.stamp_slot,
+                            )?);
                         }
-                        sc.records.clean_range(0, 0xc0);
-                        sc.append_item(cfg_va);
-                        sc.publish_item_prod();
-                        self.fw.submit_sksm_work_slot(
-                            work_room.as_mut().ok_or(ENODEV)?,
-                            sc.graph.gpu_va,
-                            self.qid,
-                            sc.item_prod as u16,
-                            !reconfig,
-                        );
-                        let _ = self.fw.sksm_submit_m5_compute(
-                            self.qid,
-                            sc.kick_gva,
-                            prio,
-                            !reconfig,
-                            false,
-                        );
-                        self.fw.ring_sksm_mailbox_doorbell(2, prio)?;
-                        let target = sc.item_prod;
-                        let mut ok = false;
-                        for _ in 0..500 {
-                            if sc.read_item_done() == target {
-                                ok = true;
-                                break;
-                            }
-                            fsleep(Delta::from_micros(1000));
+                        let sc: &mut SksmComputeGraph =
+                            &mut **g.sksm_compute.as_mut().ok_or(ENODEV)?;
+                        if cmd.has_resources {
+                            /* Size the M5 pool for this packet's plan before its fence exists. */
+                            sc.grow_m5_pool(ddev, &self.vm, &cmd.compute_plan.geometry)?;
                         }
-                        if !ok {
-                            self.fw.log_kick_timeout(
-                                "m5_comp_install",
-                                self.qid,
-                                self.vm.asid,
-                                self.stamp_slot.in_flight() as u32,
-                                500,
-                            );
-                            return Err(ETIMEDOUT);
+                        if sc.last_reset_gen != prep_rgen {
+                            sc.last_reset_gen = prep_rgen;
+                            sc.needs_reconfig = true;
+                            /* The recovery killed this queue's kicks still in flight: the next one
+                             * must not wait on them. */
+                            sc.kick_parent.clear();
                         }
-                        sc.m5_installed = true;
-                        sc.needs_reconfig = false;
-                    }
-
-                    let is_first = sc.submitted == 0;
-                    let kick_count = sc.submitted as u32;
-                    let dslot = (sc.submitted as usize) % sc.desc_slots;
-                    let rslot = (sc.submitted as usize) % SKSM_COMP_REC_SLOTS;
-                    sc.wait_slot_consumed(dslot, rslot)?;
-                    let (wn_word, wn_idx) = alloc_sksm_wn(
-                        &self.fw,
-                        &self.vm,
-                        &self.stamp_slot,
-                        sc.ctx_state.cpu,
-                        &mut sc.wn_next,
-                        &mut sc.wn_active_mask,
-                        &mut sc.wn_stamp,
-                        stamp_val,
-                        1,
-                    )?;
-                    /* Nothing below fails before the work is published. The kick timestamp is
-                     * taken only now, so a failed attempt never leaves a gap in the chain. */
-                    rollback.commit();
-                    let emit_cfg = !is_m5 && (is_first || sc.needs_reconfig);
-                    sc.needs_reconfig = false;
-                    let (prev_ts, kick_ts) = self.fw.qid_next_ts(self.qid);
-                    sc.submitted = sc.submitted.wrapping_add(1);
-                    let wn_off = 0x4000 + wn_idx * 0x100;
-                    let work_node_va = sc.ctx_state.gpu_va + wn_off as u64;
-
-                    let desc_off = dslot * SKSM_COMP_DESC_STRIDE;
-                    let desc_fw_va = sc.descriptors.gpu_va + desc_off as u64;
-                    let desc_low_va = sc.desc_gva + desc_off as u64;
-                    let rec_off = rslot * SKSM_COMP_REC_STRIDE;
-                    let cfg_va = sc.records.gpu_va + rec_off as u64;
-                    let pred_va = sc.records.gpu_va + (rec_off + 0x400) as u64;
-                    let ann_va = sc.records.gpu_va + (rec_off + 0x800) as u64;
-                    let ts_va = sc.records.gpu_va + (rec_off + 0x1000) as u64;
-                    let target_stamp = (stamp_val as u32).wrapping_mul(0x100);
-                    sc.last_target_stamp = target_stamp;
-                    let support_va = sc.support.gpu_va;
-
-                    /* Freshly initialize this retired WriteCombined WorkNode (0xc8 B only,
-                     * preserving the firmware-owned [0xc8..0x100) stride tail) & counters. */
-                    // SAFETY: `ctx_state` is 48 KiB WriteCombined, `wn_idx < 63`, `fl_state + 0` is coherent.
-                    unsafe {
-                        init_sksm_work_node_wc(
+                        if !self.install_m5_compute(sc, prep_rgen, wait_ms)? {
+                            continue 'retry;
+                        }
+                        let dslot = (sc.submitted as usize) % sc.desc_slots;
+                        let rslot = (sc.submitted as usize) % SKSM_COMP_REC_SLOTS;
+                        sc.wait_slot_consumed(dslot, rslot)?;
+                        wn = Some(alloc_sksm_wn(
+                            &self.fw,
+                            &self.vm,
+                            &self.stamp_slot,
                             sc.ctx_state.cpu,
-                            sc.ctx_state.gpu_va,
-                            wn_idx,
-                            wn_word,
+                            &mut sc.wn_next,
+                            &mut sc.wn_active_mask,
+                            &mut sc.wn_stamp,
                             1,
-                        );
-
-                        let fp = sc.fl_state.cpu.cast::<u64>();
-                        let fv = u64::from_le(core::ptr::read_volatile(fp)).wrapping_add(1);
-                        core::ptr::write_volatile(fp, fv.to_le());
-                        sc.fl_state.clean_range_nodsb(0, 64);
-                    }
-
-                    let matrix_ops = is_m5
-                        && (cmd.compute.compute_flags
-                            & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_USES_MATRIX)
-                            != 0;
-                    let cargs = SksmComputeArgs {
-                        desc_low_va,
-                        preempt_gva: sc.preempt_gva,
-                        operand_gva: sc.operand_gva,
-                        usage_gva: sc.usage_gva,
-                        usage_fw_va: sc.usage.gpu_va,
-                        cdm_base_va: cmd.compute.cdm_ctrl_stream_base,
-                        cdm_end_va: cmd
-                            .compute
-                            .cdm_ctrl_stream_end
-                            .saturating_sub(4)
-                            .max(cmd.compute.cdm_ctrl_stream_base),
-                        sampler_heap_va: cmd.compute.sampler_heap,
-                        sampler_count: cmd.compute.sampler_count,
-                        usc_exec_base: self.usc_exec_base,
-                        work_state_va: work_node_va,
-                        work_state_word: wn_word,
-                        free_list_slot: sc.fl_slot,
-                        free_list_control_va: sc.fl_ctrl.gpu_va,
-                        stamp_va: support_va + SKSM_SUPPORT_STAMP_OFF as u64,
-                        aux_stamp_va: support_va + (SKSM_SUPPORT_STAMP_OFF + 8) as u64,
-                        status_va: [support_va + 0x310, support_va + 0x318],
-                        /* TTB1 firmware-written timestamp pointers must remain kernel-owned */
-                        ts_start_va: ts_va,
-                        ts_end_va: ts_va + 8,
-                        qid: self.qid,
-                        context_id: self.vm.asid,
-                        kick_ts,
-                        kick_count,
-                        stamp_val: target_stamp,
-                        num_clusters: self.num_clusters,
-                        matrix_ops,
-                        resource_control: if cmd.has_resources {
-                            cmd.compute_plan.resource_control()
-                        } else {
-                            resources::DEFAULT_RESOURCE_CONTROL
-                        },
-                        resource_policy: if cmd.has_resources {
-                            cmd.compute_plan.resource_policy()
-                        } else {
-                            resources::DEFAULT_RESOURCE_POLICY
-                        },
-                    };
-
-                    // SAFETY: `desc_off + 0x1000 <= descriptors.size`.
-                    unsafe {
-                        let dst = core::slice::from_raw_parts_mut(
-                            sc.descriptors.cpu.add(desc_off),
-                            0x1000,
-                        );
-                        if is_m5 {
-                            cmd::encode_sksm_compute_m5(dst, &cargs);
-                        } else {
-                            cmd::encode_sksm_compute_g17p(dst, &cargs);
-                        }
-                    }
-                    if is_m5 {
-                        shim::dsb_sy();
+                        )?);
+                        room = Some(self.fw.reserve_room(
+                            SubmitRing::Sksm(usize::from(SKSM_COMPUTE_PRIORITY) * 3 + 2),
+                            1,
+                        )?);
                     } else {
-                        sc.descriptors.clean_range_nodsb(desc_off, 0x1000);
-                    }
-
-                    /* Write 0x200-byte KickEntry at kick_ring[kick_ts & 0xff] */
-                    let mut comp_deps: [(u32, u64, u64); 1] = [(0, 0, 0)];
-                    let comp_deps_len = if let Some(dep) = comp_prior_render {
-                        comp_deps[0] = dep;
-                        1
-                    } else {
-                        0
-                    };
-                    let ke_off = ((kick_ts & 0xff) as usize) * 0x200;
-                    let parent_ts = sc.kick_parent.take(prev_ts);
-                    // SAFETY: `ke_off + 0x200 <= 0x20000`.
-                    unsafe {
-                        let ke =
-                            core::slice::from_raw_parts_mut(sc.kick_ring.cpu.add(ke_off), 0x200);
-                        cmd::encode_sksm_kick_entry(
-                            ke,
-                            self.qid,
-                            prio,
-                            kick_ts,
-                            parent_ts,
-                            &comp_deps[..comp_deps_len],
-                            desc_fw_va,
-                            desc_low_va,
-                            sc.graph.gpu_va,
-                            qos_slot,
-                            self.vm.asid,
-                            is_m5,
-                            matrix_ops,
-                        );
-                    }
-                    sc.kick_ring.clean_range_nodsb(ke_off, 0x200);
-
-                    /* Write QueueConfig (only when needed) & Announce/Notification records */
-                    // SAFETY: `rec_off + 0x1000 <= records.size`.
-                    unsafe {
-                        let rbase = sc.records.cpu.add(rec_off);
-                        if is_m5 || emit_cfg {
-                            let cfg = core::slice::from_raw_parts_mut(rbase, 0xc0);
-                            cmd::encode_sksm_queue_config(
-                                cfg,
-                                sc.kick_gva,
-                                sc.kick_ring.gpu_va,
-                                self.qid,
-                                !is_m5 && is_first,
-                                prio,
-                                2, /* Compute */
-                                policy,
-                                self.vm.asid,
-                                sc.fl_ctrl.gpu_va,
-                                sc.fl_gen,
-                                sc.fl_slot,
-                                scheduler_va,
-                                qos_slot,
-                                is_first || emit_cfg,
-                                1,
-                                0,
-                                u64::MAX,
-                                u32::MAX,
-                                u32::MAX,
-                                if is_m5 && is_first {
-                                    Some(prev_ts)
-                                } else {
-                                    None
-                                },
-                                is_first || emit_cfg,
-                            );
+                        let sr: &mut SksmRenderGraph =
+                            &mut **g.sksm_render.as_mut().ok_or(ENODEV)?;
+                        if sr.last_reset_gen != prep_rgen {
+                            sr.last_reset_gen = prep_rgen;
+                            sr.needs_reconfig = true;
+                            sr.aux_fb_dirty = [true; SKSM_RENDER_SLOTS];
                         }
-                        if is_m5 {
-                            let notif = core::slice::from_raw_parts_mut(rbase.add(0x800), 0x40);
-                            cmd::encode_sksm_kick_predecessor(notif, self.qid, kick_ts);
+                        if !self.install_m5_render(sr, prep_rgen, wait_ms)? {
+                            continue 'retry;
+                        }
+                        sr.wait_rec_consumed((sr.submitted as usize) % SKSM_RENDER_REC_SLOTS)?;
+                        wn = Some(alloc_sksm_wn(
+                            &self.fw,
+                            &self.vm,
+                            &self.render_stamp_slot,
+                            sr.ctx_state.cpu,
+                            &mut sr.wn_next,
+                            &mut sr.wn_active_mask,
+                            &mut sr.wn_stamp,
+                            2,
+                        )?);
+                        if sr.is_m5 {
+                            room = Some(self.fw.reserve_room(SubmitRing::Sksm(2 * 3 + 2), 2)?);
                         } else {
-                            let ann = core::slice::from_raw_parts_mut(rbase.add(0x800), 0x40);
-                            cmd::encode_sksm_kick_announce(ann, self.qid, prio, 2, kick_ts);
-                            if is_first {
-                                /* Names the same parent as the kick entry, as stock's
-                                 * `KickPredecessor` does. */
-                                let pred = core::slice::from_raw_parts_mut(rbase.add(0x400), 0x40);
-                                cmd::encode_sksm_kick_predecessor(pred, self.qid, parent_ts);
+                            room = Some(self.fw.reserve_room(SubmitRing::Sksm(2 * 3 + 1), 1)?);
+                            room2 = Some(self.fw.reserve_room(SubmitRing::Sksm(2 * 3), 1)?);
+                            if sr.submitted == 0 {
+                                /* G17P registers a pair at its first kick under a core power hold,
+                                 * held from before the kick gate until its outer slots are posted. */
+                                render_power = Some(self.fw.hold_render_power()?);
                             }
                         }
                     }
-                    if is_m5 || emit_cfg {
-                        sc.records.clean_range_nodsb(rec_off, 0xc0);
-                    }
-                    sc.records.clean_range_nodsb(rec_off + 0x800, 0x40);
-                    if !is_m5 && is_first {
-                        sc.records.clean_range_nodsb(rec_off + 0x400, 0x40);
-                    }
-
-                    if !is_m5 {
-                        if is_first {
-                            /* G17P 26A428 (PoweredRenderPairs): firmware registers compute queues from
-                             * QueueConfig(install=true) in the item ring — NEVER touch KSM MMIO here. */
-                            self.fw.activate_sksm_compute();
-                        }
-                        if let Some(ref ch) = sc.context_high {
-                            // SAFETY: `ch.cpu` is 128 KiB coherent DMA memory.
-                            unsafe {
-                                if is_first {
-                                    let ci =
-                                        core::slice::from_raw_parts_mut(ch.cpu.add(0x200), 0x200);
-                                    cmd::encode_sksm_queue_context_item(
-                                        ci,
-                                        desc_fw_va,
-                                        sc.graph.gpu_va,
-                                        self.qid,
-                                    );
-                                    ch.clean_range(0x200, 0x200);
-                                } else {
-                                    core::ptr::write_volatile(
-                                        ch.cpu.add(0x210).cast::<u64>(),
-                                        desc_fw_va.to_le(),
-                                    );
-                                    ch.clean_range(0x200, 64);
-                                }
-                            }
-                        }
-                        self.fw.sksm_qos_publish(
-                            self.qid,
-                            qos_slot,
-                            2,
-                            scheduler_va,
-                            qos_class,
-                            qos_share,
-                        );
-                        sc.append_item(desc_fw_va);
-                        if emit_cfg {
-                            sc.append_item(cfg_va);
-                        }
-                        sc.append_item(ann_va);
-                        if is_first {
-                            sc.append_item(pred_va);
-                        }
-                        sc.publish_item_prod();
-                        sc.rec_item_end[rslot] = Some(sc.item_prod);
-                        sc.desc_item_end[dslot] = Some(sc.item_prod);
-                        self.fw.submit_sksm_work_slot(
-                            work_room.as_mut().ok_or(ENODEV)?,
-                            sc.graph.gpu_va,
-                            self.qid,
-                            sc.item_prod as u16,
-                            is_first,
-                        );
-                        self.fw.ring_sksm_mailbox_doorbell(2, prio)?;
-                    } else {
-                        self.fw.sksm_qos_publish(
-                            self.qid,
-                            qos_slot,
-                            2,
-                            scheduler_va,
-                            qos_class,
-                            qos_share,
-                        );
-                        sc.append_item(cfg_va);
-                        sc.append_item(ann_va);
-                        sc.publish_item_prod();
-                        sc.rec_item_end[rslot] = Some(sc.item_prod);
-                        sc.desc_item_end[dslot] = Some(sc.item_prod);
-                        self.fw.submit_sksm_work_slot(
-                            work_room.as_mut().ok_or(ENODEV)?,
-                            sc.graph.gpu_va,
-                            self.qid,
-                            sc.item_prod as u16,
-                            false,
-                        );
-                        self.fw.sksm_submit_m5_compute(
-                            self.qid,
-                            sc.kick_gva,
-                            prio,
-                            is_first,
-                            true,
-                        )?;
-                        self.fw.note_m5_submission_history(1);
-                        self.fw.ring_sksm_mailbox_doorbell(2, prio)?;
-                    }
-                    g.last_comp_kick = Some((self.qid, kick_ts));
-                    g.last_comp_visible = (cmd.compute.compute_flags
-                        & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_VISIBLE_COMPLETION)
-                        != 0;
-                    if cmd.has_timestamps {
-                        g.pending_comp_ts = true;
-                    }
-                    g.last_was_compute = true;
-                    fence
                 }
-            } else if self.spec.is_classic() {
-                let comp_bar = if self.stamp_slot.in_flight() > 0 {
-                    g.classic_comp.as_ref().and_then(|cp| {
-                        if cp.submitted > 0 {
-                            Some((
-                                cp.fw_scratch.gpu_va + CL_USER_STAMP_OFF as u64,
-                                cp.last_target,
-                                cp.event_id,
-                            ))
-                        } else {
-                            None
-                        }
-                    })
+
+                /* Classic cross-VM waits run before enter_kick_gate so recovery never stalls on them,
+                 * and keep an atomic publish claim alive until classic_note_{compute,render}() runs. */
+                let _classic_guard = if self.spec.is_classic() {
+                    if is_compute {
+                        Some(self.fw.classic_begin_compute(self.vm.id, wait_ms)?)
+                    } else {
+                        Some(self.fw.classic_begin_render(self.vm.id, wait_ms)?)
+                    }
                 } else {
                     None
                 };
-                let ts_writes = self.resolve_timestamps(cmd, false)?;
-                let (mut rp_guard, prepared_rgen) = classic_render.take().ok_or(ENODEV)?;
-                let st = (*rp_guard).as_mut().ok_or(ENODEV)?;
-                let render_in_flight = st.stamp_slot.in_flight() > 0;
-                let rslot = (st.pipe.submitted as usize) % CLASSIC_RENDER_SLOTS;
 
-                let (fence, stamp_val) =
-                    st.stamp_slot
-                        .push_full(cmd.seq, false, g.progress_vmap_ptr, ts_writes)?;
-                let rollback = StampRollback::new(&st.stamp_slot, stamp_val);
-                let (acq, reset_changed) = Vm::classic_render_acquire(
-                    st.pipe.pool.as_deref().ok_or(ENODEV)?,
-                    self.vm.id,
-                    rslot,
-                    prepared_rgen,
-                );
-                rollback.commit();
-                st.last_render_had_initbm = acq.init_buffer;
-                let geo = ClassicGeometry::new(
-                    &cmd.render,
-                    acq.heap_gva,
-                    self.num_clusters,
-                    self.spec.gpu_gen,
-                );
-                let pipe: &mut crate::fw::ClassicRenderPipe = &mut st.pipe;
-                if reset_changed {
-                    pipe.slot_target = [0; CLASSIC_RENDER_SLOTS];
-                }
-                let rg = &pipe.rgraph;
-                let rw = &pipe.rwork;
-                let target_stamp = (stamp_val as u32).wrapping_mul(0x100);
-                let is_first_r = !pipe.registered;
-                let prev_submitted = pipe.submitted;
-                let prev_fs_target = pipe.last_target;
-                let draw_uuid = (pipe.submitted as u32).wrapping_add(1);
-                pipe.submitted = pipe.submitted.wrapping_add(1);
-                pipe.last_target = target_stamp;
-                pipe.last_rgen = prepared_rgen;
-
-                let rw_off = rslot * CL_R_WORK_SLOT_STRIDE;
-                let ta_work_off = rw_off;
-                let ta_seq_off = rw_off + 0x2000;
-                let ta_bar_off = rw_off + 0x3000; /* per-slot isolated Compute->TA barrier */
-                let fs_work_off = rw_off + 0x4000;
-                let fs_seq_off = rw_off + 0x6000;
-                let fs_bar_off = rw_off + 0x7000; /* per-slot isolated Compute->FS barrier */
-
-                let rbase = rg.gpu_va;
-                let ta_qinfo_va = rbase + CL_R_TA_QINFO_OFF as u64;
-                let fs_qinfo_va = rbase + CL_R_FS_QINFO_OFF as u64;
-                let rrefs = ClassicRenderRefs {
-                    ta_notifier: rbase + CL_R_TA_NOTIFIER_OFF as u64,
-                    fs_notifier: rbase + CL_R_FS_NOTIFIER_OFF as u64,
-                    qinfo: [ta_qinfo_va, fs_qinfo_va],
-                    user_stamp: [
-                        rbase + CL_R_TA_USER_STAMP_OFF as u64,
-                        rbase + CL_R_FS_USER_STAMP_OFF as u64,
-                    ],
-                    fw_stamp: [
-                        rbase + CL_R_TA_FW_STAMP_OFF as u64,
-                        rbase + CL_R_FS_FW_STAMP_OFF as u64,
-                    ],
-                    uma_mgr: acq.uma_mgr_fw,
-                    uma_aux: acq.uma_aux_fw,
-                    uma_gpu: acq.uma_gpu,
-                    pb_mgr: acq.pb_mgr_fw,
-                    pb_init_blocks: acq.pb_init_blocks,
-                    parameter_id: acq.parameter_id,
-                    activity: [
-                        self.fw.classic_ta_activity_va(),
-                        self.fw.classic_fs_activity_va(),
-                    ],
-                    counter: [acq.uma_submitted, acq.uma_submitted - 1],
-                    uma_submitted: acq.uma_submitted,
-                    uuid: draw_uuid,
-                    usc_base: self.usc_exec_base,
-                    event: [pipe.ta_event_id, pipe.fs_event_id],
+                let _kick_guard = match self.fw.enter_kick_gate() {
+                    Ok(guard) => guard,
+                    Err(e) => {
+                        if !self.fw.is_healthy() {
+                            self.stamp_slot.abort_all(EIO);
+                            self.render_stamp_slot.abort_all(EIO);
+                            if self.spec.is_classic() {
+                                self.vm.abort_classic_render_slot(EIO);
+                            }
+                        }
+                        return Err(e);
+                    }
                 };
-                let prefs = ClassicPassRefs {
-                    ta_work: rw.gpu_va + ta_work_off as u64,
-                    ta_work_gva: pipe.rwork_gva + ta_work_off as u64,
-                    fs_work: rw.gpu_va + fs_work_off as u64,
-                    fs_work_gva: pipe.rwork_gva + fs_work_off as u64,
-                    ta_seq: rw.gpu_va + ta_seq_off as u64,
-                    fs_seq: rw.gpu_va + fs_seq_off as u64,
-                    scene: acq.scene_fw,
-                    tpc_gva: acq.tpc_gva,
-                    tpc_fw: acq.tpc_fw,
-                    tilemap_gva: acq.tilemap_gva,
-                    heap_gva: acq.heap_gva,
-                    scene_user_gva: acq.scene_user_gva,
-                    scene_list_gva: acq.scene_list_gva,
-                    scratch_fw: acq.scratch_fw,
-                    pre_gva: acq.pre_gva,
-                    aux_gva: acq.aux_gva,
-                };
-
-                // SAFETY: `acq.scene_cpu` is 16 KiB; `rw_off + 0x8000 <= CL_R_WORK_TOTAL_BYTES`.
-                unsafe {
-                    let sc = core::slice::from_raw_parts_mut(acq.scene_cpu, 0x800);
-                    cmd::encode_classic_scene(
-                        sc,
-                        &rrefs,
-                        &prefs,
-                        self.vm.asid,
-                        target_stamp,
-                        acq.init_buffer,
-                    );
-                    shim::clean_range_nodsb(acq.scene_cpu, 0x800);
-
-                    let ta_w = core::slice::from_raw_parts_mut(rw.cpu.add(ta_work_off), 0x940);
-                    let ta_s = core::slice::from_raw_parts_mut(rw.cpu.add(ta_seq_off), 0x300);
-                    let fs_w = core::slice::from_raw_parts_mut(rw.cpu.add(fs_work_off), 0xca0);
-                    let fs_s = core::slice::from_raw_parts_mut(rw.cpu.add(fs_seq_off), 0x380);
-                    cmd::encode_classic_ta_v26(
-                        ta_w,
-                        ta_s,
-                        is_g15_abi,
-                        &rrefs,
-                        &prefs,
-                        &cmd.render,
-                        &geo,
-                        self.vm.asid,
-                        target_stamp,
-                    );
-                    cmd::encode_classic_fs_v26(
-                        fs_w,
-                        fs_s,
-                        is_g15_abi,
-                        &rrefs,
-                        &prefs,
-                        &cmd.render,
-                        &geo,
-                        self.vm.asid,
-                        target_stamp,
-                    );
+                if !self.fw.is_healthy() {
+                    self.stamp_slot.abort_all(EIO);
+                    self.render_stamp_slot.abort_all(EIO);
+                    if self.spec.is_classic() {
+                        self.vm.abort_classic_render_slot(EIO);
+                    }
+                    return Err(EIO);
                 }
-                rw.clean_range_nodsb(ta_work_off, 0x940);
-                rw.clean_range_nodsb(ta_seq_off, 0x300);
-                rw.clean_range_nodsb(fs_work_off, 0xca0);
-                rw.clean_range_nodsb(fs_seq_off, 0x380);
-                shim::dsb_sy();
+                if self.vm.is_faulted() {
+                    return Err(EIO);
+                }
+                if self.fw.reset_generation() != prep_rgen {
+                    /* A GPU recovery ran while this kick prepared: prepare again. */
+                    continue 'retry;
+                }
 
-                /* Push TA ring entries:
-                 * [Compute->TA hold barrier before InitBM if active], [InitBM],
-                 * [optional FS->TA barrier], [optional Compute->TA barrier], ta_work */
-                let mut ta_head = pipe.ta_head;
-                let mut ta_waited_compute = false;
-                if acq.init_buffer && (cmd.render.ta_prior_compute != 0 || is_g15_abi) {
-                    if let Some((comp_user_stamp_va, comp_target, comp_ev)) = comp_bar {
-                        let ta_comp_bar_off = ta_bar_off + 0x40;
-                        // SAFETY: `ta_comp_bar_off + 0x40 <= CL_R_WORK_TOTAL_BYTES`.
+                let fence = if is_compute {
+                    if self.spec.is_classic() {
+                        let (fence, stamp_val) = self.stamp_slot.push_full(
+                            cmd.seq,
+                            true,
+                            core::ptr::null_mut(),
+                            ts_writes,
+                        )?;
+                        let rollback = StampRollback::new(&self.stamp_slot, stamp_val);
+                        /* Bumps the UMA "submitted" counter firmware reads: only once the
+                         * fence exists, so a failed push never leaves it one ahead. */
+                        let pool = self.vm.commit_classic_compute_pool(&self.fw)?;
+                        let pipe: &mut ClassicCompPipe =
+                            &mut **g.classic_comp.as_mut().ok_or(ENODEV)?;
+                        let cl_room = room.as_mut().ok_or(ENODEV)?;
+                        rollback.commit();
+                        let cwork = &pipe.work_obj;
+                        let scratch = &pipe.fw_scratch;
+                        let cslot = (pipe.submitted as usize) % CL_WORK_SLOTS;
+                        let cw_off = cslot * CL_WORK_SLOT_STRIDE;
+                        let cs_off = cw_off + 0x2000;
+                        let cb_off = cw_off + 0x3000; /* per-slot isolated barrier */
+                        let work_fw_va = cwork.gpu_va + cw_off as u64;
+                        let work_low_va = pipe.work_gva + cw_off as u64;
+                        let seq_fw_va = cwork.gpu_va + cs_off as u64;
+                        let barrier_fw_va = cwork.gpu_va + cb_off as u64;
+                        let stamp_va = scratch.gpu_va + CL_USER_STAMP_OFF as u64;
+                        let qinfo_va = scratch.gpu_va + CL_QINFO_OFF as u64;
+                        let notifier_va = scratch.gpu_va + (CL_NOTIFIER_OFF + 0x400) as u64;
+                        let fw_stamp_va = scratch.gpu_va + CL_FW_STAMP_OFF as u64;
+                        let target_stamp = (stamp_val as u32).wrapping_mul(0x100);
+                        let comp_idx = pipe.submitted as u32;
+                        let is_first = !pipe.registered;
+                        pipe.submitted = pipe.submitted.wrapping_add(1);
+                        pipe.last_target = target_stamp;
+                        pipe.last_rgen = self.fw.reset_generation();
+
+                        let p = ComputeEncodeParams {
+                            desc_low_va: work_low_va,
+                            desc_fw_va: work_fw_va,
+                            seq_fw_va,
+                            qinfo_fw_va: qinfo_va,
+                            notifier_fw_va: notifier_va,
+                            fw_stamp_va,
+                            stats_fw_va: self.fw.classic_compute_activity_va(),
+                            descriptor_fw_va: pool.descriptor_fw,
+                            counter_fw_va: pool.counter_fw,
+                            its_fw_va: pool.its_fw,
+                            aux_fw_va: pool.aux_fw,
+                            aux_gva: pool.aux_gva,
+                            context_store_gva: pool.context_store_gva,
+                            pool_state_gva: pool.pool_state_gva,
+                            page_list_gva: pool.page_list_gva,
+                            cdm_base_va: cmd.compute.cdm_ctrl_stream_base,
+                            cdm_end_va: cmd.compute.cdm_ctrl_stream_end,
+                            sampler_heap_va: cmd.compute.sampler_heap,
+                            sampler_count: cmd.compute.sampler_count,
+                            usc_exec_base: self.usc_exec_base,
+                            preempt_va: pool.preempt_gva,
+                            stamp_va,
+                            /* TTB1 firmware-written timestamp pointers must remain kernel-owned */
+                            ts_start_va: 0,
+                            ts_end_va: 0,
+                            context_id: self.vm.asid,
+                            stamp_val: target_stamp,
+                            event_slot: self.event_id,
+                            uma_slot: pool.uma_slot,
+                            compute_index: comp_idx,
+                            is_g15s: is_g15_abi,
+                        };
+
+                        // SAFETY: `cw_off + 0x3040 <= CL_WORK_TOTAL_BYTES`.
                         unsafe {
-                            let bd =
-                                core::slice::from_raw_parts_mut(rw.cpu.add(ta_comp_bar_off), 0x40);
+                            let w_dst =
+                                core::slice::from_raw_parts_mut(cwork.cpu.add(cw_off), 0x1000);
+                            let s_dst =
+                                core::slice::from_raw_parts_mut(cwork.cpu.add(cs_off), 0x300);
+                            cmd::encode_classic_compute(w_dst, Some(s_dst), &p);
+                        }
+                        cwork.clean_range(cw_off, 0xc00);
+                        cwork.clean_range(cs_off, 0x300);
+                        shim::dsb_sy();
+
+                        /* Optional FS -> Compute hardware barrier (waiting on VM FS user_stamp).
+                         * G15S requires Hold=1 on all cross-engine barriers; G16G requires Hold=1
+                         * whenever the producer render carried InitBM. */
+                        let mut c_head = pipe.head;
+                        if let Some((fs_user_stamp_va, fs_target, fs_ev, fs_had_initbm)) =
+                            prior_render_bar
+                        {
+                            // SAFETY: `cb_off + 0x40 <= CL_WORK_TOTAL_BYTES`.
+                            unsafe {
+                                let bd =
+                                    core::slice::from_raw_parts_mut(cwork.cpu.add(cb_off), 0x40);
+                                cmd::encode_classic_barrier(
+                                    bd,
+                                    fs_user_stamp_va,
+                                    fs_target,
+                                    fs_ev,
+                                    target_stamp,
+                                    is_g15_abi || fs_had_initbm,
+                                );
+                            }
+                            cwork.clean_range(cb_off, 0x40);
+                            let ridx = (c_head & 0xff) as usize;
+                            c_head = (c_head + 1) & 0xff;
+                            // SAFETY: `CL_RING_OFF + ridx * 8` is inside `fw_scratch`.
+                            unsafe {
+                                core::ptr::write_volatile(
+                                    scratch.cpu.add(CL_RING_OFF + ridx * 8).cast::<u64>(),
+                                    barrier_fw_va.to_le(),
+                                );
+                                scratch.clean_range(CL_RING_OFF + ridx * 8, 64);
+                            }
+                        }
+
+                        /* Append work FW VA, advance notifier threshold, and publish qstate.WRITE */
+                        let ring_idx = (c_head & 0xff) as usize;
+                        let next_head = (c_head + 1) & 0xff;
+                        pipe.head = next_head;
+                        // SAFETY: `CL_RING_OFF + ring_idx * 8`, `CL_THRESHOLD_OFF`, `CL_QSTATE_OFF + 0x40` lie inside `fw_scratch`.
+                        unsafe {
+                            core::ptr::write_volatile(
+                                scratch.cpu.add(CL_RING_OFF + ring_idx * 8).cast::<u64>(),
+                                work_fw_va.to_le(),
+                            );
+                            scratch.clean_range_nodsb(CL_RING_OFF + ring_idx * 8, 64);
+                            core::ptr::write_volatile(
+                                scratch.cpu.add(CL_THRESHOLD_OFF).cast::<u32>(),
+                                (stamp_val as u32).to_le(),
+                            );
+                            scratch.clean_range_nodsb(CL_THRESHOLD_OFF, 64);
+                            shim::dsb_sy();
+                            core::ptr::write_volatile(
+                                scratch.cpu.add(CL_QSTATE_OFF + 0x40).cast::<u32>(),
+                                next_head.to_le(),
+                            );
+                            scratch.clean_range(CL_QSTATE_OFF, 0x60);
+                            shim::dsb_sy();
+                        }
+
+                        self.fw.published_or_lost(
+                            self.fw.submit_classic_work(
+                                cl_room,
+                                qinfo_va,
+                                next_head as u16,
+                                self.event_id as u8,
+                                is_first,
+                            ),
+                            "compute doorbell refused",
+                        );
+                        pipe.registered = true;
+                        self.fw.classic_note_compute(self.vm.id, fence.clone());
+                        g.last_was_compute = true;
+                        fence
+                    } else {
+                        let (fence, stamp_val) = self.stamp_slot.push_full(
+                            cmd.seq,
+                            true,
+                            core::ptr::null_mut(),
+                            ts_writes,
+                        )?;
+                        let rollback = StampRollback::new(&self.stamp_slot, stamp_val);
+                        /* SKSM Compute (G17P HAL200 / M5 HAL300) */
+                        let comp_prior_render = if cmd.compute.prior_render != 0
+                            && self.render_stamp_slot.in_flight() > 0
+                        {
+                            /* On M5 (HAL300), cross-engine FS -> Compute MUST use class 1
+                             * (COMPLETION_DEPENDENCY), not class 2 (COMPUTE_PIPELINED_DEPENDENCY). */
+                            let dep_class = if self.spec.is_m5_family() { 1u64 } else { 2u64 };
+                            g.last_fs_kick.map(|(fqid, fts)| (fqid, fts, dep_class))
+                        } else {
+                            None
+                        };
+                        let sc: &mut SksmComputeGraph =
+                            &mut **g.sksm_compute.as_mut().ok_or(ENODEV)?;
+                        let wn_claim = wn.take().ok_or(ENODEV)?;
+                        let sk_room = room.as_mut().ok_or(ENODEV)?;
+                        let is_m5 = sc.is_m5;
+                        let prio: u8 = SKSM_COMPUTE_PRIORITY;
+                        let policy: u16 = 2;
+                        let qos_class: u8 = if is_m5 { 4 } else { 0x0f };
+                        let qos_share: u32 = 8192;
+                        let qos_slot = self.qid;
+                        let scheduler_va = sc.ctx_state.gpu_va;
+
+                        let is_first = sc.submitted == 0;
+                        let kick_count = sc.submitted as u32;
+                        let dslot = (sc.submitted as usize) % sc.desc_slots;
+                        let rslot = (sc.submitted as usize) % SKSM_COMP_REC_SLOTS;
+                        /* Nothing below fails: the work is published. The kick timestamp is taken
+                         * only now, so a failed attempt never leaves a gap in the chain. */
+                        rollback.commit();
+                        let (wn_word, wn_idx) =
+                            wn_claim.keep(&mut sc.wn_active_mask, &mut sc.wn_stamp, stamp_val);
+                        let emit_cfg = !is_m5 && (is_first || sc.needs_reconfig);
+                        sc.needs_reconfig = false;
+                        let (prev_ts, kick_ts) = self.fw.qid_next_ts(self.qid);
+                        sc.submitted = sc.submitted.wrapping_add(1);
+                        let wn_off = 0x4000 + wn_idx * 0x100;
+                        let work_node_va = sc.ctx_state.gpu_va + wn_off as u64;
+
+                        let desc_off = dslot * SKSM_COMP_DESC_STRIDE;
+                        let desc_fw_va = sc.descriptors.gpu_va + desc_off as u64;
+                        let desc_low_va = sc.desc_gva + desc_off as u64;
+                        let rec_off = rslot * SKSM_COMP_REC_STRIDE;
+                        let cfg_va = sc.records.gpu_va + rec_off as u64;
+                        let pred_va = sc.records.gpu_va + (rec_off + 0x400) as u64;
+                        let ann_va = sc.records.gpu_va + (rec_off + 0x800) as u64;
+                        let ts_va = sc.records.gpu_va + (rec_off + 0x1000) as u64;
+                        let target_stamp = (stamp_val as u32).wrapping_mul(0x100);
+                        sc.last_target_stamp = target_stamp;
+                        let support_va = sc.support.gpu_va;
+
+                        /* Freshly initialize this retired WriteCombined WorkNode (0xc8 B only,
+                         * preserving the firmware-owned [0xc8..0x100) stride tail) & counters. */
+                        // SAFETY: `ctx_state` is 48 KiB WriteCombined, `wn_idx < 63`, `fl_state + 0` is coherent.
+                        unsafe {
+                            init_sksm_work_node_wc(
+                                sc.ctx_state.cpu,
+                                sc.ctx_state.gpu_va,
+                                wn_idx,
+                                wn_word,
+                                1,
+                            );
+
+                            let fp = sc.fl_state.cpu.cast::<u64>();
+                            let fv = u64::from_le(core::ptr::read_volatile(fp)).wrapping_add(1);
+                            core::ptr::write_volatile(fp, fv.to_le());
+                            sc.fl_state.clean_range_nodsb(0, 64);
+                        }
+
+                        let matrix_ops = is_m5
+                            && (cmd.compute.compute_flags
+                                & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_USES_MATRIX)
+                                != 0;
+                        let cargs = SksmComputeArgs {
+                            desc_low_va,
+                            preempt_gva: sc.preempt_gva,
+                            operand_gva: sc.operand_gva,
+                            usage_gva: sc.usage_gva,
+                            usage_fw_va: sc.usage.gpu_va,
+                            cdm_base_va: cmd.compute.cdm_ctrl_stream_base,
+                            cdm_end_va: cmd
+                                .compute
+                                .cdm_ctrl_stream_end
+                                .saturating_sub(4)
+                                .max(cmd.compute.cdm_ctrl_stream_base),
+                            sampler_heap_va: cmd.compute.sampler_heap,
+                            sampler_count: cmd.compute.sampler_count,
+                            usc_exec_base: self.usc_exec_base,
+                            work_state_va: work_node_va,
+                            work_state_word: wn_word,
+                            free_list_slot: sc.fl_slot,
+                            free_list_control_va: sc.fl_ctrl.gpu_va,
+                            stamp_va: support_va + SKSM_SUPPORT_STAMP_OFF as u64,
+                            aux_stamp_va: support_va + (SKSM_SUPPORT_STAMP_OFF + 8) as u64,
+                            status_va: [support_va + 0x310, support_va + 0x318],
+                            /* TTB1 firmware-written timestamp pointers must remain kernel-owned */
+                            ts_start_va: ts_va,
+                            ts_end_va: ts_va + 8,
+                            qid: self.qid,
+                            context_id: self.vm.asid,
+                            kick_ts,
+                            kick_count,
+                            stamp_val: target_stamp,
+                            num_clusters: self.num_clusters,
+                            matrix_ops,
+                            resource_control: if cmd.has_resources {
+                                cmd.compute_plan.resource_control()
+                            } else {
+                                resources::DEFAULT_RESOURCE_CONTROL
+                            },
+                            resource_policy: if cmd.has_resources {
+                                cmd.compute_plan.resource_policy()
+                            } else {
+                                resources::DEFAULT_RESOURCE_POLICY
+                            },
+                        };
+
+                        // SAFETY: `desc_off + 0x1000 <= descriptors.size`.
+                        unsafe {
+                            let dst = core::slice::from_raw_parts_mut(
+                                sc.descriptors.cpu.add(desc_off),
+                                0x1000,
+                            );
+                            if is_m5 {
+                                cmd::encode_sksm_compute_m5(dst, &cargs);
+                            } else {
+                                cmd::encode_sksm_compute_g17p(dst, &cargs);
+                            }
+                        }
+                        if is_m5 {
+                            shim::dsb_sy();
+                        } else {
+                            sc.descriptors.clean_range_nodsb(desc_off, 0x1000);
+                        }
+
+                        /* Write 0x200-byte KickEntry at kick_ring[kick_ts & 0xff] */
+                        let mut comp_deps: [(u32, u64, u64); 1] = [(0, 0, 0)];
+                        let comp_deps_len = if let Some(dep) = comp_prior_render {
+                            comp_deps[0] = dep;
+                            1
+                        } else {
+                            0
+                        };
+                        let ke_off = ((kick_ts & 0xff) as usize) * 0x200;
+                        let parent_ts = sc.kick_parent.take(prev_ts);
+                        // SAFETY: `ke_off + 0x200 <= 0x20000`.
+                        unsafe {
+                            let ke = core::slice::from_raw_parts_mut(
+                                sc.kick_ring.cpu.add(ke_off),
+                                0x200,
+                            );
+                            cmd::encode_sksm_kick_entry(
+                                ke,
+                                self.qid,
+                                prio,
+                                kick_ts,
+                                parent_ts,
+                                &comp_deps[..comp_deps_len],
+                                desc_fw_va,
+                                desc_low_va,
+                                sc.graph.gpu_va,
+                                qos_slot,
+                                self.vm.asid,
+                                is_m5,
+                                matrix_ops,
+                            );
+                        }
+                        sc.kick_ring.clean_range_nodsb(ke_off, 0x200);
+
+                        /* Write QueueConfig (only when needed) & Announce/Notification records */
+                        // SAFETY: `rec_off + 0x1000 <= records.size`.
+                        unsafe {
+                            let rbase = sc.records.cpu.add(rec_off);
+                            if is_m5 || emit_cfg {
+                                let cfg = core::slice::from_raw_parts_mut(rbase, 0xc0);
+                                cmd::encode_sksm_queue_config(
+                                    cfg,
+                                    sc.kick_gva,
+                                    sc.kick_ring.gpu_va,
+                                    self.qid,
+                                    !is_m5 && is_first,
+                                    prio,
+                                    2, /* Compute */
+                                    policy,
+                                    self.vm.asid,
+                                    sc.fl_ctrl.gpu_va,
+                                    sc.fl_gen,
+                                    sc.fl_slot,
+                                    scheduler_va,
+                                    qos_slot,
+                                    is_first || emit_cfg,
+                                    1,
+                                    0,
+                                    u64::MAX,
+                                    u32::MAX,
+                                    u32::MAX,
+                                    if is_m5 && is_first {
+                                        Some(prev_ts)
+                                    } else {
+                                        None
+                                    },
+                                    is_first || emit_cfg,
+                                );
+                            }
+                            if is_m5 {
+                                let notif = core::slice::from_raw_parts_mut(rbase.add(0x800), 0x40);
+                                cmd::encode_sksm_kick_predecessor(notif, self.qid, kick_ts);
+                            } else {
+                                let ann = core::slice::from_raw_parts_mut(rbase.add(0x800), 0x40);
+                                cmd::encode_sksm_kick_announce(ann, self.qid, prio, 2, kick_ts);
+                                if is_first {
+                                    /* Names the same parent as the kick entry, as stock's
+                                     * `KickPredecessor` does. */
+                                    let pred =
+                                        core::slice::from_raw_parts_mut(rbase.add(0x400), 0x40);
+                                    cmd::encode_sksm_kick_predecessor(pred, self.qid, parent_ts);
+                                }
+                            }
+                        }
+                        if is_m5 || emit_cfg {
+                            sc.records.clean_range_nodsb(rec_off, 0xc0);
+                        }
+                        sc.records.clean_range_nodsb(rec_off + 0x800, 0x40);
+                        if !is_m5 && is_first {
+                            sc.records.clean_range_nodsb(rec_off + 0x400, 0x40);
+                        }
+
+                        if !is_m5 {
+                            if is_first {
+                                /* G17P 26A428 (PoweredRenderPairs): firmware registers compute queues from
+                                 * QueueConfig(install=true) in the item ring — NEVER touch KSM MMIO here. */
+                                self.fw.activate_sksm_compute();
+                            }
+                            if let Some(ref ch) = sc.context_high {
+                                // SAFETY: `ch.cpu` is 128 KiB coherent DMA memory.
+                                unsafe {
+                                    if is_first {
+                                        let ci = core::slice::from_raw_parts_mut(
+                                            ch.cpu.add(0x200),
+                                            0x200,
+                                        );
+                                        cmd::encode_sksm_queue_context_item(
+                                            ci,
+                                            desc_fw_va,
+                                            sc.graph.gpu_va,
+                                            self.qid,
+                                        );
+                                        ch.clean_range(0x200, 0x200);
+                                    } else {
+                                        core::ptr::write_volatile(
+                                            ch.cpu.add(0x210).cast::<u64>(),
+                                            desc_fw_va.to_le(),
+                                        );
+                                        ch.clean_range(0x200, 64);
+                                    }
+                                }
+                            }
+                            self.fw.sksm_qos_publish(
+                                self.qid,
+                                qos_slot,
+                                2,
+                                scheduler_va,
+                                qos_class,
+                                qos_share,
+                            );
+                            sc.append_item(desc_fw_va);
+                            if emit_cfg {
+                                sc.append_item(cfg_va);
+                            }
+                            sc.append_item(ann_va);
+                            if is_first {
+                                sc.append_item(pred_va);
+                            }
+                            sc.publish_item_prod();
+                            sc.rec_item_end[rslot] = Some(sc.item_prod);
+                            sc.desc_item_end[dslot] = Some(sc.item_prod);
+                            self.fw.submit_sksm_work_slot(
+                                sk_room,
+                                sc.graph.gpu_va,
+                                self.qid,
+                                sc.item_prod as u16,
+                                is_first,
+                            );
+                            self.fw.published_or_lost(
+                                self.fw.ring_sksm_mailbox_doorbell(2, prio),
+                                "compute doorbell refused",
+                            );
+                        } else {
+                            self.fw.sksm_qos_publish(
+                                self.qid,
+                                qos_slot,
+                                2,
+                                scheduler_va,
+                                qos_class,
+                                qos_share,
+                            );
+                            sc.append_item(cfg_va);
+                            sc.append_item(ann_va);
+                            sc.publish_item_prod();
+                            sc.rec_item_end[rslot] = Some(sc.item_prod);
+                            sc.desc_item_end[dslot] = Some(sc.item_prod);
+                            self.fw.submit_sksm_work_slot(
+                                sk_room,
+                                sc.graph.gpu_va,
+                                self.qid,
+                                sc.item_prod as u16,
+                                false,
+                            );
+                            self.fw.published_or_lost(
+                                self.fw.sksm_submit_m5_compute(
+                                    self.qid,
+                                    sc.kick_gva,
+                                    prio,
+                                    is_first,
+                                    true,
+                                ),
+                                "M5 compute host port refused",
+                            );
+                            self.fw.note_m5_submission_history(1);
+                            self.fw.published_or_lost(
+                                self.fw.ring_sksm_mailbox_doorbell(2, prio),
+                                "compute doorbell refused",
+                            );
+                        }
+                        g.last_comp_kick = Some((self.qid, kick_ts));
+                        g.last_comp_visible = (cmd.compute.compute_flags
+                            & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_VISIBLE_COMPLETION)
+                            != 0;
+                        if cmd.has_timestamps {
+                            g.pending_comp_ts = true;
+                        }
+                        g.last_was_compute = true;
+                        fence
+                    }
+                } else if self.spec.is_classic() {
+                    let comp_bar = if self.stamp_slot.in_flight() > 0 {
+                        g.classic_comp.as_ref().and_then(|cp| {
+                            if cp.submitted > 0 {
+                                Some((
+                                    cp.fw_scratch.gpu_va + CL_USER_STAMP_OFF as u64,
+                                    cp.last_target,
+                                    cp.event_id,
+                                ))
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    let (mut rp_guard, prepared_rgen) = classic_render.take().ok_or(ENODEV)?;
+                    let fs_room = room.as_mut().ok_or(ENODEV)?;
+                    let ta_room = room2.as_mut().ok_or(ENODEV)?;
+                    let st = (*rp_guard).as_mut().ok_or(ENODEV)?;
+                    let render_in_flight = st.stamp_slot.in_flight() > 0;
+                    let rslot = (st.pipe.submitted as usize) % CLASSIC_RENDER_SLOTS;
+
+                    let (fence, stamp_val) =
+                        st.stamp_slot
+                            .push_full(cmd.seq, false, g.progress_vmap_ptr, ts_writes)?;
+                    let rollback = StampRollback::new(&st.stamp_slot, stamp_val);
+                    let (acq, reset_changed) = Vm::classic_render_acquire(
+                        st.pipe.pool.as_deref().ok_or(ENODEV)?,
+                        self.vm.id,
+                        rslot,
+                        prepared_rgen,
+                    );
+                    rollback.commit();
+                    st.last_render_had_initbm = acq.init_buffer;
+                    let geo = ClassicGeometry::new(
+                        &cmd.render,
+                        acq.heap_gva,
+                        self.num_clusters,
+                        self.spec.gpu_gen,
+                    );
+                    let pipe: &mut crate::fw::ClassicRenderPipe = &mut st.pipe;
+                    if reset_changed {
+                        pipe.slot_target = [0; CLASSIC_RENDER_SLOTS];
+                    }
+                    let rg = &pipe.rgraph;
+                    let rw = &pipe.rwork;
+                    let target_stamp = (stamp_val as u32).wrapping_mul(0x100);
+                    let is_first_r = !pipe.registered;
+                    let prev_submitted = pipe.submitted;
+                    let prev_fs_target = pipe.last_target;
+                    let draw_uuid = (pipe.submitted as u32).wrapping_add(1);
+                    pipe.submitted = pipe.submitted.wrapping_add(1);
+                    pipe.last_target = target_stamp;
+                    pipe.last_rgen = prepared_rgen;
+
+                    let rw_off = rslot * CL_R_WORK_SLOT_STRIDE;
+                    let ta_work_off = rw_off;
+                    let ta_seq_off = rw_off + 0x2000;
+                    let ta_bar_off = rw_off + 0x3000; /* per-slot isolated Compute->TA barrier */
+                    let fs_work_off = rw_off + 0x4000;
+                    let fs_seq_off = rw_off + 0x6000;
+                    let fs_bar_off = rw_off + 0x7000; /* per-slot isolated Compute->FS barrier */
+
+                    let rbase = rg.gpu_va;
+                    let ta_qinfo_va = rbase + CL_R_TA_QINFO_OFF as u64;
+                    let fs_qinfo_va = rbase + CL_R_FS_QINFO_OFF as u64;
+                    let rrefs = ClassicRenderRefs {
+                        ta_notifier: rbase + CL_R_TA_NOTIFIER_OFF as u64,
+                        fs_notifier: rbase + CL_R_FS_NOTIFIER_OFF as u64,
+                        qinfo: [ta_qinfo_va, fs_qinfo_va],
+                        user_stamp: [
+                            rbase + CL_R_TA_USER_STAMP_OFF as u64,
+                            rbase + CL_R_FS_USER_STAMP_OFF as u64,
+                        ],
+                        fw_stamp: [
+                            rbase + CL_R_TA_FW_STAMP_OFF as u64,
+                            rbase + CL_R_FS_FW_STAMP_OFF as u64,
+                        ],
+                        uma_mgr: acq.uma_mgr_fw,
+                        uma_aux: acq.uma_aux_fw,
+                        uma_gpu: acq.uma_gpu,
+                        pb_mgr: acq.pb_mgr_fw,
+                        pb_init_blocks: acq.pb_init_blocks,
+                        parameter_id: acq.parameter_id,
+                        activity: [
+                            self.fw.classic_ta_activity_va(),
+                            self.fw.classic_fs_activity_va(),
+                        ],
+                        counter: [acq.uma_submitted, acq.uma_submitted - 1],
+                        uma_submitted: acq.uma_submitted,
+                        uuid: draw_uuid,
+                        usc_base: self.usc_exec_base,
+                        event: [pipe.ta_event_id, pipe.fs_event_id],
+                    };
+                    let prefs = ClassicPassRefs {
+                        ta_work: rw.gpu_va + ta_work_off as u64,
+                        ta_work_gva: pipe.rwork_gva + ta_work_off as u64,
+                        fs_work: rw.gpu_va + fs_work_off as u64,
+                        fs_work_gva: pipe.rwork_gva + fs_work_off as u64,
+                        ta_seq: rw.gpu_va + ta_seq_off as u64,
+                        fs_seq: rw.gpu_va + fs_seq_off as u64,
+                        scene: acq.scene_fw,
+                        tpc_gva: acq.tpc_gva,
+                        tpc_fw: acq.tpc_fw,
+                        tilemap_gva: acq.tilemap_gva,
+                        heap_gva: acq.heap_gva,
+                        scene_user_gva: acq.scene_user_gva,
+                        scene_list_gva: acq.scene_list_gva,
+                        scratch_fw: acq.scratch_fw,
+                        pre_gva: acq.pre_gva,
+                        aux_gva: acq.aux_gva,
+                    };
+
+                    // SAFETY: `acq.scene_cpu` is 16 KiB; `rw_off + 0x8000 <= CL_R_WORK_TOTAL_BYTES`.
+                    unsafe {
+                        let sc = core::slice::from_raw_parts_mut(acq.scene_cpu, 0x800);
+                        cmd::encode_classic_scene(
+                            sc,
+                            &rrefs,
+                            &prefs,
+                            self.vm.asid,
+                            target_stamp,
+                            acq.init_buffer,
+                        );
+                        shim::clean_range_nodsb(acq.scene_cpu, 0x800);
+
+                        let ta_w = core::slice::from_raw_parts_mut(rw.cpu.add(ta_work_off), 0x940);
+                        let ta_s = core::slice::from_raw_parts_mut(rw.cpu.add(ta_seq_off), 0x300);
+                        let fs_w = core::slice::from_raw_parts_mut(rw.cpu.add(fs_work_off), 0xca0);
+                        let fs_s = core::slice::from_raw_parts_mut(rw.cpu.add(fs_seq_off), 0x380);
+                        cmd::encode_classic_ta_v26(
+                            ta_w,
+                            ta_s,
+                            is_g15_abi,
+                            &rrefs,
+                            &prefs,
+                            &cmd.render,
+                            &geo,
+                            self.vm.asid,
+                            target_stamp,
+                        );
+                        cmd::encode_classic_fs_v26(
+                            fs_w,
+                            fs_s,
+                            is_g15_abi,
+                            &rrefs,
+                            &prefs,
+                            &cmd.render,
+                            &geo,
+                            self.vm.asid,
+                            target_stamp,
+                        );
+                    }
+                    rw.clean_range_nodsb(ta_work_off, 0x940);
+                    rw.clean_range_nodsb(ta_seq_off, 0x300);
+                    rw.clean_range_nodsb(fs_work_off, 0xca0);
+                    rw.clean_range_nodsb(fs_seq_off, 0x380);
+                    shim::dsb_sy();
+
+                    /* Push TA ring entries:
+                     * [Compute->TA hold barrier before InitBM if active], [InitBM],
+                     * [optional FS->TA barrier], [optional Compute->TA barrier], ta_work */
+                    let mut ta_head = pipe.ta_head;
+                    let mut ta_waited_compute = false;
+                    if acq.init_buffer && (cmd.render.ta_prior_compute != 0 || is_g15_abi) {
+                        if let Some((comp_user_stamp_va, comp_target, comp_ev)) = comp_bar {
+                            let ta_comp_bar_off = ta_bar_off + 0x40;
+                            // SAFETY: `ta_comp_bar_off + 0x40 <= CL_R_WORK_TOTAL_BYTES`.
+                            unsafe {
+                                let bd = core::slice::from_raw_parts_mut(
+                                    rw.cpu.add(ta_comp_bar_off),
+                                    0x40,
+                                );
+                                cmd::encode_classic_barrier(
+                                    bd,
+                                    comp_user_stamp_va,
+                                    comp_target,
+                                    comp_ev,
+                                    target_stamp,
+                                    true,
+                                );
+                            }
+                            rw.clean_range_nodsb(ta_comp_bar_off, 0x40);
+                            let idx = (ta_head & 0xff) as usize;
+                            ta_head = (ta_head + 1) & 0xff;
+                            // SAFETY: inside `CL_R_TA_RING_OFF`.
+                            unsafe {
+                                core::ptr::write_volatile(
+                                    rg.cpu.add(CL_R_TA_RING_OFF + idx * 8).cast::<u64>(),
+                                    (rw.gpu_va + ta_comp_bar_off as u64).to_le(),
+                                );
+                                rg.clean_range_nodsb(CL_R_TA_RING_OFF + idx * 8, 64);
+                            }
+                            ta_waited_compute = true;
+                        }
+                    }
+                    if acq.init_buffer {
+                        let idx = (ta_head & 0xff) as usize;
+                        ta_head = (ta_head + 1) & 0xff;
+                        // SAFETY: inside `CL_R_TA_RING_OFF` (256 x 8 B).
+                        unsafe {
+                            core::ptr::write_volatile(
+                                rg.cpu.add(CL_R_TA_RING_OFF + idx * 8).cast::<u64>(),
+                                (acq.scene_fw + 0x300).to_le(),
+                            );
+                            rg.clean_range_nodsb(CL_R_TA_RING_OFF + idx * 8, 64);
+                        }
+                    }
+                    if !acq.init_buffer
+                        && render_in_flight
+                        && cmd.render.ta_prior_render != 0
+                        && prev_submitted > 0
+                        && prev_fs_target != 0
+                    {
+                        // SAFETY: `ta_bar_off + 0x40 <= CL_R_WORK_TOTAL_BYTES`.
+                        unsafe {
+                            let bd = core::slice::from_raw_parts_mut(rw.cpu.add(ta_bar_off), 0x40);
                             cmd::encode_classic_barrier(
                                 bd,
-                                comp_user_stamp_va,
-                                comp_target,
-                                comp_ev,
+                                rrefs.fw_stamp[1],
+                                prev_fs_target,
+                                pipe.fs_event_id,
                                 target_stamp,
                                 true,
                             );
                         }
-                        rw.clean_range_nodsb(ta_comp_bar_off, 0x40);
+                        rw.clean_range_nodsb(ta_bar_off, 0x40);
                         let idx = (ta_head & 0xff) as usize;
                         ta_head = (ta_head + 1) & 0xff;
                         // SAFETY: inside `CL_R_TA_RING_OFF`.
                         unsafe {
                             core::ptr::write_volatile(
                                 rg.cpu.add(CL_R_TA_RING_OFF + idx * 8).cast::<u64>(),
-                                (rw.gpu_va + ta_comp_bar_off as u64).to_le(),
+                                (rw.gpu_va + ta_bar_off as u64).to_le(),
                             );
                             rg.clean_range_nodsb(CL_R_TA_RING_OFF + idx * 8, 64);
                         }
-                        ta_waited_compute = true;
                     }
-                }
-                if acq.init_buffer {
-                    let idx = (ta_head & 0xff) as usize;
+                    if !ta_waited_compute && cmd.render.ta_prior_compute != 0 {
+                        if let Some((comp_user_stamp_va, comp_target, comp_ev)) = comp_bar {
+                            let ta_comp_bar_off = ta_bar_off + 0x40;
+                            // SAFETY: `ta_comp_bar_off + 0x40 <= CL_R_WORK_TOTAL_BYTES`.
+                            unsafe {
+                                let bd = core::slice::from_raw_parts_mut(
+                                    rw.cpu.add(ta_comp_bar_off),
+                                    0x40,
+                                );
+                                cmd::encode_classic_barrier(
+                                    bd,
+                                    comp_user_stamp_va,
+                                    comp_target,
+                                    comp_ev,
+                                    target_stamp,
+                                    is_g15_abi || acq.init_buffer,
+                                );
+                            }
+                            rw.clean_range_nodsb(ta_comp_bar_off, 0x40);
+                            let idx = (ta_head & 0xff) as usize;
+                            ta_head = (ta_head + 1) & 0xff;
+                            // SAFETY: inside `CL_R_TA_RING_OFF`.
+                            unsafe {
+                                core::ptr::write_volatile(
+                                    rg.cpu.add(CL_R_TA_RING_OFF + idx * 8).cast::<u64>(),
+                                    (rw.gpu_va + ta_comp_bar_off as u64).to_le(),
+                                );
+                                rg.clean_range_nodsb(CL_R_TA_RING_OFF + idx * 8, 64);
+                            }
+                            ta_waited_compute = true;
+                        }
+                    }
+                    let ta_idx = (ta_head & 0xff) as usize;
                     ta_head = (ta_head + 1) & 0xff;
-                    // SAFETY: inside `CL_R_TA_RING_OFF` (256 x 8 B).
+                    pipe.ta_head = ta_head;
+                    // SAFETY: inside `CL_R_TA_RING_OFF`, `CL_R_THRESHOLD_OFF`, & `CL_R_TA_QSTATE_OFF`.
                     unsafe {
                         core::ptr::write_volatile(
-                            rg.cpu.add(CL_R_TA_RING_OFF + idx * 8).cast::<u64>(),
-                            (acq.scene_fw + 0x300).to_le(),
+                            rg.cpu.add(CL_R_TA_RING_OFF + ta_idx * 8).cast::<u64>(),
+                            prefs.ta_work.to_le(),
                         );
-                        rg.clean_range_nodsb(CL_R_TA_RING_OFF + idx * 8, 64);
-                    }
-                }
-                if !acq.init_buffer
-                    && render_in_flight
-                    && cmd.render.ta_prior_render != 0
-                    && prev_submitted > 0
-                    && prev_fs_target != 0
-                {
-                    // SAFETY: `ta_bar_off + 0x40 <= CL_R_WORK_TOTAL_BYTES`.
-                    unsafe {
-                        let bd = core::slice::from_raw_parts_mut(rw.cpu.add(ta_bar_off), 0x40);
-                        cmd::encode_classic_barrier(
-                            bd,
-                            rrefs.fw_stamp[1],
-                            prev_fs_target,
-                            pipe.fs_event_id,
-                            target_stamp,
-                            true,
-                        );
-                    }
-                    rw.clean_range_nodsb(ta_bar_off, 0x40);
-                    let idx = (ta_head & 0xff) as usize;
-                    ta_head = (ta_head + 1) & 0xff;
-                    // SAFETY: inside `CL_R_TA_RING_OFF`.
-                    unsafe {
+                        rg.clean_range_nodsb(CL_R_TA_RING_OFF + ta_idx * 8, 64);
+                        /* Advance both TA & FS notifier thresholds to this pair's dense draw ordinal
+                         * before publishing TA/FS producers (matches g16::engine). */
                         core::ptr::write_volatile(
-                            rg.cpu.add(CL_R_TA_RING_OFF + idx * 8).cast::<u64>(),
-                            (rw.gpu_va + ta_bar_off as u64).to_le(),
+                            rg.cpu.add(CL_R_THRESHOLD_OFF).cast::<u32>(),
+                            (stamp_val as u32).to_le(),
                         );
-                        rg.clean_range_nodsb(CL_R_TA_RING_OFF + idx * 8, 64);
+                        core::ptr::write_volatile(
+                            rg.cpu.add(CL_R_THRESHOLD_OFF + 8).cast::<u32>(),
+                            (stamp_val as u32).to_le(),
+                        );
+                        rg.clean_range_nodsb(CL_R_THRESHOLD_OFF, 64);
+                        shim::dsb_sy();
+                        core::ptr::write_volatile(
+                            rg.cpu.add(CL_R_TA_QSTATE_OFF + 0x40).cast::<u32>(),
+                            ta_head.to_le(),
+                        );
+                        rg.clean_range(CL_R_TA_QSTATE_OFF, 0x60);
                     }
-                }
-                if !ta_waited_compute && cmd.render.ta_prior_compute != 0 {
-                    if let Some((comp_user_stamp_va, comp_target, comp_ev)) = comp_bar {
-                        let ta_comp_bar_off = ta_bar_off + 0x40;
-                        // SAFETY: `ta_comp_bar_off + 0x40 <= CL_R_WORK_TOTAL_BYTES`.
-                        unsafe {
-                            let bd =
-                                core::slice::from_raw_parts_mut(rw.cpu.add(ta_comp_bar_off), 0x40);
-                            cmd::encode_classic_barrier(
-                                bd,
-                                comp_user_stamp_va,
-                                comp_target,
-                                comp_ev,
-                                target_stamp,
-                                is_g15_abi || acq.init_buffer,
-                            );
-                        }
-                        rw.clean_range_nodsb(ta_comp_bar_off, 0x40);
-                        let idx = (ta_head & 0xff) as usize;
-                        ta_head = (ta_head + 1) & 0xff;
-                        // SAFETY: inside `CL_R_TA_RING_OFF`.
-                        unsafe {
-                            core::ptr::write_volatile(
-                                rg.cpu.add(CL_R_TA_RING_OFF + idx * 8).cast::<u64>(),
-                                (rw.gpu_va + ta_comp_bar_off as u64).to_le(),
-                            );
-                            rg.clean_range_nodsb(CL_R_TA_RING_OFF + idx * 8, 64);
-                        }
-                        ta_waited_compute = true;
-                    }
-                }
-                let ta_idx = (ta_head & 0xff) as usize;
-                ta_head = (ta_head + 1) & 0xff;
-                pipe.ta_head = ta_head;
-                // SAFETY: inside `CL_R_TA_RING_OFF`, `CL_R_THRESHOLD_OFF`, & `CL_R_TA_QSTATE_OFF`.
-                unsafe {
-                    core::ptr::write_volatile(
-                        rg.cpu.add(CL_R_TA_RING_OFF + ta_idx * 8).cast::<u64>(),
-                        prefs.ta_work.to_le(),
-                    );
-                    rg.clean_range_nodsb(CL_R_TA_RING_OFF + ta_idx * 8, 64);
-                    /* Advance both TA & FS notifier thresholds to this pair's dense draw ordinal
-                     * before publishing TA/FS producers (matches g16::engine). */
-                    core::ptr::write_volatile(
-                        rg.cpu.add(CL_R_THRESHOLD_OFF).cast::<u32>(),
-                        (stamp_val as u32).to_le(),
-                    );
-                    core::ptr::write_volatile(
-                        rg.cpu.add(CL_R_THRESHOLD_OFF + 8).cast::<u32>(),
-                        (stamp_val as u32).to_le(),
-                    );
-                    rg.clean_range_nodsb(CL_R_THRESHOLD_OFF, 64);
-                    shim::dsb_sy();
-                    core::ptr::write_volatile(
-                        rg.cpu.add(CL_R_TA_QSTATE_OFF + 0x40).cast::<u32>(),
-                        ta_head.to_le(),
-                    );
-                    rg.clean_range(CL_R_TA_QSTATE_OFF, 0x60);
-                }
 
-                /* Push FS ring entries: [optional Compute->FS barrier FIRST], own-TA barrier
-                 * (scene + 0x340), fs_work (matches g16::engine::submit_render). */
-                let mut fs_head = pipe.fs_head;
-                if cmd.render.frag_prior_compute != 0 && !ta_waited_compute {
-                    if let Some((comp_user_stamp_va, comp_target, comp_ev)) = comp_bar {
-                        // SAFETY: `fs_bar_off + 0x40 <= CL_R_WORK_TOTAL_BYTES`.
-                        unsafe {
-                            let bd = core::slice::from_raw_parts_mut(rw.cpu.add(fs_bar_off), 0x40);
-                            cmd::encode_classic_barrier(
-                                bd,
-                                comp_user_stamp_va,
-                                comp_target,
-                                comp_ev,
-                                target_stamp,
-                                is_g15_abi || acq.init_buffer,
-                            );
+                    /* Push FS ring entries: [optional Compute->FS barrier FIRST], own-TA barrier
+                     * (scene + 0x340), fs_work (matches g16::engine::submit_render). */
+                    let mut fs_head = pipe.fs_head;
+                    if cmd.render.frag_prior_compute != 0 && !ta_waited_compute {
+                        if let Some((comp_user_stamp_va, comp_target, comp_ev)) = comp_bar {
+                            // SAFETY: `fs_bar_off + 0x40 <= CL_R_WORK_TOTAL_BYTES`.
+                            unsafe {
+                                let bd =
+                                    core::slice::from_raw_parts_mut(rw.cpu.add(fs_bar_off), 0x40);
+                                cmd::encode_classic_barrier(
+                                    bd,
+                                    comp_user_stamp_va,
+                                    comp_target,
+                                    comp_ev,
+                                    target_stamp,
+                                    is_g15_abi || acq.init_buffer,
+                                );
+                            }
+                            rw.clean_range_nodsb(fs_bar_off, 0x40);
+                            let idx = (fs_head & 0xff) as usize;
+                            fs_head = (fs_head + 1) & 0xff;
+                            // SAFETY: inside `CL_R_FS_RING_OFF`.
+                            unsafe {
+                                core::ptr::write_volatile(
+                                    rg.cpu.add(CL_R_FS_RING_OFF + idx * 8).cast::<u64>(),
+                                    (rw.gpu_va + fs_bar_off as u64).to_le(),
+                                );
+                                rg.clean_range_nodsb(CL_R_FS_RING_OFF + idx * 8, 64);
+                            }
                         }
-                        rw.clean_range_nodsb(fs_bar_off, 0x40);
+                    }
+                    {
                         let idx = (fs_head & 0xff) as usize;
                         fs_head = (fs_head + 1) & 0xff;
                         // SAFETY: inside `CL_R_FS_RING_OFF`.
                         unsafe {
                             core::ptr::write_volatile(
                                 rg.cpu.add(CL_R_FS_RING_OFF + idx * 8).cast::<u64>(),
-                                (rw.gpu_va + fs_bar_off as u64).to_le(),
+                                (acq.scene_fw + 0x340).to_le(),
                             );
                             rg.clean_range_nodsb(CL_R_FS_RING_OFF + idx * 8, 64);
                         }
                     }
-                }
-                {
-                    let idx = (fs_head & 0xff) as usize;
+                    let fs_idx = (fs_head & 0xff) as usize;
                     fs_head = (fs_head + 1) & 0xff;
-                    // SAFETY: inside `CL_R_FS_RING_OFF`.
+                    pipe.fs_head = fs_head;
+                    // SAFETY: inside `CL_R_FS_RING_OFF` & `CL_R_FS_QSTATE_OFF`.
                     unsafe {
                         core::ptr::write_volatile(
-                            rg.cpu.add(CL_R_FS_RING_OFF + idx * 8).cast::<u64>(),
-                            (acq.scene_fw + 0x340).to_le(),
+                            rg.cpu.add(CL_R_FS_RING_OFF + fs_idx * 8).cast::<u64>(),
+                            prefs.fs_work.to_le(),
                         );
-                        rg.clean_range_nodsb(CL_R_FS_RING_OFF + idx * 8, 64);
+                        rg.clean_range_nodsb(CL_R_FS_RING_OFF + fs_idx * 8, 64);
+                        shim::dsb_sy();
+                        core::ptr::write_volatile(
+                            rg.cpu.add(CL_R_FS_QSTATE_OFF + 0x40).cast::<u32>(),
+                            fs_head.to_le(),
+                        );
+                        rg.clean_range(CL_R_FS_QSTATE_OFF, 0x60);
                     }
-                }
-                let fs_idx = (fs_head & 0xff) as usize;
-                fs_head = (fs_head + 1) & 0xff;
-                pipe.fs_head = fs_head;
-                // SAFETY: inside `CL_R_FS_RING_OFF` & `CL_R_FS_QSTATE_OFF`.
-                unsafe {
-                    core::ptr::write_volatile(
-                        rg.cpu.add(CL_R_FS_RING_OFF + fs_idx * 8).cast::<u64>(),
-                        prefs.fs_work.to_le(),
-                    );
-                    rg.clean_range_nodsb(CL_R_FS_RING_OFF + fs_idx * 8, 64);
-                    shim::dsb_sy();
-                    core::ptr::write_volatile(
-                        rg.cpu.add(CL_R_FS_QSTATE_OFF + 0x40).cast::<u32>(),
-                        fs_head.to_le(),
-                    );
-                    rg.clean_range(CL_R_FS_QSTATE_OFF, 0x60);
-                }
 
-                /* Ring FS channel before TA channel so FS barrier is armed before TA starts */
-                if let Err(e) = self.fw.submit_classic_work(
-                    1, /* FS channel */
-                    fs_qinfo_va,
-                    fs_head as u16,
-                    pipe.fs_event_id as u8,
-                    is_first_r,
-                ) {
-                    st.stamp_slot.abort_all(e);
+                    /* Ring FS channel before TA channel so FS barrier is armed before TA starts */
+                    self.fw.published_or_lost(
+                        self.fw.submit_classic_work(
+                            fs_room,
+                            fs_qinfo_va,
+                            fs_head as u16,
+                            pipe.fs_event_id as u8,
+                            is_first_r,
+                        ),
+                        "FS doorbell refused",
+                    );
+                    self.fw.published_or_lost(
+                        self.fw.submit_classic_work(
+                            ta_room,
+                            ta_qinfo_va,
+                            ta_head as u16,
+                            pipe.ta_event_id as u8,
+                            is_first_r,
+                        ),
+                        "TA doorbell refused",
+                    );
+                    pipe.slot_target[rslot] = target_stamp;
+                    pipe.slot_ta_head[rslot] = ta_head;
+                    pipe.slot_fs_head[rslot] = fs_head;
+                    pipe.registered = true;
                     drop(rp_guard);
-                    self.stamp_slot.abort_all(e);
-                    return Err(e);
-                }
-                if let Err(e) = self.fw.submit_classic_work(
-                    0, /* TA channel */
-                    ta_qinfo_va,
-                    ta_head as u16,
-                    pipe.ta_event_id as u8,
-                    is_first_r,
-                ) {
-                    st.stamp_slot.abort_all(e);
-                    drop(rp_guard);
-                    self.stamp_slot.abort_all(e);
-                    return Err(e);
-                }
-                pipe.slot_target[rslot] = target_stamp;
-                pipe.slot_ta_head[rslot] = ta_head;
-                pipe.slot_fs_head[rslot] = fs_head;
-                pipe.registered = true;
-                if !self.fw.is_healthy() {
-                    st.stamp_slot.abort_all(EIO);
-                    drop(rp_guard);
-                    self.stamp_slot.abort_all(EIO);
-                    return Err(EIO);
-                }
-                drop(rp_guard);
-                self.fw.classic_note_render(self.vm.id, fence.clone());
-                g.last_was_compute = false;
-                fence
-            } else {
-                /* SKSM Render (G17P HAL200 & M5 HAL300); the pre-check took the graph. */
-                let ts_writes = self.resolve_timestamps(cmd, false)?;
-                let (fence, stamp_val) = self.render_stamp_slot.push_full(
-                    cmd.seq,
-                    false,
-                    core::ptr::null_mut(),
-                    ts_writes,
-                )?;
-                let rollback = StampRollback::new(&self.render_stamp_slot, stamp_val);
-                let cur_rgen = self.fw.reset_generation();
-                if g.last_sksm_reset_gen != cur_rgen {
-                    g.last_sksm_reset_gen = cur_rgen;
-                    g.last_comp_kick = None;
-                    g.last_comp_visible = false;
-                    g.last_fs_kick = None;
-                }
-                let prior_comp_kick = if self.stamp_slot.in_flight() > 0 {
-                    g.last_comp_kick
+                    self.fw.classic_note_render(self.vm.id, fence.clone());
+                    g.last_was_compute = false;
+                    fence
                 } else {
-                    None
-                };
-                let sr: &mut SksmRenderGraph = &mut **g.sksm_render.as_mut().ok_or(ENODEV)?;
-                if sr.last_reset_gen != cur_rgen {
-                    sr.last_reset_gen = cur_rgen;
-                    sr.needs_reconfig = true;
-                    sr.aux_fb_dirty = [true; SKSM_RENDER_SLOTS];
-                }
-                let is_m5 = sr.is_m5;
-                let prio: u8 = 2;
-                let policy: u16 = 2;
-                let qos_share: u32 = 8192;
-                let qos_slot = sr.ta_qid;
-                let scheduler_va = sr.ctx_state.gpu_va;
-                let pb_va = sr.pb_graph.gpu_va;
+                    /* SKSM Render (G17P HAL200 & M5 HAL300); the pre-check took the graph. */
+                    let (fence, stamp_val) = self.render_stamp_slot.push_full(
+                        cmd.seq,
+                        false,
+                        core::ptr::null_mut(),
+                        ts_writes,
+                    )?;
+                    let rollback = StampRollback::new(&self.render_stamp_slot, stamp_val);
+                    let prior_comp_kick = if self.stamp_slot.in_flight() > 0 {
+                        g.last_comp_kick
+                    } else {
+                        None
+                    };
+                    let sr: &mut SksmRenderGraph = &mut **g.sksm_render.as_mut().ok_or(ENODEV)?;
+                    let wn_claim = wn.take().ok_or(ENODEV)?;
+                    let sk_room = room.as_mut().ok_or(ENODEV)?;
+                    let is_m5 = sr.is_m5;
+                    let prio: u8 = 2;
+                    let policy: u16 = 2;
+                    let qos_share: u32 = 8192;
+                    let qos_slot = sr.ta_qid;
+                    let scheduler_va = sr.ctx_state.gpu_va;
+                    let pb_va = sr.pb_graph.gpu_va;
 
-                /* M5 cold-install (or cross-ASID reconfig on recycled graph) before render kick */
-                if is_m5 && (!sr.m5_installed || sr.needs_reconfig) {
-                    let reconfig = sr.m5_installed;
-                    let ta_cfg_va = sr.records.gpu_va;
-                    let fs_cfg_va = sr.records.gpu_va + 0x100;
-                    let seed_ts = self.fw.qid_last_ts(sr.ta_qid);
-                    let init_seed = seed_ts | ((seed_ts & 0xff) << 40);
-                    // SAFETY: `records.cpu` covers `0x200` bytes.
-                    unsafe {
-                        let ta_cfg = core::slice::from_raw_parts_mut(sr.records.cpu, 0xc0);
-                        cmd::encode_sksm_queue_config(
-                            ta_cfg,
-                            sr.ta_kick_gva,
-                            sr.ta_kick_ring.gpu_va,
-                            sr.ta_qid,
-                            !reconfig,
-                            prio,
-                            0, /* TA */
-                            policy,
-                            self.vm.asid,
-                            sr.fl_ctrl.gpu_va,
-                            sr.fl_gen,
-                            sr.fl_slot,
-                            scheduler_va,
-                            qos_slot,
-                            true,
-                            1,
-                            pb_va,
-                            sr.pb_token,
-                            sr.pb_slot,
-                            sr.pb_slot, /* M5 puts pb_slot in fragment_qid */
-                            Some(init_seed),
-                            true,
-                        );
-                        let fs_cfg =
-                            core::slice::from_raw_parts_mut(sr.records.cpu.add(0x100), 0xc0);
-                        cmd::encode_sksm_queue_config(
-                            fs_cfg,
-                            sr.fs_kick_gva,
-                            sr.fs_kick_ring.gpu_va,
-                            sr.fs_qid,
-                            !reconfig,
-                            prio,
-                            1, /* FS */
-                            policy,
-                            self.vm.asid,
-                            sr.fl_ctrl.gpu_va,
-                            sr.fl_gen,
-                            sr.fl_slot,
-                            scheduler_va,
-                            qos_slot,
-                            true,
-                            1,
-                            0,
-                            u64::MAX,
-                            u32::MAX,
-                            u32::MAX,
-                            Some(init_seed),
-                            true,
-                        );
+                    /* A graph a queue holds always has its bulk (`checkout_or_create`); the pre-check
+                     * made the records and TPC object in use hold the target. */
+                    let bulk = sr.bulk.as_ref().ok_or(ENODEV)?;
+                    let layout = render_layout.ok_or(EINVAL)?;
+                    let ta_room = if is_m5 {
+                        None
+                    } else {
+                        Some(room2.as_mut().ok_or(ENODEV)?)
+                    };
+                    let state_obj = &bulk.state_obj;
+                    let ordinal = sr.submitted;
+                    let is_first = ordinal == 0;
+                    let rslot = (ordinal as usize) % SKSM_RENDER_SLOTS;
+                    let rec_slot = (ordinal as usize) % SKSM_RENDER_REC_SLOTS;
+                    if render_power.is_some() {
+                        /* The cores must be on, under the hold, for the pair's registration. */
+                        self.fw.sksm_render_powered()?;
                     }
-                    sr.records.clean_range(0, 0x200);
-                    sr.append_ta_item(ta_cfg_va);
-                    sr.append_fs_item(fs_cfg_va);
-                    sr.publish_item_prods();
-                    self.fw.submit_sksm_work_pair_m5(
-                        work_room.as_mut().ok_or(ENODEV)?,
-                        sr.fs_qva,
-                        sr.fs_qid,
-                        sr.fs_item_prod as u16,
-                        sr.ta_qva,
-                        sr.ta_qid,
-                        sr.ta_item_prod as u16,
-                        !reconfig,
-                    );
-                    self.fw.ring_sksm_mailbox_doorbell(2, prio)?;
-                    let (t_ta, t_fs) = (sr.ta_item_prod, sr.fs_item_prod);
-                    let mut ok = false;
-                    for _ in 0..500 {
-                        let (d_ta, d_fs) = sr.read_pair_done();
-                        if d_ta == t_ta && d_fs == t_fs {
-                            ok = true;
-                            break;
-                        }
-                        fsleep(Delta::from_micros(1000));
-                    }
-                    if !ok {
-                        self.fw.log_kick_timeout(
-                            "m5_rend_install",
-                            sr.fs_qid,
-                            self.vm.asid,
-                            self.render_stamp_slot.in_flight() as u32,
-                            500,
-                        );
-                        return Err(ETIMEDOUT);
-                    }
-                    sr.m5_installed = true;
+                    /* Nothing below fails: the work is published. The kick timestamps are taken
+                     * only now, so a failed attempt never leaves a gap in the chain. */
+                    rollback.commit();
+                    let (wn_word, wn_idx) =
+                        wn_claim.keep(&mut sr.wn_active_mask, &mut sr.wn_stamp, stamp_val);
+                    let emit_cfg = !is_m5 && (is_first || sr.needs_reconfig);
                     sr.needs_reconfig = false;
-                }
+                    let (prev_ts, kick_ts) = self.fw.qid_next_ts(sr.ta_qid);
+                    let _ = self.fw.qid_next_ts(sr.fs_qid);
+                    let pass_seq = (kick_ts & 0xff) as u8;
+                    sr.submitted = sr.submitted.wrapping_add(1);
+                    let wn_off = 0x4000 + wn_idx * 0x100;
+                    let kick_record_va = sr.ctx_state.gpu_va + wn_off as u64;
 
-                /* A graph a queue holds always has its bulk (`checkout_or_create`). */
-                let bulk = sr.bulk.as_ref().ok_or(ENODEV)?;
-                let state_obj = &bulk.state_obj;
-                let ordinal = sr.submitted;
-                let is_first = ordinal == 0;
-                let rslot = (ordinal as usize) % SKSM_RENDER_SLOTS;
-                let rec_slot = (ordinal as usize) % SKSM_RENDER_REC_SLOTS;
-                sr.wait_rec_consumed(rec_slot)?;
-                let (wn_word, wn_idx) = alloc_sksm_wn(
-                    &self.fw,
-                    &self.vm,
-                    &self.render_stamp_slot,
-                    sr.ctx_state.cpu,
-                    &mut sr.wn_next,
-                    &mut sr.wn_active_mask,
-                    &mut sr.wn_stamp,
-                    stamp_val,
-                    2,
-                )?;
-                /* Nothing below fails before the work is published. The kick timestamps are
-                 * taken only now, so a failed attempt never leaves a gap in the chain. */
-                rollback.commit();
-                let emit_cfg = !is_m5 && (is_first || sr.needs_reconfig);
-                sr.needs_reconfig = false;
-                let (prev_ts, kick_ts) = self.fw.qid_next_ts(sr.ta_qid);
-                let _ = self.fw.qid_next_ts(sr.fs_qid);
-                let pass_seq = (kick_ts & 0xff) as u8;
-                sr.submitted = sr.submitted.wrapping_add(1);
-                let wn_off = 0x4000 + wn_idx * 0x100;
-                let kick_record_va = sr.ctx_state.gpu_va + wn_off as u64;
+                    let desc_off = rslot * SKSM_RENDER_DESC_STRIDE;
+                    let ta_desc_fw_va = sr.descriptors.gpu_va + desc_off as u64;
+                    let ta_desc_low_va = sr.desc_gva + desc_off as u64;
+                    let fs_desc_fw_va = ta_desc_fw_va + 0x4000;
+                    let fs_desc_low_va = ta_desc_low_va + 0x4000;
 
-                let desc_off = rslot * SKSM_RENDER_DESC_STRIDE;
-                let ta_desc_fw_va = sr.descriptors.gpu_va + desc_off as u64;
-                let ta_desc_low_va = sr.desc_gva + desc_off as u64;
-                let fs_desc_fw_va = ta_desc_fw_va + 0x4000;
-                let fs_desc_low_va = ta_desc_low_va + 0x4000;
+                    let rec_off = rec_slot * SKSM_RENDER_REC_STRIDE;
+                    let ta_cfg_va = sr.records.gpu_va + rec_off as u64;
+                    let fs_cfg_va = sr.records.gpu_va + (rec_off + 0x100) as u64;
+                    let ta_ann_va = sr.records.gpu_va + (rec_off + 0x200) as u64;
+                    let fs_ann_va = sr.records.gpu_va + (rec_off + 0x300) as u64;
+                    let ts_va = sr.records.gpu_va + (rec_off + 0x1000) as u64;
 
-                let rec_off = rec_slot * SKSM_RENDER_REC_STRIDE;
-                let ta_cfg_va = sr.records.gpu_va + rec_off as u64;
-                let fs_cfg_va = sr.records.gpu_va + (rec_off + 0x100) as u64;
-                let ta_ann_va = sr.records.gpu_va + (rec_off + 0x200) as u64;
-                let fs_ann_va = sr.records.gpu_va + (rec_off + 0x300) as u64;
-                let ts_va = sr.records.gpu_va + (rec_off + 0x1000) as u64;
+                    let state_off = rslot * SKSM_STATE_SLOT_STRIDE;
+                    let deflake_va = sr.state_gva + state_off as u64;
+                    let ta_status_va = deflake_va + 0x4000;
+                    let ta_usage_fw_va = state_obj.gpu_va + state_off as u64 + 0x4000;
+                    let fs_status_va = deflake_va + 0x8000;
+                    let fs_status_fw_va = state_obj.gpu_va + state_off as u64 + 0x8000;
+                    let aux_fb_va = deflake_va + 0xc000;
 
-                let state_off = rslot * SKSM_STATE_SLOT_STRIDE;
-                let deflake_va = sr.state_gva + state_off as u64;
-                let ta_status_va = deflake_va + 0x4000;
-                let ta_usage_fw_va = state_obj.gpu_va + state_off as u64 + 0x4000;
-                let fs_status_va = deflake_va + 0x8000;
-                let fs_status_fw_va = state_obj.gpu_va + state_off as u64 + 0x8000;
-                let aux_fb_va = deflake_va + 0xc000;
+                    let num_clusters: u32 = self.num_clusters;
 
-                let num_clusters: u32 = self.num_clusters;
-
-                /* Clear per-pass TA & FS status words, scrub 32 KiB aux_fb only on fresh/VM-switched slot, and write viewport */
-                // SAFETY: offsets lie inside `SKSM_STATE_SLOT_STRIDE` (`0x18000`) of `state_obj`.
-                unsafe {
-                    core::ptr::write_bytes(state_obj.cpu.add(state_off + 0x4000), 0, 64);
-                    core::ptr::write_bytes(state_obj.cpu.add(state_off + 0x8000), 0, 64);
-                    state_obj.clean_range_nodsb(state_off + 0x4000, 64);
-                    state_obj.clean_range_nodsb(state_off + 0x8000, 64);
-                    if sr.aux_fb_dirty[rslot] {
-                        core::ptr::write_bytes(state_obj.cpu.add(state_off + 0xc000), 0, 0x8000);
-                        state_obj.clean_range_nodsb(state_off + 0xc000, 0x8000);
-                        sr.aux_fb_dirty[rslot] = false;
+                    /* Clear per-pass TA & FS status words, scrub 32 KiB aux_fb only on fresh/VM-switched slot, and write viewport */
+                    // SAFETY: offsets lie inside `SKSM_STATE_SLOT_STRIDE` (`0x18000`) of `state_obj`.
+                    unsafe {
+                        core::ptr::write_bytes(state_obj.cpu.add(state_off + 0x4000), 0, 64);
+                        core::ptr::write_bytes(state_obj.cpu.add(state_off + 0x8000), 0, 64);
+                        state_obj.clean_range_nodsb(state_off + 0x4000, 64);
+                        state_obj.clean_range_nodsb(state_off + 0x8000, 64);
+                        if sr.aux_fb_dirty[rslot] {
+                            core::ptr::write_bytes(
+                                state_obj.cpu.add(state_off + 0xc000),
+                                0,
+                                0x8000,
+                            );
+                            state_obj.clean_range_nodsb(state_off + 0xc000, 0x8000);
+                            sr.aux_fb_dirty[rslot] = false;
+                        }
+                        if !is_m5 {
+                            let vp = core::slice::from_raw_parts_mut(
+                                state_obj.cpu.add(state_off + 0x900),
+                                0x28,
+                            );
+                            cmd::encode_sksm_viewport(
+                                vp,
+                                cmd.render.width_px.max(1),
+                                cmd.render.height_px.max(1),
+                                0x0c00,
+                            );
+                            state_obj.clean_range_nodsb(state_off + 0x900, 0x40);
+                        } else if num_clusters <= 4 {
+                            let vp_off = if num_clusters == 4 { 0x1000 } else { 0x9c0 };
+                            let vp = core::slice::from_raw_parts_mut(
+                                state_obj.cpu.add(state_off + vp_off),
+                                0x28,
+                            );
+                            cmd::encode_sksm_viewport(
+                                vp,
+                                cmd.render.width_px.max(1),
+                                cmd.render.height_px.max(1),
+                                0x3000,
+                            );
+                            state_obj.clean_range_nodsb(state_off + vp_off, 0x40);
+                        }
                     }
-                    if !is_m5 {
-                        let vp = core::slice::from_raw_parts_mut(
-                            state_obj.cpu.add(state_off + 0x900),
-                            0x28,
+
+                    /* Prepare PB scene (used=0, generation=1, buffer_id) */
+                    let scene_idx = SKSM_PB_FIRST_SCENE
+                        + ((ordinal as usize) % (SKSM_PB_SCENES - SKSM_PB_FIRST_SCENE));
+                    let scene_table_off: usize = if is_m5 { 0x400 } else { 0x38000 };
+                    let pb_counter_off: usize = if is_m5 { 0x200 } else { 0x28000 };
+                    let scene_off = scene_table_off + scene_idx * 0x80;
+                    // SAFETY: `scene_off + 0x80` and `0x0c` lie inside `pb_graph`.
+                    unsafe {
+                        core::ptr::write_volatile(
+                            sr.pb_graph.cpu.add(scene_off + 0x48).cast::<u32>(),
+                            0,
                         );
-                        cmd::encode_sksm_viewport(
-                            vp,
-                            cmd.render.width_px.max(1),
-                            cmd.render.height_px.max(1),
-                            0x0c00,
+                        core::ptr::copy_nonoverlapping(
+                            1u64.to_le_bytes().as_ptr(),
+                            sr.pb_graph.cpu.add(scene_off + 0x4c),
+                            8,
                         );
-                        state_obj.clean_range_nodsb(state_off + 0x900, 0x40);
-                    } else if num_clusters <= 4 {
-                        let vp_off = if num_clusters == 4 { 0x1000 } else { 0x9c0 };
-                        let vp = core::slice::from_raw_parts_mut(
-                            state_obj.cpu.add(state_off + vp_off),
-                            0x28,
+                        core::ptr::write_volatile(
+                            sr.pb_graph.cpu.add(0x0c).cast::<u32>(),
+                            sr.pb_slot.to_le(),
                         );
-                        cmd::encode_sksm_viewport(
-                            vp,
-                            cmd.render.width_px.max(1),
-                            cmd.render.height_px.max(1),
+                        sr.pb_graph.clean_range_nodsb(scene_off, 0x80);
+                        sr.pb_graph.clean_range_nodsb(0, 64);
+                    }
+
+                    let scene_va = pb_va + (scene_off as u64);
+                    let scene_end_va =
+                        pb_va + (scene_table_off as u64) + (SKSM_PB_SCENES as u64) * 0x80;
+                    let (scratch_slots, scratch_stride, metric_stride) = if is_m5 {
+                        (SKSM_PB_SCENES, 64usize, 64usize)
+                    } else {
+                        (0x24usize, 0x20usize, 4usize)
+                    };
+                    let (pm_scratch, pm_metric) = cmd::sksm_scene_registers(
+                        is_m5,
+                        scene_idx,
+                        sr.pb_scratch_gva,
+                        sr.metrics_client_gva,
+                        scratch_slots,
+                        scratch_stride,
+                        metric_stride,
+                    );
+
+                    let target_stamp = (stamp_val as u32).wrapping_mul(0x100);
+                    sr.last_target_stamp = target_stamp;
+                    let prev_target = target_stamp.wrapping_sub(0x100);
+                    // SAFETY: `fs_support.cpu` & `ta_support.cpu` + `SKSM_SUPPORT_STAMP_OFF` are valid u32 cells.
+                    let (cur_fs_st, cur_ta_st) = unsafe {
+                        shim::flush_inval_range(sr.fs_support.cpu.add(SKSM_SUPPORT_STAMP_OFF), 64);
+                        let fs_s = u32::from_le(core::ptr::read_volatile(
+                            sr.fs_support.cpu.add(SKSM_SUPPORT_STAMP_OFF).cast::<u32>(),
+                        ));
+                        let fs_behind = fs_s.wrapping_sub(prev_target) >= 0x8000_0000;
+                        let ta_s = if is_m5 && ordinal > 0 && fs_behind {
+                            shim::flush_inval_range(
+                                sr.ta_support.cpu.add(SKSM_SUPPORT_STAMP_OFF),
+                                64,
+                            );
+                            u32::from_le(core::ptr::read_volatile(
+                                sr.ta_support.cpu.add(SKSM_SUPPORT_STAMP_OFF).cast::<u32>(),
+                            ))
+                        } else {
+                            prev_target
+                        };
+                        (fs_s, ta_s)
+                    };
+                    let fragment_busy =
+                        ordinal > 0 && cur_fs_st.wrapping_sub(prev_target) >= 0x8000_0000;
+                    let m5_pair_busy = is_m5
+                        && fragment_busy
+                        && cur_ta_st.wrapping_sub(prev_target) >= 0x8000_0000;
+                    let (tilemap_va, layermeta_va, heapmeta_va) = {
+                        let stride = sr.targets.stride() as usize;
+                        let (rec_gva, rec_cpu) = sr.records_in_use(bulk);
+                        let base_off = rslot * stride;
+                        let base_va = rec_gva + base_off as u64;
+                        let rec_used = layout.record_span() as usize;
+                        // SAFETY: the records object in use maps `SKSM_RENDER_SLOTS * stride` bytes at
+                        // `rec_cpu`, and `rec_used <= stride`: `ensure_targets` made `stride` hold
+                        // `layout.record`, rounded up to 64 bytes within the page-aligned stride.
+                        unsafe {
+                            core::ptr::write_bytes(rec_cpu.add(base_off), 0, rec_used);
+                            shim::clean_range(rec_cpu.add(base_off), rec_used);
+                        }
+                        (
+                            base_va,
+                            base_va + layout.layer_off,
+                            base_va + layout.heap_off,
+                        )
+                    };
+                    let tpc_size = layout.tpc;
+                    let tpc_va = sr.tpc_in_use();
+                    let gtp_va = sr.targets.geometry().gtp_va(tpc_va, is_m5);
+                    let (sgx_2104, sgx_210c) = self.fw.sgx_render_hw_ids();
+                    let rargs = SksmRenderArgs {
+                        pkt: &cmd.render,
+                        usc_exec_base: self.usc_exec_base,
+                        context_id: self.vm.asid,
+                        ta_qid: sr.ta_qid,
+                        fs_qid: sr.fs_qid,
+                        ta_desc_low_va,
+                        fs_desc_low_va,
+                        ta_stamp_va: sr.ta_support.gpu_va + SKSM_SUPPORT_STAMP_OFF as u64,
+                        ta_aux_stamp_va: sr.ta_support.gpu_va + (SKSM_SUPPORT_STAMP_OFF + 8) as u64,
+                        fs_stamp_va: sr.fs_support.gpu_va + SKSM_SUPPORT_STAMP_OFF as u64,
+                        fs_aux_stamp_va: sr.fs_support.gpu_va + (SKSM_SUPPORT_STAMP_OFF + 8) as u64,
+                        stamp_val: target_stamp,
+                        ordinal,
+                        ta_kick_ts: kick_ts,
+                        fs_kick_ts: kick_ts,
+                        pass_seq,
+                        pb_slot: sr.pb_slot,
+                        pb_va,
+                        scene_va,
+                        scene_end_va,
+                        pm_scratch,
+                        pm_metric,
+                        fl_slot: sr.fl_slot,
+                        fl_ctrl_va: sr.fl_ctrl.gpu_va,
+                        kick_record_va,
+                        tilemap_va,
+                        heapmeta_va,
+                        layermeta_va,
+                        tpc_va,
+                        tpc_size,
+                        gtp_va,
+                        deflake_va,
+                        ta_status_va,
+                        ta_usage_fw_va,
+                        fs_status_va,
+                        fs_status_fw_va,
+                        fs_usage_fw_va: fs_status_fw_va,
+                        aux_fb_va,
+                        timestamp_va: ts_va,
+                        sgx_2104,
+                        sgx_210c,
+                        num_clusters,
+                        fragment_busy,
+                        work_state_word: wn_word,
+                    };
+
+                    // SAFETY: `desc_off + 0x8000 <= descriptors.size`.
+                    let (ta_rce, fs_rce) = unsafe {
+                        let ta_dst = core::slice::from_raw_parts_mut(
+                            sr.descriptors.cpu.add(desc_off),
+                            0x1000,
+                        );
+                        let fs_dst = core::slice::from_raw_parts_mut(
+                            sr.descriptors.cpu.add(desc_off + 0x4000),
                             0x3000,
                         );
-                        state_obj.clean_range_nodsb(state_off + vp_off, 0x40);
-                    }
-                }
-
-                /* Prepare PB scene (used=0, generation=1, buffer_id) */
-                let scene_idx = SKSM_PB_FIRST_SCENE
-                    + ((ordinal as usize) % (SKSM_PB_SCENES - SKSM_PB_FIRST_SCENE));
-                let scene_table_off: usize = if is_m5 { 0x400 } else { 0x38000 };
-                let pb_counter_off: usize = if is_m5 { 0x200 } else { 0x28000 };
-                let scene_off = scene_table_off + scene_idx * 0x80;
-                // SAFETY: `scene_off + 0x80` and `0x0c` lie inside `pb_graph`.
-                unsafe {
-                    core::ptr::write_volatile(
-                        sr.pb_graph.cpu.add(scene_off + 0x48).cast::<u32>(),
-                        0,
-                    );
-                    core::ptr::copy_nonoverlapping(
-                        1u64.to_le_bytes().as_ptr(),
-                        sr.pb_graph.cpu.add(scene_off + 0x4c),
-                        8,
-                    );
-                    core::ptr::write_volatile(
-                        sr.pb_graph.cpu.add(0x0c).cast::<u32>(),
-                        sr.pb_slot.to_le(),
-                    );
-                    sr.pb_graph.clean_range_nodsb(scene_off, 0x80);
-                    sr.pb_graph.clean_range_nodsb(0, 64);
-                }
-
-                let scene_va = pb_va + (scene_off as u64);
-                let scene_end_va =
-                    pb_va + (scene_table_off as u64) + (SKSM_PB_SCENES as u64) * 0x80;
-                let (scratch_slots, scratch_stride, metric_stride) = if is_m5 {
-                    (SKSM_PB_SCENES, 64usize, 64usize)
-                } else {
-                    (0x24usize, 0x20usize, 4usize)
-                };
-                let (pm_scratch, pm_metric) = cmd::sksm_scene_registers(
-                    is_m5,
-                    scene_idx,
-                    sr.pb_scratch_gva,
-                    sr.metrics_client_gva,
-                    scratch_slots,
-                    scratch_stride,
-                    metric_stride,
-                );
-
-                let target_stamp = (stamp_val as u32).wrapping_mul(0x100);
-                sr.last_target_stamp = target_stamp;
-                let prev_target = target_stamp.wrapping_sub(0x100);
-                // SAFETY: `fs_support.cpu` & `ta_support.cpu` + `SKSM_SUPPORT_STAMP_OFF` are valid u32 cells.
-                let (cur_fs_st, cur_ta_st) = unsafe {
-                    shim::flush_inval_range(sr.fs_support.cpu.add(SKSM_SUPPORT_STAMP_OFF), 64);
-                    let fs_s = u32::from_le(core::ptr::read_volatile(
-                        sr.fs_support.cpu.add(SKSM_SUPPORT_STAMP_OFF).cast::<u32>(),
-                    ));
-                    let fs_behind = fs_s.wrapping_sub(prev_target) >= 0x8000_0000;
-                    let ta_s = if is_m5 && ordinal > 0 && fs_behind {
-                        shim::flush_inval_range(sr.ta_support.cpu.add(SKSM_SUPPORT_STAMP_OFF), 64);
-                        u32::from_le(core::ptr::read_volatile(
-                            sr.ta_support.cpu.add(SKSM_SUPPORT_STAMP_OFF).cast::<u32>(),
-                        ))
-                    } else {
-                        prev_target
+                        if is_m5 {
+                            cmd::encode_sksm_render_m5(ta_dst, fs_dst, &rargs)
+                        } else {
+                            cmd::encode_sksm_render_g17p(ta_dst, fs_dst, &rargs)
+                        }
                     };
-                    (fs_s, ta_s)
-                };
-                let fragment_busy =
-                    ordinal > 0 && cur_fs_st.wrapping_sub(prev_target) >= 0x8000_0000;
-                let m5_pair_busy =
-                    is_m5 && fragment_busy && cur_ta_st.wrapping_sub(prev_target) >= 0x8000_0000;
-                /* The pre-check made the records and TPC object in use hold the target. */
-                let layout = render_layout.ok_or(EINVAL)?;
-                let (tilemap_va, layermeta_va, heapmeta_va) = {
-                    let stride = sr.targets.stride() as usize;
-                    let (rec_gva, rec_cpu) = sr.records_in_use(bulk);
-                    let base_off = rslot * stride;
-                    let base_va = rec_gva + base_off as u64;
-                    let rec_used = layout.record_span() as usize;
-                    // SAFETY: the records object in use maps `SKSM_RENDER_SLOTS * stride` bytes at
-                    // `rec_cpu`, and `rec_used <= stride`: `ensure_targets` made `stride` hold
-                    // `layout.record`, rounded up to 64 bytes within the page-aligned stride.
+                    sr.descriptors.clean_range_nodsb(desc_off, 0x1000);
+                    sr.descriptors.clean_range_nodsb(desc_off + 0x4000, 0x3000);
+
+                    /* Write QueueConfig & Announce/Notification records before item publication */
+                    let prev_seed = prev_ts | (u64::from(pass_seq.wrapping_sub(1)) << 40);
+                    // SAFETY: `rec_off + 0x1000 <= records.size`.
                     unsafe {
-                        core::ptr::write_bytes(rec_cpu.add(base_off), 0, rec_used);
-                        shim::clean_range(rec_cpu.add(base_off), rec_used);
+                        let rbase = sr.records.cpu.add(rec_off);
+                        if emit_cfg {
+                            let ta_cfg = core::slice::from_raw_parts_mut(rbase, 0xc0);
+                            cmd::encode_sksm_queue_config(
+                                ta_cfg,
+                                sr.ta_kick_gva,
+                                sr.ta_kick_ring.gpu_va,
+                                sr.ta_qid,
+                                is_first,
+                                prio,
+                                0,
+                                policy,
+                                self.vm.asid,
+                                sr.fl_ctrl.gpu_va,
+                                sr.fl_gen,
+                                sr.fl_slot,
+                                scheduler_va,
+                                qos_slot,
+                                true,
+                                1,
+                                pb_va,
+                                sr.pb_token,
+                                sr.pb_slot,
+                                if is_m5 { sr.pb_slot } else { sr.fs_qid },
+                                Some(prev_seed),
+                                true,
+                            );
+                            let fs_cfg = core::slice::from_raw_parts_mut(rbase.add(0x100), 0xc0);
+                            cmd::encode_sksm_queue_config(
+                                fs_cfg,
+                                sr.fs_kick_gva,
+                                sr.fs_kick_ring.gpu_va,
+                                sr.fs_qid,
+                                is_first,
+                                prio,
+                                1,
+                                policy,
+                                self.vm.asid,
+                                sr.fl_ctrl.gpu_va,
+                                sr.fl_gen,
+                                sr.fl_slot,
+                                scheduler_va,
+                                qos_slot,
+                                true,
+                                1,
+                                0,
+                                u64::MAX,
+                                u32::MAX,
+                                u32::MAX,
+                                Some(prev_seed),
+                                true,
+                            );
+                        }
+                        if is_m5 {
+                            let ta_n = core::slice::from_raw_parts_mut(rbase.add(0x200), 0x40);
+                            let fs_n = core::slice::from_raw_parts_mut(rbase.add(0x300), 0x40);
+                            cmd::encode_sksm_kick_predecessor(ta_n, sr.ta_qid, kick_ts);
+                            cmd::encode_sksm_kick_predecessor(fs_n, sr.fs_qid, kick_ts);
+                        } else {
+                            let ta_a = core::slice::from_raw_parts_mut(rbase.add(0x200), 0x40);
+                            let fs_a = core::slice::from_raw_parts_mut(rbase.add(0x300), 0x40);
+                            cmd::encode_sksm_kick_announce(ta_a, sr.ta_qid, prio, 0, kick_ts);
+                            cmd::encode_sksm_kick_announce(fs_a, sr.fs_qid, prio, 1, kick_ts);
+                        }
                     }
-                    (
-                        base_va,
-                        base_va + layout.layer_off,
-                        base_va + layout.heap_off,
-                    )
-                };
-                let tpc_size = layout.tpc;
-                let tpc_va = sr.tpc_in_use();
-                let gtp_va = sr.targets.geometry().gtp_va(tpc_va, is_m5);
-                let (sgx_2104, sgx_210c) = self.fw.sgx_render_hw_ids();
-                let rargs = SksmRenderArgs {
-                    pkt: &cmd.render,
-                    usc_exec_base: self.usc_exec_base,
-                    context_id: self.vm.asid,
-                    ta_qid: sr.ta_qid,
-                    fs_qid: sr.fs_qid,
-                    ta_desc_low_va,
-                    fs_desc_low_va,
-                    ta_stamp_va: sr.ta_support.gpu_va + SKSM_SUPPORT_STAMP_OFF as u64,
-                    ta_aux_stamp_va: sr.ta_support.gpu_va + (SKSM_SUPPORT_STAMP_OFF + 8) as u64,
-                    fs_stamp_va: sr.fs_support.gpu_va + SKSM_SUPPORT_STAMP_OFF as u64,
-                    fs_aux_stamp_va: sr.fs_support.gpu_va + (SKSM_SUPPORT_STAMP_OFF + 8) as u64,
-                    stamp_val: target_stamp,
-                    ordinal,
-                    ta_kick_ts: kick_ts,
-                    fs_kick_ts: kick_ts,
-                    pass_seq,
-                    pb_slot: sr.pb_slot,
-                    pb_va,
-                    scene_va,
-                    scene_end_va,
-                    pm_scratch,
-                    pm_metric,
-                    fl_slot: sr.fl_slot,
-                    fl_ctrl_va: sr.fl_ctrl.gpu_va,
-                    kick_record_va,
-                    tilemap_va,
-                    heapmeta_va,
-                    layermeta_va,
-                    tpc_va,
-                    tpc_size,
-                    gtp_va,
-                    deflake_va,
-                    ta_status_va,
-                    ta_usage_fw_va,
-                    fs_status_va,
-                    fs_status_fw_va,
-                    fs_usage_fw_va: fs_status_fw_va,
-                    aux_fb_va,
-                    timestamp_va: ts_va,
-                    sgx_2104,
-                    sgx_210c,
-                    num_clusters,
-                    fragment_busy,
-                    work_state_word: wn_word,
-                };
+                    sr.records.clean_range_nodsb(rec_off, 0x400);
 
-                // SAFETY: `desc_off + 0x8000 <= descriptors.size`.
-                let (ta_rce, fs_rce) = unsafe {
-                    let ta_dst =
-                        core::slice::from_raw_parts_mut(sr.descriptors.cpu.add(desc_off), 0x1000);
-                    let fs_dst = core::slice::from_raw_parts_mut(
-                        sr.descriptors.cpu.add(desc_off + 0x4000),
-                        0x3000,
-                    );
-                    if is_m5 {
-                        cmd::encode_sksm_render_m5(ta_dst, fs_dst, &rargs)
-                    } else {
-                        cmd::encode_sksm_render_g17p(ta_dst, fs_dst, &rargs)
-                    }
-                };
-                sr.descriptors.clean_range_nodsb(desc_off, 0x1000);
-                sr.descriptors.clean_range_nodsb(desc_off + 0x4000, 0x3000);
-
-                /* Write QueueConfig & Announce/Notification records before item publication */
-                let prev_seed = prev_ts | (u64::from(pass_seq.wrapping_sub(1)) << 40);
-                // SAFETY: `rec_off + 0x1000 <= records.size`.
-                unsafe {
-                    let rbase = sr.records.cpu.add(rec_off);
-                    if emit_cfg {
-                        let ta_cfg = core::slice::from_raw_parts_mut(rbase, 0xc0);
-                        cmd::encode_sksm_queue_config(
-                            ta_cfg,
-                            sr.ta_kick_gva,
-                            sr.ta_kick_ring.gpu_va,
-                            sr.ta_qid,
-                            is_first,
-                            prio,
-                            0,
-                            policy,
-                            self.vm.asid,
-                            sr.fl_ctrl.gpu_va,
-                            sr.fl_gen,
-                            sr.fl_slot,
-                            scheduler_va,
-                            qos_slot,
-                            true,
-                            1,
-                            pb_va,
-                            sr.pb_token,
-                            sr.pb_slot,
-                            if is_m5 { sr.pb_slot } else { sr.fs_qid },
-                            Some(prev_seed),
-                            true,
-                        );
-                        let fs_cfg = core::slice::from_raw_parts_mut(rbase.add(0x100), 0xc0);
-                        cmd::encode_sksm_queue_config(
-                            fs_cfg,
-                            sr.fs_kick_gva,
-                            sr.fs_kick_ring.gpu_va,
-                            sr.fs_qid,
-                            is_first,
-                            prio,
-                            1,
-                            policy,
-                            self.vm.asid,
-                            sr.fl_ctrl.gpu_va,
-                            sr.fl_gen,
-                            sr.fl_slot,
-                            scheduler_va,
-                            qos_slot,
-                            true,
-                            1,
-                            0,
-                            u64::MAX,
-                            u32::MAX,
-                            u32::MAX,
-                            Some(prev_seed),
-                            true,
-                        );
-                    }
-                    if is_m5 {
-                        let ta_n = core::slice::from_raw_parts_mut(rbase.add(0x200), 0x40);
-                        let fs_n = core::slice::from_raw_parts_mut(rbase.add(0x300), 0x40);
-                        cmd::encode_sksm_kick_predecessor(ta_n, sr.ta_qid, kick_ts);
-                        cmd::encode_sksm_kick_predecessor(fs_n, sr.fs_qid, kick_ts);
-                    } else {
-                        let ta_a = core::slice::from_raw_parts_mut(rbase.add(0x200), 0x40);
-                        let fs_a = core::slice::from_raw_parts_mut(rbase.add(0x300), 0x40);
-                        cmd::encode_sksm_kick_announce(ta_a, sr.ta_qid, prio, 0, kick_ts);
-                        cmd::encode_sksm_kick_announce(fs_a, sr.fs_qid, prio, 1, kick_ts);
-                    }
-                }
-                sr.records.clean_range_nodsb(rec_off, 0x400);
-
-                let ke_off = ((kick_ts & 0xff) as usize) * 0x200;
-                let row_qos_class: u8 = if is_m5 { 4 } else { 0x0f };
-                /* Same-pair fragment dependency hazard (M5 / AGX): on M5, whenever render B
-                 * depends on render A's fragment output (or overlapping attachments), promote
-                 * the wait onto TA (class 2) so TA(B) never overlaps 3D(A) on the same pair.
-                 * On G17P HAL200, honor split TA vs FS barriers; independent passes always
-                 * keep full TA-over-3D overlap.
-                 * Cross-engine Compute -> TA/FS barriers also ride directly in KickEntry so
-                 * GPU-side VkEvent polling compute dispatches never stall the host ioctl. */
-                let mut ta_deps: [(u32, u64, u64); 2] = [(0, 0, 0); 2];
-                let mut ta_deps_len = 0usize;
-                if ordinal > 0
-                    && (cmd.render.ta_prior_render != 0
-                        || (is_m5 && cmd.render.frag_prior_render != 0))
-                {
-                    ta_deps[ta_deps_len] = (sr.fs_qid, prev_ts, 2u64);
-                    ta_deps_len += 1;
-                }
-                let comp_dep_class = if is_m5 { 1u64 } else { 2u64 };
-                let mut ta_waited_comp = false;
-                if cmd.render.ta_prior_compute != 0 {
-                    if let Some((cqid, cts)) = prior_comp_kick {
-                        ta_deps[ta_deps_len] = (cqid, cts, comp_dep_class);
+                    let ke_off = ((kick_ts & 0xff) as usize) * 0x200;
+                    let row_qos_class: u8 = if is_m5 { 4 } else { 0x0f };
+                    /* Same-pair fragment dependency hazard (M5 / AGX): on M5, whenever render B
+                     * depends on render A's fragment output (or overlapping attachments), promote
+                     * the wait onto TA (class 2) so TA(B) never overlaps 3D(A) on the same pair.
+                     * On G17P HAL200, honor split TA vs FS barriers; independent passes always
+                     * keep full TA-over-3D overlap.
+                     * Cross-engine Compute -> TA/FS barriers also ride directly in KickEntry so
+                     * GPU-side VkEvent polling compute dispatches never stall the host ioctl. */
+                    let mut ta_deps: [(u32, u64, u64); 2] = [(0, 0, 0); 2];
+                    let mut ta_deps_len = 0usize;
+                    if ordinal > 0
+                        && (cmd.render.ta_prior_render != 0
+                            || (is_m5 && cmd.render.frag_prior_render != 0))
+                    {
+                        ta_deps[ta_deps_len] = (sr.fs_qid, prev_ts, 2u64);
                         ta_deps_len += 1;
-                        ta_waited_comp = true;
                     }
-                }
-                let mut fs_deps: [(u32, u64, u64); 2] = [(sr.ta_qid, kick_ts, 1u64), (0, 0, 0)];
-                let mut fs_deps_len = 1usize;
-                if cmd.render.frag_prior_compute != 0 && !ta_waited_comp {
-                    if let Some((cqid, cts)) = prior_comp_kick {
-                        fs_deps[fs_deps_len] = (cqid, cts, comp_dep_class);
-                        fs_deps_len += 1;
+                    let comp_dep_class = if is_m5 { 1u64 } else { 2u64 };
+                    let mut ta_waited_comp = false;
+                    if cmd.render.ta_prior_compute != 0 {
+                        if let Some((cqid, cts)) = prior_comp_kick {
+                            ta_deps[ta_deps_len] = (cqid, cts, comp_dep_class);
+                            ta_deps_len += 1;
+                            ta_waited_comp = true;
+                        }
                     }
-                }
-
-                if !is_m5 {
-                    /* Exact G17P HAL200 sequence:
-                     * 1. FS prefix (desc [+ cfg]) -> publish FS prefix
-                     * 2. FS KickEntry commit -> FS KickAnnounce -> publish FS kick
-                     * 3. TA KickEntry commit
-                     * 4. QoS publish (FS, then TA) -> KSM register pair (with power hold)
-                     * 5. Accounting counters (+2 work, +2 freelist, +1 pb) -> TA items
-                     * 6. Release power hold BEFORE advancing outer work-ring producers
-                     * 7. Outer work-pair (FS, then TA) -> pipe-0 doorbell */
-                    sr.append_fs_item(fs_desc_fw_va);
-                    if emit_cfg {
-                        sr.append_fs_item(fs_cfg_va);
-                    }
-                    sr.publish_fs_item_prod();
-
-                    // SAFETY: `ke_off + 0x200 <= 0x20000`.
-                    unsafe {
-                        let fs_ke =
-                            core::slice::from_raw_parts_mut(sr.fs_kick_ring.cpu.add(ke_off), 0x200);
-                        cmd::encode_sksm_render_kick_entry(
-                            fs_ke,
-                            false,
-                            true,
-                            sr.fs_qid,
-                            prio,
-                            kick_ts,
-                            prev_ts,
-                            &fs_deps[..fs_deps_len],
-                            fs_desc_fw_va,
-                            fs_desc_low_va,
-                            sr.fs_qva,
-                            qos_slot,
-                            fs_rce,
-                        );
-                    }
-                    sr.fs_kick_ring.clean_range(ke_off, 0x200);
-                    shim::dsb_sy();
-
-                    sr.append_fs_item(fs_ann_va);
-                    sr.publish_fs_item_prod();
-
-                    // SAFETY: `ke_off + 0x200 <= 0x20000`.
-                    unsafe {
-                        let ta_ke =
-                            core::slice::from_raw_parts_mut(sr.ta_kick_ring.cpu.add(ke_off), 0x200);
-                        cmd::encode_sksm_render_kick_entry(
-                            ta_ke,
-                            false,
-                            false,
-                            sr.ta_qid,
-                            prio,
-                            kick_ts,
-                            prev_ts,
-                            &ta_deps[..ta_deps_len],
-                            ta_desc_fw_va,
-                            ta_desc_low_va,
-                            sr.ta_qva,
-                            qos_slot,
-                            ta_rce,
-                        );
-                    }
-                    sr.ta_kick_ring.clean_range(ke_off, 0x200);
-                    shim::dsb_sy();
-
-                    self.fw.sksm_qos_publish(
-                        sr.fs_qid,
-                        qos_slot,
-                        1,
-                        scheduler_va,
-                        row_qos_class,
-                        qos_share,
-                    );
-                    self.fw.sksm_qos_publish(
-                        sr.ta_qid,
-                        qos_slot,
-                        0,
-                        scheduler_va,
-                        row_qos_class,
-                        qos_share,
-                    );
-
-                    let mut held_pwr = false;
-                    if is_first {
-                        self.fw.sksm_register_render_pair_g17p(
-                            sr.fs_qid,
-                            sr.fs_kick_gva,
-                            sr.ta_qid,
-                            sr.ta_kick_gva,
-                            prio,
-                        )?;
-                        held_pwr = true;
+                    let mut fs_deps: [(u32, u64, u64); 2] = [(sr.ta_qid, kick_ts, 1u64), (0, 0, 0)];
+                    let mut fs_deps_len = 1usize;
+                    if cmd.render.frag_prior_compute != 0 && !ta_waited_comp {
+                        if let Some((cqid, cts)) = prior_comp_kick {
+                            fs_deps[fs_deps_len] = (cqid, cts, comp_dep_class);
+                            fs_deps_len += 1;
+                        }
                     }
 
-                    /* Freshly initialize this retired WriteCombined WorkNode (0xc8 B only,
-                     * submitted=2) & commit accounting counters before releasing power hold. */
-                    // SAFETY: `ctx_state` is 48 KiB WriteCombined, `wn_idx < 63`, `pb_counter_off` & `fl_state + 0` are coherent.
-                    unsafe {
-                        init_sksm_work_node_wc(
-                            sr.ctx_state.cpu,
-                            sr.ctx_state.gpu_va,
-                            wn_idx,
-                            wn_word,
-                            2,
-                        );
+                    if !is_m5 {
+                        /* Exact G17P HAL200 sequence:
+                         * 1. FS prefix (desc [+ cfg]) -> publish FS prefix
+                         * 2. FS KickEntry commit -> FS KickAnnounce -> publish FS kick
+                         * 3. TA KickEntry commit
+                         * 4. QoS publish (FS, then TA) -> KSM register pair (with power hold)
+                         * 5. Accounting counters (+2 work, +2 freelist, +1 pb) -> TA items
+                         * 6. Release power hold BEFORE advancing outer work-ring producers
+                         * 7. Outer work-pair (FS, then TA) -> pipe-0 doorbell */
+                        sr.append_fs_item(fs_desc_fw_va);
+                        if emit_cfg {
+                            sr.append_fs_item(fs_cfg_va);
+                        }
+                        sr.publish_fs_item_prod();
 
-                        let fp = sr.fl_state.cpu.cast::<u64>();
-                        let fv = u64::from_le(core::ptr::read_volatile(fp)).wrapping_add(2);
-                        core::ptr::write_volatile(fp, fv.to_le());
-                        sr.fl_state.clean_range(0, 64);
+                        // SAFETY: `ke_off + 0x200 <= 0x20000`.
+                        unsafe {
+                            let fs_ke = core::slice::from_raw_parts_mut(
+                                sr.fs_kick_ring.cpu.add(ke_off),
+                                0x200,
+                            );
+                            cmd::encode_sksm_render_kick_entry(
+                                fs_ke,
+                                false,
+                                true,
+                                sr.fs_qid,
+                                prio,
+                                kick_ts,
+                                prev_ts,
+                                &fs_deps[..fs_deps_len],
+                                fs_desc_fw_va,
+                                fs_desc_low_va,
+                                sr.fs_qva,
+                                qos_slot,
+                                fs_rce,
+                            );
+                        }
+                        sr.fs_kick_ring.clean_range(ke_off, 0x200);
+                        shim::dsb_sy();
 
-                        let pb_cnt = sr.pb_graph.cpu.add(pb_counter_off).cast::<u32>();
-                        let pnv = u32::from_le(core::ptr::read_volatile(pb_cnt)).wrapping_add(1);
-                        core::ptr::write_volatile(pb_cnt, pnv.to_le());
-                        sr.pb_graph.clean_range(pb_counter_off, 64);
-                    }
-                    sr.append_ta_item(ta_desc_fw_va);
-                    if emit_cfg {
-                        sr.append_ta_item(ta_cfg_va);
-                    }
-                    sr.append_ta_item(ta_ann_va);
-                    sr.publish_ta_item_prod();
-                    sr.ta_rec_item_end[rec_slot] = Some(sr.ta_item_prod);
-                    sr.fs_rec_item_end[rec_slot] = Some(sr.fs_item_prod);
-
-                    if held_pwr {
-                        self.fw.sksm_release_render_power_hold();
-                    }
-                    self.fw.submit_sksm_work_pair_g17p(
-                        work_room.as_mut().ok_or(ENODEV)?,
-                        work_room2.as_mut().ok_or(ENODEV)?,
-                        sr.fs_qva,
-                        sr.fs_qid,
-                        sr.fs_item_prod as u16,
-                        sr.ta_qva,
-                        sr.ta_qid,
-                        sr.ta_item_prod as u16,
-                        is_first,
-                    );
-                    self.fw.ring_sksm_mailbox_doorbell(0, prio)?;
-                } else {
-                    /* M5 HAL300 render submission */
-                    // SAFETY: `ke_off + 0x200 <= 0x20000` and accounting cells are coherent.
-                    unsafe {
-                        let ta_ke =
-                            core::slice::from_raw_parts_mut(sr.ta_kick_ring.cpu.add(ke_off), 0x200);
-                        cmd::encode_sksm_render_kick_entry(
-                            ta_ke,
-                            true,
-                            false,
-                            sr.ta_qid,
-                            prio,
-                            kick_ts,
-                            prev_ts,
-                            &ta_deps[..ta_deps_len],
-                            ta_desc_fw_va,
-                            ta_desc_low_va,
-                            sr.ta_qva,
-                            qos_slot,
-                            ta_rce,
-                        );
-                        let fs_ke =
-                            core::slice::from_raw_parts_mut(sr.fs_kick_ring.cpu.add(ke_off), 0x200);
-                        cmd::encode_sksm_render_kick_entry(
-                            fs_ke,
-                            true,
-                            true,
-                            sr.fs_qid,
-                            prio,
-                            kick_ts,
-                            prev_ts,
-                            &fs_deps[..fs_deps_len],
-                            fs_desc_fw_va,
-                            fs_desc_low_va,
-                            sr.fs_qva,
-                            qos_slot,
-                            fs_rce,
-                        );
-                        init_sksm_work_node_wc(
-                            sr.ctx_state.cpu,
-                            sr.ctx_state.gpu_va,
-                            wn_idx,
-                            wn_word,
-                            2,
-                        );
-
-                        let fp = sr.fl_state.cpu.cast::<u64>();
-                        let fv = u64::from_le(core::ptr::read_volatile(fp)).wrapping_add(2);
-                        core::ptr::write_volatile(fp, fv.to_le());
-                        sr.fl_state.clean_range_nodsb(0, 64);
-
-                        let pb_cnt = sr.pb_graph.cpu.add(pb_counter_off).cast::<u32>();
-                        let pnv = u32::from_le(core::ptr::read_volatile(pb_cnt)).wrapping_add(1);
-                        core::ptr::write_volatile(pb_cnt, pnv.to_le());
-                        sr.pb_graph.clean_range_nodsb(pb_counter_off, 64);
-                    }
-                    sr.ta_kick_ring.clean_range_nodsb(ke_off, 0x200);
-                    sr.fs_kick_ring.clean_range_nodsb(ke_off, 0x200);
-                    shim::dsb_sy();
-                    self.fw.sksm_qos_publish(
-                        sr.fs_qid,
-                        qos_slot,
-                        1,
-                        scheduler_va,
-                        row_qos_class,
-                        qos_share,
-                    );
-                    self.fw.sksm_qos_publish(
-                        sr.ta_qid,
-                        qos_slot,
-                        0,
-                        scheduler_va,
-                        row_qos_class,
-                        qos_share,
-                    );
-
-                    let host_only_done = if m5_pair_busy && !is_first {
-                        // SAFETY: `fs_support.cpu` & `ta_support.cpu` + `SKSM_SUPPORT_STAMP_OFF` are valid cells.
-                        let (fs_sp, ta_sp) = unsafe {
-                            (
-                                sr.fs_support.cpu.add(SKSM_SUPPORT_STAMP_OFF),
-                                sr.ta_support.cpu.add(SKSM_SUPPORT_STAMP_OFF),
-                            )
-                        };
-                        self.fw.sksm_try_advance_m5_render_pair(
-                            sr.fs_qid,
-                            sr.ta_qid,
-                            fs_sp,
-                            ta_sp,
-                            prev_target,
-                        )?
-                    } else {
-                        self.fw.sksm_submit_m5_render_pair(
-                            sr.fs_qid,
-                            sr.fs_kick_gva,
-                            sr.ta_qid,
-                            sr.ta_kick_gva,
-                            prio,
-                            is_first,
-                            false,
-                        )?;
-                        false
-                    };
-                    if host_only_done {
-                        self.fw.note_m5_submission_history(2);
-                    } else {
-                        sr.append_ta_item(ta_ann_va);
                         sr.append_fs_item(fs_ann_va);
-                        sr.publish_item_prods();
+                        sr.publish_fs_item_prod();
+
+                        // SAFETY: `ke_off + 0x200 <= 0x20000`.
+                        unsafe {
+                            let ta_ke = core::slice::from_raw_parts_mut(
+                                sr.ta_kick_ring.cpu.add(ke_off),
+                                0x200,
+                            );
+                            cmd::encode_sksm_render_kick_entry(
+                                ta_ke,
+                                false,
+                                false,
+                                sr.ta_qid,
+                                prio,
+                                kick_ts,
+                                prev_ts,
+                                &ta_deps[..ta_deps_len],
+                                ta_desc_fw_va,
+                                ta_desc_low_va,
+                                sr.ta_qva,
+                                qos_slot,
+                                ta_rce,
+                            );
+                        }
+                        sr.ta_kick_ring.clean_range(ke_off, 0x200);
+                        shim::dsb_sy();
+
+                        self.fw.sksm_qos_publish(
+                            sr.fs_qid,
+                            qos_slot,
+                            1,
+                            scheduler_va,
+                            row_qos_class,
+                            qos_share,
+                        );
+                        self.fw.sksm_qos_publish(
+                            sr.ta_qid,
+                            qos_slot,
+                            0,
+                            scheduler_va,
+                            row_qos_class,
+                            qos_share,
+                        );
+
+                        if is_first {
+                            /* Under the power hold taken before the kick gate. */
+                            self.fw.sksm_register_render_pair_g17p(
+                                sr.fs_qid,
+                                sr.fs_kick_gva,
+                                sr.ta_qid,
+                                sr.ta_kick_gva,
+                                prio,
+                            );
+                        }
+
+                        /* Freshly initialize this retired WriteCombined WorkNode (0xc8 B only,
+                         * submitted=2) & commit accounting counters before releasing power hold. */
+                        // SAFETY: `ctx_state` is 48 KiB WriteCombined, `wn_idx < 63`, `pb_counter_off` & `fl_state + 0` are coherent.
+                        unsafe {
+                            init_sksm_work_node_wc(
+                                sr.ctx_state.cpu,
+                                sr.ctx_state.gpu_va,
+                                wn_idx,
+                                wn_word,
+                                2,
+                            );
+
+                            let fp = sr.fl_state.cpu.cast::<u64>();
+                            let fv = u64::from_le(core::ptr::read_volatile(fp)).wrapping_add(2);
+                            core::ptr::write_volatile(fp, fv.to_le());
+                            sr.fl_state.clean_range(0, 64);
+
+                            let pb_cnt = sr.pb_graph.cpu.add(pb_counter_off).cast::<u32>();
+                            let pnv =
+                                u32::from_le(core::ptr::read_volatile(pb_cnt)).wrapping_add(1);
+                            core::ptr::write_volatile(pb_cnt, pnv.to_le());
+                            sr.pb_graph.clean_range(pb_counter_off, 64);
+                        }
+                        sr.append_ta_item(ta_desc_fw_va);
+                        if emit_cfg {
+                            sr.append_ta_item(ta_cfg_va);
+                        }
+                        sr.append_ta_item(ta_ann_va);
+                        sr.publish_ta_item_prod();
                         sr.ta_rec_item_end[rec_slot] = Some(sr.ta_item_prod);
                         sr.fs_rec_item_end[rec_slot] = Some(sr.fs_item_prod);
-                        self.fw.submit_sksm_work_pair_m5(
-                            work_room.as_mut().ok_or(ENODEV)?,
-                            sr.fs_qva,
-                            sr.fs_qid,
-                            sr.fs_item_prod as u16,
-                            sr.ta_qva,
-                            sr.ta_qid,
-                            sr.ta_item_prod as u16,
-                            false,
-                        );
-                        self.fw.note_m5_submission_history(2);
-                        self.fw.ring_sksm_mailbox_doorbell(2, prio)?;
-                    }
-                }
 
-                let fs_qid_rec = sr.fs_qid;
-                g.last_fs_kick = Some((fs_qid_rec, kick_ts));
-                if cmd.has_timestamps {
-                    g.pending_render_ts = true;
-                }
-                g.last_was_compute = false;
-                fence
+                        /* Release the power hold before advancing the outer work-ring producers. */
+                        drop(render_power.take());
+                        if let Some(ta_room) = ta_room {
+                            self.fw.submit_sksm_work_pair_g17p(
+                                sk_room,
+                                ta_room,
+                                sr.fs_qva,
+                                sr.fs_qid,
+                                sr.fs_item_prod as u16,
+                                sr.ta_qva,
+                                sr.ta_qid,
+                                sr.ta_item_prod as u16,
+                                is_first,
+                            );
+                        }
+                        self.fw.published_or_lost(
+                            self.fw.ring_sksm_mailbox_doorbell(0, prio),
+                            "render doorbell refused",
+                        );
+                    } else {
+                        /* M5 HAL300 render submission */
+                        // SAFETY: `ke_off + 0x200 <= 0x20000` and accounting cells are coherent.
+                        unsafe {
+                            let ta_ke = core::slice::from_raw_parts_mut(
+                                sr.ta_kick_ring.cpu.add(ke_off),
+                                0x200,
+                            );
+                            cmd::encode_sksm_render_kick_entry(
+                                ta_ke,
+                                true,
+                                false,
+                                sr.ta_qid,
+                                prio,
+                                kick_ts,
+                                prev_ts,
+                                &ta_deps[..ta_deps_len],
+                                ta_desc_fw_va,
+                                ta_desc_low_va,
+                                sr.ta_qva,
+                                qos_slot,
+                                ta_rce,
+                            );
+                            let fs_ke = core::slice::from_raw_parts_mut(
+                                sr.fs_kick_ring.cpu.add(ke_off),
+                                0x200,
+                            );
+                            cmd::encode_sksm_render_kick_entry(
+                                fs_ke,
+                                true,
+                                true,
+                                sr.fs_qid,
+                                prio,
+                                kick_ts,
+                                prev_ts,
+                                &fs_deps[..fs_deps_len],
+                                fs_desc_fw_va,
+                                fs_desc_low_va,
+                                sr.fs_qva,
+                                qos_slot,
+                                fs_rce,
+                            );
+                            init_sksm_work_node_wc(
+                                sr.ctx_state.cpu,
+                                sr.ctx_state.gpu_va,
+                                wn_idx,
+                                wn_word,
+                                2,
+                            );
+
+                            let fp = sr.fl_state.cpu.cast::<u64>();
+                            let fv = u64::from_le(core::ptr::read_volatile(fp)).wrapping_add(2);
+                            core::ptr::write_volatile(fp, fv.to_le());
+                            sr.fl_state.clean_range_nodsb(0, 64);
+
+                            let pb_cnt = sr.pb_graph.cpu.add(pb_counter_off).cast::<u32>();
+                            let pnv =
+                                u32::from_le(core::ptr::read_volatile(pb_cnt)).wrapping_add(1);
+                            core::ptr::write_volatile(pb_cnt, pnv.to_le());
+                            sr.pb_graph.clean_range_nodsb(pb_counter_off, 64);
+                        }
+                        sr.ta_kick_ring.clean_range_nodsb(ke_off, 0x200);
+                        sr.fs_kick_ring.clean_range_nodsb(ke_off, 0x200);
+                        shim::dsb_sy();
+                        self.fw.sksm_qos_publish(
+                            sr.fs_qid,
+                            qos_slot,
+                            1,
+                            scheduler_va,
+                            row_qos_class,
+                            qos_share,
+                        );
+                        self.fw.sksm_qos_publish(
+                            sr.ta_qid,
+                            qos_slot,
+                            0,
+                            scheduler_va,
+                            row_qos_class,
+                            qos_share,
+                        );
+
+                        let host_only_done = if m5_pair_busy && !is_first {
+                            // SAFETY: `fs_support.cpu` & `ta_support.cpu` + `SKSM_SUPPORT_STAMP_OFF` are valid cells.
+                            let (fs_sp, ta_sp) = unsafe {
+                                (
+                                    sr.fs_support.cpu.add(SKSM_SUPPORT_STAMP_OFF),
+                                    sr.ta_support.cpu.add(SKSM_SUPPORT_STAMP_OFF),
+                                )
+                            };
+                            self.fw.sksm_try_advance_m5_render_pair(
+                                sr.fs_qid,
+                                sr.ta_qid,
+                                fs_sp,
+                                ta_sp,
+                                prev_target,
+                            )
+                        } else {
+                            self.fw.sksm_submit_m5_render_pair(
+                                sr.fs_qid,
+                                sr.fs_kick_gva,
+                                sr.ta_qid,
+                                sr.ta_kick_gva,
+                                prio,
+                                is_first,
+                                false,
+                            );
+                            false
+                        };
+                        if host_only_done {
+                            self.fw.note_m5_submission_history(2);
+                        } else {
+                            sr.append_ta_item(ta_ann_va);
+                            sr.append_fs_item(fs_ann_va);
+                            sr.publish_item_prods();
+                            sr.ta_rec_item_end[rec_slot] = Some(sr.ta_item_prod);
+                            sr.fs_rec_item_end[rec_slot] = Some(sr.fs_item_prod);
+                            self.fw.submit_sksm_work_pair_m5(
+                                sk_room,
+                                sr.fs_qva,
+                                sr.fs_qid,
+                                sr.fs_item_prod as u16,
+                                sr.ta_qva,
+                                sr.ta_qid,
+                                sr.ta_item_prod as u16,
+                                false,
+                            );
+                            self.fw.note_m5_submission_history(2);
+                            self.fw.published_or_lost(
+                                self.fw.ring_sksm_mailbox_doorbell(2, prio),
+                                "render doorbell refused",
+                            );
+                        }
+                    }
+
+                    let fs_qid_rec = sr.fs_qid;
+                    g.last_fs_kick = Some((fs_qid_rec, kick_ts));
+                    if cmd.has_timestamps {
+                        g.pending_render_ts = true;
+                    }
+                    g.last_was_compute = false;
+                    fence
+                };
+                break 'retry fence;
             };
 
             last_fence = Some(fence);

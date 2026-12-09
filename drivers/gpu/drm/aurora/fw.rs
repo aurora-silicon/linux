@@ -465,33 +465,63 @@ impl Drop for ClassicSubmitGuard<'_> {
 }
 
 /// RAII exclusion guard preventing concurrent ring/PointerBlock mutation during firmware recovery.
-/// Room on an SKSM outer work ring (`prio * 3 + dm`), reserved by a kick before it commits its
-/// stamp (`Firmware::reserve_work_room`), so posting never waits for firmware, never sleeps
-/// holding `sksm_tx` and never overwrites a slot firmware has not read. Room not posted into goes
-/// back on drop.
-pub(crate) struct WorkRoom<'a> {
+/// A firmware submit ring: a Classic 27.2 submit channel (0 TA, 1 FS, 2 compute), or an SKSM
+/// outer work ring (`prio * 3 + dm`).
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum SubmitRing {
+    Classic(usize),
+    Sksm(usize),
+}
+
+/// Room for records on a submit ring, taken before a kick commits its stamp
+/// (`Firmware::reserve_room`), so posting after the commit never waits or fails: stock posts only
+/// into room and refuses a full ring before anything is published (g16/channel.rs:203-229,
+/// g17/initdata.rs `work_ready`). Room not posted into goes back on drop.
+pub(crate) struct RingRoom<'a> {
     fw: &'a Firmware,
-    ch: usize,
+    ring: SubmitRing,
     n: u32,
 }
 
-impl WorkRoom<'_> {
-    /// Use one reserved slot. Caller holds `sksm_tx`.
-    fn take(&mut self, tx: &mut SksmTxState) -> usize {
+impl RingRoom<'_> {
+    /// Use one reserved record. Caller holds the ring's tx lock, passed as its `reserved` row.
+    fn take(&mut self, reserved: &mut [u32; 12]) -> usize {
+        let ch = match self.ring {
+            SubmitRing::Classic(ch) | SubmitRing::Sksm(ch) => ch,
+        };
         if self.n > 0 {
             self.n -= 1;
-            tx.work_reserved[self.ch] = tx.work_reserved[self.ch].saturating_sub(1);
+            reserved[ch] = reserved[ch].saturating_sub(1);
         }
-        self.ch
+        ch
     }
 }
 
-impl Drop for WorkRoom<'_> {
+impl Drop for RingRoom<'_> {
     fn drop(&mut self) {
-        if self.n > 0 {
-            let mut tx = self.fw.sksm_tx.lock();
-            tx.work_reserved[self.ch] = tx.work_reserved[self.ch].saturating_sub(self.n);
+        if self.n == 0 {
+            return;
         }
+        match self.ring {
+            SubmitRing::Classic(ch) => {
+                let mut tx = self.fw.classic_tx.lock();
+                tx.reserved[ch] = tx.reserved[ch].saturating_sub(self.n);
+            }
+            SubmitRing::Sksm(ch) => {
+                let mut tx = self.fw.sksm_tx.lock();
+                tx.work_reserved[ch] = tx.work_reserved[ch].saturating_sub(self.n);
+            }
+        }
+    }
+}
+
+/// G17P core power held for a render pair's first registration (`Firmware::hold_render_power`),
+/// released on drop.
+pub(crate) struct RenderPowerHold<'a>(&'a Firmware);
+
+impl Drop for RenderPowerHold<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.sksm_devctl_power_hold(false);
     }
 }
 
@@ -969,12 +999,14 @@ struct OwnedInitData {
 
 struct ClassicTxState {
     prod: [u32; 12],
+    /// Records kicks reserved on each channel and have not posted yet (`reserve_room`).
+    reserved: [u32; 12],
     devctl_prod: u32,
 }
 
 struct SksmTxState {
     work_prod: [u32; 12],
-    /// Work-ring slots reserved by kicks that have not posted yet (`reserve_work_room`).
+    /// Work-ring slots kicks reserved and have not posted yet (`reserve_room`).
     work_reserved: [u32; 12],
     work_states: [*mut FwRingState; 12],
     work_rings: [*mut SksmWorkSlot; 12],
@@ -1271,6 +1303,7 @@ impl Firmware {
                 }),
                 classic_tx <- new_mutex!(ClassicTxState {
                     prod: [0; 12],
+                    reserved: [0; 12],
                     devctl_prod: 1,
                 }),
                 sksm_tx <- new_mutex!(SksmTxState {
@@ -1927,7 +1960,9 @@ impl Firmware {
         reg.clean_range(0x0100, 0x60);
         shim::dsb_sy();
 
-        self.submit_classic_work(0, qinfo_va, 1, 0, true)?;
+        /* Boot posts on an empty ring: room is there at once. */
+        let mut room = self.reserve_room(SubmitRing::Classic(0), 1)?;
+        self.submit_classic_work(&mut room, qinfo_va, 1, 0, true)?;
 
         let mut registered = false;
         let mut ctx_word = 0u32;
@@ -2879,19 +2914,87 @@ impl Firmware {
         ent.slot.drain_retired_timestamps();
     }
 
-    /// Submit one 0x18-byte `SubmitRecord` to Classic 27.2 channel `ch` (0=TA, 1=FS, 2=Compute)
-    /// and ring mailbox EP 0x21 doorbell `0x0083_0000_0000_0000 | ch`.
+    /// Unconsumed records a Classic 27.2 submit channel may hold: the firmware's look-ahead
+    /// (stock `hw::sizes::AHEAD_RECORDS`, g16/channel.rs `post_ahead`) on its 256-slot ring.
+    const CLASSIC_AHEAD_RECORDS: u32 = 128;
+
+    /// Reserve room for `n` records on `ring`. A Classic channel holds at most
+    /// `CLASSIC_AHEAD_RECORDS` unconsumed records. An SKSM work-ring slot is free once both
+    /// firmware consumers (+0x0 and +0x10) passed it (stock g17/initdata.rs `work_ready`: the next
+    /// producer differs from both). A ring that stays full for 10 ms is refused with EAGAIN, before
+    /// anything of the kick is committed, as stock refuses before its commit (g16/channel.rs:203-229,
+    /// g17/port.rs:351-362); `drmIoctl` retries it. EIO once firmware crashed. Nothing sleeps
+    /// holding a tx lock, so DevCtl records (TVB-grow replies, ContextKill) never wait behind a
+    /// full ring.
+    pub(crate) fn reserve_room(&self, ring: SubmitRing, n: u32) -> Result<RingRoom<'_>> {
+        for _ in 0..40 {
+            if self.crashed.load(Ordering::Acquire) != 0 {
+                return Err(EIO);
+            }
+            if self.try_reserve(ring, n)? {
+                return Ok(RingRoom { fw: self, ring, n });
+            }
+            fsleep(Delta::from_micros(250));
+        }
+        Err(EAGAIN)
+    }
+
+    fn try_reserve(&self, ring: SubmitRing, n: u32) -> Result<bool> {
+        match ring {
+            SubmitRing::Classic(ch) => {
+                let priv_cpu = self.priv_cpu_ptr.load(Ordering::Acquire) as usize as *mut u8;
+                if ch >= 3 || priv_cpu.is_null() {
+                    return Err(ENODEV);
+                }
+                let mut tx = self.classic_tx.lock();
+                // SAFETY: `0x400 + ch * 0x40` lies inside `priv_cluster` (0x90000 bytes).
+                let cons = unsafe {
+                    let rp = priv_cpu.add(0x400 + ch * 0x40);
+                    shim::flush_inval_range(rp, 64);
+                    u32::from_le(core::ptr::read_volatile(rp.cast::<u32>())) & 0xff
+                };
+                let outstanding = tx.prod[ch].wrapping_sub(cons) & 0xff;
+                if outstanding + tx.reserved[ch] + n > Self::CLASSIC_AHEAD_RECORDS {
+                    return Ok(false);
+                }
+                tx.reserved[ch] += n;
+                Ok(true)
+            }
+            SubmitRing::Sksm(ch) => {
+                let mut tx = self.sksm_tx.lock();
+                let st = tx.work_states.get(ch).copied().ok_or(EINVAL)?;
+                if st.is_null() || tx.work_rings[ch].is_null() {
+                    return Err(ENODEV);
+                }
+                shim::flush_inval_range(st.cast::<u8>(), core::mem::size_of::<FwRingState>());
+                // SAFETY: `st` is a valid device-lifetime `FwRingState`.
+                let (cons, cons_b) = unsafe {
+                    (
+                        u32::from_le(core::ptr::read_volatile(&raw const (*st).consumer)),
+                        u32::from_le(core::ptr::read_volatile(&raw const (*st).completion)),
+                    )
+                };
+                let prod = tx.work_prod[ch] & 0xff;
+                let free = |c: u32| c.wrapping_sub(prod).wrapping_sub(1) & 0xff;
+                if free(cons).min(free(cons_b)) < tx.work_reserved[ch] + n {
+                    return Ok(false);
+                }
+                tx.work_reserved[ch] += n;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Post one 0x18-byte `SubmitRecord` into reserved room on a Classic 27.2 channel and ring
+    /// mailbox EP 0x21 doorbell `0x0083_0000_0000_0000 | ch`. Only the doorbell can fail.
     pub(crate) fn submit_classic_work(
         &self,
-        ch: usize,
+        room: &mut RingRoom<'_>,
         qinfo_va: u64,
         head: u16,
         event_slot: u8,
         new_queue: bool,
     ) -> Result {
-        if ch >= 12 {
-            return Err(EINVAL);
-        }
         let is_g15_abi = self.spec.is_classic_g15();
         let ring_hdr: usize = if is_g15_abi { 8 } else { 0 };
         let rtk = self.rtk_pri.load(Ordering::Acquire) as *mut bindings::apple_rtkit;
@@ -2899,36 +3002,11 @@ impl Firmware {
         if rtk.is_null() || priv_cpu.is_null() {
             return Err(ENODEV);
         }
-
+        let mut tx = self.classic_tx.lock();
+        let ch = room.take(&mut tx.reserved);
         let st_off = 0x400 + ch * 0x40;
         let rg_off = 0x31000 + ch * 0x2000;
-
-        let mut tx = self.classic_tx.lock();
         let prod = tx.prod[ch] & 0xff;
-        /* Backpressure against the 256-slot submit channel ring (`AHEAD_RECORDS = 128`)
-         * so concurrent workers can never lap unconsumed firmware submit records.
-         * Check `crashed` rather than `is_healthy()` because `register_classic_sched_ctx()`
-         * invokes `submit_classic_work()` during `Firmware::boot()` before `healthy` flips true. */
-        let mut waited = 0u32;
-        loop {
-            if self.crashed.load(Ordering::Acquire) != 0 {
-                return Err(EIO);
-            }
-            // SAFETY: `st_off` lies inside `priv_cluster` (0x90000 bytes).
-            let cons = unsafe {
-                let rp = priv_cpu.add(st_off).cast::<u32>();
-                shim::flush_inval_range(rp.cast::<u8>(), 64);
-                u32::from_le(core::ptr::read_volatile(rp)) & 0xff
-            };
-            if (prod.wrapping_sub(cons) & 0xff) < 128 {
-                break;
-            }
-            if waited >= 2000 {
-                return Err(ETIMEDOUT);
-            }
-            waited += 1;
-            fsleep(Delta::from_micros(250));
-        }
         let rec_off = rg_off + ring_hdr + (prod as usize) * 0x18;
 
         // SAFETY: offsets are inside `priv_cluster` (0x90000 bytes).
@@ -2970,6 +3048,16 @@ impl Firmware {
                 false,
             )
         })
+    }
+
+    /// A step after a kick committed its stamp failed (a doorbell the mailbox refused): the
+    /// work is published and cannot be taken back, so the device is lost (`fail_stop`), which
+    /// ends the kick's fences with EIO. Stock: "after a successful transaction, publication is
+    /// infallible" (g17/mod.rs:955-975).
+    pub(crate) fn published_or_lost(&self, r: Result, what: &str) {
+        if r.is_err() {
+            self.fail_stop(what);
+        }
     }
 
     /// Mark G17P compute active once before first compute kick.
@@ -3161,74 +3249,40 @@ impl Firmware {
         Ok(())
     }
 
-    /// Reserve `n` slots on SKSM outer work ring `ch` (`prio * 3 + dm`). A slot is free once both
-    /// firmware consumers (+0x0 and +0x10) passed it (stock g17/initdata.rs `work_ready`: the next
-    /// producer differs from both). A ring that stays full for 10 ms is refused with EAGAIN, before
-    /// anything of the kick is committed, as stock refuses before its commit (g17/port.rs:351-362,
-    /// g17/initdata.rs:977-980); `drmIoctl` retries it. Nothing sleeps holding `sksm_tx`, so
-    /// TVB-grow replies and ContextKill never wait behind a full ring.
-    pub(crate) fn reserve_work_room(&self, ch: usize, n: u32) -> Result<WorkRoom<'_>> {
-        for _ in 0..40 {
-            if !self.is_healthy() {
-                return Err(EIO);
-            }
-            {
-                let mut tx = self.sksm_tx.lock();
-                let st = tx.work_states.get(ch).copied().ok_or(EINVAL)?;
-                if st.is_null() || tx.work_rings[ch].is_null() {
-                    return Err(ENODEV);
-                }
-                shim::flush_inval_range(st.cast::<u8>(), core::mem::size_of::<FwRingState>());
-                // SAFETY: `st` is a valid device-lifetime `FwRingState`.
-                let (cons, cons_b) = unsafe {
-                    (
-                        u32::from_le(core::ptr::read_volatile(&raw const (*st).consumer)),
-                        u32::from_le(core::ptr::read_volatile(&raw const (*st).completion)),
-                    )
-                };
-                let prod = tx.work_prod[ch] & 0xff;
-                let free = |c: u32| c.wrapping_sub(prod).wrapping_sub(1) & 0xff;
-                if free(cons).min(free(cons_b)) >= tx.work_reserved[ch] + n {
-                    tx.work_reserved[ch] += n;
-                    return Ok(WorkRoom { fw: self, ch, n });
-                }
-            }
-            fsleep(Delta::from_micros(250));
-        }
-        Err(EAGAIN)
-    }
-
-    /// Write one 0x18-byte `SksmWorkSlot` at producer `prod` of work ring `ch`, and return the
-    /// next producer. Caller holds `sksm_tx` and reserved the slot.
-    fn write_work_slot(
-        tx: &SksmTxState,
-        ch: usize,
+    /// Write one 0x18-byte `SksmWorkSlot` at producer `prod` of `ring`.
+    ///
+    /// # Safety
+    /// `ring` is a live 256-slot SKSM work ring and `prod < 256`.
+    unsafe fn write_work_slot(
+        ring: *mut SksmWorkSlot,
         prod: u32,
         queue_va: u64,
+        dm: u32,
         qid: u32,
         items_end: u16,
         first: bool,
-    ) -> u32 {
-        // SAFETY: `reserve_work_room` checked the ring; `prod < 256`.
+    ) {
+        // SAFETY: as the caller guarantees.
         unsafe {
-            let slot = tx.work_rings[ch].add(prod as usize);
+            let slot = ring.add(prod as usize);
             core::ptr::write_bytes(slot, 0, 1);
             core::ptr::write_volatile(&raw mut (*slot).queue_va, queue_va.to_le());
-            core::ptr::write_volatile(&raw mut (*slot).data_master, ((ch % 3) as u32).to_le());
+            core::ptr::write_volatile(&raw mut (*slot).data_master, dm.to_le());
             core::ptr::write_volatile(&raw mut (*slot).items_end, items_end.to_le());
             core::ptr::write_volatile(&raw mut (*slot).qid, qid as u8);
             core::ptr::write_volatile(&raw mut (*slot).first, u8::from(first));
             shim::clean_range(slot.cast::<u8>(), core::mem::size_of::<SksmWorkSlot>());
         }
-        (prod + 1) & 0xff
     }
 
     /// Publish producer `next` of work ring `ch`. Caller holds `sksm_tx`.
     fn publish_work_prod(tx: &mut SksmTxState, ch: usize, next: u32) {
         let st = tx.work_states[ch];
         tx.work_prod[ch] = next;
-        // SAFETY: `st` is the ring's valid device-lifetime `FwRingState`.
-        unsafe { core::ptr::write_volatile(&raw mut (*st).producer, next.to_le()) };
+        // SAFETY: `st` is the ring's valid device-lifetime `FwRingState` (`try_reserve`).
+        unsafe {
+            core::ptr::write_volatile(&raw mut (*st).producer, next.to_le());
+        }
         shim::clean_range(st.cast::<u8>(), core::mem::size_of::<FwRingState>());
         shim::dsb_sy();
     }
@@ -3236,17 +3290,84 @@ impl Firmware {
     /// Post one `SksmWorkSlot` for queue `qid` into reserved room on its outer work ring.
     pub(crate) fn submit_sksm_work_slot(
         &self,
-        room: &mut WorkRoom<'_>,
+        room: &mut RingRoom<'_>,
         queue_va: u64,
         qid: u32,
         items_end: u16,
         first: bool,
     ) {
         let mut tx = self.sksm_tx.lock();
-        let ch = room.take(&mut tx);
+        let ch = room.take(&mut tx.work_reserved);
         let prod = tx.work_prod[ch] & 0xff;
-        let next = Self::write_work_slot(&tx, ch, prod, queue_va, qid, items_end, first);
-        Self::publish_work_prod(&mut tx, ch, next);
+        // SAFETY: `try_reserve` checked the ring; `prod < 256`.
+        unsafe {
+            Self::write_work_slot(
+                tx.work_rings[ch],
+                prod,
+                queue_va,
+                (ch % 3) as u32,
+                qid,
+                items_end,
+                first,
+            );
+        }
+        Self::publish_work_prod(&mut tx, ch, (prod + 1) & 0xff);
+    }
+
+    /// Post a G17P render pair's work slots, FS then TA, into reserved room on their rings.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn submit_sksm_work_pair_g17p(
+        &self,
+        fs_room: &mut RingRoom<'_>,
+        ta_room: &mut RingRoom<'_>,
+        fs_qva: u64,
+        fs_qid: u32,
+        fs_end: u16,
+        ta_qva: u64,
+        ta_qid: u32,
+        ta_end: u16,
+        first: bool,
+    ) {
+        let mut tx = self.sksm_tx.lock();
+        let ch_fs = fs_room.take(&mut tx.work_reserved);
+        let ch_ta = ta_room.take(&mut tx.work_reserved);
+        let p_fs = tx.work_prod[ch_fs] & 0xff;
+        let p_ta = tx.work_prod[ch_ta] & 0xff;
+        // SAFETY: `try_reserve` checked both rings; `p_fs, p_ta < 256`.
+        unsafe {
+            Self::write_work_slot(tx.work_rings[ch_fs], p_fs, fs_qva, 1, fs_qid, fs_end, first);
+            Self::write_work_slot(tx.work_rings[ch_ta], p_ta, ta_qva, 0, ta_qid, ta_end, first);
+        }
+        shim::dsb_sy();
+        Self::publish_work_prod(&mut tx, ch_fs, (p_fs + 1) & 0xff);
+        Self::publish_work_prod(&mut tx, ch_ta, (p_ta + 1) & 0xff);
+    }
+
+    /// Post an M5 render pair (FS first, then TA) into two reserved slots of the shared compute
+    /// outer ring (`dm = 2`), advancing its producer by 2 in a single store.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn submit_sksm_work_pair_m5(
+        &self,
+        room: &mut RingRoom<'_>,
+        fs_qva: u64,
+        fs_qid: u32,
+        fs_end: u16,
+        ta_qva: u64,
+        ta_qid: u32,
+        ta_end: u16,
+        first: bool,
+    ) {
+        let mut tx = self.sksm_tx.lock();
+        let ch = room.take(&mut tx.work_reserved);
+        let _ = room.take(&mut tx.work_reserved);
+        let p0 = tx.work_prod[ch] & 0xff;
+        let p1 = (p0 + 1) & 0xff;
+        // SAFETY: `try_reserve` checked the ring; `p0, p1 < 256`.
+        unsafe {
+            Self::write_work_slot(tx.work_rings[ch], p0, fs_qva, 2, fs_qid, fs_end, first);
+            Self::write_work_slot(tx.work_rings[ch], p1, ta_qva, 2, ta_qid, ta_end, first);
+        }
+        Self::publish_work_prod(&mut tx, ch, (p0 + 2) & 0xff);
     }
 
     /// Attach optional CLPC GPU demand context (owned by `AuroraPlatformData`).
@@ -3513,10 +3634,35 @@ impl Firmware {
         Ok(())
     }
 
-    /// Write-only G17P `PoweredRenderPairs` KSM host-port registration (FS first, then TA).
-    /// Acquires core power hold and leaves it held on success; caller MUST call
-    /// `sksm_release_render_power_hold()` after publishing the outer work slots and
-    /// immediately before ringing the doorbell.
+    /// Hold G17P core power for a render pair's first registration, from before the kick gate
+    /// until its outer work slots are posted (drop). Stock holds idle descent for the whole first
+    /// install, which a point-in-time power check did not (g17/runtime/render.rs:1004-1040,
+    /// g17/power.rs `acquire`); a failed hold is released again.
+    pub(crate) fn hold_render_power(&self) -> Result<RenderPowerHold<'_>> {
+        if let Err(e) = self.sksm_devctl_power_hold(true) {
+            let _ = self.sksm_devctl_power_hold(false);
+            return Err(e);
+        }
+        Ok(RenderPowerHold(self))
+    }
+
+    /// Whether the G17P cores are on (`sgx + 0xe01000`), checked under the power hold before a
+    /// kick that registers a pair commits: EAGAIN if not.
+    pub(crate) fn sksm_render_powered(&self) -> Result {
+        if self.sgx_base.is_null() || self.sgx_size <= 0xe01004 {
+            return Err(ENODEV);
+        }
+        // SAFETY: bounds checked above.
+        let pwr = unsafe { core::ptr::read_volatile(self.sgx_base.add(0xe01000).cast::<u32>()) };
+        if (pwr & 0xf) == 0 {
+            return Err(EAGAIN);
+        }
+        Ok(())
+    }
+
+    /// Write-only G17P `PoweredRenderPairs` KSM host-port registration (FS first, then TA), under
+    /// the core power hold (`hold_render_power`) the kick checked (`sksm_render_powered`) before
+    /// it committed.
     pub(crate) fn sksm_register_render_pair_g17p(
         &self,
         fs_qid: u32,
@@ -3524,52 +3670,30 @@ impl Firmware {
         ta_qid: u32,
         ta_kick_gva: u64,
         prio: u8,
-    ) -> Result {
-        if fs_qid >= 128 || ta_qid >= 128 || fs_qid == ta_qid || prio >= 4 {
-            return Err(EINVAL);
-        }
+    ) {
         if self.sgx_base.is_null() || self.sgx_size <= 0xe01004 {
-            return Err(ENODEV);
+            return;
         }
-        self.sksm_devctl_power_hold(true)?;
-        let res = (|| -> Result {
-            // SAFETY: bounds checked above.
-            let pwr =
-                unsafe { core::ptr::read_volatile(self.sgx_base.add(0xe01000).cast::<u32>()) };
-            if (pwr & 0xf) == 0 {
-                return Err(EAGAIN);
+        const CONFIG_TAG: u64 = 0x0000_0400_0002_1008;
+        let term = (3u64 * (4 - u64::from(prio)) + 0x3fe).wrapping_shl(54);
+        let _tx = self.sksm_tx.lock();
+        for (qid, va, dm) in [(fs_qid, fs_kick_gva, 1u64), (ta_qid, ta_kick_gva, 0u64)] {
+            let tag = CONFIG_TAG | (u64::from(qid) << 43);
+            let payload = ((dm + 1) << 60) | (va & 0x0000_07ff_ffff_ffe0) | term;
+            let (low, high) = if qid < 64 {
+                (1u64 << qid, 0u64)
+            } else {
+                (0u64, 1u64 << (qid - 64))
+            };
+            // SAFETY: bounds checked above (`sgx_size > 0xe01004`).
+            unsafe {
+                core::ptr::write_volatile(self.sgx_base.add(0x4090).cast::<u64>(), tag);
+                core::ptr::write_volatile(self.sgx_base.add(0x4098).cast::<u64>(), payload);
+                core::ptr::write_volatile(self.sgx_base.add(0x21070).cast::<u64>(), high);
+                core::ptr::write_volatile(self.sgx_base.add(0x21068).cast::<u64>(), low);
             }
-            const CONFIG_TAG: u64 = 0x0000_0400_0002_1008;
-            let term = (3u64 * (4 - u64::from(prio)) + 0x3fe).wrapping_shl(54);
-            let _tx = self.sksm_tx.lock();
-            for (qid, va, dm) in [(fs_qid, fs_kick_gva, 1u64), (ta_qid, ta_kick_gva, 0u64)] {
-                let tag = CONFIG_TAG | (u64::from(qid) << 43);
-                let payload = ((dm + 1) << 60) | (va & 0x0000_07ff_ffff_ffe0) | term;
-                let (low, high) = if qid < 64 {
-                    (1u64 << qid, 0u64)
-                } else {
-                    (0u64, 1u64 << (qid - 64))
-                };
-                // SAFETY: bounds checked above (`sgx_size > 0xe01004`).
-                unsafe {
-                    core::ptr::write_volatile(self.sgx_base.add(0x4090).cast::<u64>(), tag);
-                    core::ptr::write_volatile(self.sgx_base.add(0x4098).cast::<u64>(), payload);
-                    core::ptr::write_volatile(self.sgx_base.add(0x21070).cast::<u64>(), high);
-                    core::ptr::write_volatile(self.sgx_base.add(0x21068).cast::<u64>(), low);
-                }
-            }
-            shim::dsb_sy();
-            Ok(())
-        })();
-        if res.is_err() {
-            let _ = self.sksm_devctl_power_hold(false);
         }
-        res
-    }
-
-    /// Release the G17P core power hold acquired by `sksm_register_render_pair_g17p`.
-    pub(crate) fn sksm_release_render_power_hold(&self) {
-        let _ = self.sksm_devctl_power_hold(false);
+        shim::dsb_sy();
     }
 
     /// Issue an M5 host-port render-pair configuration and/or advance (FS first, then TA)
@@ -3584,12 +3708,9 @@ impl Firmware {
         prio: u8,
         configure: bool,
         invalidate: bool,
-    ) -> Result {
-        if fs_qid >= 128 || ta_qid >= 128 || fs_qid == ta_qid || prio >= 4 {
-            return Err(EINVAL);
-        }
+    ) {
         if self.sgx_base.is_null() || self.sgx_size <= (regs::SGX_G17_GATING_CTRL + 4) as u64 {
-            return Err(ENODEV);
+            return;
         }
         let term = (3u64 * (4 - u64::from(prio)) + 0x3fe).wrapping_shl(54);
         let _tx = self.sksm_tx.lock();
@@ -3631,14 +3752,13 @@ impl Firmware {
             }
             shim::dsb_sy();
         }
-        Ok(())
     }
 
     /// Fast host-only M5 render pair advance: writes KSM advance (FS then TA)
     /// under `G17_GATING_HOLD`, confirms SGX power via ordered MMIO readback and
     /// verifies both TA and FS stamps still lag `prev_target`.
-    /// Returns `Ok(true)` if hardware absorbed the kick directly (skip outer work
-    /// ring + mailbox doorbell), or `Ok(false)` if the caller must fall back to
+    /// Returns true if hardware absorbed the kick directly (skip outer work
+    /// ring + mailbox doorbell), or false if the caller must fall back to
     /// outer work ring + doorbell (the KSM advance itself was already written).
     pub(crate) fn sksm_try_advance_m5_render_pair(
         &self,
@@ -3647,12 +3767,9 @@ impl Firmware {
         fs_stamp_cpu: *mut u8,
         ta_stamp_cpu: *mut u8,
         prev_target: u32,
-    ) -> Result<bool> {
-        if fs_qid >= 128 || ta_qid >= 128 || fs_qid == ta_qid {
-            return Err(EINVAL);
-        }
+    ) -> bool {
         if self.sgx_base.is_null() || self.sgx_size <= 0xe01004 {
-            return Err(ENODEV);
+            return false;
         }
         let _tx = self.sksm_tx.lock();
         // SAFETY: bounds checked above (`sgx_size > 0xe01004`); stamp pointers are coherent DMA cells.
@@ -3676,65 +3793,15 @@ impl Firmware {
             let core_pwr = core::ptr::read_volatile(self.sgx_base.add(0xe01000).cast::<u32>());
             shim::dsb_sy();
             if (core_pwr & 0xf) == 0 {
-                return Ok(false);
+                return false;
             }
             shim::flush_inval_range(fs_stamp_cpu, 64);
             shim::flush_inval_range(ta_stamp_cpu, 64);
             let fs_st = u32::from_le(core::ptr::read_volatile(fs_stamp_cpu.cast::<u32>()));
             let ta_st = u32::from_le(core::ptr::read_volatile(ta_stamp_cpu.cast::<u32>()));
-            Ok(fs_st.wrapping_sub(prev_target) >= 0x8000_0000
-                && ta_st.wrapping_sub(prev_target) >= 0x8000_0000)
+            fs_st.wrapping_sub(prev_target) >= 0x8000_0000
+                && ta_st.wrapping_sub(prev_target) >= 0x8000_0000
         }
-    }
-
-    /// Post a G17P render pair's outer work slots into reserved room: both bodies, then the FS
-    /// producer, then the TA producer.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn submit_sksm_work_pair_g17p(
-        &self,
-        fs_room: &mut WorkRoom<'_>,
-        ta_room: &mut WorkRoom<'_>,
-        fs_qva: u64,
-        fs_qid: u32,
-        fs_end: u16,
-        ta_qva: u64,
-        ta_qid: u32,
-        ta_end: u16,
-        first: bool,
-    ) {
-        let mut tx = self.sksm_tx.lock();
-        let ch_fs = fs_room.take(&mut tx);
-        let ch_ta = ta_room.take(&mut tx);
-        let p_fs = tx.work_prod[ch_fs] & 0xff;
-        let p_ta = tx.work_prod[ch_ta] & 0xff;
-        let n_fs = Self::write_work_slot(&tx, ch_fs, p_fs, fs_qva, fs_qid, fs_end, first);
-        let n_ta = Self::write_work_slot(&tx, ch_ta, p_ta, ta_qva, ta_qid, ta_end, first);
-        shim::dsb_sy();
-        Self::publish_work_prod(&mut tx, ch_fs, n_fs);
-        Self::publish_work_prod(&mut tx, ch_ta, n_ta);
-    }
-
-    /// Post an M5 render pair (FS first, then TA) into two reserved slots of the shared compute
-    /// outer ring (`dm = 2`), advancing its producer by 2 in a single store.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn submit_sksm_work_pair_m5(
-        &self,
-        room: &mut WorkRoom<'_>,
-        fs_qva: u64,
-        fs_qid: u32,
-        fs_end: u16,
-        ta_qva: u64,
-        ta_qid: u32,
-        ta_end: u16,
-        first: bool,
-    ) {
-        let mut tx = self.sksm_tx.lock();
-        let ch = room.take(&mut tx);
-        let _ = room.take(&mut tx);
-        let p0 = tx.work_prod[ch] & 0xff;
-        let p1 = Self::write_work_slot(&tx, ch, p0, fs_qva, fs_qid, fs_end, first);
-        let next = Self::write_work_slot(&tx, ch, p1, ta_qva, ta_qid, ta_end, first);
-        Self::publish_work_prod(&mut tx, ch, next);
     }
 
     /// Map non-contiguous pages into context-0 lower TTB0 VA space.
@@ -4479,12 +4546,20 @@ impl Firmware {
                 }
 
                 /* Wait for any in-progress host kick publishers to drain out of rings/PointerBlocks
-                 * before publishing recovery targets and acknowledging phase = 2. */
+                 * before publishing recovery targets and acknowledging phase = 2. Nothing inside
+                 * the kick gate waits for firmware (a kick prepares outside it), so it drains
+                 * within microseconds; one that does not would publish after the snapshot below,
+                 * which G17P replays and M5 stalls on: stop the device instead. */
+                let mut drained = false;
                 for _ in 0..500 {
                     if self.kick_in_flight.load(Ordering::Acquire) == 0 {
+                        drained = true;
                         break;
                     }
                     fsleep(Delta::from_millis(1));
+                }
+                if !drained {
+                    self.fail_stop("kick publishers did not leave the kick gate for a recovery");
                 }
 
                 /* On SKSM (G17P HAL200 & M5 HAL300), publish PointerBlock[+0x50] = producer
