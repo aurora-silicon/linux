@@ -1766,6 +1766,16 @@
   },
   {
    "builds": [
+    "26B8125"
+   ],
+   "file": "drivers/gpu/drm/asahi/hw/t6050.rs",
+   "kind": "gpu-sha256",
+   "name": "26B8125 for T6050 G17C, primary then secondary",
+   "value": "38ffcbc0a235d6620c7efd35e2822b6bd928bb1d4781b893416de6662b41826c",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
     "26B123",
     "26B131"
    ],
