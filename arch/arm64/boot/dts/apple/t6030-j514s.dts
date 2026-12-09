@@ -43,7 +43,6 @@
 
 &wifi0 {
 	brcm,board-type = "apple,texa";
-	wakeup-source;
 };
 
 &bluetooth0 {
