@@ -164,6 +164,7 @@ extern "C" {
     fn aurora_shim_clpc_set_effort(ctx: *mut ClpcCtx, effort_ptr: *mut c_void);
     fn aurora_shim_clpc_poke(ctx: *mut ClpcCtx);
     fn aurora_shim_clpc_put(ctx: *mut ClpcCtx);
+    fn aurora_shim_module_try_get() -> bool;
     fn aurora_shim_userptr_pin(
         dev: *mut bindings::device,
         userptr: u64,
@@ -609,6 +610,27 @@ pub(crate) fn sys_ram_bytes() -> u64 {
 pub(crate) fn timer_freq() -> u64 {
     // SAFETY: reads ARM64 CNTFRQ_EL0.
     unsafe { aurora_shim_timer_freq() }
+}
+
+/// Set once this module is pinned until reboot.
+static MODULE_RETAINED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Pin this module until reboot, once: the GPU firmware runs from probe on and calls back into
+/// this module, and it cannot be started again on this boot. Fails (`ENODEV`, nothing pinned)
+/// once the module's removal has begun.
+pub(crate) fn retain_module() -> Result {
+    use core::sync::atomic::Ordering;
+    if MODULE_RETAINED.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    // SAFETY: takes a reference to this module unless its removal has begun.
+    if !unsafe { aurora_shim_module_try_get() } {
+        return Err(ENODEV);
+    }
+    /* Probes of one device are serialized by the driver core, so this is set only once and
+     * the reference taken above is the only one, never put. */
+    MODULE_RETAINED.store(true, Ordering::Release);
+    Ok(())
 }
 
 #[inline]

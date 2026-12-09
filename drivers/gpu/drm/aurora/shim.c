@@ -16,6 +16,7 @@
 #include <linux/io.h>
 #include <linux/jiffies.h>
 #include <linux/mm.h>
+#include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_reserved_mem.h>
@@ -125,6 +126,7 @@ bool aurora_shim_clpc_has_gpu(const struct aurora_clpc_ctx *ctx);
 void aurora_shim_clpc_set_effort(struct aurora_clpc_ctx *ctx, void *effort_ptr);
 void aurora_shim_clpc_poke(struct aurora_clpc_ctx *ctx);
 void aurora_shim_clpc_put(struct aurora_clpc_ctx *ctx);
+bool aurora_shim_module_try_get(void);
 int aurora_shim_userptr_pin(struct device *dev, u64 userptr, u64 size,
 			    bool readonly, struct page ***pages_out,
 			    unsigned long *nr_pages_out,
@@ -1692,6 +1694,16 @@ void aurora_shim_clpc_poke(struct aurora_clpc_ctx *ctx)
 		mod_delayed_work(system_dfl_wq, &ctx->idle_work,
 				 msecs_to_jiffies(AURORA_CLPC_IDLE_MS));
 	}
+}
+
+/*
+ * Take a reference to this module, unless its removal has begun (a deferred
+ * probe can run while rmmod is already past its reference check). The probe
+ * keeps it until reboot once the GPU firmware runs.
+ */
+bool aurora_shim_module_try_get(void)
+{
+	return try_module_get(THIS_MODULE);
 }
 
 void aurora_shim_clpc_put(struct aurora_clpc_ctx *ctx)

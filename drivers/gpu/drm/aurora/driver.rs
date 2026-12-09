@@ -184,6 +184,11 @@ impl platform::Driver for AuroraPlatformDriver {
 
     const OF_ID_TABLE: Option<of::IdTable<Self::IdInfo>> = Some(&OF_TABLE);
 
+    /// No manual unbind: once probed, the GPU firmware runs until reboot (see `retain_module`).
+    fn suppress_bind_attrs() -> bool {
+        true
+    }
+
     fn probe<'bound>(
         pdev: &'bound platform::Device<Core<'_>>,
         id_info: Option<&'bound Self::IdInfo>,
@@ -259,6 +264,13 @@ impl platform::Driver for AuroraPlatformDriver {
             /* Stage 4: RTKit firmware boot */
             dev_info!(dev, "Aurora GPU probe [4/5]: starting RTKit firmware\n");
             let fw = Firmware::boot(raw_dev, raw_pdev, spec, &topo, &opp, uat.clone(), &asc, &sgx)?;
+            /* Stopped GPU firmware does not start again on this boot (Classic re-probes time
+             * out on the GFX power domain, G17P fails RTKit endpoint discovery), and it calls
+             * back into this module: keep the module loaded until reboot. */
+            if let Err(e) = crate::shim::retain_module() {
+                fw.shutdown();
+                return Err(e);
+            }
             fw.set_clpc_ctx(clpc.raw());
             pm.post_fw_ready();
 
