@@ -111,6 +111,8 @@ struct Board {
     perf_states: &'static [M5PerfState; 14],
     perf_tables: usize,
     aux_perf_states: Option<&'static [M5AuxPerfState; 14]>,
+    loader_rows: Option<&'static [usize]>,
+    loader_sram_floor_mv: Option<u32>,
 }
 ''' + code + '''
 
@@ -119,6 +121,8 @@ const J714: Board = Board {
     perf_states: &J714_GPU_PERF_STATES,
     perf_tables: 2,
     aux_perf_states: Some(&J714_AUX_PERF_STATES),
+    loader_rows: None,
+    loader_sram_floor_mv: None,
 };
 
 const J813: Board = Board {
@@ -126,6 +130,8 @@ const J813: Board = Board {
     perf_states: &J813_GPU_PERF_STATES,
     perf_tables: 1,
     aux_perf_states: None,
+    loader_rows: None,
+    loader_sram_floor_mv: None,
 };
 
 // A J815's 27.2 ADT: perf-states and perf-states-sram (MHz, core mV, SRAM mV), 13 states.

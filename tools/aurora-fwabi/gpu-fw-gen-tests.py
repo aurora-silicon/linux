@@ -35,6 +35,10 @@ MUTATIONS = {
     'secondary-kind': lambda f: chip(f, 'G17G').update(main_secondary_kind=4),
     'struct-size': lambda f: chip(f, 'G16X')['allocation_sizes'].__setitem__(13, '0x6d0'),
     'drop-entry': lambda f: chip(f, 'G17X')['allocation_sizes'].pop(),
+    # A G17P entry other than the allowed POLICY must still equal the fact.
+    'g17p-region-c': lambda f: chip(f, 'G17P')['allocation_sizes'].__setitem__(22, '0xe80'),
+    # The allowance covers over-allocation only: a fact above the driver's POLICY fails.
+    'g17p-policy-under': lambda f: chip(f, 'G17P')['allocation_sizes'].__setitem__(4, '0x7868'),
 }
 
 
@@ -56,7 +60,7 @@ def main():
     assert not errors, 'the facts differ from the driver tables'
     bound = {(b, g) for _, _, _, b, g, _ in gen.BINDINGS}
     assert used == bound, f'unchecked bindings: {bound - used}'
-    assert {'G16X', 'G17G', 'G17X', 'G18G'} <= {g for _, g in used}, used
+    assert {'G16X', 'G17G', 'G17P', 'G17X', 'G18G'} <= {g for _, g in used}, used
     # The generated constants carry the facts back unchanged.
     text = gen.emit(builds)
     for build, chips in builds.items():

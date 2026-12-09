@@ -44,6 +44,9 @@ BINDINGS = [
     ('g17/fw/m5/initdata.rs', 'COMMON26_MAIN_SECONDARY_KIND', 'u32', '26B123', 'G18G', 'kind'),
     ('g17/fw/m5/initdata.rs', 'COMMON26_MAIN_SECONDARY_KIND', 'u32', '26B123', 'G17G', 'kind'),
     ('g17/fw/m5/initdata.rs', 'COMMON26_MAIN_SECONDARY_KIND', 'u32', '26B123', 'G17X', 'kind'),
+    ('g17/fw/m5/initdata.rs', 'ABI_ALLOCATION_SIZES_26B123_G17P', 'array', '26B123', 'G17P', 'sizes'),
+    ('g17/fw/m5/initdata.rs', 'G17P26B123_INITDATA_VERSION_WORD', 'u64', '26B123', 'G17P', 'word'),
+    ('g17/fw/m5/initdata.rs', 'MAIN_SECONDARY_KIND_VALUE', 'u32', '26B123', 'G17P', 'kind'),
     ('g17/fw/initdata/v26b123.rs', 'INTERFACE_VERSION', 'u16x4', '26B123', 'G16X', 'word'),
     ('g17/fw/initdata/v26b123.rs', 'HardwareData', 'struct', '26B123', 'G16X', 'HW_DATA'),
     ('g17/fw/initdata/v26b123.rs', 'PowerConfig', 'struct', '26B123', 'G16X', 'POLICY'),
@@ -55,9 +58,24 @@ BINDINGS = [
 # Known, deliberate differences between a GPU's facts and the table the driver gives it.
 NOTES = {
     ('26B123', 'G17G'): 'runs the common 26B123 table (G18G); its own POLICY is smaller (driver over-allocates)',
-    ('26B123', 'G17P'): 'no 27.2 InitData path on main yet; the T8140 27.2 work is linux#5026',
 }
 
+
+# Deliberate over-allocations: (build, GPU, allocation index name) where a bound
+# table may give more than the fact (never less), and why. Every other entry of
+# the table must equal the fact.
+ALLOWANCES = {
+    ('26B123', 'G17P', 'POLICY'): 'the G17P build sizes its policy at 0x71c8; the driver allocates the '
+                                  'common table\'s 0x7860, the extent it encodes',
+}
+
+
+def allowed(index, build, gpu, have, want):
+    """Whether a table that differs from the facts differs only by allowed over-allocations."""
+    if not isinstance(want, list) or len(have) != len(want):
+        return False
+    return all(h == w or ((build, gpu, index[i]) in ALLOWANCES and h > w)
+               for i, (h, w) in enumerate(zip(have, want)))
 
 def num(v):
     return int(v.replace('_', ''), 16) if isinstance(v, str) else v
@@ -129,7 +147,7 @@ def check(index, builds, root):
         e = builds[build][gpu]
         want = e['sizes'][index.index(fact)] if fact in index else e[fact]
         used.add((build, gpu))
-        if have != want:
+        if have != want and not allowed(index, build, gpu, have, want):
             show = (lambda v: [hex(x) for x in v]) if isinstance(want, list) else hex
             errors.append(f'{path}: {name} = {show(have)} != facts {build} {gpu} {fact} {show(want)}')
     return errors, used
@@ -155,6 +173,8 @@ def main():
             for gpu in sorted(chips):
                 state = 'checked' if (build, gpu) in used else 'NOT IN DRIVER'
                 note = NOTES.get((build, gpu))
+                over = [f'{n} {why}' for (b, g, n), why in ALLOWANCES.items() if (b, g) == (build, gpu)]
+                note = '; '.join(filter(None, [note] + [f'allowed over-allocation: {o}' for o in over])) or None
                 print(f'{build} {gpu}: {state}' + (f' ({note})' if note else ''))
     print(f'{len(BINDINGS) - len(errors)}/{len(BINDINGS)} bindings equal the facts')
     return 1 if errors else 0
