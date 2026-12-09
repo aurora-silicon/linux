@@ -38,14 +38,18 @@ struct aop_capture_activity {
 	bool no_indicator_route;
 	/* Admitted while the internal panel was off: the desktop's to show. */
 	bool desktop;
+	/* The display the route names (a reference held), NULL without a route. */
+	struct device_node *display;
 };
 
 #define AOP_CAPTURE_ACTIVITY_SLOTS 2
 static struct aop_capture_activity aop_capture_activity[AOP_CAPTURE_ACTIVITY_SLOTS];
 
 /*
- * "none" without an indicator route or during a capture admitted with the
- * internal panel unlit. Otherwise the PCM reports "kernel".
+ * "none" without an indicator route, while the capture privacy core makes no
+ * claim for the route's display (mode 0, or no display driver can ever show
+ * the indicator), or during a capture admitted with the internal panel
+ * unlit. Otherwise the PCM reports "kernel".
  */
 static ssize_t capture_privacy_indicator_show(struct device *dev,
 					      struct device_attribute *attr, char *buf)
@@ -57,6 +61,8 @@ static ssize_t capture_privacy_indicator_show(struct device *dev,
 		for (i = 0; i < AOP_CAPTURE_ACTIVITY_SLOTS; i++)
 			if (aop_capture_activity[i].pcm == dev)
 				desktop = aop_capture_activity[i].no_indicator_route ||
+					  !capture_privacy_claims(of_fwnode_handle(
+						aop_capture_activity[i].display)) ||
 					  (aop_capture_activity[i].active &&
 					   aop_capture_activity[i].desktop);
 	return sysfs_emit(buf, desktop ? "none\n" : "kernel\n");
@@ -82,6 +88,7 @@ static void aop_capture_activity_drop(void *data)
 	struct aop_capture_activity *slot = data;
 
 	guard(mutex)(&aop_capture_owner_lock);
+	of_node_put(slot->display);
 	*slot = (struct aop_capture_activity){};
 }
 
@@ -315,9 +322,8 @@ static int aop_capture_pcm_mark_owner(struct device *dev, struct snd_pcm *pcm,
 {
 	struct aop_capture_gate_slot *gate;
 	struct aop_capture_activity *slot;
-	struct device_node *np;
 	struct device *kdev;
-	bool no_indicator_route, claimed;
+	bool no_indicator_route;
 	int ret;
 
 	if (!dev || !pcm)
@@ -333,12 +339,6 @@ static int aop_capture_pcm_mark_owner(struct device *dev, struct snd_pcm *pcm,
 			if (ret)
 				return ret;
 		}
-		/* Mode off, or no display driver can ever show it: the desktop shows its own. */
-		np = of_parse_phandle(dev->of_node, prop, 0);
-		claimed = capture_privacy_claims(of_fwnode_handle(np));
-		of_node_put(np);
-		if (!claimed)
-			return 0;
 	}
 	kdev = pcm->streams[SNDRV_PCM_STREAM_CAPTURE].dev;
 	if (!kdev)
@@ -364,6 +364,8 @@ static int aop_capture_pcm_mark_owner(struct device *dev, struct snd_pcm *pcm,
 		.prop = prop,
 		.pcm = kdev,
 		.no_indicator_route = no_indicator_route,
+		/* Put when the slot is dropped. */
+		.display = no_indicator_route ? NULL : of_parse_phandle(dev->of_node, prop, 0),
 	};
 	kdev->groups = aop_capture_owner_groups;
 	return 0;

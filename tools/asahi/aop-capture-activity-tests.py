@@ -23,7 +23,10 @@ the PCM directly (raw ALSA, no sound server):
 - a release reads 0, wakes pollers and gives the handle back;
 - a missing route admits capture without a handle, keeps owner "none" and
   reports activity until the release, for both microphones;
-- after the microphone device unbinds, the slot is gone.
+- a routed microphone reads "none" while the core makes no claim for its
+  display (mode 0, or no display driver), and "kernel" again once it does;
+- after the microphone device unbinds, the slot is gone and its display
+  reference is put.
 
 --no-notify, --activate-on-refusal and --always-kernel are mutants the tests
 must catch.
@@ -118,6 +121,9 @@ static struct device_node *of_parse_phandle(const struct device_node *np, const 
 }
 static void of_node_put(struct device_node *np) { if (np) np->refs--; }
 static struct fwnode_handle *of_fwnode_handle(struct device_node *np) { return (void *)np; }
+/* Whether the core claims the display: mode 1/2 and a display driver that can show the indicator. */
+static bool claims = true;
+static bool capture_privacy_claims(struct fwnode_handle *fw) { return fw && claims; }
 
 /* The capture privacy core: refuses with @answer, else admits with @cover. */
 static int answer;
@@ -181,9 +187,16 @@ int main(void)
 {
 	struct device mic = {}, hq = {}, lp = {};
 
-	aop_capture_activity[0] = (struct aop_capture_activity){ .mic = &mic, .prop = HQ, .pcm = &hq };
-	aop_capture_activity[1] = (struct aop_capture_activity){ .mic = &mic, .prop = LP, .pcm = &lp };
+	aop_capture_activity[0] = (struct aop_capture_activity){ .mic = &mic, .prop = HQ, .pcm = &hq,
+		.display = of_parse_phandle(mic.of_node, HQ, 0) };
+	aop_capture_activity[1] = (struct aop_capture_activity){ .mic = &mic, .prop = LP, .pcm = &lp,
+		.display = of_parse_phandle(mic.of_node, LP, 0) };
 	assert(!strcmp(show(&hq), "0\n"));
+	assert(!strcmp(owner(&hq), "kernel\n"));
+	/* Mode 0 or no display driver: the core makes no claim, the files read "none". */
+	claims = false;
+	assert(!strcmp(owner(&hq), "none\n") && !strcmp(owner(&lp), "none\n"));
+	claims = true;
 	assert(!strcmp(owner(&hq), "kernel\n"));
 
 	/* Raw ALSA, internal panel off, external monitor lit: admitted, the desktop's. */
@@ -260,6 +273,7 @@ int main(void)
 	assert(!strcmp(show(&hq), "0\n") && hq.kobj.notified == 6);
 	assert(aop_capture_gate(&mic, HQ, MIC, false) == 0 && held == 0);
 
+	aop_capture_activity_drop(&aop_capture_activity[1]);
 	assert(hq.refs == 0 && lp.refs == 0 && display.refs == 0);
 	puts("PASS: capture_active and ownership follow admission, cover and release, raw ALSA included");
 	return 0;

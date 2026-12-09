@@ -3,11 +3,11 @@ What:		/sys/class/video4linux/video<N>/capture_privacy_indicator
 Date:		December 2026
 Contact:	linux-sound@vger.kernel.org, linux-media@vger.kernel.org
 Description:
-		Read-only. Present on a capture device that sits next to a
-		built-in panel whose display driver shows a capture privacy
-		indicator for it (see Documentation/ABI/testing/
-		sysfs-module-capture-privacy), and on an AOP microphone
-		PCM that has no indicator route. Reads:
+		Read-only. Present on a built-in capture device that the
+		device tree places next to a built-in panel (see
+		Documentation/ABI/testing/sysfs-module-capture-privacy),
+		whatever the mode, and on an AOP microphone PCM that has no
+		indicator route. Reads:
 
 		kernel
 			The capture privacy core gates the device
