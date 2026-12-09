@@ -707,7 +707,7 @@ struct RtkitCookie {
     is_secondary: bool,
 }
 
-unsafe extern "C" fn classic_recovery_work_cb(ctx: *mut c_void) {
+extern "C" fn classic_recovery_work_cb(ctx: *mut c_void) {
     if ctx.is_null() {
         return;
     }
@@ -716,7 +716,7 @@ unsafe extern "C" fn classic_recovery_work_cb(ctx: *mut c_void) {
     fw.run_classic_recovery();
 }
 
-unsafe extern "C" fn sksm_tvb_work_cb(ctx: *mut c_void) {
+extern "C" fn sksm_tvb_work_cb(ctx: *mut c_void) {
     if ctx.is_null() {
         return;
     }
@@ -725,7 +725,7 @@ unsafe extern "C" fn sksm_tvb_work_cb(ctx: *mut c_void) {
     fw.run_sksm_tvb_grow();
 }
 
-unsafe extern "C" fn sksm_idle_shrink_work_cb(ctx: *mut c_void) {
+extern "C" fn sksm_idle_shrink_work_cb(ctx: *mut c_void) {
     if ctx.is_null() {
         return;
     }
@@ -734,7 +734,7 @@ unsafe extern "C" fn sksm_idle_shrink_work_cb(ctx: *mut c_void) {
     fw.run_sksm_idle_shrink();
 }
 
-unsafe extern "C" fn rtkit_crashed_cb(cookie: *mut c_void, _crashlog: *const c_void, _size: usize) {
+extern "C" fn rtkit_crashed_cb(cookie: *mut c_void, _crashlog: *const c_void, _size: usize) {
     if cookie.is_null() {
         return;
     }
@@ -757,7 +757,7 @@ unsafe extern "C" fn rtkit_crashed_cb(cookie: *mut c_void, _crashlog: *const c_v
     fw.abort_all_slots(EIO);
 }
 
-unsafe extern "C" fn rtkit_recv_early_cb(cookie: *mut c_void, ep: u8, msg: u64) -> bool {
+extern "C" fn rtkit_recv_early_cb(cookie: *mut c_void, ep: u8, msg: u64) -> bool {
     if cookie.is_null() {
         return false;
     }
@@ -768,7 +768,7 @@ unsafe extern "C" fn rtkit_recv_early_cb(cookie: *mut c_void, ep: u8, msg: u64) 
     fw.handle_msg_irq(c.is_secondary, ep, msg)
 }
 
-unsafe extern "C" fn rtkit_recv_cb(cookie: *mut c_void, ep: u8, msg: u64) {
+extern "C" fn rtkit_recv_cb(cookie: *mut c_void, ep: u8, msg: u64) {
     if cookie.is_null() {
         return;
     }
@@ -779,16 +779,18 @@ unsafe extern "C" fn rtkit_recv_cb(cookie: *mut c_void, ep: u8, msg: u64) {
     let _ = fw.handle_msg_irq(c.is_secondary, ep, msg);
 }
 
-unsafe extern "C" fn rtkit_shmem_setup_cb(
+extern "C" fn rtkit_shmem_setup_cb(
     cookie: *mut c_void,
     bfr: *mut bindings::apple_rtkit_shmem,
 ) -> core::ffi::c_int {
     if cookie.is_null() || bfr.is_null() {
         return EINVAL.to_errno();
     }
-    // SAFETY: valid pointers from RTKit core.
+    // SAFETY: RTKit passes the cookie it was registered with, live until `apple_rtkit_free`.
     let c = unsafe { &*(cookie as *const RtkitCookie) };
+    // SAFETY: `fw` outlives `apple_rtkit_free`.
     let fw = unsafe { &*c.fw };
+    // SAFETY: RTKit passes a buffer descriptor it owns, exclusively for this call.
     let b = unsafe { &mut *bfr };
 
     if b.size == 0 {
@@ -835,16 +837,15 @@ unsafe extern "C" fn rtkit_shmem_setup_cb(
     0
 }
 
-unsafe extern "C" fn rtkit_shmem_destroy_cb(
-    cookie: *mut c_void,
-    bfr: *mut bindings::apple_rtkit_shmem,
-) {
+extern "C" fn rtkit_shmem_destroy_cb(cookie: *mut c_void, bfr: *mut bindings::apple_rtkit_shmem) {
     if cookie.is_null() || bfr.is_null() {
         return;
     }
-    // SAFETY: valid pointers from RTKit core.
+    // SAFETY: RTKit passes the cookie it was registered with, live until `apple_rtkit_free`.
     let c = unsafe { &*(cookie as *const RtkitCookie) };
+    // SAFETY: `fw` outlives `apple_rtkit_free`.
     let fw = unsafe { &*c.fw };
+    // SAFETY: RTKit passes a buffer descriptor it owns, exclusively for this call.
     let b = unsafe { &mut *bfr };
     if b.is_mapped && !b.iomem.is_null() {
         shim::mem_unmap(b.iomem.cast::<u8>(), false);
@@ -1238,7 +1239,7 @@ impl Firmware {
 
         let rw = shim::work_alloc(
             classic_recovery_work_cb,
-            Arc::as_ptr(&fw) as *const Firmware as *mut c_void,
+            Arc::as_ptr(&fw).cast::<Firmware>() as *mut c_void,
         );
         if rw.is_null() {
             return Err(ENOMEM);
@@ -1251,7 +1252,7 @@ impl Firmware {
         } else {
             let w = shim::work_alloc(
                 sksm_tvb_work_cb,
-                Arc::as_ptr(&fw) as *const Firmware as *mut c_void,
+                Arc::as_ptr(&fw).cast::<Firmware>() as *mut c_void,
             );
             if w.is_null() {
                 return Err(ENOMEM);
@@ -1259,7 +1260,7 @@ impl Firmware {
             fw.sksm_tvb_work.store(w as usize as u64, Ordering::Release);
             let sw = shim::delayed_work_alloc(
                 sksm_idle_shrink_work_cb,
-                Arc::as_ptr(&fw) as *const Firmware as *mut c_void,
+                Arc::as_ptr(&fw).cast::<Firmware>() as *mut c_void,
             );
             if sw.is_null() {
                 return Err(ENOMEM);
@@ -1336,7 +1337,8 @@ impl Firmware {
             self.spec,
             self.sgx_phys,
             Some(&self.uat),
-            data.bundle.as_mut_slice(),
+            // SAFETY: each `InitData` buffer is its own allocation and this is its only live slice.
+            unsafe { data.bundle.as_mut_slice() },
         );
         initdata::populate_classic_bundle(
             self.spec,
@@ -1467,7 +1469,8 @@ impl Firmware {
             self.spec,
             self.sgx_phys,
             Some(&self.uat),
-            data.bundle.as_mut_slice(),
+            // SAFETY: each `InitData` buffer is its own allocation and this is its only live slice.
+            unsafe { data.bundle.as_mut_slice() },
         );
         initdata::populate_sksm_bundle(self.spec, topo, Some(&self.uat), opp, &mut data);
 
@@ -1542,7 +1545,7 @@ impl Firmware {
     ) -> Result<*mut bindings::apple_rtkit> {
         let cookie = KBox::new(
             RtkitCookie {
-                fw: self as *const Self,
+                fw: core::ptr::from_ref::<Self>(self),
                 is_secondary,
             },
             GFP_KERNEL,
@@ -1714,6 +1717,7 @@ impl Firmware {
 
         // SAFETY: `rtk` is live.
         to_result(unsafe { bindings::apple_rtkit_start_ep(rtk, regs::EP_FIRMWARE) })?;
+        // SAFETY: `rtk` is live.
         to_result(unsafe { bindings::apple_rtkit_start_ep(rtk, regs::EP_DOORBELL) })?;
 
         /* Send MSG_INITDATA */
@@ -1814,7 +1818,7 @@ impl Firmware {
     fn register_classic_context(&self, is_g15s: bool) -> Result {
         let reg = self.alloc_fw_obj(0x10000, false)?;
         let base_va = reg.gpu_va;
-        let sched_ctx_va = base_va + 0x0000;
+        let sched_ctx_va = base_va;
         let qstate_va = base_va + 0x0100;
         let job_list_va = base_va + 0x0200;
         let zero_va = base_va + 0x0300;
@@ -1829,7 +1833,7 @@ impl Firmware {
             crate::cmd::encode_classic_sched_ctx(&mut buf[0x0000..0x0038]);
             put_u32(buf, 0x0100 + 0x50, 256); /* qstate.CAP */
             put_u64(buf, 0x0200 + 0x08, job_list_va); /* job_list.SELF */
-            put_u32(buf, 0x0400 + 0x00, 4); /* BARRIER op */
+            put_u32(buf, 0x0400, 4); /* BARRIER op */
             put_u64(buf, 0x0400 + 0x04, zero_va);
             put_u64(buf, 0x0400 + 0x0c, zero_va);
             put_u32(buf, 0x0400 + 0x20, 0x80);
@@ -2070,7 +2074,9 @@ impl Firmware {
         }
         // SAFETY: `rtk_pri` is live.
         to_result(unsafe { bindings::apple_rtkit_wake(rtk_pri) })?;
+        // SAFETY: `rtk_pri` is live.
         to_result(unsafe { bindings::apple_rtkit_start_ep(rtk_pri, regs::EP_FIRMWARE) })?;
+        // SAFETY: `rtk_pri` is live.
         to_result(unsafe { bindings::apple_rtkit_start_ep(rtk_pri, regs::EP_DOORBELL) })?;
 
         /* 4. Then start secondary ASC -> wake -> start_ep(0x20, 0x21) */
@@ -2082,7 +2088,9 @@ impl Firmware {
             }
             // SAFETY: `sec` is live.
             to_result(unsafe { bindings::apple_rtkit_wake(sec) })?;
+            // SAFETY: `sec` is live.
             to_result(unsafe { bindings::apple_rtkit_start_ep(sec, regs::EP_FIRMWARE) })?;
+            // SAFETY: `sec` is live.
             to_result(unsafe { bindings::apple_rtkit_start_ep(sec, regs::EP_DOORBELL) })?;
         }
 
@@ -2327,7 +2335,7 @@ impl Firmware {
                         buffer_slot: w1,
                         counter: w2,
                         subpipe: w3,
-                        halt_count: (w4 as u64) | ((w5 as u64) << 32),
+                        halt_count: u64::from(w4) | (u64::from(w5) << 32),
                     };
                     {
                         let mut q = self.sksm_tvb_queue.lock();
@@ -2347,8 +2355,8 @@ impl Firmware {
                     let w1 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[1]));
                     let w2 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[2]));
                     let w3 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[3]));
-                    let c0 = (w0 as u64) | ((w1 as u64) << 32);
-                    let c1 = (w2 as u64) | ((w3 as u64) << 32);
+                    let c0 = u64::from(w0) | (u64::from(w1) << 32);
+                    let c1 = u64::from(w2) | (u64::from(w3) << 32);
                     let mut kc = self.killed_cookies.lock();
                     for c in [c0, c1] {
                         if c != 0 {
@@ -2509,7 +2517,7 @@ impl Firmware {
             return false;
         }
         let kc = self.killed_cookies.lock();
-        kc.ring.iter().any(|&c| c == cookie)
+        kc.ring.contains(&cookie)
     }
 
     fn release_m5_gating_hold(&self) {
@@ -2536,7 +2544,7 @@ impl Firmware {
         shim::flush_inval_range(p, 64);
         // SAFETY: the caller guarantees `p` is a live `user_stamp` cell.
         let raw = u32::from_le(unsafe { core::ptr::read_volatile(p.cast::<u32>()) });
-        (raw / 0x100) as u64
+        u64::from(raw / 0x100)
     }
 
     /// Retire `ev`'s slot up to its stamp cell. Runs under `slots`, so `unregister_slot` (and
@@ -2721,7 +2729,7 @@ impl Firmware {
             let p = core::slice::from_raw_parts_mut(pp_cpu.add(off), 0x40);
             put_u64(p, 0x00, dir_gva >> 7);
             put_u64(p, 0x08, pages << 32);
-            put_u64(p, 0x10, pages | ((dir_entries as u64) << 32));
+            put_u64(p, 0x10, pages | (u64::from(dir_entries) << 32));
             put_u64(p, 0x18, 0);
             if is_render {
                 put_u64(
@@ -2811,7 +2819,7 @@ impl Firmware {
         {
             return Err(EINVAL);
         }
-        let tag = 0x0020_0800_0002_1008u64 | ((qid as u64) << 44);
+        let tag = 0x0020_0800_0002_1008u64 | (u64::from(qid) << 44);
         let term = (3u64 * (4 - u64::from(prio)) + 0x3fe).wrapping_shl(54);
         let payload = (3u64 << 60) | (ring_low_va & 0x0000_07ff_ffff_ffe0) | term;
         let bit = 1u64 << (qid & 63);
@@ -2969,17 +2977,18 @@ impl Firmware {
                     core::hint::spin_loop();
                     continue;
                 }
-                let w0 =
-                    u32::from_le(core::ptr::read_volatile(base.add(OFF_HIST).cast::<u32>())) as u64;
-                let w1 = u32::from_le(core::ptr::read_volatile(
+                let w0 = u64::from(u32::from_le(core::ptr::read_volatile(
+                    base.add(OFF_HIST).cast::<u32>(),
+                )));
+                let w1 = u64::from(u32::from_le(core::ptr::read_volatile(
                     base.add(OFF_HIST + 4).cast::<u32>(),
-                )) as u64;
-                let w2 = u32::from_le(core::ptr::read_volatile(
+                )));
+                let w2 = u64::from(u32::from_le(core::ptr::read_volatile(
                     base.add(OFF_HIST + 8).cast::<u32>(),
-                )) as u64;
-                let w3 = u32::from_le(core::ptr::read_volatile(
+                )));
+                let w3 = u64::from(u32::from_le(core::ptr::read_volatile(
                     base.add(OFF_HIST + 12).cast::<u32>(),
-                )) as u64;
+                )));
                 core::sync::atomic::fence(Ordering::Acquire);
                 let g1 = u32::from_le(core::ptr::read_volatile(base.add(OFF_GEN).cast::<u32>()));
                 if g0 != g1 {
@@ -3012,7 +3021,7 @@ impl Firmware {
         if rtk.is_null() {
             return Err(ENODEV);
         }
-        let msg = (0x83u64 << 48) | (dm as u64) | ((u64::from(prio)) << 2);
+        let msg = (0x83u64 << 48) | u64::from(dm) | ((u64::from(prio)) << 2);
         // SAFETY: `rtk` is live.
         to_result(unsafe {
             bindings::apple_rtkit_send_message(
@@ -3217,7 +3226,7 @@ impl Firmware {
             let term = (3u64 * (4 - u64::from(prio)) + 0x3fe).wrapping_shl(54);
             let _tx = self.sksm_tx.lock();
             for (qid, va, dm) in [(fs_qid, fs_kick_gva, 1u64), (ta_qid, ta_kick_gva, 0u64)] {
-                let tag = CONFIG_TAG | ((qid as u64) << 43);
+                let tag = CONFIG_TAG | (u64::from(qid) << 43);
                 let payload = ((dm + 1) << 60) | (va & 0x0000_07ff_ffff_ffe0) | term;
                 let (low, high) = if qid < 64 {
                     (1u64 << qid, 0u64)
@@ -3281,7 +3290,7 @@ impl Firmware {
             };
             if configure {
                 for (qid, va, dm) in [(fs_qid, fs_kick_gva, 1u64), (ta_qid, ta_kick_gva, 0u64)] {
-                    let tag = 0x0020_0800_0002_1008u64 | ((qid as u64) << 44);
+                    let tag = 0x0020_0800_0002_1008u64 | (u64::from(qid) << 44);
                     let payload = ((dm + 1) << 60) | (va & 0x0000_07ff_ffff_ffe0) | term;
                     let (low, high) = if qid < 64 {
                         (1u64 << qid, 0u64)
@@ -3299,7 +3308,7 @@ impl Firmware {
                 }
             }
             for qid in [fs_qid, ta_qid] {
-                let tag = 0x0020_0800_0002_1008u64 | ((qid as u64) << 44);
+                let tag = 0x0020_0800_0002_1008u64 | (u64::from(qid) << 44);
                 wr64(0x4090, tag + 0x10);
                 wr64(0x4098, 1);
             }
@@ -3342,7 +3351,7 @@ impl Firmware {
                 core::ptr::write_volatile(self.sgx_base.add(off).cast::<u64>(), val);
             };
             for qid in [fs_qid, ta_qid] {
-                let tag = 0x0020_0800_0002_1008u64 | ((qid as u64) << 44);
+                let tag = 0x0020_0800_0002_1008u64 | (u64::from(qid) << 44);
                 wr64(0x4090, tag + 0x10);
                 wr64(0x4098, 1);
             }
@@ -4447,7 +4456,7 @@ impl Firmware {
 
         let is_g15_abi = self.spec.is_classic_g15();
         let event_id = 15 + qid;
-        let work_gva = 0x70_0010_0000 + (qid as u64) * (CL_WORK_TOTAL_BYTES as u64);
+        let work_gva = 0x70_0010_0000 + u64::from(qid) * (CL_WORK_TOTAL_BYTES as u64);
         let fw_scratch = self.alloc_fw_obj_nosync(CL_PIPE_SCRATCH_BYTES, true)?;
         let work_obj = self.alloc_fw_obj_with_lower_nosync(CL_WORK_TOTAL_BYTES, work_gva)?;
         self.sync_and_tlbi_fw();
@@ -4559,7 +4568,7 @@ impl Firmware {
                 (0x58 + 2 * (pair_id - 8), 0x59 + 2 * (pair_id - 8))
             };
             let rgraph = self.alloc_fw_obj_nosync(CL_R_GRAPH_BYTES, true)?;
-            let rwork_gva = 0x70_0200_0000 + (pair_id as u64) * (CL_R_WORK_TOTAL_BYTES as u64);
+            let rwork_gva = 0x70_0200_0000 + u64::from(pair_id) * (CL_R_WORK_TOTAL_BYTES as u64);
             let rwork = self.alloc_fw_obj_with_lower_nosync(CL_R_WORK_TOTAL_BYTES, rwork_gva)?;
             self.sync_and_tlbi_fw();
 

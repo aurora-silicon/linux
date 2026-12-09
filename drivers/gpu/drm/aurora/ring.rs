@@ -188,7 +188,7 @@ pub(crate) fn decode_packet(
     out.flags = hdr.flags;
     let mut off = HDR_SIZE;
 
-    match hdr.type_ as u32 {
+    match u32::from(hdr.type_) {
         uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_NOP => return Ok(out),
         uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER => {
             const MAX_FB_DIM: u32 = 16384;
@@ -248,7 +248,7 @@ pub(crate) fn decode_packet(
         let pay_off = off + SUB_SIZE;
         let pay_len = sub_sz - SUB_SIZE;
 
-        match sub.type_ as u32 {
+        match u32::from(sub.type_) {
             uapi::drm_aurora_sub_type_DRM_AURORA_SUB_TIMESTAMPS => {
                 if sub.count > 1
                     || pay_len != core::mem::size_of::<uapi::drm_aurora_sub_timestamps>()
@@ -261,7 +261,8 @@ pub(crate) fn decode_packet(
             uapi::drm_aurora_sub_type_DRM_AURORA_SUB_RESOURCES => {
                 let res = match resources {
                     Some(res)
-                        if hdr.type_ as u32 == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE =>
+                        if u32::from(hdr.type_)
+                            == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE =>
                     {
                         res
                     }
@@ -339,6 +340,6 @@ pub(crate) fn read_next(
 
     *cons = cons.wrapping_add(pkt_size);
     cmd.end_cons = *cons;
-    let is_nop = cmd.pkt_type as u32 == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_NOP;
+    let is_nop = u32::from(cmd.pkt_type) == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_NOP;
     Ok(Some((cmd, is_nop)))
 }

@@ -66,12 +66,12 @@ const G17P_TPC_MAX: u64 = 0x200_0000;
 
 #[inline]
 fn sat_add(a: u64, b: u64) -> u64 {
-    a.checked_add(b).unwrap_or(u64::MAX)
+    a.saturating_add(b)
 }
 
 #[inline]
 fn sat_mul(a: u64, b: u64) -> u64 {
-    a.checked_mul(b).unwrap_or(u64::MAX)
+    a.saturating_mul(b)
 }
 
 /// `v` rounded up to the power of two `align`, `u64::MAX` when that overflows.

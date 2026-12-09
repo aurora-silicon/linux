@@ -256,7 +256,7 @@ pub(crate) struct SksmComputeArgs {
 /// Encode wire-exact G17P HAL200 (26A428) ComputeDescriptor (0x1000-byte prefix).
 pub(crate) fn encode_sksm_compute_g17p(d: &mut [u8], a: &SksmComputeArgs) {
     d[..0x1000].fill(0);
-    let key = ((a.context_id as u64) << 8) | ((a.work_state_word & 0x3f) as u64);
+    let key = (u64::from(a.context_id) << 8) | u64::from(a.work_state_word & 0x3f);
     let pre = a.preempt_gva;
     let op = a.operand_gva;
 
@@ -301,7 +301,7 @@ pub(crate) fn encode_sksm_compute_g17p(d: &mut [u8], a: &SksmComputeArgs) {
         rw.push(0x0a351, SKSM_COMP_OBJ_IDS);
         rw.push(0x10201, key);
         rw.push(0x10428, key);
-        rw.push(0x14028, a.free_list_slot as u64);
+        rw.push(0x14028, u64::from(a.free_list_slot));
         rw.push(0x14070, a.usage_gva | 1);
         /* ONE_BY_SIX (A18 Pro / Neo) operand-state offsets */
         rw.push(0x10229, op + 0x12800);
@@ -349,7 +349,7 @@ pub(crate) fn encode_sksm_compute_g17p(d: &mut [u8], a: &SksmComputeArgs) {
     put_u32(d, 0xf50, a.stamp_val);
     put_u32(d, 0xf54, a.qid);
     put_u64(d, 0xf60, a.kick_ts);
-    put_u64(d, 0xf68, SKSM_COMP_CURR_ID as u64);
+    put_u64(d, 0xf68, u64::from(SKSM_COMP_CURR_ID));
     put_u32(d, 0xf70, a.kick_count);
     put_u64(d, 0xf7c, a.status_va[0]);
     put_u64(d, 0xf84, a.status_va[1]);
@@ -366,7 +366,7 @@ pub(crate) fn encode_sksm_compute_g17p(d: &mut [u8], a: &SksmComputeArgs) {
 /// Encode wire-exact M5 HAL300 ComputeDescriptor (0x1000-byte prefix).
 pub(crate) fn encode_sksm_compute_m5(d: &mut [u8], a: &SksmComputeArgs) {
     d[..0x1000].fill(0);
-    let key = ((a.context_id as u64) << 8) | ((a.work_state_word & 0x3f) as u64);
+    let key = (u64::from(a.context_id) << 8) | u64::from(a.work_state_word & 0x3f);
     let pre = a.preempt_gva;
     let op = a.operand_gva;
     let region: u64 = 0x1e000; /* TWO_BY_TEN (M5 Pro 20-core) */
@@ -384,11 +384,11 @@ pub(crate) fn encode_sksm_compute_m5(d: &mut [u8], a: &SksmComputeArgs) {
         a.kick_count
     };
     let curr_id = if m5_ordinal == 0 { 1u32 } else { m5_ordinal };
-    let obj_ids = ((pred_id as u64) << 32) | (curr_id as u64);
+    let obj_ids = (u64::from(pred_id) << 32) | u64::from(curr_id);
 
     let ckpt_add: u16 = if a.matrix_ops { 2 } else { 0 };
     put_u32(d, 0x000, 3);
-    put_u64(d, 0x004, m5_ordinal as u64);
+    put_u64(d, 0x004, u64::from(m5_ordinal));
     put_u32(d, 0x00c, a.context_id);
     put_u64(d, 0x010, a.work_state_va);
     put_u16(d, 0x018, 37 + ckpt_add);
@@ -430,7 +430,7 @@ pub(crate) fn encode_sksm_compute_m5(d: &mut [u8], a: &SksmComputeArgs) {
         rw.push(0x0a731, u64::from(a.kick_count == 0));
         rw.push(0x10201, key);
         rw.push(0x10428, key);
-        rw.push(0x14028, a.free_list_slot as u64);
+        rw.push(0x14028, u64::from(a.free_list_slot));
         rw.push(0x14070, a.usage_gva | 1);
         rw.push(0x10229, op + region * 2 + 0x800);
         rw.push(0x140a8, op + aux_off);
@@ -470,7 +470,7 @@ pub(crate) fn encode_sksm_compute_m5(d: &mut [u8], a: &SksmComputeArgs) {
     put_u32(d, 0xf50, a.stamp_val);
     put_u32(d, 0xf54, a.qid);
     put_u64(d, 0xf60, a.kick_ts);
-    put_u64(d, 0xf68, curr_id as u64);
+    put_u64(d, 0xf68, u64::from(curr_id));
     put_u32(d, 0xf70, m5_ordinal);
     put_u64(d, 0xf7c, a.status_va[0]);
     put_u64(d, 0xf84, a.status_va[1]);
@@ -502,7 +502,7 @@ pub(crate) fn encode_sksm_kick_entry(
     matrix_ops: bool,
 ) {
     dst[..0x200].fill(0);
-    let mut header = (ts << 2) | ((qid as u64) << 42) | ((u64::from(prio)) << 59);
+    let mut header = (ts << 2) | (u64::from(qid) << 42) | ((u64::from(prio)) << 59);
     if is_m5 && matrix_ops {
         header |= 1u64 << 63;
     }
@@ -516,7 +516,7 @@ pub(crate) fn encode_sksm_kick_entry(
         put_u64(
             dst,
             0x028 + (dep_count as usize) * 8,
-            dep_ts | ((dep_qid as u64) << 40),
+            dep_ts | (u64::from(dep_qid) << 40),
         );
         if is_m5 {
             dep_types |= (m5_class & 3) << (dep_count * 2);
@@ -527,7 +527,7 @@ pub(crate) fn encode_sksm_kick_entry(
     put_u64(
         dst,
         0x028 + (dep_count as usize) * 8,
-        parent_ts | ((qid as u64) << 40),
+        parent_ts | (u64::from(qid) << 40),
     );
     if is_m5 {
         let ptype: u64 = if parent_ts == 0 { 2 } else { 1 };
@@ -537,8 +537,8 @@ pub(crate) fn encode_sksm_kick_entry(
 
     let dep_mask = (1u64 << dep_count) - 1;
     let dep_ctrl = dep_mask
-        | ((qos_slot as u64) << 32)
-        | ((SKSM_COMPUTE_QOS_CLASS as u64) << 40)
+        | (u64::from(qos_slot) << 32)
+        | (u64::from(SKSM_COMPUTE_QOS_CLASS) << 40)
         | (0xffffu64 << 48);
     put_u64(dst, 0x020, dep_ctrl);
 
@@ -593,16 +593,16 @@ pub(crate) fn encode_sksm_queue_record(
     put_u64(dst, 0x08, items_va);
     put_u64(dst, 0x10, job_list_va);
     put_u32(dst, 0x24, u32::MAX);
-    put_u32(dst, 0x28, prio as u32);
-    put_u32(dst, 0x2c, prio as u32);
+    put_u32(dst, 0x28, u32::from(prio));
+    put_u32(dst, 0x2c, u32::from(prio));
     put_u16(dst, 0x36, u16::MAX);
     if is_m5 {
-        put_u32(dst, 0x3c, policy as u32);
+        put_u32(dst, 0x3c, u32::from(policy));
         put_u32(dst, 0x40, u32::MAX);
         put_u32(dst, 0x44, owner_pid);
         put_u64(dst, 0x70, scheduler_va);
     } else {
-        put_u32(dst, 0x40, policy as u32);
+        put_u32(dst, 0x40, u32::from(policy));
         put_u32(dst, 0x44, u32::MAX);
         put_u32(dst, 0x48, owner_pid);
         put_u64(dst, 0x9c, scheduler_va);
@@ -641,7 +641,7 @@ pub(crate) fn encode_sksm_queue_config(
     put_u64(dst, 0x10, kick_ring_fw_va);
     put_u16(dst, 0x18, qid as u16);
     put_u16(dst, 0x1a, u16::from(install));
-    put_u16(dst, 0x1e, prio as u16);
+    put_u16(dst, 0x1e, u16::from(prio));
     put_u16(dst, 0x22, dm);
     if let Some(seed) = comp_seed {
         put_u32(dst, 0x26, 1);
@@ -696,7 +696,7 @@ pub(crate) fn encode_sksm_queue_context_item(
     put_u64(dst, 0x010, desc_fw_va);
     put_u64(dst, 0x018, queue_va);
     put_u64(dst, 0x020, 0xffff_0801_0000_0001);
-    put_u64(dst, 0x028, (qid as u64) << 40);
+    put_u64(dst, 0x028, u64::from(qid) << 40);
     put_u64(dst, 0x138, 4);
     put_u64(dst, 0x150, 0x0001_1003_8001_a002);
     put_u64(dst, 0x158, 0x0000_2003_8001_a03b);
@@ -831,7 +831,7 @@ pub(crate) fn encode_classic_compute(
     } else {
         p.desc_fw_va + 0x834
     };
-    let cmd_id = ((p.compute_index as u64) << 32) | 1;
+    let cmd_id = (u64::from(p.compute_index) << 32) | 1;
 
     put_u32(w, 0x000, 3);
     put_u32(w, 0x00c, p.context_id);
@@ -878,15 +878,7 @@ pub(crate) fn encode_classic_compute(
     put_u64(w, 0x760, seq_fw);
     put_u32(w, 0x768, 0x300);
     put_u64(w, 0x798, p.preempt_va);
-    put_u64(
-        w,
-        0x7a0,
-        if p.cdm_end_va >= 4 {
-            p.cdm_end_va - 4
-        } else {
-            0
-        },
-    );
+    put_u64(w, 0x7a0, p.cdm_end_va.saturating_sub(4));
     put_u64(w, 0x7c8, 0x1_5402_4201);
     put_u32(w, 0x7e8, u32::MAX);
     put_u64(w, 0x7ec, p.sampler_heap_va);
@@ -1106,8 +1098,8 @@ impl ClassicGeometry {
     ) -> Self {
         let w = r.width_px.max(1);
         let h = r.height_px.max(1);
-        let l = (r.layers as u32).max(1);
-        let samples = (r.samples as u32).max(1);
+        let l = u32::from(r.layers).max(1);
+        let samples = u32::from(r.samples).max(1);
         let log2s = samples.ilog2();
         let uw = if r.utile_width_px == 16 { 16u32 } else { 32u32 };
         let uh = if r.utile_height_px == 16 {
@@ -1115,7 +1107,7 @@ impl ClassicGeometry {
         } else {
             32u32
         };
-        let sample_sz = (r.sample_size_bytes as u32).max(4);
+        let sample_sz = u32::from(r.sample_size_bytes).max(4);
         let empty = (r.render_flags
             & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_PROCESS_EMPTY_TILES)
             != 0;
@@ -1124,19 +1116,19 @@ impl ClassicGeometry {
         let dbias_int =
             (r.render_flags & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_DBIAS_IS_INT) != 0;
 
-        let tx = (w as u64).div_ceil(32) as u32;
-        let ty = (h as u64).div_ceil(32) as u32;
-        let bx = align_up((tx as u64).div_ceil(4), 4) as u32;
-        let by = align_up((ty as u64).div_ceil(4), 4) as u32;
+        let tx = u64::from(w).div_ceil(32) as u32;
+        let ty = u64::from(h).div_ceil(32) as u32;
+        let bx = align_up(u64::from(tx).div_ceil(4), 4) as u32;
+        let by = align_up(u64::from(ty).div_ceil(4), 4) as u32;
         let sx = bx * if uw == 16 { 2 } else { 1 };
         let sy = by * if uh == 16 { 2 } else { 1 };
-        let e = (4 * (sx as u64)) * (4 * (sy as u64));
+        let e = (4 * u64::from(sx)) * (4 * u64::from(sy));
 
         let utile_w: u32 = if uw == 32 { 0x2000 } else { 0x1000 };
         let utile_h: u32 = if uh == 32 { 0x8000 } else { 0x4000 };
         let utile_config = utile_w | utile_h | log2s;
-        let tilemap_bytes = align_up(5 * e * (l as u64), 0x1000);
-        let tpc_bytes = (num_clusters.max(1) as u64) * e * 8 * (l as u64);
+        let tilemap_bytes = align_up(5 * e * u64::from(l), 0x1000);
+        let tpc_bytes = u64::from(num_clusters.max(1)) * e * 8 * u64::from(l);
         let layer_metadata = heap_gva + if l > 1 { 0x200 } else { 0 };
         let layer_mode = if l == 1 {
             0x8000
@@ -1144,18 +1136,18 @@ impl ClassicGeometry {
             0xc000 | (if empty { 0x2000 } else { 0x1000 }) | l.wrapping_sub(1)
         };
         let tilebuffer_control =
-            (((sample_sz as u64) * (uw as u64) * (uh as u64) * (samples as u64)).div_ceil(2048)
-                as u32)
+            ((u64::from(sample_sz) * u64::from(uw) * u64::from(uh) * u64::from(samples))
+                .div_ceil(2048) as u32)
                 | (log2s << 17);
         let tile_mode = 0x280 | u32::from(l > 1) | if empty { 1 << 16 } else { 0 };
         let isp_control = 0xc000 | (if dbias_int { 1 << 18 } else { 0 }) | u32::from(few);
         let nt_base: u64 = if gpu_gen < 16 { 0x36011 } else { 0x3717f };
         let native_tiles = nt_base
             | (u64::from(l > 1) << 32)
-            | ((tx.wrapping_sub(1) as u64) << 44)
-            | ((ty.wrapping_sub(1) as u64) << 53)
+            | (u64::from(tx.wrapping_sub(1)) << 44)
+            | (u64::from(ty.wrapping_sub(1)) << 53)
             | (1u64 << 37)
-            | (((utile_config & 0xf000) as u64) << 28);
+            | (u64::from(utile_config & 0xf000) << 28);
 
         Self {
             pixels: w.wrapping_sub(1) | (h.wrapping_sub(1) << 16),
@@ -1170,8 +1162,8 @@ impl ClassicGeometry {
             tilebuffer_control,
             tile_mode,
             isp_control,
-            x_blocks: ((bx as u64) << 10) | ((bx as u64) << 18) | (3 * (bx as u64)),
-            y_blocks: ((by as u64) << 18) | ((by as u64) << 10) | (3 * (by as u64)),
+            x_blocks: (u64::from(bx) << 10) | (u64::from(bx) << 18) | (3 * u64::from(bx)),
+            y_blocks: (u64::from(by) << 18) | (u64::from(by) << 10) | (3 * u64::from(by)),
             tilemap_bytes,
             tpc_bytes,
             layer_metadata,
@@ -1276,7 +1268,7 @@ fn classic_put_render_ts(
         put_u64(q, base + 0x24, 0);
         put_u64(q, base + 0x2c, work + aux_off as u64);
         put_u64(q, base + 0x34, work + ctx_off);
-        put_u64(q, base + 0x44, uuid as u64);
+        put_u64(q, base + 0x44, u64::from(uuid));
     }
     put_u32(q, off + 0x4c, 1);
 }
@@ -1367,7 +1359,7 @@ pub(crate) fn encode_classic_ta_v26(
             compact_va(p.heap_gva) | (1 << 63),
             TA_TILER_CFG,
             1,
-            geo.utile_config as u64,
+            u64::from(geo.utile_config),
             pkt.ppp_multisamplectl,
             compact_va(p.pre_gva[0]),
             compact_va(p.pre_gva[0]),
@@ -1386,18 +1378,18 @@ pub(crate) fn encode_classic_ta_v26(
             0,
             0,
             0x8860,
-            geo.region_stride as u64,
-            geo.region_stride as u64,
+            u64::from(geo.region_stride),
+            u64::from(geo.region_stride),
             0x88,
             2 | (pkt.ppp_ctrl & 0x201),
-            geo.pixels as u64,
-            geo.screen as u64,
+            u64::from(geo.pixels),
+            u64::from(geo.screen),
             geo.x_blocks,
             geo.y_blocks,
-            geo.blocks as u64,
-            geo.tpc_stride as u64,
+            u64::from(geo.blocks),
+            u64::from(geo.tpc_stride),
             0x100,
-            geo.layer_mode as u64,
+            u64::from(geo.layer_mode),
             0,
             u64::MAX,
             u64::MAX,
@@ -1414,15 +1406,15 @@ pub(crate) fn encode_classic_ta_v26(
             0,
             8,
             0xff0000,
-            r.parameter_id as u64,
+            u64::from(r.parameter_id),
             compact_va(p.scene_list_gva),
             compact_va(p.scene_list_gva),
             scratch_word,
             G16G_PTC,
             DUPM,
-            r.uuid as u64,
-            r.uuid as u64,
-            r.uuid as u64,
+            u64::from(r.uuid),
+            u64::from(r.uuid),
+            u64::from(r.uuid),
             r.usc_base,
         ];
         for (i, (&sel, &v)) in CLASSIC_TA_SEL_G16G.iter().zip(val.iter()).enumerate() {
@@ -1442,7 +1434,7 @@ pub(crate) fn encode_classic_ta_v26(
             compact_va(p.heap_gva) | (1 << 63),
             TA_TILER_CFG,
             1,
-            geo.utile_config as u64,
+            u64::from(geo.utile_config),
             pkt.ppp_multisamplectl,
             compact_va(p.pre_gva[0]),
             compact_va(p.pre_gva[0]),
@@ -1463,7 +1455,7 @@ pub(crate) fn encode_classic_ta_v26(
             0,
             0,
             0,
-            4 * (r.pb_init_blocks as u64),
+            4 * u64::from(r.pb_init_blocks),
             0,
             0,
             0,
@@ -1472,18 +1464,18 @@ pub(crate) fn encode_classic_ta_v26(
             0,
             0,
             0x8860,
-            geo.region_stride as u64,
-            geo.region_stride as u64,
+            u64::from(geo.region_stride),
+            u64::from(geo.region_stride),
             0x88,
             2 | (pkt.ppp_ctrl & 0x201),
-            geo.pixels as u64,
-            geo.screen as u64,
+            u64::from(geo.pixels),
+            u64::from(geo.screen),
             geo.x_blocks,
             geo.y_blocks,
-            geo.blocks as u64,
-            geo.tpc_stride as u64,
+            u64::from(geo.blocks),
+            u64::from(geo.tpc_stride),
             0x100,
-            geo.layer_mode as u64,
+            u64::from(geo.layer_mode),
             0x1c,
             0x1c,
             0,
@@ -1499,10 +1491,10 @@ pub(crate) fn encode_classic_ta_v26(
             0xff0000,
             G15S_TA_PTC,
             DUPM,
-            r.uuid as u64,
-            r.uuid as u64,
-            r.uuid as u64,
-            r.parameter_id as u64,
+            u64::from(r.uuid),
+            u64::from(r.uuid),
+            u64::from(r.uuid),
+            u64::from(r.parameter_id),
             compact_va(p.scene_list_gva),
             compact_va(p.scene_list_gva),
             scratch_word,
@@ -1598,47 +1590,47 @@ pub(crate) fn encode_classic_fs_v26(
     let seq_size: usize = if is_g15s { 0x340 } else { 0x380 };
     q[..seq_size].fill(0);
 
-    let bg_va = r.usc_base.wrapping_add((pkt.bg.usc_offset & !7) as u64);
-    let eot_va = r.usc_base.wrapping_add((pkt.eot.usc_offset & !7) as u64);
+    let bg_va = r.usc_base.wrapping_add(u64::from(pkt.bg.usc_offset & !7));
+    let eot_va = r.usc_base.wrapping_add(u64::from(pkt.eot.usc_offset & !7));
     let pbg_va = r
         .usc_base
-        .wrapping_add((pkt.partial_bg.usc_offset & !7) as u64);
+        .wrapping_add(u64::from(pkt.partial_bg.usc_offset & !7));
     let peot_va = r
         .usc_base
-        .wrapping_add((pkt.partial_eot.usc_offset & !7) as u64);
-    let bgobjvals = isp_bgobjvals(pkt) as u64;
-    let wh: u64 = ((pkt.height_px as u64) << 32) | (pkt.width_px as u64);
+        .wrapping_add(u64::from(pkt.partial_eot.usc_offset & !7));
+    let bgobjvals = u64::from(isp_bgobjvals(pkt));
+    let wh: u64 = (u64::from(pkt.height_px) << 32) | u64::from(pkt.width_px);
     let rt_win: u64 = 0xff0000 | (1 << 9);
 
     if !is_g15s {
         let val: [u64; 82] = [
             1,
-            geo.utile_config as u64,
+            u64::from(geo.utile_config),
             pkt.eot.rsrc_spec,
             eot_va,
             pkt.bg.rsrc_spec,
             bg_va,
-            pkt.isp_merge_upper_x as u64,
-            pkt.isp_merge_upper_y as u64,
+            u64::from(pkt.isp_merge_upper_x),
+            u64::from(pkt.isp_merge_upper_y),
             0,
             0,
             0,
             0,
             pkt.ppp_multisamplectl,
-            geo.isp_blocks as u64,
-            geo.isp_blocks as u64,
-            geo.screen as u64,
+            u64::from(geo.isp_blocks),
+            u64::from(geo.isp_blocks),
+            u64::from(geo.screen),
             0,
             rt_win,
             p.heap_gva & !63,
             pkt.isp_scissor_base & !3,
             pkt.isp_dbias_base & !3,
-            geo.isp_control as u64,
+            u64::from(geo.isp_control),
             wh,
             ISP_DEF,
-            geo.tilebuffer_control as u64,
-            pkt.isp_zls_pixels as u64,
-            pkt.depth_clear_value as u64,
+            u64::from(geo.tilebuffer_control),
+            u64::from(pkt.isp_zls_pixels),
+            u64::from(pkt.depth_clear_value),
             bgobjvals,
             pkt.isp_oclqry_base & !15,
             pkt.zls_ctrl,
@@ -1652,22 +1644,22 @@ pub(crate) fn encode_classic_fs_v26(
             0,
             0,
             0,
-            pkt.depth_stride_bytes as u64,
-            pkt.depth_stride_bytes as u64,
-            pkt.stencil_stride_bytes as u64,
-            pkt.stencil_stride_bytes as u64,
+            u64::from(pkt.depth_stride_bytes),
+            u64::from(pkt.depth_stride_bytes),
+            u64::from(pkt.stencil_stride_bytes),
+            u64::from(pkt.stencil_stride_bytes),
             pkt.depth_comp_base,
-            pkt.depth_comp_stride_bytes as u64,
+            u64::from(pkt.depth_comp_stride_bytes),
             pkt.depth_comp_base,
-            pkt.depth_comp_stride_bytes as u64,
+            u64::from(pkt.depth_comp_stride_bytes),
             pkt.stencil_comp_base,
-            pkt.stencil_comp_stride_bytes as u64,
+            u64::from(pkt.stencil_comp_stride_bytes),
             pkt.stencil_comp_base,
-            pkt.stencil_comp_stride_bytes as u64,
+            u64::from(pkt.stencil_comp_stride_bytes),
             p.tilemap_gva,
             geo.layer_metadata,
-            (geo.region_stride as u64) << 26,
-            geo.tile_mode as u64,
+            u64::from(geo.region_stride) << 26,
+            u64::from(geo.tile_mode),
             0,
             0,
             0,
@@ -1688,10 +1680,10 @@ pub(crate) fn encode_classic_fs_v26(
             8,
             G16G_PTC,
             DUPM,
-            r.uuid as u64,
-            r.uuid as u64,
-            r.uuid as u64,
-            r.parameter_id as u64,
+            u64::from(r.uuid),
+            u64::from(r.uuid),
+            u64::from(r.uuid),
+            u64::from(r.parameter_id),
             compact_va(p.scene_list_gva),
             r.usc_base,
         ];
@@ -1702,31 +1694,31 @@ pub(crate) fn encode_classic_fs_v26(
     } else {
         let val: [u64; 82] = [
             1,
-            geo.utile_config as u64,
+            u64::from(geo.utile_config),
             pkt.eot.rsrc_spec,
             eot_va,
             pkt.bg.rsrc_spec,
             bg_va,
-            pkt.isp_merge_upper_x as u64,
-            pkt.isp_merge_upper_y as u64,
+            u64::from(pkt.isp_merge_upper_x),
+            u64::from(pkt.isp_merge_upper_y),
             0,
             0,
             0,
             0,
             pkt.ppp_multisamplectl,
-            geo.isp_blocks as u64,
-            geo.isp_blocks as u64,
-            geo.screen as u64,
+            u64::from(geo.isp_blocks),
+            u64::from(geo.isp_blocks),
+            u64::from(geo.screen),
             rt_win,
             p.heap_gva & !63,
             pkt.isp_scissor_base & !3,
             pkt.isp_dbias_base & !3,
-            geo.isp_control as u64,
+            u64::from(geo.isp_control),
             wh,
             ISP_DEF,
-            geo.tilebuffer_control as u64,
-            pkt.isp_zls_pixels as u64,
-            pkt.depth_clear_value as u64,
+            u64::from(geo.tilebuffer_control),
+            u64::from(pkt.isp_zls_pixels),
+            u64::from(pkt.depth_clear_value),
             bgobjvals,
             pkt.isp_oclqry_base & !15,
             pkt.zls_ctrl,
@@ -1740,22 +1732,22 @@ pub(crate) fn encode_classic_fs_v26(
             0,
             0,
             0,
-            pkt.depth_stride_bytes as u64,
-            pkt.depth_stride_bytes as u64,
-            pkt.stencil_stride_bytes as u64,
-            pkt.stencil_stride_bytes as u64,
+            u64::from(pkt.depth_stride_bytes),
+            u64::from(pkt.depth_stride_bytes),
+            u64::from(pkt.stencil_stride_bytes),
+            u64::from(pkt.stencil_stride_bytes),
             pkt.depth_comp_base,
-            pkt.depth_comp_stride_bytes as u64,
+            u64::from(pkt.depth_comp_stride_bytes),
             pkt.depth_comp_base,
-            pkt.depth_comp_stride_bytes as u64,
+            u64::from(pkt.depth_comp_stride_bytes),
             pkt.stencil_comp_base,
-            pkt.stencil_comp_stride_bytes as u64,
+            u64::from(pkt.stencil_comp_stride_bytes),
             pkt.stencil_comp_base,
-            pkt.stencil_comp_stride_bytes as u64,
+            u64::from(pkt.stencil_comp_stride_bytes),
             p.tilemap_gva,
             geo.layer_metadata,
-            (geo.region_stride as u64) << 26,
-            geo.tile_mode as u64,
+            u64::from(geo.region_stride) << 26,
+            u64::from(geo.tile_mode),
             0,
             0,
             0,
@@ -1776,13 +1768,13 @@ pub(crate) fn encode_classic_fs_v26(
             0,
             0,
             8,
-            r.parameter_id as u64,
+            u64::from(r.parameter_id),
             compact_va(p.scene_list_gva),
             G15S_FS_PTC,
             DUPM,
-            r.uuid as u64,
-            r.uuid as u64,
-            r.uuid as u64,
+            u64::from(r.uuid),
+            u64::from(r.uuid),
+            u64::from(r.uuid),
         ];
         for (i, (&sel, &v)) in CLASSIC_FS_SEL_G15S.iter().zip(val.iter()).enumerate() {
             put_u32(w, 0x80 + i * 12, sel);
@@ -1810,8 +1802,8 @@ pub(crate) fn encode_classic_fs_v26(
         put_u32(w, 0x48, 0x88);
         put_u32(w, 0x50, 1);
         put_u32(w, 0x54, geo.isp_blocks);
-        put_u32(w, 0x68, pkt.isp_merge_upper_x as u32);
-        put_u32(w, 0x6c, pkt.isp_merge_upper_y as u32);
+        put_u32(w, 0x68, pkt.isp_merge_upper_x);
+        put_u32(w, 0x6c, pkt.isp_merge_upper_y);
     }
     put_u32(w, 0x78, geo.tiles);
     put_u64(w, 0x780, p.fs_work_gva + 0x80);
@@ -1827,28 +1819,32 @@ pub(crate) fn encode_classic_fs_v26(
     put_u64(w, 0x938, pkt.zls_ctrl);
     put_u64(w, 0x940, ZLS_MASK);
     put_u64(w, 0x948, pkt.depth_base);
-    put_u64(w, 0x950, pkt.depth_stride_bytes as u64);
-    put_u64(w, 0x958, pkt.depth_comp_stride_bytes as u64);
+    put_u64(w, 0x950, u64::from(pkt.depth_stride_bytes));
+    put_u64(w, 0x958, u64::from(pkt.depth_comp_stride_bytes));
     put_u64(w, 0x960, pkt.depth_base);
     put_u64(w, 0x968, pkt.depth_base);
     put_u64(w, 0x970, pkt.depth_comp_base);
     put_u64(w, 0x978, pkt.stencil_base);
-    put_u64(w, 0x980, pkt.stencil_stride_bytes as u64);
-    put_u64(w, 0x988, pkt.stencil_comp_stride_bytes as u64);
+    put_u64(w, 0x980, u64::from(pkt.stencil_stride_bytes));
+    put_u64(w, 0x988, u64::from(pkt.stencil_comp_stride_bytes));
     put_u64(w, 0x990, pkt.stencil_base);
     put_u64(w, 0x998, pkt.stencil_base);
     put_u64(w, 0x9a0, pkt.stencil_comp_base);
-    put_u64(w, 0x9b8, geo.tilebuffer_control as u64);
-    put_u64(w, 0x9c0, geo.isp_control as u64);
+    put_u64(w, 0x9b8, u64::from(geo.tilebuffer_control));
+    put_u64(w, 0x9c0, u64::from(geo.isp_control));
     put_u64(w, 0x9c8, wh);
     put_u64(w, 0x9d0, ISP_DEF);
-    put_u64(w, 0x9d8, geo.tile_mode as u64);
+    put_u64(w, 0x9d8, u64::from(geo.tile_mode));
     put_u64(w, 0x9f4, pkt.eot.rsrc_spec);
     put_u64(w, 0x9fc, eot_va);
     put_u64(w, 0xa14, pkt.partial_eot.rsrc_spec);
     put_u64(w, 0xa1c, peot_va);
-    put_u64(w, 0xa28, (bgobjvals << 32) | (pkt.depth_clear_value as u64));
-    put_u64(w, 0xa50, pkt.isp_zls_pixels as u64);
+    put_u64(
+        w,
+        0xa28,
+        (bgobjvals << 32) | u64::from(pkt.depth_clear_value),
+    );
+    put_u64(w, 0xa50, u64::from(pkt.isp_zls_pixels));
     classic_put_render_meta(w, 0xbc0, r, 1, target);
     put_u64(w, 0xc10, p.scene + 0x620);
     put_u64(w, 0xc18, p.scene + 0x628);
@@ -2010,6 +2006,7 @@ pub(crate) fn encode_sksm_pb_page_list(out: &mut [u8], is_m5: bool, block_gvas: 
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn encode_sksm_pb_graph(
     out: &mut [u8],
     is_m5: bool,
@@ -2092,7 +2089,7 @@ pub(crate) fn encode_sksm_pb_graph(
     for idx in 0..SKSM_PB_SCENES {
         let at = scenes_off + idx * 0x80;
         let m_off = (idx * metric_stride) as u64;
-        put_u64(out, at + 0x00, metrics_client + m_off);
+        put_u64(out, at, metrics_client + m_off);
         put_u64(out, at + 0x08, metrics_fw + m_off);
         put_u64(
             out,
@@ -2104,7 +2101,7 @@ pub(crate) fn encode_sksm_pb_graph(
     put_u64(out, scenes_off + SKSM_PB_FIRST_SCENE * 0x80 + 0x4c, 1); /* generation = 1 */
 
     /* Control (+0x20000 G17P / +0x300 M5) */
-    put_u32(out, control_off + 0x00, block_gvas.len() as u32);
+    put_u32(out, control_off, block_gvas.len() as u32);
     put_u32(out, control_off + 0x04, block_gvas.len() as u32);
     put_u32(out, control_off + 0x60, 1); /* reset = 1 */
 
@@ -2144,7 +2141,7 @@ pub(crate) fn encode_sksm_render_kick_entry(
     reg_ckpts: [Option<(u64, u8)>; 4],
 ) {
     dst[..0x200].fill(0);
-    let header = (ts << 2) | ((qid as u64) << 42) | ((u64::from(prio)) << 59);
+    let header = (ts << 2) | (u64::from(qid) << 42) | ((u64::from(prio)) << 59);
     put_u64(dst, 0x000, header);
     put_u64(dst, 0x010, desc_fw_va);
     put_u64(dst, 0x018, queue_va);
@@ -2155,7 +2152,7 @@ pub(crate) fn encode_sksm_render_kick_entry(
         put_u64(
             dst,
             0x028 + (dep_count as usize) * 8,
-            dep_ts | ((dep_qid as u64) << 40),
+            dep_ts | (u64::from(dep_qid) << 40),
         );
         if is_m5 {
             dep_types |= (m5_class & 3) << (dep_count * 2);
@@ -2166,7 +2163,7 @@ pub(crate) fn encode_sksm_render_kick_entry(
     put_u64(
         dst,
         0x028 + (dep_count as usize) * 8,
-        parent_ts | ((qid as u64) << 40),
+        parent_ts | (u64::from(qid) << 40),
     );
     if is_m5 {
         let ptype: u64 = if is_frag { 3 } else { 1 };
@@ -2181,7 +2178,7 @@ pub(crate) fn encode_sksm_render_kick_entry(
         SKSM_TA_QOS_CLASS
     };
     let dep_ctrl =
-        dep_mask | ((qos_slot as u64) << 32) | ((qos_class as u64) << 40) | (0xffffu64 << 48);
+        dep_mask | (u64::from(qos_slot) << 32) | (u64::from(qos_class) << 40) | (0xffffu64 << 48);
     put_u64(dst, 0x020, dep_ctrl);
 
     /* Host-only M5 render kicks leave TA event_mask at 0 */
@@ -2276,10 +2273,10 @@ struct SksmRenderPassDerived {
 
 impl SksmRenderPassDerived {
     fn compute(pkt: &uapi::drm_aurora_pkt_render, usc_base: u64) -> Self {
-        let w = pkt.width_px.max(1) as u64;
-        let h = pkt.height_px.max(1) as u64;
-        let layers = (pkt.layers as u64).max(1);
-        let samples = (pkt.samples as u64).max(1);
+        let w = u64::from(pkt.width_px.max(1));
+        let h = u64::from(pkt.height_px.max(1));
+        let layers = u64::from(pkt.layers).max(1);
+        let samples = u64::from(pkt.samples).max(1);
         let samples_log2 = (samples as u32).ilog2().min(3) as u8;
         let uw = if pkt.utile_width_px == 16 {
             16u64
@@ -2291,7 +2288,7 @@ impl SksmRenderPassDerived {
         } else {
             32u64
         };
-        let sample_sz = (pkt.sample_size_bytes as u64).max(4);
+        let sample_sz = u64::from(pkt.sample_size_bytes).max(4);
         let empty = (pkt.render_flags
             & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_PROCESS_EMPTY_TILES)
             != 0;
@@ -2310,7 +2307,7 @@ impl SksmRenderPassDerived {
         let mtile_y = align_up(tiles_y.div_ceil(4), 4);
         let macro_tiles = mtile_x * mtile_y;
 
-        let utile_config = ((uw / 16) << 12) | ((uh / 16) << 14) | (samples_log2 as u64);
+        let utile_config = ((uw / 16) << 12) | ((uh / 16) << 14) | u64::from(samples_log2);
         let mut tile_config: u64 = 0x280;
         let mut layer_mode: u64 = (1 << 15) | (layers - 1);
         if layers > 1 {
@@ -2373,10 +2370,10 @@ impl SksmRenderPassDerived {
             partial_zls_ctrl: pz,
             partial_zls_reload: pr,
             aux_fb_flags,
-            bg_va: usc_base.wrapping_add((pkt.bg.usc_offset & !7) as u64),
-            eot_va: usc_base.wrapping_add((pkt.eot.usc_offset & !7) as u64),
-            pbg_va: usc_base.wrapping_add((pkt.partial_bg.usc_offset & !7) as u64),
-            peot_va: usc_base.wrapping_add((pkt.partial_eot.usc_offset & !7) as u64),
+            bg_va: usc_base.wrapping_add(u64::from(pkt.bg.usc_offset & !7)),
+            eot_va: usc_base.wrapping_add(u64::from(pkt.eot.usc_offset & !7)),
+            pbg_va: usc_base.wrapping_add(u64::from(pkt.partial_bg.usc_offset & !7)),
+            peot_va: usc_base.wrapping_add(u64::from(pkt.partial_eot.usc_offset & !7)),
             stencil_clear,
             samples_log2,
         }
@@ -2385,17 +2382,20 @@ impl SksmRenderPassDerived {
 
 /// Wire-exact G17P HAL200 (26A428) TA (0x9c0 B) + Fragment (0x2240 B) render descriptor encoder.
 /// Returns `([ta_ckpts; 4], [fs_ckpts; 4])` for `encode_sksm_render_kick_entry`.
+/// Up to four `(gpu va, flag)` entries an encoder reports for a kick entry.
+pub(crate) type KickSlots = [Option<(u64, u8)>; 4];
+
 pub(crate) fn encode_sksm_render_g17p(
     ta: &mut [u8],
     fs: &mut [u8],
     a: &SksmRenderArgs<'_>,
-) -> ([Option<(u64, u8)>; 4], [Option<(u64, u8)>; 4]) {
+) -> (KickSlots, KickSlots) {
     let p = a.pkt;
     let d = SksmRenderPassDerived::compute(p, a.usc_exec_base);
     ta[..0x9c0].fill(0);
     fs[..0x2240].fill(0);
 
-    let key = ((a.context_id as u64) << 8) | ((a.work_state_word & 0x3f) as u64);
+    let key = (u64::from(a.context_id) << 8) | u64::from(a.work_state_word & 0x3f);
     let tilemap = compact_va(a.tilemap_va);
     let layermeta = compact_va(a.layermeta_va);
     let heapmeta = compact_va(a.heapmeta_va) | (1u64 << 63);
@@ -2481,7 +2481,7 @@ pub(crate) fn encode_sksm_render_g17p(
         rw.push(0x0d471, 0);
         rw.push(0x1a0f1, 8);
         rw.push(0x10799, 0x00ff_0000);
-        rw.push(0x1c830, a.pb_slot as u64);
+        rw.push(0x1c830, u64::from(a.pb_slot));
         rw.push(0x1ca30, a.pm_scratch);
         rw.push(0x16c39, a.pm_scratch);
         rw.push(0x1c910, a.pm_metric);
@@ -2493,7 +2493,7 @@ pub(crate) fn encode_sksm_render_g17p(
         rw.push(0x10209, key);
         rw.push(0x1c9f0, key);
         rw.push(0x14320, key);
-        rw.push(0x14308, a.fl_slot as u64);
+        rw.push(0x14308, u64::from(a.fl_slot));
         rw.push(0x14318, a.ta_status_va | 1);
         rw.push(0x01740, 1);
         rw.push(0x1c880, deflake_2a0);
@@ -2534,9 +2534,9 @@ pub(crate) fn encode_sksm_render_g17p(
     put_u64(
         ta,
         0x8c6,
-        (a.ta_kick_ts & 0x00ff_ffff_ffff) | ((a.pass_seq as u64) << 40),
+        (a.ta_kick_ts & 0x00ff_ffff_ffff) | (u64::from(a.pass_seq) << 40),
     );
-    put_u64(ta, 0x8ce, SKSM_TA_CURR_ID as u64);
+    put_u64(ta, 0x8ce, u64::from(SKSM_TA_CURR_ID));
     put_u32(ta, 0x8d6, a.ordinal as u32);
     put_u64(ta, 0x8fe, a.timestamp_va);
     ta[0x932] = 0x44;
@@ -2587,8 +2587,8 @@ pub(crate) fn encode_sksm_render_g17p(
         rw.push(0x15381, d.eot_va);
         rw.push(0x15369, p.bg.rsrc_spec);
         rw.push(0x15371, d.bg_va);
-        rw.push(0x15131, p.isp_merge_upper_x as u64);
-        rw.push(0x15139, p.isp_merge_upper_y as u64);
+        rw.push(0x15131, u64::from(p.isp_merge_upper_x));
+        rw.push(0x15139, u64::from(p.isp_merge_upper_y));
         rw.push(0x100a1, 0);
         rw.push(0x15069, 0);
         rw.push(0x15071, 0);
@@ -2603,12 +2603,15 @@ pub(crate) fn encode_sksm_render_g17p(
         rw.push(0x15109, p.isp_scissor_base);
         rw.push(0x15101, p.isp_dbias_base);
         rw.push(0x15021, d.aux_fb_flags);
-        rw.push(0x15211, ((p.height_px as u64) << 32) | (p.width_px as u64));
+        rw.push(
+            0x15211,
+            (u64::from(p.height_px) << 32) | u64::from(p.width_px),
+        );
         rw.push(0x15049, 0x10_0000);
         rw.push(0x10051, d.tib_blocks);
-        rw.push(0x15321, p.isp_zls_pixels as u64);
-        rw.push(0x15301, p.depth_clear_value as u64);
-        rw.push(0x15309, d.stencil_clear as u64);
+        rw.push(0x15321, u64::from(p.isp_zls_pixels));
+        rw.push(0x15301, u64::from(p.depth_clear_value));
+        rw.push(0x15309, u64::from(d.stencil_clear));
         rw.push(0x15311, p.isp_oclqry_base);
         rw.push(0x15319, p.zls_ctrl);
         rw.push(0x15349, 0x0404_0404);
@@ -2621,18 +2624,18 @@ pub(crate) fn encode_sksm_render_g17p(
         rw.push(0x15221, 0);
         rw.push(0x15239, 0);
         rw.push(0x15229, 0);
-        rw.push(0x15401, p.depth_stride_bytes as u64);
-        rw.push(0x15421, p.depth_stride_bytes as u64);
-        rw.push(0x15409, p.stencil_stride_bytes as u64);
-        rw.push(0x15429, p.stencil_stride_bytes as u64);
+        rw.push(0x15401, u64::from(p.depth_stride_bytes));
+        rw.push(0x15421, u64::from(p.depth_stride_bytes));
+        rw.push(0x15409, u64::from(p.stencil_stride_bytes));
+        rw.push(0x15429, u64::from(p.stencil_stride_bytes));
         rw.push(0x153c1, p.depth_comp_base);
-        rw.push(0x15411, p.depth_comp_stride_bytes as u64);
+        rw.push(0x15411, u64::from(p.depth_comp_stride_bytes));
         rw.push(0x153c9, p.depth_comp_base);
-        rw.push(0x15431, p.depth_comp_stride_bytes as u64);
+        rw.push(0x15431, u64::from(p.depth_comp_stride_bytes));
         rw.push(0x153d1, p.stencil_comp_base);
-        rw.push(0x15419, p.stencil_comp_stride_bytes as u64);
+        rw.push(0x15419, u64::from(p.stencil_comp_stride_bytes));
         rw.push(0x153d9, p.stencil_comp_base);
-        rw.push(0x15439, p.stencil_comp_stride_bytes as u64);
+        rw.push(0x15439, u64::from(p.stencil_comp_stride_bytes));
         rw.push(0x16429, a.tilemap_va);
         rw.push(0x16060, a.layermeta_va);
         rw.push(0x16431, (4 * d.region_size) << 24);
@@ -2660,11 +2663,11 @@ pub(crate) fn encode_sksm_render_g17p(
         rw.push(0x160e0, SKSM_FS_OBJ_IDS);
         rw.push(0x01499, SKSM_FS_OBJ_IDS);
         rw.push(0x0a341, SKSM_FS_OBJ_IDS);
-        rw.push(0x1c838, a.pb_slot as u64);
+        rw.push(0x1c838, u64::from(a.pb_slot));
         rw.push(0x1ca28, a.pm_scratch);
         rw.push(0x10211, key);
         rw.push(0x10420, key);
-        rw.push(0x14048, a.fl_slot as u64);
+        rw.push(0x14048, u64::from(a.fl_slot));
         rw.push(0x14080, a.fs_status_va | 1);
         rw.push(0x01731, 1);
         rw.push(0x16020, 1);
@@ -2685,10 +2688,10 @@ pub(crate) fn encode_sksm_render_g17p(
         rw.push(0x153c9, p.depth_comp_base);
         rw.push(0x15341, p.stencil_base);
         rw.push(0x153d9, p.stencil_comp_base);
-        rw.push(0x15421, p.depth_stride_bytes as u64);
-        rw.push(0x15431, p.depth_comp_stride_bytes as u64);
-        rw.push(0x15429, p.stencil_stride_bytes as u64);
-        rw.push(0x15439, p.stencil_comp_stride_bytes as u64);
+        rw.push(0x15421, u64::from(p.depth_stride_bytes));
+        rw.push(0x15431, u64::from(p.depth_comp_stride_bytes));
+        rw.push(0x15429, u64::from(p.stencil_stride_bytes));
+        rw.push(0x15439, u64::from(p.stencil_comp_stride_bytes));
         rw.push(0x15221, 0);
         rw.push(0x15229, 0);
         rw.push(0x15319, d.partial_zls_ctrl);
@@ -2710,13 +2713,13 @@ pub(crate) fn encode_sksm_render_g17p(
         rw.push(0x153c9, p.depth_comp_base);
         rw.push(0x15341, p.stencil_base);
         rw.push(0x153d9, p.stencil_comp_base);
-        rw.push(0x15421, p.depth_stride_bytes as u64);
-        rw.push(0x15431, p.depth_comp_stride_bytes as u64);
-        rw.push(0x15429, p.stencil_stride_bytes as u64);
-        rw.push(0x15439, p.stencil_comp_stride_bytes as u64);
+        rw.push(0x15421, u64::from(p.depth_stride_bytes));
+        rw.push(0x15431, u64::from(p.depth_comp_stride_bytes));
+        rw.push(0x15429, u64::from(p.stencil_stride_bytes));
+        rw.push(0x15439, u64::from(p.stencil_comp_stride_bytes));
         rw.push(0x15221, 0);
         rw.push(0x15229, 0);
-        rw.push(0x15309, d.stencil_clear as u64);
+        rw.push(0x15309, u64::from(d.stencil_clear));
         rw.push(0x15329, p.depth_base);
         rw.push(0x153c1, p.depth_comp_base);
         rw.push(0x15339, p.stencil_base);
@@ -2733,7 +2736,7 @@ pub(crate) fn encode_sksm_render_g17p(
         rw.push(0x15369, p.partial_bg.rsrc_spec);
         rw.push(0x15371, d.pbg_va);
         rw.push(0x10039, d.tile_config | (1u64 << 16));
-        rw.push(0x15309, d.stencil_clear as u64);
+        rw.push(0x15309, u64::from(d.stencil_clear));
         rw.push(0x15329, p.depth_base);
         rw.push(0x153c1, p.depth_comp_base);
         rw.push(0x15339, p.stencil_base);
@@ -2780,9 +2783,9 @@ pub(crate) fn encode_sksm_render_g17p(
     put_u64(
         fs,
         0x2160,
-        (a.fs_kick_ts & 0x00ff_ffff_ffff) | ((a.pass_seq as u64) << 40),
+        (a.fs_kick_ts & 0x00ff_ffff_ffff) | (u64::from(a.pass_seq) << 40),
     );
-    put_u64(fs, 0x2168, SKSM_FS_CURR_ID as u64);
+    put_u64(fs, 0x2168, u64::from(SKSM_FS_CURR_ID));
     put_u32(fs, 0x2170, a.ordinal as u32);
     put_u64(fs, 0x2198, a.timestamp_va);
     put_u64(fs, 0x21a0, a.timestamp_va + 8);
@@ -2812,19 +2815,19 @@ pub(crate) fn encode_sksm_render_m5(
     ta: &mut [u8],
     fs: &mut [u8],
     a: &SksmRenderArgs<'_>,
-) -> ([Option<(u64, u8)>; 4], [Option<(u64, u8)>; 4]) {
+) -> (KickSlots, KickSlots) {
     let p = a.pkt;
     let d = SksmRenderPassDerived::compute(p, a.usc_exec_base);
     ta[..0x9a0].fill(0);
     fs[..0x2240].fill(0);
 
-    let key = ((a.context_id as u64) << 8) | ((a.work_state_word & 0x3f) as u64);
-    let ctx_token = ((a.context_id as u64) << 58) | 1;
+    let key = (u64::from(a.context_id) << 8) | u64::from(a.work_state_word & 0x3f);
+    let ctx_token = (u64::from(a.context_id) << 58) | 1;
     let clusters = a.num_clusters.max(1);
     let few_primitives =
         (p.render_flags & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_FEW_PRIMITIVES) != 0;
     let groups = if few_primitives { 1 } else { clusters };
-    let min_free_tvb: u64 = 32 + 16 * (clusters as u64);
+    let min_free_tvb: u64 = 32 + 16 * u64::from(clusters);
     let (seg_ctrl, seg_idx): (u64, u64) = match groups {
         1 => (1, 0),
         2 => (0x0020_0440, 4),
@@ -2872,7 +2875,7 @@ pub(crate) fn encode_sksm_render_m5(
         if s <= 1 {
             0
         } else {
-            let sb = ((p.sample_size_bytes as u32).max(8) + 7) & !7;
+            let sb = (u32::from(p.sample_size_bytes).max(8) + 7) & !7;
             let groups = sb.div_ceil(32);
             let uw = if p.utile_width_px == 16 { 16u32 } else { 32u32 };
             let uh = if p.utile_height_px == 16 {
@@ -2998,7 +3001,7 @@ pub(crate) fn encode_sksm_render_m5(
         rw.push(0x1a0f1, 8);
         rw.push(0x1a149, 0);
         rw.push(0x10799, 0x00ff_0000);
-        rw.push(0x1c830, a.pb_slot as u64);
+        rw.push(0x1c830, u64::from(a.pb_slot));
         rw.push(0x1ca30, a.pm_scratch);
         rw.push(0x16c39, a.pm_scratch);
         rw.push(0x1c910, a.pm_metric);
@@ -3009,7 +3012,7 @@ pub(crate) fn encode_sksm_render_m5(
         rw.push(0x10209, key);
         rw.push(0x1c9f0, key);
         rw.push(0x14320, key);
-        rw.push(0x14308, a.fl_slot as u64);
+        rw.push(0x14308, u64::from(a.fl_slot));
         rw.push(0x14318, a.ta_status_va | 1);
         rw.push(0x0a739, 0);
         rw.push(0x1c880, deflake_stream);
@@ -3057,9 +3060,9 @@ pub(crate) fn encode_sksm_render_m5(
     put_u64(
         ta,
         0x8c6,
-        (a.ta_kick_ts & 0x00ff_ffff_ffff) | ((a.pass_seq as u64) << 40),
+        (a.ta_kick_ts & 0x00ff_ffff_ffff) | (u64::from(a.pass_seq) << 40),
     );
-    put_u64(ta, 0x8ce, SKSM_TA_CURR_ID as u64);
+    put_u64(ta, 0x8ce, u64::from(SKSM_TA_CURR_ID));
     put_u32(ta, 0x8d6, a.ordinal as u32);
     put_u64(ta, 0x8fe, a.timestamp_va);
     put_u64(ta, 0x906, a.timestamp_va + 8);
@@ -3082,8 +3085,8 @@ pub(crate) fn encode_sksm_render_m5(
         rw.push(0x153b9, d.eot_va);
         rw.push(0x15369, p.bg.rsrc_spec);
         rw.push(0x15371, d.bg_va);
-        rw.push(0x15131, p.isp_merge_upper_x as u64);
-        rw.push(0x15139, p.isp_merge_upper_y as u64);
+        rw.push(0x15131, u64::from(p.isp_merge_upper_x));
+        rw.push(0x15139, u64::from(p.isp_merge_upper_y));
         rw.push(0x100a1, 0);
         rw.push(0x15069, 0);
         rw.push(0x15071, 0);
@@ -3095,14 +3098,17 @@ pub(crate) fn encode_sksm_render_m5(
         rw.push(0x10791, 0x2000_00ff_0200);
         rw.push(0x16098, a.heapmeta_va);
         rw.push(0x15021, m5_aux_flags);
-        rw.push(0x15211, ((p.height_px as u64) << 32) | (p.width_px as u64));
+        rw.push(
+            0x15211,
+            (u64::from(p.height_px) << 32) | u64::from(p.width_px),
+        );
         rw.push(0x15049, 0x10_0000);
         rw.push(0x10051, isp_sample_ctrl);
         rw.push(0x0d491, 0x104_054b);
         rw.push(0x0d429, 0x2_0000_0001);
         rw.push(0x0a5a9, (96u64 << 32) | 0x40_0020);
-        rw.push(0x15321, p.isp_zls_pixels as u64);
-        rw.push(0x15301, p.depth_clear_value as u64);
+        rw.push(0x15321, u64::from(p.isp_zls_pixels));
+        rw.push(0x15301, u64::from(p.depth_clear_value));
         rw.push(0x15309, stencil_word);
         rw.push(0x15311, p.isp_oclqry_base);
         rw.push(0x15319, p.zls_ctrl);
@@ -3116,18 +3122,18 @@ pub(crate) fn encode_sksm_render_m5(
         rw.push(0x15221, 0);
         rw.push(0x15239, 0);
         rw.push(0x15229, 0);
-        rw.push(0x15401, p.depth_stride_bytes as u64);
-        rw.push(0x15421, p.depth_stride_bytes as u64);
-        rw.push(0x15409, p.stencil_stride_bytes as u64);
-        rw.push(0x15429, p.stencil_stride_bytes as u64);
+        rw.push(0x15401, u64::from(p.depth_stride_bytes));
+        rw.push(0x15421, u64::from(p.depth_stride_bytes));
+        rw.push(0x15409, u64::from(p.stencil_stride_bytes));
+        rw.push(0x15429, u64::from(p.stencil_stride_bytes));
         rw.push(0x153c1, p.depth_comp_base);
-        rw.push(0x15411, p.depth_comp_stride_bytes as u64);
+        rw.push(0x15411, u64::from(p.depth_comp_stride_bytes));
         rw.push(0x153c9, p.depth_comp_base);
-        rw.push(0x15431, p.depth_comp_stride_bytes as u64);
+        rw.push(0x15431, u64::from(p.depth_comp_stride_bytes));
         rw.push(0x153d1, p.stencil_comp_base);
-        rw.push(0x15419, p.stencil_comp_stride_bytes as u64);
+        rw.push(0x15419, u64::from(p.stencil_comp_stride_bytes));
         rw.push(0x153d9, p.stencil_comp_base);
-        rw.push(0x15439, p.stencil_comp_stride_bytes as u64);
+        rw.push(0x15439, u64::from(p.stencil_comp_stride_bytes));
         rw.push(0x16429, a.tilemap_va);
         rw.push(
             0x16060,
@@ -3161,12 +3167,12 @@ pub(crate) fn encode_sksm_render_m5(
         rw.push(0x160e0, SKSM_FS_OBJ_IDS);
         rw.push(0x01499, SKSM_FS_OBJ_IDS);
         rw.push(0x0a341, SKSM_FS_OBJ_IDS);
-        rw.push(0x1c838, a.pb_slot as u64);
+        rw.push(0x1c838, u64::from(a.pb_slot));
         rw.push(0x1ca28, a.pm_scratch);
         rw.push(0x0a741, 3);
         rw.push(0x10211, key);
         rw.push(0x10420, key);
-        rw.push(0x14048, a.fl_slot as u64);
+        rw.push(0x14048, u64::from(a.fl_slot));
         rw.push(0x14080, a.fs_status_va | 1);
         rw.push(0x01731, 1);
         rw.push(0x0a741, 0);
@@ -3207,10 +3213,10 @@ pub(crate) fn encode_sksm_render_m5(
         rw.push(0x153c9, p.depth_comp_base);
         rw.push(0x15341, p.stencil_base);
         rw.push(0x153d9, p.stencil_comp_base);
-        rw.push(0x15421, p.depth_stride_bytes as u64);
-        rw.push(0x15431, p.depth_comp_stride_bytes as u64);
-        rw.push(0x15429, p.stencil_stride_bytes as u64);
-        rw.push(0x15439, p.stencil_comp_stride_bytes as u64);
+        rw.push(0x15421, u64::from(p.depth_stride_bytes));
+        rw.push(0x15431, u64::from(p.depth_comp_stride_bytes));
+        rw.push(0x15429, u64::from(p.stencil_stride_bytes));
+        rw.push(0x15439, u64::from(p.stencil_comp_stride_bytes));
         rw.push(0x15221, 0);
         rw.push(0x15229, 0);
         rw.push(0x15319, m5_p_store_zls);
@@ -3233,10 +3239,10 @@ pub(crate) fn encode_sksm_render_m5(
         rw.push(0x153c9, p.depth_comp_base);
         rw.push(0x15341, p.stencil_base);
         rw.push(0x153d9, p.stencil_comp_base);
-        rw.push(0x15421, p.depth_stride_bytes as u64);
-        rw.push(0x15431, p.depth_comp_stride_bytes as u64);
-        rw.push(0x15429, p.stencil_stride_bytes as u64);
-        rw.push(0x15439, p.stencil_comp_stride_bytes as u64);
+        rw.push(0x15421, u64::from(p.depth_stride_bytes));
+        rw.push(0x15431, u64::from(p.depth_comp_stride_bytes));
+        rw.push(0x15429, u64::from(p.stencil_stride_bytes));
+        rw.push(0x15439, u64::from(p.stencil_comp_stride_bytes));
         rw.push(0x15221, 0);
         rw.push(0x15229, 0);
         rw.push(0x15309, stencil_word);
@@ -3287,7 +3293,7 @@ pub(crate) fn encode_sksm_render_m5(
     put_u64(
         fs,
         0x068,
-        (p.isp_merge_upper_x as u64) | ((p.isp_merge_upper_y as u64) << 32),
+        u64::from(p.isp_merge_upper_x) | (u64::from(p.isp_merge_upper_y) << 32),
     );
     put_u32(fs, 0x078, (d.tiles_x * d.tiles_y) as u32);
     put_u16(fs, 0x080, (n_f0 - 4) as u16);
@@ -3306,14 +3312,14 @@ pub(crate) fn encode_sksm_render_m5(
     put_u64(fs, 0x1d58 + 22 * 16, p.zls_ctrl);
     put_u64(fs, 0x1d58 + 22 * 16 + 8, 0x0404_0404);
     put_u64(fs, 0x1ec8, p.depth_base);
-    put_u64(fs, 0x1ed0, p.depth_stride_bytes as u64);
-    put_u64(fs, 0x1ed8, p.depth_comp_stride_bytes as u64);
+    put_u64(fs, 0x1ed0, u64::from(p.depth_stride_bytes));
+    put_u64(fs, 0x1ed8, u64::from(p.depth_comp_stride_bytes));
     put_u64(fs, 0x1ee0, p.depth_base);
     put_u64(fs, 0x1ee8, p.depth_base);
     put_u64(fs, 0x1ef0, p.depth_comp_base);
     put_u64(fs, 0x1ef8, p.stencil_base);
-    put_u64(fs, 0x1f00, p.stencil_stride_bytes as u64);
-    put_u64(fs, 0x1f08, p.stencil_comp_stride_bytes as u64);
+    put_u64(fs, 0x1f00, u64::from(p.stencil_stride_bytes));
+    put_u64(fs, 0x1f08, u64::from(p.stencil_comp_stride_bytes));
     put_u64(fs, 0x1f10, p.stencil_base);
     put_u64(fs, 0x1f18, p.stencil_base);
     put_u64(fs, 0x1f20, p.stencil_comp_base);
@@ -3322,7 +3328,7 @@ pub(crate) fn encode_sksm_render_m5(
     put_u64(
         fs,
         0x1f48,
-        (p.width_px as u64) | ((p.height_px as u64) << 32),
+        u64::from(p.width_px) | (u64::from(p.height_px) << 32),
     );
     put_u64(fs, 0x1f50, 0x10_0000);
     put_u64(fs, 0x1f58, m5_main_tile_cfg);
@@ -3333,10 +3339,10 @@ pub(crate) fn encode_sksm_render_m5(
     put_u64(
         fs,
         0x1fa8,
-        (p.depth_clear_value as u64) | (stencil_word << 32),
+        u64::from(p.depth_clear_value) | (stencil_word << 32),
     );
-    put_u32(fs, 0x1fb0, p.sample_size_bytes as u32);
-    put_u64(fs, 0x1fd0, p.isp_zls_pixels as u64);
+    put_u32(fs, 0x1fb0, u32::from(p.sample_size_bytes));
+    put_u64(fs, 0x1fd0, u64::from(p.isp_zls_pixels));
 
     put_u32(fs, 0x2108, SKSM_FS_PRED_ID);
     put_u32(fs, 0x2110, u32::MAX);
@@ -3359,9 +3365,9 @@ pub(crate) fn encode_sksm_render_m5(
     put_u64(
         fs,
         0x2160,
-        (a.fs_kick_ts & 0x00ff_ffff_ffff) | ((a.pass_seq as u64) << 40),
+        (a.fs_kick_ts & 0x00ff_ffff_ffff) | (u64::from(a.pass_seq) << 40),
     );
-    put_u64(fs, 0x2168, SKSM_FS_CURR_ID as u64);
+    put_u64(fs, 0x2168, u64::from(SKSM_FS_CURR_ID));
     put_u32(fs, 0x2170, a.ordinal as u32);
     put_u64(fs, 0x2198, a.timestamp_va + 16);
     put_u64(fs, 0x21a0, a.timestamp_va + 24);

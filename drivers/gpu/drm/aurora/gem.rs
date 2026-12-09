@@ -49,7 +49,7 @@ impl MemReservation {
                 Ok(_) => {
                     return Ok(Self {
                         bytes: add,
-                        counter: counter as *const _,
+                        counter: core::ptr::from_ref(counter),
                     });
                 }
                 Err(actual) => cur = actual,
@@ -198,6 +198,7 @@ pub(crate) fn create_internal_bo(
     Ok(bo)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn create_userptr_bo(
     ddev: &AuroraDrmDevice,
     raw_dev: *mut bindings::device,
@@ -282,8 +283,8 @@ pub(crate) fn bo_dma_pages(
     let end_page = start_page + n_pages;
     let mut page_idx = 0usize;
     for entry in sgt.iter() {
-        let addr = entry.dma_address() as u64;
-        let len = entry.dma_len() as u64;
+        let addr = entry.dma_address();
+        let len = entry.dma_len();
         let mut off = 0u64;
         while off < len {
             if page_idx >= end_page {

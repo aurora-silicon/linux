@@ -70,7 +70,7 @@ pub(crate) fn populate_mmio_regmap(
         };
         let subpage = base_pa & ((PAGE_SIZE as u64) - 1);
         let va_start = cursor_va + subpage;
-        let total_sz = w.elem_size * (w.instances as u32);
+        let total_sz = w.elem_size * u32::from(w.instances);
 
         if let Some(u) = uat {
             let mut map_va = cursor_va;
@@ -79,24 +79,25 @@ pub(crate) fn populate_mmio_regmap(
             } else {
                 PTE_FW_MMIO_RO
             };
-            for inst in 0..(w.instances as u64) {
-                let inst_pa = (base_pa + inst * (w.stride as u64)) & PAGE_MASK;
-                let map_sz = (subpage + (w.elem_size as u64) + (PAGE_SIZE as u64) - 1) & PAGE_MASK;
+            for inst in 0..u64::from(w.instances) {
+                let inst_pa = (base_pa + inst * u64::from(w.stride)) & PAGE_MASK;
+                let map_sz =
+                    (subpage + u64::from(w.elem_size) + (PAGE_SIZE as u64) - 1) & PAGE_MASK;
                 let _ = u.map_kernel_fw_range(map_va - spec.ttb1_base, inst_pa, map_sz, pte_attr);
                 map_va += map_sz;
             }
         }
 
         let off = 0x640 + slot * entry_sz;
-        put_u64(hw, off + 0x00, base_pa);
+        put_u64(hw, off, base_pa);
         put_u64(hw, off + 0x08, va_start);
         put_u32(hw, off + 0x10, total_sz);
         put_u32(hw, off + 0x14, w.elem_size);
-        put_u64(hw, off + 0x18, w.tag as u64);
+        put_u64(hw, off + 0x18, u64::from(w.tag));
         put_u32(hw, off + 0x20, if w.rw { 2 } else { 0 });
         put_u32(hw, off + 0x24, 0);
 
-        let aligned_end = ((subpage + (total_sz as u64) + (PAGE_SIZE as u64) - 1) & PAGE_MASK)
+        let aligned_end = ((subpage + u64::from(total_sz) + (PAGE_SIZE as u64) - 1) & PAGE_MASK)
             + (PAGE_SIZE as u64);
         cursor_va = (cursor_va + aligned_end + 0x7fff) & !0x7fff;
     }
@@ -119,7 +120,7 @@ fn fill_uat_level(shift: u8, entries: u16, pa_mask: u64) -> FwUatLevel {
         page_size: (PAGE_SIZE as u16).to_le(),
         unk_08: 1u64.to_le(),
         pa_mask: pa_mask.to_le(),
-        va_mask: (((entries as u64) - 1) << shift).to_le(),
+        va_mask: ((u64::from(entries) - 1) << shift).to_le(),
     }
 }
 
@@ -163,7 +164,9 @@ pub(crate) fn fill_fw_root(
     };
     let sz = core::mem::size_of::<FwRoot>();
     // SAFETY: `FwRoot` is a `#[repr(C, packed)]` plain-old-data struct.
-    let bytes = unsafe { core::slice::from_raw_parts((&root as *const FwRoot).cast::<u8>(), sz) };
+    let bytes = unsafe {
+        core::slice::from_raw_parts(core::ptr::from_ref::<FwRoot>(&root).cast::<u8>(), sz)
+    };
     dst[..sz].copy_from_slice(bytes);
 }
 
@@ -291,9 +294,17 @@ impl FwBuf {
         }
     }
 
+    /// The buffer's bytes.
+    ///
+    /// # Safety
+    ///
+    /// No other slice of this buffer may be live while the returned one is: `FwBuf` is a
+    /// plain copy of an allocation's address, so the borrow checker cannot enforce it.
     #[inline]
-    pub(crate) fn as_mut_slice(&self) -> &mut [u8] {
-        // SAFETY: `cpu` is a valid coherent allocation of `size` bytes owned by `InitData`.
+    #[allow(clippy::mut_from_ref)]
+    pub(crate) unsafe fn as_mut_slice(&self) -> &mut [u8] {
+        // SAFETY: `cpu` is a valid coherent allocation of `size` bytes owned by `InitData`;
+        // the caller guarantees exclusivity.
         unsafe { core::slice::from_raw_parts_mut(self.cpu, self.size) }
     }
 
@@ -471,7 +482,7 @@ fn populate_g17p_hwdata(
         (2usize, (LOW_COMPLETION_RINGS[1], comp1_va)),
     ] {
         let base = 0x2614 + slot * 0x20;
-        put_u64(hw, base + 0x00, low_va);
+        put_u64(hw, base, low_va);
         put_u64(hw, base + 0x08, high_va);
         put_u32(hw, base + 0x10, 0x800);
         put_u32(hw, base + 0x14, 0x40);
@@ -592,6 +603,7 @@ static M5_STATUS_CONFIG_WORDS: &[(usize, u32)] = &[
     (0x624, 0x0000_0020), (0x628, 0x0000_04b0), (0x638, 0x0000_044c),
 ];
 
+#[allow(clippy::too_many_arguments)]
 fn populate_m5_hwdata(
     spec: &ChipSpec,
     topo: &Topology,
@@ -741,7 +753,7 @@ fn populate_m5_hwdata(
     if opp.aux_count >= 2 {
         let aux_base = 0x1cacusize;
         let aux_n = opp.aux_count.min(14);
-        put_u32(hw, aux_base + 0x00, (aux_n - 1) as u32);
+        put_u32(hw, aux_base, (aux_n - 1) as u32);
         put_u32(hw, aux_base + 0x04, aux_n as u32);
         let floor = opp.aux_sram_floor_mv;
         for st in 0..aux_n {
@@ -767,7 +779,7 @@ fn populate_m5_hwdata(
         let base = (0x2734 + 8) + slot * 0x20;
         let low_va = M5_LOW_COMP_BASE + (slot as u64) * M5_COMP_STRIDE;
         let high_va = comp0_va + (slot as u64) * M5_COMP_STRIDE;
-        put_u64(hw, base + 0x00, low_va);
+        put_u64(hw, base, low_va);
         put_u64(hw, base + 0x08, high_va);
         put_u32(hw, base + 0x10, 0x800);
         put_u32(hw, base + 0x14, 0x40);
@@ -1071,7 +1083,8 @@ pub(crate) fn populate_sksm_bundle(
 
     /* Initialize PbDescriptorTable & PagePoolDescriptorTable + low aliases */
     if !out.pb_desc.cpu.is_null() && !out.page_pool_desc.cpu.is_null() {
-        let pb = out.pb_desc.as_mut_slice();
+        // SAFETY: each `InitData` buffer is its own allocation and this is its only live slice.
+        let pb = unsafe { out.pb_desc.as_mut_slice() };
         put_u32(pb, 0x00, 0x1_9000);
         put_u32(pb, 0x04, 0x20);
         put_u32(pb, 0x10, 0x7_7000);
@@ -1079,7 +1092,8 @@ pub(crate) fn populate_sksm_bundle(
         put_u32(pb, 0x18, 0x17);
         put_u32(pb, 0x1c, 0x17);
 
-        let pp = out.page_pool_desc.as_mut_slice();
+        // SAFETY: each `InitData` buffer is its own allocation and this is its only live slice.
+        let pp = unsafe { out.page_pool_desc.as_mut_slice() };
         put_u64(pp, 0x00, (0x4_0000u64 << 41) | (LOW_RENDER_PAGE_LIST >> 7));
         put_u64(pp, 0x08, 0x3d40_0000_3400);
         put_u64(pp, 0x10, 0x1d00);
@@ -1124,9 +1138,12 @@ pub(crate) fn populate_sksm_bundle(
         }
     }
 
-    let bundle = out.bundle.as_mut_slice();
-    let priv_buf = out.priv_cluster.as_mut_slice();
-    let rc = out.policy.as_mut_slice();
+    // SAFETY: each `InitData` buffer is its own allocation and this is its only live slice.
+    let bundle = unsafe { out.bundle.as_mut_slice() };
+    // SAFETY: each `InitData` buffer is its own allocation and this is its only live slice.
+    let priv_buf = unsafe { out.priv_cluster.as_mut_slice() };
+    // SAFETY: each `InitData` buffer is its own allocation and this is its only live slice.
+    let rc = unsafe { out.policy.as_mut_slice() };
 
     if !is_m5 {
         populate_g17p_hwdata(
@@ -1140,7 +1157,8 @@ pub(crate) fn populate_sksm_bundle(
         );
     } else {
         /* Populate architecture-defined AON PTD records at region_a + 0x2000 */
-        let ra = out.region_a.as_mut_slice();
+        // SAFETY: each `InitData` buffer is its own allocation and this is its only live slice.
+        let ra = unsafe { out.region_a.as_mut_slice() };
         if ra.len() >= 0x2000 + spec.aon_ptd_records.len() * 12 {
             for (i, rec) in spec.aon_ptd_records.iter().enumerate() {
                 for (w, &val) in rec.iter().enumerate() {
@@ -1171,7 +1189,7 @@ pub(crate) fn populate_sksm_bundle(
     let views = if is_m5 { &M5_VIEWS } else { &HAL200_VIEWS };
 
     /* Primary MainConfig */
-    put_u64(bundle, pri_mc_off + 0x000, bva);
+    put_u64(bundle, pri_mc_off, bva);
     put_u64(bundle, pri_mc_off + 0x008, bva + rep_off as u64);
     put_u64(bundle, pri_mc_off + 0x010, bva + rep_off as u64);
 
@@ -1249,7 +1267,7 @@ pub(crate) fn populate_sksm_bundle(
     put_u32(bundle, pri_mc_off + 0x3e0, 0xff);
 
     /* Secondary MainConfig */
-    put_u64(bundle, sec_mc_off + 0x000, bva);
+    put_u64(bundle, sec_mc_off, bva);
     put_u64(bundle, sec_mc_off + 0x008, bva + rep_off as u64);
     put_u64(bundle, sec_mc_off + 0x010, bva + rep_off as u64);
     let sc = pva + sec_ctrl_off as u64;
@@ -1350,7 +1368,8 @@ pub(crate) fn populate_sksm_bundle(
         out.sec_event_ring = out.priv_cluster.cpu.add(sec_status_a_off + 0x2c0).cast();
     }
 
-    let root_buf = out.root.as_mut_slice();
+    // SAFETY: each `InitData` buffer is its own allocation and this is its only live slice.
+    let root_buf = unsafe { out.root.as_mut_slice() };
     fill_fw_root(
         root_buf,
         spec,
@@ -1510,14 +1529,18 @@ pub(crate) fn populate_classic_bundle(
         }
     }
 
-    let bundle = out.bundle.as_mut_slice();
-    let priv_buf = out.priv_cluster.as_mut_slice();
-    let glob = out.policy.as_mut_slice();
-    let pwr = out.hwdata_b.as_mut_slice();
+    // SAFETY: each `InitData` buffer is its own allocation and this is its only live slice.
+    let bundle = unsafe { out.bundle.as_mut_slice() };
+    // SAFETY: each `InitData` buffer is its own allocation and this is its only live slice.
+    let priv_buf = unsafe { out.priv_cluster.as_mut_slice() };
+    // SAFETY: each `InitData` buffer is its own allocation and this is its only live slice.
+    let glob = unsafe { out.policy.as_mut_slice() };
+    // SAFETY: each `InitData` buffer is its own allocation and this is its only live slice.
+    let pwr = unsafe { out.hwdata_b.as_mut_slice() };
 
     /* 1. RUNTIME (@ bundle + 0x3000) */
     let rt = 0x3000usize;
-    put_u64(bundle, rt + 0x000, bva);
+    put_u64(bundle, rt, bva);
     if is_mc_hb {
         put_u64(bundle, rt + 0x008, bva + 0x2800);
     }
@@ -1693,7 +1716,8 @@ pub(crate) fn populate_classic_bundle(
 
     /* 7. ROOT */
     fill_fw_root(
-        out.root.as_mut_slice(),
+        // SAFETY: each `InitData` buffer is its own allocation and this is its only live slice.
+        unsafe { out.root.as_mut_slice() },
         spec,
         out.profile,
         out.region_a.gpu_va,

@@ -429,7 +429,7 @@ fn fw_alloc_inner(
     size: usize,
     wc: bool,
 ) -> Option<(*mut u8, KVec<u64>, *mut FwMemHandle)> {
-    let nr_pages = (size + crate::chip::PAGE_SIZE - 1) / crate::chip::PAGE_SIZE;
+    let nr_pages = size.div_ceil(crate::chip::PAGE_SIZE);
     if nr_pages == 0 {
         return None;
     }
@@ -665,7 +665,12 @@ pub(crate) fn rtkit_boot_with_log(
 ) -> Result {
     // SAFETY: `rtk` is a live apple_rtkit handle and atomics outlive the synchronous call.
     to_result(unsafe {
-        aurora_shim_rtkit_boot_with_log(rtk, log_msg, shmem_ready as *const _, crashed as *const _)
+        aurora_shim_rtkit_boot_with_log(
+            rtk,
+            log_msg,
+            core::ptr::from_ref(shmem_ready),
+            core::ptr::from_ref(crashed),
+        )
     })
 }
 

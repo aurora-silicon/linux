@@ -164,6 +164,7 @@ const TIER_HAL200: u32 = uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200
 const TIER_HAL300: u32 = uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL300;
 
 /* Declarative SoC MMIO register-map profiles (SGX-relative entries use live DT sgx.phys) */
+#[allow(clippy::too_many_arguments)]
 const fn w(
     slot: u8,
     instances: u8,
@@ -595,15 +596,15 @@ impl Topology {
 
         let ram = shim::sys_ram_bytes();
         t.total_system_ram = if ram != 0 { ram } else { 16u64 << 30 };
-        let pct = mem_limit_pct.clamp(10, 95) as u64;
+        let pct = u64::from(mem_limit_pct.clamp(10, 95));
         t.memory_limit = (t.total_system_ram / 100) * pct;
         t.client_memory_limit = t.memory_limit;
 
         if soft_faults {
-            t.runtime_caps |= uapi::drm_aurora_cap_flags_DRM_AURORA_CAP_SOFT_FAULTS as u64;
+            t.runtime_caps |= u64::from(uapi::drm_aurora_cap_flags_DRM_AURORA_CAP_SOFT_FAULTS);
         }
         if spec.has_flag(CHIP_F_RAY_TRAVERSAL) {
-            t.runtime_caps |= uapi::drm_aurora_cap_flags_DRM_AURORA_CAP_RAY_TRAVERSAL as u64;
+            t.runtime_caps |= u64::from(uapi::drm_aurora_cap_flags_DRM_AURORA_CAP_RAY_TRAVERSAL);
         }
 
         /* Precompute (mult, shift) for lockless tick -> ns conversion */
@@ -616,7 +617,7 @@ impl Topology {
         let mut mult = 1u64;
         while shift > 0 {
             mult = (1_000_000_000u64 << shift) / freq;
-            if mult <= u32::MAX as u64 {
+            if mult <= u64::from(u32::MAX) {
                 break;
             }
             shift -= 1;
@@ -629,7 +630,7 @@ impl Topology {
     #[inline]
     pub(crate) fn read_time(&self) -> (u64, u64) {
         let ticks = shim::timer_counter();
-        let ns = (((ticks as u128) * (self.ts_mult as u128)) >> self.ts_shift) as u64;
+        let ns = ((u128::from(ticks) * u128::from(self.ts_mult)) >> self.ts_shift) as u64;
         (ticks, ns)
     }
 

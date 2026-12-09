@@ -1093,7 +1093,7 @@ impl Vm {
         let pb_compact = PB_HEAP_GVA - 0x10_0000_0000;
         bb.fill(0);
         for b in 0..PB_HEAP_BLOCKS {
-            let rec = (pb_compact + (b as u64) * 0x20000) / 0x8000;
+            let rec = (pb_compact + u64::from(b) * 0x20000) / 0x8000;
             put_u64(bb, (b as usize) * 8, rec);
         }
     }
@@ -1184,7 +1184,7 @@ impl Vm {
         let pp = unsafe { core::slice::from_raw_parts_mut(pb_pages_fw.cpu, 0x8000) };
         pp.fill(0);
         for i in 0..(PB_HEAP_BLOCKS * 4) {
-            let rec = ((pb_compact + (i as u64) * 0x8000) / 0x8000) as u32;
+            let rec = ((pb_compact + u64::from(i) * 0x8000) / 0x8000) as u32;
             put_u32(pp, (i as usize) * 4, rec);
         }
         pb_pages_fw.clean_all();

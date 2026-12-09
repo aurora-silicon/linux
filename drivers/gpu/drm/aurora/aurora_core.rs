@@ -111,12 +111,12 @@ mod tests {
         // SAFETY: POD UAPI structs copied into byte buffer.
         unsafe {
             core::ptr::copy_nonoverlapping(
-                (&hdr as *const uapi::drm_aurora_pkt_hdr).cast::<u8>(),
+                core::ptr::from_ref::<uapi::drm_aurora_pkt_hdr>(&hdr).cast::<u8>(),
                 pkt.as_mut_ptr(),
                 hsz,
             );
             core::ptr::copy_nonoverlapping(
-                (&body as *const uapi::drm_aurora_pkt_compute).cast::<u8>(),
+                core::ptr::from_ref::<uapi::drm_aurora_pkt_compute>(&body).cast::<u8>(),
                 pkt.as_mut_ptr().add(hsz),
                 bsz,
             );
@@ -166,7 +166,7 @@ mod tests {
             | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE
             | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_CACHED;
         /* Span across an L3 table boundary (32 MiB = 0x200_0000) */
-        let base_va = 0x1_ffe_c000u64;
+        let base_va = 0x1ffe_c000u64;
         let pages = [
             0x4000_0000u64,
             0x4000_4000,
@@ -323,12 +323,12 @@ mod tests {
         // SAFETY: POD structs copied into local stack buffer.
         unsafe {
             core::ptr::copy_nonoverlapping(
-                (&hdr as *const uapi::drm_aurora_pkt_hdr).cast::<u8>(),
+                core::ptr::from_ref::<uapi::drm_aurora_pkt_hdr>(&hdr).cast::<u8>(),
                 pkt.as_mut_ptr(),
                 hsz,
             );
             core::ptr::copy_nonoverlapping(
-                (&bad_comp as *const uapi::drm_aurora_pkt_compute).cast::<u8>(),
+                core::ptr::from_ref::<uapi::drm_aurora_pkt_compute>(&bad_comp).cast::<u8>(),
                 pkt.as_mut_ptr().add(hsz),
                 csz,
             );
@@ -358,17 +358,17 @@ mod tests {
         // SAFETY: POD structs copied into local stack buffer.
         unsafe {
             core::ptr::copy_nonoverlapping(
-                (&hdr2 as *const uapi::drm_aurora_pkt_hdr).cast::<u8>(),
+                core::ptr::from_ref::<uapi::drm_aurora_pkt_hdr>(&hdr2).cast::<u8>(),
                 pkt.as_mut_ptr(),
                 hsz,
             );
             core::ptr::copy_nonoverlapping(
-                (&ok_comp as *const uapi::drm_aurora_pkt_compute).cast::<u8>(),
+                core::ptr::from_ref::<uapi::drm_aurora_pkt_compute>(&ok_comp).cast::<u8>(),
                 pkt.as_mut_ptr().add(hsz),
                 csz,
             );
             core::ptr::copy_nonoverlapping(
-                (&sub as *const uapi::drm_aurora_sub_hdr).cast::<u8>(),
+                core::ptr::from_ref::<uapi::drm_aurora_sub_hdr>(&sub).cast::<u8>(),
                 pkt.as_mut_ptr().add(hsz + csz),
                 ssz,
             );
@@ -518,7 +518,7 @@ mod tests {
                 ts_end_va: 0xffff_fc20_0090_0008,
                 qid: 32,
                 context_id: 6,
-                kick_ts: (kc as u64) + 1,
+                kick_ts: u64::from(kc) + 1,
                 kick_count: kc,
                 stamp_val: (kc + 1) * 0x100,
                 num_clusters: 2,
@@ -533,9 +533,9 @@ mod tests {
                 d[0xf68], d[0xf69], d[0xf6a], d[0xf6b], d[0xf6c], d[0xf6d], d[0xf6e], d[0xf6f],
             ]);
             let ord = u32::from_le_bytes([d[0xf70], d[0xf71], d[0xf72], d[0xf73]]);
-            assert_eq!(sub_seq, exp_ord as u64);
+            assert_eq!(sub_seq, u64::from(exp_ord));
             assert_eq!(pred, exp_pred);
-            assert_eq!(curr, exp_curr as u64);
+            assert_eq!(curr, u64::from(exp_curr));
             assert_eq!(ord, exp_ord);
         }
         let margs = cmd::SksmComputeArgs {
@@ -834,7 +834,11 @@ mod tests {
         let mut prog: uapi::drm_aurora_queue_progress = Default::default();
         let mut vm_st: uapi::drm_aurora_vm_status_page = Default::default();
         let slot = kernel::sync::Arc::pin_init(
-            fence::StampSlot::new(7, &mut prog as *mut _, &mut vm_st as *mut _),
+            fence::StampSlot::new(
+                7,
+                core::ptr::from_mut(&mut prog),
+                core::ptr::from_mut(&mut vm_st),
+            ),
             GFP_KERNEL,
         )
         .unwrap();
@@ -893,7 +897,7 @@ mod tests {
         // SAFETY: POD UAPI header copied into byte array.
         unsafe {
             core::ptr::copy_nonoverlapping(
-                (&bad_type as *const uapi::drm_aurora_pkt_hdr).cast::<u8>(),
+                core::ptr::from_ref::<uapi::drm_aurora_pkt_hdr>(&bad_type).cast::<u8>(),
                 raw.as_mut_ptr(),
                 8,
             );
@@ -909,7 +913,7 @@ mod tests {
         // SAFETY: POD UAPI header copied into byte array.
         unsafe {
             core::ptr::copy_nonoverlapping(
-                (&trunc_cl as *const uapi::drm_aurora_pkt_hdr).cast::<u8>(),
+                core::ptr::from_ref::<uapi::drm_aurora_pkt_hdr>(&trunc_cl).cast::<u8>(),
                 raw.as_mut_ptr(),
                 8,
             );
@@ -925,7 +929,7 @@ mod tests {
         // SAFETY: POD UAPI header copied into byte array.
         unsafe {
             core::ptr::copy_nonoverlapping(
-                (&nop as *const uapi::drm_aurora_pkt_hdr).cast::<u8>(),
+                core::ptr::from_ref::<uapi::drm_aurora_pkt_hdr>(&nop).cast::<u8>(),
                 raw.as_mut_ptr(),
                 8,
             );
@@ -952,12 +956,12 @@ mod tests {
         // SAFETY: POD structs copied into sufficiently sized stack buffer (`hsz + rsz <= 512`).
         unsafe {
             core::ptr::copy_nonoverlapping(
-                (&rhdr as *const uapi::drm_aurora_pkt_hdr).cast::<u8>(),
+                core::ptr::from_ref::<uapi::drm_aurora_pkt_hdr>(&rhdr).cast::<u8>(),
                 rbuf.as_mut_ptr(),
                 hsz,
             );
             core::ptr::copy_nonoverlapping(
-                (&bad_r as *const uapi::drm_aurora_pkt_render).cast::<u8>(),
+                core::ptr::from_ref::<uapi::drm_aurora_pkt_render>(&bad_r).cast::<u8>(),
                 rbuf.as_mut_ptr().add(hsz),
                 rsz,
             );
@@ -975,7 +979,7 @@ mod tests {
         // SAFETY: POD struct copied into `rbuf[hsz..hsz + rsz]`.
         unsafe {
             core::ptr::copy_nonoverlapping(
-                (&bad_msaa as *const uapi::drm_aurora_pkt_render).cast::<u8>(),
+                core::ptr::from_ref::<uapi::drm_aurora_pkt_render>(&bad_msaa).cast::<u8>(),
                 rbuf.as_mut_ptr().add(hsz),
                 rsz,
             );
@@ -2060,7 +2064,7 @@ mod tests {
                 (2usize, 0x100 * M5_SEGMENTS, 0x100u64),
                 (4, kind * 0x300 + 0x680, 0x40),
                 (5, kind * 0x5c0, 0x40),
-                (6, ((pages + 0x17ff) / 0x1800 + 1) * 8 * M5_SEGMENTS, 0x80),
+                (6, (pages.div_ceil(0x1800) + 1) * 8 * M5_SEGMENTS, 0x80),
                 (7, 0x80, 0x40),
             ];
             let gtp = m5.gtp_va(0, true);
@@ -2258,7 +2262,7 @@ mod tests {
         // SAFETY: `T` is a plain-old-data UAPI struct and `off + n <= buf.len()`.
         unsafe {
             core::ptr::copy_nonoverlapping(
-                (value as *const T).cast::<u8>(),
+                core::ptr::from_ref::<T>(value).cast::<u8>(),
                 buf.as_mut_ptr().add(off),
                 n,
             );
@@ -2297,8 +2301,7 @@ mod tests {
         let csz = core::mem::size_of::<uapi::drm_aurora_pkt_compute>();
         let ssz = core::mem::size_of::<uapi::drm_aurora_sub_hdr>();
         let rsz = core::mem::size_of::<uapi::drm_aurora_sub_resources>();
-        let psz = core::mem::size_of::<uapi::drm_aurora_compute_program>();
-        let sub_bytes = ssz + rsz + progs.len() * psz;
+        let sub_bytes = ssz + rsz + core::mem::size_of_val(progs);
         let total = hsz + csz + sub_bytes;
         buf[..total].fill(0);
         let hdr = uapi::drm_aurora_pkt_hdr {
@@ -2363,6 +2366,7 @@ mod tests {
          * pool_budget.rs, pool.rs built unmodified for the host, J714 render_pool) on the same
          * inputs: (minimum, ideal, blocks, resource flags, pressure, resource policy). */
         let policy = j714s_policy();
+        #[allow(clippy::type_complexity)]
         let cases: [(&[[u32; 6]], u8, u64, u64, usize, u64, u32, u64); 6] = [
             (
                 &[[0, 0, 0, 0, 0, 64]],
@@ -2532,8 +2536,11 @@ mod tests {
         assert_eq!(ring::decode_packet(&buf[..n], None).err(), Some(EOPNOTSUPP));
 
         /* Header and payload validation. */
-        let bad_edits: [&dyn Fn(&mut uapi::drm_aurora_sub_hdr, &mut uapi::drm_aurora_sub_resources);
-            8] = [
+        #[allow(clippy::type_complexity)]
+        let bad_edits: [&dyn Fn(
+            &mut uapi::drm_aurora_sub_hdr,
+            &mut uapi::drm_aurora_sub_resources,
+        ); 8] = [
             &|h, _| h.count = 1,
             &|_, r| r.program_count = 1,
             &|_, r| r.sma_units = 1,

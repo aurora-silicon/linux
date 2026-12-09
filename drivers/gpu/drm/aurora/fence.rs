@@ -416,7 +416,7 @@ impl StampSlot {
             if delta == 0 || delta >= 0x0080_0000 {
                 return 0;
             }
-            g.retired_stamp = g.retired_stamp.wrapping_add(delta as u64);
+            g.retired_stamp = g.retired_stamp.wrapping_add(u64::from(delta));
             let retired_val = g.retired_stamp;
             let prog = g.progress_ptr;
 
@@ -493,7 +493,7 @@ impl StampSlot {
             fence.signal();
         }
         if retired != 0 {
-            completions_total.fetch_add(retired as u64, Ordering::Relaxed);
+            completions_total.fetch_add(u64::from(retired), Ordering::Relaxed);
         }
         retired
     }

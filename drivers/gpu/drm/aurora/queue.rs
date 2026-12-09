@@ -106,6 +106,9 @@ struct GrownPool {
 
 /// Rolls back a pushed completion stamp if the submission fails before its work is published
 /// to firmware, so the entry never retires as a success for work that did not run.
+/// One KICK out-sync: the syncobj, its type, the timeline point and a preallocated chain node.
+type OutSync = (SyncObj, u32, u64, Option<FenceChain>);
+
 struct StampRollback<'a> {
     slot: &'a StampSlot,
     stamp: u64,
@@ -368,7 +371,7 @@ pub(crate) struct SksmComputeLayout {
 
 impl SksmComputeLayout {
     pub(crate) fn new(is_m5: bool, qid: u32) -> Self {
-        let slot = (qid as u64) & 31;
+        let slot = u64::from(qid) & 31;
         let (ctrl_base, user_base) = if is_m5 {
             /* M5: control rings in canonical arena [0x80_0400_0000..0x80_8400_0000) above Mesa's
              * [0x60..0x80] RO shadow; GPU-visible runtime & USC pool in [0x11_0400_0000..0x11_8400_0000). */
@@ -507,7 +510,7 @@ pub(crate) struct SksmRenderLayout {
 
 impl SksmRenderLayout {
     pub(crate) fn new(is_m5: bool, pair_idx: u32) -> Self {
-        let slot = (pair_idx as u64) & 31;
+        let slot = u64::from(pair_idx) & 31;
         /* Compact-window layout inside [0x10_0200_0000 .. 0x10_4200_0000) (32 x 32 MiB slices,
          * cleanly inside Mesa's reserved [0x10_0200_0000 .. 0x10_8000_0000) G17P arena and
          * M5 [0x10_0000_0000 .. 0x11_0000_0000) compact_range, clear of G17P VDM alias heap). */
@@ -2880,9 +2883,7 @@ impl Queue {
         } else {
             req_ring_bytes
         };
-        if ring_bytes < MIN_RING_BYTES
-            || ring_bytes > MAX_RING_BYTES
-            || !ring_bytes.is_power_of_two()
+        if !(MIN_RING_BYTES..=MAX_RING_BYTES).contains(&ring_bytes) || !ring_bytes.is_power_of_two()
         {
             return Err(EINVAL);
         }
@@ -3130,10 +3131,9 @@ impl Queue {
             }
         }
 
-        let mut stack_out: [Option<(SyncObj, u32, u64, Option<FenceChain>)>; 4] =
-            [const { None }; 4];
+        let mut stack_out: [Option<OutSync>; 4] = [const { None }; 4];
         let mut stack_out_len = 0usize;
-        let mut heap_out: KVec<(SyncObj, u32, u64, Option<FenceChain>)> = KVec::new();
+        let mut heap_out: KVec<OutSync> = KVec::new();
         if out_syncs.len() > stack_out.len() {
             heap_out.reserve(out_syncs.len() - stack_out.len(), GFP_KERNEL)?;
         }
@@ -3215,6 +3215,7 @@ impl Queue {
             return Err(EINVAL);
         }
 
+        // SAFETY: the ring BO's vmap covers `DRM_AURORA_RING_DATA_OFFSET + ring_bytes` bytes.
         let ring_data_ptr = unsafe {
             g.ring_vmap_ptr
                 .add(uapi::DRM_AURORA_RING_DATA_OFFSET as usize)
@@ -4308,7 +4309,7 @@ impl Queue {
                     self.num_clusters,
                     self.spec.gpu_gen,
                 );
-                let pipe: &mut crate::fw::ClassicRenderPipe = &mut *st.pipe;
+                let pipe: &mut crate::fw::ClassicRenderPipe = &mut st.pipe;
                 if reset_changed {
                     pipe.slot_target = [0; CLASSIC_RENDER_SLOTS];
                 }
@@ -5050,7 +5051,7 @@ impl Queue {
                 sr.descriptors.clean_range_nodsb(desc_off + 0x4000, 0x3000);
 
                 /* Write QueueConfig & Announce/Notification records before item publication */
-                let prev_seed = prev_ts | ((pass_seq.wrapping_sub(1) as u64) << 40);
+                let prev_seed = prev_ts | (u64::from(pass_seq.wrapping_sub(1)) << 40);
                 // SAFETY: `rec_off + 0x1000 <= records.size`.
                 unsafe {
                     let rbase = sr.records.cpu.add(rec_off);
@@ -5647,7 +5648,7 @@ impl PinnedDrop for Queue {
                             /* Release timed out: keep VM/ASID pinned (user BOs go to the scratch page
                              * once userspace has released the VM and no queue uses it). */
                             let kill_cookie =
-                                ((self.qid as u64) + 1) | (sc.submitted.wrapping_add(1) << 16);
+                                (u64::from(self.qid) + 1) | (sc.submitted.wrapping_add(1) << 16);
                             let _ = self.fw.sksm_context_kill(sc.ctx_state.gpu_va, kill_cookie);
                             self.fw.log_sksm_quarantine(
                                 "compute",
@@ -5676,7 +5677,7 @@ impl PinnedDrop for Queue {
                     /* Ask firmware to stop this undrained compute context before quarantining
                      * so abandoned queues do not accumulate live scheduler state on RTKit. */
                     let kill_cookie =
-                        ((self.qid as u64) + 1) | (sc.submitted.wrapping_add(1) << 16);
+                        (u64::from(self.qid) + 1) | (sc.submitted.wrapping_add(1) << 16);
                     let _ = self.fw.sksm_context_kill(sc.ctx_state.gpu_va, kill_cookie);
                     /* Keep VM/ASID pinned (user BOs go to the scratch page once userspace has
                      * released the VM and no queue uses it) so firmware never triggers an
@@ -5765,7 +5766,7 @@ impl PinnedDrop for Queue {
                             self.fw.return_sksm_render_graph(slot_id, Some(sr));
                         } else {
                             /* Release timed out: ask firmware to stop context and quarantine until reclaimed. */
-                            let kill_cookie = ((sr.fs_qid as u64) + 1)
+                            let kill_cookie = (u64::from(sr.fs_qid) + 1)
                                 | (sr.submitted.wrapping_add(1) << 16)
                                 | (1u64 << 63);
                             let _ = self.fw.sksm_context_kill(sr.ctx_state.gpu_va, kill_cookie);
@@ -5793,7 +5794,7 @@ impl PinnedDrop for Queue {
                     }
                 } else if self.fw.is_healthy() {
                     /* Issue ContextKill on undrained SKSM render context and quarantine until reclaimed. */
-                    let kill_cookie = ((sr.fs_qid as u64) + 1)
+                    let kill_cookie = (u64::from(sr.fs_qid) + 1)
                         | (sr.submitted.wrapping_add(1) << 16)
                         | (1u64 << 63);
                     let _ = self.fw.sksm_context_kill(sr.ctx_state.gpu_va, kill_cookie);

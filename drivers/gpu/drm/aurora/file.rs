@@ -249,7 +249,7 @@ impl AuroraFile {
             .fill_device_info(reg.spec, reg.fw.fw_version(), args);
         if reg.compute_policy.is_some() {
             args.feat_compat |=
-                uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_RESOURCES as u64;
+                u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_RESOURCES);
         }
         Ok(0)
     }
@@ -283,7 +283,7 @@ impl AuroraFile {
         /* The VM holds this claim (and its ASID) until it is freed. */
         let claim = file.inner().quota.claim(QuotaKind::Vm)?;
         let vm_id = reg.next_vm_id.fetch_add(1, Ordering::Relaxed);
-        let raw_file = (file as *const drm::File<Self>) as *mut bindings::drm_file;
+        let raw_file = core::ptr::from_ref::<drm::File<Self>>(file) as *mut bindings::drm_file;
         let vm = Vm::new(
             dev,
             reg.raw_dev,
@@ -670,7 +670,7 @@ impl AuroraFile {
         let claim = file.inner().quota.claim(QuotaKind::Queue)?;
         let vm = file.inner().find_vm(args.vm_id)?;
         let queue_id = reg.next_queue_id.fetch_add(1, Ordering::Relaxed);
-        let raw_file = (file as *const drm::File<Self>) as *mut bindings::drm_file;
+        let raw_file = core::ptr::from_ref::<drm::File<Self>>(file) as *mut bindings::drm_file;
         let q = Queue::new(
             dev,
             raw_file,
