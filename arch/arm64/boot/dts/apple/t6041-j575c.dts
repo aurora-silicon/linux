@@ -2309,3 +2309,57 @@
 #include "t604x-usb4-typec.dtsi"
 #include "t6040-usb4-routers.dtsi"
 #include "t6041-j575c-usb4-port3.dtsi"
+
+/*
+ * TEST ONLY (not for merge): enable USB4 router 3 (the fourth back port)
+ * the way t6040-usb4-routers.dtsi enables router 2. The ADT dart-acio3
+ * vm-base equals dart-acio2's.
+ */
+&ps_atc3_cio {
+	status = "okay";
+};
+
+&ps_atc3_pcie {
+	status = "okay";
+};
+
+&ps_atc3_cio_pcie {
+	status = "okay";
+};
+
+&ps_atc3_cio_usb {
+	status = "okay";
+};
+
+&usb4_3_mbox {
+	status = "okay";
+};
+
+&usb4_3_acio {
+	status = "okay";
+};
+
+&usb4_3_dart {
+	power-domains = <&ps_atc3_cio>;
+	apple,dma-range = <0x100 0x4000 0x0 0xffff0000>;
+	status = "okay";
+};
+
+&usb4_3_nhi {
+	status = "okay";
+};
+
+&usb4_3_acio_tbt {
+	remote-endpoint = <&typec3_con_tbt>;
+};
+
+&typec3 {
+	ports {
+		port@2 {
+			reg = <2>;
+			typec3_con_tbt: endpoint {
+				remote-endpoint = <&usb4_3_acio_tbt>;
+			};
+		};
+	};
+};
