@@ -846,6 +846,17 @@ static u32 dcpep_cb_zero(struct apple_dcp *dcp)
 	return 0;
 }
 
+/*
+ * H17P presents keep the capture indicator image in their scanout snapshot
+ * (iomfb_scanout_set_indicator_h17p()); older firmware and the H17G method
+ * profile keep it in the indicator's own holder (dcp_indicator_swap_prepare()).
+ */
+static bool dcp_indicator_scanout_held(struct apple_dcp *dcp)
+{
+	return DCP_FW_H17(DCP_FW_VER) &&
+	       dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17G;
+}
+
 static void dcp_report_swap_complete(struct apple_dcp *dcp, u32 id, ktime_t now, bool shown)
 {
 	bool retire = true;
@@ -932,9 +943,9 @@ static void dcp_report_swap_complete(struct apple_dcp *dcp, u32 id, ktime_t now,
 		if (shown)
 			WRITE_ONCE(dcp->iomfb.last_complete, now);
 		dcp_release_retained_framebuffers(dcp, id);
-#if !DCP_FW_H17(DCP_FW_VER)
-		dcp_indicator_swap_complete(dcp);
-#endif
+		/* H17 firmware says whether the swap reached the screen; older firmware cannot. */
+		if (!dcp_indicator_scanout_held(dcp))
+			dcp_indicator_swap_complete(dcp, !DCP_FW_H17(DCP_FW_VER) || shown);
 		dcp_drm_crtc_page_flip(dcp, now);
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
 		if (shown) {
@@ -2518,9 +2529,8 @@ static void dcp_prepare_clear_swap(struct apple_dcp *dcp, void *request)
 		swap->swap.swap_enabled |= BIT(dcp->camera_ind.surf);
 		swap->swap.swap_completed = swap->swap.swap_enabled;
 	}
-#if !DCP_FW_H17(DCP_FW_VER)
-	dcp_indicator_swap_prepare(dcp, NULL);
-#endif
+	if (!dcp_indicator_scanout_held(dcp))
+		dcp_indicator_swap_prepare(dcp, NULL);
 	swap->swap.bg_color = 0xFF000000;
 
 	/*
@@ -3301,9 +3311,8 @@ close_client:
 	}
 
 	kref_put(&poff_cookie->refcount, release_wait_cookie);
-#if !DCP_FW_H17(DCP_FW_VER)
-	dcp_indicator_swap_reset(dcp);
-#endif
+	if (!dcp_indicator_scanout_held(dcp))
+		dcp_indicator_swap_reset(dcp);
 
 	dev_info(dcp->dev, "dcp_poweroff() done\n");
 }
@@ -3430,9 +3439,8 @@ void DCP_FW_NAME(iomfb_sleep)(struct apple_dcp *dcp)
 		dev_warn(dcp->dev, "setDCPPower(0) timeout %u ms\n", 1000);
 
 	kref_put(&cookie->refcount, release_wait_cookie);
-#if !DCP_FW_H17(DCP_FW_VER)
-	dcp_indicator_swap_reset(dcp);
-#endif
+	if (!dcp_indicator_scanout_held(dcp))
+		dcp_indicator_swap_reset(dcp);
 	dev_info(dcp->dev, "dcp_sleep() done\n");
 }
 
@@ -3886,9 +3894,8 @@ static void dcp_swapped(struct apple_dcp *dcp, void *data, void *cookie)
 		if (ret != -ECANCELED)
 			dev_err(dcp->dev, "swap failed! status %u\n", status);
 		dcp_present_failed(dcp);
-#if !DCP_FW_H17(DCP_FW_VER)
-		dcp_indicator_swap_abort(dcp);
-#endif
+		if (!dcp_indicator_scanout_held(dcp))
+			dcp_indicator_swap_abort(dcp);
 		if (dcp_present_retires(dcp)) {
 			dcp_unarm_retained_framebuffers(dcp, swap_id);
 			dcp_drm_crtc_vblank(dcp->crtc);
@@ -3921,9 +3928,8 @@ static void dcp_swap_started(struct apple_dcp *dcp, void *data, void *cookie)
 
 	if (!resp || resp->ret || (dcp_is_ext26(dcp) && !resp->swap_id)) {
 		dcp_present_rejected(dcp);
-#if !DCP_FW_H17(DCP_FW_VER)
-		dcp_indicator_swap_abort(dcp);
-#endif
+		if (!dcp_indicator_scanout_held(dcp))
+			dcp_indicator_swap_abort(dcp);
 		dev_err(dcp->dev, "swap_start was rejected\n");
 		if (dcp_present_retires(dcp))
 			dcp_drm_crtc_vblank(dcp->crtc);
@@ -3931,9 +3937,8 @@ static void dcp_swap_started(struct apple_dcp *dcp, void *data, void *cookie)
 	}
 	if (!dcp_present_begin(dcp, resp->swap_id)) {
 		dcp_present_rejected(dcp);
-#if !DCP_FW_H17(DCP_FW_VER)
-		dcp_indicator_swap_abort(dcp);
-#endif
+		if (!dcp_indicator_scanout_held(dcp))
+			dcp_indicator_swap_abort(dcp);
 		if (dcp_present_retires(dcp))
 			dcp_drm_crtc_vblank(dcp->crtc);
 		return;
@@ -3993,7 +3998,8 @@ static void do_swap(struct apple_dcp *dcp, void *data, void *cookie)
 	    READ_ONCE(dcp->connector->connected)) {
 		dcp_swap_start(dcp, false, &start_req, dcp_swap_started, NULL);
 	} else {
-		dcp_indicator_swap_abort(dcp);
+		if (!dcp_indicator_scanout_held(dcp))
+			dcp_indicator_swap_abort(dcp);
 		dcp_drm_crtc_vblank(dcp->crtc);
 	}
 #else
@@ -4032,9 +4038,8 @@ static void do_swap(struct apple_dcp *dcp, void *data, void *cookie)
 #endif
 		dcp_swap_start(dcp, false, &start_req, dcp_swap_started, NULL);
 	} else {
-#if !DCP_FW_H17(DCP_FW_VER)
-		dcp_indicator_swap_abort(dcp);
-#endif
+		if (!dcp_indicator_scanout_held(dcp))
+			dcp_indicator_swap_abort(dcp);
 		dcp_drm_crtc_vblank(dcp->crtc);
 	}
 #endif
@@ -5146,8 +5151,7 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 	/* One reference goes to the swap's holder, this one covers the fill below. */
 	if (ind)
 		drm_framebuffer_get(&ind->fb);
-#if DCP_FW_H17(DCP_FW_VER)
-	{
+	if (dcp_indicator_scanout_held(dcp)) {
 		bool was_shown;
 
 		if (!iomfb_scanout_set_indicator_h17p(dcp, ind, &was_shown)) {
@@ -5155,10 +5159,9 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 			ind = NULL;
 		}
 		ind_clear = dcp_ind_slot_clears(ind, was_shown);
+	} else {
+		ind_clear = dcp_indicator_swap_prepare(dcp, ind);
 	}
-#else
-	ind_clear = dcp_indicator_swap_prepare(dcp, ind);
-#endif
 	if (ind) {
 		l = dcp->camera_ind.surf;
 		req->swap.swap_enabled |= BIT(l);
@@ -5650,7 +5653,6 @@ void DCP_FW_NAME(iomfb_shutdown)(struct apple_dcp *dcp)
 	else
 		dev_warn(dcp->dev, "shutdown scanout stop was not confirmed\n");
 	kref_put(&cookie->refcount, release_wait_cookie);
-#if !DCP_FW_H17(DCP_FW_VER)
-	dcp_indicator_swap_reset(dcp);
-#endif
+	if (!dcp_indicator_scanout_held(dcp))
+		dcp_indicator_swap_reset(dcp);
 }

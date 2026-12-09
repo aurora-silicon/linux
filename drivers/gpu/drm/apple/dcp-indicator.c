@@ -88,11 +88,6 @@ int dcp_indicator_probe(struct apple_dcp *dcp)
 	if (of_property_read_u32(dcp->dev->of_node, "apple,camera-indicator-surface", &surf))
 		return 0;
 	ci->described = true;
-	/* The swap_done hook that confirms the indicator is on the non-H17G presents only. */
-	if (dcp_camera_indicator_unsupported(&dcp->hw)) {
-		dev_warn(dcp->dev, "no camera indicator: this DCP profile has no swap_done hook\n");
-		return 0;
-	}
 	/* find_last_bit is the bitmap size when no userspace slot is enabled. */
 	if (surf >= SWAP_SURFACES || (top_surf != SWAP_SURFACES && surf <= top_surf))
 		return dev_err_probe(dcp->dev, -EINVAL,
@@ -354,7 +349,8 @@ static void dcp_indicator_presented(struct apple_dcp *dcp, struct dcp_indicator_
 }
 
 /*
- * Non-H17 swaps: the swap about to be submitted carries @frame (the
+ * Swaps without an H17P scanout snapshot (older firmware, H17G): the swap
+ * about to be submitted carries @frame (the
  * reference moves to the slot). Returns true when the swap must enable the
  * slot as a null surface to take the old image off the panel.
  */
@@ -378,8 +374,12 @@ bool dcp_indicator_swap_prepare(struct apple_dcp *dcp, struct dcp_indicator_fram
 	return clears;
 }
 
-/* Non-H17: the swap completed; its image (or none) is now the panel's. */
-void dcp_indicator_swap_complete(struct apple_dcp *dcp)
+/*
+ * The swap completed; its image (or none) is now the panel's. @displayed: the
+ * firmware reported it on screen (H17G), or cannot say (older firmware, whose
+ * completions are presents). Only a displayed present confirms.
+ */
+void dcp_indicator_swap_complete(struct apple_dcp *dcp, bool displayed)
 {
 	struct dcp_camera_indicator *ci = &dcp->camera_ind;
 	struct dcp_indicator_frame *old, *shown;
@@ -393,12 +393,13 @@ void dcp_indicator_swap_complete(struct apple_dcp *dcp)
 	ci->pending = NULL;
 	shown = dcp_indicator_frame_get(ci->presented);
 	spin_unlock_irqrestore(&ci->lock, flags);
-	dcp_indicator_presented(dcp, shown);
+	if (displayed)
+		dcp_indicator_presented(dcp, shown);
 	dcp_indicator_frame_put(shown);
 	dcp_indicator_frame_put(old);
 }
 
-/* Non-H17: a rejected or timed-out swap leaves the panel as it was. */
+/* No snapshot: a rejected or timed-out swap leaves the panel as it was. */
 void dcp_indicator_swap_abort(struct apple_dcp *dcp)
 {
 	struct dcp_camera_indicator *ci = &dcp->camera_ind;
@@ -414,7 +415,7 @@ void dcp_indicator_swap_abort(struct apple_dcp *dcp)
 	dcp_indicator_frame_put(old);
 }
 
-/* Non-H17: power-off, sleep, shutdown: nothing is on the panel any more. */
+/* No snapshot: power-off, sleep, shutdown: nothing is on the panel any more. */
 void dcp_indicator_swap_reset(struct apple_dcp *dcp)
 {
 	struct dcp_camera_indicator *ci = &dcp->camera_ind;
@@ -564,10 +565,12 @@ static const struct capture_privacy_provider_ops dcp_cp_ops = {
 };
 
 /*
- * From the DRM bind, once the CRTC exists. A display the DT wires capture
- * devices to registers even when it cannot report presents (H17G, the M4
- * desktop backend): strict mode then refuses those captures for that
- * reason, instead of for a missing display.
+ * From the DRM bind, once the CRTC exists. Every DCP profile reports its
+ * presents (H17P from the scanout snapshot, H17G and older firmware from the
+ * swap completion). A display that cannot (the M4 desktop backend, which has
+ * no built-in panel and no capture device next to it) still registers when
+ * the DT wires capture devices to it, so strict mode refuses those captures
+ * for that reason instead of for a missing display.
  */
 void dcp_indicator_bind(struct apple_dcp *dcp)
 {
