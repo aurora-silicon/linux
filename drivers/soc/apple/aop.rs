@@ -128,6 +128,9 @@ const EPIC_TYPE_NOTIFY: u32 = 0;
 const EPIC_CATEGORY_REPORT: u8 = 0x00;
 const EPIC_CATEGORY_NOTIFY: u8 = 0x10;
 const EPIC_CATEGORY_REPLY: u8 = 0x20;
+/// Set in the subtype of a reply that answers with the request's own subtype:
+/// the reply to 0x22 is 0xa2.
+const EPIC_SUBTYPE_REPLY_BIT: u16 = 0x80;
 const EPIC_SUBTYPE_STD_SERVICE: u16 = 0xc0;
 const EPIC_SUBTYPE_FAKEHID_REPORT: u16 = 0xc4;
 /// The T8132 firmware sends its gyroscope and accelerometer samples with
@@ -494,6 +497,10 @@ struct AFKEndpoint {
     rxbuf: Option<AFKRingBuffer>,
     seq: u16,
     calls: [Option<CallSlot>; AOP_MAX_CALLS],
+    /// For each slot in `calls`, the subtype its call's own reply carries
+    /// (the request's subtype with [`EPIC_SUBTYPE_REPLY_BIT`] set), besides
+    /// the generic return codes. None on version 4 firmware.
+    reply_subtypes: [Option<u16>; AOP_MAX_CALLS],
     /// Messages this endpoint could not handle, for throttling their logging.
     dropped: u32,
 }
@@ -508,6 +515,7 @@ impl AFKEndpoint {
             rxbuf: None,
             seq: 0,
             calls: [const { None }; AOP_MAX_CALLS],
+            reply_subtypes: [None; AOP_MAX_CALLS],
             dropped: 0,
         }
     }
@@ -855,11 +863,17 @@ impl AFKEndpoint {
             // A report nobody listens for.
             return Err(ENOENT);
         } else if ehdr.category == EPIC_CATEGORY_REPLY {
+            // A reply in its call's own subtype names that call by its tag.
+            let own_reply = (ehdr.tag as usize)
+                .checked_sub(1)
+                .filter(|&slot| slot < self.calls.len() && self.calls[slot].is_some())
+                .is_some_and(|slot| self.reply_subtypes[slot] == Some(subtype));
             if subtype == EPIC_SUBTYPE_RETCODE_PAYLOAD
                 || subtype == EPIC_SUBTYPE_RETCODE
                 || subtype == EPIC_SUBTYPE_STRING
                 || subtype == EPIC_SUBTYPE_CLIENT_OPEN_REPLY
                 || subtype == EPIC_SUBTYPE_CLIENT_CLOSE_REPLY
+                || own_reply
             {
                 if data.len() < mem::size_of::<u32>() {
                     return Err(EMSGSIZE);
@@ -1013,6 +1027,11 @@ impl AFKEndpoint {
             );
             return Err(EIO);
         };
+        // Besides the generic return codes, a service may answer with the
+        // request's own subtype and bit 7 set (the voice trigger's start,
+        // 0x23, with 0xa3; its configure command, 0x22, with 0xa2). The
+        // version 4 firmware echoes no tag to match such a reply by.
+        self.reply_subtypes[slot] = (!client.epic_v4).then_some(subtype | EPIC_SUBTYPE_REPLY_BIT);
         let call = Arc::pin_init(FutureValue::pin_init(), GFP_KERNEL)?;
         let tag = (slot + 1) as u16;
         let hdr_v2 = EPICHeader {
