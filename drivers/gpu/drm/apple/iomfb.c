@@ -5914,12 +5914,18 @@ static void dcp_hdr_metadata_sync(struct apple_dcp *dcp, struct drm_crtc *crtc,
  * timing of the connected display (dcp_color_request.no_dsc), and offers a
  * timing only when one of its SDR elements is not on it. Over HDMI at
  * 2560x1600@165 that keeps the timing on 8-bit RGB, where 10-bit RGB needs
- * DSC; no link rate, lane count or port type is assumed.
+ * DSC; no link rate or lane count is assumed.  The fixed HDMI port is left
+ * out (dcp_unclocked_refuses_dsc()).
  */
 static bool dcp_ext_unclocked(struct apple_dcp *dcp)
 {
-	return !dcp->num_firmware_clocks && dcp->hw.external_processor &&
-	       of_device_is_compatible(dcp->dev->of_node, "apple,t6050-dcpext");
+	return dcp_unclocked_refuses_dsc(!dcp->num_firmware_clocks &&
+					 dcp->hw.external_processor &&
+					 of_device_is_compatible(dcp->dev->of_node,
+								 "apple,t6050-dcpext"),
+					 dcp->fixed_connector_type ==
+						DRM_MODE_CONNECTOR_HDMIA,
+					 dcp->active_typec_route);
 }
 
 static void dcp_crtc_color_request(struct apple_dcp *dcp, struct drm_crtc *crtc,
