@@ -85,6 +85,7 @@ BINDINGS = [
      G16S_B),
     ('hw/t6040.rs', '"Apple GFX 25G83 for T6040 (normalized loaded image, third alternate J616s fill)"', '25G83',
      G16S_B),
+    ('hw/t6040.rs', '"Apple GFX 26B123 for T6040 (build b000, iBoot-filled ranges zeroed)"', '26B123', G16S_B),
     ('hw/t6040.rs', '"Apple GFX 26B123 for T6040 (normalized loaded image)"', '26B123', G16S_B),
     ('hw/t6041.rs', '"Apple GFX 26B123 for T6041 (build b000, iBoot-filled ranges zeroed)"', '26B123', G16C_B),
     ('hw/t6041.rs', '"Apple GFX 26B123 for T6041 (normalized loaded image)"', '26B123', G16C_B),
