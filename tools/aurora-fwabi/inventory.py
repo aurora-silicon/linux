@@ -120,8 +120,8 @@ RULES = [
      'COMPUTED', f'{OWNER}: add the release to isp-fw-facts.json (its camera driver\'s set-file-load size)', 'ipsw'),
     ('GPU firmware 27.2 register tables', 'linux', r'drivers/gpu/drm/asahi/hw/t\w+\.rs$',
      r'const (REGISTERS_V27_2\w*): &\[RegisterV27_2\]',
-     'COMPUTED', f'{OWNER}: SGX-relative slots bound by gpu-regslot-check.py; the SoC windows (Physical) '
-     'are still hand-placed (physical-slot stage next)', 'ipsw'),
+     'COMPUTED', f'{OWNER}: SGX-relative, physical and host-placed SGX slots bound by '
+     'gpu-regslot-check.py; slot 0 on G13G/G14G and the active MCC set come from the ADT at boot (live)', 'ipsw'),
     ('PMP SRAM keep windows', 'linux', r'drivers/soc/apple/pmp\.rs$',
      r'(sram_backup)\s*:',
      'COMPUTED', f'{OWNER}: pmp stage (__DATA window per image); generator not written', 'ipsw'),
