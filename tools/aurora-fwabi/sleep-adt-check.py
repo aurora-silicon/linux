@@ -136,11 +136,12 @@ def from_adt(paths, build, root):
         adt = Path(p).read_bytes()
         try:
             board = board_name(adt)
-        except (ValueError, KeyError, struct.error, UnicodeDecodeError):
-            board = None
+        except (ValueError, KeyError, struct.error):
+            print(f'SKIP {p}: no target-type')
+            continue
         try:
             compat, lists = ps_lists(adt)
-        except (ValueError, KeyError, struct.error, UnicodeDecodeError) as e:
+        except (ValueError, KeyError, struct.error) as e:
             why = f'does not parse: {e}'
         else:
             why = None if compat in socs else f'{compat} has no binding'

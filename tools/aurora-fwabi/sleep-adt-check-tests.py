@@ -10,12 +10,15 @@ the check on a copy with one change and must fail: a word dropped from a
 header list, a header word repeated, a word dropped from a board's ADT list,
 and a bound board whose ADT names another PMGR. The control also regenerates
 into a copy: a payload of an unbound SoC is skipped, and a payload of a board
-already in the data that no longer parses fails without writing.
+already in the data that no longer parses fails without writing; a payload
+of an unbound SoC or without a target-type is reported as SKIP.
 
 Usage: tools/aurora-fwabi/sleep-adt-check-tests.py [--mutation NAME]
 """
 import argparse
+import contextlib
 import importlib.util
+import io
 import json
 import re
 import shutil
@@ -75,8 +78,15 @@ def regenerate():
                                   ('ps-regs', struct.pack('<3I', 0, 0, 1))]))
     broken = payload('J804', node([('name', b'pmgr-child\0'), ('compatible', b'pmgr2,t8152\0'),
                                    ('devices', b'\0' * 47)]))
-    assert chk.from_adt([other], 'TEST', tmp) == 0
-    assert (tmp / chk.DATA).read_text() == before, 'an unbound SoC was written'
+    nameless = tmp / 'nameless.bin'
+    nameless.write_bytes(node([('name', b'device-tree\0')], [node([('name', b'arm-io\0')], [
+        node([('name', b'pmgr\0'), ('compatible', b'pmgr1,t6030\0'), ('ps-regs', struct.pack('<3I', 0, 0, 1))])])]))
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        assert chk.from_adt([other, str(nameless)], 'TEST', tmp) == 0
+    assert f'SKIP {other}: pmgr1,t9999 has no binding' in out.getvalue(), out.getvalue()
+    assert f'SKIP {nameless}: no target-type' in out.getvalue(), out.getvalue()
+    assert (tmp / chk.DATA).read_text() == before, 'an unbound SoC or a nameless board was written'
     assert chk.from_adt([broken], 'TEST', tmp) == 1, 'a known board that no longer parses was skipped'
     assert (tmp / chk.DATA).read_text() == before, 'the data was written despite a stale board'
 
