@@ -60,6 +60,31 @@ BINDINGS = [
     ('g16/fw/initdata.rs', 'G15S_26B123', 'layout-version', '26B123', 'G15S', 'word'),
     # M4 (G16G, T8132, struct model): the root version word of the 27.2 InitData layout.
     ('g16/fw/initdata.rs', 'V26B123', 'layout-version', '26B123', 'G16G', 'word'),
+    # 26.6 (25G76; 25G83 is the same interface): the T8132 layout J713 ran on 26.6.2.
+    ('g16/fw/initdata.rs', 'V25G83', 'layout-version', '25G76', 'G16G', 'word'),
+    # 26.6 (25G76; 25G83 is the same interface): J813 G17G, J700 G17P (RootProfile::J700G17P) and the
+    # M4 Pro/Max G16X interface version (g17/fw/initdata.rs, v25g83).
+    ('g17/fw/m5/initdata.rs', 'ABI_ALLOCATION_SIZES_25G76', 'array', '25G76', 'G17G', 'sizes'),
+    ('g18/fw/initdata.rs', 'KEXT_ALLOCATION_SIZES_25G76', 'array', '25G76', 'G17G', 'sizes'),
+    ('m5/initdata.rs', 'KEXT_ALLOCATION_SIZES_25G76', 'array', '25G76', 'G17G', 'sizes'),
+    ('g17/fw/m5/initdata.rs', 'INITDATA_VERSION_WORD', 'u64', '25G76', 'G17P', 'word'),
+    ('g18/fw/initdata.rs', 'INITDATA_VERSION_WORD', 'u64', '25G76', 'G17P', 'word'),
+    ('m5/initdata.rs', 'INITDATA_VERSION_WORD', 'u64', '25G76', 'G17P', 'word'),
+    ('g17/fw/m5/initdata.rs', 'MAIN_SECONDARY_KIND_VALUE', 'u32', '25G76', 'G17P', 'kind'),
+    ('g18/fw/initdata.rs', 'MAIN_SECONDARY_KIND_VALUE', 'u32', '25G76', 'G17P', 'kind'),
+    ('m5/initdata.rs', 'MAIN_SECONDARY_KIND_VALUE', 'u32', '25G76', 'G17P', 'kind'),
+    ('g17/fw/initdata.rs', 'INTERFACE_VERSION', 'u16x4', '25G76', 'G16X', 'word'),
+    # 27.0 (26A428): J873 G18G (the common 26 table) and J714 G17S (the M5 table, G17X facts).
+    ('g17/fw/m5/initdata.rs', 'ABI_ALLOCATION_SIZES_26A428', 'array', '26A428', 'G18G', 'sizes'),
+    ('g18/fw/initdata.rs', 'KEXT_ALLOCATION_SIZES_26A428', 'array', '26A428', 'G18G', 'sizes'),
+    ('m5/initdata.rs', 'KEXT_ALLOCATION_SIZES_26A428', 'array', '26A428', 'G18G', 'sizes'),
+    ('g17/fw/m5/initdata.rs', 'COMMON26_INITDATA_VERSION_WORD', 'u64', '26A428', 'G18G', 'word'),
+    ('g18/fw/initdata.rs', 'G18G_26A428_INITDATA_VERSION_WORD', 'u64', '26A428', 'G18G', 'word'),
+    ('m5/initdata.rs', 'G18G_26A428_INITDATA_VERSION_WORD', 'u64', '26A428', 'G18G', 'word'),
+    ('g18/fw/initdata.rs', 'G18G_26A428_MAIN_SECONDARY_KIND', 'u32', '26A428', 'G18G', 'kind'),
+    ('m5/initdata.rs', 'G18G_26A428_MAIN_SECONDARY_KIND', 'u32', '26A428', 'G18G', 'kind'),
+    ('g17/fw/m5/initdata.rs', 'ABI_ALLOCATION_SIZES_26A428_M5', 'array', '26A428', 'G17X', 'sizes'),
+    ('g17/fw/m5/initdata.rs', 'M5_INITDATA_VERSION_WORD', 'u64', '26A428', 'G17X', 'word'),
 ]
 
 # Known, deliberate differences between a GPU's facts and the table the driver gives it.
@@ -67,6 +92,10 @@ NOTES = {
     ('26B123', 'G17G'): 'runs the common 26B123 table (G18G); its own POLICY is smaller (driver over-allocates)',
     ('26B123', 'G17P'): 'no 27.2 InitData path on main yet; the T8140 27.2 work is linux#5026',
     ('26B123', 'G15C'): 'T6031/T6034 27.2 start not written yet (g16 t6031 LAYOUT has no InitData)',
+    ('25G76', 'G17X'): 'no 26.x M5 path: T6050 shipped with 27.0',
+    ('26A428', 'G16X'): 'the M4 Pro/Max paths are 26.6 (25G83) and 27.2 (26B123); no 27.0 path',
+    ('26A428', 'G17G'): 'the J813 paths are 26.6 (25G76) and 27.2 (26B123, common table); no 27.0 path',
+    ('26A428', 'G17P'): 'the T8140 path is 26.6 (25G76); its 27.2 work is linux#5026',
 }
 
 
