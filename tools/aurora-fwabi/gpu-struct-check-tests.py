@@ -11,7 +11,11 @@ the facts (the primary main mask), a facts store into the zero field, a
 changed root size, a facts store that covers a NOT_BUILT write, a new
 unclassified encoder write, and a driver write made in the wrong role (the
 bundle views on the secondary), a dropped G18G secondary policy pointer and a
-shrunk G18G root size must each fail.
+shrunk G18G root size must each fail. Hardware data and region C: a dropped
+chip-id field, a dropped callee-filled range (G18G relative ladder A), a
+facts store into the zero firmware-state word, a dropped region C counter
+field, a moved G18G perf offset and a new unclassified hardware-data write
+must each fail.
 
 Usage: tools/aurora-fwabi/gpu-struct-check-tests.py [--mutation NAME]
 """
@@ -37,6 +41,15 @@ def drop(facts, key, off, profile='J700G17P'):
     objects(facts, profile)[key] = [f for f in objects(facts, profile)[key] if f[0] != off]
 
 
+def hw(facts, obj, profile='J700G17P'):
+    return next(b for b in facts['builds'] if b['profile'] == profile)['hw_objects'][obj]
+
+
+def hw_drop(facts, obj, off, profile='J700G17P'):
+    h = hw(facts, obj, profile)
+    h['fields'] = [f for f in h['fields'] if f[0] != off]
+
+
 def sub_const(text, name, value):
     new, n = re.subn(r'(const ' + name + r': usize = )0x[0-9a-fA-F_]+;', rf'\g<1>{value};', text)
     assert n == 1, name
@@ -48,11 +61,19 @@ FACT_MUTATIONS = {
     'fact-zero-field': lambda f: objects(f)['root_primary'].append(['0x10', 8]),
     'fact-not-built': lambda f: objects(f)['main_primary'].append(['0x4c0', 4]),
     'fact-g18g-policy': lambda f: drop(f, 'main_secondary', '0x481', 'J873G18G26B123'),
+    'fact-hw-chip': lambda f: hw_drop(f, 'hw_data', '0xe90'),
+    'fact-hw-ref': lambda f: hw(f, 'hw_data', 'J873G18G26B123')['refs'].remove('0x19e4'),
+    'fact-hw-state': lambda f: hw(f, 'hw_data')['fields'].append(['0x2630', 4]),
+    'fact-region-c': lambda f: hw_drop(f, 'region_c', '0xe51'),
 }
 DRIVER_MUTATIONS = {
     'hand-offset': lambda t: sub_const(t, 'ROOT_STATUS_A', '0xa0'),
     'hand-root-size': lambda t: sub_const(t, 'ROOT_SIZE_SECONDARY', '0x0d0'),
     'hand-g18g-root-size': lambda t: sub_const(t, 'G18G_26A428_ROOT_SIZE', '0xc0'),
+    'hand-hw-offset': lambda t: sub_const(t, 'G18G_26A428_HW_PERF_SCALE', '0x1966'),
+    'hand-hw-new-write': lambda t: t.replace('    put_u32(out, HW_CHIP_ID_OFFSET, HW_CHIP_ID_T8140);\n',
+                                             '    put_u32(out, HW_CHIP_ID_OFFSET, HW_CHIP_ID_T8140);\n'
+                                             '    put_u32(out, G17P_SKSM_QID_CONFIG_2708_OFFSET, 0);\n', 1),
     'hand-new-write': lambda t: t.replace('    put_u64(out, MAIN_REPEATED_1, repeated);\n',
                                           '    put_u64(out, MAIN_REPEATED_1, repeated);\n'
                                           '    put_u64(out, MAIN_REPEATED_1 + 0x8, repeated);\n', 1),
@@ -88,6 +109,10 @@ def main():
     assert {b['profile'] for b in facts['builds']} >= {'J700G17P', 'J873G18G26A428', 'J873G18G26B123'}
     assert ('g18/fw/initdata.rs', 'ROOT_ZERO_10') in chk.BINDINGS
     assert ('g18/fw/initdata.rs', 'ROOT_SIZE_SECONDARY') in chk.BINDINGS
+    assert ('g18/fw/initdata.rs', 'G18G_26A428_HW_PERF_ROW_STRIDE') in chk.BINDINGS
+    assert ('g18/fw/initdata.rs', 'HW_PERF_VOLTAGE_DELTA') in chk.BINDINGS
+    assert ('g18/fw/initdata.rs', 'G17P_SKSM_QID_CONFIG_2700_OFFSET') not in chk.BINDINGS  # not built
+    assert all('hw_objects' in b for b in facts['builds']), 'every build carries hardware-data facts'
     print(f'PASS: {len(writes)} classified encoder writes; {len(chk.BINDINGS)} G17P/G18G layout constants bound')
     return 0
 

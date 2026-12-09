@@ -28,6 +28,25 @@ encoders must be in WRITES or NOT_BUILT, so a new driver write cannot go
 unchecked. --list also prints the fields the builder writes that the driver
 does not.
 
+The hardware-data object and region C (facts 'hw_objects': direct stores,
+register-indexed array starts and the offsets the builder hands to a callee
+that fills them) are checked per profile from HW:
+
+  field        a builder field starts at the offset (sum of constants) and the
+               write's width lies wholly inside fields the builder stores to
+               (a ladder moved by whole entries can land on the next entry;
+               the offset tables in the facts do not carry entry counts)
+  inside       the width lies inside builder fields, no field starts there
+  start        the offset is where the builder starts an array, hands the
+               address to a filling callee, or starts a field (per-entry
+               tables and ladders written in loops)
+  unwritten    the driver leaves it zero and the builder never stores to it
+  not_built    the builder does not store it directly (reason given); fails
+               if the facts start to cover it
+
+Every constant a hardware-data encoder (HW_ENCODERS) passes as the offset of a
+put_u16/put_u32/put_u64 must appear in HW.
+
 Usage: tools/aurora-fwabi/gpu-struct-check.py [--facts JSON] [--source FILE] [--list]
 """
 import argparse
@@ -94,15 +113,62 @@ NOT_BUILT = [
     ('main', 'MAIN_PRIMARY_SCALAR_32C', 0, 4, P, J700, 'J700-only scalar measured at handoff; no direct builder store'),
     ('main', 'MAIN_PRIMARY_SCALAR_344', 0, 4, P, J700, 'J700-only scalar measured at handoff; no direct builder store'),
 ]
+HW_ENCODERS = {'encode_hw_data': J700, 'encode_g18g_26a428_hw_data': G18G}
+# (object, constants summed, width, mode, profiles[, reason]): hardware-data object and region C.
+HW = [
+    ('hw_data', ('HW_REGISTER_MAP_OFFSET',), 0x24, 'field', J700),   # first entry: phys, VA, size x2, +0x18, flag
+    ('hw_data', ('HW_REGISTER_MAP_OFFSET',), 8, 'start', G18G),      # 60 entries, filled in a loop
+    ('hw_data', ('HW_CHIP_ID_OFFSET',), 4, 'field', J700),
+    ('hw_data', ('HW_PERF_GROUP_BASES[0]',), 4, 'field', J700),
+    ('hw_data', ('HW_PERF_GROUP_BASES[0]', 'HW_PERF_VOLTAGE_DELTA'), 4, 'field', J700),
+    ('hw_data', ('HW_PERF_GROUP_BASES[0]', 'HW_PERF_MEMORY_VOLTAGE_DELTA'), 4, 'field', J700),
+    ('hw_data', ('HW_PERF_GROUP_BASES[1]',), 4, 'start', J700),
+    ('hw_data', ('HW_PERF_FREQ_LADDER_B',), 4, 'field', J700),
+    ('hw_data', ('HW_PERF_SCALE_LADDER_B',), 4, 'field', J700),
+    ('hw_data', ('HW_PERF_RELATIVE_LADDER_A',), 4, 'start', J700),
+    ('hw_data', ('HW_PERF_RELATIVE_LADDER_B',), 4, 'start', J700),
+    ('hw_data', ('HW_PERF_INDEX_MAP_A',), 4, 'field', J700),
+    ('hw_data', ('HW_PERF_INDEX_MAP_B',), 4, 'field', J700),
+    ('hw_data', ('HW_ACCEPT_CHANNEL_COUNT',), 2, 'inside', J700),     # inside the builder's 8-byte copy at +0x258c
+    ('hw_data', ('HW_ACCEPT_UNASSIGNED_TABLE',), 4, 'field', J700),
+    ('hw_data', ('G17P_KSM_COMPLETION_TABLE_PREFIX_OFFSET',), 4, 'field', J700),
+    ('hw_data', ('G17P_KSM_COMPLETION_TABLE_OFFSET',), 8, 'start', J700),
+    ('hw_data', ('G17P_QOS_RESOURCE_LIVE_OFFSET',), 8, 'field', J700),
+    ('hw_data', ('HW_FIRMWARE_STATE_OFFSET',), 4, 'unwritten', J700),
+    ('hw_data', ('G17P_SKSM_QID_CONFIG_2700_OFFSET',), 8, 'not_built', J700,
+     'a zero u64 over two packed 4-byte builder fields (+0x26fe, +0x2702); the value equals the zero fill'),
+    ('hw_data', ('HW_DATA_TRANSPORT_SELECTOR_OFFSET',), 1, 'not_built', J700,
+     'no direct builder store; the driver writes 0, the measured native value'),
+    ('hw_data', ('G18G_26A428_HW_CHIP_ID_OFFSET',), 4, 'field', G18G),
+    ('hw_data', ('G18G_26A428_HW_PERF_STATE_COUNT',), 4, 'field', G18G),
+    ('hw_data', ('G18G_26A428_HW_2714_OFFSET',), 4, 'field', G18G),
+    ('hw_data', ('G18G_26A428_HW_PERF_FREQUENCY',), 4, 'field', G18G),
+    ('hw_data', ('G18G_26A428_HW_PERF_CORE_VOLTAGE',), 4, 'field', G18G),
+    ('hw_data', ('G18G_26A428_HW_PERF_CORE_VOLTAGE', 'G18G_26A428_HW_PERF_ROW_STRIDE'), 4, 'field', G18G),
+    ('hw_data', ('G18G_26A428_HW_PERF_SRAM_VOLTAGE',), 4, 'field', G18G),
+    ('hw_data', ('G18G_26A428_HW_PERF_SCALE',), 4, 'field', G18G),
+    ('hw_data', ('G18G_26A428_HW_PERF_RELATIVE_A',), 4, 'start', G18G),
+    ('hw_data', ('G18G_26A428_HW_PERF_RELATIVE_B',), 4, 'start', G18G),
+    ('hw_data', ('G18G_26A428_HW_PERF_INDEX_MAP',), 4, 'field', G18G),
+    ('hw_data', ('G18G_26A428_KSM_COMPLETION_TABLE_OFFSET',), 8, 'start', G18G),
+    ('hw_data', ('G18G_26A428_QOS_POINTER_OFFSET',), 8, 'field', G18G),
+    ('region_c', ('REGION_C_GPU_CORE_PWR_ASSERT_COUNTER_OFFSET',), 4, 'field', J700),   # unaligned u32
+    ('region_c', ('REGION_C_REQUIRED_OFFSET',), 1, 'unwritten', J700),
+]
 # The generated-inventory view: (file under drivers/gpu/drm/asahi, symbol) this check proves.
 BINDINGS = sorted({('g18/fw/initdata.rs', w[1]) for w in WRITES + UNWRITTEN} |
-                  {('g18/fw/initdata.rs', s[1]) for s in SIZES})
+                  {('g18/fw/initdata.rs', s[1]) for s in SIZES} |
+                  {('g18/fw/initdata.rs', c) for h in HW if h[3] != 'not_built' for c in h[1] if '[' not in c})
 
 
 def consts(text):
-    """{name: value} of the integer `const NAME: usize = 0x..;` lines."""
-    return {m.group(1): int(m.group(2), 16) for m in
-            re.finditer(r'^\s*(?:pub\(crate\) )?const (\w+): usize = (0x[0-9a-fA-F_]+);', text, re.M)}
+    """{name: value} of the integer `const NAME: usize = 0x..;` lines, and NAME[i] of `[usize; N] = [0x.., ..]`."""
+    out = {m.group(1): int(m.group(2), 16) for m in
+           re.finditer(r'^\s*(?:pub\(crate\) )?const (\w+): usize = (0x[0-9a-fA-F_]+);', text, re.M)}
+    for m in re.finditer(r'^\s*(?:pub\(crate\) )?const (\w+): \[usize; \d+\] = \[([0-9a-fA-Fx_, ]+)\];', text, re.M):
+        for i, v in enumerate(x.strip() for x in m.group(2).split(',') if x.strip()):
+            out[f'{m.group(1)}[{i}]'] = int(v, 0)
+    return out
 
 
 def fn_body(text, name):
@@ -143,6 +209,60 @@ def covered(fields, start, width):
 
 def touched(fields, start, width):
     return any(o < start + width and start < o + z for o, z in fields)
+
+
+def hw_encoder_symbols(text):
+    """{encoder: constants passed as the offset of a put_u16/u32/u64 in that hardware-data encoder}."""
+    out = {}
+    for name in HW_ENCODERS:
+        body = fn_body(text, name)
+        if body is None:
+            raise SystemExit(f'gpu-struct-check: {name} not found in {SOURCE.name}')
+        out[name] = set(re.findall(r'put_u(?:16|32|64)\(\s*out,\s*([A-Z][A-Z0-9_]+)', body))
+    return out
+
+
+def check_hw(text, facts, c, errs):
+    """Check HW against the facts' hw_objects; append to errs."""
+    for build in facts['builds']:
+        prof, where = build['profile'], f'{build["build"]} {build["gpu"]}'
+        hw = build.get('hw_objects')
+        if prof not in ALL or hw is None:
+            continue
+        for o, syms, width, mode, profs, *why in HW:
+            if prof not in profs:
+                continue
+            missing = [x for x in syms if x not in c]
+            if missing:
+                errs.append(f'{", ".join(missing)}: not an integer usize constant in {SOURCE.name}')
+                continue
+            if o not in hw:
+                errs.append(f'facts {where} have no hw object {o}')
+                continue
+            v, name = sum(c[x] for x in syms), ' + '.join(syms)
+            fields = [(int(a, 16), z) for a, z in hw[o]['fields']]
+            starts = ({int(a, 16) for a, _ in hw[o]['arrays']} | {int(a, 16) for a in hw[o]['refs']} |
+                      {a for a, _ in fields})
+            bad = {'field': lambda: not covered(fields, v, width) or v not in {a for a, _ in fields},
+                   'inside': lambda: not covered(fields, v, width),
+                   'start': lambda: v not in starts,
+                   'unwritten': lambda: touched(fields, v, width) or v in starts,
+                   'not_built': lambda: covered(fields, v, width)}[mode]()
+            if bad:
+                errs.append({'field': f'{name} = {v:#x} ({width} bytes) is not a field the {where} builder writes '
+                                      f'in {o} ({prof})',
+                             'inside': f'{name} = {v:#x} ({width} bytes) is not inside fields the {where} builder '
+                                       f'writes in {o} ({prof})',
+                             'start': f'{name} = {v:#x} is not where the {where} builder starts an array, field or '
+                                      f'callee-filled range in {o} ({prof})',
+                             'unwritten': f'{name} = {v:#x} is left zero by the driver but the {where} builder '
+                                          f'writes it ({o}, {prof})',
+                             'not_built': f'{name} = {v:#x} is now a field the {where} builder writes ({o}, {prof}): '
+                                          f'move it from not_built to field'}[mode])
+    known = {x.split('[')[0] for h in HW for x in h[1]}
+    for enc, syms in sorted(hw_encoder_symbols(text).items()):
+        for sym in sorted(syms - known):
+            errs.append(f'{sym}: a {enc} write offset this check does not classify (add it to HW)')
 
 
 def check(text, facts):
@@ -202,6 +322,7 @@ def check(text, facts):
     for sym, add in sorted(encoder_writes(text) - known):
         errs.append(f'{sym}{f" + {add:#x}" if add else ""}: an encoder write this check does not classify '
                     f'(add it to WRITES or NOT_BUILT)')
+    check_hw(text, facts, c, errs)
     return errs, notes
 
 
@@ -219,8 +340,10 @@ def main():
     if errs:
         return 1
     profs = sorted({b['profile'] for b in json.loads(a.facts.read_text())['builds']} & set(ALL))
+    nb = sum(1 for h in HW if h[3] == 'not_built')
     print(f'PASS: {len(WRITES)} driver writes, {len(UNWRITTEN)} zero field and {len(SIZES)} root sizes match the '
-          f'builder fields of {", ".join(profs)}; {len(NOT_BUILT)} writes not built directly (reasons listed)')
+          f'builder fields of {", ".join(profs)}; {len(NOT_BUILT)} writes not built directly (reasons listed); '
+          f'hardware data + region C: {len(HW) - nb} offsets bound, {nb} not built (reasons listed)')
     return 0
 
 

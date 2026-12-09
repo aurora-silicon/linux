@@ -1268,6 +1268,12 @@ SUITES = [
     ('fwabi-gpu-struct-table-wrong-role', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'table-wrong-role'], KILL),
     ('fwabi-gpu-struct-fact-g18g-policy', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'fact-g18g-policy'], KILL),
     ('fwabi-gpu-struct-hand-g18g-root-size', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'hand-g18g-root-size'], KILL),
+    ('fwabi-gpu-struct-fact-hw-chip', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'fact-hw-chip'], KILL),
+    ('fwabi-gpu-struct-fact-hw-ref', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'fact-hw-ref'], KILL),
+    ('fwabi-gpu-struct-fact-hw-state', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'fact-hw-state'], KILL),
+    ('fwabi-gpu-struct-fact-region-c', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'fact-region-c'], KILL),
+    ('fwabi-gpu-struct-hand-hw-offset', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'hand-hw-offset'], KILL),
+    ('fwabi-gpu-struct-hand-hw-new-write', FWABI, ['python3', '-I', '-B', 'gpu-struct-check-tests.py', '--mutation', 'hand-hw-new-write'], KILL),
     # fwabi: the tree's firmware constants equal what the stored IPSW sweep computed for every supported release.
     ('fwabi-ipsw-sweep', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py']),
     ('fwabi-ipsw-sweep-swept-uuid', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py', '--mutation', 'swept-uuid'], KILL),

@@ -72,7 +72,14 @@ that must fail.
   root only has to hold its fields). Writes the builder makes through computed addresses (channel table,
   control ring) or that were measured at handoff are listed with a reason and
   fail the check if the facts start to cover them. A new encoder write must
-  be classified.
+  be classified. The hardware-data object and region C ('hw_objects': direct
+  stores, register-indexed array starts, and offsets the builder hands to a
+  callee that fills them) are checked from the HW table: a field must start
+  at the driver's offset and hold its width; per-entry tables and ladders
+  filled in loops must start where the builder starts an array or a filled
+  range; firmware-owned words the driver leaves zero must be unwritten. Every
+  constant offset in encode_hw_data and encode_g18g_26a428_hw_data must be
+  in HW.
 
 - `gpu-image-check.py`: `drivers/gpu/drm/asahi/gpu-fw-images.json` (per
   firmware build, GPU image, role and silicon revision member, the loaded
