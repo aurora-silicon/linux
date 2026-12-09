@@ -144,8 +144,13 @@ def build_source(mutation: str | None) -> str:
         assert old in fifo_helpers, "mutation target missing"
         fifo_helpers = fifo_helpers.replace(old, new, 1)
     elif mutation == "drop-pbdma-status-busy-check":
-        old = "return pbdma == 0xffffffffU || (pbdma & 0xe000eeeeU) != 0U;"
+        old = "return pbdma == 0xffffffffU || (pbdma & 0xeeeeeeeeU) != 0U;"
         new = "(void)pbdma; return false;"
+        assert old in fifo_helpers, "mutation target missing"
+        fifo_helpers = fifo_helpers.replace(old, new, 1)
+    elif mutation == "narrow-pbdma-sem-mask":
+        old = "(pbdma & 0xeeeeeeeeU) != 0U"
+        new = "(pbdma & 0xe000eeeeU) != 0U"
         assert old in fifo_helpers, "mutation target missing"
         fifo_helpers = fifo_helpers.replace(old, new, 1)
     elif mutation == "drop-sched-runlist-fetch-guard":
@@ -763,6 +768,12 @@ static void test_park_unpark_transitions(void)
 	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
 	assert(dev.hw.fb_pause_sets == 0);
 	dev.hw.ppbdma_status[0] = 0x10011118U; /* GPF_BUSY */
+	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
+	assert(dev.hw.fb_pause_sets == 0);
+	dev.hw.ppbdma_status[0] = 0x10021111U; /* SEM_BLOCKED (nibble 4) */
+	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
+	assert(dev.hw.fb_pause_sets == 0);
+	dev.hw.ppbdma_status[0] = 0x10081111U; /* SEM_BUSY (nibble 4) */
 	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
 	assert(dev.hw.fb_pause_sets == 0);
 	dev.hw.ppbdma_status[0] = 0x80011111U; /* PBDMA_BUSY */

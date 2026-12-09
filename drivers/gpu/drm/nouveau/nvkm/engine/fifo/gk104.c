@@ -319,18 +319,20 @@ gk104_runq_busy(struct nvkm_runq *runq)
 		return true;
 
 	/*
-	 * NV_PFIFO_PBDMA_STATUS(i) bits 15:13 = CHAN_STATUS:
+	 * Per NVIDIA open-gpu-doc (dev_fifo.ref.txt / dev_pbdma.ref.txt):
+	 * NV_PFIFO_PBDMA_STATUS(i) (0x003080 + i * 4) bits 15:13 = CHAN_STATUS:
 	 *   0 = INVALID (no channel bound)
 	 *   1 = VALID   (resident channel; remains set while idle)
 	 *   5/6/7 = CHSW_LOAD / CHSW_SAVE / CHSW_SWITCH (bit 15 set)
 	 * Unlike gk104_runq_idle() (used after preempt to wait for INVALID),
 	 * a live idle GPU keeps kernel/client channels resident (VALID).
-	 * When VALID, check NV_PPBDMA_STATUS(i) (0x040100 + i * 0x2000:
-	 * GPF[3:0], GPP[7:4], PBP[11:8], MP[15:12], PBDMA[31:28]):
-	 *   0 = EMPTY, 1 = SUSPENDED (idle/scheduler-suspended; GP104 idle
-	 *   reads 0x10011111), 2 = BLOCKED, 8 = BUSY.
-	 * Treat any non-EMPTY/non-SUSPENDED stage (0xe000eeeeU) or 0xffffffffU
-	 * as busy so active GP/PB fetch or method processing blocks idle park.
+	 * When VALID, read NV_PPBDMA_STATUS(i) (0x040100 + i * 0x2000:
+	 * GPF[3:0], GPP[7:4], PBP[11:8], MP[15:12], SEM[19:16], PBDMA[31:28]):
+	 *   0 = EMPTY, 1 = SUSPENDED (idle/scheduler-suspended; live idle
+	 *   GP104 reads 0x10011111), 2 = BLOCKED, 8 = BUSY.
+	 * Check every 4-bit nibble (0xeeeeeeeeU) so any non-EMPTY/non-SUSPENDED
+	 * stage (including SEM[19:16] and bits 27:20) or 0xffffffffU blocks
+	 * idle park.
 	 */
 	if (stat & 0x00008000U)
 		return true;
@@ -340,7 +342,7 @@ gk104_runq_busy(struct nvkm_runq *runq)
 		return true;
 
 	pbdma = nvkm_rd32(device, 0x040100 + (runq->id * 0x2000));
-	return pbdma == 0xffffffffU || (pbdma & 0xe000eeeeU) != 0U;
+	return pbdma == 0xffffffffU || (pbdma & 0xeeeeeeeeU) != 0U;
 }
 
 static const struct nvkm_bitfield
