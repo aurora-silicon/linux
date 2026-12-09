@@ -1444,7 +1444,8 @@ static ssize_t capture_privacy_indicator_show(struct device *dev,
 	struct apple_isp *isp = video_get_drvdata(to_video_device(dev));
 
 	return sysfs_emit(buf, "%s\n",
-			  apple_isp_indicator_unsupported(isp) ? "none" : "kernel");
+			  !capture_privacy_enforced() || apple_isp_indicator_unsupported(isp) ?
+			  "none" : "kernel");
 }
 static DEVICE_ATTR_RO(capture_privacy_indicator);
 

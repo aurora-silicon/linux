@@ -4,6 +4,8 @@
 #ifndef __APPLE_DCP_INTERNAL_H__
 #define __APPLE_DCP_INTERNAL_H__
 
+#include <linux/capture_privacy.h>
+
 #include "dcp-indicator.h"
 #include "dcp-notch.h"
 #include "dcp-scale.h"
@@ -675,6 +677,13 @@ struct dcp_camera_indicator {
 	struct drm_plane *plane;
 	u32 surf;
 	bool has_surf;
+	/* The DT wires capture devices to this display (apple,camera-indicator-surface). */
+	bool described;
+	/* This display as a capture privacy provider; see dcp_indicator_bind(). */
+	struct capture_privacy_provider cp;
+	bool cp_registered;
+	/* The core's generation of the current request, reported when it is presented. */
+	u64 cp_gen;
 };
 
 struct dcp_s2r_test_ops;
@@ -2295,6 +2304,8 @@ void dcp_indicator_swap_complete(struct apple_dcp *dcp);
 void dcp_indicator_swap_abort(struct apple_dcp *dcp);
 void dcp_indicator_swap_reset(struct apple_dcp *dcp);
 void dcp_indicator_display_resumed(struct apple_dcp *dcp);
+void dcp_indicator_bind(struct apple_dcp *dcp);
+void dcp_indicator_crtc_lit(struct apple_dcp *dcp, bool lit);
 extern const struct drm_framebuffer_funcs dcp_indicator_fb_funcs;
 
 /*

@@ -23,6 +23,7 @@ config DRM_APPLE
 	depends on INPUT
 	select MULTIPLEXER
 	select DRM_APPLE_FABRIC_CORE
+	select CAPTURE_PRIVACY
 	select CEC_CORE if DRM_APPLE_CEC
 	help
 	  Say Y if you have an Apple Silicon chipset. This includes the

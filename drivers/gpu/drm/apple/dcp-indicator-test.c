@@ -36,6 +36,27 @@ static void indicator_confirmed_only_after_present(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_LIT);
 }
 
+/* A re-arm of the mask already shown needs a present made after it. */
+static void indicator_show_same_mask_rearms(struct kunit *test)
+{
+	struct dcp_indicator ind = {};
+	struct dcp_ind_presentation before;
+
+	KUNIT_ASSERT_EQ(test, dcp_ind_show(&ind, DCP_PRIVACY_CAMERA), 0);
+	dcp_ind_present_done(&ind, ind.request);
+	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_LIT);
+	before = ind.request;
+	KUNIT_ASSERT_EQ(test, dcp_ind_show(&ind, DCP_PRIVACY_CAMERA), 0);
+	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_PENDING);
+	KUNIT_EXPECT_EQ(test, ind.request.mask, DCP_PRIVACY_CAMERA);
+	/* The present made before the re-arm cannot confirm it. */
+	dcp_ind_present_done(&ind, before);
+	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_PENDING);
+	dcp_ind_present_done(&ind, ind.request);
+	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_LIT);
+	KUNIT_EXPECT_EQ(test, dcp_ind_show(&ind, 0), -EINVAL);
+}
+
 /* Presents never start an indicator that nobody asked for. */
 static void indicator_idle_ignores_presents(struct kunit *test)
 {
@@ -891,6 +912,7 @@ static void privacy_fade_keeps_the_backing_opaque(struct kunit *test)
 }
 
 static struct kunit_case indicator_cases[] = {
+	KUNIT_CASE(indicator_show_same_mask_rearms),
 	KUNIT_CASE(indicator_starts_off),
 	KUNIT_CASE(indicator_confirmed_only_after_present),
 	KUNIT_CASE(indicator_idle_ignores_presents),
