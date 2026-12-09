@@ -1757,12 +1757,12 @@ void iomfb_v27_blm_on_present(struct apple_dcp *dcp,
 }
 
 /*
- * Arm the settle for the frame the firmware just displayed. Not for a frame
- * shown with EDR (dcp->v27_blm_edr): on the J516s (T6030, firmware 27.2),
- * re-presenting it after the panel's EDR headroom came back to 1.0 kept the
- * mini-LED backlight 2.4 W above the level SDR white draws without it, for
- * as long as the frame stood. Such a frame is left to the firmware, as it was
- * before the settle; the next frame presented with EDR off is settled again.
+ * Arm the settle for the frame the firmware just displayed, but not for a
+ * frame shown with EDR (dcp->v27_blm_edr): re-presenting it after the EDR
+ * headroom has come back to 1.0 leaves the mini-LED backlight above the
+ * level the frame needs for as long as it stands. Such a frame is left to
+ * the firmware, as before the settle; the next frame presented with EDR
+ * off is settled again.
  */
 void iomfb_v27_blm_on_displayed(struct apple_dcp *dcp)
 {
