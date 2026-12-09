@@ -93,6 +93,7 @@ static void av_life_cleanup(void *data)
 	/* Keep deliberately broken production mutants safe after assertions. */
 	if (t->asrv && t->asrv->works_live) {
 		disable_work_sync(&t->asrv->start_av_service_wq);
+		disable_delayed_work_sync(&t->asrv->open_check_wq);
 		disable_work_sync(&t->asrv->terminate_wq);
 	}
 	if (t->wq)
@@ -488,6 +489,7 @@ static struct av_life_test *av_life_group_setup(struct kunit *test,
 	init_rwsem(&t->asrv->srv_rwsem);
 	init_rwsem(&t->asrv->audio_cb_rwsem);
 	INIT_WORK(&t->asrv->start_av_service_wq, fn);
+	INIT_DELAYED_WORK(&t->asrv->open_check_wq, fn);
 	INIT_WORK(&t->asrv->terminate_wq, fn);
 	t->asrv->works_live = true;
 	t->dcp->audiosrv = t->asrv;
@@ -635,6 +637,7 @@ static void av_lifetime_devres_fresh_rebind(struct kunit *test)
 	init_rwsem(&t->asrv->srv_rwsem);
 	init_rwsem(&t->asrv->audio_cb_rwsem);
 	INIT_WORK(&t->asrv->start_av_service_wq, av_life_owner_fn);
+	INIT_DELAYED_WORK(&t->asrv->open_check_wq, av_life_owner_fn);
 	INIT_WORK(&t->asrv->terminate_wq, av_life_owner_fn);
 	t->asrv->works_live = true;
 	t->dcp->audiosrv = t->asrv;

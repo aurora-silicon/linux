@@ -52,6 +52,7 @@
 		chain@0 {
 			reg = <0>;
 			label = "ext3";
+			apple,dcp = <&dcpext3>;
 			apple,pwrgate-aux;
 			apple,gapf-offset = <0x740>;
 			apple,pwrgate-offsets = <0xfb4 0xfd8>;
@@ -64,6 +65,7 @@
 		chain@1 {
 			reg = <1>;
 			label = "ext2";
+			apple,dcp = <&dcpext2>;
 			apple,pwrgate-aux;
 			apple,gapf-offset = <0xd80>;
 			apple,pwrgate-offsets = <0xb34 0xb58>;
@@ -76,6 +78,7 @@
 		chain@2 {
 			reg = <2>;
 			label = "ext1";
+			apple,dcp = <&dcpext1>;
 			apple,pwrgate-aux;
 			apple,gapf-offset = <0xd00>;
 			apple,pwrgate-offsets = <0x6b4 0x6d8>;
@@ -88,6 +91,7 @@
 		chain@3 {
 			reg = <3>;
 			label = "ext0";
+			apple,dcp = <&dcpext0>;
 			apple,pwrgate-aux;
 			apple,gapf-offset = <0x840>;
 			apple,pwrgate-offsets = <0x234 0x258>;
@@ -135,16 +139,6 @@
 	memory@0 {
 		device_type = "memory";
 		reg = <0 0 0 0>;
-	};
-
-	serial0: serial@429200000 {
-		compatible = "apple,s5l-uart";
-		reg = <0x4 0x29200000 0x0 0x1000>;
-		reg-io-width = <4>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1559 IRQ_TYPE_LEVEL_HIGH>;
-		clocks = <&clkref>, <&clkref>;
-		clock-names = "uart", "clk_uart_baud0";
 	};
 
 	clk_disp0: clock-disp0 {
@@ -2745,7 +2739,6 @@
 };
 
 &isp {
-	apple,camera-indicator = <&dcp>;
 	memory-region = <&isp_fw_text>, <&isp_fw_data>, <&isp_heap>;
 	memory-region-names = "text", "data", "heap";
 	apple,platform-id = <5>;

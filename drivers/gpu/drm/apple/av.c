@@ -996,26 +996,11 @@ static int av_audiosrv_report(struct apple_epic_service *service, u32 idx,
 }
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
-/*
- * The 14.7 external role behind a DP-to-HDMI converter (the J514S HDMI
- * port) also publishes a CEC interface on this endpoint. The host makes no
- * use of CEC; the interface's event reports (group 2: the sink's physical
- * address, link training, link start and stop) are taken and dropped.
- */
-static void av_cec_init(struct apple_epic_service *service, const char *name,
-			const char *class, s64 unit)
-{
-}
-
-static int av_cec_report(struct apple_epic_service *service, enum epic_subtype type,
-			 const void *data, size_t data_size)
+static int av_noop_report(struct apple_epic_service *service,
+			  enum epic_subtype type, const void *data,
+			  size_t data_size)
 {
 	return 0;
-}
-
-static void av_cec_teardown(struct apple_epic_service *service)
-{
-	afk_service_disable(service);
 }
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
@@ -1054,7 +1039,7 @@ static void av_video_teardown(struct apple_epic_service *service)
 	}
 	if (owned)
 		afk_service_put(service);
-	av_cec_teardown(service);
+	afk_service_disable(service);
 }
 
 /*
@@ -1164,7 +1149,7 @@ static const struct apple_epic_service_ops av_desktop_ops[] = {
 		.compact_full = "dcpav-video-interface-epic:0",
 		.singleton = true,
 		.init = av_video_init,
-		.report = av_cec_report,
+		.report = av_noop_report,
 		.teardown = av_video_teardown,
 	},
 	{}
@@ -1188,14 +1173,7 @@ static const struct apple_epic_service_ops avep_ops[] = {
 		.report = av_audiosrv_report,
 		.teardown = av_audiosrv_teardown,
 	},
-#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
-	{
-		.name = "DCPDPCECInterface",
-		.init = av_cec_init,
-		.report = av_cec_report,
-		.teardown = av_cec_teardown,
-	},
-#endif
+	DCP_CEC_CLASSIC_SERVICE_OPS,
 	{}
 };
 
@@ -1535,7 +1513,12 @@ static void av_work_service_terminate(struct work_struct *work)
 }
 #endif
 
-/* Close the instance replaced while it was open, then retire it. */
+/*
+ * Close the instance replaced while it was open, then retire it. The Close
+ * is not waited for: a firmware may never answer it on an instance it has
+ * replaced, and the successor's Open waits behind this work. Its late reply,
+ * if any, ends the command on the retired instance (afk_service_call_nowait()).
+ */
 static void av_audiosrv_close_replaced(struct audiosrv_data *asrv)
 {
 	struct apple_epic_service *old;
@@ -1552,14 +1535,15 @@ static void av_audiosrv_close_replaced(struct audiosrv_data *asrv)
 		return;
 	dev = old->ep->dcp->dev;
 	channel = old->channel;
-	ret = afk_service_call(old, 0, asrv->cmds.close, NULL, 0, 16, NULL, 0, 16);
+	ret = afk_service_call_nowait(old, 0, asrv->cmds.close, NULL, 0, 16, 16);
 	if (ret == -ENODEV)
 		dev_dbg(dev, "replaced audio service on channel %u already gone\n", channel);
 	else if (ret)
 		dev_err(dev, "error closing the replaced audio service on channel %u: %d\n",
 			channel, ret);
 	else
-		dev_info(dev, "closed the replaced audio service on channel %u\n", channel);
+		dev_info(dev, "sent the Close of the replaced audio service on channel %u\n",
+			 channel);
 	scoped_guard(mutex, &asrv->plug_lock)
 		asrv->closing = NULL;
 	afk_service_retire_channel(old, channel);

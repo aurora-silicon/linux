@@ -153,8 +153,8 @@
  * 0 left woofer 1, 1 right woofer 1, 2 left woofer 2, 3 right woofer 2, 4 left tweeter,
  * 5 right tweeter.
  *
- * There is no sound card yet: the AOP audio driver is not on this branch, and the jack codec
- * (i2c2) is not described. The amps stay in shutdown until a stream asks for them.
+ * There is no sound card yet: the jack codec (i2c2) is not described. The amps stay in
+ * shutdown until a stream asks for them.
  */
 / {
 	speaker_sdz: regulator-sn012776-sdz {
@@ -529,6 +529,10 @@
 /* The camera. The loader sets the platform ID from the ADT isp0 sensor-type (0x73). */
 #include "t6050-isp.dtsi"
 
+&isp0 {
+	/delete-property/ apple,camera-indicator;
+};
+
 /*
  * The left-front port's USB4/Thunderbolt router (acio1) with its PCIe and DP tunnels, and the
  * left-back port (ATC0: USB 2/3, hpm0, router, tunnels), as on the K114c: the J714cAP ADT's
@@ -555,3 +559,16 @@
 &aop_accel {
 	label = "accel-base";
 };
+
+/* The AOP, its sensors and the microphone array (t6050-aop.dtsi) */
+&aop_audio {
+	apple,chassis-name = "J714";
+};
+
+#include "t6050-aop.dtsi"
+
+&aop_audio {
+	/delete-property/ apple,hpai-indicator;
+};
+
+#include "macbook-pro-14-lcd-camera-cutout.dtsi"

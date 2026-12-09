@@ -250,7 +250,9 @@ impl core::ops::DerefMut for SchedulerStorage {
 }
 
 /// Firmware-visible pages of a context, retained by an installed queue whose
-/// last owner has exited (see [`Context::retain_firmware_pages`]).
+/// last owner has exited (see [`Context::retain_firmware_pages`]), and by a parked
+/// compute descriptor ring whose kicks may still complete in that context.
+#[derive(Clone)]
 pub(crate) struct FirmwarePages {
     _scheduler: Arc<SchedulerStorage>,
     _work: Arc<Mutex<WorkStorage>>,
@@ -485,7 +487,7 @@ impl Context {
         let render_id =
             Arc::pin_init(new_mutex!(render_id, "G17 context render pool identity"), GFP_KERNEL)?;
         let order =
-            Arc::pin_init(new_mutex!(Order::new(), "G17 context admission order"), GFP_KERNEL)?;
+            Arc::pin_init(new_mutex!(Order::new()?, "G17 context admission order"), GFP_KERNEL)?;
         let kill = Arc::new(Kill::new(), GFP_KERNEL)?;
         let order_wait =
             Arc::pin_init(new_condvar!("G17 context admission order wait"), GFP_KERNEL)?;
@@ -726,6 +728,29 @@ impl Context {
     }
     pub(crate) fn status(&self) -> &Arc<VmStatus> {
         &self.status
+    }
+
+    /// The firmware this context's VM was created for is gone
+    /// ([`crate::mmu::Vm::outlived_firmware`]). Its client is told, once, that the
+    /// device was lost, as after a restart.
+    pub(crate) fn outlived_firmware(&self) -> bool {
+        let outlived = self.vm().outlived_firmware();
+        if !outlived && self.execution.outlived_firmware() {
+            // The VM is kept and the queue is built again before it runs anything
+            // ([`Self::needs_rebuild`]); nothing of this context runs any more.
+            return true;
+        }
+        if outlived && self.status.get() == 0 {
+            self.status.record(EIO);
+        }
+        outlived
+    }
+    /// The firmware booted afresh and kept this context's VM: the queue goes on with a new
+    /// context on the same VM ([`crate::queue::Queue::needs_rebuild`]).
+    pub(crate) fn needs_rebuild(&self) -> bool {
+        self.status.get() == 0
+            && !self.vm().outlived_firmware()
+            && self.execution.outlived_firmware()
     }
     pub(crate) fn id(&self) -> u32 {
         self.execution.id()
@@ -1098,7 +1123,7 @@ pub(super) struct TestOrderWindow {
 #[cfg(CONFIG_KUNIT = "y")]
 impl TestOrderWindow {
     pub(super) fn new_full() -> Result<Self> {
-        let order = KBox::pin_init(new_mutex!(Order::new(), "G17 test order"), GFP_KERNEL)?;
+        let order = KBox::pin_init(new_mutex!(Order::new()?, "G17 test order"), GFP_KERNEL)?;
         let wait = KBox::pin_init(new_condvar!("G17 test order wait"), GFP_KERNEL)?;
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL)?;
         let first = {
@@ -1301,6 +1326,13 @@ impl WorkStateLease {
         }
         let [completed, counted] = self.context.work.lock().progress(word)?;
         Ok([word, completed, counted])
+    }
+
+    /// The firmware owes this node's stamps now: every kick counted on it completed, and no
+    /// older node of the context is live. Until an older node drains the firmware withholds them
+    /// ([`Self::older_node`]).
+    pub(crate) fn stamps_due(&self) -> Result<bool> {
+        Ok(self.older_node().is_none() && self.drained()?)
     }
     pub(crate) fn add_submitted_kicks(&self, kicks: u32) -> Result<u32> {
         self.context

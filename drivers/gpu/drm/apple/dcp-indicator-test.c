@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
- * Behaviour of the software camera indicator state, and the dot it draws. The
+ * Behaviour of the software camera indicator state, and the outline it draws. The
  * same file builds as a KUnit suite in the kernel and as a plain program
  * (-DDCP_IND_USERSPACE):
  *   gcc -DDCP_IND_USERSPACE -I. -o ind-test dcp-indicator-test.c && ./ind-test
@@ -13,6 +13,7 @@
 #endif
 
 #include "dcp-indicator.h"
+#include "dcp-privacy-render.h"
 
 static void indicator_starts_off(struct kunit *test)
 {
@@ -26,12 +27,12 @@ static void indicator_confirmed_only_after_present(struct kunit *test)
 {
 	struct dcp_indicator ind = {};
 
-	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind), 0);
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
 	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_PENDING);
 	/* A present without the dot decides nothing. */
-	dcp_ind_present_done(&ind, false);
+	dcp_ind_present_done(&ind, (struct dcp_ind_presentation){});
 	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_PENDING);
-	dcp_ind_present_done(&ind, true);
+	dcp_ind_present_done(&ind, ind.request);
 	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_LIT);
 }
 
@@ -40,26 +41,91 @@ static void indicator_idle_ignores_presents(struct kunit *test)
 {
 	struct dcp_indicator ind = {};
 
-	dcp_ind_present_done(&ind, true);
+	dcp_ind_present_done(&ind, ind.request);
 	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_OFF);
-	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind), 0);
-	dcp_ind_present_done(&ind, true);
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
+	dcp_ind_present_done(&ind, ind.request);
 	dcp_ind_end(&ind);
-	dcp_ind_present_done(&ind, true);
+	dcp_ind_present_done(&ind, ind.request);
 	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_OFF);
 }
 
-/* One owner at a time; ending frees it for the next stream. */
-static void indicator_single_owner(struct kunit *test)
+/* An unchanged mask leaves the current presentation intact. */
+static void indicator_unchanged_mask(struct kunit *test)
 {
 	struct dcp_indicator ind = {};
 
-	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind), 0);
-	dcp_ind_present_done(&ind, true);
-	KUNIT_EXPECT_EQ(test, dcp_ind_begin(&ind), -EBUSY);
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
+	dcp_ind_present_done(&ind, ind.request);
+	KUNIT_EXPECT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), -EBUSY);
 	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_LIT);
 	dcp_ind_end(&ind);
-	KUNIT_EXPECT_EQ(test, dcp_ind_begin(&ind), 0);
+	KUNIT_EXPECT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
+}
+
+static void indicator_changes_capture_mix(struct kunit *test)
+{
+	const unsigned int all = DCP_PRIVACY_CAMERA | DCP_PRIVACY_HQ_MIC | DCP_PRIVACY_RAW_MIC;
+	struct dcp_ind_presentation camera, mixed;
+	struct dcp_indicator ind = {};
+	unsigned int step;
+
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
+	camera = ind.request;
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, all), 0);
+	dcp_ind_present_done(&ind, camera);
+	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_PENDING);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_confirmed(&ind, ind.request));
+	KUNIT_EXPECT_EQ(test, ind.level, 1);
+
+	mixed = ind.request;
+	dcp_ind_present_done(&ind, mixed);
+	KUNIT_EXPECT_TRUE(test, dcp_ind_confirmed(&ind, mixed));
+	KUNIT_EXPECT_FALSE(test, dcp_ind_confirmed(&ind, camera));
+	for (step = 1; step < DCP_IND_FADE_LEVELS; step++)
+		KUNIT_EXPECT_TRUE(test, dcp_ind_advance_fade(&ind));
+	KUNIT_EXPECT_EQ(test, ind.level, DCP_IND_FADE_LEVELS);
+
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_HQ_MIC), 0);
+	dcp_ind_present_done(&ind, mixed);
+	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_PENDING);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_confirmed(&ind, mixed));
+	KUNIT_EXPECT_EQ(test, ind.level, DCP_IND_FADE_LEVELS);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_advance_fade(&ind));
+	dcp_ind_present_done(&ind, ind.request);
+	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_LIT);
+	KUNIT_EXPECT_TRUE(test, dcp_ind_stop(&ind));
+}
+
+static void indicator_refused_mix_keeps_capture_owner(struct kunit *test)
+{
+	struct dcp_ind_presentation camera, mixed, retry;
+	struct dcp_indicator ind = {};
+	unsigned int active = 0;
+
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
+	camera = ind.request;
+	dcp_ind_present_done(&ind, camera);
+	KUNIT_EXPECT_TRUE(test, dcp_ind_capture_admit(&ind, camera, DCP_PRIVACY_CAMERA, &active));
+
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, active | DCP_PRIVACY_RAW_MIC), 0);
+	mixed = ind.request;
+	dcp_ind_present_done(&ind, camera);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_capture_admit(&ind, mixed, DCP_PRIVACY_RAW_MIC, &active));
+	KUNIT_EXPECT_EQ(test, active, DCP_PRIVACY_CAMERA);
+
+	/* No display: only the admitted camera remains an owner. */
+	dcp_ind_suspend(&ind);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_capture_admit(&ind, mixed, DCP_PRIVACY_RAW_MIC, &active));
+	KUNIT_EXPECT_EQ(test, active, DCP_PRIVACY_CAMERA);
+
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, active | DCP_PRIVACY_RAW_MIC), 0);
+	retry = ind.request;
+	dcp_ind_present_done(&ind, mixed);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_capture_admit(&ind, retry, DCP_PRIVACY_RAW_MIC, &active));
+	dcp_ind_present_done(&ind, retry);
+	KUNIT_EXPECT_TRUE(test, dcp_ind_capture_admit(&ind, retry, DCP_PRIVACY_RAW_MIC, &active));
+	KUNIT_EXPECT_EQ(test, active, DCP_PRIVACY_CAMERA | DCP_PRIVACY_RAW_MIC);
 }
 
 /*
@@ -71,16 +137,16 @@ static void indicator_resumes_only_a_kept_request(struct kunit *test)
 	struct dcp_indicator ind = {};
 
 	KUNIT_EXPECT_FALSE(test, dcp_ind_wants_resume(&ind));
-	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind), 0);
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
 	/* On the panel or pending, nothing to resume. */
 	KUNIT_EXPECT_FALSE(test, dcp_ind_wants_resume(&ind));
-	dcp_ind_present_done(&ind, true);
+	dcp_ind_present_done(&ind, ind.request);
 	KUNIT_EXPECT_FALSE(test, dcp_ind_wants_resume(&ind));
 	dcp_ind_suspend(&ind);
 	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_OFF);
 	KUNIT_EXPECT_TRUE(test, dcp_ind_wants_resume(&ind));
 	/* Asking again is a new request, and a stop ends it for good. */
-	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind), 0);
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
 	KUNIT_EXPECT_FALSE(test, dcp_ind_wants_resume(&ind));
 	dcp_ind_end(&ind);
 	KUNIT_EXPECT_FALSE(test, dcp_ind_wants_resume(&ind));
@@ -118,7 +184,7 @@ static void indicator_refused_commit_is_retried(struct kunit *test)
 	struct fake_drm d = { .results = { -EBUSY, -EBUSY, 0 } };
 
 	/* Off: the dot must still come off. */
-	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind), 0);
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
 	dcp_ind_end(&ind);
 	KUNIT_EXPECT_EQ(test, dcp_ind_apply(&ind, false, &fake_ops, &d), 0);
 	KUNIT_EXPECT_FALSE(test, d.last_wait);
@@ -134,7 +200,7 @@ static void indicator_refused_commit_is_retried(struct kunit *test)
 
 	/* On: the request stands, so the dot is asked for again. */
 	d = (struct fake_drm){ .results = { -EBUSY, 0 } };
-	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind), 0);
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
 	KUNIT_EXPECT_EQ(test, dcp_ind_apply(&ind, true, &fake_ops, &d), 0);
 	KUNIT_EXPECT_EQ(test, d.queued, 1);
 	KUNIT_EXPECT_EQ(test, dcp_ind_retry(&ind, true, &fake_ops, &d), 0);
@@ -150,7 +216,7 @@ static void indicator_retry_ends_with_the_request(struct kunit *test)
 	struct fake_drm d = { .results = { -EBUSY, -EIO, 0 } };
 
 	/* Any other error is final, and ends the retry. */
-	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind), 0);
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
 	KUNIT_EXPECT_EQ(test, dcp_ind_apply(&ind, true, &fake_ops, &d), 0);
 	KUNIT_EXPECT_EQ(test, dcp_ind_retry(&ind, true, &fake_ops, &d), -EIO);
 	KUNIT_EXPECT_EQ(test, dcp_ind_retry(&ind, true, &fake_ops, &d), 0);
@@ -159,7 +225,7 @@ static void indicator_retry_ends_with_the_request(struct kunit *test)
 	/* A request that ends (stopped, withdrawn) takes its on retry with it. */
 	d = (struct fake_drm){ .results = { -EBUSY, 0 } };
 	dcp_ind_end(&ind);
-	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind), 0);
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
 	KUNIT_EXPECT_EQ(test, dcp_ind_apply(&ind, true, &fake_ops, &d), 0);
 	dcp_ind_end(&ind);
 	KUNIT_EXPECT_EQ(test, dcp_ind_retry(&ind, true, &fake_ops, &d), 0);
@@ -168,7 +234,7 @@ static void indicator_retry_ends_with_the_request(struct kunit *test)
 	/* A new request supersedes an off retry; losing the plane drops any retry. */
 	d = (struct fake_drm){ .results = { -EBUSY, -EBUSY, 0 } };
 	KUNIT_EXPECT_EQ(test, dcp_ind_apply(&ind, false, &fake_ops, &d), 0);
-	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind), 0);
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
 	KUNIT_EXPECT_EQ(test, dcp_ind_retry(&ind, true, &fake_ops, &d), 0);
 	KUNIT_EXPECT_EQ(test, d.commits, 1);
 	KUNIT_EXPECT_EQ(test, dcp_ind_apply(&ind, true, &fake_ops, &d), 0);
@@ -224,10 +290,10 @@ static void indicator_survives_a_display_that_is_not_ready(struct kunit *test)
 	struct dcp_indicator ind = {};
 	struct fake_drm d = { .results = { -ENODEV, -ENODEV } };
 
-	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind), 0);
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
 	KUNIT_EXPECT_EQ(test, dcp_ind_apply(&ind, true, &fake_ops, &d), 0);
 	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_OFF);
-	KUNIT_EXPECT_TRUE(test, ind.wanted);
+	KUNIT_EXPECT_EQ(test, ind.request.mask, DCP_PRIVACY_CAMERA);
 	KUNIT_EXPECT_TRUE(test, dcp_ind_wants_resume(&ind));
 	KUNIT_EXPECT_EQ(test, d.queued, 0);
 
@@ -246,8 +312,8 @@ static void indicator_lit_across_suspend_asks_again(struct kunit *test)
 {
 	struct dcp_indicator ind = {};
 
-	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind), 0);
-	dcp_ind_present_done(&ind, true);
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
+	dcp_ind_present_done(&ind, ind.request);
 	KUNIT_ASSERT_EQ(test, ind.state, DCP_IND_LIT);
 	KUNIT_EXPECT_FALSE(test, dcp_ind_wants_resume(&ind));
 	/* A request that got its dot on the plane after the resume commit keeps it. */
@@ -258,7 +324,7 @@ static void indicator_lit_across_suspend_asks_again(struct kunit *test)
 	dcp_ind_display_resumed(&ind, true);
 	KUNIT_EXPECT_TRUE(test, dcp_ind_wants_resume(&ind));
 	/* Stopped during the suspend: nothing to ask for. */
-	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind), 0);
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
 	dcp_ind_end(&ind);
 	dcp_ind_display_resumed(&ind, true);
 	KUNIT_EXPECT_FALSE(test, dcp_ind_wants_resume(&ind));
@@ -360,186 +426,490 @@ static void indicator_plane_check_reads_the_plane_state(struct kunit *test)
 }
 
 /*
- * Non-H17 IOMFB templates track the indicator slot fb across atomic commits:
- * added, preserved on untouched primary flips, rolled back on rejected or
- * watchdogged swaps, cleared on disable or unwanted-retained flushes, and
- * reset on power-off/release.
+ * Non-H17 IOMFB templates track the presentation across atomic commits.
+ * Untouched swaps preserve it, failed commits roll it back and disabled
+ * layers clear it.
  */
 static void indicator_non_h17_slot_lifecycle(struct kunit *test)
 {
-	static const struct drm_framebuffer_funcs own_funcs;
-	struct drm_framebuffer dot = { .funcs = &own_funcs };
+	const struct dcp_ind_presentation empty = {};
 	struct dcp_indicator ind = {};
 	struct dcp_ind_slot slot = {};
-	struct drm_framebuffer *fb;
+	struct dcp_ind_presentation shown;
 
-	/* Primary-only present before indicator is submitted confirms nothing. */
-	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind), 0);
-	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, false, NULL));
-	fb = dcp_ind_slot_complete(&slot);
-	KUNIT_EXPECT_PTR_EQ(test, fb, NULL);
-	dcp_ind_present_done(&ind, fb == &dot);
+	/* Primary-only present before indicator submission confirms nothing. */
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, false, empty));
+	shown = dcp_ind_slot_complete(&slot);
+	KUNIT_EXPECT_EQ(test, shown.mask, 0);
+	dcp_ind_present_done(&ind, shown);
 	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_PENDING);
 
 	/* Rejected or watchdogged indicator swap rolls back pending without confirming. */
-	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, true, &dot));
+	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, true, ind.request));
 	dcp_ind_slot_abort(&slot);
-	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, false, NULL));
-	fb = dcp_ind_slot_complete(&slot);
-	KUNIT_EXPECT_PTR_EQ(test, fb, NULL);
-	dcp_ind_present_done(&ind, fb == &dot);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, false, empty));
+	shown = dcp_ind_slot_complete(&slot);
+	KUNIT_EXPECT_EQ(test, shown.mask, 0);
+	dcp_ind_present_done(&ind, shown);
 	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_PENDING);
 
 	/* Indicator swap completes and confirms DCP_IND_LIT. */
-	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, true, &dot));
-	fb = dcp_ind_slot_complete(&slot);
-	KUNIT_EXPECT_PTR_EQ(test, fb, &dot);
-	dcp_ind_present_done(&ind, fb == &dot);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, true, ind.request));
+	shown = dcp_ind_slot_complete(&slot);
+	KUNIT_EXPECT_EQ(test, shown.mask, DCP_PRIVACY_CAMERA);
+	dcp_ind_present_done(&ind, shown);
 	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_LIT);
 
-	/* Subsequent primary-only flip keeps the presented indicator fb. */
-	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, false, NULL));
-	fb = dcp_ind_slot_complete(&slot);
-	KUNIT_EXPECT_PTR_EQ(test, fb, &dot);
+	/* Subsequent primary-only flip keeps the exact presented request. */
+	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, false, empty));
+	shown = dcp_ind_slot_complete(&slot);
+	KUNIT_EXPECT_TRUE(test, dcp_ind_same_presentation(shown, ind.request));
 
 	/* Explicit disable clears the slot on completion. */
 	dcp_ind_end(&ind);
-	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, true, NULL));
-	fb = dcp_ind_slot_complete(&slot);
-	KUNIT_EXPECT_PTR_EQ(test, fb, NULL);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, true, empty));
+	KUNIT_EXPECT_EQ(test, dcp_ind_slot_complete(&slot).mask, 0);
 
-	/* Indicator stopped while retained forces a null-layer update on next flush. */
-	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind), 0);
-	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, true, &dot));
-	KUNIT_EXPECT_PTR_EQ(test, dcp_ind_slot_complete(&slot), &dot);
+	/* An indicator retained after stop forces a null-layer update. */
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, true, ind.request));
+	KUNIT_EXPECT_EQ(test, dcp_ind_slot_complete(&slot).mask, DCP_PRIVACY_CAMERA);
 	dcp_ind_end(&ind);
-	KUNIT_EXPECT_TRUE(test, dcp_ind_slot_prepare(&slot, &ind, false, NULL));
-	KUNIT_EXPECT_PTR_EQ(test, dcp_ind_slot_complete(&slot), NULL);
+	KUNIT_EXPECT_TRUE(test, dcp_ind_slot_prepare(&slot, &ind, false, empty));
+	KUNIT_EXPECT_EQ(test, dcp_ind_slot_complete(&slot).mask, 0);
 
-	/* Reset clears both presented and pending (power-off, sleep, release). */
-	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind), 0);
-	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, true, &dot));
-	KUNIT_EXPECT_PTR_EQ(test, dcp_ind_slot_complete(&slot), &dot);
+	/* Reset clears both presented and pending. */
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, true, ind.request));
+	KUNIT_EXPECT_EQ(test, dcp_ind_slot_complete(&slot).mask, DCP_PRIVACY_CAMERA);
 	dcp_ind_slot_reset(&slot);
-	KUNIT_EXPECT_PTR_EQ(test, slot.presented, NULL);
-	KUNIT_EXPECT_PTR_EQ(test, slot.pending, NULL);
+	KUNIT_EXPECT_EQ(test, slot.presented.mask, 0);
+	KUNIT_EXPECT_EQ(test, slot.pending.mask, 0);
+}
+
+static void indicator_only_confirms_current_request(struct kunit *test)
+{
+	struct dcp_indicator ind = {};
+	struct dcp_ind_slot slot = {};
+	struct dcp_ind_presentation old, shown;
+
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
+	old = ind.request;
+	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, true, old));
+
+	/* Rapid camera stop/start with the same colour. */
+	dcp_ind_end(&ind);
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
+	shown = dcp_ind_slot_complete(&slot);
+	KUNIT_EXPECT_EQ(test, shown.mask, ind.request.mask);
+	KUNIT_EXPECT_TRUE(test, shown.generation != ind.request.generation);
+	dcp_ind_present_done(&ind, shown);
+	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_PENDING);
+	dcp_ind_present_done(&ind, ind.request);
+	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_LIT);
+
+	/* A new, mixed request also requires the exact rendered colour mask. */
+	dcp_ind_end(&ind);
+	KUNIT_EXPECT_EQ(test, dcp_ind_begin(&ind, 0), -EINVAL);
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA | DCP_PRIVACY_HQ_MIC), 0);
+	shown = ind.request;
+	shown.mask = DCP_PRIVACY_CAMERA | DCP_PRIVACY_RAW_MIC;
+	dcp_ind_present_done(&ind, shown);
+	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_PENDING);
+	dcp_ind_present_done(&ind, ind.request);
+	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_LIT);
+}
+
+/* The microphone array is admitted only once a present carried its red. */
+static void hq_mic_admitted_only_after_its_present(struct kunit *test)
+{
+	struct dcp_ind_presentation hq;
+	struct dcp_indicator ind = {};
+	unsigned int active = 0;
+
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_HQ_MIC), 0);
+	hq = ind.request;
+	/* Requested but not shown: no sample may be admitted yet. */
+	KUNIT_EXPECT_FALSE(test, dcp_ind_capture_admit(&ind, hq, DCP_PRIVACY_HQ_MIC, &active));
+	dcp_ind_present_done(&ind, (struct dcp_ind_presentation){});
+	KUNIT_EXPECT_FALSE(test, dcp_ind_capture_admit(&ind, hq, DCP_PRIVACY_HQ_MIC, &active));
+	KUNIT_EXPECT_EQ(test, active, 0);
+
+	dcp_ind_present_done(&ind, hq);
+	KUNIT_EXPECT_TRUE(test, dcp_ind_capture_admit(&ind, hq, DCP_PRIVACY_HQ_MIC, &active));
+	KUNIT_EXPECT_EQ(test, active, DCP_PRIVACY_HQ_MIC);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(active, 0, 300 * DCP_PRIVACY_UNIT, false),
+			DCP_PRIVACY_RED);
+}
+
+/* With the panel off nothing is presented, so the array is refused. */
+static void hq_mic_refused_without_a_display(struct kunit *test)
+{
+	struct dcp_ind_presentation hq, lp, mixed;
+	struct dcp_indicator ind = {};
+	unsigned int active = 0;
+
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_HQ_MIC), 0);
+	dcp_ind_suspend(&ind);
+	hq = ind.request;
+	KUNIT_EXPECT_FALSE(test, dcp_ind_capture_admit(&ind, hq, DCP_PRIVACY_HQ_MIC, &active));
+	KUNIT_EXPECT_EQ(test, active, 0);
+	dcp_ind_end(&ind);
+
+	/* An admitted low-power capture keeps running; the array still waits. */
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_RAW_MIC), 0);
+	lp = ind.request;
+	dcp_ind_present_done(&ind, lp);
+	KUNIT_ASSERT_EQ(test, dcp_ind_capture_admit(&ind, lp, DCP_PRIVACY_RAW_MIC, &active), true);
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, active | DCP_PRIVACY_HQ_MIC), 0);
+	mixed = ind.request;
+	dcp_ind_suspend(&ind);
+	dcp_ind_present_done(&ind, mixed);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_capture_admit(&ind, mixed, DCP_PRIVACY_HQ_MIC, &active));
+	KUNIT_EXPECT_EQ(test, active, DCP_PRIVACY_RAW_MIC);
 }
 
 /*
- * The dot is 2 mm across and 1 mm in from the top-right corner on any panel:
- * the J700 panel (2408 pixels over 279 mm), and the same panel driven at twice
- * the pixels, which doubles the dot and the inset.
+ * Internal panel off: (a) an admitted capture keeps its demand across the
+ * blank and asks again when the panel relights; (b) a new capture is admitted
+ * only while another display is lit, and joins the kept demand the same way;
+ * (c) with no display lit it stays refused.
  */
-static void indicator_geometry_scales_with_density(struct kunit *test)
+static void hq_mic_panel_off_policy(struct kunit *test)
 {
-	struct dcp_ind_geometry g;
+	struct dcp_ind_presentation hq, mixed;
+	struct dcp_indicator ind = {};
+	unsigned int active = 0;
 
-	KUNIT_ASSERT_EQ(test, dcp_ind_geometry(2408, 1506, 279, &g), 0);
-	KUNIT_EXPECT_EQ(test, g.dot, 17);
-	/* The surface is the whole buffer; the dot sits in its top-right corner. */
-	KUNIT_EXPECT_EQ(test, g.side, DCP_IND_SURF);
-	KUNIT_EXPECT_EQ(test, g.x + g.side, 2408 - 9);
-	KUNIT_EXPECT_EQ(test, g.y, 9);
+	/* (a) */
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_HQ_MIC), 0);
+	hq = ind.request;
+	dcp_ind_present_done(&ind, hq);
+	KUNIT_ASSERT_TRUE(test, dcp_ind_capture_admit(&ind, hq, DCP_PRIVACY_HQ_MIC, &active));
+	KUNIT_EXPECT_TRUE(test, dcp_ind_capture_visible(&ind, active, DCP_PRIVACY_HQ_MIC));
+	dcp_ind_suspend(&ind);
+	KUNIT_EXPECT_EQ(test, active, DCP_PRIVACY_HQ_MIC);
+	KUNIT_EXPECT_EQ(test, ind.request.mask, DCP_PRIVACY_HQ_MIC);
+	KUNIT_EXPECT_TRUE(test, dcp_ind_wants_resume(&ind));
+	KUNIT_EXPECT_FALSE(test, dcp_ind_capture_visible(&ind, active, DCP_PRIVACY_HQ_MIC));
 
-	KUNIT_ASSERT_EQ(test, dcp_ind_geometry(4816, 3012, 279, &g), 0);
-	KUNIT_EXPECT_EQ(test, g.dot, 35);
-	KUNIT_EXPECT_EQ(test, g.side, DCP_IND_SURF);
-	KUNIT_EXPECT_EQ(test, g.x + g.side, 4816 - 17);
-	KUNIT_EXPECT_EQ(test, g.y, 17);
+	/* (b): the low-power microphone starts while the panel is still off. */
+	KUNIT_EXPECT_TRUE(test, dcp_ind_desktop_admits(true, true));
+	active |= DCP_PRIVACY_RAW_MIC;
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, active), 0);
+	dcp_ind_suspend(&ind);
+	KUNIT_EXPECT_EQ(test, ind.request.mask, DCP_PRIVACY_HQ_MIC | DCP_PRIVACY_RAW_MIC);
+	KUNIT_EXPECT_TRUE(test, dcp_ind_wants_resume(&ind));
+	KUNIT_EXPECT_FALSE(test, dcp_ind_capture_visible(&ind, active, DCP_PRIVACY_RAW_MIC));
 
-	/* A panel of unknown width gets the size it would have at 9 pixels per mm. */
-	KUNIT_ASSERT_EQ(test, dcp_ind_geometry(2408, 1506, 0, &g), 0);
-	KUNIT_EXPECT_EQ(test, g.dot, DCP_IND_FALLBACK_DOT);
-	KUNIT_EXPECT_EQ(test, g.y, DCP_IND_FALLBACK_INSET);
-	KUNIT_EXPECT_EQ(test, g.x + g.side, 2408 - DCP_IND_FALLBACK_INSET);
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, active), 0);
+	mixed = ind.request;
+	dcp_ind_present_done(&ind, hq);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_capture_visible(&ind, active, DCP_PRIVACY_HQ_MIC));
+	dcp_ind_present_done(&ind, mixed);
+	KUNIT_EXPECT_TRUE(test, dcp_ind_capture_visible(&ind, active, DCP_PRIVACY_HQ_MIC));
+	KUNIT_EXPECT_TRUE(test, dcp_ind_capture_visible(&ind, active, DCP_PRIVACY_RAW_MIC));
+	KUNIT_EXPECT_FALSE(test, dcp_ind_capture_visible(&ind, active, DCP_PRIVACY_CAMERA));
+	KUNIT_EXPECT_FALSE(test, dcp_ind_capture_visible(&ind, 0, DCP_PRIVACY_HQ_MIC));
+
+	/* (c), and a lit internal panel never skips its own confirmation. */
+	KUNIT_EXPECT_FALSE(test, dcp_ind_desktop_admits(true, false));
+	KUNIT_EXPECT_FALSE(test, dcp_ind_desktop_admits(false, true));
 }
 
-/* DCP needs the whole surface on the screen; the dot stays readable and in the buffer. */
-static void indicator_geometry_clamps(struct kunit *test)
+/* Both microphones split the outline red and orange, and either may leave. */
+static void hq_mic_joins_and_leaves_a_microphone_mix(struct kunit *test)
 {
-	struct dcp_ind_geometry g;
+	const int unit = DCP_PRIVACY_UNIT, width = 300 * DCP_PRIVACY_UNIT;
+	struct dcp_ind_presentation lp, mixed, alone;
+	struct dcp_indicator ind = {};
+	unsigned int active = 0;
 
-	/* DCP rejects blended surfaces smaller than 32x32. */
-	KUNIT_EXPECT_TRUE(test, DCP_IND_SURF >= 32);
-	/* Coarse: a 2 mm dot would be 2 pixels. */
-	KUNIT_ASSERT_EQ(test, dcp_ind_geometry(640, 480, 600, &g), 0);
-	KUNIT_EXPECT_EQ(test, g.dot, DCP_IND_DOT_MIN);
-	/* Fine: the dot is capped at the surface. */
-	KUNIT_ASSERT_EQ(test, dcp_ind_geometry(16384, 8192, 100, &g), 0);
-	KUNIT_EXPECT_EQ(test, g.dot, DCP_IND_SURF);
-	/* A mode barely larger than the surface: the inset shrinks to keep it on screen. */
-	KUNIT_ASSERT_EQ(test, dcp_ind_geometry(70, 66, 0, &g), 0);
-	KUNIT_EXPECT_EQ(test, g.x, 4);
-	KUNIT_EXPECT_EQ(test, g.y, 2);
-	KUNIT_EXPECT_EQ(test, g.x + g.side, 68);
-	KUNIT_EXPECT_EQ(test, dcp_ind_geometry(DCP_IND_SURF - 1, 480, 0, &g), -ERANGE);
-	KUNIT_EXPECT_EQ(test, dcp_ind_geometry(640, DCP_IND_SURF - 1, 0, &g), -ERANGE);
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_RAW_MIC), 0);
+	lp = ind.request;
+	dcp_ind_present_done(&ind, lp);
+	KUNIT_ASSERT_EQ(test, dcp_ind_capture_admit(&ind, lp, DCP_PRIVACY_RAW_MIC, &active), true);
+
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, active | DCP_PRIVACY_HQ_MIC), 0);
+	mixed = ind.request;
+	/* The earlier orange-only present does not admit the array. */
+	dcp_ind_present_done(&ind, lp);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_capture_admit(&ind, mixed, DCP_PRIVACY_HQ_MIC, &active));
+	dcp_ind_present_done(&ind, mixed);
+	KUNIT_EXPECT_TRUE(test, dcp_ind_capture_admit(&ind, mixed, DCP_PRIVACY_HQ_MIC, &active));
+	KUNIT_EXPECT_EQ(test, active, DCP_PRIVACY_HQ_MIC | DCP_PRIVACY_RAW_MIC);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(active, 0, width, false), DCP_PRIVACY_RED);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(active, width - unit, width, false),
+			DCP_PRIVACY_ORANGE);
+
+	/* The array closes: the low-power owner stays and its orange alone is shown. */
+	active &= ~DCP_PRIVACY_HQ_MIC;
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, active), 0);
+	alone = ind.request;
+	dcp_ind_present_done(&ind, alone);
+	KUNIT_EXPECT_TRUE(test, dcp_ind_confirmed(&ind, alone));
+	KUNIT_EXPECT_EQ(test, alone.mask, DCP_PRIVACY_RAW_MIC);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(alone.mask, 0, width, false),
+			DCP_PRIVACY_ORANGE);
 }
 
-static unsigned int ind_alpha(uint32_t px)
+static void privacy_layout_tracks_scanout(struct kunit *test)
 {
-	return px >> 24;
+	const struct dcp_privacy_rect notch = { 1125, 0, 310, 58, 0, 20 };
+	struct dcp_privacy_layout g;
+
+	KUNIT_EXPECT_TRUE(test, dcp_privacy_layout(2560, 1664, 0, 64, &notch, &g));
+	KUNIT_EXPECT_FALSE(test, g.bar);
+	KUNIT_EXPECT_EQ(test, g.y, 0);
+	KUNIT_EXPECT_TRUE(test, g.aperture.y < 0);
+	KUNIT_EXPECT_EQ(test, g.x + g.aperture.x, notch.x);
+	KUNIT_EXPECT_EQ(test, g.aperture.y + g.aperture.height, notch.height);
+
+	KUNIT_EXPECT_TRUE(test, dcp_privacy_layout(2560, 1600, 64, 64, &notch, &g));
+	KUNIT_EXPECT_TRUE(test, g.bar);
+	KUNIT_EXPECT_EQ(test, g.y + g.aperture.y, 0);
+	KUNIT_EXPECT_EQ(test, g.x + g.aperture.x, notch.x);
+	KUNIT_EXPECT_EQ(test, g.aperture.width, notch.width);
+	KUNIT_EXPECT_EQ(test, g.height, DCP_PRIVACY_MIN_SURFACE);
+
+	KUNIT_EXPECT_TRUE(test, dcp_privacy_layout(2408, 1506, 0, 0, NULL, &g));
+	KUNIT_EXPECT_TRUE(test, g.bar);
+	KUNIT_EXPECT_EQ(test, 2 * (g.x + g.aperture.x) + g.aperture.width, 2408);
+	KUNIT_EXPECT_TRUE(test, dcp_privacy_layout(2560, 1664, 0, 64, NULL, &g));
+	KUNIT_EXPECT_EQ(test, g.y + g.aperture.y, 64);
+	KUNIT_EXPECT_FALSE(test, dcp_privacy_layout(2560, 1600, 32, 64, &notch, &g));
+	KUNIT_EXPECT_FALSE(test, dcp_privacy_layout(1280, 768, 0, 64, &notch, &g));
 }
 
-/*
- * A round dot in the top-right corner of the surface: opaque green inside,
- * an antialiased edge, and transparent (all zero) around it, so it is
- * transparent under either blend mode.
- */
-static void indicator_paint_is_a_round_dot(struct kunit *test)
+static void privacy_colours_blend_only_at_the_seams(struct kunit *test)
 {
-	static uint32_t px[DCP_IND_SURF * DCP_IND_SURF];
-	const unsigned int side = DCP_IND_SURF, dot = 17;
-	unsigned int x, y, partial = 0;
+	const int unit = DCP_PRIVACY_UNIT, width = 300 * DCP_PRIVACY_UNIT;
+	unsigned int mask = DCP_PRIVACY_HQ_MIC | DCP_PRIVACY_CAMERA;
+	unsigned int centre = dcp_privacy_rgb_mix(DCP_PRIVACY_RED, DCP_PRIVACY_GREEN, 128);
 
-	for (int premul = 0; premul < 2; premul++) {
-		dcp_ind_paint(px, side, dot, premul);
-		/* The centre is opaque Apple green. */
-		KUNIT_EXPECT_EQ(test, px[8 * side + side - 9], 0xff000000 | DCP_IND_RGB);
-		/* The corners of the dot's box are outside the circle. */
-		KUNIT_EXPECT_EQ(test, px[side - dot], 0);
-		KUNIT_EXPECT_EQ(test, px[side - 1], 0);
-		KUNIT_EXPECT_EQ(test, px[(dot - 1) * side + side - 1], 0);
-		/* The rest of the surface. */
-		KUNIT_EXPECT_EQ(test, px[0], 0);
-		KUNIT_EXPECT_EQ(test, px[(side - 1) * side + side - 1], 0);
-		KUNIT_EXPECT_EQ(test, px[(side - 1) * side], 0);
-		for (y = 0; y < side; y++) {
-			for (x = 0; x < side; x++) {
-				uint32_t p = px[y * side + x];
-				unsigned int a = ind_alpha(p);
+	/* A 300-pixel path blends across 27 pixels centred on the split. */
+	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(mask, 136 * unit, width, false),
+			DCP_PRIVACY_RED);
+	KUNIT_EXPECT_TRUE(test, dcp_privacy_colour(mask, 137 * unit, width, false) !=
+			  DCP_PRIVACY_RED);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(mask, 150 * unit, width, false), centre);
+	KUNIT_EXPECT_TRUE(test, dcp_privacy_colour(mask, 163 * unit, width, false) !=
+			  DCP_PRIVACY_GREEN);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(mask, 164 * unit, width, false),
+			DCP_PRIVACY_GREEN);
 
-				/* Nothing outside the dot's box. */
-				if (x < side - dot || y >= dot) {
-					KUNIT_EXPECT_EQ(test, p, 0);
-					continue;
-				}
-				/* Round: mirror images across both axes of the dot. */
-				KUNIT_EXPECT_EQ(test, p, px[y * side + (2 * side - dot - 1 - x)]);
-				KUNIT_EXPECT_EQ(test, p, px[(dot - 1 - y) * side + x]);
-				if (!a || a == 0xff)
-					continue;
-				partial++;
-				if (premul) {
-					/* Pre-multiplied: no channel above alpha. */
-					KUNIT_EXPECT_TRUE(test, (p >> 16 & 0xff) <= a);
-					KUNIT_EXPECT_TRUE(test, (p >> 8 & 0xff) <= a);
-					KUNIT_EXPECT_TRUE(test, (p & 0xff) <= a);
-				} else {
-					KUNIT_EXPECT_EQ(test, p & 0xffffff, DCP_IND_RGB);
-				}
+	mask |= DCP_PRIVACY_RAW_MIC;
+	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(mask, 93 * unit, width, false),
+			DCP_PRIVACY_RED);
+	KUNIT_EXPECT_TRUE(test, dcp_privacy_colour(mask, 100 * unit, width, false) !=
+			  DCP_PRIVACY_ORANGE);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(mask, 107 * unit, width, false),
+			DCP_PRIVACY_ORANGE);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(mask, 193 * unit, width, false),
+			DCP_PRIVACY_ORANGE);
+	KUNIT_EXPECT_TRUE(test, dcp_privacy_colour(mask, 200 * unit, width, false) !=
+			  DCP_PRIVACY_GREEN);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(mask, 207 * unit, width, false),
+			DCP_PRIVACY_GREEN);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(DCP_PRIVACY_HQ_MIC, 0, width, false), 0xcf5665U);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(DCP_PRIVACY_RAW_MIC, 0, width, false), 0xd98847U);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(DCP_PRIVACY_CAMERA, 0, width, false), 0x5fc481U);
+}
+
+static void privacy_closed_outline_blends_across_the_join(struct kunit *test)
+{
+	const struct dcp_privacy_rect pill = { 1453, 16, 118, 64, 32, 32 };
+	const int unit = DCP_PRIVACY_UNIT;
+	unsigned int mask = DCP_PRIVACY_HQ_MIC | DCP_PRIVACY_CAMERA;
+	unsigned int join = dcp_privacy_rgb_mix(DCP_PRIVACY_GREEN, DCP_PRIVACY_RED, 128);
+	struct dcp_privacy_layout g;
+	int x, top, left, length, blend;
+
+	KUNIT_ASSERT_EQ(test, dcp_privacy_layout(3024, 1986, 0, 96, &pill, &g), true);
+	KUNIT_EXPECT_TRUE(test, g.closed);
+	x = (g.aperture.x + pill.width / 2) * unit;
+	top = g.aperture.y * unit;
+	left = g.aperture.x * unit;
+	length = 2 * g.half_length;
+	blend = length * 9 / 400;
+	KUNIT_EXPECT_EQ(test, dcp_privacy_outline_position(&g, x, top), 0);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_outline_position(&g, x, top + pill.height * unit),
+			g.half_length);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_outline_position(&g, left, g.side_start),
+			g.top_flat + g.top_arc);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(mask, 0, length, true), join);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(mask, length, length, true), join);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(mask, blend, length, true), DCP_PRIVACY_RED);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_colour(mask, length - blend, length, true),
+			DCP_PRIVACY_GREEN);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_arc_offset(16, 16, 100), 50);
+}
+
+static void privacy_blend_budget_is_shared_by_all_joins(struct kunit *test)
+{
+	const int length = 300 * DCP_PRIVACY_UNIT;
+	unsigned int count, closed;
+
+	for (count = 2; count <= 3; count++) {
+		unsigned int mask = DCP_PRIVACY_HQ_MIC | DCP_PRIVACY_CAMERA;
+
+		if (count == 3)
+			mask |= DCP_PRIVACY_RAW_MIC;
+
+		for (closed = 0; closed <= 1; closed++) {
+			int along, mixed = 0;
+
+			for (along = 0; along < length; along++) {
+				unsigned int rgb = dcp_privacy_colour(mask, along, length, closed);
+
+				if (rgb != DCP_PRIVACY_RED && rgb != DCP_PRIVACY_GREEN &&
+				    (count == 2 || rgb != DCP_PRIVACY_ORANGE))
+					mixed++;
 			}
+			KUNIT_EXPECT_TRUE(test, mixed * 100 > length * 8);
+			KUNIT_EXPECT_TRUE(test, mixed * 100 <= length * 9);
 		}
 	}
-	/* The edge is antialiased. */
-	KUNIT_EXPECT_TRUE(test, partial > 0);
+}
+
+static void privacy_backing_covers_the_shape_and_glow(struct kunit *test)
+{
+	const struct dcp_privacy_rect pill = { 1453, 16, 118, 64, 32, 32 };
+	struct dcp_privacy_layout g;
+	unsigned int pixel;
+	int x, y;
+
+	KUNIT_EXPECT_TRUE(test, dcp_privacy_layout(3024, 1986, 0, 96, &pill, &g));
+	x = g.aperture.x + pill.width / 2;
+	y = g.aperture.y;
+	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, 0, x, y, 255, false), 0);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, x, y - 1, 255, false),
+			0xff000000U | DCP_PRIVACY_GREEN);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, x, y, 255, false),
+			0xff000000U);
+	pixel = dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, x, y - 4, 255, false);
+	KUNIT_EXPECT_EQ(test, pixel >> 24, 255);
+	KUNIT_EXPECT_TRUE(test, (pixel & 0xffffff) > 0);
+	KUNIT_EXPECT_TRUE(test, (pixel & 0xffffff) < DCP_PRIVACY_GREEN);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, 0, 0, 255, false), 0);
+
+	KUNIT_EXPECT_TRUE(test, dcp_privacy_layout(3024, 1890, 96, 96, &pill, &g));
+	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, g.width / 2, 0, 255, false),
+			0xff000000U | DCP_PRIVACY_GREEN);
+	pixel = dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, 0, 0, 255, true);
+	KUNIT_EXPECT_TRUE(test, (pixel >> 24) < 20);
+	KUNIT_EXPECT_TRUE(test, (pixel >> 8 & 0xff) <= (pixel >> 24));
+	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, g.width / 2, 8, 255,
+					       false), 0);
+}
+
+static void privacy_notch_has_two_sides_and_no_top_line(struct kunit *test)
+{
+	const struct dcp_privacy_rect notch = { 1125, 0, 310, 58, 0, 20 };
+	const unsigned int mask = DCP_PRIVACY_CAMERA | DCP_PRIVACY_RAW_MIC;
+	struct dcp_privacy_layout g;
+	int left, right;
+
+	KUNIT_EXPECT_TRUE(test, dcp_privacy_layout(2560, 1664, 0, 64, &notch, &g));
+	left = g.aperture.x;
+	right = left + notch.width;
+	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, mask, left - 1, 0, 255, false),
+			0xff000000U | DCP_PRIVACY_ORANGE);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, mask, right, 0, 255, false),
+			0xff000000U | DCP_PRIVACY_GREEN);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, mask, left + notch.width / 2, 0, 255, false),
+			0xff000000U);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, mask, left + 40, notch.height, 255, false),
+			0xff000000U | DCP_PRIVACY_ORANGE);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, mask, right - 40, notch.height, 255, false),
+			0xff000000U | DCP_PRIVACY_GREEN);
+}
+
+static void indicator_fades_only_after_presentation(struct kunit *test)
+{
+	struct dcp_indicator ind = {};
+	unsigned int level;
+
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
+	KUNIT_EXPECT_EQ(test, ind.level, 1);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_advance_fade(&ind));
+	dcp_ind_present_done(&ind, ind.request);
+	for (level = 2; level <= DCP_IND_FADE_LEVELS; level++) {
+		KUNIT_EXPECT_TRUE(test, dcp_ind_advance_fade(&ind));
+		KUNIT_EXPECT_EQ(test, ind.level, level);
+	}
+	KUNIT_EXPECT_FALSE(test, dcp_ind_advance_fade(&ind));
+	KUNIT_EXPECT_TRUE(test, dcp_ind_stop(&ind));
+	for (level = DCP_IND_FADE_LEVELS; level; level--) {
+		KUNIT_EXPECT_EQ(test, ind.request.mask, DCP_PRIVACY_CAMERA);
+		KUNIT_EXPECT_FALSE(test, dcp_ind_wants_resume(&ind));
+		KUNIT_EXPECT_TRUE(test, dcp_ind_advance_fade(&ind));
+		KUNIT_EXPECT_EQ(test, ind.level, level - 1);
+	}
+	KUNIT_EXPECT_EQ(test, ind.request.mask, 0);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_advance_fade(&ind));
+}
+
+static void indicator_restart_reverses_fade_out(struct kunit *test)
+{
+	struct dcp_indicator ind = {};
+	struct dcp_ind_presentation stopped;
+
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
+	stopped = ind.request;
+	dcp_ind_present_done(&ind, stopped);
+	KUNIT_EXPECT_TRUE(test, dcp_ind_advance_fade(&ind));
+	KUNIT_EXPECT_TRUE(test, dcp_ind_advance_fade(&ind));
+	KUNIT_EXPECT_TRUE(test, dcp_ind_stop(&ind));
+	KUNIT_EXPECT_TRUE(test, dcp_ind_advance_fade(&ind));
+	KUNIT_EXPECT_EQ(test, ind.level, 2);
+
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
+	KUNIT_EXPECT_EQ(test, ind.level, 2);
+	dcp_ind_present_done(&ind, stopped);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_advance_fade(&ind));
+	dcp_ind_present_done(&ind, ind.request);
+	KUNIT_EXPECT_TRUE(test, dcp_ind_advance_fade(&ind));
+	KUNIT_EXPECT_EQ(test, ind.level, 3);
+	KUNIT_EXPECT_TRUE(test, dcp_ind_stop(&ind));
+	dcp_ind_suspend(&ind);
+	KUNIT_EXPECT_EQ(test, ind.request.mask, 0);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_wants_resume(&ind));
+
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_stop(&ind));
+	KUNIT_EXPECT_EQ(test, ind.request.mask, 0);
+}
+
+static void privacy_fade_keeps_the_backing_opaque(struct kunit *test)
+{
+	const struct dcp_privacy_rect pill = { 1453, 16, 118, 64, 32, 32 };
+	struct dcp_privacy_layout g;
+	unsigned int bright, dim, glow;
+	int x, y;
+
+	KUNIT_EXPECT_TRUE(test, dcp_privacy_layout(3024, 1986, 0, 96, &pill, &g));
+	x = g.aperture.x + pill.width / 2;
+	y = g.aperture.y;
+	bright = dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, x, y - 1, 255, true);
+	dim = dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, x, y - 1, 64, true);
+	glow = dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, x, y - 4, 64, true);
+	KUNIT_EXPECT_EQ(test, dim >> 24, 255);
+	KUNIT_EXPECT_EQ(test, glow >> 24, 255);
+	KUNIT_EXPECT_TRUE(test, (dim & 0xffffff) > 0);
+	KUNIT_EXPECT_TRUE(test, (dim & 0xffffff) < (bright & 0xffffff));
+	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, x, y, 64, true),
+			0xff000000U);
 }
 
 static struct kunit_case indicator_cases[] = {
 	KUNIT_CASE(indicator_starts_off),
 	KUNIT_CASE(indicator_confirmed_only_after_present),
 	KUNIT_CASE(indicator_idle_ignores_presents),
-	KUNIT_CASE(indicator_single_owner),
+	KUNIT_CASE(indicator_unchanged_mask),
+	KUNIT_CASE(indicator_changes_capture_mix),
+	KUNIT_CASE(indicator_refused_mix_keeps_capture_owner),
 	KUNIT_CASE(indicator_resumes_only_a_kept_request),
 	KUNIT_CASE(indicator_refused_commit_is_retried),
 	KUNIT_CASE(indicator_retry_ends_with_the_request),
@@ -548,9 +918,20 @@ static struct kunit_case indicator_cases[] = {
 	KUNIT_CASE(indicator_plane_reservation),
 	KUNIT_CASE(indicator_plane_check_reads_the_plane_state),
 	KUNIT_CASE(indicator_non_h17_slot_lifecycle),
-	KUNIT_CASE(indicator_geometry_scales_with_density),
-	KUNIT_CASE(indicator_geometry_clamps),
-	KUNIT_CASE(indicator_paint_is_a_round_dot),
+	KUNIT_CASE(indicator_only_confirms_current_request),
+	KUNIT_CASE(hq_mic_admitted_only_after_its_present),
+	KUNIT_CASE(hq_mic_refused_without_a_display),
+	KUNIT_CASE(hq_mic_joins_and_leaves_a_microphone_mix),
+	KUNIT_CASE(hq_mic_panel_off_policy),
+	KUNIT_CASE(indicator_fades_only_after_presentation),
+	KUNIT_CASE(indicator_restart_reverses_fade_out),
+	KUNIT_CASE(privacy_layout_tracks_scanout),
+	KUNIT_CASE(privacy_colours_blend_only_at_the_seams),
+	KUNIT_CASE(privacy_closed_outline_blends_across_the_join),
+	KUNIT_CASE(privacy_blend_budget_is_shared_by_all_joins),
+	KUNIT_CASE(privacy_backing_covers_the_shape_and_glow),
+	KUNIT_CASE(privacy_notch_has_two_sides_and_no_top_line),
+	KUNIT_CASE(privacy_fade_keeps_the_backing_opaque),
 	{}
 };
 
