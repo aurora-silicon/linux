@@ -58,6 +58,8 @@ BINDINGS = [
     # M3 (G15, struct model): the root version word of the 27.2 InitData layouts.
     ('g16/fw/initdata.rs', 'G15G_26B123', 'layout-version', '26B123', 'G15G', 'word'),
     ('g16/fw/initdata.rs', 'G15S_26B123', 'layout-version', '26B123', 'G15S', 'word'),
+    # M4 (G16G, T8132, struct model): the root version word of the 27.2 InitData layout.
+    ('g16/fw/initdata.rs', 'V26B123', 'layout-version', '26B123', 'G16G', 'word'),
 ]
 
 # Known, deliberate differences between a GPU's facts and the table the driver gives it.

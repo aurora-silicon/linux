@@ -12,29 +12,34 @@ Description:
 			the indicator in every frame the panel shows for as long
 			as it captures: while the panel is powered down nothing
 			is shown at all, and the first frame after it lights
-			again carries the indicator. Starting a camera
-			capture while the panel cannot show the indicator
-			fails. A microphone capture started while the panel
-			is powered down is admitted only while another
-			display is lit, and the panel carries its indicator
-			from its first frame once it lights; with no display
-			lit, starting it fails.
+			again carries the indicator. A new camera or microphone
+			capture with the built-in panel off is admitted only
+			while another display is active. With every display off,
+			a new capture is refused.
 		none
 			The device captures without the kernel's indicator.
-			An AOP microphone with no display indicator route
-			reports "none" continuously. Its capture activity
-			remains available to userspace.
+			This includes camera and microphone devices on a boot
+			with apple_privacy.dangerous_bypass=1, active camera
+			streams while the built-in indicator lacks confirmed
+			coverage, and an AOP microphone with no display
+			indicator route, which reports "none" continuously while
+			its capture activity remains available to userspace.
 
 		The file is created with the device, so it is visible to the
-		device's "add" uevent. When the kernel initially owns the
-		indicator, a camera whose display turns out, once it binds,
-		to have no way to confirm the indicator reads "none" from
-		then on. A kernel-owned microphone reads "none"
-		while a capture runs that was admitted with the built-in
-		panel powered down (its indicator is then on no lit
-		screen), and "kernel" again once that capture stopped. A
-		microphone's changes wake poll(2) with POLLPRI. Read the
-		value when a stream starts.
+		device's "add" uevent. For an idle camera, "kernel" reports
+		that the driver can provide the indicator; a camera whose
+		display turns out, once it binds, to have no way to confirm
+		the indicator reads "none" from then on. For an active
+		camera read the live value at stream start and on display
+		topology or power changes. The camera attribute supports
+		POLLPRI notifications on stream start and stop. After a
+		notification, seek to the start and read again.
+
+		A kernel-owned microphone reads "none" during a capture
+		admitted with the built-in panel powered down (its indicator
+		is then on no lit screen) and "kernel" again once that
+		capture stops. A microphone's ownership changes wake poll(2)
+		with POLLPRI. Read the value when a stream starts.
 
 		An absent file, or any value other than "kernel", means the
 		kernel makes no claim about this device. "kernel" covers the
