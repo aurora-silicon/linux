@@ -42,6 +42,7 @@ use core::{
 use kernel::{
     bindings, c_str, device,
     device::Core,
+    dma::{Device as DmaDevice, DmaMask},
     error::from_err_ptr,
     module_platform_driver, new_mutex, of, platform,
     prelude::*,
@@ -56,12 +57,15 @@ use kernel::{
     workqueue::{self, impl_has_work, new_work, Work, WorkItem},
 };
 
-// The display indicator gate and the lid jack of the snd-soc-aop cards,
-// built into this module as well.
+// The display indicator gate, the lid jack, the card names and the
+// low-power microphone of the snd-soc-aop cards, built into this module as
+// well.
 #[path = "aop_capture_gate.rs"]
 mod aop_capture_gate;
 #[path = "aop_lid.rs"]
 mod aop_lid;
+#[path = "aop_lpai.rs"]
+mod aop_lpai;
 #[path = "aop_mic.rs"]
 mod aop_mic;
 
@@ -2267,19 +2271,22 @@ fn copy_str(target: &mut [u8], source: &CStr) {
 }
 
 /// The built-in microphone card, with the same names as on every Mac
-/// (Documentation/sound/soc/apple-microphones.rst): the array is device 0.
-/// The low-power microphone (device 1) is not supported here yet.
+/// (Documentation/sound/soc/apple-microphones.rst): the array is device 0,
+/// the low-power microphone, where the firmware gives it a ring, device 1.
 struct MicCard {
     card: *mut bindings::snd_card,
     /// The array's PCM, suspended for a system sleep.
     pcm: *mut bindings::snd_pcm,
     data: Arc<T8152AopAudio>,
+    lpai: Option<Arc<aop_lpai::LpaiCapture>>,
+    /// The low-power microphone's PCM, suspended for a system sleep.
+    lpai_pcm: *mut bindings::snd_pcm,
     /// The microphones' jack: unplugged while a lid is closed.
     lid: Arc<MicLid>,
 }
 
 impl MicCard {
-    fn new(data: &Arc<T8152AopAudio>) -> Result<Self> {
+    fn new(pdev: &platform::Device<Core<'_>>, data: &Arc<T8152AopAudio>) -> Result<Self> {
         let fwnode = data.dev.fwnode().ok_or(ENODEV)?;
         let chassis = fwnode
             .property_read::<CString>(c_str!("apple,chassis-name"))
@@ -2309,8 +2316,12 @@ impl MicCard {
             card,
             pcm: ptr::null_mut(),
             data: data.clone(),
+            lpai: None,
+            lpai_pcm: ptr::null_mut(),
             lid,
         };
+        // Its listener is registered from here on: the drop detaches it.
+        this.lpai = lpai_capture(pdev, data);
         // SAFETY: the card is new and unregistered.
         unsafe {
             copy_str(&mut (*card).driver, mic::CARD_DRIVER);
@@ -2349,6 +2360,9 @@ impl MicCard {
         }
         // SAFETY: the card is live and not registered yet.
         unsafe { mic::add_component(card, mic::HQAI_DEVICE, HPAI_CHANNELS, HPAI_RATE)? };
+        if let Some(lpai) = &this.lpai {
+            this.lpai_pcm = lpai.new_pcm(card, mic::LPMIC_DEVICE)?;
+        }
         // On failure the drop below detaches the lid before freeing the card.
         this.lid.attach(&data.dev, card)?;
         // SAFETY: the card is live and complete.
@@ -2371,11 +2385,23 @@ impl MicCard {
             dev_err!(self.data.dev, "unable to suspend the microphone PCM: {}\n", ret);
         }
         self.data.hpai_sleep_stop();
+        if let Some(lpai) = &self.lpai {
+            // SAFETY: as for the array's PCM.
+            let ret = unsafe { bindings::snd_pcm_suspend_all(self.lpai_pcm) };
+            if ret < 0 {
+                dev_err!(self.data.dev, "unable to suspend the low-power PCM: {}\n", ret);
+            }
+            lpai.sleep_stop();
+        }
     }
 }
 
 impl Drop for MicCard {
     fn drop(&mut self) {
+        // No producer report reaches the low-power PCM once the card goes.
+        if let Some(lpai) = &self.lpai {
+            lpai.detach();
+        }
         // The last jack report finishes before the card, and the jack with
         // it, goes away.
         self.lid.detach();
@@ -2424,6 +2450,28 @@ kernel::of_device_table!(
         (of::DeviceId::new(c_str!("apple,t8152-aop-audio")), &HW_CFG_T8152),
     ]
 );
+
+/// The low-power microphone, where the audio node has the DART stream its
+/// ring goes through (T6050: the secure side's I/O buffer stream, bound over
+/// the setup port); optional, the card keeps the array alone without it.
+fn lpai_capture(
+    pdev: &platform::Device<Core<'_>>,
+    data: &Arc<T8152AopAudio>,
+) -> Option<Arc<aop_lpai::LpaiCapture>> {
+    if !data.dev.fwnode().is_some_and(|n| n.property_present(c_str!("iommus"))) {
+        return None;
+    }
+    // SAFETY: no DMA is in flight on this device: its streams use the ADMACs'.
+    if let Err(e) = unsafe { pdev.dma_set_mask_and_coherent(DmaMask::new::<42>()) } {
+        dev_warn!(data.dev, "no low-power microphone PCM: DMA mask {:?}\n", e);
+        return None;
+    }
+    aop_lpai::LpaiCapture::new_setup_ring(pdev.as_ref(), &data.dev, &data.adata, data.service)
+        .unwrap_or_else(|e| {
+            dev_warn!(data.dev, "no low-power microphone PCM: {:?}\n", e);
+            None
+        })
+}
 
 /// A system sleep: a capture's samples must not outlive it, or reach
 /// userspace after the wake before the display shows the indicator again.
@@ -2573,7 +2621,7 @@ impl platform::Driver for T8152AopAudioDriver {
             // This is standby only: no DMA, running state or codec unmute.
             // No userspace stream can race this before card registration.
             match data.set_power(&data.cout, POWER_STATE_PW0)
-                .and_then(|_| MicCard::new(&data))
+                .and_then(|_| MicCard::new(pdev, &data))
             {
                 Ok(card) => Some(card),
                 Err(e) => {
