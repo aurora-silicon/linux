@@ -308,7 +308,7 @@ impl G18FirmwareMemory {
         // the exact plan rather than refuse a dispatch the base driver admits.
         let prepared = match self.prepare_application_compute_attempt(dev, vm,
             command, knobs, 0, replacement) {
-            Err(error) if error == ENOMEM && knobs.fastpath_active
+            Err(error) if (error == ENOMEM || error == ENOSPC) && knobs.fastpath_active
                 && replacement.is_some() && replacement != metadata_plan
                 && self.application_compute_unpublished() => {
                 self.prepare_application_compute_attempt(dev, vm, command, knobs, 0,

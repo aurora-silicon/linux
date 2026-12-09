@@ -2,10 +2,9 @@
 /*
  * Software camera indicator: pure state and policy.
  *
- * The kernel draws a small green dot on a swap layer that userspace cannot
- * address. It is best effort: the camera never waits on it and never
- * depends on it. It is NOT the secure indicator Apple's firmware draws
- * outside the OS: root who can run its own kernel defeats it.
+ * The kernel draws the capture outline on a swap layer that userspace cannot
+ * address. The software gate requires a confirmed present before capture.
+ * Its protection against userspace depends on a trusted kernel.
  */
 #ifndef DCP_INDICATOR_H
 #define DCP_INDICATOR_H
@@ -20,131 +19,36 @@
 
 enum dcp_ind_state {
 	DCP_IND_OFF,
-	/* Requested; no present carrying the dot has completed yet. */
+	/* Requested; no present carrying the indicator has completed yet. */
 	DCP_IND_PENDING,
-	/* A present carrying the dot completed. */
+	/* A present carrying the indicator completed. */
 	DCP_IND_LIT,
 };
 
-/*
- * The dot is sized in millimetres on the panel, not in pixels, so it looks the
- * same on every panel: about the size of the camera-in-use dot macOS draws,
- * inset from the top-right corner by enough to clear a rounded panel corner.
- */
-#define DCP_IND_DOT_UM		2000
-#define DCP_IND_INSET_UM	1000
-/* Below this an antialiased circle no longer reads as a dot. */
-#define DCP_IND_DOT_MIN		8
-/*
- * The side of the surface, and of the buffer: the surface is the whole
- * framebuffer. It is larger than the dot, transparent around it, and larger
- * than the 32x32 DCP needs of a blended surface (see plane.c).
- */
-#define DCP_IND_SURF		64
-/*
- * A panel whose width is unknown: the dot and inset above at 9 pixels per
- * millimetre, the density of the internal panels the indicator is wired on
- * (8.6 to 10.0).
- */
-#define DCP_IND_FALLBACK_DOT	18
-#define DCP_IND_FALLBACK_INSET	9
-/* Apple system green. */
-#define DCP_IND_RGB		0x34c759
-
-/*
- * Where the dot goes: a square surface of side pixels at (x, y) on the CRTC,
- * with the dot of diameter dot in its top-right corner. The surface reaches
- * left of and below the dot and is transparent there.
- */
-struct dcp_ind_geometry {
-	unsigned int dot;
-	unsigned int side;
-	unsigned int x, y;
+/* Mask zero represents an empty layer. The generation separates successive requests. */
+struct dcp_ind_presentation {
+	unsigned int generation;
+	unsigned int mask;
 };
 
-/* Micrometres on a panel width_mm wide to pixels of a mode hdisplay wide, rounded. */
-static inline unsigned int dcp_ind_um_to_px(unsigned int um, unsigned int hdisplay,
-					    unsigned int width_mm)
+#define DCP_IND_FADE_LEVELS 4
+
+static inline bool dcp_ind_same_presentation(struct dcp_ind_presentation a,
+					    struct dcp_ind_presentation b)
 {
-	return (um * hdisplay + width_mm * 500) / (width_mm * 1000);
-}
-
-/*
- * The geometry for a mode hdisplay x vdisplay on a panel width_mm wide (0:
- * unknown). The pixels per millimetre are those of the mode, so a scaled mode
- * gets the same physical dot. -ERANGE: the mode cannot hold the surface.
- */
-static inline int dcp_ind_geometry(unsigned int hdisplay, unsigned int vdisplay,
-				   unsigned int width_mm, struct dcp_ind_geometry *g)
-{
-	unsigned int dot = DCP_IND_FALLBACK_DOT, inset = DCP_IND_FALLBACK_INSET;
-	unsigned int side = DCP_IND_SURF;
-
-	/* width-mm is at most 2550 mm (dcp-panel-adt.c), so this cannot overflow. */
-	if (width_mm && width_mm <= 2550 && hdisplay <= 16384) {
-		dot = dcp_ind_um_to_px(DCP_IND_DOT_UM, hdisplay, width_mm);
-		inset = dcp_ind_um_to_px(DCP_IND_INSET_UM, hdisplay, width_mm);
-	}
-	if (dot < DCP_IND_DOT_MIN)
-		dot = DCP_IND_DOT_MIN;
-	if (dot > side)
-		dot = side;
-	if (side > hdisplay || side > vdisplay)
-		return -ERANGE;
-	/* DCP takes no surface that reaches off the screen. */
-	if (inset > hdisplay - side)
-		inset = hdisplay - side;
-	if (inset > vdisplay - side)
-		inset = vdisplay - side;
-	g->dot = dot;
-	g->side = side;
-	g->x = hdisplay - inset - side;
-	g->y = inset;
-	return 0;
-}
-
-/*
- * Paint a side x side ARGB8888 buffer (pitch: side pixels): transparent but
- * for a dot of diameter dot in its top-right corner. The edge is antialiased:
- * each pixel's alpha is the share of 4x4 subsamples inside the circle.
- * Pre-multiplied blending takes the colour scaled by that alpha, coverage
- * blending the colour itself; either way a pixel outside the dot is 0,
- * transparent in both.
- */
-static inline void dcp_ind_paint(uint32_t *px, unsigned int side, unsigned int dot,
-				 bool premultiplied)
-{
-	/* In eighths of a pixel: subsamples sit at 1, 3, 5 and 7 in each pixel. */
-	int cx = 8 * (int)side - 4 * (int)dot, cy = 4 * (int)dot, r = 4 * (int)dot;
-	unsigned int x, y, i, j;
-
-	for (y = 0; y < side; y++) {
-		for (x = 0; x < side; x++) {
-			unsigned int n = 0, a, c, rgb = 0;
-
-			for (j = 0; j < 4; j++) {
-				for (i = 0; i < 4; i++) {
-					int dx = 8 * (int)x + 1 + 2 * (int)i - cx;
-					int dy = 8 * (int)y + 1 + 2 * (int)j - cy;
-
-					n += dx * dx + dy * dy <= r * r;
-				}
-			}
-			a = (n * 255 + 8) / 16;
-			for (c = 0; c < 24 && a; c += 8) {
-				unsigned int v = (DCP_IND_RGB >> c) & 0xff;
-
-				rgb |= (premultiplied ? (v * a + 127) / 255 : v) << c;
-			}
-			px[y * side + x] = a ? (uint32_t)a << 24 | rgb : 0;
-		}
-	}
+	return a.generation == b.generation && a.mask == b.mask;
 }
 
 struct dcp_indicator {
 	enum dcp_ind_state state;
-	/* Requested and not ended: it survives a DRM unbind, so the next bind shows it again. */
-	bool wanted;
+	/* The requested mask survives a DRM unbind, so the next bind can show it again. */
+	struct dcp_ind_presentation request;
+	unsigned int level;
+	enum {
+		DCP_IND_FADE_NONE,
+		DCP_IND_FADE_IN,
+		DCP_IND_FADE_OUT,
+	} fade;
 	/* A commit refused for a pending flip, and which one is being retried. */
 	enum {
 		DCP_IND_RETRY_NONE,
@@ -153,36 +57,109 @@ struct dcp_indicator {
 	} retry;
 };
 
-/* One owner at a time: a second request cannot reset a running one. */
-static inline int dcp_ind_begin(struct dcp_indicator *ind)
+/* An unchanged mask cannot reset a live request. A change keeps its brightness. */
+static inline int dcp_ind_begin(struct dcp_indicator *ind, unsigned int mask)
 {
-	if (ind->state != DCP_IND_OFF)
+	if (!mask)
+		return -EINVAL;
+	if (ind->state != DCP_IND_OFF && ind->request.mask == mask)
 		return -EBUSY;
+	/* An idle layer starts dim. A new capture can also reverse a fade-out. */
+	if (ind->state == DCP_IND_OFF && ind->fade != DCP_IND_FADE_OUT)
+		ind->level = 1;
+	ind->fade = ind->level < DCP_IND_FADE_LEVELS ? DCP_IND_FADE_IN : DCP_IND_FADE_NONE;
 	ind->state = DCP_IND_PENDING;
-	ind->wanted = true;
-	/* This request puts the dot on again, so a retried off has no meaning. */
+	ind->request.generation++;
+	ind->request.mask = mask;
+	/* This request shows the indicator again, so a retried off has no meaning. */
 	ind->retry = DCP_IND_RETRY_NONE;
 	return 0;
 }
 
-/* A completed present: the first one that carried the dot confirms it. */
-static inline void dcp_ind_present_done(struct dcp_indicator *ind, bool dot_shown)
+/* A swap for an older request or a different mask cannot confirm this request. */
+static inline void dcp_ind_present_done(struct dcp_indicator *ind,
+					struct dcp_ind_presentation shown)
 {
-	if (ind->state == DCP_IND_PENDING && dot_shown)
+	if (ind->state == DCP_IND_PENDING && dcp_ind_same_presentation(ind->request, shown))
 		ind->state = DCP_IND_LIT;
+}
+
+static inline bool dcp_ind_confirmed(const struct dcp_indicator *ind,
+				    struct dcp_ind_presentation request)
+{
+	return ind->state == DCP_IND_LIT && dcp_ind_same_presentation(ind->request, request);
+}
+
+/* Only the confirmed mix can add a new owner. A refusal changes no owners. */
+static inline bool dcp_ind_capture_admit(const struct dcp_indicator *ind,
+					struct dcp_ind_presentation request,
+					unsigned int kind, unsigned int *active)
+{
+	if (request.mask != (*active | kind) || !dcp_ind_confirmed(ind, request))
+		return false;
+	*active = request.mask;
+	return true;
+}
+
+/*
+ * A new capture that the internal panel refused because it is off. With
+ * another display lit, the user looks there and the desktop shows its own
+ * indicator, so the capture is admitted, and its demand is kept like that of
+ * a capture that started before the blank: the panel shows the indicator in
+ * its first frame when it lights again. With no display lit nobody could see
+ * any indicator: it stays refused.
+ */
+static inline bool dcp_ind_desktop_admits(bool internal_off, bool other_display_lit)
+{
+	return internal_off && other_display_lit;
 }
 
 /* The request is over: stopped, failed or withdrawn. An on retry has no request left. */
 static inline void dcp_ind_end(struct dcp_indicator *ind)
 {
 	ind->state = DCP_IND_OFF;
-	ind->wanted = false;
+	ind->request.mask = 0;
+	ind->level = 0;
+	ind->fade = DCP_IND_FADE_NONE;
 	ind->retry = DCP_IND_RETRY_NONE;
+}
+
+/* Fade a presented layer after capture stops. An unconfirmed layer clears immediately. */
+static inline bool dcp_ind_stop(struct dcp_indicator *ind)
+{
+	if (ind->fade == DCP_IND_FADE_OUT)
+		return true;
+	if (ind->state != DCP_IND_LIT) {
+		dcp_ind_end(ind);
+		return false;
+	}
+	ind->state = DCP_IND_OFF;
+	ind->retry = DCP_IND_RETRY_NONE;
+	ind->fade = DCP_IND_FADE_OUT;
+	return true;
+}
+
+static inline bool dcp_ind_advance_fade(struct dcp_indicator *ind)
+{
+	if (ind->fade == DCP_IND_FADE_OUT) {
+		if (!--ind->level)
+			dcp_ind_end(ind);
+		return true;
+	}
+	if (ind->fade != DCP_IND_FADE_IN || ind->state != DCP_IND_LIT)
+		return false;
+	if (++ind->level == DCP_IND_FADE_LEVELS)
+		ind->fade = DCP_IND_FADE_NONE;
+	return true;
 }
 
 /* The plane is gone (DRM unbind) but the camera may still stream: keep the request. */
 static inline void dcp_ind_suspend(struct dcp_indicator *ind)
 {
+	if (ind->fade == DCP_IND_FADE_OUT)
+		ind->request.mask = 0;
+	ind->level = 0;
+	ind->fade = DCP_IND_FADE_NONE;
 	ind->state = DCP_IND_OFF;
 	ind->retry = DCP_IND_RETRY_NONE;
 }
@@ -231,11 +208,11 @@ static inline int dcp_ind_retry(struct dcp_indicator *ind, bool plane,
  * The display came back (system resume) and the resume commit is done. The
  * reserved plane comes back dark: suspend disabled it, and the resume commit
  * that names the kernel's framebuffer is put back to that disabled state
- * (DCP_IND_PLANE_RESTORE). So the dot is OFF again and a kept request asks
+ * (DCP_IND_PLANE_RESTORE). So the indicator is OFF again and a kept request asks
  * anew. A lit plane here means a set(true) landed between the resume commit
  * and this call: its commit is already on the panel, and resetting its state
  * would make the new request an unchanged plane, no swap would follow, and the
- * watch would withdraw the dot.
+ * watch would withdraw the indicator.
  */
 static inline void dcp_ind_display_resumed(struct dcp_indicator *ind, bool plane_dark)
 {
@@ -246,17 +223,17 @@ static inline void dcp_ind_display_resumed(struct dcp_indicator *ind, bool plane
 /* Wanted but not on the panel: the next present after a rebind asks again. */
 static inline bool dcp_ind_wants_resume(const struct dcp_indicator *ind)
 {
-	return ind->wanted && ind->state == DCP_IND_OFF;
+	return ind->request.mask && ind->state == DCP_IND_OFF && ind->fade != DCP_IND_FADE_OUT;
 }
 
 /*
  * Non-H17 IOMFB templates do not retain a full per-present scanout snapshot:
- * track the indicator slot's presented and in-flight framebuffer pointers
- * alongside the indicator state.
+ * Copy the presented and in-flight request values while the framebuffer is
+ * referenced by the swap. The slot does not hold a framebuffer reference.
  */
 struct dcp_ind_slot {
-	struct drm_framebuffer *presented;
-	struct drm_framebuffer *pending;
+	struct dcp_ind_presentation presented;
+	struct dcp_ind_presentation pending;
 };
 
 /*
@@ -267,22 +244,22 @@ struct dcp_ind_slot {
 static inline bool dcp_ind_slot_prepare(struct dcp_ind_slot *slot,
 					const struct dcp_indicator *ind,
 					bool touched,
-					struct drm_framebuffer *fb)
+					struct dcp_ind_presentation frame)
 {
 	if (touched) {
-		slot->pending = fb;
+		slot->pending = frame;
 		return false;
 	}
-	if (slot->presented && !ind->wanted) {
-		slot->pending = NULL;
+	if (slot->presented.mask && !ind->request.mask) {
+		slot->pending = (struct dcp_ind_presentation){};
 		return true;
 	}
 	slot->pending = slot->presented;
 	return false;
 }
 
-/* Complete a non-H17 swap: promote the in-flight slot fb and return it. */
-static inline struct drm_framebuffer *dcp_ind_slot_complete(struct dcp_ind_slot *slot)
+/* Complete a non-H17 swap: promote the in-flight presentation and return it. */
+static inline struct dcp_ind_presentation dcp_ind_slot_complete(struct dcp_ind_slot *slot)
 {
 	slot->presented = slot->pending;
 	return slot->presented;
@@ -297,8 +274,7 @@ static inline void dcp_ind_slot_abort(struct dcp_ind_slot *slot)
 /* Drop both presented and in-flight state (power-off, sleep, shutdown, release). */
 static inline void dcp_ind_slot_reset(struct dcp_ind_slot *slot)
 {
-	slot->presented = NULL;
-	slot->pending = NULL;
+	*slot = (struct dcp_ind_slot){};
 }
 
 enum dcp_ind_plane_action {
@@ -317,7 +293,7 @@ enum dcp_ind_plane_action {
  * sits on (DPMS off, suspend, shutdown), the plane is left alone. The kernel's
  * own framebuffer is not userspace: suspend saves it and resume commits it
  * back, and refusing that would fail the resume, so it is put back like a clear
- * (the display resuming then asks for the dot again).
+ * (the display resuming then asks for the indicator again).
  */
 static inline enum dcp_ind_plane_action dcp_ind_plane_policy(bool reserved_plane,
 							      bool kernel_commit, bool unchanged,

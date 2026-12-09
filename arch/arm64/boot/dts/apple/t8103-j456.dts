@@ -127,6 +127,8 @@
 	apple,chassis-name = "J456";
 	apple,machine-kind = "iMac";
 	apple,no-beamforming;
+	apple,hpai-indicator = <&dcp>;
+	apple,lpai-indicator = <&dcp>;
 };
 
 / {
@@ -157,7 +159,6 @@
 #include "isp-imx364.dtsi"
 
 &isp {
-	apple,camera-indicator = <&dcp>;
 	apple,platform-id = <2>;
 };
 

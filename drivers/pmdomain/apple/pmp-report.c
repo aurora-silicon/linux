@@ -5,6 +5,10 @@
  * Copyright The Asahi Linux Contributors
  */
 
+#ifdef CONFIG_ARM64
+#include <asm/arch_timer.h>
+#endif
+#include <clocksource/arm_arch_timer.h>
 #include <linux/atomic.h>
 #include <linux/bitfield.h>
 #include <linux/completion.h>
@@ -1911,6 +1915,11 @@ struct pmp_floor {
 	u64 *cpu_idle, *cpu_wall;
 	unsigned int *cluster_sum;	/* per sample, indexed by the cluster's first CPU */
 	u64 gpu_prev, last_ns;
+	unsigned long next_sample;
+	/* Legacy firmware windows, protected by pmp_floor_gpu.lock. */
+	u64 fw_busy_ns, fw_admitted, fw_end, fw_span;
+	unsigned int fw_gpu_pct;
+	bool fw_active;
 	unsigned int cpu_pct, cpu_sum, gpu_pct, reason, raise_reason;
 	/* Counters. */
 	u64 samples, raises, drops, raise_ok, raise_unconfirmed;
@@ -1925,6 +1934,16 @@ static struct {
 	struct pmp_floor *wake;
 } pmp_floor_gpu = { .lock = __SPIN_LOCK_UNLOCKED(pmp_floor_gpu.lock) };
 
+/* Legacy AGX firmware timestamps use the physical system counter. */
+static u64 pmp_floor_fw_now(void)
+{
+#ifdef CONFIG_ARM64
+	return __arch_counter_get_cntpct_stable();
+#else
+	return 0;
+#endif
+}
+
 /* Cancel every CPU's deferrable sampler; true if one was pending. Atomic-safe. */
 static bool pmp_floor_cancel_idle(struct pmp_floor *f)
 {
@@ -1934,6 +1953,19 @@ static bool pmp_floor_cancel_idle(struct pmp_floor *f)
 	for_each_possible_cpu(cpu)
 		pending |= cancel_delayed_work(&per_cpu_ptr(f->idle, cpu)->work);
 	return pending;
+}
+
+/* A timed worker may run before the shared deadline; preserve a fresh report. */
+static bool pmp_floor_fw_demand(struct pmp_floor *f)
+{
+	unsigned long flags;
+	bool demand;
+
+	spin_lock_irqsave(&pmp_floor_gpu.lock, flags);
+	demand = pmp_floor_fw_live(f->fw_end, f->fw_span, pmp_floor_fw_now()) &&
+		 f->fw_gpu_pct >= f->cfg.gpu_busy_pct;
+	spin_unlock_irqrestore(&pmp_floor_gpu.lock, flags);
+	return demand;
 }
 
 static void pmp_floor_queue(struct pmp_floor *f)
@@ -1951,8 +1983,8 @@ static void pmp_floor_queue(struct pmp_floor *f)
 	 * then samples within a period. A GPU busy edge moves it back.
 	 * Already pending samplers stay as they are.
 	 */
-	if (!f->gov.raised) {
-		cancel_delayed_work(&f->work);
+	if (!f->gov.raised && f->gpu_pct < f->cfg.gpu_busy_pct && !pmp_floor_fw_demand(f)) {
+		/* A report arriving during this sample may have queued timed work. */
 		cpus_read_lock();
 		for_each_online_cpu(cpu)
 			queue_delayed_work_on(cpu, system_freezable_power_efficient_wq,
@@ -1996,7 +2028,49 @@ void apple_pmp_floor_gpu_activity(bool busy)
 }
 EXPORT_SYMBOL_GPL(apple_pmp_floor_gpu_activity);
 
-static u64 pmp_floor_gpu_busy_ns(u64 now, u64 *edges)
+/**
+ * apple_pmp_floor_gpu_account() - credit a completed GPU utilization window
+ * @start: firmware counter at the start of the measurement
+ * @end: firmware counter at the end
+ * @hz: firmware counter frequency
+ * @busy_ns: time spent busy in that window, in nanoseconds
+ * @pct: measured utilization (0..100), or zero on a power transition
+ *
+ * The legacy firmware supplies measured windows instead of submission edges.
+ * One window can span many governor samples. Keep its measured percentage
+ * for one reporting interval, capped at one second if the firmware stops.
+ */
+void apple_pmp_floor_gpu_account(u64 start, u64 end, u64 hz, u64 busy_ns, unsigned int pct)
+{
+	struct pmp_floor *f;
+	unsigned long flags;
+
+	spin_lock_irqsave(&pmp_floor_gpu.lock, flags);
+	f = pmp_floor_gpu.wake;
+	if (f && f->fw_active) {
+		u64 now = pmp_floor_fw_now();
+		u32 rate = arch_timer_get_rate();
+
+		/* Legacy AGX timestamps run on the architectural system counter. */
+		f->fw_span = hz == rate ? pmp_floor_fw_span(start, end, now, f->fw_admitted,
+							    rate) : 0;
+		f->fw_end = end;
+		f->fw_gpu_pct = f->fw_span && pct <= 100 ? pct : 0;
+		if (f->fw_span)
+			f->fw_busy_ns += busy_ns;
+		if (f->fw_gpu_pct >= f->cfg.gpu_busy_pct &&
+		    pmp_floor_fw_live(end, f->fw_span, now)) {
+			pmp_floor_cancel_idle(f);
+			queue_delayed_work(system_freezable_power_efficient_wq, &f->work,
+					   msecs_to_jiffies(PMP_FLOOR_SAMPLE_MS));
+		}
+	}
+	spin_unlock_irqrestore(&pmp_floor_gpu.lock, flags);
+}
+EXPORT_SYMBOL_GPL(apple_pmp_floor_gpu_account);
+
+static u64 pmp_floor_gpu_busy_ns(struct pmp_floor *f, u64 now, u64 *edges,
+				 unsigned int *fw_pct, u64 *fw_busy)
 {
 	unsigned long flags;
 	u64 ns;
@@ -2007,6 +2081,11 @@ static u64 pmp_floor_gpu_busy_ns(u64 now, u64 *edges)
 		ns += now - pmp_floor_gpu.since;
 	if (edges)
 		*edges = pmp_floor_gpu.edges;
+	if (fw_pct)
+		*fw_pct = pmp_floor_fw_live(f->fw_end, f->fw_span, pmp_floor_fw_now()) ?
+			  f->fw_gpu_pct : 0;
+	if (fw_busy)
+		*fw_busy = f->fw_busy_ns;
 	spin_unlock_irqrestore(&pmp_floor_gpu.lock, flags);
 	return ns;
 }
@@ -2088,9 +2167,23 @@ static void pmp_floor_release(struct pmp_floor *f, u64 now, const char *why)
 		dev_info(f->dev, "memory floor release (%s), valid floor 0 published\n", why);
 }
 
+/* Serialize report admission and wakeups with sleep, disable and fault. */
+static void pmp_floor_fw_enable(struct pmp_floor *f, bool active)
+{
+	unsigned long flags;
+
+	lockdep_assert_held(&f->lock);
+	spin_lock_irqsave(&pmp_floor_gpu.lock, flags);
+	f->fw_active = active;
+	f->fw_admitted = active ? pmp_floor_fw_now() : 0;
+	f->fw_span = 0;
+	spin_unlock_irqrestore(&pmp_floor_gpu.lock, flags);
+}
+
 static void pmp_floor_fault(struct pmp_floor *f, u64 now, const char *why)
 {
 	f->faulted = true;
+	pmp_floor_fw_enable(f, false);
 	f->why = why;
 	pmp_floor_release(f, now, why);
 	dev_warn(f->dev, "memory floor fault: %s; governor stopped, valid floor 0 published (DVFS-STATE %#llx/%#llx/%#llx/%#llx)\n",
@@ -2141,6 +2234,7 @@ static void pmp_floor_check(struct pmp_floor *f, u64 now)
 		f->drop_unconfirmed++;
 		/* Floor 0 is already published; nothing further is written. */
 		f->faulted = true;
+		pmp_floor_fw_enable(f, false);
 		f->why = "release unconfirmed: DVFS-STATE did not change after floor 0";
 		dev_warn(f->dev, "memory floor fault: %s (%#llx/%#llx/%#llx/%#llx); governor stopped\n",
 			 f->why, f->resp[0], f->resp[1], f->resp[2], f->resp[3]);
@@ -2149,6 +2243,9 @@ static void pmp_floor_check(struct pmp_floor *f, u64 now)
 
 static void pmp_floor_prime(struct pmp_floor *f)
 {
+	pmp_floor_fw_enable(f, f->admitted && f->enabled && !f->faulted &&
+			    !f->suspended && !f->stopped);
+	f->gpu_pct = 0;
 	f->primed = false;
 	f->gov.streak = 0;
 }
@@ -2200,15 +2297,16 @@ static void pmp_floor_sample_cpus(struct pmp_floor *f, u64 period,
 static void pmp_floor_sample(struct pmp_floor *f)
 {
 	u64 now = ktime_get_ns(), gpu, period = (u64)PMP_FLOOR_SAMPLE_MS * NSEC_PER_MSEC;
-	unsigned int cpct = 0, csum = 0;
+	unsigned int cpct = 0, csum = 0, fw_pct;
 	enum pmp_floor_action act;
 
 	f->samples++;
 	pmp_floor_sample_cpus(f, period, &cpct, &csum);
-	gpu = pmp_floor_gpu_busy_ns(now, NULL);
+	gpu = pmp_floor_gpu_busy_ns(f, now, NULL, &fw_pct, NULL);
 	f->cpu_pct = cpct;
 	f->cpu_sum = csum;
 	f->gpu_pct = f->primed ? pmp_floor_busy_pct(gpu - f->gpu_prev, now - f->last_ns) : 0;
+	f->gpu_pct = max(f->gpu_pct, fw_pct);
 	f->gpu_prev = gpu;
 	f->last_ns = now;
 	f->reason = (f->primed && pmp_floor_cpu_demand(&f->cfg, cpct, csum)) |
@@ -2228,20 +2326,16 @@ static void pmp_floor_sample(struct pmp_floor *f)
 	}
 }
 
-static void pmp_floor_run(struct pmp_floor *f, bool idle)
+static void pmp_floor_run(struct pmp_floor *f)
 {
-	u64 half = (u64)PMP_FLOOR_SAMPLE_MS * NSEC_PER_MSEC / 2;
-
 	mutex_lock(&f->lock);
 	if (!f->stopped && !f->suspended && !f->faulted && f->enabled &&
 	    apple_sleep_pmp_sram_ok()) {
-		/*
-		 * Several running CPUs' samplers expire together; the first
-		 * samples and the others only re-arm, keeping one period.
-		 */
-		if (!idle || f->gov.raised || !f->primed ||
-		    ktime_get_ns() - f->last_ns >= half)
+		/* Timed and deferrable workers can expire together. Count the period once. */
+		if (!f->primed || time_after_eq(jiffies, f->next_sample)) {
+			f->next_sample = jiffies + msecs_to_jiffies(PMP_FLOOR_SAMPLE_MS);
 			pmp_floor_sample(f);
+		}
 		pmp_floor_queue(f);
 	}
 	mutex_unlock(&f->lock);
@@ -2249,14 +2343,14 @@ static void pmp_floor_run(struct pmp_floor *f, bool idle)
 
 static void pmp_floor_work(struct work_struct *work)
 {
-	pmp_floor_run(container_of(to_delayed_work(work), struct pmp_floor, work), false);
+	pmp_floor_run(container_of(to_delayed_work(work), struct pmp_floor, work));
 }
 
 static void pmp_floor_idle_work(struct work_struct *work)
 {
 	struct pmp_floor_idle *i = container_of(to_delayed_work(work), struct pmp_floor_idle, work);
 
-	pmp_floor_run(i->f, true);
+	pmp_floor_run(i->f);
 }
 
 /*
@@ -2482,6 +2576,7 @@ static ssize_t enable_store(struct device *dev, struct device_attribute *a,
 			pmp_floor_prime(f);
 			pmp_floor_queue(f);
 		} else {
+			pmp_floor_fw_enable(f, false);
 			pmp_floor_release(f, ktime_get_ns(), "disabled");
 		}
 	}
@@ -2493,10 +2588,12 @@ static DEVICE_ATTR_RW(enable);
 static ssize_t status_show(struct device *dev, struct device_attribute *a, char *buf)
 {
 	struct pmp_floor *f = pmp_floor_of(dev);
-	u64 now = ktime_get_ns(), edges, gpu = pmp_floor_gpu_busy_ns(now, &edges);
+	u64 now = ktime_get_ns(), edges, fw_busy, gpu;
 	u64 held;
 	int n;
 
+	gpu = pmp_floor_gpu_busy_ns(f, now, &edges, NULL, &fw_busy);
+	gpu += fw_busy;
 	mutex_lock(&f->lock);
 	if (f->admitted && !f->stopped)
 		pmp_floor_read_state(f);
@@ -2693,6 +2790,7 @@ static int apple_pmp_report_suspend(struct device *dev)
 		return 0;
 	mutex_lock(&f->lock);
 	WRITE_ONCE(f->suspended, true);
+	pmp_floor_fw_enable(f, false);
 	if (f->admitted && !f->stopped)
 		pmp_floor_release(f, ktime_get_ns(), "suspend");
 	mutex_unlock(&f->lock);
@@ -3706,9 +3804,14 @@ static int apple_pmp_report_entry_resume_noirq(struct device *dev)
 	return ret;
 }
 
+/*
+ * Only system suspend (s2idle / S2R) withdraws release-for-sleep entries here:
+ * on cold hibernation restore the PMP is still halted during .restore_noirq and
+ * apple_pmp_pm_notify() replays all active report requests after PMP restarts.
+ */
 static const struct dev_pm_ops apple_pmp_report_entry_pm_ops = {
-	NOIRQ_SYSTEM_SLEEP_PM_OPS(apple_pmp_report_entry_suspend_noirq,
-				  apple_pmp_report_entry_resume_noirq)
+	.suspend_noirq = pm_sleep_ptr(apple_pmp_report_entry_suspend_noirq),
+	.resume_noirq = pm_sleep_ptr(apple_pmp_report_entry_resume_noirq),
 };
 
 static int apple_pmp_report_entry_power_on(struct generic_pm_domain *genpd)

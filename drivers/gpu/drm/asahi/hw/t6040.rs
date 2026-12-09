@@ -74,6 +74,7 @@ const BASE: Config = Config {
     adopt_root_entries: false,
     fabric_bridge: false,
     sleep_restart: true,
+    hib_keep_clients: true,
     // The firmware's per-slot recovery keys are not known for this build; recovery relies on
     // the firmware's own blame.
     recovery_slot_keys: None,
@@ -170,11 +171,77 @@ const REGION_C: RegionCConfig = RegionCConfig {
     ],
 };
 
+/// The ranges iBoot fills in the 25G83 G16S TEXT: 0x224, 0x23c, the 39 boot parameter records from
+/// 0x59839 and the two tunable tables at 0x59a6a/0x59dba.
+pub(crate) const BOOT_FILLED_25G83: &[(u32, u32)] = &[
+    (0x224, 4),
+    (0x23c, 8),
+    (0x59841, 8),
+    (0x59851, 8),
+    (0x59861, 8),
+    (0x59871, 8),
+    (0x59881, 8),
+    (0x59891, 8),
+    (0x598a1, 8),
+    (0x598b1, 4),
+    (0x598bd, 1),
+    (0x598c6, 8),
+    (0x598d6, 8),
+    (0x598e6, 4),
+    (0x598f2, 8),
+    (0x59902, 1),
+    (0x5990b, 1),
+    (0x59914, 8),
+    (0x59924, 8),
+    (0x59934, 8),
+    (0x59944, 8),
+    (0x59954, 8),
+    (0x59964, 8),
+    (0x59974, 8),
+    (0x59984, 8),
+    (0x59994, 8),
+    (0x599a4, 8),
+    (0x599b4, 8),
+    (0x599c4, 8),
+    (0x599d4, 4),
+    (0x599e0, 8),
+    (0x599f0, 4),
+    (0x599fc, 4),
+    (0x59a08, 8),
+    (0x59a18, 8),
+    (0x59a28, 1),
+    (0x59a31, 8),
+    (0x59a41, 8),
+    (0x59a51, 4),
+    (0x59a5d, 1),
+    (0x59a66, 4),
+    (0x59a6d, 1),
+    (0x59a6e, 0x34c),
+    (0x59dbd, 1),
+    (0x59dbe, 0x34c),
+];
+
 /// The macOS 26.6.2 boot firmware (iBoot mBoot-18000.161.10) loads the 25G83 GPU firmware.
 const BUILD_25G83: fw::variant::Build = fw::variant::Build {
     os_version: [26, 6, 2],
     name: "macOS 26.6.2 (25G83, iBoot mBoot-18000.161.10)",
     images: &[
+        // Build b000 of armfw_g16s.im4p in 25G83 with every range iBoot fills zeroed, so one
+        // digest covers every T6040 board. A 20-core J616s booted with only this entry admitted
+        // and matched it. The per-board entries below stay until a second T6040 board (J614s or
+        // J773s) boots the same way.
+        crate::fwid::FirmwareBuild {
+            name: "Apple GFX 25G83 for T6040 (build b000, iBoot-filled ranges zeroed)",
+            text_size: 0x60000,
+            data_size: 0x138000,
+            entropy: &[[0x59839, 0x5991c]],
+            boot_filled: BOOT_FILLED_25G83,
+            text_sha256: [
+                0x05, 0x63, 0x4f, 0x4a, 0x10, 0xb9, 0x68, 0xb1, 0xff, 0xef, 0x31, 0x08, 0xc3, 0x1a,
+                0x1d, 0xc0, 0x4a, 0xca, 0x8e, 0x4f, 0xe2, 0x1c, 0x6d, 0x72, 0xe3, 0xce, 0x80, 0x0f,
+                0x33, 0x81, 0x0e, 0xae,
+            ],
+        },
         crate::fwid::FirmwareBuild {
             name: "Apple GFX 25G83 for T6040 (normalized loaded image)",
             text_size: 0x60000,

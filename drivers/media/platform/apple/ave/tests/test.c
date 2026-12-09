@@ -84,6 +84,16 @@ static void facts(void)
 	assert(ave_layout_26b123.bytes[0][AVE_IMAGE_PROCESS] == 0x6e08);
 	assert(ave_layout_26b123.bytes[1][AVE_IMAGE_PROCESS] == 0x78c8);
 	assert(ave_fw_check_build(&dev) == -EOPNOTSUPP);
+
+	/* The M1 Max image runs the M1 Pro's 6070.11.1 command layout. */
+	dev.text_crc = AVE_FW_TEXT_CRC_T6001_6070;
+	dev.layout = ave_layout_for_crc(dev.text_crc);
+	assert(dev.layout == &ave_layout_6070_11_1);
+	assert(ave_fw_check_build(&dev) == 0);
+	dev.text_crc = 0x460c7a7c;
+	dev.layout = ave_layout_for_crc(dev.text_crc);
+	assert(ave_fw_check_build(&dev) == 0);
+
 	dev.text_crc = 0x69c54454;
 	assert(ave_fw_check_build(&dev) == -EOPNOTSUPP);
 	dev.layout = ave_layout_for_crc(dev.text_crc);

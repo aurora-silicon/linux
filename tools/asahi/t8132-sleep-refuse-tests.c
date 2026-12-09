@@ -42,7 +42,7 @@ struct apple_sleep {
 	const struct apple_sleep_soc *soc;
 	struct device *dev;
 	bool untested, dry_run, apcie_ports_unowned;
-	bool apcie_port_stopped, usb_down_ran, smc_woke_alone, wd1_saved;
+	bool apcie_port_stopped, usb_down_ran, smc_woke_alone, wd1_saved, mbox_lost;
 	u32 wd1_saved_ctl, wd1_saved_bite;
 	char *wdt;
 };
@@ -119,6 +119,16 @@ static void apple_sleep_wdt_end(char *wdt)
 }
 
 static void apple_sleep_pcie_pwren_clear(struct apple_sleep *s)
+{
+	(void)s;
+}
+
+static void apple_sleep_pcie_port_quiesce_clear(struct apple_sleep *s)
+{
+	(void)s;
+}
+
+static void apple_sleep_pcie_port_quiesce_report(struct apple_sleep *s)
 {
 	(void)s;
 }

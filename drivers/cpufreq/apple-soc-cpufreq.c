@@ -1858,10 +1858,11 @@ static int apple_soc_cpufreq_suspend(struct cpufreq_policy *policy)
 }
 
 /*
- * A firmware-driven sleep powers the cluster down, and it comes back in a performance state
- * of the hardware's choosing, not the one asked for at suspend. Take what it reads as the
- * expected state again, before the governor starts, rather than stopping every request as if
- * someone else owned it.
+ * A firmware-driven sleep or cold hibernation restore powers the cluster down,
+ * and it comes back in a performance state of the hardware's choosing, not the
+ * one asked for at suspend. Take what it reads as the expected state again,
+ * before the governor starts, rather than stopping every request as if someone
+ * else owned it.
  */
 static int apple_soc_cpufreq_resume(struct cpufreq_policy *policy)
 {
@@ -1869,7 +1870,17 @@ static int apple_soc_cpufreq_resume(struct cpufreq_policy *policy)
 	unsigned long flags;
 	u64 reg;
 
-	if (!priv->info->verify_transition || !pm_resume_via_firmware())
+	if (pm_hibernate_is_restored() && priv->fast_die) {
+		struct apple_fast_die *fd = priv->fast_die;
+
+		spin_lock_irqsave(&fd->lock, flags);
+		fd->start = jiffies;
+		fd->warned = false;
+		spin_unlock_irqrestore(&fd->lock, flags);
+	}
+
+	if (!priv->info->verify_transition ||
+	    (!pm_resume_via_firmware() && !pm_hibernate_restored_cold()))
 		return 0;
 
 	raw_spin_lock_irqsave(&priv->lock, flags);
@@ -2043,6 +2054,14 @@ static void apple_fast_die_sample(struct apple_fast_die *fd)
 		fd->waiting = false;
 	} else {
 		limit = fd->fallback;
+		/*
+		 * The PMP stopped after it had run (a resume from disk restarts it):
+		 * the wait, and its warning, start over from now.
+		 */
+		if (!fd->waiting && fd->report) {
+			fd->start = jiffies;
+			fd->warned = false;
+		}
 		fd->waiting = true;
 		if (!fd->warned &&
 		    time_after(jiffies, fd->start + APPLE_FAST_DIE_WARN_S * HZ)) {
@@ -2204,6 +2223,16 @@ static int apple_fast_die_init(struct cpufreq_policy *policy,
 
 	parsed = of_parse_phandle_with_fixed_args(cluster, "apple,fast-die-effort",
 						  1, 0, &args);
+	/*
+	 * A disabled report means the board does not run the PMP: there is no
+	 * effort to follow, as without the property.  The SoC's dtsi can then
+	 * describe the lanes once for every board.
+	 */
+	if (!parsed && !of_device_is_available(args.np) &&
+	    !priv->info->needs_thermal_policy) {
+		of_node_put(args.np);
+		return 0;
+	}
 	/* Required thermal admission must fail closed with an older DT. */
 	if (parsed == -ENOENT && !priv->info->needs_thermal_policy)
 		return 0;

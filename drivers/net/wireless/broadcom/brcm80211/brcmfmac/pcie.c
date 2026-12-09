@@ -3692,9 +3692,10 @@ static void brcmf_pcie_wowl_deep_report(struct brcmf_pciedev_info *devinfo, u32 
 		return;
 	devinfo->wowl_deep = false;
 	shared = brcmf_pcie_read_ram32(devinfo, devinfo->ci->ramsize - 4);
-	brcmf_info("WoWLAN firmware sleep: %s (intmask %#x, shared %#x, was %#x)\n",
-		   hot ? "firmware kept, hot resume" : "firmware lost, loading it again",
-		   intmask, shared, devinfo->shared.tcm_base_address);
+	dev_info(&devinfo->pdev->dev,
+		 "WoWLAN firmware sleep: %s (intmask %#x, shared %#x, was %#x)\n",
+		 hot ? "firmware kept, hot resume" : "firmware lost, loading it again",
+		 intmask, shared, devinfo->shared.tcm_base_address);
 }
 
 static int brcmf_pcie_pm_enter_D3(struct device *dev)
@@ -3765,7 +3766,7 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
 	 */
 	devinfo->wowl_deep = devinfo->wowl_enabled && bus->wowl_deep_relay;
 	if (devinfo->wowl_deep)
-		brcmf_info("WoWLAN armed for a firmware sleep: the platform relays the wake\n");
+		dev_info(dev, "WoWLAN armed for a firmware sleep: the platform relays the wake\n");
 
 	if (devinfo->fwseed && pm_suspend_target_state == PM_SUSPEND_TO_IDLE)
 		return brcmf_pcie_s2idle_sleep(dev);
@@ -3908,6 +3909,41 @@ cleanup:
 
 
 /*
+ * The firmware session at restore does not describe the rings in the image:
+ * it was started by the kernel that loaded the image, or continued across
+ * the image write in test_resume. The loading kernel quiesced it in D3.
+ * Tear down the saved host state without resetting a chip in that state,
+ * then probe it again, as in the resume path after a power loss.
+ */
+static int brcmf_pcie_pm_restore(struct device *dev)
+{
+	struct brcmf_bus *bus = dev_get_drvdata(dev);
+	struct brcmf_pciedev_info *devinfo = bus->bus_priv.pcie->devinfo;
+	struct pci_dev *pdev = devinfo->pdev;
+	int err;
+
+	err = apple_radio_sleep_endpoint_resume(dev);
+	if (err)
+		return err;
+
+	if (apple_radio_sleep_owned(dev)) {
+		/* Lost firmware/rings violate retention; reset/reprobe is not recovery. */
+		apple_radio_sleep_endpoint_resumed(dev, -EUCLEAN);
+		return -EUCLEAN;
+	}
+
+	devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
+	brcmf_chip_detach(devinfo->ci);
+	devinfo->ci = NULL;
+	brcmf_pcie_remove(pdev);
+	err = brcmf_pcie_probe(pdev, NULL);
+	if (err)
+		__brcmf_err(NULL, __func__, "probe after restore failed, err=%d\n", err);
+
+	return err;
+}
+
+/*
  * On BCM4378 (Apple M1 / T8103), allowing the PCIe link into ASPM L1 across
  * s2idle causes a hard SoC reset while the radio transitions through MPC with
  * the function kept in D0. Suppress ASPM L1 (and its L1SS substates) from
@@ -4046,7 +4082,7 @@ static const struct dev_pm_ops brcmf_pciedrvr_pm = {
 	.resume = brcmf_pcie_pm_leave_D3,
 	.freeze = brcmf_pcie_pm_enter_D3,
 	.thaw = brcmf_pcie_pm_leave_D3,
-	.restore = brcmf_pcie_pm_leave_D3,
+	.restore = brcmf_pcie_pm_restore,
 };
 
 
