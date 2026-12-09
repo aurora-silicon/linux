@@ -259,6 +259,63 @@ run(['cc','-std=gnu11','-Wall','-Wextra','-Werror','-fsanitize=undefined','-fno-
 run([str(OUT/'gpu-lease')])
 print('GPU attach epochs reject stale worker publications and stale detach, begin restricted, expire budgets and never wrap')
 
+# A rail read with zero on both CPU rails (J773g, two 500 ms polls) is a missing
+# sample on a fan-cooled board: no CPU/GPU clamp, but a long run still fails closed.
+missing_source = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include "@HEADER@"
+int main(void) {
+    struct apple_pmp_power_policy s, air;
+    const unsigned int load[3] = {3000, 1000, 2000};
+    unsigned long long now = 0, last;
+    unsigned int i;
+    apple_pmp_power_init_unbudgeted(&s);
+    apple_pmp_power_set_active(&s, 7);
+    for (i = 0; i < 60; i++)
+        apple_pmp_power_sample(&s, now += 500000000ULL, load, 56000, 0);
+    assert(!s.fault && !s.level[0] && !s.level[1] && !s.level[2]);
+    last = s.last_ns;
+    for (i = 0; i < 2; i++) {
+        assert(apple_pmp_power_missing(&s, now += 500000000ULL));
+        assert(!s.fault && s.last_ns == last && !s.level[0] && !s.level[1] && !s.level[2]);
+        /* The GPU keeps its level from the held sample time. */
+        assert(apple_pmp_gpu_budget_level(apple_pmp_gpu_budget_pack(s.level[2], s.last_ns), now) == 0);
+    }
+    apple_pmp_power_sample(&s, now += 500000000ULL, load, 56000, 0);
+    assert(!s.fault && s.last_ns == now && !s.level[0] && !s.level[1] && !s.level[2]);
+    /* Up to the 2 s gap held; the next zero read selects full protection. */
+    last = now;
+    while (now - last < 2000000000ULL)
+        assert(apple_pmp_power_missing(&s, now += 500000000ULL));
+    assert(!apple_pmp_power_missing(&s, now += 500000000ULL));
+    assert(s.fault && s.level[0] == 8 && s.level[1] == 8 && s.level[2] == 8);
+    for (i = 0; i < 100; i++) {
+        apple_pmp_power_missing(&s, now += 500000000ULL);
+        assert(s.fault && s.level[0] + s.level[1] + s.level[2] == 24);
+        assert(now - s.last_ns <= 2000000000ULL);
+    }
+    /* Never sampled, or a budgeted Air: fail closed at once. */
+    apple_pmp_power_init_unbudgeted(&s);
+    assert(!apple_pmp_power_missing(&s, 1));
+    assert(s.fault && s.last_ns == 1);
+    apple_pmp_power_init(&air);
+    apple_pmp_power_set_active(&air, 7);
+    now = 0;
+    for (i = 0; i < 3; i++)
+        apple_pmp_power_sample(&air, now += 500000000ULL, load, 60000, 0);
+    assert(!air.fault);
+    assert(!apple_pmp_power_missing(&air, now += 500000000ULL));
+    assert(air.fault && air.last_ns == now && air.level[0] + air.level[1] + air.level[2] == 24);
+    return 0;
+}
+'''.replace('@HEADER@',str(ROOT/'include/linux/soc/apple/pmp-power-policy.h'))
+missing_unit=OUT/'rail-missing.c';missing_unit.write_text(missing_source)
+run(['cc','-std=gnu11','-Wall','-Wextra','-Werror','-fsanitize=undefined','-fno-sanitize-recover=all',str(missing_unit),'-o',str(OUT/'rail-missing')])
+run([str(OUT/'rail-missing')])
+assert (ROOT/'drivers/thermal/apple-pmp-thermal.c').read_text().count('held = apple_pmp_power_missing(p, now);') == 1
+print('Zero CPU rail reads hold the last power sample on fan-cooled boards for at most 2 s; Airs fail closed at once')
+
 # Validate shared -ENODATA hold logic and its call sites in G16 glue and PMP thermal.
 nodata_source = r'''
 #include <assert.h>

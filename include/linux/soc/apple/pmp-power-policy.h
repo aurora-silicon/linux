@@ -143,6 +143,23 @@ static inline void apple_pmp_power_dark(struct apple_pmp_power_policy *s,
 			s->total_mw += mw[i];
 }
 
+/* A rail read that the SMC answered with zero on both CPU rails carries no
+ * sample. An unbudgeted board takes no limit from the rails, so it holds the
+ * levels and the time of the last real sample: the CPU guard and the GPU still
+ * expire them APPLE_PMP_POWER_STALE_NS after that sample, and a span longer
+ * than the 2 s gap fails closed. A budgeted board fails closed at once, as
+ * missing telemetry must not refill its energy bucket. Returns true if held.
+ */
+static inline bool apple_pmp_power_missing(struct apple_pmp_power_policy *s,
+					   unsigned long long now)
+{
+	if (s->unbudgeted && s->last_ns && now - s->last_ns <= 2000000000ULL)
+		return true;
+	apple_pmp_power_fail(s);
+	s->last_ns = now;
+	return false;
+}
+
 static inline void apple_pmp_power_sample(struct apple_pmp_power_policy *s,
 		unsigned long long now, const unsigned int mw[3], int mc, int error)
 {
