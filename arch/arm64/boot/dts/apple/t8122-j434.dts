@@ -46,10 +46,11 @@
 
 /*
  * ADT apcie2-piodma, J434 only: stream 15 of dart-apcie2
- * (mapper-apcie2-piodma), disabled like apcie1_piodma.
+ * (mapper-apcie2-piodma). Enabled like apcie0_piodma; port02 and
+ * pcie2_dart are enabled above.
  */
 &soc {
-	apcie2_piodma: dma-controller@596010000 {
+	apcie2_piodma: dma@596010000 {
 		compatible = "apple,t8122-pcie-piodma", "apple,pcie-piodma";
 		reg = <0x5 0x96010000 0x0 0x4000>,
 		      <0x5 0x96014000 0x0 0x4000>,
@@ -59,7 +60,7 @@
 		iommus = <&pcie2_dart 15>;
 		apple,pcie-host = <&pcie0>;
 		apple,address-bits = <42>;
-		status = "disabled";
+		status = "okay";
 	};
 };
 
