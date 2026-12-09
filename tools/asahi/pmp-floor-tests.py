@@ -125,6 +125,21 @@ static int busy(void)
 	CHECK(!pmp_floor_fw_live(3100, 100, 3200));
 	CHECK(pmp_floor_fw_span(3000, 6000, 6100, 3000, 1000) == 1000);
 	CHECK(!pmp_floor_fw_live(6000, 1000, 8000));
+	/* Short legacy AGX windows (< 30 ms) and long low-utilization windows. */
+	CHECK(pmp_floor_ticks_to_ns(0, 24000000) == 0);
+	CHECK(pmp_floor_ticks_to_ns(240000, 24000000) == 10 * MS);
+	CHECK(pmp_floor_ticks_to_ns(60000000, 24000000) == 2500 * MS);
+	CHECK(pmp_floor_ticks_to_ns(1000, 0) == 0);
+	CHECK(pmp_floor_ticks_to_ns(~0ULL, 1) == ~0ULL);
+	CHECK(pmp_floor_fw_busy_pct(24 * MS, 24 * MS, 30 * MS) == 80);
+	CHECK(pmp_floor_fw_busy_pct(8 * MS, 8 * MS, 30 * MS) == 26);
+	CHECK(pmp_floor_fw_busy_pct(40 * MS, 200 * MS, 30 * MS) == 20);
+	CHECK(pmp_floor_fw_busy_pct(0, 0, 30 * MS) == 0);
+	CHECK(pmp_floor_fw_fresh(3100, 8, 30, 3129));
+	CHECK(!pmp_floor_fw_fresh(3100, 8, 30, 3130));
+	CHECK(pmp_floor_fw_fresh(3100, 100, 30, 3199));
+	CHECK(!pmp_floor_fw_fresh(3100, 100, 30, 3200));
+	CHECK(!pmp_floor_fw_fresh(3100, 0, 30, 3100));
 	/* Large counters above ULLONG_MAX / 100 must not overflow busy * 100. */
 	CHECK(pmp_floor_busy_pct(~0ULL - 1, ~0ULL) == 99);
 	CHECK(pmp_floor_busy_pct((~0ULL / 100) * 100, ~0ULL) == 99);

@@ -1914,10 +1914,10 @@ struct pmp_floor {
 	bool primed;
 	u64 *cpu_idle, *cpu_wall;
 	unsigned int *cluster_sum;	/* per sample, indexed by the cluster's first CPU */
-	u64 gpu_prev, last_ns;
+	u64 gpu_prev, fw_busy_prev, fw_wall_prev, last_ns;
 	unsigned long next_sample;
 	/* Legacy firmware windows, protected by pmp_floor_gpu.lock. */
-	u64 fw_busy_ns, fw_admitted, fw_end, fw_span;
+	u64 fw_busy_ns, fw_wall_ns, fw_admitted, fw_end, fw_span;
 	unsigned int fw_gpu_pct;
 	bool fw_active;
 	unsigned int cpu_pct, cpu_sum, gpu_pct, reason, raise_reason;
@@ -1955,14 +1955,22 @@ static bool pmp_floor_cancel_idle(struct pmp_floor *f)
 	return pending;
 }
 
+static u64 pmp_floor_fw_min_span(u32 rate)
+{
+	return div_u64((u64)PMP_FLOOR_SAMPLE_MS * rate, MSEC_PER_SEC);
+}
+
 /* A timed worker may run before the shared deadline; preserve a fresh report. */
 static bool pmp_floor_fw_demand(struct pmp_floor *f)
 {
 	unsigned long flags;
+	u32 rate = arch_timer_get_rate();
 	bool demand;
 
 	spin_lock_irqsave(&pmp_floor_gpu.lock, flags);
-	demand = pmp_floor_fw_live(f->fw_end, f->fw_span, pmp_floor_fw_now()) &&
+	demand = pmp_floor_fw_fresh(f->fw_end, f->fw_span,
+				    pmp_floor_fw_min_span(rate),
+				    pmp_floor_fw_now()) &&
 		 f->fw_gpu_pct >= f->cfg.gpu_busy_pct;
 	spin_unlock_irqrestore(&pmp_floor_gpu.lock, flags);
 	return demand;
@@ -2056,10 +2064,14 @@ void apple_pmp_floor_gpu_account(u64 start, u64 end, u64 hz, u64 busy_ns, unsign
 							    rate) : 0;
 		f->fw_end = end;
 		f->fw_gpu_pct = f->fw_span && pct <= 100 ? pct : 0;
-		if (f->fw_span)
-			f->fw_busy_ns += busy_ns;
+		if (f->fw_span) {
+			u64 wall_ns = pmp_floor_ticks_to_ns(end - start, rate);
+
+			f->fw_busy_ns += min(busy_ns, wall_ns);
+			f->fw_wall_ns += wall_ns;
+		}
 		if (f->fw_gpu_pct >= f->cfg.gpu_busy_pct &&
-		    pmp_floor_fw_live(end, f->fw_span, now)) {
+		    pmp_floor_fw_fresh(end, f->fw_span, pmp_floor_fw_min_span(rate), now)) {
 			pmp_floor_cancel_idle(f);
 			queue_delayed_work(system_freezable_power_efficient_wq, &f->work,
 					   msecs_to_jiffies(PMP_FLOOR_SAMPLE_MS));
@@ -2070,7 +2082,7 @@ void apple_pmp_floor_gpu_account(u64 start, u64 end, u64 hz, u64 busy_ns, unsign
 EXPORT_SYMBOL_GPL(apple_pmp_floor_gpu_account);
 
 static u64 pmp_floor_gpu_busy_ns(struct pmp_floor *f, u64 now, u64 *edges,
-				 unsigned int *fw_pct, u64 *fw_busy)
+				 unsigned int *fw_pct, u64 *fw_busy, u64 *fw_wall)
 {
 	unsigned long flags;
 	u64 ns;
@@ -2086,6 +2098,8 @@ static u64 pmp_floor_gpu_busy_ns(struct pmp_floor *f, u64 now, u64 *edges,
 			  f->fw_gpu_pct : 0;
 	if (fw_busy)
 		*fw_busy = f->fw_busy_ns;
+	if (fw_wall)
+		*fw_wall = f->fw_wall_ns;
 	spin_unlock_irqrestore(&pmp_floor_gpu.lock, flags);
 	return ns;
 }
@@ -2296,18 +2310,30 @@ static void pmp_floor_sample_cpus(struct pmp_floor *f, u64 period,
 
 static void pmp_floor_sample(struct pmp_floor *f)
 {
-	u64 now = ktime_get_ns(), gpu, period = (u64)PMP_FLOOR_SAMPLE_MS * NSEC_PER_MSEC;
+	u64 now = ktime_get_ns(), gpu, fw_busy, fw_wall;
+	u64 period = (u64)PMP_FLOOR_SAMPLE_MS * NSEC_PER_MSEC;
 	unsigned int cpct = 0, csum = 0, fw_pct;
 	enum pmp_floor_action act;
 
 	f->samples++;
 	pmp_floor_sample_cpus(f, period, &cpct, &csum);
-	gpu = pmp_floor_gpu_busy_ns(f, now, NULL, &fw_pct, NULL);
+	gpu = pmp_floor_gpu_busy_ns(f, now, NULL, &fw_pct, &fw_busy, &fw_wall);
 	f->cpu_pct = cpct;
 	f->cpu_sum = csum;
-	f->gpu_pct = f->primed ? pmp_floor_busy_pct(gpu - f->gpu_prev, now - f->last_ns) : 0;
-	f->gpu_pct = max(f->gpu_pct, fw_pct);
+	if (f->primed) {
+		u64 wall = now > f->last_ns ? now - f->last_ns : 0;
+		u64 d_busy = fw_busy >= f->fw_busy_prev ? fw_busy - f->fw_busy_prev : 0;
+		u64 d_wall = fw_wall >= f->fw_wall_prev ? fw_wall - f->fw_wall_prev : 0;
+
+		f->gpu_pct = pmp_floor_busy_pct(gpu - f->gpu_prev, wall);
+		f->gpu_pct = max(f->gpu_pct, pmp_floor_fw_busy_pct(d_busy, d_wall, wall));
+		f->gpu_pct = max(f->gpu_pct, fw_pct);
+	} else {
+		f->gpu_pct = 0;
+	}
 	f->gpu_prev = gpu;
+	f->fw_busy_prev = fw_busy;
+	f->fw_wall_prev = fw_wall;
 	f->last_ns = now;
 	f->reason = (f->primed && pmp_floor_cpu_demand(&f->cfg, cpct, csum)) |
 		    (f->primed && f->gpu_pct >= f->cfg.gpu_busy_pct) << 1;
@@ -2592,7 +2618,7 @@ static ssize_t status_show(struct device *dev, struct device_attribute *a, char 
 	u64 held;
 	int n;
 
-	gpu = pmp_floor_gpu_busy_ns(f, now, &edges, NULL, &fw_busy);
+	gpu = pmp_floor_gpu_busy_ns(f, now, &edges, NULL, &fw_busy, NULL);
 	gpu += fw_busy;
 	mutex_lock(&f->lock);
 	if (f->admitted && !f->stopped)

@@ -264,12 +264,85 @@ static void floor_tables_duplicate_pacc1(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, l.clients, 9U);
 }
 
+static void floor_fw_windows(struct kunit *test)
+{
+	const unsigned int hz = 24000000U;
+	const unsigned long long min_span = 30ULL * hz / 1000;
+	struct pmp_floor_gov g = {};
+	unsigned long long t = 0;
+	unsigned int i, raises = 0, drops = 0;
+
+	/* Tick-to-ns conversion at Apple's 24 MHz base clock, including overflow guard. */
+	KUNIT_EXPECT_EQ(test, pmp_floor_ticks_to_ns(0, hz), 0ULL);
+	KUNIT_EXPECT_EQ(test, pmp_floor_ticks_to_ns(240000, hz), 10 * MS);
+	KUNIT_EXPECT_EQ(test, pmp_floor_ticks_to_ns(60000000, hz), 2500 * MS);
+	KUNIT_EXPECT_EQ(test, pmp_floor_ticks_to_ns(1000, 0), 0ULL);
+	KUNIT_EXPECT_EQ(test, pmp_floor_ticks_to_ns(~0ULL, 1), ~0ULL);
+
+	/*
+	 * Short legacy AGX windows (~8-16 ms) accumulated over a 30 ms sample:
+	 * sustained 100% load (3 x 8 ms = 24 ms in 30 ms) stays above the 40%
+	 * threshold even when the latest window already aged past fw_span.
+	 */
+	KUNIT_EXPECT_EQ(test, pmp_floor_fw_busy_pct(24 * MS, 24 * MS, 30 * MS), 80U);
+	KUNIT_EXPECT_EQ(test, pmp_floor_fw_busy_pct(32 * MS, 32 * MS, 30 * MS), 100U);
+
+	/* A single short 8 ms burst at 100% in a 30 ms sample stays below 40%. */
+	KUNIT_EXPECT_EQ(test, pmp_floor_fw_busy_pct(8 * MS, 8 * MS, 30 * MS), 26U);
+
+	/* A long 200 ms window at 20% (40 ms busy) must not inflate to 100% in a 30 ms sample. */
+	KUNIT_EXPECT_EQ(test, pmp_floor_fw_busy_pct(40 * MS, 200 * MS, 30 * MS), 20U);
+
+	/* Compositor-like light periodic windows (2 ms per 16.7 ms) stay below threshold. */
+	KUNIT_EXPECT_EQ(test, pmp_floor_fw_busy_pct(4 * MS, 33400000ULL, 30 * MS), 11U);
+	KUNIT_EXPECT_EQ(test, pmp_floor_fw_busy_pct(0, 0, 30 * MS), 0U);
+
+	/*
+	 * Freshness holds a short 8 ms window across one 30 ms sample period so
+	 * timed sampling stays armed, honors longer spans, and clears when span == 0.
+	 */
+	KUNIT_EXPECT_TRUE(test, pmp_floor_fw_fresh(1000, 192000, min_span, 1000 + 250000));
+	KUNIT_EXPECT_FALSE(test, pmp_floor_fw_fresh(1000, 192000, min_span, 1000 + min_span));
+	KUNIT_EXPECT_TRUE(test, pmp_floor_fw_fresh(1000, 4800000, min_span, 1000 + 4799999));
+	KUNIT_EXPECT_FALSE(test, pmp_floor_fw_fresh(1000, 4800000, min_span, 1000 + 4800000));
+	KUNIT_EXPECT_FALSE(test, pmp_floor_fw_fresh(1000, 0, min_span, 1000));
+
+	/*
+	 * Sustained legacy AGX load with 8 ms windows arriving 10 ms before each
+	 * 30 ms sample (so pmp_floor_fw_live() is always false): must raise on
+	 * sample 2, hold with zero drops for 3 s, and drop cleanly after idle.
+	 */
+	for (i = 0; i < 100; i++) {
+		unsigned int pct = pmp_floor_fw_busy_pct(24 * MS, 24 * MS, 30 * MS);
+		enum pmp_floor_action act;
+
+		t += 30 * MS;
+		act = pmp_floor_gov_step(&g, &defaults, t, pct >= defaults.gpu_busy_pct);
+		if (act == PMP_FLOOR_RAISE)
+			raises++;
+		else if (act == PMP_FLOOR_DROP)
+			drops++;
+	}
+	KUNIT_EXPECT_TRUE(test, g.raised);
+	KUNIT_EXPECT_EQ(test, raises, 1U);
+	KUNIT_EXPECT_EQ(test, drops, 0U);
+
+	for (i = 0; i < 20 && g.raised; i++) {
+		t += 30 * MS;
+		if (pmp_floor_gov_step(&g, &defaults, t, false) == PMP_FLOOR_DROP)
+			drops++;
+	}
+	KUNIT_EXPECT_FALSE(test, g.raised);
+	KUNIT_EXPECT_EQ(test, drops, 1U);
+}
+
 static struct kunit_case pmp_floor_cases[] = {
 	KUNIT_CASE(floor_levels),
 	KUNIT_CASE(floor_shared_release),
 	KUNIT_CASE(floor_words),
 	KUNIT_CASE(floor_tables),
 	KUNIT_CASE(floor_busy),
+	KUNIT_CASE(floor_fw_windows),
 	KUNIT_CASE(floor_raise_hold_drop),
 	KUNIT_CASE(floor_rate_limit),
 	KUNIT_CASE(floor_busy_large_counters),
