@@ -92,8 +92,19 @@ G16X, G17G, G17P, G17X; 26B123: the same plus G18G) and all three facts
 were equal. The values are the ones `ipsw-sweep.json` and
 `gpu-fw-facts.json` already carry. Like the rest of the ingest, the scanner
 reads Apple binaries and stays out of this tree; the tree keeps the facts
-and the `--check` bindings. The struct stage (per-version field layouts)
-and the AVE command layouts still read debug-kit symbols.
+and the `--check` bindings.
+
+The stages that read kext symbols (the GPU struct stage's per-version field
+layouts, the AVE command layouts) need no debug kit either. The shipped
+release kernelcache keeps each kext's symbol table and function starts. A
+kext extracted from it is the same input as the debug kit's copy: the same
+function symbols at the same offsets, and every code word equal except the
+page offsets the kernelcache link rewrites and the debug kit's own call
+stubs. This held for the GPU kexts the struct stage reads (G13G, G13X,
+G14G, G14X on 13.5 (22G74) and 27.2 (26B123)) and for the encoder kext on
+26.6.2 (25G83). The struct stage run on the extracted kexts gave the same
+field layouts as the debug-kit run in every region it maps (16 regions,
+4 chips).
 
 ## A new SoC
 

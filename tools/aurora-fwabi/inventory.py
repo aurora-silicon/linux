@@ -76,10 +76,10 @@ RULES = [
      r'drivers/gpu/drm/asahi/g17/fw/initdata/v\w+\.rs$',
      r'(?:struct (\w+)\(pub\(crate\) \[u8; 0x|static_assert!\(size_of::<(\w+)>\(\) == 0x)',
      'PLANNED', f'{OWNER}: struct stage; these are field layouts inside HW_DATA, POLICY and REGION_C, '
-     'not allocation sizes', 'kdk'),
+     'not allocation sizes', 'ipsw'),
     ('GPU struct model: per-version fields (#[ver])', 'linux',
      r'drivers/gpu/drm/asahi/.*\.rs$', r'(#\[ver\()',
-     'PLANNED', f'{OWNER}: struct stage (shift runs) -> generated field layouts', 'kdk'),
+     'PLANNED', f'{OWNER}: struct stage (shift runs) -> generated field layouts', 'ipsw'),
     ('GPU identity: qualified firmware builds', 'linux',
      r'drivers/gpu/drm/asahi/(hw/t\d{4}\.rs|g1\d/hw\.rs)$',
      r'"(?:Apple GFX )?(\d\d[A-Z]\d+\w* for T\d{4}[^"]*)"',
@@ -99,8 +99,7 @@ RULES = [
      'COMPUTED', f'{OWNER}: add the build to ave-fw-facts.json', 'ipsw'),
     ('AVE command layouts', 'linux', r'drivers/media/platform/apple/ave/ave-layout\.c$',
      r'(?:static )?const struct \w+ (\w+)\s*=',
-     'PLANNED', f'{OWNER}: AVE field-offset stage (needs the 25G83 debug kit until a firmware-image '
-     'stage is proven)', 'kdk'),
+     'PLANNED', f'{OWNER}: AVE field-offset stage on the encoder kext as shipped in the kernelcache', 'ipsw'),
     ('ANE code pins and preload windows', 'linux', r'drivers/accel/ane/ane_fw_platform\.c$',
      r'static const u8 (ane_\w+_code_\w+)\[\]',
      'COMPUTED', f'{OWNER}: add the build to ane-fw-facts.json', 'ipsw'),
@@ -121,7 +120,7 @@ RULES = [
      r'\b(V\d+_\d+(?:_\d+)?|\d\dG\d+|2\d[A-C]\d{3,4})\b',
      'PLANNED', f'{OWNER}: aura handoff generator, emitting the per-build values aura hands the kernel; '
      'GPU layouts come from the struct stage',
-     'kdk'),
+     'ipsw'),
 ]
 
 
