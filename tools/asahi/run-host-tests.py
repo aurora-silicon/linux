@@ -97,7 +97,8 @@ ASAHI_TESTS = {
                                    'drop-idle-hysteresis',
                                    'drop-unpark-on-pin',
                                    'unpark-while-busy',
-                                   'drop-force-boot-mclk-lock'), out()),
+                                   'drop-force-boot-mclk-lock',
+                                   'drop-force-boot-ebusy-retry'), out()),
     'nouveau-gp10x-iccsense-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-fxp8-8',
                                    'drop-signed-shunt',

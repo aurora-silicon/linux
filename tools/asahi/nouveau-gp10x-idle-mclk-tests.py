@@ -63,8 +63,13 @@ def build_source(mutation: str | None) -> str:
         assert old in ram_disp_and_park, "mutation target missing"
         ram_disp_and_park = ram_disp_and_park.replace(old, new, 1)
     elif mutation == "drop-force-boot-mclk-lock":
-        old = "\tWRITE_ONCE(gr->idle_park_ready, false);\n\tmutex_unlock(&gr->mclk_lock);"
+        old = "\tif (ret != -EBUSY)\n\t\tWRITE_ONCE(gr->idle_park_ready, false);\n\tmutex_unlock(&gr->mclk_lock);"
         new = "\tmutex_unlock(&gr->mclk_lock);"
+        assert old in ram_disp_and_park, "mutation target missing"
+        ram_disp_and_park = ram_disp_and_park.replace(old, new, 1)
+    elif mutation == "drop-force-boot-ebusy-retry":
+        old = "\tif (ret != -EBUSY)\n\t\tWRITE_ONCE(gr->idle_park_ready, false);"
+        new = "\tWRITE_ONCE(gr->idle_park_ready, false);"
         assert old in ram_disp_and_park, "mutation target missing"
         ram_disp_and_park = ram_disp_and_park.replace(old, new, 1)
     elif mutation is not None:
@@ -139,7 +144,7 @@ struct nvkm_ram {
 	struct gp100_ram_idle *gp100_idle;
 };
 
-struct gp100_ram_vbios_cfg { u8 bank; };
+struct gp100_ram_vbios_cfg { u8 bank; bool is_qdr; };
 struct gp100_refmpll_plan { u8 m, n, p; };
 struct gp100_drampll_plan { u8 ref_m, ref_n, ref_p, dram_n, dram_p; };
 struct gp100_ram_saved {
@@ -268,11 +273,13 @@ static bool gp100_ram_switch_refmpll(struct nvkm_device *dev, u32 fbpa_mask,
 				     const struct gp100_ram_vbios_cfg *cfg,
 				     u32 coeff, u32 ssd0, u32 ssd1,
 				     const struct gp100_ram_saved *s,
-				     bool from_drampll, bool drampll_active,
+				     bool from_drampll, bool from_qdr,
+				     bool drampll_active,
 				     bool rollback, bool *pll_ok)
 {
 	(void)fbpa_mask; (void)cfg; (void)coeff; (void)ssd0; (void)ssd1;
-	(void)s; (void)from_drampll; (void)drampll_active; (void)rollback;
+	(void)s; (void)from_drampll; (void)from_qdr;
+	(void)drampll_active; (void)rollback;
 	dev->hw.refmpll_switches++;
 	if (dev->hw.fail_next_switch) {
 		dev->hw.fail_next_switch = false;
@@ -496,15 +503,22 @@ static void test_park_unpark_transitions(void)
 	assert(gp100_ram_idle_park_supported(&ram) == false);
 
 	/*
-	 * Thermal-safety force boot MCLK: parks immediately even inside the
-	 * quiet window and permanently disables subsequent unparks.
+	 * Thermal-safety force boot MCLK: if engines are busy (-EBUSY), keep
+	 * idle_park_ready armed so the guard worker retries; once parked,
+	 * permanently disable subsequent unparks.
 	 */
 	dev.hw.pmc_boot0 = 0x134000a1;
 	dev.hw.mclk_mhz = 5001;
 	gr.high_mhz = 5001;
+	gr.high_cfg.is_qdr = true;
 	gr.idle_park_ready = true;
 	gr.parked = false;
 	gr.last_active_jiffies = mock_jiffies;
+	dev.hw.pgraph_busy = 1;
+	assert(gp100_ram_force_boot_mclk(&ram) == -EBUSY);
+	assert(gr.parked == false);
+	assert(gp100_ram_idle_park_supported(&ram) == true);
+	dev.hw.pgraph_busy = 0;
 	assert(gp100_ram_force_boot_mclk(&ram) == 0);
 	assert(gr.parked == true);
 	assert(dev.hw.mclk_mhz == 403);

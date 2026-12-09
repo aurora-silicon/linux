@@ -46,8 +46,8 @@ def mutate(code, name):
         assert old in code, "fbpa fuse mask target missing"
         return code.replace(old, new, 1)
     if name == "drop-qdr-mr8-bits":
-        old = "\tif (cfg->is_qdr)\n\t\tcfg->mr8 |= 0x00000220U;"
-        new = "\t/* mutated: QDR MR8 bits dropped */"
+        old = "\t\tcfg->mr8 = (cur_mr8 & ~0x00000223U) |\n\t\t\t   ((wr & 0x10) >> 3) | ((cl & 0x10) >> 4) |\n\t\t\t   0x00000220U;"
+        new = "\t\tcfg->mr8 = (cur_mr8 & ~0x00000003U) |\n\t\t\t   ((wr & 0x10) >> 3) | ((cl & 0x10) >> 4);"
         assert old in code, "qdr mr8 target missing"
         return code.replace(old, new, 1)
     if name == "drop-nonqdr-stepdown-r200":
@@ -167,6 +167,30 @@ struct nvbios_M0209E {
 	u8 modulo;
 };
 
+struct nvbios_ramcfg {
+	unsigned rammap_ver;
+	unsigned rammap_hdr;
+	unsigned rammap_min;
+	unsigned rammap_max;
+	unsigned rammap_10_04_02:1;
+	unsigned rammap_10_04_08:1;
+	unsigned rammap_11_08_01:1;
+	unsigned rammap_11_08_0c:2;
+	unsigned rammap_11_08_10:1;
+	unsigned rammap_11_09_01ff:9;
+	unsigned rammap_11_0a_03fe:9;
+	unsigned rammap_11_0a_0400:1;
+	unsigned rammap_11_0a_0800:1;
+	unsigned rammap_11_0b_01f0:5;
+	unsigned rammap_11_0b_0200:1;
+	unsigned rammap_11_0b_0400:1;
+	unsigned rammap_11_0b_0800:1;
+	unsigned rammap_11_0d:8;
+	unsigned rammap_11_0e:8;
+	unsigned rammap_11_0f:8;
+	unsigned rammap_11_11_0c:2;
+};
+
 struct nvbios_M0209S {
 	u32 data[0x100];
 };
@@ -237,6 +261,52 @@ static u32 nvbios_rammapTe(struct nvkm_bios *b, u8 *ver, u8 *hdr, u8 *cnt,
 	*snr = g_rammap_snr;
 	*ssz = g_rammap_ssz;
 	return g_rammap_off;
+}
+
+static u32 nvbios_rammapEe(struct nvkm_bios *bios, int idx,
+			   u8 *ver, u8 *hdr, u8 *cnt, u8 *len)
+{
+	u8 snr, ssz;
+	u32 rammap = nvbios_rammapTe(bios, ver, hdr, cnt, len, &snr, &ssz);
+
+	if (rammap && idx < *cnt) {
+		rammap = rammap + *hdr + (idx * (*len + (snr * ssz)));
+		*hdr = *len;
+		*cnt = snr;
+		*len = ssz;
+		return rammap;
+	}
+	return 0;
+}
+
+static u32 nvbios_rammapEp(struct nvkm_bios *bios, int idx,
+			   u8 *ver, u8 *hdr, u8 *cnt, u8 *len,
+			   struct nvbios_ramcfg *p)
+{
+	u32 data = nvbios_rammapEe(bios, idx, ver, hdr, cnt, len), temp;
+
+	memset(p, 0, sizeof(*p));
+	p->rammap_ver = *ver;
+	p->rammap_hdr = *hdr;
+	if (!data || *ver != 0x11)
+		return 0;
+	p->rammap_min = nvbios_rd16(bios, data + 0x00);
+	p->rammap_max = nvbios_rd16(bios, data + 0x02);
+	if (*hdr >= 0x10) {
+		temp = nvbios_rd32(bios, data + 0x09);
+		p->rammap_11_09_01ff = (temp & 0x000001ffU) >> 0;
+		p->rammap_11_0a_03fe = (temp & 0x0003fe00U) >> 9;
+		p->rammap_11_0a_0400 = (temp & 0x00040000U) >> 18;
+		p->rammap_11_0a_0800 = (temp & 0x00080000U) >> 19;
+		p->rammap_11_0b_01f0 = (temp & 0x01f00000U) >> 20;
+		p->rammap_11_0b_0200 = (temp & 0x02000000U) >> 25;
+		p->rammap_11_0b_0400 = (temp & 0x04000000U) >> 26;
+		p->rammap_11_0b_0800 = (temp & 0x08000000U) >> 27;
+		p->rammap_11_0d = nvbios_rd08(bios, data + 0x0d);
+		p->rammap_11_0e = nvbios_rd08(bios, data + 0x0e);
+		p->rammap_11_0f = nvbios_rd08(bios, data + 0x0f);
+	}
+	return data;
 }
 
 static u8 nvbios_ramcfg_index(struct nvkm_subdev *s)
@@ -662,13 +732,21 @@ static void test_gp102_gddr5x(void)
 	const u32 perfs[] = { 405000, 810000, 5508000 };
 
 	build_synth_ram_rom(rom, sizeof(rom), ranges, 4, true, 0x40, perfs, 3);
-	assert(gp100_ram_vbios_timing(&fb.subdev, 405, 0, 0, 0, 0, 0, 0, &boot_cfg) == 0);
-	assert(!boot_cfg.use_drampll);
+	s.mr3 = 0x00300123U;
+	s.mr5 = 0x00500180U;
+	s.mr8 = 0x00800220U;
+	assert(gp100_ram_vbios_timing(&fb.subdev, 405, 0, 0, s.mr3, s.mr5, 0, s.mr8, &boot_cfg) == 0);
+	assert(!boot_cfg.use_drampll && !boot_cfg.is_qdr);
+	/* Non-QDR timings must preserve MR3/MR5 and non-QDR MR8 bits (0x220) */
+	assert(boot_cfg.mr3 == s.mr3);
+	assert(boot_cfg.mr5 == s.mr5);
+	assert((boot_cfg.mr8 & 0x00800220U) == 0x00800220U);
 	assert(gp100_ram_select_vbios_target(&fb.subdev, &ref, &dram, true,
 					     boot_cfg.flags2 & 0x04, &s,
 					     &target, &rplan, &dplan, &cfg) == 0);
-	assert(cfg.use_drampll);
+	assert(cfg.use_drampll && !cfg.is_qdr);
 	assert(cfg.has_cmd_bank && cfg.cmd_bank == 2);
+	assert(cfg.t3c_2f8 != 0);
 	assert(target >= 3400 && target <= 3500);
 	assert(dplan.out_khz / 1000 == target);
 

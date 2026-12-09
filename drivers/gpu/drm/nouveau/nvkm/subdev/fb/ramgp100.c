@@ -110,6 +110,7 @@ struct gp100_ram_vbios_cfg {
 	u32 ec4;
 	u32 t24_2e8;
 	u32 t34_390;
+	u32 t3c_2f8;
 	u32 t3c_508;
 	u16 rammap_lo;
 	u16 rammap_hi;
@@ -181,6 +182,7 @@ struct gp100_ram_saved {
 	u32 r090;
 	u32 r250;
 	u32 r2e8;
+	u32 r2f8;
 	u32 r390;
 	u32 r400;
 	u32 r410;
@@ -549,43 +551,45 @@ gp100_ram_vbios_timing(struct nvkm_subdev *subdev, u32 target_mhz,
 		return -EINVAL;
 
 	for (i = 0; i < cnt; i++) {
-		u32 e = rbase + hdr + i * (len + snr * ssz);
-		u16 lo = nvbios_rd16(bios, e + 0);
-		u16 hi = nvbios_rd16(bios, e + 2);
+		struct nvbios_ramcfg ramcfg;
+		u8 ever, ehdr, ecnt, elen;
+		u32 e = nvbios_rammapEp(bios, i, &ever, &ehdr, &ecnt, &elen,
+					&ramcfg);
 
-		if (hi && target_mhz >= lo && target_mhz <= hi) {
-			u32 se = e + len + strap * ssz;
+		if (!e || ever != 0x11)
+			break;
+		if (ramcfg.rammap_max && target_mhz >= ramcfg.rammap_min &&
+		    target_mhz <= ramcfg.rammap_max) {
+			u32 se = e + ehdr + strap * elen;
 
-			cfg->rammap_lo = lo;
-			cfg->rammap_hi = hi;
+			cfg->rammap_lo = ramcfg.rammap_min;
+			cfg->rammap_hi = ramcfg.rammap_max;
 			script_off = nvbios_rd32(bios, e + 4);
-			if (len >= 0x10) {
-				u32 tmp = nvbios_rd32(bios, e + 0x09);
-
-				cfg->r09_01ff = (tmp & 0x000001ffU) >> 0;
-				cfg->r0a_03fe = (tmp & 0x0003fe00U) >> 9;
-				cfg->r0a_0400 = (tmp & 0x00040000U) >> 18;
-				cfg->r0a_0800 = (tmp & 0x00080000U) >> 19;
-				cfg->r0b_01f0 = (tmp & 0x01f00000U) >> 20;
-				cfg->r0b_0200 = (tmp & 0x02000000U) >> 25;
-				cfg->r0b_0400 = (tmp & 0x04000000U) >> 26;
-				cfg->r0b_0800 = (tmp & 0x08000000U) >> 27;
-				cfg->r0d = nvbios_rd08(bios, e + 0x0d);
-				cfg->r0e = nvbios_rd08(bios, e + 0x0e);
-				cfg->r0f = nvbios_rd08(bios, e + 0x0f);
+			if (ehdr >= 0x10) {
+				cfg->r09_01ff = ramcfg.rammap_11_09_01ff;
+				cfg->r0a_03fe = ramcfg.rammap_11_0a_03fe;
+				cfg->r0a_0400 = ramcfg.rammap_11_0a_0400;
+				cfg->r0a_0800 = ramcfg.rammap_11_0a_0800;
+				cfg->r0b_01f0 = ramcfg.rammap_11_0b_01f0;
+				cfg->r0b_0200 = ramcfg.rammap_11_0b_0200;
+				cfg->r0b_0400 = ramcfg.rammap_11_0b_0400;
+				cfg->r0b_0800 = ramcfg.rammap_11_0b_0800;
+				cfg->r0d = ramcfg.rammap_11_0d;
+				cfg->r0e = ramcfg.rammap_11_0e;
+				cfg->r0f = ramcfg.rammap_11_0f;
 			}
-			if (len > 0x11)
+			if (ehdr > 0x11)
 				cfg->base_flags1 = nvbios_rd08(bios, e + 0x11);
-			if (len > 0x13)
+			if (ehdr > 0x13)
 				cfg->cmd_bank = nvbios_rd08(bios, e + 0x13) & 3;
 			tidx = nvbios_rd08(bios, se + 0);
-			if (ssz > 1)
+			if (elen > 1)
 				cfg->flags1 = nvbios_rd08(bios, se + 1);
-			if (ssz > 2)
+			if (elen > 2)
 				cfg->flags2 = nvbios_rd08(bios, se + 2);
-			if (ssz > 7)
+			if (elen > 7)
 				cfg->flags7 = nvbios_rd08(bios, se + 7);
-			if (ssz > 8)
+			if (elen > 8)
 				cfg->flags8 = nvbios_rd08(bios, se + 8);
 			break;
 		}
@@ -668,8 +672,15 @@ gp100_ram_vbios_timing(struct nvkm_subdev *subdev, u32 target_mhz,
 	cfg->t24_2e8 = nvbios_rd32(bios, te + 0x24);
 	if (telen >= 0x38)
 		cfg->t34_390 = nvbios_rd32(bios, te + 0x34);
-	if (telen >= 0x40)
-		cfg->t3c_508 = nvbios_rd32(bios, te + 0x3c);
+	if (telen >= 0x40) {
+		u32 raw3c = nvbios_rd32(bios, te + 0x3c);
+
+		cfg->t3c_2f8 = ((raw3c & 0x000000ffU) << 24) |
+			       ((raw3c & 0x0000ff00U) << 8) |
+			       ((raw3c & 0x00ff0000U) >> 8) |
+			       ((raw3c & 0xff000000U) >> 24);
+		cfg->t3c_508 = raw3c;
+	}
 	cfg->tidx = tidx;
 
 	wl = (cfg->tregs[1] & 0x00000f80) >> 7;
@@ -695,18 +706,21 @@ gp100_ram_vbios_timing(struct nvkm_subdev *subdev, u32 target_mhz,
 		   ((xd & 0x01) << 7) |
 		   (((cfg->is_qdr ? at1 : at0) & 0x03) << 4) |
 		   ((dt & 0x03) << 2) | (ds & 0x03);
-	cfg->mr3 = (cur_mr3 & ~0x00000020U) | ((rq & 0x01) << 5);
-	if (cfg->is_qdr)
-		cfg->mr3 |= 0x00000100U;
+	cfg->mr3 = cur_mr3;
 	cfg->mr5 = cur_mr5;
-	if (cfg->is_qdr)
-		cfg->mr5 = (cfg->mr5 & ~0x00000180U) | 0x00000800U;
 	cfg->mr7 = (cur_mr7 & ~0x00000088U) |
 		   ((vh & 0x01) << 7) | ((lf & 0x01) << 3);
-	cfg->mr8 = (cur_mr8 & ~0x00000223U) |
-		   ((wr & 0x10) >> 3) | ((cl & 0x10) >> 4);
-	if (cfg->is_qdr)
-		cfg->mr8 |= 0x00000220U;
+	if (cfg->is_qdr) {
+		cfg->mr3 = (cur_mr3 & ~0x00000120U) | ((rq & 0x01) << 5) |
+			   0x00000100U;
+		cfg->mr5 = (cur_mr5 & ~0x00000180U) | 0x00000800U;
+		cfg->mr8 = (cur_mr8 & ~0x00000223U) |
+			   ((wr & 0x10) >> 3) | ((cl & 0x10) >> 4) |
+			   0x00000220U;
+	} else {
+		cfg->mr8 = (cur_mr8 & ~0x00000003U) |
+			   ((wr & 0x10) >> 3) | ((cl & 0x10) >> 4);
+	}
 	return 0;
 }
 
@@ -927,10 +941,15 @@ gp100_ram_write_timings(struct nvkm_device *device,
 	nvkm_wr32(device, 0x9a02cc, cfg->tregs[8]);
 	if (cfg->t24_2e8)
 		nvkm_wr32(device, 0x9a02e8, cfg->t24_2e8);
-	if (cfg->t34_390)
-		nvkm_wr32(device, 0x9a0390, cfg->t34_390);
-	if (cfg->t3c_508)
-		nvkm_wr32(device, 0x9a0508, cfg->t3c_508);
+	if (cfg->is_qdr) {
+		if (cfg->t34_390)
+			nvkm_wr32(device, 0x9a0390, cfg->t34_390);
+		if (cfg->t3c_508)
+			nvkm_wr32(device, 0x9a0508, cfg->t3c_508);
+	} else {
+		if (cfg->t3c_2f8)
+			nvkm_wr32(device, 0x9a02f8, cfg->t3c_2f8);
+	}
 	nvkm_mask(device, 0x9a0250, 0x000003f0, cfg->t2c_3f << 4);
 	nvkm_wr32(device, 0x9a024c, t24c);
 	nvkm_mask(device, 0x9a0224, 0x001f0000, cfg->t30_f8 << 16);
@@ -1013,7 +1032,8 @@ gp100_ram_switch_refmpll(struct nvkm_device *device, u32 fbpa_mask,
 			 const struct gp100_ram_vbios_cfg *cfg,
 			 u32 target_coeff, u32 target_ssd0, u32 target_ssd1,
 			 const struct gp100_ram_saved *s, bool from_drampll,
-			 bool drampll_active, bool rollback, bool *pll_ok)
+			 bool from_qdr, bool drampll_active, bool rollback,
+			 bool *pll_ok)
 {
 	u32 base_824 = s->r824 & ~0x800b0000U;
 	u32 d808 = 0;
@@ -1036,11 +1056,14 @@ gp100_ram_switch_refmpll(struct nvkm_device *device, u32 fbpa_mask,
 			nvkm_wr32(device, GP100_TRIM_MCLK_SEL, 0x00001110);
 			nvkm_wr32(device, GP100_TRIM_MCLK_SEL, 0x00001100);
 		}
-		nvkm_wr32(device, GP100_DRAMPLL_REG, 0x98030000);
+		nvkm_wr32(device, GP100_DRAMPLL_REG,
+			  from_qdr ? 0x98030000 : 0x98010000);
 		nvkm_wr32(device, GP100_DRAMPLL_REG, s->drampll_reg);
-		nvkm_wr32(device, GP100_DRAMPLL_CFG2, s->drampll_cfg2);
-		nvkm_wr32(device, GP100_DRAMPLL_CFG4, s->drampll_cfg4);
-		nvkm_wr32(device, GP100_TRIM_MCLK_DIV, s->trim_div);
+		if (from_qdr) {
+			nvkm_wr32(device, GP100_DRAMPLL_CFG2, s->drampll_cfg2);
+			nvkm_wr32(device, GP100_DRAMPLL_CFG4, s->drampll_cfg4);
+			nvkm_wr32(device, GP100_TRIM_MCLK_DIV, s->trim_div);
+		}
 		nvkm_wr32(device, GP100_TRIM_MCLK_ALT, s->trim_alt);
 		nvkm_wr32(device, 0x9a0d40, s->rd40);
 		nvkm_wr32(device, 0x9a0808, s->r808);
@@ -1104,25 +1127,28 @@ gp100_ram_switch_refmpll(struct nvkm_device *device, u32 fbpa_mask,
 	nvkm_wr32(device, 0x9a0670, s->r670);
 
 	if (from_drampll) {
-		int i;
-
 		nvkm_wr32(device, 0x9a082c, s->r82c);
-		nvkm_wr32(device, 0x9a08d0, s->r8d0);
-		nvkm_wr32(device, 0x9a0590, s->r590);
-		nvkm_wr32(device, 0x9a0508, s->r508);
-		nvkm_wr32(device, 0x9a0390, s->r390);
-		nvkm_wr32(device, 0x9a0468, s->r468);
-		nvkm_wr32(device, 0x9a0420, s->r420);
-		nvkm_wr32(device, 0x9a0430, s->r430);
-		nvkm_wr32(device, 0x9a0400, s->r400);
-		nvkm_wr32(device, 0x9a0410, s->r410);
-		nvkm_wr32(device, 0x9a0440, s->r440);
-		nvkm_wr32(device, 0x9a0444, s->r444);
-		for (i = 0; i < GP100_FBPA_MAX_PARTS; i++) {
-			if (fbpa_mask & BIT(i))
-				nvkm_wr32(device,
-					  0x900050 + i * GP100_FBPA_STRIDE,
-					  s->r050[i]);
+		if (from_qdr) {
+			int i;
+
+			nvkm_wr32(device, 0x9a08d0, s->r8d0);
+			nvkm_wr32(device, 0x9a0590, s->r590);
+			nvkm_wr32(device, 0x9a0508, s->r508);
+			nvkm_wr32(device, 0x9a0390, s->r390);
+			nvkm_wr32(device, 0x9a0468, s->r468);
+			nvkm_wr32(device, 0x9a0420, s->r420);
+			nvkm_wr32(device, 0x9a0430, s->r430);
+			nvkm_wr32(device, 0x9a0400, s->r400);
+			nvkm_wr32(device, 0x9a0410, s->r410);
+			nvkm_wr32(device, 0x9a0440, s->r440);
+			nvkm_wr32(device, 0x9a0444, s->r444);
+			for (i = 0; i < GP100_FBPA_MAX_PARTS; i++) {
+				if (fbpa_mask & BIT(i))
+					nvkm_wr32(device,
+						  0x900050 +
+						  i * GP100_FBPA_STRIDE,
+						  s->r050[i]);
+			}
 		}
 		nvkm_wr32(device, 0x9a0614, s->r614);
 		nvkm_wr32(device, 0x9a0610, s->r610);
@@ -1133,10 +1159,12 @@ gp100_ram_switch_refmpll(struct nvkm_device *device, u32 fbpa_mask,
 		nvkm_wr32(device, 0x9a0604, s->r604);
 		nvkm_wr32(device, 0x9a060c, s->r60c);
 		nvkm_wr32(device, 0x9a0b00, s->rb00);
-		nvkm_wr32(device, 0x9a0b04, s->rb04);
-		nvkm_wr32(device, 0x9a0b08, s->rb08);
-		nvkm_wr32(device, 0x9a0b14, s->rb14);
-		nvkm_wr32(device, 0x9a0b18, s->rb18);
+		if (from_qdr) {
+			nvkm_wr32(device, 0x9a0b04, s->rb04);
+			nvkm_wr32(device, 0x9a0b08, s->rb08);
+			nvkm_wr32(device, 0x9a0b14, s->rb14);
+			nvkm_wr32(device, 0x9a0b18, s->rb18);
+		}
 	} else if (rollback) {
 		nvkm_wr32(device, 0x9a0808, s->r808);
 	} else {
@@ -1151,8 +1179,12 @@ gp100_ram_switch_refmpll(struct nvkm_device *device, u32 fbpa_mask,
 	gp100_ram_write_timings(device, cfg);
 	if (rollback) {
 		nvkm_wr32(device, 0x9a02e8, s->r2e8);
-		nvkm_wr32(device, 0x9a0390, s->r390);
-		nvkm_wr32(device, 0x9a0508, s->r508);
+		if (from_qdr) {
+			nvkm_wr32(device, 0x9a0390, s->r390);
+			nvkm_wr32(device, 0x9a0508, s->r508);
+		} else {
+			nvkm_wr32(device, 0x9a02f8, s->r2f8);
+		}
 	}
 
 	/* Exit self-refresh and update GDDR5/GDDR5X mode registers. */
@@ -1164,11 +1196,12 @@ gp100_ram_switch_refmpll(struct nvkm_device *device, u32 fbpa_mask,
 	udelay(2);
 
 	/*
-	 * Program MR8 first when exiting DRAMPLL/QDR mode so GDDR5X leaves QDR
-	 * before MR0..MR7 are latched, with a settle + refresh cycle so the
-	 * DRAM internal DLL/mode switch completes cleanly.
+	 * Program MR8 first when exiting QDR mode so GDDR5X leaves QDR before
+	 * MR0..MR7 are latched, with a settle + refresh cycle so the DRAM
+	 * internal DLL/mode switch completes cleanly. Non-QDR boards keep the
+	 * original MR0/MR8 (+ MR1/MR7 on DRAMPLL exit) sequence untouched.
 	 */
-	if (from_drampll) {
+	if (from_qdr) {
 		u32 mr8_val = rollback ? s->mr8 : cfg->mr8;
 
 		nvkm_wr32(device, 0x9a0354, mr8_val);
@@ -1189,6 +1222,10 @@ gp100_ram_switch_refmpll(struct nvkm_device *device, u32 fbpa_mask,
 	} else {
 		nvkm_wr32(device, 0x9a0300, rollback ? s->mr0 : cfg->mr0);
 		nvkm_wr32(device, 0x9a0354, rollback ? s->mr8 : cfg->mr8);
+		if (from_drampll) {
+			nvkm_wr32(device, 0x9a0330, s->mr1);
+			nvkm_wr32(device, 0x9a0348, s->mr7);
+		}
 		udelay(2);
 	}
 
@@ -1427,7 +1464,8 @@ gp100_ram_switch_drampll(struct nvkm_device *device, u32 fbpa_mask,
 	}
 
 	if (train_ok) {
-		nvkm_mask(device, 0x9a0800, 0x00000004, 0x00000004);
+		if (cfg->is_qdr)
+			nvkm_mask(device, 0x9a0800, 0x00000004, 0x00000004);
 		for (i = 0; i < GP100_FBPA_MAX_PARTS; i++) {
 			if (!(fbpa_mask & BIT(i)))
 				continue;
@@ -1653,6 +1691,14 @@ gp100_ram_build_low_refmpll_state(const struct gp100_ram_saved *cur,
 	if (!(low_cfg->flags7 & 0x80))
 		low->r808 |= 0x12800000U;
 	low->r200 = (cur->r200 & ~0x18000000U) | 0x00008000U;
+	/*
+	 * Restore REFMPLL 0x9a0824/0x9a0830 bits from upstream ramgk104.c:
+	 * - 0x9a0824 bit 30 (0x40000000) matches ramgk104.c (!ramcfg_11_07_08
+	 *   and 0x10f978 BIT(23)), and 0x00000062 reverses the DRAMPLL entry
+	 *   hold clear in gp100_ram_switch_drampll();
+	 * - 0x9a0830 bits 0x00200001 match ramgk104.c (from == 2 && mode != 2:
+	 *   ram_mask(fuc, 0x10f830, 0x00c00000, 0x00240001)).
+	 */
 	low->r824 = (cur->r824 & ~0xb70b0000U) | 0x40000062U;
 	low->r82c = (cur->r82c & ~0x00108000U) |
 		    ((low_cfg->flags8 & 0x01) ? 0x00100000U : 0U);
@@ -1702,6 +1748,7 @@ gp100_ram_save_state(struct nvkm_device *device, u32 fbpa_mask,
 	s->r090 = nvkm_rd32(device, 0x9a0090);
 	s->r250 = nvkm_rd32(device, 0x9a0250);
 	s->r2e8 = nvkm_rd32(device, 0x9a02e8);
+	s->r2f8 = nvkm_rd32(device, 0x9a02f8);
 	s->r390 = nvkm_rd32(device, 0x9a0390);
 	s->r400 = nvkm_rd32(device, 0x9a0400);
 	s->r410 = nvkm_rd32(device, 0x9a0410);
@@ -1752,15 +1799,19 @@ gp100_ram_save_state(struct nvkm_device *device, u32 fbpa_mask,
 static int
 gp100_ram_step_down_nonqdr_drampll(struct nvkm_ram *ram, u32 fbpa_mask,
 				   u32 cur_mhz,
+				   const struct gp100_ram_vbios_cfg *cur_cfg,
 				   const struct gp100_refmpll_plan *low_rplan,
 				   const struct gp100_ram_vbios_cfg *low_cfg)
 {
 	struct nvkm_subdev *subdev = &ram->fb->subdev;
 	struct nvkm_device *device = subdev->device;
 	struct gp100_ram_saved cur_s = {}, low_s = {};
+	u32 cur_dram_coeff;
 	u32 low_coeff = ((u32)low_rplan->p << 16) |
 			((u32)low_rplan->n << 8) | low_rplan->m;
+	u32 final_200;
 	bool pll_ok = false, train_ok = false, resumed;
+	bool rb_pll_ok = false, rb_train_ok = false;
 	u32 mclk_low;
 
 	cur_s.mr0 = nvkm_rd32(device, 0x9a0300);
@@ -1769,6 +1820,7 @@ gp100_ram_step_down_nonqdr_drampll(struct nvkm_ram *ram, u32 fbpa_mask,
 	cur_s.mr5 = nvkm_rd32(device, 0x9a0340);
 	cur_s.mr7 = nvkm_rd32(device, 0x9a0348);
 	cur_s.mr8 = nvkm_rd32(device, 0x9a0354);
+	cur_dram_coeff = nvkm_rd32(device, GP100_DRAMPLL_COEFF);
 	gp100_ram_save_state(device, fbpa_mask, true, &cur_s);
 	gp100_ram_build_low_refmpll_state(&cur_s, low_cfg, &low_s);
 
@@ -1793,13 +1845,39 @@ gp100_ram_step_down_nonqdr_drampll(struct nvkm_ram *ram, u32 fbpa_mask,
 	gp100_ram_enter_self_refresh(device, cur_s.r200);
 	train_ok = gp100_ram_switch_refmpll(device, fbpa_mask, low_cfg,
 					    low_coeff, 0x00000004, 0x00000000,
-					    &low_s, true, true, false,
+					    &low_s, true, false, true, false,
 					    &pll_ok);
+	final_200 = low_s.r200;
+
+	if (!pll_ok || !train_ok) {
+		struct gp100_drampll_plan cur_dplan = {
+			.ref_m = cur_s.coeff & 0xff,
+			.ref_n = (cur_s.coeff >> 8) & 0xff,
+			.ref_p = (cur_s.coeff >> 16) & 0x3f,
+			.ref_sdm = (s16)(cur_s.ssd1 >> 16),
+			.dram_n = (cur_dram_coeff >> 8) & 0xff,
+			.dram_p = ((cur_dram_coeff >> 28) & 0x0f) + 1,
+			.use_sdm = !!(cur_s.ssd0 & 0x00000002),
+		};
+
+		nvkm_warn(subdev,
+			  "ram: step-down from inherited %u MHz DRAMPLL failed (pll_ok=%d train_ok=%d); restoring inherited DRAMPLL\n",
+			  cur_mhz, pll_ok, train_ok);
+		if (pll_ok)
+			gp100_ram_enter_self_refresh(device, low_s.r200);
+		nvkm_wr32(device, GP100_DRAMPLL_REG, 0x98010000);
+		(void)nvkm_rd32(device, GP100_DRAMPLL_REG);
+		nvkm_wr32(device, GP100_TRIM_MCLK_ALT, cur_s.trim_alt);
+		rb_train_ok = gp100_ram_switch_drampll(device, fbpa_mask,
+						       cur_cfg, &cur_dplan,
+						       &cur_s, &rb_pll_ok);
+		final_200 = cur_s.r200;
+	}
 
 	nvkm_wr32(device, GP100_PPWR_OUTPUT_CLR, GP100_PPWR_FB_PAUSE);
 	resumed = gp100_ram_poll_mask(device, GP100_PPWR_OUTPUT_STAT,
 				      GP100_PPWR_FB_PAUSE, 0, 10000);
-	nvkm_wr32(device, 0x9a0200, low_s.r200);
+	nvkm_wr32(device, 0x9a0200, final_200);
 	if (!resumed) {
 		nvkm_error(subdev,
 			   "ram: FB_PAUSE release ACK timeout after %u MHz DRAMPLL step-down\n",
@@ -1807,9 +1885,15 @@ gp100_ram_step_down_nonqdr_drampll(struct nvkm_ram *ram, u32 fbpa_mask,
 		return -ETIMEDOUT;
 	}
 	if (!pll_ok || !train_ok) {
+		if (rb_pll_ok && rb_train_ok) {
+			nvkm_warn(subdev,
+				  "ram: restored inherited %u MHz DRAMPLL after step-down failure\n",
+				  cur_mhz);
+			return -EBUSY;
+		}
 		nvkm_error(subdev,
-			   "ram: step-down from inherited %u MHz DRAMPLL failed (pll_ok=%d train_ok=%d)\n",
-			   cur_mhz, pll_ok, train_ok);
+			   "ram: rollback to inherited %u MHz DRAMPLL failed (pll_ok=%d train_ok=%d)\n",
+			   cur_mhz, rb_pll_ok, rb_train_ok);
 		return -EIO;
 	}
 
@@ -1839,7 +1923,7 @@ struct gp100_ram_idle {
 };
 
 static int
-gp100_ram_boot_mclk(struct nvkm_ram *ram)
+gp100_ram_boot_mclk(struct nvkm_ram *ram, bool allow_qdr)
 {
 	struct nvkm_subdev *subdev = &ram->fb->subdev;
 	struct nvkm_device *device = subdev->device;
@@ -1916,6 +2000,8 @@ gp100_ram_boot_mclk(struct nvkm_ram *ram)
 						   rplan.out_khz / 1000;
 		if (mclk_before + 25 >= target_out_mhz)
 			return 0;
+		if (cfg.is_qdr && !allow_qdr)
+			return 0;
 
 		fbpa_mask = gp100_ram_active_fbpa_mask(device);
 		if (!fbpa_mask)
@@ -1940,7 +2026,7 @@ gp100_ram_boot_mclk(struct nvkm_ram *ram)
 		}
 
 		ret = gp100_ram_step_down_nonqdr_drampll(ram, fbpa_mask,
-							 mclk_before,
+							 mclk_before, &boot_cfg,
 							 &low_rplan, &low_cfg);
 		if (ret == -EBUSY)
 			return 0;
@@ -1974,6 +2060,8 @@ gp100_ram_boot_mclk(struct nvkm_ram *ram)
 	target_out_mhz = cfg.use_drampll ? dplan.out_khz / 1000 :
 					   rplan.out_khz / 1000;
 	if (mclk_before + 25 >= target_out_mhz)
+		return 0;
+	if (cfg.is_qdr && !allow_qdr)
 		return 0;
 
 	fbpa_mask = gp100_ram_active_fbpa_mask(device);
@@ -2042,7 +2130,8 @@ gp100_ram_boot_mclk(struct nvkm_ram *ram)
 		train_ok = gp100_ram_switch_refmpll(device, fbpa_mask, &cfg,
 						    target_coeff, 0x00000004,
 						    0x00000000, &s, false,
-						    false, false, &pll_ok);
+						    false, false, false,
+						    &pll_ok);
 		final_200 = s.r200;
 	}
 
@@ -2062,6 +2151,7 @@ gp100_ram_boot_mclk(struct nvkm_ram *ram)
 						       &boot_cfg, s.coeff,
 						       s.ssd0, s.ssd1, &s,
 						       cfg.use_drampll,
+						       cfg.is_qdr,
 						       cfg.use_drampll && pll_ok,
 						       true, &rb_pll_ok);
 		if (!rb_pll_ok || !rb_train_ok) {
@@ -2129,6 +2219,14 @@ gp100_ram_boot_mclk(struct nvkm_ram *ram)
 			  rplan.m, rplan.n, rplan.p, cfg.bank, cfg.tidx,
 			  pll_ok, train_ok);
 	return 0;
+}
+
+int
+gp100_ram_boot_mclk_qdr(struct nvkm_ram *ram)
+{
+	if (!ram)
+		return 0;
+	return gp100_ram_boot_mclk(ram, true);
 }
 
 bool
@@ -2321,6 +2419,7 @@ gp100_ram_set_idle_park_locked(struct nvkm_ram *ram, bool park, bool force)
 						    gr->saved.ssd1,
 						    &gr->saved,
 						    gr->use_drampll,
+						    gr->high_cfg.is_qdr,
 						    gr->use_drampll,
 						    true, &pll_ok);
 		final_200 = gr->saved.r200;
@@ -2404,7 +2503,7 @@ gp100_ram_set_idle_park_locked(struct nvkm_ram *ram, bool park, bool force)
 							    0x00000004,
 							    0x00000000,
 							    &gr->saved,
-							    false, false,
+							    false, false, false,
 							    false, &pll_ok);
 			final_200 = gr->saved.r200;
 		}
@@ -2426,6 +2525,7 @@ gp100_ram_set_idle_park_locked(struct nvkm_ram *ram, bool park, bool force)
 							       gr->saved.ssd1,
 							       &gr->saved,
 							       gr->use_drampll,
+							       gr->high_cfg.is_qdr,
 							       gr->use_drampll && pll_ok,
 							       true, &rb_pll_ok);
 			gr->idle_park_ready = false;
@@ -2478,11 +2578,21 @@ gp100_ram_force_boot_mclk(struct nvkm_ram *ram)
 	struct nvkm_subdev *subdev;
 	int ret = 0;
 
-	if (!ram || !ram->gp100_idle)
+	if (!ram)
 		return 0;
 
-	gr = ram->gp100_idle;
 	subdev = &ram->fb->subdev;
+	if (!ram->gp100_idle) {
+		u32 mclk = gp100_ram_measure_mclk_mhz(subdev->device);
+
+		if (mclk > 1000)
+			nvkm_warn(subdev,
+				  "ram: thermal-safety boot MCLK park unavailable (inherited %u MHz without saved boot state)\n",
+				  mclk);
+		return 0;
+	}
+
+	gr = ram->gp100_idle;
 	mutex_lock(&gr->mclk_lock);
 	if (gr->idle_park_ready && !gr->parked) {
 		ret = gp100_ram_set_idle_park_locked(ram, true, true);
@@ -2491,7 +2601,8 @@ gp100_ram_force_boot_mclk(struct nvkm_ram *ram)
 				  "ram: restored boot MCLK %u -> %u MHz\n",
 				  gr->high_mhz, gr->boot_mhz);
 	}
-	WRITE_ONCE(gr->idle_park_ready, false);
+	if (ret != -EBUSY)
+		WRITE_ONCE(gr->idle_park_ready, false);
 	mutex_unlock(&gr->mclk_lock);
 	return ret;
 }
@@ -2602,7 +2713,12 @@ gp100_ram_init(struct nvkm_ram *ram)
 	nvkm_wr32(device, 0x10ecc0, 0xffffffff);
 	nvkm_mask(device, 0x9a0160, 0x00000010, 0x00000010);
 
-	return gp100_ram_boot_mclk(ram);
+	/*
+	 * Defer QDR boot training until gp100_clk_init() (after THERM probes
+	 * fan control) so boards with degraded fan control never train up to
+	 * QDR at boot. Non-QDR targets still run here unchanged.
+	 */
+	return gp100_ram_boot_mclk(ram, !device->clk);
 }
 
 static u32
