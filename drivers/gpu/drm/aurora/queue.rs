@@ -41,7 +41,10 @@ use crate::fw::{
 use crate::gem::{self, AuroraBo};
 use crate::ring::{self, DecodedCmd};
 use crate::shim;
-use crate::target::{SksmTargetLayout, TpcGeometry, DEFAULT_RECORD_STRIDE};
+use crate::target::{
+    SksmTargetLayout, SksmTargets, TargetRefusal, TpcGeometry, DEFAULT_RECORD_STRIDE,
+    TARGET_ARENA_START,
+};
 use crate::vm::{Vm, CLASSIC_RENDER_SLOTS, CLASSIC_TILEMAP_BYTES, CLASSIC_TPC_BYTES};
 
 const MAX_IN_SYNCS: usize = 2048;
@@ -54,7 +57,7 @@ const SKSM_COMP_REC_SLOTS: usize = 64;
 const SKSM_WN_SLOTS: usize = 63;
 const SKSM_COMP_DESC_STRIDE: usize = 0x4000;
 const SKSM_COMP_REC_STRIDE: usize = 0x2000;
-const SKSM_RENDER_SLOTS: usize = 8;
+pub(crate) const SKSM_RENDER_SLOTS: usize = 8;
 const SKSM_RENDER_REC_SLOTS: usize = 32;
 const SKSM_RENDER_DESC_STRIDE: usize = 0x8000;
 const SKSM_RENDER_REC_STRIDE: usize = 0x4000;
@@ -407,6 +410,12 @@ pub(crate) const SKSM_RENDER_MAPS: [GraphMap<RendObj>; 12] = [
     GraphMap::new(RendObj::Pool, ClientPerm::Rw, ClientPerm::Rw, true),
 ];
 
+/// The render graphs' compact-window slices: 32 x 32 MiB from here. Grown target objects take
+/// VA from the arena that starts where the last slice ends (`target.rs`).
+const SKSM_RENDER_COMPACT_BASE: u64 = 0x10_0200_0000;
+const SKSM_RENDER_COMPACT_SLICE: u64 = 0x0200_0000;
+const _: () = assert!(SKSM_RENDER_COMPACT_BASE + 32 * SKSM_RENDER_COMPACT_SLICE == TARGET_ARENA_START);
+
 /// GPU VA layout of the SKSM render graph of one `(TA, FS)` QID pair: where each object of
 /// `SKSM_RENDER_MAPS` sits and how large it is.
 #[derive(Copy, Clone)]
@@ -423,7 +432,7 @@ impl SksmRenderLayout {
         /* Compact-window layout inside [0x10_0200_0000 .. 0x10_4200_0000) (32 x 32 MiB slices,
          * cleanly inside Mesa's reserved [0x10_0200_0000 .. 0x10_8000_0000) G17P arena and
          * M5 [0x10_0000_0000 .. 0x11_0000_0000) compact_range, clear of G17P VDM alias heap). */
-        let cbase = 0x10_0200_0000u64 + slot * 0x0200_0000;
+        let cbase = SKSM_RENDER_COMPACT_BASE + slot * SKSM_RENDER_COMPACT_SLICE;
         /* Private 42-bit arena:
          *  - M5: control rings & descriptors in canonical arena [0x81_0000_0000..0x82_0000_0000)
          *        (above Mesa's [0x60..0x80] RO shadow, aliased RO into client VMs);
@@ -1443,7 +1452,8 @@ pub(crate) struct SksmRenderGraph {
     target_bo: ARef<AuroraBo>,
     target_bytes: usize,
     tpc_gva: u64,
-    gtp_gva: [u64; 8],
+    /// The records and TPC object renders use: the default objects above, or grown ones.
+    targets: SksmTargets,
     fl_ctrl: FwObj,
     fl_state: FwObj,
     rpool_bo: ARef<AuroraBo>,
@@ -1530,12 +1540,73 @@ impl SksmRenderGraph {
         Ok(())
     }
 
-    /// Remove every mapping of this graph from `vm` (one TLBI). Never allocates.
+    /// Remove every mapping of this graph from `vm` (one TLBI), and free its grown target
+    /// objects, which only `vm` maps: the graph leaves `vm` only once no render may use them.
+    /// Never allocates.
     pub(crate) fn unbind_vm(&mut self, vm: &Vm) {
         vm.unmap_internal_ranges(&self.client_ranges());
+        self.targets.release(vm);
         if self.mapped_vm_id == vm.id {
             self.mapped_vm_id = 0;
         }
+    }
+
+    /// The target stamps firmware last wrote for this graph's TA and fragment queues.
+    fn support_stamps(&self) -> (u32, u32) {
+        // SAFETY: `ta_support` & `fs_support` are PAGE_SIZE coherent DMA pages and
+        // `SKSM_SUPPORT_STAMP_OFF + 64 <= PAGE_SIZE`.
+        unsafe {
+            shim::flush_inval_range(self.ta_support.cpu.add(SKSM_SUPPORT_STAMP_OFF), 64);
+            shim::flush_inval_range(self.fs_support.cpu.add(SKSM_SUPPORT_STAMP_OFF), 64);
+            (
+                u32::from_le(core::ptr::read_volatile(
+                    self.ta_support.cpu.add(SKSM_SUPPORT_STAMP_OFF).cast::<u32>(),
+                )),
+                u32::from_le(core::ptr::read_volatile(
+                    self.fs_support.cpu.add(SKSM_SUPPORT_STAMP_OFF).cast::<u32>(),
+                )),
+            )
+        }
+    }
+
+    /// Make the records and TPC object renders use hold `layout`, growing them as stock
+    /// `Target::ensure_capacity` does, after freeing replaced objects whose renders have
+    /// finished. Runs in the KICK pre-check, under the queue mutex and before backpressure, the
+    /// kick gate and the render's fence: a refusal publishes nothing.
+    fn ensure_targets(
+        &mut self,
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        vm: &Vm,
+        layout: &SksmTargetLayout,
+    ) -> core::result::Result<(), TargetRefusal> {
+        if self.targets.has_retired() {
+            let (ta, fs) = self.support_stamps();
+            self.targets.sweep(vm, ta, fs);
+        }
+        if self.targets.holds(layout) {
+            return Ok(());
+        }
+        /* The objects being replaced stay until the last render published with them is done. */
+        let busy = if self.is_drained() {
+            None
+        } else {
+            Some(self.last_target_stamp)
+        };
+        self.targets.ensure(ddev, &self.fw, vm, layout, busy)
+    }
+
+    /// GPU VA and kernel address of the records object renders use.
+    #[inline]
+    fn records_in_use(&self) -> (u64, *mut u8) {
+        self.targets
+            .records()
+            .unwrap_or((self.target_rec_gva, self.target_rec.cpu))
+    }
+
+    /// GPU VA of the TPC object renders use.
+    #[inline]
+    fn tpc_in_use(&self) -> u64 {
+        self.targets.tpc_va().unwrap_or(self.tpc_gva)
     }
 
     pub(crate) fn unbind_pinned_vm(&mut self) {
@@ -1785,7 +1856,6 @@ impl SksmRenderGraph {
             let (tpc_gva, _) = lay.range(RendObj::Tpc);
             let target_bytes = lay.target_bytes();
             let target_bo = gem::create_internal_bo(ddev, target_bytes, false)?;
-            let gtp_gva = TpcGeometry::default_for(is_m5).gtp_va(tpc_gva, is_m5);
 
             /* Render FreeList (slots 129..=255) in 42-bit private window */
             let fl_ctrl = fw.alloc_fw_obj(PAGE_SIZE, false)?;
@@ -1908,7 +1978,7 @@ impl SksmRenderGraph {
                 target_bo,
                 target_bytes,
                 tpc_gva,
-                gtp_gva,
+                targets: SksmTargets::new(is_m5),
                 fl_ctrl,
                 fl_state,
                 rpool_bo,
@@ -2669,30 +2739,34 @@ impl Queue {
                     classic_ren_slot = Some(rslot_arc);
                 }
             } else if !is_compute {
-                /* Pre-validate SKSM tilemap & TPC bounds before pushing fences or entering kick gate. */
+                /* Back the target before pushing fences or entering the kick gate: take the
+                 * render graph and grow its records and TPC object if they do not hold it. */
                 let layout = SksmTargetLayout::new(&cmd.render, self.num_clusters);
-                let is_m5 = self.spec.is_m5_family();
-                let tpc = TpcGeometry::default_for(is_m5);
-                if layout.record > DEFAULT_RECORD_STRIDE || !tpc.holds(&layout, is_m5) {
-                    /* Report the per-slot record or the TPC the target does not fit (an M5
-                     * segment tile map larger than the default's means a larger record too). */
-                    let (need, avail) = if layout.record > DEFAULT_RECORD_STRIDE {
-                        (layout.record, DEFAULT_RECORD_STRIDE)
-                    } else {
-                        (layout.tpc, tpc.tpc)
-                    };
+                if g.sksm_render.is_none() {
+                    let claim = self.quota.claim(QuotaKind::SksmRenderGraph)?;
+                    g.sksm_render = Some(SksmRenderGraph::checkout_or_create(
+                        ddev,
+                        self.fw.clone(),
+                        &self.vm,
+                        self.spec,
+                        &self.render_stamp_slot,
+                    )?);
+                    g.sksm_render_claim = Some(claim);
+                }
+                let sr: &mut SksmRenderGraph = &mut **g.sksm_render.as_mut().ok_or(ENODEV)?;
+                if let Err(r) = sr.ensure_targets(ddev, &self.vm, &layout) {
                     self.fw.warn_render_target(
-                        E2BIG,
+                        r.err,
                         &cmd.render,
                         &shim::RenderTargetBytes {
                             tilemap: layout.tilemap,
                             record: layout.record,
                             tpc: layout.tpc,
-                            need,
-                            avail,
+                            need: r.need,
+                            avail: r.avail,
                         },
                     );
-                    return Err(E2BIG);
+                    return Err(r.err);
                 }
                 render_layout = Some(layout);
             }
@@ -3891,18 +3965,7 @@ impl Queue {
                 g.last_was_compute = false;
                 fence
             } else {
-                /* SKSM Render (G17P HAL200 & M5 HAL300) */
-                if g.sksm_render.is_none() {
-                    let claim = self.quota.claim(QuotaKind::SksmRenderGraph)?;
-                    g.sksm_render = Some(SksmRenderGraph::checkout_or_create(
-                        ddev,
-                        self.fw.clone(),
-                        &self.vm,
-                        self.spec,
-                        &self.render_stamp_slot,
-                    )?);
-                    g.sksm_render_claim = Some(claim);
-                }
+                /* SKSM Render (G17P HAL200 & M5 HAL300); the pre-check took the graph. */
                 let ts_writes = self.resolve_timestamps(cmd, false)?;
                 let (fence, stamp_val) = self.render_stamp_slot.push_full(
                     cmd.seq,
@@ -4172,22 +4235,26 @@ impl Queue {
                 };
                 let fragment_busy = ordinal > 0 && cur_fs_st.wrapping_sub(prev_target) >= 0x8000_0000;
                 let m5_pair_busy = is_m5 && fragment_busy && cur_ta_st.wrapping_sub(prev_target) >= 0x8000_0000;
-                /* The pre-check refused any target the records and TPC object do not hold. */
+                /* The pre-check made the records and TPC object in use hold the target. */
                 let layout = render_layout.ok_or(EINVAL)?;
                 let (tilemap_va, layermeta_va, heapmeta_va) = {
-                    let stride = DEFAULT_RECORD_STRIDE as usize;
+                    let stride = sr.targets.stride() as usize;
+                    let (rec_gva, rec_cpu) = sr.records_in_use();
                     let base_off = rslot * stride;
-                    let base_va = sr.target_rec_gva + base_off as u64;
+                    let base_va = rec_gva + base_off as u64;
                     let rec_used = layout.record_span() as usize;
-                    // SAFETY: `base_off + rec_used <= SKSM_RENDER_SLOTS * stride`, the size of
-                    // `target_rec`: the pre-check bounded `layout.record` by `stride`.
+                    // SAFETY: the records object in use maps `SKSM_RENDER_SLOTS * stride` bytes at
+                    // `rec_cpu`, and `rec_used <= stride`: `ensure_targets` made `stride` hold
+                    // `layout.record`, rounded up to 64 bytes within the page-aligned stride.
                     unsafe {
-                        core::ptr::write_bytes(sr.target_rec.cpu.add(base_off), 0, rec_used);
+                        core::ptr::write_bytes(rec_cpu.add(base_off), 0, rec_used);
+                        shim::clean_range(rec_cpu.add(base_off), rec_used);
                     }
-                    sr.target_rec.clean_range(base_off, rec_used);
                     (base_va, base_va + layout.layer_off, base_va + layout.heap_off)
                 };
                 let tpc_size = layout.tpc;
+                let tpc_va = sr.tpc_in_use();
+                let gtp_va = sr.targets.geometry().gtp_va(tpc_va, is_m5);
                 let (sgx_2104, sgx_210c) = self.fw.sgx_render_hw_ids();
                 let rargs = SksmRenderArgs {
                     pkt: &cmd.render,
@@ -4218,9 +4285,9 @@ impl Queue {
                     tilemap_va,
                     heapmeta_va,
                     layermeta_va,
-                    tpc_va: sr.tpc_gva,
+                    tpc_va,
                     tpc_size,
-                    gtp_va: sr.gtp_gva,
+                    gtp_va,
                     deflake_va,
                     ta_status_va,
                     ta_usage_fw_va,

@@ -27,6 +27,7 @@ use crate::file::QuotaClaim;
 use crate::initdata::{self, FwBuf, InitData};
 use crate::regs;
 use crate::shim::{self, AppleMbox, IoRegion};
+use crate::target::{target_arena_end, TargetArena, TARGET_ARENA_START};
 use crate::uat::{
     Uat, PTE_FW_CACHED_RW, PTE_FW_SHARED_RW, PTE_GPU_FW_SHARED_RW, PTE_GPU_SHARED_RW,
 };
@@ -840,6 +841,10 @@ pub(crate) struct Firmware {
     quarantined_sksm_render:
         Mutex<[Option<KBox<crate::queue::SksmRenderGraph>>; SKSM_RENDER_GRAPH_SLOTS]>,
     #[pin]
+    /* GPU VA of the render graphs' grown target objects (`target.rs`). A leaf lock: held only
+     * to pick or give back a range. */
+    sksm_target_arena: Mutex<TargetArena>,
+    #[pin]
     sksm_tvb_queue: SpinLockIrq<TvbGrowQueue>,
     #[pin]
     classic_tx: Mutex<ClassicTxState>,
@@ -986,6 +991,10 @@ impl Firmware {
                 }),
                 quarantined_sksm_comp <- new_mutex!([const { None }; SKSM_COMP_GRAPH_SLOTS]),
                 quarantined_sksm_render <- new_mutex!([const { None }; SKSM_RENDER_GRAPH_SLOTS]),
+                sksm_target_arena <- new_mutex!(TargetArena::new(
+                    TARGET_ARENA_START,
+                    target_arena_end(spec.is_m5_family()),
+                )),
                 sksm_tvb_queue <- new_spinlock_irq!(TvbGrowQueue {
                     ring: [TvbGrowReq {
                         vm_slot: 0,
@@ -4676,6 +4685,27 @@ impl Firmware {
             }
         }
         Err(ENOSPC)
+    }
+
+    /// Reserve `bytes` of GPU VA in the grown-target arena for a render graph's records or TPC
+    /// object (`ENOMEM` when no free range holds them).
+    pub(crate) fn alloc_target_va(&self, bytes: u64) -> Result<u64> {
+        self.sksm_target_arena.lock().alloc(bytes)
+    }
+
+    /// Give back the grown-target arena range at `gva`.
+    pub(crate) fn free_target_va(&self, gva: u64) {
+        self.sksm_target_arena.lock().free(gva);
+    }
+
+    /// Bytes the grown-target arena spans.
+    pub(crate) fn target_arena_bytes(&self) -> u64 {
+        self.sksm_target_arena.lock().bytes()
+    }
+
+    /// Bytes of the largest free range in the grown-target arena.
+    pub(crate) fn target_arena_free(&self) -> u64 {
+        self.sksm_target_arena.lock().largest_free()
     }
 
     /// Return a SKSM Render graph (or release an unused slot on error/fault) to the pool.

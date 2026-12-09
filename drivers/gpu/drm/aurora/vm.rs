@@ -33,12 +33,12 @@ use crate::fw::{
 };
 use crate::gem::{self, AuroraBo};
 use crate::shim;
+use crate::target::target_arena_end;
 use crate::uat::{PgTable, Uat, PTE_GPU_FW_SHARED_RW, PTE_GPU_SHARED_RO, PTE_GPU_SHARED_RW};
 
 const DEFAULT_KERNEL_HOLE_START: u64 = 0x70_0000_0000;
 const DEFAULT_KERNEL_HOLE_END: u64 = 0x71_0000_0000;
 const SKSM_COMPACT_RESV_START: u64 = 0x10_0200_0000;
-const SKSM_COMPACT_RESV_END: u64 = 0x10_4200_0000;
 const M5_COMP_RESV_START: u64 = 0x11_0400_0000;
 const M5_COMP_RESV_END: u64 = 0x11_8400_0000;
 const M5_REND_RESV_START: u64 = 0x12_0000_0000;
@@ -703,8 +703,13 @@ impl Vm {
         if !spec.is_m5_family() && va < DEFAULT_KERNEL_HOLE_END && end > DEFAULT_KERNEL_HOLE_START {
             return true;
         }
-        /* SKSM (G17P & M5) render compact internal window [0x10_0200_0000..0x10_4200_0000) */
-        if !spec.is_classic() && va < SKSM_COMPACT_RESV_END && end > SKSM_COMPACT_RESV_START {
+        /* SKSM (G17P & M5) render compact internal window: the render graphs' slices
+         * [0x10_0200_0000..0x10_4200_0000) and the grown-target arena above them, to
+         * 0x10_8000_0000 on G17P and 0x11_0000_0000 on M5 (`target.rs`). */
+        if !spec.is_classic()
+            && va < target_arena_end(spec.is_m5_family())
+            && end > SKSM_COMPACT_RESV_START
+        {
             return true;
         }
         /* M5 compute & render auxiliary USC pool + canonical control ring apertures */

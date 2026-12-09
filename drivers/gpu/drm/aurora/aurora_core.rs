@@ -1419,4 +1419,109 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_sksm_target_growth() {
+        use target::{
+            plan_growth, stamp_passed, target_arena_end, Growth, SksmTargetLayout, TargetArena,
+            TpcGeometry, DEFAULT_RECORD_STRIDE, TARGET_ARENA_START,
+        };
+        let m5_arena = target_arena_end(true) - TARGET_ARENA_START;
+        let neo_arena = target_arena_end(false) - TARGET_ARENA_START;
+        assert_eq!((m5_arena, neo_arena), (0xbe00_0000, 0x3e00_0000));
+        let def_m5 = TpcGeometry::default_for(true);
+        let def_neo = TpcGeometry::default_for(false);
+        let layout = |w, h, layers, utile, clusters| {
+            SksmTargetLayout::new(&render_target(w, h, layers, utile, false), clusters)
+        };
+
+        /* The swapchain needs nothing grown. */
+        let swap = layout(2976, 1872, 1, 16, 2);
+        assert_eq!(swap.record_stride(), DEFAULT_RECORD_STRIDE);
+        assert_eq!(plan_growth(DEFAULT_RECORD_STRIDE, &def_m5, &swap, true, m5_arena), Ok(Growth::default()));
+        assert_eq!(plan_growth(DEFAULT_RECORD_STRIDE, &def_neo, &swap, false, neo_arena), Ok(Growth::default()));
+
+        /* 4K at 16x16 utiles: records grow on both; on M5 the segment tile maps grow, not the
+         * TPC. */
+        let uhd = layout(3840, 2160, 1, 16, 2);
+        let grown = TpcGeometry { tpc: 0x20_0000, segment: 0x3_2000 };
+        let g = plan_growth(DEFAULT_RECORD_STRIDE, &def_m5, &uhd, true, m5_arena).unwrap();
+        assert_eq!(g, Growth { stride: Some(0x3_4000), geometry: Some(grown) });
+        assert_eq!(g.bytes(true), 8 * 0x3_4000 + 0xec_0000);
+        assert_eq!(
+            plan_growth(DEFAULT_RECORD_STRIDE, &def_neo, &uhd, false, neo_arena),
+            Ok(Growth { stride: Some(0x3_4000), geometry: None })
+        );
+
+        /* Grown objects keep what they held: a smaller target needs nothing, and a 4096^2 x 4
+         * shadow cascade grows only what it needs more of. */
+        assert_eq!(plan_growth(0x3_4000, &grown, &swap, true, m5_arena), Ok(Growth::default()));
+        let cascade = layout(4096, 4096, 4, 32, 2);
+        assert_eq!((cascade.record, cascade.tpc), (0x5_0300, 0x10_0000));
+        assert_eq!(
+            plan_growth(0x3_4000, &grown, &cascade, true, m5_arena),
+            Ok(Growth {
+                stride: Some(0x5_4000),
+                geometry: Some(TpcGeometry { tpc: 0x20_0000, segment: 0x5_0000 }),
+            })
+        );
+
+        /* 16384^2 at 32x32 utiles (stock point_size_10000-class targets) grows both. */
+        let big = layout(16384, 16384, 1, 32, 2);
+        let g = plan_growth(DEFAULT_RECORD_STRIDE, &def_m5, &big, true, m5_arena).unwrap();
+        assert_eq!(g.geometry, Some(TpcGeometry { tpc: 0x40_0000, segment: 0x14_0000 }));
+        assert!(g.bytes(true) < m5_arena);
+        assert_eq!(
+            plan_growth(DEFAULT_RECORD_STRIDE, &def_neo, &layout(16384, 16384, 1, 16, 1), false, neo_arena),
+            Ok(Growth {
+                stride: Some(0x50_4000),
+                geometry: Some(TpcGeometry { tpc: 0x80_0000, segment: 0 }),
+            })
+        );
+
+        /* G17P refuses past stock's record and TPC limits (stock's own test target). */
+        let layered = layout(16384, 16384, 2, 16, 2);
+        assert_eq!(plan_growth(DEFAULT_RECORD_STRIDE, &def_neo, &layered, false, neo_arena), Err(E2BIG));
+        assert!(plan_growth(DEFAULT_RECORD_STRIDE, &def_m5, &layered, true, m5_arena).is_ok());
+        /* Vulkan's largest framebuffer fits no arena. */
+        let max = layout(16384, 16384, 2048, 16, 2);
+        assert_eq!(plan_growth(DEFAULT_RECORD_STRIDE, &def_m5, &max, true, m5_arena), Err(E2BIG));
+
+        /* Firmware stamps compare modulo 2^32. */
+        assert!(stamp_passed(0x100, 0x100));
+        assert!(stamp_passed(0x200, 0x100));
+        assert!(!stamp_passed(0x100, 0x200));
+        assert!(stamp_passed(0x100, 0xffff_ff00));
+        assert!(!stamp_passed(0xffff_ff00, 0x100));
+
+        /* First fit, ranges given back, no overlap. */
+        let base = TARGET_ARENA_START;
+        let mut a = TargetArena::new(base, base + 0x10_0000);
+        assert_eq!(a.bytes(), 0x10_0000);
+        let x = a.alloc(0x1_0000).unwrap();
+        let y = a.alloc(0x2_0000).unwrap();
+        let z = a.alloc(0x1_0000).unwrap();
+        assert_eq!((x, y, z), (base, base + 0x1_0000, base + 0x3_0000));
+        assert_eq!(a.alloc(0x10_0000), Err(ENOMEM));
+        assert_eq!(a.alloc(0x3000), Err(EINVAL));
+        a.free(y);
+        assert_eq!(a.largest_free(), 0xc_0000);
+        assert_eq!(a.alloc(0x8000), Ok(base + 0x1_0000));
+        assert_eq!(a.alloc(0x2_0000), Ok(base + 0x4_0000));
+        assert_eq!(a.alloc(0x1_8000), Ok(base + 0x1_8000));
+        for r in [x, z, base + 0x1_0000, base + 0x4_0000, base + 0x1_8000] {
+            a.free(r);
+        }
+        assert_eq!(a.largest_free(), 0x10_0000);
+
+        /* User binds stay out of the arena: up to 0x10_8000_0000 on G17P, the compact window's
+         * end on M5. */
+        let neo = chip::lookup_by_id(0x8140).unwrap();
+        let m5 = chip::lookup_by_id(0x6050).unwrap();
+        let (ks, ke) = (0x70_0000_0000, 0x71_0000_0000);
+        assert!(vm::Vm::va_overlaps_reserved(neo, ks, ke, 0x10_7fff_c000, 0x10_8000_0000));
+        assert!(!vm::Vm::va_overlaps_reserved(neo, ks, ke, 0x10_8000_0000, 0x10_8000_4000));
+        assert!(vm::Vm::va_overlaps_reserved(m5, ks, ke, 0x10_ffff_c000, 0x11_0000_0000));
+        assert!(!vm::Vm::va_overlaps_reserved(m5, ks, ke, 0x11_0000_0000, 0x11_0000_4000));
+    }
 }

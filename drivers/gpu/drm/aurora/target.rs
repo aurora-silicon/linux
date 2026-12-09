@@ -1,16 +1,28 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 //! SKSM (G17P and M5) render targets: the bytes one render's target needs (tile map, target
-//! record, TPC and, on M5, the tiler's partial-render tile maps) and where a render graph's TPC
-//! object places the tiler's slices.
+//! record, TPC and, on M5, the tiler's partial-render tile maps), where a render graph's TPC
+//! object places the tiler's slices, and the larger records and TPC objects a graph grows to
+//! when a render needs more than its default objects hold.
 //!
 //! The formulas are stock drm/asahi's: `g17/buffer/target.rs` `Layout::new` and, on M5,
 //! `g17/fw/m5/target.rs` `TargetSlices::new` with the 64 segments `m5_render_submission.rs`
-//! `m5_slices` gives it.
+//! `m5_slices` gives it. Growth follows stock `Target::ensure_capacity`: grow-only, each object
+//! on its own, the replaced object kept until the renders that use it have finished.
 
+use kernel::alloc::kvec::PushError;
+use kernel::drm::gem::{shmem::VMapOwned, BaseObject};
+use kernel::prelude::*;
+use kernel::sync::aref::ARef;
+use kernel::sync::Arc;
 use kernel::uapi;
 
 use crate::chip::PAGE_SIZE;
+use crate::driver::AuroraDrmDevice;
+use crate::fw::Firmware;
+use crate::gem::{self, AuroraBo, AuroraGemData};
+use crate::queue::SKSM_RENDER_SLOTS;
+use crate::vm::Vm;
 
 /// Target record stride of a render graph's default records object, one record per render slot.
 pub(crate) const DEFAULT_RECORD_STRIDE: u64 = 0x2_0000;
@@ -27,6 +39,25 @@ pub(crate) const M5_SEGMENTS: u64 = 64;
 const M5_TAIL_SLICES: [(usize, u64); 5] = [(2, 0), (4, 0x4000), (5, 0x8000), (6, 0xc000), (7, 0x1_0000)];
 /// Bytes of the M5 slices after the segment tile maps.
 const M5_TAIL_BYTES: u64 = 0x4_0000;
+
+/// Grown records and TPC objects take GPU VA from one device-wide arena directly above the
+/// render graphs' compact slices (`SksmRenderLayout`, which end here), in the part of the
+/// compact window userspace leaves the kernel. The TA and register lists carry 32-bit offsets
+/// from `0x10_0000_0000` there.
+pub(crate) const TARGET_ARENA_START: u64 = 0x10_4200_0000;
+
+/// End of the grown-target arena: on M5 the end of the 4 GiB compact window (Mesa hands the
+/// kernel `[0x10_0000_0000, 0x18_0000_0000)`, `agx_m5_va.h`); on G17P the end of the range Mesa
+/// keeps out of its compact alias heap for the kernel (`AGX_G17P_VDM_ALIAS_RESERVED_END`,
+/// `agx_va_runtime_hole.h`).
+pub(crate) const fn target_arena_end(is_m5: bool) -> u64 {
+    if is_m5 { 0x11_0000_0000 } else { 0x10_8000_0000 }
+}
+
+/// G17P: the largest target record and TPC stock accepts (`hw/t8140.rs` `TARGET_RECORD_MAX`
+/// and `TPC_MAX`). Stock bounds an M5 pair by its compact window alone.
+const G17P_RECORD_MAX: u64 = 0x80_0000;
+const G17P_TPC_MAX: u64 = 0x200_0000;
 
 #[inline]
 fn sat_add(a: u64, b: u64) -> u64 {
@@ -98,6 +129,12 @@ impl SksmTargetLayout {
         }
     }
 
+    /// Record stride that holds this target: its record, page aligned (stock `record_stride`).
+    #[inline]
+    pub(crate) fn record_stride(&self) -> u64 {
+        align_up(self.record, PAGE_SIZE as u64)
+    }
+
     /// Bytes of a record that a render clears before it is used.
     #[inline]
     pub(crate) fn record_span(&self) -> u64 {
@@ -151,5 +188,370 @@ impl TpcGeometry {
     /// Whether an object of this geometry holds `layout`'s TPC and segment tile maps.
     pub(crate) fn holds(&self, layout: &SksmTargetLayout, is_m5: bool) -> bool {
         layout.tpc <= self.tpc && (!is_m5 || layout.segment <= self.segment)
+    }
+}
+
+/// First-fit allocator of grown objects' GPU VA in `[start, end)`. Device-wide: every grown
+/// object is also mapped in the firmware's lower table, which all render graphs share.
+pub(crate) struct TargetArena {
+    start: u64,
+    end: u64,
+    /// Allocated `(start, end)` ranges, sorted and disjoint.
+    used: KVec<(u64, u64)>,
+}
+
+impl TargetArena {
+    pub(crate) const fn new(start: u64, end: u64) -> Self {
+        Self {
+            start,
+            end,
+            used: KVec::new(),
+        }
+    }
+
+    /// Bytes the arena spans.
+    #[inline]
+    pub(crate) const fn bytes(&self) -> u64 {
+        self.end - self.start
+    }
+
+    /// Reserve `bytes` (a whole number of pages) at the lowest address that has room. `ENOMEM`
+    /// when no free range is large enough.
+    pub(crate) fn alloc(&mut self, bytes: u64) -> Result<u64> {
+        if bytes == 0 || bytes % PAGE_SIZE as u64 != 0 {
+            return Err(EINVAL);
+        }
+        let mut at = self.start;
+        let mut idx = self.used.len();
+        for (i, &(s, e)) in self.used.iter().enumerate() {
+            if s - at >= bytes {
+                idx = i;
+                break;
+            }
+            at = e;
+        }
+        if idx == self.used.len() && self.end - at < bytes {
+            return Err(ENOMEM);
+        }
+        self.used.reserve(1, GFP_KERNEL)?;
+        self.used
+            .insert_within_capacity(idx, (at, at + bytes))
+            .map_err(|_| ENOMEM)?;
+        Ok(at)
+    }
+
+    /// Give back the range starting at `start`. Never allocates.
+    pub(crate) fn free(&mut self, start: u64) {
+        if let Some(i) = self.used.iter().position(|&(s, _)| s == start) {
+            let _ = self.used.remove(i);
+        }
+    }
+
+    /// Bytes of the largest free range.
+    pub(crate) fn largest_free(&self) -> u64 {
+        let mut at = self.start;
+        let mut best = 0;
+        for &(s, e) in self.used.iter() {
+            best = best.max(s - at);
+            at = e;
+        }
+        best.max(self.end - at)
+    }
+}
+
+/// What a render graph's objects must grow to for one target.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Growth {
+    /// The record stride of a new records object, if the records must grow.
+    pub(crate) stride: Option<u64>,
+    /// The geometry of a new TPC object, if the TPC object must grow.
+    pub(crate) geometry: Option<TpcGeometry>,
+}
+
+impl Growth {
+    /// Bytes of the objects this growth allocates.
+    pub(crate) fn bytes(&self, is_m5: bool) -> u64 {
+        let rec = self.stride.map_or(0, |s| sat_mul(s, SKSM_RENDER_SLOTS as u64));
+        sat_add(rec, self.geometry.map_or(0, |g| g.bytes(is_m5)))
+    }
+}
+
+/// The objects `layout` needs beyond a graph's default objects, each as small as holds it.
+pub(crate) fn growth_from_default(layout: &SksmTargetLayout, is_m5: bool) -> Growth {
+    Growth {
+        stride: (layout.record > DEFAULT_RECORD_STRIDE).then_some(layout.record_stride()),
+        geometry: (!TpcGeometry::default_for(is_m5).holds(layout, is_m5)).then_some(TpcGeometry {
+            tpc: align_up(layout.tpc, PAGE_SIZE as u64),
+            segment: if is_m5 { layout.segment } else { 0 },
+        }),
+    }
+}
+
+/// Plan the growth `layout` needs from objects of record stride `stride` and TPC `geometry`.
+/// Each object grows on its own, to hold both what it held and what `layout` needs. `E2BIG` when
+/// no objects can ever hold `layout`: on G17P above stock's limits, on both when the objects it
+/// needs beyond the defaults are larger than the arena (`arena_bytes`).
+pub(crate) fn plan_growth(
+    stride: u64,
+    geometry: &TpcGeometry,
+    layout: &SksmTargetLayout,
+    is_m5: bool,
+    arena_bytes: u64,
+) -> Result<Growth> {
+    if !is_m5 && (layout.record_stride() > G17P_RECORD_MAX || layout.tpc > G17P_TPC_MAX) {
+        return Err(E2BIG);
+    }
+    let alone = growth_from_default(layout, is_m5);
+    if alone.bytes(is_m5) > arena_bytes {
+        return Err(E2BIG);
+    }
+    Ok(Growth {
+        stride: (layout.record > stride).then_some(layout.record_stride().max(stride)),
+        geometry: (!geometry.holds(layout, is_m5)).then_some(TpcGeometry {
+            tpc: align_up(layout.tpc, PAGE_SIZE as u64).max(geometry.tpc),
+            segment: if is_m5 { layout.segment.max(geometry.segment) } else { 0 },
+        }),
+    })
+}
+
+/// Whether a render whose target stamp is `target` has finished, given the stamp firmware last
+/// wrote (`current`): stamps are compared modulo 2^32, as `is_drained` does.
+#[inline]
+pub(crate) const fn stamp_passed(current: u32, target: u32) -> bool {
+    current.wrapping_sub(target) < 0x8000_0000
+}
+
+/// A grown records or TPC object: a GEM BO mapped read-write at `gva` in the owning client's
+/// VM and in the firmware's lower table, its VA held in the device arena and its bytes charged
+/// to the device memory budget. Dropping it removes the lower-table mapping and gives back the
+/// VA, then frees the BO and the charge; its owner removes the client mapping first.
+pub(crate) struct GrownObj {
+    fw: Arc<Firmware>,
+    pub(crate) gva: u64,
+    pub(crate) bytes: u64,
+    /// Kernel mapping of a records object, which the CPU clears before each render uses it.
+    vmap: Option<VMapOwned<AuroraGemData, 0>>,
+    _bo: ARef<AuroraBo>,
+    _charge: gem::MemReservation,
+}
+
+impl GrownObj {
+    /// Allocate, charge and map an object of `bytes` (page aligned) in `vm` and the lower table.
+    /// On failure nothing stays mapped, reserved or charged.
+    fn new(
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        fw: &Arc<Firmware>,
+        vm: &Vm,
+        bytes: u64,
+        cpu: bool,
+    ) -> Result<Self> {
+        let size = usize::try_from(bytes).map_err(|_| ENOMEM)?;
+        let charge = ddev.registration_data_with(|reg| {
+            gem::MemReservation::try_reserve(&reg.mem_bytes, bytes, reg.topo.memory_limit)
+        })?;
+        let bo = gem::create_internal_bo(ddev, size, false)?;
+        if bo.size() as u64 != bytes {
+            return Err(EINVAL);
+        }
+        let vmap = if cpu { Some(bo.owned_vmap::<0>()?) } else { None };
+        let bound_dev: &kernel::device::Device<kernel::device::Bound> = ddev.as_ref().as_ref();
+        let pages = gem::bo_dma_pages(&bo, bound_dev, 0, bytes, false)?;
+        let gva = fw.alloc_target_va(bytes)?;
+        let obj = Self {
+            fw: fw.clone(),
+            gva,
+            bytes,
+            vmap,
+            _bo: bo,
+            _charge: charge,
+        };
+        if let Err(e) = vm
+            .map_internal_pages(gva, &pages)
+            .and_then(|()| fw.map_lower_pages(gva, &pages))
+        {
+            vm.unmap_internal_ranges(&[(gva, bytes)]);
+            return Err(e);
+        }
+        fw.tlbi_fw_asids();
+        Ok(obj)
+    }
+
+    /// Kernel address of the object's first byte, for a records object.
+    #[inline]
+    fn cpu(&self) -> Option<*mut u8> {
+        self.vmap.as_ref().map(|m| m.addr.cast::<u8>())
+    }
+}
+
+impl Drop for GrownObj {
+    fn drop(&mut self) {
+        self.fw.unmap_lower_range(self.gva, self.bytes);
+        self.fw.free_target_va(self.gva);
+    }
+}
+
+/// Why a render's target was refused: the error, the bytes of the objects it needed and the
+/// largest range the arena had free.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct TargetRefusal {
+    pub(crate) err: Error,
+    pub(crate) need: u64,
+    pub(crate) avail: u64,
+}
+
+/// A render graph's target state: the records and TPC object renders use, grown past the
+/// graph's default objects when a target needs it, and the grown objects they replaced while a
+/// render that used them may still run.
+///
+/// Grown objects are mapped only in the VM the graph is bound to, and `release` removes them
+/// before the graph leaves it, so the graph goes back to its default objects whenever it is
+/// checked in.
+pub(crate) struct SksmTargets {
+    is_m5: bool,
+    stride: u64,
+    geometry: TpcGeometry,
+    records: Option<GrownObj>,
+    tpc: Option<GrownObj>,
+    /// Replaced objects with the target stamp of the last render that could use them.
+    retired: KVec<(GrownObj, u32)>,
+}
+
+impl SksmTargets {
+    pub(crate) const fn new(is_m5: bool) -> Self {
+        Self {
+            is_m5,
+            stride: DEFAULT_RECORD_STRIDE,
+            geometry: TpcGeometry::default_for(is_m5),
+            records: None,
+            tpc: None,
+            retired: KVec::new(),
+        }
+    }
+
+    /// Record stride of the records object in use.
+    #[inline]
+    pub(crate) fn stride(&self) -> u64 {
+        self.stride
+    }
+
+    /// Geometry of the TPC object in use.
+    #[inline]
+    pub(crate) fn geometry(&self) -> TpcGeometry {
+        self.geometry
+    }
+
+    /// GPU VA and kernel address of the grown records object, if one is in use.
+    #[inline]
+    pub(crate) fn records(&self) -> Option<(u64, *mut u8)> {
+        let r = self.records.as_ref()?;
+        Some((r.gva, r.cpu()?))
+    }
+
+    /// GPU VA of the grown TPC object, if one is in use.
+    #[inline]
+    pub(crate) fn tpc_va(&self) -> Option<u64> {
+        self.tpc.as_ref().map(|t| t.gva)
+    }
+
+    /// Whether the objects in use hold `layout`.
+    #[inline]
+    pub(crate) fn holds(&self, layout: &SksmTargetLayout) -> bool {
+        layout.record <= self.stride && self.geometry.holds(layout, self.is_m5)
+    }
+
+    /// Whether replaced objects are waiting for their renders.
+    #[inline]
+    pub(crate) fn has_retired(&self) -> bool {
+        !self.retired.is_empty()
+    }
+
+    /// Free the replaced objects whose last render has finished on both TA and fragment, given
+    /// the stamps firmware last wrote for each. Process context only.
+    pub(crate) fn sweep(&mut self, vm: &Vm, ta: u32, fs: u32) {
+        let done = |st: u32| stamp_passed(ta, st) && stamp_passed(fs, st);
+        for (obj, st) in self.retired.iter() {
+            if done(*st) {
+                vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
+            }
+        }
+        self.retired.retain(|(_, st)| !done(*st));
+    }
+
+    /// Make the objects in use hold `layout`, growing whichever does not: a new object is
+    /// allocated and mapped in `vm` before it replaces the one in use. A replaced grown object
+    /// is kept until the render with target stamp `busy` has finished, or freed now when no
+    /// render may use it (`busy == None`). Each object that grew stays grown even if the other
+    /// then fails to.
+    pub(crate) fn ensure(
+        &mut self,
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        fw: &Arc<Firmware>,
+        vm: &Vm,
+        layout: &SksmTargetLayout,
+        busy: Option<u32>,
+    ) -> core::result::Result<(), TargetRefusal> {
+        let is_m5 = self.is_m5;
+        let refuse = |err: Error, need: u64| TargetRefusal {
+            err,
+            need,
+            avail: fw.target_arena_free(),
+        };
+        let growth = plan_growth(self.stride, &self.geometry, layout, is_m5, fw.target_arena_bytes())
+            .map_err(|e| refuse(e, growth_from_default(layout, is_m5).bytes(is_m5)))?;
+        if growth == Growth::default() {
+            return Ok(());
+        }
+        let need = growth.bytes(is_m5);
+        if busy.is_some() {
+            self.retired.reserve(2, GFP_KERNEL).map_err(|_| refuse(ENOMEM, need))?;
+        }
+        if let Some(geometry) = growth.geometry {
+            let obj = GrownObj::new(ddev, fw, vm, geometry.bytes(is_m5), false)
+                .map_err(|e| refuse(e, need))?;
+            if let Some(old) = self.tpc.replace(obj) {
+                self.retire(vm, old, busy);
+            }
+            self.geometry = geometry;
+        }
+        if let Some(stride) = growth.stride {
+            let bytes = sat_mul(stride, SKSM_RENDER_SLOTS as u64);
+            let obj = GrownObj::new(ddev, fw, vm, bytes, true).map_err(|e| refuse(e, need))?;
+            if let Some(old) = self.records.replace(obj) {
+                self.retire(vm, old, busy);
+            }
+            self.stride = stride;
+        }
+        Ok(())
+    }
+
+    fn retire(&mut self, vm: &Vm, old: GrownObj, busy: Option<u32>) {
+        match busy {
+            Some(st) => {
+                if let Err(PushError((obj, _))) = self.retired.push_within_capacity((old, st)) {
+                    /* Unreachable: `ensure` reserved room for both objects. Never free memory a
+                     * running render may use. */
+                    core::mem::forget(obj);
+                }
+            }
+            None => {
+                vm.unmap_internal_ranges(&[(old.gva, old.bytes)]);
+                drop(old);
+            }
+        }
+    }
+
+    /// Remove every grown object from `vm`, the VM the graph is bound to, free them and go back
+    /// to the default objects. Only once no render may use them: the graph is drained, killed
+    /// or past a GPU recovery. Never allocates.
+    pub(crate) fn release(&mut self, vm: &Vm) {
+        let grown = Iterator::chain(self.records.iter(), self.tpc.iter());
+        for obj in Iterator::chain(grown, self.retired.iter().map(|(o, _)| o)) {
+            vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
+        }
+        self.records = None;
+        self.tpc = None;
+        self.retired.clear();
+        self.stride = DEFAULT_RECORD_STRIDE;
+        self.geometry = TpcGeometry::default_for(self.is_m5);
     }
 }
