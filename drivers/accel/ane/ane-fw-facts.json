@@ -21,7 +21,11 @@
      "0x20"
     ]
    ],
-   "code_pin": "9f3cc82b43c61680df6806471050c3d469d6947c6d7b9d845663ffe5891ac719"
+   "code_pin": "9f3cc82b43c61680df6806471050c3d469d6947c6d7b9d845663ffe5891ac719",
+   "alt": {
+    "build": "26b8125",
+    "code_pin": "8d552dcd27c4f539e89a285c5af893849ab8ae2e3efffed0aba8944e44e431a8"
+   }
   },
   {
    "soc": "t8142",

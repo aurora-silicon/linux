@@ -1155,6 +1155,8 @@ SUITES = [
     ('fwabi-ane-gen-drop-ce-env', FWABI, ['python3', '-I', '-B', 'ane-fw-gen-tests.py', '--mutation', 'drop-ce-env'], KILL),
     ('fwabi-ane-gen-data-size', FWABI, ['python3', '-I', '-B', 'ane-fw-gen-tests.py', '--mutation', 'data-size'], KILL),
     ('fwabi-ane-gen-text-dva', FWABI, ['python3', '-I', '-B', 'ane-fw-gen-tests.py', '--mutation', 'text-dva'], KILL),
+    ('fwabi-ane-gen-flip-alt-pin', FWABI, ['python3', '-I', '-B', 'ane-fw-gen-tests.py', '--mutation', 'flip-alt-pin'], KILL),
+    ('fwabi-ane-gen-drop-alt', FWABI, ['python3', '-I', '-B', 'ane-fw-gen-tests.py', '--mutation', 'drop-alt'], KILL),
     ('fwabi-ave-gen', FWABI, ['python3', '-I', '-B', 'ave-fw-gen-tests.py']),
     ('fwabi-ave-gen-flip-crc', FWABI, ['python3', '-I', '-B', 'ave-fw-gen-tests.py', '--mutation', 'flip-crc'], KILL),
     ('fwabi-ave-gen-text-size', FWABI, ['python3', '-I', '-B', 'ave-fw-gen-tests.py', '--mutation', 'text-size'], KILL),
