@@ -5523,19 +5523,18 @@ impl Queue {
         };
         let final_fence = match (comp_f, rend_f) {
             (Some(cf), Some(rf)) => {
+                /* Never one engine's fence alone: the out-sync would signal while the other
+                 * engine still runs. */
                 let raw = shim::fence_combine(cf.raw(), rf.raw());
-                if !raw.is_null() {
-                    // SAFETY: `fence_combine` returns an owned `struct dma_fence` reference.
-                    unsafe { Fence::from_raw(raw) }
-                } else if last_was_compute {
-                    cf
-                } else {
-                    rf
+                if raw.is_null() {
+                    return Err(ENOMEM);
                 }
+                // SAFETY: `fence_combine` returns an owned `struct dma_fence` reference.
+                unsafe { Fence::from_raw(raw) }
             }
             (Some(cf), None) => cf,
             (None, Some(rf)) => rf,
-            (None, None) => self.stamp_slot.new_signaled_fence()?,
+            (None, None) => shim::fence_stub(),
         };
 
         let exported_fence = if let Some(aidx) = anchor_idx {

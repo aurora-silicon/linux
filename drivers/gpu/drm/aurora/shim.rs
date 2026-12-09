@@ -578,6 +578,14 @@ pub(crate) fn fence_is_signaled(fence: *mut bindings::dma_fence) -> bool {
 }
 
 #[inline]
+/// The kernel's always-signaled stub fence (`dma_fence_get_stub`), for an out-sync with no
+/// pending work: it takes no sequence number on any driver timeline.
+pub(crate) fn fence_stub() -> kernel::dma_fence::Fence {
+    // SAFETY: `dma_fence_get_stub` returns a new reference to a static, always-valid fence.
+    unsafe { kernel::dma_fence::Fence::from_raw(bindings::dma_fence_get_stub()) }
+}
+
+/// Merge two fences (`dma_fence_unwrap_merge`); null only when the allocation fails.
 pub(crate) fn fence_combine(
     a: *mut bindings::dma_fence,
     b: *mut bindings::dma_fence,

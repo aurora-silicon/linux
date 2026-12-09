@@ -10,7 +10,7 @@
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/dma-fence.h>
-#include <linux/dma-fence-array.h>
+#include <linux/dma-fence-unwrap.h>
 #include <linux/dma-mapping.h>
 #include <linux/highmem.h>
 #include <linux/io.h>
@@ -884,109 +884,14 @@ bool aurora_shim_fence_is_signaled(struct dma_fence *fence)
 	return fence && dma_fence_is_signaled(fence);
 }
 
-static u64 aurora_combine_ctx;
-static atomic64_t aurora_combine_seq = ATOMIC64_INIT(0);
-
-static unsigned int aurora_collect_leaf_fences(struct dma_fence *f,
-					       struct dma_fence **out,
-					       unsigned int cap)
-{
-	struct dma_fence_array *arr;
-	unsigned int i, n = 0;
-
-	if (!f || dma_fence_is_signaled(f))
-		return 0;
-
-	arr = to_dma_fence_array(f);
-	if (!arr) {
-		if (cap > 0)
-			out[0] = dma_fence_get(f);
-		return 1;
-	}
-
-	for (i = 0; i < arr->num_fences; i++) {
-		struct dma_fence *child = arr->fences[i];
-
-		if (!child || dma_fence_is_signaled(child))
-			continue;
-		if (n < cap)
-			out[n] = dma_fence_get(child);
-		n++;
-	}
-	return n;
-}
-
 struct dma_fence *aurora_shim_fence_combine(struct dma_fence *a,
 					    struct dma_fence *b)
 {
-	struct dma_fence **fences;
-	struct dma_fence_array *array;
-	unsigned int count_a, count_b, total, n = 0, i;
-	u64 ctx;
-
-	if (!a && !b)
-		return NULL;
-	if (!a || dma_fence_is_signaled(a))
-		return b ? dma_fence_get(b) : NULL;
-	if (!b || dma_fence_is_signaled(b) || a == b)
-		return dma_fence_get(a);
-
-	count_a = aurora_collect_leaf_fences(a, NULL, 0);
-	count_b = aurora_collect_leaf_fences(b, NULL, 0);
-	total = count_a + count_b;
-	if (total == 0)
-		return dma_fence_get(a);
-
-	fences = kmalloc_array(total, sizeof(*fences), GFP_KERNEL);
-	if (!fences)
-		return NULL;
-
-	n += aurora_collect_leaf_fences(a, fences + n, total - n);
-	n += aurora_collect_leaf_fences(b, fences + n, total - n);
-
-	/* Deduplicate identical fence pointers in-place */
-	for (i = 0; i < n; i++) {
-		unsigned int j;
-
-		for (j = i + 1; j < n; ) {
-			if (fences[j] == fences[i]) {
-				dma_fence_put(fences[j]);
-				fences[j] = fences[--n];
-			} else {
-				j++;
-			}
-		}
-	}
-
-	if (n == 0) {
-		kfree(fences);
-		return dma_fence_get(a);
-	}
-	if (n == 1) {
-		struct dma_fence *single = fences[0];
-
-		kfree(fences);
-		return single;
-	}
-
-	ctx = READ_ONCE(aurora_combine_ctx);
-	if (unlikely(!ctx)) {
-		u64 fresh = dma_fence_context_alloc(1);
-
-		ctx = cmpxchg(&aurora_combine_ctx, 0, fresh);
-		if (!ctx)
-			ctx = fresh;
-	}
-
-	array = dma_fence_array_create(n, fences, ctx,
-				       (unsigned int)atomic64_inc_return(&aurora_combine_seq));
-	if (!array) {
-		for (i = 0; i < n; i++)
-			dma_fence_put(fences[i]);
-		kfree(fences);
-		return NULL;
-	}
-	return &array->base;
+	/*
+	 * Unwraps arrays and chains, drops signaled and duplicate fences and puts
+	 * what is left on a fresh context; NULL only on allocation failure.
+	 */
+	return dma_fence_unwrap_merge(a, b);
 }
 
 void aurora_shim_tlbi_vmalle1os(void)

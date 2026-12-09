@@ -473,7 +473,7 @@ impl AuroraFile {
 
         /* Signal output syncobjs once page-table updates and TLBI are complete */
         if !out_objs.is_empty() {
-            let final_fence = vm.new_signaled_fence()?;
+            let final_fence = crate::shim::fence_stub();
             let exported_fence = if let Some(aidx) = anchor_idx {
                 let (ref obj, _, point, ref mut chain_opt) = out_objs[aidx];
                 if let Some(chain) = chain_opt.take() {

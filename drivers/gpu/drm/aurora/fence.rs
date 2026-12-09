@@ -375,15 +375,6 @@ impl StampSlot {
             .clone()
     }
 
-    pub(crate) fn new_signaled_fence(&self) -> Result<Fence> {
-        let fobj = self
-            .fence_ctx
-            .new_fence(0, AuroraFenceData { is_compute: false })?;
-        let fence = Fence::from_fence(&fobj);
-        fence.signal();
-        Ok(fence)
-    }
-
     /// Retire every pending entry up to the 24-bit hardware stamp `hw_stamp` (`raw / 0x100`),
     /// in any context. Returns the number of fences retired.
     pub(crate) fn retire_hardirq(

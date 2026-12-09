@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use kernel::alloc::kvec::PushError;
 use kernel::bindings;
 use kernel::device::{Bound, Device};
-use kernel::dma_fence::{Fence, FenceContexts, RawDmaFence};
+use kernel::dma_fence::Fence;
 use kernel::drm::gem::{BaseObject, IntoGEMObject};
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
@@ -23,7 +23,7 @@ use kernel::uapi;
 use crate::abi::{put_u32, put_u64};
 use crate::chip::{ChipSpec, PAGE_SIZE};
 use crate::driver::AuroraDrmDevice;
-use crate::fence::{AuroraFenceData, StampSlot};
+use crate::fence::StampSlot;
 use crate::file::{FileQuota, QuotaClaim, QuotaKind};
 use crate::fw::{
     ClassicRenderPipe, Firmware, FwObj, CL_R_FS_QSTATE_OFF, CL_R_FS_USER_STAMP_OFF,
@@ -316,7 +316,6 @@ pub(crate) struct Vm {
     pub(crate) status_mmap_offset: u64,
     status_vmap: kernel::drm::gem::shmem::VMapOwned<gem::AuroraGemData, PAGE_SIZE>,
     owner_file: *mut bindings::drm_file,
-    fence_ctx: FenceContexts,
     active_queues: AtomicU32,
     /// A firmware quarantine may hold this VM (set once, never cleared).
     quarantined: AtomicBool,
@@ -392,7 +391,6 @@ impl Vm {
             core::ptr::write_volatile(&raw mut (*ptr).reset_generation, reset_gen);
         }
 
-        let fence_ctx = FenceContexts::new(1, c"aurora-vm", kernel::static_lock_class!())?;
         let (scratch_page_cpu, scratch_page_dma) = shim::pt_alloc(raw_dev).ok_or(ENOMEM)?;
         shim::clean_range(scratch_page_cpu, PAGE_SIZE);
         let pt = match PgTable::new_user(raw_dev) {
@@ -430,7 +428,6 @@ impl Vm {
                 status_mmap_offset,
                 status_vmap,
                 owner_file,
-                fence_ctx,
                 active_queues: AtomicU32::new(0),
                 quarantined: AtomicBool::new(false),
                 user_released: AtomicBool::new(false),
@@ -666,15 +663,6 @@ impl Vm {
             self.uat.tlbi_asid(self.asid);
             drop(evicted);
         }
-    }
-
-    pub(crate) fn new_signaled_fence(&self) -> Result<Fence> {
-        let fobj = self
-            .fence_ctx
-            .new_fence(0, AuroraFenceData { is_compute: false })?;
-        let fence = Fence::from_fence(&fobj);
-        fence.signal();
-        Ok(fence)
     }
 
     #[inline]
