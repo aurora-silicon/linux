@@ -3116,12 +3116,25 @@ static int dcp_push_context(struct apple_dcp *dcp, enum dcp_context_id context,
 	u8 depth;
 	u16 offset;
 
-	if (iomfb_uses_queue(dcp) &&
-	    (!ch || ch->depth >= DCP_MAX_CALL_DEPTH ||
-	     (u64)sizeof(header) + in_len + out_len > 0x8000 ||
-	     dcp_packet_start(ch, ch->depth) >
+	/*
+	 * Every transport: a full call stack has no slot for this frame, and
+	 * pushing anyway writes past the channel's per-depth arrays. Firmware
+	 * that stopped answering (a desktop 26.6 external DCP in its suspend
+	 * power-off) otherwise stacks up its unanswered calls until that
+	 * happens. Without the queue the call is refused and nothing else
+	 * changes: its caller times out as it does for any unanswered call.
+	 */
+	if (!ch || ch->depth >= DCP_MAX_CALL_DEPTH ||
+	    (u64)sizeof(header) + in_len + out_len > 0x8000 ||
+	    dcp_packet_start(ch, ch->depth) >
 		0x8000 - ALIGN(sizeof(header) + in_len + out_len,
-			       DCP_PACKET_ALIGNMENT))) {
+			       DCP_PACKET_ALIGNMENT)) {
+		if (!iomfb_uses_queue(dcp)) {
+			dev_err_ratelimited(dcp->dev,
+					    "IOMFB call %.4s refused: call stack %u deep, %u+%u bytes\n",
+					    call->tag, ch ? ch->depth : 0, in_len, out_len);
+			return -EBUSY;
+		}
 		dev_err(dcp->dev, "invalid IOMFB command envelope\n");
 		WRITE_ONCE(dcp->crashed, true);
 		return -EINVAL;
