@@ -61,19 +61,7 @@
 #define GP100_PPWR_OUTPUT_CLR		0x10a7e4
 #define GP100_PPWR_OUTPUT_STAT		0x10a7c4
 #define GP100_PPWR_FB_PAUSE		BIT(2)
-#define GP100_PFIFO_RUNLIST_STATUS(i)	(0x002284 + ((i) * 0x08))
-#define GP100_PFIFO_RUNLIST_PENDING	BIT(20)
-#define GP100_PFIFO_PREEMPT_STATUS	0x002634
-#define GP100_PFIFO_PREEMPT_PENDING	BIT(20)
-#define GP100_PFIFO_SCHED_STATUS	0x00263c
-#define GP100_PFIFO_SCHED_CHSW		BIT(1)
-#define GP100_PFIFO_ENGINE_STATUS(i)	(0x002640 + ((i) * 0x08))
-#define GP100_PFIFO_ENGINE_BUSY		BIT(31)
-/* ENGINE_BUSY (31) | FAULTED (30) | ENG_RELOAD (29) | CTXSW_IN_PROGRESS (15) */
-#define GP100_PFIFO_ENGINE_ACTIVE	0xe0008000U
 #define GP100_PFIFO_FB_IFACE		0x0026f0
-#define GP100_PFIFO_PBDMA_STATUS(i)	(0x003080 + ((i) * 0x04))
-#define GP100_PFIFO_PBDMA_CHSW		BIT(15)
 #define GP100_PGRAPH_BUSY		0x40060c
 #define GP100_PGRAPH_STATUS		0x400700
 #define GP100_FBPA_TRAIN_CMD_STOP	0x000c0000U
@@ -1640,9 +1628,7 @@ gp100_ram_display_active(struct nvkm_device *device)
 static bool
 gp100_ram_engines_idle(struct nvkm_device *device)
 {
-	unsigned int i;
-	u32 pmc, gr_stat, preempt, sched;
-	u32 engn_mask = 0, runl_mask = 0, runq_mask = 0;
+	u32 pmc, gr_stat;
 
 	/* Reading PGRAPH_STATUS flushes PFIFO_ENGINE_STATUS (0x002640). */
 	if (nvkm_rd32(device, GP100_PGRAPH_STATUS) == 0xffffffffU)
@@ -1657,43 +1643,7 @@ gp100_ram_engines_idle(struct nvkm_device *device)
 			return false;
 	}
 
-	preempt = nvkm_rd32(device, GP100_PFIFO_PREEMPT_STATUS);
-	if (preempt == 0xffffffffU || (preempt & GP100_PFIFO_PREEMPT_PENDING))
-		return false;
-
-	sched = nvkm_rd32(device, GP100_PFIFO_SCHED_STATUS);
-	if (sched == 0xffffffffU || (sched & GP100_PFIFO_SCHED_CHSW))
-		return false;
-
-	if (!device->fifo)
-		return false;
-
-	nvkm_fifo_active_masks(device->fifo, &engn_mask, &runl_mask, &runq_mask);
-	if (!engn_mask && !runl_mask && !runq_mask)
-		return false;
-
-	for (i = 0; i < 32; i++) {
-		if (engn_mask & BIT(i)) {
-			u32 st = nvkm_rd32(device, GP100_PFIFO_ENGINE_STATUS(i));
-
-			if (st == 0xffffffffU || (st & GP100_PFIFO_ENGINE_ACTIVE))
-				return false;
-		}
-		if (runl_mask & BIT(i)) {
-			u32 rl = nvkm_rd32(device, GP100_PFIFO_RUNLIST_STATUS(i));
-
-			if (rl == 0xffffffffU || (rl & GP100_PFIFO_RUNLIST_PENDING))
-				return false;
-		}
-		if (runq_mask & BIT(i)) {
-			u32 pb = nvkm_rd32(device, GP100_PFIFO_PBDMA_STATUS(i));
-
-			if (pb == 0xffffffffU || (pb & GP100_PFIFO_PBDMA_CHSW))
-				return false;
-		}
-	}
-
-	return true;
+	return nvkm_fifo_idle(device->fifo);
 }
 
 static bool
@@ -2007,6 +1957,11 @@ gp100_ram_idle_touch(struct nvkm_ram *ram)
 	mutex_unlock(&gr->mclk_lock);
 }
 
+/*
+ * ram->gp100_idle is allocated once during gp100_ram_init() before any
+ * userspace mapping or FIFO submission can exist and freed only in
+ * gp100_ram_dtor(), so get/put pairs always observe the same pointer.
+ */
 void
 gp100_ram_fb_active_get(struct nvkm_ram *ram)
 {

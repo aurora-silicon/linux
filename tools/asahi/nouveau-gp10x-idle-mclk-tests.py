@@ -15,6 +15,10 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 RAM_GP100_C = ROOT / "drivers/gpu/drm/nouveau/nvkm/subdev/fb/ramgp100.c"
 RAM_GP102_C = ROOT / "drivers/gpu/drm/nouveau/nvkm/subdev/fb/ramgp102.c"
+FIFO_BASE_C = ROOT / "drivers/gpu/drm/nouveau/nvkm/engine/fifo/base.c"
+FIFO_GF100_C = ROOT / "drivers/gpu/drm/nouveau/nvkm/engine/fifo/gf100.c"
+FIFO_GK104_C = ROOT / "drivers/gpu/drm/nouveau/nvkm/engine/fifo/gk104.c"
+FIFO_GP100_C = ROOT / "drivers/gpu/drm/nouveau/nvkm/engine/fifo/gp100.c"
 DEVFREQ_C = ROOT / "drivers/gpu/drm/nouveau/nvkm/subdev/clk/gp100_devfreq.c"
 
 
@@ -31,12 +35,57 @@ def extract_block(text: str, start_marker: str, end_marker: str) -> str:
 def build_source(mutation: str | None) -> str:
     ram_txt = RAM_GP100_C.read_text()
     ram102_txt = RAM_GP102_C.read_text()
+    fifo_base_txt = FIFO_BASE_C.read_text()
+    fifo_gf100_txt = FIFO_GF100_C.read_text()
+    fifo_gk104_txt = FIFO_GK104_C.read_text()
+    fifo_gp100_txt = FIFO_GP100_C.read_text()
     df_txt = DEVFREQ_C.read_text()
 
     assert ".fb_active_get = gp100_ram_fb_active_get" in ram102_txt, \
         "gp102_ram missing .fb_active_get hook"
     assert ".fb_active_put = gp100_ram_fb_active_put" in ram102_txt, \
         "gp102_ram missing .fb_active_put hook"
+    assert ".sched_idle = gk104_fifo_sched_idle" in fifo_gp100_txt, \
+        "gp100_fifo missing .sched_idle hook"
+
+    fifo_idle = extract_block(
+        fifo_base_txt,
+        "bool\nnvkm_fifo_idle(",
+        "void\nnvkm_fifo_pause(",
+    )
+    engn_idle = extract_block(
+        fifo_gk104_txt,
+        "bool\ngk104_engn_idle(",
+        "const struct nvkm_engn_func",
+    )
+    runq_idle = extract_block(
+        fifo_gk104_txt,
+        "bool\ngk104_runq_idle(",
+        "static const struct nvkm_bitfield",
+    )
+    runl_pending = extract_block(
+        fifo_gk104_txt,
+        "bool\ngk104_runl_pending(",
+        "void\ngk104_runl_commit(",
+    )
+    sched_idle = extract_block(
+        fifo_gk104_txt,
+        "bool\ngk104_fifo_sched_idle(",
+        "int\ngk104_fifo_chid_nr(",
+    )
+    preempt_pending = extract_block(
+        fifo_gf100_txt,
+        "bool\ngf100_runl_preempt_pending(",
+        "static void",
+    )
+    fifo_helpers = "\n".join([
+        engn_idle,
+        runq_idle,
+        runl_pending,
+        sched_idle,
+        preempt_pending,
+        fifo_idle,
+    ])
 
     ram_disp_and_park = extract_block(
         ram_txt,
@@ -75,22 +124,26 @@ def build_source(mutation: str | None) -> str:
         assert old in ram_disp_and_park, "mutation target missing"
         ram_disp_and_park = ram_disp_and_park.replace(old, new, 1)
     elif mutation == "drop-pfifo-chsw-guard":
-        old = "(st & GP100_PFIFO_ENGINE_ACTIVE)"
-        new = "(st & GP100_PFIFO_ENGINE_BUSY)"
-        assert old in ram_disp_and_park, "mutation target missing"
-        ram_disp_and_park = ram_disp_and_park.replace(old, new, 1)
+        old = "!(stat & 0xe0008000U)"
+        new = "!(stat & 0x80000000U)"
+        assert old in fifo_helpers, "mutation target missing"
+        fifo_helpers = fifo_helpers.replace(old, new, 1)
     elif mutation == "drop-runlist-pending-guard":
-        old = "(rl & GP100_PFIFO_RUNLIST_PENDING)"
-        new = "0"
-        assert old in ram_disp_and_park, "mutation target missing"
-        ram_disp_and_park = ram_disp_and_park.replace(old, new, 1)
+        old = "if (runl->func->pending && runl->func->pending(runl))"
+        new = "if (0 && runl->func->pending && runl->func->pending(runl))"
+        assert old in fifo_helpers, "mutation target missing"
+        fifo_helpers = fifo_helpers.replace(old, new, 1)
+    elif mutation == "drop-pbdma-valid-guard":
+        old = "& 0x0000e000"
+        new = "& 0x00008000"
+        assert old in fifo_helpers, "mutation target missing"
+        fifo_helpers = fifo_helpers.replace(old, new, 1)
     elif mutation == "skip-bad0-engine-status":
-        old = "if (st == 0xffffffffU || (st & GP100_PFIFO_ENGINE_ACTIVE))"
-        new = ("if (st == 0xffffffffU || "
-               "((st & 0xfff00000U) != 0xbad00000U && "
-               "(st & GP100_PFIFO_ENGINE_ACTIVE)))")
-        assert old in ram_disp_and_park, "mutation target missing"
-        ram_disp_and_park = ram_disp_and_park.replace(old, new, 1)
+        old = "return stat != 0xffffffffU && !(stat & 0xe0008000U);"
+        new = ("return stat != 0xffffffffU && "
+               "((stat & 0xfff00000U) == 0xbad00000U || !(stat & 0xe0008000U));")
+        assert old in fifo_helpers, "mutation target missing"
+        fifo_helpers = fifo_helpers.replace(old, new, 1)
     elif mutation is not None:
         raise ValueError(f"unknown mutation: {mutation}")
 
@@ -170,12 +223,62 @@ static void mutex_unlock(struct mutex *m) { assert(m->locked); m->locked = 0; }
 static void usleep_range(unsigned int a, unsigned int b) { (void)a; (void)b; }
 
 struct nvkm_subdev { struct nvkm_device *device; };
+struct nvkm_engine { struct nvkm_subdev subdev; };
 struct nvkm_fb { struct nvkm_subdev subdev; };
+struct nvkm_fifo;
+struct nvkm_runl;
+struct nvkm_engn;
+struct nvkm_runq;
+
+struct nvkm_engn_func {
+	bool (*idle)(struct nvkm_engn *engn);
+};
+struct nvkm_engn {
+	const struct nvkm_engn_func *func;
+	struct nvkm_runl *runl;
+	int id;
+};
+struct nvkm_runl_func {
+	bool (*pending)(struct nvkm_runl *);
+	bool (*preempt_pending)(struct nvkm_runl *);
+};
+struct nvkm_runl {
+	const struct nvkm_runl_func *func;
+	struct nvkm_fifo *fifo;
+	int id;
+	struct nvkm_engn *engns_arr[8];
+	int engn_nr;
+};
+struct nvkm_runq_func {
+	bool (*idle)(struct nvkm_runq *);
+};
+struct nvkm_runq {
+	const struct nvkm_runq_func *func;
+	struct nvkm_fifo *fifo;
+	int id;
+};
+struct nvkm_fifo_func {
+	bool (*sched_idle)(struct nvkm_fifo *fifo);
+};
 struct nvkm_fifo {
+	const struct nvkm_fifo_func *func;
+	struct nvkm_engine engine;
+	struct nvkm_runl *runls_arr[8];
+	int runl_nr;
+	struct nvkm_runq *runqs_arr[8];
+	int runq_nr;
 	u32 engn_mask;
 	u32 runl_mask;
 	u32 runq_mask;
 };
+
+#define nvkm_runl_foreach(r, f) \
+	for (int _ri = 0; _ri < (f)->runl_nr && ((r) = (f)->runls_arr[_ri]); _ri++)
+#define nvkm_runl_foreach_engn(e, r) \
+	for (int _ei = 0; _ei < (r)->engn_nr && ((e) = (r)->engns_arr[_ei]); _ei++)
+#define nvkm_runq_foreach(q, f) \
+	for (int _qi = 0; _qi < (f)->runq_nr && ((q) = (f)->runqs_arr[_qi]); _qi++)
+
 struct nvkm_ram;
 struct nvkm_ram_func {
 	void (*fb_active_get)(struct nvkm_ram *);
@@ -198,17 +301,6 @@ static inline void nvkm_ram_fb_active_put(struct nvkm_ram *ram)
 {
 	if (ram && ram->func && ram->func->fb_active_put)
 		ram->func->fb_active_put(ram);
-}
-
-static void nvkm_fifo_active_masks(struct nvkm_fifo *fifo, u32 *engn_mask,
-				   u32 *runl_mask, u32 *runq_mask)
-{
-	if (engn_mask)
-		*engn_mask = fifo ? fifo->engn_mask : 0;
-	if (runl_mask)
-		*runl_mask = fifo ? fifo->runl_mask : 0;
-	if (runq_mask)
-		*runq_mask = fifo ? fifo->runq_mask : 0;
 }
 
 struct gp100_ram_vbios_cfg { u8 bank; };
@@ -396,7 +488,7 @@ static bool gp100_ram_switch_drampll(struct nvkm_device *dev, u32 fbpa_mask,
 }
 
 /* ==== EXACT KERNEL CODE UNDER TEST ==== */
-""" + ram_disp_and_park + "\n" + df_step + r"""
+""" + fifo_helpers + "\n" + ram_disp_and_park + "\n" + df_step + r"""
 /* ==== TEST HARNESS ==== */
 
 static void test_display_active_guard(void)
@@ -482,23 +574,63 @@ static void test_park_unpark_transitions(void)
 {
 	struct nvkm_device dev;
 	struct nvkm_fifo fifo;
+	struct nvkm_fifo_func fifo_func = { .sched_idle = gk104_fifo_sched_idle };
+	struct nvkm_runl_func runl_func = {
+		.pending = gk104_runl_pending,
+		.preempt_pending = gf100_runl_preempt_pending,
+	};
+	struct nvkm_engn_func engn_func = { .idle = gk104_engn_idle };
+	struct nvkm_engn_func sw_engn_func = { .idle = NULL };
+	struct nvkm_runq_func runq_func = { .idle = gk104_runq_idle };
+	struct nvkm_runl runls[7];
+	struct nvkm_engn engns[7];
+	struct nvkm_runq runqs[4];
 	struct nvkm_fb fb;
 	struct nvkm_ram ram;
 	struct nvkm_ram_func ram_func;
 	struct gp100_ram_idle gr;
 	int dummy_disp = 1;
+	int i;
 
 	memset(&dev, 0, sizeof(dev));
 	memset(&fifo, 0, sizeof(fifo));
+	memset(runls, 0, sizeof(runls));
+	memset(engns, 0, sizeof(engns));
+	memset(runqs, 0, sizeof(runqs));
 	memset(&fb, 0, sizeof(fb));
 	memset(&ram, 0, sizeof(ram));
 	memset(&ram_func, 0, sizeof(ram_func));
 	memset(&gr, 0, sizeof(gr));
 
-	/* GP104 hardware topology: engines 0..5, runlists 0..6, PBDMAs 0..3 */
+	/* GP104 hardware topology: engines 0..5 (+ SW id 15), runlists 0..6, PBDMAs 0..3 */
+	fifo.func = &fifo_func;
+	fifo.engine.subdev.device = &dev;
 	fifo.engn_mask = 0x3f;
 	fifo.runl_mask = 0x7f;
 	fifo.runq_mask = 0x0f;
+	for (i = 0; i < 7; i++) {
+		runls[i].func = &runl_func;
+		runls[i].fifo = &fifo;
+		runls[i].id = i;
+		fifo.runls_arr[fifo.runl_nr++] = &runls[i];
+	}
+	for (i = 0; i < 6; i++) {
+		engns[i].func = &engn_func;
+		engns[i].runl = &runls[i];
+		engns[i].id = i;
+		runls[i].engns_arr[runls[i].engn_nr++] = &engns[i];
+	}
+	/* Synthetic SW engine (id=15, .idle=NULL) must be skipped */
+	engns[6].func = &sw_engn_func;
+	engns[6].runl = &runls[0];
+	engns[6].id = 15;
+	runls[0].engns_arr[runls[0].engn_nr++] = &engns[6];
+	for (i = 0; i < 4; i++) {
+		runqs[i].func = &runq_func;
+		runqs[i].fifo = &fifo;
+		runqs[i].id = i;
+		fifo.runqs_arr[fifo.runq_nr++] = &runqs[i];
+	}
 	ram_func.fb_active_get = gp100_ram_fb_active_get;
 	ram_func.fb_active_put = gp100_ram_fb_active_put;
 
@@ -585,10 +717,17 @@ static void test_park_unpark_transitions(void)
 	assert(dev.hw.fb_pause_sets == 0);
 	dev.hw.sched_status = 0;
 
-	dev.hw.pbdma_status[0] = GP100_PFIFO_PBDMA_CHSW;
+	/* Any PBDMA CHAN_STATUS bit (15:13 = 0x0000e000, matching gk104_runq_idle) MUST refuse park */
+	dev.hw.pbdma_status[0] = 0x00008000U;
 	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
 	assert(dev.hw.fb_pause_sets == 0);
-	dev.hw.pbdma_status[0] = 0;
+	dev.hw.pbdma_status[0] = 0x00004000U;
+	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
+	assert(dev.hw.fb_pause_sets == 0);
+	dev.hw.pbdma_status[0] = 0x00002000U;
+	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
+	assert(dev.hw.fb_pause_sets == 0);
+	dev.hw.pbdma_status[0] = 0x10021002U; /* idle GP104 PBDMA (bits 15:13 = 0) */
 
 	/* Missing FIFO topology must conservatively block idle park */
 	dev.fifo = NULL;
@@ -597,12 +736,11 @@ static void test_park_unpark_transitions(void)
 	dev.fifo = &fifo;
 
 	/*
-	 * Resident idle context (CTX_STATUS_VALID = 0x2000, bit 13) with
-	 * ENGINE_IDLE and CTXSW=0 MUST still allow headless idle park, and
-	 * unenumerated slots (runlist 7, PBDMAs 4..7) MUST never be read.
+	 * Resident idle engine context (CTX_STATUS_VALID = 0x2000, bit 13)
+	 * with ENGINE_IDLE and CTXSW=0 MUST still allow headless idle park,
+	 * and unenumerated slots (runlist 7, PBDMAs 4..7) MUST never be read.
 	 */
 	dev.hw.engine_status[0] = 0x00002000U;
-	dev.hw.pbdma_status[0] = 0x00002000U;
 
 	/* Recent submission touch MUST refuse idle park until quiet window passes */
 	gp100_ram_idle_touch(&ram);

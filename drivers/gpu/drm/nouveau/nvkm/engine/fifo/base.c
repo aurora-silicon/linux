@@ -51,37 +51,40 @@ nvkm_fifo_ctxsw_in_progress(struct nvkm_engine *engine)
 	return false;
 }
 
-void
-nvkm_fifo_active_masks(struct nvkm_fifo *fifo, u32 *engn_mask,
-		       u32 *runl_mask, u32 *runq_mask)
+bool
+nvkm_fifo_idle(struct nvkm_fifo *fifo)
 {
 	struct nvkm_runl *runl;
 	struct nvkm_engn *engn;
 	struct nvkm_runq *runq;
-	u32 emask = 0, rmask = 0, qmask = 0;
+	bool found = false;
 
-	if (fifo) {
-		nvkm_runl_foreach(runl, fifo) {
-			if (runl->id >= 0 && runl->id < 32)
-				rmask |= BIT(runl->id);
-			nvkm_runl_foreach_engn(engn, runl) {
-				if (engn->func->chsw && engn->id >= 0 && engn->id < 32)
-					emask |= BIT(engn->id);
-			}
-		}
+	if (!fifo)
+		return false;
 
-		nvkm_runq_foreach(runq, fifo) {
-			if (runq->id >= 0 && runq->id < 32)
-				qmask |= BIT(runq->id);
+	if (fifo->func->sched_idle && !fifo->func->sched_idle(fifo))
+		return false;
+
+	nvkm_runl_foreach(runl, fifo) {
+		found = true;
+		if (runl->func->preempt_pending &&
+		    runl->func->preempt_pending(runl))
+			return false;
+		if (runl->func->pending && runl->func->pending(runl))
+			return false;
+		nvkm_runl_foreach_engn(engn, runl) {
+			if (engn->func->idle && !engn->func->idle(engn))
+				return false;
 		}
 	}
 
-	if (engn_mask)
-		*engn_mask = emask;
-	if (runl_mask)
-		*runl_mask = rmask;
-	if (runq_mask)
-		*runq_mask = qmask;
+	nvkm_runq_foreach(runq, fifo) {
+		found = true;
+		if (runq->func->idle && !runq->func->idle(runq))
+			return false;
+	}
+
+	return found;
 }
 
 void
