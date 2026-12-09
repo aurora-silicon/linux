@@ -859,10 +859,6 @@
        status = "okay";
 };
 
-&aop_audio {
-	apple,hpai-indicator = <&dcp>;
-	apple,lpai-indicator = <&dcp>;
-};
 
 &aop {
 	status = "okay";
