@@ -67,6 +67,14 @@ sweep has not seen, or a changed per-board loaded-image GPU digest (the
 reproduces it), is a warning; `--strict` makes warnings fail. Refresh the
 file with the private sweep after a release; do not hand-edit it.
 
+The suite runs strict, so a firmware pin cannot land without its sweep row:
+a new AVE CRC, ANE code pin or GPU digest with no row fails. It also fails
+when inventory.py lists an identity pin (UUID, AVE build key, ANE code pin,
+GPU build) that the check does not read, so a pin written in a spelling the
+check misses cannot skip the sweep. A pin PR re-exports `ipsw-sweep.json` in
+the same PR. Its host-tests run must also postdate the last change to this
+directory on main: linux#5032 merged on a run older than the check itself.
+
 ## Inventory
 
 `inventory.py [--aura DIR] [--out FILE]` lists every firmware-version-dependent
