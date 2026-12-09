@@ -94,6 +94,14 @@ that must fail.
   M5 25G76 hardware-data, status config and AON PTD sizes; the J700 status
   config offset, which follows status B).
 
+- `gpu-g14-records-check.py`: `drivers/gpu/drm/asahi/gpu-g14-stream-records.json`
+  (per build, the StartCompute, Timestamp and FinishCompute records the macOS
+  GPU driver writes into a G14G compute stream: opcode, cursor advance and
+  stored fields, from the restore image's kernelcache) against
+  `g14_v27_2_abi.rs`: the StartCompute/FinishCompute opcodes, the three record
+  sizes, the G14G StartCompute word constants, and every literal-offset write
+  encode_compute makes into the Timestamp and FinishCompute records.
+
 - `gpu-image-check.py`: `drivers/gpu/drm/asahi/gpu-fw-images.json` (per
   firmware build, GPU image, role and silicon revision member, the loaded
   segments of the firmware image: offset from the first segment and size,
