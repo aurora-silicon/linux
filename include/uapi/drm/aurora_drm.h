@@ -2,7 +2,7 @@
 /*
  * Copyright (C) Aurora Silicon Contributors
  *
- * Aurora GPU UAPI v2.0 — clean-slate Apple Silicon AGX DRM UAPI.
+ * Aurora GPU UAPI 3 (DRM driver "aurora" 3.0) — clean-slate Apple Silicon AGX DRM UAPI.
  *
  * Design invariants (always-on, never feature-negotiated):
  * - Async shared-memory submission rings mapped per queue (zero payload copy_from_user).

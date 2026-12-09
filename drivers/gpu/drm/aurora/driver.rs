@@ -27,7 +27,7 @@ pub(crate) struct AuroraDrmDriver;
 pub(crate) type AuroraDrmDevice<Ctx = drm::Normal> = drm::Device<AuroraDrmDriver, Ctx>;
 
 const INFO: drm::driver::DriverInfo = drm::driver::DriverInfo {
-    major: 2,
+    major: 3,
     minor: 0,
     patchlevel: 0,
     name: c"aurora",
