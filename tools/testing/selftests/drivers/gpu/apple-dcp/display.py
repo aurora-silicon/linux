@@ -136,21 +136,25 @@ int main(void)
 '''
 
 
-def indicator_non_h17(root, desktop26=True):
-    '''Non-H17: the slot's pending and presented images, and what confirms the core.'''
+def indicator_non_h17(root, desktop26=True, h17g=False):
+    '''No scanout snapshot (older firmware, H17G): the slot's pending and presented
+    images, and what confirms the core.'''
     tpl = (root / 'drivers/gpu/drm/apple/iomfb_template.c').read_text()
     ind_c = (root / 'drivers/gpu/drm/apple/dcp-indicator.c').read_text()
     ind_h = (root / 'drivers/gpu/drm/apple/dcp-indicator.h').read_text()
     ind_h = '\n'.join(line for line in ind_h.splitlines()
                       if not line.startswith('#include'))
-    fw_ver = 'DCP_FW_VERSION_DESKTOP(26, 6, 0)' if desktop26 else 'DCP_FW_VERSION(13, 3, 0)'
+    fw_ver = ('DCP_FW_VERSION(26, 0, 0)' if h17g else
+              'DCP_FW_VERSION_DESKTOP(26, 6, 0)' if desktop26 else 'DCP_FW_VERSION(13, 3, 0)')
     return f'''
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+#define PROFILE {'DCP_IOMFB_METHODS_H17G' if h17g else 'DCP_IOMFB_METHODS_DEFAULT'}
 typedef uint8_t u8;
 typedef int64_t ktime_t;
 #define DCP_IND_USERSPACE 1
@@ -213,7 +217,7 @@ struct apple_dcp {
         bool has_surf;
     } camera_ind;
     struct { int iomfb_method_profile; } hw;
-    struct { ktime_t last_complete; } iomfb;
+    struct { ktime_t last_complete; void *next_scanout; } iomfb;
     struct { struct drm_crtc base; } *crtc;
     struct dcp_swap_submit_req_test swap_req;
     struct {
@@ -233,7 +237,20 @@ struct apple_dcp {
     bool lost_swap;
     int page_flips;
     int released_fbs;
+    bool crashed, boot_surface_pending, boot_scanout_reserved;
+    struct { void *of_node; } *dev;
 };
+/* H17 presents: never reached on the H17G profile under test. */
+#define dev_warn_ratelimited(d, ...) ((void)(d))
+#define dev_err(d, ...) ((void)(d))
+#define dev_info(d, ...) ((void)(d))
+static bool dcp_present_complete_h17p(void *s, u32 id) { (void)s; (void)id; abort(); }
+static bool dcp_present_was_aborted_h17p(void *s, u32 id) { (void)s; (void)id; abort(); }
+static bool dcp_present_was_retired_h17p(void *s, u32 id) { (void)s; (void)id; abort(); }
+static bool iomfb_present_complete_h17p(struct apple_dcp *d, bool shown) { (void)d; (void)shown; abort(); }
+static bool iomfb_present_brightness_only_h17p(struct apple_dcp *d) { (void)d; abort(); }
+static void apple_mcc_boot_scanout_retired(void *np) { (void)np; abort(); }
+static void iomfb_queue_crc_h17p(struct apple_dcp *d, u32 id) { (void)d; (void)id; abort(); }
 static bool dcp_is_ext26(struct apple_dcp *dcp) { return dcp->ext26; }
 static bool iomfb_ext26_control_complete(struct apple_dcp *dcp, u32 id, bool a) { (void)dcp; (void)id; (void)a; return false; }
 static bool dcp_peer_swap_complete_26_6(struct apple_dcp *dcp, u32 id) { (void)id; return dcp->peer_consumed; }
@@ -256,6 +273,7 @@ static void dcp_swap_set_brightness(struct dcp_swap_rec *s, u32 nits) { s->bl_up
     'void dcp_indicator_swap_abort(',
     'void dcp_indicator_swap_reset(',
 )) + '\n' + '\n'.join(block(tpl, name) for name in (
+    'static bool dcp_indicator_scanout_held(',
     'static void dcp_report_swap_complete(',
     'static void dcp_prepare_clear_swap(',
 )) + r'''
@@ -275,6 +293,29 @@ int main(void)
         .desktop_complete = true,
     };
     struct dcp_camera_indicator *ci = &dcp.camera_ind;
+    struct dcp_indicator_frame u = frame(6, 1);
+
+    dcp.hw.iomfb_method_profile = PROFILE;
+    assert(!dcp_indicator_scanout_held(&dcp));
+#if DCP_FW_H17(DCP_FW_VER)
+    /* H17G: a completion the firmware did not put on screen confirms nothing. */
+    assert(!dcp_indicator_swap_prepare(&dcp, &u));
+    dcp_report_swap_complete(&dcp, 100, 0, false);
+    assert(!ci->cp.reports && ci->presented == &u && u.fb.refs == 1);
+    assert(dcp_indicator_swap_prepare(&dcp, NULL));
+    dcp_report_swap_complete(&dcp, 101, 0, true);
+    assert(!ci->cp.reports && !ci->presented && !u.fb.refs);
+#else
+    /* Older firmware cannot say whether it was shown: a completion is a present. */
+    assert(!dcp_indicator_swap_prepare(&dcp, &u));
+    dcp_report_swap_complete(&dcp, 100, 0, false);
+    assert(ci->cp.reports == 1 && ci->cp.confirmed == 6);
+    assert(dcp_indicator_swap_prepare(&dcp, NULL));
+    dcp_report_swap_complete(&dcp, 101, 0, false);
+    assert(!ci->presented && !u.fb.refs);
+    ci->cp.reports = 0;
+#endif
+    dcp.page_flips = 0;
 
     /* A swap without the image confirms nothing. */
     assert(!dcp_indicator_swap_prepare(&dcp, NULL));

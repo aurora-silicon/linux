@@ -588,11 +588,6 @@ struct apple_dcp_hw_data {
 	bool surface_element_geometry;
 };
 
-static inline bool dcp_camera_indicator_unsupported(const struct apple_dcp_hw_data *hw)
-{
-	return hw->iomfb_method_profile == DCP_IOMFB_METHODS_H17G;
-}
-
 enum dcp_test_point {
 	DCP_TEST_ANNOUNCE_TIMER_DONE,		/* past hpd_mutex in the timeout work */
 	DCP_TEST_UNBIND_ANNOUNCE_STOPPED,	/* unbind drained the timeout work */
@@ -2339,7 +2334,8 @@ struct dcp_indicator_frame *dcp_indicator_swap_frame(struct apple_dcp *dcp,
 void dcp_indicator_frame_put(struct dcp_indicator_frame *frame);
 void dcp_indicator_uncovered(struct apple_dcp *dcp);
 bool dcp_indicator_swap_prepare(struct apple_dcp *dcp, struct dcp_indicator_frame *frame);
-void dcp_indicator_swap_complete(struct apple_dcp *dcp);
+void dcp_indicator_swap_complete(struct apple_dcp *dcp, bool displayed);
+
 void dcp_indicator_swap_abort(struct apple_dcp *dcp);
 void dcp_indicator_swap_reset(struct apple_dcp *dcp);
 void dcp_indicator_swap_done(struct apple_dcp *dcp, struct drm_framebuffer *slot_fb);
