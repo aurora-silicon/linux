@@ -18,8 +18,8 @@
 
 #define DCP_PRIVACY_UNIT		16
 #define DCP_PRIVACY_LINE		2
-#define DCP_PRIVACY_GLOW		4
-#define DCP_PRIVACY_MARGIN		(DCP_PRIVACY_LINE + DCP_PRIVACY_GLOW + 1)
+/* A crisp line with a one-pixel antialiased edge, no halo (Ryan 2026-12-10). */
+#define DCP_PRIVACY_MARGIN		(DCP_PRIVACY_LINE + 1)
 #define DCP_PRIVACY_BLEND_PERCENT	9
 #define DCP_PRIVACY_TAPER		16
 
@@ -61,7 +61,7 @@ static inline void dcp_privacy_measure_outline(struct dcp_privacy_layout *g)
 
 /*
  * Coordinates are in native scanout pixels. An open notch starts above the
- * visible scanout, keeping its top edge and glow outside the framebuffer.
+ * visible scanout, keeping its top edge outside the framebuffer.
  * For a cropped scanout, only the top strip below the aperture is visible.
  */
 static inline bool
@@ -288,10 +288,9 @@ dcp_privacy_pixel(const struct dcp_privacy_layout *g, unsigned int mask,
 	const struct dcp_privacy_rect *r = &g->aperture;
 	const int unit = DCP_PRIVACY_UNIT;
 	const int line = DCP_PRIVACY_LINE * unit;
-	const int outer = (DCP_PRIVACY_LINE + DCP_PRIVACY_GLOW) * unit;
 	int sx = x * unit + unit / 2, sy = y * unit + unit / 2;
 	int along = sx - r->x * unit, span = r->width * unit;
-	int distance, alpha, strength;
+	int distance, alpha, strength, alpha_edge;
 	unsigned int rgb;
 
 	if (!(mask & (DCP_PRIVACY_CAMERA | DCP_PRIVACY_HQ_MIC | DCP_PRIVACY_RAW_MIC)))
@@ -304,8 +303,8 @@ dcp_privacy_pixel(const struct dcp_privacy_layout *g, unsigned int mask,
 		distance = dcp_privacy_distance(r, sx, sy);
 	}
 
-	/* The whole interior, line and glow are backed with black. */
-	alpha = dcp_privacy_scale(outer + unit - distance, unit);
+	/* The interior and the line are backed with black; nothing lies beyond the line. */
+	alpha = dcp_privacy_scale(line + unit - distance, unit);
 	if (g->bar) {
 		int to_end = along < span - along ? along : span - along;
 
@@ -314,13 +313,11 @@ dcp_privacy_pixel(const struct dcp_privacy_layout *g, unsigned int mask,
 	if (!alpha)
 		return 0;
 
-	if (distance < line)
-		strength = dcp_privacy_scale(distance + unit / 2, unit);
-	else {
-		int fade = dcp_privacy_scale(outer - distance, outer - line);
-
-		strength = (fade * fade + 127) / 255;
-	}
+	/* Full strength across the line, antialiased one pixel at each edge. */
+	strength = dcp_privacy_scale(distance + unit / 2, unit);
+	alpha_edge = dcp_privacy_scale(line + unit / 2 - distance, unit);
+	if (alpha_edge < strength)
+		strength = alpha_edge;
 	/* Dim the light without exposing text through the backing. */
 	strength = (strength * intensity + 127) / 255;
 	if (premultiplied)

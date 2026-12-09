@@ -227,7 +227,7 @@ static void privacy_blend_budget_is_shared_by_all_joins(struct kunit *test)
 	}
 }
 
-static void privacy_backing_covers_the_shape_and_glow(struct kunit *test)
+static void privacy_backing_covers_the_shape_and_line_has_no_halo(struct kunit *test)
 {
 	const struct dcp_privacy_rect pill = { 1453, 16, 118, 64, 32, 32 };
 	struct dcp_privacy_layout g;
@@ -242,10 +242,13 @@ static void privacy_backing_covers_the_shape_and_glow(struct kunit *test)
 			0xff000000U | DCP_PRIVACY_GREEN);
 	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, x, y, 255, false),
 			0xff000000U);
-	pixel = dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, x, y - 4, 255, false);
-	KUNIT_EXPECT_EQ(test, pixel >> 24, 255);
-	KUNIT_EXPECT_TRUE(test, (pixel & 0xffffff) > 0);
-	KUNIT_EXPECT_TRUE(test, (pixel & 0xffffff) < DCP_PRIVACY_GREEN);
+	/* A crisp line: full colour across its two pixels, then no halo. */
+	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, x, y - 2, 255, false),
+			0xff000000U | DCP_PRIVACY_GREEN);
+	pixel = dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, x, y - 3, 255, false);
+	KUNIT_EXPECT_EQ(test, pixel & 0xffffff, 0);
+	KUNIT_EXPECT_TRUE(test, (pixel >> 24) < 255);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, x, y - 4, 255, false), 0);
 	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, 0, 0, 255, false), 0);
 
 	KUNIT_EXPECT_TRUE(test, dcp_privacy_layout(3024, 1890, 96, 96, &pill, &g));
@@ -284,7 +287,7 @@ static void privacy_fade_keeps_the_backing_opaque(struct kunit *test)
 {
 	const struct dcp_privacy_rect pill = { 1453, 16, 118, 64, 32, 32 };
 	struct dcp_privacy_layout g;
-	unsigned int bright, dim, glow;
+	unsigned int bright, dim, inner;
 	int x, y;
 
 	KUNIT_EXPECT_TRUE(test, dcp_privacy_layout(3024, 1986, 0, 96, &pill, &g));
@@ -292,9 +295,9 @@ static void privacy_fade_keeps_the_backing_opaque(struct kunit *test)
 	y = g.aperture.y;
 	bright = dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, x, y - 1, 255, true);
 	dim = dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, x, y - 1, 64, true);
-	glow = dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, x, y - 4, 64, true);
+	inner = dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, x, y - 2, 64, true);
 	KUNIT_EXPECT_EQ(test, dim >> 24, 255);
-	KUNIT_EXPECT_EQ(test, glow >> 24, 255);
+	KUNIT_EXPECT_EQ(test, inner >> 24, 255);
 	KUNIT_EXPECT_TRUE(test, (dim & 0xffffff) > 0);
 	KUNIT_EXPECT_TRUE(test, (dim & 0xffffff) < (bright & 0xffffff));
 	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, x, y, 64, true),
@@ -539,7 +542,7 @@ static struct kunit_case indicator_cases[] = {
 	KUNIT_CASE(privacy_colours_blend_only_at_the_seams),
 	KUNIT_CASE(privacy_closed_outline_blends_across_the_join),
 	KUNIT_CASE(privacy_blend_budget_is_shared_by_all_joins),
-	KUNIT_CASE(privacy_backing_covers_the_shape_and_glow),
+	KUNIT_CASE(privacy_backing_covers_the_shape_and_line_has_no_halo),
 	KUNIT_CASE(privacy_notch_has_two_sides_and_no_top_line),
 	KUNIT_CASE(privacy_fade_keeps_the_backing_opaque),
 	KUNIT_CASE(dot_scale_follows_panel_density),
