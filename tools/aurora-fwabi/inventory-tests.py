@@ -5,14 +5,21 @@
 Control: tools/aurora-fwabi/inventory.py over this tree marks every GPU
 binding, every AVE facts entry and the DCP 27.2 table GENERATED, every
 kernel rule finds at least one site, no PLANNED row lacks an owner, every rule names
-its input (ipsw, kdk or live; live exactly for CANNOT), and no source line is
+its input (ipsw, kdk, live or none; live or none exactly for CANNOT), and no source line is
 claimed by two rules (a site counted twice skews the coverage totals).
 With a synthetic aura tree, aura_generated() takes the fw_versions rows whose
 release aura's own check binds to a restore image, and none at all when that
-check reports an error.
+check reports an error; aura_handoff_classes() makes a checked DCP pin or GPU
+build row 'pin', drops comments, log text and profile names, makes switch
+cases, comparisons and a release a profile merely admits 'gate', and makes no
+row 'pin' when aura's check reports an error; a release named only in an aura
+comment is no row. sweep_bound() takes an identity
+constant only when the sweep computed exactly the tree's value from the build it
+names (MATCH), never a LOADED digest or a value the sweep does not have.
 """
 import importlib.util
 import json
+import subprocess
 import sys
 import tempfile
 from collections import defaultdict
@@ -51,8 +58,111 @@ def aura_binding():
         assert got == want, f'aura_generated with a {"failing" if fail else "passing"} check: {got}'
 
 
+AURA_HANDOFF_GEN = r"""
+import json, re
+from pathlib import Path
+DCP_SOURCES = ('src/kboot.c',)
+GPU_DIGEST_SOURCE = 'src/kboot_gpu.c'
+FAIL = {fail}
+def load(path):
+    return json.loads(Path(path).read_text())
+def rows(source):
+    return [], [], []
+def check(facts, source):
+    return [], 0, 0
+def c_strip(src):
+    return re.sub(r'/\*.*?\*/', lambda m: re.sub(r'[^\n]', ' ', m[0]), src, flags=re.S)
+def literal_sites(text):
+    return [(m.start(), m.end(), m[1]) for m in re.finditer(r'"([^"]*)"', text)]
+def enclosing(masked, pos, open_, close):
+    depth = 0
+    for i in range(pos - 1, -1, -1):
+        if masked[i] == close:
+            depth += 1
+        elif masked[i] == open_:
+            if not depth:
+                return i
+            depth -= 1
+    return -1
+def pin_sites(source):
+    return [(source.count('\n', 0, m.start()) + 1, m[1], {{'V27_2'}}, 'field')
+            for m in re.finditer(r'\.uuid = "([0-9A-F-]{{36}})"', source)]
+def dcp_check(facts, sources, vers):
+    return (['pin differs'] if FAIL else []), 0, []
+def gpu_digest_check(facts, source):
+    return (['digest differs'] if FAIL else []), [(2, '26B123')]
+"""
+
+AURA_KBOOT = """static const struct r rows[] = {
+    {.os_fw = V27_2, .uuid = "0C885956-0484-36CA-97D6-0255FA2D4F9E"},
+    {.os_fw = V14_7, .any_uuid = true},
+};
+/* V13_5 in a comment */
+static const struct p prof = {.name = "J613-25G83", .os_fw = V26_6_2};
+int f(int v) { printf("26B123 log"); switch (v) { case V12_3_1: return 1; } return v >= V27_0; }
+"""
+AURA_KBOOT_GPU = """static const struct g t = {{
+    {0xa4000, "26B123", 'S'}}};
+"""
+
+
+def aura_handoff():
+    for fail in (False, True):
+        aura = Path(tempfile.mkdtemp(prefix='inv-aura-handoff-'))
+        (aura / 'tools/fwabi').mkdir(parents=True)
+        (aura / 'src').mkdir()
+        (aura / 'tools/fwabi/aura_fw_gen.py').write_text(AURA_HANDOFF_GEN.format(fail=fail))
+        (aura / 'tools/fwabi/firmware-facts.json').write_text('{"os_releases": []}')
+        (aura / 'src/firmware.c').write_text('[V1_0] = {V1_0, "1.0"},\n/* {V1_2, "1.2"} has no row */\n')
+        (aura / 'src/kboot.c').write_text(AURA_KBOOT)
+        (aura / 'src/kboot_gpu.c').write_text(AURA_KBOOT_GPU)
+        got = inv.aura_handoff_classes(aura)
+        pin = 'data' if fail else 'pin'
+        want = {'src/kboot.c': {(2, 'V27_2'): pin, (3, 'V14_7'): 'gate', (6, 'V26_6_2'): 'gate',
+                                (7, 'V12_3_1'): 'gate', (7, 'V27_0'): 'gate'},
+                'src/kboot_gpu.c': {(2, '26B123'): pin}}
+        assert got == want, f'aura_handoff_classes with a {"failing" if fail else "passing"} check: {got}'
+        if not fail:
+            subprocess.run(['git', 'init', '-q', str(aura)], check=True)
+            subprocess.run(['git', '-C', str(aura), 'add', '-A'], check=True)
+            seen = {r['symbol'] for r in inv.scan({'linux': ROOT, 'aura': aura}) if r['path'] == 'src/firmware.c'}
+            assert seen == {'V1_0'}, f'aura firmware.c rows (a commented release must not count): {seen}'
+
+
+def sweep_binding():
+    g = ('gpu-sha256', 'drivers/gpu/drm/asahi/hw/t1.rs', 'Apple GFX 1A1 for T1')
+    u = ('uuid', 'drivers/gpu/drm/apple/d.h', 'D_UUID')
+    sweep = {'identity': [{'kind': g[0], 'file': g[1], 'name': g[2], 'value': 'aa', 'verdict': 'MATCH'},
+                          {'kind': u[0], 'file': u[1], 'name': u[2], 'value': 'U1', 'verdict': 'MATCH'}]}
+    assert inv.sweep_bound(sweep, {g: {'aa'}, u: {'U1'}}) == {(g[1], '1A1 for T1'), (u[1], 'D_UUID')}
+    assert inv.sweep_bound(sweep, {g: {'ab'}, u: {'U1', 'U2'}}) == set(), 'a value the sweep does not have was bound'
+    sweep['identity'][0]['verdict'] = 'LOADED'
+    assert inv.sweep_bound(sweep, {g: {'aa'}}) == set(), 'a LOADED digest was bound'
+
+
+def drift_check():
+    """--check ignores line numbers and row order, catches a status change, and skips aura rows without --aura."""
+    hdr = '# t\n\nGenerated by `x` on linux {ref}.\n| GENERATED | {n} |\n\n'
+    rows = ['## A', '| `linux:a.rs:10` | `X` | GENERATED | bound |', '| `linux:a.rs:20` | `Y` | PLANNED | o |',
+            '| `aura:src/f.c:5` | `V1` | {aura} | n |']
+    def doc(ref='1', n=2, lines=(10, 20), y='PLANNED', aura='GENERATED', order=(1, 2, 3)):
+        r = [rows[0]] + [rows[i] for i in order]
+        text = '\n'.join(r).replace(':10`', f':{lines[0]}`').replace(':20`', f':{lines[1]}`')
+        return hdr.format(ref=ref, n=n) + text.replace('PLANNED', y).format(aura=aura) + '\n'
+    base = doc()
+    assert inv.drift(base, doc(ref='2', lines=(12, 22), order=(2, 1, 3)), None) == [], 'a line shift was drift'
+    assert inv.drift(base, doc(ref='2', lines=(12, 22)), True) == [], 'the Generated-by line was compared'
+    assert inv.drift(base, doc(y='GENERATED'), None), 'a status change was not caught'
+    assert inv.drift(base, doc(aura='PLANNED'), None) == [], 'an aura row was compared without --aura'
+    assert inv.drift(base, doc(aura='PLANNED'), True), 'an aura row change was missed with --aura'
+    assert inv.drift(base, doc(n=3), True), 'a summary change was missed with --aura'
+
+
 def main():
     aura_binding()
+    drift_check()
+    sweep_binding()
+    aura_handoff()
     rows = inv.scan({'linux': ROOT, 'aura': None})
     syms, _ = inv.generated()
     gen = {(r['path'], r['symbol']) for r in rows if r['status'] == 'GENERATED'}
@@ -63,7 +173,7 @@ def main():
     assert not empty, f'rules that match nothing: {empty}'
     assert all(r['note'] for r in rows if r['status'] in ('PLANNED', 'CANNOT'))
     bad = [a for a, _, _, _, status, _, source in inv.RULES
-           if source not in ('ipsw', 'kdk', 'live') or (status == 'CANNOT') != (source == 'live')]
+           if source not in ('ipsw', 'kdk', 'live', 'none') or (status == 'CANNOT') != (source in ('live', 'none'))]
     assert not bad, f'rules whose input is unknown or disagrees with CANNOT: {bad}'
     claims = defaultdict(set)
     for r in rows:

@@ -856,6 +856,21 @@
 		#size-cells = <0x0>;
 	};
 
+	/* Only the Mac Studio (J375) boards have this bus in the ADT. */
+	i2c6: i2c@39b058000 {
+		compatible = "apple,t6000-i2c", "apple,i2c";
+		reg = <0x3 0x9b058000 0x0 0x4000>;
+		clocks = <&clkref>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 0 1125 IRQ_TYPE_LEVEL_HIGH>;
+		pinctrl-0 = <&i2c6_pins>;
+		pinctrl-names = "default";
+		power-domains = <&ps_i2c6>;
+		#address-cells = <0x1>;
+		#size-cells = <0x0>;
+		status = "disabled";
+	};
+
 	spi1: spi@39b104000 {
 		compatible = "apple,t6000-spi", "apple,spi";
 		reg = <0x3 0x9b104000 0x0 0x4000>;

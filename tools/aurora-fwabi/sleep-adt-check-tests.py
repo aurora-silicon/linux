@@ -131,6 +131,16 @@ def named_define(t):
     return re.sub(r'(#define T6020_PS_DISPEXT1_BE\s+)0x328', r'\g<1>0x330', t, count=1)
 
 
+def named_east_word(t):
+    # A word of a longer prefix (T6000_PS_EAST_: reg 2) is bound by that prefix, not T6000_PS_.
+    return re.sub(r'(#define T6000_PS_EAST_SIO\s+)0x180', r'\g<1>0x188', t, count=1)
+
+
+def named_gpu_reg(t):
+    # A word on another reg (T6030_PS_GPU_AFR: AFR on reg 44, the T6030_PS_GPU_ prefix) is checked there.
+    return re.sub(r'(#define T6030_PS_GPU_AFR\s+)0x100', r'\g<1>0x108', t, count=1)
+
+
 def named_adt_word(t):
     d = json.loads(t)
     d['boards']['j475d']['names']['DISP0_BRC'] = [[2, '0x2d8']]
@@ -172,6 +182,8 @@ MUTATIONS = {'m3-gpu-word': (Path(chk.SOC) / 'sleep-t6030.h', m3_gpu_word),
              'drop-word': (Path(chk.SOC) / 'sleep-t6030.h', drop_word),
              'repeat-word': (Path(chk.SOC) / 'sleep-t8152.h', repeat_word),
              'adt-word': (Path(chk.DATA), adt_word), 'other-pmgr': (Path(chk.DATA), other_pmgr),
+             'named-east-word': (Path(chk.SOC) / 'sleep-t6000.h', named_east_word),
+             'named-gpu-reg': (Path(chk.SOC) / 'sleep-t6030.h', named_gpu_reg),
              'adt-table': (Path(chk.SOC) / 'sleep-t8122.h', adt_table),
              'adt-flag': (Path(chk.SOC) / 'sleep.c', adt_flag),
              'adt-empty': (Path(chk.DATA), adt_empty)}
