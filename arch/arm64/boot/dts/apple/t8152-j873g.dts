@@ -418,11 +418,15 @@
 			compatible = "apple,t8152-cluster-cpufreq";
 			reg = <2 0x10e20000 0 0x1000>;
 			#performance-domain-cells = <0>;
+			/* ADT fast-die-ctrl-ce-map lane 0: EACC. */
+			apple,fast-die-effort = <&pmp_report 0>;
 		};
 		m6_pm_cpufreq: performance-controller@211e20000 {
 			compatible = "apple,t8152-cluster-cpufreq";
 			reg = <2 0x11e20000 0 0x1000>;
 			#performance-domain-cells = <0>;
+			/* ADT fast-die-ctrl-ce-map lane 1: PACC_ANE. */
+			apple,fast-die-effort = <&pmp_report 1>;
 		};
 
 		/*
@@ -732,6 +736,10 @@
 	apple,power-key-id = "PHPC";
 	/* Tell the SMC when the low-power platform profile is on. */
 	apple,low-power-smc-notice;
+};
+
+&pmp_report {
+	status = "okay";
 };
 
 /* Stockholm NFC: VEN enable line via SMC pcIO (aop_spmi0 enabled SoC-wide). */
