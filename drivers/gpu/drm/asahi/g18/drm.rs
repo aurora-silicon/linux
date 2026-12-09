@@ -73,12 +73,55 @@ const _: () = {
 
 // Identity Mesa's G18G bring-up gate accepts (`agx_chip.c:471-477`) and the
 // drm-shim `g18g` profile publishes (`asahi_noop.c:129-147`), measured on
-// J873: two clusters of six cores (ioreg core_mask_list=(63,63)).
+// J873: two clusters of six cores (ioreg core_mask_list=(63,63)). The core
+// count is a per-unit fuse, not a property of the SoC or the firmware, so
+// GET_PARAMS publishes the observed topology; J873's is the fallback only
+// when the runtime supplies no observed identity.
 const G18_CHIP_ID: u32 = 0x8152;
 const G18_CLUSTERS: u32 = 2;
 const G18_CORES_PER_CLUSTER: u32 = 6;
 const G18_CORE_MASK: u32 = 0x3f;
 const G18_USC_GENERATION: u32 = 3;
+const G18_MAX_CLUSTERS: usize = uapi::DRM_ASAHI_MAX_CLUSTERS as usize;
+
+/// The GPU topology GET_PARAMS publishes.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) struct G18Topology {
+    clusters: u32,
+    cores_per_cluster: u32,
+    masks: [u32; G18_MAX_CLUSTERS],
+}
+
+impl G18Topology {
+    /// J873's two full clusters of six cores.
+    const J873: Self = {
+        let mut masks = [0; G18_MAX_CLUSTERS];
+        masks[0] = G18_CORE_MASK;
+        masks[1] = G18_CORE_MASK;
+        Self { clusters: G18_CLUSTERS, cores_per_cluster: G18_CORES_PER_CLUSTER, masks }
+    };
+
+    /// A topology from an observed identity: 1 to 64 clusters of 1 to 32
+    /// cores, one mask per cluster, each mask nonzero and within its
+    /// cluster's width. A binned part (fewer active cores) is valid; a
+    /// malformed identity is `None`.
+    fn observed(clusters: u32, cores_per_cluster: u32, core_masks: &[u32]) -> Option<Self> {
+        if clusters == 0 || clusters as usize > G18_MAX_CLUSTERS
+            || core_masks.len() != clusters as usize
+            || cores_per_cluster == 0 || cores_per_cluster > u32::BITS {
+            return None;
+        }
+        let width = u32::MAX >> (u32::BITS - cores_per_cluster);
+        let mut masks = [0; G18_MAX_CLUSTERS];
+        for (slot, &mask) in masks.iter_mut().zip(core_masks) {
+            if mask == 0 || mask & !width != 0 {
+                return None;
+            }
+            *slot = mask;
+        }
+        Some(Self { clusters, cores_per_cluster, masks })
+    }
+}
 /// Revision B1, what the Linux SGX ID probe decodes on J873. Used only when
 /// the runtime supplies no observed identity.
 const G18_REVISION_B1: u32 = hw::GpuRevision::B1 as u32;
@@ -141,31 +184,33 @@ pub(crate) struct G18DrmGpu {
     jobs: Arc<JobQueue>,
     config: G18DrmConfig,
     revision: u32,
+    topology: G18Topology,
     ids: gpu::SequenceIDs,
 }
 
 impl G18DrmGpu {
     /// `observed` is the SGX identity read after firmware start, if the
-    /// runtime has one. It must match the published topology exactly.
+    /// runtime has one. It must be a single-die G18G with USC generation 3;
+    /// its clusters, cores and core masks are what GET_PARAMS publishes.
     pub(crate) fn new(runtime: Arc<dyn G18DrmRuntime>, observed: Option<&hw::GpuIdConfig>,
         config: G18DrmConfig) -> Result<Self> {
-        let revision = match observed {
+        let (revision, topology) = match observed {
             Some(id) => {
-                if id.gpu_gen != hw::GpuGen::G18 || id.gpu_variant != hw::GpuVariant::G
-                    || id.num_dies != 1 || id.num_clusters != G18_CLUSTERS
-                    || id.num_cores != G18_CORES_PER_CLUSTER
-                    || id.usc_generation != G18_USC_GENERATION
-                    || id.core_masks.as_slice() != [G18_CORE_MASK; G18_CLUSTERS as usize] {
-                    pr_err!("G18_DRM: observed identity {:?} is not the J873 G18G topology\n", id);
+                let topology = G18Topology::observed(id.num_clusters, id.num_cores,
+                    id.core_masks.as_slice());
+                let Some(topology) = topology.filter(|_| id.gpu_gen == hw::GpuGen::G18
+                    && id.gpu_variant == hw::GpuVariant::G && id.num_dies == 1
+                    && id.usc_generation == G18_USC_GENERATION) else {
+                    pr_err!("G18_DRM: observed identity {:?} is not a G18G topology\n", id);
                     return Err(ENODEV);
-                }
-                id.gpu_rev as u32
+                };
+                (id.gpu_rev as u32, topology)
             }
-            None => G18_REVISION_B1,
+            None => (G18_REVISION_B1, G18Topology::J873),
         };
         let submit_lock = Arc::pin_init(new_mutex!(()), GFP_KERNEL)?;
         let jobs = JobQueue::new()?;
-        Ok(Self { runtime, submit_lock, jobs, config, revision, ids: Default::default() })
+        Ok(Self { runtime, submit_lock, jobs, config, revision, topology, ids: Default::default() })
     }
 }
 
@@ -194,18 +239,14 @@ impl gpu::Gpu for G18DrmGpu {
     fn ids(&self) -> &gpu::SequenceIDs { &self.ids }
     fn is_crashed(&self) -> bool { self.runtime.is_crashed() }
     fn get_params(&self, params: &mut uapi::drm_asahi_params_global) -> Result {
-        let mut core_masks = [0; uapi::DRM_ASAHI_MAX_CLUSTERS as usize];
-        for mask in core_masks.get_mut(..G18_CLUSTERS as usize).ok_or(EIO)? {
-            *mask = G18_CORE_MASK;
-        }
         params.gpu_generation = hw::GpuGen::G18 as u32;
         params.gpu_variant = hw::GpuVariant::G as u32;
         params.gpu_revision = self.revision;
         params.chip_id = G18_CHIP_ID;
         params.num_dies = 1;
-        params.num_clusters_total = G18_CLUSTERS;
-        params.num_cores_per_cluster = G18_CORES_PER_CLUSTER;
-        params.core_masks = core_masks.map(|mask| mask.into());
+        params.num_clusters_total = self.topology.clusters;
+        params.num_cores_per_cluster = self.topology.cores_per_cluster;
+        params.core_masks = self.topology.masks.map(|mask| mask.into());
         // No G18 clock policy is implemented by this adapter.
         params.max_frequency_khz = 0;
         params.usc_generation = G18_USC_GENERATION;
@@ -1035,4 +1076,49 @@ fn refuse_render(payload: &g17_uapi::UapiRenderCommand, refusal: G18ApplicationR
         payload.zls_control, payload.depth.base, payload.depth.compression_base,
         payload.stencil.base, payload.stencil_clear, payload.sampler_count);
     if refusal.is_invalid() { EINVAL } else { ENOTSUPP }
+}
+
+#[kunit_tests(asahi_g18_topology)]
+mod tests {
+    use super::{G18Topology, G18_MAX_CLUSTERS};
+
+    #[test]
+    fn j873_full_part() {
+        let t = G18Topology::observed(2, 6, &[0x3f, 0x3f]);
+        assert_eq!(t, Some(G18Topology::J873));
+    }
+
+    #[test]
+    fn binned_part_is_published() {
+        let t = G18Topology::observed(2, 6, &[0x3f, 0x1f]).unwrap();
+        assert_eq!(t.clusters, 2);
+        assert_eq!(t.cores_per_cluster, 6);
+        assert_eq!(t.masks[..3], [0x3f, 0x1f, 0]);
+        let t = G18Topology::observed(2, 6, &[0x3e, 0x3d]).unwrap();
+        assert_eq!(t.masks[..2], [0x3e, 0x3d]);
+        let t = G18Topology::observed(1, 8, &[0xff]).unwrap();
+        assert_eq!((t.clusters, t.cores_per_cluster), (1, 8));
+    }
+
+    #[test]
+    fn malformed_identities_are_refused() {
+        // No clusters, more than the UAPI holds, or a mask count that differs.
+        assert_eq!(G18Topology::observed(0, 6, &[]), None);
+        assert_eq!(G18Topology::observed(G18_MAX_CLUSTERS as u32 + 1, 6,
+            &[0x3f; G18_MAX_CLUSTERS + 1]), None);
+        assert_eq!(G18Topology::observed(2, 6, &[0x3f]), None);
+        assert_eq!(G18Topology::observed(2, 6, &[0x3f, 0x3f, 0x3f]), None);
+        // No cores, or more than a mask word holds.
+        assert_eq!(G18Topology::observed(2, 0, &[0x3f, 0x3f]), None);
+        assert_eq!(G18Topology::observed(1, 33, &[1]), None);
+        // An empty cluster, or a core outside the cluster's width.
+        assert_eq!(G18Topology::observed(2, 6, &[0x3f, 0]), None);
+        assert_eq!(G18Topology::observed(2, 6, &[0x7f, 0x3f]), None);
+    }
+
+    #[test]
+    fn widest_cluster() {
+        let t = G18Topology::observed(1, 32, &[u32::MAX]).unwrap();
+        assert_eq!(t.masks[0], u32::MAX);
+    }
 }
