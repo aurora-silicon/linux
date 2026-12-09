@@ -17394,14 +17394,16 @@ bool apple_dcp_camera_indicator_unsupported(const struct device_node *np)
 	struct apple_dcp *dcp;
 	bool unsupported = false;
 
-	if (!np)
+	if (!apple_dcp_camera_indicator_described(np))
 		return false;
 	dev = bus_find_device_by_of_node(&platform_bus_type, np);
 	if (!dev)
-		return false;
+		return true;
 
 	scoped_guard(device, dev) {
-		if (dev->driver == &apple_platform_driver.driver) {
+		if (!dev->driver) {
+			unsupported = true;
+		} else if (dev->driver == &apple_platform_driver.driver) {
 			dcp = dev_get_drvdata(dev);
 			unsupported = dcp && dcp_camera_indicator_unsupported(&dcp->hw);
 		}

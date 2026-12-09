@@ -15,7 +15,8 @@ PCM directly (raw ALSA, no sound server):
   owner "none", and wakes both; its release restores "kernel";
 - a refusal (no display lit) reads 0 and wakes nobody;
 - a failed release keeps 1, a release reads 0 and wakes pollers;
-- an ungated board (1) changes nothing;
+- a missing route admits capture, keeps owner "none" and reports activity
+  until confirmed release for both microphones;
 - after the microphone device unbinds, the slot is gone.
 
 --no-notify, --activate-on-refusal and --always-kernel are mutants the tests
@@ -79,11 +80,16 @@ static int aop_capture_owner_lock;
 static struct device *get_device(struct device *dev) { if (dev) dev->refs++; return dev; }
 static void put_device(struct device *dev) { if (dev) dev->refs--; }
 
-static int answer;
+static int answer, gate_calls, capture_warnings;
+static bool bypass;
+#define pr_warn_once(...) do { capture_warnings = 1; } while (0)
+static bool apple_capture_privacy_bypassed(void) { return bypass; }
+
 static int apple_dcp_capture_gate_of(struct device *dev, const char *prop,
 				     enum apple_dcp_capture_kind kind, bool on)
 {
 	(void)dev; (void)prop; (void)kind; (void)on;
+	gate_calls++;
 	return answer;
 }
 '''
@@ -152,19 +158,55 @@ int main(void)
 	assert(aop_capture_gate(&mic, HQ, APPLE_DCP_CAPTURE_HQ_MIC, false) == 0);
 	assert(!strcmp(show(&hq), "0\n") && hq.kobj.notified == 4);
 
-	/* A board that does not wire the gate. */
+	/* Missing routes delegate both indicators to the compositor. */
+	aop_capture_activity[0].no_indicator_route = true;
+	aop_capture_activity[1].no_indicator_route = true;
+	assert(!strcmp(owner(&hq), "none\n") && !strcmp(owner(&lp), "none\n"));
 	answer = 1;
-	assert(aop_capture_gate(&mic, HQ, APPLE_DCP_CAPTURE_HQ_MIC, true) == 1);
-	assert(!strcmp(show(&hq), "0\n") && hq.kobj.notified == 4);
+	assert(aop_capture_gate(&mic, HQ, APPLE_DCP_CAPTURE_HQ_MIC, true) == 0);
+	assert(aop_capture_gate(&mic, LP, APPLE_DCP_CAPTURE_LP_MIC, true) == 0);
+	assert(!strcmp(show(&hq), "1\n") && hq.kobj.notified == 5);
+	assert(!strcmp(show(&lp), "1\n") && lp.kobj.notified == 1);
+	assert(!strcmp(owner(&hq), "none\n") && hq.kobj.owner_notified == 2);
+	assert(!strcmp(owner(&lp), "none\n") && lp.kobj.owner_notified == 0);
+	assert(aop_capture_gate(&mic, HQ, APPLE_DCP_CAPTURE_HQ_MIC, false) == 0);
+	assert(aop_capture_gate(&mic, LP, APPLE_DCP_CAPTURE_LP_MIC, false) == 0);
+	assert(!strcmp(show(&hq), "0\n") && hq.kobj.notified == 6);
+	assert(!strcmp(show(&lp), "0\n") && lp.kobj.notified == 2);
+	assert(!strcmp(owner(&hq), "none\n") && !strcmp(owner(&lp), "none\n"));
 
 	/* The microphone device unbinds: its slot is gone. */
 	aop_capture_activity_drop(&aop_capture_activity[0]);
 	answer = 0;
 	assert(aop_capture_gate(&mic, HQ, APPLE_DCP_CAPTURE_HQ_MIC, true) == 0);
-	assert(!strcmp(show(&hq), "0\n") && hq.kobj.notified == 4);
+	assert(!strcmp(show(&hq), "0\n") && hq.kobj.notified == 6);
 
 	assert(hq.refs == 0 && lp.refs == 0);
 	puts("PASS: capture_active and ownership follow admission and release, raw ALSA included");
+
+	/* Simulate a new boot with both microphones gated and the test flag set. */
+	hq = (struct device){};
+	lp = (struct device){};
+	aop_capture_activity[0] = (struct aop_capture_activity){ .mic = &mic, .prop = HQ, .pcm = &hq };
+	aop_capture_activity[1] = (struct aop_capture_activity){ .mic = &mic, .prop = LP, .pcm = &lp };
+	gate_calls = 0;
+	bypass = true;
+	answer = -ENODEV;
+	assert(!strcmp(owner(&hq), "none\n") && !strcmp(owner(&lp), "none\n"));
+	assert(aop_capture_gate(&mic, HQ, APPLE_DCP_CAPTURE_HQ_MIC, true) == 0);
+	assert(aop_capture_gate(&mic, LP, APPLE_DCP_CAPTURE_LP_MIC, true) == 0);
+	assert(capture_warnings == 1);
+	assert(!strcmp(show(&hq), "1\n") && hq.kobj.notified == 1);
+	assert(!strcmp(show(&lp), "1\n") && lp.kobj.notified == 1);
+	assert(!strcmp(owner(&hq), "none\n") && !strcmp(owner(&lp), "none\n"));
+	assert(aop_capture_gate(&mic, HQ, APPLE_DCP_CAPTURE_HQ_MIC, false) == 0);
+	assert(!strcmp(show(&hq), "0\n") && !strcmp(show(&lp), "1\n"));
+	assert(aop_capture_gate(&mic, LP, APPLE_DCP_CAPTURE_LP_MIC, false) == 0);
+	assert(!strcmp(show(&lp), "0\n") && !strcmp(owner(&lp), "none\n"));
+	assert(hq.kobj.notified == 2 && lp.kobj.notified == 2);
+	assert(hq.kobj.owner_notified == 0 && lp.kobj.owner_notified == 0);
+	assert(gate_calls == 0 && hq.refs == 0 && lp.refs == 0);
+	puts("PASS: boot flag tracks both microphones without taking a display slot");
 	return 0;
 }
 '''

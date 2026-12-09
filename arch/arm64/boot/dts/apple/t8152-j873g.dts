@@ -578,9 +578,9 @@
 #include "t8152-j873-n1.dtsi"
 
 #include "t8152-j873-pmc.dtsi"
-#include "t8152-j873-qspi.dtsi"
 
 #include "t8152-peripherals.dtsi"
+#include "t8152-j873-qspi.dtsi"
 
 /* Retain the register view published by this board's live hardware capture. */
 &error_handler {
@@ -732,11 +732,7 @@
 	apple,low-power-smc-notice;
 };
 
-/* Stockholm NFC: J873g ADT lists follower 9 on aop-spmi0, VEN via SMC pcIO. */
-&aop_spmi0 {
-	status = "okay";
-};
-
+/* Stockholm NFC: VEN enable line via SMC pcIO (aop_spmi0 enabled SoC-wide). */
 &stockholm {
 	enable-gpios = <&smc_pcio 0 GPIO_ACTIVE_HIGH>;
 };
