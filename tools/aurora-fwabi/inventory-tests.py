@@ -5,7 +5,7 @@
 Control: tools/aurora-fwabi/inventory.py over this tree marks every GPU
 binding, every AVE facts entry and the DCP 27.2 table GENERATED, every
 kernel rule finds at least one site, no PLANNED row lacks an owner, every rule names
-its input (ipsw, kdk or live; live exactly for CANNOT), and no source line is
+its input (ipsw, kdk, live or none; live or none exactly for CANNOT), and no source line is
 claimed by two rules (a site counted twice skews the coverage totals).
 With a synthetic aura tree, aura_generated() takes the fw_versions rows whose
 release aura's own check binds to a restore image, and none at all when that
@@ -13,7 +13,9 @@ check reports an error; aura_handoff_classes() makes a checked DCP pin or GPU
 build row 'pin', drops comments, log text and profile names, makes switch
 cases, comparisons and a release a profile merely admits 'gate', and makes no
 row 'pin' when aura's check reports an error; a release named only in an aura
-comment is no row.
+comment is no row. sweep_bound() takes an identity
+constant only when the sweep computed exactly the tree's value from the build it
+names (MATCH), never a LOADED digest or a value the sweep does not have.
 """
 import importlib.util
 import json
@@ -127,8 +129,20 @@ def aura_handoff():
             assert seen == {'V1_0'}, f'aura firmware.c rows (a commented release must not count): {seen}'
 
 
+def sweep_binding():
+    g = ('gpu-sha256', 'drivers/gpu/drm/asahi/hw/t1.rs', 'Apple GFX 1A1 for T1')
+    u = ('uuid', 'drivers/gpu/drm/apple/d.h', 'D_UUID')
+    sweep = {'identity': [{'kind': g[0], 'file': g[1], 'name': g[2], 'value': 'aa', 'verdict': 'MATCH'},
+                          {'kind': u[0], 'file': u[1], 'name': u[2], 'value': 'U1', 'verdict': 'MATCH'}]}
+    assert inv.sweep_bound(sweep, {g: {'aa'}, u: {'U1'}}) == {(g[1], '1A1 for T1'), (u[1], 'D_UUID')}
+    assert inv.sweep_bound(sweep, {g: {'ab'}, u: {'U1', 'U2'}}) == set(), 'a value the sweep does not have was bound'
+    sweep['identity'][0]['verdict'] = 'LOADED'
+    assert inv.sweep_bound(sweep, {g: {'aa'}}) == set(), 'a LOADED digest was bound'
+
+
 def main():
     aura_binding()
+    sweep_binding()
     aura_handoff()
     rows = inv.scan({'linux': ROOT, 'aura': None})
     syms, _ = inv.generated()
@@ -140,7 +154,7 @@ def main():
     assert not empty, f'rules that match nothing: {empty}'
     assert all(r['note'] for r in rows if r['status'] in ('PLANNED', 'CANNOT'))
     bad = [a for a, _, _, _, status, _, source in inv.RULES
-           if source not in ('ipsw', 'kdk', 'live') or (status == 'CANNOT') != (source == 'live')]
+           if source not in ('ipsw', 'kdk', 'live', 'none') or (status == 'CANNOT') != (source in ('live', 'none'))]
     assert not bad, f'rules whose input is unknown or disagrees with CANNOT: {bad}'
     claims = defaultdict(set)
     for r in rows:

@@ -22,7 +22,11 @@ GENERATED is never asserted by hand: it comes from the generators' own
 bindings (gpu-fw-gen.py BINDINGS, the AVE/ANE facts files, the DCP method
 tables of dcp-fw-gen.py BINDINGS, the sleep power-state lists of
 sleep-dt-check.py and sleep-adt-check.py BINDINGS, and the named power-state
-words sleep-dt-check.py and sleep-adt-check.py bind). With --aura, the aura
+words sleep-dt-check.py and sleep-adt-check.py bind) and from the identity
+constants ipsw-sweep-check.py binds to ipsw-sweep.json (DCP/PMP UUIDs, GPU
+digests and AVE keys the sweep computed from the build they name, verdict
+MATCH; per-board loaded-image digests only warn there, so they stay COMPUTED).
+With --aura, the aura
 release rows that aura's tools/fwabi/aura_fw_gen.py checks against a restore
 image's iBoot string are GENERATED too.
 
@@ -78,6 +82,25 @@ def generated():
         for header, name in module(check).named(ROOT)[1]:
             syms.add((f'drivers/soc/apple/{header}', name))
     return syms, paths
+
+
+def sweep_bound(sweep=None, have=None):
+    """(path, symbol) of each identity constant ipsw-sweep-check.py binds: the sweep computed its value from the
+    restore image of the build it names (verdict MATCH, not a per-board LOADED digest), and the tree carries exactly
+    that value, so changing it fails the check. GPU digests are named by their FirmwareBuild name (the inventory
+    drops the 'Apple GFX ' prefix), UUIDs and AVE keys by their constant."""
+    sweep = sweep or json.loads((HERE / 'ipsw-sweep.json').read_text())
+    have = module('ipsw-sweep-check').identity(ROOT) if have is None else have
+    match = defaultdict(set)
+    for e in sweep['identity']:
+        if e['verdict'] == 'MATCH' and e['kind'] in ('uuid', 'gpu-sha256', 'ave-crc'):
+            match[(e['kind'], e['file'], e['name'])].add(e['value'])
+    out = set()
+    for key, vals in have.items():
+        if key in match and vals <= match[key]:
+            kind, path, name = key
+            out.add((path, name[len('Apple GFX '):] if name.startswith('Apple GFX ') else name))
+    return out
 
 
 # aura's C handoff sources and the version mentions aura_handoff_classes() sorts (the handoff rule's own regex).
@@ -138,7 +161,8 @@ RULES = [
      'COMPUTED', f'{OWNER}: DCP stage on that release\'s kernelcache, then add the interface to dcp-fw-facts.json', 'ipsw'),
     ('DCP firmware interface versions', 'linux', r'drivers/gpu/drm/apple/version_utils\.h$',
      r'\b(DCP_FIRMWARE_V_\w+)\b\s*[,=]',
-     'COMPUTED', f'{OWNER}: DCP stage maps each release\'s compat string to an interface', 'ipsw'),
+     'CANNOT', 'a driver backend label: dcp_check_firmware_version() picks it in code per SoC and handoff; the '
+     'per-release facts behind it are the method tables dcp-fw-gen.py binds', 'none'),
     ('AVE firmware build keys', 'linux', r'drivers/media/platform/apple/ave/ave\.h$',
      r'#define (AVE_FW_TEXT_CRC_\w+)\b',
      'COMPUTED', f'{OWNER}: add the build to ave-fw-facts.json', 'ipsw'),
@@ -149,7 +173,7 @@ RULES = [
      r'static const u8 (ane_\w+_code_\w+)\[\]',
      'COMPUTED', f'{OWNER}: add the build to ane-fw-facts.json', 'ipsw'),
     ('ISP firmware interface versions', 'linux', r'drivers/media/platform/apple/isp/isp-drv\.h$',
-     r'\b(ISP_FIRMWARE_V_\w+)\b\s*[,=]',
+     r'\b(ISP_FIRMWARE_V_(?!UNKNOWN\b)\w+)\b\s*[,=]',
      'COMPUTED', f'{OWNER}: add the release to isp-fw-facts.json (its camera driver\'s set-file-load size)', 'ipsw'),
     ('GPU firmware 27.2 register tables', 'linux', r'drivers/gpu/drm/asahi/hw/t\w+\.rs$',
      r'const (REGISTERS_V27_2\w*): &\[RegisterV27_2\]',
@@ -293,6 +317,7 @@ def aura_handoff_classes(aura):
 
 def scan(roots):
     syms, paths = generated()
+    swept = sweep_bound()   # names only the sweep knows (e.g. unnamed constants) match no row and are ignored
     aura_syms = aura_generated(roots['aura']) if roots.get('aura') else set()
     handoff = aura_handoff_classes(roots['aura']) if roots.get('aura') else None
     # aura C sources are read without comments (aura's own c_strip keeps line numbers): a release named only in a
@@ -329,7 +354,7 @@ def scan(roots):
                     hits[(path, sym, cls)].append(n)
         for (path, sym, cls), lines in sorted(hits.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2] or '')):
             sym = sym or f'{len(lines)} values'
-            done = ((which == 'linux' and ((path, sym) in syms or path in paths))
+            done = ((which == 'linux' and ((path, sym) in syms or (path, sym) in swept or path in paths))
                     or (which == 'aura' and (path, sym) in aura_syms) or cls == 'pin')
             st, note, inp = ('GENERATED', 'bound by a generator --check', source) if done else (status, owner, source)
             if cls == 'gate':
