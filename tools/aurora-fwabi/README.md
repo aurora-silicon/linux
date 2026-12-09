@@ -84,8 +84,10 @@ that must fail.
   at the driver's offset with the same width (FW-control state/ring, config
   header, link word/pointer, the G18G recovery epoch/state/host/command/
   reason/detail). The G18G policy pointers are checked as fields, for 26B123
-  after the driver's G18G_26B123_POLICY_BANDS; every 26A428 policy field
-  below the last band must move onto a 26B123 field.
+  after the driver's G18G_26B123_POLICY_BANDS; the G18G status config link
+  word/pointer by access, for 26B123 after G18G_26B123_STATUS_CONFIG_BANDS.
+  Every 26A428 scalar field of both objects below the last band must move
+  onto a 26B123 field of the same size, which proves the band tables.
 
 - `gpu-image-check.py`: `drivers/gpu/drm/asahi/gpu-fw-images.json` (per
   firmware build, GPU image, role and silicon revision member, the loaded

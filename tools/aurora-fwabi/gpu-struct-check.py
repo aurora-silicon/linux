@@ -29,8 +29,8 @@ encoders must be in WRITES or NOT_BUILT, so a new driver write cannot go
 unchecked. --list also prints the fields the builder writes that the driver
 does not.
 
-The hardware-data object, region C, the primary status B and the G18G policy
-block (facts 'hw_objects': direct stores, register-indexed array starts, the
+The hardware-data object, region C, the primary status B, the G18G status
+config and policy block (facts 'hw_objects': direct stores, register-indexed array starts, the
 offsets the builder hands to a callee that fills them, and for status B every
 load and store the driver makes) are checked per profile from HW:
 
@@ -51,11 +51,14 @@ load and store the driver makes) are checked per profile from HW:
 Every constant an encoder in HW_ENCODERS passes as the offset of a
 put_u16/put_u32/put_u64 into its object must appear in HW.
 
-BANDS: the driver encodes the 26B123 policy block at 26A428 offsets and moves
-it with G18G_26B123_POLICY_BANDS. HW offsets for 26B123 are moved through the
-bands before the check, and every 26A428 builder field below the last band's
-end must move onto a 26B123 builder field of the same size (fields past the
-last band are listed by --list).
+BANDS: the driver encodes the 26B123 policy block and status config at 26A428
+offsets and moves them with G18G_26B123_POLICY_BANDS and
+G18G_26B123_STATUS_CONFIG_BANDS. HW offsets for 26B123 are moved through the
+bands before the check, and every 26A428 scalar builder field (up to 8 bytes)
+below the last band's end must move onto a 26B123 builder field of the same
+size. 16-byte vector stores are block clears and copies whose split the
+compiler chooses, so they are not compared. Fields past the last band are
+listed by --list.
 
 Usage: tools/aurora-fwabi/gpu-struct-check.py [--facts JSON] [--source FILE] [--list]
 """
@@ -184,12 +187,15 @@ HW = [
     ('status_b', ('G18G_26A428_STATUS_B_RECOVERY_COMMAND',), 4, 'access', G18G),
     ('status_b', ('G18G_26A428_STATUS_B_RECOVERY_REASON',), 4, 'access', G18G),
     ('status_b', ('G18G_26A428_STATUS_B_RECOVERY_DETAIL',), 8, 'access', G18G),
+    ('status_config', ('G18G_26A428_STATUS_CONFIG_LINK_WORD',), 4, 'access', G18G),
+    ('status_config', ('G18G_26A428_STATUS_CONFIG_LINK_PTR',), 8, 'access', G18G),
     ('policy', ('G18G_26A428_POLICY_STATE_PTR',), 8, 'field', G18G),
     ('policy', ('G18G_26A428_POLICY_AON_PTD_PTR',), 8, 'field', G18G),
     ('policy', ('G18G_26A428_POLICY_BOOT_TIMESTAMP',), 8, 'field', G18G),
 ]
 # (object, profile): (band table, profile whose offsets the driver encodes at).
-BANDS = {('policy', 'J873G18G26B123'): ('G18G_26B123_POLICY_BANDS', 'J873G18G26A428')}
+BANDS = {('policy', 'J873G18G26B123'): ('G18G_26B123_POLICY_BANDS', 'J873G18G26A428'),
+         ('status_config', 'J873G18G26B123'): ('G18G_26B123_STATUS_CONFIG_BANDS', 'J873G18G26A428')}
 # The generated-inventory view: (file under drivers/gpu/drm/asahi, symbol) this check proves.
 BINDINGS = sorted({('g18/fw/initdata.rs', w[1]) for w in WRITES + UNWRITTEN} |
                   {('g18/fw/initdata.rs', s[1]) for s in SIZES} |
@@ -285,6 +291,8 @@ def check_hw(text, facts, c, errs, notes):
         to = {(int(a, 16), z) for a, z in by[prof]['hw_objects'][o]['fields']}
         last = max(b for _, b, _ in tables[(o, prof)])
         for f, z in frm:
+            if z > 8:
+                continue
             r = relocate(tables[(o, prof)], f)
             if f >= last:
                 notes.append(f'{o} {src} {f:#x}/{z} lies past the last {name} band ({last:#x})')
@@ -420,7 +428,7 @@ def main():
     nb = sum(1 for h in HW if h[3] == 'not_built')
     print(f'PASS: {len(WRITES)} driver writes, {len(UNWRITTEN)} zero field and {len(SIZES)} root sizes match the '
           f'builder fields of {", ".join(profs)}; {len(NOT_BUILT)} writes not built directly (reasons listed); '
-          f'hardware data, region C, status B, policy: {len(HW) - nb} offsets bound, {nb} not built (reasons listed)')
+          f'hardware data, region C, status B, status config, policy: {len(HW) - nb} offsets bound, {nb} not built (reasons listed)')
     return 0
 
 

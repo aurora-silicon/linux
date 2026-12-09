@@ -16,7 +16,8 @@ chip-id field, a dropped callee-filled range (G18G relative ladder A), a
 facts store into the zero firmware-state word, a dropped region C counter
 field, a moved G18G perf offset and a new unclassified hardware-data write
 must each fail. Status B and policy: a dropped status B access, a moved
-recovery word and a wrong 26B123 policy band delta must each fail.
+recovery word, a wrong 26B123 policy band delta and a wrong 26B123 status
+config band delta must each fail.
 
 Usage: tools/aurora-fwabi/gpu-struct-check-tests.py [--mutation NAME]
 """
@@ -76,6 +77,8 @@ DRIVER_MUTATIONS = {
     'hand-status-offset': lambda t: sub_const(t, 'G18G_26A428_STATUS_B_RECOVERY_HOST', '0x4af4'),
     'hand-band': lambda t: t.replace('band(0x2fb4, 0x6da0, 0x18, Evidence::KextProven)',
                                      'band(0x2fb4, 0x6da0, 0x10, Evidence::KextProven)', 1),
+    'hand-status-config-band': lambda t: t.replace('band(0x5b4, 0x6d0, 8, Evidence::KextProven)',
+                                                   'band(0x5b4, 0x6d0, 4, Evidence::KextProven)', 1),
     'hand-hw-offset': lambda t: sub_const(t, 'G18G_26A428_HW_PERF_SCALE', '0x1966'),
     'hand-hw-new-write': lambda t: t.replace('    put_u32(out, HW_CHIP_ID_OFFSET, HW_CHIP_ID_T8140);\n',
                                              '    put_u32(out, HW_CHIP_ID_OFFSET, HW_CHIP_ID_T8140);\n'
@@ -122,6 +125,8 @@ def main():
     assert all('access' in b['hw_objects']['status_b'] for b in facts['builds']), 'status B access facts'
     assert ('g18/fw/initdata.rs', 'G18G_26A428_STATUS_B_RECOVERY_EPOCH') in chk.BINDINGS
     assert chk.bands(text, 'G18G_26B123_POLICY_BANDS'), 'the 26B123 policy bands parse'
+    assert chk.bands(text, 'G18G_26B123_STATUS_CONFIG_BANDS'), 'the 26B123 status config bands parse'
+    assert ('g18/fw/initdata.rs', 'G18G_26A428_STATUS_CONFIG_LINK_PTR') in chk.BINDINGS
     print(f'PASS: {len(writes)} classified encoder writes; {len(chk.BINDINGS)} G17P/G18G layout constants bound')
     return 0
 
