@@ -857,6 +857,10 @@
 /* The camera. The loader sets the platform ID from the ADT isp0 sensor-type (0x76). */
 #include "t6050-isp.dtsi"
 
+&isp0 {
+	/delete-property/ apple,camera-indicator;
+};
+
 /*
  * The left-back port (ATC0): USB 2/3, hpm0, the USB4/Thunderbolt router and its PCIe and DP
  * tunnels, as on the K boards. The J716s ADT has hpm0, atc-phy0, usb-drd0, acio0, acio-cpu0,
@@ -1016,3 +1020,5 @@
 &aop_accel {
 	label = "accel-base";
 };
+
+#include "macbook-pro-16-lcd-camera-cutout.dtsi"

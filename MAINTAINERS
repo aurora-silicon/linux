@@ -2057,6 +2057,7 @@ M:	Janne Grunau <j@jannau.net>
 L:	dri-devel@lists.freedesktop.org
 S:	Maintained
 T:	git git://anongit.freedesktop.org/drm/drm-misc
+F:	Documentation/ABI/testing/sysfs-class-drm-apple-cutout
 F:	Documentation/ABI/testing/sysfs-driver-apple-dcp
 F:	Documentation/devicetree/bindings/display/apple,dcp-typec-routes.yaml
 F:	Documentation/gpu/apple-dcp-*.rst
@@ -2728,6 +2729,7 @@ F:	Documentation/devicetree/bindings/dma/apple,sio.yaml
 F:	Documentation/devicetree/bindings/sound/apple,*
 F:	Documentation/devicetree/bindings/sound/cirrus,cs42l84.yaml
 F:	Documentation/devicetree/bindings/sound/trivial-codec.yaml
+F:	Documentation/sound/soc/apple-microphones.rst
 F:	drivers/dma/apple-sio-msg-test.c
 F:	drivers/dma/apple-sio-probe-test.c
 F:	drivers/dma/apple-sio-probe-test.dtso

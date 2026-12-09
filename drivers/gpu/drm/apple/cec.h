@@ -86,4 +86,17 @@ static inline void dcp_cec_service_teardown(struct apple_epic_service *service)
 	.teardown = dcp_cec_service_teardown, \
 }
 
+/*
+ * Shared classic EPIC service entry for "DCPDPCECInterface"
+ * ("dcpav-cec-interface-epic", unit 0) on endpoint 0x29 (AV_ENDPOINT).
+ */
+#define DCP_CEC_CLASSIC_SERVICE_OPS { \
+	.name = "DCPDPCECInterface", \
+	.reusable = true, \
+	.singleton = true, \
+	.init = dcp_cec_service_init, \
+	.report = dcp_cec_service_report, \
+	.teardown = dcp_cec_service_teardown, \
+}
+
 #endif /* __APPLE_DCP_CEC_H__ */

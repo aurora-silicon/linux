@@ -177,6 +177,7 @@ static void apple_jpeg_layout_test(struct kunit *test)
 	const struct apple_jpeg_reg_layout *legacy = apple_jpeg_t6000.layout;
 
 	KUNIT_EXPECT_PTR_EQ(test, apple_jpeg_t8112.layout, wide);
+	KUNIT_EXPECT_PTR_EQ(test, apple_jpeg_t6020.layout, wide);
 	KUNIT_EXPECT_PTR_EQ(test, apple_jpeg_t6041.layout, wide);
 	KUNIT_EXPECT_PTR_EQ(test, apple_jpeg_t8122.layout, wide);
 	KUNIT_EXPECT_PTR_NE(test, legacy, wide);
@@ -228,6 +229,7 @@ static void apple_jpeg_layout_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_jpeg_t8140.int_done_mask, BIT(31));
 	KUNIT_EXPECT_EQ(test, apple_jpeg_t6050.int_done_mask, BIT(31));
 	KUNIT_EXPECT_EQ(test, apple_jpeg_t8112.int_done_mask, BIT(31) | BIT(30));
+	KUNIT_EXPECT_EQ(test, apple_jpeg_t6020.int_done_mask, BIT(31) | BIT(30));
 	KUNIT_EXPECT_EQ(test, apple_jpeg_t8122.int_done_mask, BIT(31) | BIT(30));
 	KUNIT_EXPECT_EQ(test, apple_jpeg_t6000.int_done_mask, BIT(31));
 }
@@ -384,9 +386,9 @@ static void apple_jpeg_older_hwrev_test(struct kunit *test)
 	const struct apple_jpeg_variant *variants[] = {
 		&apple_jpeg_t6000, &apple_jpeg_t6041, &apple_jpeg_t6050,
 		&apple_jpeg_t8112, &apple_jpeg_t8140,
-		&apple_jpeg_t8122,
+		&apple_jpeg_t8122, &apple_jpeg_t6020,
 	};
-	const u32 raw[] = { 0x0d1013, 0x101008, 0x111010, 0x0e0008, 0x110000, 0x0f0008 };
+	const u32 raw[] = { 0x0d1013, 0x101008, 0x111010, 0x0e0008, 0x110000, 0x0f0008, 0x0e0010 };
 
 	for (unsigned int i = 0; i < ARRAY_SIZE(variants); i++) {
 		KUNIT_EXPECT_EQ(test, variants[i]->hwrev_mask, 0xffff0fff);
@@ -922,6 +924,8 @@ static void apple_jpeg_decode_reject_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, apple_jpeg_can_decode(&apple_jpeg_t8122, AJ_SUBSAMPLING_422,
 						      AJ_SUBSAMPLING_420));
 	KUNIT_EXPECT_TRUE(test, apple_jpeg_can_decode(&apple_jpeg_t8112, AJ_SUBSAMPLING_420,
+						      AJ_SUBSAMPLING_420));
+	KUNIT_EXPECT_TRUE(test, apple_jpeg_can_decode(&apple_jpeg_t6020, AJ_SUBSAMPLING_420,
 						      AJ_SUBSAMPLING_420));
 	KUNIT_EXPECT_TRUE(test, apple_jpeg_can_decode(&apple_jpeg_t6000, AJ_SUBSAMPLING_420,
 						      AJ_SUBSAMPLING_420));

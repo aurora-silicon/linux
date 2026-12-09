@@ -38,8 +38,6 @@
 #define AVE_H264_HIGH 6
 #define AVE_HEVC_MAIN 1
 #define AVE_HEVC_MAIN_10 2
-/* QpBdOffset: 10-bit HEVC lets the QP go 12 below the 8-bit range. */
-#define AVE_QP_BD_OFFSET_10 12
 
 #define AVE_META_PARAMS 0xb2a4
 #define AVE_META_SCAN_FROM 0x200
@@ -229,7 +227,6 @@ void ave_sess_fill_vui(const struct ave_ctx *ctx, struct ave_params *p)
 	p->vui_color = p->vui_primaries != 2 || p->vui_transfer != 2 ||
 		       p->vui_matrix != 2 || p->vui_full_range;
 }
-
 static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 {
 	const struct ave_fw_layout *layout = ctx->ave->layout;
@@ -293,12 +290,10 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 				     p->sample_bytes == 2 ? "10-bit P010" : "8-bit NV12");
 		return -EINVAL;
 	}
-	if (ctx->ave->layout->kind == AVE_LAYOUT_6070 && p->sample_bytes != 1)
-		return -EOPNOTSUPP;
 	/*
-	 * The 6070 path supports 8-bit H.264 and HEVC Main, including one B per
-	 * P, with frame widths in whole macroblocks. Wider-than-coded widths are
-	 * not yet supported.
+	 * The 6070 path supports 8-bit H.264 and HEVC Main/Main 10, including
+	 * one B per P, with frame widths in whole macroblocks. Wider-than-coded
+	 * widths are not yet supported.
 	 */
 	if (ctx->ave->layout->kind == AVE_LAYOUT_6070 && p->width % 16)
 		return -EOPNOTSUPP;
@@ -596,9 +591,7 @@ static int ave_sess_alloc(struct ave_dev *ave, struct ave_session *sess)
 		for (unsigned int i = 0; i < entropy_tiles; i++) {
 			ave_req(r, &n, &sess->tile[set][i], tile, 0, nomap);
 			ave_req(r, &n, &sess->tile_aux[set][i],
-				fw6070 ? ave_6070_entropy_aux_size(w, h, hevc) :
-					 ALIGN(h, 128), 0,
-				nomap);
+				fw6070 ? tile : ALIGN(h, 128), 0, nomap);
 		}
 	if (hevc)
 		for (unsigned int i = 0; i < 2; i++)

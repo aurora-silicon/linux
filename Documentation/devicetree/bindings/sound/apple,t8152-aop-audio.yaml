@@ -75,6 +75,13 @@ properties:
   '#sound-dai-cells':
     const: 1
 
+  apple,hpai-indicator:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Internal display controller that confirms the kernel-owned indicator
+      before the microphone array begins capture. Without it the array
+      captures without a display indicator.
+
   apple,chassis-name:
     $ref: /schemas/types.yaml#/definitions/string
     description: Board name used for the microphone card identity.

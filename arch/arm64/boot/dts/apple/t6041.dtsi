@@ -1066,6 +1066,14 @@
 	status = "okay";
 };
 
+&ps_uart0 {
+	status = "okay";
+};
+
+&serial0 {
+	power-domains = <&ps_uart0>;
+};
+
 &ps_dpa_p {
 	status = "okay";
 };

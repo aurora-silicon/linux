@@ -4358,6 +4358,12 @@ static const struct apple_nvme_hw apple_nvme_t8152_hw = {
 	.secure_reg_layout = true,
 	.shutdown_notify = true,
 	.max_queue_depth = 64,
+	/* Derived from T8142; opt-in via nvme_apple.sleep_untested=1 until verified live. */
+	.sleep_traced = true,
+	.sleep_untested = true,
+	.sleep_epmap_last_mask = BIT(0),
+	.sleep_flush_max_nsid = 1,
+	.sleep_shn = NVME_CC_SHN_MASK,
 };
 
 static const struct of_device_id apple_nvme_of_match[] = {

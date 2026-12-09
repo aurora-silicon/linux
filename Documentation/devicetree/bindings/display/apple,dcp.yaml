@@ -475,6 +475,28 @@ properties:
     $ref: /schemas/types.yaml#/definitions/uint32
     description: Height in pixels reserved for the display notch.
 
+  apple,panel-camera-above-active-area:
+    type: boolean
+    description:
+      The built-in camera opening is in the bezel above the active panel
+      area, which has no cutout.
+
+  apple,panel-cutout:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description:
+      Native panel geometry and the outline of the camera housing, in pixels
+      measured from the upper left of the full panel. A housing attached to
+      the top edge has y and top radius set to zero.
+    items:
+      - description: Native panel width
+      - description: Native panel height including the notch rows
+      - description: Cutout left edge
+      - description: Cutout top edge
+      - description: Cutout width
+      - description: Cutout height
+      - description: Radius of the top corners
+      - description: Radius of the bottom corners
+
   apple,pmc-interface:
     $ref: /schemas/types.yaml#/definitions/phandle
     description:
