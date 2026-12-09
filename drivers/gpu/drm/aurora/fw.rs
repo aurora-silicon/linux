@@ -741,7 +741,7 @@ extern "C" fn classic_recovery_work_cb(ctx: *mut c_void) {
     if ctx.is_null() {
         return;
     }
-    // SAFETY: `ctx` is `&Firmware` and `shutdown()` cancels this work before `Firmware` drops.
+    // SAFETY: `ctx` is `&Firmware` and `shutdown()` disables this work before `Firmware` drops.
     let fw = unsafe { &*(ctx.cast::<Firmware>()) };
     fw.run_classic_recovery();
 }
@@ -752,7 +752,7 @@ extern "C" fn sksm_event_work_cb(ctx: *mut c_void) {
     if ctx.is_null() {
         return;
     }
-    // SAFETY: `ctx` is `&Firmware` and `shutdown()` cancels this work before `Firmware` drops.
+    // SAFETY: `ctx` is `&Firmware` and `shutdown()` disables this work before `Firmware` drops.
     let fw = unsafe { &*(ctx.cast::<Firmware>()) };
     fw.run_sksm_tvb_grow();
     fw.reclaim_quarantined_sksm();
@@ -5306,8 +5306,13 @@ impl Firmware {
          * an event handler that already loaded a pointer never queues freed work. */
         let work =
             self.classic_recovery_work.swap(0, Ordering::AcqRel) as usize as *mut shim::WorkCtx;
-        let tvb_work =
+        let event_work =
             self.sksm_event_work.swap(0, Ordering::AcqRel) as usize as *mut shim::WorkCtx;
+        /* A recovery or SKSM event work item still running finishes now, before anything below
+         * tears down what it uses (the RTKit handles, the rings); an IRQ that loaded a pointer
+         * before the swap can no longer queue it. Only the kfree waits for the end. */
+        shim::work_disable(work);
+        shim::work_disable(event_work);
         /* A queue dropped later may arm the shrink again; it then finds `shutdown_done` set.
          * `Firmware`'s drop frees the work item. */
         shim::delayed_work_cancel(self.sksm_shrink_work());
@@ -5506,7 +5511,7 @@ impl Firmware {
         }
         let _ = self.classic_comp_pool.lock().take();
         shim::work_destroy(work);
-        shim::work_destroy(tvb_work);
+        shim::work_destroy(event_work);
     }
 }
 

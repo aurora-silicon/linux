@@ -97,6 +97,7 @@ extern "C" {
         ctx: *mut c_void,
     ) -> *mut WorkCtx;
     fn aurora_shim_work_queue(work_ctx: *mut WorkCtx) -> bool;
+    fn aurora_shim_work_disable(work_ctx: *mut WorkCtx);
     fn aurora_shim_work_destroy(work_ctx: *mut WorkCtx);
     fn aurora_shim_delayed_work_alloc(
         fn_cb: unsafe extern "C" fn(*mut c_void),
@@ -476,6 +477,16 @@ pub(crate) fn work_queue(work_ctx: *mut WorkCtx) -> bool {
     }
     // SAFETY: `work_ctx` was returned by `work_alloc` and not yet destroyed.
     unsafe { aurora_shim_work_queue(work_ctx) }
+}
+
+/// Wait for a running `work_ctx` to finish and refuse every later `work_queue` (an IRQ that
+/// loaded the pointer earlier) until `work_destroy`. Sleeps.
+#[inline]
+pub(crate) fn work_disable(work_ctx: *mut WorkCtx) {
+    if !work_ctx.is_null() {
+        // SAFETY: `work_ctx` was returned by `work_alloc` and not yet destroyed.
+        unsafe { aurora_shim_work_disable(work_ctx) };
+    }
 }
 
 #[inline]

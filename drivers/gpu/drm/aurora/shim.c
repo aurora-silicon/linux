@@ -86,6 +86,7 @@ void *aurora_shim_fw_alloc_wc(struct device *dev, size_t size, u64 *pages_out,
 void aurora_shim_fw_free(void *handle);
 void *aurora_shim_work_alloc(void (*fn)(void *), void *ctx);
 bool aurora_shim_work_queue(void *work_ctx);
+void aurora_shim_work_disable(void *work_ctx);
 void aurora_shim_work_destroy(void *work_ctx);
 void *aurora_shim_delayed_work_alloc(void (*fn)(void *), void *ctx);
 bool aurora_shim_delayed_work_arm(void *dwork_ctx, unsigned int delay_ms);
@@ -714,6 +715,14 @@ bool aurora_shim_work_queue(void *work_ctx)
 	if (!item)
 		return false;
 	return schedule_work(&item->work);
+}
+
+void aurora_shim_work_disable(void *work_ctx)
+{
+	struct aurora_work_ctx *item = work_ctx;
+
+	if (item)
+		disable_work_sync(&item->work);
 }
 
 void aurora_shim_work_destroy(void *work_ctx)
