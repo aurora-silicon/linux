@@ -144,8 +144,6 @@ AURA_NO_IMAGE = {
     'V13_6_1': 'security update, OTA only; Apple no longer offers the OTA',
     'V14_7': 'OTA only (23H124) and its iBoot image is encrypted',
     'V14_8_3': 'OTA only (23J220) and its iBoot image is encrypted',
-    'V26_7': 'security update, OTA only; Apple no longer offers the OTA',
-    'V26_7_1': 'security update, OTA only; Apple no longer offers the OTA',
 }
 AURA_GATE_FOLD = ('a version gate in aura (switch case, comparison or a profile\'s admitted release): behaviour '
                   'chosen per release; the release it names is')
