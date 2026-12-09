@@ -155,6 +155,8 @@ pub(crate) struct Flight {
     pub(crate) count: usize,
     pub(crate) computes: u32,
     pub(crate) renders: u32,
+    /// Mesh output held with the pass claims through FS retirement.
+    pub(crate) mesh_output: bool,
     /// Compute: final FW stamp, ring end (exclusive) and ring position before the prefix.
     pub(crate) target: u32,
     pub(crate) head: u32,
@@ -191,6 +193,7 @@ impl Flight {
             count: 0,
             computes: 0,
             renders: 0,
+            mesh_output: false,
             target: 0,
             head: 0,
             c_start: 0,
@@ -945,6 +948,13 @@ impl Firmware {
         if self.recovery.reinit || self.recovery.fs_resync {
             mixed = false;
         }
+        let posted = if self.recovery.reinit {
+            self.pools.ledger.initial
+        } else {
+            self.pools.ledger.posted
+        };
+        let mesh_floor = self.pools.mesh_floor();
+        let mut prime_mesh = false;
         while end < count {
             let cmd = command(job, end).ok_or(EINVAL)?;
             let render = matches!(cmd, Command::Render(_));
@@ -973,16 +983,27 @@ impl Firmware {
                     if renders != 0 && (self.recovery.reinit || self.engine.draw == 0) {
                         break;
                     }
+                    let needs_floor = r.mesh_output && posted < mesh_floor;
+                    // Drain live flights and split before this render. Its InitBM
+                    // must run alone, even if a compute precedes it in the job.
+                    if needs_floor && (overlap || end != i) {
+                        break;
+                    }
                     let geo = Geometry::new(&r.cmd, 0);
                     let Some(k) = self.slots.pick_pass(&geo, f.claims.pass_mask) else {
                         break;
                     };
                     f.claims.pass_mask |= 1 << k;
                     f.claims.pass[renders as usize] = k as u32;
+                    f.mesh_output |= r.mesh_output;
+                    prime_mesh = needs_floor;
                     renders += 1;
                 }
             }
             end += 1;
+            if prime_mesh {
+                break;
+            }
         }
         if end == i {
             // Idle: every slot is free.
@@ -1041,9 +1062,12 @@ impl Firmware {
             // After a recovered render abort the allocator state is not trusted. The priming
             // prefix (also the first after boot) retires before anything is published behind
             // it.
+            // Latch reinit until publication succeeds. A preparation error
+            // must retry InitBM before any render uses the rewritten lists.
+            self.recovery.reinit |= prime_mesh;
             rebuild = self.recovery.reinit || self.engine.draw == 0;
             if self.recovery.reinit {
-                self.init_render_pools(true)?;
+                self.init_render_pools(true, f.mesh_output)?;
                 dev_info!(
                     self.graph.dev.as_ref(),
                     "G15: render allocators re-initialized; InitBM at draw {}\n",

@@ -91,6 +91,7 @@ pub(crate) struct Queue {
     vm: Arc<VmState>,
     shared: Arc<Shared>,
     timeline: Arc<Timeline>,
+    mesh_supported: bool,
     // Last field: all preceding fields (especially scheduler) drop before capacity returns.
     _credit: QueueCredit,
 }
@@ -153,6 +154,7 @@ impl Queue {
             vm: vm_state,
             shared: gpu.shared.clone(),
             timeline,
+            mesh_supported: crate::g15::wire::supports_mesh_output(gpu.cfg.chip_id),
             _credit: credit,
         })
     }
@@ -169,7 +171,8 @@ impl Queue {
         if sync_count > command::MAX_SYNCS {
             return Err(EINVAL);
         }
-        command::check_stream(bytes, params::early_tiling())?;
+        let render_flags = command::render_flags(params::early_tiling(), self.mesh_supported);
+        command::check_stream(bytes, render_flags)?;
         if self.shared.crashed.load(Ordering::Acquire) {
             return Err(EIO);
         }
@@ -179,10 +182,13 @@ impl Queue {
         let prepared = command::prepare(bytes, self.accepted, objects)?;
         // The job reference first, so that the mappings checked below stay retained.
         let guard = self.vm.vm.retain_first_job()?;
-        let submission = prepared.validate(&command::Context {
-            vm: &self.vm.vm,
-            usc_base: self.state.usc_base,
-        })?;
+        let submission = prepared.validate(
+            &command::Context {
+                vm: &self.vm.vm,
+                usc_base: self.state.usc_base,
+            },
+            render_flags,
+        )?;
         let mut inputs = KVec::with_capacity(syncs.inputs().len(), GFP_KERNEL)?;
         for sync in syncs.inputs() {
             if let Some(fence) = &sync.fence {

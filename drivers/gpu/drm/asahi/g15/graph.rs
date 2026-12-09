@@ -410,7 +410,7 @@ impl Firmware {
         self.slots.init()?;
         super::engine::wmb();
         self.graph.render.init()?;
-        self.init_render_pools(false)?;
+        self.init_render_pools(false, false)?;
         // New firmware and context-0 translations before any reference.
         super::uat::tlbi_all();
         dev_info!(
