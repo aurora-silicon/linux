@@ -6,7 +6,9 @@ Control: every binding of tools/aurora-fwabi/sleep-dt-check.py finds its list
 and its PMGR instance and they are equal. Mutations run the check on a copy
 of the files with one change and must fail: a word dropped from a list, a
 power-controller added to the dtsi, a list word repeated, and two words
-joined into one expression (the list must hold integer literals only).
+joined into one expression (the list must hold integer literals only), a
+power-controller with a child node, and a node whose reg was renamed (every
+power-controller must give a plain top-level reg).
 
 Usage: tools/aurora-fwabi/sleep-dt-check-tests.py [--mutation NAME]
 """
@@ -43,8 +45,17 @@ def add_node(t):
     return t.replace('&pmgr {', '&pmgr {\n\tps_fwabi_test: power-controller@4ff8 {\n\t\treg = <0x4ff8 4>;\n\t};', 1)
 
 
+def child_node(t):
+    return t.replace('&pmgr {', '&pmgr {\n\tps_fwabi_test: power-controller@4ff8 {\n\t\treg = <0x4ff8 4>;\n'
+                     '\t\tsub {\n\t\t\tx;\n\t\t};\n\t};', 1)
+
+
+def renamed_reg(t):
+    return re.sub(r'(power-controller@100 \{[^{}]*?)\breg = ', r'\1vendor,saved-reg = ', t, count=1)
+
+
 MUTATIONS = {'drop-word': (H, drop_word), 'repeat-word': (H, repeat_word), 'expression': (H, expression),
-             'add-node': (D, add_node)}
+             'add-node': (D, add_node), 'child-node': (D, child_node), 'renamed-reg': (D, renamed_reg)}
 
 
 def main():

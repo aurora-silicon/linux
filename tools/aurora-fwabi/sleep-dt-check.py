@@ -49,13 +49,47 @@ def array(text, name):
     return [int(x.rstrip('uU'), 0) for x in items]
 
 
+def block(text, start):
+    """The text between the '{' at start and its matching '}'."""
+    depth = 0
+    for i in range(start, len(text)):
+        if text[i] == '{':
+            depth += 1
+        elif text[i] == '}':
+            depth -= 1
+            if depth == 0:
+                return text[start + 1:i]
+    raise ValueError('unbalanced braces')
+
+
+def top_level(body):
+    """A node body without its child nodes."""
+    out, depth = [], 0
+    for c in body:
+        if c == '{':
+            depth += 1
+        elif c == '}':
+            depth -= 1
+        elif depth == 0:
+            out.append(c)
+    return ''.join(out)
+
+
 def instances(text):
-    """PMGR instance label -> power-controller reg offsets, from the &label { ... }; blocks of a pmgr dtsi."""
+    """PMGR instance label -> power-controller reg offsets, from the &label { ... }; blocks of a pmgr dtsi.
+
+    Every power-controller@ in a block must give its offset: a node without a plain top-level
+    <offset size> reg, or with a unit address that is not its offset, is an error."""
+    text = strip_comments(text)
     out = {}
-    for m in re.finditer(r'^&(\w+)\s*\{(.*?)^\};', strip_comments(text), re.S | re.M):
+    for m in re.finditer(r'^&(\w+)\s*\{', text, re.M):
+        body = block(text, m.end() - 1)
         offs = out.setdefault(m[1], [])
-        for n in re.finditer(r'power-controller@([0-9a-fA-F]+)\s*\{([^{}]*)\}', m[2]):
-            r = re.search(r'\breg\s*=\s*<\s*(0x[0-9a-fA-F]+|\d+)\s+(0x[0-9a-fA-F]+|\d+)\s*>\s*;', n[2])
+        for n in re.finditer(r'power-controller@([0-9a-fA-F]+)\s*', body):
+            if body[n.end():n.end() + 1] != '{':
+                raise ValueError(f'power-controller@{n[1]}: no node body')
+            props = top_level(block(body, n.end()))
+            r = re.search(r'(?:^|[;\s])reg\s*=\s*<\s*(0x[0-9a-fA-F]+|\d+)\s+(0x[0-9a-fA-F]+|\d+)\s*>\s*;', props)
             if not r:
                 raise ValueError(f'power-controller@{n[1]}: no plain <offset size> reg')
             unit, reg = int(n[1], 16), int(r[1], 0)

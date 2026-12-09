@@ -1187,6 +1187,8 @@ SUITES = [
     ('fwabi-sleep-dt-repeat-word', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py', '--mutation', 'repeat-word'], KILL),
     ('fwabi-sleep-dt-expression', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py', '--mutation', 'expression'], KILL),
     ('fwabi-sleep-dt-add-node', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py', '--mutation', 'add-node'], KILL),
+    ('fwabi-sleep-dt-child-node', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py', '--mutation', 'child-node'], KILL),
+    ('fwabi-sleep-dt-renamed-reg', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py', '--mutation', 'renamed-reg'], KILL),
     ('fwabi-facts-update', FWABI, ['python3', '-I', '-B', 'facts-update-tests.py']),
     ('fwabi-facts-update-overwrite', FWABI, ['python3', '-I', '-B', 'facts-update-tests.py', '--mutation', 'overwrite'], KILL),
     ('fwabi-facts-update-duplicate', FWABI, ['python3', '-I', '-B', 'facts-update-tests.py', '--mutation', 'duplicate'], KILL),
