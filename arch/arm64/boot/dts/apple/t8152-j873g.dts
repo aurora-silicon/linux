@@ -755,10 +755,52 @@
 		power-domains = <&ps_avd>;
 		apple,dvfs = <0x41 2>;
 	};
+
+	/*
+	 * Both JPEG engines share soc-device record 22 (0x16), DVFS ordinal 12
+	 * -> SOC-DEV-DVFS entry 0x43 (0x37 + 12).
+	 */
+	pmp_report_jpg: report@16 {
+		compatible = "apple,t8152-pmp-v2-report-entry",
+			     "apple,t8140-pmp-v2-report-entry";
+		reg = <0x16>;
+		label = "pmp-jpg";
+		#power-domain-cells = <0>;
+		apple,dvfs = <0x43 2>;
+	};
+
+	/*
+	 * ProRes (SCODEC) is soc-device record 23 (0x17), DVFS ordinal 13 ->
+	 * SOC-DEV-DVFS entry 0x44 (0x37 + 13).
+	 */
+	pmp_report_prores: report@17 {
+		compatible = "apple,t8152-pmp-v2-report-entry",
+			     "apple,t8140-pmp-v2-report-entry";
+		reg = <0x17>;
+		label = "pmp-prores";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_scodec>;
+		apple,dvfs = <0x44 2>;
+	};
 };
 
 &avd {
 	power-domains = <&ps_avd>, <&pmp_report_avd>;
+	power-domain-names = "core", "perf";
+};
+
+&jpeg0 {
+	power-domains = <&ps_jpg0>, <&pmp_report_jpg>;
+	power-domain-names = "core", "perf";
+};
+
+&jpeg1 {
+	power-domains = <&ps_jpg1>, <&pmp_report_jpg>;
+	power-domain-names = "core", "perf";
+};
+
+&apr {
+	power-domains = <&ps_scodec>, <&pmp_report_prores>;
 	power-domain-names = "core", "perf";
 };
 
