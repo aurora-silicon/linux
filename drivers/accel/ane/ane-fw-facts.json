@@ -85,7 +85,14 @@
      "0x20"
     ]
    ],
-   "code_pin": "9966bec952431c88dd4aca12ee4d72917c4905f3563e6f740670db39e7fe822b"
+   "code_pin": "9966bec952431c88dd4aca12ee4d72917c4905f3563e6f740670db39e7fe822b",
+   "alt": {
+    "build": "26b7124",
+    "also": [
+     "26B7131"
+    ],
+    "code_pin": "a30bf780b6759b43f5fd628d07340c4bfa753ed2ce3b192603241696d03ffad7"
+   }
   }
  ]
 }
