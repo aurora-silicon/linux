@@ -1716,6 +1716,17 @@
   },
   {
    "builds": [
+    "26B123",
+    "26B131"
+   ],
+   "file": "drivers/gpu/drm/asahi/hw/t6041.rs",
+   "kind": "gpu-sha256",
+   "name": "Apple GFX 26B123 for T6041 (build b000, iBoot-filled ranges zeroed)",
+   "value": "9a560613a5c74d8f0a54da43ce5e0689681d76be4118b3de5912c3554d9bed6f",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
     "26B123"
    ],
    "file": "drivers/gpu/drm/asahi/hw/t6041.rs",
