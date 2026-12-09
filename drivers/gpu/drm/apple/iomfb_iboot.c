@@ -29,7 +29,9 @@
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/soc/apple/chosen.h>
+#include <linux/soc/apple/dart.h>
 #include <linux/soc/apple/rtkit.h>
+#include <linux/suspend.h>
 #include <linux/vmalloc.h>
 
 #include <drm/clients/drm_client_setup.h>
@@ -207,21 +209,31 @@ static int dcp_iboot_check_wake(struct apple_dcp *dcp)
 	struct resource *res;
 	void __iomem *psd, *coproc;
 
-	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "coproc-psd");
-	if (!res)
-		return -EINVAL;
-	psd = devm_ioremap(dcp->dev, res->start, resource_size(res));
-	if (!psd)
-		return -ENOMEM;
+	psd = dcp->iboot ? dcp->iboot->coproc_psd : NULL;
+	if (!psd) {
+		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "coproc-psd");
+		if (!res)
+			return -EINVAL;
+		psd = devm_ioremap(dcp->dev, res->start, resource_size(res));
+		if (!psd)
+			return -ENOMEM;
+		if (dcp->iboot)
+			dcp->iboot->coproc_psd = psd;
+	}
 	/* A read from the coprocessor while gated hangs the machine. */
 	if (readl(psd + 0x80) & 7)
 		return -ENODEV;
-	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "coproc");
-	if (!res)
-		return -EINVAL;
-	coproc = devm_ioremap(dcp->dev, res->start, resource_size(res));
-	if (!coproc)
-		return -ENOMEM;
+	coproc = dcp->iboot ? dcp->iboot->coproc : NULL;
+	if (!coproc) {
+		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "coproc");
+		if (!res)
+			return -EINVAL;
+		coproc = devm_ioremap(dcp->dev, res->start, resource_size(res));
+		if (!coproc)
+			return -ENOMEM;
+		if (dcp->iboot)
+			dcp->iboot->coproc = coproc;
+	}
 	dev_info(dcp->dev, "firmware handoff: CPU control %#x status %#x\n",
 		 readl(coproc + DCP_IBOOT_CPU_CONTROL),
 		 readl(coproc + DCP_IBOOT_CPU_STATUS));
@@ -946,6 +958,23 @@ int dcp_iboot_probe(struct apple_dcp *dcp)
 			return dev_err_probe(dev, ret, "no shared HDMI port\n");
 	}
 
+	/*
+	 * Map the coprocessor control and PSD windows without reading them:
+	 * deep sleep needs CPU_CONTROL and a PSD power check even when the
+	 * node has no apple,rtkit-wake.
+	 */
+	{
+		struct platform_device *pdev = to_platform_device(dev);
+		struct resource *res;
+
+		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "coproc");
+		if (res)
+			ib->coproc = devm_ioremap(dev, res->start, resource_size(res));
+		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "coproc-psd");
+		if (res)
+			ib->coproc_psd = devm_ioremap(dev, res->start, resource_size(res));
+	}
+
 	WRITE_ONCE(dcp->t8152, disp);
 	WRITE_ONCE(dcp->iboot, ib);
 	ret = dcp_iboot_boot(ib);
@@ -1000,4 +1029,135 @@ void dcp_iboot_remove(struct apple_dcp *dcp)
 		/* Drops the committed state's connector reference. */
 		drm_atomic_helper_shutdown(&ib->drm);
 	}
+}
+
+static void dcp_iboot_darts_dark(struct dcp_iboot *ib, bool dark)
+{
+	struct device_node *nodes[2] = {
+		ib->dcp->dev->of_node,
+		ib->scanout ? ib->scanout->dev.of_node : NULL,
+	};
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(nodes); i++) {
+		struct device_node *dart_np;
+		struct platform_device *pdev;
+
+		if (!nodes[i])
+			continue;
+		dart_np = of_parse_phandle(nodes[i], "iommus", 0);
+		if (!dart_np)
+			continue;
+		pdev = of_find_device_by_node(dart_np);
+		of_node_put(dart_np);
+		if (pdev) {
+			apple_dart_power_dark(&pdev->dev, dark);
+			put_device(&pdev->dev);
+		}
+	}
+}
+
+int dcp_iboot_suspend(struct apple_dcp *dcp)
+{
+	struct dcp_iboot *ib = dcp->iboot;
+	struct t8152_display *disp;
+	void __iomem *ctrl;
+	int ret;
+
+	if (!pm_suspend_via_firmware() || !ib || !ib->coproc ||
+	    IS_ERR_OR_NULL(dcp->rtk)) {
+		dcp->sleep_fw_runs = true;
+		return 0;
+	}
+
+	if (ib->s2r_stopped)
+		return 0;
+
+	disp = &ib->disp;
+	if (ib->drm.mode_config.poll_enabled)
+		drm_kms_helper_poll_disable(&ib->drm);
+	cancel_delayed_work_sync(&ib->av_work);
+	ib->s2r_was_ready = READ_ONCE(ib->ready);
+	dcp_iboot_kms_stop(ib);
+
+	ret = dcp_iboot_wait_audio_dma_idle(dcp);
+	if (ret) {
+		dev_warn(dcp->dev, "iBoot DCP S2R: audio DMA busy (%d)\n", ret);
+		goto err_poll;
+	}
+
+	mutex_lock(&ib->lock);
+	if (ib->powered) {
+		ret = ibootep_set_power(dcp, false);
+		if (ret)
+			dev_warn(dcp->dev, "iBoot DCP S2R: set_power(0) failed: %d\n", ret);
+		else
+			ib->powered = false;
+	}
+	if (disp->phy && disp->phy->deactivate)
+		disp->phy->deactivate(disp);
+	mutex_unlock(&ib->lock);
+
+	usleep_range(5000, 6000);
+	apple_rtkit_poll(dcp->rtk);
+	apple_rtkit_flush_rx(dcp->rtk);
+
+	/* Mark display DARTs dark while the coprocessor still holds power. */
+	dcp_iboot_darts_dark(ib, true);
+
+	ctrl = ib->coproc + DCP_IBOOT_CPU_CONTROL;
+	ret = apple_rtkit_sleep_stop(dcp->rtk, ctrl);
+	dev_info(dcp->dev, "iBoot DCP S2R stop: ret=%d\n", ret);
+	if (ret) {
+		apple_rtkit_sleep_return(dcp->rtk, ctrl);
+		dcp_iboot_darts_dark(ib, false);
+		if (ret > 0)
+			ret = -EBUSY;
+		goto err_poll;
+	}
+
+	ib->s2r_stopped = true;
+	return 0;
+
+err_poll:
+	if (ib->s2r_was_ready)
+		WRITE_ONCE(ib->ready, true);
+	if (ib->drm.mode_config.poll_enabled)
+		drm_kms_helper_poll_enable(&ib->drm);
+	return ret;
+}
+
+int dcp_iboot_resume(struct apple_dcp *dcp)
+{
+	struct dcp_iboot *ib = dcp->iboot;
+	int ret;
+
+	if (!ib || !ib->s2r_stopped)
+		return 0;
+
+	if (pm_resume_via_firmware() && ib->coproc_psd) {
+		u32 psd = readl(ib->coproc_psd + 0x80);
+
+		if (psd & 7) {
+			dev_warn(dcp->dev, "iBoot DCP S2R resume: coproc PSD gated (%#x); keeping stopped\n",
+				 psd);
+			return 0;
+		}
+	}
+
+	if (pm_resume_via_firmware())
+		dcp_iboot_darts_dark(ib, false);
+	ret = apple_rtkit_sleep_return(dcp->rtk,
+				       ib->coproc + DCP_IBOOT_CPU_CONTROL);
+	dev_info(dcp->dev, "iBoot DCP S2R resume: ret=%d\n", ret);
+	if (!ret) {
+		ib->s2r_stopped = false;
+		if (ib->s2r_was_ready)
+			WRITE_ONCE(ib->ready, true);
+		if (ib->drm.mode_config.poll_enabled)
+			drm_kms_helper_poll_enable(&ib->drm);
+	} else if (pm_resume_via_firmware()) {
+		dcp_iboot_darts_dark(ib, true);
+	}
+	return 0;
 }
