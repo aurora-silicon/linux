@@ -4317,8 +4317,12 @@
 };
 
 &pmp0 {
-	/* The PMP firmware's SRAM kept over a sleep: offset, size */
-	apple,sram-keep = <0x58000 0x9b000>;
+	/*
+	 * The PMP firmware's SRAM kept over a sleep: offset, size. This is the t6050pmp __DATA of
+	 * the 27.2 firmware (26B123, 26B131, 26B8125, 26B8132; 27.3 beta 1 is the same); 27.0
+	 * had it at 0x58000. The boot loader replaces it with the ADT's range when the ADT has one.
+	 */
+	apple,sram-keep = <0x56000 0x9b000>;
 };
 
 &pmp0_report {
