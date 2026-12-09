@@ -362,8 +362,8 @@ static int inlinecrypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 		goto bad;
 	}
 
-	if (argv[1][0] == ':') {
-		ctx->key_ref = kstrdup(argv[1], GFP_KERNEL);
+	if (key_arg[0] == ':') {
+		ctx->key_ref = kstrdup(key_arg + 1, GFP_KERNEL);
 		if (!ctx->key_ref) {
 			ti->error = "Out of memory";
 			err = -ENOMEM;
@@ -533,6 +533,7 @@ static void inlinecrypt_status(struct dm_target *ti, status_type_t type,
 	case STATUSTYPE_TABLE:
 		DMEMIT("%s ", ctx->cipher_string);
 		if (ctx->key_ref) {
+			DMEMIT(":%u:", ctx->key_size);
 			/* dm_split_args() consumes one escaping backslash. */
 			for (i = 0; ctx->key_ref[i]; i++) {
 				if (ctx->key_ref[i] == '\\')
