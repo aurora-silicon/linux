@@ -397,7 +397,7 @@ impl Vm {
         let fence_ctx = FenceContexts::new(1, c"aurora-vm", kernel::static_lock_class!())?;
         let (scratch_page_cpu, scratch_page_dma) = shim::pt_alloc(raw_dev).ok_or(ENOMEM)?;
         shim::clean_range(scratch_page_cpu, PAGE_SIZE);
-        let pt = match PgTable::new_user(raw_dev, spec.ias_bits) {
+        let pt = match PgTable::new_user(raw_dev) {
             Ok(pt) => pt,
             Err(e) => {
                 shim::dma_free(raw_dev, PAGE_SIZE, scratch_page_cpu, scratch_page_dma);

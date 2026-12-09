@@ -12,7 +12,6 @@ use kernel::uapi;
 pub(crate) const ROOT_VER_CLASSIC_G16G_27_2: u64 = 0x0c8a_836f_0392_04b8;
 pub(crate) const ROOT_VER_CLASSIC_G15_27_2: u64 = 0x0c8a_836f_0394_04b8;
 pub(crate) const ROOT_VER_HAL200_26_6: u64 = 0x0c8a_a322_0396_04c0;
-pub(crate) const ROOT_VER_HAL200_27_2: u64 = 0x0c8b_6339_8398_04c0;
 pub(crate) const ROOT_VER_HAL300_27_0: u64 = 0x0c8e_0339_8728_04c0;
 pub(crate) const ROOT_VER_HAL300_27_2: u64 = 0x0c8e_4339_8728_04c0;
 
@@ -69,14 +68,6 @@ static PROFILE_HAL200_26_6_2: AbiProfile = AbiProfile {
     initdata_root_size: 0xc000,
 };
 
-static PROFILE_HAL200_27_2: AbiProfile = AbiProfile {
-    abi_id: FwAbiId::V27_2,
-    major: 27,
-    minor: 2,
-    patch: 0,
-    initdata_root_size: 0xc000,
-};
-
 static PROFILE_HAL300_27_0: AbiProfile = AbiProfile {
     abi_id: FwAbiId::V27_0,
     major: 27,
@@ -101,42 +92,23 @@ static PROFILE_HAL300_27_3: AbiProfile = AbiProfile {
     initdata_root_size: 0xc000,
 };
 
-pub(crate) fn select_profile(spec: &ChipSpec, abi_id: FwAbiId) -> &'static AbiProfile {
+/// Profile of the booted firmware. Classic parts run 27.2 and G17P runs 26.6.2; on M5 the
+/// device tree's `apple,firmware-version` names the build (27.0 when it is absent).
+pub(crate) fn select_profile(spec: &ChipSpec, dev: *mut bindings::device) -> &'static AbiProfile {
     match spec.sched_tier {
         uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_CLASSIC => &PROFILE_CLASSIC_27_2,
-        uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200 => match abi_id {
-            FwAbiId::V26_6_2 => &PROFILE_HAL200_26_6_2,
-            _ => &PROFILE_HAL200_27_2,
-        },
-        _ => match abi_id {
-            FwAbiId::V27_0 => &PROFILE_HAL300_27_0,
-            FwAbiId::V27_3 => &PROFILE_HAL300_27_3,
-            _ => &PROFILE_HAL300_27_2,
-        },
-    }
-}
-
-pub(crate) fn detect_abi_id(spec: &ChipSpec, dev: *mut bindings::device) -> FwAbiId {
-    if spec.has_flag(crate::chip::CHIP_F_ABI_FIXED_26_6) {
-        return FwAbiId::V26_6_2;
-    }
-    let mut ver = [0u32; 3];
-    if shim::of_read_u32_array(dev, c"apple,firmware-version", &mut ver) == 0 {
-        if ver[0] < 27 {
-            return FwAbiId::V26_6_2;
+        uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200 => &PROFILE_HAL200_26_6_2,
+        _ => {
+            let mut ver = [0u32; 3];
+            if shim::of_read_u32_array(dev, c"apple,firmware-version", &mut ver) != 0 {
+                return &PROFILE_HAL300_27_0;
+            }
+            match (ver[0], ver[1]) {
+                (27, 0 | 1) => &PROFILE_HAL300_27_0,
+                (maj, min) if maj > 27 || (maj == 27 && min > 2) => &PROFILE_HAL300_27_3,
+                _ => &PROFILE_HAL300_27_2,
+            }
         }
-        if ver[0] == 27 && ver[1] < 2 {
-            return FwAbiId::V27_0;
-        }
-        if ver[0] == 27 && ver[1] == 2 {
-            return FwAbiId::V27_2;
-        }
-        return FwAbiId::V27_3;
-    }
-    if spec.hal_gen >= 300 {
-        FwAbiId::V27_0
-    } else {
-        FwAbiId::V27_2
     }
 }
 
@@ -149,10 +121,7 @@ pub(crate) const fn root_version_word(spec: &ChipSpec, prof: &AbiProfile) -> u64
                 ROOT_VER_CLASSIC_G15_27_2
             }
         }
-        uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200 => match prof.abi_id {
-            FwAbiId::V26_6_2 => ROOT_VER_HAL200_26_6,
-            _ => ROOT_VER_HAL200_27_2,
-        },
+        uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200 => ROOT_VER_HAL200_26_6,
         _ => match prof.abi_id {
             FwAbiId::V27_0 => ROOT_VER_HAL300_27_0,
             _ => ROOT_VER_HAL300_27_2,

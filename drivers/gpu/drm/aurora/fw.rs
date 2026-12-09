@@ -1084,8 +1084,7 @@ impl Firmware {
         asc: &IoRegion,
         sgx: &IoRegion,
     ) -> Result<Arc<Self>> {
-        let abi_id = abi::detect_abi_id(spec, raw_dev);
-        let profile = abi::select_profile(spec, abi_id);
+        let profile = abi::select_profile(spec, raw_dev);
         let pool = FwPool::new(raw_dev, spec, uat.clone())?;
         let mbox_pri = if !spec.is_classic() {
             shim::mbox_get(raw_dev, 0)

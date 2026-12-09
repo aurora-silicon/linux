@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! Apple AGX GPU MMIO register offsets and bit definitions (G13–G18).
+//! Apple AGX GPU MMIO register offsets and bit definitions.
 
 /* ASC CPU control */
 pub(crate) const ASC_CPU_CONTROL: usize = 0x0044;
@@ -11,13 +11,11 @@ pub(crate) const ASC_CPU_STATUS_DOWN: u32 = 1;
 /* SGX identification & topology registers */
 pub(crate) const SGX_ID_VERSION: usize = 0x00d0_4000;
 pub(crate) const SGX_ID_COUNTS_1: usize = 0x00d0_4010;
-pub(crate) const SGX_CORE_MASK_G13_0: usize = 0x00d0_1500;
-pub(crate) const SGX_CORE_MASK_G13_1: usize = 0x00d0_1514;
 pub(crate) const SGX_CORE_MASK_G14X_0: usize = 0x00e0_1500;
 pub(crate) const SGX_CORE_MASK_G14X_1: usize = 0x00e0_1504;
 pub(crate) const SGX_CORE_MASK_G14X_2: usize = 0x00e0_1508;
 
-/* G17/G18 fabric bridge, M5 prep, and dynamic power gating */
+/* G17 fabric bridge, M5 prep, and dynamic power gating */
 pub(crate) const SGX_G17_GATING_CTRL: usize = 0x00d0_6030;
 pub(crate) const SGX_G17_M5_PREP: usize = 0x00e9_0000;
 pub(crate) const SGX_G17_BRIDGE_CTRL_0: usize = 0x0100_0104;

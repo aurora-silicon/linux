@@ -103,7 +103,6 @@ struct dma_fence *aurora_shim_fence_combine(struct dma_fence *a,
 					    struct dma_fence *b);
 void aurora_shim_tlbi_vmalle1os(void);
 void aurora_shim_tlbi_aside1os(u32 asid);
-void aurora_shim_tlbi_vae1os(u32 asid, u64 va);
 void aurora_shim_tlbi_rvae1os_range(u32 asid, u64 va, u64 size);
 void aurora_shim_zero_wc(void *ptr, size_t len);
 struct apple_mbox *aurora_shim_mbox_get(struct device *dev, int idx);
@@ -1017,7 +1016,7 @@ void aurora_shim_tlbi_aside1os(u32 asid)
 #endif
 }
 
-void aurora_shim_tlbi_vae1os(u32 asid, u64 va)
+static void aurora_shim_tlbi_vae1os(u32 asid, u64 va)
 {
 #ifdef CONFIG_ARM64
 	u64 val = ((u64)asid << 48) | ((va >> 12) & 0xffffffffffcULL);

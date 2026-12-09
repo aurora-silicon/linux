@@ -197,7 +197,7 @@ impl platform::Driver for AuroraPlatformDriver {
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
         let res: Result<Self::Data<'bound>> = (|| {
             let chip_id = *id_info.ok_or(ENODEV)?;
-            let mut spec = chip::lookup_by_id(chip_id).ok_or(ENODEV)?;
+            let spec = chip::lookup_by_id(chip_id).ok_or(ENODEV)?;
             let dev = pdev.as_ref();
             let raw_dev = dev.as_raw();
             check_verified_primary_compat(raw_dev)?;
@@ -231,7 +231,7 @@ impl platform::Driver for AuroraPlatformDriver {
             let mem_pct = crate::module_parameters::mem_limit_pct.value();
             let sf_param = crate::module_parameters::soft_faults.value();
             let soft_faults = sf_param == 1 || (sf_param == 2 && spec.gpu_gen >= 16);
-            let topo = Topology::discover(&mut spec, sgx.base, sgx.size, mem_pct, soft_faults);
+            let topo = Topology::discover(spec, sgx.base, sgx.size, mem_pct, soft_faults);
             let compute_policy = if spec.has_flag(crate::chip::CHIP_F_M5_COMPUTE_RESOURCES) {
                 let clusters = (topo.num_clusters_total as usize).min(topo.core_masks.len());
                 match ComputePolicy::new(&topo.core_masks[..clusters], topo.num_cores_per_cluster) {

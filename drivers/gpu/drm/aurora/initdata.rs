@@ -10,15 +10,13 @@ use crate::abi::{
     FwEventRecord, FwRegmapEntry, FwRingState, FwRoot, FwUatLevel, SksmWorkSlot,
 };
 use crate::chip::{
-    ChipSpec, OppTable, Topology, CHIP_F_CLASSIC_G15_PWR, CHIP_F_DUAL_ASC, PAGE_MASK, PAGE_SHIFT,
-    PAGE_SIZE,
+    ChipSpec, OppTable, Topology, CHIP_F_DUAL_ASC, PAGE_MASK, PAGE_SHIFT, PAGE_SIZE,
 };
 use crate::uat::{
     Uat, PTE_FW_MMIO_RO, PTE_FW_MMIO_RW, PTE_FW_SHARED_RW, PTE_GPU_FW_SHARED_RW, PTE_GPU_SHARED_RW,
 };
 
 pub(crate) const FW_MMIO_APERTURE_42BIT: u64 = 0xffff_fc21_8000_0000;
-pub(crate) const FW_MMIO_APERTURE_39BIT: u64 = 0xffff_ffaf_0000_0000;
 pub(crate) const FW_SCRATCH_VA_42BIT: u64 = 0xffff_fc21_8100_0000;
 pub(crate) const CLASSIC_HOST_END: u64 = 0xffff_fc2f_fc00_0000;
 pub(crate) const CLASSIC_LOWER_UMA_VA: u64 = 0x70_0000_0000;
@@ -58,11 +56,7 @@ pub(crate) fn populate_mmio_regmap(
         spec.default_sgx_phys
     };
 
-    let mut cursor_va = if spec.ias_bits <= 39 {
-        FW_MMIO_APERTURE_39BIT
-    } else {
-        FW_MMIO_APERTURE_42BIT
-    };
+    let mut cursor_va = FW_MMIO_APERTURE_42BIT;
 
     for w in wins {
         let slot = w.slot as usize;
@@ -143,8 +137,8 @@ pub(crate) fn fill_fw_root(
     extra1_va: u64,
     role: u32,
 ) {
-    let l1_entries: u16 = if spec.ias_bits <= 39 { 8 } else { 64 };
-    let pa_mask: u64 = (1u64 << spec.oas_bits) - (PAGE_SIZE as u64);
+    let l1_entries: u16 = crate::uat::L1_ENTRIES as u16;
+    let pa_mask: u64 = (1u64 << crate::uat::UAT_OAS_BITS) - (PAGE_SIZE as u64);
     let root = FwRoot {
         version: abi::root_version_word(spec, prof).to_le(),
         region_a_va: region_a_va.to_le(),
@@ -1668,11 +1662,6 @@ pub(crate) fn populate_classic_bundle(
     put_u32(pwr, 0x0a0, 1);
     put_u32(pwr, 0x0a4, 1);
     put_u32(pwr, 0x0a8, 1);
-    if spec.has_flag(CHIP_F_CLASSIC_G15_PWR) {
-        put_u32(pwr, 0x2f34, 1);
-        put_u32(pwr, 0x6ac8, 1);
-        put_u32(pwr, 0x62b4, opp.count as u32);
-    }
     put_u32(pwr, 0x2b48, 8333);
     put_u32(pwr, 0x2c10, 8333);
     put_u32(pwr, 0x2bbc, 0x4602_3400);

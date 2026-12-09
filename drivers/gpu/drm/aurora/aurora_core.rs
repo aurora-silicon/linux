@@ -56,16 +56,14 @@ mod tests {
 
     #[test]
     fn test_chip_table_coverage() {
-        assert!(chip::lookup_by_id(0x8103).is_some());
-        assert!(chip::lookup_by_id(0x6030).is_some());
-        assert!(chip::lookup_by_id(0x8132).is_some());
-        assert!(chip::lookup_by_id(0x8140).is_some());
-        assert!(chip::lookup_by_id(0x6050).is_some());
-        assert!(chip::lookup_by_id(0x8152).is_some());
-        assert!(chip::lookup_by_id(0xdead).is_none());
+        /* Exactly the four families the probe accepts (driver.rs `OF_TABLE`). */
+        assert_eq!(chip::CHIPS.len(), 4);
+        for id in [0x6030, 0x8132, 0x8140, 0x6050] {
+            assert!(chip::lookup_by_id(id).is_some());
+        }
+        assert!(chip::lookup_by_id(0x8103).is_none());
 
         let m3p = chip::lookup_by_id(0x6030).unwrap();
-        assert!(!m3p.has_flag(chip::CHIP_F_MAP_KERN_TO_USER));
         assert!(m3p.vm_start <= 0x1_0000_0000);
     }
 
@@ -167,7 +165,7 @@ mod tests {
 
     #[test]
     fn test_uat_batch_map_and_unmap() {
-        let mut pt = uat::PgTable::new(core::ptr::null_mut(), 42).unwrap();
+        let mut pt = uat::PgTable::new(core::ptr::null_mut()).unwrap();
         let prot = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ
             | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE
             | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_CACHED;
@@ -342,9 +340,9 @@ mod tests {
         );
 
         /* 2. Reserved internal VA apertures across Classic, G17P, and M5 */
-        let m1 = chip::lookup_by_id(0x8103).unwrap();
+        let m3p = chip::lookup_by_id(0x6030).unwrap();
         assert!(vm::Vm::va_overlaps_reserved(
-            m1,
+            m3p,
             0x7e_0000_0000,
             0x7f_0000_0000,
             0x70_0400_0000,
@@ -948,7 +946,7 @@ mod tests {
 
     #[test]
     fn test_uat_sparse_single_page_and_permissions() {
-        let mut pt = uat::PgTable::new(core::ptr::null_mut(), 42).unwrap();
+        let mut pt = uat::PgTable::new(core::ptr::null_mut()).unwrap();
         let ro = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ;
         let wo = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE;
         let none = 0u32;
@@ -1039,12 +1037,7 @@ mod tests {
             let base_pa = u64::from_le_bytes(hw[0x640..0x648].try_into().unwrap());
             let va_start = u64::from_le_bytes(hw[0x648..0x650].try_into().unwrap());
             assert_ne!(base_pa, 0);
-            let min_va = if spec.ias_bits <= 39 {
-                initdata::FW_MMIO_APERTURE_39BIT
-            } else {
-                initdata::FW_MMIO_APERTURE_42BIT
-            };
-            assert!(va_start >= min_va);
+            assert!(va_start >= initdata::FW_MMIO_APERTURE_42BIT);
             /* Slot 17 (SGX base) must be populated on EVERY Apple Silicon GPU */
             let s17 = 0x640 + 17 * entry_sz;
             let s17_pa = u64::from_le_bytes(hw[s17..s17 + 8].try_into().unwrap());
@@ -1052,7 +1045,7 @@ mod tests {
             assert_eq!(s17_pa, spec.default_sgx_phys);
             assert_ne!(s17_sz, 0);
             /* M5 Pro/Max/Ultra (T6050) MCC slot 3 instances are spaced by 32 MiB (0x200_0000) */
-            if matches!(spec.chip_id, 0x6050 | 0x6051 | 0x6052) {
+            if spec.chip_id == 0x6050 {
                 let s3 = spec.mmio.windows.iter().find(|win| win.slot == 3).unwrap();
                 assert_eq!(s3.stride, 0x200_0000);
             }

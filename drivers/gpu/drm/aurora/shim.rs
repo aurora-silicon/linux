@@ -121,7 +121,6 @@ extern "C" {
     ) -> *mut bindings::dma_fence;
     fn aurora_shim_tlbi_vmalle1os();
     fn aurora_shim_tlbi_aside1os(asid: u32);
-    fn aurora_shim_tlbi_vae1os(asid: u32, va: u64);
     fn aurora_shim_tlbi_rvae1os_range(asid: u32, va: u64, size: u64);
     fn aurora_shim_zero_wc(ptr: *mut c_void, len: usize);
     fn aurora_shim_mbox_get(dev: *mut bindings::device, idx: c_int) -> *mut AppleMbox;
@@ -592,12 +591,6 @@ pub(crate) fn tlbi_vmalle1os() {
 pub(crate) fn tlbi_aside1os(asid: u32) {
     // SAFETY: EL1 outer-shareable ASID TLB invalidation.
     unsafe { aurora_shim_tlbi_aside1os(asid) };
-}
-
-#[inline]
-pub(crate) fn tlbi_vae1os(asid: u32, va: u64) {
-    // SAFETY: EL1 outer-shareable page TLB invalidation.
-    unsafe { aurora_shim_tlbi_vae1os(asid, va) };
 }
 
 #[inline]

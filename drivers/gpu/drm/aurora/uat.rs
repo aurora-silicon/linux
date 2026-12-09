@@ -17,8 +17,9 @@ pub(crate) const MAX_PT_PAGES_PER_VM: usize = 4096; // 64 MiB PT budget (~128 Gi
 pub(crate) const L1_SHIFT: u32 = 36;
 pub(crate) const L2_SHIFT: u32 = 25;
 pub(crate) const L3_SHIFT: u32 = 14;
-pub(crate) const L1_ENTRIES_39BIT: usize = 8;
-pub(crate) const L1_ENTRIES_42BIT: usize = 64;
+/// Every supported part has a 42-bit input and output address space: 64 L1 entries.
+pub(crate) const UAT_OAS_BITS: u32 = 42;
+pub(crate) const L1_ENTRIES: usize = 64;
 
 /* Exact Apple UAT PTE bitfields */
 pub(crate) const PTE_VALID: u64 = 1 << 0;
@@ -164,25 +165,16 @@ pub(crate) struct PgTable {
 unsafe impl Send for PgTable {}
 
 impl PgTable {
-    pub(crate) fn new(dev: *mut bindings::device, ias_bits: u8) -> Result<Self> {
-        Self::new_inner(dev, ias_bits, false, usize::MAX)
+    pub(crate) fn new(dev: *mut bindings::device) -> Result<Self> {
+        Self::new_inner(dev, false, usize::MAX)
     }
 
-    pub(crate) fn new_user(dev: *mut bindings::device, ias_bits: u8) -> Result<Self> {
-        Self::new_inner(dev, ias_bits, true, MAX_PT_PAGES_PER_VM)
+    pub(crate) fn new_user(dev: *mut bindings::device) -> Result<Self> {
+        Self::new_inner(dev, true, MAX_PT_PAGES_PER_VM)
     }
 
-    fn new_inner(
-        dev: *mut bindings::device,
-        ias_bits: u8,
-        accounted: bool,
-        max_pt_pages: usize,
-    ) -> Result<Self> {
-        let l1_count = if ias_bits <= 39 {
-            L1_ENTRIES_39BIT
-        } else {
-            L1_ENTRIES_42BIT
-        };
+    fn new_inner(dev: *mut bindings::device, accounted: bool, max_pt_pages: usize) -> Result<Self> {
+        let l1_count = L1_ENTRIES;
         let mut l2 = KVec::with_capacity(l1_count, GFP_KERNEL)?;
         for _ in 0..l1_count {
             l2.push(None, GFP_KERNEL)?;
@@ -780,8 +772,8 @@ impl Uat {
         let (zero_page_cpu, zero_page_dma) = shim::dma_alloc(dev, PAGE_SIZE).ok_or(ENOMEM)?;
         let (scratch_page_cpu, scratch_page_dma) = shim::dma_alloc(dev, PAGE_SIZE).ok_or(ENOMEM)?;
 
-        let mut kpt = PgTable::new(dev, spec.ias_bits)?;
-        let mut klpt = PgTable::new(dev, spec.ias_bits)?;
+        let mut kpt = PgTable::new(dev)?;
+        let mut klpt = PgTable::new(dev)?;
         if spec.is_m5_family() {
             /* Pre-populate M5 kernel-lower top-level L2 links before firmware starts:
              * entry 1 (0x10.. compact/pool), entry 7 (0x70.. descriptor/completion tables),
@@ -1253,9 +1245,7 @@ impl Uat {
             free
         };
 
-        let ttb1_val = if self.spec.has_flag(crate::chip::CHIP_F_MAP_KERN_TO_USER)
-            || self.spec.uat_mode == UatMode::PublishedRoots
-        {
+        let ttb1_val = if self.spec.uat_mode == UatMode::PublishedRoots {
             let kpt_dma = self.kernel_pt.lock().l1_dma;
             kpt_dma | PTE_VALID | ((slot as u64) << 48)
         } else {
@@ -1365,25 +1355,11 @@ impl Uat {
     pub(crate) fn tlbi_range(&self, asid: u32, va: u64, size: u64) {
         self.tlbi_count.fetch_add(1, Ordering::Relaxed);
         let pages = size >> PAGE_SHIFT;
-        if self.spec.has_flag(crate::chip::CHIP_F_PAGE_TLBI) {
-            if pages >= 64 {
-                shim::tlbi_aside1os(asid);
-                return;
-            }
-            shim::dsb_sy();
-            let mut off = 0u64;
-            while off < size {
-                shim::tlbi_vae1os(asid, va + off);
-                off += PAGE_SIZE as u64;
-            }
-            shim::dsb_sy();
-        } else {
-            if pages >= 2048 {
-                shim::tlbi_aside1os(asid);
-                return;
-            }
-            shim::tlbi_rvae1os_range(asid, va, size);
+        if pages >= 2048 {
+            shim::tlbi_aside1os(asid);
+            return;
         }
+        shim::tlbi_rvae1os_range(asid, va, size);
     }
 }
 

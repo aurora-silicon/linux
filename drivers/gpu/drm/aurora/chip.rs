@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! Data-driven Apple Silicon GPU chip specifications (M1–M6 + A18 Pro),
+//! Chip specifications for the GPUs the driver probes (M3 Pro, M4, A18 Pro, M5 Pro),
 //! live SGX MMIO topology discovery, DT OPP loading, and lockless GPU clock.
 
 use crate::regs;
@@ -40,47 +40,31 @@ pub(crate) const DEFAULT_RING_BYTES: u32 = 65536;
 pub(crate) const MAX_OPPS: usize = 32;
 
 const VM_START_DEFAULT: u64 = 0x0000_0000_0000_4000;
-const VM_END_39BIT: u64 = 0x0000_007f_fff0_0000;
 const VM_END_42BIT: u64 = 0x0000_02ff_fff8_0000;
 const VM_KERNEL_MIN_DEFAULT: u64 = 0x0000_0002_0000_0000;
-const TTB1_BASE_39BIT: u64 = 0xffff_ff80_0000_0000;
-const HOST_VA_39BIT: u64 = 0xffff_ffa0_0000_0000;
 const TTB1_BASE_42BIT: u64 = 0xffff_fc00_0000_0000;
 const HOST_VA_42BIT: u64 = 0xffff_fc20_0000_0000;
 const SPARSE_RO_OFFSET_G17: u64 = 0x0000_0040_0000_0000;
 
-/* Chip behavior flags (purely architectural capabilities & firmware protocols) */
-pub(crate) const CHIP_F_PACKED_PARAMS: u32 = 1 << 0;
-pub(crate) const CHIP_F_SCRATCHRAM_RING: u32 = 1 << 1;
-pub(crate) const CHIP_F_DUAL_ASC: u32 = 1 << 2;
-pub(crate) const CHIP_F_RAY_TRAVERSAL: u32 = 1 << 3;
-pub(crate) const CHIP_F_SHARED_RO_SPARSE: u32 = 1 << 4;
-pub(crate) const CHIP_F_PERSISTENT_GATING: u32 = 1 << 5;
-pub(crate) const CHIP_F_TYPED_DEPS: u32 = 1 << 6;
-pub(crate) const CHIP_F_CLEAN_TABLES: u32 = 1 << 7;
-pub(crate) const CHIP_F_PAGE_TLBI: u32 = 1 << 8;
-pub(crate) const CHIP_F_FABRIC_BRIDGE: u32 = 1 << 9;
-pub(crate) const CHIP_F_M5_FW_PREP: u32 = 1 << 10;
-pub(crate) const CHIP_F_COPROC_BUFFERS: u32 = 1 << 11;
-pub(crate) const CHIP_F_MAP_KERN_TO_USER: u32 = 1 << 12;
-pub(crate) const CHIP_F_G17_PIPE2_RENDER: u32 = 1 << 13;
-pub(crate) const CHIP_F_AXI2AF: u32 = 1 << 14;
-pub(crate) const CHIP_F_PMP_GPU_PREP: u32 = 1 << 15;
-pub(crate) const CHIP_F_SKSM_AWAIT_ACK: u32 = 1 << 16;
-pub(crate) const CHIP_F_CLASSIC_G15_PWR: u32 = 1 << 17;
-pub(crate) const CHIP_F_ABI_FIXED_26_6: u32 = 1 << 18;
-pub(crate) const CHIP_F_REFINE_BY_HW_ID: u32 = 1 << 19;
+/* Chip behavior flags (architectural capabilities & firmware protocols) */
+pub(crate) const CHIP_F_DUAL_ASC: u32 = 1 << 0;
+pub(crate) const CHIP_F_RAY_TRAVERSAL: u32 = 1 << 1;
+pub(crate) const CHIP_F_CLEAN_TABLES: u32 = 1 << 2;
+pub(crate) const CHIP_F_FABRIC_BRIDGE: u32 = 1 << 3;
+pub(crate) const CHIP_F_M5_FW_PREP: u32 = 1 << 4;
+pub(crate) const CHIP_F_AXI2AF: u32 = 1 << 5;
+pub(crate) const CHIP_F_PMP_GPU_PREP: u32 = 1 << 6;
+pub(crate) const CHIP_F_SKSM_AWAIT_ACK: u32 = 1 << 7;
 /// M5 compute packets plan their private-memory pool and resource words from the listed
 /// dispatch storage (`DRM_AURORA_FEAT_COMPUTE_RESOURCES`). Set where the compute pool's
 /// block size and address inventory (`SKSM_M5_RENDER_BLOCK_BYTES`,
 /// `SKSM_M5_RENDER_DIR_ENTRIES`) are this part's (stock J714 `render_pool`).
-pub(crate) const CHIP_F_M5_COMPUTE_RESOURCES: u32 = 1 << 20;
+pub(crate) const CHIP_F_M5_COMPUTE_RESOURCES: u32 = 1 << 8;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum UatMode {
     PplHandoff,
     PublishedRoots,
-    NoPeerRoots,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -129,8 +113,6 @@ pub(crate) struct ChipSpec {
     pub(crate) classic_abi: ClassicWireAbi,
     pub(crate) host_block: HostBlockMode,
     pub(crate) flags: u32,
-    pub(crate) ias_bits: u8,
-    pub(crate) oas_bits: u8,
     pub(crate) first_user_asid: u32,
     pub(crate) last_user_asid: u32,
     pub(crate) max_tile_buffer_bytes: u32,
@@ -189,7 +171,6 @@ impl ChipSpec {
 const TIER_CLASSIC: u32 = uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_CLASSIC;
 const TIER_HAL200: u32 = uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200;
 const TIER_HAL300: u32 = uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL300;
-const TIER_HAL400: u32 = uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL400;
 
 /* Declarative SoC MMIO register-map profiles (SGX-relative entries use live DT sgx.phys) */
 const fn w(
@@ -213,137 +194,6 @@ const fn w(
         tag,
     }
 }
-
-static MMIO_G13G_WINS: [MmioWin; 14] = [
-    w(0, 1, true, false, 0x2_3b10_4000, 0x04000, 0, 0),
-    w(1, 1, false, false, 0x2_3b2e_8000, 0x01000, 0, 0),
-    w(2, 1, true, false, 0x2_3bc0_0000, 0x01000, 0, 0),
-    w(3, 1, true, false, 0x2_0000_4000, 0x50000, 0, 0),
-    w(5, 1, true, false, 0x2_3b73_8000, 0x01000, 0, 0),
-    w(12, 1, true, false, 0x2_6b45_c000, 0x04000, 0, 0),
-    w(17, 1, true, true, 0x0000_0000, 0x20000, 0, 0),
-    w(31, 1, true, true, 0x00d0_4000, 0x0c000, 0, 0x00d0_4000),
-    w(32, 1, true, true, 0x00d6_1000, 0x01000, 0, 0x00d6_1000),
-    w(34, 1, true, true, 0x00d1_0000, 0x04000, 0, 0x00d1_0000),
-    w(37, 1, true, true, 0x00e1_0000, 0x01000, 0, 0x00e1_0000),
-    w(38, 1, true, true, 0x00d1_8000, 0x04000, 0, 0x00d1_8000),
-    w(40, 1, true, true, 0x00d0_0000, 0x04000, 0, 0x00d0_0000),
-    w(44, 1, true, true, 0x00d8_0000, 0x05000, 0, 0),
-];
-static MMIO_PROFILE_G13G: MmioProfile = MmioProfile {
-    windows: &MMIO_G13G_WINS,
-    max_slots: 60,
-    force_rw_pte: false,
-    empty_rw_mask: (1u64 << 6)
-        | (3u64 << 7)
-        | (7u64 << 25)
-        | (1u64 << 33)
-        | (3u64 << 35)
-        | (1u64 << 39)
-        | (3u64 << 42)
-        | (0xfu64 << 45)
-        | (0xfu64 << 52)
-        | (1u64 << 58),
-};
-
-static MMIO_G14G_WINS: [MmioWin; 15] = [
-    w(0, 1, true, false, 0x2_3b0c_4000, 0x04000, 0, 0),
-    w(1, 1, false, false, 0x2_3b2c_0000, 0x01000, 0, 0),
-    w(3, 1, true, false, 0x2_00f0_4000, 0x18000, 0, 0),
-    w(8, 1, true, false, 0x2_7d05_0000, 0x04000, 0, 0),
-    w(9, 1, true, false, 0x2_3b3d_0000, 0x01000, 0, 0),
-    w(10, 1, false, false, 0x2_3b3c_0000, 0x01000, 0, 0),
-    w(12, 1, true, false, 0x2_6b45_c000, 0x04000, 0, 0),
-    w(17, 1, true, true, 0x0000_0000, 0x20000, 0, 0),
-    w(31, 1, true, true, 0x00d0_4000, 0x0c000, 0, 0x00d0_4000),
-    w(32, 1, true, true, 0x00d6_1000, 0x01000, 0, 0x00d6_1000),
-    w(33, 1, true, true, 0x00e0_c000, 0x04000, 0, 0x00e0_c000),
-    w(34, 1, true, true, 0x00d1_0000, 0x04000, 0, 0x00d1_0000),
-    w(37, 1, true, true, 0x00e1_0000, 0x01000, 0, 0x00e1_0000),
-    w(40, 1, true, true, 0x00d0_0000, 0x04000, 0, 0x00d0_0000),
-    w(44, 1, true, true, 0x00d8_0000, 0x08000, 0, 0),
-];
-static MMIO_PROFILE_G14G: MmioProfile = MmioProfile {
-    windows: &MMIO_G14G_WINS,
-    max_slots: 60,
-    force_rw_pte: false,
-    empty_rw_mask: (1u64 << 2)
-        | (7u64 << 5)
-        | (7u64 << 25)
-        | (3u64 << 35)
-        | (3u64 << 38)
-        | (3u64 << 42)
-        | (0xfu64 << 45)
-        | (0xfu64 << 52)
-        | (1u64 << 58),
-};
-
-static MMIO_G14X_WINS: [MmioWin; 20] = [
-    w(0, 1, true, false, 0x2_8e10_6000, 0x04000, 0, 0),
-    w(1, 1, false, false, 0x2_8e46_0000, 0x04000, 0, 0),
-    w(3, 1, true, false, 0x2_001c_4000, 0x18000, 0, 0),
-    w(4, 1, false, false, 0x2_8e11_8000, 0x04000, 0, 0),
-    w(9, 1, true, false, 0x2_8e3d_0000, 0x04000, 0, 0),
-    w(10, 1, false, false, 0x2_8e3c_0000, 0x04000, 0, 0),
-    w(11, 1, true, false, 0x2_8e3d_8000, 0x04000, 0, 0),
-    w(12, 1, true, false, 0x2_8545_c000, 0x04000, 0, 0),
-    w(17, 1, true, true, 0x0000_0000, 0x20000, 0, 0),
-    w(18, 1, true, true, 0x00ea_c000, 0x04000, 0, 0),
-    w(31, 1, true, true, 0x00d0_4000, 0x08000, 0, 0x00d0_4000),
-    w(33, 1, true, true, 0x00d5_0000, 0x04000, 0, 0x00d5_0000),
-    w(34, 1, true, true, 0x00d1_0000, 0x04000, 0, 0x00d1_0000),
-    w(36, 1, true, true, 0x00d4_0000, 0x04000, 0, 0x00d4_0000),
-    w(37, 1, true, true, 0x00d6_0000, 0x20000, 0, 0x00d6_0000),
-    w(38, 1, true, true, 0x00d4_4000, 0x04000, 0, 0x00d4_4000),
-    w(39, 1, true, true, 0x00d4_c000, 0x00200, 0, 0x00d4_c000),
-    w(40, 1, true, true, 0x00e4_0000, 0x04000, 0, 0x00e4_0000),
-    w(42, 1, true, true, 0x00e0_0000, 0x04000, 0, 0x00e0_0000),
-    w(44, 1, true, true, 0x00e0_8000, 0x08000, 0, 0),
-];
-static MMIO_PROFILE_G14X: MmioProfile = MmioProfile {
-    windows: &MMIO_G14X_WINS,
-    max_slots: 60,
-    force_rw_pte: false,
-    empty_rw_mask: (1u64 << 2)
-        | (0xfu64 << 5)
-        | (7u64 << 25)
-        | (1u64 << 32)
-        | (1u64 << 35)
-        | (1u64 << 43)
-        | (0xfu64 << 45)
-        | (0xfu64 << 52)
-        | (1u64 << 58),
-};
-
-static MMIO_G15G_WINS: [MmioWin; 16] = [
-    w(0, 1, true, false, 0x2_d101_4000, 0x04000, 0, 0),
-    w(3, 2, true, false, 0x2_201c_4000, 0x18000, 0x2000000, 0),
-    w(9, 1, true, false, 0x2_d03d_0000, 0x01000, 0, 0),
-    w(10, 1, false, false, 0x2_d03c_0000, 0x02000, 0, 0),
-    w(12, 1, true, false, 0x3_1145_c000, 0x04000, 0, 0),
-    w(14, 1, false, false, 0x2_d028_0000, 0x08000, 0, 0),
-    w(17, 1, true, true, 0x0000_0000, 0x20000, 0, 0),
-    w(31, 1, true, true, 0x00d0_4000, 0x08000, 0, 0x00d0_4000),
-    w(32, 1, true, true, 0x00d0_d000, 0x01000, 0, 0x00d0_d000),
-    w(33, 1, true, true, 0x00d5_0000, 0x08000, 0, 0x00d5_0000),
-    w(34, 1, true, true, 0x00d1_0000, 0x04000, 0, 0x00d1_0000),
-    w(36, 1, true, true, 0x00d4_0000, 0x04000, 0, 0x00d4_0000),
-    w(37, 1, true, true, 0x00d6_0000, 0x08000, 0, 0x00d6_0000),
-    w(40, 1, true, true, 0x00e0_0000, 0x04000, 0, 0x00e0_0000),
-    w(44, 1, true, true, 0x00e0_8000, 0x08000, 0, 0),
-    w(45, 1, true, true, 0x00e1_c000, 0x04000, 0, 0x00e1_c000),
-];
-static MMIO_PROFILE_G15G: MmioProfile = MmioProfile {
-    windows: &MMIO_G15G_WINS,
-    max_slots: 60,
-    force_rw_pte: false,
-    empty_rw_mask: (1u64 << 2)
-        | (7u64 << 5)
-        | (1u64 << 35)
-        | (3u64 << 38)
-        | (3u64 << 42)
-        | (7u64 << 46),
-};
 
 static MMIO_G15X_WINS: [MmioWin; 23] = [
     w(0, 1, true, false, 0x3_5101_4000, 0x04000, 0, 0),
@@ -412,52 +262,6 @@ static MMIO_PROFILE_G16G: MmioProfile = MmioProfile {
     empty_rw_mask: 0,
 };
 
-static MMIO_G16S_WINS: [MmioWin; 25] = [
-    w(0, 1, true, false, 0x5_0241_4000, 0x04000, 0, 0),
-    w(3, 4, true, false, 0x2_201c_4000, 0x18000, 0x2000000, 0),
-    w(4, 1, false, false, 0x5_0244_c000, 0x04000, 0, 0),
-    w(9, 1, true, false, 0x5_003d_0000, 0x04000, 0, 0),
-    w(10, 1, false, false, 0x5_003c_0000, 0x04000, 0, 0),
-    w(11, 1, true, false, 0x5_003d_8000, 0x04000, 0, 0),
-    w(12, 1, true, false, 0x4_8565_c000, 0x04000, 0, 0),
-    w(14, 1, false, false, 0x5_0040_0000, 0x10000, 0, 0),
-    w(15, 1, false, false, 0x5_0cdc_0000, 0x04000, 0, 0),
-    w(17, 1, true, true, 0x0000_0000, 0x21400, 0, 0),
-    w(20, 4, true, true, 0x0300_0000, 0x40000, 0x200000, 0),
-    w(22, 1, true, true, 0x0100_0000, 0x08000, 0, 0),
-    w(26, 1, true, true, 0x00d0_4000, 0x08000, 0, 0x00d0_4000),
-    w(28, 1, true, true, 0x00d5_8000, 0x08000, 0, 0x00d5_8000),
-    w(29, 1, true, true, 0x00d1_0000, 0x04000, 0, 0x00d1_0000),
-    w(31, 1, true, true, 0x00d4_0000, 0x04000, 0, 0x00d4_0000),
-    w(32, 1, true, true, 0x00d6_0000, 0x20000, 0, 0x00d6_0000),
-    w(33, 1, true, true, 0x00d4_4000, 0x04000, 0, 0x00d4_4000),
-    w(34, 1, true, true, 0x00d4_c000, 0x00200, 0, 0x00d4_c000),
-    w(35, 1, true, true, 0x00e0_0000, 0x04000, 0, 0x00e0_0000),
-    w(37, 1, true, true, 0x00e4_0000, 0x04000, 0, 0x00e4_0000),
-    w(39, 1, true, true, 0x00e0_8000, 0x08000, 0, 0),
-    w(40, 1, true, true, 0x00e1_c000, 0x04000, 0, 0x00e1_c000),
-    w(41, 1, true, true, 0x00e1_f800, 0x04000, 0, 0),
-    w(43, 1, true, true, 0x00e6_0000, 0x00058, 0, 0x00e6_0000),
-];
-static MMIO_PROFILE_G16S: MmioProfile = MmioProfile {
-    windows: &MMIO_G16S_WINS,
-    max_slots: 53,
-    force_rw_pte: true,
-    empty_rw_mask: 0,
-};
-
-static MMIO_G16C_WINS: [MmioWin; 25] = {
-    let mut wins = MMIO_G16S_WINS;
-    wins[1].instances = 8;
-    wins
-};
-static MMIO_PROFILE_G16C: MmioProfile = MmioProfile {
-    windows: &MMIO_G16C_WINS,
-    max_slots: 53,
-    force_rw_pte: true,
-    empty_rw_mask: 0,
-};
-
 static MMIO_G17P_WINS: [MmioWin; 18] = [
     w(0, 1, true, false, 0x3_0101_4000, 0x04000, 0, 0),
     w(3, 1, true, false, 0x2_2010_4000, 0x18000, 0, 0),
@@ -490,46 +294,6 @@ static MMIO_PROFILE_G17P: MmioProfile = MmioProfile {
         | (3u64 << 42)
         | (0xfu64 << 46)
         | (1u64 << 52),
-};
-
-static MMIO_G17G_WINS: [MmioWin; 22] = [
-    w(0, 1, true, false, 0x3_8101_4000, 0x04000, 0, 0),
-    w(3, 1, true, false, 0x2_2010_4000, 0x18000, 0, 0),
-    w(8, 1, true, false, 0x3_a135_0000, 0x04000, 0, 0),
-    w(9, 1, true, false, 0x3_803d_0000, 0x04000, 0, 0),
-    w(10, 1, false, false, 0x3_803c_0000, 0x04000, 0, 0),
-    w(12, 1, true, false, 0x4_2165_c000, 0x04000, 0, 0),
-    w(14, 1, false, false, 0x3_8028_0000, 0x08000, 0, 0),
-    w(15, 1, true, false, 0x3_8c84_0000, 0x24000, 0, 0),
-    w(17, 1, true, true, 0x0000_0000, 0x21400, 0, 0),
-    w(22, 1, true, true, 0x0100_0000, 0x08000, 0, 0),
-    w(24, 1, true, true, 0x00ec_0000, 0x10000, 0, 0),
-    w(31, 1, true, true, 0x00d0_4000, 0x08000, 0, 0x00d0_4000),
-    w(32, 1, true, true, 0x00d0_d000, 0x01000, 0, 0x00d0_d000),
-    w(33, 1, true, true, 0x00d5_0000, 0x10000, 0, 0x00d5_0000),
-    w(34, 1, true, true, 0x00d1_0000, 0x04000, 0, 0x00d1_0000),
-    w(36, 1, true, true, 0x00d4_0000, 0x04000, 0, 0x00d4_0000),
-    w(37, 1, true, true, 0x00d6_0000, 0x08000, 0, 0x00d6_0000),
-    w(40, 1, true, true, 0x00e0_0000, 0x04000, 0, 0x00e0_0000),
-    w(44, 2, true, true, 0x00e0_8000, 0x08000, 0x008000, 0),
-    w(46, 1, true, true, 0x00e3_3800, 0x04000, 0, 0),
-    w(47, 1, true, true, 0x00e3_5000, 0x04000, 0, 0),
-    w(56, 1, false, true, 0x0001_4400, 0x00400, 0, 0x0001_4400),
-];
-static MMIO_PROFILE_G17G: MmioProfile = MmioProfile {
-    windows: &MMIO_G17G_WINS,
-    max_slots: 60,
-    force_rw_pte: true,
-    empty_rw_mask: (1u64 << 2)
-        | (7u64 << 5)
-        | (7u64 << 25)
-        | (1u64 << 35)
-        | (3u64 << 38)
-        | (3u64 << 42)
-        | (1u64 << 45)
-        | (1u64 << 48)
-        | (0xfu64 << 52)
-        | (1u64 << 58),
 };
 
 static MMIO_G17S_WINS: [MmioWin; 30] = [
@@ -571,139 +335,12 @@ static MMIO_PROFILE_G17S: MmioProfile = MmioProfile {
     empty_rw_mask: 0,
 };
 
-static MMIO_G17C_WINS: [MmioWin; 30] = {
-    let mut wins = MMIO_G17S_WINS;
-    wins[1].instances = 8;
-    wins[1].stride = 0x200_0000;
-    wins[11].instances = 4;
-    wins[14].instances = 4;
-    wins
-};
-static MMIO_PROFILE_G17C: MmioProfile = MmioProfile {
-    windows: &MMIO_G17C_WINS,
-    max_slots: 60,
-    force_rw_pte: true,
-    empty_rw_mask: 0,
-};
-
-static MMIO_G17D_WINS: [MmioWin; 32] = {
-    let mut wins = [w(0, 0, false, false, 0, 0, 0, 0); 32];
-    let mut i = 0;
-    while i < 30 {
-        wins[i] = MMIO_G17C_WINS[i];
-        i += 1;
-    }
-    wins[11].instances = 8;
-    wins[30] = w(13, 1, true, false, 0x45_0965_c000, 0x04000, 0, 0);
-    wins[31] = w(59, 4, true, true, 0x0358_0000, 0x60000, 0x200000, 0);
-    wins
-};
-static MMIO_PROFILE_G17D: MmioProfile = MmioProfile {
-    windows: &MMIO_G17D_WINS,
-    max_slots: 60,
-    force_rw_pte: true,
-    empty_rw_mask: 0,
-};
-
-static MMIO_G18G_WINS: [MmioWin; 21] = [
-    w(0, 1, true, false, 0x3_0101_4000, 0x04000, 0, 0),
-    w(3, 1, true, false, 0x2_2010_4000, 0x18000, 0, 0),
-    w(9, 1, true, false, 0x3_003d_0000, 0x04000, 0, 0),
-    w(10, 1, false, false, 0x3_003c_0000, 0x04000, 0, 0),
-    w(14, 1, false, false, 0x3_0028_0000, 0x14f54, 0, 0),
-    w(15, 1, true, false, 0x3_0c84_0000, 0x24000, 0, 0),
-    w(17, 1, true, true, 0x0000_0000, 0x36000, 0, 0),
-    w(22, 1, true, true, 0x0100_0000, 0x08000, 0, 0),
-    w(29, 1, false, true, 0x0000_1800, 0x027f8, 0, 0),
-    w(30, 1, false, true, 0x00ec_2200, 0x000fc, 0, 0),
-    w(31, 1, true, true, 0x00d0_4000, 0x08000, 0, 0x00d0_4000),
-    w(32, 1, true, true, 0x00d0_d000, 0x01000, 0, 0x00d0_d000),
-    w(33, 1, true, true, 0x00d5_0000, 0x10000, 0, 0x00d5_0000),
-    w(34, 1, true, true, 0x00d1_0000, 0x04000, 0, 0x00d1_0000),
-    w(35, 1, true, true, 0x00d2_8000, 0x04000, 0, 0x00d2_8000),
-    w(36, 1, true, true, 0x00d4_0000, 0x04000, 0, 0x00d4_0000),
-    w(37, 1, true, true, 0x00d6_0000, 0x08000, 0, 0x00d6_0000),
-    w(40, 1, true, true, 0x00e0_0000, 0x04000, 0, 0x00e0_0000),
-    w(44, 1, true, true, 0x00de_0000, 0x15000, 0, 0),
-    w(46, 1, true, true, 0x00e3_3800, 0x04000, 0, 0),
-    w(49, 1, false, true, 0x00e1_8000, 0x04000, 0, 0x00e1_8000),
-];
-static MMIO_PROFILE_G18G: MmioProfile = MmioProfile {
-    windows: &MMIO_G18G_WINS,
-    max_slots: 60,
-    force_rw_pte: true,
-    empty_rw_mask: (1u64 << 2)
-        | (0xfu64 << 5)
-        | (7u64 << 25)
-        | (3u64 << 38)
-        | (3u64 << 42)
-        | (1u64 << 45)
-        | (3u64 << 47)
-        | (0xfu64 << 52)
-        | (1u64 << 58),
-};
-
 static AON_PTD_EMPTY: [[u32; 3]; 0] = [];
-static AON_PTD_G17G: [[u32; 3]; 1] = [[0x6730_5452, 0x001d_0001, 0x0000_1401]];
 static AON_PTD_G17S: [[u32; 3]; 3] = [
     [0x6730_5452, 0x0079_0001, 0x0000_1401],
     [0x6731_5452, 0x00bc_0001, 0x0000_1401],
     [0x7230_5452, 0x00ce_0001, 0x0000_1401],
 ];
-static AON_PTD_G17C: [[u32; 3]; 3] = [
-    [0x6730_5452, 0x0058_0001, 0x0000_1401],
-    [0x6731_5452, 0x00a3_0001, 0x0000_1401],
-    [0x7230_5452, 0x00b8_0001, 0x0000_1401],
-];
-static AON_PTD_G17D: [[u32; 3]; 6] = [
-    [0x6730_5452, 0x019f_0001, 0x0000_1401],
-    [0x6731_5452, 0x01bb_0001, 0x0000_1401],
-    [0x6732_5452, 0x00a7_0001, 0x0000_1401],
-    [0x6733_5452, 0x00c3_0001, 0x0000_1401],
-    [0x7230_5452, 0x0113_0001, 0x0000_1401],
-    [0x7231_5452, 0x001b_0001, 0x0000_1401],
-];
-
-const fn classic_39(
-    name: &'static str,
-    chip_id: u32,
-    gpu_gen: u32,
-    variant: char,
-    oas_bits: u8,
-    extra_flags: u32,
-    default_sgx_phys: u64,
-    mmio: &'static MmioProfile,
-) -> ChipSpec {
-    ChipSpec {
-        name,
-        chip_id,
-        gpu_gen,
-        gpu_variant: variant as u32,
-        hal_gen: 100,
-        sched_tier: TIER_CLASSIC,
-        uat_mode: UatMode::PplHandoff,
-        classic_abi: ClassicWireAbi::G15,
-        host_block: HostBlockMode::Standard13,
-        flags: CHIP_F_MAP_KERN_TO_USER | extra_flags,
-        ias_bits: 39,
-        oas_bits,
-        first_user_asid: 1,
-        last_user_asid: 63,
-        max_tile_buffer_bytes: 32768,
-        max_mesh_workgroups: 0,
-        max_power_budget: 0,
-        vm_start: VM_START_DEFAULT,
-        vm_end: VM_END_39BIT,
-        vm_kernel_min_size: VM_KERNEL_MIN_DEFAULT,
-        ttb1_base: TTB1_BASE_39BIT,
-        fw_host_va_base: HOST_VA_39BIT,
-        sparse_ro_offset: 0,
-        secondary_root_offset: 0,
-        default_sgx_phys,
-        mmio,
-        aon_ptd_records: &AON_PTD_EMPTY,
-    }
-}
 
 #[allow(clippy::too_many_arguments)]
 const fn classic_42(
@@ -729,13 +366,7 @@ const fn classic_42(
         uat_mode: UatMode::PplHandoff,
         classic_abi,
         host_block,
-        flags: CHIP_F_SCRATCHRAM_RING
-            | CHIP_F_RAY_TRAVERSAL
-            | CHIP_F_CLEAN_TABLES
-            | CHIP_F_COPROC_BUFFERS
-            | extra_flags,
-        ias_bits: 42,
-        oas_bits: 42,
+        flags: CHIP_F_RAY_TRAVERSAL | CHIP_F_CLEAN_TABLES | extra_flags,
         first_user_asid: 1,
         last_user_asid: 63,
         max_tile_buffer_bytes: max_tile,
@@ -772,7 +403,6 @@ const fn sksm_spec(
     mmio: &'static MmioProfile,
     aon_ptd_records: &'static [[u32; 3]],
 ) -> ChipSpec {
-    let is_hal400 = hal_gen >= 400;
     ChipSpec {
         name,
         chip_id,
@@ -780,16 +410,10 @@ const fn sksm_spec(
         gpu_variant: variant as u32,
         hal_gen,
         sched_tier,
-        uat_mode: if is_hal400 {
-            UatMode::NoPeerRoots
-        } else {
-            UatMode::PublishedRoots
-        },
+        uat_mode: UatMode::PublishedRoots,
         classic_abi: ClassicWireAbi::None,
         host_block: HostBlockMode::None,
         flags,
-        ias_bits: 42,
-        oas_bits: 42,
         first_user_asid: first_asid,
         last_user_asid: last_asid,
         max_tile_buffer_bytes: 65536,
@@ -808,118 +432,12 @@ const fn sksm_spec(
     }
 }
 
-pub(crate) static CHIPS: [ChipSpec; 20] = [
-    classic_39(
-        "Apple G13G (M1)",
-        0x8103,
-        13,
-        'G',
-        40,
-        CHIP_F_PACKED_PARAMS,
-        0x02_0400_0000,
-        &MMIO_PROFILE_G13G,
-    ),
-    classic_39(
-        "Apple G13S (M1 Pro)",
-        0x6000,
-        13,
-        'S',
-        42,
-        0,
-        0x02_0400_0000,
-        &MMIO_PROFILE_G13G,
-    ),
-    classic_39(
-        "Apple G13C (M1 Max)",
-        0x6001,
-        13,
-        'C',
-        42,
-        0,
-        0x02_0400_0000,
-        &MMIO_PROFILE_G13G,
-    ),
-    classic_39(
-        "Apple G13D (M1 Ultra)",
-        0x6002,
-        13,
-        'D',
-        42,
-        0,
-        0x02_0400_0000,
-        &MMIO_PROFILE_G13G,
-    ),
-    classic_39(
-        "Apple G14G (M2)",
-        0x8112,
-        14,
-        'G',
-        40,
-        CHIP_F_PACKED_PARAMS,
-        0x02_0400_0000,
-        &MMIO_PROFILE_G14G,
-    ),
-    classic_39(
-        "Apple G14S (M2 Pro)",
-        0x6020,
-        14,
-        'S',
-        42,
-        0,
-        0x02_0400_0000,
-        &MMIO_PROFILE_G14X,
-    ),
-    classic_39(
-        "Apple G14C (M2 Max)",
-        0x6021,
-        14,
-        'C',
-        42,
-        0,
-        0x02_0400_0000,
-        &MMIO_PROFILE_G14X,
-    ),
-    classic_39(
-        "Apple G14D (M2 Ultra)",
-        0x6022,
-        14,
-        'D',
-        42,
-        0,
-        0x02_0400_0000,
-        &MMIO_PROFILE_G14X,
-    ),
-    classic_42(
-        "Apple G15G (M3)",
-        0x8122,
-        15,
-        'G',
-        100,
-        ClassicWireAbi::G15,
-        HostBlockMode::Standard13,
-        49152,
-        CHIP_F_CLASSIC_G15_PWR,
-        0x02_9000_0000,
-        &MMIO_PROFILE_G15G,
-    ),
+pub(crate) static CHIPS: [ChipSpec; 4] = [
     classic_42(
         "Apple G15S (M3 Pro)",
         0x6030,
         15,
         'S',
-        100,
-        ClassicWireAbi::G15,
-        HostBlockMode::MultiCluster3,
-        49152,
-        0,
-        0x02_9000_0000,
-        &MMIO_PROFILE_G15X,
-    ),
-    classic_42(
-        "Apple G15C (M3 Max)",
-        0x6031,
-        15,
-        'C',
         100,
         ClassicWireAbi::G15,
         HostBlockMode::MultiCluster3,
@@ -942,52 +460,13 @@ pub(crate) static CHIPS: [ChipSpec; 20] = [
         &MMIO_PROFILE_G16G,
     ),
     sksm_spec(
-        "Apple G16S (M4 Pro)",
-        0x6040,
-        16,
-        'S',
-        200,
-        TIER_HAL200,
-        CHIP_F_RAY_TRAVERSAL | CHIP_F_CLEAN_TABLES | CHIP_F_PAGE_TLBI | CHIP_F_COPROC_BUFFERS,
-        5,
-        62,
-        0,
-        0,
-        0,
-        0x02_8800_0000,
-        &MMIO_PROFILE_G16S,
-        &AON_PTD_EMPTY,
-    ),
-    sksm_spec(
-        "Apple G16C (M4 Max)",
-        0x6041,
-        16,
-        'C',
-        200,
-        TIER_HAL200,
-        CHIP_F_RAY_TRAVERSAL | CHIP_F_CLEAN_TABLES | CHIP_F_PAGE_TLBI | CHIP_F_COPROC_BUFFERS,
-        5,
-        62,
-        0,
-        0,
-        0,
-        0x02_8800_0000,
-        &MMIO_PROFILE_G16C,
-        &AON_PTD_EMPTY,
-    ),
-    sksm_spec(
         "Apple G17P (A18 Pro)",
         0x8140,
         17,
         'P',
         200,
         TIER_HAL200,
-        CHIP_F_DUAL_ASC
-            | CHIP_F_RAY_TRAVERSAL
-            | CHIP_F_FABRIC_BRIDGE
-            | CHIP_F_COPROC_BUFFERS
-            | CHIP_F_SKSM_AWAIT_ACK
-            | CHIP_F_ABI_FIXED_26_6,
+        CHIP_F_DUAL_ASC | CHIP_F_RAY_TRAVERSAL | CHIP_F_FABRIC_BRIDGE | CHIP_F_SKSM_AWAIT_ACK,
         5,
         62,
         0,
@@ -998,30 +477,6 @@ pub(crate) static CHIPS: [ChipSpec; 20] = [
         &AON_PTD_EMPTY,
     ),
     sksm_spec(
-        "Apple G17G (M5)",
-        0x8142,
-        17,
-        'G',
-        300,
-        TIER_HAL300,
-        CHIP_F_DUAL_ASC
-            | CHIP_F_RAY_TRAVERSAL
-            | CHIP_F_SHARED_RO_SPARSE
-            | CHIP_F_PERSISTENT_GATING
-            | CHIP_F_TYPED_DEPS
-            | CHIP_F_M5_FW_PREP
-            | CHIP_F_COPROC_BUFFERS
-            | CHIP_F_SKSM_AWAIT_ACK,
-        5,
-        62,
-        SPARSE_RO_OFFSET_G17,
-        0x40000,
-        0x0001_8244,
-        0x05_8000_0000,
-        &MMIO_PROFILE_G17G,
-        &AON_PTD_G17G,
-    ),
-    sksm_spec(
         "Apple G17S (M5 Pro)",
         0x6050,
         17,
@@ -1030,15 +485,9 @@ pub(crate) static CHIPS: [ChipSpec; 20] = [
         TIER_HAL300,
         CHIP_F_DUAL_ASC
             | CHIP_F_RAY_TRAVERSAL
-            | CHIP_F_SHARED_RO_SPARSE
-            | CHIP_F_PERSISTENT_GATING
-            | CHIP_F_TYPED_DEPS
             | CHIP_F_CLEAN_TABLES
             | CHIP_F_M5_FW_PREP
-            | CHIP_F_COPROC_BUFFERS
-            | CHIP_F_G17_PIPE2_RENDER
             | CHIP_F_SKSM_AWAIT_ACK
-            | CHIP_F_REFINE_BY_HW_ID
             | CHIP_F_M5_COMPUTE_RESOURCES,
         5,
         62,
@@ -1049,116 +498,10 @@ pub(crate) static CHIPS: [ChipSpec; 20] = [
         &MMIO_PROFILE_G17S,
         &AON_PTD_G17S,
     ),
-    sksm_spec(
-        "Apple G17C (M5 Max)",
-        0x6051,
-        17,
-        'C',
-        300,
-        TIER_HAL300,
-        CHIP_F_DUAL_ASC
-            | CHIP_F_RAY_TRAVERSAL
-            | CHIP_F_SHARED_RO_SPARSE
-            | CHIP_F_PERSISTENT_GATING
-            | CHIP_F_TYPED_DEPS
-            | CHIP_F_CLEAN_TABLES
-            | CHIP_F_PAGE_TLBI
-            | CHIP_F_M5_FW_PREP
-            | CHIP_F_COPROC_BUFFERS
-            | CHIP_F_G17_PIPE2_RENDER
-            | CHIP_F_SKSM_AWAIT_ACK,
-        5,
-        62,
-        SPARSE_RO_OFFSET_G17,
-        0x40000,
-        0x0002_fe02,
-        0x23_0000_0000,
-        &MMIO_PROFILE_G17C,
-        &AON_PTD_G17C,
-    ),
-    sksm_spec(
-        "Apple G17D (M5 Ultra)",
-        0x6052,
-        17,
-        'D',
-        300,
-        TIER_HAL300,
-        CHIP_F_DUAL_ASC
-            | CHIP_F_RAY_TRAVERSAL
-            | CHIP_F_SHARED_RO_SPARSE
-            | CHIP_F_PERSISTENT_GATING
-            | CHIP_F_TYPED_DEPS
-            | CHIP_F_CLEAN_TABLES
-            | CHIP_F_PAGE_TLBI
-            | CHIP_F_M5_FW_PREP
-            | CHIP_F_COPROC_BUFFERS
-            | CHIP_F_G17_PIPE2_RENDER
-            | CHIP_F_SKSM_AWAIT_ACK,
-        5,
-        62,
-        SPARSE_RO_OFFSET_G17,
-        0x40000,
-        0x0006_0000,
-        0x23_0000_0000,
-        &MMIO_PROFILE_G17D,
-        &AON_PTD_G17D,
-    ),
-    sksm_spec(
-        "Apple G18G (M6)",
-        0x8152,
-        18,
-        'G',
-        400,
-        TIER_HAL400,
-        CHIP_F_DUAL_ASC
-            | CHIP_F_RAY_TRAVERSAL
-            | CHIP_F_SHARED_RO_SPARSE
-            | CHIP_F_PERSISTENT_GATING
-            | CHIP_F_TYPED_DEPS
-            | CHIP_F_COPROC_BUFFERS
-            | CHIP_F_SKSM_AWAIT_ACK,
-        3,
-        63,
-        SPARSE_RO_OFFSET_G17,
-        0x40000,
-        0x0001_8244,
-        0x05_8000_0000,
-        &MMIO_PROFILE_G18G,
-        &AON_PTD_G17G,
-    ),
 ];
 
 pub(crate) fn lookup_by_id(chip_id: u32) -> Option<&'static ChipSpec> {
     CHIPS.iter().find(|c| c.chip_id == chip_id)
-}
-
-/// Refine a shared multi-variant DT compatible (such as `gpu,t6050`) to its exact
-/// architectural variant (`S`/`C`/`D`) using live SGX hardware ID registers.
-fn refine_by_hw_id(
-    spec: &'static ChipSpec,
-    family: u32,
-    hw_variant: u32,
-    num_dies: u32,
-) -> &'static ChipSpec {
-    if !spec.has_flag(CHIP_F_REFINE_BY_HW_ID) {
-        return spec;
-    }
-    let target_variant: u32 = if num_dies >= 2 || hw_variant == 6 {
-        'D' as u32
-    } else if hw_variant == 4 {
-        'C' as u32
-    } else {
-        return spec;
-    };
-    let expected_gen = if family == 0x0b { 17 } else { spec.gpu_gen };
-    CHIPS
-        .iter()
-        .find(|c| {
-            c.gpu_gen == expected_gen
-                && c.hal_gen == spec.hal_gen
-                && c.gpu_variant == target_variant
-        })
-        .unwrap_or(spec)
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -1184,7 +527,7 @@ pub(crate) struct Topology {
 
 impl Topology {
     pub(crate) fn discover(
-        spec: &mut &'static ChipSpec,
+        spec: &ChipSpec,
         sgx_base: *mut u8,
         sgx_size: u64,
         mem_limit_pct: u32,
@@ -1217,8 +560,6 @@ impl Topology {
             };
             let id_ver = rd(regs::SGX_ID_VERSION);
             let counts = rd(regs::SGX_ID_COUNTS_1);
-            let family = (id_ver >> 24) & 0xff;
-            let variant = (id_ver >> 16) & 0xff;
             let cores_per_cl = counts & 0xff;
             let cl_per_die = (counts >> 8) & 0xff;
             let dies = (counts >> 16) & 0xf;
@@ -1237,23 +578,14 @@ impl Topology {
                 t.num_clusters_total = (cl_per_die * t.num_dies).clamp(1, MAX_CLUSTERS as u32);
             }
 
-            *spec = refine_by_hw_id(*spec, family, variant, t.num_dies);
-
             let total_slots = t.num_clusters_total * t.num_cores_per_cluster;
             let mut raw = [0u32; 3];
-            if spec.gpu_gen == 13 || (spec.gpu_gen == 14 && spec.gpu_variant == 'G' as u32) {
-                raw[0] = rd(regs::SGX_CORE_MASK_G13_0);
-                if total_slots > 32 {
-                    raw[1] = rd(regs::SGX_CORE_MASK_G13_1);
-                }
-            } else {
-                raw[0] = rd(regs::SGX_CORE_MASK_G14X_0);
-                if total_slots > 32 {
-                    raw[1] = rd(regs::SGX_CORE_MASK_G14X_1);
-                }
-                if total_slots > 64 {
-                    raw[2] = rd(regs::SGX_CORE_MASK_G14X_2);
-                }
+            raw[0] = rd(regs::SGX_CORE_MASK_G14X_0);
+            if total_slots > 32 {
+                raw[1] = rd(regs::SGX_CORE_MASK_G14X_1);
+            }
+            if total_slots > 64 {
+                raw[2] = rd(regs::SGX_CORE_MASK_G14X_2);
             }
             if raw[0] != 0 || raw[1] != 0 || raw[2] != 0 {
                 unpack_core_masks(&mut t, spec.gpu_gen, &raw);
