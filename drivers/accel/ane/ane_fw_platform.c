@@ -451,19 +451,19 @@ const struct ane_fw_platform ane_t8132_platform = {
  * bytes at 0xb4f80) and text_env (0x20 at 0xb8f80); the code pin is the
  * image's TEXT with both zeroed.
  */
-static const u8 ane_h17_code_26b123[] = {
+static const u8 ane_t8140_code_26b123[] = {
 	0x41, 0x22, 0x9f, 0x2b, 0xa4, 0xce, 0x5a, 0x4b,
 	0xf1, 0xbd, 0x4a, 0xdc, 0xfd, 0x62, 0x24, 0xb0,
 	0x53, 0x3c, 0xd4, 0xee, 0x3a, 0x2a, 0xc0, 0xf1,
 	0x3e, 0x28, 0x35, 0x48, 0x05, 0x0a, 0xe1, 0xe5,
 };
 
-static const struct ane_fw_platform ane_h17_platform_26b123 = {
+static const struct ane_fw_platform ane_t8140_platform_26b123 = {
 	ANE_T8140_PLATFORM,
 	.build_name = "27.2 26B123",
 	.preload_dva = { 0x10000000000, 0x100000bc000 },
 	.preload_size = { 0xbc000, 0x2b0000 },
-	.text_code_pin = ane_h17_code_26b123,
+	.text_code_pin = ane_t8140_code_26b123,
 	.text_env = { { 0xb4f80, 0x4000 }, { 0xb8f80, 0x20 } },
 };
 
@@ -473,7 +473,7 @@ const struct ane_fw_platform ane_h17_platform = {
 	.preload_dva = { 0x10000000000, 0x100000c0000 },
 	.preload_size = { 0xc0000, 0x2ac000 },
 	.text_pin = ane_h17_text_pin_26_6_2,
-	.next_build = &ane_h17_platform_26b123,
+	.next_build = &ane_t8140_platform_26b123,
 };
 
 /*
