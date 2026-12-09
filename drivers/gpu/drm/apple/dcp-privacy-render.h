@@ -335,4 +335,175 @@ dcp_privacy_pixel(const struct dcp_privacy_layout *g, unsigned int mask,
 	return (unsigned int)alpha << 24 | dcp_privacy_rgb_mix(0, rgb, strength);
 }
 
+/*
+ * The dot (style dot, default next to a notch; Ryan 2026-12-09): one static
+ * filled circle, 6 pt across, 8 pt right of the notch, centred in the top
+ * bar. One source: solid. Two: left and right halves, a microphone left and
+ * the camera right (both microphones: main left, low-power right). Three:
+ * thirds of a conic from -20 degrees, main mic 0-80, low-power 120-200,
+ * camera 240-320, blending between them. Colours meet in a soft band of 20 %
+ * of the diameter. No glow, no backing, no outline.
+ */
+#define DCP_PRIVACY_DOT_PT		6
+#define DCP_PRIVACY_DOT_GAP_PT		8
+#define DCP_PRIVACY_DOT_BLEND_PERCENT	20
+/* Pixels per point: 1 at about 110 ppi, 2 on the 2x panels (220-254 ppi). */
+#define DCP_PRIVACY_PPI_PER_SCALE	110
+
+struct dcp_privacy_dot {
+	/* The image, in native scanout pixels. */
+	int x, y, width, height;
+	/* Centre and radius inside the image, in DCP_PRIVACY_UNIT. */
+	int cx, cy, radius;
+};
+
+/* Panel pixels per point, from the panel's width in pixels and in millimetres. */
+static inline int dcp_privacy_dot_scale(int width, int width_mm)
+{
+	int ppi, scale;
+
+	if (width_mm <= 0)
+		return 2;
+	ppi = width * 254 / (width_mm * 10);
+	scale = (ppi + DCP_PRIVACY_PPI_PER_SCALE / 2) / DCP_PRIVACY_PPI_PER_SCALE;
+	return scale < 1 ? 1 : scale > 4 ? 4 : scale;
+}
+
+/*
+ * Lay the dot out next to @notch (native scanout pixels, the notch rows
+ * scanned out at the top: @notch_rows tall). False when it does not fit.
+ */
+static inline bool dcp_privacy_dot_layout(int width, int height, int notch_rows, int scale,
+					  const struct dcp_privacy_rect *notch,
+					  struct dcp_privacy_dot *d)
+{
+	const int unit = DCP_PRIVACY_UNIT;
+	int diameter = DCP_PRIVACY_DOT_PT * scale;
+	int gap = DCP_PRIVACY_DOT_GAP_PT * scale;
+	int bar = notch_rows > 0 ? notch_rows : notch->height;
+	/* Centre in units, on the panel. */
+	int cx = (notch->x + notch->width + gap) * unit + diameter * unit / 2;
+	int cy = bar * unit / 2;
+	int left, top;
+
+	if (scale < 1 || diameter < 2 || bar < diameter || width < DCP_PRIVACY_MIN_SURFACE ||
+	    height < DCP_PRIVACY_MIN_SURFACE || width > 16384 || height > 16384)
+		return false;
+	/* One pixel of edge on each side, for the anti-aliased rim. */
+	left = cx / unit - diameter / 2 - 1;
+	top = cy / unit - diameter / 2 - 1;
+	*d = (struct dcp_privacy_dot){
+		.width = diameter + 2,
+		.height = diameter + 2,
+		.radius = diameter * unit / 2,
+	};
+	if (d->width < DCP_PRIVACY_MIN_SURFACE)
+		d->width = DCP_PRIVACY_MIN_SURFACE;
+	if (d->height < DCP_PRIVACY_MIN_SURFACE)
+		d->height = DCP_PRIVACY_MIN_SURFACE;
+	if (left < 0 || top < 0 || left + d->width > width || top + d->height > height)
+		return false;
+	/* The image keeps its minimum size; the dot sits at its left and top. */
+	d->x = left;
+	d->y = top;
+	d->cx = cx - left * unit;
+	d->cy = cy - top * unit;
+	return true;
+}
+
+/*
+ * atan2 in degrees (0-359), measured clockwise from straight up: the angle of
+ * a CSS conic gradient. Integer only, within about 0.1 degree.
+ */
+static inline int dcp_privacy_conic_angle(int dx, int dy)
+{
+	/* Clockwise from up: x to the right, y up. */
+	long long x = dy < 0 ? -(long long)dy : dy, y = dx < 0 ? -(long long)dx : dx;
+	long long z, a;
+	bool swap = y > x;
+	int deg;
+
+	if (!dx && !dy)
+		return 0;
+	/* z = min/max in Q14; atan(z) ~ 45z - z(z-1)(14.02 + 3.79z) degrees. */
+	z = swap ? (x << 14) / y : (y << 14) / x;
+	a = 45 * z - ((z * (z - (1 << 14))) >> 14) * (14020 + (3790 * z >> 14)) / 1000;
+	deg = (int)((a + (1 << 13)) >> 14);
+	if (swap)
+		deg = 90 - deg;
+	/* deg is the angle off the vertical axis, 0-90, towards the right. */
+	if (dy > 0)
+		deg = 180 - deg;	/* lower half */
+	if (dx < 0)
+		deg = 360 - deg;	/* left half */
+	return deg % 360;
+}
+
+static inline unsigned int dcp_privacy_dot_colour(const struct dcp_privacy_dot *d,
+						   unsigned int mask, int sx, int sy)
+{
+	unsigned int count = !!(mask & DCP_PRIVACY_CAMERA) + !!(mask & DCP_PRIVACY_HQ_MIC) +
+			     !!(mask & DCP_PRIVACY_RAW_MIC);
+	int band = 2 * d->radius * DCP_PRIVACY_DOT_BLEND_PERCENT / 100;
+
+	if (count == 1)
+		return mask & DCP_PRIVACY_CAMERA ? DCP_PRIVACY_GREEN :
+		       mask & DCP_PRIVACY_HQ_MIC ? DCP_PRIVACY_RED : DCP_PRIVACY_ORANGE;
+	if (count == 2) {
+		unsigned int left, right;
+
+		if (mask & DCP_PRIVACY_CAMERA) {
+			left = mask & DCP_PRIVACY_HQ_MIC ? DCP_PRIVACY_RED : DCP_PRIVACY_ORANGE;
+			right = DCP_PRIVACY_GREEN;
+		} else {
+			left = DCP_PRIVACY_RED;
+			right = DCP_PRIVACY_ORANGE;
+		}
+		return dcp_privacy_rgb_mix(left, right,
+					   dcp_privacy_scale(sx - d->cx + band / 2, band));
+	}
+	/* Three: the conic, from -20 degrees. */
+	{
+		static const struct { int from, to; unsigned int a, b; } stops[] = {
+			{ 0, 80, DCP_PRIVACY_RED, DCP_PRIVACY_RED },
+			{ 80, 120, DCP_PRIVACY_RED, DCP_PRIVACY_ORANGE },
+			{ 120, 200, DCP_PRIVACY_ORANGE, DCP_PRIVACY_ORANGE },
+			{ 200, 240, DCP_PRIVACY_ORANGE, DCP_PRIVACY_GREEN },
+			{ 240, 320, DCP_PRIVACY_GREEN, DCP_PRIVACY_GREEN },
+			{ 320, 360, DCP_PRIVACY_GREEN, DCP_PRIVACY_RED },
+		};
+		int angle = (dcp_privacy_conic_angle(sx - d->cx, sy - d->cy) + 20) % 360;
+		unsigned int i;
+
+		for (i = 0; i < 6; i++)
+			if (angle < stops[i].to)
+				return dcp_privacy_rgb_mix(stops[i].a, stops[i].b,
+							   dcp_privacy_scale(angle - stops[i].from,
+									     stops[i].to - stops[i].from));
+		return DCP_PRIVACY_RED;
+	}
+}
+
+static inline unsigned int dcp_privacy_dot_pixel(const struct dcp_privacy_dot *d,
+						  unsigned int mask, int x, int y,
+						  bool premultiplied)
+{
+	const int unit = DCP_PRIVACY_UNIT;
+	int sx = x * unit + unit / 2, sy = y * unit + unit / 2;
+	long long dx = sx - d->cx, dy = sy - d->cy;
+	int distance, alpha;
+	unsigned int rgb;
+
+	if (!(mask & (DCP_PRIVACY_CAMERA | DCP_PRIVACY_HQ_MIC | DCP_PRIVACY_RAW_MIC)))
+		return 0;
+	distance = (int)int_sqrt((unsigned long)(dx * dx + dy * dy));
+	alpha = dcp_privacy_scale(d->radius - distance + unit / 2, unit);
+	if (!alpha)
+		return 0;
+	rgb = dcp_privacy_dot_colour(d, mask, sx, sy);
+	if (premultiplied)
+		rgb = dcp_privacy_rgb_mix(0, rgb, alpha);
+	return (unsigned int)alpha << 24 | rgb;
+}
+
 #endif /* APPLE_DCP_PRIVACY_RENDER_H */
