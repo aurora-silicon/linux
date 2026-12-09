@@ -289,6 +289,10 @@ static int platform_suspend_prepare_noirq(suspend_state_t state)
 /* DEBUG (linux#5215): set by a platform driver to place a reset in the early resume. */
 void (*pm_debug_wake_crumb)(u8 step);
 EXPORT_SYMBOL_GPL(pm_debug_wake_crumb);
+bool pm_debug_wake_irq_window;
+EXPORT_SYMBOL_GPL(pm_debug_wake_irq_window);
+void (*pm_debug_wake_irq_prepare)(void);
+EXPORT_SYMBOL_GPL(pm_debug_wake_irq_prepare);
 
 static void platform_resume_noirq(suspend_state_t state)
 {
@@ -449,6 +453,9 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
 {
 	int error;
 
+	/* DEBUG (linux#5215): devices suspended (wake IRQs enabled), process context */
+	if (READ_ONCE(pm_debug_wake_irq_prepare))
+		pm_debug_wake_irq_prepare();
 	error = platform_suspend_prepare(state);
 	if (error)
 		goto Platform_finish;
@@ -503,11 +510,13 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
 		}
 		syscore_resume();
 		pm_wake_crumb(0x58);
+		WRITE_ONCE(pm_debug_wake_irq_window, true);
 	}
 
 	system_state = SYSTEM_RUNNING;
 
 	arch_suspend_enable_irqs();
+	WRITE_ONCE(pm_debug_wake_irq_window, false);
 	pm_wake_crumb(0x59);
 	BUG_ON(irqs_disabled());
 

@@ -8,6 +8,10 @@
 
 #ifdef CONFIG_SUSPEND
 extern void (*pm_debug_wake_crumb)(u8 step);
+/* Set from after syscore_resume() until arch_suspend_enable_irqs() has returned. */
+extern bool pm_debug_wake_irq_window;
+/* Called before each suspend's device suspend, in process context. */
+extern void (*pm_debug_wake_irq_prepare)(void);
 
 static inline void pm_wake_crumb(u8 step)
 {

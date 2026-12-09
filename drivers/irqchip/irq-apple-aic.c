@@ -52,9 +52,11 @@
 #include <linux/io.h>
 #include <linux/irqchip.h>
 #include <linux/irqchip/arm-vgic-info.h>
+#include <linux/irqdesc.h>
 #include <linux/irqdomain.h>
 #include <linux/jump_label.h>
 #include <linux/limits.h>
+#include <linux/pm-wake-crumb.h>
 #include <linux/of_address.h>
 #include <linux/soc/apple/sleep.h>
 #include <linux/slab.h>
@@ -614,8 +616,75 @@ static void aic_irq_eoi(struct irq_data *d)
 		aic_irq_unmask(d);
 }
 
+/*
+ * DEBUG (linux#5215): name the first interrupts handled when the boot CPU unmasks IRQ/FIQ
+ * after syscore_resume(). Before each suspend, AIC lines whose action is IRQF_NO_SUSPEND or
+ * wake-enabled, and chained parents, get codes 0xc1..0xde (map printed, "wake irq crumb");
+ * any other IRQ is 0xc0. FIQs: 0xe1 CNTP, 0xe2 CNTV, 0xe3 guest CNTP, 0xe4 guest CNTV,
+ * 0xe5 CPU PMC, 0xe6 uncore PMC, 0xe7 fast IPI, 0xe8 AIC IPI. 0xef: that handler returned.
+ */
+#define AIC_WAKE_CRUMBS	30
+static u32 aic_wake_crumb_hwirq[AIC_WAKE_CRUMBS];
+static unsigned int aic_wake_crumb_n;
+
+static void aic_wake_irq_prepare(void)
+{
+	struct aic_irq_chip *ic = aic_irqc;
+	u32 hwirq[AIC_WAKE_CRUMBS];
+	unsigned int virqs[AIC_WAKE_CRUMBS];
+	unsigned int n = 0, j;
+	int die, i;
+
+	for (die = 0; die < ic->nr_die; die++) {
+		for (i = 0; i < ic->nr_irq && n < AIC_WAKE_CRUMBS; i++) {
+			u32 hw = AIC_IRQ_HWIRQ(die, i);
+			unsigned int virq = irq_find_mapping(ic->hw_domain, hw);
+			struct irq_desc *desc = virq ? irq_to_desc(virq) : NULL;
+			bool pick;
+
+			if (!desc)
+				continue;
+			if (desc->action)
+				pick = (desc->action->flags & IRQF_NO_SUSPEND) ||
+				       irqd_is_wakeup_set(&desc->irq_data);
+			else
+				pick = desc->handle_irq && desc->handle_irq != handle_bad_irq;
+			if (!pick)
+				continue;
+			virqs[n] = virq;
+			hwirq[n++] = hw;
+		}
+	}
+	if (n == aic_wake_crumb_n && !memcmp(hwirq, aic_wake_crumb_hwirq, n * sizeof(u32)))
+		return;
+	for (j = 0; j < n; j++) {
+		struct irq_desc *desc = irq_to_desc(virqs[j]);
+
+		pr_info("wake irq crumb %#x: hwirq %#x virq %u %s%s\n", 0xc1 + j, hwirq[j],
+			virqs[j],
+			desc->action && desc->action->name ? desc->action->name : "(chained)",
+			desc->action && (desc->action->flags & IRQF_NO_SUSPEND) ? " NO_SUSPEND" : "");
+	}
+	memcpy(aic_wake_crumb_hwirq, hwirq, n * sizeof(u32));
+	aic_wake_crumb_n = n;
+}
+
+static void aic_wake_irq_crumb(u32 event)
+{
+	unsigned int i;
+	u8 code = 0xc0;
+
+	for (i = 0; i < aic_wake_crumb_n; i++)
+		if (aic_wake_crumb_hwirq[i] == event) {
+			code = 0xc1 + i;
+			break;
+		}
+	pm_wake_crumb(code);
+}
+
 static void __exception_irq_entry aic_handle_irq(struct pt_regs *regs)
 {
+	bool crumbs = READ_ONCE(pm_debug_wake_irq_window);
 	struct aic_irq_chip *ic = aic_irqc;
 	u32 event, type, irq;
 
@@ -628,10 +697,18 @@ static void __exception_irq_entry aic_handle_irq(struct pt_regs *regs)
 		type = FIELD_GET(AIC_EVENT_TYPE, event);
 		irq = FIELD_GET(AIC_EVENT_NUM, event);
 
+		if (crumbs && event) {
+			if (type == AIC_EVENT_TYPE_IRQ)
+				aic_wake_irq_crumb(event);
+			else
+				pm_wake_crumb(0xe8);
+		}
 		if (type == AIC_EVENT_TYPE_IRQ)
 			generic_handle_domain_irq(aic_irqc->hw_domain, event);
 		else if (type == AIC_EVENT_TYPE_IPI && irq == 1)
 			aic_handle_ipi(regs);
+		if (crumbs && event)
+			pm_wake_crumb(0xef);
 		else if (event != 0)
 			pr_err_ratelimited("Unknown IRQ event %d, %d\n", type, irq);
 	} while (event);
@@ -829,8 +906,11 @@ static void aic_fiq_eoi(struct irq_data *d)
 		 ARCH_TIMER_CTRL_IT_STAT)) ==                                  \
 	 (ARCH_TIMER_CTRL_ENABLE | ARCH_TIMER_CTRL_IT_STAT))
 
+#define FCRUMB(v) do { if (fcrumbs) pm_wake_crumb(v); } while (0)
 static void __exception_irq_entry aic_handle_fiq(struct pt_regs *regs)
 {
+	bool fcrumbs = READ_ONCE(pm_debug_wake_irq_window);
+
 	/*
 	 * It would be really nice if we had a system register that lets us get
 	 * the FIQ source state without having to peek down into sources...
@@ -847,16 +927,25 @@ static void __exception_irq_entry aic_handle_fiq(struct pt_regs *regs)
 	 */
 
 	if (static_branch_likely(&use_fast_ipi) &&
-	    (read_sysreg_s(SYS_IMP_APL_IPI_SR_EL1) & IPI_SR_PENDING))
+	    (read_sysreg_s(SYS_IMP_APL_IPI_SR_EL1) & IPI_SR_PENDING)) {
+		FCRUMB(0xe7);
 		aic_handle_ipi(regs);
+		FCRUMB(0xef);
+	}
 
-	if (TIMER_FIRING(read_sysreg(cntp_ctl_el0)))
+	if (TIMER_FIRING(read_sysreg(cntp_ctl_el0))) {
+		FCRUMB(0xe1);
 		generic_handle_domain_irq(aic_irqc->hw_domain,
 					  AIC_FIQ_HWIRQ(AIC_TMR_EL0_PHYS));
+		FCRUMB(0xef);
+	}
 
-	if (TIMER_FIRING(read_sysreg(cntv_ctl_el0)))
+	if (TIMER_FIRING(read_sysreg(cntv_ctl_el0))) {
+		FCRUMB(0xe2);
 		generic_handle_domain_irq(aic_irqc->hw_domain,
 					  AIC_FIQ_HWIRQ(AIC_TMR_EL0_VIRT));
+		FCRUMB(0xef);
+	}
 
 	if (is_kernel_in_hyp_mode()) {
 		uint64_t enabled = aic_irqc->info.vm_timer_fiq_readonly ?
@@ -864,25 +953,35 @@ static void __exception_irq_entry aic_handle_fiq(struct pt_regs *regs)
 			read_sysreg_s(SYS_IMP_APL_VM_TMR_FIQ_ENA_EL2);
 
 		if ((enabled & VM_TMR_FIQ_ENABLE_P) &&
-		    TIMER_FIRING(read_sysreg_s(SYS_CNTP_CTL_EL02)))
+		    TIMER_FIRING(read_sysreg_s(SYS_CNTP_CTL_EL02))) {
+			FCRUMB(0xe3);
 			generic_handle_domain_irq(aic_irqc->hw_domain,
 						  AIC_FIQ_HWIRQ(AIC_TMR_EL02_PHYS));
+			FCRUMB(0xef);
+		}
 
 		if ((enabled & VM_TMR_FIQ_ENABLE_V) &&
-		    TIMER_FIRING(read_sysreg_s(SYS_CNTV_CTL_EL02)))
+		    TIMER_FIRING(read_sysreg_s(SYS_CNTV_CTL_EL02))) {
+			FCRUMB(0xe4);
 			generic_handle_domain_irq(aic_irqc->hw_domain,
 						  AIC_FIQ_HWIRQ(AIC_TMR_EL02_VIRT));
+			FCRUMB(0xef);
+		}
 	}
 
 	if ((read_sysreg_s(SYS_IMP_APL_PMCR0_EL1) & (PMCR0_IMODE | PMCR0_IACT)) ==
-			(FIELD_PREP(PMCR0_IMODE, PMCR0_IMODE_FIQ) | PMCR0_IACT))
+			(FIELD_PREP(PMCR0_IMODE, PMCR0_IMODE_FIQ) | PMCR0_IACT)) {
+		FCRUMB(0xe5);
 		generic_handle_domain_irq(aic_irqc->hw_domain,
 					  AIC_FIQ_HWIRQ(AIC_CPU_PMU_P));
+		FCRUMB(0xef);
+	}
 
 	if (static_branch_likely(&use_fast_ipi) &&
 	    (FIELD_GET(UPMCR0_IMODE, read_sysreg_s(SYS_IMP_APL_UPMCR0_EL1)) == UPMCR0_IMODE_FIQ) &&
 	    (read_sysreg_s(SYS_IMP_APL_UPMSR_EL1) & UPMSR_IACT)) {
 		/* Same story with uncore PMCs */
+		FCRUMB(0xe6);
 		pr_err_ratelimited("Uncore PMC FIQ fired. Masking.\n");
 		sysreg_clear_set_s(SYS_IMP_APL_UPMCR0_EL1, UPMCR0_IMODE,
 				   FIELD_PREP(UPMCR0_IMODE, UPMCR0_IMODE_OFF));
@@ -1591,6 +1690,7 @@ static int __init aic_of_ic_init(struct device_node *node, struct device_node *p
 		pr_warn("Cannot track the CPUs that accept IRQs\n");
 
 	aic_sleep_init(irqc);
+	WRITE_ONCE(pm_debug_wake_irq_prepare, aic_wake_irq_prepare);
 
 	if (is_kernel_in_hyp_mode()) {
 		struct irq_fwspec mi = {
