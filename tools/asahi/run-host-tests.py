@@ -1172,6 +1172,7 @@ SUITES = [
     ('fwabi-dcp-gen', FWABI, ['python3', '-I', '-B', 'dcp-fw-gen-tests.py']),
     ('fwabi-dcp-gen-drop-used', FWABI, ['python3', '-I', '-B', 'dcp-fw-gen-tests.py', '--mutation', 'drop-used'], KILL),
     ('fwabi-dcp-gen-renumber', FWABI, ['python3', '-I', '-B', 'dcp-fw-gen-tests.py', '--mutation', 'renumber'], KILL),
+    ('fwabi-dcp-gen-shape-shift', FWABI, ['python3', '-I', '-B', 'dcp-fw-gen-tests.py', '--mutation', 'shape-shift'], KILL),
     ('fwabi-dcp-push-sizes', FWABI, ['python3', '-I', '-B', 'dcp-push-sizes-tests.py']),
     ('fwabi-dcp-push-sizes-fact-size', FWABI, ['python3', '-I', '-B', 'dcp-push-sizes-tests.py', '--mutation', 'fact-size'], KILL),
     ('fwabi-dcp-push-sizes-unmapped', FWABI, ['python3', '-I', '-B', 'dcp-push-sizes-tests.py', '--mutation', 'unmapped'], KILL),

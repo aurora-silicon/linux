@@ -14,7 +14,9 @@ C table of them:
 --check FILE checks the driver's method table for that interface (in FILE,
 e.g. iomfb_v27.c's dcp_methods_27_2) against the facts: every tag the
 driver calls must be a method of that firmware interface. --all checks
-every table in BINDINGS against its interface. The pushed payload sizes are
+every table in BINDINGS against its interface; a table in SHAPE_BASES (a
+SoC's renumbering of another table) must also give each method the request
+and reply sizes of the base table's tag for it. The pushed payload sizes are
 dcp-push-sizes.py's check.
 
 Usage: tools/aurora-fwabi/dcp-fw-gen.py [--facts JSON] [--interface 27.2]
@@ -39,8 +41,18 @@ BINDINGS = [
     ('iomfb_h17p.c', 'dcp_methods', '26.6.2-h17p'),
     ('iomfb_v27.c', 'dcp_methods_27_0', '27.0'),
     ('iomfb_v27.c', 'dcp_methods_27_2', '27.2'),
+    ('iomfb_v27.c', 'dcp_methods_27_2_h17p', '27.2-h17p'),
     ('iomfb_v27.c', 'dcp_methods_27_3', '27.3'),
 ]
+
+# Tables that renumber another table for one SoC's interface:
+# (source, table) -> (base table in the same source, base interface). Every
+# method such a table names must have, in its interface, the request and reply
+# sizes that the base table's tag for the same driver method has in the base
+# interface, and the table must name every method the base table names.
+SHAPE_BASES = {
+    ('iomfb_v27.c', 'dcp_methods_27_2_h17p'): ('dcp_methods_27_2', '27.2'),
+}
 
 
 def load(path, interface):
@@ -69,6 +81,25 @@ def driver_tags(source, table):
     return re.findall(r'IOMFB_METHOD\("(A\d{3})"', m[1])
 
 
+def driver_entries(source, table):
+    """{driver method: tag} of a method table."""
+    m = re.search(rf'{table}\[\w+\]\s*=\s*\{{(.*?)\n\}};', source, re.S)
+    assert m, f'{table}: no such method table'
+    return {fn: tag for tag, fn in re.findall(r'IOMFB_METHOD\("(A\d{3})",\s*(\w+)\)', m[1])}
+
+
+def check_shapes(methods, base_methods, source, table, base_table):
+    """A renumbered table: each method's sizes equal those of the base table's tag for it."""
+    mine, base = driver_entries(source, table), driver_entries(source, base_table)
+    assert set(mine) == set(base), \
+        f'{table}: methods differ from {base_table}: {sorted(set(mine) ^ set(base))}'
+    bad = [f'{fn} {base[fn]}{base_methods.get(base[fn])} -> {tag}{methods.get(tag)}'
+           for fn, tag in sorted(mine.items())
+           if None in (methods.get(tag) or (None,)) or methods.get(tag) != base_methods.get(base[fn])]
+    assert not bad, f'{table}: sizes differ from {base_table}: {"; ".join(bad)}'
+    moved = sum(mine[fn] != base[fn] for fn in mine)
+    print(f'{table}: all {len(mine)} methods have the sizes of their {base_table} tag ({moved} renumbered)')
+
 def check(methods, source, table):
     used = driver_tags(source, table)
     assert used, f'{table}: no methods'
@@ -88,6 +119,10 @@ def main():
     if a.all:
         for source, table, interface in BINDINGS:
             check(load(a.facts, interface), (DCP / source).read_text(), table)
+            if (source, table) in SHAPE_BASES:
+                base_table, base_interface = SHAPE_BASES[(source, table)]
+                check_shapes(load(a.facts, interface), load(a.facts, base_interface),
+                             (DCP / source).read_text(), table, base_table)
         return
     methods = load(a.facts, a.interface)
     if a.check:
