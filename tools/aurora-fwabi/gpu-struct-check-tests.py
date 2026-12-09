@@ -95,6 +95,9 @@ DRIVER_MUTATIONS = {
 COPY_MUTATIONS = {
     'copy-m5': ('m5/initdata.rs', 'const MAIN_SECONDARY_KIND: usize = 0x300;', 'const MAIN_SECONDARY_KIND: usize = 0x304;'),
     'copy-g17': ('g17/fw/m5/initdata.rs', 'const MAIN_SECONDARY_KIND: usize = 0x300;', 'const MAIN_SECONDARY_KIND: usize = 0x308;'),
+    # Same name and value, another field: the copy is stored at another width.
+    'copy-use': ('m5/initdata.rs', 'put_u64(out, G18G_26A428_MAIN_SECONDARY_POLICY_PTR,',
+                 'put_u32(out, G18G_26A428_MAIN_SECONDARY_POLICY_PTR,'),
 }
 TABLE_MUTATIONS = {
     'table-wrong-role': lambda: chk.WRITES.__setitem__(
