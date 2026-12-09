@@ -106,6 +106,19 @@ G14G, G14X on 13.5 (22G74) and 27.2 (26B123)) and for the encoder kext on
 field layouts as the debug-kit run in every region it maps (16 regions,
 4 chips).
 
+## Sleep power-state lists
+
+Some suspend-to-RAM profiles (`drivers/soc/apple/sleep-t*.h`) carry lists of
+every PMGR power-state word: the entry saves and lowers them, and the wake
+restores them. These lists are not captured from a running Mac. They are the
+power-controller nodes that the SoC's pmgr dtsi gives under one PMGR
+instance, and that dtsi comes from the restore image's ADT.
+`sleep-dt-check.py` (suite `fwabi-sleep-dt`) checks that each bound list is
+the same set, with no duplicates. The other lists in those headers are
+deliberate selections rather than copies of the DT (T6030 leaves out its
+memory-controller domains and adds words the DT does not describe), so they
+stay PLANNED until a check against the ADT replaces it.
+
 ## A new SoC
 
 The goal is that support for a new SoC or board starts from its restore image.
