@@ -64,7 +64,6 @@ extern "C" {
     fn asahi_g17_power_lower(dev: *mut core::ffi::c_void) -> core::ffi::c_int;
     fn asahi_g17_power_raise(dev: *mut core::ffi::c_void, saved: u32) -> core::ffi::c_int;
     fn asahi_g17_power_auto_on(dev: *mut core::ffi::c_void, saved: u32) -> core::ffi::c_int;
-    fn asahi_g17_power_auto_state(dev: *mut core::ffi::c_void, ps_auto: u32) -> core::ffi::c_int;
     fn asahi_g16_register_pm_notify(
         dev: *mut core::ffi::c_void,
         post_suspend: unsafe extern "C" fn(*mut bindings::device),
@@ -118,21 +117,7 @@ impl Firmware {
                 &super::fw::channels::DevCtl::idle_power_off(true),
                 true,
             ) {
-                Ok(()) | Err(EAGAIN) => {
-                    // The wake raised the domain with the word saved while busy (automatic
-                    // state active); put back the idle automatic state the boot leaves, or
-                    // the domain never gates again after the sleep.
-                    // SAFETY: `dev` is the live GPU device, its domain on.
-                    let ret =
-                        unsafe { asahi_g17_power_auto_state(self.session.dev.as_raw().cast(), 0) };
-                    if ret != 0 {
-                        dev_warn!(
-                            self.session.dev.as_ref(),
-                            "G16: post-sleep idle automatic state: {}\n",
-                            ret
-                        );
-                    }
-                }
+                Ok(()) | Err(EAGAIN) => {}
                 Err(error) => {
                     dev_warn!(
                         self.session.dev.as_ref(),
