@@ -200,7 +200,9 @@ struct iomfb_m4 {
 	size_t coproc_size;
 	/* The realtime bandwidth mailbox from the DT (0: none), see dcp_m4_bw_mailbox() */
 	u64 bw_mailbox;
-	struct work_struct backlight_work;
+	struct delayed_work backlight_work;
+	/* When the last frame or CTM swap completed (dcp->lock); 0 before the first */
+	ktime_t last_flip;
 	void __iomem *coproc;
 	struct apple_rtkit *rtkit;
 	struct mutex lock;
@@ -2978,7 +2980,7 @@ int iomfb_m4_init(struct apple_dcp *owner)
 	mutex_init(&dcp->ext_modes_lock);
 	spin_lock_init(&dcp->state_lock);
 	init_completion(&dcp->reply);
-	INIT_WORK(&dcp->backlight_work, iomfb_m4_backlight_work);
+	INIT_DELAYED_WORK(&dcp->backlight_work, iomfb_m4_backlight_work);
 	INIT_WORK(&dcp->adapt_work, iomfb_m4_adapt_work);
 	for (i = 0; i < ARRAY_SIZE(dcp->adapt); i++)
 		dcp->adapt[i] = (i % 4 == 0) ? (1LL << 32) : 0;
@@ -3970,8 +3972,9 @@ int iomfb_m4_set_ctm(struct apple_dcp *owner, const struct drm_color_ctm *ctm,
 	if (ret) {
 		dcp_m4_failed(dcp, ret);
 	} else {
+		dcp->last_flip = ktime_get();
 		if (presented)
-			*presented = dcp->runtime->swap_done_ts ?: ktime_get();
+			*presented = dcp->runtime->swap_done_ts ?: dcp->last_flip;
 		iomfb_m4_idle_cache_kick(dcp);
 	}
 out:
@@ -4186,8 +4189,9 @@ int iomfb_m4_present_at(struct apple_dcp *owner, struct drm_framebuffer *fb,
 		dcp_m4_failed(dcp, ret);
 		goto out;
 	}
+	dcp->last_flip = ktime_get();
 	if (presented)
-		*presented = dcp->runtime->swap_done_ts ?: ktime_get();
+		*presented = dcp->runtime->swap_done_ts ?: dcp->last_flip;
 	retire = dcp->active_fb;
 	dcp->active_fb = fb;
 	dcp->active_frame = frame;
@@ -4229,6 +4233,7 @@ int iomfb_m4_blank(struct apple_dcp *owner)
 		retire = dcp->active_fb;
 		dcp->active_fb = NULL;
 		memset(&dcp->active_frame, 0, sizeof(dcp->active_frame));
+		cancel_delayed_work(&dcp->backlight_work);
 		dcp->blanks++;
 		/*
 		 * Nothing is scanned out until the next frame: power the display
@@ -7264,6 +7269,8 @@ int iomfb_m4_suspend(struct apple_dcp *owner)
 			dcp->powered_off = true;
 	}
 	mutex_unlock(&dcp->lock);
+	if (!ret)
+		cancel_delayed_work_sync(&dcp->backlight_work);
 	return ret;
 }
 
@@ -7318,15 +7325,36 @@ int iomfb_m4_resume(struct apple_dcp *owner)
 	return ret;
 }
 
+/*
+ * Wait for a normal frame swap to carry a pending brightness update before
+ * sending a brightness-only swap (which holds dcp->lock across a refresh and
+ * stalls an active compositor). 25 ms covers a 60 Hz frame plus scheduling
+ * jitter while remaining imperceptible on a static screen, matching
+ * iomfb_v26_6.c's DCP_V26_BL_FLIP_WAIT.
+ */
+#define DCP_M4_BL_FLIP_WAIT_MS	25U
+
 static void iomfb_m4_backlight_work(struct work_struct *work)
 {
-	struct iomfb_m4 *dcp = container_of(work, struct iomfb_m4, backlight_work);
+	struct iomfb_m4 *dcp = container_of(to_delayed_work(work),
+					    struct iomfb_m4, backlight_work);
 	int ret;
 
 	mutex_lock(&dcp->lock);
 	if (READ_ONCE(dcp->owner->quiescing) || !dcp->runtime ||
+	    dcp->powered_off || dcp->display_off || dcp->gated ||
 	    !dcp_backlight_pending(dcp->owner) || !dcp->active_frame.dva)
 		goto out;
+	if (dcp->last_flip) {
+		s64 elapsed_ms = ktime_ms_delta(ktime_get(), dcp->last_flip);
+
+		if (elapsed_ms >= 0 && elapsed_ms < DCP_M4_BL_FLIP_WAIT_MS) {
+			mod_delayed_work(dcp->runtime->wq, &dcp->backlight_work,
+					 msecs_to_jiffies(DCP_M4_BL_FLIP_WAIT_MS -
+							  elapsed_ms));
+			goto out;
+		}
+	}
 	ret = dcp_m4_runtime_live(dcp->runtime);
 	if (!ret)
 		ret = iomfb_m4_swap(dcp, &dcp->active_frame);
@@ -7345,7 +7373,8 @@ static void iomfb_m4_backlight_kick(struct apple_dcp *owner)
 	struct iomfb_m4 *dcp = owner->v26_6;
 
 	if (dcp && dcp->runtime && !READ_ONCE(owner->quiescing))
-		queue_work(dcp->runtime->wq, &dcp->backlight_work);
+		queue_delayed_work(dcp->runtime->wq, &dcp->backlight_work,
+				   msecs_to_jiffies(DCP_M4_BL_FLIP_WAIT_MS));
 }
 
 void iomfb_m4_configure_backlight(struct apple_dcp *owner)
@@ -7372,7 +7401,7 @@ void iomfb_m4_quiesce(struct apple_dcp *owner)
 	dcp_m4_failed(dcp, -ENODEV);
 	disable_work_sync(&dcp->peer_stop_work);
 	disable_work_sync(&dcp->peer_idle_work);
-	cancel_work_sync(&dcp->backlight_work);
+	disable_delayed_work_sync(&dcp->backlight_work);
 	cancel_work_sync(&dcp->adapt_work);
 	if (dcp->runtime)
 		flush_workqueue(dcp->runtime->wq);
