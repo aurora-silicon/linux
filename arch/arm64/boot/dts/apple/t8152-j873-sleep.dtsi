@@ -70,11 +70,11 @@
 			    "mem-clk", "clk-slots",
 			    "amcc-cfg0", "amcc-cfg1", "amcc-cfg2", "amcc-cfg3";
 		/*
-		 * J873g ADT /arm-io/pmgr-child ap-wake-sources:
-		 * NUB.SPMI0.SW3 (152), SMC.CPUWakeupAP (168), SMC.OutboxNotEmpty (190),
-		 * AOP.CPUWakeupAP (5), AOP.OutboxNotEmpty (44).
+		 * T8152 ADT /arm-io/soc-misc ap-wake-sources:
+		 * NUB.SPMI0.SW3 (165), SMC.CPUWakeupAP (181), SMC.OutboxNotEmpty (237),
+		 * AOP.CPUWakeupAP (5), AOP.OutboxNotEmpty (35).
 		 */
-		apple,wake-enable = <152 168 190 5 44>;
+		apple,wake-enable = <165 181 237 5 35>;
 		/* PMU RTC: peripheral source 2, routed through NUB.SPMI0.SW3 (152). */
 		apple,spmi-pmu-sources = <0x600 0x4>;
 		apple,display-coprocessors = <&dcp_iboot>, <&dcpext_iboot>, <&dcpext1_iboot>;
