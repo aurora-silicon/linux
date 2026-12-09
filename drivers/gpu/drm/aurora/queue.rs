@@ -44,8 +44,8 @@ use crate::target::{
     TARGET_ARENA_START,
 };
 use crate::vm::{
-    Vm, CLASSIC_RENDER_SLOTS, CLASSIC_TILEMAP_BYTES, CLASSIC_TPC_BYTES, M5_CANONICAL_RESV_END,
-    M5_CANONICAL_RESV_START,
+    Vm, WnLease, CLASSIC_RENDER_SLOTS, CLASSIC_TILEMAP_BYTES, CLASSIC_TPC_BYTES,
+    M5_CANONICAL_RESV_END, M5_CANONICAL_RESV_START,
 };
 
 const MAX_IN_SYNCS: usize = 2048;
@@ -57,7 +57,6 @@ const KICK_BATCH: usize = 32;
 const SKSM_COMP_SLOTS: usize = 16;
 const SKSM_COMP_M5_DESC_SLOTS: usize = 32;
 const SKSM_COMP_REC_SLOTS: usize = 64;
-const SKSM_WN_SLOTS: usize = 63;
 const SKSM_COMP_DESC_STRIDE: usize = 0x4000;
 const SKSM_COMP_REC_STRIDE: usize = 0x2000;
 pub(crate) const SKSM_RENDER_SLOTS: usize = 8;
@@ -952,8 +951,6 @@ pub(crate) struct SksmComputeGraph {
     last_target_stamp: u32,
     submitted: u64,
     wn_next: u32,
-    wn_active_mask: u64,
-    wn_stamp: [u64; SKSM_WN_SLOTS],
     m5_installed: bool,
     /// The item producer an M5 install was published up to, until firmware consumed it
     /// (`Queue::install_m5_compute`, `Queue::install_m5_render`).
@@ -1093,38 +1090,6 @@ fn sksm_item_consumed(prod: u32, done: u32, end: u32) -> bool {
     unconsumed <= following
 }
 
-/// Reclaim retired SKSM `WorkNode` leases whose completion stamp AND firmware
-/// `WorkNode.completed` count (`>= min_comp`) have both finished.
-fn reclaim_sksm_wns(
-    ctx_cpu: *mut u8,
-    vm: &Vm,
-    active_mask: &mut u64,
-    stamps: &mut [u64; SKSM_WN_SLOTS],
-    retired_stamp: u64,
-    min_comp: u32,
-) {
-    let mut mask = *active_mask;
-    while mask != 0 {
-        let idx = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
-        let st = stamps[idx];
-        if st != 0 && retired_stamp >= st {
-            let wn_off = 0x4000 + idx * 0x100;
-            // SAFETY: `ctx_state` is 48 KiB WriteCombined DMA memory; `wn_off + 0x0c < 0x8000`.
-            let comp = unsafe {
-                u32::from_le(core::ptr::read_volatile(
-                    ctx_cpu.add(wn_off + 0x0c).cast::<u32>(),
-                ))
-            };
-            if comp >= min_comp {
-                stamps[idx] = 0;
-                *active_mask &= !(1u64 << idx);
-                vm.release_sksm_wn(idx);
-            }
-        }
-    }
-}
-
 /// A `WorkNode` index claimed in its VM for one kick (`alloc_sksm_wn`), before the kick gate. It
 /// goes back on drop unless the kick, having committed its stamp, records it in its graph (`keep`).
 struct WnClaim<'a> {
@@ -1134,15 +1099,22 @@ struct WnClaim<'a> {
 }
 
 impl WnClaim<'_> {
-    /// Record the claim in the graph's mask, to be reclaimed once `stamp` retired.
-    fn keep(
-        self,
-        active_mask: &mut u64,
-        stamps: &mut [u64; SKSM_WN_SLOTS],
-        stamp: u64,
-    ) -> (u32, usize) {
-        *active_mask |= 1u64 << self.idx;
-        stamps[self.idx] = stamp;
+    /// Keep the WorkNode for the committed command of `slot` with `stamp`, until that stamp
+    /// retired and firmware counted `min_comp` completions in the WorkNode, which lives in
+    /// `ctx_cpu` (any queue of the VM then takes it back: `Vm::reclaim_sksm_wns`).
+    fn keep(self, slot: &StampSlot, stamp: u64, ctx_cpu: *mut u8, min_comp: u32) -> (u32, usize) {
+        let wn_off = 0x4000 + self.idx * 0x100;
+        // SAFETY: `ctx_state` is 48 KiB; `wn_off + 0x0c < 0x8000`.
+        let comp = unsafe { ctx_cpu.add(wn_off + 0x0c) }.cast::<u32>();
+        self.vm.lease_sksm_wn(
+            self.idx,
+            WnLease {
+                slot: core::ptr::from_ref(slot),
+                stamp,
+                comp,
+                min_comp,
+            },
+        );
         let claimed = (self.word, self.idx);
         core::mem::forget(self);
         claimed
@@ -1156,35 +1128,17 @@ impl Drop for WnClaim<'_> {
 }
 
 /// Claim the next monotonic SKSM `WorkNode` word (`0x40, 0x41, ..., 0x7e, 0x80, ...`,
-/// skipping `idx == 63`) that is unused across all queues sharing `vm`'s ASID.
-#[allow(clippy::too_many_arguments)]
-fn alloc_sksm_wn<'a>(
-    fw: &Firmware,
-    vm: &'a Vm,
-    stamp_slot: &StampSlot,
-    ctx_cpu: *mut u8,
-    wn_next: &mut u32,
-    active_mask: &mut u64,
-    stamps: &mut [u64; SKSM_WN_SLOTS],
-    min_comp: u32,
-) -> Result<WnClaim<'a>> {
-    reclaim_sksm_wns(
-        ctx_cpu,
-        vm,
-        active_mask,
-        stamps,
-        stamp_slot.retired_stamp(),
-        min_comp,
-    );
+/// skipping `idx == 63`) that no queue of `vm`'s address space holds, taking back first the
+/// WorkNodes of the VM's completed commands. Every WorkNode held means as many commands of the
+/// VM in flight: wait for one to complete.
+fn alloc_sksm_wn<'a>(fw: &Firmware, vm: &'a Vm, wn_next: &mut u32) -> Result<WnClaim<'a>> {
     for _ in 0..5000u32 {
+        vm.reclaim_sksm_wns();
         for _ in 0..64 {
             let word = *wn_next;
             let next = word.wrapping_add(1);
             *wn_next = if next < 0x40 { 0x40 } else { next };
             let idx = (word & 63) as usize;
-            if idx >= SKSM_WN_SLOTS || (*active_mask & (1u64 << idx)) != 0 {
-                continue;
-            }
             if vm.try_claim_sksm_wn(idx) {
                 return Ok(WnClaim { vm, idx, word });
             }
@@ -1192,14 +1146,6 @@ fn alloc_sksm_wn<'a>(
         if !fw.is_healthy() {
             return Err(EIO);
         }
-        reclaim_sksm_wns(
-            ctx_cpu,
-            vm,
-            active_mask,
-            stamps,
-            stamp_slot.retired_stamp(),
-            min_comp,
-        );
         fsleep(Delta::from_micros(50));
     }
     Err(ETIMEDOUT)
@@ -1660,8 +1606,6 @@ impl SksmComputeGraph {
             last_target_stamp: 0,
             submitted: 0,
             wn_next: 0x40,
-            wn_active_mask: 0,
-            wn_stamp: [0; SKSM_WN_SLOTS],
             m5_installed: false,
             m5_install_end: None,
             kick_parent: KickParent::none(),
@@ -1987,8 +1931,6 @@ pub(crate) struct SksmRenderGraph {
     last_target_stamp: u32,
     submitted: u64,
     wn_next: u32,
-    wn_active_mask: u64,
-    wn_stamp: [u64; SKSM_WN_SLOTS],
     m5_installed: bool,
     /// The item producer an M5 install was published up to, until firmware consumed it
     /// (`Queue::install_m5_compute`, `Queue::install_m5_render`).
@@ -2684,8 +2626,6 @@ impl SksmRenderGraph {
                 last_target_stamp: 0,
                 submitted: 0,
                 wn_next: 0x40,
-                wn_active_mask: 0,
-                wn_stamp: [0; SKSM_WN_SLOTS],
                 m5_installed: false,
                 m5_install_end: None,
                 aux_fb_dirty: [true; SKSM_RENDER_SLOTS],
@@ -4092,16 +4032,7 @@ impl Queue {
                             let dslot = (sc.submitted as usize) % sc.desc_slots;
                             let rslot = (sc.submitted as usize) % SKSM_COMP_REC_SLOTS;
                             sc.wait_slot_consumed(dslot, rslot)?;
-                            wn = Some(alloc_sksm_wn(
-                                &self.fw,
-                                &self.vm,
-                                &self.stamp_slot,
-                                sc.ctx_state.cpu,
-                                &mut sc.wn_next,
-                                &mut sc.wn_active_mask,
-                                &mut sc.wn_stamp,
-                                1,
-                            )?);
+                            wn = Some(alloc_sksm_wn(&self.fw, &self.vm, &mut sc.wn_next)?);
                             room = Some(self.fw.reserve_room(
                                 SubmitRing::Sksm(usize::from(SKSM_COMPUTE_PRIORITY) * 3 + 2),
                                 1,
@@ -4118,16 +4049,7 @@ impl Queue {
                                 continue 'retry;
                             }
                             sr.wait_rec_consumed((sr.submitted as usize) % SKSM_RENDER_REC_SLOTS)?;
-                            wn = Some(alloc_sksm_wn(
-                                &self.fw,
-                                &self.vm,
-                                &self.render_stamp_slot,
-                                sr.ctx_state.cpu,
-                                &mut sr.wn_next,
-                                &mut sr.wn_active_mask,
-                                &mut sr.wn_stamp,
-                                2,
-                            )?);
+                            wn = Some(alloc_sksm_wn(&self.fw, &self.vm, &mut sr.wn_next)?);
                             if sr.is_m5 {
                                 room = Some(self.fw.reserve_room(SubmitRing::Sksm(2 * 3 + 2), 2)?);
                             } else {
@@ -4377,8 +4299,9 @@ impl Queue {
                             /* Nothing below fails: the work is published. The kick timestamp is taken
                              * only now, so a failed attempt never leaves a gap in the chain. */
                             rollback.commit();
+                            /* One completion: the compute command. */
                             let (wn_word, wn_idx) =
-                                wn_claim.keep(&mut sc.wn_active_mask, &mut sc.wn_stamp, stamp_val);
+                                wn_claim.keep(&self.stamp_slot, stamp_val, sc.ctx_state.cpu, 1);
                             let emit_cfg = !is_m5 && (is_first || sc.needs_reconfig);
                             sc.needs_reconfig = false;
                             let (prev_ts, kick_ts) = self.fw.qid_next_ts(self.qid);
@@ -5140,8 +5063,9 @@ impl Queue {
                         /* Nothing below fails: the work is published. The kick timestamps are taken
                          * only now, so a failed attempt never leaves a gap in the chain. */
                         rollback.commit();
+                        /* Two completions: tiling and fragment. */
                         let (wn_word, wn_idx) =
-                            wn_claim.keep(&mut sr.wn_active_mask, &mut sr.wn_stamp, stamp_val);
+                            wn_claim.keep(&self.render_stamp_slot, stamp_val, sr.ctx_state.cpu, 2);
                         let emit_cfg = !is_m5 && (is_first || sr.needs_reconfig);
                         sr.needs_reconfig = false;
                         let (prev_ts, kick_ts) = self.fw.qid_next_ts(sr.ta_qid);
@@ -6008,9 +5932,7 @@ impl PinnedDrop for Queue {
                         fsleep(Delta::from_micros(50));
                     }
                 }
-                self.vm.release_sksm_wn_mask(sc.wn_active_mask);
-                sc.wn_active_mask = 0;
-                sc.wn_stamp = [0; SKSM_WN_SLOTS];
+                self.vm.release_sksm_wns_of(&self.stamp_slot);
                 sc.stamp_base = self.stamp_slot.current_stamp();
                 if self.fw.is_healthy() && drained {
                     if sc.submitted > 0 {
@@ -6118,9 +6040,7 @@ impl PinnedDrop for Queue {
                         fsleep(Delta::from_micros(50));
                     }
                 }
-                self.vm.release_sksm_wn_mask(sr.wn_active_mask);
-                sr.wn_active_mask = 0;
-                sr.wn_stamp = [0; SKSM_WN_SLOTS];
+                self.vm.release_sksm_wns_of(&self.render_stamp_slot);
                 sr.stamp_base = self.render_stamp_slot.current_stamp();
                 let slot_id = sr.slot_id;
                 if self.fw.is_healthy() && drained {

@@ -16,7 +16,7 @@ use kernel::dma_fence::{Fence, RawDmaFence};
 use kernel::drm::gem::{BaseObject, IntoGEMObject};
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
-use kernel::sync::{new_mutex, Arc, Mutex, MutexGuard};
+use kernel::sync::{new_mutex, new_spinlock, Arc, Mutex, MutexGuard, SpinLock};
 use kernel::time::{Delta, Instant, Monotonic};
 use kernel::uapi;
 
@@ -306,6 +306,39 @@ struct VmInner {
 /// Source of `Vm::uid`. 64 bits never wrap in practice, unlike the 32-bit UAPI VM id.
 static NEXT_VM_UID: AtomicU64 = AtomicU64::new(1);
 
+/// WorkNodes per VM: indices 0..63 (`0x40 + idx`, `idx == 63` never used).
+pub(crate) const SKSM_WN_COUNT: usize = 63;
+
+/// What a committed command's WorkNode waits on: its stamp retiring on `slot`, and firmware
+/// counting `min_comp` completions in the WorkNode (`comp`, at `+0x0c`).
+#[derive(Clone, Copy)]
+pub(crate) struct WnLease {
+    pub(crate) slot: *const StampSlot,
+    pub(crate) stamp: u64,
+    pub(crate) comp: *const u32,
+    pub(crate) min_comp: u32,
+}
+
+impl WnLease {
+    fn completed(&self) -> bool {
+        // SAFETY: a queue gives back its leases (`release_sksm_wns_of`) before its stamp slot
+        // and the graph holding the WorkNode can go away.
+        unsafe {
+            (*self.slot).retired_stamp() >= self.stamp
+                && u32::from_le(core::ptr::read_volatile(self.comp)) >= self.min_comp
+        }
+    }
+}
+
+pub(crate) struct WnTable {
+    claimed: u64,
+    lease: [Option<WnLease>; SKSM_WN_COUNT],
+}
+
+// SAFETY: the leases' pointers stay valid while held (`WnLease::completed`); the table is only
+// touched under its lock.
+unsafe impl Send for WnTable {}
+
 #[pin_data(PinnedDrop)]
 pub(crate) struct Vm {
     pub(crate) id: u32,
@@ -331,7 +364,10 @@ pub(crate) struct Vm {
     quarantined: AtomicBool,
     /// Userspace can no longer reach this VM: it was destroyed or its file was closed.
     user_released: AtomicBool,
-    sksm_wn_claims: AtomicU64,
+    /// The VM's SKSM WorkNodes: indices are per address space, so every queue of the VM claims
+    /// from this one table, and any of them takes back a lease whose command completed.
+    #[pin]
+    sksm_wn: SpinLock<WnTable>,
     classic_render_mapped_pair: AtomicU32,
     #[pin]
     classic_compute_state: Mutex<Option<KBox<VmClassicComputeState>>>,
@@ -439,7 +475,10 @@ impl Vm {
                 active_queues: AtomicU32::new(0),
                 quarantined: AtomicBool::new(false),
                 user_released: AtomicBool::new(false),
-                sksm_wn_claims: AtomicU64::new(0),
+                sksm_wn <- new_spinlock!(WnTable {
+                    claimed: 0,
+                    lease: [None; SKSM_WN_COUNT],
+                }),
                 classic_render_mapped_pair: AtomicU32::new(u32::MAX),
                 classic_compute_state <- new_mutex!(None),
                 classic_render_pipe <- new_mutex!(None),
@@ -468,27 +507,53 @@ impl Vm {
         self.active_queues.fetch_add(1, Ordering::AcqRel);
     }
 
-    #[inline]
+    /// Claim WorkNode `idx` for a command being prepared; `release_sksm_wn` gives it back if
+    /// the command never commits, `lease_sksm_wn` keeps it until the command completed.
     pub(crate) fn try_claim_sksm_wn(&self, idx: usize) -> bool {
-        if idx >= 63 {
+        let mut t = self.sksm_wn.lock();
+        let bit = 1u64 << idx;
+        if idx >= SKSM_WN_COUNT || t.claimed & bit != 0 {
             return false;
         }
-        let bit = 1u64 << idx;
-        (self.sksm_wn_claims.fetch_or(bit, Ordering::AcqRel) & bit) == 0
+        t.claimed |= bit;
+        true
     }
 
-    #[inline]
     pub(crate) fn release_sksm_wn(&self, idx: usize) {
-        if idx < 63 {
-            self.sksm_wn_claims
-                .fetch_and(!(1u64 << idx), Ordering::Release);
+        if idx < SKSM_WN_COUNT {
+            let mut t = self.sksm_wn.lock();
+            t.claimed &= !(1u64 << idx);
+            t.lease[idx] = None;
         }
     }
 
-    #[inline]
-    pub(crate) fn release_sksm_wn_mask(&self, mask: u64) {
-        if mask != 0 {
-            self.sksm_wn_claims.fetch_and(!mask, Ordering::Release);
+    /// A committed command holds WorkNode `idx` until `lease` says it completed.
+    pub(crate) fn lease_sksm_wn(&self, idx: usize, lease: WnLease) {
+        if idx < SKSM_WN_COUNT {
+            self.sksm_wn.lock().lease[idx] = Some(lease);
+        }
+    }
+
+    /// Take back every WorkNode whose command completed, whichever queue of the VM leased it.
+    pub(crate) fn reclaim_sksm_wns(&self) {
+        let mut t = self.sksm_wn.lock();
+        for idx in 0..SKSM_WN_COUNT {
+            if t.lease[idx].is_some_and(|l| l.completed()) {
+                t.lease[idx] = None;
+                t.claimed &= !(1u64 << idx);
+            }
+        }
+    }
+
+    /// Give back the WorkNodes the commands of `slot` lease: its queue goes away, after its
+    /// work drained.
+    pub(crate) fn release_sksm_wns_of(&self, slot: &StampSlot) {
+        let mut t = self.sksm_wn.lock();
+        for idx in 0..SKSM_WN_COUNT {
+            if t.lease[idx].is_some_and(|l| core::ptr::eq(l.slot, slot)) {
+                t.lease[idx] = None;
+                t.claimed &= !(1u64 << idx);
+            }
         }
     }
 
