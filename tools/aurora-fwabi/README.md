@@ -88,6 +88,27 @@ that must fail.
   word/pointer by access, for 26B123 after G18G_26B123_STATUS_CONFIG_BANDS.
   Every 26A428 scalar field of both objects below the last band must move
   onto a 26B123 field of the same size, which proves the band tables.
+  The FastDie controller offsets are checked as fields of the G17 policy
+  block (fw+0x2d8 on 25G83) and status config (fw+0xcd8). ALLOC lists size
+  constants that must equal an entry of a generated allocation table (the
+  M5 25G76 hardware-data, status config and AON PTD sizes; the J700 status
+  config offset, which follows status B).
+
+- `gpu-g14-records-check.py`: `drivers/gpu/drm/asahi/gpu-g14-stream-records.json`
+  (per build, the StartCompute, Timestamp and FinishCompute records the macOS
+  GPU driver writes into a G14G compute stream: opcode, cursor advance and
+  stored fields, from the restore image's kernelcache) against
+  `g14_v27_2_abi.rs`: the StartCompute/FinishCompute opcodes, the three record
+  sizes, the G14G StartCompute word constants, and every literal-offset write
+  encode_compute makes into the Timestamp and FinishCompute records. The same
+  facts hold the StartVertex/FinalizeVertex and StartFragment/FinalizeFragment
+  records; against `g14_v27_2_render.rs` and `RENDER_G14G` the check proves the
+  opcodes encode_vertex/encode_fragment store, the Start record sizes
+  (`start_bytes`), FINALIZE_VERTEX_RECORD/FINALIZE_FRAGMENT_RECORD, and every
+  literal-offset write into those four records. Timestamp (3, 0x80000003 with
+  its start flag) and the end word finishEncode stores (0x40000002, 4 bytes)
+  bind TIMESTAMP, TIMESTAMP_START, STREAM_END, WORD_OP_BYTES and the render
+  timestamp_op.
 
 - `gpu-image-check.py`: `drivers/gpu/drm/asahi/gpu-fw-images.json` (per
   firmware build, GPU image, role and silicon revision member, the loaded

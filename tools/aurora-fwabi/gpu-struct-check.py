@@ -51,6 +51,8 @@ load and store the driver makes) are checked per profile from HW:
 Every constant an encoder in HW_ENCODERS passes as the offset of a
 put_u16/put_u32/put_u64 into its object must appear in HW.
 
+ALLOC: size constants that must equal an entry of a generated allocation table.
+
 BANDS: the driver encodes the 26B123 policy block and status config at 26A428
 offsets and moves them with G18G_26B123_POLICY_BANDS and
 G18G_26B123_STATUS_CONFIG_BANDS. HW offsets for 26B123 are moved through the
@@ -189,9 +191,31 @@ HW = [
     ('status_b', ('G18G_26A428_STATUS_B_RECOVERY_DETAIL',), 8, 'access', G18G),
     ('status_config', ('G18G_26A428_STATUS_CONFIG_LINK_WORD',), 4, 'access', G18G),
     ('status_config', ('G18G_26A428_STATUS_CONFIG_LINK_PTR',), 8, 'access', G18G),
+    # FastDie controller: the power/policy block (GFX1 copies it) and the status config words it polls.
+    ('policy', ('FASTDIE_OBJ_MASK',), 8, 'field', J700),
+    ('policy', ('FASTDIE_OBJ_RELEASE_CC',), 4, 'field', J700),
+    ('policy', ('FASTDIE_OBJ_KI_DT',), 4, 'field', J700),
+    ('policy', ('FASTDIE_OBJ_KP',), 4, 'field', J700),
+    ('policy', ('FASTDIE_OBJ_DELTA_CC',), 4, 'field', J700),
+    ('policy', ('FASTDIE_OBJ_TARGET_CC',), 4, 'field', J700),
+    ('policy', ('FASTDIE_OBJ_STATE',), 4, 'field', J700),
+    ('status_config', ('FASTDIE_LIVE_UPDATE',), 4, 'field', J700),
+    ('status_config', ('FASTDIE_LIVE_TARGET_CC',), 4, 'field', J700),
+    ('status_config', ('FASTDIE_LIVE_RELEASE_CC',), 4, 'field', J700),
+    ('status_config', ('FASTDIE_LIVE_KP',), 4, 'field', J700),
+    ('status_config', ('FASTDIE_LIVE_KI_DT',), 4, 'field', J700),
     ('policy', ('G18G_26A428_POLICY_STATE_PTR',), 8, 'field', G18G),
     ('policy', ('G18G_26A428_POLICY_AON_PTD_PTR',), 8, 'field', G18G),
     ('policy', ('G18G_26A428_POLICY_BOOT_TIMESTAMP',), 8, 'field', G18G),
+]
+# (constant, generated allocation table, index constant): a size that must equal the table entry (the table
+# is bound to the restore image by gpu-fw-gen.py).
+ALLOC = [
+    ('M5_25G76_HW_DATA_SIZE', 'KEXT_ALLOCATION_SIZES_25G76', 'KX_HW_DATA'),
+    ('M5_25G76_STATUS_CONFIG_SIZE', 'KEXT_ALLOCATION_SIZES_25G76', 'KX_STATUS_CONFIG'),
+    ('M5_25G76_AON_PTD_SIZE', 'KEXT_ALLOCATION_SIZES_25G76', 'KX_AON_PTD'),
+    # the status config follows status B in the driver's allocation (25G83 shares the 25G76 interface)
+    ('PRIMARY_STATUS_B_CONFIG_OFFSET', 'KEXT_ALLOCATION_SIZES_25G76', 'KX_STATUS_B'),
 ]
 # (object, profile): (band table, profile whose offsets the driver encodes at).
 BANDS = {('policy', 'J873G18G26B123'): ('G18G_26B123_POLICY_BANDS', 'J873G18G26A428'),
@@ -199,16 +223,17 @@ BANDS = {('policy', 'J873G18G26B123'): ('G18G_26B123_POLICY_BANDS', 'J873G18G26A
 # The generated-inventory view: (file under drivers/gpu/drm/asahi, symbol) this check proves.
 BINDINGS = sorted({('g18/fw/initdata.rs', w[1]) for w in WRITES + UNWRITTEN} |
                   {('g18/fw/initdata.rs', s[1]) for s in SIZES} |
-                  {('g18/fw/initdata.rs', c) for h in HW if h[3] != 'not_built' for c in h[1] if '[' not in c})
+                  {('g18/fw/initdata.rs', c) for h in HW if h[3] != 'not_built' for c in h[1] if '[' not in c} |
+                  {('g18/fw/initdata.rs', a[0]) for a in ALLOC})
 
 
 def consts(text):
     """{name: value} of the integer `const NAME: usize = 0x..;` lines, and NAME[i] of `[usize; N] = [0x.., ..]`."""
-    out = {m.group(1): int(m.group(2), 16) for m in
-           re.finditer(r'^\s*(?:pub\(crate\) )?const (\w+): usize = (0x[0-9a-fA-F_]+);', text, re.M)}
-    for m in re.finditer(r'^\s*(?:pub\(crate\) )?const (\w+): \[usize; \d+\] = \[([0-9a-fA-Fx_, ]+)\];', text, re.M):
+    out = {m.group(1): int(m.group(2).replace('_', ''), 0) for m in
+           re.finditer(r'^\s*(?:pub\(crate\) )?const (\w+): usize = (0x[0-9a-fA-F_]+|\d[\d_]*);', text, re.M)}
+    for m in re.finditer(r'^\s*(?:pub\(crate\) )?const (\w+): \[usize; \d+\] = \[([0-9a-fA-Fx_,\s]+)\];', text, re.M):
         for i, v in enumerate(x.strip() for x in m.group(2).split(',') if x.strip()):
-            out[f'{m.group(1)}[{i}]'] = int(v, 0)
+            out[f'{m.group(1)}[{i}]'] = int(v.replace('_', ''), 0)
     return out
 
 
@@ -408,6 +433,12 @@ def check(text, facts):
         errs.append(f'{sym}{f" + {add:#x}" if add else ""}: an encoder write this check does not classify '
                     f'(add it to WRITES or NOT_BUILT)')
     check_hw(text, facts, c, errs, notes)
+    for sym, table, index in ALLOC:
+        key = f'{table}[{c.get(index)}]'
+        if sym not in c or key not in c:
+            errs.append(f'{sym} / {table}[{index}]: not found in {SOURCE.name}')
+        elif c[sym] != c[key]:
+            errs.append(f'{sym} = {c[sym]:#x}, but {table}[{index}] = {c[key]:#x}')
     return errs, notes
 
 

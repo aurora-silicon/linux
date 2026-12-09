@@ -17,7 +17,8 @@ facts store into the zero firmware-state word, a dropped region C counter
 field, a moved G18G perf offset and a new unclassified hardware-data write
 must each fail. Status B and policy: a dropped status B access, a moved
 recovery word, a wrong 26B123 policy band delta and a wrong 26B123 status
-config band delta must each fail.
+config band delta must each fail. A dropped FastDie mask field and a size
+that no longer equals its allocation-table entry must fail.
 
 Usage: tools/aurora-fwabi/gpu-struct-check-tests.py [--mutation NAME]
 """
@@ -65,6 +66,7 @@ FACT_MUTATIONS = {
     'fact-g18g-policy': lambda f: drop(f, 'main_secondary', '0x481', 'J873G18G26B123'),
     'fact-j813-mask': lambda f: drop(f, 'main_primary', '0x3e0', 'J813G17G25G76'),
     'fact-status-access': lambda f: hw(f, 'status_b', 'J873G18G26A428')['access'].remove(['0x4ad0', 8, 'ls']),
+    'fact-fastdie': lambda f: hw_drop(f, 'policy', '0x2310'),
     'fact-hw-chip': lambda f: hw_drop(f, 'hw_data', '0xe90'),
     'fact-hw-ref': lambda f: hw(f, 'hw_data', 'J873G18G26B123')['refs'].remove('0x19e4'),
     'fact-hw-state': lambda f: hw(f, 'hw_data')['fields'].append(['0x2630', 4]),
@@ -79,6 +81,7 @@ DRIVER_MUTATIONS = {
                                      'band(0x2fb4, 0x6da0, 0x10, Evidence::KextProven)', 1),
     'hand-status-config-band': lambda t: t.replace('band(0x5b4, 0x6d0, 8, Evidence::KextProven)',
                                                    'band(0x5b4, 0x6d0, 4, Evidence::KextProven)', 1),
+    'hand-alloc': lambda t: sub_const(t, 'M5_25G76_STATUS_CONFIG_SIZE', '0x6b0'),
     'hand-hw-offset': lambda t: sub_const(t, 'G18G_26A428_HW_PERF_SCALE', '0x1966'),
     'hand-hw-new-write': lambda t: t.replace('    put_u32(out, HW_CHIP_ID_OFFSET, HW_CHIP_ID_T8140);\n',
                                              '    put_u32(out, HW_CHIP_ID_OFFSET, HW_CHIP_ID_T8140);\n'
@@ -127,6 +130,8 @@ def main():
     assert chk.bands(text, 'G18G_26B123_POLICY_BANDS'), 'the 26B123 policy bands parse'
     assert chk.bands(text, 'G18G_26B123_STATUS_CONFIG_BANDS'), 'the 26B123 status config bands parse'
     assert ('g18/fw/initdata.rs', 'G18G_26A428_STATUS_CONFIG_LINK_PTR') in chk.BINDINGS
+    assert ('g18/fw/initdata.rs', 'FASTDIE_LIVE_KI_DT') in chk.BINDINGS
+    assert ('g18/fw/initdata.rs', 'M5_25G76_HW_DATA_SIZE') in chk.BINDINGS
     print(f'PASS: {len(writes)} classified encoder writes; {len(chk.BINDINGS)} G17P/G18G layout constants bound')
     return 0
 
