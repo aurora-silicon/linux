@@ -560,6 +560,13 @@ Kernel parameters
 			WFI loses there. With this flag idle=nop spins the
 			idle loop as elsewhere.
 
+	apple_privacy.dangerous_bypass=
+			[ARM64,EARLY] Deprecated alias, kept for one release:
+			1 boots with capture_privacy.mode=0. Ignored when
+			capture_privacy.mode= is also given or the kernel is
+			built locked (mode 2). Logs a deprecation warning.
+			Format: 0 | 1 (default 0).
+
 	apparmor=	[APPARMOR] Disable or enable AppArmor at boot time
 			Format: { "0" | "1" }
 			See security/apparmor/Kconfig help text
