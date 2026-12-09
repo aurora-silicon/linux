@@ -2737,20 +2737,26 @@ impl SparePool {
 
 /// A lazy handle to a [`DeferredBatch::publication`] borrowed from a [`Backend`]'s
 /// leaf-locked [`SparePool`] only when a publication defers work or enters a slow path.
-/// Healthy direct publications never lock `spare`, scan `is_idle`, or run `finish`.
-pub(super) struct PublicationBatch<'a> {
+/// Lazy event storage of [`PublicationBatch`], kept separate from inline doorbell
+/// state so direct hosts can flush mismatched doorbells while `push()` borrows events.
+pub(super) struct PublicationEvents<'a> {
     spare: &'a kernel::sync::Mutex<SparePool>,
     batch: Option<KBox<DeferredBatch>>,
     overflow_owner: u64,
 }
-impl<'a> PublicationBatch<'a> {
+
+impl<'a> PublicationEvents<'a> {
     #[inline]
     fn lazy(spare: &'a kernel::sync::Mutex<SparePool>) -> Self {
-        Self { spare, batch: None, overflow_owner: 0 }
+        Self {
+            spare,
+            batch: None,
+            overflow_owner: 0,
+        }
     }
 
     #[inline]
-    pub(super) fn is_untouched(&self) -> bool {
+    fn is_untouched(&self) -> bool {
         self.batch.is_none() && self.overflow_owner == 0
     }
 
@@ -2768,10 +2774,8 @@ impl<'a> PublicationBatch<'a> {
         Ok(&mut **self.batch.insert(batch))
     }
 
-    /// Acquires a mutable [`DeferredBatch`] off publication locks for slow-path
-    /// publishers that may wait or allocate.
     #[inline]
-    pub(super) fn ensure(&mut self) -> Result<&mut DeferredBatch> {
+    fn ensure(&mut self) -> Result<&mut DeferredBatch> {
         if self.batch.is_none() {
             return self.acquire_cold();
         }
@@ -2864,7 +2868,7 @@ impl<'a> PublicationBatch<'a> {
     }
 
     #[inline]
-    pub(super) fn finish_batch(&mut self) {
+    fn finish_batch(&mut self) {
         if self.overflow_owner != 0 {
             self.drain_overflow_cold();
         }
@@ -2883,7 +2887,8 @@ impl<'a> PublicationBatch<'a> {
         drop(excess);
     }
 }
-impl Drop for PublicationBatch<'_> {
+
+impl Drop for PublicationEvents<'_> {
     #[inline]
     fn drop(&mut self) {
         if self.overflow_owner != 0 {
@@ -2892,6 +2897,89 @@ impl Drop for PublicationBatch<'_> {
         if let Some(batch) = self.batch.take() {
             Self::return_cold(self.spare, batch);
         }
+    }
+}
+
+/// Healthy direct publications never lock `spare`, scan `is_idle`, or run `finish`.
+pub(super) struct PublicationBatch<'a> {
+    events: PublicationEvents<'a>,
+    doorbells: Option<&'a mut InlineDoorbell>,
+    defer_doorbell: bool,
+    direct_handled: bool,
+}
+impl<'a> PublicationBatch<'a> {
+    #[inline]
+    fn lazy(spare: &'a kernel::sync::Mutex<SparePool>) -> Self {
+        Self {
+            events: PublicationEvents::lazy(spare),
+            doorbells: None,
+            defer_doorbell: false,
+            direct_handled: false,
+        }
+    }
+
+    #[inline]
+    pub(super) fn set_doorbell(
+        &mut self,
+        doorbells: &'a mut InlineDoorbell,
+        defer_doorbell: bool,
+    ) {
+        self.doorbells = Some(doorbells);
+        self.defer_doorbell = defer_doorbell;
+    }
+
+    #[inline]
+    pub(super) fn can_defer_doorbell(&self) -> bool {
+        self.defer_doorbell && self.doorbells.is_some()
+    }
+
+    #[inline]
+    pub(super) fn has_pending_doorbell(&self) -> bool {
+        self.doorbells.as_ref().is_some_and(|d| d.is_pending())
+    }
+
+    #[inline]
+    pub(super) fn doorbells_mut(&mut self) -> Option<&mut InlineDoorbell> {
+        self.doorbells.as_deref_mut()
+    }
+
+    #[inline]
+    pub(super) fn split_direct(
+        &mut self,
+    ) -> (&mut PublicationEvents<'a>, Option<&mut InlineDoorbell>) {
+        (&mut self.events, self.doorbells.as_deref_mut())
+    }
+
+    #[inline]
+    pub(super) fn mark_direct_handled(&mut self) {
+        self.direct_handled = true;
+    }
+
+    #[inline]
+    pub(super) fn direct_handled(&self) -> bool {
+        self.direct_handled
+    }
+
+    #[inline]
+    pub(super) fn is_untouched(&self) -> bool {
+        self.events.is_untouched()
+    }
+
+    /// Acquires a mutable [`DeferredBatch`] off publication locks for slow-path
+    /// publishers that may wait or allocate.
+    #[inline]
+    pub(super) fn ensure(&mut self) -> Result<&mut DeferredBatch> {
+        self.events.ensure()
+    }
+
+    #[inline]
+    pub(super) fn push(&mut self, value: super::completion::Deferred) -> Result {
+        self.events.push(value)
+    }
+
+    #[inline]
+    pub(super) fn finish_batch(&mut self) {
+        self.events.finish_batch()
     }
 }
 
@@ -3007,9 +3095,161 @@ impl compute::Host for ComputeHost<'_> {
     }
 }
 
+/// Per-publication doorbell disposition for direct inline publishers.
+#[derive(Clone, Copy)]
+pub(in crate::g17::runtime) struct DoorbellAction {
+    allow_defer: bool,
+    pub(in crate::g17::runtime) deferred: Option<u64>,
+}
+
+impl DoorbellAction {
+    pub(in crate::g17::runtime) const fn new(allow_defer: bool) -> Self {
+        Self {
+            allow_defer,
+            deferred: None,
+        }
+    }
+
+    pub(in crate::g17::runtime) fn defer(&mut self, message: u64) -> bool {
+        if self.allow_defer {
+            self.deferred = Some(message);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Coalesced work doorbell held across a contiguous same-engine inline submit run.
+///
+/// Holds a preparation lease while a doorbell is pending so the session port stays
+/// live and sleep/recovery drains wait until the doorbell has been rung.
+pub(crate) struct InlineDoorbell {
+    pending: Option<DeferredDoorbell>,
+}
+
+struct DeferredDoorbell {
+    engine: super::job::Engine,
+    message: u64,
+    generation: u64,
+    lease: super::preparation::Lease,
+}
+
+impl InlineDoorbell {
+    pub(super) const fn new() -> Self {
+        Self { pending: None }
+    }
+
+    pub(in crate::g17::runtime) fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub(in crate::g17::runtime) fn matches(
+        &self,
+        engine: super::job::Engine,
+        message: u64,
+        generation: u64,
+    ) -> bool {
+        self.pending.as_ref().is_some_and(|pending| {
+            pending.engine == engine
+                && pending.message == message
+                && pending.generation == generation
+        })
+    }
+
+    /// Defers `(engine, message, generation)` holding `lease`.
+    ///
+    /// A matching pending doorbell keeps its existing lease (dropping the new
+    /// one). A mismatched pending doorbell is flushed via `flush_pending` before
+    /// the new one is recorded.
+    pub(in crate::g17::runtime) fn record_deferred(
+        &mut self,
+        engine: super::job::Engine,
+        message: u64,
+        generation: u64,
+        lease: super::preparation::Lease,
+        flush_pending: impl FnOnce(
+            super::job::Engine,
+            u64,
+            u64,
+            &super::preparation::Lease,
+        ) -> Result,
+    ) -> Result {
+        if self.matches(engine, message, generation) {
+            drop(lease);
+            return Ok(());
+        }
+        if self.is_pending() {
+            self.flush_with(flush_pending)?;
+        }
+        self.pending = Some(DeferredDoorbell {
+            engine,
+            message,
+            generation,
+            lease,
+        });
+        Ok(())
+    }
+
+    /// Rings `(engine, message, generation)` immediately via `ring_new`.
+    ///
+    /// Any mismatched pending doorbell is flushed via `flush_pending` before
+    /// `ring_new` runs so older deferred work always rings ahead of newer work.
+    /// A matching pending doorbell keeps its lease held across `ring_new` so no
+    /// drain races underneath, and is cleared once `ring_new` succeeds.
+    pub(in crate::g17::runtime) fn ring_immediate(
+        &mut self,
+        engine: super::job::Engine,
+        message: u64,
+        generation: u64,
+        flush_pending: impl FnOnce(
+            super::job::Engine,
+            u64,
+            u64,
+            &super::preparation::Lease,
+        ) -> Result,
+        ring_new: impl FnOnce() -> Result,
+    ) -> Result {
+        let matched = self.matches(engine, message, generation);
+        if !matched && self.is_pending() {
+            self.flush_with(flush_pending)?;
+        }
+        let result = ring_new();
+        if result.is_ok() && matched {
+            self.pending = None;
+        }
+        result
+    }
+
+    /// Flushes any pending deferred doorbell via `flush_pending`, dropping its
+    /// lease only after `flush_pending` returns.
+    pub(in crate::g17::runtime) fn flush_with(
+        &mut self,
+        flush_pending: impl FnOnce(
+            super::job::Engine,
+            u64,
+            u64,
+            &super::preparation::Lease,
+        ) -> Result,
+    ) -> Result {
+        let Some(pending) = self.pending.take() else {
+            return Ok(());
+        };
+        let result = flush_pending(
+            pending.engine,
+            pending.message,
+            pending.generation,
+            &pending.lease,
+        );
+        drop(pending.lease);
+        result
+    }
+}
+
 /// Publication into a bound, installed queue through the port alone. The caller checked the
 /// recovery state, full effort and the queue's binding; first installation never comes here.
 struct DirectHost<'a> {
+    backend: &'a Backend,
     port: &'a super::port::Port,
     outer: Option<super::port::OuterClaim<'a>>,
     m5_outer: Option<&'a mut super::initdata::OuterClaim>,
@@ -3017,6 +3257,8 @@ struct DirectHost<'a> {
     m5_outer_guard: Option<kernel::sync::MutexGuard<'a, Option<(u32, u64, u64)>>>,
     m5: bool,
     generation: u64,
+    doorbell: DoorbellAction,
+    doorbells: Option<&'a mut InlineDoorbell>,
 }
 impl compute::Host for DirectHost<'_> {
     fn next_compute_publication(&mut self) -> Result<u64> {
@@ -3066,7 +3308,8 @@ impl compute::Host for DirectHost<'_> {
         self.port.publish_compute(self.outer.take().ok_or(EIO)?, slot).map(|_| ())
     }
     fn notify(&mut self, message: u64) -> Result {
-        if self.m5 && message >> super::MSG_TYPE_SHIFT == 0x83 && message & 3 == 2 {
+        let is_work = message >> super::MSG_TYPE_SHIFT == 0x83 && message & 3 == 2;
+        if self.m5 && is_work {
             let guard = self
                 .m5_outer_guard
                 .get_or_insert_with(|| self.port.m5_outer_lock());
@@ -3076,6 +3319,21 @@ impl compute::Host for DirectHost<'_> {
             // Drop `m5_outer` before ringing the mailbox doorbell so competing M5 submitters
             // do not wait behind mailbox I/O.
             self.m5_outer_guard = None;
+        }
+        if is_work && self.doorbell.defer(message) {
+            return Ok(());
+        }
+        if let Some(doorbells) = self.doorbells.as_deref_mut() {
+            if is_work {
+                return self.backend.ring_inline_doorbell(
+                    doorbells,
+                    super::job::Engine::Compute,
+                    message,
+                    self.generation,
+                    || self.port.notify(message),
+                );
+            }
+            self.backend.flush_inline_doorbell_inner(doorbells)?;
         }
         self.port.notify(message)
     }
@@ -3944,6 +4202,81 @@ impl Backend {
             && primary_sustained()
     }
 
+    fn notify_deferred_doorbell(
+        &self,
+        _engine: super::job::Engine,
+        message: u64,
+        generation: u64,
+        lease: &super::preparation::Lease,
+    ) -> Result {
+        let Some(port) = self.shared.port(lease) else {
+            // `Shared::forget_port()` only runs after `preparations.wait_drained*()` joins
+            // every lease in `stop_runtime()` / `stop_queues()`, which then settles and fails
+            // all retained render and compute queues via `Firmware::finish_stopped_queues()`.
+            return Ok(());
+        };
+        if self.shared.crashed.load(Ordering::Acquire)
+            || port.generation() != generation
+            || port.recovery_state().ok() != Some(0)
+        {
+            // Dropping the pending doorbell without ringing is safe:
+            // - `crashed`: `lose_device()` / `lose_device_quietly()` queued `run_runtime_events()`
+            //   -> `stop_runtime()`, which waits for this lease to drop and fails every retained
+            //   command in `Firmware::finish_stopped_queues()`.
+            // - `recovery_state != 0`: firmware is halted/halting for a restart; dropping this
+            //   lease lets `runtime_event_turn()` finish `preparations.wait_drained_until()` and
+            //   run `service_runtime_recovery()`, which publishes live producers as recovery
+            //   targets (`publish_recovery_targets()`), classifies in-flight work, and then
+            //   republishes or fails unexecuted work via `replay_compute()` / `replay_render()`.
+            // - `port.generation() != generation`: `service_runtime_recovery()` already advanced
+            //   `port.set_generation()` after settling that closed epoch, so this doorbell is
+            //   stale and must not ring into the new generation.
+            return Ok(());
+        }
+        let res = port.notify(message);
+        if res.is_err() {
+            self.shared.lose_device_quietly();
+        }
+        res
+    }
+
+    pub(in crate::g17::runtime) fn record_deferred_doorbell(
+        &self,
+        doorbells: &mut InlineDoorbell,
+        engine: super::job::Engine,
+        message: u64,
+        generation: u64,
+        lease: super::preparation::Lease,
+    ) -> Result {
+        doorbells.record_deferred(engine, message, generation, lease, |e, msg, epoch, l| {
+            self.notify_deferred_doorbell(e, msg, epoch, l)
+        })
+    }
+
+    pub(in crate::g17::runtime) fn ring_inline_doorbell(
+        &self,
+        doorbells: &mut InlineDoorbell,
+        engine: super::job::Engine,
+        message: u64,
+        generation: u64,
+        ring_new: impl FnOnce() -> Result,
+    ) -> Result {
+        doorbells.ring_immediate(
+            engine,
+            message,
+            generation,
+            |e, msg, epoch, l| self.notify_deferred_doorbell(e, msg, epoch, l),
+            ring_new,
+        )
+    }
+
+    pub(in crate::g17::runtime) fn flush_inline_doorbell_inner(
+        &self,
+        doorbells: &mut InlineDoorbell,
+    ) -> Result {
+        doorbells.flush_with(|e, msg, epoch, l| self.notify_deferred_doorbell(e, msg, epoch, l))
+    }
+
     /// Steady-state publication into this owner's bound channel(s) without the device mutex: only
     /// one channel's own lock at a time and the port's small locks are taken, and nothing
     /// device-wide is scanned. Same-VM compute sources whose producers have published their kick
@@ -4157,6 +4490,7 @@ impl Backend {
         } else {
             (None, false)
         };
+        let mut doorbell = DoorbellAction::new(deferred.can_defer_doorbell());
         let result = (|| {
             let mut queue = target_cell.lock()?;
             if !queue.installed()
@@ -4185,7 +4519,9 @@ impl Backend {
             } else {
                 (Some(port.reserve_compute(priority).ok()?), None, None)
             };
+            let (events, doorbells) = deferred.split_direct();
             let mut host = DirectHost {
+                backend: self,
                 port,
                 outer,
                 m5_outer: m5_outer.as_mut(),
@@ -4193,13 +4529,15 @@ impl Backend {
                 m5_outer_guard,
                 m5,
                 generation,
+                doorbell,
+                doorbells,
             };
-            Some(if direct_native.is_empty() {
+            let published = if direct_native.is_empty() {
                 queue.publish(
                     packet.clone(),
                     direct_frontier.as_slice(),
                     &mut host,
-                    &mut |event| deferred.push(event),
+                    &mut |event| events.push(event),
                 )
             } else {
                 queue.publish_with_native_waits(
@@ -4207,12 +4545,32 @@ impl Backend {
                     direct_frontier.as_slice(),
                     direct_native.as_slice(),
                     &mut host,
-                    &mut |event| deferred.push(event),
+                    &mut |event| events.push(event),
                 )
-            })
+            };
+            doorbell = host.doorbell;
+            Some(published)
         })();
         drop(cells);
         drop(direct);
+        let mut doorbell_err = None;
+        if let Some(doorbells) = deferred.doorbells_mut() {
+            if let Some(message) = doorbell.deferred {
+                if let Err(error) = self.record_deferred_doorbell(
+                    doorbells,
+                    crate::g17::job::Engine::Compute,
+                    message,
+                    generation,
+                    lease,
+                ) {
+                    doorbell_err = Some(error);
+                }
+            } else {
+                drop(lease);
+            }
+        } else {
+            drop(lease);
+        }
         if packet.is_published() {
             if let Some(sources) = packet.completion.sources() {
                 if cross_qid_mask != 0 {
@@ -4234,12 +4592,15 @@ impl Backend {
         } else {
             drop(direct_holds);
         }
-        let outcome = match result {
-            None => None,
-            Some(Err(error)) if (error == EAGAIN || error == EBUSY) && !packet.is_published() => {
+        let outcome = match (result, doorbell_err) {
+            (Some(Ok(())), Some(error)) => Some(Err(error)),
+            (None, _) => None,
+            (Some(Err(error)), _)
+                if (error == EAGAIN || error == EBUSY) && !packet.is_published() =>
+            {
                 None
             }
-            Some(result) => Some(result),
+            (Some(result), _) => Some(result),
         };
         if outcome.is_none() && from_held {
             if let Some(claim) = m5_outer.take().filter(|claim| claim.remaining() != 0) {
@@ -4594,7 +4955,12 @@ impl Backend {
     /// Publishes a dependency-free compute command from its submit ioctl when
     /// its queue is already bound and nothing has to wait, as renders do. Any
     /// wait leaves the command, unpublished, to its scheduler.
-    pub(super) fn try_compute_early(&self, packet: &Arc<super::job::Packet>) -> bool {
+    pub(super) fn try_compute_early(
+        &self,
+        packet: &Arc<super::job::Packet>,
+        doorbells: &mut InlineDoorbell,
+        defer_doorbell: bool,
+    ) -> bool {
         if self.compute_backlog.load(Ordering::Acquire) != 0 || packet.has_host_dependencies() {
             return false;
         }
@@ -4618,12 +4984,22 @@ impl Backend {
             return true;
         }
         let mut deferred = self.publication_batch();
+        deferred.set_doorbell(doorbells, defer_doorbell);
         let result = match self.compute_direct_packet(packet, &mut deferred) {
             Some(result) => result,
-            None => match deferred.ensure() {
-                Ok(batch) => self.compute_inline(packet, batch),
-                Err(error) => Err(error),
-            },
+            None => {
+                let flush = deferred
+                    .doorbells_mut()
+                    .map_or(Ok(()), |d| self.flush_inline_doorbell_inner(d));
+                if let Err(error) = flush {
+                    Err(error)
+                } else {
+                    match deferred.ensure() {
+                        Ok(batch) => self.compute_inline(packet, batch),
+                        Err(error) => Err(error),
+                    }
+                }
+            }
         };
         if matches!(result, Err(error) if error == render::FALLBACK) && !packet.is_published() {
             deferred.finish_batch();
@@ -5885,6 +6261,307 @@ mod shared_capacity_tests {
         assert!(matches!(registry.reserve_compute_reclaiming(owner, &mut spare), Err(EAGAIN)));
         assert!(spare.is_none());
         assert!(registry.qids.render_fits(slots.len() + 24));
+    }
+}
+
+#[kunit_tests(asahi_g17_inline_doorbell)]
+mod inline_doorbell_tests {
+    use super::{DoorbellAction, InlineDoorbell};
+    use crate::g17::{
+        job::{Engine, InlineDoorbellBackend, InlineDoorbellGuard},
+        preparation::{Gate, Lease},
+    };
+    use core::cell::{Cell, RefCell};
+    use kernel::{prelude::*, sync::Arc};
+
+    struct FakeDoorbellBackend {
+        gate: Arc<Gate>,
+        generation: Cell<u64>,
+        recovery_state: Cell<u32>,
+        crashed: Cell<bool>,
+        fail_notify: Cell<bool>,
+        rings: RefCell<[(Option<Engine>, u64); 8]>,
+        ring_count: Cell<usize>,
+        lease_held_during_ring: Cell<bool>,
+    }
+
+    impl FakeDoorbellBackend {
+        fn new() -> Self {
+            Self {
+                gate: Gate::new().unwrap(),
+                generation: Cell::new(1),
+                recovery_state: Cell::new(0),
+                crashed: Cell::new(false),
+                fail_notify: Cell::new(false),
+                rings: RefCell::new([(None, 0); 8]),
+                ring_count: Cell::new(0),
+                lease_held_during_ring: Cell::new(false),
+            }
+        }
+
+        fn has_held_lease(&self) -> bool {
+            self.gate.wait_drained_until(0).is_err()
+        }
+
+        fn notify_raw(&self, engine: Engine, message: u64) -> Result {
+            if self.fail_notify.get() {
+                return Err(EIO);
+            }
+            self.lease_held_during_ring.set(self.has_held_lease());
+            let idx = self.ring_count.get();
+            self.rings.borrow_mut()[idx] = (Some(engine), message);
+            self.ring_count.set(idx + 1);
+            Ok(())
+        }
+
+        fn flush_pending(
+            &self,
+            engine: Engine,
+            message: u64,
+            generation: u64,
+            _lease: &Lease,
+        ) -> Result {
+            if self.crashed.get()
+                || self.generation.get() != generation
+                || self.recovery_state.get() != 0
+            {
+                return Ok(());
+            }
+            self.notify_raw(engine, message)
+        }
+
+        fn publish(
+            &self,
+            doorbells: &mut InlineDoorbell,
+            engine: Engine,
+            message: u64,
+            defer: bool,
+        ) -> Result {
+            let generation = self.generation.get();
+            let mut action = DoorbellAction::new(defer);
+            if action.defer(message) {
+                let lease = self.gate.try_enter().unwrap();
+                doorbells.record_deferred(engine, message, generation, lease, |e, m, g, l| {
+                    self.flush_pending(e, m, g, l)
+                })
+            } else {
+                doorbells.ring_immediate(
+                    engine,
+                    message,
+                    generation,
+                    |e, m, g, l| self.flush_pending(e, m, g, l),
+                    || self.notify_raw(engine, message),
+                )
+            }
+        }
+
+        fn rings(&self) -> [(Option<Engine>, u64); 8] {
+            *self.rings.borrow()
+        }
+
+        fn submit_run(
+            &self,
+            commands: &[(Engine, u64)],
+            fail_at: Option<usize>,
+        ) -> Result {
+            let mut guard = InlineDoorbellGuard::new(self);
+            let mut active_inline_engine: Option<Engine> = None;
+            let total = commands.len();
+            for i in 0..total {
+                let (engine, message) = commands[i];
+                if active_inline_engine.is_some() && active_inline_engine != Some(engine) {
+                    guard.flush()?;
+                    active_inline_engine = None;
+                }
+                let next_same_engine = i + 1 < total && commands[i + 1].0 == engine;
+                let defer_doorbell = InlineDoorbellGuard::<Self>::should_defer(
+                    active_inline_engine,
+                    Some(engine),
+                    next_same_engine,
+                );
+                if fail_at == Some(i) {
+                    return Err(EIO);
+                }
+                self.publish(guard.state_mut(), engine, message, defer_doorbell)?;
+                if !next_same_engine {
+                    guard.flush()?;
+                    active_inline_engine = None;
+                } else {
+                    active_inline_engine = Some(engine);
+                }
+            }
+            guard.flush()
+        }
+    }
+
+    impl InlineDoorbellBackend for FakeDoorbellBackend {
+        type InlineDoorbell = InlineDoorbell;
+
+        fn begin_inline_doorbells(&self) -> Self::InlineDoorbell {
+            InlineDoorbell::new()
+        }
+
+        fn flush_inline_doorbell(&self, doorbells: &mut Self::InlineDoorbell) -> Result {
+            doorbells.flush_with(|e, m, g, l| self.flush_pending(e, m, g, l))
+        }
+    }
+
+    #[test]
+    fn first_and_last_policy_and_engine_switch() {
+        // N=1 -> 1 ring immediately.
+        let rt = FakeDoorbellBackend::new();
+        rt.submit_run(&[(Engine::Compute, 0x102)], None).unwrap();
+        assert_eq!(rt.ring_count.get(), 1);
+        assert_eq!(rt.rings()[0], (Some(Engine::Compute), 0x102));
+        assert!(!rt.has_held_lease());
+
+        // N=2 -> 2 rings (first wakes GPU, trailing rings immediately).
+        let rt = FakeDoorbellBackend::new();
+        rt.submit_run(&[(Engine::Compute, 0x102); 2], None).unwrap();
+        assert_eq!(rt.ring_count.get(), 2);
+        assert!(!rt.has_held_lease());
+
+        // N=4 -> 2 rings (cmd 0 rings immediately, cmds 1..2 defer, cmd 3 rings and clears lease).
+        let rt = FakeDoorbellBackend::new();
+        rt.submit_run(&[(Engine::Compute, 0x102); 4], None).unwrap();
+        assert_eq!(rt.ring_count.get(), 2);
+        assert!(rt.lease_held_during_ring.get());
+        assert!(!rt.has_held_lease());
+
+        // N=8 -> 2 rings (first + last; middle 6 commands coalesced).
+        let rt = FakeDoorbellBackend::new();
+        rt.submit_run(&[(Engine::Compute, 0x102); 8], None).unwrap();
+        assert_eq!(rt.ring_count.get(), 2);
+        assert!(rt.lease_held_during_ring.get());
+        assert!(!rt.has_held_lease());
+
+        // Engine switch resets run tracking so first command of new engine rings immediately.
+        let rt = FakeDoorbellBackend::new();
+        rt.submit_run(
+            &[
+                (Engine::Compute, 0x102),
+                (Engine::Compute, 0x102),
+                (Engine::Compute, 0x102),
+                (Engine::Render, 0x100),
+                (Engine::Render, 0x100),
+                (Engine::Render, 0x100),
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(rt.ring_count.get(), 4);
+        assert_eq!(rt.rings()[0], (Some(Engine::Compute), 0x102));
+        assert_eq!(rt.rings()[1], (Some(Engine::Compute), 0x102));
+        assert_eq!(rt.rings()[2], (Some(Engine::Render), 0x100));
+        assert_eq!(rt.rings()[3], (Some(Engine::Render), 0x100));
+        assert!(!rt.has_held_lease());
+
+        // Error unwind after a deferred middle command still flushes via Drop.
+        let rt = FakeDoorbellBackend::new();
+        assert_eq!(
+            rt.submit_run(&[(Engine::Compute, 0x102); 4], Some(2)),
+            Err(EIO)
+        );
+        // Cmd 0 rang immediately; cmd 1 was deferred and flushed on Drop when cmd 2 errored.
+        assert_eq!(rt.ring_count.get(), 2);
+        assert_eq!(rt.rings()[0], (Some(Engine::Compute), 0x102));
+        assert_eq!(rt.rings()[1], (Some(Engine::Compute), 0x102));
+        assert!(!rt.has_held_lease());
+    }
+
+    #[test]
+    fn mismatch_rings_older_deferred_before_newer_doorbell() {
+        // Immediate ring with a mismatched pending doorbell flushes older before newer.
+        let rt = FakeDoorbellBackend::new();
+        {
+            let mut guard = InlineDoorbellGuard::new(&rt);
+            rt.publish(guard.state_mut(), Engine::Render, 0x100, true).unwrap();
+            rt.publish(guard.state_mut(), Engine::Render, 0x104, false).unwrap();
+            guard.flush().unwrap();
+        }
+        assert_eq!(rt.ring_count.get(), 2);
+        assert_eq!(rt.rings()[0], (Some(Engine::Render), 0x100));
+        assert_eq!(rt.rings()[1], (Some(Engine::Render), 0x104));
+        assert!(!rt.has_held_lease());
+
+        // Deferred mismatch also flushes older before recording the newer deferred doorbell.
+        let rt = FakeDoorbellBackend::new();
+        {
+            let mut guard = InlineDoorbellGuard::new(&rt);
+            rt.publish(guard.state_mut(), Engine::Compute, 0x102, true).unwrap();
+            rt.publish(guard.state_mut(), Engine::Compute, 0x106, true).unwrap();
+            assert_eq!(rt.ring_count.get(), 1);
+            assert_eq!(rt.rings()[0], (Some(Engine::Compute), 0x102));
+            assert!(rt.has_held_lease());
+            guard.flush().unwrap();
+        }
+        assert_eq!(rt.ring_count.get(), 2);
+        assert_eq!(rt.rings()[0], (Some(Engine::Compute), 0x102));
+        assert_eq!(rt.rings()[1], (Some(Engine::Compute), 0x106));
+        assert!(!rt.has_held_lease());
+    }
+
+    #[test]
+    fn generation_change_recovery_and_crash_suppress_notify_and_release_lease() {
+        let rt = FakeDoorbellBackend::new();
+        {
+            let mut guard = InlineDoorbellGuard::new(&rt);
+            rt.publish(guard.state_mut(), Engine::Compute, 0x102, true).unwrap();
+            rt.generation.set(2);
+            guard.flush().unwrap();
+            assert!(!rt.has_held_lease());
+
+            rt.publish(guard.state_mut(), Engine::Render, 0x100, true).unwrap();
+            rt.recovery_state.set(1);
+            guard.flush().unwrap();
+            assert!(!rt.has_held_lease());
+
+            rt.recovery_state.set(0);
+            rt.publish(guard.state_mut(), Engine::Compute, 0x102, true).unwrap();
+            rt.crashed.set(true);
+            guard.flush().unwrap();
+            assert!(!rt.has_held_lease());
+        }
+        assert_eq!(rt.ring_count.get(), 0);
+        assert!(!rt.has_held_lease());
+    }
+
+    #[test]
+    fn guard_drop_flushes_once_and_surfaces_notify_error() {
+        // Early exit (Drop) flushes pending doorbell once and releases its lease.
+        let rt = FakeDoorbellBackend::new();
+        {
+            let mut guard = InlineDoorbellGuard::new(&rt);
+            rt.publish(guard.state_mut(), Engine::Compute, 0x102, true).unwrap();
+            assert_eq!(rt.ring_count.get(), 0);
+            assert!(rt.has_held_lease());
+        }
+        assert_eq!(rt.ring_count.get(), 1);
+        assert_eq!(rt.rings()[0], (Some(Engine::Compute), 0x102));
+        assert!(!rt.has_held_lease());
+
+        // Trailing non-notifying command (e.g. host-only render advance) flushes once, never twice.
+        let rt = FakeDoorbellBackend::new();
+        {
+            let mut guard = InlineDoorbellGuard::new(&rt);
+            rt.publish(guard.state_mut(), Engine::Render, 0x100, true).unwrap();
+            guard.flush().unwrap();
+            guard.flush().unwrap();
+        }
+        assert_eq!(rt.ring_count.get(), 1);
+        assert_eq!(rt.rings()[0], (Some(Engine::Render), 0x100));
+        assert!(!rt.has_held_lease());
+
+        // Notify failure surfaces through flush() and still releases the lease.
+        let rt = FakeDoorbellBackend::new();
+        {
+            let mut guard = InlineDoorbellGuard::new(&rt);
+            rt.publish(guard.state_mut(), Engine::Render, 0x100, true).unwrap();
+            rt.fail_notify.set(true);
+            assert_eq!(guard.flush(), Err(EIO));
+        }
+        assert_eq!(rt.ring_count.get(), 0);
+        assert!(!rt.has_held_lease());
     }
 }
 
