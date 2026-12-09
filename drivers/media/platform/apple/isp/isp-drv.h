@@ -407,6 +407,8 @@ struct apple_isp {
 	 */
 	struct device_node *dcp_np;
 	struct device *dcp;
+	bool capture_indicator_required;
+	bool capture_indicator_asserted;
 	enum isp_firmware_version fw_compat;
 	u32 platform_id;
 	u32 temporal_filter;
@@ -726,11 +728,6 @@ static inline unsigned int isp_num_rendered(struct apple_isp *isp)
 static inline unsigned int isp_num_meta(struct apple_isp *isp)
 {
 	return isp_is_p010(isp) ? 8 : ISP_MAX_BUFFERS;
-}
-
-static inline bool apple_isp_camera_indicator(const struct apple_isp *isp)
-{
-	return !!isp->dcp;
 }
 
 #endif /* __ISP_DRV_H__ */

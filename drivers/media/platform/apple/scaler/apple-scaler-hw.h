@@ -150,6 +150,7 @@ struct asc_image {
  * @dst: image written
  * @csc: colour conversion, or NULL to pass components through
  * @transform_id: tag the engine carries for this job
+ * @msr10: the engine uses the MSR10 32-bit DMA address register layout
  * @msr20: the engine has the MSR20-generation control block
  */
 struct asc_job {
@@ -157,6 +158,7 @@ struct asc_job {
 	struct asc_image dst;
 	const struct asc_csc *csc;
 	u32 transform_id;
+	bool msr10;	/* engine uses the MSR10 32-bit DMA address register layout */
 	bool msr20;	/* engine has the MSR20-generation control block */
 };
 

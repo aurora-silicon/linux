@@ -977,14 +977,12 @@ static int apple_isp_pm_post_notify(struct notifier_block *nb, unsigned long eve
 
 /*
  * The node of the DCP presenting the software camera indicator
- * (apple,camera-indicator), best-effort: the camera probes and streams without
- * it. Not looked up without the DRM driver, which has nothing to ask. The DCP
- * device is found when a stream starts, because it may probe after the ISP.
+ * (apple,camera-indicator). A working provider requires a confirmed present
+ * before streaming. Look up the device at stream start so a DCP that binds
+ * after the ISP can still provide the indicator.
  */
 static struct device_node *apple_isp_indicator_node(struct device *dev)
 {
-	if (!IS_ENABLED(CONFIG_DRM_APPLE))
-		return NULL;
 	return of_parse_phandle(dev->of_node, "apple,camera-indicator", 0);
 }
 
@@ -1009,6 +1007,8 @@ static int apple_isp_probe(struct platform_device *pdev)
 
 	isp->dev = dev;
 	isp->hw = of_device_get_match_data(dev);
+	isp->capture_indicator_required =
+		of_property_present(dev->of_node, "apple,camera-indicator");
 	isp->dcp_np = apple_isp_indicator_node(dev);
 	platform_set_drvdata(pdev, isp);
 	dev_set_drvdata(dev, isp);
@@ -2027,7 +2027,17 @@ static ssize_t sensor_show(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RO(sensor);
 
+static ssize_t capture_active_show(struct device *dev, struct device_attribute *attr,
+				   char *buf)
+{
+	struct apple_isp *isp = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", test_bit(ISP_STATE_STREAMING, &isp->state));
+}
+static DEVICE_ATTR_RO(capture_active);
+
 static struct attribute *apple_isp_attrs[] = {
+	&dev_attr_capture_active.attr,
 	&dev_attr_sensor.attr,
 	NULL,
 };

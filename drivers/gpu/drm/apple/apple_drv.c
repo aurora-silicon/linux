@@ -122,8 +122,8 @@ to_apple_connector_state(const struct drm_connector_state *state)
 static const struct drm_connector_funcs apple_connector_funcs;
 static const struct drm_connector_helper_funcs apple_connector_helper_funcs;
 
-/* The panel pipeline behind @connector if its panel has notch rows, else NULL. */
-static struct apple_dcp *apple_connector_notch_dcp(struct drm_connector *connector)
+/* The internal panel pipeline behind @connector, if present. */
+static struct apple_dcp *apple_connector_panel_dcp(struct drm_connector *connector)
 {
 	struct platform_device *pdev;
 	struct apple_dcp *dcp;
@@ -133,8 +133,15 @@ static struct apple_dcp *apple_connector_notch_dcp(struct drm_connector *connect
 	pdev = READ_ONCE(to_apple_connector(connector)->dcp);
 	dcp = pdev ? platform_get_drvdata(pdev) : NULL;
 
-	return dcp && dcp->notch_rows && dcp_notch_dynamic(dcp) &&
-	       connector->connector_type == DRM_MODE_CONNECTOR_eDP ? dcp : NULL;
+	return connector->connector_type == DRM_MODE_CONNECTOR_eDP ? dcp : NULL;
+}
+
+/* Only the runtime notch controls require dynamic notch support. */
+static struct apple_dcp *apple_connector_notch_dcp(struct drm_connector *connector)
+{
+	struct apple_dcp *dcp = apple_connector_panel_dcp(connector);
+
+	return dcp && dcp->notch_rows && dcp_notch_dynamic(dcp) ? dcp : NULL;
 }
 
 static int apple_drm_pm_notify(struct notifier_block *nb, unsigned long action, void *data);
@@ -400,11 +407,12 @@ static int apple_drm_fbdev_probe(struct drm_fb_helper *helper,
 			continue;
 		dcp = platform_get_drvdata(to_apple_crtc(crtc)->dcp);
 		if (dcp->fw_compat == DCP_FIRMWARE_H17P ||
-		    dcp->fw_compat == DCP_FIRMWARE_V_27_0) {
+		    dcp->fw_compat == DCP_FIRMWARE_V_27_0 ||
+		    iomfb_is_m4(dcp)) {
 			/*
-			 * H17P and firmware 27 apply the stored fourth byte as
-			 * straight alpha: an XRGB console with X = 0 stays black.
-			 * ARGB makes fbcon write it opaque.
+			 * H17P, firmware 27 and M4 (26.6.2) apply the stored
+			 * fourth byte as straight alpha: an XRGB console with
+			 * X = 0 stays black. ARGB makes fbcon write it opaque.
 			 */
 			sizes->surface_bpp = 32;
 			sizes->surface_depth = 32;
@@ -1739,8 +1747,94 @@ static ssize_t notch_store(struct device *kdev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RW(notch);
 
+static ssize_t cutout_geometry_show(struct device *kdev, struct device_attribute *attr,
+				    char *buf)
+{
+	struct drm_connector *connector = dev_get_drvdata(kdev);
+	struct apple_dcp *dcp = apple_connector_panel_dcp(connector);
+	const struct dcp_panel_cutout *c;
+
+	if (!dcp || !dcp->cutout.width)
+		return -ENODEV;
+	c = &dcp->cutout;
+	return sysfs_emit(buf, "%u %u %u %u %u %u %u %u %u\n",
+			  c->panel_width, c->panel_height, c->x, c->y, c->width,
+			  c->height, c->top_radius, c->bottom_radius, dcp->notch_rows);
+}
+static DEVICE_ATTR_RO(cutout_geometry);
+
+static ssize_t camera_above_active_area_show(struct device *kdev,
+					     struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "1\n");
+}
+static DEVICE_ATTR_RO(camera_above_active_area);
+
+static bool apple_dcp_capture_wired(struct device_node *np, const char *prop,
+				    const struct device_node *dcp)
+{
+	struct device_node *target = of_parse_phandle(np, prop, 0);
+	bool wired = target == dcp;
+
+	of_node_put(target);
+	return wired;
+}
+
+/*
+ * Microphone drivers whose card never offers a low-power microphone: the
+ * array is the only built-in capture there.
+ */
+static const char *const apple_aop_audio_without_lpai[] = {
+	"apple,t6050-aop-audio",
+	"apple,t8142-aop-audio",
+	"apple,t8152-aop-audio",
+	NULL
+};
+
+/*
+ * Whether the kernel shows the indicator for every built-in capture device
+ * on this panel: the camera, the microphone array and, where the machine
+ * has one, the low-power microphone must all be gated on this display.
+ */
+static bool apple_dcp_owns_capture_indicator(struct apple_dcp *dcp)
+{
+	const struct device_node *dcp_np = dcp->dev->of_node;
+	bool camera = false, array = false, ungated = false;
+	struct device_node *np;
+
+	if (!dcp->camera_ind.has_surf)
+		return false;
+	for_each_node_with_property(np, "apple,camera-indicator")
+		if (of_device_is_available(np) &&
+		    apple_dcp_capture_wired(np, "apple,camera-indicator", dcp_np))
+			camera = true;
+	for_each_node_with_property(np, "apple,hpai-indicator") {
+		if (!of_device_is_available(np) ||
+		    !apple_dcp_capture_wired(np, "apple,hpai-indicator", dcp_np))
+			continue;
+		array = true;
+		if (!apple_dcp_capture_wired(np, "apple,lpai-indicator", dcp_np) &&
+		    !of_device_compatible_match(np, apple_aop_audio_without_lpai))
+			ungated = true;
+	}
+	return camera && array && !ungated;
+}
+
+/*
+ * Present when the kernel draws the capture indicator on this panel itself,
+ * for every built-in capture device, so a desktop does not draw a second
+ * one beside it.
+ */
+static ssize_t capture_privacy_indicator_show(struct device *kdev,
+					      struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "kernel\n");
+}
+static DEVICE_ATTR_RO(capture_privacy_indicator);
+
 static int apple_connector_late_register(struct drm_connector *connector)
 {
+	struct apple_dcp *dcp = apple_connector_panel_dcp(connector);
 	int ret;
 
 	if (apple_connector_notch_dcp(connector)) {
@@ -1748,16 +1842,41 @@ static int apple_connector_late_register(struct drm_connector *connector)
 		if (ret)
 			return ret;
 	}
+	if (dcp && dcp->cutout.width) {
+		ret = device_create_file(connector->kdev, &dev_attr_cutout_geometry);
+		if (ret)
+			goto remove_notch;
+	}
+	if (dcp && dcp->camera_above_active_area) {
+		ret = device_create_file(connector->kdev, &dev_attr_camera_above_active_area);
+		if (ret)
+			goto remove_cutout;
+	}
+	if (dcp && apple_dcp_owns_capture_indicator(dcp)) {
+		ret = device_create_file(connector->kdev, &dev_attr_capture_privacy_indicator);
+		if (ret)
+			goto remove_camera;
+	}
 	ret = apple_connector_backlight_late_register(to_apple_connector(connector));
-	if (ret)
-		device_remove_file(connector->kdev, &dev_attr_notch);
+	if (!ret)
+		return 0;
+	device_remove_file(connector->kdev, &dev_attr_capture_privacy_indicator);
+remove_camera:
+	device_remove_file(connector->kdev, &dev_attr_camera_above_active_area);
+remove_cutout:
+	device_remove_file(connector->kdev, &dev_attr_cutout_geometry);
+remove_notch:
+	device_remove_file(connector->kdev, &dev_attr_notch);
 	return ret;
 }
 
 static void apple_connector_early_unregister(struct drm_connector *connector)
 {
 	apple_connector_backlight_early_unregister(to_apple_connector(connector));
-	/* Nothing if it was never created. */
+	/* Nothing if they were never created. */
+	device_remove_file(connector->kdev, &dev_attr_capture_privacy_indicator);
+	device_remove_file(connector->kdev, &dev_attr_camera_above_active_area);
+	device_remove_file(connector->kdev, &dev_attr_cutout_geometry);
 	device_remove_file(connector->kdev, &dev_attr_notch);
 }
 
@@ -2476,10 +2595,7 @@ static int apple_probe_per_dcp(struct device *dev,
 		ret = drm_plane_create_zpos_immutable_property(ind_plane, zpos++);
 		if (ret)
 			return ret;
-		/* Without its buffer the plane stays reserved and no indicator is shown. */
-		ret = dcp_indicator_attach_plane(dcp_data, drm, ind_plane);
-		if (ret)
-			dev_err(dev, "camera indicator unavailable: %d\n", ret);
+		dcp_indicator_attach_plane(dcp_data, ind_plane);
 	}
 
 	/*
@@ -3754,7 +3870,8 @@ static int __init appledrm_register(void)
 	int ret;
 	if (drm_firmware_drivers_only()) {
 		apple_j613_display_fail();
-		return -ENODEV;
+		/* The ISP still needs the indicator API with no DCP bound. */
+		return 0;
 	}
 
 	/* A refused experimental profile keeps the boot framebuffer available. */
@@ -3810,6 +3927,9 @@ unregister_audio:
 
 static void __exit appledrm_unregister(void)
 {
+	if (drm_firmware_drivers_only())
+		return;
+
 	apple_j613_display_fail();
 #if IS_ENABLED(CONFIG_DRM_APPLE_AUDIO)
 	dcp_audio_unregister();

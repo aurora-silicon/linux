@@ -36,6 +36,11 @@ impl Registry {
             .pass_started(stamp)
     }
 
+    /// A render group retired without its stamps, which the firmware still owes.
+    pub(in crate::g17::runtime) fn render_owes_stamps(&self) -> bool {
+        self.render.entries.iter().flatten().filter_map(|entry| entry.pair.as_ref()).any(|pair| pair.owes_stamps())
+    }
+
     /// See `recovery::Queues::render_culprit`.
     pub(in crate::g17::runtime) fn render_culprit(&self, blamed: u8) -> Option<Attribution> {
         let pairs = || self.render.entries.iter().flatten().filter_map(|entry| entry.pair.as_ref());

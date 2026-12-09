@@ -866,7 +866,10 @@ def backend(root):
     backlight = (root / APPLE / 'dcp_backlight.c').read_text()
     functions = '\n'.join(block(backlight, name) for name in (
         'bool dcp_backlight_active(', 'int dcp_backlight_dpms(',
-        'int dcp_backlight_prepare(', 'bool dcp_backlight_complete('))
+        'int dcp_backlight_prepare(', 'bool dcp_backlight_complete(',
+        'bool dcp_backlight_pending('))
+    bl_wait = next(line for line in backend.splitlines()
+                   if line.startswith('#define DCP_M4_BL_FLIP_WAIT_MS'))
     # The 14.7 panel's nits policy (an M3 internal panel) never runs here.
     if 'static bool dcp_backlight_presents_nits(' in backlight:
         functions = ('static bool iomfb_v14_7_panel_nits(struct apple_dcp *dcp) '
@@ -904,6 +907,7 @@ _Static_assert(sizeof(struct iomfb_set_matrix_resp) == 4, "set_matrix response")
 typedef u64 dma_addr_t;
 typedef int64_t s64;
 typedef s64 ktime_t;
+#define KTIME_MIN INT64_MIN
 #define max(x,y) ((x)>(y)?(x):(y))
 #define BIT_ULL(n) (1ULL << (n))
 #define WARN_ON(x) ((void)(x))
@@ -913,6 +917,13 @@ struct drm_color_ctm { u64 matrix[9]; };
 struct device { void *drvdata; };
 struct device_attribute { int unused; };
 struct work_struct { int unused; };
+struct delayed_work {
+    struct work_struct work;
+    bool pending;
+    unsigned long delay;
+    unsigned queues, mods, cancels;
+};
+#define to_delayed_work(w) container_of((w), struct delayed_work, work)
 static void *dev_get_drvdata(struct device *dev) { return dev->drvdata; }
 static int sysfs_emit(char *buf, const char *fmt, ...)
 {
@@ -930,6 +941,7 @@ static void event(char c)
 static ktime_t clock_ns;
 static ktime_t ktime_get(void) { return clock_ns += 1000; }
 static s64 ktime_us_delta(ktime_t later,ktime_t earlier) { return (later-earlier)/1000; }
+static s64 ktime_ms_delta(ktime_t later,ktime_t earlier) { return (later-earlier)/1000000; }
 struct iomfb_m4;
 struct apple_dcp {
     struct iomfb_m4 *v26_6;
@@ -945,18 +957,20 @@ struct drm_framebuffer {
     u32 width,height,pitches[4],offsets[4];
     unsigned refs;
 };
-struct dcp_m4_runtime { struct iomfb_m4 *dcp; void *wq; };
+struct dcp_m4_runtime { struct iomfb_m4 *dcp; void *wq; ktime_t swap_done_ts; };
 struct iomfb_m4 {
     struct apple_dcp *owner;
     struct device *dev;
     struct dcp_m4_runtime *runtime;
+    struct delayed_work backlight_work;
+    ktime_t last_flip;
     bool external;
     u64 ctm[9];
     bool ctm_set,ctm_pending;
     int lock,error;
     struct drm_framebuffer *active_fb,*uncertain_fb;
     struct dcp_m4_frame active_frame;
-    u64 flips,blanks;
+    u64 flips,blanks,brightness_swaps;
     struct work_struct adapt_work;
     s64 adapt[9];
     bool adapt_active,adapt_pending;
@@ -965,16 +979,32 @@ struct iomfb_m4 {
     u64 display_off_cycles;
     s64 display_off_us,display_off_us_max,display_on_us,display_on_us_max;
     bool gate_capable,gated;
-    int gate_work;
+    struct delayed_work gate_work;
 };
 /* The power-down after a blank: its scheduling and the power-up before ON. */
 static unsigned power_gate_ms,scheduled,cancelled,ungates,ungate_error,ons_at_ungate;
 static unsigned adapt_queued;
-#define system_dfl_wq NULL
+#define system_dfl_wq ((void *)1)
 static unsigned long msecs_to_jiffies(unsigned ms) { return ms; }
-static bool mod_delayed_work(void *wq,int *work,unsigned long delay)
-{ (void)wq; (void)work; assert(delay==power_gate_ms); scheduled++; return true; }
-static bool cancel_delayed_work(int *work) { (void)work; cancelled++; return false; }
+static bool queue_delayed_work(void *wq,struct delayed_work *dwork,unsigned long delay)
+{
+    (void)wq;
+    if(dwork->pending) return false;
+    dwork->pending=true; dwork->delay=delay; dwork->queues++;
+    return true;
+}
+static bool mod_delayed_work(void *wq,struct delayed_work *dwork,unsigned long delay)
+{
+    if(wq==system_dfl_wq) { assert(delay==power_gate_ms); scheduled++; }
+    dwork->pending=true; dwork->delay=delay; dwork->mods++;
+    return true;
+}
+static bool cancel_delayed_work(struct delayed_work *dwork)
+{
+    bool was=dwork->pending;
+    dwork->pending=false; dwork->cancels++; cancelled++;
+    return was;
+}
 static bool queue_work(void *wq,struct work_struct *work)
 { (void)wq; (void)work; adapt_queued++; return true; }
 static void mutex_lock(int *lock) { assert(!*lock); *lock=1; }
@@ -1034,6 +1064,17 @@ static int iomfb_m4_check_frame(const struct dcp_m4_frame *f)
 static unsigned order,failure,publications;
 static u32 carried_nits;
 static bool carried_brightness;
+/*
+ * When swap @id's D590 came in, as dcp_m4_runtime_swap_done() keeps it; with
+ * forget_d590, a swap that completes without its time being kept.
+ */
+static bool forget_d590;
+static ktime_t d590_at(u32 id) { return 5000000000LL+id*16666667LL; }
+static void d590_done(struct dcp_m4_runtime *r,struct dcp_m4_swap_state *swap)
+{
+    assert(!dcp_m4_swap_record_done(swap,publications));
+    if(!forget_d590) r->swap_done_ts=d590_at(publications);
+}
 static int dcp_m4_runtime_swap_brightness(struct dcp_m4_runtime *r,
     const struct dcp_m4_frame *frame,bool brightness,u32 nits)
 {
@@ -1046,22 +1087,23 @@ static int dcp_m4_runtime_swap_brightness(struct dcp_m4_runtime *r,
     assert(!dcp_m4_swap_begin(&swap,publications));
     carried_brightness=brightness; carried_nits=nits;
     if(order) assert(!dcp_m4_swap_record_reply(&swap,reply,sizeof(reply)));
-    else assert(!dcp_m4_swap_record_done(&swap,publications));
+    else d590_done(r,&swap);
     assert(!dcp_m4_swap_take_completion(&swap));
     assert(r->dcp->owner->backlight.state.actual==before);
     if(failure) return -ETIMEDOUT;
-    if(order) assert(!dcp_m4_swap_record_done(&swap,publications));
+    if(order) d590_done(r,&swap);
     else assert(!dcp_m4_swap_record_reply(&swap,reply,sizeof(reply)));
     assert(dcp_m4_swap_take_completion(&swap)==1);
     return 0;
 }
-''' + functions + '\n' + '\n'.join(block(backend, name) for name in (
+''' + functions + '\n' + bl_wait + '\n' + '\n'.join(block(backend, name) for name in (
         'static int iomfb_m4_swap(', 'static s64 iomfb_m4_adapt_clamp(',
         'static void iomfb_m4_matrix(', 'static int iomfb_m4_send_matrix(',
         'bool iomfb_m4_has_ctm(', 'int iomfb_m4_set_ctm(', 'static void iomfb_m4_adapt_work(',
         'static ssize_t panel_adaptation_show(', 'static int iomfb_m4_parse_adaptation(',
         'static ssize_t panel_adaptation_store(',
-        'int iomfb_m4_present_at(', 'int iomfb_m4_present(', 'int iomfb_m4_blank('))
+        'int iomfb_m4_present_at(', 'int iomfb_m4_present(', 'int iomfb_m4_blank(',
+        'static void iomfb_m4_backlight_work(', 'static void iomfb_m4_backlight_kick('))
 
 
 def blank(root):
@@ -1175,21 +1217,25 @@ int main(void)
     /* 4000 K-like: red kept, green and blue lowered, one negative term. */
     struct drm_color_ctm warm={{1ULL<<32,0,0, 0,0xc0000000ULL,0, NEG|0x10000000ULL,0,0x80000000ULL}};
     struct drm_color_ctm warmer=warm;
+    ktime_t at=KTIME_MIN;
     order=1;
     owner.v26_6=&dcp; dcp.runtime=&runtime;
     for(unsigned i=0;i<9;i++) dcp.adapt[i]=(i%4==0)?(1LL<<32):0;
     assert(!dcp_bl_init(&owner.backlight.state,500,true,120,false,0));
     assert(iomfb_m4_has_ctm(&owner));
 
-    /* No matrix asked for (every enable says color_mgmt_changed): nothing sent. */
-    assert(!iomfb_m4_set_ctm(&owner,NULL,true));
-    assert(!iomfb_m4_set_ctm(&owner,NULL,false));
-    assert(!iomfb_m4_present(&owner,&fb,0x10000100000ULL,0x2000000));
+    /* No matrix asked for (every enable says color_mgmt_changed): nothing sent, no flip. */
+    assert(!iomfb_m4_set_ctm(&owner,NULL,true,&at) && at==KTIME_MIN);
+    assert(!iomfb_m4_set_ctm(&owner,NULL,false,NULL));
+    /* A frame flips when its own swap's D590 came in. */
+    assert(!iomfb_m4_present_at(&owner,&fb,0x10000100000ULL,0x2000000,0,&at));
     expect("S");
+    assert(at==d590_at(publications));
     assert(!matrix_calls && !dcp.ctm_set);
 
-    /* With a frame: the matrix, then that frame's swap. */
-    assert(!iomfb_m4_set_ctm(&owner,&warm,false));
+    /* With a frame: the matrix, then that frame's swap, which alone flips. */
+    at=KTIME_MIN;
+    assert(!iomfb_m4_set_ctm(&owner,&warm,false,&at) && at==KTIME_MIN);
     assert(!matrix_calls && dcp.ctm_pending);
     assert(!iomfb_m4_present(&owner,&fb,0x10000100000ULL,0x2000000));
     expect("MS");
@@ -1200,8 +1246,8 @@ int main(void)
     assert(coefficient(8)==0x80000000ULL && !matrix_request[76]); /* not null */
 
     /* Unchanged (a brightness commit, say): not sent again, alone or with a frame. */
-    assert(!iomfb_m4_set_ctm(&owner,&warm,true));
-    assert(!iomfb_m4_set_ctm(&owner,&warm,false));
+    assert(!iomfb_m4_set_ctm(&owner,&warm,true,&at) && at==KTIME_MIN);
+    assert(!iomfb_m4_set_ctm(&owner,&warm,false,NULL));
     assert(!iomfb_m4_present(&owner,&fb,0x10000100000ULL,0x2000000));
     expect("S");
     assert(matrix_calls==1);
@@ -1209,12 +1255,13 @@ int main(void)
     /* A commit without a frame: the matrix, then the frame on screen again. */
     unsigned refs=fb.refs;
     warmer.matrix[8]=0x40000000ULL;
-    assert(!iomfb_m4_set_ctm(&owner,&warmer,true));
+    assert(!iomfb_m4_set_ctm(&owner,&warmer,true,&at));
     expect("MS");
     assert(matrix_calls==2 && coefficient(8)==0x40000000ULL && fb.refs==refs && dcp.active_fb==&fb);
+    assert(at==d590_at(publications)); /* that swap's D590 */
 
     /* Back to none: the identity goes out. */
-    assert(!iomfb_m4_set_ctm(&owner,NULL,true));
+    assert(!iomfb_m4_set_ctm(&owner,NULL,true,NULL));
     expect("MS");
     for(int i=0;i<9;i++)
         assert(coefficient(i)==(i%4==0 ? 1ULL<<32 : 0));
@@ -1222,20 +1269,21 @@ int main(void)
     /* Blanked: kept until the frame that powers the display up, then sent first. */
     assert(!iomfb_m4_blank(&owner));
     expect("S");
-    assert(!iomfb_m4_set_ctm(&owner,&warm,true));
+    at=KTIME_MIN;
+    assert(!iomfb_m4_set_ctm(&owner,&warm,true,&at) && at==KTIME_MIN);
     assert(!events[0] && dcp.ctm_pending);
     assert(!iomfb_m4_present(&owner,&fb,0x10000100000ULL,0x2000000));
     expect("PMS");
 
     /* Refused: the frame is still shown, and only a new matrix is sent again. */
     matrix_status=2;
-    assert(!iomfb_m4_set_ctm(&owner,&warmer,true));
+    assert(!iomfb_m4_set_ctm(&owner,&warmer,true,NULL));
     expect("MS");
     assert(!dcp.error && !dcp.ctm_pending);
     matrix_status=0;
     assert(!iomfb_m4_present(&owner,&fb,0x10000100000ULL,0x2000000));
     expect("S");
-    assert(!iomfb_m4_set_ctm(&owner,&warm,true));
+    assert(!iomfb_m4_set_ctm(&owner,&warm,true,NULL));
     expect("MS");
     assert(matrix_calls==6);
 
@@ -1247,10 +1295,31 @@ int main(void)
     assert(coefficient(0)==0x80000000ULL && coefficient(4)==0x60000000ULL);
     assert(coefficient(6)==0xfffffffff0000000ULL && coefficient(8)==0x80000000ULL);
     /* The CRTC's matrix back to none: the adaptation alone. */
-    assert(!iomfb_m4_set_ctm(&owner,NULL,true));
+    assert(!iomfb_m4_set_ctm(&owner,NULL,true,NULL));
     expect("MS");
     assert(matrix_calls==8 && coefficient(0)==0x80000000ULL && coefficient(4)==0x80000000ULL);
     assert(coefficient(6)==0 && coefficient(8)==1ULL<<32);
+
+    /* A swap that completes without its D590 time kept: now, never an earlier swap's. */
+    forget_d590=true;
+    assert(!iomfb_m4_present_at(&owner,&fb,0x10000100000ULL,0x2000000,0,&at));
+    expect("S");
+    assert(at==clock_ns && at!=d590_at(publications-1));
+    forget_d590=false;
+
+    /* A swap that times out after its D590 came in: the frame is not shown, no time. */
+    {
+        struct apple_dcp o4={0};
+        struct iomfb_m4 d4={.owner=&o4};
+        struct dcp_m4_runtime r4={.dcp=&d4};
+        o4.v26_6=&d4; d4.runtime=&r4;
+        assert(!dcp_bl_init(&o4.backlight.state,500,true,120,false,0));
+        order=0; failure=1; at=KTIME_MIN;
+        assert(iomfb_m4_present_at(&o4,&fb,0x10000100000ULL,0x2000000,0,&at)==-ETIMEDOUT);
+        expect("S");
+        assert(at==KTIME_MIN && r4.swap_done_ts==d590_at(publications) && d4.error==-ETIMEDOUT);
+        order=1; failure=0;
+    }
 
     /* A failed transport fails the session: no swap follows, the frame on screen stays. */
     {
@@ -1264,8 +1333,10 @@ int main(void)
         expect("S");
         refs=fb.refs;
         matrix_error=-ETIMEDOUT;
-        assert(!iomfb_m4_set_ctm(&o2,&warm,false));
-        assert(iomfb_m4_present(&o2,&next,0x10000300000ULL,0x2000000)==-ETIMEDOUT);
+        assert(!iomfb_m4_set_ctm(&o2,&warm,false,NULL));
+        at=KTIME_MIN;
+        assert(iomfb_m4_present_at(&o2,&next,0x10000300000ULL,0x2000000,0,&at)==-ETIMEDOUT);
+        assert(at==KTIME_MIN);
         expect("M");
         assert(d2.error==-ETIMEDOUT && d2.active_fb==&fb && fb.refs==refs && next.refs==1);
         matrix_error=0;
@@ -1278,7 +1349,7 @@ int main(void)
         struct dcp_m4_runtime r3={.dcp=&d3};
         o3.v26_6=&d3; d3.runtime=&r3;
         assert(!iomfb_m4_has_ctm(&o3));
-        assert(!iomfb_m4_set_ctm(&o3,&warm,true) && !events[0] && !d3.ctm_set);
+        assert(!iomfb_m4_set_ctm(&o3,&warm,true,NULL) && !events[0] && !d3.ctm_set);
     }
     /* Shown frames restart the idle-cache countdown; nothing here powers down. */
     assert(cache_kicks && !scheduled && !ungates);
@@ -1291,6 +1362,9 @@ int main(void)
     puts("PASS a refused matrix leaves frames going; a failed transport fails the session before any swap");
     puts("PASS with an adaptation (True Tone) the panel gets one matrix, the adaptation after the CRTC's");
     puts("PASS an external DCP offers no matrix");
+    puts("PASS a swap hands back its own D590 time; a commit that sends none, or fails, hands back none");
+    puts("PASS a swap whose D590 time was not kept hands back the current time, never an earlier swap's");
+    puts("PASS a swap that times out after its D590 hands back no time");
     return 0;
 }
 '''
@@ -1421,6 +1495,144 @@ int main(void)
     (void)cache_kicks; (void)carried_nits; (void)carried_brightness;
 
     puts("PASS panel_adaptation format, clamping, idle no-op, gated deferral, P->M->S wake, and error handling");
+    return 0;
+}
+'''
+
+
+def backlight_defer(root):
+    """M4 brightness-only swaps defer while frames flow and still run on a static display."""
+    return backend(root) + r'''
+static void run_bl_work(struct iomfb_m4 *dcp)
+{
+    /* The workqueue clears PENDING before running the callback. */
+    dcp->backlight_work.pending = false;
+    iomfb_m4_backlight_work(&dcp->backlight_work.work);
+}
+
+int main(void)
+{
+    struct drm_format_info fmt = {.format = DRM_FORMAT_XRGB8888, .num_planes = 1};
+    struct drm_framebuffer fb = {.format = &fmt, .width = 2560, .height = 1664,
+                                 .pitches = {10240}, .refs = 1};
+    struct apple_dcp owner = {0};
+    struct iomfb_m4 dcp = {.owner = &owner};
+    struct dcp_m4_runtime runtime = {.dcp = &dcp, .wq = (void *)2};
+    struct drm_color_ctm warm = {{1ULL << 32, 0, 0, 0, 0xc0000000ULL, 0, 0, 0, 0x80000000ULL}};
+
+    order = 1;
+    owner.v26_6 = &dcp;
+    dcp.runtime = &runtime;
+    assert(!dcp_bl_init(&owner.backlight.state, 500, true, 120, false, 0));
+
+    /* Pre-first-flip startup surface (last_flip == 0): kick waits, then work swaps. */
+    clock_ns = 100000000LL; /* 100 ms */
+    assert(!dcp_m4_direct_frame(&dcp.active_frame, 0x10000100000ULL, 0x2000000,
+                                2560, 1664, 10240, false));
+    assert(!dcp_bl_request(&owner.backlight.state, 200, false, false));
+    iomfb_m4_backlight_kick(&owner);
+    assert(dcp.backlight_work.pending && dcp.backlight_work.delay == DCP_M4_BL_FLIP_WAIT_MS);
+    assert(dcp.backlight_work.queues == 1);
+    /* Repeated kicks while pending do not push back the deadline (no static starvation). */
+    assert(!dcp_bl_request(&owner.backlight.state, 220, false, false));
+    iomfb_m4_backlight_kick(&owner);
+    assert(dcp.backlight_work.pending && dcp.backlight_work.queues == 1);
+    assert(!dcp.backlight_work.mods && dcp.backlight_work.delay == DCP_M4_BL_FLIP_WAIT_MS);
+    clock_ns += DCP_M4_BL_FLIP_WAIT_MS * 1000000LL;
+    run_bl_work(&dcp);
+    assert(dcp.brightness_swaps == 1 && owner.backlight.state.actual == 220);
+    assert(carried_brightness && carried_nits == 220 && !dcp.backlight_work.pending);
+    assert(!dcp.last_flip); /* brightness-only swap never updates last_flip */
+
+    /* Active 60 Hz flips carry pending brightness: zero brightness-only swaps. */
+    clock_ns = 200000000LL; /* 200 ms */
+    assert(!iomfb_m4_present(&owner, &fb, 0x10000100000ULL, 0x2000000));
+    assert(dcp.last_flip == clock_ns);
+    assert(!dcp_bl_request(&owner.backlight.state, 300, false, false));
+    iomfb_m4_backlight_kick(&owner);
+    assert(dcp.backlight_work.pending && dcp.backlight_work.delay == DCP_M4_BL_FLIP_WAIT_MS);
+    clock_ns += 16000000LL; /* +16 ms: next 60 Hz frame carries 300 nits */
+    assert(!iomfb_m4_present(&owner, &fb, 0x10000100000ULL, 0x2000000));
+    assert(carried_brightness && carried_nits == 300 && owner.backlight.state.actual == 300);
+    assert(dcp.brightness_swaps == 1);
+    /* The stale delayed wakeup sees nothing pending and does nothing. */
+    clock_ns += 9000000LL;
+    run_bl_work(&dcp);
+    assert(dcp.brightness_swaps == 1 && !dcp.backlight_work.pending);
+
+    /* Work firing too soon after a recent flip re-arms for the remaining wait. */
+    clock_ns = dcp.last_flip + 13000000LL; /* 13 ms since last_flip */
+    assert(!dcp_bl_request(&owner.backlight.state, 350, false, false));
+    iomfb_m4_backlight_kick(&owner);
+    run_bl_work(&dcp);
+    assert(dcp.brightness_swaps == 1 && owner.backlight.state.actual == 300);
+    assert(dcp.backlight_work.pending);
+    assert(dcp.backlight_work.delay == DCP_M4_BL_FLIP_WAIT_MS - 13);
+    /* Next frame arrives 4 ms later and carries 350 nits before the re-armed timer. */
+    clock_ns += 4000000LL;
+    assert(!iomfb_m4_present(&owner, &fb, 0x10000100000ULL, 0x2000000));
+    assert(carried_brightness && carried_nits == 350 && owner.backlight.state.actual == 350);
+    assert(dcp.brightness_swaps == 1);
+
+    /* Sub-millisecond boundary (24.9 ms since last_flip): re-arms for 1 ms, never 0. */
+    assert(!dcp_bl_request(&owner.backlight.state, 380, false, false));
+    clock_ns = dcp.last_flip + (DCP_M4_BL_FLIP_WAIT_MS - 1) * 1000000LL + 900000LL;
+    run_bl_work(&dcp);
+    assert(dcp.brightness_swaps == 1 && owner.backlight.state.actual == 350);
+    assert(dcp.backlight_work.pending && dcp.backlight_work.delay == 1);
+    /* Static fallback once DCP_M4_BL_FLIP_WAIT_MS has elapsed since last_flip. */
+    clock_ns += 1000000LL;
+    unsigned kicks_before = cache_kicks;
+    run_bl_work(&dcp);
+    assert(dcp.brightness_swaps == 2 && owner.backlight.state.actual == 380);
+    assert(!dcp.backlight_work.pending && cache_kicks == kicks_before + 1);
+    /* A second brightness write on the static screen is not deferred by the first swap. */
+    assert(!dcp_bl_request(&owner.backlight.state, 400, false, false));
+    iomfb_m4_backlight_kick(&owner);
+    run_bl_work(&dcp);
+    assert(dcp.brightness_swaps == 3 && owner.backlight.state.actual == 400);
+    assert(!dcp.backlight_work.pending);
+
+    /* CRTC-only CTM swap also records last_flip so a following brightness write defers. */
+    clock_ns += 50000000LL;
+    assert(!iomfb_m4_set_ctm(&owner, &warm, true, NULL));
+    assert(dcp.last_flip == clock_ns);
+    assert(!dcp_bl_request(&owner.backlight.state, 410, false, false));
+    clock_ns += 10000000LL; /* 10 ms after CTM swap */
+    run_bl_work(&dcp);
+    assert(dcp.brightness_swaps == 3 && dcp.backlight_work.pending);
+    assert(dcp.backlight_work.delay == DCP_M4_BL_FLIP_WAIT_MS - 10);
+
+    /* Blank cancels pending backlight work and blocks swaps while off/gated/quiescing. */
+    assert(!iomfb_m4_blank(&owner));
+    assert(!dcp.backlight_work.pending && dcp.display_off && !dcp.active_frame.dva);
+    assert(!dcp_bl_request(&owner.backlight.state, 420, false, false));
+    run_bl_work(&dcp);
+    assert(dcp.brightness_swaps == 3 && !dcp.backlight_work.pending);
+
+    /* Guard against powered_off, gated and quiescing even if active_frame were set. */
+    assert(!iomfb_m4_present(&owner, &fb, 0x10000100000ULL, 0x2000000));
+    clock_ns += 50000000LL;
+    assert(!dcp_bl_request(&owner.backlight.state, 430, false, false));
+    dcp.powered_off = true;
+    run_bl_work(&dcp);
+    assert(dcp.brightness_swaps == 3 && !dcp.backlight_work.pending);
+    dcp.powered_off = false;
+    dcp.gated = true;
+    run_bl_work(&dcp);
+    assert(dcp.brightness_swaps == 3 && !dcp.backlight_work.pending);
+    dcp.gated = false;
+    owner.quiescing = true;
+    unsigned q_before = dcp.backlight_work.queues;
+    iomfb_m4_backlight_kick(&owner);
+    assert(dcp.backlight_work.queues == q_before && !dcp.backlight_work.pending);
+    run_bl_work(&dcp);
+    assert(dcp.brightness_swaps == 3 && !dcp.backlight_work.pending);
+
+    (void)scheduled; (void)cancelled; (void)ungates; (void)ons_at_ungate;
+    (void)power_offs; (void)power_ons; (void)matrix_calls; (void)adapt_queued;
+    (void)deferred_kicks;
+    puts("PASS M4 brightness-only swaps defer while frames flow and fall back on a static display");
     return 0;
 }
 '''
