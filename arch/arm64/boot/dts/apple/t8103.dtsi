@@ -1362,6 +1362,7 @@
 			clocks = <&clkref>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 338 IRQ_TYPE_LEVEL_HIGH>;
+			apple,wd1-hibernation-backstop;
 		};
 
 		smc: smc@23e400000 {
