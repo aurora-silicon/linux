@@ -18,7 +18,9 @@ RAM_GP102_C = ROOT / "drivers/gpu/drm/nouveau/nvkm/subdev/fb/ramgp102.c"
 FIFO_BASE_C = ROOT / "drivers/gpu/drm/nouveau/nvkm/engine/fifo/base.c"
 FIFO_GF100_C = ROOT / "drivers/gpu/drm/nouveau/nvkm/engine/fifo/gf100.c"
 FIFO_GK104_C = ROOT / "drivers/gpu/drm/nouveau/nvkm/engine/fifo/gk104.c"
+FIFO_GK208_C = ROOT / "drivers/gpu/drm/nouveau/nvkm/engine/fifo/gk208.c"
 FIFO_GP100_C = ROOT / "drivers/gpu/drm/nouveau/nvkm/engine/fifo/gp100.c"
+FIFO_GV100_C = ROOT / "drivers/gpu/drm/nouveau/nvkm/engine/fifo/gv100.c"
 DEVFREQ_C = ROOT / "drivers/gpu/drm/nouveau/nvkm/subdev/clk/gp100_devfreq.c"
 
 
@@ -38,7 +40,9 @@ def build_source(mutation: str | None) -> str:
     fifo_base_txt = FIFO_BASE_C.read_text()
     fifo_gf100_txt = FIFO_GF100_C.read_text()
     fifo_gk104_txt = FIFO_GK104_C.read_text()
+    fifo_gk208_txt = FIFO_GK208_C.read_text()
     fifo_gp100_txt = FIFO_GP100_C.read_text()
+    fifo_gv100_txt = FIFO_GV100_C.read_text()
     df_txt = DEVFREQ_C.read_text()
 
     assert ".fb_active_get = gp100_ram_fb_active_get" in ram102_txt, \
@@ -47,6 +51,12 @@ def build_source(mutation: str | None) -> str:
         "gp102_ram missing .fb_active_put hook"
     assert ".sched_idle = gk104_fifo_sched_idle" in fifo_gp100_txt, \
         "gp100_fifo missing .sched_idle hook"
+    assert ".busy = gk104_runq_busy" in fifo_gk104_txt, \
+        "gk104_runq missing .busy hook"
+    assert ".busy = gk104_runq_busy" in fifo_gk208_txt, \
+        "gk208_runq missing .busy hook"
+    assert ".busy = gk104_runq_busy" in fifo_gv100_txt, \
+        "gv100_runq missing .busy hook"
 
     fifo_idle = extract_block(
         fifo_base_txt,
@@ -58,7 +68,7 @@ def build_source(mutation: str | None) -> str:
         "bool\ngk104_engn_idle(",
         "const struct nvkm_engn_func",
     )
-    runq_idle = extract_block(
+    runq_idle_and_busy = extract_block(
         fifo_gk104_txt,
         "bool\ngk104_runq_idle(",
         "static const struct nvkm_bitfield",
@@ -80,7 +90,7 @@ def build_source(mutation: str | None) -> str:
     )
     fifo_helpers = "\n".join([
         engn_idle,
-        runq_idle,
+        runq_idle_and_busy,
         runl_pending,
         sched_idle,
         preempt_pending,
@@ -133,9 +143,19 @@ def build_source(mutation: str | None) -> str:
         new = "if (0 && runl->func->pending && runl->func->pending(runl))"
         assert old in fifo_helpers, "mutation target missing"
         fifo_helpers = fifo_helpers.replace(old, new, 1)
-    elif mutation == "drop-pbdma-valid-guard":
-        old = "& 0x0000e000"
-        new = "& 0x00008000"
+    elif mutation == "drop-pbdma-status-busy-check":
+        old = "return pbdma == 0xffffffffU || (pbdma & 0xeeeeeeeeU) != 0U;"
+        new = "(void)pbdma; return false;"
+        assert old in fifo_helpers, "mutation target missing"
+        fifo_helpers = fifo_helpers.replace(old, new, 1)
+    elif mutation == "narrow-pbdma-sem-mask":
+        old = "(pbdma & 0xeeeeeeeeU) != 0U"
+        new = "(pbdma & 0xe000eeeeU) != 0U"
+        assert old in fifo_helpers, "mutation target missing"
+        fifo_helpers = fifo_helpers.replace(old, new, 1)
+    elif mutation == "drop-sched-runlist-fetch-guard":
+        old = "!(stat & (BIT(1) | BIT(2)))"
+        new = "!(stat & BIT(1))"
         assert old in fifo_helpers, "mutation target missing"
         fifo_helpers = fifo_helpers.replace(old, new, 1)
     elif mutation == "skip-bad0-engine-status":
@@ -251,6 +271,7 @@ struct nvkm_runl {
 };
 struct nvkm_runq_func {
 	bool (*idle)(struct nvkm_runq *);
+	bool (*busy)(struct nvkm_runq *);
 };
 struct nvkm_runq {
 	const struct nvkm_runq_func *func;
@@ -336,6 +357,7 @@ struct mock_hw {
 	u32 engine_status[8];
 	u32 runlist_status[8];
 	u32 pbdma_status[8];
+	u32 ppbdma_status[8];
 	u32 preempt_status;
 	u32 sched_status;
 	int unimpl_reads;
@@ -391,6 +413,11 @@ static u32 nvkm_rd32(struct nvkm_device *dev, u32 addr)
 			if (!dev->fifo || !(dev->fifo->runq_mask & BIT(i)))
 				dev->hw.unimpl_reads++;
 			return dev->hw.pbdma_status[i];
+		}
+		if (addr == (u32)(0x040100 + (i * 0x2000))) {
+			if (!dev->fifo || !(dev->fifo->runq_mask & BIT(i)))
+				dev->hw.unimpl_reads++;
+			return dev->hw.ppbdma_status[i];
 		}
 	}
 	if (addr == GP100_PFIFO_FB_IFACE) return dev->hw.pfifo_fb_iface;
@@ -581,7 +608,10 @@ static void test_park_unpark_transitions(void)
 	};
 	struct nvkm_engn_func engn_func = { .idle = gk104_engn_idle };
 	struct nvkm_engn_func sw_engn_func = { .idle = NULL };
-	struct nvkm_runq_func runq_func = { .idle = gk104_runq_idle };
+	struct nvkm_runq_func runq_func = {
+		.idle = gk104_runq_idle,
+		.busy = gk104_runq_busy,
+	};
 	struct nvkm_runl runls[7];
 	struct nvkm_engn engns[7];
 	struct nvkm_runq runqs[4];
@@ -715,19 +745,45 @@ static void test_park_unpark_transitions(void)
 	dev.hw.sched_status = GP100_PFIFO_SCHED_CHSW;
 	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
 	assert(dev.hw.fb_pause_sets == 0);
+	dev.hw.sched_status = BIT(2); /* NV_PFIFO_SCHED_STATUS_RUNLIST_FETCH */
+	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
+	assert(dev.hw.fb_pause_sets == 0);
 	dev.hw.sched_status = 0;
 
-	/* Any PBDMA CHAN_STATUS bit (15:13 = 0x0000e000, matching gk104_runq_idle) MUST refuse park */
+	/*
+	 * PBDMA CHSW (bit 15), unknown CHAN_STATUS (bit 14), or a resident
+	 * VALID channel (bit 13 = 0x2000) with any BLOCKED (2) / BUSY (8)
+	 * NV_PPBDMA_STATUS stage MUST refuse park; a resident VALID channel
+	 * whose NV_PPBDMA_STATUS is EMPTY (0) or SUSPENDED (0x10011111 on
+	 * live idle GP104) MUST allow park.
+	 */
 	dev.hw.pbdma_status[0] = 0x00008000U;
 	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
 	assert(dev.hw.fb_pause_sets == 0);
 	dev.hw.pbdma_status[0] = 0x00004000U;
 	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
 	assert(dev.hw.fb_pause_sets == 0);
-	dev.hw.pbdma_status[0] = 0x00002000U;
+	dev.hw.pbdma_status[0] = 0x10003000U; /* live GP104 resident VALID channel */
+	dev.hw.ppbdma_status[0] = 0x10011112U; /* GPF_BLOCKED */
 	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
 	assert(dev.hw.fb_pause_sets == 0);
-	dev.hw.pbdma_status[0] = 0x10021002U; /* idle GP104 PBDMA (bits 15:13 = 0) */
+	dev.hw.ppbdma_status[0] = 0x10011118U; /* GPF_BUSY */
+	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
+	assert(dev.hw.fb_pause_sets == 0);
+	dev.hw.ppbdma_status[0] = 0x10021111U; /* SEM_BLOCKED (nibble 4) */
+	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
+	assert(dev.hw.fb_pause_sets == 0);
+	dev.hw.ppbdma_status[0] = 0x10081111U; /* SEM_BUSY (nibble 4) */
+	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
+	assert(dev.hw.fb_pause_sets == 0);
+	dev.hw.ppbdma_status[0] = 0x80011111U; /* PBDMA_BUSY */
+	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
+	assert(dev.hw.fb_pause_sets == 0);
+	dev.hw.ppbdma_status[0] = 0xffffffffU; /* lost GPU */
+	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
+	assert(dev.hw.fb_pause_sets == 0);
+	dev.hw.ppbdma_status[0] = 0x10011111U; /* live idle GP104 SUSPENDED */
+	dev.hw.pbdma_status[1] = 0x10021002U; /* idle GP104 PBDMA (CHAN_STATUS=INVALID) */
 
 	/* Missing FIFO topology must conservatively block idle park */
 	dev.fifo = NULL;

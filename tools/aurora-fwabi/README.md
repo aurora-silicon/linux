@@ -27,7 +27,12 @@ that must fail.
   u16 interface-version array, fixed-size structs) across `g17/fw/m5/`,
   `g18/fw/` and `g17/fw/initdata/v26b123.rs`. `--coverage` lists the facts no
   driver table carries yet (27.2: G17P, the T8140 work). A build marked
-  `same_as` has the same interface as another (27.2.1 = 27.2).
+  `same_as` has the same interface as another (27.2.1 = 27.2). The M3 GPUs
+  (G15G, G15S, G15C) build InitData from fixed structures, not an allocation
+  table (`"model": "struct"`), so their facts are the root version word only;
+  the check binds it to the `version` of the G15G/G15S 27.2 `Layout` in
+  `g16/fw/initdata.rs`. The G15C word (T6031/T6034) is computed but no driver
+  layout uses it yet.
 - `isp-fw-gen.py`: `drivers/media/platform/apple/isp/isp-fw-facts.json` (the
   opcode the ISP firmware's own command table gives each command, and the
   size of the set-file-load command the macOS camera driver builds per
@@ -66,6 +71,14 @@ sweep has not seen, or a changed per-board loaded-image GPU digest (the
 `LOADED` verdict: iBoot-written board values are hashed, so no restore image
 reproduces it), is a warning; `--strict` makes warnings fail. Refresh the
 file with the private sweep after a release; do not hand-edit it.
+
+The suite runs strict, so a firmware pin cannot land without its sweep row:
+a new AVE CRC, ANE code pin or GPU digest with no row fails. It also fails
+when inventory.py lists an identity pin (UUID, AVE build key, ANE code pin,
+GPU build) that the check does not read, so a pin written in a spelling the
+check misses cannot skip the sweep. A pin PR re-exports `ipsw-sweep.json` in
+the same PR. Its host-tests run must also postdate the last change to this
+directory on main: linux#5032 merged on a run older than the check itself.
 
 ## Inventory
 
@@ -114,10 +127,27 @@ restores them. These lists are not captured from a running Mac. They are the
 power-controller nodes that the SoC's pmgr dtsi gives under one PMGR
 instance, and that dtsi comes from the restore image's ADT.
 `sleep-dt-check.py` (suite `fwabi-sleep-dt`) checks that each bound list is
-the same set, with no duplicates. The other lists in those headers are
-deliberate selections rather than copies of the DT (T6030 leaves out its
-memory-controller domains and adds words the DT does not describe), so they
-stay PLANNED until a check against the ADT replaces it.
+the same set, with no duplicates.
+
+Where the DT lists only part of the PMGR, the list comes from the board's
+restore-image ADT instead. `sleep-adt-check.py` (suite `fwabi-sleep-adt`)
+binds those lists to `sleep-adt.json`, which holds per-board lists read from
+the restore image:
+
+- pmgr1 (`/arm-io/pmgr`): `ps-regs` triples (reg index, offset, mask). Each
+  set bit k marks the word at offset + 8 * k. This is why T6030's lists skip
+  the memory-controller domains and include 0x0-0x68: they follow the mask,
+  not the device table.
+- pmgr2 (`/arm-io/pmgr-child`, T8152): the 48-byte `devices` entries with
+  no_ps (flag 0x10) clear, split by the block in the top byte of the PS word,
+  without the CPU core domains.
+
+Regenerate with `sleep-adt-check.py --from-adt --build BUILD DeviceTree.bin...`
+using the im4p payloads (`ipsw extract --dtree`, then `ipsw img4 im4p
+extract`). Start from the pinned release, then add a later build for boards it
+does not carry. A bound list must equal every named board's list. Other boards
+of the same SoC that differ are printed as notes: a SoC-wide profile is not
+proven on them.
 
 ## A new SoC
 
