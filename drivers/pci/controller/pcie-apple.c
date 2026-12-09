@@ -10485,8 +10485,12 @@ static bool apple_pcie_s2r_reinit(struct apple_pcie *pcie)
 
 static bool apple_pcie_rc_running(struct apple_pcie *pcie)
 {
-	return !pcie->base ||
-	       (readl(pcie->base + CORE_RC_CTL) & CORE_RC_CTL_RUN);
+	u32 ctl;
+
+	if (!pcie->base)
+		return true;
+	ctl = readl(pcie->base + CORE_RC_CTL);
+	return ctl != U32_MAX && (ctl & CORE_RC_CTL_RUN);
 }
 
 static void apple_pcie_hib_disconnect_port(struct apple_pcie *pcie,
@@ -10528,7 +10532,11 @@ static void apple_pcie_hib_save(struct apple_pcie *pcie)
 			port->hib_link_up = false;
 			continue;
 		}
-		port->hib_link_up = apple_pcie_port_readl(port, PORT_LINKSTS) & PORT_LINKSTS_UP;
+		{
+			u32 linksts = apple_pcie_port_readl(port, PORT_LINKSTS);
+
+			port->hib_link_up = linksts != U32_MAX && (linksts & PORT_LINKSTS_UP);
+		}
 		port->saved_intmask = apple_pcie_port_readl(port, PORT_INTMSK);
 		for_each_set_bit(i, port->sid_map, port->sid_map_sz)
 			port->saved_rid2sid[i] =
@@ -10696,9 +10704,12 @@ static void apple_pcie_hib_restore_noirq(struct apple_pcie *pcie, const char *wh
 
 	apple_pcie_hib_free_fns(pcie);
 	list_for_each_entry(port, &pcie->ports, entry) {
+		u32 linksts;
+
 		if (!port->hib_link_up)
 			continue;
-		if (rc_up && (apple_pcie_port_readl(port, PORT_LINKSTS) & PORT_LINKSTS_UP))
+		linksts = rc_up ? apple_pcie_port_readl(port, PORT_LINKSTS) : 0;
+		if (rc_up && linksts != U32_MAX && (linksts & PORT_LINKSTS_UP))
 			continue;
 		port->hib_cold = true;
 		if (defer_bringup || !rc_up)
@@ -11085,9 +11096,7 @@ static int apple_pcie_hib_resume(struct device *dev, const char *what,
 			apple_pcie_hib_rid2sid(pcie, port);
 			if (port->cold_dart)
 				apple_dart_host_resume(port->cold_dart);
-			if (!require_fw_resume)
-				apple_pcie_port_writel(port, port->saved_intmask,
-						       PORT_INTMSK);
+			apple_pcie_port_writel(port, port->saved_intmask, PORT_INTMSK);
 			apple_pcie_port_enable_irq(port);
 			continue;
 		}
