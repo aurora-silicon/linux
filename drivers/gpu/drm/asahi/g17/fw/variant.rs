@@ -161,6 +161,16 @@ pub(crate) enum Firmware {
     /// One of these exact loaded images. The loader's `apple,firmware-version` is only
     /// a candidate-ordering hint because multiple OS releases can share an iBoot string.
     Identified(&'static [Build]),
+    /// [`Self::Identified`] on a SoC whose boot loaders did not always describe the loaded
+    /// TEXT. A loader that gives no `fw-text` region and reports `unmeasured`'s macOS version
+    /// gets that build without a measurement, which is how the SoC ran before its firmware was
+    /// identified. Any other boot without the region is refused.
+    IdentifiedOrUnmeasured {
+        /// The exact images, as for [`Self::Identified`].
+        builds: &'static [Build],
+        /// The build an older loader's boot runs, only at its own macOS version.
+        unmeasured: &'static Build,
+    },
 }
 
 /// The A18 Pro firmware (26A428).

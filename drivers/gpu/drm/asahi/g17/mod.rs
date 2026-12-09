@@ -2614,9 +2614,12 @@ impl Gpu {
         firmware: &fw::variant::Firmware,
         cores: (u32, u32),
     ) -> Result<(&'static fw::Variant, Option<&'static Config>)> {
-        let builds = match firmware {
+        let (builds, unmeasured) = match firmware {
             fw::variant::Firmware::Fixed(variant) => return Ok((variant, None)),
-            fw::variant::Firmware::Identified(builds) => builds,
+            fw::variant::Firmware::Identified(builds) => (builds, None),
+            fw::variant::Firmware::IdentifiedOrUnmeasured { builds, unmeasured } => {
+                (builds, Some(*unmeasured))
+            }
         };
         let version = Self::os_firmware_version(dev);
         // iBoot strings can be shared by OS releases. Prefer the reported release's
@@ -2630,7 +2633,18 @@ impl Gpu {
         // Measure the loaded TEXT once and try each build against it. A build that is not this
         // image is not an error while another one may be: only when none is, say what was
         // measured and what is supported.
-        let mut measured = Self::measure_text(dev)?;
+        let mut measured = match (Self::fw_text_described(dev), unmeasured) {
+            // An older loader: no fw-text region at all, at the one release that ran without it.
+            (false, Some(build)) if version == Some(build.os_version) => {
+                dev_info!(
+                    dev.as_ref(),
+                    "GPU firmware: {} (boot loader gives no fw-text region; not measured)\n",
+                    build.name
+                );
+                return Ok((build.variant, build.config));
+            }
+            _ => Self::measure_text(dev)?,
+        };
         let mut identified = None;
         for build in Iterator::chain(preferred, others) {
             let Some(image) = measured.find(build.images) else {
@@ -2675,6 +2689,19 @@ impl Gpu {
             version
         );
         Err(ENODEV)
+    }
+
+    /// Whether the boot loader described the loaded TEXT: the GPU node names a `fw-text` region
+    /// (else `ENODATA`) and the loader enabled it (else `ENODEV`). A described but bad region is
+    /// still measured, and refused there.
+    fn fw_text_described(dev: &AsahiDrmDevice) -> bool {
+        let Some(node) = dev.as_ref().as_ref().of_node() else {
+            return false;
+        };
+        !matches!(
+            node.reserved_mem_region_to_resource_byname(c_str!("fw-text")),
+            Err(e) if e == ENODATA || e == ENODEV
+        )
     }
 
     /// Measures the loaded TEXT (the `fw-text` region), with the DATA size of the `fw-data`
