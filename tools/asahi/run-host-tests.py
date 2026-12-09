@@ -1161,6 +1161,8 @@ SUITES = [
     ('fwabi-ane-gen-drop-ce-env', FWABI, ['python3', '-I', '-B', 'ane-fw-gen-tests.py', '--mutation', 'drop-ce-env'], KILL),
     ('fwabi-ane-gen-data-size', FWABI, ['python3', '-I', '-B', 'ane-fw-gen-tests.py', '--mutation', 'data-size'], KILL),
     ('fwabi-ane-gen-text-dva', FWABI, ['python3', '-I', '-B', 'ane-fw-gen-tests.py', '--mutation', 'text-dva'], KILL),
+    ('fwabi-ane-gen-flip-alt-pin', FWABI, ['python3', '-I', '-B', 'ane-fw-gen-tests.py', '--mutation', 'flip-alt-pin'], KILL),
+    ('fwabi-ane-gen-drop-alt', FWABI, ['python3', '-I', '-B', 'ane-fw-gen-tests.py', '--mutation', 'drop-alt'], KILL),
     ('fwabi-ane-preload', FWABI, ['python3', '-I', '-B', 'ane-preload-gen-tests.py']),
     ('fwabi-ane-preload-flip-digest', FWABI, ['python3', '-I', '-B', 'ane-preload-gen-tests.py', '--mutation', 'flip-digest'], KILL),
     ('fwabi-ane-preload-text-zero-short', FWABI, ['python3', '-I', '-B', 'ane-preload-gen-tests.py', '--mutation', 'text-zero-short'], KILL),
