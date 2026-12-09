@@ -24,6 +24,17 @@
 };
 
 &{/soc} {
+	/*
+	 * The CPU clusters' power-gate enables in /arm-io/pmgr-child
+	 * reg[34]: EACC at +0x0 and PACC0 at +0x60.
+	 */
+	cluster_pwrgate: power-gate@300724000 {
+		compatible = "apple,t8152-cluster-pwrgate",
+			     "apple,cluster-pwrgate";
+		reg = <0x3 0x00724000 0x0 0x4>,
+		      <0x3 0x00724060 0x0 0x4>;
+	};
+
 	pcie2_dart: iommu@38a000000 {
 		compatible = "apple,t8152-dart", "apple,t8110-dart";
 		reg = <0x3 0x8a000000 0x0 0x20000>;
