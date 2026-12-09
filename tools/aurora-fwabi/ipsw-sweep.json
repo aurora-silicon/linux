@@ -15,7 +15,7 @@
   "26B8125": "27.2",
   "26C5035r": "27.3 beta 1"
  },
- "driver_ref": "586f9cd7",
+ "driver_ref": "62ac1529",
  "gpu_abi": {
   "25G76": {
    "G16X": {
@@ -1512,6 +1512,16 @@
    "kind": "gpu-sha256",
    "name": "Apple GFX 26B123 G15S (build b000, iBoot-filled ranges zeroed)",
    "value": "31c7c77a2485887b662ea22de6ccc5f9f687a24b07bdbddf95211a06cd5f573b",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
+    "25G83"
+   ],
+   "file": "drivers/gpu/drm/asahi/hw/t6040.rs",
+   "kind": "gpu-sha256",
+   "name": "Apple GFX 25G83 for T6040 (build b000, iBoot-filled ranges zeroed)",
+   "value": "05634f4a10b968b1ffef3108c31a1dc04aca8e4fe21c6d72e3ce800f33810eae",
    "verdict": "MATCH"
   },
   {
