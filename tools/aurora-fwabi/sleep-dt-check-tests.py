@@ -11,7 +11,10 @@ power-controller with a child node, and a node whose reg was renamed (every
 power-controller must give a plain top-level reg). For the named power-state
 words: a define whose value differs from its node (named-value), a define
 moved to another PMGR instance's prefix (named-instance) and a define of a
-complete binding with no node (named-missing).
+complete binding with no node (named-missing). On M3 (T8122): a define whose
+value differs from its node (m3-named-value) and a register value define that
+is no longer listed as a value, so it is taken as a word with no node
+(m3-value-word).
 
 Usage: tools/aurora-fwabi/sleep-dt-check-tests.py [--mutation NAME]
 """
@@ -30,6 +33,7 @@ spec.loader.exec_module(chk)
 
 H = Path(chk.SOC) / 'sleep-t8112.h'
 D = Path(chk.DTS) / 't8112-pmgr.dtsi'
+H3 = Path(chk.SOC) / 'sleep-t8122.h'
 
 
 def drop_word(t):
@@ -69,7 +73,16 @@ def named_missing(t):
     return re.sub(r'#define T8112_PS_GFX\b', '#define T8112_PS_GFX_FWABI', t, count=1)
 
 
-MUTATIONS = {'named-value': (H, named_value), 'named-instance': (H, named_instance),
+def m3_named_value(t):
+    return re.sub(r'(#define T8122_PS_GFX\s+)0x1e0', r'\g<1>0x1e8', t, count=1)
+
+
+def m3_value_word(t):
+    return re.sub(r'\bT8122_PS_AUTO_IDLE\b', 'T8122_PS_AUTO_IDLE_FWABI', t)
+
+
+MUTATIONS = {'m3-named-value': (H3, m3_named_value), 'm3-value-word': (H3, m3_value_word),
+             'named-value': (H, named_value), 'named-instance': (H, named_instance),
              'named-missing': (H, named_missing), 'drop-word': (H, drop_word), 'repeat-word': (H, repeat_word), 'expression': (H, expression),
              'add-node': (D, add_node), 'child-node': (D, child_node), 'renamed-reg': (D, renamed_reg)}
 
@@ -98,6 +111,9 @@ def main():
     _, bound, _ = chk.named(root)
     t8112 = {n for h, n in bound if h == 'sleep-t8112.h'}
     assert len(t8112) >= 32 and len(bound) >= 78, f'named words bound: {len(t8112)} T8112, {len(bound)} total'
+    t8122 = {n for h, n in bound if h == 'sleep-t8122.h'}
+    t6030 = {n for h, n in bound if h == 'sleep-t6030.h'}
+    assert len(t8122) >= 21 and len(t6030) >= 31, f'M3 named words bound: {len(t8122)} T8122, {len(t6030)} T6030'
     print(f'PASS: {len(chk.BINDINGS)} power-state lists equal their PMGR instance in the device tree, '
           f'{len(bound)} named power-state words equal their node')
     return 0

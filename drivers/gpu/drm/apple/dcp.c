@@ -10930,6 +10930,7 @@ static int dcp_platform_probe_iboot(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	dcp->dev = dev;
+	spin_lock_init(&dcp->afk_tx_lock);
 	dcp->hw = *(struct apple_dcp_hw_data *)of_device_get_match_data(dev);
 	dcp->fw_compat = dcp->hw.firmware_compat;
 	ret = iommu_device_use_default_domain(dev);

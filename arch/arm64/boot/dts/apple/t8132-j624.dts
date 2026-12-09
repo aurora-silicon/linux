@@ -236,3 +236,20 @@
 	       <&atcphy2 PHY_TYPE_DP>, <&atcphy3 PHY_TYPE_DP>;
 	phy-names = "typec0", "typec1", "typec2", "typec3";
 };
+
+/* Only the J624 ADT describes DP-in for its third ATC port. */
+&soc {
+	atc2_dpin0: displayport@411e50000 {
+		compatible = "apple,t8132-dpin", "apple,dpin";
+		reg = <0x4 0x11e50000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1435 IRQ_TYPE_LEVEL_HIGH>;
+	};
+
+	atc2_dpin1: displayport@411e58000 {
+		compatible = "apple,t8132-dpin", "apple,dpin";
+		reg = <0x4 0x11e58000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1436 IRQ_TYPE_LEVEL_HIGH>;
+	};
+};

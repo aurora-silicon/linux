@@ -8,6 +8,7 @@
  */
 /dts-v1/;
 
+#include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/interrupt-controller/apple-aic.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/spmi/spmi.h>
@@ -527,6 +528,18 @@
 				nvmem-cell-names = "rtc_offset";
 			};
 
+			/*
+			 * pcIO outputs:
+			 *  0: Stockholm NFC VEN enable (ADT stockholm
+			 *     function-enable pKW8('pcIO', 0x800000, 0x160000))
+			 */
+			smc_pcio: gpio {
+				compatible = "apple,smc-pcio-gpio";
+				gpio-controller;
+				#gpio-cells = <2>;
+				apple,output-commands = /bits/ 64 <0x0016000000800000>;
+			};
+
 			m6_smc_hwmon: hwmon {
 				compatible = "apple,smc-hwmon";
 				#thermal-sensor-cells = <1>;
@@ -717,4 +730,20 @@
 	apple,power-key-id = "PHPC";
 	/* Tell the SMC when the low-power platform profile is on. */
 	apple,low-power-smc-notice;
+};
+
+/* Stockholm NFC: VEN enable line via SMC pcIO (aop_spmi0 enabled SoC-wide). */
+&stockholm {
+	enable-gpios = <&smc_pcio 0 GPIO_ACTIVE_HIGH>;
+};
+
+/*
+ * ADT /arm-io/aon-ptd ptd_data_table entries: "IFtb" (ver=1, start=0x62,
+ * slots=4) and "2PCR" (ver=1, start=0xbe, slots=1). Only the fourth (peek)
+ * aperture is read.
+ */
+&aon_ptd {
+	apple,battery-record = <0x49467462 1 0x62 4>;
+	apple,power-budget-record = <0x32504352 1 0xbe 1>;
+	status = "okay";
 };
