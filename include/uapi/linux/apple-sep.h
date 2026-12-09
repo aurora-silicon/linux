@@ -310,9 +310,10 @@ struct sep_bio_rearm {
  * used only through SEP_KEY_SIGN_PASSWORD / SEP_KEY_UNSEAL_PASSWORD, which
  * then also wait for a Touch ID match; the enclave checks the password into
  * the matched context before the one operation (ENOKEY when it refuses the
- * password; EACCES still means the finger did not match). SEP_KEY_SIGN and SEP_KEY_UNSEAL refuse it with EINVAL before
- * asking for a touch. SEP_KEY_CREATE_DEVICE_PASSCODE alone and the OR form
- * stay reserved (EOPNOTSUPP); any other combination is EINVAL.
+ * password; EACCES still means the finger did not match). SEP_KEY_SIGN
+ * and SEP_KEY_UNSEAL refuse it with EINVAL before asking for a touch.
+ * SEP_KEY_CREATE_DEVICE_PASSCODE alone and the OR form stay reserved
+ * (EOPNOTSUPP); any other combination is EINVAL.
  *
  * Keep a second key (a backup) wherever a biometric key is trusted, as with
  * hardware security keys: no key can be exported or recovered.
