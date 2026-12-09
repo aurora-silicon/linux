@@ -14,6 +14,7 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 RAM_GP100_C = ROOT / "drivers/gpu/drm/nouveau/nvkm/subdev/fb/ramgp100.c"
+RAM_GP102_C = ROOT / "drivers/gpu/drm/nouveau/nvkm/subdev/fb/ramgp102.c"
 DEVFREQ_C = ROOT / "drivers/gpu/drm/nouveau/nvkm/subdev/clk/gp100_devfreq.c"
 
 
@@ -29,7 +30,13 @@ def extract_block(text: str, start_marker: str, end_marker: str) -> str:
 
 def build_source(mutation: str | None) -> str:
     ram_txt = RAM_GP100_C.read_text()
+    ram102_txt = RAM_GP102_C.read_text()
     df_txt = DEVFREQ_C.read_text()
+
+    assert ".fb_active_get = gp100_ram_fb_active_get" in ram102_txt, \
+        "gp102_ram missing .fb_active_get hook"
+    assert ".fb_active_put = gp100_ram_fb_active_put" in ram102_txt, \
+        "gp102_ram missing .fb_active_put hook"
 
     ram_disp_and_park = extract_block(
         ram_txt,

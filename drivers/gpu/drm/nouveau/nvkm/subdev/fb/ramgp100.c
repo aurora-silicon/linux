@@ -2007,7 +2007,7 @@ gp100_ram_idle_touch(struct nvkm_ram *ram)
 	mutex_unlock(&gr->mclk_lock);
 }
 
-static void
+void
 gp100_ram_fb_active_get(struct nvkm_ram *ram)
 {
 	struct gp100_ram_idle *gr;
@@ -2027,7 +2027,7 @@ gp100_ram_fb_active_get(struct nvkm_ram *ram)
 	gp100_ram_idle_touch(ram);
 }
 
-static void
+void
 gp100_ram_fb_active_put(struct nvkm_ram *ram)
 {
 	struct gp100_ram_idle *gr;
