@@ -26,6 +26,7 @@ properties:
       - apple,t8132-sleep
       - apple,t8140-sleep
       - apple,t8142-sleep
+      - apple,t8152-sleep
 
   reg:
     minItems: 7
@@ -375,7 +376,9 @@ allOf:
       properties:
         compatible:
           contains:
-            const: apple,t8142-sleep
+            enum:
+              - apple,t8142-sleep
+              - apple,t8152-sleep
     then:
       required:
         - apple,wake-enable
@@ -432,7 +435,9 @@ allOf:
         properties:
           compatible:
             contains:
-              const: apple,t8142-sleep
+              enum:
+                - apple,t8142-sleep
+                - apple,t8152-sleep
     then:
       properties:
         apple,radio-host: false

@@ -1250,6 +1250,11 @@ impl Port {
         self.effort_full.store(true, Ordering::SeqCst);
     }
 
+    /// Reports live GPU power draw in mW to the CLPC low-power loop.
+    pub(super) fn set_power_mw(&self, power_mw: u32) {
+        self.demand.set_power_mw(power_mw);
+    }
+
     /// The power in mW the low-power profile allows the GPU's power budget, 0 for no limit.
     pub(super) fn power_cap_mw(&self) -> u32 {
         self.demand.power_cap_mw()

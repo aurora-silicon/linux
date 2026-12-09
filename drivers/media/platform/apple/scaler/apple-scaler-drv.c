@@ -32,12 +32,14 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
 #include <linux/reset.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
+#include <linux/soc/apple/dart.h>
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
 
@@ -96,6 +98,7 @@ struct apple_scaler {
 	const struct apple_scaler_variant *variant;
 	struct dev_pm_domain_list *pd_list;
 	struct reset_control *rst;
+	struct device *dart;
 	struct mutex lock;	/* serialises ioctls and queue state */
 	struct v4l2_device v4l2_dev;
 	struct video_device vdev;
@@ -182,15 +185,39 @@ static int asc_hw_init(struct apple_scaler *asc)
 
 /*
  * Reset the engine; if it does not go idle, fall back to the PMGR reset of
- * its power domain and try once more.
+ * its power domain and try once more. The scaler's DART shares that PMGR
+ * domain, so save its translation state before pulsing the reset and restore
+ * it afterwards; otherwise the reset wipes the live TTBRs behind apple-dart's
+ * back and the next autosuspend saves zeros until reboot.
  */
 static int asc_reset_engine(struct apple_scaler *asc)
 {
 	int ret = asc_hw_init(asc);
+	int rst_ret, dart_ret;
 
-	if (ret && asc->rst && !reset_control_reset(asc->rst))
-		ret = asc_hw_init(asc);
-	return ret;
+	if (!ret || !asc->rst || !asc->dart)
+		return ret;
+
+	dart_ret = apple_dart_state_save(asc->dart);
+	if (dart_ret) {
+		dev_err_ratelimited(asc->dev,
+				    "failed to save DART state before PMGR reset: %d\n",
+				    dart_ret);
+		return dart_ret;
+	}
+
+	rst_ret = reset_control_reset(asc->rst);
+	dart_ret = apple_dart_state_restore(asc->dart);
+	if (dart_ret) {
+		dev_err_ratelimited(asc->dev,
+				    "failed to restore DART state after PMGR reset: %d\n",
+				    dart_ret);
+		return dart_ret;
+	}
+	if (rst_ret)
+		return rst_ret;
+
+	return asc_hw_init(asc);
 }
 
 static void asc_complete(struct apple_scaler *asc, struct apple_scaler_ctx *ctx, int err,
@@ -437,7 +464,8 @@ static const struct v4l2_m2m_ops asc_m2m_ops = {
  */
 /*
  * MSR23 builds its jobs (apple-scaler-msr23.c) for B,G,R,A, NV12, NV16, NV24,
- * P010 and GREY. The older engines never offer the MSR23-only formats.
+ * P010, GREY and Apple lossless 4:2:0 (AL8V). The older engines never offer
+ * the MSR23-only formats.
  */
 static bool asc_fmt_ok(const struct apple_scaler *asc, const struct asc_format *f)
 {
@@ -452,6 +480,7 @@ static bool asc_fmt_ok(const struct apple_scaler *asc, const struct asc_format *
 		case V4L2_PIX_FMT_NV24:
 		case V4L2_PIX_FMT_P010:
 		case V4L2_PIX_FMT_GREY:
+		case V4L2_PIX_FMT_APPLE_L8V0:
 			return true;
 		}
 		return false;
@@ -1594,6 +1623,7 @@ static void msr23_sub(u32 v4l2, u32 *hs, u32 *vs)
 	case V4L2_PIX_FMT_NV12:
 	case V4L2_PIX_FMT_NV12M:
 	case V4L2_PIX_FMT_P010:
+	case V4L2_PIX_FMT_APPLE_L8V0:
 		*hs = 2;
 		*vs = 2;
 		return;
@@ -1614,10 +1644,18 @@ static void msr23_pic(struct msr23_pic *p, const struct v4l2_pix_format_mplane *
 {
 	u32 hs, vs;
 
-	msr23_sub(f->pixelformat, &hs, &vs);
 	p->fourcc = f->pixelformat;
 	p->width = f->width;
 	p->height = f->height;
+	if (f->pixelformat == V4L2_PIX_FMT_APPLE_L8V0) {
+		struct asc_lossless_geom g;
+
+		asc_lossless_geom(f->width, f->height, &g);
+		p->stride[0] = g.y_pitch;
+		p->stride[1] = g.c_pitch;
+		return;
+	}
+	msr23_sub(f->pixelformat, &hs, &vs);
 	p->stride[0] = f->plane_fmt[0].bytesperline;
 	if (!hs)
 		p->stride[1] = 0;
@@ -1648,8 +1686,10 @@ static bool msr23_full(const struct v4l2_pix_format_mplane *f)
 static int msr23_job_of(const struct apple_scaler_ctx *ctx, struct msr23_job *job)
 {
 	const struct v4l2_pix_format_mplane *s = &ctx->src, *d = &ctx->dst;
-	bool ys = v4l2_is_format_yuv(v4l2_format_info(s->pixelformat));
-	bool yd = v4l2_is_format_yuv(v4l2_format_info(d->pixelformat));
+	const struct asc_format *sf = asc_find_format(s->pixelformat);
+	const struct asc_format *df = asc_find_format(d->pixelformat);
+	bool ys = sf ? sf->yuv : v4l2_is_format_yuv(v4l2_format_info(s->pixelformat));
+	bool yd = df ? df->yuv : v4l2_is_format_yuv(v4l2_format_info(d->pixelformat));
 	const struct v4l2_pix_format_mplane *y = ys ? s : d;
 
 	if (ys && yd && (msr23_enc(s) != msr23_enc(d) || msr23_full(s) != msr23_full(d)))
@@ -1740,10 +1780,33 @@ static int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx, struct vb2_b
 	/* NC0 at the start of the spill buffer, NC1 after it */
 	msr23_ptr(img, MSR23_PTR_NC0, spill_iova);
 	msr23_ptr(img, MSR23_PTR_NC1, spill_iova + (dma_addr_t)out.nc0 * MSR23_NC_PAGE);
-	for (k = 0; k < out.planes[0]; k++)
-		msr23_ptr(img, MSR23_PTR_SRC(k), msr23_plane(&ctx->src, src, k));
-	for (k = 0; k < out.planes[1]; k++)
-		msr23_ptr(img, MSR23_PTR_DST(k), msr23_plane(&ctx->dst, dst, k) + out.dst_off[k]);
+	if (ctx->src.pixelformat == V4L2_PIX_FMT_APPLE_L8V0) {
+		struct asc_lossless_geom g;
+		dma_addr_t base = vb2_dma_contig_plane_dma_addr(src, 0);
+
+		asc_lossless_geom(ctx->src.width, ctx->src.height, &g);
+		msr23_ptr(img, MSR23_PTR_SRC(0), base);
+		msr23_ptr(img, MSR23_PTR_SRC(1), base + g.c);
+		msr23_ptr(img, MSR23_PTR_SRC_META(0), base + g.y_meta);
+		msr23_ptr(img, MSR23_PTR_SRC_META(1), base + g.c_meta);
+	} else {
+		for (k = 0; k < out.planes[0]; k++)
+			msr23_ptr(img, MSR23_PTR_SRC(k), msr23_plane(&ctx->src, src, k));
+	}
+	if (ctx->dst.pixelformat == V4L2_PIX_FMT_APPLE_L8V0) {
+		struct asc_lossless_geom g;
+		dma_addr_t base = vb2_dma_contig_plane_dma_addr(dst, 0);
+
+		asc_lossless_geom(ctx->dst.width, ctx->dst.height, &g);
+		msr23_ptr(img, MSR23_PTR_DST(0), base);
+		msr23_ptr(img, MSR23_PTR_DST(1), base + g.c);
+		msr23_ptr(img, MSR23_PTR_DST_META(0), base + g.y_meta);
+		msr23_ptr(img, MSR23_PTR_DST_META(1), base + g.c_meta);
+	} else {
+		for (k = 0; k < out.planes[1]; k++)
+			msr23_ptr(img, MSR23_PTR_DST(k),
+				  msr23_plane(&ctx->dst, dst, k) + out.dst_off[k]);
+	}
 	/*
 	 * Block 0 +0x60 is the frame id too: it must equal the record's word 1
 	 * (the tiler refuses a job where they differ).
@@ -2086,6 +2149,11 @@ static int asc_register_video(struct apple_scaler *asc)
 	return video_register_device(vdev, VFL_TYPE_VIDEO, APPLE_M2M_VIDEO_NR);
 }
 
+static void asc_put_device(void *dev)
+{
+	put_device(dev);
+}
+
 static int asc_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -2142,6 +2210,25 @@ static int asc_probe(struct platform_device *pdev)
 	asc->rst = devm_reset_control_get_optional_exclusive(dev, NULL);
 	if (IS_ERR(asc->rst))
 		return dev_err_probe(dev, PTR_ERR(asc->rst), "failed to get reset\n");
+	if (asc->rst) {
+		struct of_phandle_args iommu_spec;
+
+		if (!of_parse_phandle_with_args(dev->of_node, "iommus", "#iommu-cells", 0,
+						&iommu_spec)) {
+			struct platform_device *dart_pdev;
+
+			dart_pdev = of_find_device_by_node(iommu_spec.np);
+			of_node_put(iommu_spec.np);
+			if (dart_pdev) {
+				asc->dart = &dart_pdev->dev;
+				ret = devm_add_action_or_reset(dev, asc_put_device, asc->dart);
+				if (ret)
+					return ret;
+			}
+		}
+		if (!asc->dart)
+			dev_warn(dev, "no DART device for PMGR reset recovery\n");
+	}
 
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(64));
 	if (ret)

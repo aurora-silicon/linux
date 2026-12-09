@@ -80,6 +80,7 @@
 		apple,antenna-sku = "XX";
 		brcm,board-type = "apple,hokkaido";
 		brcm,ccode-map-trivial;
+		apple,wowl-deep-hot-resume;
 	};
 
 	bluetooth0: bluetooth@0,1 {

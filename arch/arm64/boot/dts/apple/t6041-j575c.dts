@@ -60,16 +60,6 @@
 		ranges;
 	};
 
-	serial0: serial@429200000 {
-		compatible = "apple,s5l-uart";
-		reg = <0x4 0x29200000 0x0 0x1000>;
-		reg-io-width = <4>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1559 IRQ_TYPE_LEVEL_HIGH>;
-		clocks = <&clkref>, <&clkref>;
-		clock-names = "uart", "clk_uart_baud0";
-	};
-
 	/*
 	 * DockChannel channel 1, the console the USB debug link carries
 	 * (macvdmtool debugusb). ADT /arm-io/dockchannel-uart: block at

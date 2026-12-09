@@ -113,8 +113,7 @@
 /*
  * Mesa fingerprint sensor on SPI2. The J293 platform device tree wires it the
  * same way as J313: controller at 0x235108000, 8 MHz, power on pin 108 with
- * argument 0x101, and an interrupt on pin 104. The interrupt is left out for
- * the same reason as on J313; the driver polls.
+ * argument 0x101, and data ready on pin 104.
  *
  * Do not add cs-gpios. The sensor needs the controller's native chip select,
  * otherwise the SPI core skips the hardware CS timing.
@@ -133,6 +132,9 @@
 	/delete-property/ spi-cpha;
 	spi-cpol;
 	enable-gpios = <&pinctrl_ap 108 GPIO_ACTIVE_HIGH>;
+	/* ADT spi2/mesa: data ready on AP GPIO 104 */
+	interrupt-parent = <&pinctrl_ap>;
+	interrupts = <104 IRQ_TYPE_EDGE_RISING>;
 	spi-cs-setup-delay-ns = <20>;
 	spi-cs-hold-delay-ns = <20>;
 	/*
@@ -337,7 +339,6 @@
 #include "isp-imx248.dtsi"
 
 &isp {
-	apple,camera-indicator = <&dcp>;
 	apple,platform-id = <1>;
 };
 

@@ -3692,9 +3692,10 @@ static void brcmf_pcie_wowl_deep_report(struct brcmf_pciedev_info *devinfo, u32 
 		return;
 	devinfo->wowl_deep = false;
 	shared = brcmf_pcie_read_ram32(devinfo, devinfo->ci->ramsize - 4);
-	brcmf_info("WoWLAN firmware sleep: %s (intmask %#x, shared %#x, was %#x)\n",
-		   hot ? "firmware kept, hot resume" : "firmware lost, loading it again",
-		   intmask, shared, devinfo->shared.tcm_base_address);
+	dev_info(&devinfo->pdev->dev,
+		 "WoWLAN firmware sleep: %s (intmask %#x, shared %#x, was %#x)\n",
+		 hot ? "firmware kept, hot resume" : "firmware lost, loading it again",
+		 intmask, shared, devinfo->shared.tcm_base_address);
 }
 
 static int brcmf_pcie_pm_enter_D3(struct device *dev)
@@ -3765,7 +3766,7 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
 	 */
 	devinfo->wowl_deep = devinfo->wowl_enabled && bus->wowl_deep_relay;
 	if (devinfo->wowl_deep)
-		brcmf_info("WoWLAN armed for a firmware sleep: the platform relays the wake\n");
+		dev_info(dev, "WoWLAN armed for a firmware sleep: the platform relays the wake\n");
 
 	if (devinfo->fwseed && pm_suspend_target_state == PM_SUSPEND_TO_IDLE)
 		return brcmf_pcie_s2idle_sleep(dev);
