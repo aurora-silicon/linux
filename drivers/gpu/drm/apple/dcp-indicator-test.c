@@ -301,6 +301,129 @@ static void privacy_fade_keeps_the_backing_opaque(struct kunit *test)
 			0xff000000U);
 }
 
+/* A 14-inch-like notch: 3024 wide, 74 notch rows, a 2x panel. */
+static const struct dcp_privacy_rect test_notch = { 1312, 0, 400, 74, 0, 20 };
+
+static bool dot_for(struct kunit *test, struct dcp_privacy_dot *d)
+{
+	bool ok = dcp_privacy_dot_layout(3024, 1964, 74, 2, &test_notch, d);
+
+	KUNIT_EXPECT_TRUE(test, ok);
+	return ok;
+}
+
+/* Pixel of the dot at offset (i, j) from its centre (which lies on a pixel corner). */
+static unsigned int dot_px(const struct dcp_privacy_dot *d, unsigned int mask, int i, int j)
+{
+	return dcp_privacy_dot_pixel(d, mask, d->cx / DCP_PRIVACY_UNIT + i,
+				     d->cy / DCP_PRIVACY_UNIT + j, true);
+}
+
+static void dot_scale_follows_panel_density(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, dcp_privacy_dot_scale(3024, 302), 2);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_dot_scale(2560, 290), 2);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_dot_scale(1440, 330), 1);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_dot_scale(3024, 0), 2);
+}
+
+/* 6 pt = 12 px on a 2x panel, 8 pt = 16 px right of the notch, centred in its rows. */
+static void dot_sits_next_to_the_notch(struct kunit *test)
+{
+	struct dcp_privacy_dot d;
+
+	if (!dot_for(test, &d))
+		return;
+	KUNIT_EXPECT_EQ(test, d.radius, 6 * DCP_PRIVACY_UNIT);
+	KUNIT_EXPECT_EQ(test, d.x * DCP_PRIVACY_UNIT + d.cx,
+			(1312 + 400 + 16 + 6) * DCP_PRIVACY_UNIT);
+	KUNIT_EXPECT_EQ(test, d.y * DCP_PRIVACY_UNIT + d.cy, 37 * DCP_PRIVACY_UNIT);
+	/* The left rim pixel: one pixel inside the gap is transparent, the rim is not. */
+	KUNIT_EXPECT_EQ(test, dot_px(&d, DCP_PRIVACY_CAMERA, -7, 0), 0);
+	KUNIT_EXPECT_TRUE(test, dot_px(&d, DCP_PRIVACY_CAMERA, -6, 0) >> 24 > 0);
+	/* A notch at the right edge leaves no room. */
+	{
+		const struct dcp_privacy_rect edge = { 2990, 0, 30, 74, 0, 0 };
+
+		KUNIT_EXPECT_FALSE(test, dcp_privacy_dot_layout(3024, 1964, 74, 2, &edge, &d));
+	}
+}
+
+static void dot_one_source_is_solid(struct kunit *test)
+{
+	struct dcp_privacy_dot d;
+
+	if (!dot_for(test, &d))
+		return;
+	KUNIT_EXPECT_EQ(test, dot_px(&d, DCP_PRIVACY_CAMERA, 0, 0), 0xff000000U | DCP_PRIVACY_GREEN);
+	KUNIT_EXPECT_EQ(test, dot_px(&d, DCP_PRIVACY_HQ_MIC, -3, 2), 0xff000000U | DCP_PRIVACY_RED);
+	KUNIT_EXPECT_EQ(test, dot_px(&d, DCP_PRIVACY_RAW_MIC, 2, -3),
+			0xff000000U | DCP_PRIVACY_ORANGE);
+}
+
+/* Two sources: microphone left, camera right; both microphones: main left, LP right. */
+static void dot_two_sources_split_left_right(struct kunit *test)
+{
+	struct dcp_privacy_dot d;
+	unsigned int seam;
+
+	if (!dot_for(test, &d))
+		return;
+	KUNIT_EXPECT_EQ(test, dot_px(&d, DCP_PRIVACY_CAMERA | DCP_PRIVACY_HQ_MIC, -4, 0),
+			0xff000000U | DCP_PRIVACY_RED);
+	KUNIT_EXPECT_EQ(test, dot_px(&d, DCP_PRIVACY_CAMERA | DCP_PRIVACY_HQ_MIC, 3, 0),
+			0xff000000U | DCP_PRIVACY_GREEN);
+	KUNIT_EXPECT_EQ(test, dot_px(&d, DCP_PRIVACY_CAMERA | DCP_PRIVACY_RAW_MIC, -4, -1),
+			0xff000000U | DCP_PRIVACY_ORANGE);
+	KUNIT_EXPECT_EQ(test, dot_px(&d, DCP_PRIVACY_CAMERA | DCP_PRIVACY_RAW_MIC, 3, -1),
+			0xff000000U | DCP_PRIVACY_GREEN);
+	KUNIT_EXPECT_EQ(test, dot_px(&d, DCP_PRIVACY_HQ_MIC | DCP_PRIVACY_RAW_MIC, -4, 0),
+			0xff000000U | DCP_PRIVACY_RED);
+	KUNIT_EXPECT_EQ(test, dot_px(&d, DCP_PRIVACY_HQ_MIC | DCP_PRIVACY_RAW_MIC, 3, 0),
+			0xff000000U | DCP_PRIVACY_ORANGE);
+	/* At the seam the colours blend: neither one. */
+	seam = dot_px(&d, DCP_PRIVACY_CAMERA | DCP_PRIVACY_HQ_MIC, 0, 0) & 0xffffff;
+	KUNIT_EXPECT_TRUE(test, seam != DCP_PRIVACY_RED && seam != DCP_PRIVACY_GREEN);
+}
+
+/* Three sources: conic thirds from -20 degrees, main mic, LP mic, camera clockwise. */
+static void dot_three_sources_conic_thirds(struct kunit *test)
+{
+	const unsigned int all = DCP_PRIVACY_CAMERA | DCP_PRIVACY_HQ_MIC | DCP_PRIVACY_RAW_MIC;
+	struct dcp_privacy_dot d;
+
+	if (!dot_for(test, &d))
+		return;
+	/* Pixel centres at about 23, 135 and 262 degrees clockwise from up. */
+	KUNIT_EXPECT_EQ(test, dot_px(&d, all, 1, -4), 0xff000000U | DCP_PRIVACY_RED);
+	KUNIT_EXPECT_EQ(test, dot_px(&d, all, 2, 2), 0xff000000U | DCP_PRIVACY_ORANGE);
+	KUNIT_EXPECT_EQ(test, dot_px(&d, all, -4, 0), 0xff000000U | DCP_PRIVACY_GREEN);
+}
+
+static void dot_conic_angle_is_clockwise_from_up(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, dcp_privacy_conic_angle(0, -10), 0);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_conic_angle(10, 0), 90);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_conic_angle(0, 10), 180);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_conic_angle(-10, 0), 270);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_conic_angle(10, -10), 45);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_conic_angle(-10, -10), 315);
+	/* atan(1/2) = 26.57 degrees: the integer approximation may round either way. */
+	KUNIT_EXPECT_TRUE(test, dcp_privacy_conic_angle(10, -20) >= 26 &&
+				dcp_privacy_conic_angle(10, -20) <= 27);
+	KUNIT_EXPECT_TRUE(test, dcp_privacy_conic_angle(-10, 20) >= 206 &&
+				dcp_privacy_conic_angle(-10, 20) <= 207);
+}
+
+static void dot_empty_mask_draws_nothing(struct kunit *test)
+{
+	struct dcp_privacy_dot d;
+
+	if (!dot_for(test, &d))
+		return;
+	KUNIT_EXPECT_EQ(test, dot_px(&d, 0, 0, 0), 0);
+}
+
 static struct kunit_case indicator_cases[] = {
 	KUNIT_CASE(indicator_shape_per_panel_class),
 	KUNIT_CASE(indicator_image_matches_request),
@@ -315,6 +438,13 @@ static struct kunit_case indicator_cases[] = {
 	KUNIT_CASE(privacy_backing_covers_the_shape_and_glow),
 	KUNIT_CASE(privacy_notch_has_two_sides_and_no_top_line),
 	KUNIT_CASE(privacy_fade_keeps_the_backing_opaque),
+	KUNIT_CASE(dot_scale_follows_panel_density),
+	KUNIT_CASE(dot_sits_next_to_the_notch),
+	KUNIT_CASE(dot_one_source_is_solid),
+	KUNIT_CASE(dot_two_sources_split_left_right),
+	KUNIT_CASE(dot_three_sources_conic_thirds),
+	KUNIT_CASE(dot_conic_angle_is_clockwise_from_up),
+	KUNIT_CASE(dot_empty_mask_draws_nothing),
 	{}
 };
 

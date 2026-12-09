@@ -185,6 +185,9 @@ dcp_indicator_draw(struct apple_dcp *dcp, struct dcp_ind_presentation shown,
 	const struct dcp_panel_cutout *dt = &dcp->cutout;
 	struct dcp_privacy_rect aperture, *cutout = NULL;
 	struct dcp_privacy_layout g;
+	struct dcp_privacy_dot dot;
+	bool use_dot = false;
+	int left, top, width, height;
 	struct drm_mode_fb_cmd2 cmd = {
 		.pixel_format = DRM_FORMAT_ARGB8888,
 	};
@@ -203,13 +206,30 @@ dcp_indicator_draw(struct apple_dcp *dcp, struct dcp_ind_presentation shown,
 		};
 		cutout = &aperture;
 	}
-	if (!dcp_privacy_layout(geo.mode_width, geo.mode_height, geo.scanout_y,
-				dcp->notch_rows, cutout, &g))
+	/* The dot needs the notch rows scanned out; a notch-free mode keeps the bar. */
+	if (shown.shape == DCP_IND_SHAPE_DOT && cutout && !cutout->y && !geo.scanout_y)
+		use_dot = dcp_privacy_dot_layout(geo.mode_width, geo.mode_height, dcp->notch_rows,
+						 dcp_privacy_dot_scale(geo.mode_width,
+								       dcp->panel.width_mm),
+						 cutout, &dot);
+	if (use_dot) {
+		left = dot.x;
+		top = dot.y;
+		width = dot.width;
+		height = dot.height;
+	} else if (dcp_privacy_layout(geo.mode_width, geo.mode_height, geo.scanout_y,
+				      dcp->notch_rows, cutout, &g)) {
+		left = g.x;
+		top = g.y;
+		width = g.width;
+		height = g.height;
+	} else {
 		return NULL;
+	}
 
-	cmd.width = g.width;
-	cmd.height = g.height;
-	cmd.pitches[0] = ALIGN(g.width * sizeof(u32), 64);
+	cmd.width = width;
+	cmd.height = height;
+	cmd.pitches[0] = ALIGN(width * sizeof(u32), 64);
 	stride = cmd.pitches[0] / sizeof(u32);
 	obj = drm_gem_dma_create(drm, PAGE_ALIGN(cmd.pitches[0] * cmd.height));
 	if (IS_ERR(obj))
@@ -226,8 +246,9 @@ dcp_indicator_draw(struct apple_dcp *dcp, struct dcp_ind_presentation shown,
 	px = obj->vaddr;
 	for (y = 0; y < cmd.height; y++)
 		for (x = 0; x < cmd.width; x++)
-			px[y * stride + x] = dcp_privacy_pixel(&g, shown.mask, x, y, 255,
-							       geo.premultiplied);
+			px[y * stride + x] = use_dot ?
+				dcp_privacy_dot_pixel(&dot, shown.mask, x, y, geo.premultiplied) :
+				dcp_privacy_pixel(&g, shown.mask, x, y, 255, geo.premultiplied);
 
 	drm_helper_mode_fill_fb_struct(drm, &frame->fb,
 				       drm_get_format_info(drm, cmd.pixel_format, cmd.modifier[0]),
@@ -250,8 +271,8 @@ dcp_indicator_draw(struct apple_dcp *dcp, struct dcp_ind_presentation shown,
 		drm_framebuffer_put(&frame->fb);
 		return NULL;
 	}
-	frame->src = (struct dcp_rect){ .w = g.width, .h = g.height };
-	frame->dst = (struct dcp_rect){ .x = g.x, .y = g.y, .w = g.width, .h = g.height };
+	frame->src = (struct dcp_rect){ .w = width, .h = height };
+	frame->dst = (struct dcp_rect){ .x = left, .y = top, .w = width, .h = height };
 	return frame;
 }
 
