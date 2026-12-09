@@ -207,6 +207,18 @@
    "release": "27.2.1",
    "same_as": "26B123",
    "comment": "GPU firmware and the InitData builder are unchanged from 26B123 (normalized firmware digests equal for every GPU)."
+  },
+  {
+   "build": "26B7124",
+   "release": "27.2",
+   "same_as": "26B123",
+   "comment": "The 27.2 build for Mac18,1 and Mac18,2 (J804, J833ct); it ships only G18G. The kernelcache gives the same G18G allocation sizes, root version word and secondary kind as 26B123, and the firmware is the same RTKit release (3514.41.1)."
+  },
+  {
+   "build": "26B7131",
+   "release": "27.2.1",
+   "same_as": "26B123",
+   "comment": "The 27.2.1 build for Mac18,1 and Mac18,2. GPU firmware and the InitData builder are unchanged from 26B7124, so equal to 26B123 (kernelcache scan)."
   }
  ]
 }
