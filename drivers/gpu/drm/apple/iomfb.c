@@ -1719,6 +1719,9 @@ void iomfb_v27_blm_on_present(struct apple_dcp *dcp,
 
 	if (!dcp_v27_blm_settle_supported(dcp))
 		return;
+	/* A frame presented with EDR off may be settled again. */
+	if (!dcp->output_edr && !dcp->edr_hm)
+		WRITE_ONCE(dcp->v27_blm_edr, false);
 	armed = valid && fb && iova && iomfb_v27_idle_surface_span(surf, NULL);
 	if (armed)
 		drm_framebuffer_get(fb);
@@ -1753,13 +1756,21 @@ void iomfb_v27_blm_on_present(struct apple_dcp *dcp,
 		cancel_delayed_work(&dcp->v27_idle_cache_work);
 }
 
+/*
+ * Arm the settle for the frame the firmware just displayed. Not for a frame
+ * shown with EDR (dcp->v27_blm_edr): on the J516s (T6030, firmware 27.2),
+ * re-presenting it after the panel's EDR headroom came back to 1.0 kept the
+ * mini-LED backlight 2.4 W above the level SDR white draws without it, for
+ * as long as the frame stood. Such a frame is left to the firmware, as it was
+ * before the settle; the next frame presented with EDR off is settled again.
+ */
 void iomfb_v27_blm_on_displayed(struct apple_dcp *dcp)
 {
 	unsigned long delay = msecs_to_jiffies(DCP_V27_IDLE_CACHE_DELAY_MS);
 	struct drm_framebuffer *old_active = NULL;
 	unsigned long flags;
 
-	if (!dcp_v27_blm_settle_supported(dcp))
+	if (!dcp_v27_blm_settle_supported(dcp) || READ_ONCE(dcp->v27_blm_edr))
 		return;
 	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
 	if (!dcp->v27_idle_closed && dcp->v27_blm_pending_valid) {
@@ -2588,7 +2599,8 @@ void iomfb_v27_idle_cache_work(struct work_struct *work)
 	 * even when idle cache is disabled or unavailable).
 	 */
 	if (dcp_v27_blm_settle_supported(dcp) && dcp->v27_blm_rem &&
-	    dcp->v27_blm_valid && dcp->v27_blm_fb) {
+	    dcp->v27_blm_valid && dcp->v27_blm_fb &&
+	    !READ_ONCE(dcp->v27_blm_edr)) {
 		unsigned long target =
 			dcp->v27_blm_rem == DCP_V27_PCC_STABILITY_THRESHOLD ?
 			dcp->v27_idle_deadline : dcp->v27_blm_next;

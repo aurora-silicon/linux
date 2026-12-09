@@ -1267,6 +1267,13 @@ struct apple_dcp {
 	bool v27_blm_swap_pending;
 	unsigned int v27_blm_rem;
 	unsigned long v27_blm_next;
+	/*
+	 * The standing frame was shown with EDR: dcp_edr_prepare_v27() has put
+	 * EDR state in a swap since the last frame presented with EDR off. A
+	 * settle of such a frame leaves the mini-LED backlight above the level
+	 * the panel shows (iomfb_v27_blm_on_displayed()).
+	 */
+	bool v27_blm_edr;
 	u64 v27_blm_swaps;
 	/* Messages from the coprocessor are held in the mailbox for sleep. */
 	bool rx_held;
