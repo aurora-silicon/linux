@@ -350,7 +350,8 @@ ASAHI_TESTS = {
                                    'unlocked-recovery-reset', 'resume-mmio-guard',
                                    'rom-present-guard', 's2idle-window-reset',
                                    'high-window-rom-boot', 'high-window-live-keep',
-                                   'high-window-rom-irq-guard', 'unquiesce-pending'), out(), PASS),
+                                   'high-window-rom-irq-guard', 'unquiesce-pending',
+                                   'deep-sleep-msi-wake'), out(), PASS),
     'bcm4377-sleep-config-tests.py': [([], PASS)],
     'bcm4377-suspend-notifier-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-quirk',), []),
@@ -1197,6 +1198,8 @@ SUITES = [
     ('fwabi-dcp-push-sizes-clone-names', FWABI, ['python3', '-I', '-B', 'dcp-push-sizes-tests.py', '--mutation', 'clone-names'], KILL),
     ('fwabi-dcp-push-sizes-map-literals', FWABI, ['python3', '-I', '-B', 'dcp-push-sizes-tests.py', '--mutation', 'map-literals'], KILL),
     ('fwabi-inventory', FWABI, ['python3', '-I', '-B', 'inventory-tests.py']),
+    # fwabi: INVENTORY.md equals a fresh inventory.py run (kernel rows; line numbers not compared).
+    ('fwabi-inventory-current', FWABI, ['python3', '-I', '-B', 'inventory.py', '--check', 'INVENTORY.md']),
     # fwabi: the ANE staged-loader image pins equal the facts computed from the 13.5 restore image.
     ('fwabi-ane-pin', FWABI, ['python3', '-I', '-B', 'ane-pin-check-tests.py']),
     ('fwabi-ane-pin-sha-byte', FWABI, ['python3', '-I', '-B', 'ane-pin-check-tests.py', '--mutation', 'sha-byte'], KILL),
@@ -1232,6 +1235,8 @@ SUITES = [
     ('fwabi-sleep-adt-adt-word', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'adt-word'], KILL),
     ('fwabi-sleep-adt-other-pmgr', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'other-pmgr'], KILL),
     ('fwabi-sleep-adt-named-define', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'named-define'], KILL),
+    ('fwabi-sleep-adt-named-east-word', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'named-east-word'], KILL),
+    ('fwabi-sleep-adt-named-gpu-reg', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'named-gpu-reg'], KILL),
     ('fwabi-sleep-adt-named-adt-word', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'named-adt-word'], KILL),
     ('fwabi-sleep-adt-named-board', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'named-board'], KILL),
     ('fwabi-sleep-adt-m3-gpu-word', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'm3-gpu-word'], KILL),
