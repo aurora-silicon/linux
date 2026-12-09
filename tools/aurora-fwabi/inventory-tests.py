@@ -131,6 +131,21 @@ def aura_handoff():
             assert seen == {'V1_0'}, f'aura firmware.c rows (a commented release must not count): {seen}'
 
 
+def gate_fold():
+    rel = lambda s, st: {'area': inv.AURA_OS_AREA, 'path': 'src/firmware.c', 'symbol': s, 'lines': [9],
+                         'status': st, 'input': 'ipsw' if st == 'GENERATED' else 'live', 'note': 'x'}
+    gate = lambda s: {'area': inv.AURA_HANDOFF_AREA, 'path': 'src/kboot.c', 'symbol': s, 'lines': [3],
+                      'status': 'CANNOT', 'input': 'none', 'note': inv.AURA_GATE}
+    rows = [rel('V12_3', 'GENERATED'), rel('V14_7', 'CANNOT'), gate('V12_3'), gate('V14_7'), gate('V9_9')]
+    inv.fold_gates(rows)
+    got = {(r['symbol'], r['status'], r['input']) for r in rows[2:]}
+    want = {('V12_3', 'CANNOT', 'none'), ('V14_7', 'CANNOT', 'none'), ('V9_9', 'CANNOT', 'none')}
+    assert got == want, f'a gate keeps CANNOT/none whatever its release: {got}'
+    assert rows[2]['note'].endswith('GENERATED at src/firmware.c:9'), rows[2]['note']
+    assert rows[3]['note'].endswith('CANNOT at src/firmware.c:9'), rows[3]['note']
+    assert rows[4]['note'] == inv.AURA_GATE, 'a gate with no definition keeps its reason'
+
+
 def sweep_binding():
     g = ('gpu-sha256', 'drivers/gpu/drm/asahi/hw/t1.rs', 'Apple GFX 1A1 for T1')
     u = ('uuid', 'drivers/gpu/drm/apple/d.h', 'D_UUID')
@@ -186,6 +201,7 @@ def main():
     aura_guard()
     sweep_binding()
     aura_handoff()
+    gate_fold()
     rows = inv.scan({'linux': ROOT, 'aura': None})
     syms, _ = inv.generated()
     gen = {(r['path'], r['symbol']) for r in rows if r['status'] == 'GENERATED'}

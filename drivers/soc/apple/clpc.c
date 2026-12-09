@@ -3717,6 +3717,8 @@ static void apple_clpc_ane_demand_hold_test(struct kunit *test)
 	memset(demand, 0, sizeof(demand));
 	KUNIT_EXPECT_FALSE(test, apple_clpc_ane_input_demand(clpc, demand, &running));
 	/* T8152 holds DCS 7 and fabric 4 while ANE work is in flight. */
+	KUNIT_EXPECT_TRUE(test, apple_clpc_hw_t8152.idle_on_time);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8152.sustain, 3u);
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8152.ane[APPLE_CLPC_DCS], 7);
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8152.ane[APPLE_CLPC_SOC], 4);
 	clpc->hw = &apple_clpc_hw_t8152;
@@ -4954,6 +4956,11 @@ kunit_test_suite(apple_clpc_policy_suite);
  * Without that input only busy CPU clusters raised the floor: on the J873g a
  * GPU-bound render ran 34% faster with it (783 against 585 frames/s), and
  * before, the GPU ran faster the more CPU time its own job waits used.
+ *
+ * Brief lower-frequency background wakeups require three consecutive busy
+ * samples (sustain = 3) before lifting DCS/SOC, and idle sampling uses per-CPU
+ * deferrable timers (idle_on_time), matching T8132, T8140, T8142, T6041 and
+ * T6050 so idle NO_HZ CPUs take zero CLPC wakeups.
  */
 static const struct apple_clpc_hw apple_clpc_hw_t8152 = {
 	.rail = { [APPLE_CLPC_DCS] = 0, [APPLE_CLPC_SOC] = 1 },
@@ -4961,7 +4968,9 @@ static const struct apple_clpc_hw apple_clpc_hw_t8152 = {
 		[APPLE_CLPC_DCS] = { 2, 4, 6, 7 },
 		[APPLE_CLPC_SOC] = { 1, 2, 3, 4 },
 	},
+	.sustain = 3,
 	.gpu_input = true,
+	.idle_on_time = true,
 	/*
 	 * ANE demand (J873g, H18G; other T8152 boards sharing the compatible
 	 * are untested): DCS 7 and fabric 4, the top states this table already
