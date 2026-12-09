@@ -1033,6 +1033,8 @@ pub(crate) struct Firmware {
     power_on_done: AtomicBool,
     healthy: AtomicBool,
     shutdown_done: AtomicBool,
+    /// Both ASC CPUs are stopped (`shutdown`): firmware runs nothing any more.
+    halted: AtomicBool,
     fault_count: AtomicU64,
     fw_event_log_budget: AtomicU32,
     fw_event_log_last_tick: AtomicU64,
@@ -1188,6 +1190,7 @@ impl Firmware {
                 power_on_done: AtomicBool::new(false),
                 healthy: AtomicBool::new(false),
                 shutdown_done: AtomicBool::new(false),
+                halted: AtomicBool::new(false),
                 fault_count: AtomicU64::new(0),
                 fw_event_log_budget: AtomicU32::new(16),
                 fw_event_log_last_tick: AtomicU64::new(0),
@@ -4907,8 +4910,9 @@ impl Firmware {
     }
 
     /// Wait up to 0.5 s for a Classic 27.2 `qstate` and completion stamp to drain. Returns true
-    /// when drained, or when firmware is not running (nothing can still use the pipe); false
-    /// means a job may still be running and the pipe must not be reused or its VM freed.
+    /// when drained, or when firmware has stopped (nothing can still use the pipe); false means a
+    /// job may still be running and the pipe must not be reused or its VM freed. Unhealthy
+    /// firmware that still runs is not polled: its pipe is kept.
     pub(crate) fn drain_classic_qstate(
         &self,
         qs_cpu: *mut u8,
@@ -4919,7 +4923,7 @@ impl Firmware {
             return true;
         }
         for _ in 0..CLASSIC_DRAIN_POLLS {
-            if !self.is_healthy() {
+            if self.stopped() {
                 return true;
             }
             let (ring_done, stamp_done) =
@@ -4927,21 +4931,24 @@ impl Firmware {
             if ring_done && stamp_done {
                 return true;
             }
+            if !self.is_healthy() {
+                return false;
+            }
             fsleep(Delta::from_micros(CLASSIC_DRAIN_POLL_US));
         }
-        !self.is_healthy()
+        self.stopped()
     }
 
     /// Whether a quarantined Classic pipe can be reused (`classic_pipe_reclaimable` for each of
     /// its queues), given its last job's stamp target and the reset generation that job was
-    /// submitted at. Firmware that is no longer running cannot use the pipe either.
+    /// submitted at. Firmware that has stopped cannot use the pipe either.
     fn classic_quarantine_idle(
         &self,
         queues: &[(*mut u8, *mut u8)],
         last_target: u32,
         last_rgen: u64,
     ) -> bool {
-        if !self.is_healthy() {
+        if self.stopped() {
             return true;
         }
         let cur_rgen = self.reset_generation();
@@ -5237,6 +5244,14 @@ impl Firmware {
         self.healthy.load(Ordering::Acquire) && self.crashed.load(Ordering::Acquire) == 0
     }
 
+    /// Firmware can no longer run anything: it crashed, or `shutdown` stopped its CPUs. Unhealthy
+    /// alone is not stopped: a recovery that timed out leaves the ASC running, and what it may
+    /// still use stays allocated (stock fail-stop "retains published owners", g16/recovery.rs:9).
+    #[inline]
+    pub(crate) fn stopped(&self) -> bool {
+        self.crashed.load(Ordering::Acquire) != 0 || self.halted.load(Ordering::Acquire)
+    }
+
     #[inline]
     pub(crate) fn fw_version(&self) -> (u32, u32, u32) {
         (self.profile.major, self.profile.minor, self.profile.patch)
@@ -5415,6 +5430,7 @@ impl Firmware {
         } else if !shim::mbox_stop_cpu(self.mbox_pri) {
             self.halt_asc_cpu();
         }
+        self.halted.store(true, Ordering::Release);
 
         /* Disable G17 GPU-to-fabric bridge AFTER both ASC CPUs stop and BEFORE
          * apple_rtkit_free releases mailbox power references (required for M5 reprobe). */

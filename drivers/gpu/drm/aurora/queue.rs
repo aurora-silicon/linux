@@ -5730,12 +5730,18 @@ impl PinnedDrop for Queue {
                         sc.unbind_vm(&self.vm);
                         self.fw.return_sksm_comp_graph(sc);
                     }
-                } else if self.fw.is_healthy() {
-                    /* Ask firmware to stop this undrained compute context before quarantining
-                     * so abandoned queues do not accumulate live scheduler state on RTKit. */
-                    let kill_cookie =
-                        (u64::from(self.qid) + 1) | (sc.submitted.wrapping_add(1) << 16);
-                    let _ = self.fw.sksm_context_kill(sc.ctx_state.gpu_va, kill_cookie);
+                } else if !self.fw.stopped() {
+                    /* Undrained, or firmware cannot take the release because it is unhealthy but
+                     * still running. Ask a healthy firmware to stop this compute context before
+                     * quarantining so abandoned queues do not accumulate live scheduler state on
+                     * RTKit; an unhealthy one keeps the graph until it stops (shutdown). */
+                    let kill_cookie = if self.fw.is_healthy() {
+                        let c = (u64::from(self.qid) + 1) | (sc.submitted.wrapping_add(1) << 16);
+                        let _ = self.fw.sksm_context_kill(sc.ctx_state.gpu_va, c);
+                        c
+                    } else {
+                        0
+                    };
                     /* Keep VM/ASID pinned (user BOs go to the scratch page once userspace has
                      * released the VM and no queue uses it) so firmware never triggers an
                      * unmapped-ASID recovery storm. */
@@ -5743,7 +5749,7 @@ impl PinnedDrop for Queue {
                         "compute",
                         self.qid,
                         self.vm.asid,
-                        false,
+                        drained,
                         sc.submitted,
                         sc.item_prod,
                         sc.read_item_done(),
@@ -5849,18 +5855,24 @@ impl PinnedDrop for Queue {
                         sr.unbind_vm(&self.vm);
                         self.fw.return_sksm_render_graph(slot_id, Some(sr));
                     }
-                } else if self.fw.is_healthy() {
-                    /* Issue ContextKill on undrained SKSM render context and quarantine until reclaimed. */
-                    let kill_cookie = (u64::from(sr.fs_qid) + 1)
-                        | (sr.submitted.wrapping_add(1) << 16)
-                        | (1u64 << 63);
-                    let _ = self.fw.sksm_context_kill(sr.ctx_state.gpu_va, kill_cookie);
+                } else if !self.fw.stopped() {
+                    /* Undrained, or unhealthy firmware that still runs: ContextKill (healthy
+                     * firmware only) and quarantine until reclaimed or firmware stops. */
+                    let kill_cookie = if self.fw.is_healthy() {
+                        let c = (u64::from(sr.fs_qid) + 1)
+                            | (sr.submitted.wrapping_add(1) << 16)
+                            | (1u64 << 63);
+                        let _ = self.fw.sksm_context_kill(sr.ctx_state.gpu_va, c);
+                        c
+                    } else {
+                        0
+                    };
                     let (d_ta, d_fs) = sr.read_pair_done();
                     self.fw.log_sksm_quarantine(
                         "render",
                         sr.fs_qid,
                         self.vm.asid,
-                        false,
+                        drained,
                         sr.submitted,
                         (sr.ta_item_prod << 16) | (sr.fs_item_prod & 0xffff),
                         (d_ta << 16) | (d_fs & 0xffff),
