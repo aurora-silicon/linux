@@ -236,7 +236,7 @@ ASAHI_TESTS = {
     'aop-audio-open-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-power-guard', 'no-dismiss', 'swap-dma-power-order'), out()),
     'mic-indicator-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
-        + mutations('--mutation', ('drop-hpai', 'drop-lpai', 'restore-led-hpai'), out('--output') + ['--dtc', '{dtc}']),
+        + mutations('--mutation', ('drop-hpai', 'drop-lpai', 'ungated-lp-ring', 'restore-led-hpai'), out('--output') + ['--dtc', '{dtc}']),
     'aop-bootargs-tests.py': [([], PASS)],
     # 24dc422773c9 registers another child device for each repeated service announcement.
     'aop-service-tests.py': [([], PASS),
@@ -1213,6 +1213,8 @@ SUITES = [
     ('fwabi-sleep-dt-child-node', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py', '--mutation', 'child-node'], KILL),
     ('fwabi-sleep-dt-renamed-reg', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py', '--mutation', 'renamed-reg'], KILL),
     ('fwabi-sleep-dt-named-value', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py', '--mutation', 'named-value'], KILL),
+    ('fwabi-sleep-dt-m3-named-value', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py', '--mutation', 'm3-named-value'], KILL),
+    ('fwabi-sleep-dt-m3-value-word', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py', '--mutation', 'm3-value-word'], KILL),
     ('fwabi-sleep-dt-named-instance', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py', '--mutation', 'named-instance'], KILL),
     ('fwabi-sleep-dt-named-missing', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py', '--mutation', 'named-missing'], KILL),
     ('fwabi-sleep-adt', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py']),
@@ -1223,6 +1225,8 @@ SUITES = [
     ('fwabi-sleep-adt-named-define', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'named-define'], KILL),
     ('fwabi-sleep-adt-named-adt-word', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'named-adt-word'], KILL),
     ('fwabi-sleep-adt-named-board', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'named-board'], KILL),
+    ('fwabi-sleep-adt-m3-gpu-word', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'm3-gpu-word'], KILL),
+    ('fwabi-sleep-adt-m3-gpu-prefix', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'm3-gpu-prefix'], KILL),
     ('fwabi-facts-update', FWABI, ['python3', '-I', '-B', 'facts-update-tests.py']),
     ('fwabi-facts-update-overwrite', FWABI, ['python3', '-I', '-B', 'facts-update-tests.py', '--mutation', 'overwrite'], KILL),
     ('fwabi-facts-update-duplicate', FWABI, ['python3', '-I', '-B', 'facts-update-tests.py', '--mutation', 'duplicate'], KILL),
