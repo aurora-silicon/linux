@@ -16,6 +16,7 @@ mod queue;
 mod regs;
 mod ring;
 mod shim;
+mod target;
 mod uat;
 mod vm;
 
@@ -1326,5 +1327,96 @@ mod tests {
         assert_eq!(slot.retire_hardirq(0x12, 1, &total), 2);
         assert!(!slot.rollback(s3, ECANCELED));
         assert_eq!(slot.in_flight(), 0);
+    }
+
+    fn render_target(w: u32, h: u32, layers: u16, utile: u8, few: bool) -> uapi::drm_aurora_pkt_render {
+        uapi::drm_aurora_pkt_render {
+            width_px: w,
+            height_px: h,
+            layers,
+            samples: 1,
+            utile_width_px: utile,
+            utile_height_px: utile,
+            render_flags: if few {
+                uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_FEW_PRIMITIVES
+            } else {
+                0
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_sksm_target_layout() {
+        use target::{SksmTargetLayout, TpcGeometry, DEFAULT_RECORD_STRIDE, M5_SEGMENTS};
+        /* Tile map 80 and TPC 128 x clusters bytes per utile and layer, U = macro tiles x utiles
+         * per tile x layers (stock `Layout::new`), on the two-cluster M5 Pro. */
+        for (w, h, layers, utile, u) in [
+            (2976u32, 1872u32, 1u16, 16u8, 1536u64),
+            (3840, 2160, 1, 16, 2560),
+            (4096, 4096, 1, 16, 4096),
+            (4096, 4096, 4, 32, 4096),
+            (8192, 8192, 1, 32, 4096),
+            (16384, 16384, 1, 32, 16384),
+            (16384, 16384, 32, 32, 524288),
+        ] {
+            let l = SksmTargetLayout::new(&render_target(w, h, layers, utile, false), 2);
+            assert_eq!(l.tilemap, 80 * u);
+            assert_eq!(l.tpc, 128 * 2 * u);
+            assert_eq!(l.layer_off, target::align_up(80 * u, 0x1000));
+            assert_eq!(l.heap_off, l.layer_off + if layers > 1 { 0x100 } else { 0 });
+            assert_eq!(l.record, l.heap_off + 0x200);
+            assert_eq!(l.segment, l.tilemap);
+        }
+        /* The swapchain fits the default records (97 % of 128 KiB); 4K does not. */
+        let swap = SksmTargetLayout::new(&render_target(2976, 1872, 1, 16, false), 2);
+        assert_eq!((swap.tilemap, swap.record, swap.tpc), (0x1_e000, 0x1_e200, 0x6_0000));
+        assert!(TpcGeometry::default_for(true).holds(&swap, true));
+        assert!(TpcGeometry::default_for(false).holds(&swap, false));
+        let uhd = SksmTargetLayout::new(&render_target(3840, 2160, 1, 16, false), 2);
+        assert!(uhd.record > DEFAULT_RECORD_STRIDE);
+        /* One cluster group (few primitives, or one cluster) names no segment slices. */
+        let few = SksmTargetLayout::new(&render_target(3840, 2160, 1, 16, true), 2);
+        assert_eq!((few.segment, few.tpc), (0, uhd.tpc));
+        assert_eq!(SksmTargetLayout::new(&render_target(3840, 2160, 1, 16, false), 1).segment, 0);
+        /* Vulkan's largest framebuffer saturates instead of wrapping. */
+        let max = SksmTargetLayout::new(&render_target(u32::MAX, u32::MAX, u16::MAX, 16, false), 8);
+        assert_eq!((max.tilemap, max.tpc, max.record), (u64::MAX, u64::MAX, u64::MAX));
+        assert!(!TpcGeometry::default_for(true).holds(&max, true));
+
+        /* The default TPC objects keep their sizes and slice offsets. */
+        let m5 = TpcGeometry::default_for(true);
+        assert_eq!(m5.bytes(true), 0xa4_0000);
+        assert_eq!(
+            m5.gtp_va(0x10_0250_0000, true),
+            [
+                0x10_0250_0000, 0x10_0270_0000, 0x10_02f0_0000, 0,
+                0x10_02f0_4000, 0x10_02f0_8000, 0x10_02f0_c000, 0x10_02f1_0000,
+            ]
+        );
+        let g17p = TpcGeometry::default_for(false);
+        assert_eq!(g17p.bytes(false), 0x20_0000);
+        assert_eq!(g17p.gtp_va(0x10_0250_0000, false), [0x10_0250_0000, 0, 0, 0, 0, 0, 0, 0]);
+
+        /* Stock M5 slice sizes (`TargetSlices::new`, 64 segments, an 8 MiB parameter buffer of
+         * 32 KiB pages) fit the fixed slots after the segment tile maps for every cluster group
+         * count, with their alignments. */
+        let pages = (16u64 * 0x8_0000).div_ceil(0x8000);
+        for kind in [2u64, 4, 8] {
+            let sizes = [
+                (2usize, 0x100 * M5_SEGMENTS, 0x100u64),
+                (4, kind * 0x300 + 0x680, 0x40),
+                (5, kind * 0x5c0, 0x40),
+                (6, ((pages + 0x17ff) / 0x1800 + 1) * 8 * M5_SEGMENTS, 0x80),
+                (7, 0x80, 0x40),
+            ];
+            let gtp = m5.gtp_va(0, true);
+            let end = m5.bytes(true);
+            for (i, size, align) in sizes {
+                let next = gtp[i + 1..].iter().copied().find(|&v| v != 0).unwrap_or(end);
+                assert_eq!(gtp[i] % align, 0);
+                assert!(gtp[i] + size <= next);
+            }
+        }
     }
 }

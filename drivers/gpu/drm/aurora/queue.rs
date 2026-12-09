@@ -41,6 +41,7 @@ use crate::fw::{
 use crate::gem::{self, AuroraBo};
 use crate::ring::{self, DecodedCmd};
 use crate::shim;
+use crate::target::{SksmTargetLayout, TpcGeometry, DEFAULT_RECORD_STRIDE};
 use crate::vm::{Vm, CLASSIC_RENDER_SLOTS, CLASSIC_TILEMAP_BYTES, CLASSIC_TPC_BYTES};
 
 const MAX_IN_SYNCS: usize = 2048;
@@ -58,7 +59,6 @@ const SKSM_RENDER_REC_SLOTS: usize = 32;
 const SKSM_RENDER_DESC_STRIDE: usize = 0x8000;
 const SKSM_RENDER_REC_STRIDE: usize = 0x4000;
 const SKSM_STATE_SLOT_STRIDE: usize = 0x18000;
-const SKSM_TARGET_REC_STRIDE: usize = 0x20000;
 /// SKSM render PB scratch (64 KiB) and discard (32 KiB) BO.
 const SKSM_PB_AUX_BYTES: usize = 0x18000;
 const SKSM_GRAPH_CURSORS_OFF: usize = 0x8000;
@@ -467,7 +467,7 @@ impl SksmRenderLayout {
     /// Bytes of the TPC (and, on M5, GTP slices) BO.
     #[inline]
     pub(crate) fn target_bytes(&self) -> usize {
-        if self.is_m5 { 0x00a4_0000 } else { 0x0020_0000 }
+        TpcGeometry::default_for(self.is_m5).bytes(self.is_m5) as usize
     }
 
     #[inline]
@@ -502,10 +502,10 @@ impl SksmRenderLayout {
             }
             RendObj::TargetRec => (
                 target_gva,
-                (SKSM_RENDER_SLOTS * SKSM_TARGET_REC_STRIDE) as u64,
+                SKSM_RENDER_SLOTS as u64 * DEFAULT_RECORD_STRIDE,
             ),
             RendObj::Tpc => (
-                target_gva + (SKSM_RENDER_SLOTS * SKSM_TARGET_REC_STRIDE) as u64,
+                target_gva + SKSM_RENDER_SLOTS as u64 * DEFAULT_RECORD_STRIDE,
                 self.target_bytes() as u64,
             ),
             RendObj::Pool => {
@@ -1785,20 +1785,7 @@ impl SksmRenderGraph {
             let (tpc_gva, _) = lay.range(RendObj::Tpc);
             let target_bytes = lay.target_bytes();
             let target_bo = gem::create_internal_bo(ddev, target_bytes, false)?;
-            let gtp_gva: [u64; 8] = if is_m5 {
-                [
-                    tpc_gva,
-                    tpc_gva + 0x0020_0000, /* gtp[1]: 8 MiB tilemap segments */
-                    tpc_gva + 0x00a0_0000, /* gtp[2]: 16 KiB segment layer metadata */
-                    0,
-                    tpc_gva + 0x00a0_4000, /* gtp[4]: cluster state */
-                    tpc_gva + 0x00a0_8000, /* gtp[5]: cluster scratch */
-                    tpc_gva + 0x00a0_c000, /* gtp[6]: PB groups */
-                    tpc_gva + 0x00a1_0000, /* gtp[7]: tiler trailer */
-                ]
-            } else {
-                [tpc_gva, 0, 0, 0, 0, 0, 0, 0]
-            };
+            let gtp_gva = TpcGeometry::default_for(is_m5).gtp_va(tpc_gva, is_m5);
 
             /* Render FreeList (slots 129..=255) in 42-bit private window */
             let fl_ctrl = fw.alloc_fw_obj(PAGE_SIZE, false)?;
@@ -2642,6 +2629,8 @@ impl Queue {
                 return Err(EIO);
             }
             let is_compute = cmd.pkt_type == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
+            /* An SKSM render's target layout, computed once by the pre-check below. */
+            let mut render_layout: Option<SksmTargetLayout> = None;
 
             /* Pre-validate Classic render geometry & ensure per-VM render/compute backing before backpressure */
             let mut classic_ren_slot: Option<Arc<StampSlot>> = None;
@@ -2681,49 +2670,31 @@ impl Queue {
                 }
             } else if !is_compute {
                 /* Pre-validate SKSM tilemap & TPC bounds before pushing fences or entering kick gate. */
-                let tx = (cmd.render.width_px.max(1) as u64).div_ceil(32);
-                let ty = (cmd.render.height_px.max(1) as u64).div_ceil(32);
-                let mt_x = tx.div_ceil(4).next_multiple_of(4);
-                let mt_y = ty.div_ceil(4).next_multiple_of(4);
-                let uw: u64 = if cmd.render.utile_width_px == 16 { 16 } else { 32 };
-                let uh: u64 = if cmd.render.utile_height_px == 16 { 16 } else { 32 };
-                let utiles = (32 / uw) * (32 / uh);
-                let layers = (cmd.render.layers as u64).max(1);
-                let tilemap_bytes = ((5 * mt_x * mt_y * utiles).next_multiple_of(4))
-                    .saturating_mul(16)
-                    .saturating_mul(layers);
-                let layer_off = tilemap_bytes.next_multiple_of(0x1000);
-                let heap_off = layer_off.saturating_add(if layers > 1 { 0x100 } else { 0 });
-                let tpc_raw = (self.num_clusters as u64)
-                    .saturating_mul(16)
-                    .saturating_mul(mt_x)
-                    .saturating_mul(mt_y)
-                    .saturating_mul(utiles)
-                    .saturating_mul(8)
-                    .saturating_mul(layers);
-                if heap_off.saturating_add(0x200) > SKSM_TARGET_REC_STRIDE as u64
-                    || tpc_raw > 0x0020_0000
-                {
-                    /* Report the per-slot record or the TPC the target does not fit. */
-                    let record = heap_off.saturating_add(0x200);
-                    let (need, avail) = if record > SKSM_TARGET_REC_STRIDE as u64 {
-                        (record, SKSM_TARGET_REC_STRIDE as u64)
+                let layout = SksmTargetLayout::new(&cmd.render, self.num_clusters);
+                let is_m5 = self.spec.is_m5_family();
+                let tpc = TpcGeometry::default_for(is_m5);
+                if layout.record > DEFAULT_RECORD_STRIDE || !tpc.holds(&layout, is_m5) {
+                    /* Report the per-slot record or the TPC the target does not fit (an M5
+                     * segment tile map larger than the default's means a larger record too). */
+                    let (need, avail) = if layout.record > DEFAULT_RECORD_STRIDE {
+                        (layout.record, DEFAULT_RECORD_STRIDE)
                     } else {
-                        (tpc_raw, 0x0020_0000)
+                        (layout.tpc, tpc.tpc)
                     };
                     self.fw.warn_render_target(
                         E2BIG,
                         &cmd.render,
                         &shim::RenderTargetBytes {
-                            tilemap: tilemap_bytes,
-                            record,
-                            tpc: tpc_raw,
+                            tilemap: layout.tilemap,
+                            record: layout.record,
+                            tpc: layout.tpc,
                             need,
                             avail,
                         },
                     );
                     return Err(E2BIG);
                 }
+                render_layout = Some(layout);
             }
 
             /* Backpressure (run BEFORE enter_kick_gate so blocked waits never hold kick_in_flight
@@ -4201,32 +4172,22 @@ impl Queue {
                 };
                 let fragment_busy = ordinal > 0 && cur_fs_st.wrapping_sub(prev_target) >= 0x8000_0000;
                 let m5_pair_busy = is_m5 && fragment_busy && cur_ta_st.wrapping_sub(prev_target) >= 0x8000_0000;
-                let tx = (cmd.render.width_px.max(1) as u64).div_ceil(32);
-                let ty = (cmd.render.height_px.max(1) as u64).div_ceil(32);
-                let mt_x = tx.div_ceil(4).next_multiple_of(4);
-                let mt_y = ty.div_ceil(4).next_multiple_of(4);
-                let uw: u64 = if cmd.render.utile_width_px == 16 { 16 } else { 32 };
-                let uh: u64 = if cmd.render.utile_height_px == 16 { 16 } else { 32 };
-                let utiles = (32 / uw) * (32 / uh);
-                let layers = (cmd.render.layers as u64).max(1);
-                let tilemap_bytes = (((5 * mt_x * mt_y * utiles).next_multiple_of(4)) * 16 * layers) as usize;
-                let layer_off = tilemap_bytes.next_multiple_of(0x1000);
-                let heap_off = layer_off + if layers > 1 { 0x100 } else { 0 };
-                let rec_used = (heap_off + 0x200).next_multiple_of(64).min(SKSM_TARGET_REC_STRIDE);
+                /* The pre-check refused any target the records and TPC object do not hold. */
+                let layout = render_layout.ok_or(EINVAL)?;
                 let (tilemap_va, layermeta_va, heapmeta_va) = {
-                    let base_off = rslot * SKSM_TARGET_REC_STRIDE;
+                    let stride = DEFAULT_RECORD_STRIDE as usize;
+                    let base_off = rslot * stride;
                     let base_va = sr.target_rec_gva + base_off as u64;
-                    let lo = layer_off.min(SKSM_TARGET_REC_STRIDE - 0x1000);
-                    let ho = heap_off.min(SKSM_TARGET_REC_STRIDE - 0x200);
-                    // SAFETY: `base_off + rec_used <= SKSM_RENDER_SLOTS * SKSM_TARGET_REC_STRIDE`.
+                    let rec_used = layout.record_span() as usize;
+                    // SAFETY: `base_off + rec_used <= SKSM_RENDER_SLOTS * stride`, the size of
+                    // `target_rec`: the pre-check bounded `layout.record` by `stride`.
                     unsafe {
                         core::ptr::write_bytes(sr.target_rec.cpu.add(base_off), 0, rec_used);
                     }
                     sr.target_rec.clean_range(base_off, rec_used);
-                    (base_va, base_va + lo as u64, base_va + ho as u64)
+                    (base_va, base_va + layout.layer_off, base_va + layout.heap_off)
                 };
-                let tpc_size = ((num_clusters as u64) * 16 * mt_x * mt_y * utiles * 8 * layers)
-                    .min(0x0020_0000);
+                let tpc_size = layout.tpc;
                 let (sgx_2104, sgx_210c) = self.fw.sgx_render_hw_ids();
                 let rargs = SksmRenderArgs {
                     pkt: &cmd.render,
