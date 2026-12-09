@@ -470,3 +470,4 @@
 #include "t6032-peripherals.dtsi"
 #include "t6032-coprocessors.dtsi"
 #include "t6032-usb4.dtsi"
+#include "t6032-dpxbar.dtsi"
