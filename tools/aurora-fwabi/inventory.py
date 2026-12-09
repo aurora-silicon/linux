@@ -153,7 +153,8 @@ RULES = [
      'COMPUTED', f'{OWNER}: DCP stage on that release\'s kernelcache, then add the interface to dcp-fw-facts.json', 'ipsw'),
     ('DCP firmware interface versions', 'linux', r'drivers/gpu/drm/apple/version_utils\.h$',
      r'\b(DCP_FIRMWARE_V_\w+)\b\s*[,=]',
-     'COMPUTED', f'{OWNER}: DCP stage maps each release\'s compat string to an interface', 'ipsw'),
+     'CANNOT', 'a driver backend label: dcp_check_firmware_version() picks it in code per SoC and handoff; the '
+     'per-release facts behind it are the method tables dcp-fw-gen.py binds', 'none'),
     ('AVE firmware build keys', 'linux', r'drivers/media/platform/apple/ave/ave\.h$',
      r'#define (AVE_FW_TEXT_CRC_\w+)\b',
      'COMPUTED', f'{OWNER}: add the build to ave-fw-facts.json', 'ipsw'),
