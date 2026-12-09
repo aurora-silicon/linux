@@ -608,12 +608,23 @@ static const struct capture_privacy_provider_ops dcp_cp_ops = {
 };
 
 /*
- * From the DRM bind, once the CRTC exists. Every DCP profile reports its
- * presents (H17P from the scanout snapshot, H17G and older firmware from the
- * swap completion). A display that cannot (the M4 desktop backend, which has
- * no built-in panel and no capture device next to it) still registers when
- * the DT wires capture devices to it, so strict mode refuses those captures
- * for that reason instead of for a missing display.
+ * Whether this DCP's swaps go through the shared swap builder
+ * (iomfb_template.c), the only one that fills the indicator's slot. The M4
+ * backend and the native 14.7 and 26.6 backends build their own swaps.
+ */
+static bool dcp_indicator_backend_fills(const struct apple_dcp *dcp)
+{
+	return !iomfb_is_m4(dcp) && dcp->fw_compat != DCP_FIRMWARE_V_14_7 &&
+	       dcp->fw_compat != DCP_FIRMWARE_V_26_6;
+}
+
+/*
+ * From the DRM bind, once the CRTC exists. Every profile of the shared swap
+ * builder reports its presents (H17P from the scanout snapshot, H17G and
+ * older firmware from the swap completion). A display whose backend never
+ * fills the slot still registers when the DT wires capture devices to it,
+ * without the confirm capability, so strict mode refuses those captures as
+ * unconfirmable (-EOPNOTSUPP) instead of timing out on every one.
  */
 void dcp_indicator_bind(struct apple_dcp *dcp)
 {
@@ -634,7 +645,8 @@ void dcp_indicator_bind(struct apple_dcp *dcp)
 	spin_unlock_irqrestore(&ci->lock, flags);
 	ci->cp.panel = of_fwnode_handle(dcp->dev->of_node);
 	ci->cp.ops = &dcp_cp_ops;
-	ci->cp.caps = ci->has_surf && !iomfb_is_m4(dcp) ? CAPTURE_PRIVACY_CAP_CONFIRM : 0;
+	ci->cp.caps = ci->has_surf && dcp_indicator_backend_fills(dcp) ?
+		      CAPTURE_PRIVACY_CAP_CONFIRM : 0;
 	ret = capture_privacy_provider_register(&ci->cp);
 	if (ret) {
 		dev_warn(dcp->dev, "capture privacy provider not registered: %d\n", ret);
