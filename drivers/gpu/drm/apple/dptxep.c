@@ -17,6 +17,7 @@
 #include "afk.h"
 #include "cec.h"
 #include "dcp.h"
+#include "dcp-fabric.h"
 #include "dcp-hdmi.h"
 #include "dptxep.h"
 #include "dcp-180hz.h"
@@ -426,6 +427,13 @@ static int dptxport_call_get_max_link_rate(struct apple_epic_service *service,
 	 * tunnel's capabilities allow, up to this one.
 	 */
 	if (dcp->dptx_tunnel && of_device_is_compatible(dcp->dev->of_node, "apple,t6050-dcpext"))
+		link_rate = LINK_RATE_UHBR20;
+	/*
+	 * A/B (linux#5309): macOS 27.2.1 answers UHBR20 on the K114s fixed
+	 * HDMI port too (the PS190 link still trains at HBR3).
+	 */
+	if (!dcp->dptx_tunnel && !dcp_is_typec_output(dcp) &&
+	    of_device_is_compatible(dcp->dev->of_node, "apple,t6050-dcpext"))
 		link_rate = LINK_RATE_UHBR20;
 
 	reply->retcode = cpu_to_le32(0);
