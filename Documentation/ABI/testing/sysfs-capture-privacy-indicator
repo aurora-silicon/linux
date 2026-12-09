@@ -21,9 +21,9 @@ Description:
 			lit, starting it fails.
 		none
 			The device captures without the kernel's indicator.
-			On Apple panels with a camera housing that meets the
-			active top edge, the desktop owns the on-screen
-			indicator and the device reports "none" continuously.
+			An AOP microphone with no display indicator route
+			reports "none" continuously. Its capture activity
+			remains available to userspace.
 
 		The file is created with the device, so it is visible to the
 		device's "add" uevent. When the kernel initially owns the
@@ -58,8 +58,9 @@ Description:
 		the low-power microphone PCM of the AOP audio card, when the
 		device tree wires them to the internal display
 		(apple,camera-indicator, apple,hpai-indicator,
-		apple,lpai-indicator) and that display either declares an
-		indicator surface or delegates the indicator to the desktop.
+		apple,lpai-indicator) and that display declares an indicator
+		surface. The microphone PCMs also expose the attributes
+		when their indicator routes are absent.
 
 What:		/sys/class/sound/pcmC<card>D<device>c/capture_active
 Date:		December 2026

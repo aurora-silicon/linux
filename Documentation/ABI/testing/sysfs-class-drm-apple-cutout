@@ -32,8 +32,7 @@ Description:
 		camera and microphone capture indicator on this built-in panel,
 		above the planes userspace commits, for every built-in capture
 		device. A desktop that draws its own
-		capture indicator can omit it on such a connector. The file
-		reads "none" on panels where the desktop provides the
-		indicator. An absent file only means the kernel does not cover every built-in
+		capture indicator should not draw it on such a connector. An
+		absent file only means the kernel does not cover every built-in
 		capture device there: it may still draw the indicator for some
 		of them, such as the camera alone.

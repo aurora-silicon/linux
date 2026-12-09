@@ -52,8 +52,6 @@ int dcp_indicator_probe(struct apple_dcp *dcp)
 	INIT_WORK(&ci->resume, dcp_indicator_resume);
 	INIT_WORK(&ci->retry, dcp_indicator_retry);
 
-	if (apple_dcp_capture_uses_desktop_of(dcp->dev->of_node))
-		return 0;
 	if (of_property_read_u32(dcp->dev->of_node, "apple,camera-indicator-surface", &surf))
 		return 0;
 	/* The swap_done hook that confirms the indicator is on the non-H17G presents only. */

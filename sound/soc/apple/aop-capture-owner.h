@@ -2,7 +2,7 @@
 /*
  * Capture privacy ownership attribute for the Apple AOP microphone PCMs.
  *
- * A built-in capture PCM wired to the display advertises its indicator owner.
+ * A built-in capture PCM advertises whether it has a kernel indicator.
  * The desktop can tell when the kernel confirms the indicator before admitting
  * capture. See
  * Documentation/ABI/testing/sysfs-capture-privacy-indicator.
@@ -33,7 +33,7 @@ struct aop_capture_activity {
 	const char *prop;
 	struct device *pcm;
 	bool active;
-	bool desktop_panel;
+	bool no_indicator_route;
 	/* Admitted while the internal panel was off: the desktop's to show. */
 	bool desktop;
 };
@@ -42,7 +42,7 @@ struct aop_capture_activity {
 static struct aop_capture_activity aop_capture_activity[AOP_CAPTURE_ACTIVITY_SLOTS];
 
 /*
- * "none" on a desktop-managed panel or during a capture admitted with the
+ * "none" without an indicator route or during a capture admitted with the
  * internal panel unlit. Otherwise the PCM reports "kernel".
  */
 static ssize_t capture_privacy_indicator_show(struct device *dev,
@@ -54,7 +54,7 @@ static ssize_t capture_privacy_indicator_show(struct device *dev,
 	scoped_guard(mutex, &aop_capture_owner_lock)
 		for (i = 0; i < AOP_CAPTURE_ACTIVITY_SLOTS; i++)
 			if (aop_capture_activity[i].pcm == dev)
-				desktop = aop_capture_activity[i].desktop_panel ||
+				desktop = aop_capture_activity[i].no_indicator_route ||
 					  (aop_capture_activity[i].active &&
 					   aop_capture_activity[i].desktop);
 	return sysfs_emit(buf, desktop ? "none\n" : "kernel\n");
@@ -98,7 +98,7 @@ static void aop_capture_activity_set(struct device *mic, const char *prop, bool 
 			if (slot->mic != mic || strcmp(slot->prop, prop))
 				continue;
 			active_changed = slot->active != active;
-			owner_changed = !slot->desktop_panel &&
+			owner_changed = !slot->no_indicator_route &&
 				((slot->active && slot->desktop) != (active && desktop));
 			slot->active = active;
 			slot->desktop = desktop;
@@ -125,7 +125,12 @@ static int aop_capture_gate(struct device *mic, const char *prop,
 {
 	int ret = apple_dcp_capture_gate_of(mic, prop, kind, on);
 
-	if (on && (ret == APPLE_DCP_CAPTURE_PANEL_OFF || ret == APPLE_DCP_CAPTURE_DESKTOP)) {
+	/* No DCP route. Hold the capture activity until the firmware stops. */
+	if (ret == 1) {
+		aop_capture_activity_set(mic, prop, on, false);
+		return 0;
+	}
+	if (on && ret == APPLE_DCP_CAPTURE_PANEL_OFF) {
 		aop_capture_activity_set(mic, prop, true, true);
 		return 0;
 	}
@@ -171,19 +176,21 @@ static int aop_capture_owner_groups_for(const struct attribute_group *const *cor
 }
 
 /*
- * Before the card is registered: give @pcm's capture device the attribute if
- * the microphone node @dev wires its gate through @prop to a display with a
- * known indicator owner. Returns 0 when there is nothing to advertise.
+ * Before the card is registered, give the capture PCM its owner and activity
+ * attributes. A missing route delegates indication to userspace.
  */
 static int aop_capture_pcm_mark_owner(struct device *dev, struct snd_pcm *pcm,
 				      const char *prop)
 {
 	struct aop_capture_activity *slot;
 	struct device *kdev;
-	bool desktop;
+	bool no_indicator_route;
 	int ret;
 
-	if (!dev || !pcm || !apple_dcp_capture_reports_owner_of(dev->of_node, prop, &desktop))
+	if (!dev || !pcm)
+		return 0;
+	no_indicator_route = !of_property_present(dev->of_node, prop);
+	if (!no_indicator_route && !apple_dcp_capture_owned_of(dev->of_node, prop))
 		return 0;
 	kdev = pcm->streams[SNDRV_PCM_STREAM_CAPTURE].dev;
 	if (!kdev)
@@ -208,7 +215,7 @@ static int aop_capture_pcm_mark_owner(struct device *dev, struct snd_pcm *pcm,
 		.mic = dev,
 		.prop = prop,
 		.pcm = kdev,
-		.desktop_panel = desktop,
+		.no_indicator_route = no_indicator_route,
 	};
 	kdev->groups = aop_capture_owner_groups;
 	return 0;
