@@ -64,6 +64,8 @@ def generated():
         if e:
             syms.add(('drivers/media/platform/apple/isp/isp-drv.h', e))
     paths.add('drivers/accel/ane/ane_fw_platform.c')
+    for r in json.loads((ROOT / 'drivers/accel/ane/ane-h16-preload-facts.json').read_text())['rules']:
+        syms.add(('drivers/accel/ane/ane_h16_boot_data.h', r['rule']))
     for check in ('sleep-dt-check', 'sleep-adt-check'):
         for header, name, *_ in module(check).BINDINGS:
             syms.add((f'drivers/soc/apple/{header}', name))
@@ -107,6 +109,9 @@ RULES = [
     ('ANE code pins and preload windows', 'linux', r'drivers/accel/ane/ane_fw_platform\.c$',
      r'static const u8 (ane_\w+_code_\w+)\[\]',
      'COMPUTED', f'{OWNER}: add the build to ane-fw-facts.json', 'ipsw'),
+    ('ANE H16 preload identity rules', 'linux', r'drivers/accel/ane/ane_h1\d_boot_data\.h$',
+     r'static const struct ane_h1\d_preload_rule (\w+)\s*=',
+     'COMPUTED', f'{OWNER}: H16 preload stage (iBoot-filled ranges zeroed); add the rule to ane-h16-preload-facts.json', 'ipsw'),
     ('ISP firmware interface versions', 'linux', r'drivers/media/platform/apple/isp/isp-drv\.h$',
      r'\b(ISP_FIRMWARE_V_\w+)\b\s*[,=]',
      'COMPUTED', f'{OWNER}: add the release to isp-fw-facts.json (its camera driver\'s set-file-load size)', 'ipsw'),

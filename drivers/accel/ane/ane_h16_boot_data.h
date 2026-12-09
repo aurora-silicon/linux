@@ -542,8 +542,37 @@ static const struct ane_h16_preload_rule ane_h16_preload_26b123_j713 = {
 	},
 };
 
+/*
+ * The M4 (T8132) 27.2 (26B123; 26B131 ships the same image) preload, computed
+ * from the restore image's h16_ane_fw_leto_j7x: the bootloader fills the TEXT
+ * environment sections (ce_env and text_env), every patchbay record value and
+ * the tunables section, so those are zeroed and one digest names the build on
+ * every T8132 board. On two J713 boots the live preload normalizes to it.
+ */
+static const struct ane_h16_preload_rule ane_h16_preload_26b123_t8132 = {
+	.patchbay_start = 0x5a08,
+	.patchbay_end = 0x5c69,
+	.text_zero_start = 0xb5000,
+	.text_zero_end = 0xb9020,
+	.zero_start = 0x17c70,
+	.zero_end = 0x18310,
+	.text_size = 0xbc000,
+	.data_size = 0x2b0000,
+	.digest = {
+		0x78, 0x45, 0x1b, 0xa0, 0x2a, 0x17, 0x02, 0x69,
+		0x40, 0xad, 0x39, 0x34, 0x42, 0x1a, 0x47, 0xe0,
+		0x35, 0xfd, 0x41, 0xd8, 0x39, 0xbe, 0x38, 0x25,
+		0xd8, 0xf0, 0xd8, 0x5e, 0xd6, 0xb6, 0xc4, 0x33,
+	},
+};
+
 /* The 27.2 builds; their preload is not the size of the 25G83 one. */
 static const struct ane_h16_profile ane_t8132_profiles_26b123[] __maybe_unused = {
+	{
+		.identity = "H16 T8132 27.2 26B123 (iBoot-filled ranges zeroed)",
+		.preload = &ane_h16_preload_26b123_t8132,
+		.build = &ane_h16_build_t8132_25g83,
+	},
 	{
 		.identity = "H16 T8132 27.2 26B123 J713",
 		.preload = &ane_h16_preload_26b123_j713,
@@ -599,12 +628,40 @@ static const struct ane_h16_preload_rule ane_h16_preload_26b123_j616s = {
 	},
 };
 
+/*
+ * The M4 Pro and M4 Max (T6040, T6041) 27.2 (26B123; 26B131 ships the same
+ * image) preload, computed from the restore image's t604x_ane_fw_aether_brvx
+ * the same way as the T8132 rule: environment sections, patchbay values and
+ * tunables zeroed, so one digest names the build on every board. The
+ * per-board 27.2 rules below stay until each board has booted on this one.
+ */
+static const struct ane_h16_preload_rule ane_h16_preload_26b123_t604x = {
+	.patchbay_start = 0x5a18,
+	.patchbay_end = 0x5c79,
+	.text_zero_start = 0xb9040,
+	.text_zero_end = 0xbd060,
+	.zero_start = 0x17c80,
+	.zero_end = 0x18320,
+	.digest = {
+		0xc7, 0x38, 0xfd, 0x71, 0xcf, 0x2e, 0x66, 0x24,
+		0xdc, 0x99, 0x25, 0xa4, 0xce, 0x5c, 0xc8, 0x56,
+		0x7f, 0x12, 0xd0, 0x00, 0x4d, 0x37, 0x47, 0x13,
+		0x77, 0x0d, 0xd6, 0x49, 0x97, 0x5d, 0xe2, 0x0f,
+	},
+};
+
 /* Every supported H16 firmware build, matched against the live preload. */
 static const struct ane_h16_profile ane_h16_profiles[] __maybe_unused = {
 	{
 		.identity = "H16 27.0 26A428",
 		.preload = &ane_h16_preload_26a428,
 		.build = &ane_h16_build_26a428,
+	},
+	{
+		.identity = "H16 27.2 26B123 (iBoot-filled ranges zeroed)",
+		.preload = &ane_h16_preload_26b123_t604x,
+		.build = &ane_h16_build_26a428,
+		.require_dart_unlocked = true,
 	},
 	{
 		.identity = "H16 27.2 26B123",
