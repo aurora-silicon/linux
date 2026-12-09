@@ -57,6 +57,8 @@
 			device_type = "pci";
 			reg = <0x1000 0x0 0x0 0x0 0x0>;
 			bus-range = <2 2>;
+			/* The reader's (ADT expected-link-speed); the bridge says Gen1 */
+			max-link-speed = <2>;
 			#address-cells = <3>;
 			#size-cells = <2>;
 			ranges;
