@@ -296,7 +296,7 @@
 &aop {
 	aop_audio: audio {
 		compatible = "apple,t8142-aop-audio", "apple,t8152-aop-audio";
-		/* The microphone card's name: AppleJ813HPAI. */
+		/* The microphone card's id: AppleJ813Mic. */
 		apple,chassis-name = "J813";
 		apple,machine-kind = "MacBook Air";
 		apple,speaker-amps = <4>;
