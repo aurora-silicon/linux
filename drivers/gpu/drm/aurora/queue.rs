@@ -5656,7 +5656,11 @@ impl Queue {
                 self.fw.release_killed_sched_page(sr.ta_qid);
                 self.fw.release_killed_sched_page(sr.fs_qid);
             }
-            if !sr.is_m5 || (sr.m5_installed && !sr.needs_reconfig) {
+            /* The common 26A428 interface configures the pair with its kicks (`kick_core`). */
+            if !sr.is_m5
+                || crate::chip::m5_board().common26
+                || (sr.m5_installed && !sr.needs_reconfig)
+            {
                 return Ok(Install::Ready);
             }
             let mut room = self
@@ -7911,6 +7915,18 @@ impl Queue {
                         let (wn_word, wn_idx) = (wn_held.word, wn_held.idx);
                         render_wn[rend_pair].open = Some(wn_held);
                         let emit_cfg = !is_m5 && (is_first || sr.needs_reconfig);
+                        /* The common 26A428 interface sends both configurations with every kick,
+                         * never one alone (stock g17/queue/render.rs:1207-1212, 1340-1347). They
+                         * carry the install, the completion seed and the identity updates only
+                         * when the pair is installed or configured again, where the M5 Pro
+                         * publishes its configuration-only pair (`install_m5_render`). G17P's
+                         * configurations carry them all. */
+                        let (cfg_install, cfg_update) = if common26 {
+                            (!sr.m5_installed, !sr.m5_installed || sr.needs_reconfig)
+                        } else {
+                            (is_first, true)
+                        };
+                        sr.m5_installed |= common26;
                         sr.needs_reconfig = false;
                         let (prev_ts, kick_ts) = self.fw.qid_next_ts(sr.ta_qid);
                         let _ = self.fw.qid_next_ts(sr.fs_qid);
@@ -8196,14 +8212,17 @@ impl Queue {
                             /* As for compute: ordered by the publish below. */
                             core::ptr::write_bytes(rbase.add(SKSM_REC_TS_OFF), 0, 0x20);
                             shim::clean_range_nodsb(rbase.add(SKSM_REC_TS_OFF), 0x20);
-                            if emit_cfg {
+                            if emit_cfg || common26 {
                                 let ta_cfg = core::slice::from_raw_parts_mut(rbase, 0xc0);
+                                /* The tiling configuration names its fragment queue at +0x82, as
+                                 * macOS 27.0's does on the J813 (stock g17/queue/render.rs:
+                                 * 1305-1318); the M5 Pro's names the parameter buffer slot. */
                                 cmd::encode_sksm_queue_config(
                                     ta_cfg,
                                     sr.ta_kick_gva,
                                     sr.ta_kick_ring.gpu_va,
                                     sr.ta_qid,
-                                    is_first,
+                                    cfg_install,
                                     prio,
                                     0,
                                     policy,
@@ -8213,14 +8232,14 @@ impl Queue {
                                     sr.fl_slot,
                                     scheduler_va,
                                     qos_slot,
-                                    true,
+                                    cfg_update,
                                     sr.owner_pid,
                                     pb_va,
                                     sr.pb_token,
                                     sr.pb_slot,
-                                    if is_m5 { sr.pb_slot } else { sr.fs_qid },
-                                    Some(prev_seed),
-                                    true,
+                                    sr.fs_qid,
+                                    cfg_update.then_some(prev_seed),
+                                    cfg_update,
                                 );
                                 let fs_cfg =
                                     core::slice::from_raw_parts_mut(rbase.add(0x100), 0xc0);
@@ -8229,7 +8248,7 @@ impl Queue {
                                     sr.fs_kick_gva,
                                     sr.fs_kick_ring.gpu_va,
                                     sr.fs_qid,
-                                    is_first,
+                                    cfg_install,
                                     prio,
                                     1,
                                     policy,
@@ -8239,17 +8258,20 @@ impl Queue {
                                     sr.fl_slot,
                                     scheduler_va,
                                     qos_slot,
-                                    true,
+                                    cfg_update,
                                     sr.owner_pid,
                                     0,
                                     u64::MAX,
                                     u32::MAX,
                                     u32::MAX,
-                                    Some(prev_seed),
-                                    true,
+                                    cfg_update.then_some(prev_seed),
+                                    cfg_update,
                                 );
                             }
-                            if is_m5 {
+                            /* The M5 Pro's current-kick notification; the G17P's KickAnnounce, which
+                             * the common 26A428 interface takes too (stock `Lane::new`,
+                             * g17/queue/render/publication.rs:66-158). */
+                            if is_m5 && !common26 {
                                 let ta_n = core::slice::from_raw_parts_mut(rbase.add(0x200), 0x40);
                                 let fs_n = core::slice::from_raw_parts_mut(rbase.add(0x300), 0x40);
                                 cmd::encode_sksm_kick_predecessor(ta_n, sr.ta_qid, kick_ts);
@@ -8610,9 +8632,14 @@ impl Queue {
 
                             /* The host port is configured at the pair's first kick of a class. The
                              * G17D firmware takes no host-only render kicks (stock initdata.rs:3079
-                             * `host_only_render_kicks: false`). */
+                             * `host_only_render_kicks: false`). The common 26A428 interface takes no
+                             * host-port writes at all: its firmware reads the pair's kicks from the
+                             * item rings alone (stock regs.rs:715-790, g17/queue/render.rs:
+                             * 1209-1211). */
                             let configure = sr.registered != Some(prio);
-                            let host_only_done = if m5_pair_busy && !configure && !g17d {
+                            let host_only_done = if common26 {
+                                false
+                            } else if m5_pair_busy && !configure && !g17d {
                                 // SAFETY: `fs_support.cpu` & `ta_support.cpu` + `SKSM_SUPPORT_STAMP_OFF` are valid cells.
                                 let (fs_sp, ta_sp) = unsafe {
                                     (
@@ -8643,11 +8670,24 @@ impl Queue {
                             if host_only_done {
                                 self.fw.note_m5_submission_history(2);
                             } else {
+                                /* On the common 26A428 interface each ring takes the configuration,
+                                 * the descriptor and the KickAnnounce, as macOS 27.0 publishes them
+                                 * on the J813 (stock `Lane::new`,
+                                 * g17/queue/render/publication.rs:66-127). */
+                                if common26 {
+                                    sr.append_ta_item(ta_cfg_va);
+                                    sr.append_ta_item(ta_desc_fw_va);
+                                    sr.append_fs_item(fs_cfg_va);
+                                    sr.append_fs_item(fs_desc_fw_va);
+                                }
                                 sr.append_ta_item(ta_ann_va);
                                 sr.append_fs_item(fs_ann_va);
                                 sr.publish_item_prods();
                                 sr.ta_rec_item_end[rec_slot] = Some(sr.ta_item_prod);
                                 sr.fs_rec_item_end[rec_slot] = Some(sr.fs_item_prod);
+                                /* First on its ring: the pair's first kick of this class, which on
+                                 * the M5 Pro is its configuration-only publication. */
+                                let ring = 1u8 << prio;
                                 self.fw.submit_sksm_work_pair_m5(
                                     sk_room,
                                     sr.fs_qva,
@@ -8656,11 +8696,18 @@ impl Queue {
                                     sr.ta_qva,
                                     sr.ta_qid,
                                     sr.ta_item_prod as u16,
-                                    false,
+                                    common26 && sr.started & ring == 0,
                                 );
+                                sr.started |= ring;
                                 self.fw.note_m5_submission_history(2);
+                                /* The M5 Pro rings the compute pipe its outer slots are on; the
+                                 * common 26A428 interface rings pipe 0 (stock
+                                 * `render_doorbell_message`, g17/runtime/render.rs:953-969). */
                                 self.fw.published_or_lost(
-                                    self.fw.ring_sksm_mailbox_doorbell(2, prio),
+                                    self.fw.ring_sksm_mailbox_doorbell(
+                                        if common26 { 0 } else { 2 },
+                                        prio,
+                                    ),
                                     "render doorbell refused",
                                 );
                             }

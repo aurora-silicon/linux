@@ -7415,6 +7415,68 @@ mod tests {
         assert_eq!(fnv([&kicks[0], &kicks[1]]), 0x1216_1381_110a_0cb2);
     }
 
+    /// The common 26A428 GPU's per-kick render records are stock's, word for word: each digest is
+    /// that of stock's own TA and fragment QueueConfig (`m5::queue::config` with no parameter
+    /// manager) and KickAnnounce (g17/queue/render.rs:1250-1347,
+    /// g17/queue/render/publication.rs:66-158) for a pair's first kick, a steady kick and a kick
+    /// that configures it again, with the arguments `kick_core` gives them.
+    #[test]
+    fn test_common26_render_records_match_stock() {
+        for (install, update, expected) in [
+            (true, true, 0xe565_b9f0_0aa3_00ffu64),
+            (false, false, 0x636a_cc55_e33c_f1bb),
+            (false, true, 0xdf12_d75a_0ba7_c5f7),
+        ] {
+            let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+            let mut fnv = |bytes: &[u8]| {
+                for &byte in bytes {
+                    digest = (digest ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+                }
+            };
+            for (stage, (pb_va, pb_token, pb_slot, fragment_qid)) in [
+                (0xffff_fe00_2500_0000u64, 0x55u64, 3u32, 1u32),
+                (0, u64::MAX, u32::MAX, u32::MAX),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let stage = stage as u32;
+                let mut cfg = [0u8; 0xc0];
+                cmd::encode_sksm_queue_config(
+                    &mut cfg,
+                    0x10_0c00_0000 + u64::from(stage) * 0x4_0000,
+                    0xffff_fe00_2c00_0000 + u64::from(stage) * 0x4_0000,
+                    stage,
+                    install,
+                    2,
+                    stage as u16,
+                    0x11,
+                    8,
+                    0xffff_fe00_2300_0000,
+                    7,
+                    4,
+                    0xffff_fe00_2d00_0000,
+                    5,
+                    update,
+                    4242,
+                    pb_va,
+                    pb_token,
+                    pb_slot,
+                    fragment_qid,
+                    update.then_some(0x2344 | (0x44 << 40)),
+                    update,
+                );
+                fnv(&cfg);
+            }
+            for stage in 0..2 {
+                let mut announce = [0u8; 0x40];
+                cmd::encode_sksm_kick_announce(&mut announce, stage, 2, stage, 0x2345);
+                fnv(ok!(announce.get(..0x18)));
+            }
+            assert_eq!(digest, expected);
+        }
+    }
+
     /// The common 26A428 GPU's tiling kick waits for the last fragment kick of another pair, as
     /// stock's `CrossPairOrder::All` does (g17/queue/render.rs:941-968, 4475-4490).
     #[test]
