@@ -134,8 +134,9 @@ impl Vm {
     }
 
     /// Commits in ioctl order under a single exec lock, deferring TLB invalidations
-    /// across the batch. Quarantine may defer an all-unmap batch, but can never allow
-    /// a map to replace a mapping still owned by failed work.
+    /// across the batch only when it consists entirely of unmaps. Quarantine may defer
+    /// an all-unmap batch, but can never allow a map to replace a mapping still owned
+    /// by failed work.
     pub(crate) fn commit_prepared_user_bind_batch(
         &self,
         batch: &mut PreparedUserBindBatch<'_>,
@@ -164,7 +165,15 @@ impl Vm {
         // `u64::MAX` (`writers >= 1`) until `flush_deferred_tlbi()` completes,
         // without changing epoch-bump semantics for pure map additions.
         let batch_mutation = inner.unique_gpuvm.data().mapping_addition();
-        inner.unique_gpuvm.data().deferred_tlbi = Some(KVec::new());
+        // A MAP can replace a whole VA or punch a hole in it. Complete the
+        // invalidation of the old leaves before its map callback installs new ones.
+        if batch
+            .ops
+            .iter()
+            .all(|op| matches!(op, PreparedUserBindOp::Unmap(_)))
+        {
+            inner.unique_gpuvm.data().deferred_tlbi = Some(KVec::new());
+        }
 
         let batch_result = (|| {
             for op in batch.ops.iter_mut() {
