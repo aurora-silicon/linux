@@ -8146,12 +8146,14 @@ void apple_dart_sleep_restore_lost(struct device *dev, bool lost)
 	if (lost) {
 		apple_dart_sleep_write_kept(dart, &dart->sleep_restore);
 		for (sid = 0; sid < dart->num_streams; sid++) {
-			if (!dart->save_tcr[sid] && !dart->save_ttbr[sid][0])
+			const u32 *ttbr = dart->save_ttbr[sid];
+
+			if (!dart->save_tcr[sid] &&
+			    !memchr_inv(ttbr, 0, dart->hw->ttbr_count * sizeof(*ttbr)))
 				continue;
-			apple_dart_writel(dart, dart->save_tcr[sid], DART_TCR(dart, sid));
 			for (idx = 0; idx < dart->hw->ttbr_count; idx++)
-				apple_dart_writel(dart, dart->save_ttbr[sid][idx],
-						  DART_TTBR(dart, sid, idx));
+				apple_dart_writel(dart, ttbr[idx], DART_TTBR(dart, sid, idx));
+			apple_dart_writel(dart, dart->save_tcr[sid], DART_TCR(dart, sid));
 		}
 	}
 	if (lost || dart->sleep_gated) {
