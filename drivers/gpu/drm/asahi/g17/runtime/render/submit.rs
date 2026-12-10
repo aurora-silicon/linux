@@ -410,7 +410,7 @@ impl Backend {
     /// the caller may retry immediately; publishing a firmware release without
     /// freeing anything returns `false` and wakes the event worker so the
     /// caller waits for consumption instead of spinning.
-    fn reclaim_render_capacity(&self) -> Result<bool> {
+    pub(super) fn reclaim_render_capacity(&self) -> Result<bool> {
         let mut deferred = DeferredBatch::reclaim()?;
         // Idle pools go back only while the shared window is short.
         let pools = self.lower_window_short(self.render_lower_span());

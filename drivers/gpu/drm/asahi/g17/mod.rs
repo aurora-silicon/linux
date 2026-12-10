@@ -3365,6 +3365,11 @@ impl gpu::Gpu for Gpu {
         true
     }
 
+    // get_params() reports DRM_ASAHI_FEATURE_SPARSE_TILES on every G17 variant.
+    fn sparse_tiles(&self) -> bool {
+        true
+    }
+
     /// The G17 firmware takes no fault_control. Its own fault mode gives soft faults: a shader
     /// load of an unmapped client address returns zero and a store or atomic to one is dropped,
     /// with no fault reported (measured on the M4 Pro, firmware 25G83). The driver gives every

@@ -38,6 +38,8 @@ private_rw = 0x00c0000000000c8b
 source = r'''
 #![allow(dead_code, unused_imports, private_interfaces)]
 extern crate self as kernel;
+#[path = "__ROOT__/../rt_scs.rs"]
+mod rt_scs;
 #[derive(Copy,Clone,Debug,Eq,PartialEq)] pub struct Error(i32);
 pub const EINVAL:Error=Error(22); pub const EAGAIN:Error=Error(11); pub const E2BIG:Error=Error(7);
 pub const EBUSY:Error=Error(16); pub const EOVERFLOW:Error=Error(75); pub const EIO:Error=Error(5);

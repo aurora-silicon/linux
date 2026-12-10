@@ -140,15 +140,40 @@ pub(crate) fn held_sg_table<'a>(
     mapped_sg_table(gem, dev)
 }
 
+/// Whether `gem` is a PRIME dma-buf import whose backing belongs to an external exporter.
+///
+/// Matches C `drm_gem_is_imported()` (`obj->import_attach != NULL`): `import_attach` is
+/// initialized before publication and never changes while the object lives.
+pub(crate) fn is_imported(gem: &Object) -> bool {
+    // SAFETY: `gem` keeps the `struct drm_gem_object` alive; `import_attach` is immutable
+    // after publication (see `shmem::Object::sg_table()`).
+    !unsafe { (*gem.as_raw()).import_attach }.is_null()
+}
+
+/// Whether `gem` may be bound with `DRM_ASAHI_BIND_CACHED`.
+///
+/// GPU-cached user mappings (`AP_GPU + MEMATTR_CACHED`) are not coherent with later CPU writes,
+/// which the UAPI forbids while the BO is bound. Refuse user-memory objects
+/// (`DRM_IOCTL_ASAHI_GEM_USERPTR` / external backing) and PRIME dma-buf imports
+/// (`import_attach != NULL`): their pages belong to the caller's address space or an external
+/// exporter, so the driver cannot control their ownership or CPU writes.
+pub(crate) fn allows_cached_user_bind(gem: &Object) -> bool {
+    !gem.is_user_memory() && !gem.is_external() && !is_imported(gem)
+}
+
 /// Takes the SG table of `gem` for a user VM binding with `prot`, as [`held_sg_table`].
 ///
 /// A read-only user-memory object takes only GPU read-only bindings (`EACCES` otherwise): its
-/// pages may be another file's page cache, which the caller may not write.
+/// pages may be another file's page cache, which the caller may not write. GPU-cached user
+/// bindings are refused for user-memory and PRIME-imported objects (`EINVAL`).
 pub(crate) fn held_user_sg_table<'a>(
     gem: &'a Object,
     dev: &'a kernel::device::Device<kernel::device::Bound>,
     prot: mmu::Prot,
 ) -> Result<shmem::SGTable<'a, AsahiObject>> {
+    if prot.is_gpu_cached() && !allows_cached_user_bind(gem) {
+        return Err(EINVAL);
+    }
     // A BIND_CACHED read-only prot differs only in memattr: compare the
     // permission shape, not the whole leaf encoding.
     if gem.user_memory.as_ref().is_some_and(|user| !user.writable)

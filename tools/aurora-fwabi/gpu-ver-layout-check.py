@@ -1,26 +1,32 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Check the per-version (#[ver]) fields of the classic GPU firmware structs against the kext facts.
+"""Check the per-version (#[ver]) fields of the classic GPU firmware structs against the firmware facts.
 
 The classic asahi driver (drivers/gpu/drm/asahi/fw/) defines each firmware struct once, with
 #[ver(...)] conditions on the fields that exist only for some GPU generations (G) and firmware
 versions (V). rust/macros/versions.rs lists the order of both and the (G, V) combinations the
 driver instantiates. drivers/gpu/drm/asahi/gpu-ver-fields.json gives, for each combination and
-each covered struct, the offsets and widths of every load and store the macOS kext of that
-firmware (kernelcache of the release's restore image) makes to the object.
+each covered struct, the offsets and widths of every load and store made to the object by the
+macOS side of that firmware release: the AGX kext of the release's restore-image kernelcache
+(objects it builds or resets) or the ARM GPU firmware of the same restore image (objects it reads,
+e.g. each microsequence op through the interpreter's op pointer).
 
 For each struct in STRUCTS this check computes its layout per combination from the Rust
-definition (repr(C), the packed(1) pointer and U64 types, Pad<N>, Array<N, T>, [T; N], nested and
-tuple structs, repr(u32) enums) and proves:
+definition (repr(C), the packed(1) pointer and U32/U64 types, Pad<N>, Array<N, T> with literal,
+const or constant-expression N, [T; N], nested and tuple structs, repr(u32) enums; op headers are
+u32; a struct name resolves in its own file first) and proves:
 
   FIT       every access lands on the start of a field of that combination's layout and is no
-            wider than the field, or covers whole consecutive fields exactly (a paired store);
-  GATES     every #[ver] field of the struct is either needed by the facts (in some combination,
-            flipping its condition makes an access miss) or listed in UNEVIDENCED with its
-            reason; a listed field that the facts need fails (move it out of the list).
+            wider than the field, or covers whole consecutive fields exactly (a paired access), or
+            lies inside one opaque byte array, or reads the high word of an 8-byte field; an access
+            that starts inside a field listed in UNMATCHED (with the reason) may miss, and is then
+            not used as evidence;
+  GATES     every #[ver] field of the struct and of the structs embedded in it is either needed by
+            the facts (in some combination, flipping its condition makes an access miss) or listed
+            in UNEVIDENCED with its reason; a listed field that the facts need fails.
 
-BINDINGS are the source files whose every #[ver] is a field gate of a struct in STRUCTS: their
-inventory row (`#[ver(`) is proven by this check.
+BINDINGS are the source files whose every #[ver] is a field gate of a struct in STRUCTS or of a
+struct embedded in one: their inventory row (`#[ver(`) is proven by this check.
 
 Usage: tools/aurora-fwabi/gpu-ver-layout-check.py [--facts JSON] [--root DIR]
 """
@@ -34,18 +40,49 @@ ROOT = Path(__file__).resolve().parents[2]
 FACTS = 'drivers/gpu/drm/asahi/gpu-ver-fields.json'
 FW = 'drivers/gpu/drm/asahi/fw'
 MACRO = 'rust/macros/versions.rs'
+# Driver files outside fw/ that define types the firmware structs embed (EventValue).
+EXTRA = ['drivers/gpu/drm/asahi/event.rs']
 
-# Covered struct -> its source under drivers/gpu/drm/asahi.
+# Covered object (facts key: `module::Struct`, or the bare struct name in its own module) -> its
+# source under drivers/gpu/drm/asahi.
 STRUCTS = {
     'QueueInfo': 'fw/workqueue.rs',
+    'microseq::Timestamp': 'fw/microseq.rs',
+    'microseq::StartVertex': 'fw/microseq.rs',
+    'microseq::FinalizeVertex': 'fw/microseq.rs',
+    'microseq::StartFragment': 'fw/microseq.rs',
+    'microseq::FinalizeFragment': 'fw/microseq.rs',
+    'microseq::StartCompute': 'fw/microseq.rs',
+    'microseq::FinalizeCompute': 'fw/microseq.rs',
 }
-# Gated fields no kext access needs, with the reason: struct -> {field: reason}.
+# Gated fields no access needs, with the reason: struct -> {field: reason}.
 UNEVIDENCED = {
     'QueueInfo': {
         'unk_b0': 'last field: it changes only the struct size, and the kext neither touches it nor '
                   'sizes the object by itself (the clear covers the whole channel block)',
     },
+    'FinalizeCompute': {
+        'unk_79': 'last field (V >= V13_0B4): it changes only the op size; no firmware access '
+                  'lies in it',
+    },
 }
+# Accesses that do not fit the Rust split of a region, with the reason (they are not evidence):
+# object -> {field: reason}. A listed field excuses the accesses that start inside it and do not fit
+# (in any combination); accesses there that fit stay evidence. A listed field must excuse one.
+UNMATCHED = {
+    'microseq::FinalizeVertex': {
+        f: 'the firmware loads the 32 bytes at 0x4c..0x6c as four 8-byte words (0x4c, 0x54, 0x5c, '
+           '0x64); Rust splits 0x48..0x6c into U64 and u32 fields on other boundaries (the last word, '
+           '0x64, happens to cover unk_64 and unk_68 and is kept)'
+        for f in ('unk_48', 'unk_54', 'unk_58')
+    },
+    'microseq::FinalizeCompute': {
+        'has_attachments': 'the firmware loads 8 bytes at 0x5d and at 0x65 (V >= V13_0B4); Rust declares '
+                           'has_attachments as u32 at 0x5c, so 0x5d straddles it (0x65 lies inside the '
+                           'opaque unk_64 array and is kept)',
+    },
+}
+
 
 PRIM = {'u8': (1, 1), 'i8': (1, 1), 'u16': (2, 2), 'i16': (2, 2), 'u32': (4, 4), 'i32': (4, 4),
         'F32': (4, 4), 'u64': (8, 8), 'i64': (8, 8), 'bool': (1, 1), 'usize': (8, 8),
@@ -69,12 +106,18 @@ def agx_versions(root):
     return lists[0], lists[1], combos
 
 
+def split_key(key, path):
+    """(module, struct name) of a STRUCTS key."""
+    mod, _, name = key.rpartition('::')
+    return (mod or Path(path).stem), name
+
+
 class Model:
-    """Struct layouts of the classic firmware sources for one (G, V)."""
+    """Struct layouts of the classic firmware sources for one module (its own file first)."""
 
     def __init__(self, text, gens, vers):
         self.gens, self.vers = gens, vers
-        self.structs, self.enums = {}, set()
+        self.structs, self.consts = {}, {}
         for m in re.finditer(r'((?:#\[[^\]]*\]\s*)*)pub\(crate\)\s+struct\s+(\w+)(?:<[^>{]*>)?\s*\{(.*?)\n\s*\}',
                              text, re.S):
             attrs, name, body = m.groups()
@@ -98,8 +141,10 @@ class Model:
             self.structs.setdefault(name, ([(f'{i}', t, None) for i, t in enumerate(tys)],
                                            'repr(C, packed' in attrs))
         self.enums = set(re.findall(r'#\[repr\(u32\)\]\s*(?:#\[[^\]]*\]\s*)*pub\(crate\)\s+enum\s+(\w+)', text))
+        for m in re.finditer(r'\bconst\s+(\w+)\s*:\s*usize\s*=\s*(0x[0-9a-fA-F]+|\d+)\s*;', text):
+            self.consts.setdefault(m[1], int(m[2], 0))
 
-    def holds(self, cond, g, v, flip=None):
+    def holds(self, cond, g, v):
         if cond is None:
             return True
         e = re.sub(r'\bV\s*(>=|<=|<|>|==|!=)\s*(V\w+)',
@@ -109,9 +154,20 @@ class Model:
         assert re.fullmatch(r'[\d\s<>=!&|()]+', e), f'condition not understood: {cond}'
         return eval(e.replace('&&', ' and ').replace('||', ' or '))
 
+    def count(self, n):
+        """Array length: a literal, a usize const, or a constant expression of literals."""
+        n = n.strip()
+        if n in self.consts:
+            return self.consts[n]
+        e = n.strip('{} ')
+        assert re.fullmatch(r'[0-9a-fA-Fx+*\- ()]+', e), f'array length not understood: {n}'
+        return eval(e, {'__builtins__': {}})
+
     @staticmethod
     def norm(t):
         t = t.strip()
+        if re.fullmatch(r'op::\w+', t):
+            return 'u32'           # microseq op header: struct Name(OpHeader), OpHeader(u32)
         for _ in range(3):
             t = re.sub(r"<'\w+>$", '', t)
             t = re.sub(r'::ver$', '', t)
@@ -124,20 +180,24 @@ class Model:
         return t
 
     def layout(self, t, g, v, flip=None, pre=''):
-        """(size, align, [(offset, size, path)]) of type t; flip = (struct, field) negates that field's gate."""
+        """(size, align, [(offset, size, path, opaque)]) of type t; flip = (struct, field) negates that
+        field's gate. opaque marks a byte array (one leaf for the whole array)."""
         t = self.norm(t)
         if t in PRIM:
-            return PRIM[t][0], PRIM[t][1], [(0, PRIM[t][0], pre)]
+            return PRIM[t][0], PRIM[t][1], [(0, PRIM[t][0], pre, False)]
         if t in self.enums:
-            return 4, 4, [(0, 4, pre)]
-        m = re.fullmatch(r'Pad<(\w+)>', t)
+            return 4, 4, [(0, 4, pre, False)]
+        m = re.fullmatch(r'Pad<(.+)>', t)
         if m:
-            return int(m[1], 0), 1, []
-        m = re.fullmatch(r'Array<(\w+),\s*(.+)>', t) or re.fullmatch(r'\[(.+);\s*(\w+)\]', t)
+            return self.count(m[1]), 1, []
+        m = re.fullmatch(r'Array<([^,]+),\s*(.+)>', t) or re.fullmatch(r'\[(.+);\s*([^;]+)\]', t)
         if m:
-            n, et = (int(m[1], 0), m[2]) if t.startswith('Array') else (int(m[2], 0), m[1])
+            n, et = (self.count(m[1]), m[2]) if t.startswith('Array') else (self.count(m[2]), m[1])
+            if self.norm(et) in ('u8', 'i8'):
+                return n, 1, [(0, n, pre, True)]
             sz, al, leaves = self.layout(et, g, v, flip, pre + '[0]')
-            return sz * n, al, leaves
+            return sz * n, al, [(k * sz + o, s, re.sub(r'\[0\]', f'[{k}]', p, count=1) if k else p, q)
+                                for k in range(n) for o, s, p, q in leaves]
         assert t in self.structs, f'type not understood: {t}'
         fields, packed = self.structs[t]
         off, align, out = 0, 1, []
@@ -150,16 +210,49 @@ class Model:
             sz, al, leaves = self.layout(ft, g, v, flip, f'{pre}.{name}' if pre else name)
             al = 1 if packed else al
             off = -(-off // al) * al
-            out += [(off + o, s, p) for o, s, p in leaves]
+            out += [(off + o, s, p, q) for o, s, p, q in leaves]
             off += sz
             align = max(align, al)
         return -(-off // align) * align, align, out
 
+    def embedded(self, t, seen=None):
+        """Struct names embedded by value in t (t included)."""
+        seen = set() if seen is None else seen
+        t = self.norm(t)
+        m = re.fullmatch(r'Array<[^,]+,\s*(.+)>', t) or re.fullmatch(r'\[(.+);\s*[^;]+\]', t)
+        if m:
+            return self.embedded(m[1], seen)
+        if t in self.structs and t not in seen:
+            seen.add(t)
+            for _, ft, _ in self.structs[t][0]:
+                self.embedded(ft, seen)
+        return seen
+
+
+def models(root, gens, vers):
+    """module -> Model, with that module's file first so its own definitions win."""
+    files = sorted((root / FW).glob('*.rs'))
+    extra = '\n'.join((root / p).read_text() for p in EXTRA if (root / p).exists())
+    cache = {}
+
+    def get(mod):
+        if mod not in cache:
+            own = [p for p in files if p.stem == mod]
+            text = '\n'.join(p.read_text() for p in own + [p for p in files if p.stem != mod])
+            cache[mod] = Model(text + '\n' + extra, gens, vers)
+        return cache[mod]
+    return get
+
 
 def fits(leaves, off, width):
-    """An access fits when it starts a field and is no wider, or covers whole consecutive fields exactly."""
+    """An access fits when it starts a field and is no wider, or covers whole consecutive fields
+    exactly, or lies inside one opaque byte array, or is the high word of an 8-byte field."""
     starts = {}
-    for o, s, _ in leaves:
+    for o, s, _, q in leaves:
+        if q and o <= off and off + width <= o + s:
+            return True
+        if s == 8 and width == 4 and off == o + 4:
+            return True
         starts.setdefault(o, s)
     if off not in starts:
         return False
@@ -176,54 +269,85 @@ def fits(leaves, off, width):
 def check(root, facts):
     """(errors, accesses checked, gates proven)."""
     gens, vers, combos = agx_versions(root)
-    text = '\n'.join(p.read_text() for p in sorted((root / FW).glob('*.rs')))
-    model = Model(text, gens, vers)
+    model_of = models(root, gens, vers)
     errs, n, proven = [], 0, 0
     names = [f"{c['gen']} {c['version']}" for c in facts['combos']]
     missing = [f'{g} {v}' for g, v in combos if f'{g} {v}' not in names]
     if missing:
         errs.append(f'facts lack the instantiated combinations {", ".join(missing)}')
-    for struct in STRUCTS:
-        obj = facts['objects'].get(struct)
+    gates = {}                      # (module, struct, field) -> needed by some object's facts
+    for key, path in STRUCTS.items():
+        obj = facts['objects'].get(key)
         if obj is None:
-            errs.append(f'{struct}: not in the facts')
+            errs.append(f'{key}: not in the facts')
             continue
-        gated = [f for f, _, c in model.structs[struct][0] if c]
+        mod, struct = split_key(key, path)
+        model = model_of(mod)
+        listed = UNMATCHED.get(key, {})
+
+        def holder(leaves, off):
+            return next((p for o, s, p, _ in leaves if o <= off < o + s), None)
+
+        def unmatched(g, v):
+            _, _, leaves = model.layout(struct, g, v)
+            return [a for a in obj.get(f'{g} {v}', {}).get('access', [])
+                    if holder(leaves, int(a[0], 16)) in listed and not fits(leaves, int(a[0], 16), a[1])]
+
+        def accesses(g, v):
+            skip = unmatched(g, v)
+            return [a for a in obj.get(f'{g} {v}', {}).get('access', []) if a not in skip]
 
         def misses(flip=None):
             bad = []
             for g, v in combos:
-                acc = obj.get(f'{g} {v}', {}).get('access', [])
                 _, _, leaves = model.layout(struct, g, v, flip)
-                bad += [(g, v, a) for a in acc if not fits(leaves, int(a[0], 16), a[1])]
+                bad += [(g, v, a) for a in accesses(g, v) if not fits(leaves, int(a[0], 16), a[1])]
             return bad
         for g, v, (o, w, kind) in misses():
-            errs.append(f'{struct} ({g} {v}): {kind} {o} width {w} is not a field of the layout')
-        n += sum(len(obj.get(f'{g} {v}', {}).get('access', [])) for g, v in combos)
-        listed = UNEVIDENCED.get(struct, {})
-        for f in gated:
-            needed = bool(misses((struct, f)))
-            if needed and f in listed:
-                errs.append(f'{struct}.{f} is listed as unevidenced, but the facts need its gate')
-            elif not needed and f not in listed:
-                errs.append(f'{struct}.{f}: no access needs its #[ver] gate (list it in UNEVIDENCED with a reason)')
-            proven += needed
+            errs.append(f'{key} ({g} {v}): {kind} {o} width {w} is not a field of the layout')
+        seen = set()
+        for g, v in combos:
+            _, _, leaves = model.layout(struct, g, v)
+            seen |= {holder(leaves, int(o, 16)) for o, w, kind in unmatched(g, v)}
         for f in listed:
-            if f not in gated:
-                errs.append(f'{struct}.{f} is listed in UNEVIDENCED but is not a gated field')
+            if f not in seen:
+                errs.append(f'{key}: UNMATCHED {f} excuses no access of the facts (remove it)')
+        n += sum(len(accesses(g, v)) for g, v in combos)
+        for t in sorted(model.embedded(struct)):
+            for f, _, c in model.structs[t][0]:
+                if c:
+                    k = (mod, t, f)
+                    gates[k] = gates.get(k, False) or bool(misses((t, f)))
+    for (mod, t, f), needed in sorted(gates.items()):
+        why = UNEVIDENCED.get(t, {})
+        if needed and f in why:
+            errs.append(f'{t}.{f} is listed as unevidenced, but the facts need its gate')
+        elif not needed and f not in why:
+            errs.append(f'{t}.{f}: no access needs its #[ver] gate (list it in UNEVIDENCED with a reason)')
+        proven += needed
+    for t, why in UNEVIDENCED.items():
+        for f in why:
+            if not any(k[1] == t and k[2] == f for k in gates):
+                errs.append(f'{t}.{f} is listed in UNEVIDENCED but is not a gated field of a covered struct')
     return errs, n, proven
 
 
 def bindings(root):
     """[(path under drivers/gpu/drm/asahi, '#[ver(')] for each file whose every #[ver] gates a field of a
-    struct in STRUCTS."""
+    struct in STRUCTS or of a struct embedded in one."""
+    gens, vers, _ = agx_versions(root)
+    model_of = models(root, gens, vers)
     out = []
     for path in sorted(set(STRUCTS.values())):
         text = (root / 'drivers/gpu/drm/asahi' / path).read_text()
-        mine = [s for s, p in STRUCTS.items() if p == path]
+        covered = set()
+        for key, p in STRUCTS.items():
+            if p == path:
+                mod, struct = split_key(key, p)
+                covered |= model_of(mod).embedded(struct)
         inside = 0
-        for s in mine:
-            m = re.search(rf'pub\(crate\)\s+struct\s+{s}\b[^{{]*\{{(.*?)\n\s*\}}', text, re.S)
+        for s in covered:
+            m = re.search(rf'pub\(crate\)\s+struct\s+{s}\b[^{{;(]*\{{(.*?)\n\s*\}}', text, re.S)
             inside += len(re.findall(r'#\[ver\(', m[1])) if m else 0
         if inside and inside == len(re.findall(r'#\[ver\(', text)):
             out.append((path, '#[ver('))
@@ -245,7 +369,7 @@ def main():
         print(f'FAIL: {e}')
     if errs:
         return 1
-    print(f'PASS: {n} kext accesses fit {len(STRUCTS)} struct layouts in every instantiated (G, V); '
+    print(f'PASS: {n} kext/firmware accesses fit {len(STRUCTS)} struct layouts in every instantiated (G, V); '
           f'{proven} #[ver] gates needed by the facts, {sum(len(x) for x in UNEVIDENCED.values())} listed; '
           f'{len(bindings(a.root))} files bound')
     return 0

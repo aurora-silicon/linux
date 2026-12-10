@@ -25,6 +25,8 @@
 
 &mtp_mt {
 	firmware-name = "apple/tpmtfw-j516c.bin";
+	/* Palm classes flicker onto fingers for single reports. */
+	apple,palm-debounce;
 };
 
 &mesa {
@@ -162,6 +164,11 @@
 	actuator {
 		apple,sleep-report = /bits/ 8 <0x21 0x00>;
 	};
+};
+
+&pmp_report {
+	/* SOC/fabric state 2 (class 0x21), DCS state 4 (class 0x25) on CPU/GPU demand. */
+	apple,cpu-memory-floor = <0x21 2 0x25 4>;
 };
 
 /*

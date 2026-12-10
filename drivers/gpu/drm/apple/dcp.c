@@ -1092,6 +1092,26 @@ static u64 dcp_crtc_next_flip_seq(struct apple_crtc *crtc, ktime_t flip)
 	return crtc->flip_seq;
 }
 
+/*
+ * The CRTC's flip sequence at @now without a flip: the previous flip's, plus
+ * the whole refresh periods since. It does not move the flip clock, and it is
+ * never more than the next flip will count from the same previous flip, so the
+ * sequence userspace sees stays non-decreasing.
+ */
+static u64 dcp_crtc_flip_seq_at(struct apple_crtc *crtc, ktime_t now)
+{
+	int hz = drm_mode_vrefresh(&crtc->base.mode);
+	s64 ns;
+
+	if (hz <= 0 || !crtc->flip_seq_time)
+		return crtc->flip_seq;
+	ns = ktime_to_ns(ktime_sub(now, crtc->flip_seq_time));
+	if (ns <= 0)
+		return crtc->flip_seq;
+
+	return crtc->flip_seq + div64_u64(ns, div_u64(NSEC_PER_SEC, hz));
+}
+
 /**
  * dcp_crtc_send_page_flip_event - helper to send vblank event after pageflip
  * @crtc: CRTC whose flip completed
@@ -1253,6 +1273,33 @@ void dcp_drm_crtc_page_flip(struct apple_dcp *dcp, ktime_t now)
 			drm_crtc_send_vblank_event(&crtc->base, crtc->event);
 		crtc->event = NULL;
 		dcp->swap_start = KTIME_MIN;
+	}
+	spin_unlock_irqrestore(&crtc->base.dev->event_lock, flags);
+}
+
+/*
+ * Complete the event of a commit that sent no swap, at @now. Nothing new
+ * reached the panel, so report the flip sequence as it stands
+ * (dcp_crtc_flip_seq_at()) rather than 0, and leave the flip clock to the
+ * swaps: the next flip still counts its refresh periods from the previous one.
+ */
+void dcp_drm_crtc_no_swap(struct apple_dcp *dcp, ktime_t now)
+{
+	struct apple_crtc *crtc = dcp->crtc;
+	struct drm_pending_vblank_event *e;
+	unsigned long flags;
+
+	spin_lock_irqsave(&crtc->base.dev->event_lock, flags);
+	e = crtc->event;
+	if (e) {
+		if (e->event.base.type == DRM_EVENT_FLIP_COMPLETE) {
+			e->pipe = drm_crtc_index(&crtc->base);
+			send_vblank_event(crtc->base.dev, e,
+					  dcp_crtc_flip_seq_at(crtc, now), now);
+		} else {
+			drm_crtc_send_vblank_event(&crtc->base, e);
+		}
+		crtc->event = NULL;
 	}
 	spin_unlock_irqrestore(&crtc->base.dev->event_lock, flags);
 }
@@ -2592,7 +2639,7 @@ int dcp_send_message_ret(struct apple_dcp *dcp, u8 endpoint, u64 message)
 	/* Resume from disk: nothing reaches a firmware session not yet rebuilt. */
 	if (dcp_hib_tx_gated(dcp))
 		return -ESHUTDOWN;
-#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
+#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST) || IS_ENABLED(CONFIG_DRM_APPLE_PARSER_KUNIT_TEST)
 	if (dcp->test_send)
 		return dcp->test_send(dcp, endpoint, message);
 #endif
@@ -10559,9 +10606,11 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 		set_bit(0, dcp->iomfb_surfaces);
 	}
 
-	/* The J700 loader names surface zero rather than enabling it. */
-	if (of_machine_is_compatible("apple,j700") &&
-	    of_device_is_compatible(dev->of_node, "apple,t8140-dcp") &&
+	/*
+	 * A loader that names surface zero rather than enabling it: one surface,
+	 * described as apple,iomfb-surfaces = 0 (the J700's T8140 DCP).
+	 */
+	if (of_device_is_compatible(dev->of_node, "apple,t8140-dcp") &&
 	    num_surfs == 1 &&
 	    !of_property_read_u32(dev->of_node, "apple,iomfb-surfaces", &surf_en) &&
 	    surf_en == 0)

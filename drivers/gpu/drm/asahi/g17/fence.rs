@@ -1446,8 +1446,7 @@ mod tests {
         assert_eq!(out.fence_get().unwrap().raw(), allocation_failure.raw());
         let fence = timeline.fence_get().unwrap().chain_find_seqno(3)?.unwrap();
         assert!(super::super::job::fence_status(&fence) != 0);
-        // An interrupted wait (ERESTARTSYS) or one to retry (EAGAIN) leaves the outputs for the
-        // restarted ioctl: libdrm calls it again as it is.
+        // An interrupted wait, or one to retry, leaves the outputs for the restarted ioctl.
         for (point, error) in [(4, ERESTARTSYS), (5, EAGAIN)] {
             let out = kernel::drm::syncobj::SyncObj::new_kunit()?;
             let mut syncs = KVVec::with_capacity(2, GFP_KERNEL)?;
@@ -1559,6 +1558,76 @@ mod tests {
         let point3 = syncobj.fence_get().unwrap().chain_find_seqno(3)?.unwrap();
         assert!(super::super::job::fence_status(&point3) > 0);
         assert_eq!(super::super::job::fence_status(&fail_fence), EBUSY.to_errno());
+        Ok(())
+    }
+
+    #[test]
+    fn unpublished_eagain_leaves_outputs_untouched_for_the_retry() -> Result {
+        let contexts = contexts();
+        let allocation_failure = allocation_failure(&contexts)?;
+        let binary = kernel::drm::syncobj::SyncObj::new_kunit()?;
+        let previous = independent(&contexts)?;
+        binary.replace_fence(Some(&Fence::from_fence(&previous)));
+        previous.signal();
+        let timeline = kernel::drm::syncobj::SyncObj::new_kunit()?;
+        let anchor = kernel::drm::syncobj::SyncObj::new_kunit()?;
+        for syncobj in [&timeline, &anchor] {
+            let point1 = independent(&contexts)?;
+            syncobj.add_point(kernel::dma_fence::FenceChain::new()?, &Fence::from_fence(&point1), 1);
+            point1.signal();
+        }
+        let binary_item = || SyncItem {
+            syncobj: binary.clone(),
+            fence: None,
+            chain_fence: None,
+            timeline_value: 0,
+            cumulative: None,
+            timeline: false,
+        };
+        let cumulative = |cumulative: &kernel::drm::syncobj::SyncObj,
+                          timeline: &kernel::drm::syncobj::SyncObj|
+         -> Result<KVVec<SyncItem>> {
+            let mut syncs = KVVec::with_capacity(2, GFP_KERNEL)?;
+            syncs.push(cumulative_item(cumulative.clone(), 2), GFP_KERNEL)?;
+            syncs.push(timeline_item(timeline.clone(), 2)?, GFP_KERNEL)?;
+            let bundle = super::super::sync_output::SignalBundle::new(&syncs, 0)?;
+            syncs[0].cumulative = Some(bundle);
+            Ok(syncs)
+        };
+
+        // A SUBMIT that published nothing returns EAGAIN: binary, timeline, and cumulative
+        // outputs stay untouched for libdrm's retry.
+        let mut syncs = KVVec::with_capacity(2, GFP_KERNEL)?;
+        syncs.push(binary_item(), GFP_KERNEL)?;
+        syncs.push(timeline_item(timeline.clone(), 2)?, GFP_KERNEL)?;
+        let mut outputs = Outputs::new(&contexts, syncs, 0, &allocation_failure)?;
+        outputs.set_result(Err(EAGAIN));
+        assert!(outputs.output_fence().is_none());
+        drop(outputs);
+        let kept = binary.fence_get().unwrap();
+        assert_eq!(kept.raw(), Fence::from_fence(&previous).raw());
+        assert_eq!(timeline.fence_get().unwrap().chain_find_seqno(2).err(), Some(EINVAL));
+
+        let mut outputs = Outputs::new(&contexts, cumulative(&anchor, &timeline)?, 0, &allocation_failure)?;
+        outputs.set_result(Err(EAGAIN));
+        assert!(outputs.output_fence().is_none());
+        drop(outputs);
+        assert_eq!(anchor.fence_get().unwrap().chain_find_seqno(2).err(), Some(EINVAL));
+        assert_eq!(timeline.fence_get().unwrap().chain_find_seqno(2).err(), Some(EINVAL));
+
+        // The retry publishes point 2 once, chained on point 1, without error.
+        let mut retry = Outputs::new(&contexts, cumulative(&anchor, &timeline)?, 0, &allocation_failure)?;
+        let aggregate = retry.publish_with(None, false, false)?;
+        let member = aggregate.member();
+        retry.install();
+        retry.set_result(Ok(()));
+        drop(retry);
+        member.complete(Ok(()));
+        drop(member);
+        for syncobj in [&anchor, &timeline] {
+            let point2 = syncobj.fence_get().unwrap().chain_find_seqno(2)?.unwrap();
+            assert!(super::super::job::fence_status(&point2) > 0);
+        }
         Ok(())
     }
 
@@ -1963,7 +2032,7 @@ pub(crate) fn untouched(queued: bool, result: &Result) -> bool {
 
 /// Fails the resolved outputs of a submission its queue never took, with `error` (a terminal
 /// wait error): every output gets a fence carrying it, as for any failure past that point. A
-/// restart (ERESTARTSYS) or a refusal (ENOMEM, ENOSPC) leaves them untouched.
+/// restart (ERESTARTSYS, EAGAIN) or a refusal (ENOMEM, ENOSPC) leaves them untouched.
 pub(crate) fn fail_unsubmitted(
     contexts: &FenceContexts,
     syncs: KVVec<SyncItem>,
@@ -2003,11 +2072,12 @@ fn fail_resolved(
 /// The result a submission returns. ENOMEM and ENOSPC promise that nothing changed, and
 /// ERESTARTSYS and EAGAIN have the ioctl called again as it is, so the same results after its
 /// outputs were published are returned as EIO: the outputs carry the failure, and a restart would
-/// queue the commands already queued a second time. A compute command's SUBMIT-time provisioning
-/// can wait for a recovery or for reclaim after earlier commands of the submission were queued.
+/// queue the commands already queued a second time.
 pub(crate) fn submit_result(published: bool, result: Result) -> Result {
     match result {
-        Err(error) if published && [ENOMEM, ENOSPC, ERESTARTSYS, EAGAIN].contains(&error) => Err(EIO),
+        Err(error) if published && (error == ENOMEM || error == ENOSPC || retried(&Err(error))) => {
+            Err(EIO)
+        }
         result => result,
     }
 }
