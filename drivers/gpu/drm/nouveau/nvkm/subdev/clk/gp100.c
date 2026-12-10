@@ -168,6 +168,11 @@ struct gp100_clk {
 	bool guard_active;
 	atomic_t lost;
 	struct gp100_devfreq *devfreq;
+	/* Time with at least one waited-on fence outstanding. */
+	spinlock_t busy_lock;
+	unsigned int busy_count;
+	ktime_t busy_since;
+	u64 busy_ns;
 	struct nvbios_pll gpcpll;
 	bool gpcpll_valid;
 	bool gpc_writable;
@@ -773,7 +778,13 @@ gp100_clk_update_therm_cap_locked(struct gp100_clk *clk, int temp_c)
 		 */
 		if (clk->want_khz <= floor_khz || clk->want_khz < clk->cur_khz)
 			return;
+		/*
+		 * Step from the clock actually running when the live VFE
+		 * ceiling holds it below the cap, so the first step bites.
+		 */
 		ref_khz = clk->therm_cap_khz;
+		if (clk->cur_khz && clk->cur_khz < ref_khz)
+			ref_khz = clk->cur_khz;
 		clk->therm_cap_khz = (ref_khz > floor_khz + GP100_THERM_STEP_KHZ)
 				     ? ref_khz - GP100_THERM_STEP_KHZ
 				     : floor_khz;
@@ -2238,7 +2249,8 @@ gp100_clk_init(struct nvkm_clk *base)
 	struct nvkm_device *device = subdev->device;
 	struct nvkm_bios *bios = device->bios;
 	int cur_uv = -ENODEV;
-	int temp = 50;
+	int temp = 50, tbl_temp;
+	s32 tmin_c;
 	u32 plm, max_uv = 0;
 	bool volt_rw;
 
@@ -2370,17 +2382,29 @@ gp100_clk_init(struct nvkm_clk *base)
 	}
 	base->temp = temp;
 
+	/*
+	 * The operating-point table spans the whole VBIOS V/F curve: take its
+	 * ceiling at the coolest temperature the curve is defined for, not at
+	 * the temperature of this init, so a warm (re)load does not shrink
+	 * the table until the next one. The planner applies the live ceiling
+	 * (current temperature and voltage headroom) to every request.
+	 */
+	tbl_temp = temp;
+	if (bios && !nvbios_vfe_temp_min_c(bios, &tmin_c) && tmin_c < temp)
+		tbl_temp = tmin_c;
+
 	volt_rw = device->volt && nvkm_volt_can_set(device->volt);
 	if (device->volt) {
 		cur_uv = nvkm_volt_get(device->volt);
 		if (cur_uv > 0 && !clk->boot_uv)
 			clk->boot_uv = (u32)cur_uv;
-		max_uv = volt_rw ? nvkm_volt_max_uv(device->volt, temp)
+		max_uv = volt_rw ? nvkm_volt_max_uv(device->volt, tbl_temp)
 				 : (cur_uv > 0 ? (u32)cur_uv : 0);
 	}
 
 	if (bios && max_uv > 0 &&
-	    !nvbios_vfe_gpc_max_khz(bios, max_uv, temp, &clk->vfe_max_khz)) {
+	    !nvbios_vfe_gpc_max_khz(bios, max_uv, tbl_temp,
+				    &clk->vfe_max_khz)) {
 		clk->hw_max_khz = 0;
 		if (clk->gpc_writable && clk->sppll0_khz) {
 			u32 sppll_ceil = min(clk->sppll0_khz, clk->vfe_max_khz);
@@ -2426,8 +2450,8 @@ gp100_clk_init(struct nvkm_clk *base)
 		}
 
 		nvkm_info(subdev,
-			  "GPC VFE ceiling @ %u uV, %d C (therm limit %d C): %u kHz (core %u MHz), SPPLL0=%u kHz, reclock %s (max core %u MHz, base %u MHz, volt %s)\n",
-			  max_uv, temp, clk->therm_throttle_c,
+			  "GPC VFE ceiling @ %u uV, %d C (now %d C, therm limit %d C): %u kHz (core %u MHz), SPPLL0=%u kHz, reclock %s (max core %u MHz, base %u MHz, volt %s)\n",
+			  max_uv, tbl_temp, temp, clk->therm_throttle_c,
 			  clk->vfe_max_khz, clk->vfe_max_khz / 2000,
 			  clk->sppll0_khz,
 			  base->allow_reclock ? "enabled" : "disabled",
@@ -2603,6 +2627,43 @@ gp100_clk_snap_gpcpll_khz(struct nvkm_clk *base, u32 target_khz)
 	return gp100_pll_calc_mnp(&clk->gpcpll, target_khz, NULL, NULL, NULL);
 }
 
+static void
+gp100_clk_busy(struct nvkm_clk *base, bool busy)
+{
+	struct gp100_clk *clk = gp100_clk(base);
+	ktime_t now = ktime_get();
+	unsigned long flags;
+
+	spin_lock_irqsave(&clk->busy_lock, flags);
+	if (busy) {
+		if (!clk->busy_count++)
+			clk->busy_since = now;
+	} else if (clk->busy_count && !--clk->busy_count) {
+		clk->busy_ns += ktime_to_ns(ktime_sub(now, clk->busy_since));
+	}
+	spin_unlock_irqrestore(&clk->busy_lock, flags);
+}
+
+/* Fence-outstanding time since the previous call, in ns. */
+u64
+gp100_clk_take_busy_ns(struct nvkm_clk *base)
+{
+	struct gp100_clk *clk = gp100_clk(base);
+	ktime_t now = ktime_get();
+	unsigned long flags;
+	u64 ns;
+
+	spin_lock_irqsave(&clk->busy_lock, flags);
+	ns = clk->busy_ns;
+	if (clk->busy_count) {
+		ns += ktime_to_ns(ktime_sub(now, clk->busy_since));
+		clk->busy_since = now;
+	}
+	clk->busy_ns = 0;
+	spin_unlock_irqrestore(&clk->busy_lock, flags);
+	return ns;
+}
+
 struct gp100_devfreq *
 gp100_clk_get_devfreq(struct nvkm_clk *base)
 {
@@ -2622,6 +2683,7 @@ gp100_clk = {
 	.calc = gp100_clk_calc,
 	.prog = gp100_clk_prog,
 	.tidy = gp100_clk_tidy,
+	.busy = gp100_clk_busy,
 	.domains = {
 		{ nv_clk_src_crystal, 0xff },
 		{ nv_clk_src_href, 0xff },
@@ -2646,6 +2708,7 @@ gp100_clk_new(struct nvkm_device *device, enum nvkm_subdev_type type, int inst,
 		return -ENOMEM;
 
 	mutex_init(&clk->lock);
+	spin_lock_init(&clk->busy_lock);
 	INIT_DELAYED_WORK(&clk->guard_work, gp100_clk_guard_work);
 	*pclk = &clk->base;
 

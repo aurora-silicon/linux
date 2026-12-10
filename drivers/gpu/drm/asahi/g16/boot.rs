@@ -50,6 +50,7 @@ pub(crate) mod glue {
         ) -> core::ffi::c_int;
         fn asahi_g16_timebase_hz() -> u32;
         fn asahi_g16_hold_power(dev: *mut core::ffi::c_void) -> core::ffi::c_int;
+        fn asahi_g16_set_auto_pm(dev: *mut core::ffi::c_void, enable: bool) -> core::ffi::c_int;
         fn asahi_g16_ram_disjoint(start: u64, size: u64) -> bool;
         fn asahi_g16_ioremap_wc(start: u64, size: usize) -> *mut core::ffi::c_void;
         fn asahi_g16_dma_unsupported(dev: *mut core::ffi::c_void) -> bool;
@@ -93,6 +94,12 @@ pub(crate) mod glue {
     pub(crate) fn hold_power(dev: &device::Device) -> Result {
         // SAFETY: `dev` is a valid device; runtime-PM accounting on it has no other requirement.
         kernel::error::to_result(unsafe { asahi_g16_hold_power(dev.as_raw().cast()) })
+    }
+
+    /// Enables or disables PMGR automatic power management on the GFX domain.
+    pub(crate) fn set_auto_pm(dev: &device::Device, enable: bool) -> Result {
+        // SAFETY: `dev` is a valid bound GPU platform device.
+        kernel::error::to_result(unsafe { asahi_g16_set_auto_pm(dev.as_raw().cast(), enable) })
     }
 
     static RETAINED: AtomicBool = AtomicBool::new(false);
@@ -526,11 +533,14 @@ impl Session {
     /// AP side of the lock is held here across that record and `read`, so the GPU cannot go
     /// down between them. Reading a GPU register while it is down takes an SError.
     fn while_powered<T>(&self, read: impl FnOnce(&regs::Regs) -> Result<T>) -> Result<Option<T>> {
-        let (Some(page), Some(offset)) = (&self.handoff, self.adt.layout.powered) else {
+        if let (Some(page), Some(offset)) = (&self.handoff, self.adt.layout.powered) {
+            let _held = self.uat.lock_m4_handoff()?;
+            if page.io().try_read8(offset)? == 0 {
+                return Ok(None);
+            }
             return read(&self.regs).map(Some);
-        };
-        let _held = self.uat.lock_m4_handoff()?;
-        if page.io().try_read8(offset)? == 0 {
+        }
+        if self.adt.layout.idle_power_off && self.regs.pstate()? == 0 {
             return Ok(None);
         }
         read(&self.regs).map(Some)
@@ -541,7 +551,7 @@ impl Session {
     /// between commands. A retained genpd vote keeps the target active; automatic mode, where
     /// PMGR has it enabled, lets the firmware change the actual state behind that vote.
     pub(crate) fn idle_power_off(&self) -> bool {
-        self.adt.layout.powered.is_some()
+        self.adt.layout.idle_power_off
     }
 
     /// The engine receipts of a running firmware, or `None` while the GPU is powered down.
@@ -1185,6 +1195,11 @@ pub(crate) fn start(
             log_buffer,
         )?;
         session.booted = true;
+        if session.idle_power_off() {
+            if let Err(e) = glue::set_auto_pm(&d, true) {
+                dev_warn!(d, "G16: apple_pmgr_ps_set_auto_pm(true) failed: {:?}\n", e);
+            }
+        }
         Ok(())
     })();
     if let Err(e) = result {

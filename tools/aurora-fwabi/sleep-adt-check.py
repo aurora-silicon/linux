@@ -26,6 +26,12 @@ index of the triple's reg). On every named board the define must equal a
 word of that name in the binding's reg. ALIASES names the few defines whose
 name is not the ADT's.
 
+T8132 (both lists) and T8122 (its "ps-aon" list) carry no list: their driver
+reads every word the running board's own ADT marks in /arm-io/pmgr "ps-regs" at
+the probe (.ps_adt), and iBoot's tree leaves out what a board doesn't have.
+ADT_PROFILES names those: their header must not carry the list, and every board
+of that PMGR here must have a nonempty one.
+
 sleep-adt.json holds those per-board lists (and, for boards of a NAMED
 binding, the reg and word of each name the headers ask for) with the build
 they were read from,
@@ -63,25 +69,44 @@ array = _dt.array
 BINDINGS = [
     ('sleep-t6030.h', 't6030_ps_all', 'pmgr1,t6030', 0, ('j514s', 'j516s')),
     ('sleep-t6030.h', 't6030_ps_aon_all', 'pmgr1,t6030', 1, ('j514s', 'j516s')),
-    ('sleep-t8122.h', 't8122_ps_aon_all', 'pmgr1,t8122', 1, ('j504', 'j613', 'j615')),
-    ('sleep.c', 't8132_ps_all', 'pmgr1,t8132', 0, ('j604', 'j713', 'j715', 'j773g')),
     ('sleep-t8152.h', 't8152_ps_all', 'pmgr2,t8152', 0, ('j804', 'j833ct', 'j873g')),
     ('sleep-t8152.h', 't8152_ps_aon_all', 'pmgr2,t8152', 1, ('j804', 'j833ct', 'j873g')),
 ]
+
+# (header under drivers/soc/apple, struct apple_sleep_soc, ADT pmgr compatible, reg indexes
+# the driver reads from the running board's ADT)
+ADT_PROFILES = [
+    ('sleep.c', 't8132_sleep_soc', 'pmgr1,t8132', (0, 1)),
+    ('sleep-t8122.h', 't8122_sleep_soc', 'pmgr1,t8122', (1,)),
+]
+# The profile field each reg index fills
+FIELDS = {0: 'ps_all', 1: 'ps_aon_all'}
 
 CPU_CORE = re.compile(r'[EP]CPU_\d+')
 
 T6020_BOARDS = ('j414s', 'j416s', 'j474s')
 T6021_BOARDS = ('j414c', 'j416c', 'j475c', 'j475d', 'j180d')
 T602X_PMGR = ('pmgr1,t6020', 'pmgr1,t6021')
+T6030_BOARDS = ('j514s', 'j516s')
 
 # (header under drivers/soc/apple, define prefix, ADT pmgr compatibles, ps-regs reg index, boards)
+T600X_BOARDS = ('j314s', 'j316s', 'j314c', 'j316c', 'j375c', 'j375d')
+T600X_PMGR = ('pmgr1,t6000', 'pmgr1,t6001')
+
 NAMED = [
+    # M1 Pro/Max/Ultra: the plain words on reg 0, AON_<name> on reg 1, EAST_<name> on reg 2.
+    ('sleep-t6000.h', 'T6000_PS_', T600X_PMGR, 0, T600X_BOARDS),
+    ('sleep-t6000.h', 'T6000_PS_AON_', T600X_PMGR, 1, T600X_BOARDS),
+    ('sleep-t6000.h', 'T6000_PS_EAST_', T600X_PMGR, 2, T600X_BOARDS),
     ('sleep-t6020.h', 'T6020_PS_', T602X_PMGR, 0, T6020_BOARDS + T6021_BOARDS),
     ('sleep-t6020.h', 'T6020_PSA_', T602X_PMGR, 1, T6020_BOARDS + T6021_BOARDS),
     ('sleep-t6020.h', 'T6020_PSE_', T602X_PMGR, 2, T6020_BOARDS + T6021_BOARDS),
     ('sleep-t6020.h', 'T6020_PSG_', T602X_PMGR, 44, T6020_BOARDS + T6021_BOARDS),
     ('sleep-t6020.h', 'T6021_PSS_', T602X_PMGR, 3, T6021_BOARDS),
+    ('sleep-t6030.h', 'T6030_PS_', ('pmgr1,t6030',), 0, T6030_BOARDS),
+    ('sleep-t6030.h', 'T6030_AON_', ('pmgr1,t6030',), 1, T6030_BOARDS),
+    # the GPU power-state block (ps-regs reg 44): AFR
+    ('sleep-t6030.h', 'T6030_PS_GPU_', ('pmgr1,t6030',), 44, T6030_BOARDS),
 ]
 
 # define -> ADT device name, where the define does not carry the ADT's name
@@ -169,12 +194,17 @@ def ps_names(adt, names):
 
 
 def named_defines(root):
-    """(header, define, ADT name, value, binding) for every plain hex define of a NAMED prefix."""
+    """(header, define, ADT name, value, binding) for every plain hex define of a NAMED prefix.
+    A define belongs to the longest NAMED prefix of its header; sleep-dt-check.py VALUES
+    (values written to a word, not word offsets) are skipped."""
     out = []
     for bind in NAMED:
         header, prefix = bind[0], bind[1]
         text = (root / SOC / header).read_text()
+        longer = [b[1] for b in NAMED if b[0] == header and len(b[1]) > len(prefix) and b[1].startswith(prefix)]
         for m in re.finditer(rf'^#define ({re.escape(prefix)}([A-Z0-9_]+))[ \t]+(0x[0-9a-fA-F]+)[ \t]*$', text, re.M):
+            if m[1] in _dt.VALUES or any(m[1].startswith(x) for x in longer):
+                continue
             out.append((header, m[1], ALIASES.get(m[1], m[2]), int(m[3], 16), bind))
     return out
 
@@ -189,7 +219,7 @@ def from_adt(paths, build, root):
     Boards not in this run keep their entry, so a board new in a later build can be added.
     Every payload left out is reported. A payload for a board already in DATA that no longer
     reads as a bound PMGR is an error and nothing is written, so no entry goes stale silently."""
-    socs = {c for _, _, c, _, _ in BINDINGS}
+    socs = {c for _, _, c, _, _ in BINDINGS} | {c for _, _, c, _ in ADT_PROFILES}
     named = {}
     for _, _, name, _, bind in named_defines(root):
         for c in bind[2]:
@@ -274,6 +304,7 @@ def check(root):
         if len(errors) != n_err:
             failed.add(name)
     errors += named(root, boards)[0]
+    errors += check_adt_profiles(root, boards)
     return errors, notes, failed
 
 
@@ -303,6 +334,36 @@ def named(root, boards=None):
     return errors, bound
 
 
+def profile(text, name):
+    """The top level of `static const struct apple_sleep_soc <name> = { ... };`, or None."""
+    text = _dt.strip_comments(text)
+    m = re.search(rf'static const struct apple_sleep_soc {re.escape(name)}\s*=\s*\{{', text)
+    return _dt.top_level(_dt.block(text, m.end() - 1)) if m else None
+
+
+def check_adt_profiles(root, boards):
+    """Each ADT_PROFILES profile reads its lists from the ADT, and every board has them."""
+    errors = []
+    for header, name, compat, regs in ADT_PROFILES:
+        body = profile((root / SOC / header).read_text(), name)
+        if body is None:
+            errors.append(f'{header}: {name} not found')
+            continue
+        if not re.search(r'\.ps_adt\s*=\s*true\s*,', body):
+            errors.append(f'{header}: {name} does not set .ps_adt')
+        for reg in regs:
+            if re.search(rf'\.{FIELDS[reg]}\s*=', body):
+                errors.append(f'{header}: {name} carries .{FIELDS[reg]}, which the probe reads from the ADT')
+        owners = sorted(b for b, v in boards.items() if v['pmgr'] == compat)
+        if not owners:
+            errors.append(f'{name}: no {compat} board in {DATA}')
+        for board in owners:
+            for reg in regs:
+                if not boards[board]['ps'].get(str(reg)):
+                    errors.append(f'{name}: board {board} ADT {compat} marks no word in list {reg}')
+    return errors
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--root', type=Path, default=ROOT)
@@ -321,6 +382,7 @@ def main():
         print('MISMATCH', e)
     print(f'{len(BINDINGS) - len(failed)}/{len(BINDINGS)} power-state lists equal the ADT, '
           f'{len(named(a.root)[1])}/{len(named_defines(a.root))} named power-state words equal it')
+    print(f'{len(ADT_PROFILES)} profiles read theirs from the running board\'s ADT')
     return 1 if errors else 0
 
 

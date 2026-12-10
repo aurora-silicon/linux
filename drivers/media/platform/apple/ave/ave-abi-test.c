@@ -2747,6 +2747,46 @@ static void ave_hevc_vui_colorimetry(struct kunit *test)
 	}
 }
 
+/*
+ * Gen 19 (T8152 / M6) widens the HEVC CTB from 32x32 to 64x64: verify Start
+ * updates both SPS log2_diff_max_min_luma_coding_block_size (+0x6744) and PPS
+ * diff_cu_qp_delta_depth (+0x9df4) from 2 to 3 while leaving non-Gen 19 at 2.
+ */
+static void ave_gen19_hevc_ctb_qp_depth(struct kunit *test)
+{
+	const struct ave_fw_layout *fw = &ave_layout_26b123;
+	struct ave_dev *ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+	struct ave_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	struct ave_session *sess = kunit_kzalloc(test, sizeof(*sess), GFP_KERNEL);
+	size_t len = fw->bytes[1][AVE_IMAGE_START];
+	u8 *cmd = kunit_kzalloc(test, len, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, ave);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, sess);
+	KUNIT_ASSERT_NOT_NULL(test, cmd);
+
+	ave->layout = fw;
+	ctx->ave = ave;
+	ctx->sess = sess;
+	ave_test_session(sess, AVE_CODEC_HEVC, 1920, 1080, true);
+
+	sess->p.gen19 = false;
+	KUNIT_ASSERT_EQ(test, ave_build_start(ctx, cmd, len), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(cmd + 0x66c0), 60U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(cmd + 0x66c4), 34U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(cmd + 0x6744), 2U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(cmd + 0x9df4), 2U);
+
+	sess->p.gen19 = true;
+	KUNIT_ASSERT_EQ(test, ave_build_start(ctx, cmd, len), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(cmd + 0x66c0), 30U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(cmd + 0x66c4), 17U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(cmd + 0x6744), 3U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(cmd + 0x9df4), 3U);
+	KUNIT_EXPECT_EQ(test, ave_layout_6070_11_1.start[1].hevc_rc_960c, 0U);
+}
+
 static struct kunit_case ave_abi_cases[] = {
 	KUNIT_CASE(ave_t6041_text_boot_word),
 	KUNIT_CASE(ave_9003_byte_equality), KUNIT_CASE(ave_9003_hevc_main10),
@@ -2781,6 +2821,7 @@ static struct kunit_case ave_abi_cases[] = {
 	KUNIT_CASE(ave_t8103_cpu_dart_filter),
 	KUNIT_CASE(ave_t6050_cpu_dart_filter),
 	KUNIT_CASE(ave_empty_last_buf_metadata_reset),
+	KUNIT_CASE(ave_gen19_hevc_ctb_qp_depth),
 	{}
 };
 

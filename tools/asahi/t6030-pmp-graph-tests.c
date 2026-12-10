@@ -106,6 +106,7 @@ struct apple_pmp_report_offsets {
 	u32 update, dvfs_first, dvfs_count;
 	u64 sleep_keep;
 	bool starts_pmp, start_at_probe;
+	bool floor_through_sleep_entry;
 	const char *name, *fallback, *pwrstate;
 	bool devices_ordered;
 	/* Request deferral (unused by T6030): any status bit means running. */

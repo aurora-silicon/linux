@@ -62,9 +62,9 @@ struct apple_dcp_typec_port {
 	bool dp_wanted, dp_hpd, typec_yielded;
 };
 static bool t6030, t8132_ext, ext_failed;
-static bool of_machine_is_compatible(const char *compatible)
+/* Production: the T6030 display crossbar block is in the device tree. */
+static bool dcp_fabric_t6030_xbar(void)
 {
-	assert(!strcmp(compatible, "apple,t6030"));
 	return t6030;
 }
 /* Production: an M4-adopted apple,t8132-dcpext (dcp_t8132_ext_m4_node()). */

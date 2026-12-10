@@ -115,6 +115,10 @@ pub(super) struct RenderState {
     /// kept, with their slots out of service, until the firmware stops.
     kept_pairs: KVec<crate::g17::queue::render::parked::ParkedPair>,
     next_pm_generation: u64,
+    /// Per slot: since when its render pool has been idle (0: not idle), and the pool's epoch
+    /// and the published ordinals of the pairs sharing it then
+    /// ([`Registry::vacate_idle_render_pools`]).
+    pool_idle: [(u64, u64, u64); RENDER_SLOTS],
 }
 
 impl RenderState {
@@ -144,6 +148,7 @@ impl RenderState {
             kept_graphs: KVec::new(),
             kept_pairs: KVec::new(),
             next_pm_generation: 1,
+            pool_idle: [(0, 0, 0); RENDER_SLOTS],
         })
     }
 
@@ -294,6 +299,11 @@ impl RenderState {
         Ok(())
     }
 }
+
+/// A render pool whose owner published nothing for this long gives its USC backing back
+/// (98 MiB on a 32-core T6041) until its next render re-arms it. Long enough that a client
+/// redrawing every few seconds (a clock, a cursor blink) keeps its pool.
+const RENDER_POOL_IDLE_NS: u64 = 30_000_000_000;
 
 impl Registry {
     /// Whether at least one unused render entry holds unpublished QIDs that
@@ -2057,6 +2067,83 @@ impl Registry {
             let views = entry.parked.as_mut()?.take_closed_views();
             views.iter().any(Option::is_some).then_some(views)
         })
+    }
+
+    /// Gives back the USC backing of a render pool that no render has used for
+    /// [`RENDER_POOL_IDLE_NS`], with the checks of [`Self::reclaim_idle_render_pools`]: its
+    /// final free-list release consumed, its owner and every entry sharing it idle. That path
+    /// runs only under capacity pressure, so with memory to spare every client that ever
+    /// rendered kept its whole pool. The next render re-arms the same pool, as after pressure
+    /// reclaim.
+    ///
+    /// The wait is keyed on the pool, not the slot: it restarts when the pool is re-armed or a
+    /// render is published on any pair sharing it or its owner. It only advances on
+    /// housekeeping passes, which any render on the device runs; this asks for no wake of its
+    /// own, so a device that renders nothing at all keeps its pools until it renders again.
+    pub(in crate::g17) fn vacate_idle_render_pools(
+        &mut self,
+        init: &crate::g17::initdata::InitData,
+        now: u64,
+        deferred: &mut DeferredBatch,
+    ) -> Result {
+        let render = &mut self.render;
+        render.pools.observe(init)?;
+        for slot in 0..render.entries.len() {
+            let Some(entry) = render.entries[slot].as_ref() else {
+                render.pool_idle[slot] = (0, 0, 0);
+                continue;
+            };
+            let Some(pool) = entry.pool.as_ref() else {
+                render.pool_idle[slot] = (0, 0, 0);
+                continue;
+            };
+            if pool.vacant()
+                || !render.pools.released(u32::from(pool.id()), pool.control_va())
+                || self.admission.owner_active(entry.reservation.owner)
+            {
+                render.pool_idle[slot] = (0, 0, 0);
+                continue;
+            }
+            let mut idle = true;
+            let mut published = 0u64;
+            for other in render.entries.iter().flatten().filter(|other| {
+                other.reservation.owner == entry.reservation.owner
+                    || other.pool.as_ref().is_some_and(|bound| Arc::ptr_eq(bound, pool))
+            }) {
+                if other.constructing || other.growing || other.preparing.is_some()
+                    || other.pending_error.is_some() || other.pending_timeout {
+                    idle = false;
+                    break;
+                }
+                if let Some(pair) = other.pair.as_ref() {
+                    published = published.wrapping_add(pair.published_ordinal());
+                    if !pair.idle_for_context(pair.context())? {
+                        idle = false;
+                        break;
+                    }
+                }
+            }
+            let epoch = pool.epoch();
+            let (since, seen_epoch, seen_published) = render.pool_idle[slot];
+            // A re-arm or a render published since the last pass restarts the wait.
+            if !idle || since == 0 || seen_epoch != epoch || seen_published != published {
+                render.pool_idle[slot] = if idle {
+                    (now.max(1), epoch, published)
+                } else {
+                    (0, 0, 0)
+                };
+                continue;
+            }
+            if now.saturating_sub(since) < RENDER_POOL_IDLE_NS || !deferred.render_backing_room() {
+                continue;
+            }
+            // A claimed pool keeps its backing and is looked at again on the next pass.
+            if let Some(backing) = pool.vacate() {
+                deferred.defer_render_backing(backing);
+                render.pool_idle[slot] = (0, 0, 0);
+            }
+        }
+        Ok(())
     }
 
     /// Give idle private backing to another ready client under capacity pressure.

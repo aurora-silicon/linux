@@ -11,10 +11,14 @@ header list, a header word repeated, a word dropped from a board's ADT list,
 and a bound board whose ADT names another PMGR; for the named words, a
 define whose value differs from the ADT (named-define), a board whose ADT
 word of that name moved (named-adt-word) and a named board missing from the
-data (named-board). The control also regenerates into a copy: a payload of an
-unbound SoC is skipped, and a payload of a board already in the data that no
-longer parses fails without writing; a payload of an unbound SoC or without a
-target-type is reported as SKIP.
+data (named-board); on T6030, the GPU block's AFR word moved (m3-gpu-word)
+and the AFR define moved out of the T6030_PS_GPU_ prefix into the reg-0 one
+(m3-gpu-prefix); a profile that reads its lists from the ADT given a table
+back (adt-table) or without its .ps_adt (adt-flag), and a board of such a
+profile whose ADT list is empty (adt-empty). The control also regenerates
+into a copy: a payload of an unbound SoC is skipped, and a payload of a board
+already in the data that no longer parses fails without writing; a payload
+of an unbound SoC or without a target-type is reported as SKIP.
 
 Usage: tools/aurora-fwabi/sleep-adt-check-tests.py [--mutation NAME]
 """
@@ -127,6 +131,16 @@ def named_define(t):
     return re.sub(r'(#define T6020_PS_DISPEXT1_BE\s+)0x328', r'\g<1>0x330', t, count=1)
 
 
+def named_east_word(t):
+    # A word of a longer prefix (T6000_PS_EAST_: reg 2) is bound by that prefix, not T6000_PS_.
+    return re.sub(r'(#define T6000_PS_EAST_SIO\s+)0x180', r'\g<1>0x188', t, count=1)
+
+
+def named_gpu_reg(t):
+    # A word on another reg (T6030_PS_GPU_AFR: AFR on reg 44, the T6030_PS_GPU_ prefix) is checked there.
+    return re.sub(r'(#define T6030_PS_GPU_AFR\s+)0x100', r'\g<1>0x108', t, count=1)
+
+
 def named_adt_word(t):
     d = json.loads(t)
     d['boards']['j475d']['names']['DISP0_BRC'] = [[2, '0x2d8']]
@@ -139,11 +153,40 @@ def named_board(t):
     return json.dumps(d)
 
 
-MUTATIONS = {'named-define': (Path(chk.SOC) / 'sleep-t6020.h', named_define),
+def m3_gpu_word(t):
+    return re.sub(r'(#define T6030_PS_GPU_AFR\s+)0x100', r'\g<1>0x110', t, count=1)
+
+
+def m3_gpu_prefix(t):
+    return re.sub(r'\bT6030_PS_GPU_AFR\b(?!_)', 'T6030_PS_AFR', t)
+
+
+def adt_table(t):
+    return re.sub(r'(\t\.ps_adt = true,\n)', r'\1\t.ps_aon_all = SLEEP_WORDS(t8122_ps_all),\n', t, count=1)
+
+
+def adt_flag(t):
+    return re.sub(r'\t\.ps_adt = true,\n', '', t, count=1)
+
+
+def adt_empty(t):
+    d = json.loads(t)
+    d['boards']['j433']['ps']['1'] = []
+    return json.dumps(d)
+
+
+MUTATIONS = {'m3-gpu-word': (Path(chk.SOC) / 'sleep-t6030.h', m3_gpu_word),
+             'm3-gpu-prefix': (Path(chk.SOC) / 'sleep-t6030.h', m3_gpu_prefix),
+             'named-define': (Path(chk.SOC) / 'sleep-t6020.h', named_define),
              'named-adt-word': (Path(chk.DATA), named_adt_word), 'named-board': (Path(chk.DATA), named_board),
              'drop-word': (Path(chk.SOC) / 'sleep-t6030.h', drop_word),
              'repeat-word': (Path(chk.SOC) / 'sleep-t8152.h', repeat_word),
-             'adt-word': (Path(chk.DATA), adt_word), 'other-pmgr': (Path(chk.DATA), other_pmgr)}
+             'adt-word': (Path(chk.DATA), adt_word), 'other-pmgr': (Path(chk.DATA), other_pmgr),
+             'named-east-word': (Path(chk.SOC) / 'sleep-t6000.h', named_east_word),
+             'named-gpu-reg': (Path(chk.SOC) / 'sleep-t6030.h', named_gpu_reg),
+             'adt-table': (Path(chk.SOC) / 'sleep-t8122.h', adt_table),
+             'adt-flag': (Path(chk.SOC) / 'sleep.c', adt_flag),
+             'adt-empty': (Path(chk.DATA), adt_empty)}
 
 
 def main():
@@ -155,7 +198,8 @@ def main():
     root = ROOT
     if a.mutation:
         root = Path(tempfile.mkdtemp(prefix='sleep-adt-check-'))
-        for rel in {Path(chk.SOC) / h for h, *_ in chk.BINDINGS + chk.NAMED} | {Path(chk.DATA)}:
+        for rel in ({Path(chk.SOC) / h for h, *_ in chk.BINDINGS + chk.NAMED} |
+                    {Path(chk.SOC) / h for h, *_ in chk.ADT_PROFILES} | {Path(chk.DATA)}):
             (root / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(ROOT / rel, root / rel)
         rel, fn = MUTATIONS[a.mutation]
@@ -166,11 +210,13 @@ def main():
     errors, _, _ = chk.check(root)
     print('\n'.join(errors))
     assert not errors, 'a power-state list differs from the ADT'
-    assert len(chk.BINDINGS) >= 6
+    assert len(chk.BINDINGS) >= 4 and len(chk.ADT_PROFILES) >= 2
     _, bound = chk.named(root)
-    assert len(bound) >= 74, f'named words bound: {len(bound)}'
+    assert len(bound) >= 107, f'named words bound: {len(bound)}'
+    t6030 = {d for h, d in bound if h == 'sleep-t6030.h'}
+    assert len(t6030) >= 33 and 'T6030_PS_GPU_AFR' in t6030, f'T6030 named words bound: {len(t6030)}'
     print(f'PASS: {len(chk.BINDINGS)} power-state lists and {len(bound)} named power-state words equal the ADT '
-          f'of their boards')
+          f'of their boards, {len(chk.ADT_PROFILES)} profiles read theirs from the ADT')
     return 0
 
 
