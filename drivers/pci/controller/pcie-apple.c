@@ -7365,6 +7365,59 @@ static int apple_pcie_walk_tunnel_darts(struct apple_pcie *pcie,
 	return ret ?: (required && !found ? -ENODEV : 0);
 }
 
+struct apple_pcie_tunnel_irqs {
+	unsigned int *irq;
+	unsigned int count, size;
+};
+
+static int apple_pcie_tunnel_add_bridge_irqs(struct pci_dev *pdev, void *data)
+{
+	struct apple_pcie_tunnel_irqs *irqs = data;
+	int i, irq;
+
+	if (!pci_is_bridge(pdev))
+		return 0;
+	for (i = 0; (irq = pci_irq_vector(pdev, i)) > 0; i++) {
+		if (irqs->count == irqs->size) {
+			unsigned int size = irqs->size ? 2 * irqs->size : 16;
+			unsigned int *irq_array;
+
+			irq_array = krealloc_array(irqs->irq, size, sizeof(*irq_array),
+						   GFP_KERNEL);
+			if (!irq_array)
+				return -ENOMEM;
+			irqs->irq = irq_array;
+			irqs->size = size;
+		}
+		irqs->irq[irqs->count++] = irq;
+	}
+	return 0;
+}
+
+/*
+ * The hotplug ports in a tunneled hierarchy (a dock's or an eGPU's switch) remove
+ * what is below them from their IRQ threads, under the rescan lock
+ * (pciehp_unconfigure_device()). A router behind the dock can lose its tunnel
+ * right before the host removes the hierarchy (a deauthorization takes it down
+ * first), and a port's removal waits for its IRQ thread (free_irq()). Let the
+ * removals that have started finish before the caller takes the rescan lock. With
+ * @disconnect, first mark the hierarchy disconnected, as pciehp does for its own
+ * subordinate bus, so that no new one starts. The IRQ numbers are collected first:
+ * those threads remove devices, which waits for pci_walk_bus() to end.
+ */
+static void apple_pcie_tunnel_settle_hotplug(struct pci_bus *bus, bool disconnect)
+{
+	struct apple_pcie_tunnel_irqs irqs = {};
+	unsigned int i;
+
+	if (disconnect)
+		pci_walk_bus(bus, pci_dev_set_disconnected, NULL);
+	pci_walk_bus(bus, apple_pcie_tunnel_add_bridge_irqs, &irqs);
+	for (i = 0; i < irqs.count; i++)
+		synchronize_irq(irqs.irq[i]);
+	kfree(irqs.irq);
+}
+
 int apple_pcie_tunnel_quiesce(struct device *dev)
 {
 	struct pci_host_bridge *bridge = dev_get_drvdata(dev);
@@ -7384,12 +7437,14 @@ int apple_pcie_tunnel_quiesce(struct device *dev)
 	 * function drivers first, then complete the port reset handshake while
 	 * the NHI and PCIe-C DART are still alive. The platform device remains
 	 * bound so ACIO can remove the NHI before it finally destroys this host.
+	 * Callers serialize this with the other writers of bus_stopped,
+	 * apple_pcie_tunnel_restore() and apple_pcie_tunnel_remove_orderly().
 	 */
+	if (!pcie->bus_stopped)
+		apple_pcie_tunnel_settle_hotplug(bridge->bus, true);
 	pci_lock_rescan_remove();
 	if (!pcie->bus_stopped) {
 		struct pci_dev *pdev, *tmp;
-
-		pci_walk_bus(bridge->bus, pci_dev_set_disconnected, NULL);
 
 		/*
 		 * Remove rather than merely stop. Stopping unbinds the drivers
@@ -7567,6 +7622,13 @@ int apple_pcie_tunnel_remove_orderly(struct device *dev, bool in_use_too)
 	if (!pcie->hw->tunneled)
 		return -EINVAL;
 
+	/*
+	 * An orderly removal leaves the functions connected until they go, so
+	 * this only lets hotplug removals already under way finish: an event
+	 * after it can still start one.
+	 */
+	if (!pcie->bus_stopped)
+		apple_pcie_tunnel_settle_hotplug(bridge->bus, false);
 	pci_lock_rescan_remove();
 	if (pcie->bus_stopped) {
 		pci_unlock_rescan_remove();
@@ -7946,13 +8008,12 @@ static void apple_pcie_remove(struct platform_device *pdev)
 	 */
 	WRITE_ONCE(pcie->hib_l1ss_closing, true);
 	cancel_work_sync(&pcie->hib_l1ss_work);
+	if (!pcie->bus_stopped && pcie->hw->tunneled)
+		apple_pcie_tunnel_settle_hotplug(bridge->bus, true);
 	pci_lock_rescan_remove();
 	apple_pcie_hib_free_l1ss(pcie);
-	if (!pcie->bus_stopped) {
-		if (pcie->hw->tunneled)
-			pci_walk_bus(bridge->bus, pci_dev_set_disconnected, NULL);
+	if (!pcie->bus_stopped)
 		pci_stop_root_bus(bridge->bus);
-	}
 	pci_remove_root_bus(bridge->bus);
 	pci_unlock_rescan_remove();
 }

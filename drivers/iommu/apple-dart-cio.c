@@ -152,11 +152,20 @@ static int apple_dart_cio_prepare_common(struct apple_dart_cio *s)
 	return ret;
 }
 
+/*
+ * For a system sleep its owner powers the DART down for: every deep sleep, and a suspend-to-idle
+ * whose CIO sleep a USB4 router's owner takes (with a PCIe tunnel up behind it).
+ */
 int apple_dart_cio_prepare(struct apple_dart_cio *s)
 {
-	if (!s || !s->owner || pm_suspend_target_state != PM_SUSPEND_MEM)
+	int ret;
+
+	if (!s || !s->owner || pm_suspend_target_state == PM_SUSPEND_ON)
 		return -EINVAL;
-	return apple_dart_cio_prepare_common(s);
+	ret = apple_dart_cio_prepare_common(s);
+	if (!ret)
+		WRITE_ONCE(s->dart->cio_sleep, true);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_dart_cio_prepare);
 
@@ -399,6 +408,7 @@ int apple_dart_cio_finish(struct apple_dart_cio *s)
 		ret = -EIO;
 	}
 	dart->cio_active = false;
+	WRITE_ONCE(dart->cio_sleep, false);
 	spin_unlock_irqrestore(&dart->managed_lock, flags);
 	if (ret)
 		dev_err(dart->dev, "CIO DART not restored: closed until reboot\n");

@@ -70,7 +70,8 @@ static unsigned links, v27, locks;
 static struct mux_control *last;
 static bool last_up;
 static int fault;
-static bool of_machine_is_compatible(const char *name) { return !strcmp(machine, name); }
+/* The T6030 display crossbar block (dcp-fabric.c), present on the "apple,t6030" profile. */
+static bool dcp_fabric_t6030_xbar(void) { return !strcmp(machine, "apple,t6030"); }
 static bool of_device_is_compatible(const struct device_node *n, const char *name) {
     return !strcmp(n->compatible, name);
 }

@@ -24,6 +24,7 @@
 #include <drm/display/drm_hdcp_helper.h>
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_blend.h>
 #include <drm/drm_crtc_helper.h>
 #include <drm/drm_damage_helper.h>
 #include <drm/drm_drv.h>
@@ -1294,6 +1295,11 @@ int dcp_iboot_kms_init(struct dcp_iboot *ib)
 		return ret;
 	drm_plane_helper_add(&ib->plane, &iboot_plane_helper);
 	drm_plane_enable_fb_damage_clips(&ib->plane);
+	/* Frames go out opaque, ARGB8888 ones too. */
+	ret = drm_plane_create_blend_mode_property(&ib->plane,
+						   BIT(DRM_MODE_BLEND_PIXEL_NONE));
+	if (ret)
+		return ret;
 
 	ret = drm_crtc_init_with_planes(drm, &ib->crtc, &ib->plane, NULL,
 					&iboot_crtc_funcs, NULL);

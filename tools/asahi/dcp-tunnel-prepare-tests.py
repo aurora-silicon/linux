@@ -450,8 +450,7 @@ static int dcp_t8132_crossbar_down_locked(struct apple_dcp *dcp,
 					  const char *why)
 { (void)dcp; (void)r; (void)why; return 0; }
 static void t8132_ext_drm_hotplug(void *dev) { (void)dev; }
-static bool of_machine_is_compatible(const char *compat)
-{ (void)compat; return false; }
+static bool dcp_fabric_t6030_xbar(void) { return false; }
 static int apple_dp_tunnel_t6030_pclk(unsigned int src, unsigned int dpin)
 { (void)src; (void)dpin; return 0; }
 static int dcp_dpxbar_link(struct mux_control *mux, bool up)

@@ -284,6 +284,46 @@ static bool dcp_typec_route_no_dp_alt(const struct apple_dcp_typec_route *route)
 }
 
 /*
+ * Whether the device tree describes a display fabric block (@compatible),
+ * looked up once. The T6030 and T6050 crossbars below stand for how their
+ * ATC PHYs feed the tunnel pixel clocks and when their firmware brings a
+ * tunnel up; a later SoC that reuses the block lists its compatible and gets
+ * the same handling.
+ */
+static bool dcp_fabric_has_block(int *cache, const char *compatible)
+{
+	int has = READ_ONCE(*cache);
+
+	if (has < 0) {
+		struct device_node *np = of_find_compatible_node(NULL, NULL, compatible);
+
+		has = !!np;
+		of_node_put(np);
+		WRITE_ONCE(*cache, has);
+	}
+	return has;
+}
+
+/* T6030 display crossbar: only even sources feed the DP IN pixel clocks. */
+static bool dcp_fabric_t6030_xbar(void)
+{
+	static int cache = -1;
+
+	return dcp_fabric_has_block(&cache, "apple,t6030-display-crossbar");
+}
+
+/*
+ * T6050 display crossbar (one per ATC, the T8142 layout): its ATC PHY
+ * (atc-t6050-dp.c) runs one tunnel pixel clock per DP IN.
+ */
+static bool dcp_fabric_t6050_xbar(void)
+{
+	static int cache = -1;
+
+	return dcp_fabric_has_block(&cache, "apple,t6050-display-crossbar");
+}
+
+/*
  * DP IN outputs (bits 0/1) whose tunnel pixel clock source @route cannot be:
  * T6030 even sources only, T8132 its dcpexts (2 and 4), others any.
  */
@@ -295,7 +335,7 @@ static u8 dcp_route_tunnel_clock_blocked(const struct apple_dcp_typec_route *rou
 	if (dcp_t8132_ext_hw(route->dcp))
 		return (apple_dp_tunnel_t8132_pclk(route->mux_index, 0) < 0 ? BIT(0) : 0) |
 		       (apple_dp_tunnel_t8132_pclk(route->mux_index, 1) < 0 ? BIT(1) : 0);
-	return dcp_fabric_tunnel_clock_blocked(of_machine_is_compatible("apple,t6030"),
+	return dcp_fabric_tunnel_clock_blocked(dcp_fabric_t6030_xbar(),
 					       route->mux_index);
 }
 
@@ -464,7 +504,7 @@ bool dcp_typec_fixed_crtcs(void)
 {
 	KUNIT_STATIC_STUB_REDIRECT(dcp_typec_fixed_crtcs);
 
-	return of_machine_is_compatible("apple,t6050");
+	return dcp_fabric_t6050_xbar();
 }
 
 static_assert(offsetof(struct apple_dcp_typec_port, dpin_owner[1]) ==
@@ -564,7 +604,7 @@ static int dcp_route_clock_rate(struct apple_dcp_typec_route *route,
 	 * T6050: DP IN n has the PHY's tunnel clock n + 1, which feeds the
 	 * crossbar's pixel clock n + 1. Each clock has its own source.
 	 */
-	if (of_machine_is_compatible("apple,t6050")) {
+	if (dcp_fabric_t6050_xbar()) {
 		typeof(apple_t6050_dp_tunnel_clock) *fn =
 			symbol_get(apple_t6050_dp_tunnel_clock);
 
@@ -586,7 +626,7 @@ static int dcp_route_clock_rate(struct apple_dcp_typec_route *route,
 	}
 
 	/* A T8132 dcpext names its source (2 or 4), as T6030 does. */
-	if (of_machine_is_compatible("apple,t6030") || t8132) {
+	if (dcp_fabric_t6030_xbar() || t8132) {
 		typeof(apple_atc_dp_tunnel_rate_source) *fn;
 
 		if (t8132 ? apple_dp_tunnel_t8132_pclk(route->mux_index, dpin) < 0 :
@@ -3270,7 +3310,7 @@ int dcp_direct_crossbar_link(struct apple_dcp *dcp, bool up)
 	 * native26 pipeline, selecting a crossbar output only routes it;
 	 * link-up enables clocks.
 	 */
-	if (!on_link && !of_machine_is_compatible("apple,t6030") &&
+	if (!on_link && !dcp_fabric_t6030_xbar() &&
 	    !dcp_t6041_ext_v27(dcp) &&
 	    !dcp_t8132_ext_hw(dcp) && !dcp_is_ext26(dcp))
 		return 0;
@@ -3352,7 +3392,7 @@ int dcp_tunnel_set_rate(struct apple_dcp *dcp, struct phy *phy, u32 unit,
 		}
 		return ret;
 	}
-	if (of_machine_is_compatible("apple,t6030") &&
+	if (dcp_fabric_t6030_xbar() &&
 	    (unit || dcp->dptx_dfp_port != 1 + route->tunnel_dpin ||
 	     apple_dp_tunnel_t6030_pclk(route->mux_index,
 				      route->tunnel_dpin) < 0))

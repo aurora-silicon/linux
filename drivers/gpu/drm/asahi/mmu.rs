@@ -3473,6 +3473,100 @@ impl Vm {
         Ok(KernelMapping(ManuallyDrop::new(node)))
     }
 
+    /// Maps each `(addr, size, gem, prot)` of `maps` as [`Self::map_at`] without a guard does,
+    /// under one residency entry, one device-binding lease and one exec lock. On failure the
+    /// mappings made so far are dropped after the exec lock is released.
+    #[cfg(CONFIG_DRM_ASAHI_G15)]
+    pub(crate) fn map_at_many(
+        &self,
+        maps: &[(u64, usize, &gem::Object, Prot)],
+    ) -> Result<KVec<KernelMapping>> {
+        let _residency = self.enter_residency()?;
+        let mut leases = KVec::with_capacity(maps.len(), GFP_KERNEL)?;
+        let mut bos = KVec::with_capacity(maps.len(), GFP_KERNEL)?;
+        {
+            // End the bound-device lease before entering firmware/GPUVM waits.
+            let binding = self.device_binding.enter()?;
+            let dev = binding.device();
+            for &(_, _, gem, _) in maps {
+                let lease = crate::gem::held_sg_table(gem, dev)?.into_lease();
+                let bo = self.gpuvm.obtain(
+                    gem,
+                    pin_init!(VmBoData {
+                        newest_bind: AtomicU64::new(0),
+                        segments <- new_mutex!(None),
+                    }),
+                )?;
+                // Owned with its deferred cleanup from here: an error drains it after the
+                // binding ends (`bos` outlives this scope) and while the GPUVM is still held.
+                bos.push(MappingBo::new(bo, self.gpuvm.clone()), GFP_KERNEL)?;
+                prepare_sgt_segments(dev, gem, bos[bos.len() - 1].get()?, &lease)?;
+                leases.push(lease, GFP_KERNEL)?;
+            }
+        }
+
+        let mut mappings = KVec::with_capacity(maps.len(), GFP_KERNEL)?;
+        // Declared before the exec lock: every reservation-locking destructor runs after it.
+        let mut bos = bos.into_iter();
+        let mut spare_bo = None;
+        let mut failed_node = None;
+        // SAFETY: no other UniqRefGpuVm exists so `GpuVm::exec_lock()` is safe
+        let mut vm_exec = unsafe {
+            self.gpuvm.exec_lock_vm(None, false).inspect_err(|_| {
+                dev_err!(self.dev, "map_at_many(): Failed to exec_lock gpuvm\n");
+            })?
+        };
+        let inner = vm_exec.unique_gpuvm.data();
+        let mut ret = Ok(());
+        for (&(addr, size, gem, prot), bo) in maps.iter().zip(&mut bos) {
+            let mut vm_bo = Some(bo);
+            let uat_inner = inner.uat_inner.clone();
+            let result = inner.mm.reserve_node(
+                KernelMappingInner {
+                    owner: self.gpuvm.clone(),
+                    uat_inner,
+                    prot,
+                    bo: None,
+                    _gem: None,
+                    offset: 0,
+                    mapped_size: size,
+                    private: None,
+                },
+                addr,
+                size as u64,
+                0,
+            );
+            let mut node = match result {
+                Ok(node) => node,
+                Err(error) => {
+                    spare_bo = vm_bo;
+                    ret = Err(error);
+                    break;
+                }
+            };
+            {
+                let payload = node.as_mut().inner_mut();
+                payload.bo = vm_bo.take();
+                payload._gem = Some(gem::KernelMappingPin::new(gem));
+            }
+            if let Err(error) = inner.map_node(&node, prot) {
+                if inner.uat_inner.m4_adopted && inner.uat_inner.failed.load(Ordering::Acquire) {
+                    core::mem::forget(node);
+                } else {
+                    failed_node = Some(node);
+                }
+                ret = Err(error);
+                break;
+            }
+            // One slot per entry of `maps` is reserved: this cannot fail.
+            let _ = mappings.push_within_capacity(KernelMapping(ManuallyDrop::new(node)));
+        }
+        core::mem::drop(vm_exec);
+        drop((spare_bo, failed_node));
+        ret?;
+        Ok(mappings)
+    }
+
     /// Map a range of a GEM object into this Vm using GPUVM.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn bind_object<'drm>(

@@ -116,6 +116,8 @@ struct apple_pmp_report_offsets {
 	bool floor_all_clients;
 	bool floor_confirm;
 	bool start_at_probe;
+	/* Deep sleep: the CPU memory floor is published from .prepare to .suspend. */
+	bool floor_through_sleep_entry;
 };
 
 struct apple_pmp_start;
@@ -1903,6 +1905,8 @@ struct pmp_floor {
 	/* The DVFS-STATE response follows the floor (J613). */
 	bool confirm;
 	bool admitted, enabled, stopped, suspended, faulted;
+	/* Published by .prepare for a deep sleep, not by demand; .suspend drops it. */
+	bool sleep_raised;
 	const char *why;	/* refusal or fault reason */
 	unsigned int start_polls;
 	u64 initial, word, writes;
@@ -2039,6 +2043,8 @@ EXPORT_SYMBOL_GPL(apple_pmp_floor_gpu_activity);
  * The legacy firmware supplies measured windows instead of submission edges.
  * One window can span many governor samples. Keep its measured percentage
  * for one reporting interval, capped at one second if the firmware stops.
+ * An all-zero call clears the active window on a power transition; invalid,
+ * duplicate or older reports are ignored without clearing live demand.
  */
 void apple_pmp_floor_gpu_account(u64 start, u64 end, u64 hz, u64 busy_ns, unsigned int pct)
 {
@@ -2048,21 +2054,33 @@ void apple_pmp_floor_gpu_account(u64 start, u64 end, u64 hz, u64 busy_ns, unsign
 	spin_lock_irqsave(&pmp_floor_gpu.lock, flags);
 	f = pmp_floor_gpu.wake;
 	if (f && f->fw_active) {
-		u64 now = pmp_floor_fw_now();
-		u32 rate = arch_timer_get_rate();
+		if (!start && !end && !hz && !busy_ns && !pct) {
+			f->fw_span = 0;
+			f->fw_gpu_pct = 0;
+		} else {
+			u64 now = pmp_floor_fw_now();
+			u32 rate = arch_timer_get_rate();
+			u64 span = rate && hz == rate ?
+				pmp_floor_fw_span(start, end, now, f->fw_admitted, rate) : 0;
 
-		/* Legacy AGX timestamps run on the architectural system counter. */
-		f->fw_span = hz == rate ? pmp_floor_fw_span(start, end, now, f->fw_admitted,
-							    rate) : 0;
-		f->fw_end = end;
-		f->fw_gpu_pct = f->fw_span && pct <= 100 ? pct : 0;
-		if (f->fw_span)
-			f->fw_busy_ns += busy_ns;
-		if (f->fw_gpu_pct >= f->cfg.gpu_busy_pct &&
-		    pmp_floor_fw_live(end, f->fw_span, now)) {
-			pmp_floor_cancel_idle(f);
-			queue_delayed_work(system_freezable_power_efficient_wq, &f->work,
-					   msecs_to_jiffies(PMP_FLOOR_SAMPLE_MS));
+			/*
+			 * Legacy AGX timestamps run on the architectural system counter.
+			 * Ignore invalid, duplicate and older reports so a live window
+			 * expires on its own span instead of being cleared early.
+			 */
+			if (span && pct <= 100 && start >= f->fw_end) {
+				f->fw_span = span;
+				f->fw_end = end;
+				f->fw_gpu_pct = pct;
+				f->fw_busy_ns += busy_ns;
+				if (pct >= f->cfg.gpu_busy_pct &&
+				    pmp_floor_fw_live(end, span, now)) {
+					pmp_floor_cancel_idle(f);
+					queue_delayed_work(system_freezable_power_efficient_wq,
+							   &f->work,
+							   msecs_to_jiffies(PMP_FLOOR_SAMPLE_MS));
+				}
+			}
 		}
 	}
 	spin_unlock_irqrestore(&pmp_floor_gpu.lock, flags);
@@ -2177,6 +2195,8 @@ static void pmp_floor_fw_enable(struct pmp_floor *f, bool active)
 	f->fw_active = active;
 	f->fw_admitted = active ? pmp_floor_fw_now() : 0;
 	f->fw_span = 0;
+	f->fw_end = 0;
+	f->fw_gpu_pct = 0;
 	spin_unlock_irqrestore(&pmp_floor_gpu.lock, flags);
 }
 
@@ -2780,6 +2800,54 @@ static void apple_pmp_report_shutdown(struct platform_device *pdev)
 		pmp_floor_stop(rep->floor, "shutdown");
 }
 
+/*
+ * Deep sleep entry on T6030 and T8122. On macOS 27.2 (J516s, an external display on
+ * DCPEXT0), the CPU clients' DVFS requests are still up when the external DCP
+ * powers down for the sleep; macOS ramps them down over the next 0.3 s, then
+ * leaves the PMP alone for 0.9 s before its no-demand votes and the commit.
+ * An idle Linux has had its floor at level 0 for seconds by then, and the wake
+ * from such a sleep often hangs. Publish the floor here, before any device suspends; tasks
+ * and the governor's freezable work are frozen, so it stays up until
+ * .suspend, which runs after the display coprocessors' and publishes level 0
+ * as before. The commit comes seconds later.
+ */
+static int apple_pmp_report_prepare(struct device *dev)
+{
+	struct apple_pmp_report *rep = dev_get_drvdata(dev);
+	struct pmp_floor *f = rep ? rep->floor : NULL;
+
+	if (!f || !rep->offsets->floor_through_sleep_entry || !pm_suspend_via_firmware())
+		return 0;
+	mutex_lock(&f->lock);
+	if (f->admitted && f->enabled && !f->stopped && !f->faulted && !f->gov.raised) {
+		u64 now = ktime_get_ns();
+
+		f->gov.raised = true;
+		f->sleep_raised = true;
+		pmp_floor_raise(f, now);
+		dev_info(f->dev, "memory floor published for the sleep entry, word %#llx\n",
+			 f->word);
+	}
+	mutex_unlock(&f->lock);
+	return 0;
+}
+
+/* A sleep that ended before .suspend: the governor drops the floor when it finds no demand. */
+static void apple_pmp_report_complete(struct device *dev)
+{
+	struct apple_pmp_report *rep = dev_get_drvdata(dev);
+	struct pmp_floor *f = rep ? rep->floor : NULL;
+
+	if (!f)
+		return;
+	mutex_lock(&f->lock);
+	if (f->sleep_raised) {
+		f->sleep_raised = false;
+		pmp_floor_queue(f);
+	}
+	mutex_unlock(&f->lock);
+}
+
 /* System sleep: publish level 0 first, and sample again after resume. */
 static int apple_pmp_report_suspend(struct device *dev)
 {
@@ -2790,6 +2858,7 @@ static int apple_pmp_report_suspend(struct device *dev)
 		return 0;
 	mutex_lock(&f->lock);
 	WRITE_ONCE(f->suspended, true);
+	f->sleep_raised = false;
 	pmp_floor_fw_enable(f, false);
 	if (f->admitted && !f->stopped)
 		pmp_floor_release(f, ktime_get_ns(), "suspend");
@@ -2815,8 +2884,11 @@ static int apple_pmp_report_resume(struct device *dev)
 	return 0;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(apple_pmp_report_pm_ops, apple_pmp_report_suspend,
-				apple_pmp_report_resume);
+static const struct dev_pm_ops apple_pmp_report_pm_ops = {
+	.prepare = apple_pmp_report_prepare,
+	.complete = apple_pmp_report_complete,
+	SYSTEM_SLEEP_PM_OPS(apple_pmp_report_suspend, apple_pmp_report_resume)
+};
 
 /*
  * Whether to wait for the PMP to run. A report that names an enabled PMP in
@@ -2983,6 +3055,7 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t6030 = {
 	 * PMP running too, whether or not a display or GPU driver asks for it.
 	 */
 	.start_at_probe = true,
+	.floor_through_sleep_entry = true,
 	/*
 	 * macOS keeps bit 16 (storage/ANS, 0x10000) set in the request word
 	 * across the sleep commit; withdrawing it in suspend_late drops the
@@ -3013,6 +3086,8 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t8122 = {
 	.name = "T8122",
 	.fallback = "chosen.aurora,t8122-dcp=0 in the boot loader's configuration",
 	.pwrstate = "apple,t8122-pmgr-pwrstate",
+	/* The sleep entry is XNU's, traced on T6030; see apple_pmp_report_prepare(). */
+	.floor_through_sleep_entry = true,
 };
 
 /* The same PTD apertures; its startup belongs to the native PMP supplier. */
@@ -3075,15 +3150,20 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t6041 = {
 
 /*
  * T8132 (M4): the PMP node's ptd-range table names PTD entries 1 (PMP-STATUS),
- * 392 (SOC-DEV-PS-REQ), 400 (SOC-DEV-PS-ACK) and 465 (FAST-DIE-CE, two
- * lanes). Its fast-die-ctrl-ce-map puts the EACC loop on lane 0 and the PACC
- * and ANE loops on lane 1, and the clpc node's ptd-ranges include it. A boot
- * trace of macOS under the hypervisor reads FAST-DIE-CE as one 128-bit access
- * and no PTD word 32 bits wide, so the effort is read as a 64-bit word.
+ * 392 (SOC-DEV-PS-REQ), 400 (SOC-DEV-PS-ACK), 408..431 (SOC-DEV-DVFS) and
+ * 465 (FAST-DIE-CE, two lanes). Reads are 16 bytes per entry from the base
+ * and writes 8 bytes per entry from base + 0x10000. Its fast-die-ctrl-ce-map
+ * puts the EACC loop on lane 0 and the PACC and ANE loops on lane 1, and the
+ * clpc node's ptd-ranges include it. A boot trace of macOS under the hypervisor
+ * reads FAST-DIE-CE as one 128-bit access and no PTD word 32 bits wide, so the
+ * effort is read as a 64-bit word.
  */
 static const struct apple_pmp_report_offsets apple_pmp_offsets_t8132 = {
 	.tgt_read = 0x1880,
 	.tgt_write = 0x10c40,
+	.update = 0x10000,
+	.dvfs_first = 408,
+	.dvfs_count = 24,
 	.actual = 0x1900,
 	.status = 0x10,
 	.fast_die = 0x1d10,

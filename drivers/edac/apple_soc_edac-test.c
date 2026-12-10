@@ -505,6 +505,75 @@ static void edac_test_t8140_ni_table(struct kunit *test)
 			KUNIT_EXPECT_NE(test, (unsigned int)hw->ni[j].index, i);
 }
 
+/* T8132 NI blocks sit on claimed NI lines 20-29 with reg 9-18 and valid words. */
+static void edac_test_t8132_ni_table(struct kunit *test)
+{
+	const struct apple_soc_edac_hw *hw =
+		edac_test_hw(test, "apple,t8132-error-handler");
+	unsigned int i, j;
+
+	KUNIT_EXPECT_EQ(test, hw->nni, (size_t)10);
+	for (i = 0; i < hw->nni; i++) {
+		const struct apple_soc_edac_ni *ni = &hw->ni[i];
+		const char *name = apple_soc_edac_source(hw, ni->index);
+
+		KUNIT_ASSERT_NOT_NULL(test, name);
+		KUNIT_EXPECT_EQ(test, strncmp(name, "ni", 2), 0);
+		KUNIT_EXPECT_NE(test, ni->words, 0U);
+		KUNIT_EXPECT_EQ(test, ni->status % 4, 0);
+		KUNIT_EXPECT_GE(test, ni->reg, 9);
+		KUNIT_EXPECT_LE(test, ni->reg, 18);
+		for (j = 0; j < i; j++) {
+			KUNIT_EXPECT_NE(test, ni->index, hw->ni[j].index);
+			KUNIT_EXPECT_NE(test, ni->reg, hw->ni[j].reg);
+		}
+	}
+	/* SEP and PMGR lines have no NI status block. */
+	for (i = 0; i < 10; i++)
+		for (j = 0; j < hw->nni; j++)
+			KUNIT_EXPECT_NE(test, (unsigned int)hw->ni[j].index, i);
+}
+
+/* T8132 NI IRQ decodes and acknowledges both multi-word and single-word blocks. */
+static void edac_test_irq_t8132_ni_error(struct kunit *test)
+{
+	const struct apple_soc_edac_hw *hw =
+		edac_test_hw(test, "apple,t8132-error-handler");
+	struct edac_test_ctx *ctx;
+
+	/* ni0 (index 20): words 0x1ffdfff (bit 13 is outside the mask). */
+	ctx = edac_test_line(test, hw, 20);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->irq.ni);
+	ctx->fake.regs[0] = 0x10;
+	ctx->fake.regs[13] = 0x1;
+	ctx->fake.regs[24] = 0x20;
+	KUNIT_EXPECT_EQ(test, edac_test_fire(test, ctx, 0), 0UL);
+	KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), 1U);
+	KUNIT_EXPECT_EQ(test, ctx->fake.regs[0], 0U);
+	KUNIT_EXPECT_EQ(test, ctx->fake.regs[13], 1U);
+	KUNIT_EXPECT_EQ(test, ctx->fake.regs[24], 0U);
+	KUNIT_EXPECT_EQ(test, ctx->fake.acks[0], 1U);
+	KUNIT_EXPECT_EQ(test, ctx->fake.acks[13], 0U);
+	KUNIT_EXPECT_EQ(test, ctx->fake.acks[24], 1U);
+
+	/* ni8 (index 28) and ni9 (index 29): single status word (0x1). */
+	ctx = edac_test_line(test, hw, 28);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->irq.ni);
+	ctx->fake.regs[0] = 0x80;
+	KUNIT_EXPECT_EQ(test, edac_test_fire(test, ctx, 0), 0UL);
+	KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), 1U);
+	KUNIT_EXPECT_EQ(test, ctx->fake.regs[0], 0U);
+	KUNIT_EXPECT_EQ(test, ctx->fake.reads, 2U);
+
+	ctx = edac_test_line(test, hw, 29);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->irq.ni);
+	ctx->fake.regs[0] = 0x4;
+	KUNIT_EXPECT_EQ(test, edac_test_fire(test, ctx, 0), 0UL);
+	KUNIT_EXPECT_EQ(test, edac_test_ue(ctx), 1U);
+	KUNIT_EXPECT_EQ(test, ctx->fake.regs[0], 0U);
+	KUNIT_EXPECT_EQ(test, ctx->fake.reads, 2U);
+}
+
 static void edac_test_event_log_source(struct kunit *test)
 {
 	unsigned int h;
@@ -802,7 +871,7 @@ static void edac_test_irq_no_status(struct kunit *test)
 		{ "apple,t8103-error-handler", 2 },		/* sep */
 		{ "apple,t8112-error-handler", 2 },		/* sep */
 		{ "apple,t8122-error-handler", 28 },	/* ni0, no status on T8122 */
-		{ "apple,t8132-error-handler", 20 },	/* ni0, no status on T8132 */
+		{ "apple,t8132-error-handler", 9 },	/* pmgr */
 		{ "apple,t8140-error-handler", 24 },	/* nsi */
 		{ "apple,t8152-error-handler", 17 },	/* ni0, no status on T8152 */
 		{ "apple,t6000-event-log", 0 },
@@ -1768,6 +1837,7 @@ static struct kunit_case apple_soc_edac_test_cases[] = {
 	KUNIT_CASE(edac_test_has_irq),
 	KUNIT_CASE(edac_test_tables),
 	KUNIT_CASE(edac_test_t6041_status_lines),
+	KUNIT_CASE(edac_test_t8132_ni_table),
 	KUNIT_CASE(edac_test_t8140_ni_table),
 	KUNIT_CASE(edac_test_event_log_source),
 	KUNIT_CASE(edac_test_of_match),
@@ -1784,6 +1854,7 @@ static struct kunit_case apple_soc_edac_test_cases[] = {
 	KUNIT_CASE(edac_test_irq_t6041_empty),
 	KUNIT_CASE(edac_test_irq_t6041_sticky),
 	KUNIT_CASE(edac_test_irq_no_status),
+	KUNIT_CASE(edac_test_irq_t8132_ni_error),
 	KUNIT_CASE(edac_test_irq_ni_error),
 	KUNIT_CASE(edac_test_irq_ni_empty_sticky),
 	KUNIT_CASE(edac_test_event_log_status_words),
