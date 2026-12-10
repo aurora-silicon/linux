@@ -186,6 +186,12 @@ that must fail.
   record, FwUtil tunables and auxiliary operating-point table shape of the M1/M2 27.2 driver
   against `drivers/gpu/drm/asahi/gpu-g14-queues.json` (the macOS 27.2 driver and firmware).
 
+- `gpu-m5-layout-check.py`: `drivers/gpu/drm/asahi/gpu-m5-layout.json` (the
+  words the macOS 27.0 and 27.2 GPU drivers for the M5 Pro and Max use in the
+  HW data, power policy, status B and status config objects) against
+  `g17/fw/m5/initdata.rs`: the offsets in its WORDS, and the bands that move
+  the 27.0 power policy and status config to 27.2.
+
 - `gpu-image-check.py`: `drivers/gpu/drm/asahi/gpu-fw-images.json` (per
   firmware build, GPU image, role and silicon revision member, the loaded
   segments of the firmware image: offset from the first segment and size,
