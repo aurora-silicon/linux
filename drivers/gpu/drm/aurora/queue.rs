@@ -7010,6 +7010,8 @@ impl Queue {
                                 matrix_ops,
                                 resource_control: if cmd.has_resources {
                                     cmd.compute_plan.resource_control()
+                                } else if is_m5 && crate::chip::m5_board().common26 {
+                                    resources::COMMON26_DEFAULT_RESOURCE_CONTROL
                                 } else {
                                     resources::DEFAULT_RESOURCE_CONTROL
                                 },
@@ -7019,6 +7021,7 @@ impl Queue {
                                     resources::DEFAULT_RESOURCE_POLICY
                                 },
                                 g17d: is_m5 && crate::chip::m5_board().g17d_forms,
+                                common26: is_m5 && crate::chip::m5_board().common26,
                             };
 
                             // SAFETY: `desc_off + 0x1000 <= descriptors.size`.
@@ -7074,6 +7077,7 @@ impl Queue {
                                     self.vm.asid(),
                                     is_m5,
                                     is_m5 && crate::chip::m5_board().g17d_forms,
+                                    is_m5 && crate::chip::m5_board().common26,
                                     matrix_ops,
                                 );
                             }

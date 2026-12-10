@@ -1057,6 +1057,7 @@ mod tests {
                 resource_control: resources::DEFAULT_RESOURCE_CONTROL,
                 resource_policy: resources::DEFAULT_RESOURCE_POLICY,
                 g17d: false,
+                common26: false,
             };
             cmd::encode_sksm_compute_m5(&mut d, &args);
             let sub_seq = u64::from_le_bytes([
@@ -1128,6 +1129,7 @@ mod tests {
             resource_control: 0x94b,
             resource_policy: 0x200_0040_0020,
             g17d: false,
+            common26: false,
         };
         cmd::encode_sksm_compute_m5(&mut d, &margs);
         /* The plan's resource words land in the main program's first resource writes. */
@@ -1218,6 +1220,7 @@ mod tests {
                 true,
                 false,
                 false,
+                false,
             );
             let types = u64::from_le_bytes([
                 ke[0x180], ke[0x181], ke[0x182], ke[0x183], ke[0x184], ke[0x185], ke[0x186],
@@ -1239,6 +1242,7 @@ mod tests {
             32,
             6,
             true,
+            false,
             false,
             true,
         );
@@ -1293,6 +1297,7 @@ mod tests {
             6,
             true,
             true,
+            false,
             false,
         );
         assert_eq!(rd64(&ke, 0x138), 1 << 6);
@@ -7184,6 +7189,83 @@ mod tests {
             graph_digest(j700, abi::select_profile(j700, core::ptr::null_mut())),
             0xe769_5435_83c2_79de
         );
+    }
+
+    /// The common 26A428 GPU's compute kicks are stock's, word for word: each digest is that of
+    /// stock's own descriptor and kick entry (`Descriptor::write`, `KickEntry::new`, with the J813
+    /// board, g17/queue/compute.rs:3376-3470) for the same kick of the offline word diff, its
+    /// parent in flight with one dependency and then retired with none.
+    #[test]
+    fn test_common26_compute_matches_stock() {
+        for (retired, deps, expected) in [
+            (
+                false,
+                &[(1u32, 0x777u64, 1u64)][..],
+                0xe107_ddaa_2a9e_52ddu64,
+            ),
+            (true, &[][..], 0xbf9e_fcf4_2a45_a9de),
+        ] {
+            let args = cmd::SksmComputeArgs {
+                desc_low_va: 0x80_1800_4000,
+                preempt_gva: 0x80_1100_0000,
+                operand_gva: 0x80_1200_0000,
+                usage_gva: 0x80_1300_0000,
+                usage_fw_va: 0xffff_fe00_1300_0000,
+                cdm_base_va: 0x10_0040_4000,
+                cdm_end_va: 0x10_0040_40fc,
+                sampler_heap_va: 0,
+                sampler_count: 0,
+                usc_exec_base: 0,
+                work_state_va: 0xffff_fe00_1400_4100,
+                work_state_word: 0x41,
+                free_list_slot: 35,
+                free_list_control_va: 0xffff_fe00_1500_0000,
+                stamp_va: 0xffff_fe00_1600_0300,
+                aux_stamp_va: 0xffff_fe00_1600_0308,
+                status_va: [0xffff_fe00_1600_0310, 0xffff_fe00_1600_0318],
+                ts_start_va: 0xffff_fe00_1700_1000,
+                ts_end_va: 0xffff_fe00_1700_1008,
+                qid: 35,
+                context_id: 8,
+                context_generation: 0,
+                kick_ts: 0x1234,
+                kick_count: 0x99,
+                parent_pipelined: retired,
+                stamp_val: 0x1234u32.wrapping_mul(0x100),
+                num_clusters: 1,
+                matrix_ops: false,
+                resource_control: resources::COMMON26_DEFAULT_RESOURCE_CONTROL,
+                resource_policy: resources::DEFAULT_RESOURCE_POLICY,
+                g17d: false,
+                common26: true,
+            };
+            let mut d = [0u8; 0x1000];
+            cmd::encode_sksm_compute_m5(&mut d, &args);
+            let mut ke = [0u8; 0x200];
+            cmd::encode_sksm_kick_entry(
+                &mut ke,
+                35,
+                2,
+                0x1234,
+                0x1233,
+                retired,
+                deps,
+                0xffff_fe00_1800_4000,
+                0x80_1800_4000,
+                0xffff_fe00_1900_0000,
+                35,
+                8,
+                true,
+                false,
+                true,
+                false,
+            );
+            let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+            for &byte in Iterator::chain(d.iter(), ke.iter()) {
+                digest = (digest ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+            }
+            assert_eq!(digest, expected);
+        }
     }
 
     #[test]

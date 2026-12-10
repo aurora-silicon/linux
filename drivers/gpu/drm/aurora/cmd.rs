@@ -264,6 +264,9 @@ pub(crate) struct SksmComputeArgs {
     pub(crate) resource_policy: u64,
     /// M5: the board takes the G17D host encodings (`M5Board::g17d_forms`).
     pub(crate) g17d: bool,
+    /// M5: the board runs the common 26A428 interface, whose forms are the J813's (stock
+    /// `Board::j813_forms`).
+    pub(crate) common26: bool,
 }
 
 /// Encode wire-exact G17P HAL200 (26A428) ComputeDescriptor (0x1000-byte prefix).
@@ -387,10 +390,12 @@ pub(crate) fn encode_sksm_compute_m5(d: &mut [u8], a: &SksmComputeArgs) {
     let operand = crate::chip::m5_operand(a.num_clusters);
     let region: u64 = operand.bank;
     let aux_off: u64 = operand.tail;
-    let dispatch: u64 = if a.num_clusters > 4 {
-        0x10c0_88fc
-    } else {
-        0x10c0_8860
+    /* The J813 forms' dispatch base is the normal one (stock `J813_TUPLE`), the others' the
+     * qualified one; above four clusters it carries the topology term. */
+    let dispatch: u64 = match (a.common26, a.num_clusters > 4) {
+        (true, _) => 0x14c0_8a60,
+        (false, true) => 0x10c0_88fc,
+        (false, false) => 0x10c0_8860,
     };
 
     let m5_ordinal = a.kick_count.wrapping_add(1);
@@ -411,6 +416,21 @@ pub(crate) fn encode_sksm_compute_m5(d: &mut [u8], a: &SksmComputeArgs) {
             1,
             1,
             0,
+            a.kick_count,
+            0x1480u64,
+            0,
+        )
+    } else if a.common26 {
+        /* The J813 forms (stock g17/fw/m5/compute.rs:73-90, 152-176 `counted_forms`,
+         * `J813_TUPLE`; g17/queue/compute.rs:3376-3415): a single compute channel's identity
+         * 1/1, the queue's ordinal one-based as the submit sequence and its count of earlier
+         * compute kicks as the completion ordinal, the preemption state at +0x1480 and an
+         * auxiliary control of 0. */
+        (
+            0x0000_0001_0000_0001u64,
+            1,
+            1,
+            u64::from(a.kick_count) + 1,
             a.kick_count,
             0x1480u64,
             0,
@@ -518,11 +538,24 @@ pub(crate) fn encode_sksm_compute_m5(d: &mut [u8], a: &SksmComputeArgs) {
     put_u64(d, 0xf8c, a.ts_start_va);
     put_u64(d, 0xf94, a.ts_end_va);
 
-    /* M5 tail starting at +0xfac */
-    put_u64(d, 0xfac, a.free_list_control_va);
-    d[0xfb4] = u8::from(a.free_list_control_va != 0);
-    put_u64(d, 0xfc5, a.usage_fw_va);
-    put_u64(d, 0xfcd, 1);
+    /* M5 tail from +0xfac: the shared control and its enable byte, the event metadata, the usage
+     * object and the completion identity. The common 26A428 firmware reads them six bytes later,
+     * and its forms carry the J813's metadata and identity (stock g17/fw/m5/compute.rs:80-88
+     * `completion_forms`, :524-537 `COMMON26_TAIL_INSERT`, :716-727). */
+    let (t, metadata, identity) = if a.common26 {
+        (
+            6,
+            [0, 0, 0x55, 0x01, 0, 0, 0, 0, 0, 0, 0x85, 0, 0, 0, 0, 0],
+            0x0400_0000_0000_0002,
+        )
+    } else {
+        (0, [0; 16], 1)
+    };
+    put_u64(d, 0xfac + t, a.free_list_control_va);
+    d[0xfb4 + t] = u8::from(a.free_list_control_va != 0);
+    d[0xfb5 + t..0xfc5 + t].copy_from_slice(&metadata);
+    put_u64(d, 0xfc5 + t, a.usage_fw_va);
+    put_u64(d, 0xfcd + t, identity);
 }
 
 /// Encode 0x200-byte SKSM KickEntry for a compute submission.
@@ -542,6 +575,7 @@ pub(crate) fn encode_sksm_kick_entry(
     context_id: u32,
     is_m5: bool,
     g17d: bool,
+    common26: bool,
     matrix_ops: bool,
 ) {
     dst[..0x200].fill(0);
@@ -575,9 +609,13 @@ pub(crate) fn encode_sksm_kick_entry(
         parent_ts | (u64::from(qid) << 40),
     );
     if is_m5 {
-        /* With the G17D forms the implicit parent always takes the completion class (stock
-         * g17/fw/m5/compute.rs:54-78 `parent_dependency`, `counted_forms`). */
-        let ptype: u64 = if parent_pipelined && !g17d { 2 } else { 1 };
+        /* With the G17D and J813 forms the implicit parent always takes the completion class
+         * (stock g17/fw/m5/compute.rs:54-78 `parent_dependency`, `counted_forms`). */
+        let ptype: u64 = if parent_pipelined && !g17d && !common26 {
+            2
+        } else {
+            1
+        };
         dep_types |= ptype << (dep_count * 2);
     }
     dep_count += 1;
@@ -589,7 +627,11 @@ pub(crate) fn encode_sksm_kick_entry(
         | (0xffffu64 << 48);
     put_u64(dst, 0x020, dep_ctrl);
 
-    if is_m5 {
+    if is_m5 && common26 {
+        /* The J813 forms: event 64 + the context, without the gate (stock
+         * g17/fw/m5/compute.rs:106-125 `kick_event_mask`). */
+        put_u64(dst, 0x130, 1u64 << (context_id & 63));
+    } else if is_m5 {
         /* The context's pool event, 64 x 2 + the context, and with the G17D forms the
          * entry-signal gate, event 254 (stock g17/fw/m5/compute.rs:106-133 `kick_event_mask`). */
         put_u64(dst, 0x138, 1u64 << (context_id & 63));

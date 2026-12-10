@@ -35,6 +35,10 @@ const SHARED_BUDGET: u32 = 114688;
 /// Resource-control word of a dispatch without a plan (stock `queue/compute.rs`
 /// `plan.map_or(0x54b, ..)`): one primary unit, equal to the plan of an empty program.
 pub(crate) const DEFAULT_RESOURCE_CONTROL: u64 = 0x54b;
+/// The same on the common 26A428 interface: macOS 27.0 on the J813 runs every compute program with
+/// one secondary and one imageblock unit beside the primary one (stock `queue/compute.rs`
+/// `if board.j813_forms() { 0x0104_054b } else { 0x54b }`).
+pub(crate) const COMMON26_DEFAULT_RESOURCE_CONTROL: u64 = 0x0104_054b;
 /// Low half of the first resource-policy write; the plan's pressure fills bits 32.. (stock
 /// `queue/compute.rs` `u64::from(p.pressure) << 32 | 0x0040_0020`).
 const RESOURCE_POLICY_LOW: u64 = 0x0040_0020;
