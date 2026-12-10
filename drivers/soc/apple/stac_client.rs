@@ -662,20 +662,27 @@ impl SepData {
     /// `ta_pair`. On success the lifecycle goes on as after `ta_pair`; on
     /// failure the keyboard stays unpaired and `ta_pair` can still run.
     fn stac_autopair(&self) -> Option<Event> {
-        dev_info!(self.dev, "stac: pairing the keyboard (ta_autopair)\n");
+        dev_info_ratelimited!(self.dev, "stac: pairing the keyboard (ta_autopair)\n");
         match self.stac_ta_pair_steps() {
             Ok(id) => match self.stac_query_pairing(&id) {
                 Query::State(s) if s.paired => {
-                    dev_info!(self.dev, "stac: pairing done; the enclave reports paired=true\n");
+                    dev_info_ratelimited!(
+                        self.dev,
+                        "stac: pairing done; the enclave reports paired=true\n"
+                    );
                     Some(Event::Paired)
                 }
                 other => {
-                    dev_info!(self.dev, "stac: pairing ran but the enclave state is {:?}\n", other);
+                    dev_info_ratelimited!(
+                        self.dev,
+                        "stac: pairing ran but the enclave state is {:?}\n",
+                        other
+                    );
                     None
                 }
             },
             Err(stop) => {
-                dev_info!(self.dev, "stac: automatic pairing stopped: {:?}\n", stop);
+                dev_info_ratelimited!(self.dev, "stac: automatic pairing stopped: {:?}\n", stop);
                 None
             }
         }
@@ -689,21 +696,29 @@ impl SepData {
         }
         let state = self.stac_lc.lock().state();
         if state != State::Unpaired {
-            dev_info!(self.dev, "stac: pairing not started: keyboard {:?}, not unpaired\n", state);
+            dev_info_ratelimited!(
+                self.dev,
+                "stac: pairing not started: keyboard {:?}, not unpaired\n",
+                state
+            );
             return Err(EBUSY);
         }
-        dev_info!(self.dev, "stac: pairing the keyboard\n");
+        dev_info_ratelimited!(self.dev, "stac: pairing the keyboard\n");
         match self.stac_ta_pair_steps() {
             Ok(id) => {
                 let q = self.stac_query_pairing(&id);
                 match q {
-                    Query::State(s) => dev_info!(
+                    Query::State(s) => dev_info_ratelimited!(
                         self.dev,
                         "stac: pairing done; the enclave reports paired={} authorized={}\n",
                         s.paired,
                         s.authorized
                     ),
-                    other => dev_info!(self.dev, "stac: pairing done; state query failed ({:?})\n", other),
+                    other => dev_info_ratelimited!(
+                        self.dev,
+                        "stac: pairing done; state query failed ({:?})\n",
+                        other
+                    ),
                 }
                 let paired = matches!(q, Query::State(s) if s.paired);
                 if paired {
@@ -714,7 +729,7 @@ impl SepData {
                 }
             }
             Err(stop) => {
-                dev_info!(self.dev, "stac: pairing stopped: {:?}\n", stop);
+                dev_info_ratelimited!(self.dev, "stac: pairing stopped: {:?}\n", stop);
                 Err(match stop {
                     PairStop::NoChain => ENOENT,
                     PairStop::WrongChain => EKEYREJECTED,
@@ -776,7 +791,10 @@ impl SepData {
         // pairing goes on and replaces the keyboard's record, as macOS does
         // after Linux paired it.
         if wire::parse_pairing_check(&r).map_err(|e| kb(check_seq, e))? {
-            dev_info!(self.dev, "stac: keyboard is paired to this host key elsewhere; pairing again\n");
+            dev_info_ratelimited!(
+                self.dev,
+                "stac: keyboard is paired to this host key elsewhere; pairing again\n"
+            );
         }
 
         // Step 3: the keyboard's pairing ephemeral point, then 0x03.
@@ -846,7 +864,7 @@ impl SepData {
         }
         let state = self.stac_lc.lock().state();
         if state != State::Session {
-            dev_info!(
+            dev_info_ratelimited!(
                 self.dev,
                 "stac: session not started: keyboard {:?}, no session wanted\n",
                 state
@@ -856,7 +874,7 @@ impl SepData {
         // From now on the session, connection-state and detach-finalise steps
         // run rather than being held.
         self.stac_ta_session.store(true, Relaxed);
-        dev_info!(self.dev, "stac: running the per-connection session\n");
+        dev_info_ratelimited!(self.dev, "stac: running the per-connection session\n");
         match self.stac_ta_session_steps() {
             Ok(()) => {
                 // The lifecycle takes it from here (connection state 1).
@@ -864,7 +882,7 @@ impl SepData {
                 Ok(())
             }
             Err(stop) => {
-                dev_info!(self.dev, "stac: session stopped: {:?}\n", stop);
+                dev_info_ratelimited!(self.dev, "stac: session stopped: {:?}\n", stop);
                 self.stac_ta_event(Event::Failed);
                 Err(match stop {
                     SessionStop::Transport(_, e) => Error::from_errno(e),
@@ -975,7 +993,7 @@ impl SepData {
         match self.stac_ta_session_steps() {
             Ok(()) => Event::SessionReady,
             Err(stop) => {
-                dev_info!(self.dev, "stac: session stopped: {:?}\n", stop);
+                dev_info_ratelimited!(self.dev, "stac: session stopped: {:?}\n", stop);
                 Event::Failed
             }
         }
@@ -989,12 +1007,12 @@ impl SepData {
         match self.stac_call(stac_ops::Op::ConnectionState.opcode(), &req, 0) {
             Ok(crate::stac::Reply::Body(body)) if stac_ops::expect_empty(&body).is_ok() => {
                 if up {
-                    dev_info!(self.dev, "stac: keyboard session up\n");
+                    dev_info_ratelimited!(self.dev, "stac: keyboard session up\n");
                 }
                 up.then_some(Event::Connected)
             }
             other => {
-                dev_info!(
+                dev_info_ratelimited!(
                     self.dev,
                     "stac: connection state {} not acknowledged ({})\n",
                     u8::from(up),
@@ -1011,7 +1029,7 @@ impl SepData {
         let req = stac_ops::finalize_request(id);
         match self.stac_call(stac_ops::Op::Finalize.opcode(), &req, 0) {
             Ok(crate::stac::Reply::Body(body)) if stac_ops::expect_empty(&body).is_ok() => {}
-            other => dev_info!(
+            other => dev_info_ratelimited!(
                 self.dev,
                 "stac: detach finalise not acknowledged ({})\n",
                 if other.is_ok() { "refused or malformed" } else { "no reply" }
@@ -1049,7 +1067,7 @@ impl SepData {
         }
         let session_on = self.stac_ta_session.load(Relaxed);
         if !runs_read_only(action) && !(session_on && runs_with_session(action)) {
-            dev_info!(
+            dev_info_ratelimited!(
                 self.dev,
                 "stac: keyboard {:?}: next step {} held ({})\n",
                 state,
@@ -1073,13 +1091,13 @@ impl SepData {
             Action::QueryPairing(id) => {
                 let q = self.stac_query_pairing(id);
                 match q {
-                    Query::State(s) => dev_info!(
+                    Query::State(s) => dev_info_ratelimited!(
                         self.dev,
                         "stac: keyboard identified; the enclave reports paired={} authorized={}\n",
                         s.paired,
                         s.authorized
                     ),
-                    other => dev_info!(
+                    other => dev_info_ratelimited!(
                         self.dev,
                         "stac: keyboard identified; pairing-state query failed ({:?})\n",
                         other
@@ -1110,7 +1128,7 @@ impl SepData {
         let body = match reply {
             Ok(crate::stac::Reply::Body(body)) => body,
             other => {
-                dev_info!(
+                dev_info_ratelimited!(
                     self.dev,
                     "stac: host attestation object: no usable reply ({})\n",
                     if other.is_ok() { "refused or malformed" } else { "no reply" }
@@ -1121,17 +1139,21 @@ impl SepData {
         let len = match stac_ops::parse_host_object_len(&body) {
             Ok(len) => len,
             Err(_) => {
-                dev_info!(self.dev, "stac: host attestation object: malformed\n");
+                dev_info_ratelimited!(self.dev, "stac: host attestation object: malformed\n");
                 return;
             }
         };
         match crate::image::sha256(&body[stac_ops::WORD..stac_ops::WORD + len]) {
-            Ok(d) => dev_info!(
+            Ok(d) => dev_info_ratelimited!(
                 self.dev,
                 "stac: host attestation object: {} bytes, sha256 {:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}\n",
                 len, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]
             ),
-            Err(_) => dev_info!(self.dev, "stac: host attestation object: {} bytes (no digest)\n", len),
+            Err(_) => dev_info_ratelimited!(
+                self.dev,
+                "stac: host attestation object: {} bytes (no digest)\n",
+                len
+            ),
         }
     }
 
