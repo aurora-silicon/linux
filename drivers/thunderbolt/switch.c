@@ -1849,7 +1849,7 @@ static int tb_switch_set_authorized(struct tb_switch *sw, unsigned int val)
 	const struct tb_nhi_ops *ops = sw->tb->nhi->ops;
 	bool hooked = tb_switch_disapprove_hooked(sw, val), begun = false;
 	char envp_string[13];
-	int ret = -EINVAL;
+	int ret = -EINVAL, err;
 	char *envp[] = { envp_string, NULL };
 
 	/*
@@ -1864,9 +1864,11 @@ static int tb_switch_set_authorized(struct tb_switch *sw, unsigned int val)
 	 */
 	if (hooked) {
 		begun = ops->pci_tunnel_disapprove_begin(sw->tb->nhi, sw);
-		ret = mutex_lock_interruptible(&sw->tb->lock);
-		if (ret)
+		err = mutex_lock_interruptible(&sw->tb->lock);
+		if (err) {
+			ret = err;
 			goto end;
+		}
 		if (sw->is_unplugged || !device_is_registered(&sw->dev)) {
 			ret = -ENODEV;
 			goto unlock;
@@ -1964,8 +1966,9 @@ static ssize_t authorized_store(struct device *dev,
 	pm_runtime_put_autosuspend(&sw->dev);
 
 	if (kn) {
-		sysfs_unbreak_active_protection(kn);
+		/* The last put may release the domain: not under kn->active. */
 		tb_domain_put(tb);
+		sysfs_unbreak_active_protection(kn);
 	}
 	return ret ? ret : count;
 }

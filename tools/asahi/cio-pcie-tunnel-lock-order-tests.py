@@ -116,9 +116,20 @@ MUTATIONS = {
                                'kn = sysfs_keep_active_protection();'),
     # tb->lock by trylock: a busy tb->lock restarts the write and the hierarchy comes back.
     'disapprove-trylock': ('tb_switch_set_authorized',
-                           'ret = mutex_lock_interruptible(&sw->tb->lock);\n\t\tif (ret)\n\t\t\tgoto end;',
-                           'if (!mutex_trylock(&sw->tb->lock)) {\n\t\t\tret = restart_syscall();\n'
-                           '\t\t\tgoto end;\n\t\t}'),
+                           'err = mutex_lock_interruptible(&sw->tb->lock);\n\t\tif (err) {\n'
+                           '\t\t\tret = err;\n\t\t\tgoto end;\n\t\t}',
+                           '(void)err;\n\t\tif (!mutex_trylock(&sw->tb->lock)) {\n'
+                           '\t\t\tret = restart_syscall();\n\t\t\tgoto end;\n\t\t}'),
+    # The lock's result overwrites -EINVAL: a second deauthorization succeeds.
+    'lock-ret-overwrites-einval': ('tb_switch_set_authorized',
+                                   'err = mutex_lock_interruptible(&sw->tb->lock);\n\t\tif (err) {\n'
+                                   '\t\t\tret = err;\n\t\t\tgoto end;\n\t\t}',
+                                   '(void)err;\n\t\tret = mutex_lock_interruptible(&sw->tb->lock);\n'
+                                   '\t\tif (ret)\n\t\t\tgoto end;'),
+    # The last domain put runs with the attribute's active reference held again.
+    'put-after-unbreak': ('authorized_store',
+                          '\t\ttb_domain_put(tb);\n\t\tsysfs_unbreak_active_protection(kn);',
+                          '\t\tsysfs_unbreak_active_protection(kn);\n\t\ttb_domain_put(tb);'),
     # The store holds only the router: a port stop frees the domain under it.
     'no-domain-ref': ('authorized_store', [('tb = tb_domain_get(sw->tb);', 'tb = sw->tb;'),
                                            ('\t\t\ttb_domain_put(tb);\n', '\t\t\t(void)tb;\n'),
@@ -258,8 +269,15 @@ static void mutex_lock(struct mutex *l)
 	lm_acquire(&l->m);
 }
 
+static bool lock_interrupted;
+
+/* A fatal signal while the writer waits: the wait ends without the lock. */
 static int mutex_lock_interruptible(struct mutex *l)
 {
+	if (lock_interrupted) {
+		lock_interrupted = false;
+		return -EINTR;
+	}
 	mutex_lock(l);
 	return 0;
 }
@@ -661,7 +679,9 @@ static struct tb_switch *tb_to_switch(struct device *dev) { return container_of(
 
 static void release_domain(void)
 {
-	/* tb_domain_release(); apple_nhi_remove() stops waiting and devres frees the NHI. */
+	/* tb_domain_release() destroys the domain's workqueue; then the NHI goes. */
+	if (kn_active.held)
+		FAIL("domain released with the authorized attribute's active reference held");
 	domain_freed = true;
 }
 
@@ -811,7 +831,7 @@ static void setup(void)
 					     .dev.registered = true };
 	domain_refs = 0;
 	domain_removed = domain_freed = false;
-	tb_contended = restarted = disapprove_fail = false;
+	tb_contended = restarted = disapprove_fail = lock_interrupted = false;
 	before_tb_lock = NULL;
 	during_quiesce = NULL;
 	acio.dev = &cio_dev;
@@ -1219,6 +1239,32 @@ static void port_stop(void)
 		release_domain();
 }
 
+static void case_deauthorize_twice(void)
+{
+	setup();
+	router_live = true;
+	CHECK(!post_activate());
+	run_work();
+	CHECK(store(&first_router, "0") == 1);
+	/* Already deauthorized: -EINVAL, as upstream. */
+	CHECK(store(&first_router, "0") == -EINVAL);
+	CHECK(!acio.pcie_tunnel_holds && !strcmp(events, "AQ"));
+}
+
+static void case_deauthorize_interrupted(void)
+{
+	setup();
+	router_live = true;
+	CHECK(!post_activate());
+	run_work();
+	/* Killed while waiting for tb->lock: nothing withdrawn, the hierarchy comes back. */
+	lock_interrupted = true;
+	CHECK(store(&first_router, "0") == -EINTR);
+	CHECK(first_router.authorized && !acio.pcie_tunnel_holds && acio.pcie_tunnel_requested);
+	run_work();
+	CHECK(!strcmp(events, "AQA"));
+}
+
 static void case_store_port_stop(void)
 {
 	setup();
@@ -1382,12 +1428,14 @@ int main(void)
 	case_deauthorize_contended();
 	case_deauthorize_unplug_race();
 	case_two_writers();
+	case_deauthorize_twice();
+	case_deauthorize_interrupted();
 	case_store_port_stop();
 	case_store_port_stop_chained();
 	case_quiesce_settles_hotplug();
 	case_orderly_settles_hotplug();
 	case_remove_settles_hotplug();
-	printf("cio-pcie-tunnel-lock-order: 18 cases passed\n");
+	printf("cio-pcie-tunnel-lock-order: 20 cases passed\n");
 	return 0;
 }
 '''

@@ -424,17 +424,20 @@ ASAHI_TESTS = {
     # d6dae114164e stops a deauthorized router's PCIe-C after its tunnel paths are down.
     # 26bbc67098bf removes PCI functions inside the authorized store's active protection.
     # 2fd6eda1a768 leaves that protection without holding the domain.
+    # be9fef1cfb9b lets the lock's result overwrite -EINVAL, and releases the domain under kn->active.
     'cio-pcie-tunnel-lock-order-tests.py': [(out(), PASS),
                                             (out() + ['--old-ref', 'dea0e6bc0f89c'], KILL),
                                             (out() + ['--old-ref', 'd6dae114164e'], KILL),
                                             (out() + ['--old-ref', '26bbc67098bf'], KILL),
-                                            (out() + ['--old-ref', '2fd6eda1a768'], KILL)]
+                                            (out() + ['--old-ref', '2fd6eda1a768'], KILL),
+                                            (out() + ['--old-ref', 'be9fef1cfb9b'], KILL)]
         + mutations('--mutation', ('post-activate-waits', 'deactivate-quiesces',
                                    'retry-overrides-kick', 'teardown-keeps-hierarchy',
                                    'no-hotplug-settle', 'no-disapprove-begin',
                                    'begin-no-hold', 'holds-bool', 'no-begin-call',
                                    'store-keeps-active-ref', 'disapprove-trylock',
                                    'no-domain-ref', 'no-registered-check',
+                                   'lock-ret-overwrites-einval', 'put-after-unbreak',
                                    'orderly-no-settle', 'remove-no-settle'), out()),
     # 7f674cf7's NHI registers its s2idle plan notifier under acio->lock and takes acio->lock
     # in it: an ABBA against the PM chain's rwsem (linux#5332).
