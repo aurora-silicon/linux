@@ -16,10 +16,21 @@ static inline u64 ane_mem_reserve_bytes(u64 total_bytes)
 	return min_t(u64, total_bytes / 8, 2ULL * SZ_1G);
 }
 
+/*
+ * Small allocations (< 1 MiB, e.g. 16 KiB t6021 BOs or control buffers) bypass
+ * the reserve so normal desktop/browser usage below 2 GiB MemAvailable never
+ * fails small ANE requests.
+ */
+#define ANE_MEM_HEADROOM_MIN_BYTES SZ_1M
+
 static inline bool ane_mem_headroom_ok(u64 avail, u64 total_bytes, u64 bytes)
 {
-	u64 reserve = ane_mem_reserve_bytes(total_bytes);
+	u64 reserve;
 
+	if (bytes < ANE_MEM_HEADROOM_MIN_BYTES)
+		return true;
+
+	reserve = ane_mem_reserve_bytes(total_bytes);
 	return avail >= reserve && bytes <= avail - reserve;
 }
 

@@ -2161,9 +2161,12 @@ static void ane_h16_mem_headroom_test(struct kunit *test)
 
 	KUNIT_EXPECT_TRUE(test, ane_mem_headroom_ok(r16 + SZ_64M, ram_16g, SZ_64M));
 	KUNIT_EXPECT_FALSE(test, ane_mem_headroom_ok(r16 + SZ_64M, ram_16g, SZ_64M + 1));
-	KUNIT_EXPECT_TRUE(test, ane_mem_headroom_ok(r16, ram_16g, 0));
-	KUNIT_EXPECT_FALSE(test, ane_mem_headroom_ok(r16, ram_16g, 1));
-	KUNIT_EXPECT_FALSE(test, ane_mem_headroom_ok(r16 - 1, ram_16g, 0));
+	/* Small allocations (< 1 MiB) stay allowed even below the reserve. */
+	KUNIT_EXPECT_TRUE(test, ane_mem_headroom_ok(r16 - SZ_128M, ram_16g, 0));
+	KUNIT_EXPECT_TRUE(test, ane_mem_headroom_ok(r16 - SZ_128M, ram_16g, SZ_16K));
+	KUNIT_EXPECT_TRUE(test, ane_mem_headroom_ok(r16 - SZ_128M, ram_16g, SZ_1M - 1));
+	KUNIT_EXPECT_FALSE(test, ane_mem_headroom_ok(r16 - SZ_128M, ram_16g, SZ_1M));
+	KUNIT_EXPECT_FALSE(test, ane_mem_headroom_ok(r16, ram_16g, SZ_1M));
 }
 
 static struct kunit_case ane_h16_accel_cases[] = {

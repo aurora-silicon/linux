@@ -534,18 +534,30 @@ fn userptr_reserve_bytes(total_ram: u64) -> u64 {
     (total_ram / 8).min(2048 << 20)
 }
 
+/// Imports smaller than 16 MiB bypass the reserve so small GPU/FEX userptr
+/// buffers still succeed when `MemAvailable` is below 2 GiB under normal
+/// desktop/browser load.
+const USERPTR_HEADROOM_MIN_BYTES: u64 = 16 << 20;
+
 /// Whether a pinned chunk pushed available memory below `reserve` by consuming
-/// new headroom (either pinning evictable file-LRU pages or faulting/swapping
-/// pages in). Pinning already-resident anonymous memory does not reduce
-/// `si_mem_available()`, so it is allowed even when available memory is already
-/// below `reserve`.
+/// substantial new headroom (pinning evictable file-LRU pages or faulting/swapping
+/// at least half the chunk in). Comparing the drop against `chunk_bytes / 2`
+/// avoids rejecting already-resident anonymous imports due to driver fragment
+/// bookkeeping or unrelated concurrent page faults.
 fn userptr_chunk_exceeded_reserve(
     avail_before: u64,
     avail_after: u64,
+    chunk_bytes: u64,
     file_pages_pinned: i64,
     reserve: u64,
 ) -> bool {
-    avail_after < reserve && (file_pages_pinned > 0 || avail_after < avail_before)
+    if avail_after >= reserve {
+        return false;
+    }
+    if file_pages_pinned > 0 {
+        return true;
+    }
+    avail_before.saturating_sub(avail_after) >= (chunk_bytes / 2).max(1)
 }
 
 fn current_userptr_available_bytes() -> u64 {
@@ -590,7 +602,8 @@ impl UserPages {
         if file_ret < 0 {
             return Err(Error::from_errno(file_ret as i32));
         }
-        if file_vma_bytes != 0 {
+        let enforce_headroom = (size as u64) >= USERPTR_HEADROOM_MIN_BYTES;
+        if enforce_headroom && file_vma_bytes >= USERPTR_HEADROOM_MIN_BYTES {
             let avail = current_userptr_available_bytes();
             if avail < reserve || file_vma_bytes.saturating_add(reserve) > avail {
                 return Err(ENOMEM);
@@ -641,7 +654,15 @@ impl UserPages {
                 this.file_pinned_pages = file_pages;
             }
             let avail_after = current_userptr_available_bytes();
-            if userptr_chunk_exceeded_reserve(avail_before, avail_after, file_pages, reserve) {
+            if enforce_headroom
+                && userptr_chunk_exceeded_reserve(
+                    avail_before,
+                    avail_after,
+                    size as u64,
+                    file_pages,
+                    reserve,
+                )
+            {
                 return Err(ENOMEM);
             }
             return Ok(this);
@@ -684,7 +705,15 @@ impl UserPages {
                 this.file_pinned_pages = this.file_pinned_pages.saturating_add(file_pages);
             }
             let avail_after = current_userptr_available_bytes();
-            if userptr_chunk_exceeded_reserve(avail_before, avail_after, file_pages, reserve) {
+            if enforce_headroom
+                && userptr_chunk_exceeded_reserve(
+                    avail_before,
+                    avail_after,
+                    (ret * page_size) as u64,
+                    file_pages,
+                    reserve,
+                )
+            {
                 return Err(ENOMEM);
             }
         }
@@ -945,17 +974,26 @@ mod allocation_policy_tests {
         assert_eq!(userptr_reserve_bytes(16 << 30), 2048 << 20);
         assert_eq!(userptr_reserve_bytes(128 << 30), 2048 << 20);
         let reserve = userptr_reserve_bytes(16 << 30);
+        let chunk = 64 << 20;
         // Above reserve: always allowed.
-        assert!(!userptr_chunk_exceeded_reserve(4 << 30, 3 << 30, 1024, reserve));
-        assert!(!userptr_chunk_exceeded_reserve(3 << 30, reserve, 1024, reserve));
-        // Already-resident anonymous memory below reserve: does not drop avail -> allowed.
-        assert!(!userptr_chunk_exceeded_reserve(1 << 30, 1 << 30, 0, reserve));
-        assert!(!userptr_chunk_exceeded_reserve(1 << 30, 1100 << 20, 0, reserve));
-        // Faulting/swapping anonymous pages below reserve: drops avail -> refused.
-        assert!(userptr_chunk_exceeded_reserve(2100 << 20, 2000 << 20, 0, reserve));
-        assert!(userptr_chunk_exceeded_reserve(1 << 30, 960 << 20, 0, reserve));
+        assert!(!userptr_chunk_exceeded_reserve(4 << 30, 3 << 30, chunk, 1024, reserve));
+        assert!(!userptr_chunk_exceeded_reserve(3 << 30, reserve, chunk, 1024, reserve));
+        // Already-resident anonymous memory below reserve (even with small
+        // bookkeeping/background drops < chunk/2): allowed.
+        assert!(!userptr_chunk_exceeded_reserve(1 << 30, 1 << 30, chunk, 0, reserve));
+        assert!(!userptr_chunk_exceeded_reserve(1 << 30, 1100 << 20, chunk, 0, reserve));
+        assert!(!userptr_chunk_exceeded_reserve(
+            1900 << 20,
+            (1900 << 20) - (1 << 20),
+            chunk,
+            0,
+            reserve,
+        ));
+        // Faulting/swapping anonymous pages below reserve (>= chunk/2 drop): refused.
+        assert!(userptr_chunk_exceeded_reserve(2100 << 20, 2000 << 20, chunk, 0, reserve));
+        assert!(userptr_chunk_exceeded_reserve(1 << 30, 960 << 20, chunk, 0, reserve));
         // Pinning file-LRU pages below reserve: always refused.
-        assert!(userptr_chunk_exceeded_reserve(1 << 30, 1 << 30, 64, reserve));
+        assert!(userptr_chunk_exceeded_reserve(1 << 30, 1 << 30, chunk, 64, reserve));
     }
 }
 
