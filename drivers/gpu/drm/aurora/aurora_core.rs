@@ -7050,7 +7050,14 @@ mod tests {
     /// FNV-1a over a board's whole InitData graph: both roots, region A (the AON PTD at +0x2000),
     /// the bundle, the private cluster and region C, built with every object at the offline word
     /// diff's addresses, no DT operating points and the board's own rows.
-    fn graph_digest(spec: &'static chip::ChipSpec, prof: &'static abi::AbiProfile) -> u64 {
+    /// The InitData objects of `spec` on `prof`, built at fixed addresses by
+    /// `populate_sksm_bundle`, in the order of their `FwBuf`s: root, region A, fwctl, log, bundle,
+    /// private cluster, region C, QoS, zero page, PB descriptor table, UMA table, completion rings
+    /// and the kick-shared page.
+    fn graph_build(
+        spec: &'static chip::ChipSpec,
+        prof: &'static abi::AbiProfile,
+    ) -> KVec<KVVec<u8>> {
         const BASE: u64 = 0xffff_fc20_0000_0000;
         /* The J813's one cluster of ten core slots, eight enabled; the J873's two clusters of six;
          * the M5 Pro's two of ten. */
@@ -7152,6 +7159,11 @@ mod tests {
             data.bundle.as_mut_slice()
         });
         initdata::populate_sksm_bundle(spec, &topo, None, &opp, &mut data);
+        v
+    }
+
+    fn graph_digest(spec: &'static chip::ChipSpec, prof: &'static abi::AbiProfile) -> u64 {
+        let v = graph_build(spec, prof);
         let part = |i: usize, range: core::ops::Range<usize>| v.get(i).and_then(|b| b.get(range));
         let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
         for (i, range) in [
@@ -7227,6 +7239,40 @@ mod tests {
             graph_digest(j873, &abi::PROFILE_HAL300_27_2),
             0xe7b1_a692_ff41_af4d
         );
+    }
+
+    /// The PB descriptor and UMA tables at handoff. The J873's stay zero, as stock g18 allocates
+    /// them zero-backed and writes neither at handoff (g18/initdata/mod.rs:299-301). Every other
+    /// SKSM GPU's hold stock g17's boot rows (`PbDescriptorTable::init` and
+    /// `PagePoolDescriptorTable::init`, g17/fw/initdata.rs:2269-2373, g17/initdata.rs:1492-1504),
+    /// as they always have: the digest is of both tables.
+    #[test]
+    fn test_descriptor_tables_at_handoff() {
+        let j873 = ok!(chip::lookup_by_id(0x8152));
+        for prof in [&abi::PROFILE_HAL300_27_0, &abi::PROFILE_HAL300_27_2] {
+            let v = graph_build(j873, prof);
+            for table in [9, 10] {
+                assert!(ok!(v.get(table)).iter().all(|&byte| byte == 0));
+            }
+        }
+        let j700 = ok!(chip::lookup_by_id(0x8140));
+        for (spec, prof) in [
+            (ok!(chip::lookup_by_id(0x8142)), &abi::PROFILE_HAL300_27_0),
+            (
+                ok!(chip::select_t6050(0x0b03_1100, 0x0011_020a)),
+                &abi::PROFILE_HAL300_27_0,
+            ),
+            (j700, abi::select_profile(j700, core::ptr::null_mut())),
+        ] {
+            let v = graph_build(spec, prof);
+            let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+            for table in [9, 10] {
+                for &byte in ok!(v.get(table)).iter() {
+                    digest = (digest ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+                }
+            }
+            assert_eq!(digest, 0xe4db_df6b_2e55_258a);
+        }
     }
 
     /// The common 26A428 GPU's compute kicks are stock's, word for word: each digest is that of

@@ -1832,30 +1832,36 @@ pub(crate) fn populate_sksm_bundle(
     let status_b_off = layout.status_b;
     let pwr_state_off = layout.status_config;
 
-    /* Initialize PbDescriptorTable & PagePoolDescriptorTable + low aliases */
+    /* Initialize PbDescriptorTable & PagePoolDescriptorTable + low aliases. A HAL400 GPU's
+     * tables stay zero at handoff, as stock leaves its J873's: they are filled when the work
+     * that names them is published (g18/initdata/mod.rs:299-301). */
     if !out.pb_desc.cpu.is_null() && !out.page_pool_desc.cpu.is_null() {
-        // SAFETY: each `InitData` buffer is its own allocation and this is its only live slice.
-        let pb = unsafe { out.pb_desc.as_mut_slice() };
-        put_u32(pb, 0x00, 0x1_9000);
-        put_u32(pb, 0x04, 0x20);
-        put_u32(pb, 0x10, 0x7_7000);
-        put_u32(pb, 0x14, 0x80);
-        put_u32(pb, 0x18, 0x17);
-        put_u32(pb, 0x1c, 0x17);
+        if !spec.is_hal400() {
+            // SAFETY: each `InitData` buffer is its own allocation and this is its only live
+            // slice.
+            let pb = unsafe { out.pb_desc.as_mut_slice() };
+            put_u32(pb, 0x00, 0x1_9000);
+            put_u32(pb, 0x04, 0x20);
+            put_u32(pb, 0x10, 0x7_7000);
+            put_u32(pb, 0x14, 0x80);
+            put_u32(pb, 0x18, 0x17);
+            put_u32(pb, 0x1c, 0x17);
 
-        // SAFETY: each `InitData` buffer is its own allocation and this is its only live slice.
-        let pp = unsafe { out.page_pool_desc.as_mut_slice() };
-        put_u64(pp, 0x00, (0x4_0000u64 << 41) | (LOW_RENDER_PAGE_LIST >> 7));
-        put_u64(pp, 0x08, 0x3d40_0000_3400);
-        put_u64(pp, 0x10, 0x1d00);
-        let c_pages: u64 = 21 * 0x100;
-        put_u64(
-            pp,
-            0x20,
-            (0x4_0000u64 << 41) | (LOW_COMPUTE_POOL_PAGE_LIST >> 7),
-        );
-        put_u64(pp, 0x28, c_pages << 33);
-        put_u64(pp, 0x30, c_pages);
+            // SAFETY: each `InitData` buffer is its own allocation and this is its only live
+            // slice.
+            let pp = unsafe { out.page_pool_desc.as_mut_slice() };
+            put_u64(pp, 0x00, (0x4_0000u64 << 41) | (LOW_RENDER_PAGE_LIST >> 7));
+            put_u64(pp, 0x08, 0x3d40_0000_3400);
+            put_u64(pp, 0x10, 0x1d00);
+            let c_pages: u64 = 21 * 0x100;
+            put_u64(
+                pp,
+                0x20,
+                (0x4_0000u64 << 41) | (LOW_COMPUTE_POOL_PAGE_LIST >> 7),
+            );
+            put_u64(pp, 0x28, c_pages << 33);
+            put_u64(pp, 0x30, c_pages);
+        }
 
         if let Some(u) = uat {
             let _ = u.map_lower_fw_pages(low.pb, out.pb_desc.pages(), PTE_GPU_SHARED_RW);
