@@ -896,6 +896,37 @@ mod tests {
         assert_eq!(pick_asid(0, &returns, &fences, 0, 99), None);
     }
 
+    /// Every owner change of an idle G17P compute queue clears its record's work slot word
+    /// (+0x38) with the new context, as stock's `set_compute_owner` does
+    /// (g17/fw/queue.rs:351-366). It was cleared only when the new owner's ASID differed from the
+    /// last one's, and with the lowest free ASID handed out first the next owner often had the
+    /// same one. M5's word there is a profile word and stays.
+    #[test]
+    fn test_owner_change_clears_work_slot() {
+        use cmd::put_sksm_queue_record_new_owner;
+        let u32_at = |r: &[u8; 0xc0], o: usize| -> u32 {
+            u32::from_le_bytes(ok!(ok!(r.get(o..o + 4)).try_into()))
+        };
+        let u64_at = |r: &[u8; 0xc0], o: usize| -> u64 {
+            u64::from_le_bytes(ok!(ok!(r.get(o..o + 8)).try_into()))
+        };
+        /* A pooled queue's record: its last owner's context, and the work slot firmware wrote
+         * for it. The new owner has the same ASID; the record names none. */
+        let mut rec = [0u8; 0xc0];
+        ok!(rec.get_mut(0x38..0x3c)).copy_from_slice(&2u32.to_le_bytes());
+        ok!(rec.get_mut(0x10..0x18)).copy_from_slice(&0x1111_0000u64.to_le_bytes());
+        put_sksm_queue_record_new_owner(&mut rec, false, 0x2222_8100, 0x2222_0000);
+        assert_eq!(u32_at(&rec, 0x38), 0);
+        assert_eq!(u64_at(&rec, 0x10), 0x2222_8100);
+        assert_eq!(u64_at(&rec, 0x9c), 0x2222_0000);
+        /* M5: its profile word stays; its scheduler page is at +0x70. */
+        let mut m5 = [0u8; 0xc0];
+        ok!(m5.get_mut(0x38..0x3c)).copy_from_slice(&2u32.to_le_bytes());
+        put_sksm_queue_record_new_owner(&mut m5, true, 0x2222_8100, 0x2222_0000);
+        assert_eq!(u32_at(&m5, 0x38), 2);
+        assert_eq!(u64_at(&m5, 0x70), 0x2222_0000);
+    }
+
     #[test]
     fn test_asid_bound_with_first_queue() {
         use vm::AsidBinding;

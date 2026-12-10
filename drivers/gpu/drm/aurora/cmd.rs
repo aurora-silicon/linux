@@ -710,6 +710,23 @@ pub(crate) fn put_sksm_queue_record_context(
     put_u64(dst, if is_m5 { 0x70 } else { 0x9c }, scheduler_va);
 }
 
+/// Hand an idle compute queue's record to a new owner's context (`put_sksm_queue_record_context`)
+/// and, on G17P, clear its work slot word (+0x38), which firmware wrote for the previous owner,
+/// on every owner change, as stock's `set_compute_owner` does (g17/fw/queue.rs:351-366: "Replaces
+/// the job head, process identity and scheduler page, and clears `unk_38`"). M5's word there is a
+/// profile word (`put_sksm_queue_record_policy`).
+pub(crate) fn put_sksm_queue_record_new_owner(
+    dst: &mut [u8],
+    is_m5: bool,
+    job_list_va: u64,
+    scheduler_va: u64,
+) {
+    put_sksm_queue_record_context(dst, is_m5, job_list_va, scheduler_va);
+    if !is_m5 {
+        put_u32(dst, 0x38, 0);
+    }
+}
+
 /// The QueueRecord's owning process: +0x44 on M5, +0x48 on G17P (stock g17/fw/m5/queue.rs:34,
 /// g17/fw/queue.rs:262).
 pub(crate) fn put_sksm_queue_record_owner(dst: &mut [u8], is_m5: bool, owner_pid: u32) {

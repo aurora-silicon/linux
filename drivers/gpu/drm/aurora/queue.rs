@@ -3045,15 +3045,9 @@ impl SksmComputeGraph {
             pool.install(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
         }
         self.fw.sync_and_tlbi_fw();
+        /* The record's work slot word goes with each owner change (`set_context`), whether or
+         * not the new owner's ASID is the last one's. */
         if self.mapped_asid != vm.asid() {
-            /* Clear QueueRecord::unk_38 on owner switch (matches QueueRecord::set_compute_owner). */
-            if !self.is_m5 {
-                // SAFETY: `graph.cpu + 0x38` is inside the 48 KiB coherent `graph` object.
-                unsafe {
-                    core::ptr::write_volatile(self.graph.cpu.add(0x38).cast::<u32>(), 0u32);
-                }
-                self.graph.clean_range(0, 0xc0);
-            }
             self.needs_reconfig = true;
             self.mapped_asid = vm.asid();
         }
@@ -3156,10 +3150,11 @@ impl SksmComputeGraph {
         self.needs_reconfig = true;
     }
 
-    /// Name `ctx`'s scheduler page and work list in the idle retained queue's record, as stock
-    /// gives a reused queue its new owner's (g17/fw/m5/queue.rs:74-96 `set_compute_owner`), and
-    /// configure the queue again, so its QueueConfig names it too. The previous context goes
-    /// with this graph's hold on it.
+    /// Name `ctx`'s scheduler page and work list in the idle retained queue's record, and clear
+    /// its G17P work slot word, as stock gives a reused queue its new owner's on every owner
+    /// change (`set_compute_owner`, g17/fw/queue.rs:351-366, g17/fw/m5/queue.rs:74-96;
+    /// `cmd::put_sksm_queue_record_new_owner`), and configure the queue again, so its
+    /// QueueConfig names it too. The previous context goes with this graph's hold on it.
     fn set_context(&mut self, ctx: &Arc<SksmContext>) {
         ctx.note_qid(self.qid);
         if Arc::ptr_eq(self.ctx.current(), ctx) {
@@ -3167,7 +3162,12 @@ impl SksmComputeGraph {
         }
         // SAFETY: `graph.cpu` is 48 KiB coherent DMA memory, the record its first 0xc0 bytes.
         let rec = unsafe { core::slice::from_raw_parts_mut(self.graph.cpu, 0xc0) };
-        cmd::put_sksm_queue_record_context(rec, self.is_m5, ctx.work_head_va(), ctx.scheduler_va());
+        cmd::put_sksm_queue_record_new_owner(
+            rec,
+            self.is_m5,
+            ctx.work_head_va(),
+            ctx.scheduler_va(),
+        );
         self.graph.clean_range(0, 0xc0);
         drop(self.ctx.rebind(ctx.clone()));
         self.needs_reconfig = true;
