@@ -52,6 +52,18 @@
 			apple,boost-bit = <2>;
 		};
 
+		/*
+		 * Hold the SoC rail at its highest state (3) while media
+		 * engines run; nothing else raises the rail during
+		 * decode/encode.
+		 */
+		pmc_soc_max: floor-soc-max {
+			label = "soc-max";
+			#power-domain-cells = <0>;
+			apple,rail = <1>;
+			apple,level = <3>;
+		};
+
 		clpc: performance-controller@3 {
 			compatible = "apple,t8132-clpc";
 			reg = <3>;
