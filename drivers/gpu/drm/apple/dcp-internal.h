@@ -710,7 +710,6 @@ struct dcp_camera_indicator {
 	bool lit;
 	/* Bound to a DRM device with a CRTC; cleared at unbind. */
 	bool bound;
-	enum dcp_ind_panel panel;
 	u32 surf;
 	bool has_surf;
 	/* The DT wires capture devices to this display. */
