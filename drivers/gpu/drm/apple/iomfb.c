@@ -1793,6 +1793,9 @@ void iomfb_v27_blm_on_present(struct apple_dcp *dcp,
 
 	if (!dcp_v27_blm_settle_supported(dcp))
 		return;
+	/* A frame presented with EDR off may be settled again. */
+	if (!dcp->output_edr && !dcp->edr_hm)
+		WRITE_ONCE(dcp->v27_blm_edr, false);
 	armed = valid && fb && iova && iomfb_v27_idle_surface_span(surf, NULL);
 	if (armed)
 		drm_framebuffer_get(fb);
@@ -1827,13 +1830,21 @@ void iomfb_v27_blm_on_present(struct apple_dcp *dcp,
 		cancel_delayed_work(&dcp->v27_idle_cache_work);
 }
 
+/*
+ * Arm the settle for the frame the firmware just displayed, but not for a
+ * frame shown with EDR (dcp->v27_blm_edr): re-presenting it after the EDR
+ * headroom has come back to 1.0 leaves the mini-LED backlight above the
+ * level the frame needs for as long as it stands. Such a frame is left to
+ * the firmware, as before the settle; the next frame presented with EDR
+ * off is settled again.
+ */
 void iomfb_v27_blm_on_displayed(struct apple_dcp *dcp)
 {
 	unsigned long delay = msecs_to_jiffies(DCP_V27_IDLE_CACHE_DELAY_MS);
 	struct drm_framebuffer *old_active = NULL;
 	unsigned long flags;
 
-	if (!dcp_v27_blm_settle_supported(dcp))
+	if (!dcp_v27_blm_settle_supported(dcp) || READ_ONCE(dcp->v27_blm_edr))
 		return;
 	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
 	if (!dcp->v27_idle_closed && dcp->v27_blm_pending_valid) {
@@ -2662,7 +2673,8 @@ void iomfb_v27_idle_cache_work(struct work_struct *work)
 	 * even when idle cache is disabled or unavailable).
 	 */
 	if (dcp_v27_blm_settle_supported(dcp) && dcp->v27_blm_rem &&
-	    dcp->v27_blm_valid && dcp->v27_blm_fb) {
+	    dcp->v27_blm_valid && dcp->v27_blm_fb &&
+	    !READ_ONCE(dcp->v27_blm_edr)) {
 		unsigned long target =
 			dcp->v27_blm_rem == DCP_V27_PCC_STABILITY_THRESHOLD ?
 			dcp->v27_idle_deadline : dcp->v27_blm_next;
@@ -5606,9 +5618,8 @@ static bool dcp_hdr_output_supported(struct apple_dcp *dcp)
  */
 static bool dcp_panel_edr_supported(struct apple_dcp *dcp)
 {
-	return dcp_fw_swap_has_edr(dcp) && dcp_fw_panel_decodes_pq(dcp) &&
-	       dcp_has_panel(dcp) && dcp->panel.edr_ceiling &&
-	       READ_ONCE(dcp->panel.peak_nits);
+	return dcp_fw_swap_has_edr(dcp) && dcp_has_panel(dcp) &&
+	       dcp->panel.edr_ceiling && READ_ONCE(dcp->panel.peak_nits);
 }
 
 /* The state of the connector on @crtc that @commit sets up. */
@@ -5903,12 +5914,18 @@ static void dcp_hdr_metadata_sync(struct apple_dcp *dcp, struct drm_crtc *crtc,
  * timing of the connected display (dcp_color_request.no_dsc), and offers a
  * timing only when one of its SDR elements is not on it. Over HDMI at
  * 2560x1600@165 that keeps the timing on 8-bit RGB, where 10-bit RGB needs
- * DSC; no link rate, lane count or port type is assumed.
+ * DSC; no link rate or lane count is assumed.  The fixed HDMI port is left
+ * out (dcp_unclocked_refuses_dsc()).
  */
 static bool dcp_ext_unclocked(struct apple_dcp *dcp)
 {
-	return !dcp->num_firmware_clocks && dcp->hw.external_processor &&
-	       of_device_is_compatible(dcp->dev->of_node, "apple,t6050-dcpext");
+	return dcp_unclocked_refuses_dsc(!dcp->num_firmware_clocks &&
+					 dcp->hw.external_processor &&
+					 of_device_is_compatible(dcp->dev->of_node,
+								 "apple,t6050-dcpext"),
+					 dcp->fixed_connector_type ==
+						DRM_MODE_CONNECTOR_HDMIA,
+					 dcp->active_typec_route);
 }
 
 static void dcp_crtc_color_request(struct apple_dcp *dcp, struct drm_crtc *crtc,
@@ -5944,6 +5961,7 @@ int dcp_crtc_check_hdr(struct apple_dcp *dcp, struct drm_crtc *crtc,
 	struct dcp_color_request req;
 	struct dcp_color_mode selected;
 	const struct dcp_display_mode *mode;
+	int ret;
 
 	if (!crtc_state || !crtc_state->enable ||
 	    !drm_atomic_crtc_needs_modeset(crtc_state))
@@ -5973,7 +5991,17 @@ int dcp_crtc_check_hdr(struct apple_dcp *dcp, struct drm_crtc *crtc,
 	mode = dcp_find_mode(dcp, dcp_crtc_phys_mode(crtc_state));
 	if (!mode)
 		return -EINVAL;
-	return dcp_select_color_mode(mode, &req, &selected);
+	ret = dcp_select_color_mode(mode, &req, &selected);
+	/*
+	 * A compositor that gets this at startup may never recover (it keeps
+	 * flipping against a mode that was never set), so say why.
+	 */
+	if (ret)
+		drm_dbg_kms(crtc->dev,
+			    "[CRTC:%d:%s] no colour element for timing %u: eotf %u colorspace %u format %u max_bpc %u: %d\n",
+			    crtc->base.id, crtc->name, mode->timing_mode_id, req.eotf,
+			    req.colorspace, req.color_format, req.max_bpc, ret);
+	return ret;
 }
 
 /*
@@ -7709,7 +7737,11 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 			dcp->swap_start = KTIME_MIN;
 			dcp_drm_crtc_page_flip(dcp, presented);
 		} else {
-			dcp_drm_crtc_vblank(to_apple_crtc(crtc));
+			/*
+			 * No swap was sent (a CRTC-only commit): complete now,
+			 * with the flip sequence as it stands rather than 0.
+			 */
+			dcp_drm_crtc_no_swap(dcp, ktime_get());
 		}
 		return;
 	}

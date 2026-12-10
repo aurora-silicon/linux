@@ -102,6 +102,7 @@ struct apple_scaler {
 	resource_size_t regs_size;
 	const struct apple_scaler_variant *variant;
 	struct dev_pm_domain_list *pd_list;
+	struct device *perf_dev;
 	struct reset_control *rst;
 	struct device *dart;
 	struct mutex lock;	/* serialises ioctls and queue state */
@@ -1134,6 +1135,8 @@ static int asc_runtime_resume(struct device *dev)
 	return 0;
 }
 
+static void msr23_flush_work(struct msr23 *m);
+
 static int asc_suspend(struct device *dev)
 {
 	struct apple_scaler *asc = dev_get_drvdata(dev);
@@ -1141,6 +1144,11 @@ static int asc_suspend(struct device *dev)
 	/* MSR23: the core loses its state; asc_resume() restarts it. */
 	if (asc->m2m_dev)
 		v4l2_m2m_suspend(asc->m2m_dev);
+	if (asc->perf_dev) {
+		if (asc->msr)
+			msr23_flush_work(asc->msr);
+		pm_runtime_suspend(asc->perf_dev);
+	}
 	return pm_runtime_force_suspend(dev);
 }
 
@@ -2036,16 +2044,32 @@ static void msr23_work(struct work_struct *work)
 	struct msr23 *m = container_of(work, struct msr23, work);
 	struct apple_scaler_ctx *ctx = m->ctx;
 	struct vb2_v4l2_buffer *src, *dst;
+	bool perf_held = false;
 	int ret;
 
 	src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
 	dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
-	if (!m->started)
+	if (!m->started) {
 		ret = -EIO;	/* the core did not come back (resume): fail, never touch it */
-	else
-		ret = src && dst ? msr23_run(m, ctx, &src->vb2_buf, &dst->vb2_buf) : -EINVAL;
+	} else if (src && dst) {
+		if (m->asc->perf_dev &&
+		    pm_runtime_resume_and_get(m->asc->perf_dev) >= 0)
+			perf_held = true;
+		ret = msr23_run(m, ctx, &src->vb2_buf, &dst->vb2_buf);
+		if (perf_held) {
+			pm_runtime_mark_last_busy(m->asc->perf_dev);
+			pm_runtime_put_autosuspend(m->asc->perf_dev);
+		}
+	} else {
+		ret = -EINVAL;
+	}
 	m->ctx = NULL;
 	asc_finish(m->asc, ctx, ret);
+}
+
+static void msr23_flush_work(struct msr23 *m)
+{
+	flush_work(&m->work);
 }
 
 /* After system sleep: start the core again from what the SRAM holds (never an upload here). */
@@ -2238,6 +2262,8 @@ static void asc_cleanup(void *data)
 	 */
 	if (asc->msr)
 		cancel_work_sync(&asc->msr->work);
+	if (asc->perf_dev)
+		pm_runtime_suspend(asc->perf_dev);
 	if (asc->m2m_dev)
 		v4l2_m2m_release(asc->m2m_dev);
 	v4l2_device_unregister(&asc->v4l2_dev);
@@ -2285,6 +2311,81 @@ static void asc_put_device(void *dev)
 	put_device(dev);
 }
 
+static void asc_detach_perf(void *data)
+{
+	struct apple_scaler *asc = data;
+	struct device *perf_dev = asc->perf_dev;
+
+	if (!perf_dev)
+		return;
+	asc->perf_dev = NULL;
+	pm_runtime_dont_use_autosuspend(perf_dev);
+	pm_runtime_suspend(perf_dev);
+	dev_pm_domain_detach(perf_dev, false);
+}
+
+static int asc_attach_power_domains(struct apple_scaler *asc)
+{
+	struct device *dev = asc->dev;
+	int num_pds, perf_idx, ret;
+
+	/*
+	 * MSR-V and the ASE core domain below it; link both so they are on
+	 * exactly while the engine is runtime-active. When a firmware-fronted
+	 * scaler also declares an optional "perf" domain (PMP performance
+	 * floor), attach only the functional domains to dev and manage "perf"
+	 * separately per job so idle does not pin the SoC rail high.
+	 */
+	num_pds = of_count_phandle_with_args(dev->of_node, "power-domains",
+					     "#power-domain-cells");
+	if (num_pds <= 1) {
+		if (!dev->pm_domain)
+			return dev_err_probe(dev, -ENODEV, "requires a power domain\n");
+		return 0;
+	}
+
+	perf_idx = asc->variant->fw_fronted ?
+		of_property_match_string(dev->of_node, "power-domain-names", "perf") : -1;
+	if (perf_idx >= 0) {
+		static const char *const func_pd_names[] = { "msr", "ase" };
+		static const struct dev_pm_domain_attach_data func_pd_data = {
+			.pd_names = func_pd_names,
+			.num_pd_names = ARRAY_SIZE(func_pd_names),
+			.pd_flags = PD_FLAG_DEV_LINK_ON,
+		};
+		struct device *perf_dev;
+
+		ret = devm_pm_domain_attach_list(dev, &func_pd_data, &asc->pd_list);
+		if (ret < 0)
+			return dev_err_probe(dev, ret,
+					     "failed to attach functional power domains\n");
+		perf_dev = dev_pm_domain_attach_by_id(dev, perf_idx);
+		if (IS_ERR(perf_dev))
+			return dev_err_probe(dev, PTR_ERR(perf_dev),
+					     "failed to attach perf power domain\n");
+		if (perf_dev) {
+			pm_runtime_set_autosuspend_delay(perf_dev, 100);
+			pm_runtime_use_autosuspend(perf_dev);
+			asc->perf_dev = perf_dev;
+			ret = devm_add_action_or_reset(dev, asc_detach_perf, asc);
+			if (ret)
+				return ret;
+		}
+		return 0;
+	}
+
+	{
+		static const struct dev_pm_domain_attach_data pd_data = {
+			.pd_flags = PD_FLAG_DEV_LINK_ON,
+		};
+
+		ret = devm_pm_domain_attach_list(dev, &pd_data, &asc->pd_list);
+		if (ret < 0)
+			return dev_err_probe(dev, ret, "failed to attach power domains\n");
+	}
+	return 0;
+}
+
 static int asc_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -2308,22 +2409,9 @@ static int asc_probe(struct platform_device *pdev)
 	if (!device_iommu_mapped(dev))
 		return dev_err_probe(dev, -ENODEV, "no IOMMU\n");
 
-	/*
-	 * MSR-V and the ASE core domain below it; link both so they are on
-	 * exactly while the engine is runtime-active.
-	 */
-	if (of_count_phandle_with_args(dev->of_node, "power-domains",
-				       "#power-domain-cells") > 1) {
-		static const struct dev_pm_domain_attach_data pd_data = {
-			.pd_flags = PD_FLAG_DEV_LINK_ON,
-		};
-
-		ret = devm_pm_domain_attach_list(dev, &pd_data, &asc->pd_list);
-		if (ret < 0)
-			return dev_err_probe(dev, ret, "failed to attach power domains\n");
-	} else if (!dev->pm_domain) {
-		return dev_err_probe(dev, -ENODEV, "requires a power domain\n");
-	}
+	ret = asc_attach_power_domains(asc);
+	if (ret)
+		return ret;
 
 	if (!platform_get_resource(pdev, IORESOURCE_MEM, asc->variant->num_reg - 1))
 		return dev_err_probe(dev, -EINVAL, "expected %u register ranges\n",

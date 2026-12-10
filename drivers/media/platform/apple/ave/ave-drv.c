@@ -764,6 +764,7 @@ static void ave_debugfs_init(struct ave_dev *ave)
  */
 static const char *const ave_pd_names[] = { "dma", "pipe4", "pipe5", "me0",
 					    "me1", "perf" };
+static const char *const ave_core_pd_names[] = { "core", "perf" };
 
 /*
  * Map the address filter a DART of the encoder names ("dapf"), read-only,
@@ -898,11 +899,15 @@ static int ave_attach_dma_faults(struct ave_dev *ave)
 static int ave_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	bool core_pd = of_property_match_string(dev->of_node,
+						"power-domain-names",
+						"core") >= 0;
 	bool perf = of_property_match_string(dev->of_node, "power-domain-names",
 					     "perf") >= 0;
 	const struct dev_pm_domain_attach_data pd_data = {
-		.pd_names = ave_pd_names,
-		.num_pd_names = ARRAY_SIZE(ave_pd_names) - !perf,
+		.pd_names = core_pd ? ave_core_pd_names : ave_pd_names,
+		.num_pd_names = (core_pd ? ARRAY_SIZE(ave_core_pd_names) :
+				 ARRAY_SIZE(ave_pd_names)) - !perf,
 		.pd_flags = PD_FLAG_DEV_LINK_ON,
 	};
 	struct ave_dev *ave;

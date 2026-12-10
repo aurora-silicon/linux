@@ -594,6 +594,8 @@ struct apple_dart {
 	struct apple_dart_sleep *sleep_record;
 	struct apple_dart_cio *cio;
 	bool cio_active;
+	/* The CIO transaction is a system sleep's (apple_dart_cio_prepare()), not a runtime one. */
+	bool cio_sleep;
 	unsigned int sleep_writers;
 	bool sleep_closed;
 
@@ -6829,10 +6831,10 @@ static int apple_dart_probe(struct platform_device *pdev)
 		dart->cold_gen3_sids = BIT(0);
 		dart->cold_gen3_4level = true;
 	}
-	/* Stream 1 (AES) of the T8152 SIO Gen3 instance (four-level 42-bit tables). */
+	/* Streams 0 (SIO) and 1 (AES) of the T8152 SIO Gen3 instance (four-level 42-bit tables). */
 	if (cold_sio) {
 		dart->cold_gen3 = true;
-		dart->cold_gen3_sids = BIT(1);
+		dart->cold_gen3_sids = BIT(0) | BIT(1);
 		dart->cold_gen3_4level = true;
 	}
 	if (cold_isoc) {
@@ -8959,6 +8961,13 @@ static int apple_dart_system_suspend(struct device *dev)
 
 	if (dart->pmp_sleep_managed && READ_ONCE(dart->pmp_wake_gated))
 		return 0;
+	/*
+	 * Inside a CIO sleep its owner stops and starts it from the noirq phases, a
+	 * suspend-to-idle's included (apple_dart_cio_prepare()): left running here, as
+	 * for a firmware-driven sleep.
+	 */
+	if (READ_ONCE(dart->cio_sleep))
+		return 0;
 	if (!dart->live_mtp)
 		return pm_suspend_via_firmware() ? 0 : pm_runtime_force_suspend(dev);
 	/*
@@ -8982,6 +8991,9 @@ static int apple_dart_system_resume(struct device *dev)
 	struct apple_dart *dart = dev_get_drvdata(dev);
 
 	if (dart->pmp_sleep_managed && READ_ONCE(dart->pmp_wake_gated))
+		return 0;
+	/* Not suspended above: its CIO sleep's owner started it again. */
+	if (READ_ONCE(dart->cio_sleep))
 		return 0;
 	if (!dart->live_mtp)
 		return pm_suspend_via_firmware() ? 0 : pm_runtime_force_resume(dev);

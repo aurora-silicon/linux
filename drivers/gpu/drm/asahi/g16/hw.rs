@@ -511,8 +511,9 @@ pub(crate) mod t6030 {
         // G15S 26B123 uses handoff +0x638 only for the PPL UAT root[2] unmap/remap
         // hypercall (0 = mapped/awake, 1 = unmapped), not idle power-gating.
         // Hold the GPU powered while awake so register and telemetry reads stay
-        // safe without a handoff powered bit, matching T8122 (G15G 26B123).
+        // safe without a handoff powered bit until G15S idle gating is qualified.
         powered: None,
+        idle_power_off: false,
         ..FW_26B123
     };
 
@@ -649,6 +650,7 @@ pub(crate) mod t6031 {
             pointer: 0,
         },
         powered: None,
+        idle_power_off: false,
         // Not taken over from the T6030's 26B123 values: the first two differ between T6030 and
         // T6031 on 14.x (`g15::board::record`, `g15::hw::t6031`), the third was never compared.
         unmeasured: &[
@@ -803,8 +805,10 @@ pub(crate) mod t8122 {
         // The G15 family's 26B123 protocol: the J615 firmware installs root[1] at root + 3
         // pages with 0x403 attributes, the G15S convention, not G16G's.
         abi: super::FwAbi::V26B123G15S,
-        // Not known for this firmware; the host keeps reading GPU registers while it runs, as
-        // the m3 runtime does.
+        // T8122 26B123 has no PPL handoff powered byte (the 16 KiB uat-handoff page is
+        // static across idle/active transitions); firmware-managed idle power-off is
+        // enabled via `idle_power_off: true` (inherited from `FW_26B123`) and guarded by
+        // the always-on Fender pstate word.
         powered: None,
         ..FW_26B123
     };
@@ -1024,9 +1028,12 @@ pub(crate) struct FwLayout {
     /// How the host starts this firmware.
     pub(crate) start: Start,
     /// Where on the PPL handoff page the firmware records whether the GPU is powered, for a
-    /// firmware that powers it down while idle; `None` for one that keeps it powered while it
-    /// runs. While that byte is 0 the host reads no GPU register.
+    /// firmware that powers it down while idle; `None` when the firmware does not publish a
+    /// handoff powered byte. While that byte is 0 the host reads no GPU register.
     pub(crate) powered: Option<usize>,
+    /// Whether the boot power policy allows the firmware to power the GPU down while idle
+    /// (`GLOBALS_IDLE_POWER_OFF` + `DevCtl::idle_power_off(true)` + PMGR auto-PM).
+    pub(crate) idle_power_off: bool,
     /// What else a start of this firmware needs that is not measured yet, which refuses it.
     pub(crate) unmeasured: &'static [&'static str],
 }
@@ -1109,6 +1116,7 @@ pub(crate) const FW_25G83: FwLayout = FwLayout {
     start: Start::Wake25G83,
     // The GPU stays powered from START until the firmware stops.
     powered: None,
+    idle_power_off: false,
     unmeasured: &[],
 };
 
@@ -1149,6 +1157,7 @@ pub(crate) const FW_26B123: FwLayout = FwLayout {
     // the next work, under the PPL handoff lock, and sets this byte to 1 after each power-up
     // and to 0 after each power-down.
     powered: Some(0x648),
+    idle_power_off: true,
     unmeasured: &[],
 };
 
