@@ -485,14 +485,13 @@ impl Pages {
         use super::fw::m5::pool;
         let PageLayout::M5(geometry) = self.layout else { return Err(EINVAL); };
         let tables = geometry.directory_bytes.checked_add(geometry.freelist_bytes).ok_or(EOVERFLOW)?;
-        let base = self.backing.gpu_va();
-        let mut blocks = KVec::with_capacity(geometry.blocks, GFP_KERNEL)?;
-        for index in 0..geometry.blocks {
-            blocks.push(base + (tables + index * geometry.block_bytes()) as u64, GFP_KERNEL)?;
-        }
-        pool::encode_directory(geometry, &blocks,
+        // The blocks follow the tables. Nothing here allocates, and nothing fails that did not
+        // fail when these pages were first written: `reset` runs on the completion and
+        // publication workers.
+        let first = self.backing.gpu_va() + tables as u64;
+        pool::encode_directory(geometry, first,
             &mut self.backing.bytes_mut()[..geometry.directory_bytes]).map_err(|_| EINVAL)?;
-        pool::encode_freelist(geometry, &blocks,
+        pool::encode_freelist(geometry, first,
             &mut self.backing.bytes_mut()[geometry.directory_bytes..tables]).map_err(|_| EINVAL)?;
         Ok(())
     }

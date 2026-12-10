@@ -30,7 +30,7 @@ owner's spares, and what a queue gives back returns to its owner:
   exactly once.
 
 --mutation allocating-bind / allocating-graph / publication-allocates /
-claim-after-provision / provision-in-enqueue / free-returned / bind-other-owner / kit-needs-qid /
+claim-after-provision / provision-in-enqueue / m5-reset-allocates / free-returned / bind-other-owner / kit-needs-qid /
 keep-idle / return-before-unmap / submit-no-reclaim / reclaim-unbounded inject a fault and
 must be caught.
 """
@@ -66,7 +66,7 @@ def code(text):
 def sources(mutation):
     files = {name: (G17 / name).read_text() for name in
              ['freelist.rs', 'kick.rs', 'queue/compute.rs', 'runtime.rs', 'runtime/backend.rs',
-              'queue/mod.rs', 'queue/compute/reserve.rs']}
+              'queue/mod.rs', 'queue/compute/reserve.rs', 'fw/m5/pool.rs']}
     if mutation == 'allocating-bind':
         files['freelist.rs'] = files['freelist.rs'].replace(
             '        let PoolObjects { control, state } = objects;',
@@ -95,6 +95,11 @@ def sources(mutation):
             '        if (engine == Engine::Compute) != claim.is_some() {\n            return Err(EIO);\n        }\n'
             '        if let Some(command @ Validated::Compute { .. }) = &entry.command {\n'
             '            self.ensure_compute(command)?;\n        }\n', 1)
+    elif mutation == 'm5-reset-allocates':
+        files['freelist.rs'] = files['freelist.rs'].replace(
+            '        let first = self.backing.gpu_va() + tables as u64;\n',
+            '        let first = self.backing.gpu_va() + tables as u64;\n'
+            '        let blocks = KVec::<u64>::with_capacity(geometry.blocks, GFP_KERNEL)?;\n', 1)
     elif mutation == 'free-returned':
         files['runtime.rs'] = files['runtime.rs'].replace(
             '                keep_backing(&self.reserves, &mut vacated);\n', '', 1)
@@ -191,6 +196,11 @@ def structure(files):
         'a queued compute command carries the claim taken before its provision': ordered(
             item(files['queue/mod.rs'], '    fn enqueue('), 'let claim = entry.claim.take();',
             'Packet::new(', 'claim,', '.enqueue(packet'),
+        # Pages given back are reset on the completion and publication workers.
+        'M5 pool tables are written again without allocating': not re.search(r'\bK[V]?Vec\b|KBox|GFP_', code(
+            item(files['freelist.rs'], '    fn populate_m5(') + item(files['fw/m5/pool.rs'], 'fn validate_blocks(')
+            + item(files['fw/m5/pool.rs'], 'pub(crate) fn encode_directory(')
+            + item(files['fw/m5/pool.rs'], 'pub(crate) fn encode_freelist('))),
         'given-back pools go to their owner': 'keep_backing(&self.reserves, &mut vacated);' in item(runtime, 'pub(super) fn observe_pool_releases('),
         'recycled rings go to their owner': 'keep_backing(&self.queues.reserves, &mut vacated);' in item(runtime, 'pub(in crate::g17) fn service_compute_pools('),
         # Resetting may allocate, and the pages may still be mapped where they map again.
@@ -599,7 +609,7 @@ def check(files):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--mutation', choices=['allocating-bind', 'allocating-graph', 'publication-allocates',
-                                               'claim-after-provision', 'provision-in-enqueue', 'free-returned', 'bind-other-owner',
+                                               'claim-after-provision', 'provision-in-enqueue', 'm5-reset-allocates', 'free-returned', 'bind-other-owner',
                                                'kit-needs-qid', 'keep-idle', 'return-before-unmap',
                                                'submit-no-reclaim', 'reclaim-unbounded', 'kit-kept-bound',
                                                'kit-dropped-for-sibling', 'kit-freed-without-queue'])

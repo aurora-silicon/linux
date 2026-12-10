@@ -153,8 +153,10 @@ impl Reserve {
     }
 
     /// Keeps pages and a ring a queue gave back, off the device mutex and after their client
-    /// views are gone ([`super::Vacated`]), and wakes a publication that waits for them. Pages
-    /// whose tables cannot be written again are freed; the owner's next SUBMIT provisions.
+    /// views are gone ([`super::Vacated`]), and wakes a publication that waits for them. Writing
+    /// the pages' tables again allocates nothing and repeats only the checks these pages passed
+    /// when first written, so it does not fail; pages that still could not be written would be
+    /// freed, and the owner's next SUBMIT finds it lacks pages and provisions.
     pub(crate) fn give_back(
         &self,
         pages: Option<crate::g17::freelist::Pages>,
