@@ -160,6 +160,14 @@ that must fail.
   bind TIMESTAMP, TIMESTAMP_START, STREAM_END, WORD_OP_BYTES and the render
   timestamp_op.
 
+- `gpu-g14-commands-check.py`: `drivers/gpu/drm/asahi/gpu-g14-commands.json`
+  (per G14 family, the fields the macOS 27.2 GPU driver stores to in its
+  compute, vertex and fragment commands, the G14G job parameters and the G14X
+  register lists) against `g14_v27_2_abi.rs` and `g14_v27_2_render.rs`: the
+  compute command words of COMPUTE_G14G and COMPUTE_G14X, where the job
+  parameters begin, the RENDER_G14X runs, and the place, format, registers and
+  order of the three G14X register lists.
+
 - `gpu-image-check.py`: `drivers/gpu/drm/asahi/gpu-fw-images.json` (per
   firmware build, GPU image, role and silicon revision member, the loaded
   segments of the firmware image: offset from the first segment and size,
