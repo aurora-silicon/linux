@@ -2507,6 +2507,16 @@ pub(crate) struct SksmRenderArgs<'a> {
     /// The tiling and fragment object-ID words ([`render_object_ids`]).
     pub(crate) ta_ids: u64,
     pub(crate) fs_ids: u64,
+    /// M5: the tiling and fragment stages' resource flags and thread-context caps
+    /// (`RenderPlan::stages`, or `RENDER_DEFAULT_STAGES` without a plan).
+    pub(crate) stages: [crate::resources::StagePlan; 2],
+}
+
+/// A stage's thread-context control word (`0x0a5a1` tiling, `0x0a5a9` fragment): its cap above
+/// `0x400020` (stock `render_registers.rs:158-161` `ptc_control`).
+const fn ptc_control(maximum: u32) -> u64 {
+    let maximum = if maximum == 0 { 0x60 } else { maximum };
+    ((maximum as u64) << 32) | 0x40_0020
 }
 
 struct SksmRenderPassDerived {
@@ -3231,9 +3241,9 @@ pub(crate) fn encode_sksm_render_m5(
         rw.push(0x1c1a9, 0);
         rw.push(0x1c1b1, 0);
         rw.push(0x1c1b9, 0);
-        rw.push(0x0d499, 0x4_054b);
+        rw.push(0x0d499, a.stages[0].resource_flags);
         rw.push(0x0d419, 0x2_0000_0001);
-        rw.push(0x0a5a1, (96u64 << 32) | 0x40_0020);
+        rw.push(0x0a5a1, ptc_control(a.stages[0].ptc_max));
         rw.push(0x1c8f8, disp_ctrl);
         rw.push(0x1c0b1, d.region_size);
         rw.push(0x1c850, d.region_size);
@@ -3371,9 +3381,9 @@ pub(crate) fn encode_sksm_render_m5(
         );
         rw.push(0x15049, 0x10_0000);
         rw.push(0x10051, isp_sample_ctrl);
-        rw.push(0x0d491, 0x104_054b);
+        rw.push(0x0d491, a.stages[1].resource_flags);
         rw.push(0x0d429, 0x2_0000_0001);
-        rw.push(0x0a5a9, (96u64 << 32) | 0x40_0020);
+        rw.push(0x0a5a9, ptc_control(a.stages[1].ptc_max));
         rw.push(0x15321, u64::from(p.isp_zls_pixels));
         rw.push(0x15301, u64::from(p.depth_clear_value));
         rw.push(0x15309, stencil_word);

@@ -38,7 +38,7 @@ use crate::fw::{
     SKSM_GRAPH_IDLE_SHRINK,
 };
 use crate::gem::{self, AuroraBo};
-use crate::resources::{self, ComputePolicy, PoolGeometry};
+use crate::resources::{self, M5Policy, PoolGeometry};
 use crate::ring::{self, DecodedCmd};
 use crate::shim;
 use crate::target::{
@@ -259,6 +259,20 @@ const _: () = {
     assert!(M5_COMPUTE_POOL_ARENA + 32 * M5_COMPUTE_POOL_SLOT_BYTES <= M5_CANONICAL_RESV_END);
     assert!(M5_COMPUTE_POOL_HALF_BYTES % (PAGE_SIZE as u64) == 0);
 };
+
+/// The firmware priority class [`render_plans_fit`] plans at. Queues take classes 1 to 3 here
+/// (REALTIME, class 0, is refused), which stock plans from one budget (`M5Policy::plan`), so
+/// the check holds for every queue.
+const RENDER_PLAN_CHECK_PRIORITY: u8 = 2;
+
+/// Whether render packets may carry their programs' storage
+/// (`DRM_AURORA_FEAT_RENDER_RESOURCES`): where an M5 render graph's pool backs the smallest pool
+/// stock plans for a render. Stock builds each render pool to its plan's ideal size
+/// (`RenderPool::m5`, g17/context.rs:1020-1050); a render graph here keeps
+/// `SKSM_M5_RENDER_POOL_BYTES`, and takes a plan only while that holds the plan's minimum.
+pub(crate) fn render_plans_fit(policy: &resources::M5Policy) -> bool {
+    policy.render_pool_backs(SKSM_M5_RENDER_POOL_BYTES as u64, RENDER_PLAN_CHECK_PRIORITY)
+}
 
 /// Refuse a planned M5 compute pool that one half of its queue's arena slot cannot back.
 /// Stock refuses backing it cannot admit with ENOMEM as well.
@@ -3652,7 +3666,7 @@ pub(crate) struct Queue {
     spec: &'static ChipSpec,
     num_clusters: u32,
     /// Compute private-memory planner (`DRM_AURORA_FEAT_COMPUTE_RESOURCES`).
-    compute_policy: Option<ComputePolicy>,
+    compute_policy: Option<M5Policy>,
     fw: Arc<Firmware>,
     ring_bo: ARef<AuroraBo>,
     progress_bo: ARef<AuroraBo>,
@@ -3731,7 +3745,7 @@ impl Queue {
         qid_claim: QuotaClaim,
         spec: &'static ChipSpec,
         num_clusters: u32,
-        compute_policy: Option<ComputePolicy>,
+        compute_policy: Option<M5Policy>,
         fw: Arc<Firmware>,
         vm: Arc<Vm>,
         id: u32,
@@ -4413,9 +4427,10 @@ impl Queue {
         let compute_resources = self
             .compute_policy
             .as_ref()
-            .map(|policy| ring::ComputeResources {
+            .map(|policy| ring::PlanResources {
                 policy,
                 priority: self.policy.prio,
+                render: render_plans_fit(policy),
             });
         let is_g15_abi = self.spec.is_classic_g15();
         let mut last_fence: Option<Fence> = None;
@@ -4438,7 +4453,11 @@ impl Queue {
             )? {
                 /* Refuse a plan no pool slot can back before anything is committed. */
                 if cmd.has_resources {
-                    m5_compute_pool_fits(&cmd.compute_plan.geometry)?;
+                    if cmd.pkt_type == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16 {
+                        m5_compute_pool_fits(&cmd.compute_plan.geometry)?;
+                    } else if cmd.render_plan.minimum_bytes > SKSM_M5_RENDER_POOL_BYTES as u64 {
+                        return Err(ENOMEM);
+                    }
                 }
                 if !is_nop {
                     cmds.push(cmd, GFP_KERNEL)?;
@@ -6202,6 +6221,11 @@ impl Queue {
                             work_state_word: wn_word,
                             ta_ids,
                             fs_ids,
+                            stages: if cmd.has_resources {
+                                cmd.render_plan.stages
+                            } else {
+                                resources::RENDER_DEFAULT_STAGES
+                            },
                         };
 
                         // SAFETY: `desc_off + 0x8000 <= descriptors.size`.

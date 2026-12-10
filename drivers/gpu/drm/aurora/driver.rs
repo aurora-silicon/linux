@@ -19,7 +19,7 @@ use crate::chip::{self, ChipSpec, OppTable, Topology};
 use crate::file::AuroraFile;
 use crate::fw::Firmware;
 use crate::gem::AuroraGemData;
-use crate::resources::ComputePolicy;
+use crate::resources::M5Policy;
 use crate::shim::{ClpcGuard, IoRegion, PmGuard};
 use crate::uat::Uat;
 
@@ -41,7 +41,7 @@ pub(crate) struct AuroraRegData<'a> {
     pub(crate) topo: Topology,
     /// Compute private-memory planner; `Some` exactly where
     /// `DRM_AURORA_FEAT_COMPUTE_RESOURCES` is reported.
-    pub(crate) compute_policy: Option<ComputePolicy>,
+    pub(crate) compute_policy: Option<M5Policy>,
     pub(crate) uat: Arc<Uat>,
     pub(crate) fw: Arc<Firmware>,
     pub(crate) mem_bytes: AtomicI64,
@@ -241,7 +241,7 @@ impl platform::Driver for AuroraPlatformDriver {
             let compute_policy = if spec.has_flag(crate::chip::CHIP_F_M5_COMPUTE_RESOURCES) {
                 let clusters = (topo.num_clusters_total as usize).min(topo.core_masks.len());
                 let board = spec.m5.unwrap_or(&chip::M5_J714);
-                match ComputePolicy::new(
+                match M5Policy::new(
                     board,
                     &topo.core_masks[..clusters],
                     topo.num_cores_per_cluster,

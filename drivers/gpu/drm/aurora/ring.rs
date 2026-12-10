@@ -11,7 +11,7 @@
 use kernel::prelude::*;
 use kernel::uapi;
 
-use crate::resources::{ComputePlan, ComputePolicy, ComputeStorage};
+use crate::resources::{ComputePlan, ComputeStorage, M5Policy, RenderPlan, RenderProgram};
 
 pub(crate) const MAX_PKT_BYTES: u32 = uapi::DRM_AURORA_MAX_PKT_BYTES;
 pub(crate) const MAX_SAMPLER_COUNT: u32 = 0x10000;
@@ -51,6 +51,10 @@ const PROGRAM_SIZE: usize = core::mem::size_of::<uapi::drm_aurora_compute_progra
 /// Most compute programs one packet can carry within [`MAX_PKT_BYTES`].
 pub(crate) const MAX_COMPUTE_PROGRAMS: usize =
     (MAX_PKT_BYTES as usize - HDR_SIZE - COMPUTE_SIZE - SUB_SIZE) / PROGRAM_SIZE;
+const RENDER_PROGRAM_SIZE: usize = core::mem::size_of::<uapi::drm_aurora_render_program>();
+/// Most render programs one packet can carry within [`MAX_PKT_BYTES`].
+pub(crate) const MAX_RENDER_PROGRAMS: usize =
+    (MAX_PKT_BYTES as usize - HDR_SIZE - RENDER_SIZE - SUB_SIZE) / RENDER_PROGRAM_SIZE;
 
 const _: () = {
     /* Every packet fits the smallest ring a queue can have. */
@@ -61,6 +65,8 @@ const _: () = {
     assert!(COMPUTE_SIZE % 8 == 0);
     assert!(PROGRAM_SIZE % 8 == 0);
     assert!(MAX_COMPUTE_PROGRAMS >= 1 && MAX_COMPUTE_PROGRAMS <= u16::MAX as usize);
+    assert!(RENDER_PROGRAM_SIZE % 8 == 0);
+    assert!(MAX_RENDER_PROGRAMS >= 1 && MAX_RENDER_PROGRAMS <= u16::MAX as usize);
 };
 
 /// What a render or compute packet may ask of the chip (stock `g17/command.rs:850-880` and
@@ -174,12 +180,14 @@ impl RenderLimits {
     };
 }
 
-/// What a queue can plan from a compute packet's `DRM_AURORA_SUB_RESOURCES`: the device
-/// policy and the queue's firmware priority class. `None` refuses the sub-block.
+/// What a queue can plan from a compute or render packet's `DRM_AURORA_SUB_RESOURCES`: the
+/// device policy and the queue's firmware priority class. `None` refuses the sub-block.
 #[derive(Clone, Copy)]
-pub(crate) struct ComputeResources<'a> {
-    pub(crate) policy: &'a ComputePolicy,
+pub(crate) struct PlanResources<'a> {
+    pub(crate) policy: &'a M5Policy,
     pub(crate) priority: u8,
+    /// Render packets may carry the sub-block too (`DRM_AURORA_FEAT_RENDER_RESOURCES`).
+    pub(crate) render: bool,
 }
 
 #[derive(Clone)]
@@ -192,8 +200,11 @@ pub(crate) struct DecodedCmd {
     pub(crate) has_timestamps: bool,
     pub(crate) timestamps: uapi::drm_aurora_sub_timestamps,
     pub(crate) has_resources: bool,
-    /// Set with `has_resources`: the folded plan of the listed compute programs.
+    /// Set with `has_resources` on a compute packet: the folded plan of the listed compute
+    /// programs.
     pub(crate) compute_plan: ComputePlan,
+    /// Set with `has_resources` on a render packet: the plan of the listed render programs.
+    pub(crate) render_plan: RenderPlan,
 }
 
 impl DecodedCmd {
@@ -257,7 +268,7 @@ fn decode_compute_resources(
     pay_off: usize,
     pay_len: usize,
     count: u16,
-    res: &ComputeResources<'_>,
+    res: &PlanResources<'_>,
 ) -> Result<ComputePlan> {
     let n = usize::from(count);
     if n == 0 || n > MAX_COMPUTE_PROGRAMS || pay_len != n * PROGRAM_SIZE {
@@ -267,17 +278,39 @@ fn decode_compute_resources(
     for i in 0..n {
         let entry: uapi::drm_aurora_compute_program =
             read_pod(pkt, pay_off + i * PROGRAM_SIZE).ok_or(EINVAL)?;
-        demand.include(ComputeStorage::from_uapi(&entry)?)?;
+        demand.include_compute(ComputeStorage::from_uapi(&entry)?)?;
     }
     res.policy.plan(&demand, res.priority)
 }
 
+/// Validate one render packet's `DRM_AURORA_SUB_RESOURCES` payload, `count` render programs
+/// (stock's `SET_RENDER_RESOURCES` array), and plan the render from them.
+fn decode_render_resources(
+    pkt: &[u8],
+    pay_off: usize,
+    pay_len: usize,
+    count: u16,
+    res: &PlanResources<'_>,
+) -> Result<RenderPlan> {
+    let n = usize::from(count);
+    if n == 0 || n > MAX_RENDER_PROGRAMS || pay_len != n * RENDER_PROGRAM_SIZE {
+        return Err(EINVAL);
+    }
+    let programs = (0..n).map(|i| {
+        let entry: uapi::drm_aurora_render_program =
+            read_pod(pkt, pay_off + i * RENDER_PROGRAM_SIZE).ok_or(EINVAL)?;
+        RenderProgram::from_uapi(&entry)
+    });
+    res.policy.plan_render(programs, res.priority)
+}
+
 /// Validate and decode a private kernel-copied command packet. `resources` is the queue's
-/// compute planner when the device implements `DRM_AURORA_FEAT_COMPUTE_RESOURCES`.
+/// planner when the device implements `DRM_AURORA_FEAT_COMPUTE_RESOURCES` and
+/// `DRM_AURORA_FEAT_RENDER_RESOURCES`.
 pub(crate) fn decode_packet(
     pkt: &[u8],
     limits: &RenderLimits,
-    resources: Option<&ComputeResources<'_>>,
+    resources: Option<&PlanResources<'_>>,
 ) -> Result<DecodedCmd> {
     if pkt.len() < HDR_SIZE || (pkt.len() & 7) != 0 {
         return Err(EINVAL);
@@ -363,19 +396,19 @@ pub(crate) fn decode_packet(
                 out.has_timestamps = true;
             }
             uapi::drm_aurora_sub_type_DRM_AURORA_SUB_RESOURCES => {
-                let res = match resources {
-                    Some(res)
-                        if u32::from(hdr.type_)
-                            == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE =>
-                    {
-                        res
-                    }
-                    _ => return Err(EOPNOTSUPP),
-                };
+                let res = resources.ok_or(EOPNOTSUPP)?;
                 if out.has_resources {
                     return Err(EINVAL);
                 }
-                out.compute_plan = decode_compute_resources(pkt, pay_off, pay_len, sub.count, res)?;
+                if u32::from(hdr.type_) == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE {
+                    out.compute_plan =
+                        decode_compute_resources(pkt, pay_off, pay_len, sub.count, res)?;
+                } else if res.render {
+                    out.render_plan =
+                        decode_render_resources(pkt, pay_off, pay_len, sub.count, res)?;
+                } else {
+                    return Err(EOPNOTSUPP);
+                }
                 out.has_resources = true;
             }
             _ => return Err(EINVAL),
@@ -396,7 +429,7 @@ pub(crate) fn read_next(
     prod: u32,
     pkt_buf: &mut [u8],
     limits: &RenderLimits,
-    resources: Option<&ComputeResources<'_>>,
+    resources: Option<&PlanResources<'_>>,
 ) -> Result<Option<(DecodedCmd, bool)>> {
     if (prod & 7) != 0 || (*cons & 7) != 0 {
         return Err(EINVAL);

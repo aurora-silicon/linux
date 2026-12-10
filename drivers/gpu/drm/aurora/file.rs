@@ -312,6 +312,14 @@ impl AuroraFile {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_RESOURCES);
         }
+        if reg
+            .compute_policy
+            .as_ref()
+            .is_some_and(crate::queue::render_plans_fit)
+        {
+            args.feat_compat |=
+                u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_RENDER_RESOURCES);
+        }
         /* Where kicks wait in firmware for other queues' compute, which then needs the flush. */
         if reg.spec.firmware_cross_waits() {
             args.feat_compat |= u64::from(

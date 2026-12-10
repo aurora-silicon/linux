@@ -895,6 +895,7 @@ mod tests {
                 work_state_word: 0x40,
                 ta_ids: 0x5_0000_0007,
                 fs_ids: 0x5_0000_0006,
+                stages: resources::RENDER_DEFAULT_STAGES,
             };
             cmd::encode_sksm_render_m5(&mut ta, &mut fs, &rargs);
             let n_ta = u32::from_le_bytes([ta[0x768], ta[0x769], ta[0x76a], ta[0x76b]]) as usize;
@@ -3836,18 +3837,108 @@ mod tests {
 
     /// The J714s topology the stock planner reference values below were taken with:
     /// two clusters of ten enabled cores.
-    fn j714s_policy() -> resources::ComputePolicy {
-        resources::ComputePolicy::new(&chip::M5_J714, &[0x3ff, 0x3ff], 10).unwrap()
+    /// Render plans follow stock's arithmetic (`M5Policy::plan`, `render_demand.rs`,
+    /// `pool_budget.rs`). The numbers are from a separate transcription of stock's code: an
+    /// empty render on the M5 Pro already takes 0x54b and a cap of 122 per stage, and a pool
+    /// of 44 MiB at least and 72 MiB ideally; the M5 Max needs 88 MiB at least, more than an M5
+    /// render graph's pool, so it takes no plan.
+    #[test]
+    fn test_m5_render_plan() {
+        use resources::{RenderProgram, StagePlan, TileStorage};
+        let mib = |n: u64| n << 20;
+        let empty = j714s_policy().plan_render(core::iter::empty(), 2).unwrap();
+        let stage = |resource_flags, ptc_max| StagePlan {
+            resource_flags,
+            ptc_max,
+        };
+        assert_eq!(empty.stages, [stage(0x54b, 122), stage(0x54b, 122)]);
+        assert_eq!((empty.minimum_bytes, empty.ideal_bytes), (mib(44), mib(72)));
+        assert!(queue::render_plans_fit(&j714s_policy()));
+        let max = resources::M5Policy::new(&chip::M5_J716C, &[0x3ff; 4], 10).unwrap();
+        let max_empty = max.plan_render(core::iter::empty(), 2).unwrap();
+        assert_eq!(
+            (max_empty.minimum_bytes, max_empty.ideal_bytes),
+            (mib(88), mib(144))
+        );
+        assert!(!queue::render_plans_fit(&max));
+
+        let vertex = |primary_bytes, secondary_bytes| {
+            Ok(RenderProgram::Vertex(resources::FragmentStorage {
+                primary_bytes,
+                secondary_bytes,
+                ..Default::default()
+            }))
+        };
+        let fragment = |primary_bytes, tile, auxiliary_count| {
+            Ok(RenderProgram::Fragment(
+                resources::FragmentStorage {
+                    primary_bytes,
+                    auxiliary_count,
+                    ..Default::default()
+                },
+                tile,
+            ))
+        };
+        let tile = |threadgroup_bytes, imageblock_bytes, multisample_bytes| TileStorage {
+            threadgroup_bytes,
+            imageblock_bytes,
+            multisample_bytes,
+        };
+        let plan = j714s_policy()
+            .plan_render(
+                [vertex(4096, 64), fragment(256, tile(0, 8, 0), 0)].into_iter(),
+                2,
+            )
+            .unwrap();
+        assert_eq!(plan.stages, [stage(0x4_0d4b, 512), stage(0x100_054b, 173)]);
+        assert_eq!((plan.minimum_bytes, plan.ideal_bytes), (mib(44), mib(324)));
+        let heavy = j714s_policy()
+            .plan_render(
+                [vertex(16384, 0), fragment(2048, tile(4096, 128, 512), 3)].into_iter(),
+                2,
+            )
+            .unwrap();
+        assert_eq!(
+            heavy.stages,
+            [stage(0x254b, 512), stage(0x1_0140_094b, 512)]
+        );
+        assert_eq!(
+            (heavy.minimum_bytes, heavy.ideal_bytes),
+            (mib(48), mib(1040))
+        );
+
+        /* A vertex entry carries no fragment storage; flags and stages beyond 1 are refused. */
+        let entry = |stage, auxiliary_count, flags| uapi::drm_aurora_render_program {
+            stage,
+            primary_bytes: 64,
+            secondary_bytes: 0,
+            linked_bytes: 0,
+            minimum_primary_bytes: 0,
+            auxiliary_count,
+            threadgroup_bytes: 0,
+            imageblock_bytes: 0,
+            multisample_bytes: 0,
+            flags,
+        };
+        assert!(RenderProgram::from_uapi(&entry(0, 0, 0)).is_ok());
+        assert!(RenderProgram::from_uapi(&entry(1, 2, 0)).is_ok());
+        assert!(RenderProgram::from_uapi(&entry(0, 2, 0)).is_err());
+        assert!(RenderProgram::from_uapi(&entry(2, 0, 0)).is_err());
+        assert!(RenderProgram::from_uapi(&entry(1, 0, 1)).is_err());
+    }
+
+    fn j714s_policy() -> resources::M5Policy {
+        resources::M5Policy::new(&chip::M5_J714, &[0x3ff, 0x3ff], 10).unwrap()
     }
 
     fn plan_of(
-        policy: &resources::ComputePolicy,
+        policy: &resources::M5Policy,
         progs: &[[u32; 6]],
         priority: u8,
     ) -> Result<resources::ComputePlan> {
         let mut demand = policy.demand();
         for p in progs {
-            demand.include(resources::ComputeStorage {
+            demand.include_compute(resources::ComputeStorage {
                 primary_bytes: p[0],
                 secondary_bytes: p[1],
                 linked_bytes: p[2],
@@ -3949,7 +4040,7 @@ mod tests {
         );
         assert_eq!(empty.resource_policy(), resources::DEFAULT_RESOURCE_POLICY);
         /* A 16-core part (two clusters of eight). */
-        let p16 = resources::ComputePolicy::new(&chip::M5_J714, &[0xff, 0xff], 10).unwrap();
+        let p16 = resources::M5Policy::new(&chip::M5_J714, &[0xff, 0xff], 10).unwrap();
         let plan = plan_of(&p16, &[[1024, 0, 0, 0, 0, 256]], 2).unwrap();
         assert_eq!(
             (plan.minimum_bytes, plan.ideal_bytes, plan.geometry.blocks),
@@ -3974,9 +4065,9 @@ mod tests {
         /* No programs, no plan. */
         assert_eq!(policy.plan(&policy.demand(), 2).err(), Some(EINVAL));
         /* Topology the planner refuses. */
-        assert!(resources::ComputePolicy::new(&chip::M5_J714, &[], 10).is_err());
-        assert!(resources::ComputePolicy::new(&chip::M5_J714, &[0, 0], 10).is_err());
-        assert!(resources::ComputePolicy::new(&chip::M5_J714, &[0x3ff, 0x3ff], 4).is_err());
+        assert!(resources::M5Policy::new(&chip::M5_J714, &[], 10).is_err());
+        assert!(resources::M5Policy::new(&chip::M5_J714, &[0, 0], 10).is_err());
+        assert!(resources::M5Policy::new(&chip::M5_J714, &[0x3ff, 0x3ff], 4).is_err());
         /* Pool geometry and the per-queue arena half: 189 blocks fit, 190 do not. */
         let j714 = &chip::M5_J714;
         assert!(resources::PoolGeometry::g17s(j714, 0).is_err());
@@ -4037,9 +4128,10 @@ mod tests {
     #[test]
     fn test_m5_compute_resources_decode() {
         let policy = j714s_policy();
-        let res = ring::ComputeResources {
+        let res = ring::PlanResources {
             policy: &policy,
             priority: 2,
+            render: true,
         };
         let mixed = [
             program(0, 0, 0, 0, 0, 64),
@@ -4123,15 +4215,10 @@ mod tests {
             Some(EINVAL)
         );
 
-        /* RESOURCES on a render packet stays unsupported. */
+        /* RESOURCES on a render packet: render programs, planned as stock plans them, where the
+         * device takes them (`DRM_AURORA_FEAT_RENDER_RESOURCES`). */
         let hsz = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
         let rsz = core::mem::size_of::<uapi::drm_aurora_pkt_render>();
-        let sub_bytes = ssz + core::mem::size_of::<uapi::drm_aurora_compute_program>();
-        let rhdr = uapi::drm_aurora_pkt_hdr {
-            type_: uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16,
-            flags: 0,
-            size_bytes: (hsz + rsz + sub_bytes) as u32,
-        };
         let render = uapi::drm_aurora_pkt_render {
             width_px: 64,
             height_px: 64,
@@ -4144,22 +4231,90 @@ mod tests {
             isp_scissor_base: 0x10_1000_1000,
             ..Default::default()
         };
-        buf.fill(0);
-        let mut off = put_pod(&mut buf, 0, &rhdr);
-        off = put_pod(&mut buf, off, &render);
-        off = put_pod(
-            &mut buf,
-            off,
-            &uapi::drm_aurora_sub_hdr {
-                type_: uapi::drm_aurora_sub_type_DRM_AURORA_SUB_RESOURCES as u16,
-                count: 1,
-                size_bytes: sub_bytes as u32,
-            },
-        );
-        off = put_pod(&mut buf, off, &program(0, 0, 0, 0, 0, 64));
+        /* A render packet with one RESOURCES block of `entries` (`count` of them). */
+        let render_packet = |buf: &mut [u8], entries: &[u8], count: u16| {
+            let sub_bytes = ssz + entries.len();
+            let rhdr = uapi::drm_aurora_pkt_hdr {
+                type_: uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16,
+                flags: 0,
+                size_bytes: (hsz + rsz + sub_bytes) as u32,
+            };
+            buf.fill(0);
+            let mut off = put_pod(buf, 0, &rhdr);
+            off = put_pod(buf, off, &render);
+            off = put_pod(
+                buf,
+                off,
+                &uapi::drm_aurora_sub_hdr {
+                    type_: uapi::drm_aurora_sub_type_DRM_AURORA_SUB_RESOURCES as u16,
+                    count,
+                    size_bytes: sub_bytes as u32,
+                },
+            );
+            buf[off..off + entries.len()].copy_from_slice(entries);
+            off + entries.len()
+        };
+        let entry = |stage, auxiliary_count| uapi::drm_aurora_render_program {
+            stage,
+            primary_bytes: 512,
+            secondary_bytes: 128,
+            linked_bytes: 64,
+            minimum_primary_bytes: 256,
+            auxiliary_count,
+            threadgroup_bytes: 0,
+            imageblock_bytes: if stage == 1 { 128 } else { 0 },
+            multisample_bytes: 0,
+            flags: 0,
+        };
+        let entries = [entry(0, 0), entry(1, 2)];
+        let mut bytes: KVec<u8> = KVec::new();
+        for e in &entries {
+            let mut b = [0u8; core::mem::size_of::<uapi::drm_aurora_render_program>()];
+            put_pod(&mut b, 0, e);
+            bytes.extend_from_slice(&b, GFP_KERNEL).unwrap();
+        }
+        let n = render_packet(&mut buf[..], &bytes, 2);
+        let cmd = ring::decode_packet(&buf[..n], &ring::RenderLimits::KUNIT, Some(&res)).unwrap();
+        assert!(cmd.has_resources);
+        let want = policy
+            .plan_render(entries.iter().map(resources::RenderProgram::from_uapi), 2)
+            .unwrap();
+        assert_eq!(cmd.render_plan, want);
+        /* A device without the render feature, or without either: EOPNOTSUPP. */
+        let compute_only = ring::PlanResources {
+            render: false,
+            ..res
+        };
         assert_eq!(
-            ring::decode_packet(&buf[..off], &ring::RenderLimits::KUNIT, Some(&res)).err(),
+            ring::decode_packet(&buf[..n], &ring::RenderLimits::KUNIT, Some(&compute_only)).err(),
             Some(EOPNOTSUPP)
+        );
+        assert_eq!(
+            ring::decode_packet(&buf[..n], &ring::RenderLimits::KUNIT, None).err(),
+            Some(EOPNOTSUPP)
+        );
+        /* A count that does not match the entries, none, a compute program's entry, and a
+         * stage past the fragment one stay invalid. */
+        for (len, count) in [(bytes.len(), 1), (bytes.len(), 3), (0, 0)] {
+            let n = render_packet(&mut buf[..], &bytes[..len], count);
+            assert_eq!(
+                ring::decode_packet(&buf[..n], &ring::RenderLimits::KUNIT, Some(&res)).err(),
+                Some(EINVAL)
+            );
+        }
+        let mut cbytes = [0u8; core::mem::size_of::<uapi::drm_aurora_compute_program>()];
+        put_pod(&mut cbytes, 0, &program(0, 0, 0, 0, 0, 64));
+        let n = render_packet(&mut buf[..], &cbytes, 1);
+        assert_eq!(
+            ring::decode_packet(&buf[..n], &ring::RenderLimits::KUNIT, Some(&res)).err(),
+            Some(EINVAL)
+        );
+        let mut bad = [0u8; core::mem::size_of::<uapi::drm_aurora_render_program>()];
+        put_pod(&mut bad, 0, &entry(2, 0));
+        let n = render_packet(&mut buf[..], &bad, 1);
+        assert_eq!(
+            ring::decode_packet(&buf[..n], &ring::RenderLimits::KUNIT, Some(&res)).err(),
+            Some(EINVAL)
         );
 
         /* The largest list a packet can carry decodes through the ring's heap path. */

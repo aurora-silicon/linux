@@ -1,24 +1,30 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! M5 (HAL300) compute private-memory planning.
+//! M5 (HAL300) compute and render private-memory planning.
 //!
-//! A compute packet may carry the storage demand of each linked dispatch in its command
-//! stream (`DRM_AURORA_SUB_RESOURCES`). The kernel folds every program into one demand,
-//! sizes the queue's USC private-memory pool from it, and programs the dispatch's resource
-//! control and policy words from the same plan.
+//! A compute or render packet may carry the storage demand of each program it runs
+//! (`DRM_AURORA_SUB_RESOURCES`). The kernel folds every program into one demand, sizes the
+//! queue's USC private-memory pool from it, and programs the command's resource words from the
+//! same plan: a dispatch's resource control and policy, a render's per-stage resource flags and
+//! thread-context cap.
 //!
 //! This is the stock drm/asahi G17 mechanism, ported without changing its arithmetic:
-//! `fw/m5/render_demand.rs` (`RenderDemand::{new, include_compute, merge, resource_flags,
-//! requirements}`), `fw/m5/pool_budget.rs` (`RenderBudget::{new, sizes}`, `Sizes::geometry`),
-//! `fw/m5/pool.rs` (`PoolGeometry::g17s`) and `render_resources.rs`
-//! (`M5Policy::{new, plan_compute}`), including every constant. Only the compute path
-//! without SCS scratch is ported: the UAPI has no ray-query SCS layout, so
-//! `compute_scs_requirements` would never add to the request.
+//! `fw/m5/render_demand.rs` (`RenderDemand`, `FragmentStorage::parameters`,
+//! `TileStorage::parameters`), `fw/m5/pool_budget.rs` (`RenderBudget::{new, sizes}`,
+//! `Sizes::geometry`), `fw/m5/pool.rs` (`PoolGeometry::g17s`) and `render_resources.rs`
+//! (`M5Policy::{new, plan_compute, plan}`, `Programs::{parse, validate, demands}`), including
+//! every constant. Only the paths without SCS scratch and mesh stages are ported: the UAPI has
+//! no ray-query SCS layout and drm/aurora runs no mesh stage, so `*_scs_requirements` would
+//! never add to a request and `include_mesh` is never reached.
 
 use kernel::prelude::*;
 use kernel::uapi;
 
 use crate::chip::M5Board;
+
+/// Resident kicks of a render queue's pool: tiling and fragment work of the realtime class
+/// (0), and of every other class (stock `M5Policy::new` and `plan`).
+const RENDER_ACTIVE_KICKS: [u32; 2] = [3, 4];
 
 /// Configured G17S context storage per enabled core (stock `M5Policy::new` `CONTEXT_FLOOR`).
 const CONTEXT_FLOOR: u32 = 96;
@@ -54,6 +60,7 @@ const _: () = {
     assert!(crate::chip::M5_J716C.block_bytes().is_power_of_two());
     assert!(DEFAULT_POOL_BYTES % crate::chip::M5_J716C.block_bytes() == 0);
     assert!(core::mem::size_of::<uapi::drm_aurora_compute_program>() == 32);
+    assert!(core::mem::size_of::<uapi::drm_aurora_render_program>() == 40);
 };
 
 fn add(a: u64, b: u64) -> Result<u64> {
@@ -98,10 +105,187 @@ impl ComputeStorage {
     }
 }
 
-/// One submission's maximum pressure across its linked compute programs (stock
-/// `RenderDemand`, compute fields). Different programs may maximize different dimensions.
+/// Storage of one linked fragment (or vertex) program (stock `FragmentStorage`; a vertex
+/// program, stock's `VertexStorage`, has no auxiliary entries).
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct FragmentStorage {
+    pub(crate) primary_bytes: u32,
+    pub(crate) secondary_bytes: u32,
+    pub(crate) linked_bytes: u32,
+    pub(crate) minimum_primary_bytes: u32,
+    pub(crate) auxiliary_count: u32,
+}
+
+/// What a fragment program adds to a demand (stock `FragmentParams`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FragmentParams {
+    pressure: u32,
+    page_units: u32,
+    large_units: u32,
+    auxiliary_units: u32,
+    primary_large: u32,
+    secondary_large: u32,
+}
+
+impl FragmentStorage {
+    /// Stock `FragmentStorage::parameters`.
+    fn parameters(self) -> Result<FragmentParams> {
+        let primary = mul(
+            add(u64::from(self.primary_bytes), u64::from(self.linked_bytes))?
+                .max(u64::from(self.minimum_primary_bytes)),
+            32,
+        )?;
+        let primary = add(primary, 0x4380)?;
+        let secondary = mul(u64::from(self.secondary_bytes), 32)?;
+        let primary_large = pages(primary, 0x10000)?;
+        let secondary_large = pages(secondary, 0x10000)?;
+        let small = add(pages(primary, 0x1000)?, pages(secondary, 0x1000)?)?;
+        let large = add(primary_large, secondary_large)?;
+        let auxiliary = mul(u64::from(self.auxiliary_count), 128)?;
+        let (auxiliary, reserved) = if auxiliary == 0 {
+            (0, 0)
+        } else {
+            (auxiliary | 64, auxiliary.max(0x4000) | 64)
+        };
+        let pressure = add(
+            add(mul(small, 96)?, mul(large, 10)?)?,
+            add(
+                mul(pages(auxiliary, 0x1000)?, 64)?,
+                mul(pages(auxiliary, 0x10000)?, 5)?,
+            )?,
+        )?;
+        Ok(FragmentParams {
+            pressure: count(pressure)?,
+            page_units: count(add(small, large)?)?,
+            large_units: count(large)?,
+            auxiliary_units: count(add(pages(reserved, 0x1000)?, pages(reserved, 0x10000)?)?)?,
+            primary_large: count(primary_large)?,
+            secondary_large: count(secondary_large)?,
+        })
+    }
+}
+
+/// A render's tile storage (stock `TileStorage`).
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct TileStorage {
+    pub(crate) threadgroup_bytes: u32,
+    pub(crate) imageblock_bytes: u32,
+    pub(crate) multisample_bytes: u32,
+}
+
+/// What tile storage adds to a demand (stock `TileParams`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TileParams {
+    pressure: u32,
+    page_units: u32,
+    large_units: u32,
+    threadgroup_large: u32,
+    imageblock_large: u32,
+    multisample_large: u32,
+}
+
+impl TileStorage {
+    /// Stock `TileStorage::parameters(false)`, the factor render plans take.
+    fn parameters(self) -> Result<TileParams> {
+        let imageblock = u64::from(self.imageblock_bytes);
+        let sizes = [
+            u64::from(self.threadgroup_bytes),
+            if imageblock == 0 {
+                0
+            } else {
+                add(imageblock, 64)?
+            },
+            u64::from(self.multisample_bytes),
+        ];
+        let large = [
+            pages(sizes[0], 0x10000)?,
+            pages(sizes[1], 0x10000)?,
+            pages(sizes[2], 0x10000)?,
+        ];
+        let small = add(
+            add(pages(sizes[0], 0x1000)?, pages(sizes[1], 0x1000)?)?,
+            pages(sizes[2], 0x1000)?,
+        )?;
+        let total_large = add(add(large[0], large[1])?, large[2])?;
+        const FACTOR: u64 = 6;
+        Ok(TileParams {
+            pressure: count(add(mul(small, FACTOR)?, mul(total_large, FACTOR.min(8))?)?)?,
+            page_units: count(add(small, total_large)?)?,
+            large_units: count(total_large)?,
+            threadgroup_large: count(large[0])?,
+            imageblock_large: count(large[1])?,
+            multisample_large: count(large[2])?,
+        })
+    }
+}
+
+/// One linked render program of a render packet's `DRM_AURORA_SUB_RESOURCES`, validated (stock
+/// `Programs::validate`): a vertex program (stage 0) has only its primary and secondary storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RenderProgram {
+    Vertex(FragmentStorage),
+    Fragment(FragmentStorage, TileStorage),
+}
+
+impl RenderProgram {
+    pub(crate) fn from_uapi(entry: &uapi::drm_aurora_render_program) -> Result<Self> {
+        let storage = FragmentStorage {
+            primary_bytes: entry.primary_bytes,
+            secondary_bytes: entry.secondary_bytes,
+            linked_bytes: entry.linked_bytes,
+            minimum_primary_bytes: entry.minimum_primary_bytes,
+            auxiliary_count: entry.auxiliary_count,
+        };
+        let tile = TileStorage {
+            threadgroup_bytes: entry.threadgroup_bytes,
+            imageblock_bytes: entry.imageblock_bytes,
+            multisample_bytes: entry.multisample_bytes,
+        };
+        match (entry.stage, entry.flags) {
+            (0, 0) if storage.auxiliary_count == 0 && tile == TileStorage::default() => {
+                Ok(Self::Vertex(storage))
+            }
+            (1, 0) => Ok(Self::Fragment(storage, tile)),
+            _ => Err(EINVAL),
+        }
+    }
+}
+
+/// The per-stage words of a planned render (stock `StagePlan`): the resource flags and the
+/// thread-context cap (`ptc_max`) of its tiling (0) and fragment (1) programs.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct StagePlan {
+    pub(crate) resource_flags: u64,
+    pub(crate) ptc_max: u32,
+}
+
+/// The stage words of a render without a plan: stock's M5 render controls (resource flags
+/// 0x4054b tiling and 0x104054b fragment, thread-context cap 96; stock
+/// `m5_render_submission.rs:240-260` `controls`).
+pub(crate) const RENDER_DEFAULT_STAGES: [StagePlan; 2] = [
+    StagePlan {
+        resource_flags: 0x4_054b,
+        ptc_max: 96,
+    },
+    StagePlan {
+        resource_flags: 0x104_054b,
+        ptc_max: 96,
+    },
+];
+
+/// The plan of one render packet: the pool it needs, and each stage's words (stock `Plan` of
+/// `M5Policy::plan`). Plain integers, so a zeroed `DecodedCmd` stays valid.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct RenderPlan {
+    pub(crate) minimum_bytes: u64,
+    pub(crate) ideal_bytes: u64,
+    pub(crate) stages: [StagePlan; 2],
+}
+
+/// One submission's maximum pressure across its linked programs (stock `RenderDemand`).
+/// Different programs may maximize different dimensions.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct ComputeDemand {
+pub(crate) struct RenderDemand {
     counts: [u32; 5],
     minimum_pages: u32,
     ideal_pages: u32,
@@ -110,10 +294,14 @@ pub(crate) struct ComputeDemand {
     maximum: u64,
     total: u64,
     floor: u64,
+    /// The tiling engine's core topology, which vertex work runs with: at most twice the
+    /// nominal cores per cluster.
+    limited_maximum: u64,
+    limited_total: u64,
     included: bool,
 }
 
-impl ComputeDemand {
+impl RenderDemand {
     fn new(core_masks: &[u64], nominal_cores: u32, ptc_floor: u32) -> Result<Self> {
         let clusters = core_masks.len() as u64;
         let maximum = u64::from(core_masks.iter().map(|m| m.count_ones()).max().unwrap_or(0));
@@ -123,6 +311,7 @@ impl ComputeDemand {
         if total == 0 || ptc_floor == 0 || u64::from(nominal_cores) < total {
             return Err(EINVAL);
         }
+        let limit = mul(u64::from(nominal_cores), 2)? / clusters;
         Ok(Self {
             counts: [0; 5],
             minimum_pages: 0,
@@ -132,12 +321,94 @@ impl ComputeDemand {
             maximum,
             total,
             floor: u64::from(ptc_floor),
+            limited_maximum: maximum.min(limit),
+            limited_total: total.min(mul(limit, clusters)?),
             included: false,
         })
     }
 
+    /// A fragment program and the render's tile storage (stock `include_fragment`).
+    fn include_fragment(&mut self, fragment: FragmentParams, tile: TileParams) -> Result {
+        let Self {
+            maximum,
+            total,
+            floor,
+            ..
+        } = *self;
+        let base = add(mul(maximum, add(floor, 11)?)?, 58)?;
+        let fragment_small = u64::from(fragment.page_units);
+        let tile_small = u64::from(tile.page_units);
+        let pressure = add(u64::from(fragment.pressure), u64::from(tile.pressure))?;
+        let large = add(
+            add(
+                u64::from(fragment.large_units),
+                u64::from(fragment.auxiliary_units),
+            )?,
+            u64::from(tile.large_units),
+        )?;
+        let parts = [
+            fragment.primary_large,
+            fragment.secondary_large,
+            tile.threadgroup_large,
+            tile.imageblock_large,
+            tile.multisample_large,
+        ];
+        let tails = parts[..4]
+            .iter()
+            .try_fold(0u64, |n, &v| add(n, u64::from(v)))?;
+        let fixed = add(add(base, u64::from(tile.multisample_large))?, tails)?;
+        let ideal = add(
+            fixed,
+            add(mul(pressure.saturating_sub(floor), maximum)?, 64)?,
+        )?;
+        let spread = add(fragment_small, tile_small)?.saturating_sub(floor);
+        let minimum = add(
+            fixed,
+            add(
+                add(mul(add(spread, tile_small)?, maximum)?, mul(large, total)?)?,
+                64,
+            )?,
+        )?;
+        self.merge(parts, minimum, ideal, pressure)
+    }
+
+    /// Vertex work has no imageblock and uses the tiling execution limits (stock
+    /// `include_vertex`).
+    fn include_vertex(&mut self, storage: FragmentStorage) -> Result {
+        let params = FragmentStorage {
+            auxiliary_count: 0,
+            ..storage
+        }
+        .parameters()?;
+        let Self {
+            floor,
+            limited_maximum: maximum,
+            limited_total: total,
+            ..
+        } = *self;
+        let large = u64::from(params.large_units);
+        let base = add(add(add(mul(maximum, add(floor, 11)?)?, 58)?, large)?, 64)?;
+        let minimum = add(
+            base,
+            add(
+                mul(u64::from(params.page_units).saturating_sub(floor), maximum)?,
+                mul(large, total)?,
+            )?,
+        )?;
+        let ideal = add(
+            base,
+            mul(u64::from(params.pressure).saturating_sub(floor), maximum)?,
+        )?;
+        self.merge(
+            [params.primary_large, params.secondary_large, 0, 0, 0],
+            minimum,
+            ideal,
+            u64::from(params.pressure),
+        )
+    }
+
     /// Compute storage is evaluated per dispatch before merging component maxima.
-    pub(crate) fn include(&mut self, storage: ComputeStorage) -> Result {
+    pub(crate) fn include_compute(&mut self, storage: ComputeStorage) -> Result {
         if storage.threads == 0 {
             return Err(EINVAL);
         }
@@ -429,15 +700,20 @@ impl ComputePlan {
     }
 }
 
-/// Frozen device topology and queue policy (stock `M5Policy`, compute half). No allocation.
+/// Frozen device topology and queue policy (stock `M5Policy`). No allocation.
 #[derive(Clone, Copy)]
-pub(crate) struct ComputePolicy {
+pub(crate) struct M5Policy {
     board: &'static M5Board,
-    demand: ComputeDemand,
+    demand: RenderDemand,
     budgets: [Budget; 2],
+    /// A render's demand before its programs: one empty vertex and fragment program, as a
+    /// whole and per stage (stock `render_demand`, `render_stages`).
+    render_demand: RenderDemand,
+    render_stages: [RenderDemand; 2],
+    render_budgets: [Budget; 2],
 }
 
-impl ComputePolicy {
+impl M5Policy {
     /// `core_masks` holds the enabled cores of each physical cluster (from the SGX core-mask
     /// registers); `cores_per_cluster` is the nominal count. Pools are sized in `board`'s blocks.
     pub(crate) fn new(
@@ -447,24 +723,90 @@ impl ComputePolicy {
     ) -> Result<Self> {
         let clusters = u32::try_from(core_masks.len()).map_err(|_| EINVAL)?;
         let nominal = cores_per_cluster.checked_mul(clusters).ok_or(EINVAL)?;
+        let demand = RenderDemand::new(core_masks, nominal, CONTEXT_FLOOR)?;
+        let empty = FragmentStorage::default().parameters()?;
+        let no_tile = TileStorage::default().parameters()?;
+        let mut render_stages = [demand; 2];
+        render_stages[0].include_vertex(FragmentStorage::default())?;
+        render_stages[1].include_fragment(empty, no_tile)?;
+        let mut render_demand = demand;
+        render_demand.include_vertex(FragmentStorage::default())?;
+        render_demand.include_fragment(empty, no_tile)?;
         Ok(Self {
             board,
-            demand: ComputeDemand::new(core_masks, nominal, CONTEXT_FLOOR)?,
+            demand,
             budgets: [
                 Budget::new(board, core_masks, CONTEXT_FLOOR, 3)?,
                 Budget::new(board, core_masks, CONTEXT_FLOOR, 2)?,
             ],
+            render_demand,
+            render_stages,
+            render_budgets: [
+                Budget::new(board, core_masks, CONTEXT_FLOOR, RENDER_ACTIVE_KICKS[0])?,
+                Budget::new(board, core_masks, CONTEXT_FLOOR, RENDER_ACTIVE_KICKS[1])?,
+            ],
         })
     }
 
-    /// An empty demand to fold a packet's programs into ([`ComputeDemand::include`]).
-    pub(crate) fn demand(&self) -> ComputeDemand {
+    /// Whether a render pool of `pool_bytes` backs the smallest pool stock plans for a render
+    /// of priority class `priority` (that of empty programs): planned renders are taken only
+    /// then.
+    pub(crate) fn render_pool_backs(&self, pool_bytes: u64, priority: u8) -> bool {
+        self.plan_render(core::iter::empty(), priority)
+            .is_ok_and(|plan| plan.minimum_bytes <= pool_bytes)
+    }
+
+    /// Plan a render of a queue of firmware priority class `priority` that runs `programs`
+    /// (stock `M5Policy::plan` and `Programs::demands`): each stage's resource flags, and its
+    /// thread-context cap, the stage's pressure over the resident kicks between 96 and 512;
+    /// and the pool the whole render needs.
+    pub(crate) fn plan_render(
+        &self,
+        programs: impl Iterator<Item = Result<RenderProgram>>,
+        priority: u8,
+    ) -> Result<RenderPlan> {
+        let (budget, active_kicks) = match priority {
+            0 => (&self.render_budgets[0], RENDER_ACTIVE_KICKS[0]),
+            1..=3 => (&self.render_budgets[1], RENDER_ACTIVE_KICKS[1]),
+            _ => return Err(EINVAL),
+        };
+        let mut demand = self.render_demand;
+        let mut stages = self.render_stages;
+        for program in programs {
+            match program? {
+                RenderProgram::Vertex(storage) => {
+                    demand.include_vertex(storage)?;
+                    stages[0].include_vertex(storage)?;
+                }
+                RenderProgram::Fragment(storage, tile) => {
+                    let (fragment, tile) = (storage.parameters()?, tile.parameters()?);
+                    demand.include_fragment(fragment, tile)?;
+                    stages[1].include_fragment(fragment, tile)?;
+                }
+            }
+        }
+        let stage = |d: &RenderDemand| -> Result<StagePlan> {
+            Ok(StagePlan {
+                resource_flags: d.resource_flags()?,
+                ptc_max: (d.pressure / active_kicks).clamp(96, 512),
+            })
+        };
+        let (minimum_bytes, ideal_bytes) = budget.sizes(demand.requirements()?)?;
+        Ok(RenderPlan {
+            minimum_bytes,
+            ideal_bytes,
+            stages: [stage(&stages[0])?, stage(&stages[1])?],
+        })
+    }
+
+    /// An empty demand to fold a packet's programs into ([`RenderDemand::include`]).
+    pub(crate) fn demand(&self) -> RenderDemand {
         self.demand
     }
 
     /// Plan `demand` for a queue of firmware priority class `priority`. The UMA pool class
     /// of realtime (class 0) keeps three kicks resident, every other class two.
-    pub(crate) fn plan(&self, demand: &ComputeDemand, priority: u8) -> Result<ComputePlan> {
+    pub(crate) fn plan(&self, demand: &RenderDemand, priority: u8) -> Result<ComputePlan> {
         let (budget, active_kicks) = match priority {
             0 => (&self.budgets[0], 3),
             1..=3 => (&self.budgets[1], 2),
