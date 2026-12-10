@@ -52,6 +52,7 @@
 #include <linux/iopoll.h>
 #include <linux/irqchip/irq-apple-aic.h>
 #include <linux/ktime.h>
+#include <linux/log2.h>
 #include <linux/memblock.h>
 #include <linux/mm.h>
 #include <linux/moduleparam.h>
@@ -955,6 +956,8 @@ struct sleep_gen4_port {
 	u32 clkreq_func;
 	/* The root port's max-link-speed, or 0 to keep what the tables set */
 	u32 max_speed;
+	/* Its num-lanes (1 if it has none), applied with max_speed */
+	u32 lanes;
 	/* The bus behind the root port */
 	u8 bus;
 	bool trainable;
@@ -2006,7 +2009,10 @@ void apple_sleep_restore_pins(void)
 		/*
 		 * The SD reader's PERST#, released by its port's train before this: even rewriting
 		 * the value it holds pulses the line, the GL9755 resets and its link drops back to
-		 * Detect. (The radio's N1 rides the same pulse out.)
+		 * Detect. (The radio's N1 rides the same pulse out.) It is skipped as well when
+		 * that train failed or didn't run: the line then stays as the train or the wake's
+		 * pin reset left it instead of being driven to its boot value, the safer state for
+		 * a reader whose link is down either way.
 		 */
 		if (s->sd.trainable && pin == s->sd.perst)
 			continue;
@@ -5675,16 +5681,18 @@ static void sleep_gen4_perst(struct apple_sleep *s, struct sleep_gen4_port *p, b
 /*
  * The root port's link speed and width as aura sets them at boot from the ADT (J704's SD
  * reader: one lane at its endpoint's speed), with the read-only registers open, and the
- * directed speed change it asks for.
+ * directed speed change it asks for. The width is the root port's num-lanes, in the
+ * DesignWare port logic's encodings (pcie-designware.h): link mode 1, 3, 7, 0xf or 0x1f for
+ * 1 to 16 lanes, and the lane count itself in the width field.
  */
 static void sleep_gen4_port_speed(struct sleep_gen4_port *p)
 {
 	void __iomem *cfg = p->cfg;
-	u32 speed = p->max_speed;
+	u32 speed = p->max_speed, lanes = p->lanes;
 	u16 ctl2;
 
 	writel((readl(cfg + GEN4_CFG_LNKCAP) & ~(PCI_EXP_LNKCAP_SLS | PCI_EXP_LNKCAP_MLW)) |
-	       FIELD_PREP(PCI_EXP_LNKCAP_SLS, speed) | FIELD_PREP(PCI_EXP_LNKCAP_MLW, 1),
+	       FIELD_PREP(PCI_EXP_LNKCAP_SLS, speed) | FIELD_PREP(PCI_EXP_LNKCAP_MLW, lanes),
 	       cfg + GEN4_CFG_LNKCAP);
 	writel((readl(cfg + GEN4_CFG_LNKCAP2) & ~PCI_EXP_LNKCAP2_SLS) |
 	       FIELD_PREP(PCI_EXP_LNKCAP2_SLS, (1 << speed) - 1), cfg + GEN4_CFG_LNKCAP2);
@@ -5692,9 +5700,10 @@ static void sleep_gen4_port_speed(struct sleep_gen4_port *p)
 	writew((ctl2 & ~PCI_EXP_LNKCTL2_TLS) | FIELD_PREP(PCI_EXP_LNKCTL2_TLS, speed),
 	       cfg + GEN4_CFG_LNKCTL2);
 	writel((readl(cfg + GEN4_CFG_LINK_CTRL) & ~GEN4_CFG_LINK_MODE) |
-	       FIELD_PREP(GEN4_CFG_LINK_MODE, 1), cfg + GEN4_CFG_LINK_CTRL);
+	       FIELD_PREP(GEN4_CFG_LINK_MODE, 2 * lanes - 1), cfg + GEN4_CFG_LINK_CTRL);
 	writel((readl(cfg + GEN4_CFG_WIDTH_SPEED) & ~GEN4_CFG_WIDTH) |
-	       FIELD_PREP(GEN4_CFG_WIDTH, 1) | GEN4_CFG_SPEED_CHANGE, cfg + GEN4_CFG_WIDTH_SPEED);
+	       FIELD_PREP(GEN4_CFG_WIDTH, lanes) | GEN4_CFG_SPEED_CHANGE,
+	       cfg + GEN4_CFG_WIDTH_SPEED);
 }
 
 /*
@@ -9661,9 +9670,9 @@ out:
  * <name>-port, <name>-lane and <name>-cfg, the root port's configuration space), the loader's
  * tables for them, its PERST# ("apple,<name>-perst", on the AP pins) and optionally its
  * CLKREQ# ("apple,<name>-clkreq": the AP pin and its function). The radio's host describes
- * the root port (pci@<slot>,0), with the bus behind it and optionally its max-link-speed.
- * All of it, or the port isn't trained again: a real sleep is then refused while its link
- * is held.
+ * the root port (pci@<slot>,0), with the bus behind it and optionally its max-link-speed and
+ * num-lanes. All of it, or the port isn't trained again: a real sleep is then refused while
+ * its link is held.
  */
 static void apple_sleep_map_gen4_port(struct apple_sleep *s, struct device_node *np,
 				      struct device_node *pins, struct sleep_gen4_port *p,
@@ -9673,26 +9682,12 @@ static void apple_sleep_map_gen4_port(struct apple_sleep *s, struct device_node 
 	struct device_node *root = NULL, *child;
 	struct of_phandle_args args;
 	char reg[24], prop[40];
-	u32 bus[2], clkreq[2], speed;
+	u32 bus[2], clkreq[2], speed, lanes;
 	unsigned int i;
 
-	for_each_available_child_of_node(s->radio_host_np, child) {
-		if (of_pci_get_devfn(child) == PCI_DEVFN(slot, 0)) {
-			root = child;
-			break;
-		}
-	}
-	if (!root)
-		return;
 	p->name = label;
 	p->perst = -1;
 	p->clkreq = -1;
-	p->bus = !of_property_read_u32_array(root, "bus-range", bus, 2) ? bus[0] : slot + 1;
-	/* The standard property, as of_pci_get_max_link_speed() reads it */
-	if (!of_property_read_u32(root, "max-link-speed", &speed) && speed && speed <= 4)
-		p->max_speed = speed;
-	of_node_put(root);
-
 	snprintf(reg, sizeof(reg), "%s-port", name);
 	snprintf(prop, sizeof(prop), "apple,tunable-%s-port", name);
 	p->port = apple_sleep_apcie_block(s, np, reg, prop, &p->port_tunable);
@@ -9727,8 +9722,27 @@ static void apple_sleep_map_gen4_port(struct apple_sleep *s, struct device_node 
 		p->clkreq_func = clkreq[1];
 	}
 
-	p->trainable = p->port && p->lane && p->cfg && p->port_tunable && p->rc_tunable[0] &&
-		       p->rc_tunable[1] && p->rc_tunable[2] && p->perst >= 0;
+	/* Last, so a host without the root port still maps the blocks and PERST# as before */
+	for_each_available_child_of_node(s->radio_host_np, child) {
+		if (of_pci_get_devfn(child) == PCI_DEVFN(slot, 0)) {
+			root = child;
+			break;
+		}
+	}
+	if (root) {
+		p->bus = !of_property_read_u32_array(root, "bus-range", bus, 2) ? bus[0] : slot + 1;
+		/* The standard properties, as of_pci_get_max_link_speed() and dw_pcie read them */
+		if (!of_property_read_u32(root, "max-link-speed", &speed) && speed && speed <= 4)
+			p->max_speed = speed;
+		p->lanes = 1;
+		if (!of_property_read_u32(root, "num-lanes", &lanes) && is_power_of_2(lanes) &&
+		    lanes <= 16)
+			p->lanes = lanes;
+	}
+
+	p->trainable = root && p->port && p->lane && p->cfg && p->port_tunable &&
+		       p->rc_tunable[0] && p->rc_tunable[1] && p->rc_tunable[2] && p->perst >= 0;
+	of_node_put(root);
 	if (!p->trainable)
 		dev_info(s->dev, "the %s's port can't be trained after a sleep: a real sleep is refused while its link is held\n",
 			 label);
