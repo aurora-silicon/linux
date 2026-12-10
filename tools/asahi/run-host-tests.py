@@ -1017,6 +1017,8 @@ ASAHI_TESTS = {
                                    'no-defer-on-s2r-noirq',
                                    'require-fw-resume',
                                    'skip-warm-irq-hw'), []),
+    'pcie-apple-storm-guard-tests.py': [([], PASS)]
+        + mutations('--mutation', ('skip-gated-count', 'no-stop-flag'), []),
     'pcie-apple-pwren-link-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-boot-trained-gpios',
                                    'wrong-reset-direction',

@@ -807,6 +807,8 @@ struct apple_pcie_port {
 	bool			irq_disabled;
 	/* Parent masked for a while: asserted with nothing pending, see apple_pcie_port_note_empty() */
 	bool			storm_masked;
+	/* Set by teardown: no new hold may start once the work is cancelled. */
+	bool			storm_stopped;
 	unsigned int		storm_count;
 	unsigned long		storm_window;
 	unsigned int		storm_trips;
@@ -1173,6 +1175,10 @@ static const struct irq_domain_ops apple_port_irq_domain_ops = {
  * PME events that arrive meanwhile wait at most the hold; the link poller
  * after a sleep reads PORT_LINKSTS itself. The work is freezable, so a
  * line masked when the system suspends stays masked until after resume.
+ *
+ * Calls that arrive while the port's registers are gated (irq_disabled)
+ * count as well: the gate masks the parent first, but if the line keeps
+ * firing anyway nothing else would bound it on the CPU that takes it.
  */
 #define APPLE_PORT_STORM_LIMIT		1000
 #define APPLE_PORT_STORM_WINDOW		(HZ / 10)
@@ -1183,7 +1189,7 @@ static void apple_pcie_port_note_empty(struct apple_pcie_port *port)
 {
 	unsigned long now = jiffies;
 
-	if (port->storm_masked)
+	if (port->storm_masked || port->storm_stopped)
 		return;
 	if (time_after(now, port->storm_window + APPLE_PORT_STORM_WINDOW)) {
 		port->storm_window = now;
@@ -1227,6 +1233,9 @@ static void apple_pcie_port_storm_cancel(struct apple_pcie_port *port)
 	unsigned long flags;
 	bool masked;
 
+	raw_spin_lock_irqsave(&port->irq_lock, flags);
+	port->storm_stopped = true;
+	raw_spin_unlock_irqrestore(&port->irq_lock, flags);
 	cancel_delayed_work_sync(&port->storm_work);
 	raw_spin_lock_irqsave(&port->irq_lock, flags);
 	masked = port->storm_masked;
@@ -1246,8 +1255,10 @@ static void apple_port_irq_handler(struct irq_desc *desc)
 	chained_irq_enter(chip, desc);
 
 	raw_spin_lock(&port->irq_lock);
-	if (port->irq_disabled)
+	if (port->irq_disabled) {
+		apple_pcie_port_note_empty(port);
 		goto out;
+	}
 
 	stat = apple_pcie_port_readl(port, PORT_INTSTAT);
 	/* Masked link events can belong to the resume poller. */
@@ -1288,6 +1299,7 @@ static int apple_pcie_port_setup_irq(struct apple_pcie_port *port)
 		return -ENXIO;
 	/* Before anything can fail: teardown cancels it whenever port->irq is set. */
 	INIT_DELAYED_WORK(&port->storm_work, apple_pcie_port_storm_work);
+	port->storm_stopped = false;
 
 	port->domain = irq_domain_create_linear(fwnode, 32,
 						&apple_port_irq_domain_ops,
