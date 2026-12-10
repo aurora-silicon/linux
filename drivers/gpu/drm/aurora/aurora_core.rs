@@ -147,11 +147,19 @@ mod tests {
 
     #[test]
     fn test_chip_table_coverage() {
-        /* The families of driver.rs `OF_TABLE`; T6050 has three boards. */
-        assert_eq!(chip::CHIPS.len(), 6);
-        for id in [0x6030, 0x8132, 0x8140, 0x6050] {
+        /* The families of driver.rs `OF_TABLE`; T6050 has three boards, T8142 two. */
+        assert_eq!(chip::CHIPS.len(), 8);
+        for id in [0x6030, 0x8132, 0x8140, 0x6050, 0x8142] {
             assert!(chip::lookup_by_id(id).is_some());
         }
+        /* The J813's spec is the first T8142 one; the J704's is the other (`select_t8142`). */
+        assert!(core::ptr::eq(
+            ok!(ok!(chip::lookup_by_id(0x8142)).m5),
+            &chip::M5_J813
+        ));
+        assert!(chip::CHIPS
+            .iter()
+            .any(|c| c.m5.is_some_and(|b| core::ptr::eq(b, &chip::M5_J704))));
         assert!(chip::lookup_by_id(0x8103).is_none());
         assert_eq!(ok!(chip::lookup_by_id(0x6050)).gpu_variant, 'S' as u32);
 
