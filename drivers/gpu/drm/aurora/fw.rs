@@ -4382,17 +4382,28 @@ impl Firmware {
         true
     }
 
+    /// Where region C keeps the host's power-assert tally: +0x0e51 on G17P, +0x1c99 on the M5
+    /// Pro's build, and on the common 26A428 interface +0x0e75, in the block the M5 Pro's region C
+    /// moves from +0xe10 to +0x1c34 (stock `RegionC::POWER_ASSERT_TALLY`,
+    /// g17/fw/initdata.rs:1389-1401; `POWER_ASSERT_TALLY`, g17/fw/m5/power.rs:7; `COMMON26_GRAPH`,
+    /// g17/fw/m5/initdata.rs:2450-2451).
+    fn sksm_power_assert_tally_offset(&self) -> usize {
+        if !self.spec.is_m5_family() {
+            0x0e51
+        } else if self.spec.m5.is_some_and(|board| board.common26) {
+            0x1c99 - 0x1c34 + 0xe10
+        } else {
+            0x1c99
+        }
+    }
+
     /// The host's `RegionC::POWER_ASSERT_TALLY` (`inc_sksm_power_assert_tally`), for reports.
     fn sksm_power_assert_tally(&self) -> u32 {
         let pol_cpu = self.sksm_policy_cpu.load(Ordering::Acquire) as usize as *mut u8;
         if pol_cpu.is_null() {
             return 0;
         }
-        let tally_off: usize = if self.spec.is_m5_family() {
-            0x1c99
-        } else {
-            0x0e51
-        };
+        let tally_off = self.sksm_power_assert_tally_offset();
         let _tx = self.sksm_tx.lock();
         let mut raw = [0u8; 4];
         // SAFETY: `pol_cpu` covers 0x4000 bytes (`tally_off + 4 <= 0x4000`); serialized by
@@ -5511,7 +5522,7 @@ impl Firmware {
         shim::dsb_sy();
     }
 
-    /// Increment the live unaligned `RegionC::POWER_ASSERT_TALLY` (`+0x0e51` G17P / `+0x1c99` M5)
+    /// Increment the live unaligned `RegionC::POWER_ASSERT_TALLY` (`sksm_power_assert_tally_offset`)
     /// under `self.sksm_tx`. Must be called for every SKSM DevCtl record except `FreeListRelease`
     /// (`0x2e`) and `M5SchedulerStateRelease` (`0x13`) so firmware's drained-record counter stays
     /// in lockstep with host power assertions.
@@ -5523,11 +5534,7 @@ impl Firmware {
         if pol_cpu.is_null() {
             return;
         }
-        let tally_off: usize = if self.spec.is_m5_family() {
-            0x1c99
-        } else {
-            0x0e51
-        };
+        let tally_off = self.sksm_power_assert_tally_offset();
         // SAFETY: `pol_cpu` covers 0x4000 bytes (`tally_off + 4 <= 0x4000`); serialized by `sksm_tx`.
         unsafe {
             shim::flush_inval_range(pol_cpu.add(tally_off & !63), 128);
