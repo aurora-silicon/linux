@@ -39,7 +39,8 @@ are u32; a struct name resolves in its own file first) and proves:
             that repeats (one arm per version) is `name#k`, the k-th of that name.
 
 BINDINGS are the source files whose every #[ver] is a field gate of a struct in STRUCTS or of a
-struct embedded in one: their inventory row (`#[ver(`) is proven by this check.
+struct embedded in one, and the DRIVER_FILES whose every #[ver] gates the code that fills such a field,
+under the field's own condition: their inventory row (`#[ver(`) is proven by this check.
 
 Usage: tools/aurora-fwabi/gpu-ver-layout-check.py [--facts JSON] [--root DIR]
 """
@@ -76,10 +77,20 @@ STRUCTS = {
     'compute::RunCompute': 'fw/compute.rs',
     'compute::JobParameters1': 'fw/compute.rs',
     'compute::JobParameters2': 'fw/compute.rs',
+    'buffer::Info': 'fw/buffer.rs',
+    'buffer::Scene': 'fw/buffer.rs',
     'event::Notifier': 'fw/event.rs',
     'channels::DeviceControlMsg': 'fw/channels.rs',
     'channels::RunWorkQueueMsg': 'fw/channels.rs',
     'channels::StatsMsg': 'fw/channels.rs',
+}
+# Driver files that only fill covered structs (under drivers/gpu/drm/asahi): each #[ver] there gates `<field>: ...`
+# under the condition of a covered field of that name, or starts a line listed here that the firmware never sees.
+DRIVER_FILES = {
+    'buffer.rs': (),
+    'fw/buffer.rs': (),      # also the driver's own Scene, which owns the pages the raw one points to
+    'queue/mod.rs': (),
+    'workqueue.rs': ('let preempt_auto = true;', 'let preempt_auto = false;'),
 }
 # Gated fields no access needs, with the reason: struct -> {field: reason}.
 UNEVIDENCED = {
@@ -103,6 +114,11 @@ UNEVIDENCED = {
         'unk_pad': 'last field (V >= V13_0B4): it changes only the command size; the firmware '
                    'accesses end at 0x309 (0x869 on G14X), before it',
     },
+    'Scene': {
+        f: 'trailing pad (G < G14X): it changes only the object size; the firmware accesses end at 0x38 (0x30 on V12), '
+           'before it'
+        for f in ('unk_30', 'unk_38')
+    },
     'NotifierState': {
         'unk_a8_g14_0': 'trailing Pad<4> (G >= G14, V < V13_0B4): it changes only the object size; '
                         'the firmware accesses end at 0xbc, before it',
@@ -123,6 +139,10 @@ UNMATCHED = {
     'vertex::JobParameters1': {
         'unk_118': 'the firmware loads 8 bytes at unk_118 (0x118 on G13, 0xd0 on G14); Rust declares '
                    'it as u32 followed by padding',
+    },
+    'buffer::Info': {
+        'unk_8c': 'the kext stores 8 bytes at 0x8c (0x88 on G13 and G14 13.5); Rust declares unk_8c as u32, followed '
+                  'by the opaque unk_90 array',
     },
     'compute::JobParameters1': {
         'iogpu_unk_40': 'the firmware loads 8 bytes at 0x60; Rust declares iogpu_unk_40 as u32 '
@@ -557,6 +577,15 @@ def bindings(root):
                 conds = {f: c for f, _, c in model.structs[s][0]}
                 inside += sum(conds.get(f) == c for c, f in re.findall(r'#\[ver\((.*?)\)\]\s*s\.(\w+)\s*=', m[1]))
         if inside and inside == len(re.findall(r'#\[ver\(', text)):
+            out.append((path, '#[ver('))
+    gated = set()
+    for key, path in STRUCTS.items():
+        mod, struct = split_key(key, path)
+        model = model_of(mod)
+        gated |= {(f, c) for s in model.embedded(struct) if s in model.structs for f, _, c in model.structs[s][0] if c}
+    for path, lines in DRIVER_FILES.items():
+        found = re.findall(r'#\[ver\((.*)\)\]\s*(.*)', (root / 'drivers/gpu/drm/asahi' / path).read_text())
+        if found and all(x in lines or (re.match(r'(?:pub\(crate\) )?(\w*)', x)[1], c) in gated for c, x in found):
             out.append((path, '#[ver('))
     return out
 

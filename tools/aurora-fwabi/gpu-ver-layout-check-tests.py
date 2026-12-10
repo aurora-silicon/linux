@@ -47,6 +47,11 @@ SV_G14X = "    pub(crate) job_params1: Option<GpuWeakPointer<vertex::raw::JobPar
 SV_GATE = '    #[ver(V >= V13_0B4)]\n    pub(crate) counter: U64,\n\n    #[ver(V >= V13_0B4)]\n' \
           '    pub(crate) notifier_buf: GpuWeakPointer<Array<0x8, u8>>,\n\n    pub(crate) unk_178'
 GATE = '        #[ver(V >= V13_2 && G < G14X)]\n        pub(crate) unk_84_0: u32,\n'
+BF = 'drivers/gpu/drm/asahi/fw/buffer.rs'
+BF_INFO = '#[ver(V < V13_0B4 || G >= G14X)]\n        pub(crate) unk_1c'
+BF_SCENE = '#[ver(V >= V13_3)]\n        pub(crate) unk_28'
+QM = 'drivers/gpu/drm/asahi/queue/mod.rs'
+QM_INIT = '#[ver(V >= V13_0B4)]\n                counter: AtomicU64::new(0)'
 # name -> (file, old, new)
 SOURCE_MUTATIONS = {
     'hand-gate': (WQ, GATE, GATE.replace('G < G14X', 'G < G14')),
@@ -61,6 +66,9 @@ SOURCE_MUTATIONS = {
     'const-arm': (CH, CH_ARM, CH_ARM.replace('G == G14', 'G >= G14')),
     'dup-pad-gate': (CH, CH_PAD, CH_PAD.replace('V >= V13_2 && G == G14', 'G == G14')),
     'stmt-gate': (EV, EV_STMT, EV_STMT.replace('V13_0B4', 'V13_3')),
+    'buffer-info-gate': (BF, BF_INFO, BF_INFO.replace('G >= G14X', 'G >= G14')),
+    'buffer-scene-gate': (BF, BF_SCENE, BF_SCENE.replace('V13_3', 'V13_0B4 && G < G14X')),
+    'driver-gate': (QM, QM_INIT, QM_INIT.replace('V13_0B4', 'V13_3')),
     'run-no-gate': (VX, RV_GATE, RV_GATE.replace('        #[ver(V >= V13_0B4)]\n', '', 1)),
 }
 
@@ -96,7 +104,8 @@ def main():
         shutil.copytree(ROOT / chk.FW, root / chk.FW)
         (root / chk.MACRO).parent.mkdir(parents=True)
         shutil.copy(ROOT / chk.MACRO, root / chk.MACRO)
-        for rel_extra in chk.EXTRA:
+        for rel_extra in chk.EXTRA + [f'drivers/gpu/drm/asahi/{p}' for p in chk.DRIVER_FILES]:
+            (root / rel_extra).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(ROOT / rel_extra, root / rel_extra)
         path = root / rel
         text = path.read_text()
@@ -105,11 +114,13 @@ def main():
     errors, n, proven = chk.check(root, facts)
     print('\n'.join(errors))
     assert not errors, 'the classic GPU firmware structs differ from the kext/firmware facts'
-    assert n >= 1540, f'only {n} kext/firmware accesses checked'
-    assert proven >= 75, f'only {proven} #[ver] gates needed by the facts'
+    assert n >= 1744, f'only {n} kext/firmware accesses checked'
+    assert proven >= 79, f'only {proven} #[ver] gates needed by the facts'
     bound = chk.bindings(root)
     for rs in ('workqueue', 'microseq', 'vertex', 'fragment', 'compute', 'event', 'channels'):
         assert (f'fw/{rs}.rs', '#[ver(') in bound, bound
+    for rs in chk.DRIVER_FILES:
+        assert (rs, '#[ver(') in bound, bound
     gens, vers, combos = chk.agx_versions(ROOT)
     assert len(combos) == 5 and ('G14X', 'V13_5') in combos, combos
     print(f'PASS: {n} kext/firmware accesses, {proven} gates needed; {len(bound)} files bound')

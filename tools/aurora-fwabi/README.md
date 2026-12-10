@@ -135,7 +135,9 @@ that must fail.
   the facts (flipping its condition makes an access miss), or it must be listed
   with a reason. A source file whose every `#[ver]` is such a field is bound
   (today: `fw/workqueue.rs`, `fw/microseq.rs`, `fw/vertex.rs`,
-  `fw/fragment.rs`, `fw/compute.rs`, `fw/event.rs` and `fw/channels.rs`). A `#[ver]` on an
+  `fw/fragment.rs`, `fw/compute.rs`, `fw/event.rs`, `fw/channels.rs` and
+  `fw/buffer.rs`), and so is a driver file whose every `#[ver]` gates the code
+  that fills such a field (`buffer.rs`, `queue/mod.rs`, `workqueue.rs`). A `#[ver]` on an
   assignment `s.<field> = ...` in a covered struct's `impl Default` counts when
   it repeats that field's own condition.
 
