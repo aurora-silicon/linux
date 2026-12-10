@@ -506,7 +506,7 @@ pub(crate) struct PageStream {
 }
 
 impl PageStream {
-    const BATCH: usize = 64;
+    const BATCH: usize = 32;
 
     /// The DMA address of page `i`, no lower than the last asked for; 0 past the last page.
     pub(crate) fn page(&mut self, i: usize) -> u64 {

@@ -444,47 +444,75 @@ impl AuroraFile {
         };
 
         let vm = file.inner().find_vm(args.vm_id)?;
-
+        let bound_dev: &kernel::device::Device<kernel::device::Bound> = dev.as_ref().as_ref();
+        let n = args.num_ops as usize;
         let mut reader = UserSlice::new(
             kernel::uaccess::UserPtr::from_addr(args.ops_ptr as usize),
-            (args.num_ops as usize) * (stride as usize),
+            n * (stride as usize),
         )
         .reader();
 
-        let mut ops: KVec<(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>)> =
-            KVec::with_capacity(args.num_ops as usize, GFP_KERNEL)?;
+        /* A small batch, as most are, is read in one copy onto the stack, as KICK's syncs are. */
+        const STACK_OPS: usize = 8;
+        if n <= STACK_OPS {
+            // SAFETY: `drm_aurora_vm_bind_op` is a plain-old-data UAPI struct.
+            let mut raw: [uapi::drm_aurora_vm_bind_op; STACK_OPS] = unsafe { core::mem::zeroed() };
+            // SAFETY: `raw` is contiguous POD memory covering `n * stride` bytes (`stride` is
+            // the struct's size).
+            let bytes = unsafe {
+                core::slice::from_raw_parts_mut(raw.as_mut_ptr().cast::<u8>(), n * stride as usize)
+            };
+            reader.read_slice(bytes)?;
+            let mut ops: [(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>); STACK_OPS] =
+                core::array::from_fn(|i| (raw[i], None));
+            let ops = ops.get_mut(..n).ok_or(EINVAL)?;
+            for (op, bo) in ops.iter_mut() {
+                *bo = Self::bind_op_bo(file, &vm, op)?;
+            }
+            vm.bind_batch(bound_dev, ops)?;
+            return Ok(0);
+        }
 
-        for _ in 0..args.num_ops {
+        let mut ops: KVec<(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>)> =
+            KVec::with_capacity(n, GFP_KERNEL)?;
+        for _ in 0..n {
             let mut raw = [0u8; core::mem::size_of::<uapi::drm_aurora_vm_bind_op>()];
             reader.read_slice(&mut raw)?;
             // SAFETY: `drm_aurora_vm_bind_op` is a UAPI POD struct; all bit patterns are valid.
             let op: uapi::drm_aurora_vm_bind_op =
                 unsafe { core::ptr::read_unaligned(raw.as_ptr().cast()) };
-            if op.pad != 0 {
-                return Err(EINVAL);
-            }
-            let bo_opt = match op.op {
-                uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP
-                | uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_SINGLE_PAGE => {
-                    let bo = AuroraBo::lookup_handle(file, op.handle)?;
-                    if bo.owner_vm_id != 0 && bo.owner_vm_id != vm.id {
-                        return Err(EACCES);
-                    }
-                    if (bo.flags & uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_USERPTR_RO) != 0
-                        && (op.prot & uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE) != 0
-                    {
-                        return Err(EACCES);
-                    }
-                    Some(bo)
-                }
-                _ => None,
-            };
+            let bo_opt = Self::bind_op_bo(file, &vm, &op)?;
             ops.push((op, bo_opt), GFP_KERNEL)?;
         }
-
-        let bound_dev: &kernel::device::Device<kernel::device::Bound> = dev.as_ref().as_ref();
         vm.bind_batch(bound_dev, &ops)?;
         Ok(0)
+    }
+
+    /// The BO a VM_BIND op maps, looked up and checked against `vm`; none for other ops.
+    fn bind_op_bo(
+        file: &drm::File<Self>,
+        vm: &Vm,
+        op: &uapi::drm_aurora_vm_bind_op,
+    ) -> Result<Option<ARef<AuroraBo>>> {
+        if op.pad != 0 {
+            return Err(EINVAL);
+        }
+        match op.op {
+            uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP
+            | uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_SINGLE_PAGE => {
+                let bo = AuroraBo::lookup_handle(file, op.handle)?;
+                if bo.owner_vm_id != 0 && bo.owner_vm_id != vm.id {
+                    return Err(EACCES);
+                }
+                if (bo.flags & uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_USERPTR_RO) != 0
+                    && (op.prot & uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE) != 0
+                {
+                    return Err(EACCES);
+                }
+                Ok(Some(bo))
+            }
+            _ => Ok(None),
+        }
     }
 
     /* 6. DRM_IOCTL_AURORA_GEM_CREATE (+ optional atomic BIND_ON_CREATE) */

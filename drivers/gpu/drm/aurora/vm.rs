@@ -805,13 +805,6 @@ impl Drop for QueueAttach {
     }
 }
 
-/// A validated VM_BIND op, its BO and, for a map, the pages it maps.
-type ResolvedOp<'a> = (
-    uapi::drm_aurora_vm_bind_op,
-    Option<ARef<AuroraBo>>,
-    Option<gem::BoPages<'a>>,
-);
-
 /// Source of `Vm::uid`. 64 bits never wrap in practice, unlike the 32-bit UAPI VM id.
 static NEXT_VM_UID: AtomicU64 = AtomicU64::new(1);
 
@@ -1643,10 +1636,25 @@ impl Vm {
         bound_dev: &Device<Bound>,
         ops: &[(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>)],
     ) -> Result {
-        let mut resolved: KVVec<ResolvedOp<'_>> = KVVec::with_capacity(ops.len(), GFP_KERNEL)?;
-        for (op, bo_opt) in ops {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        /* The pages each map op maps: on the stack for a small batch, as most are. */
+        const STACK_OPS: usize = 8;
+        let mut stack: [Option<gem::BoPages<'_>>; STACK_OPS] = core::array::from_fn(|_| None);
+        let mut heap: KVVec<Option<gem::BoPages<'_>>> = KVVec::new();
+        let pages = if ops.len() <= STACK_OPS {
+            stack.get_mut(..ops.len()).ok_or(EINVAL)?
+        } else {
+            heap.reserve(ops.len(), GFP_KERNEL)?;
+            for _ in 0..ops.len() {
+                heap.push(None, GFP_KERNEL)?;
+            }
+            &mut heap[..]
+        };
+        for ((op, bo_opt), slot) in ops.iter().zip(pages.iter_mut()) {
             self.validate_va(op.va, op.size)?;
-            let pages = match op.op {
+            *slot = match op.op {
                 uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP
                 | uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_SINGLE_PAGE => {
                     let single_page = op.op
@@ -1670,24 +1678,18 @@ impl Vm {
                 }
                 _ => return Err(EINVAL),
             };
-            resolved.push((*op, bo_opt.clone(), pages), GFP_KERNEL)?;
-        }
-        if resolved.is_empty() {
-            return Ok(());
         }
 
         /* Every op lies in [batch_lo, batch_hi) (`validate_va` rejected overflowing ranges). */
-        let (batch_lo, batch_hi) = resolved
-            .iter()
-            .fold((u64::MAX, 0u64), |(lo, hi), (op, _, _)| {
-                (lo.min(op.va), hi.max(op.va + op.size))
-            });
+        let (batch_lo, batch_hi) = ops.iter().fold((u64::MAX, 0u64), |(lo, hi), (op, _)| {
+            (lo.min(op.va), hi.max(op.va + op.size))
+        });
         let span = batch_hi - batch_lo;
 
         let mut dropped: KVVec<ARef<AuroraBo>> = KVVec::new();
         let (res, mut freed_l3) = {
             let mut g = self.inner.lock();
-            let res = self.apply_batch(&mut g, &resolved, &mut dropped);
+            let res = self.apply_batch(&mut g, ops, pages, &mut dropped);
             g.mappings.trim();
             g.pt.reclaim_empty(batch_lo, span);
             /* The whole span, on every path, under the lock that orders it with the binding:
@@ -1711,7 +1713,8 @@ impl Vm {
     fn apply_batch(
         &self,
         g: &mut VmInner,
-        resolved: &[ResolvedOp<'_>],
+        ops: &[(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>)],
+        pages: &[Option<gem::BoPages<'_>>],
         dropped: &mut KVVec<ARef<AuroraBo>>,
     ) -> Result {
         self.check_user_reachable()?;
@@ -1720,7 +1723,7 @@ impl Vm {
         let mut maps = 0usize;
         let mut removable = 0usize;
         let mut any_cached = false;
-        for (op, _, _) in resolved.iter() {
+        for (op, _) in ops {
             maps += usize::from(matches!(
                 op.op,
                 uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP
@@ -1730,9 +1733,9 @@ impl Vm {
             removable = removable.saturating_add(ov);
             any_cached |= ov_cached;
         }
-        let inserts = resolved.len().saturating_add(maps);
+        let inserts = ops.len().saturating_add(maps);
         /* A single op removes only mappings that overlapped it before it. */
-        let later = if resolved.len() > 1 { inserts } else { 0 };
+        let later = if ops.len() > 1 { inserts } else { 0 };
         dropped.reserve(removable.saturating_add(later), GFP_KERNEL)?;
         g.mappings.reserve(inserts, GFP_KERNEL_ACCOUNT)?;
 
@@ -1748,8 +1751,8 @@ impl Vm {
             uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ
                 | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE,
         );
-        let batch = resolved.len() > 1;
-        resolved.iter().try_for_each(|(op, _, _)| {
+        let batch = ops.len() > 1;
+        ops.iter().try_for_each(|(op, _)| {
             /* A batch can be killed between its ops here, before anything is written;
              * the write pass below never stops (stock pgtable.rs:1225-1263). */
             if shim::cond_resched_or_fatal() {
@@ -1778,7 +1781,7 @@ impl Vm {
         if any_cached {
             let mut dg_lo = u64::MAX;
             let mut dg_hi = 0u64;
-            for (op, _, _) in resolved.iter() {
+            for (op, _) in ops {
                 if let Some((lo, hi)) =
                     downgrade_cached_range(&mut g.pt, &mut g.mappings, op.va, op.size)
                 {
@@ -1794,7 +1797,7 @@ impl Vm {
         /* Bounding box of cached mappings inserted by earlier ops in this same batch, so an
          * intra-batch cached-map followed by an overlapping unmap/overwrite still downgrades. */
         let mut batch_cached: Option<(u64, u64)> = None;
-        for (op, bo_opt, pages) in resolved.iter() {
+        for ((op, bo_opt), pages) in ops.iter().zip(pages) {
             if let Some((bc_lo, bc_hi)) = batch_cached {
                 let op_end = op.va + op.size;
                 if op.va < bc_hi && op_end > bc_lo {
