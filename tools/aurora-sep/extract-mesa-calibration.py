@@ -467,7 +467,7 @@ def _apfs_omap_lookup(fd, bs, total_blocks, omap_paddr, oid, max_xid, budget):
                 raise ValueError("APFS object deleted")
             return target, vflags
         paddr = struct.unpack_from("<Q", best[1], 0)[0]
-    raise ValueError("APFS omap too deep")
+    raise RuntimeError("APFS omap too deep")
 
 
 def _apfs_collect_extents(fd, bs, total_blocks, vol_omap, root_oid, vol_xid, budget):
@@ -487,7 +487,7 @@ def _apfs_collect_extents(fd, bs, total_blocks, vol_omap, root_oid, vol_xid, bud
     def walk(cur_level, cur_entries, depth):
         nonlocal extents
         if depth > APFS_MAX_TREE_DEPTH:
-            raise ValueError("APFS FS tree too deep")
+            raise RuntimeError("APFS FS tree too deep")
         if cur_level == 0:
             for key, val in cur_entries:
                 if len(key) < 16 or len(val) < 16:
