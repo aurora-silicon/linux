@@ -571,7 +571,10 @@ impl super::super::Backend {
             if let Some(error) = error {
                 return Err(error);
             }
-            if !self.context.is_current() || self.context.status().get() != 0 {
+            if !self.context.is_current()
+                || self.context.outlived_firmware()
+                || self.context.status().get() != 0
+            {
                 return Err(EFAULT);
             }
             if firmware.queues.render.reserved(reservation)?.closed {
@@ -658,7 +661,10 @@ impl super::super::Backend {
                 if let Some(error) = error {
                     return Err(error);
                 }
-                if !self.context.is_current() || self.context.status().get() != 0 {
+                if !self.context.is_current()
+                || self.context.outlived_firmware()
+                || self.context.status().get() != 0
+            {
                     return Err(EFAULT);
                 }
                 let entry = firmware.queues.render.entry(slot)?;
@@ -790,7 +796,10 @@ impl super::super::Backend {
                 if let Some(error) = error {
                     return Err(error);
                 }
-                if !self.context.is_current() || self.context.status().get() != 0 {
+                if !self.context.is_current()
+                || self.context.outlived_firmware()
+                || self.context.status().get() != 0
+            {
                     return Err(EFAULT);
                 }
                 let entry = firmware.queues.render.entry(slot)?;
@@ -881,7 +890,10 @@ impl super::super::Backend {
         if firmware.queues.render.entry(slot)?.closed {
             return Err(ECANCELED);
         }
-        if !self.context.is_current() || self.context.status().get() != 0 {
+        if !self.context.is_current()
+                || self.context.outlived_firmware()
+                || self.context.status().get() != 0
+            {
             return Err(EFAULT);
         }
         // From this point every error leaves the complete graph retained for

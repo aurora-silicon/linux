@@ -814,6 +814,11 @@ struct SepData {
     #[pin]
     cold_match_contexts: Mutex<KVec<[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]>>,
 
+    // Per-user bags the 13.5 key store keeps loaded between import and
+    // logout (see `userbag::LoadedBags`).
+    #[pin]
+    user_bags: Mutex<userbag::LoadedBags>,
+
     // The sensor stayed powered and registered after the last verify, so the
     // next verify captures without a new bring-up, as macOS does. Cleared by
     // anything that powers the sensor off or resets it.
@@ -917,6 +922,11 @@ struct SepData {
     // exchange, and what discovery said about it.
     #[pin]
     ool_pnon: Mutex<Option<OolPair>>,
+    // The hibernation endpoint (see `hibe`): its one page each way, held
+    // for the op0/op1 writer. Allocated here, sized from discovery, and
+    // registered only when a hibernation image is prepared.
+    #[pin]
+    ool_hibe: Mutex<Option<OolPair>>,
     #[pin]
     pnon_rx: Mutex<pnon::Exchange>,
     #[pin]
@@ -937,6 +947,17 @@ struct SepData {
     pnon_signed: Atomic<bool>,
     #[pin]
     pnon_owner: Mutex<Option<[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]>>,
+    #[pin]
+    hibe_rx: Mutex<hibe::Exchange>,
+    #[pin]
+    hibe_wq: CondVar,
+    /// Set while the system is hibernating (between PM_HIBERNATION_PREPARE
+    /// and PM_POST_HIBERNATION): the enclave is told the hibernation
+    /// sleep-type, and a hibernation image prepare may be driven on `hibe`.
+    hibernating: Atomic<bool>,
+    /// Set if a re-boot of the enclave after a hibernation resume did not
+    /// finish in time: the enclave is left unused rather than hung.
+    sep_unusable: Atomic<bool>,
 
     // What discovery said about the endpoints the driver checks and sends
     // nothing to (see `sse`, `hibe`, `skdl`, `srep`).
@@ -1197,6 +1218,8 @@ impl SepData {
         )?;
         // Sized from the endpoint's layout before it is registered.
         let ool_pnon = Self::alloc_ool(dev, pnon::EP_PNON, pnon::OOL_SIZE_PNON, (0, 0))?;
+        // hibe: one enclave page each way; sized from its layout on discovery.
+        let ool_hibe = Self::alloc_ool(dev, hibe::EP_HIBE, hibe::HIBE_OOL_INBOUND, (0, 0))?;
         let dma_ring = dma::Coherent::<u8>::zeroed_slice(dev, DMA_RING_SIZE, GFP_KERNEL)?;
 
         let keystore_only = attach::requested();
@@ -1332,6 +1355,7 @@ impl SepData {
                 match_context <- new_mutex!(None),
                 match_context_generation: Atomic::new(0),
                 cold_match_contexts <- new_mutex!(KVec::new()),
+                user_bags <- new_mutex!(userbag::LoadedBags::new()),
                 sensor_kept: Atomic::new(false),
                 sensor_reset_in_capture: Atomic::new(false),
                 bg_ops_ready: Atomic::new(false),
@@ -1369,6 +1393,7 @@ impl SepData {
                 hdcp_layout: Atomic::new(0),
                 hdcp_quarantined: Atomic::new(false),
                 ool_pnon <- new_mutex!(Some(ool_pnon)),
+                ool_hibe <- new_mutex!(Some(ool_hibe)),
                 pnon_rx <- new_mutex!(pnon::Exchange::new()),
                 pnon_wq <- new_condvar!("SepData::pnon_wq"),
                 pnon_named: Atomic::new(false),
@@ -1380,6 +1405,10 @@ impl SepData {
                 pnon_txn: Atomic::new(false),
                 pnon_signed: Atomic::new(false),
                 pnon_owner <- new_mutex!(None),
+                hibe_rx <- new_mutex!(hibe::Exchange::new()),
+                hibe_wq <- new_condvar!("SepData::hibe_wq"),
+                hibernating: Atomic::new(false),
+                sep_unusable: Atomic::new(false),
                 sse_named: Atomic::new(false),
                 sse_layout: Atomic::new(0),
                 hibe_named: Atomic::new(false),
@@ -1637,6 +1666,84 @@ impl SepData {
         }
     }
 
+    /// The system has just resumed from a hibernation image. The boot that
+    /// restored it started the enclave again, so the session this instance
+    /// holds (its registration, buffers, endpoints and bring-up state) belongs
+    /// to an enclave that is gone. Nothing more goes to the enclave from it:
+    /// its requests are refused and their waiters woken, the registration
+    /// marker that came back with the image's device tree is dropped, and the
+    /// driver is bound again, which attaches and brings the running enclave up
+    /// as at boot. Runs in the PM notifier, before held requests are released,
+    /// and returns at once: the new bind runs on its own thread.
+    pub(crate) fn resume_after_hibernation(this: Arc<SepData>) {
+        if this.shutting_down.xchg(true, Relaxed) {
+            return;
+        }
+        // The gone enclave held these; the unbind frees them instead of
+        // keeping them for it.
+        this.registered.store(false, Relaxed);
+        this.sbio_ready.store(false, Relaxed);
+        for slot in [
+            &this.ool_xarm,
+            &this.ool_sbio,
+            &this.ool_sks,
+            &this.ool_scrd,
+            &this.ool_stac,
+            &this.ool_hdcp,
+            &this.ool_pnon,
+            &this.ool_hibe,
+        ] {
+            let mut guard = slot.lock();
+            let pair: &mut Option<OolPair> = &mut guard;
+            if let Some(b) = pair.as_mut() {
+                b.registered = false;
+            }
+        }
+        {
+            let _guard = this.endpoints.lock();
+            this.trusted_ready.notify_all();
+        }
+        this.control_wq.notify_all();
+
+        let Some(sep_node) = dt::sep_node() else {
+            dev_err_ratelimited!(
+                this.dev,
+                "hibernation: the enclave node is gone; the enclave stays unused\n"
+            );
+            return;
+        };
+        if let Err(e) = dt::clear_registration_sent(&sep_node) {
+            dev_err_ratelimited!(
+                this.dev,
+                "hibernation: the registration marker stays ({:?}); the enclave stays unused\n",
+                e
+            );
+            return;
+        }
+        if let Err(e) = pm::rebind(&this.dev) {
+            dev_err_ratelimited!(
+                this.dev,
+                "hibernation: the driver could not be bound again ({:?}); the enclave stays unused\n",
+                e
+            );
+            return;
+        }
+        dev_info_ratelimited!(
+            this.dev,
+            "hibernation: the enclave was started again; binding the driver again\n"
+        );
+    }
+
+    /// The system is entering hibernation (PM_HIBERNATION_PREPARE).
+    pub(crate) fn hibe_flow_enter(&self) {
+        self.hibernating.store(true, Relaxed);
+    }
+
+    /// Hibernation is over: written, aborted or resumed (PM_POST_HIBERNATION).
+    pub(crate) fn hibe_flow_leave(&self) {
+        self.hibernating.store(false, Relaxed);
+    }
+
     fn send(&self, msg: Message) -> Result<()> {
         if self.shutting_down.load(Relaxed) {
             return Err(ENODEV);
@@ -1827,7 +1934,14 @@ impl SepData {
 
     /// Asks the enclave to go to sleep (told at suspend). The request is sent past the gate.
     fn sleep_request(&self) -> Result<()> {
-        let op = proto::op_sleep();
+        // A hibernation uses the hibernation sleep-type, so the enclave saves
+        // for a resume from a cold boot rather than staying resident. The
+        // reply correlates on the tag and reply type, not the sleep-type.
+        let op = if self.hibernating.load(Relaxed) {
+            proto::op_hibernate()
+        } else {
+            proto::op_sleep()
+        };
         let tag = proto::TAG_SLEEP;
         let idx = self.control.lock().alloc_sleep()?;
         let msg = proto::encode_control(&op, tag);
@@ -3674,6 +3788,7 @@ impl SepData {
         self.scrd_wq.notify_all();
         self.stac_wq.notify_all();
         self.pnon_wq.notify_all();
+        self.hibe_wq.notify_all();
         if let Some(mut handle) = self.rng.lock().take() {
             handle.unregister();
         }
@@ -3712,6 +3827,7 @@ impl SepData {
             &self.ool_stac,
             &self.ool_hdcp,
             &self.ool_pnon,
+            &self.ool_hibe,
         ] {
             if let Some(buffers) = slot.lock().take() {
                 if buffers.registered {

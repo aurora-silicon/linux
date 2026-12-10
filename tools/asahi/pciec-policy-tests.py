@@ -27,6 +27,7 @@ FIXTURE = r'''
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+typedef uint16_t u16;
 typedef uint32_t u32;
 #define BIT(n) (1U << (n))
 #define GENMASK(h, l) ((~0U << (l)) & (~0U >> (31 - (h))))
@@ -395,9 +396,13 @@ static bool queue_work(struct workqueue_struct *wq, struct work_struct *work)
 struct apple_pcie_port {
     struct list_head entry;
     unsigned int idx;
+    unsigned int pme_irq;
+    bool pme_irq_disabled;
     bool link_failed;
     u8 regs[0x900];
 };
+static void disable_irq(unsigned int irq) { (void)irq; }
+static void enable_irq(unsigned int irq) { (void)irq; }
 struct pci_host_bridge;
 struct apple_pcie {
     struct device *dev;
@@ -2669,7 +2674,7 @@ struct apple_dpin_ctx {
 struct apple_cio_hw { bool sleep_router_on_stop; bool lstx_after_boot; };
 struct apple_cio {
     const struct apple_cio_hw *hw;
-    int lock, pcie_tunnel_lock, dp_wq;
+    int lock, pcie_tunnel_lock, pcie_req_lock, dp_wq;
     struct device *dev;
     struct platform_device *nhi_pdev;
     unsigned int current_cable_info, target_cable_info;

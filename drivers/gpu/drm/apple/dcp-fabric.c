@@ -216,8 +216,9 @@ static unsigned long dcp_hybrid_moved;
 /* failed takes of the hybrid since the last success or Type-C DP exit */
 static unsigned int dcp_hybrid_fails;
 #define DCP_HYBRID_MAX_FAILS	2
-/* Current DTs wire the same stream capacity on every physical port. */
-static atomic_t dcp_dual_stream_routes = ATOMIC_INIT(0);
+/* Current DTs use the same stream policy and capacity on every physical port. */
+static atomic_t dcp_ordered_dual_stream_routes = ATOMIC_INIT(0);
+static atomic_t dcp_pinned_dual_stream_routes = ATOMIC_INIT(0);
 
 static enum dcp_fabric_presence_state dcp_hdmi_presence(struct apple_dcp *dcp);
 static void dcp_hdmi_update_locked(struct apple_dcp *dcp);
@@ -279,6 +280,46 @@ static bool dcp_typec_route_no_dp_alt(const struct apple_dcp_typec_route *route)
 }
 
 /*
+ * Whether the device tree describes a display fabric block (@compatible),
+ * looked up once. The T6030 and T6050 crossbars below stand for how their
+ * ATC PHYs feed the tunnel pixel clocks and when their firmware brings a
+ * tunnel up; a later SoC that reuses the block lists its compatible and gets
+ * the same handling.
+ */
+static bool dcp_fabric_has_block(int *cache, const char *compatible)
+{
+	int has = READ_ONCE(*cache);
+
+	if (has < 0) {
+		struct device_node *np = of_find_compatible_node(NULL, NULL, compatible);
+
+		has = !!np;
+		of_node_put(np);
+		WRITE_ONCE(*cache, has);
+	}
+	return has;
+}
+
+/* T6030 display crossbar: only even sources feed the DP IN pixel clocks. */
+static bool dcp_fabric_t6030_xbar(void)
+{
+	static int cache = -1;
+
+	return dcp_fabric_has_block(&cache, "apple,t6030-display-crossbar");
+}
+
+/*
+ * T6050 display crossbar (one per ATC, the T8142 layout): its ATC PHY
+ * (atc-t6050-dp.c) runs one tunnel pixel clock per DP IN.
+ */
+static bool dcp_fabric_t6050_xbar(void)
+{
+	static int cache = -1;
+
+	return dcp_fabric_has_block(&cache, "apple,t6050-display-crossbar");
+}
+
+/*
  * DP IN outputs (bits 0/1) whose tunnel pixel clock source @route cannot be:
  * T6030 even sources only, T8132 its dcpexts (2 and 4), others any.
  */
@@ -290,7 +331,7 @@ static u8 dcp_route_tunnel_clock_blocked(const struct apple_dcp_typec_route *rou
 	if (dcp_is_t8132_ext(route->dcp))
 		return (apple_dp_tunnel_t8132_pclk(route->mux_index, 0) < 0 ? BIT(0) : 0) |
 		       (apple_dp_tunnel_t8132_pclk(route->mux_index, 1) < 0 ? BIT(1) : 0);
-	return dcp_fabric_tunnel_clock_blocked(of_machine_is_compatible("apple,t6030"),
+	return dcp_fabric_tunnel_clock_blocked(dcp_fabric_t6030_xbar(),
 					       route->mux_index);
 }
 
@@ -381,19 +422,27 @@ static bool dcp_typec_route_available(struct apple_dcp_typec_route *route)
  */
 bool dcp_typec_dual_stream(void)
 {
-	return atomic_read(&dcp_dual_stream_routes) > 0;
+	return atomic_read(&dcp_ordered_dual_stream_routes) > 0 ||
+	       atomic_read(&dcp_pinned_dual_stream_routes) > 0;
 }
 
 /*
- * Keep native T6030 and T6050 routes pinned to their owning processor, on
- * any DPIN: their external processors are interchangeable, so no ordering
- * pass pairs streams with pipelines.
+ * When the processors keep routes pinned on either DP IN, no ordering pass
+ * pairs streams with pipelines.
  */
 bool dcp_typec_ordered_dual_stream(void)
 {
-	return dcp_fabric_ordered_dual_stream(dcp_typec_dual_stream(),
-					    of_machine_is_compatible("apple,t6030") ||
-					    of_machine_is_compatible("apple,t6050"));
+	bool wired = atomic_read(&dcp_ordered_dual_stream_routes) > 0;
+	bool pinned = atomic_read(&dcp_pinned_dual_stream_routes) > 0;
+
+	return dcp_fabric_ordered_dual_stream(wired, pinned);
+}
+
+static void dcp_typec_account_route(struct apple_dcp_typec_route *route, int delta)
+{
+	if (route->dual_stream)
+		atomic_add(delta, route->dcp->hw.pinned_dual_stream ?
+			   &dcp_pinned_dual_stream_routes : &dcp_ordered_dual_stream_routes);
 }
 
 /*
@@ -451,7 +500,7 @@ bool dcp_typec_fixed_crtcs(void)
 {
 	KUNIT_STATIC_STUB_REDIRECT(dcp_typec_fixed_crtcs);
 
-	return of_machine_is_compatible("apple,t6050");
+	return dcp_fabric_t6050_xbar();
 }
 
 static_assert(offsetof(struct apple_dcp_typec_port, dpin_owner[1]) ==
@@ -551,7 +600,7 @@ static int dcp_route_clock_rate(struct apple_dcp_typec_route *route,
 	 * T6050: DP IN n has the PHY's tunnel clock n + 1, which feeds the
 	 * crossbar's pixel clock n + 1. Each clock has its own source.
 	 */
-	if (of_machine_is_compatible("apple,t6050")) {
+	if (dcp_fabric_t6050_xbar()) {
 		typeof(apple_t6050_dp_tunnel_clock) *fn =
 			symbol_get(apple_t6050_dp_tunnel_clock);
 
@@ -573,7 +622,7 @@ static int dcp_route_clock_rate(struct apple_dcp_typec_route *route,
 	}
 
 	/* A T8132 dcpext names its source (2 or 4), as T6030 does. */
-	if (of_machine_is_compatible("apple,t6030") || t8132) {
+	if (dcp_fabric_t6030_xbar() || t8132) {
 		typeof(apple_atc_dp_tunnel_rate_source) *fn;
 
 		if (t8132 ? apple_dp_tunnel_t8132_pclk(route->mux_index, dpin) < 0 :
@@ -3175,18 +3224,23 @@ static bool dcp_typec_xbar_clocks_on_link(struct apple_dcp *dcp)
 {
 	typeof(&apple_dpxbar_clocks_on_link) fn;
 	struct apple_dcp_typec_route *route;
+	struct mux_control *xbar = NULL;
 	bool ret;
 
 	guard(mutex)(&dcp->tb_lock);
 	if (dcp->direct_xbar_up)
 		return true;
 	route = dcp->active_typec_route;
-	if (!route || route->tunnel)
+	if (route && !route->tunnel)
+		xbar = route->active_xbar ?: route->xbar;
+	else if (!route && dcp->fixed_route_selected)
+		xbar = dcp->fixed_xbar;
+	if (!xbar)
 		return false;
 	fn = symbol_get(apple_dpxbar_clocks_on_link);
 	if (!fn)
 		return false;
-	ret = fn(route->active_xbar ?: route->xbar);
+	ret = fn(xbar);
 	symbol_put(apple_dpxbar_clocks_on_link);
 	return ret;
 }
@@ -3214,7 +3268,7 @@ int dcp_direct_crossbar_link(struct apple_dcp *dcp, bool up)
 	 * native26 pipeline, selecting a crossbar output only routes it;
 	 * link-up enables clocks.
 	 */
-	if (!on_link && !of_machine_is_compatible("apple,t6030") &&
+	if (!on_link && !dcp_fabric_t6030_xbar() &&
 	    !dcp_t6041_ext_v27(dcp) &&
 	    !dcp_is_t8132_ext(dcp) && !dcp_is_ext26(dcp))
 		return 0;
@@ -3293,7 +3347,7 @@ int dcp_tunnel_set_rate(struct apple_dcp *dcp, struct phy *phy, u32 unit,
 		}
 		return ret;
 	}
-	if (of_machine_is_compatible("apple,t6030") &&
+	if (dcp_fabric_t6030_xbar() &&
 	    (unit || dcp->dptx_dfp_port != 1 + route->tunnel_dpin ||
 	     apple_dp_tunnel_t6030_pclk(route->mux_index,
 				      route->tunnel_dpin) < 0))
@@ -5236,8 +5290,7 @@ static void dcp_typec_route_unregister(void *data)
 	}
 	port->hpd = dcp_typec_port_owned(port);
 	list_del(&route->port_link);
-	if (route->dual_stream)
-		atomic_dec(&dcp_dual_stream_routes);
+	dcp_typec_account_route(route, -1);
 	if (list_empty(&port->routes)) {
 		list_del(&port->link);
 		of_node_put(port->connector_np);
@@ -5545,8 +5598,7 @@ static int dcp_register_typec_routes_present(void *data)
 		route->port = dcp_typec_port_get(connector_np);
 		if (route->port) {
 			list_add_tail(&route->port_link, &route->port->routes);
-			if (route->dual_stream)
-				atomic_inc(&dcp_dual_stream_routes);
+			dcp_typec_account_route(route, 1);
 		}
 		mutex_unlock(&dcp_typec_fabric_lock);
 		if (!route->port)
@@ -5563,8 +5615,7 @@ static int dcp_register_typec_routes_present(void *data)
 		if (IS_ERR(route->typec_mux)) {
 			mutex_lock(&dcp_typec_fabric_lock);
 			list_del(&route->port_link);
-			if (route->dual_stream)
-				atomic_dec(&dcp_dual_stream_routes);
+			dcp_typec_account_route(route, -1);
 			if (list_empty(&route->port->routes)) {
 				list_del(&route->port->link);
 				of_node_put(route->port->connector_np);

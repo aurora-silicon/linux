@@ -10,6 +10,7 @@ struct apple_connector;
 struct apple_dcp;
 struct apple_dcp_afkep;
 struct apple_epic_service_ops;
+struct dcp_iboot;
 struct drm_atomic_commit;
 struct drm_connector;
 struct platform_device;
@@ -42,9 +43,13 @@ void dcp_hdcp_quiesce(struct apple_dcp *dcp);
 int dcp_hdcp_attach_connector(struct apple_connector *connector,
 			      struct platform_device **dcps, unsigned int n,
 			      int connector_type);
+int dcp_hdcp_attach_iboot(struct dcp_iboot *ib);
 void dcp_hdcp_atomic_check(struct drm_connector *conn,
 			   struct drm_atomic_commit *state);
+void dcp_hdcp_iboot_atomic_check(struct drm_connector *conn,
+				 struct drm_atomic_commit *state);
 void dcp_hdcp_commit(struct drm_atomic_commit *state);
+void dcp_hdcp_iboot_commit(struct drm_atomic_commit *state);
 #else
 static inline struct dcp_hdcp *dcp_hdcp_init(struct apple_dcp *dcp) { return NULL; }
 static inline void dcp_hdcp_fini(struct apple_dcp *dcp) { }
@@ -71,9 +76,17 @@ static inline int dcp_hdcp_attach_connector(struct apple_connector *connector,
 	return 0;
 }
 
+static inline int dcp_hdcp_attach_iboot(struct dcp_iboot *ib)
+{
+	return 0;
+}
+
 static inline void dcp_hdcp_atomic_check(struct drm_connector *conn,
 					 struct drm_atomic_commit *state) { }
+static inline void dcp_hdcp_iboot_atomic_check(struct drm_connector *conn,
+					       struct drm_atomic_commit *state) { }
 static inline void dcp_hdcp_commit(struct drm_atomic_commit *state) { }
+static inline void dcp_hdcp_iboot_commit(struct drm_atomic_commit *state) { }
 #endif
 
 #endif /* __APPLE_DCP_HDCP_DRV_H__ */

@@ -113,6 +113,18 @@ static int busy(void)
 	CHECK(pmp_floor_cpu_pct(100, 1000, 140, 1030) == 0);	/* idle > wall */
 	CHECK(pmp_floor_cpu_pct(100, 1000, 90, 1030) == 0);	/* idle went back */
 	CHECK(pmp_floor_cpu_pct(100, 1000, 100, 1000) == 0);	/* no time */
+	/* Firmware and host use the architectural counter. Delivery can be late. */
+	CHECK(!pmp_floor_fw_span(500, 1500, 3001, 3000, 1000));
+	CHECK(!pmp_floor_fw_span(1500, 2500, 3001, 3000, 1000));
+	CHECK(!pmp_floor_fw_span(2500, 3500, 3501, 3000, 1000));
+	CHECK(!pmp_floor_fw_span(3000, 3500, 3400, 3000, 1000));
+	CHECK(!pmp_floor_fw_span(3000, 3000, 3001, 3000, 1000));
+	CHECK(pmp_floor_fw_span(3000, 3100, 3110, 3000, 1000) == 100);
+	CHECK(!pmp_floor_fw_live(3100, 100, 3099));
+	CHECK(pmp_floor_fw_live(3100, 100, 3199));
+	CHECK(!pmp_floor_fw_live(3100, 100, 3200));
+	CHECK(pmp_floor_fw_span(3000, 6000, 6100, 3000, 1000) == 1000);
+	CHECK(!pmp_floor_fw_live(6000, 1000, 8000));
 	/* Large counters above ULLONG_MAX / 100 must not overflow busy * 100. */
 	CHECK(pmp_floor_busy_pct(~0ULL - 1, ~0ULL) == 99);
 	CHECK(pmp_floor_busy_pct((~0ULL / 100) * 100, ~0ULL) == 99);
@@ -554,8 +566,13 @@ struct workqueue_struct { int unused; } wq_, *system_freezable_power_efficient_w
 struct delayed_work { bool pending; int cpu; };
 struct pmp_floor_idle { struct delayed_work work; void *f; };
 struct pmp_floor {
-	bool enabled, stopped, suspended, faulted;
+	bool enabled, stopped, suspended, faulted, primed;
+	unsigned long next_sample;
+	int lock;
+	bool fw_demand;
 	struct { bool raised; } gov;
+	unsigned int gpu_pct;
+	struct { unsigned int gpu_busy_pct; } cfg;
 	struct delayed_work work;
 	struct pmp_floor_idle *idle;
 	struct hlist_node hp_node;
@@ -563,6 +580,13 @@ struct pmp_floor {
 };
 static bool online[NCPU], read_locked, hotplug_held, registered;
 static int fired[NCPU], removes;
+static bool pmp_floor_fw_demand(struct pmp_floor *f) { return f->fw_demand; }
+static unsigned long jiffies, samples;
+#define time_after_eq(a, b) ((long)((a) - (b)) >= 0)
+static void mutex_lock(int *lock) { assert(!*lock); *lock = 1; }
+static void mutex_unlock(int *lock) { assert(*lock); *lock = 0; }
+static bool apple_sleep_pmp_sram_ok(void) { return true; }
+static void pmp_floor_sample(struct pmp_floor *f) { samples++; f->primed = true; }
 static void cpus_read_lock(void) { assert(!read_locked && !hotplug_held); read_locked = true; }
 static void cpus_read_unlock(void) { assert(read_locked); read_locked = false; }
 static bool cpu_online(unsigned int cpu) { assert(read_locked); return online[cpu]; }
@@ -585,6 +609,7 @@ def hotplug_checks():
     src = SRC.read_text()
     fns = ''.join(block(src, f) for f in ('static bool pmp_floor_cancel_idle(',
                                           'static void pmp_floor_queue(',
+                                          'static void pmp_floor_run(',
                                           'static int pmp_floor_cpu_online(',
                                           'static int pmp_floor_cpu_offline(',
                                           'static void pmp_floor_hp_remove('))
@@ -605,7 +630,35 @@ static void run_only(struct pmp_floor *f, unsigned int cpu)
 int main(void)
 {
 	struct pmp_floor_idle idle[NCPU] = {0};
-	struct pmp_floor f = { .enabled = true, .idle = idle, .hp_state = 7 };
+	struct pmp_floor f = { .enabled = true, .idle = idle, .hp_state = 7,
+		.cfg.gpu_busy_pct = 40 };
+	/* A qualifying first GPU sample needs another timed sample on idle CPUs. */
+	f.gpu_pct = 60;
+	jiffies = 30;
+	pmp_floor_run(&f);
+	assert(samples == 1 && f.work.pending);
+	pmp_floor_run(&f);
+	jiffies = 59;
+	pmp_floor_run(&f);
+	assert(samples == 1);
+	jiffies = 60;
+	pmp_floor_run(&f);
+	assert(samples == 2);
+	/* Early timed work sees the newest report even before a due sample. */
+	f.work.pending = false;
+	f.gpu_pct = 0;
+	f.fw_demand = true;
+	jiffies = 61;
+	pmp_floor_run(&f);
+	assert(samples == 2 && f.work.pending);
+	f.fw_demand = false;
+	pmp_floor_queue(&f);
+	assert(f.work.pending);
+	f.gpu_pct = 0;
+	/* A firmware report may have queued this timer concurrently. */
+	pmp_floor_queue(&f);
+	assert(f.work.pending);
+	f.work.pending = false;
 	registered = true;
 	online[0] = true;				/* CPU0 only, at admission */
 	pmp_floor_queue(&f);
@@ -662,6 +715,190 @@ int main(void)
                 print(f'pmp-floor: hotplug mutant {name} killed')
 
 
+FW_ACCOUNT_HARNESS = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#define BIT_ULL(x) (1ULL << (x))
+#define u32 uint32_t
+#define u64 uint64_t
+#define NCPU 2
+#define for_each_possible_cpu(cpu) for ((cpu) = 0; (cpu) < NCPU; (cpu)++)
+#define per_cpu_ptr(p, cpu) (&(p)[cpu])
+#define msecs_to_jiffies(ms) (ms)
+#define PMP_FLOOR_SAMPLE_MS 30
+#define lockdep_assert_held(l) assert(*(l))
+#define spin_lock_irqsave(l, flags) do { (void)(l); (flags) = 0; } while (0)
+#define spin_unlock_irqrestore(l, flags) do { (void)(l); (void)(flags); } while (0)
+#include "gov.h"
+struct workqueue_struct { int unused; } wq_, *system_freezable_power_efficient_wq = &wq_;
+struct delayed_work { bool pending; };
+struct pmp_floor_idle { struct delayed_work work; void *f; };
+struct pmp_floor {
+	int lock;
+	struct { unsigned int gpu_busy_pct; } cfg;
+	struct delayed_work work;
+	struct pmp_floor_idle *idle;
+	u64 fw_busy_ns, fw_admitted, fw_end, fw_span;
+	unsigned int fw_gpu_pct;
+	bool fw_active;
+};
+static struct {
+	int lock;
+	bool busy;
+	u64 since, busy_ns, edges;
+	struct pmp_floor *wake;
+} pmp_floor_gpu;
+static u64 mock_fw_now;
+static u32 mock_arch_rate = 1000;
+static u64 pmp_floor_fw_now(void) { return mock_fw_now; }
+static u32 arch_timer_get_rate(void) { return mock_arch_rate; }
+static bool cancel_delayed_work(struct delayed_work *w)
+{ bool was = w->pending; w->pending = false; return was; }
+static bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *w, unsigned long d)
+{ (void)wq; (void)d; if (w->pending) return false; w->pending = true; return true; }
+"""
+
+
+def fw_account_checks():
+    # Failure modes: duplicate endpoint or invalid/older report clears live GPU
+    # demand, power-transition reset fails to clear live demand, invalid/duplicate
+    # report credits busy_ns, or natural expiry is broken.
+    src = SRC.read_text()
+    fns = ''.join(block(src, f) for f in ('static bool pmp_floor_cancel_idle(',
+                                          'static bool pmp_floor_fw_demand(',
+                                          'void apple_pmp_floor_gpu_account(',
+                                          'static u64 pmp_floor_gpu_busy_ns(',
+                                          'static void pmp_floor_fw_enable('))
+    main = r"""
+int main(void)
+{
+	struct pmp_floor_idle idle[NCPU] = {0};
+	struct pmp_floor f = {
+		.lock = 1,
+		.cfg.gpu_busy_pct = 40,
+		.idle = idle,
+	};
+	unsigned int fw_pct = 0;
+	u64 fw_busy = 0;
+
+	pmp_floor_gpu.wake = &f;
+
+	/* Admit at tick 2000 with a 1000 Hz counter. */
+	mock_fw_now = 2000;
+	mock_arch_rate = 1000;
+	pmp_floor_fw_enable(&f, true);
+	assert(f.fw_active && f.fw_admitted == 2000 && f.fw_span == 0);
+	assert(!pmp_floor_fw_demand(&f));
+
+	/* Deliver a valid 75% window [2100, 2200] at tick 2201. */
+	idle[0].work.pending = true;
+	mock_fw_now = 2201;
+	apple_pmp_floor_gpu_account(2100, 2200, 1000, 75000000ULL, 75);
+	assert(f.fw_span == 100 && f.fw_end == 2200 && f.fw_gpu_pct == 75);
+	assert(f.fw_busy_ns == 75000000ULL);
+	assert(!idle[0].work.pending && f.work.pending);
+	assert(pmp_floor_fw_demand(&f));
+
+	/* Duplicate endpoint start==end==2200 at tick 2202 must preserve demand. */
+	f.work.pending = false;
+	mock_fw_now = 2202;
+	apple_pmp_floor_gpu_account(2200, 2200, 1000, 0, 0);
+	assert(f.fw_span == 100 && f.fw_end == 2200 && f.fw_gpu_pct == 75);
+	assert(f.fw_busy_ns == 75000000ULL && !f.work.pending);
+	assert(pmp_floor_fw_demand(&f));
+
+	/* Repeated identical window, older window, overlapping start, bad hz/pct/end. */
+	mock_fw_now = 2203;
+	apple_pmp_floor_gpu_account(2100, 2200, 1000, 75000000ULL, 0);
+	apple_pmp_floor_gpu_account(2050, 2150, 1000, 10000000ULL, 10);
+	apple_pmp_floor_gpu_account(2150, 2203, 1000, 10000000ULL, 10);
+	apple_pmp_floor_gpu_account(2200, 2203, 2000, 1000000ULL, 10);
+	apple_pmp_floor_gpu_account(2200, 2203, 1000, 1000000ULL, 101);
+	apple_pmp_floor_gpu_account(2200, 2250, 1000, 1000000ULL, 10);
+	apple_pmp_floor_gpu_account(2202, 2201, 1000, 0, 0);
+	apple_pmp_floor_gpu_account(0, 0, 0, 0, 1);
+	apple_pmp_floor_gpu_account(0, 0, 1000, 0, 0);
+	assert(f.fw_span == 100 && f.fw_end == 2200 && f.fw_gpu_pct == 75);
+	assert(f.fw_busy_ns == 75000000ULL);
+	assert(pmp_floor_fw_demand(&f));
+
+	/* Previous window remains live through tick 2299 and expires naturally at 2300. */
+	mock_fw_now = 2299;
+	assert(pmp_floor_fw_demand(&f));
+	pmp_floor_gpu_busy_ns(&f, 0, NULL, &fw_pct, &fw_busy);
+	assert(fw_pct == 75 && fw_busy == 75000000ULL);
+	mock_fw_now = 2300;
+	assert(!pmp_floor_fw_demand(&f));
+	pmp_floor_gpu_busy_ns(&f, 0, NULL, &fw_pct, &fw_busy);
+	assert(fw_pct == 0 && fw_busy == 75000000ULL);
+
+	/* New live window [2200, 2300], then explicit all-zero power-transition reset. */
+	mock_fw_now = 2301;
+	apple_pmp_floor_gpu_account(2200, 2300, 1000, 80000000ULL, 80);
+	assert(f.fw_span == 100 && f.fw_end == 2300 && f.fw_gpu_pct == 80);
+	assert(f.fw_busy_ns == 155000000ULL && pmp_floor_fw_demand(&f));
+
+	mock_fw_now = 2305;
+	apple_pmp_floor_gpu_account(0, 0, 0, 0, 0);
+	assert(f.fw_span == 0 && f.fw_gpu_pct == 0 && f.fw_busy_ns == 155000000ULL);
+	assert(!pmp_floor_fw_demand(&f));
+	pmp_floor_gpu_busy_ns(&f, 0, NULL, &fw_pct, &fw_busy);
+	assert(fw_pct == 0 && fw_busy == 155000000ULL);
+
+	/* Stale pre-reset window cannot resurrect demand; post-reset window succeeds. */
+	mock_fw_now = 2306;
+	apple_pmp_floor_gpu_account(2150, 2250, 1000, 50000000ULL, 90);
+	assert(!pmp_floor_fw_demand(&f) && f.fw_busy_ns == 155000000ULL);
+
+	mock_fw_now = 2401;
+	apple_pmp_floor_gpu_account(2310, 2400, 1000, 60000000ULL, 67);
+	assert(f.fw_span == 90 && f.fw_end == 2400 && f.fw_gpu_pct == 67);
+	assert(f.fw_busy_ns == 215000000ULL && pmp_floor_fw_demand(&f));
+
+	/* A valid 0% window replaces demand cleanly. */
+	mock_fw_now = 2451;
+	apple_pmp_floor_gpu_account(2400, 2450, 1000, 0, 0);
+	assert(f.fw_span == 50 && f.fw_end == 2450 && f.fw_gpu_pct == 0);
+	assert(!pmp_floor_fw_demand(&f));
+
+	printf("pmp-floor: firmware GPU window accounting passed\n");
+	return 0;
+}
+"""
+    mutants = {
+        'dup-clears-demand': ('if (span && pct <= 100 && start >= f->fw_end) {',
+                              'if (1) {'),
+        'reset-ignored': ('if (!start && !end && !hz && !busy_ns && !pct) {',
+                          'if (0 && !start && !end && !hz && !busy_ns && !pct) {'),
+        'older-overwrites': ('if (span && pct <= 100 && start >= f->fw_end) {',
+                             'if (span && pct <= 100) {'),
+    }
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        (d / 'gov.h').write_text(HDR.read_text())
+        for name, (old, new) in [('production', ('', ''))] + list(mutants.items()):
+            body = fns
+            if old:
+                assert body.count(old) == 1, name
+                body = body.replace(old, new)
+            (d / 'fw.c').write_text(FW_ACCOUNT_HARNESS + body + main)
+            subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-Wall', '-Wextra', '-Werror',
+                            '-Wno-unused-function', '-fsanitize=undefined', '-fno-sanitize-recover=all',
+                            *([] if name == 'production' else ['-Wno-unused']),
+                            str(d / 'fw.c'), '-o', str(d / 'fw')], check=True)
+            r = subprocess.run([str(d / 'fw')], capture_output=True, text=True)
+            if name == 'production':
+                assert r.returncode == 0, r.stderr
+                print(r.stdout.strip())
+            else:
+                assert r.returncode != 0, f'fw-account mutant {name} survived'
+                print(f'pmp-floor: fw-account mutant {name} killed')
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--mutant', choices=sorted(MUTANTS))
@@ -676,6 +913,7 @@ def main():
         static_checks()
         sampling_checks()
         hotplug_checks()
+        fw_account_checks()
     with tempfile.TemporaryDirectory(dir=a.out) as d:
         d = Path(d)
         (d / 'gov.h').write_text(hdr)

@@ -270,6 +270,8 @@ struct dwc3_apple {
 	/* Desired syscore ownership, held off only while device prepare must run. */
 	bool sleep_syscore;
 	bool sleep_deep;
+	/* A hibernation epoch: the host is stopped, never kept, see dwc3_apple_pm_notify() */
+	bool sleep_hibernate;
 	bool sleep_pm_online;
 	bool sleep_role_pending;
 	enum dwc3_apple_state sleep_role;
@@ -2359,6 +2361,11 @@ static int dwc3_apple_sleep_prepare_work(struct dwc3_apple *appledwc)
 		ret = dwc3_apple_sleep_start(appledwc);
 		if (ret)
 			return ret;
+		if (appledwc->sleep_hibernate) {
+			ret = dwc3_apple_sleep_stop(appledwc);
+			dwc3_apple_sleep_take_role(appledwc);
+			return ret;
+		}
 		if (!appledwc->sleep_deep) {
 			/*
 			 * Suspend-to-idle keeps a gadget controller started; taking a
@@ -2419,7 +2426,7 @@ static void dwc3_apple_sleep_stop_work(struct work_struct *work)
 
 	appledwc->sleep_stop_ret = dwc3_apple_sleep_prepare_work(appledwc);
 	appledwc->sleep_stop_end = ktime_get();
-	complete(&appledwc->sleep_stop_done);
+	complete_all(&appledwc->sleep_stop_done);
 }
 
 /* A role change deferred by the sleep, applied once the controller is back. */
@@ -2523,6 +2530,34 @@ static void dwc3_apple_sleep_start_work(struct work_struct *work)
 		dev_err(appledwc->dev, "USB host recovery failed: %d\n", ret);
 }
 
+static int dwc3_apple_set_child_async(struct device *dev, void *data)
+{
+	bool enable = *(bool *)data;
+
+	if (enable)
+		device_enable_async_suspend(dev);
+	else
+		device_disable_async_suspend(dev);
+	device_for_each_child(dev, data, dwc3_apple_set_child_async);
+	return 0;
+}
+
+/*
+ * With async resume the restored tree's hub port resets can race the parent
+ * hub coming back, which showed up as a burst of -ESHUTDOWN port resets after
+ * a hibernation restore. Keep the USB tree ordered for that transition only;
+ * ordinary suspend keeps async resume so the host is not stuck behind the
+ * display.
+ */
+static void dwc3_apple_set_tree_async(struct dwc3_apple *appledwc, bool enable)
+{
+	if (enable)
+		device_enable_async_suspend(appledwc->dev);
+	else
+		device_disable_async_suspend(appledwc->dev);
+	device_for_each_child(appledwc->dev, &enable, dwc3_apple_set_child_async);
+}
+
 /* The blocking notifier chain must never join teardown, even indirectly through a lock. */
 static int dwc3_apple_pm_notify(struct notifier_block *nb, unsigned long action, void *unused)
 {
@@ -2530,7 +2565,10 @@ static int dwc3_apple_pm_notify(struct notifier_block *nb, unsigned long action,
 	unsigned long flags;
 	bool start = false, stay_stopped = false, stop_busy, core_busy, finish_pending;
 
-	if (action == PM_POST_SUSPEND) {
+	if (action == PM_POST_HIBERNATION)
+		dwc3_apple_set_tree_async(appledwc, true);
+
+	if (action == PM_POST_SUSPEND || action == PM_POST_HIBERNATION) {
 		spin_lock_irqsave(&appledwc->sleep_pm_lock, flags);
 		if (appledwc->sleep_phase == DWC3_APPLE_SLEEP_PREPARING ||
 		    appledwc->sleep_phase == DWC3_APPLE_SLEEP_PREPARED) {
@@ -2551,7 +2589,8 @@ static int dwc3_apple_pm_notify(struct notifier_block *nb, unsigned long action,
 					   msecs_to_jiffies(DWC3_APPLE_SLEEP_START_MS) : 0);
 		return NOTIFY_DONE;
 	}
-	if (action != PM_SUSPEND_PREPARE || !READ_ONCE(appledwc->sleep_pm_online))
+	if ((action != PM_SUSPEND_PREPARE && action != PM_HIBERNATION_PREPARE) ||
+	    !READ_ONCE(appledwc->sleep_pm_online))
 		return NOTIFY_DONE;
 	if (!mutex_trylock(&appledwc->lock))
 		return notifier_from_errno(-EBUSY);
@@ -2598,8 +2637,23 @@ static int dwc3_apple_pm_notify(struct notifier_block *nb, unsigned long action,
 	}
 	appledwc->sleep_phase = DWC3_APPLE_SLEEP_PREPARING;
 	appledwc->sleep_stay_stopped = stay_stopped;
-	/* A "freeze" is a suspend-to-idle with deep as the default too: the host stays. */
-	appledwc->sleep_deep = !pm_suspend_default_s2idle() && !pm_suspend_no_platform();
+	/*
+	 * A "freeze" is a suspend-to-idle with deep as the default too: the host stays. Unless
+	 * the port's router takes its CIO sleep for it, which powers the PHY down as a deep sleep
+	 * does: the host stops as for one (planned by the router's owner, whose notifier runs
+	 * ahead of this one).
+	 */
+	appledwc->sleep_deep = (!pm_suspend_default_s2idle() && !pm_suspend_no_platform()) ||
+			       apple_atcphy_cio_sleep_planned(appledwc->usb2_phy);
+	/*
+	 * A hibernation image is restored after a reboot, with the controller reset and set up
+	 * by the kernel that loaded the image, if at all: no host is kept across it. It is
+	 * stopped before the image, the way a cable disconnect does, and started again from
+	 * scratch once the restored system runs, as after a deep sleep that lost it.
+	 */
+	appledwc->sleep_hibernate = action == PM_HIBERNATION_PREPARE;
+	if (appledwc->sleep_hibernate)
+		dwc3_apple_set_tree_async(appledwc, false);
 	/* Every admitted epoch must reach device prepare, including a retained host. */
 	dev_pm_syscore_device(appledwc->dev, false);
 	reinit_completion(&appledwc->sleep_stop_done);
@@ -3018,6 +3072,11 @@ static const struct dwc3_apple_hw dwc3_apple_t6030_hw = {
 	.sleep_cio_wait = true,
 };
 
+/* T8122: T6030's CIO wait, without its strict USB3 setup. */
+static const struct dwc3_apple_hw dwc3_apple_t8122_hw = {
+	.sleep_cio_wait = true,
+};
+
 static const struct dwc3_apple_hw dwc3_apple_t6040_hw = {
 	.usb3_pipe_reset = true,
 	/* A USB4 port's PHY says -ENOLINK until the Type-C controller has set CIO up again. */
@@ -3033,6 +3092,7 @@ static const struct of_device_id dwc3_apple_of_match[] = {
 	{ .compatible = "apple,t8132-dwc3", .data = &dwc3_apple_t8132_hw },
 	{ .compatible = "apple,t8140-dwc3", .data = &dwc3_apple_t8140_hw },
 	{ .compatible = "apple,t8142-dwc3", .data = &dwc3_apple_t8142_hw },
+	{ .compatible = "apple,t8122-dwc3", .data = &dwc3_apple_t8122_hw },
 	{ .compatible = "apple,t6030-dwc3", .data = &dwc3_apple_t6030_hw },
 	{ .compatible = "apple,t6040-dwc3", .data = &dwc3_apple_t6040_hw },
 	{ .compatible = "apple,t6050-dwc3", .data = &dwc3_apple_t6050_hw },

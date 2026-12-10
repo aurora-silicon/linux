@@ -541,7 +541,8 @@ static void apple_wdt_test_sleep_handoff_mode(struct kunit *test, bool reconfig)
 		apple_wdt_test_expect(ctx, APPLE_WDT_WD2_CTRL,
 				      APPLE_WDT_CTRL_IRQ_EN);
 		KUNIT_EXPECT_EQ(test, *reconfig_reg,
-				(0x123400c3U & ~APPLE_WDT_RECONFIG_MASK) |
+				(0x123400c3U & ~APPLE_WDT_RECONFIG_LOW_MASK) |
+				APPLE_WDT_RECONFIG_NO_AWL |
 				APPLE_WDT_RECONFIG_WD2);
 	} else {
 		apple_wdt_test_expect(ctx, APPLE_WDT_WD1_CUR_TIME, 0);
@@ -594,7 +595,8 @@ static void apple_wdt_test_wd2_reconfig_ops(struct kunit *test)
 	apple_wdt_test_expect(ctx, APPLE_WDT_WD2_CTRL, APPLE_WDT_CTRL_IRQ_EN);
 	apple_wdt_test_check(test);
 	KUNIT_EXPECT_EQ(test, *reconfig_reg,
-			(0xa000003fU & ~APPLE_WDT_RECONFIG_MASK) |
+			(0xa000003fU & ~APPLE_WDT_RECONFIG_LOW_MASK) |
+			APPLE_WDT_RECONFIG_NO_AWL |
 			APPLE_WDT_RECONFIG_WD2);
 
 	apple_wdt_test_set(ctx, APPLE_WDT_WD2_CUR_TIME, 15 * APPLE_WDT_TEST_RATE);

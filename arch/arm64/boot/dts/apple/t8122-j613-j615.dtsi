@@ -128,10 +128,18 @@
 	supports-clkreq;
 };
 
+/*
+ * With WoWLAN armed for a deep sleep the SMC relays, the radio keeps running
+ * through it and its first BAR0 read after the link comes back completes (25 of
+ * 25 relayed deep sleeps on J613), so brcmfmac may keep WoWLAN across it.
+ */
+&wifi0 {
+	apple,wowl-deep-hot-resume;
+};
+
 &isp {
 	apple,platform-id = <18>;
 	apple,temporal-filter = <1>;
-	apple,camera-indicator = <&dcp>;
 };
 
 /* Touch ID */

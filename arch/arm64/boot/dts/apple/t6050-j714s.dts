@@ -462,26 +462,6 @@
 	status = "okay";
 };
 
-/*
- * The PMP runs a control loop on the die's hot-spot sensors and publishes an effort for each
- * cluster in its FAST-DIE-CE range, in the order of the ADT's fast-die-ctrl-ce-map: MACC0, MACC1
- * and PACC_ANE (the P cluster). The OS enforces it as a frequency limit; the ADT's CLPC node lists
- * the same range among its ptd-ranges. Without the limit the clusters keep their top state while
- * the effort sits at its maximum under a sustained all-core load. Until the PMP reports that it
- * runs (also on a boot without the PMP driver), cpufreq holds each cluster at its fallback limit.
- */
-&cpufreq_mc0 {
-	apple,fast-die-effort = <&pmp0_report 0>;
-};
-
-&cpufreq_mc1 {
-	apple,fast-die-effort = <&pmp0_report 1>;
-};
-
-&cpufreq_pc {
-	apple,fast-die-effort = <&pmp0_report 2>;
-};
-
 &pmc {
 	/* PMP, CLPC and AP agents, once the PMP runs */
 	apple,static-voters = <0 1 3>;
@@ -570,6 +550,7 @@
  * upscaling, so those two are listed as well.
  */
 &isp0 {
+	/delete-property/ apple,camera-indicator;
 	/delete-node/ sensor-presets;
 
 	sensor-presets {
@@ -763,42 +744,16 @@
 
 #include "t6050-sn012776-speakers.dtsi"
 
-/* The AOP, booted through its setup port, with its sensor and audio services. */
-&aop_mbox {
-	status = "okay";
-};
-
-&aop_setup_mbox {
-	status = "okay";
-};
-
-&aop_dart {
-	status = "okay";
-};
-
-&aop {
-	status = "okay";
-};
-
-/*
- * The microphone array: ADT audio-hp-mic, three microphones on leap-s RX0 through the
- * proxy ADMAC (Linux channel 1, as on J813), captured by the AOP audio service's own card.
- */
-&admac_base_ns {
-	status = "okay";
-};
-
-&admac_ec_proxy {
-	status = "okay";
-};
-
+/* The AOP, its sensors and the microphone array (t6050-aop.dtsi) */
 &aop_audio {
 	apple,chassis-name = "J714";
-	apple,machine-kind = "MacBook Pro";
-	dmas = <&admac_base_ns 4>, <&admac_base_ns 5>,
-	       <&admac_base_ns 0>, <&admac_base_ns 1>,
-	       <&admac_ec_proxy 1>;
-	dma-names = "cout", "cin", "spkr", "sense", "hpai";
+};
+
+#include "t6050-aop.dtsi"
+
+&aop_audio {
+	/delete-property/ apple,hpai-indicator;
+	/delete-property/ apple,lpai-indicator;
 };
 
 &aop_accel {
@@ -820,3 +775,5 @@
 	apple,power-budget-record = <0x32504352 1 0x100 1>;
 	status = "okay";
 };
+
+#include "macbook-pro-14-lcd-camera-cutout.dtsi"

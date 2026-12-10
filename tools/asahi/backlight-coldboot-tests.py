@@ -72,7 +72,7 @@ struct apple_dcp {
  struct desktop *desktop;
  struct { struct dcp_backlight_state state; int lock; } backlight;
  struct { bool update; u32 maximum; } brightness;
- bool panel,m4,v14,external,typec,pipe_enabled_h17p,crashed,quiescing,t6040_relinking;
+ bool panel,m4,v14,external,typec,pipe_enabled_h17p,crashed,quiescing,ext_relinking,ext272_pipe_off;
  bool typec_crtc_off,typec_cable_connected,typec_follow_start,typec_poweron_hpd,hdmi_yielded;
  unsigned crtc_unplugs,typec_unplugs,typec_generation,typec_reconnect_tries,external_generation,external_crtc_generation;
  int external_lock,hpd_mutex,relink_lock,relink,typec_iomfb_hpd_ready;
@@ -99,6 +99,7 @@ static bool dcp_is_external_h17p(struct apple_dcp *p) { return p->external; }
 /* These fixtures exercise the internal panel and the H17P external path. */
 static bool dcp_is_ext26(struct apple_dcp *p) { (void)p;return false; }
 static bool dcp_is_retained_external(struct apple_dcp *p) { return dcp_is_external_h17p(p); }
+static bool dcp_hib_gated(const struct apple_dcp *p) { (void)p;return false; }
 static void flush_work(struct work_struct *p) { (void)p;assert(!"unexpected native26 work flush"); }
 static bool dcp_is_typec_output(struct apple_dcp *p) { return p->typec; }
 static bool dcp_h17g_panel(struct apple_dcp *p) { return p->hw.iomfb_method_profile==DCP_IOMFB_METHODS_H17G; }
@@ -119,6 +120,8 @@ POWER_STUB(iomfb_v14_7_poweron)
 POWER_STUB(av_service_connect)
 /* The fixed-HDMI standby hold (dcp.c) has its own apple-dcp fixtures. */
 POWER_STUB(dcp_hdmi_off_hold_end)
+/* The T8142 external-display hold (dcp.c) is tested on hardware. */
+POWER_STUB(dcp_ext_hold)
 static void cancel_delayed_work_sync(struct delayed_work *p) { (void)p; }
 static void cancel_delayed_work(struct delayed_work *p) { (void)p; }
 static void cancel_work_sync(struct work_struct *p) { (void)p; }
@@ -194,7 +197,7 @@ int main(void)
  struct apple_dcp d=fresh(DCP_FIRMWARE_V_27_0);struct platform_device p={&d};d.m4=true;
  dcp_poweron(&p);assert(dpms_calls==1 && warnings==1 && !d.backlight.state.ready);
  /* A pipe whose link work after a sleep is still running stays off. */
- d=fresh(DCP_FIRMWARE_H17P);p.data=&d;d.t6040_relinking=true;
+ d=fresh(DCP_FIRMWARE_H17P);p.data=&d;d.ext_relinking=true;
  dcp_poweron(&p);assert(!d.pipe_enabled_h17p && !powers && !dpms_calls && !fallbacks);
  puts("coldboot/late-hint/fallback, ready restore, error, M4 and relinking callback paths PASS");
 }
