@@ -2930,14 +2930,14 @@ int iomfb_m4_init(struct apple_dcp *owner)
 	unsigned int i;
 	int ret;
 	/* An external DCP the boot loader handed over: same firmware, no panel. */
-	bool external = of_device_is_compatible(dev->of_node, "apple,t8132-dcpext");
+	bool external = owner->hw.external_processor;
 
 	if (external && !apple_t8132_dcpext_m4_ready(dev->of_node))
 		return dev_err_probe(dev, -ENODEV, "external DCP not handed over\n");
 	if (!external && !apple_t8132_dcp_m4_ready(dev->of_node))
 		return dev_err_probe(dev, -ENODEV, "internal DCP not handed over\n");
 	abi = iomfb_m4_firmware_abi(dev->of_node);
-	if (!abi || (!external && !of_device_is_compatible(dev->of_node, "apple,t8132-dcp")))
+	if (!abi)
 		return dev_err_probe(dev, -ENODEV, "unqualified firmware 26.6.2 handoff\n");
 	if (!external) {
 		panel = dcp_m4_panel_from_dt(dev->of_node);

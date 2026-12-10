@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""The GPU 27.2 register tables' SGX windows must equal the facts.
+"""The GPU 27.2 register tables must equal the computed slots.
 
 Control: every binding of tools/aurora-fwabi/gpu-regslot-check.py finds its
 table and its class, and they agree. Mutations run the check on a copy of the
 files with one change and must fail: a window's size changed in a hand table,
 a computed slot dropped from a hand table, a relative address that differs
 from the offset, an extra SGX-relative window the class does not have, an
-entry that is not an integer literal, and a fact's offset moved.
+entry that is not an integer literal, a fact's offset moved, a physical
+window's base or size changed, a physical slot the chip does not have, a
+host-placed SGX window moved, and a chip fact's window moved.
 
 Usage: tools/aurora-fwabi/gpu-regslot-check-tests.py [--mutation NAME]
 """
@@ -26,6 +28,7 @@ chk = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(chk)
 
 T8103 = Path(chk.ASAHI) / 'hw/t8103.rs'
+T8112 = Path(chk.ASAHI) / 'hw/t8112.rs'
 T602X = Path(chk.ASAHI) / 'hw/t602x.rs'
 FACTS = Path(chk.FACTS)
 
@@ -58,9 +61,36 @@ def fact_offset(t):
     return json.dumps(d, indent=2)
 
 
+def phys_base(t):
+    return t.replace('reg(8, Physical(0x27d050000),', 'reg(8, Physical(0x27d054000),', 1)
+
+
+def phys_size(t):
+    return t.replace('reg(1, Physical(0x23b2e8000), 0x1000,', 'reg(1, Physical(0x23b2e8000), 0x2000,', 1)
+
+
+def phys_extra(t):
+    return t.replace('reg(8, Physical(0x27d050000),', 'reg(6, Physical(0x23b000000), 0x1000, 0, None),\n        '
+                     'reg(8, Physical(0x27d050000),', 1)
+
+
+def host_move(t):
+    return t.replace('reg(44, Sgx(0xe08000), 0x8000, 0,', 'reg(44, Sgx(0xe0c000), 0x8000, 0,', 1)
+
+
+def fact_window(t):
+    d = json.loads(t)
+    for slot in d['builds'][0]['classes']['G14X']['chips']['t6020']['physical']:
+        if slot[0] == 1:
+            slot[1] = ['0x28e478000']
+    return json.dumps(d, indent=2)
+
+
 MUTATIONS = {'hand-size': (T8103, hand_size), 'hand-drop': (T8103, hand_drop),
              'hand-relative': (T602X, hand_relative), 'hand-extra': (T602X, hand_extra),
-             'hand-expression': (T8103, hand_expression), 'fact-offset': (FACTS, fact_offset)}
+             'hand-expression': (T8103, hand_expression), 'fact-offset': (FACTS, fact_offset),
+             'phys-base': (T8112, phys_base), 'phys-size': (T8103, phys_size), 'phys-extra': (T8112, phys_extra),
+             'host-move': (T602X, host_move), 'fact-window': (FACTS, fact_window)}
 
 
 def main():
@@ -85,7 +115,7 @@ def main():
     print('\n'.join(errors))
     assert not errors, 'a register table differs from the facts'
     assert bound == len(chk.BINDINGS) >= 3
-    print(f'PASS: {bound} register tables carry their class\'s SGX-relative slots')
+    print(f'PASS: {bound} register tables carry their class\'s and chip\'s computed slots')
 
 
 if __name__ == '__main__':

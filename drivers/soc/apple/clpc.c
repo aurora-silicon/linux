@@ -2790,9 +2790,41 @@ static void apple_clpc_gpu_wake_init(struct apple_clpc *clpc)
 	}
 }
 
+/*
+ * Standalone T6031 (M3 Max) Low Power Mode defaults from the 26B123 ADT
+ * tables (pmgr/clpc cpu-low-power-frequency-max and pkg-lpm-power-target).
+ * DCS and fabric floors on T6031 are managed by PMP, so these tables carry no
+ * PMC floor map. T6034 boards (J514m/J516m) share apple,t6031-clpc via
+ * t6031.dtsi and stay on apple_clpc_hw_generic unless the boot loader injects
+ * DT properties.
+ */
+static const struct apple_clpc_hw apple_clpc_hw_j514c = {
+	.low_power_khz = 2616000,
+	.low_power_mw = 23000,
+};
+
+static const struct apple_clpc_hw apple_clpc_hw_t6031 = {
+	.low_power_khz = 2808000,
+	.low_power_mw = 30000,
+};
+
+static const struct apple_clpc_hw *
+apple_clpc_resolve_t6031_hw(const struct apple_clpc_hw *soc,
+			    bool is_t6031, bool is_j514c, bool is_j516c)
+{
+	if (!is_t6031)
+		return soc;
+	if (is_j514c)
+		return &apple_clpc_hw_j514c;
+	if (is_j516c)
+		return &apple_clpc_hw_t6031;
+	return soc;
+}
+
 static int apple_clpc_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	const struct apple_clpc_hw *soc = of_device_get_match_data(dev);
 	struct device_node *gpu = NULL;
 	struct apple_clpc *clpc;
 	unsigned int rail, i, ane_khz = 0;
@@ -2807,7 +2839,12 @@ static int apple_clpc_probe(struct platform_device *pdev)
 
 	clpc->dev = dev;
 	clpc->pmc = dev->parent;
-	clpc->hw = apple_clpc_dt_hw(dev, of_device_get_match_data(dev));
+	soc = apple_clpc_resolve_t6031_hw(soc,
+					  of_device_is_compatible(dev->of_node,
+								  "apple,t6031-clpc"),
+					  of_machine_is_compatible("apple,j514c"),
+					  of_machine_is_compatible("apple,j516c"));
+	clpc->hw = apple_clpc_dt_hw(dev, soc);
 	if (IS_ERR(clpc->hw))
 		return PTR_ERR(clpc->hw);
 
@@ -3717,6 +3754,8 @@ static void apple_clpc_ane_demand_hold_test(struct kunit *test)
 	memset(demand, 0, sizeof(demand));
 	KUNIT_EXPECT_FALSE(test, apple_clpc_ane_input_demand(clpc, demand, &running));
 	/* T8152 holds DCS 7 and fabric 4 while ANE work is in flight. */
+	KUNIT_EXPECT_TRUE(test, apple_clpc_hw_t8152.idle_on_time);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8152.sustain, 3u);
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8152.ane[APPLE_CLPC_DCS], 7);
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8152.ane[APPLE_CLPC_SOC], 4);
 	clpc->hw = &apple_clpc_hw_t8152;
@@ -4927,6 +4966,118 @@ static void apple_clpc_t8140_idle_gpu_wake_test(struct kunit *test)
 	apple_clpc_gpu_put(gpu);
 }
 
+static void apple_clpc_t6031_policy_test(struct kunit *test)
+{
+	struct cpufreq_frequency_table e_table[] = {
+		{ .frequency = 744000 },
+		{ .frequency = 1584000 },
+		{ .frequency = 2568000 },
+		{ .frequency = CPUFREQ_TABLE_END },
+	};
+	struct cpufreq_frequency_table p_table[] = {
+		{ .frequency = 708000 },
+		{ .frequency = 2472000 },
+		{ .frequency = 2640000 },
+		{ .frequency = 2856000 },
+		{ .frequency = 4056000 },
+		{ .frequency = CPUFREQ_TABLE_END },
+	};
+	struct cpufreq_policy e_pol = {
+		.freq_table = e_table,
+		.cpuinfo = { .min_freq = 744000, .max_freq = 2568000 },
+	};
+	struct cpufreq_policy p_pol = {
+		.freq_table = p_table,
+		.cpuinfo = { .min_freq = 708000, .max_freq = 4056000 },
+	};
+	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+	struct device_node smc_np = {};
+	unsigned int rail, level;
+
+	KUNIT_ASSERT_NOT_NULL(test, clpc);
+
+	/* Standalone T6031 defaults: J514c (2616 MHz / 23 W) vs J516c (2808 MHz / 30 W). */
+	KUNIT_EXPECT_PTR_EQ(test,
+			    apple_clpc_resolve_t6031_hw(&apple_clpc_hw_generic,
+							true, true, false),
+			    &apple_clpc_hw_j514c);
+	KUNIT_EXPECT_PTR_EQ(test,
+			    apple_clpc_resolve_t6031_hw(&apple_clpc_hw_generic,
+							true, false, true),
+			    &apple_clpc_hw_t6031);
+	/* T6034 (J514m/J516m) shares apple,t6031-clpc and keeps generic defaults. */
+	KUNIT_EXPECT_PTR_EQ(test,
+			    apple_clpc_resolve_t6031_hw(&apple_clpc_hw_generic,
+							true, false, false),
+			    &apple_clpc_hw_generic);
+	KUNIT_EXPECT_PTR_EQ(test,
+			    apple_clpc_resolve_t6031_hw(&apple_clpc_hw_t6041,
+							false, true, false),
+			    &apple_clpc_hw_t6041);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_j514c.low_power_khz, 2616000u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_j514c.low_power_mw, 23000u);
+	KUNIT_EXPECT_FALSE(test, apple_clpc_hw_j514c.gpu_demand);
+	KUNIT_EXPECT_FALSE(test, apple_clpc_hw_j514c.gpu_input);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_j514c.sustain, 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6031.low_power_khz, 2808000u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6031.low_power_mw, 30000u);
+	KUNIT_EXPECT_FALSE(test, apple_clpc_hw_t6031.gpu_demand);
+	KUNIT_EXPECT_FALSE(test, apple_clpc_hw_t6031.gpu_input);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6031.sustain, 0u);
+	for (rail = 0; rail < APPLE_CLPC_RAILS; rail++) {
+		KUNIT_EXPECT_EQ(test, apple_clpc_hw_j514c.ane[rail], 0);
+		KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6031.ane[rail], 0);
+		for (level = 0; level < APPLE_CLPC_LEVELS; level++) {
+			KUNIT_EXPECT_EQ(test, apple_clpc_hw_j514c.map[rail][level], 0);
+			KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6031.map[rail][level], 0);
+		}
+	}
+
+	/*
+	 * M3 Max OPP roundup from nominal MHz inputs: E-cluster stays at
+	 * 2568 MHz on both boards; P-cluster rounds up to 2640 MHz on J514c
+	 * (2616 MHz nominal) and 2856 MHz on J516c (2808 MHz nominal).
+	 */
+	KUNIT_EXPECT_EQ(test,
+			apple_clpc_low_power_top_khz(&e_pol,
+						     apple_clpc_hw_j514c.low_power_khz),
+			2568000u);
+	KUNIT_EXPECT_EQ(test,
+			apple_clpc_low_power_top_khz(&p_pol,
+						     apple_clpc_hw_j514c.low_power_khz),
+			2640000u);
+	KUNIT_EXPECT_EQ(test,
+			apple_clpc_low_power_top_khz(&e_pol,
+						     apple_clpc_hw_t6031.low_power_khz),
+			2568000u);
+	KUNIT_EXPECT_EQ(test,
+			apple_clpc_low_power_top_khz(&p_pol,
+						     apple_clpc_hw_t6031.low_power_khz),
+			2856000u);
+
+	/* Standalone power-limited low-power queues 100 ms polling once an SMC exists. */
+	KUNIT_ASSERT_TRUE(test, zalloc_cpumask_var(&clpc->covered, GFP_KERNEL));
+	cpumask_copy(clpc->covered, cpu_possible_mask);
+	mutex_init(&clpc->sample_lock);
+	INIT_DELAYED_WORK(&clpc->work, apple_clpc_work);
+	INIT_DEFERRABLE_WORK(&clpc->idle_work, apple_clpc_idle_work);
+	clpc->hw = &apple_clpc_hw_t6031;
+	clpc->low_power_khz = clpc->hw->low_power_khz;
+	clpc->low_power_mw = clpc->hw->low_power_mw;
+	clpc->has_pmc = false;
+	clpc->low_power = true;
+	clpc->stopped = false;
+	apple_clpc_queue(clpc, true);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&clpc->work));
+	clpc->smc_np = &smc_np;
+	apple_clpc_queue(clpc, true);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&clpc->work));
+	WRITE_ONCE(clpc->stopped, true);
+	cancel_delayed_work_sync(&clpc->work);
+	clpc->smc_np = NULL;
+	free_cpumask_var(clpc->covered);
+}
+
 static struct kunit_case apple_clpc_policy_cases[] = {
 	KUNIT_CASE(apple_clpc_step_khz_test),
 	KUNIT_CASE(apple_clpc_steps_first_test),
@@ -4939,6 +5090,7 @@ static struct kunit_case apple_clpc_policy_cases[] = {
 	KUNIT_CASE(apple_clpc_energy_power_test),
 	KUNIT_CASE(apple_clpc_profile_reset_test),
 	KUNIT_CASE(apple_clpc_t8140_idle_gpu_wake_test),
+	KUNIT_CASE(apple_clpc_t6031_policy_test),
 	{}
 };
 static struct kunit_suite apple_clpc_policy_suite = {
@@ -4954,6 +5106,11 @@ kunit_test_suite(apple_clpc_policy_suite);
  * Without that input only busy CPU clusters raised the floor: on the J873g a
  * GPU-bound render ran 34% faster with it (783 against 585 frames/s), and
  * before, the GPU ran faster the more CPU time its own job waits used.
+ *
+ * Brief lower-frequency background wakeups require three consecutive busy
+ * samples (sustain = 3) before lifting DCS/SOC, and idle sampling uses per-CPU
+ * deferrable timers (idle_on_time), matching T8132, T8140, T8142, T6041 and
+ * T6050 so idle NO_HZ CPUs take zero CLPC wakeups.
  */
 static const struct apple_clpc_hw apple_clpc_hw_t8152 = {
 	.rail = { [APPLE_CLPC_DCS] = 0, [APPLE_CLPC_SOC] = 1 },
@@ -4961,7 +5118,9 @@ static const struct apple_clpc_hw apple_clpc_hw_t8152 = {
 		[APPLE_CLPC_DCS] = { 2, 4, 6, 7 },
 		[APPLE_CLPC_SOC] = { 1, 2, 3, 4 },
 	},
+	.sustain = 3,
 	.gpu_input = true,
+	.idle_on_time = true,
 	/*
 	 * ANE demand (J873g, H18G; other T8152 boards sharing the compatible
 	 * are untested): DCS 7 and fabric 4, the top states this table already
@@ -5040,6 +5199,7 @@ static const struct of_device_id apple_clpc_of_match[] = {
 	{ .compatible = "apple,t8152-clpc", .data = &apple_clpc_hw_t8152 },
 	{ .compatible = "apple,t6041-max-clpc", .data = &apple_clpc_hw_t6041 },
 	{ .compatible = "apple,t6041-clpc", .data = &apple_clpc_hw_t6040 },
+	{ .compatible = "apple,t6031-clpc", .data = &apple_clpc_hw_generic },
 	{ .compatible = "apple,clpc", .data = &apple_clpc_hw_generic },
 	{}
 };

@@ -190,8 +190,8 @@ def files(tree):
 
 def name_at(t, pos):
     line = t[t.rfind('\n', 0, pos) + 1:t.find('\n', pos)]
-    m = re.search(r'#define\s+(\w+)', line) or re.search(r'(?:const|static|let)\s+(?:mut\s+)?(\w+)', line) \
-        or re.search(r'(\w+)\s*[:=]', line)
+    m = re.search(r'#define\s+(\w+)', line) or re.search(r'\bchar\s+(\w+)\s*\[', line) \
+        or re.search(r'(?:const|static|let)\s+(?:mut\s+)?(\w+)', line) or re.search(r'(\w+)\s*[:=]', line)
     if m:
         return m[1]
     prev = t[max(0, pos - 400):pos]

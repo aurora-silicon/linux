@@ -33,6 +33,8 @@
 		rtc1 = &pmu_rtc;
 		/* aura's dt_set_sep(): sepfw reserved, boot-object manifests published */
 		sep = &sep;
+		/* aura's dt_setup_sio(): firmware segments and high-window tables */
+		sio = &sio;
 		/* Filled by the loader from ADT /chosen mac-address-*. */
 		wifi0 = &n1_alpha;
 		bluetooth0 = &n1_beta;
@@ -672,6 +674,10 @@
 #include "t8152-j873-pmc.dtsi"
 #include "t8152-j873-gpu.dtsi"
 #include "t8152-j873-avd.dtsi"
+#include "t8152-j873-ave.dtsi"
+#include "t8152-j873-prores.dtsi"
+#include "t8152-j873-jpeg.dtsi"
+#include "t8152-j873-ane.dtsi"
 
 &dwc3_0_dart {
 	reg = <0x4 0x03020000 0x0 0x20000>;

@@ -16,11 +16,13 @@ Each rule also names the input its facts come from: 'ipsw' (the restore image
 alone: kernelcaches, firmware images, ADT), 'kdk' (also needs that build's
 debug kit for kext symbols), 'live' (only a running machine has it) or
 'none' (a version gate in code: behaviour, not a firmware value). The
-summary counts the rows that an IPSW alone covers.
+summary counts the rows that an IPSW alone covers. An aura version gate stays
+CANNOT ('none'); its note also gives the status of the src/firmware.c release
+it names (fold_gates).
 
 GENERATED is never asserted by hand: it comes from the generators' own
-bindings (gpu-fw-gen.py BINDINGS, the AVE/ANE facts files, the DCP method
-tables of dcp-fw-gen.py BINDINGS, the ANE staged-loader pins ane-pin-check.py binds, the sleep power-state lists of
+bindings (gpu-fw-gen.py BINDINGS, the source files whose #[ver] fields gpu-ver-layout-check.py proves, the AVE/ANE facts files, the DCP method
+tables of dcp-fw-gen.py BINDINGS and the backend labels its --labels binds, the ANE staged-loader pins ane-pin-check.py binds, the sleep power-state lists of
 sleep-dt-check.py and sleep-adt-check.py BINDINGS, and the named power-state
 words sleep-dt-check.py and sleep-adt-check.py bind) and from the identity
 constants ipsw-sweep-check.py binds to ipsw-sweep.json (DCP/PMP UUIDs, GPU
@@ -34,6 +36,9 @@ A rule whose symbol group is empty counts the lines it matches as one row per
 file; a line a symbol rule already claimed is not counted again there.
 
 Usage: tools/aurora-fwabi/inventory.py [--aura DIR] [--out FILE]
+
+The inventory is not committed (every PR that moved a row conflicted on it):
+print it, or write it with --out wherever you want it.
 """
 import argparse
 import importlib.util
@@ -62,12 +67,23 @@ def generated():
     gpu = module('gpu-fw-gen')
     for path, name, *_ in gpu.BINDINGS:
         syms.add((f'drivers/gpu/drm/asahi/{path}', name))
+    for path, name in module('gpu-struct-check').BINDINGS:
+        syms.add((f'drivers/gpu/drm/asahi/{path}', name))
+    for path, name in module('gpu-g14-records-check').BINDINGS:
+        syms.add((f'drivers/gpu/drm/asahi/{path}', name))
+    for path, name in module('gpu-struct-layout-check').BINDINGS:
+        syms.add((f'drivers/gpu/drm/asahi/{path}', name))
+    for path, name in module('gpu-ver-layout-check').BINDINGS:
+        syms.add((f'drivers/gpu/drm/asahi/{path}', name))
     ave = json.loads((ROOT / 'drivers/media/platform/apple/ave/ave-fw-facts.json').read_text())
     for e in ave['builds']:
         syms.add(('drivers/media/platform/apple/ave/ave.h',
                   f"AVE_FW_TEXT_CRC_{e['soc'].upper()}_{e['build'].upper()}"))
-    for source, table, _ in module('dcp-fw-gen').BINDINGS:
+    dcp = module('dcp-fw-gen')
+    for source, table, _ in dcp.BINDINGS:
         syms.add((f'drivers/gpu/drm/apple/{source}', table))
+    for label, *_ in dcp.tree_labels()[0]:
+        syms.add(('drivers/gpu/drm/apple/version_utils.h', label))
     isp = module('isp-fw-gen')
     rules = isp.version_rules((ROOT / 'drivers/media/platform/apple/isp/isp-drv.c').read_text())
     for r in json.loads((ROOT / 'drivers/media/platform/apple/isp/isp-fw-facts.json').read_text())['set_file_load']:
@@ -122,9 +138,9 @@ AURA_NO_IMAGE = {
     'V13_6_1': 'security update, OTA only; Apple no longer offers the OTA',
     'V14_7': 'OTA only (23H124) and its iBoot image is encrypted',
     'V14_8_3': 'OTA only (23J220) and its iBoot image is encrypted',
-    'V26_7': 'security update, OTA only; Apple no longer offers the OTA',
-    'V26_7_1': 'security update, OTA only; Apple no longer offers the OTA',
 }
+AURA_GATE_FOLD = ('a version gate in aura (switch case, comparison or a profile\'s admitted release): behaviour '
+                  'chosen per release; the release it names is')
 AURA_GATE = ('a version gate in aura (switch case, comparison or a profile\'s admitted release): behaviour '
              'chosen per release, not a value a restore image holds')
 
@@ -134,8 +150,13 @@ AURA_GATE = ('a version gate in aura (switch case, comparison or a profile\'s ad
 RULES = [
     ('GPU table model: allocation sizes, version words, secondary kind', 'linux',
      r'drivers/gpu/drm/asahi/.*\.rs$',
-     r'const (\w*(?:ALLOCATION_SIZES|VERSION_WORD|SECONDARY_KIND|INTERFACE_VERSION)\w*)\b',
+     r'const (\w*(?:ALLOCATION_SIZES|VERSION_WORD|SECONDARY_KIND|INTERFACE_VERSION)\w*)\b(?!: usize)',
      'COMPUTED', f'{OWNER}: add the build to gpu-fw-facts.json (kernelcache scan, no debug kit)', 'ipsw'),
+    ('GPU table model: InitData field offsets and sizes', 'linux',
+     r'drivers/gpu/drm/asahi/(?:g17/fw/m5/initdata|g18/fw/initdata|m5/initdata|g17/fw/initdata/v\w+)\.rs$',
+     r'^(?:pub\(crate\) )?const (\w+): usize = 0x',
+     'PLANNED', f'{OWNER}: struct stage on the table-model builders (field offsets inside the InitData '
+     'objects; the object sizes are already bound through the allocation tables)', 'ipsw'),
     ('GPU struct model: InitData layout version words', 'linux',
      r'drivers/gpu/drm/asahi/g16/fw/initdata\.rs$', r'^pub\(crate\) const (\w+): Layout = Layout \{',
      'COMPUTED', f"{OWNER}: add the GPU's root version word to gpu-fw-facts.json (struct model, kernelcache scan)",
@@ -152,6 +173,13 @@ RULES = [
      r'drivers/gpu/drm/asahi/(?:g14_v27_2(?:_abi|_render)?|gpu/v27_2)\.rs$',
      r'^\s*(?:pub\(crate\) )?const ([A-Z][A-Z0-9_]+): (?:usize|u64|u32|u16|u8) = 0x[0-9a-fA-F_]+;',
      'PLANNED', f'{OWNER}: struct stage on the 27.2 G14 kext (kernelcache), then bind these offsets', 'ipsw'),
+    # Decimal firmware-side values in the same files: ring and channel indices, ring geometry, command and stream
+    # opcodes, register-list and stamp layouts, aux P-state table layout and InitData controller words. Driver
+    # policy (timeouts, retries, quarantine limit, pool size, test-only constants) is left out on purpose.
+    ('GPU G14 27.2 runtime: firmware-side decimal values', 'linux',
+     r'drivers/gpu/drm/asahi/(?:g14_v27_2(?:_abi|_render)?|gpu/v27_2)\.rs$',
+     r'^\s*(?:pub\(crate\) )?const (COMPUTE|PRIORITY_GROUP|PRIORITY_ROW|RENDER_GROUP|TILER|FRAGMENT|EVENT_RING|LOG_RINGS|TRACE_RING|STATISTICS_RING|TRACE_RECORDS|RING_RECORDS|FILTER_STAGES|ALARM_ENABLE|GROW_REPLY|RENDER_STAMP_PAIR|COMPUTE_QUEUE_INDEX|EVENT_SLOTS|COMPUTE_COMMAND|START_COMPUTE|TIMESTAMP|FINISH_COMPUTE|WORD_OP_BYTES|REGISTER_LIST_ENTRIES|REGISTER_WRITE_BYTES|PARAMETERS_UNK_58|AUX_PSTATE_ROWS|AUX_PSTATE_LANES|AUX_PSTATE_TOP|AUX_PSTATE_CAP|AUX_PSTATE_FREQUENCY): (?:usize|u64|u32|u16|u8) = [0-9][0-9_]*;',
+     'PLANNED', f'{OWNER}: struct stage on the 27.2 G14 kext (kernelcache), then bind these values', 'ipsw'),
     ('GPU identity: qualified firmware builds', 'linux',
      r'drivers/gpu/drm/asahi/(hw/t\d{4}\.rs|g1\d/hw\.rs)$',
      r'"(?:Apple GFX )?(\d\d[A-Z]\d+\w* (?:for T\d{4}|G1\d[A-Z] \(|\()[^"]*)"',
@@ -162,15 +190,16 @@ RULES = [
      'firmware behaviour, from the image\'s start path', 'ipsw'),
     ('DCP / PMP firmware image UUIDs', 'linux',
      r'(include/linux/soc/apple/display\.h|drivers/soc/apple/display-gate\.c|drivers/gpu/drm/apple/.*\.[ch])$',
-     r'#define (\w*UUID\w*)\s+"',
+     r'(?:#define (\w*UUID\w*)\s+|\bchar (\w*uuid\w*)\[\] __initconst = )"',
      'COMPUTED', f'{OWNER}: identity stage emits the key; admitting it is a hardware-row call', 'ipsw'),
     ('DCP method tables', 'linux', r'drivers/gpu/drm/apple/[\w-]+\.(?:c|h|inc)$',
      r'static const struct dcp_method_entry (\w+)\[',
      'COMPUTED', f'{OWNER}: DCP stage on that release\'s kernelcache, then add the interface to dcp-fw-facts.json', 'ipsw'),
     ('DCP firmware interface versions', 'linux', r'drivers/gpu/drm/apple/version_utils\.h$',
      r'\b(DCP_FIRMWARE_V_\w+)\b\s*[,=]',
-     'CANNOT', 'a driver backend label: dcp_check_firmware_version() picks it in code per SoC and handoff; the '
-     'per-release facts behind it are the method tables dcp-fw-gen.py binds', 'none'),
+     'CANNOT', 'a driver backend label: dcp_check_firmware_version() picks it in code per SoC and handoff; '
+     'dcp-fw-gen.py --labels binds it once its backend has a method table bound to an interface of its release',
+     'none'),
     ('AVE firmware build keys', 'linux', r'drivers/media/platform/apple/ave/ave\.h$',
      r'#define (AVE_FW_TEXT_CRC_\w+)\b',
      'COMPUTED', f'{OWNER}: add the build to ave-fw-facts.json', 'ipsw'),
@@ -191,8 +220,8 @@ RULES = [
      'COMPUTED', f'{OWNER}: add the release to isp-fw-facts.json (its camera driver\'s set-file-load size)', 'ipsw'),
     ('GPU firmware 27.2 register tables', 'linux', r'drivers/gpu/drm/asahi/hw/t\w+\.rs$',
      r'const (REGISTERS_V27_2\w*): &\[RegisterV27_2\]',
-     'COMPUTED', f'{OWNER}: SGX-relative slots bound by gpu-regslot-check.py; the SoC windows (Physical) '
-     'are still hand-placed (physical-slot stage next)', 'ipsw'),
+     'COMPUTED', f'{OWNER}: SGX-relative, physical and host-placed SGX slots bound by '
+     'gpu-regslot-check.py; slot 0 on G13G/G14G and the active MCC set come from the ADT at boot (live)', 'ipsw'),
     ('PMP SRAM keep windows', 'linux', r'drivers/soc/apple/pmp\.rs$',
      r'(sram_backup)\s*:',
      'COMPUTED', f'{OWNER}: pmp stage (__DATA window per image); generator not written', 'ipsw'),
@@ -399,9 +428,21 @@ def scan(roots):
                 st, note, inp = 'CANNOT', f'iBoot string read on a running Mac: {AURA_NO_IMAGE[sym]}', 'live'
             rows.append({'area': area, 'repo': which, 'path': path, 'symbol': sym, 'lines': lines,
                          'status': st, 'input': inp, 'note': note})
+    fold_gates(rows)
     if 'linux' in listing:
         rows += image_rows()
     return rows
+
+
+def fold_gates(rows):
+    """An aura version gate names a release of src/firmware.c. The gate stays CANNOT (behaviour, no
+    generator checks it); its note adds the status of the release it names, so a reader sees whether
+    that release is generated. A gate on a release with no definition row keeps its plain reason."""
+    defs = {r['symbol']: r for r in rows if r['area'] == AURA_OS_AREA and r['path'] == 'src/firmware.c'}
+    for r in rows:
+        d = defs.get(r['symbol']) if r['note'] == AURA_GATE else None
+        if d is not None:
+            r['note'] = f"{AURA_GATE_FOLD} {d['status']} at src/firmware.c:{d['lines'][0]}"
 
 
 def render(rows, refs):
@@ -443,7 +484,7 @@ def render(rows, refs):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--aura', type=Path, help='an aura checkout (adds the aura rows)')
-    ap.add_argument('--out', type=Path)
+    ap.add_argument('--out', type=Path, help='write the inventory here instead of printing it')
     a = ap.parse_args()
     roots = {'linux': ROOT, 'aura': a.aura}
     refs = {k: subprocess.run(['git', '-C', str(v), 'rev-parse', '--short=12', 'HEAD'],
