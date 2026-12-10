@@ -4027,8 +4027,12 @@ impl Backend {
                 (super::dependency::Frontier::new(), KVec::new(), KVec::new(), 0)
             };
         if let Some(render_frontier) = render_frontier {
+            // `resolve_direct_sources()` inserts firmware render input sources with their
+            // publication sequence (`> 0`). Use modular kick-timestamp order here so a newer
+            // same-queue render prefix on the same render QID supersedes an earlier firmware
+            // input source instead of being dropped behind `0 <= published`.
             for dep in render_frontier.as_slice() {
-                if direct_frontier.insert(0, *dep).is_err() {
+                if direct_frontier.insert_kick_order(*dep).is_err() {
                     return None;
                 }
             }
