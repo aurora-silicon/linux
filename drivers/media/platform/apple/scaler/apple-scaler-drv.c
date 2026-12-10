@@ -18,6 +18,7 @@
  * mirrors (V4L2_CID_ROTATE, _HFLIP, _VFLIP: the mirrors apply to the
  * rotated picture).
  */
+#include <kunit/static_stub.h>
 #include <kunit/visibility.h>
 #include <linux/crc32.h>
 #include <linux/delay.h>
@@ -196,10 +197,13 @@ static int asc_hw_init(struct apple_scaler *asc)
  * it afterwards; otherwise the reset wipes the live TTBRs behind apple-dart's
  * back and the next autosuspend saves zeros until reboot.
  */
-static int asc_reset_engine(struct apple_scaler *asc)
+VISIBLE_IF_KUNIT int asc_reset_engine(struct apple_scaler *asc)
 {
-	int ret = asc_hw_init(asc);
+	int ret;
 	int rst_ret, dart_ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(asc_reset_engine, asc);
+	ret = asc_hw_init(asc);
 
 	if (!ret || !asc->rst || !asc->dart)
 		return ret;
@@ -225,14 +229,19 @@ static int asc_reset_engine(struct apple_scaler *asc)
 
 	return asc_hw_init(asc);
 }
+EXPORT_SYMBOL_IF_KUNIT(asc_reset_engine);
 
-static void asc_complete(struct apple_scaler *asc, struct apple_scaler_ctx *ctx, int err,
-			 bool powered_off)
+VISIBLE_IF_KUNIT void asc_complete(struct apple_scaler *asc, struct apple_scaler_ctx *ctx, int err,
+				   bool powered_off)
 {
-	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
-	enum vb2_buffer_state state = err ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE;
+	struct v4l2_m2m_ctx *m2m;
+	enum vb2_buffer_state state;
 	struct vb2_v4l2_buffer *src, *dst;
 	unsigned int i;
+
+	KUNIT_STATIC_STUB_REDIRECT(asc_complete, asc, ctx, err, powered_off);
+	m2m = ctx->fh.m2m_ctx;
+	state = err ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE;
 
 	src = v4l2_m2m_src_buf_remove(m2m);
 	dst = v4l2_m2m_dst_buf_remove(m2m);
@@ -249,6 +258,21 @@ static void asc_complete(struct apple_scaler *asc, struct apple_scaler_ctx *ctx,
 		pm_runtime_put_autosuspend(asc->dev);
 	v4l2_m2m_job_finish(asc->m2m_dev, m2m);
 }
+EXPORT_SYMBOL_IF_KUNIT(asc_complete);
+
+VISIBLE_IF_KUNIT void asc_disable_irq(struct apple_scaler *asc)
+{
+	KUNIT_STATIC_STUB_REDIRECT(asc_disable_irq, asc);
+	disable_irq(asc->irq);
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_disable_irq);
+
+VISIBLE_IF_KUNIT void asc_enable_irq(struct apple_scaler *asc)
+{
+	KUNIT_STATIC_STUB_REDIRECT(asc_enable_irq, asc);
+	enable_irq(asc->irq);
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_enable_irq);
 
 static void asc_finish(struct apple_scaler *asc, struct apple_scaler_ctx *ctx, int err)
 {
@@ -258,22 +282,20 @@ static void asc_finish(struct apple_scaler *asc, struct apple_scaler_ctx *ctx, i
 /*
  * A failed or timed-out job can leave the engine running on the job's
  * buffers, and its error leaves the interrupt line asserted until the
- * engine is reset. Mask the interrupt and reset the engine, and hand the
- * buffers back only once it is idle with no status left. If no reset stops
- * it, power it off first. Called with the interrupt line disabled.
+ * engine is reset. Mask the interrupt and reset the engine so it is idle
+ * with no status left; if no reset stops it, power it off. Called with the
+ * interrupt line disabled. Returns true if the engine was powered off.
  */
-static void asc_abort(struct apple_scaler *asc, struct apple_scaler_ctx *ctx, int err)
+static bool asc_abort(struct apple_scaler *asc)
 {
-	bool powered_off = false;
-
 	asc_write(asc, ASC_IRQ_ENABLE, 0);
 	if (asc_reset_engine(asc)) {
 		dev_err(asc->dev, "engine does not stop after a failed job, powering it off\n");
 		asc->need_init = true;
-		powered_off = true;
 		pm_runtime_put_sync_suspend(asc->dev);
+		return true;
 	}
-	asc_complete(asc, ctx, err, powered_off);
+	return false;
 }
 
 /*
@@ -315,9 +337,16 @@ static irqreturn_t asc_irq(int irq, void *data)
 	spin_unlock_irqrestore(&asc->hw_lock, flags);
 	pm_runtime_put_noidle(asc->dev);
 
-	cancel_delayed_work(&asc->watchdog);
+	/*
+	 * Deadlock-free with asc_watchdog()'s disable_irq(): we only reach
+	 * here after claiming asc->active under hw_lock and before
+	 * v4l2_m2m_job_finish() can start the next job, so any concurrent
+	 * asc_watchdog() sees asc->active == NULL and returns without
+	 * calling disable_irq().
+	 */
+	cancel_delayed_work_sync(&asc->watchdog);
 	if (err)
-		asc_abort(asc, ctx, err);
+		asc_complete(asc, ctx, err, asc_abort(asc));
 	else
 		asc_finish(asc, ctx, 0);
 	return IRQ_HANDLED;
@@ -328,6 +357,7 @@ static void asc_watchdog(struct work_struct *work)
 	struct apple_scaler *asc = container_of(work, struct apple_scaler, watchdog.work);
 	struct apple_scaler_ctx *ctx;
 	unsigned long flags;
+	bool powered_off;
 
 	spin_lock_irqsave(&asc->hw_lock, flags);
 	ctx = asc->active;
@@ -339,10 +369,21 @@ static void asc_watchdog(struct work_struct *work)
 		return;
 	dev_err(asc->dev, "job timed out (running %#x)\n", asc_read(asc, ASC_IS_RUNNING));
 	/* Let an interrupt handler already running finish before the reset. */
-	disable_irq(asc->irq);
-	asc_abort(asc, ctx, -ETIMEDOUT);
-	enable_irq(asc->irq);
+	asc_disable_irq(asc);
+	powered_off = asc_abort(asc);
+	asc_enable_irq(asc);
+	asc_complete(asc, ctx, -ETIMEDOUT, powered_off);
 }
+
+VISIBLE_IF_KUNIT void asc_submit_regs(struct apple_scaler *asc, int n)
+{
+	KUNIT_STATIC_STUB_REDIRECT(asc_submit_regs, asc, n);
+	/* Buffers must be visible to the engine before START, the last write. */
+	dma_wmb();
+	for (int i = 0; i < n; i++)
+		writel(asc->writes[i].val, asc->regs + asc->writes[i].off);
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_submit_regs);
 
 static void asc_image(struct asc_image *img, const struct v4l2_pix_format_mplane *pix,
 		      struct vb2_buffer *vb)
@@ -448,12 +489,14 @@ static void asc_device_run(void *priv)
 		}
 	}
 	asc->active = ctx;
-	/* Buffers must be visible to the engine before START, the last write. */
-	dma_wmb();
-	for (int i = 0; i < n; i++)
-		writel(asc->writes[i].val, asc->regs + asc->writes[i].off);
+	/*
+	 * Arm the watchdog before START under hw_lock so a fast completion
+	 * cannot cancel before arming and leave an orphaned timer behind.
+	 */
+	mod_delayed_work(system_percpu_wq, &asc->watchdog,
+			 msecs_to_jiffies(ASC_JOB_TIMEOUT_MS));
+	asc_submit_regs(asc, n);
 	spin_unlock_irqrestore(&asc->hw_lock, flags);
-	schedule_delayed_work(&asc->watchdog, msecs_to_jiffies(ASC_JOB_TIMEOUT_MS));
 }
 
 static const struct v4l2_m2m_ops asc_m2m_ops = {
@@ -1144,6 +1187,7 @@ static int asc_suspend(struct device *dev)
 	/* MSR23: the core loses its state; asc_resume() restarts it. */
 	if (asc->m2m_dev)
 		v4l2_m2m_suspend(asc->m2m_dev);
+	cancel_delayed_work_sync(&asc->watchdog);
 	if (asc->perf_dev) {
 		if (asc->msr)
 			msr23_flush_work(asc->msr);
@@ -2482,6 +2526,128 @@ static void asc_remove(struct platform_device *pdev)
 
 	video_unregister_device(&asc->vdev);
 }
+
+#if IS_ENABLED(CONFIG_KUNIT)
+static const struct apple_scaler_variant asc_kunit_mmio_variant = {
+	.hw_version = 12,
+	.num_reg = 3,
+};
+
+static const struct apple_scaler_variant asc_kunit_fw_variant = {
+	.hw_version = 23,
+	.num_reg = 10,
+	.msr20 = true,
+	.fw_fronted = true,
+};
+
+struct apple_scaler *asc_kunit_alloc_dev(struct device *dev,
+					 struct v4l2_m2m_dev *m2m_dev,
+					 bool fw_fronted, void __iomem *regs,
+					 resource_size_t regs_size)
+{
+	struct apple_scaler *asc;
+
+	asc = kzalloc_obj(*asc);
+	if (!asc)
+		return NULL;
+	asc->dev = dev;
+	asc->variant = fw_fronted ? &asc_kunit_fw_variant : &asc_kunit_mmio_variant;
+	asc->m2m_dev = m2m_dev;
+	asc->regs = regs;
+	asc->regs_size = regs_size;
+	asc->irq = fw_fronted ? 0 : 42;
+	mutex_init(&asc->lock);
+	spin_lock_init(&asc->hw_lock);
+	INIT_DELAYED_WORK(&asc->watchdog, asc_watchdog);
+	dev_set_drvdata(dev, asc);
+	return asc;
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_alloc_dev);
+
+void asc_kunit_free_dev(struct apple_scaler *asc)
+{
+	cancel_delayed_work_sync(&asc->watchdog);
+	if (asc->dev)
+		dev_set_drvdata(asc->dev, NULL);
+	kfree(asc);
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_free_dev);
+
+struct apple_scaler_ctx *asc_kunit_alloc_ctx(struct apple_scaler *asc,
+					     struct v4l2_m2m_ctx *m2m_ctx)
+{
+	struct apple_scaler_ctx *ctx;
+
+	ctx = devm_kzalloc(asc->dev, sizeof(*ctx), GFP_KERNEL);
+	if (!ctx)
+		return NULL;
+	ctx->asc = asc;
+	ctx->fh.m2m_ctx = m2m_ctx;
+	ctx->src.width = 640;
+	ctx->src.height = 480;
+	ctx->src.pixelformat = V4L2_PIX_FMT_ARGB32;
+	asc_fill(asc, &ctx->src, NULL, V4L2_PIX_FMT_ARGB32);
+	ctx->dst.width = 640;
+	ctx->dst.height = 480;
+	ctx->dst.pixelformat = V4L2_PIX_FMT_ARGB32;
+	asc_fill(asc, &ctx->dst, &ctx->src, V4L2_PIX_FMT_ARGB32);
+	return ctx;
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_alloc_ctx);
+
+void asc_kunit_set_active(struct apple_scaler *asc, struct apple_scaler_ctx *ctx)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&asc->hw_lock, flags);
+	asc->active = ctx;
+	spin_unlock_irqrestore(&asc->hw_lock, flags);
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_set_active);
+
+struct apple_scaler_ctx *asc_kunit_get_active(struct apple_scaler *asc)
+{
+	struct apple_scaler_ctx *ctx;
+	unsigned long flags;
+
+	spin_lock_irqsave(&asc->hw_lock, flags);
+	ctx = asc->active;
+	spin_unlock_irqrestore(&asc->hw_lock, flags);
+	return ctx;
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_get_active);
+
+struct apple_scaler_ctx *asc_kunit_active_unlocked(struct apple_scaler *asc)
+{
+	return READ_ONCE(asc->active);
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_active_unlocked);
+
+struct delayed_work *asc_kunit_watchdog(struct apple_scaler *asc)
+{
+	return &asc->watchdog;
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_watchdog);
+
+void asc_kunit_device_run(struct apple_scaler_ctx *ctx)
+{
+	asc_device_run(ctx);
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_device_run);
+
+irqreturn_t asc_kunit_irq(struct apple_scaler *asc)
+{
+	return asc_irq(asc->irq, asc);
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_irq);
+
+void asc_kunit_run_watchdog(struct apple_scaler *asc)
+{
+	cancel_delayed_work_sync(&asc->watchdog);
+	asc_watchdog(&asc->watchdog.work);
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_run_watchdog);
+#endif
 
 /* M1: one engine with no PIODMA-side register range and 32-bit DMA address slots. */
 static const struct apple_scaler_variant apple_scaler_t8103 = {

@@ -190,9 +190,38 @@ s16 asc_filter_coef(const struct asc_filter *f, unsigned int taps, unsigned int 
 		    unsigned int slot);
 
 #if IS_ENABLED(CONFIG_KUNIT)
+#include <linux/irqreturn.h>
+
+struct apple_scaler;
+struct apple_scaler_ctx;
+struct delayed_work;
+struct device;
+struct v4l2_m2m_ctx;
+struct v4l2_m2m_dev;
+
 int asc_fill_fmt_kunit(struct v4l2_pix_format_mplane *pix,
 		       const struct v4l2_pix_format_mplane *ref,
 		       u32 default_fourcc, bool fw_fronted);
+int asc_reset_engine(struct apple_scaler *asc);
+void asc_complete(struct apple_scaler *asc, struct apple_scaler_ctx *ctx, int err,
+		  bool powered_off);
+void asc_disable_irq(struct apple_scaler *asc);
+void asc_enable_irq(struct apple_scaler *asc);
+void asc_submit_regs(struct apple_scaler *asc, int n);
+struct apple_scaler *asc_kunit_alloc_dev(struct device *dev,
+					 struct v4l2_m2m_dev *m2m_dev,
+					 bool fw_fronted, void __iomem *regs,
+					 resource_size_t regs_size);
+void asc_kunit_free_dev(struct apple_scaler *asc);
+struct apple_scaler_ctx *asc_kunit_alloc_ctx(struct apple_scaler *asc,
+					     struct v4l2_m2m_ctx *m2m_ctx);
+void asc_kunit_set_active(struct apple_scaler *asc, struct apple_scaler_ctx *ctx);
+struct apple_scaler_ctx *asc_kunit_get_active(struct apple_scaler *asc);
+struct apple_scaler_ctx *asc_kunit_active_unlocked(struct apple_scaler *asc);
+struct delayed_work *asc_kunit_watchdog(struct apple_scaler *asc);
+void asc_kunit_device_run(struct apple_scaler_ctx *ctx);
+irqreturn_t asc_kunit_irq(struct apple_scaler *asc);
+void asc_kunit_run_watchdog(struct apple_scaler *asc);
 #endif
 
 #endif /* APPLE_SCALER_HW_H */
