@@ -1800,6 +1800,8 @@ pub(crate) struct SksmComputeGraph {
     last_target_stamp: u32,
     submitted: u64,
     wn_next: u32,
+    /// Since when (ns) a command has waited for a WorkNode (`claim_sksm_wn`).
+    wn_since: Option<u64>,
     m5_installed: bool,
     /// The item producer an M5 install was published up to, the reset generation it was
     /// published in and when (ns, `shim::timer_ns`), until firmware consumed it
@@ -2158,7 +2160,7 @@ pub(crate) fn sksm_item_consumed(prod: u32, done: u32, end: u32) -> bool {
     unconsumed <= following
 }
 
-/// A `WorkNode` index claimed in its VM for one kick (`alloc_sksm_wn`), before the kick gate. It
+/// A `WorkNode` index claimed in its VM for one kick (`claim_sksm_wn`), before the kick gate. It
 /// goes back on drop unless the kick, having committed its stamp, records it in its graph (`keep`).
 struct WnClaim<'a> {
     vm: &'a Vm,
@@ -2321,35 +2323,80 @@ impl<'a> WnTurn<'a> {
     }
 }
 
+/// What a command waits on for a WorkNode when none is free (`claim_sksm_wn`): the fence of the
+/// holder nearest done, while it is pending; else the next firmware event pass, while the nodes
+/// are held by kicks still preparing, or firmware's count of a finished one is due.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum WnWaitOn {
+    Holder,
+    NextPass,
+}
+
+pub(crate) const fn wn_wait_on(holder_signalled: Option<bool>) -> WnWaitOn {
+    match holder_signalled {
+        Some(false) => WnWaitOn::Holder,
+        _ => WnWaitOn::NextPass,
+    }
+}
+
+/// What a WorkNode claim left (`claim_sksm_wn`).
+enum WnClaimed<'a> {
+    Claimed(WnClaim<'a>),
+    /// None free: the command waits for this (`wn_wait_on`); without one (no memory), shortly.
+    Busy(Option<Fence>),
+}
+
 /// Claim the next SKSM `WorkNode` word no queue of `vm`'s address space holds
-/// (`Vm::claim_sksm_wn`). Every WorkNode held means as many commands of the VM in flight: wait
-/// for the one nearest done, on its fence (EAGAIN past `wait_ms`, as an in-fence), or briefly
-/// while the nodes are held by kicks still preparing or firmware's count of one is due.
-fn alloc_sksm_wn<'a>(
+/// (`Vm::claim_sksm_wn`). Every WorkNode held means as many commands of the VM in flight: the
+/// command waits, holding nothing, as stock's publication waits for a free work state on its
+/// availability domain (`acquire_detailed`, g17/runtime.rs:4280-4292). A KICK (`from_kick`)
+/// never waits: it keeps the command, and the rest of the KICK, for the backlog worker on what
+/// to wait for (`wn_wait_on`); the worker requeues it on that. The bound stays `wait_ms` from
+/// the first try (`since`), EAGAIN then, retried, as the wait in the KICK returned.
+fn claim_sksm_wn<'a>(
     fw: &Firmware,
     vm: &'a Vm,
     wn_next: &mut u32,
+    since: &mut Option<u64>,
+    from_kick: bool,
     wait_ms: u32,
-) -> Result<WnClaim<'a>> {
-    for _ in 0..5000u32 {
+) -> Result<WnClaimed<'a>> {
+    loop {
+        /* Sampled before the claim: a pass after it wakes the wait below. */
+        let seen = fw.progress_observe();
         if let Some((idx, word)) = vm.claim_sksm_wn(wn_next) {
-            return Ok(WnClaim { vm, idx, word });
+            *since = None;
+            return Ok(WnClaimed::Claimed(WnClaim { vm, idx, word }));
         }
         if !fw.is_healthy() {
             return Err(EIO);
         }
-        match vm.sksm_wn_holder_fence() {
-            Some(f) => shim::fence_wait(f.raw(), wait_ms)?,
-            None => {
-                /* A killed client leaves at once, as from the fence wait (interruptible). */
-                if shim::cond_resched_or_fatal() {
-                    return Err(EINTR);
-                }
-                fsleep(Delta::from_micros(50));
+        let now = shim::timer_ns();
+        let start = *since.get_or_insert(now);
+        let waited = now.saturating_sub(start);
+        let limit = u64::from(wait_ms) * 1_000_000;
+        if consume_wait(false, from_kick, waited, limit) == ConsumeWait::TimedOut {
+            /* The next try counts from here. */
+            *since = Some(now);
+            return Err(EAGAIN);
+        }
+        let holder = vm.sksm_wn_holder_fence();
+        if let (WnWaitOn::Holder, Some(f)) = (
+            wn_wait_on(holder.as_ref().map(|f| shim::fence_is_signaled(f.raw()))),
+            holder.as_ref(),
+        ) {
+            return Ok(WnClaimed::Busy(Some(f.clone())));
+        }
+        match fw.progress_wait(seen, install_slice_ns(waited, limit)) {
+            /* A pass ran since the claim: try again now. */
+            Ok(None) => continue,
+            Ok(Some(f)) => {
+                fw.request_event_pass();
+                return Ok(WnClaimed::Busy(Some(f)));
             }
+            Err(_) => return Ok(WnClaimed::Busy(None)),
         }
     }
-    Err(ETIMEDOUT)
 }
 
 /// Initialize a retired SKSM `WorkNode` (`0xc8` bytes only — leaving the firmware-owned
@@ -2898,6 +2945,7 @@ impl SksmComputeGraph {
             last_target_stamp: 0,
             submitted: 0,
             wn_next: 0x40,
+            wn_since: None,
             m5_installed: false,
             m5_install_end: None,
             consume_since: None,
@@ -3247,6 +3295,8 @@ pub(crate) struct SksmRenderGraph {
     last_target_stamp: u32,
     submitted: u64,
     wn_next: u32,
+    /// Since when (ns) a command has waited for a WorkNode (`claim_sksm_wn`).
+    wn_since: Option<u64>,
     /// The graph's firmware object ID, the predecessor of each of its renders' IDs
     /// (`cmd::render_object_ids`).
     obj_pred: u32,
@@ -4362,6 +4412,7 @@ impl SksmRenderGraph {
                 last_target_stamp: 0,
                 submitted: 0,
                 wn_next: 0x40,
+                wn_since: None,
                 obj_pred,
                 cluster_affinity: 0,
                 m5_installed: false,
@@ -6603,12 +6654,21 @@ impl Queue {
                                 == 0;
                             wn_share = compute_wn[comp_ch].take_share(prep_rgen, query_access);
                             if wn_share.is_none() {
-                                wn = Some(alloc_sksm_wn(
+                                match claim_sksm_wn(
                                     &self.fw,
                                     &self.vm,
                                     &mut sc.wn_next,
+                                    &mut sc.wn_since,
+                                    ring_prod.is_some(),
                                     wait_ms,
-                                )?);
+                                )? {
+                                    WnClaimed::Claimed(c) => wn = Some(c),
+                                    WnClaimed::Busy(next) => {
+                                        /* Kept for the backlog worker, or requeued by it. */
+                                        blocked = Some((ci, tmp_cons, next));
+                                        return Err(EAGAIN);
+                                    }
+                                }
                             }
                             room = Some(self.fw.reserve_room(
                                 SubmitRing::Sksm(usize::from(self.policy.prio) * 3 + 2),
@@ -6659,12 +6719,21 @@ impl Queue {
                             }
                             wn_share = render_wn[rend_pair].take_share(prep_rgen, false);
                             if wn_share.is_none() {
-                                wn = Some(alloc_sksm_wn(
+                                match claim_sksm_wn(
                                     &self.fw,
                                     &self.vm,
                                     &mut sr.wn_next,
+                                    &mut sr.wn_since,
+                                    ring_prod.is_some(),
                                     wait_ms,
-                                )?);
+                                )? {
+                                    WnClaimed::Claimed(c) => wn = Some(c),
+                                    WnClaimed::Busy(next) => {
+                                        /* Kept for the backlog worker, or requeued by it. */
+                                        blocked = Some((ci, tmp_cons, next));
+                                        return Err(EAGAIN);
+                                    }
+                                }
                             }
                             let ring = usize::from(self.policy.prio) * 3;
                             if sr.is_m5 {

@@ -4310,6 +4310,25 @@ mod tests {
         slot.abort_all(ECANCELED);
     }
 
+    /// SKSM: with every WorkNode of the VM held, a KICK keeps the command for the backlog worker
+    /// instead of waiting, as stock's publication waits for a free work state, holding nothing
+    /// (g17/runtime.rs:4280-4292). It waits on the holder nearest done while that is pending,
+    /// else on the next event pass; the worker's bound stays `wait_ms`.
+    #[test]
+    fn test_sksm_wn_claim_on_worker() {
+        use queue::{consume_wait as wait, wn_wait_on as on, ConsumeWait as W, WnWaitOn};
+        /* What to wait on: the holder while it is pending, else the next event pass. */
+        assert_eq!(on(Some(false)), WnWaitOn::Holder);
+        assert_eq!(on(Some(true)), WnWaitOn::NextPass);
+        assert_eq!(on(None), WnWaitOn::NextPass);
+        /* None free: a KICK keeps the command; the worker waits up to the bound. */
+        const B: u64 = 2_000_000_000;
+        assert_eq!(wait(false, true, 0, B), W::KeepForWorker);
+        assert_eq!(wait(false, true, B, B), W::KeepForWorker);
+        assert_eq!(wait(false, false, B - 1, B), W::RetryLater);
+        assert_eq!(wait(false, false, B, B), W::TimedOut);
+    }
+
     /// The backlog worker builds a queue's graphs without holding its lock: a second KICK during
     /// a build takes the lock at once, as stock's submit never waits for its publication worker
     /// (g17/runtime.rs:4838-4896). What was built is put in place under the lock, or handed back
