@@ -7,6 +7,7 @@
  */
 
 #include <linux/atomic.h>
+#include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/dma-fence.h>
@@ -121,8 +122,11 @@ void aurora_shim_out_resolve(struct dma_fence *fence,
 struct dma_fence *aurora_shim_out_arm(void *prealloc,
 				      struct dma_fence *const *in, u32 count,
 				      int error);
-void *aurora_shim_backlog_alloc(void (*fn)(void *), void *ctx);
+void *aurora_shim_backlog_wq_alloc(void);
+void aurora_shim_backlog_wq_free(void *wq);
+void *aurora_shim_backlog_alloc(void (*fn)(void *), void *ctx, void *wq);
 void aurora_shim_backlog_kick(void *backlog);
+int aurora_shim_backlog_selftest(int *cpus, int *nice, int *online);
 bool aurora_shim_backlog_arm(void *backlog, struct dma_fence *fence);
 void aurora_shim_backlog_stop(void *backlog);
 void aurora_shim_backlog_free(void *backlog);
@@ -1238,13 +1242,33 @@ struct dma_fence *aurora_shim_out_arm(void *prealloc,
 
 /*
  * A queue's deferred publication (queue.rs `Deferred`): a work item on the
- * high-priority workqueue, and one callback on the fence its oldest deferred
+ * device's backlog workqueue, and one callback on the fence its oldest deferred
  * kick waits for, which queues it. Stock's submission worker works the same
  * way, with one callback on its head job's first dependency that has not
  * signalled (asahi_g17_rt_sub_arm_cb, g17/rt_events.c:273-360).
+ *
+ * The workqueue is unbound and high-priority: its worker runs where the
+ * scheduler places it, not bound to the CPU that queued the work, as stock's
+ * publication worker is a kthread worker bound to no CPU at a real-time
+ * priority (kthread_create_worker(0, ...), sched_set_fifo_low,
+ * g17/rt_events.c:87-93, 324-329). On the per-CPU high-priority workqueue a
+ * KICK that kept its work woke a worker on its own CPU, which preempted it and
+ * built the queue's graph before the ioctl returned.
  */
+void *aurora_shim_backlog_wq_alloc(void)
+{
+	return alloc_workqueue("aurora_backlog", WQ_UNBOUND | WQ_HIGHPRI, 0);
+}
+
+void aurora_shim_backlog_wq_free(void *wq)
+{
+	if (wq)
+		destroy_workqueue(wq);
+}
+
 struct aurora_backlog {
 	struct work_struct work;
+	struct workqueue_struct *wq;
 	struct dma_fence_cb cb;
 	/* The fence the callback was added to, with a reference; NULL for none. */
 	struct dma_fence *fence;
@@ -1265,15 +1289,17 @@ static void aurora_backlog_cb(struct dma_fence *fence, struct dma_fence_cb *cb)
 	struct aurora_backlog *b = container_of(cb, struct aurora_backlog, cb);
 
 	atomic_set_release(&b->fired, 1);
-	queue_work(system_highpri_wq, &b->work);
+	queue_work(b->wq, &b->work);
 }
 
-void *aurora_shim_backlog_alloc(void (*fn)(void *), void *ctx)
+/* @wq: the device's backlog workqueue (aurora_shim_backlog_wq_alloc). */
+void *aurora_shim_backlog_alloc(void (*fn)(void *), void *ctx, void *wq)
 {
 	struct aurora_backlog *b = kzalloc(sizeof(*b), GFP_KERNEL);
 
 	if (b) {
 		INIT_WORK(&b->work, aurora_backlog_work);
+		b->wq = wq;
 		b->fn = fn;
 		b->ctx = ctx;
 	}
@@ -1285,7 +1311,7 @@ void aurora_shim_backlog_kick(void *backlog)
 {
 	struct aurora_backlog *b = backlog;
 
-	queue_work(system_highpri_wq, &b->work);
+	queue_work(b->wq, &b->work);
 }
 
 /*
@@ -1339,6 +1365,54 @@ void aurora_shim_backlog_stop(void *backlog)
 void aurora_shim_backlog_free(void *backlog)
 {
 	kfree(backlog);
+}
+
+struct aurora_backlog_probe {
+	struct completion done;
+	int cpus;
+	int nice;
+};
+
+static void aurora_backlog_probe_fn(void *ctx)
+{
+	struct aurora_backlog_probe *p = ctx;
+
+	p->cpus = current->nr_cpus_allowed;
+	p->nice = task_nice(current);
+	complete(&p->done);
+}
+
+/*
+ * KUnit: run one backlog item on a fresh backlog workqueue and report the
+ * worker that ran it: the CPUs it may run on, its nice value, and the CPUs
+ * online. 0, or -ENOMEM / -ETIMEDOUT (1 s).
+ */
+int aurora_shim_backlog_selftest(int *cpus, int *nice, int *online)
+{
+	struct aurora_backlog_probe p = { .cpus = 0, .nice = 0 };
+	void *wq, *b;
+	int ret = 0;
+
+	init_completion(&p.done);
+	*online = num_online_cpus();
+	wq = aurora_shim_backlog_wq_alloc();
+	if (!wq)
+		return -ENOMEM;
+	b = aurora_shim_backlog_alloc(aurora_backlog_probe_fn, &p, wq);
+	if (!b) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	aurora_shim_backlog_kick(b);
+	if (!wait_for_completion_timeout(&p.done, msecs_to_jiffies(1000)))
+		ret = -ETIMEDOUT;
+	aurora_shim_backlog_stop(b);
+	aurora_shim_backlog_free(b);
+	*cpus = p.cpus;
+	*nice = p.nice;
+out:
+	aurora_shim_backlog_wq_free(wq);
+	return ret;
 }
 
 /*

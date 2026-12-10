@@ -150,10 +150,19 @@ extern "C" {
         count: u32,
         error: c_int,
     ) -> *mut bindings::dma_fence;
+    fn aurora_shim_backlog_wq_alloc() -> *mut c_void;
+    fn aurora_shim_backlog_wq_free(wq: *mut c_void);
     fn aurora_shim_backlog_alloc(
         fn_cb: unsafe extern "C" fn(*mut c_void),
         ctx: *mut c_void,
+        wq: *mut c_void,
     ) -> *mut c_void;
+    #[cfg(CONFIG_KUNIT = "y")]
+    fn aurora_shim_backlog_selftest(
+        cpus: *mut c_int,
+        nice: *mut c_int,
+        online: *mut c_int,
+    ) -> c_int;
     fn aurora_shim_backlog_kick(backlog: *mut c_void);
     fn aurora_shim_backlog_arm(backlog: *mut c_void, fence: *mut bindings::dma_fence) -> bool;
     fn aurora_shim_backlog_stop(backlog: *mut c_void);
@@ -855,9 +864,9 @@ pub(crate) fn fence_error(fence: *mut bindings::dma_fence) -> i32 {
     unsafe { (*fence).error }
 }
 
-/// A queue's deferred publication (`aurora_shim_backlog_alloc`): a high-priority work item that
-/// runs a function, and one fence callback that queues it. Dropping it stops both, waiting for a
-/// run in progress.
+/// A queue's deferred publication (`aurora_shim_backlog_alloc`): a work item on the device's
+/// backlog workqueue (`BacklogWq`) that runs a function, and one fence callback that queues it.
+/// Dropping it stops both, waiting for a run in progress.
 pub(crate) struct Backlog(core::ptr::NonNull<c_void>);
 
 // SAFETY: the C object synchronizes its work item and callback; arming is serialized by its user.
@@ -865,11 +874,58 @@ unsafe impl Send for Backlog {}
 // SAFETY: as for `Send`.
 unsafe impl Sync for Backlog {}
 
+/// The device's workqueue for queues' deferred publication (`aurora_shim_backlog_wq_alloc`):
+/// unbound and high-priority, so a worker runs where the scheduler places it rather than on the
+/// CPU of the KICK that queued its work, as stock's publication worker is bound to no CPU
+/// (g17/rt_events.c:87-93, 324-329).
+pub(crate) struct BacklogWq(core::ptr::NonNull<c_void>);
+
+// SAFETY: a workqueue is used from any task; `Drop` destroys it once nothing queues to it.
+unsafe impl Send for BacklogWq {}
+// SAFETY: as above; queueing is thread-safe.
+unsafe impl Sync for BacklogWq {}
+
+impl BacklogWq {
+    pub(crate) fn new() -> Result<Self> {
+        // SAFETY: allocates a workqueue `Drop` destroys.
+        core::ptr::NonNull::new(unsafe { aurora_shim_backlog_wq_alloc() })
+            .map(Self)
+            .ok_or(ENOMEM)
+    }
+}
+
+impl Drop for BacklogWq {
+    fn drop(&mut self) {
+        // SAFETY: every backlog on it was stopped first: each holds the device's firmware,
+        // which owns this workqueue.
+        unsafe { aurora_shim_backlog_wq_free(self.0.as_ptr()) }
+    }
+}
+
+/// KUnit: the worker one backlog item ran on, from a fresh backlog workqueue: `(CPUs it may
+/// run on, its nice value, CPUs online)`.
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) fn backlog_selftest() -> Result<(i32, i32, i32)> {
+    let (mut cpus, mut nice, mut online) = (0, 0, 0);
+    // SAFETY: the three out-pointers are valid for the call.
+    let ret = unsafe { aurora_shim_backlog_selftest(&mut cpus, &mut nice, &mut online) };
+    if ret < 0 {
+        return Err(Error::from_errno(ret));
+    }
+    Ok((cpus, nice, online))
+}
+
 impl Backlog {
-    /// Run `fn_cb(ctx)` from the work item. `None` when the allocation fails.
-    pub(crate) fn new(fn_cb: unsafe extern "C" fn(*mut c_void), ctx: *mut c_void) -> Option<Self> {
-        // SAFETY: the caller keeps `ctx` valid until `stop` returns.
-        core::ptr::NonNull::new(unsafe { aurora_shim_backlog_alloc(fn_cb, ctx) }).map(Self)
+    /// Run `fn_cb(ctx)` from the work item, queued on `wq`. `None` when the allocation fails.
+    pub(crate) fn new(
+        fn_cb: unsafe extern "C" fn(*mut c_void),
+        ctx: *mut c_void,
+        wq: &BacklogWq,
+    ) -> Option<Self> {
+        // SAFETY: the caller keeps `ctx` valid until `stop` returns, and `wq` outlives the
+        // backlog (the device's firmware owns it, and every queue holds the firmware).
+        core::ptr::NonNull::new(unsafe { aurora_shim_backlog_alloc(fn_cb, ctx, wq.0.as_ptr()) })
+            .map(Self)
     }
 
     /// Run the function soon.

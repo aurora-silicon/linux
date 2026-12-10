@@ -3472,6 +3472,22 @@ mod tests {
         assert!(!at_kick(true, false, false));
     }
 
+    /// A queue's deferred publication runs on an unbound high-priority worker: not bound to the
+    /// CPU of the KICK that kept the work, which it would preempt to build a graph before the
+    /// ioctl returns, as stock's publication worker is a kthread bound to no CPU at a real-time
+    /// priority (g17/rt_events.c:87-93, 324-329).
+    #[test]
+    fn test_backlog_worker_unbound() {
+        let r = shim::backlog_selftest();
+        assert!(r.is_ok());
+        let Ok((cpus, nice, online)) = r else { return };
+        /* Unbound: more than one CPU, where more than one is online. */
+        assert!(cpus > 1 || online == 1);
+        assert!(cpus >= 1);
+        /* High priority, as the per-CPU high-priority workqueue was. */
+        assert_eq!(nice, -20);
+    }
+
     /// What the backlog worker allocates for a file's kicks is charged to the memory cgroup the
     /// file was opened in, and the worker's own is back after (stock memacct.rs `charging`,
     /// `charging_restores_the_memory_cgroup`).

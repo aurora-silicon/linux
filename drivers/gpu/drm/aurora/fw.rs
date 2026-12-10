@@ -1919,6 +1919,9 @@ pub(crate) struct Firmware {
     quarantined_classic_render: Mutex<[Option<ClassicRenderQuarantine>; CLASSIC_RENDER_MAX_PAIRS]>,
     #[pin]
     classic_engine_track: Mutex<ClassicEngineTrack>,
+    /// Where queues' deferred publication runs (`shim::Backlog`): off the CPU of the KICK that
+    /// kept the work, as stock's publication worker (`shim::BacklogWq`).
+    pub(crate) backlog_wq: shim::BacklogWq,
     /// A18 Pro: renders with mesh shading run for one VM at a time (`admit_mesh`).
     #[pin]
     mesh_admission: Mutex<Admission<Job>>,
@@ -2008,6 +2011,7 @@ impl Firmware {
     ) -> Result<Arc<Self>> {
         let profile = abi::select_profile(spec, raw_dev);
         let pool = FwPool::new(raw_dev, spec, uat.clone())?;
+        let backlog_wq = shim::BacklogWq::new()?;
         let mbox_pri = if !spec.is_classic() {
             shim::mbox_get(raw_dev, 0)
         } else {
@@ -2133,6 +2137,7 @@ impl Firmware {
                 quarantined_classic_comp <- new_mutex!([const { None }; CLASSIC_COMP_MAX_PIPES]),
                 quarantined_classic_render <- new_mutex!([const { None }; CLASSIC_RENDER_MAX_PAIRS]),
                 classic_engine_track <- new_mutex!(ClassicEngineTrack::new()),
+                backlog_wq,
                 mesh_admission <- new_mutex!(Admission::new()),
                 mesh_busy: AtomicBool::new(false),
                 sksm_comp_graphs <- new_mutex!(IdlePool::new()),

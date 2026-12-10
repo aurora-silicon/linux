@@ -4715,8 +4715,12 @@ impl Queue {
             u32::MAX,
             Some(watch),
         );
-        let worker =
-            shim::Backlog::new(backlog_work, Arc::as_ptr(&q).cast_mut().cast()).ok_or(ENOMEM)?;
+        let worker = shim::Backlog::new(
+            backlog_work,
+            Arc::as_ptr(&q).cast_mut().cast(),
+            &q.fw.backlog_wq,
+        )
+        .ok_or(ENOMEM)?;
         q.inner.lock().worker = Some(worker);
         Ok(q)
     }
