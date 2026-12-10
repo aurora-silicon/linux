@@ -149,6 +149,24 @@ static void apple_wdt_enable_reconfig(struct apple_wdt *wdt)
 					 APPLE_WDT_RECONFIG_WD2);
 }
 
+/*
+ * Simple-reconfig: bits 5:4 of the routing word decide where a WD2 bark goes,
+ * and 01 is a cold reset. The firmware can leave them 00 (T8132 reads 0 at
+ * boot), and a bark then resets nothing, including one the sleep driver arms.
+ * Set 01 at probe and touch no other bit. Returns the word as it was.
+ */
+static u32 apple_wdt_route_reset(struct apple_wdt *wdt)
+{
+	u32 old = readl_relaxed(wdt->reconfig);
+	u32 val = (old & ~APPLE_WDT_RECONFIG_MASK) | APPLE_WDT_RECONFIG_WD2;
+
+	if (val != old) {
+		writel_relaxed(val, wdt->reconfig);
+		(void)readl(wdt->reconfig);
+	}
+	return old;
+}
+
 static void apple_wdt_deadline_disarm(struct apple_wdt *wdt)
 {
 	if (!wdt->deadline)
@@ -665,7 +683,7 @@ static int apple_wdt_probe(struct platform_device *pdev)
 		return ret;
 
 	if (wdt->reconfig) {
-		u32 wd1_ctrl, wd2_ctrl, deadline;
+		u32 wd1_ctrl, wd2_ctrl, deadline, route;
 		bool armed;
 
 		wd1_ctrl = readl_relaxed(wdt->regs + APPLE_WDT_WD1_CTRL);
@@ -723,9 +741,15 @@ static int apple_wdt_probe(struct platform_device *pdev)
 				set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
 				apple_wdt_wd2_arm(wdt, apple_wdt_timeout_ticks(wdt, s));
 			} else {
-				if (wd2_ctrl)
+				if (wd2_ctrl) {
 					writel_relaxed(APPLE_WDT_CTRL_IRQ_STATUS,
 						       wdt->regs + APPLE_WDT_WD2_CTRL);
+					(void)readl(wdt->regs + APPLE_WDT_WD2_CTRL);
+				}
+				route = apple_wdt_route_reset(wdt);
+				if ((route & APPLE_WDT_RECONFIG_MASK) != APPLE_WDT_RECONFIG_WD2)
+					dev_info(dev, "routed the WD2 bark to a cold reset (reconfig was %#x)\n",
+						 route);
 				apple_wdt_set_timeout(&wdt->wdd, wdt->wdd.timeout);
 			}
 		}
