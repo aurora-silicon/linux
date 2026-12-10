@@ -840,13 +840,17 @@ impl Payload<'_> {
         let attachment_rule = if m5 { AttachmentRule::Hint } else { AttachmentRule::Mapped };
         match self {
             Self::Render(cmd, _, attachments, ray_query, resources) => {
-                let flags = if m5 {
+                let mut flags = if m5 {
                     RENDER_FLAGS
-                } else if variant.render_stage_prefixes {
-                    RENDER_FLAGS & !(M5_RENDER_FLAGS & !STAGE_PREFIXES)
                 } else {
                     RENDER_FLAGS & !M5_RENDER_FLAGS
                 };
+                if variant.render_stage_prefixes {
+                    flags |= STAGE_PREFIXES;
+                }
+                if variant.whole_attachment_renders {
+                    flags |= WHOLE_ATTACHMENTS;
+                }
                 if cmd.flags & !flags != 0
                     || (!m5 && resources.is_some())
                     || !(1..=MAX_DIMENSION).contains(&cmd.width_px)
@@ -1357,5 +1361,37 @@ mod stream_tests {
         cmd.sample_size_B = 16;
         let payload = Payload::Render(&cmd, None, [&Attachments::EMPTY; 2], None, None);
         assert!(payload.validate(&window, &V25G83, &Mapped).is_ok());
+
+        // DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS: accepted on M5 and 32-core T6041 26B123 only;
+        // rejected on shared V26B123, T6040 (M4 Pro) 26B123, 40-core T6041 26B123, and older
+        // G17P variants.
+        let crate::g17::fw::variant::Firmware::Identified(t6041_builds) =
+            crate::hw::t6041::CONFIG.firmware
+        else {
+            panic!("T6041 must identify its loaded firmware");
+        };
+        let t6041_40c_26b123 = t6041_builds[3].variant;
+        let t6041_32c_26b123 = t6041_builds[4].variant;
+        let crate::g17::fw::variant::Firmware::Identified(t6040_builds) =
+            crate::hw::t6040::CONFIG.firmware
+        else {
+            panic!("T6040 must identify its loaded firmware");
+        };
+        let t6040_26b123 = t6040_builds
+            .iter()
+            .find(|b| b.os_version == [27, 2, 0])
+            .expect("T6040 must list a 26B123 build")
+            .variant;
+
+        cmd.flags = WHOLE_ATTACHMENTS;
+        let payload = Payload::Render(&cmd, None, [&Attachments::EMPTY; 2], None, None);
+        assert!(payload.validate(&window, &V26A428_M5, &Mapped).is_ok());
+        assert!(payload.validate(&window, t6041_32c_26b123, &Mapped).is_ok());
+        assert_eq!(payload.validate(&window, t6041_40c_26b123, &Mapped).err(), Some(EINVAL));
+        assert_eq!(payload.validate(&window, t6040_26b123, &Mapped).err(), Some(EINVAL));
+        assert_eq!(payload.validate(&window, &V26B123, &Mapped).err(), Some(EINVAL));
+        assert_eq!(payload.validate(&window, &V26A428, &Mapped).err(), Some(EINVAL));
+        assert_eq!(payload.validate(&window, &V25G83, &Mapped).err(), Some(EINVAL));
+        assert_eq!(payload.validate(&window, &V25F84, &Mapped).err(), Some(EINVAL));
     }
 }

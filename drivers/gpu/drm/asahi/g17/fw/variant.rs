@@ -81,6 +81,9 @@ pub(crate) struct Variant {
     /// narrower render and compute prefixes, the fragment kick on the whole ones. The M5
     /// command set accepts them in its own validation.
     pub(crate) render_stage_prefixes: bool,
+    /// Renders may carry DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS (host-side whole-attachment hazard
+    /// planning) on non-M5 variants; M5 accepts it through `m5_commands`.
+    pub(crate) whole_attachment_renders: bool,
     /// The firmware runs ray-traversal work (ray queries and intersection programs).
     pub(crate) ray_traversal: bool,
     /// Ray-traversal commands run for one client at a time, with other clients' compute
@@ -180,6 +183,7 @@ pub(crate) const V26A428: Variant = Variant {
     mcache: true,
     few_primitives: true,
     render_stage_prefixes: true,
+    whole_attachment_renders: false,
     ray_traversal: true,
     traversal_exclusion: true,
     render_ray_query: true,
@@ -225,6 +229,7 @@ pub(crate) const V25G83: Variant = Variant {
     // Tiling and fragment kicks wait on their own prefixes, as on the A18 Pro. Measured on the
     // M4 Max 25G83 build (ec3ced95) and on the M4 Pro (J616s).
     render_stage_prefixes: true,
+    whole_attachment_renders: false,
     ray_traversal: true,
     // Not measured on this firmware.
     traversal_exclusion: false,

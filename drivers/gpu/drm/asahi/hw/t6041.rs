@@ -217,6 +217,7 @@ pub(super) const BUILD_26B123_32CORE: fw::variant::Build = fw::variant::Build {
         tvb_normal_blocks: crate::g17::fw::buffer::NORMAL_MAX_BLOCKS_FOUR_CLUSTERS,
         max_tile_buffer: crate::g17::command::TILE_BUFFER_48K,
         multi_pair_render: true,
+        whole_attachment_renders: true,
         ..*BUILD_26B123.variant
     },
     ..BUILD_26B123
