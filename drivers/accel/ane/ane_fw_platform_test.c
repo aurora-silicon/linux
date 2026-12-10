@@ -306,6 +306,51 @@ static void ane_t6050_builds_test(struct kunit *test)
 }
 
 /*
+ * T8140: the 26.6.2 and 27.2 builds each admit their own preload layout and
+ * not the other's and share the engine description; 26.6.2 keeps its loaded
+ * TEXT pin, 27.2 has a code pin over two ordered TEXT sections.
+ */
+static void ane_t8140_builds_test(struct kunit *test)
+{
+	const struct ane_fw_platform *b26 = &ane_h17_platform, *b27 = b26->next_build;
+	const struct ane_fw_platform *builds[] = { b26, b27 };
+	u64 phys[] = { 0x100000000, 0x200000000 };
+	unsigned int i, j;
+
+	KUNIT_ASSERT_NOT_NULL(test, b27);
+	KUNIT_EXPECT_NULL(test, b27->next_build);
+	KUNIT_EXPECT_NOT_NULL(test, b26->text_pin);
+	KUNIT_EXPECT_NULL(test, b26->text_code_pin);
+	KUNIT_EXPECT_NULL(test, b27->text_pin);
+	KUNIT_ASSERT_NOT_NULL(test, b27->text_code_pin);
+	KUNIT_EXPECT_EQ(test, b27->preload_size[0], 0xbc000ULL);
+	KUNIT_EXPECT_EQ(test, b27->preload_size[1], 0x2b0000ULL);
+	KUNIT_EXPECT_EQ(test, b27->preload_dva[1], 0x100000bc000ULL);
+	KUNIT_EXPECT_LE(test, (u64)b27->text_env[0].offset + b27->text_env[0].size,
+			(u64)b27->text_env[1].offset);
+	KUNIT_EXPECT_LE(test, (u64)b27->text_env[1].offset + b27->text_env[1].size,
+			b27->preload_size[0]);
+	for (i = 0; i < ARRAY_SIZE(builds); i++) {
+		const struct ane_fw_platform *b = builds[i];
+
+		KUNIT_EXPECT_EQ(test, b->soc, 0x8140U);
+		KUNIT_EXPECT_EQ(test, b->ane_type, 0x200U);
+		KUNIT_EXPECT_EQ(test, b->owner, ANE_FW_OWNER_EXCLAVE);
+		KUNIT_EXPECT_EQ(test, b->irq_role, ANE_FW_IRQ_CHANNELS);
+		KUNIT_EXPECT_EQ(test, b->dart_revision, 0x203);
+		KUNIT_EXPECT_EQ(test, b->bridge_op_count, 0U);
+		KUNIT_EXPECT_NOT_NULL(test, b->build_name);
+		for (j = 0; j < ARRAY_SIZE(builds); j++)
+			KUNIT_EXPECT_EQ(test, ane_fw_preload_ranges_valid(builds[j], phys,
+									  b->preload_size,
+									  b->preload_dva),
+					i == j);
+	}
+	/* Without a hand-off in DT the SoC's own data stays selected. */
+	KUNIT_EXPECT_PTR_EQ(test, ane_fw_platform_build(NULL, b26), b26);
+}
+
+/*
  * T8142: both firmware builds carry the AXI2AF bridge register updates with
  * aligned offsets inside the engine window, disjoint clear/set masks, and
  * non-empty transitions; the T8140 platform stays untouched.
@@ -430,6 +475,7 @@ static struct kunit_case ane_fw_platform_cases[] = {
 	KUNIT_CASE(ane_t8132_platform_test),
 	KUNIT_CASE(ane_t8132_builds_test),
 	KUNIT_CASE(ane_t6050_builds_test),
+	KUNIT_CASE(ane_t8140_builds_test),
 	KUNIT_CASE(ane_t8142_bridge_ops_test),
 	KUNIT_CASE(ane_t8152_platform_test),
 #endif
