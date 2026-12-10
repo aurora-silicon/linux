@@ -4118,6 +4118,25 @@ mod tests {
         assert!(g17p.awaits_compute_record(hw(s3)));
         g17p.note_compute_record(0x9, 2000, 2000 + freq);
         assert!(!g17p.awaits_compute_record(hw(s3)));
+
+        /* A record that comes after its command retired still charges the busy time. */
+        let late_usage = kernel::sync::Arc::new(EngineTime::new(), GFP_KERNEL).unwrap();
+        g17p.set_usage(late_usage.clone());
+        let (_, s4) = g17p
+            .push_full(
+                &mut g17p.prepare(true).unwrap(),
+                None,
+                FwTimes::G17pCompute([0; 2]),
+            )
+            .unwrap();
+        g17p.set_kick(s4, 0x200_0000_000a);
+        assert_eq!(g17p.retire_hardirq(hw(s4), 1), 2);
+        assert_eq!(late_usage.ns(ENGINE_COMPUTE), 1_000_000_000);
+        g17p.note_compute_record(0xa, 2000 + 2 * freq, 2000 + 2 * freq + freq / 4);
+        assert_eq!(late_usage.ns(ENGINE_COMPUTE), 1_250_000_000);
+        /* Only once. */
+        g17p.note_compute_record(0xa, 2000 + 2 * freq, 2000 + 2 * freq + freq / 4);
+        assert_eq!(late_usage.ns(ENGINE_COMPUTE), 1_250_000_000);
     }
 
     /// Classic ticks as stock reads them: a compute's `[start, end]` 4-byte aligned in its work

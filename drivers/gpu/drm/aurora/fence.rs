@@ -473,7 +473,15 @@ struct StampSlotInner {
     covered: [u64; 3],
     /// The newest entry whose timestamps the host writes when it retires.
     host_ts_through: u64,
+    /// Kicks of SKSM compute commands that retired before their completion record was handed
+    /// over (`note_compute_record`), newest last: a record that arrives after its stamp still
+    /// charges the file's busy time.
+    late_kicks: [u64; LATE_KICKS],
+    late_next: usize,
 }
+
+/// SKSM compute commands remembered after retiring without their completion record.
+const LATE_KICKS: usize = 16;
 
 // SAFETY: `vm_status_ptr` points to a pinned shmem vmap detached under `SpinLockIrq` before drop;
 // `FwTimes` records stay mapped while their entries can retire.
@@ -553,6 +561,8 @@ impl StampSlot {
                 failed_unsettled: 0,
                 covered: [0; 3],
                 host_ts_through: 0,
+                late_kicks: [0; LATE_KICKS],
+                late_next: 0,
             }),
             settled_unfinished: AtomicU64::new(0),
             retired_mirror: AtomicU64::new(base_stamp),
@@ -770,7 +780,9 @@ impl StampSlot {
     }
 
     /// Give the pending SKSM compute command whose kick timestamp ends in the 40 bits `kick` the
-    /// `[start, end]` of its completion record. Runs in any context.
+    /// `[start, end]` of its completion record. A record of a command that already retired
+    /// without it (its stamp came first) still charges the file's busy time. Runs in any
+    /// context.
     pub(crate) fn note_compute_record(&self, kick: u64, start: u64, end: u64) {
         let mut g = self.inner.lock();
         let mut i = g.tail;
@@ -785,6 +797,16 @@ impl StampSlot {
                 return;
             }
             i = i.wrapping_add(1);
+        }
+        let inner = &mut *g;
+        if kick == 0 || start == 0 || end < start {
+            return;
+        }
+        if let Some(late) = inner.late_kicks.iter_mut().find(|k| **k == kick) {
+            *late = 0;
+            if let Some(usage) = inner.usage.as_ref() {
+                usage.charge(true, &[start, end, 0, 0], &mut inner.covered);
+            }
         }
     }
 
@@ -1139,6 +1161,17 @@ impl StampSlot {
                     if failed.is_none() {
                         usage.charge(is_compute, t, &mut inner.covered);
                     }
+                }
+                if failed.is_none()
+                    && inner.ring[idx].kick != 0
+                    && matches!(
+                        inner.ring[idx].fw_times,
+                        FwTimes::M5Compute([0, _]) | FwTimes::G17pCompute([0, _])
+                    )
+                {
+                    let at = inner.late_next % LATE_KICKS;
+                    inner.late_kicks[at] = inner.ring[idx].kick & 0xff_ffff_ffff;
+                    inner.late_next = inner.late_next.wrapping_add(1);
                 }
                 if let Some(ts_list) = g.ring[idx].timestamps.take() {
                     if failed.is_none() {
