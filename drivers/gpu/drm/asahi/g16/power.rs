@@ -488,6 +488,12 @@ impl Power {
     pub(crate) fn backstop_releasing(&self) -> bool {
         !self.cooling.is_pmp && (self.backstop_wants_fast_poll() || self.zone_fast)
     }
+
+    /// Whether thermal telemetry is due to be sampled ([`policy::SAMPLE_NS`] elapsed or never
+    /// sampled).
+    pub(crate) fn sample_due(&self, now: u64) -> bool {
+        policy::read_due(self.last_sample_ns, now)
+    }
     /// Whether an active burst below the current ceiling can ramp early.
     pub(crate) fn needs_ramp(&self, now: u64) -> bool {
         let level = self.governor.max(self.budget).max(self.sample.backstop);
