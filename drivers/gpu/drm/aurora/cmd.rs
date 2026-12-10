@@ -3293,7 +3293,6 @@ pub(crate) fn encode_sksm_render_m5(
         (a.ta_kick_ts & 0x00ff_ffff_ffff) | (u64::from(a.pass_seq) << 40),
     );
     put_u64(ta, 0x8ce, u64::from(SKSM_TA_CURR_ID));
-    put_u32(ta, 0x8d6, a.ordinal as u32);
     put_u64(ta, 0x8fe, a.timestamp_va);
     put_u64(ta, 0x906, a.timestamp_va + 8);
     put_u64(ta, 0x92e, a.fl_ctrl_va);
@@ -3598,7 +3597,6 @@ pub(crate) fn encode_sksm_render_m5(
         (a.fs_kick_ts & 0x00ff_ffff_ffff) | (u64::from(a.pass_seq) << 40),
     );
     put_u64(fs, 0x2168, u64::from(SKSM_FS_CURR_ID));
-    put_u32(fs, 0x2170, a.ordinal as u32);
     put_u64(fs, 0x2198, a.timestamp_va + 16);
     put_u64(fs, 0x21a0, a.timestamp_va + 24);
     put_u64(fs, 0x21c8, a.fl_ctrl_va);
