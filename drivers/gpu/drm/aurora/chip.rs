@@ -7,6 +7,8 @@ use crate::regs;
 use crate::shim;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use kernel::bindings;
+use kernel::error::code::ENODEV;
+use kernel::prelude::CStr;
 use kernel::uapi;
 
 pub(crate) const PAGE_SHIFT: u32 = 14;
@@ -179,6 +181,9 @@ pub(crate) struct M5Operand {
 /// A main-domain performance state: MHz, then core and SRAM mV of each voltage table (stock
 /// `g17/fw/m5/initdata.rs` `M5PerfState`); a board with fewer tables leaves the rest 0.
 pub(crate) type M5PerfState = (u32, [u32; M5_PERF_TABLES], [u32; M5_PERF_TABLES]);
+/// An auxiliary-domain (CS/AFR) performance state of a one-lane board: MHz, core mV, SRAM mV
+/// (stock `M5AuxPerfState`, whose second lane a one-lane board leaves 0).
+pub(crate) type M5AuxPerfState = (u32, u32, u32);
 /// Voltage tables an [`M5PerfState`] holds: the M5 Ultra has one per cluster (stock
 /// initdata.rs:3624 `M5_PERF_LANES`).
 pub(crate) const M5_PERF_TABLES: usize = 8;
@@ -223,6 +228,10 @@ pub(crate) struct M5Board {
     /// the DT operating points (stock `M5PerfRows::with_loader_voltages`). `None` keeps the
     /// two-lane DT reading the M5 Pro has always run with.
     pub(crate) perf_states: Option<&'static [M5PerfState; 14]>,
+    /// The board's auxiliary-domain (CS/AFR) states, which take the loader's voltages with its
+    /// main ones (stock `Board::aux_perf_states`). `None` keeps the DT reading, as for the main
+    /// states.
+    pub(crate) aux_perf_states: Option<&'static [M5AuxPerfState; 14]>,
     /// The smallest parameter buffer, bytes.
     pub(crate) min_parameter_buffer: u32,
     /// Render block size and private-memory address inventory of the board's pools, bytes.
@@ -338,6 +347,7 @@ pub(crate) static M5_J714: M5Board = M5Board {
     core_revision: (0x18, 4),
     perf_tables: 2,
     perf_states: None,
+    aux_perf_states: None,
     min_parameter_buffer: 0x0020_0000,
     render_pool: (0x40_0000, 1 << 32),
     idle_standby_us: 3500,
@@ -377,6 +387,16 @@ static J716C_GPU_PERF_STATES: [M5PerfState; 14] = four_tables([
     (1620, [1015, 1015, 1015, 1015], [1015, 1015, 1015, 1015]),
 ]);
 
+/// J716c ADT afr-perf-states, identical to its cs-perf-states, with SRAM at max(775, core) mV
+/// (stock `g17/fw/m5/initdata.rs:1624-1631` `J716C_AUX_PERF_STATES`).
+#[rustfmt::skip]
+static J716C_AUX_PERF_STATES: [M5AuxPerfState; 14] = [
+    (24, 125, 775), (338, 590, 775), (486, 625, 775), (636, 640, 775),
+    (796, 690, 775), (888, 700, 775), (988, 740, 775), (1084, 765, 775),
+    (1182, 780, 780), (1278, 830, 830), (1374, 875, 875),
+    (1470, 910, 910), (1578, 975, 975), (1620, 1020, 1020),
+];
+
 /// M5 Max: four clusters of ten cores (stock `g17/fw/m5/initdata.rs:3003` `J716C`,
 /// `hw/t6050.rs:154` `CONFIG_MAX`).
 pub(crate) static M5_J716C: M5Board = M5Board {
@@ -388,6 +408,8 @@ pub(crate) static M5_J716C: M5Board = M5Board {
     core_revision: (0x19, 4),
     perf_tables: 4,
     perf_states: Some(&J716C_GPU_PERF_STATES),
+    /* `aux_perf_states: Some(&J716C_AUX_PERF_STATES)` (initdata.rs:3006). */
+    aux_perf_states: Some(&J716C_AUX_PERF_STATES),
     min_parameter_buffer: 0x0030_0000,
     render_pool: (0x80_0000, 1 << 33),
     /* `idle_standby_us: None`: the image's 1500 us (initdata.rs:2939). */
@@ -482,6 +504,9 @@ pub(crate) static M5_J775D: M5Board = M5Board {
     core_revision: (0x1a, 2),
     perf_tables: 8,
     perf_states: Some(&J775D_GPU_PERF_STATES),
+    /* Stock's J775D CS/AFR table has two lanes, one per die (`J775D_AUX_PERF_STATES`,
+     * initdata.rs:1638, 3055); an [`M5AuxPerfState`] holds one, so the DT reading stays. */
+    aux_perf_states: None,
     min_parameter_buffer: 0x0050_0000,
     /* 16 MiB render blocks in a 16 GiB inventory. */
     render_pool: (0x100_0000, 1 << 34),
@@ -585,6 +610,9 @@ const _: () = {
     while i < 14 {
         assert!(J716C_GPU_PERF_STATES[i].0 == M5_STATE_MHZ[i]);
         assert!(J775D_GPU_PERF_STATES[i].0 == M5_STATE_MHZ[i]);
+        /* The SRAM rule the aux table follows, which the loader check applies. */
+        let (_, core, sram) = J716C_AUX_PERF_STATES[i];
+        assert!(sram == if core > 775 { core } else { 775 });
         i += 1;
     }
     /* The M5 Ultra's curve is based at P3 (stock initdata.rs:4778-4780, 3056). */
@@ -1455,44 +1483,75 @@ fn loader_mv(uv: u32, board_mv: u32) -> Option<u32> {
     (uv % 1000 == 0 && mv != 0 && mv.abs_diff(board_mv) <= LOADER_VOLTAGE_SLACK_MV).then_some(mv)
 }
 
-/// The main-domain performance rows the HW data carries on a board with its own table: the
-/// board's states, with this part's voltages where the loader filled the DT, and the outcome:
-/// how many states differ from the board's, or why the loader's were not taken.
+/// One operating-point table the loader filled, in DT order (stock `LoaderOpp`): per state its
+/// frequency, its core and SRAM voltage cells (µV) and how many of each it has.
+#[derive(Copy, Clone)]
+pub(crate) struct LoaderOpps<'a> {
+    pub(crate) hz: &'a [u64],
+    pub(crate) core_uv: &'a [[u32; M5_PERF_TABLES]],
+    pub(crate) sram_uv: &'a [[u32; M5_PERF_TABLES]],
+    pub(crate) cells: &'a [u32],
+    pub(crate) sram_cells: &'a [u32],
+}
+
+impl LoaderOpps<'_> {
+    /// The table's states, all its columns having one each.
+    fn states(&self) -> Result<usize, LoaderOppError> {
+        let n = self.hz.len();
+        if self.core_uv.len() != n
+            || self.sram_uv.len() != n
+            || self.cells.len() != n
+            || self.sram_cells.len() != n
+        {
+            return Err(LoaderOppError::Shape);
+        }
+        Ok(n)
+    }
+
+    /// The DT's zero placeholders: no loader filled the table (stock `loader_opps_unfilled`).
+    fn unfilled(&self) -> bool {
+        self.hz.iter().all(|&h| h == 0)
+            && self
+                .core_uv
+                .iter()
+                .chain(self.sram_uv)
+                .flatten()
+                .all(|&uv| uv == 0)
+    }
+}
+
+/// The performance rows the HW data carries on a board with its own tables: the board's main
+/// and auxiliary-domain states, with this part's voltages where the loader filled the DT, and
+/// the outcome: how many states differ from the board's, or why the loader's were not taken.
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct M5PerfRows {
     pub(crate) states: [M5PerfState; 14],
+    /// The CS/AFR rows of a board with its own (`M5Board::aux_perf_states`).
+    pub(crate) aux: Option<[M5AuxPerfState; 14]>,
     pub(crate) loader: Result<usize, LoaderOppError>,
 }
 
 impl M5PerfRows {
-    /// Stock `M5PerfRows::with_loader_voltages` (main domain) over the loader table `hz`,
-    /// `core_uv`, `sram_uv` (one row of [`M5_PERF_TABLES`] cells per state) with `cells` and
-    /// `sram_cells` cells per state. Every frequency must be the board's: only voltages are per
-    /// part. Any mismatch keeps the board's table whole.
+    /// Stock `M5PerfRows::with_loader_voltages` over the loader's main table `main` (one row of
+    /// [`M5_PERF_TABLES`] cells per state) and its CS/AFR table and SRAM floor (µV) `aux`.
+    /// Every frequency must be the board's: only voltages are per part. Any mismatch keeps the
+    /// board's tables whole, both domains'.
     pub(crate) fn with_loader_voltages(
         board: &M5Board,
         table: &'static [M5PerfState; 14],
-        hz: &[u64],
-        core_uv: &[[u32; M5_PERF_TABLES]],
-        sram_uv: &[[u32; M5_PERF_TABLES]],
-        cells: &[u32],
-        sram_cells: &[u32],
+        main: LoaderOpps<'_>,
+        aux: Option<(LoaderOpps<'_>, u32)>,
     ) -> Self {
-        let states = *table;
-        let unfilled = hz.iter().all(|&h| h == 0)
-            && core_uv.iter().chain(sram_uv).flatten().all(|&uv| uv == 0);
-        let loader = if unfilled {
+        let loader = if main.unfilled() {
             Err(LoaderOppError::NotFilled)
         } else {
-            Self::take(board, &states, hz, core_uv, sram_uv, cells, sram_cells)
+            Self::take(board, table, main, aux)
         };
         match loader {
-            Ok((rows, changed)) => Self {
-                states: rows,
-                loader: Ok(changed),
-            },
+            Ok(rows) => rows,
             Err(why) => Self {
-                states,
+                states: *table,
+                aux: board.aux_perf_states.copied(),
                 loader: Err(why),
             },
         }
@@ -1501,86 +1560,185 @@ impl M5PerfRows {
     fn take(
         board: &M5Board,
         table: &[M5PerfState; 14],
-        hz: &[u64],
-        core_uv: &[[u32; M5_PERF_TABLES]],
-        sram_uv: &[[u32; M5_PERF_TABLES]],
-        cells: &[u32],
-        sram_cells: &[u32],
-    ) -> Result<([M5PerfState; 14], usize), LoaderOppError> {
+        main: LoaderOpps<'_>,
+        aux: Option<(LoaderOpps<'_>, u32)>,
+    ) -> Result<Self, LoaderOppError> {
         let mut rows = *table;
-        if hz.len() != rows.len()
-            || core_uv.len() != hz.len()
-            || sram_uv.len() != hz.len()
-            || cells.len() != hz.len()
-            || sram_cells.len() != hz.len()
-        {
+        if main.states()? != rows.len() {
             return Err(LoaderOppError::Shape);
         }
         for (state, row) in rows.iter_mut().enumerate() {
-            if cells[state] as usize != board.perf_tables
-                || sram_cells[state] as usize != board.perf_tables
+            if main.cells[state] as usize != board.perf_tables
+                || main.sram_cells[state] as usize != board.perf_tables
             {
                 return Err(LoaderOppError::Shape);
             }
-            if hz[state] != u64::from(row.0) * 1_000_000 {
+            if main.hz[state] != u64::from(row.0) * 1_000_000 {
                 return Err(LoaderOppError::State(state));
             }
             for t in 0..board.perf_tables {
-                row.1[t] =
-                    loader_mv(core_uv[state][t], row.1[t]).ok_or(LoaderOppError::Voltage(state))?;
-                row.2[t] =
-                    loader_mv(sram_uv[state][t], row.2[t]).ok_or(LoaderOppError::Voltage(state))?;
+                row.1[t] = loader_mv(main.core_uv[state][t], row.1[t])
+                    .ok_or(LoaderOppError::Voltage(state))?;
+                row.2[t] = loader_mv(main.sram_uv[state][t], row.2[t])
+                    .ok_or(LoaderOppError::Voltage(state))?;
             }
         }
-        let changed = rows
+        let mut changed = rows
             .iter()
             .zip(table.iter())
             .filter(|(a, b)| a != b)
             .count();
-        Ok((rows, changed))
+
+        let Some(board_aux) = board.aux_perf_states else {
+            return Ok(Self {
+                states: rows,
+                aux: None,
+                loader: Ok(changed),
+            });
+        };
+        let (opps, floor_uv) = aux.ok_or(LoaderOppError::Shape)?;
+        let mut aux_rows = *board_aux;
+        if opps.states()? != aux_rows.len() || floor_uv % 1000 != 0 {
+            return Err(LoaderOppError::Shape);
+        }
+        let floor = floor_uv / 1000;
+        for (state, row) in aux_rows.iter_mut().enumerate() {
+            /* One voltage lane (`M5AuxPerfState`). */
+            if opps.cells[state] != 1 {
+                return Err(LoaderOppError::Shape);
+            }
+            if opps.hz[state] != u64::from(row.0) * 1_000_000 {
+                return Err(LoaderOppError::State(state));
+            }
+            let core =
+                loader_mv(opps.core_uv[state][0], row.1).ok_or(LoaderOppError::Voltage(state))?;
+            /* The SRAM rule the board tables follow: the floor, or the core voltage above it.
+             * A floor far from the board's (zero, or misread) shows in the result. */
+            let sram = core.max(floor);
+            if sram.abs_diff(row.2) > LOADER_VOLTAGE_SLACK_MV {
+                return Err(LoaderOppError::Voltage(state));
+            }
+            row.1 = core;
+            row.2 = sram;
+        }
+        changed += aux_rows
+            .iter()
+            .zip(board_aux.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        Ok(Self {
+            states: rows,
+            aux: Some(aux_rows),
+            loader: Ok(changed),
+        })
+    }
+}
+
+/// Room for one DT operating-point table's states.
+const LOADER_OPPS_MAX: usize = 16;
+
+/// The backing of a [`LoaderOpps`] read from the DT.
+struct LoaderOppsBuf {
+    n: usize,
+    hz: [u64; LOADER_OPPS_MAX],
+    core_uv: [[u32; M5_PERF_TABLES]; LOADER_OPPS_MAX],
+    sram_uv: [[u32; M5_PERF_TABLES]; LOADER_OPPS_MAX],
+    cells: [u32; LOADER_OPPS_MAX],
+    sram_cells: [u32; LOADER_OPPS_MAX],
+}
+
+impl LoaderOppsBuf {
+    /// The operating-point table the phandle property `table` names, read as stock reads it
+    /// (`m5_loader_opps`).
+    fn read(dev: *mut bindings::device, table: &CStr) -> kernel::error::Result<Self> {
+        let mut buf = Self {
+            n: 0,
+            hz: [0; LOADER_OPPS_MAX],
+            core_uv: [[0; M5_PERF_TABLES]; LOADER_OPPS_MAX],
+            sram_uv: [[0; M5_PERF_TABLES]; LOADER_OPPS_MAX],
+            cells: [0; LOADER_OPPS_MAX],
+            sram_cells: [0; LOADER_OPPS_MAX],
+        };
+        buf.n = shim::of_read_opp_cells(
+            dev,
+            table,
+            &mut buf.hz,
+            &mut buf.core_uv,
+            &mut buf.sram_uv,
+            &mut buf.cells,
+            &mut buf.sram_cells,
+        )?;
+        Ok(buf)
+    }
+
+    fn opps(&self) -> LoaderOpps<'_> {
+        LoaderOpps {
+            hz: &self.hz[..self.n],
+            core_uv: &self.core_uv[..self.n],
+            sram_uv: &self.sram_uv[..self.n],
+            cells: &self.cells[..self.n],
+            sram_cells: &self.sram_cells[..self.n],
+        }
     }
 }
 
 impl OppTable {
-    /// On a board with its own performance table, the HW data's main-domain rows: the board's
-    /// states with the voltages the loader read from this part's ADT into the DT operating
-    /// points, when every state and cell checks out (stock `g17/initdata/m5.rs`
-    /// `m5_perf_rows`).
+    /// On a board with its own performance tables, the HW data's rows: the board's states with
+    /// the voltages the loader read from this part's ADT into the DT operating points, when
+    /// every state and cell of both domains checks out (stock `g17/initdata/m5.rs:43-89`
+    /// `m5_perf_rows`, `m5_loader_perf_rows`).
     pub(crate) fn load_m5_rows(&mut self, dev: *mut bindings::device, board: &M5Board) {
         let Some(table) = board.perf_states else {
             return;
         };
-        const MAX: usize = 16;
-        let mut hz = [0u64; MAX];
-        let mut core_uv = [[0u32; M5_PERF_TABLES]; MAX];
-        let mut sram_uv = [[0u32; M5_PERF_TABLES]; MAX];
-        let mut cells = [0u32; MAX];
-        let mut sram_cells = [0u32; MAX];
-        let rows = match shim::of_read_opp_cells(
-            dev,
-            &mut hz,
-            &mut core_uv,
-            &mut sram_uv,
-            &mut cells,
-            &mut sram_cells,
-        ) {
-            Ok(n) => M5PerfRows::with_loader_voltages(
+        let board_rows = |why| M5PerfRows {
+            states: *table,
+            aux: board.aux_perf_states.copied(),
+            loader: Err(why),
+        };
+        let main = match LoaderOppsBuf::read(dev, c"operating-points-v2") {
+            Ok(main) => main,
+            Err(e) if e == ENODEV => {
+                self.m5_rows = Some(board_rows(LoaderOppError::NotFilled));
+                return;
+            }
+            Err(_) => {
+                self.m5_rows = Some(board_rows(LoaderOppError::Shape));
+                return;
+            }
+        };
+        /* The AFR domain's table, which the CS domain's must equal (the HW data has one table
+         * for both), and their SRAM floor. */
+        let aux = (|| -> Result<Option<(LoaderOppsBuf, u32)>, LoaderOppError> {
+            let afr = match LoaderOppsBuf::read(dev, c"apple,afr-opp") {
+                Ok(afr) => afr,
+                Err(e) if e == ENODEV => return Ok(None),
+                Err(_) => return Err(LoaderOppError::Shape),
+            };
+            match LoaderOppsBuf::read(dev, c"apple,cs-opp") {
+                Ok(cs) => {
+                    let (c, a) = (cs.opps(), afr.opps());
+                    if c.hz != a.hz || c.cells != a.cells || c.core_uv != a.core_uv {
+                        return Err(LoaderOppError::Shape);
+                    }
+                }
+                Err(e) if e == ENODEV => {}
+                Err(_) => return Err(LoaderOppError::Shape),
+            }
+            let mut floor = [0u32; 1];
+            if shim::of_read_u32_array(dev, c"apple,csafr-min-sram-microvolt", &mut floor) != 0 {
+                return Err(LoaderOppError::Shape);
+            }
+            Ok(Some((afr, floor[0])))
+        })();
+        let rows = match aux {
+            Ok(aux) => M5PerfRows::with_loader_voltages(
                 board,
                 table,
-                &hz[..n],
-                &core_uv[..n],
-                &sram_uv[..n],
-                &cells[..n],
-                &sram_cells[..n],
+                main.opps(),
+                aux.as_ref().map(|(afr, floor)| (afr.opps(), *floor)),
             ),
-            Err(e) => M5PerfRows {
-                states: *table,
-                loader: Err(if e == kernel::error::code::ENODEV {
-                    LoaderOppError::NotFilled
-                } else {
-                    LoaderOppError::Shape
-                }),
-            },
+            Err(why) => board_rows(why),
         };
         self.m5_rows = Some(rows);
     }

@@ -150,9 +150,10 @@ int aurora_shim_of_read_aux_opps(struct device *dev, u32 *freq_mhz,
 				 u32 *volt0_mv, u32 *volt1_mv,
 				 u32 *sram_floor_mv_out, u32 *lanes_out,
 				 size_t max_count);
-int aurora_shim_of_read_opp_cells(struct device *dev, u64 *hz, u32 *core_uv,
-				  u32 *sram_uv, u32 *cells, u32 *sram_cells,
-				  size_t max_cells, size_t max_count);
+int aurora_shim_of_read_opp_cells(struct device *dev, const char *table, u64 *hz,
+				  u32 *core_uv, u32 *sram_uv, u32 *cells,
+				  u32 *sram_cells, size_t max_cells,
+				  size_t max_count);
 int aurora_shim_clpc_get(struct device *dev, struct aurora_clpc_ctx **out);
 bool aurora_shim_clpc_has_gpu(const struct aurora_clpc_ctx *ctx);
 void aurora_shim_clpc_set_effort(struct aurora_clpc_ctx *ctx, void *effort_ptr);
@@ -1767,23 +1768,25 @@ int aurora_shim_of_read_opps(struct device *dev, u32 *freq_mhz, u32 *volt_mv,
 }
 
 /*
- * Every entry of the GPU's operating-points-v2 table in DT order, with all its voltage cells
- * (stock drm/asahi g17/initdata/m5.rs m5_loader_opps): opp-hz into hz[n], opp-microvolt into
+ * Every entry of the GPU's operating-point table the phandle property @table names
+ * ("operating-points-v2", "apple,afr-opp" or "apple,cs-opp") in DT order, with all its voltage
+ * cells (stock drm/asahi g17/initdata/m5.rs m5_loader_opps): opp-hz into hz[n], opp-microvolt into
  * core_uv[n * max_cells ...] and opp-microvolt-sram (optional) into sram_uv[n * max_cells ...],
  * their cell counts into cells[n] and sram_cells[n]. Returns the entry count, -ENODEV without a
  * table, or -EINVAL for an entry without opp-hz or opp-microvolt, with more than max_cells
  * cells, or past max_count entries.
  */
-int aurora_shim_of_read_opp_cells(struct device *dev, u64 *hz, u32 *core_uv,
-				  u32 *sram_uv, u32 *cells, u32 *sram_cells,
-				  size_t max_cells, size_t max_count)
+int aurora_shim_of_read_opp_cells(struct device *dev, const char *table, u64 *hz,
+				  u32 *core_uv, u32 *sram_uv, u32 *cells,
+				  u32 *sram_cells, size_t max_cells,
+				  size_t max_count)
 {
 	struct device_node *opp_np, *child;
 	int n = 0, ret = 0;
 
 	if (!dev || !dev->of_node)
 		return -ENODEV;
-	opp_np = of_parse_phandle(dev->of_node, "operating-points-v2", 0);
+	opp_np = of_parse_phandle(dev->of_node, table, 0);
 	if (!opp_np)
 		return -ENODEV;
 

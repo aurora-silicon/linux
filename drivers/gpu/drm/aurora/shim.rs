@@ -203,6 +203,7 @@ extern "C" {
     ) -> c_int;
     fn aurora_shim_of_read_opp_cells(
         dev: *mut bindings::device,
+        table: *const c_char,
         hz: *mut u64,
         core_uv: *mut u32,
         sram_uv: *mut u32,
@@ -1079,6 +1080,7 @@ pub(crate) fn of_read_opps(
 /// malformed entry or more than `N` cells or than the slices hold).
 pub(crate) fn of_read_opp_cells<const N: usize>(
     dev: *mut bindings::device,
+    table: &CStr,
     hz: &mut [u64],
     core_uv: &mut [[u32; N]],
     sram_uv: &mut [[u32; N]],
@@ -1095,6 +1097,7 @@ pub(crate) fn of_read_opp_cells<const N: usize>(
     let n = unsafe {
         aurora_shim_of_read_opp_cells(
             dev,
+            table.as_char_ptr(),
             hz.as_mut_ptr(),
             core_uv.as_mut_ptr().cast::<u32>(),
             sram_uv.as_mut_ptr().cast::<u32>(),

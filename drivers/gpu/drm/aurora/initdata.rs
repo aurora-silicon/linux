@@ -809,6 +809,10 @@ fn populate_m5_hwdata(
     /* A board with its own table (`M5Board::perf_states`) takes its rows from it, with this
      * part's loader voltages where they checked out (`OppTable::load_m5_rows`). */
     let rows = opp.m5_rows.map(|r| r.states);
+    /* A board with its own CS/AFR table (`M5Board::aux_perf_states`) writes it, loader
+     * voltages included; the others write the DT's CS/AFR states where it has them. */
+    let aux_rows = opp.m5_rows.and_then(|r| r.aux);
+    let has_aux = aux_rows.is_some() || opp.aux_count >= 2;
     let n_states: u32 = match rows {
         Some(r) => (r.len() - 1) as u32,
         None => (opp.count.saturating_sub(1)).clamp(1, 13) as u32,
@@ -849,7 +853,7 @@ fn populate_m5_hwdata(
     for (index, &curve) in board.rel_freq.iter().enumerate() {
         let rel = if index < used { curve } else { 0 };
         put_u32(hw, 0x1a24 + index * 4, rel); /* COMMON26_HW_PERF_RELATIVE_B */
-        if opp.aux_count >= 2 {
+        if has_aux {
             put_u32(hw, 0x1aa4 + index * 4, rel); /* M5_HW_AUX_RELATIVE_FREQUENCY */
         }
     }
@@ -943,7 +947,20 @@ fn populate_m5_hwdata(
         put_u32(hw, 0x1ae4 + index * 4, index as u32); /* COMMON26_HW_PERF_INDEX_MAP */
     }
     /* M5 CS/AFR auxiliary performance states (@ 0x1cac, size 0x148) */
-    if opp.aux_count >= 2 {
+    if let Some(aux) = aux_rows {
+        /* Stock `encode_m5_aux_perf_states` (initdata.rs:1808-1824): the whole table, its last
+         * state's index and count, then each state's MHz and its lanes' core and SRAM mV (one
+         * lane here, the second left 0). */
+        let aux_base = 0x1cacusize;
+        hw[aux_base..aux_base + 0x148].fill(0);
+        put_u32(hw, aux_base, 13);
+        put_u32(hw, aux_base + 0x04, 14);
+        for (st, &(mhz, core, sram)) in aux.iter().enumerate() {
+            put_u32(hw, aux_base + 0x08 + st * 4, mhz);
+            put_u32(hw, aux_base + 0x48 + st * 8, core);
+            put_u32(hw, aux_base + 0xc8 + st * 8, sram);
+        }
+    } else if opp.aux_count >= 2 {
         let aux_base = 0x1cacusize;
         let aux_n = opp.aux_count.min(14);
         put_u32(hw, aux_base, (aux_n - 1) as u32);
