@@ -816,11 +816,21 @@ fn populate_m5_hwdata(
     put_u32(hw, 0x283e + 8, 1);
 
     let max_idx = opp.count.saturating_sub(1);
-    let top = match rows {
-        Some(r) => r[r.len() - 1].0.max(1),
-        None => opp.freq_mhz[max_idx].max(1),
-    };
     let used = (n_states as usize) + 1;
+    /* The relative-frequency curve of the board's states, based at its performance floor
+     * (stock `encode_m5_hw_data`, initdata.rs:4133-4141): states past the HW data's count
+     * read 0. */
+    for index in 0..16 {
+        let rel = if index < used {
+            board.rel_freq[index]
+        } else {
+            0
+        };
+        put_u32(hw, 0x1a24 + index * 4, rel); /* COMMON26_HW_PERF_RELATIVE_B */
+        if opp.aux_count >= 2 {
+            put_u32(hw, 0x1aa4 + index * 4, rel); /* M5_HW_AUX_RELATIVE_FREQUENCY */
+        }
+    }
     for st in 0..used {
         let idx = st.min(max_idx);
         let freq = match rows {
@@ -829,11 +839,6 @@ fn populate_m5_hwdata(
         };
         put_u32(hw, 0x10e4 + st * 4, freq);
         put_u32(hw, 0x1964 + st * 4, 0x3f82_8f5c); /* COMMON26_HW_PERF_SCALE */
-        let rel = (freq * 100) / top;
-        put_u32(hw, 0x1a24 + st * 4, rel); /* COMMON26_HW_PERF_RELATIVE_B */
-        if opp.aux_count >= 2 {
-            put_u32(hw, 0x1aa4 + st * 4, rel); /* M5_HW_AUX_RELATIVE_FREQUENCY */
-        }
         if let Some(r) = rows {
             /* HW lane n carries voltage table n, lanes past the board's tables table 0 (stock
              * `encode_m5_hw_data`). */

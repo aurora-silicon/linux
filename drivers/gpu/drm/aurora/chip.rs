@@ -184,6 +184,33 @@ pub(crate) struct M5Board {
     /// The board's power-policy controller words over the J714 defaults, at their 26A428
     /// policy offsets.
     pub(crate) controller_words: &'static [(usize, u32)],
+    /// The relative-frequency curve of the board's states (IEEE singles), based at the lowest
+    /// state its performance controllers run the GPU at (stock `Board::relative_frequency`).
+    pub(crate) rel_freq: [u32; 16],
+}
+
+/// The main-domain state frequencies of every T6050 board, MHz (stock g17/fw/m5/initdata.rs:3643
+/// `J714_GPU_PERF_STATES`, 3704 `J716C_GPU_PERF_STATES`, 3722 `J775D_GPU_PERF_STATES`).
+const M5_STATE_MHZ: [u32; 14] = [
+    0, 338, 486, 636, 796, 888, 988, 1084, 1182, 1278, 1374, 1470, 1578, 1620,
+];
+
+/// The relative-frequency curve of `mhz` based at state `floor`: 0 at and below it, then
+/// `(f - f[floor]) x 100 / (f[13] - f[floor])` in single precision, in Hz before the multiply
+/// and divide (stock initdata.rs:1664-1681 `relative_frequency`). Evaluated only at compile
+/// time, so no kernel code runs floating point.
+const fn relative_frequency(mhz: &[u32; 14], floor: usize) -> [u32; 16] {
+    let mut values = [0; 16];
+    let base = mhz[floor] as u64 * 1_000_000;
+    let maximum = mhz[13] as u64 * 1_000_000;
+    let denominator = (maximum - base) as f32;
+    let mut state = floor + 1;
+    while state < 14 {
+        let frequency = mhz[state] as u64 * 1_000_000;
+        values[state] = (((frequency - base) as f32 * 100.0) / denominator).to_bits();
+        state += 1;
+    }
+    values
 }
 
 impl M5Board {
@@ -241,6 +268,8 @@ pub(crate) static M5_J714: M5Board = M5Board {
     page_tlbi: false,
     max_power_f32: 0x47c1_2200,
     controller_words: &[],
+    /* `relative_frequency(&J714_GPU_PERF_STATES, 1)` (initdata.rs:2979). */
+    rel_freq: relative_frequency(&M5_STATE_MHZ, 1),
 };
 
 /// J716c ADT perf-states / perf-states-sram: four tables (0 == 3, 1 == 2) (stock
@@ -300,9 +329,19 @@ pub(crate) static M5_J716C: M5Board = M5Board {
         (0x11a64, 3),
         (0x11a74, 1),
     ],
+    /* `relative_frequency(&J716C_GPU_PERF_STATES, 1)` (initdata.rs:3014). */
+    rel_freq: relative_frequency(&M5_STATE_MHZ, 1),
 };
 
 const _: () = {
+    let mut i = 0;
+    while i < 14 {
+        assert!(J716C_GPU_PERF_STATES[i].0 == M5_STATE_MHZ[i]);
+        i += 1;
+    }
+    /* 100.0 at the top state, 0 at and below the floor. */
+    assert!(M5_J714.rel_freq[13] == 0x42c8_0000 && M5_J714.rel_freq[1] == 0);
+    assert!(M5_J714.rel_freq[14] == 0 && M5_J714.rel_freq[2] != 0);
     /* One compute operand bank holds 0x1800 bytes per core slot (stock hw/t6050.rs:431). */
     assert!(M5_J714.operand.bank == M5_J714.gpu_cores as u64 * 0x1800);
     assert!(M5_J716C.operand.bank == M5_J716C.gpu_cores as u64 * 0x1800);
