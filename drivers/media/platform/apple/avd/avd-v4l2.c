@@ -13,6 +13,7 @@
 
 #include <kunit/visibility.h>
 #include <linux/pm_runtime.h>
+#include <linux/slab.h>
 
 #include <media/v4l2-event.h>
 #include <media/v4l2-mem2mem.h>
@@ -1183,6 +1184,9 @@ static void avd_buf_cleanup(struct vb2_buffer *vb)
 
 	wait_event(ctx->ref_wait, !READ_ONCE(buf->pins));
 	memset(&buf->comp, 0, sizeof(buf->comp));
+	kfree(buf->av1_cdfs);
+	buf->av1_cdfs = NULL;
+	avd_buf_free(ctx->dev, &buf->av1_seg);
 }
 
 static void avd_buf_queue(struct vb2_buffer *vb)
