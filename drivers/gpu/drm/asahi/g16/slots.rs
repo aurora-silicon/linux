@@ -436,13 +436,14 @@ impl ComputeSlot {
     /// the full scrub of all scratch areas.
     fn scrub(&self, full: bool) -> Result {
         self.its.fill(0, 0, 16)?;
+        // A preempted dispatch leaves its saved state here; never hand it to the next one.
+        self.context_store.fill(0, 0, 0x40000)?;
+        self.preempt.fill(0, 0, 0x4000)?;
         if !full {
             return Ok(());
         }
         self.seq.fill(0, 0, 0x300)?;
-        self.aux.fill(0, 0, 0x4000)?;
-        self.context_store.fill(0, 0, 0x40000)?;
-        self.preempt.fill(0, 0, 0x4000)
+        self.aux.fill(0, 0, 0x4000)
     }
 }
 
