@@ -2744,7 +2744,10 @@ impl Firmware {
             .store(pb_desc.cpu as usize as u64, Ordering::Release);
         self.sksm_policy_cpu
             .store(policy.cpu as usize as u64, Ordering::Release);
-        if self.spec.is_m5_family() {
+        /* The submission history lives in the M5 Pro's status config (+0x73c..); the common
+         * interface's, 0x6d0 bytes, has no such table (stock `note_m5_submission_history`,
+         * g17/initdata/m5.rs:163-167). */
+        if self.spec.is_m5_family() && !self.spec.m5.is_some_and(|board| board.common26) {
             let status_config =
                 initdata::sksm_layout_of(self.spec, self.profile.abi_id).status_config;
             // SAFETY: the status config lies in the `0x180000`-byte `priv_cluster`.
