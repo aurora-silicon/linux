@@ -1923,7 +1923,6 @@ pub(crate) struct SksmComputeGraph {
     desc_item_end: [Option<u32>; SKSM_COMP_DESC_SLOTS],
     last_target_stamp: u32,
     submitted: u64,
-    wn_next: u32,
     /// Since when (ns) a command has waited for a WorkNode (`claim_sksm_wn`).
     wn_since: Option<u64>,
     /// Since when (ns) a command has waited for room on a full work ring (`Queue::await_fw`).
@@ -1977,6 +1976,37 @@ fn charge_retained(
     ddev.registration_data_with(|reg| {
         gem::MemReservation::try_reserve(&reg.mem_bytes, bytes, reg.topo.memory_limit)
     })
+}
+
+/// The words a context gives the WorkNodes of its work storage (`Vm::claim_sksm_wn`): one
+/// sequence, `0x40, 0x41, ...` (generation 1 on, where stock and macOS start), for every graph of
+/// the queue, as stock's context allocates its work states (`WorkStates::next`,
+/// g17/context/identity.rs:30-81). A queue's compute and render graphs share the storage
+/// (`SksmContext`): a sequence of each graph's own gives a node a word it already had, or an older
+/// one, whenever one graph's sequence trails the other's. Claims of one context come under its
+/// queue's lock.
+pub(crate) struct WnWords {
+    next: core::sync::atomic::AtomicU32,
+}
+
+impl WnWords {
+    pub(crate) const fn new() -> Self {
+        Self {
+            next: core::sync::atomic::AtomicU32::new(0x40),
+        }
+    }
+
+    /// Claim a WorkNode with `claim` from the context's next word on, advancing it past the words
+    /// `claim` looked at (`WnTable::claim`).
+    pub(crate) fn claim_with(
+        &self,
+        claim: impl FnOnce(&mut u32) -> Option<(usize, u32)>,
+    ) -> Option<(usize, u32)> {
+        let mut next = self.next.load(Ordering::Relaxed);
+        let claimed = claim(&mut next);
+        self.next.store(next, Ordering::Relaxed);
+        claimed
+    }
 }
 
 /// The context a graph's queue records name, and the one firmware may still have the queue bound
@@ -2054,6 +2084,8 @@ pub(crate) struct SksmContext {
     /// A graph published work naming the context: firmware has scheduling state of it, which
     /// the queue releases at its end (`Queue::release_context`).
     published: core::sync::atomic::AtomicBool,
+    /// The words of the WorkNodes in the work storage, for every graph of the queue.
+    wn_words: WnWords,
 }
 
 impl SksmContext {
@@ -2087,6 +2119,7 @@ impl SksmContext {
                 ],
                 kill_cookie: core::sync::atomic::AtomicU64::new(0),
                 published: core::sync::atomic::AtomicBool::new(false),
+                wn_words: WnWords::new(),
             },
             GFP_KERNEL,
         )?)
@@ -2105,6 +2138,11 @@ impl SksmContext {
     /// The work list head queue records name.
     fn work_head_va(&self) -> u64 {
         self.page.gpu_va + 0x8100
+    }
+
+    /// The words of the WorkNodes in the work storage (`claim_sksm_wn`).
+    fn wn_words(&self) -> &WnWords {
+        &self.wn_words
     }
 
     /// The context's QoS ID.
@@ -2601,7 +2639,7 @@ enum WnClaimed<'a> {
 fn claim_sksm_wn<'a>(
     fw: &Firmware,
     vm: &'a Vm,
-    wn_next: &mut u32,
+    words: &WnWords,
     since: &mut Option<u64>,
     from_kick: bool,
     wait_ms: u32,
@@ -2609,7 +2647,7 @@ fn claim_sksm_wn<'a>(
     loop {
         /* Sampled before the claim: a pass after it wakes the wait below. */
         let seen = fw.progress_observe();
-        if let Some((idx, word)) = vm.claim_sksm_wn(wn_next) {
+        if let Some((idx, word)) = words.claim_with(|next| vm.claim_sksm_wn(next)) {
             *since = None;
             return Ok(WnClaimed::Claimed(WnClaim { vm, idx, word }));
         }
@@ -3206,7 +3244,6 @@ impl SksmComputeGraph {
             desc_item_end: [None; SKSM_COMP_DESC_SLOTS],
             last_target_stamp: 0,
             submitted: 0,
-            wn_next: 0x40,
             wn_since: None,
             room_since: None,
             grow_since: None,
@@ -3560,7 +3597,6 @@ pub(crate) struct SksmRenderGraph {
     fs_rec_item_end: [Option<u32>; SKSM_RENDER_REC_SLOTS],
     last_target_stamp: u32,
     submitted: u64,
-    wn_next: u32,
     /// Since when (ns) a command has waited for a WorkNode (`claim_sksm_wn`).
     wn_since: Option<u64>,
     /// Since when (ns) a command has waited for room on a full work ring (`Queue::await_fw`).
@@ -4741,7 +4777,6 @@ impl SksmRenderGraph {
                 fs_rec_item_end: [None; SKSM_RENDER_REC_SLOTS],
                 last_target_stamp: 0,
                 submitted: 0,
-                wn_next: 0x40,
                 wn_since: None,
                 room_since: None,
                 grow_since: None,
@@ -7196,7 +7231,7 @@ impl Queue {
                                 match claim_sksm_wn(
                                     &self.fw,
                                     &self.vm,
-                                    &mut sc.wn_next,
+                                    sc.ctx.wn_words(),
                                     &mut sc.wn_since,
                                     ring_prod.is_some(),
                                     wait_ms,
@@ -7284,7 +7319,7 @@ impl Queue {
                                 match claim_sksm_wn(
                                     &self.fw,
                                     &self.vm,
-                                    &mut sr.wn_next,
+                                    sr.ctx.wn_words(),
                                     &mut sr.wn_since,
                                     ring_prod.is_some(),
                                     wait_ms,
@@ -10707,9 +10742,8 @@ impl Queue {
                 let fl_ok = self.fw.sksm_release_freelist(sc.fl_gen, sc.fl_slot);
                 if fl_ok {
                     self.fw.finish_slot(qid);
-                    /* Advance fl_gen/wn_next for the next VM. */
+                    /* Advance fl_gen for the next VM. */
                     sc.fl_gen = sc.fl_gen.wrapping_add(1).max(1);
-                    sc.wn_next = (sc.wn_next.wrapping_add(64) & !63).max(0x40);
                     sc.rec_item_end = [None; SKSM_COMP_REC_SLOTS];
                     sc.desc_item_end = [None; SKSM_COMP_DESC_SLOTS];
                     sc.needs_reconfig = true;
@@ -10840,7 +10874,6 @@ impl Queue {
                     }
                     sr.pb_token = self.fw.next_pb_token();
                     sr.fl_gen = sr.fl_gen.wrapping_add(1).max(1);
-                    sr.wn_next = (sr.wn_next.wrapping_add(64) & !63).max(0x40);
                     sr.ta_rec_item_end = [None; SKSM_RENDER_REC_SLOTS];
                     sr.fs_rec_item_end = [None; SKSM_RENDER_REC_SLOTS];
                     sr.needs_reconfig = true;

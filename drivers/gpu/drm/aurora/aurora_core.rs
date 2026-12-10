@@ -5813,6 +5813,39 @@ mod tests {
         }
     }
 
+    /// A queue's compute and render graphs share its context's work storage (`SksmContext`), so
+    /// they take their WorkNode words from the context's one sequence (`WnWords`, stock
+    /// `WorkStates::next`). However their claims interleave, and through node reuse and several
+    /// generations, a node never gets a word it already had, nor an older one; a sequence per graph
+    /// gave it one whenever the two graphs' sequences stood apart. Two queues of one VM (two
+    /// contexts) never hold the same node at once, and each keeps its own order.
+    #[test]
+    fn test_wn_words_per_context() {
+        let mut table = vm::WnTable::new();
+        let contexts = [queue::WnWords::new(), queue::WnWords::new()];
+        /* Each context's newest word of each node, and the nodes held, oldest first. */
+        let mut newest = [[0u32; 64]; 2];
+        let mut held = [usize::MAX; 4];
+        for i in 0..(64 * 6 + 5) {
+            /* Queue 0's compute and render claim in turn; queue 1 every third time. */
+            let c = if i % 3 == 2 { 1 } else { 0 };
+            let (idx, word) = ok!(ok!(contexts.get(c)).claim_with(|next| table.claim(next)));
+            assert_eq!(idx, (word & 63) as usize);
+            assert!(idx < vm::SKSM_WN_COUNT);
+            assert!(word >= 0x40);
+            assert!(!held.contains(&idx));
+            let last = ok!(newest.get_mut(c).and_then(|n| n.get_mut(idx)));
+            assert!(word > *last);
+            *last = word;
+            /* Four in flight: the oldest completes and goes back. */
+            let [oldest, a, b, d] = held;
+            table.release(oldest);
+            held = [a, b, d, idx];
+        }
+        /* Queue 0's words reached generation 4: its nodes were reused generation after generation. */
+        assert!(ok!(newest.first()).iter().any(|&w| w >= 0x100));
+    }
+
     /// The backlog worker builds a queue's graphs without holding its lock: a second KICK during
     /// a build takes the lock at once, as stock's submit never waits for its publication worker
     /// (g17/runtime.rs:4838-4896). What was built is put in place under the lock, or handed back

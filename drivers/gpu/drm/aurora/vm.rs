@@ -768,6 +768,48 @@ pub(crate) struct WnTable {
     lease: [Option<WnLease>; SKSM_WN_COUNT],
 }
 
+impl WnTable {
+    /// No WorkNode claimed.
+    pub(crate) const fn new() -> Self {
+        Self {
+            claimed: 0,
+            lease: [None; SKSM_WN_COUNT],
+        }
+    }
+
+    /// `Vm::claim_sksm_wn` on this table.
+    pub(crate) fn claim(&mut self, wn_next: &mut u32) -> Option<(usize, u32)> {
+        for _ in 0..64 {
+            let word = *wn_next;
+            let next = word.wrapping_add(1);
+            *wn_next = if next < 0x40 { 0x40 } else { next };
+            let idx = (word & 63) as usize;
+            if idx >= SKSM_WN_COUNT {
+                continue;
+            }
+            let bit = 1u64 << idx;
+            if self.claimed & bit != 0 {
+                /* Claimed by a kick still preparing (no lease yet), or still in flight. */
+                if !self.lease[idx].is_some_and(|l| l.completed()) {
+                    continue;
+                }
+                self.lease[idx] = None;
+            }
+            self.claimed |= bit;
+            return Some((idx, word));
+        }
+        None
+    }
+
+    /// `Vm::release_sksm_wn` on this table.
+    pub(crate) fn release(&mut self, idx: usize) {
+        if idx < SKSM_WN_COUNT {
+            self.claimed &= !(1u64 << idx);
+            self.lease[idx] = None;
+        }
+    }
+}
+
 // SAFETY: the leases' pointers stay valid while held (`WnLease::completed`); the table is only
 // touched under its lock.
 unsafe impl Send for WnTable {}
@@ -920,10 +962,7 @@ impl Vm {
                 active_queues: AtomicU32::new(0),
                 quarantined: AtomicBool::new(false),
                 user_released: AtomicBool::new(false),
-                sksm_wn <- new_spinlock!(WnTable {
-                    claimed: 0,
-                    lease: [None; SKSM_WN_COUNT],
-                }),
+                sksm_wn <- new_spinlock!(WnTable::new()),
                 classic_render_mapped_pair: AtomicU32::new(u32::MAX),
                 target_window <- new_mutex!(VaArena::new(
                     target_arena_start(true),
@@ -1053,35 +1092,11 @@ impl Vm {
     /// usually one check. `release_sksm_wn` gives it back if the command never commits,
     /// `lease_sksm_wn` keeps it until the command completed. `None`: all 63 are in flight.
     pub(crate) fn claim_sksm_wn(&self, wn_next: &mut u32) -> Option<(usize, u32)> {
-        let mut t = self.sksm_wn.lock();
-        for _ in 0..64 {
-            let word = *wn_next;
-            let next = word.wrapping_add(1);
-            *wn_next = if next < 0x40 { 0x40 } else { next };
-            let idx = (word & 63) as usize;
-            if idx >= SKSM_WN_COUNT {
-                continue;
-            }
-            let bit = 1u64 << idx;
-            if t.claimed & bit != 0 {
-                /* Claimed by a kick still preparing (no lease yet), or still in flight. */
-                if !t.lease[idx].is_some_and(|l| l.completed()) {
-                    continue;
-                }
-                t.lease[idx] = None;
-            }
-            t.claimed |= bit;
-            return Some((idx, word));
-        }
-        None
+        self.sksm_wn.lock().claim(wn_next)
     }
 
     pub(crate) fn release_sksm_wn(&self, idx: usize) {
-        if idx < SKSM_WN_COUNT {
-            let mut t = self.sksm_wn.lock();
-            t.claimed &= !(1u64 << idx);
-            t.lease[idx] = None;
-        }
+        self.sksm_wn.lock().release(idx);
     }
 
     /// A committed command holds WorkNode `idx` until `lease` says it completed.
