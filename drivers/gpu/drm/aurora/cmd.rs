@@ -262,6 +262,8 @@ pub(crate) struct SksmComputeArgs {
     pub(crate) resource_control: u64,
     /// M5: first resource-policy word (`0x0a599`), the plan's pressure over `0x0040_0020`.
     pub(crate) resource_policy: u64,
+    /// M5: the board takes the G17D host encodings (`M5Board::g17d_forms`).
+    pub(crate) g17d: bool,
 }
 
 /// Encode wire-exact G17P HAL200 (26A428) ComputeDescriptor (0x1000-byte prefix).
@@ -398,11 +400,36 @@ pub(crate) fn encode_sksm_compute_m5(d: &mut [u8], a: &SksmComputeArgs) {
         a.kick_count
     };
     let curr_id = if m5_ordinal == 0 { 1u32 } else { m5_ordinal };
-    let obj_ids = (u64::from(pred_id) << 32) | u64::from(curr_id);
+    /* The G17D forms (stock g17/fw/m5/compute.rs:160-178 `kick_tuple`, `QUALIFIED_TUPLE`; with
+     * them its kicks complete, with J714's they never do): the preemption state at +0x1480 and
+     * an auxiliary control of 0; a single compute channel's identity 1/1, a submit sequence of 0
+     * and the queue's own count of earlier compute kicks as the completion ordinal (g17/queue/
+     * compute.rs:3376-3422). */
+    let (obj_ids, pred_id, curr_id, submit_seq, ordinal, preempt_state, aux_control) = if a.g17d {
+        (
+            0x0000_0001_0000_0001u64,
+            1,
+            1,
+            0,
+            a.kick_count,
+            0x1480u64,
+            0,
+        )
+    } else {
+        (
+            (u64::from(pred_id) << 32) | u64::from(curr_id),
+            pred_id,
+            curr_id,
+            u64::from(m5_ordinal),
+            m5_ordinal,
+            0x1b80,
+            u64::from(a.parent_pipelined),
+        )
+    };
 
     let ckpt_add: u16 = if a.matrix_ops { 2 } else { 0 };
     put_u32(d, 0x000, 3);
-    put_u64(d, 0x004, u64::from(m5_ordinal));
+    put_u64(d, 0x004, submit_seq);
     put_u32(d, 0x00c, a.context_id);
     put_u64(d, 0x010, a.work_state_va);
     put_u16(d, 0x018, 37 + ckpt_add);
@@ -417,10 +444,10 @@ pub(crate) fn encode_sksm_compute_m5(d: &mut [u8], a: &SksmComputeArgs) {
         }
         rw.push(0x1a510, pre);
         rw.push(0x1a420, a.cdm_base_va);
-        rw.push(0x1a4d0, pre + 0x1b80);
-        rw.push(0x1a4d8, pre + 0x1b88);
-        rw.push(0x1a4e0, pre + 0x1b90);
-        rw.push(0x1a4e8, pre + 0x1b98);
+        rw.push(0x1a4d0, pre + preempt_state);
+        rw.push(0x1a4d8, pre + preempt_state + 8);
+        rw.push(0x1a4e0, pre + preempt_state + 16);
+        rw.push(0x1a4e8, pre + preempt_state + 24);
         rw.push(0x1a440, 0x1_5402_4201);
         rw.push(0x0d4a1, a.resource_control);
         rw.push(0x0d411, 0x0002_0000_0001);
@@ -441,7 +468,7 @@ pub(crate) fn encode_sksm_compute_m5(d: &mut [u8], a: &SksmComputeArgs) {
         rw.push(0x1a540, obj_ids);
         rw.push(0x014a9, obj_ids);
         rw.push(0x0a351, obj_ids);
-        rw.push(0x0a731, u64::from(a.parent_pipelined));
+        rw.push(0x0a731, aux_control);
         rw.push(0x10201, key);
         rw.push(0x10428, key);
         rw.push(0x14028, u64::from(a.free_list_slot));
@@ -485,7 +512,7 @@ pub(crate) fn encode_sksm_compute_m5(d: &mut [u8], a: &SksmComputeArgs) {
     put_u32(d, 0xf54, a.qid);
     put_u64(d, 0xf60, a.kick_ts);
     put_u64(d, 0xf68, u64::from(curr_id));
-    put_u32(d, 0xf70, m5_ordinal);
+    put_u32(d, 0xf70, ordinal);
     put_u64(d, 0xf7c, a.status_va[0]);
     put_u64(d, 0xf84, a.status_va[1]);
     put_u64(d, 0xf8c, a.ts_start_va);
@@ -514,6 +541,7 @@ pub(crate) fn encode_sksm_kick_entry(
     qos_slot: u32,
     context_id: u32,
     is_m5: bool,
+    g17d: bool,
     matrix_ops: bool,
 ) {
     dst[..0x200].fill(0);
@@ -547,7 +575,9 @@ pub(crate) fn encode_sksm_kick_entry(
         parent_ts | (u64::from(qid) << 40),
     );
     if is_m5 {
-        let ptype: u64 = if parent_pipelined { 2 } else { 1 };
+        /* With the G17D forms the implicit parent always takes the completion class (stock
+         * g17/fw/m5/compute.rs:54-78 `parent_dependency`, `counted_forms`). */
+        let ptype: u64 = if parent_pipelined && !g17d { 2 } else { 1 };
         dep_types |= ptype << (dep_count * 2);
     }
     dep_count += 1;
@@ -560,7 +590,12 @@ pub(crate) fn encode_sksm_kick_entry(
     put_u64(dst, 0x020, dep_ctrl);
 
     if is_m5 {
+        /* The context's pool event, 64 x 2 + the context, and with the G17D forms the
+         * entry-signal gate, event 254 (stock g17/fw/m5/compute.rs:106-133 `kick_event_mask`). */
         put_u64(dst, 0x138, 1u64 << (context_id & 63));
+        if g17d {
+            put_u64(dst, 0x140, 1u64 << 62);
+        }
     } else {
         put_u64(dst, 0x138, 4);
     }

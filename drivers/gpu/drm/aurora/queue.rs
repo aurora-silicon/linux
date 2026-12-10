@@ -334,6 +334,17 @@ fn plan_fits(cmd: &DecodedCmd) -> Result {
     Ok(())
 }
 
+/// The class of a kick's explicit wait on another engine's kick: the completion class (1) on M5,
+/// where explicit waits take it, the pipelined class (2) on G17P and with the G17D forms (stock
+/// g17/fw/m5/compute.rs:40-48 `explicit_dependency`, g17/queue/render.rs:1385).
+fn m5_dependency_class(is_m5: bool) -> u64 {
+    if is_m5 && !crate::chip::m5_board().g17d_forms {
+        1
+    } else {
+        2
+    }
+}
+
 /// An M5 compute queue's pool grown past its graph's default pool for a larger plan: a
 /// backing of `blocks` blocks (directory, block list and blocks in one BO) at VA from the
 /// device's compute-pool arena, charged to the device memory budget.
@@ -5397,8 +5408,10 @@ impl Queue {
                                 && self.render_stamp_slot.in_flight() > 0
                             {
                                 /* On M5 (HAL300), cross-engine FS -> Compute MUST use class 1
-                                 * (COMPLETION_DEPENDENCY), not class 2 (COMPUTE_PIPELINED_DEPENDENCY). */
-                                let dep_class = if self.spec.is_m5_family() { 1u64 } else { 2u64 };
+                                 * (COMPLETION_DEPENDENCY), not class 2 (COMPUTE_PIPELINED_DEPENDENCY);
+                                 * the G17D forms take the pipelined class (stock
+                                 * g17/fw/m5/compute.rs:40-48 `explicit_dependency`). */
+                                let dep_class = m5_dependency_class(self.spec.is_m5_family());
                                 g.last_fs_kick.map(|(fqid, fts)| (fqid, fts, dep_class))
                             } else {
                                 None
@@ -5527,6 +5540,7 @@ impl Queue {
                                 } else {
                                     resources::DEFAULT_RESOURCE_POLICY
                                 },
+                                g17d: is_m5 && crate::chip::m5_board().g17d_forms,
                             };
 
                             // SAFETY: `desc_off + 0x1000 <= descriptors.size`.
@@ -5577,6 +5591,7 @@ impl Queue {
                                     qos_slot,
                                     self.vm.asid(),
                                     is_m5,
+                                    is_m5 && crate::chip::m5_board().g17d_forms,
                                     matrix_ops,
                                 );
                             }
@@ -6609,7 +6624,7 @@ impl Queue {
                             ta_deps[ta_deps_len] = (sr.fs_qid, prev_ts, 2u64);
                             ta_deps_len += 1;
                         }
-                        let comp_dep_class = if is_m5 { 1u64 } else { 2u64 };
+                        let comp_dep_class = m5_dependency_class(is_m5);
                         let mut ta_waited_comp = false;
                         if cmd.render.ta_prior_compute != 0 {
                             if let Some((cqid, cts)) = prior_comp_kick {

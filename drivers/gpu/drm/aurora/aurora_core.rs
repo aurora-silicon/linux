@@ -774,6 +774,7 @@ mod tests {
                 matrix_ops: false,
                 resource_control: resources::DEFAULT_RESOURCE_CONTROL,
                 resource_policy: resources::DEFAULT_RESOURCE_POLICY,
+                g17d: false,
             };
             cmd::encode_sksm_compute_m5(&mut d, &args);
             let sub_seq = u64::from_le_bytes([d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11]]);
@@ -818,6 +819,7 @@ mod tests {
             matrix_ops: true,
             resource_control: 0x94b,
             resource_policy: 0x200_0040_0020,
+            g17d: false,
         };
         cmd::encode_sksm_compute_m5(&mut d, &margs);
         /* The plan's resource words land in the main program's first resource writes. */
@@ -886,6 +888,7 @@ mod tests {
                 6,
                 true,
                 false,
+                false,
             );
             let types = u64::from_le_bytes([
                 ke[0x180], ke[0x181], ke[0x182], ke[0x183], ke[0x184], ke[0x185], ke[0x186],
@@ -907,6 +910,7 @@ mod tests {
             32,
             6,
             true,
+            false,
             true,
         );
         let hdr = u64::from_le_bytes([ke[0], ke[1], ke[2], ke[3], ke[4], ke[5], ke[6], ke[7]]);
@@ -915,6 +919,50 @@ mod tests {
         ]);
         assert_ne!(hdr & (1u64 << 63), 0);
         assert_eq!(r0 >> 43, 39);
+        let rd64 = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        assert_eq!(rd64(&ke, 0x140), 0);
+
+        /* The G17D forms (stock g17/fw/m5/compute.rs:106-178): the qualified tuple (preemption
+         * state at +0x1480, auxiliary control 0, the eight-cluster dispatch 0x10c0_88fc), a submit
+         * sequence of 0, identity 1/1 and the queue's count as the ordinal; the kick waits on the
+         * pool event and the entry-signal gate (event 254), its parent in class 1. */
+        let ultra = cmd::SksmComputeArgs {
+            kick_count: 5,
+            num_clusters: 8,
+            matrix_ops: false,
+            g17d: true,
+            ..margs
+        };
+        cmd::encode_sksm_compute_m5(&mut d, &ultra);
+        let pre = ultra.preempt_gva;
+        assert_eq!(reg_value(&d, 0x1a4d0), Some(pre + 0x1480));
+        assert_eq!(reg_value(&d, 0x1a4e8), Some(pre + 0x1498));
+        assert_eq!(reg_value(&d, 0x1a458), Some(0x10c0_88fc));
+        assert_eq!(reg_value(&d, 0x1a540), Some(0x0000_0001_0000_0001));
+        assert_eq!(reg_value(&d, 0x0a731), Some(0));
+        assert_eq!(rd64(&d, 0x004), 0);
+        assert_eq!(u32::from_le_bytes(d[0xf70..0xf74].try_into().unwrap()), 5);
+        assert_eq!(u32::from_le_bytes(d[0xf20..0xf24].try_into().unwrap()), 1);
+        cmd::encode_sksm_kick_entry(
+            &mut ke,
+            32,
+            2,
+            6,
+            0,
+            true,
+            &[(40, 3, 2)],
+            0xffff_fc20_0010_0000,
+            0x70_0404_0000,
+            0xffff_fc20_0020_0000,
+            32,
+            6,
+            true,
+            true,
+            false,
+        );
+        assert_eq!(rd64(&ke, 0x138), 1 << 6);
+        assert_eq!(rd64(&ke, 0x140), 1 << 62);
+        assert_eq!(rd64(&ke, 0x180), 2 | (1 << 2));
     }
 
     #[test]

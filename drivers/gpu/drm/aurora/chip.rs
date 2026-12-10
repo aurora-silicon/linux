@@ -234,6 +234,9 @@ pub(crate) struct M5Board {
     /// `Board::firmware_cross_waits`, g17/fw/m5/initdata.rs:3970-3982: J714, J716C and J813,
     /// not J775D).
     pub(crate) firmware_cross_waits: bool,
+    /// Whether the host encodings are the G17D ones measured on the M5 Ultra where they differ
+    /// from J714's (stock `Board::g17d_forms`, g17/fw/m5/initdata.rs:3941).
+    pub(crate) g17d_forms: bool,
 }
 
 /// The main-domain state frequencies of every T6050 board, MHz (stock g17/fw/m5/initdata.rs:3643
@@ -322,6 +325,7 @@ pub(crate) static M5_J714: M5Board = M5Board {
     /* `relative_frequency(&J714_GPU_PERF_STATES, 1)` (initdata.rs:2979). */
     rel_freq: relative_frequency(&M5_STATE_MHZ, 1),
     firmware_cross_waits: true,
+    g17d_forms: false,
 };
 
 /// J716c ADT perf-states / perf-states-sram: four tables (0 == 3, 1 == 2) (stock
@@ -384,6 +388,7 @@ pub(crate) static M5_J716C: M5Board = M5Board {
     /* `relative_frequency(&J716C_GPU_PERF_STATES, 1)` (initdata.rs:3014). */
     rel_freq: relative_frequency(&M5_STATE_MHZ, 1),
     firmware_cross_waits: true,
+    g17d_forms: false,
 };
 
 const _: () = {
