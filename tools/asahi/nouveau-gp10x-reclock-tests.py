@@ -45,6 +45,16 @@ def mutate(code, name):
         new = "\t\t/* mutated: fbp disable ignored */"
         assert old in code, "fbpa fuse mask target missing"
         return code.replace(old, new, 1)
+    if name == "drop-qdr-mr8-bits":
+        old = "\t\tcfg->mr8 = (cur_mr8 & ~0x00000223U) |\n\t\t\t   ((wr & 0x10) >> 3) | ((cl & 0x10) >> 4) |\n\t\t\t   0x00000220U;"
+        new = "\t\tcfg->mr8 = (cur_mr8 & ~0x00000003U) |\n\t\t\t   ((wr & 0x10) >> 3) | ((cl & 0x10) >> 4);"
+        assert old in code, "qdr mr8 target missing"
+        return code.replace(old, new, 1)
+    if name == "drop-nonqdr-stepdown-r200":
+        old = "\tlow->r200 = (cur->r200 & ~0x18000000U) | 0x00008000U;"
+        new = "\t/* mutated: r200 DRAMPLL bits not cleared */"
+        assert old in code, "nonqdr stepdown r200 target missing"
+        return code.replace(old, new, 1)
     raise ValueError(f"unknown mutation: {name}")
 
 
@@ -61,6 +71,8 @@ typedef uint8_t  u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
+typedef int16_t  s16;
+typedef int64_t  s64;
 
 #define BIT(n) (1U << (n))
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
@@ -155,6 +167,30 @@ struct nvbios_M0209E {
 	u8 modulo;
 };
 
+struct nvbios_ramcfg {
+	unsigned rammap_ver;
+	unsigned rammap_hdr;
+	unsigned rammap_min;
+	unsigned rammap_max;
+	unsigned rammap_10_04_02:1;
+	unsigned rammap_10_04_08:1;
+	unsigned rammap_11_08_01:1;
+	unsigned rammap_11_08_0c:2;
+	unsigned rammap_11_08_10:1;
+	unsigned rammap_11_09_01ff:9;
+	unsigned rammap_11_0a_03fe:9;
+	unsigned rammap_11_0a_0400:1;
+	unsigned rammap_11_0a_0800:1;
+	unsigned rammap_11_0b_01f0:5;
+	unsigned rammap_11_0b_0200:1;
+	unsigned rammap_11_0b_0400:1;
+	unsigned rammap_11_0b_0800:1;
+	unsigned rammap_11_0d:8;
+	unsigned rammap_11_0e:8;
+	unsigned rammap_11_0f:8;
+	unsigned rammap_11_11_0c:2;
+};
+
 struct nvbios_M0209S {
 	u32 data[0x100];
 };
@@ -225,6 +261,52 @@ static u32 nvbios_rammapTe(struct nvkm_bios *b, u8 *ver, u8 *hdr, u8 *cnt,
 	*snr = g_rammap_snr;
 	*ssz = g_rammap_ssz;
 	return g_rammap_off;
+}
+
+static u32 nvbios_rammapEe(struct nvkm_bios *bios, int idx,
+			   u8 *ver, u8 *hdr, u8 *cnt, u8 *len)
+{
+	u8 snr, ssz;
+	u32 rammap = nvbios_rammapTe(bios, ver, hdr, cnt, len, &snr, &ssz);
+
+	if (rammap && idx < *cnt) {
+		rammap = rammap + *hdr + (idx * (*len + (snr * ssz)));
+		*hdr = *len;
+		*cnt = snr;
+		*len = ssz;
+		return rammap;
+	}
+	return 0;
+}
+
+static u32 nvbios_rammapEp(struct nvkm_bios *bios, int idx,
+			   u8 *ver, u8 *hdr, u8 *cnt, u8 *len,
+			   struct nvbios_ramcfg *p)
+{
+	u32 data = nvbios_rammapEe(bios, idx, ver, hdr, cnt, len), temp;
+
+	memset(p, 0, sizeof(*p));
+	p->rammap_ver = *ver;
+	p->rammap_hdr = *hdr;
+	if (!data || *ver != 0x11)
+		return 0;
+	p->rammap_min = nvbios_rd16(bios, data + 0x00);
+	p->rammap_max = nvbios_rd16(bios, data + 0x02);
+	if (*hdr >= 0x10) {
+		temp = nvbios_rd32(bios, data + 0x09);
+		p->rammap_11_09_01ff = (temp & 0x000001ffU) >> 0;
+		p->rammap_11_0a_03fe = (temp & 0x0003fe00U) >> 9;
+		p->rammap_11_0a_0400 = (temp & 0x00040000U) >> 18;
+		p->rammap_11_0a_0800 = (temp & 0x00080000U) >> 19;
+		p->rammap_11_0b_01f0 = (temp & 0x01f00000U) >> 20;
+		p->rammap_11_0b_0200 = (temp & 0x02000000U) >> 25;
+		p->rammap_11_0b_0400 = (temp & 0x04000000U) >> 26;
+		p->rammap_11_0b_0800 = (temp & 0x08000000U) >> 27;
+		p->rammap_11_0d = nvbios_rd08(bios, data + 0x0d);
+		p->rammap_11_0e = nvbios_rd08(bios, data + 0x0e);
+		p->rammap_11_0f = nvbios_rd08(bios, data + 0x0f);
+	}
+	return data;
 }
 
 static u8 nvbios_ramcfg_index(struct nvkm_subdev *s)
@@ -650,13 +732,21 @@ static void test_gp102_gddr5x(void)
 	const u32 perfs[] = { 405000, 810000, 5508000 };
 
 	build_synth_ram_rom(rom, sizeof(rom), ranges, 4, true, 0x40, perfs, 3);
-	assert(gp100_ram_vbios_timing(&fb.subdev, 405, 0, 0, 0, 0, &boot_cfg) == 0);
-	assert(!boot_cfg.use_drampll);
+	s.mr3 = 0x00300123U;
+	s.mr5 = 0x00500180U;
+	s.mr8 = 0x00800220U;
+	assert(gp100_ram_vbios_timing(&fb.subdev, 405, 0, 0, s.mr3, s.mr5, 0, s.mr8, &boot_cfg) == 0);
+	assert(!boot_cfg.use_drampll && !boot_cfg.is_qdr);
+	/* Non-QDR timings must preserve MR3/MR5 and non-QDR MR8 bits (0x220) */
+	assert(boot_cfg.mr3 == s.mr3);
+	assert(boot_cfg.mr5 == s.mr5);
+	assert((boot_cfg.mr8 & 0x00800220U) == 0x00800220U);
 	assert(gp100_ram_select_vbios_target(&fb.subdev, &ref, &dram, true,
 					     boot_cfg.flags2 & 0x04, &s,
 					     &target, &rplan, &dplan, &cfg) == 0);
-	assert(cfg.use_drampll);
+	assert(cfg.use_drampll && !cfg.is_qdr);
 	assert(cfg.has_cmd_bank && cfg.cmd_bank == 2);
+	assert(cfg.t3c_2f8 != 0);
 	assert(target >= 3400 && target <= 3500);
 	assert(dplan.out_khz / 1000 == target);
 
@@ -666,6 +756,127 @@ static void test_gp102_gddr5x(void)
 	assert(gp100_ram_train_load(&ram) == 0);
 	assert(dev.loop1_writes > 0);
 	assert(dev.loop2_writes == 0);
+}
+
+static void test_gp104_gddr5x_qdr_5005(void)
+{
+	u8 rom[0x1000];
+	struct nvkm_bios bios = { .data = rom, .size = sizeof(rom) };
+	struct nvkm_device dev = { .bios = &bios, .chipset = 0x134 };
+	struct nvkm_fb fb = { .subdev = { .device = &dev } };
+	struct nvbios_pll ref = make_refmpll();
+	struct nvbios_pll dram = make_drampll(5000000);
+	dram.vco1.max_n = 255;
+	struct gp100_ram_saved s = {
+		.mr0 = 0x00000025U,
+		.mr1 = 0x00100030U,
+		.mr3 = 0x00300023U,
+		.mr5 = 0x00500180U,
+		.mr7 = 0x00700088U,
+		.mr8 = 0x00800400U,
+	};
+	struct gp100_refmpll_plan rplan = {};
+	struct gp100_drampll_plan dplan = {};
+	struct gp100_ram_vbios_cfg cfg = {}, boot_cfg = {};
+	u32 target = 0;
+	const struct synth_range ranges[] = {
+		{    0,  540, 0x03, 0, 0, 0, 0x64, 0x9e, 0x81, 0x85 },
+		{ 1300, 3350, 0x4b, 0, 2, 2, 0x20, 0x06, 0x0a, 0xc8 },
+		{ 4500, 6000, 0xcb, 1, 2, 3, 0x00, 0x06, 0x0a, 0xc8 }, /* QDR */
+	};
+	const u32 perfs[] = { 405000, 810000, 5005000 };
+
+	build_synth_ram_rom(rom, sizeof(rom), ranges, 3, true, 0x44, perfs, 3);
+	assert(gp100_ram_vbios_timing(&fb.subdev, 405, s.mr0, s.mr1, s.mr3,
+				      s.mr5, s.mr7, s.mr8, &boot_cfg) == 0);
+	assert(!boot_cfg.use_drampll && !boot_cfg.is_qdr);
+	assert(gp100_ram_select_vbios_target(&fb.subdev, &ref, &dram, true,
+					     boot_cfg.flags2 & 0x04, &s,
+					     &target, &rplan, &dplan, &cfg) == 0);
+	assert(cfg.use_drampll && cfg.is_qdr);
+	assert(cfg.has_cmd_bank && cfg.cmd_bank == 1);
+	assert(target == 5005);
+	/* SDM trims REFMPLL so DRAMPLL VCO stays strictly <= 5000 MHz */
+	assert(dplan.use_sdm && dplan.ref_sdm < 0);
+	assert(dplan.dram_vco_khz >= 4990000 && dplan.dram_vco_khz <= 5000000);
+	assert((cfg.mr8 & 0x00000220U) == 0x00000220U);
+	assert((cfg.mr3 & 0x00000120U) == 0x00000100U);
+	assert((cfg.mr5 & 0x00000980U) == 0x00000800U);
+}
+
+static void test_gp104_inherited_nonqdr_stepdown(void)
+{
+	u8 rom[0x1000];
+	struct nvkm_bios bios = { .data = rom, .size = sizeof(rom) };
+	struct nvkm_device dev = { .bios = &bios, .chipset = 0x134 };
+	struct nvkm_fb fb = { .subdev = { .device = &dev } };
+	struct nvbios_pll ref = make_refmpll();
+	struct gp100_refmpll_plan low_rplan = {};
+	struct gp100_ram_vbios_cfg cur_cfg = {}, low_cfg = {};
+	struct gp100_ram_saved cur_s = {}, low_s = {};
+	u32 low_mhz = 0;
+	const struct synth_range ranges[] = {
+		{    0,  540, 0x03, 0, 0, 0, 0x64, 0x9e, 0x81, 0x85 },
+		{ 1300, 3350, 0x4b, 0, 1, 2, 0x20, 0x06, 0x0a, 0xc8 },
+		{ 4500, 6000, 0xcb, 1, 2, 3, 0x00, 0x06, 0x0a, 0xc8 }, /* QDR */
+	};
+	const u32 perfs[] = { 405000, 810000, 5005000 };
+
+	build_synth_ram_rom(rom, sizeof(rom), ranges, 3, true, 0x44, perfs, 3);
+	/* Inherited state left by non-QDR 3337 MHz DRAMPLL */
+	cur_s.drampll_reg = 0x98010001U;
+	cur_s.r1373ec = 0x00030000U;
+	cur_s.r1373f0 = 0x00000002U;
+	cur_s.rd40 = 0x00000020U;
+	cur_s.r800 = 0x00000004U;
+	cur_s.r808 = 0x7a880070U;
+	cur_s.r200 = 0x1a8f1802U;
+	cur_s.r824 = 0xf78c8f85U;
+	cur_s.r82c = 0x00050000U;
+	cur_s.r830 = 0x0067a090U;
+	cur_s.r60c = 0xfd002050U;
+	cur_s.r610 = 0x30033e77U;
+	cur_s.r614 = 0x30033e77U;
+	cur_s.r100778 = 0x00000333U;
+	cur_s.r250 = 0x07d000a2U;
+	cur_s.r978 = 0x887e1e0fU;
+	cur_s.mr0 = 0x00000875U;
+	cur_s.mr1 = 0x001000b0U;
+	cur_s.mr3 = 0x00300023U;
+	cur_s.mr5 = 0x00500180U;
+	cur_s.mr7 = 0x00700000U;
+	cur_s.mr8 = 0x00800400U;
+	cur_s.has_mem_vref = true;
+	cur_s.mem_vref_high = 0x2000U;
+	cur_s.mem_vref_low = 0x1000U;
+	cur_s.mem_vref_bits = 0x2000U;
+
+	assert(gp100_ram_vbios_timing(&fb.subdev, 3337, cur_s.mr0, cur_s.mr1,
+				      cur_s.mr3, cur_s.mr5, cur_s.mr7,
+				      cur_s.mr8, &cur_cfg) == 0);
+	assert(cur_cfg.use_drampll && !cur_cfg.is_qdr);
+	assert(gp100_ram_select_vbios_low_refmpll(&fb.subdev, &ref,
+						  cur_cfg.flags2 & 0x04,
+						  &cur_s, &low_mhz,
+						  &low_rplan, &low_cfg) == 0);
+	assert(low_mhz == 405);
+	assert(!low_cfg.use_drampll && !low_cfg.is_qdr);
+	assert(low_rplan.out_khz == 405000);
+
+	gp100_ram_build_low_refmpll_state(&cur_s, &low_cfg, &low_s);
+	assert(low_s.drampll_reg == 0x98010002U);
+	assert(low_s.r1373ec == 0x00010000U);
+	assert(low_s.r1373f0 == 0x00000001U);
+	assert((low_s.rd40 & 0x00000020U) == 0);
+	assert(low_s.r808 == 0x48000070U);
+	assert(low_s.r200 == 0x028f9802U);
+	assert(low_s.r824 == 0x40848fe7U);
+	assert(low_s.r82c == 0x00150000U);
+	assert(low_s.r830 == 0x00271091U);
+	assert(low_s.r250 == 0x07d000a3U);
+	assert(low_s.r978 == 0x887a3e0fU);
+	assert(low_s.mem_vref_bits == cur_s.mem_vref_low);
+	assert((low_s.mr8 & 0x00000220U) == 0);
 }
 
 static void test_gp106_gddr5_fixed_fbvddq(void)
@@ -691,7 +902,7 @@ static void test_gp106_gddr5_fixed_fbvddq(void)
 	const u32 perfs[] = { 405000, 810000, 2002000 };
 
 	build_synth_ram_rom(rom, sizeof(rom), ranges, 3, true, 0x33, perfs, 3);
-	assert(gp100_ram_vbios_timing(&fb.subdev, 405, 0, 0, 0, 0, &boot_cfg) == 0);
+	assert(gp100_ram_vbios_timing(&fb.subdev, 405, 0, 0, 0, 0, 0, 0, &boot_cfg) == 0);
 	assert((boot_cfg.flags2 & 0x04) == 0);
 	assert(gp100_ram_select_vbios_target(&fb.subdev, &ref, &dram, true,
 					     boot_cfg.flags2 & 0x04, &s,
@@ -699,7 +910,7 @@ static void test_gp106_gddr5_fixed_fbvddq(void)
 	assert(cfg.use_drampll);
 	assert(target == 2002);
 	assert(dplan.out_khz >= 1980000 && dplan.out_khz <= 2002000);
-	assert(cfg.t3c_2f8 == 0); /* telen=0x33 omits 0x3c */
+	assert(cfg.t3c_508 == 0); /* telen=0x33 omits 0x3c */
 
 	/* GDDR5 PATRAM MUST reject missing type04 and MUST write Loop 2 when present */
 	setup_patram(false);
@@ -733,7 +944,7 @@ static void test_gp107_gddr5_and_fbvddq_guard(void)
 	const u32 perfs[] = { 405000, 810000, 1752000 };
 
 	build_synth_ram_rom(rom, sizeof(rom), ranges_ok, 3, false, 0x33, perfs, 3);
-	assert(gp100_ram_vbios_timing(&fb.subdev, 405, 0, 0, 0, 0, &boot_cfg) == 0);
+	assert(gp100_ram_vbios_timing(&fb.subdev, 405, 0, 0, 0, 0, 0, 0, &boot_cfg) == 0);
 	assert(gp100_ram_select_vbios_target(&fb.subdev, &ref, &dram, true,
 					     boot_cfg.flags2 & 0x04, &s,
 					     &target, &rplan, &dplan, &cfg) == 0);
@@ -748,7 +959,7 @@ static void test_gp107_gddr5_and_fbvddq_guard(void)
 		{ 1400, 1800, 0x00, 0, 2, 2, 0, 0x04, 0x08, 0 },
 	};
 	build_synth_ram_rom(rom, sizeof(rom), ranges_step, 3, false, 0x33, perfs, 3);
-	assert(gp100_ram_vbios_timing(&fb.subdev, 405, 0, 0, 0, 0, &boot_cfg) == 0);
+	assert(gp100_ram_vbios_timing(&fb.subdev, 405, 0, 0, 0, 0, 0, 0, &boot_cfg) == 0);
 	assert(gp100_ram_select_vbios_target(&fb.subdev, &ref, &dram, true,
 					     boot_cfg.flags2 & 0x04, &s,
 					     &target, &rplan, &dplan, &cfg) == 0);
@@ -785,6 +996,8 @@ int main(void)
 {
 	test_fbpa_topologies();
 	test_gp102_gddr5x();
+	test_gp104_gddr5x_qdr_5005();
+	test_gp104_inherited_nonqdr_stepdown();
 	test_gp106_gddr5_fixed_fbvddq();
 	test_gp107_gddr5_and_fbvddq_guard();
 	test_slave_clocks_and_bounds();
@@ -799,7 +1012,9 @@ def main():
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--mutation", choices=("drop-fbvddq-match-guard",
                                                "drop-gddr5-type04-req",
-                                               "drop-fbpa-fuse-mask"))
+                                               "drop-fbpa-fuse-mask",
+                                               "drop-qdr-mr8-bits",
+                                               "drop-nonqdr-stepdown-r200"))
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
 
@@ -820,6 +1035,8 @@ def main():
         extract_func(ram_c, "gp100_ram_train_load("),
         extract_func(ram_c, "gp100_ram_active_fbpa_mask("),
         extract_func(ram_c, "gp100_ram_select_vbios_target("),
+        extract_func(ram_c, "gp100_ram_select_vbios_low_refmpll("),
+        extract_func(ram_c, "gp100_ram_build_low_refmpll_state("),
         extract_func(clk_c, "gp100_bios_parse_slaves("),
     ])
 
