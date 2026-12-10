@@ -1843,7 +1843,8 @@ pub mod g16 {
         let b=vm(2);
         let mut live:Vec<Claims>=Vec::new();
         // Publish 47 concurrent passes in flight (slots 0..47), covering 4x11-pass and 6x7-pass
-        // multi-pass bursts and exercising 64-bit pass_mask bits above bit 31.
+        // multi-pass bursts and exercising 64-bit pass_mask bits above bit 31. Claimed directly:
+        // the pick functions keep two idle for a recovery and stop at 46.
         for k in 0..47usize {
             let mut c=Claims::new();
             c.pass[0]=k as u32;c.pass_mask=1u64<<k;
@@ -1854,7 +1855,7 @@ pub mod g16 {
             live.push(c);
         }
         assert_eq!(s.render_published(),47);
-        assert!(s.pass_available(48)); // slot 47 is still fresh
+        assert!(!s.pass_available(48)); // slot 47 is fresh, but one of the two kept idle
         assert!(!s.pass_available(47));
         // Retire 0 and 1 -> slot 0 is displaced and reusable while 45 others remain in flight.
         s.retire(&mut live[0]).unwrap();
@@ -1881,6 +1882,55 @@ pub mod g16 {
         }
         s.retire(&mut c47).unwrap();
         assert_eq!(s.render_published(),0);
+    }
+
+    #[test]fn abandoned_pass_slots_return_after_a_later_render_retires(){
+        // linux#5523: a recovery aborts every pass slot in flight. The two kept idle leave one
+        // to claim, and the next render that retires brings the abandoned ones back.
+        let mut o=Objects::new();let mut s=Slots::new().unwrap();
+        let mut passes=KVec::new();
+        for k in 0..g16::hw::sizes::RENDER_SLOTS as u64 {
+            passes.push(g16::slots::PassSlot::new(&mut o,k,1,&crate::g16::object::test_cmds(k)).unwrap(),0).unwrap();
+        }
+        let arena=render_arena(passes);
+        let a=vm(1);let b=vm(2);
+        let geo=g16::encode::Geometry{tpc_bytes:0x2000,tilemap_bytes:0x4000};
+        let mut live:Vec<Claims>=Vec::new();
+        let mut flight=0u64;
+        while let Some(k)=s.pick_pass(&arena,&geo,0) {
+            let mut c=Claims::new();c.pass[0]=k as u32;c.pass_count=1;c.pass_mask=1u64<<k;
+            s.claim_pass_for(&arena,k,Some(a.id)).unwrap();
+            s.hold_vm(&c,&a).unwrap();
+            s.publish(&mut c).unwrap();
+            flight|=1u64<<k;
+            live.push(c);
+        }
+        assert_eq!(s.render_published(),46);
+        for c in live.iter_mut() {
+            s.abandon(c);
+        }
+        let counts=s.lifetime_counts()[1];
+        assert_eq!((counts.abandoned,counts.fresh,counts.quarantined),(46,2,0));
+        assert_eq!(s.quarantined_render_mask(),flight);
+        assert!(!s.render_exhausted());
+        // Another VM's render takes one of the two left; the other stays idle meanwhile.
+        let k=s.pick_pass(&arena,&geo,0).unwrap();
+        let mut c=Claims::new();c.pass[0]=k as u32;c.pass_count=1;c.pass_mask=1u64<<k;
+        s.claim_pass_for(&arena,k,Some(b.id)).unwrap();
+        s.hold_vm(&c,&b).unwrap();
+        s.publish(&mut c).unwrap();
+        assert!(s.pick_pass(&arena,&geo,0).is_none());
+        assert!(!s.pass_available(48));
+        s.retire(&mut c).unwrap();
+        assert_eq!(s.stats.pass_releases,46);
+        assert_eq!(s.quarantined_render_mask(),0);
+        let counts=s.lifetime_counts()[1];
+        assert_eq!((counts.abandoned,counts.retired,counts.fresh,counts.reusable),(0,47,1,47));
+        assert!(s.pass_available(48));
+        // A released slot is claimed again with a full scrub.
+        let k=flight.trailing_zeros() as usize;
+        s.claim_pass_for(&arena,k,Some(a.id)).unwrap();
+        assert!(s.render_needs_full_work(k));
     }
 
     #[test]fn offlock_scrub_cleans_displaced_slot_and_skips_sync_scrub_on_same_vm_claim(){
