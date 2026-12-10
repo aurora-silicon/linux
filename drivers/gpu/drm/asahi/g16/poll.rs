@@ -1707,6 +1707,13 @@ impl Firmware {
         self.engine.retired_ticks = [0; 4];
         if result.is_ok() {
             self.stat_retire(&f, retired_ticks);
+            if f.computes != 0
+                && !self.render_beside_long_compute()
+                && super::engine::sends_long_compute(&f.job)
+            {
+                self.engine.long_compute_gap_ns =
+                    now_ns() + super::hw::sizes::LONG_COMPUTE_GAP_NS;
+            }
             if let Some(shared) = &self.engine.shared {
                 let now = now_ns();
                 shared.feed.note_flight(f.published_ns, now);

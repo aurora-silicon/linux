@@ -101,6 +101,8 @@ pub(crate) struct Config {
     pub(crate) supports_render_scs: bool,
     /// Whether FS->compute cross-engine barriers require `BarrierType::Hold` (type 1), as on G15.
     pub(crate) cross_engine_hold: bool,
+    /// Whether a VM's renders may run beside its own long compute ([`sizes::LONG_COMPUTE_EMA_US`]).
+    pub(crate) render_beside_long_compute: bool,
     /// Compute pipes one VM may occupy at once, from 1 to [`sizes::MAX_VM_COMPUTE_PIPES`].
     pub(crate) vm_compute_pipes: usize,
     /// Largest tile buffer a render command may use, in bytes per tile (sample size times
@@ -302,6 +304,7 @@ pub(crate) mod t8132 {
         sleep_sram: None,
         supports_render_scs: true,
         cross_engine_hold: false,
+        render_beside_long_compute: true,
         vm_compute_pipes: super::sizes::MAX_VM_COMPUTE_PIPES,
         // macOS 26B123 programs 48 KiB tiles (MSAA4, 32x16 utiles) on this GPU.
         max_tile_buffer: super::sizes::TILE_BUFFER_48K,
@@ -494,6 +497,7 @@ pub(crate) mod t6030 {
         // 400 acceleration-structure cases with render scratch, no fault or recovery.
         supports_render_scs: true,
         cross_engine_hold: true,
+        render_beside_long_compute: true,
         // Measured on the J516s (G15S B1, firmware 26B123): while one VM has compute on two
         // pipes at once, a pipe stops completing and the firmware recovers the GPU about half
         // a second later (linux#5416). With one pipe per VM the same loads run clean, and
@@ -648,6 +652,7 @@ pub(crate) mod t6031 {
         sleep_sram: None,
         supports_render_scs: false,
         cross_engine_hold: true,
+        render_beside_long_compute: true,
         vm_compute_pipes: super::sizes::MAX_VM_COMPUTE_PIPES,
         max_tile_buffer: super::sizes::TILE_BUFFER_32K,
         supports_few_primitives: false,
@@ -806,6 +811,10 @@ pub(crate) mod t8122 {
         // queries with render scratch run clean. T6030 is not measured yet.
         supports_render_scs: true,
         cross_engine_hold: true,
+        // Measured on the J615 and J613 (26B123): a render beside a long (100 ms and up) compute
+        // dispatch of the same VM ends in a shader read fault and a lost device (linux#5407).
+        // With the two kept apart the same work runs clean, and short dispatches never fail.
+        render_beside_long_compute: false,
         vm_compute_pipes: super::sizes::MAX_VM_COMPUTE_PIPES,
         max_tile_buffer: super::sizes::TILE_BUFFER_32K,
         supports_few_primitives: false,
@@ -1692,6 +1701,15 @@ pub(crate) mod sizes {
     /// It is the same crossover as [`COMPUTE_HEAVY_EMA_US`], so a queue the probe promotes
     /// stays heavy once its retired dispatches feed the EWMA.
     pub(crate) const COMPUTE_HEAVY_INFLIGHT_NS: u64 = COMPUTE_HEAVY_EMA_US as u64 * 1000;
+    /// Where renders must not run beside long compute
+    /// ([`super::Config::render_beside_long_compute`]): a queue whose retired dispatches average
+    /// this (microseconds) or more sends long compute. On the J615, 25 ms dispatches run clean
+    /// beside renders and 100 ms ones do not. One dispatch that long takes any queue over it.
+    pub(crate) const LONG_COMPUTE_EMA_US: u32 = 50_000;
+    /// The same for a dispatch in flight this long (nanoseconds), on any queue.
+    pub(crate) const LONG_COMPUTE_INFLIGHT_NS: u64 = 10_000_000;
+    /// After long compute retires there, other ready work goes before the next one for this long.
+    pub(crate) const LONG_COMPUTE_GAP_NS: u64 = 50_000_000;
     /// Jobs admitted to the engine per logical queue: enough to keep deep queues (`d=64`)
     /// queued back to back without scheduler backpressure stalls; exact prior-command
     /// dependencies still gate each one.
