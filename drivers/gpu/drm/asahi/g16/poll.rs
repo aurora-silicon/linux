@@ -679,13 +679,13 @@ pub(crate) fn stamp_reached(obs: u32, own: u32, tail: u32) -> bool {
     super::recovery::logic::stamp_reached(obs, own, tail)
 }
 
-/// The GPU interval of a retired compute command. 26B123 stores the ticks in the ASC-cached
-/// (`Class::FwCoherent`) work image: once the firmware has served the command, the line can stay
-/// in the ASC's cache, and the host then reads 0/0 until something evicts it. An idle GPU evicts
-/// nothing, so for a normal flight the interval is timing only, never a receipt. A flight still
-/// suspect after a recovery is the exception: the firmware can move the stamps of compute it
-/// cancelled at a restart to their targets without running it, so only its interval proves it ran
-/// (the abort grace bounds that wait). Unwritten, partial and torn reads give no interval.
+/// The GPU interval of a retired compute command, from the unit's uncached ITS pair
+/// (`compute_ticks()`). For a normal flight it is timing only, never a receipt: the service stamp
+/// already proves completion. A flight still suspect after a recovery is the exception: the
+/// firmware can move the stamps of compute it cancelled at a restart to their targets without
+/// running it, so only its interval proves it ran (the abort grace bounds that wait). A pair the
+/// firmware did not write (still the scrub's 0/0), a partial one and a torn read give no
+/// interval.
 pub(crate) fn compute_interval(ticks: Result<(u64, u64)>) -> Option<[u64; 4]> {
     match ticks {
         Ok((start, end)) if start != 0 && end >= start => Some([start, end, 0, 0]),
