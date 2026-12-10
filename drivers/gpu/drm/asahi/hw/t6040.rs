@@ -87,6 +87,7 @@ const BASE: Config = Config {
     max_mesh_workgroups: 256,
     firmware: fw::variant::Firmware::Identified(&[BUILD_25G83]),
     feed_policy: &crate::g17::feed::Policy::DEFAULT,
+    firmware_render_barriers: false,
     // Measured on the 20-core M4 Pro; the alternative below remains experimental.
     core_layout: CoreLayout {
         cores: Some((2, 20)),

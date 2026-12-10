@@ -953,7 +953,9 @@ impl crate::g17::Firmware {
         sources: &Arc<crate::g17::sync_input::Sources>,
         dependencies: &mut crate::g17::queue::render::RenderDependencies,
     ) -> Result<(KVec<crate::g17::sync_input::Hold>, u128, u64, u64, u64)> {
-        if !self.init.is_m5() {
+        if (!self.init.is_m5() && !self.primary.state.shared.firmware_render_barriers)
+            || packet.context.execution_share_id() == 0
+        {
             return Err(EINVAL);
         }
         sources.check()?;

@@ -279,6 +279,10 @@ pub(crate) struct Config {
     pub(crate) firmware: fw::variant::Firmware,
     /// Per-SoC host CPU feed and completion-receive policy.
     pub(crate) feed_policy: &'static feed::Policy,
+    /// Allow non-M5 render pairs to publish firmware source snapshots and resolve cross-queue
+    /// firmware render barriers when queues share a UAT execution context
+    /// (`execution_share_id != 0`).
+    pub(crate) firmware_render_barriers: bool,
     /// Layouts of the command buffers that follow the GPU's core layout.
     pub(crate) core_layout: CoreLayout,
 }
@@ -1486,6 +1490,7 @@ struct Shared {
     /// Shutdown removes this owning backedge after joining device work.
     #[pin]
     drm: Mutex<Option<AsahiDevRef>>,
+    firmware_render_barriers: bool,
     clusters: u32,
     active_cores: u32,
     variant: &'static fw::Variant,
@@ -2466,6 +2471,7 @@ impl Gpu {
             pin_init!(Shared {
                 drm <- new_mutex!(Some(dev.into()), "g17::Shared::drm"),
                 dev: dev.as_ref().as_ref().into(),
+                firmware_render_barriers: cfg.firmware_render_barriers,
                 clusters: id.num_clusters,
                 active_cores,
                 variant,

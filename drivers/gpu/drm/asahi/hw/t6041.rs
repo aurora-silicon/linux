@@ -57,6 +57,7 @@ pub(super) const BASE: Config = Config {
     max_mesh_workgroups: 0,
     firmware: fw::variant::Firmware::Identified(&[]),
     feed_policy: &crate::g17::feed::Policy::T6041,
+    firmware_render_barriers: true,
     core_layout: CoreLayout {
         cores: Some((4, 40)),
         alternate_core_masks: None,

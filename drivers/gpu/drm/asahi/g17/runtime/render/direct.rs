@@ -501,11 +501,12 @@ impl Backend {
             Err(error) => return Some(Err(error)),
         }
         let m5 = packet.context.is_m5();
+        let render_inputs = m5 || self.shared.firmware_render_barriers;
         let priority = packet.context.policy().priority();
         let generation = port.generation();
         let dev = self.shared.drm().ok()?;
         let mut direct_sources = if let Some(sources) = packet.completion.sources() {
-            Some(self.resolve_direct_render_sources(port, generation, m5, sources)?)
+            Some(self.resolve_direct_render_sources(port, generation, render_inputs, sources)?)
         } else {
             None
         };

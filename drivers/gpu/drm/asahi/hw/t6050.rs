@@ -142,6 +142,7 @@ pub(crate) const CONFIG: Config = Config {
     // Two clusters of ten cores. The buffers are sized for every core slot of the board, so the
     // board's cluster and slot counts admit the GPU, whichever cores are fused off.
     feed_policy: &crate::g17::feed::Policy::M5,
+    firmware_render_barriers: false,
     core_layout: CoreLayout {
         cores: None,
         alternate_core_masks: None,
@@ -305,6 +306,7 @@ pub(crate) const CONFIG_MAX: Config = Config {
     // Four clusters of ten cores. The buffers are sized for every core slot of the board, so the
     // board's cluster and slot counts admit the GPU, whichever cores are fused off.
     feed_policy: &crate::g17::feed::Policy::M5,
+    firmware_render_barriers: false,
     core_layout: CoreLayout {
         cores: None,
         alternate_core_masks: None,
@@ -421,6 +423,7 @@ pub(crate) const CONFIG_ULTRA: Config = Config {
     // buffers are sized for all 80 core slots and the board admits the GPU by clusters and slots:
     // parts with fused-off cores (64 enabled) take the same layout.
     feed_policy: &crate::g17::feed::Policy::M5,
+    firmware_render_barriers: false,
     core_layout: CoreLayout {
         cores: None,
         alternate_core_masks: None,
