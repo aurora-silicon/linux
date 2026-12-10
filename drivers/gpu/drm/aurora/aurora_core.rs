@@ -3332,29 +3332,84 @@ mod tests {
         use queue::render_pair;
         let depth = queue::render_depth(true, 2);
         /* A queue's first render takes its own pair, its second pair claimed. */
-        assert_eq!(render_pair(&[(0, 0, false), (0, 0, false)], depth), 0);
+        assert_eq!(render_pair(&[(0, 0, false), (0, 0, false)], depth, None), 0);
         /* Short renders stay on the busy pair up to its depth, then take the idle one. */
-        assert_eq!(render_pair(&[(1, 5, false), (0, 0, false)], depth), 0);
+        assert_eq!(render_pair(&[(1, 5, false), (0, 0, false)], depth, None), 0);
         assert_eq!(
-            render_pair(&[(depth - 1, 5, false), (0, 0, false)], depth),
+            render_pair(&[(depth - 1, 5, false), (0, 0, false)], depth, None),
             0
         );
-        assert_eq!(render_pair(&[(depth, 5, false), (0, 0, false)], depth), 1);
-        assert_eq!(render_pair(&[(3, 5, false), (7, 6, false)], depth), 1);
+        assert_eq!(
+            render_pair(&[(depth, 5, false), (0, 0, false)], depth, None),
+            1
+        );
+        assert_eq!(render_pair(&[(3, 5, false), (7, 6, false)], depth, None), 1);
         /* Sustained heavy renders: a busy pair holds one more, then the idle pair takes the
          * next, or the least loaded busy one. */
-        assert_eq!(render_pair(&[(1, 5, true), (0, 0, false)], depth), 0);
-        assert_eq!(render_pair(&[(2, 5, true), (0, 0, false)], depth), 1);
-        assert_eq!(render_pair(&[(2, 5, true), (1, 6, false)], depth), 1);
-        assert_eq!(render_pair(&[(3, 5, true), (2, 6, false)], depth), 1);
+        assert_eq!(render_pair(&[(1, 5, true), (0, 0, false)], depth, None), 0);
+        assert_eq!(render_pair(&[(2, 5, true), (0, 0, false)], depth, None), 1);
+        assert_eq!(render_pair(&[(2, 5, true), (1, 6, false)], depth, None), 1);
+        assert_eq!(render_pair(&[(3, 5, true), (2, 6, false)], depth, None), 1);
         /* Idle pairs: the one that took a render last. Full pairs: the least loaded. */
-        assert_eq!(render_pair(&[(0, 5, false), (0, 6, false)], depth), 1);
+        assert_eq!(render_pair(&[(0, 5, false), (0, 6, false)], depth, None), 1);
         assert_eq!(
-            render_pair(&[(depth, 6, false), (depth, 5, false)], depth),
+            render_pair(&[(depth, 6, false), (depth, 5, false)], depth, None),
             0
         );
         /* A queue holding one pair keeps it. */
-        assert_eq!(render_pair(&[(depth, 5, true)], depth), 0);
+        assert_eq!(render_pair(&[(depth, 5, true)], depth, None), 0);
+    }
+
+    /// Renders of a queue's two pairs are ordered by their footprints as stock plans an owner's
+    /// own renders (`an_own_overlap_prefers_its_pair`,
+    /// `overlaps_on_two_own_pairs_prefer_the_newer_and_never_wait`, g17/hazard.rs:225-250), and
+    /// a render joining a full pair goes to the other (`pick_for`, g17/queue/admission.rs).
+    #[test]
+    fn test_render_join() {
+        use queue::{render_join, render_pair, Footprint};
+        let fp = |start: u64, whole: bool| {
+            let mut cmd = ring::DecodedCmd::zeroed();
+            cmd.attachments.ranges[0] = (start, start + 0x1000);
+            cmd.attachments.count = 1;
+            if whole {
+                cmd.render.render_flags =
+                    uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS;
+            }
+            Footprint::of(&cmd).unwrap()
+        };
+        assert!(Footprint::of(&ring::DecodedCmd::zeroed()).is_none());
+        let mine = fp(0, false);
+        let near = fp(0x800, false);
+        let nearer = fp(0x400, false);
+        let far = fp(0x10000, false);
+        assert_eq!(render_join(&mine, [(1, 3, &near)]), Some(1));
+        assert_eq!(render_join(&mine, [(1, 3, &far)]), None);
+        assert_eq!(
+            render_join(&mine, [(0, 5, &near), (1, 9, &nearer)]),
+            Some(1)
+        );
+        assert_eq!(
+            render_join(&mine, [(0, 9, &near), (1, 5, &nearer)]),
+            Some(0)
+        );
+        /* Two whole-attachment renders never order on each other. */
+        let whole = fp(0, true);
+        assert_eq!(render_join(&whole, [(0, 3, &fp(0x800, true))]), None);
+        assert_eq!(render_join(&whole, [(0, 3, &near)]), Some(0));
+        /* The joined pair takes the render below its depth, else the least loaded other. */
+        let depth = queue::render_depth(true, 2);
+        assert_eq!(
+            render_pair(&[(3, 5, false), (1, 6, false)], depth, Some(0)),
+            0
+        );
+        assert_eq!(
+            render_pair(&[(depth, 5, false), (1, 6, false)], depth, Some(0)),
+            1
+        );
+        assert_eq!(
+            render_pair(&[(depth, 5, false), (depth, 6, false)], depth, Some(0)),
+            0
+        );
     }
 
     /// A render pair runs sustained heavy renders after two of 20 us or more in a row, as stock

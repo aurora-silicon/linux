@@ -319,6 +319,12 @@ pub(crate) const fn render_depth(is_m5: bool, pairs: usize) -> usize {
     }
 }
 
+/// Whether render `cmd` has a barrier on every earlier render of its queue, which covers any
+/// overlap with them (stock `Order::contains` of its prefix, g17/hazard.rs:185).
+fn render_covered(cmd: &ring::DecodedCmd) -> bool {
+    cmd.render.ta_prior_render != 0 || cmd.render.frag_prior_render != 0
+}
+
 /// Renders a busy pair of a queue running sustained heavy renders holds before its next render goes
 /// to the queue's idle pair (stock `SIBLING_BACKLOG`, g17/pairs.rs:180-183).
 const RENDER_SIBLING_BACKLOG: usize = 1;
@@ -332,7 +338,26 @@ const RENDER_SIBLING_BACKLOG: usize = 1;
 ///   `RENDER_SIBLING_BACKLOG`.
 /// - Otherwise the idle pair that took a render last, the queue's own on a tie.
 /// - Otherwise the least loaded pair, which the render waits on.
-pub(crate) fn render_pair(pairs: &[(usize, u64, bool)], depth: usize) -> usize {
+///
+/// A render that overlaps renders in flight (`join`, `render_join`) goes to that pair while it is
+/// below `depth`, else to the least loaded other pair below it, which then waits for the overlap
+/// in firmware (`pick_for`, `Plan::Join`, :1016-1039), else to that pair still.
+pub(crate) fn render_pair(
+    pairs: &[(usize, u64, bool)],
+    depth: usize,
+    join: Option<usize>,
+) -> usize {
+    if let Some(p) = join.filter(|&p| p < pairs.len()) {
+        if pairs[p].0 < depth {
+            return p;
+        }
+        return pairs
+            .iter()
+            .enumerate()
+            .filter(|&(i, q)| i != p && q.0 < depth)
+            .min_by_key(|&(i, q)| (q.0, u64::MAX - q.1, i))
+            .map_or(p, |(i, _)| i);
+    }
     let busy = || {
         pairs
             .iter()
@@ -363,6 +388,73 @@ pub(crate) fn render_pair(pairs: &[(usize, u64, bool)], depth: usize) -> usize {
         .enumerate()
         .min_by_key(|&(i, p)| (p.0, u64::MAX - p.1, i))
         .map_or(0, |(i, _)| i)
+}
+
+/// The ranges a render's tile stores may write in its queue's VM (its `DRM_AURORA_SUB_ATTACHMENTS`)
+/// and whether it covers whole attachments: stock's footprint of a render (`Footprint`,
+/// g17/hazard.rs; `Vm::render_footprint`, mmu/shared.rs:108-142).
+#[derive(Clone, Copy)]
+pub(crate) struct Footprint {
+    ranges: ring::Attachments,
+    whole: bool,
+}
+
+impl Footprint {
+    /// The footprint of render `cmd`; `None` without attachments, as stock has none then.
+    pub(crate) fn of(cmd: &ring::DecodedCmd) -> Option<Self> {
+        (cmd.attachments.count != 0).then_some(Self {
+            ranges: cmd.attachments,
+            whole: cmd.render.render_flags
+                & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS
+                != 0,
+        })
+    }
+
+    /// Whether two renders may write the same bytes, as stock tells (`Footprint::overlaps`,
+    /// g17/hazard.rs:82-97): two whole-attachment renders never do.
+    pub(crate) fn overlaps(&self, other: &Self) -> bool {
+        if self.whole && other.whole {
+            return false;
+        }
+        let mine = &self.ranges.ranges[..self.ranges.count];
+        let theirs = &other.ranges.ranges[..other.ranges.count];
+        mine.iter()
+            .any(|a| theirs.iter().any(|b| a.0 < b.1 && b.0 < a.1))
+    }
+}
+
+/// A render in flight on a pair of a queue of two, which later renders are ordered against by
+/// their footprints (stock `InFlight`, g17/queue/admission.rs:42-60): its stamp on its pair's
+/// slot, its place among the queue's renders, its fragment kick and its footprint.
+#[derive(Clone, Copy)]
+struct LiveRender {
+    stamp: u64,
+    seq: u64,
+    fs_kick: (u32, u64),
+    footprint: Footprint,
+}
+
+/// The pair a render of a queue of two goes to by its footprint, as stock plans an owner's
+/// renders (`hazard::plan`, g17/hazard.rs:143-208): the pair holding the newest render in flight
+/// it overlaps, so the pair's own order covers it (`Plan::Join`), or any pair (`None`). `live` is
+/// each pair's renders in flight that the render's barriers do not already cover, as `(pair,
+/// place, footprint)`.
+pub(crate) fn render_join<'a>(
+    footprint: &Footprint,
+    live: impl IntoIterator<Item = (usize, u64, &'a Footprint)>,
+) -> Option<usize> {
+    let mut newest: [Option<u64>; RENDER_PAIRS_MAX] = [None; RENDER_PAIRS_MAX];
+    for (pair, seq, other) in live {
+        if footprint.overlaps(other) {
+            newest[pair] = Some(newest[pair].map_or(seq, |s| s.max(seq)));
+        }
+    }
+    newest
+        .iter()
+        .enumerate()
+        .filter_map(|(pair, seq)| seq.map(|s| (s, pair)))
+        .max()
+        .map(|(_, pair)| pair)
 }
 
 /// Renders of one queue in flight before KICK waits for the oldest, each in its own descriptor,
@@ -4050,6 +4142,10 @@ struct QueueInner {
     last_comp_kick: [Option<(u32, u64)>; COMPUTE_CHANNELS_MAX],
     /// Per render pair, the FS QID and kick timestamp of its last render.
     last_fs_kick: [Option<(u32, u64)>; RENDER_PAIRS_MAX],
+    /// A queue of two pairs: each pair's renders in flight with a footprint, `render_depth` per
+    /// pair, indexed by stamp (`LiveRender`).
+    render_live: Option<KVVec<Option<LiveRender>>>,
+    render_live_seq: u64,
     pending_render_ts: bool,
     pending_comp_ts: bool,
     last_sksm_reset_gen: u64,
@@ -4081,6 +4177,15 @@ impl QueueInner {
                 .get_mut(ch - 1)
                 .map(|sib| &mut *sib.graph)
                 .ok_or(ENODEV),
+        }
+    }
+
+    /// Forget the renders in flight recorded for `pair`: a recovery killed them, or the pair's
+    /// graph went.
+    fn forget_live(&mut self, pair: usize) {
+        if let Some(live) = self.render_live.as_mut() {
+            let per_pair = live.len() / RENDER_PAIRS_MAX;
+            live[pair * per_pair..(pair + 1) * per_pair].fill(None);
         }
     }
 
@@ -4315,6 +4420,18 @@ impl Queue {
             core::ptr::write_bytes(prog_ptr.cast::<u8>(), 0, PAGE_SIZE);
         }
 
+        /* A queue that may run its renders on two pairs keeps their footprints. */
+        let render_live = if spec.render_pairs() > 1 {
+            let mut live = KVVec::new();
+            live.resize(
+                RENDER_PAIRS_MAX * render_depth(true, RENDER_PAIRS_MAX),
+                None,
+                GFP_KERNEL,
+            )?;
+            Some(live)
+        } else {
+            None
+        };
         let qid = fw.alloc_qid()?;
         let (event_id, mut classic_comp, user_stamp_cpu, stamp_base) = if spec.is_classic() {
             let pipe = match fw.checkout_classic_comp_pipe(qid) {
@@ -4429,6 +4546,8 @@ impl Queue {
                     last_was_compute: true,
                     last_comp_kick: [None; COMPUTE_CHANNELS_MAX],
                     last_fs_kick: [None; RENDER_PAIRS_MAX],
+                    render_live,
+                    render_live_seq: 0,
                     pending_render_ts: false,
                     pending_comp_ts: false,
                     last_sksm_reset_gen: 0,
@@ -5335,7 +5454,13 @@ impl Queue {
                             g.sksm_render_claim = Some(claim);
                         }
                         if self.spec.render_pairs() > 1 {
-                            rend_pair = self.pick_render_pair(ddev, &mut g);
+                            let join = if render_covered(cmd) {
+                                None
+                            } else {
+                                Footprint::of(cmd).and_then(|f| self.render_overlap(&g, &f, None))
+                            }
+                            .map(|(pair, _)| pair);
+                            rend_pair = self.pick_render_pair(ddev, &mut g, join);
                         }
                         let sr: &mut SksmRenderGraph = g.render_graph(rend_pair)?;
                         if let Err(r) = sr.ensure_targets(ddev, &self.vm, &layout) {
@@ -5607,6 +5732,8 @@ impl Queue {
                             g.last_sksm_reset_gen = prep_rgen;
                             g.last_comp_kick = [None; COMPUTE_CHANNELS_MAX];
                             g.last_fs_kick = [None; RENDER_PAIRS_MAX];
+                            g.forget_live(0);
+                            g.forget_live(1);
                         }
                         if is_compute {
                             if comp_ch == 0 && g.sksm_compute.is_none() {
@@ -6827,6 +6954,16 @@ impl Queue {
                         } else {
                             None
                         };
+                        /* Without such a barrier, the newest render in flight on the other pair
+                         * whose footprint this one overlaps (stock `publication_barriers`,
+                         * g17/queue/admission.rs:2119-2194). */
+                        let footprint = Footprint::of(cmd).filter(|_| g.render_live.is_some());
+                        let hazard_fs_kick = match footprint.as_ref() {
+                            Some(f) if !render_covered(cmd) => self
+                                .render_overlap(&g, f, Some(other_pair))
+                                .map(|(_, fs_kick)| fs_kick),
+                            _ => None,
+                        };
                         let sr: &mut SksmRenderGraph = g.render_graph(rend_pair)?;
                         let wn_turn = match (wn.take(), wn_share.take()) {
                             (Some(claim), _) => WnTurn::Own(claim),
@@ -7254,6 +7391,16 @@ impl Queue {
                             ta_deps[ta_deps_len] = (oqid, ots, 2u64);
                             ta_deps_len += 1;
                         }
+                        /* An overlap on the other pair orders this render's tiling behind that
+                         * render's fragment pass, class 2: stock does so on M5, where partial
+                         * renders are ordered, while another pair of the queue is busy
+                         * (`render_barriers`, g17/queue/render.rs:1077-1088), and a render
+                         * touching another's attachments never starts tiling before the other's
+                         * fragment pass is done (M5 render barrier rule). */
+                        if let Some((hqid, hts)) = hazard_fs_kick {
+                            ta_deps[ta_deps_len] = (hqid, hts, 2u64);
+                            ta_deps_len += 1;
+                        }
                         let comp_dep_class = m5_dependency_class(is_m5);
                         let mut ta_waited_comp = false;
                         if cmd.render.ta_prior_compute != 0 {
@@ -7578,6 +7725,18 @@ impl Queue {
 
                         let fs_qid_rec = sr.fs_qid;
                         g.last_fs_kick[rend_pair] = Some((fs_qid_rec, kick_ts));
+                        g.render_live_seq = g.render_live_seq.wrapping_add(1);
+                        let seq = g.render_live_seq;
+                        if let Some(live) = g.render_live.as_mut() {
+                            let per_pair = live.len() / RENDER_PAIRS_MAX;
+                            live[rend_pair * per_pair + (stamp_val as usize) % per_pair] =
+                                footprint.map(|footprint| LiveRender {
+                                    stamp: stamp_val,
+                                    seq,
+                                    fs_kick: (fs_qid_rec, kick_ts),
+                                    footprint,
+                                });
+                        }
                         /* On M5 another queue of the VM may wait for this pass's fragment kick in
                          * firmware, its queues sharing the VM's context (stock
                          * `firmware_render_sources`), unless host-written timestamps of this
@@ -8140,6 +8299,38 @@ impl Queue {
         pending
     }
 
+    /// The newest render in flight of `g` that `footprint` overlaps, on `pair` or on either pair
+    /// (`None`), as its pair and fragment kick (`render_join`).
+    fn render_overlap(
+        &self,
+        g: &QueueInner,
+        footprint: &Footprint,
+        pair: Option<usize>,
+    ) -> Option<(usize, (u32, u64))> {
+        let live = g.render_live.as_ref()?;
+        let per_pair = live.len() / RENDER_PAIRS_MAX;
+        let retired = [
+            self.render_stamp_slot.retired_lockless(),
+            g.render_sibling
+                .as_ref()
+                .map_or(u64::MAX, |sib| sib.slot.retired_lockless()),
+        ];
+        let entries = live.iter().enumerate().filter_map(|(i, e)| {
+            let p = i / per_pair;
+            e.as_ref()
+                .filter(|e| pair.is_none_or(|want| want == p) && e.stamp > retired[p])
+                .map(|e| (p, e))
+        });
+        let join = render_join(
+            footprint,
+            entries.clone().map(|(p, e)| (p, e.seq, &e.footprint)),
+        )?;
+        entries
+            .filter(|(p, e)| *p == join && footprint.overlaps(&e.footprint))
+            .max_by_key(|(_, e)| e.seq)
+            .map(|(p, e)| (p, e.fs_kick))
+    }
+
     /// Whether render pair `pair` of `g` has renders in flight.
     fn render_busy(&self, g: &QueueInner, pair: usize) -> bool {
         match pair {
@@ -8171,6 +8362,7 @@ impl Queue {
         &self,
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         g: &mut QueueInner,
+        join: Option<usize>,
     ) -> usize {
         let mut pairs = [(0usize, 0u64, false); RENDER_PAIRS_MAX];
         let own = &self.render_stamp_slot;
@@ -8185,7 +8377,7 @@ impl Queue {
             g.render_sibling_claimed = self.claim_render_sibling();
         }
         let held = if g.render_sibling_claimed { 2 } else { 1 };
-        let mut pair = render_pair(&pairs[..held], render_depth(true, RENDER_PAIRS_MAX));
+        let mut pair = render_pair(&pairs[..held], render_depth(true, RENDER_PAIRS_MAX), join);
         if pair == 1 && g.render_sibling.is_none() && self.bind_render_sibling(ddev, g).is_err() {
             self.unclaim_render_sibling();
             g.render_sibling_claimed = false;
@@ -8271,6 +8463,7 @@ impl Queue {
                         g.render_sibling_claimed = false;
                         g.last_fs_kick[1] = None;
                         g.render_order[1] = 0;
+                        g.forget_live(1);
                         Some(g.render_sibling.take())
                     }
                     _ => None,
