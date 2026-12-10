@@ -399,6 +399,10 @@ struct StampEntry {
     kick: u64,
     /// Its place in the device's publication order (`PUBLICATIONS`), from 1.
     published: u64,
+    /// G17P render: pending, unstarted, at a firmware restart (`mark_g17p_restart`). Firmware
+    /// runs it as usual afterwards; retired without its pass record, it did not run and ends
+    /// with ENODATA, never success (stock's `classify_unexecuted`, g17/replay.rs:41-46).
+    unstarted_at_restart: bool,
 }
 
 impl StampEntry {
@@ -412,7 +416,34 @@ impl StampEntry {
             fw_times: FwTimes::None,
             kick: 0,
             published: 0,
+            unstarted_at_restart: false,
         }
+    }
+}
+
+/// The oldest fresh render of a G17P pair at a firmware restart (`StampSlot::g17p_front`),
+/// stock's `Front` (g17/queue/render.rs:4961-4971).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum G17pFront {
+    /// Its tiler start or fragment end is written.
+    Started,
+    /// Neither is written. On G17P both are written once its vertex stage completes, so a
+    /// render whose vertex stage hangs reads so too.
+    Unstarted,
+    /// Every pending render finished both.
+    Finished,
+}
+
+/// A G17P render's pass record `[tiler start, fragment end]`, 0 while unwritten (stock
+/// `Memory::pass`, g17/queue/render/memory.rs:803-813).
+fn g17p_pass(p: *const u64) -> [u64; 2] {
+    shim::flush_inval_range(p.cast::<u8>(), 16);
+    // SAFETY: a G17P render's pass record is two u64s, mapped while the command can retire.
+    unsafe {
+        [
+            u64::from_le(core::ptr::read_volatile(p)),
+            u64::from_le(core::ptr::read_volatile(p.add(1))),
+        ]
     }
 }
 
@@ -479,6 +510,13 @@ pub(crate) struct StampSlot {
     /// M5: the cookie of the ContextKill the watchdog posted for this slot's timed-out compute
     /// context, which the queue's teardown takes over instead of posting another; 0 for none.
     watchdog_kill: AtomicU64,
+    /// G17P render pair: a firmware restart blamed its work as collateral while
+    /// `newest_executed` read `mark - 1` (`note_collateral`); 0 for none.
+    collateral: AtomicU64,
+    /// The latest publication ordinal among the commands this slot retired after running them:
+    /// failed, cancelled and unexecuted ones do not count (stock clears a pair's collateral mark
+    /// only on an executed retirement, g17/queue/render.rs:2976-2998).
+    newest_executed: AtomicU64,
 }
 
 // SAFETY: All interior state is synchronized by `SpinLockIrq`.
@@ -523,6 +561,8 @@ impl StampSlot {
             retired_at_ns: AtomicU64::new(0),
             allowance_ms: AtomicU32::new(0),
             watchdog_kill: AtomicU64::new(0),
+            collateral: AtomicU64::new(0),
+            newest_executed: AtomicU64::new(0),
         })
     }
 
@@ -643,6 +683,7 @@ impl StampSlot {
                 fw_times,
                 kick: 0,
                 published: PUBLICATIONS.fetch_add(1, Ordering::Relaxed) + 1,
+                unstarted_at_restart: false,
             },
         );
         g.head = g.head.wrapping_add(1);
@@ -783,6 +824,118 @@ impl StampSlot {
         )
     }
 
+    /// G17P render pair: the tiler start of its running render, the oldest pending one whose
+    /// tiler started and whose fragment end is unwritten, skipping the ones that have not
+    /// started and those a restart failed (stock `running` and `running_start`,
+    /// g17/queue/render.rs:2704-2725). `None` without one, or for a slot that is no G17P render
+    /// pair. Read while firmware is halted.
+    pub(crate) fn g17p_running_start(&self) -> Option<u64> {
+        let g = self.inner.lock();
+        let mut i = g.tail;
+        while i != g.head {
+            let e = &g.ring[i & STAMP_RING_MASK];
+            let FwTimes::G17pRender(p) = e.fw_times else {
+                return None;
+            };
+            if e.failed.is_none() {
+                let [start, end] = g17p_pass(p);
+                if start != 0 && end == 0 {
+                    return Some(start);
+                }
+            }
+            i = i.wrapping_add(1);
+        }
+        None
+    }
+
+    /// G17P render pair: the state of its oldest pending render that a restart did not fail and
+    /// that did not finish both stages, or `Finished` when every such render did (stock
+    /// `front_untouched`, g17/queue/render.rs:2678-2702, 4977-5001). `None` when nothing such is
+    /// pending or the slot is no G17P render pair. Read while firmware is halted.
+    pub(crate) fn g17p_front(&self) -> Option<G17pFront> {
+        let g = self.inner.lock();
+        let mut fresh = false;
+        let mut i = g.tail;
+        while i != g.head {
+            let e = &g.ring[i & STAMP_RING_MASK];
+            let FwTimes::G17pRender(p) = e.fw_times else {
+                return None;
+            };
+            i = i.wrapping_add(1);
+            if e.failed.is_some() {
+                continue;
+            }
+            fresh = true;
+            match g17p_pass(p) {
+                [0, 0] => return Some(G17pFront::Unstarted),
+                [s, e] if s != 0 && e != 0 => {}
+                _ => return Some(G17pFront::Started),
+            }
+        }
+        fresh.then_some(G17pFront::Finished)
+    }
+
+    /// At a G17P firmware restart, while firmware is halted and before it resumes: what each
+    /// pending command becomes, so that none reports success unless it runs afterwards (stock
+    /// marks the commands in flight before the firmware resumes, g17/recovery.rs:391-397).
+    /// - A guilty VM's (`guilty`) fails with EIO.
+    /// - A render whose tiler started and whose fragment end is unwritten was interrupted: the
+    ///   restart drops it, and it may have run partly, so it fails with ECANCELED and is never
+    ///   run again (stock `settle_interrupted_front`, g17/queue/render.rs:3236-3241).
+    /// - A render that has not started runs as usual after the restart (g17/replay.rs:41-46);
+    ///   retired without running, it ends with ENODATA (`unstarted_at_restart`).
+    /// - A render that finished both stages ran; it retires with its stamp.
+    /// - Any other command (G17P compute) fails with ECANCELED, as before.
+    ///
+    /// The failed ones end once every command before them retired (`retire_hardirq`). Returns
+    /// how many failed and how many were kept to run.
+    pub(crate) fn mark_g17p_restart(&self, guilty: bool) -> (usize, usize) {
+        let mut g = self.inner.lock();
+        let (mut failed, mut kept) = (0, 0);
+        let mut i = g.tail;
+        while i != g.head {
+            let e = &mut g.ring[i & STAMP_RING_MASK];
+            i = i.wrapping_add(1);
+            if e.failed.is_some() {
+                continue;
+            }
+            let fail = match (guilty, e.fw_times) {
+                (true, _) => Some(EIO),
+                (false, FwTimes::G17pRender(p)) => match g17p_pass(p) {
+                    [0, 0] => {
+                        e.unstarted_at_restart = true;
+                        kept += 1;
+                        None
+                    }
+                    [s, e] if s != 0 && e != 0 => None,
+                    _ => Some(ECANCELED),
+                },
+                (false, _) => Some(ECANCELED),
+            };
+            if fail.is_some() {
+                e.failed = fail;
+                failed += 1;
+            }
+        }
+        (failed, kept)
+    }
+
+    /// G17P render pair: a firmware restart blamed its work as collateral (stock
+    /// `note_collateral`, g17/recovery.rs:176-182). An executed retirement of its work clears
+    /// the mark.
+    pub(crate) fn note_collateral(&self) {
+        let newest = self.newest_executed.load(Ordering::Acquire);
+        self.collateral.store(newest + 1, Ordering::Release);
+    }
+
+    /// Whether an earlier restart blamed this pair's work as collateral and none of its work
+    /// ran to its end since (stock `collateral_before`, g17/recovery.rs:171-175, and
+    /// g17/queue/render.rs:2604-2611): its work hung the GPU again, so the hang is its own.
+    pub(crate) fn collateral_before(&self) -> bool {
+        let mark = self.collateral.load(Ordering::Acquire);
+        mark != 0 && self.newest_executed.load(Ordering::Acquire) + 1 == mark
+    }
+
     /// SKSM: the watchdog allowance of this slot's queue, ms.
     pub(crate) fn set_allowance(&self, ms: u32) {
         self.allowance_ms.store(ms, Ordering::Relaxed);
@@ -896,6 +1049,7 @@ impl StampSlot {
     fn retire_to(&self, hw_stamp: Option<u64>, gpu_ts: u64) -> u32 {
         let mut retired = 0u32;
         let mut newest = 0u64;
+        let mut executed = 0u64;
         let mut to_signal: [Option<Fence>; STAMP_RING_SIZE] = [const { None }; STAMP_RING_SIZE];
 
         {
@@ -928,7 +1082,9 @@ impl StampSlot {
                     None
                 };
                 let mut ticks = words.filter(|t| fw_times.valid(t));
-                if fw_times.unexecuted(ticks.as_ref()) {
+                if fw_times.unexecuted(ticks.as_ref())
+                    || (failed.is_none() && ticks.is_none() && g.ring[idx].unstarted_at_restart)
+                {
                     failed = Some(ENODATA);
                     ticks = None;
                 }
@@ -979,6 +1135,10 @@ impl StampSlot {
                 }
                 to_signal[retired as usize] = fence;
                 newest = newest.max(g.ring[idx].published);
+                if failed.is_none() {
+                    executed = executed.max(g.ring[idx].published);
+                }
+                g.ring[idx].unstarted_at_restart = false;
                 g.tail = g.tail.wrapping_add(1);
                 retired += 1;
             }
@@ -989,6 +1149,7 @@ impl StampSlot {
                 let since = if g.head == g.tail { 0 } else { now };
                 self.progress_ns.store(since, Ordering::Relaxed);
                 self.newest_retired.fetch_max(newest, Ordering::Relaxed);
+                self.newest_executed.fetch_max(executed, Ordering::Release);
                 self.retired_at_ns.store(now, Ordering::Relaxed);
             }
         }

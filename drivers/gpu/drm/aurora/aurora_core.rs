@@ -2384,6 +2384,94 @@ mod tests {
     }
 
     #[test]
+    fn test_g17p_collateral_mark() {
+        let slot = kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(10, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        )
+        .unwrap();
+        assert!(!slot.collateral_before());
+        let (_first, _) = slot.push(false).unwrap();
+        /* A restart blames the pair as collateral and drops its work: no retirement. */
+        slot.note_collateral();
+        assert!(slot.collateral_before());
+        slot.abort_all(ECANCELED);
+        assert!(slot.collateral_before());
+        /* Its next work runs and retires: a later blame is a first one again. */
+        let (_next, stamp) = slot.push(false).unwrap();
+        assert_eq!(slot.retire_hardirq(stamp, 1), 1);
+        assert!(!slot.collateral_before());
+        /* No G17P render record: no pass to read. */
+        assert!(slot.g17p_running_start().is_none());
+        assert!(slot.g17p_front().is_none());
+    }
+
+    #[test]
+    fn test_g17p_restart_marks() {
+        use fence::{FwTimes, G17pFront};
+        use kernel::dma_fence::RawDmaFence;
+        let slot = kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(11, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        )
+        .unwrap();
+        let push = |p: *const u64| {
+            slot.push_full(
+                &mut slot.prepare(false).unwrap(),
+                None,
+                FwTimes::G17pRender(p),
+            )
+            .unwrap()
+        };
+        // SAFETY: the fences are live; `error` is read after they signalled.
+        let error = |f: &kernel::dma_fence::Fence| unsafe { (*f.raw()).error };
+        /* Ran to its end, its stamp not stored yet; tiler started, fragment unwritten (the
+         * hang); two not started. */
+        let done: [u64; 2] = [100, 200];
+        let hung: [u64; 2] = [300, 0];
+        let mut later: [u64; 2] = [0, 0];
+        let unrun: [u64; 2] = [0, 0];
+        let (f1, s1) = push(done.as_ptr());
+        let (f2, _) = push(hung.as_ptr());
+        let (f3, _) = push(later.as_ptr());
+        let (f4, s4) = push(unrun.as_ptr());
+        /* Stock's `running` skips the finished one; `front` is the first unfinished one. */
+        assert_eq!(slot.g17p_running_start(), Some(300));
+        assert_eq!(slot.g17p_front(), Some(G17pFront::Started));
+        /* A restart blames the pair as collateral; the hang is interrupted, the rest kept. */
+        slot.note_collateral();
+        assert_eq!(slot.mark_g17p_restart(false), (1, 2));
+        /* The failed one is no longer running; the next fresh one has not started. */
+        assert_eq!(slot.g17p_running_start(), None);
+        assert_eq!(slot.g17p_front(), Some(G17pFront::Unstarted));
+        /* After the restart: the first ran (its stamp), the second ends with ECANCELED behind
+         * it, the third runs, and the last is retired without running. Only the executed ones
+         * count as the pair's progress: the interrupted hang does not clear its mark. */
+        assert_eq!(slot.retire_hardirq(s1, 1), 2);
+        assert_eq!((error(&f1), error(&f2)), (0, ECANCELED.to_errno()));
+        assert!(!slot.collateral_before());
+        slot.note_collateral();
+        later = [400, 500];
+        core::hint::black_box(&later);
+        assert_eq!(slot.retire_hardirq(s4, 1), 2);
+        assert_eq!((error(&f3), error(&f4)), (0, ENODATA.to_errno()));
+        assert!(!slot.collateral_before());
+        /* A restart that drops all the pair's work leaves its mark: a repeat blame convicts. */
+        let (f5, _) = push(hung.as_ptr());
+        slot.note_collateral();
+        assert_eq!(slot.mark_g17p_restart(false), (1, 0));
+        slot.retire_hardirq(s4, 1);
+        assert_eq!(error(&f5), ECANCELED.to_errno());
+        assert!(slot.collateral_before());
+        /* A guilty VM's work all fails with EIO. */
+        let (f6, _) = push(unrun.as_ptr());
+        assert_eq!(slot.mark_g17p_restart(true), (1, 0));
+        slot.retire_hardirq(s4, 1);
+        assert_eq!(error(&f6), EIO.to_errno());
+        assert_eq!(slot.in_flight(), 0);
+    }
+
+    #[test]
     fn test_progress_since() {
         let slot = kernel::sync::Arc::pin_init(
             fence::StampSlot::new_with_base(16, 0, core::ptr::null_mut()),

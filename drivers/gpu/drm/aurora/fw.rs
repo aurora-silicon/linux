@@ -1473,6 +1473,22 @@ pub(crate) fn sksm_renew(
     }
 }
 
+/// What a G17P firmware restart settled on (`Firmware::g17p_restart_verdict`): the ASIDs whose
+/// VMs are guilty, one bit each.
+struct G17pVerdict {
+    guilty: u64,
+}
+
+/// Where a G17P restart's blame fell (`Firmware::g17p_restart_verdict`).
+#[derive(Clone, Copy)]
+enum Blame {
+    /// Confirmed, or blamed again: the VM's work fails with EIO and the VM is lost.
+    Guilty(u32),
+    /// Unconfirmed, the first time: the VM's work is discarded with everyone's, the VM kept.
+    Collateral(u32),
+    None,
+}
+
 /// What the device's work did lately, for the SKSM watchdog's sharing rule: the newest
 /// publication ordinal any slot retired and when, and when any slot last retired a command.
 #[derive(Clone, Copy, Default)]
@@ -5758,6 +5774,11 @@ impl Firmware {
                     }
                 }
 
+                /* G17P: judge the restart from what the halted firmware left, before anything
+                 * moves (stock `recovery::service`, g17/recovery.rs:311-366). */
+                let verdict = (!is_classic && !is_m5)
+                    .then(|| self.g17p_restart_verdict(fw_gen, blamed_qid, blamed_gen, fault_asid));
+
                 /* Wait for any in-progress host kick publishers to drain out of rings/PointerBlocks
                  * before publishing recovery targets and acknowledging phase = 2, as stock's
                  * recovery waits for a publishing submitter on the device mutex. A kick neither
@@ -5780,9 +5801,31 @@ impl Firmware {
                     self.fail_stop("kick publishers did not leave the kick gate for a recovery");
                 }
 
+                /* G17P: every command still pending was in flight or queued at the restart. Each
+                 * is marked now, before firmware resumes, so that none reports success unless it
+                 * runs afterwards, whatever its stamp reads later (stock g17/recovery.rs:391-397):
+                 * a guilty VM's fails with EIO; an interrupted render with ECANCELED; a render
+                 * that had not started runs as usual (`StampSlot::mark_g17p_restart`). */
+                let mut restart_counts = (0usize, 0usize);
+                if let Some(v) = verdict.as_ref() {
+                    for ent in self.slots.lock().iter().flatten() {
+                        let guilty = v.guilty & (1u64 << (ent.asid & 63)) != 0;
+                        if guilty {
+                            ent.slot.note_fault_hardirq(
+                                kernel::uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT,
+                            );
+                        }
+                        let (failed, kept) = ent.slot.mark_g17p_restart(guilty);
+                        restart_counts.0 += failed;
+                        restart_counts.1 += kept;
+                    }
+                }
+
                 /* On SKSM (G17P HAL200 & M5 HAL300), publish PointerBlock[+0x50] = producer
-                 * on all retained queues BEFORE acknowledging phase = 2 so firmware drops
-                 * interrupted work instead of replaying it (G17P) or stalling in phase 2 (M5). */
+                 * on all retained queues BEFORE acknowledging phase = 2, as stock does
+                 * (g17/queue/render/memory.rs:305-315): G17P firmware then retires the work it
+                 * had started without running it again and runs the rest as usual
+                 * (g17/replay.rs:41-46); M5 firmware does not stall in phase 2. */
                 if !is_classic {
                     self.publish_sksm_recovery_targets();
                 }
@@ -5850,6 +5893,23 @@ impl Firmware {
                         let Some(ent) = slots[qid].as_ref() else {
                             continue;
                         };
+                        /* G17P: the commands were marked before firmware resumed. A guilty VM's
+                         * all fail now with EIO and a lost device; every other VM's interrupted
+                         * ones end with ECANCELED, kept out of its status, in order behind what
+                         * retires first, and the rest run (stock `note_interrupted`, `poisons`
+                         * and `report`, g17/completion.rs:904-945; g17/recovery.rs:391-397,
+                         * 415-425; g17/replay.rs:41-46). */
+                        if let Some(v) = verdict.as_ref() {
+                            if v.guilty & (1u64 << (ent.asid & 63)) != 0 {
+                                ent.slot.abort_all(EIO);
+                            } else {
+                                // SAFETY: as in `retire_qid_hardirq`.
+                                let hw_stamp =
+                                    unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) };
+                                ent.slot.retire_hardirq(hw_stamp, shim::timer_counter());
+                            }
+                            continue;
+                        }
                         let guilty = (blamed_qid >= 0
                             && ent.reg_gen == blamed_gen
                             && (qid as u32 == blamed_qid as u32
@@ -5868,6 +5928,18 @@ impl Firmware {
                             ent.slot.abort_all(ECANCELED);
                         }
                     }
+                    if verdict.is_some() && restart_counts != (0, 0) && !self.raw_dev.is_null() {
+                        // SAFETY: `raw_dev` is live for `Firmware` lifetime.
+                        let dev: &kernel::device::Device =
+                            unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                        dev_warn!(
+                            dev,
+                            "G17P GPU recovery gen {}: {} commands were interrupted and fail; {} renders that had not started run after the restart\n",
+                            fw_gen,
+                            restart_counts.0,
+                            restart_counts.1,
+                        );
+                    }
                     if !is_classic {
                         self.reclaim_quarantined_sksm();
                     }
@@ -5879,6 +5951,178 @@ impl Firmware {
             /* Outside the recovery window: dropping a pinned VM waits for recovery to end. */
             self.reclaim_quarantined_classic();
         }
+    }
+
+    /// G17P: whose fault a firmware restart is, read while firmware is halted in phase 1, as
+    /// stock attributes one (`recovery::service`, g17/recovery.rs:311-366, and `classify`).
+    /// The restart names a queue (`blamed_qid`, the restart record's stamp field: stock
+    /// `Event::Restart`, g17/fw/channels.rs:52-60, `State::request`, g17/recovery.rs:277-301),
+    /// which can be a bystander's whose render waits behind the hang. So:
+    /// - What completed before the halt retires now.
+    /// - A page fault (`fault_asid`) names its VM: guilty (`fault_override`).
+    /// - Else the running render (tiler started, fragment end unwritten) whose tiler started
+    ///   first is the hang, and its VM's running pairs are suspected; without one, the blamed
+    ///   pair's oldest unfinished render reading unstarted leaves the firmware's blame standing,
+    ///   and a blamed pair with nothing unfinished has no culprit (`render_culprit` and
+    ///   `culprit`, g17/runtime/render/recovery.rs:45-141; `front_untouched` and `running`,
+    ///   g17/queue/render.rs:2678-2725). A blamed compute queue keeps the firmware's blame
+    ///   (`host_fallback`).
+    /// - That blame is unconfirmed: the first time, its pair's work is collateral, discarded
+    ///   with everything else in flight while its VM keeps its device, and the pair is marked;
+    ///   a later restart that blames it again with none of its work retired in between makes
+    ///   its VM guilty (`collateral_before`, `note_collateral`, g17/recovery.rs:171-182; the
+    ///   rule in `classify`).
+    /// Which pending commands then fail, and which run after the restart, is
+    /// `StampSlot::mark_g17p_restart`'s, from the pass records; the firmware's recovery table is
+    /// not read. Stock reads firmware slot keys first (`Sources::attribute`,
+    /// g17/recovery/attribution.rs:173-214) only on the 26A428 firmware, whose key address it
+    /// knows (hw/t8140.rs:453-456); on others the host records decide, as here.
+    fn g17p_restart_verdict(
+        &self,
+        gen: u64,
+        blamed_qid: i32,
+        blamed_gen: u64,
+        fault_asid: u32,
+    ) -> G17pVerdict {
+        let slots = self.slots.lock();
+        for ent in slots.iter().flatten() {
+            // SAFETY: as in `retire_qid_hardirq`.
+            let hw_stamp = unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) };
+            ent.slot.retire_hardirq(hw_stamp, shim::timer_counter());
+        }
+        let is_render = |e: &SlotEntry| e.watch.is_some_and(|w| w.sksm.is_some_and(|s| s.render));
+        let blamed = slots
+            .iter()
+            .enumerate()
+            .filter_map(|(qid, o)| o.as_ref().map(|e| (qid as i32, e)))
+            .find(|&(qid, e)| {
+                blamed_qid >= 0
+                    && e.reg_gen == blamed_gen
+                    && (qid == blamed_qid || e.aux_qid as i32 == blamed_qid)
+            })
+            .map(|(_, e)| e);
+        /* The running render whose tiler started first; each one is logged with how long before
+         * the halt its tiler started, on the pass records' timebase, as stock logs its evidence
+         * (`render_culprit`, g17/runtime/render/recovery.rs:53-64). */
+        let now_ns = shim::counter_to_ns(shim::timer_counter(), shim::timer_freq());
+        let mut running: Option<(u64, u32)> = None;
+        for (qid, e) in slots
+            .iter()
+            .enumerate()
+            .filter_map(|(qid, o)| o.as_ref().map(|e| (qid, e)))
+            .filter(|(_, e)| is_render(e))
+        {
+            let Some(start) = e.slot.g17p_running_start() else {
+                continue;
+            };
+            if !self.raw_dev.is_null() {
+                // SAFETY: `raw_dev` is live for `Firmware` lifetime.
+                let dev: &kernel::device::Device =
+                    unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                let age_us = now_ns.saturating_sub(shim::counter_to_ns(
+                    start,
+                    crate::fence::COMMAND_TIMESTAMP_HZ,
+                )) / 1000;
+                dev_warn!(
+                    dev,
+                    "G17P recovery gen {}: running render of asid {} (queues {}/{}): tiler start {} ({} us before the halt)\n",
+                    gen,
+                    e.asid,
+                    e.aux_qid,
+                    qid,
+                    start,
+                    age_us,
+                );
+            }
+            if running.is_none_or(|(first, _)| start < first) {
+                running = Some((start, e.asid));
+            }
+        }
+        let (verdict, why) = if fault_asid != 0 {
+            (Blame::Guilty(fault_asid), "a GPU page fault of its VM")
+        } else if let Some((_, asid)) = running {
+            /* Its VM's running pairs are suspected. */
+            let suspects = slots.iter().flatten().filter(|e| {
+                e.asid == asid && is_render(e) && e.slot.g17p_running_start().is_some()
+            });
+            (
+                Self::unconfirmed(asid, suspects),
+                "its render was the first one running",
+            )
+        } else {
+            match blamed {
+                None => (Blame::None, "the blamed queue has no owner"),
+                Some(e) if !is_render(e) => (
+                    Self::unconfirmed(e.asid, core::iter::once(e)),
+                    "the firmware's blame of a compute queue",
+                ),
+                /* Without a running render: the blamed pair's oldest fresh render decides
+                 * (stock `culprit`, g17/runtime/render/recovery.rs:136-140, and `host_fallback`,
+                 * g17/recovery/attribution.rs:217-226). */
+                Some(e) => match e.slot.g17p_front() {
+                    Some(crate::fence::G17pFront::Unstarted) => (
+                        Self::unconfirmed(e.asid, core::iter::once(e)),
+                        "its blamed render reads unstarted",
+                    ),
+                    Some(crate::fence::G17pFront::Finished) => {
+                        (Blame::None, "every render of the blamed pair finished")
+                    }
+                    Some(crate::fence::G17pFront::Started) | None => (
+                        Self::unconfirmed(e.asid, core::iter::once(e)),
+                        "the firmware's blame stands",
+                    ),
+                },
+            }
+        };
+        drop(slots);
+        if !self.raw_dev.is_null() {
+            // SAFETY: `raw_dev` is live for `Firmware` lifetime.
+            let dev: &kernel::device::Device =
+                unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+            match verdict {
+                Blame::Guilty(asid) => dev_warn!(
+                    dev,
+                    "G17P recovery gen {}: firmware blamed queue {}; asid {} guilty: {}\n",
+                    gen,
+                    blamed_qid,
+                    asid,
+                    why,
+                ),
+                Blame::Collateral(asid) => dev_warn!(
+                    dev,
+                    "G17P recovery gen {}: firmware blamed queue {}; asid {} collateral, its work discarded and its device kept: {}\n",
+                    gen,
+                    blamed_qid,
+                    asid,
+                    why,
+                ),
+                Blame::None => dev_warn!(
+                    dev,
+                    "G17P recovery gen {}: firmware blamed queue {}; no culprit: {}\n",
+                    gen,
+                    blamed_qid,
+                    why,
+                ),
+            }
+        }
+        G17pVerdict {
+            guilty: match verdict {
+                Blame::Guilty(asid) => 1u64 << (asid & 63),
+                _ => 0,
+            },
+        }
+    }
+
+    /// Unconfirmed blame of `asid` on its `pairs`: guilty when a restart blamed one of them
+    /// before and none of its work retired since; else collateral, and they are marked.
+    fn unconfirmed<'a>(asid: u32, pairs: impl Iterator<Item = &'a SlotEntry> + Clone) -> Blame {
+        if pairs.clone().any(|e| e.slot.collateral_before()) {
+            return Blame::Guilty(asid);
+        }
+        for e in pairs {
+            e.slot.note_collateral();
+        }
+        Blame::Collateral(asid)
     }
 
     /// Check out a device-lifetime Classic 27.2 Compute pipe for `qid` (`0..16`, events `15..=30`).
