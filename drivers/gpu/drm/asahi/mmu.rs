@@ -453,6 +453,34 @@ impl Drop for MappingMutation {
     }
 }
 
+/// Both GPUVM guards hold the VM reservation. Even a concurrent deferred BO
+/// cleanup must acquire it before destroying an unlinked BO (RESV_PROTECTED).
+trait UnmapBatch {
+    fn inner(&mut self) -> &mut VmInner;
+
+    fn with_deferred_tlbi(&mut self, unmap: impl FnOnce(&mut Self) -> Result) -> Result {
+        // Keep cached mapping proofs unavailable until the final barrier, even
+        // when a later callback fails after earlier GPUVAs have been removed.
+        let _mutation = self.inner().mapping_addition();
+        self.inner().deferred_tlbi = Some(KVec::new());
+        let result = unmap(self);
+        self.inner().flush_deferred_tlbi();
+        result
+    }
+}
+
+impl UnmapBatch for gpuvm::GpuVmInnerGuard<'_, VmInner> {
+    fn inner(&mut self) -> &mut VmInner {
+        self
+    }
+}
+
+impl UnmapBatch for gpuvm::UniqueRefGpuVm<VmInner> {
+    fn inner(&mut self) -> &mut VmInner {
+        self.data()
+    }
+}
+
 /// The most bytes of the client-private window one VM has had mapped at a time.
 static CLIENT_PRIVATE_HIGH_WATER: AtomicU64 = AtomicU64::new(0);
 
@@ -504,11 +532,11 @@ struct VmInner {
     /// Firmware-visible shared L2 window mirrored dynamically on kernel mappings.
     #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
     firmware_window: Option<FirmwareWindow>,
-    /// Accumulated TLB invalidation ranges deferred during a batched VM_BIND.
+    /// Accumulated TLB invalidation ranges deferred while the VM reservation is held.
     deferred_tlbi: Option<KVec<(u64, u64)>>,
 }
 
-/// Merged ranges of a batched VM_BIND above which its flush invalidates whole ASIDs.
+/// Maximum number of merged ranges before a user-only flush invalidates whole ASIDs.
 const DEFERRED_TLBI_MAX_RANGES: usize = 64;
 
 /// Sorts `ranges` by address and merges overlapping or touching ones in place.
@@ -1245,7 +1273,7 @@ impl VmInner {
         self.tlbi_contexts_naming_root(iova, size as usize);
     }
 
-    /// Flush all TLB invalidation ranges accumulated during a batched VM_BIND, merged. Above
+    /// Flush all TLB invalidation ranges accumulated under the VM reservation. Above
     /// [`DEFERRED_TLBI_MAX_RANGES`] merged ranges, none of them in the upper half (whose leaves
     /// may be global), each ASID is invalidated whole instead, as arm64 does above
     /// `MAX_DVM_OPS`.
@@ -1262,7 +1290,8 @@ impl VmInner {
             && ranges.last().is_some_and(|&(iova, size)| {
                 !mem::may_be_global(iova.saturating_add(size).saturating_sub(1) as usize)
             });
-        if let Some(asid) = self.slot() {
+        let slot = self.slot();
+        if let Some(asid) = slot {
             mem::sync();
             if whole {
                 mem::tlbi_asid(asid as u8);
@@ -1289,7 +1318,9 @@ impl VmInner {
             for ctx in 0..UAT_NUM_CTX {
                 if contexts & (1 << ctx) != 0 {
                     if whole {
-                        mem::tlbi_asid(ctx as u8);
+                        if slot != Some(ctx as u32) {
+                            mem::tlbi_asid(ctx as u8);
+                        }
                         continue;
                     }
                     for &(iova, size) in ranges.iter() {
@@ -3840,8 +3871,11 @@ impl Vm {
         self.unmap_range_commit(dev, iova, size, true)
     }
 
-    fn unmap_prepared_cleanup(&self, unmap: &mut bind::PreparedUserUnmap) -> Result {
-        let mut inner = self.gpuvm.lock_inner();
+    fn unmap_prepared_locked(
+        &self,
+        inner: &mut gpuvm::GpuVmInnerGuard<'_, VmInner>,
+        unmap: &mut bind::PreparedUserUnmap,
+    ) -> Result {
         let mut ctx = StepContext::new(None, Prot::default(), &mut unmap.resources)?;
         // SAFETY: step_unmap/step_remap modify this VM's translations and
         // immediate GPUVA metadata only, using the retained split nodes. They
@@ -3850,8 +3884,6 @@ impl Vm {
         if result.is_ok() {
             self.untrack_shared_range(unmap.iova, unmap.size);
         }
-        drop(inner);
-        self.bo_deferred_cleanup();
         result
     }
 
@@ -3904,7 +3936,9 @@ impl Vm {
 
         if let Some(bo) = vm_exec.unique_gpuvm.find_bo(gem) {
             mod_dev_dbg!(self.dev, "MMU: bo_unmap\n");
-            let result = vm_exec.unique_gpuvm.bo_unmap(&mut ctx, &bo);
+            let result = vm_exec
+                .unique_gpuvm
+                .with_deferred_tlbi(|vm| vm.bo_unmap(&mut ctx, &bo));
             if result.is_ok() {
                 // The close callback or deferred object list retains this GEM,
                 // so clearing its candidate cannot release its final reference.
@@ -3954,7 +3988,9 @@ impl Vm {
         }
 
         mod_dev_dbg!(self.dev, "MMU: deferred bo_unmap\n");
-        let result = vm_exec.unique_gpuvm.bo_unmap(&mut ctx, &bo);
+        let result = vm_exec
+            .unique_gpuvm
+            .with_deferred_tlbi(|vm| vm.bo_unmap(&mut ctx, &bo));
         if result.is_ok() {
             self.untrack_shared_object_before(gem, sequence);
         }
@@ -3971,11 +4007,13 @@ impl Vm {
     /// walking the VM without allocating. This is also the ENOMEM fallback.
     fn drop_mappings_filtered(&self, gem: &gem::Object, sequence: u64) -> Result {
         let mut inner = self.gpuvm.lock_inner();
-        let result = inner.unmap_object_where(
-            gem,
-            |va| va.data().bind_sequence <= sequence,
-            VmInner::unmap_gpuva,
-        );
+        let result = inner.with_deferred_tlbi(|inner| {
+            inner.unmap_object_where(
+                gem,
+                |va| va.data().bind_sequence <= sequence,
+                VmInner::unmap_gpuva,
+            )
+        });
         if result.is_ok() {
             self.untrack_shared_object_before(gem, sequence);
         }
@@ -3988,7 +4026,8 @@ impl Vm {
     /// accepted object cleanup just because an exec or operation list failed.
     fn drop_mappings_low_memory(&self, gem: &gem::Object) -> Result {
         let mut inner = self.gpuvm.lock_inner();
-        let result = inner.unmap_object(gem, VmInner::unmap_gpuva);
+        let result =
+            inner.with_deferred_tlbi(|inner| inner.unmap_object(gem, VmInner::unmap_gpuva));
         if result.is_ok() {
             self.untrack_shared_object(gem);
         }
