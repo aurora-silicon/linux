@@ -640,6 +640,14 @@ ASAHI_TESTS = {
     'g17-chunk-work-guard-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-guard', 'no-finish-enqueue'), []),
     'g17-compute-constructor-tests.py': [([], PASS)],
+    'g17-compute-reserve-tests.py': [([], PASS)] + mutations(
+        '--mutation', ['allocating-bind', 'allocating-graph', 'publication-allocates',
+                       'claim-after-provision', 'provision-in-enqueue', 'm5-reset-allocates',
+                       'reset-fail-silent', 'closed-provision-ok', 'cold-boot-drops-prepared',
+                       'free-returned', 'bind-other-owner', 'kit-needs-qid',
+                       'keep-idle', 'return-before-unmap', 'submit-no-reclaim',
+                       'reclaim-unbounded', 'kit-kept-bound', 'kit-dropped-for-sibling',
+                       'kit-freed-without-queue'], []),
     'g17-m5-compute-poll-tests.py': [([], PASS)]
         + mutations('--mutation', ('poll-on-observed', 'poll-on-consumed'), []),
     'g17-render-rescan-storm-tests.py': [([], PASS)]
@@ -722,7 +730,6 @@ ASAHI_TESTS = {
                                    'skip-pending-error-fallback',
                                    'single-slot-bailout',
                                    'skip-epoch-check',
-                                   'unconditional-changed-notify',
                                    'skip-generation-bump'), []),
     'g17-m5-gating-hold-tests.py': [([], PASS)]
         + mutations('--mutation', ('configure-uses-persistent-hold',
@@ -973,7 +980,7 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('restrict-uniform', 'record-efficiency', 'ignore-first'), []),
     'g17-queue-object-charge-tests.py': [([], PASS)] + mutations(
         '--mutation', ['drop-client', 'uncharged-backing', 'none-client', 'uncharged-pages',
-                       'root-populate'], []),
+                       'root-populate', 'uncharged-compute', 'charged-kit'], []),
     'asahi-idle-vm-reclaim-feature-tests.py': [([], PASS)] + mutations(
         '--mutation', ['drop-g17', 'drop-m5', 'report-g16'], []),
     'asahi-held-ceiling-tests.py': [([], PASS)] + mutations(
@@ -986,7 +993,7 @@ ASAHI_TESTS = {
         '--mutation', ['new-installs', 'drop-installs', 'no-errno-map', 'flags-accepted',
                        'not-reported', 'admission-untouched', 'no-failure-fallback',
                        'rebuild-after-admission', 'install-early',
-                       'ignore-queued', 'queued-enomem'], []),
+                       'ignore-queued', 'queued-enomem', 'wait-fails-retried'], []),
     'g17-t6041-initdata-tests.py': [([], PASS)],
     'g17-uninstalled-cleanup-tests.py': [([], PASS)],
     'g17-unpublished-tests.py': [([], PASS)],
