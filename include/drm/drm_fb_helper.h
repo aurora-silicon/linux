@@ -155,6 +155,14 @@ struct drm_fb_helper {
 	struct work_struct resume_work;
 
 	/**
+	 * @damage_held:
+	 *
+	 * The damage worker has held damage in the current system sleep, so it
+	 * logs that once per sleep. Only the damage worker uses it.
+	 */
+	bool damage_held;
+
+	/**
 	 * @lock:
 	 *
 	 * Top-level FBDEV helper lock. This protects all internal data

@@ -385,9 +385,13 @@ static void drm_fb_helper_damage_work(struct work_struct *work)
 
 	/* The damage stays accumulated: the first damage after the resume blits it. */
 	if (drm_fb_helper_in_system_sleep(helper)) {
-		drm_dbg(helper->dev, "fbdev damage held in a system sleep\n");
+		/* Once per sleep: on a debug console each message would queue this worker again. */
+		if (!helper->damage_held)
+			drm_dbg(helper->dev, "fbdev damage held in a system sleep\n");
+		helper->damage_held = true;
 		return;
 	}
+	helper->damage_held = false;
 
 	drm_fb_helper_fb_dirty(helper);
 }
