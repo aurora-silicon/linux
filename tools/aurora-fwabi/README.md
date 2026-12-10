@@ -103,7 +103,8 @@ that must fail.
   instantiates (12.3 21E230, 12.4 21F2081 and 13.5 22G74 restore images). Kext
   objects (QueueInfo) come from the kernelcache; the seven microsequence ops
   (`microseq::<Op>`) come from the ARM GPU firmware of the same images (the
-  interpreter's loads and stores through the op pointer, per opcode). Every
+  interpreter's loads and stores through the op pointer, per opcode; armfw_g13g,
+  armfw_g14g, and armfw_g14c for G14X). Every
   access must start a field of that combination's layout, cover whole
   consecutive fields, lie inside an opaque byte array or read the high word of
   an 8-byte field, unless it is listed (UNMATCHED, with a reason). Every `#[ver]`
