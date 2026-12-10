@@ -1587,6 +1587,11 @@ struct apple_dcp {
 	bool phy_managed_by_typec;
 	bool typec_cable_connected;
 	/*
+	 * hpd_mutex for writes: the firmware refused the release of a display
+	 * unplugged; see dcp_fabric_unplug_pending().
+	 */
+	bool typec_unplug_pending;
+	/*
 	 * T8132 dcpext: a teardown call timed out; the firmware's late
 	 * Activate/Deactivate belong to it until its answer is in.
 	 */
