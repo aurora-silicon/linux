@@ -724,16 +724,18 @@ pub(crate) fn classic_outranked(
     waiters.into_iter().any(|(v, p)| v != vm_id && p < prio)
 }
 
-/// Unsignaled fences of `list` from VMs other than `vm_id` go to `to_wait`; signaled ones leave
-/// the list.
-fn other_vms_fences(list: &mut KVec<(u32, Fence)>, vm_id: u32, to_wait: &mut KVec<Fence>) {
+/// The last unsignaled fence of `list` from a VM other than `vm_id` goes to `to_wait`, which a
+/// command another VM's work keeps out waits behind; signaled ones leave the list. Never
+/// allocates: one fence is all a KICK keeps a command behind, and it looks again once that
+/// fence signals.
+fn other_vms_fences(list: &mut KVec<(u32, Fence)>, vm_id: u32, to_wait: &mut Option<Fence>) {
     let mut i = 0usize;
     while i < list.len() {
         if shim::fence_is_signaled(list[i].1.raw()) {
             let _ = list.swap_remove(i);
         } else {
             if list[i].0 != vm_id {
-                let _ = to_wait.push(list[i].1.clone(), GFP_KERNEL);
+                *to_wait = Some(list[i].1.clone());
             }
             i += 1;
         }
@@ -829,12 +831,13 @@ impl ClassicEngineTrack {
 
     /// What a render of `vm_id` (with mesh shading if `mesh`) waits for: other VMs' running
     /// computes, and their running renders with mesh shading, or any of their renders if this
-    /// one has mesh shading, go to `to_wait`. Returns whether another VM is publishing such work.
+    /// one has mesh shading; the last of them goes to `to_wait`. Returns whether another VM is
+    /// publishing such work.
     pub(crate) fn render_blockers(
         &mut self,
         vm_id: u32,
         mesh: bool,
-        to_wait: &mut KVec<Fence>,
+        to_wait: &mut Option<Fence>,
     ) -> bool {
         other_vms_fences(&mut self.active_comps, vm_id, to_wait);
         if mesh {
@@ -6289,10 +6292,10 @@ impl Firmware {
         let now = shim::timer_ns();
         let mut tr = self.classic_engine_track.lock();
         tr.prune_waiters(now);
-        let mut to_wait: KVec<Fence> = KVec::new();
+        let mut to_wait: Option<Fence> = None;
         other_vms_fences(&mut tr.active_comps, vm_id, &mut to_wait);
         other_vms_fences(&mut tr.active_renders, vm_id, &mut to_wait);
-        if let Some(f) = to_wait.pop() {
+        if let Some(f) = to_wait {
             tr.note_waiter(turn, vm_id, Some(f.clone()), now);
             return Ok(ClassicClaim::Blocked(Some(f)));
         }
@@ -6348,9 +6351,9 @@ impl Firmware {
         let now = shim::timer_ns();
         let mut tr = self.classic_engine_track.lock();
         tr.prune_waiters(now);
-        let mut to_wait: KVec<Fence> = KVec::new();
+        let mut to_wait: Option<Fence> = None;
         let peer = tr.render_blockers(vm_id, mesh, &mut to_wait);
-        if let Some(f) = to_wait.pop() {
+        if let Some(f) = to_wait {
             tr.note_waiter(turn, vm_id, Some(f.clone()), now);
             return Ok(ClassicClaim::Blocked(Some(f)));
         }

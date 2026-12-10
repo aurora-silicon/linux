@@ -2104,7 +2104,9 @@ mod tests {
     }
 
     /// Classic renders of different VMs run side by side unless either has mesh shading, and
-    /// none runs beside another VM's compute (stock g16/engine.rs:203-213 and 1597-1604).
+    /// none runs beside another VM's compute (stock g16/engine.rs:203-213 and 1597-1604). A
+    /// render kept out is kept behind one fence of the work that keeps it out, found without
+    /// allocating.
     #[test]
     fn test_classic_mesh_renders_exclude_other_vms() {
         let slot = ok!(kernel::sync::Arc::pin_init(
@@ -2114,31 +2116,35 @@ mod tests {
         let (plain, _) = ok!(slot.push(false));
         let (mesh, last) = ok!(slot.push(false));
         let mut tr = fw::ClassicEngineTrack::new();
-        let mut wait = KVec::new();
+        let mut wait = None;
         ok!(tr.claim_render(1, false));
         tr.note_render(1, &plain, false);
         tr.release_render(1, false);
         /* Beside VM 1's render, VM 2's render goes on, its mesh render waits. */
         assert!(!tr.render_blockers(2, false, &mut wait));
-        assert!(wait.is_empty());
+        assert!(wait.is_none());
         assert!(!tr.render_blockers(2, true, &mut wait));
-        assert_eq!(wait.len(), 1);
+        assert!(wait.is_some());
         /* A VM never waits for itself. */
-        wait.clear();
+        wait = None;
         assert!(!tr.render_blockers(1, true, &mut wait));
-        assert!(wait.is_empty());
+        assert!(wait.is_none());
         /* A mesh render of VM 1 holds back VM 2's renders too, from its claim until it ends. */
         ok!(tr.claim_render(1, true));
         assert!(tr.render_blockers(2, false, &mut wait));
         tr.note_render(1, &mesh, true);
         tr.release_render(1, true);
-        wait.clear();
+        wait = None;
         assert!(!tr.render_blockers(2, false, &mut wait));
-        assert_eq!(wait.len(), 1);
-        assert_eq!(slot.retire_hardirq(last, 1), 2);
-        wait.clear();
+        assert!(wait.is_some());
+        /* VM 2's mesh render waits behind VM 1's newest render. */
+        wait = None;
         assert!(!tr.render_blockers(2, true, &mut wait));
-        assert!(wait.is_empty());
+        assert!(wait.is_some());
+        assert_eq!(slot.retire_hardirq(last, 1), 2);
+        wait = None;
+        assert!(!tr.render_blockers(2, true, &mut wait));
+        assert!(wait.is_none());
     }
 
     /// Stock's admission tests (g17/traversal.rs:118-276), `traversal` being `exclusive` here.
