@@ -1817,7 +1817,8 @@ impl SepData {
     /// for a catacomb and, unless `any`, its enrolled set: the configured
     /// user's, or for a key under `bag` that bag user's own, the only one a
     /// touch for the key is matched in (`key_touch_wait`). For a bag the
-    /// caller holds a capture lease, and the bag must be unlocked.
+    /// caller holds a capture lease, the bag must be unlocked (`EACCES`), and
+    /// its user must have a finger enrolled (`ENODATA`).
     fn key_user_acl(&self, bag: Option<u32>, and_passcode: bool, any: bool) -> Result<BioAcl> {
         if !self.touchid_started.load(Relaxed) {
             return Err(ENODEV);
@@ -1827,6 +1828,10 @@ impl SepData {
                 // Loading the bag user's catacomb needs it.
                 let _writer = self.catacomb_writer.lock();
                 let subject = self.userbag_bio_subject(uid)?.ok_or(EACCES)?;
+                // The enclave has no catacomb to name until a finger is in it.
+                if self.enclave_identities_for(subject.user).ok_or(EIO)?.is_empty() {
+                    return Err(ENODATA);
+                }
                 self.catacomb_binding(subject.user)?
             }
             None => self.catacomb_binding(crate::SBIO_PROBE_USER_ID)?,

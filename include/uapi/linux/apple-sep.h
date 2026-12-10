@@ -338,8 +338,9 @@ struct sep_bio_rearm {
  * password; EACCES still means the finger did not match). SEP_KEY_SIGN
  * and SEP_KEY_UNSEAL refuse it with EINVAL before asking for a touch.
  * Both kinds take the fingers enrolled in the bag user's own domain. Making
- * one needs the bag unlocked by its password (EACCES otherwise), and is
- * EBUSY while another Touch ID operation has the sensor.
+ * one needs the bag unlocked by its password (EACCES otherwise) and a finger
+ * in that domain (ENODATA otherwise), and is EBUSY while another Touch ID
+ * operation has the sensor.
  * SEP_KEY_CREATE_DEVICE_PASSCODE alone and the OR form stay reserved
  * (EOPNOTSUPP); any other combination is EINVAL.
  *
