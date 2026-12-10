@@ -2955,7 +2955,7 @@ mod tests {
             let mut outside = 0usize;
             for q in 0..l.table_bytes / 8 {
                 let mut w = [0u8; 8];
-                w.copy_from_slice(&buf[q * 8..q * 8 + 8]);
+                w.copy_from_slice(ok!(buf.get(q * 8..q * 8 + 8)));
                 let want = u64::from_le_bytes(w);
                 if l.table_qword(q) != want {
                     mismatches += 1;
@@ -3873,9 +3873,9 @@ mod tests {
         ];
         for m in mixes {
             if let Some((i, zero)) = pick(m, b) {
-                let dirty = matches!(m[i], Owned(o) if o != 0 && o != b);
+                let dirty = matches!(*ok!(m.get(i)), Owned(o) if o != 0 && o != b);
                 assert!(!dirty || zero);
-                assert!(m[i] != Taken);
+                assert!(*ok!(m.get(i)) != Taken);
             }
         }
     }
