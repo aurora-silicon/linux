@@ -86,11 +86,10 @@ mod hw {
     #[derive(PartialEq)]
     pub enum Platform { Adt, AdtWithPmp, DeviceTree }
 }
-struct Config { platform: hw::Platform, chip_id: u32 }
-static CONFIG: Config = Config { platform: hw::Platform::Adt, chip_id: 0x6031 };
-static PMP_CONFIG: Config = Config { platform: hw::Platform::AdtWithPmp, chip_id: 0x6030 };
-static T6031_CONFIG: Config = Config { platform: hw::Platform::DeviceTree, chip_id: 0x6031 };
-static T6034_CONFIG: Config = Config { platform: hw::Platform::DeviceTree, chip_id: 0x6034 };
+struct Config { platform: hw::Platform }
+static CONFIG: Config = Config { platform: hw::Platform::Adt };
+static PMP_CONFIG: Config = Config { platform: hw::Platform::AdtWithPmp };
+static DT_CONFIG: Config = Config { platform: hw::Platform::DeviceTree };
 mod mmu { pub struct Uat; }
 mod regs {
     pub struct Identity;
@@ -177,6 +176,8 @@ mod boot {
         pub unsafe fn apple_pmp_report_t6031_gfx(enable: bool) -> i32 {
             assert!(enable);
             super::AGX_CALLS.set(super::AGX_CALLS.get() + 1);
+            // Site 15: the DT has no T6031-layout PMP report.
+            if super::FAIL.get() & (1 << 15) != 0 { return super::ENODEV; }
             match super::step(14) { Ok(()) => 0, Err(e) => e }
         }
     }
@@ -277,19 +278,20 @@ fn main() {
     retained("normal success");
     std::mem::forget((shared, firmware));
     }
-    // T6031 AGX request: only on T6031 DeviceTree; a failure warns and keeps the backend.
-    for (cfg, fail, calls, warns) in [(&T6031_CONFIG, 0, 1, 0), (&T6031_CONFIG, 1 << 14, 1, 1),
-                                      (&T6034_CONFIG, 1 << 14, 0, 0), (&CONFIG, 1 << 14, 0, 0)] {
+    // PMP AGX request: on every DeviceTree platform, never on ADT; -ENODEV (no such report) is
+    // silent, any other failure warns, and the backend is kept either way.
+    for (cfg, fail, calls, warns) in [(&DT_CONFIG, 0, 1, 0), (&DT_CONFIG, 1 << 14, 1, 1),
+                                      (&DT_CONFIG, 1 << 15, 1, 0), (&CONFIG, 1 << 14, 0, 0)] {
         reset(fail);
         let shared = Shared::new();
         let firmware = Firmware::start_backend(&AsahiDevice, cfg, booted(), &shared)
             .expect("AGX request failure must not fail the backend");
-        assert_eq!(AGX_CALLS.get(), calls, "AGX request on the wrong chip or platform");
+        assert_eq!(AGX_CALLS.get(), calls, "AGX request on the wrong platform");
         assert_eq!(WARNS.get(), warns, "AGX request failure not reported");
         retained("AGX request");
         std::mem::forget((shared, firmware));
     }
-    println!("PASS 30 retention cases: orphan OOM, six backend failure sites, four boot-completion sites, PMP readiness failure, both platform success paths and four T6031 AGX request cases");
+    println!("PASS 30 retention cases: orphan OOM, six backend failure sites, four boot-completion sites, PMP readiness failure, both platform success paths and four PMP AGX request cases");
     println!("normal success owner_drops={} buffer_drops={}", OWNER_DROPS.get(), BUFFER_DROPS.get());
 }
 '''
@@ -333,9 +335,10 @@ def main():
         variants["ignore-pmp-readiness-error"] = source.replace(
             "let ret = unsafe { boot::glue::asahi_g15_pmp_ready() };",
             "let _ret = unsafe { boot::glue::asahi_g15_pmp_ready() }; let ret = 0;")
-        variants["agx-on-any-chip"] = source.replace(
-            "if cfg.chip_id == 0x6031 && cfg.platform == hw::Platform::DeviceTree {",
-            "if cfg.platform == hw::Platform::DeviceTree {")
+        variants["agx-on-any-platform"] = source.replace(
+            "if cfg.platform == hw::Platform::DeviceTree {", "if true {")
+        variants["agx-nodev-warns"] = source.replace(
+            "} else if ret != ENODEV.to_errno() {", "} else {")
         variants["pmp-on-other-platform"] = source.replace(
             "if cfg.platform != hw::Platform::AdtWithPmp {", "if false {")
     receipt = {"scope": __doc__, "sources": {
@@ -364,7 +367,8 @@ def main():
                         "unguarded-registry-allocation": "backend failure: live session owner dropped",
                         "ignore-pmp-readiness-error": "PMP readiness error changed",
                         "pmp-on-other-platform": "normal backend: -113",
-                        "agx-on-any-chip": "AGX request on the wrong chip or platform"}[name]
+                        "agx-on-any-platform": "AGX request on the wrong platform",
+                        "agx-nodev-warns": "AGX request failure not reported"}[name]
             if result.returncode == 0 or expected not in result.stderr:
                 raise RuntimeError("INVALID mutant outcome " + name + "\n" + result.stderr)
             if name in ("consume-orphan-before-allocation", "unguarded-registry-allocation"):

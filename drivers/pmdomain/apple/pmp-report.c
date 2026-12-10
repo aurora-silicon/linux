@@ -3568,19 +3568,20 @@ static int apple_pmp_report_t6031_read(const struct apple_pmp_report *rep, u32 o
 }
 
 /*
- * One T6031 AGX request step, confirmed only by a still READY report, a
- * latched request and an acknowledgment of the new value:
+ * One T6031 AGX request step on request @bit, confirmed only by a still READY
+ * report, a latched request and an acknowledgment of the new value:
  * apple_pmp_report_set_state() returns 0 unacknowledged while requests are
  * deferred or the firmware has stopped, and an ignored clear finds ACK low.
  */
-static int apple_pmp_report_t6031_step(struct apple_pmp_report *rep, bool enable)
+static int apple_pmp_report_t6031_step(struct apple_pmp_report *rep, unsigned int bit,
+				       bool enable)
 {
 	u64 status, ack, req;
 	int ret;
 
 	if (!apple_pmp_report_t6031_live(rep))
 		return -EAGAIN;
-	ret = apple_pmp_report_set_state(rep, 13, enable, false);
+	ret = apple_pmp_report_set_state(rep, bit, enable, false);
 	if (!ret)
 		ret = apple_pmp_report_t6031_read(rep, rep->offsets->status, &status);
 	if (!ret)
@@ -3589,8 +3590,8 @@ static int apple_pmp_report_t6031_step(struct apple_pmp_report *rep, bool enable
 		ret = apple_pmp_report_t6031_read(rep, rep->offsets->tgt_read, &req);
 	if (ret)
 		return ret;
-	if (status != PMP_REPORT_READY || !!(ack & BIT_ULL(13)) != enable ||
-	    !!(req & BIT_ULL(13)) != enable)
+	if (status != PMP_REPORT_READY || !!(ack & BIT_ULL(bit)) != enable ||
+	    !!(req & BIT_ULL(bit)) != enable)
 		return -EIO;
 	return 0;
 }
@@ -3600,13 +3601,14 @@ static int apple_pmp_report_t6031_step(struct apple_pmp_report *rep, bool enable
  * nothing is touched, and the request state is reported unknown, as it is when
  * the clear cannot be confirmed.
  */
-static void apple_pmp_report_t6031_rollback(struct apple_pmp_report *rep, int ret)
+static void apple_pmp_report_t6031_rollback(struct apple_pmp_report *rep, unsigned int bit,
+					    int ret)
 {
 	u64 req, ack;
 	int err;
 
 	err = apple_pmp_report_t6031_live(rep) ?
-	      apple_pmp_report_set_state(rep, 13, false, false) : -EAGAIN;
+	      apple_pmp_report_set_state(rep, bit, false, false) : -EAGAIN;
 	if (!err)
 		err = apple_pmp_report_t6031_read(rep, rep->offsets->tgt_read, &req);
 	if (!err)
@@ -3614,21 +3616,23 @@ static void apple_pmp_report_t6031_rollback(struct apple_pmp_report *rep, int re
 	if (err)
 		dev_warn(rep->dev, "T6031 AGX request state unknown after %d: rollback not confirmed (%d)\n",
 			 ret, err);
-	else if ((req | ack) & BIT_ULL(13))
+	else if ((req | ack) & BIT_ULL(bit))
 		dev_warn(rep->dev, "T6031 AGX request state unknown after %d: req %#llx, ack %#llx\n",
 			 ret, req, ack);
 }
 
 /**
- * apple_pmp_report_t6031_gfx() - make the T6031 (M3 Max) PMP see the GPU
+ * apple_pmp_report_t6031_gfx() - make a T6031-layout PMP report see the GPU
  * @enable: set the AGX request (with a clear-then-set edge), or clear it
  *
- * The GPU is powered by its PMGR domain alone, with no RTKit vote, and nothing
- * else sets its PTD request, so the PMP ignores the GPU's bandwidth demand and
- * memory stays at its idle floor. AGX is the acknowledged soc-device ID 14
- * (record 13) of the J516C table. As on T6030, a request made before the
- * firmware runs is acknowledged without enabling bandwidth scaling, so
- * enabling clears and sets it again. A failed enable is rolled back to clear;
+ * Where the DT has an apple,t6031-pmp-v2-report, the GPU is powered by its
+ * PMGR domain alone, with no RTKit vote, and nothing else sets its PTD
+ * request, so the PMP ignores the GPU's bandwidth demand and memory stays at
+ * its idle floor. The request is the record named AGX in the soc-device table
+ * of the report's apple,pmp supplier (ID 14, record 13, on J516C), found by
+ * name since its index differs between tables. As on T6030, a request made
+ * before the firmware runs is acknowledged without enabling bandwidth scaling,
+ * so enabling clears and sets it again. A failed enable is rolled back to clear;
  * if that cannot be confirmed, the request state is reported unknown.
  *
  * Serialization: callers must not run this concurrently with itself; the one
@@ -3639,20 +3643,18 @@ static void apple_pmp_report_t6031_rollback(struct apple_pmp_report *rep, int re
  * register access therefore rechecks that the report is live, and the call
  * stops with -EAGAIN when it is not.
  *
- * Return: 0 once confirmed; -ENODEV off T6031 or without exactly one T6031
- * report; -EINVAL for an unexpected soc-device table; -EAGAIN when the report
- * is not live or not READY; or the error of the failed step.
+ * Return: 0 once confirmed; -ENODEV without exactly one T6031-layout report;
+ * -EINVAL for an unexpected soc-device table (no single acknowledged AGX
+ * record in ID order); -EAGAIN when the report is not live or not READY; or
+ * the error of the failed step.
  */
 int apple_pmp_report_t6031_gfx(bool enable)
 {
 	struct apple_pmp_report *rep, *found = NULL;
 	struct device_node *pmp = NULL;
 	const u8 *table = NULL;
-	int len = 0, ret = -ENODEV;
+	int len = 0, bit, ret = -ENODEV;
 	u64 status;
-
-	if (!of_machine_is_compatible("apple,t6031"))
-		return -ENODEV;
 
 	rcu_read_lock();
 	list_for_each_entry_rcu(rep, &apple_pmp_reports, list) {
@@ -3667,18 +3669,21 @@ int apple_pmp_report_t6031_gfx(bool enable)
 	pmp = of_parse_phandle(found->dev->of_node, "apple,pmp", 0);
 	if (pmp && of_device_is_compatible(pmp, "apple,t6031-pmp-v2"))
 		table = of_get_property(pmp, "apple,tunable-soc-device", &len);
-	if (!apple_pmp_devices_valid(table, len > 0 ? len : 0, BIT_ULL(13), BIT_ULL(13), true) ||
-	    memcmp(table + 13 * PMP_SOC_DEVICE_SIZE + 116, "AGX\0\0\0\0\0", 8)) {
+	len = len > 0 ? len : 0;
+	bit = apple_pmp_record_of_name(table, len, "AGX\0\0\0\0\0");
+	/* The request bit is ID - 1: the record must hold that ID and be acknowledged. */
+	if (bit < 0 || bit > 63 ||
+	    !apple_pmp_devices_valid(table, len, BIT_ULL(bit), BIT_ULL(bit), true)) {
 		ret = -EINVAL;
 	} else if (apple_pmp_report_t6031_read(found, found->offsets->status, &status) ||
 		   status != PMP_REPORT_READY) {
 		ret = -EAGAIN;
 	} else {
-		ret = apple_pmp_report_t6031_step(found, false);
+		ret = apple_pmp_report_t6031_step(found, bit, false);
 		if (!ret && enable)
-			ret = apple_pmp_report_t6031_step(found, true);
+			ret = apple_pmp_report_t6031_step(found, bit, true);
 		if (ret && enable)
-			apple_pmp_report_t6031_rollback(found, ret);
+			apple_pmp_report_t6031_rollback(found, bit, ret);
 	}
 	of_node_put(pmp);
 out:

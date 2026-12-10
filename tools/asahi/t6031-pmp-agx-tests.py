@@ -3,7 +3,7 @@
 """Host controls for the T6031 AGX request of the PMP report.
 
 apple_pmp_report_t6031_gfx(), apple_pmp_report_set_state(), the T6031 offsets
-and the soc-device validator are extracted from the source and compiled
+and the soc-device lookup and validator are extracted from the source and compiled
 against host models of OF, the report list, locks and the PTD registers.
 Each mutant changes one guard of the production text and must fail.
 """
@@ -70,14 +70,15 @@ def run(out, name, code, types, compiler):
 
 MUTATIONS = [
     ("skip-clear-then-set",
-     "ret = apple_pmp_report_t6031_step(found, false);\n\t\tif (!ret && enable)",
+     "ret = apple_pmp_report_t6031_step(found, bit, false);\n\t\tif (!ret && enable)",
      "ret = 0;\n\t\tif (enable)"),
-    ("machine-scope", 'if (!of_machine_is_compatible("apple,t6031"))', "if (false)"),
     ("duplicate-report", "\t\tif (found)\n\t\t\tgoto out;", "\t\tif (false)\n\t\t\tgoto out;"),
     ("offsets-scope", "if (rep->offsets != &apple_pmp_offsets_t6031)", "if (false)"),
     ("supplier-compat", 'pmp && of_device_is_compatible(pmp, "apple,t6031-pmp-v2")', "pmp"),
-    ("agx-label", 'memcmp(table + 13 * PMP_SOC_DEVICE_SIZE + 116, "AGX\\0\\0\\0\\0\\0", 8)', "false"),
-    ("ack-required", "BIT_ULL(13), BIT_ULL(13), true)", "BIT_ULL(13), 0, true)"),
+    ("agx-by-index", 'bit = apple_pmp_record_of_name(table, len, "AGX\\0\\0\\0\\0\\0");', "bit = 13;"),
+    ("record-id-unchecked", "\tif (bit < 0 || bit > 63 ||\n\t    !apple_pmp_devices_valid(table, len, BIT_ULL(bit), BIT_ULL(bit), true)) {",
+     "\tif (bit < 0 || bit > 63) {"),
+    ("ack-required", "BIT_ULL(bit), BIT_ULL(bit), true)", "BIT_ULL(bit), 0, true)"),
     ("ready-required", "\t\t   status != PMP_REPORT_READY) {", "\t\t   false) {"),
     ("no-rollback", "if (ret && enable)\n", "if (false)\n"),
     ("crash-admitted", "!READ_ONCE(rep->crashed) && ", ""),
@@ -87,13 +88,13 @@ MUTATIONS = [
     ("step-unguarded",
      "\tif (!apple_pmp_report_t6031_live(rep))\n\t\treturn -EAGAIN;\n\tret = apple_pmp_report_set_state",
      "\tret = apple_pmp_report_set_state"),
-    ("rollback-unguarded", "apple_pmp_report_t6031_live(rep) ?\n\t      apple_pmp_report_set_state(rep, 13, false, false) : -EAGAIN;",
-     "apple_pmp_report_set_state(rep, 13, false, false);"),
+    ("rollback-unguarded", "apple_pmp_report_t6031_live(rep) ?\n\t      apple_pmp_report_set_state(rep, bit, false, false) : -EAGAIN;",
+     "apple_pmp_report_set_state(rep, bit, false, false);"),
     ("rollback-unreported", "\tif (err)\n\t\tdev_warn(", "\tif (err)\n\t\tdev_info("),
-    ("unconfirmed-step", "\tif (status != PMP_REPORT_READY || !!(ack & BIT_ULL(13)) != enable ||\n"
-     "\t    !!(req & BIT_ULL(13)) != enable)\n\t\treturn -EIO;\n", ""),
-    ("unlatched-step", " != enable ||\n\t    !!(req & BIT_ULL(13)) != enable)", " != enable)"),
-    ("rollback-trusted", "(req | ack) & BIT_ULL(13))", "(req | ack) & 0)"),
+    ("unconfirmed-step", "\tif (status != PMP_REPORT_READY || !!(ack & BIT_ULL(bit)) != enable ||\n"
+     "\t    !!(req & BIT_ULL(bit)) != enable)\n\t\treturn -EIO;\n", ""),
+    ("unlatched-step", " != enable ||\n\t    !!(req & BIT_ULL(bit)) != enable)", " != enable)"),
+    ("rollback-trusted", "(req | ack) & BIT_ULL(bit))", "(req | ack) & 0)"),
     ("node-reference", "\tof_node_put(pmp);\nout:", "out:"),
 ]
 
@@ -115,8 +116,10 @@ def main():
         "static void apple_pmp_report_t6031_rollback(",
         "int apple_pmp_report_t6031_gfx("))
     code = "".join([
-        block(validation, r"#define PMP_SOC_DEVICE_SIZE[^\n]*\n#define PMP_SOC_DEVICE_ACK[^\n]*"),
+        block(validation, r"#define PMP_SOC_DEVICE_SIZE[^\n]*\n#define PMP_SOC_DEVICE_ACK[^\n]*"
+                          r"\n#define PMP_SOC_DEVICE_NAME[^\n]*"),
         function(validation, "static inline bool apple_pmp_devices_valid("),
+        function(validation, "static inline int apple_pmp_record_of_name("),
         block(report, r"static const struct apple_pmp_report_offsets apple_pmp_offsets_t6031 = \{.*?\n\};"),
         function(report, "static bool apple_pmp_report_running("),
         function(report, "static int apple_pmp_report_set_state("),

@@ -2,7 +2,7 @@
 /*
  * Host boundaries for the extracted T6031 AGX request of the PMP report:
  * apple_pmp_report_t6031_gfx(), the report's word update and the soc-device
- * table validator run as written; OF lookup, the report list, locks and the
+ * table lookup and validator run as written; OF lookup, the report list, locks and the
  * PTD request/acknowledge registers are host models.
  */
 #include <assert.h>
@@ -94,11 +94,9 @@ static u32 get_unaligned_le32(const void *p)
 	return b[0] | b[1] << 8 | (u32)b[2] << 16 | (u32)b[3] << 24;
 }
 
-static const char *machine;
 static bool sram_ok;
 static struct apple_pmp_report rep, rep2;
 static bool apple_sleep_pmp_sram_ok(void) { return sram_ok; }
-static bool of_machine_is_compatible(const char *c) { return machine && !strcmp(machine, c); }
 static bool of_device_is_compatible(const struct device_node *np, const char *c)
 {
 	return np && np->compatible && !strcmp(np->compatible, c);
@@ -245,7 +243,6 @@ static void reset(void)
 	/* invariant of every case: no register access while the report is not live */
 	assert(!ptd.dead_reads && !ptd.dead_writes);
 	j516c();
-	machine = "apple,t6031";
 	sram_ok = true;
 	pmp_node = (struct device_node){ "apple,t6031-pmp-v2", table, sizeof(table), 0, NULL };
 	other_pmp = (struct device_node){ "apple,t6030-pmp-v2", table, sizeof(table), 0, NULL };
@@ -317,9 +314,23 @@ int main(void)
 	assert(apple_pmp_report_t6031_gfx(false) == 0);
 	assert(ptd.writes == 1 && ptd.log[0] == (BIT_ULL(11) | BIT_ULL(19)));
 
-	/* record 13 not named AGX */
+	/* AGX found by name at another record: that record's request bit */
 	reset();
 	memcpy(table + 13 * PMP_SOC_DEVICE_SIZE + 116, "GFX\0\0\0\0\0", 8);
+	memcpy(table + 20 * PMP_SOC_DEVICE_SIZE + 116, "AGX\0\0\0\0\0", 8);
+	seed = ptd.request;
+	assert(apple_pmp_report_t6031_gfx(true) == 0);
+	assert(ptd.writes == 2 && ptd.log[0] == (seed & ~BIT_ULL(20)) &&
+	       ptd.log[1] == (seed | BIT_ULL(20)));
+	assert(rep.known == BIT_ULL(20) && rep.shadow == BIT_ULL(20) && !warns);
+
+	/* no record named AGX, or two */
+	reset();
+	memcpy(table + 13 * PMP_SOC_DEVICE_SIZE + 116, "GFX\0\0\0\0\0", 8);
+	assert(apple_pmp_report_t6031_gfx(true) == -EINVAL);
+	check_untouched();
+	reset();
+	memcpy(table + 20 * PMP_SOC_DEVICE_SIZE + 116, "AGX\0\0\0\0\0", 8);
 	assert(apple_pmp_report_t6031_gfx(true) == -EINVAL);
 	check_untouched();
 
@@ -390,17 +401,6 @@ int main(void)
 		assert(apple_pmp_report_t6031_gfx(true) == -ENODEV);
 		check_untouched();
 	}
-
-	/* not apple,t6031 (T6034, T6030): never looks at a report */
-	reset();
-	machine = "apple,t6034";
-	apple_pmp_reports.first = (struct apple_pmp_report *)8; /* poison: must not walk */
-	assert(apple_pmp_report_t6031_gfx(true) == -ENODEV);
-	assert(ptd.writes == 0 && !rcu_depth);
-	reset();
-	machine = "apple,t6030";
-	assert(apple_pmp_report_t6031_gfx(true) == -ENODEV);
-	check_untouched();
 
 	/* enable whose set is never acknowledged: rolled back to clear */
 	reset();
