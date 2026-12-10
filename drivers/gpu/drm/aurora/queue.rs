@@ -938,6 +938,10 @@ pub(crate) struct SksmComputeGraph {
     graph: FwObj,
     support: FwObj,
     records: FwObj,
+    /// M5: each record slot's `[start, end]` ticks, 16 bytes a slot, mapped writable by the GPU
+    /// as well as firmware (stock `m5_timestamps`, g17/queue/compute.rs:324-327). Ticks in the
+    /// firmware-only records stay zero on M5.
+    m5_ticks: Option<FwObj>,
     ctx_state: FwObj,
     preempt: FwObj,
     preempt_gva: u64,
@@ -1494,6 +1498,11 @@ impl SksmComputeGraph {
         let graph = fw.alloc_fw_obj_wc(0xc000, false)?;
         let support = fw.alloc_fw_obj(if is_m5 { PAGE_SIZE } else { 0xc000 }, false)?;
         let records = fw.alloc_fw_obj(SKSM_COMP_REC_SLOTS * SKSM_COMP_REC_STRIDE, false)?;
+        let m5_ticks = if is_m5 {
+            Some(fw.alloc_fw_obj(SKSM_COMP_REC_SLOTS * 16, true)?)
+        } else {
+            None
+        };
         let ctx_state = fw.alloc_fw_obj_wc(0xc000, false)?;
         /* Never the scheduler page of a killed context firmware still has for this QID: its
          * commands would retire unexecuted (`KilledSchedPages`, which keeps that page allocated). */
@@ -1601,6 +1610,7 @@ impl SksmComputeGraph {
             graph,
             support,
             records,
+            m5_ticks,
             ctx_state,
             preempt,
             preempt_gva,
@@ -1722,6 +1732,26 @@ impl SksmComputeGraph {
             }
         }
         Err(ETIMEDOUT)
+    }
+
+    /// Where record slot `rslot`'s `[start, end]` ticks are: its CPU pointer and the address
+    /// its descriptor names.
+    fn ticks(&self, rslot: usize) -> (*mut u8, u64) {
+        match &self.m5_ticks {
+            // SAFETY: `rslot < SKSM_COMP_REC_SLOTS`, so `rslot * 16 + 16 <= m5_ticks.size`.
+            Some(t) => (
+                unsafe { t.cpu.add(rslot * 16) },
+                t.gpu_va + (rslot * 16) as u64,
+            ),
+            None => {
+                let at = rslot * SKSM_COMP_REC_STRIDE + SKSM_REC_TS_OFF;
+                // SAFETY: `rslot < SKSM_COMP_REC_SLOTS`, so `at + 0x10 <= records.size`.
+                (
+                    unsafe { self.records.cpu.add(at) },
+                    self.records.gpu_va + at as u64,
+                )
+            }
+        }
     }
 
     /// Blocks of the pool in use: the grown pool's, or the default pool's.
@@ -4380,12 +4410,10 @@ impl Queue {
                             g.last_was_compute = true;
                             fence
                         } else {
-                            /* Firmware writes the command's ticks into its record (`ts_va`). */
+                            /* The command's ticks land in its record slot's (`ts_va`). */
                             let fw_times = g.sksm_compute.as_ref().map_or(FwTimes::None, |sc| {
                                 let rslot = (sc.submitted as usize) % SKSM_COMP_REC_SLOTS;
-                                let at = rslot * SKSM_COMP_REC_STRIDE + SKSM_REC_TS_OFF;
-                                // SAFETY: `at + 0x10 <= records.size`.
-                                let p = unsafe { sc.records.cpu.add(at) }.cast::<u64>();
+                                let p = sc.ticks(rslot).0.cast::<u64>();
                                 if sc.is_m5 {
                                     FwTimes::Compute(p)
                                 } else {
@@ -4443,7 +4471,7 @@ impl Queue {
                             let cfg_va = sc.records.gpu_va + rec_off as u64;
                             let pred_va = sc.records.gpu_va + (rec_off + 0x400) as u64;
                             let ann_va = sc.records.gpu_va + (rec_off + 0x800) as u64;
-                            let ts_va = sc.records.gpu_va + (rec_off + SKSM_REC_TS_OFF) as u64;
+                            let (ticks_cpu, ts_va) = sc.ticks(rslot);
                             let target_stamp = (stamp_val as u32).wrapping_mul(0x100);
                             sc.last_target_stamp = target_stamp;
                             let support_va = sc.support.gpu_va;
@@ -4567,14 +4595,14 @@ impl Queue {
                             sc.kick_ring.clean_range_nodsb(ke_off, 0x200);
 
                             /* Write QueueConfig (only when needed) & Announce/Notification records */
-                            // SAFETY: `rec_off + SKSM_REC_TS_OFF + 0x10 <= records.size`.
+                            // SAFETY: `rec_off + 0x840 <= records.size`; `ticks_cpu` has 0x10 bytes.
                             unsafe {
                                 let rbase = sc.records.cpu.add(rec_off);
-                                /* No ticks until firmware writes this command's (`FwTimes`). */
+                                /* No ticks until this command's are written (`FwTimes`). */
                                 /* Cleaned without its own barrier: the publish below orders it,
                                  * and retirement invalidates the line before reading it. */
-                                core::ptr::write_bytes(rbase.add(SKSM_REC_TS_OFF), 0, 0x10);
-                                shim::clean_range_nodsb(rbase.add(SKSM_REC_TS_OFF), 0x10);
+                                core::ptr::write_bytes(ticks_cpu, 0, 0x10);
+                                shim::clean_range_nodsb(ticks_cpu, 0x10);
                                 if is_m5 || emit_cfg {
                                     let cfg = core::slice::from_raw_parts_mut(rbase, 0xc0);
                                     cmd::encode_sksm_queue_config(

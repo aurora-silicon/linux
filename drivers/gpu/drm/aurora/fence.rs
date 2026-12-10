@@ -84,7 +84,7 @@ impl Drop for TimestampWrite {
 pub(crate) enum FwTimes {
     /// None: the command's user timestamp cells get the retirement time.
     None,
-    /// M5 compute: `[start, end]` (left zero by firmware even for executed work).
+    /// M5 compute: `[start, end]`.
     Compute(*const u64),
     /// G17P compute: `[start, end]`.
     G17pCompute(*const u64),
@@ -124,8 +124,8 @@ impl FwTimes {
 
     /// Whether `ticks` (`read`) are the zero-length record G17P firmware leaves for a command
     /// it retired without running it, as on a QID it still has killed (stock
-    /// `retirement::unexecuted`, g17/queue/compute.rs:2497-2507). M5 leaves compute ticks zero
-    /// even for executed work, so only G17P records are judged.
+    /// `retirement::unexecuted`, g17/queue/compute.rs:2497-2507). Only G17P records are
+    /// judged.
     fn unexecuted(self, ticks: Option<&[u64; 4]>) -> bool {
         match (self, ticks) {
             (Self::G17pCompute(_), Some(t)) => t[0] == t[1],
