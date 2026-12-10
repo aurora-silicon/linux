@@ -147,8 +147,7 @@ mod tests {
 
     #[test]
     fn test_chip_table_coverage() {
-        /* The families of driver.rs `OF_TABLE` and the T8152; T6050 has three boards, T8142
-         * two. */
+        /* The families of driver.rs `OF_TABLE`; T6050 has three boards, T8142 two. */
         assert_eq!(chip::CHIPS.len(), 9);
         for id in [0x6030, 0x8132, 0x8140, 0x6050, 0x8142, 0x8152] {
             assert!(chip::lookup_by_id(id).is_some());

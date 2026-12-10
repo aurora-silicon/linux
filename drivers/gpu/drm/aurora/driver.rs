@@ -130,6 +130,8 @@ kernel::of_device_table!(
         (of::DeviceId::new(c"apple,agx-t8140"), 0x8140u32),
         /* The M5 (T8142): the J813, J815 and J704 (stock driver.rs:213-216, hw/t8142.rs). */
         (of::DeviceId::new(c"apple,agx-t8142"), 0x8142u32),
+        /* The M6 (T8152): the J873 (stock g18/probe.rs:33-37, hw/t8152.rs). */
+        (of::DeviceId::new(c"apple,agx-t8152"), 0x8152u32),
         /* Every T6050 GPU node lists one of these (an M5 Max's starts with
          * "apple,agx-g17c"); the ID registers select the board (stock driver.rs:218-224). */
         (of::DeviceId::new(c"apple,agx-t6050"), 0x6050u32),
