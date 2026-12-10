@@ -5793,6 +5793,53 @@ mod tests {
         slot.abort_all(ECANCELED);
     }
 
+    /// A queue keeps every kick its KICKs keep, oldest first, however many: stock's scheduler
+    /// takes every job a submit brings and only its publication waits, for a credit
+    /// (g17/job.rs:940-990), so no KICK waits for room. Past the 64 kicks a KICK used to wait
+    /// behind, every one is still taken; the oldest goes and comes back without moving the rest;
+    /// the room the taken ones left goes, in order; and a drained queue starts empty again.
+    #[test]
+    fn test_kept_kicks_unbounded() {
+        use crate::queue::Fifo;
+        let mut f: Fifo<u32> = Fifo::new();
+        assert!(f.is_empty());
+        assert!(f.pop_front().is_none());
+        for i in 0..1000u32 {
+            ok!(f.reserve());
+            assert!(f.push_back(i).is_ok());
+        }
+        for i in 0..500u32 {
+            assert_eq!(f.pop_front(), Some(i));
+        }
+        /* Back as the oldest, into the slot the last take left: no room needed. */
+        assert!(f.push_front(499).is_ok());
+        assert_eq!(f.first().copied(), Some(499));
+        if let Some(v) = f.first_mut() {
+            *v = 498;
+        }
+        assert_eq!(f.pop_front(), Some(498));
+        /* More behind them: the taken ones' room goes, and the order stays. */
+        for i in 1000..1600u32 {
+            ok!(f.reserve());
+            assert!(f.push_back(i).is_ok());
+        }
+        for i in 500..1600u32 {
+            assert_eq!(f.pop_front(), Some(i));
+        }
+        assert!(f.is_empty());
+        /* Drained: a new oldest needs room again, and goes in. */
+        ok!(f.reserve());
+        assert!(f.push_front(7).is_ok());
+        ok!(f.reserve());
+        assert!(f.push_back(8).is_ok());
+        let mut all = [0u32; 2];
+        for (slot, v) in all.iter_mut().zip(f.take_all()) {
+            *slot = v;
+        }
+        assert_eq!(all, [7, 8]);
+        assert!(f.is_empty());
+    }
+
     /// A kick that waits for another queue's kick the backlog keeps unpublished (as it keeps one
     /// past the VM's WorkNodes) waits only for that kick's publication, holding nothing, then in
     /// firmware, as stock's publication waits for a source's ready fence (`ready_fences`,

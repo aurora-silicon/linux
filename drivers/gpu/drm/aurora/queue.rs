@@ -5463,7 +5463,7 @@ struct QueueInner {
     /// while its kick is retried.
     mesh_ticket: Option<(u32, Ticket)>,
     /// Kicks kept until they can publish, oldest first (`Deferred`).
-    backlog: KVec<Deferred>,
+    backlog: Fifo<Deferred>,
     /// Publishes them (`backlog_work`); set once the queue exists, taken when it goes.
     worker: Option<shim::Backlog>,
     ring_vmap_ptr: *mut u8,
@@ -5686,8 +5686,98 @@ pub(crate) fn next_wait(
     None
 }
 
-/// Kicks a queue keeps at most: one more waits for the oldest, as a full in-flight window does.
-const BACKLOG_KICKS: usize = 64;
+/// A queue's kept kicks, oldest first, as many as its KICKs keep: stock's scheduler takes every
+/// job a submit brings, and only its publication waits, for a credit, through a fence callback
+/// (`RtInner::drain`, g17/job.rs:940-990), so a KICK never waits for room. The oldest is taken and
+/// put back without moving the rest; the room the taken ones leave goes once it is half the
+/// store, and a drained store past `FIFO_KEEP` is freed. It grows without contiguous pages
+/// (`KVVec`), as stock's frontiers do (g17/queue/mod.rs:132-143).
+pub(crate) struct Fifo<T> {
+    slots: KVVec<Option<T>>,
+    /// The oldest's slot; every slot from it on is full, every one before it empty.
+    head: usize,
+}
+
+/// Kept kicks a drained queue keeps room for.
+const FIFO_KEEP: usize = 64;
+
+impl<T> Fifo<T> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            slots: KVVec::new(),
+            head: 0,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.head == self.slots.len()
+    }
+
+    pub(crate) fn first(&self) -> Option<&T> {
+        self.slots.get(self.head).and_then(Option::as_ref)
+    }
+
+    pub(crate) fn first_mut(&mut self) -> Option<&mut T> {
+        self.slots.get_mut(self.head).and_then(Option::as_mut)
+    }
+
+    /// Room for one more at either end.
+    pub(crate) fn reserve(&mut self) -> Result {
+        if self.head > FIFO_KEEP && 2 * self.head >= self.slots.len() {
+            /* The empty slots are the taken ones, all before `head`. */
+            self.slots.retain(|s| s.is_some());
+            self.head = 0;
+        }
+        Ok(self.slots.reserve(1, GFP_KERNEL)?)
+    }
+
+    /// Add `v` as the newest, with the room `reserve` made; `v` back without it.
+    pub(crate) fn push_back(&mut self, v: T) -> Result<(), T> {
+        match self.slots.push_within_capacity(Some(v)) {
+            Ok(()) => Ok(()),
+            Err(PushError(v)) => v.map_or(Ok(()), Err),
+        }
+    }
+
+    /// Put `v` back as the oldest: into the slot the last `pop_front` left, else with the room
+    /// `reserve` made; `v` back without it.
+    pub(crate) fn push_front(&mut self, v: T) -> Result<(), T> {
+        if let Some(h) = self.head.checked_sub(1) {
+            if let Some(slot) = self.slots.get_mut(h) {
+                *slot = Some(v);
+                self.head = h;
+                return Ok(());
+            }
+        }
+        match self.slots.insert_within_capacity(0, Some(v)) {
+            Ok(()) => Ok(()),
+            Err(InsertError::IndexOutOfBounds(v) | InsertError::OutOfCapacity(v)) => {
+                v.map_or(Ok(()), Err)
+            }
+        }
+    }
+
+    /// Take the oldest.
+    pub(crate) fn pop_front(&mut self) -> Option<T> {
+        let v = self.slots.get_mut(self.head)?.take();
+        self.head += 1;
+        if self.is_empty() {
+            if self.slots.capacity() > FIFO_KEEP {
+                self.slots = KVVec::new();
+            } else {
+                self.slots.clear();
+            }
+            self.head = 0;
+        }
+        v
+    }
+
+    /// Take them all, oldest first.
+    pub(crate) fn take_all(&mut self) -> impl Iterator<Item = T> {
+        self.head = 0;
+        core::mem::take(&mut self.slots).into_iter().flatten()
+    }
+}
 
 /// A G17P queue decides to publish again, or fail, the work a restart dropped only when two
 /// looks this far apart agree (stock `ABANDON_GRACE_NS`, g17/queue/render.rs:331-333).
@@ -6192,7 +6282,7 @@ impl Queue {
                     pkt_buf,
                     retained: [KVVec::new(), KVVec::new()],
                     mesh_ticket: None,
-                    backlog: KVec::new(),
+                    backlog: Fifo::new(),
                     worker: None,
                     ring_vmap_ptr: ring_ptr,
                     progress_vmap_ptr: prog_ptr,
@@ -6959,7 +7049,7 @@ impl Queue {
         out: &mut OutFenceLease<'_>,
         resumed: bool,
     ) -> Result<Next> {
-        /* Bound on each wait below: this queue's own work (backpressure, pool growth). */
+        /* Bound on the waits below on this queue's own work (installs, WorkNodes, admission). */
         let wait_ms = self.wait_timeout_ms();
 
         /* Phase 2: per-queue lock. Every pending packet is taken, `KICK_BATCH` decoded and
@@ -7001,7 +7091,7 @@ impl Queue {
                 if let Some(f) = first.pending_wait() {
                     return Ok(Next::Wait(f));
                 }
-                let first = g.backlog.remove(0).map_err(|_| EINVAL)?;
+                let first = g.backlog.pop_front().ok_or(EINVAL)?;
                 if first.failed {
                     self.finish_deferred_in(&g, first, Some(ECANCELED));
                     return Ok(Next::Done);
@@ -7079,31 +7169,10 @@ impl Queue {
             });
         let is_g15_abi = self.spec.is_classic_g15();
         let mut last_fence: Option<Fence> = None;
-        /* A KICK that waits, or comes behind kept kicks, is kept whole; past `BACKLOG_KICKS`
-         * kept kicks it waits for the oldest instead, as a full in-flight window does. */
+        /* A KICK that waits, or comes behind kept kicks, is kept whole, however many are kept:
+         * stock's scheduler takes every job and its publication waits (`Fifo`). */
         if ring_prod.is_some() && (!waits.is_empty() || !inputs.is_empty() || !g.backlog.is_empty())
         {
-            if g.backlog.len() >= BACKLOG_KICKS {
-                /* A replay has no outputs: the oldest kept KICK's. */
-                let oldest = g.backlog.iter().find_map(|d| d.out.clone());
-                drop(g);
-                let e = oldest.map_or(EAGAIN, |oldest| {
-                    shim::fence_wait(oldest.raw(), wait_ms)
-                        .err()
-                        .unwrap_or(EAGAIN)
-                });
-                return self
-                    .kick_failed(
-                        e,
-                        resumed,
-                        stack_out,
-                        stack_out_len,
-                        heap_out,
-                        anchor_idx,
-                        out,
-                    )
-                    .map(|()| Next::Done);
-            }
             let cons = g.cons_bytes;
             let mut pkt_buf = core::mem::take(&mut g.pkt_buf);
             let kept = fw_waits.drain_into(&mut inputs).and_then(|()| {
@@ -7500,37 +7569,17 @@ impl Queue {
                                 render_depth(self.spec.is_m5_family(), self.spec.render_pairs()),
                             )
                         };
-                        while slot_ref.in_flight() >= cap {
+                        /* A full window keeps the command, and the rest of the KICK, for the
+                         * backlog worker behind the window's oldest command, as stock's
+                         * publication waits for a credit with a fence callback (`RtInner::drain`,
+                         * g17/job.rs:940-990), never its submit. */
+                        if slot_ref.in_flight() >= cap {
                             if !self.fw.is_healthy() {
                                 return Err(EIO);
                             }
                             if let Some(old_f) = slot_ref.oldest_pending() {
-                                // SAFETY: `old_f.raw()` is a live referenced `struct dma_fence`.
-                                let ret = unsafe {
-                                    bindings::dma_fence_wait_timeout(
-                                        old_f.raw(),
-                                        true,
-                                        bindings::__msecs_to_jiffies(wait_ms) as isize,
-                                    )
-                                };
-                                if ret <= 0 {
-                                    if ret == 0 {
-                                        self.fw.log_kick_timeout(
-                                            "backpressure",
-                                            self.qid,
-                                            self.vm.asid(),
-                                            slot_ref.in_flight() as u32,
-                                            wait_ms,
-                                        );
-                                    }
-                                    return Err(if ret < 0 {
-                                        Error::from_errno(ret as i32)
-                                    } else {
-                                        ETIMEDOUT
-                                    });
-                                }
-                            } else {
-                                break;
+                                blocked = Some((ci, tmp_cons, Some(old_f)));
+                                return Err(EAGAIN);
                             }
                         }
                     }
@@ -10246,7 +10295,7 @@ impl Queue {
         ) {
             g.render_sibling_quota = self.quota.claim(QuotaKind::SksmRenderGraph).ok();
         }
-        g.backlog.reserve(1, GFP_KERNEL)?;
+        g.backlog.reserve()?;
         let fence = out.fence.take().ok_or(ENOMEM)?.defer();
         /* Another queue's kick of the VM that waits for this one does so in firmware once it is
          * published (`publication_waits`). */
@@ -10265,7 +10314,7 @@ impl Queue {
             replay: KVec::new(),
             parked_at: 0,
         };
-        if g.backlog.push_within_capacity(kept).is_err() {
+        if g.backlog.push_back(kept).is_err() {
             return Err(ENOMEM);
         }
         g.cons_bytes = prod;
@@ -10320,9 +10369,7 @@ impl Queue {
 
     /// Put the backlog's oldest kick back in front, taken from it this pass (so it has room).
     fn requeue(&self, g: &mut QueueInner, h: Deferred) {
-        if let Err(InsertError::IndexOutOfBounds(h) | InsertError::OutOfCapacity(h)) =
-            g.backlog.insert_within_capacity(0, h)
-        {
+        if let Err(h) = g.backlog.push_front(h) {
             self.finish_deferred_in(g, h, Some(ENOMEM));
         }
     }
@@ -10556,7 +10603,7 @@ impl Queue {
             && parked
                 .iter_mut()
                 .all(|p| p.reserve(fence::STAMP_RING_SIZE, GFP_KERNEL).is_ok())
-            && g.backlog.reserve(1, GFP_KERNEL).is_ok();
+            && g.backlog.reserve().is_ok();
         if !ready {
             /* What cannot run again in order fails at once, without poisoning its VM. */
             drop(g);
@@ -10625,9 +10672,7 @@ impl Queue {
             replay,
             parked_at: now,
         };
-        if let Err(InsertError::IndexOutOfBounds(d) | InsertError::OutOfCapacity(d)) =
-            g.backlog.insert_within_capacity(0, d)
-        {
+        if let Err(d) = g.backlog.push_front(d) {
             self.finish_deferred_in(&g, d, Some(ENODATA));
         }
         drop(g);
@@ -10638,7 +10683,7 @@ impl Queue {
 
     /// Cancel every kept kick with `error`, oldest first.
     fn cancel_backlog(&self, error: Error) {
-        let kept = core::mem::take(&mut self.inner.lock().backlog);
+        let kept = self.inner.lock().backlog.take_all();
         for d in kept {
             self.finish_deferred(d, Some(error));
         }
@@ -10965,20 +11010,27 @@ impl Queue {
         })
     }
 
-    /// Build, outside the queue's lock, what its kept kicks need that it lacks (`Need`): the
-    /// first compute and render graphs, and a sibling channel or second render pair a KICK took
-    /// the claim for. Each is put in place under the lock once built (`build_unlocked`), so a
-    /// KICK never waits for a build. What cannot be built is left to the publication, which
-    /// reports it. Classic: the VM's render pair a kept render needs, leased, prepared and
-    /// mapped here (`Vm::ensure_classic_render_ready`), under the claim its KICK took, and the
-    /// VM's compute pool a kept compute needs (`Vm::ensure_classic_compute_mapped`).
+    /// Build, outside the queue's lock, what its oldest kept kick, the one it publishes next,
+    /// needs that it lacks (`Need`): the first compute and render graphs, and a sibling channel or
+    /// second render pair a KICK took the claim for. Each is put in place under the lock once
+    /// built (`build_unlocked`), so a KICK never waits for a build. What cannot be built is left
+    /// to the publication, which reports it. Classic: the VM's render pair a kept render needs,
+    /// leased, prepared and mapped here (`Vm::ensure_classic_render_ready`), under the claim its
+    /// KICK took, and the VM's compute pool a kept compute needs
+    /// (`Vm::ensure_classic_compute_mapped`). Each later kick is looked at once it is the
+    /// oldest, so a long backlog costs each publication nothing more.
     fn prebuild(&self, ddev: &AuroraDrmDevice<kernel::drm::Registered>) {
         let classic = self.spec.is_classic();
         if classic {
             let compute = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
             let (computes, renders) = {
                 let g = self.inner.lock();
-                let rest = || g.backlog.iter().flat_map(|d| d.cmds.iter().skip(d.next));
+                let rest = || {
+                    g.backlog
+                        .first()
+                        .into_iter()
+                        .flat_map(|d| d.cmds.iter().skip(d.next))
+                };
                 (
                     rest().any(|c| c.pkt_type == compute),
                     rest().any(|c| c.pkt_type != compute),
@@ -11007,7 +11059,12 @@ impl Queue {
                         return None;
                     }
                     let compute = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
-                    let rest = || g.backlog.iter().flat_map(|d| d.cmds.iter().skip(d.next));
+                    let rest = || {
+                        g.backlog
+                            .first()
+                            .into_iter()
+                            .flat_map(|d| d.cmds.iter().skip(d.next))
+                    };
                     let computes = rest().any(|c| c.pkt_type == compute);
                     let renders = rest().any(|c| c.pkt_type != compute);
                     if computes && g.sksm_compute.is_none() {
