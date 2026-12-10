@@ -18,6 +18,7 @@
 #include <linux/io.h>
 #include <linux/irq_work.h>
 #include <linux/jiffies.h>
+#include <linux/kthread.h>
 #include <linux/llist.h>
 #include <linux/memcontrol.h>
 #include <linux/mm.h>
@@ -122,11 +123,9 @@ void aurora_shim_out_resolve(struct dma_fence *fence,
 struct dma_fence *aurora_shim_out_arm(void *prealloc,
 				      struct dma_fence *const *in, u32 count,
 				      int error);
-void *aurora_shim_backlog_wq_alloc(void);
-void aurora_shim_backlog_wq_free(void *wq);
-void *aurora_shim_backlog_alloc(void (*fn)(void *), void *ctx, void *wq);
+void *aurora_shim_backlog_alloc(void (*fn)(void *), void *ctx);
 void aurora_shim_backlog_kick(void *backlog);
-int aurora_shim_backlog_selftest(int *cpus, int *nice, int *online);
+int aurora_shim_backlog_selftest(int *cpus, int *policy, int *prio, int *online);
 bool aurora_shim_backlog_arm(void *backlog, struct dma_fence *fence);
 void aurora_shim_backlog_stop(void *backlog);
 void aurora_shim_backlog_free(void *backlog);
@@ -1247,34 +1246,22 @@ struct dma_fence *aurora_shim_out_arm(void *prealloc,
 }
 
 /*
- * A queue's deferred publication (queue.rs `Deferred`): a work item on the
- * device's backlog workqueue, and one callback on the fence its oldest deferred
- * kick waits for, which queues it. Stock's submission worker works the same
- * way, with one callback on its head job's first dependency that has not
- * signalled (asahi_g17_rt_sub_arm_cb, g17/rt_events.c:273-360).
- *
- * The workqueue is unbound and high-priority: its worker runs where the
- * scheduler places it, not bound to the CPU that queued the work, as stock's
- * publication worker is a kthread worker bound to no CPU at a real-time
- * priority (kthread_create_worker(0, ...), sched_set_fifo_low,
- * g17/rt_events.c:87-93, 324-329). On the per-CPU high-priority workqueue a
- * KICK that kept its work woke a worker on its own CPU, which preempted it and
- * built the queue's graph before the ioctl returned.
+ * A queue's deferred publication (queue.rs `Deferred`): a kthread worker of
+ * its own, and one callback on the fence its oldest deferred kick waits for,
+ * which queues its work. Stock's submission worker works the same way: a
+ * kthread worker per submission queue, bound to no CPU, at the lowest
+ * real-time priority, with one callback on its head job's first dependency
+ * that has not signalled (asahi_g17_rt_sub_create, asahi_g17_rt_sub_arm_cb,
+ * g17/rt_events.c:310-360; kthread_create_worker(0, ...), sched_set_fifo_low).
+ * On a high-priority workqueue a nice -20 kworker woke on the submitting CPU
+ * and preempted the submitter while it built a queue's graph.
  */
-void *aurora_shim_backlog_wq_alloc(void)
-{
-	return alloc_workqueue("aurora_backlog", WQ_UNBOUND | WQ_HIGHPRI, 0);
-}
-
-void aurora_shim_backlog_wq_free(void *wq)
-{
-	if (wq)
-		destroy_workqueue(wq);
-}
-
 struct aurora_backlog {
-	struct work_struct work;
-	struct workqueue_struct *wq;
+	struct kthread_work work;
+	/* The worker; NULL once stopping. */
+	struct kthread_worker *worker;
+	spinlock_t lock;
+	bool stopping;
 	struct dma_fence_cb cb;
 	/* The fence the callback was added to, with a reference; NULL for none. */
 	struct dma_fence *fence;
@@ -1283,11 +1270,22 @@ struct aurora_backlog {
 	void *ctx;
 };
 
-static void aurora_backlog_work(struct work_struct *work)
+static void aurora_backlog_work(struct kthread_work *work)
 {
 	struct aurora_backlog *b = container_of(work, struct aurora_backlog, work);
 
 	b->fn(b->ctx);
+}
+
+/* Queue @b's work unless it is stopping, as stock's rt_sub_queue_locked. */
+static void aurora_backlog_queue(struct aurora_backlog *b)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&b->lock, flags);
+	if (!b->stopping)
+		kthread_queue_work(b->worker, &b->work);
+	spin_unlock_irqrestore(&b->lock, flags);
 }
 
 static void aurora_backlog_cb(struct dma_fence *fence, struct dma_fence_cb *cb)
@@ -1295,29 +1293,33 @@ static void aurora_backlog_cb(struct dma_fence *fence, struct dma_fence_cb *cb)
 	struct aurora_backlog *b = container_of(cb, struct aurora_backlog, cb);
 
 	atomic_set_release(&b->fired, 1);
-	queue_work(b->wq, &b->work);
+	aurora_backlog_queue(b);
 }
 
-/* @wq: the device's backlog workqueue (aurora_shim_backlog_wq_alloc). */
-void *aurora_shim_backlog_alloc(void (*fn)(void *), void *ctx, void *wq)
+void *aurora_shim_backlog_alloc(void (*fn)(void *), void *ctx)
 {
 	struct aurora_backlog *b = kzalloc(sizeof(*b), GFP_KERNEL);
 
-	if (b) {
-		INIT_WORK(&b->work, aurora_backlog_work);
-		b->wq = wq;
-		b->fn = fn;
-		b->ctx = ctx;
+	if (!b)
+		return NULL;
+	spin_lock_init(&b->lock);
+	kthread_init_work(&b->work, aurora_backlog_work);
+	b->fn = fn;
+	b->ctx = ctx;
+	b->worker = kthread_create_worker(0, "aurora_backlog");
+	if (IS_ERR(b->worker)) {
+		kfree(b);
+		return NULL;
 	}
+	sched_set_fifo_low(b->worker->task);
+	wake_up_process(b->worker->task);
 	return b;
 }
 
-/* Run @backlog's function soon, in the work item. */
+/* Run @backlog's function soon, on its worker. */
 void aurora_shim_backlog_kick(void *backlog)
 {
-	struct aurora_backlog *b = backlog;
-
-	queue_work(b->wq, &b->work);
+	aurora_backlog_queue(backlog);
 }
 
 /*
@@ -1352,18 +1354,30 @@ bool aurora_shim_backlog_arm(void *backlog, struct dma_fence *fence)
 
 /*
  * Stop @backlog for good: once this returns, its function runs no more and
- * no callback is left. A callback runs under its fence's lock, which removing
- * it takes.
+ * no callback is left. Nothing queues its work once it is stopping; a callback
+ * runs under its fence's lock, which removing it takes; the work queued
+ * before is cancelled, one running finished, and the worker destroyed, as
+ * stock's rt_sub_destroy.
  */
 void aurora_shim_backlog_stop(void *backlog)
 {
 	struct aurora_backlog *b = backlog;
+	struct kthread_worker *worker;
+	unsigned long flags;
 
-	disable_work_sync(&b->work);
+	spin_lock_irqsave(&b->lock, flags);
+	b->stopping = true;
+	worker = b->worker;
+	b->worker = NULL;
+	spin_unlock_irqrestore(&b->lock, flags);
 	if (b->fence) {
 		dma_fence_remove_callback(b->fence, &b->cb);
 		dma_fence_put(b->fence);
 		b->fence = NULL;
+	}
+	if (worker) {
+		kthread_cancel_work_sync(&b->work);
+		kthread_destroy_worker(worker);
 	}
 }
 
@@ -1550,7 +1564,8 @@ void aurora_shim_progress_free(void *progress)
 struct aurora_backlog_probe {
 	struct completion done;
 	int cpus;
-	int nice;
+	int policy;
+	int prio;
 };
 
 static void aurora_backlog_probe_fn(void *ctx)
@@ -1558,40 +1573,35 @@ static void aurora_backlog_probe_fn(void *ctx)
 	struct aurora_backlog_probe *p = ctx;
 
 	p->cpus = current->nr_cpus_allowed;
-	p->nice = task_nice(current);
+	p->policy = current->policy;
+	p->prio = current->rt_priority;
 	complete(&p->done);
 }
 
 /*
- * KUnit: run one backlog item on a fresh backlog workqueue and report the
- * worker that ran it: the CPUs it may run on, its nice value, and the CPUs
- * online. 0, or -ENOMEM / -ETIMEDOUT (1 s).
+ * KUnit: run one item on a fresh backlog and report the worker that ran it:
+ * the CPUs it may run on, its scheduling policy and real-time priority, and
+ * the CPUs online. 0, or -ENOMEM / -ETIMEDOUT (1 s).
  */
-int aurora_shim_backlog_selftest(int *cpus, int *nice, int *online)
+int aurora_shim_backlog_selftest(int *cpus, int *policy, int *prio, int *online)
 {
-	struct aurora_backlog_probe p = { .cpus = 0, .nice = 0 };
-	void *wq, *b;
+	struct aurora_backlog_probe p = { .cpus = 0, .policy = -1, .prio = -1 };
+	void *b;
 	int ret = 0;
 
 	init_completion(&p.done);
 	*online = num_online_cpus();
-	wq = aurora_shim_backlog_wq_alloc();
-	if (!wq)
+	b = aurora_shim_backlog_alloc(aurora_backlog_probe_fn, &p);
+	if (!b)
 		return -ENOMEM;
-	b = aurora_shim_backlog_alloc(aurora_backlog_probe_fn, &p, wq);
-	if (!b) {
-		ret = -ENOMEM;
-		goto out;
-	}
 	aurora_shim_backlog_kick(b);
 	if (!wait_for_completion_timeout(&p.done, msecs_to_jiffies(1000)))
 		ret = -ETIMEDOUT;
 	aurora_shim_backlog_stop(b);
 	aurora_shim_backlog_free(b);
 	*cpus = p.cpus;
-	*nice = p.nice;
-out:
-	aurora_shim_backlog_wq_free(wq);
+	*policy = p.policy;
+	*prio = p.prio;
 	return ret;
 }
 

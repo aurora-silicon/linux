@@ -3891,20 +3891,25 @@ mod tests {
         assert!(!at_kick(true, false, false));
     }
 
-    /// A queue's deferred publication runs on an unbound high-priority worker: not bound to the
-    /// CPU of the KICK that kept the work, which it would preempt to build a graph before the
-    /// ioctl returns, as stock's publication worker is a kthread bound to no CPU at a real-time
-    /// priority (g17/rt_events.c:87-93, 324-329).
+    /// A queue's deferred publication runs on a kthread worker of its own at the lowest real-time
+    /// priority, bound to no CPU, as stock's submission worker (`asahi_g17_rt_sub_create`,
+    /// g17/rt_events.c:310-333: `kthread_create_worker(0, ...)`, `sched_set_fifo_low`), not on a
+    /// nice -20 kworker of a high-priority workqueue, which woke on the submitting CPU and
+    /// preempted the submitter while it built a graph.
     #[test]
-    fn test_backlog_worker_unbound() {
+    fn test_backlog_worker_rt_unbound() {
+        const SCHED_FIFO: i32 = 1;
         let r = shim::backlog_selftest();
         assert!(r.is_ok());
-        let Ok((cpus, nice, online)) = r else { return };
-        /* Unbound: more than one CPU, where more than one is online. */
-        assert!(cpus > 1 || online == 1);
+        let Ok((cpus, policy, prio, online)) = r else {
+            return;
+        };
+        /* Bound to no CPU: every online one allowed. */
+        assert_eq!(cpus, online);
         assert!(cpus >= 1);
-        /* High priority, as the per-CPU high-priority workqueue was. */
-        assert_eq!(nice, -20);
+        /* Real-time, at the lowest priority (`sched_set_fifo_low`). */
+        assert_eq!(policy, SCHED_FIFO);
+        assert_eq!(prio, 1);
     }
 
     /// A client's userptr pins stay within stock's per-client share of RAM, refused with ENOMEM
@@ -4030,14 +4035,11 @@ mod tests {
             unsafe { &*ctx.cast::<AtomicU32>() }.fetch_add(1, Ordering::AcqRel);
         }
         let runs = AtomicU32::new(0);
-        let wq = shim::BacklogWq::new();
-        assert!(wq.is_ok());
-        let Ok(wq) = wq else { return };
         let p = shim::Progress::new();
         assert!(p.is_ok());
         let Ok(p) = p else { return };
         let ctx = (&raw const runs).cast_mut().cast::<core::ffi::c_void>();
-        let b = shim::Backlog::new(ran, ctx, &wq);
+        let b = shim::Backlog::new(ran, ctx);
         assert!(b.is_some());
         let Some(b) = b else { return };
         const LONG: u64 = 1_000_000_000_000;

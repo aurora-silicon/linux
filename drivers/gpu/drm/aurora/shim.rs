@@ -150,17 +150,15 @@ extern "C" {
         count: u32,
         error: c_int,
     ) -> *mut bindings::dma_fence;
-    fn aurora_shim_backlog_wq_alloc() -> *mut c_void;
-    fn aurora_shim_backlog_wq_free(wq: *mut c_void);
     fn aurora_shim_backlog_alloc(
         fn_cb: unsafe extern "C" fn(*mut c_void),
         ctx: *mut c_void,
-        wq: *mut c_void,
     ) -> *mut c_void;
     #[cfg(CONFIG_KUNIT = "y")]
     fn aurora_shim_backlog_selftest(
         cpus: *mut c_int,
-        nice: *mut c_int,
+        policy: *mut c_int,
+        prio: *mut c_int,
         online: *mut c_int,
     ) -> c_int;
     fn aurora_shim_backlog_kick(backlog: *mut c_void);
@@ -874,8 +872,9 @@ pub(crate) fn fence_error(fence: *mut bindings::dma_fence) -> i32 {
     unsafe { (*fence).error }
 }
 
-/// A queue's deferred publication (`aurora_shim_backlog_alloc`): a work item on the device's
-/// backlog workqueue (`BacklogWq`) that runs a function, and one fence callback that queues it.
+/// A queue's deferred publication (`aurora_shim_backlog_alloc`): a kthread worker of its own, at
+/// the lowest real-time priority and bound to no CPU, that runs a function, and one fence
+/// callback that queues it, as stock's submission worker (g17/rt_events.c:310-360).
 /// Dropping it stops both, waiting for a run in progress.
 pub(crate) struct Backlog(core::ptr::NonNull<c_void>);
 
@@ -884,58 +883,27 @@ unsafe impl Send for Backlog {}
 // SAFETY: as for `Send`.
 unsafe impl Sync for Backlog {}
 
-/// The device's workqueue for queues' deferred publication (`aurora_shim_backlog_wq_alloc`):
-/// unbound and high-priority, so a worker runs where the scheduler places it rather than on the
-/// CPU of the KICK that queued its work, as stock's publication worker is bound to no CPU
-/// (g17/rt_events.c:87-93, 324-329).
-pub(crate) struct BacklogWq(core::ptr::NonNull<c_void>);
-
-// SAFETY: a workqueue is used from any task; `Drop` destroys it once nothing queues to it.
-unsafe impl Send for BacklogWq {}
-// SAFETY: as above; queueing is thread-safe.
-unsafe impl Sync for BacklogWq {}
-
-impl BacklogWq {
-    pub(crate) fn new() -> Result<Self> {
-        // SAFETY: allocates a workqueue `Drop` destroys.
-        core::ptr::NonNull::new(unsafe { aurora_shim_backlog_wq_alloc() })
-            .map(Self)
-            .ok_or(ENOMEM)
-    }
-}
-
-impl Drop for BacklogWq {
-    fn drop(&mut self) {
-        // SAFETY: every backlog on it was stopped first: each holds the device's firmware,
-        // which owns this workqueue.
-        unsafe { aurora_shim_backlog_wq_free(self.0.as_ptr()) }
-    }
-}
-
-/// KUnit: the worker one backlog item ran on, from a fresh backlog workqueue: `(CPUs it may
-/// run on, its nice value, CPUs online)`.
+/// KUnit: the worker one item of a fresh backlog ran on: `(CPUs it may run on, its scheduling
+/// policy, its real-time priority, CPUs online)`.
 #[cfg(CONFIG_KUNIT = "y")]
-pub(crate) fn backlog_selftest() -> Result<(i32, i32, i32)> {
-    let (mut cpus, mut nice, mut online) = (0, 0, 0);
-    // SAFETY: the three out-pointers are valid for the call.
-    let ret = unsafe { aurora_shim_backlog_selftest(&mut cpus, &mut nice, &mut online) };
+pub(crate) fn backlog_selftest() -> Result<(i32, i32, i32, i32)> {
+    let (mut cpus, mut policy, mut prio, mut online) = (0, 0, 0, 0);
+    // SAFETY: the four out-pointers are valid for the call.
+    let ret =
+        unsafe { aurora_shim_backlog_selftest(&mut cpus, &mut policy, &mut prio, &mut online) };
     if ret < 0 {
         return Err(Error::from_errno(ret));
     }
-    Ok((cpus, nice, online))
+    Ok((cpus, policy, prio, online))
 }
 
 impl Backlog {
-    /// Run `fn_cb(ctx)` from the work item, queued on `wq`. `None` when the allocation fails.
-    pub(crate) fn new(
-        fn_cb: unsafe extern "C" fn(*mut c_void),
-        ctx: *mut c_void,
-        wq: &BacklogWq,
-    ) -> Option<Self> {
-        // SAFETY: the caller keeps `ctx` valid until `stop` returns, and `wq` outlives the
-        // backlog (the device's firmware owns it, and every queue holds the firmware).
-        core::ptr::NonNull::new(unsafe { aurora_shim_backlog_alloc(fn_cb, ctx, wq.0.as_ptr()) })
-            .map(Self)
+    /// Run `fn_cb(ctx)` from the backlog's work, on a kthread worker of its own, bound to no CPU,
+    /// at the lowest real-time priority, as stock's submission worker
+    /// (`asahi_g17_rt_sub_create`, g17/rt_events.c:310-333). `None` when it cannot be made.
+    pub(crate) fn new(fn_cb: unsafe extern "C" fn(*mut c_void), ctx: *mut c_void) -> Option<Self> {
+        // SAFETY: the caller keeps `ctx` valid until `stop` returns.
+        core::ptr::NonNull::new(unsafe { aurora_shim_backlog_alloc(fn_cb, ctx) }).map(Self)
     }
 
     /// Run the function soon.

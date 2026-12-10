@@ -2090,9 +2090,6 @@ pub(crate) struct Firmware {
     quarantined_classic_render: Mutex<[Option<ClassicRenderQuarantine>; CLASSIC_RENDER_MAX_PAIRS]>,
     #[pin]
     classic_engine_track: Mutex<ClassicEngineTrack>,
-    /// Where queues' deferred publication runs (`shim::Backlog`): off the CPU of the KICK that
-    /// kept the work, as stock's publication worker (`shim::BacklogWq`).
-    pub(crate) backlog_wq: shim::BacklogWq,
     /// The firmware's event passes, for work that waits on the next one: a command whose M5
     /// install firmware has not consumed yet (`Queue::install_m5_compute`). Each event pass
     /// notifies it, as each of stock's notifies its `progress` domain
@@ -2187,7 +2184,6 @@ impl Firmware {
     ) -> Result<Arc<Self>> {
         let profile = abi::select_profile(spec, raw_dev);
         let pool = FwPool::new(raw_dev, spec, uat.clone())?;
-        let backlog_wq = shim::BacklogWq::new()?;
         let progress = shim::Progress::new()?;
         let mbox_pri = if !spec.is_classic() {
             shim::mbox_get(raw_dev, 0)
@@ -2317,7 +2313,6 @@ impl Firmware {
                 quarantined_classic_comp <- new_mutex!([const { None }; CLASSIC_COMP_MAX_PIPES]),
                 quarantined_classic_render <- new_mutex!([const { None }; CLASSIC_RENDER_MAX_PAIRS]),
                 classic_engine_track <- new_mutex!(ClassicEngineTrack::new()),
-                backlog_wq,
                 progress,
                 mesh_admission <- new_mutex!(Admission::new()),
                 mesh_busy: AtomicBool::new(false),
