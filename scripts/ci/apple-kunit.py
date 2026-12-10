@@ -28,6 +28,8 @@ SUITES = [
     ('clpc', 'drivers/soc/apple/clpc.kunitconfig', False, ['drivers/soc/apple/clpc*', 'drivers/pmdomain/apple/pmc*'], []),
     ('panel-notch', 'drivers/soc/apple/panel-notch.kunitconfig', False,
      ['drivers/soc/apple/panel-notch*', 'include/linux/soc/apple/panel-notch.h', 'drivers/hid/hid-apple-mtp-kiwi.c'], []),
+    ('display-gate', 'drivers/soc/apple/display-gate.kunitconfig', False,
+     ['drivers/soc/apple/display-gate*', 'drivers/soc/apple/*-gate-test.dtso', 'drivers/soc/apple/*pmp.dtso'], []),
     ('ane-pm', 'tools/testing/selftests/drivers/ane/pm.kunitconfig', False,
      ['drivers/accel/ane/', 'tools/testing/selftests/drivers/ane/'], []),
     ('dcp-fabric', 'drivers/gpu/drm/apple/tests/.kunitconfig', False, ['drivers/gpu/drm/apple/'], []),
