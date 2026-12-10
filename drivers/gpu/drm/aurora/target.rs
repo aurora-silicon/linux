@@ -206,9 +206,11 @@ impl TpcGeometry {
 
 /// M5 compute graphs' default pools, in the canonical range every M5 VM keeps from user binds
 /// (`vm.rs`), above the compute and render control rings: one slot of `M5_DEFAULT_POOL_SLOT`
-/// bytes per compute QID (`qid & 31`) from here.
+/// bytes per compute QID (`qid & 31`) from here. A slot holds stock's eight blocks and the
+/// directory over the board's inventory on every board: 40 MiB on the M5 Pro, 80 MiB on the M5
+/// Max and about 160 MiB on the M5 Ultra (16 MiB blocks, a 32 MiB directory).
 pub(crate) const M5_DEFAULT_POOLS: u64 = 0x84_0000_0000;
-pub(crate) const M5_DEFAULT_POOL_SLOT: u64 = 0x0800_0000;
+pub(crate) const M5_DEFAULT_POOL_SLOT: u64 = 0x1000_0000;
 /// Start of the arena of M5 compute pools grown for a plan: after the default pools, to the
 /// canonical range's end.
 pub(crate) const M5_POOL_ARENA_START: u64 = M5_DEFAULT_POOLS + 32 * M5_DEFAULT_POOL_SLOT;
