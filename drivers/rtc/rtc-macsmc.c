@@ -410,12 +410,14 @@ static irqreturn_t macsmc_rtc_alarm_irq(int irq, void *data)
 	mutex_unlock(&rtc->alarm_lock);
 
 	/*
-	 * The alarm is consumed here, so it can't wake the system again: an alarm that goes
-	 * off while the system is on its way into a sleep, or in a dark wake, has to end it.
-	 * The RTC core's wakeup is a soft one, which a sleep without wakeup_count goes
-	 * through, and that sleep then has nothing left to wake it.
+	 * The alarm is consumed here, so it can't wake the system again. In a dark wake, or
+	 * while the system goes back to sleep after one with user space frozen, it has to end
+	 * that: the RTC core's wakeup is a soft one, which the re-entry goes through, and the
+	 * sleep then has nothing left to wake it. Anywhere else (the resume from the sleep
+	 * the alarm ended, for one) the soft wakeup is what it always was.
 	 */
-	pm_wakeup_hard_event(rtc->dev);
+	if (pm_dark_wake_window())
+		pm_wakeup_hard_event(rtc->dev);
 	rtc_update_irq(rtc->rtc_dev, 1, RTC_AF | RTC_IRQF);
 
 	return IRQ_HANDLED;
