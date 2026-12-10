@@ -3183,7 +3183,9 @@ mod tests {
         .unwrap();
         let (c, sc) = comp.push(true).unwrap();
         let (r, sr) = rend.push(false).unwrap();
-        let out = shim::OutFence::new().unwrap().arm(c.raw(), r.raw(), None);
+        let out = shim::OutFence::new()
+            .unwrap()
+            .arm(&[c.raw(), r.raw()], None);
         /* Waited for elsewhere, it stands for its children. */
         let mut leaves = [const { None }; 8];
         assert_eq!(shim::fence_leaves(&out, &mut leaves), Some(2));
@@ -3198,30 +3200,22 @@ mod tests {
         assert_eq!(shim::fence_leaves(&out, &mut leaves[3..]), Some(0));
         /* A child's error is its error; armed with one, it keeps that one. */
         let (c, _) = comp.push(true).unwrap();
-        let out = shim::OutFence::new()
-            .unwrap()
-            .arm(c.raw(), core::ptr::null_mut(), None);
+        let out = shim::OutFence::new().unwrap().arm(&[c.raw()], None);
         comp.abort_all(ETIMEDOUT);
         assert!(shim::fence_is_signaled(out.raw()));
         assert_eq!(error(&out), ETIMEDOUT.to_errno());
         let (c, _) = comp.push(true).unwrap();
-        let out = shim::OutFence::new()
-            .unwrap()
-            .arm(c.raw(), core::ptr::null_mut(), Some(EIO));
+        let out = shim::OutFence::new().unwrap().arm(&[c.raw()], Some(EIO));
         comp.abort_all(ETIMEDOUT);
         assert!(shim::fence_is_signaled(out.raw()));
         assert_eq!(error(&out), EIO.to_errno());
         /* With every child ended already, it is signalled when armed. */
-        let out = shim::OutFence::new()
-            .unwrap()
-            .arm(c.raw(), core::ptr::null_mut(), None);
+        let out = shim::OutFence::new().unwrap().arm(&[c.raw()], None);
         assert!(signaled(&out));
         assert_eq!(error(&out), ETIMEDOUT.to_errno());
-        let out = shim::OutFence::new().unwrap().arm(
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            Some(EIO),
-        );
+        let out = shim::OutFence::new()
+            .unwrap()
+            .arm(&[core::ptr::null_mut()], Some(EIO));
         assert!(signaled(&out));
         assert_eq!(error(&out), EIO.to_errno());
         /* A kept kick's fence: pending, and its own leaf, until it is resolved. */
@@ -3229,7 +3223,7 @@ mod tests {
         let out = shim::OutFence::new().unwrap().defer();
         assert!(!shim::fence_is_signaled(out.raw()));
         assert_eq!(shim::fence_leaves(&out, &mut leaves[3..4]), Some(1));
-        shim::out_resolve(&out, c.raw(), core::ptr::null_mut(), None);
+        shim::out_resolve(&out, &[c.raw()], None);
         assert!(!signaled(&out));
         assert_eq!(shim::fence_leaves(&out, &mut leaves[4..]), Some(1));
         assert_eq!(comp.retire_hardirq(sc, 1), 1);
@@ -3237,14 +3231,41 @@ mod tests {
         assert_eq!(error(&out), 0);
         /* Resolved with nothing pending and an error: ended at once with it. */
         let out = shim::OutFence::new().unwrap().defer();
-        shim::out_resolve(
-            &out,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            Some(ECANCELED),
-        );
+        shim::out_resolve(&out, &[], Some(ECANCELED));
         assert!(signaled(&out));
         assert_eq!(error(&out), ECANCELED.to_errno());
+        /* The render and three compute channels: four children, the most it takes. */
+        let new_slot = |q| {
+            kernel::sync::Arc::pin_init(
+                fence::StampSlot::new_with_base(q, 0, core::ptr::null_mut()),
+                GFP_KERNEL,
+            )
+            .unwrap()
+        };
+        let slots = [new_slot(20), new_slot(21), new_slot(22)];
+        let (r, sr) = rend.push(false).unwrap();
+        let pushed = [
+            slots[0].push(true).unwrap(),
+            slots[1].push(true).unwrap(),
+            slots[2].push(true).unwrap(),
+        ];
+        let out = shim::OutFence::new().unwrap().arm(
+            &[
+                r.raw(),
+                pushed[0].0.raw(),
+                pushed[1].0.raw(),
+                pushed[2].0.raw(),
+            ],
+            None,
+        );
+        assert_eq!(shim::fence_leaves(&out, &mut leaves[..4]), Some(4));
+        for (s, (_, st)) in slots.iter().zip(pushed.iter()) {
+            assert_eq!(s.retire_hardirq(*st, 1), 1);
+            assert!(!signaled(&out));
+        }
+        assert_eq!(rend.retire_hardirq(sr, 1), 1);
+        assert!(signaled(&out));
+        assert_eq!(error(&out), 0);
     }
 
     #[test]

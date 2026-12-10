@@ -7266,7 +7266,7 @@ impl Queue {
                         )
                         .map(|()| Next::Done);
                 };
-                of.arm(cf.raw(), rf.raw(), None)
+                of.arm(&[cf.raw(), rf.raw()], None)
             }
             (Some(cf), None) => cf,
             (None, Some(rf)) => rf,
@@ -7396,8 +7396,10 @@ impl Queue {
         };
         shim::out_resolve(
             &d.out,
-            comp.as_ref().map_or(core::ptr::null_mut(), |f| f.raw()),
-            rend.as_ref().map_or(core::ptr::null_mut(), |f| f.raw()),
+            &[
+                comp.as_ref().map_or(core::ptr::null_mut(), |f| f.raw()),
+                rend.as_ref().map_or(core::ptr::null_mut(), |f| f.raw()),
+            ],
             error,
         );
     }
@@ -7521,8 +7523,10 @@ impl Queue {
             return self.failed.clone();
         };
         of.arm(
-            comp.as_ref().map_or(core::ptr::null_mut(), |f| f.raw()),
-            rend.as_ref().map_or(core::ptr::null_mut(), |f| f.raw()),
+            &[
+                comp.as_ref().map_or(core::ptr::null_mut(), |f| f.raw()),
+                rend.as_ref().map_or(core::ptr::null_mut(), |f| f.raw()),
+            ],
             Some(EIO),
         )
     }

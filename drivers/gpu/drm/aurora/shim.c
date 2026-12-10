@@ -115,10 +115,11 @@ int aurora_shim_fence_leaves(struct dma_fence *head, struct dma_fence **out,
 void *aurora_shim_out_alloc(void);
 void aurora_shim_out_free(void *prealloc);
 struct dma_fence *aurora_shim_out_init(void *prealloc, int error);
-void aurora_shim_out_resolve(struct dma_fence *fence, struct dma_fence *a,
-			     struct dma_fence *b, int error);
-struct dma_fence *aurora_shim_out_arm(void *prealloc, struct dma_fence *a,
-				      struct dma_fence *b, int error);
+void aurora_shim_out_resolve(struct dma_fence *fence,
+			     struct dma_fence *const *in, u32 count, int error);
+struct dma_fence *aurora_shim_out_arm(void *prealloc,
+				      struct dma_fence *const *in, u32 count,
+				      int error);
 void *aurora_shim_backlog_alloc(void (*fn)(void *), void *ctx);
 void aurora_shim_backlog_kick(void *backlog);
 bool aurora_shim_backlog_arm(void *backlog, struct dma_fence *fence);
@@ -1005,6 +1006,12 @@ bool aurora_shim_fence_is_signaled(struct dma_fence *fence)
 }
 
 /*
+ * The fences a submission's outputs cover: its queue's newest render and the
+ * newest command of each of up to three compute channels.
+ */
+#define AURORA_OUT_CHILDREN 4
+
+/*
  * A kick's output fence: it signals once its children have, the latest
  * pending fence of each engine of the queue, which covers every earlier
  * command of that engine. It carries the error it was armed with, or else the
@@ -1022,11 +1029,11 @@ struct aurora_out {
 	spinlock_t lock;
 	/* Children not ended yet, plus the arming guard. */
 	atomic_t pending;
-	struct dma_fence *children[2];
+	struct dma_fence *children[AURORA_OUT_CHILDREN];
 	struct aurora_out_cb {
 		struct dma_fence_cb cb;
 		struct aurora_out *out;
-	} cbs[2];
+	} cbs[AURORA_OUT_CHILDREN];
 	struct irq_work work;
 	struct llist_node ready;
 };
@@ -1069,8 +1076,10 @@ static void aurora_out_release(struct dma_fence *fence)
 {
 	struct aurora_out *out = container_of(fence, struct aurora_out, base);
 
-	dma_fence_put(out->children[0]);
-	dma_fence_put(out->children[1]);
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(out->children); i++)
+		dma_fence_put(out->children[i]);
 	dma_fence_free(fence);
 }
 
@@ -1166,15 +1175,15 @@ struct dma_fence *aurora_shim_out_init(void *prealloc, int error)
 }
 
 /*
- * Give output fence @fence its children, @a and @b (either may be NULL), and
- * @error if it carries none yet (0 for none), then drop its guard: it signals
- * once they have, with the first error among them. Once per fence.
+ * Give output fence @fence its children, the non-NULL fences of @in (at most
+ * AURORA_OUT_CHILDREN), and @error if it carries none yet (0 for none), then
+ * drop its guard: it signals once they have, with the first error among them.
+ * Once per fence.
  */
-void aurora_shim_out_resolve(struct dma_fence *fence, struct dma_fence *a,
-			     struct dma_fence *b, int error)
+void aurora_shim_out_resolve(struct dma_fence *fence,
+			     struct dma_fence *const *in, u32 count, int error)
 {
 	struct aurora_out *out = container_of(fence, struct aurora_out, base);
-	struct dma_fence *given[2] = { a, b };
 	unsigned long flags;
 	unsigned int i, n = 0;
 
@@ -1182,9 +1191,9 @@ void aurora_shim_out_resolve(struct dma_fence *fence, struct dma_fence *a,
 		cmpxchg(&out->base.error, AURORA_OUT_NO_ERROR, error);
 	/* aurora_out_children() reads them under the lock. */
 	spin_lock_irqsave(&out->lock, flags);
-	for (i = 0; i < ARRAY_SIZE(given); i++)
-		if (given[i])
-			out->children[n++] = dma_fence_get(given[i]);
+	for (i = 0; i < count && n < AURORA_OUT_CHILDREN; i++)
+		if (in[i])
+			out->children[n++] = dma_fence_get(in[i]);
 	spin_unlock_irqrestore(&out->lock, flags);
 	atomic_add(n, &out->pending);
 	for (i = 0; i < n; i++) {
@@ -1204,18 +1213,19 @@ void aurora_shim_out_resolve(struct dma_fence *fence, struct dma_fence *a,
 }
 
 /*
- * Arm @prealloc as a fence that signals once @a and @b (either may be NULL)
- * have. It carries @error (0 for none), or else the first error among them.
- * Armed with an error, it is what a submission's outputs get when the
- * submission failed after part of it was published. Never fails; the fence
- * owns @prealloc from here on.
+ * Arm @prealloc as a fence that signals once the non-NULL fences of @in (at
+ * most AURORA_OUT_CHILDREN) have. It carries @error (0 for none), or else the
+ * first error among them. Armed with an error, it is what a submission's
+ * outputs get when the submission failed after part of it was published.
+ * Never fails; the fence owns @prealloc from here on.
  */
-struct dma_fence *aurora_shim_out_arm(void *prealloc, struct dma_fence *a,
-				      struct dma_fence *b, int error)
+struct dma_fence *aurora_shim_out_arm(void *prealloc,
+				      struct dma_fence *const *in, u32 count,
+				      int error)
 {
 	struct dma_fence *fence = aurora_shim_out_init(prealloc, error);
 
-	aurora_shim_out_resolve(fence, a, b, 0);
+	aurora_shim_out_resolve(fence, in, count, 0);
 	return fence;
 }
 
@@ -1376,7 +1386,7 @@ void aurora_shim_signal_draining(struct dma_fence **fences, unsigned int n)
 
 /* The children of output fence @fence, with references; 0 for any other fence, or one not resolved. */
 static unsigned int aurora_out_children(struct dma_fence *fence,
-					struct dma_fence *children[2])
+					struct dma_fence *children[AURORA_OUT_CHILDREN])
 {
 	struct aurora_out *out;
 	unsigned long flags;
@@ -1410,7 +1420,7 @@ int aurora_shim_fence_leaves(struct dma_fence *head, struct dma_fence **out,
 			     int capacity)
 {
 	struct dma_fence_unwrap iter;
-	struct dma_fence *f, *sub[2];
+	struct dma_fence *f, *sub[AURORA_OUT_CHILDREN];
 	unsigned int i, m;
 	int n = 0, j;
 

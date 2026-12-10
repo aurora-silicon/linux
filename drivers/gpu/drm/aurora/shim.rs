@@ -140,14 +140,14 @@ extern "C" {
     fn aurora_shim_out_init(prealloc: *mut c_void, error: c_int) -> *mut bindings::dma_fence;
     fn aurora_shim_out_resolve(
         fence: *mut bindings::dma_fence,
-        a: *mut bindings::dma_fence,
-        b: *mut bindings::dma_fence,
+        fences: *const *mut bindings::dma_fence,
+        count: u32,
         error: c_int,
     );
     fn aurora_shim_out_arm(
         prealloc: *mut c_void,
-        a: *mut bindings::dma_fence,
-        b: *mut bindings::dma_fence,
+        fences: *const *mut bindings::dma_fence,
+        count: u32,
         error: c_int,
     ) -> *mut bindings::dma_fence;
     fn aurora_shim_backlog_alloc(
@@ -780,19 +780,26 @@ impl OutFence {
         core::ptr::NonNull::new(p).map(Self)
     }
 
-    /// A fence that ends once `a` and `b` (either may be null) have, carrying `error`, or else
-    /// the first error among them. Cannot fail.
+    /// A fence that ends once the non-null `fences` (at most four, `AURORA_OUT_CHILDREN`: the
+    /// queue's newest render and the newest command of each compute channel) have, carrying
+    /// `error`, or else the first error among them. Cannot fail.
     pub(crate) fn arm(
         self,
-        a: *mut bindings::dma_fence,
-        b: *mut bindings::dma_fence,
+        fences: &[*mut bindings::dma_fence],
         error: Option<Error>,
     ) -> kernel::dma_fence::Fence {
         let p = self.into_raw();
         let error = error.map_or(0, |e| e.to_errno());
         // SAFETY: `p` is an unarmed output fence from `aurora_shim_out_alloc`, which the armed
         // fence now owns; the caller passes live referenced (or null) fences.
-        unsafe { kernel::dma_fence::Fence::from_raw(aurora_shim_out_arm(p, a, b, error)) }
+        unsafe {
+            kernel::dma_fence::Fence::from_raw(aurora_shim_out_arm(
+                p,
+                fences.as_ptr(),
+                fences.len() as u32,
+                error,
+            ))
+        }
     }
 }
 
@@ -807,18 +814,25 @@ impl OutFence {
     }
 }
 
-/// Resolve `fence`, from [`OutFence::defer`]: it ends once `a` and `b` (either may be null) have,
-/// carrying `error` unless it took one of theirs first. Once per fence.
+/// Resolve `fence`, from [`OutFence::defer`]: it ends once the non-null `fences` (at most four, as
+/// for [`OutFence::arm`]) have, carrying `error` unless it took one of theirs first. Once per
+/// fence.
 pub(crate) fn out_resolve(
     fence: &kernel::dma_fence::Fence,
-    a: *mut bindings::dma_fence,
-    b: *mut bindings::dma_fence,
+    fences: &[*mut bindings::dma_fence],
     error: Option<Error>,
 ) {
     let error = error.map_or(0, |e| e.to_errno());
     // SAFETY: `fence` came from `OutFence::defer` and is resolved once; the caller passes live
     // referenced (or null) fences.
-    unsafe { aurora_shim_out_resolve(kernel::dma_fence::RawDmaFence::raw(fence), a, b, error) }
+    unsafe {
+        aurora_shim_out_resolve(
+            kernel::dma_fence::RawDmaFence::raw(fence),
+            fences.as_ptr(),
+            fences.len() as u32,
+            error,
+        )
+    }
 }
 
 /// The context and sequence number of `fence`, which never change.
