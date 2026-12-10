@@ -40,16 +40,10 @@ pub(crate) const DEFAULT_RESOURCE_CONTROL: u64 = 0x54b;
 const RESOURCE_POLICY_LOW: u64 = 0x0040_0020;
 /// Resource-policy word of a dispatch without a plan (stock `plan.map_or(0xf5_0040_0020, ..)`).
 pub(crate) const DEFAULT_RESOURCE_POLICY: u64 = 0xf5_0040_0020;
-/// Bytes of a compute pool built without a plan: stock `compute_m5`'s `PoolGeometry::g17s(8)`
-/// on the M5 Pro, eight 4 MiB blocks. A board with larger blocks holds the same bytes in fewer
-/// ([`default_pool_blocks`]): eight of them and their directory would not fit a queue's 64 MiB
-/// window. A planned pool grows to what its dispatches need.
-pub(crate) const DEFAULT_POOL_BYTES: usize = 8 * 0x40_0000;
-
-/// Blocks of a compute pool built without a plan on `board`.
-pub(crate) const fn default_pool_blocks(board: &M5Board) -> usize {
-    DEFAULT_POOL_BYTES / board.block_bytes()
-}
+/// Blocks of a compute pool built without a plan, on every board: stock `compute_m5`'s
+/// `PoolGeometry::g17s(8)`, eight 4 MiB blocks on the M5 Pro and eight 8 MiB blocks on the
+/// M5 Max. A planned pool grows to what its dispatches need.
+pub(crate) const DEFAULT_POOL_BLOCKS: usize = 8;
 /// Largest private-memory directory the ring addressing allows, in 4 KiB pages (stock
 /// `pool.rs` `RING_MAX_PAGES`).
 pub(crate) const RING_MAX_PAGES: u64 = 0x3ff800;
@@ -58,7 +52,6 @@ const GPU_PAGE: usize = 0x4000;
 const _: () = {
     assert!(crate::chip::M5_J714.block_bytes().is_power_of_two());
     assert!(crate::chip::M5_J716C.block_bytes().is_power_of_two());
-    assert!(DEFAULT_POOL_BYTES % crate::chip::M5_J716C.block_bytes() == 0);
     assert!(core::mem::size_of::<uapi::drm_aurora_compute_program>() == 32);
     assert!(core::mem::size_of::<uapi::drm_aurora_render_program>() == 40);
 };

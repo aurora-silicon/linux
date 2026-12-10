@@ -202,9 +202,14 @@ impl TpcGeometry {
     }
 }
 
-/// Start of the M5 compute pools' arena in the canonical range every M5 VM keeps from user binds
-/// (`vm.rs`), above the compute and render control rings, to the canonical range's end.
-pub(crate) const M5_POOL_ARENA_START: u64 = 0x84_0000_0000;
+/// M5 compute graphs' default pools, in the canonical range every M5 VM keeps from user binds
+/// (`vm.rs`), above the compute and render control rings: one slot of `M5_DEFAULT_POOL_SLOT`
+/// bytes per compute QID (`qid & 31`) from here.
+pub(crate) const M5_DEFAULT_POOLS: u64 = 0x84_0000_0000;
+pub(crate) const M5_DEFAULT_POOL_SLOT: u64 = 0x0800_0000;
+/// Start of the arena of M5 compute pools grown for a plan: after the default pools, to the
+/// canonical range's end.
+pub(crate) const M5_POOL_ARENA_START: u64 = M5_DEFAULT_POOLS + 32 * M5_DEFAULT_POOL_SLOT;
 
 /// First-fit allocator of GPU VA in `[start, end)` for objects the driver places itself: grown
 /// render targets and M5 compute pools. An arena of objects mapped in the firmware's lower

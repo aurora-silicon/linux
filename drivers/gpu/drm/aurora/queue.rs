@@ -38,7 +38,7 @@ use crate::fw::{
     SKSM_GRAPH_IDLE_SHRINK,
 };
 use crate::gem::{self, AuroraBo};
-use crate::resources::{self, M5Policy, PoolGeometry};
+use crate::resources::{self, M5Policy, PoolGeometry, DEFAULT_POOL_BLOCKS};
 use crate::ring::{self, DecodedCmd};
 use crate::shim;
 use crate::target::{
@@ -311,10 +311,15 @@ pub(crate) fn render_plans_fit(policy: &resources::M5Policy) -> bool {
 /* Grown M5 compute pools take VA in the stock canonical range (`mmu/layout.rs`
  * `CANONICAL_RANGE`, kept from user binds in every M5 VM by `vm.rs`), above the compute and
  * render control rings. */
-const _: () = assert!(
-    crate::target::M5_POOL_ARENA_START >= M5_RENDER_CTRL_END
-        && crate::target::M5_POOL_ARENA_START < M5_CANONICAL_RESV_END
-);
+const _: () = {
+    assert!(crate::target::M5_DEFAULT_POOLS >= M5_RENDER_CTRL_END);
+    assert!(crate::target::M5_POOL_ARENA_START < M5_CANONICAL_RESV_END);
+    /* A default pool, stock's eight blocks and the directory, fits its slot on every board. */
+    let max = SksmPoolLayout::m5_with_blocks(&crate::chip::M5_J716C, false, 0, DEFAULT_POOL_BLOCKS);
+    let pro = SksmPoolLayout::m5_with_blocks(&crate::chip::M5_J714, false, 0, DEFAULT_POOL_BLOCKS);
+    assert!(max.total as u64 <= crate::target::M5_DEFAULT_POOL_SLOT);
+    assert!(pro.total as u64 <= crate::target::M5_DEFAULT_POOL_SLOT);
+};
 
 /// Refuse a packet whose M5 render plan's minimum the render graph's pool does not hold, before
 /// anything of its KICK is committed. A compute plan's pool is admitted where it is placed and
@@ -600,29 +605,33 @@ pub(crate) struct SksmComputeLayout {
     is_m5: bool,
     ctrl_base: u64,
     user_base: u64,
+    pool_base: u64,
 }
 
 impl SksmComputeLayout {
     pub(crate) fn new(is_m5: bool, qid: u32) -> Self {
         let slot = u64::from(qid) & 31;
-        let (ctrl_base, user_base) = if is_m5 {
+        let (ctrl_base, user_base, pool_base) = if is_m5 {
             /* M5: control rings in canonical arena [0x80_0400_0000..0x80_8400_0000) above Mesa's
-             * [0x60..0x80] RO shadow; GPU-visible runtime & USC pool in [0x11_0400_0000..0x11_8400_0000). */
+             * [0x60..0x80] RO shadow; GPU-visible runtime in [0x11_0400_0000..0x11_8400_0000);
+             * the USC pool in the QID's default-pool slot of the canonical range. */
             (
                 0x80_0400_0000 + slot * 0x0400_0000,
                 0x11_0400_0000 + slot * 0x0400_0000,
+                crate::target::M5_DEFAULT_POOLS + slot * crate::target::M5_DEFAULT_POOL_SLOT,
             )
         } else {
             /* G17P: 32 x 32 MiB inside Mesa's [0x70_0000_0000..0x71_0000_0000) hole: the kick
-             * ring and descriptors in its first MiB and a quarter, the queue state and pool from
-             * its second MiB. */
+             * ring and descriptors in its first MiB and a quarter, the queue state from its second
+             * MiB and the USC pool from its third, the MiB after the operand object. */
             let b = 0x70_0400_0000 + slot * 0x0200_0000;
-            (b, b + 0x0010_0000)
+            (b, b + 0x0010_0000, b + 0x0020_0000)
         };
         Self {
             is_m5,
             ctrl_base,
             user_base,
+            pool_base,
         }
     }
 
@@ -641,12 +650,9 @@ impl SksmComputeLayout {
         }
     }
 
-    /// The USC pool follows the operand object, from the next MiB: `+0x10_0000` on the M5 Pro
-    /// and G17P, `+0x20_0000` on the M5 Max, whose operand state is 0x80000 bytes.
     #[inline]
     fn pool(&self) -> SksmPoolLayout {
-        let off = (0x000a_0000 + self.operand_bytes() + 0xf_ffff) & !0xf_ffff;
-        SksmPoolLayout::new(self.is_m5, false, self.user_base + off)
+        SksmPoolLayout::new(self.is_m5, false, self.pool_base)
     }
 
     /// `(gva, bytes)` of `obj`.
@@ -938,13 +944,13 @@ impl SksmPoolLayout {
     pub(crate) fn new(is_m5: bool, is_render: bool, gva: u64) -> Self {
         if is_m5 {
             /* G17S pools use g17s_render_blocks geometry in the board's blocks; a compute pool
-             * starts with the stock default of 32 MiB (eight M5 Pro blocks) and grows to its
-             * queue's plans (`grow_m5_pool`). */
+             * starts with stock's default of eight blocks and grows to its queue's plans
+             * (`grow_m5_pool`). */
             let board = crate::chip::m5_board();
             if is_render {
                 Self::m5_render(board, gva)
             } else {
-                Self::m5_with_blocks(board, false, gva, resources::default_pool_blocks(board))
+                Self::m5_with_blocks(board, false, gva, DEFAULT_POOL_BLOCKS)
             }
         } else {
             let blocks = if is_render {

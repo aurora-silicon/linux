@@ -2428,8 +2428,12 @@ mod tests {
                 let lay = if is_render {
                     queue::SksmPoolLayout::m5_render(board, gva)
                 } else {
-                    let blocks = resources::default_pool_blocks(board);
-                    queue::SksmPoolLayout::m5_with_blocks(board, false, gva, blocks)
+                    queue::SksmPoolLayout::m5_with_blocks(
+                        board,
+                        false,
+                        gva,
+                        resources::DEFAULT_POOL_BLOCKS,
+                    )
                 };
                 if is_render {
                     assert!(lay.total <= 0x0800_0000);
@@ -4597,24 +4601,23 @@ mod tests {
         assert!(full.backing_bytes().unwrap() as u64 * 4 <= arena);
         /* The default pool is stock's default geometry, and the graph's pool layout (tables
          * and blocks) is the stock geometry's backing for every planned block count. */
-        let def =
-            resources::PoolGeometry::g17s(j714, resources::default_pool_blocks(j714)).unwrap();
+        let def = resources::PoolGeometry::g17s(j714, resources::DEFAULT_POOL_BLOCKS).unwrap();
         assert_eq!(
             def.backing_bytes().unwrap(),
             0x80_0000 + 0x4000 + 8 * 0x40_0000
         );
-        let def_max =
-            resources::PoolGeometry::g17s(j716c, resources::default_pool_blocks(j716c)).unwrap();
+        /* M5 Max: 64 MiB of blocks and the 16 MiB directory, as stock. */
+        let def_max = resources::PoolGeometry::g17s(j716c, resources::DEFAULT_POOL_BLOCKS).unwrap();
         assert_eq!(
             def_max.backing_bytes().unwrap(),
-            0x100_0000 + 0x4000 + 4 * 0x80_0000
+            0x100_0000 + 0x4000 + 8 * 0x80_0000
         );
         /* The probed board's default pool is what a compute graph allocates. */
         let board = chip::m5_board();
         let comp = queue::SksmComputeLayout::new(true, 32);
         assert_eq!(
             comp.shmem_bytes(),
-            resources::PoolGeometry::g17s(board, resources::default_pool_blocks(board))
+            resources::PoolGeometry::g17s(board, resources::DEFAULT_POOL_BLOCKS)
                 .unwrap()
                 .backing_bytes()
                 .unwrap()
