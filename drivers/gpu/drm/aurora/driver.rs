@@ -324,8 +324,14 @@ impl platform::Driver for AuroraPlatformDriver {
             }
 
             /* Stage 2: Map MMIO (honoring IORESOURCE_MEM_NONPOSTED + asc 0x4000 clamp) */
-            let asc = IoRegion::ioremap(raw_pdev, 0, Some(c"asc")).ok_or(ENODEV)?;
             let sgx = IoRegion::ioremap(raw_pdev, 1, Some(c"sgx")).ok_or(ENODEV)?;
+            /* The ASC window is the "asc" region, else the first one. A node without an ASC
+             * window (the J714s's, the J775D's and the T8152's) has its SGX window first: the
+             * GPU then has no ASC window, and only the mailbox provider runs its CPUs, as on
+             * stock (regs.rs `CpuControl`, g18/boot/mod.rs:593-604). */
+            let asc = IoRegion::ioremap(raw_pdev, 0, Some(c"asc"))
+                .filter(|asc| asc.phys != sgx.phys)
+                .unwrap_or(IoRegion::NONE);
 
             let mem_pct = crate::module_parameters::mem_limit_pct.value();
             let sf_param = crate::module_parameters::soft_faults.value();

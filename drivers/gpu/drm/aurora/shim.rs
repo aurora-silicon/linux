@@ -400,6 +400,13 @@ unsafe impl Send for IoRegion {}
 unsafe impl Sync for IoRegion {}
 
 impl IoRegion {
+    /// No window: every access is out of its zero size.
+    pub(crate) const NONE: Self = Self {
+        base: core::ptr::null_mut(),
+        phys: 0,
+        size: 0,
+    };
+
     pub(crate) fn ioremap(
         pdev: *mut bindings::platform_device,
         idx: i32,
