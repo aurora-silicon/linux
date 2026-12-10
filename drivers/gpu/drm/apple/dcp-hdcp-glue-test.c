@@ -98,6 +98,7 @@ static void glue_declined_open_forgets_slot(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, g->h.wq);
 	INIT_WORK(&g->h.event_work, dcp_hdcp_event_work);
 	INIT_WORK(&g->h.teardown_work, dcp_hdcp_teardown_work);
+	INIT_DELAYED_WORK(&g->h.reauth_work, dcp_hdcp_reauth_work);
 	INIT_WORK(&g->h.prop_work, dcp_hdcp_prop_work);
 	INIT_WORK(&g->h.caps_work, dcp_hdcp_caps_work);
 	g->h.session = &g->service;
@@ -157,6 +158,73 @@ static void glue_stale_teardown_skipped(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, g->h.tx.sep_open);
 }
 
+/*
+ * The AP ends the encryption on a link that stays up: DCP keeps the session
+ * open and hears nothing of it, and the next request authenticates on it. Not
+ * after DCP closed it, after a link change, or if it was never authenticated.
+ */
+static void glue_held_session_reused(struct kunit *test)
+{
+	struct glue_fixture *g = glue_new(test, true);
+	struct dcp_hdcp *h = &g->h;
+
+	mutex_init(&h->lock);
+	spin_lock_init(&h->svc_lock);
+	init_waitqueue_head(&h->ev_wq);
+	h->wq = alloc_ordered_workqueue("hdcp-held-test", 0);
+	KUNIT_ASSERT_NOT_NULL(test, h->wq);
+	INIT_WORK(&h->teardown_work, dcp_hdcp_teardown_work);
+	INIT_DELAYED_WORK(&h->reauth_work, dcp_hdcp_reauth_work);
+	INIT_WORK(&h->prop_work, dcp_hdcp_prop_work);
+	h->link.relay = true;
+	h->link.sep = true;
+	h->session = &g->service;
+	h->gen = 3;
+	h->session_gen = 3;
+	h->authed = true;
+
+	/* Nothing wanted: DCP is not told the session ended, nor is it taken. */
+	h->dev_begun = true;
+	dcp_hdcp_teardown_work(&h->teardown_work);
+	flush_delayed_work(&h->reauth_work);
+	KUNIT_EXPECT_TRUE(test, h->dev_begun);
+	KUNIT_EXPECT_EQ(test, h->link.state, DCP_HDCP_OFF);
+
+	/* Wanted again, once each time the last session is over. */
+	mutex_lock(&h->lock);
+	h->cancel = true;
+	KUNIT_EXPECT_EQ(test, dcp_hdcp_request(&h->link, true, 1, jiffies), DCP_HDCP_KICK);
+	KUNIT_EXPECT_TRUE(test, dcp_hdcp_take_held(h));
+	KUNIT_EXPECT_EQ(test, h->link.state, DCP_HDCP_AUTH);
+	KUNIT_EXPECT_EQ(test, h->link.generation, 3u);
+	KUNIT_EXPECT_FALSE(test, h->cancel);
+	/* A teardown asked for before is stale now. */
+	KUNIT_EXPECT_NE(test, h->open_seq, h->td_seq);
+	KUNIT_EXPECT_FALSE(test, dcp_hdcp_take_held(h));
+
+	h->link.state = DCP_HDCP_DESIRED;
+	h->closed = true;
+	KUNIT_EXPECT_FALSE(test, dcp_hdcp_take_held(h));
+	h->closed = false;
+	h->authed = false;
+	KUNIT_EXPECT_FALSE(test, dcp_hdcp_take_held(h));
+	h->authed = true;
+	h->session = NULL;
+	KUNIT_EXPECT_FALSE(test, dcp_hdcp_take_held(h));
+	h->session = &g->service;
+	mutex_unlock(&h->lock);
+
+	/* Before a sleep DCP is told, though no session is running. */
+	KUNIT_EXPECT_TRUE(test, h->dev_begun);
+	dcp_hdcp_quiesce(&g->dcp);
+	KUNIT_EXPECT_FALSE(test, h->dev_begun);
+	mutex_lock(&h->lock);
+	KUNIT_EXPECT_FALSE(test, dcp_hdcp_held(h));
+	mutex_unlock(&h->lock);
+	flush_workqueue(h->wq);
+	destroy_workqueue(h->wq);
+}
+
 /* Unbind stops all work and unpublishes the state. */
 static void glue_fini_unpublishes(struct kunit *test)
 {
@@ -167,6 +235,7 @@ static void glue_fini_unpublishes(struct kunit *test)
 	init_waitqueue_head(&g->h.ev_wq);
 	INIT_WORK(&g->h.event_work, dcp_hdcp_event_work);
 	INIT_WORK(&g->h.teardown_work, dcp_hdcp_teardown_work);
+	INIT_DELAYED_WORK(&g->h.reauth_work, dcp_hdcp_reauth_work);
 	INIT_WORK(&g->h.prop_work, dcp_hdcp_prop_work);
 	INIT_WORK(&g->h.relay_work, dcp_hdcp_relay_work);
 	INIT_WORK(&g->h.caps_work, dcp_hdcp_caps_work);
@@ -201,6 +270,7 @@ static void glue_session_supersede_retires_slot(struct kunit *test)
 	g->h.wq = alloc_ordered_workqueue("hdcp-slot-test", 0);
 	KUNIT_ASSERT_NOT_NULL(test, g->h.wq);
 	INIT_WORK(&g->h.teardown_work, dcp_hdcp_teardown_work);
+	INIT_DELAYED_WORK(&g->h.reauth_work, dcp_hdcp_reauth_work);
 	INIT_WORK(&g->h.prop_work, dcp_hdcp_prop_work);
 
 	relay_ops = dcp_hdcp_match_service(&g->ep, "dcpdp-device-epic", false);
@@ -305,6 +375,7 @@ static void glue_compact_session_pair_kept(struct kunit *test)
 	g->h.wq = alloc_ordered_workqueue("hdcp-pair-test", 0);
 	KUNIT_ASSERT_NOT_NULL(test, g->h.wq);
 	INIT_WORK(&g->h.teardown_work, dcp_hdcp_teardown_work);
+	INIT_DELAYED_WORK(&g->h.reauth_work, dcp_hdcp_reauth_work);
 	INIT_WORK(&g->h.prop_work, dcp_hdcp_prop_work);
 	sess_ops = dcp_hdcp_match_service(&g->ep, cut, true);
 	KUNIT_ASSERT_NOT_NULL(test, sess_ops);
@@ -410,6 +481,7 @@ static struct kunit_case dcp_hdcp_glue_cases[] = {
 	KUNIT_CASE(glue_declined_open_forgets_slot),
 	KUNIT_CASE(glue_hdcp1_session_declined),
 	KUNIT_CASE(glue_stale_teardown_skipped),
+	KUNIT_CASE(glue_held_session_reused),
 	KUNIT_CASE(glue_fini_unpublishes),
 	KUNIT_CASE(glue_session_supersede_retires_slot),
 	KUNIT_CASE(glue_compact_session_pair_kept),
