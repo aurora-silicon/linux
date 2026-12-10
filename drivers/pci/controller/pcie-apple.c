@@ -41,6 +41,7 @@
 #include <linux/pci-ecam.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
+#include <linux/ratelimit.h>
 #include <linux/rcupdate.h>
 #include <linux/reset.h>
 #include <linux/soc/apple/dart.h>
@@ -804,6 +805,14 @@ struct apple_pcie_port {
 	bool			link_failed;
 	bool			sleep_clock_failed;
 	bool			irq_disabled;
+	/* Parent masked for a while: asserted with nothing pending, see apple_pcie_port_note_empty() */
+	bool			storm_masked;
+	/* Set by teardown: no new hold may start once the work is cancelled. */
+	bool			storm_stopped;
+	unsigned int		storm_count;
+	unsigned long		storm_window;
+	unsigned int		storm_trips;
+	struct delayed_work	storm_work;
 	bool			no_refclk_gating;
 	void __iomem		*intr2axi;	/* adopt_link: this port's */
 	u8			adopted_bus;	/* adopt_link: the secondary bus */
@@ -1151,6 +1160,91 @@ static const struct irq_domain_ops apple_port_irq_domain_ops = {
 	.free		= apple_port_irq_domain_free,
 };
 
+/*
+ * A port's parent line can stay asserted with nothing pending in
+ * PORT_INTSTAT & ~PORT_INTMSK: after the Wi-Fi port's power rail is cut
+ * in deep sleep and the link is brought up again, the AIC sees the line
+ * held high while every port status register the driver knows reads clear,
+ * and nothing it can write drops it. The handler then dispatches nothing,
+ * the EOI unmasks the line, and it fires again at once, 170k-250k times a
+ * second, until one CPU stays in hard IRQ and the machine stops.
+ *
+ * Calls that find nothing pending are normally rare. When a port sees
+ * APPLE_PORT_STORM_LIMIT of them inside APPLE_PORT_STORM_WINDOW, mask its
+ * parent for APPLE_PORT_STORM_HOLD_MS and let a work unmask it. Link and
+ * PME events that arrive meanwhile wait at most the hold; the link poller
+ * after a sleep reads PORT_LINKSTS itself. The work is freezable, so a
+ * line masked when the system suspends stays masked until after resume.
+ *
+ * Calls that arrive while the port's registers are gated (irq_disabled)
+ * count as well: the gate masks the parent first, but if the line keeps
+ * firing anyway nothing else would bound it on the CPU that takes it.
+ */
+#define APPLE_PORT_STORM_LIMIT		1000
+#define APPLE_PORT_STORM_WINDOW		(HZ / 10)
+#define APPLE_PORT_STORM_HOLD_MS	500
+
+/* Called with port->irq_lock held, from the port's chained handler. */
+static void apple_pcie_port_note_empty(struct apple_pcie_port *port)
+{
+	unsigned long now = jiffies;
+
+	if (port->storm_masked || port->storm_stopped)
+		return;
+	if (time_after(now, port->storm_window + APPLE_PORT_STORM_WINDOW)) {
+		port->storm_window = now;
+		port->storm_count = 0;
+	}
+	if (++port->storm_count < APPLE_PORT_STORM_LIMIT)
+		return;
+
+	port->storm_masked = true;
+	port->storm_trips++;
+	disable_irq_nosync(port->irq);
+	queue_delayed_work(system_freezable_wq, &port->storm_work,
+			   msecs_to_jiffies(APPLE_PORT_STORM_HOLD_MS));
+}
+
+static void apple_pcie_port_storm_work(struct work_struct *work)
+{
+	static DEFINE_RATELIMIT_STATE(rs, 60 * HZ, 1);
+	struct apple_pcie_port *port = container_of(to_delayed_work(work),
+						    struct apple_pcie_port,
+						    storm_work);
+	unsigned long flags;
+	unsigned int trips;
+
+	raw_spin_lock_irqsave(&port->irq_lock, flags);
+	port->storm_masked = false;
+	port->storm_count = 0;
+	trips = port->storm_trips;
+	raw_spin_unlock_irqrestore(&port->irq_lock, flags);
+
+	if (__ratelimit(&rs))
+		dev_warn(port->pcie->dev,
+			 "port%d: interrupt asserted with nothing pending, masked for %d ms (%u times)\n",
+			 port->idx, APPLE_PORT_STORM_HOLD_MS, trips);
+	enable_irq(port->irq);
+}
+
+/* Stop the storm work and leave the parent's disable depth as it found it. */
+static void apple_pcie_port_storm_cancel(struct apple_pcie_port *port)
+{
+	unsigned long flags;
+	bool masked;
+
+	raw_spin_lock_irqsave(&port->irq_lock, flags);
+	port->storm_stopped = true;
+	raw_spin_unlock_irqrestore(&port->irq_lock, flags);
+	cancel_delayed_work_sync(&port->storm_work);
+	raw_spin_lock_irqsave(&port->irq_lock, flags);
+	masked = port->storm_masked;
+	port->storm_masked = false;
+	raw_spin_unlock_irqrestore(&port->irq_lock, flags);
+	if (masked)
+		enable_irq(port->irq);
+}
+
 static void apple_port_irq_handler(struct irq_desc *desc)
 {
 	struct apple_pcie_port *port = irq_desc_get_handler_data(desc);
@@ -1161,12 +1255,17 @@ static void apple_port_irq_handler(struct irq_desc *desc)
 	chained_irq_enter(chip, desc);
 
 	raw_spin_lock(&port->irq_lock);
-	if (port->irq_disabled)
+	if (port->irq_disabled) {
+		apple_pcie_port_note_empty(port);
 		goto out;
+	}
 
 	stat = apple_pcie_port_readl(port, PORT_INTSTAT);
 	/* Masked link events can belong to the resume poller. */
 	stat &= ~apple_pcie_port_readl(port, PORT_INTMSK);
+
+	if (!stat)
+		apple_pcie_port_note_empty(port);
 
 	for_each_set_bit(i, &stat, 32)
 		generic_handle_domain_irq(port->domain, i);
@@ -1198,6 +1297,9 @@ static int apple_pcie_port_setup_irq(struct apple_pcie_port *port)
 	}
 	if (!port->irq)
 		return -ENXIO;
+	/* Before anything can fail: teardown cancels it whenever port->irq is set. */
+	INIT_DELAYED_WORK(&port->storm_work, apple_pcie_port_storm_work);
+	port->storm_stopped = false;
 
 	port->domain = irq_domain_create_linear(fwnode, 32,
 						&apple_port_irq_domain_ops,
@@ -2084,6 +2186,7 @@ static void apple_pcie_port_teardown(struct apple_pcie_port *port)
 	apple_pcie_port_unregister_irqs(port);
 
 	if (port->irq) {
+		apple_pcie_port_storm_cancel(port);
 		/* An IRQ may have selected our handler without loading its data. */
 		irq_set_chained_handler(port->irq, NULL);
 		synchronize_rcu();
@@ -7365,6 +7468,59 @@ static int apple_pcie_walk_tunnel_darts(struct apple_pcie *pcie,
 	return ret ?: (required && !found ? -ENODEV : 0);
 }
 
+struct apple_pcie_tunnel_irqs {
+	unsigned int *irq;
+	unsigned int count, size;
+};
+
+static int apple_pcie_tunnel_add_bridge_irqs(struct pci_dev *pdev, void *data)
+{
+	struct apple_pcie_tunnel_irqs *irqs = data;
+	int i, irq;
+
+	if (!pci_is_bridge(pdev))
+		return 0;
+	for (i = 0; (irq = pci_irq_vector(pdev, i)) > 0; i++) {
+		if (irqs->count == irqs->size) {
+			unsigned int size = irqs->size ? 2 * irqs->size : 16;
+			unsigned int *irq_array;
+
+			irq_array = krealloc_array(irqs->irq, size, sizeof(*irq_array),
+						   GFP_KERNEL);
+			if (!irq_array)
+				return -ENOMEM;
+			irqs->irq = irq_array;
+			irqs->size = size;
+		}
+		irqs->irq[irqs->count++] = irq;
+	}
+	return 0;
+}
+
+/*
+ * The hotplug ports in a tunneled hierarchy (a dock's or an eGPU's switch) remove
+ * what is below them from their IRQ threads, under the rescan lock
+ * (pciehp_unconfigure_device()). A router behind the dock can lose its tunnel
+ * right before the host removes the hierarchy (a deauthorization takes it down
+ * first), and a port's removal waits for its IRQ thread (free_irq()). Let the
+ * removals that have started finish before the caller takes the rescan lock. With
+ * @disconnect, first mark the hierarchy disconnected, as pciehp does for its own
+ * subordinate bus, so that no new one starts. The IRQ numbers are collected first:
+ * those threads remove devices, which waits for pci_walk_bus() to end.
+ */
+static void apple_pcie_tunnel_settle_hotplug(struct pci_bus *bus, bool disconnect)
+{
+	struct apple_pcie_tunnel_irqs irqs = {};
+	unsigned int i;
+
+	if (disconnect)
+		pci_walk_bus(bus, pci_dev_set_disconnected, NULL);
+	pci_walk_bus(bus, apple_pcie_tunnel_add_bridge_irqs, &irqs);
+	for (i = 0; i < irqs.count; i++)
+		synchronize_irq(irqs.irq[i]);
+	kfree(irqs.irq);
+}
+
 int apple_pcie_tunnel_quiesce(struct device *dev)
 {
 	struct pci_host_bridge *bridge = dev_get_drvdata(dev);
@@ -7384,12 +7540,14 @@ int apple_pcie_tunnel_quiesce(struct device *dev)
 	 * function drivers first, then complete the port reset handshake while
 	 * the NHI and PCIe-C DART are still alive. The platform device remains
 	 * bound so ACIO can remove the NHI before it finally destroys this host.
+	 * Callers serialize this with the other writers of bus_stopped,
+	 * apple_pcie_tunnel_restore() and apple_pcie_tunnel_remove_orderly().
 	 */
+	if (!pcie->bus_stopped)
+		apple_pcie_tunnel_settle_hotplug(bridge->bus, true);
 	pci_lock_rescan_remove();
 	if (!pcie->bus_stopped) {
 		struct pci_dev *pdev, *tmp;
-
-		pci_walk_bus(bridge->bus, pci_dev_set_disconnected, NULL);
 
 		/*
 		 * Remove rather than merely stop. Stopping unbinds the drivers
@@ -7567,6 +7725,13 @@ int apple_pcie_tunnel_remove_orderly(struct device *dev, bool in_use_too)
 	if (!pcie->hw->tunneled)
 		return -EINVAL;
 
+	/*
+	 * An orderly removal leaves the functions connected until they go, so
+	 * this only lets hotplug removals already under way finish: an event
+	 * after it can still start one.
+	 */
+	if (!pcie->bus_stopped)
+		apple_pcie_tunnel_settle_hotplug(bridge->bus, false);
 	pci_lock_rescan_remove();
 	if (pcie->bus_stopped) {
 		pci_unlock_rescan_remove();
@@ -7946,13 +8111,12 @@ static void apple_pcie_remove(struct platform_device *pdev)
 	 */
 	WRITE_ONCE(pcie->hib_l1ss_closing, true);
 	cancel_work_sync(&pcie->hib_l1ss_work);
+	if (!pcie->bus_stopped && pcie->hw->tunneled)
+		apple_pcie_tunnel_settle_hotplug(bridge->bus, true);
 	pci_lock_rescan_remove();
 	apple_pcie_hib_free_l1ss(pcie);
-	if (!pcie->bus_stopped) {
-		if (pcie->hw->tunneled)
-			pci_walk_bus(bridge->bus, pci_dev_set_disconnected, NULL);
+	if (!pcie->bus_stopped)
 		pci_stop_root_bus(bridge->bus);
-	}
 	pci_remove_root_bus(bridge->bus);
 	pci_unlock_rescan_remove();
 }

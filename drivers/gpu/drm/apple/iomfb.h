@@ -247,6 +247,20 @@ struct dcp_method_entry {
 
 /* The IOMFB method table of a firmware 27.x build, by its compat string; NULL if unknown. */
 const struct dcp_method_entry *iomfb_v27_methods(const char *compat);
+/*
+ * Firmware 27 method numbering of a display processor generation, from its
+ * match data: the common one, or a generation that numbers some methods
+ * differently in the same build.
+ */
+enum dcp_v27_variant {
+	DCP_V27_VARIANT_COMMON = 0,
+	DCP_V27_VARIANT_H17P,
+	/* No firmware 27 interface known: a 27 or later build is not started. */
+	DCP_V27_VARIANT_NONE,
+};
+
+const struct dcp_method_entry *iomfb_v27_variant_methods(const char *compat,
+							 enum dcp_v27_variant variant);
 bool iomfb_v27_methods_renumbered(const struct dcp_method_entry *methods);
 int iomfb_v27_tag(const struct dcp_method_entry *methods, const char *tag, char *out);
 bool iomfb_v27_sleep_methods_complete(const struct dcp_method_entry *methods);

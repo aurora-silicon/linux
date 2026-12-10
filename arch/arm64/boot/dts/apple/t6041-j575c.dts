@@ -1181,6 +1181,70 @@
 		power-domains = <&ps_apcie_sys_gp>;
 	};
 
+	/* ADT /arm-io/apcie0-piodma (DART stream 17, mapper-apcie0-piodma). */
+	apcie0_piodma: dma@410030000 {
+		compatible = "apple,t6041-pcie-piodma", "apple,pcie-piodma";
+		reg = <0x4 0x10030000 0x0 0x4000>,
+		      <0x4 0x10034000 0x0 0x4000>,
+		      <0x4 0x10038000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1725 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&pcie_dart 17>;
+		status = "okay";
+	};
+
+	/* ADT /arm-io/apcie1-piodma (DART stream 17, mapper-apcie1-piodma). */
+	apcie1_piodma: dma@411030000 {
+		compatible = "apple,t6041-pcie-piodma", "apple,pcie-piodma";
+		reg = <0x4 0x11030000 0x0 0x4000>,
+		      <0x4 0x11034000 0x0 0x4000>,
+		      <0x4 0x11038000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1734 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&apcie1_dart 17>;
+		status = "okay";
+	};
+
+	/* ADT /arm-io/apcie2-piodma (DART stream 17, mapper-apcie2-piodma). */
+	apcie2_piodma: dma@412030000 {
+		compatible = "apple,t6041-pcie-piodma", "apple,pcie-piodma";
+		reg = <0x4 0x12030000 0x0 0x4000>,
+		      <0x4 0x12034000 0x0 0x4000>,
+		      <0x4 0x12038000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1743 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&apcie2_dart 17>;
+		status = "okay";
+	};
+
+	/* ADT /arm-io/apcie3-piodma (DART stream 17, mapper-apcie3-piodma). */
+	apcie3_piodma: dma@413030000 {
+		compatible = "apple,t6041-pcie-piodma", "apple,pcie-piodma";
+		reg = <0x4 0x13030000 0x0 0x4000>,
+		      <0x4 0x13034000 0x0 0x4000>,
+		      <0x4 0x13038000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1752 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&apcie3_dart 17>;
+		status = "okay";
+	};
+
+	/* ADT /arm-io/atc3-dpin0. */
+	atc3_dpin0: dpin@399e50000 {
+		compatible = "apple,t6041-dpin", "apple,dpin";
+		reg = <0x3 0x99e50000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1930 IRQ_TYPE_LEVEL_HIGH>;
+	};
+
+	/* ADT /arm-io/atc3-dpin1. */
+	atc3_dpin1: dpin@399e58000 {
+		compatible = "apple,t6041-dpin", "apple,dpin";
+		reg = <0x3 0x99e58000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1931 IRQ_TYPE_LEVEL_HIGH>;
+	};
+
 	/*
 	 * The Mac Studio layout of the J575d: Wi-Fi and Bluetooth on port 0,
 	 * the SD reader on port 1, Ethernet on port 2 and the xHCI of the
@@ -2308,3 +2372,4 @@
  */
 #include "t604x-usb4-typec.dtsi"
 #include "t6040-usb4-routers.dtsi"
+#include "t6041-j575c-usb4-port3.dtsi"

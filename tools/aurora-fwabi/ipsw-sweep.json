@@ -17,7 +17,7 @@
   "26B8125": "27.2",
   "26C5035r": "27.3 beta 1"
  },
- "driver_ref": "91c8d7ae",
+ "driver_ref": "bc488a71",
  "gpu_abi": {
   "25G76": {
    "G16X": {
@@ -1148,6 +1148,17 @@
   },
   {
    "builds": [
+    "26B123",
+    "26B131"
+   ],
+   "file": "drivers/accel/ane/ane_fw_platform.c",
+   "kind": "ane-pin",
+   "name": "ane_t8140_code_26b123",
+   "value": "41229f2ba4ce5a4bf1bd4adcfd6224b0533cd4ee3a2ac0f13e283548050ae1e5",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
     "26A428"
    ],
    "file": "drivers/accel/ane/ane_fw_platform.c",
@@ -1186,6 +1197,17 @@
    "kind": "ane-pin",
    "name": "ane_t8152_code_26b123",
    "value": "9966bec952431c88dd4aca12ee4d72917c4905f3563e6f740670db39e7fe822b",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
+    "26B7124",
+    "26B7131"
+   ],
+   "file": "drivers/accel/ane/ane_fw_platform.c",
+   "kind": "ane-pin",
+   "name": "ane_t8152_code_26b7124",
+   "value": "a30bf780b6759b43f5fd628d07340c4bfa753ed2ce3b192603241696d03ffad7",
    "verdict": "MATCH"
   },
   {
@@ -1375,6 +1397,17 @@
    "kind": "ave-crc",
    "name": "AVE_FW_TEXT_CRC_T8132_26B123",
    "value": "0x99fc929a",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
+    "26B123",
+    "26B131"
+   ],
+   "file": "drivers/media/platform/apple/ave/ave.h",
+   "kind": "ave-crc",
+   "name": "AVE_FW_TEXT_CRC_T8140_26B123",
+   "value": "0xa945c267",
    "verdict": "MATCH"
   },
   {
@@ -1656,6 +1689,17 @@
   },
   {
    "builds": [
+    "26B123",
+    "26B131"
+   ],
+   "file": "drivers/gpu/drm/asahi/hw/t6040.rs",
+   "kind": "gpu-sha256",
+   "name": "Apple GFX 26B123 for T6040 (build b000, iBoot-filled ranges zeroed)",
+   "value": "7b996ee765382c13b36c5dc8c3a5b14e63595d1fd32479a461a4a968226d834b",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
     "26B123"
    ],
    "file": "drivers/gpu/drm/asahi/hw/t6040.rs",
@@ -1716,6 +1760,17 @@
   },
   {
    "builds": [
+    "26B123",
+    "26B131"
+   ],
+   "file": "drivers/gpu/drm/asahi/hw/t6041.rs",
+   "kind": "gpu-sha256",
+   "name": "Apple GFX 26B123 for T6041 (build b000, iBoot-filled ranges zeroed)",
+   "value": "9a560613a5c74d8f0a54da43ce5e0689681d76be4118b3de5912c3554d9bed6f",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
     "26B123"
    ],
    "file": "drivers/gpu/drm/asahi/hw/t6041.rs",
@@ -1766,16 +1821,6 @@
   },
   {
    "builds": [
-    "26B8125"
-   ],
-   "file": "drivers/gpu/drm/asahi/hw/t6050.rs",
-   "kind": "gpu-sha256",
-   "name": "26B8125 for T6050 G17C, primary then secondary",
-   "value": "38ffcbc0a235d6620c7efd35e2822b6bd928bb1d4781b893416de6662b41826c",
-   "verdict": "MATCH"
-  },
-  {
-   "builds": [
     "26B123",
     "26B131"
    ],
@@ -1805,6 +1850,16 @@
    "kind": "gpu-sha256",
    "name": "26B123 for T6050, primary then secondary",
    "value": "54c528199710711b27119bd06db016ecee4232ff1a0b6ed8025a6146646e3b03",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
+    "26B8125"
+   ],
+   "file": "drivers/gpu/drm/asahi/hw/t6050.rs",
+   "kind": "gpu-sha256",
+   "name": "26B8125 for T6050 G17C, primary then secondary",
+   "value": "38ffcbc0a235d6620c7efd35e2822b6bd928bb1d4781b893416de6662b41826c",
    "verdict": "MATCH"
   },
   {
@@ -1938,7 +1993,7 @@
    ],
    "file": "drivers/soc/apple/display-gate.c",
    "kind": "uuid",
-   "name": "const",
+   "name": "gate_t6031_pmp_uuid",
    "value": "07FF4C5B-CB2E-3DE6-95FF-3B107D19B7AB",
    "verdict": "MATCH"
   },
@@ -1949,7 +2004,7 @@
    ],
    "file": "drivers/soc/apple/display-gate.c",
    "kind": "uuid",
-   "name": "const",
+   "name": "gate_pmp_uuid",
    "value": "2F4EB4C4-001B-3ACF-A9A0-68D8E42FC3A7",
    "verdict": "MATCH"
   },
@@ -1960,7 +2015,7 @@
    ],
    "file": "drivers/soc/apple/display-gate.c",
    "kind": "uuid",
-   "name": "const",
+   "name": "gate_t8122_pmp_uuid",
    "value": "3B18C886-4C70-349B-B1C4-70F35DE2C5CD",
    "verdict": "MATCH"
   },
@@ -1971,7 +2026,7 @@
    ],
    "file": "drivers/soc/apple/display-gate.c",
    "kind": "uuid",
-   "name": "const",
+   "name": "gate_t6031_pmp_uuid_27_2",
    "value": "5135AF78-00F4-3217-9DA3-B33A2B9CCA70",
    "verdict": "MATCH"
   },
@@ -1982,7 +2037,7 @@
    ],
    "file": "drivers/soc/apple/display-gate.c",
    "kind": "uuid",
-   "name": "const",
+   "name": "gate_t6030_pmp_uuid_27_2",
    "value": "5D66805B-E4AD-335E-BDC3-26828C682AAC",
    "verdict": "MATCH"
   },
@@ -1993,7 +2048,7 @@
    ],
    "file": "drivers/soc/apple/display-gate.c",
    "kind": "uuid",
-   "name": "const",
+   "name": "gate_t8122_pmp_uuid_27_2",
    "value": "C6CCB960-AC83-34A2-9493-C3131BD5AE4B",
    "verdict": "MATCH"
   },
@@ -5571,7 +5626,7 @@
   ]
  },
  "note": "Values computed from Apple restore images and debug kits by the firmware-ABI ingest; traces/fwabi/20261208-ipsw-validation/README.md. Regenerate with the private sweep, do not hand-edit.",
- "run": "r20261209-m6-272",
+ "run": "r20261210-m6-272-ane-merge3",
  "tables": {
   "iomfb_h17p.c:dcp_methods": [
    "25F84",

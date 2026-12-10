@@ -1776,7 +1776,7 @@ static void ane_h16_irq_pause(struct ane_h16_device *h, u64 waited_ns)
 		return;
 	}
 	ret = wait_event_hrtimeout(h->irq_wq, READ_ONCE(h->irq_seq) != seq,
-				   us_to_ktime(min_us));
+				   us_to_ktime(max_t(u32, min_us, 1000)));
 	scoped_guard(spinlock_irqsave, &h->irq_lock) {
 		if (ret)
 			h->irq_timeouts++;
@@ -2387,6 +2387,7 @@ int apple_ane_peer_attach(struct apple_ane *ane, const struct apple_ane_peer *pe
 		ret = -EBUSY;
 		goto unlock;
 	}
+	mcache = h->boot.peer_mcache;
 	h->peer = *peer;
 	ret = ane_h16_peer_map_pages(h, 0, peer->tx, peer->ring_size, &tx);
 	if (!ret)
@@ -2407,6 +2408,7 @@ int apple_ane_peer_attach(struct apple_ane *ane, const struct apple_ane_peer *pe
 		.afpp_dva = afpp,
 		.afpp_size = peer->networks ? peer->networks_size : 0,
 		.spill_dsid = peer->networks ? soc->peer_spill_dsid : 0,
+		.mcache_ready = h->boot.peer_mcache_ready,
 	};
 	/* Map requests may follow SET2 at once. */
 	h->session.peer_empty_irqs = 0;
@@ -2906,12 +2908,12 @@ out:
 }
 
 /*
- * How long dynamic power gating stays off after the last EXECUTE. macOS 27.0
- * on the J616s keeps it off across a run of back-to-back requests and turns
- * it back on about 1 ms after the last one (two 0x002d per run, not per
- * request); toggling it per request costs about 50 us of each EXECUTE ack.
+ * How long dynamic power gating stays off after the last EXECUTE. Hold across
+ * idle gaps up to 50 ms (>= 20 FPS) to avoid per-frame dynamic gate close and
+ * ~50 us synchronous h16_gate(0) reopen RPCs while staying well below
+ * ANE_H16_PERF_IDLE_MS (100 ms).
  */
-#define ANE_H16_GATE_HOLD_NS (2 * NSEC_PER_MSEC)
+#define ANE_H16_GATE_HOLD_NS (50 * NSEC_PER_MSEC)
 
 /* After startup: one program session and the ABI 3 accel node. */
 static int ane_h16_program_stage(struct ane_h16_device *h)

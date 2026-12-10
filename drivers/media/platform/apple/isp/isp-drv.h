@@ -163,6 +163,8 @@ struct isp_preset {
 	struct coord crop_size;
 	/* Processed P010 geometry established by preview or a config reply. */
 	bool p010;
+	/* The sensor config's own rate limit, fps in 8.8; 0: not sent */
+	u16 max_rate;
 };
 
 struct apple_isp_hw {
@@ -305,6 +307,9 @@ struct apple_isp_hw {
 
 	/* Expose Desk View (1920x1440 NV12, config 6 + tile GDC) as a second video device. */
 	bool desk_view;
+
+	/* Offer 1080p60 / 720p60 / 480p60 from IMX958 sensor config 7 when fps60=Y. */
+	bool fps60;
 };
 
 enum isp_sensor_id {

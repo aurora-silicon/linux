@@ -252,7 +252,7 @@ struct backlight_device {struct backlight_properties props;void *data;bool ops_l
 struct apple_dcp {
     int fw_compat;bool quiescing,crashed;
     struct {int iomfb_method_profile;} hw;
-    struct {u32 maximum,nits,dac;bool update;struct backlight_device *bl_dev;
+    struct {u32 maximum,nits,dac;bool update,off;struct backlight_device *bl_dev;
         u32 level,fade_from,fade_to;bool fading;unsigned long fade_start;int fade_work;
         struct dcp_bl_presented presented;} brightness;
     struct {bool lock;struct dcp_backlight_state state;unsigned long fade_start;
@@ -456,14 +456,12 @@ def panel_identity(root, output=None):
 #endif
 ''' + block((root / 'drivers/gpu/drm/apple/dcp-internal.h').read_text(), 'struct dcp_panel_identity {') + r''';
 struct apple_dcp {
-    int fw_compat;bool has_panel;struct {bool no_fw27_panel_pq;} hw;struct {bool lock;} metadata;
+    int fw_compat;bool has_panel;struct {bool lock;} metadata;
     struct dcp_panel_identity *panel_identity;
     struct {u32 width_mm,height_mm,adj_height_mm,peak_nits;const struct dcp_color_space *color_target;} panel;void *connector;
 };
 static unsigned notifications __attribute__((unused));
 static bool dcp_has_panel(struct apple_dcp *d) {return d->has_panel;}
-/* 27 stands for DCP_FIRMWARE_V_27_0 here. */
-static bool dcp_fw_panel_decodes_pq(struct apple_dcp *d) {return !(d->fw_compat == 27 && d->hw.no_fw27_panel_pq);}
 static void dcp_queue_hotplug(void *con) {assert(con);notifications++;}
 ''' + helpers + dictionary + '\nstatic const u8 attributes[]={'+','.join(map(str,raw))+'};\n' + 'static const u8 product[]={'+','.join(map(str,product))+'};\n' + 'static const u8 minimal[]={'+','.join(map(str,minimal))+'};\n' + r'''
 int main(int argc, char **argv)
@@ -491,17 +489,6 @@ int main(int argc, char **argv)
     assert(!IS_ERR(hdr) && drm_edid_valid(hdr) && hdr->size==256);
     assert(!memcmp(hdr->cta,"\x02\x03\x0f\x00\xe3\x05\x80\x00\xe6\x06\x05\x01\xa0\xa0\x00",15));
     drm_edid_free(hdr);
-    /* Firmware 27 with no_fw27_panel_pq omits the HDR block; without the quirk it stays. */
-    d.fw_compat=27;
-    const struct drm_edid *fw27_ok=dcp_panel_edid_snapshot(&d,modes,3,&generation);
-    assert(!IS_ERR(fw27_ok) && drm_edid_valid(fw27_ok) && fw27_ok->size==256);
-    drm_edid_free(fw27_ok);
-    d.hw.no_fw27_panel_pq=true;
-    const struct drm_edid *nopq=dcp_panel_edid_snapshot(&d,modes,3,&generation);
-    assert(!IS_ERR(nopq) && drm_edid_valid(nopq) && nopq->size==128);
-    drm_edid_free(nopq);
-    d.hw.no_fw27_panel_pq=false;
-    d.fw_compat=5;
     d.panel.peak_nits=0;
     const struct drm_edid *fallback=dcp_panel_edid_snapshot(&d,modes,3,&generation);
     assert(!IS_ERR(fallback) && drm_edid_valid(fallback) && fallback->size==128);

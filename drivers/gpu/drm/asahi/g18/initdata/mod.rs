@@ -69,7 +69,7 @@ const SENTINEL_BASE: u64 = KERNEL_BASE + 0xc07e_0000;
 const PBDESC_BASE: u64 = KERNEL_BASE + 0x15e_0000;
 const UMA_BASE: u64 = KERNEL_BASE + 0x15e_8000;
 const PBDESC_TABLE_SIZE: usize = 0x4000;
-/// 26A428 createHardwareMappings at 0xfffffe0008c41978 requests 0x8000
+/// 26A428 createHardwareMappings requests 0x8000
 /// bytes: 256 native 0x80-byte UMA descriptors, rather than the M5 page.
 const UMA_TABLE_SIZE: usize = 0x8000;
 /// The four KSM completion queues (low context-0 alias / firmware-high).
@@ -112,11 +112,11 @@ const DEVICE_CONTROL_OPCODE_TVB_GROW_REPLY: u32 = 0x08;
 const TVB_GROW_QUEUE: usize = 4;
 
 /// `halLoadUMADesc` device words (accelerator+0x11af8..0x11b10) as native
-/// `halInitSMAEnableMask` 0xfffffe0008c41bdc derives them on J873.
+/// `halInitSMAEnableMask` derives them on J873.
 /// getProbeScore stores readChipInfo's 0xe01500 core-enable word as the
-/// accelerator+0x480 fallback (0xfffffe0008c3d6c4, 0xfffffe0008c002d8); the
+/// accelerator+0x480 fallback; the
 /// +0x470 override stays zero without gpu-fstp-downgrade properties, which the
-/// J873 ADT lacks. Width +0x4ec is ID_COUNTS_1[7:0] (0xfffffe0008c3d554) and
+/// J873 ADT lacks. Width +0x4ec is ID_COUNTS_1[7:0] and
 /// +0x4d4 the cluster count; generateRegisterList reads the same two fields,
 /// so they must equal the command topology. getPropertyCoreConfigImpl splits
 /// the same selected mask into the native registry core_mask_list, so every

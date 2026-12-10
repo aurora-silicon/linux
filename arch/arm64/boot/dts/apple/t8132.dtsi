@@ -1156,6 +1156,51 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 		status = "disabled";
+
+		/*
+		 * Media engine PMP power/performance reports (SOC-DEV-DVFS
+		 * entries 417..420). T8132 does not mirror these request bits
+		 * into the ack word, so set apple,no-ack.
+		 */
+		pmp_report_venc_sys: report@13 {
+			compatible = "apple,t6000-pmp-v2-report-entry";
+			reg = <0x13>;
+			label = "pmp-venc-sys";
+			#power-domain-cells = <0>;
+			power-domains = <&ps_venc_sys>, <&pmc_soc_max>;
+			apple,dvfs = <417 2>;
+			apple,no-ack;
+		};
+
+		pmp_report_avd_sys: report@14 {
+			compatible = "apple,t6000-pmp-v2-report-entry";
+			reg = <0x14>;
+			label = "pmp-avd-sys";
+			#power-domain-cells = <0>;
+			power-domains = <&ps_avd_sys>, <&pmp_report_msr>, <&pmc_soc_max>;
+			apple,dvfs = <418 2>;
+			apple,no-ack;
+		};
+
+		pmp_report_msr: report@15 {
+			compatible = "apple,t6000-pmp-v2-report-entry";
+			reg = <0x15>;
+			label = "pmp-msr";
+			#power-domain-cells = <0>;
+			power-domains = <&ps_msr>;
+			apple,dvfs = <419 2>;
+			apple,no-ack;
+		};
+
+		pmp_report_jpg: report@16 {
+			compatible = "apple,t6000-pmp-v2-report-entry";
+			reg = <0x16>;
+			label = "pmp-jpg";
+			#power-domain-cells = <0>;
+			power-domains = <&ps_jpg>;
+			apple,dvfs = <420 2>;
+			apple,no-ack;
+		};
 	};
 
 	pmp: pmp@380500000 {

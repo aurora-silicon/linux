@@ -536,6 +536,20 @@ static void dcp_indicator_kick(struct work_struct *work)
 	drm_modeset_acquire_init(&ctx, 0);
 	state->acquire_ctx = &ctx;
 retry:
+	/*
+	 * A capture can open before the DRM device's first reset gives the CRTC
+	 * and the plane their state. Nothing is on the panel yet: not ready.
+	 */
+	ret = drm_modeset_lock(&crtc->mutex, &ctx);
+	if (ret)
+		goto out;
+	ret = drm_modeset_lock(&ci->plane->mutex, &ctx);
+	if (ret)
+		goto out;
+	if (!crtc->state || !ci->plane->state) {
+		ret = -ENODEV;
+		goto out;
+	}
 	cs = drm_atomic_get_crtc_state(state, crtc);
 	if (IS_ERR(cs)) {
 		ret = PTR_ERR(cs);

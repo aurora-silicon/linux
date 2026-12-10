@@ -1707,6 +1707,151 @@ int main(void)
 '''
 
 
+def no_swap_seq(root):
+    """A commit that sends no swap completes with the flip sequence as it stands."""
+    dcp = (root / APPLE / 'dcp.c').read_text()
+    functions = '\n'.join(block(dcp, name) for name in (
+        'static void send_vblank_event(',
+        'static u64 dcp_crtc_next_flip_seq(',
+        'static u64 dcp_crtc_flip_seq_at(',
+        'static void dcp_crtc_send_page_flip_event(',
+        'void dcp_drm_crtc_page_flip(',
+        'void dcp_drm_crtc_no_swap(',
+    ))
+    return r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <limits.h>
+#include <stddef.h>
+typedef uint64_t u64;
+typedef int64_t s64;
+typedef s64 ktime_t;
+#define KTIME_MIN INT64_MIN
+#define NSEC_PER_SEC 1000000000LL
+#define NSEC_PER_USEC 1000LL
+#define DRM_EVENT_VBLANK 0x01
+#define DRM_EVENT_FLIP_COMPLETE 0x02
+#define max_t(type, a, b) ((type)(a) > (type)(b) ? (type)(a) : (type)(b))
+#define ktime_sub(a, b) ((a) - (b))
+#define ktime_to_ns(t) (t)
+#define ktime_sub_us(t, us) ((t) - (s64)(us) * NSEC_PER_USEC)
+#define ktime_us_delta(a, b) (((a) - (b)) / NSEC_PER_USEC)
+static u64 div_u64(u64 n, unsigned d) { return n / d; }
+static u64 div64_u64(u64 n, u64 d) { return n / d; }
+struct timespec64 { s64 tv_sec; long tv_nsec; };
+static struct timespec64 ktime_to_timespec64(ktime_t t)
+{
+    return (struct timespec64){t / NSEC_PER_SEC, t % NSEC_PER_SEC};
+}
+struct drm_display_mode { int hz; };
+static int drm_mode_vrefresh(const struct drm_display_mode *m) { return m->hz; }
+struct drm_device { int event_lock; };
+struct drm_crtc { struct drm_device *dev; struct drm_display_mode mode; };
+struct drm_pending_event { int sent; ktime_t at; };
+struct drm_event { unsigned type; };
+struct drm_event_vblank {
+    struct drm_event base; unsigned tv_sec, tv_usec, sequence;
+};
+struct drm_pending_vblank_event {
+    struct drm_pending_event base; unsigned pipe;
+    union { struct drm_event base; struct drm_event_vblank vbl; } event;
+};
+struct apple_crtc {
+    struct drm_crtc base; struct drm_pending_vblank_event *event;
+    u64 flip_seq; ktime_t flip_seq_time;
+};
+struct apple_dcp { struct apple_crtc *crtc; ktime_t swap_start; };
+#define spin_lock_irqsave(p, flags) do { (flags) = 0; assert(!*(p)); *(p) = 1; } while (0)
+#define spin_unlock_irqrestore(p, flags) do { (void)(flags); assert(*(p)); *(p) = 0; } while (0)
+static unsigned drm_crtc_index(struct drm_crtc *c) { (void)c; return 1; }
+static void drm_send_event_timestamp_locked(struct drm_device *dev,
+                                            struct drm_pending_event *e, ktime_t at)
+{
+    assert(dev->event_lock);
+    assert(!e->sent++);
+    e->at = at;
+}
+static unsigned vblank_events;
+static void drm_crtc_send_vblank_event(struct drm_crtc *c, struct drm_pending_vblank_event *e)
+{
+    assert(c->dev->event_lock);
+    assert(!e->base.sent++);
+    vblank_events++;
+}
+''' + functions + r'''
+
+#define MS(x) ((ktime_t)((x) * 1000000.0))
+static struct drm_device dev;
+static struct apple_crtc crtc = {.base = {.dev = &dev, .mode = {.hz = 60}}};
+static struct apple_dcp dcp = {.crtc = &crtc, .swap_start = KTIME_MIN};
+
+static unsigned flip(ktime_t at)
+{
+    struct drm_pending_vblank_event e = {.event.base.type = DRM_EVENT_FLIP_COMPLETE};
+    crtc.event = &e;
+    dcp_drm_crtc_page_flip(&dcp, at);
+    assert(!crtc.event && e.base.sent == 1 && e.base.at == at && e.pipe == 1);
+    return e.event.vbl.sequence;
+}
+
+static unsigned no_swap(ktime_t at)
+{
+    struct drm_pending_vblank_event e = {.event.base.type = DRM_EVENT_FLIP_COMPLETE};
+    u64 seq = crtc.flip_seq;
+    ktime_t clock = crtc.flip_seq_time;
+    crtc.event = &e;
+    dcp_drm_crtc_no_swap(&dcp, at);
+    assert(!crtc.event && e.base.sent == 1 && e.base.at == at && e.pipe == 1 && !dev.event_lock);
+    assert(e.event.vbl.tv_sec == at / NSEC_PER_SEC);
+    /* The flip clock belongs to the swaps. */
+    assert(crtc.flip_seq == seq && crtc.flip_seq_time == clock);
+    return e.event.vbl.sequence;
+}
+
+int main(void)
+{
+    const double f = 1000.0 / 60;
+    ktime_t t0 = MS(1000);
+
+    /* Before the first flip there is nothing to count from. */
+    assert(no_swap(MS(500)) == 0);
+    assert(flip(t0) == 1);
+    /* Mid-refresh: the sequence stays, it does not drop to 0. */
+    assert(no_swap(t0 + MS(5)) == 1);
+    assert(no_swap(t0 + MS(16)) == 1);
+    /* The next flip one refresh later is still one step on, not two. */
+    assert(flip(t0 + MS(f)) == 2);
+    /* Whole refreshes since the last flip count; the next flip goes past them. */
+    assert(no_swap(t0 + MS(f) + MS(2.5 * f)) == 4);
+    assert(flip(t0 + MS(f) + MS(3 * f)) == 5);
+    /* A no-swap event right after a flip, and one stamped before it. */
+    assert(no_swap(t0 + MS(4 * f)) == 5);
+    assert(no_swap(t0 + MS(3.9 * f)) == 5);
+    /* Long idle: an estimate that the next flip never undercuts. */
+    {
+        unsigned idle = no_swap(t0 + MS(4 * f) + MS(10000));
+        assert(idle == 5 + 600 - 1 || idle == 5 + 600);
+        assert(flip(t0 + MS(4 * f) + MS(10000) + MS(f)) > idle);
+    }
+    /* No refresh rate: no estimate, the sequence still holds. */
+    crtc.base.mode.hz = 0;
+    assert(no_swap(t0 + MS(20000)) == crtc.flip_seq);
+    crtc.base.mode.hz = 60;
+    /* Other event types and no pending event go the way they did. */
+    {
+        struct drm_pending_vblank_event e = {.event.base.type = DRM_EVENT_VBLANK};
+        crtc.event = &e;
+        dcp_drm_crtc_no_swap(&dcp, t0 + MS(20001));
+        assert(!crtc.event && vblank_events == 1 && e.base.sent == 1);
+        dcp_drm_crtc_no_swap(&dcp, t0 + MS(20002));
+        assert(vblank_events == 1 && !dev.event_lock);
+    }
+    return 0;
+}
+'''
+
+
 def serialize(elements):
     """The DCP's binary dictionary encoding of a TimingElements array."""
     out = bytearray(struct.pack('<I', 0xd3))

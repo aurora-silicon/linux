@@ -6,6 +6,7 @@
 #include <linux/unaligned.h>
 #include <drm/display/drm_dp.h>
 #include <drm/display/drm_hdcp.h>
+#include <drm/drm_mode.h>
 
 #include "dcp-hdcp-tx.h"
 
@@ -340,8 +341,16 @@ int dcp_hdcp_authenticate(struct dcp_hdcp_tx *tx)
 		if (!ret)
 			ret = tx_stream_manage(tx);
 	} else {
-		ret = TX_WRITE(tx, DP_HDCP_2_2_REG_STREAM_TYPE_OFFSET, &tx->type,
-			       sizeof(tx->type));
+		/*
+		 * The type is an input of the cipher. The SEP learns it only
+		 * from a repeater's stream message; for a receiver it always
+		 * encrypts as type 1, the stricter one. Told type 0, the
+		 * receiver can't decrypt and reports lost integrity.
+		 */
+		static const u8 type1 = DRM_MODE_HDCP_CONTENT_TYPE1;
+
+		ret = TX_WRITE(tx, DP_HDCP_2_2_REG_STREAM_TYPE_OFFSET, &type1,
+			       sizeof(type1));
 	}
 	if (ret)
 		return ret;
