@@ -1024,6 +1024,7 @@ typedef uint32_t u32;
 #define VISIBLE_IF_KUNIT
 #define DCP_FIRMWARE_V_13_5 2
 #define DCP_FIRMWARE_V_26_6_DESKTOP 5
+#define DCP_FIRMWARE_V_27_0 6
 #define dev_warn(...) ((void)0)
 #define container_of(p,t,m) ((t *)((char *)(p)-offsetof(t,m)))
 #define to_delayed_work(p) container_of(p,struct delayed_work,work)
@@ -1034,7 +1035,7 @@ static unsigned long jiffies;
 struct work_struct {unsigned unused;};
 struct delayed_work {struct work_struct work;};
 struct apple_dcp {
-    int fw_compat;bool vrr_enabled,vrr_failed,typec,panel,main_display;
+    int fw_compat;bool vrr_enabled,vrr_failed,fw27_vrr_live,typec,panel,main_display;
     struct {u32 present_id;bool present_pending,takeover_adopted,mode_live;} *desktop;
     struct {bool valid;} mode_state;
     struct delayed_work swap_watchdog_wq;

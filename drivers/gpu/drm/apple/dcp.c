@@ -2742,12 +2742,14 @@ int dcp_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *commi
 	 */
 	if (READ_ONCE(dcp->iomfb_template_pq) &&
 	    !(dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
-	      (dcp->main_display || dcp_has_panel(dcp))) &&
+	      (dcp->main_display || dcp_has_panel(dcp)) &&
+	      !dcp_fw_vrr_live(dcp)) &&
 	    crtc_state->enable &&
 	    !(dcp_vrr_live(dcp) &&
 	      (READ_ONCE(dcp->vrr_enabled) || !crtc_state->vrr_enabled ||
 	       READ_ONCE(dcp->vrr_failed) ||
-	       dcp->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP))) {
+	       (dcp->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP &&
+		dcp->fw_compat != DCP_FIRMWARE_V_27_0)))) {
 		struct drm_crtc_state *old =
 			drm_atomic_get_old_crtc_state(commit, crtc);
 
@@ -10436,6 +10438,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	    (dcp->index < 1 || dcp->index > dcp->hw.s2r_indexed_layouts))
 		return dev_err_probe(dev, -EINVAL, "invalid external display index\n");
 	of_property_read_u32(dev->of_node, "apple,dcp-endpoint", &dcp->peer_endpoint);
+	dcp->fw27_vrr_live = of_property_read_bool(dev->of_node, "apple,fw27-vrr-live");
 	if (of_property_read_bool(dev->of_node, "apple,typec-hybrid-first"))
 		dcp_typec_hybrid_first_dt();
 	if (of_property_read_bool(dev->of_node, "apple,sleep-host-stop")) {

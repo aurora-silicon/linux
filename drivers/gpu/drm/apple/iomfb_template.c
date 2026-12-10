@@ -316,6 +316,7 @@ struct dcp_wait_cookie {
 	struct completion done;
 	u32 status;
 	bool replied;
+	bool vrr_rejected;
 };
 
 static void release_wait_cookie(struct kref *ref)
@@ -4587,10 +4588,17 @@ static void dcp_on_set_adaptive_sync(struct apple_dcp *dcp, void *out,
 	if (!out || get_unaligned_le32(out)) {
 		struct dcp_wait_cookie *wait = cookie;
 
-		wait->status = -EOPNOTSUPP;
-		complete(&wait->done);
-		kref_put(&wait->refcount, release_wait_cookie);
-		return;
+		WRITE_ONCE(wait->vrr_rejected, true);
+		WRITE_ONCE(dcp->vrr_failed, true);
+		if (dcp_fw_vrr_live(dcp)) {
+			dev_warn(dcp->dev, "v27 set_adaptive_sync returned %#x, continuing mode set\n",
+				 out ? get_unaligned_le32(out) : ~0U);
+		} else {
+			WRITE_ONCE(wait->status, -EOPNOTSUPP);
+			complete(&wait->done);
+			kref_put(&wait->refcount, release_wait_cookie);
+			return;
+		}
 	}
 #endif
 	dcp_set_digital_out_mode(dcp, false, &dcp->mode,
@@ -4638,6 +4646,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	bool paired = false;
 	bool keep_mode = false;
 	bool vrr;
+	bool vrr_rejected;
 	int ret;
 
 	if (!mode)
@@ -4889,9 +4898,17 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 		return ret;
 	}
 #endif
+	vrr_rejected = READ_ONCE(cookie->vrr_rejected);
+#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+	if (vrr_rejected && !dcp_fw_vrr_live(dcp)) {
+		kref_put(&cookie->refcount, release_wait_cookie);
+		dcp->vrr_enabled = false;
+		return -EOPNOTSUPP;
+	}
+#endif
 	kref_put(&cookie->refcount, release_wait_cookie);
-	dcp->vrr_enabled = vrr;
-	if (vrr && dcp_vrr_live(dcp))
+	dcp->vrr_enabled = !vrr_rejected && vrr;
+	if (dcp->vrr_enabled && dcp_vrr_live(dcp))
 		dcp_vrr_floor_arm(&dcp->vrr_floor, mode->min_vrr, mode->max_vrr,
 				  drm_mode_vrefresh(&crtc_state->mode) << 16);
 	/* A firmware 27 pair took them on both engines (dcp_peer_finish_v27()). */
@@ -4938,24 +4955,31 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 
 /*
  * The instances whose panel can take VRR_ENABLED live (dcp_vrr_live()):
- * desktop 26.6, and the 13.3 one that firmware 13.5 runs.
+ * desktop 26.6, the 13.3 one that firmware 13.5 runs, and firmware 27.
  */
 #define DCP_VRR_LIVE \
-	(DCP_FW_DESKTOP_26(DCP_FW_VER) || DCP_FW_VER == DCP_FW_VERSION(13, 3, 0))
+	(DCP_FW_DESKTOP_26(DCP_FW_VER) || \
+	 DCP_FW_VER == DCP_FW_VERSION(13, 3, 0) || \
+	 (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0)))
 
 #if DCP_VRR_LIVE
 /*
  * VRR_ENABLED on a live VRR timing.  The firmware takes a new minimum rate
- * (IOMFBParameter 14) without a mode set: the mode's own minimum lets the
- * display follow the frames, the nominal rate holds it fixed.  Sent ahead
- * of the frame's colour updates and swap, which @next continues with.
- * Returns true when it took over the frame.
+ * (IOMFBParameter 14, or 15 on firmware 27) without a mode set: the mode's
+ * own minimum lets the display follow the frames, the nominal rate holds it
+ * fixed.  Sent ahead of the frame's colour updates and swap, which @next
+ * continues with.  Returns true when it took over the frame.
  */
 static bool dcp_vrr_update(struct apple_dcp *dcp, struct drm_crtc_state *crtc_state,
 			   dcp_callback_t next)
 {
 	struct dcp_set_parameter_dcp param = {
-		.param = IOMFBPARAM_ADAPTIVE_SYNC,
+		.param =
+#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+		15,
+#else
+		IOMFBPARAM_ADAPTIVE_SYNC,
+#endif
 		.count = 3,
 	};
 

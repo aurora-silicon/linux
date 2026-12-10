@@ -2125,7 +2125,7 @@ enum dcp_firmware_version { DCP_FIRMWARE_UNKNOWN, DCP_FIRMWARE_V_12_3, DCP_FIRMW
     DCP_FIRMWARE_V_26_6_DESKTOP, DCP_FIRMWARE_V_27_0 };
 struct apple_dcp {
     bool crashed, external, external_native, quiescing, main_display, panel, iomfb_template_pq;
-    bool vrr_enabled, vrr_failed;
+    bool vrr_enabled, vrr_failed, fw27_vrr_live;
     int peer_check; /* what the firmware 27 paired-timing check answers */
     unsigned int nr_typec_routes;
     enum dcp_firmware_version fw_compat;
