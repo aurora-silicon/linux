@@ -1309,10 +1309,12 @@ impl Uat {
     }
 
     pub(crate) fn sync_and_mirror(&self) {
+        /* Every write to the kernel and lower tables cleaned its own entries as it was made
+         * (`PgTable` writers: `write_leaves`, `clear_range`, `reclaim_empty`, `get_l3`,
+         * `prealloc_l2`, `adopt_l2`, a new table in `alloc_pt_page`), as stock cleans only the
+         * slices `map_segments` wrote (pgtable.rs:1269-1271): no table page is cleaned whole here.
+         * The barrier in the clean below and in the invalidation orders those cleans first. */
         let kpt = self.kernel_pt.lock();
-        let klpt = self.kernel_lower_pt.lock();
-        kpt.clean_all();
-        klpt.clean_all();
 
         if !self.secondary_l1_cpu.is_null() && !kpt.l1_cpu.is_null() {
             for i in 2..kpt.l1_count {
