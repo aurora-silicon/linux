@@ -64,6 +64,9 @@ struct apple_radio_sleep {
 	unsigned int nothers;
 	/* A DART of another port had not probed at bind: bound before a sleep */
 	bool ports_pending;
+	/* ASPM control bits held off in the saved LNKCTL: root port, fn[0], fn[1] */
+	u16 aspm_held[3];
+	bool aspm_holding;
 	struct notifier_block pm_nb;
 };
 
@@ -501,6 +504,59 @@ static int apple_radio_routes_restore(struct apple_radio_sleep *s)
 	return 0;
 }
 
+static struct pci_dev *apple_radio_link_dev(struct apple_radio_sleep *s, unsigned int i)
+{
+	return i ? s->fn[i - 1].pdev : s->root;
+}
+
+/*
+ * After a power-loss wake, the root port and both radio functions restore
+ * their saved LNKCTL one after the other. Once the last function writes
+ * ASPM L1 back, the link may enter L1 while the other function is still
+ * being restored, and the radio then drops off the bus (all-ones reads).
+ * Restore with the ASPM control bits clear; put them back once both
+ * functions have resumed.
+ */
+static void apple_radio_aspm_hold(struct apple_radio_sleep *s)
+{
+	for (unsigned int i = 0; i < ARRAY_SIZE(s->aspm_held); i++) {
+		struct pci_cap_saved_state *save_state;
+		u16 *cap;
+
+		save_state = pci_find_saved_cap(apple_radio_link_dev(s, i), PCI_CAP_ID_EXP);
+		if (!save_state) {
+			s->aspm_held[i] = 0;
+			continue;
+		}
+		/* As in pci_update_aspm_saved_state(): cap[1] is LNKCTL */
+		cap = (u16 *)&save_state->cap.data[0];
+		s->aspm_held[i] = cap[1] & PCI_EXP_LNKCTL_ASPMC;
+		cap[1] &= ~PCI_EXP_LNKCTL_ASPMC;
+	}
+	s->aspm_holding = true;
+}
+
+static void apple_radio_aspm_release(struct apple_radio_sleep *s)
+{
+	if (!s->aspm_holding)
+		return;
+	s->aspm_holding = false;
+	/* Enable L1 upstream first, as pcie_config_aspm_link() does. */
+	for (unsigned int i = 0; i < ARRAY_SIZE(s->aspm_held); i++) {
+		struct pci_dev *dev = apple_radio_link_dev(s, i);
+		struct pci_cap_saved_state *save_state;
+
+		if (!s->aspm_held[i])
+			continue;
+		pcie_capability_set_word(dev, PCI_EXP_LNKCTL, s->aspm_held[i]);
+		save_state = pci_find_saved_cap(dev, PCI_CAP_ID_EXP);
+		if (save_state)
+			((u16 *)&save_state->cap.data[0])[1] |= s->aspm_held[i];
+	}
+	dev_dbg(s->pcie->dev, "radio ASPM %#x/%#x/%#x back on after the wake\n",
+		 s->aspm_held[0], s->aspm_held[1], s->aspm_held[2]);
+}
+
 static int apple_radio_recover(struct apple_radio_sleep *s)
 {
 	static const u32 identities[] = { 0x443414e4, 0x5f7214e4 };
@@ -521,6 +577,7 @@ static int apple_radio_recover(struct apple_radio_sleep *s)
 		return ret;
 	/* Only this transaction's task may access config until the link is checked. */
 	s->config_ready = true;
+	apple_radio_aspm_hold(s);
 	pci_restore_state(s->root);
 	/* Keep the rail untouched and allow reference clocks to settle. */
 	msleep(100);
@@ -1129,5 +1186,6 @@ static void apple_radio_complete(struct device *dev)
 		dev_emerg(dev, "native radio endpoints failed to resume: %d\n", ret);
 		apple_radio_terminal();
 	}
+	apple_radio_aspm_release(s);
 	dev_info(dev, "native radio transaction complete\n");
 }
