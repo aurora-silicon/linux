@@ -98,7 +98,8 @@ that must fail.
   M5 25G76 hardware-data, status config and AON PTD sizes; the J700 status
   config offset, which follows status B). COPIES: every constant of
   `m5/initdata.rs` and `g17/fw/m5/initdata.rs` that has the name of a proven
-  constant must equal it (58 copies, MAIN_SECONDARY_KIND among them).
+  constant must equal it (82 copies, MAIN_SECONDARY_KIND among them; the G17
+  builder's COMMON26_X constants are copies of the proven G18G_26A428_X).
 
 - `gpu-ver-layout-check.py`: the per-version (`#[ver]`) fields of the classic
   firmware structs (`drivers/gpu/drm/asahi/fw/`) against `gpu-ver-fields.json`:
