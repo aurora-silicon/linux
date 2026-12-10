@@ -313,6 +313,7 @@ extern "C" {
     fn aurora_trace_kick(phase: u8, qid: u32, count: u32, result: i32);
     fn aurora_trace_doorbell(phase: u8, dm: u32, prio: u8, result: i32);
     fn aurora_trace_irq(phase: u8, is_sec: u8, ep: u8, msg: u64);
+    fn aurora_trace_publish(engine: u8, qid: u32, stamp: u64, fence: *mut bindings::dma_fence);
     fn aurora_trace_vm_bind_enabled() -> bool;
     fn aurora_trace_vm_bind(phase: u8, ops: u32, pages: u64, value: u64, result: i32);
     fn aurora_trace_complete_enabled() -> bool;
@@ -1855,6 +1856,13 @@ pub(crate) fn trace_doorbell(phase: u8, dm: u32, prio: u8, result: i32) {
 pub(crate) fn trace_irq(phase: u8, is_sec: bool, ep: u8, msg: u64) {
     // SAFETY: static-key tracepoint helper with plain scalar arguments.
     unsafe { aurora_trace_irq(phase, u8::from(is_sec), ep, msg) };
+}
+
+#[inline]
+pub(crate) fn trace_publish(engine: u8, qid: u32, stamp: u64, fence: &kernel::dma_fence::Fence) {
+    let raw = kernel::dma_fence::RawDmaFence::raw(fence);
+    // SAFETY: `raw` is a live `dma_fence` the caller holds a reference to for this call.
+    unsafe { aurora_trace_publish(engine, qid, stamp, raw) };
 }
 
 #[inline]

@@ -1216,6 +1216,7 @@ impl StampSlot {
         );
         g.head = g.head.wrapping_add(1);
         drop(g);
+        shim::trace_publish(u8::from(is_compute), self.qid, stamp, &fence);
         prep.stale = old.timestamps.take();
         Ok((fence, stamp))
     }

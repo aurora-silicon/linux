@@ -9,6 +9,7 @@ struct dma_fence;
 void aurora_trace_kick(u8 phase, u32 qid, u32 count, s32 result);
 void aurora_trace_doorbell(u8 phase, u32 dm, u8 prio, s32 result);
 void aurora_trace_irq(u8 phase, u8 is_sec, u8 ep, u64 msg);
+void aurora_trace_publish(u8 engine, u32 qid, u64 stamp, struct dma_fence *fence);
 bool aurora_trace_vm_bind_enabled(void);
 void aurora_trace_vm_bind(u8 phase, u32 ops, u64 pages, u64 value, s32 result);
 bool aurora_trace_complete_enabled(void);

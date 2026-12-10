@@ -41,6 +41,13 @@ void aurora_trace_irq(u8 phase, u8 is_sec, u8 ep, u64 msg)
 				 aurora_trace_counter());
 }
 
+void aurora_trace_publish(u8 engine, u32 qid, u64 stamp, struct dma_fence *fence)
+{
+	if (trace_aurora_publish_enabled())
+		trace_aurora_publish(engine, qid, stamp, fence ? fence->context : 0,
+				     fence ? fence->seqno : 0, aurora_trace_counter());
+}
+
 bool aurora_trace_vm_bind_enabled(void)
 {
 	return trace_aurora_vm_bind_enabled();

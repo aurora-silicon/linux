@@ -115,6 +115,36 @@ TRACE_EVENT(aurora_vm_bind,
 		  __entry->result, __entry->counter)
 );
 
+/*
+ * A command enters its queue's stamp ring, right before its WorkNode is published to firmware
+ * and the doorbell rung (stock's aurora_g17_publish fires right after the doorbell): engine 0
+ * render, 1 compute (stock's RENDER/COMPUTE), the firmware queue, the stamp `aurora_complete`
+ * reports at its retirement, and its completion fence.
+ */
+TRACE_EVENT(aurora_publish,
+	TP_PROTO(u8 engine, u32 qid, u64 stamp, u64 fence_ctx, u64 fence_seq, u64 counter),
+	TP_ARGS(engine, qid, stamp, fence_ctx, fence_seq, counter),
+	TP_STRUCT__entry(
+		__field(u8, engine)
+		__field(u32, qid)
+		__field(u64, stamp)
+		__field(u64, fence_ctx)
+		__field(u64, fence_seq)
+		__field(u64, counter)
+	),
+	TP_fast_assign(
+		__entry->engine = engine;
+		__entry->qid = qid;
+		__entry->stamp = stamp;
+		__entry->fence_ctx = fence_ctx;
+		__entry->fence_seq = fence_seq;
+		__entry->counter = counter;
+	),
+	TP_printk("engine=%u qid=%u stamp=%llu fence=%llu:%llu counter=%llu",
+		  __entry->engine, __entry->qid, __entry->stamp,
+		  __entry->fence_ctx, __entry->fence_seq, __entry->counter)
+);
+
 /* Command retirement: firmware 24 MHz gpu_start/gpu_end + fence context:seqno. */
 TRACE_EVENT(aurora_complete,
 	TP_PROTO(u32 qid, u64 stamp, u64 hw_stamp, u64 gpu_start, u64 gpu_end,
