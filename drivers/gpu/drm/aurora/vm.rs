@@ -1989,11 +1989,12 @@ impl Vm {
         let guard = fw.classic_comp_pool.lock();
         let p = guard.as_ref().ok_or(ENODEV)?;
         let sub = p.submitted.fetch_add(1, Ordering::Relaxed) + 1;
-        // SAFETY: `counter_fw.cpu` is a 16 KiB coherent DMA page, serialized by `fw.classic_comp_pool`.
+        /* Write-combined: ordered with the work by the kick's barrier before it publishes, as
+         * stock's counter (g16/engine.rs:3642-3658). */
+        // SAFETY: `counter_fw.cpu` is a 16 KiB page, serialized by `fw.classic_comp_pool`.
         unsafe {
             core::ptr::write_volatile(p.counter_fw.cpu.cast::<u64>(), sub.to_le());
         }
-        p.counter_fw.clean_range(0, 64);
         Ok(ClassicComputePoolRefs {
             pool_state_gva: C_STATE_GVA,
             page_list_gva: C_LIST_GVA,
@@ -2279,12 +2280,10 @@ impl Vm {
     fn classic_pass_slot_retired(pipe: &ClassicRenderPipe, rslot: usize) -> bool {
         let target = pipe.slot_target[rslot];
         let rg = pipe.rgraph.cpu;
+        /* Write-combined: read directly, as stock reads the stamps and read cursors
+         * (g16/poll.rs:1511-1556). */
         // SAFETY: offsets lie within `rgraph` (`CL_R_GRAPH_BYTES`).
         let (ta_st, fs_st, ta_rd, fs_rd) = unsafe {
-            shim::flush_inval_range(rg.add(CL_R_TA_USER_STAMP_OFF), 64);
-            shim::flush_inval_range(rg.add(CL_R_FS_USER_STAMP_OFF), 64);
-            shim::flush_inval_range(rg.add(CL_R_TA_QSTATE_OFF), 0x60);
-            shim::flush_inval_range(rg.add(CL_R_FS_QSTATE_OFF), 0x60);
             let rd = |off: usize| u32::from_le(core::ptr::read_volatile(rg.add(off).cast::<u32>()));
             (
                 rd(CL_R_TA_USER_STAMP_OFF),
@@ -2477,14 +2476,13 @@ impl Vm {
                 cc.fill(0);
                 put_u64(cc, 0, 1);
             }
-            rp.pb_ring_fw.clean_range_nodsb(0, 64);
-            rp.pb_counter_fw.clean_range_nodsb(0, 64);
         }
-        // SAFETY: `uma_submitted_fw.cpu` is a 16 KiB coherent DMA page, serialized by `classic_render_pipe`.
+        /* Write-combined, as these PB and UMA records: ordered by the kick's barrier before it
+         * publishes (stock g16/pools.rs:445, 1900-1902). */
+        // SAFETY: `uma_submitted_fw.cpu` is a 16 KiB page, serialized by `classic_render_pipe`.
         unsafe {
             core::ptr::write_volatile(rp.uma_submitted_fw.cpu.cast::<u64>(), sub.to_le());
         }
-        rp.uma_submitted_fw.clean_range(0, 64);
 
         let sidx = rslot % CLASSIC_RENDER_SLOTS;
         let sl = &rp.slots[sidx];

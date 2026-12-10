@@ -148,8 +148,9 @@ impl FwTimes {
     /// `[first stage start, end, fragment start, end]` in timer ticks as firmware left them, a
     /// stage it did not write included. Compute fills only the first stage.
     fn words(self) -> Option<[u64; 4]> {
-        /* An SKSM render's record is write-combined (`SksmRenderGraph::records`); firmware
-         * wrote a Classic one behind the CPU cache, which the kick left clean. */
+        /* An SKSM render's record and a Classic scene are write-combined; a Classic compute
+         * command's work image is write-back, which firmware wrote behind the CPU cache and the
+         * kick left clean. */
         let (p, offs, cached): (*const u8, &[usize], bool) = match self {
             Self::None => return None,
             Self::M5Compute([start, end]) | Self::G17pCompute([start, end]) => {
@@ -158,10 +159,14 @@ impl FwTimes {
             Self::G17pRender(p) => (p.cast(), &[0, 8], false),
             Self::M5Render(p) => (p.cast(), &[0, 8, 0x10, 0x18], false),
             Self::ClassicCompute(p) => (p, &[0, 8], true),
-            Self::ClassicRender(p) => (p, &[0, 8, 0x20, 0x28], true),
+            Self::ClassicRender(p) => (p, &[0, 8, 0x20, 0x28], false),
         };
         if cached {
             shim::flush_inval_range(p, offs[offs.len() - 1] + 8);
+        } else if matches!(self, Self::ClassicRender(_)) {
+            /* After the stamp read that found the pass done (stock g16's `rmb` and `r64`,
+             * g16/poll.rs:1544, g16/object.rs:292-334). */
+            shim::dsb_ld();
         } else {
             /* After the stamp read that found the command done (stock `fence(Acquire)`,
              * g17/port.rs:1022-1028). */

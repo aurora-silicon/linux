@@ -3865,11 +3865,13 @@ impl Firmware {
             return;
         }
 
-        shim::flush_inval_range(st.cast::<u8>(), core::mem::size_of::<FwRingState>());
+        /* The rings are write-combined on every tier: records are read after the producer, with
+         * a load barrier between, as stock reads them (`Events::indices`, g16/event.rs:177-187). */
         // SAFETY: `st` and `ring` are valid device-lifetime 256-slot event rings.
         unsafe {
             let mut cons = u32::from_le(core::ptr::read_volatile(&raw const (*st).consumer));
             let mut prod = u32::from_le(core::ptr::read_volatile(&raw const (*st).producer));
+            shim::dsb_ld();
             let mut gpu_ts = shim::timer_counter();
             let mut processed = 0u32;
             let mut published = cons;
@@ -3884,10 +3886,6 @@ impl Firmware {
                 while cons != prod && processed < 256 {
                     let idx = (cons & 0xff) as usize;
                     let rec = ring.add(idx);
-                    shim::flush_inval_range(
-                        rec.cast::<u8>(),
-                        core::mem::size_of::<FwEventRecord>(),
-                    );
                     let tag = u32::from_le(core::ptr::read_volatile(&raw const (*rec).tag));
                     if tag == abi::EVENT_TAG_STAMP {
                         /* 128-bit event completion bitmask across words[0..4] */
@@ -4050,17 +4048,17 @@ impl Firmware {
                 }
                 if cons != published {
                     core::ptr::write_volatile(&raw mut (*st).consumer, cons.to_le());
-                    shim::clean_range(st.cast::<u8>(), core::mem::size_of::<FwRingState>());
+                    shim::dsb_sy();
                     published = cons;
                 }
                 if processed >= 256 {
                     break;
                 }
-                shim::flush_inval_range(st.cast::<u8>(), core::mem::size_of::<FwRingState>());
                 prod = u32::from_le(core::ptr::read_volatile(&raw const (*st).producer));
                 if prod == cons {
                     break;
                 }
+                shim::dsb_ld();
                 gpu_ts = shim::timer_counter();
             }
             if lagging && self.is_healthy() {
@@ -4134,18 +4132,19 @@ impl Firmware {
     /// `st` is a valid device-lifetime `FwRingState`; on SKSM its ring follows it
     /// (`note_stats_records`).
     unsafe fn drain_stats_ring(&self, st: *mut FwRingState, role: usize) {
-        shim::flush_inval_range(st.cast::<u8>(), core::mem::size_of::<FwRingState>());
+        /* Write-combined on every tier, as the event rings. */
         // SAFETY: the caller's.
         unsafe {
             let sc = u32::from_le(core::ptr::read_volatile(&raw const (*st).consumer));
             let sp = u32::from_le(core::ptr::read_volatile(&raw const (*st).producer));
             if sc != sp && sp < STATS_RECORDS {
+                shim::dsb_ld();
                 if self.state_mhz.is_some() && sc < STATS_RECORDS {
                     self.observe_stats_power();
                     self.note_stats_records(st.cast::<u8>(), role, sc, sp);
                 }
                 core::ptr::write_volatile(&raw mut (*st).consumer, sp.to_le());
-                shim::clean_range(st.cast::<u8>(), core::mem::size_of::<FwRingState>());
+                shim::dsb_sy();
             }
         }
     }
@@ -4171,8 +4170,7 @@ impl Firmware {
                 if st.is_null() {
                     continue;
                 }
-                shim::flush_inval_range(st.cast::<u8>(), core::mem::size_of::<FwRingState>());
-                // SAFETY: `st` is a valid device-lifetime `FwRingState`.
+                // SAFETY: `st` is a valid device-lifetime `FwRingState`, write-combined.
                 let producer =
                     u32::from_le(unsafe { core::ptr::read_volatile(&raw const (*st).producer) });
                 if producer < STATS_RECORDS {
@@ -4813,7 +4811,8 @@ impl Firmware {
     /// # Safety
     /// `p` must point to a live `user_stamp` cell of at least 64 bytes.
     unsafe fn read_user_stamp(p: *mut u8) -> u64 {
-        shim::flush_inval_range(p, 64);
+        /* Every stamp cell is write-combined (SKSM support pages, Classic queue graphs), read as
+         * stock reads a user stamp (g16/graph.rs:131; g17/port.rs:1022-1028). */
         // SAFETY: the caller guarantees `p` is a live `user_stamp` cell.
         let raw = u32::from_le(unsafe { core::ptr::read_volatile(p.cast::<u32>()) });
         u64::from(raw / 0x100)
@@ -5093,8 +5092,9 @@ impl Firmware {
             for off in [0x8cusize, 0x90, 0x9c] {
                 core::ptr::write_volatile(g.add(off).cast::<u32>(), (target * 100).to_le());
             }
-            shim::clean_range(g.add(0x80), 64);
         }
+        /* Write-combined GLOBALS: the selectors, then a barrier (stock g16/power.rs:591-595). */
+        shim::dsb_sy();
     }
 
     fn classic_scrub_work(&self) -> *mut shim::DelayedWorkCtx {
@@ -5214,10 +5214,10 @@ impl Firmware {
                     return Err(ENODEV);
                 }
                 let mut tx = self.classic_tx.lock();
-                // SAFETY: `0x400 + ch * 0x40` lies inside `priv_cluster` (0x90000 bytes).
+                // SAFETY: `0x400 + ch * 0x40` lies inside `priv_cluster` (0x90000 bytes,
+                // write-combined).
                 let cons = unsafe {
                     let rp = priv_cpu.add(0x400 + ch * 0x40);
-                    shim::flush_inval_range(rp, 64);
                     u32::from_le(core::ptr::read_volatile(rp.cast::<u32>())) & 0xff
                 };
                 let outstanding = tx.prod[ch].wrapping_sub(cons) & 0xff;
@@ -5287,19 +5287,20 @@ impl Firmware {
             slice[0x14..0x16].copy_from_slice(&head.to_le_bytes());
             slice[0x16] = event_slot;
             slice[0x17] = u8::from(new_queue);
-            shim::clean_range(p, 0x18);
+            /* Write-combined: the record, a barrier, the producer, a barrier, as stock posts
+             * (`Channels::post_inner`, g16/channel.rs:220-227). */
+            shim::dsb_sy();
 
             let next_prod = (prod + 1) & 0xff;
             tx.prod[ch] = next_prod;
             if ring_hdr != 0 {
                 let wp = priv_cpu.add(rg_off).cast::<u32>();
                 core::ptr::write_volatile(wp, next_prod.to_le());
-                shim::clean_range(wp.cast::<u8>(), 64);
             } else {
                 let wp = priv_cpu.add(st_off + 0x20).cast::<u32>();
                 core::ptr::write_volatile(wp, next_prod.to_le());
-                shim::clean_range(wp.cast::<u8>(), 64);
             }
+            shim::dsb_sy();
         }
         drop(tx);
 

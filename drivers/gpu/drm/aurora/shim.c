@@ -117,6 +117,7 @@ void aurora_shim_clean_range_nodsb(const void *addr, size_t len);
 void aurora_shim_flush_inval_range(const void *addr, size_t len);
 void aurora_shim_flush_inval_range_nodsb(const void *addr, size_t len);
 void aurora_shim_dsb_sy(void);
+void aurora_shim_dsb_ld(void);
 bool aurora_shim_fence_is_signaled(struct dma_fence *fence);
 int aurora_shim_fence_leaves(struct dma_fence *head, struct dma_fence **out,
 			     int capacity);
@@ -1133,6 +1134,16 @@ void aurora_shim_dsb_sy(void)
 	asm volatile("dsb sy" : : : "memory");
 #else
 	smp_mb();
+#endif
+}
+
+/* Stock g16's rmb() (g16/regs.rs:31-48): loads before it complete before loads after it. */
+void aurora_shim_dsb_ld(void)
+{
+#ifdef CONFIG_ARM64
+	asm volatile("dsb ld" : : : "memory");
+#else
+	smp_rmb();
 #endif
 }
 

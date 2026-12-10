@@ -137,6 +137,7 @@ extern "C" {
     fn aurora_shim_clean_range_nodsb(addr: *const c_void, len: usize);
     fn aurora_shim_flush_inval_range(addr: *const c_void, len: usize);
     fn aurora_shim_dsb_sy();
+    fn aurora_shim_dsb_ld();
     fn aurora_shim_fence_is_signaled(fence: *mut bindings::dma_fence) -> bool;
     fn aurora_shim_fence_leaves(
         head: *mut bindings::dma_fence,
@@ -909,6 +910,14 @@ pub(crate) fn flush_inval_range(addr: *const u8, len: usize) {
 pub(crate) fn dsb_sy() {
     // SAFETY: memory barrier instruction with no preconditions.
     unsafe { aurora_shim_dsb_sy() };
+}
+
+/// `dsb ld`: loads before it complete before loads after it, as stock g16 orders reads of
+/// write-combined words firmware writes (`rmb`, g16/regs.rs:31-48).
+#[inline]
+pub(crate) fn dsb_ld() {
+    // SAFETY: memory barrier instruction with no preconditions.
+    unsafe { aurora_shim_dsb_ld() };
 }
 
 #[inline]

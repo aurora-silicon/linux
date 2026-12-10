@@ -8183,7 +8183,6 @@ impl Queue {
                                         scratch.cpu.add(CL_RING_OFF + ridx * 8).cast::<u64>(),
                                         barrier_fw_va.to_le(),
                                     );
-                                    scratch.clean_range(CL_RING_OFF + ridx * 8, 64);
                                 }
                             }
 
@@ -8197,18 +8196,16 @@ impl Queue {
                                     scratch.cpu.add(CL_RING_OFF + ring_idx * 8).cast::<u64>(),
                                     work_fw_va.to_le(),
                                 );
-                                scratch.clean_range_nodsb(CL_RING_OFF + ring_idx * 8, 64);
                                 core::ptr::write_volatile(
                                     scratch.cpu.add(CL_THRESHOLD_OFF).cast::<u32>(),
                                     (stamp_val as u32).to_le(),
                                 );
-                                scratch.clean_range_nodsb(CL_THRESHOLD_OFF, 64);
                                 shim::dsb_sy();
                                 core::ptr::write_volatile(
                                     scratch.cpu.add(CL_QSTATE_OFF + 0x40).cast::<u32>(),
                                     next_head.to_le(),
                                 );
-                                scratch.clean_range(CL_QSTATE_OFF, 0x60);
+                                shim::dsb_sy();
                             }
 
                             self.fw.published_or_lost(
@@ -8801,7 +8798,6 @@ impl Queue {
                                 target_stamp,
                                 acq.init_buffer,
                             );
-                            shim::clean_range_nodsb(acq.scene_cpu, 0x800);
 
                             let ta_w =
                                 core::slice::from_raw_parts_mut(rw.cpu.add(ta_work_off), 0x940);
@@ -8872,7 +8868,6 @@ impl Queue {
                                         rg.cpu.add(CL_R_TA_RING_OFF + idx * 8).cast::<u64>(),
                                         (rw.gpu_va + ta_comp_bar_off as u64).to_le(),
                                     );
-                                    rg.clean_range_nodsb(CL_R_TA_RING_OFF + idx * 8, 64);
                                 }
                                 ta_waited_compute = true;
                             }
@@ -8886,7 +8881,6 @@ impl Queue {
                                     rg.cpu.add(CL_R_TA_RING_OFF + idx * 8).cast::<u64>(),
                                     (acq.scene_fw + 0x300).to_le(),
                                 );
-                                rg.clean_range_nodsb(CL_R_TA_RING_OFF + idx * 8, 64);
                             }
                         }
                         if !acq.init_buffer
@@ -8917,7 +8911,6 @@ impl Queue {
                                     rg.cpu.add(CL_R_TA_RING_OFF + idx * 8).cast::<u64>(),
                                     (rw.gpu_va + ta_bar_off as u64).to_le(),
                                 );
-                                rg.clean_range_nodsb(CL_R_TA_RING_OFF + idx * 8, 64);
                             }
                         }
                         if !ta_waited_compute && cmd.render.ta_prior_compute != 0 {
@@ -8947,7 +8940,6 @@ impl Queue {
                                         rg.cpu.add(CL_R_TA_RING_OFF + idx * 8).cast::<u64>(),
                                         (rw.gpu_va + ta_comp_bar_off as u64).to_le(),
                                     );
-                                    rg.clean_range_nodsb(CL_R_TA_RING_OFF + idx * 8, 64);
                                 }
                                 ta_waited_compute = true;
                             }
@@ -8961,7 +8953,6 @@ impl Queue {
                                 rg.cpu.add(CL_R_TA_RING_OFF + ta_idx * 8).cast::<u64>(),
                                 prefs.ta_work.to_le(),
                             );
-                            rg.clean_range_nodsb(CL_R_TA_RING_OFF + ta_idx * 8, 64);
                             /* Advance both TA & FS notifier thresholds to this pair's dense draw ordinal
                              * before publishing TA/FS producers (matches g16::engine). */
                             core::ptr::write_volatile(
@@ -8972,13 +8963,12 @@ impl Queue {
                                 rg.cpu.add(CL_R_THRESHOLD_OFF + 8).cast::<u32>(),
                                 (stamp_val as u32).to_le(),
                             );
-                            rg.clean_range_nodsb(CL_R_THRESHOLD_OFF, 64);
                             shim::dsb_sy();
                             core::ptr::write_volatile(
                                 rg.cpu.add(CL_R_TA_QSTATE_OFF + 0x40).cast::<u32>(),
                                 ta_head.to_le(),
                             );
-                            rg.clean_range(CL_R_TA_QSTATE_OFF, 0x60);
+                            shim::dsb_sy();
                         }
 
                         /* Push FS ring entries: [optional Compute->FS barrier FIRST], own-TA barrier
@@ -9010,7 +9000,6 @@ impl Queue {
                                         rg.cpu.add(CL_R_FS_RING_OFF + idx * 8).cast::<u64>(),
                                         (rw.gpu_va + fs_bar_off as u64).to_le(),
                                     );
-                                    rg.clean_range_nodsb(CL_R_FS_RING_OFF + idx * 8, 64);
                                 }
                             }
                         }
@@ -9023,7 +9012,6 @@ impl Queue {
                                     rg.cpu.add(CL_R_FS_RING_OFF + idx * 8).cast::<u64>(),
                                     (acq.scene_fw + 0x340).to_le(),
                                 );
-                                rg.clean_range_nodsb(CL_R_FS_RING_OFF + idx * 8, 64);
                             }
                         }
                         let fs_idx = (fs_head & 0xff) as usize;
@@ -9035,13 +9023,12 @@ impl Queue {
                                 rg.cpu.add(CL_R_FS_RING_OFF + fs_idx * 8).cast::<u64>(),
                                 prefs.fs_work.to_le(),
                             );
-                            rg.clean_range_nodsb(CL_R_FS_RING_OFF + fs_idx * 8, 64);
                             shim::dsb_sy();
                             core::ptr::write_volatile(
                                 rg.cpu.add(CL_R_FS_QSTATE_OFF + 0x40).cast::<u32>(),
                                 fs_head.to_le(),
                             );
-                            rg.clean_range(CL_R_FS_QSTATE_OFF, 0x60);
+                            shim::dsb_sy();
                         }
 
                         /* Ring FS channel before TA channel so FS barrier is armed before TA starts */
