@@ -932,6 +932,27 @@ pub(crate) fn vm_pipe_blocker(
 }
 
 /// What a Classic publication claim found (`Firmware::classic_begin_compute`).
+/// What A18 Pro admission says of a command (`Firmware::admit_mesh`).
+#[derive(Clone)]
+pub(crate) enum MeshAdmission {
+    /// It may run.
+    Admitted,
+    /// Another client's job keeps it out: the command waits for that job's fence, or, while the
+    /// job has none yet, is tried again soon.
+    Behind(Option<Fence>),
+}
+
+/// What a command kept out by a job with `fence` (none while it is not committed) does: wait
+/// behind it (`Some`), from a KICK always, or poll the job until it is committed (`None`), on the
+/// backlog worker only. A KICK never waits.
+pub(crate) fn mesh_behind(fence: Option<Fence>, from_kick: bool) -> Option<MeshAdmission> {
+    match fence {
+        Some(f) => Some(MeshAdmission::Behind(Some(f))),
+        None if from_kick => Some(MeshAdmission::Behind(None)),
+        None => None,
+    }
+}
+
 pub(crate) enum ClassicClaim<'a> {
     /// The claim, held until the command is published.
     Held(ClassicSubmitGuard<'a>),
@@ -6196,45 +6217,30 @@ impl Firmware {
         }
     }
 
-    pub(crate) fn wait_fence_list(fences: &[Fence], wait_ms: u32) -> Result {
-        for f in fences.iter() {
-            if shim::fence_is_signaled(f.raw()) {
-                continue;
-            }
-            // SAFETY: `f.raw()` is a live referenced `struct dma_fence`.
-            let ret = unsafe {
-                bindings::dma_fence_wait_timeout(
-                    f.raw(),
-                    true,
-                    bindings::__msecs_to_jiffies(wait_ms) as isize,
-                )
-            };
-            if ret < 0 {
-                return Err(Error::from_errno(ret as i32));
-            }
-            if ret == 0 {
-                return Err(ETIMEDOUT);
-            }
-        }
-        Ok(())
-    }
-
     /// A18 Pro: admit a render with mesh shading (`exclusive`) or a compute command of `vm_id`
-    /// as stock admits them (g17/runtime/traversal.rs:60-116), waiting for the jobs that keep it
-    /// out. Asked last, once the command can run. `ticket` is the command's place: it gives the
-    /// job the command's fence at its commit, and the caller keeps it while the kick is retried,
-    /// so the command keeps its place in line as a stock job does until it runs. A compute
-    /// command gets none while nothing is admitted or waiting.
+    /// as stock admits them (g17/runtime/traversal.rs:60-116). Asked last, once the command can
+    /// run. `ticket` is the command's place: it gives the job the command's fence at its commit,
+    /// and the caller keeps it while the command waits, so the command keeps its place in line as
+    /// a stock job does until it runs. A compute command gets none while nothing is admitted or
+    /// waiting.
+    ///
+    /// Never waits for the job that keeps the command out: its fence comes back
+    /// (`MeshAdmission::Behind`), and the command waits for it on the backlog worker, as stock
+    /// admits at publication (g17/queue/admission.rs:1473-1538). A job admitted but not yet
+    /// committed has no fence: from a KICK (`from_kick`) the command is kept without one, and the
+    /// worker polls the job until it is committed (bounded by `wait_ms`), which its submitter is
+    /// about to do.
     pub(crate) fn admit_mesh(
         &self,
         vm_id: u32,
         exclusive: bool,
         ticket: &mut Option<Ticket>,
         wait_ms: u32,
-    ) -> Result {
+        from_kick: bool,
+    ) -> Result<MeshAdmission> {
         if ticket.is_none() {
             if !exclusive && !self.mesh_busy.load(Ordering::Acquire) {
-                return Ok(());
+                return Ok(MeshAdmission::Admitted);
             }
             *ticket = Some(Ticket::new(Job::new()?));
         }
@@ -6254,9 +6260,12 @@ impl Firmware {
                 self.mesh_busy.store(st.busy(), Ordering::Release);
                 blocker
             };
-            match blocker {
-                None => return Ok(()),
-                Some(other) => other.wait(wait_ms)?,
+            let Some(other) = blocker else {
+                return Ok(MeshAdmission::Admitted);
+            };
+            match mesh_behind(other.fence(), from_kick) {
+                Some(behind) => return Ok(behind),
+                None => other.wait_committed(wait_ms)?,
             }
         }
     }

@@ -2305,7 +2305,9 @@ mod tests {
         assert!(!gate.busy());
     }
 
-    /// An admitted job ends when its fence signals, or at once if it is never committed.
+    /// An admitted job ends when its fence signals, or at once if it is never committed. Until
+    /// it is committed it has no fence for a command it keeps out to wait for: the backlog
+    /// worker polls it until then (`wait_committed`), and no longer.
     #[test]
     fn test_admission_job_ends_with_its_command() {
         let slot = ok!(kernel::sync::Arc::pin_init(
@@ -2315,18 +2317,21 @@ mod tests {
         let dropped = ok!(admission::Job::new());
         drop(admission::Ticket::new(dropped.clone()));
         assert!(dropped.ended());
-        assert!(dropped.wait(1).is_ok());
+        assert!(dropped.wait_committed(1).is_ok());
 
         let job = ok!(admission::Job::new());
         let ticket = admission::Ticket::new(job.clone());
         assert!(!job.ended());
-        assert_eq!(job.wait(1).err(), Some(ETIMEDOUT));
+        assert_eq!(job.wait_committed(1).err(), Some(ETIMEDOUT));
+        assert!(job.fence().is_none());
         let (fence, stamp) = ok!(slot.push(false));
         ticket.commit(&fence);
         assert!(!job.ended());
+        /* Committed and not yet ended: the poll is over, and the fence is what to wait for. */
+        assert!(job.wait_committed(1).is_ok());
+        assert!(job.fence().is_some());
         assert_eq!(slot.retire_hardirq(stamp, 1), 1);
         assert!(job.ended());
-        assert!(job.wait(1).is_ok());
         assert!(job != dropped && job == job.clone());
     }
 
@@ -4676,6 +4681,43 @@ mod tests {
             assert_eq!(kept(!grows, true), grows);
             assert!(!kept(!grows, false));
         }
+    }
+
+    /// A18 Pro: a command another client's job keeps out of mesh admission is never waited for in
+    /// the KICK. It is kept behind that job's fence for the backlog worker, as stock admits at
+    /// publication (g17/queue/admission.rs:1473-1538), with its place in line (its ticket). A job
+    /// admitted but not yet committed has no fence: a KICK keeps the command without one, and
+    /// only the worker polls the job until it is committed, which its submitter is about to do.
+    #[test]
+    fn test_mesh_admission_on_worker() {
+        use fw::{mesh_behind, MeshAdmission};
+        let job = ok!(admission::Job::new());
+        let ticket = admission::Ticket::new(job.clone());
+        /* Admitted, not committed: no fence yet. The KICK keeps; the worker polls. */
+        assert!(job.fence().is_none());
+        assert!(matches!(
+            mesh_behind(job.fence(), true),
+            Some(MeshAdmission::Behind(None))
+        ));
+        assert!(mesh_behind(job.fence(), false).is_none());
+        /* Committed: the command waits behind the job's fence, kept from a KICK. */
+        ticket.commit(&shim::fence_stub());
+        assert!(matches!(
+            mesh_behind(job.fence(), true),
+            Some(MeshAdmission::Behind(Some(_)))
+        ));
+        assert!(matches!(
+            mesh_behind(job.fence(), false),
+            Some(MeshAdmission::Behind(Some(_)))
+        ));
+        assert!(job.wait_committed(0).is_ok());
+        /* The stub fence has signalled: the job has ended. */
+        assert!(job.ended());
+        /* A job whose command was never committed ends when its ticket goes, at once. */
+        let other = ok!(admission::Job::new());
+        drop(admission::Ticket::new(other.clone()));
+        assert!(other.ended());
+        assert!(other.wait_committed(0).is_ok());
     }
 
     /// The backlog worker builds a queue's graphs without holding its lock: a second KICK during

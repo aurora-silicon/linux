@@ -29,8 +29,8 @@ use crate::driver::AuroraDrmDevice;
 use crate::fence::{self, EngineTime, FwSource, FwTimes, StampPrep, StampSlot, TimestampWrite};
 use crate::file::{AuroraFile, FileQuota, QuotaClaim, QuotaKind};
 use crate::fw::{
-    ClassicClaim, ClassicCompPipe, Firmware, FwObj, PooledGraph, RingRoom, SubmitRing,
-    CL_FW_STAMP_OFF, CL_NOTIFIER_OFF, CL_QINFO_OFF, CL_QSTATE_OFF, CL_RING_OFF,
+    ClassicClaim, ClassicCompPipe, Firmware, FwObj, MeshAdmission, PooledGraph, RingRoom,
+    SubmitRing, CL_FW_STAMP_OFF, CL_NOTIFIER_OFF, CL_QINFO_OFF, CL_QSTATE_OFF, CL_RING_OFF,
     CL_R_FS_FW_STAMP_OFF, CL_R_FS_NOTIFIER_OFF, CL_R_FS_QINFO_OFF, CL_R_FS_QSTATE_OFF,
     CL_R_FS_RING_OFF, CL_R_FS_USER_STAMP_OFF, CL_R_TA_FW_STAMP_OFF, CL_R_TA_NOTIFIER_OFF,
     CL_R_TA_QINFO_OFF, CL_R_TA_QSTATE_OFF, CL_R_TA_RING_OFF, CL_R_TA_USER_STAMP_OFF,
@@ -7216,7 +7216,9 @@ impl Queue {
 
                     /* A18 Pro: a render with mesh shading runs for one VM at a time, and another
                      * VM's compute waits for it; other renders never wait. Asked last, once the
-                     * command can run. */
+                     * command can run. A command kept out waits for the job's fence on the
+                     * backlog worker, as stock admits at publication: the KICK keeps it, and the
+                     * rest of the KICK, with its place in line (`mesh_ticket`). */
                     let exclusive = !is_compute
                         && cmd.render.render_flags
                             & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT
@@ -7230,11 +7232,18 @@ impl Queue {
                             .mesh_ticket
                             .take()
                             .and_then(|(end, t)| (end == cmd.end_cons).then_some(t));
-                        let admitted =
-                            self.fw
-                                .admit_mesh(self.vm.id, exclusive, &mut ticket, wait_ms);
+                        let admitted = self.fw.admit_mesh(
+                            self.vm.id,
+                            exclusive,
+                            &mut ticket,
+                            wait_ms,
+                            ring_prod.is_some(),
+                        );
                         g.mesh_ticket = ticket.map(|t| (cmd.end_cons, t));
-                        admitted?;
+                        if let MeshAdmission::Behind(f) = admitted? {
+                            blocked = Some((ci, tmp_cons, f));
+                            return Err(EAGAIN);
+                        }
                     }
 
                     /* A Classic render holds its pair's lock (`lock_classic_render`) from here

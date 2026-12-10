@@ -175,18 +175,20 @@ impl Job {
                 .is_some_and(|f| shim::fence_is_signaled(f.raw()))
     }
 
-    /// Wait for the job to end, each step bounded by `wait_ms`. A job admitted but not yet
-    /// committed is in its submitter's last steps before the commit: poll it.
-    pub(crate) fn wait(&self, wait_ms: u32) -> Result {
+    /// The command's fence, once it was committed: what a command this job keeps out waits for.
+    pub(crate) fn fence(&self) -> Option<Fence> {
+        self.0.fence.lock().clone()
+    }
+
+    /// Wait, at most `wait_ms`, until the job is committed (it then has a fence, `fence`) or
+    /// ended. A job admitted but not yet committed is in its submitter's last steps before the
+    /// commit: poll it.
+    pub(crate) fn wait_committed(&self, wait_ms: u32) -> Result {
         let max_us = wait_ms.saturating_mul(1000);
         let mut slept_us = 0u32;
         loop {
-            if self.0.dropped.load(Ordering::Acquire) {
+            if self.0.dropped.load(Ordering::Acquire) || self.0.fence.lock().is_some() {
                 return Ok(());
-            }
-            let fence = self.0.fence.lock().clone();
-            if let Some(f) = fence {
-                return crate::fw::Firmware::wait_fence_list(core::slice::from_ref(&f), wait_ms);
             }
             if slept_us >= max_us {
                 return Err(ETIMEDOUT);
