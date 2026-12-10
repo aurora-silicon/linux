@@ -573,6 +573,52 @@ pub(crate) struct ClassicEngineTrack {
     /// The VMs of renders being published, and of those with mesh shading.
     pub_renders: KVec<u32>,
     pub_mesh: KVec<u32>,
+    /// Queues whose commands other VMs' work keeps out, by priority (`ClassicTurn`).
+    waiting: KVec<ClassicWaiter>,
+}
+
+/// The queue a Classic claim is for and its priority class: `REALTIME - priority` (HIGH 1, MEDIUM
+/// 2, LOW 3), as stock's G16 queue keeps it for its engine (`QueueState::priority`,
+/// g16/queue.rs:52-54).
+#[derive(Copy, Clone)]
+pub(crate) struct ClassicTurn {
+    pub(crate) queue: u32,
+    pub(crate) prio: u8,
+}
+
+/// A queue whose command another VM's work keeps out of the shared slot (`ClassicEngineTrack`):
+/// its VM, its class, and the fence it waits for, else since when it waits for none.
+struct ClassicWaiter {
+    queue: u32,
+    vm_id: u32,
+    prio: u8,
+    waits: Option<Fence>,
+    since: u64,
+}
+
+/// How long a waiter that waits for no fence stays ahead of lower classes: its worker retries
+/// within this once its blocker is gone; one that stopped (its kick ended) falls out after it.
+pub(crate) const CLASSIC_WAITER_GRACE_NS: u64 = 20_000_000;
+
+/// Whether a waiter still counts: while its fence (`waits`: `Some(signalled)`) is unsignalled,
+/// and for `CLASSIC_WAITER_GRACE_NS` after `since` without one.
+pub(crate) const fn classic_waiter_live(waits: Option<bool>, since: u64, now: u64) -> bool {
+    match waits {
+        Some(false) => true,
+        _ => now.saturating_sub(since) < CLASSIC_WAITER_GRACE_NS,
+    }
+}
+
+/// Whether a claim of `vm_id` at class `prio` gives the free slot to a waiting queue of another
+/// VM at a higher class (smaller `prio`), as stock's G16 engine serves the pending command of the
+/// highest queue priority first (`Engine::pick`, g16/engine.rs:860-883; the handoff pick,
+/// :1270-1290). Equal classes keep today's order.
+pub(crate) fn classic_outranked(
+    vm_id: u32,
+    prio: u8,
+    waiters: impl IntoIterator<Item = (u32, u8)>,
+) -> bool {
+    waiters.into_iter().any(|(v, p)| v != vm_id && p < prio)
 }
 
 /// Unsignaled fences of `list` from VMs other than `vm_id` go to `to_wait`; signaled ones leave
@@ -621,7 +667,61 @@ impl ClassicEngineTrack {
             pub_comps: KVec::new(),
             pub_renders: KVec::new(),
             pub_mesh: KVec::new(),
+            waiting: KVec::new(),
         }
+    }
+
+    /// Drop waiters that no longer count (`classic_waiter_live`); one whose fence signalled
+    /// starts its grace now.
+    fn prune_waiters(&mut self, now: u64) {
+        let mut i = 0usize;
+        while i < self.waiting.len() {
+            let w = &mut self.waiting[i];
+            if w.waits
+                .as_ref()
+                .is_some_and(|f| shim::fence_is_signaled(f.raw()))
+            {
+                w.waits = None;
+                w.since = now;
+            }
+            let signalled = w.waits.as_ref().map(|_| false);
+            if classic_waiter_live(signalled, w.since, now) {
+                i += 1;
+            } else {
+                let _ = self.waiting.swap_remove(i);
+            }
+        }
+    }
+
+    /// `turn` of `vm_id` is kept out, waiting for `waits` if any. Best effort: without room it
+    /// is not ordered.
+    fn note_waiter(&mut self, turn: ClassicTurn, vm_id: u32, waits: Option<Fence>, now: u64) {
+        if let Some(w) = self.waiting.iter_mut().find(|w| w.queue == turn.queue) {
+            w.prio = turn.prio;
+            w.waits = waits;
+            w.since = now;
+            return;
+        }
+        let _ = self.waiting.push(
+            ClassicWaiter {
+                queue: turn.queue,
+                vm_id,
+                prio: turn.prio,
+                waits,
+                since: now,
+            },
+            GFP_KERNEL,
+        );
+    }
+
+    /// `queue` waits no more.
+    pub(crate) fn forget_waiter(&mut self, queue: u32) {
+        self.waiting.retain(|w| w.queue != queue);
+    }
+
+    /// Whether another VM's queue of a higher class waits for the slot (`classic_outranked`).
+    fn outranked(&self, vm_id: u32, prio: u8) -> bool {
+        classic_outranked(vm_id, prio, self.waiting.iter().map(|w| (w.vm_id, w.prio)))
     }
 
     /// What a render of `vm_id` (with mesh shading if `mesh`) waits for: other VMs' running
@@ -5931,26 +6031,41 @@ impl Firmware {
     /// many other pipes as the chip lets one VM use (`vm_pipe_blocker`). The caller then defers
     /// the command (`queue.rs` `Deferred`), as stock's G16 engine keeps such a command in its
     /// pending list and never waits in the ioctl (g16/engine.rs:1-13, g16/job.rs:3-15).
-    pub(crate) fn classic_begin_compute(&self, vm_id: u32, pipe: u64) -> Result<ClassicClaim<'_>> {
+    pub(crate) fn classic_begin_compute(
+        &self,
+        vm_id: u32,
+        pipe: u64,
+        turn: ClassicTurn,
+    ) -> Result<ClassicClaim<'_>> {
         if !self.is_healthy() {
             return Err(EIO);
         }
+        let now = shim::timer_ns();
         let mut tr = self.classic_engine_track.lock();
+        tr.prune_waiters(now);
         let mut to_wait: KVec<Fence> = KVec::new();
         other_vms_fences(&mut tr.active_comps, vm_id, &mut to_wait);
         other_vms_fences(&mut tr.active_renders, vm_id, &mut to_wait);
         if let Some(f) = to_wait.pop() {
+            tr.note_waiter(turn, vm_id, Some(f.clone()), now);
             return Ok(ClassicClaim::Blocked(Some(f)));
         }
         if tr.pub_comps.iter().any(|&id| id != vm_id)
             || tr.pub_renders.iter().any(|&id| id != vm_id)
         {
+            tr.note_waiter(turn, vm_id, None, now);
             return Ok(ClassicClaim::Blocked(None));
         }
         let limit = usize::from(self.spec.vm_compute_pipes);
         if let Some(f) = vm_pipe_blocker(&tr.active_comps, &tr.pub_comps, vm_id, pipe, limit) {
             return Ok(ClassicClaim::Blocked(f));
         }
+        /* The slot is free: a higher class of another VM waiting for it goes first. */
+        if tr.outranked(vm_id, turn.prio) {
+            tr.note_waiter(turn, vm_id, None, now);
+            return Ok(ClassicClaim::Blocked(None));
+        }
+        tr.forget_waiter(turn.queue);
         /* Room for this claim's `classic_note_compute`, which runs in the kick gate and must
          * not allocate: one entry per claim still publishing. */
         let pending = tr.pub_comps.len() + 1;
@@ -5969,19 +6084,36 @@ impl Firmware {
     /// publishing compute), as `classic_begin_compute` does. Renders of different VMs on
     /// distinct pairs still overlap in parallel unless either has mesh shading (`mesh`), as
     /// stock g16/engine.rs:203-213 and 1597-1604 keep them apart.
-    pub(crate) fn classic_begin_render(&self, vm_id: u32, mesh: bool) -> Result<ClassicClaim<'_>> {
+    /// Classic: `queue` has no command waiting for the shared slot any more (its backlog is
+    /// empty, or it goes).
+    pub(crate) fn classic_forget_waiter(&self, queue: u32) {
+        self.classic_engine_track.lock().forget_waiter(queue);
+    }
+
+    pub(crate) fn classic_begin_render(
+        &self,
+        vm_id: u32,
+        mesh: bool,
+        turn: ClassicTurn,
+    ) -> Result<ClassicClaim<'_>> {
         if !self.is_healthy() {
             return Err(EIO);
         }
+        let now = shim::timer_ns();
         let mut tr = self.classic_engine_track.lock();
+        tr.prune_waiters(now);
         let mut to_wait: KVec<Fence> = KVec::new();
         let peer = tr.render_blockers(vm_id, mesh, &mut to_wait);
         if let Some(f) = to_wait.pop() {
+            tr.note_waiter(turn, vm_id, Some(f.clone()), now);
             return Ok(ClassicClaim::Blocked(Some(f)));
         }
-        if peer {
+        if peer || tr.outranked(vm_id, turn.prio) {
+            /* Another VM publishing, or a higher class of another VM waiting: it goes first. */
+            tr.note_waiter(turn, vm_id, None, now);
             return Ok(ClassicClaim::Blocked(None));
         }
+        tr.forget_waiter(turn.queue);
         /* Room for this claim's `classic_note_render`, as in `classic_begin_compute`. */
         tr.claim_render(vm_id, mesh)?;
         Ok(ClassicClaim::Held(ClassicSubmitGuard {

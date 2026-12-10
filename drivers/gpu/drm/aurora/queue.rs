@@ -5401,9 +5401,13 @@ impl Queue {
             Some(prod) => prod,
             None => {
                 let Some(first) = g.backlog.first_mut() else {
-                    /* Nothing kept: sibling claims taken for the worker go back. */
+                    /* Nothing kept: sibling claims taken for the worker go back, and the queue
+                     * waits for no Classic slot. */
                     g.sibling_claim = None;
                     g.render_sibling_quota = None;
+                    if self.spec.is_classic() {
+                        self.fw.classic_forget_waiter(self.id);
+                    }
                     return Ok(Next::Idle);
                 };
                 if let Some(f) = first.pending_wait() {
@@ -6095,15 +6099,20 @@ impl Queue {
                      * classic_note_{compute,render}() runs. Another VM's work keeping it out
                      * keeps the rest of the kick (`Deferred`): nothing waits for it here. */
                     let _classic_guard = if self.spec.is_classic() {
+                        /* The queue's class orders it against other VMs' waiting queues. */
+                        let turn = crate::fw::ClassicTurn {
+                            queue: self.id,
+                            prio: self.policy.prio,
+                        };
                         let claim = if is_compute {
                             /* The queue's pipe, by its fences' context (`self.failed`'s). */
                             let pipe = shim::fence_context_seqno(self.failed.raw()).0;
-                            self.fw.classic_begin_compute(self.vm.id, pipe)?
+                            self.fw.classic_begin_compute(self.vm.id, pipe, turn)?
                         } else {
                             let mesh = cmd.render.render_flags
                                 & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT
                                 != 0;
-                            self.fw.classic_begin_render(self.vm.id, mesh)?
+                            self.fw.classic_begin_render(self.vm.id, mesh, turn)?
                         };
                         match claim {
                             ClassicClaim::Held(guard) => Some(guard),
@@ -8506,6 +8515,9 @@ impl Queue {
             }
         }
         self.cancel_backlog(ECANCELED);
+        if self.spec.is_classic() {
+            self.fw.classic_forget_waiter(self.id);
+        }
     }
 
     /// A kick failed with `e` once its syncs were looked up; `published` if it, or the earlier

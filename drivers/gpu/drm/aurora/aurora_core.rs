@@ -3707,6 +3707,33 @@ mod tests {
         assert_eq!((file.pinned(), dev.load(Ordering::Relaxed)), (0, 0));
     }
 
+    /// Classic: a free shared slot goes first to the waiting queue of another VM at the highest
+    /// class, as stock's G16 engine serves the pending command of the highest queue priority
+    /// (g16/engine.rs:860-883); a waiter counts while its fence is unsignalled, and for a grace
+    /// after, so one whose kick ended cannot hold the slot back.
+    #[test]
+    fn test_classic_priority_order() {
+        use fw::{
+            classic_outranked as outranked, classic_waiter_live as live,
+            CLASSIC_WAITER_GRACE_NS as GRACE,
+        };
+        /* MEDIUM (2) of VM 1 yields to HIGH (1) of VM 2, not to its own VM or an equal or lower
+         * class. */
+        assert!(outranked(1, 2, [(2, 1)]));
+        assert!(!outranked(1, 2, [(1, 1)]));
+        assert!(!outranked(1, 2, [(2, 2)]));
+        assert!(!outranked(1, 2, [(2, 3)]));
+        assert!(!outranked(1, 1, [(2, 1), (3, 2)]));
+        assert!(outranked(1, 3, [(2, 3), (3, 2)]));
+        assert!(!outranked(1, 2, core::iter::empty::<(u32, u8)>()));
+        /* A waiter on an unsignalled fence counts however long; else for the grace only. */
+        assert!(live(Some(false), 0, 10 * GRACE));
+        assert!(live(None, 100, 100 + GRACE - 1));
+        assert!(!live(None, 100, 100 + GRACE));
+        assert!(live(Some(true), 100, 100));
+        assert!(!live(Some(true), 100, 100 + GRACE));
+    }
+
     /// What the backlog worker allocates for a file's kicks is charged to the memory cgroup the
     /// file was opened in, and the worker's own is back after (stock memacct.rs `charging`,
     /// `charging_restores_the_memory_cgroup`).
