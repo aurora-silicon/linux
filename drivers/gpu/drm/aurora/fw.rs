@@ -3301,14 +3301,12 @@ impl Firmware {
             );
         }
         reg.clean_all();
-        shim::dsb_sy();
 
         // SAFETY: `reg.cpu` is valid; publish qstate.WRITE = 1 after ring[0].
         unsafe {
             core::ptr::write_volatile(reg.cpu.add(0x0100 + 0x40).cast::<u32>(), 1u32.to_le());
         }
         reg.clean_range(0x0100, 0x60);
-        shim::dsb_sy();
 
         /* Boot posts on an empty ring: room is there at once. */
         let mut room = self.reserve_room(SubmitRing::Classic(0), 1)?;
@@ -3385,7 +3383,6 @@ impl Firmware {
                 self.classic_set_generation(tx.devctl_prod);
                 core::ptr::write_volatile(&raw mut (*ctrl_state).producer, tx.devctl_prod.to_le());
                 shim::clean_range(ctrl_state.cast::<u8>(), core::mem::size_of::<FwRingState>());
-                shim::dsb_sy();
             }
             tx.devctl_prod
         };
@@ -3951,7 +3948,6 @@ impl Firmware {
                 if cons != published {
                     core::ptr::write_volatile(&raw mut (*st).consumer, cons.to_le());
                     shim::clean_range(st.cast::<u8>(), core::mem::size_of::<FwRingState>());
-                    shim::dsb_sy();
                     published = cons;
                 }
                 if processed >= 256 {
@@ -4530,7 +4526,6 @@ impl Firmware {
                 tx.devctl_posted += 1;
                 core::ptr::write_volatile(&raw mut (*ctrl_st).producer, next.to_le());
                 shim::clean_range(ctrl_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
-                shim::dsb_sy();
             }
             next
         };
@@ -4965,7 +4960,6 @@ impl Firmware {
             }
             shim::clean_range(g.add(0x80), 64);
         }
-        shim::dsb_sy();
     }
 
     fn classic_scrub_work(&self) -> *mut shim::DelayedWorkCtx {
@@ -5171,7 +5165,6 @@ impl Firmware {
                 core::ptr::write_volatile(wp, next_prod.to_le());
                 shim::clean_range(wp.cast::<u8>(), 64);
             }
-            shim::dsb_sy();
         }
         drop(tx);
 
@@ -5225,7 +5218,6 @@ impl Firmware {
         }
         // SAFETY: aligned cache clean.
         unsafe { shim::clean_range(pp_cpu.add(off & !63), 64) };
-        shim::dsb_sy();
     }
 
     /// Install an M5 compute or render `PagePoolDescriptor` row (`cmd::encode_sksm_page_pool_m5`)
@@ -5242,7 +5234,6 @@ impl Firmware {
         }
         // SAFETY: aligned cache clean.
         unsafe { shim::clean_range(pp_cpu.add(off), 64) };
-        shim::dsb_sy();
     }
 
     /// Publish an SKSM command's queues (`owners`) in the QoS table before its work is exposed,
@@ -5592,7 +5583,6 @@ impl Firmware {
             }
             shim::clean_range(pb_cpu.add(off & !63), 64);
         }
-        shim::dsb_sy();
     }
 
     /// Increment the live unaligned `RegionC::POWER_ASSERT_TALLY` (`+0x0e51` G17P / `+0x1c99` M5)
@@ -6091,7 +6081,6 @@ impl Firmware {
                 tx.devctl_prod = n;
                 core::ptr::write_volatile(&raw mut (*ctrl_st).producer, n.to_le());
                 shim::clean_range(ctrl_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
-                shim::dsb_sy();
                 n
             }
         };
@@ -6161,13 +6150,11 @@ impl Firmware {
                 put_u64(slice, 0x04, fl_gen);
                 put_u32(slice, 0x0c, fl_slot);
                 shim::clean_range(rec, core::mem::size_of::<FwDevctlRec>());
-                shim::dsb_sy();
 
                 let n = (prod + 1) & 0xff;
                 tx.devctl_prod = n;
                 core::ptr::write_volatile(&raw mut (*ctrl_st).producer, n.to_le());
                 shim::clean_range(ctrl_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
-                shim::dsb_sy();
                 n
             }
         };
@@ -6679,7 +6666,6 @@ impl Firmware {
                 // SAFETY: `phase_ptr` is within live `priv_cluster`.
                 unsafe { core::ptr::write_volatile(phase_ptr, val.to_le()) };
                 shim::clean_range(phase_ptr.cast::<u8>(), 64);
-                shim::dsb_sy();
             };
 
             /* Step 1: wait for firmware to park at phase 1, within stock's budget (Classic 1 s,
@@ -7412,7 +7398,6 @@ impl Firmware {
             );
         }
         fw_scratch.clean_range(0, CL_PIPE_SCRATCH_BYTES);
-        shim::dsb_sy();
 
         Ok(KBox::new(
             ClassicCompPipe {
@@ -7544,7 +7529,6 @@ impl Firmware {
                 );
             }
             rgraph.clean_all();
-            shim::dsb_sy();
 
             Ok(KBox::new(
                 ClassicRenderPipe {
@@ -8881,7 +8865,6 @@ impl Firmware {
                 }
                 shim::clean_range(globals.add(0x80), 64);
             }
-            shim::dsb_sy();
         }
         if !self.raw_dev.is_null() {
             // SAFETY: `raw_dev` is live for `Firmware` lifetime.

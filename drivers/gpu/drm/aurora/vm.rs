@@ -1961,7 +1961,6 @@ impl Vm {
             core::ptr::write_volatile(p.counter_fw.cpu.cast::<u64>(), sub.to_le());
         }
         p.counter_fw.clean_range(0, 64);
-        shim::dsb_sy();
         Ok(ClassicComputePoolRefs {
             pool_state_gva: C_STATE_GVA,
             page_list_gva: C_LIST_GVA,
@@ -2453,7 +2452,6 @@ impl Vm {
             core::ptr::write_volatile(rp.uma_submitted_fw.cpu.cast::<u64>(), sub.to_le());
         }
         rp.uma_submitted_fw.clean_range(0, 64);
-        shim::dsb_sy();
 
         let sidx = rslot % CLASSIC_RENDER_SLOTS;
         let sl = &rp.slots[sidx];

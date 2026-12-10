@@ -2835,7 +2835,6 @@ impl SksmComputeGraph {
         /* Fresh from the page allocator and seeded: `bind_vm` maps it without a scrub. */
         self.bulk_scrub.fresh();
         self.fw.sync_and_tlbi_fw();
-        shim::dsb_sy();
         Ok(())
     }
 
@@ -2883,7 +2882,6 @@ impl SksmComputeGraph {
             zero_fw_obj(&self.kick_ring);
             zero_fw_obj(&self.descriptors);
         }
-        shim::dsb_sy();
     }
 
     fn bind_vm(&mut self, vm: &Vm) -> Result {
@@ -2916,7 +2914,6 @@ impl SksmComputeGraph {
             pool.install(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
         }
         self.fw.sync_and_tlbi_fw();
-        shim::dsb_sy();
         if self.mapped_asid != vm.asid() {
             /* Clear QueueRecord::unk_38 on owner switch (matches QueueRecord::set_compute_owner). */
             if !self.is_m5 {
@@ -3236,7 +3233,6 @@ impl SksmComputeGraph {
         /* Phase 3: nothing below can fail. */
         pool.install(&g.fw, fl_slot, &g.fl_ctrl, &g.fl_state);
         g.fw.sync_and_tlbi_fw();
-        shim::dsb_sy();
 
         /* Bind hard-IRQ completion stamp pointer & recovery PointerBlock */
         g.fw.register_slot(
@@ -3372,7 +3368,6 @@ impl SksmComputeGraph {
         }
         pool.reinstall_m5(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
         self.fw.sync_and_tlbi_fw();
-        shim::dsb_sy();
         let grown = GrownPool {
             obj,
             blocks: geometry.blocks,
@@ -3397,7 +3392,6 @@ impl SksmComputeGraph {
             .pool()
             .reinstall_m5(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
         self.fw.sync_and_tlbi_fw();
-        shim::dsb_sy();
     }
 
     fn is_drained(&self) -> bool {
@@ -3841,7 +3835,6 @@ impl SksmRenderGraph {
             );
         }
         self.fw.sync_and_tlbi_fw();
-        shim::dsb_sy();
         Ok(())
     }
 
@@ -3925,7 +3918,6 @@ impl SksmRenderGraph {
             );
         }
         self.fw.sync_and_tlbi_fw();
-        shim::dsb_sy();
         let gva = obj.gva;
         if let Some(old) = self.plan_pool.replace(GrownPool {
             obj,
@@ -4242,7 +4234,6 @@ impl SksmRenderGraph {
         }
         zero_fw_obj(&bulk.state_obj);
         zero_fw_obj(&bulk.target_rec);
-        shim::dsb_sy();
         Ok(())
     }
 
@@ -4300,7 +4291,6 @@ impl SksmRenderGraph {
             );
             self.pb_graph.clean_all();
         }
-        shim::dsb_sy();
     }
 
     fn bind_vm(&mut self, vm: &Vm) -> Result {
@@ -4334,7 +4324,6 @@ impl SksmRenderGraph {
             }
         }
         self.fw.sync_and_tlbi_fw();
-        shim::dsb_sy();
 
         if self.mapped_asid != vm.asid() {
             self.needs_reconfig = true;
@@ -4805,7 +4794,6 @@ impl SksmRenderGraph {
             pool.install(&fw, fl_slot, &g.fl_ctrl, &g.fl_state);
         }
         fw.sync_and_tlbi_fw();
-        shim::dsb_sy();
 
         /* Hard-IRQ retirement triggers on fs_qid completion stamp; track TA & FS PointerBlocks */
         fw.register_slot(
@@ -7587,7 +7575,6 @@ impl Queue {
                             }
                             cwork.clean_range(cw_off, 0xc00);
                             cwork.clean_range(cs_off, 0x300);
-                            shim::dsb_sy();
 
                             /* Optional FS -> Compute hardware barrier (waiting on VM FS user_stamp).
                              * G15S requires Hold=1 on all cross-engine barriers; G16G requires Hold=1
@@ -7646,7 +7633,6 @@ impl Queue {
                                     next_head.to_le(),
                                 );
                                 scratch.clean_range(CL_QSTATE_OFF, 0x60);
-                                shim::dsb_sy();
                             }
 
                             self.fw.published_or_lost(
@@ -10859,7 +10845,6 @@ impl Queue {
                         put_u32(ctrl, 0x60, 1); /* reset = 1 */
                         sr.pb_graph.clean_range(control_off, 0x80);
                     }
-                    shim::dsb_sy();
                     sr.pb_token = self.fw.next_pb_token();
                     sr.fl_gen = sr.fl_gen.wrapping_add(1).max(1);
                     sr.wn_next = (sr.wn_next.wrapping_add(64) & !63).max(0x40);
