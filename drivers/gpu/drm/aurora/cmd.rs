@@ -4,7 +4,10 @@
 //! Classic 27.2 (M3/M4) compute and render (TA + Fragment) submissions.
 
 use crate::abi::{put_u16, put_u32, put_u64};
-use kernel::error::{code::EINVAL, Result};
+use kernel::error::{
+    code::{EINVAL, ENOSPC},
+    Result,
+};
 use kernel::uapi;
 
 const COMPACT_USER_BASE: u64 = 0x10_0000_0000;
@@ -2093,6 +2096,117 @@ pub(crate) const fn sksm_pb_page_list_geometry(is_m5: bool) -> (usize, usize, us
     }
 }
 
+/// G17P PB graph: block-table slots (stock `TVB_BLOCK_SLOTS`, `hw/t8140.rs`) and the firmware's
+/// normal maximum in blocks (stock `NORMAL_MAX_BLOCKS`, `g17/fw/buffer.rs`).
+pub(crate) const G17P_PB_BLOCK_SLOTS: usize = 0x0d1a;
+pub(crate) const G17P_PB_NORMAL_BLOCKS: usize = 0x45e;
+/// G17P PB graph: the page list, the inventory control (`total`, `committed` and firmware's
+/// `read` cursor, modulo the block-table slots) and the block table (`first_page`, 0 per slot).
+pub(crate) const G17P_PB_PAGE_LIST: usize = 0x8000;
+pub(crate) const G17P_PB_CONTROL: usize = 0x20000;
+pub(crate) const G17P_PB_BLOCK_TABLE: usize = 0x40000;
+/// 32 KiB pages of one G17P tiler heap block.
+const G17P_PB_BLOCK_PAGES: usize = 4;
+
+#[inline]
+fn get_u32(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+/// What `encode_sksm_pb_growth` wrote: the inventory cursor the caller publishes in the PB
+/// control (`total`, then `committed`) and, for an idle growth, the page count the pair's PB
+/// descriptor is reloaded with.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SksmPbGrowth {
+    pub(crate) total: u32,
+    pub(crate) pages: Option<u32>,
+}
+
+/// Add the tiler heap blocks at `added` to the G17P PB graph `pb` of a heap of `blocks` blocks,
+/// as stock `Manager::prepare_growth` and `commit_growth` do (`g17/buffer.rs:1347-1520`), short of
+/// the control cursors, which the caller publishes. Each block goes into the block table after
+/// the inventory. An `idle` growth (no render in flight on the pair) also rebuilds the page list
+/// from the read cursor over every block in the inventory and sets the state's page count,
+/// producer, consumer and last page; a busy pair's firmware owns those and takes the new blocks
+/// from the inventory. Nothing is written on error: `EINVAL` for cursors outside the block table,
+/// an inventory not wholly committed or a block outside the compact window, `ENOSPC` when the
+/// block table has no room (one slot stays empty, as in stock `Growth::with_capacity`).
+pub(crate) fn encode_sksm_pb_growth(
+    pb: &mut [u8],
+    blocks: usize,
+    added: &[u64],
+    idle: bool,
+) -> Result<SksmPbGrowth> {
+    const SLOTS: usize = G17P_PB_BLOCK_SLOTS;
+    const PAGES: usize = G17P_PB_BLOCK_PAGES;
+    if pb.len() < G17P_PB_BLOCK_TABLE + SLOTS * 8 || added.is_empty() {
+        return Err(EINVAL);
+    }
+    let total = get_u32(pb, G17P_PB_CONTROL) as usize;
+    let committed = get_u32(pb, G17P_PB_CONTROL + 4) as usize;
+    let read = get_u32(pb, G17P_PB_CONTROL + 8) as usize;
+    if total >= SLOTS || committed != total || read >= SLOTS {
+        return Err(EINVAL);
+    }
+    let retained = (total + SLOTS - read) % SLOTS;
+    let available = retained + added.len();
+    let target = blocks + added.len();
+    if available >= SLOTS || target >= SLOTS {
+        return Err(ENOSPC);
+    }
+    /* Every page of a block must have a 32-bit compact page number. */
+    let page = |va: u64| -> Option<u32> {
+        if va < COMPACT_USER_BASE || va % 0x8000 != 0 {
+            return None;
+        }
+        u32::try_from(compact_va(va) / 0x8000)
+            .ok()
+            .filter(|p| p.checked_add(PAGES as u32 - 1).is_some())
+    };
+    if added.iter().any(|&va| page(va).is_none()) {
+        return Err(EINVAL);
+    }
+    let slot_off = |ordinal: usize| G17P_PB_BLOCK_TABLE + ((read + ordinal) % SLOTS) * 8;
+    if idle
+        && (0..retained).any(|o| {
+            get_u32(pb, slot_off(o))
+                .checked_add(PAGES as u32 - 1)
+                .is_none()
+        })
+    {
+        return Err(EINVAL);
+    }
+    for (i, &va) in added.iter().enumerate() {
+        let at = G17P_PB_BLOCK_TABLE + ((total + i) % SLOTS) * 8;
+        put_u32(pb, at, page(va).unwrap_or(0));
+        put_u32(pb, at + 4, 0);
+    }
+    let total = ((total + added.len()) % SLOTS) as u32;
+    if !idle {
+        return Ok(SksmPbGrowth { total, pages: None });
+    }
+    /* The inventory from the read cursor on: the retained blocks, then the added ones. */
+    for ordinal in 0..available {
+        let first = get_u32(pb, slot_off(ordinal));
+        for p in 0..PAGES {
+            put_u32(
+                pb,
+                G17P_PB_PAGE_LIST + (ordinal * PAGES + p) * 4,
+                first + p as u32,
+            );
+        }
+    }
+    let pages = (target * PAGES) as u32;
+    put_u32(pb, 0x34, pages);
+    put_u32(pb, 0x3c, total);
+    put_u32(pb, 0x40, read as u32);
+    put_u32(pb, 0x54, pages - 1);
+    Ok(SksmPbGrowth {
+        total,
+        pages: Some(pages),
+    })
+}
+
 /// (Re)write the PB page list of PB graph `out`: zero it, then list every 32 KiB page of the
 /// TVB blocks at `block_gvas`, as a fresh graph has it.
 pub(crate) fn encode_sksm_pb_page_list(out: &mut [u8], is_m5: bool, block_gvas: &[u64]) {
@@ -2172,8 +2286,20 @@ pub(crate) fn encode_sksm_pb_graph(
         )
     } else {
         (
-            0x8000, 0x10000, 0x20000, 0x28000, 0x38000, 0x40000, 0x48000, 0x20000, 4, 0x0d1a,
-            0x45e, 0x24, 0x20, 4,
+            G17P_PB_PAGE_LIST,
+            0x10000,
+            G17P_PB_CONTROL,
+            0x28000,
+            0x38000,
+            G17P_PB_BLOCK_TABLE,
+            0x48000,
+            0x20000,
+            G17P_PB_BLOCK_PAGES,
+            G17P_PB_BLOCK_SLOTS,
+            G17P_PB_NORMAL_BLOCKS,
+            0x24,
+            0x20,
+            4,
         )
     };
 

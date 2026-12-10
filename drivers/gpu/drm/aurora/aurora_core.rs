@@ -1949,6 +1949,136 @@ mod tests {
     }
 
     #[test]
+    fn test_pb_growth_matches_stock() {
+        use crate::abi::put_u32;
+        use cmd::{
+            G17P_PB_BLOCK_SLOTS as SLOTS, G17P_PB_BLOCK_TABLE as BT, G17P_PB_CONTROL as CTL,
+        };
+        const BYTES: usize = 0x48000;
+        let stride: u64 = 0x28000;
+        let mut blocks: KVec<u64> = KVec::with_capacity(112, GFP_KERNEL).unwrap();
+        for i in 0..48u64 {
+            blocks
+                .push(0x10_02e0_0000 + i * stride, GFP_KERNEL)
+                .unwrap();
+        }
+        for i in 0..64u64 {
+            blocks
+                .push(0x10_4200_8000 + i * stride, GFP_KERNEL)
+                .unwrap();
+        }
+        let graph = |n: usize| {
+            let mut out: KVVec<u8> = KVVec::with_capacity(BYTES, GFP_KERNEL).unwrap();
+            out.resize(BYTES, 0, GFP_KERNEL).unwrap();
+            cmd::encode_sksm_pb_graph(
+                &mut out,
+                false,
+                0xffff_fe00_0010_0000,
+                0x10_0200_0000,
+                0x10_0202_0000,
+                0xffff_fe00_0020_0000,
+                &blocks[..n],
+                0x10_0204_0000,
+                0x10_0206_0000,
+                3,
+            );
+            out
+        };
+        let rd =
+            |b: &[u8], off: usize| u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]);
+        let fresh = graph(112);
+
+        /* An idle growth of a fresh heap leaves the graph a fresh one of the grown size. */
+        let mut g = graph(48);
+        let r = cmd::encode_sksm_pb_growth(&mut g, 48, &blocks[48..], true).unwrap();
+        assert_eq!(
+            r,
+            cmd::SksmPbGrowth {
+                total: 112,
+                pages: Some(448)
+            }
+        );
+        put_u32(&mut g, CTL, r.total);
+        put_u32(&mut g, CTL + 4, r.total);
+        assert!(g[..] == fresh[..]);
+
+        /* A busy pair's growth only fills the block table after the inventory. */
+        let mut g = graph(48);
+        put_u32(&mut g, CTL + 8, 5);
+        let mut before = graph(48);
+        put_u32(&mut before, CTL + 8, 5);
+        let r = cmd::encode_sksm_pb_growth(&mut g, 48, &blocks[48..], false).unwrap();
+        assert_eq!(
+            r,
+            cmd::SksmPbGrowth {
+                total: 112,
+                pages: None
+            }
+        );
+        assert!(g[..BT + 48 * 8] == before[..BT + 48 * 8]);
+        assert!(g[BT + 48 * 8..BT + 112 * 8] == fresh[BT + 48 * 8..BT + 112 * 8]);
+        assert!(g[BT + 112 * 8..] == before[BT + 112 * 8..]);
+
+        /* Around the end of the block table: the inventory runs from the read cursor, the new
+         * blocks wrap to slot 0, and the page list starts at the oldest retained block. */
+        let mut g = graph(48);
+        for slot in 0xcd0..0xd10usize {
+            put_u32(&mut g, BT + slot * 8, 0x10 * slot as u32);
+        }
+        put_u32(&mut g, CTL, 0xd10);
+        put_u32(&mut g, CTL + 4, 0xd10);
+        put_u32(&mut g, CTL + 8, 0xcd0);
+        let r = cmd::encode_sksm_pb_growth(&mut g, 64, &blocks[48..], true).unwrap();
+        assert_eq!(
+            r,
+            cmd::SksmPbGrowth {
+                total: 0x36,
+                pages: Some(512)
+            }
+        );
+        let first_new = rd(&fresh, BT + 48 * 8);
+        assert_eq!(rd(&g, BT + 0xd19 * 8), first_new + 9 * 5);
+        assert_eq!(rd(&g, BT), first_new + 10 * 5);
+        assert_eq!(rd(&g, 0x8000), 0xcd00);
+        assert_eq!(rd(&g, 0x8000 + 63 * 16 + 12), 0x10 * 0xd0f + 3);
+        assert_eq!(rd(&g, 0x8000 + 64 * 16), first_new);
+        assert_eq!(rd(&g, 0x8000 + 127 * 16 + 12), first_new + 63 * 5 + 3);
+        assert_eq!(
+            [rd(&g, 0x34), rd(&g, 0x3c), rd(&g, 0x40), rd(&g, 0x54)],
+            [512, 0x36, 0xcd0, 511]
+        );
+
+        /* Refused without a byte written: a full block table (one slot stays empty), cursors
+         * firmware would not leave, blocks outside the compact window or off its 32 KiB page. */
+        let mut cases: [(u32, u32, u32, u64, Error); 6] = [
+            (0xd00, 0xd00, 0, 0, ENOSPC),
+            (48, 47, 0, 0, EINVAL),
+            (SLOTS as u32, SLOTS as u32, 0, 0, EINVAL),
+            (48, 48, SLOTS as u32, 0, EINVAL),
+            (48, 48, 0, 0x4000, EINVAL),
+            (48, 48, 0, 0, EINVAL),
+        ];
+        cases[5].3 = 0x0f_ffff_8000u64.wrapping_sub(blocks[48]);
+        for (total, committed, read, skew, err) in cases {
+            let mut g = graph(48);
+            put_u32(&mut g, CTL, total);
+            put_u32(&mut g, CTL + 4, committed);
+            put_u32(&mut g, CTL + 8, read);
+            let mut want = graph(48);
+            want[..].copy_from_slice(&g);
+            let mut added = [0u64; 64];
+            for (a, &b) in added.iter_mut().zip(blocks[48..].iter()) {
+                *a = b.wrapping_add(skew);
+            }
+            assert_eq!(
+                cmd::encode_sksm_pb_growth(&mut g, 48, &added, true),
+                Err(err)
+            );
+            assert!(g[..] == want[..]);
+        }
+    }
+
+    #[test]
     fn test_pb_page_list_reseed() {
         for is_m5 in [false, true] {
             let total: usize = if is_m5 { 0xc000 } else { 0x48000 };
@@ -3416,18 +3546,32 @@ mod tests {
         let base = target_arena_start(true);
         let mut a = TargetArena::new(base, base + 0x10_0000);
         assert_eq!(a.bytes(), 0x10_0000);
-        let x = a.alloc(0x1_0000).unwrap();
-        let y = a.alloc(0x2_0000).unwrap();
-        let z = a.alloc(0x1_0000).unwrap();
+        let pg = chip::PAGE_SIZE as u64;
+        let x = a.alloc(0x1_0000, pg).unwrap();
+        let y = a.alloc(0x2_0000, pg).unwrap();
+        let z = a.alloc(0x1_0000, pg).unwrap();
         assert_eq!((x, y, z), (base, base + 0x1_0000, base + 0x3_0000));
-        assert_eq!(a.alloc(0x10_0000), Err(ENOMEM));
-        assert_eq!(a.alloc(0x3000), Err(EINVAL));
+        assert_eq!(a.alloc(0x10_0000, pg), Err(ENOMEM));
+        assert_eq!(a.alloc(0x3000, pg), Err(EINVAL));
         a.free(y);
         assert_eq!(a.largest_free(), 0xc_0000);
-        assert_eq!(a.alloc(0x8000), Ok(base + 0x1_0000));
-        assert_eq!(a.alloc(0x2_0000), Ok(base + 0x4_0000));
-        assert_eq!(a.alloc(0x1_8000), Ok(base + 0x1_8000));
+        assert_eq!(a.alloc(0x8000, pg), Ok(base + 0x1_0000));
+        assert_eq!(a.alloc(0x2_0000, pg), Ok(base + 0x4_0000));
+        assert_eq!(a.alloc(0x1_8000, pg), Ok(base + 0x1_8000));
         for r in [x, z, base + 0x1_0000, base + 0x4_0000, base + 0x1_8000] {
+            a.free(r);
+        }
+        assert_eq!(a.largest_free(), 0x10_0000);
+        /* Aligned ranges (tiler heap extensions sit on the 32 KiB compact page) skip what an
+         * unaligned start would take, and leave it to the next fit. */
+        let p = a.alloc(pg, pg).unwrap();
+        let q = a.alloc(0x2_8000, 0x8000).unwrap();
+        assert_eq!((p, q), (base, base + 0x8000));
+        assert_eq!(a.alloc(pg, pg), Ok(base + pg));
+        assert_eq!(a.alloc(pg, 3 * pg), Err(EINVAL));
+        assert_eq!(a.alloc(pg, pg / 2), Err(EINVAL));
+        assert_eq!(a.alloc(pg, 0x20_0000), Err(ENOMEM));
+        for r in [p, q, base + pg] {
             a.free(r);
         }
         assert_eq!(a.largest_free(), 0x10_0000);

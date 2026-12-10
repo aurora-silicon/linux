@@ -5901,10 +5901,11 @@ impl Firmware {
         Ok((id, pool.graphs.take(id as usize)))
     }
 
-    /// Reserve `bytes` of GPU VA in the grown-target arena for a render graph's records or TPC
-    /// object (`ENOMEM` when no free range holds them).
-    pub(crate) fn alloc_target_va(&self, bytes: u64) -> Result<u64> {
-        self.sksm_target_arena.lock().alloc(bytes)
+    /// Reserve `bytes` of GPU VA aligned to `align` in the grown-target arena for a render
+    /// graph's records, TPC object or tiler heap extension (`ENOMEM` when no free range holds
+    /// them).
+    pub(crate) fn alloc_target_va(&self, bytes: u64, align: u64) -> Result<u64> {
+        self.sksm_target_arena.lock().alloc(bytes, align)
     }
 
     /// Give back the grown-target arena range at `gva`.

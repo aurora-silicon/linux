@@ -5,6 +5,7 @@
 //! management, and direct Classic 27.2 / SKSM hardware dispatch.
 
 use core::sync::atomic::Ordering;
+use kernel::alloc::kvec::PushError;
 use kernel::bindings;
 use kernel::device::{Bound, Device};
 use kernel::dma_fence::{Fence, FenceChain, RawDmaFence};
@@ -13,7 +14,7 @@ use kernel::drm::syncobj::SyncObj;
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
 use kernel::sync::{new_mutex, Arc, Mutex};
-use kernel::time::{delay::fsleep, Delta};
+use kernel::time::{delay::fsleep, Delta, Instant, Monotonic};
 use kernel::uapi;
 
 use crate::abi::{put_u32, put_u64};
@@ -687,6 +688,31 @@ const _: () = assert!(
 );
 /* One layout slot per render graph (`SksmRenderLayout::new` takes the pair index modulo 32). */
 const _: () = assert!(crate::fw::SKSM_RENDER_GRAPH_SLOTS == 32);
+
+/// A18 Pro: the blocks the tiler heap of a render with mesh shading holds before it runs, the
+/// firmware's normal maximum (stock `Manager::mesh_floor`, `g17/buffer.rs:1024-1031`, the size
+/// automatic growth reaches). A mesh workgroup whose output is in flight when the heap runs out
+/// loses part of it, and the tile-count estimate does not see mesh output.
+const G17P_MESH_TVB_BLOCKS: usize = cmd::G17P_PB_NORMAL_BLOCKS;
+/// Blocks of one tiler heap extension at most (stock `EXTENSION_BLOCKS`, `g17/buffer.rs:441`).
+const TVB_EXTENSION_BLOCKS: usize = 64;
+/// How long a refused or short busy growth waits before the next (stock `SHRINK_PERIOD_NS`).
+const TVB_GROWTH_RETRY: Delta = Delta::from_secs(1);
+
+/// Tiler heap extensions mapped in `vm` and not yet in their graph: each leaves `vm` before it
+/// is freed.
+struct PendingExtensions<'a> {
+    vm: &'a Vm,
+    exts: KVec<GrownObj>,
+}
+
+impl Drop for PendingExtensions<'_> {
+    fn drop(&mut self) {
+        for ext in self.exts.iter() {
+            self.vm.unmap_internal_ranges(&[(ext.gva, ext.bytes)]);
+        }
+    }
+}
 
 /// GPU VA layout of the SKSM render graph of one `(TA, FS)` QID pair: where each object of
 /// `SKSM_RENDER_MAPS` sits and how large it is.
@@ -2177,6 +2203,13 @@ pub(crate) struct SksmRenderGraph {
     tvb_blocks: usize,
     tvb_blk_bytes: usize,
     tvb_stride: u64,
+    /// G17P: tiler heap extensions past the bulk's blocks (`grow_tvb`), mapped only in the VM the
+    /// graph is bound to; `unbind_vm` frees them. `tvb_grown` counts their blocks.
+    tvb_growth: KVec<GrownObj>,
+    tvb_grown: usize,
+    /// G17P: when a busy growth was last refused or stopped short; the next waits
+    /// `TVB_GROWTH_RETRY` from then.
+    tvb_deferred: Option<Instant<Monotonic>>,
     state_gva: u64,
     target_rec_gva: u64,
     target_bytes: usize,
@@ -2448,12 +2481,18 @@ impl SksmRenderGraph {
         );
     }
 
-    /// Remove every mapping of this graph from `vm` (one TLBI), and free its grown target
-    /// objects, which only `vm` maps: the graph leaves `vm` only once no render may use them.
-    /// Never allocates.
+    /// Remove every mapping of this graph from `vm`, and free its grown target objects and tiler
+    /// heap extensions, which only `vm` maps: the graph leaves `vm` only once no render may use
+    /// them. The next `bind_vm` re-encodes the PB graph for the bulk's blocks alone. Never
+    /// allocates.
     pub(crate) fn unbind_vm(&mut self, vm: &Vm) {
         vm.unmap_internal_ranges(&self.client_ranges());
         self.targets.release(vm);
+        for ext in self.tvb_growth.iter() {
+            vm.unmap_internal_ranges(&[(ext.gva, ext.bytes)]);
+        }
+        self.tvb_growth.clear();
+        self.tvb_grown = 0;
         if self.mapped_vm_id == vm.id {
             self.mapped_vm_id = 0;
         }
@@ -2507,6 +2546,148 @@ impl SksmRenderGraph {
             Some(self.last_target_stamp)
         };
         self.targets.ensure(ddev, &self.fw, vm, layout, busy)
+    }
+
+    /// G17P: grow the tiler heap to `required` blocks ahead of a render with mesh shading, as
+    /// stock does (`host_growth_target`, `g17/queue/render.rs:2441-2490`, applied in
+    /// `g17/runtime/render/prepare.rs:925-990`): extensions of `TVB_EXTENSION_BLOCKS` blocks go
+    /// into the PB graph's inventory (`cmd::encode_sksm_pb_growth`).
+    ///
+    /// With no render in flight on the pair the page list, PB state and descriptor are rebuilt
+    /// for the grown heap, and a heap that cannot reach `required` (out of memory or of
+    /// grown-target VA) fails the render with that error. A busy pair only appends blocks to the
+    /// inventory, which its firmware takes from as it needs them, and only while that keeps the
+    /// device's memory more than an eighth below its limit (stock `busy_target`,
+    /// `busy_growth_admitted`); whatever stops a busy growth, the pair keeps the heap it has,
+    /// the render goes on, and the growth is not tried again for a second (`defer_growth`,
+    /// `prepare.rs:993-1000`). Runs in the KICK pre-check with `ensure_targets`.
+    fn grow_tvb(
+        &mut self,
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        vm: &Vm,
+        required: usize,
+    ) -> Result {
+        let blocks = self.tvb_blocks + self.tvb_grown;
+        if blocks >= required {
+            return Ok(());
+        }
+        let want = required - blocks;
+        let idle = self.is_drained();
+        let now = Instant::<Monotonic>::now();
+        if !idle {
+            if self
+                .tvb_deferred
+                .is_some_and(|t| now - t < TVB_GROWTH_RETRY)
+            {
+                return Ok(());
+            }
+            let bytes = (want * self.tvb_blk_bytes) as u64;
+            let admitted = ddev.registration_data_with(|reg| {
+                let limit = reg.topo.memory_limit;
+                let used = reg.mem_bytes.load(Ordering::Relaxed).max(0) as u64;
+                used.saturating_add(bytes) <= limit - limit / 8
+            });
+            if !admitted {
+                self.tvb_deferred = Some(now);
+                return Ok(());
+            }
+        }
+        let grown = self.append_tvb(ddev, vm, blocks, want, idle);
+        if !matches!(grown, Ok(true)) {
+            self.tvb_deferred = Some(now);
+        }
+        match grown {
+            Err(_) if !idle => Ok(()),
+            grown => grown.map(|_| ()),
+        }
+    }
+
+    /// Allocate up to `want` blocks for a heap of `blocks` blocks and add them to the PB graph
+    /// (`grow_tvb`). Whether the heap got all of them: an `idle` growth that stops short (out of
+    /// memory or of arena VA) fails with that error, a busy one keeps the whole extensions made.
+    fn append_tvb(
+        &mut self,
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        vm: &Vm,
+        blocks: usize,
+        want: usize,
+        idle: bool,
+    ) -> Result<bool> {
+        let count = want.div_ceil(TVB_EXTENSION_BLOCKS);
+        self.tvb_growth.reserve(count, GFP_KERNEL)?;
+        let mut made = PendingExtensions {
+            vm,
+            exts: KVec::with_capacity(count, GFP_KERNEL)?,
+        };
+        let mut added = KVec::with_capacity(want, GFP_KERNEL)?;
+        while added.len() < want {
+            let n = (want - added.len()).min(TVB_EXTENSION_BLOCKS);
+            let ext = match GrownObj::new_blocks(
+                ddev,
+                &self.fw,
+                vm,
+                n,
+                self.tvb_blk_bytes,
+                self.tvb_stride,
+            ) {
+                Ok(ext) => ext,
+                /* Out of memory or of arena VA: keep the whole extensions made so far. */
+                Err(e) if (e == ENOMEM || e == ENOSPC) && !idle => break,
+                Err(e) => return Err(e),
+            };
+            let gva = ext.gva;
+            if let Err(PushError(ext)) = made.exts.push_within_capacity(ext) {
+                /* Unreachable: `count` extensions at most. */
+                vm.unmap_internal_ranges(&[(ext.gva, ext.bytes)]);
+                return Err(ENOMEM);
+            }
+            for i in 0..n as u64 {
+                added
+                    .push_within_capacity(gva + i * self.tvb_stride)
+                    .map_err(|_| ENOMEM)?;
+            }
+        }
+        if added.is_empty() {
+            return Ok(false);
+        }
+
+        let size = self.pb_graph.size;
+        // SAFETY: `pb_graph` is the G17P PB graph `create` encoded, `size` bytes; this queue holds
+        // the pair. The block table and control are read as firmware last wrote them.
+        let pb = unsafe {
+            shim::flush_inval_range(self.pb_graph.cpu.add(cmd::G17P_PB_CONTROL), 64);
+            shim::flush_inval_range(
+                self.pb_graph.cpu.add(cmd::G17P_PB_BLOCK_TABLE),
+                cmd::G17P_PB_BLOCK_SLOTS * 8,
+            );
+            core::slice::from_raw_parts_mut(self.pb_graph.cpu, size)
+        };
+        let grown = cmd::encode_sksm_pb_growth(pb, blocks, &added, idle)?;
+        self.pb_graph
+            .clean_range(cmd::G17P_PB_BLOCK_TABLE, cmd::G17P_PB_BLOCK_SLOTS * 8);
+        if grown.pages.is_some() {
+            self.pb_graph.clean_range(0, 0xc0);
+            self.pb_graph
+                .clean_range(cmd::G17P_PB_PAGE_LIST, self.pb_page_bytes as usize);
+        }
+        /* The blocks are in the table before the inventory names them: `total`, then
+         * `committed`. */
+        put_u32(pb, cmd::G17P_PB_CONTROL, grown.total);
+        self.pb_graph.clean_range(cmd::G17P_PB_CONTROL, 64);
+        put_u32(pb, cmd::G17P_PB_CONTROL + 4, grown.total);
+        self.pb_graph.clean_range(cmd::G17P_PB_CONTROL, 64);
+        if let Some(pages) = grown.pages {
+            self.fw
+                .sksm_install_pb_desc(self.pb_slot, self.pb_page_list_client, pages);
+        }
+        for ext in core::mem::take(&mut made.exts) {
+            if let Err(PushError(ext)) = self.tvb_growth.push_within_capacity(ext) {
+                /* Unreachable: reserved above. The PB graph names its blocks now. */
+                core::mem::forget(ext);
+            }
+        }
+        self.tvb_grown += added.len();
+        Ok(added.len() == want)
     }
 
     /// GPU VA and kernel address of the records object renders use: a grown one, or `bulk`'s.
@@ -2948,6 +3129,9 @@ impl SksmRenderGraph {
                 tvb_blocks,
                 tvb_blk_bytes,
                 tvb_stride,
+                tvb_growth: KVec::new(),
+                tvb_grown: 0,
+                tvb_deferred: None,
                 state_gva,
                 target_rec_gva,
                 target_bytes,
@@ -4201,6 +4385,13 @@ impl Queue {
                                 },
                             );
                             return Err(r.err);
+                        }
+                        if !self.spec.is_m5_family()
+                            && cmd.render.render_flags
+                                & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT
+                                != 0
+                        {
+                            sr.grow_tvb(ddev, &self.vm, G17P_MESH_TVB_BLOCKS)?;
                         }
                         render_layout = Some(layout);
                     }

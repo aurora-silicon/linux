@@ -226,22 +226,26 @@ impl TargetArena {
         self.end - self.start
     }
 
-    /// Reserve `bytes` (a whole number of pages) at the lowest address that has room. `ENOMEM`
-    /// when no free range is large enough.
-    pub(crate) fn alloc(&mut self, bytes: u64) -> Result<u64> {
-        if bytes == 0 || bytes % PAGE_SIZE as u64 != 0 {
+    /// Reserve `bytes` (a whole number of pages) at the lowest address aligned to `align` (a
+    /// power of two, at least a page) that has room. `ENOMEM` when no free range is large enough.
+    pub(crate) fn alloc(&mut self, bytes: u64, align: u64) -> Result<u64> {
+        if bytes == 0
+            || bytes % PAGE_SIZE as u64 != 0
+            || !align.is_power_of_two()
+            || align < PAGE_SIZE as u64
+        {
             return Err(EINVAL);
         }
-        let mut at = self.start;
+        let mut at = align_up(self.start, align);
         let mut idx = self.used.len();
         for (i, &(s, e)) in self.used.iter().enumerate() {
-            if s - at >= bytes {
+            if s >= at && s - at >= bytes {
                 idx = i;
                 break;
             }
-            at = e;
+            at = align_up(e, align);
         }
-        if idx == self.used.len() && self.end - at < bytes {
+        if idx == self.used.len() && (at > self.end || self.end - at < bytes) {
             return Err(ENOMEM);
         }
         self.used.reserve(1, GFP_KERNEL)?;
@@ -338,9 +342,10 @@ pub(crate) const fn stamp_passed(current: u32, target: u32) -> bool {
     current.wrapping_sub(target) < 0x8000_0000
 }
 
-/// A grown records or TPC object (or an M5 compute pool grown for a plan): a GEM BO mapped
-/// read-write at `gva` in the owning client's VM and in the firmware's lower table, and charged
-/// to the device memory budget. Dropping it removes the lower-table mapping and, for VA from the
+/// A grown records or TPC object (or an M5 compute pool grown for a plan, or a G17P tiler heap
+/// extension): a GEM BO mapped read-write at `gva` in the owning client's VM and in the
+/// firmware's lower table, and charged to the device memory budget. `bytes` is the GPU VA it
+/// spans. Dropping it removes the lower-table mapping and, for VA from the
 /// grown-target arena, gives the VA back, then frees the BO and the charge; its owner removes
 /// the client mapping first.
 pub(crate) struct GrownObj {
@@ -365,7 +370,23 @@ impl GrownObj {
         bytes: u64,
         cpu: bool,
     ) -> Result<Self> {
-        Self::alloc(ddev, fw, vm, None, bytes, cpu)
+        Self::alloc(ddev, fw, vm, None, bytes, cpu, None)
+    }
+
+    /// A G17P tiler heap extension: `blocks` blocks of `blk` bytes, one every `stride` bytes of
+    /// GPU VA from the grown-target arena, on the 32 KiB compact page, as a render graph places
+    /// its own heap blocks (stock `Tvb::map_block`, `g17/buffer.rs:491-519`). The VA after each
+    /// block stays unmapped, as its guard.
+    pub(crate) fn new_blocks(
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        fw: &Arc<Firmware>,
+        vm: &Vm,
+        blocks: usize,
+        blk: usize,
+        stride: u64,
+    ) -> Result<Self> {
+        let bytes = blocks.checked_mul(blk).ok_or(ENOMEM)? as u64;
+        Self::alloc(ddev, fw, vm, None, bytes, false, Some((blk, stride)))
     }
 
     /// As `new`, at `gva`, a range its caller owns.
@@ -376,9 +397,11 @@ impl GrownObj {
         gva: u64,
         bytes: u64,
     ) -> Result<Self> {
-        Self::alloc(ddev, fw, vm, Some(gva), bytes, false)
+        Self::alloc(ddev, fw, vm, Some(gva), bytes, false, None)
     }
 
+    /// `bytes` of backing at `at` or from the arena; with `blocks`, as blocks of `blk` bytes one
+    /// every `stride` bytes of VA.
     fn alloc(
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         fw: &Arc<Firmware>,
@@ -386,7 +409,24 @@ impl GrownObj {
         at: Option<u64>,
         bytes: u64,
         cpu: bool,
+        blocks: Option<(usize, u64)>,
     ) -> Result<Self> {
+        let (span, align) = match blocks {
+            Some((blk, stride)) => {
+                if blk == 0
+                    || blk % PAGE_SIZE != 0
+                    || blk as u64 > stride
+                    || bytes % blk as u64 != 0
+                {
+                    return Err(EINVAL);
+                }
+                (
+                    (bytes / blk as u64).checked_mul(stride).ok_or(ENOMEM)?,
+                    0x8000,
+                )
+            }
+            None => (bytes, PAGE_SIZE as u64),
+        };
         let size = usize::try_from(bytes).map_err(|_| ENOMEM)?;
         let charge = ddev.registration_data_with(|reg| {
             gem::MemReservation::try_reserve(&reg.mem_bytes, bytes, reg.topo.memory_limit)
@@ -404,22 +444,30 @@ impl GrownObj {
         let pages = gem::bo_dma_pages(&bo, bound_dev, 0, bytes, false)?;
         let gva = match at {
             Some(gva) => gva,
-            None => fw.alloc_target_va(bytes)?,
+            None => fw.alloc_target_va(span, align)?,
         };
         let obj = Self {
             fw: fw.clone(),
             gva,
-            bytes,
+            bytes: span,
             arena: at.is_none(),
             vmap,
             bo,
             _charge: charge,
         };
-        if let Err(e) = vm
-            .map_internal_pages(gva, &pages)
-            .and_then(|()| fw.map_lower_pages(gva, &pages))
-        {
-            vm.unmap_internal_ranges(&[(gva, bytes)]);
+        let map = |va: u64, pages: &[u64]| {
+            vm.map_internal_pages(va, pages)
+                .and_then(|()| fw.map_lower_pages(va, pages))
+        };
+        let mapped = match blocks {
+            None => map(gva, &pages),
+            Some((blk, stride)) => pages
+                .chunks(blk / PAGE_SIZE)
+                .zip((0u64..).map(|i| gva + i * stride))
+                .try_for_each(|(pages, va)| map(va, pages)),
+        };
+        if let Err(e) = mapped {
+            vm.unmap_internal_ranges(&[(gva, span)]);
             return Err(e);
         }
         fw.sync_and_tlbi_fw();
