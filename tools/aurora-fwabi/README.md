@@ -183,6 +183,11 @@ that must fail.
   record, FwUtil tunables and auxiliary operating-point table shape of the M1/M2 27.2 driver
   against `drivers/gpu/drm/asahi/gpu-g14-queues.json` (the macOS 27.2 driver and firmware).
 
+- `gpu-g14-values-check.py`: single words the M1/M2 27.2 driver writes (two compute-command
+  words, two power-policy words, the growth reply, the scene's user buffer) against
+  `drivers/gpu/drm/asahi/gpu-g14-values.json`, and the constants that name a 13.5 struct's
+  size or offset against the layout `gpu-ver-layout-check.py` proves.
+
 - `gpu-image-check.py`: `drivers/gpu/drm/asahi/gpu-fw-images.json` (per
   firmware build, GPU image, role and silicon revision member, the loaded
   segments of the firmware image: offset from the first segment and size,
