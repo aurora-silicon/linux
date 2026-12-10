@@ -299,64 +299,114 @@ mod tests {
 
     #[test]
     fn test_vm_mapping_trim_and_split() {
-        let mut maps: KVVec<vm::VmMapping> = KVVec::new();
-        let mut dropped: KVVec<vm::VmMapping> = KVVec::new();
-        /* Callers reserve room for splits and removals; clearing itself never allocates. */
-        maps.reserve(8, GFP_KERNEL).unwrap();
-        dropped.reserve(8, GFP_KERNEL).unwrap();
+        const PG: u64 = 0x4000;
         let rw = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ
             | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE;
-        maps.push(
-            vm::VmMapping {
-                va: 0x10000,
-                size: 0x40000,
-                bo_offset: 0,
-                prot: rw,
-                single_page: false,
-                _bo: None,
-            },
-            GFP_KERNEL,
-        )
-        .unwrap();
-        maps.push(
-            vm::VmMapping {
-                va: 0x60000,
-                size: 0x20000,
-                bo_offset: 0,
-                prot: rw,
-                single_page: false,
-                _bo: None,
-            },
-            GFP_KERNEL,
-        )
-        .unwrap();
-        /* Non-overlapping probe returns false */
-        assert!(!vm::Vm::clear_overlapping_mappings(
-            &mut maps,
-            &mut dropped,
-            0x90000,
-            0x10000
-        ));
-        assert!(dropped.is_empty());
-        /* Punch a middle hole [0x20000..0x30000) -> splits first mapping into two */
-        assert!(vm::Vm::clear_overlapping_mappings(
-            &mut maps,
-            &mut dropped,
-            0x20000,
-            0x10000
-        ));
-        assert_eq!(maps.len(), 3);
-        /* Trim right side of second mapping and fully cover right tail of first */
-        assert!(vm::Vm::clear_overlapping_mappings(
-            &mut maps,
-            &mut dropped,
-            0x30000,
-            0x40000
-        ));
-        assert_eq!(maps.len(), 2);
-        assert_eq!(dropped.len(), 1);
-        assert!(maps.iter().any(|m| m.va == 0x10000 && m.size == 0x10000));
-        assert!(maps.iter().any(|m| m.va == 0x70000 && m.size == 0x10000));
+        let mk = |size: u64, bo_offset: u64, single_page: bool| vm::VmMapping {
+            size,
+            bo_offset,
+            prot: rw,
+            single_page,
+            _bo: None,
+        };
+        let mut maps = vm::Mappings::new();
+        let mut dead: KVVec<kernel::sync::aref::ARef<gem::AuroraBo>> = KVVec::new();
+        /* Callers reserve the nodes; clearing and inserting never allocate. */
+        maps.reserve(8, GFP_KERNEL).unwrap();
+        maps.insert(4 * PG, mk(16 * PG, 0, false));
+        maps.insert(24 * PG, mk(8 * PG, 0, false));
+        let span = |m: Option<(u64, &vm::VmMapping)>| m.map(|(s, m)| (s, m.size, m.bo_offset));
+        assert_eq!(span(maps.find(4 * PG)), Some((4 * PG, 16 * PG, 0)));
+        assert_eq!(span(maps.find(20 * PG - 8)), Some((4 * PG, 16 * PG, 0)));
+        assert!(maps.find(20 * PG).is_none());
+        assert!(maps.find(4 * PG - 8).is_none());
+        assert!(maps.find(32 * PG).is_none());
+        /* A range overlapping nothing changes nothing. */
+        assert_eq!(maps.count_overlapping(36 * PG, 4 * PG), 0);
+        assert!(!maps.clear(36 * PG, 4 * PG, &mut dead));
+        /* A hole in the middle splits the first mapping; the right part keeps its BO offset. */
+        assert_eq!(maps.count_overlapping(8 * PG, 4 * PG), 1);
+        assert!(maps.clear(8 * PG, 4 * PG, &mut dead));
+        assert_eq!(span(maps.find(4 * PG)), Some((4 * PG, 4 * PG, 0)));
+        assert_eq!(span(maps.find(12 * PG)), Some((12 * PG, 8 * PG, 8 * PG)));
+        /* Remove one mapping whole and trim the front of the next one. */
+        assert_eq!(maps.count_overlapping(12 * PG, 16 * PG), 2);
+        assert!(maps.clear(12 * PG, 16 * PG, &mut dead));
+        assert!(maps.find(12 * PG).is_none());
+        assert_eq!(span(maps.find(28 * PG)), Some((28 * PG, 4 * PG, 4 * PG)));
+        /* Trim the back of the first mapping. */
+        assert!(maps.clear(6 * PG, 2 * PG, &mut dead));
+        assert_eq!(span(maps.find(4 * PG)), Some((4 * PG, 2 * PG, 0)));
+        /* A single-page mapping keeps its one page in every part. */
+        maps.insert(40 * PG, mk(8 * PG, 3 * PG, true));
+        assert!(maps.clear(42 * PG, PG, &mut dead));
+        assert_eq!(span(maps.find(43 * PG)), Some((43 * PG, 5 * PG, 3 * PG)));
+        assert!(maps.clear(0, 64 * PG, &mut dead));
+        assert!(maps.is_empty());
+        /* None of these mappings held a BO. */
+        assert!(dead.is_empty());
+    }
+
+    #[test]
+    fn test_vm_mappings_match_page_model() {
+        const PG: u64 = 0x4000;
+        const PAGES: usize = 96;
+        /* Per page: the id of the mapping that holds it and its offset in the mapping's BO. */
+        let mut model = [None::<(u32, u64)>; PAGES];
+        let mut maps = vm::Mappings::new();
+        let mut dead: KVVec<kernel::sync::aref::ARef<gem::AuroraBo>> = KVVec::new();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rand = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for id in 1..=3000u32 {
+            let first = rand(PAGES as u64);
+            let len = 1 + rand((PAGES as u64 - first).min(24));
+            let (va, size) = (first * PG, len * PG);
+            let removable = maps.count_overlapping(va, size);
+            let covered = (first..first + len).any(|p| model[p as usize].is_some());
+            let overlaps = removable != 0;
+            assert_eq!(overlaps, covered);
+            dead.reserve(removable + 2, GFP_KERNEL).unwrap();
+            maps.reserve(2, GFP_KERNEL).unwrap();
+            assert_eq!(maps.clear(va, size, &mut dead), covered);
+            for p in first..first + len {
+                model[p as usize] = None;
+            }
+            if rand(3) != 0 {
+                let bo_offset = rand(64) * PG;
+                maps.insert(
+                    va,
+                    vm::VmMapping {
+                        size,
+                        bo_offset,
+                        prot: id,
+                        single_page: false,
+                        _bo: None,
+                    },
+                );
+                for p in first..first + len {
+                    model[p as usize] = Some((id, bo_offset + (p - first) * PG));
+                }
+            }
+            maps.trim();
+        }
+        for (p, want) in model.iter().enumerate() {
+            let va = p as u64 * PG;
+            let got = maps
+                .find(va + 8)
+                .map(|(s, m)| (m.prot, m.bo_offset + (va - s)));
+            assert_eq!(got, *want);
+        }
+        /* Mappings never overlap, and come in VA order. */
+        let mut end = 0u64;
+        for (s, m) in maps.iter() {
+            assert!(s >= end && m.size != 0);
+            end = s + m.size;
+        }
     }
 
     #[test]

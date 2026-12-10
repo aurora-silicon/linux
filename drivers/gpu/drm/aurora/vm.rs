@@ -15,6 +15,7 @@ use kernel::device::{Bound, Device};
 use kernel::dma_fence::{Fence, RawDmaFence};
 use kernel::drm::gem::{BaseObject, IntoGEMObject};
 use kernel::prelude::*;
+use kernel::rbtree::{RBTree, RBTreeNodeReservation};
 use kernel::sync::aref::ARef;
 use kernel::sync::{new_mutex, new_spinlock, Arc, Mutex, MutexGuard, SpinLock};
 use kernel::time::{Delta, Instant, Monotonic};
@@ -288,13 +289,213 @@ struct VmClassicComputeState {
     aux_fw: FwObj,
 }
 
+/// A user mapping of `size` bytes at the VA `Mappings` keys it by.
 pub(crate) struct VmMapping {
-    pub(crate) va: u64,
     pub(crate) size: u64,
     pub(crate) bo_offset: u64,
     pub(crate) prot: u32,
     pub(crate) single_page: bool,
     pub(crate) _bo: Option<ARef<AuroraBo>>,
+}
+
+impl VmMapping {
+    /// The part of this mapping (which starts at `start`) from `at` on, holding its own BO
+    /// reference.
+    fn tail_from(&self, start: u64, end: u64, at: u64) -> Self {
+        Self {
+            size: end - at,
+            bo_offset: if self.single_page {
+                self.bo_offset
+            } else {
+                self.bo_offset.saturating_add(at - start)
+            },
+            prot: self.prot,
+            single_page: self.single_page,
+            _bo: self._bo.clone(),
+        }
+    }
+}
+
+type MapNode = RBTreeNodeReservation<u64, VmMapping>;
+
+/// Nodes a VM keeps reserved between VM_BIND batches, so that a steady map/unmap pattern
+/// allocates none.
+const SPARE_MAP_NODES: usize = 16;
+
+/// A VM's user mappings, ordered by start VA. Mappings never overlap, so the ones a range
+/// touches are found in O(log n) plus one step per mapping touched (stock keeps them in
+/// drm_gpuvm's interval tree, `mmu.rs`). Every insertion takes a node reserved beforehand
+/// (`reserve`) and removing a mapping keeps its node for the next one, so changing the mappings
+/// never allocates: a VM_BIND batch's commit cannot fail.
+pub(crate) struct Mappings {
+    tree: RBTree<u64, VmMapping>,
+    spare: KVec<MapNode>,
+}
+
+impl Mappings {
+    pub(crate) fn new() -> Self {
+        Self {
+            tree: RBTree::new(),
+            spare: KVec::new(),
+        }
+    }
+
+    /// Reserve nodes for `inserts` more insertions.
+    pub(crate) fn reserve(&mut self, inserts: usize, gfp: kernel::alloc::Flags) -> Result {
+        if self.spare.len() >= inserts {
+            return Ok(());
+        }
+        self.spare
+            .reserve(inserts.max(SPARE_MAP_NODES) - self.spare.len(), gfp)?;
+        while self.spare.len() < inserts {
+            let node = MapNode::new(gfp)?;
+            if let Err(PushError(node)) = self.spare.push_within_capacity(node) {
+                drop(node);
+                return Err(ENOMEM);
+            }
+        }
+        Ok(())
+    }
+
+    /// Free reserved nodes beyond the few kept for the next batch.
+    pub(crate) fn trim(&mut self) {
+        self.spare.truncate(SPARE_MAP_NODES);
+    }
+
+    /// Start VA of the last mapping that begins at or before `va`.
+    fn last_at_or_before(&self, va: u64) -> Option<u64> {
+        match self.tree.cursor_lower_bound(&va) {
+            Some(c) if *c.current().0 == va => Some(va),
+            Some(c) => c.peek_prev().map(|(k, _)| *k),
+            None => self.tree.cursor_back().map(|c| *c.current().0),
+        }
+    }
+
+    /// Start VA of the last mapping that begins before `va`.
+    #[inline]
+    fn start_before(&self, va: u64) -> Option<u64> {
+        self.last_at_or_before(va.checked_sub(1)?)
+    }
+
+    /// The mapping that holds `va`, and its start VA.
+    pub(crate) fn find(&self, va: u64) -> Option<(u64, &VmMapping)> {
+        let start = self.last_at_or_before(va)?;
+        let m = self.tree.get(&start)?;
+        (start.saturating_add(m.size) > va).then_some((start, m))
+    }
+
+    /// Number of mappings `[va, va + size)` overlaps: the most a `clear` of it can remove.
+    pub(crate) fn count_overlapping(&mut self, va: u64, size: u64) -> usize {
+        let end = va.saturating_add(size);
+        let mut n = usize::from(
+            self.start_before(va)
+                .and_then(|s| self.tree.get(&s).map(|m| s.saturating_add(m.size) > va))
+                .unwrap_or(false),
+        );
+        let mut cur = self.tree.cursor_lower_bound_mut(&va);
+        while let Some(c) = cur {
+            if *c.current().0 >= end {
+                break;
+            }
+            n += 1;
+            cur = c.move_next();
+        }
+        n
+    }
+
+    /// Insert `m` at `va`, which no mapping overlaps, with a reserved node. Never allocates.
+    pub(crate) fn insert(&mut self, va: u64, m: VmMapping) {
+        match self.spare.pop() {
+            Some(node) => {
+                self.tree.insert(node.into_node(va, m));
+            }
+            None => {
+                /* Unreachable: the caller reserved a node for every insertion. Keep the BO
+                 * reference: the range's PTEs point at its pages. */
+                kernel::pr_warn_once!(
+                    "drm_aurora: no reserved mapping node, leaking a BO reference\n"
+                );
+                core::mem::forget(m);
+            }
+        }
+    }
+
+    /// Remove `[va, va + size)` from the mappings, trimming or splitting partly covered ones
+    /// (a split takes one reserved node). The BO references of the mappings it removes go to
+    /// `dead`, which needs room for one per mapping removed (`count_overlapping`), so that
+    /// they outlive the caller's TLB invalidation; their nodes are kept for later insertions.
+    /// Returns whether any mapping overlapped. Never allocates.
+    pub(crate) fn clear(&mut self, va: u64, size: u64, dead: &mut KVVec<ARef<AuroraBo>>) -> bool {
+        let end = va.saturating_add(size);
+        let mut hit = false;
+        if let Some(start) = self.start_before(va) {
+            let mut split = None;
+            if let Some(m) = self.tree.get_mut(&start) {
+                let m_end = start.saturating_add(m.size);
+                if m_end > va {
+                    hit = true;
+                    if m_end > end {
+                        split = Some(m.tail_from(start, m_end, end));
+                    }
+                    m.size = va - start;
+                }
+            }
+            if let Some(right) = split {
+                /* The mapping holds the whole range: nothing else overlaps it. */
+                self.insert(end, right);
+                return true;
+            }
+        }
+        let mut cur = self.tree.cursor_lower_bound_mut(&va);
+        while let Some(mut c) = cur {
+            let start = *c.current().0;
+            /* After removing the last mapping, the cursor moves back before `va`. */
+            if start < va || start >= end {
+                break;
+            }
+            hit = true;
+            let m_end = start.saturating_add(c.current().1.size);
+            if m_end > end {
+                /* Only the last mapping can reach past the range: it starts at `end` now. */
+                let tail = c.current().1.tail_from(start, m_end, end);
+                let (_, node) = c.remove_current();
+                self.tree
+                    .insert(node.into_reservation().into_node(end, tail));
+                break;
+            }
+            let bo = c.current_mut().1._bo.take();
+            let (next, node) = c.remove_current();
+            if let Some(bo) = bo {
+                if let Err(PushError(bo)) = dead.push_within_capacity(bo) {
+                    /* Unreachable with the room the caller reserves. Dropping the BO reference
+                     * before the TLBI could free pages the GPU still reaches. */
+                    kernel::pr_warn_once!("drm_aurora: unbind list full, leaking a BO reference\n");
+                    core::mem::forget(bo);
+                }
+            }
+            /* Without room the node is simply freed. */
+            let _ = self.spare.push_within_capacity(node.into_reservation());
+            cur = next;
+        }
+        hit
+    }
+
+    /// Every mapping with its start VA, in VA order.
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (u64, &VmMapping)> {
+        self.tree.iter().map(|(k, m)| (*k, m))
+    }
+
+    /// Whether no mapping is left.
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.tree.is_empty()
+    }
+
+    /// Take every mapping out, leaving none.
+    pub(crate) fn take_all(&mut self) -> RBTree<u64, VmMapping> {
+        core::mem::take(&mut self.tree)
+    }
 }
 
 pub(crate) struct VmClassicRenderState {
@@ -311,9 +512,7 @@ struct VmInner {
     /// Dropped explicitly in `Vm::drop` once the ASID no longer points at it, or leaked on
     /// purpose while firmware may still walk it.
     pt: ManuallyDrop<PgTable>,
-    /// Grows with the client's bindings (thousands in long-running processes): kvmalloc-backed,
-    /// so it never needs a high-order contiguous allocation.
-    mappings: KVVec<VmMapping>,
+    mappings: Mappings,
 }
 
 /// Source of `Vm::uid`. 64 bits never wrap in practice, unlike the 32-bit UAPI VM id.
@@ -511,7 +710,7 @@ impl Vm {
                 classic_render_pipe <- new_mutex!(None),
                 inner <- new_mutex!(VmInner {
                     pt: ManuallyDrop::new(pt),
-                    mappings: KVVec::new(),
+                    mappings: Mappings::new(),
                 }),
             }),
             GFP_KERNEL,
@@ -806,11 +1005,11 @@ impl Vm {
             | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE;
         let evicted = {
             let mut g = self.inner.lock();
-            let old = core::mem::take(&mut g.mappings);
+            let old = g.mappings.take_all();
             let scratch = self.scratch_page_dma;
             /* A listed mapping's tables exist: this rewrite cannot fail or stop half-way. */
-            for m in old.iter() {
-                g.pt.write_user(m.va, m.size, rw, |_| scratch);
+            for (&va, m) in old.iter() {
+                g.pt.write_user(va, m.size, rw, |_| scratch);
             }
             old
         };
@@ -915,95 +1114,6 @@ impl Vm {
         }
     }
 
-    /// Number of `mappings` overlapping `[va, end)`: the most a clear of that range can remove.
-    fn count_overlapping(mappings: &[VmMapping], va: u64, end: u64) -> usize {
-        mappings
-            .iter()
-            .filter(|m| m.va < end && m.va.saturating_add(m.size) > va)
-            .count()
-    }
-
-    /// Remove `[va, va + size)` from `mappings`, trimming or splitting partly covered ones.
-    /// Fully covered mappings move to `dropped` so their BO references outlive the caller's
-    /// TLBI. Both vectors must have spare capacity reserved by the caller (one split and one
-    /// removal per existing mapping at most): nothing here allocates.
-    pub(crate) fn clear_overlapping_mappings(
-        mappings: &mut KVVec<VmMapping>,
-        dropped: &mut KVVec<VmMapping>,
-        va: u64,
-        size: u64,
-    ) -> bool {
-        let end = va.saturating_add(size);
-        let mut splits: [Option<VmMapping>; 4] = [const { None }; 4];
-        let mut n_splits = 0usize;
-        let mut had_overlap = false;
-        let mut i = 0usize;
-        while i < mappings.len() {
-            let m_va = mappings[i].va;
-            let m_end = m_va.saturating_add(mappings[i].size);
-            if m_end <= va || m_va >= end {
-                i += 1;
-                continue;
-            }
-            had_overlap = true;
-            if m_va >= va && m_end <= end {
-                let removed = mappings.swap_remove(i);
-                if let Err(PushError(m)) = dropped.push_within_capacity(removed) {
-                    /* Unreachable with the reservations the callers make. Dropping the BO
-                     * reference before the TLBI could free pages the GPU still reaches. */
-                    kernel::pr_warn_once!("drm_aurora: unbind list full, leaking a BO reference\n");
-                    core::mem::forget(m);
-                }
-            } else if m_va < va && m_end > end {
-                /* Hole punched in middle: keep left in place, append right tail */
-                let right_bo = mappings[i]._bo.clone();
-                let sp = mappings[i].single_page;
-                let right_bo_off = if sp {
-                    mappings[i].bo_offset
-                } else {
-                    mappings[i].bo_offset.saturating_add(end - m_va)
-                };
-                let prot = mappings[i].prot;
-                mappings[i].size = va - m_va;
-                if n_splits < splits.len() {
-                    splits[n_splits] = Some(VmMapping {
-                        va: end,
-                        size: m_end - end,
-                        bo_offset: right_bo_off,
-                        prot,
-                        single_page: sp,
-                        _bo: right_bo,
-                    });
-                    n_splits += 1;
-                }
-                i += 1;
-            } else if m_va < va {
-                mappings[i].size = va - m_va;
-                i += 1;
-            } else {
-                if !mappings[i].single_page {
-                    mappings[i].bo_offset = mappings[i].bo_offset.saturating_add(end - m_va);
-                }
-                mappings[i].va = end;
-                mappings[i].size = m_end - end;
-                i += 1;
-            }
-        }
-        for s in splits[..n_splits].iter_mut() {
-            if let Some(m) = s.take() {
-                if let Err(PushError(m)) = mappings.push_within_capacity(m) {
-                    /* Unreachable with the reservations the callers make. Keep the BO
-                     * reference: the remainder's PTEs still point at its pages. */
-                    kernel::pr_warn_once!(
-                        "drm_aurora: mapping list full, leaking a BO reference\n"
-                    );
-                    core::mem::forget(m);
-                }
-            }
-        }
-        had_overlap
-    }
-
     /// Map `size` bytes of `bo` at `va`: a one-op `bind_batch`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn bind_bo(
@@ -1086,18 +1196,26 @@ impl Vm {
             });
         let span = batch_hi - batch_lo;
 
-        let mut dropped: KVVec<VmMapping> = KVVec::new();
+        let mut dropped: KVVec<ARef<AuroraBo>> = KVVec::new();
         let mut freed_l3: KVec<(*mut u8, u64)> = KVec::new();
         let res: Result = (|| {
             let mut g = self.inner.lock();
             self.check_user_reachable()?;
-            /* Each op adds at most two mappings (itself and one split remainder); every mapping,
-             * old or added by this batch, can be removed at most once. */
-            let added = resolved.len().saturating_mul(2);
-            g.mappings.reserve(added + 4, GFP_KERNEL)?;
-            /* Only existing mappings overlapping the batch's span can be removed. */
-            let existing = Self::count_overlapping(&g.mappings, batch_lo, batch_hi);
-            dropped.reserve(existing.saturating_add(added), GFP_KERNEL)?;
+            /* Each op inserts at most two mappings: itself and one split remainder. A mapping
+             * the batch removes overlaps an op now, or an earlier op of the batch inserted it. */
+            let mut maps = 0usize;
+            let mut removable = 0usize;
+            for (op, _, _) in resolved.iter() {
+                maps += usize::from(matches!(
+                    op.op,
+                    uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP
+                        | uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_SINGLE_PAGE
+                ));
+                removable = removable.saturating_add(g.mappings.count_overlapping(op.va, op.size));
+            }
+            let inserts = resolved.len().saturating_add(maps);
+            dropped.reserve(removable.saturating_add(inserts), GFP_KERNEL)?;
+            g.mappings.reserve(inserts, GFP_KERNEL_ACCOUNT)?;
 
             let prepared = resolved
                 .iter()
@@ -1155,26 +1273,21 @@ impl Vm {
                         None
                     }
                 };
-                Self::clear_overlapping_mappings(&mut g.mappings, &mut dropped, op.va, op.size);
+                g.mappings.clear(op.va, op.size, &mut dropped);
                 if let Some((prot, single_page)) = mapped_bo {
-                    let m = VmMapping {
-                        va: op.va,
-                        size: op.size,
-                        bo_offset: op.bo_offset,
-                        prot,
-                        single_page,
-                        _bo: bo_opt.clone(),
-                    };
-                    if let Err(PushError(m)) = g.mappings.push_within_capacity(m) {
-                        /* Unreachable with the reservation above. Keep the BO reference:
-                         * the range's PTEs point at its pages. */
-                        kernel::pr_warn_once!(
-                            "drm_aurora: mapping list full, leaking a BO reference\n"
-                        );
-                        core::mem::forget(m);
-                    }
+                    g.mappings.insert(
+                        op.va,
+                        VmMapping {
+                            size: op.size,
+                            bo_offset: op.bo_offset,
+                            prot,
+                            single_page,
+                            _bo: bo_opt.clone(),
+                        },
+                    );
                 }
             }
+            g.mappings.trim();
             g.pt.reclaim_empty(batch_lo, span);
             freed_l3 = g.pt.take_freed_pt();
             Ok(())
@@ -2200,31 +2313,28 @@ impl Vm {
     pub(crate) fn lookup_bo_at_va(&self, va: u64) -> Option<(ARef<AuroraBo>, usize)> {
         let end = va.checked_add(8)?;
         let g = self.inner.lock();
-        for m in g.mappings.iter() {
-            let m_end = m.va.saturating_add(m.size);
-            if va >= m.va && end <= m_end {
-                if (m.prot & uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE) == 0 {
-                    return None;
-                }
-                let bo = m._bo.as_ref()?;
-                if bo.userptr.is_some() {
-                    return None;
-                }
-                let bo_off = if m.single_page {
-                    let page_off = (va - m.va) & ((PAGE_SIZE as u64) - 1);
-                    if page_off + 8 > PAGE_SIZE as u64 {
-                        return None;
-                    }
-                    m.bo_offset.checked_add(page_off)?
-                } else {
-                    m.bo_offset.checked_add(va - m.va)?
-                };
-                let off_usize = usize::try_from(bo_off).ok()?;
-                if off_usize.checked_add(8)? <= bo.size() {
-                    return Some((bo.clone(), off_usize));
-                }
+        let (m_va, m) = g.mappings.find(va)?;
+        if end > m_va.saturating_add(m.size)
+            || (m.prot & uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE) == 0
+        {
+            return None;
+        }
+        let bo = m._bo.as_ref()?;
+        if bo.userptr.is_some() {
+            return None;
+        }
+        let bo_off = if m.single_page {
+            let page_off = (va - m_va) & ((PAGE_SIZE as u64) - 1);
+            if page_off + 8 > PAGE_SIZE as u64 {
                 return None;
             }
+            m.bo_offset.checked_add(page_off)?
+        } else {
+            m.bo_offset.checked_add(va - m_va)?
+        };
+        let off_usize = usize::try_from(bo_off).ok()?;
+        if off_usize.checked_add(8)? <= bo.size() {
+            return Some((bo.clone(), off_usize));
         }
         None
     }
