@@ -993,12 +993,9 @@ impl StampSlot {
             }
         }
 
-        /* Signal dma_fences outside our leaf lock */
-        for f in to_signal[..retired as usize].iter_mut() {
-            if let Some(fence) = f.take() {
-                fence.signal();
-            }
-        }
+        /* Signal dma_fences outside our leaf lock, completing the kicks' output fences they
+         * end in this pass. */
+        shim::signal_draining(&mut to_signal[..retired as usize]);
         retired
     }
 

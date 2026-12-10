@@ -2543,6 +2543,71 @@ mod tests {
     }
 
     #[test]
+    fn test_out_fence() {
+        use kernel::dma_fence::RawDmaFence;
+        let signaled = |f: &kernel::dma_fence::Fence| {
+            // SAFETY: `f` holds a reference.
+            let flags = unsafe { (*f.raw()).flags };
+            flags & (1 << kernel::bindings::dma_fence_flag_bits_DMA_FENCE_FLAG_SIGNALED_BIT) != 0
+        };
+        // SAFETY: `f` holds a reference.
+        let error = |f: &kernel::dma_fence::Fence| unsafe { (*f.raw()).error };
+        let comp = kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(6, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        )
+        .unwrap();
+        let rend = kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(7, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        )
+        .unwrap();
+        let (c, sc) = comp.push(true).unwrap();
+        let (r, sr) = rend.push(false).unwrap();
+        let out = shim::OutFence::new().unwrap().arm(c.raw(), r.raw(), None);
+        /* Waited for elsewhere, it stands for its children. */
+        let mut leaves = [const { None }; 8];
+        assert_eq!(shim::fence_leaves(&out, &mut leaves), Some(2));
+        assert!(!signaled(&out));
+        assert_eq!(comp.retire_hardirq(sc, 1), 1);
+        assert!(!signaled(&out));
+        assert_eq!(shim::fence_leaves(&out, &mut leaves[2..]), Some(1));
+        /* The completion pass that ends its last child signals it, nothing else. */
+        assert_eq!(rend.retire_hardirq(sr, 1), 1);
+        assert!(signaled(&out));
+        assert_eq!(error(&out), 0);
+        assert_eq!(shim::fence_leaves(&out, &mut leaves[3..]), Some(0));
+        /* A child's error is its error; armed with one, it keeps that one. */
+        let (c, _) = comp.push(true).unwrap();
+        let out = shim::OutFence::new()
+            .unwrap()
+            .arm(c.raw(), core::ptr::null_mut(), None);
+        comp.abort_all(ETIMEDOUT);
+        assert!(shim::fence_is_signaled(out.raw()));
+        assert_eq!(error(&out), ETIMEDOUT.to_errno());
+        let (c, _) = comp.push(true).unwrap();
+        let out = shim::OutFence::new()
+            .unwrap()
+            .arm(c.raw(), core::ptr::null_mut(), Some(EIO));
+        comp.abort_all(ETIMEDOUT);
+        assert!(shim::fence_is_signaled(out.raw()));
+        assert_eq!(error(&out), EIO.to_errno());
+        /* With every child ended already, it is signalled when armed. */
+        let out = shim::OutFence::new()
+            .unwrap()
+            .arm(c.raw(), core::ptr::null_mut(), None);
+        assert!(signaled(&out));
+        assert_eq!(error(&out), ETIMEDOUT.to_errno());
+        let out = shim::OutFence::new().unwrap().arm(
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            Some(EIO),
+        );
+        assert!(signaled(&out));
+        assert_eq!(error(&out), EIO.to_errno());
+    }
+
+    #[test]
     fn test_fw_wait_merge() {
         let s = |qid, ts| fence::FwSource {
             qid,

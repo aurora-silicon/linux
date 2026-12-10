@@ -10,19 +10,21 @@
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/dma-fence.h>
-#include <linux/dma-fence-array.h>
 #include <linux/dma-fence-unwrap.h>
 #include <linux/dma-mapping.h>
 #include <linux/highmem.h>
 #include <linux/hrtimer.h>
 #include <linux/io.h>
+#include <linux/irq_work.h>
 #include <linux/jiffies.h>
+#include <linux/llist.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/overflow.h>
+#include <linux/percpu.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
@@ -108,12 +110,11 @@ void aurora_shim_dsb_sy(void);
 bool aurora_shim_fence_is_signaled(struct dma_fence *fence);
 int aurora_shim_fence_leaves(struct dma_fence *head, struct dma_fence **out,
 			     int capacity);
-void *aurora_shim_fence_array_alloc(void);
-void aurora_shim_fence_array_free(void *prealloc);
-struct dma_fence *aurora_shim_fence_array_arm(void *prealloc,
-					      struct dma_fence *a,
-					      struct dma_fence *b,
-					      struct dma_fence *failed);
+void *aurora_shim_out_alloc(void);
+void aurora_shim_out_free(void *prealloc);
+struct dma_fence *aurora_shim_out_arm(void *prealloc, struct dma_fence *a,
+				      struct dma_fence *b, int error);
+void aurora_shim_signal_draining(struct dma_fence **fences, unsigned int n);
 void aurora_shim_tlbi_vmalle1os(void);
 void aurora_shim_tlbi_aside1os(u32 asid);
 void aurora_shim_tlbi_rvae1os_range(u32 asid, u64 va, u64 size);
@@ -982,109 +983,311 @@ bool aurora_shim_fence_is_signaled(struct dma_fence *fence)
 }
 
 /*
+ * A kick's output fence: it signals once its children have, the latest
+ * pending fence of each engine of the queue, which covers every earlier
+ * command of that engine. It carries the error it was armed with, or else the
+ * first error among them. A submission's outputs get one such fence, as
+ * stock gives them one (`ExportFence`, `Outputs::new`, g17/fence.rs:67-75,
+ * 1916-1960). Like stock's queue scope, it arms its children's callbacks at
+ * once, and the completion pass that signals the last child completes it
+ * itself, outside that child's lock (aurora_shim_signal_draining). Only
+ * another signaller leaves it to an irq_work (g17/sync_scope.c:181-282,
+ * 532-556).
+ */
+struct aurora_out {
+	/* First: dma_fence_free() frees the whole object. */
+	struct dma_fence base;
+	spinlock_t lock;
+	/* Children not ended yet, plus the arming guard. */
+	atomic_t pending;
+	struct dma_fence *children[2];
+	struct aurora_out_cb {
+		struct dma_fence_cb cb;
+		struct aurora_out *out;
+	} cbs[2];
+	struct irq_work work;
+	struct llist_node ready;
+};
+
+static const struct dma_fence_ops aurora_out_ops;
+/* The ready list of the completion pass running on this CPU, if any. */
+static DEFINE_PER_CPU(struct llist_head *, aurora_out_active);
+/* Output fences one completion pass completes itself; more go to irq_work. */
+#define AURORA_OUT_BATCH 64
+/* base.error while no child reported one (stock's scope keeps it so). */
+#define AURORA_OUT_NO_ERROR 1
+
+static const char *aurora_out_driver_name(struct dma_fence *fence)
+{
+	return "aurora-agx";
+}
+
+static const char *aurora_out_timeline_name(struct dma_fence *fence)
+{
+	return "aurora-kick";
+}
+
+static bool aurora_out_signaled(struct dma_fence *fence)
+{
+	struct aurora_out *out = container_of(fence, struct aurora_out, base);
+
+	if (atomic_read_acquire(&out->pending))
+		return false;
+	cmpxchg(&fence->error, AURORA_OUT_NO_ERROR, 0);
+	return true;
+}
+
+static bool aurora_out_enable_signaling(struct dma_fence *fence)
+{
+	/* The children's callbacks went in with the fence. */
+	return !aurora_out_signaled(fence);
+}
+
+static void aurora_out_release(struct dma_fence *fence)
+{
+	struct aurora_out *out = container_of(fence, struct aurora_out, base);
+
+	dma_fence_put(out->children[0]);
+	dma_fence_put(out->children[1]);
+	dma_fence_free(fence);
+}
+
+static const struct dma_fence_ops aurora_out_ops = {
+	.get_driver_name = aurora_out_driver_name,
+	.get_timeline_name = aurora_out_timeline_name,
+	.enable_signaling = aurora_out_enable_signaling,
+	.signaled = aurora_out_signaled,
+	.release = aurora_out_release,
+};
+
+/* Signal @out, whose children all ended, and put the reference completing it held. */
+static void aurora_out_complete(struct aurora_out *out)
+{
+	cmpxchg(&out->base.error, AURORA_OUT_NO_ERROR, 0);
+	dma_fence_signal(&out->base);
+	dma_fence_put(&out->base);
+}
+
+static void aurora_out_work(struct irq_work *work)
+{
+	aurora_out_complete(container_of(work, struct aurora_out, work));
+}
+
+/* A child of @out ended with @error. The last one queues its completion. */
+static void aurora_out_arrived(struct aurora_out *out, int error)
+{
+	struct llist_head *ready;
+
+	if (error < 0)
+		cmpxchg(&out->base.error, AURORA_OUT_NO_ERROR, error);
+	if (!atomic_dec_and_test(&out->pending))
+		return;
+	dma_fence_get(&out->base);
+	preempt_disable();
+	ready = __this_cpu_read(aurora_out_active);
+	if (ready)
+		llist_add(&out->ready, ready);
+	preempt_enable();
+	/* No completion pass runs here to complete it. */
+	if (!ready)
+		irq_work_queue(&out->work);
+}
+
+static void aurora_out_callback(struct dma_fence *child, struct dma_fence_cb *cb)
+{
+	struct aurora_out *out = container_of(cb, struct aurora_out_cb, cb)->out;
+
+	aurora_out_arrived(out, child->error);
+	dma_fence_put(&out->base);
+}
+
+/*
+ * An output fence allocated before a submission commits, so that building its
+ * outputs afterwards cannot fail (stock builds them before it publishes,
+ * g17/fence.rs `Outputs::new`). NULL on allocation failure.
+ */
+void *aurora_shim_out_alloc(void)
+{
+	struct aurora_out *out = kzalloc(sizeof(*out), GFP_KERNEL);
+
+	if (out) {
+		spin_lock_init(&out->lock);
+		init_irq_work(&out->work, aurora_out_work);
+	}
+	return out;
+}
+
+/* Free an output fence aurora_shim_out_alloc returned and nothing armed. */
+void aurora_shim_out_free(void *prealloc)
+{
+	kfree(prealloc);
+}
+
+/*
+ * Arm @prealloc as a fence that signals once @a and @b (either may be NULL)
+ * have. It carries @error (0 for none), or else the first error among them.
+ * Armed with an error, it is what a submission's outputs get when the
+ * submission failed after part of it was published. Never fails; the fence
+ * owns @prealloc from here on.
+ */
+struct dma_fence *aurora_shim_out_arm(void *prealloc, struct dma_fence *a,
+				      struct dma_fence *b, int error)
+{
+	struct aurora_out *out = prealloc;
+	unsigned int i, n = 0;
+
+	dma_fence_init(&out->base, &aurora_out_ops, &out->lock,
+		       dma_fence_context_alloc(1), 1);
+	out->base.error = error ?: AURORA_OUT_NO_ERROR;
+	if (a)
+		out->children[n++] = dma_fence_get(a);
+	if (b)
+		out->children[n++] = dma_fence_get(b);
+	/* The arming guard keeps it pending while the callbacks go in. */
+	atomic_set(&out->pending, n + 1);
+	for (i = 0; i < n; i++) {
+		out->cbs[i].out = out;
+		dma_fence_get(&out->base);
+		if (dma_fence_add_callback(out->children[i], &out->cbs[i].cb,
+					   aurora_out_callback)) {
+			aurora_out_arrived(out, out->children[i]->error);
+			dma_fence_put(&out->base);
+		}
+	}
+	if (atomic_dec_and_test(&out->pending)) {
+		/* Every child had ended: nothing else completes it. */
+		dma_fence_get(&out->base);
+		aurora_out_complete(out);
+	}
+	return &out->base;
+}
+
+/*
+ * Signal the @n fences of a completion pass, whose errors are set already.
+ * Then complete the output fences that thereby lost their last child, at
+ * most AURORA_OUT_BATCH of them (more go to irq_work), outside the children's
+ * locks. The pass completes them itself, as stock's completion pass completes
+ * its queue scopes (signal_draining_scopes, g17/sync_scope.c:197-244). A pass
+ * that interrupts another on this CPU leaves its ready ones to that one. Any
+ * context.
+ */
+void aurora_shim_signal_draining(struct dma_fence **fences, unsigned int n)
+{
+	struct llist_head ready = LLIST_HEAD_INIT(ready);
+	struct llist_node *nodes, *node, *next;
+	unsigned int i, completed = 0;
+	unsigned long flags;
+
+	preempt_disable();
+	if (__this_cpu_read(aurora_out_active)) {
+		for (i = 0; i < n; i++)
+			dma_fence_signal(fences[i]);
+		preempt_enable();
+		return;
+	}
+	__this_cpu_write(aurora_out_active, &ready);
+	for (i = 0; i < n; i++)
+		dma_fence_signal(fences[i]);
+	for (;;) {
+		/* An interrupt must not add to the list after its last empty check. */
+		local_irq_save(flags);
+		nodes = llist_del_all(&ready);
+		if (!nodes)
+			__this_cpu_write(aurora_out_active, NULL);
+		local_irq_restore(flags);
+		if (!nodes)
+			break;
+		llist_for_each_safe(node, next, nodes) {
+			struct aurora_out *out =
+				container_of(node, struct aurora_out, ready);
+
+			if (completed == AURORA_OUT_BATCH) {
+				irq_work_queue(&out->work);
+				continue;
+			}
+			aurora_out_complete(out);
+			completed++;
+		}
+	}
+	preempt_enable();
+}
+
+/* The children of output fence @fence, with references; 0 for any other fence. */
+static unsigned int aurora_out_children(struct dma_fence *fence,
+					struct dma_fence *children[2])
+{
+	struct aurora_out *out;
+	unsigned int i, n = 0;
+
+	if (rcu_access_pointer(fence->ops) != &aurora_out_ops)
+		return 0;
+	/* Set before the fence was published, put only at its release. */
+	out = container_of(fence, struct aurora_out, base);
+	for (i = 0; i < ARRAY_SIZE(out->children); i++)
+		if (out->children[i])
+			children[n++] = dma_fence_get(out->children[i]);
+	return n;
+}
+
+/*
  * The fences under @head that have not signalled: @head itself, or the members
- * of the timeline points and arrays it is made of, each with a reference the
- * caller puts. Leaves that share a fence context (the points of one queue's
- * timeline) come back once, as the latest of them, which signals after the
- * others: a timeline point waits on every point before it, so a deep chain
- * would otherwise give a leaf per point in flight (stock collect_leaf(),
- * g17/sync_input.c:36-76). Context 0 names no timeline and is kept as it is.
- * Returns how many went to @out, or -ENOSPC, keeping none, when there are
- * more than @capacity.
+ * of the timeline points, arrays and output fences it is made of, each with a
+ * reference the caller puts. An output fence stands for its children, as a
+ * stock queue scope does (asahi_g17_scope_children). Leaves that share a fence
+ * context (the points of one queue's timeline) come back once, as the latest
+ * of them, which signals after the others: a timeline point waits on every
+ * point before it, so a deep chain would otherwise give a leaf per point in
+ * flight (stock collect_leaf(), g17/sync_input.c:36-76). Context 0 names no
+ * timeline and is kept as it is. Returns how many went to @out, or -ENOSPC,
+ * keeping none, when there are more than @capacity.
  */
 int aurora_shim_fence_leaves(struct dma_fence *head, struct dma_fence **out,
 			     int capacity)
 {
 	struct dma_fence_unwrap iter;
-	struct dma_fence *f;
-	int n = 0, i;
+	struct dma_fence *f, *sub[2];
+	unsigned int i, m;
+	int n = 0, j;
 
 	dma_fence_unwrap_for_each(f, &iter, head) {
 		if (dma_fence_is_signaled(f))
 			continue;
-		for (i = 0; i < n; i++) {
-			if (out[i] == f)
-				break;
-			if (f->context && out[i]->context == f->context) {
-				if (dma_fence_is_later(f, out[i])) {
-					dma_fence_put(out[i]);
-					out[i] = dma_fence_get(f);
-				}
-				break;
+		m = aurora_out_children(f, sub);
+		if (!m) {
+			sub[0] = dma_fence_get(f);
+			m = 1;
+		}
+		for (i = 0; i < m; i++) {
+			if (dma_fence_is_signaled(sub[i])) {
+				dma_fence_put(sub[i]);
+				continue;
 			}
+			for (j = 0; j < n; j++) {
+				if (out[j] == sub[i])
+					break;
+				if (sub[i]->context &&
+				    out[j]->context == sub[i]->context) {
+					if (dma_fence_is_later(sub[i], out[j]))
+						swap(out[j], sub[i]);
+					break;
+				}
+			}
+			if (j < n) {
+				dma_fence_put(sub[i]);
+				continue;
+			}
+			if (n == capacity) {
+				while (i < m)
+					dma_fence_put(sub[i++]);
+				dma_fence_put(iter.chain);
+				while (n)
+					dma_fence_put(out[--n]);
+				return -ENOSPC;
+			}
+			out[n++] = sub[i];
 		}
-		if (i < n)
-			continue;
-		if (n == capacity) {
-			dma_fence_put(iter.chain);
-			while (n)
-				dma_fence_put(out[--n]);
-			return -ENOSPC;
-		}
-		out[n++] = dma_fence_get(f);
 	}
 	return n;
-}
-
-/*
- * A dma_fence_array for up to three fences, allocated before a submission
- * commits so that building its outputs afterwards cannot fail (stock builds
- * them before it publishes, g17/fence.rs `Outputs::new`). Until it is armed,
- * the fence pointer array waits in @array->fences, which
- * dma_fence_array_init sets to the same array. NULL on allocation failure.
- */
-void *aurora_shim_fence_array_alloc(void)
-{
-	struct dma_fence_array *array = dma_fence_array_alloc(3);
-	struct dma_fence **fences;
-
-	if (!array)
-		return NULL;
-	fences = kmalloc_array(3, sizeof(*fences), GFP_KERNEL);
-	if (!fences) {
-		kfree(array);
-		return NULL;
-	}
-	array->fences = fences;
-	return array;
-}
-
-/* Free an array aurora_shim_fence_array_alloc returned and nothing armed. */
-void aurora_shim_fence_array_free(void *prealloc)
-{
-	struct dma_fence_array *array = prealloc;
-
-	kfree(array->fences);
-	kfree(array);
-}
-
-/*
- * Arm @prealloc as a fence that signals once @a and @b have, and with
- * @failed's error when @failed is given: a fence that has signalled with an
- * error, what a submission's outputs get when it failed after part of it was
- * published. Signalling is then enabled at once so the array takes @failed's
- * error now; a lazily polled array would drop it. At least one fence must be
- * given. Never fails; the array owns @prealloc from here on.
- */
-struct dma_fence *aurora_shim_fence_array_arm(void *prealloc,
-					      struct dma_fence *a,
-					      struct dma_fence *b,
-					      struct dma_fence *failed)
-{
-	struct dma_fence_array *array = prealloc;
-	struct dma_fence **fences = array->fences;
-	int n = 0;
-
-	if (a)
-		fences[n++] = dma_fence_get(a);
-	if (b)
-		fences[n++] = dma_fence_get(b);
-	if (failed)
-		fences[n++] = dma_fence_get(failed);
-	dma_fence_array_init(array, n, fences, dma_fence_context_alloc(1), 1);
-	if (failed)
-		dma_fence_enable_signaling(&array->base);
-	return &array->base;
 }
 
 void aurora_shim_tlbi_vmalle1os(void)

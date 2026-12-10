@@ -3718,39 +3718,39 @@ pub(crate) struct Queue {
     /// The last kick returned to be retried (EAGAIN or a signal) after it committed a packet:
     /// the retry has published work even when it commits none itself.
     resumed_published: core::sync::atomic::AtomicBool,
-    /// A `shim::FenceArray` (`into_raw`) kept for the next kick, or null: the fence its
-    /// out-syncs get once it published, allocated before it commits (`OutArrayLease`).
-    out_array: core::sync::atomic::AtomicPtr<core::ffi::c_void>,
+    /// A `shim::OutFence` (`into_raw`) kept for the next kick, or null: the fence its out-syncs
+    /// get once it published, allocated before it commits (`OutFenceLease`).
+    out_fence: core::sync::atomic::AtomicPtr<core::ffi::c_void>,
     #[pin]
     inner: Mutex<QueueInner>,
 }
 
-/// A kick's preallocated output fence array (stock builds a submission's outputs before it
-/// publishes, g17/fence.rs:1402 `Outputs::new`), taken from its queue and given back unless
+/// A kick's preallocated output fence (stock builds a submission's outputs before it
+/// publishes, g17/fence.rs:1916-1960 `Outputs::new`), taken from its queue and given back unless
 /// used, so a kick that ends with one engine's fence allocates nothing.
-struct OutArrayLease<'a> {
+struct OutFenceLease<'a> {
     queue: &'a Queue,
-    arr: Option<shim::FenceArray>,
+    fence: Option<shim::OutFence>,
 }
 
-impl<'a> OutArrayLease<'a> {
+impl<'a> OutFenceLease<'a> {
     fn take(queue: &'a Queue) -> Self {
         let p = queue
-            .out_array
+            .out_fence
             .swap(core::ptr::null_mut(), Ordering::AcqRel);
-        // SAFETY: `out_array` holds only `FenceArray::into_raw` pointers, owned by the slot.
-        let arr = unsafe { shim::FenceArray::from_raw(p) }.or_else(shim::FenceArray::new);
-        Self { queue, arr }
+        // SAFETY: `out_fence` holds only `OutFence::into_raw` pointers, owned by the slot.
+        let fence = unsafe { shim::OutFence::from_raw(p) }.or_else(shim::OutFence::new);
+        Self { queue, fence }
     }
 }
 
-impl Drop for OutArrayLease<'_> {
+impl Drop for OutFenceLease<'_> {
     fn drop(&mut self) {
-        if let Some(arr) = self.arr.take() {
-            let p = arr.into_raw();
+        if let Some(fence) = self.fence.take() {
+            let p = fence.into_raw();
             if self
                 .queue
-                .out_array
+                .out_fence
                 .compare_exchange(
                     core::ptr::null_mut(),
                     p,
@@ -3760,7 +3760,7 @@ impl Drop for OutArrayLease<'_> {
                 .is_err()
             {
                 // SAFETY: `p` came from `into_raw` above and the slot did not take it.
-                drop(unsafe { shim::FenceArray::from_raw(p) });
+                drop(unsafe { shim::OutFence::from_raw(p) });
             }
         }
     }
@@ -3915,7 +3915,7 @@ impl Queue {
                 render_stamp_slot,
                 failed,
                 resumed_published: core::sync::atomic::AtomicBool::new(false),
-                out_array: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+                out_fence: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
                 inner <- new_mutex!(QueueInner {
                     cons_bytes: 0,
                     /* Set once the queue exists: a failed init returns the pipe below. */
@@ -4392,8 +4392,8 @@ impl Queue {
         /* From here on the outputs are known: every failure goes through `kick_failed`. The
          * fence they get once something is published is allocated now, before any commit; a
          * failure to allocate it is a refusal. */
-        let mut out = OutArrayLease::take(self);
-        let stopped = if out.arr.is_none() {
+        let mut out = OutFenceLease::take(self);
+        let stopped = if out.fence.is_none() {
             Some(ENOMEM)
         } else if !self.fw.is_healthy() {
             Some(self.fw.stopped_error())
@@ -6808,9 +6808,10 @@ impl Queue {
             self.fw.arm_progress_watchdog();
         }
 
-        /* Attach cumulative fence covering BOTH Compute and Render engines on this queue
-         * so out_syncs never signal early while the other engine still has work in flight.
-         * Combine at most two raw leaf engine fences once to avoid nested dma_fence_array. */
+        /* The out-syncs get one fence that covers both engines of the queue, so that they never
+         * signal while the other engine still has work in flight: each engine's latest pending
+         * command, which covers its earlier ones. With both, a kick's output fence, which the
+         * completion pass signals directly (stock's one `ExportFence` per submission). */
         let pending_comp = self.stamp_slot.latest_pending();
         let pending_rend = if self.spec.is_classic() {
             self.vm.latest_classic_render_fence()
@@ -6825,8 +6826,8 @@ impl Queue {
         let final_fence = match (comp_f, rend_f) {
             (Some(cf), Some(rf)) => {
                 /* Never one engine's fence alone: the out-sync would signal while the other
-                 * engine still runs. The array was allocated before the commit. */
-                let Some(arr) = out.arr.take() else {
+                 * engine still runs. The output fence was allocated before the commit. */
+                let Some(of) = out.fence.take() else {
                     return self.kick_failed(
                         EIO,
                         true,
@@ -6837,7 +6838,7 @@ impl Queue {
                         &mut out,
                     );
                 };
-                arr.arm(cf.raw(), rf.raw(), core::ptr::null_mut())
+                of.arm(cf.raw(), rf.raw(), None)
             }
             (Some(cf), None) => cf,
             (None, Some(rf)) => rf,
@@ -6870,7 +6871,7 @@ impl Queue {
         stack_out_len: usize,
         heap_out: KVec<OutSync>,
         anchor_idx: Option<usize>,
-        out: &mut OutArrayLease<'_>,
+        out: &mut OutFenceLease<'_>,
     ) -> Result {
         if published {
             self.fw.arm_progress_watchdog();
@@ -6892,11 +6893,11 @@ impl Queue {
     }
 
     /// The fence a failed kick's out-syncs get: once `published` work exists, one that ends
-    /// when this queue's pending work has, carrying `self.failed`'s EIO, built in the kick's
-    /// preallocated array; else `self.failed`, which has ended. `self.failed` alone only when
-    /// a retried kick (which published before) could not allocate the array before it began,
-    /// like stock's preallocated `allocation_failure` for unpublished submissions.
-    fn failed_fence(&self, published: bool, out: &mut OutArrayLease<'_>) -> Fence {
+    /// when this queue's pending work has, carrying `self.failed`'s EIO, armed in the kick's
+    /// preallocated output fence; else `self.failed`, which has ended. `self.failed` alone only
+    /// when a retried kick (which published before) could not allocate the output fence before
+    /// it began, like stock's preallocated `allocation_failure` for unpublished submissions.
+    fn failed_fence(&self, published: bool, out: &mut OutFenceLease<'_>) -> Fence {
         if !published {
             return self.failed.clone();
         }
@@ -6906,13 +6907,13 @@ impl Queue {
         } else {
             self.render_stamp_slot.latest_pending()
         };
-        let Some(arr) = out.arr.take() else {
+        let Some(of) = out.fence.take() else {
             return self.failed.clone();
         };
-        arr.arm(
+        of.arm(
             comp.as_ref().map_or(core::ptr::null_mut(), |f| f.raw()),
             rend.as_ref().map_or(core::ptr::null_mut(), |f| f.raw()),
-            self.failed.raw(),
+            Some(EIO),
         )
     }
 
@@ -6927,9 +6928,9 @@ impl Queue {
 #[pinned_drop]
 impl PinnedDrop for Queue {
     fn drop(self: Pin<&mut Self>) {
-        let arr = self.out_array.swap(core::ptr::null_mut(), Ordering::AcqRel);
-        // SAFETY: `out_array` holds only `FenceArray::into_raw` pointers, owned by the slot.
-        drop(unsafe { shim::FenceArray::from_raw(arr) });
+        let of = self.out_fence.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        // SAFETY: `out_fence` holds only `OutFence::into_raw` pointers, owned by the slot.
+        drop(unsafe { shim::OutFence::from_raw(of) });
         /* Claims move into a quarantine with what they count, and are given back otherwise. */
         let (comp_pipe, sksm_comp, sksm_rend, mut qid_claim, mut rend_claim) = {
             let mut g = self.inner.lock();
