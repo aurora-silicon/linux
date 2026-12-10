@@ -16,7 +16,7 @@
 //! Those are the *logical* reports. On USB the transport under them carries
 //! only short feature reports, so a logical report whose body is over
 //! [`XFE_DIRECT_MAX`] bytes does not go in one feature SET: it is sliced into
-//! fixed 44-byte feature reports on report ID `0xfe` (see [`xfe_frame`]). The
+//! fixed 43-byte feature reports on report ID `0xfe` (see [`xfe_frame`]). The
 //! 532-byte `0x6a` fragments above are themselves carried this way, so a large
 //! object travels two layers: logical `0x6a` records, then `0xfe` frames.
 //! The frames of one logical report are streamed back to back; the logical
@@ -208,9 +208,9 @@ pub(crate) fn fragment(
 
 /// The `0xfe` USB transport under the logical reports. A logical report's
 /// body (the bytes after its ID) that does not fit a direct feature SET is
-/// sliced into these fixed 44-byte feature reports:
+/// sliced into these fixed 43-byte feature reports:
 ///
-///   `[0xfe][logical id][u16 segment word][40-byte chunk]`
+///   `[0xfe][logical id][u16 segment word][39-byte chunk]`
 ///
 /// Every frame is the full length. The final frame carries fewer valid bytes
 /// than a chunk, but it is not zero-padded: the encoder works out of one
@@ -249,7 +249,7 @@ pub(crate) fn xfe_frame_count(len: usize) -> usize {
 }
 
 /// Frame `index` of `body` on the `0xfe` transport, carrying `logical_id`, as
-/// one 44-byte feature report, the ID first. Every frame is the full length.
+/// one 43-byte feature report, the ID first. Every frame is the full length.
 /// The final frame holds its `chunk` valid bytes then, in place of zero
 /// padding, the preceding frame's trailing bytes (what a reused fixed-length
 /// buffer retains); the keyboard commits the logical object on this frame and
@@ -281,7 +281,7 @@ pub(crate) fn xfe_frame(
     if index == n - 1 && chunk < XFE_CHUNK {
         // The final frame's valid prefix is `chunk` bytes; the rest of the
         // fixed-length frame is not zero but the preceding frame's tail,
-        // because the transport encoder reuses one 44-byte buffer across a
+        // because the transport encoder reuses one 43-byte buffer across a
         // report's fragments and rewrites only the prefix on the final frame.
         // The keyboard commits the logical object on this frame and rejects a
         // final frame that is zero-filled or trimmed, so reproduce the carried
@@ -583,7 +583,7 @@ mod tests {
                 }
                 XFE_CHUNK
             } else if k == n - 1 {
-                // LAST: 1..=40 valid bytes, nothing after it.
+                // LAST: 1..=39 valid bytes, nothing after it.
                 if tag != XFE_LAST || low == 0 || low > XFE_CHUNK {
                     return Err(WireError::Field);
                 }
@@ -616,18 +616,18 @@ mod tests {
     fn the_0xfe_transport_slices_and_tags() {
         // report, body length, frame count, every segment word.
         let cases: &[(u8, usize, usize, &[u16])] = &[
-            (cmd::PAIRING_CHECK, 137, 4, &[0x4004, 0x0001, 0x0002, 0x8011]),
+            (cmd::PAIRING_CHECK, 137, 4, &[0x4004, 0x0001, 0x0002, 0x8014]),
             (
                 cmd::FRAGMENT,
                 532,
                 14,
                 &[
                     0x400e, 0x0001, 0x0002, 0x0003, 0x0004, 0x0005, 0x0006, 0x0007, 0x0008,
-                    0x0009, 0x000a, 0x000b, 0x000c, 0x800c,
+                    0x0009, 0x000a, 0x000b, 0x000c, 0x8019,
                 ],
             ),
-            (cmd::HOST_OBJECT, 137, 4, &[0x4004, 0x0001, 0x0002, 0x8011]),
-            (cmd::PAIRING_FINISH, 202, 6, &[0x4006, 0x0001, 0x0002, 0x0003, 0x0004, 0x8002]),
+            (cmd::HOST_OBJECT, 137, 4, &[0x4004, 0x0001, 0x0002, 0x8014]),
+            (cmd::PAIRING_FINISH, 202, 6, &[0x4006, 0x0001, 0x0002, 0x0003, 0x0004, 0x8007]),
         ];
         for &(id, len, n, words) in cases {
             let body = obj(len);
@@ -654,8 +654,8 @@ mod tests {
     }
 
     // The step-2 host-object report (137 bytes) is four 0xfe frames. The final
-    // frame keeps the fixed 44-byte length: its 17 valid bytes are the body's
-    // tail, and the 23 bytes after them are the preceding frame's tail (what a
+    // frame keeps the fixed 43-byte length: its 20 valid bytes are the body's
+    // tail, and the 19 bytes after them are the preceding frame's tail (what a
     // reused fixed-length buffer retains), not zero and not trimmed off. This
     // pins the exact segment words and the final frame's carry-forward layout.
     #[test]
@@ -664,24 +664,24 @@ mod tests {
         assert_eq!(xfe_frame_count(137), 4);
         let frames = xfe_frames(cmd::PAIRING_CHECK, &body);
         // The exact segment words of a four-frame report.
-        let words = [0x4004u16, 0x0001, 0x0002, 0x8011];
+        let words = [0x4004u16, 0x0001, 0x0002, 0x8014];
         for (k, f) in frames.iter().enumerate() {
             assert_eq!(f[0], XFE_REPORT);
             assert_eq!(f[1], cmd::PAIRING_CHECK);
             assert_eq!(u16::from_le_bytes([f[2], f[3]]), words[k]);
         }
-        // The three leading frames carry their 40-byte body slices in full.
+        // The three leading frames carry their 39-byte body slices in full.
         for k in 0..3 {
             let off = k * XFE_CHUNK;
             assert_eq!(&frames[k][XFE_HEADER_LEN..], &body[off..off + XFE_CHUNK]);
         }
-        // The final frame: 17 valid body bytes, then the 23-byte tail of the
-        // third frame (body[97..120]) — not zero, not dropped.
+        // The final frame: 20 valid body bytes, then the 19-byte tail of the
+        // third frame (body[98..117]) — not zero, not dropped.
         let last = &frames[3];
-        assert_eq!(&last[XFE_HEADER_LEN..XFE_HEADER_LEN + 17], &body[120..137]);
-        assert_eq!(&last[XFE_HEADER_LEN + 17..], &frames[2][XFE_HEADER_LEN + 17..]);
-        assert_eq!(&last[XFE_HEADER_LEN + 17..], &body[97..120]);
-        assert!(last[XFE_HEADER_LEN + 17..].iter().any(|&b| b != 0));
+        assert_eq!(&last[XFE_HEADER_LEN..XFE_HEADER_LEN + 20], &body[117..137]);
+        assert_eq!(&last[XFE_HEADER_LEN + 20..], &frames[2][XFE_HEADER_LEN + 20..]);
+        assert_eq!(&last[XFE_HEADER_LEN + 20..], &body[98..117]);
+        assert!(last[XFE_HEADER_LEN + 20..].iter().any(|&b| b != 0));
         // Every frame stays the full fixed length.
         assert!(frames.iter().all(|f| f.len() == XFE_FRAME_LEN));
         // The keyboard reads only the valid prefix, so the object round-trips.
@@ -692,7 +692,7 @@ mod tests {
     fn the_0xfe_transport_refuses_small_bodies_and_bad_indices() {
         // A body that fits a direct SET is never fragmented.
         assert!(xfe_frame(cmd::PAIRING_CHECK, &obj(XFE_DIRECT_MAX), 0).is_err());
-        // The boundary: 44 bytes is the first fragmented length (two frames).
+        // The boundary: 43 bytes is the first fragmented length (two frames).
         assert_eq!(xfe_frame_count(XFE_DIRECT_MAX + 1), 2);
         assert!(xfe_frame(cmd::PAIRING_CHECK, &obj(XFE_DIRECT_MAX + 1), 0).is_ok());
         // An index past the last frame.
