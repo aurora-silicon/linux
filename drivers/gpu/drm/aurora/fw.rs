@@ -1735,11 +1735,12 @@ pub(crate) fn restart_blamed_qid(stamp: u32) -> i32 {
     }
 }
 
-/// An M5 firmware restart's verdict (`m5_restart_culprit`).
+/// What an M5 firmware restart's blame names (`m5_restart_blame`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum M5Restart {
-    /// The blamed queue is a render queue of this ASID's VM with work in flight: the VM is guilty.
-    Guilty(u32),
+pub(crate) enum M5Blame {
+    /// The blamed queue is a render pair of this ASID's VM with work in flight: a suspect
+    /// (`progress_verdict`), as every pair with a running render is.
+    Render(u32),
     /// The blamed queue is a compute queue, which a restart does not fail.
     Compute,
     /// The blamed queue holds nothing in flight.
@@ -1748,31 +1749,31 @@ pub(crate) enum M5Restart {
     Unowned,
 }
 
-/// Whose hang an M5 (HAL300) firmware restart is, as stock judges one there. M5 firmware leaves
-/// no evidence to check its blame against: its recovery record and slot mask are only logged,
-/// and no slot keys are sampled, so the firmware's blame stands unconfirmed (`Attribution::Firmware`,
-/// g17/initdata.rs:2315-2323, g17/recovery/attribution.rs:189-193, 241-244), and M5 keeps no
-/// collateral marks, so a first blame counts (`marks_collateral`, `collateral_before` and
-/// `note_collateral` are off on M5, g17/runtime/events.rs:256-268). That blame fails only a
-/// render: `settle_blamed_render` looks for the render pair holding the QID
-/// (g17/runtime/render/settle.rs:285-302), whose VM then fails with EIO and loses its device
-/// (`fail_after_observation`, g17/queue/render.rs:3617-3716). A blamed compute queue's command is
-/// not failed by the restart, and a queue with nothing in flight leaves the blame unresolved
-/// (`oldest_spared` None, g17/recovery.rs:636-638). `candidates` are the queues registered as the
-/// blamed QID's owner was at the event: `(fs or compute QID, TA QID or u32::MAX, ASID, commands
-/// in flight)`.
-pub(crate) fn m5_restart_culprit(
+/// What an M5 (HAL300) firmware restart's blame names. M5 firmware leaves no evidence to check
+/// its blame against: its recovery record and slot mask are only logged, and no slot keys are
+/// sampled (`Attribution::Firmware`, g17/initdata.rs:2315-2323, g17/recovery/attribution.rs:
+/// 189-193, 241-244). Stock keeps no collateral marks on M5, so its first blame of a render pair
+/// with work in flight fails that pair's VM (`marks_collateral`, `collateral_before` and
+/// `note_collateral` are off on M5, g17/runtime/events.rs:256-268; `settle_blamed_render`,
+/// g17/runtime/render/settle.rs:285-302; `fail_after_observation`, g17/queue/render.rs:
+/// 3617-3716). Here the blamed pair is a suspect, judged by the progress rule with every pair
+/// running a render (`Firmware::m5_restart_verdict`). A blamed compute queue's command is not
+/// failed by the restart, and a queue with nothing in flight leaves the blame unresolved
+/// (`oldest_spared` None, g17/recovery.rs:636-638). `candidates` are the queues registered as
+/// the blamed QID's owner was at the event: `(fs or compute QID, TA QID or u32::MAX, ASID,
+/// commands in flight)`.
+pub(crate) fn m5_restart_blame(
     blamed_qid: i32,
     candidates: impl IntoIterator<Item = (u32, u32, u32, usize)>,
-) -> M5Restart {
+) -> M5Blame {
     let Ok(blamed) = u32::try_from(blamed_qid) else {
-        return M5Restart::Unowned;
+        return M5Blame::Unowned;
     };
     let Some((_, aux, asid, in_flight)) = candidates
         .into_iter()
         .find(|&(qid, aux, _, _)| qid == blamed || aux == blamed)
     else {
-        return M5Restart::Unowned;
+        return M5Blame::Unowned;
     };
     if aux == u32::MAX {
         /* Not stock: stock marks a blamed compute queue's VM guilty for good (`recovery_guilty`,
@@ -1781,12 +1782,12 @@ pub(crate) fn m5_restart_culprit(
          * VM's render hang (the J714s's integ-2 watchdog row, render-shared, gen 2), and stock's
          * mark would have cost that innocent its device. A compute queue that really hangs is
          * caught by the SKSM watchdog with a ContextKill (that row's compute steps), so a blamed
-         * compute queue convicts nobody here. */
-        M5Restart::Compute
+         * compute queue makes nobody a suspect here. */
+        M5Blame::Compute
     } else if in_flight == 0 {
-        M5Restart::Idle
+        M5Blame::Idle
     } else {
-        M5Restart::Guilty(asid)
+        M5Blame::Render(asid)
     }
 }
 
@@ -1871,34 +1872,35 @@ enum Blame {
     Guilty(u32),
     /// Unconfirmed, the first time: the VM's work is discarded with everyone's, the VM kept.
     Collateral(u32),
-    /// The progress rule over the running renders (`g17p_progress_verdict`).
-    Running(G17pProgress),
+    /// The progress rule over the running renders (`progress_verdict`).
+    Running(Progress),
     None,
 }
 
-/// The progress rule's verdict at a G17P restart (`g17p_progress_verdict`), as ASID bit masks:
-/// the VMs with a running render, those guilty among them, and those whose VM had failed before.
+/// The progress rule's verdict at a G17P or M5 restart (`progress_verdict`), as ASID bit masks:
+/// the suspected VMs, those guilty among them, and those whose VM had failed before.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct G17pProgress {
+pub(crate) struct Progress {
     pub(crate) suspects: u64,
     pub(crate) guilty: u64,
     pub(crate) failed: u64,
 }
 
-/// The progress rule at a G17P restart over the render pairs with a running render (tiler
-/// started, fragment end unwritten): `(asid, repeated, failed)` for each, `repeated` when the
-/// pair had a running render at the previous restart too and none of its work ran to its end
-/// since (`StampSlot::running_before`), `failed` when its VM had failed before. Each such VM is
+/// The progress rule at a G17P or M5 restart over the suspected render pairs: each with a
+/// running render (tiler started, fragment end unwritten), and on M5 the blamed pair with work in
+/// flight (`m5_restart_blame`). `(asid, repeated, failed)` for each, `repeated` when the pair was
+/// suspected at the previous restart too and none of its work ran to its end since
+/// (`StampSlot::running_before`), `failed` when its VM had failed before. Each such VM is
 /// suspected. Those whose VM had failed come first and alone are guilty, as stock's `culprit`
 /// takes a VM an earlier recovery found guilty (g17/runtime/render/recovery.rs:116-132); else
 /// those with a repeated pair are. A hang never retires its render, so its pair is running at
 /// each restart without progress in between; an innocent's work runs and retires between them.
 /// The cost: a slow innocent whose renders are running at two restarts in a row, its pair
-/// retiring nothing in between, is convicted. `None` without a running render.
-pub(crate) fn g17p_progress_verdict(
+/// retiring nothing in between, is convicted. `None` without a suspect.
+pub(crate) fn progress_verdict(
     running: impl IntoIterator<Item = (u32, bool, bool)>,
-) -> Option<G17pProgress> {
-    let mut v = G17pProgress {
+) -> Option<Progress> {
+    let mut v = Progress {
         suspects: 0,
         guilty: 0,
         failed: 0,
@@ -6754,12 +6756,12 @@ impl Firmware {
                 let verdict = (!is_classic && !is_m5).then(|| {
                     self.g17p_restart_verdict(fw_gen, blamed_qid, blamed_gen, fault_asid, fault_gen)
                 });
-                /* M5: the VM of a blamed render in flight at the halt, as stock judges M5
-                 * restarts (`m5_restart_culprit`). */
+                /* M5: by the progress rule over the blamed render pair and the running ones, as
+                 * on G17P (`m5_restart_verdict`). */
                 let m5_guilty = if is_m5 {
-                    self.m5_restart_verdict(fw_gen, blamed_qid, blamed_gen)
+                    self.m5_restart_verdict(fw_gen, blamed_qid, blamed_gen, fault_asid)
                 } else {
-                    None
+                    0
                 };
 
                 /* Wait for any in-progress host kick publishers to drain out of rings/PointerBlocks
@@ -6904,13 +6906,12 @@ impl Firmware {
                             }
                             continue;
                         }
-                        /* M5: every queue of the guilty VM registered before the restart fails, as
+                        /* M5: every queue of a guilty VM registered before the restart fails, as
                          * stock fails the VM of a blamed render (`settle_render_vm` and
                          * `fail_compute_vm`, g17/runtime/render.rs:1413-1434, g17/runtime.rs:
                          * 3449-3470); a blamed compute queue fails nothing. */
                         let blamed = if is_m5 {
-                            m5_guilty
-                                .is_some_and(|asid| ent.asid == asid && ent.reg_gen < fault_gen)
+                            m5_guilty & (1u64 << (ent.asid & 63)) != 0 && ent.reg_gen < fault_gen
                         } else {
                             blamed_qid >= 0
                                 && ent.reg_gen == blamed_gen
@@ -6959,58 +6960,174 @@ impl Firmware {
         }
     }
 
-    /// M5: the verdict of firmware restart `fw_gen` blaming `blamed_qid` (registration
-    /// `blamed_gen`), read while firmware is halted in phase 1 (`m5_restart_culprit`), logged as
-    /// the G17P verdict is. Returns the guilty VM's ASID.
-    fn m5_restart_verdict(&self, fw_gen: u64, blamed_qid: i32, blamed_gen: u64) -> Option<u32> {
-        let verdict = {
-            let slots = self.slots.lock();
-            m5_restart_culprit(
-                blamed_qid,
-                slots
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(q, e)| e.as_ref().map(|e| (q, e)))
-                    .filter(|(_, e)| e.reg_gen == blamed_gen)
-                    .map(|(q, e)| (q as u32, e.aux_qid, e.asid, e.slot.in_flight())),
-            )
+    /// M5: whose fault firmware restart `fw_gen` blaming `blamed_qid` (registration
+    /// `blamed_gen`) is, read while firmware is halted in phase 1, by the progress rule as on
+    /// G17P (`g17p_restart_verdict`). What completed before the halt retires first. A page fault
+    /// (`fault_asid`) names its VM guilty. Else the suspects are the blamed render pair, when it
+    /// has work in flight (`m5_restart_blame`), and every pair with a running render (tiler
+    /// started, fragment end unwritten, from the pair's M5 pass records,
+    /// `StampSlot::running_start`). A VM that had failed before comes first and alone is guilty;
+    /// else a VM is guilty when one of its pairs was a suspect at the previous restart too, with
+    /// none of its work run to its end in between (`StampSlot::running_before`). The rest are
+    /// collateral: their work in flight fails with ECANCELED, as before, and they keep their
+    /// devices. A blamed compute queue makes nobody a suspect.
+    ///
+    /// Not stock: stock's first blame of a render pair with work in flight fails its VM, as M5
+    /// keeps no collateral marks (`m5_restart_blame`). On the J714s integ-7 render-shared row the
+    /// firmware's first restart blamed the innocent's pair (queue 6), whose frames were in flight
+    /// while the hang client's render ran, and the innocent lost its device; the next restart
+    /// blamed the hang's pair (queue 9) again. A render that really hangs never retires, so its
+    /// pair is suspected at each restart without progress in between.
+    ///
+    /// Logged as the G17P verdict is, one line per suspect beside the firmware's blamed queue.
+    /// Returns the guilty VMs' ASIDs, one bit each.
+    fn m5_restart_verdict(
+        &self,
+        fw_gen: u64,
+        blamed_qid: i32,
+        blamed_gen: u64,
+        fault_asid: u32,
+    ) -> u64 {
+        /* The restart's number: the recoveries before it. */
+        let restart = self.reset_generation();
+        let slots = self.slots.lock();
+        /* What completed before the halt retires first: it is the progress a pair made. */
+        for ent in slots.iter().flatten() {
+            // SAFETY: as in `retire_qid_hardirq`.
+            let hw_stamp = unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) };
+            ent.slot.retire_hardirq(hw_stamp, shim::timer_counter());
+        }
+        let is_render = |e: &SlotEntry| e.watch.is_some_and(|w| w.sksm.is_some_and(|s| s.render));
+        let owner = |(q, e): &(usize, &SlotEntry)| {
+            e.reg_gen == blamed_gen
+                && blamed_qid >= 0
+                && (*q as i32 == blamed_qid || e.aux_qid as i32 == blamed_qid)
         };
-        if !self.raw_dev.is_null() {
+        let blame = m5_restart_blame(
+            blamed_qid,
+            slots
+                .iter()
+                .enumerate()
+                .filter_map(|(q, e)| e.as_ref().map(|e| (q, e)))
+                .filter(|(_, e)| e.reg_gen == blamed_gen)
+                .map(|(q, e)| (q as u32, e.aux_qid, e.asid, e.slot.in_flight())),
+        );
+        /* Each render pair suspected: its QID, entry, and its running render's tiler start. */
+        let suspects = || {
+            slots
+                .iter()
+                .enumerate()
+                .filter_map(|(q, e)| e.as_ref().map(|e| (q, e)))
+                .filter(|(_, e)| is_render(e))
+                .filter_map(move |(q, e)| {
+                    let start = e.slot.running_start();
+                    let blamed = matches!(blame, M5Blame::Render(_)) && owner(&(q, e));
+                    (start.is_some() || blamed).then_some((q, e, start))
+                })
+        };
+        let dev = (!self.raw_dev.is_null()).then(|| {
             // SAFETY: `raw_dev` is live for `Firmware` lifetime.
-            let dev: &kernel::device::Device =
-                unsafe { kernel::device::Device::from_raw(self.raw_dev) };
-            match verdict {
-                M5Restart::Guilty(asid) => dev_warn!(
+            unsafe { kernel::device::Device::from_raw(self.raw_dev) }
+        });
+        let dev: Option<&kernel::device::Device> = dev;
+        let now_ns = shim::counter_to_ns(shim::timer_counter(), shim::timer_freq());
+        for (qid, e, start) in suspects() {
+            let (Some(dev), Some(start)) = (dev, start) else {
+                continue;
+            };
+            let age_us = now_ns.saturating_sub(shim::counter_to_ns(
+                start,
+                crate::fence::COMMAND_TIMESTAMP_HZ,
+            )) / 1000;
+            dev_warn!(
+                dev,
+                "M5 recovery gen {}: running render of asid {} (queues {}/{}): tiler start {} ({} us before the halt)\n",
+                fw_gen,
+                e.asid,
+                e.aux_qid,
+                qid,
+                start,
+                age_us,
+            );
+        }
+        let mut running = 0u64;
+        let progress = if fault_asid != 0 {
+            None
+        } else {
+            let v = progress_verdict(suspects().map(|(_, e, start)| {
+                if start.is_some() {
+                    running |= 1u64 << (e.asid & 63);
+                }
+                (e.asid, e.slot.running_before(restart), e.slot.vm_failed())
+            }));
+            for (_, e, _) in suspects() {
+                e.slot.note_running(restart);
+            }
+            v
+        };
+        drop(slots);
+        let guilty = match progress {
+            _ if fault_asid != 0 => 1u64 << (fault_asid & 63),
+            Some(p) => p.guilty,
+            None => 0,
+        };
+        let Some(dev) = dev else {
+            return guilty;
+        };
+        let line = |asid: u32, is_guilty: bool, why: &str| {
+            if is_guilty {
+                dev_warn!(
                     dev,
-                    "M5 recovery gen {}: firmware blamed queue {}; asid {} guilty: its render was in flight; its VM's work fails\n",
+                    "M5 recovery gen {}: firmware blamed queue {}; asid {} guilty: {}; its VM's work fails\n",
                     fw_gen,
                     blamed_qid,
                     asid,
-                ),
-                M5Restart::Compute => dev_warn!(
+                    why,
+                );
+            } else {
+                dev_warn!(
                     dev,
-                    "M5 recovery gen {}: firmware blamed queue {}; no culprit: a compute queue, which a restart does not fail\n",
+                    "M5 recovery gen {}: firmware blamed queue {}; asid {} collateral, its work discarded and its device kept: {}\n",
                     fw_gen,
                     blamed_qid,
-                ),
-                M5Restart::Idle => dev_warn!(
-                    dev,
-                    "M5 recovery gen {}: firmware blamed queue {}; no culprit: nothing of it was in flight\n",
-                    fw_gen,
-                    blamed_qid,
-                ),
-                M5Restart::Unowned => dev_warn!(
-                    dev,
-                    "M5 recovery gen {}: firmware blamed queue {}; no culprit: no queue holds it\n",
-                    fw_gen,
-                    blamed_qid,
-                ),
+                    asid,
+                    why,
+                );
             }
+        };
+        if fault_asid != 0 {
+            line(fault_asid, true, "a GPU page fault of its VM");
+        } else if let Some(p) = progress {
+            for asid in (0..64u32).filter(|a| p.suspects & (1u64 << a) != 0) {
+                let bit = 1u64 << asid;
+                let why = if p.guilty & bit == 0 {
+                    if running & bit != 0 {
+                        "its render was running"
+                    } else {
+                        "its blamed render was in flight"
+                    }
+                } else if p.failed != 0 {
+                    "its VM had failed before this restart"
+                } else {
+                    "its render pair was a suspect at the previous restart too, and none of its work ran to its end since"
+                };
+                line(asid, p.guilty & bit != 0, why);
+            }
+        } else {
+            let why = match blame {
+                M5Blame::Compute => "a compute queue, which a restart does not fail",
+                M5Blame::Unowned => "no queue holds it",
+                M5Blame::Idle | M5Blame::Render(_) => "nothing of it was in flight",
+            };
+            dev_warn!(
+                dev,
+                "M5 recovery gen {}: firmware blamed queue {}; no culprit: {}\n",
+                fw_gen,
+                blamed_qid,
+                why,
+            );
         }
-        match verdict {
-            M5Restart::Guilty(asid) => Some(asid),
-            _ => None,
-        }
+        guilty
     }
 
     /// G17P: whose fault a firmware restart is, read while firmware is halted in phase 1. The
@@ -7020,7 +7137,7 @@ impl Firmware {
     /// - What completed before the halt retires now.
     /// - A page fault (`fault_asid`) names its VM: guilty (`fault_override`).
     /// - Else every VM with a running render (tiler started, fragment end unwritten) is
-    ///   suspected, by the progress rule (`g17p_progress_verdict`). One whose VM failed before
+    ///   suspected, by the progress rule (`progress_verdict`). One whose VM failed before
     ///   comes first and is guilty, as stock's `culprit` takes a VM an earlier recovery found
     ///   guilty. Otherwise a VM is guilty only when one of its render pairs had a running render
     ///   at the previous restart too, with none of the pair's work run to its end in between
@@ -7087,7 +7204,7 @@ impl Firmware {
                 .enumerate()
                 .filter_map(|(qid, o)| o.as_ref().map(|e| (qid, e)))
                 .filter(|(_, e)| is_render(e))
-                .filter_map(|(qid, e)| e.slot.g17p_running_start().map(|start| (qid, e, start)))
+                .filter_map(|(qid, e)| e.slot.running_start().map(|start| (qid, e, start)))
         };
         for (qid, e, start) in running() {
             if !self.raw_dev.is_null() {
@@ -7110,7 +7227,7 @@ impl Firmware {
                 );
             }
         }
-        let progress = g17p_progress_verdict(
+        let progress = progress_verdict(
             running().map(|(_, e, _)| (e.asid, e.slot.running_before(restart), e.slot.vm_failed())),
         );
         let (verdict, why) = if fault_asid != 0 {

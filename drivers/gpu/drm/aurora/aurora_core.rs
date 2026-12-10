@@ -100,17 +100,36 @@ mod tests {
 
     /// The J714s's integ-2 watchdog row (2026-12-10, results 20261210T112809Z): each M5 restart's
     /// event words (`fw event tag=4 w=[..]`, the generation's two words, then the stamp) and the
-    /// queues it found, judged as stock judges M5 restarts. The recovery records beside them
+    /// queues it found, as `m5_restart_blame` names them. The recovery records beside them
     /// (reason, slots walked, slot mask) are only logged, as stock logs them, and steer nothing.
+    /// A blamed render pair with work in flight is a suspect now, no longer guilty at once: the
+    /// progress rule convicts it only when it was a suspect at the previous restart too.
     #[test]
     fn test_m5_restart_blame() {
-        use fw::{m5_restart_culprit, restart_blamed_qid, M5Restart};
+        use fw::{m5_restart_blame, progress_verdict, restart_blamed_qid, M5Blame, Progress};
         const NONE: u32 = u32::MAX;
         /* render-alone, gen 1, w=[0x0,0x0,0x7,0x0], record reason 0, slots walked 1, slot mask
-         * 0x2: the hang client (asid 8) alone, its render pair 6/7 in flight. */
+         * 0x2: the hang client (asid 8) alone, its render pair 6/7 in flight. A suspect, and a
+         * first one: collateral; its next restart convicts it (integ-2 convicted it here). */
         let alone = [(7, 6, 8, 1usize), (35, NONE, 8, 0)];
         assert_eq!(restart_blamed_qid(0x7), 7);
-        assert_eq!(m5_restart_culprit(7, alone), M5Restart::Guilty(8));
+        assert_eq!(m5_restart_blame(7, alone), M5Blame::Render(8));
+        assert_eq!(
+            progress_verdict([(8, false, false)]),
+            Some(Progress {
+                suspects: 1 << 8,
+                guilty: 0,
+                failed: 0,
+            })
+        );
+        assert_eq!(
+            progress_verdict([(8, true, false)]),
+            Some(Progress {
+                suspects: 1 << 8,
+                guilty: 1 << 8,
+                failed: 0,
+            })
+        );
         /* render-shared: the innocent (asid 8) started first, on compute QIDs 35-37 and pair
          * 6/7; the hang client (asid 9) 3 s later, on compute QID 38 and pair 8/9. */
         let shared = [
@@ -122,27 +141,142 @@ mod tests {
             (9, 8, 9, 1),
         ];
         /* gen 2, w=[0x1,0x0,0x24,0x0], record reason 2, slots walked 3, slot mask 0x441: the
-         * firmware blamed the innocent's compute QID 36. A restart fails no compute command, so
-         * the innocent keeps its device (integ-2 failed its VM here). */
+         * firmware blamed the innocent's compute QID 36. A restart fails no compute command and
+         * the blame makes nobody a suspect, so the innocent keeps its device (integ-2 failed its
+         * VM here). Pairs running then are first suspects: nobody is convicted. */
         assert_eq!(restart_blamed_qid(0x24), 36);
-        assert_eq!(m5_restart_culprit(36, shared), M5Restart::Compute);
+        assert_eq!(m5_restart_blame(36, shared), M5Blame::Compute);
+        assert_eq!(
+            progress_verdict([(8, false, false), (9, false, false)]).map(|p| p.guilty),
+            Some(0)
+        );
         /* gen 3, w=[0x2,0x0,0x9,0x0], record reason 2, slots walked 1, slot mask 0x2: the hang
-         * client's render, in flight: its VM is guilty, by its 3D or its TA QID. */
+         * client's render, in flight, by its 3D or its TA QID: a suspect. */
         assert_eq!(restart_blamed_qid(0x9), 9);
-        assert_eq!(m5_restart_culprit(9, shared), M5Restart::Guilty(9));
-        assert_eq!(m5_restart_culprit(8, shared), M5Restart::Guilty(9));
+        assert_eq!(m5_restart_blame(9, shared), M5Blame::Render(9));
+        assert_eq!(m5_restart_blame(8, shared), M5Blame::Render(9));
         /* A blamed render with nothing in flight, a QID nobody holds, and a restart that names
-         * no queue (stamp -1) or an impossible one: no culprit. */
-        assert_eq!(m5_restart_culprit(9, [(9, 8, 9, 0usize)]), M5Restart::Idle);
-        assert_eq!(m5_restart_culprit(40, shared), M5Restart::Unowned);
+         * no queue (stamp -1) or an impossible one: no suspect. */
+        assert_eq!(m5_restart_blame(9, [(9, 8, 9, 0usize)]), M5Blame::Idle);
+        assert_eq!(m5_restart_blame(40, shared), M5Blame::Unowned);
         assert_eq!(restart_blamed_qid(u32::MAX), -1);
         assert_eq!(restart_blamed_qid(128), -1);
-        assert_eq!(m5_restart_culprit(-1, shared), M5Restart::Unowned);
+        assert_eq!(m5_restart_blame(-1, shared), M5Blame::Unowned);
         /* A compute slot's TA QID is u32::MAX: a restart naming no queue never matches one. */
         assert_eq!(
-            m5_restart_culprit(restart_blamed_qid(u32::MAX), shared),
-            M5Restart::Unowned
+            m5_restart_blame(restart_blamed_qid(u32::MAX), shared),
+            M5Blame::Unowned
         );
+    }
+
+    /// The J714s's integ-7 watchdog row (2026-12-10, results 20261210T164847Z), render-shared:
+    /// the innocent client (asid 8) started first, on compute QIDs 40-42 and render pair 6/7;
+    /// the hang client (asid 9) at 215.6 s, on compute QID 43 and pair 8/9 (the verdicts placed
+    /// QIDs 6 and 9 in their VMs). Gen 2, `w=[0x1,0x0,0x6,0x0]`, record reason 0, slots walked
+    /// 2, slot word 0x2c6e, slot mask 0x3: the firmware blamed the innocent's TA queue 6, its
+    /// frames in flight, while the hang client's render, submitted 60 ms before, was in flight
+    /// too (the restart discarded it). integ-7 convicted the innocent there. Gen 3,
+    /// `w=[0x2,0x0,0x9,0x0]`, reason 0, slots walked 1, slot word 0x2c93, slot mask 0x2: the
+    /// hang client's 3D queue 9, its resubmitted hang in flight. The log has no M5 pass records:
+    /// the running render's words, `[tiler start, tiler end, fragment start, fragment end]`, are
+    /// `test_fw_times_charge_engine_time`'s with the fragment end unwritten.
+    #[test]
+    fn test_m5_progress_rule_j714s_integ7() {
+        use fence::FwTimes;
+        use fw::{m5_restart_blame, progress_verdict, restart_blamed_qid, M5Blame, Progress};
+        const NONE: u32 = u32::MAX;
+        let freq = fence::COMMAND_TIMESTAMP_HZ;
+        let new_slot = |qid| {
+            kernel::sync::Arc::pin_init(
+                fence::StampSlot::new_with_base(qid, 0, core::ptr::null_mut()),
+                GFP_KERNEL,
+            )
+        };
+        let (inn, hang) = (ok!(new_slot(7)), ok!(new_slot(9)));
+        let push = |slot: &fence::StampSlot, p: *const u64| {
+            Value::value(slot.push_full(
+                &mut Value::value(slot.prepare(false))?,
+                None,
+                FwTimes::M5Render(p),
+            ))
+        };
+        let queues = |inn: usize, hang: usize| {
+            [
+                (40, NONE, 8, 1usize),
+                (41, NONE, 8, 1),
+                (42, NONE, 8, 1),
+                (7, 6, 8, inn),
+                (43, NONE, 9, 1),
+                (9, 8, 9, hang),
+            ]
+        };
+        let queued: [u64; 4] = [0, 0, 0, 0];
+        let running: [u64; 4] = [5000, 0, 6000, 0];
+        let done: [u64; 4] = [5000, 0, 6000, 6000 + freq];
+        /* Gen 2: the innocent's frame waits, blamed; the hang runs. Both are first suspects. */
+        let (_i1, _) = ok!(push(&inn, queued.as_ptr()));
+        let (_h1, _) = ok!(push(&hang, running.as_ptr()));
+        assert_eq!(restart_blamed_qid(0x6), 6);
+        assert_eq!(
+            m5_restart_blame(6, queues(inn.in_flight(), hang.in_flight())),
+            M5Blame::Render(8)
+        );
+        assert_eq!(
+            (inn.running_start(), hang.running_start()),
+            (None, Some(5000))
+        );
+        let v2 = progress_verdict([
+            (8, inn.running_before(2), inn.vm_failed()),
+            (9, hang.running_before(2), hang.vm_failed()),
+        ]);
+        let both = (1u64 << 8) | (1u64 << 9);
+        assert_eq!(
+            v2,
+            Some(Progress {
+                suspects: both,
+                guilty: 0,
+                failed: 0,
+            })
+        );
+        inn.note_running(2);
+        hang.note_running(2);
+        /* The restart cancels both VMs' work in flight, as before; the innocent's next frame
+         * runs to its end and retires, and the hang client submits its hang again. */
+        inn.abort_all(ECANCELED);
+        hang.abort_all(ECANCELED);
+        let (_i2, si2) = ok!(push(&inn, done.as_ptr()));
+        assert_eq!(inn.retire_hardirq(si2, 1), 1);
+        let (_i3, _) = ok!(push(&inn, running.as_ptr()));
+        let (_h2, _) = ok!(push(&hang, running.as_ptr()));
+        /* Gen 3: the hang's pair is a suspect again with nothing retired: guilty. The innocent's
+         * running pair retired a frame since: collateral again. */
+        assert_eq!(restart_blamed_qid(0x9), 9);
+        assert_eq!(
+            m5_restart_blame(9, queues(inn.in_flight(), hang.in_flight())),
+            M5Blame::Render(9)
+        );
+        let v3 = progress_verdict([
+            (8, inn.running_before(3), inn.vm_failed()),
+            (9, hang.running_before(3), hang.vm_failed()),
+        ]);
+        assert_eq!(
+            v3,
+            Some(Progress {
+                suspects: both,
+                guilty: 1 << 9,
+                failed: 0,
+            })
+        );
+        /* Had the hang's render not started by gen 2 (neither running nor blamed), gen 3 would
+         * have been its first suspicion: collateral, convicted at its next restart. */
+        let late = ok!(new_slot(9));
+        let (_l1, _) = ok!(push(&late, queued.as_ptr()));
+        assert!(late.running_start().is_none());
+        late.abort_all(ECANCELED);
+        let (_l2, _) = ok!(push(&late, running.as_ptr()));
+        assert!(!late.running_before(3));
+        late.note_running(3);
+        assert!(late.running_before(4));
     }
 
     #[test]
@@ -3494,7 +3628,7 @@ mod tests {
     #[test]
     fn test_g17p_progress_rule_j700_row() {
         use fence::FwTimes;
-        use fw::{g17p_progress_verdict, G17pProgress};
+        use fw::{progress_verdict, Progress};
         let new_slot = |qid| {
             kernel::sync::Arc::pin_init(
                 fence::StampSlot::new_with_base(qid, 0, core::ptr::null_mut()),
@@ -3515,15 +3649,15 @@ mod tests {
         let hang3: [u64; 2] = [7_093_793_734, 0];
         let (_i1, si1) = ok!(push(&inn, inn3.as_ptr()));
         let (_h1, sh1) = ok!(push(&hang, hang3.as_ptr()));
-        assert_eq!(inn.g17p_running_start(), Some(7_093_672_330));
-        assert_eq!(hang.g17p_running_start(), Some(7_093_793_734));
-        let v3 = g17p_progress_verdict([
+        assert_eq!(inn.running_start(), Some(7_093_672_330));
+        assert_eq!(hang.running_start(), Some(7_093_793_734));
+        let v3 = progress_verdict([
             (5, inn.running_before(2), inn.vm_failed()),
             (6, hang.running_before(2), hang.vm_failed()),
         ]);
         assert_eq!(
             v3,
-            Some(G17pProgress {
+            Some(Progress {
                 suspects: both,
                 guilty: 0,
                 failed: 0,
@@ -3546,20 +3680,20 @@ mod tests {
         let hang4: [u64; 2] = [7_096_782_320, 0];
         let (_i3, _) = ok!(push(&inn, inn4.as_ptr()));
         let (_h2, _) = ok!(push(&hang, hang4.as_ptr()));
-        let v4 = g17p_progress_verdict([
+        let v4 = progress_verdict([
             (5, inn.running_before(3), inn.vm_failed()),
             (6, hang.running_before(3), hang.vm_failed()),
         ]);
         assert_eq!(
             v4,
-            Some(G17pProgress {
+            Some(Progress {
                 suspects: both,
                 guilty: 1u64 << 6,
                 failed: 0,
             })
         );
         /* No running render: the blamed pair's front decides instead. */
-        assert_eq!(g17p_progress_verdict([]), None);
+        assert_eq!(progress_verdict([]), None);
     }
 
     /// The progress rule's cost, accepted: a slow innocent whose render is running at a restart,
@@ -3570,7 +3704,7 @@ mod tests {
     #[test]
     fn test_g17p_progress_rule_slow_innocent() {
         use fence::FwTimes;
-        use fw::{g17p_progress_verdict, G17pProgress};
+        use fw::{progress_verdict, Progress};
         let slot = ok!(kernel::sync::Arc::pin_init(
             fence::StampSlot::new_with_base(1, 0, core::ptr::null_mut()),
             GFP_KERNEL,
@@ -3592,8 +3726,8 @@ mod tests {
         let (_f2, s2) = ok!(push(second.as_ptr()));
         assert!(slot.running_before(8));
         assert_eq!(
-            g17p_progress_verdict([(5, slot.running_before(8), false)]),
-            Some(G17pProgress {
+            progress_verdict([(5, slot.running_before(8), false)]),
+            Some(Progress {
                 suspects: 1u64 << 5,
                 guilty: 1u64 << 5,
                 failed: 0,
@@ -3607,8 +3741,8 @@ mod tests {
         assert!(!slot.running_before(10));
         /* A VM that had failed before is guilty first, alone. */
         assert_eq!(
-            g17p_progress_verdict([(5, true, false), (6, false, true)]),
-            Some(G17pProgress {
+            progress_verdict([(5, true, false), (6, false, true)]),
+            Some(Progress {
                 suspects: (1u64 << 5) | (1u64 << 6),
                 guilty: 1u64 << 6,
                 failed: 1u64 << 6,
@@ -3635,7 +3769,7 @@ mod tests {
         assert_eq!(slot.retire_hardirq(stamp, 1), 1);
         assert!(!slot.collateral_before());
         /* No G17P render record: no pass to read. */
-        assert!(slot.g17p_running_start().is_none());
+        assert!(slot.running_start().is_none());
         assert!(slot.g17p_front().is_none());
     }
 
@@ -3796,13 +3930,13 @@ mod tests {
         let (f3, _) = ok!(push(later.as_ptr()));
         let (f4, s4) = ok!(push(unrun.as_ptr()));
         /* Stock's `running` skips the finished one; `front` is the first unfinished one. */
-        assert_eq!(slot.g17p_running_start(), Some(300));
+        assert_eq!(slot.running_start(), Some(300));
         assert_eq!(slot.g17p_front(), Some(G17pFront::Started));
         /* A restart blames the pair as collateral; the hang is interrupted, the rest kept. */
         slot.note_collateral();
         assert_eq!(slot.mark_g17p_restart(false), (1, 2));
         /* The failed one is no longer running; the next fresh one has not started. */
-        assert_eq!(slot.g17p_running_start(), None);
+        assert_eq!(slot.running_start(), None);
         assert_eq!(slot.g17p_front(), Some(G17pFront::Unstarted));
         /* After the restart: the first ran (its stamp), the second ends with ECANCELED behind
          * it, the third runs, and the last is retired without running. Only the executed ones

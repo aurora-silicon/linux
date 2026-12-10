@@ -1020,24 +1020,28 @@ impl StampSlot {
         )
     }
 
-    /// G17P render pair: the tiler start of its running render, the oldest pending one whose
+    /// SKSM render pair: the tiler start of its running render, the oldest pending one whose
     /// tiler started and whose fragment end is unwritten, skipping the ones that have not
     /// started and those a restart failed (stock `running` and `running_start`,
-    /// g17/queue/render.rs:2704-2725). `None` without one, or for a slot that is no G17P render
-    /// pair. Read while firmware is halted.
-    pub(crate) fn g17p_running_start(&self) -> Option<u64> {
+    /// g17/queue/render.rs:2704-2725). The pass is G17P's record, or the tiler start and the
+    /// fragment end 24 bytes on of M5's (stock `Memory::pass`,
+    /// g17/queue/render/memory.rs:803-813). `None` without one, or for a slot that is no SKSM
+    /// render pair. Read while firmware is halted.
+    pub(crate) fn running_start(&self) -> Option<u64> {
         let g = self.inner.lock();
         let mut i = g.tail;
         while i != g.head {
             let e = &g.ring[i & STAMP_RING_MASK];
-            let FwTimes::G17pRender(p) = e.fw_times else {
-                return None;
+            let [start, end] = match e.fw_times {
+                FwTimes::G17pRender(p) => g17p_pass(p),
+                FwTimes::M5Render(_) => match e.fw_times.words() {
+                    Some([start, _, _, end]) => [start, end],
+                    None => [0, 0],
+                },
+                _ => return None,
             };
-            if e.failed.is_none() {
-                let [start, end] = g17p_pass(p);
-                if start != 0 && end == 0 {
-                    return Some(start);
-                }
+            if e.failed.is_none() && start != 0 && end == 0 {
+                return Some(start);
             }
             i = i.wrapping_add(1);
         }
