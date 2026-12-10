@@ -39,6 +39,13 @@ SUITES = [
     ('trusted-keys', 'security/keys/trusted-keys/tests/.kunitconfig', False,
      ['security/keys/trusted-keys/', 'include/keys/trusted*'], []),
     ('spi-hid-apple', 'drivers/hid/spi-hid/.kunitconfig', False, ['drivers/hid/spi-hid/'], []),
+    ('hid-magicmouse', 'drivers/hid/hid-magicmouse.kunitconfig', False,
+     ['drivers/hid/hid-magicmouse*', 'drivers/hid/hid-apple-mtp-haptic*'],
+     ['hid-magicmouse*']),
+    ('dockchannel-hid', 'drivers/hid/dockchannel-hid/dockchannel-hid.kunitconfig', False,
+     ['drivers/hid/dockchannel-hid/', 'drivers/soc/apple/dockchannel*'], []),
+    ('apple-z2', 'drivers/input/touchscreen/apple_z2.kunitconfig', False, ['drivers/input/touchscreen/apple_z2*'], []),
+    ('macsmc-input', 'drivers/input/misc/macsmc-input.kunitconfig', False, ['drivers/input/misc/macsmc-input*'], []),
     ('pmgr-pwrstate', 'drivers/pmdomain/apple/.kunitconfig.pmgr-pwrstate', False, ['drivers/pmdomain/apple/'], []),
     ('macaudio', 'sound/soc/apple/macaudio.kunitconfig', False, ['sound/soc/apple/', 'sound/core/control.c'],
      ['--timeout=180', 'apple-speaker-*']),
@@ -62,6 +69,9 @@ SUITES = [
      ['drivers/soc/apple/*.rs', 'drivers/soc/apple/*_shim*', 'drivers/soc/apple/sep*', 'include/linux/apple-sep*',
       'include/uapi/linux/apple-sep.h', 'rust/'], ['apple_sep*']),
     ('aop', 'drivers/soc/apple/aop.kunitconfig', True, ['drivers/soc/apple/aop*', 'rust/'], ['apple_aop*']),
+    ('aop-capture-gate', 'sound/soc/apple/aop_audio.kunitconfig', True,
+     ['sound/soc/apple/aop_capture_gate.rs', 'sound/soc/apple/*capture-indicator*', 'include/linux/soc/apple/display.h',
+      'rust/'], ['snd_soc_apple_aop_capture_gate']),
 ]
 SMOKE = ['dcp-topology', 'asahi']
 # Code every KUnit kernel builds: the smoke set covers it.

@@ -38,6 +38,8 @@ private_rw = 0x00c0000000000c8b
 source = r'''
 #![allow(dead_code, unused_imports, private_interfaces)]
 extern crate self as kernel;
+#[path = "__ROOT__/../rt_scs.rs"]
+mod rt_scs;
 #[derive(Copy,Clone,Debug,Eq,PartialEq)] pub struct Error(i32);
 pub const EINVAL:Error=Error(22); pub const EAGAIN:Error=Error(11); pub const E2BIG:Error=Error(7);
 pub const EBUSY:Error=Error(16); pub const EOVERFLOW:Error=Error(75); pub const EIO:Error=Error(5);
@@ -153,6 +155,9 @@ pub mod mmu {
     impl Drop for VmBind{fn drop(&mut self){use std::sync::atomic::Ordering;assert_eq!(self.live.load(Ordering::Acquire),1);self.released.store(true,Ordering::Release);}}
 }
 pub mod cleanup {pub struct Deferred<T>(T);impl<T>Deferred<T>{pub fn new(v:T)->crate::Result<Self>{Ok(Self(v))}}impl<T>std::ops::Deref for Deferred<T>{type Target=T;fn deref(&self)->&T{&self.0}}}
+pub mod memacct {
+    __HEADROOM__
+}
 pub mod device {#[derive(Clone)]pub struct Device;impl AsRef<Device> for Device {fn as_ref(&self)->&Device{self}}}
 pub mod driver {pub struct AsahiDrmDevice(pub crate::device::Device);impl AsRef<crate::device::Device>for AsahiDrmDevice{fn as_ref(&self)->&crate::device::Device{&self.0}}}
 pub mod g16 {
@@ -3132,6 +3137,249 @@ pub mod g16 {
         assert_eq!(s.stats.cross_vm_retargets[1], 0);
     }
 
+    #[test]fn optional_ext_headroom_keeps_16_render_procs_within_8gb_budget(){
+        use g16::resources::{
+            BASE_RENDER_SLOTS, EXT_RENDER_TIERS, PB_HEAP_EXT_TIERS,
+            OPTIONAL_EXT_FW_VA_RESERVE, optional_ext_mem_reserve, optional_ext_admitted,
+            pb_heap_ext_eligible, render_ext_tier_bytes, pb_heap_ext_tier_bytes,
+            target_render_slots_for,
+        };
+        const MIB: u64 = 1024 * 1024;
+        // J615 8 GB RAM parameters: 7465 MiB RAM -> 67% device (5001 MiB), 50% client (3732 MiB),
+        // 4088 MiB private FW_ALLOC window.
+        let dev_limit = 7465 * MIB * 67 / 100;
+        let client_limit = 7465 * MIB / 2;
+        let fw_va_total = 4088 * MIB;
+        let base_render_arena = 177 * MIB;
+        let user_bos_per_proc = 20 * MIB;
+
+        // Test both simultaneous arrival (batch=16) and worst-case staggered arrival (8+8).
+        for first_batch in [16usize, 8] {
+            let mut dev_used = 378 * MIB; // compositor + kernel resident
+            let mut fw_va_used = 220 * MIB; // session + compositor private arenas
+            let mut active_vms: u32 = 1; // compositor
+            let mut client_used = [0u64; 16];
+            let mut slots = [BASE_RENDER_SLOTS; 16];
+            let mut single_slots = [BASE_RENDER_SLOTS; 16];
+            let mut pb_ext = [[false; PB_HEAP_EXT_TIERS.len()]; 16];
+            let mut last_ns = [0u64; 16];
+            let mut burst = [0u32; 16];
+
+            let mut step_burst = |range: std::ops::Range<usize>,
+                                  dev_used: &mut u64,
+                                  fw_va_used: &mut u64,
+                                  active_vms: &mut u32| {
+                // Mandatory base RenderArena + Mesa user BOs for newly arriving processes.
+                for i in range.clone() {
+                    let mandatory = base_render_arena + user_bos_per_proc;
+                    assert!(
+                        *dev_used + mandatory <= dev_limit,
+                        "batch={first_batch} VM {i} mandatory alloc hit ENOMEM: used={} MiB + {} MiB > {} MiB",
+                        *dev_used / MIB, mandatory / MIB, dev_limit / MIB
+                    );
+                    assert!(
+                        *fw_va_used + base_render_arena <= fw_va_total,
+                        "batch={first_batch} VM {i} mandatory alloc exhausted FW_ALLOC"
+                    );
+                    *dev_used += mandatory;
+                    client_used[i] += mandatory;
+                    *fw_va_used += base_render_arena;
+                    *active_vms += 1;
+                }
+                // Run 5 back-to-back single-pass light renders (< 2 ms gap) per live VM.
+                for frame in 1..=5u64 {
+                    for i in 0..range.end {
+                        let now = 10_000_000 + frame * 500_000;
+                        let (target, single) = target_render_slots_for(
+                            &mut last_ns[i], &mut burst[i], now, 1, 0, 0,
+                            slots[i], single_slots[i], *active_vms,
+                        );
+                        single_slots[i] = single_slots[i].max(single);
+                        for (idx, &(start, end)) in EXT_RENDER_TIERS.iter().enumerate() {
+                            if start >= target { break; }
+                            if slots[i] <= start {
+                                let (mem_b, va_b) = render_ext_tier_bytes(end - start);
+                                let hr = crate::memacct::Headroom {
+                                    device: Some((dev_limit.saturating_sub(*dev_used), dev_limit)),
+                                    client: Some((client_limit.saturating_sub(client_used[i]), client_limit)),
+                                };
+                                if !optional_ext_admitted(hr, fw_va_total.saturating_sub(*fw_va_used), mem_b, va_b) {
+                                    break;
+                                }
+                                *dev_used += mem_b;
+                                client_used[i] += mem_b;
+                                *fw_va_used += va_b;
+                                slots[i] = end;
+                            }
+                            let _ = idx;
+                        }
+                        for (idx, &(start, end)) in PB_HEAP_EXT_TIERS.iter().enumerate() {
+                            if !pb_heap_ext_eligible(single_slots[i], idx, *active_vms, false)
+                                || slots[i] < EXT_RENDER_TIERS[idx].1
+                            {
+                                break;
+                            }
+                            if !pb_ext[i][idx] {
+                                let (mem_b, va_b) = pb_heap_ext_tier_bytes(end - start);
+                                let hr = crate::memacct::Headroom {
+                                    device: Some((dev_limit.saturating_sub(*dev_used), dev_limit)),
+                                    client: Some((client_limit.saturating_sub(client_used[i]), client_limit)),
+                                };
+                                if !optional_ext_admitted(hr, fw_va_total.saturating_sub(*fw_va_used), mem_b, va_b) {
+                                    break;
+                                }
+                                *dev_used += mem_b;
+                                client_used[i] += mem_b;
+                                *fw_va_used += va_b;
+                                pb_ext[i][idx] = true;
+                            }
+                        }
+                    }
+                }
+            };
+
+            step_burst(0..first_batch, &mut dev_used, &mut fw_va_used, &mut active_vms);
+            if first_batch < 16 {
+                step_burst(first_batch..16, &mut dev_used, &mut fw_va_used, &mut active_vms);
+            }
+            assert!(dev_used <= dev_limit, "total used {} MiB exceeded device limit", dev_used / MIB);
+            assert!(
+                fw_va_total - fw_va_used >= OPTIONAL_EXT_FW_VA_RESERVE,
+                "FW_ALLOC headroom {} MiB dropped below 512 MiB reserve",
+                (fw_va_total - fw_va_used) / MIB
+            );
+            // Under simultaneous 16-VM single-pass load, zero PB heap extensions are allocated
+            // and the full 25% device memory reserve remains free for user GEM_CREATE.
+            if first_batch == 16 {
+                assert!(pb_ext.iter().all(|p| !p[0] && !p[1]));
+                assert!(dev_limit - dev_used >= optional_ext_mem_reserve(dev_limit));
+            }
+        }
+    }
+
+    #[test]fn optional_ext_allows_single_heavy_vm_and_quarantine_escape(){
+        use g16::resources::{
+            BASE_RENDER_SLOTS, EXT_RENDER_TIERS, PB_HEAP_EXT_TIERS,
+            optional_ext_admitted, pb_heap_ext_eligible, render_ext_tier_bytes,
+            pb_heap_ext_tier_bytes, quarantine_required_render_slots,
+        };
+        const MIB: u64 = 1024 * 1024;
+        let dev_limit = 7465 * MIB * 67 / 100;
+        let client_limit = 7465 * MIB / 2;
+        let fw_va_total = 4088 * MIB;
+
+        // Single heavy 3D game on 8 GB (with 1.5 GiB textures + compositor) gets all 4 render
+        // extension tiers (48 slots) and both PB heap extension tiers (256 MiB).
+        let mut dev_used = 378 * MIB + 177 * MIB + 1536 * MIB;
+        let mut client_used = 177 * MIB + 1536 * MIB;
+        let mut fw_va_used = 220 * MIB + 177 * MIB;
+        for &(start, end) in &EXT_RENDER_TIERS {
+            let (mem_b, va_b) = render_ext_tier_bytes(end - start);
+            let hr = crate::memacct::Headroom {
+                device: Some((dev_limit - dev_used, dev_limit)),
+                client: Some((client_limit - client_used, client_limit)),
+            };
+            assert!(optional_ext_admitted(hr, fw_va_total - fw_va_used, mem_b, va_b));
+            dev_used += mem_b;
+            client_used += mem_b;
+            fw_va_used += va_b;
+        }
+        for (idx, &(start, end)) in PB_HEAP_EXT_TIERS.iter().enumerate() {
+            assert!(pb_heap_ext_eligible(EXT_RENDER_TIERS[idx].1, idx, 2, true));
+            let (mem_b, va_b) = pb_heap_ext_tier_bytes(end - start);
+            let hr = crate::memacct::Headroom {
+                device: Some((dev_limit - dev_used, dev_limit)),
+                client: Some((client_limit - client_used, client_limit)),
+            };
+            assert!(optional_ext_admitted(hr, fw_va_total - fw_va_used, mem_b, va_b));
+            dev_used += mem_b;
+            client_used += mem_b;
+            fw_va_used += va_b;
+        }
+        // Single-pass TVB benchmark at low concurrency (2 VMs) remains eligible for PB Tier 0.
+        assert!(pb_heap_ext_eligible(EXT_RENDER_TIERS[0].1, 0, 2, false));
+        // Multi-VM (8+ VMs) single-pass light render is NOT eligible, while multi-pass IS eligible.
+        assert!(!pb_heap_ext_eligible(EXT_RENDER_TIERS[0].1, 0, 8, false));
+        assert!(pb_heap_ext_eligible(EXT_RENDER_TIERS[0].1, 0, 8, true));
+        // Tight FW_ALLOC refuses optional tiers while preserving the 512 MiB reserve.
+        let (t0_mem, t0_va) = render_ext_tier_bytes(EXT_RENDER_TIERS[0].1 - EXT_RENDER_TIERS[0].0);
+        assert!(!optional_ext_admitted(crate::memacct::Headroom::default(), 520 * MIB, t0_mem, t0_va));
+        assert!(optional_ext_admitted(crate::memacct::Headroom::default(), 600 * MIB, t0_mem, t0_va));
+        // Tight memory refuses optional tiers, while quarantine escape mandates Tier 0 (start < 8).
+        let tight = crate::memacct::Headroom {
+            device: Some((100 * MIB, dev_limit)),
+            client: Some((100 * MIB, client_limit)),
+        };
+        assert!(!optional_ext_admitted(tight, fw_va_total, t0_mem, t0_va));
+        let q_min = quarantine_required_render_slots(0b11);
+        assert_eq!(q_min, EXT_RENDER_TIERS[0].1);
+        assert!(EXT_RENDER_TIERS[0].0 < q_min);
+        assert!(!(EXT_RENDER_TIERS[1].0 < q_min));
+    }
+
+    #[test]fn unrelated_high_slot_quarantine_respects_optional_ext_reserve(){
+        use g16::resources::{
+            BASE_RENDER_SLOTS, EXT_RENDER_TIERS, optional_ext_admitted,
+            quarantine_required_render_slots, render_ext_tier_bytes, target_render_slots_for,
+        };
+        const MIB: u64 = 1024 * 1024;
+        let low = |n: usize| u64::MAX >> (64 - n);
+
+        // Exact replay of an unrelated high slot quarantined (slot 47) with 1 active pass,
+        // 1 incoming pass, and 180 MiB remaining private FW_ALLOC VA (below the 512 MiB reserve).
+        // target_render_slots_for picks Tier 0 (8 slots) with or without that quarantine, and
+        // Tier 0 must NOT bypass the reserve because both base slots (0..2) remain healthy.
+        let mut last_ns = 0u64;
+        let mut burst = 0u32;
+        let (target_clean, _) = target_render_slots_for(
+            &mut last_ns, &mut burst, 1_000_000, 1, 1, 0, BASE_RENDER_SLOTS, BASE_RENDER_SLOTS, 1,
+        );
+        last_ns = 0;
+        burst = 0;
+        let (target_high_q, _) = target_render_slots_for(
+            &mut last_ns, &mut burst, 1_000_000, 1, 1, 1u64 << 47, BASE_RENDER_SLOTS, BASE_RENDER_SLOTS, 1,
+        );
+        assert_eq!(target_clean, EXT_RENDER_TIERS[0].1);
+        assert_eq!(target_high_q, EXT_RENDER_TIERS[0].1);
+
+        let (t0_start, t0_end) = EXT_RENDER_TIERS[0];
+        let (t0_mem, t0_va) = render_ext_tier_bytes(t0_end - t0_start);
+        assert_eq!(t0_va, 23_003_136);
+        let free_va = 180 * MIB;
+        let reserve_check = optional_ext_admitted(crate::memacct::Headroom::default(), free_va, t0_mem, t0_va);
+        assert!(!reserve_check);
+
+        let q_min_high = quarantine_required_render_slots(1u64 << 47);
+        assert_eq!(q_min_high, BASE_RENDER_SLOTS);
+        let required_for_quarantine = t0_start < q_min_high;
+        assert!(!required_for_quarantine);
+        assert!(!(required_for_quarantine || reserve_check));
+
+        // Quarantining slots strictly above the healthy base range (0..2) also never exempts
+        // optional growth.
+        assert_eq!(quarantine_required_render_slots(1u64 << 2), BASE_RENDER_SLOTS);
+        assert_eq!(quarantine_required_render_slots(low(8) & !low(BASE_RENDER_SLOTS)), BASE_RENDER_SLOTS);
+
+        // Genuine low-slot quarantines that drop healthy slots below BASE_RENDER_SLOTS still
+        // exempt only the minimum contiguous tiers needed to restore two healthy slots.
+        assert_eq!(quarantine_required_render_slots(1u64 << 0), EXT_RENDER_TIERS[0].1);
+        assert_eq!(quarantine_required_render_slots(1u64 << 1), EXT_RENDER_TIERS[0].1);
+        assert_eq!(quarantine_required_render_slots(low(BASE_RENDER_SLOTS)), EXT_RENDER_TIERS[0].1);
+        assert_eq!(quarantine_required_render_slots(low(6)), EXT_RENDER_TIERS[0].1);
+        // Only slot 0 (or only slot 7) healthy in 0..8 -> must also exempt Tier 1 (8..18).
+        assert_eq!(quarantine_required_render_slots(low(8) & !1u64), EXT_RENDER_TIERS[1].1);
+        assert_eq!(quarantine_required_render_slots(low(7)), EXT_RENDER_TIERS[1].1);
+        assert_eq!(quarantine_required_render_slots(low(8)), EXT_RENDER_TIERS[1].1);
+        assert!(EXT_RENDER_TIERS[0].0 < quarantine_required_render_slots(low(8)));
+        assert!(EXT_RENDER_TIERS[1].0 < quarantine_required_render_slots(low(8)));
+        assert!(!(EXT_RENDER_TIERS[2].0 < quarantine_required_render_slots(low(8))));
+        // All 48 slots quarantined: no tier adds a healthy slot, so no tier is exempted.
+        assert_eq!(
+            quarantine_required_render_slots(low(g16::hw::sizes::RENDER_SLOTS)),
+            BASE_RENDER_SLOTS,
+        );
+    }
+
     #[test]fn pb_epoch_prepare_seeds_active_prefix_and_clears_shrink_tail(){
         use g16::fw::buffer;
         let factory = g16::object::Factory;
@@ -5856,21 +6104,63 @@ source = (source
         .replace('super::fw::', 'crate::g16::fw::').replace('super::object::', 'crate::g16::object::')))
 ext_tiers_start = resources_source.index('pub(crate) const EXT_RENDER_TIERS:')
 ext_tiers_end = resources_source.index('];\n', ext_tiers_start) + 3
+pb_heap_tiers_start = resources_source.index('pub(crate) const PB_HEAP_EXT_TIERS:')
+pb_heap_tiers_end = resources_source.index(';\n', pb_heap_tiers_start) + 2
+ext_pass_bytes_start = resources_source.index('const EXT_PASS_SLOT_BYTES: u64 =')
+ext_pass_bytes_end = resources_source.index(';\n', ext_pass_bytes_start) + 2
 render_burst_lines = (
     resources_source[ext_tiers_start:ext_tiers_end]
     + '\n'
+    + resources_source[pb_heap_tiers_start:pb_heap_tiers_end]
+    + '\n'
     + '\n'.join(
         line for line in resources_source.splitlines()
-        if line.startswith(('const BURST_SUBMITS:', 'const BURST_GAP_NS:', 'const BURST_COMMANDS:', 'const RENDER_BURST_COMMANDS:'))
+        if line.startswith((
+            'const BURST_SUBMITS:', 'const BURST_GAP_NS:', 'const BURST_COMMANDS:',
+            'const RENDER_BURST_COMMANDS:', 'const OPTIONAL_EXT_MEM_RESERVE_MIN:',
+            'const OPTIONAL_EXT_FW_VA_RESERVE:', 'const EXT_PASS_SLOT_FW_VA_BYTES:',
+        ))
     )
+    + '\n'
+    + resources_source[ext_pass_bytes_start:ext_pass_bytes_end]
     + '\npub(crate) ' + item(resources_source, 'fn pick_compute_uma_slot(')
     + '\npub(crate) ' + item(resources_source, 'fn pick_scs_compute_slots(')
     + '\npub(crate) ' + item(resources_source, 'fn pick_base_pb_slots(')
     + '\npub(crate) ' + item(resources_source, 'fn should_expand_compute_ext(')
     + '\npub(crate) ' + item(resources_source, 'fn target_render_slots(')
     + '\npub(crate) ' + item(resources_source, 'fn skip_quarantined_render_slots(')
+    + '\npub(crate) ' + item(resources_source, 'fn quarantine_required_render_slots(')
     + '\npub(crate) ' + item(resources_source, 'fn target_render_slots_for(')
+    + '\npub(crate) ' + item(resources_source, 'const fn optional_ext_mem_reserve(')
+    + '\npub(crate) ' + item(resources_source, 'const fn render_ext_tier_bytes(')
+    + '\npub(crate) ' + item(resources_source, 'const fn pb_heap_ext_tier_bytes(')
+    + '\npub(crate) ' + item(resources_source, 'fn optional_ext_admitted(')
+    + '\npub(crate) ' + item(resources_source, 'fn pb_heap_ext_eligible(')
 )
+prepare_fn = item(resources_source, 'pub(crate) fn prepare(')
+for needle in (
+    'quarantine_required_render_slots(hints.quarantined_render_mask)',
+    'required_for_quarantine',
+    'optional_ext_admitted(',
+    'pb_heap_ext_eligible(',
+    'unreclaimable_headroom(',
+    'fw_va_remaining()',
+):
+    assert needle in prepare_fn, f'Cache::prepare must enforce {needle}'
+assert 'skip_quarantined_render_slots(' not in prepare_fn, (
+    'Cache::prepare must not use live_need with skip_quarantined_render_slots for quarantine exemption'
+)
+assert 'pub(crate) fn fw_va_remaining(' in object_source and 'impl Drop for Objects' in object_source, (
+    'g16/object.rs must track and release private FW_ALLOC VA usage'
+)
+memacct_source = (root/'drivers/gpu/drm/asahi/memacct.rs').read_text()
+headroom_struct = '#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]\n' + item(memacct_source, 'pub(crate) struct Headroom {')
+render_burst_lines = render_burst_lines.replace(
+    'const OPTIONAL_EXT_FW_VA_RESERVE:',
+    'pub(crate) const OPTIONAL_EXT_FW_VA_RESERVE:',
+    1,
+)
+source = source.replace('__HEADROOM__', headroom_struct)
 source = source.replace('__CMD_CLASSES__', '\n'.join(item(graph_source, decl) for decl in ('pub(crate) const fn graph_fw(', 'pub(crate) const fn qinfo_cached(', 'pub(crate) const fn cmd_fw(', 'pub(crate) const fn cmd_shared('))).replace('__SET_DIRTY__',item(resources_source,'pub(crate) fn set_dirty(')).replace('__RENDER_BURST__', render_burst_lines)
 graph_types = '\n'.join(
     item(graph_source, decl)

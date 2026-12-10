@@ -58,10 +58,8 @@ def test_scheduler_and_admission_use_dynamic_depth() -> None:
 
     adm_src = read("drivers/gpu/drm/asahi/g17/queue/admission.rs")
     require("render_depth: u8" in adm_src, "admission::State::render_depth missing")
-    require("self.refs[*slot] < self.render_depth" in adm_src,
-            "acquire_for must check self.render_depth")
-    require("self.refs[slot] < self.render_depth" in adm_src,
-            "usable must check self.render_depth")
+    require(adm_src.count("self.refs[slot] < self.render_depth") >= 2,
+            "acquire_for and usable must check self.render_depth")
     require("with_waiters_and_depth(" in adm_src,
             "admission::Pool::with_waiters_and_depth missing")
 

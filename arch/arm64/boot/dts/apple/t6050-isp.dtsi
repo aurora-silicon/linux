@@ -49,6 +49,15 @@
 	};
 };
 
+/*
+ * The camera has no light the kernel drives here; the DCP draws the software
+ * indicator while the camera streams. DRM owns swap slots 0 and 1 on this DCP
+ * (no apple,iomfb-surfaces), so the indicator takes slot 3, as on J714s/J615.
+ */
+&dcp {
+	apple,camera-indicator-surface = <3>;
+};
+
 &isp0_dart {
 	compatible = "apple,t6050-isp-dart", "apple,t8110-dart";
 	reg = <0x5 0x828c0000 0 0xc000>, <0x5 0x828d0000 0 0x4000>;

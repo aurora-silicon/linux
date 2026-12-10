@@ -158,29 +158,6 @@
 
 &smc {
 	status = "okay";
-
-	smc_gpio_low: gpio-low {
-		compatible = "apple,smc-low-gpio";
-		gpio-controller;
-		#gpio-cells = <2>;
-		apple,output-templates = <0xe 0x00800000>;
-	};
-};
-
-/* The Stockholm NFC controller (ADT aop-spmi0 stockholm-spmi), as on the J616s. */
-&aop_spmi0 {
-	status = "okay";
-
-	stockholm: nfc@9 {
-		compatible = "apple,stockholm-nci";
-		reg = <9 SPMI_USID>;
-		interrupt-parent = <&aop_spmi0>;
-		interrupts = <229 IRQ_TYPE_EDGE_RISING>,
-			     <230 IRQ_TYPE_EDGE_RISING>,
-			     <227 IRQ_TYPE_EDGE_RISING>;
-		interrupt-names = "host-wake", "data-ready", "error";
-		enable-gpios = <&smc_gpio_low 0xe GPIO_ACTIVE_HIGH>;
-	};
 };
 
 &smc_mbox {
@@ -265,7 +242,6 @@
 };
 
 &apcie2_dart {
-	power-domains = <&ps_apcie_sys_gp>;
 	status = "okay";
 };
 
@@ -934,11 +910,3 @@
  */
 #include "t604x-usb4-typec.dtsi"
 #include "t6040-usb4-routers.dtsi"
-
-/*
- * The routers' LSTX pins (AOP GPIO 49, 51, 53) are in the AOP pin controller. No display gate
- * chain uses it on this board, so it is enabled here.
- */
-&pinctrl_aop {
-	status = "okay";
-};

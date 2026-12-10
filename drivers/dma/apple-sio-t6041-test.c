@@ -266,6 +266,11 @@ static void sio_t6041_match_test(struct kunit *test)
 			break;
 	KUNIT_ASSERT_TRUE(test, id->compatible[0] != '\0');
 	KUNIT_EXPECT_PTR_EQ(test, id->data, (const void *)&sio_hw_t8140);
+	for (id = sio_of_match; id->compatible[0]; id++)
+		if (!strcmp(id->compatible, "apple,t8152-sio"))
+			break;
+	KUNIT_ASSERT_TRUE(test, id->compatible[0] != '\0');
+	KUNIT_EXPECT_PTR_EQ(test, id->data, (const void *)&sio_hw_t8140);
 	KUNIT_EXPECT_EQ(test, sio_hw_t8140.protocol, 10U);
 	KUNIT_EXPECT_PTR_EQ(test, sio_hw_t8140.arrays, &sio_t6041_arrays);
 	KUNIT_EXPECT_TRUE(test, sio_hw_t8140.check_boot_tables == sio_t6041_check_boot_tables);

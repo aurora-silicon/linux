@@ -140,17 +140,44 @@ pub(crate) fn held_sg_table<'a>(
     mapped_sg_table(gem, dev)
 }
 
+/// Whether `gem` is a PRIME dma-buf import whose backing belongs to an external exporter.
+///
+/// Matches C `drm_gem_is_imported()` (`obj->import_attach != NULL`): `import_attach` is
+/// initialized before publication and never changes while the object lives.
+pub(crate) fn is_imported(gem: &Object) -> bool {
+    // SAFETY: `gem` keeps the `struct drm_gem_object` alive; `import_attach` is immutable
+    // after publication (see `shmem::Object::sg_table()`).
+    !unsafe { (*gem.as_raw()).import_attach }.is_null()
+}
+
+/// Whether `gem` may be bound with `DRM_ASAHI_BIND_CACHED`.
+///
+/// GPU-cached user mappings (`AP_GPU + MEMATTR_CACHED`) are not coherent with later CPU writes,
+/// which the UAPI forbids while the BO is bound. Refuse user-memory objects
+/// (`DRM_IOCTL_ASAHI_GEM_USERPTR` / external backing) and PRIME dma-buf imports
+/// (`import_attach != NULL`): their pages belong to the caller's address space or an external
+/// exporter, so the driver cannot control their ownership or CPU writes.
+pub(crate) fn allows_cached_user_bind(gem: &Object) -> bool {
+    !gem.is_user_memory() && !gem.is_external() && !is_imported(gem)
+}
+
 /// Takes the SG table of `gem` for a user VM binding with `prot`, as [`held_sg_table`].
 ///
 /// A read-only user-memory object takes only GPU read-only bindings (`EACCES` otherwise): its
-/// pages may be another file's page cache, which the caller may not write.
+/// pages may be another file's page cache, which the caller may not write. GPU-cached user
+/// bindings are refused for user-memory and PRIME-imported objects (`EINVAL`).
 pub(crate) fn held_user_sg_table<'a>(
     gem: &'a Object,
     dev: &'a kernel::device::Device<kernel::device::Bound>,
     prot: mmu::Prot,
 ) -> Result<shmem::SGTable<'a, AsahiObject>> {
+    if prot.is_gpu_cached() && !allows_cached_user_bind(gem) {
+        return Err(EINVAL);
+    }
+    // A BIND_CACHED read-only prot differs only in memattr: compare the
+    // permission shape, not the whole leaf encoding.
     if gem.user_memory.as_ref().is_some_and(|user| !user.writable)
-        && prot != mmu::PROT_GPU_SHARED_RO
+        && prot.as_uncached() != mmu::PROT_GPU_SHARED_RO
     {
         return Err(EACCES);
     }
@@ -357,7 +384,7 @@ fn new_kernel_object_mapped(
         },
     )?;
 
-    mod_pr_debug!("AsahiObject new kernel object id={}\n", gem.id);
+    mod_pr_debug!("AuroraObject new kernel object id={}\n", gem.id);
     Ok(ObjectRef::new(gem))
 }
 
@@ -397,7 +424,7 @@ pub(crate) fn new_object(
         },
     )?;
 
-    mod_pr_debug!("AsahiObject new user object: id={}\n", gem.id);
+    mod_pr_debug!("AuroraObject new user object: id={}\n", gem.id);
     Ok(gem)
 }
 
@@ -459,7 +486,7 @@ pub(crate) fn new_user_memory_object(
         )
     }?;
     gem.charge.set_held(true);
-    mod_pr_debug!("AsahiObject new user-memory object: id={}\n", gem.id);
+    mod_pr_debug!("AuroraObject new user-memory object: id={}\n", gem.id);
     Ok(gem)
 }
 
@@ -622,7 +649,7 @@ impl DriverObject for AsahiObject {
     /// Callback to create the inner data of a GEM object
     fn new(_dev: &AsahiDrmDevice, size: usize, args: Self::Args) -> impl PinInit<Self, Error> {
         let id = GEM_ID.fetch_add(1, Ordering::Relaxed);
-        mod_pr_debug!("AsahiObject::new id={}\n", id);
+        mod_pr_debug!("AuroraObject::new id={}\n", id);
         try_pin_init!(AsahiObject {
             id,
             size,
@@ -633,7 +660,7 @@ impl DriverObject for AsahiObject {
             keep_resident: AtomicBool::new(false),
             charge: args.charge,
             user_memory: args.user_memory,
-            timestamp_lock <- new_mutex!((), "Asahi timestamp stores"),
+            timestamp_lock <- new_mutex!((), "Aurora timestamp stores"),
         })
     }
 
@@ -655,9 +682,9 @@ impl DriverObject for AsahiObject {
     /// Callback to drop all mappings for a GEM object owned by a given `File`
     fn close(obj: &<Self::Driver as drm::Driver>::Object, file: &drm::gem::DriverFile<Self>) {
         // fn close(obj: &Object, file: &DrmFile) {
-        mod_pr_debug!("AsahiObject::close id={}\n", obj.id);
+        mod_pr_debug!("AuroraObject::close id={}\n", obj.id);
         if file::File::unbind_gem_object(file, obj).is_err() {
-            pr_err!("AsahiObject::close: Failed to unbind GEM object\n");
+            pr_err!("AuroraObject::close: Failed to unbind GEM object\n");
         }
     }
 
