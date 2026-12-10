@@ -15839,6 +15839,8 @@ static int dcp_platform_resume(struct device *dev)
 	bool fw_runs;
 
 	dcp->sleep_fw_runs = false;
+	/* Here, not at complete: DCP offers its session when the display comes back. */
+	dcp_hdcp_pm_sleep(dcp, false);
 	/* Still down: the display subsystem's resume, after this one, starts this DCP. */
 	if (READ_ONCE(dcp_t6041_down) ||
 	    (dcp->sleep_host_stop && READ_ONCE(dcp_t6041_internal_down))) {
