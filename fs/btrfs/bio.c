@@ -779,6 +779,9 @@ static u64 btrfs_append_map_length(struct btrfs_bio *bbio, u64 map_length)
  * soon as it completes, in parallel with the other parts, so verification
  * overlaps the transfer instead of following it.  256K keeps the per-part
  * cost (one split and one checksum lookup) small next to the transfer.
+ *
+ * Readahead is left alone: it already keeps several bios in flight, so its
+ * verification overlaps later transfers and splitting it only adds work.
  */
 #define BTRFS_VERIFY_READ_PART		SZ_256K
 
@@ -787,6 +790,7 @@ static bool btrfs_read_needs_verify(const struct btrfs_bio *bbio)
 	const struct btrfs_inode *inode = bbio->inode;
 
 	return bio_op(&bbio->bio) == REQ_OP_READ && is_data_bbio(bbio) &&
+	       !(bbio->bio.bi_opf & REQ_RAHEAD) &&
 	       !bbio->is_scrub && !(inode->flags & BTRFS_INODE_NODATASUM) &&
 	       !test_bit(BTRFS_FS_STATE_NO_DATA_CSUMS,
 			 &inode->root->fs_info->fs_state);
