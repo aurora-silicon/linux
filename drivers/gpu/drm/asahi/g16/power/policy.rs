@@ -438,6 +438,14 @@ impl Governor {
     /// The engine published work; it stays busy until [`Governor::idle`].
     pub(crate) fn busy(&mut self, now: u64) {
         if self.busy_since.is_none() {
+            let idle_window = now.wrapping_sub(self.window_ns);
+            if self.busy_ns == 0 && self.demand == FLOOR && idle_window >= WINDOW_NS {
+                // Close the stale idle window on burst entry so the incoming burst is
+                // measured cleanly over `RAMP_WINDOW_NS` instead of diluted against a
+                // long prior idle interval.
+                self.average = smooth(self.average, 0, idle_window);
+                self.window_ns = now;
+            }
             if let Some(idle_at) = self.idle_since.take() {
                 let gap = now.saturating_sub(idle_at);
                 if gap < BURST_GAP_NS {
@@ -1492,5 +1500,25 @@ mod tests {
         );
         assert_eq!(z.level(), 0);
         assert!(!z.is_unsettled());
+    }
+
+    #[test]
+    fn stale_idle_window_resets_on_burst_entry_and_ramps_in_5ms() {
+        let mut g = started();
+        g.top = 8;
+        // Idle for 200 ms after the last window closed at T: without resetting the stale
+        // window on burst entry, 5 ms of busy time would dilute to 2% utilization and stay
+        // stuck at FLOOR until after the stale window closed.
+        let burst_start = T + 200_000_000;
+        let mut t = burst_start;
+        for _ in 0..20 {
+            g.busy(t);
+            g.idle(t + 200_000);
+            t += 250_000;
+        }
+        assert_eq!(t, burst_start + RAMP_WINDOW_NS);
+        g.busy(t);
+        assert!(g.ramp_due(t, 8));
+        assert_eq!(g.govern(t, 8, true), 8);
     }
 }
