@@ -3111,4 +3111,157 @@ mod tests {
             Some(EINVAL)
         );
     }
+
+    #[test]
+    fn test_m5_initdata_abi_profiles() {
+        let spec = chip::select_t6050(0x0b04_1100, 0x0011_040a).unwrap();
+        let topo = chip::Topology::discover(spec, core::ptr::null_mut(), 0, 90, false);
+        let opp = chip::OppTable::load(core::ptr::null_mut(), false, 720);
+
+        let rd32 = |buf: &[u8], off: usize| -> u32 {
+            u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+        };
+        let rd64 = |buf: &[u8], off: usize| -> u64 {
+            u64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
+        };
+        let mk_buf = |v: &mut KVVec<u8>, va: u64| -> initdata::FwBuf {
+            initdata::FwBuf {
+                cpu: v.as_mut_ptr(),
+                pages_ptr: core::ptr::null(),
+                nr_pages: 0,
+                gpu_va: va,
+                size: v.len(),
+            }
+        };
+
+        let run = |prof: &'static abi::AbiProfile| {
+            let mut root: KVVec<u8> = KVVec::with_capacity(0xc000, GFP_KERNEL).unwrap();
+            root.resize(0xc000, 0, GFP_KERNEL).unwrap();
+            let mut region_a: KVVec<u8> = KVVec::with_capacity(0x4000, GFP_KERNEL).unwrap();
+            region_a.resize(0x4000, 0, GFP_KERNEL).unwrap();
+            let mut bundle: KVVec<u8> = KVVec::with_capacity(0x34000, GFP_KERNEL).unwrap();
+            bundle.resize(0x34000, 0, GFP_KERNEL).unwrap();
+            let mut priv_c: KVVec<u8> = KVVec::with_capacity(0x180000, GFP_KERNEL).unwrap();
+            priv_c.resize(0x180000, 0, GFP_KERNEL).unwrap();
+            let mut policy: KVVec<u8> = KVVec::with_capacity(0x4000, GFP_KERNEL).unwrap();
+            policy.resize(0x4000, 0, GFP_KERNEL).unwrap();
+
+            let bva = 0xffff_fc20_0013_4000u64;
+            let pva = 0xffff_fc20_0020_0000u64;
+            let region_a_va = 0xffff_fc20_0011_0000u64;
+            let kick_shared_va = 0xffff_fc20_0050_0000u64;
+            let qos_va = 0xffff_fc20_0051_0000u64;
+
+            let mut data = initdata::InitData {
+                profile: prof,
+                root: mk_buf(&mut root, 0xffff_fc20_0010_8000),
+                region_a: mk_buf(&mut region_a, region_a_va),
+                fwctl: initdata::FwBuf {
+                    gpu_va: 0xffff_fc20_0011_8000,
+                    ..initdata::FwBuf::empty()
+                },
+                log_buf: initdata::FwBuf::empty(),
+                bundle: mk_buf(&mut bundle, bva),
+                priv_cluster: mk_buf(&mut priv_c, pva),
+                hwdata_b: initdata::FwBuf::empty(),
+                policy: mk_buf(&mut policy, 0xffff_fc20_0012_0000),
+                qos: initdata::FwBuf {
+                    gpu_va: qos_va,
+                    ..initdata::FwBuf::empty()
+                },
+                zero_page: initdata::FwBuf {
+                    gpu_va: 0xffff_fc20_0052_0000,
+                    ..initdata::FwBuf::empty()
+                },
+                pb_desc: initdata::FwBuf::empty(),
+                page_pool_desc: initdata::FwBuf::empty(),
+                comp_ring0: initdata::FwBuf {
+                    gpu_va: 0xffff_fc20_0060_0000,
+                    ..initdata::FwBuf::empty()
+                },
+                comp_ring1: initdata::FwBuf::empty(),
+                lower_uma: initdata::FwBuf {
+                    gpu_va: kick_shared_va,
+                    ..initdata::FwBuf::empty()
+                },
+                lower_param: initdata::FwBuf::empty(),
+                pri_ctrl_state: core::ptr::null_mut(),
+                sec_ctrl_state: core::ptr::null_mut(),
+                pri_devctl_ring: core::ptr::null_mut(),
+                sec_devctl_ring: core::ptr::null_mut(),
+                event_state: core::ptr::null_mut(),
+                event_ring: core::ptr::null_mut(),
+                sec_event_state: core::ptr::null_mut(),
+                sec_event_ring: core::ptr::null_mut(),
+                work_states: [core::ptr::null_mut(); 12],
+                work_rings: [core::ptr::null_mut(); 12],
+                ready_ctrl_word: core::ptr::null_mut(),
+                pri_devctl_prod: 0,
+            };
+            initdata::populate_sksm_bundle(spec, &topo, None, &opp, &mut data);
+            (root, bundle, priv_c, bva, pva, region_a_va, kick_shared_va)
+        };
+
+        /* 27.0 (26A428) baseline */
+        let (root0, b0, p0, bva, pva, ra_va, ks_va) = run(&abi::PROFILE_HAL300_27_0);
+        assert_eq!(rd64(&root0, 0x00), abi::ROOT_VER_HAL300_27_0);
+        assert_eq!(rd64(&root0, 0x18), bva + 0x2a380);
+        assert_eq!(rd64(&root0, 0xa8), pva + 0x00f200);
+        assert_eq!(rd64(&root0, 0x8018), bva + 0x2e840);
+        assert_eq!(rd64(&root0, 0x80a8), pva + 0x0c34c0);
+        assert_eq!(rd64(&root0, 0x80c0), pva + 0x1777c0);
+        assert_eq!(rd64(&b0, 0x27dc), ks_va);
+        assert_eq!(rd64(&b0, 0x5380 + 0x8254), pva + 0x177880);
+        assert_eq!(rd64(&b0, 0x5380 + 0x11a1c), ra_va + 0x2000);
+        assert_eq!(rd32(&p0, 0x00ea80 + 0x774), 1);
+        assert_eq!(rd64(&p0, 0x00ea80 + 0x778), pva + 0x340 + 0xe71c);
+        assert_eq!(rd64(&p0, 0x340 + 0xe720), pva + 0x00ea80 + 0x774);
+        assert_eq!(
+            initdata::m5_submission_history_offs(abi::FwAbiId::V27_0),
+            (0x73c, 0x74c, 0x750)
+        );
+
+        /* 27.2 (26B123): shifted bundle (+0x80), priv_cluster (+0x40), policy, and status_config */
+        let (root2, b2, p2, bva, pva, ra_va, ks_va) = run(&abi::PROFILE_HAL300_27_2);
+        assert_eq!(rd64(&root2, 0x00), abi::ROOT_VER_HAL300_27_2);
+        assert_eq!(rd64(&root2, 0x18), bva + 0x2a400);
+        assert_eq!(rd64(&root2, 0xa8), pva + 0x00f240);
+        assert_eq!(rd64(&root2, 0x8018), bva + 0x2e8c0);
+        assert_eq!(rd64(&root2, 0x80a8), pva + 0x0c3500);
+        assert_eq!(rd64(&root2, 0x80c0), pva + 0x177800);
+        assert_eq!(rd64(&b2, 0x27dc), ks_va);
+        assert_eq!(rd64(&b2, 0x5380 + 0x8254), 0);
+        assert_eq!(rd64(&b2, 0x5380 + 0x8284), pva + 0x1778c0);
+        assert_eq!(rd64(&b2, 0x5380 + 0x11a1c), 0);
+        assert_eq!(rd64(&b2, 0x5380 + 0x11a4c), ra_va + 0x2000);
+        assert_eq!(rd32(&b2, 0x5380 + 0x492c), 5000);
+        assert_eq!(rd32(&b2, 0x5380 + 0x4a14), 1600);
+        assert_eq!(rd32(&b2, 0x5380 + 0x11a64 + 0x30), 3);
+        assert_eq!(rd32(&b2, 0x5380 + 0x121b0 + 0x30), 0x4524_9000);
+        assert_eq!(rd64(&b2, 0x2a400 + 0x254 + 3 * 8), bva + 0x17ac0);
+        assert_eq!(rd64(&b2, 0x2a400 + 0x254 + 4 * 8), bva + 0x17b40);
+        /* Channel 9 work ring (0x18380 + 0x80) and primary/secondary devctl rings */
+        assert_eq!(rd64(&b2, 0x2a400 + 0x20 + 9 * 32 + 24), bva + 0x18400);
+        assert_eq!(rd64(&b2, 0x2a400 + 0x20 + 12 * 32 + 24), bva + 0x2a8c0);
+        assert_eq!(rd64(&b2, 0x2e8c0 + 0x20 + 12 * 32), pva + 0x1777c0);
+        assert_eq!(rd64(&b2, 0x2e8c0 + 0x20 + 12 * 32 + 24), bva + 0x2ed80);
+        assert_eq!(rd32(&p2, 0x00ea80 + 0x60c), 5000);
+        assert_eq!(rd32(&p2, 0x00ea80 + 0x784), 1);
+        assert_eq!(rd64(&p2, 0x00ea80 + 0x788), pva + 0x340 + 0xe71c);
+        assert_eq!(rd64(&p2, 0x340 + 0xe720), pva + 0x00ea80 + 0x784);
+        assert_eq!(
+            initdata::m5_submission_history_offs(abi::FwAbiId::V27_2),
+            (0x74c, 0x75c, 0x760)
+        );
+
+        /* 27.3 (26C5035r): 27.2 layout plus +4 HW-data insert at 0x2720 */
+        let (root3, b3, _p3, _bva, pva3, ra_va3, ks_va) = run(&abi::PROFILE_HAL300_27_3);
+        assert_eq!(rd64(&root3, 0x00), abi::ROOT_VER_HAL300_27_2);
+        assert_eq!(rd64(&b3, 0x5380 + 0x8284), pva3 + 0x1778c0);
+        assert_eq!(rd64(&b3, 0x5380 + 0x11a4c), ra_va3 + 0x2000);
+        assert_eq!(rd32(&b3, 0x2720), 5000);
+        assert_eq!(rd64(&b3, 0x27e0), ks_va);
+        assert_eq!(rd32(&b3, 0x2846), 1);
+        assert_eq!(rd32(&b3, 0x284a), 1);
+    }
 }

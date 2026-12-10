@@ -338,6 +338,11 @@ impl platform::Driver for AuroraPlatformDriver {
             }
             fw.set_clpc_ctx(clpc.raw());
             pm.post_fw_ready();
+            if !fw.is_healthy() {
+                fw.set_clpc_ctx(core::ptr::null_mut());
+                fw.shutdown();
+                return Err(EIO);
+            }
 
             /* Stage 5: Register DRM device */
             let (drm_aref, reg) = match (|| -> Result<(ARef<AuroraDrmDevice>, drm::Registration<'bound, AuroraDrmDriver>)> {

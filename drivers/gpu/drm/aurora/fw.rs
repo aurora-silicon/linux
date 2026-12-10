@@ -2407,7 +2407,7 @@ impl Firmware {
         self.sec_event_ring_ptr
             .store(owned.data.sec_event_ring as usize as u64, Ordering::Release);
         let pri_status_a_off: usize = if self.spec.is_m5_family() {
-            0x00f200
+            initdata::m5_pri_status_a_off(self.profile.abi_id)
         } else {
             0x00ee40
         };
@@ -3811,38 +3811,38 @@ impl Firmware {
     }
 
     /// Locklessly account `submissions` (1 compute, 2 render) into M5 firmware's
-    /// submission-history ring (`priv_cluster + 0x00ea80 + 0x73c..0x850`) for DVFS ramp.
+    /// submission-history ring (`priv_cluster + 0x00ea80 + 0x73c..0x850` on 27.0,
+    /// `+ 0x74c..0x860` on 27.2+) for DVFS ramp.
     pub(crate) fn note_m5_submission_history(&self, submissions: u8) {
         let base = self.m5_status_cfg_cpu.load(Ordering::Acquire) as usize as *mut u8;
         if base.is_null() || submissions == 0 {
             return;
         }
-        const OFF_HIST: usize = 0x73c;
-        const OFF_GEN: usize = 0x74c;
-        const OFF_SLOTS: usize = 0x750;
+        let (off_hist, off_gen, off_slots) =
+            initdata::m5_submission_history_offs(self.profile.abi_id);
         for _ in 0..8 {
-            // SAFETY: `base` points into live `priv_cluster` (`status_config`, >= 0x850 B).
+            // SAFETY: `base` points into live `priv_cluster` (`status_config`, `off_slots + 256` within `priv_cluster`).
             unsafe {
-                shim::flush_inval_range(base.add(OFF_HIST & !63), 128);
-                let g0 = u32::from_le(core::ptr::read_volatile(base.add(OFF_GEN).cast::<u32>()));
+                shim::flush_inval_range(base.add(off_hist & !63), 128);
+                let g0 = u32::from_le(core::ptr::read_volatile(base.add(off_gen).cast::<u32>()));
                 if (g0 & 1) != 0 {
                     core::hint::spin_loop();
                     continue;
                 }
                 let w0 = u64::from(u32::from_le(core::ptr::read_volatile(
-                    base.add(OFF_HIST).cast::<u32>(),
+                    base.add(off_hist).cast::<u32>(),
                 )));
                 let w1 = u64::from(u32::from_le(core::ptr::read_volatile(
-                    base.add(OFF_HIST + 4).cast::<u32>(),
+                    base.add(off_hist + 4).cast::<u32>(),
                 )));
                 let w2 = u64::from(u32::from_le(core::ptr::read_volatile(
-                    base.add(OFF_HIST + 8).cast::<u32>(),
+                    base.add(off_hist + 8).cast::<u32>(),
                 )));
                 let w3 = u64::from(u32::from_le(core::ptr::read_volatile(
-                    base.add(OFF_HIST + 12).cast::<u32>(),
+                    base.add(off_hist + 12).cast::<u32>(),
                 )));
                 core::sync::atomic::fence(Ordering::Acquire);
-                let g1 = u32::from_le(core::ptr::read_volatile(base.add(OFF_GEN).cast::<u32>()));
+                let g1 = u32::from_le(core::ptr::read_volatile(base.add(off_gen).cast::<u32>()));
                 if g0 != g1 {
                     core::hint::spin_loop();
                     continue;
@@ -3857,10 +3857,10 @@ impl Firmware {
                 if idx >= count as usize {
                     return;
                 }
-                let slot_ptr = base.add(OFF_SLOTS + idx);
+                let slot_ptr = base.add(off_slots + idx);
                 let nv = core::ptr::read_volatile(slot_ptr).wrapping_add(submissions);
                 core::ptr::write_volatile(slot_ptr, nv);
-                shim::clean_range(base.add((OFF_SLOTS + idx) & !63), 64);
+                shim::clean_range(base.add((off_slots + idx) & !63), 64);
                 shim::dsb_sy();
                 return;
             }

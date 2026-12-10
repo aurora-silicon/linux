@@ -127,7 +127,7 @@ static PROFILE_HAL200_26_6_2: AbiProfile = AbiProfile {
     initdata_root_size: 0xc000,
 };
 
-static PROFILE_HAL300_27_0: AbiProfile = AbiProfile {
+pub(crate) static PROFILE_HAL300_27_0: AbiProfile = AbiProfile {
     abi_id: FwAbiId::V27_0,
     major: 27,
     minor: 0,
@@ -135,7 +135,7 @@ static PROFILE_HAL300_27_0: AbiProfile = AbiProfile {
     initdata_root_size: 0xc000,
 };
 
-static PROFILE_HAL300_27_2: AbiProfile = AbiProfile {
+pub(crate) static PROFILE_HAL300_27_2: AbiProfile = AbiProfile {
     abi_id: FwAbiId::V27_2,
     major: 27,
     minor: 2,
@@ -143,7 +143,7 @@ static PROFILE_HAL300_27_2: AbiProfile = AbiProfile {
     initdata_root_size: 0xc000,
 };
 
-static PROFILE_HAL300_27_3: AbiProfile = AbiProfile {
+pub(crate) static PROFILE_HAL300_27_3: AbiProfile = AbiProfile {
     abi_id: FwAbiId::V27_3,
     major: 27,
     minor: 3,
