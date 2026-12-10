@@ -198,7 +198,7 @@ RULES = [
      'firmware behaviour, from the image\'s start path', 'ipsw'),
     ('DCP / PMP firmware image UUIDs', 'linux',
      r'(include/linux/soc/apple/display\.h|drivers/soc/apple/display-gate\.c|drivers/gpu/drm/apple/.*\.[ch])$',
-     r'#define (\w*UUID\w*)\s+"',
+     r'(?:#define (\w*UUID\w*)\s+|\bchar (\w*uuid\w*)\[\] __initconst = )"',
      'COMPUTED', f'{OWNER}: identity stage emits the key; admitting it is a hardware-row call', 'ipsw'),
     ('DCP method tables', 'linux', r'drivers/gpu/drm/apple/[\w-]+\.(?:c|h|inc)$',
      r'static const struct dcp_method_entry (\w+)\[',
@@ -228,8 +228,8 @@ RULES = [
      'COMPUTED', f'{OWNER}: add the release to isp-fw-facts.json (its camera driver\'s set-file-load size)', 'ipsw'),
     ('GPU firmware 27.2 register tables', 'linux', r'drivers/gpu/drm/asahi/hw/t\w+\.rs$',
      r'const (REGISTERS_V27_2\w*): &\[RegisterV27_2\]',
-     'COMPUTED', f'{OWNER}: SGX-relative slots bound by gpu-regslot-check.py; the SoC windows (Physical) '
-     'are still hand-placed (physical-slot stage next)', 'ipsw'),
+     'COMPUTED', f'{OWNER}: SGX-relative, physical and host-placed SGX slots bound by '
+     'gpu-regslot-check.py; slot 0 on G13G/G14G and the active MCC set come from the ADT at boot (live)', 'ipsw'),
     ('PMP SRAM keep windows', 'linux', r'drivers/soc/apple/pmp\.rs$',
      r'(sram_backup)\s*:',
      'COMPUTED', f'{OWNER}: pmp stage (__DATA window per image); generator not written', 'ipsw'),

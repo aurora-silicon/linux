@@ -7,7 +7,8 @@ no failure; a changed loaded-image digest and a constant the sweep has not
 seen are warnings, not failures. Mutations prove each leg is read: a DCP UUID
 edited in the tree, a swept UUID, a changed CRC spelled 0X, a changed GPU
 version word in parentheses, a version word the check cannot read, a DCP method the firmware lacks, a GPU
-allocation size and a GPU version word must each fail.
+allocation size, a GPU version word and two display-gate PMP UUIDs swapped
+between SoCs must each fail.
 
 A firmware pin cannot land without its sweep row: a new AVE CRC, ANE code pin
 or GPU digest with no row fails (CI runs this strict: warnings fail), and
@@ -83,6 +84,11 @@ TREE_EDITS = {
                         'COMMON26B123_INITDATA_VERSION_WORD: u64 = 0x0c8b_6339_83a0_04c0;',
                         'COMMON26B123_INITDATA_VERSION_WORD: u64 = 0x0c8b_6339_83a0_04c0 | 0;'),
 }
+# Two swept PMP UUIDs swapped between SoCs: each display-gate.c char array is its own constant, so this fails.
+GATE_C = 'drivers/soc/apple/display-gate.c'
+GATE_T8122 = 'gate_t8122_pmp_uuid_27_2[] __initconst = "C6CCB960-AC83-34A2-9493-C3131BD5AE4B"'
+GATE_T6030 = 'gate_t6030_pmp_uuid_27_2[] __initconst = "5D66805B-E4AD-335E-BDC3-26828C682AAC"'
+TREE_EDITS['gate-pmp-swap'] = (GATE_C, None, None)
 AVE_H = 'drivers/media/platform/apple/ave/ave.h'
 ANE_C = 'drivers/accel/ane/ane_fw_platform.c'
 GPU_RS = 'drivers/gpu/drm/asahi/hw/t6040.rs'
@@ -159,6 +165,13 @@ def main():
             text = (ROOT / DISPLAY).read_text()
             assert e['value'] in text
             tree = tree_with(work, DISPLAY, text.replace(e['value'], e['value'][:-1] + ('0' if e['value'][-1] != '0' else '1')))
+        elif a.mutation == 'gate-pmp-swap':
+            text = (ROOT / GATE_C).read_text()
+            assert GATE_T8122 in text and GATE_T6030 in text, 'gate-pmp-swap: PMP UUID lines not as written'
+            t8122, t6030 = GATE_T8122.split('"')[1], GATE_T6030.split('"')[1]
+            text = text.replace(GATE_T8122, GATE_T8122.replace(t8122, t6030)).replace(
+                GATE_T6030, GATE_T6030.replace(t6030, t8122))
+            tree = tree_with(work, GATE_C, text)
         elif a.mutation in TREE_EDITS:
             rel, old, new = TREE_EDITS[a.mutation]
             text = (ROOT / rel).read_text()
