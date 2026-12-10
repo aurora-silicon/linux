@@ -769,14 +769,17 @@ pub(crate) fn read_request(cmd: u32, arg: usize) -> Result<KeyRequest> {
 }
 
 pub(crate) fn info() -> Info {
-    info_for(false)
+    info_for(false, false)
 }
 
 /// `INFO`; `user_bags` when the key store has per-user bags (variant 5).
-pub(crate) fn info_for(user_bags: bool) -> Info {
+pub(crate) fn info_for(user_bags: bool, user_policies: bool) -> Info {
     let mut i = info_base();
     if user_bags {
-        i.features |= FEATURE_PASSWORD | FEATURE_USER_POLICIES;
+        i.features |= FEATURE_PASSWORD;
+    }
+    if user_bags && user_policies {
+        i.features |= FEATURE_USER_POLICIES;
     }
     i
 }
@@ -1453,8 +1456,10 @@ mod tests {
     fn version_four_lists_cancel_seal_and_password() {
         let i = info();
         assert_eq!(i.version, 4);
-        assert_eq!(info_for(true).features, i.features | FEATURE_PASSWORD | FEATURE_USER_POLICIES);
-        assert_eq!(info_for(true).features & FEATURE_PERSISTENT_ATTEMPTS, 0);
+        assert_eq!(info_for(true, true).features, i.features | FEATURE_PASSWORD | FEATURE_USER_POLICIES);
+        assert_eq!(info_for(true, false).features, i.features | FEATURE_PASSWORD);
+        assert_eq!(info_for(false, true).features, i.features);
+        assert_eq!(info_for(true, true).features & FEATURE_PERSISTENT_ATTEMPTS, 0);
         assert_eq!(i.features, FEATURE_CANCEL | FEATURE_SEAL);
         assert_eq!(IOC_CANCEL, 0xb125);
         assert_eq!(IOC_SEAL >> 16 & 0x3fff, 2384);
@@ -1805,16 +1810,27 @@ impl SepData {
     }
 
     fn key_bio_acl(&self, any: bool) -> Result<BioAcl> {
-        self.key_user_acl(false, any)
+        self.key_user_acl(None, false, any)
     }
 
     /// The biometric list (`and_passcode`: the biometry AND passcode list)
-    /// for this install's catacomb and, unless `any`, its enrolled set.
-    fn key_user_acl(&self, and_passcode: bool, any: bool) -> Result<BioAcl> {
+    /// for a catacomb and, unless `any`, its enrolled set: the configured
+    /// user's, or for a key under `bag` that bag user's own, the only one a
+    /// touch for the key is matched in (`key_touch_wait`). For a bag the
+    /// caller holds a capture lease, and the bag must be unlocked.
+    fn key_user_acl(&self, bag: Option<u32>, and_passcode: bool, any: bool) -> Result<BioAcl> {
         if !self.touchid_started.load(Relaxed) {
             return Err(ENODEV);
         }
-        let (catacomb, enrolled) = self.catacomb_binding()?;
+        let (catacomb, enrolled) = match bag {
+            Some(uid) => {
+                // Loading the bag user's catacomb needs it.
+                let _writer = self.catacomb_writer.lock();
+                let subject = self.userbag_bio_subject(uid)?.ok_or(EACCES)?;
+                self.catacomb_binding(subject.user)?
+            }
+            None => self.catacomb_binding(crate::SBIO_PROBE_USER_ID)?,
+        };
         let hash = (!any).then_some(&enrolled);
         if and_passcode {
             bio_and_passcode_acl(&catacomb, hash)
@@ -2046,18 +2062,16 @@ impl SepData {
         bag: Option<u32>,
         passcode: Option<Passcode>,
     ) -> Result<KeyTouch> {
+        let _capture = crate::capture::Lease::acquire(self)?;
         let any = flags & HANDLE_BIOMETRY_ANY != 0;
         let constraint = if bag.is_some() && flags & HANDLE_BIOMETRY == 0 {
             presence_constraint()?
-        } else if flags & HANDLE_AND_PASSCODE != 0 {
-            self.key_user_acl(true, any)?.constraint
         } else {
-            self.key_bio_acl(any)?.constraint
+            self.key_user_acl(bag, flags & HANDLE_AND_PASSCODE != 0, any)?.constraint
         };
         let mut job = KeyTouch::new_in(op, blob, digest, sealed, constraint, bag)?;
         job.probe = probe;
         job.passcode = passcode;
-        let _capture = crate::capture::Lease::acquire(self)?;
         self.key_touch_wait(job)
     }
 
@@ -2824,7 +2838,10 @@ impl SepData {
         match read_request(cmd, arg)? {
             // Password keys live in per-user bags (see `userbag`).
             KeyRequest::Info => {
-                let mut info = info_for(self.profile.per_user_keybags());
+                let mut info = info_for(
+                    self.profile.per_user_keybags(),
+                    self.profile.key_store == crate::profile::KeyStore::Variant5,
+                );
                 if crate::key_device::contexts_supported(self) {
                     info.features |= FEATURE_CONTEXTS;
                 }
@@ -2909,18 +2926,22 @@ impl SepData {
             KeyRequest::CreateUser(mut req) => {
                 require_admin_or(req.uid)?;
                 let policy = check_create_user(&req)?;
-                // FEATURE_USER_POLICIES comes with the per-user bags (variant 5).
+                // FEATURE_USER_POLICIES: per-user bags on the variant-5 store.
                 if !matches!(policy, UserPolicy::Plain | UserPolicy::Presence)
                     && self.profile.key_store != crate::profile::KeyStore::Variant5
                 {
                     return Err(EOPNOTSUPP);
                 }
                 let bag = bag_user(req.uid)?;
+                let _capture = match policy {
+                    UserPolicy::Plain | UserPolicy::Presence => None,
+                    _ => Some(crate::capture::Lease::acquire(self)?),
+                };
                 let ed = match policy {
                     UserPolicy::Plain => None,
                     UserPolicy::Presence => Some(presence_acl()?),
-                    UserPolicy::Biometry { any } => Some(self.key_user_acl(false, any)?.ed),
-                    UserPolicy::BiometryAndPasscode { any } => Some(self.key_user_acl(true, any)?.ed),
+                    UserPolicy::Biometry { any } => Some(self.key_user_acl(Some(req.uid), false, any)?.ed),
+                    UserPolicy::BiometryAndPasscode { any } => Some(self.key_user_acl(Some(req.uid), true, any)?.ed),
                 };
                 // The enclave refuses while the bag is locked or absent.
                 let blob = self.user_key_create_in_bag(bag, ed.as_deref())?;

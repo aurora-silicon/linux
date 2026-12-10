@@ -581,13 +581,14 @@ impl SepData {
         }
     }
 
-    /// The Linux enclave user's catacomb id and enrolled-set hash, which a
+    /// The enclave user `user`'s catacomb id and enrolled-set hash, which a
     /// key's biometric access-control list names (`pbioc`, `pbioh`). Read
     /// only.
     pub(crate) fn catacomb_binding(
         &self,
+        user: i32,
     ) -> Result<([u8; crate::sbio::SBIO_CATACOMB_ID_LEN], [u8; crate::sbio::SBIO_CATACOMB_HASH_LEN])> {
-        let user = crate::sbio::UserId::new(SBIO_PROBE_USER_ID).ok_or(EINVAL)?;
+        let user = crate::sbio::UserId::new(user).ok_or(EINVAL)?;
         let id_reply = self.sbio_expect_ok(&crate::sbio::sbio_catacomb_id(user)).ok_or(EIO)?;
         let hash_reply = self.sbio_expect_ok(&crate::sbio::sbio_catacomb_hash(user)).ok_or(EIO)?;
         dev_dbg!(

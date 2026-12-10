@@ -324,7 +324,7 @@ struct sep_bio_rearm {
  * it, the count restarts with the bag after a reboot, and a PIN retry limit
  * built on it is not root-proof.
  *
- * With SEP_KEY_FEATURE_USER_POLICIES (it comes with SEP_KEY_FEATURE_PASSWORD),
+ * With SEP_KEY_FEATURE_USER_POLICIES (never without SEP_KEY_FEATURE_PASSWORD),
  * SEP_KEY_CREATE_USER also takes macOS's other key policies under the bag:
  * SEP_KEY_CREATE_BIOMETRY_CURRENT_SET or _ANY alone (Touch ID only, no
  * password route: SIGN_PASSWORD and UNSEAL_PASSWORD refuse the key with
@@ -337,6 +337,9 @@ struct sep_bio_rearm {
  * the matched context before the one operation (ENOKEY when it refuses the
  * password; EACCES still means the finger did not match). SEP_KEY_SIGN
  * and SEP_KEY_UNSEAL refuse it with EINVAL before asking for a touch.
+ * Both kinds take the fingers enrolled in the bag user's own domain. Making
+ * one needs the bag unlocked by its password (EACCES otherwise), and is
+ * EBUSY while another Touch ID operation has the sensor.
  * SEP_KEY_CREATE_DEVICE_PASSCODE alone and the OR form stay reserved
  * (EOPNOTSUPP); any other combination is EINVAL.
  *
