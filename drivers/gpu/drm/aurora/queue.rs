@@ -4202,14 +4202,16 @@ impl Queue {
          * growth). */
         let wait_ms = self.wait_timeout_ms();
         /* Wait on input fences before taking the queue lock, before anything is committed, in
-         * slices: a slow one returns EAGAIN, which drmIoctl retries (`shim::fence_wait`). On M5
-         * one that is another queue's kick of this VM is waited for in firmware (`FwWaits`). */
+         * slices: a slow one returns EAGAIN, which drmIoctl retries (`shim::fence_wait`). On the
+         * M5 boards that take them, one that is another queue's kick of this VM is waited for in
+         * firmware (`FwWaits`). */
         let mut fw_waits = FwWaits::new();
+        let firmware_cross_waits = self.spec.firmware_cross_waits();
         for f in core::iter::Iterator::chain(
             stack_wait[..stack_wait_len].iter().flatten(),
             heap_wait.iter(),
         ) {
-            if self.spec.is_m5_family() && fw_waits.adopt(f, self.vm.id) {
+            if firmware_cross_waits && fw_waits.adopt(f, self.vm.id) {
                 continue;
             }
             if let Err(e) = shim::fence_wait(f.raw(), wait_ms) {

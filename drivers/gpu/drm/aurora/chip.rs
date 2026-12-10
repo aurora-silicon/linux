@@ -187,6 +187,11 @@ pub(crate) struct M5Board {
     /// The relative-frequency curve of the board's states (IEEE singles), based at the lowest
     /// state its performance controllers run the GPU at (stock `Board::relative_frequency`).
     pub(crate) rel_freq: [u32; 16],
+    /// Whether a kick waits in firmware for other queues' kicks of its VM (`FwWaits`) rather
+    /// than on the host, for compute ones only where they declare a visible completion (stock
+    /// `Board::firmware_cross_waits`, g17/fw/m5/initdata.rs:3970-3982: J714, J716C and J813,
+    /// not J775D).
+    pub(crate) firmware_cross_waits: bool,
 }
 
 /// The main-domain state frequencies of every T6050 board, MHz (stock g17/fw/m5/initdata.rs:3643
@@ -274,6 +279,7 @@ pub(crate) static M5_J714: M5Board = M5Board {
     controller_words: &[],
     /* `relative_frequency(&J714_GPU_PERF_STATES, 1)` (initdata.rs:2979). */
     rel_freq: relative_frequency(&M5_STATE_MHZ, 1),
+    firmware_cross_waits: true,
 };
 
 /// J716c ADT perf-states / perf-states-sram: four tables (0 == 3, 1 == 2) (stock
@@ -335,6 +341,7 @@ pub(crate) static M5_J716C: M5Board = M5Board {
     ],
     /* `relative_frequency(&J716C_GPU_PERF_STATES, 1)` (initdata.rs:3014). */
     rel_freq: relative_frequency(&M5_STATE_MHZ, 1),
+    firmware_cross_waits: true,
 };
 
 const _: () = {
@@ -356,6 +363,8 @@ const _: () = {
     /* The M5 Pro's pools: 4 MiB blocks over a 4 GiB inventory (an 8 MiB directory). */
     assert!(M5_J714.block_bytes() == 0x40_0000 && M5_J714.dir_entries() == 0x10_0000);
     assert!(M5_J716C.block_bytes() == 0x80_0000 && M5_J716C.dir_entries() == 0x20_0000);
+    /* Both take other queues' waits in firmware (stock initdata.rs:3970-3982). */
+    assert!(M5_J714.firmware_cross_waits && M5_J716C.firmware_cross_waits);
 };
 
 /// The boards of `CHIPS`' M5 specs, in the order [`select_m5_board`] indexes them.
@@ -424,6 +433,13 @@ impl ChipSpec {
     #[inline]
     pub(crate) const fn is_m5_family(&self) -> bool {
         self.hal_gen >= 300
+    }
+
+    /// Whether a kick waits in firmware for other queues' kicks of its VM (`FwWaits`), and
+    /// DRM_AURORA_FEAT_COMPUTE_VISIBLE_COMPLETION is reported: on the M5 boards that do so in
+    /// stock (`M5Board::firmware_cross_waits`; g17/mod.rs:3313-3317).
+    pub(crate) fn firmware_cross_waits(&self) -> bool {
+        self.is_m5_family() && m5_board().firmware_cross_waits
     }
 }
 

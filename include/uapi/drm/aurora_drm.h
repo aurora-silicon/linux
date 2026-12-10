@@ -59,9 +59,16 @@ enum drm_aurora_cap_flags {
  * The kernel sizes the queue's
  * private-memory pool and the dispatch resource words from it. Without this
  * bit, any DRM_AURORA_SUB_RESOURCES sub-block is refused with EOPNOTSUPP.
+ *
+ * DRM_AURORA_FEAT_COMPUTE_VISIBLE_COMPLETION: HAL300: the kicks of a queue wait
+ * in firmware for a compute command of another queue of the VM that sets
+ * DRM_AURORA_COMPUTE_VISIBLE_COMPLETION, so userspace ends such a command's
+ * stream with a strong, memory-scoped cache flush. Without this bit those
+ * waits stay on the host, and the flag only costs the flush.
  */
 enum drm_aurora_feat_compat_flags {
-	DRM_AURORA_FEAT_COMPUTE_RESOURCES	= 1ULL << 0,
+	DRM_AURORA_FEAT_COMPUTE_RESOURCES		= 1ULL << 0,
+	DRM_AURORA_FEAT_COMPUTE_VISIBLE_COMPLETION	= 1ULL << 1,
 };
 
 enum drm_aurora_sched_tier {
