@@ -3082,9 +3082,12 @@ impl SksmComputeGraph {
         };
         let graph = fw.alloc_fw_obj_wc_nosync(0xc000, false)?;
         let support = fw.alloc_fw_obj_nosync(if is_m5 { PAGE_SIZE } else { 0xc000 }, false)?;
-        let records = fw.alloc_fw_obj_nosync(SKSM_COMP_REC_SLOTS * SKSM_COMP_REC_STRIDE, false)?;
+        /* The queue records (configuration, predecessor, announcement) and the ticks firmware
+         * writes are write-combined, as stock maps them (g17/queue/compute.rs:323-335). */
+        let records =
+            fw.alloc_fw_obj_wc_nosync(SKSM_COMP_REC_SLOTS * SKSM_COMP_REC_STRIDE, false)?;
         let m5_ticks = if is_m5 {
-            Some(fw.alloc_fw_obj_nosync(SKSM_COMP_REC_SLOTS * 16, true)?)
+            Some(fw.alloc_fw_obj_wc_nosync(SKSM_COMP_REC_SLOTS * 16, true)?)
         } else {
             None
         };
@@ -4565,8 +4568,11 @@ impl SksmRenderGraph {
             let queues = fw.alloc_fw_obj_wc_nosync(0x1c000, false)?;
             let ta_support = fw.alloc_fw_obj_nosync(PAGE_SIZE, false)?;
             let fs_support = fw.alloc_fw_obj_nosync(PAGE_SIZE, false)?;
+            /* The queue configurations, announcements and the ticks firmware writes are
+             * write-combined, with no cache maintenance, as stock writes them
+             * (g17/queue/render/memory.rs:197-204, 660-665). */
             let records =
-                fw.alloc_fw_obj_nosync(SKSM_RENDER_REC_SLOTS * SKSM_RENDER_REC_STRIDE, false)?;
+                fw.alloc_fw_obj_wc_nosync(SKSM_RENDER_REC_SLOTS * SKSM_RENDER_REC_STRIDE, false)?;
 
             /* Parameter Buffer Graph + compact aliases for page_list, metrics, scratch, discard */
             let pb_bytes: usize = if is_m5 { 0xc000 } else { 0x48000 };
@@ -6029,7 +6035,6 @@ impl Queue {
                     true,
                 );
             }
-            sc.records.clean_range(0, 0xc0);
             sc.append_item(cfg_va);
             sc.publish_item_prod();
             self.fw.submit_sksm_work_slot(
@@ -6193,7 +6198,6 @@ impl Queue {
                     true,
                 );
             }
-            sr.records.clean_range(0, 0x200);
             sr.append_ta_item(ta_cfg_va);
             sr.append_fs_item(fs_cfg_va);
             sr.publish_item_prods();
@@ -7918,11 +7922,9 @@ impl Queue {
                             // SAFETY: `rec_off + 0x840 <= records.size`; `ticks_cpu` has 0x10 bytes.
                             unsafe {
                                 let rbase = sc.records.cpu.add(rec_off);
-                                /* No ticks until this command's are written (`FwTimes`). */
-                                /* Cleaned without its own barrier: the publish below orders it,
-                                 * and retirement invalidates the line before reading it. */
+                                /* No ticks until this command's are written (`FwTimes`); the
+                                 * publish below orders the stores. */
                                 core::ptr::write_bytes(ticks_cpu, 0, 0x10);
-                                shim::clean_range_nodsb(ticks_cpu, 0x10);
                                 if is_m5 || emit_cfg {
                                     let cfg = core::slice::from_raw_parts_mut(rbase, 0xc0);
                                     cmd::encode_sksm_queue_config(
@@ -7972,13 +7974,6 @@ impl Queue {
                                         );
                                     }
                                 }
-                            }
-                            if is_m5 || emit_cfg {
-                                sc.records.clean_range_nodsb(rec_off, 0xc0);
-                            }
-                            sc.records.clean_range_nodsb(rec_off + 0x800, 0x40);
-                            if !is_m5 && is_first {
-                                sc.records.clean_range_nodsb(rec_off + 0x400, 0x40);
                             }
 
                             if !is_m5 {
@@ -8942,7 +8937,6 @@ impl Queue {
                             /* No ticks until firmware writes this pass's (`FwTimes`). */
                             /* As for compute: ordered by the publish below. */
                             core::ptr::write_bytes(rbase.add(SKSM_REC_TS_OFF), 0, 0x20);
-                            shim::clean_range_nodsb(rbase.add(SKSM_REC_TS_OFF), 0x20);
                             if emit_cfg {
                                 let ta_cfg = core::slice::from_raw_parts_mut(rbase, 0xc0);
                                 cmd::encode_sksm_queue_config(
@@ -9008,7 +9002,6 @@ impl Queue {
                                 cmd::encode_sksm_kick_announce(fs_a, sr.fs_qid, prio, 1, kick_ts);
                             }
                         }
-                        sr.records.clean_range_nodsb(rec_off, 0x400);
 
                         let ke_off = ((kick_ts & 0xff) as usize) * 0x200;
                         /* Same-pair fragment dependency hazard (M5 / AGX): on M5, whenever render B

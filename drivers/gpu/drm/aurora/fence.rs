@@ -148,18 +148,25 @@ impl FwTimes {
     /// `[first stage start, end, fragment start, end]` in timer ticks as firmware left them, a
     /// stage it did not write included. Compute fills only the first stage.
     fn words(self) -> Option<[u64; 4]> {
-        let (p, offs): (*const u8, &[usize]) = match self {
+        /* An SKSM render's record is write-combined (`SksmRenderGraph::records`); firmware
+         * wrote a Classic one behind the CPU cache, which the kick left clean. */
+        let (p, offs, cached): (*const u8, &[usize], bool) = match self {
             Self::None => return None,
             Self::M5Compute([start, end]) | Self::G17pCompute([start, end]) => {
                 return Some([start, end, 0, 0]);
             }
-            Self::G17pRender(p) => (p.cast(), &[0, 8]),
-            Self::M5Render(p) => (p.cast(), &[0, 8, 0x10, 0x18]),
-            Self::ClassicCompute(p) => (p, &[0, 8]),
-            Self::ClassicRender(p) => (p, &[0, 8, 0x20, 0x28]),
+            Self::G17pRender(p) => (p.cast(), &[0, 8], false),
+            Self::M5Render(p) => (p.cast(), &[0, 8, 0x10, 0x18], false),
+            Self::ClassicCompute(p) => (p, &[0, 8], true),
+            Self::ClassicRender(p) => (p, &[0, 8, 0x20, 0x28], true),
         };
-        /* Firmware wrote the record behind the CPU cache; the kick left it clean. */
-        shim::flush_inval_range(p, offs[offs.len() - 1] + 8);
+        if cached {
+            shim::flush_inval_range(p, offs[offs.len() - 1] + 8);
+        } else {
+            /* After the stamp read that found the command done (stock `fence(Acquire)`,
+             * g17/port.rs:1022-1028). */
+            core::sync::atomic::fence(Ordering::Acquire);
+        }
         let mut w = [0u64; 4];
         for (v, &o) in w.iter_mut().zip(offs) {
             /* In halves: Classic compute ticks are only 4-byte aligned. */
@@ -455,9 +462,9 @@ pub(crate) enum G17pFront {
 }
 
 /// A G17P render's pass record `[tiler start, fragment end]`, 0 while unwritten (stock
-/// `Memory::pass`, g17/queue/render/memory.rs:803-813).
+/// `Memory::pass`, g17/queue/render/memory.rs:803-813), in write-combined memory.
 fn g17p_pass(p: *const u64) -> [u64; 2] {
-    shim::flush_inval_range(p.cast::<u8>(), 16);
+    core::sync::atomic::fence(Ordering::Acquire);
     // SAFETY: a G17P render's pass record is two u64s, mapped while the command can retire.
     unsafe {
         [
