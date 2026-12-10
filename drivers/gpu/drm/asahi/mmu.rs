@@ -614,12 +614,24 @@ struct VmBoData {
 /// The lease is dropped only after all aliases have been unmapped and invalidated.
 struct SgSegments {
     segments: KVVec<(DmaAddress, ResourceSize)>,
+    seek_index: pgtable::SegmentSeekIndex,
     _lease: kernel::drm::gem::shmem::SGLease<gem::AsahiObject>,
 }
 
 impl SgSegments {
     fn iter(&self) -> core::slice::Iter<'_, (DmaAddress, ResourceSize)> {
         self.segments.iter()
+    }
+
+    fn slice_for_offset(&mut self, offset: usize) -> (&[(DmaAddress, ResourceSize)], usize) {
+        let (start, local) =
+            self.seek_index
+                .locate(&self.segments, offset, |&(dma_address, dma_len)| {
+                    usize::try_from(dma_len)
+                        .ok()
+                        .map(|len| (dma_address as PhysicalAddr, len))
+                });
+        (&self.segments[start..], local)
     }
 }
 
@@ -882,8 +894,8 @@ impl gpuvm::DriverGpuVm for VmInner {
         }
         // Bind preparation retained the table's backing before taking the VM reservation.
         // Never acquire the object reservation from inside the GPUVM map callback.
-        let segments = op.vm_bo().data().segments.lock();
-        let sgt = segments.as_ref().ok_or(EFAULT)?;
+        let mut segments = op.vm_bo().data().segments.lock();
+        let sgt = (*segments).as_mut().ok_or(EFAULT)?;
         if left > 0 {
             mod_dev_dbg!(
                 self.dev,
@@ -892,11 +904,13 @@ impl gpuvm::DriverGpuVm for VmInner {
                 left,
                 one_page
             );
+            let (slice, local_offset) = sgt.slice_for_offset(offset);
             if let Err(error) = self.page_table.map_segments(
                 map_addr..(map_addr + left as u64),
-                sgt.iter()
+                slice
+                    .iter()
                     .map(|&(dma_address, dma_len)| (dma_address as PhysicalAddr, dma_len as usize)),
-                offset,
+                local_offset,
                 ctx.prot,
                 one_page,
             ) {
@@ -1421,7 +1435,7 @@ impl VmInner {
     /// Install only into the empty range reserved by `map_node`.
     fn map_node_prepared(&mut self, node: &mm::Node<(), KernelMappingInner>, prot: Prot) -> Result {
         let iova = node.start();
-        let segments = node
+        let mut segments = node
             .bo
             .as_ref()
             .ok_or(EINVAL)?
@@ -1430,7 +1444,7 @@ impl VmInner {
             .segments
             .lock();
 
-        if let Some(segments) = &*segments {
+        if let Some(segments) = &mut *segments {
             if node.mapped_size > 0 {
                 mod_dev_dbg!(
                     self.dev,
@@ -1438,12 +1452,13 @@ impl VmInner {
                     iova,
                     node.mapped_size
                 );
+                let (slice, local_offset) = segments.slice_for_offset(node.offset);
                 self.page_table.map_segments(
                     iova..(iova + node.mapped_size as u64),
-                    segments
-                        .iter()
-                        .map(|&(dma_address, dma_len)| (dma_address as PhysicalAddr, dma_len as usize)),
-                    node.offset,
+                    slice.iter().map(|&(dma_address, dma_len)| {
+                        (dma_address as PhysicalAddr, dma_len as usize)
+                    }),
+                    local_offset,
                     prot,
                     false,
                 )?;
@@ -2736,6 +2751,7 @@ fn prefetch_sgt_segments(dev: &device::Device<Bound>, gem: &gem::Object) -> Resu
 
     Ok(SgSegments {
         segments,
+        seek_index: pgtable::SegmentSeekIndex::new(),
         _lease: sgt.into_lease(),
     })
 }
