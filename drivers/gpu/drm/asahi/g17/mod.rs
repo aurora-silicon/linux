@@ -2852,6 +2852,8 @@ impl Gpu {
                 dev_err!(dev.as_ref(), "M5 bare-metal bootstrap failed at {}: {:?}\n", step, e)
             }
         };
+        // Before anything starts: a board may run only on the voltages this machine's loader read.
+        let perf = initdata::InitData::m5_perf_rows(dev, board).inspect_err(at("GPU voltages"))?;
         let uat = Arc::new(
             mmu::Uat::new(
                 dev.into(),
@@ -2991,7 +2993,7 @@ impl Gpu {
             .inspect_err(at("root adoption"))?;
         session
             .init
-            .build_m5(dev, &session.uat, board, shared.active_cores, shared.variant)
+            .build_m5(dev, &session.uat, board, shared.active_cores, shared.variant, &perf)
             .inspect_err(at("M5 graph"))?;
         session
             .init

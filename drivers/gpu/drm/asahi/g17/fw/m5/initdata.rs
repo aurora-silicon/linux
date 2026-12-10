@@ -1728,9 +1728,13 @@ pub(crate) enum LoaderOppError {
 /// from another part or a misread ADT, not calibration.
 const LOADER_VOLTAGE_SLACK_MV: u32 = 50;
 
-fn loader_mv(uv: u32, board_mv: u32) -> Option<u32> {
+/// The same on a board that starts only on the loader's voltages, where a refusal costs the GPU:
+/// the J700 measured is already 45 mV from its board's table.
+const LOADER_REQUIRED_SLACK_MV: u32 = 100;
+
+fn loader_mv(uv: u32, board_mv: u32, slack_mv: u32) -> Option<u32> {
     let mv = uv / 1000;
-    (uv % 1000 == 0 && mv != 0 && mv.abs_diff(board_mv) <= LOADER_VOLTAGE_SLACK_MV).then_some(mv)
+    (uv % 1000 == 0 && mv != 0 && mv.abs_diff(board_mv) <= slack_mv).then_some(mv)
 }
 
 fn loader_opps_unfilled(opps: &[LoaderOpp]) -> bool {
@@ -1741,6 +1745,15 @@ impl M5PerfRows {
     /// The board's own tables.
     pub(crate) fn of_board(board: &Board) -> Self {
         Self { states: *board.perf_states, aux: board.aux_perf_states.copied() }
+    }
+
+    /// The loader's rows, or the board's where the board may run on its own tables.
+    pub(crate) fn or_board(board: &Board, loader: Result<Self, LoaderOppError>) -> Option<Self> {
+        match loader {
+            Ok(rows) => Some(rows),
+            Err(_) if board.loader_required => None,
+            Err(_) => Some(Self::of_board(board)),
+        }
     }
 
     /// The board's states with the loader's voltages. `main` is the GPU's operating points (one
@@ -1756,6 +1769,11 @@ impl M5PerfRows {
             return Err(LoaderOppError::NotFilled);
         }
         let mut rows = Self::of_board(board);
+        let slack = if board.loader_required {
+            LOADER_REQUIRED_SLACK_MV
+        } else {
+            LOADER_VOLTAGE_SLACK_MV
+        };
         let used = board.perf_state_count as usize + 1;
         let fits = match board.loader_rows {
             None => main.len() == used,
@@ -1764,25 +1782,20 @@ impl M5PerfRows {
         if !fits {
             return Err(LoaderOppError::Shape);
         }
-        let sram_cells = if board.loader_sram_floor_mv.is_some() { 0 } else { board.perf_tables };
         for state in 0..used {
             let opp = &main[board.loader_rows.map_or(state, |map| map[state])];
             let row = &mut rows.states[state];
-            if opp.cells != board.perf_tables || opp.sram_cells != sram_cells {
+            if opp.cells != board.perf_tables || opp.sram_cells != board.perf_tables {
                 return Err(LoaderOppError::Shape);
             }
             if opp.hz != u64::from(row.0) * 1_000_000 {
                 return Err(LoaderOppError::State(state));
             }
             for table in 0..board.perf_tables {
-                let core = loader_mv(opp.core_uv[table], row.1[table])
+                let core = loader_mv(opp.core_uv[table], row.1[table], slack)
                     .ok_or(LoaderOppError::Voltage(state))?;
-                let sram = match board.loader_sram_floor_mv {
-                    Some(floor) => Some(core.max(floor))
-                        .filter(|sram| sram.abs_diff(row.2[table]) <= LOADER_VOLTAGE_SLACK_MV),
-                    None => loader_mv(opp.sram_uv[table], row.2[table]),
-                }
-                .ok_or(LoaderOppError::Voltage(state))?;
+                let sram = loader_mv(opp.sram_uv[table], row.2[table], slack)
+                    .ok_or(LoaderOppError::Voltage(state))?;
                 row.1[table] = core;
                 row.2[table] = sram;
             }
@@ -1806,12 +1819,12 @@ impl M5PerfRows {
                 return Err(LoaderOppError::State(state));
             }
             for lane in 0..lanes {
-                let core = loader_mv(opp.core_uv[lane], row.1[lane])
+                let core = loader_mv(opp.core_uv[lane], row.1[lane], slack)
                     .ok_or(LoaderOppError::Voltage(state))?;
                 // The SRAM rule the board tables follow: the floor, or the core voltage above it.
                 // A floor far from the board's (zero, or misread) shows in the result.
                 let sram = core.max(floor);
-                if sram.abs_diff(row.2[lane]) > LOADER_VOLTAGE_SLACK_MV {
+                if sram.abs_diff(row.2[lane]) > slack {
                     return Err(LoaderOppError::Voltage(state));
                 }
                 row.1[lane] = core;
@@ -3058,9 +3071,9 @@ pub(crate) struct Board {
     /// Where the loader's GPU table lists more states than the board's main table (both of a
     /// two-table GPU, in firmware order): the table row of each board state.
     loader_rows: Option<&'static [usize]>,
-    /// Where the loader's GPU table has no SRAM cell: the SRAM floor, mV. A state's SRAM
-    /// voltage is the floor, or its core voltage above it, as in the board's tables.
-    loader_sram_floor_mv: Option<u32>,
+    /// Whether the GPU starts only on voltages the boot loader read from this machine: the
+    /// board's own tables then check them and are never programmed.
+    loader_required: bool,
 }
 
 /// M5 Pro: two clusters of ten cores.
@@ -3099,7 +3112,7 @@ pub(crate) const J714: Board = Board {
     j813_forms: false,
     region_c_source: RootProfile::J813G17G25G76,
     loader_rows: None,
-    loader_sram_floor_mv: None,
+    loader_required: false,
 };
 
 /// M5 Max: four clusters of ten cores.
@@ -3140,7 +3153,7 @@ pub(crate) const J716C: Board = Board {
     j813_forms: false,
     region_c_source: RootProfile::J813G17G25G76,
     loader_rows: None,
-    loader_sram_floor_mv: None,
+    loader_required: false,
 };
 
 /// J775D's performance controllers run from P3.
@@ -3188,7 +3201,7 @@ pub(crate) const J775D: Board = Board {
     j813_forms: false,
     region_c_source: RootProfile::J813G17G25G76,
     loader_rows: None,
-    loader_sram_floor_mv: None,
+    loader_required: false,
 };
 
 /// M5 (T8142, MacBook Air J813): one cluster of ten core slots, eight enabled. Values from the
@@ -3234,7 +3247,7 @@ pub(crate) const J813: Board = Board {
     j813_forms: true,
     region_c_source: RootProfile::J813G17G25G76,
     loader_rows: None,
-    loader_sram_floor_mv: None,
+    loader_required: false,
 };
 
 /// The J813 on its macOS 27.2 (26B123) firmware: the same board on the common 26B123 graph.
@@ -3270,8 +3283,8 @@ pub(crate) const J704_26B123: Board = Board {
 };
 
 /// `/arm-io/sgx` table-A `perf-states` (MHz, mV) of the J700, the T8140 configuration's table A,
-/// with SRAM at the 765 mV floor or the core voltage above it; the rows past the top state
-/// repeat it. The boot loader replaces the voltages with the part's own ones.
+/// with the SRAM voltages that go with them; the rows past the top state repeat it. They only
+/// check the boot loader's: 26B123 runs on the machine's own voltages or not at all.
 const J700_GPU_PERF_STATES: [M5PerfState; 14] = one_table([
     (0, 125, 765), (338, 605, 765), (492, 630, 765), (618, 650, 765),
     (796, 695, 765), (928, 745, 765), (1056, 800, 800), (1170, 845, 845),
@@ -3339,8 +3352,8 @@ const J700_HW_REGISTER_SLOT_FLAGS: [u32; COMMON26_HW_REGISTER_MAP_SLOTS] =
 
 /// J700 on macOS 27.2 (26B123): one cluster of six core slots on the A18 Pro's build of the
 /// common 26B123 graph. The loader fills the GPU's operating points with all sixteen ADT
-/// perf-states rows of both tables in firmware order; the main table is rows
-/// [`J700_LOADER_ROWS`], whose SRAM voltage is the 765 mV floor or the core voltage above it.
+/// perf-states rows of both tables in firmware order, core and SRAM voltages; the main table is
+/// rows [`J700_LOADER_ROWS`]. Without them the GPU does not start.
 pub(crate) const J700_26B123: Board = Board {
     chip_id: 0x8140,
     graph: &COMMON26B123_G17P_GRAPH,
@@ -3374,7 +3387,7 @@ pub(crate) const J700_26B123: Board = Board {
     j813_forms: true,
     region_c_source: RootProfile::J700G17P,
     loader_rows: Some(&J700_LOADER_ROWS),
-    loader_sram_floor_mv: Some(765),
+    loader_required: true,
 };
 
 /// The rows of the J700's loader-filled GPU table (both perf-states tables in firmware order)
@@ -5189,7 +5202,9 @@ mod j700_26b123_tests {
         for (opp, (mhz, mv)) in table.iter_mut().zip(ROWS) {
             opp.hz = mhz * 1_000_000;
             opp.core_uv[0] = (if mhz == 0 { mv } else { mv - 5 }) * 1000;
+            opp.sram_uv[0] = opp.core_uv[0].max(765_000);
             opp.cells = 1;
+            opp.sram_cells = 1;
         }
         table
     }
@@ -5223,7 +5238,7 @@ mod j700_26b123_tests {
             let core = table[row].core_uv[0] / 1000;
             assert_eq!(rows.states[state].0, J700_GPU_PERF_STATES[state].0);
             assert_eq!(rows.states[state].1[0], core);
-            assert_eq!(rows.states[state].2[0], core.max(765));
+            assert_eq!(rows.states[state].2[0], table[row].sram_uv[0] / 1000);
         }
     }
 
@@ -5235,13 +5250,30 @@ mod j700_26b123_tests {
             M5PerfRows::with_loader_voltages(&J700_26B123, &table[..11], None).err(),
             Some(LoaderOppError::Shape)
         );
-        // An SRAM cell the board's floor rule does not expect.
+        // A device tree without SRAM cells.
         let mut sram = table;
-        sram[3].sram_cells = 1;
-        sram[3].sram_uv[0] = 765_000;
+        sram[3].sram_cells = 0;
         assert_eq!(
             M5PerfRows::with_loader_voltages(&J700_26B123, &sram, None).err(),
             Some(LoaderOppError::Shape)
+        );
+        // Another part's bin is taken, a voltage far from the board's is not.
+        let mut binned = table;
+        binned[5].core_uv[0] -= 80_000;
+        assert!(M5PerfRows::with_loader_voltages(&J700_26B123, &binned, None).is_ok());
+        binned[5].core_uv[0] -= 40_000;
+        assert_eq!(
+            M5PerfRows::with_loader_voltages(&J700_26B123, &binned, None).err(),
+            Some(LoaderOppError::Voltage(5))
+        );
+        // SRAM cells no loader filled, under the core voltages the device tree comes with.
+        let mut unfilled = table;
+        for opp in unfilled.iter_mut() {
+            opp.sram_uv[0] = 0;
+        }
+        assert_eq!(
+            M5PerfRows::with_loader_voltages(&J700_26B123, &unfilled, None).err(),
+            Some(LoaderOppError::Voltage(0))
         );
         // Table B's frequency where table A's is due.
         let mut swapped = table;
@@ -5256,6 +5288,17 @@ mod j700_26b123_tests {
                 .err(),
             Some(LoaderOppError::NotFilled)
         );
+    }
+
+    #[test]
+    fn j700_26b123_starts_only_on_the_machines_voltages() {
+        let table = j700_loader_table();
+        let taken = M5PerfRows::with_loader_voltages(&J700_26B123, &table, None);
+        assert!(M5PerfRows::or_board(&J700_26B123, taken).is_some());
+        for why in [LoaderOppError::NotFilled, LoaderOppError::Shape, LoaderOppError::Voltage(0)] {
+            assert!(M5PerfRows::or_board(&J700_26B123, Err(why)).is_none());
+            assert!(M5PerfRows::or_board(&J813_26B123, Err(why)).is_some());
+        }
     }
 
     #[test]

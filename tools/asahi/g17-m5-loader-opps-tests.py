@@ -16,6 +16,7 @@ Extracts production `M5PerfRows`, `LoaderOpp`, `LoaderOppError` and their helper
 6. On the J813 board (one voltage table, no CS/AFR domains), a J815's 27.2 ADT values are taken:
    6 states lower, the top state 5 mV higher; a table whose SRAM cells are still 0 (a
    bootloader that fills only opp-hz and opp-microvolt) is refused and the board's stays.
+7. A board that requires the loader's voltages gets no rows from an unfilled or unusable table.
 """
 import argparse
 import os
@@ -28,7 +29,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SRC = ROOT / 'drivers/gpu/drm/asahi/g17/fw/m5/initdata.rs'
 
 MUTATIONS = ('no-state-check', 'no-slack', 'no-whole-mv', 'no-floor', 'no-floor-check',
-             'aux-optional', 'placeholder-taken')
+             'aux-optional', 'placeholder-taken', 'required-ignored')
 
 
 def item(source, signature):
@@ -71,6 +72,7 @@ def build_harness(mutation=None):
         item(src, 'pub(crate) struct LoaderOpp '),
         item(src, 'pub(crate) enum LoaderOppError'),
         decl(src, 'const LOADER_VOLTAGE_SLACK_MV'),
+        decl(src, 'const LOADER_REQUIRED_SLACK_MV'),
         item(src, 'fn loader_mv('),
         item(src, 'fn loader_opps_unfilled('),
         item(src, 'impl M5PerfRows'),
@@ -91,18 +93,20 @@ def build_harness(mutation=None):
         mutate('if opp.hz != u64::from(row.0) * 1_000_000 {\n                return Err(LoaderOppError::State(state));\n            }\n            for table',
                'for table')
     elif mutation == 'no-slack':
-        mutate('mv.abs_diff(board_mv) <= LOADER_VOLTAGE_SLACK_MV', 'board_mv == board_mv')
+        mutate('mv.abs_diff(board_mv) <= slack_mv', 'board_mv == board_mv')
     elif mutation == 'no-whole-mv':
         mutate('(uv % 1000 == 0 && mv != 0', '(mv != 0')
     elif mutation == 'no-floor':
         mutate('let sram = core.max(floor);', 'let sram = core;')
     elif mutation == 'no-floor-check':
-        mutate('if sram.abs_diff(row.2[lane]) > LOADER_VOLTAGE_SLACK_MV {', 'if false {')
+        mutate('if sram.abs_diff(row.2[lane]) > slack {', 'if false {')
     elif mutation == 'aux-optional':
         mutate('let (opps, floor_uv) = aux.ok_or(LoaderOppError::Shape)?;',
                'let Some((opps, floor_uv)) = aux else { return Ok(rows); };')
     elif mutation == 'placeholder-taken':
         mutate('if loader_opps_unfilled(main) {', 'if false {')
+    elif mutation == 'required-ignored':
+        mutate('Err(_) if board.loader_required => None,', '')
 
     return '''
 #![allow(dead_code)]
@@ -112,7 +116,7 @@ struct Board {
     perf_tables: usize,
     aux_perf_states: Option<&'static [M5AuxPerfState; 14]>,
     loader_rows: Option<&'static [usize]>,
-    loader_sram_floor_mv: Option<u32>,
+    loader_required: bool,
 }
 ''' + code + '''
 
@@ -122,7 +126,7 @@ const J714: Board = Board {
     perf_tables: 2,
     aux_perf_states: Some(&J714_AUX_PERF_STATES),
     loader_rows: None,
-    loader_sram_floor_mv: None,
+    loader_required: false,
 };
 
 const J813: Board = Board {
@@ -131,7 +135,7 @@ const J813: Board = Board {
     perf_tables: 1,
     aux_perf_states: None,
     loader_rows: None,
-    loader_sram_floor_mv: None,
+    loader_required: false,
 };
 
 // A J815's 27.2 ADT: perf-states and perf-states-sram (MHz, core mV, SRAM mV), 13 states.
@@ -299,6 +303,20 @@ fn main() {
     no_cell[4].sram_cells = 0;
     check("J815 OPP without an SRAM cell: refused",
           M5PerfRows::with_loader_voltages(&J813, &no_cell, None) == Err(LoaderOppError::Shape));
+
+    // 7. The J813 board with the loader's voltages required.
+    let required = Board { loader_required: true, ..J813 };
+    let taken = M5PerfRows::with_loader_voltages(&required, &one_table_opps(&J815_MAIN), None);
+    check("required: the loader's rows taken", M5PerfRows::or_board(&required, taken) == taken.ok());
+    let zero: Vec<LoaderOpp> = (0..13).map(|_| LoaderOpp { cells: 1, sram_cells: 1,
+        ..Default::default() }).collect();
+    for (name, opps) in [("unfilled", &zero), ("SRAM unfilled", &no_sram), ("no SRAM cell", &no_cell)] {
+        let loader = M5PerfRows::with_loader_voltages(&required, opps, None);
+        check(&format!("required, {}: no rows", name),
+              M5PerfRows::or_board(&required, loader).is_none());
+        check(&format!("not required, {}: the board's rows", name),
+              M5PerfRows::or_board(&J813, loader) == Some(M5PerfRows::of_board(&J813)));
+    }
 
     assert!(fails == 0, "{} checks failed", fails);
 }
