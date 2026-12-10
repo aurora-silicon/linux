@@ -1111,16 +1111,21 @@ impl VmInner {
     /// shared, so discarded writes cannot be read by another VM). The caller
     /// holds the mapping mutation guard.
     fn map_sparse_tile(&mut self, range: Range<u64>, prot: Prot) -> Result {
-        let kind = usize::from(prot != PROT_GPU_SHARED_RO);
-        let tile = match &self.sparse_tiles[kind] {
-            Some(tile) => tile.clone(),
-            None => {
-                let tile = sparse_tile::SparseTile::new()?;
-                self.sparse_tiles[kind] = Some(tile.clone());
-                tile
-            }
-        };
+        let tile = self.sparse_tile(prot)?;
         self.page_table.map_tiled(range, &tile, prot)
+    }
+
+    /// The sparse tile [`Self::map_sparse_tile`] uses for `prot`, allocated if this VM has none.
+    fn sparse_tile(&mut self, prot: Prot) -> Result<Arc<sparse_tile::SparseTile>> {
+        let kind = usize::from(prot != PROT_GPU_SHARED_RO);
+        if let Some(tile) = &self.sparse_tiles[kind] {
+            return Ok(tile.clone());
+        }
+        let tile = sparse_tile::SparseTile::new()?;
+        // Before any leaf names it, so that a GPU that does not snoop reads the zeroes.
+        tile.clean_poc();
+        self.sparse_tiles[kind] = Some(tile.clone());
+        Ok(tile)
     }
 
     /// Remove hardware leaves for one complete user GPUVA without allocating.

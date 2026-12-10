@@ -417,7 +417,7 @@ enum drm_asahi_feature {
 	/** @DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2: M5: versioned render storage. */
 	DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2 = (1UL) << 18,
 
-	/** @DRM_ASAHI_FEATURE_SPARSE_TILES: M5: DRM_ASAHI_BIND_SPARSE_TILE. */
+	/** @DRM_ASAHI_FEATURE_SPARSE_TILES: VM_BIND accepts DRM_ASAHI_BIND_SPARSE_TILE. */
 	DRM_ASAHI_FEATURE_SPARSE_TILES = (1UL) << 19,
 
 	/** @DRM_ASAHI_FEATURE_COMPUTE_MATRIX: M5: compute matrix instructions. */
@@ -1122,8 +1122,12 @@ enum drm_asahi_bind_flags {
 	DRM_ASAHI_BIND_SINGLE_PAGE = (1L << 3),
 
 	/**
-	 * @DRM_ASAHI_BIND_SPARSE_TILE: Reserved for the M5 runtime
-	 * (DRM_ASAHI_FEATURE_SPARSE_TILES). This kernel rejects it.
+	 * @DRM_ASAHI_BIND_SPARSE_TILE: Combined with DRM_ASAHI_BIND_SINGLE_PAGE,
+	 * fill the VA range from per-VM kernel sparse tiles (a zero tile for
+	 * read-only binds, a writable sink for writable binds) while the GEM
+	 * handle only anchors the GPUVA. Requires
+	 * DRM_ASAHI_FEATURE_SPARSE_TILES; without it the bind fails with
+	 * -EINVAL.
 	 */
 	DRM_ASAHI_BIND_SPARSE_TILE = (1L << 4),
 
@@ -1192,6 +1196,16 @@ struct drm_asahi_gem_bind_op {
 /**
  * struct drm_asahi_vm_bind - Arguments passed to
  * DRM_IOCTL_ASAHI_VM_BIND
+ *
+ * On GPUs that validate a batch as a whole, every operation is validated
+ * and prepared before the first mapping changes, then committed in array
+ * order. The kernel sparse tiles and the page tables of every mapping are
+ * allocated before the first operation commits, so failing to allocate
+ * them preserves existing user mappings. Other commit-time errors,
+ * including -ENOMEM from a GPUVA split, may leave earlier operations of
+ * the batch applied. Userspace that keeps metadata of its own about the
+ * mappings must not assume that the batch either fully applied or did not
+ * apply.
  */
 struct drm_asahi_vm_bind {
 	/** @vm_id: The ID of the VM to bind to */

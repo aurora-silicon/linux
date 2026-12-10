@@ -176,6 +176,19 @@ impl Vm {
         }
 
         let batch_result = (|| {
+            // Allocate the sparse tiles and page tables of every map before the first
+            // operation commits: failure here preserves user mappings, though empty tables
+            // and tiles may remain. Later callbacks can still fail after earlier mappings
+            // changed, including ENOMEM when a replacement splits a charged GPUVA.
+            for op in batch.ops.iter() {
+                if let PreparedUserBindOp::Map(map) = op {
+                    let vm = inner.unique_gpuvm.data();
+                    if map.sparse_tile {
+                        vm.sparse_tile(map.prot)?;
+                    }
+                    vm.page_table.alloc_pages(map.addr..map.addr + map.size)?;
+                }
+            }
             for op in batch.ops.iter_mut() {
                 match op {
                     PreparedUserBindOp::Map(map) => {
