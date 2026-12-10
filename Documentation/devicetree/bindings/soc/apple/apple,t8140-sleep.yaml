@@ -60,7 +60,10 @@ properties:
     $ref: /schemas/types.yaml#/definitions/phandle
     description:
       The PCIe host whose shared registers and tunables the storage controller's
-      link depends on. They are needed even with that host disabled.
+      link depends on. They are needed even with that host disabled. On T8142
+      its reg-names also give the blocks of each root port trained again after
+      the wake (radio-port, radio-lane and radio-cfg, and on a board with an SD
+      card reader sd-port, sd-lane and sd-cfg).
 
   apple,pinctrl:
     $ref: /schemas/types.yaml#/definitions/phandle
@@ -96,6 +99,29 @@ properties:
           - description: GPIO flags.
     description:
       The GPIO that drives the radio's PERST#, held across that retraining.
+
+  apple,sd-perst:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    items:
+      - items:
+          - description: Phandle of the AP GPIO controller.
+          - description: Pin number.
+          - description: GPIO flags.
+    description:
+      The GPIO that drives the SD card reader's PERST#, on a board whose reader
+      sits on a root port of the radio's host. That port is trained again after
+      the wake as the radio's is, with this line held across it.
+
+  apple,sd-clkreq:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    items:
+      - description: The AP pin of the SD card reader's CLKREQ#.
+      - description: The pin's CLKREQ# function.
+        maximum: 3
+    description:
+      The SD card reader's CLKREQ#, which a deep sleep takes off its function.
+      The retraining of the reader's port gives it back to the port before
+      it releases PERST#.
 
   apple,display-coprocessors:
     $ref: /schemas/types.yaml#/definitions/phandle-array
@@ -442,5 +468,15 @@ allOf:
       properties:
         apple,radio-host: false
         apple,radio-perst: false
+  - if:
+      not:
+        properties:
+          compatible:
+            contains:
+              const: apple,t8142-sleep
+    then:
+      properties:
+        apple,sd-perst: false
+        apple,sd-clkreq: false
 
 additionalProperties: false
