@@ -14,7 +14,9 @@ The receipt's tail in `retired_snapshot_at()` (g16/poll.rs, from `full &= served
 `if full` block) and `compute_interval()` are copied from the tree and built with rustc against
 mocks. A served command must retire whatever the ticks read (0/0, end before start, a torn
 read), keep its interval only when it is one, and a private UMA whose host-readable manager
-words disagree must still hold the receipt.
+words disagree must still hold the receipt. A flight still suspect after a recovery is the
+exception: the firmware can move the stamps of compute it cancelled to their targets, so its
+receipt keeps waiting for every unit's interval (the abort grace, outside this tail, bounds it).
 
 --root reads another tree; main before this change has no `compute_interval` and fails.
 --mutations also runs the checks against each mutant below and expects every one to fail.
@@ -49,37 +51,21 @@ def receipt_tail(poll):
     return body[start:end]
 
 
+GATE = '                        if f.recovery_suspect && interval.is_none() {\n'
 MUTANTS = {
-    # The tick gate this change removes, back in either branch.
-    'gate-shared': (
-        '                        if let Some(interval) = compute_interval(self.compute_ticks(unit)) {\n'
-        '                            ticks = interval;\n'
-        '                        }\n'
-        '                    }\n'
-        '                } else {',
-        '                        match compute_interval(self.compute_ticks(unit)) {\n'
-        '                            Some(interval) => ticks = interval,\n'
-        '                            None => full = false,\n'
-        '                        }\n'
-        '                    }\n'
-        '                } else {'),
-    'gate-private': (
-        '                        if m == 0 && count == 1 {\n'
-        '                            if let Some(interval) = compute_interval(self.compute_ticks(unit)) {',
-        '                        if compute_interval(self.compute_ticks(unit)).is_none() {\n'
-        '                            full = false;\n'
-        '                            break;\n'
-        '                        }\n'
-        '                        if m == 0 && count == 1 {\n'
-        '                            if let Some(interval) = compute_interval(self.compute_ticks(unit)) {'),
+    # The tick gate this change narrows, back for every flight in either branch.
+    'gate-shared': (GATE, GATE.replace('f.recovery_suspect && ', ''), 0),
+    'gate-private': (GATE, GATE.replace('f.recovery_suspect && ', ''), 1),
+    # A recovery-suspect flight retires on stamps alone, in either branch.
+    'drop-suspect-shared': (GATE, GATE.replace('f.recovery_suspect', 'false'), 0),
+    'drop-suspect-private': (GATE, GATE.replace('f.recovery_suspect', 'false'), 1),
     # The private UMA's host-readable manager words stop holding the receipt.
     'drop-private-counter': (
-        '|| uma.descriptor.r64(manager::COMPLETED)? != submitted',
-        '|| false'),
+        '|| uma.descriptor.r64(manager::COMPLETED)? != submitted', '|| false', 0),
     # A torn tick read becomes an interval.
     'torn-interval': (
         "        Ok((start, end)) if start != 0 && end >= start => Some([start, end, 0, 0]),\n        _ => None,",
-        "        Ok((start, end)) if start != 0 && end >= start => Some([start, end, 0, 0]),\n        Err(_) => Some([1, 1, 0, 0]),\n        _ => None,"),
+        "        Ok((start, end)) if start != 0 && end >= start => Some([start, end, 0, 0]),\n        Err(_) => Some([1, 1, 0, 0]),\n        _ => None,", 0),
 }
 
 HARNESS = r'''
@@ -104,7 +90,7 @@ impl Resources {
 }
 struct Job { resources: Resources }
 struct Claims { slot_count: u32, slot: [u32; 4] }
-struct Flight { claims: Claims, computes: u32, csubmitted: [u64; 4], job: Job }
+struct Flight { claims: Claims, computes: u32, csubmitted: [u64; 4], job: Job, recovery_suspect: bool }
 struct Fw;
 impl Fw { fn compute_ticks(&self, unit: &Unit) -> Result<(u64, u64)> { unit.ticks } }
 
@@ -136,8 +122,11 @@ fn flight(shared: bool, units: Vec<Unit>, submitted: u64) -> Flight {
         computes: n,
         csubmitted: [submitted; 4],
         job: Job { resources: Resources { shared, units } },
+        recovery_suspect: false,
     }
 }
+
+fn suspect(mut f: Flight) -> Flight { f.recovery_suspect = true; f }
 
 fn check(name: &str, got: Result<(bool, [u64; 4])>, want: Result<(bool, [u64; 4])>) -> bool {
     if got != want { println!("FAIL line {}: {:?}, want {:?}", name, got, want); false } else { true }
@@ -160,11 +149,17 @@ fn main() {
     ok &= check("private ticks valid", receipt(&fw, &flight(false, vec![pu(Ok((3, 9)), 7, 7)], 7), true), Ok((true, [3, 9, 0, 0])));
     ok &= check("private not completed", receipt(&fw, &flight(false, vec![pu(Ok((3, 9)), 7, 6)], 7), true), Ok((false, [0; 4])));
     ok &= check("private counter behind", receipt(&fw, &flight(false, vec![pu(Ok((3, 9)), 6, 7)], 7), true), Ok((false, [0; 4])));
+    // A flight still suspect after a recovery: stamps at target can mean cancelled, not run.
+    ok &= check("shared suspect ticks unwritten", receipt(&fw, &suspect(flight(true, vec![su(Ok((0, 0)))], 7)), true), Ok((false, [0; 4])));
+    ok &= check("shared suspect second unit unwritten", receipt(&fw, &suspect(flight(true, vec![su(Ok((3, 9))), su(Ok((0, 0)))], 7)), true), Ok((false, [0; 4])));
+    ok &= check("shared suspect ticks valid", receipt(&fw, &suspect(flight(true, vec![su(Ok((3, 9)))], 7)), true), Ok((true, [3, 9, 0, 0])));
+    ok &= check("private suspect ticks unwritten", receipt(&fw, &suspect(flight(false, vec![pu(Ok((0, 0)), 7, 7)], 7)), true), Ok((false, [0; 4])));
+    ok &= check("private suspect ticks valid", receipt(&fw, &suspect(flight(false, vec![pu(Ok((3, 9)), 7, 7)], 7)), true), Ok((true, [3, 9, 0, 0])));
     // The interval helper.
     ok &= check("interval torn", Ok((compute_interval(Err(EIO)).is_none(), [0; 4])), Ok((true, [0; 4])));
     ok &= check("interval empty", Ok((compute_interval(Ok((5, 5))) == Some([5, 5, 0, 0]), [0; 4])), Ok((true, [0; 4])));
     if !ok { std::process::exit(1); }
-    println!("12/12 receipt checks pass");
+    println!("17/17 receipt checks pass");
 }
 '''
 
@@ -172,10 +167,13 @@ fn main() {
 def fixture(root, mutation):
     poll = (root / 'drivers/gpu/drm/asahi/g16/poll.rs').read_text()
     if mutation:
-        old, new = MUTANTS[mutation]
-        if old not in poll:
-            raise RuntimeError(f'mutation site changed: {mutation}')
-        poll = poll.replace(old, new, 1)
+        old, new, nth = MUTANTS[mutation]
+        at = -1
+        for _ in range(nth + 1):
+            at = poll.find(old, at + 1)
+            if at < 0:
+                raise RuntimeError(f'mutation site changed: {mutation}')
+        poll = poll[:at] + new + poll[at + len(old):]
     interval = item(poll, 'pub(crate) fn compute_interval(').replace('pub(crate) fn', 'fn', 1)
     tail = receipt_tail(poll).replace('self.', 'self_.')
     return HARNESS.replace('/*INTERVAL*/', interval).replace('/*TAIL*/', tail)

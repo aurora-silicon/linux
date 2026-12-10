@@ -416,7 +416,7 @@ fn pair1_render(f:&mut Firmware,n:u64){
     let mut f=firmware(false,22);
     f.engine.flights[0].recovery_suspect=true;
     f.engine.flights[0].recovery_started_ns=10_000_000;
-    f.engine.flights[0].job.resources.compute[0].descriptor.set(manager::COMPLETED,21);
+    f.engine.flights[0].job.resources.compute[0].its.set(8,0);
     CLOCK.with(|c| c.set(100_000_000));
     assert_eq!(f.retired(),Ok(Retirement::Pending));
     assert!(!f.engine.flights[0].doomed);
@@ -428,6 +428,30 @@ fn pair1_render(f:&mut Firmware,n:u64){
     CLOCK.with(|c| c.set(100_000_000 + ABORT_GRACE_NS));
     assert_eq!(f.retired(),Ok(Retirement::Aborted));
     assert!(f.engine.flights[0].doomed);
+}
+#[test]fn shared_uma_suspect_with_stamp_at_target_and_no_ticks_aborts_after_grace(){
+    // After a recovery the firmware can move a cancelled compute's stamps to their targets. On
+    // shared compute UMA there is no host-readable manager word, so only the GPU interval tells a
+    // command that ran from one that was cancelled: without it the suspect aborts after the grace.
+    let shared=||SharedComputeUma{counter:Object::default(),descriptor:Object::default()};
+    let mut f=firmware(false,24);
+    f.engine.flights[0].job.resources.compute_uma=Some(shared());
+    f.engine.flights[0].recovery_suspect=true;
+    f.engine.flights[0].recovery_started_ns=10_000_000;
+    f.engine.flights[0].job.resources.compute[0].its=Object::default();
+    CLOCK.with(|c| c.set(100_000_000));
+    assert_eq!(f.retired(),Ok(Retirement::Pending));
+    assert!(!f.engine.flights[0].doomed);
+    CLOCK.with(|c| c.set(100_000_000 + ABORT_GRACE_NS));
+    assert_eq!(f.retired(),Ok(Retirement::Aborted));
+    assert!(f.engine.flights[0].doomed);
+    // The same suspect with its interval ran: Full, no abort.
+    let mut g=firmware(false,25);
+    g.engine.flights[0].job.resources.compute_uma=Some(shared());
+    g.engine.flights[0].recovery_suspect=true;
+    g.engine.flights[0].recovery_started_ns=10_000_000;
+    assert_eq!(g.retired(),Ok(Retirement::Full));
+    assert_eq!(g.engine.retired_ticks,[100,101,0,0]);
 }
 #[test]fn suspect_render_with_passed_queues_and_stale_fs_notifier_aborts_after_grace(){
     // Single suspect render: both stage stamps and queue receipts passed, FS notifier still stale.
@@ -757,8 +781,8 @@ fn pair1_render(f:&mut Firmware,n:u64){
     assert_eq!(f.last_chan_passed.get(),Some(true));
 }
 #[test]fn two_pipe_cross_vm_compute_hang_recovery_isolates_innocent_pipe(){
-    // Pipe 0 VM A (ASID 1) hangs/aborts (its manager never completes) while co-resident Pipe 1
-    // VM B (ASID 2) has a complete receipt and retires Full immediately without blame or false abort.
+    // Pipe 0 VM A (ASID 1) hangs/aborts while co-resident Pipe 1 VM B (ASID 2) proves CDM
+    // execution via hardware ITS ticks and retires Full immediately without blame or false abort.
     CLOCK.with(|c|c.set(100_000_000));
     let mut f=firmware(false,40);
     f.engine.flights[0].compute_pipe=0;
@@ -767,7 +791,7 @@ fn pair1_render(f:&mut Firmware,n:u64){
     f.engine.flights[0].doomed=true;
     f.engine.flights[0].recovery_suspect=true;
     f.engine.flights[0].recovery_started_ns=90_000_000;
-    f.engine.flights[0].job.resources.compute[0].descriptor.set(manager::COMPLETED,39);
+    f.engine.flights[0].job.resources.compute[0].its=Object::default();
 
     let mut innocent=firmware(false,41).engine.flights.remove(0);
     innocent.compute_pipe=1;

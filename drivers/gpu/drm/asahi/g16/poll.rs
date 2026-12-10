@@ -679,11 +679,13 @@ pub(crate) fn stamp_reached(obs: u32, own: u32, tail: u32) -> bool {
     super::recovery::logic::stamp_reached(obs, own, tail)
 }
 
-/// The GPU interval of a retired compute command, for timing only, never a receipt. 26B123
-/// stores the ticks in the ASC-cached (`Class::FwCoherent`) work image: once the firmware has
-/// served the command, the line can stay in the ASC's cache, and the host then reads 0/0 until
-/// something evicts it. An idle GPU evicts nothing. Unwritten, partial and torn reads give no
-/// interval.
+/// The GPU interval of a retired compute command. 26B123 stores the ticks in the ASC-cached
+/// (`Class::FwCoherent`) work image: once the firmware has served the command, the line can stay
+/// in the ASC's cache, and the host then reads 0/0 until something evicts it. An idle GPU evicts
+/// nothing, so for a normal flight the interval is timing only, never a receipt. A flight still
+/// suspect after a recovery is the exception: the firmware can move the stamps of compute it
+/// cancelled at a restart to their targets without running it, so only its interval proves it ran
+/// (the abort grace bounds that wait). Unwritten, partial and torn reads give no interval.
 pub(crate) fn compute_interval(ticks: Result<(u64, u64)>) -> Option<[u64; 4]> {
     match ticks {
         Ok((start, end)) if start != 0 && end >= start => Some([start, end, 0, 0]),
@@ -1281,8 +1283,10 @@ impl Firmware {
             && self.channel_receipt(channel, record, false)?)
     }
 
-    /// A full receipt includes stage and notifier stamps, every physical consumer,
-    /// the private allocator completion and the internal timestamp pair. An aborted
+    /// A full receipt includes stage and notifier stamps, every physical consumer, the private
+    /// allocator completion and the internal timestamp pair of renders; a compute command's
+    /// timestamp pair is part of it only while the flight is suspect after a recovery
+    /// (`compute_interval()`). An aborted
     /// receipt omits only the writes firmware does not make for an aborted command,
     /// after the recovery grace period and its queue/pipe/stage passed proof.
     pub(crate) fn retired(&mut self) -> Result<Retirement> {
@@ -1452,10 +1456,16 @@ impl Firmware {
                 if f.job.resources.has_shared_compute_uma() {
                     // The VM-shared manager record is ASC-cached: its COMPLETED word is not
                     // host-readable. The service stamp above, stored after the firmware's last
-                    // access to the command's work, microsequence and manager, is the receipt.
-                    if count == 1 {
-                        let unit = f.job.resources.compute_unit(f.claims.slot[0] as usize)?;
-                        if let Some(interval) = compute_interval(self.compute_ticks(unit)) {
+                    // access to the command's work, microsequence and manager, is the receipt;
+                    // a suspect flight also needs every unit's interval (`compute_interval()`).
+                    for m in 0..count {
+                        let unit = f.job.resources.compute_unit(f.claims.slot[m] as usize)?;
+                        let interval = compute_interval(self.compute_ticks(unit));
+                        if f.recovery_suspect && interval.is_none() {
+                            full = false;
+                            break;
+                        }
+                        if let (Some(interval), true) = (interval, count == 1) {
                             ticks = interval;
                         }
                     }
@@ -1473,10 +1483,13 @@ impl Firmware {
                             full = false;
                             break;
                         }
-                        if m == 0 && count == 1 {
-                            if let Some(interval) = compute_interval(self.compute_ticks(unit)) {
-                                ticks = interval;
-                            }
+                        let interval = compute_interval(self.compute_ticks(unit));
+                        if f.recovery_suspect && interval.is_none() {
+                            full = false;
+                            break;
+                        }
+                        if let (Some(interval), true) = (interval, count == 1) {
+                            ticks = interval;
                         }
                     }
                 }
