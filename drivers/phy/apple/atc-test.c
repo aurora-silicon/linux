@@ -1768,6 +1768,68 @@ static void atcphy_test_usb4_cio_pd_hold_suspend(struct kunit *test)
 
 	pm_suspend_target_state = target;
 }
+
+/*
+ * The router's CIO sleep, for which the PHY powers down: every deep sleep, and a
+ * suspend-to-idle only once the router's owner planned it (a PCIe tunnel up behind it,
+ * linux#5299). The USB controller reads the plan to stop its host first.
+ */
+static void atcphy_test_cio_sleep_s2idle_plan(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_powered_off(test);
+	suspend_state_t target = pm_suspend_target_state;
+	struct phy *cio, *usb2;
+
+	cio = kunit_kzalloc(test, sizeof(*cio), GFP_KERNEL);
+	usb2 = kunit_kzalloc(test, sizeof(*usb2), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cio);
+	KUNIT_ASSERT_NOT_NULL(test, usb2);
+	cio->ops = &apple_atc_usb3_phy_ops;
+	usb2->ops = &apple_atc_usb2_phy_ops;
+	phy_set_drvdata(cio, atcphy);
+	phy_set_drvdata(usb2, atcphy);
+	atcphy->hw = &atcphy_hw_t8132;
+	atcphy->t8132_ss = true;
+	atcphy->t8132_common_owned = true;
+	atcphy->cio_tunables = true;
+	atcphy->mode = APPLE_ATCPHY_MODE_USB4;
+
+	/* Not a system sleep: nothing to prepare */
+	pm_suspend_target_state = PM_SUSPEND_ON;
+	KUNIT_EXPECT_EQ(test, apple_atcphy_cio_prepare(cio), -EOPNOTSUPP);
+
+	/* A deep sleep takes it, plan or not, as before */
+	pm_suspend_target_state = PM_SUSPEND_MEM;
+	KUNIT_EXPECT_EQ(test, apple_atcphy_cio_prepare(cio), 0);
+	KUNIT_EXPECT_TRUE(test, atcphy->cio_sleep.prepared);
+	KUNIT_EXPECT_EQ(test, apple_atcphy_cio_finish(cio), 0);
+	KUNIT_EXPECT_FALSE(test, atcphy->cio_sleep.prepared);
+
+	/* A suspend-to-idle keeps the link unless its router's owner planned the CIO sleep */
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+	KUNIT_EXPECT_FALSE(test, apple_atcphy_cio_sleep_planned(usb2));
+	KUNIT_EXPECT_EQ(test, apple_atcphy_cio_prepare(cio), -EOPNOTSUPP);
+	KUNIT_EXPECT_FALSE(test, atcphy->cio_sleep.prepared);
+
+	apple_atcphy_cio_sleep_plan(cio, true);
+	KUNIT_EXPECT_TRUE(test, apple_atcphy_cio_sleep_planned(usb2));
+	KUNIT_EXPECT_EQ(test, apple_atcphy_cio_prepare(cio), 0);
+	KUNIT_EXPECT_TRUE(test, atcphy->cio_sleep.prepared);
+	KUNIT_EXPECT_EQ(test, apple_atcphy_cio_finish(cio), 0);
+
+	/* The plan ends with the sleep */
+	apple_atcphy_cio_sleep_plan(cio, false);
+	KUNIT_EXPECT_FALSE(test, apple_atcphy_cio_sleep_planned(usb2));
+	KUNIT_EXPECT_EQ(test, apple_atcphy_cio_prepare(cio), -EOPNOTSUPP);
+
+	/* Only this PHY's own handles carry the plan */
+	KUNIT_EXPECT_FALSE(test, apple_atcphy_cio_sleep_planned(cio));
+	KUNIT_EXPECT_FALSE(test, apple_atcphy_cio_sleep_planned(NULL));
+	apple_atcphy_cio_sleep_plan(usb2, true);
+	KUNIT_EXPECT_FALSE(test, apple_atcphy_cio_sleep_planned(usb2));
+
+	pm_suspend_target_state = target;
+}
 #endif
 
 /* The hold follows the busy state, with one reference at most. */
@@ -2153,6 +2215,7 @@ static struct kunit_case atcphy_t8132_pm_test_cases[] = {
 	KUNIT_CASE(atcphy_test_t8132_system_suspend),
 	KUNIT_CASE(atcphy_test_cio_pd_hold_eligibility),
 	KUNIT_CASE(atcphy_test_usb4_cio_pd_hold_suspend),
+	KUNIT_CASE(atcphy_test_cio_sleep_s2idle_plan),
 #endif
 	{}
 };
