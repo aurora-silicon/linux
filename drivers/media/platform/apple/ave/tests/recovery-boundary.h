@@ -75,6 +75,7 @@ struct ave_ctx {
 
 struct ave_dev {
 	struct device *dev;
+	struct apple_ave_dma_faults *dma_faults;
 	struct mutex hw_lock;
 	enum ave_fw_state fw_state;
 	struct ave_ctx *sessions[AVE_MAX_SESSIONS];
@@ -129,6 +130,7 @@ static int ave_mctf_cmd_start(struct ave_ctx *ctx)
 
 static void *test_ctrl_addr;
 static void ave_ipc_dump(struct ave_dev *ave, const char *why) {}
+static void ave_fw_dump_log(struct ave_dev *ave) {}
 static int halt_result, close_result;
 static unsigned int halts, closes, freed, suspends, resumes, schedules, barriers;
 static unsigned int polls, sleep_ms;

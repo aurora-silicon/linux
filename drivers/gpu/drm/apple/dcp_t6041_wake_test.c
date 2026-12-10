@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 
+#include <kunit/static_stub.h>
 #include <kunit/test.h>
 
 /* The plane-only commit after a T6041 wake counts only the shown completion of its own swap. */
@@ -123,7 +124,7 @@ struct dcp_t6041_start_hw_stub_ctx {
 
 static struct dcp_t6041_start_hw_stub_ctx *dcp_t6041_start_hw_stub_cur;
 
-static int dcp_t6041_start_internal_hw_stub(struct apple_dcp *dcp)
+static int dcp_t6041_start_internal_hw_stub(struct apple_dcp *dcp, bool cold)
 {
 	struct dcp_t6041_start_hw_stub_ctx *ctx = dcp_t6041_start_hw_stub_cur;
 
@@ -171,6 +172,7 @@ static void dcp_t6041_dpms_policy(struct kunit *test)
 	mutex_init(&host->s2r_prewarm_lock);
 	INIT_WORK(&host->s2r_prewarm_work, dcp_t6041_wake_test_noop_work);
 	INIT_DELAYED_WORK(&host->s2r_prewarm_off_wq, dcp_t6041_wake_test_noop_work);
+	INIT_DELAYED_WORK(&host->dpms_ext_wq, dcp_t6041_wake_test_noop_work);
 	dev_set_drvdata(&dev, host);
 	host->dev = &dev;
 	host->rtk = (struct apple_rtkit *)0x1;
@@ -197,9 +199,9 @@ static void dcp_t6041_dpms_policy(struct kunit *test)
 	host->v27_methods = methods;
 	KUNIT_EXPECT_TRUE(test, dcp_t6041_dpms_capable(host));
 	/* T6040 (M4 Pro) has the same display-power block: capable too. */
-	host->t6041_power.t6040 = true;
+	host->t6041_power.relink_ext = true;
 	KUNIT_EXPECT_TRUE(test, dcp_t6041_dpms_capable(host));
-	host->t6041_power.t6040 = false;
+	host->t6041_power.relink_ext = false;
 	KUNIT_EXPECT_TRUE(test, dcp_dpms_power_cycles(host));
 
 #ifdef CONFIG_SUSPEND
@@ -364,10 +366,376 @@ static void dcp_t6041_dpms_policy(struct kunit *test)
 	dcp_t6041_s2idle_down = saved_s2idle;
 }
 
+static void dcp_t6041_desktop_noop_work(struct work_struct *work)
+{
+}
+
+struct dcp_t6041_desktop_dpms_ctx {
+	unsigned int stop_calls;
+	unsigned int start_calls;
+	unsigned int pipe_off_calls;
+	unsigned int pipe_on_calls;
+	bool last_stop_dpms;
+	int stop_ret;
+	bool stop_leave_fw_down;
+	int start_ret;
+	bool start_clear_internal_down;
+};
+
+static struct dcp_t6041_desktop_dpms_ctx *dcp_t6041_desktop_dpms_cur;
+
+static int dcp_t6041_desktop_stop_stub(struct apple_dcp *host, bool dpms)
+{
+	struct dcp_t6041_desktop_dpms_ctx *ctx = dcp_t6041_desktop_dpms_cur;
+
+	ctx->stop_calls++;
+	ctx->last_stop_dpms = dpms;
+	if (!ctx->stop_ret) {
+		WRITE_ONCE(host->s2r_fw_down, true);
+		WRITE_ONCE(dcp_t6041_internal_down, true);
+		dcp_t6041_internal_words = true;
+		return 0;
+	}
+	if (ctx->stop_leave_fw_down) {
+		WRITE_ONCE(host->s2r_fw_down, true);
+		WRITE_ONCE(dcp_t6041_internal_down, true);
+	}
+	return ctx->stop_ret;
+}
+
+static int dcp_t6041_desktop_start_stub(struct apple_dcp *host, bool cold)
+{
+	struct dcp_t6041_desktop_dpms_ctx *ctx = dcp_t6041_desktop_dpms_cur;
+
+	ctx->start_calls++;
+	if (!ctx->start_ret || ctx->start_clear_internal_down) {
+		WRITE_ONCE(host->crashed, false);
+		WRITE_ONCE(host->ext_dead, false);
+		WRITE_ONCE(host->s2r_fw_down, false);
+		WRITE_ONCE(dcp_t6041_internal_down, false);
+		dcp_t6041_internal_words = false;
+	}
+	return ctx->start_ret;
+}
+
+static void dcp_t6041_desktop_pipe_off_stub(struct apple_dcp *dcp,
+					    bool pipe_unplugged)
+{
+	dcp_t6041_desktop_dpms_cur->pipe_off_calls++;
+}
+
+static void dcp_t6041_desktop_pipe_on_stub(struct apple_dcp *dcp)
+{
+	dcp_t6041_desktop_dpms_cur->pipe_on_calls++;
+}
+
+/*
+ * Verify that T604x internal panels on 26.6 desktop firmware (outside soft
+ * DPMS) route runtime DPMS off/on through dcp_t6041_internal_stop_locked(...,
+ * true) and dcp_t6041_start_internal_hw(), while preserving _dcp_poweroff() /
+ * _dcp_poweron() fallbacks when runtime DPMS power cycling is suppressed,
+ * fails and unwinds, or was not active.
+ */
+static void dcp_t6041_v26_6_desktop_dpms(struct kunit *test)
+{
+	struct apple_dcp *host = kunit_kzalloc(test, sizeof(*host), GFP_KERNEL);
+	struct dcp_desktop_state *desktop =
+		kunit_kzalloc(test, sizeof(*desktop), GFP_KERNEL);
+	struct dcp_t6041_chain main_chain = { .is_main = true, .name = "disp0" };
+	struct platform_device pdev = {};
+	struct dcp_t6041_desktop_dpms_ctx ctx = {};
+	bool saved_stop = dcp_sleep_host_stop;
+	struct apple_dcp *saved_host = dcp_t6041_host;
+	bool saved_down = dcp_t6041_down;
+	bool saved_words = dcp_t6041_words;
+	bool saved_int_down = dcp_t6041_internal_down;
+	bool saved_int_words = dcp_t6041_internal_words;
+	bool saved_s2idle = dcp_t6041_s2idle_down;
+	enum system_states saved_sys = system_state;
+#ifdef CONFIG_SUSPEND
+	suspend_state_t saved_pm = pm_suspend_target_state;
+#endif
+
+	KUNIT_ASSERT_NOT_NULL(test, host);
+	KUNIT_ASSERT_NOT_NULL(test, desktop);
+	mutex_init(&host->s2r_prewarm_lock);
+	INIT_WORK(&host->s2r_prewarm_work, dcp_t6041_desktop_noop_work);
+	INIT_DELAYED_WORK(&host->s2r_prewarm_off_wq, dcp_t6041_desktop_noop_work);
+	INIT_DELAYED_WORK(&host->dpms_ext_wq, dcp_t6041_desktop_noop_work);
+	INIT_DELAYED_WORK(&host->swap_watchdog_wq, dcp_t6041_desktop_noop_work);
+	platform_set_drvdata(&pdev, host);
+	host->dev = &pdev.dev;
+	host->rtk = (struct apple_rtkit *)0x1;
+	host->fw_compat = DCP_FIRMWARE_V_26_6_DESKTOP;
+	host->desktop = desktop;
+	host->main_display = true;
+	host->connector_type = DRM_MODE_CONNECTOR_eDP;
+	host->sleep_host_stop = true;
+	host->t6041_power.main_chain = &main_chain;
+	host->t6041_power.relink_ext = true;
+
+	WRITE_ONCE(dcp_sleep_host_stop, true);
+	WRITE_ONCE(dcp_t6041_host, host);
+	WRITE_ONCE(dcp_t6041_down, false);
+	dcp_t6041_words = false;
+	WRITE_ONCE(dcp_t6041_internal_down, false);
+	dcp_t6041_internal_words = false;
+	dcp_t6041_s2idle_down = false;
+	system_state = SYSTEM_RUNNING;
+#ifdef CONFIG_SUSPEND
+	pm_suspend_target_state = PM_SUSPEND_ON;
+#endif
+
+	dcp_t6041_desktop_dpms_cur = &ctx;
+	kunit_activate_static_stub(test, dcp_t6041_internal_stop_locked,
+				   dcp_t6041_desktop_stop_stub);
+	kunit_activate_static_stub(test, dcp_t6041_start_internal_hw,
+				   dcp_t6041_desktop_start_stub);
+	kunit_activate_static_stub(test, _dcp_poweroff,
+				   dcp_t6041_desktop_pipe_off_stub);
+	kunit_activate_static_stub(test, _dcp_poweron,
+				   dcp_t6041_desktop_pipe_on_stub);
+
+	/* 26.6 desktop internal panel uses classic DPMS, not soft DPMS. */
+	KUNIT_EXPECT_FALSE(test, dcp_uses_soft_dpms(host));
+	KUNIT_EXPECT_TRUE(test, dcp_t6041_dpms_capable(host));
+	host->t6041_power.relink_ext = false;
+	KUNIT_EXPECT_TRUE(test, dcp_t6041_dpms_capable(host));
+	host->t6041_power.relink_ext = true;
+
+	/* Runtime DPMS off stops host/firmware in one pass without fallback _dcp_poweroff(). */
+	dcp_poweroff(&pdev);
+	KUNIT_EXPECT_EQ(test, ctx.stop_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, ctx.last_stop_dpms);
+	KUNIT_EXPECT_EQ(test, ctx.pipe_off_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, host->dpms_powered_off);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(host->s2r_fw_down));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp_t6041_internal_down));
+	KUNIT_EXPECT_TRUE(test, dcp_t6041_internal_words);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(host->crashed));
+
+	/* Repeated poweroff (including reboot) while already DPMS-off skips stopped firmware. */
+	dcp_poweroff(&pdev);
+	system_state = SYSTEM_RESTART;
+	dcp_poweroff(&pdev);
+	system_state = SYSTEM_RUNNING;
+	KUNIT_EXPECT_EQ(test, ctx.stop_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.pipe_off_calls, 0U);
+
+	/* Runtime DPMS on restarts internal hardware and avoids duplicate _dcp_poweron(). */
+	dcp_poweron(&pdev);
+	KUNIT_EXPECT_EQ(test, ctx.start_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.pipe_on_calls, 0U);
+	KUNIT_EXPECT_FALSE(test, host->dpms_powered_off);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(host->s2r_fw_down));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp_t6041_internal_down));
+	KUNIT_EXPECT_FALSE(test, dcp_t6041_internal_words);
+
+	/* Poweron when not DPMS-off (boot or post-sleep) takes normal _dcp_poweron(). */
+	dcp_poweron(&pdev);
+	KUNIT_EXPECT_EQ(test, ctx.start_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.pipe_on_calls, 1U);
+
+#ifdef CONFIG_SUSPEND
+	/* During system sleep, runtime DPMS off is suppressed and falls back to _dcp_poweroff(). */
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+	dcp_poweroff(&pdev);
+	KUNIT_EXPECT_EQ(test, ctx.stop_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.pipe_off_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, host->dpms_powered_off);
+
+	pm_suspend_target_state = PM_SUSPEND_MEM;
+	dcp_poweroff(&pdev);
+	KUNIT_EXPECT_EQ(test, ctx.stop_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.pipe_off_calls, 2U);
+	KUNIT_EXPECT_FALSE(test, host->dpms_powered_off);
+	pm_suspend_target_state = PM_SUSPEND_ON;
+	ctx.pipe_off_calls = 0;
+#endif
+
+	/* Reboot/shutdown while display is on skips DPMS stop and falls back to _dcp_poweroff(). */
+	system_state = SYSTEM_RESTART;
+	dcp_poweroff(&pdev);
+	system_state = SYSTEM_RUNNING;
+	KUNIT_EXPECT_EQ(test, ctx.stop_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.pipe_off_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, host->dpms_powered_off);
+
+	/* Crashed DCP skips host stop and falls back to _dcp_poweroff(). */
+	WRITE_ONCE(host->crashed, true);
+	dcp_poweroff(&pdev);
+	KUNIT_EXPECT_EQ(test, ctx.stop_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.pipe_off_calls, 2U);
+	KUNIT_EXPECT_FALSE(test, host->dpms_powered_off);
+	WRITE_ONCE(host->crashed, false);
+
+	/* Failed stop with clean unwind falls back to _dcp_poweroff() to blank the pipe. */
+	ctx.stop_ret = -ETIMEDOUT;
+	ctx.stop_leave_fw_down = false;
+	dcp_poweroff(&pdev);
+	KUNIT_EXPECT_EQ(test, ctx.stop_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx.pipe_off_calls, 3U);
+	KUNIT_EXPECT_FALSE(test, host->dpms_powered_off);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(host->s2r_fw_down));
+
+	/* Failed stop with failed unwind (s2r_fw_down left set) must not call _dcp_poweroff(). */
+	ctx.stop_leave_fw_down = true;
+	dcp_poweroff(&pdev);
+	KUNIT_EXPECT_EQ(test, ctx.stop_calls, 3U);
+	KUNIT_EXPECT_EQ(test, ctx.pipe_off_calls, 3U);
+	KUNIT_EXPECT_FALSE(test, host->dpms_powered_off);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(host->s2r_fw_down));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp_t6041_internal_down));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(host->crashed));
+
+	/*
+	 * Next DPMS on after a failed stop unwind must still route through
+	 * dcp_t6041_internal_start_locked() and never reach
+	 * _dcp_poweron() while firmware is down (both on retry failure and on
+	 * eventual recovery).
+	 */
+	ctx.start_ret = -ETIMEDOUT;
+	ctx.start_clear_internal_down = false;
+	dcp_poweron(&pdev);
+	KUNIT_EXPECT_EQ(test, ctx.start_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx.pipe_on_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(host->crashed));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(host->s2r_fw_down));
+
+	ctx.start_ret = 0;
+	dcp_poweron(&pdev);
+	KUNIT_EXPECT_EQ(test, ctx.start_calls, 3U);
+	KUNIT_EXPECT_EQ(test, ctx.pipe_on_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(host->crashed));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(host->s2r_fw_down));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp_t6041_internal_down));
+	ctx.stop_ret = 0;
+	ctx.stop_leave_fw_down = false;
+
+	/* Failed DPMS on before warm restart marks crashed and skips _dcp_poweron(). */
+	dcp_poweroff(&pdev);
+	KUNIT_EXPECT_TRUE(test, host->dpms_powered_off);
+	ctx.start_ret = -ETIMEDOUT;
+	ctx.start_clear_internal_down = false;
+	dcp_poweron(&pdev);
+	KUNIT_EXPECT_EQ(test, ctx.start_calls, 4U);
+	KUNIT_EXPECT_EQ(test, ctx.pipe_on_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(host->crashed));
+	KUNIT_EXPECT_TRUE(test, host->dpms_powered_off);
+
+	/*
+	 * Partial DPMS on failure after warm restart clears dpms_powered_off
+	 * and skips _dcp_poweron().
+	 */
+	WRITE_ONCE(host->crashed, false);
+	ctx.start_clear_internal_down = true;
+	dcp_poweron(&pdev);
+	KUNIT_EXPECT_EQ(test, ctx.start_calls, 5U);
+	KUNIT_EXPECT_EQ(test, ctx.pipe_on_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(host->crashed));
+	KUNIT_EXPECT_FALSE(test, host->dpms_powered_off);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp_t6041_internal_down));
+
+	dcp_t6041_desktop_dpms_cur = NULL;
+#ifdef CONFIG_SUSPEND
+	pm_suspend_target_state = saved_pm;
+#endif
+	system_state = saved_sys;
+	WRITE_ONCE(dcp_sleep_host_stop, saved_stop);
+	WRITE_ONCE(dcp_t6041_host, saved_host);
+	WRITE_ONCE(dcp_t6041_down, saved_down);
+	dcp_t6041_words = saved_words;
+	WRITE_ONCE(dcp_t6041_internal_down, saved_int_down);
+	dcp_t6041_internal_words = saved_int_words;
+	dcp_t6041_s2idle_down = saved_s2idle;
+}
+
+/*
+ * Verify T604x host-stop external DCP relinking and pipe-off helpers:
+ * - dcp_ext_relinks() follows relink_ext on T6040 and DT chain->dcp phandles on T6041.
+ * - dcp_ext_chain() maps DT phandles on T6041 and peer_endpoint 1..4 on T6040.
+ * - dcp_external_pipe_off() applies to both desktop-26.6 and v27 desktop-external DCPs.
+ */
+static void dcp_t6041_ext_relink_policy(struct kunit *test)
+{
+	struct apple_dcp *host = kunit_kzalloc(test, sizeof(*host), GFP_KERNEL);
+	struct apple_dcp *ext = kunit_kzalloc(test, sizeof(*ext), GFP_KERNEL);
+	struct dcp_desktop_state *desktop = kunit_kzalloc(test, sizeof(*desktop), GFP_KERNEL);
+	struct device_node ext_node = { .phandle = 0x101 };
+	struct device ext_dev = { .of_node = &ext_node };
+	struct platform_device pdev = {};
+	struct dcp_t6041_chain chains[] = {
+		{ .name = "ext3", .dcp = 0x104 },
+		{ .name = "ext2", .dcp = 0x103 },
+		{ .name = "ext1", .dcp = 0x102 },
+		{ .name = "ext0", .dcp = 0x101 },
+		{ .name = "main", .is_main = true },
+	};
+	struct apple_dcp *saved_host = dcp_t6041_host;
+
+	KUNIT_ASSERT_NOT_NULL(test, host);
+	KUNIT_ASSERT_NOT_NULL(test, ext);
+	KUNIT_ASSERT_NOT_NULL(test, desktop);
+
+	ext->dev = &ext_dev;
+	ext->desktop = desktop;
+	host->t6041_power.chains = chains;
+	host->t6041_power.num_chains = ARRAY_SIZE(chains);
+	WRITE_ONCE(dcp_t6041_host, host);
+
+	/* T6041 (!relink_ext): external relinking is driven by chain->dcp phandles. */
+	KUNIT_EXPECT_FALSE(test, dcp_ext_relinks(host));
+	KUNIT_EXPECT_TRUE(test, dcp_ext_relinks(ext));
+	KUNIT_EXPECT_PTR_EQ(test, dcp_ext_chain(host, ext), &chains[3]);
+	ext_node.phandle = 0x104;
+	KUNIT_EXPECT_PTR_EQ(test, dcp_ext_chain(host, ext), &chains[0]);
+	ext_node.phandle = 0x999;
+	KUNIT_EXPECT_FALSE(test, dcp_ext_relinks(ext));
+	KUNIT_EXPECT_PTR_EQ(test, dcp_ext_chain(host, ext), NULL);
+
+	/* T6040 (relink_ext): maps peer_endpoint 1..4 to ext0..ext3 and skips 0/out-of-range. */
+	host->t6041_power.relink_ext = true;
+	KUNIT_EXPECT_TRUE(test, dcp_ext_relinks(host));
+	KUNIT_EXPECT_TRUE(test, dcp_ext_relinks(ext));
+
+	ext->peer_endpoint = 0;
+	KUNIT_EXPECT_PTR_EQ(test, dcp_ext_chain(host, ext), NULL);
+	ext->peer_endpoint = 1;
+	KUNIT_EXPECT_PTR_EQ(test, dcp_ext_chain(host, ext), &chains[3]);
+	ext->peer_endpoint = 2;
+	KUNIT_EXPECT_PTR_EQ(test, dcp_ext_chain(host, ext), &chains[2]);
+	ext->peer_endpoint = 3;
+	KUNIT_EXPECT_PTR_EQ(test, dcp_ext_chain(host, ext), &chains[1]);
+	ext->peer_endpoint = 4;
+	KUNIT_EXPECT_PTR_EQ(test, dcp_ext_chain(host, ext), &chains[0]);
+	ext->peer_endpoint = 5;
+	KUNIT_EXPECT_PTR_EQ(test, dcp_ext_chain(host, ext), NULL);
+
+	platform_set_drvdata(&pdev, ext);
+	desktop->ext_pipe_off = true;
+	ext->fw_compat = DCP_FIRMWARE_V_26_6_DESKTOP;
+	KUNIT_EXPECT_TRUE(test, dcp_external_pipe_off(&pdev));
+	ext->main_display = true;
+	KUNIT_EXPECT_FALSE(test, dcp_external_pipe_off(&pdev));
+	ext->main_display = false;
+	ext->fw_compat = DCP_FIRMWARE_V_27_0;
+	ext->ext272_pipe_off = true;
+	ext->desktop_external = false;
+	KUNIT_EXPECT_FALSE(test, dcp_external_pipe_off(&pdev));
+	ext->desktop_external = true;
+	KUNIT_EXPECT_TRUE(test, dcp_external_pipe_off(&pdev));
+	ext->ext272_pipe_off = false;
+	KUNIT_EXPECT_FALSE(test, dcp_external_pipe_off(&pdev));
+
+	WRITE_ONCE(dcp_t6041_host, saved_host);
+}
+
 static struct kunit_case dcp_t6041_wake_cases[] = {
 	KUNIT_CASE(dcp_t6041_wake_shown_swap),
 	KUNIT_CASE(dcp_t6041_s2idle_guards),
 	KUNIT_CASE(dcp_t6041_dpms_policy),
+	KUNIT_CASE(dcp_t6041_v26_6_desktop_dpms),
+	KUNIT_CASE(dcp_t6041_ext_relink_policy),
 	{}
 };
 

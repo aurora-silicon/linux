@@ -155,11 +155,12 @@ impl ApplicationJob {
         self.job.parameters.record_index=self.job.parameter_buffer.metrics_record()|1;
         self.job.parameters.ta_hardware_buffer_id=self.job.parameter_buffer.command_fields().pb_slot;
         self.job.parameters.usc_flist_hardware_buffer_id=0;
-        let p=&self.job.parameters;
-        for address in [render.vdm_base,p.scissor_array,p.depth_bias_array,p.depth_buffer,p.depth_aux_buffer,
-            p.load_pipeline,p.store_pipeline,p.partial_load_pipeline,p.partial_store_pipeline] {
-            if address!=0 {vm.translate_iova(address)?;}
-        }
+        // Every user address in `render` (VDM, scissor, depth-bias, ZLS, and
+        // BG/EOT/partial USC pipelines) was validated against `vm` during
+        // pre-publication admission (`G18Queue::admit_render`) while the job's
+        // `VmJobGuard` pins `vm`'s mappings. Re-translating them here would
+        // take `dma_resv_lock` on every frame inside the fence-signalling
+        // worker.
         self.job.signals.with_bytes_mut(|out| {out[0xc000..0xc020].fill(0);Ok(())})?;
         self.job.encoded=None;
         self.encode_application(dev,frame)?;
@@ -232,20 +233,28 @@ impl ApplicationJob {
             || scheduler.linked!=0 || self.job.stamps()?!=[frame.previous_stamp();2] {return Err(EBUSY);}
         if walk {
         for target in &self.job.targets {
-            let pa=self.storage.translate_pages(target.iova(),target.logical_size)?;
-            if self.job.vm().translate_pages(target.iova(),target.logical_size)?!=pa
-                || self.job.vm().translate_pages(target.iova()+va::COMPACT_BIAS,target.logical_size)?!=pa {return Err(EFAULT);}
-            pages+=pa.len();
+            let count = self.storage.verify_pages_match(
+                target.iova(), self.job.vm(), target.iova(), target.logical_size,
+            )?;
+            self.storage.verify_pages_match(
+                target.iova(), self.job.vm(),
+                target.iova() + va::COMPACT_BIAS, target.logical_size,
+            )?;
+            pages += count;
         }
         pages+=self.job.parameter_buffer.audit_job_mappings(uat,self.job.vm(),va::COMPACT_BIAS)?;
-        let pa=uat.kernel_vm().translate_pages(va::GRAPHICS_JOB_HIGH,va::GRAPHICS_JOB_BYTES)?;
-        for vm in [uat.kernel_lower_vm(),self.job.vm()] {
-            if vm.translate_pages(va::GRAPHICS_JOB_LOW,va::GRAPHICS_JOB_BYTES)?!=pa {return Err(EFAULT);}
-        }
-        pages+=pa.len();
+        let job_pages = uat.kernel_vm().verify_pages_match(
+            va::GRAPHICS_JOB_HIGH, uat.kernel_lower_vm(),
+            va::GRAPHICS_JOB_LOW, va::GRAPHICS_JOB_BYTES,
+        )?;
+        uat.kernel_vm().verify_pages_match(
+            va::GRAPHICS_JOB_HIGH, self.job.vm(),
+            va::GRAPHICS_JOB_LOW, va::GRAPHICS_JOB_BYTES,
+        )?;
+        pages += job_pages;
         for (address,bytes) in [(va::GRAPHICS_SIGNALS,va::GRAPHICS_SIGNALS_BYTES),
             (va::GRAPHICS_SCHEDULER_START,0x8000),(va::PB_TABLE,0x4000),(va::UMA_TABLE,0x8000)] {
-            pages+=uat.kernel_vm().translate_pages(address,bytes)?.len();
+            pages+=uat.kernel_vm().verify_pages_mapped(address,bytes)?;
         }
         }
         // Compared byte for byte with the encoder's cached copy, which reads

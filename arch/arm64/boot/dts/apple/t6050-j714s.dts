@@ -284,10 +284,13 @@
 /*
  * The SMC pcIO outputs this board drives, as pKW8('pcIO', lo, hi) templates written
  * (hi << 32) | lo with the level in the low bits. The AFE reset above uses gp1c.
- *   0 sd_pwr_en (0x0, 0x190000): ADT pcie-sdreader function-sd_pwr_en
+ *   0 sd_pwr_en      (0x0, 0x190000):      ADT pcie-sdreader function-sd_pwr_en
+ *   1 dp2hdmi_pwr_en (0x0, 0x1a0000):      ADT dp2hdmi-gpio0, the HDMI converter's power
+ *   2 hdmi_pwr_en    (0x800000, 0xf0000):  enables (t6050-atc3-hdmi.dtsi)
  */
 &smc_pcio {
-	apple,output-commands = /bits/ 64 <0x0019000000000000>;
+	apple,output-commands = /bits/ 64 <0x0019000000000000 0x001a000000000000
+					   0x000f000000800000>;
 };
 
 #include "t6050-peripherals.dtsi"
@@ -416,9 +419,12 @@
 /* Left-back port (ATC0) */
 #include "t6050-j714s-left-back.dtsi"
 
-/* Reserve ATC0 LSTX until aura hands it over; ATC1/2 retain their pins. */
+/*
+ * Reserve ATC0 LSTX until aura hands it over; ATC1/2 retain their pins. Pin 14, the HDMI
+ * converter's hotplug, is exposed; pin 15, its force-dpfu, stays reserved.
+ */
 &pinctrl_aop {
-	gpio-reserved-ranges = <0 79>, <80 1>, <82 3>;
+	gpio-reserved-ranges = <0 14>, <15 64>, <80 1>, <82 3>;
 };
 
 /*
@@ -462,26 +468,6 @@
 	status = "okay";
 };
 
-/*
- * The PMP runs a control loop on the die's hot-spot sensors and publishes an effort for each
- * cluster in its FAST-DIE-CE range, in the order of the ADT's fast-die-ctrl-ce-map: MACC0, MACC1
- * and PACC_ANE (the P cluster). The OS enforces it as a frequency limit; the ADT's CLPC node lists
- * the same range among its ptd-ranges. Without the limit the clusters keep their top state while
- * the effort sits at its maximum under a sustained all-core load. Until the PMP reports that it
- * runs (also on a boot without the PMP driver), cpufreq holds each cluster at its fallback limit.
- */
-&cpufreq_mc0 {
-	apple,fast-die-effort = <&pmp0_report 0>;
-};
-
-&cpufreq_mc1 {
-	apple,fast-die-effort = <&pmp0_report 1>;
-};
-
-&cpufreq_pc {
-	apple,fast-die-effort = <&pmp0_report 2>;
-};
-
 &pmc {
 	/* PMP, CLPC and AP agents, once the PMP runs */
 	apple,static-voters = <0 1 3>;
@@ -491,6 +477,7 @@
 /* The 14-inch M5 Pro has High Power mode */
 &clpc {
 	apple,high-power-mode;
+	apple,low-power-smc-notice;
 	/* macOS (J714sAP, 26A428) holds DCS 6 and fabric 2 for CPU memcpy */
 	apple,cpu-busy-floor = <6 2>;
 };
@@ -569,6 +556,7 @@
  * upscaling, so those two are listed as well.
  */
 &isp0 {
+	/delete-property/ apple,camera-indicator;
 	/delete-node/ sensor-presets;
 
 	sensor-presets {
@@ -641,7 +629,17 @@
 /* The GPU and the internal panel, for the boot loader's handoff */
 #include "t6050-j714s-gpu-panel.dtsi"
 
-/* External displays, on the left-front and right ports */
+/*
+ * The HDMI port (ATC3, dcpext0's fixed output). Its converter's power enables are pcIO outputs
+ * 2 (hdmi_pwr_en) and 1 (dp2hdmi_pwr_en) above. dcpext0 also drives this board's Type-C routes,
+ * so t6050-j714s-display.dtsi, included after it, lists the fixed PHY and crossbar output first
+ * and the routes' after them (a hybrid pipeline).
+ */
+#define T6050_HDMI_PWREN_LINE		2
+#define T6050_DP2HDMI_PWREN_LINE	1
+#include "t6050-atc3-hdmi.dtsi"
+
+/* External displays: HDMI, and the left-front, left-back and right ports */
 #include "t6050-j714s-display.dtsi"
 
 /* DisplayPort audio of dcpext0's displays */
@@ -762,44 +760,36 @@
 
 #include "t6050-sn012776-speakers.dtsi"
 
-/* The AOP, booted through its setup port, with its sensor and audio services. */
-&aop_mbox {
-	status = "okay";
-};
-
-&aop_setup_mbox {
-	status = "okay";
-};
-
-&aop_dart {
-	status = "okay";
-};
-
-&aop {
-	status = "okay";
-};
-
-/*
- * The microphone array: ADT audio-hp-mic, three microphones on leap-s RX0 through the
- * proxy ADMAC (Linux channel 1, as on J813), captured by the AOP audio service's own card.
- */
-&admac_base_ns {
-	status = "okay";
-};
-
-&admac_ec_proxy {
-	status = "okay";
-};
-
+/* The AOP, its sensors and the microphone array (t6050-aop.dtsi) */
 &aop_audio {
 	apple,chassis-name = "J714";
-	apple,machine-kind = "MacBook Pro";
-	dmas = <&admac_base_ns 4>, <&admac_base_ns 5>,
-	       <&admac_base_ns 0>, <&admac_base_ns 1>,
-	       <&admac_ec_proxy 1>;
-	dma-names = "cout", "cin", "spkr", "sense", "hpai";
+};
+
+#include "t6050-aop.dtsi"
+
+&aop_audio {
+	/delete-property/ apple,hpai-indicator;
+	/delete-property/ apple,lpai-indicator;
 };
 
 &aop_accel {
 	label = "accel-base";
 };
+
+/* Stockholm NFC: this ADT lists it at aop-spmi0 follower 9 (t6050-peripherals.dtsi). */
+&aop_spmi0 {
+	status = "okay";
+};
+
+/*
+ * ADT /arm-io/aon-ptd ptd_data_table: the battery record ("IFtb", layout 1,
+ * slots 0xa4-0xa7) and package thermal budget record ("2PCR", layout 1,
+ * slot 0x100). Only the peek aperture is read.
+ */
+&aon_ptd {
+	apple,battery-record = <0x49467462 1 0xa4 4>;
+	apple,power-budget-record = <0x32504352 1 0x100 1>;
+	status = "okay";
+};
+
+#include "macbook-pro-14-lcd-camera-cutout.dtsi"

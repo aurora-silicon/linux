@@ -28,7 +28,8 @@ FUNCTIONS = ('asc_read', 'asc_write', 'asc_hw_init', 'asc_reset_engine', 'asc_co
 # Older revisions have no reset helper and no abort path; newer ones no asc_recover().
 OPTIONAL = {'asc_reset_engine', 'asc_complete', 'asc_abort', 'asc_recover'}
 CASES = ('done', 'decompress-error', 'decompress-error-running', 'timeout-idle', 'timeout',
-         'timeout-stuck', 'late-error', 'spurious')
+         'timeout-stuck', 'timeout-dart-save-fail', 'timeout-dart-restore-fail',
+         'late-error', 'spurious')
 
 PRELUDE = r'''
 #include <errno.h>
@@ -72,11 +73,17 @@ static int failures;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); failures++; } } while (0)
 
 /*
- * The engine. Its interrupt line is asserted while an error is latched or an
+ * The engine and the DART that shares its ps_msr power domain.
+ * Its interrupt line is asserted while an error is latched or an
  * enabled status bit is set. Only an engine reset (or the PMGR reset, or
  * power-off) clears a latched error; writing the status register does not.
+ * Pulsing the shared PMGR reset wipes the DART's live TCR/TTBR registers;
+ * when the scaler later runtime-suspends, apple-dart saves whatever is in
+ * those live registers into its suspend snapshot.
  * stuck: 0 the engine reset stops it, 1 only the PMGR reset, 2 nothing.
  */
+#define DART_VALID_TCR	0x00000080U
+#define DART_VALID_TTBR	0x80001234U
 static char regs[0x28000];
 static struct {
 	bool running, latched, powered;
@@ -84,6 +91,15 @@ static struct {
 	int stuck, resets, pmgr_resets, power_offs, irq_depth, rpm, events;
 	int reset_event, pmgr_event, off_event, irq_off_event, irq_on_event;
 } hw;
+static struct device dart_dev;
+static struct {
+	bool active;
+	u32 live_tcr, live_ttbr;
+	u32 save_tcr, save_ttbr;
+	int saves, restores;
+	int save_err, restore_err;
+	int save_event, restore_event;
+} dart;
 static bool line(void) { return hw.latched || (hw.status & hw.enable); }
 static u32 readl_relaxed(const volatile void *addr)
 {
@@ -121,11 +137,38 @@ static void writel_relaxed(u32 v, volatile void *addr)
 		if (cond) { __ret = 0; break; } \
 	} \
 	__ret; })
+static int apple_dart_state_save(struct device *d)
+{
+	if (d != &dart_dev)
+		return -ENODEV;
+	if (dart.save_err)
+		return dart.save_err;
+	dart.save_tcr = dart.live_tcr;
+	dart.save_ttbr = dart.live_ttbr;
+	dart.saves++;
+	dart.save_event = ++hw.events;
+	return 0;
+}
+static int apple_dart_state_restore(struct device *d)
+{
+	if (d != &dart_dev)
+		return -ENODEV;
+	if (dart.restore_err)
+		return dart.restore_err;
+	dart.live_tcr = dart.save_tcr;
+	dart.live_ttbr = dart.save_ttbr;
+	dart.restores++;
+	dart.restore_event = ++hw.events;
+	return 0;
+}
 static int reset_control_reset(struct reset_control *r)
 {
 	(void)r;
 	hw.pmgr_resets++;
 	hw.pmgr_event = ++hw.events;
+	/* Shared ps_msr PMGR reset wipes the DART's live TCR/TTBR registers. */
+	dart.live_tcr = 0;
+	dart.live_ttbr = 0;
 	if (hw.stuck < 2) {
 		hw.running = false;
 		hw.latched = false;
@@ -144,11 +187,20 @@ static int pm_runtime_get_if_active(struct device *d) { (void)d; if (!hw.powered
 static void pm_runtime_put_noidle(struct device *d) { (void)d; hw.rpm--; }
 static int autosuspend_puts;
 static int pm_runtime_put_autosuspend(struct device *d) { (void)d; hw.rpm--; autosuspend_puts++; return 0; }
+static void dart_runtime_suspend(void)
+{
+	if (dart.active) {
+		dart.save_tcr = dart.live_tcr;
+		dart.save_ttbr = dart.live_ttbr;
+		dart.active = false;
+	}
+}
 static int pm_runtime_put_sync_suspend(struct device *d)
 {
 	(void)d;
 	hw.rpm--;
 	if (!hw.rpm) {
+		dart_runtime_suspend();
 		hw.powered = hw.running = hw.latched = false;
 		hw.status = 0;
 		hw.power_offs++;
@@ -189,6 +241,7 @@ static struct reset_control rst;
 static void start(bool running, u32 status, bool latched, int stuck)
 {
 	memset(&hw, 0, sizeof(hw));
+	memset(&dart, 0, sizeof(dart));
 	memset(done, 0, sizeof(done));
 	ndone = job_finishes = autosuspend_puts = 0;
 	memset(&asc, 0, sizeof(asc));
@@ -196,6 +249,9 @@ static void start(bool running, u32 status, bool latched, int stuck)
 	asc.regs = regs;
 	asc.regs_size = sizeof(regs);
 	asc.rst = &rst;
+#ifdef ASC_HAS_DART
+	asc.dart = &dart_dev;
+#endif
 	asc.irq = 42;
 	ctx.asc = &asc;
 	ctx.fh.m2m_ctx = &m2m;
@@ -211,6 +267,9 @@ static void start(bool running, u32 status, bool latched, int stuck)
 	hw.status = status;
 	hw.latched = latched;
 	hw.stuck = stuck;
+	dart.active = true;
+	dart.live_tcr = DART_VALID_TCR;
+	dart.live_ttbr = DART_VALID_TTBR;
 }
 
 /* Both buffers went back with @state, while nothing used them. */
@@ -235,6 +294,12 @@ static void ready(void)
 	CHECK(hw.irq_depth == 0);
 	CHECK(hw.rpm == 0);
 	CHECK(autosuspend_puts == 1);
+	/* Shared DART live state must stay intact before and across autosuspend. */
+	CHECK(dart.live_tcr == DART_VALID_TCR);
+	CHECK(dart.live_ttbr == DART_VALID_TTBR);
+	dart_runtime_suspend();
+	CHECK(dart.save_tcr == DART_VALID_TCR);
+	CHECK(dart.save_ttbr == DART_VALID_TTBR);
 }
 
 int main(int argc, char **argv)
@@ -274,6 +339,10 @@ int main(int argc, char **argv)
 		asc_watchdog(&asc.watchdog.work);
 		returned(VB2_BUF_STATE_ERROR);
 		CHECK(hw.pmgr_resets == 1);
+		CHECK(dart.saves == 1);
+		CHECK(dart.restores == 1);
+		CHECK(dart.save_event && dart.save_event < hw.pmgr_event);
+		CHECK(dart.restore_event && hw.pmgr_event < dart.restore_event);
 		for (int i = 0; i < ndone && i < 2; i++)
 			CHECK(hw.pmgr_event && hw.pmgr_event < done[i].event);
 		CHECK(hw.irq_off_event && hw.irq_off_event < hw.pmgr_event);
@@ -290,6 +359,34 @@ int main(int argc, char **argv)
 		CHECK(hw.rpm == 0);
 		CHECK(autosuspend_puts == 0);
 		CHECK(hw.irq_depth == 0);
+		/* DART state was restored before runtime suspend saved it. */
+		CHECK(dart.save_tcr == DART_VALID_TCR);
+		CHECK(dart.save_ttbr == DART_VALID_TTBR);
+	} else if (!strcmp(c, "timeout-dart-save-fail")) {
+		/* Cannot save DART state: skip PMGR reset and power off instead. */
+		start(true, 0, false, 1);
+		dart.save_err = -ENODEV;
+		asc_watchdog(&asc.watchdog.work);
+		returned(VB2_BUF_STATE_ERROR);
+		CHECK(hw.pmgr_resets == 0);
+		CHECK(hw.power_offs == 1);
+		CHECK(asc.need_init);
+		CHECK(hw.rpm == 0);
+		CHECK(autosuspend_puts == 0);
+		CHECK(dart.save_tcr == DART_VALID_TCR);
+		CHECK(dart.save_ttbr == DART_VALID_TTBR);
+	} else if (!strcmp(c, "timeout-dart-restore-fail")) {
+		/* DART restore fails after PMGR reset: report failure and power off. */
+		start(true, 0, false, 1);
+		dart.restore_err = -EIO;
+		asc_watchdog(&asc.watchdog.work);
+		returned(VB2_BUF_STATE_ERROR);
+		CHECK(hw.pmgr_resets == 1);
+		CHECK(dart.saves == 1);
+		CHECK(hw.power_offs == 1);
+		CHECK(asc.need_init);
+		CHECK(hw.rpm == 0);
+		CHECK(autosuspend_puts == 0);
 	} else if (!strcmp(c, "late-error")) {
 		/* The watchdog already took the job: nothing is handed back twice. */
 		start(false, ASC_IRQ_READ_ERROR, false, 0);
@@ -357,7 +454,9 @@ def main():
             bodies.append(body)
     # Every function first declared, so their order in the driver does not matter.
     prototypes = [re.match(r'[^{]*', b).group(0).rstrip() + ';' for b in bodies]
-    code = (regs + PRELUDE + '\n'.join(defines) + '\n' + structure(drv, 'apple_scaler') + '\n' +
+    scaler_struct = structure(drv, 'apple_scaler')
+    has_dart = '#define ASC_HAS_DART 1\n' if 'struct device *dart;' in scaler_struct else ''
+    code = (regs + PRELUDE + '\n'.join(defines) + '\n' + has_dart + scaler_struct + '\n' +
             structure(drv, 'apple_scaler_ctx') + '\n' + '\n'.join(prototypes) + '\n' +
             '\n'.join(bodies) + MAIN)
 

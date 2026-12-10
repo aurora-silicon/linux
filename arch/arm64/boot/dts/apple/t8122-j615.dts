@@ -185,22 +185,6 @@
 	firmware-name = "apple/mesacal-j615.bin";
 };
 
-&ane_dart0 {
-	status = "okay";
-};
-
-&ane_dart1 {
-	status = "okay";
-};
-
-&ane_dart2 {
-	status = "okay";
-};
-
-&ane {
-	status = "okay";
-};
-
 /*
  * The dcpext wiring is shared with the J613 (t8122-j613-j615.dtsi). fbdma is
  * the display DART stream the dcpext scans framebuffers through, with the
@@ -221,3 +205,5 @@
 &sleep {
 	apple,sleep-tested;
 };
+
+#include "macbook-air-15-camera-cutout.dtsi"

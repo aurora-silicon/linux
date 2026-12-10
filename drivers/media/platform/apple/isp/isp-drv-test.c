@@ -282,9 +282,83 @@ static void isp_test_sensor_sysfs(struct kunit *test)
 	KUNIT_EXPECT_STREQ(test, buf, "imx958-uw\n");
 }
 
+static unsigned int isp_test_restarts;
+
+static void isp_test_pm_restart(struct apple_isp *isp)
+{
+	isp_test_restarts++;
+}
+
+/*
+ * A refused system sleep sends PM_POST_SUSPEND only to the notifiers before
+ * the one that refused (pm_notifier_call_chain_robust()). Replay the ISP's
+ * two notifiers, before (priority 1) and after (priority -1) the ANE's, for
+ * a sleep that went through and for refusals before and after the late one:
+ * the stream a prepare stopped restarts exactly once in each.
+ */
+static void isp_test_pm_refused_sleep(struct kunit *test)
+{
+	static const struct apple_isp_hw hw = {};
+	struct apple_isp *isp = kunit_kzalloc(test, sizeof(*isp), GFP_KERNEL);
+	static const struct {
+		const char *name;
+		/* +1/-1: that notifier gets prepare or post, in chain order. */
+		int prepare[2], post[2];
+	} runs[] = {
+		{ "sleep", { 1, -1 }, { 1, -1 } },
+		{ "refused between the two", { 1, 0 }, { 1, 0 } },
+		{ "refused after the late one", { 1, -1 }, { 1, -1 } },
+	};
+
+	KUNIT_ASSERT_NOT_NULL(test, isp);
+	isp->hw = &hw;
+	apple_isp_firmware_init(isp);
+	kunit_activate_static_stub(test, apple_isp_pm_restart, isp_test_pm_restart);
+	for (unsigned int r = 0; r < ARRAY_SIZE(runs); r++) {
+		isp_test_restarts = 0;
+		for (unsigned int i = 0; i < 2; i++) {
+			if (runs[r].prepare[i] > 0)
+				apple_isp_pm_notify(&isp->pm_nb, PM_SUSPEND_PREPARE, NULL);
+			else if (runs[r].prepare[i] < 0)
+				apple_isp_pm_post_notify(&isp->pm_post_nb,
+							 PM_SUSPEND_PREPARE, NULL);
+		}
+		for (unsigned int i = 0; i < 2; i++) {
+			if (runs[r].post[i] > 0)
+				apple_isp_pm_notify(&isp->pm_nb, PM_POST_SUSPEND, NULL);
+			else if (runs[r].post[i] < 0)
+				apple_isp_pm_post_notify(&isp->pm_post_nb, PM_POST_SUSPEND, NULL);
+		}
+		KUNIT_EXPECT_EQ_MSG(test, isp_test_restarts, 1, "%s", runs[r].name);
+		KUNIT_EXPECT_FALSE_MSG(test, isp->pm_post_armed, "%s", runs[r].name);
+	}
+}
+
+static void isp_test_t8122_peer_doorbell(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8122.peer_doorbell, 0x2a5468000ULL);
+	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8122.peer_doorbell_value, 0x10U);
+}
+
+static void isp_test_t6030_peer_doorbell(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, apple_isp_hw_t6030.peer_doorbell, 0x2c9468000ULL);
+	KUNIT_EXPECT_EQ(test, apple_isp_hw_t6030.peer_doorbell_value, 0x10U);
+}
+
+static void isp_test_t8140_peer_doorbell(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8140.peer_doorbell, 0x321668000ULL);
+	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8140.peer_doorbell_value, 0x10U);
+}
+
 static struct kunit_case isp_hw_test_cases[] = {
 	KUNIT_CASE(isp_test_firmware_lifetime),
 	KUNIT_CASE(isp_test_sensor_sysfs),
+	KUNIT_CASE(isp_test_pm_refused_sleep),
+	KUNIT_CASE(isp_test_t8122_peer_doorbell),
+	KUNIT_CASE(isp_test_t6030_peer_doorbell),
+	KUNIT_CASE(isp_test_t8140_peer_doorbell),
 	{}
 };
 

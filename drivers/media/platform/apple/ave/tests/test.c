@@ -53,6 +53,20 @@ static void frame(struct ave_ctx *ctx, unsigned int slot, bool force)
 }
 
 #ifndef TEST_BASELINE
+static void t6050_avc_metadata(u32 width, u32 height, size_t luma)
+{
+	struct ave_dev dev = { .variant = &test_variant,
+			       .layout = &ave_layout_t6050_26b123 };
+	struct ave_session session = {};
+
+	params(&session.p, AVE_CODEC_H264, width, height);
+	assert(ave_sess_alloc(&dev, &session) == 0);
+	assert(session.ref_b[0].size == luma);
+	assert(session.ref_b[0].alloc == luma * 5 / 4);
+	assert(session.ref_f[0].size == luma / 4);
+	ave_sess_free_bufs(&dev, &session);
+}
+
 static void facts(void)
 {
 	struct ave_dev dev = { .variant = &test_variant,
@@ -66,6 +80,16 @@ static void facts(void)
 	assert(!ave_layout_for_crc(0x2ce7359e));
 	assert(ave_layout_for_crc(0x69c54454) == &ave_layout_9003_78_0);
 	assert(ave_fw_check_build(&dev) == -EOPNOTSUPP);
+
+	/* The M1 Max image runs the M1 Pro's 6070.11.1 command layout. */
+	dev.text_crc = AVE_FW_TEXT_CRC_T6001_6070;
+	dev.layout = ave_layout_for_crc(dev.text_crc);
+	assert(dev.layout == &ave_layout_6070_11_1);
+	assert(ave_fw_check_build(&dev) == 0);
+	dev.text_crc = 0x460c7a7c;
+	dev.layout = ave_layout_for_crc(dev.text_crc);
+	assert(ave_fw_check_build(&dev) == 0);
+
 	dev.text_crc = 0x69c54454;
 	assert(ave_fw_check_build(&dev) == -EOPNOTSUPP);
 	dev.layout = ave_layout_for_crc(dev.text_crc);
@@ -155,7 +179,25 @@ static void facts(void)
 						    &decoded) == 0);
 		ave_sess_reply(&dev, &decoded);
 		assert(!session.slot[4].busy && session.slot[4].done);
+		assert(!session.slot[4].dma_faulted);
 		assert(ctx.ready == (int)codec);
+		if (codec == 1) {
+			struct apple_ave_dma_faults dma_faults = { .count = 7 };
+
+			dev.dma_faults = &dma_faults;
+			session.slot[4].done = false;
+			session.done_count = 0;
+			session.done_head = 0;
+			session.slot[4].busy = true;
+			session.busy = 1;
+			session.slot[4].dma_faults = apple_ave_dma_fault_count(dev.dma_faults);
+			session.slot[4].dma_faulted = false;
+			dma_faults.count++;
+			ave_sess_reply(&dev, &decoded);
+			assert(session.slot[4].done && session.slot[4].dma_faulted);
+			ctx.ready--;
+			dev.dma_faults = NULL;
+		}
 		dev.sessions[0] = NULL;
 		ave_sess_free_bufs(&dev, &session);
 		memset(&session, 0, sizeof(session));
@@ -382,6 +424,9 @@ int main(int argc, char **argv)
 		return 0;
 	}
 #ifndef TEST_BASELINE
+	t6050_avc_metadata(1152, 640, 65536);
+	t6050_avc_metadata(1920, 1080, 131072);
+	t6050_avc_metadata(1152, 2048, 262144);
 	facts();
 #else
 	(void)test_regs;

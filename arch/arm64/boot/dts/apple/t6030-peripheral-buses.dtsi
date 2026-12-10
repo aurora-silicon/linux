@@ -51,6 +51,20 @@
 		#address-cells = <2>;
 		#size-cells = <0>;
 		status = "disabled";
+
+		/* ADT spmi-chapelF1 */
+		pmic@b {
+			compatible = "apple,chapel-pmic", "apple,spmi-nvmem";
+			reg = <0xb SPMI_USID>;
+			read-only;
+		};
+
+		/* ADT spmi-spitfireE2 */
+		pmic@8 {
+			compatible = "apple,spitfire-pmic", "apple,spmi-nvmem";
+			reg = <0x8 SPMI_USID>;
+			read-only;
+		};
 	};
 
 	nub_spmi2: spmi@364814000 {

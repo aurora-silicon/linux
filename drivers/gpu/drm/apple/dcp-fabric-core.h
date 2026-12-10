@@ -205,7 +205,7 @@ bool dcp_fabric_fits(const struct dcp_fabric_pipeline *pipeline,
 		     const struct dcp_fabric_policy *policy, u32 mask,
 		     bool connector_present);
 bool dcp_fabric_keep_order(bool dual_stream, bool ready, bool frozen);
-bool dcp_fabric_ordered_dual_stream(bool wired, bool t6030);
+bool dcp_fabric_ordered_dual_stream(bool wired, bool pinned);
 bool dcp_fabric_waiting(const struct dcp_fabric_port *port);
 bool dcp_fabric_movable(const struct dcp_fabric_route *owner,
 			const struct dcp_fabric_route *target);
@@ -229,6 +229,17 @@ u32 dcp_fabric_connector_mask(bool dual_stream, bool bound, bool routed,
 			      unsigned int index, u32 candidates);
 u32 dcp_fabric_port_crtc_mask(bool secondary, bool ordered_dual, bool typec_only,
 			    u32 mask, u32 candidate);
+
+/* An ordered dock's primary may move, but not onto the second stream's
+ * only eligible CRTC. Never invalidate the primary's existing route.
+ */
+static inline u32 dcp_fabric_primary_tunnel_mask(u32 candidates, u32 owner, u32 secondary)
+{
+	if (secondary && !(secondary & (secondary - 1)) && !(secondary & owner))
+		return candidates & ~secondary;
+	return candidates;
+}
+
 enum dcp_fabric_attach_action dcp_fabric_attach_action(bool external);
 bool dcp_fabric_t6030_link(bool tunnel, bool has_xbar, bool t6030_dpin);
 

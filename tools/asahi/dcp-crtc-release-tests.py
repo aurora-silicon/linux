@@ -46,11 +46,12 @@ if '--ignore-replug' in sys.argv:
 
 # Who ends a display (its CRTC is released) and who only its link. A new caller has to choose.
 ENDS = {'apple_connector_oob_hotplug', 'dcp_typec_route_prepare', 'dcp_typec_route_apply',
-        'dcp_hybrid_work', 'dcp_tb_release_locked'}
+        'dcp_hybrid_work', 'dcp_tb_release_locked', 'dcp_typec_pipeline_changed'}
 KEEPS = {'dcp_dptx_sink_irq', 'dcp_link_recovery_work', 'dcp_typec_relink_work',
          'dcp_typec_move_starved_locked', 'dcp_typec_move_off_hybrid_locked',
          'dcp_rebalance_deactivate', 'dcp_tb_release_locked', 'dcp_typec_route_unregister',
-         'dcp_fabric_sleep_release', 'dcp_typec_test_link'}
+         'dcp_fabric_sleep_release', 'dcp_fabric_hdmi_sleep_release', 'dcp_typec_test_link',
+         'dcp_typec_clamshell_move'}
 for f, text in src.items():
     starts = [(m.start(), m.group(1))
               for m in re.finditer(r'^\w[\w \t*]*?\b(\w+)\([^;{}]*\)\n\{', text, re.M)]
@@ -93,6 +94,8 @@ typedef uint64_t u64;
 #define spin_lock_irqsave(l, f) ((void)(l), (f) = 0)
 #define spin_unlock_irqrestore(l, f) ((void)(l), (void)(f))
 #define lockdep_assert_held(l) ((void)(l))
+#define mutex_lock(l) ((void)(l))
+#define mutex_unlock(l) ((void)(l))
 #define time_before(a, b) ((long)((a) - (b)) < 0)
 #define msecs_to_jiffies(ms) (ms)
 #define jiffies 1000UL
@@ -125,7 +128,7 @@ struct platform_device { struct device dev; struct apple_dcp *dcp; };
 struct work_struct { bool pending; };
 struct delayed_work { struct work_struct work; };
 struct mutex { int unused; };
-struct drm_device { int unused; };
+struct drm_device { struct mutex master_mutex; void *master; };
 struct drm_modeset_acquire_ctx { int unused; };
 struct drm_crtc { int unused; };
 struct drm_connector_state { struct drm_crtc *crtc; };
@@ -162,6 +165,7 @@ struct apple_dcp {
 	struct dcp_relink_state relink;
 	bool typec_cable_connected, typec_crtc_off, external_native, main_display;
 	bool placeholder_retried, ext_backlight, dptx_tunnel, sleep_v27_torn, active;
+	bool desktop_external, ext272_pipe_off;
 	u64 typec_generation, external_retries, tb_generation;
 	u32 typec_unplugs, typec_reconnect_tries, link_recovery_tries;
 	int modesets_done, link_recovery_snap, typec_iomfb_hpd_ready, mode_state;
@@ -325,6 +329,7 @@ static void unlock(void) { locks_busy = false; }
 static void reset(void)
 {
 	releases = hotplugs = detaches = connects = 0;
+	drm.master = NULL;
 	during_wait = NULL;
 	locks_busy = false;
 	pm_suspend_target_state = PM_SUSPEND_ON;
@@ -372,6 +377,9 @@ int main(void)
 
 	reset(); unplug();
 	check("an unplug gives the CRTC back and tells userspace", released());
+	reset(); drm.master = &drm; unplug(); run_worker();
+	check("with a DRM master the unplug leaves the CRTC to it",
+	      !releases && !hotplugs && state.crtc == &crtc);
 	reset(); con.port_encoder = NULL; unplug(); run_worker();
 	check("a connector that is no Type-C port's keeps it", !releases && state.crtc);
 	reset(); locks_busy = true; unplug(); during_wait = unlock; replug();
@@ -426,4 +434,4 @@ with tempfile.TemporaryDirectory() as t:
     result = subprocess.run([str(p.with_suffix(''))])
     if result.returncode:
         sys.exit(1)
-print('PASS Type-C CRTC release: unplug, replug before the worker, relink, link recovery, sink IRQ, unplug during a relink, tunnel, tunnel sleep')
+print('PASS Type-C CRTC release: unplug, DRM master, replug before the worker, relink, link recovery, sink IRQ, unplug during a relink, tunnel, tunnel sleep')

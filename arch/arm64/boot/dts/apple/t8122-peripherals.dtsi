@@ -138,7 +138,7 @@
 		#iommu-cells = <1>;
 		power-domains = <&ps_ane_sys>;
 		apple,dma-range = <0x0 0x0 0x400 0x0>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	dart_ane_companion3: filter@311804000 {
@@ -154,7 +154,7 @@
 		#iommu-cells = <1>;
 		power-domains = <&ps_ane_sys>;
 		apple,dma-range = <0x0 0x0 0x400 0x0>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	ane_dart2: iommu@311820000 {
@@ -165,7 +165,7 @@
 		#iommu-cells = <1>;
 		power-domains = <&ps_ane_sys>;
 		apple,dma-range = <0x0 0x0 0x400 0x0>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	ane: ane@310000000 {
@@ -190,10 +190,10 @@
 				    /bits/ 64 <0x292468000 0x292468003>;
 		/* Default layout; the loader supplies per-boot physical reservations. */
 		apple,firmware-iovas = /bits/ 64 <0x10000000000 0x100000c8000>;
-		status = "disabled";
+		status = "okay";
 	};
 
-	apcie1_piodma: dma-controller@595010000 {
+	apcie1_piodma: dma@595010000 {
 		compatible = "apple,t8122-pcie-piodma", "apple,pcie-piodma";
 		reg = <0x5 0x95010000 0x0 0x4000>,
 		      <0x5 0x95014000 0x0 0x4000>,
@@ -251,6 +251,7 @@
 		compatible = "apple,t8122-mcc", "apple,mcc";
 		reg = <0x2 0x20000000 0x0 0x2000000>,
 		      <0x2 0x22000000 0x0 0x2000000>;
+		apple,boot-dma-devices = <&pmp>;
 		status = "disabled";
 	};
 
@@ -447,8 +448,7 @@
 		power-domains = <&ps_venc_dma>, <&ps_venc_pipe4>,
 				<&ps_venc_pipe5>, <&ps_venc_me0>, <&ps_venc_me1>;
 		power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1";
-		iommus = <&dart_ave0 0>, <&dart_ave0 15>,
-			 <&dart_ave1 0>, <&dart_ave1 15>;
+		iommus = <&dart_ave0 0>, <&dart_ave1 0>;
 		status = "okay";
 	};
 

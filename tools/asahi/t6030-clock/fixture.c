@@ -30,6 +30,7 @@ typedef uint64_t u64;
 /* REGISTER_DEFINES */
 struct atcphy_hw {
 	enum atcphy_generation gen;
+	bool restore_after_pd_off;
 };
 struct apple_atcphy {
 	const struct atcphy_hw *hw;
@@ -38,6 +39,7 @@ struct apple_atcphy {
 	struct {
 		u8 *core;
 	} regs;
+	bool idle_rpm, mode_dirty, pipe_pending, pd_was_off;
 	bool tunnel_clock_on;
 	u8 tunnel_rate, tunnel_users, tunnel_dpin_rate[2];
 	unsigned tunnel_source[2];
@@ -101,13 +103,24 @@ static struct apple_atcphy *phy_get_drvdata(struct phy *p)
 	return p->data;
 }
 static const char *machine = "apple,t6030";
-static bool of_machine_is_compatible(const char *s)
+static __attribute__((unused)) bool of_machine_is_compatible(const char *s)
 {
 	return !strcmp(s, machine);
 }
-static void atcphy_restore_after_pd_off(struct apple_atcphy *p)
+/* Production (dcp-fabric.c): the display crossbar blocks of the "machine" here. */
+static __attribute__((unused)) bool dcp_fabric_t6030_xbar(void)
 {
+	return !strcmp(machine, "apple,t6030");
 }
+static __attribute__((unused)) bool dcp_fabric_t6050_xbar(void)
+{
+	return !strcmp(machine, "apple,t6050");
+}
+static int atcphy_restore_after_pd_off(struct apple_atcphy *p)
+{
+	return 0;
+}
+static inline void atcphy_rpm_sync_locked(struct apple_atcphy *p) { (void)p; }
 static void udelay(unsigned us)
 {
 }

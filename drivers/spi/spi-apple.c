@@ -161,6 +161,8 @@ struct apple_spi {
 	u32               remaining_rx;
 	u32               xfer_flags;   /* completions still awaited */
 	unsigned int      bytes_per_word;
+	u32               mode_cfg;     /* CPHA/CPOL/LSB_FIRST cached for re-init */
+	bool              needs_init;   /* re-init once after system sleep/hibernation */
 };
 
 static inline void reg_write(struct apple_spi *spi, int offset, u32 value)
@@ -192,15 +194,18 @@ static void apple_spi_init(struct apple_spi *spi)
 	/* Reset FIFOs */
 	reg_write(spi, APPLE_SPI_CTRL, APPLE_SPI_CTRL_RX_RESET | APPLE_SPI_CTRL_TX_RESET);
 
-	/* Configure defaults */
+	/* Configure defaults, keeping any active bus mode (e.g. Mode 2 CPOL=1) */
 	reg_write(spi, APPLE_SPI_CFG,
 		  FIELD_PREP(APPLE_SPI_CFG_FIFO_THRESH, APPLE_SPI_CFG_FIFO_THRESH_8B) |
 		  FIELD_PREP(APPLE_SPI_CFG_MODE, APPLE_SPI_CFG_MODE_IRQ) |
-		  FIELD_PREP(APPLE_SPI_CFG_WORD_SIZE, APPLE_SPI_CFG_WORD_SIZE_8B));
+		  FIELD_PREP(APPLE_SPI_CFG_WORD_SIZE, APPLE_SPI_CFG_WORD_SIZE_8B) |
+		  spi->mode_cfg);
 
-	/* Disable IRQs */
+	/* Disable and clear IRQs */
 	reg_write(spi, APPLE_SPI_IE_FIFO, 0);
 	reg_write(spi, APPLE_SPI_IE_XFER, 0);
+	reg_write(spi, APPLE_SPI_IF_FIFO, ~0U);
+	reg_write(spi, APPLE_SPI_IF_XFER, ~0U);
 
 	/* Disable delays */
 	reg_write(spi, APPLE_SPI_DELAY_PRE, 0);
@@ -305,6 +310,7 @@ static int apple_spi_prepare_message(struct spi_controller *ctlr, struct spi_mes
 		   (device->mode & SPI_LSB_FIRST ? APPLE_SPI_CFG_LSB_FIRST : 0));
 
 	/* Update core config */
+	spi->mode_cfg = cfg;
 	reg_mask(spi, APPLE_SPI_CFG,
 		 APPLE_SPI_CFG_CPHA | APPLE_SPI_CFG_CPOL | APPLE_SPI_CFG_LSB_FIRST, cfg);
 
@@ -393,6 +399,8 @@ static void apple_spi_tx(struct apple_spi *spi, const void **tx_ptr, u32 *left,
 		return;
 
 	inuse = FIELD_GET(APPLE_SPI_FIFOSTAT_LEVEL_TX, reg_read(spi, APPLE_SPI_FIFOSTAT));
+	if (inuse >= APPLE_SPI_FIFO_DEPTH)
+		return;
 	words = wrote = min_t(u32, *left, APPLE_SPI_FIFO_DEPTH - inuse);
 
 	if (!words)
@@ -448,62 +456,72 @@ static void apple_spi_tx(struct apple_spi *spi, const void **tx_ptr, u32 *left,
 static void apple_spi_rx(struct apple_spi *spi, void **rx_ptr, u32 *left,
 			 unsigned int bytes_per_word)
 {
-	u32 words, read;
+	u32 avail, words, read, excess;
 
 	if (!*rx_ptr)
 		return;
 
-	words = read = FIELD_GET(APPLE_SPI_FIFOSTAT_LEVEL_RX, reg_read(spi, APPLE_SPI_FIFOSTAT));
-	WARN_ON(words > *left);
-
-	if (!words)
+	avail = FIELD_GET(APPLE_SPI_FIFOSTAT_LEVEL_RX, reg_read(spi, APPLE_SPI_FIFOSTAT));
+	if (!avail)
 		return;
 
-	*left -= min_t(u32, *left, words);
+	if (avail > *left)
+		pr_warn_ratelimited("apple-spi: RX FIFO level %u exceeds remaining %u words\n",
+				    avail, *left);
 
-	switch (bytes_per_word) {
-	case 1: {
-		u8 *p = *rx_ptr;
+	read = min_t(u32, avail, *left);
+	words = read;
+	excess = avail - read;
+	*left -= read;
 
-		while (words--)
-			*p++ = reg_read(spi, APPLE_SPI_RXDATA);
-		break;
-	}
-	case 2:
-		if (spi->pack_be) {
+	if (words) {
+		switch (bytes_per_word) {
+		case 1: {
 			u8 *p = *rx_ptr;
-
-			while (words--) {
-				put_unaligned_be16(reg_read(spi, APPLE_SPI_RXDATA), p);
-				p += 2;
-			}
-		} else {
-			u16 *p = *rx_ptr;
 
 			while (words--)
 				*p++ = reg_read(spi, APPLE_SPI_RXDATA);
+			break;
 		}
-		break;
-	case 4:
-		if (spi->pack_be) {
-			u8 *p = *rx_ptr;
+		case 2:
+			if (spi->pack_be) {
+				u8 *p = *rx_ptr;
 
-			while (words--) {
-				put_unaligned_be32(reg_read(spi, APPLE_SPI_RXDATA), p);
-				p += 4;
+				while (words--) {
+					put_unaligned_be16(reg_read(spi, APPLE_SPI_RXDATA), p);
+					p += 2;
+				}
+			} else {
+				u16 *p = *rx_ptr;
+
+				while (words--)
+					*p++ = reg_read(spi, APPLE_SPI_RXDATA);
 			}
-		} else {
-			u32 *p = *rx_ptr;
+			break;
+		case 4:
+			if (spi->pack_be) {
+				u8 *p = *rx_ptr;
 
-			while (words--)
-				*p++ = reg_read(spi, APPLE_SPI_RXDATA);
+				while (words--) {
+					put_unaligned_be32(reg_read(spi, APPLE_SPI_RXDATA), p);
+					p += 4;
+				}
+			} else {
+				u32 *p = *rx_ptr;
+
+				while (words--)
+					*p++ = reg_read(spi, APPLE_SPI_RXDATA);
+			}
+			break;
+		default:
+			WARN_ON(1);
 		}
-		break;
-	default:
-		WARN_ON(1);
+
+		*rx_ptr = ((u8 *)*rx_ptr) + bytes_per_word * read;
 	}
 
-	*rx_ptr = ((u8 *)*rx_ptr) + bytes_per_word * read;
+	while (excess--)
+		(void)reg_read(spi, APPLE_SPI_RXDATA);
 }
 
 static u32 apple_spi_fifo_flags(struct apple_spi *spi)
@@ -756,6 +774,8 @@ static int apple_spi_probe(struct platform_device *pdev)
 		return irq;
 	spi->irq = irq;
 
+	apple_spi_init(spi);
+
 	ret = devm_request_irq(&pdev->dev, irq, apple_spi_irq, 0,
 			       dev_name(&pdev->dev), spi);
 	if (ret)
@@ -783,12 +803,12 @@ static int apple_spi_probe(struct platform_device *pdev)
 	ctlr->use_gpio_descriptors = true;
 	ctlr->auto_runtime_pm = true;
 
+	platform_set_drvdata(pdev, ctlr);
+
 	pm_runtime_set_active(&pdev->dev);
 	ret = devm_pm_runtime_enable(&pdev->dev);
 	if (ret < 0)
 		return ret;
-
-	apple_spi_init(spi);
 
 	ret = devm_spi_register_controller(&pdev->dev, ctlr);
 	if (ret < 0)
@@ -796,6 +816,71 @@ static int apple_spi_probe(struct platform_device *pdev)
 
 	return 0;
 }
+
+/*
+ * Re-initialize controller registers after system sleep/hibernation (needs_init)
+ * or when a genpd-backed power domain powered off at runtime idle (CFG reset to
+ * non-IRQ mode). Skip unnecessary re-init when registers are still intact so
+ * normal runtime PM does not disturb Mode 2 (CPOL=1) Mesa Touch ID sensors; when
+ * re-init does run, apple_spi_init() preserves spi->mode_cfg (CPOL/CPHA/LSB).
+ */
+static void apple_spi_runtime_resume_reinit(struct apple_spi *spi)
+{
+	u32 cfg = reg_read(spi, APPLE_SPI_CFG);
+
+	if (!spi->needs_init &&
+	    FIELD_GET(APPLE_SPI_CFG_MODE, cfg) == APPLE_SPI_CFG_MODE_IRQ)
+		return;
+
+	apple_spi_init(spi);
+	spi->needs_init = false;
+}
+
+static int apple_spi_runtime_resume(struct device *dev)
+{
+	struct spi_controller *ctlr = dev_get_drvdata(dev);
+	struct apple_spi *spi = spi_controller_get_devdata(ctlr);
+
+	apple_spi_runtime_resume_reinit(spi);
+	return 0;
+}
+
+static int apple_spi_suspend(struct device *dev)
+{
+	struct spi_controller *ctlr = dev_get_drvdata(dev);
+	struct apple_spi *spi = spi_controller_get_devdata(ctlr);
+	int ret;
+
+	ret = spi_controller_suspend(ctlr);
+	if (ret)
+		return ret;
+
+	ret = pm_runtime_force_suspend(dev);
+	if (ret) {
+		spi_controller_resume(ctlr);
+		return ret;
+	}
+
+	spi->needs_init = true;
+	return 0;
+}
+
+static int apple_spi_resume(struct device *dev)
+{
+	struct spi_controller *ctlr = dev_get_drvdata(dev);
+	int ret;
+
+	ret = pm_runtime_force_resume(dev);
+	if (ret)
+		return ret;
+
+	return spi_controller_resume(ctlr);
+}
+
+static const struct dev_pm_ops apple_spi_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(apple_spi_suspend, apple_spi_resume)
+	RUNTIME_PM_OPS(NULL, apple_spi_runtime_resume, NULL)
+};
 
 static const struct of_device_id apple_spi_of_match[] = {
 	{ .compatible = "apple,t8103-spi", },
@@ -809,6 +894,7 @@ static struct platform_driver apple_spi_driver = {
 	.driver = {
 		.name = "apple-spi",
 		.of_match_table = apple_spi_of_match,
+		.pm = pm_ptr(&apple_spi_pm_ops),
 	},
 };
 module_platform_driver(apple_spi_driver);
