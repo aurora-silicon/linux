@@ -164,6 +164,8 @@ assert publish_prefix_body_fn.index('self.engine.stats.fs_order =') > _ta_pub
 assert 'msaa' not in publish_prefix_body_fn and 'msaa' not in can_queue_behind_fn
 assert 'earliest_unfinished_ta_draw' not in source and 'rearm_ta_threshold' not in source
 assert 'let pipe_fold_cap = if heavy_compute && c_waits == [None; sizes::COMPUTE_PIPES]' in publish_prefix_body_fn, 'pipe_fold_cap must only apply to heavy barrier-free compute'
+assert ".min(self.compute_flight_cap().saturating_sub(active_computes + 1))" in publish_prefix_body_fn, "folded compute commands must stay within compute_flight_cap (linux#5407)"
+
 
 
 # The final boot control (`run` in boot.rs) and the compute UMA idle check read one GPU power
@@ -3190,6 +3192,7 @@ mod busy_coalesce_scope {
         allow_behind: bool,
     }
     impl Host {
+        fn compute_flight_cap(&self) -> usize { params::compute_flights() }
         fn can_queue_behind(&self, _job: &Arc<Job>) -> bool { self.allow_behind }
         fn choose_compute_pipe(&self, _q: &Arc<Queue>, _vm: &Arc<Vm>, _w: [Option<()>; crate::hw::sizes::COMPUTE_PIPES], _m: u64, _rt: bool, _heavy: bool) -> Option<usize> { Some(0) }
         __COMPUTE_QUEUE_IS_HEAVY__

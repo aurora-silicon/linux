@@ -1764,7 +1764,7 @@ impl Firmware {
                 let scs = job.resources.compute_scs() || c.is_rt();
                 compute_count > 0
                     && !self.slots.compute_exhausted()
-                    && (compute_count >= params::compute_flights()
+                    && (compute_count >= self.compute_flight_cap()
                         || job
                             .resources
                             .compute_slot_mask()
@@ -2038,7 +2038,7 @@ impl Firmware {
                 let free_c = self.slots.free_compute_in_mask_for_pipe(slot_mask, pipe) as usize;
                 let cap = super::hw::sizes::COALESCE_MAX_CMDS
                     .min(free_c)
-                    .min(params::compute_flights().saturating_sub(active_computes))
+                    .min(self.compute_flight_cap().saturating_sub(active_computes))
                     .min(super::hw::sizes::COMPUTE_SLOTS);
                 cap > 1 && pending_cmds < cap
             }
@@ -3210,7 +3210,7 @@ impl Firmware {
                 let ring_more = (sizes::QUEUE_CAP.saturating_sub(2 + sizes::COMPUTE_PIPES as u32))
                     .saturating_sub(used) as usize;
                 let mut more_slots = free_c
-                    .min(params::compute_flights().saturating_sub(active_computes + 1))
+                    .min(self.compute_flight_cap().saturating_sub(active_computes + 1))
                     .min(sizes::COMPUTE_SLOTS.saturating_sub(1))
                     .min(ring_more)
                     .min(pipe_fold_cap);
