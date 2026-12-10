@@ -294,24 +294,13 @@ pub(crate) fn kick_lease<T, R>(
     Some(f(&mut g))
 }
 
-/// Whether the Classic pair a VM of `uid` holds needs nothing prepared before a KICK renders on
-/// it (`Vm::ensure_classic_render_ready`): its pool is made (`pool_owner`: the VM whose data it
-/// may hold, `None` before the pool is made) and mapped here (`mapped`), or holds no VM's data or
-/// this VM's own, which only needs mapping, and its pass buffers need no zeroing after a GPU
-/// recovery (`recovery_scrub`, `classic_recovery_scrub`). Making the pool, zeroing another VM's
-/// data, and that zeroing are the backlog worker's.
-pub(crate) const fn classic_ready_inline(
-    pool_owner: Option<u64>,
-    mapped: bool,
-    uid: u64,
-    recovery_scrub: bool,
-) -> bool {
-    match pool_owner {
-        _ if recovery_scrub => false,
-        None => false,
-        Some(_) if mapped => true,
-        Some(o) => o == 0 || o == uid,
-    }
+/// Whether the Classic pair a VM holds needs nothing prepared before a KICK renders on it
+/// (`Vm::ensure_classic_render_ready`): its pool is made (`pool`) and mapped here (`mapped`), and
+/// its pass buffers need no zeroing after a GPU recovery (`recovery_scrub`,
+/// `classic_recovery_scrub`). Leasing, making the pool, zeroing and mapping, which takes about
+/// 2 ms for a pair's 122 MiB, are the backlog worker's: a KICK never maps.
+pub(crate) const fn classic_ready_inline(pool: bool, mapped: bool, recovery_scrub: bool) -> bool {
+    pool && mapped && !recovery_scrub
 }
 
 /// Whether a Classic pair's pass buffers (TPC and scenes) are to be zeroed before its next render
@@ -1992,7 +1981,7 @@ impl Vm {
         inline: bool,
     ) -> Result<bool> {
         if inline {
-            return self.lease_classic_render_inline(fw, usage);
+            return Ok(self.lease_classic_render_inline());
         }
         /* One preparer at a time per VM: another queue's worker waits here, never a KICK. */
         let _prep = self.classic_render_prep.lock();
@@ -2004,86 +1993,50 @@ impl Vm {
             &self.classic_render_preparing,
             |st| !st.is_some_and(|st| self.classic_ready_here(st)),
             |taken| self.prepare_classic_pair(ddev, fw, usage, taken),
-            |guard| self.map_classic_pair(guard),
+            |_| Ok(()),
         )?;
         Ok(true)
     }
 
-    /// Whether the pair `st` this VM holds needs nothing prepared: mapped here, or holding no
-    /// VM's data or this VM's own, which only needs mapping, and no zeroing after a GPU recovery
-    /// (`classic_ready_inline`).
+    /// Whether the pair `st` this VM holds needs nothing prepared: its pool made and mapped here,
+    /// and no zeroing after a GPU recovery (`classic_ready_inline`).
     fn classic_ready_here(&self, st: &VmClassicRenderState) -> bool {
         let pool = st.pipe.pool.as_deref();
         classic_ready_inline(
-            pool.map(ClassicRenderPool::owner),
+            pool.is_some(),
             self.classic_render_mapped_pair.load(Ordering::Acquire) == st.pipe.pair_id,
-            self.uid,
             pool.is_some_and(ClassicRenderPool::recovery_scrub_pending),
         )
     }
 
-    /// A KICK's lease (`ensure_classic_render_ready` with `inline`), under the pair's lock: none
-    /// while a worker prepares the pair (`kick_lease`), else a pair with nothing to prepare,
-    /// leased and mapped. False: the render goes to the worker.
-    fn lease_classic_render_inline(
-        &self,
-        fw: &Arc<Firmware>,
-        usage: &Arc<EngineTime>,
-    ) -> Result<bool> {
-        if self.classic_render_pipe.lock().is_none() {
-            /* No wait for a quarantined pair to drain here: the worker waits. Never with the
-             * pair's lock held: a reclaimed pair of this VM's takes it. */
-            fw.reclaim_quarantined_classic();
-            if self.classic_render_mapped_pair.load(Ordering::Acquire) != u32::MAX {
-                return Ok(false);
-            }
-        }
+    /// A KICK's look at the pair (`ensure_classic_render_ready` with `inline`), under the pair's
+    /// lock: true only when the VM holds a pair with nothing to prepare (`classic_ready_here`) and
+    /// no worker prepares it (`kick_lease`). A KICK never leases, maps or zeroes: false sends the
+    /// render to the backlog worker, the claim for a pair taken with it (`claim_classic_render_at_kick`).
+    fn lease_classic_render_inline(&self) -> bool {
         kick_lease(
             &self.classic_render_pipe,
             &self.classic_render_preparing,
-            |guard| {
-                if guard.is_none() {
-                    /* Never map a second pair over one still mapped. */
-                    if self.classic_render_mapped_pair.load(Ordering::Acquire) != u32::MAX {
-                        return Ok(false);
-                    }
-                    let Some(st) = self.lease_classic_pair(fw, usage, true)? else {
-                        return Ok(false);
-                    };
-                    *guard = Some(st);
-                    self.note_classic_leased();
-                }
-                if !guard.as_ref().is_some_and(|st| self.classic_ready_here(st)) {
-                    return Ok(false);
-                }
-                self.map_classic_pair(guard)?;
-                Ok(true)
-            },
+            |guard| guard.as_ref().is_some_and(|st| self.classic_ready_here(st)),
         )
-        .unwrap_or(Ok(false))
+        .unwrap_or(false)
     }
 
-    /// Take a render pair for this VM (`Firmware::checkout_classic_render_pipe`; `ready_only`: one
-    /// with nothing to prepare, else `None`) under its claim: on the worker, the one a KICK took
-    /// (`claim_classic_render_at_kick`). `None` leaves the claim for the worker. The pair's
-    /// completion slot is registered with firmware; nothing is mapped.
+    /// Take a render pair for this VM (`Firmware::checkout_classic_render_pipe`) under its claim:
+    /// on the worker, the one a KICK took (`claim_classic_render_at_kick`). The pair's completion
+    /// slot is registered with firmware; nothing is mapped.
     fn lease_classic_pair(
         &self,
         fw: &Arc<Firmware>,
         usage: &Arc<EngineTime>,
-        ready_only: bool,
-    ) -> Result<Option<VmClassicRenderState>> {
+    ) -> Result<VmClassicRenderState> {
         /* The claim counts against the calling process: on the worker, the one a KICK took. */
         let kept = self.classic_render_claim.lock().kept.take();
         let claim = match kept {
             Some(claim) => claim,
             None => self.quota.claim(QuotaKind::ClassicRenderPair)?,
         };
-        let Some(pipe) = fw.checkout_classic_render_pipe(self.uid, ready_only)? else {
-            /* Nothing ready to lease: the worker leases one under this claim. */
-            self.classic_render_claim.lock().kept = Some(claim);
-            return Ok(None);
-        };
+        let pipe = fw.checkout_classic_render_pipe(self.uid)?;
         let pair_id = pipe.pair_id;
         let slot = match Arc::pin_init(
             StampSlot::new_with_base(pair_id, pipe.stamp_base, self.status_page_ptr()),
@@ -2112,13 +2065,13 @@ impl Vm {
             pipe.ta_event_id,
             Some(watch),
         );
-        Ok(Some(VmClassicRenderState {
+        Ok(VmClassicRenderState {
             fw: fw.clone(),
             pipe,
             stamp_slot: slot,
             last_render_had_initbm: false,
             claim,
-        }))
+        })
     }
 
     /// The VM holds its pair now: a claim a KICK took meanwhile is not needed.
@@ -2148,12 +2101,11 @@ impl Vm {
                 if self.classic_render_mapped_pair.load(Ordering::Acquire) != u32::MAX {
                     return (None, Err(EBUSY));
                 }
-                match self.lease_classic_pair(fw, usage, false) {
-                    Ok(Some(st)) => {
+                match self.lease_classic_pair(fw, usage) {
+                    Ok(st) => {
                         self.note_classic_leased();
                         st
                     }
-                    Ok(None) => return (None, Err(ENOSPC)),
                     Err(e) => return (None, Err(e)),
                 }
             }
@@ -2189,14 +2141,15 @@ impl Vm {
                 }
             }
         }
-        (Some(st), Ok(()))
+        /* Mapped here too, still without the pair's lock: a KICK never maps. */
+        let mapped = self.map_classic_pair(&st);
+        (Some(st), mapped)
     }
 
-    /// Map the pair this VM holds (`guard`) here if it is not yet, under the pair's lock. Its
-    /// pool holds no VM's data, or this VM's own: other data is zeroed first
-    /// (`prepare_classic_pair`). On failure nothing is mapped.
-    fn map_classic_pair(&self, guard: &mut Option<VmClassicRenderState>) -> Result {
-        let st = guard.as_mut().ok_or(ENODEV)?;
+    /// Map the pair this VM holds (`st`) here if it is not yet, on the backlog worker, the pair
+    /// marked preparing (`prepare_unlocked`). Its pool holds no VM's data, or this VM's own:
+    /// other data is zeroed first (`prepare_classic_pair`). On failure nothing is mapped.
+    fn map_classic_pair(&self, st: &VmClassicRenderState) -> Result {
         let pair_id = st.pipe.pair_id;
         if self.classic_render_mapped_pair.load(Ordering::Acquire) == pair_id {
             return Ok(());

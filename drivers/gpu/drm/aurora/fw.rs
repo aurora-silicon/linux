@@ -512,9 +512,9 @@ pub(crate) const fn pair_lease(pool_owner: Option<u64>) -> PairLease {
     }
 }
 
-/// The free pair the VM of `uid` can lease with nothing to prepare: one whose pool holds no VM's
-/// data, or `uid`'s own, which the lease only maps. A KICK leases only such a pair; for any other
-/// it keeps the render for the backlog worker (`Vm::ensure_classic_render_ready`).
+/// The free pair the VM of `uid` leases first, with nothing to zero: one whose pool holds no VM's
+/// data, or `uid`'s own, which the lease only maps (on the backlog worker: a KICK never leases,
+/// `Vm::ensure_classic_render_ready`).
 pub(crate) fn classic_pair_ready(pairs: &[PairLease], uid: u64) -> Option<usize> {
     pairs
         .iter()
@@ -7095,13 +7095,7 @@ impl Firmware {
     /// (max 20 active VMs; firmware events `0x58..=0x7f` stay disjoint from Compute events
     /// `15..=46`), as `classic_pair_pick` chooses: a zeroed pair or the VM's own first, so the
     /// lease only maps it, else the lowest free one, so warm device-lifetime pools are reused.
-    /// `ready_only` (a KICK): only a pair with nothing to prepare (`classic_pair_ready`), else
-    /// `None` at once, without waiting for one.
-    pub(crate) fn checkout_classic_render_pipe(
-        &self,
-        uid: u64,
-        ready_only: bool,
-    ) -> Result<Option<KBox<ClassicRenderPipe>>> {
+    pub(crate) fn checkout_classic_render_pipe(&self, uid: u64) -> Result<KBox<ClassicRenderPipe>> {
         let mut waited = 0u32;
         let (pair_id, existing) = loop {
             let found = {
@@ -7116,21 +7110,13 @@ impl Firmware {
                         );
                     }
                 }
-                let pick = if ready_only {
-                    classic_pair_ready(&pairs, uid).map(|id| (id, false))
-                } else {
-                    classic_pair_pick(&pairs, uid)
-                };
-                pick.map(|(id, _)| {
+                classic_pair_pick(&pairs, uid).map(|(id, _)| {
                     pool.in_use |= 1u32 << id;
                     (id as u32, pool.pipes[id].take())
                 })
             };
             if let Some(pair) = found {
                 break pair;
-            }
-            if ready_only {
-                return Ok(None);
             }
             if waited >= 250 || !self.is_healthy() {
                 return Err(ENOSPC);
@@ -7140,7 +7126,7 @@ impl Firmware {
         };
 
         if let Some(pipe) = existing {
-            return Ok(Some(pipe));
+            return Ok(pipe);
         }
 
         let init_res: Result<KBox<ClassicRenderPipe>> = (|| {
@@ -7240,7 +7226,7 @@ impl Firmware {
             let mut pool = self.classic_render_pipes.lock();
             pool.in_use &= !(1u32 << pair_id);
         }
-        init_res.map(Some)
+        init_res
     }
 
     /// Return an idle Classic 27.2 Render pipe pair to the device-lifetime pool without freeing it,

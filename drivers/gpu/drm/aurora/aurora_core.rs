@@ -4113,11 +4113,10 @@ mod tests {
         assert!(shim::fence_wait(h.raw(), 1000).is_ok());
     }
 
-    /// Classic: a KICK leases inline only a render pair with nothing to prepare, zeroed or its
-    /// VM's own, which it only maps; a never-used pair, one without a pool, or one holding another
-    /// VM's data is the backlog worker's to make, zero and map, so a KICK never zeroes or
-    /// allocates a pair (beyond stock's G16, which builds the arena in its submit,
-    /// g16/resources.rs:2676-2684). The worker still never leases another VM's data unzeroed.
+    /// Classic: a render pair is leased on the backlog worker, which takes a zeroed pair or the
+    /// VM's own first and only maps it, else makes, zeroes and maps one, so a KICK never zeroes
+    /// or allocates a pair (beyond stock's G16, which builds the arena in its submit,
+    /// g16/resources.rs:2676-2684). The worker never leases another VM's data unzeroed.
     #[test]
     fn test_classic_lease_on_worker() {
         use fw::{
@@ -4125,7 +4124,7 @@ mod tests {
         };
         use vm::classic_ready_inline as inline;
         const UID: u64 = 7;
-        /* What a KICK may lease: a zeroed pair or its own, never a new or dirty one. */
+        /* What a lease takes first, with nothing to zero: a zeroed pair or the VM's own. */
         assert_eq!(ready(&[Owned(0)], UID), Some(0));
         assert_eq!(ready(&[Owned(UID)], UID), Some(0));
         assert_eq!(ready(&[New], UID), None);
@@ -4140,13 +4139,11 @@ mod tests {
         assert_eq!(pick(&[New, Owned(3)], UID), Some((0, false)));
         assert_eq!(pick(&[Owned(3), New], UID), Some((0, true)));
         assert_eq!(pick(&[Taken, Taken], UID), None);
-        /* A pair the VM holds: a KICK renders on it once its pool is made and mapped here, or
-         * maps it when it holds no data or the VM's own. */
-        assert!(inline(Some(UID), true, UID, false));
-        assert!(inline(Some(0), false, UID, false));
-        assert!(inline(Some(UID), false, UID, false));
-        assert!(!inline(Some(3), false, UID, false));
-        assert!(!inline(None, false, UID, false));
+        /* A pair the VM holds: a KICK renders on it only once its pool is made and mapped here;
+         * the worker maps it, zeroed or the VM's own. */
+        assert!(inline(true, true, false));
+        assert!(!inline(true, false, false));
+        assert!(!inline(false, false, false));
     }
 
     /// Classic: a backlog worker prepares a VM's render pair (lease, pool, idle wait, zeroing)
@@ -4230,17 +4227,16 @@ mod tests {
     #[test]
     fn test_classic_recovery_scrub_on_worker() {
         use vm::{classic_ready_inline as inline, classic_recovery_scrub as pending};
-        const UID: u64 = 7;
         /* No recovery since the pair's last render: nothing to zero, the KICK renders. */
         assert!(!pending(3, 3, 3));
-        assert!(inline(Some(UID), true, UID, pending(3, 3, 3)));
+        assert!(inline(true, true, pending(3, 3, 3)));
         /* A recovery since: the KICK keeps the render, the worker zeroes. */
         assert!(pending(3, 3, 4));
-        assert!(!inline(Some(UID), true, UID, pending(3, 3, 4)));
-        assert!(!inline(Some(0), false, UID, pending(3, 3, 4)));
+        assert!(!inline(true, true, pending(3, 3, 4)));
+        assert!(!inline(true, false, pending(3, 3, 4)));
         /* Zeroed for this generation: the KICK renders again. */
         assert!(!pending(3, 4, 4));
-        assert!(inline(Some(UID), true, UID, pending(3, 4, 4)));
+        assert!(inline(true, true, pending(3, 4, 4)));
         /* A render published in this generation needs none either. */
         assert!(!pending(4, 3, 4));
         /* Another recovery after the zeroing: zero again. */
@@ -4427,6 +4423,22 @@ mod tests {
         /* Allocated: nothing to keep. */
         assert!(!kept(true, true));
         assert!(!kept(true, false));
+    }
+
+    /// Classic: a KICK never maps a render pair. Mapping a pair's 122 MiB measured about 2 ms of
+    /// CPU in the KICK on J773g; only a pair already mapped in the VM is rendered on inline. A
+    /// pair to lease, even a zeroed one, or the VM's own pair unmapped, goes to the backlog
+    /// worker, which maps it without the pair's lock, as SKSM builds its graphs there.
+    #[test]
+    fn test_classic_kick_never_maps() {
+        use vm::classic_ready_inline as inline;
+        /* Mapped here, nothing to zero: inline. */
+        assert!(inline(true, true, false));
+        /* Made but not mapped here (zeroed, or the VM's own): the worker maps it. */
+        assert!(!inline(true, false, false));
+        /* No pool yet: the worker makes and maps it. */
+        assert!(!inline(false, false, false));
+        assert!(!inline(false, true, false));
     }
 
     /// The backlog worker builds a queue's graphs without holding its lock: a second KICK during
