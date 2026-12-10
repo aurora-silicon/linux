@@ -8,7 +8,7 @@
 //! in parallel.
 
 use core::mem::ManuallyDrop;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use kernel::alloc::kvec::PushError;
 use kernel::bindings;
 use kernel::device::{Bound, Device};
@@ -509,10 +509,86 @@ pub(crate) struct VmClassicRenderState {
 }
 
 struct VmInner {
-    /// Dropped explicitly in `Vm::drop` once the ASID no longer points at it, or leaked on
-    /// purpose while firmware may still walk it.
+    /// Dropped explicitly in `Vm::drop` once no ASID points at it, or leaked on purpose while
+    /// firmware may still walk it.
     pt: ManuallyDrop<PgTable>,
     mappings: Mappings,
+    /// The ASID the page tables are bound to. Changed only with this lock held, so a mapping
+    /// change either sees the ASID it must invalidate or ends before the binding's own
+    /// invalidation.
+    binding: AsidBinding,
+    /// The bound ASID counts against the share of the process whose queue bound it.
+    binding_claim: Option<QuotaClaim>,
+}
+
+/// When a VM holds a hardware ASID: from the attach of its first queue to the detach of its
+/// last, unless a firmware quarantine may still run work under it, which keeps it until the VM
+/// is freed. Only a queue's work runs in a VM's context, so a VM without one holds none, as in
+/// stock: G16 binds a VM's TTBAT slot with its first queue (g16/vm.rs:17-23, 509-530) and G17
+/// leases a VM's execution context with its first queue (g17/runtime.rs:1582-1632). Every queue
+/// holds a compute QID for its lifetime, so the VMs that hold an ASID never outnumber the
+/// device's 32 queues and quarantines: the number of VMs is not bounded by the ASIDs.
+#[derive(Debug)]
+pub(crate) struct AsidBinding {
+    /// The bound ASID, 0 for none (user ASIDs start at 1).
+    asid: u32,
+    queues: u32,
+}
+
+impl AsidBinding {
+    pub(crate) const fn new() -> Self {
+        Self { asid: 0, queues: 0 }
+    }
+
+    /// The bound ASID, 0 for none.
+    #[inline]
+    pub(crate) const fn asid(&self) -> u32 {
+        self.asid
+    }
+
+    /// A queue attaches. The first binds an ASID with `bind`; on failure nothing changes.
+    pub(crate) fn attach(&mut self, bind: impl FnOnce() -> Result<u32>) -> Result<u32> {
+        if self.asid == 0 {
+            self.asid = bind()?;
+        }
+        self.queues += 1;
+        Ok(self.asid)
+    }
+
+    /// A queue detaches. When it was the last and the ASID is not `pinned` by a quarantine,
+    /// the ASID goes back with `unbind`, which returns false when the TTBAT entry could not be
+    /// cleared: the ASID is then kept, and given back by a later detach or when the VM is freed.
+    /// Returns the ASID given back.
+    pub(crate) fn detach(&mut self, pinned: bool, unbind: impl FnOnce(u32) -> bool) -> Option<u32> {
+        self.queues = self.queues.saturating_sub(1);
+        if self.queues != 0 || pinned || self.asid == 0 || !unbind(self.asid) {
+            return None;
+        }
+        Some(core::mem::replace(&mut self.asid, 0))
+    }
+}
+
+/// A queue's attachment to its VM (`Vm::attach_queue`) while the queue is being created: undone
+/// when dropped, unless the created queue `keep`s it (and detaches itself when dropped).
+pub(crate) struct QueueAttach(Option<Arc<Vm>>);
+
+impl QueueAttach {
+    pub(crate) fn new(vm: Arc<Vm>) -> Result<Self> {
+        vm.attach_queue()?;
+        Ok(Self(Some(vm)))
+    }
+
+    pub(crate) fn keep(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for QueueAttach {
+    fn drop(&mut self) {
+        if let Some(vm) = self.0.take() {
+            Vm::note_queue_detached(&vm, false);
+        }
+    }
 }
 
 /// Source of `Vm::uid`. 64 bits never wrap in practice, unlike the 32-bit UAPI VM id.
@@ -566,18 +642,17 @@ pub(crate) struct Vm {
     pub(crate) id: u32,
     /// Unique for the driver's lifetime; decides whether pooled pages change owner.
     uid: u64,
-    pub(crate) asid: u32,
-    /// The ASID's reuse generation when this VM took it (`Uat::alloc_asid`): the firmware's
-    /// allocation generation of the context.
-    pub(crate) asid_generation: u8,
+    /// Lock-free copy of the bound ASID (`VmInner::binding`), stable while a queue is attached.
+    asid: AtomicU32,
+    /// The bound ASID's reuse generation (`Uat::alloc_asid`): the firmware's allocation
+    /// generation of the context, stable while a queue is attached.
+    asid_generation: AtomicU8,
     pub(crate) kernel_start: u64,
     pub(crate) kernel_end: u64,
     raw_dev: *mut bindings::device,
     spec: &'static ChipSpec,
     uat: Arc<Uat>,
     quota: Arc<FileQuota>,
-    /// This VM's ASID counts against the owning file until the VM is freed.
-    _claim: QuotaClaim,
     scratch_page_cpu: *mut u8,
     scratch_page_dma: u64,
     pub(crate) status_bo: ARef<AuroraBo>,
@@ -616,7 +691,6 @@ impl Vm {
         spec: &'static ChipSpec,
         uat: Arc<Uat>,
         quota: Arc<FileQuota>,
-        claim: QuotaClaim,
         id: u32,
         req_kstart: u64,
         req_kend: u64,
@@ -669,29 +743,20 @@ impl Vm {
                 return Err(e);
             }
         };
-        let uat_for_err = uat.clone();
-        let (asid, asid_generation) = match uat.alloc_asid(pt.l1_dma) {
-            Ok(a) => a,
-            Err(e) => {
-                shim::dma_free(raw_dev, PAGE_SIZE, scratch_page_cpu, scratch_page_dma);
-                return Err(e);
-            }
-        };
 
         let uid = NEXT_VM_UID.fetch_add(1, Ordering::Relaxed);
         let vm = match Arc::pin_init(
             pin_init!(Self {
                 id,
                 uid,
-                asid,
-                asid_generation,
+                asid: AtomicU32::new(0),
+                asid_generation: AtomicU8::new(0),
                 kernel_start: kstart,
                 kernel_end: kend,
                 raw_dev,
                 spec,
                 uat,
                 quota,
-                _claim: claim,
                 scratch_page_cpu,
                 scratch_page_dma,
                 status_bo,
@@ -711,15 +776,14 @@ impl Vm {
                 inner <- new_mutex!(VmInner {
                     pt: ManuallyDrop::new(pt),
                     mappings: Mappings::new(),
+                    binding: AsidBinding::new(),
+                    binding_claim: None,
                 }),
             }),
             GFP_KERNEL,
         ) {
             Ok(vm) => vm,
             Err(e) => {
-                /* No work ever ran under this ASID; if it cannot be detached it just stays
-                 * allocated and is never reused. */
-                let _ = uat_for_err.free_asid(asid);
                 shim::dma_free(raw_dev, PAGE_SIZE, scratch_page_cpu, scratch_page_dma);
                 return Err(e);
             }
@@ -728,9 +792,72 @@ impl Vm {
         Ok(vm)
     }
 
+    /// The ASID this VM's work runs under: stable while a queue is attached (`attach_queue`).
     #[inline]
-    pub(crate) fn note_queue_attached(&self) {
+    pub(crate) fn asid(&self) -> u32 {
+        self.asid.load(Ordering::Acquire)
+    }
+
+    /// The bound ASID's reuse generation (`asid`), which names the VM's context to firmware.
+    #[inline]
+    pub(crate) fn asid_generation(&self) -> u8 {
+        self.asid_generation.load(Ordering::Acquire)
+    }
+
+    /// Invalidate `asid`, an ASID read under `inner`: none when the VM held none, since
+    /// binding an ASID invalidates it whole and giving one back invalidated it already.
+    #[inline]
+    fn tlbi_bound(&self, asid: u32) {
+        if asid != 0 {
+            self.uat.tlbi_asid(asid);
+        }
+    }
+
+    /// A queue attaches to this VM. The first one binds the VM's page tables to an ASID
+    /// (`AsidBinding`), which counts against the current process's share of ASIDs. `ENOSPC`
+    /// when every ASID is held, or this process holds its share. Undone by
+    /// `note_queue_detached`.
+    pub(crate) fn attach_queue(&self) -> Result {
+        let mut g = self.inner.lock();
+        let VmInner {
+            pt,
+            binding,
+            binding_claim,
+            ..
+        } = &mut *g;
+        let mut generation = None;
+        let asid = binding.attach(|| {
+            let claim = self.quota.claim(QuotaKind::Vm)?;
+            let (asid, asid_generation) = self.uat.alloc_asid(pt.l1_dma)?;
+            *binding_claim = Some(claim);
+            generation = Some(asid_generation);
+            Ok(asid)
+        })?;
+        if let Some(asid_generation) = generation {
+            self.asid_generation
+                .store(asid_generation, Ordering::Release);
+        }
+        self.asid.store(asid, Ordering::Release);
         self.active_queues.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// A queue detached: when it was the last and no quarantine may still run work in this
+    /// VM, give its ASID back.
+    fn detach_binding(&self) {
+        let claim = {
+            let mut g = self.inner.lock();
+            let pinned = self.quarantined.load(Ordering::Acquire);
+            if g.binding
+                .detach(pinned, |asid| self.uat.free_asid(asid))
+                .is_none()
+            {
+                return;
+            }
+            self.asid.store(0, Ordering::Release);
+            g.binding_claim.take()
+        };
+        drop(claim);
     }
 
     /// Claim the next WorkNode word from `wn_next` (`0x40, 0x41, ..., 0x7e, 0x80, ...`, skipping
@@ -842,7 +969,7 @@ impl Vm {
     /// Detach a queue from `vm`. `quarantine_vm` means the queue left a pipe or graph in a
     /// firmware quarantine that now holds `vm`. When the last queue detaches, the VM gives back
     /// its Classic render pair (quarantining it, which holds `vm` too, if its last job has not
-    /// finished).
+    /// finished) and then its ASID, unless a quarantine holds the VM.
     pub(crate) fn note_queue_detached(vm: &Arc<Vm>, quarantine_vm: bool) {
         if quarantine_vm {
             vm.quarantined.store(true, Ordering::Release);
@@ -852,6 +979,7 @@ impl Vm {
             Self::release_classic_render(vm);
             vm.evict_if_abandoned();
         }
+        vm.detach_binding();
     }
 
     /// Userspace can no longer reach `vm` (`VM_DESTROY` or file close).
@@ -1003,7 +1131,7 @@ impl Vm {
     pub(crate) fn evict_user_mappings_to_scratch(&self) {
         let rw = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ
             | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE;
-        let evicted = {
+        let (evicted, asid) = {
             let mut g = self.inner.lock();
             let old = g.mappings.take_all();
             let scratch = self.scratch_page_dma;
@@ -1011,10 +1139,10 @@ impl Vm {
             for (&va, m) in old.iter() {
                 g.pt.write_user(va, m.size, rw, |_| scratch);
             }
-            old
+            (old, g.binding.asid())
         };
         if !evicted.is_empty() {
-            self.uat.tlbi_asid(self.asid);
+            self.tlbi_bound(asid);
             drop(evicted);
         }
     }
@@ -1198,8 +1326,10 @@ impl Vm {
 
         let mut dropped: KVVec<ARef<AuroraBo>> = KVVec::new();
         let mut freed_l3: KVec<(*mut u8, u64)> = KVec::new();
+        let mut asid = 0;
         let res: Result = (|| {
             let mut g = self.inner.lock();
+            asid = g.binding.asid();
             self.check_user_reachable()?;
             /* Each op inserts at most two mappings: itself and one split remainder. A mapping
              * the batch removes overlaps an op now, or an earlier op of the batch inserted it. */
@@ -1293,7 +1423,10 @@ impl Vm {
             Ok(())
         })();
 
-        self.uat.tlbi_range(self.asid, batch_lo, span);
+        /* Unbound, the tables are walked under no ASID, and binding one invalidates it whole. */
+        if asid != 0 {
+            self.uat.tlbi_range(asid, batch_lo, span);
+        }
         self.free_reclaimed_l3(&mut freed_l3);
         drop(dropped);
         res
@@ -1583,7 +1716,7 @@ impl Vm {
             GFP_KERNEL,
         )?;
 
-        let map_res: Result = (|| {
+        let map_res: Result<u32> = (|| {
             let mut g = self.inner.lock();
             /* In `CLASSIC_COMPUTE_CLIENT_RANGES` order, which teardown unmaps. */
             for (&range, pages) in CLASSIC_COMPUTE_CLIENT_RANGES.iter().zip([
@@ -1596,14 +1729,16 @@ impl Vm {
             ]) {
                 Self::map_within(&mut g.pt, range, range.0, pages)?;
             }
-            Ok(())
+            Ok(g.binding.asid())
         })();
-        if let Err(e) = map_res {
-            /* Unmap (with TLBI) before `state` frees the pages. */
-            self.unmap_internal_ranges(&CLASSIC_COMPUTE_CLIENT_RANGES);
-            return Err(e);
+        match map_res {
+            Ok(asid) => self.tlbi_bound(asid),
+            Err(e) => {
+                /* Unmap (with TLBI) before `state` frees the pages. */
+                self.unmap_internal_ranges(&CLASSIC_COMPUTE_CLIENT_RANGES);
+                return Err(e);
+            }
         }
-        self.uat.tlbi_asid(self.asid);
         *st_guard = Some(state);
         Ok(())
     }
@@ -1686,7 +1821,7 @@ impl Vm {
                 pipe.fs_event_id,
                 slot.clone(),
                 fs_stamp_cpu,
-                self.asid,
+                self.asid(),
                 pipe.ta_event_id,
                 Some(watch),
             );
@@ -1722,7 +1857,7 @@ impl Vm {
                 }
                 rp.owner_vm_uid.store(self.uid, Ordering::Release);
             }
-            let map_res: Result = (|| {
+            let map_res: Result<u32> = (|| {
                 let mut g = self.inner.lock();
                 /* Every object lies inside a range of `CLASSIC_RENDER_CLIENT_RANGES`, which
                  * teardown unmaps: the six pool ranges in order, then one span per pass slot. */
@@ -1755,16 +1890,18 @@ impl Vm {
                         Self::map_within(&mut g.pt, span, base_va, pages)?;
                     }
                 }
-                Ok(())
+                Ok(g.binding.asid())
             })();
-            if let Err(e) = map_res {
-                /* Remove the partial mapping. The VM keeps the leased pair unmapped: the next
-                 * render maps it again from the start, and when the VM gives the pair back
-                 * nothing of it is left mapped here. */
-                self.unmap_classic_render_ranges();
-                return Err(e);
+            match map_res {
+                Ok(asid) => self.tlbi_bound(asid),
+                Err(e) => {
+                    /* Remove the partial mapping. The VM keeps the leased pair unmapped: the
+                     * next render maps it again from the start, and when the VM gives the pair
+                     * back nothing of it is left mapped here. */
+                    self.unmap_classic_render_ranges();
+                    return Err(e);
+                }
             }
-            self.uat.tlbi_asid(self.asid);
             self.classic_render_mapped_pair
                 .store(pair_id, Ordering::Release);
         }
@@ -1849,14 +1986,14 @@ impl Vm {
                     return Err(Error::from_errno(ret as i32));
                 }
                 if ret == 0 {
-                    fw.log_kick_timeout("classic_pass_slot", pair, self.asid, in_flight, wait_ms);
+                    fw.log_kick_timeout("classic_pass_slot", pair, self.asid(), in_flight, wait_ms);
                     return Err(ETIMEDOUT);
                 }
             } else {
                 /* The job's fence ended with its FS stamp; the TA stamp and the read cursors
                  * follow within the drain budget a finishing pipe gets. */
                 if polls >= CLASSIC_DRAIN_POLLS {
-                    fw.log_kick_timeout("classic_pass_slot", pair, self.asid, 0, 500);
+                    fw.log_kick_timeout("classic_pass_slot", pair, self.asid(), 0, 500);
                     return Err(ETIMEDOUT);
                 }
                 polls += 1;
@@ -2225,12 +2362,12 @@ impl Vm {
         /* Every entry is cleaned as it is written (`map_page_raw`). On error the prefix mapped
          * so far is unmapped again and its emptied tables unlinked: the ASID is invalidated
          * either way before they are freed (stock `rollback_failed_map`, mmu.rs:1164-1190). */
-        let (res, mut freed_l3) = {
+        let (res, mut freed_l3, asid) = {
             let mut g = self.inner.lock();
             let res = g.pt.map_fw_pages(gva, pages, attrs);
-            (res, g.pt.take_freed_pt())
+            (res, g.pt.take_freed_pt(), g.binding.asid())
         };
-        self.uat.tlbi_asid(self.asid);
+        self.tlbi_bound(asid);
         self.free_reclaimed_l3(&mut freed_l3);
         res
     }
@@ -2255,8 +2392,10 @@ impl Vm {
     pub(crate) fn unmap_internal_ranges(&self, ranges: &[(u64, u64)]) {
         let mut freed_l3: KVec<(*mut u8, u64)>;
         let mut any = false;
+        let asid;
         {
             let mut g = self.inner.lock();
+            asid = g.binding.asid();
             for &(va, size) in ranges {
                 if size != 0 && g.pt.unmap_range(va, size) != 0 {
                     any = true;
@@ -2268,7 +2407,7 @@ impl Vm {
             freed_l3 = g.pt.take_freed_pt();
         }
         if any || !freed_l3.is_empty() {
-            self.uat.tlbi_asid(self.asid);
+            self.tlbi_bound(asid);
         }
         self.free_reclaimed_l3(&mut freed_l3);
     }
@@ -2385,16 +2524,17 @@ impl PinnedDrop for Vm {
             self.unmap_internal_ranges(&CLASSIC_COMPUTE_CLIENT_RANGES);
         }
         crate::shim::vma_revoke(self.status_bo.as_raw(), self.owner_file);
+        let asid = self.inner.lock().binding.asid();
         if keep_address_space {
             kernel::pr_warn_once!(
                 "drm_aurora: VM {} freed with GPU work still running; keeping its address space\n",
                 self.id
             );
-        } else if !self.uat.free_asid(self.asid) {
+        } else if asid != 0 && !self.uat.free_asid(asid) {
             /* The TTBAT entry still points at these page tables: they must outlive it. */
             kernel::pr_warn_once!(
                 "drm_aurora: could not detach ASID {} from its page tables; keeping them\n",
-                self.asid
+                asid
             );
             keep_address_space = true;
         }

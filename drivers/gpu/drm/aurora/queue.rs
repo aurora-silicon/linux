@@ -46,7 +46,7 @@ use crate::target::{
     DEFAULT_RECORD_STRIDE,
 };
 use crate::vm::{
-    Vm, WnLease, CLASSIC_RENDER_SLOTS, CLASSIC_TILEMAP_BYTES, CLASSIC_TPC_BYTES,
+    QueueAttach, Vm, WnLease, CLASSIC_RENDER_SLOTS, CLASSIC_TILEMAP_BYTES, CLASSIC_TPC_BYTES,
     M5_CANONICAL_RESV_END, M5_CANONICAL_RESV_START,
 };
 
@@ -1856,7 +1856,7 @@ impl SksmComputeGraph {
         }
         self.fw.sync_and_tlbi_fw();
         shim::dsb_sy();
-        if self.mapped_asid != vm.asid {
+        if self.mapped_asid != vm.asid() {
             /* Clear QueueRecord::unk_38 on owner switch (matches QueueRecord::set_compute_owner). */
             if !self.is_m5 {
                 // SAFETY: `graph.cpu + 0x38` is inside the 48 KiB coherent `graph` object.
@@ -1866,7 +1866,7 @@ impl SksmComputeGraph {
                 self.graph.clean_range(0, 0xc0);
             }
             self.needs_reconfig = true;
-            self.mapped_asid = vm.asid;
+            self.mapped_asid = vm.asid();
         }
         self.mapped_vm_id = vm.id;
         Ok(())
@@ -1903,7 +1903,7 @@ impl SksmComputeGraph {
                 qid,
                 stamp_slot.clone(),
                 (sc.support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF,
-                vm.asid,
+                vm.asid(),
                 u32::MAX,
                 Some(sksm_compute_watch(qid, sc.is_m5, sc.ctx_state.gpu_va)),
             );
@@ -2067,7 +2067,7 @@ impl SksmComputeGraph {
             qid,
             is_m5,
             mapped_vm_id: 0,
-            mapped_asid: vm.asid,
+            mapped_asid: vm.asid(),
             stamp_base: 0,
             last_reset_gen: 0,
             needs_reconfig: false,
@@ -2130,7 +2130,7 @@ impl SksmComputeGraph {
             qid,
             stamp_slot.clone(),
             (g.support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF,
-            vm.asid,
+            vm.asid(),
             u32::MAX,
             Some(sksm_compute_watch(qid, g.is_m5, g.ctx_state.gpu_va)),
         );
@@ -2297,7 +2297,7 @@ impl SksmComputeGraph {
             vm.unmap_internal_ranges(&[(old.obj.gva, old.obj.bytes)]);
         }
         self.fw
-            .log_m5_compute_pool_grown(self.qid, vm.asid, geometry.blocks, gva);
+            .log_m5_compute_pool_grown(self.qid, vm.asid(), geometry.blocks, gva);
         Ok(())
     }
 
@@ -3065,9 +3065,9 @@ impl SksmRenderGraph {
         self.fw.sync_and_tlbi_fw();
         shim::dsb_sy();
 
-        if self.mapped_asid != vm.asid {
+        if self.mapped_asid != vm.asid() {
             self.needs_reconfig = true;
-            self.mapped_asid = vm.asid;
+            self.mapped_asid = vm.asid();
             self.pb_token = self.fw.next_pb_token();
         }
         self.aux_fb_dirty = [true; SKSM_RENDER_SLOTS_MAX];
@@ -3105,7 +3105,7 @@ impl SksmRenderGraph {
                 sr.fs_qid,
                 render_stamp_slot.clone(),
                 (sr.fs_support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF,
-                vm.asid,
+                vm.asid(),
                 sr.ta_qid,
                 Some(sksm_render_watch(sr.fs_qid)),
             );
@@ -3327,7 +3327,7 @@ impl SksmRenderGraph {
                 slot_id,
                 is_m5,
                 mapped_vm_id: 0,
-                mapped_asid: vm.asid,
+                mapped_asid: vm.asid(),
                 stamp_base: 0,
                 last_reset_gen: 0,
                 needs_reconfig: false,
@@ -3430,7 +3430,7 @@ impl SksmRenderGraph {
             fs_qid,
             render_stamp_slot.clone(),
             (g.fs_support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF,
-            vm.asid,
+            vm.asid(),
             ta_qid,
             Some(sksm_render_watch(fs_qid)),
         );
@@ -3902,6 +3902,8 @@ impl Queue {
         {
             return Err(EINVAL);
         }
+        /* Binds the VM's ASID if it has none; detached again unless the queue is created. */
+        let attach = QueueAttach::new(vm.clone())?;
 
         /* The ring holds only packets. */
         let total_ring_bo_size = ring_bytes as usize;
@@ -4054,8 +4056,9 @@ impl Queue {
                 return Err(e);
             }
         };
+        /* The queue detaches itself when dropped. */
+        attach.keep();
         q.inner.lock().classic_comp = classic_comp;
-        q.vm.note_queue_attached();
         crate::shim::vma_allow(q.ring_bo.as_raw(), owner_file)?;
         crate::shim::vma_allow(q.progress_bo.as_raw(), owner_file)?;
         /* The pipe's commands get the queue's own timeout, as stock gives a queue's compute
@@ -4070,7 +4073,7 @@ impl Queue {
             event_id,
             q.stamp_slot.clone(),
             user_stamp_cpu,
-            q.vm.asid,
+            q.vm.asid(),
             u32::MAX,
             Some(watch),
         );
@@ -4167,7 +4170,7 @@ impl Queue {
                     self.fw.log_kick_timeout(
                         "m5_comp_install",
                         self.qid,
-                        self.vm.asid,
+                        self.vm.asid(),
                         self.stamp_slot.in_flight() as u32,
                         wait_ms,
                     );
@@ -4203,7 +4206,7 @@ impl Queue {
                     prio,
                     2, /* Compute */
                     self.policy.policy,
-                    self.vm.asid,
+                    self.vm.asid(),
                     0,
                     u64::MAX,
                     u32::MAX,
@@ -4270,7 +4273,7 @@ impl Queue {
                     self.fw.log_kick_timeout(
                         "m5_rend_install",
                         sr.fs_qid,
-                        self.vm.asid,
+                        self.vm.asid(),
                         self.render_stamp_slot.in_flight() as u32,
                         wait_ms,
                     );
@@ -4310,7 +4313,7 @@ impl Queue {
                     prio,
                     0, /* TA */
                     self.policy.policy,
-                    self.vm.asid,
+                    self.vm.asid(),
                     sr.fl_ctrl.gpu_va,
                     sr.fl_gen,
                     sr.fl_slot,
@@ -4335,7 +4338,7 @@ impl Queue {
                     prio,
                     1, /* FS */
                     self.policy.policy,
-                    self.vm.asid,
+                    self.vm.asid(),
                     sr.fl_ctrl.gpu_va,
                     sr.fl_gen,
                     sr.fl_slot,
@@ -4875,7 +4878,7 @@ impl Queue {
                                         self.fw.log_kick_timeout(
                                             "backpressure",
                                             self.qid,
-                                            self.vm.asid,
+                                            self.vm.asid(),
                                             slot_ref.in_flight() as u32,
                                             wait_ms,
                                         );
@@ -4918,7 +4921,7 @@ impl Queue {
                                         self.fw.log_kick_timeout(
                                             "m5_comp_pool_grow",
                                             self.qid,
-                                            self.vm.asid,
+                                            self.vm.asid(),
                                             self.stamp_slot.in_flight() as u32,
                                             wait_ms,
                                         );
@@ -4963,7 +4966,7 @@ impl Queue {
                                             self.fw.log_kick_timeout(
                                                 "ts_render_wait",
                                                 self.qid,
-                                                self.vm.asid,
+                                                self.vm.asid(),
                                                 self.render_stamp_slot.in_flight() as u32,
                                                 wait_ms,
                                             );
@@ -4998,7 +5001,7 @@ impl Queue {
                                             self.fw.log_kick_timeout(
                                                 "ts_comp_wait",
                                                 self.qid,
-                                                self.vm.asid,
+                                                self.vm.asid(),
                                                 self.stamp_slot.in_flight() as u32,
                                                 wait_ms,
                                             );
@@ -5288,7 +5291,7 @@ impl Queue {
                                 /* TTB1 firmware-written timestamp pointers must remain kernel-owned */
                                 ts_start_va: 0,
                                 ts_end_va: 0,
-                                context_id: self.vm.asid,
+                                context_id: self.vm.asid(),
                                 stamp_val: target_stamp,
                                 event_slot: self.event_id,
                                 uma_slot: pool.uma_slot,
@@ -5516,8 +5519,8 @@ impl Queue {
                                 ts_start_va: ts_va,
                                 ts_end_va: ts_va + 8,
                                 qid: self.qid,
-                                context_id: self.vm.asid,
-                                context_generation: self.vm.asid_generation,
+                                context_id: self.vm.asid(),
+                                context_generation: self.vm.asid_generation(),
                                 kick_ts,
                                 kick_count,
                                 parent_pipelined,
@@ -5582,7 +5585,7 @@ impl Queue {
                                     desc_low_va,
                                     sc.graph.gpu_va,
                                     qos_slot,
-                                    self.vm.asid,
+                                    self.vm.asid(),
                                     is_m5,
                                     matrix_ops,
                                 );
@@ -5609,7 +5612,7 @@ impl Queue {
                                         prio,
                                         2, /* Compute */
                                         policy,
-                                        self.vm.asid,
+                                        self.vm.asid(),
                                         sc.fl_ctrl.gpu_va,
                                         sc.fl_gen,
                                         sc.fl_slot,
@@ -5910,7 +5913,7 @@ impl Queue {
                                 sc,
                                 &rrefs,
                                 &prefs,
-                                self.vm.asid,
+                                self.vm.asid(),
                                 target_stamp,
                                 acq.init_buffer,
                             );
@@ -5932,7 +5935,7 @@ impl Queue {
                                 &prefs,
                                 &cmd.render,
                                 &geo,
-                                self.vm.asid,
+                                self.vm.asid(),
                                 target_stamp,
                             );
                             cmd::encode_classic_fs_v26(
@@ -5943,7 +5946,7 @@ impl Queue {
                                 &prefs,
                                 &cmd.render,
                                 &geo,
-                                self.vm.asid,
+                                self.vm.asid(),
                                 target_stamp,
                             );
                         }
@@ -6450,8 +6453,8 @@ impl Queue {
                         let rargs = SksmRenderArgs {
                             pkt: &cmd.render,
                             usc_exec_base: self.usc_exec_base,
-                            context_id: self.vm.asid,
-                            context_generation: self.vm.asid_generation,
+                            context_id: self.vm.asid(),
+                            context_generation: self.vm.asid_generation(),
                             ta_qid: sr.ta_qid,
                             fs_qid: sr.fs_qid,
                             ta_desc_low_va,
@@ -6543,7 +6546,7 @@ impl Queue {
                                     prio,
                                     0,
                                     policy,
-                                    self.vm.asid,
+                                    self.vm.asid(),
                                     sr.fl_ctrl.gpu_va,
                                     sr.fl_gen,
                                     sr.fl_slot,
@@ -6569,7 +6572,7 @@ impl Queue {
                                     prio,
                                     1,
                                     policy,
-                                    self.vm.asid,
+                                    self.vm.asid(),
                                     sr.fl_ctrl.gpu_va,
                                     sr.fl_gen,
                                     sr.fl_slot,
@@ -7557,7 +7560,7 @@ impl PinnedDrop for Queue {
                             self.fw.log_sksm_quarantine(
                                 "compute",
                                 self.qid,
-                                self.vm.asid,
+                                self.vm.asid(),
                                 true,
                                 sc.submitted,
                                 sc.item_prod,
@@ -7599,7 +7602,7 @@ impl PinnedDrop for Queue {
                     self.fw.log_sksm_quarantine(
                         "compute",
                         self.qid,
-                        self.vm.asid,
+                        self.vm.asid(),
                         drained,
                         sc.submitted,
                         sc.item_prod,
@@ -7691,7 +7694,7 @@ impl PinnedDrop for Queue {
                             self.fw.log_sksm_quarantine(
                                 "render",
                                 sr.fs_qid,
-                                self.vm.asid,
+                                self.vm.asid(),
                                 true,
                                 sr.submitted,
                                 (sr.ta_item_prod << 16) | (sr.fs_item_prod & 0xffff),
@@ -7725,7 +7728,7 @@ impl PinnedDrop for Queue {
                     self.fw.log_sksm_quarantine(
                         "render",
                         sr.fs_qid,
-                        self.vm.asid,
+                        self.vm.asid(),
                         drained,
                         sr.submitted,
                         (sr.ta_item_prod << 16) | (sr.fs_item_prod & 0xffff),

@@ -410,6 +410,110 @@ mod tests {
     }
 
     #[test]
+    fn test_asid_bound_with_first_queue() {
+        use vm::AsidBinding;
+        const VMS: usize = 100;
+        /* User ASIDs 1..=63, free bits as `Uat::alloc_asid` takes them. */
+        const ALL: u64 = !1u64;
+        let mut free = ALL;
+        let take = |free: &mut u64| -> Result<u32> {
+            if *free == 0 {
+                return Err(ENOSPC);
+            }
+            let a = free.trailing_zeros();
+            *free &= !(1u64 << a);
+            Ok(a)
+        };
+        let mut vms: KVec<AsidBinding> = KVec::new();
+        for _ in 0..VMS {
+            vms.push(AsidBinding::new(), GFP_KERNEL).unwrap();
+        }
+        let mut queues = [0u32; VMS];
+        let mut total = 0u32;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rand = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        /* At most the device's queues are attached at once: they never use up the ASIDs, and
+         * only VMs with a queue hold one. */
+        for _ in 0..20_000 {
+            let i = rand(VMS as u64) as usize;
+            if (queues[i] == 0 || rand(2) == 0) && total < chip::MAX_QUEUE_POOL {
+                let got = vms[i].attach(|| take(&mut free));
+                assert!(got.is_ok());
+                queues[i] += 1;
+                total += 1;
+            } else if queues[i] > 0 {
+                vms[i].detach(false, |a| {
+                    free |= 1u64 << a;
+                    true
+                });
+                queues[i] -= 1;
+                total -= 1;
+            }
+            let mut held = 0u64;
+            for (b, &q) in vms.iter().zip(queues.iter()) {
+                let bound = b.asid() != 0;
+                let attached = q != 0;
+                assert_eq!(bound, attached);
+                if bound {
+                    assert_eq!(held & (1u64 << b.asid()), 0);
+                    held |= 1u64 << b.asid();
+                }
+            }
+            assert_eq!(held & free, 0);
+            assert_eq!(held | free, ALL);
+        }
+        for i in 0..VMS {
+            while queues[i] > 0 {
+                vms[i].detach(false, |a| {
+                    free |= 1u64 << a;
+                    true
+                });
+                queues[i] -= 1;
+            }
+        }
+        assert_eq!(free, ALL);
+        /* Each of the 100 VMs binds and gives back in turn: more VMs than ASIDs. */
+        for b in vms.iter_mut() {
+            let a = b.attach(|| take(&mut free)).unwrap();
+            assert_eq!(a, 1);
+            assert_eq!(
+                b.detach(false, |a| {
+                    free |= 1u64 << a;
+                    true
+                }),
+                Some(1)
+            );
+        }
+        assert_eq!(free, ALL);
+        /* A failed bind changes nothing. */
+        assert_eq!(vms[0].attach(|| Err(ENOSPC)).err(), Some(ENOSPC));
+        assert_eq!(vms[0].asid(), 0);
+        assert_eq!(vms[0].detach(false, |_| true), None);
+        /* A quarantine pins the ASID past the last queue. */
+        let a = vms[1].attach(|| take(&mut free)).unwrap();
+        assert_eq!(vms[1].detach(true, |_| true), None);
+        assert_eq!(vms[1].asid(), a);
+        /* A TTBAT entry that could not be cleared keeps the ASID until a later detach. */
+        assert_eq!(vms[1].attach(|| take(&mut free)).unwrap(), a);
+        assert_eq!(vms[1].detach(false, |_| false), None);
+        assert_eq!(vms[1].asid(), a);
+        assert_eq!(vms[1].attach(|| take(&mut free)).unwrap(), a);
+        assert_eq!(
+            vms[1].detach(false, |x| {
+                free |= 1u64 << x;
+                true
+            }),
+            Some(a)
+        );
+        assert_eq!(free, ALL);
+    }
+
+    #[test]
     fn test_gem_align_overflow_guard() {
         assert!(gem::align_bo_size(0).is_err());
         assert!(gem::align_bo_size(usize::MAX).is_err());

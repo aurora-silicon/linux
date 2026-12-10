@@ -33,7 +33,7 @@ const MAX_KICK_SYNCS: usize = 4096;
 /// Device-wide pools whose entries VMs and queues hold.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum QuotaKind {
-    /// A user ASID, held by a VM.
+    /// A user ASID, held by a VM from its first queue to its last (`vm::AsidBinding`).
     Vm,
     /// A compute QID (a Classic compute pipe or an SKSM compute graph slot), held by a queue.
     Queue,
@@ -44,7 +44,7 @@ pub(crate) enum QuotaKind {
 }
 
 impl QuotaKind {
-    /// Held for as long as the process keeps a VM, not given back between jobs: an ASID, and a
+    /// Held for as long as a VM has queues, not given back between jobs: an ASID, and a
     /// Classic render pair, which a VM keeps until its last queue detaches (stock
     /// `queue_share.rs` `may_take_held`, :56-61).
     pub(crate) const fn kept(self) -> bool {
@@ -91,8 +91,8 @@ pub(crate) const fn may_take(held: u32, total: u32, pool: u32, keep: bool) -> bo
 ///
 /// Entries count, device-wide, against the process (its `mm`) that took them, for as long as
 /// they are out of their pool: a pipe, pair or graph the driver had to quarantine keeps its
-/// claim until it is reclaimed, and a VM keeps its claim until it is freed, even after
-/// `VM_DESTROY` while a queue still holds it. Opening the device again changes nothing.
+/// claim until it is reclaimed, and a VM's ASID claim stays while its ASID is bound, even after
+/// `VM_DESTROY` while a queue still holds the VM. Opening the device again changes nothing.
 #[pin_data]
 pub(crate) struct FileQuota {
     pools: [u32; QUOTA_KINDS],
@@ -353,8 +353,6 @@ impl AuroraFile {
         if args.flags != 0 {
             return Err(EINVAL);
         }
-        /* The VM holds this claim (and its ASID) until it is freed. */
-        let claim = file.inner().quota.claim(QuotaKind::Vm)?;
         let vm_id = reg.next_vm_id.fetch_add(1, Ordering::Relaxed);
         let raw_file = core::ptr::from_ref::<drm::File<Self>>(file) as *mut bindings::drm_file;
         let vm = Vm::new(
@@ -364,7 +362,6 @@ impl AuroraFile {
             reg.spec,
             reg.uat.clone(),
             file.inner().quota.clone(),
-            claim,
             vm_id,
             args.kernel_start,
             args.kernel_end,
