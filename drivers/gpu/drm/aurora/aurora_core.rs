@@ -3472,6 +3472,28 @@ mod tests {
         assert!(!at_kick(true, false, false));
     }
 
+    /// What the backlog worker allocates for a file's kicks is charged to the memory cgroup the
+    /// file was opened in, and the worker's own is back after (stock memacct.rs `charging`,
+    /// `charging_restores_the_memory_cgroup`).
+    #[test]
+    fn test_memcg_charging() {
+        let file_cg = shim::MemCgroup::current();
+        let before = shim::memcg_active();
+        let (inside, nested) = file_cg.charging(|| {
+            /* KUnit runs in a kernel thread, without an mm: it takes the active cgroup. */
+            let nested = shim::MemCgroup::current();
+            (shim::memcg_active(), nested.as_ptr())
+        });
+        assert_eq!(inside, file_cg.as_ptr());
+        assert_eq!(nested, file_cg.as_ptr());
+        assert_eq!(shim::memcg_active(), before);
+        /* Through a file's memory, as `publish_backlog` charges it, nested included. */
+        let mem = gem::FileMem::new();
+        let r = mem.charging(|| file_cg.charging(shim::memcg_active) == file_cg.as_ptr());
+        assert!(r);
+        assert_eq!(shim::memcg_active(), before);
+    }
+
     /// Two retired compute kicks of 100 us or more make a channel's work sustained, with stock's
     /// hysteresis (`heavy_run`, `sustained`, g17/pairs.rs:137-156).
     /// The M5 Pro keeps one render pair per queue at depth 64, and the M5 Max takes two at 32

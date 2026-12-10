@@ -158,6 +158,12 @@ extern "C" {
     fn aurora_shim_backlog_arm(backlog: *mut c_void, fence: *mut bindings::dma_fence) -> bool;
     fn aurora_shim_backlog_stop(backlog: *mut c_void);
     fn aurora_shim_backlog_free(backlog: *mut c_void);
+    fn aurora_shim_memcg_get() -> *mut c_void;
+    fn aurora_shim_memcg_put(memcg: *mut c_void);
+    fn aurora_shim_memcg_enter(memcg: *mut c_void) -> *mut c_void;
+    fn aurora_shim_memcg_leave(old: *mut c_void);
+    #[cfg(CONFIG_KUNIT = "y")]
+    fn aurora_shim_memcg_active() -> *mut c_void;
     fn aurora_shim_signal_draining(fences: *mut *mut bindings::dma_fence, n: c_uint);
     fn aurora_shim_tlbi_vmalle1os();
     fn aurora_shim_tlbi_aside1os(asid: u32);
@@ -880,6 +886,57 @@ impl Backlog {
             aurora_shim_backlog_arm(self.0.as_ptr(), kernel::dma_fence::RawDmaFence::raw(fence))
         }
     }
+}
+
+/// A reference to a client's memory cgroup, taken in its ioctl (stock `memacct::Client`,
+/// memcg_scope.c), or none without memory cgroups.
+pub(crate) struct MemCgroup(*mut c_void);
+
+// SAFETY: a counted `struct mem_cgroup` reference, usable and dropped from any task.
+unsafe impl Send for MemCgroup {}
+// SAFETY: as above; `charging` only reads the pointer.
+unsafe impl Sync for MemCgroup {}
+
+impl MemCgroup {
+    /// The current task's memory cgroup: its mm's, or root for a task without one.
+    pub(crate) fn current() -> Self {
+        // SAFETY: takes a reference `Drop` gives back.
+        Self(unsafe { aurora_shim_memcg_get() })
+    }
+
+    /// Run `f` with this cgroup as the one that pages populated in it are charged to, from any
+    /// task (stock `memacct::Client::charging`), and restore the previous one after.
+    pub(crate) fn charging<T>(&self, f: impl FnOnce() -> T) -> T {
+        // SAFETY: the cgroup stays referenced while `self` exists; the previous one is restored
+        // before returning.
+        let old = unsafe { aurora_shim_memcg_enter(self.0) };
+        let r = f();
+        // SAFETY: restores what `aurora_shim_memcg_enter` replaced.
+        unsafe { aurora_shim_memcg_leave(old) };
+        r
+    }
+
+    /// The cgroup, for comparisons.
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn as_ptr(&self) -> *mut c_void {
+        self.0
+    }
+}
+
+impl Drop for MemCgroup {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: drops the reference `aurora_shim_memcg_get` took.
+            unsafe { aurora_shim_memcg_put(self.0) }
+        }
+    }
+}
+
+/// The cgroup the current task charges to instead of its own (`set_active_memcg`), if any.
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) fn memcg_active() -> *mut c_void {
+    // SAFETY: reads the current task's (or CPU's) active cgroup.
+    unsafe { aurora_shim_memcg_active() }
 }
 
 impl Drop for Backlog {

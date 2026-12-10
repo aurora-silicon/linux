@@ -4244,6 +4244,9 @@ pub(crate) struct Queue {
     pub(crate) compute_timeout_ms: u32,
     /// The owning file's busy time.
     usage: Arc<EngineTime>,
+    /// The owning file's memory, and the memory cgroup what the backlog worker allocates for
+    /// its kicks is charged to (`publish_backlog`).
+    mem: Arc<gem::FileMem>,
     /// SKSM: the firmware profile of the queue's priority.
     policy: SksmPolicy,
     pub(crate) ring_bytes: u32,
@@ -4420,6 +4423,7 @@ impl Queue {
         compute_timeout_ms: u32,
         priority: u32,
         usage: &Arc<EngineTime>,
+        mem: &Arc<gem::FileMem>,
         req_ring_bytes: u32,
     ) -> Result<Arc<Self>> {
         let policy = SksmPolicy::of(priority, spec.is_m5_family())?;
@@ -4541,6 +4545,7 @@ impl Queue {
                 usc_exec_base,
                 compute_timeout_ms,
                 usage: usage.clone(),
+                mem: mem.clone(),
                 policy,
                 ring_bytes,
                 ring_mmap_offset,
@@ -8241,7 +8246,11 @@ impl Queue {
             self.cancel_backlog(ENODEV);
             return Next::Idle;
         };
-        loop {
+        /* What it allocates for the file's kicks (graphs, pools, targets) is charged to the
+         * file's memory cgroup, as in its KICK: stock builds a client's backing on its worker
+         * under the client's (`memacct::Client::charging`, g17/runtime.rs:2195, 2380,
+         * g17/runtime/render/prepare.rs:251-253). */
+        self.mem.charging(|| loop {
             let mut stack_out: [Option<OutSync>; 4] = [const { None }; 4];
             let mut out = OutFenceLease::take(self);
             match self.kick_core(
@@ -8260,7 +8269,7 @@ impl Queue {
                 Ok(next) => return next,
                 Err(_) => return Next::Retry,
             }
-        }
+        })
     }
 
     /// Cancel every kept kick with `error`, oldest first.

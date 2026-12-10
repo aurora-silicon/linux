@@ -17,18 +17,29 @@ use crate::shim::{self, UserptrPin};
 
 /// The memory of the BOs a DRM file created, for its fdinfo: every byte, and those whose pages
 /// are pinned (a userptr's at once, a shmem BO's once its pages were first mapped for the GPU;
-/// nothing unpins them before the BO is freed).
+/// nothing unpins them before the BO is freed). Also the memory cgroup of the task that opened
+/// the file, which what its queues' backlog workers allocate is charged to (stock
+/// `memacct::Client`, taken at open, file.rs:716).
 pub(crate) struct FileMem {
     total: AtomicU64,
     resident: AtomicU64,
+    memcg: shim::MemCgroup,
 }
 
 impl FileMem {
-    pub(crate) const fn new() -> Self {
+    /// For a file the current task opens: its memory cgroup.
+    pub(crate) fn new() -> Self {
         Self {
             total: AtomicU64::new(0),
             resident: AtomicU64::new(0),
+            memcg: shim::MemCgroup::current(),
         }
+    }
+
+    /// Run `f` charging the pages it populates to the file's memory cgroup, as its ioctls are
+    /// (stock `memacct::Client::charging`).
+    pub(crate) fn charging<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.memcg.charging(f)
     }
 
     /// `(total, resident)` bytes.

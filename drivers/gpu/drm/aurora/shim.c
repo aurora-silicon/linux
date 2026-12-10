@@ -18,6 +18,7 @@
 #include <linux/irq_work.h>
 #include <linux/jiffies.h>
 #include <linux/llist.h>
+#include <linux/memcontrol.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -125,6 +126,11 @@ void aurora_shim_backlog_kick(void *backlog);
 bool aurora_shim_backlog_arm(void *backlog, struct dma_fence *fence);
 void aurora_shim_backlog_stop(void *backlog);
 void aurora_shim_backlog_free(void *backlog);
+void *aurora_shim_memcg_get(void);
+void aurora_shim_memcg_put(void *memcg);
+void *aurora_shim_memcg_enter(void *memcg);
+void aurora_shim_memcg_leave(void *old);
+void *aurora_shim_memcg_active(void);
 void aurora_shim_signal_draining(struct dma_fence **fences, unsigned int n);
 void aurora_shim_tlbi_vmalle1os(void);
 void aurora_shim_tlbi_aside1os(u32 asid);
@@ -2499,4 +2505,41 @@ void aurora_shim_warn_render_target(struct device *dev, int err, u32 width,
 			     ERR_PTR(err), width, height, layers, samples,
 			     utile_w, utile_h, tilemap, record, tpc, need, avail,
 			     current->comm, task_pid_nr(current));
+}
+
+/*
+ * The memory cgroup of a GPU client, for the objects the backlog worker
+ * allocates on its behalf: their pages are charged to the active memory cgroup
+ * wherever they are populated, a kernel worker among them (stock
+ * memcg_scope.c). NULL without memory cgroups.
+ */
+void *aurora_shim_memcg_get(void)
+{
+	return get_mem_cgroup_from_mm(current->mm);
+}
+
+void aurora_shim_memcg_put(void *memcg)
+{
+	mem_cgroup_put(memcg);
+}
+
+/* Makes @memcg the one new pages are charged to; returns the previous one. */
+void *aurora_shim_memcg_enter(void *memcg)
+{
+	return set_active_memcg(memcg);
+}
+
+void aurora_shim_memcg_leave(void *old)
+{
+	set_active_memcg(old);
+}
+
+/* The memory cgroup the current task charges to instead of its own, if any. */
+void *aurora_shim_memcg_active(void)
+{
+#ifdef CONFIG_MEMCG
+	return in_task() ? current->active_memcg : this_cpu_read(int_active_memcg);
+#else
+	return NULL;
+#endif
 }

@@ -709,6 +709,7 @@ impl AuroraFile {
             args.compute_timeout_ms,
             args.priority,
             &file.inner().usage,
+            &file.inner().mem,
             args.ring_bytes,
         )?;
         let ring_off = q.ring_mmap_offset;
