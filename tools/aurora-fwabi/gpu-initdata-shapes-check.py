@@ -27,9 +27,10 @@ FILES = (M5, G18, M26)
 # The GPUs whose region C the 0x1000-byte REGION_C_SIZE is for; G17X has its own M5_REGION_C_ALLOCATION.
 REGION_C_GPUS = ('G17G', 'G17P', 'G18G')
 COMMON = ('MAIN_CHANNEL_TABLE', 'CHANNEL_ENTRY_SIZE', 'CHANNEL_STATE_SPACING', 'HW_REGISTER_MAP_ENTRY_SIZE',
-          'STATUS_BLOCK_ONE_OFFSET', 'MAIN_CONFIG_SIZE', 'REGION_C_SIZE', 'STATUS_BLOCK_SIZE')
-BINDINGS = sorted([(f, n) for f in FILES for n in COMMON] + [(G18, 'CHANNEL_STATE_STRIDE'), (G18, 'CONTROL_RECORD_SIZE'),
-                                                             (G18, 'CONTROL_RING_ENTRIES'), (M26, 'CONTROL_RECORD_SIZE')])
+          'STATUS_BLOCK_ONE_OFFSET')
+# Not bound: the sizes this check only proves large enough (SIZES, CHANNEL_STATE_STRIDE).
+BINDINGS = sorted([(f, n) for f in FILES for n in COMMON] + [(G18, 'CONTROL_RECORD_SIZE'), (G18, 'CONTROL_RING_ENTRIES'),
+                                                             (M26, 'CONTROL_RECORD_SIZE')])
 SLOTS = [(M5, 'HW_REGISTER_MAP_SLOTS', '25'), (G18, 'HW_REGISTER_MAP_SLOTS', '25'),
          (G18, 'G18G_26A428_HW_REGISTER_MAP_SLOTS', '26'), (M26, 'COMMON26_HW_REGISTER_MAP_SLOTS', '26')]
 
@@ -75,8 +76,10 @@ def check(sources, shapes, sizes):
         equal('HW_REGISTER_MAP_ENTRY_SIZE', int(regs['entry'], 16))
         equal('STATUS_BLOCK_ONE_OFFSET', int(shapes['status_block_one'], 16))
         for build, gpu, size in objects:
-            need(const(src, 'MAIN_CONTROL_RING') == size['MAIN_CONFIG'] < const(src, 'MAIN_CONFIG_SIZE'),
-                 f'{path} MAIN_CONFIG_SIZE, MAIN_CONTROL_RING: the {build} {gpu} object is {size["MAIN_CONFIG"]:#x} bytes')
+            need(const(src, 'MAIN_CONTROL_RING') == size['MAIN_CONFIG'],
+                 f'{path} MAIN_CONTROL_RING: the {build} {gpu} main configuration ends at {size["MAIN_CONFIG"]:#x}')
+            need(const(src, 'MAIN_CONFIG_SIZE') > size['MAIN_CONFIG'],
+                 f'{path} MAIN_CONFIG_SIZE: the {build} {gpu} object is {size["MAIN_CONFIG"]:#x} bytes')
             need(const(src, 'STATUS_BLOCK_SIZE') >= size['STATUS_A'],
                  f'{path} STATUS_BLOCK_SIZE: the {build} {gpu} object is {size["STATUS_A"]:#x} bytes')
             need(gpu not in REGION_C_GPUS or const(src, 'REGION_C_SIZE') >= size['REGION_C'],

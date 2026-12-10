@@ -1,9 +1,9 @@
 {
  "kind": "gpu-initdata-shapes",
- "comment": "Shapes of the InitData channel table, channel ring state, register map, status block and device control ring that the macOS GPU driver builds in loops, the same in every build listed. channel_table: offset in the main configuration, bytes per entry, offsets in an entry of its 8-byte addresses (three ring state words, then the ring), and the first entry of the work, control, report and partial render channels. ring_state: the words a ring's three state addresses point to. register_map: offset in the hardware data, bytes per slot, [offset, size] of the fields of a slot, slots per build. status_block_one: the 4-byte word of each role's status block set to 1 at build time. control_ring_entries: records in the device control ring (its size is gpu-fw-facts.json's CONTROL_RING). Offsets, sizes and counts only.",
- "channel_table": {"offset": "0x20", "entry": "0x20", "words": ["0x0", "0x8", "0x10", "0x18"], "work": 0, "work_channels": 12, "control": 12, "reports": 13, "partial": 15},
+ "comment": "Shapes of the InitData channel table, channel ring state, register map, status block and device control ring that the macOS GPU driver builds in loops, the same in every build listed. channel_table: offset in the main configuration, bytes per entry, offsets in an entry of its 8-byte addresses (three ring state words, then the ring), the number of work channels, and the entries of the control and partial render channels. ring_state: the words a ring's three state addresses point to. register_map: offset in the hardware data, bytes per slot, slots per build. status_block_one: the 4-byte word of each role's status block set to 1 at build time. control_ring_entries: records in the device control ring (its size is gpu-fw-facts.json's CONTROL_RING). Offsets, sizes and counts only.",
+ "channel_table": {"offset": "0x20", "entry": "0x20", "words": ["0x0", "0x8", "0x10", "0x18"], "work_channels": 12, "control": 12, "partial": 15},
  "ring_state": ["0x0", "0x10", "0x20"],
- "register_map": {"offset": "0x640", "entry": "0x28", "fields": [["0x0", 8], ["0x8", 8], ["0x10", 4], ["0x14", 4], ["0x18", 8], ["0x20", 4]]},
+ "register_map": {"offset": "0x640", "entry": "0x28"},
  "status_block_one": "0x4",
  "control_ring_entries": 256,
  "builds": [

@@ -77,7 +77,7 @@ def main():
     errors, compared = chk.check(sources, shapes, sizes)
     print('\n'.join(errors))
     assert not errors, 'the InitData tables differ from the macOS driver'
-    assert compared >= 171, f'only {compared} facts compared'
+    assert compared >= 204, f'only {compared} facts compared'
     print(f'PASS: {len(chk.BINDINGS)} constants bound, {compared} facts compared')
     return 0
 
