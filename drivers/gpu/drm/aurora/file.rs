@@ -312,11 +312,9 @@ impl AuroraFile {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_RESOURCES);
         }
-        if reg
-            .compute_policy
-            .as_ref()
-            .is_some_and(crate::queue::render_plans_fit)
-        {
+        /* Every M5 takes render programs too, its render pools built to their plans (stock
+         * `M5_FEATURES`, g17/mod.rs:1332-1337). */
+        if reg.compute_policy.is_some() {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_RENDER_RESOURCES);
         }

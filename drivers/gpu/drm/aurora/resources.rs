@@ -741,14 +741,6 @@ impl M5Policy {
         })
     }
 
-    /// Whether a render pool of `pool_bytes` backs the smallest pool stock plans for a render
-    /// of priority class `priority` (that of empty programs): planned renders are taken only
-    /// then.
-    pub(crate) fn render_pool_backs(&self, pool_bytes: u64, priority: u8) -> bool {
-        self.plan_render(core::iter::empty(), priority)
-            .is_ok_and(|plan| plan.minimum_bytes <= pool_bytes)
-    }
-
     /// Plan a render of a queue of firmware priority class `priority` that runs `programs`
     /// (stock `M5Policy::plan` and `Programs::demands`): each stage's resource flags, and its
     /// thread-context cap, the stage's pressure over the resident kicks between 96 and 512;

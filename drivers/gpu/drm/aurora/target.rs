@@ -363,12 +363,14 @@ enum VaFrom {
     Targets,
     /// The M5 compute pools' arena (`Firmware::alloc_pool_va`).
     Pools,
+    /// The M5 render pools' arena (`Firmware::alloc_render_pool_va`).
+    RenderPools,
     /// The client VM's own window (`Vm::alloc_window_va`): the object is mapped there only.
     Window,
 }
 
-/// A grown records or TPC object (or an M5 compute pool grown for a plan, or a G17P tiler heap
-/// extension): a GEM BO mapped read-write at `gva` in the owning client's VM and, unless its VA is
+/// A grown records or TPC object (or an M5 compute pool grown for a plan, an M5 render pool, or a
+/// G17P tiler heap extension): a GEM BO mapped read-write at `gva` in the owning client's VM and, unless its VA is
 /// from that VM's window, in the firmware's lower table, and charged to the device memory budget.
 /// `bytes` is the GPU VA it spans. Its owner removes the client mapping, and gives back a VA from
 /// the client's window (`SksmTargets::discard`); dropping it then removes the lower-table mapping
@@ -420,6 +422,16 @@ impl GrownObj {
         Self::alloc(ddev, fw, vm, VaFrom::Pools, bytes, false, None)
     }
 
+    /// As `new_pool`, at VA from the M5 render-pool arena, for a render pool's backing.
+    pub(crate) fn new_render_pool(
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        fw: &Arc<Firmware>,
+        vm: &Vm,
+        bytes: u64,
+    ) -> Result<Self> {
+        Self::alloc(ddev, fw, vm, VaFrom::RenderPools, bytes, false, None)
+    }
+
     /// Allocate, charge and map an object of `bytes` (page aligned) at VA from `from`; with
     /// `blocks`, as blocks of `blk` bytes one every `stride` bytes of VA. On failure nothing stays
     /// mapped, reserved or charged.
@@ -467,6 +479,7 @@ impl GrownObj {
             VaFrom::Targets => fw.alloc_target_va(span, align)?,
             VaFrom::Pools => fw.alloc_pool_va(span)?,
             VaFrom::Window => vm.alloc_window_va(span)?,
+            VaFrom::RenderPools => fw.alloc_render_pool_va(span, align)?,
         };
         let obj = Self {
             fw: fw.clone(),
@@ -528,6 +541,10 @@ impl Drop for GrownObj {
             VaFrom::Pools => {
                 self.fw.unmap_lower_range(self.gva, self.bytes);
                 self.fw.free_pool_va(self.gva);
+            }
+            VaFrom::RenderPools => {
+                self.fw.unmap_lower_range(self.gva, self.bytes);
+                self.fw.free_render_pool_va(self.gva);
             }
             VaFrom::Window => {}
         }

@@ -1888,6 +1888,9 @@ pub(crate) struct Firmware {
     #[pin]
     /* M5: GPU VA of the compute pools grown for a plan (`target.rs`); a leaf lock. */
     m5_pool_arena: Mutex<VaArena>,
+    /// M5: the arena render pools take their VA from (`queue::M5_RENDER_POOL_ARENA`).
+    #[pin]
+    sksm_render_pool_arena: Mutex<VaArena>,
     #[pin]
     sksm_tvb_queue: SpinLockIrq<TvbGrowQueue>,
     #[pin]
@@ -2080,6 +2083,14 @@ impl Firmware {
                     M5_POOL_ARENA_START,
                     crate::vm::M5_CANONICAL_RESV_END,
                 )),
+                sksm_render_pool_arena <- new_mutex!(if spec.is_m5_family() {
+                    VaArena::new(
+                        crate::queue::M5_RENDER_POOL_ARENA.start,
+                        crate::queue::M5_RENDER_POOL_ARENA.end,
+                    )
+                } else {
+                    VaArena::new(0, 0)
+                }),
                 sksm_tvb_queue <- new_spinlock_irq!(TvbGrowQueue {
                     ring: [TvbGrowReq {
                         vm_slot: 0,
@@ -5994,6 +6005,22 @@ impl Firmware {
         }
     }
 
+    pub(crate) fn log_m5_render_pool_grown(&self, fs_qid: u32, asid: u32, blocks: usize, va: u64) {
+        if !self.raw_dev.is_null() {
+            // SAFETY: `raw_dev` is live for `Firmware` lifetime.
+            let dev: &kernel::device::Device =
+                unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+            dev_info!(
+                dev,
+                "M5 render pool fs_qid={} asid={} grown to {} blocks at {:#x}\n",
+                fs_qid,
+                asid,
+                blocks,
+                va,
+            );
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn log_sksm_quarantine(
         &self,
@@ -6897,6 +6924,17 @@ impl Firmware {
     /// Give back the M5 compute pools' arena range at `gva`.
     pub(crate) fn free_pool_va(&self, gva: u64) {
         self.m5_pool_arena.lock().free(gva);
+    }
+
+    /// Reserve `bytes` of GPU VA aligned to `align` in the M5 render-pool arena for a render
+    /// pool's backing (`ENOMEM` when no free range holds it).
+    pub(crate) fn alloc_render_pool_va(&self, bytes: u64, align: u64) -> Result<u64> {
+        self.sksm_render_pool_arena.lock().alloc(bytes, align)
+    }
+
+    /// Give back the render-pool arena range at `gva`.
+    pub(crate) fn free_render_pool_va(&self, gva: u64) {
+        self.sksm_render_pool_arena.lock().free(gva);
     }
 
     /// Bytes the grown-target arena spans.

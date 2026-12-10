@@ -2453,8 +2453,10 @@ mod tests {
         /* One Classic render pair's pool is what J773g measured pinned per pair (124,688 kB). */
         assert_eq!(vm::CLASSIC_RENDER_POOL_BYTES, 124_688 * 1024);
         /* The shmem each pooled SKSM graph charges is what idle J714s and J700 pinned per graph
-         * after a run (four compute and three render graphs, all clients gone). */
-        for (is_m5, compute_kib, render_kib) in [(true, 40_976, 92_528), (false, 23_616, 55_456)] {
+         * after a run (four compute and three render graphs, all clients gone). An M5 render
+         * graph no longer holds a pool (64 MiB of blocks, an 8 MiB directory and a 16 KiB block
+         * list, 73,744 KiB): its owners' pools are built to their plans and go with them. */
+        for (is_m5, compute_kib, render_kib) in [(true, 40_976, 18_784), (false, 23_616, 55_456)] {
             for qid in 32..64u32 {
                 assert_eq!(
                     queue::SksmComputeLayout::new(is_m5, qid).shmem_bytes(),
@@ -2758,26 +2760,20 @@ mod tests {
         for board in [&chip::M5_J714, &chip::M5_J716C] {
             let dir_entries = board.dir_entries() as usize;
             for is_render in [true, false] {
-                /* Render pair 2's USC pool in its 128 MiB slot, or compute QID 32's. */
+                /* A render pool built to an empty render's plan (18 blocks, 72 MiB on the M5
+                 * Pro and 144 MiB on the M5 Max; `test_m5_render_plan`) at the start of the
+                 * render-pool arena, or compute QID 32's. */
                 let (gva, slot) = if is_render {
-                    (0x12_0000_0000 + 2 * 0x0800_0000, 131)
+                    (queue::M5_RENDER_POOL_ARENA.start, 131)
                 } else {
                     (0x84_0000_0000, 32)
                 };
-                let lay = if is_render {
-                    queue::SksmPoolLayout::m5_render(board, gva)
+                let blocks = if is_render {
+                    18
                 } else {
-                    queue::SksmPoolLayout::m5_with_blocks(
-                        board,
-                        false,
-                        gva,
-                        resources::DEFAULT_POOL_BLOCKS,
-                    )
+                    resources::DEFAULT_POOL_BLOCKS
                 };
-                if is_render {
-                    assert!(lay.total <= 0x0800_0000);
-                    assert_eq!(lay.blocks * lay.blk_bytes, cmd::SKSM_M5_RENDER_POOL_BYTES);
-                }
+                let lay = queue::SksmPoolLayout::m5_with_blocks(board, is_render, gva, blocks);
                 assert_eq!(lay.blk_bytes, board.block_bytes());
                 /* The block list starts on a page of its own, as stock's directory rounds. */
                 assert_eq!((dir_entries * 8) % chip::PAGE_SIZE, 0);
@@ -2851,14 +2847,14 @@ mod tests {
                 assert!(u_ctrl[0x7c..] == c_ctrl[0x7c..]);
             }
         }
-        /* The probed board's render pools are the ones `create` and the owner change use. */
-        let gva = 0x12_0000_0000u64;
-        let new = queue::SksmPoolLayout::new(true, true, gva);
-        let board = queue::SksmPoolLayout::m5_render(chip::m5_board(), gva);
-        assert_eq!((new.blocks, new.blk_bytes), (board.blocks, board.blk_bytes));
-        assert_eq!(
-            (new.table_bytes, new.total),
-            (board.table_bytes, board.total)
+        /* An M5 render graph has no pool of its own: its owners' renders get theirs. */
+        let lay = queue::SksmRenderLayout::new(true, 2);
+        assert_eq!(lay.range(queue::RendObj::Pool), (0, 0));
+        assert_ne!(
+            queue::SksmRenderLayout::new(false, 2)
+                .range(queue::RendObj::Pool)
+                .1,
+            0
         );
     }
 
@@ -4802,8 +4798,9 @@ mod tests {
     /// Render plans follow stock's arithmetic (`M5Policy::plan`, `render_demand.rs`,
     /// `pool_budget.rs`). The numbers are from a separate transcription of stock's code: an
     /// empty render on the M5 Pro already takes 0x54b and a cap of 122 per stage, and a pool
-    /// of 44 MiB at least and 72 MiB ideally; the M5 Max needs 88 MiB at least, more than an M5
-    /// render graph's pool, so it takes no plan.
+    /// of 44 MiB at least and 72 MiB ideally; the M5 Max needs 88 MiB at least and 144 MiB
+    /// ideally. Each render pool is built to its plan's ideal in the render-pool arena, which
+    /// holds any pool of the M5 Pro's inventory but not the M5 Max's whole one.
     #[test]
     fn test_m5_render_plan() {
         use resources::{RenderProgram, StagePlan, TileStorage};
@@ -4815,14 +4812,20 @@ mod tests {
         };
         assert_eq!(empty.stages, [stage(0x54b, 122), stage(0x54b, 122)]);
         assert_eq!((empty.minimum_bytes, empty.ideal_bytes), (mib(44), mib(72)));
-        assert!(queue::render_plans_fit(&j714s_policy()));
+        let pool = |board, blocks| resources::PoolGeometry::g17s(board, blocks).unwrap();
+        assert!(queue::m5_render_pool_fits(&pool(&chip::M5_J714, 18)).is_ok());
+        assert!(queue::m5_render_pool_fits(&pool(&chip::M5_J714, 1024)).is_ok());
         let max = resources::M5Policy::new(&chip::M5_J716C, &[0x3ff; 4], 10).unwrap();
         let max_empty = max.plan_render(core::iter::empty(), 2).unwrap();
         assert_eq!(
             (max_empty.minimum_bytes, max_empty.ideal_bytes),
             (mib(88), mib(144))
         );
-        assert!(!queue::render_plans_fit(&max));
+        assert!(queue::m5_render_pool_fits(&pool(&chip::M5_J716C, 18)).is_ok());
+        assert_eq!(
+            queue::m5_render_pool_fits(&pool(&chip::M5_J716C, 1024)),
+            Err(ENOMEM)
+        );
 
         let vertex = |primary_bytes, secondary_bytes| {
             Ok(RenderProgram::Vertex(resources::FragmentStorage {

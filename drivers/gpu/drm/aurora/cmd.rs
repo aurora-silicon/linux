@@ -2058,10 +2058,6 @@ pub(crate) fn encode_classic_fs_v26(
 pub(crate) const SKSM_TA_QOS_CLASS: u8 = 0x0c;
 pub(crate) const SKSM_FS_QOS_CLASS: u8 = 0x18;
 pub(crate) const SKSM_G17P_RENDER_BLOCKS: usize = 44;
-/// Bytes of the USC pool blocks of an M5 render graph: 16 of the M5 Pro's 4 MiB blocks. A board
-/// with larger blocks (`M5Board::render_pool`) holds the same bytes in fewer, so the pool and its
-/// directory stay inside the graph's 128 MiB slot.
-pub(crate) const SKSM_M5_RENDER_POOL_BYTES: usize = 16 * 0x40_0000;
 pub(crate) const SKSM_PB_SCENES: usize = 0x50;
 pub(crate) const SKSM_PB_FIRST_SCENE: usize = 1;
 
