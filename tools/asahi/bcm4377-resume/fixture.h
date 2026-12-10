@@ -106,6 +106,7 @@ static int bcm4377_destroy_transfer_ring(struct bcm4377_data *b,struct ring *r) 
 static int bcm4377_destroy_completion_ring(struct bcm4377_data *b,struct ring *r) { r->enabled=false;return close_error; }
 static int bcm4377_hci_set_bdaddr(struct hci_dev *h,const bdaddr_t *a) { addr_count++;if(addr_error)return addr_error;h->bdaddr=*a;return 0; }
 static int locked_resets;
+static bool rfkill_on_reset_failure;
 static int bcm4377_pci_reset(struct bcm4377_data *b)
 {
 	reset_count++;
@@ -115,8 +116,11 @@ static int bcm4377_pci_reset(struct bcm4377_data *b)
 		pthread_barrier_wait(&active_started);
 		pthread_barrier_wait(&active_release);
 	}
-	if (reset_error)
+	if (reset_error) {
+		if (rfkill_on_reset_failure)
+			b->hdev->flags |= HCI_RFKILLED;
 		return reset_error;
+	}
 	b->needs_reset = false;
 	return 0;
 }

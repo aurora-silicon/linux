@@ -40,7 +40,14 @@ int main(int argc,char **argv) {
  case 0: resume_cycle(&dev);recover(&b);assert(reset_count==1&&cal_count==1&&ptb_count==1&&addr_count==1&&!bacmp(&h.bdaddr,&own)&&(h.flags&HCI_UP)&&!b.cal_needed);break;
  case 1: timeout_during_resume=true;resume_cycle(&dev);deliver_work(&b);run_request(&h);assert(reset_count==1);break;
  case 2: resume_cycle(&dev);recover(&b);recover(&b);assert(reset_count==1);break;
- case 3: resume_cycle(&dev);reset_error=-EIO;recover(&b);recover(&b);assert(reset_count==1&&!(h.flags&HCI_UP)&&b.needs_reset);break;
+	case 3:
+		resume_cycle(&dev);
+		reset_error = -EIO;
+		recover(&b);
+		recover(&b);
+		assert(reset_count == 1 && rebind_count == 1);
+		assert(!(h.flags & HCI_UP) && b.needs_reset);
+		break;
  case 4: resume_cycle(&dev);cal_failures=1;recover(&b);recover(&b);assert(reset_count==1&&cal_count==1&&b.cal_needed&&!(h.flags&HCI_UP));break;
  case 5: resume_cycle(&dev);addr_error=-EIO;recover(&b);assert(reset_count==1&&b.cal_loaded&&b.cal_needed&&!(h.flags&HCI_UP));break;
 	case 6:
@@ -340,9 +347,31 @@ int main(int argc,char **argv) {
 		assert(hci_resumes == 1 && quiesces == 2 && b.quiesced && !warnings);
 		assert(!b.needs_reset && !b.reset_with_pci_lock && (h.flags & HCI_UP));
 		break;
+	case 63:
+		resume_cycle(&dev);
+		reset_error = -EIO;
+		rfkill_on_reset_failure = true;
+		recover(&b);
+		assert(reset_count == 1 && !(h.flags & HCI_UP));
+		break;
+	case 64:
+		resume_cycle(&dev);
+		/* Suspend invalidates the epoch before waiting for the failed reset. */
+		reset_error = -EIO;
+		bcm4377_hci_timeout(&h);
+		deliver_work(&b);
+		active_callback_pause = active_running = true;
+		pthread_barrier_init(&active_started, NULL, 2);
+		pthread_barrier_init(&active_release, NULL, 2);
+		pthread_create(&active_thread, NULL, active_callback, &h);
+		pthread_barrier_wait(&active_started);
+		assert(!bcm4377_suspend(&dev));
+		assert(reset_count == 1 && !active_running && b.resume_blocked);
+		break;
  default:abort();
  }
-	if (control == 6 || control == 44 || control == 45 ||
+	if ((control >= 3 && control <= 6) || control == 32 ||
+	    control == 44 || control == 45 ||
 	    (control >= 48 && control <= 50) || control == 57)
 		assert(rebind_count == 1);
 	else
