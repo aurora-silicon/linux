@@ -89,6 +89,8 @@ extern "C" {
         flags: c_uint,
     ) -> *mut FwMemHandle;
     fn aurora_shim_mem_add_chunk(handle: *mut FwMemHandle, order: c_uint) -> c_int;
+    #[cfg(CONFIG_KUNIT = "y")]
+    fn aurora_shim_mem_chunk_gfp_bits(order: c_uint, account: bool) -> c_uint;
     fn aurora_shim_mem_finish(
         handle: *mut FwMemHandle,
         pages_out: *mut u64,
@@ -715,6 +717,16 @@ impl Drop for PinnedPages {
     fn drop(&mut self) {
         fw_free(self.handle);
     }
+}
+
+/// The allocation flags of a chunk of 2^`order` pages that matter to the KUnit cases
+/// (`aurora_shim_mem_chunk_gfp_bits`): direct reclaim, kswapd reclaim, zeroing, accounting and
+/// no retries, in that order.
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) fn mem_chunk_gfp(order: u32, account: bool) -> [bool; 5] {
+    // SAFETY: a pure function of its arguments.
+    let bits = unsafe { aurora_shim_mem_chunk_gfp_bits(order, account) };
+    [0, 1, 2, 3, 4].map(|i| bits & (1 << i) != 0)
 }
 
 /// Objects of `mem_alloc` not yet freed (`fw_free`).

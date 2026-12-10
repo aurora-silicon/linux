@@ -5390,6 +5390,30 @@ mod tests {
         assert_eq!(tries, 1);
     }
 
+    /// A chunk larger than a page never enters direct reclaim or retries: it may only wake
+    /// kswapd, so a chunk the free lists cannot give fails at once and the object falls back to
+    /// smaller ones. A single page is a GFP_KERNEL allocation, which may reclaim. Every chunk is
+    /// zeroed and charged only when the object is accounted.
+    #[test]
+    fn test_mem_chunk_no_direct_reclaim() {
+        for account in [false, true] {
+            let [direct, kswapd, zero, charged, noretry] = shim::mem_chunk_gfp(0, account);
+            assert!(direct);
+            assert!(kswapd);
+            assert!(zero);
+            assert_eq!(charged, account);
+            assert!(!noretry);
+            for order in 1..=shim::MEM_CHUNK_MAX_ORDER {
+                let [direct, kswapd, zero, charged, noretry] = shim::mem_chunk_gfp(order, account);
+                assert!(!direct);
+                assert!(kswapd);
+                assert!(zero);
+                assert_eq!(charged, account);
+                assert!(noretry);
+            }
+        }
+    }
+
     /// Chunked, accounted pinned pages are zeroed when they are handed out, also right after a
     /// dirtied object of the same size went back, and every object is freed once.
     #[test]

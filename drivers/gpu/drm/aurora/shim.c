@@ -90,6 +90,7 @@ void aurora_shim_dma_free(struct device *dev, size_t size, void *cpu, u64 dma);
 bool aurora_shim_cond_resched_or_fatal(void);
 void *aurora_shim_mem_new(struct device *dev, size_t nr_pages,
 			  unsigned int flags);
+unsigned int aurora_shim_mem_chunk_gfp_bits(unsigned int order, bool account);
 int aurora_shim_mem_add_chunk(void *handle, unsigned int order);
 int aurora_shim_mem_finish(void *handle, u64 *pages_out, size_t max_pages,
 			   void **cpu_out);
@@ -674,15 +675,53 @@ void *aurora_shim_mem_new(struct device *dev, size_t nr_pages,
 }
 
 /*
- * Add one chunk of 2^@order zeroed pages after those already added. A chunk
- * larger than a page is tried as the TTM pool tries one (ttm_pool.c
- * ttm_pool_alloc_page): no emergency reserves, no retries, no warning, so the
- * caller falls back to a smaller order at once: -ENOMEM.
+ * The allocation flags of a chunk of 2^@order pages, always zeroed and, with
+ * @account, charged to the active memory cgroup. A single page is a GFP_KERNEL
+ * allocation, which may reclaim. A larger chunk never reclaims or compacts in
+ * the caller: no direct reclaim, no retries, no emergency reserves, no warning,
+ * only a wake of kswapd, so a chunk the free lists cannot give at once fails
+ * fast and the caller falls back to a smaller order, down to single pages.
+ * That is stricter than the TTM pool (ttm_pool.c ttm_pool_alloc_page), which
+ * keeps direct reclaim on higher orders unless the device names a beneficial
+ * order: on J700 a pool's 1 MiB chunks spent most of a 3 ms graph build in
+ * direct reclaim into zram and compaction, with 6.4 GB available.
+ */
+static gfp_t aurora_shim_mem_chunk_gfp(unsigned int order, bool account)
+{
+	gfp_t gfp = GFP_KERNEL | __GFP_ZERO;
+
+	if (account)
+		gfp |= __GFP_ACCOUNT;
+	if (order)
+		gfp = (gfp & ~__GFP_DIRECT_RECLAIM) | __GFP_NORETRY |
+		      __GFP_NOWARN | __GFP_NOMEMALLOC;
+	return gfp;
+}
+
+/*
+ * Which flags of interest aurora_shim_mem_chunk_gfp() gives, for the KUnit
+ * cases: bit 0 direct reclaim, 1 kswapd reclaim, 2 zeroing, 3 accounting,
+ * 4 no retries.
+ */
+unsigned int aurora_shim_mem_chunk_gfp_bits(unsigned int order, bool account)
+{
+	gfp_t gfp = aurora_shim_mem_chunk_gfp(order, account);
+
+	return !!(gfp & __GFP_DIRECT_RECLAIM) |
+	       !!(gfp & __GFP_KSWAPD_RECLAIM) << 1 |
+	       !!(gfp & __GFP_ZERO) << 2 |
+	       !!(gfp & __GFP_ACCOUNT) << 3 |
+	       !!(gfp & __GFP_NORETRY) << 4;
+}
+
+/*
+ * Add one chunk of 2^@order zeroed pages after those already added, with the
+ * flags of aurora_shim_mem_chunk_gfp(): a chunk larger than a page that the
+ * free lists cannot give at once fails with -ENOMEM.
  */
 int aurora_shim_mem_add_chunk(void *handle, unsigned int order)
 {
 	struct aurora_fw_mem *m = handle;
-	gfp_t gfp = GFP_KERNEL | __GFP_ZERO;
 	struct page *page;
 	dma_addr_t dma;
 	size_t i, n;
@@ -692,11 +731,9 @@ int aurora_shim_mem_add_chunk(void *handle, unsigned int order)
 	n = (size_t)1 << order;
 	if (n > m->nr_pages - m->filled)
 		return -EINVAL;
-	if (m->flags & AURORA_MEM_ACCOUNT)
-		gfp |= __GFP_ACCOUNT;
-	if (order)
-		gfp |= __GFP_NOMEMALLOC | __GFP_NORETRY | __GFP_NOWARN;
-	page = alloc_pages(gfp, order);
+	page = alloc_pages(aurora_shim_mem_chunk_gfp(order,
+						      m->flags & AURORA_MEM_ACCOUNT),
+			   order);
 	if (!page)
 		return -ENOMEM;
 	if (m->flags & AURORA_MEM_WC)
