@@ -7835,6 +7835,7 @@ impl Queue {
                         let sk_room = room.as_mut().ok_or(ENODEV)?;
                         let is_m5 = sr.is_m5;
                         let g17d = is_m5 && crate::chip::m5_board().g17d_forms;
+                        let common26 = is_m5 && crate::chip::m5_board().common26;
                         let SksmPolicy {
                             prio,
                             policy,
@@ -8126,7 +8127,7 @@ impl Queue {
                                 resources::RENDER_DEFAULT_STAGES
                             },
                             g17d,
-                            common26: is_m5 && crate::chip::m5_board().common26,
+                            common26,
                             mesh_class: if cmd.has_resources {
                                 cmd.render_plan.mesh_class
                             } else {
@@ -8285,6 +8286,20 @@ impl Queue {
                                 fs_deps_len += 1;
                             }
                         }
+                        /* The common 26A428 interface's TA and fragment dependencies all take the
+                         * completion class (1), as macOS 27.0's own J813/J815 kicks do (stock
+                         * g17/queue/render.rs:1432-1441). That class holds a kick until the kick it
+                         * names has completed (stock `COMPLETION_DEPENDENCY`,
+                         * g17/fw/m5/compute.rs:32-33), so a dependent render's tiling kick still
+                         * waits for the fragment kick it names to finish. */
+                        if common26 {
+                            for dep in Iterator::chain(
+                                ta_deps[..ta_deps_len].iter_mut(),
+                                fs_deps[..fs_deps_len].iter_mut(),
+                            ) {
+                                dep.2 = 1;
+                            }
+                        }
 
                         if !is_m5 {
                             /* Exact G17P HAL200 sequence:
@@ -8322,6 +8337,7 @@ impl Queue {
                                     qos_slot,
                                     fs_rce,
                                     false,
+                                    false,
                                     None,
                                 );
                             }
@@ -8351,6 +8367,7 @@ impl Queue {
                                     sr.ta_qva,
                                     qos_slot,
                                     ta_rce,
+                                    false,
                                     false,
                                     None,
                                 );
@@ -8470,6 +8487,7 @@ impl Queue {
                                     qos_slot,
                                     ta_rce,
                                     g17d,
+                                    common26,
                                     None,
                                 );
                                 let fs_ke = core::slice::from_raw_parts_mut(
@@ -8491,6 +8509,7 @@ impl Queue {
                                     qos_slot,
                                     fs_rce,
                                     g17d,
+                                    common26,
                                     ancestor,
                                 );
                                 publish_sksm_work_node_wc(

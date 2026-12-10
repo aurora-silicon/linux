@@ -2539,6 +2539,7 @@ pub(crate) fn encode_sksm_render_kick_entry(
     qos_slot: u32,
     reg_ckpts: [Option<(u64, u8)>; 4],
     g17d: bool,
+    common26: bool,
     ancestor: Option<u64>,
 ) {
     dst[..0x200].fill(0);
@@ -2566,8 +2567,11 @@ pub(crate) fn encode_sksm_render_kick_entry(
         0x028 + (dep_count as usize) * 8,
         parent_ts | (u64::from(qid) << 40),
     );
+    /* The fragment encoder's own class is 3; with the common 26A428 interface the self-parent
+     * takes the completion class, as every dependency does there (stock
+     * g17/queue/render.rs:1432-1441). */
     if is_m5 {
-        let ptype: u64 = if is_frag { 3 } else { 1 };
+        let ptype: u64 = if is_frag && !common26 { 3 } else { 1 };
         dep_types |= ptype << (dep_count * 2);
     }
     dep_count += 1;

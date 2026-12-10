@@ -1323,6 +1323,7 @@ mod tests {
             0,
             [Some((0x60, 89)), None, None, None],
             false,
+            false,
             None,
         );
         /* M5 TA implicit parent on kick #1 must be class 1 (completion), never 3; event_mask=0 */
@@ -1351,6 +1352,7 @@ mod tests {
             0,
             [Some((0x60, 89)), None, None, None],
             false,
+            false,
             None,
         );
         let ta_dep2 = u64::from_le_bytes([
@@ -1377,6 +1379,7 @@ mod tests {
                 Some((0xee0, 24)),
                 Some((0x1600, 12)),
             ],
+            false,
             false,
             Some(4),
         );
@@ -1406,6 +1409,7 @@ mod tests {
             0,
             [None, None, None, None],
             true,
+            false,
             Some(4),
         );
         assert_eq!(rd64(&ke, 0x180), 1 | (3 << 2) | (1 << 4));
@@ -1427,6 +1431,7 @@ mod tests {
             0,
             [None, None, None, None],
             true,
+            false,
             None,
         );
         assert_eq!(rd64(&ke, 0x140), 1 << 62);
@@ -7362,12 +7367,52 @@ mod tests {
         ok!(ta.resize(0x1000, 0, GFP_KERNEL));
         let mut fs: KVVec<u8> = ok!(KVVec::with_capacity(0x3000, GFP_KERNEL));
         ok!(fs.resize(0x3000, 0, GFP_KERNEL));
-        cmd::encode_sksm_render_m5(&mut ta, &mut fs, &args);
-        let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
-        for &byte in Iterator::chain(ok!(ta.get(..0x9a0)).iter(), ok!(fs.get(..0x2240))) {
-            digest = (digest ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        let (ta_rce, fs_rce) = cmd::encode_sksm_render_m5(&mut ta, &mut fs, &args);
+        let fnv = |parts: [&[u8]; 2]| {
+            let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+            for &byte in Iterator::chain(parts[0].iter(), parts[1]) {
+                digest = (digest ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+            }
+            digest
+        };
+        assert_eq!(
+            fnv([ok!(ta.get(..0x9a0)), ok!(fs.get(..0x2240))]),
+            0x5db4_fdf7_6b73_75ab
+        );
+        /* Its kicks, every dependency in the completion class, the fragment self-parent too
+         * (stock `KickEntry::new`, g17/queue/render.rs:1432-1441). */
+        let deps = [[(35u32, 0x1234u64, 1u64)], [(0, kick_ts, 1)]];
+        let mut kicks = [[0u8; 0x200]; 2];
+        for (stage, (ke, deps)) in kicks.iter_mut().zip(&deps).enumerate() {
+            let frag = stage == 1;
+            cmd::encode_sksm_render_kick_entry(
+                ke,
+                true,
+                frag,
+                u32::from(frag),
+                2,
+                kick_ts,
+                kick_ts - 1,
+                deps,
+                if frag {
+                    0xffff_fe00_2a00_4000
+                } else {
+                    0xffff_fe00_2a00_0000
+                },
+                if frag { 0x10_0a00_4000 } else { 0x10_0a00_0000 },
+                if frag {
+                    0xffff_fe00_2b00_0080
+                } else {
+                    0xffff_fe00_2b00_0000
+                },
+                0,
+                if frag { fs_rce } else { ta_rce },
+                false,
+                true,
+                None,
+            );
         }
-        assert_eq!(digest, 0x5db4_fdf7_6b73_75ab);
+        assert_eq!(fnv([&kicks[0], &kicks[1]]), 0x1216_1381_110a_0cb2);
     }
 
     /// The common 26A428 GPU's pools are stock's, byte for byte: each digest is that of stock's own
