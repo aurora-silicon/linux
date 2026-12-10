@@ -16925,6 +16925,13 @@ static void dcp_hib_ext27_close(struct apple_dcp *dcp)
  * the boot loader leaves it). Nothing is powered up here: a restart onto a
  * powered-down processor gives up, with its pipes left down.
  */
+/* Fields of a PMGR power-state word. */
+#define DCP_PS_AUTO_ENABLE	BIT(28)
+#define DCP_PS_BUSY		BIT(11)
+#define DCP_PS_ACTUAL		GENMASK(7, 4)
+#define DCP_PS_TARGET		GENMASK(3, 0)
+#define DCP_PS_ACTIVE		0xf
+
 static int dcp_hib_ext27_powered(struct apple_dcp *dcp)
 {
 	const struct dcp_s2r_layout *l = dcp_s2r_layout(dcp);
@@ -16938,9 +16945,10 @@ static int dcp_hib_ext27_powered(struct apple_dcp *dcp)
 	dcp_s2r_unmap_power(dcp, ps, pwrgate, pmc);
 	if (ret)
 		return ret;
-	if (!(val & BIT(11)) &&
-	    (FIELD_GET(GENMASK(7, 4), val) == 0xf ||
-	     ((val & BIT(28)) && FIELD_GET(GENMASK(3, 0), val) == 0xf)))
+	if (!(val & DCP_PS_BUSY) &&
+	    (FIELD_GET(DCP_PS_ACTUAL, val) == DCP_PS_ACTIVE ||
+	     ((val & DCP_PS_AUTO_ENABLE) &&
+	      FIELD_GET(DCP_PS_TARGET, val) == DCP_PS_ACTIVE)))
 		return 0;
 	dev_info(dcp->dev,
 		 "hibernation restore: processor powered down by the loading kernel (%#x), not restarted\n",

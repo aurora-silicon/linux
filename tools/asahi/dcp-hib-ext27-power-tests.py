@@ -109,7 +109,10 @@ def main():
     src = DCP.read_text()
     body = function(src, 'dcp_hib_ext27_powered')
     if args.mutation == 'always-on':
-        body = body.replace('\tif (ret)\n\t\treturn ret;\n\tif (', '\tif (ret)\n\t\treturn ret;\n\tif (1 || (', 1).replace('0xf)))\n\t\treturn 0;', '0xf))))\n\t\treturn 0;', 1)
+        body = body.replace('\tif (ret)\n\t\treturn ret;\n\tif (', '\tif (ret)\n\t\treturn ret;\n\tif (1 || (', 1).replace('DCP_PS_ACTIVE)))\n\t\treturn 0;', 'DCP_PS_ACTIVE))))\n\t\treturn 0;', 1)
+    # The power-word field names the function uses, as dcp.c defines them.
+    fields = ''.join(m.group(0) + '\n' for m in re.finditer(
+        r'^#define DCP_PS_(AUTO_ENABLE|BUSY|ACTUAL|TARGET|ACTIVE)\b.*$', src, re.M))
 
     work = function(src, 'dcp_hib_restore_work')
     gate_at = work.find('dcp_hib_ext27_powered(dcp)')
@@ -120,7 +123,7 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix='dcp-ext27-pwr-') as d:
         c, exe = Path(d) / 't.c', Path(d) / 't'
-        c.write_text(PRELUDE + body + MAIN)
+        c.write_text(PRELUDE + fields + body + MAIN)
         subprocess.run([args.cc, '-std=gnu11', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
                         '-Wno-unused-parameter', '-fsanitize=address,undefined',
                         '-fno-sanitize-recover=all', str(c), '-o', str(exe)], check=True)
