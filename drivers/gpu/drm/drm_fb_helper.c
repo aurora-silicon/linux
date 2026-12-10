@@ -708,14 +708,21 @@ void drm_fb_helper_set_suspend_unlocked(struct drm_fb_helper *fb_helper,
 			return;
 
 		/*
-		 * Cancel pending damage work. During GPU reset, VBlank
-		 * interrupts are disabled and drm_fb_helper_fb_dirty()
-		 * would wait for VBlank timeout otherwise.
+		 * Mark the fbdev suspended before cancelling the damage
+		 * work. Damage queued after the cancel would otherwise
+		 * start a blit that nothing waits for, still writing to
+		 * the device's memory as the device suspends. The worker
+		 * checks the state before it blits, and cancel_work_sync()
+		 * waits for a blit that is already running. Cancelling
+		 * also keeps drm_fb_helper_fb_dirty() from waiting for a
+		 * VBlank timeout during a GPU reset, when VBlank interrupts
+		 * are disabled.
 		 */
-		cancel_work_sync(&fb_helper->damage_work);
-
 		console_lock();
-
+		drm_fb_helper_set_suspend(fb_helper, suspend);
+		console_unlock();
+		cancel_work_sync(&fb_helper->damage_work);
+		return;
 	} else {
 		if (fb_helper->info->state == FBINFO_STATE_RUNNING)
 			return;
