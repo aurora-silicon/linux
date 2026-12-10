@@ -5174,6 +5174,17 @@ bool dcp_v14_7_is_internal(struct platform_device *pdev)
 }
 
 /*
+ * A native 14.7 external pipe has no board record, so the colour matrix is never
+ * sent on it (dcp_v14_ctm_locked()), and it scans out 8-bit RGB in the
+ * catalog's SDR color mode only: the requested colorimetry is not sent
+ * either, and dcp_crtc_check_hdr() refuses PQ.
+ */
+bool dcp_v14_7_is_external(struct platform_device *pdev)
+{
+	return dcp_is_v14_7_external(platform_get_drvdata(pdev));
+}
+
+/*
  * GAMMA_LUT entries, 0 where the driver cannot program the gamma table.
  *
  * Desktop 26.x composes the LUT through the firmware's own table (see

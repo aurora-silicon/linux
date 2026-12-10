@@ -2436,10 +2436,13 @@ static int apple_connector_create(struct drm_device *drm,
 	ret = drm_connector_attach_vrr_capable_property(&connector->base);
 	if (ret)
 		goto err_cleanup;
-	ret = apple_connector_attach_hdr(&connector->base, dcp_panel_edr(dcp),
-					 dcp_ext_color_props_supported(dcp));
-	if (ret)
-		goto err_cleanup;
+	/* As apple_typec_port_rgb8_only(): no output contract on an RGB8 pipe. */
+	if (!dcp_v14_7_is_external(dcp)) {
+		ret = apple_connector_attach_hdr(&connector->base, dcp_panel_edr(dcp),
+						 dcp_ext_color_props_supported(dcp));
+		if (ret)
+			goto err_cleanup;
+	}
 	if (dcp_pdev_scaling_supported(dcp)) {
 		ret = apple_connector_attach_scaling_mode(&connector->base);
 		if (ret)
@@ -2613,14 +2616,20 @@ static int apple_probe_per_dcp(struct device *dev,
 		return ret;
 
 	drm_crtc_helper_add(&crtc->base, &apple_crtc_helper_funcs);
-	/* The M4 panel takes a colour matrix and no gamma table. */
+	/*
+	 * The M4 panel takes a colour matrix and no gamma table. A native 14.7
+	 * external pipe never sends a colour matrix: offering CTM there would
+	 * accept night light and show nothing, where the compositor could have
+	 * applied it itself.
+	 */
 	if (iomfb_is_m4(dcp_data)) {
 		if (iomfb_m4_has_ctm(dcp_data))
 			drm_crtc_enable_color_mgmt(&crtc->base, 0, true, 0);
 	} else {
 		unsigned int gamma_size = dcp_gamma_lut_size(dcp);
 
-		drm_crtc_enable_color_mgmt(&crtc->base, 0, true, gamma_size);
+		drm_crtc_enable_color_mgmt(&crtc->base, 0,
+					   !dcp_v14_7_is_external(dcp), gamma_size);
 		if (gamma_size)
 			drm_mode_crtc_set_gamma_size(&crtc->base, gamma_size);
 	}
@@ -2658,9 +2667,11 @@ static int apple_probe_per_dcp(struct device *dev,
 }
 
 /*
- * A native26 pipeline scans out XRGB8888 only (see apple_plane_init()), so a
- * Type-C connector any of whose pipelines is native26 offers no BT.2020/PQ
- * output contract. Every other pipeline has a 10-bit primary.
+ * A native26 pipeline scans out XRGB8888 only (see apple_plane_init()), and
+ * a 14.7 external pipe scans out 8-bit RGB in its SDR color mode only (see
+ * dcp_v14_7_is_external()), so a Type-C connector any of whose pipelines is
+ * either offers no BT.2020/PQ output contract. Every other pipeline has a
+ * 10-bit primary.
  */
 VISIBLE_IF_KUNIT bool apple_typec_port_rgb8_only(struct platform_device **dcp,
 						 int num_dcp,
@@ -2677,7 +2688,7 @@ VISIBLE_IF_KUNIT bool apple_typec_port_rgb8_only(struct platform_device **dcp,
 		if (!dcp_typec_port_has_candidate(port_idx, dcp[i]))
 			continue;
 		d = platform_get_drvdata(dcp[i]);
-		if (d && dcp_is_ext26(d))
+		if (d && (dcp_is_ext26(d) || dcp_v14_7_is_external(dcp[i])))
 			return true;
 	}
 	return false;
@@ -2830,9 +2841,10 @@ static int apple_probe_typec_ports(struct drm_device *drm,
 		if (ret)
 			return ret;
 		/*
-		 * A native26 route scans out 8-bit RGB only: do not advertise
-		 * the BT.2020/PQ output contract on it. The sink EDID remains
-		 * intact; its capabilities are not the pipeline's.
+		 * A native26 or 14.7 external route scans out 8-bit RGB only:
+		 * do not advertise the BT.2020/PQ output contract on it. The
+		 * sink EDID remains intact; its capabilities are not the
+		 * pipeline's.
 		 */
 		if (!apple_typec_port_rgb8_only(dcp, num_dcp, pipeline, port_idx)) {
 			bool color_props = apple_typec_port_color_props(dcp, num_dcp,
