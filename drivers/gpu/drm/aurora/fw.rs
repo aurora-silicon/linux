@@ -4585,6 +4585,9 @@ impl Firmware {
                 if waited_ms >= 12_000 {
                     return Err(ETIMEDOUT);
                 }
+                if shim::cond_resched_or_fatal() {
+                    return Err(EINTR);
+                }
                 fsleep(Delta::from_millis(1));
                 waited_ms += 1;
             }
@@ -4680,6 +4683,10 @@ impl Firmware {
                 if pub_wait_us >= max_pub_wait_us {
                     return Err(ETIMEDOUT);
                 }
+                /* A killed client leaves at once, as from the fence waits (interruptible). */
+                if shim::cond_resched_or_fatal() {
+                    return Err(EINTR);
+                }
                 fsleep(Delta::from_micros(50));
                 pub_wait_us = pub_wait_us.saturating_add(50);
             }
@@ -4733,6 +4740,10 @@ impl Firmware {
             } else if peer_pub {
                 if pub_wait_us >= max_pub_wait_us {
                     return Err(ETIMEDOUT);
+                }
+                /* A killed client leaves at once, as from the fence waits (interruptible). */
+                if shim::cond_resched_or_fatal() {
+                    return Err(EINTR);
                 }
                 fsleep(Delta::from_micros(50));
                 pub_wait_us = pub_wait_us.saturating_add(50);
