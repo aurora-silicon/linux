@@ -646,6 +646,32 @@ pub(crate) const fn install_slice_ns(waited_ns: u64, limit_ns: u64) -> u64 {
     }
 }
 
+/// What a command whose M5 pool must grow, or be made, does (`pool_wait`).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PoolWait<F> {
+    /// The backlog worker, with nothing to wait for: grow now.
+    Grow,
+    /// A KICK: the command, and the rest of the KICK, go to the backlog worker, which grows.
+    KeepForWorker,
+    /// The worker: wait for this, the newest kick of the channel or pair, to retire first.
+    Retire(F),
+}
+
+/// What a command whose pool must grow does: a KICK keeps it for the backlog worker, which waits
+/// for `retire`, the newest kick still using the pool, if any, then grows it, as stock grows its
+/// pools on its publication worker (g17/runtime.rs:2262-2268).
+pub(crate) fn pool_wait<F>(from_kick: bool, retire: Option<F>) -> PoolWait<F> {
+    match (from_kick, retire) {
+        (true, _) => PoolWait::KeepForWorker,
+        (false, Some(f)) => PoolWait::Retire(f),
+        (false, None) => PoolWait::Grow,
+    }
+}
+
+/// How long the backlog worker waits for firmware to drain a graph whose M5 pool it replaces,
+/// as the poll that waited for it did (10 000 tries 50 us apart): ETIMEDOUT then.
+pub(crate) const POOL_DRAIN_LIMIT_NS: u64 = 500_000_000;
+
 /// What a wait for firmware to free something left (`Queue::await_fw`).
 enum Awaited<T> {
     /// Taken: the command goes on.
@@ -1808,6 +1834,9 @@ pub(crate) struct SksmComputeGraph {
     wn_since: Option<u64>,
     /// Since when (ns) a command has waited for room on a full work ring (`Queue::await_fw`).
     room_since: Option<u64>,
+    /// Since when (ns) a command has waited for firmware to drain the graph before its M5 pool
+    /// is replaced (`POOL_DRAIN_LIMIT_NS`).
+    grow_since: Option<u64>,
     m5_installed: bool,
     /// The item producer an M5 install was published up to, the reset generation it was
     /// published in and when (ns, `shim::timer_ns`), until firmware consumed it
@@ -2953,6 +2982,7 @@ impl SksmComputeGraph {
             wn_next: 0x40,
             wn_since: None,
             room_since: None,
+            grow_since: None,
             m5_installed: false,
             m5_install_end: None,
             consume_since: None,
@@ -3096,16 +3126,9 @@ impl SksmComputeGraph {
         if SksmPoolLayout::m5_with_blocks(board, false, 0, geometry.blocks).total != bytes {
             return Err(EINVAL);
         }
-        let mut polls = 0u32;
-        while !self.is_drained() {
-            if !self.fw.is_healthy() {
-                return Err(EIO);
-            }
-            if polls >= 10_000 {
-                return Err(ETIMEDOUT);
-            }
-            fsleep(Delta::from_micros(50));
-            polls += 1;
+        /* The caller waited for firmware to drain the graph (`Queue::await_fw`). */
+        if !self.is_drained() {
+            return Err(EAGAIN);
         }
         let obj = GrownObj::new_pool(ddev, &self.fw, vm, bytes as u64)?;
         let gva = obj.gva;
@@ -3306,6 +3329,9 @@ pub(crate) struct SksmRenderGraph {
     wn_since: Option<u64>,
     /// Since when (ns) a command has waited for room on a full work ring (`Queue::await_fw`).
     room_since: Option<u64>,
+    /// Since when (ns) a command has waited for firmware to drain the graph before its M5 pool
+    /// is replaced (`POOL_DRAIN_LIMIT_NS`).
+    grow_since: Option<u64>,
     /// The graph's firmware object ID, the predecessor of each of its renders' IDs
     /// (`cmd::render_object_ids`).
     obj_pred: u32,
@@ -3589,18 +3615,10 @@ impl SksmRenderGraph {
             return Ok(());
         }
         m5_render_pool_fits(geometry)?;
-        if self.plan_pool_used {
-            let mut polls = 0u32;
-            while !self.is_drained() {
-                if !self.fw.is_healthy() {
-                    return Err(EIO);
-                }
-                if polls >= 10_000 {
-                    return Err(ETIMEDOUT);
-                }
-                fsleep(Delta::from_micros(50));
-                polls += 1;
-            }
+        /* The caller waited for firmware to drain a pair whose pool renders used
+         * (`Queue::await_fw`). */
+        if self.plan_pool_used && !self.is_drained() {
+            return Err(EAGAIN);
         }
         let bytes = geometry.backing_bytes()? as u64;
         let obj = GrownObj::new_render_pool(ddev, &self.fw, vm, bytes)?;
@@ -4423,6 +4441,7 @@ impl SksmRenderGraph {
                 wn_next: 0x40,
                 wn_since: None,
                 room_since: None,
+                grow_since: None,
                 obj_pred,
                 cluster_affinity: 0,
                 m5_installed: false,
@@ -5340,45 +5359,6 @@ impl Queue {
         } else {
             base
         }
-    }
-
-    /// Wait, bounded like every wait on the queue's own work, until `slot` (of QID `qid`) has
-    /// nothing in flight, for a pool its commands use to be replaced (`what` names the wait in a
-    /// timeout's log).
-    fn wait_slot_idle(&self, slot: &StampSlot, qid: u32, what: &str, wait_ms: u32) -> Result {
-        while slot.in_flight() > 0 {
-            if !self.fw.is_healthy() {
-                return Err(EIO);
-            }
-            let Some(cf) = slot.latest_pending() else {
-                break;
-            };
-            // SAFETY: `cf.raw()` is a live referenced `struct dma_fence`.
-            let ret = unsafe {
-                bindings::dma_fence_wait_timeout(
-                    cf.raw(),
-                    true,
-                    bindings::__msecs_to_jiffies(wait_ms) as isize,
-                )
-            };
-            if ret <= 0 {
-                if ret == 0 {
-                    self.fw.log_kick_timeout(
-                        what,
-                        qid,
-                        self.vm.asid(),
-                        slot.in_flight() as u32,
-                        wait_ms,
-                    );
-                }
-                return Err(if ret < 0 {
-                    Error::from_errno(ret as i32)
-                } else {
-                    ETIMEDOUT
-                });
-            }
-        }
-        Ok(())
     }
 
     /// The pool an M5 render needs: its plan's ideal, or without a plan the ideal of a render
@@ -6491,33 +6471,40 @@ impl Queue {
                     }
 
                     /* A compute plan larger than this channel's M5 pool replaces the pool's
-                     * backing, so every compute kick of the channel must retire first (stock
-                     * `begin_growth` waits for an idle queue; each channel has a pool of its own,
-                     * stock's sibling pools taking the plan's size, g17/runtime.rs:2262-2268).
-                     * Wait here, before the kick gate, like every other host wait. */
-                    if is_compute && cmd.has_resources {
+                     * backing, so every compute kick of the channel must retire first, and an M5
+                     * render whose plan its pair's pool does not hold makes a new one, replacing
+                     * a used one once its renders retired. Stock grows and makes pools on its
+                     * publication worker (`begin_growth` waits for an idle queue, each channel
+                     * with a pool of its own, g17/runtime.rs:2262-2268; render pools,
+                     * g17/runtime/render/pools.rs). A KICK keeps the command, and the rest of the
+                     * KICK, for the backlog worker; the worker requeues it behind the newest
+                     * kick to retire (`pool_wait`) with the queue's lock released, then grows. */
+                    let pool_retire = if is_compute && cmd.has_resources {
                         let held = g.comp_graph(comp_ch).map_or(0, |sc| sc.pool_blocks());
-                        if held < cmd.compute_plan.geometry.blocks {
-                            self.wait_slot_idle(
-                                &comp_slot,
-                                comp_qid,
-                                "m5_comp_pool_grow",
-                                wait_ms,
-                            )?;
-                        }
+                        (held < cmd.compute_plan.geometry.blocks)
+                            .then(|| comp_slot.latest_pending())
                     } else if !is_compute && self.spec.is_m5_family() {
-                        /* An M5 render whose plan needs more than the pool its pair's renders
-                         * used replaces that pool once they retired, as a compute pool grows. */
                         let need = self.m5_render_need(cmd)?;
                         let sr = g.render_graph(rend_pair)?;
-                        if sr.plan_pool_used && !sr.plan_pool_holds(&need) {
-                            let fs_qid = sr.fs_qid;
-                            self.wait_slot_idle(
-                                &rend_slot,
-                                fs_qid,
-                                "m5_render_pool_grow",
-                                wait_ms,
-                            )?;
+                        (!sr.plan_pool_holds(&need)).then(|| {
+                            sr.plan_pool_used
+                                .then(|| rend_slot.latest_pending())
+                                .flatten()
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(retire) = pool_retire {
+                        match pool_wait(ring_prod.is_some(), retire) {
+                            PoolWait::Grow => {}
+                            PoolWait::KeepForWorker => {
+                                blocked = Some((ci, tmp_cons, None));
+                                return Err(EAGAIN);
+                            }
+                            PoolWait::Retire(f) => {
+                                blocked = Some((ci, tmp_cons, Some(f)));
+                                return Err(EAGAIN);
+                            }
                         }
                     }
 
@@ -6654,8 +6641,23 @@ impl Queue {
                                 )?);
                             }
                             let sc: &mut SksmComputeGraph = g.comp_graph(comp_ch)?;
-                            if cmd.has_resources {
-                                /* Size the M5 pool for this packet's plan before its fence exists. */
+                            if cmd.has_resources
+                                && sc.pool_blocks() < cmd.compute_plan.geometry.blocks
+                            {
+                                /* Size the M5 pool for this packet's plan before its fence exists,
+                                 * once firmware drained the graph (`POOL_DRAIN_LIMIT_NS`). */
+                                let (drained, since) = self.await_fw(
+                                    || Ok(sc.is_drained().then_some(())),
+                                    sc.grow_since,
+                                    ring_prod.is_some(),
+                                    POOL_DRAIN_LIMIT_NS,
+                                    || ETIMEDOUT,
+                                );
+                                sc.grow_since = since;
+                                if let Awaited::Pending(next_pass) = drained? {
+                                    blocked = Some((ci, tmp_cons, next_pass));
+                                    return Err(EAGAIN);
+                                }
                                 sc.grow_m5_pool(ddev, &self.vm, &cmd.compute_plan.geometry)?;
                             }
                             if sc.last_reset_gen != prep_rgen {
@@ -6744,12 +6746,24 @@ impl Queue {
                                 sr.aux_fb_dirty = [true; SKSM_RENDER_SLOTS_MAX];
                             }
                             if sr.is_m5 {
-                                /* The pool this render's plan needs, before its fence exists. */
-                                sr.ensure_m5_render_pool(
-                                    ddev,
-                                    &self.vm,
-                                    &self.m5_render_need(cmd)?,
-                                )?;
+                                /* The pool this render's plan needs, before its fence exists; a
+                                 * used one replaced once firmware drained the pair. */
+                                let need = self.m5_render_need(cmd)?;
+                                if !sr.plan_pool_holds(&need) && sr.plan_pool_used {
+                                    let (drained, since) = self.await_fw(
+                                        || Ok(sr.is_drained().then_some(())),
+                                        sr.grow_since,
+                                        ring_prod.is_some(),
+                                        POOL_DRAIN_LIMIT_NS,
+                                        || ETIMEDOUT,
+                                    );
+                                    sr.grow_since = since;
+                                    if let Awaited::Pending(next_pass) = drained? {
+                                        blocked = Some((ci, tmp_cons, next_pass));
+                                        return Err(EAGAIN);
+                                    }
+                                }
+                                sr.ensure_m5_render_pool(ddev, &self.vm, &need)?;
                             }
                             match self.install_m5_render(
                                 sr,

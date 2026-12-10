@@ -4349,6 +4349,27 @@ mod tests {
         assert_eq!(slice(B - 1_000, B), 1_000);
     }
 
+    /// M5: a command whose compute or render pool must grow, or be made, is kept for the backlog
+    /// worker, which waits for the newest kick still using the pool to retire, then for firmware
+    /// to drain it, and grows it, as stock grows and makes pools on its publication worker
+    /// (g17/runtime.rs:2262-2268). The drain's bound stays half a second.
+    #[test]
+    fn test_m5_pool_growth_on_worker() {
+        use queue::{
+            consume_wait as wait, pool_wait, ConsumeWait as W, PoolWait, POOL_DRAIN_LIMIT_NS as B,
+        };
+        /* A KICK never grows a pool, nor waits for one. */
+        assert_eq!(pool_wait(true, Some(1u32)), PoolWait::KeepForWorker);
+        assert_eq!(pool_wait(true, None::<u32>), PoolWait::KeepForWorker);
+        /* The worker waits for the pool's newest kick to retire, then grows. */
+        assert_eq!(pool_wait(false, Some(1u32)), PoolWait::Retire(1));
+        assert_eq!(pool_wait(false, None::<u32>), PoolWait::Grow);
+        /* Firmware's drain: waited for up to the old poll's 10 000 tries 50 us apart. */
+        assert_eq!(B, 10_000 * 50_000);
+        assert_eq!(wait(false, false, B - 1, B), W::RetryLater);
+        assert_eq!(wait(false, false, B, B), W::TimedOut);
+    }
+
     /// The backlog worker builds a queue's graphs without holding its lock: a second KICK during
     /// a build takes the lock at once, as stock's submit never waits for its publication worker
     /// (g17/runtime.rs:4838-4896). What was built is put in place under the lock, or handed back
