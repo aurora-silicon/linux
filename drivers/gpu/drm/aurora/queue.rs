@@ -952,9 +952,9 @@ pub(crate) struct SksmComputeGraph {
     submitted: u64,
     wn_next: u32,
     m5_installed: bool,
-    /// The item producer an M5 install was published up to, until firmware consumed it
-    /// (`Queue::install_m5_compute`, `Queue::install_m5_render`).
-    m5_install_end: Option<u32>,
+    /// The item producer an M5 install was published up to, and the reset generation it was
+    /// published in, until firmware consumed it (`Queue::install_m5_compute`).
+    m5_install_end: Option<(u32, u64)>,
     /// Whether the next kick names this QID's previous kick as its parent.
     kick_parent: KickParent,
     kill_cookie: u64,
@@ -1932,9 +1932,9 @@ pub(crate) struct SksmRenderGraph {
     submitted: u64,
     wn_next: u32,
     m5_installed: bool,
-    /// The item producer an M5 install was published up to, until firmware consumed it
-    /// (`Queue::install_m5_compute`, `Queue::install_m5_render`).
-    m5_install_end: Option<(u32, u32)>,
+    /// The TA and FS item producers an M5 install was published up to, and the reset generation
+    /// it was published in, until firmware consumed it (`Queue::install_m5_render`).
+    m5_install_end: Option<((u32, u32), u64)>,
     aux_fb_dirty: [bool; SKSM_RENDER_SLOTS],
     kill_cookie: u64,
     quarantine_rgen: u64,
@@ -3275,7 +3275,12 @@ impl Queue {
     ) -> Result<bool> {
         let prio = SKSM_COMPUTE_PRIORITY;
         loop {
-            if let Some(end) = sc.m5_install_end {
+            /* An install a recovery has passed since is not waited for: the recovery dropped
+             * the queue's unconsumed items, and `needs_reconfig` publishes it again. */
+            if sc.m5_install_end.is_some_and(|(_, at)| at != rgen) {
+                sc.m5_install_end = None;
+            }
+            if let Some((end, _)) = sc.m5_install_end {
                 let mut done = false;
                 for _ in 0..wait_ms {
                     if sc.read_item_done() == end {
@@ -3362,7 +3367,7 @@ impl Queue {
                 "M5 compute install doorbell refused",
             );
             sc.needs_reconfig = false;
-            sc.m5_install_end = Some(sc.item_prod);
+            sc.m5_install_end = Some((sc.item_prod, rgen));
         }
     }
 
@@ -3371,7 +3376,11 @@ impl Queue {
     fn install_m5_render(&self, sr: &mut SksmRenderGraph, rgen: u64, wait_ms: u32) -> Result<bool> {
         let prio: u8 = 2;
         loop {
-            if let Some(end) = sr.m5_install_end {
+            /* As in `install_m5_compute`: not an install from before a recovery. */
+            if sr.m5_install_end.is_some_and(|(_, at)| at != rgen) {
+                sr.m5_install_end = None;
+            }
+            if let Some((end, _)) = sr.m5_install_end {
                 let mut done = false;
                 for _ in 0..wait_ms {
                     if sr.read_pair_done() == end {
@@ -3489,7 +3498,7 @@ impl Queue {
                 "M5 render install doorbell refused",
             );
             sr.needs_reconfig = false;
-            sr.m5_install_end = Some((sr.ta_item_prod, sr.fs_item_prod));
+            sr.m5_install_end = Some(((sr.ta_item_prod, sr.fs_item_prod), rgen));
         }
     }
 
