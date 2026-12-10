@@ -1861,6 +1861,8 @@ pub(crate) struct SksmComputeGraph {
     fl_state: FwObj,
     /// The USC pool, `None` once the idle shrink freed it.
     bulk: Option<SksmComputeBulk>,
+    /// Whether `bind_vm` scrubs the pool before the next VM maps it.
+    bulk_scrub: BulkScrub,
     pool_gva: u64,
     pool_bytes: usize,
     /// M5: the pool a plan grew the queue to, in place of the default pool above.
@@ -2191,6 +2193,41 @@ impl KickParent {
     /// descriptor were zeroed.
     pub(crate) fn clear(&mut self) {
         self.previous = false;
+    }
+}
+
+/// What a pooled SKSM graph's bulk may hold, for the scrub that keeps one VM's data from the
+/// next (`bind_vm`): a compute pool's blocks hold its work's stack and scratch memory, and its
+/// tables are client-writable. The default, a bulk a VM may have written, is scrubbed.
+#[derive(Copy, Clone, Default)]
+pub(crate) struct BulkScrub {
+    state: BulkState,
+}
+
+#[derive(Copy, Clone, Default)]
+enum BulkState {
+    /// A VM mapped it, so its work may have written it.
+    #[default]
+    Dirty,
+    /// Fresh from its allocation (`restore_bulk`): zero BOs, seeded pool tables, and no VM
+    /// mapped it since.
+    Fresh,
+}
+
+impl BulkScrub {
+    /// The idle shrink's bulk came back fresh (`restore_bulk`).
+    pub(crate) fn fresh(&mut self) {
+        self.state = BulkState::Fresh;
+    }
+
+    /// A VM maps the bulk (`create`, `bind_vm`): its work can write it from then on.
+    pub(crate) fn mapped(&mut self) {
+        self.state = BulkState::Dirty;
+    }
+
+    /// Whether the next VM may map the bulk as it is, with no scrub first.
+    pub(crate) const fn usable(&self) -> bool {
+        matches!(self.state, BulkState::Fresh)
     }
 }
 
@@ -2654,6 +2691,8 @@ impl SksmComputeGraph {
             self.free_bulk();
             return Err(e);
         }
+        /* Fresh from `create_internal_bo` and seeded: `bind_vm` maps it without a scrub. */
+        self.bulk_scrub.fresh();
         self.fw.sync_and_tlbi_fw();
         shim::dsb_sy();
         Ok(())
@@ -2690,10 +2729,11 @@ impl SksmComputeGraph {
         settled || cur_rgen > self.quarantine_rgen
     }
 
-    /// Return every page this graph maps into a client VM to its freshly created state: zero
-    /// the data pages and rewrite the pool page tables, which the previous owner could write.
-    /// Fails without changing ownership if a BO cannot be mapped for the scrub.
-    fn scrub_client_pages(&self) -> Result {
+    /// Return the pool to its freshly created state: zero its blocks and rewrite its page
+    /// tables, which the previous owner could write (the blocks hold its work's stack and
+    /// scratch memory). Fails without changing ownership if the BO cannot be mapped for the
+    /// scrub.
+    fn scrub_pool(&self) -> Result {
         let pool_bo = &self.bulk.as_ref().ok_or(EINVAL)?.pool_bo;
         let pool = SksmPoolLayout::new(self.is_m5, false, self.pool_gva);
         scrub_bo_range(
@@ -2701,7 +2741,11 @@ impl SksmComputeGraph {
             pool.table_bytes,
             self.pool_bytes.saturating_sub(pool.table_bytes),
         )?;
-        pool.reseed_tables(pool_bo)?;
+        pool.reseed_tables(pool_bo)
+    }
+
+    /// Return every other page this graph maps into a client VM to its freshly created state.
+    fn scrub_client_state(&self) {
         zero_fw_obj(&self.preempt);
         zero_fw_obj(&self.usage);
         zero_fw_obj(&self.operand);
@@ -2714,15 +2758,20 @@ impl SksmComputeGraph {
             zero_fw_obj(&self.descriptors);
         }
         shim::dsb_sy();
-        Ok(())
     }
 
     fn bind_vm(&mut self, bound_dev: &Device<Bound>, vm: &Vm) -> Result {
         if self.mapped_vm_id == vm.id {
             return Ok(());
         }
-        /* Nothing the previous owner could read or write may reach the next one. */
-        self.scrub_client_pages()?;
+        /* Nothing the previous owner could read or write may reach the next one. A pool no VM
+         * mapped since it was zeroed holds nothing of anyone's and goes to the next VM as it
+         * is: the idle shrink's bulk, fresh from `restore_bulk`. */
+        if !self.bulk_scrub.usable() {
+            self.scrub_pool()?;
+        }
+        self.scrub_client_state();
+        self.bulk_scrub.mapped();
         if !self.is_m5 {
             self.kick_parent.clear();
         }
@@ -3013,6 +3062,8 @@ impl SksmComputeGraph {
             fl_ctrl,
             fl_state,
             bulk: Some(bulk),
+            /* Mapped into `vm` below. */
+            bulk_scrub: BulkScrub::default(),
             pool_gva,
             pool_bytes: pool.total,
             grown_pool: None,

@@ -4524,6 +4524,27 @@ mod tests {
         }
     }
 
+    /// SKSM compute: a pooled graph's pool is scrubbed before a VM maps it only when a VM may
+    /// have written it since it was zeroed. The bulk the idle shrink freed comes back fresh
+    /// (`restore_bulk`: zero blocks, seeded tables) and goes to its next VM without the scrub,
+    /// which rewrote zeroes over its 21 MiB of blocks on G17P; once a VM mapped it, the next
+    /// owner's bind scrubs it, as before.
+    #[test]
+    fn test_sksm_pool_scrub_after_restore() {
+        let mut p = queue::BulkScrub::default();
+        /* Created: mapped into its VM at once. */
+        p.mapped();
+        assert!(!p.usable());
+        /* Returned and shrunk, then restored: bound without a scrub, then mapped. */
+        p.fresh();
+        assert!(p.usable());
+        p.mapped();
+        /* Its next owner scrubs it. */
+        assert!(!p.usable());
+        /* A graph whose bulk was never restored keeps the scrub. */
+        assert!(!queue::BulkScrub::default().usable());
+    }
+
     /// The backlog worker builds a queue's graphs without holding its lock: a second KICK during
     /// a build takes the lock at once, as stock's submit never waits for its publication worker
     /// (g17/runtime.rs:4838-4896). What was built is put in place under the lock, or handed back
