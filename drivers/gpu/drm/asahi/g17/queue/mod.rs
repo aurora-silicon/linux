@@ -164,6 +164,8 @@ struct Pending {
     order: Order,
     destinations: Option<Destinations>,
     footprint: Option<Arc<super::hazard::Footprint>>,
+    /// A compute command's claim, taken before its SUBMIT provisions its backing.
+    claim: Option<super::context::ComputeClaim>,
 }
 
 /// Up to [`MAX_COMMANDS_PER_SUBMISSION`] commands. Keeping each entry behind
@@ -304,13 +306,10 @@ impl<B: Backend> Queue<B> {
         };
         self.prune_frontier(index);
         self.prune_frontier(other);
-        // Claimed before the SUBMIT provisions this command's compute backing, so nothing it was
-        // given back for it is freed before the command is dropped.
-        let claim = (engine == Engine::Compute)
-            .then(|| super::context::ComputeClaim::new(&self.context));
-        if engine == Engine::Compute {
-            let command = entry.command.as_ref().ok_or(EIO)?;
-            self.ensure_compute(command)?;
+        // Taken, and the backing provisioned, before the first command was queued (`submit`).
+        let claim = entry.claim.take();
+        if (engine == Engine::Compute) != claim.is_some() {
+            return Err(EIO);
         }
         // Only convert inputs when no independent host-prefix wait could keep
         // the retained source bookkeeping queued behind an external signal.
@@ -690,6 +689,7 @@ impl<B: Backend> Queue<B> {
                     order,
                     destinations: Some(destinations),
                     footprint,
+                    claim: None,
                 },
                 GFP_KERNEL_ACCOUNT,
             )?;
@@ -823,6 +823,16 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
             }
             for (publishers, room) in self.publishers.iter_mut().zip(room) {
                 publishers.reserve(room)?;
+            }
+            // Every compute command's backing is provisioned before any command is queued, each
+            // under its claim, so nothing given back for it is freed before the command is
+            // dropped. Provisioning can wait interruptibly and be refused (ENOMEM, ENOSPC): with
+            // nothing queued yet, the outputs stay untouched and the ioctl can be called again.
+            for entry in pending.iter_mut() {
+                if let Some(command @ Validated::Compute { .. }) = &entry.command {
+                    entry.claim = Some(super::context::ComputeClaim::new(&self.context));
+                    self.ensure_compute(command)?;
+                }
             }
             let mut guards = guards.drain_all();
             let mut work_states = KVec::new();

@@ -13,7 +13,9 @@ allocated without one, and binding them to the QID only stores:
 
 A compute SUBMIT allocates them (`Backend::provision_compute`): the pool pages
 and ring charged to the client, the kit as device memory. Its claim is taken
-before, and the command is queued only after. Publication only takes from the
+before, and every compute command of the SUBMIT is provisioned before its first
+command is queued (compiled: a refused or interrupted provision after a render
+command leaves nothing queued and no claim held). Publication only takes from the
 owner's spares, and what a queue gives back returns to its owner:
 
 - the publication paths (`shared_compute`, `build_compute`, `install_fresh`,
@@ -28,7 +30,7 @@ owner's spares, and what a queue gives back returns to its owner:
   exactly once.
 
 --mutation allocating-bind / allocating-graph / publication-allocates /
-claim-after-provision / free-returned / bind-other-owner / kit-needs-qid /
+claim-after-provision / provision-in-enqueue / free-returned / bind-other-owner / kit-needs-qid /
 keep-idle / return-before-unmap / submit-no-reclaim / reclaim-unbounded inject a fault and
 must be caught.
 """
@@ -81,12 +83,18 @@ def sources(mutation):
             '        let Some((pages, ring)) = firmware.queues.take_set(self.owner, required) else {', 1)
     elif mutation == 'claim-after-provision':
         files['queue/mod.rs'] = files['queue/mod.rs'].replace(
-            '            .then(|| super::context::ComputeClaim::new(&self.context));\n'
-            '        if engine == Engine::Compute {\n            let command = entry.command.as_ref().ok_or(EIO)?;\n'
-            '            self.ensure_compute(command)?;\n        }',
-            '            .then(|| ());\n        if engine == Engine::Compute {\n'
-            '            let command = entry.command.as_ref().ok_or(EIO)?;\n            self.ensure_compute(command)?;\n'
-            '        }\n        let claim = claim.map(|()| super::context::ComputeClaim::new(&self.context));', 1)
+            '                    entry.claim = Some(super::context::ComputeClaim::new(&self.context));\n'
+            '                    self.ensure_compute(command)?;\n',
+            '                    self.ensure_compute(command)?;\n'
+            '                    entry.claim = Some(super::context::ComputeClaim::new(&self.context));\n', 1)
+    elif mutation == 'provision-in-enqueue':
+        # Back to provisioning each command as it is queued, after earlier commands are.
+        files['queue/mod.rs'] = files['queue/mod.rs'].replace(
+            '                    self.ensure_compute(command)?;\n', '', 1).replace(
+            '        if (engine == Engine::Compute) != claim.is_some() {\n            return Err(EIO);\n        }\n',
+            '        if (engine == Engine::Compute) != claim.is_some() {\n            return Err(EIO);\n        }\n'
+            '        if let Some(command @ Validated::Compute { .. }) = &entry.command {\n'
+            '            self.ensure_compute(command)?;\n        }\n', 1)
     elif mutation == 'free-returned':
         files['runtime.rs'] = files['runtime.rs'].replace(
             '                keep_backing(&self.reserves, &mut vacated);\n', '', 1)
@@ -176,9 +184,13 @@ def structure(files):
             'super::freelist::Pages::for_compute(&charged, required, client)',
             'compute::DescriptorRing::new(&charged, &objects)',
             'crate::memacct::device_memory(|| compute::Kit::new(', 'firmware.queues.stock('),
-        'the claim precedes the SUBMIT provision, and the command is queued after it': ordered(
-            item(files['queue/mod.rs'], '    fn enqueue('), 'super::context::ComputeClaim::new(&self.context)',
-            'self.ensure_compute(command)?;', 'Packet::new(', 'claim,', '.enqueue(packet'),
+        'every compute command is provisioned before the first command is queued': ordered(
+            item(files['queue/mod.rs'], '    fn submit('), 'for entry in pending.iter_mut() {',
+            'self.ensure_compute(command)?;', 'self.enqueue(')
+            and 'ensure_compute' not in item(files['queue/mod.rs'], '    fn enqueue('),
+        'a queued compute command carries the claim taken before its provision': ordered(
+            item(files['queue/mod.rs'], '    fn enqueue('), 'let claim = entry.claim.take();',
+            'Packet::new(', 'claim,', '.enqueue(packet'),
         'given-back pools go to their owner': 'keep_backing(&self.reserves, &mut vacated);' in item(runtime, 'pub(super) fn observe_pool_releases('),
         'recycled rings go to their owner': 'keep_backing(&self.queues.reserves, &mut vacated);' in item(runtime, 'pub(in crate::g17) fn service_compute_pools('),
         # Resetting may allocate, and the pages may still be mapped where they map again.
@@ -491,8 +503,84 @@ fn main() {
     return []
 
 
+def provision_pass(files):
+    """Runs the production SUBMIT provisioning pass over a render command and two compute commands."""
+    submit = item(files['queue/mod.rs'], '    fn submit(')
+    start = submit.find('            for entry in pending.iter_mut() {\n                if let Some(command @ Validated::Compute')
+    if start < 0:
+        return ['FAIL line 0: queue/mod.rs: submit has no compute provisioning pass']
+    block = item(submit[start:], 'for entry in pending.iter_mut() {')
+    source = r'''
+#![allow(dead_code)]
+use std::{cell::{Cell, RefCell}, collections::VecDeque, sync::Arc};
+type Result<T = ()> = std::result::Result<T, i32>;
+const ENOSPC: i32 = -28; const ERESTARTSYS: i32 = -512;
+pub struct Context { claims: Cell<usize> }
+mod context {
+    use super::*;
+    pub struct ComputeClaim(Arc<Context>);
+    impl ComputeClaim {
+        pub fn new(context: &Arc<Context>) -> Self { context.claims.set(context.claims.get() + 1); Self(context.clone()) }
+    }
+    impl Drop for ComputeClaim { fn drop(&mut self) { self.0.claims.set(self.0.claims.get() - 1); } }
+}
+mod queue {
+    use super::*;
+    pub enum Validated { Render, Compute { id: usize } }
+    pub struct Pending { pub command: Option<Validated>, pub claim: Option<super::context::ComputeClaim> }
+    pub struct Queue { pub context: Arc<Context>, pub tries: RefCell<VecDeque<Result>>, pub held: RefCell<Vec<usize>> }
+    impl Queue {
+        fn ensure_compute(&self, _: &Validated) -> Result {
+            self.held.borrow_mut().push(self.context.claims.get());
+            self.tries.borrow_mut().pop_front().unwrap()
+        }
+        pub fn provision(&self, pending: &mut Vec<Pending>) -> Result {
+            ''' + block + r'''
+            Ok(())
+        }
+    }
+}
+use queue::*;
+fn run(tries: &[Result]) -> (Result, Vec<usize>, usize) {
+    let context = Arc::new(Context { claims: Cell::new(0) });
+    let queue = Queue { context: context.clone(), tries: RefCell::new(tries.iter().copied().collect()),
+        held: RefCell::new(Vec::new()) };
+    let mut pending: Vec<Pending> = [Validated::Render, Validated::Compute { id: 1 }, Validated::Compute { id: 2 }]
+        .into_iter().map(|command| Pending { command: Some(command), claim: None }).collect();
+    let result = queue.provision(&mut pending);
+    if result.is_ok() {
+        assert!(pending[0].claim.is_none(), "a render command takes no compute claim");
+        assert!(pending[1].claim.is_some() && pending[2].claim.is_some(), "every compute command carries its claim");
+    }
+    drop(pending);
+    let held = queue.held.borrow().clone();
+    (result, held, context.claims.get())
+}
+fn main() {
+    assert_eq!(run(&[Ok(()), Ok(())]), (Ok(()), vec![1, 2], 0), "each compute command is provisioned under its claim");
+    assert_eq!(run(&[Ok(()), Err(ENOSPC)]), (Err(ENOSPC), vec![1, 2], 0),
+        "a refused second provision fails the pass with every claim released");
+    assert_eq!(run(&[Err(ERESTARTSYS)]), (Err(ERESTARTSYS), vec![1], 0),
+        "an interrupted provision fails the pass with every claim released");
+    println!("PASS SUBMIT provisioning pass: render, then compute: every compute command is provisioned under its claim before any is queued, and a refused or interrupted provision releases every claim");
+}
+'''
+    with tempfile.TemporaryDirectory(prefix='g17-provision-pass-') as tmp:
+        path = Path(tmp) / 'pass.rs'
+        path.write_text(source)
+        build = subprocess.run([os.environ.get('RUSTC', 'rustc'), '--edition=2021', '-Awarnings', str(path),
+                                '-o', str(path.with_suffix(''))], capture_output=True, text=True)
+        if build.returncode != 0:
+            return [f'FAIL line 0: compiled provisioning pass does not build:\n{build.stderr}']
+        run = subprocess.run([str(path.with_suffix(''))], capture_output=True, text=True, timeout=30)
+        if run.returncode != 0:
+            return [f'FAIL line 0: compiled provisioning pass: {run.stderr.strip()}']
+        print(run.stdout.strip())
+    return []
+
+
 def check(files):
-    failures = structure(files) + compiled(files) + provision_loop(files)
+    failures = structure(files) + compiled(files) + provision_loop(files) + provision_pass(files)
     for name, signature, why in BINDS:
         text = files[name]
         if signature not in text:
@@ -511,7 +599,7 @@ def check(files):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--mutation', choices=['allocating-bind', 'allocating-graph', 'publication-allocates',
-                                               'claim-after-provision', 'free-returned', 'bind-other-owner',
+                                               'claim-after-provision', 'provision-in-enqueue', 'free-returned', 'bind-other-owner',
                                                'kit-needs-qid', 'keep-idle', 'return-before-unmap',
                                                'submit-no-reclaim', 'reclaim-unbounded', 'kit-kept-bound',
                                                'kit-dropped-for-sibling', 'kit-freed-without-queue'])
