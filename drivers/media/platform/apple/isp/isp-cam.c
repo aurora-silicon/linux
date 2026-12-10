@@ -1518,6 +1518,7 @@ static int isp_ch_configure_face_detection(struct apple_isp *isp, u32 ch)
 
 	isp->face_detection = false;
 	if (isp->hw->fw_abi != ISP_FW_ABI_H17 || !isp_ane_mlvnr_usable(isp) ||
+	    isp_stream_is_desk(isp) ||
 	    !isp->face_detect || !v4l2_ctrl_g_ctrl(isp->face_detect))
 		return 0;
 
@@ -1544,7 +1545,8 @@ static int isp_ch_configure_mlvnr(struct apple_isp *isp, u32 ch, bool enable)
 		return isp_cmd_ch_sharpness_set(isp, ch, ISP_DEFAULT_SHARPNESS);
 	}
 	err = isp_cmd_apple_ch_mlvnr_mode_config_set(isp, ch, 2, 0, 0,
-						     isp->frame_rate, 0);
+						     isp_get_stream_frame_rate(isp),
+						     0);
 	if (err)
 		return err;
 	return isp_cmd_ch_sharpness_set(isp, ch, ISP_MLVNR_SHARPNESS);

@@ -1552,16 +1552,26 @@ static void isp_test_mlvnr_config_switch(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.mode, 2);
 	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.enter_gain, 0);
 	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.exit_gain, 0);
+	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.enter_fps, 30);
 	KUNIT_EXPECT_EQ(test, cap.sharpness_calls, 1);
 	KUNIT_EXPECT_EQ(test, cap.last_sharpness.strength, ISP_MLVNR_SHARPNESS);
+
+	/* Desk View passes its own frame rate to MLVNR rather than main's. */
+	isp->has_desk_view = true;
+	isp->desk_frame_rate = 25;
+	isp->active_vbq = &isp->desk_vbq;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_mlvnr(isp, 0, true), 0);
+	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.enter_fps, 25);
+	isp->active_vbq = NULL;
+	isp->has_desk_view = false;
 
 	/* After an endpoint failure, keep binned config and restore sharpness. */
 	isp->ane_failed = true;
 	KUNIT_EXPECT_FALSE(test, isp_resolve_mlvnr_preset(isp, &binned, &active));
 	KUNIT_EXPECT_EQ(test, active.index, 8);
 	KUNIT_EXPECT_EQ(test, isp_ch_configure_mlvnr(isp, 0, false), 0);
-	KUNIT_EXPECT_EQ(test, cap.mlvnr_calls, 1);
-	KUNIT_EXPECT_EQ(test, cap.sharpness_calls, 2);
+	KUNIT_EXPECT_EQ(test, cap.mlvnr_calls, 2);
+	KUNIT_EXPECT_EQ(test, cap.sharpness_calls, 3);
 	KUNIT_EXPECT_EQ(test, cap.last_sharpness.strength, ISP_DEFAULT_SHARPNESS);
 	isp->ane_failed = false;
 
@@ -1570,9 +1580,9 @@ static void isp_test_mlvnr_config_switch(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, isp_resolve_mlvnr_preset(isp, &binned, &active));
 	KUNIT_EXPECT_EQ(test, active.index, 8);
 	KUNIT_EXPECT_EQ(test, isp_ch_configure_mlvnr(isp, 0, false), 0);
-	KUNIT_EXPECT_EQ(test, cap.mlvnr_calls, 2);
+	KUNIT_EXPECT_EQ(test, cap.mlvnr_calls, 3);
 	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.mode, 0);
-	KUNIT_EXPECT_EQ(test, cap.sharpness_calls, 3);
+	KUNIT_EXPECT_EQ(test, cap.sharpness_calls, 4);
 	KUNIT_EXPECT_EQ(test, cap.last_sharpness.strength, ISP_DEFAULT_SHARPNESS);
 }
 
@@ -1653,6 +1663,15 @@ static void isp_test_face_detection_gate(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, isp->face_detection);
 	KUNIT_EXPECT_EQ(test, enables, 1);
 	KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl(isp->face_detect, 1), 0);
+
+	/* Desk View skips face detection even when the control is enabled. */
+	isp->has_desk_view = true;
+	isp->active_vbq = &isp->desk_vbq;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_face_detection(isp, 0), 0);
+	KUNIT_EXPECT_FALSE(test, isp->face_detection);
+	KUNIT_EXPECT_EQ(test, enables, 1);
+	isp->active_vbq = NULL;
+	isp->has_desk_view = false;
 
 	/* Older firmware is left as it was. */
 	isp->hw = &hw_legacy;
