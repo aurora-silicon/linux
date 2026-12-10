@@ -65,10 +65,21 @@ enum drm_aurora_cap_flags {
  * DRM_AURORA_COMPUTE_VISIBLE_COMPLETION, so userspace ends such a command's
  * stream with a strong, memory-scoped cache flush. Without this bit those
  * waits stay on the host, and the flag only costs the flush.
+ *
+ * DRM_AURORA_FEAT_RENDER_RESOURCES: DRM_AURORA_PKT_RENDER packets accept one
+ * DRM_AURORA_SUB_RESOURCES sub-block listing the storage of every program the
+ * render runs (struct drm_aurora_render_program entries). The kernel programs
+ * each stage's resource words from it. Without this bit, the sub-block on a
+ * render packet is refused with EOPNOTSUPP.
+ *
+ * DRM_AURORA_FEAT_COMPUTE_NO_QUERY_ACCESS: DRM_AURORA_PKT_COMPUTE packets accept
+ * DRM_AURORA_COMPUTE_NO_QUERY_ACCESS.
  */
 enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_COMPUTE_RESOURCES		= 1ULL << 0,
 	DRM_AURORA_FEAT_COMPUTE_VISIBLE_COMPLETION	= 1ULL << 1,
+	DRM_AURORA_FEAT_RENDER_RESOURCES		= 1ULL << 2,
+	DRM_AURORA_FEAT_COMPUTE_NO_QUERY_ACCESS		= 1ULL << 3,
 };
 
 enum drm_aurora_sched_tier {
@@ -352,7 +363,7 @@ struct drm_aurora_pkt_hdr {
 };
 
 enum drm_aurora_sub_type {
-	DRM_AURORA_SUB_RESOURCES	= 1, /* M5 compute dispatch storage */
+	DRM_AURORA_SUB_RESOURCES	= 1, /* M5 compute dispatch or render program storage */
 	DRM_AURORA_SUB_TIMESTAMPS	= 2, /* Direct GPU BO VA timestamp writes */
 };
 
@@ -455,13 +466,17 @@ struct drm_aurora_pkt_render {
 
 /*
  * Compute flags each tier takes; any other is refused with EINVAL: USES_MATRIX and
- * VISIBLE_COMPLETION on HAL300, AS_BUILD on Classic and HAL200. The driver puts no time
+ * VISIBLE_COMPLETION on HAL300, AS_BUILD on Classic and HAL200, NO_QUERY_ACCESS on every
+ * tier. The driver puts no time
  * limit on a command, so an acceleration-structure build runs as long as it needs.
  */
 enum drm_aurora_compute_flags {
 	DRM_AURORA_COMPUTE_USES_MATRIX		= 1U << 0,
 	DRM_AURORA_COMPUTE_VISIBLE_COMPLETION	= 1U << 1,
 	DRM_AURORA_COMPUTE_AS_BUILD		= 1U << 2, /* Acceleration-structure build work */
+	/* Reads and writes no query: the command may share its work state with the
+	 * commands before it (DRM_AURORA_FEAT_COMPUTE_NO_QUERY_ACCESS). */
+	DRM_AURORA_COMPUTE_NO_QUERY_ACCESS	= 1U << 3,
 };
 
 /**
@@ -491,14 +506,16 @@ struct drm_aurora_sub_timestamps {
 };
 
 /*
- * DRM_AURORA_SUB_RESOURCES payload: an array of struct drm_aurora_compute_program,
- * the sub-block header's count long (at least 1).
+ * DRM_AURORA_SUB_RESOURCES payload: an array the sub-block header's count long
+ * (at least 1), of struct drm_aurora_compute_program on a DRM_AURORA_PKT_COMPUTE
+ * packet of a device reporting DRM_AURORA_FEAT_COMPUTE_RESOURCES, and of struct
+ * drm_aurora_render_program on a DRM_AURORA_PKT_RENDER packet of a device
+ * reporting DRM_AURORA_FEAT_RENDER_RESOURCES.
  *
- * On a DRM_AURORA_PKT_COMPUTE packet of a device reporting
- * DRM_AURORA_FEAT_COMPUTE_RESOURCES, at most one per packet; the whole packet stays
- * within DRM_AURORA_MAX_PKT_BYTES. It describes that packet only: nothing carries
- * over to the next one. Anything else is refused with EINVAL; the sub-block on any
- * other packet type or device is refused with EOPNOTSUPP.
+ * At most one per packet; the whole packet stays within DRM_AURORA_MAX_PKT_BYTES.
+ * It describes that packet only: nothing carries over to the next one. Anything
+ * else is refused with EINVAL; the sub-block on any other packet type or device
+ * is refused with EOPNOTSUPP.
  */
 
 /**
@@ -518,6 +535,28 @@ struct drm_aurora_compute_program {
 	__u32 threads;			/* Invocations in a workgroup (> 0) */
 	__u32 flags;			/* MBZ */
 	__u32 pad;			/* MBZ */
+};
+
+/**
+ * struct drm_aurora_render_program - Storage of one linked render program.
+ *
+ * List every vertex and fragment program the render runs, background and
+ * end-of-tile programs included, and the render's tile storage as a fragment
+ * entry. Sizes are bytes of the final linked program. The kernel evaluates each
+ * entry separately and takes each stage's maximum demand. Mirrors struct
+ * drm_asahi_render_program.
+ */
+struct drm_aurora_render_program {
+	__u32 stage;			/* 0 vertex, 1 fragment */
+	__u32 primary_bytes;		/* Per-thread primary storage after linking */
+	__u32 secondary_bytes;		/* Per-thread secondary storage after linking */
+	__u32 linked_bytes;		/* Additional primary storage from linked programs */
+	__u32 minimum_primary_bytes;	/* Minimum primary storage across linked variants */
+	__u32 auxiliary_count;		/* Fragment auxiliary entries; 0 for vertex */
+	__u32 threadgroup_bytes;	/* Fragment threadgroup storage; 0 for vertex */
+	__u32 imageblock_bytes;		/* Fragment imageblock storage; 0 for vertex */
+	__u32 multisample_bytes;	/* Fragment multisample storage; 0 for vertex */
+	__u32 flags;			/* MBZ */
 };
 
 /* =========================================================================
