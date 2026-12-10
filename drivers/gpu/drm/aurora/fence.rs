@@ -525,8 +525,9 @@ pub(crate) struct StampSlot {
     /// failed, cancelled and unexecuted ones do not count (stock clears a pair's collateral mark
     /// only on an executed retirement, g17/queue/render.rs:2976-2998).
     newest_executed: AtomicU64,
-    /// The run of heavy kicks among the compute commands retired with their execution times
-    /// (`heavy_run`), read without the lock as stock reads its channels' (`sustained`).
+    /// The run of heavy commands among those retired with their execution times (`heavy_run` for
+    /// compute, `render_heavy_run` for renders), read without the lock as stock reads its
+    /// channels' and pairs' (`sustained`).
     heavy_run: AtomicU8,
 }
 
@@ -548,6 +549,21 @@ pub(crate) fn heavy_run(run: u8, start: u64, end: u64) -> u8 {
         run.saturating_add(1).min(SIBLING_SUSTAINED_KICKS * 2)
     } else {
         run.saturating_sub(1)
+    }
+}
+
+/// A render's execution time from which a queue gains from its second render pair, in command
+/// ticks: stock's `RENDER_SIBLING_EXECUTION_NS`, 20 us (g17/pairs.rs:158-169).
+const RENDER_SIBLING_EXECUTION_TICKS: u64 = 20_000 * COMMAND_TIMESTAMP_HZ / 1_000_000_000;
+
+/// Fold a retired render's execution `[start, end]` (its tiling start and fragment end) into
+/// `run`, as stock does (`render_heavy_run`, g17/pairs.rs:171-178): a heavy render adds one, and
+/// a short one or one without a start ends the run.
+pub(crate) fn render_heavy_run(run: u8, start: u64, end: u64) -> u8 {
+    if start == 0 || end.saturating_sub(start) < RENDER_SIBLING_EXECUTION_TICKS {
+        0
+    } else {
+        run.saturating_add(1)
     }
 }
 
@@ -1061,8 +1077,8 @@ impl StampSlot {
         }
     }
 
-    /// Whether the compute commands of this slot run sustained heavy work, the only work whose
-    /// independent kicks stock spreads over sibling channels (`sustained`, g17/pairs.rs:152-156).
+    /// Whether the commands of this slot run sustained heavy work, the only work stock spreads
+    /// over sibling compute channels or a second render pair (`sustained`, g17/pairs.rs:152-156).
     pub(crate) fn sustained(&self) -> bool {
         self.heavy_run.load(Ordering::Relaxed) >= SIBLING_SUSTAINED_KICKS
     }
@@ -1203,10 +1219,19 @@ impl StampSlot {
                     g.failed_unsettled = 0;
                 }
                 let is_compute = g.ring[idx].is_compute;
-                /* A completed compute command's execution times extend the slot's run of heavy
-                 * kicks (stock `heavy_run` on retirement, g17/pairs.rs:137-150). */
-                if let (true, Some(t)) = (is_compute, ticks.as_ref()) {
-                    let run = heavy_run(self.heavy_run.load(Ordering::Relaxed), t[0], t[1]);
+                /* A completed command's execution times extend the slot's run of heavy commands
+                 * (stock `heavy_run` on retirement, g17/pairs.rs:137-150). A completed render's
+                 * tiling start and fragment end count as stock reads them, its tiling end
+                 * unwritten or not (`render_heavy_run`, g17/queue/render.rs:2956-2965). */
+                let run = self.heavy_run.load(Ordering::Relaxed);
+                let run = match (is_compute, ticks.as_ref(), words.as_ref()) {
+                    (true, Some(t), _) => Some(heavy_run(run, t[0], t[1])),
+                    (false, _, Some(t)) if failed.is_none() => {
+                        Some(render_heavy_run(run, t[0], t[3]))
+                    }
+                    _ => None,
+                };
+                if let Some(run) = run {
                     self.heavy_run.store(run, Ordering::Relaxed);
                 }
                 let inner = &mut *g;

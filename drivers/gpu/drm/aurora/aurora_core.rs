@@ -3305,6 +3305,41 @@ mod tests {
 
     /// Two retired compute kicks of 100 us or more make a channel's work sustained, with stock's
     /// hysteresis (`heavy_run`, `sustained`, g17/pairs.rs:137-156).
+    /// A render pair runs sustained heavy renders after two of 20 us or more in a row, as stock
+    /// counts them (`render_heavy_run_requires_sustained_heavy_renders`, g17/pairs.rs:234-256).
+    #[test]
+    fn test_render_heavy_run() {
+        use fence::render_heavy_run;
+        let heavy = 20_000 * fence::COMMAND_TIMESTAMP_HZ / 1_000_000_000;
+        assert_eq!(render_heavy_run(0, 1000, 1000 + heavy - 1), 0);
+        assert_eq!(render_heavy_run(0, 0, heavy * 4), 0);
+        assert_eq!(render_heavy_run(0, 1000, 1000 + heavy), 1);
+        assert_eq!(render_heavy_run(1, 2000, 2000 + heavy), 2);
+        assert_eq!(render_heavy_run(2, 3000, 3000 + heavy - 1), 0);
+
+        /* A render slot folds its retired renders' tiling start and fragment end. */
+        let slot = kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(41, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        )
+        .unwrap();
+        let mut records = [[0u64; 4]; 2];
+        let mut stamps = [0u64; 2];
+        for (rec, s) in records.iter_mut().zip(stamps.iter_mut()) {
+            *rec = [1000, 1100, 1200, 1000 + heavy];
+            let mut prep = slot.prepare(false).unwrap();
+            let (_, stamp) = slot
+                .push_full(&mut prep, None, fence::FwTimes::M5Render(rec.as_ptr()))
+                .unwrap();
+            *s = stamp;
+        }
+        assert!(!slot.sustained());
+        assert_eq!(slot.retire_hardirq(stamps[0], 1), 1);
+        assert!(!slot.sustained());
+        assert_eq!(slot.retire_hardirq(stamps[1], 1), 1);
+        assert!(slot.sustained());
+    }
+
     /// Each render pair of an owner names a cluster of its own, as stock assigns them
     /// (`render_pairs_get_owner_local_clusters`, g17/pairs.rs:309-322): the M5 Pro's only pair
     /// keeps cluster 0.
