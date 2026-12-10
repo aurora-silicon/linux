@@ -1838,12 +1838,25 @@ static int disapprove_switch(struct device *dev, void *not_used)
 
 static int tb_switch_set_authorized(struct tb_switch *sw, unsigned int val)
 {
+	const struct tb_nhi_ops *ops = sw->tb->nhi->ops;
+	bool disapprove = !val && tb_route(sw);
 	char envp_string[13];
 	int ret = -EINVAL;
 	char *envp[] = { envp_string, NULL };
 
-	if (!mutex_trylock(&sw->tb->lock))
-		return restart_syscall();
+	/*
+	 * Withdrawing the authorization takes the router's PCIe tunnel down.
+	 * Let the host drop what it enumerated behind it first, while the
+	 * tunnel is still up, and without tb->lock: that runs PCI function
+	 * drivers' remove callbacks.
+	 */
+	if (disapprove && ops && ops->pci_tunnel_disapprove_begin)
+		ops->pci_tunnel_disapprove_begin(sw->tb->nhi, sw);
+
+	if (!mutex_trylock(&sw->tb->lock)) {
+		ret = restart_syscall();
+		goto end;
+	}
 
 	if (!!sw->authorized == !!val)
 		goto unlock;
@@ -1887,6 +1900,9 @@ static int tb_switch_set_authorized(struct tb_switch *sw, unsigned int val)
 
 unlock:
 	mutex_unlock(&sw->tb->lock);
+end:
+	if (disapprove && ops && ops->pci_tunnel_disapprove_end)
+		ops->pci_tunnel_disapprove_end(sw->tb->nhi, sw);
 	return ret;
 }
 

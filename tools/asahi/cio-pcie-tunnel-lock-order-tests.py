@@ -22,6 +22,11 @@ sleeping call under the hand-off spinlock.
 - A teardown during system sleep waits for resume to finish.
 - A bind retry does not delay a run a callback queued meanwhile, and the
   retries end in a reported failure.
+- A deauthorization removes the hierarchy and stops PCIe-C before the tb core
+  takes tb->lock, while the live router's tunnel still carries the
+  tunneled-reset handshake. Nothing brings the hierarchy back until the
+  deauthorization ends, and a deauthorization that leaves the tunnel up brings
+  it back then.
 
 The production apple_pcie_tunnel_quiesce() from drivers/pci/controller/pcie-apple.c
 then runs on a modeled tunneled hierarchy (root port, a dock's switch, its hotplug
@@ -50,6 +55,13 @@ PCIE = 'drivers/pci/controller/pcie-apple.c'
 FUNCTIONS = ('apple_cio_quiesce_pcie_tunnel_locked', 'apple_cio_pcie_tunnel_work',
              'apple_nhi_pci_tunnel_deactivate', 'apple_nhi_pci_tunnel_post_activate',
              'apple_cio_stop_pcie_tunnel', 'apple_cio_reopen_pcie_tunnel')
+# Older revisions stop the port from the deactivation callback: no-ops stand in.
+OPTIONAL = {
+    'apple_nhi_pci_tunnel_disapprove_begin':
+        'static void apple_nhi_pci_tunnel_disapprove_begin(struct tb_nhi *nhi, struct tb_switch *sw) { }',
+    'apple_nhi_pci_tunnel_disapprove_end':
+        'static void apple_nhi_pci_tunnel_disapprove_end(struct tb_nhi *nhi, struct tb_switch *sw) { }',
+}
 
 MUTATIONS = {
     # The post-activation callback waits for the worker again.
@@ -66,7 +78,14 @@ MUTATIONS = {
                              'mod_delayed_work('),
     # The quiesce removes the hierarchy without letting its hotplug threads finish.
     'no-hotplug-settle': ('apple_pcie_tunnel_quiesce',
-                          'apple_pcie_tunnel_settle_hotplug(bridge->bus);', '(void)bridge;'),
+                          'apple_pcie_tunnel_settle_hotplug(bridge->bus, true);', '(void)bridge;'),
+    # A deauthorization leaves the hierarchy to the worker, after the paths are gone.
+    'no-disapprove-begin': ('apple_nhi_pci_tunnel_disapprove_begin',
+                            'if (tb_switch_depth(sw) != 1)\n\t\treturn;',
+                            'return;'),
+    # A run queued during a deauthorization brings the hierarchy back too early.
+    'begin-no-hold': ('apple_nhi_pci_tunnel_disapprove_begin',
+                      'acio->pcie_tunnel_held = true;', '(void)0;'),
     # A teardown leaves the hierarchy in place.
     'teardown-keeps-hierarchy': ('apple_nhi_pci_tunnel_deactivate',
                                  'WRITE_ONCE(acio->pcie_quiesce_pending, true);', ''),
@@ -200,8 +219,11 @@ struct apple_cio {
 	bool pcie_pm_prepared;
 	bool pcie_resume_expected;
 	bool pcie_quiesce_pending;
+	bool pcie_tunnel_held;
 };
 struct tb_nhi { int unused; };
+struct tb_switch { int depth; };
+static int tb_switch_depth(const struct tb_switch *sw) { return sw->depth; }
 struct apple_nhi { struct tb_nhi nhi; struct apple_cio *acio; };
 static struct apple_nhi *nhi_to_anhi(struct tb_nhi *nhi)
 {
@@ -213,6 +235,11 @@ static struct platform_device host;
 static char events[64];
 static int activate_ret, quiesce_ret;
 static void (*during_activate)(void);
+/*
+ * The tunneled-reset handshake: a live router's PCIe-C port has to stop while the
+ * tunnel's paths are up. A router that is gone (an unplug) cannot answer anyway.
+ */
+static bool host_up, paths_down, router_live;
 
 static void event(char c)
 {
@@ -278,7 +305,12 @@ static void pci_function_drivers(void)
 /* The ACIO cases' host: probe and removal of PCI function drivers. */
 static int acio_host_quiesce(struct device *dev)
 {
+	if (!host_up)
+		return quiesce_ret;	/* stopped already: nothing to remove or stop */
+	if (router_live && paths_down)
+		FAIL("PCIe-C stopped after the live router's tunnel paths went down");
 	pci_function_drivers();
+	host_up = false;
 	event('Q');
 	return quiesce_ret;
 }
@@ -290,8 +322,10 @@ static int apple_cio_activate_pcie_tunnel_locked(struct apple_cio *acio)
 	event('A');
 	if (during_activate)
 		during_activate();
-	if (!activate_ret)
+	if (!activate_ret) {
 		acio->pcie_tunnel_populated = true;
+		host_up = true;
+	}
 	return activate_ret;
 }
 
@@ -474,6 +508,7 @@ static void setup(void)
 	memset(events, 0, sizeof(events));
 	activate_ret = quiesce_ret = 0;
 	during_activate = NULL;
+	host_up = paths_down = router_live = false;
 }
 
 /* The Thunderbolt core runs both callbacks with tb->lock held. */
@@ -482,6 +517,7 @@ static int post_activate(void)
 	int ret;
 
 	mutex_lock(&tb_lock);
+	paths_down = false;
 	ret = apple_nhi_pci_tunnel_post_activate(&anhi.nhi);
 	mutex_unlock(&tb_lock);
 	return ret;
@@ -493,8 +529,26 @@ static int deactivate(void)
 
 	mutex_lock(&tb_lock);
 	ret = apple_nhi_pci_tunnel_deactivate(&anhi.nhi);
+	/* The tb core then disables the adapters and tears the paths down. */
+	paths_down = true;
 	mutex_unlock(&tb_lock);
 	return ret;
+}
+
+/* tb_switch_set_authorized(): the hooks around a deauthorization, without tb->lock. */
+static struct tb_switch first_router = { .depth = 1 }, chained_router = { .depth = 2 };
+
+static void disapprove_begin(struct tb_switch *sw)
+{
+	CHECK(!tb_lock.m.held);
+	apple_nhi_pci_tunnel_disapprove_begin(&anhi.nhi, sw);
+	CHECK(!atomic_depth);
+}
+
+static void disapprove_end(struct tb_switch *sw)
+{
+	CHECK(!tb_lock.m.held);
+	apple_nhi_pci_tunnel_disapprove_end(&anhi.nhi, sw);
 }
 
 static void run_work(void)
@@ -700,6 +754,53 @@ static void case_retries_end(void)
 	CHECK((int)strlen(events) == APPLE_CIO_PCIE_BIND_RETRIES + 1);
 }
 
+static void case_deauthorize(void)
+{
+	setup();
+	router_live = true;
+	CHECK(!post_activate());
+	run_work();
+	CHECK(!strcmp(events, "A"));
+
+	/* A router behind the dock: not the host's tunnel. */
+	disapprove_begin(&chained_router);
+	CHECK(!strcmp(events, "A") && !acio.pcie_tunnel_held);
+	disapprove_end(&chained_router);
+
+	/* The dock: removed and stopped while its tunnel is still up. */
+	disapprove_begin(&first_router);
+	CHECK(!strcmp(events, "AQ") && acio.pcie_tunnel_held);
+	/* A run queued meanwhile does not bring it back. */
+	mod_delayed_work(NULL, &acio.pcie_tunnel_work, 0);
+	run_work();
+	CHECK(!strcmp(events, "AQ"));
+	CHECK(!deactivate());
+	run_work();
+	disapprove_end(&first_router);
+	CHECK(!acio.pcie_tunnel_held && !acio.pcie_tunnel_requested);
+	CHECK(!acio.pcie_tunnel_work.pending && !strcmp(events, "AQ"));
+
+	/* Authorized again: the hierarchy comes back. */
+	CHECK(!post_activate());
+	run_work();
+	CHECK(!strcmp(events, "AQA") && tbt.ready == 2);
+}
+
+static void case_deauthorize_refused(void)
+{
+	setup();
+	router_live = true;
+	CHECK(!post_activate());
+	run_work();
+	disapprove_begin(&first_router);
+	CHECK(!strcmp(events, "AQ"));
+	/* The tunnel stays (no deactivation): the hierarchy comes back at the end. */
+	disapprove_end(&first_router);
+	CHECK(acio.pcie_tunnel_work.pending && !acio.pcie_tunnel_work.delay);
+	run_work();
+	CHECK(!strcmp(events, "AQA") && tbt.ready == 2);
+}
+
 static void case_quiesce_settles_hotplug(void)
 {
 	static struct pci_bus root_bus, rp_bus, us_bus, ds1_bus;
@@ -756,8 +857,10 @@ int main(void)
 	case_system_sleep();
 	case_retry_keeps_callback_run();
 	case_retries_end();
+	case_deauthorize();
+	case_deauthorize_refused();
 	case_quiesce_settles_hotplug();
-	printf("cio-pcie-tunnel-lock-order: 9 cases passed\n");
+	printf("cio-pcie-tunnel-lock-order: 11 cases passed\n");
 	return 0;
 }
 '''
@@ -771,6 +874,8 @@ def build(ref, mutation):
     source = show(ref, DRIVER)
     pci = show(ref, PCIE)
     funcs = {name: function(source, name) for name in FUNCTIONS}
+    funcs.update({name: function(source, name) if name + '(' in source else stub
+                  for name, stub in OPTIONAL.items()})
     # Older revisions have no settle helpers: their quiesce runs alone.
     funcs.update({name: function(pci, name) for name in PCI_FUNCTIONS
                   if name == 'apple_pcie_tunnel_quiesce' or name + '(' in pci})
@@ -780,7 +885,8 @@ def build(ref, mutation):
             raise SystemExit(f'mutation {mutation}: pattern not found')
         funcs[name] = funcs[name].replace(old, new, 1)
     # The ACIO cases call the modeled host; the hierarchy case calls the production quiesce.
-    acio = '\n\n'.join(funcs[n] for n in FUNCTIONS).replace('apple_pcie_tunnel_quiesce(', 'acio_host_quiesce(')
+    acio = '\n\n'.join(funcs[n] for n in FUNCTIONS + tuple(OPTIONAL)).replace(
+        'apple_pcie_tunnel_quiesce(', 'acio_host_quiesce(')
     defines = '\n'.join(define(source, name) for name in
                         ('APPLE_CIO_PCIE_BIND_RETRIES', 'APPLE_CIO_PCIE_BIND_WAIT_MS'))
     pcie = '\n\n'.join([struct(pci, 'apple_pcie_tunnel_irqs')] +

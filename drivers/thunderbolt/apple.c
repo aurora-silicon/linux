@@ -714,6 +714,8 @@ struct apple_cio {
 	bool pcie_pm_prepared;
 	bool pcie_resume_expected;
 	bool pcie_quiesce_pending;	/* written under pcie_req_lock */
+	/* A deauthorization removed the hierarchy first: no activation until it ends. */
+	bool pcie_tunnel_held;		/* written under pcie_req_lock */
 
 	/* Type-C connector this router is wired to, for DP tunnel routing */
 	struct device_node *connector_np;
@@ -2132,7 +2134,8 @@ static void apple_cio_pcie_tunnel_work(struct work_struct *work)
 		if (ret)
 			goto unlock;
 	}
-	if (READ_ONCE(acio->pcie_tunnel_requested)) {
+	if (READ_ONCE(acio->pcie_tunnel_requested) &&
+	    !READ_ONCE(acio->pcie_tunnel_held)) {
 		ret = apple_cio_activate_pcie_tunnel_locked(acio);
 		activated = !ret && acio->pcie_tunnel_populated;
 		if (ret == -EAGAIN) {
@@ -2173,10 +2176,11 @@ static int apple_nhi_pci_tunnel_deactivate(struct tb_nhi *nhi)
 	 *
 	 * This runs under tb->lock. Removing the hierarchy unbinds PCI function
 	 * drivers, a network driver taking rtnl_mutex, which thunderbolt_net
-	 * holds while it takes tb->lock: leave the removal to the worker. The
-	 * functions then go after their data path, as on a cable pull. The
-	 * worker waits for system resume to finish, when endpoint drivers can
-	 * be unbound safely.
+	 * holds while it takes tb->lock: leave the removal to the worker. A
+	 * deauthorization has removed it already, before tb->lock
+	 * (apple_nhi_pci_tunnel_disapprove_begin()). Otherwise the router has
+	 * gone, as on a cable pull. The worker waits for system resume to
+	 * finish, when endpoint drivers can be unbound safely.
 	 */
 	guard(spinlock)(&acio->pcie_req_lock);
 	if (acio->pcie_tunnel_stopping)
@@ -2208,6 +2212,52 @@ static int apple_nhi_pci_tunnel_post_activate(struct tb_nhi *nhi)
 	/* No PCI removal or rescan until system resume has finished. */
 	mod_delayed_work(system_freezable_wq, &acio->pcie_tunnel_work, 0);
 	return 0;
+}
+
+/*
+ * A deauthorization takes the first router's PCIe tunnel down while the router stays up.
+ * The tb core calls this before it takes tb->lock: remove the hierarchy and stop PCIe-C
+ * now, while the tunnel still carries the tunneled-reset handshake. The deactivation
+ * callback under tb->lock only queues the worker, which would stop the port after the
+ * paths are gone, and the port then fails to train when the tunnel comes back.
+ */
+static void apple_nhi_pci_tunnel_disapprove_begin(struct tb_nhi *nhi, struct tb_switch *sw)
+{
+	struct apple_cio *acio = nhi_to_anhi(nhi)->acio;
+	int ret;
+
+	/* Only the first router carries the host's tunnel. */
+	if (tb_switch_depth(sw) != 1)
+		return;
+
+	guard(mutex)(&acio->pcie_tunnel_lock);
+	scoped_guard(spinlock, &acio->pcie_req_lock) {
+		if (acio->pcie_tunnel_stopping || !acio->pcie_tunnel_requested)
+			return;
+		acio->pcie_tunnel_held = true;
+	}
+	/* During system sleep the deactivation callback leaves this to resume. */
+	if (acio->pcie_pm_prepared)
+		return;
+	ret = apple_cio_quiesce_pcie_tunnel_locked(acio);
+	if (ret)
+		dev_warn(acio->dev, "failed to quiesce PCIe-C before deauthorization: %d\n", ret);
+}
+
+/* After the deauthorization, also without tb->lock: a tunnel that stayed comes back. */
+static void apple_nhi_pci_tunnel_disapprove_end(struct tb_nhi *nhi, struct tb_switch *sw)
+{
+	struct apple_cio *acio = nhi_to_anhi(nhi)->acio;
+
+	if (tb_switch_depth(sw) != 1)
+		return;
+
+	guard(spinlock)(&acio->pcie_req_lock);
+	if (!acio->pcie_tunnel_held)
+		return;
+	acio->pcie_tunnel_held = false;
+	if (acio->pcie_tunnel_requested)
+		mod_delayed_work(system_freezable_wq, &acio->pcie_tunnel_work, 0);
 }
 
 /*
@@ -2852,6 +2902,8 @@ static const struct tb_nhi_ops apple_nhi_ops = {
 	.ring_interrupt_mask = apple_nhi_ring_interrupt_mask,
 	.ring_configure = apple_nhi_ring_configure,
 	.pci_tunnel_post_activate = apple_nhi_pci_tunnel_post_activate,
+	.pci_tunnel_disapprove_begin = apple_nhi_pci_tunnel_disapprove_begin,
+	.pci_tunnel_disapprove_end = apple_nhi_pci_tunnel_disapprove_end,
 	.pci_tunnel_deactivate = apple_nhi_pci_tunnel_deactivate,
 	.usb3_tunnel_changed = apple_nhi_usb3_tunnel_changed,
 };
@@ -3158,8 +3210,10 @@ static int apple_nhi_probe(struct platform_device *pdev)
 	}
 
 	scoped_guard(mutex, &acio->pcie_tunnel_lock) {
-		scoped_guard(spinlock, &acio->pcie_req_lock)
+		scoped_guard(spinlock, &acio->pcie_req_lock) {
 			acio->pcie_tunnel_stopping = false;
+			acio->pcie_tunnel_held = false;
+		}
 		acio->pcie_pm_prepared = false;
 		acio->pcie_resume_expected = false;
 	}
@@ -4285,7 +4339,8 @@ static int apple_cio_check_connection(struct apple_cio *acio)
 	if (!READ_ONCE(acio->nhi_pdev) || acio->pcie_tunnel_stopping ||
 	    apple_rtkit_is_crashed(acio->rtk))
 		return -ENODEV;
-	if (acio->pcie_pm_prepared || READ_ONCE(acio->pcie_quiesce_pending))
+	if (acio->pcie_pm_prepared || READ_ONCE(acio->pcie_quiesce_pending) ||
+	    READ_ONCE(acio->pcie_tunnel_held))
 		return -EAGAIN;
 
 	/* A display-only or unauthorized session need not have a PCIe tunnel. */

@@ -421,11 +421,14 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('fallback-table',), out()),
     'cio-native-tests.py': [(out('--output'), PASS)],
     # dea0e6bc0f89 waits under tb->lock for PCI probe and removal (rtnl_mutex vs thunderbolt_net).
+    # d6dae114164e stops a deauthorized router's PCIe-C after its tunnel paths are down.
     'cio-pcie-tunnel-lock-order-tests.py': [(out(), PASS),
-                                            (out() + ['--old-ref', 'dea0e6bc0f89c'], KILL)]
+                                            (out() + ['--old-ref', 'dea0e6bc0f89c'], KILL),
+                                            (out() + ['--old-ref', 'd6dae114164e'], KILL)]
         + mutations('--mutation', ('post-activate-waits', 'deactivate-quiesces',
                                    'retry-overrides-kick', 'teardown-keeps-hierarchy',
-                                   'no-hotplug-settle'), out()),
+                                   'no-hotplug-settle', 'no-disapprove-begin',
+                                   'begin-no-hold'), out()),
     # 7f674cf7's NHI registers its s2idle plan notifier under acio->lock and takes acio->lock
     # in it: an ABBA against the PM chain's rwsem (linux#5332).
     'cio-s2idle-plan-tests.py': [(out('--output'), PASS),
