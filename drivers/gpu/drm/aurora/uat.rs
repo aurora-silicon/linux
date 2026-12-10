@@ -901,8 +901,7 @@ impl Uat {
 
         if spec.uat_mode == UatMode::PublishedRoots && handoff_from_dt && !handoff_cpu.is_null() {
             let h = handoff_cpu;
-            let init_slot: u32 = if spec.is_m5_family() { 0xffff } else { 0 };
-            let init_unk2: u8 = if spec.is_m5_family() { 1 } else { 0 };
+            let (init_slot, init_unk2) = spec.m5.map_or((0, 0), |board| board.handoff);
             // SAFETY: `handoff_cpu` maps the DT `handoff` reserved region (>= PAGE_SIZE).
             unsafe {
                 core::ptr::write_volatile(&raw mut (*h).magic_ap, PPL_MAGIC_V2.to_le());
