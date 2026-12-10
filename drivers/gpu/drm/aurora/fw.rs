@@ -2960,158 +2960,180 @@ impl Firmware {
         // SAFETY: `st` and `ring` are valid device-lifetime 256-slot event rings.
         unsafe {
             let mut cons = u32::from_le(core::ptr::read_volatile(&raw const (*st).consumer));
-            let prod = u32::from_le(core::ptr::read_volatile(&raw const (*st).producer));
-            let gpu_ts = shim::timer_counter();
+            let mut prod = u32::from_le(core::ptr::read_volatile(&raw const (*st).producer));
+            let mut gpu_ts = shim::timer_counter();
             let mut processed = 0u32;
+            let mut published = cons;
 
-            while cons != prod && processed < 256 {
-                let idx = (cons & 0xff) as usize;
-                let rec = ring.add(idx);
-                shim::flush_inval_range(rec.cast::<u8>(), core::mem::size_of::<FwEventRecord>());
-                let tag = u32::from_le(core::ptr::read_volatile(&raw const (*rec).tag));
-                if tag == abi::EVENT_TAG_STAMP {
-                    self.fold_compute_records();
-                    /* 128-bit event completion bitmask across words[0..4] */
-                    for w in 0..4usize {
-                        let mut bits =
-                            u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[w]));
-                        while bits != 0 {
-                            let b = bits.trailing_zeros();
-                            bits &= bits - 1;
-                            let ev = (w as u32) * 32 + b;
-                            self.retire_qid_hardirq(ev, gpu_ts);
-                        }
-                    }
-                } else if !self.spec.is_classic() && tag == abi::EVENT_TAG_TVB_GROW {
-                    let w0 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[0]));
-                    let w1 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[1]));
-                    let w2 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[2]));
-                    let w3 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[3]));
-                    let w4 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[4]));
-                    let w5 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[5]));
-                    let req = TvbGrowReq {
-                        vm_slot: w0 as i32,
-                        buffer_slot: w1,
-                        counter: w2,
-                        subpipe: w3,
-                        halt_count: u64::from(w4) | (u64::from(w5) << 32),
-                    };
-                    {
-                        let mut q = self.sksm_tvb_queue.lock();
-                        let next_head = (q.head + 1) & 31;
-                        if next_head != q.tail {
-                            let idx = q.head;
-                            q.ring[idx] = req;
-                            q.head = next_head;
-                        }
-                    }
-                    let w =
-                        self.sksm_event_work.load(Ordering::Acquire) as usize as *mut shim::WorkCtx;
-                    let _ = shim::work_queue(w);
-                } else if !self.spec.is_classic() && tag == abi::EVENT_TAG_CTX_KILLED {
-                    /* ContextKill (0x29) acknowledgement from firmware: record cookie(s) for quarantine reclaim. */
-                    let w0 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[0]));
-                    let w1 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[1]));
-                    let w2 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[2]));
-                    let w3 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[3]));
-                    let c0 = u64::from(w0) | (u64::from(w1) << 32);
-                    let c1 = u64::from(w2) | (u64::from(w3) << 32);
-                    {
-                        let mut kc = self.killed_cookies.lock();
-                        for c in [c0, c1] {
-                            if c != 0 {
-                                let idx = kc.head & 63;
-                                kc.ring[idx] = c;
-                                kc.head = kc.head.wrapping_add(1);
+            /* Firmware may append a record while this pass runs without notifying again: once
+             * the consumer is published, read the producer again, until the ring is empty or the
+             * pass took a ring's worth. Stock reads the producer for every record and checks both
+             * cursors again before its event worker goes idle (`Events::next`,
+             * `Events::pending`, g17/channel.rs:415-490; g17/runtime/events.rs:699-704). */
+            loop {
+                while cons != prod && processed < 256 {
+                    let idx = (cons & 0xff) as usize;
+                    let rec = ring.add(idx);
+                    shim::flush_inval_range(
+                        rec.cast::<u8>(),
+                        core::mem::size_of::<FwEventRecord>(),
+                    );
+                    let tag = u32::from_le(core::ptr::read_volatile(&raw const (*rec).tag));
+                    if tag == abi::EVENT_TAG_STAMP {
+                        self.fold_compute_records();
+                        /* 128-bit event completion bitmask across words[0..4] */
+                        for w in 0..4usize {
+                            let mut bits =
+                                u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[w]));
+                            while bits != 0 {
+                                let b = bits.trailing_zeros();
+                                bits &= bits - 1;
+                                let ev = (w as u32) * 32 + b;
+                                self.retire_qid_hardirq(ev, gpu_ts);
                             }
                         }
-                    }
-                    /* Firmware runs nothing more of a killed context: settle its quarantined
-                     * graph now (stock `context_killed`, g17/runtime/events.rs:105-107). */
-                    let w =
-                        self.sksm_event_work.load(Ordering::Acquire) as usize as *mut shim::WorkCtx;
-                    let _ = shim::work_queue(w);
-                } else if !self.spec.is_classic() && tag == abi::EVENT_TAG_FAULT {
-                    let mut words = [0u32; 17];
-                    for (i, w) in words.iter_mut().enumerate() {
-                        *w = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[i]));
-                    }
-                    self.sksm_event7_hardirq(&words, gpu_ts);
-                } else if tag == abi::EVENT_TAG_RESTART {
-                    let w0 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[0]));
-                    let w1 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[1]));
-                    let w2 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[2]));
-                    let w3 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[3]));
-                    let (finfo, faddr) = if !self.sgx_base.is_null() && self.sgx_size > 0xd8d0 {
-                        (
-                            core::ptr::read_volatile(self.sgx_base.add(0xd8c0).cast::<u64>()),
-                            core::ptr::read_volatile(self.sgx_base.add(0xd8c8).cast::<u64>()),
-                        )
+                    } else if !self.spec.is_classic() && tag == abi::EVENT_TAG_TVB_GROW {
+                        let w0 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[0]));
+                        let w1 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[1]));
+                        let w2 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[2]));
+                        let w3 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[3]));
+                        let w4 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[4]));
+                        let w5 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[5]));
+                        let req = TvbGrowReq {
+                            vm_slot: w0 as i32,
+                            buffer_slot: w1,
+                            counter: w2,
+                            subpipe: w3,
+                            halt_count: u64::from(w4) | (u64::from(w5) << 32),
+                        };
+                        {
+                            let mut q = self.sksm_tvb_queue.lock();
+                            let next_head = (q.head + 1) & 31;
+                            if next_head != q.tail {
+                                let idx = q.head;
+                                q.ring[idx] = req;
+                                q.head = next_head;
+                            }
+                        }
+                        let w = self.sksm_event_work.load(Ordering::Acquire) as usize
+                            as *mut shim::WorkCtx;
+                        let _ = shim::work_queue(w);
+                    } else if !self.spec.is_classic() && tag == abi::EVENT_TAG_CTX_KILLED {
+                        /* ContextKill (0x29) acknowledgement from firmware: record cookie(s) for quarantine reclaim. */
+                        let w0 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[0]));
+                        let w1 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[1]));
+                        let w2 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[2]));
+                        let w3 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[3]));
+                        let c0 = u64::from(w0) | (u64::from(w1) << 32);
+                        let c1 = u64::from(w2) | (u64::from(w3) << 32);
+                        {
+                            let mut kc = self.killed_cookies.lock();
+                            for c in [c0, c1] {
+                                if c != 0 {
+                                    let idx = kc.head & 63;
+                                    kc.ring[idx] = c;
+                                    kc.head = kc.head.wrapping_add(1);
+                                }
+                            }
+                        }
+                        /* Firmware runs nothing more of a killed context: settle its quarantined
+                         * graph now (stock `context_killed`, g17/runtime/events.rs:105-107). */
+                        let w = self.sksm_event_work.load(Ordering::Acquire) as usize
+                            as *mut shim::WorkCtx;
+                        let _ = shim::work_queue(w);
+                    } else if !self.spec.is_classic() && tag == abi::EVENT_TAG_FAULT {
+                        let mut words = [0u32; 17];
+                        for (i, w) in words.iter_mut().enumerate() {
+                            *w = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[i]));
+                        }
+                        self.sksm_event7_hardirq(&words, gpu_ts);
+                    } else if tag == abi::EVENT_TAG_RESTART {
+                        let w0 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[0]));
+                        let w1 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[1]));
+                        let w2 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[2]));
+                        let w3 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[3]));
+                        let (finfo, faddr) = if !self.sgx_base.is_null() && self.sgx_size > 0xd8d0 {
+                            (
+                                core::ptr::read_volatile(self.sgx_base.add(0xd8c0).cast::<u64>()),
+                                core::ptr::read_volatile(self.sgx_base.add(0xd8c8).cast::<u64>()),
+                            )
+                        } else {
+                            (0, 0)
+                        };
+                        if !self.raw_dev.is_null() && self.allow_fw_event_log() {
+                            let dev: &kernel::device::Device =
+                                kernel::device::Device::from_raw(self.raw_dev);
+                            dev_warn!(
+                                dev,
+                                "fw event tag={} w=[{:#x},{:#x},{:#x},{:#x}] fault_info={:#x} fault_addr={:#x}\n",
+                                tag, w0, w1, w2, w3, finfo, faddr,
+                            );
+                        }
+                        self.fault_count.fetch_add(1, Ordering::Relaxed);
+                        self.classic_last_fault_info.store(finfo, Ordering::Release);
+                        self.classic_last_fault_addr.store(faddr, Ordering::Release);
+                        /* Which registration the QID names now: a queue dropped before the
+                         * recovery runs frees its QID, and its next owner is not to blame. */
+                        let blamed_gen = {
+                            let slots = self.slots.lock();
+                            slots
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(q, e)| e.as_ref().map(|e| (q, e)))
+                                .find(|(q, e)| *q as u32 == w2 || e.aux_qid == w2)
+                                .map_or(0, |(_, e)| e.reg_gen)
+                        };
+                        self.classic_last_blamed_gen
+                            .store(blamed_gen, Ordering::Release);
+                        self.classic_last_blamed_qid
+                            .store(w2 as i32, Ordering::Release);
+                        let w = self.classic_recovery_work.load(Ordering::Acquire) as usize
+                            as *mut shim::WorkCtx;
+                        let _ = shim::work_queue(w);
                     } else {
-                        (0, 0)
-                    };
-                    if !self.raw_dev.is_null() && self.allow_fw_event_log() {
-                        let dev: &kernel::device::Device =
-                            kernel::device::Device::from_raw(self.raw_dev);
-                        dev_warn!(
-                            dev,
-                            "fw event tag={} w=[{:#x},{:#x},{:#x},{:#x}] fault_info={:#x} fault_addr={:#x}\n",
-                            tag, w0, w1, w2, w3, finfo, faddr,
-                        );
+                        /* Any other record. Stock G17 consumes it unread (g17/fw/channels.rs
+                         * `Event::Unknown`). Stock G16, which runs both Classic parts, accepts only
+                         * kinds 1 and 4, logs any other in full and fail-stops
+                         * (g16/event.rs:273-292, g16/poll.rs:232-235): no recovery is started for
+                         * it. */
+                        let mut words = [0u32; 17];
+                        for (i, w) in words.iter_mut().enumerate() {
+                            *w = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[i]));
+                        }
+                        let classic = self.spec.is_classic();
+                        if !self.raw_dev.is_null() && (classic || self.allow_fw_event_log()) {
+                            let dev: &kernel::device::Device =
+                                kernel::device::Device::from_raw(self.raw_dev);
+                            let w = words;
+                            dev_warn!(
+                                dev,
+                                "fw event tag={} w=[{:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x}]\n",
+                                tag, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9],
+                                w[10], w[11], w[12], w[13], w[14], w[15], w[16],
+                            );
+                        }
+                        if classic {
+                            self.fail_stop("unexpected firmware event");
+                        }
                     }
-                    self.fault_count.fetch_add(1, Ordering::Relaxed);
-                    self.classic_last_fault_info.store(finfo, Ordering::Release);
-                    self.classic_last_fault_addr.store(faddr, Ordering::Release);
-                    /* Which registration the QID names now: a queue dropped before the
-                     * recovery runs frees its QID, and its next owner is not to blame. */
-                    let blamed_gen = {
-                        let slots = self.slots.lock();
-                        slots
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(q, e)| e.as_ref().map(|e| (q, e)))
-                            .find(|(q, e)| *q as u32 == w2 || e.aux_qid == w2)
-                            .map_or(0, |(_, e)| e.reg_gen)
-                    };
-                    self.classic_last_blamed_gen
-                        .store(blamed_gen, Ordering::Release);
-                    self.classic_last_blamed_qid
-                        .store(w2 as i32, Ordering::Release);
-                    let w = self.classic_recovery_work.load(Ordering::Acquire) as usize
-                        as *mut shim::WorkCtx;
-                    let _ = shim::work_queue(w);
-                } else {
-                    /* Any other record. Stock G17 consumes it unread (g17/fw/channels.rs
-                     * `Event::Unknown`). Stock G16, which runs both Classic parts, accepts only
-                     * kinds 1 and 4, logs any other in full and fail-stops (g16/event.rs:273-292,
-                     * g16/poll.rs:232-235): no recovery is started for it. */
-                    let mut words = [0u32; 17];
-                    for (i, w) in words.iter_mut().enumerate() {
-                        *w = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[i]));
-                    }
-                    let classic = self.spec.is_classic();
-                    if !self.raw_dev.is_null() && (classic || self.allow_fw_event_log()) {
-                        let dev: &kernel::device::Device =
-                            kernel::device::Device::from_raw(self.raw_dev);
-                        let w = words;
-                        dev_warn!(
-                            dev,
-                            "fw event tag={} w=[{:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x}]\n",
-                            tag, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10],
-                            w[11], w[12], w[13], w[14], w[15], w[16],
-                        );
-                    }
-                    if classic {
-                        self.fail_stop("unexpected firmware event");
-                    }
+                    cons = cons.wrapping_add(1) & 0xff;
+                    processed += 1;
                 }
-                cons = cons.wrapping_add(1) & 0xff;
-                processed += 1;
-            }
-            if processed != 0 {
-                core::ptr::write_volatile(&raw mut (*st).consumer, cons.to_le());
-                shim::clean_range(st.cast::<u8>(), core::mem::size_of::<FwRingState>());
-                shim::dsb_sy();
+                if cons != published {
+                    core::ptr::write_volatile(&raw mut (*st).consumer, cons.to_le());
+                    shim::clean_range(st.cast::<u8>(), core::mem::size_of::<FwRingState>());
+                    shim::dsb_sy();
+                    published = cons;
+                }
+                if processed >= 256 {
+                    break;
+                }
+                shim::flush_inval_range(st.cast::<u8>(), core::mem::size_of::<FwRingState>());
+                prod = u32::from_le(core::ptr::read_volatile(&raw const (*st).producer));
+                if prod == cons {
+                    break;
+                }
+                gpu_ts = shim::timer_counter();
             }
         }
 
