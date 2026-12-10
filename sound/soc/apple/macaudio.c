@@ -186,6 +186,14 @@ struct macaudio_platform_cfg {
 	/* The speaker links' DAI format, if not dai_fmt */
 	unsigned int spk_dai_fmt;
 	/*
+	 * Policy, not a hardware fact: a ceiling on each amp's level from the
+	 * ADT, for a machine whose speaker-config rows have not been read on
+	 * real hardware yet. The amp then runs at the lower of its row and
+	 * this value, never above the gain the driver gave it before. Zero:
+	 * no ceiling, the ADT row alone.
+	 */
+	int gain_policy_max;
+	/*
 	 * The speakers can only be fed from the secondary front-end: each
 	 * front-end owns the DMA channel of one serializer (AOP-fed models).
 	 */
@@ -2926,6 +2934,16 @@ static int macaudio_tas5770_level(struct device_node *amp)
 }
 
 /*
+ * The amp level after the machine's policy ceiling (gain_policy_max), if it
+ * has one. Errors and levels at or below the ceiling pass through.
+ */
+static int macaudio_amp_level_policy(const struct macaudio_platform_cfg *cfg, int level)
+{
+	return cfg->gain_policy_max && level > cfg->gain_policy_max ?
+		cfg->gain_policy_max : level;
+}
+
+/*
  * A fixed ceiling holds only at the amp level it was computed for.
  */
 static bool macaudio_amp_level_allowed(const struct macaudio_platform_cfg *cfg, int level)
@@ -2997,6 +3015,11 @@ static int macaudio_limit_amp_levels(struct snd_soc_card *card)
 		level = tas ? macaudio_tas5770_level(np) : macaudio_sn012776_level(np);
 		if (level < 0)
 			return dev_err_probe(card->dev, level, "%pOF: no amp level\n", np);
+		if (macaudio_amp_level_policy(ma->cfg, level) != level) {
+			dev_info(card->dev, "%pOF: amp level %d from the ADT, held at the policy ceiling %d\n",
+				 np, level, ma->cfg->gain_policy_max);
+			level = ma->cfg->gain_policy_max;
+		}
 		snprintf(name, sizeof(name), "%s%sAmp Gain Volume",
 			 component->name_prefix ?: "",
 			 component->name_prefix ? " " : "");
@@ -4791,8 +4814,15 @@ static struct macaudio_platform_cfg macaudio_j274_cfg = {
 	true,	AMP_TAS5770,	SPKR_1W,	false,	-20,
 };
 
+/*
+ * gain_policy_max 15 is the cap this driver gave the J293 before the gains
+ * came from the ADT, not a value read from the Mac. Nobody has read a
+ * J293's four speaker-config rows on hardware yet, so no J293 amp runs above
+ * its old gain. Drop it once a J293 owner has posted the rows.
+ */
 static struct macaudio_platform_cfg macaudio_j293_cfg = {
 	true,	AMP_TAS5770,	SPKR_2W,	true,	-20,
+	.gain_policy_max = 15,
 };
 
 static struct macaudio_platform_cfg macaudio_j313_cfg = {

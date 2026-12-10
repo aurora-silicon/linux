@@ -137,6 +137,18 @@ static void macaudio_tas_levels_every_amp(struct kunit *test)
 							     "macaudio-kunit-tas-codec-wrong"));
 }
 
+/* J293 holds its old cap as a policy ceiling; other boards take the ADT row as is */
+static void macaudio_amp_level_policy_ceiling(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, macaudio_amp_level_policy(&macaudio_j293_cfg, 18), 15);
+	KUNIT_EXPECT_EQ(test, macaudio_amp_level_policy(&macaudio_j293_cfg, 15), 15);
+	KUNIT_EXPECT_EQ(test, macaudio_amp_level_policy(&macaudio_j293_cfg, 4), 4);
+	KUNIT_EXPECT_EQ(test, macaudio_amp_level_policy(&macaudio_j293_cfg, -ERANGE), -ERANGE);
+	KUNIT_EXPECT_EQ(test, macaudio_amp_level_policy(&macaudio_j313_cfg, 18), 18);
+	KUNIT_EXPECT_EQ(test, macaudio_amp_level_policy(&macaudio_j274_cfg, 20), 20);
+	KUNIT_EXPECT_EQ(test, macaudio_amp_level_policy(&macaudio_j316_cfg, 20), 20);
+}
+
 /* Speaker Sense PCM detection across MCA, V/I-sensed AOP, J700 spkr-tap, and sense-less AOP */
 static void macaudio_cpu_sense_dma_names(struct kunit *test)
 {
@@ -163,6 +175,7 @@ static struct kunit_case macaudio_level_cases[] = {
 	KUNIT_CASE(macaudio_tas_level_from_row),
 	KUNIT_CASE(macaudio_tas_level_rejects),
 	KUNIT_CASE(macaudio_tas_levels_every_amp),
+	KUNIT_CASE(macaudio_amp_level_policy_ceiling),
 	KUNIT_CASE(macaudio_levels_v2_only_requires_dcblocker),
 	KUNIT_CASE(macaudio_cpu_sense_dma_names),
 	{}
