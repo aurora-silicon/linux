@@ -41,10 +41,12 @@ const M5_TAIL_SLICES: [(usize, u64); 5] =
 /// Bytes of the M5 slices after the segment tile maps.
 const M5_TAIL_BYTES: u64 = 0x4_0000;
 
-/// Grown records and TPC objects take GPU VA from one device-wide arena directly above the
-/// render graphs' compact slices (`SksmRenderLayout`, which end here), in the part of the
-/// compact window userspace leaves the kernel. The TA and register lists carry 32-bit offsets
-/// from `0x10_0000_0000` there.
+/// Grown records and TPC objects take GPU VA directly above the render graphs' compact slices
+/// (`SksmRenderLayout`, which end here), in the part of the compact window userspace leaves the
+/// kernel: on M5 from their client VM's own window (`Vm::alloc_window_va`), as stock maps a render
+/// pair's objects in its client's compact window only (g17/buffer/compact.rs, target.rs
+/// `Object::new`); on G17P from one device-wide arena, since they are aliased in the firmware's
+/// lower table too. The TA and register lists carry 32-bit offsets from `0x10_0000_0000` there.
 pub(crate) const fn target_arena_start(is_m5: bool) -> u64 {
     SKSM_RENDER_COMPACT_BASE + 32 * sksm_render_compact_slice(is_m5)
 }
@@ -355,17 +357,20 @@ pub(crate) const fn stamp_passed(current: u32, target: u32) -> bool {
 /// The arena a grown object's VA comes from.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum VaFrom {
-    /// The grown-target arena (`Firmware::alloc_target_va`).
+    /// The device's grown-target arena (`Firmware::alloc_target_va`).
     Targets,
     /// The M5 compute pools' arena (`Firmware::alloc_pool_va`).
     Pools,
+    /// The client VM's own window (`Vm::alloc_window_va`): the object is mapped there only.
+    Window,
 }
 
 /// A grown records or TPC object (or an M5 compute pool grown for a plan, or a G17P tiler heap
-/// extension): a GEM BO mapped read-write at `gva` in the owning client's VM and in the
-/// firmware's lower table, and charged to the device memory budget. `bytes` is the GPU VA it
-/// spans. Dropping it removes the lower-table mapping and gives the VA back, then frees the BO
-/// and the charge; its owner removes the client mapping first.
+/// extension): a GEM BO mapped read-write at `gva` in the owning client's VM and, unless its VA is
+/// from that VM's window, in the firmware's lower table, and charged to the device memory budget.
+/// `bytes` is the GPU VA it spans. Its owner removes the client mapping, and gives back a VA from
+/// the client's window (`SksmTargets::discard`); dropping it then removes the lower-table mapping
+/// and gives back a device arena's VA, and frees the BO and the charge.
 pub(crate) struct GrownObj {
     fw: Arc<Firmware>,
     pub(crate) gva: u64,
@@ -378,18 +383,6 @@ pub(crate) struct GrownObj {
 }
 
 impl GrownObj {
-    /// Allocate, charge and map an object of `bytes` (page aligned) in `vm` and the lower table
-    /// at VA from the grown-target arena. On failure nothing stays mapped, reserved or charged.
-    fn new(
-        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
-        fw: &Arc<Firmware>,
-        vm: &Vm,
-        bytes: u64,
-        cpu: bool,
-    ) -> Result<Self> {
-        Self::alloc(ddev, fw, vm, VaFrom::Targets, bytes, cpu, None)
-    }
-
     /// A G17P tiler heap extension: `blocks` blocks of `blk` bytes, one every `stride` bytes of
     /// GPU VA from the grown-target arena, on the 32 KiB compact page, as a render graph places
     /// its own heap blocks (stock `Tvb::map_block`, `g17/buffer.rs:491-519`). The VA after each
@@ -414,7 +407,8 @@ impl GrownObj {
         )
     }
 
-    /// As `new`, for an M5 compute pool, at VA from the pools' arena.
+    /// Allocate, charge and map an M5 compute pool of `bytes` (page aligned) at VA from the
+    /// pools' arena. On failure nothing stays mapped, reserved or charged.
     pub(crate) fn new_pool(
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         fw: &Arc<Firmware>,
@@ -424,8 +418,9 @@ impl GrownObj {
         Self::alloc(ddev, fw, vm, VaFrom::Pools, bytes, false, None)
     }
 
-    /// `bytes` of backing at VA from `from`'s arena; with `blocks`, as blocks of `blk` bytes one
-    /// every `stride` bytes of VA.
+    /// Allocate, charge and map an object of `bytes` (page aligned) at VA from `from`; with
+    /// `blocks`, as blocks of `blk` bytes one every `stride` bytes of VA. On failure nothing stays
+    /// mapped, reserved or charged.
     fn alloc(
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         fw: &Arc<Firmware>,
@@ -469,6 +464,7 @@ impl GrownObj {
         let gva = match from {
             VaFrom::Targets => fw.alloc_target_va(span, align)?,
             VaFrom::Pools => fw.alloc_pool_va(span)?,
+            VaFrom::Window => vm.alloc_window_va(span)?,
         };
         let obj = Self {
             fw: fw.clone(),
@@ -480,8 +476,12 @@ impl GrownObj {
             _charge: charge,
         };
         let map = |va: u64, pages: &[u64]| {
-            vm.map_internal_pages(va, pages)
-                .and_then(|()| fw.map_lower_pages(va, pages))
+            vm.map_internal_pages(va, pages).and_then(|()| {
+                if from == VaFrom::Window {
+                    return Ok(());
+                }
+                fw.map_lower_pages(va, pages)
+            })
         };
         let mapped = match blocks {
             None => map(gva, &pages),
@@ -492,9 +492,14 @@ impl GrownObj {
         };
         if let Err(e) = mapped {
             vm.unmap_internal_ranges(&[(gva, span)]);
+            if from == VaFrom::Window {
+                vm.free_window_va(gva);
+            }
             return Err(e);
         }
-        fw.sync_and_tlbi_fw();
+        if from != VaFrom::Window {
+            fw.sync_and_tlbi_fw();
+        }
         Ok(obj)
     }
 
@@ -513,10 +518,16 @@ impl GrownObj {
 
 impl Drop for GrownObj {
     fn drop(&mut self) {
-        self.fw.unmap_lower_range(self.gva, self.bytes);
         match self.from {
-            VaFrom::Targets => self.fw.free_target_va(self.gva),
-            VaFrom::Pools => self.fw.free_pool_va(self.gva),
+            VaFrom::Targets => {
+                self.fw.unmap_lower_range(self.gva, self.bytes);
+                self.fw.free_target_va(self.gva);
+            }
+            VaFrom::Pools => {
+                self.fw.unmap_lower_range(self.gva, self.bytes);
+                self.fw.free_pool_va(self.gva);
+            }
+            VaFrom::Window => {}
         }
     }
 }
@@ -534,9 +545,9 @@ pub(crate) struct TargetRefusal {
 /// graph's default objects when a target needs it, and the grown objects they replaced while a
 /// render that used them may still run.
 ///
-/// Grown objects are mapped only in the VM the graph is bound to, and `release` removes them
-/// before the graph leaves it, so the graph goes back to its default objects whenever it is
-/// checked in.
+/// Grown objects are mapped in the VM the graph is bound to (and on G17P in the lower table),
+/// and `release` removes them before the graph leaves it, so the graph goes back to its default
+/// objects whenever it is checked in.
 pub(crate) struct SksmTargets {
     is_m5: bool,
     stride: u64,
@@ -596,16 +607,47 @@ impl SksmTargets {
         !self.retired.is_empty()
     }
 
+    /// Where grown objects take VA from.
+    #[inline]
+    fn va_from(&self) -> VaFrom {
+        if self.is_m5 {
+            VaFrom::Window
+        } else {
+            VaFrom::Targets
+        }
+    }
+
+    /// `(bytes, largest free range)` of the arena grown objects take VA `from`.
+    fn arena(from: VaFrom, fw: &Firmware, vm: &Vm) -> (u64, u64) {
+        match from {
+            VaFrom::Window => (vm.window_bytes(), vm.window_free()),
+            _ => (fw.target_arena_bytes(), fw.target_arena_free()),
+        }
+    }
+
+    /// Remove a grown object from `vm`, the VM the graph is bound to, give back its VA there if
+    /// it is from `vm`'s window, and free it. Never allocates.
+    fn discard(vm: &Vm, obj: GrownObj) {
+        vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
+        if obj.from == VaFrom::Window {
+            vm.free_window_va(obj.gva);
+        }
+        drop(obj);
+    }
+
     /// Free the replaced objects whose last render has finished on both TA and fragment, given
     /// the stamps firmware last wrote for each. Process context only.
     pub(crate) fn sweep(&mut self, vm: &Vm, ta: u32, fs: u32) {
         let done = |st: u32| stamp_passed(ta, st) && stamp_passed(fs, st);
-        for (obj, st) in self.retired.iter() {
-            if done(*st) {
-                vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
+        let mut i = 0;
+        while i < self.retired.len() {
+            if done(self.retired[i].1) {
+                let (obj, _) = self.retired.swap_remove(i);
+                Self::discard(vm, obj);
+            } else {
+                i += 1;
             }
         }
-        self.retired.retain(|(_, st)| !done(*st));
     }
 
     /// Make the objects in use hold `layout`, growing whichever does not: a new object is
@@ -622,17 +664,18 @@ impl SksmTargets {
         busy: Option<u32>,
     ) -> core::result::Result<(), TargetRefusal> {
         let is_m5 = self.is_m5;
+        let from = self.va_from();
         let refuse = |err: Error, need: u64| TargetRefusal {
             err,
             need,
-            avail: fw.target_arena_free(),
+            avail: Self::arena(from, fw, vm).1,
         };
         let growth = plan_growth(
             self.stride,
             &self.geometry,
             layout,
             is_m5,
-            fw.target_arena_bytes(),
+            Self::arena(from, fw, vm).0,
         )
         .map_err(|e| refuse(e, growth_from_default(layout, is_m5).bytes(is_m5)))?;
         if growth == Growth::default() {
@@ -645,7 +688,7 @@ impl SksmTargets {
                 .map_err(|_| refuse(ENOMEM, need))?;
         }
         if let Some(geometry) = growth.geometry {
-            let obj = GrownObj::new(ddev, fw, vm, geometry.bytes(is_m5), false)
+            let obj = GrownObj::alloc(ddev, fw, vm, from, geometry.bytes(is_m5), false, None)
                 .map_err(|e| refuse(e, need))?;
             if let Some(old) = self.tpc.replace(obj) {
                 self.retire(vm, old, busy);
@@ -654,7 +697,8 @@ impl SksmTargets {
         }
         if let Some(stride) = growth.stride {
             let bytes = sat_mul(stride, sksm_render_slots(is_m5) as u64);
-            let obj = GrownObj::new(ddev, fw, vm, bytes, true).map_err(|e| refuse(e, need))?;
+            let obj = GrownObj::alloc(ddev, fw, vm, from, bytes, true, None)
+                .map_err(|e| refuse(e, need))?;
             if let Some(old) = self.records.replace(obj) {
                 self.retire(vm, old, busy);
             }
@@ -672,10 +716,7 @@ impl SksmTargets {
                     core::mem::forget(obj);
                 }
             }
-            None => {
-                vm.unmap_internal_ranges(&[(old.gva, old.bytes)]);
-                drop(old);
-            }
+            None => Self::discard(vm, old),
         }
     }
 
@@ -683,13 +724,12 @@ impl SksmTargets {
     /// to the default objects. Only once no render may use them: the graph is drained, killed
     /// or past a GPU recovery. Never allocates.
     pub(crate) fn release(&mut self, vm: &Vm) {
-        let grown = Iterator::chain(self.records.iter(), self.tpc.iter());
-        for obj in Iterator::chain(grown, self.retired.iter().map(|(o, _)| o)) {
-            vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
+        for obj in Iterator::chain(self.records.take().into_iter(), self.tpc.take()) {
+            Self::discard(vm, obj);
         }
-        self.records = None;
-        self.tpc = None;
-        self.retired.clear();
+        for (obj, _) in self.retired.drain_all() {
+            Self::discard(vm, obj);
+        }
         self.stride = DEFAULT_RECORD_STRIDE;
         self.geometry = TpcGeometry::default_for(self.is_m5);
     }

@@ -32,7 +32,7 @@ use crate::fw::{
 };
 use crate::gem::{self, AuroraBo};
 use crate::shim;
-use crate::target::target_arena_end;
+use crate::target::{target_arena_end, target_arena_start, VaArena};
 use crate::uat::{PgTable, Uat, PTE_GPU_FW_SHARED_RW, PTE_GPU_SHARED_RO, PTE_GPU_SHARED_RW};
 
 const DEFAULT_KERNEL_HOLE_START: u64 = 0x70_0000_0000;
@@ -669,6 +669,10 @@ pub(crate) struct Vm {
     #[pin]
     sksm_wn: SpinLock<WnTable>,
     classic_render_mapped_pair: AtomicU32,
+    /// M5: the part of this VM's compact window its render graphs' grown target objects take VA
+    /// from (`target.rs`). A leaf lock: held only to pick or give back a range.
+    #[pin]
+    target_window: Mutex<VaArena>,
     #[pin]
     classic_compute_state: Mutex<Option<KBox<VmClassicComputeState>>>,
     #[pin]
@@ -771,6 +775,10 @@ impl Vm {
                     lease: [None; SKSM_WN_COUNT],
                 }),
                 classic_render_mapped_pair: AtomicU32::new(u32::MAX),
+                target_window <- new_mutex!(VaArena::new(
+                    target_arena_start(true),
+                    target_arena_end(true),
+                )),
                 classic_compute_state <- new_mutex!(None),
                 classic_render_pipe <- new_mutex!(None),
                 inner <- new_mutex!(VmInner {
@@ -790,6 +798,27 @@ impl Vm {
         };
         crate::shim::vma_allow(vm.status_bo.as_raw(), owner_file)?;
         Ok(vm)
+    }
+
+    /// Reserve `bytes` of GPU VA in this VM's grown-target window (`ENOMEM` when no free range
+    /// holds them).
+    pub(crate) fn alloc_window_va(&self, bytes: u64) -> Result<u64> {
+        self.target_window.lock().alloc(bytes, PAGE_SIZE as u64)
+    }
+
+    /// Give back the grown-target window range at `gva`.
+    pub(crate) fn free_window_va(&self, gva: u64) {
+        self.target_window.lock().free(gva);
+    }
+
+    /// Bytes the grown-target window spans.
+    pub(crate) fn window_bytes(&self) -> u64 {
+        self.target_window.lock().bytes()
+    }
+
+    /// Bytes of the largest free range in the grown-target window.
+    pub(crate) fn window_free(&self) -> u64 {
+        self.target_window.lock().largest_free()
     }
 
     /// The ASID this VM's work runs under: stable while a queue is attached (`attach_queue`).

@@ -4195,6 +4195,25 @@ mod tests {
             plan_growth(DEFAULT_RECORD_STRIDE, &def_m5, &max, true, m5_arena),
             Err(E2BIG)
         );
+        /* vkd3d's attachmentless 16384^2 pass, which hk clamps to 32 layers: 320 MiB of records
+         * and a 2688 MiB TPC object. Stock refuses it, since a render pair of 64 records needs
+         * more than its 4 GiB compact window (m5_render_submission.rs:186-203). Each M5 VM's own
+         * window holds one, where the device-wide arena held one for the whole device. */
+        let vkd3d = layout(16384, 16384, 32, 32, 2);
+        let g = plan_growth(DEFAULT_RECORD_STRIDE, &def_m5, &vkd3d, true, m5_arena).unwrap();
+        let rec = 8 * g.stride.unwrap();
+        let tpc = g.geometry.unwrap().bytes(true);
+        assert_eq!((rec, tpc), (8 * 0x280_4000, 0xa804_0000));
+        assert!(rec + tpc <= m5_arena);
+        let mut windows = [
+            VaArena::new(target_arena_start(true), target_arena_end(true)),
+            VaArena::new(target_arena_start(true), target_arena_end(true)),
+        ];
+        for w in windows.iter_mut() {
+            assert!(w.alloc(tpc, chip::PAGE_SIZE as u64).is_ok());
+            assert!(w.alloc(rec, chip::PAGE_SIZE as u64).is_ok());
+            assert_eq!(w.alloc(tpc, chip::PAGE_SIZE as u64), Err(ENOMEM));
+        }
 
         /* Firmware stamps compare modulo 2^32. */
         assert!(stamp_passed(0x100, 0x100));
