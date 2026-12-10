@@ -5134,19 +5134,20 @@ impl Firmware {
     }
 
     /// Install an M5 compute or render `PagePoolDescriptor` row (`cmd::encode_sksm_page_pool_m5`)
-    /// at `slot` (0x40-byte stride).
-    pub(crate) fn sksm_install_page_pool_m5(&self, slot: u32, row: &[u8; 0x40]) {
+    /// at `slot`, the row's length apart: 0x40 bytes, or 0x20 in the common 26A428 interface's
+    /// G17P form.
+    pub(crate) fn sksm_install_page_pool_m5(&self, slot: u32, row: &[u8]) {
         let pp_cpu = self.sksm_pp_cpu.load(Ordering::Acquire) as usize as *mut u8;
-        let off = (slot as usize) * 0x40;
-        if pp_cpu.is_null() || off + 0x40 > PAGE_SIZE {
+        let off = (slot as usize) * row.len();
+        if pp_cpu.is_null() || off + row.len() > PAGE_SIZE {
             return;
         }
-        // SAFETY: `off + 0x40 <= PAGE_SIZE` inside `page_pool_desc`.
+        // SAFETY: `off + row.len() <= PAGE_SIZE` inside `page_pool_desc`.
         unsafe {
-            core::ptr::copy_nonoverlapping(row.as_ptr(), pp_cpu.add(off), 0x40);
+            core::ptr::copy_nonoverlapping(row.as_ptr(), pp_cpu.add(off), row.len());
         }
         // SAFETY: aligned cache clean.
-        unsafe { shim::clean_range(pp_cpu.add(off), 64) };
+        unsafe { shim::clean_range(pp_cpu.add(off & !63), 64) };
         shim::dsb_sy();
     }
 

@@ -1410,6 +1410,10 @@ impl SksmRenderLayout {
 #[derive(Copy, Clone)]
 pub(crate) struct SksmPoolLayout {
     is_m5: bool,
+    /// M5: the board keeps its pools in the G17P form of the common 26A428 interface (stock
+    /// `j813_pools`, g17/fw/m5/pool.rs:24-41): 0x40-byte run-list slots, a G17P-form control and
+    /// four-word page-pool rows.
+    common26: bool,
     is_render: bool,
     gva: u64,
     /// M5: directory entries (4 KiB pages) of the board's inventory.
@@ -1443,6 +1447,7 @@ impl SksmPoolLayout {
             let table_bytes = G17P_POOL_PAGE_LIST_BYTES + G17P_POOL_RUN_LIST_BYTES;
             Self {
                 is_m5,
+                common26: false,
                 is_render,
                 gva,
                 dir_entries: 0,
@@ -1465,9 +1470,17 @@ impl SksmPoolLayout {
     ) -> Self {
         let dir_entries = board.dir_entries();
         let blk_bytes = board.block_bytes();
-        let table_bytes = (dir_entries as usize) * 8 + PAGE_SIZE;
+        /* The freelist: a page of 8-byte entries, or in the G17P form one 0x40-byte slot per
+         * block, rounded up to pages (stock `PoolGeometry::with_kind`, g17/fw/m5/pool.rs:165-178). */
+        let freelist_bytes = if board.common26 {
+            (blocks * 0x40 + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)
+        } else {
+            PAGE_SIZE
+        };
+        let table_bytes = (dir_entries as usize) * 8 + freelist_bytes;
         Self {
             is_m5: true,
+            common26: board.common26,
             is_render,
             gva,
             dir_entries,
@@ -1530,9 +1543,14 @@ impl SksmPoolLayout {
         }
         if self.is_m5 {
             let pages_per_blk = self.blk_bytes / 0x1000;
+            let freelist = if self.common26 {
+                (self.blocks - 1) * 0x40 + 8
+            } else {
+                self.blocks * 8
+            };
             [
                 (0, self.blocks * pages_per_blk * 8),
-                (self.m5_dir_bytes(), self.blocks * 8),
+                (self.m5_dir_bytes(), freelist),
             ]
         } else {
             let run_stride = if self.is_render { 0x40 } else { 8 };
@@ -1556,7 +1574,13 @@ impl SksmPoolLayout {
             if pages_per_blk != 0 && q < self.blocks * pages_per_blk {
                 return bva(q / pages_per_blk) + ((q % pages_per_blk) as u64) * 0x1000;
             }
-            if q >= dir_q && q < dir_q + self.blocks {
+            /* The G17P form's slots name each block with bit 61 set (stock `encode_freelist`,
+             * g17/fw/m5/pool.rs:213-225). */
+            if self.common26 {
+                if q >= dir_q && (q - dir_q) % 8 == 0 && (q - dir_q) / 8 < self.blocks {
+                    return bva((q - dir_q) / 8) | (1 << 61);
+                }
+            } else if q >= dir_q && q < dir_q + self.blocks {
                 return bva(q - dir_q);
             }
             0
@@ -1587,7 +1611,11 @@ impl SksmPoolLayout {
             let pages_per_blk = self.blk_bytes / 0x1000;
             for blk in 0..self.blocks {
                 let bva = blocks_gva + (blk as u64) * (self.blk_bytes as u64);
-                put_u64(buf, dir_bytes + blk * 8, bva);
+                if self.common26 {
+                    put_u64(buf, dir_bytes + blk * 0x40, bva | (1 << 61));
+                } else {
+                    put_u64(buf, dir_bytes + blk * 8, bva);
+                }
                 for pg in 0..pages_per_blk {
                     put_u64(
                         buf,
@@ -1625,6 +1653,29 @@ impl SksmPoolLayout {
         row: &mut [u8; 0x40],
     ) {
         let freelist_gva = self.gva + self.m5_dir_bytes() as u64;
+        if self.common26 {
+            cmd::encode_sksm_freelist_common26(
+                ctrl,
+                fl_slot,
+                self.gva,
+                freelist_gva,
+                state_va,
+                self.blocks as u32,
+                self.dir_entries,
+                self.blk_bytes,
+                self.is_render,
+            );
+            let at = self.completed_offset();
+            ctrl[at..at + 8].copy_from_slice(&completed);
+            cmd::encode_sksm_page_pool_common26(
+                row,
+                self.gva,
+                self.blocks,
+                self.dir_entries,
+                self.blk_bytes,
+            );
+            return;
+        }
         cmd::encode_sksm_freelist_m5(
             ctrl,
             fl_slot,
@@ -1648,6 +1699,26 @@ impl SksmPoolLayout {
         );
     }
 
+    /// Where the M5 control keeps the firmware-completed counter: +0x74, or +0x54 in the G17P
+    /// form (stock `completed_offset`, g17/fw/m5/pool.rs:34-39).
+    const fn completed_offset(&self) -> usize {
+        if self.common26 {
+            0x54
+        } else {
+            0x74
+        }
+    }
+
+    /// The page-pool row of an M5 board: eight words, or in the G17P form the first four, 0x20
+    /// apart (stock `set_m5_uma`, g17/initdata.rs:670-690).
+    const fn row_bytes(&self) -> usize {
+        if self.common26 {
+            0x20
+        } else {
+            0x40
+        }
+    }
+
     /// Encode the pool's FreeList control/state and install it in firmware slot `fl_slot`.
     fn install(&self, fw: &Firmware, fl_slot: u32, fl_ctrl: &FwObj, fl_state: &FwObj) {
         if self.is_m5 {
@@ -1660,7 +1731,7 @@ impl SksmPoolLayout {
             }
             fl_ctrl.clean_range(0, 0x100);
             fl_state.clean_range(0, 0x40);
-            fw.sksm_install_page_pool_m5(fl_slot, &row);
+            fw.sksm_install_page_pool_m5(fl_slot, &row[..self.row_bytes()]);
         } else {
             // SAFETY: `fl_ctrl` & `fl_state` are 16 KiB coherent DMA pages.
             unsafe {
@@ -1689,10 +1760,11 @@ impl SksmPoolLayout {
     /// free-list state, as stock `write_pages` does when a compute pool's backing changes.
     fn reinstall_m5(&self, fw: &Firmware, fl_slot: u32, fl_ctrl: &FwObj, fl_state: &FwObj) {
         let mut completed = [0u8; 8];
-        // SAFETY: `fl_ctrl` is a 16 KiB coherent DMA page; `0x74 + 8` is inside its first 0x100.
+        let at = self.completed_offset();
+        // SAFETY: `fl_ctrl` is a 16 KiB coherent DMA page; `at + 8` is inside its first 0x100.
         unsafe {
-            shim::flush_inval_range(fl_ctrl.cpu.add(0x40), 64);
-            core::ptr::copy_nonoverlapping(fl_ctrl.cpu.add(0x74), completed.as_mut_ptr(), 8);
+            shim::flush_inval_range(fl_ctrl.cpu.add(at & !63), 128);
+            core::ptr::copy_nonoverlapping(fl_ctrl.cpu.add(at), completed.as_mut_ptr(), 8);
         }
         self.reinstall_m5_completed(fw, fl_slot, fl_ctrl, fl_state, completed);
     }
@@ -1714,7 +1786,7 @@ impl SksmPoolLayout {
             self.encode_m5_freelist(fl_slot, fl_state.gpu_va, completed, cs, &mut row);
         }
         fl_ctrl.clean_range(0, 0x100);
-        fw.sksm_install_page_pool_m5(fl_slot, &row);
+        fw.sksm_install_page_pool_m5(fl_slot, &row[..self.row_bytes()]);
     }
 }
 

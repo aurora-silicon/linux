@@ -959,6 +959,55 @@ pub(crate) fn encode_sksm_freelist_m5(
     }
 }
 
+/// Initialize the free-list control (0x100 B) of a pool on the common 26A428 interface, in the
+/// G17P form macOS 27.0 leaves on the J813: run cursor +0x48 (eight qwords per 0x40-byte slot),
+/// state +0x4c, completed +0x54, class +0x60 (stock `encode_j813_state`,
+/// g17/fw/m5/pool.rs:283-306).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_sksm_freelist_common26(
+    ctrl: &mut [u8],
+    slot: u32,
+    dir_va: u64,
+    freelist_va: u64,
+    submitted_va: u64,
+    blocks: u32,
+    dir_entries: u32,
+    block_bytes: usize,
+    is_render: bool,
+) {
+    ctrl[..0x100].fill(0);
+    let pages = blocks * ((block_bytes >> 12) as u32);
+    put_u32(ctrl, 0x00, if is_render { 1 } else { 3 });
+    put_u32(ctrl, 0x08, slot);
+    put_u32(ctrl, 0x10, 1);
+    put_u64(ctrl, 0x14, dir_va);
+    put_u32(ctrl, 0x1c, dir_entries);
+    put_u32(ctrl, 0x24, pages);
+    put_u32(ctrl, 0x2c, pages);
+    put_u64(ctrl, 0x30, freelist_va);
+    put_u32(ctrl, 0x48, blocks * 8);
+    put_u64(ctrl, 0x4c, submitted_va);
+    put_u32(ctrl, 0x5c, u32::from(!is_render));
+    put_u32(ctrl, 0x60, if is_render { 2 } else { 1 });
+}
+
+/// Encode a pool's page-pool row on the common 26A428 interface: the first four words of the
+/// M5 descriptor, 0x20 bytes (stock `initial_uma_descriptor` and `set_m5_uma`,
+/// g17/fw/m5/pool.rs:244-256, g17/initdata.rs:670-690).
+pub(crate) fn encode_sksm_page_pool_common26(
+    row: &mut [u8],
+    dir_va: u64,
+    blocks: usize,
+    dir_entries: u32,
+    block_bytes: usize,
+) {
+    let pages = (blocks as u64) * ((block_bytes as u64) >> 12);
+    row[..0x20].fill(0);
+    put_u64(row, 0x00, dir_va >> 7);
+    put_u64(row, 0x08, pages << 32);
+    put_u64(row, 0x10, pages | (u64::from(dir_entries) << 32));
+}
+
 /// Encode an M5 (G17S) compute or render `PagePoolDescriptor` row (0x40 B) in the G17S block
 /// format as a fresh pool has it (stock `g17/fw/m5/pool.rs` `initial_uma_descriptor`). Firmware
 /// moves its allocation cursors and counts in the row as it hands out blocks.

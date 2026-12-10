@@ -7268,6 +7268,37 @@ mod tests {
         }
     }
 
+    /// The common 26A428 GPU's pools are stock's, byte for byte: each digest is that of stock's own
+    /// control, page-pool row, directory and freelist for the J813's compute and render pool of
+    /// eight blocks (`encode_g17s_compute_state`, `encode_g17s_render_state`,
+    /// `initial_uma_descriptor`, `encode_directory`, `encode_freelist`, g17/fw/m5/pool.rs), the
+    /// blocks right after the tables.
+    #[test]
+    fn test_common26_pools_match_stock() {
+        for (is_render, expected) in [
+            (false, 0xb6bc_88be_f745_70dbu64),
+            (true, 0x4c46_7813_b8ed_e803),
+        ] {
+            let l =
+                queue::SksmPoolLayout::m5_with_blocks(&chip::M5_J813, is_render, 0x30_0000_0000, 8);
+            let mut ctrl = [0u8; 0x100];
+            let mut row = [0u8; 0x40];
+            l.encode_m5_freelist(35, 0xffff_fe00_1500_4000, [0; 8], &mut ctrl, &mut row);
+            let mut tables: KVVec<u8> = ok!(KVVec::with_capacity(l.table_bytes, GFP_KERNEL));
+            ok!(tables.resize(l.table_bytes, 0, GFP_KERNEL));
+            l.encode_tables(&mut tables);
+            let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+            let parts = [&ctrl[..], ok!(row.get(..0x20)), &tables[..]];
+            for part in parts {
+                for &byte in part {
+                    digest = (digest ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+                }
+            }
+            assert_eq!(l.table_bytes, 0x40_4000);
+            assert_eq!(digest, expected);
+        }
+    }
+
     #[test]
     fn test_m5_initdata_abi_profiles() {
         let spec = ok!(chip::select_t6050(0x0b04_1100, 0x0011_040a));
