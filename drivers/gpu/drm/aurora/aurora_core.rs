@@ -2761,12 +2761,14 @@ mod tests {
     #[test]
     fn test_sksm_target_growth() {
         use target::{
-            plan_growth, stamp_passed, target_arena_end, Growth, SksmTargetLayout, TargetArena,
-            TpcGeometry, DEFAULT_RECORD_STRIDE, TARGET_ARENA_START,
+            plan_growth, stamp_passed, target_arena_end, target_arena_start, Growth,
+            SksmTargetLayout, TargetArena, TpcGeometry, DEFAULT_RECORD_STRIDE,
         };
-        let m5_arena = target_arena_end(true) - TARGET_ARENA_START;
-        let neo_arena = target_arena_end(false) - TARGET_ARENA_START;
-        assert_eq!((m5_arena, neo_arena), (0xbe00_0000, 0x3e00_0000));
+        /* M5's 64 MiB slices leave its arena from 0x10_8200_0000, G17P's 32 MiB ones from
+         * 0x10_4200_0000. */
+        let m5_arena = target_arena_end(true) - target_arena_start(true);
+        let neo_arena = target_arena_end(false) - target_arena_start(false);
+        assert_eq!((m5_arena, neo_arena), (0x7e00_0000, 0x3e00_0000));
         let def_m5 = TpcGeometry::default_for(true);
         let def_neo = TpcGeometry::default_for(false);
         let layout = |w, h, layers, utile, clusters| {
@@ -2800,7 +2802,8 @@ mod tests {
                 geometry: Some(grown)
             }
         );
-        assert_eq!(g.bytes(true), 8 * 0x3_4000 + 0xec_0000);
+        /* A record per render slot: 64 on M5. */
+        assert_eq!(g.bytes(true), 64 * 0x3_4000 + 0xec_0000);
         assert_eq!(
             plan_growth(DEFAULT_RECORD_STRIDE, &def_neo, &uhd, false, neo_arena),
             Ok(Growth {
@@ -2878,7 +2881,7 @@ mod tests {
         assert!(!stamp_passed(0xffff_ff00, 0x100));
 
         /* First fit, ranges given back, no overlap. */
-        let base = TARGET_ARENA_START;
+        let base = target_arena_start(true);
         let mut a = TargetArena::new(base, base + 0x10_0000);
         assert_eq!(a.bytes(), 0x10_0000);
         let x = a.alloc(0x1_0000).unwrap();

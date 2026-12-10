@@ -764,8 +764,8 @@ impl Vm {
         if !spec.is_m5_family() && va < DEFAULT_KERNEL_HOLE_END && end > DEFAULT_KERNEL_HOLE_START {
             return true;
         }
-        /* SKSM (G17P & M5) render compact internal window: the render graphs' slices
-         * [0x10_0200_0000..0x10_4200_0000) and the grown-target arena above them, to
+        /* SKSM (G17P & M5) render compact internal window: the render graphs' slices from
+         * 0x10_0200_0000 (`target_arena_start`) and the grown-target arena above them, to
          * 0x10_8000_0000 on G17P and 0x11_0000_0000 on M5 (`target.rs`). */
         if !spec.is_classic()
             && va < target_arena_end(spec.is_m5_family())

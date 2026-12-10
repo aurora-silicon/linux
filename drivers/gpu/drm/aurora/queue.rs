@@ -40,8 +40,8 @@ use crate::resources::{self, ComputePolicy, PoolGeometry};
 use crate::ring::{self, DecodedCmd};
 use crate::shim;
 use crate::target::{
-    GrownObj, SksmTargetLayout, SksmTargets, TargetRefusal, TpcGeometry, DEFAULT_RECORD_STRIDE,
-    TARGET_ARENA_START,
+    target_arena_start, GrownObj, SksmTargetLayout, SksmTargets, TargetRefusal, TpcGeometry,
+    DEFAULT_RECORD_STRIDE,
 };
 use crate::vm::{
     Vm, WnLease, CLASSIC_RENDER_SLOTS, CLASSIC_TILEMAP_BYTES, CLASSIC_TPC_BYTES,
@@ -194,13 +194,27 @@ impl FwWaits {
     }
 }
 
-const SKSM_COMP_SLOTS: usize = 16;
-const SKSM_COMP_M5_DESC_SLOTS: usize = 32;
+/// Compute commands of one queue in flight before KICK waits for the oldest: stock's
+/// `COMPUTE_DEPTH` (hw/t8140.rs:448-450), on M5 and G17P alike. Each holds a descriptor and a
+/// record slot until it retires.
+const SKSM_COMP_WINDOW: usize = 64;
+const SKSM_COMP_DESC_SLOTS: usize = SKSM_COMP_WINDOW;
 const SKSM_COMP_REC_SLOTS: usize = 64;
 const SKSM_COMP_DESC_STRIDE: usize = 0x4000;
 const SKSM_COMP_REC_STRIDE: usize = 0x2000;
-pub(crate) const SKSM_RENDER_SLOTS: usize = 8;
-const SKSM_RENDER_REC_SLOTS: usize = 32;
+/// Renders of one queue in flight before KICK waits for the oldest, each in its own descriptor,
+/// state and target-record slot: stock's depth for a queue on one render pair
+/// (`render_depth_for`, g17/pairs.rs:55-87), 64 on M5, whose scene table has 0x50 entries
+/// (g17/fw/m5/pool.rs:56), and 32 on G17P, whose scratch table has 0x24 (g17/fw/buffer.rs:12).
+pub(crate) const fn sksm_render_slots(is_m5: bool) -> usize {
+    if is_m5 {
+        64
+    } else {
+        32
+    }
+}
+pub(crate) const SKSM_RENDER_SLOTS_MAX: usize = sksm_render_slots(true);
+const SKSM_RENDER_REC_SLOTS: usize = 64;
 const SKSM_RENDER_DESC_STRIDE: usize = 0x8000;
 const SKSM_RENDER_REC_STRIDE: usize = 0x4000;
 /// Offset in a compute or render record of the ticks firmware writes for its command
@@ -209,8 +223,17 @@ const SKSM_REC_TS_OFF: usize = 0x1000;
 /* A record (and the ticks firmware writes into it) is reused only after its command retired:
  * a queue's commands in flight stay below its record slots (stock guards reuse with
  * `owns(ordinal)`, g17/queue/render/memory.rs:785-829). */
-const _: () = assert!(SKSM_RENDER_SLOTS < SKSM_RENDER_REC_SLOTS);
-const _: () = assert!(SKSM_COMP_SLOTS < SKSM_COMP_REC_SLOTS);
+/* With at most a window of commands in flight, the slot a new one takes was last used by a
+ * command that retired, and the stamp ring holds the window. A command adds at most four items
+ * to an item ring. */
+const _: () = assert!(SKSM_RENDER_SLOTS_MAX <= SKSM_RENDER_REC_SLOTS);
+const _: () = assert!(SKSM_COMP_WINDOW <= SKSM_COMP_REC_SLOTS);
+const _: () = assert!(SKSM_RENDER_SLOTS_MAX <= crate::fence::STAMP_RING_SIZE);
+const _: () = assert!(SKSM_COMP_WINDOW <= crate::fence::STAMP_RING_SIZE);
+const _: () = assert!(
+    (4 * SKSM_COMP_WINDOW) as u32 <= SKSM_ITEM_RING_ENTRIES
+        && (4 * SKSM_RENDER_SLOTS_MAX) as u32 <= SKSM_ITEM_RING_ENTRIES
+);
 const SKSM_STATE_SLOT_STRIDE: usize = 0x18000;
 /// SKSM render PB scratch (64 KiB) and discard (32 KiB) BO.
 const SKSM_PB_AUX_BYTES: usize = 0x18000;
@@ -529,9 +552,11 @@ impl SksmComputeLayout {
                 0x11_0400_0000 + slot * 0x0400_0000,
             )
         } else {
-            /* G17P: 32 x 32 MiB inside Mesa's [0x70_0000_0000..0x71_0000_0000) hole. */
+            /* G17P: 32 x 32 MiB inside Mesa's [0x70_0000_0000..0x71_0000_0000) hole: the kick
+             * ring and descriptors in its first MiB and a quarter, the queue state and pool from
+             * its second MiB. */
             let b = 0x70_0400_0000 + slot * 0x0200_0000;
-            (b, b)
+            (b, b + 0x0010_0000)
         };
         Self {
             is_m5,
@@ -542,11 +567,7 @@ impl SksmComputeLayout {
 
     #[inline]
     fn desc_slots(&self) -> usize {
-        if self.is_m5 {
-            SKSM_COMP_M5_DESC_SLOTS
-        } else {
-            SKSM_COMP_SLOTS
-        }
+        SKSM_COMP_DESC_SLOTS
     }
 
     /// Bytes of the operand-state object: the board's on M5 (`M5Board::operand`).
@@ -648,12 +669,22 @@ pub(crate) const SKSM_RENDER_MAPS: [GraphMap<RendObj>; 12] = [
     GraphMap::bulk(RendObj::Pool, ClientPerm::Rw, ClientPerm::Rw, true),
 ];
 
-/// The render graphs' compact-window slices: 32 x 32 MiB from here. Grown target objects take
-/// VA from the arena that starts where the last slice ends (`target.rs`).
-const SKSM_RENDER_COMPACT_BASE: u64 = 0x10_0200_0000;
-const SKSM_RENDER_COMPACT_SLICE: u64 = 0x0200_0000;
-const _: () =
-    assert!(SKSM_RENDER_COMPACT_BASE + 32 * SKSM_RENDER_COMPACT_SLICE == TARGET_ARENA_START);
+/// The render graphs' compact-window slices: 32 of them from here, 64 MiB each on M5, whose
+/// window of 64 renders needs 0x2478000 bytes, and 32 MiB on G17P. Grown target objects take VA
+/// from the arena that starts where the last slice ends (`target.rs`).
+pub(crate) const SKSM_RENDER_COMPACT_BASE: u64 = 0x10_0200_0000;
+pub(crate) const fn sksm_render_compact_slice(is_m5: bool) -> u64 {
+    if is_m5 {
+        0x0400_0000
+    } else {
+        0x0200_0000
+    }
+}
+const _: () = assert!(
+    SKSM_RENDER_COMPACT_BASE + 32 * sksm_render_compact_slice(true) == target_arena_start(true)
+        && SKSM_RENDER_COMPACT_BASE + 32 * sksm_render_compact_slice(false)
+            == target_arena_start(false)
+);
 /* One layout slot per render graph (`SksmRenderLayout::new` takes the pair index modulo 32). */
 const _: () = assert!(crate::fw::SKSM_RENDER_GRAPH_SLOTS == 32);
 
@@ -673,7 +704,7 @@ impl SksmRenderLayout {
         /* Compact-window layout inside [0x10_0200_0000 .. 0x10_4200_0000) (32 x 32 MiB slices,
          * cleanly inside Mesa's reserved [0x10_0200_0000 .. 0x10_8000_0000) G17P arena and
          * M5 [0x10_0000_0000 .. 0x11_0000_0000) compact_range, clear of G17P VDM alias heap). */
-        let cbase = SKSM_RENDER_COMPACT_BASE + slot * SKSM_RENDER_COMPACT_SLICE;
+        let cbase = SKSM_RENDER_COMPACT_BASE + slot * sksm_render_compact_slice(is_m5);
         /* Private 42-bit arena:
          *  - M5: control rings & descriptors in canonical arena [0x81_0000_0000..0x82_0000_0000)
          *        (above Mesa's [0x60..0x80] RO shadow, aliased RO into client VMs);
@@ -686,8 +717,9 @@ impl SksmRenderLayout {
                 0x12_0000_0000u64 + slot * 0x0800_0000,
             )
         } else {
+            /* The kick rings and the 32 descriptors in the first 2 MiB, then the pool. */
             let rb = 0x70_6000_0000u64 + slot * 0x0400_0000;
-            (rb, rb + 0x0010_0000)
+            (rb, rb + 0x0020_0000)
         };
         Self {
             is_m5,
@@ -705,6 +737,12 @@ impl SksmRenderLayout {
         } else {
             0x10000
         }
+    }
+
+    /// Render slots: descriptors, state and target records (`sksm_render_slots`).
+    #[inline]
+    pub(crate) fn slots(&self) -> usize {
+        sksm_render_slots(self.is_m5)
     }
 
     /// TVB `(blocks, block bytes, GPU VA stride)`: blocks sit at `stride` intervals with unmapped
@@ -729,19 +767,22 @@ impl SksmRenderLayout {
         SksmPoolLayout::new(self.is_m5, true, self.pool_gva)
     }
 
-    /// `(gva, bytes)` of `obj`.
+    /// `(gva, bytes)` of `obj`. The slice holds the PB pages from its start, the per-slot state
+    /// from 512 KiB, the per-slot target records from 8 MiB with the TPC object after them, and
+    /// the TVB from 28 MiB on M5 (16 MiB on G17P).
     pub(crate) fn range(&self, obj: RendObj) -> (u64, u64) {
-        let target_gva = self.cbase + 0x0020_0000;
+        let slots = self.slots() as u64;
+        let target_gva = self.cbase + 0x0080_0000;
         match obj {
             RendObj::TaKickRing => (self.ctrl_base, 0x20000),
             RendObj::FsKickRing => (self.ctrl_base + 0x0004_0000, 0x20000),
             RendObj::Descriptors => (
                 self.ctrl_base + 0x0008_0000,
-                (SKSM_RENDER_SLOTS * SKSM_RENDER_DESC_STRIDE) as u64,
+                slots * SKSM_RENDER_DESC_STRIDE as u64,
             ),
             RendObj::State => (
                 self.cbase + 0x0008_0000,
-                (SKSM_RENDER_SLOTS * SKSM_STATE_SLOT_STRIDE) as u64,
+                slots * SKSM_STATE_SLOT_STRIDE as u64,
             ),
             RendObj::PbPageList => (self.cbase, self.pb_page_bytes()),
             RendObj::Metrics => (self.cbase + 0x0002_0000, PAGE_SIZE as u64),
@@ -749,14 +790,12 @@ impl SksmRenderLayout {
             RendObj::PbDiscard => (self.cbase + 0x0006_0000, 2 * PAGE_SIZE as u64),
             RendObj::Tvb => {
                 let (n, blk, stride) = self.tvb_geometry();
-                (
-                    self.cbase + 0x00e0_0000,
-                    ((n - 1) as u64) * stride + blk as u64,
-                )
+                let at = if self.is_m5 { 0x01c0_0000 } else { 0x0100_0000 };
+                (self.cbase + at, ((n - 1) as u64) * stride + blk as u64)
             }
-            RendObj::TargetRec => (target_gva, SKSM_RENDER_SLOTS as u64 * DEFAULT_RECORD_STRIDE),
+            RendObj::TargetRec => (target_gva, slots * DEFAULT_RECORD_STRIDE),
             RendObj::Tpc => (
-                target_gva + SKSM_RENDER_SLOTS as u64 * DEFAULT_RECORD_STRIDE,
+                target_gva + slots * DEFAULT_RECORD_STRIDE,
                 self.target_bytes() as u64,
             ),
             RendObj::Pool => {
@@ -1103,7 +1142,7 @@ pub(crate) struct SksmComputeGraph {
     item_prod: u32,
     desc_slots: usize,
     rec_item_end: [Option<u32>; SKSM_COMP_REC_SLOTS],
-    desc_item_end: [Option<u32>; SKSM_COMP_M5_DESC_SLOTS],
+    desc_item_end: [Option<u32>; SKSM_COMP_DESC_SLOTS],
     last_target_stamp: u32,
     submitted: u64,
     wn_next: u32,
@@ -1771,7 +1810,7 @@ impl SksmComputeGraph {
             item_prod: 0,
             desc_slots,
             rec_item_end: [None; SKSM_COMP_REC_SLOTS],
-            desc_item_end: [None; SKSM_COMP_M5_DESC_SLOTS],
+            desc_item_end: [None; SKSM_COMP_DESC_SLOTS],
             last_target_stamp: 0,
             submitted: 0,
             wn_next: 0x40,
@@ -2125,7 +2164,7 @@ pub(crate) struct SksmRenderGraph {
     /// The TA and FS item producers an M5 install was published up to, and the reset generation
     /// it was published in, until firmware consumed it (`Queue::install_m5_render`).
     m5_install_end: Option<((u32, u32), u64)>,
-    aux_fb_dirty: [bool; SKSM_RENDER_SLOTS],
+    aux_fb_dirty: [bool; SKSM_RENDER_SLOTS_MAX],
     kill_cookie: u64,
     quarantine_rgen: u64,
     pinned_vm: Option<Arc<Vm>>,
@@ -2137,12 +2176,12 @@ pub(crate) struct SksmRenderGraph {
 
 /// The bulk of an SKSM render graph, at the pair's fixed GPU VAs, with the shmem charge for it.
 struct SksmRenderBulk {
-    /// Per-slot deflake, TA and FS status and aux_fb (`SKSM_RENDER_SLOTS` x 0x18000).
+    /// Per-slot deflake, TA and FS status and aux_fb (`sksm_render_slots` x 0x18000).
     state_obj: FwObj,
     /// PB scratch, then PB discard pages.
     pb_aux_bo: ARef<AuroraBo>,
     tvb_bo: ARef<AuroraBo>,
-    /// Per-slot target records (`SKSM_RENDER_SLOTS` x `DEFAULT_RECORD_STRIDE`).
+    /// Per-slot target records (`sksm_render_slots` x `DEFAULT_RECORD_STRIDE`).
     target_rec: FwObj,
     /// TPC (and, on M5, GTP slices).
     target_bo: ARef<AuroraBo>,
@@ -2574,7 +2613,7 @@ impl SksmRenderGraph {
             self.mapped_asid = vm.asid;
             self.pb_token = self.fw.next_pb_token();
         }
-        self.aux_fb_dirty = [true; SKSM_RENDER_SLOTS];
+        self.aux_fb_dirty = [true; SKSM_RENDER_SLOTS_MAX];
         self.mapped_vm_id = vm.id;
         Ok(())
     }
@@ -2857,7 +2896,7 @@ impl SksmRenderGraph {
                 wn_next: 0x40,
                 m5_installed: false,
                 m5_install_end: None,
-                aux_fb_dirty: [true; SKSM_RENDER_SLOTS],
+                aux_fb_dirty: [true; SKSM_RENDER_SLOTS_MAX],
                 kill_cookie: 0,
                 quarantine_rgen: 0,
                 pinned_vm: None,
@@ -4080,11 +4119,11 @@ impl Queue {
                         let (slot_ref, cap): (&StampSlot, usize) = if self.spec.is_classic() {
                             (&self.stamp_slot, CL_WORK_SLOTS.saturating_sub(1).max(1))
                         } else if is_compute {
-                            (&self.stamp_slot, SKSM_COMP_SLOTS.saturating_sub(1).max(1))
+                            (&self.stamp_slot, SKSM_COMP_WINDOW)
                         } else {
                             (
                                 &self.render_stamp_slot,
-                                SKSM_RENDER_SLOTS.saturating_sub(1).max(1),
+                                sksm_render_slots(self.spec.is_m5_family()),
                             )
                         };
                         while slot_ref.in_flight() >= cap {
@@ -4312,7 +4351,7 @@ impl Queue {
                             if sr.last_reset_gen != prep_rgen {
                                 sr.last_reset_gen = prep_rgen;
                                 sr.needs_reconfig = true;
-                                sr.aux_fb_dirty = [true; SKSM_RENDER_SLOTS];
+                                sr.aux_fb_dirty = [true; SKSM_RENDER_SLOTS_MAX];
                             }
                             if !self.install_m5_render(sr, prep_rgen, wait_ms)? {
                                 continue 'retry;
@@ -5362,7 +5401,7 @@ impl Queue {
                         let state_obj = &bulk.state_obj;
                         let ordinal = sr.submitted;
                         let is_first = ordinal == 0;
-                        let rslot = (ordinal as usize) % SKSM_RENDER_SLOTS;
+                        let rslot = (ordinal as usize) % sksm_render_slots(is_m5);
                         let rec_slot = (ordinal as usize) % SKSM_RENDER_REC_SLOTS;
                         if render_power.is_some() {
                             /* The cores must be on, under the hold, for the pair's registration. */
@@ -5530,7 +5569,7 @@ impl Queue {
                             let base_off = rslot * stride;
                             let base_va = rec_gva + base_off as u64;
                             let rec_used = layout.record_span() as usize;
-                            // SAFETY: the records object in use maps `SKSM_RENDER_SLOTS * stride` bytes at
+                            // SAFETY: the records object in use maps `sksm_render_slots * stride` bytes at
                             // `rec_cpu`, and `rec_used <= stride`: `ensure_targets` made `stride` hold
                             // `layout.record`, rounded up to 64 bytes within the page-aligned stride.
                             unsafe {
@@ -6320,7 +6359,7 @@ impl PinnedDrop for Queue {
                             sc.fl_gen = sc.fl_gen.wrapping_add(1).max(1);
                             sc.wn_next = (sc.wn_next.wrapping_add(64) & !63).max(0x40);
                             sc.rec_item_end = [None; SKSM_COMP_REC_SLOTS];
-                            sc.desc_item_end = [None; SKSM_COMP_M5_DESC_SLOTS];
+                            sc.desc_item_end = [None; SKSM_COMP_DESC_SLOTS];
                             sc.needs_reconfig = true;
                             sc.restore_default_pool();
                             sc.unbind_vm(&self.vm);

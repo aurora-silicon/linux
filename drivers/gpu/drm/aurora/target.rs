@@ -21,7 +21,7 @@ use crate::chip::PAGE_SIZE;
 use crate::driver::AuroraDrmDevice;
 use crate::fw::Firmware;
 use crate::gem::{self, AuroraBo, AuroraGemData};
-use crate::queue::SKSM_RENDER_SLOTS;
+use crate::queue::{sksm_render_compact_slice, sksm_render_slots, SKSM_RENDER_COMPACT_BASE};
 use crate::vm::Vm;
 
 /// Target record stride of a render graph's default records object, one record per render slot.
@@ -45,7 +45,9 @@ const M5_TAIL_BYTES: u64 = 0x4_0000;
 /// render graphs' compact slices (`SksmRenderLayout`, which end here), in the part of the
 /// compact window userspace leaves the kernel. The TA and register lists carry 32-bit offsets
 /// from `0x10_0000_0000` there.
-pub(crate) const TARGET_ARENA_START: u64 = 0x10_4200_0000;
+pub(crate) const fn target_arena_start(is_m5: bool) -> u64 {
+    SKSM_RENDER_COMPACT_BASE + 32 * sksm_render_compact_slice(is_m5)
+}
 
 /// End of the grown-target arena: on M5 the end of the 4 GiB compact window (Mesa hands the
 /// kernel `[0x10_0000_0000, 0x18_0000_0000)`, `agx_m5_va.h`); on G17P the end of the range Mesa
@@ -282,7 +284,7 @@ impl Growth {
     pub(crate) fn bytes(&self, is_m5: bool) -> u64 {
         let rec = self
             .stride
-            .map_or(0, |s| sat_mul(s, SKSM_RENDER_SLOTS as u64));
+            .map_or(0, |s| sat_mul(s, sksm_render_slots(is_m5) as u64));
         sat_add(rec, self.geometry.map_or(0, |g| g.bytes(is_m5)))
     }
 }
@@ -578,7 +580,7 @@ impl SksmTargets {
             self.geometry = geometry;
         }
         if let Some(stride) = growth.stride {
-            let bytes = sat_mul(stride, SKSM_RENDER_SLOTS as u64);
+            let bytes = sat_mul(stride, sksm_render_slots(is_m5) as u64);
             let obj = GrownObj::new(ddev, fw, vm, bytes, true).map_err(|e| refuse(e, need))?;
             if let Some(old) = self.records.replace(obj) {
                 self.retire(vm, old, busy);

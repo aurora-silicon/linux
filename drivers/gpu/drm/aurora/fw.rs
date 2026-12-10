@@ -25,7 +25,7 @@ use crate::file::QuotaClaim;
 use crate::initdata::{self, FwBuf, InitData};
 use crate::regs;
 use crate::shim::{self, AppleMbox, IoRegion};
-use crate::target::{target_arena_end, TargetArena, TARGET_ARENA_START};
+use crate::target::{target_arena_end, target_arena_start, TargetArena};
 use crate::uat::{
     Uat, PTE_FW_CACHED_RW, PTE_FW_SHARED_RW, PTE_GPU_FW_SHARED_RW, PTE_GPU_SHARED_RW,
 };
@@ -1536,7 +1536,7 @@ impl Firmware {
                 quarantined_sksm_comp <- new_mutex!([const { None }; SKSM_COMP_GRAPH_SLOTS]),
                 quarantined_sksm_render <- new_mutex!([const { None }; SKSM_RENDER_GRAPH_SLOTS]),
                 sksm_target_arena <- new_mutex!(TargetArena::new(
-                    TARGET_ARENA_START,
+                    target_arena_start(spec.is_m5_family()),
                     target_arena_end(spec.is_m5_family()),
                 )),
                 sksm_tvb_queue <- new_spinlock_irq!(TvbGrowQueue {
