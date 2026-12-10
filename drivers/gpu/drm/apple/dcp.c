@@ -823,10 +823,12 @@ static bool dcp_desktop_external(struct apple_dcp *dcp)
  * (J575c), whose dcpext0 drives its HDMI port the same way. Its fixed PHY is
  * powered at probe and its converter rails settle before the link, as there.
  */
-static bool dcp_desktop_external_node(const struct device_node *np)
+static bool dcp_desktop_external_node(struct device *dev)
 {
-	return of_device_is_compatible(np, "apple,t6041-dcpext") ||
-	       apple_t8132_dcpext_hdmi_v27_2(np);
+	const struct apple_dcp_hw_data *hw = of_device_get_match_data(dev);
+
+	return (hw && hw->desktop_external) ||
+	       apple_t8132_dcpext_hdmi_v27_2(dev->of_node);
 }
 
 /*
@@ -834,11 +836,7 @@ static bool dcp_desktop_external_node(const struct device_node *np)
  * (/arm-io/dcp reg[0], /arm-io/disp0 reg[0..3]).  The firmware maps these
  * windows by index, so the device tree must describe exactly these.
  */
-static const struct {
-	const char *name;
-	u64 start;
-	u64 size;
-} t6041_dcp_regs[] = {
+static const struct dcp_expected_reg t6041_dcp_regs[] = {
 	{ "coproc", 0x402e00000ULL, 0x4000 },
 	{ "disp-0", 0x400000000ULL, 0x4000000 },
 	{ "disp-1", 0x402240000ULL, 0x10000 },
@@ -847,37 +845,38 @@ static const struct {
 };
 
 /* Refuse to touch the coprocessor on any mismatch with the captured ADT. */
-static int dcp_validate_t6041_dt(struct device *dev)
+static int dcp_validate_expected_regs(struct device *dev,
+				      const struct apple_dcp_hw_data *hw)
 {
 	struct platform_device *pdev = to_platform_device(dev);
 	struct device_node *piodma __free(device_node) =
 		of_get_child_by_name(dev->of_node, "piodma");
-	int i;
+	size_t i;
 
-	if (!of_device_is_compatible(dev->of_node, "apple,t6041-dcp"))
+	if (!hw->expected_regs || !hw->num_expected_regs)
 		return 0;
 
-	if (pdev->num_resources != ARRAY_SIZE(t6041_dcp_regs))
+	if (pdev->num_resources != hw->num_expected_regs)
 		return dev_err_probe(dev, -ENODEV,
-				     "T6041 DCP: %u register windows, the ADT has %zu\n",
-				     pdev->num_resources, ARRAY_SIZE(t6041_dcp_regs));
+				     "DCP: %u register windows, the ADT has %zu\n",
+				     pdev->num_resources, hw->num_expected_regs);
 
-	for (i = 0; i < ARRAY_SIZE(t6041_dcp_regs); i++) {
+	for (i = 0; i < hw->num_expected_regs; i++) {
 		struct resource *r = platform_get_resource(pdev, IORESOURCE_MEM, i);
 
-		if (!r || r->start != t6041_dcp_regs[i].start ||
-		    resource_size(r) != t6041_dcp_regs[i].size ||
+		if (!r || r->start != hw->expected_regs[i].start ||
+		    resource_size(r) != hw->expected_regs[i].size ||
 		    of_property_match_string(dev->of_node, "reg-names",
-					     t6041_dcp_regs[i].name) != i)
+					     hw->expected_regs[i].name) != i)
 			return dev_err_probe(dev, -ENODEV,
-					     "T6041 DCP: register window %d (%s) differs from the ADT\n",
-					     i, t6041_dcp_regs[i].name);
+					     "DCP: register window %zu (%s) differs from the ADT\n",
+					     i, hw->expected_regs[i].name);
 	}
 
 	if (!of_property_present(dev->of_node, "iommus") ||
 	    !of_property_present(dev->of_node, "mboxes") || !piodma)
 		return dev_err_probe(dev, -ENODEV,
-				     "T6041 DCP: iommus, mboxes or piodma missing\n");
+				     "DCP: iommus, mboxes or piodma missing\n");
 
 	return 0;
 }
@@ -9119,15 +9118,13 @@ static void dcp_panel_routes_give_up(struct device *dev, int err)
  * other displays go on without it.
  * With every processor failed the DRM device has no pipe and does not bind.
  */
-static bool dcp_ext_is_failsafe(struct device_node *np)
+static bool dcp_ext_is_failsafe(struct device *dev)
 {
-	return of_device_is_compatible(np, "apple,t8122-dcpext") ||
-	       of_device_is_compatible(np, "apple,t6031-dcpext") ||
-	       of_device_is_compatible(np, "apple,t6041-dcpext") ||
-	       of_device_is_compatible(np, "apple,t6050-dcpext") ||
-	       of_device_is_compatible(np, "apple,t8142-dcpext") ||
-	       apple_t6030_dcpext_v27_2(np) ||
-	       apple_t8132_dcpext_v27_2(np);
+	const struct apple_dcp_hw_data *hw = of_device_get_match_data(dev);
+
+	return (hw && hw->ext_failsafe) ||
+	       apple_t6030_dcpext_v27_2(dev->of_node) ||
+	       apple_t8132_dcpext_v27_2(dev->of_node);
 }
 
 /*
@@ -10121,7 +10118,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 		return dev_err_probe(dev, -EBUSY, "Previous live DCP session requires a reboot\n");
 
 	/* Reject unsupported external firmware before replacing the boot display. */
-	if (of_device_is_compatible(dev->of_node, "apple,t8140-dcpext") &&
+	if (hw->iomfb_method_profile == DCP_IOMFB_METHODS_H17P_EXTERNAL &&
 	    !dcp_h17p_external_supported(dev->of_node)) {
 		dev_err(dev, "Unsupported external display hardware or firmware handoff\n");
 		return -ENODEV;
@@ -10138,10 +10135,9 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 		dcp_typec_routes_disable_dev(dev);
 		return -ENODEV;
 	}
-	if (fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
-	    (fw_compat == DCP_FIRMWARE_V_27_0 &&
-	     of_device_is_compatible(dev->of_node, "apple,t6041-dcp"))) {
-		ret = dcp_validate_t6041_dt(dev);
+	if (hw->expected_regs &&
+	    (fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP || fw_compat == DCP_FIRMWARE_V_27_0)) {
+		ret = dcp_validate_expected_regs(dev, hw);
 		if (ret)
 			return ret;
 	}
@@ -10245,13 +10241,13 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 		dcp->desktop->client = GENMASK_ULL(63, 48) |
 				       (get_random_u64() & GENMASK_ULL(47, 4));
 	}
-	dcp->ext_failsafe = dcp_ext_is_failsafe(dev->of_node);
+	dcp->ext_failsafe = dcp_ext_is_failsafe(dev);
 	dcp->dcpext = of_device_is_compatible(dev->of_node, "apple,dcpext");
-	dcp->external = of_device_is_compatible(dev->of_node, "apple,t6030-dcpext") &&
+	dcp->external = hw->ext_session_14_7 &&
 			!(fw_compat == DCP_FIRMWARE_V_27_0 &&
 			  apple_t6030_dcpext_v27_2(dev->of_node) &&
 			  dcp_t6030_ext_native(dev->of_node));
-	dcp->desktop_external = dcp_desktop_external_node(dev->of_node);
+	dcp->desktop_external = dcp_desktop_external_node(dev);
 	dcp->external_native = dcp->external && dcp_t6030_ext_native(dev->of_node);
 	/*
 	 * J714s: the internal panel's processor suspends and resumes asynchronously, not in
@@ -11050,7 +11046,7 @@ static int dcp_platform_probe(struct platform_device *pdev)
 
 	if (dcp_t8132_ext_m4_node(dev->of_node))
 		return dcp_platform_probe_t8132_ext(pdev);
-	if (!dcp_ext_is_failsafe(dev->of_node)) {
+	if (!dcp_ext_is_failsafe(dev)) {
 		ret = dcp_platform_probe_pipe(pdev);
 		if (ret)
 			dcp_panel_routes_give_up(dev, ret);
@@ -17316,6 +17312,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6030_dcpext = {
 	.external_processor = true,
 	.pinned_dual_stream = true,
 	.num_dptx_ports = 1,
+	.ext_session_14_7 = true,
 	.fw27_no_clock_ids = true,
 };
 
@@ -17324,6 +17321,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6031_dcpext = {
 	.num_dptx_ports = 2,
 	.afk_name_fallback = true,
 	.no_ext_idle = true,
+	.ext_failsafe = true,
 	.fw27_no_clock_ids = true,
 };
 
@@ -17336,6 +17334,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8122_dcpext = {
 	.s2r_no_secure_port = true,
 	.s2r_disp_dart_with_dcp = true,
 	.s2r_layout = &dcp_s2r_t8122_ext,
+	.ext_failsafe = true,
 	.fw27_no_clock_ids = true,
 	.bw_scratch_ram = true,
 };
@@ -17373,6 +17372,8 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6041 = {
 	.ready_timeout_ms = 10000,
 	.afk_name_fallback = true,
 	.fw27_xrgb_alpha_only = true,
+	.expected_regs = t6041_dcp_regs,
+	.num_expected_regs = ARRAY_SIZE(t6041_dcp_regs),
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t6041_dcpext = {
@@ -17380,6 +17381,8 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6041_dcpext = {
 	.num_dptx_ports = 2,
 	.sink_metadata_edid = true,
 	.fw27_xrgb_alpha_only = true,
+	.ext_failsafe = true,
+	.desktop_external = true,
 	.fw27_no_clock_ids = true,
 };
 
@@ -17412,6 +17415,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6050_dcpext = {
 	.dptx_endpoint = DPTX_ENDPOINT_V2,
 	/* The HDMI port's DCPAV service (AppleDCPPS190): see dcpavserv_identity(). */
 	.dpavserv_endpoint = DPAVSERV_ENDPOINT_V2,
+	.ext_failsafe = true,
 	.v27_sleep_transport = true,
 	.v27_dual_pipe_peer = true,
 };
@@ -17439,6 +17443,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8142_dcpext = {
 	.s2r_untested = true,
 	.s2r_no_secure_port = true,
 	.s2r_layout = &dcp_s2r_t8142_ext[0],
+	.ext_failsafe = true,
 	.s2r_indexed_layouts = ARRAY_SIZE(dcp_s2r_t8142_ext),
 	.ext_holds_int_pipe = true,
 	.typec_route_after_phy = true,
