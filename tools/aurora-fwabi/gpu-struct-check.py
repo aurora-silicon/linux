@@ -76,8 +76,7 @@ another width or position, fails too. Reads are not compared: a builder may
 validate its output and another may not. A copy neither builder writes (a
 size) is compared by value only. The G17 builder names the G18G 26A428
 (common-interface) fields COMMON26_X: each is a copy of the proven
-G18G_26A428_X (COPY_ALIASES). COPY_NAMES lists single copies under another
-name. Where the g18 source sets the proven field
+G18G_26A428_X (COPY_ALIASES). Where the g18 source sets the proven field
 through a layout table instead of a put_u* call, the copy's stores must have
 the width the facts prove for it.
 
@@ -255,8 +254,6 @@ COPIES_STEM = ROOT / 'drivers/gpu/drm/asahi'
 # file: (copy prefix, proven prefix). The G17 table-model builder names the G18G 26A428 (common-interface)
 # fields COMMON26_*; a COMMON26_X there is a copy of the proven G18G_26A428_X.
 COPY_ALIASES = {'g17/fw/m5/initdata.rs': ('COMMON26_', 'G18G_26A428_')}
-# file: {copy: proven constant}. The M5 Pro/Max driver writes the same root fields as the G18G one.
-COPY_NAMES = {'g17/fw/m5/initdata.rs': {'ROOT_FIXED_WORD': 'ROOT_CONSTANT_2C', 'M5_ROOT_SIZE': 'G18G_26A428_ROOT_SIZE'}}
 
 
 def consts(text):
@@ -283,7 +280,6 @@ def copies(text, stem=None):
             cp, pp = COPY_ALIASES[f]
             out += [(f, s, mine[s], c[pp + s[len(cp):]], pp + s[len(cp):]) for s in sorted(mine)
                     if s.startswith(cp) and pp + s[len(cp):] in proven]
-        out += [(f, s, mine[s], c[p], p) for s, p in sorted(COPY_NAMES.get(f, {}).items()) if s in mine and p in proven]
     return out
 
 
