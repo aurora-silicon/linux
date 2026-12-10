@@ -837,6 +837,8 @@ pub(crate) struct Vm {
     /// The bound ASID's reuse generation (`Uat::alloc_asid`): the firmware's allocation
     /// generation of the context, stable while a queue is attached.
     asid_generation: AtomicU8,
+    /// The bound ASID's binding generation (`Uat::alloc_asid`), which Classic commands carry.
+    binding_generation: AtomicU8,
     pub(crate) kernel_start: u64,
     pub(crate) kernel_end: u64,
     raw_dev: *mut bindings::device,
@@ -963,6 +965,7 @@ impl Vm {
                 uid,
                 asid: AtomicU32::new(0),
                 asid_generation: AtomicU8::new(0),
+                binding_generation: AtomicU8::new(0),
                 kernel_start: kstart,
                 kernel_end: kend,
                 raw_dev,
@@ -1046,6 +1049,20 @@ impl Vm {
         self.asid_generation.load(Ordering::Acquire)
     }
 
+    /// The bound ASID's binding generation (`asid`), which names the root's incarnation to
+    /// Classic firmware (stock `VmBind::generation`).
+    #[inline]
+    pub(crate) fn binding_generation(&self) -> u8 {
+        self.binding_generation.load(Ordering::Acquire)
+    }
+
+    /// A Classic command of this VM goes to firmware with `binding_generation`
+    /// (`Uat::mark_binding_published`).
+    #[inline]
+    pub(crate) fn mark_binding_published(&self) {
+        self.uat.mark_binding_published(self.asid());
+    }
+
     /// Invalidate `asid`, an ASID read under `inner`: none when the VM held none, since
     /// binding an ASID invalidates it whole and giving one back invalidated it already.
     #[inline]
@@ -1071,14 +1088,17 @@ impl Vm {
         let mut generation = None;
         let asid = binding.attach(|| {
             let claim = self.quota.claim(QuotaKind::Vm)?;
-            let (asid, asid_generation) = self.uat.alloc_asid(pt.l1_dma, witnessed, names)?;
+            let (asid, asid_generation, binding_generation) =
+                self.uat.alloc_asid(pt.l1_dma, witnessed, names, self.uid)?;
             *binding_claim = Some(claim);
-            generation = Some(asid_generation);
+            generation = Some((asid_generation, binding_generation));
             Ok(asid)
         })?;
-        if let Some(asid_generation) = generation {
+        if let Some((asid_generation, binding_generation)) = generation {
             self.asid_generation
                 .store(asid_generation, Ordering::Release);
+            self.binding_generation
+                .store(binding_generation, Ordering::Release);
         }
         self.asid.store(asid, Ordering::Release);
         self.active_queues.fetch_add(1, Ordering::AcqRel);

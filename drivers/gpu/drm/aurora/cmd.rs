@@ -77,6 +77,8 @@ pub(crate) struct ComputeEncodeParams {
     pub(crate) event_slot: u32,
     pub(crate) uma_slot: u32,
     pub(crate) compute_index: u32,
+    /// The VM's binding generation (`Vm::binding_generation`).
+    pub(crate) binding_generation: u8,
     pub(crate) is_g15s: bool,
 }
 
@@ -1085,7 +1087,7 @@ pub(crate) fn encode_classic_compute(
     put_u64(w, 0x873, pool_words[0]);
     put_u64(w, 0x87b, pool_words[1]);
     put_u64(w, 0x883, p.aux_fw_va);
-    put_u64(w, 0x88b, 1); /* 26B123 8-byte binding generation */
+    put_u64(w, 0x88b, u64::from(p.binding_generation)); /* 26B123 8-byte binding generation */
 
     /* Build 0x300-byte Classic 27.2 Compute microsequence */
     let mut seq = [0u8; 0x300];
@@ -1217,6 +1219,8 @@ pub(crate) struct ClassicRenderRefs {
     pub(crate) uuid: u32,
     pub(crate) usc_base: u64,
     pub(crate) event: [u32; 2],
+    /// The VM's binding generation (`Vm::binding_generation`).
+    pub(crate) binding_generation: u8,
 }
 
 #[derive(Copy, Clone, Default)]
@@ -1706,7 +1710,7 @@ pub(crate) fn encode_classic_ta_v26(
     put_u64(w, 0x8fe, r.uma_mgr);
     w[0x906] = 1;
     put_u64(w, 0x90f, r.uma_aux[0]);
-    put_u64(w, 0x917, 1); /* 26B123 8-byte binding generation */
+    put_u64(w, 0x917, u64::from(r.binding_generation)); /* 26B123 8-byte binding generation */
 
     let work = p.ta_work;
     put_u32(q, 0x000, 5); /* StartTA */
@@ -2028,7 +2032,7 @@ pub(crate) fn encode_classic_fs_v26(
     put_u64(w, 0xc46, r.uma_mgr);
     w[0xc4e] = 1;
     put_u64(w, 0xc57, r.uma_aux[1]);
-    put_u64(w, 0xc5f, 1); /* 26B123 8-byte binding generation */
+    put_u64(w, 0xc5f, u64::from(r.binding_generation)); /* 26B123 8-byte binding generation */
     w[0xc8b] = 1;
 
     let work = p.fs_work;

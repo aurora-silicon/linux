@@ -792,6 +792,33 @@ pub(crate) fn pick_asid(
         .or(waiting.map(|(id, _, _)| (id, false)))
 }
 
+/// The binding generation Classic firmware is given for incarnation `incarnation` of an ASID's
+/// root: never 0 once bound, wrapping from 255 to 1 (stock `binding_wire_generation`,
+/// mmu.rs:278-285).
+pub(crate) const fn binding_wire_generation(incarnation: u64) -> u8 {
+    if incarnation == 0 {
+        0
+    } else {
+        (1 + (incarnation - 1) % 255) as u8
+    }
+}
+
+/// The incarnation an ASID's root takes after `previous` when a VM other than its last owner takes
+/// it: the next one, except on M4 (`hold_unpublished`), where one no command reached firmware with
+/// (`published`) is kept, so bind churn never wraps the wire generation back to one firmware last
+/// saw for another root (stock `Vm::bind`, mmu.rs:4350-4361).
+pub(crate) const fn next_binding_incarnation(
+    previous: u64,
+    published: bool,
+    hold_unpublished: bool,
+) -> u64 {
+    if hold_unpublished && previous != 0 && !published {
+        previous
+    } else {
+        previous.saturating_add(1)
+    }
+}
+
 struct AsidState {
     bitmap: u64,
     /// Each ASID's reuse generation, bumped whenever a VM takes it (stock `context_generations`,
@@ -802,6 +829,10 @@ struct AsidState {
     returns: [u64; MAX_ASIDS],
     fences: [u64; MAX_ASIDS],
     clock: u64,
+    /// Each ASID's root incarnation (stock `binding_generations`, mmu.rs:4350-4377), and the
+    /// `Vm::uid` of the VM that last took it (0: none).
+    incarnations: [u64; MAX_ASIDS],
+    owners: [u64; MAX_ASIDS],
 }
 
 #[pin_data(PinnedDrop)]
@@ -837,6 +868,9 @@ pub(crate) struct Uat {
     #[pin]
     pub(crate) kernel_lower_pt: Mutex<PgTable>,
     pub(crate) tlbi_count: AtomicU64,
+    /// One bit per ASID: a command naming its root's current incarnation went to firmware
+    /// (`mark_binding_published`; stock `binding_published`).
+    binding_published: AtomicU64,
 }
 
 // SAFETY: Interior pointers are synchronized by `asids`, `kernel_pt`, `kernel_lower_pt`, or PPL lock.
@@ -1032,10 +1066,13 @@ impl Uat {
                     returns: [0; MAX_ASIDS],
                     fences: [0; MAX_ASIDS],
                     clock: 0,
+                    incarnations: [0; MAX_ASIDS],
+                    owners: [0; MAX_ASIDS],
                 }),
                 kernel_pt <- new_mutex!(kpt),
                 kernel_lower_pt <- new_mutex!(klpt),
                 tlbi_count: AtomicU64::new(0),
+                binding_published: AtomicU64::new(0),
             }),
             GFP_KERNEL,
         )
@@ -1377,17 +1414,20 @@ impl Uat {
         shim::tlbi_vmalle1os();
     }
 
-    /// Take a free ASID for the page tables at `ttb0_dma`: the one given back longest ago that
-    /// firmware's control-ring progress `witnessed` is past, and that no firmware-visible record
-    /// still `names` (`pick_asid`). Returns it and its new reuse generation, which an M5 context
-    /// token carries and so is never 0 there: it wraps from 255 to 1, where it wraps to 0
-    /// elsewhere (stock mmu.rs:4490-4499).
+    /// Take a free ASID for the page tables at `ttb0_dma` of the VM `owner` (`Vm::uid`): the one
+    /// given back longest ago that firmware's control-ring progress `witnessed` is past, and that no
+    /// firmware-visible record still `names` (`pick_asid`). Returns it, its new reuse generation,
+    /// which an M5 context token carries and so is never 0 there: it wraps from 255 to 1, where it
+    /// wraps to 0 elsewhere (stock mmu.rs:4490-4499), and the binding generation of its root
+    /// (`binding_wire_generation`), a new incarnation when another VM had it last (stock
+    /// `Vm::bind`, mmu.rs:4342-4377).
     pub(crate) fn alloc_asid(
         &self,
         ttb0_dma: u64,
         witnessed: u64,
         names: u64,
-    ) -> Result<(u32, u8)> {
+        owner: u64,
+    ) -> Result<(u32, u8, u8)> {
         let (slot, generation) = {
             let mut g = self.asids.lock();
             let Some((free, _)) = pick_asid(!g.bitmap, &g.returns, &g.fences, names, witnessed)
@@ -1427,7 +1467,32 @@ impl Uat {
             self.ppl_unlock();
         }
         self.tlbi_asid(slot as u32);
-        Ok((slot as u32, generation))
+        let binding = {
+            let mut g = self.asids.lock();
+            if g.owners[slot] != owner {
+                let bit = 1u64 << slot;
+                let published =
+                    self.binding_published.fetch_and(!bit, Ordering::Relaxed) & bit != 0;
+                g.incarnations[slot] = next_binding_incarnation(
+                    g.incarnations[slot],
+                    published,
+                    self.spec.is_classic_g16(),
+                );
+                g.owners[slot] = owner;
+            }
+            binding_wire_generation(g.incarnations[slot])
+        };
+        Ok((slot as u32, generation, binding))
+    }
+
+    /// A command naming `asid`'s root goes to firmware: its incarnation is published, and the
+    /// next VM to take the ASID gets a new one (stock `Vm::mark_binding_published`,
+    /// mmu.rs:3537-3552).
+    pub(crate) fn mark_binding_published(&self, asid: u32) {
+        let bit = 1u64 << (asid as usize % MAX_ASIDS);
+        if self.binding_published.load(Ordering::Relaxed) & bit == 0 {
+            self.binding_published.fetch_or(bit, Ordering::Relaxed);
+        }
     }
 
     /// Detach `asid` from its page tables and make it reusable, last in line (`pick_asid`),

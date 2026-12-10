@@ -8573,6 +8573,28 @@ mod tests {
         assert_eq!(shim::counter_to_ns(5, 0), 0);
     }
 
+    /// A Classic root's binding generation names its incarnation, never 0 once bound and wrapping
+    /// from 255 to 1; another VM taking the ASID makes a new incarnation, except that on M4 one no
+    /// command reached firmware with is kept (stock mmu.rs:278-285, 4350-4377).
+    #[test]
+    fn test_binding_generation() {
+        use crate::uat::{binding_wire_generation as wire, next_binding_incarnation as next};
+        assert_eq!(wire(0), 0);
+        assert_eq!(wire(1), 1);
+        assert_eq!(wire(2), 2);
+        assert_eq!(wire(255), 255);
+        assert_eq!(wire(256), 1);
+        assert_eq!(wire(510), 255);
+        assert_eq!(wire(511), 1);
+        for m4 in [false, true] {
+            assert_eq!(next(0, false, m4), 1);
+            assert_eq!(next(1, true, m4), 2);
+            assert_eq!(next(255, true, m4), 256);
+        }
+        assert_eq!(next(1, false, true), 1);
+        assert_eq!(next(1, false, false), 2);
+    }
+
     /// An ASID's reuse generation counts its VMs, and is never 0 on M5 (stock mmu.rs:4490-4499).
     #[test]
     fn test_asid_generation() {

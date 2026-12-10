@@ -8299,6 +8299,7 @@ impl Queue {
                                 event_slot: self.event_id,
                                 uma_slot: pool.uma_slot,
                                 compute_index: comp_idx,
+                                binding_generation: self.vm.binding_generation(),
                                 is_g15s: is_g15_abi,
                             };
 
@@ -8310,6 +8311,7 @@ impl Queue {
                                     core::slice::from_raw_parts_mut(cwork.cpu.add(cs_off), 0x300);
                                 cmd::encode_classic_compute(w_dst, Some(s_dst), &p);
                             }
+                            self.vm.mark_binding_published();
                             cwork.clean_range(cw_off, 0xc00);
                             cwork.clean_range(cs_off, 0x300);
 
@@ -8934,6 +8936,7 @@ impl Queue {
                             uuid: draw_uuid,
                             usc_base: self.usc_exec_base,
                             event: [pipe.ta_event_id, pipe.fs_event_id],
+                            binding_generation: self.vm.binding_generation(),
                         };
                         let prefs = ClassicPassRefs {
                             ta_work: rw.gpu_va + ta_work_off as u64,
@@ -9002,6 +9005,7 @@ impl Queue {
                         rw.clean_range_nodsb(fs_work_off, 0xca0);
                         rw.clean_range_nodsb(fs_seq_off, 0x380);
                         shim::dsb_sy();
+                        self.vm.mark_binding_published();
 
                         /* Push TA ring entries:
                          * [Compute->TA hold barrier before InitBM if active], [InitBM],
