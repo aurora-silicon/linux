@@ -1526,6 +1526,7 @@ mod tests {
     #[test]
     fn test_packet_flags_match_stock() {
         use uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_AS_BUILD as AS_BUILD;
+        use uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_NO_QUERY_ACCESS as NO_QUERY;
         use uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_USES_MATRIX as MATRIX;
         use uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_VISIBLE_COMPLETION as VISIBLE;
         use uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT as MESH;
@@ -1583,10 +1584,10 @@ mod tests {
         };
         /* (chip, render flags taken, compute flags taken) */
         let tiers = [
-            (0x6030, COMMON | NO_CLUSTER, AS_BUILD),
-            (0x8132, COMMON, AS_BUILD),
-            (0x8140, COMMON, AS_BUILD),
-            (0x6050, COMMON | WRITES | WHOLE, MATRIX | VISIBLE),
+            (0x6030, COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
+            (0x8132, COMMON, AS_BUILD | NO_QUERY),
+            (0x8140, COMMON, AS_BUILD | NO_QUERY),
+            (0x6050, COMMON | WRITES | WHOLE, MATRIX | VISIBLE | NO_QUERY),
         ];
         for (id, takes, comp_takes) in tiers {
             let spec = chip::lookup_by_id(id).unwrap();

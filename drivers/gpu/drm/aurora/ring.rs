@@ -32,10 +32,13 @@ const RENDER_FLAGS: u32 = PROCESS_EMPTY_TILES | DBIAS_IS_INT | FEW_PRIMITIVES | 
 const M5_RENDER_FLAGS: u32 = SHADER_WRITES | WHOLE_ATTACHMENTS;
 
 const AS_BUILD: u32 = uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_AS_BUILD;
+/// Every tier takes it (stock g16/command.rs:687 and 1413, g17/command.rs:999-1013).
+const NO_QUERY_ACCESS: u32 = uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_NO_QUERY_ACCESS;
 /// Compute flags of the HAL300 command set, which has no AS-build flag (stock
 /// g17/command.rs:999-1013).
 const M5_COMPUTE_FLAGS: u32 = uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_USES_MATRIX
-    | uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_VISIBLE_COMPLETION;
+    | uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_VISIBLE_COMPLETION
+    | NO_QUERY_ACCESS;
 
 const HDR_SIZE: usize = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
 const SUB_SIZE: usize = core::mem::size_of::<uapi::drm_aurora_sub_hdr>();
@@ -89,11 +92,11 @@ impl RenderLimits {
             } else {
                 0
             };
-            (RENDER_FLAGS | clustering, AS_BUILD)
+            (RENDER_FLAGS | clustering, AS_BUILD | NO_QUERY_ACCESS)
         } else if spec.is_m5_family() {
             (RENDER_FLAGS | M5_RENDER_FLAGS, M5_COMPUTE_FLAGS)
         } else {
-            (RENDER_FLAGS, AS_BUILD)
+            (RENDER_FLAGS, AS_BUILD | NO_QUERY_ACCESS)
         };
         Self {
             max_tile_buffer: spec.max_tile_buffer_bytes,

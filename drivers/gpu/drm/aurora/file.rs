@@ -305,6 +305,9 @@ impl AuroraFile {
         }
         reg.topo
             .fill_device_info(reg.spec, reg.fw.fw_version(), args);
+        /* Every queue takes the hint; only SKSM queues use it (sharing WorkNodes). */
+        args.feat_compat |=
+            u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_NO_QUERY_ACCESS);
         if reg.compute_policy.is_some() {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_RESOURCES);
