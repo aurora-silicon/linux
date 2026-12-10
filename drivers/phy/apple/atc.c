@@ -1699,6 +1699,12 @@ static int atcphy_pipehandler_lock_live(struct apple_atcphy *atcphy)
 		return -ETIMEDOUT;
 	}
 
+	/*
+	 * This skips atcphy_pipehandler_lock() and with it the pipe_lock_unacked
+	 * handling. That is fine only because base M1 (t8103_usb3_workaround) is
+	 * the one PHY that gets here, and its PIPE handler ACKs the lock. Handle
+	 * pipe_lock_unacked here before letting any other PHY take this path.
+	 */
 	return atcphy_pipehandler_lock_timeout(atcphy, PIPEHANDLER_LOCK_LIVE_ACK_TIMEOUT_US);
 }
 
