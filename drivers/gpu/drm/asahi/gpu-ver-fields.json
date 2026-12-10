@@ -1,0 +1,385 @@
+{
+ "kind": "gpu-ver-fields",
+ "comment": "Computed from the AGX kext in the kernelcache of each release's public macOS restore image (12.3 21E230 J313, 12.4 21F2081 J413, 13.5 22G74): per (GPU generation, firmware version) combination the driver instantiates, and per covered firmware object, the offset, width and kind (st/ld) of every load and store the kext makes to the object while it builds or resets it. Offsets and widths only.",
+ "combos": [
+  {
+   "gen": "G13",
+   "version": "V12_3",
+   "build": "21E230",
+   "kext": "AGXG13G"
+  },
+  {
+   "gen": "G14",
+   "version": "V12_4",
+   "build": "21F2081",
+   "kext": "AGXG14G"
+  },
+  {
+   "gen": "G13",
+   "version": "V13_5",
+   "build": "22G74",
+   "kext": "AGXG13G"
+  },
+  {
+   "gen": "G14",
+   "version": "V13_5",
+   "build": "22G74",
+   "kext": "AGXG14G"
+  },
+  {
+   "gen": "G14X",
+   "version": "V13_5",
+   "build": "22G74",
+   "kext": "AGXG14X"
+  }
+ ],
+ "objects": {
+  "QueueInfo": {
+   "G13 V12_3": {
+    "access": [
+     [
+      "0x0",
+      8,
+      "st"
+     ],
+     [
+      "0x8",
+      8,
+      "st"
+     ],
+     [
+      "0x10",
+      8,
+      "st"
+     ],
+     [
+      "0x18",
+      8,
+      "st"
+     ],
+     [
+      "0x20",
+      4,
+      "st"
+     ],
+     [
+      "0x28",
+      4,
+      "st"
+     ],
+     [
+      "0x2c",
+      4,
+      "st"
+     ],
+     [
+      "0x30",
+      4,
+      "st"
+     ],
+     [
+      "0x4c",
+      4,
+      "st"
+     ],
+     [
+      "0x50",
+      4,
+      "st"
+     ],
+     [
+      "0x54",
+      4,
+      "st"
+     ],
+     [
+      "0xa0",
+      8,
+      "st"
+     ]
+    ]
+   },
+   "G14 V12_4": {
+    "access": [
+     [
+      "0x0",
+      8,
+      "st"
+     ],
+     [
+      "0x8",
+      8,
+      "st"
+     ],
+     [
+      "0x10",
+      8,
+      "st"
+     ],
+     [
+      "0x18",
+      8,
+      "st"
+     ],
+     [
+      "0x20",
+      4,
+      "st"
+     ],
+     [
+      "0x28",
+      4,
+      "st"
+     ],
+     [
+      "0x2c",
+      4,
+      "st"
+     ],
+     [
+      "0x30",
+      4,
+      "st"
+     ],
+     [
+      "0x4c",
+      4,
+      "st"
+     ],
+     [
+      "0x50",
+      4,
+      "st"
+     ],
+     [
+      "0x54",
+      4,
+      "st"
+     ],
+     [
+      "0xa0",
+      8,
+      "st"
+     ]
+    ]
+   },
+   "G13 V13_5": {
+    "access": [
+     [
+      "0x0",
+      8,
+      "st"
+     ],
+     [
+      "0x8",
+      8,
+      "st"
+     ],
+     [
+      "0x10",
+      8,
+      "st"
+     ],
+     [
+      "0x18",
+      8,
+      "st"
+     ],
+     [
+      "0x20",
+      4,
+      "st"
+     ],
+     [
+      "0x28",
+      4,
+      "st"
+     ],
+     [
+      "0x2c",
+      4,
+      "st"
+     ],
+     [
+      "0x30",
+      4,
+      "st"
+     ],
+     [
+      "0x4c",
+      4,
+      "st"
+     ],
+     [
+      "0x50",
+      4,
+      "st"
+     ],
+     [
+      "0x54",
+      4,
+      "st"
+     ],
+     [
+      "0x90",
+      4,
+      "st"
+     ],
+     [
+      "0xa4",
+      8,
+      "st"
+     ],
+     [
+      "0xac",
+      8,
+      "st"
+     ]
+    ]
+   },
+   "G14 V13_5": {
+    "access": [
+     [
+      "0x0",
+      8,
+      "st"
+     ],
+     [
+      "0x8",
+      8,
+      "st"
+     ],
+     [
+      "0x10",
+      8,
+      "st"
+     ],
+     [
+      "0x18",
+      8,
+      "st"
+     ],
+     [
+      "0x20",
+      4,
+      "st"
+     ],
+     [
+      "0x28",
+      4,
+      "st"
+     ],
+     [
+      "0x2c",
+      4,
+      "st"
+     ],
+     [
+      "0x30",
+      4,
+      "st"
+     ],
+     [
+      "0x4c",
+      4,
+      "st"
+     ],
+     [
+      "0x50",
+      4,
+      "st"
+     ],
+     [
+      "0x54",
+      4,
+      "st"
+     ],
+     [
+      "0x90",
+      4,
+      "st"
+     ],
+     [
+      "0xa4",
+      8,
+      "st"
+     ],
+     [
+      "0xac",
+      8,
+      "st"
+     ]
+    ]
+   },
+   "G14X V13_5": {
+    "access": [
+     [
+      "0x0",
+      8,
+      "st"
+     ],
+     [
+      "0x8",
+      8,
+      "st"
+     ],
+     [
+      "0x10",
+      8,
+      "st"
+     ],
+     [
+      "0x18",
+      8,
+      "st"
+     ],
+     [
+      "0x20",
+      4,
+      "st"
+     ],
+     [
+      "0x28",
+      4,
+      "st"
+     ],
+     [
+      "0x2c",
+      4,
+      "st"
+     ],
+     [
+      "0x30",
+      4,
+      "st"
+     ],
+     [
+      "0x4c",
+      4,
+      "st"
+     ],
+     [
+      "0x50",
+      4,
+      "st"
+     ],
+     [
+      "0x8c",
+      4,
+      "st"
+     ],
+     [
+      "0xa0",
+      8,
+      "st"
+     ],
+     [
+      "0xa8",
+      8,
+      "st"
+     ]
+    ]
+   }
+  }
+ }
+}
