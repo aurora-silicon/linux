@@ -420,12 +420,37 @@ struct ChannelAck {
     stamp: u32,
 }
 
-/// Channel errors (M5 event 7) not yet acknowledged, oldest first.
+/// A queued `ChannelAck` and, once posted, the DevCtl producer after its record: it stays
+/// queued until firmware consumed it (stock grow.rs `ChannelAck::cursor`).
+#[derive(Copy, Clone, Default)]
+struct ChannelAckEntry {
+    ack: ChannelAck,
+    cursor: Option<u32>,
+    /// A post was refused and logged; later refusals of this ack are not logged again.
+    refused: bool,
+}
+
+/// Channel errors (M5 event 7) not yet consumed by firmware, oldest first. Nothing is dropped:
+/// an ack the full ring cannot take waits in `overflow`, one per QID (`1 << 63 | engine << 32
+/// | stamp`, 0 for none), until there is room.
 struct ChannelAcks {
-    ring: [ChannelAck; 16],
+    ring: [ChannelAckEntry; CHANNEL_ACK_RING],
     head: usize,
     tail: usize,
+    overflow: [u64; MAX_QIDS as usize],
+    /// Timer count when firmware last consumed an ack, while the GPU cores have not been seen
+    /// off since (`report_cores_after_ack`); 0 when nothing is to be reported.
+    consumed_at: u64,
+    /// The next "still on" report, in seconds after `consumed_at`.
+    next_report_s: u64,
 }
+
+const CHANNEL_ACK_RING: usize = 32;
+/// Retry period for acks not yet posted or not yet consumed.
+const CHANNEL_ACK_RETRY_MS: u32 = 10;
+/// How long, and how often, the cores are checked after the last ack was consumed.
+const CHANNEL_ACK_IDLE_POLL_MS: u32 = 1000;
+const CHANNEL_ACK_IDLE_LIMIT_S: u64 = 600;
 
 struct SksmRenderGraphPool {
     in_use: u32,
@@ -809,6 +834,15 @@ extern "C" fn sksm_event_work_cb(ctx: *mut c_void) {
     fw.reclaim_quarantined_sksm();
 }
 
+extern "C" fn channel_ack_work_cb(ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` is `&Firmware`, and `Firmware`'s drop cancels and frees this work first.
+    let fw = unsafe { &*(ctx.cast::<Firmware>()) };
+    fw.post_channel_error_acks();
+}
+
 extern "C" fn sksm_idle_shrink_work_cb(ctx: *mut c_void) {
     if ctx.is_null() {
         return;
@@ -1101,6 +1135,9 @@ pub(crate) struct Firmware {
     sksm_event_work: AtomicU64,
     /// The idle shrink of the SKSM graph pools (`run_sksm_idle_shrink`).
     sksm_shrink_work: AtomicU64,
+    /// Posts channel-error acks the DevCtl ring refused, reaps consumed ones, and reports the
+    /// cores after them (`channel_ack_work_cb`).
+    channel_ack_work: AtomicU64,
     sksm_pb_token: AtomicU64,
     sksm_pblock_cpu: [AtomicU64; MAX_QIDS as usize],
     /// The QueueRecord firmware runs each SKSM QID from, named by a `ChannelErrorAck`.
@@ -1264,6 +1301,7 @@ impl Firmware {
                 classic_last_blamed_qid: AtomicI32::new(-1),
                 sksm_event_work: AtomicU64::new(0),
                 sksm_shrink_work: AtomicU64::new(0),
+                channel_ack_work: AtomicU64::new(0),
                 sksm_pb_token: AtomicU64::new(1),
                 sksm_pblock_cpu: [const { AtomicU64::new(0) }; MAX_QIDS as usize],
                 sksm_queue_va: [const { AtomicU64::new(0) }; MAX_QIDS as usize],
@@ -1330,9 +1368,12 @@ impl Firmware {
                     head: 0,
                 }),
                 channel_acks <- new_spinlock_irq!(ChannelAcks {
-                    ring: [ChannelAck::default(); 16],
+                    ring: [ChannelAckEntry::default(); CHANNEL_ACK_RING],
                     head: 0,
                     tail: 0,
+                    overflow: [0; MAX_QIDS as usize],
+                    consumed_at: 0,
+                    next_report_s: 0,
                 }),
                 channel_ack_post <- new_mutex!(()),
                 event7_logged: AtomicBool::new(false),
@@ -1373,6 +1414,15 @@ impl Firmware {
             }
             fw.sksm_shrink_work
                 .store(sw as usize as u64, Ordering::Release);
+            let aw = shim::delayed_work_alloc(
+                channel_ack_work_cb,
+                Arc::as_ptr(&fw).cast::<Firmware>() as *mut c_void,
+            );
+            if aw.is_null() {
+                return Err(ENOMEM);
+            }
+            fw.channel_ack_work
+                .store(aw as usize as u64, Ordering::Release);
             fw.boot_sksm(topo, opp, asc)?;
         }
 
@@ -2625,9 +2675,11 @@ impl Firmware {
                 }
             }
         }
-        /* M5: the acknowledgement follows the lead's steer, not stock, which consumes M5's
-         * tag 7 unread (g17/fw/channels.rs:188-196); stock acknowledges channel errors of every
-         * engine on its 26B123-family firmware. */
+        /* M5: stock decodes and acknowledges channel errors only for the V25G83 init graph
+         * (T6041, g17/fw/channels.rs:184-196) and consumes M5's tag 7 unread. Not acknowledging
+         * them left a render pair quarantined until reboot on stock on M5 hardware, so M5 acks
+         * them here too; `post_channel_error_acks` reports whether firmware consumes each one
+         * and whether the cores still power off afterwards. */
         let Some(engine) = engine else {
             return;
         };
@@ -2645,20 +2697,26 @@ impl Firmware {
             let mut q = self.channel_acks.lock();
             let mut i = q.tail;
             while i != q.head {
-                if q.ring[i] == ack {
+                if q.ring[i].ack == ack {
                     return;
                 }
                 i = (i + 1) % q.ring.len();
             }
             let next = (q.head + 1) % q.ring.len();
             if next == q.tail {
-                drop(q);
-                pr_warn!("drm_aurora: channel error acknowledgements full, dropping one\n");
-                return;
+                /* Never dropped: it waits until the ring has room (`post_channel_error_acks`).
+                 * Only a second error of the same QID meanwhile replaces it. */
+                q.overflow[qid as usize] =
+                    (1u64 << 63) | (u64::from(engine) << 32) | u64::from(stamp);
+            } else {
+                let h = q.head;
+                q.ring[h] = ChannelAckEntry {
+                    ack,
+                    cursor: None,
+                    refused: false,
+                };
+                q.head = next;
             }
-            let h = q.head;
-            q.ring[h] = ack;
-            q.head = next;
         }
         let w = self.sksm_event_work.load(Ordering::Acquire) as usize as *mut shim::WorkCtx;
         let _ = shim::work_queue(w);
@@ -2667,19 +2725,36 @@ impl Firmware {
     /// Post every queued `ChannelErrorAck` (`DEVCTL_CHANNEL_ERROR_ACK`, M5 event 7) on the
     /// primary DevCtl ring, oldest first; firmware releases the named queue's error state when
     /// it consumes one (stock g17/runtime/render/grow.rs `flush_channel_errors`). Runs from the
-    /// DevCtl work, and before a queue's graphs are released or killed, so an acknowledgement
-    /// always precedes the release of its queue on the ring.
+    /// DevCtl work, from `channel_ack_work`, and before a queue's graphs are released or
+    /// killed, so an acknowledgement precedes the release of its queue on the ring. An ack the
+    /// ring refuses stays queued and is posted again once there is room, and a posted one stays
+    /// until firmware consumed it, as stock keeps them; `channel_ack_work` retries meanwhile.
+    /// Once the last one was consumed, it reports whether the GPU cores still power off.
     pub(crate) fn post_channel_error_acks(&self) {
         let _post = self.channel_ack_post.lock();
+        let dev: Option<&kernel::device::Device> = (!self.raw_dev.is_null()).then(|| {
+            // SAFETY: `raw_dev` is live for `Firmware` lifetime.
+            unsafe { kernel::device::Device::from_raw(self.raw_dev) }
+        });
+        let mut retry = false;
+        /* Post, oldest first; entries leave the ring only here, so an index stays valid. */
         loop {
-            let ack = {
+            let (idx, ack) = {
                 let mut q = self.channel_acks.lock();
-                if q.head == q.tail {
-                    return;
+                self.refill_channel_acks(&mut q);
+                let mut i = q.tail;
+                let mut found = None;
+                while i != q.head {
+                    if q.ring[i].cursor.is_none() {
+                        found = Some((i, q.ring[i].ack));
+                        break;
+                    }
+                    i = (i + 1) % q.ring.len();
                 }
-                let a = q.ring[q.tail];
-                q.tail = (q.tail + 1) % q.ring.len();
-                a
+                match found {
+                    Some(f) => f,
+                    None => break,
+                }
             };
             let posted = self.sksm_devctl_post_waiting(true, |r| {
                 put_u32(r, 0x00, abi::DEVCTL_CHANNEL_ERROR_ACK);
@@ -2687,24 +2762,201 @@ impl Firmware {
                 put_u64(r, 0x08, ack.queue_va);
                 put_u64(r, 0x10, u64::from(ack.stamp));
             });
-            if !self.raw_dev.is_null() {
-                // SAFETY: `raw_dev` is live for `Firmware` lifetime.
-                let dev: &kernel::device::Device =
-                    unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+            let first_refusal = {
+                let mut q = self.channel_acks.lock();
+                match posted {
+                    Ok(next) => {
+                        q.ring[idx].cursor = Some(next);
+                        false
+                    }
+                    Err(_) => !core::mem::replace(&mut q.ring[idx].refused, true),
+                }
+            };
+            match posted {
+                Ok(_) => {
+                    if let Some(dev) = dev {
+                        dev_warn!(
+                            dev,
+                            "channel error engine={} queue={:#x} stamp={:#x}: ack posted\n",
+                            ack.engine,
+                            ack.queue_va,
+                            ack.stamp,
+                        );
+                    }
+                }
+                Err(e) => {
+                    if let (Some(dev), true) = (dev, first_refusal) {
+                        dev_warn!(
+                            dev,
+                            "channel error engine={} queue={:#x} stamp={:#x}: ack refused ({:?}), kept pending\n",
+                            ack.engine,
+                            ack.queue_va,
+                            ack.stamp,
+                            e,
+                        );
+                    }
+                    /* A stopped GPU consumes nothing; anything else is retried. */
+                    retry = self.is_healthy();
+                    break;
+                }
+            }
+        }
+        /* Forget acks firmware consumed, in ring order. */
+        loop {
+            let entry = {
+                let q = self.channel_acks.lock();
+                if q.tail == q.head {
+                    break;
+                }
+                q.ring[q.tail]
+            };
+            let Some(cursor) = entry.cursor else {
+                break;
+            };
+            if !self.sksm_devctl_consumed(cursor) {
+                retry |= self.is_healthy();
+                break;
+            }
+            {
+                let mut q = self.channel_acks.lock();
+                q.tail = (q.tail + 1) % q.ring.len();
+                q.consumed_at = shim::timer_counter().max(1);
+                q.next_report_s = 60;
+            }
+            if let Some(dev) = dev {
                 dev_warn!(
                     dev,
-                    "channel error engine={} queue={:#x} stamp={:#x}: ack {}\n",
-                    ack.engine,
-                    ack.queue_va,
-                    ack.stamp,
-                    if posted.is_ok() {
-                        "posted"
-                    } else {
-                        "not posted"
-                    },
+                    "channel error ack consumed: engine={} queue={:#x} stamp={:#x}, power tally {}\n",
+                    entry.ack.engine,
+                    entry.ack.queue_va,
+                    entry.ack.stamp,
+                    self.sksm_power_assert_tally(),
                 );
             }
         }
+        let pending = {
+            let q = self.channel_acks.lock();
+            q.tail != q.head || q.overflow.iter().any(|&o| o != 0)
+        };
+        let delay = if retry || (pending && self.is_healthy()) {
+            Some(CHANNEL_ACK_RETRY_MS)
+        } else if self.report_cores_after_ack(dev) {
+            Some(CHANNEL_ACK_IDLE_POLL_MS)
+        } else {
+            None
+        };
+        if let Some(ms) = delay {
+            if !self.shutdown_done.load(Ordering::Acquire) {
+                shim::delayed_work_arm(self.channel_ack_work(), ms);
+            }
+        }
+    }
+
+    /// Move acks waiting in `overflow` into the ring while it has room. One whose queue is no
+    /// longer bound is let go, as stock acknowledges nothing for an unbound queue.
+    fn refill_channel_acks(&self, q: &mut ChannelAcks) {
+        for qid in 0..q.overflow.len() {
+            let next = (q.head + 1) % q.ring.len();
+            if next == q.tail {
+                return;
+            }
+            let o = core::mem::take(&mut q.overflow[qid]);
+            if o == 0 {
+                continue;
+            }
+            let queue_va = self.sksm_queue_va[qid].load(Ordering::Acquire);
+            if queue_va == 0 {
+                continue;
+            }
+            let h = q.head;
+            q.ring[h] = ChannelAckEntry {
+                ack: ChannelAck {
+                    engine: ((o >> 32) & 0x7fff_ffff) as u32,
+                    queue_va,
+                    stamp: o as u32,
+                },
+                cursor: None,
+                refused: false,
+            };
+            q.head = next;
+        }
+    }
+
+    /// After firmware consumed the last channel-error ack, whether the GPU cores still power
+    /// off (`sgx + 0xe01000`, as the M5 render path reads them): an ack firmware does not count
+    /// toward `POWER_ASSERT_TALLY` would keep them on for good. Logs the first time they read
+    /// off, or every 60 s that they stay on, up to `CHANNEL_ACK_IDLE_LIMIT_S`. True while the
+    /// check goes on.
+    fn report_cores_after_ack(&self, dev: Option<&kernel::device::Device>) -> bool {
+        let (since, report_s) = {
+            let q = self.channel_acks.lock();
+            (q.consumed_at, q.next_report_s)
+        };
+        if since == 0 || self.sgx_base.is_null() || self.sgx_size <= 0xe01004 {
+            return false;
+        }
+        // SAFETY: bounds checked above.
+        let pwr = unsafe { core::ptr::read_volatile(self.sgx_base.add(0xe01000).cast::<u32>()) };
+        let freq = shim::timer_freq().max(1);
+        let elapsed_ms = shim::timer_counter().saturating_sub(since) * 1000 / freq;
+        let elapsed_s = elapsed_ms / 1000;
+        let mut q = self.channel_acks.lock();
+        if q.consumed_at != since {
+            /* Another ack was consumed meanwhile: measure from it. */
+            return true;
+        }
+        if (pwr & 0xf) == 0 {
+            q.consumed_at = 0;
+            drop(q);
+            if let Some(dev) = dev {
+                dev_warn!(
+                    dev,
+                    "channel error ack: GPU cores off {} ms after the last ack was consumed\n",
+                    elapsed_ms,
+                );
+            }
+            return false;
+        }
+        if elapsed_s >= report_s {
+            q.next_report_s = report_s + 60;
+            let give_up = elapsed_s >= CHANNEL_ACK_IDLE_LIMIT_S;
+            if give_up {
+                q.consumed_at = 0;
+            }
+            drop(q);
+            if let Some(dev) = dev {
+                dev_warn!(
+                    dev,
+                    "channel error ack: GPU cores still on {} s after the last ack was consumed (power {:#x})\n",
+                    elapsed_s,
+                    pwr,
+                );
+            }
+            return !give_up;
+        }
+        true
+    }
+
+    /// The host's `RegionC::POWER_ASSERT_TALLY` (`inc_sksm_power_assert_tally`), for reports.
+    fn sksm_power_assert_tally(&self) -> u32 {
+        let pol_cpu = self.sksm_policy_cpu.load(Ordering::Acquire) as usize as *mut u8;
+        if pol_cpu.is_null() {
+            return 0;
+        }
+        let tally_off: usize = if self.spec.is_m5_family() {
+            0x1c99
+        } else {
+            0x0e51
+        };
+        let _tx = self.sksm_tx.lock();
+        let mut raw = [0u8; 4];
+        // SAFETY: `pol_cpu` covers 0x4000 bytes (`tally_off + 4 <= 0x4000`); serialized by
+        // `sksm_tx` against `inc_sksm_power_assert_tally`.
+        unsafe {
+            shim::flush_inval_range(pol_cpu.add(tally_off & !63), 128);
+            core::ptr::copy_nonoverlapping(pol_cpu.add(tally_off), raw.as_mut_ptr(), 4);
+        }
+        u32::from_le_bytes(raw)
     }
 
     /// Post one record on the primary SKSM DevCtl ring and ring its doorbell. `fill` writes the
@@ -5023,6 +5275,10 @@ impl Firmware {
         shim::delayed_work_arm(self.sksm_shrink_work(), ms);
     }
 
+    fn channel_ack_work(&self) -> *mut shim::DelayedWorkCtx {
+        self.channel_ack_work.load(Ordering::Acquire) as usize as *mut shim::DelayedWorkCtx
+    }
+
     fn sksm_shrink_work(&self) -> *mut shim::DelayedWorkCtx {
         self.sksm_shrink_work.load(Ordering::Acquire) as usize as *mut shim::DelayedWorkCtx
     }
@@ -5580,6 +5836,7 @@ impl Firmware {
         /* A queue dropped later may arm the shrink again; it then finds `shutdown_done` set.
          * `Firmware`'s drop frees the work item. */
         shim::delayed_work_cancel(self.sksm_shrink_work());
+        shim::delayed_work_cancel(self.channel_ack_work());
         self.abort_all_slots(ENODEV);
         self.release_m5_gating_hold();
 
@@ -5787,5 +6044,7 @@ impl PinnedDrop for Firmware {
         /* No queue is left to arm the idle shrink: free its work item. */
         let sw = self.sksm_shrink_work.swap(0, Ordering::AcqRel);
         shim::delayed_work_destroy(sw as usize as *mut shim::DelayedWorkCtx);
+        let aw = self.channel_ack_work.swap(0, Ordering::AcqRel);
+        shim::delayed_work_destroy(aw as usize as *mut shim::DelayedWorkCtx);
     }
 }
