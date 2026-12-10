@@ -383,7 +383,28 @@ static void glue_iboot_want_and_connector(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, want);
 }
 
+/* The DP device service's endpoint, and what is opened there on firmware 27. */
+static void glue_dpdev_endpoint(struct kunit *test)
+{
+	const struct apple_epic_service_ops *ops;
+	bool relay = false;
+
+	KUNIT_EXPECT_EQ(test, dcp_hdcp_dpdev_endpoint(true, false), DPDEV_ENDPOINT);
+	KUNIT_EXPECT_EQ(test, dcp_hdcp_dpdev_endpoint(true, true), DPDEV_ENDPOINT);
+	KUNIT_EXPECT_EQ(test, dcp_hdcp_dpdev_endpoint(false, true), AV_ENDPOINT);
+	/* Elsewhere AV_ENDPOINT is DP audio: never HDCP's to start. */
+	KUNIT_EXPECT_EQ(test, dcp_hdcp_dpdev_endpoint(false, false), DPDEV_ENDPOINT);
+
+	/* Both services come back at each link-up: their slots must be reusable. */
+	for (ops = dcp_hdcp_dpdev_v27_ops; ops->name[0]; ops++) {
+		KUNIT_EXPECT_TRUE(test, ops->reusable && ops->singleton);
+		relay |= ops->init == dcp_hdcp_relay_init;
+	}
+	KUNIT_EXPECT_TRUE(test, relay);
+}
+
 static struct kunit_case dcp_hdcp_glue_cases[] = {
+	KUNIT_CASE(glue_dpdev_endpoint),
 	KUNIT_CASE(glue_match_by_name),
 	KUNIT_CASE(glue_session_without_hdcp_declines),
 	KUNIT_CASE(glue_declined_open_forgets_slot),
