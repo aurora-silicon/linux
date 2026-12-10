@@ -125,8 +125,7 @@ pub(crate) fn early_tiling() -> bool {
 
 /// Fills the generation part of GET_PARAMS group 0.
 pub(crate) fn fill(gpu: &Gpu, params: &mut uapi::drm_asahi_params_global) -> Result {
-    params.features |=
-        uapi::command_feature_flags(early_tiling(), uapi::supports_mesh_output(gpu.cfg.chip_id));
+    params.features |= uapi::command_feature_flags(early_tiling(), gpu.cfg.layout.mesh_output);
     // A positive spill bound requires a device-wide residency measurement.
     params.max_mesh_workgroups = 0;
     params.gpu_generation = GPU_GENERATION;

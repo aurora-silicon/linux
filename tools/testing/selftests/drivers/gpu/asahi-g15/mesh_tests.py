@@ -67,6 +67,14 @@ def write_sources(path):
                 item("params.rs", "pub(crate) fn fill(")]
     (path / "validation.rs").write_text("\n".join(sources))
 
+    layouts = []
+    for name, file in (("T6030", "hw.rs"), ("T6031", "hw/t6031.rs")):
+        layout = item(file, "pub(crate) const LAYOUT: Layout = Layout {")
+        mesh = re.findall(r"\bmesh_output: (true|false),", layout)
+        assert len(mesh) == 1, (file, mesh)
+        layouts.append(f"const {name}_LAYOUT: Layout = Layout {{ mesh_output: {mesh[0]} }};")
+    (path / "layouts.rs").write_text("\n".join(layouts))
+
     engine = (ROOT / "engine.rs").read_text()
     planner = section(engine, "let posted = if self.recovery.reinit", "// The picked pass slots")
     (path / "plan.rs").write_text("{\n" + planner + "Ok((end, prime_mesh, f.mesh_output))\n}")

@@ -65,11 +65,6 @@ pub(crate) const SHARED_FEATURE_FLAGS: u64 = drm_asahi_feature_DRM_ASAHI_FEATURE
     | drm_asahi_feature_DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES
     | drm_asahi_feature_DRM_ASAHI_FEATURE_VM_STATUS_MIRROR;
 
-/// The 2419 T6031 render path accepts the mesh output hint.
-pub(crate) const fn supports_mesh_output(chip_id: u32) -> bool {
-    chip_id == 0x6031
-}
-
 /// Command-feature bits `params::fill` ORs. Bit 7 only while early tiling is on.
 pub(crate) const fn command_feature_flags(early_tiling: bool, mesh: bool) -> u64 {
     let mut flags = drm_asahi_feature_DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS
@@ -90,7 +85,8 @@ pub(crate) const fn feature_word(early_tiling: bool, mesh: bool) -> u64 {
 
 /// Ioctl types and constants whose layout and values match the canonical header.
 /// Render flags used by G15 are the same numbers on both headers (1<<0, 1<<1,
-/// 1<<2, 1<<4, 1<<18, 1<<20). T6031 also uses the shared mesh hint at bit 26.
+/// 1<<2, 1<<4, 1<<18, 1<<20). A layout with `mesh_output` also takes the shared mesh hint at
+/// bit 26.
 pub(crate) use uapi::{
     drm_asahi_attachment, drm_asahi_bg_eot, drm_asahi_cmd_header,
     drm_asahi_cmd_type_DRM_ASAHI_CMD_COMPUTE, drm_asahi_cmd_type_DRM_ASAHI_CMD_RENDER,

@@ -62,8 +62,16 @@ mod gate {
     }
 }
 const GPU_GENERATION: u32 = 15;
+struct Layout {
+    mesh_output: bool,
+}
+// The `mesh_output` values of the T6030 and T6031 layouts in hw.rs and hw/t6031.rs.
+include!("layouts.rs");
+const CAPABLE: Layout = Layout { mesh_output: true };
+const INCAPABLE: Layout = Layout { mesh_output: false };
 struct Config {
     chip_id: u32,
+    layout: &'static Layout,
     gpu_variant: u8,
     gpu_revision: u32,
     num_clusters: u32,
@@ -85,7 +93,24 @@ include!("flags.rs");
 include!("validation.rs");
 
 #[test]
-fn both_passes_admit_the_hint_only_on_t6031() {
+fn shipped_layouts_admit_the_hint_only_on_t6031() {
+    assert!(T6031_LAYOUT.mesh_output);
+    assert!(!T6030_LAYOUT.mesh_output);
+}
+
+/// The layout's `mesh_output` decides, whatever the chip: a T6031 without it is refused and a
+/// T6030 with it is admitted.
+const CONFIGS: [(u32, &Layout); 6] = [
+    (0x6030, &T6030_LAYOUT),
+    (0x6031, &T6031_LAYOUT),
+    (0x6031, &INCAPABLE),
+    (0x6030, &CAPABLE),
+    (0x6034, &INCAPABLE),
+    (0x6034, &CAPABLE),
+];
+
+#[test]
+fn both_passes_admit_the_hint_only_with_mesh_output() {
     let mut cmd = uapi::drm_asahi_cmd_render {
         width_px: 32,
         height_px: 32,
@@ -102,9 +127,10 @@ fn both_passes_admit_the_hint_only_on_t6031() {
         vm: &mut &(),
         usc_base: 0,
     };
-    for (chip, mesh) in [(0x6030, false), (0x6031, true), (0x6034, false)] {
+    for (_chip, layout) in CONFIGS {
+        let mesh = layout.mesh_output;
         for early in [false, true] {
-            let allowed = render_flags(early, uapi::supports_mesh_output(chip));
+            let allowed = render_flags(early, mesh);
             for (flags, structure, mapped) in [
                 (0, true, true),
                 (1 << 26, mesh, mesh),
@@ -134,12 +160,13 @@ fn global_reply_preserves_legacy_features_and_zeroes_mesh_bound() {
     assert_eq!(size_of::<Params>(), 624);
     assert_eq!(offset_of!(Params, max_mesh_workgroups), 616);
     assert_eq!(offset_of!(Params, pad), 620);
-    for chip in [0x6030, 0x6031, 0x6034] {
-        let mesh = chip == 0x6031;
+    for (chip, layout) in CONFIGS {
+        let mesh = layout.mesh_output;
         let bit = if mesh { 1 << 38 } else { 0 };
         let gpu = Gpu {
             cfg: Config {
                 chip_id: chip,
+                layout,
                 gpu_variant: b'C',
                 gpu_revision: 0x12,
                 num_clusters: 4,

@@ -54,9 +54,9 @@ mod vm{use super::*;pub fn lookup(_:&Gpu,vm:&mmu::Vm)->Result<Arc<VmState>>{if f
 mod hw{pub const USER_RANGE:std::ops::Range<u64>=0x100000000..0x2000000000;pub mod sizes{__LIMIT__}}
 mod uapi{pub const drm_asahi_priority_DRM_ASAHI_PRIORITY_REALTIME:u32=3;}
 const USC_WINDOW:u64=0x100000000;
-struct Config { chip_id: u32 }
+struct Layout { mesh_output: bool }
+struct Config { layout: &'static Layout }
 struct Gpu{shared:Arc<Shared>,cfg:Config}
-mod g15 { pub mod wire { __MESH_SUPPORT__ } }
 struct Scheduler{trace:StdArc<Trace>}
 impl Scheduler{fn new(dev:&Device)->Result<Self>{if failure(3){Err(ENOMEM)}else{Ok(Self{trace:dev.trace.clone()})}}}
 impl Drop for Scheduler{fn drop(&mut self){let n=self.trace.counter.load(Ordering::SeqCst);assert!(n>0,"scheduler must drain before credit release");self.trace.drains.lock().unwrap().push(n);}}
@@ -70,7 +70,7 @@ __QUEUE_DROP__
 impl Queue{__NEW__}
 fn setup()->Gpu{
  let counter=StdArc::new(AtomicU32::new(0));let trace=StdArc::new(Trace{counter:counter.clone(),drains:Mutex::new(Vec::new()),prunes:AtomicU32::new(0)});
- Gpu{cfg:Config{chip_id:0x6031},shared:Arc::wrap(Shared{logical_queues:counter,crashed:AtomicBool::new(false),dev:Device{trace}})}
+ Gpu{cfg:Config{layout:&Layout{mesh_output:true}},shared:Arc::wrap(Shared{logical_queues:counter,crashed:AtomicBool::new(false),dev:Device{trace}})}
 }
 fn vm(gpu:&Gpu,status:i32)->mmu::Vm{mmu::Vm{state:Arc::wrap(VmState{status:Status(AtomicI32::new(status),AtomicBool::new(false)),trace:gpu.shared.dev.trace.clone()})}}
 fn new(gpu:&Gpu,status:i32,priority:u32,base:u64)->Result<KBox<Queue>>{KBox::new(Queue::new(gpu,vm(gpu,status),priority,base,Arc::wrap(usage::Client::new()))?,GFP_KERNEL)}
@@ -129,8 +129,6 @@ def main():
         "__CREDIT__": extract(queue, "struct QueueCredit {"), "__CREDIT_IMPL__": extract(queue, "impl QueueCredit {"),
         "__CREDIT_DROP__": extract(queue, "impl Drop for QueueCredit {"), "__QUEUE__": extract(queue, "pub(crate) struct Queue {"),
         "__QUEUE_DROP__": extract(queue, "impl Drop for Queue {"), "__NEW__": extract(queue, "    pub(crate) fn new(")}
-    wire = (ROOT / "drivers/gpu/drm/asahi/g15/wire.rs").read_text()
-    replacements["__MESH_SUPPORT__"] = extract(wire, "pub(crate) const fn supports_mesh_output(")
     code = CODE
     for old, new in replacements.items(): code = code.replace(old, new)
     variants = {"control": code}; expected = {}

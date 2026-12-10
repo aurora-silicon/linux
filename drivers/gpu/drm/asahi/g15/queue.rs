@@ -154,7 +154,7 @@ impl Queue {
             vm: vm_state,
             shared: gpu.shared.clone(),
             timeline,
-            mesh_supported: crate::g15::wire::supports_mesh_output(gpu.cfg.chip_id),
+            mesh_supported: gpu.cfg.layout.mesh_output,
             _credit: credit,
         })
     }
