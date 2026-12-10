@@ -534,6 +534,7 @@ bool pm_hibernate_is_loading(void);
 bool pm_hibernate_is_loading_own_image(void);
 bool pm_hibernate_restored_in_place(void);
 bool pm_hibernate_resume_pending(void);
+bool pm_hibernate_backstop_pending(void);
 int pm_hibernate_restored_cold(void);
 #else
 static inline bool pm_hibernate_is_restored(void) { return false; }
@@ -541,6 +542,7 @@ static inline bool pm_hibernate_is_loading(void) { return false; }
 static inline bool pm_hibernate_is_loading_own_image(void) { return false; }
 static inline bool pm_hibernate_restored_in_place(void) { return false; }
 static inline bool pm_hibernate_resume_pending(void) { return false; }
+static inline bool pm_hibernate_backstop_pending(void) { return false; }
 static inline int pm_hibernate_restored_cold(void) { return 0; }
 #endif
 

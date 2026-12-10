@@ -171,7 +171,7 @@ def apply_mutation(body, t6050_helpers, mutation):
         return body.replace(old, new), t6050_helpers
     if mutation == 'adopt-without-pending':
         old = ('\t\t\t\tif ((wd2_ctrl & APPLE_WDT_CTRL_IRQ_EN) &&\n'
-               '\t\t\t\t    pm_hibernate_resume_pending()) {')
+               '\t\t\t\t    pm_hibernate_backstop_pending()) {')
         if old not in body:
             raise SystemExit(f'mutation {mutation}: target pattern not found')
         new = ('\t\t\t\tif ((wd2_ctrl & APPLE_WDT_CTRL_IRQ_EN) &&\n'
@@ -539,6 +539,11 @@ static bool is_kdump_kernel(void)
 static bool mock_resume_pending;
 
 static bool pm_hibernate_resume_pending(void)
+{
+	return mock_resume_pending;
+}
+
+static bool pm_hibernate_backstop_pending(void)
 {
 	return mock_resume_pending;
 }

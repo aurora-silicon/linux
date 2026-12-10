@@ -236,6 +236,29 @@ bool pm_hibernate_resume_pending(void)
 }
 EXPORT_SYMBOL_GPL(pm_hibernate_resume_pending);
 
+/*
+ * Set once this boot is past the point where the boot loader's running
+ * backstop is ended (software_resume_initcall() or a failed
+ * software_resume()). A watchdog that probes later must not adopt it,
+ * even though the resume itself may still be pending.
+ */
+static bool hibernate_boot_backstop_ended;
+
+/**
+ * pm_hibernate_backstop_pending - Whether a running boot-loader backstop is still wanted.
+ *
+ * True while a restore is pending and nothing has ended the backstop the
+ * boot loader left running for it yet. A watchdog driver adopts that timer
+ * (unfed) only while this is true; afterwards nothing would disarm it, so
+ * it must be fed or stopped like on any other boot.
+ */
+bool pm_hibernate_backstop_pending(void)
+{
+	return READ_ONCE(hibernate_resume_pending) &&
+	       !READ_ONCE(hibernate_boot_backstop_ended);
+}
+EXPORT_SYMBOL_GPL(pm_hibernate_backstop_pending);
+
 static void hibernate_set_resume_pending(void)
 {
 	WRITE_ONCE(hibernate_resume_pending, true);
@@ -332,6 +355,13 @@ static void hibernation_backstop_disarm(void)
 
 	if (backstop)
 		backstop->disarm();
+}
+
+/* No image was restored at boot: end the boot loader's backstop for good. */
+static void hibernation_boot_backstop_end(void)
+{
+	WRITE_ONCE(hibernate_boot_backstop_ended, true);
+	hibernation_backstop_disarm();
 }
 
 static bool hibernation_platform_blocked(void)
@@ -1473,7 +1503,7 @@ static int software_resume(void)
 	 * loader left running across the hand-off for a possible resume
 	 * (adopted by the watchdog driver) has nothing left to guard.
 	 */
-	hibernation_backstop_disarm();
+	hibernation_boot_backstop_end();
 	mutex_unlock(&system_transition_mutex);
 	pm_pr_dbg("Hibernation image not present or could not be loaded.\n");
 	hibernate_clear_resume_pending();
@@ -1504,7 +1534,7 @@ static int __init software_resume_initcall(void)
 	 * If the user said "noresume".. bail out early.
 	 */
 	if (noresume || !hibernation_available()) {
-		hibernation_backstop_disarm();
+		hibernation_boot_backstop_end();
 		hibernate_clear_resume_pending();
 		return 0;
 	}
@@ -1516,10 +1546,11 @@ static int __init software_resume_initcall(void)
 		 * Nothing to resume from yet. A later write to
 		 * /sys/power/resume may still restore an image, and
 		 * hibernation_restore() arms its own backstop then: end the
-		 * one the boot loader left for this boot.
+		 * one the boot loader left for this boot, also for a watchdog
+		 * that probes later (pm_hibernate_backstop_pending()).
 		 */
 		if (error) {
-			hibernation_backstop_disarm();
+			hibernation_boot_backstop_end();
 			return error;
 		}
 	}

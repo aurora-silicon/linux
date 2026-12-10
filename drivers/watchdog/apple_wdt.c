@@ -711,7 +711,7 @@ static int apple_wdt_probe(struct platform_device *pdev)
 				writel_relaxed(0, wdt->regs + APPLE_WDT_WD2_CTRL);
 				dev_info(dev, "stopped leftover WD2; v2 runtime reset is the SMC deadline\n");
 			}
-			if (deadline && !pm_hibernate_resume_pending()) {
+			if (deadline && !pm_hibernate_backstop_pending()) {
 				/*
 				 * No restore is pending on this boot (or no
 				 * hibernation at all): nothing would ever
@@ -759,7 +759,7 @@ static int apple_wdt_probe(struct platform_device *pdev)
 				 * disarm it: feed it as the everyday watchdog.
 				 */
 				if ((wd2_ctrl & APPLE_WDT_CTRL_IRQ_EN) &&
-				    pm_hibernate_resume_pending()) {
+				    pm_hibernate_backstop_pending()) {
 					if (hibernation_restore_timeout)
 						s = hibernation_restore_timeout;
 					wdt->hib_backstop = true;
