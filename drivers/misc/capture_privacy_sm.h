@@ -6,7 +6,7 @@
  * whether a capture may start, when the indicator shown on that panel is
  * confirmed, and what happens when the panel or its display driver goes away.
  * No locking and no kernel objects here: capture_privacy.c drives it under its
- * locks, and capture_privacy_test.c tests it, also as a plain program
+ * locks, and capture_privacy_sm_test.c tests it, also as a plain program
  * (-DCAPTURE_PRIVACY_USERSPACE).
  */
 #ifndef CAPTURE_PRIVACY_SM_H

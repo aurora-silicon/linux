@@ -233,6 +233,54 @@ static void cp_core_no_provider_by_design(struct kunit *test)
 	capture_privacy_release(h);
 }
 
+/* A mode raise, handled here: a static stub does not reach the event's worker. */
+static void cp_raise_here(struct capture_privacy_handle *h, enum cp_mode mode)
+{
+	unsigned long flags;
+
+	cp_mode = mode;
+	spin_lock_irqsave(&h->panel->lock, flags);
+	h->panel->raise_seq++;
+	spin_unlock_irqrestore(&h->panel->lock, flags);
+	cp_event(&h->panel->event);
+}
+
+/* Raising the mode there revokes nothing the same boot would admit again at once. */
+static void cp_core_by_design_mode_raise(struct kunit *test)
+{
+	struct cp_test_ctx *ctx = test->priv;
+	struct capture_privacy_handle *h;
+
+	kunit_activate_static_stub(test, cp_no_provider_by_design, cp_test_by_design);
+	cp_mode = CP_MODE_OFF;
+	h = cp_acq(ctx, CAPTURE_PRIVACY_CAMERA);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(h));
+	cp_raise_here(h, CP_MODE_STRICT);
+	KUNIT_EXPECT_EQ(test, ctx->revoked, 0);
+	KUNIT_EXPECT_EQ(test, capture_privacy_cover(h), CAPTURE_PRIVACY_COVER_NONE);
+	cp_raise_here(h, CP_MODE_LOCKED);
+	KUNIT_EXPECT_EQ(test, ctx->revoked, 0);
+	KUNIT_EXPECT_EQ(test, capture_privacy_cover(h), CAPTURE_PRIVACY_COVER_NONE);
+	/* Still held: the same kind is busy. */
+	KUNIT_EXPECT_EQ(test, PTR_ERR(cp_acq(ctx, CAPTURE_PRIVACY_CAMERA)), -EBUSY);
+	capture_privacy_release(h);
+}
+
+/* A display driver that is only not bound yet is no such exception. */
+static void cp_core_unbound_mode_raise(struct kunit *test)
+{
+	struct cp_test_ctx *ctx = test->priv;
+	struct capture_privacy_handle *h;
+
+	cp_mode = CP_MODE_OFF;
+	h = cp_acq(ctx, CAPTURE_PRIVACY_CAMERA);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(h));
+	KUNIT_EXPECT_EQ(test, cp_mode_set("1", NULL), 0);
+	flush_work(&h->panel->event);
+	KUNIT_EXPECT_EQ(test, ctx->revoked, 1);
+	capture_privacy_release(h);
+}
+
 /* A registered display is never "by design": it gates as usual. */
 static void cp_core_by_design_needs_no_provider(struct kunit *test)
 {
@@ -809,6 +857,8 @@ static struct kunit_case cp_core_cases[] = {
 	KUNIT_CASE(cp_core_no_provider),
 	KUNIT_CASE(cp_core_no_provider_by_design),
 	KUNIT_CASE(cp_core_by_design_needs_no_provider),
+	KUNIT_CASE(cp_core_by_design_mode_raise),
+	KUNIT_CASE(cp_core_unbound_mode_raise),
 	KUNIT_CASE(cp_core_unconfirmable),
 	KUNIT_CASE(cp_core_unbound),
 	KUNIT_CASE(cp_core_admit_and_release),

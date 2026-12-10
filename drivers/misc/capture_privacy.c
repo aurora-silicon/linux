@@ -291,6 +291,8 @@ static void cp_rearm(struct cp_panel *panel)
  * another display is lit, the desktop covering them; otherwise revoked.
  * @running_on: captures that were confirmed and keep running across a blank
  * under the keep policy, whatever is lit (the 12-09 panel-off rule).
+ * Where no provider can ever register (cp_no_provider_by_design()) they keep
+ * running uncovered, as a new capture there would be admitted.
  */
 static void cp_dark(struct cp_panel *panel, bool running_on)
 {
@@ -298,7 +300,7 @@ static void cp_dark(struct cp_panel *panel, bool running_on)
 	enum cp_mode mode = cp_mode_now();
 	unsigned long flags;
 	u32 running, revoked = 0;
-	bool other;
+	bool other, ungated;
 
 	if (mode == CP_MODE_OFF)
 		return;
@@ -307,9 +309,10 @@ static void cp_dark(struct cp_panel *panel, bool running_on)
 	spin_unlock_irqrestore(&panel->lock, flags);
 	if (!running)
 		return;
+	ungated = !p && cp_no_provider_by_design(panel->fwnode);
 	other = !running_on && p && p->ops->other_output_lit && p->ops->other_output_lit(p);
 	spin_lock_irqsave(&panel->lock, flags);
-	if (running_on || cp_panel_off_admits(mode, other)) {
+	if (running_on || ungated || cp_panel_off_admits(mode, other)) {
 		panel->sm.uncovered |= running;
 	} else {
 		revoked = panel->sm.active;
@@ -320,7 +323,8 @@ static void cp_dark(struct cp_panel *panel, bool running_on)
 	}
 	spin_unlock_irqrestore(&panel->lock, flags);
 	cp_revoke(panel, revoked);
-	cp_set_cover(panel, running & ~revoked, CAPTURE_PRIVACY_COVER_DESKTOP);
+	cp_set_cover(panel, running & ~revoked, ungated ? CAPTURE_PRIVACY_COVER_NONE :
+							  CAPTURE_PRIVACY_COVER_DESKTOP);
 }
 
 static void cp_event(struct work_struct *work)
