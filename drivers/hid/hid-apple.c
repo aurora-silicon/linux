@@ -1350,7 +1350,8 @@ static int apple_raw_event(struct hid_device *hdev, struct hid_report *report,
 	if (asc && asc->ta && size >= 1 &&
 	    (data[0] == 0x20 || data[0] == 0x21 || data[0] == 0x22)) {
 		apple_ta_bt_report(asc->ta, data, size);
-		return 1;
+		/* A negative return keeps the report off hidraw and evdev. */
+		return -1;
 	}
 	return 0;
 }

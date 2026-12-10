@@ -4,8 +4,10 @@
  *
  * The keyboard's Touch ID interface is a vendor HID collection that carries
  * pairing, session and sensor traffic between the keyboard and the Secure
- * Enclave. The host only relays it: the bodies are opaque, and nothing here
- * hands them to user space. The transport (hid-apple-ta) owns the collection
+ * Enclave. The host only relays it: the bodies are opaque, and its input
+ * reports are not passed on to user space. Over Bluetooth the keyboard keeps
+ * its one hidraw node, whose feature reports can reach this
+ * collection. The transport (hid-apple-ta) owns the collection
  * and passes its input reports to one in-kernel client, the enclave's
  * trusted-accessory service.
  */
