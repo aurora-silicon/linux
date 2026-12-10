@@ -74,4 +74,13 @@ impl FwAbi {
             FwAbi::V26B123G15S => &work::compute::V26B123_G15S,
         }
     }
+
+    /// The compute work for a GPU with `num_clusters` clusters: the save-area layout of the
+    /// G15 family's ABI depends on the cluster count.
+    pub(crate) const fn compute_for(self, num_clusters: u32) -> &'static work::compute::Layout {
+        match self {
+            FwAbi::V26B123G15S if num_clusters == 1 => &work::compute::V26B123_G15S_ONE_CLUSTER,
+            _ => self.compute(),
+        }
+    }
 }

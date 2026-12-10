@@ -3943,7 +3943,7 @@ impl Firmware {
         // User results are published coherently after the complete retirement receipt.
         // The firmware's internal timestamp pair remains enabled.
         encode::encode_compute_rt(
-            self.init.abi.compute(),
+            self.init.abi.compute_for(self.cfg.num_clusters),
             &refs,
             &cmd.cmd,
             &cmd.attachments,

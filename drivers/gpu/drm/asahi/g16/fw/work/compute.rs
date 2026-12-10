@@ -131,6 +131,15 @@ pub(crate) const V26B123_G15S: Layout = Layout {
     pool_words: [0x31cc000, 0x2308000],
 };
 
+/// The G15 family's 26B123 compute layout on a one-cluster GPU. The save-area tail and the
+/// four context-store offsets scale with the cluster count: [`V26B123_G15S`] was measured on a
+/// two-cluster GPU, and these are the values the one-cluster [`V26B123`] GPU uses.
+pub(crate) const V26B123_G15S_ONE_CLUSTER: Layout = Layout {
+    preempt_tail: 0x1480,
+    context_store_offsets: [0, 0xf400, 0x1e800, 0x1f000],
+    ..V26B123_G15S
+};
+
 const fn valid(l: &Layout) -> bool {
     l.completion == GENERATION + l.generation_bytes
         && l.auxiliary == l.completion + 0x10
@@ -145,6 +154,7 @@ const _: () = assert!(
     valid(&V25G83)
         && valid(&V26B123)
         && valid(&V26B123_G15S)
+        && valid(&V26B123_G15S_ONE_CLUSTER)
         && REGS + (SEL.len() + 5) * 12 <= HEAD_ACTIVE_SIZE
         && HEAD_ACTIVE_SIZE <= BODY_ACTIVE_START
         && BODY_ACTIVE_START <= GENERATION
