@@ -547,14 +547,15 @@ impl PgTable {
     }
 
     /// Write user leaf entries over `[va, va + size)`, which `prepare` has covered. `phys`
-    /// gives the physical address of page `i`. Never fails and never stops on a signal, so
-    /// a range is either written completely or, if `prepare` failed, not at all.
+    /// gives the physical address of page `i`, asked for in increasing order. Never fails and
+    /// never stops on a signal, so a range is either written completely or, if `prepare` failed,
+    /// not at all.
     pub(crate) fn write_user(
         &mut self,
         va: u64,
         size: u64,
         prot: u32,
-        phys: impl Fn(usize) -> u64,
+        mut phys: impl FnMut(usize) -> u64,
     ) {
         self.write_leaves(va, size, None, |i| encode_user_pte(phys(i), prot));
     }
@@ -581,7 +582,7 @@ impl PgTable {
         va: u64,
         size: u64,
         link: Option<ConstL3>,
-        pte: impl Fn(usize) -> u64,
+        mut pte: impl FnMut(usize) -> u64,
     ) {
         let total_pages = (size / (PAGE_SIZE as u64)) as usize;
         let mut idx = 0usize;

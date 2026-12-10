@@ -280,11 +280,15 @@ extern "C" {
         readonly: bool,
         mm: *mut bindings::mm_struct,
     );
-    fn aurora_shim_sgt_iter_pages(
+    fn aurora_shim_sg_cursor_init(
+        c: *mut SgCursor,
         sgt: *mut bindings::sg_table,
-        phys_out: *mut u64,
-        max_pages: usize,
+        start: usize,
+        count: usize,
     ) -> c_int;
+    fn aurora_shim_sg_cursor_fill(c: *mut SgCursor, out: *mut u64, n: usize);
+    #[cfg(CONFIG_KUNIT = "y")]
+    fn aurora_shim_sg_cursor_selftest() -> c_int;
     fn aurora_shim_gem_set_ro_mmap(obj: *mut bindings::drm_gem_object);
     fn aurora_shim_vma_allow(
         obj: *mut bindings::drm_gem_object,
@@ -1705,15 +1709,45 @@ impl Drop for UserptrPin {
     }
 }
 
-#[inline]
-pub(crate) fn sgt_iter_pages(sgt: *mut bindings::sg_table, out: &mut [u64]) -> Result<usize> {
-    // SAFETY: `sgt` is a DMA-mapped sg_table and `out` is valid writable memory.
-    let n = unsafe { aurora_shim_sgt_iter_pages(sgt, out.as_mut_ptr(), out.len()) };
-    if n < 0 {
-        Err(Error::from_errno(n))
-    } else {
-        Ok(n as usize)
-    }
+/// A position in the DMA-mapped entries of an SG table, one 16 KiB page at a time (shim.c
+/// `struct aurora_sg_cursor`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct SgCursor {
+    sg: *mut bindings::scatterlist,
+    left: c_uint,
+    off: u64,
+}
+
+/// A cursor at page `start` of `sgt`, once its DMA entries are known to hold `count` pages from
+/// there (`EINVAL` otherwise). The table must stay mapped while the cursor is used.
+pub(crate) fn sg_cursor(
+    sgt: *mut bindings::sg_table,
+    start: usize,
+    count: usize,
+) -> Result<SgCursor> {
+    let mut c = SgCursor {
+        sg: core::ptr::null_mut(),
+        left: 0,
+        off: 0,
+    };
+    // SAFETY: `sgt` is null or a DMA-mapped sg_table; `c` is writable.
+    to_result(unsafe { aurora_shim_sg_cursor_init(&mut c, sgt, start, count) })?;
+    Ok(c)
+}
+
+/// KUnit: the SG cursor over a table of three entries (shim.c): 0, or the first failed check.
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) fn sg_cursor_selftest() -> i32 {
+    // SAFETY: No arguments; the C side builds and frees its own table.
+    unsafe { aurora_shim_sg_cursor_selftest() }
+}
+
+/// The DMA addresses of the next `out.len()` pages of `c`, which `sg_cursor` counted.
+pub(crate) fn sg_fill(c: &mut SgCursor, out: &mut [u64]) {
+    // SAFETY: `c` came from `sg_cursor` over a table still mapped, and its caller asks for no
+    // more pages than it counted; `out` is writable for `out.len()` entries.
+    unsafe { aurora_shim_sg_cursor_fill(c, out.as_mut_ptr(), out.len()) };
 }
 
 #[inline]

@@ -878,6 +878,13 @@ mod tests {
         uat::PgTable::free_pt_pages(core::ptr::null_mut(), pt.take_freed_pt());
     }
 
+    /// The SG cursor a `VM_BIND` map reads its pages through starts within an entry, crosses
+    /// entries, resumes between reads, and refuses a range the table does not hold.
+    #[test]
+    fn test_sg_cursor() {
+        assert_eq!(shim::sg_cursor_selftest(), 0);
+    }
+
     #[test]
     fn test_pt_prepare_write_clear_reclaim() {
         let mut pt = ok!(uat::PgTable::new(core::ptr::null_mut()));

@@ -191,8 +191,11 @@ int aurora_shim_userptr_pin(struct device *dev, u64 userptr, u64 size,
 void aurora_shim_userptr_unpin(struct device *dev, struct page **pages,
 			       unsigned long nr_pages, struct sg_table *sgt,
 			       bool readonly, struct mm_struct *mm);
-int aurora_shim_sgt_iter_pages(struct sg_table *sgt, u64 *phys_out,
-			       size_t max_pages);
+struct aurora_sg_cursor;
+int aurora_shim_sg_cursor_init(struct aurora_sg_cursor *c, struct sg_table *sgt,
+			       size_t start, size_t count);
+void aurora_shim_sg_cursor_fill(struct aurora_sg_cursor *c, u64 *out, size_t n);
+int aurora_shim_sg_cursor_selftest(void);
 void aurora_shim_gem_set_ro_mmap(struct drm_gem_object *obj);
 int aurora_shim_vma_allow(struct drm_gem_object *obj, struct drm_file *file);
 void aurora_shim_vma_revoke(struct drm_gem_object *obj, struct drm_file *file);
@@ -2943,28 +2946,103 @@ void aurora_shim_userptr_unpin(struct device *dev, struct page **pages,
 	}
 }
 
-int aurora_shim_sgt_iter_pages(struct sg_table *sgt, u64 *phys_out,
-			       size_t max_pages)
+/*
+ * A position in the DMA-mapped entries of an sg_table, one 16 KiB page at a time: the entry,
+ * the entries left from it on (it included), and the bytes into it. Mirrored by shim.rs SgCursor.
+ */
+struct aurora_sg_cursor {
+	struct scatterlist *sg;
+	unsigned int left;
+	u64 off;
+};
+
+/*
+ * Place @c at page @start of @sgt's DMA entries once they are known to hold @count pages from
+ * there (-EINVAL otherwise): one walk of the entries up to the last page, no copy.
+ */
+int aurora_shim_sg_cursor_init(struct aurora_sg_cursor *c, struct sg_table *sgt,
+			       size_t start, size_t count)
 {
+	u64 skip = (u64)start * PAGE_SIZE, need = ((u64)start + count) * PAGE_SIZE, seen = 0;
 	struct scatterlist *sg;
 	unsigned int i;
-	size_t n = 0;
 
-	if (!sgt)
+	if (!sgt || !count)
 		return -EINVAL;
-
+	c->sg = NULL;
 	for_each_sgtable_dma_sg(sgt, sg, i) {
-		u64 addr = sg_dma_address(sg);
 		u64 len = sg_dma_len(sg);
-		u64 off;
 
-		for (off = 0; off < len; off += PAGE_SIZE) {
-			if (n >= max_pages)
-				return (int)n;
-			phys_out[n++] = addr + off;
+		if (!c->sg && skip < seen + len) {
+			c->sg = sg;
+			c->left = sgt->nents - i;
+			c->off = skip - seen;
+		}
+		seen += len;
+		if (seen >= need)
+			return 0;
+	}
+	return -EINVAL;
+}
+
+/* The DMA addresses of the next @n pages from @c, which init counted, into @out. */
+void aurora_shim_sg_cursor_fill(struct aurora_sg_cursor *c, u64 *out, size_t n)
+{
+	while (n--) {
+		*out++ = sg_dma_address(c->sg) + c->off;
+		c->off += PAGE_SIZE;
+		if (c->off >= sg_dma_len(c->sg) && c->left > 1) {
+			c->sg = sg_next(c->sg);
+			c->left--;
+			c->off = 0;
 		}
 	}
-	return (int)n;
+}
+
+/*
+ * KUnit: over a table of three entries (2, 1 and 3 pages at 1, 2 and 3 GiB; never mapped), a
+ * cursor at page 1 reads pages 1 to 4 in two calls, one at page 5 reads it, and 7 pages are
+ * refused. 0, or the number of the first check that failed.
+ */
+int aurora_shim_sg_cursor_selftest(void)
+{
+	static const u64 base[3] = { SZ_1G, 2ULL * SZ_1G, 3ULL * SZ_1G };
+	static const unsigned int pages[3] = { 2, 1, 3 };
+	static const u64 want[4] = { SZ_1G + PAGE_SIZE, 2ULL * SZ_1G, 3ULL * SZ_1G,
+				     3ULL * SZ_1G + PAGE_SIZE };
+	struct aurora_sg_cursor c;
+	struct scatterlist *sg;
+	struct sg_table sgt;
+	unsigned int i;
+	u64 out[4];
+	int ret = 0;
+
+	if (sg_alloc_table(&sgt, 3, GFP_KERNEL))
+		return -ENOMEM;
+	for_each_sg(sgt.sgl, sg, 3, i) {
+		sg_dma_address(sg) = base[i];
+		sg_dma_len(sg) = pages[i] * PAGE_SIZE;
+	}
+	if (aurora_shim_sg_cursor_init(&c, &sgt, 1, 4)) {
+		ret = 1;
+	} else {
+		aurora_shim_sg_cursor_fill(&c, out, 1);
+		aurora_shim_sg_cursor_fill(&c, out + 1, 3);
+		for (i = 0; i < 4 && !ret; i++)
+			if (out[i] != want[i])
+				ret = 2 + i;
+	}
+	if (!ret && aurora_shim_sg_cursor_init(&c, &sgt, 5, 1))
+		ret = 6;
+	if (!ret) {
+		aurora_shim_sg_cursor_fill(&c, out, 1);
+		if (out[0] != 3ULL * SZ_1G + 2 * PAGE_SIZE)
+			ret = 7;
+	}
+	if (!ret && aurora_shim_sg_cursor_init(&c, &sgt, 0, 7) != -EINVAL)
+		ret = 8;
+	sg_free_table(&sgt);
+	return ret;
 }
 
 /*

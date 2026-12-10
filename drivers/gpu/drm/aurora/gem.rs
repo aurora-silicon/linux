@@ -472,77 +472,105 @@ pub(crate) fn create_userptr_bo(
     )
 }
 
-/// Extract the DMA physical address list (16 KiB UAT pages) for a GEM BO. One entry per page
-/// of the range, so binding a large BO needs hundreds of KiB: kvmalloc-backed, so it never
-/// needs a high-order contiguous allocation.
-pub(crate) fn bo_dma_pages(
-    bo: &AuroraBo,
-    bound_dev: &kernel::device::Device<kernel::device::Bound>,
+/// The pages a `VM_BIND` map writes, `[bo_offset, bo_offset + size)` of a BO (its first only
+/// for `single_page`): a cursor at the first in the BO's SG table, which holds them all. A shmem
+/// BO's table stays leased, its backing with it, until the batch is written. No list of them is
+/// built: the page-table writer reads them from the table as it writes (`BoPages::stream`).
+pub(crate) struct BoPages<'a> {
+    cursor: shim::SgCursor,
+    count: usize,
+    _lease: Option<shmem::SGTable<'a, AuroraGemData>>,
+}
+
+impl BoPages<'_> {
+    /// The pages in order, from the first.
+    pub(crate) fn stream(&self) -> PageStream {
+        PageStream {
+            cursor: self.cursor,
+            left: self.count,
+            base: 0,
+            len: 0,
+            buf: [0; PageStream::BATCH],
+        }
+    }
+}
+
+/// DMA addresses read from an SG table `BATCH` at a time, for a writer that asks for page `i`
+/// in increasing order.
+pub(crate) struct PageStream {
+    cursor: shim::SgCursor,
+    left: usize,
+    base: usize,
+    len: usize,
+    buf: [u64; PageStream::BATCH],
+}
+
+impl PageStream {
+    const BATCH: usize = 64;
+
+    /// The DMA address of page `i`, no lower than the last asked for; 0 past the last page.
+    pub(crate) fn page(&mut self, i: usize) -> u64 {
+        while i >= self.base + self.len {
+            if self.left == 0 {
+                return 0;
+            }
+            let n = self.left.min(Self::BATCH);
+            shim::sg_fill(&mut self.cursor, &mut self.buf[..n]);
+            self.base += self.len;
+            self.len = n;
+            self.left -= n;
+        }
+        self.buf.get(i - self.base).copied().unwrap_or(0)
+    }
+}
+
+/// The pages of a `VM_BIND` map of `bo` (`BoPages`), checked to lie within the BO and its table.
+pub(crate) fn bo_pages<'a>(
+    bo: &'a AuroraBo,
+    bound_dev: &'a kernel::device::Device<kernel::device::Bound>,
     bo_offset: u64,
     size: u64,
     single_page: bool,
-) -> Result<KVVec<u64>> {
+) -> Result<BoPages<'a>> {
     let mask = (PAGE_SIZE as u64) - 1;
     if size == 0 || (bo_offset & mask) != 0 || (size & mask) != 0 {
         return Err(EINVAL);
     }
     let start_page = usize::try_from(bo_offset >> 14).map_err(|_| EINVAL)?;
-    let n_pages = if single_page {
+    let count = if single_page {
         1
     } else {
         usize::try_from(size >> 14).map_err(|_| EINVAL)?
     };
     let total_bo_pages = bo.size() >> 14;
     if start_page
-        .checked_add(n_pages)
+        .checked_add(count)
         .is_none_or(|e| e > total_bo_pages)
     {
         return Err(EINVAL);
     }
 
     if let Some(ref up) = bo.userptr {
-        let mut all = KVVec::with_capacity(total_bo_pages, GFP_KERNEL)?;
-        all.resize(total_bo_pages, 0u64, GFP_KERNEL)?;
-        let got = shim::sgt_iter_pages(up.sgt, &mut all)?;
-        if start_page + n_pages > got {
-            return Err(EINVAL);
-        }
-        if start_page == 0 && n_pages == total_bo_pages {
-            return Ok(all);
-        }
-        let mut out = KVVec::with_capacity(n_pages, GFP_KERNEL)?;
-        for &p in &all[start_page..start_page + n_pages] {
-            out.push(p, GFP_KERNEL)?;
-        }
-        return Ok(out);
+        /* Pinned and mapped for the life of the BO. */
+        let cursor = shim::sg_cursor(up.sgt, start_page, count)?;
+        return Ok(BoPages {
+            cursor,
+            count,
+            _lease: None,
+        });
     }
 
     let sgt = bo.sg_table(bound_dev)?;
     /* The table pins every page of the BO until it is freed. */
     bo.reservation.note_resident();
-    let mut out = KVVec::with_capacity(n_pages, GFP_KERNEL)?;
-    let end_page = start_page + n_pages;
-    let mut page_idx = 0usize;
-    for entry in sgt.iter() {
-        let addr = entry.dma_address();
-        let len = entry.dma_len();
-        let mut off = 0u64;
-        while off < len {
-            if page_idx >= end_page {
-                break;
-            }
-            if page_idx >= start_page {
-                out.push(addr + off, GFP_KERNEL)?;
-            }
-            page_idx += 1;
-            off += PAGE_SIZE as u64;
-        }
-        if page_idx >= end_page {
-            break;
-        }
-    }
-    if out.len() != n_pages {
-        return Err(EINVAL);
-    }
-    Ok(out)
+    /* `scatterlist::SGTable` is a transparent `struct sg_table`, leased while `sgt` lives. */
+    let raw = core::ptr::from_ref::<kernel::scatterlist::SGTable>(&sgt)
+        .cast_mut()
+        .cast::<bindings::sg_table>();
+    let cursor = shim::sg_cursor(raw, start_page, count)?;
+    Ok(BoPages {
+        cursor,
+        count,
+        _lease: Some(sgt),
+    })
 }

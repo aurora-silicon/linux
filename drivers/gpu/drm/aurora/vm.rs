@@ -805,11 +805,11 @@ impl Drop for QueueAttach {
     }
 }
 
-/// A validated VM_BIND op, its BO and, for a map, the DMA addresses of the pages it maps.
-type ResolvedOp = (
+/// A validated VM_BIND op, its BO and, for a map, the pages it maps.
+type ResolvedOp<'a> = (
     uapi::drm_aurora_vm_bind_op,
     Option<ARef<AuroraBo>>,
-    KVVec<u64>,
+    Option<gem::BoPages<'a>>,
 );
 
 /// Source of `Vm::uid`. 64 bits never wrap in practice, unlike the 32-bit UAPI VM id.
@@ -1643,7 +1643,7 @@ impl Vm {
         bound_dev: &Device<Bound>,
         ops: &[(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>)],
     ) -> Result {
-        let mut resolved: KVVec<ResolvedOp> = KVVec::with_capacity(ops.len(), GFP_KERNEL)?;
+        let mut resolved: KVVec<ResolvedOp<'_>> = KVVec::with_capacity(ops.len(), GFP_KERNEL)?;
         for (op, bo_opt) in ops {
             self.validate_va(op.va, op.size)?;
             let pages = match op.op {
@@ -1654,16 +1654,19 @@ impl Vm {
                     Self::validate_user_prot(op.prot, true)?;
                     let bo = bo_opt.as_ref().ok_or(EINVAL)?;
                     Self::validate_bo_prot(bo, op.prot)?;
-                    gem::bo_dma_pages(bo, bound_dev, op.bo_offset, op.size, single_page)?
+                    Some(gem::bo_pages(
+                        bo,
+                        bound_dev,
+                        op.bo_offset,
+                        op.size,
+                        single_page,
+                    )?)
                 }
                 uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_ZERO
-                | uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_SCRATCH => {
+                | uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_SCRATCH
+                | uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_UNMAP => {
                     Self::validate_user_prot(op.prot, false)?;
-                    KVVec::new()
-                }
-                uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_UNMAP => {
-                    Self::validate_user_prot(op.prot, false)?;
-                    KVVec::new()
+                    None
                 }
                 _ => return Err(EINVAL),
             };
@@ -1708,7 +1711,7 @@ impl Vm {
     fn apply_batch(
         &self,
         g: &mut VmInner,
-        resolved: &[ResolvedOp],
+        resolved: &[ResolvedOp<'_>],
         dropped: &mut KVVec<ARef<AuroraBo>>,
     ) -> Result {
         self.check_user_reachable()?;
@@ -1807,14 +1810,20 @@ impl Vm {
                     let prot = bo_opt
                         .as_ref()
                         .map_or(op.prot, |b| Self::effective_bo_prot(b, op.prot));
-                    g.pt.write_user(op.va, op.size, prot, |i| pages[i]);
+                    if let Some(pages) = pages {
+                        let mut stream = pages.stream();
+                        g.pt.write_user(op.va, op.size, prot, |i| stream.page(i));
+                    }
                     Some((prot, false))
                 }
                 uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_SINGLE_PAGE => {
                     let prot = bo_opt
                         .as_ref()
                         .map_or(op.prot, |b| Self::effective_bo_prot(b, op.prot));
-                    g.pt.write_user(op.va, op.size, prot, |_| pages[0]);
+                    if let Some(pages) = pages {
+                        let page = pages.stream().page(0);
+                        g.pt.write_user(op.va, op.size, prot, |_| page);
+                    }
                     Some((prot, true))
                 }
                 /* Read-only zero page; read-write scratch page; never GPU-cached. */
