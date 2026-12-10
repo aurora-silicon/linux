@@ -167,6 +167,13 @@ that must fail.
   bind TIMESTAMP, TIMESTAMP_START, STREAM_END, WORD_OP_BYTES and the render
   timestamp_op.
 
+- `gpu-initdata-shapes-check.py`: `drivers/gpu/drm/asahi/gpu-initdata-shapes.json`
+  (the InitData tables the macOS GPU driver fills in loops, which
+  `gpu-initdata-fields.json` cannot list) and the object sizes of
+  `gpu-fw-facts.json` against the three G17/G18 InitData encoders: the channel
+  table, ring states, register map, status block and device control ring, and
+  that the main configuration, region C and status block hold macOS's object.
+
 - `gpu-image-check.py`: `drivers/gpu/drm/asahi/gpu-fw-images.json` (per
   firmware build, GPU image, role and silicon revision member, the loaded
   segments of the firmware image: offset from the first segment and size,
