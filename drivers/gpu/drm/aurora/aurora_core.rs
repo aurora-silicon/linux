@@ -4125,6 +4125,81 @@ mod tests {
         assert_eq!(u64_at(&table, 0x800 + 40 * 8), 0);
     }
 
+    /// The watchdog fails a hung command at once but leaves its QoS owner in the table until
+    /// firmware retires it (`StampSlot::time_out_all`), as stock completes a timed-out command's
+    /// QoS owner only once it is witnessed retired or its context's kill settled
+    /// (`Queue::timeout`, g17/queue/compute.rs:2857-2884; `release_witnessed_inner`, 1756-1760).
+    /// J700 fault-repro run1-i10b, round 1: `watchdog gave up on a compute command of asid 5
+    /// (QID 32): at the head 30103 ms ... 1 commands in flight`. Firmware still held it, so
+    /// its queue's row and its QoS ID's scheduler page must still name its owner. A restart's
+    /// abort, which drops the work in firmware, completes them at once as before.
+    #[test]
+    fn test_watchdog_keeps_qos_until_retirement() {
+        use kernel::dma_fence::RawDmaFence;
+        use qos::{QosOwner, SksmQos};
+        let qos = ok!(kernel::sync::Arc::pin_init(SksmQos::new(), GFP_KERNEL));
+        let mut table = ok!(KVec::from_elem(0u8, 0x1000, GFP_KERNEL));
+        qos.set_table(table.as_mut_ptr());
+        let u64_at = |t: &KVec<u8>, o: usize| -> u64 {
+            u64::from_le_bytes(ok!(ok!(t.get(o..o + 8)).try_into()))
+        };
+        let row =
+            |t: &KVec<u8>, q: usize| -> [u8; 2] { ok!(ok!(t.get(q * 8..q * 8 + 2)).try_into()) };
+        // SAFETY: the fence is live; `error` is read after it signalled.
+        let error = |f: &kernel::dma_fence::Fence| unsafe { (*f.raw()).error };
+        let compute = [QosOwner {
+            qid: 32,
+            qos: 33,
+            dm: 2,
+        }];
+        let slot = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(32, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let publish = || -> Option<(kernel::dma_fence::Fence, u64)> {
+            let (f, stamp) = ok!(slot.push(true));
+            assert!(qos.publish(&compute, 0x1234_0000, 3, 0x2000));
+            assert!(slot.set_qos(stamp, &qos, &compute));
+            Some((f, stamp))
+        };
+        let (f1, s1) = ok!(publish());
+        let (f2, s2) = ok!(publish());
+        /* The watchdog gives up: both fail now, the row keeps its owner. */
+        slot.time_out_all(ETIMEDOUT);
+        assert_eq!(slot.in_flight(), 0);
+        assert_eq!(error(&f1), ETIMEDOUT.to_errno());
+        assert_eq!(error(&f2), ETIMEDOUT.to_errno());
+        assert_eq!(row(&table, 32), [33, 3]);
+        /* The context goes: its QoS ID keeps its scheduler page while its work is held. */
+        qos.forget(33);
+        assert_eq!(u64_at(&table, 0x800 + 33 * 8), 0x1234_0000);
+        /* Firmware retires the first: the second still holds the row. */
+        assert_eq!(slot.retire_hardirq(s1, 1), 0);
+        assert_eq!(row(&table, 32), [33, 3]);
+        /* Then the second: the row and the released ID's scheduler page are cleared. */
+        assert_eq!(slot.retire_hardirq(s2, 1), 0);
+        assert_eq!(row(&table, 32), [0xff, 0]);
+        assert_eq!(u64_at(&table, 0x800 + 33 * 8), 0);
+        /* One that never retires completes when its slot goes (after its context's kill). */
+        let (f3, _) = ok!(publish());
+        slot.time_out_all(ETIMEDOUT);
+        assert_eq!(row(&table, 32), [33, 3]);
+        drop((f1, f2, f3));
+        drop(slot);
+        assert_eq!(row(&table, 32), [0xff, 0]);
+        /* A restart's abort drops the work in firmware: its owners complete at once. */
+        let slot = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(32, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let (f4, stamp) = ok!(slot.push(true));
+        assert!(qos.publish(&compute, 0x1234_0000, 3, 0x2000));
+        assert!(slot.set_qos(stamp, &qos, &compute));
+        slot.abort_all(ECANCELED);
+        assert_eq!(error(&f4), ECANCELED.to_errno());
+        assert_eq!(row(&table, 32), [0xff, 0]);
+    }
+
     /// A context's QoS ID comes from 2 up (0 and 1 are reserved); a given-back ID goes to the end
     /// of the line, and one whose fence firmware has not passed is reused only when no other is
     /// free, as stock's QoS IDs are (`QosIds::acquire`, `mmu::pick_returned`).

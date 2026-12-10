@@ -686,15 +686,39 @@ struct StampSlotInner {
     /// Its queue waits for work of this slot to retire before it decides on what a restart
     /// kept (`watch_restart`): each retirement tells `worker`.
     watch: bool,
+    /// The QoS owners of commands the watchdog failed while firmware still held them
+    /// (`time_out_all`), `held_qos_len` of them: they complete once firmware retires them, or
+    /// when the slot goes (`complete_held_qos`).
+    held_qos: [HeldQos; STAMP_RING_SIZE],
+    held_qos_len: usize,
+}
+
+/// A failed command's QoS owners (`StampSlotInner::held_qos`): the stamp it retires at, and
+/// `n` owners.
+#[derive(Copy, Clone)]
+struct HeldQos {
+    stamp: u64,
+    qos: [QosOwner; 2],
+    n: u8,
+}
+
+impl HeldQos {
+    const NONE: Self = Self {
+        stamp: 0,
+        qos: [QosOwner::NONE; 2],
+        n: 0,
+    };
 }
 
 impl Drop for StampSlotInner {
-    /// Commands still pending when the slot goes end with it: their QoS owners complete.
+    /// Commands still pending when the slot goes end with it: their QoS owners complete, and so
+    /// do those the watchdog kept (`held_qos`).
     fn drop(&mut self) {
         while self.tail != self.head {
             self.complete_qos(self.tail & STAMP_RING_MASK);
             self.tail = self.tail.wrapping_add(1);
         }
+        self.complete_held_qos(None);
     }
 }
 
@@ -705,6 +729,50 @@ impl StampSlotInner {
         if n != 0 {
             if let Some(qos) = self.qos.as_ref() {
                 qos.complete(&self.ring[idx].qos[..usize::from(n)]);
+            }
+        }
+    }
+
+    /// Keep the QoS owners of the entry at `idx`, which leaves the ring failed while firmware
+    /// still holds its command, until firmware retires it (`complete_held_qos`). With every
+    /// place taken they complete now.
+    fn hold_qos(&mut self, idx: usize) {
+        let n = core::mem::take(&mut self.ring[idx].qos_owners);
+        if n == 0 {
+            return;
+        }
+        let held = HeldQos {
+            stamp: self.ring[idx].stamp_value,
+            qos: self.ring[idx].qos,
+            n,
+        };
+        if let Some(h) = self.held_qos.get_mut(self.held_qos_len) {
+            *h = held;
+            self.held_qos_len += 1;
+        } else if let Some(qos) = self.qos.as_ref() {
+            qos.complete(&held.qos[..usize::from(n)]);
+        }
+    }
+
+    /// Complete the held QoS owners (`hold_qos`) of the commands firmware retired, those up to
+    /// stamp `upto`, or all of them with `None`.
+    fn complete_held_qos(&mut self, upto: Option<u64>) {
+        let mut i = 0;
+        while i < self.held_qos_len {
+            let Some(h) = self.held_qos.get(i).copied() else {
+                break;
+            };
+            if upto.is_some_and(|s| h.stamp > s) {
+                i += 1;
+                continue;
+            }
+            if let Some(qos) = self.qos.as_ref() {
+                qos.complete(&h.qos[..usize::from(h.n)]);
+            }
+            self.held_qos_len -= 1;
+            let last = self.held_qos.get(self.held_qos_len).copied();
+            if let (Some(slot), Some(last)) = (self.held_qos.get_mut(i), last) {
+                *slot = last;
             }
         }
     }
@@ -858,6 +926,8 @@ impl StampSlot {
                 worker: core::ptr::null_mut(),
                 kept_at: 0,
                 watch: false,
+                held_qos: [HeldQos::NONE; STAMP_RING_SIZE],
+                held_qos_len: 0,
             }),
             settled_unfinished: AtomicU64::new(0),
             retired_mirror: AtomicU64::new(base_stamp),
@@ -1928,6 +1998,12 @@ impl StampSlot {
                 g.tail = g.tail.wrapping_add(1);
                 retired += 1;
             }
+            /* Commands the watchdog failed that firmware has now retired give up their QoS
+             * owners (`time_out_all`). */
+            if g.held_qos_len != 0 {
+                let upto = g.retired_stamp;
+                g.complete_held_qos(Some(upto));
+            }
             self.retired_mirror
                 .store(g.retired_stamp, Ordering::Release);
             if retired != 0 && g.watch && !g.worker.is_null() {
@@ -1959,6 +2035,23 @@ impl StampSlot {
     }
 
     pub(crate) fn abort_all(&self, err: Error) {
+        self.abort(err, false);
+    }
+
+    /// The watchdog failed every pending command with `err` while firmware still holds them: as
+    /// `abort_all`, but each command's QoS owners stay in the table, its queue's row naming its
+    /// owner, until firmware retires the command or the slot goes (`hold_qos`). Stock fails a
+    /// timed-out command's completion at once but completes its QoS owner only when the command
+    /// is witnessed retired, or settled after its context's kill (`Queue::timeout` and
+    /// `quarantine`, g17/queue/compute.rs:2857-2884, 1384-1433, which complete no owner;
+    /// `qos_pending` cleared and `complete_qos` called in `retire`, compute.rs:1551-1555,
+    /// `release_witnessed_inner`, compute.rs:1756-1760, and `settle_exit` after the kill's
+    /// acknowledgement, g17/queue/compute/exit.rs:284-354).
+    pub(crate) fn time_out_all(&self, err: Error) {
+        self.abort(err, true);
+    }
+
+    fn abort(&self, err: Error, hold_qos: bool) {
         let mut count = 0usize;
         let mut to_signal: [Option<Fence>; STAMP_RING_SIZE] = [const { None }; STAMP_RING_SIZE];
         {
@@ -1983,7 +2076,11 @@ impl StampSlot {
                     f.set_error(e);
                     to_signal[count] = Some(f);
                 }
-                g.complete_qos(idx);
+                if hold_qos {
+                    g.hold_qos(idx);
+                } else {
+                    g.complete_qos(idx);
+                }
                 g.tail = g.tail.wrapping_add(1);
                 count += 1;
             }

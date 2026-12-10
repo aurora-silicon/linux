@@ -8726,8 +8726,10 @@ impl Firmware {
     /// the whole VM (`timeout_compute` and `fail_vm`, g17/runtime/compute_control.rs:135-170,
     /// g17/runtime/backend.rs:701-726; `Queue::timeout` and `quarantine`,
     /// g17/queue/compute.rs:2857-2884, 1384-1433; `timeout_render`,
-    /// g17/runtime/render/settle.rs:13-31). On G17P each of its queues is then closed for its
-    /// client, which still holds it, as stock closes a failed VM's (`close_failed_owners`,
+    /// g17/runtime/render/settle.rs:13-31). Their QoS owners stay in the table until firmware
+    /// retires them, as stock completes a timed-out command's only then
+    /// (`StampSlot::time_out_all`). On G17P each of its queues is then closed for its client,
+    /// which still holds it, as stock closes a failed VM's (`close_failed_owners`,
     /// g17/runtime/compute_exit.rs:489-501; `Queue::close_for_open_client`); elsewhere the
     /// queues and what firmware may still use stay as they are until their owner closes them.
     /// Runs under `slots`.
@@ -8745,7 +8747,8 @@ impl Firmware {
                 marked = true;
             }
             t.failed_commands += o.slot.in_flight();
-            o.slot.abort_all(ETIMEDOUT);
+            /* Firmware still holds them: their QoS owners stay until it retires them. */
+            o.slot.time_out_all(ETIMEDOUT);
             o.slot.kick_worker();
         }
     }
