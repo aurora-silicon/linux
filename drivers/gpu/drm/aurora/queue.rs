@@ -4591,6 +4591,9 @@ impl Queue {
                                     FwTimes::G17pCompute(sc.ticks(rslot).0.cast::<u64>())
                                 }
                             });
+                            /* Stock's `parent_retired` (`g17/queue/compute.rs:3355-3360`): no
+                             * compute command of the queue is left in flight. */
+                            let parent_retired = self.stamp_slot.in_flight() == 0;
                             let (fence, stamp_val) =
                                 self.stamp_slot
                                     .push_full(&mut stamp_prep, ts_writes, fw_times)?;
@@ -4634,6 +4637,10 @@ impl Queue {
                             if is_m5 {
                                 self.stamp_slot.set_kick(stamp_val, kick_ts);
                             }
+                            let parent_ts = sc.kick_parent.take(prev_ts);
+                            /* A kick without a parent, or whose parent has retired, pipelines on
+                             * it (stock `parent_dependency`, `g17/fw/m5/compute.rs:54-60`). */
+                            let parent_pipelined = parent_ts == 0 || parent_retired;
                             sc.submitted = sc.submitted.wrapping_add(1);
                             let wn_off = 0x4000 + wn_idx * 0x100;
                             let work_node_va = sc.ctx_state.gpu_va + wn_off as u64;
@@ -4701,6 +4708,7 @@ impl Queue {
                                 context_id: self.vm.asid,
                                 kick_ts,
                                 kick_count,
+                                parent_pipelined,
                                 stamp_val: target_stamp,
                                 num_clusters: self.num_clusters,
                                 matrix_ops,
@@ -4744,7 +4752,6 @@ impl Queue {
                             comp_deps_len +=
                                 fw_waits.take(true, prep_rgen, &mut comp_deps[comp_deps_len..]);
                             let ke_off = ((kick_ts & 0xff) as usize) * 0x200;
-                            let parent_ts = sc.kick_parent.take(prev_ts);
                             // SAFETY: `ke_off + 0x200 <= 0x20000`.
                             unsafe {
                                 let ke = core::slice::from_raw_parts_mut(
@@ -4757,6 +4764,7 @@ impl Queue {
                                     prio,
                                     kick_ts,
                                     parent_ts,
+                                    parent_pipelined,
                                     &comp_deps[..comp_deps_len],
                                     desc_fw_va,
                                     desc_low_va,

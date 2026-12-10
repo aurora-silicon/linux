@@ -588,6 +588,7 @@ mod tests {
                 context_id: 6,
                 kick_ts: u64::from(kc) + 1,
                 kick_count: kc,
+                parent_pipelined: kc == 0,
                 stamp_val: (kc + 1) * 0x100,
                 num_clusters: 2,
                 matrix_ops: false,
@@ -630,6 +631,7 @@ mod tests {
             context_id: 6,
             kick_ts: 1,
             kick_count: 0,
+            parent_pipelined: true,
             stamp_val: 0x100,
             num_clusters: 2,
             matrix_ops: true,
@@ -672,13 +674,51 @@ mod tests {
         assert_eq!(reg_value(&d, 0x0a5c1), Some(op + 5));
         assert_eq!(reg_value(&d, 0x0a5c9), Some(op + 0x3c000));
         cmd::encode_sksm_compute_m5(&mut d, &margs);
+        /* A pipelined parent sets the auxiliary control (stock `kick_tuple`), a held one clears
+         * it; the second 0x0a731 write is the program's own clear. */
+        assert_eq!(reg_value(&d, 0x0a731), Some(1));
+        let mut held: KVec<u8> = KVec::with_capacity(0x1000, GFP_KERNEL).unwrap();
+        held.resize(0x1000, 0, GFP_KERNEL).unwrap();
+        cmd::encode_sksm_compute_m5(
+            &mut held,
+            &cmd::SksmComputeArgs {
+                parent_pipelined: false,
+                ..margs
+            },
+        );
+        assert_eq!(reg_value(&held, 0x0a731), Some(0));
         let mut ke = [0u8; 0x200];
+        /* The implicit parent is last: class 1 while it may still run, 2 once retired. */
+        for (pipelined, class) in [(false, 1u64), (true, 2)] {
+            cmd::encode_sksm_kick_entry(
+                &mut ke,
+                32,
+                2,
+                9,
+                8,
+                pipelined,
+                &[],
+                0,
+                0,
+                0,
+                32,
+                6,
+                true,
+                false,
+            );
+            let types = u64::from_le_bytes([
+                ke[0x180], ke[0x181], ke[0x182], ke[0x183], ke[0x184], ke[0x185], ke[0x186],
+                ke[0x187],
+            ]);
+            assert_eq!(types, class);
+        }
         cmd::encode_sksm_kick_entry(
             &mut ke,
             32,
             2,
             1,
             0,
+            true,
             &[],
             0xffff_fc20_0010_0000,
             0x70_0404_0000,

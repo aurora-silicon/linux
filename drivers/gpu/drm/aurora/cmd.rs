@@ -244,6 +244,10 @@ pub(crate) struct SksmComputeArgs {
     pub(crate) context_id: u32,
     pub(crate) kick_ts: u64,
     pub(crate) kick_count: u32,
+    /// M5: the kick's implicit parent takes the pipelined class (2), which the descriptor's
+    /// auxiliary control (`0x0a731`) carries too (stock `g17/fw/m5/compute.rs:166-180`
+    /// `kick_tuple`).
+    pub(crate) parent_pipelined: bool,
     pub(crate) stamp_val: u32,
     pub(crate) num_clusters: u32,
     pub(crate) matrix_ops: bool,
@@ -430,7 +434,7 @@ pub(crate) fn encode_sksm_compute_m5(d: &mut [u8], a: &SksmComputeArgs) {
         rw.push(0x1a540, obj_ids);
         rw.push(0x014a9, obj_ids);
         rw.push(0x0a351, obj_ids);
-        rw.push(0x0a731, u64::from(a.kick_count == 0));
+        rw.push(0x0a731, u64::from(a.parent_pipelined));
         rw.push(0x10201, key);
         rw.push(0x10428, key);
         rw.push(0x14028, u64::from(a.free_list_slot));
@@ -495,6 +499,7 @@ pub(crate) fn encode_sksm_kick_entry(
     prio: u8,
     ts: u64,
     parent_ts: u64,
+    parent_pipelined: bool,
     extra_deps: &[(u32, u64, u64)],
     desc_fw_va: u64,
     desc_low_va: u64,
@@ -526,14 +531,16 @@ pub(crate) fn encode_sksm_kick_entry(
         }
         dep_count += 1;
     }
-    /* Implicit same-queue parent always last */
+    /* Implicit same-queue parent always last. On M5 it holds the kick until the parent has
+     * completed (class 1), or pipelines it (class 2) when nothing of the queue is left to hold for
+     * (stock `g17/fw/m5/compute.rs:54-60` `parent_dependency`). */
     put_u64(
         dst,
         0x028 + (dep_count as usize) * 8,
         parent_ts | (u64::from(qid) << 40),
     );
     if is_m5 {
-        let ptype: u64 = if parent_ts == 0 { 2 } else { 1 };
+        let ptype: u64 = if parent_pipelined { 2 } else { 1 };
         dep_types |= ptype << (dep_count * 2);
     }
     dep_count += 1;
