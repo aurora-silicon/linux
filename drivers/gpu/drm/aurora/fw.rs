@@ -4901,6 +4901,36 @@ impl Firmware {
                         fault_reason,
                         fault_va,
                     );
+                    if is_m5 {
+                        /* The firmware's recovery record beside the slot mask in PrimaryStatusB,
+                         * filled before it parks in phase 1 (stock `g17/fw/m5/initdata.rs`
+                         * `M5_RECOVERY_SLOTS_WALKED` .. `M5_RECOVERY_SLOT_MASK`): busy slots
+                         * walked, the named slot's word, the reason (`g17/recovery/attribution.rs`
+                         * `cause`), its detail (for a page fault, the latched MMU fault status)
+                         * and the slot mask. */
+                        // SAFETY: `priv_cluster` covers `0x340 + 0x4aa0 + 0x20` and stays valid
+                        // until `shutdown()`.
+                        let rec = unsafe { priv_cpu.add(0x340 + 0x4aa0) };
+                        shim::flush_inval_range(rec, 0x20);
+                        // SAFETY: `rec + off` is 4-byte aligned inside the record read above.
+                        let rd32 = |off: usize| unsafe {
+                            u32::from_le(core::ptr::read_volatile(rec.add(off).cast::<u32>()))
+                        };
+                        // SAFETY: `rec + off` is 8-byte aligned inside the record read above.
+                        let rd64 = |off: usize| unsafe {
+                            u64::from_le(core::ptr::read_volatile(rec.add(off).cast::<u64>()))
+                        };
+                        dev_warn!(
+                            dev,
+                            "M5 recovery record gen={} reason={} slots_walked={} slot_word={:#x} detail={:#x} slot_mask={:#x}\n",
+                            fw_gen,
+                            rd32(0x0c),
+                            rd32(0x00),
+                            rd32(0x08),
+                            rd64(0x10),
+                            rd64(0x18),
+                        );
+                    }
                 }
 
                 /* Wait for any in-progress host kick publishers to drain out of rings/PointerBlocks
