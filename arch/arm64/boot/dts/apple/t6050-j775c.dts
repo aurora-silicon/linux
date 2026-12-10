@@ -826,7 +826,6 @@
 			smc_hwmon: hwmon {
 				compatible = "apple,smc-hwmon";
 				apple,discover-temperatures;
-				apple,thermal-pressure-key = "mTPL";
 				apple,soc-die-keys = "TCMb";
 				apple,thermal-pressure-key = "mTPL";
 
