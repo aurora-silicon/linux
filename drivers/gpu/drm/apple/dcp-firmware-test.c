@@ -1554,6 +1554,81 @@ static void dcp_firmware_xrgb_alpha_flags(struct kunit *test)
 	}
 }
 
+/*
+ * The H17P display processor (T8140) keeps its pinned interface on the 26.x
+ * firmware it was written for and runs firmware 27 with its own method
+ * variant on 27.2; a 27 build without an H17P table is refused, never driven
+ * through the pinned interface or the common 27.x table.
+ */
+static void dcp_firmware_27_h17p_variant(struct kunit *test)
+{
+	static const char t8140[] = "apple,t8140-dcp\0apple,dcp";
+	static const char t8140_ext[] = "apple,t8140-dcpext";
+	__be32 compat_26_6[] = { cpu_to_be32(26), cpu_to_be32(6), cpu_to_be32(2) };
+	__be32 compat_27_0[] = { cpu_to_be32(27), 0, 0 };
+	__be32 compat_27_2[] = { cpu_to_be32(27), cpu_to_be32(2), 0 };
+	__be32 compat_27_3[] = { cpu_to_be32(27), cpu_to_be32(3), 0 };
+	struct {
+		struct property props[3];
+		struct device_node node;
+		struct device dev;
+	} *fx;
+
+	fx = kunit_kzalloc(test, sizeof(*fx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fx);
+	fx->props[0] = (struct property) {
+		.name = "apple,firmware-compat",
+		.length = sizeof(compat_26_6),
+		.value = compat_26_6,
+		.next = &fx->props[1],
+	};
+	fx->props[1] = (struct property) {
+		.name = "apple,firmware-version",
+		.length = sizeof(compat_26_6),
+		.value = compat_26_6,
+		.next = &fx->props[2],
+	};
+	fx->props[2] = (struct property) {
+		.name = "compatible",
+		.length = sizeof(t8140),
+		.value = (void *)t8140,
+	};
+	fx->node.properties = fx->props;
+	fx->dev.init_name = "dcp-firmware-test";
+	fx->dev.of_node = &fx->node;
+	fx->dev.driver = &apple_platform_driver.driver;
+
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_H17P);
+
+	fx->props[0].value = compat_27_2;
+	fx->props[1].value = compat_27_2;
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_V_27_0);
+
+	fx->props[0].value = compat_27_0;
+	fx->props[1].value = compat_27_0;
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_UNKNOWN);
+
+	fx->props[0].value = compat_27_3;
+	fx->props[1].value = compat_27_3;
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_UNKNOWN);
+
+	/* The external processor keeps its pin on 26.6 and is refused on 27.x. */
+	fx->props[2].length = sizeof(t8140_ext);
+	fx->props[2].value = (void *)t8140_ext;
+	fx->props[0].value = compat_26_6;
+	fx->props[1].value = compat_26_6;
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_H17P);
+	fx->props[0].value = compat_27_2;
+	fx->props[1].value = compat_27_2;
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_UNKNOWN);
+}
+
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
 /*
  * Unbinding a native T6030 27.2 external DCP releases dcp->rtk while the
@@ -1603,6 +1678,7 @@ static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_firmware_27_method_admission),
 	KUNIT_CASE(dcp_firmware_27_empty_clock_table),
 	KUNIT_CASE(dcp_firmware_27_pin_precedence),
+	KUNIT_CASE(dcp_firmware_27_h17p_variant),
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132)
 	KUNIT_CASE(dcp_firmware_t8132_per_node_handoff),
 #endif

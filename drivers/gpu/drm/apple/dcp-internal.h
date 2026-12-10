@@ -427,6 +427,14 @@ struct apple_dcp_hw_data {
 	/* Bootloader property marking this DCP as running under iBoot. */
 	const char *iboot_handoff;
 	enum dcp_firmware_version firmware_compat;
+	/*
+	 * How this processor generation numbers its firmware 27 methods. A
+	 * processor with a variant other than the common one runs firmware 27
+	 * (with that variant's table) when the loader reports a 27 or later
+	 * build, ahead of its @firmware_compat pin; a build with no table for
+	 * the variant is not started (dcp_check_firmware_version()).
+	 */
+	enum dcp_v27_variant v27_variant;
 	/* Firmware-visible clock aperture, independent of the AP PMGR window. */
 	const struct resource *firmware_clock;
 	u32 firmware_display_windows;
