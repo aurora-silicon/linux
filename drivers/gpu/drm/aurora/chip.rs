@@ -177,11 +177,29 @@ pub(crate) struct M5Operand {
 }
 
 /// A main-domain performance state: MHz, then core and SRAM mV of each voltage table (stock
-/// `g17/fw/m5/initdata.rs` `M5PerfState`, here with the four tables of the largest board this
-/// driver binds).
+/// `g17/fw/m5/initdata.rs` `M5PerfState`); a board with fewer tables leaves the rest 0.
 pub(crate) type M5PerfState = (u32, [u32; M5_PERF_TABLES], [u32; M5_PERF_TABLES]);
-/// Voltage tables an [`M5PerfState`] holds.
-pub(crate) const M5_PERF_TABLES: usize = 4;
+/// Voltage tables an [`M5PerfState`] holds: the M5 Ultra has one per cluster (stock
+/// initdata.rs:3624 `M5_PERF_LANES`).
+pub(crate) const M5_PERF_TABLES: usize = 8;
+
+/// Four-table states, the other tables 0 (stock initdata.rs:3686 `four_tables`).
+const fn four_tables(states: [(u32, [u32; 4], [u32; 4]); 14]) -> [M5PerfState; 14] {
+    let mut out = [(0, [0; M5_PERF_TABLES], [0; M5_PERF_TABLES]); 14];
+    let mut state = 0;
+    while state < 14 {
+        let (frequency, core, sram) = states[state];
+        out[state].0 = frequency;
+        let mut table = 0;
+        while table < 4 {
+            out[state].1[table] = core[table];
+            out[state].2[table] = sram[table];
+            table += 1;
+        }
+        state += 1;
+    }
+    out
+}
 
 /// What the M5 HAL300 InitData and command encoders take per T6050 board. Every value is stock
 /// drm/asahi's for that board: `hw/t6050.rs` (`CONFIG`, `CONFIG_MAX`) and
@@ -331,7 +349,7 @@ pub(crate) static M5_J714: M5Board = M5Board {
 /// J716c ADT perf-states / perf-states-sram: four tables (0 == 3, 1 == 2) (stock
 /// `g17/fw/m5/initdata.rs:3704` `J716C_GPU_PERF_STATES`).
 #[rustfmt::skip]
-static J716C_GPU_PERF_STATES: [M5PerfState; 14] = [
+static J716C_GPU_PERF_STATES: [M5PerfState; 14] = four_tables([
     (0, [125, 125, 125, 125], [775, 775, 775, 775]),
     (338, [635, 635, 635, 635], [775, 775, 775, 775]),
     (486, [655, 640, 640, 655], [775, 775, 775, 775]),
@@ -346,7 +364,7 @@ static J716C_GPU_PERF_STATES: [M5PerfState; 14] = [
     (1470, [920, 905, 905, 920], [920, 905, 905, 920]),
     (1578, [995, 980, 980, 995], [995, 980, 980, 995]),
     (1620, [1015, 1015, 1015, 1015], [1015, 1015, 1015, 1015]),
-];
+]);
 
 /// M5 Max: four clusters of ten cores (stock `g17/fw/m5/initdata.rs:3003` `J716C`,
 /// `hw/t6050.rs:154` `CONFIG_MAX`).

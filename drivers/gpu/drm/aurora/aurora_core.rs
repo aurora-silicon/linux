@@ -88,7 +88,10 @@ mod tests {
         let mut sram = [[0u32; chip::M5_PERF_TABLES]; 14];
         let mut cells = [4u32; 14];
         let sram_cells = [4u32; 14];
-        let rows = |hz: &[u64], core: &[[u32; 4]], sram: &[[u32; 4]], cells: &[u32]| {
+        let rows = |hz: &[u64],
+                    core: &[[u32; chip::M5_PERF_TABLES]],
+                    sram: &[[u32; chip::M5_PERF_TABLES]],
+                    cells: &[u32]| {
             chip::M5PerfRows::with_loader_voltages(board, table, hz, core, sram, cells, &sram_cells)
         };
         /* The DT's zero placeholders: the board's tables. */
@@ -105,7 +108,7 @@ mod tests {
         }
         let r = rows(&hz, &core, &sram, &cells);
         assert_eq!(r.loader, Ok(14));
-        assert_eq!(r.states[5].1, [740, 725, 730, 740]);
+        assert_eq!(r.states[5].1, [740, 725, 730, 740, 0, 0, 0, 0]);
         assert_eq!(r.states[13].2, table[13].2);
         /* Three cells on a four-table board, a missing state, a frequency that is not the
          * board's, a voltage 55 mV off: the board's tables whole. */
