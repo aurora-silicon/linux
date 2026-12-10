@@ -285,6 +285,10 @@ pub(crate) const fn render_checkout_slot(in_use: u32, warm: u32, pooled: u32) ->
 /// `Shared::run_uma_shrink` (`g16/mod.rs`) gives an idle VM's render pool memory back.
 pub(crate) const SKSM_GRAPH_IDLE_SHRINK: Delta = Delta::from_millis(5000);
 
+/// How long an M5 GPU runs nothing before the host releases its core gating hold, ms: stock's
+/// `IDLE_HOLD_NS` (g17/power.rs:9), after which its idle check releases the hold.
+const M5_GATING_IDLE_MS: u32 = 16;
+
 /// A pooled SKSM graph as the idle shrink sees it: its retained set, which stays allocated for its
 /// QID or render pair for the device's lifetime, and its bulk, which the shrink frees and the next
 /// checkout re-creates (`SksmComputeGraph`, `SksmRenderGraph`).
@@ -1154,6 +1158,15 @@ extern "C" fn stamp_rescan_cb(ctx: *mut c_void) -> bool {
     fw.rescan_stamps()
 }
 
+extern "C" fn m5_gating_idle_work_cb(ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` is `&Firmware`, and `Firmware`'s drop cancels and frees this work first.
+    let fw = unsafe { &*(ctx.cast::<Firmware>()) };
+    fw.run_m5_gating_idle();
+}
+
 extern "C" fn sksm_idle_shrink_work_cb(ctx: *mut c_void) {
     if ctx.is_null() {
         return;
@@ -1790,6 +1803,10 @@ pub(crate) struct Firmware {
     /// SKSM: reads the stamps of commands firmware finished again while their stamps lag the
     /// event that reported them (`rescan_stamps`).
     stamp_rescan: AtomicU64,
+    /// M5: the release of the core gating hold once the GPU idles (`run_m5_gating_idle`), and
+    /// the timer count of the last retirement it measures the idle time from.
+    m5_idle_work: AtomicU64,
+    m5_last_busy: AtomicU64,
     sksm_pb_token: AtomicU64,
     sksm_pblock_cpu: [AtomicU64; MAX_QIDS as usize],
     /// The QueueRecord firmware runs each SKSM QID from, named by a `ChannelErrorAck`.
@@ -1993,6 +2010,8 @@ impl Firmware {
                 sksm_shrink_work: AtomicU64::new(0),
                 channel_ack_work: AtomicU64::new(0),
                 stamp_rescan: AtomicU64::new(0),
+                m5_idle_work: AtomicU64::new(0),
+                m5_last_busy: AtomicU64::new(0),
                 sksm_pb_token: AtomicU64::new(1),
                 sksm_pblock_cpu: [const { AtomicU64::new(0) }; MAX_QIDS as usize],
                 sksm_queue_va: [const { AtomicU64::new(0) }; MAX_QIDS as usize],
@@ -2145,6 +2164,16 @@ impl Firmware {
                 return Err(ENOMEM);
             }
             fw.stamp_rescan.store(rt as usize as u64, Ordering::Release);
+            if spec.is_m5_family() {
+                let iw = shim::delayed_work_alloc(
+                    m5_gating_idle_work_cb,
+                    Arc::as_ptr(&fw).cast::<Firmware>() as *mut c_void,
+                );
+                if iw.is_null() {
+                    return Err(ENOMEM);
+                }
+                fw.m5_idle_work.store(iw as usize as u64, Ordering::Release);
+            }
             fw.boot_sksm(topo, opp, asc)?;
         }
 
@@ -4169,7 +4198,7 @@ impl Firmware {
             return false;
         }
         let slots = self.slots.lock();
-        if let Some(ent) = slots[ev as usize].as_ref() {
+        let lagging = slots[ev as usize].as_ref().is_some_and(|ent| {
             let stamp = ent.user_stamp_cpu as *mut u8;
             // SAFETY: a registered `user_stamp_cpu` is the pipe's or graph's live stamp cell; it
             // outlives the registration.
@@ -4180,9 +4209,21 @@ impl Firmware {
             }
             // SAFETY: as above.
             let now = unsafe { Self::read_user_stamp(stamp) };
-            return ent.slot.front_finished(now);
+            ent.slot.front_finished(now)
+        });
+        drop(slots);
+        self.note_m5_busy();
+        lagging
+    }
+
+    /// M5: a retirement under the core gating hold; the hold goes once nothing has run for
+    /// `M5_GATING_IDLE_MS` since (`run_m5_gating_idle`).
+    fn note_m5_busy(&self) {
+        if self.m5_gating_held.load(Ordering::Relaxed) {
+            self.m5_last_busy
+                .store(shim::timer_counter(), Ordering::Relaxed);
+            shim::delayed_work_arm(self.m5_idle_work(), M5_GATING_IDLE_MS);
         }
-        false
     }
 
     /// The stamp rescan (`stamp_rescan_cb`), in hard-IRQ context: retire every SKSM slot whose
@@ -4204,6 +4245,7 @@ impl Firmware {
         let gpu_ts = shim::timer_counter();
         let slots = self.slots.lock();
         let mut lagging = false;
+        let mut retired = 0;
         for ent in slots.iter().flatten() {
             let stamp = ent.user_stamp_cpu as *mut u8;
             // SAFETY: as in `retire_qid_hardirq`, under `slots`.
@@ -4211,16 +4253,54 @@ impl Firmware {
             if !ent.slot.front_finished(hw_stamp) {
                 continue;
             }
-            ent.slot.retire_hardirq(hw_stamp, gpu_ts);
+            retired += ent.slot.retire_hardirq(hw_stamp, gpu_ts);
             // SAFETY: as above.
             let now = unsafe { Self::read_user_stamp(stamp) };
             lagging |= ent.slot.front_finished(now);
+        }
+        drop(slots);
+        if retired != 0 {
+            self.note_m5_busy();
         }
         lagging
     }
 
     fn stamp_rescan(&self) -> *mut shim::HrTimerCtx {
         self.stamp_rescan.load(Ordering::Acquire) as usize as *mut shim::HrTimerCtx
+    }
+
+    fn m5_idle_work(&self) -> *mut shim::DelayedWorkCtx {
+        self.m5_idle_work.load(Ordering::Acquire) as usize as *mut shim::DelayedWorkCtx
+    }
+
+    /// Let the M5 cores power-gate again once nothing has run for `M5_GATING_IDLE_MS`: stock
+    /// holds `G17_GATING_HOLD` from a work submission until its idle check finds the GPU idle
+    /// for `IDLE_HOLD_NS` (g17/mod.rs:1228-1250 `idle_check`, g17/power.rs:9 and :218), then
+    /// releases it (g17/port.rs:451 `release_m5_gating`). Runs from `m5_idle_work`, which every
+    /// retirement under the hold arms; a submission takes the hold again before its doorbell
+    /// (`sksm_submit_m5_compute`, `sksm_submit_m5_render_pair`), as stock's
+    /// `submit_m5_work_held` does, so the first work after idle waits on the same readback
+    /// stock's does.
+    fn run_m5_gating_idle(&self) {
+        if self.shutdown_done.load(Ordering::Acquire)
+            || !self.m5_gating_held.load(Ordering::Acquire)
+        {
+            return;
+        }
+        /* Submissions take and set the hold under `sksm_tx`. */
+        let _tx = self.sksm_tx.lock();
+        if self.any_work_in_flight() {
+            /* Its retirement arms this again. */
+            return;
+        }
+        let hold = shim::timer_freq() * u64::from(M5_GATING_IDLE_MS) / 1000;
+        let idle = shim::timer_counter().wrapping_sub(self.m5_last_busy.load(Ordering::Relaxed));
+        if idle < hold {
+            let left = (hold - idle) * 1000 / shim::timer_freq().max(1);
+            shim::delayed_work_arm(self.m5_idle_work(), left as u32 + 1);
+            return;
+        }
+        self.release_m5_gating_hold();
     }
 
     /// Whether any registered slot still has a submission firmware has not completed.
@@ -5956,6 +6036,14 @@ impl Firmware {
                     self.fail_stop("GPU recovery did not reach phase 3");
                 }
 
+                /* A restarted M5 firmware starts with the cores' gating as the host left it:
+                 * drop the hold, as stock does after every recovery (g17/runtime/events.rs:513,
+                 * g17/port.rs:435 `reset_m5_history`); the next submission takes it again. */
+                if !is_classic {
+                    let _tx = self.sksm_tx.lock();
+                    self.release_m5_gating_hold();
+                }
+
                 /* Step 4: Now that firmware has resumed (and `reset_gen` is updated),
                  * fault ONLY the guilty client(s) matching `blamed_qid` or `fault_asid`
                  * and cancel innocent bystander fences without faulting their VMs. */
@@ -7683,6 +7771,7 @@ impl Firmware {
         drop(self.wedge_target.lock().take());
         /* Not healthy any more: a rescan that runs from here on returns at once. */
         shim::hrtimer_cancel(self.stamp_rescan());
+        shim::delayed_work_cancel(self.m5_idle_work());
         self.abort_all_slots(ENODEV);
         self.release_m5_gating_hold();
 
@@ -7899,5 +7988,7 @@ impl PinnedDrop for Firmware {
         shim::delayed_work_destroy(pw as usize as *mut shim::DelayedWorkCtx);
         let rt = self.stamp_rescan.swap(0, Ordering::AcqRel);
         shim::hrtimer_destroy(rt as usize as *mut shim::HrTimerCtx);
+        let iw = self.m5_idle_work.swap(0, Ordering::AcqRel);
+        shim::delayed_work_destroy(iw as usize as *mut shim::DelayedWorkCtx);
     }
 }
