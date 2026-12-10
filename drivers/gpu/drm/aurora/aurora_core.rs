@@ -4575,6 +4575,157 @@ mod tests {
         );
     }
 
+    /// The J700 integ-8 wide dEQP-VK pass at `--jobs 4` (2026-12-10, kernel 6b33ef837a52,
+    /// wide-cts/out/a_sync and g_renderpass): two G17P restarts each found asid 6 guilty of a GPU
+    /// page fault, and its queues stayed bound to firmware; 1.5 s after the second, the firmware
+    /// crashed (EL1t, ESR 0x96000004, FAR 0x8, its thread `agx_scheduler`) with commands of
+    /// asids 5 and 6 in flight. Stock closes a failed VM's queues for its open client once the
+    /// restart is over (`close_failed_owners`, g17/runtime/compute_exit.rs:489-550): who, and
+    /// when (`queue::failed_open_owner`).
+    #[test]
+    fn test_g17p_failed_open_owner() {
+        use fw::restart_blamed_qid;
+        use queue::{failed_open_owner, OpenOwner};
+        /* The UAT fault_info fields `run_classic_recovery` decodes: the ASID in bits [22:17],
+         * the unit in [16:9], a read when bit 4 is set. */
+        let asid = |finfo: u64| ((finfo >> 17) & 0x3f) as u32;
+        let unit = |finfo: u64| ((finfo >> 9) & 0xff) as u32;
+        /* gen 1 (a_sync): `fw event tag=4 w=[0x0,0x0,0x22,0x0] fault_info=0x81a90c0211
+         * fault_addr=0x0`, logged as `recovery gen=1 blamed_qid=34 asid=6 unit=0x1 R L0 rsn=0
+         * va=0x0`: a shader's read of VA 0 (UL1C instance 0). */
+        let gen1: u64 = 0x0081_a90c_0211;
+        assert_eq!(restart_blamed_qid(0x22), 34);
+        assert_eq!((asid(gen1), unit(gen1), gen1 & 0x10 != 0), (6, 0x1, true));
+        /* gen 2 (g_renderpass): `w=[0x1,0x0,0x21,0x0] fault_info=0x81a90c2211`, logged as
+         * `recovery gen=2 blamed_qid=33 asid=6 unit=0x11 R L0 rsn=0 va=0x0` (UL1C instance 1);
+         * asid 8's render was running on queues 6/7 at the halt. */
+        let gen2: u64 = 0x0081_a90c_2211;
+        assert_eq!(restart_blamed_qid(0x21), 33);
+        assert_eq!((asid(gen2), unit(gen2), gen2 & 0x10 != 0), (6, 0x11, true));
+        /* A page fault names its VM guilty (`g17p_restart_verdict`): asid 6, both times. */
+        let guilty = (1u64 << asid(gen1)) | (1u64 << asid(gen2));
+        assert_eq!(guilty, 1u64 << 6);
+        let failed = |a: u32| guilty & (1u64 << a) != 0;
+        /* (g17p, vm_failed, open, holds, healthy, recovering). Asid 6's queue (compute QID 34
+         * at gen 1, 33 at gen 2), open and holding graphs: closed once the recovery has ended,
+         * looked at again while it runs. */
+        assert_eq!(
+            failed_open_owner(true, failed(6), true, true, true, false),
+            OpenOwner::Close
+        );
+        assert_eq!(
+            failed_open_owner(true, failed(6), true, true, true, true),
+            OpenOwner::Later
+        );
+        /* The bystanders keep their queues: asid 8, whose running render the halt cut, and
+         * asid 5, in flight at the crash. */
+        for a in [5, 8] {
+            assert_eq!(
+                failed_open_owner(true, failed(a), true, true, true, false),
+                OpenOwner::Keep
+            );
+        }
+        /* Not on M5 or Classic: stock leaves M5 out (it takes published work back through its
+         * recovery target). */
+        assert_eq!(
+            failed_open_owner(false, failed(6), true, true, true, false),
+            OpenOwner::Keep
+        );
+        /* Not once its client destroyed it or its drop began, nor once the kernel closed it;
+         * not without firmware state; not on firmware that crashed or was stopped. */
+        assert_eq!(
+            failed_open_owner(true, failed(6), false, true, true, false),
+            OpenOwner::Keep
+        );
+        assert_eq!(
+            failed_open_owner(true, failed(6), true, false, true, false),
+            OpenOwner::Keep
+        );
+        assert_eq!(
+            failed_open_owner(true, failed(6), true, true, false, false),
+            OpenOwner::Keep
+        );
+        assert_eq!(
+            failed_open_owner(true, failed(6), true, true, false, true),
+            OpenOwner::Keep
+        );
+    }
+
+    /// Only a queue's first close gives its firmware state back (`queue::Closed`), as only a
+    /// context's first close counts in stock (`Context::note_closed`, `is_closed`,
+    /// g17/context.rs:938-950). After the kernel closed asid 6's queue for its open client, the
+    /// client's own close (the queue's drop) releases, kills and frees nothing again: no
+    /// second SchedulerStateRelease, ContextKill or FreeListRelease, and its QID, which
+    /// another queue may hold by then, is not freed twice.
+    #[test]
+    fn test_queue_closes_once() {
+        use queue::Closed;
+        /* Closed for its open client after a restart convicted its VM, then by its client. */
+        let mut c = Closed::default();
+        assert_eq!(c, Closed::Open);
+        assert!(c.close(true));
+        assert_eq!(c, Closed::ForOpenClient);
+        assert!(!c.close(false));
+        assert_eq!(c, Closed::ForOpenClient);
+        /* A later restart that convicts the VM again closes nothing. */
+        assert!(!c.close(true));
+        /* Closed by its client first: the kernel finds it closed. */
+        let mut c = Closed::default();
+        assert!(c.close(false));
+        assert_eq!(c, Closed::ByClient);
+        assert!(!c.close(true));
+        assert_eq!(c, Closed::ByClient);
+    }
+
+    /// A G17P restart that finds a VM guilty fails its commands with EIO and keeps none, then
+    /// tells the backlog worker of each queue of it (`StampSlot::kick_worker`), which closes
+    /// the queue for its open client (`Queue::close_for_open_client`): asid 6's queues at the
+    /// J700 integ-8 restarts (`test_g17p_failed_open_owner`). Once the queue's drop let its
+    /// worker go, the slot tells nobody.
+    #[test]
+    fn test_g17p_guilty_restart_tells_worker() {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        use kernel::dma_fence::RawDmaFence;
+        use kernel::time::{delay::fsleep, Delta};
+        static RUNS: AtomicU32 = AtomicU32::new(0);
+        extern "C" fn count(_: *mut core::ffi::c_void) {
+            RUNS.fetch_add(1, Ordering::AcqRel);
+        }
+        /* Whether the worker ran since `before` runs, within `ms`. */
+        let ran_since = |before: u32, ms: u32| {
+            for _ in 0..ms {
+                if RUNS.load(Ordering::Acquire) != before {
+                    return true;
+                }
+                fsleep(Delta::from_millis(1));
+            }
+            RUNS.load(Ordering::Acquire) != before
+        };
+        let worker = ok!(shim::Backlog::new(count, core::ptr::null_mut()));
+        /* Compute QID 33, blamed at gen 2. */
+        let slot = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(33, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        slot.set_replay_worker(worker.as_raw());
+        // SAFETY: the fence is live; `error` is read after it signalled.
+        let error = |f: &kernel::dma_fence::Fence| unsafe { (*f.raw()).error };
+        let (f, _) = ok!(slot.push(true));
+        let before = RUNS.load(Ordering::Acquire);
+        assert_eq!(slot.mark_g17p_restart(true), (1, 0));
+        slot.abort_all(EIO);
+        assert_eq!(error(&f), EIO.to_errno());
+        assert_eq!(slot.in_flight(), 0);
+        slot.kick_worker();
+        assert!(ran_since(before, 1000));
+        /* The queue's drop clears the worker before it stops it. */
+        slot.set_replay_worker(core::ptr::null_mut());
+        let settled = RUNS.load(Ordering::Acquire);
+        slot.kick_worker();
+        assert!(!ran_since(settled, 20));
+        drop(worker);
+    }
+
     /// A G17P restart keeps the renders that had not started, and firmware runs them after it:
     /// the first publication after it still waits in firmware for the newest one
     /// (`Queue::keep_surviving_kicks`), as stock waits for every retained render whose fence has

@@ -1179,6 +1179,18 @@ impl StampSlot {
         self.inner.lock().worker = worker;
     }
 
+    /// Tell the backlog worker of this slot's queue (G17P, `set_replay_worker`) that the queue's
+    /// VM failed as its own: the worker closes the queue for its client, which still holds it
+    /// (`Queue::close_for_open_client`). Nothing without a worker. Any context.
+    pub(crate) fn kick_worker(&self) {
+        let g = self.inner.lock();
+        if !g.worker.is_null() {
+            // SAFETY: a set `worker` is its queue's live backlog, cleared under this lock before
+            // it is stopped.
+            unsafe { shim::backlog_kick_raw(g.worker) };
+        }
+    }
+
     /// While `on`, tell the queue's worker of each retirement of this slot: its queue's decision
     /// on what a restart kept waits for work here (`restart_set`).
     pub(crate) fn watch_restart(&self, on: bool) {

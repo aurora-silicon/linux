@@ -4168,6 +4168,11 @@ impl Firmware {
                     ent.slot.note_fault_hardirq(
                         kernel::uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT,
                     );
+                    /* G17P: each queue of the VM is closed for its open client
+                     * (`Queue::close_for_open_client`). */
+                    for o in slots.iter().flatten().filter(|o| o.asid == ent.asid) {
+                        o.slot.kick_worker();
+                    }
                 }
             }
         }
@@ -6499,6 +6504,37 @@ impl Firmware {
         );
     }
 
+    /// G17P: queue `qid` (of ASID `asid`) was closed for its open client after `reset` host
+    /// recoveries (`Queue::close_for_open_client`), as stock logs it
+    /// (g17/runtime/compute_exit.rs:547-548); `quarantined` when a graph of it went into the
+    /// quarantine, its context killed.
+    pub(crate) fn note_closed_for_open_client(
+        &self,
+        qid: u32,
+        asid: u32,
+        reset: u64,
+        quarantined: bool,
+    ) {
+        if self.raw_dev.is_null() {
+            return;
+        }
+        // SAFETY: `raw_dev` is live for `Firmware` lifetime.
+        let dev: &kernel::device::Device =
+            unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+        dev_warn!(
+            dev,
+            "G17P queue {} (asid {}) closed for its open client at reset {}: its VM failed as its own; {}\n",
+            qid,
+            asid,
+            reset,
+            if quarantined {
+                "a graph of it is quarantined"
+            } else {
+                "its graphs went back"
+            },
+        );
+    }
+
     pub(crate) fn log_kick_timeout(
         &self,
         site: &str,
@@ -6898,6 +6934,9 @@ impl Firmware {
                         if let Some(v) = verdict.as_ref() {
                             if v.guilty & (1u64 << (ent.asid & 63)) != 0 && ent.reg_gen < v.before {
                                 ent.slot.abort_all(EIO);
+                                /* Its queue is closed for its open client once this recovery
+                                 * ends (`Queue::close_for_open_client`). */
+                                ent.slot.kick_worker();
                             } else {
                                 // SAFETY: as in `retire_qid_hardirq`.
                                 let hw_stamp =
@@ -8690,8 +8729,11 @@ impl Firmware {
     /// the whole VM (`timeout_compute` and `fail_vm`, g17/runtime/compute_control.rs:135-170,
     /// g17/runtime/backend.rs:701-726; `Queue::timeout` and `quarantine`,
     /// g17/queue/compute.rs:2857-2884, 1384-1433; `timeout_render`,
-    /// g17/runtime/render/settle.rs:13-31). The queues and what firmware may still use stay as
-    /// they are until their owner closes them. Runs under `slots`.
+    /// g17/runtime/render/settle.rs:13-31). On G17P each of its queues is then closed for its
+    /// client, which still holds it, as stock closes a failed VM's (`close_failed_owners`,
+    /// g17/runtime/compute_exit.rs:489-501; `Queue::close_for_open_client`); elsewhere the
+    /// queues and what firmware may still use stay as they are until their owner closes them.
+    /// Runs under `slots`.
     fn fail_sksm_vm(slots: &[Option<SlotEntry>; MAX_QIDS as usize], t: &mut SksmTimeout) {
         let mut marked = false;
         for o in slots.iter().flatten() {
@@ -8707,6 +8749,7 @@ impl Firmware {
             }
             t.failed_commands += o.slot.in_flight();
             o.slot.abort_all(ETIMEDOUT);
+            o.slot.kick_worker();
         }
     }
 

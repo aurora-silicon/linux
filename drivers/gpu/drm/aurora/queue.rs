@@ -5248,6 +5248,8 @@ struct QueueInner {
     /// (`Queue::settle_restart`), for the second look `ABANDON_GRACE_NS` later; 0 for none.
     replay_seen: u64,
     destroyed: bool,
+    /// Which close took the queue's firmware state (`Closed`).
+    closed: Closed,
     cmds_scratch: KVec<DecodedCmd>,
     /// The private copy each packet is decoded from (`ring::read_next`), `MAX_PKT_BYTES` long.
     pkt_buf: KVec<u8>,
@@ -5269,6 +5271,20 @@ struct QueueInner {
 unsafe impl Send for QueueInner {}
 
 impl QueueInner {
+    /// Take out what a close gives back (`Held`). Only the close that `closed` let first takes
+    /// it (`Closed::close`).
+    fn take_held(&mut self) -> Held {
+        Held {
+            comp_pipe: self.classic_comp.take(),
+            sksm_comp: self.sksm_compute.take(),
+            sksm_siblings: core::mem::take(&mut self.sksm_siblings),
+            sksm_rend: self.sksm_render.take(),
+            rend_sib: self.render_sibling.take(),
+            qid_claim: self.qid_claim.take(),
+            rend_claim: self.sksm_render_claim.take(),
+        }
+    }
+
     /// Keep `cmd`, published on `engine` (`RETAINED_COMPUTE` or `RETAINED_RENDER`) with
     /// `stamp`, until it retires (`Retained`).
     fn retain(&mut self, engine: usize, stamp: u64, cmd: &DecodedCmd, producer: Option<Fence>) {
@@ -5496,9 +5512,81 @@ enum Next {
     /// The oldest kick waits for another VM's Classic claim that is still publishing, or for the
     /// queue's own work: try again soon.
     Retry,
-    /// The work a G17P restart kept waits for its queue's decision (`Queue::settle_restart`):
-    /// look again `ABANDON_GRACE_NS` later.
+    /// The work a G17P restart kept waits for its queue's decision (`Queue::settle_restart`),
+    /// or a queue to close for its open client waits for the firmware's recovery to end
+    /// (`Queue::close_for_open_client`): look again `ABANDON_GRACE_NS` later.
     Later,
+}
+
+/// Which close took a queue's firmware state (`QueueInner::take_held`). Only the first does, as
+/// only a context's first close counts in stock (`Context::note_closed` and `is_closed`,
+/// g17/context.rs:938-950; `release_queue`, g17/runtime/backend.rs:127-162). The kernel's close
+/// for an open client (`Queue::close_for_open_client`) takes it while the client still holds
+/// the queue; the client's own close, the queue's drop, then finds it taken and releases
+/// nothing twice: no second SchedulerStateRelease, ContextKill or FreeListRelease, and no QID
+/// freed again.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Closed {
+    #[default]
+    Open,
+    /// The kernel closed it for its client, which still holds it: its VM failed as its own.
+    ForOpenClient,
+    /// Its client closed it.
+    ByClient,
+}
+
+impl Closed {
+    /// Close it, for its open client (`for_open_client`) or by its client. True only for the
+    /// first close, which takes the queue's firmware state.
+    pub(crate) fn close(&mut self, for_open_client: bool) -> bool {
+        if *self != Self::Open {
+            return false;
+        }
+        *self = if for_open_client {
+            Self::ForOpenClient
+        } else {
+            Self::ByClient
+        };
+        true
+    }
+}
+
+/// What a queue's backlog worker does about its queue's VM (`failed_open_owner`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OpenOwner {
+    /// Nothing.
+    Keep,
+    /// Look again once the firmware's recovery has ended.
+    Later,
+    /// Close the queue for its open client (`Queue::close_for_open_client`).
+    Close,
+}
+
+/// Whether a queue is closed for its open client (stock `failed_open_owner`,
+/// g17/runtime/render/exit.rs:45-53 and g17/queue/compute/exit.rs:89-98, which
+/// `close_failed_owners` closes, g17/runtime/compute_exit.rs:502-522): a G17P queue (`g17p`;
+/// not Classic, and not M5, which stock leaves out) whose VM failed as its own (`vm_failed`: a
+/// GPU recovery found it guilty, a compute fault failed its command, or the watchdog did), that
+/// its client has not closed (`open`), and that holds firmware state (`holds`, an SKSM graph),
+/// as stock finds such an owner only through a pair or a quarantined compute queue. Only on a
+/// healthy firmware (`healthy`), once its recovery has ended (`recovering`): stock closes them
+/// on an event pass with no recovery pending (`service_compute_exit`,
+/// g17/runtime/compute_exit.rs:234-253).
+pub(crate) const fn failed_open_owner(
+    g17p: bool,
+    vm_failed: bool,
+    open: bool,
+    holds: bool,
+    healthy: bool,
+    recovering: bool,
+) -> OpenOwner {
+    if !(g17p && vm_failed && open && holds && healthy) {
+        OpenOwner::Keep
+    } else if recovering {
+        OpenOwner::Later
+    } else {
+        OpenOwner::Close
+    }
 }
 
 /// What a queue's close does with one of its SKSM graphs (`graph_release`).
@@ -5539,6 +5627,29 @@ pub(crate) const fn graph_release(
     } else {
         GraphRelease::Free
     }
+}
+
+/// What a queue's close gives back (`QueueInner::take_held`): its Classic compute pipe, or its
+/// SKSM graphs, with the claims that count them.
+struct Held {
+    comp_pipe: Option<KBox<ClassicCompPipe>>,
+    sksm_comp: Option<KBox<SksmComputeGraph>>,
+    sksm_siblings: KVec<ComputeSibling>,
+    sksm_rend: Option<KBox<SksmRenderGraph>>,
+    rend_sib: Option<RenderSibling>,
+    qid_claim: Option<QuotaClaim>,
+    rend_claim: Option<QuotaClaim>,
+}
+
+/// What `Queue::release_held` leaves for its close to finish (`Queue::finish_held`).
+struct Released {
+    /// A quarantine keeps the queue's own QID.
+    keep_qid: bool,
+    /// A quarantine holds the queue's VM.
+    quarantined_vm: bool,
+    /// The claims no quarantine took.
+    qid_claim: Option<QuotaClaim>,
+    rend_claim: Option<QuotaClaim>,
 }
 
 /// The backlog worker (`shim::Backlog`): publish what the queue's kept kicks no longer wait
@@ -5816,6 +5927,7 @@ impl Queue {
                     classic_room_since: None,
                     replay_seen: 0,
                     destroyed: false,
+                    closed: Closed::Open,
                     cmds_scratch: KVec::new(),
                     pkt_buf,
                     retained: [KVVec::new(), KVVec::new()],
@@ -6664,8 +6776,16 @@ impl Queue {
             sib.slot.drain_retired_timestamps();
         }
         let pending = prod_bytes.wrapping_sub(g.cons_bytes);
-        if ring_prod.is_some() && (g.destroyed || pending > self.ring_bytes) {
-            let e = if g.destroyed { ENODEV } else { EINVAL };
+        /* A queue closed for its open client takes nothing more: its VM failed. */
+        let closed = g.closed != Closed::Open;
+        if ring_prod.is_some() && (g.destroyed || closed || pending > self.ring_bytes) {
+            let e = if g.destroyed {
+                ENODEV
+            } else if closed {
+                EIO
+            } else {
+                EINVAL
+            };
             drop(g);
             return self
                 .kick_failed(
@@ -10013,6 +10133,10 @@ impl Queue {
             self.cancel_backlog(ENODEV);
             return Next::Idle;
         };
+        /* A G17P queue whose VM failed as its own is closed for its open client first. */
+        if let Some(next) = self.close_for_open_client() {
+            return next;
+        }
         /* Work a G17P restart kept is decided on first: a replay comes before every kept KICK. */
         if let Some(next) = self.settle_restart() {
             return next;
@@ -10629,6 +10753,12 @@ impl Queue {
             let built = build_unlocked(
                 &self.inner,
                 |g| {
+                    /* A failed VM's queue gets no graph, nor one closed for its open client:
+                     * nothing of a failed VM publishes again (`kick_core` fails it), and a
+                     * graph built for it would stay bound until its client closes the queue. */
+                    if g.closed != Closed::Open || self.vm.is_faulted() {
+                        return None;
+                    }
                     let compute = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
                     let rest = || g.backlog.iter().flat_map(|d| d.cmds.iter().skip(d.next));
                     let computes = rest().any(|c| c.pkt_type == compute);
@@ -11138,20 +11268,15 @@ impl Queue {
     pub(crate) fn destroy(&self) {
         self.inner.lock().destroyed = true;
     }
-}
 
-#[pinned_drop]
-impl PinnedDrop for Queue {
-    fn drop(self: Pin<&mut Self>) {
-        /* No kept kick publishes from here on, so none claims the second pair again; then out of
-         * the second-pair list before anything else (`SiblingOwner`). */
-        self.close_backlog();
-        self.unclaim_render_sibling();
-        let of = self.out_fence.swap(core::ptr::null_mut(), Ordering::AcqRel);
-        // SAFETY: `out_fence` holds only `OutFence::into_raw` pointers, owned by the slot.
-        drop(unsafe { shim::OutFence::from_raw(of) });
-        /* Claims move into a quarantine with what they count, and are given back otherwise. */
-        let (
+    /// Give back what a close took (`QueueInner::take_held`) once firmware is done with it: the
+    /// Classic compute pipe, or the queue's context and then each SKSM graph, to its pool or into
+    /// the quarantine (`release_context`, `release_sksm_compute`, `release_sksm_render`). The
+    /// queue's drop runs it, and so does the kernel's close for an open client
+    /// (`close_for_open_client`). Claims move into a quarantine with what they count; what is
+    /// left for the close to finish is returned (`finish_held`).
+    fn release_held(&self, held: Held) -> Released {
+        let Held {
             comp_pipe,
             sksm_comp,
             sksm_siblings,
@@ -11159,18 +11284,7 @@ impl PinnedDrop for Queue {
             rend_sib,
             mut qid_claim,
             mut rend_claim,
-        ) = {
-            let mut g = self.inner.lock();
-            (
-                g.classic_comp.take(),
-                g.sksm_compute.take(),
-                core::mem::take(&mut g.sksm_siblings),
-                g.sksm_render.take(),
-                g.render_sibling.take(),
-                g.qid_claim.take(),
-                g.sksm_render_claim.take(),
-            )
-        };
+        } = held;
         let mut keep_qid_quarantined = false;
         let mut quarantined_vm = false;
         if let Some(mut pipe) = comp_pipe {
@@ -11250,14 +11364,24 @@ impl PinnedDrop for Queue {
                     self.release_sksm_render(sr, &self.render_stamp_slot, &mut rend_claim);
             }
         }
-        /* A slot still registered (its pipe or graph quarantined) keeps its pending fences;
-         * only the progress page, freed with this queue, is detached from it. */
-        self.stamp_slot.drain_retired_timestamps();
-        self.render_stamp_slot.drain_retired_timestamps();
-        crate::shim::vma_revoke(self.progress_bo.as_raw(), self.owner_file);
-        crate::shim::vma_revoke(self.ring_bo.as_raw(), self.owner_file);
-        Vm::note_queue_detached(&self.vm, quarantined_vm);
-        if !keep_qid_quarantined {
+        Released {
+            keep_qid: keep_qid_quarantined,
+            quarantined_vm,
+            qid_claim,
+            rend_claim,
+        }
+    }
+
+    /// Finish a close (`release_held`): the queue's QID goes back unless a quarantine keeps it,
+    /// the pooled graphs may go idle, the queue no longer counts as open, and its claims go back.
+    fn finish_held(&self, released: Released) {
+        let Released {
+            keep_qid,
+            qid_claim,
+            rend_claim,
+            ..
+        } = released;
+        if !keep_qid {
             self.fw.free_qid(self.qid);
         }
         if !self.spec.is_classic() {
@@ -11268,5 +11392,112 @@ impl PinnedDrop for Queue {
         }
         drop(rend_claim);
         drop(qid_claim);
+    }
+
+    /// G17P: close the queue for its client, which still holds it, once its VM failed as its
+    /// own: a GPU recovery found it guilty, a compute fault failed its command, or the watchdog
+    /// did. Stock closes such a context's queues on its client's behalf after a restart, as the
+    /// client's own close would (`close_failed_owners` and `close_for_open_client`,
+    /// g17/runtime/compute_exit.rs:489-550; who, `failed_open_owner`). Nothing of the VM runs
+    /// again: every later KICK of it fails (`Vm::is_faulted`). But a client that keeps its queue
+    /// open after its lost device kept the queue's graphs bound to firmware, with whatever the
+    /// firmware's handling of the fault left in them, until it closed the queue.
+    ///
+    /// The close is the queue's own (`release_held`, as its drop runs it): the queue's context is
+    /// released, or killed with its undrained graphs quarantined; each drained graph goes back
+    /// to its pool; its QID and claims go back, and it no longer counts as open (`finish_held`).
+    /// Its kept kicks fail with EIO, as all of the failed VM's work does, and the admission place
+    /// of a kept A18 Pro mesh render ends. The queue stays attached to its VM, which keeps its
+    /// ASID, and keeps its context, the scheduler page allocated, until its client closes it, as
+    /// stock holds a context for its open client (`Context::held_by_open_client`). Unlike stock,
+    /// the context's scheduler state is released now, not at that close: here a graph goes back
+    /// to its pool only after it (`release_context`). That close, the queue's drop, finds the
+    /// firmware state taken (`Closed`): it releases, kills and frees none of it again.
+    ///
+    /// Runs on the queue's backlog worker, which a recovery, a compute fault or the watchdog
+    /// tells (`StampSlot::kick_worker`), never during a recovery: `Some(Next::Later)` while one
+    /// runs.
+    fn close_for_open_client(&self) -> Option<Next> {
+        let g17p = !self.spec.is_classic() && !self.spec.is_m5_family();
+        /* Every pass of the worker asks: a VM that did not fail costs no lock. */
+        let vm_failed = self.vm.is_faulted();
+        if !g17p || !vm_failed {
+            return None;
+        }
+        let held = {
+            let mut g = self.inner.lock();
+            /* Not once its client destroyed it, or its drop took the worker. */
+            let open = !g.destroyed && g.worker.is_some() && g.closed == Closed::Open;
+            let holds = g.sksm_compute.is_some()
+                || g.sksm_render.is_some()
+                || !g.sksm_siblings.is_empty()
+                || g.render_sibling.is_some();
+            match failed_open_owner(
+                g17p,
+                vm_failed,
+                open,
+                holds,
+                self.fw.is_healthy(),
+                self.fw.is_classic_recovering(),
+            ) {
+                OpenOwner::Keep => return None,
+                OpenOwner::Later => return Some(Next::Later),
+                OpenOwner::Close => {}
+            }
+            if !g.closed.close(true) {
+                return None;
+            }
+            g.mesh_ticket = None;
+            g.take_held()
+        };
+        self.cancel_backlog(EIO);
+        let released = self.release_held(held);
+        let quarantined = released.quarantined_vm;
+        if quarantined {
+            /* A quarantine holds the VM from now on; the queue detaches from it at its drop
+             * (`Vm::note_queue_detached`). */
+            self.vm.note_quarantine();
+        }
+        self.finish_held(released);
+        self.fw.note_closed_for_open_client(
+            self.qid,
+            self.vm.asid(),
+            self.fw.reset_generation(),
+            quarantined,
+        );
+        None
+    }
+}
+
+#[pinned_drop]
+impl PinnedDrop for Queue {
+    fn drop(self: Pin<&mut Self>) {
+        /* No kept kick publishes from here on, so none claims the second pair again; then out of
+         * the second-pair list before anything else (`SiblingOwner`). */
+        self.close_backlog();
+        self.unclaim_render_sibling();
+        let of = self.out_fence.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        // SAFETY: `out_fence` holds only `OutFence::into_raw` pointers, owned by the slot.
+        drop(unsafe { shim::OutFence::from_raw(of) });
+        /* Only the first close gives the firmware state back: nothing when the kernel closed the
+         * queue for its open client already (`close_for_open_client`). */
+        let held = {
+            let mut g = self.inner.lock();
+            g.closed.close(false).then(|| g.take_held())
+        };
+        let released = held.map(|held| self.release_held(held));
+        /* A slot still registered (its pipe or graph quarantined) keeps its pending fences;
+         * only the progress page, freed with this queue, is detached from it. */
+        self.stamp_slot.drain_retired_timestamps();
+        self.render_stamp_slot.drain_retired_timestamps();
+        crate::shim::vma_revoke(self.progress_bo.as_raw(), self.owner_file);
+        crate::shim::vma_revoke(self.ring_bo.as_raw(), self.owner_file);
+        Vm::note_queue_detached(
+            &self.vm,
+            released.as_ref().is_some_and(|r| r.quarantined_vm),
+        );
+        if let Some(released) = released {
+            self.finish_held(released);
+        }
     }
 }
