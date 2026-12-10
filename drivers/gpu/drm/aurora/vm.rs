@@ -228,7 +228,11 @@ pub(crate) struct ClassicRenderPool {
     parameter_id: u32,
     is_g15_abi: bool,
     uma_submitted: AtomicU64,
+    /// The reset generation of the pair's last render (`classic_render_acquire`).
     last_reset_gen: AtomicU64,
+    /// The reset generation its pass buffers were last zeroed for (`scrub_classic_render_slots`):
+    /// after a GPU recovery they are zeroed once before the next render (`recovery_scrub_pending`).
+    scrubbed_rgen: AtomicU64,
     last_vm_id: AtomicU32,
     /// `Vm::uid` of the VM whose data may be in the pool's client-visible pages (0 = none): the
     /// pool is scrubbed before it is mapped into any other VM. Serialized by the leasing VM's
@@ -293,17 +297,46 @@ pub(crate) fn kick_lease<T, R>(
 /// Whether the Classic pair a VM of `uid` holds needs nothing prepared before a KICK renders on
 /// it (`Vm::ensure_classic_render_ready`): its pool is made (`pool_owner`: the VM whose data it
 /// may hold, `None` before the pool is made) and mapped here (`mapped`), or holds no VM's data or
-/// this VM's own, which only needs mapping. Making the pool, or zeroing another VM's data, is the
-/// backlog worker's.
-pub(crate) const fn classic_ready_inline(pool_owner: Option<u64>, mapped: bool, uid: u64) -> bool {
+/// this VM's own, which only needs mapping, and its pass buffers need no zeroing after a GPU
+/// recovery (`recovery_scrub`, `classic_recovery_scrub`). Making the pool, zeroing another VM's
+/// data, and that zeroing are the backlog worker's.
+pub(crate) const fn classic_ready_inline(
+    pool_owner: Option<u64>,
+    mapped: bool,
+    uid: u64,
+    recovery_scrub: bool,
+) -> bool {
     match pool_owner {
+        _ if recovery_scrub => false,
         None => false,
         Some(_) if mapped => true,
         Some(o) => o == 0 || o == uid,
     }
 }
 
+/// Whether a Classic pair's pass buffers (TPC and scenes) are to be zeroed before its next render
+/// after a GPU recovery: no render published in the current reset generation `cur_rgen`
+/// (`rendered_rgen`), and not zeroed for it yet (`scrubbed_rgen`). The backlog worker zeroes
+/// them; a KICK keeps such a render for it (`Vm::ensure_classic_render_ready`).
+pub(crate) const fn classic_recovery_scrub(
+    rendered_rgen: u64,
+    scrubbed_rgen: u64,
+    cur_rgen: u64,
+) -> bool {
+    rendered_rgen != cur_rgen && scrubbed_rgen != cur_rgen
+}
+
 impl ClassicRenderPool {
+    /// Whether its pass buffers are to be zeroed after a GPU recovery before its next render
+    /// (`classic_recovery_scrub`).
+    pub(crate) fn recovery_scrub_pending(&self) -> bool {
+        classic_recovery_scrub(
+            self.last_reset_gen.load(Ordering::Acquire),
+            self.scrubbed_rgen.load(Ordering::Acquire),
+            self.fw.reset_generation(),
+        )
+    }
+
     /// The `Vm::uid` of the VM whose data the pool's pages may hold (0: none, zeroed or never
     /// written).
     pub(crate) fn owner(&self) -> u64 {
@@ -1977,12 +2010,15 @@ impl Vm {
     }
 
     /// Whether the pair `st` this VM holds needs nothing prepared: mapped here, or holding no
-    /// VM's data or this VM's own, which only needs mapping (`classic_ready_inline`).
+    /// VM's data or this VM's own, which only needs mapping, and no zeroing after a GPU recovery
+    /// (`classic_ready_inline`).
     fn classic_ready_here(&self, st: &VmClassicRenderState) -> bool {
+        let pool = st.pipe.pool.as_deref();
         classic_ready_inline(
-            st.pipe.pool.as_deref().map(ClassicRenderPool::owner),
+            pool.map(ClassicRenderPool::owner),
             self.classic_render_mapped_pair.load(Ordering::Acquire) == st.pipe.pair_id,
             self.uid,
+            pool.is_some_and(ClassicRenderPool::recovery_scrub_pending),
         )
     }
 
@@ -2093,8 +2129,9 @@ impl Vm {
     }
 
     /// The backlog worker's preparation of this VM's pair, without the pair's lock
-    /// (`prepare_unlocked`): lease one if the VM holds none, make its pool, and zero another
-    /// VM's data once the pair has been idle `CLASSIC_REINIT_IDLE` and outside a recovery.
+    /// (`prepare_unlocked`): lease one if the VM holds none, make its pool, zero another VM's
+    /// data once the pair has been idle `CLASSIC_REINIT_IDLE` and outside a recovery, and zero its
+    /// pass buffers after a GPU recovery.
     /// Returns the pair to put back, also on error: the next try goes on from it.
     fn prepare_classic_pair(
         &self,
@@ -2140,6 +2177,15 @@ impl Vm {
                         return (Some(st), Err(e));
                     }
                     rp.owner_vm_uid.store(self.uid, Ordering::Release);
+                }
+            }
+        }
+        /* A GPU recovery since the pair's last render: its pass buffers are zeroed here, before
+         * the render the KICK kept for this (`classic_render_prepare`). */
+        if let Some(rp) = st.pipe.pool.as_deref() {
+            if rp.recovery_scrub_pending() {
+                if let Err(e) = Self::scrub_classic_render_slots(rp, false) {
+                    return (Some(st), Err(e));
                 }
             }
         }
@@ -2274,6 +2320,10 @@ impl Vm {
                 && rp.last_reset_gen.load(Ordering::Acquire) == fw.reset_generation()
                 && !Self::classic_pass_slot_retired(&st.pipe, rslot);
             if !busy {
+                /* A recovery since `ensure_classic_render_ready`: the worker zeroes, not a KICK. */
+                if inline && rp.recovery_scrub_pending() {
+                    return Ok(None);
+                }
                 let prepared_rgen = Self::classic_render_prepare(rp)?;
                 return Ok(Some((guard, prepared_rgen)));
             }
@@ -2349,6 +2399,8 @@ impl Vm {
     }
 
     fn scrub_classic_render_slots(rp: &ClassicRenderPool, full_handover: bool) -> Result {
+        /* Sampled first: a recovery while this runs leaves its generation to zero again. */
+        let rgen = rp.fw.reset_generation();
         if full_handover {
             Self::zero_internal_bo(&rp.pb_heap_bo, PB_HEAP_BYTES)?;
             Self::zero_internal_bo(&rp.uma_pool_bo, COMPUTE_POOL_BYTES)?;
@@ -2374,16 +2426,18 @@ impl Vm {
             sl.scene_fw.clean_all();
         }
         shim::dsb_sy();
+        rp.scrubbed_rgen.store(rgen, Ordering::Release);
         Ok(())
     }
 
     /// Fallible part of a Classic render submission, run before it takes a completion stamp:
-    /// scrub the pass buffers if a GPU recovery happened since this pair's last render. Returns
-    /// the reset generation the pair is clean for, to be passed to `classic_render_acquire`.
-    /// Caller holds `self.classic_render_pipe`.
+    /// scrub the pass buffers if a GPU recovery happened since this pair's last render and the
+    /// backlog worker has not (`recovery_scrub_pending`). Returns the reset generation the pair
+    /// is clean for, to be passed to `classic_render_acquire`. Caller holds
+    /// `self.classic_render_pipe`.
     fn classic_render_prepare(rp: &ClassicRenderPool) -> Result<u64> {
         let cur_rgen = rp.fw.reset_generation();
-        if rp.last_reset_gen.load(Ordering::Acquire) != cur_rgen {
+        if rp.recovery_scrub_pending() {
             Self::scrub_classic_render_slots(rp, false)?;
         }
         Ok(cur_rgen)
@@ -2655,6 +2709,7 @@ impl Vm {
                 is_g15_abi,
                 uma_submitted: AtomicU64::new(0),
                 last_reset_gen: AtomicU64::new(fw.reset_generation()),
+                scrubbed_rgen: AtomicU64::new(fw.reset_generation()),
                 last_vm_id: AtomicU32::new(0),
                 owner_vm_uid: AtomicU64::new(0),
                 slots,

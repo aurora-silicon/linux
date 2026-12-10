@@ -4093,11 +4093,11 @@ mod tests {
         assert_eq!(pick(&[Taken, Taken], UID), None);
         /* A pair the VM holds: a KICK renders on it once its pool is made and mapped here, or
          * maps it when it holds no data or the VM's own. */
-        assert!(inline(Some(UID), true, UID));
-        assert!(inline(Some(0), false, UID));
-        assert!(inline(Some(UID), false, UID));
-        assert!(!inline(Some(3), false, UID));
-        assert!(!inline(None, false, UID));
+        assert!(inline(Some(UID), true, UID, false));
+        assert!(inline(Some(0), false, UID, false));
+        assert!(inline(Some(UID), false, UID, false));
+        assert!(!inline(Some(3), false, UID, false));
+        assert!(!inline(None, false, UID, false));
     }
 
     /// Classic: a backlog worker prepares a VM's render pair (lease, pool, idle wait, zeroing)
@@ -4172,6 +4172,30 @@ mod tests {
         assert_eq!(r, Err(ENOMEM));
         assert!(!preparing.load(Ordering::Acquire));
         assert_eq!(*m.lock(), Some(5));
+    }
+
+    /// Classic: after a GPU recovery a pair's pass buffers (TPC and scenes) are zeroed once before
+    /// its next render, by the backlog worker: a KICK keeps that render for it instead of zeroing
+    /// them itself, and renders inline again once they are zeroed or a render of the new
+    /// generation was published (`Vm::ensure_classic_render_ready`).
+    #[test]
+    fn test_classic_recovery_scrub_on_worker() {
+        use vm::{classic_ready_inline as inline, classic_recovery_scrub as pending};
+        const UID: u64 = 7;
+        /* No recovery since the pair's last render: nothing to zero, the KICK renders. */
+        assert!(!pending(3, 3, 3));
+        assert!(inline(Some(UID), true, UID, pending(3, 3, 3)));
+        /* A recovery since: the KICK keeps the render, the worker zeroes. */
+        assert!(pending(3, 3, 4));
+        assert!(!inline(Some(UID), true, UID, pending(3, 3, 4)));
+        assert!(!inline(Some(0), false, UID, pending(3, 3, 4)));
+        /* Zeroed for this generation: the KICK renders again. */
+        assert!(!pending(3, 4, 4));
+        assert!(inline(Some(UID), true, UID, pending(3, 4, 4)));
+        /* A render published in this generation needs none either. */
+        assert!(!pending(4, 3, 4));
+        /* Another recovery after the zeroing: zero again. */
+        assert!(pending(3, 4, 5));
     }
 
     /// The backlog worker builds a queue's graphs without holding its lock: a second KICK during
