@@ -3498,8 +3498,8 @@ pub(crate) struct SksmRenderGraph {
     ta_kick_gva: u64,
     fs_kick_ring: FwObj,
     fs_kick_gva: u64,
-    /// The TA and FS commands of each ring slot: write-combined on M5, where `template` writes
-    /// them, as stock maps them (g17/queue/render/memory.rs:157-170).
+    /// The TA and FS commands of each ring slot, write-combined and never cleaned (stock
+    /// g17/queue/render/memory.rs:157-170); on M5 `template` writes them.
     descriptors: FwObj,
     /// M5: the pair's command templates (`template::encode`).
     template: Option<KVBox<template::TemplateSlot>>,
@@ -4542,16 +4542,12 @@ impl SksmRenderGraph {
                 fw.alloc_fw_obj_with_lower_wc_nosync(ta_kick_bytes as usize, ta_kick_gva)?;
             let fs_kick_ring =
                 fw.alloc_fw_obj_with_lower_wc_nosync(fs_kick_bytes as usize, fs_kick_gva)?;
-            let (descriptors, template) = if is_m5 {
-                (
-                    fw.alloc_fw_obj_with_lower_wc_nosync(desc_bytes as usize, desc_gva)?,
-                    Some(template::TemplateSlot::new()?),
-                )
+            let descriptors =
+                fw.alloc_fw_obj_with_lower_wc_nosync(desc_bytes as usize, desc_gva)?;
+            let template = if is_m5 {
+                Some(template::TemplateSlot::new()?)
             } else {
-                (
-                    fw.alloc_fw_obj_with_lower_nosync(desc_bytes as usize, desc_gva)?,
-                    None,
-                )
+                None
             };
             let queues = fw.alloc_fw_obj_wc_nosync(0x1c000, false)?;
             /* Support (stamp) pages, PB graph and free-list control and state: write-combined,
@@ -8876,7 +8872,7 @@ impl Queue {
                             template::encode(ta_dst, fs_dst, rslot, &rargs, tpl).0
                         } else {
                             // SAFETY: `desc_off + 0x8000 <= descriptors.size`.
-                            let rce = unsafe {
+                            unsafe {
                                 let ta_dst = core::slice::from_raw_parts_mut(
                                     sr.descriptors.cpu.add(desc_off),
                                     0x1000,
@@ -8886,10 +8882,7 @@ impl Queue {
                                     0x3000,
                                 );
                                 cmd::encode_sksm_render_g17p(ta_dst, fs_dst, &rargs)
-                            };
-                            sr.descriptors.clean_range_nodsb(desc_off, 0x1000);
-                            sr.descriptors.clean_range_nodsb(desc_off + 0x4000, 0x3000);
-                            rce
+                            }
                         };
 
                         /* Write QueueConfig & Announce/Notification records before item publication */
