@@ -461,6 +461,11 @@ static const struct of_device_id aic_info_match[] = {
 		.data = &aic3_t6030_info,
 	},
 	{
+		/* T8152 (M6): the plain AICv3, without the fw_suspend save and restore. */
+		.compatible = "apple,t8152-aic3",
+		.data = &aic3_info,
+	},
+	{
 		.compatible = "apple,t8122-aic3",
 		.data = &aic3_info,
 	},
