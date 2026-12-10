@@ -2,9 +2,9 @@
 /*
  * The T6040 (M4 Pro) USB4/Thunderbolt routers on all three Type-C ports, ACIO0-2, with their
  * PCIe tunnels (t6040-usb4.dtsi): the CIO power domains, the router mailboxes, routers, DARTs
- * and NHIs. For boards whose ADT has acio0-2, dart-acio0-2 and acio-cpu0-2: J614s, J616s, J773s.
- * The loader hands each router its router, adapter and NHI tuning and its DROM over from this
- * machine's ADT (usb4-N aliases).
+ * and NHIs. For boards whose ADT has acio0-2, dart-acio0-2 and acio-cpu0-2: the T6040 J614s,
+ * J616s and J773s, and the T6041 (M4 Max) J614c, J616c and J575c. The loader hands each router
+ * its router, adapter and NHI tuning and its DROM over from this machine's ADT (usb4-N aliases).
  */
 &pmgr_cio {
 	status = "okay";
