@@ -96,6 +96,7 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('react-only-at-limit', 'drop-recovery',
                                    'sustained-at-base', 'step-while-idle',
                                    'busy-by-achieved-clock',
+                                   'step-from-cap',
                                    'drop-rate-limit', 'critical-at-boost',
                                    'replan-every-poll', 'no-failure-retry',
                                    'drop-volt-key',

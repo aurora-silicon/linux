@@ -773,7 +773,13 @@ gp100_clk_update_therm_cap_locked(struct gp100_clk *clk, int temp_c)
 		 */
 		if (clk->want_khz <= floor_khz || clk->want_khz < clk->cur_khz)
 			return;
+		/*
+		 * Step from the clock actually running when the live VFE
+		 * ceiling holds it below the cap, so the first step bites.
+		 */
 		ref_khz = clk->therm_cap_khz;
+		if (clk->cur_khz && clk->cur_khz < ref_khz)
+			ref_khz = clk->cur_khz;
 		clk->therm_cap_khz = (ref_khz > floor_khz + GP100_THERM_STEP_KHZ)
 				     ? ref_khz - GP100_THERM_STEP_KHZ
 				     : floor_khz;
