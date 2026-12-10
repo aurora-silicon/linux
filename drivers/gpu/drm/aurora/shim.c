@@ -101,11 +101,12 @@ void aurora_shim_flush_inval_range(const void *addr, size_t len);
 void aurora_shim_flush_inval_range_nodsb(const void *addr, size_t len);
 void aurora_shim_dsb_sy(void);
 bool aurora_shim_fence_is_signaled(struct dma_fence *fence);
-struct dma_fence *aurora_shim_fence_combine(struct dma_fence *a,
-					    struct dma_fence *b);
-struct dma_fence *aurora_shim_fence_failed(struct dma_fence *a,
-					   struct dma_fence *b,
-					   struct dma_fence *failed);
+void *aurora_shim_fence_array_alloc(void);
+void aurora_shim_fence_array_free(void *prealloc);
+struct dma_fence *aurora_shim_fence_array_arm(void *prealloc,
+					      struct dma_fence *a,
+					      struct dma_fence *b,
+					      struct dma_fence *failed);
 void aurora_shim_tlbi_vmalle1os(void);
 void aurora_shim_tlbi_aside1os(u32 asid);
 void aurora_shim_tlbi_rvae1os_range(u32 asid, u64 va, u64 size);
@@ -901,47 +902,64 @@ bool aurora_shim_fence_is_signaled(struct dma_fence *fence)
 	return fence && dma_fence_is_signaled(fence);
 }
 
-struct dma_fence *aurora_shim_fence_combine(struct dma_fence *a,
-					    struct dma_fence *b)
+/*
+ * A dma_fence_array for up to three fences, allocated before a submission
+ * commits so that building its outputs afterwards cannot fail (stock builds
+ * them before it publishes, g17/fence.rs `Outputs::new`). Until it is armed,
+ * the fence pointer array waits in @array->fences, which
+ * dma_fence_array_init sets to the same array. NULL on allocation failure.
+ */
+void *aurora_shim_fence_array_alloc(void)
 {
-	/*
-	 * Unwraps arrays and chains, drops signaled and duplicate fences and puts
-	 * what is left on a fresh context; NULL only on allocation failure.
-	 */
-	return dma_fence_unwrap_merge(a, b);
+	struct dma_fence_array *array = dma_fence_array_alloc(3);
+	struct dma_fence **fences;
+
+	if (!array)
+		return NULL;
+	fences = kmalloc_array(3, sizeof(*fences), GFP_KERNEL);
+	if (!fences) {
+		kfree(array);
+		return NULL;
+	}
+	array->fences = fences;
+	return array;
+}
+
+/* Free an array aurora_shim_fence_array_alloc returned and nothing armed. */
+void aurora_shim_fence_array_free(void *prealloc)
+{
+	struct dma_fence_array *array = prealloc;
+
+	kfree(array->fences);
+	kfree(array);
 }
 
 /*
- * A fence that signals once @a and @b (either may be NULL) have, with the error
- * of @failed, a fence that has signalled with an error: what a submission's
- * outputs get when it failed after part of it was published. Signalling is
- * enabled at once so the array takes @failed's error now; a lazily polled
- * array would drop it. NULL on allocation failure.
+ * Arm @prealloc as a fence that signals once @a and @b have, and with
+ * @failed's error when @failed is given: a fence that has signalled with an
+ * error, what a submission's outputs get when it failed after part of it was
+ * published. Signalling is then enabled at once so the array takes @failed's
+ * error now; a lazily polled array would drop it. At least one fence must be
+ * given. Never fails; the array owns @prealloc from here on.
  */
-struct dma_fence *aurora_shim_fence_failed(struct dma_fence *a,
-					   struct dma_fence *b,
-					   struct dma_fence *failed)
+struct dma_fence *aurora_shim_fence_array_arm(void *prealloc,
+					      struct dma_fence *a,
+					      struct dma_fence *b,
+					      struct dma_fence *failed)
 {
-	struct dma_fence_array *array;
-	struct dma_fence **fences;
+	struct dma_fence_array *array = prealloc;
+	struct dma_fence **fences = array->fences;
 	int n = 0;
 
-	fences = kmalloc_array(3, sizeof(*fences), GFP_KERNEL);
-	if (!fences)
-		return NULL;
 	if (a)
 		fences[n++] = dma_fence_get(a);
 	if (b)
 		fences[n++] = dma_fence_get(b);
-	fences[n++] = dma_fence_get(failed);
-	array = dma_fence_array_create(n, fences, dma_fence_context_alloc(1), 1);
-	if (!array) {
-		while (n--)
-			dma_fence_put(fences[n]);
-		kfree(fences);
-		return NULL;
-	}
-	dma_fence_enable_signaling(&array->base);
+	if (failed)
+		fences[n++] = dma_fence_get(failed);
+	dma_fence_array_init(array, n, fences, dma_fence_context_alloc(1), 1);
+	if (failed)
+		dma_fence_enable_signaling(&array->base);
 	return &array->base;
 }
 

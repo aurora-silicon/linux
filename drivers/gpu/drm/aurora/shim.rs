@@ -116,11 +116,10 @@ extern "C" {
     fn aurora_shim_flush_inval_range(addr: *const c_void, len: usize);
     fn aurora_shim_dsb_sy();
     fn aurora_shim_fence_is_signaled(fence: *mut bindings::dma_fence) -> bool;
-    fn aurora_shim_fence_combine(
-        a: *mut bindings::dma_fence,
-        b: *mut bindings::dma_fence,
-    ) -> *mut bindings::dma_fence;
-    fn aurora_shim_fence_failed(
+    fn aurora_shim_fence_array_alloc() -> *mut c_void;
+    fn aurora_shim_fence_array_free(prealloc: *mut c_void);
+    fn aurora_shim_fence_array_arm(
+        prealloc: *mut c_void,
         a: *mut bindings::dma_fence,
         b: *mut bindings::dma_fence,
         failed: *mut bindings::dma_fence,
@@ -635,27 +634,54 @@ pub(crate) fn fence_stub() -> kernel::dma_fence::Fence {
     unsafe { kernel::dma_fence::Fence::from_raw(bindings::dma_fence_get_stub()) }
 }
 
-/// A fence that ends once `a` and `b` (either may be null) have, with the error of `failed`, a
-/// fence that has ended with an error (`aurora_shim_fence_failed`); null only when the allocation
-/// fails.
-pub(crate) fn fence_failed(
-    a: *mut bindings::dma_fence,
-    b: *mut bindings::dma_fence,
-    failed: *mut bindings::dma_fence,
-) -> *mut bindings::dma_fence {
-    // SAFETY: caller passes live referenced (or null for `a`, `b`) `struct dma_fence` pointers;
-    // returns an owned reference to a new `dma_fence_array`, or null.
-    unsafe { aurora_shim_fence_failed(a, b, failed) }
+/// A `dma_fence_array` of up to three fences allocated before a submission commits, so that
+/// the fence its outputs get afterwards needs no allocation (`aurora_shim_fence_array_alloc`).
+pub(crate) struct FenceArray(core::ptr::NonNull<c_void>);
+
+// SAFETY: an unarmed array is plain kmalloc memory owned by this handle.
+unsafe impl Send for FenceArray {}
+
+impl FenceArray {
+    /// `None` when the allocation fails.
+    pub(crate) fn new() -> Option<Self> {
+        // SAFETY: no preconditions; returns an owned allocation or null.
+        core::ptr::NonNull::new(unsafe { aurora_shim_fence_array_alloc() }).map(Self)
+    }
+
+    /// Give up ownership, for `from_raw`.
+    pub(crate) fn into_raw(self) -> *mut c_void {
+        let p = self.0.as_ptr();
+        core::mem::forget(self);
+        p
+    }
+
+    /// # Safety
+    /// `p` came from `into_raw` and is not owned by anything else.
+    pub(crate) unsafe fn from_raw(p: *mut c_void) -> Option<Self> {
+        core::ptr::NonNull::new(p).map(Self)
+    }
+
+    /// A fence that ends once `a` and `b` (either may be null) have, carrying the error of
+    /// `failed` (null: none), a fence that has ended with an error. At least one of the three is
+    /// non-null. Cannot fail.
+    pub(crate) fn arm(
+        self,
+        a: *mut bindings::dma_fence,
+        b: *mut bindings::dma_fence,
+        failed: *mut bindings::dma_fence,
+    ) -> kernel::dma_fence::Fence {
+        let p = self.into_raw();
+        // SAFETY: `p` is an unarmed array from `aurora_shim_fence_array_alloc`, which the armed
+        // fence now owns; the caller passes live referenced (or null) fences, at least one.
+        unsafe { kernel::dma_fence::Fence::from_raw(aurora_shim_fence_array_arm(p, a, b, failed)) }
+    }
 }
 
-/// Merge two fences (`dma_fence_unwrap_merge`); null only when the allocation fails.
-pub(crate) fn fence_combine(
-    a: *mut bindings::dma_fence,
-    b: *mut bindings::dma_fence,
-) -> *mut bindings::dma_fence {
-    // SAFETY: caller passes live referenced (or null) `struct dma_fence` pointers;
-    // returns an owned reference to either one fence or a new `dma_fence_array`.
-    unsafe { aurora_shim_fence_combine(a, b) }
+impl Drop for FenceArray {
+    fn drop(&mut self) {
+        // SAFETY: an unarmed array from `aurora_shim_fence_array_alloc` that this handle owns.
+        unsafe { aurora_shim_fence_array_free(self.0.as_ptr()) }
+    }
 }
 
 #[inline]
