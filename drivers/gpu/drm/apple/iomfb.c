@@ -4915,7 +4915,7 @@ static void dcp_m4_panel_edid(struct apple_dcp *dcp, struct drm_connector *conne
 
 	edid = dcp_panel_edid_snapshot(dcp, &mode, 1, &generation);
 	if (IS_ERR(edid)) {
-		dev_dbg(dcp->dev, "panel EDID generation failed: %pe\n", edid);
+		dev_warn(dcp->dev, "panel EDID generation failed: %pe\n", edid);
 		edid = NULL;
 	}
 	drm_edid_connector_update(connector, edid);
