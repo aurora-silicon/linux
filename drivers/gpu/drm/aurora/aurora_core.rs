@@ -2387,7 +2387,7 @@ mod tests {
         let medium = ok!(cmd::SksmPolicy::of(MEDIUM, true));
         let high = ok!(cmd::SksmPolicy::of(HIGH, true));
         let mut rec = [0u8; 0x80];
-        cmd::encode_sksm_queue_record(&mut rec, true, 1, 2, 3, 4, &medium, 7);
+        cmd::encode_sksm_queue_record(&mut rec, true, false, 1, 2, 3, 4, &medium, 7);
         assert_eq!(
             (word(&rec, 0x28), word(&rec, 0x2c), word(&rec, 0x3c)),
             (2, 2, 2)
@@ -2408,7 +2408,7 @@ mod tests {
         assert_eq!(&rec[0x30..0x38], &[0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]);
         let mut g17p = [0u8; 0xc0];
         let low = ok!(cmd::SksmPolicy::of(LOW, false));
-        cmd::encode_sksm_queue_record(&mut g17p, false, 1, 2, 3, 4, &low, 7);
+        cmd::encode_sksm_queue_record(&mut g17p, false, false, 1, 2, 3, 4, &low, 7);
         assert_eq!(
             (word(&g17p, 0x28), word(&g17p, 0x40), word(&g17p, 0x48)),
             (3, 2, 7)
@@ -7397,6 +7397,73 @@ mod tests {
             }
             assert_eq!(digest, expected);
         }
+    }
+
+    /// A HAL400 compute queue's setup and record are stock's: the first digest is that of
+    /// stock's registration, scheduler binding and pool binding configurations
+    /// (g18/queue/probe.rs:150-283) for the same queue, encoded with the arguments
+    /// `Queue::publish_hal400_setup` passes; the second that of stock's queue head
+    /// (g18/queue/probe.rs:128-139).
+    #[test]
+    fn test_hal400_compute_setup_matches_stock() {
+        let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+        for (register, scheduler, pool) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let mut cfg = [0u8; 0xc0];
+            cmd::encode_sksm_queue_config(
+                &mut cfg,
+                0x80_1a00_0000,
+                0xffff_fe00_1a00_0000,
+                11,
+                register,
+                2,
+                2,
+                2,
+                8,
+                if pool { 0xffff_fe00_1500_0000 } else { 0 },
+                if pool { 0 } else { u64::MAX },
+                if pool { 1 } else { u32::MAX },
+                0xffff_fe00_1900_0300,
+                0,
+                scheduler,
+                0,
+                0,
+                u64::MAX,
+                u32::MAX,
+                u32::MAX,
+                None,
+                false,
+                true,
+            );
+            for &byte in cfg.iter().take(0x98) {
+                digest = (digest ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        assert_eq!(digest, 0xf172_8a87_3942_8b1b);
+        let medium = ok!(cmd::SksmPolicy::of(
+            uapi::drm_aurora_queue_priority_DRM_AURORA_PRIORITY_MEDIUM,
+            true
+        ));
+        let mut rec = [0u8; 0xc0];
+        cmd::encode_sksm_queue_record(
+            &mut rec,
+            true,
+            true,
+            0xffff_fe00_1900_0100,
+            0xffff_fe00_1900_0800,
+            0xffff_fe00_1900_0200,
+            0xffff_fe00_1900_0300,
+            &medium,
+            1234,
+        );
+        let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+        for &byte in rec.iter().take(0x80) {
+            digest = (digest ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+        assert_eq!(digest, 0xc996_5d95_95b8_a325);
     }
 
     /// The HAL400 QueueConfig is stock's 0x98 bytes, with 12 bytes at +0x6e: the digest is that of

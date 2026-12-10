@@ -833,11 +833,14 @@ impl SksmPolicy {
     }
 }
 
-/// Initialize a G17P (0xc0 B) or M5 (0x80 B) QueueRecord.
+/// Initialize a G17P (0xc0 B) or M5 (0x80 B) QueueRecord. A HAL400 queue's is the M5 one as
+/// stock resets it, with no profile or owner: the priority word 4 and both sentinels
+/// (`G18QueueProbe::new`, g18/queue/probe.rs:128-139).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_sksm_queue_record(
     dst: &mut [u8],
     is_m5: bool,
+    hal400: bool,
     pointers_va: u64,
     items_va: u64,
     job_list_va: u64,
@@ -850,6 +853,12 @@ pub(crate) fn encode_sksm_queue_record(
     put_u64(dst, 0x00, pointers_va);
     put_u64(dst, 0x08, items_va);
     put_u32(dst, 0x24, u32::MAX);
+    if hal400 {
+        put_u32(dst, 0x28, 4);
+        put_u32(dst, 0x40, u32::MAX);
+        put_sksm_queue_record_context(dst, is_m5, job_list_va, scheduler_va);
+        return;
+    }
     put_sksm_queue_record_policy(dst, is_m5, policy);
     if is_m5 {
         put_u32(dst, 0x40, u32::MAX);
@@ -961,7 +970,9 @@ pub(crate) fn encode_sksm_queue_config(
     put_u32(dst, 0x5a, owner_pid);
     put_u16(dst, 0x5e, policy);
     put_u16(dst, 0x62, u16::from(context_update));
-    put_u16(dst, 0x66, 1);
+    /* HAL400 names the process's identity with a context update only (stock's job
+     * configuration, g18/queue/probe.rs:362-369). */
+    put_u16(dst, 0x66, u16::from(context_update || !hal400));
     put_u64(dst, 0x6e + m6, pb_va);
     put_u64(dst, 0x76 + m6, pb_token);
     put_u32(dst, 0x7e + m6, pb_slot);

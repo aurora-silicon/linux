@@ -649,6 +649,26 @@ enum Install {
     Pending(Option<Fence>),
 }
 
+/// The QoS byte of a HAL400 compute kick entry: stock's (`qos_byte_32`, g18/queue/probe.rs:338).
+const HAL400_COMPUTE_QOS: u32 = 3;
+
+/// A configuration of a HAL400 compute queue's setup (`Queue::publish_hal400_setup`), in stock's
+/// order (g18/queue/probe.rs:150-283).
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Hal400Setup {
+    /// The queue's registration, which installs it (`G18QueueProbe::new`).
+    Register,
+    /// Its scheduler page's binding (`prepare_scheduler_bind`).
+    Scheduler,
+    /// Its pool's binding (`prepare_pool_bind`).
+    Pool,
+}
+
+impl Hal400Setup {
+    /// A queue's first install: all three.
+    const INSTALL: [Self; 3] = [Self::Register, Self::Scheduler, Self::Pool];
+}
+
 /// What it built (`Need`).
 enum Prebuilt {
     Compute(KBox<SksmComputeGraph>),
@@ -1847,6 +1867,8 @@ pub(crate) struct SksmComputeGraph {
     _retained_charge: gem::MemReservation,
     pub(crate) qid: u32,
     is_m5: bool,
+    /// The GPU speaks HAL400 (`ChipSpec::is_hal400`): the queue takes its forms.
+    hal400: bool,
     mapped_vm_id: u32,
     mapped_asid: u32,
     stamp_base: u64,
@@ -2782,10 +2804,13 @@ impl SksmComputeGraph {
         if self.policy == *policy {
             return;
         }
-        // SAFETY: `graph.cpu` is 48 KiB coherent DMA memory, the record its first 0xc0 bytes.
-        let rec = unsafe { core::slice::from_raw_parts_mut(self.graph.cpu, 0xc0) };
-        cmd::put_sksm_queue_record_policy(rec, self.is_m5, policy);
-        self.graph.clean_range(0, 0xc0);
+        /* A HAL400 queue's record names no profile (`encode_sksm_queue_record`). */
+        if !self.hal400 {
+            // SAFETY: `graph.cpu` is 48 KiB coherent DMA memory, the record its first 0xc0 bytes.
+            let rec = unsafe { core::slice::from_raw_parts_mut(self.graph.cpu, 0xc0) };
+            cmd::put_sksm_queue_record_policy(rec, self.is_m5, policy);
+            self.graph.clean_range(0, 0xc0);
+        }
         self.policy = *policy;
         if self.is_m5 {
             self.m5_installed = false;
@@ -2801,10 +2826,13 @@ impl SksmComputeGraph {
         if self.owner_pid == owner_pid {
             return;
         }
-        // SAFETY: `graph.cpu` is 48 KiB coherent DMA memory, the record its first 0xc0 bytes.
-        let rec = unsafe { core::slice::from_raw_parts_mut(self.graph.cpu, 0xc0) };
-        cmd::put_sksm_queue_record_owner(rec, self.is_m5, owner_pid);
-        self.graph.clean_range(0, 0xc0);
+        /* A HAL400 queue's record names no owner (`encode_sksm_queue_record`). */
+        if !self.hal400 {
+            // SAFETY: `graph.cpu` is 48 KiB coherent DMA memory, the record its first 0xc0 bytes.
+            let rec = unsafe { core::slice::from_raw_parts_mut(self.graph.cpu, 0xc0) };
+            cmd::put_sksm_queue_record_owner(rec, self.is_m5, owner_pid);
+            self.graph.clean_range(0, 0xc0);
+        }
         self.owner_pid = owner_pid;
         self.needs_reconfig = true;
     }
@@ -2839,6 +2867,7 @@ impl SksmComputeGraph {
         stamp_slot: &Arc<StampSlot>,
     ) -> Result<KBox<Self>> {
         let is_m5 = spec.is_m5_family();
+        let hal400 = spec.is_hal400();
         let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
         /* Every address and size below comes from the layout `SKSM_COMPUTE_MAPS` is walked with. */
         let lay = SksmComputeLayout::new(is_m5, qid);
@@ -2932,6 +2961,7 @@ impl SksmComputeGraph {
             cmd::encode_sksm_queue_record(
                 &mut gs[0x0000..0x00c0],
                 is_m5,
+                hal400,
                 gva + SKSM_GRAPH_CURSORS_OFF as u64,
                 gva + SKSM_GRAPH_ITEMS_OFF as u64,
                 work_head_va,
@@ -2949,6 +2979,7 @@ impl SksmComputeGraph {
             _retained_charge: retained_charge,
             qid,
             is_m5,
+            hal400,
             mapped_vm_id: 0,
             mapped_asid: vm.asid(),
             stamp_base: 0,
@@ -4376,6 +4407,7 @@ impl SksmRenderGraph {
                 cmd::encode_sksm_queue_record(
                     &mut qs[ta_qoff..ta_qoff + qrec_stride],
                     is_m5,
+                    false,
                     qbase + 0x9000,
                     qbase + 0xc000,
                     work_head_va,
@@ -4386,6 +4418,7 @@ impl SksmRenderGraph {
                 cmd::encode_sksm_queue_record(
                     &mut qs[fs_qoff..fs_qoff + qrec_stride],
                     is_m5,
+                    false,
                     qbase + 0x9080,
                     qbase + 0x10000,
                     work_head_va,
@@ -5453,6 +5486,63 @@ impl Queue {
         PoolGeometry::g17s(board, blocks)
     }
 
+    /// HAL400: publish the configurations `phases` of compute queue `sc`'s setup into `room`, each
+    /// at its own 0x100 bytes of the first record slot, with its own outer item and doorbell, as
+    /// stock's session publishes and kicks each (g18/boot/compute_session.rs:22-51). Only the
+    /// registration installs the queue and only the scheduler binding asks for it (+0x52); only
+    /// the pool binding names the pool. None names a QoS ID, an owner or a context update
+    /// (g18/queue/probe.rs:150-283).
+    fn publish_hal400_setup(
+        &self,
+        sc: &mut SksmComputeGraph,
+        room: &mut crate::fw::RingRoom<'_>,
+        phases: &[Hal400Setup],
+    ) {
+        let prio = self.policy.prio;
+        for (k, &phase) in phases.iter().enumerate() {
+            let off = k * 0x100;
+            let pool = phase == Hal400Setup::Pool;
+            // SAFETY: `records.cpu` covers the first record slot, and `off + 0xc0 <= 0x400`.
+            unsafe {
+                let cfg = core::slice::from_raw_parts_mut(sc.records.cpu.add(off), 0xc0);
+                cmd::encode_sksm_queue_config(
+                    cfg,
+                    sc.kick_gva,
+                    sc.kick_ring.gpu_va,
+                    sc.qid,
+                    phase == Hal400Setup::Register,
+                    prio,
+                    2, /* Compute */
+                    self.policy.policy,
+                    self.vm.asid(),
+                    if pool { sc.fl_ctrl.gpu_va } else { 0 },
+                    if pool { sc.fl_gen } else { u64::MAX },
+                    if pool { sc.fl_slot } else { u32::MAX },
+                    sc.ctx.scheduler_va(),
+                    0,
+                    phase == Hal400Setup::Scheduler,
+                    0,
+                    0,
+                    u64::MAX,
+                    u32::MAX,
+                    u32::MAX,
+                    None,
+                    false,
+                    true,
+                );
+            }
+            sc.records.clean_range(off, 0xc0);
+            sc.append_item(sc.records.gpu_va + off as u64);
+            sc.publish_item_prod();
+            self.fw
+                .submit_sksm_work_slot(room, sc.graph.gpu_va, sc.qid, sc.item_prod as u16, true);
+            self.fw.published_or_lost(
+                self.fw.ring_sksm_mailbox_doorbell(2, prio),
+                "HAL400 compute setup doorbell refused",
+            );
+        }
+    }
+
     /// M5: install compute channel `sc` (stamp slot `slot`), or configure it again after a GPU
     /// recovery or an owner change, before its next kick. The configuration is published inside
     /// the kick gate and the item producer it ends at is recorded; until firmware has consumed
@@ -5532,14 +5622,28 @@ impl Queue {
             if !sc.is_m5 || (sc.m5_installed && !sc.needs_reconfig) {
                 return Ok(Install::Ready);
             }
-            let mut room = self
-                .fw
-                .reserve_room(SubmitRing::Sksm(usize::from(prio) * 3 + 2), 1)?;
+            let reconfig = sc.m5_installed;
+            /* HAL400 registers the queue, then binds its scheduler page, then its pool, each a
+             * configuration of its own; configured again, it binds both again. */
+            let phases: &[Hal400Setup] = match (sc.hal400, reconfig) {
+                (false, _) => &[],
+                (true, false) => &Hal400Setup::INSTALL,
+                (true, true) => &Hal400Setup::INSTALL[1..],
+            };
+            let mut room = self.fw.reserve_room(
+                SubmitRing::Sksm(usize::from(prio) * 3 + 2),
+                phases.len().max(1) as u32,
+            )?;
             let _gate = self.fw.enter_kick_gate()?;
             if self.fw.reset_generation() != rgen {
                 return Ok(Install::Recovered);
             }
-            let reconfig = sc.m5_installed;
+            if sc.hal400 {
+                self.publish_hal400_setup(sc, &mut room, phases);
+                sc.needs_reconfig = false;
+                sc.m5_install_end = Some((sc.item_prod, rgen, shim::timer_ns()));
+                continue;
+            }
             let cfg_va = sc.records.gpu_va;
             // SAFETY: `records.cpu` covers `0xc0` bytes.
             unsafe {
@@ -7193,7 +7297,7 @@ impl Queue {
                                     desc_fw_va,
                                     desc_low_va,
                                     sc.graph.gpu_va,
-                                    qos_slot,
+                                    if hal400 { HAL400_COMPUTE_QOS } else { qos_slot },
                                     self.vm.asid(),
                                     is_m5,
                                     is_m5 && crate::chip::m5_board().g17d_forms,
@@ -7229,20 +7333,22 @@ impl Queue {
                                         sc.fl_gen,
                                         sc.fl_slot,
                                         scheduler_va,
-                                        qos_slot,
-                                        is_first || emit_cfg,
-                                        sc.owner_pid,
+                                        if hal400 { 0 } else { qos_slot },
+                                        !hal400 && (is_first || emit_cfg),
+                                        if hal400 { 0 } else { sc.owner_pid },
                                         0,
                                         u64::MAX,
                                         u32::MAX,
                                         u32::MAX,
-                                        if is_m5 && is_first {
+                                        if is_m5 && is_first && !hal400 {
                                             Some(prev_ts)
                                         } else {
                                             None
                                         },
-                                        is_first || emit_cfg,
-                                        self.spec.is_hal400(),
+                                        /* HAL400 updates the context with every job (stock's
+                                         * job configuration, g18/queue/probe.rs:362-369). */
+                                        hal400 || is_first || emit_cfg,
+                                        hal400,
                                     );
                                 }
                                 /* The M5 Pro's current-kick notification; the G17P's and the
@@ -7340,35 +7446,51 @@ impl Queue {
                                     "compute doorbell refused",
                                 );
                             } else {
-                                self.fw.sksm_qos_publish(
-                                    &comp_slot,
-                                    stamp_val,
-                                    &[QosOwner {
-                                        qid: comp_qid as u8,
-                                        qos: qos_slot as u8,
-                                        dm: 2,
-                                    }],
-                                    scheduler_va,
-                                    qos_class,
-                                    qos_share,
-                                );
-                                sc.append_item(cfg_va);
-                                /* The common 26A428 firmware reads the descriptor from the item
-                                 * ring, after the configuration, as macOS 27.0's compute ring has
-                                 * it on the J813 (stock g17/queue/compute.rs:3566-3571). */
-                                if common26 {
+                                /* HAL400 schedules by its kick entries' QoS byte alone: stock
+                                 * publishes no QoS rows there (g18/queue/probe.rs:331-347). */
+                                if !hal400 {
+                                    self.fw.sksm_qos_publish(
+                                        &comp_slot,
+                                        stamp_val,
+                                        &[QosOwner {
+                                            qid: comp_qid as u8,
+                                            qos: qos_slot as u8,
+                                            dm: 2,
+                                        }],
+                                        scheduler_va,
+                                        qos_class,
+                                        qos_share,
+                                    );
+                                }
+                                if hal400 {
+                                    /* HAL400 reads the command, then the job's configuration
+                                     * and the add-kicks record, each item of the job's one
+                                     * outer item (stock `prepare_application_compute_rebind`,
+                                     * g18/queue/probe.rs:371-375). */
                                     sc.append_item(desc_fw_va);
+                                    sc.append_item(cfg_va);
+                                } else {
+                                    sc.append_item(cfg_va);
+                                    /* The common 26A428 firmware reads the descriptor from the
+                                     * item ring, after the configuration, as macOS 27.0's
+                                     * compute ring has it on the J813 (stock
+                                     * g17/queue/compute.rs:3566-3571). */
+                                    if common26 {
+                                        sc.append_item(desc_fw_va);
+                                    }
                                 }
                                 sc.append_item(ann_va);
                                 sc.publish_item_prod();
                                 sc.rec_item_end[rslot] = Some(sc.item_prod);
                                 sc.desc_item_end[dslot] = Some(sc.item_prod);
+                                /* HAL400 marks every outer item first (stock
+                                 * `publish_application_records`, g18/initdata/application.rs). */
                                 self.fw.submit_sksm_work_slot(
                                     sk_room,
                                     sc.graph.gpu_va,
                                     comp_qid,
                                     sc.item_prod as u16,
-                                    false,
+                                    hal400,
                                 );
                                 self.fw.published_or_lost(
                                     self.fw.sksm_submit_m5_compute(
