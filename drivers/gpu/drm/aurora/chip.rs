@@ -438,6 +438,11 @@ impl ChipSpec {
         matches!(self.host_block, HostBlockMode::MultiCluster3)
     }
 
+    /// Whether the GPU speaks the HAL300 firmware interface (`hal_gen >= 300`, the M5 parts):
+    /// its firmware structure offsets, kick and event encodings, InitData and UAT words and GPU
+    /// VA layout, which differ from HAL200's (G17P) as one set. Chip identity never decides;
+    /// a property one HAL300 part does not share with the others is a field of its `M5Board`
+    /// (`firmware_cross_waits`, `page_tlbi`, `perf_states`).
     #[inline]
     pub(crate) const fn is_m5_family(&self) -> bool {
         self.hal_gen >= 300
