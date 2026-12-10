@@ -6413,6 +6413,7 @@ impl Firmware {
     ///   a later restart that blames it again with none of its work retired in between makes
     ///   its VM guilty (`collateral_before`, `note_collateral`, g17/recovery.rs:171-182; the
     ///   rule in `classify`).
+    ///
     /// Which pending commands then fail, and which run after the restart, is
     /// `StampSlot::mark_g17p_restart`'s, from the pass records; the firmware's recovery table is
     /// not read. Stock reads firmware slot keys first (`Sources::attribute`,

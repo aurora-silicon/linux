@@ -4045,6 +4045,11 @@ enum Next {
 
 /// The backlog worker (`shim::Backlog`): publish what the queue's kept kicks no longer wait
 /// for, then wait for the next one's dependency.
+///
+/// # Safety
+///
+/// `ctx` is the [`Queue`] the worker was made for (`shim::Backlog::new`), which stops the worker
+/// before it goes (`close_backlog`).
 unsafe extern "C" fn backlog_work(ctx: *mut core::ffi::c_void) {
     // SAFETY: `ctx` is the queue, which stops the worker before it goes (`close_backlog`).
     let q = unsafe { &*ctx.cast::<Queue>() };
@@ -7826,7 +7831,7 @@ impl Queue {
 
     /// Cancel every kept kick with `error`, oldest first.
     fn cancel_backlog(&self, error: Error) {
-        let kept = core::mem::replace(&mut self.inner.lock().backlog, KVec::new());
+        let kept = core::mem::take(&mut self.inner.lock().backlog);
         for d in kept {
             self.finish_deferred(d, Some(error));
         }
