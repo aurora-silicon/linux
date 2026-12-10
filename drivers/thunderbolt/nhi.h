@@ -87,7 +87,11 @@ struct tb_nhi_ring_layout {
  *			    paths and adapters have been enabled, including
  *			    adoption of an enabled tunnel at domain startup
  * @pci_tunnel_deactivate: Release native host state acquired by the
- *			  PCIe post-activation hook
+ *			  PCIe post-activation hook. Both run with tb->lock
+ *			  held, so neither may wait for PCI function drivers
+ *			  to probe or unbind: a network driver takes
+ *			  rtnl_mutex, which thunderbolt_net holds while it
+ *			  takes tb->lock.
  * @usb3_tunnel_changed: NHI specific hook run after the host router's USB3
  *			 tunnel has been enabled (@active), including adoption
  *			 of an enabled tunnel at domain startup, and before it
