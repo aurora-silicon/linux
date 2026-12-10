@@ -7512,6 +7512,84 @@ mod tests {
         assert_eq!(digest, 0xc996_5d95_95b8_a325);
     }
 
+    /// A HAL400 compute pool is stock g18's, word for word. The digest is that of stock's
+    /// application compute pool (`new_application_compute`, `prepare_compute_backing`,
+    /// `prepare_binding` and `load_hardware_descriptor`, g18/buffer/pool.rs; `encode_g18_pool_state`,
+    /// `pack_g18_uma_descriptor` and `g18_uma_block_entry`, g18/fw/uma.rs) with the J873's device
+    /// words, ours at stock's directory base in stock's UMA slot 1: the firmware state, the UMA
+    /// descriptor, and the directory's backed pages and the block list as the BO holds them. The
+    /// tables are seeded in place (`table_qword`, `table_spans`) as `encode_tables` gives them, and
+    /// the runs put the BO's pages at stock's addresses (g18/buffer/pool.rs:30-33, 200-217, 307).
+    #[test]
+    fn test_hal400_pool_matches_stock() {
+        let gva = 0x70_4200_0000u64;
+        let l = queue::SksmPoolLayout::hal400_compute(&chip::M5_J873, gva);
+        let (state, words) = ok!(l.encode_hal400(1, 0xffff_fe00_1500_4000));
+        let mut tables: KVVec<u8> = ok!(KVVec::with_capacity(l.table_bytes, GFP_KERNEL));
+        ok!(tables.resize(l.table_bytes, 0, GFP_KERNEL));
+        l.encode_tables(&mut tables);
+        let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut eat = |bytes: &[u8]| {
+            for &byte in bytes {
+                digest = (digest ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        eat(&state);
+        for word in words {
+            eat(&word.to_le_bytes());
+        }
+        eat(&tables);
+        assert_eq!(digest, 0x2bc2_5ece_cab1_238d);
+
+        let spans = l.table_spans();
+        let mut mismatches = 0usize;
+        let mut outside = 0usize;
+        for q in 0..l.table_bytes / 8 {
+            let want = u64::from_le_bytes(ok!((*ok!(tables.get(q * 8..q * 8 + 8))).try_into()));
+            if l.table_qword(q) != want {
+                mismatches += 1;
+            }
+            let off = q * 8;
+            if want != 0 && !spans.iter().any(|&(o, n)| off >= o && off < o + n) {
+                outside += 1;
+            }
+        }
+        assert_eq!((mismatches, outside), (0, 0));
+
+        assert_eq!(
+            (l.table_bytes, l.total, l.span(), l.blocks, l.blk_bytes),
+            (0x3_8000, 0x83_8000, 0x3b0_0000, 4, 0x20_0000)
+        );
+        /* The UMA table is stock's 256 descriptors; every pool slot a queue takes is in it. */
+        assert_eq!(
+            cmd::HAL400_UMA_TABLE_BYTES,
+            0x100 * cmd::HAL400_UMA_DESCRIPTOR_BYTES
+        );
+        assert!((161 + 1) * cmd::HAL400_UMA_DESCRIPTOR_BYTES <= cmd::HAL400_UMA_TABLE_BYTES);
+        let run = |bo_off, gva_off, n, blk, stride| queue::BoRun {
+            bo_off,
+            gva_off,
+            n,
+            blk,
+            stride,
+        };
+        assert_eq!(
+            l.hal400_runs(),
+            Some([
+                run(0, 0, 13, 0x4000, 0x15_8000),
+                run(0x3_4000, 0x200_0000, 1, 0x4000, 0x4000),
+                run(0x3_8000, 0x300_0000, 4, 0x20_0000, 0x30_0000),
+            ])
+        );
+        /* The other forms map their BO as it is laid out. */
+        assert_eq!(
+            queue::SksmPoolLayout::new(false, false, gva).hal400_runs(),
+            None
+        );
+        let j813 = queue::SksmPoolLayout::m5_with_blocks(&chip::M5_J813, false, gva, 8);
+        assert_eq!((j813.hal400_runs(), j813.span()), (None, j813.total as u64));
+    }
+
     /// The HAL400 QueueConfig is stock's 0x98 bytes, with 12 bytes at +0x6e: the digest is that of
     /// stock's job configuration (g18/queue/probe.rs:365-376) for the same queue, encoded with its
     /// values.

@@ -824,6 +824,17 @@ const _: () = {
     assert!(ultra.total as u64 <= crate::target::M5_DEFAULT_POOL_SLOT);
 };
 
+/* A HAL400 pool's pages are the driver's, its directory ends before its block list, as stock
+ * checks (`new_layout`, g18/buffer/pool.rs:190-192), and the pool fits a default pool's slot. */
+const _: () = {
+    assert!(cmd::HAL400_POOL_PAGE == PAGE_SIZE);
+    let j873 = SksmPoolLayout::hal400_compute(&crate::chip::M5_J873, 0);
+    assert!(j873.span() <= crate::target::M5_DEFAULT_POOL_SLOT);
+    if let Some(pool) = j873.hal400 {
+        assert!(pool.dir_reservation() <= cmd::HAL400_POOL_LIST_OFF);
+    }
+};
+
 /// Whether kick timestamp `a` is later than `b` in the firmware's 40-bit order (stock
 /// `KickTimestamp::is_later_than`, g17/fw/kick.rs:106-109).
 const fn kick_ts_later(a: u64, b: u64) -> bool {
@@ -1027,6 +1038,73 @@ enum MapPages<'a> {
         blk: usize,
         stride: u64,
     },
+    /// Runs of a BO (`BoRun`), each at its own place in the range.
+    Runs(&'a AuroraBo, [BoRun; 3]),
+}
+
+/// A run of a BO's blocks: `n` blocks of `blk` bytes from byte `bo_off` of the BO, one every
+/// `stride` bytes of GPU VA from `gva_off` into the range they map in.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BoRun {
+    pub(crate) bo_off: usize,
+    pub(crate) gva_off: u64,
+    pub(crate) n: usize,
+    pub(crate) blk: usize,
+    pub(crate) stride: u64,
+}
+
+/// Map run `run` of `bo` into the range `(gva, bytes)`. Its blocks must lie inside the range,
+/// each a whole number of pages no longer than the stride, or nothing is mapped and `EINVAL` is
+/// returned.
+#[allow(clippy::too_many_arguments)]
+fn map_bo_run(
+    vm: &Vm,
+    fw: &Firmware,
+    bound_dev: &Device<Bound>,
+    (gva, bytes): (u64, u64),
+    perm: ClientPerm,
+    lower: bool,
+    bo: &AuroraBo,
+    run: BoRun,
+) -> Result {
+    let BoRun {
+        bo_off,
+        gva_off,
+        n,
+        blk,
+        stride,
+    } = run;
+    let span = (n as u64)
+        .checked_sub(1)
+        .and_then(|k| k.checked_mul(stride))
+        .and_then(|s| s.checked_add(blk as u64))
+        .and_then(|s| s.checked_add(gva_off))
+        .ok_or(EINVAL)?;
+    if span > bytes
+        || blk == 0
+        || blk % PAGE_SIZE != 0
+        || (blk as u64) > stride
+        || bo_off % PAGE_SIZE != 0
+    {
+        return Err(EINVAL);
+    }
+    let total = n.checked_mul(blk).ok_or(EINVAL)?;
+    let pages = gem::bo_dma_pages(bo, bound_dev, bo_off as u64, total as u64, false)?;
+    let per_blk = blk / PAGE_SIZE;
+    if pages.len() != n * per_blk {
+        return Err(EINVAL);
+    }
+    for (i, blk_pages) in pages.chunks(per_blk).enumerate() {
+        map_pages_at(
+            vm,
+            fw,
+            gva + gva_off + (i as u64) * stride,
+            blk_pages,
+            perm,
+            lower,
+        )?;
+    }
+    Ok(())
 }
 
 /// Map `pages` at `gva` into `vm` with `perm` and, if `lower`, into the firmware lower table.
@@ -1082,23 +1160,25 @@ fn map_graph_range(
             }
             map_pages_at(vm, fw, gva, &pages, perm, lower)
         }
-        MapPages::Blocks { bo, n, blk, stride } => {
-            let span = (n as u64)
-                .checked_sub(1)
-                .and_then(|k| k.checked_mul(stride))
-                .and_then(|s| s.checked_add(blk as u64))
-                .ok_or(EINVAL)?;
-            if span > bytes || blk == 0 || blk % PAGE_SIZE != 0 || (blk as u64) > stride {
-                return Err(EINVAL);
-            }
-            let total = n.checked_mul(blk).ok_or(EINVAL)?;
-            let pages = gem::bo_dma_pages(bo, bound_dev, 0, total as u64, false)?;
-            let per_blk = blk / PAGE_SIZE;
-            if pages.len() != n * per_blk {
-                return Err(EINVAL);
-            }
-            for (i, blk_pages) in pages.chunks(per_blk).enumerate() {
-                map_pages_at(vm, fw, gva + (i as u64) * stride, blk_pages, perm, lower)?;
+        MapPages::Blocks { bo, n, blk, stride } => map_bo_run(
+            vm,
+            fw,
+            bound_dev,
+            (gva, bytes),
+            perm,
+            lower,
+            bo,
+            BoRun {
+                bo_off: 0,
+                gva_off: 0,
+                n,
+                blk,
+                stride,
+            },
+        ),
+        MapPages::Runs(bo, runs) => {
+            for run in runs {
+                map_bo_run(vm, fw, bound_dev, (gva, bytes), perm, lower, bo, run)?;
             }
             Ok(())
         }
@@ -1139,6 +1219,8 @@ pub(crate) const SKSM_COMPUTE_MAPS: [GraphMap<CompObj>; 6] = [
 #[derive(Copy, Clone)]
 pub(crate) struct SksmComputeLayout {
     is_m5: bool,
+    /// The GPU speaks HAL400 (`ChipSpec::is_hal400`): the pool takes its form (`with_hal400`).
+    hal400: bool,
     ctrl_base: u64,
     user_base: u64,
     pool_base: u64,
@@ -1165,10 +1247,17 @@ impl SksmComputeLayout {
         };
         Self {
             is_m5,
+            hal400: false,
             ctrl_base,
             user_base,
             pool_base,
         }
+    }
+
+    /// The layout on a HAL400 GPU (`hal400`): the pool in stock g18's UMA form
+    /// (`SksmPoolLayout::hal400_compute`), at the same address.
+    pub(crate) const fn with_hal400(self, hal400: bool) -> Self {
+        Self { hal400, ..self }
     }
 
     #[inline]
@@ -1188,7 +1277,11 @@ impl SksmComputeLayout {
 
     #[inline]
     fn pool(&self) -> SksmPoolLayout {
-        SksmPoolLayout::new(self.is_m5, false, self.pool_base)
+        if self.hal400 {
+            SksmPoolLayout::hal400_compute(crate::chip::m5_board(), self.pool_base)
+        } else {
+            SksmPoolLayout::new(self.is_m5, false, self.pool_base)
+        }
     }
 
     /// `(gva, bytes)` of `obj`.
@@ -1204,7 +1297,7 @@ impl SksmComputeLayout {
             CompObj::Operand => (self.user_base + 0x000a_0000, self.operand_bytes()),
             CompObj::Pool => {
                 let p = self.pool();
-                (p.gva, p.total as u64)
+                (p.gva, p.span())
             }
         }
     }
@@ -1466,6 +1559,8 @@ pub(crate) struct SksmPoolLayout {
     /// `j813_pools`, g17/fw/m5/pool.rs:24-41): 0x40-byte run-list slots, a G17P-form control and
     /// four-word page-pool rows.
     common26: bool,
+    /// HAL400: the pool is in stock g18's UMA form (`hal400_compute`).
+    hal400: Option<cmd::Hal400Pool>,
     is_render: bool,
     gva: u64,
     /// M5: directory entries (4 KiB pages) of the board's inventory.
@@ -1500,6 +1595,7 @@ impl SksmPoolLayout {
             Self {
                 is_m5,
                 common26: false,
+                hal400: None,
                 is_render,
                 gva,
                 dir_entries: 0,
@@ -1533,6 +1629,7 @@ impl SksmPoolLayout {
         Self {
             is_m5: true,
             common26: board.common26,
+            hal400: None,
             is_render,
             gva,
             dir_entries,
@@ -1541,6 +1638,82 @@ impl SksmPoolLayout {
             table_bytes,
             total: table_bytes + blocks * blk_bytes,
         }
+    }
+
+    /// A HAL400 compute pool at `gva` in stock g18's UMA form over `board`'s cores
+    /// (`cmd::Hal400Pool`): four blocks of 2 MiB, as stock's application compute pool
+    /// (`new_application_compute`, g18/buffer/pool.rs:98-107). The BO holds the directory's backed
+    /// pages, the block list's page and the blocks, in that order, and `hal400_runs` maps each
+    /// at its address: the pages at each USC's stride, the block list 32 MiB on, the blocks from
+    /// 48 MiB on, each followed by a 1 MiB hole (g18/buffer/pool.rs:30-33, 200-217, 266-268,
+    /// 399-422). The directory and the holes are only reserved. A HAL400 pool does not grow
+    /// (stock: "Runtime pool growth is not implemented", g18/buffer/pool.rs:509-511).
+    pub(crate) const fn hal400_compute(board: &crate::chip::M5Board, gva: u64) -> Self {
+        let clusters = if board.clusters == 0 {
+            1
+        } else {
+            board.clusters
+        };
+        let pool = cmd::Hal400Pool::new(board.clusters, board.gpu_cores / clusters);
+        let table_bytes = (pool.dir_pages() + 1) * cmd::HAL400_POOL_PAGE;
+        Self {
+            is_m5: true,
+            common26: false,
+            hal400: Some(pool),
+            is_render: false,
+            gva,
+            dir_entries: 0,
+            blocks: cmd::HAL400_POOL_BLOCKS,
+            blk_bytes: cmd::HAL400_POOL_BLOCK_BYTES,
+            table_bytes,
+            total: table_bytes + cmd::HAL400_POOL_BLOCKS * cmd::HAL400_POOL_BLOCK_BYTES,
+        }
+    }
+
+    /// Bytes of GPU VA the pool spans from `gva`: its BO's, or a HAL400 pool's from its
+    /// directory to its last block's end.
+    pub(crate) const fn span(&self) -> u64 {
+        match self.hal400 {
+            Some(pool) => pool.span(),
+            None => self.total as u64,
+        }
+    }
+
+    /// HAL400: where the BO's pages go, from `gva` (`hal400_compute`): the directory's pages, one
+    /// every USC stride; the block-list page; the blocks.
+    pub(crate) const fn hal400_runs(&self) -> Option<[BoRun; 3]> {
+        let Some(pool) = self.hal400 else {
+            return None;
+        };
+        let dir_bytes = pool.dir_pages() * cmd::HAL400_POOL_PAGE;
+        Some([
+            BoRun {
+                bo_off: 0,
+                gva_off: 0,
+                n: pool.dir_pages(),
+                blk: cmd::HAL400_POOL_PAGE,
+                stride: pool.stride,
+            },
+            BoRun {
+                bo_off: dir_bytes,
+                gva_off: cmd::HAL400_POOL_LIST_OFF,
+                n: 1,
+                blk: cmd::HAL400_POOL_PAGE,
+                stride: cmd::HAL400_POOL_PAGE as u64,
+            },
+            BoRun {
+                bo_off: self.table_bytes,
+                gva_off: cmd::HAL400_POOL_BLOCKS_OFF,
+                n: self.blocks,
+                blk: self.blk_bytes,
+                stride: cmd::HAL400_POOL_BLOCK_STRIDE,
+            },
+        ])
+    }
+
+    /// HAL400: where the block list starts in the BO, after the directory's pages.
+    const fn hal400_list_off(pool: &cmd::Hal400Pool) -> usize {
+        pool.dir_pages() * cmd::HAL400_POOL_PAGE
     }
 
     #[inline]
@@ -1593,6 +1766,17 @@ impl SksmPoolLayout {
         if self.blocks == 0 {
             return [(0, 0); 2];
         }
+        /* HAL400: the block list's words; a fresh directory is zero (stock
+         * `prepare_compute_backing`, g18/buffer/pool.rs:425-433). */
+        if let Some(pool) = self.hal400 {
+            return [
+                (
+                    Self::hal400_list_off(&pool),
+                    (self.blocks * 4).next_multiple_of(8),
+                ),
+                (0, 0),
+            ];
+        }
         if self.is_m5 {
             let pages_per_blk = self.blk_bytes / 0x1000;
             let freelist = if self.common26 {
@@ -1618,6 +1802,23 @@ impl SksmPoolLayout {
 
     /// Qword `q` of the pool's tables as a fresh pool has them (`encode_tables`).
     pub(crate) fn table_qword(&self, q: usize) -> u64 {
+        if let Some(pool) = self.hal400 {
+            let list_q = Self::hal400_list_off(&pool) / 8;
+            let entry = |blk: usize| {
+                if blk < self.blocks {
+                    u64::from(cmd::Hal400Pool::block_entry(cmd::Hal400Pool::block_va(
+                        self.gva, blk,
+                    )))
+                } else {
+                    0
+                }
+            };
+            if q >= list_q && (q - list_q) * 2 < self.blocks {
+                let blk = (q - list_q) * 2;
+                return entry(blk) | (entry(blk + 1) << 32);
+            }
+            return 0;
+        }
         let blocks_gva = self.gva + self.table_bytes as u64;
         let bva = |blk: usize| blocks_gva + (blk as u64) * (self.blk_bytes as u64);
         if self.is_m5 {
@@ -1657,7 +1858,16 @@ impl SksmPoolLayout {
         let buf = &mut buf[..self.table_bytes];
         buf.fill(0);
         let blocks_gva = self.gva + self.table_bytes as u64;
-        if self.is_m5 {
+        if let Some(pool) = self.hal400 {
+            /* The block list's word for each block; the directory stays zero. */
+            for blk in 0..self.blocks {
+                put_u32(
+                    buf,
+                    Self::hal400_list_off(&pool) + blk * 4,
+                    cmd::Hal400Pool::block_entry(cmd::Hal400Pool::block_va(self.gva, blk)),
+                );
+            }
+        } else if self.is_m5 {
             /* Per-page directory, then the freelist page of packed 8-byte raw block VAs. */
             let dir_bytes = self.m5_dir_bytes();
             let pages_per_blk = self.blk_bytes / 0x1000;
@@ -1771,8 +1981,43 @@ impl SksmPoolLayout {
         }
     }
 
+    /// HAL400: the firmware state and UMA descriptor of this pool in UMA slot `slot`, its
+    /// retirement counter at `counter_va` (`cmd::Hal400Pool::encode_state`, `descriptor`).
+    pub(crate) fn encode_hal400(
+        &self,
+        slot: u32,
+        counter_va: u64,
+    ) -> Option<([u8; cmd::HAL400_POOL_STATE_BYTES], [u64; 16])> {
+        let pool = self.hal400?;
+        let mut state = [0u8; cmd::HAL400_POOL_STATE_BYTES];
+        pool.encode_state(&mut state, self.gva, slot, counter_va);
+        let words = pool.descriptor(&state);
+        Some((state, words))
+    }
+
     /// Encode the pool's FreeList control/state and install it in firmware slot `fl_slot`.
+    /// HAL400: the pool's firmware state goes in `fl_ctrl`, naming its retirement counter, the
+    /// first word of `fl_state`, zeroed, and the UMA slot `fl_slot`; then its descriptor goes in
+    /// that slot of the UMA table, as stock's pool has them on its first use, in stock's order
+    /// (`prepare_binding`, `write_hardware_descriptor`, g18/buffer/pool.rs:512-557, 598-674).
     fn install(&self, fw: &Firmware, fl_slot: u32, fl_ctrl: &FwObj, fl_state: &FwObj) {
+        if let Some((state, words)) = self.encode_hal400(fl_slot, fl_state.gpu_va) {
+            // SAFETY: `fl_ctrl` & `fl_state` are 16 KiB coherent DMA pages.
+            unsafe {
+                core::ptr::write_bytes(fl_state.cpu, 0, 0x40);
+                let cs = core::slice::from_raw_parts_mut(fl_ctrl.cpu, 0x100);
+                cs.fill(0);
+                cs[..cmd::HAL400_POOL_STATE_BYTES].copy_from_slice(&state);
+            }
+            fl_state.clean_range(0, 0x40);
+            fl_ctrl.clean_range(0, 0x100);
+            let mut row = [0u8; cmd::HAL400_UMA_DESCRIPTOR_BYTES];
+            for (i, &word) in words.iter().enumerate() {
+                put_u64(&mut row, i * 8, word);
+            }
+            fw.sksm_install_page_pool_m5(fl_slot, &row);
+            return;
+        }
         if self.is_m5 {
             let mut row = [0u8; 0x40];
             // SAFETY: `fl_ctrl` & `fl_state` are 16 KiB coherent DMA pages.
@@ -1810,7 +2055,15 @@ impl SksmPoolLayout {
     /// same page-pool row (stock `ComputePool::initialize_control` and `install_compute_pool`),
     /// keeping the control's firmware-completed counter (`pool::COMPLETED`, +0x74) and the
     /// free-list state, as stock `write_pages` does when a compute pool's backing changes.
+    /// HAL400: the pool goes back in fresh, as `install` puts it in: stock loads a pool's
+    /// descriptor once, and a pool that takes another's place at the next generation starts from
+    /// a fresh state and retirement counter (`prepare_binding`, `replace_hardware_descriptor`,
+    /// g18/buffer/pool.rs:512-596).
     fn reinstall_m5(&self, fw: &Firmware, fl_slot: u32, fl_ctrl: &FwObj, fl_state: &FwObj) {
+        if self.hal400.is_some() {
+            self.install(fw, fl_slot, fl_ctrl, fl_state);
+            return;
+        }
         let mut completed = [0u8; 8];
         let at = self.completed_offset();
         // SAFETY: `fl_ctrl` is a 16 KiB coherent DMA page; `at + 8` is inside its first 0x100.
@@ -1831,6 +2084,10 @@ impl SksmPoolLayout {
         fl_state: &FwObj,
         completed: [u8; 8],
     ) {
+        if self.hal400.is_some() {
+            self.install(fw, fl_slot, fl_ctrl, fl_state);
+            return;
+        }
         let mut row = [0u8; 0x40];
         // SAFETY: `fl_ctrl` is a 16 KiB coherent DMA page; only its first 0x100 bytes are used.
         unsafe {
@@ -1899,7 +2156,6 @@ pub(crate) struct SksmComputeGraph {
     fl_state: FwObj,
     /// The USC pool, `None` once the idle shrink freed it.
     bulk: Option<SksmComputeBulk>,
-    pool_gva: u64,
     pool_bytes: usize,
     /// M5: the pool a plan grew the queue to, in place of the default pool above.
     grown_pool: Option<GrownPool>,
@@ -2551,7 +2807,7 @@ unsafe fn seed_sksm_ctx_state_wc(ctx_cpu: *mut u8, ctx_gpu_va: u64) {
 impl SksmComputeGraph {
     #[inline]
     fn layout(&self) -> SksmComputeLayout {
-        SksmComputeLayout::new(self.is_m5, self.qid)
+        SksmComputeLayout::new(self.is_m5, self.qid).with_hal400(self.hal400)
     }
 
     /// Every client-VM range this graph maps (from `SKSM_COMPUTE_MAPS`).
@@ -2567,11 +2823,13 @@ impl SksmComputeGraph {
             CompObj::Preempt => MapPages::Pages(&self.preempt.pages),
             CompObj::Usage => MapPages::Pages(&self.usage.pages),
             CompObj::Operand => MapPages::Pages(&self.operand.pages),
-            CompObj::Pool => MapPages::Bo(
-                &self.bulk.as_ref().ok_or(EINVAL)?.pool_bo,
-                0,
-                self.pool_bytes,
-            ),
+            CompObj::Pool => {
+                let bo = &self.bulk.as_ref().ok_or(EINVAL)?.pool_bo;
+                match self.layout().pool().hal400_runs() {
+                    Some(runs) => MapPages::Runs(bo, runs),
+                    None => MapPages::Bo(bo, 0, self.pool_bytes),
+                }
+            }
         })
     }
 
@@ -2678,7 +2936,7 @@ impl SksmComputeGraph {
     /// Fails without changing ownership if a BO cannot be mapped for the scrub.
     fn scrub_client_pages(&self) -> Result {
         let pool_bo = &self.bulk.as_ref().ok_or(EINVAL)?.pool_bo;
-        let pool = SksmPoolLayout::new(self.is_m5, false, self.pool_gva);
+        let pool = self.layout().pool();
         scrub_bo_range(
             pool_bo,
             pool.table_bytes,
@@ -2870,14 +3128,13 @@ impl SksmComputeGraph {
         let hal400 = spec.is_hal400();
         let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
         /* Every address and size below comes from the layout `SKSM_COMPUTE_MAPS` is walked with. */
-        let lay = SksmComputeLayout::new(is_m5, qid);
+        let lay = SksmComputeLayout::new(is_m5, qid).with_hal400(hal400);
         let (kick_gva, kick_bytes) = lay.range(CompObj::KickRing);
         let (desc_gva, desc_bytes) = lay.range(CompObj::Descriptors);
         let (preempt_gva, preempt_bytes) = lay.range(CompObj::Preempt);
         let (usage_gva, usage_bytes) = lay.range(CompObj::Usage);
         let (operand_gva, operand_bytes) = lay.range(CompObj::Operand);
         let pool = lay.pool();
-        let pool_gva = pool.gva;
 
         /* Phase 1: allocate and seed every backing object, the bulk (charged first) then the
          * retained set. Objects allocated with a lower-table alias remove that alias themselves
@@ -3004,11 +3261,13 @@ impl SksmComputeGraph {
             fl_ctrl,
             fl_state,
             bulk: Some(bulk),
-            pool_gva,
             pool_bytes: pool.total,
             grown_pool: None,
             fl_slot,
-            fl_gen: 1,
+            /* A HAL400 pool's first binding is generation 0, as stock's (`prepare_binding`,
+             * `load_hardware_descriptor`, g18/buffer/pool.rs:556, 573): its configurations name
+             * it (+0x3e) and its release record carries it. */
+            fl_gen: u64::from(!hal400),
             item_prod: 0,
             desc_slots,
             rec_item_end: [None; SKSM_COMP_REC_SLOTS],
@@ -3165,6 +3424,10 @@ impl SksmComputeGraph {
     ) -> Result {
         if !self.is_m5 || self.mapped_vm_id != vm.id {
             return Err(EINVAL);
+        }
+        /* A HAL400 pool does not grow (`SksmPoolLayout::hal400_compute`). */
+        if self.hal400 {
+            return Err(EOPNOTSUPP);
         }
         if self.pool_blocks() >= geometry.blocks {
             return Ok(());

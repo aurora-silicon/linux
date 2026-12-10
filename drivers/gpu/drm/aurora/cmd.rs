@@ -1171,6 +1171,176 @@ pub(crate) fn encode_sksm_page_pool_m5(
     put_u64(row, 0x38, blocks as u64);
 }
 
+/// Bytes of a HAL400 pool's firmware state (stock `G18_POOL_STATE_BYTES`, g18/fw/uma.rs:14).
+pub(crate) const HAL400_POOL_STATE_BYTES: usize = 0xa0;
+/// Bytes of a HAL400 pool's UMA descriptor, one slot of the UMA table: sixteen words (stock
+/// `G18_UMA_DESCRIPTOR_BYTES`, g18/fw/uma.rs:13).
+pub(crate) const HAL400_UMA_DESCRIPTOR_BYTES: usize = 0x80;
+/// A HAL400 compute pool's backing: four blocks of 2 MiB (stock `new_application_compute`,
+/// g18/buffer/pool.rs:98-107).
+pub(crate) const HAL400_POOL_BLOCKS: usize = 4;
+pub(crate) const HAL400_POOL_BLOCK_BYTES: usize = 0x20_0000;
+/// Where a HAL400 pool's block list and blocks sit from its directory, and the blocks' stride, a
+/// block and then a 1 MiB hole (stock `DIRECTORY_BASE`, `BLOCK_LIST_BASE`, `BLOCK_DATA_BASE` and
+/// the block stride of a pool with a low bias, g18/buffer/pool.rs:30-33, 307).
+pub(crate) const HAL400_POOL_LIST_OFF: u64 = 0x200_0000;
+pub(crate) const HAL400_POOL_BLOCKS_OFF: u64 = 0x300_0000;
+pub(crate) const HAL400_POOL_BLOCK_STRIDE: u64 = 0x30_0000;
+/// The page of a HAL400 pool's directory and block list (stock page shift 14).
+pub(crate) const HAL400_POOL_PAGE: usize = 0x4000;
+/// Bytes of a HAL400 GPU's UMA table: 256 descriptors, as the 26A428 firmware asks for (stock
+/// `UMA_TABLE_SIZE`, g18/initdata/mod.rs:72-74, 301; the slots `UMA_TABLE_SLOTS`,
+/// g18/buffer/pool.rs:41-42). The other SKSM GPUs' page-pool table is one page.
+pub(crate) const HAL400_UMA_TABLE_BYTES: usize = 0x8000;
+/// The pool's address inventory, 2 GiB (stock `new_layout`, g18/buffer/pool.rs:182).
+const HAL400_POOL_MAX_BYTES: u64 = 0x8000_0000;
+/// The chunk counters of a HAL400 compute pool's backing, in their original order (stock
+/// `new_application_compute`, g18/buffer/pool.rs:103-104).
+const HAL400_POOL_CHUNK_COUNTERS: [u32; 2] = [0, 260];
+
+/// A HAL400 (M6) USC pool in stock g18's UMA form (g18/fw/uma.rs, g18/buffer/pool.rs), over
+/// `clusters` clusters of `width` USCs each, all enabled. Its directory gives each USC `stride`
+/// bytes from one KiB before its first page ends; only the page at each USC's stride and the
+/// final page are backed, the rest of its reservation is left unmapped (stock
+/// `g18_uma_geometry` with 1 KiB chunks and page-aligned directories, `g18_uma_sparse_directory`,
+/// g18/fw/uma.rs:86-176). The block list holds a word per block, and the blocks follow it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Hal400Pool {
+    pub(crate) clusters: u32,
+    pub(crate) width: u32,
+    /// Directory bytes of each USC.
+    pub(crate) stride: u64,
+}
+
+impl Hal400Pool {
+    pub(crate) const fn new(clusters: u32, width: u32) -> Self {
+        let uscs = clusters * width;
+        let units = (HAL400_POOL_MAX_BYTES >> 16) as u32;
+        let per_usc = units.div_ceil(if uscs == 0 { 1 } else { uscs });
+        let page = HAL400_POOL_PAGE as u64;
+        Self {
+            clusters,
+            width,
+            stride: (per_usc as u64 * 512).next_multiple_of(page),
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn uscs(&self) -> u32 {
+        self.clusters * self.width
+    }
+
+    /// The directory's backed pages: one at each USC's stride and the final one.
+    #[inline]
+    pub(crate) const fn dir_pages(&self) -> usize {
+        self.uscs() as usize + 1
+    }
+
+    /// Bytes of GPU VA the directory reserves.
+    #[inline]
+    pub(crate) const fn dir_reservation(&self) -> u64 {
+        self.stride * self.uscs() as u64 + HAL400_POOL_PAGE as u64
+    }
+
+    /// Bytes of GPU VA the pool spans: from its directory to its last block's end.
+    #[inline]
+    pub(crate) const fn span(&self) -> u64 {
+        HAL400_POOL_BLOCKS_OFF
+            + (HAL400_POOL_BLOCKS as u64 - 1) * HAL400_POOL_BLOCK_STRIDE
+            + HAL400_POOL_BLOCK_BYTES as u64
+    }
+
+    /// GPU VA of block `block` of the pool at `gva`.
+    #[inline]
+    pub(crate) const fn block_va(gva: u64, block: usize) -> u64 {
+        gva + HAL400_POOL_BLOCKS_OFF + block as u64 * HAL400_POOL_BLOCK_STRIDE
+    }
+
+    /// The block list's word for the block at `block_va`: its MiB (stock `g18_uma_block_entry`
+    /// with no metadata, g18/fw/uma.rs:275-281).
+    #[inline]
+    pub(crate) const fn block_entry(block_va: u64) -> u32 {
+        (block_va >> 20) as u32
+    }
+
+    /// The descriptors' four device words: each cluster's cores in a 16-bit lane (stock
+    /// `j873_sma_device_words` and `pack_g18_sma_masks`, g18/initdata/mod.rs:124-145,
+    /// g18/fw/uma.rs:183-200).
+    pub(crate) const fn device_words(&self) -> [u64; 4] {
+        let mut words = [0u64; 4];
+        let lane = if self.width >= 16 {
+            0xffff
+        } else {
+            (1u64 << self.width) - 1
+        };
+        let mut cluster = 0;
+        while cluster < self.clusters && cluster < 16 {
+            words[(cluster / 4) as usize] |= lane << ((cluster % 4) * 16);
+            cluster += 1;
+        }
+        words
+    }
+
+    /// Encode the firmware state (`HAL400_POOL_STATE_BYTES`) of the pool at `gva` as stock's
+    /// compute pool has it once its descriptor is loaded in UMA slot `slot` (`prepare_binding`
+    /// and `write_hardware_descriptor`, g18/buffer/pool.rs:512-557, 655-659;
+    /// `encode_g18_pool_state`, g18/fw/uma.rs:40-67): statistics ID 1, grow engine and priority
+    /// 2, the directory from one KiB before its first page ends, the chunk counters, the block
+    /// list and its four populated blocks of 32 64 KiB units, SMA mode 0, the retirement counter
+    /// at `counter_va` (zero), compute, and policy 1.
+    pub(crate) fn encode_state(&self, out: &mut [u8], gva: u64, slot: u32, counter_va: u64) {
+        out[..HAL400_POOL_STATE_BYTES].fill(0);
+        put_u64(out, 0x00, 1);
+        put_u32(out, 0x08, slot);
+        put_u32(out, 0x0c, 2);
+        put_u32(out, 0x10, 2);
+        put_u64(out, 0x14, gva + HAL400_POOL_PAGE as u64 - 0x400);
+        put_u64(out, 0x1c, self.stride);
+        put_u32(out, 0x44, HAL400_POOL_CHUNK_COUNTERS[1]);
+        put_u32(out, 0x48, HAL400_POOL_CHUNK_COUNTERS[0]);
+        put_u64(out, 0x4c, gva + HAL400_POOL_LIST_OFF);
+        put_u32(out, 0x54, HAL400_POOL_BLOCKS as u32);
+        put_u32(out, 0x58, (HAL400_POOL_BLOCK_BYTES >> 16) as u32);
+        put_u64(out, 0x88, counter_va);
+        put_u32(out, 0x98, 1);
+        put_u32(out, 0x9c, 1);
+    }
+
+    /// The UMA descriptor of a pool whose firmware state is `state` (stock
+    /// `pack_g18_uma_descriptor`, g18/fw/uma.rs:214-241).
+    pub(crate) fn descriptor(&self, state: &[u8; HAL400_POOL_STATE_BYTES]) -> [u64; 16] {
+        let r64 = |off: usize| {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&state[off..off + 8]);
+            u64::from_le_bytes(b)
+        };
+        let r32 = |off: usize| {
+            let mut b = [0u8; 4];
+            b.copy_from_slice(&state[off..off + 4]);
+            u32::from_le_bytes(b)
+        };
+        let device = self.device_words();
+        [
+            ((r64(0x1c) << 40) & 0xfffc_0000_0000_0000) | (r64(0x14) >> 10),
+            r64(0x24),
+            r64(0x2c),
+            device[0],
+            device[1],
+            device[2],
+            device[3],
+            r64(0x34) << 7,
+            r64(0x3c) << 7,
+            r64(0x44),
+            (u64::from(r32(0x58)) << 44) | (r64(0x4c) >> 6),
+            u64::from(r32(0x54)),
+            r64(0x5c),
+            r64(0x64),
+            r64(0x6c),
+            r64(0x74),
+        ]
+    }
+}
+
 /// Encode Classic 27.2 (26B123 G16G & G15S) Compute work image (`0x1000`+ B)
 /// and `0x300`-byte microsequence (mirrored at `w[0x900..0xc00]` and written
 /// to `seq_out` when provided).

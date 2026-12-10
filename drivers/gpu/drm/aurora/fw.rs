@@ -2667,9 +2667,9 @@ impl Firmware {
         let pb_desc = self
             .pool
             .alloc_raw_wc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true)?;
-        let page_pool_desc = self
-            .pool
-            .alloc_raw_wc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true)?;
+        let page_pool_desc =
+            self.pool
+                .alloc_raw_wc(self.page_pool_bytes(), PTE_GPU_FW_SHARED_RW, true)?;
         let comp_ring0 = self.pool.alloc(
             if self.spec.is_m5_family() {
                 0xa0000
@@ -5173,6 +5173,16 @@ impl Firmware {
         let _ = self.sksm_compute_active.swap(true, Ordering::AcqRel);
     }
 
+    /// Bytes of the page-pool (UMA) table: one page, or a HAL400 GPU's 256 UMA descriptors
+    /// (`crate::cmd::HAL400_UMA_TABLE_BYTES`).
+    const fn page_pool_bytes(&self) -> usize {
+        if self.spec.is_hal400() {
+            crate::cmd::HAL400_UMA_TABLE_BYTES
+        } else {
+            PAGE_SIZE
+        }
+    }
+
     /// Install a G17P compute `PagePoolDescriptor` at `slot` (0x20-byte stride).
     pub(crate) fn sksm_install_page_pool_g17p(&self, slot: u32, page_list_gva: u64, blocks: usize) {
         let pp_cpu = self.sksm_pp_cpu.load(Ordering::Acquire) as usize as *mut u8;
@@ -5195,20 +5205,22 @@ impl Firmware {
     }
 
     /// Install an M5 compute or render `PagePoolDescriptor` row (`cmd::encode_sksm_page_pool_m5`)
-    /// at `slot`, the row's length apart: 0x40 bytes, or 0x20 in the common 26A428 interface's
-    /// G17P form.
+    /// at `slot`, the row's length apart: 0x40 bytes, 0x20 in the common 26A428 interface's
+    /// G17P form, or a HAL400 UMA descriptor's 0x80 (`cmd::Hal400Pool::descriptor`).
     pub(crate) fn sksm_install_page_pool_m5(&self, slot: u32, row: &[u8]) {
         let pp_cpu = self.sksm_pp_cpu.load(Ordering::Acquire) as usize as *mut u8;
         let off = (slot as usize) * row.len();
-        if pp_cpu.is_null() || off + row.len() > PAGE_SIZE {
+        if pp_cpu.is_null() || off + row.len() > self.page_pool_bytes() {
             return;
         }
-        // SAFETY: `off + row.len() <= PAGE_SIZE` inside `page_pool_desc`.
+        // SAFETY: `off + row.len() <= page_pool_bytes()` inside `page_pool_desc`.
         unsafe {
             core::ptr::copy_nonoverlapping(row.as_ptr(), pp_cpu.add(off), row.len());
         }
-        // SAFETY: aligned cache clean.
-        unsafe { shim::clean_range(pp_cpu.add(off & !63), 64) };
+        /* The cache lines the row lies in: one for a row of 0x40 bytes or less. */
+        let lines = (off + row.len()).next_multiple_of(64) - (off & !63);
+        // SAFETY: aligned cache clean of the lines inside `page_pool_desc` the row covers.
+        unsafe { shim::clean_range(pp_cpu.add(off & !63), lines) };
         shim::dsb_sy();
     }
 
@@ -6097,8 +6109,11 @@ impl Firmware {
     /// Release an SKSM FreeList (`buffer_slot`, `generation`) via DevCtl `FreeListRelease (0x2e)`
     /// before detaching a queue from its VM/ASID so firmware never retains a stale `(asid, fl_slot)`
     /// binding across ASID reuse or recovery. Does NOT increment `POWER_ASSERT_TALLY`.
+    /// A HAL400 pool's first generation is 0, as stock's (`G18UmaPoolBinding`,
+    /// g18/buffer/pool.rs:556, 573), and native releases generation 0 too (the release record
+    /// with sequence zero, g18/fw/initdata.rs:715-719); elsewhere 0 names no registration.
     pub(crate) fn sksm_release_freelist(&self, fl_gen: u64, fl_slot: u32) -> bool {
-        if !self.is_healthy() || fl_gen == 0 {
+        if !self.is_healthy() || (fl_gen == 0 && !self.spec.is_hal400()) {
             return false;
         }
         let rtk = self.rtk_pri.load(Ordering::Acquire) as *mut bindings::apple_rtkit;

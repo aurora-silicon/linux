@@ -857,6 +857,13 @@ const fn low_aliases(base: u64) -> LowAliases {
     }
 }
 
+/* A HAL400 GPU's UMA table, 256 descriptors, ends where the completion rings' aliases start, as
+ * stock lays the J873's out (g18/initdata/mod.rs:85-90). */
+const _: () = {
+    let low = low_aliases(0);
+    assert!(low.page_pool + crate::cmd::HAL400_UMA_TABLE_BYTES as u64 <= low.completions);
+};
+
 /// Whether an M5 HAL300 firmware profile uses the 27.2+ (26B123) InitData layout
 /// (larger power policy 0x126b0 -> 0x12728 and status config 0x780 -> 0x790).
 #[inline]
