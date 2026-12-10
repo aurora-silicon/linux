@@ -4799,7 +4799,8 @@ mod tests {
     /// the J700 integ-4p8 row's running render (gen 3, tiler 7093672330, fragment end unwritten)
     /// and `test_g17p_restart_marks`'s finished one. Compute words: stock's own retirement cases
     /// (g17/queue/compute/retirement.rs:547-680: `[10, 20]` ran, `[5, 5]` a zero-duration record),
-    /// and a one-tick cancellation record, which stock's `CANCELLED_TICKS` names.
+    /// and a one-tick cancellation record, which stock's `CANCELLED_TICKS` names and never
+    /// publishes again.
     #[test]
     fn test_g17p_restart_group() {
         use fence::{restart_group as group, ReplayGroup as G, RestartRecord as R};
@@ -4840,11 +4841,14 @@ mod tests {
                 ..G::default()
             }
         );
-        /* Compute: words that start and end together, or a tick apart, never ran. */
+        /* Compute: words that start and end together never ran and run again. A record a tick
+         * long, the restart's cancellation of a command firmware was running, did not run to its
+         * end but may have started: it is dropped, never published again (stock publishes a
+         * compute command again only on equal words, g17/queue/compute.rs:1622-1633). */
         assert_eq!(group(R::Compute([10, 20]), true, true, false, 0), ran);
         assert_eq!(group(R::Compute([5, 5]), true, true, false, 0), abandoned);
         assert_eq!(group(R::Compute([0, 0]), true, true, false, 0), abandoned);
-        assert_eq!(group(R::Compute([5, 6]), true, true, false, 0), abandoned);
+        assert_eq!(group(R::Compute([5, 6]), true, true, false, 0), lost);
         assert_eq!(group(R::Compute([10, 0]), true, true, false, 0), lost);
         assert_eq!(group(R::None, true, true, false, 0), lost);
         /* Published again as often as it may be: replaying the set fails it instead. */

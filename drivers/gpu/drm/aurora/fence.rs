@@ -603,7 +603,7 @@ pub(crate) enum RestartRecord {
 pub(crate) const MAX_REPLAYS: u8 = 3;
 
 /// Ticks a G17P compute record of a command a restart cancelled spans at most: stock reads one
-/// that ends no later as unexecuted (`CANCELLED_TICKS` and `unexecuted`,
+/// that ends no later as unexecuted, but publishes again only one whose words are equal (`CANCELLED_TICKS` and `unexecuted`,
 /// g17/queue/compute/retirement.rs:150-162).
 const CANCELLED_TICKS: u64 = 1;
 
@@ -633,10 +633,17 @@ pub(crate) fn restart_group(
     }
     let (ran, untouched) = match record {
         RestartRecord::Render([start, end]) => (start != 0 && end != 0, start == 0 && end == 0),
+        /* A record a tick long is the restart's cancellation record of a command firmware was
+         * running: it never ran to its end, but it may have started, so it is dropped and never
+         * published again. Only words equal to each other prove the command never started;
+         * stock publishes a compute command again only then (`replay_witness_words`,
+         * g17/queue/compute.rs:1622-1633, g17/completion.rs:777-781), and fails the rest of what
+         * a recovery dropped with ENODATA, its VM spared (`unexecuted`, `classify_unexecuted`,
+         * g17/queue/compute/retirement.rs:150-162, g17/queue/compute.rs:1529-1559). */
         RestartRecord::Compute([start, end]) => {
             let unexecuted =
                 start == end || (start != 0 && end >= start && end - start <= CANCELLED_TICKS);
-            (!unexecuted && start != 0 && end > start, unexecuted)
+            (!unexecuted && start != 0 && end > start, start == end)
         }
         RestartRecord::None => (false, false),
     };
@@ -674,6 +681,8 @@ pub(crate) struct SetMember {
     pub(crate) kept_compute: bool,
     /// Its queue let it retire as before (`release_kept`); it is about to.
     pub(crate) released: bool,
+    /// A G17P compute command's `[start, end]` words when the set was taken, for the log.
+    pub(crate) words: Option<[u64; 2]>,
 }
 
 /// A command a restart dropped, taken from its slot to be published again (`take_set`).
@@ -1408,9 +1417,14 @@ impl StampSlot {
                 _ => RestartRecord::None,
             };
             let kept = e.unstarted_at_restart && !e.released;
+            let words = match record {
+                RestartRecord::Compute(w) => Some(w),
+                _ => None,
+            };
             let member = SetMember {
                 published: e.published,
                 stamp: e.stamp_value,
+                words,
                 group: consumed(
                     restart_group(record, covered, kept, e.failed.is_some(), e.replays),
                     e.firmware_consumer,

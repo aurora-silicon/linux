@@ -10662,6 +10662,8 @@ impl Queue {
         }
         let seen = g.replay_seen.get_mut(engine)?;
         let decision = fence::decide_replay(set().map(|m| m.group));
+        /* The oldest compute command's record, for the log. */
+        let words = set().find_map(|m| m.words);
         match decision {
             ReplayDecision::Wait => {
                 *seen = 0;
@@ -10736,6 +10738,7 @@ impl Queue {
                 what,
                 how,
                 list.as_str(),
+                words,
             );
             return None;
         }
@@ -10777,8 +10780,15 @@ impl Queue {
             self.finish_deferred_in(&g, d, Some(ENODATA));
         }
         drop(g);
-        self.fw
-            .note_restart_replay(self.qid, self.vm.asid(), n, what, "are published again", "");
+        self.fw.note_restart_replay(
+            self.qid,
+            self.vm.asid(),
+            n,
+            what,
+            "are published again",
+            "",
+            words,
+        );
         None
     }
 

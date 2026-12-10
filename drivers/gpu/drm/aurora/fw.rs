@@ -6891,9 +6891,58 @@ impl Firmware {
         }
     }
 
+    /// G17P HAL200: log the firmware's recovery table (`PrimaryStatusB::recovery_info`,
+    /// `priv_cluster + 0x340 + 0x40b8`, 256 records of `{flags, stamp}`), read while firmware sits
+    /// in phase 3, as stock logs it at every recovery (`read_entries`, g17/recovery.rs:486-520;
+    /// `entry`, g17/initdata.rs:2122-2142): the walk ends at the first record without VALID (bit
+    /// 0); bits 1 and 2 are GUILTY and CANCELLED, bits 4-10 the queue.
+    fn log_g17p_recovery_table(&self, priv_cpu: *mut u8, gen: u64) {
+        const TABLE_OFF: usize = 0x340 + 0x40b8;
+        const RECORDS: usize = 256;
+        const SHOWN: usize = 16;
+        if priv_cpu.is_null() || self.raw_dev.is_null() {
+            return;
+        }
+        // SAFETY: `priv_cluster` covers the status block, the table included, while firmware runs.
+        let table = unsafe { priv_cpu.add(TABLE_OFF) };
+        shim::flush_inval_range(table, RECORDS * 8);
+        // SAFETY: `raw_dev` is live for `Firmware` lifetime.
+        let dev: &kernel::device::Device =
+            unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+        let mut listed = 0usize;
+        for i in 0..RECORDS {
+            // SAFETY: record `i < RECORDS` lies within the table.
+            let (flags, stamp) = unsafe {
+                let rec = table.add(i * 8).cast::<u32>();
+                (
+                    u32::from_le(core::ptr::read_volatile(rec)),
+                    u32::from_le(core::ptr::read_volatile(rec.add(1))),
+                )
+            };
+            if flags & 1 == 0 {
+                break;
+            }
+            if listed < SHOWN {
+                dev_warn!(
+                    dev,
+                    "G17P recovery gen {} table record {}: queue {} stamp {:#x} flags {:#x}\n",
+                    gen,
+                    i,
+                    (flags >> 4) & 0x7f,
+                    stamp,
+                    flags,
+                );
+            }
+            listed += 1;
+        }
+        dev_warn!(dev, "G17P recovery gen {} table: {} records\n", gen, listed);
+    }
+
     /// G17P: what queue `qid` (of ASID `asid`) did with `n` commands of its `engine` (compute or
     /// render) a restart dropped unexecuted (`Queue::settle_engine`), `what` saying it, with the
-    /// set's `members` when it failed (`queue::RestartList`).
+    /// set's `members` when it failed (`queue::RestartList`); `words`, the first compute
+    /// command's record.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn note_restart_replay(
         &self,
         qid: u32,
@@ -6902,6 +6951,7 @@ impl Firmware {
         engine: &str,
         what: &str,
         members: &str,
+        words: Option<[u64; 2]>,
     ) {
         if self.raw_dev.is_null() {
             return;
@@ -6910,17 +6960,32 @@ impl Firmware {
         let dev: &kernel::device::Device =
             unsafe { kernel::device::Device::from_raw(self.raw_dev) };
         let sep = if members.is_empty() { "" } else { ":" };
-        dev_warn!(
-            dev,
-            "G17P queue {} (asid {}): {} {} commands a GPU restart dropped unexecuted {}{}{}\n",
-            qid,
-            asid,
-            n,
-            engine,
-            what,
-            sep,
-            members,
-        );
+        match words {
+            Some([start, end]) => dev_warn!(
+                dev,
+                "G17P queue {} (asid {}): {} {} commands a GPU restart dropped unexecuted {} (first compute record [{}, {}]){}{}\n",
+                qid,
+                asid,
+                n,
+                engine,
+                what,
+                start,
+                end,
+                sep,
+                members,
+            ),
+            None => dev_warn!(
+                dev,
+                "G17P queue {} (asid {}): {} {} commands a GPU restart dropped unexecuted {}{}{}\n",
+                qid,
+                asid,
+                n,
+                engine,
+                what,
+                sep,
+                members,
+            ),
+        }
     }
 
     /// G17P: queue `qid` (of ASID `asid`) was closed for its open client after `reset` host
@@ -7289,6 +7354,12 @@ impl Firmware {
 
                 let recovered = cur == 3;
                 if recovered {
+                    /* G17P: the firmware's recovery table, read in phase 3 as stock reads and
+                     * logs it (`read_entries`, g17/recovery.rs:386-397, 486-520): the commands in
+                     * flight when firmware stopped, by queue and completion stamp. */
+                    if !is_classic && !is_m5 {
+                        self.log_g17p_recovery_table(priv_cpu, fw_gen);
+                    }
                     /* Step 3: Resume firmware (`phase = 0`) and publish new reset generation. */
                     write_phase(0);
                     let r = self.reset_gen.fetch_add(1, Ordering::AcqRel) + 1;
