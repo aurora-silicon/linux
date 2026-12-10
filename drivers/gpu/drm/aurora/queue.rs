@@ -6900,6 +6900,11 @@ impl Queue {
                                 resources::RENDER_DEFAULT_STAGES
                             },
                             g17d,
+                            mesh_class: if cmd.has_resources {
+                                cmd.render_plan.mesh_class
+                            } else {
+                                resources::MESH_CLASS_NONE
+                            },
                         };
 
                         // SAFETY: `desc_off + 0x8000 <= descriptors.size`.

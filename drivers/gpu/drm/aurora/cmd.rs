@@ -2560,6 +2560,21 @@ pub(crate) struct SksmRenderArgs<'a> {
     pub(crate) stages: [crate::resources::StagePlan; 2],
     /// M5: the board takes the G17D host encodings (`M5Board::g17d_forms`).
     pub(crate) g17d: bool,
+    /// M5: the render's mesh class (`resources::MESH_CLASS_*`), from its version-2 program list.
+    pub(crate) mesh_class: u8,
+}
+
+/// The usage hint of an M5 tiling command, by the render's mesh class: an ordinary render, one
+/// with a mesh stage, one with an API task stage (stock `mesh_class_usage_hint`,
+/// g17/fw/m5/render.rs:401-413). It fills the seven bytes of the TA tail's descriptor value
+/// after its first, the descriptor byte, which is 0 here (stock `tiling_descriptor_value`,
+/// render_tail.rs:31-42).
+pub(crate) const fn m5_tiling_usage_hint(mesh_class: u8) -> u64 {
+    match mesh_class {
+        crate::resources::MESH_CLASS_NONE => 0xc0c0,
+        crate::resources::MESH_CLASS_MESH => 0x1_0ac0,
+        _ => 0x1_2b40,
+    }
 }
 
 /// A stage's thread-context control word (`0x0a5a1` tiling, `0x0a5a9` fragment): its cap above
@@ -3402,7 +3417,7 @@ pub(crate) fn encode_sksm_render_m5(
     put_u64(ta, 0x906, a.timestamp_va + 8);
     put_u64(ta, 0x92e, a.fl_ctrl_va);
     ta[0x936] = 1;
-    put_u64(ta, 0x937, 0x00c0_c000u64); /* tiling_descriptor_value(0, 0xc0c0) */
+    put_u64(ta, 0x937, m5_tiling_usage_hint(a.mesh_class) << 8);
     put_u64(ta, 0x93f, a.ta_usage_fw_va);
     put_u64(ta, 0x947, ctx_token);
 

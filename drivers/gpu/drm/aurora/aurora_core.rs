@@ -1274,7 +1274,23 @@ mod tests {
                 fs_ids: 0x5_0000_0006,
                 stages: resources::RENDER_DEFAULT_STAGES,
                 g17d: false,
+                mesh_class: resources::MESH_CLASS_NONE,
             };
+            cmd::encode_sksm_render_m5(&mut ta, &mut fs, &rargs);
+            /* The TA tail's descriptor value carries the mesh class's usage hint (stock
+             * `mesh_class_usage_hint`): 0xc0c0, 0x10ac0, 0x12b40. */
+            for (class, hint) in [
+                (resources::MESH_CLASS_NONE, 0x00c0_c000u64),
+                (resources::MESH_CLASS_MESH, 0x010a_c000),
+                (resources::MESH_CLASS_TASK, 0x012b_4000),
+            ] {
+                let args = cmd::SksmRenderArgs {
+                    mesh_class: class,
+                    ..rargs
+                };
+                cmd::encode_sksm_render_m5(&mut ta, &mut fs, &args);
+                assert_eq!(rd64(&ta, 0x937), hint);
+            }
             cmd::encode_sksm_render_m5(&mut ta, &mut fs, &rargs);
             let n_ta = u32::from_le_bytes([ta[0x768], ta[0x769], ta[0x76a], ta[0x76b]]) as usize;
             let mut seg_ctrl = u64::MAX;
