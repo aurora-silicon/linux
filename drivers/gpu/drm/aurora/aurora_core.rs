@@ -3637,6 +3637,83 @@ mod tests {
         assert_eq!(slot.in_flight(), 0);
     }
 
+    /// A G17P restart keeps the renders that had not started, and firmware runs them after it:
+    /// the first publication after it still waits in firmware for the newest one
+    /// (`Queue::keep_surviving_kicks`), as stock waits for every retained render whose fence has
+    /// not signalled. A kick the restart failed, or that retired, is forgotten. The running
+    /// render's tiler start is the J700 integ-4p8 render-shared row's (gen 3, asid 5, pair queues
+    /// 0/1, so FS queue 1); the finished pass is `test_g17p_restart_marks`'s and the kicks follow
+    /// `test_m5_compute_record_ticks`'s G17P one. Neither log nor stock gives real kick words.
+    #[test]
+    fn test_g17p_restart_keeps_surviving_kicks() {
+        use fence::FwTimes;
+        let slot = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(1, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let push = |p: *const u64, kick: u64| {
+            let pushed = Value::value(slot.push_full(
+                &mut Value::value(slot.prepare(false))?,
+                None,
+                FwTimes::G17pRender(p),
+            ));
+            if let Some((_, stamp)) = pushed.as_ref() {
+                slot.set_kick(*stamp, kick);
+            }
+            pushed
+        };
+        let done: [u64; 2] = [100, 200];
+        let running: [u64; 2] = [7_093_672_330, 0];
+        let unrun: [u64; 2] = [0, 0];
+        let (k1, k2, k3, k4) = (
+            0x200_0000_0009,
+            0x200_0000_000a,
+            0x200_0000_000b,
+            0x200_0000_000c,
+        );
+        let (_f1, _) = ok!(push(done.as_ptr(), k1));
+        let (_f2, _) = ok!(push(running.as_ptr(), k2));
+        let (_f3, s3) = ok!(push(unrun.as_ptr(), k3));
+        let (_f4, s4) = ok!(push(unrun.as_ptr(), k4));
+        /* Without a restart nothing was kept: the queue's own record of its last kick stands. */
+        assert_eq!(slot.surviving_kick(), None);
+        /* The restart fails the running render and keeps the two that had not started. */
+        assert_eq!(slot.mark_g17p_restart(false), (1, 2));
+        assert_eq!(slot.surviving_kick(), Some(k4));
+        assert_eq!(
+            queue::surviving_kick(Some((1, k4)), slot.surviving_kick()),
+            Some((1, k4))
+        );
+        /* The done, interrupted and first kept ones retire; the newest kept one still runs. */
+        assert_eq!(slot.retire_hardirq(s3, 1), 3);
+        assert_eq!(slot.surviving_kick(), Some(k4));
+        /* Once it retired, no wait is left. */
+        assert_eq!(slot.retire_hardirq(s4, 1), 1);
+        assert_eq!(slot.surviving_kick(), None);
+        assert_eq!(queue::surviving_kick(Some((1, k4)), None), None);
+        /* A guilty VM's kept render fails with the rest of its work: forgotten. */
+        let (_f5, _) = ok!(push(unrun.as_ptr(), k4 + 1));
+        assert_eq!(slot.mark_g17p_restart(true), (1, 0));
+        assert_eq!(slot.surviving_kick(), None);
+        /* G17P compute fails at a restart: the queue's last compute kick is forgotten. */
+        let comp = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(44, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let (_c, cs) = ok!(comp.push_full(
+            &mut ok!(comp.prepare(true)),
+            None,
+            FwTimes::G17pCompute([0; 2]),
+        ));
+        comp.set_kick(cs, k1);
+        assert_eq!(comp.mark_g17p_restart(false), (1, 0));
+        assert_eq!(comp.surviving_kick(), None);
+        assert_eq!(
+            queue::surviving_kick(Some((44, k1)), comp.surviving_kick()),
+            None
+        );
+    }
+
     #[test]
     fn test_progress_since() {
         let slot = ok!(kernel::sync::Arc::pin_init(

@@ -395,8 +395,8 @@ struct StampEntry {
     timestamps: Option<KVec<TimestampWrite>>,
     is_compute: bool,
     fw_times: FwTimes,
-    /// The firmware kick timestamp of an SKSM compute command, which its completion record
-    /// names (`set_kick`); 0 until set.
+    /// The firmware kick timestamp of an SKSM command (`set_kick`), which a compute command's
+    /// completion record names and a later kick's firmware dependency waits for; 0 until set.
     kick: u64,
     /// Its place in the device's publication order (`PUBLICATIONS`), from 1.
     published: u64,
@@ -862,7 +862,8 @@ impl StampSlot {
     }
 
     /// Name the firmware kick of the newest command, `stamp`, before its kick is published, so
-    /// that its completion record finds it (`note_compute_record`).
+    /// that its completion record finds it (`note_compute_record`) and a later kick can wait for
+    /// it after a GPU recovery (`surviving_kick`).
     pub(crate) fn set_kick(&self, stamp: u64, kick: u64) {
         let mut g = self.inner.lock();
         if g.head == g.tail {
@@ -892,6 +893,28 @@ impl StampSlot {
         g.ring[idx].qos[..owners.len()].copy_from_slice(owners);
         g.ring[idx].qos_owners = owners.len() as u8;
         true
+    }
+
+    /// The firmware kick (`set_kick`) of the newest command a G17P restart kept to run after it
+    /// (`unstarted_at_restart`) that is still pending and that nothing failed since: after a GPU
+    /// recovery, the newest kick of this slot firmware still runs, which a later kick's firmware
+    /// dependency names. Every other command pending at a recovery was failed by it
+    /// (`mark_g17p_restart`, `abort_all`) or ran to its end; one that retired is gone. Stock
+    /// waits for every retained command whose fence has not signalled, whatever recovery came
+    /// between (`collect_dependencies` and `Frontier::include`,
+    /// g17/queue/render/dependencies.rs:123-141, g17/dependency.rs:302-320); firmware completes
+    /// a QID's kicks in order, so the newest one covers the rest.
+    pub(crate) fn surviving_kick(&self) -> Option<u64> {
+        let g = self.inner.lock();
+        let mut i = g.head;
+        while i != g.tail {
+            i = i.wrapping_sub(1);
+            let e = &g.ring[i & STAMP_RING_MASK];
+            if e.failed.is_none() && e.unstarted_at_restart && e.kick != 0 {
+                return Some(e.kick);
+            }
+        }
+        None
     }
 
     /// Give the pending SKSM compute command whose kick timestamp ends in the 40 bits `kick` the

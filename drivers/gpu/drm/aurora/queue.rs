@@ -4433,9 +4433,11 @@ struct QueueInner {
     /// (`sibling_claim_at_kick`); given back once the backlog is empty.
     sibling_claim: Option<QuotaClaim>,
     last_was_compute: bool,
-    /// Per compute channel, the QID and kick timestamp of its last kick.
+    /// Per compute channel, the QID and kick timestamp of its last kick (after a GPU recovery,
+    /// of its newest kick the recovery left running, `keep_surviving_kicks`).
     last_comp_kick: [Option<(u32, u64)>; COMPUTE_CHANNELS_MAX],
-    /// Per render pair, the FS QID and kick timestamp of its last render.
+    /// Per render pair, the FS QID and kick timestamp of its last render (after a GPU recovery,
+    /// of its newest render the recovery left running).
     last_fs_kick: [Option<(u32, u64)>; RENDER_PAIRS_MAX],
     /// A queue of two pairs: each pair's renders in flight with a footprint, `render_depth` per
     /// pair, indexed by stamp (`LiveRender`).
@@ -4581,6 +4583,14 @@ impl Deferred {
         }
         None
     }
+}
+
+/// The newest kick `last` (a QID and its kick timestamp) of a compute channel or render pair that a
+/// later kick waits for in firmware, after a GPU recovery whose survivor on that QID is `kept`
+/// (`StampSlot::surviving_kick`): the survivor's kick on the same QID, or none when nothing of it
+/// survived (`Queue::keep_surviving_kicks`).
+pub(crate) fn surviving_kick(last: Option<(u32, u64)>, kept: Option<u64>) -> Option<(u32, u64)> {
+    last.zip(kept).map(|((qid, _), ts)| (qid, ts))
 }
 
 /// Kicks a queue keeps at most: one more waits for the oldest, as a full in-flight window does.
@@ -6111,8 +6121,7 @@ impl Queue {
                     } else {
                         if g.last_sksm_reset_gen != prep_rgen {
                             g.last_sksm_reset_gen = prep_rgen;
-                            g.last_comp_kick = [None; COMPUTE_CHANNELS_MAX];
-                            g.last_fs_kick = [None; RENDER_PAIRS_MAX];
+                            self.keep_surviving_kicks(&mut g);
                             g.forget_live(0);
                             g.forget_live(1);
                         }
@@ -7416,6 +7425,7 @@ impl Queue {
                         sr.needs_reconfig = false;
                         let (prev_ts, kick_ts) = self.fw.qid_next_ts(sr.ta_qid);
                         let _ = self.fw.qid_next_ts(sr.fs_qid);
+                        rend_slot.set_kick(stamp_val, kick_ts);
                         /* The parent's predecessor, once the pair has a previous pass (stock
                          * g17/kick.rs:927-932 `ancestor`); only the G17D forms name it. */
                         let ancestor =
@@ -8792,6 +8802,40 @@ impl Queue {
     }
 
     /// Whether render pair `pair` of `g` has renders in flight.
+    /// The first publication after a GPU recovery: the newest kick each compute channel and
+    /// render pair recorded (`last_comp_kick`, `last_fs_kick`), which later kicks wait for in
+    /// firmware, becomes the newest one the recovery left running (`StampSlot::surviving_kick`),
+    /// or none. A G17P restart keeps the renders that had not started, and firmware runs them
+    /// after it: a compute command with a barrier on the queue's renders still waits for them,
+    /// as stock waits for every retained render whose fence has not signalled whatever
+    /// recovery came between (`render_prefix_at` and `collect_dependencies`,
+    /// g17/runtime/render/dependencies.rs:16-49, g17/queue/render/dependencies.rs:123-141).
+    /// Forgetting them all let it read their attachments before they were written. A kick the
+    /// recovery failed or retired is forgotten, as before.
+    fn keep_surviving_kicks(&self, g: &mut QueueInner) {
+        let QueueInner {
+            last_comp_kick,
+            last_fs_kick,
+            sksm_siblings,
+            render_sibling,
+            ..
+        } = g;
+        for (ch, last) in last_comp_kick.iter_mut().enumerate() {
+            let slot = match ch {
+                0 => Some(&*self.stamp_slot),
+                _ => sksm_siblings.get(ch - 1).map(|sib| &*sib.slot),
+            };
+            *last = surviving_kick(*last, slot.and_then(StampSlot::surviving_kick));
+        }
+        for (pair, last) in last_fs_kick.iter_mut().enumerate() {
+            let slot = match pair {
+                0 => Some(&*self.render_stamp_slot),
+                _ => render_sibling.as_ref().map(|sib| &*sib.slot),
+            };
+            *last = surviving_kick(*last, slot.and_then(StampSlot::surviving_kick));
+        }
+    }
+
     fn render_busy(&self, g: &QueueInner, pair: usize) -> bool {
         match pair {
             0 => self.render_stamp_slot.in_flight() > 0,
