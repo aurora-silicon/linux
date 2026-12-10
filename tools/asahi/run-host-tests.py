@@ -101,6 +101,10 @@ ASAHI_TESTS = {
                                    'replan-every-poll', 'no-failure-retry',
                                    'drop-volt-key',
                                    'drop-floor'), out()),
+    'nouveau-gp10x-devfreq-load-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('no-nesting', 'drop-open-interval',
+                                   'no-restart', 'no-reset',
+                                   'underflow'), out()),
     'nouveau-gp10x-idle-mclk-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-disp-active-guard',
                                    'drop-idle-hysteresis',

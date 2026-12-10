@@ -168,6 +168,11 @@ struct gp100_clk {
 	bool guard_active;
 	atomic_t lost;
 	struct gp100_devfreq *devfreq;
+	/* Time with at least one waited-on fence outstanding. */
+	spinlock_t busy_lock;
+	unsigned int busy_count;
+	ktime_t busy_since;
+	u64 busy_ns;
 	struct nvbios_pll gpcpll;
 	bool gpcpll_valid;
 	bool gpc_writable;
@@ -2622,6 +2627,43 @@ gp100_clk_snap_gpcpll_khz(struct nvkm_clk *base, u32 target_khz)
 	return gp100_pll_calc_mnp(&clk->gpcpll, target_khz, NULL, NULL, NULL);
 }
 
+static void
+gp100_clk_busy(struct nvkm_clk *base, bool busy)
+{
+	struct gp100_clk *clk = gp100_clk(base);
+	ktime_t now = ktime_get();
+	unsigned long flags;
+
+	spin_lock_irqsave(&clk->busy_lock, flags);
+	if (busy) {
+		if (!clk->busy_count++)
+			clk->busy_since = now;
+	} else if (clk->busy_count && !--clk->busy_count) {
+		clk->busy_ns += ktime_to_ns(ktime_sub(now, clk->busy_since));
+	}
+	spin_unlock_irqrestore(&clk->busy_lock, flags);
+}
+
+/* Fence-outstanding time since the previous call, in ns. */
+u64
+gp100_clk_take_busy_ns(struct nvkm_clk *base)
+{
+	struct gp100_clk *clk = gp100_clk(base);
+	ktime_t now = ktime_get();
+	unsigned long flags;
+	u64 ns;
+
+	spin_lock_irqsave(&clk->busy_lock, flags);
+	ns = clk->busy_ns;
+	if (clk->busy_count) {
+		ns += ktime_to_ns(ktime_sub(now, clk->busy_since));
+		clk->busy_since = now;
+	}
+	clk->busy_ns = 0;
+	spin_unlock_irqrestore(&clk->busy_lock, flags);
+	return ns;
+}
+
 struct gp100_devfreq *
 gp100_clk_get_devfreq(struct nvkm_clk *base)
 {
@@ -2641,6 +2683,7 @@ gp100_clk = {
 	.calc = gp100_clk_calc,
 	.prog = gp100_clk_prog,
 	.tidy = gp100_clk_tidy,
+	.busy = gp100_clk_busy,
 	.domains = {
 		{ nv_clk_src_crystal, 0xff },
 		{ nv_clk_src_href, 0xff },
@@ -2665,6 +2708,7 @@ gp100_clk_new(struct nvkm_device *device, enum nvkm_subdev_type type, int inst,
 		return -ENOMEM;
 
 	mutex_init(&clk->lock);
+	spin_lock_init(&clk->busy_lock);
 	INIT_DELAYED_WORK(&clk->guard_work, gp100_clk_guard_work);
 	*pclk = &clk->base;
 
