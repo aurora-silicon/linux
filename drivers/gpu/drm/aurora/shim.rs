@@ -310,6 +310,18 @@ extern "C" {
         need: u64,
         avail: u64,
     );
+    fn aurora_trace_kick(phase: u8, qid: u32, count: u32, result: i32);
+    fn aurora_trace_doorbell(phase: u8, dm: u32, prio: u8, result: i32);
+    fn aurora_trace_irq(phase: u8, is_sec: u8, ep: u8, msg: u64);
+    fn aurora_trace_complete_enabled() -> bool;
+    fn aurora_trace_complete(
+        qid: u32,
+        stamp: u64,
+        hw_stamp: u64,
+        gpu_start: u64,
+        gpu_end: u64,
+        fence: *mut bindings::dma_fence,
+    );
 }
 
 pub(crate) struct PmGuard(*mut PmCtx);
@@ -1823,4 +1835,44 @@ pub(crate) fn warn_render_target(
             bytes.avail,
         )
     };
+}
+
+#[inline]
+pub(crate) fn trace_kick(phase: u8, qid: u32, count: u32, result: i32) {
+    // SAFETY: static-key tracepoint helper with plain scalar arguments.
+    unsafe { aurora_trace_kick(phase, qid, count, result) };
+}
+
+#[inline]
+pub(crate) fn trace_doorbell(phase: u8, dm: u32, prio: u8, result: i32) {
+    // SAFETY: static-key tracepoint helper with plain scalar arguments.
+    unsafe { aurora_trace_doorbell(phase, dm, prio, result) };
+}
+
+#[inline]
+pub(crate) fn trace_irq(phase: u8, is_sec: bool, ep: u8, msg: u64) {
+    // SAFETY: static-key tracepoint helper with plain scalar arguments.
+    unsafe { aurora_trace_irq(phase, u8::from(is_sec), ep, msg) };
+}
+
+#[inline]
+pub(crate) fn trace_complete_enabled() -> bool {
+    // SAFETY: reads the static-key branch of the `aurora_complete` tracepoint.
+    unsafe { aurora_trace_complete_enabled() }
+}
+
+#[inline]
+pub(crate) fn trace_complete(
+    qid: u32,
+    stamp: u64,
+    hw_stamp: u64,
+    gpu_start: u64,
+    gpu_end: u64,
+    fence: Option<&kernel::dma_fence::Fence>,
+) {
+    let raw = fence.map_or(core::ptr::null_mut(), |f| {
+        kernel::dma_fence::RawDmaFence::raw(f)
+    });
+    // SAFETY: `raw` is either null or a live `dma_fence` reference held by the caller.
+    unsafe { aurora_trace_complete(qid, stamp, hw_stamp, gpu_start, gpu_end, raw) };
 }

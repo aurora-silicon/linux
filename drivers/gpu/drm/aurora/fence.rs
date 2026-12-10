@@ -2045,7 +2045,10 @@ impl StampSlot {
         let mut retired = 0u32;
         let mut newest = 0u64;
         let mut executed = 0u64;
+        let retired_hw: u64;
+        let trace_on = shim::trace_complete_enabled();
         let mut to_signal: [Option<Fence>; STAMP_RING_SIZE] = [const { None }; STAMP_RING_SIZE];
+        let mut to_trace: [(u64, u64, u64); STAMP_RING_SIZE] = [(0, 0, 0); STAMP_RING_SIZE];
 
         {
             let mut g = self.inner.lock();
@@ -2179,6 +2182,16 @@ impl StampSlot {
                 if let (Some(f), Some(err)) = (fence.as_ref(), failed) {
                     f.set_error(err);
                 }
+                if trace_on {
+                    let (gs, ge) = match (is_compute, words.as_ref()) {
+                        (true, Some(t)) => (t[0], t[1]),
+                        (false, Some(t)) => (t[0], t[3]),
+                        _ => (0, 0),
+                    };
+                    if let Some(slot) = to_trace.get_mut(retired as usize) {
+                        *slot = (stamp, gs, ge);
+                    }
+                }
                 to_signal[retired as usize] = fence;
                 newest = newest.max(g.ring[idx].published);
                 if failed.is_none() {
@@ -2195,6 +2208,7 @@ impl StampSlot {
                 let upto = g.retired_stamp;
                 g.complete_held_qos(Some(upto));
             }
+            retired_hw = g.retired_stamp;
             self.retired_mirror
                 .store(g.retired_stamp, Ordering::Release);
             if retired != 0 && g.watch && !g.worker.is_null() {
@@ -2216,6 +2230,13 @@ impl StampSlot {
                 self.newest_retired.fetch_max(newest, Ordering::Relaxed);
                 self.newest_executed.fetch_max(executed, Ordering::Release);
                 self.retired_at_ns.store(now, Ordering::Relaxed);
+            }
+        }
+
+        if trace_on && retired != 0 {
+            let n = retired as usize;
+            for (f, &(stamp, gs, ge)) in to_signal.iter().take(n).zip(to_trace.iter().take(n)) {
+                shim::trace_complete(self.qid, stamp, retired_hw, gs, ge, f.as_ref());
             }
         }
 

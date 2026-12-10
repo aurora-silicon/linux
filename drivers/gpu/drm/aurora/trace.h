@@ -1,0 +1,123 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * Static-key per-stage tracepoints for drm/aurora.
+ *
+ * `counter` is the CPU virtual counter (`cntvct_el0`, 1 GHz on T8140 / 24 MHz on M5),
+ * sharing the system timebase with firmware's 24 MHz `gpu_start`/`gpu_end` ticks.
+ */
+#undef TRACE_SYSTEM
+#define TRACE_SYSTEM aurora
+
+#if !defined(AURORA_TRACE_H) || defined(TRACE_HEADER_MULTI_READ)
+#define AURORA_TRACE_H
+
+#include <linux/tracepoint.h>
+
+/* KICK lifecycle: phase 0 ioctl entry, 1 published, 2 ioctl return. */
+TRACE_EVENT(aurora_kick,
+	TP_PROTO(u8 phase, u32 qid, u32 count, s32 result, u64 counter),
+	TP_ARGS(phase, qid, count, result, counter),
+	TP_STRUCT__entry(
+		__field(u8, phase)
+		__field(u32, qid)
+		__field(u32, count)
+		__field(s32, result)
+		__field(u64, counter)
+	),
+	TP_fast_assign(
+		__entry->phase = phase;
+		__entry->qid = qid;
+		__entry->count = count;
+		__entry->result = result;
+		__entry->counter = counter;
+	),
+	TP_printk("phase=%u qid=%u count=%u result=%d counter=%llu",
+		  __entry->phase, __entry->qid, __entry->count,
+		  __entry->result, __entry->counter)
+);
+
+/* Doorbell MMIO write: phase 0 before apple_rtkit_send_message, 1 after. */
+TRACE_EVENT(aurora_doorbell,
+	TP_PROTO(u8 phase, u32 dm, u8 prio, s32 result, u64 counter),
+	TP_ARGS(phase, dm, prio, result, counter),
+	TP_STRUCT__entry(
+		__field(u8, phase)
+		__field(u32, dm)
+		__field(u8, prio)
+		__field(s32, result)
+		__field(u64, counter)
+	),
+	TP_fast_assign(
+		__entry->phase = phase;
+		__entry->dm = dm;
+		__entry->prio = prio;
+		__entry->result = result;
+		__entry->counter = counter;
+	),
+	TP_printk("phase=%u dm=%u prio=%u result=%d counter=%llu",
+		  __entry->phase, __entry->dm, __entry->prio,
+		  __entry->result, __entry->counter)
+);
+
+/* Mailbox IRQ event pass: phase 0 handle_msg_irq entry, 1 drain exit. */
+TRACE_EVENT(aurora_irq,
+	TP_PROTO(u8 phase, u8 is_sec, u8 ep, u64 msg, u64 counter),
+	TP_ARGS(phase, is_sec, ep, msg, counter),
+	TP_STRUCT__entry(
+		__field(u8, phase)
+		__field(u8, is_sec)
+		__field(u8, ep)
+		__field(u64, msg)
+		__field(u64, counter)
+	),
+	TP_fast_assign(
+		__entry->phase = phase;
+		__entry->is_sec = is_sec;
+		__entry->ep = ep;
+		__entry->msg = msg;
+		__entry->counter = counter;
+	),
+	TP_printk("phase=%u sec=%u ep=%#x msg=%#llx counter=%llu",
+		  __entry->phase, __entry->is_sec, __entry->ep,
+		  __entry->msg, __entry->counter)
+);
+
+/* Command retirement: firmware 24 MHz gpu_start/gpu_end + fence context:seqno. */
+TRACE_EVENT(aurora_complete,
+	TP_PROTO(u32 qid, u64 stamp, u64 hw_stamp, u64 gpu_start, u64 gpu_end,
+		 u64 fence_ctx, u64 fence_seq, u64 counter),
+	TP_ARGS(qid, stamp, hw_stamp, gpu_start, gpu_end, fence_ctx, fence_seq,
+		counter),
+	TP_STRUCT__entry(
+		__field(u32, qid)
+		__field(u64, stamp)
+		__field(u64, hw_stamp)
+		__field(u64, gpu_start)
+		__field(u64, gpu_end)
+		__field(u64, fence_ctx)
+		__field(u64, fence_seq)
+		__field(u64, counter)
+	),
+	TP_fast_assign(
+		__entry->qid = qid;
+		__entry->stamp = stamp;
+		__entry->hw_stamp = hw_stamp;
+		__entry->gpu_start = gpu_start;
+		__entry->gpu_end = gpu_end;
+		__entry->fence_ctx = fence_ctx;
+		__entry->fence_seq = fence_seq;
+		__entry->counter = counter;
+	),
+	TP_printk("qid=%u stamp=%llu hw=%llu gpu=%llu..%llu fence=%llu:%llu counter=%llu",
+		  __entry->qid, __entry->stamp, __entry->hw_stamp,
+		  __entry->gpu_start, __entry->gpu_end,
+		  __entry->fence_ctx, __entry->fence_seq, __entry->counter)
+);
+
+#endif
+
+#undef TRACE_INCLUDE_PATH
+#define TRACE_INCLUDE_PATH .
+#undef TRACE_INCLUDE_FILE
+#define TRACE_INCLUDE_FILE trace
+#include <trace/define_trace.h>

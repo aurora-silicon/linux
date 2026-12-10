@@ -4136,7 +4136,9 @@ impl Firmware {
             return true;
         }
         if msg == regs::RTKIT_MSG_EVENTS {
+            shim::trace_irq(0, is_secondary, ep, msg);
             self.drain_event_ring_hardirq(is_secondary);
+            shim::trace_irq(1, is_secondary, ep, msg);
             return true;
         }
         false
@@ -5634,8 +5636,9 @@ impl Firmware {
         drop(tx);
 
         let db_msg = CLASSIC_DOORBELL_PREFIX | (ch as u64);
+        shim::trace_doorbell(0, ch as u32, 0, 0);
         // SAFETY: `rtk` is live.
-        to_result(unsafe {
+        let rc = unsafe {
             bindings::apple_rtkit_send_message(
                 rtk,
                 regs::EP_DOORBELL,
@@ -5643,7 +5646,9 @@ impl Firmware {
                 core::ptr::null_mut(),
                 false,
             )
-        })
+        };
+        shim::trace_doorbell(1, ch as u32, 0, rc);
+        to_result(rc)
     }
 
     /// A step after a kick committed its stamp failed (a doorbell the mailbox refused): the
@@ -5993,8 +5998,9 @@ impl Firmware {
             return Err(ENODEV);
         }
         let msg = (0x83u64 << 48) | u64::from(dm) | ((u64::from(prio)) << 2);
+        shim::trace_doorbell(0, dm, prio, 0);
         // SAFETY: `rtk` is live.
-        to_result(unsafe {
+        let rc = unsafe {
             bindings::apple_rtkit_send_message(
                 rtk,
                 regs::EP_DOORBELL,
@@ -6002,7 +6008,9 @@ impl Firmware {
                 core::ptr::null_mut(),
                 false,
             )
-        })
+        };
+        shim::trace_doorbell(1, dm, prio, rc);
+        to_result(rc)
     }
 
     /// Return probed SGX render descriptor constants `(unk_2104, unk_210c)`.

@@ -779,6 +779,21 @@ impl AuroraFile {
         args: &mut uapi::drm_aurora_kick,
         file: &drm::File<Self>,
     ) -> Result<u32> {
+        crate::shim::trace_kick(0, args.queue_id, args.out_sync_count, 0);
+        let res = Self::kick_inner(dev, args, file);
+        let err = match &res {
+            Ok(_) => 0,
+            Err(e) => e.to_errno(),
+        };
+        crate::shim::trace_kick(2, args.queue_id, args.out_sync_count, err);
+        res
+    }
+
+    fn kick_inner(
+        dev: &AuroraDrmDevice<drm::Registered>,
+        args: &mut uapi::drm_aurora_kick,
+        file: &drm::File<Self>,
+    ) -> Result<u32> {
         if args.flags != 0 {
             return Err(EINVAL);
         }
