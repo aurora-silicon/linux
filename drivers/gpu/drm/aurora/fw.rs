@@ -5966,9 +5966,9 @@ impl Firmware {
         self.pool.alloc_raw_wc(size, pte, false)
     }
 
-    /// A WriteCombined firmware object mapped in TTB1 AND at `lower_gva` in context-0 TTB0 (M5
-    /// compute descriptors, so no dirty-line writeback lands over firmware's `+0xfac`
-    /// accounting), without the table sync (`alloc_fw_obj_nosync`).
+    /// A WriteCombined firmware object mapped in TTB1 AND at `lower_gva` in context-0 TTB0 (so no
+    /// dirty-line writeback lands over what firmware writes there, such as an M5 compute
+    /// descriptor's `+0xfac` accounting), without the table sync (`alloc_fw_obj_nosync`).
     pub(crate) fn alloc_fw_obj_with_lower_wc_nosync(
         &self,
         size: usize,

@@ -3075,11 +3075,9 @@ impl SksmComputeGraph {
         /* Kick entries are write-combined, as stock maps them (g17/kick.rs:682-693). */
         let kick_ring = fw.alloc_fw_obj_with_lower_wc_nosync(kick_bytes as usize, kick_gva)?;
         let desc_slots = lay.desc_slots();
-        let descriptors = if is_m5 {
-            fw.alloc_fw_obj_with_lower_wc_nosync(desc_bytes as usize, desc_gva)?
-        } else {
-            fw.alloc_fw_obj_with_lower_nosync(desc_bytes as usize, desc_gva)?
-        };
+        /* Descriptors are write-combined on both tiers, as stock maps them
+         * (g17/queue/compute.rs:202-216). */
+        let descriptors = fw.alloc_fw_obj_with_lower_wc_nosync(desc_bytes as usize, desc_gva)?;
         let graph = fw.alloc_fw_obj_wc_nosync(0xc000, false)?;
         /* Support (stamp) page and free-list control and state: write-combined, as stock maps
          * them (g17/queue/compute.rs:272-277; g17/freelist.rs:745-771). */
@@ -7879,11 +7877,8 @@ impl Queue {
                                     cmd::encode_sksm_compute_g17p(dst, &cargs);
                                 }
                             }
-                            if is_m5 {
-                                shim::dsb_sy();
-                            } else {
-                                sc.descriptors.clean_range_nodsb(desc_off, 0x1000);
-                            }
+                            /* Ordered by the publish below, as stock edits its descriptor in
+                             * place (g17/queue/compute.rs:3497-3499). */
 
                             /* Write 0x200-byte KickEntry at kick_ring[kick_ts & 0xff] */
                             let mut comp_deps = [(0u32, 0u64, 0u64);
