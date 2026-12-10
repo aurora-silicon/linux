@@ -181,23 +181,29 @@ impl FwWaits {
     }
 
     /// Before a compute (`compute`) or render kick enters the kick gate: drop the waits that
-    /// signalled, and wait on the host for kicks a recovery since (`rgen`) may have killed.
-    fn settle(&mut self, compute: bool, rgen: u64, wait_ms: u32) -> Result {
+    /// signalled; false if one is of a kick a recovery since (`rgen`) may have killed, which the
+    /// host is to wait for (`fw_settle`): the KICK then keeps the rest of itself, these waits
+    /// among its inputs (`drain_into`), for the backlog worker, which waits for them as stock's
+    /// publication waits for a submission's sources (g17/runtime.rs:4875-4890).
+    fn settled(&mut self, compute: bool, rgen: u64) -> bool {
         if !self.adopted || self.taken[usize::from(!compute)] == Some(rgen) {
-            return Ok(());
+            return true;
         }
+        let mut settled = true;
         for (src, f) in self.srcs.iter_mut().zip(self.fences.iter_mut()) {
             let (Some(s), Some(fence)) = (*src, f.as_ref()) else {
                 continue;
             };
-            if !shim::fence_is_signaled(fence.raw()) && s.gen == rgen {
-                continue;
+            match fw_settle(shim::fence_is_signaled(fence.raw()), s.gen, rgen) {
+                FwSettle::Drop => {
+                    *src = None;
+                    *f = None;
+                }
+                FwSettle::Firmware => {}
+                FwSettle::Host => settled = false,
             }
-            shim::fence_wait(fence.raw(), wait_ms)?;
-            *src = None;
-            *f = None;
         }
-        Ok(())
+        settled
     }
 
     /// The first compute (`compute`) or render kick of the call in reset generation `rgen`
@@ -246,6 +252,27 @@ impl FwWaits {
         self.srcs = [None; FW_WAITS];
         self.adopted = false;
         Ok(())
+    }
+}
+
+/// What becomes of a wait firmware was to take for another queue's kick of reset generation
+/// `src_gen` (`FwWaits::settled`), in reset generation `rgen`: signalled, it is dropped; of the
+/// same generation, firmware still waits for it; else a recovery may have killed that kick, and
+/// the host waits for its fence instead, off the KICK.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FwSettle {
+    Drop,
+    Firmware,
+    Host,
+}
+
+pub(crate) const fn fw_settle(signalled: bool, src_gen: u64, rgen: u64) -> FwSettle {
+    if signalled {
+        FwSettle::Drop
+    } else if src_gen == rgen {
+        FwSettle::Firmware
+    } else {
+        FwSettle::Host
     }
 }
 
@@ -6594,8 +6621,12 @@ impl Queue {
                         }
                     }
 
-                    if self.spec.is_m5_family() {
-                        fw_waits.settle(is_compute, prep_rgen, wait_ms)?;
+                    /* An in-fence firmware was to wait for whose kick a recovery may have killed:
+                     * the host waits for it, as an input of the rest of the KICK, which goes to
+                     * the backlog worker (the worker's own calls adopt no firmware waits). */
+                    if self.spec.is_m5_family() && !fw_waits.settled(is_compute, prep_rgen) {
+                        blocked = Some((ci, tmp_cons, None));
+                        return Err(EAGAIN);
                     }
 
                     /* Everything that waits, allocates or can fail runs here, before the kick gate and the

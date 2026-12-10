@@ -4370,6 +4370,22 @@ mod tests {
         assert_eq!(wait(false, false, B, B), W::TimedOut);
     }
 
+    /// M5: an in-fence firmware was to wait for, whose kick a recovery since may have killed, is
+    /// waited for by the host off the KICK: the KICK keeps the rest of itself, that fence among
+    /// its inputs, for the backlog worker, as stock's publication waits for a submission's
+    /// sources (g17/runtime.rs:4875-4890).
+    #[test]
+    fn test_m5_killed_in_fence_on_worker() {
+        use queue::{fw_settle as settle, FwSettle};
+        /* Signalled: dropped, whatever its generation. */
+        assert_eq!(settle(true, 3, 3), FwSettle::Drop);
+        assert_eq!(settle(true, 2, 3), FwSettle::Drop);
+        /* Pending, of this generation: firmware waits for it. */
+        assert_eq!(settle(false, 3, 3), FwSettle::Firmware);
+        /* Pending, from before a recovery: the host waits, off the KICK. */
+        assert_eq!(settle(false, 2, 3), FwSettle::Host);
+    }
+
     /// The backlog worker builds a queue's graphs without holding its lock: a second KICK during
     /// a build takes the lock at once, as stock's submit never waits for its publication worker
     /// (g17/runtime.rs:4838-4896). What was built is put in place under the lock, or handed back
