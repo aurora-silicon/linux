@@ -442,6 +442,10 @@ struct ClassicEngineTrack {
     pub_renders: KVec<u32>,
 }
 
+/// How long a recovery waits for kicks inside the kick gate: ten times the mailbox TX timeout
+/// (`APPLE_MBOX_TX_TIMEOUT`, 500 ms), the longest a doorbell inside the gate can block.
+const KICK_GATE_DRAIN_MS: u32 = 5000;
+
 /// RAII claim held across Classic 27.2 submission publication so no competing VM
 /// can slip through `classic_begin_*` before `classic_note_*` publishes the fence.
 pub(crate) struct ClassicSubmitGuard<'a> {
@@ -4213,6 +4217,10 @@ impl Firmware {
                 let peer = tr.pub_comps.iter().any(|&id| id != vm_id)
                     || tr.pub_renders.iter().any(|&id| id != vm_id);
                 if to_wait.is_empty() && !peer {
+                    /* Room for this claim's `classic_note_compute`, which runs in the kick gate
+                     * and must not allocate: one entry per claim still publishing. */
+                    let pending = tr.pub_comps.len() + 1;
+                    tr.active_comps.reserve(pending, GFP_KERNEL)?;
                     tr.pub_comps.push(vm_id, GFP_KERNEL)?;
                     return Ok(ClassicSubmitGuard {
                         fw: self,
@@ -4264,6 +4272,9 @@ impl Firmware {
                 }
                 let peer = tr.pub_comps.iter().any(|&id| id != vm_id);
                 if to_wait.is_empty() && !peer {
+                    /* Room for this claim's `classic_note_render`, as in `classic_begin_compute`. */
+                    let pending = tr.pub_renders.len() + 1;
+                    tr.active_renders.reserve(pending, GFP_KERNEL)?;
                     tr.pub_renders.push(vm_id, GFP_KERNEL)?;
                     return Ok(ClassicSubmitGuard {
                         fw: self,
@@ -4285,6 +4296,8 @@ impl Firmware {
         }
     }
 
+    /// Record a published Classic compute of `vm_id`, in the kick gate: the entry was reserved
+    /// by its claim (`classic_begin_compute`), so this never allocates or fails.
     pub(crate) fn classic_note_compute(&self, vm_id: u32, fence: Fence) {
         let mut tr = self.classic_engine_track.lock();
         let mut i = 0usize;
@@ -4295,9 +4308,11 @@ impl Firmware {
                 i += 1;
             }
         }
-        let _ = tr.active_comps.push((vm_id, fence), GFP_KERNEL);
+        let _ = tr.active_comps.push_within_capacity((vm_id, fence));
     }
 
+    /// Record a published Classic render of `vm_id`, in the kick gate; reserved by its claim
+    /// (`classic_begin_render`) like `classic_note_compute`.
     pub(crate) fn classic_note_render(&self, vm_id: u32, fence: Fence) {
         let mut tr = self.classic_engine_track.lock();
         let mut updated = false;
@@ -4314,7 +4329,7 @@ impl Firmware {
             }
         }
         if !updated {
-            let _ = tr.active_renders.push((vm_id, fence), GFP_KERNEL);
+            let _ = tr.active_renders.push_within_capacity((vm_id, fence));
         }
     }
 
@@ -4542,12 +4557,17 @@ impl Firmware {
                 }
 
                 /* Wait for any in-progress host kick publishers to drain out of rings/PointerBlocks
-                 * before publishing recovery targets and acknowledging phase = 2. Nothing inside
-                 * the kick gate waits for firmware (a kick prepares outside it), so it drains
-                 * within microseconds; one that does not would publish after the snapshot below,
-                 * which G17P replays and M5 stalls on: stop the device instead. */
+                 * before publishing recovery targets and acknowledging phase = 2, as stock's
+                 * recovery waits for a publishing submitter on the device mutex. A kick neither
+                 * allocates nor waits for the GPU inside the gate (it prepares outside it); only
+                 * its doorbells can block, each for at most the mailbox's 500 ms TX timeout
+                 * (APPLE_MBOX_TX_TIMEOUT) on a full FIFO. So the wait is not a fixed 500 ms
+                 * budget, which turned a recoverable fault into device loss whenever a doorbell
+                 * waited; only a kick still inside after `KICK_GATE_DRAIN_MS`, many mailbox
+                 * timeouts, is stuck, and would publish after the snapshot below, which G17P
+                 * replays and M5 stalls on: the device stops then. */
                 let mut drained = false;
-                for _ in 0..500 {
+                for _ in 0..KICK_GATE_DRAIN_MS {
                     if self.kick_in_flight.load(Ordering::Acquire) == 0 {
                         drained = true;
                         break;

@@ -209,6 +209,15 @@ impl StampEntry {
     }
 }
 
+/// A stamp slot entry's fence allocated before the kick gate (`StampSlot::prepare`), and what
+/// `push_full` replaced that may sleep when released. Declared before the kick gate's guard so
+/// that it is dropped after the gate.
+pub(crate) struct StampPrep {
+    fence: Option<Fence>,
+    is_compute: bool,
+    stale: Option<KVec<TimestampWrite>>,
+}
+
 struct StampSlotInner {
     next_stamp: u64,
     retired_stamp: u64,
@@ -342,21 +351,35 @@ impl StampSlot {
 
     #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn push(&self, is_compute: bool) -> Result<(Fence, u64)> {
-        self.push_full(is_compute, None, FwTimes::None)
+        let mut prep = self.prepare(is_compute)?;
+        self.push_full(&mut prep, None, FwTimes::None)
     }
 
-    /// Queue a command; `fw_times` is where firmware writes its ticks, if it does.
-    pub(crate) fn push_full(
-        &self,
-        is_compute: bool,
-        timestamps: Option<KVec<TimestampWrite>>,
-        fw_times: FwTimes,
-    ) -> Result<(Fence, u64)> {
-        /* Allocate dma_fence BEFORE taking SpinLockIrq (new_fence uses GFP_KERNEL). */
+    /// What `push_full` needs that allocates, taken before the kick gate (stock allocates
+    /// before its commit, g17/mod.rs:955-975): the entry's fence.
+    pub(crate) fn prepare(&self, is_compute: bool) -> Result<StampPrep> {
         let fobj = self
             .fence_ctx
             .new_fence(0, AuroraFenceData { is_compute })?;
-        let fence = Fence::from_fence(&fobj);
+        Ok(StampPrep {
+            fence: Some(Fence::from_fence(&fobj)),
+            is_compute,
+            stale: None,
+        })
+    }
+
+    /// Queue a command with the fence `prep` holds; `fw_times` is where firmware writes its
+    /// ticks, if it does. Neither allocates nor sleeps: timestamp vmaps a retired entry still
+    /// held (the retired list was full when it retired) go to `prep`, released with it after
+    /// the kick gate.
+    pub(crate) fn push_full(
+        &self,
+        prep: &mut StampPrep,
+        timestamps: Option<KVec<TimestampWrite>>,
+        fw_times: FwTimes,
+    ) -> Result<(Fence, u64)> {
+        let fence = prep.fence.take().ok_or(EINVAL)?;
+        let is_compute = prep.is_compute;
         let mut g = self.inner.lock();
         if g.head.wrapping_sub(g.tail) >= STAMP_RING_SIZE {
             return Err(ENOSPC);
@@ -364,9 +387,7 @@ impl StampSlot {
         g.next_stamp = g.next_stamp.wrapping_add(1);
         let stamp = g.next_stamp;
         let idx = g.head & STAMP_RING_MASK;
-        /* A retired entry can still hold timestamp vmaps (the retired list was full when it
-         * retired): release them after unlocking, since vunmap may sleep. */
-        let old = core::mem::replace(
+        let mut old = core::mem::replace(
             &mut g.ring[idx],
             StampEntry {
                 stamp_value: stamp,
@@ -379,7 +400,7 @@ impl StampSlot {
         );
         g.head = g.head.wrapping_add(1);
         drop(g);
-        drop(old);
+        prep.stale = old.timestamps.take();
         Ok((fence, stamp))
     }
 

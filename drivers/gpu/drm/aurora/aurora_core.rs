@@ -2140,16 +2140,32 @@ mod tests {
         let g17p: [u64; 2] = [9000, 9000 + freq / 4];
         let unset: [u64; 4] = [0, 77, 100, 200];
         let (_, _) = slot
-            .push_full(true, None, FwTimes::Compute(comp.as_ptr()))
+            .push_full(
+                &mut slot.prepare(true).unwrap(),
+                None,
+                FwTimes::Compute(comp.as_ptr()),
+            )
             .unwrap();
         let (_, _) = slot
-            .push_full(false, None, FwTimes::M5Render(m5.as_ptr()))
+            .push_full(
+                &mut slot.prepare(false).unwrap(),
+                None,
+                FwTimes::M5Render(m5.as_ptr()),
+            )
             .unwrap();
         let (_, _) = slot
-            .push_full(false, None, FwTimes::G17pRender(g17p.as_ptr()))
+            .push_full(
+                &mut slot.prepare(false).unwrap(),
+                None,
+                FwTimes::G17pRender(g17p.as_ptr()),
+            )
             .unwrap();
         let (_, s4) = slot
-            .push_full(false, None, FwTimes::M5Render(unset.as_ptr()))
+            .push_full(
+                &mut slot.prepare(false).unwrap(),
+                None,
+                FwTimes::M5Render(unset.as_ptr()),
+            )
             .unwrap();
         assert_eq!(slot.retire_hardirq(s4, 1), 4);
 

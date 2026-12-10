@@ -24,7 +24,7 @@ use crate::cmd::{
     SKSM_ITEM_RING_ENTRIES, SKSM_M5_RENDER_POOL_BYTES, SKSM_PB_FIRST_SCENE, SKSM_PB_SCENES,
 };
 use crate::driver::AuroraDrmDevice;
-use crate::fence::{EngineTime, FwTimes, StampSlot, TimestampWrite};
+use crate::fence::{EngineTime, FwTimes, StampPrep, StampSlot, TimestampWrite};
 use crate::file::{AuroraFile, FileQuota, QuotaClaim, QuotaKind};
 use crate::fw::{
     ClassicCompPipe, Firmware, FwObj, PooledGraph, SubmitRing, CL_FW_STAMP_OFF, CL_NOTIFIER_OFF,
@@ -4110,6 +4110,21 @@ impl Queue {
                         }
                     }
 
+                    /* The command's fence, allocated before the kick gate; declared before the gate's
+                     * guard, so what the push replaces is released after the gate. */
+                    let mut stamp_prep: StampPrep = if is_compute {
+                        self.stamp_slot.prepare(true)?
+                    } else if self.spec.is_classic() {
+                        classic_render
+                            .as_ref()
+                            .and_then(|(st, _)| st.as_ref())
+                            .ok_or(ENODEV)?
+                            .stamp_slot
+                            .prepare(false)?
+                    } else {
+                        self.render_stamp_slot.prepare(false)?
+                    };
+
                     /* Classic cross-VM waits run before enter_kick_gate so recovery never stalls on them,
                      * and keep an atomic publish claim alive until classic_note_{compute,render}() runs. */
                     let _classic_guard = if self.spec.is_classic() {
@@ -4140,8 +4155,11 @@ impl Queue {
 
                     let fence = if is_compute {
                         if self.spec.is_classic() {
-                            let (fence, stamp_val) =
-                                self.stamp_slot.push_full(true, ts_writes, FwTimes::None)?;
+                            let (fence, stamp_val) = self.stamp_slot.push_full(
+                                &mut stamp_prep,
+                                ts_writes,
+                                FwTimes::None,
+                            )?;
                             let rollback = StampRollback::new(&self.stamp_slot, stamp_val);
                             /* Bumps the UMA "submitted" counter firmware reads: only once the
                              * fence exists, so a failed push never leaves it one ahead. */
@@ -4300,7 +4318,8 @@ impl Queue {
                                 FwTimes::Compute(unsafe { sc.records.cpu.add(at) }.cast::<u64>())
                             });
                             let (fence, stamp_val) =
-                                self.stamp_slot.push_full(true, ts_writes, fw_times)?;
+                                self.stamp_slot
+                                    .push_full(&mut stamp_prep, ts_writes, fw_times)?;
                             let rollback = StampRollback::new(&self.stamp_slot, stamp_val);
                             /* SKSM Compute (G17P HAL200 / M5 HAL300) */
                             let comp_prior_render = if cmd.compute.prior_render != 0
@@ -4668,7 +4687,8 @@ impl Queue {
                         let rslot = (st.pipe.submitted as usize) % CLASSIC_RENDER_SLOTS;
 
                         let (fence, stamp_val) =
-                            st.stamp_slot.push_full(false, ts_writes, FwTimes::None)?;
+                            st.stamp_slot
+                                .push_full(&mut stamp_prep, ts_writes, FwTimes::None)?;
                         let rollback = StampRollback::new(&st.stamp_slot, stamp_val);
                         let (acq, reset_changed) = Vm::classic_render_acquire(
                             st.pipe.pool.as_deref().ok_or(ENODEV)?,
@@ -5054,9 +5074,11 @@ impl Queue {
                                 FwTimes::G17pRender(p)
                             }
                         });
-                        let (fence, stamp_val) = self
-                            .render_stamp_slot
-                            .push_full(false, ts_writes, fw_times)?;
+                        let (fence, stamp_val) = self.render_stamp_slot.push_full(
+                            &mut stamp_prep,
+                            ts_writes,
+                            fw_times,
+                        )?;
                         let rollback = StampRollback::new(&self.render_stamp_slot, stamp_val);
                         let prior_comp_kick = if self.stamp_slot.in_flight() > 0 {
                             g.last_comp_kick
