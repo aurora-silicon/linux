@@ -236,6 +236,9 @@ const _: () = assert!(
         && (4 * SKSM_RENDER_SLOTS_MAX) as u32 <= SKSM_ITEM_RING_ENTRIES
 );
 const SKSM_STATE_SLOT_STRIDE: usize = 0x18000;
+/// Offset in a Classic compute work slot of the `[start, end]` ticks firmware writes for its
+/// command (stock 26B123 `work_ticks`, g16/fw/work/compute.rs:112, 126).
+const CL_COMPUTE_TICKS_OFF: usize = 0x7ec;
 /// SKSM render PB scratch (64 KiB) and discard (32 KiB) BO.
 const SKSM_PB_AUX_BYTES: usize = 0x18000;
 const SKSM_GRAPH_CURSORS_OFF: usize = 0x8000;
@@ -3295,6 +3298,8 @@ pub(crate) struct Queue {
     event_id: u32,
     pub(crate) usc_exec_base: u64,
     pub(crate) compute_timeout_ms: u32,
+    /// The owning file's busy time.
+    usage: Arc<EngineTime>,
     /// SKSM: the firmware profile of the queue's priority.
     policy: SksmPolicy,
     pub(crate) ring_bytes: u32,
@@ -3468,11 +3473,10 @@ impl Queue {
             }
         };
 
-        /* Firmware writes SKSM commands' ticks (`FwTimes`); they count as the file's busy time. */
-        if !spec.is_classic() {
-            stamp_slot.set_usage(usage.clone());
-            render_stamp_slot.set_usage(usage.clone());
-        }
+        /* Firmware writes commands' ticks (`FwTimes`); they count as the file's busy time. A
+         * Classic render's go to its VM's render slot (`Vm::lock_classic_render`). */
+        stamp_slot.set_usage(usage.clone());
+        render_stamp_slot.set_usage(usage.clone());
 
         let failed = match stamp_slot.ended_fence(EIO) {
             Ok(f) => f,
@@ -3492,6 +3496,7 @@ impl Queue {
                 event_id,
                 usc_exec_base,
                 compute_timeout_ms,
+                usage: usage.clone(),
                 policy,
                 ring_bytes,
                 ring_mmap_offset,
@@ -4158,8 +4163,12 @@ impl Queue {
                                 return Err(E2BIG);
                             }
                             /* The pair's pass slot is free from here to the publish. */
-                            classic_render =
-                                Some(self.vm.lock_classic_render(ddev, &self.fw, wait_ms)?);
+                            classic_render = Some(self.vm.lock_classic_render(
+                                ddev,
+                                &self.fw,
+                                &self.usage,
+                                wait_ms,
+                            )?);
                         }
                     } else if !is_compute {
                         /* Back the target before pushing fences or entering the kick gate: take the
@@ -4529,11 +4538,23 @@ impl Queue {
 
                     let fence = if is_compute {
                         if self.spec.is_classic() {
-                            let (fence, stamp_val) = self.stamp_slot.push_full(
-                                &mut stamp_prep,
-                                ts_writes,
-                                FwTimes::None,
-                            )?;
+                            /* Firmware writes the command's ticks into its work. The encoder puts
+                             * a sampler heap in those words, which stock refuses on Classic
+                             * (g16/command.rs:1413-1421): such a command's are not taken. */
+                            let fw_times = g.classic_comp.as_ref().map_or(FwTimes::None, |pipe| {
+                                if cmd.compute.sampler_heap != 0 || cmd.compute.sampler_count != 0 {
+                                    return FwTimes::None;
+                                }
+                                let cw_off =
+                                    (pipe.submitted as usize % CL_WORK_SLOTS) * CL_WORK_SLOT_STRIDE;
+                                // SAFETY: the ticks lie inside the work slot at `cw_off`.
+                                FwTimes::ClassicCompute(unsafe {
+                                    pipe.work_obj.cpu.add(cw_off + CL_COMPUTE_TICKS_OFF)
+                                })
+                            });
+                            let (fence, stamp_val) =
+                                self.stamp_slot
+                                    .push_full(&mut stamp_prep, ts_writes, fw_times)?;
                             let rollback = StampRollback::new(&self.stamp_slot, stamp_val);
                             /* Bumps the UMA "submitted" counter firmware reads: only once the
                              * fence exists, so a failed push never leaves it one ahead. */
@@ -5096,9 +5117,15 @@ impl Queue {
                         let render_in_flight = st.stamp_slot.in_flight() > 0;
                         let rslot = (st.pipe.submitted as usize) % CLASSIC_RENDER_SLOTS;
 
+                        /* Firmware writes the pass's ticks into its scene. */
+                        let fw_times = st
+                            .pipe
+                            .pool
+                            .as_deref()
+                            .map_or(FwTimes::None, |rp| rp.pass_ticks(rslot));
                         let (fence, stamp_val) =
                             st.stamp_slot
-                                .push_full(&mut stamp_prep, ts_writes, FwTimes::None)?;
+                                .push_full(&mut stamp_prep, ts_writes, fw_times)?;
                         let rollback = StampRollback::new(&st.stamp_slot, stamp_val);
                         let (acq, reset_changed) = Vm::classic_render_acquire(
                             st.pipe.pool.as_deref().ok_or(ENODEV)?,

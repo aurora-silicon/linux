@@ -101,26 +101,42 @@ pub(crate) enum FwTimes {
     G17pRender(*const u64),
     /// M5 render: `[tiling start, tiling end, fragment start, fragment end]`.
     M5Render(*const u64),
+    /// Classic compute: the work's `[start, end]`, 4-byte aligned (stock 26B123 `work_ticks`,
+    /// g16/fw/work/compute.rs:104-126, read as g16/poll.rs:1057-1084 reads them).
+    ClassicCompute(*const u8),
+    /// Classic render: the pass's TA `[start, end]` and, 0x20 on, its FS `[start, end]` in its
+    /// scene (stock g16/poll.rs:2125-2131).
+    ClassicRender(*const u8),
 }
 
 impl FwTimes {
     /// `[first stage start, end, fragment start, end]` in timer ticks, or `None` when firmware
     /// left a stage unset or a stage ends before it starts. Compute fills only the first stage.
     fn read(self) -> Option<[u64; 4]> {
-        let (p, words) = match self {
+        let (p, offs): (*const u8, &[usize]) = match self {
             Self::None => return None,
             Self::M5Compute([start, end]) => {
                 return (start != 0 && end >= start).then_some([start, end, 0, 0]);
             }
-            Self::G17pCompute(p) | Self::G17pRender(p) => (p, 2),
-            Self::M5Render(p) => (p, 4),
+            Self::G17pCompute(p) | Self::G17pRender(p) => (p.cast(), &[0, 8]),
+            Self::M5Render(p) => (p.cast(), &[0, 8, 0x10, 0x18]),
+            Self::ClassicCompute(p) => (p, &[0, 8]),
+            Self::ClassicRender(p) => (p, &[0, 8, 0x20, 0x28]),
         };
         /* Firmware wrote the record behind the CPU cache; the kick left it clean. */
-        shim::flush_inval_range(p.cast::<u8>(), words * 8);
+        shim::flush_inval_range(p, offs[offs.len() - 1] + 8);
         let mut w = [0u64; 4];
-        for (i, v) in w.iter_mut().take(words).enumerate() {
-            // SAFETY: the record is `words` u64s long and mapped while the command can retire.
-            *v = u64::from_le(unsafe { core::ptr::read_volatile(p.add(i)) });
+        for (v, &o) in w.iter_mut().zip(offs) {
+            /* In halves: Classic compute ticks are only 4-byte aligned. */
+            // SAFETY: the record holds the u64 at `o` and stays mapped while the command can
+            // retire.
+            let (lo, hi) = unsafe {
+                (
+                    core::ptr::read_volatile(p.add(o).cast::<u32>()),
+                    core::ptr::read_volatile(p.add(o + 4).cast::<u32>()),
+                )
+            };
+            *v = u64::from(u32::from_le(lo)) | (u64::from(u32::from_le(hi)) << 32);
         }
         let t = match self {
             Self::G17pRender(_) => [w[0], w[0], w[0], w[1]],
@@ -128,7 +144,7 @@ impl FwTimes {
         };
         let stage_ok = |s: u64, e: u64| s != 0 && e >= s;
         let ok = match self {
-            Self::G17pCompute(_) => stage_ok(t[0], t[1]),
+            Self::G17pCompute(_) | Self::ClassicCompute(_) => stage_ok(t[0], t[1]),
             _ => stage_ok(t[0], t[1]) && stage_ok(t[2], t[3]),
         };
         ok.then_some(t)

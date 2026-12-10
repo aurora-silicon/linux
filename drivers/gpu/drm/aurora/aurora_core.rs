@@ -3073,6 +3073,50 @@ mod tests {
         assert_eq!(usage.ns(ENGINE_COMPUTE), 1_500_000_000);
     }
 
+    /// Classic ticks as stock reads them: a compute's `[start, end]` 4-byte aligned in its work
+    /// (g16/poll.rs:1057-1084), a render's TA pair and, 0x20 on, its FS pair (g16/poll.rs:2125).
+    #[test]
+    fn test_classic_fw_times_charge_engine_time() {
+        use fence::{EngineTime, FwTimes, ENGINE_COMPUTE, ENGINE_RENDER, ENGINE_TILING};
+        let freq = fence::COMMAND_TIMESTAMP_HZ;
+        let usage = kernel::sync::Arc::new(EngineTime::new(), GFP_KERNEL).unwrap();
+        let slot = kernel::sync::Arc::pin_init(
+            fence::StampSlot::new(3, core::ptr::null_mut()),
+            GFP_KERNEL,
+        )
+        .unwrap();
+        slot.set_usage(usage.clone());
+
+        /* Compute: start and end at a 4-byte aligned address, written in u32 halves. */
+        let mut work = [0u32; 8];
+        let (start, end) = (0x1_0000_1000u64, 0x1_0000_1000u64 + 2 * freq);
+        work[1] = start as u32;
+        work[2] = (start >> 32) as u32;
+        work[3] = end as u32;
+        work[4] = (end >> 32) as u32;
+        let p = work.as_ptr().cast::<u8>().wrapping_add(4);
+        let (_, _) = slot
+            .push_full(
+                &mut slot.prepare(true).unwrap(),
+                None,
+                FwTimes::ClassicCompute(p),
+            )
+            .unwrap();
+        /* Render: TA at +0, FS at +0x20, the words between not ticks. */
+        let pass: [u64; 6] = [100, 100 + freq, 7, 7, 200 + freq, 200 + 4 * freq];
+        let (_, last) = slot
+            .push_full(
+                &mut slot.prepare(false).unwrap(),
+                None,
+                FwTimes::ClassicRender(pass.as_ptr().cast()),
+            )
+            .unwrap();
+        assert_eq!(slot.retire_hardirq(last, 1), 2);
+        assert_eq!(usage.ns(ENGINE_COMPUTE), 2_000_000_000);
+        assert_eq!(usage.ns(ENGINE_TILING), 1_000_000_000);
+        assert_eq!(usage.ns(ENGINE_RENDER), 3_000_000_000);
+    }
+
     /// Mirrors stock g17/fw/channels.rs `a_compute_fault_names_its_queue_and_stamp`,
     /// `an_unrecognized_type_7_layout_stays_unknown` and
     /// `v25g83_does_not_accept_an_unqualified_fault_witness` (words after the tag), with M5

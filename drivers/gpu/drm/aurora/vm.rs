@@ -23,7 +23,7 @@ use kernel::uapi;
 use crate::abi::{put_u32, put_u64};
 use crate::chip::{ChipSpec, PAGE_SIZE};
 use crate::driver::AuroraDrmDevice;
-use crate::fence::StampSlot;
+use crate::fence::{EngineTime, FwTimes, StampSlot};
 use crate::file::{FileQuota, QuotaClaim, QuotaKind};
 use crate::fw::{
     ClassicRenderPipe, Firmware, FwObj, CLASSIC_DRAIN_POLLS, CLASSIC_DRAIN_POLL_US,
@@ -236,6 +236,19 @@ pub(crate) struct ClassicRenderPool {
     slots: KVec<ClassicRenderPassSlot>,
     /// `CLASSIC_RENDER_POOL_BYTES` held against the device memory budget.
     _charge: gem::MemReservation,
+}
+
+impl ClassicRenderPool {
+    /// Where firmware writes the TA and FS ticks of the pass in slot `rslot`: its scene's
+    /// +0x600 (stock g16/encode/render.rs:216-223, g16/poll.rs:2125-2131).
+    pub(crate) fn pass_ticks(&self, rslot: usize) -> FwTimes {
+        let Some(sl) = self.slots.get(rslot % CLASSIC_RENDER_SLOTS) else {
+            return FwTimes::None;
+        };
+        // SAFETY: a pass slot's scene is 16 KiB, mapped for the pool's lifetime.
+        let ticks = unsafe { sl.scene_fw.cpu.add(0x600) };
+        FwTimes::ClassicRender(ticks)
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -1482,6 +1495,7 @@ impl Vm {
         &self,
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         fw: &Arc<Firmware>,
+        usage: &Arc<EngineTime>,
     ) -> Result {
         let leasing = self.classic_render_pipe.lock().is_none();
         if leasing {
@@ -1507,6 +1521,8 @@ impl Vm {
                     return Err(e);
                 }
             };
+            /* Firmware writes each pass's ticks: they count as the VM's file's busy time. */
+            slot.set_usage(usage.clone());
             let fs_stamp_cpu = (pipe.rgraph.cpu as usize) + CL_R_FS_USER_STAMP_OFF;
             let watch = crate::fw::ProgressWatch {
                 timeout_ms: crate::module_parameters::hang_timeout_ms.value(),
@@ -1642,9 +1658,10 @@ impl Vm {
         &self,
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         fw: &Arc<Firmware>,
+        usage: &Arc<EngineTime>,
         wait_ms: u32,
     ) -> Result<(MutexGuard<'_, Option<VmClassicRenderState>>, u64)> {
-        self.ensure_classic_render_ready(ddev, fw)?;
+        self.ensure_classic_render_ready(ddev, fw, usage)?;
         let mut polls = 0u32;
         loop {
             if !fw.is_healthy() {

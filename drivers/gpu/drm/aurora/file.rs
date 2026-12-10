@@ -208,13 +208,12 @@ pub(crate) struct AuroraFile {
     #[pin]
     queues: Mutex<KVec<Arc<Queue>>>,
     quota: Arc<FileQuota>,
-    /// Busy time of this file's commands, from firmware ticks (SKSM only).
+    /// Busy time of this file's commands, from firmware ticks.
     usage: Arc<EngineTime>,
     /// Memory of the BOs this file created.
     mem: Arc<gem::FileMem>,
-    /// Engines with busy time in fdinfo: none on Classic, whose firmware ticks the driver
-    /// does not read; render and compute on G17P, whose render ticks span the whole pass;
-    /// and tiling too on M5.
+    /// Engines with busy time in fdinfo: render and compute on G17P, whose render ticks span
+    /// the whole pass; tiling too on Classic and M5, whose TA has its own.
     engines: &'static [(&'static CStr, usize)],
     /// The device's firmware, for the state frequency fdinfo prints.
     fw: Arc<Firmware>,
@@ -225,17 +224,15 @@ impl drm::file::DriverFile for AuroraFile {
 
     fn open(device: &AuroraDrmDevice<drm::Registered>) -> Result<Pin<KBox<Self>>> {
         const G17P: &[(&CStr, usize)] = &[(c"render", ENGINE_RENDER), (c"compute", ENGINE_COMPUTE)];
-        const M5: &[(&CStr, usize)] = &[
+        const TILING: &[(&CStr, usize)] = &[
             (c"render", ENGINE_RENDER),
             (c"compute", ENGINE_COMPUTE),
             (c"tiling", ENGINE_TILING),
         ];
         let (quota, spec, fw) =
             device.registration_data_with(|reg| (reg.quota.clone(), reg.spec, reg.fw.clone()));
-        let engines = if spec.is_classic() {
-            &[]
-        } else if spec.is_m5_family() {
-            M5
+        let engines = if spec.is_classic() || spec.is_m5_family() {
+            TILING
         } else {
             G17P
         };
