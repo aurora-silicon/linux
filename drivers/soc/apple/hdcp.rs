@@ -922,6 +922,13 @@ pub(crate) fn close<T: Transport>(t: &T, state: &mut State, slot: u8) {
     state.sessions[i] = Session::new();
 }
 
+/// Ends every open session, as [`close`] does.
+pub(crate) fn close_all<T: Transport>(t: &T, state: &mut State) {
+    for slot in 0..MAX_CHANNELS as u8 {
+        close(t, state, slot);
+    }
+}
+
 /// The mailbox side.
 struct Mailbox<'a>(&'a SepData);
 
@@ -1146,6 +1153,14 @@ impl SepData {
         };
         let mut state = self.hdcp_state.lock();
         close(&Mailbox(self), &mut state, slot);
+    }
+
+    /// Ends every open session while the enclave still takes commands. One that
+    /// goes into a deep sleep with a session open resets the Mac, and one that
+    /// stays up refuses to open the session's channel again.
+    pub(crate) fn hdcp_close_all(&self) {
+        let mut state = self.hdcp_state.lock();
+        close_all(&Mailbox(self), &mut state);
     }
 
     pub(crate) fn register_hdcp_kernel(&self) -> Result {
@@ -1681,6 +1696,26 @@ mod tests {
         );
         assert!(st.sessions[SLOT as usize].is_open());
         assert_eq!(t.sent().len(), sent_after_open);
+        Ok(())
+    }
+
+    #[test]
+    fn close_all_ends_only_the_open_sessions() -> Result {
+        use Command::*;
+        let mut replies = KVec::new();
+        for c in [Open, Prepare, Start, GetRtx, Close] {
+            replies.push(ok_for(c), GFP_KERNEL)?;
+        }
+        let t = Fake::new(&replies);
+        let mut st = state_with_channels(9);
+        step(&t, &mut st, SLOT, Step::Open, &[], &mut [0; RTX_LEN])?;
+        close_all(&t, &mut st);
+        assert!(!st.sessions[SLOT as usize].is_open());
+        let sent = t.sent().len();
+        assert_eq!(sent, replies.len());
+        // Nothing open: nothing sent.
+        close_all(&t, &mut st);
+        assert_eq!(t.sent().len(), sent);
         Ok(())
     }
 

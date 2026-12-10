@@ -1888,6 +1888,10 @@ impl SepData {
     /// Prepare a firmware-driven suspend without sending SLEEP. The platform
     /// owns the irreversible request, after every returnable refusal.
     pub(crate) fn sleep_enter(&self) -> Result<()> {
+        // The display's own end of a session may only come after this.
+        if self.sleep_gate() == pm::SleepGate::Open {
+            self.hdcp_close_all();
+        }
         // T6041: its sleep driver has no sleep core commit, so the enclave is told now.
         if !pm::platform_commit() {
             return self.sleep_enter_at_suspend();
