@@ -18,6 +18,7 @@ struct dcp_v14_link_test_ctx {
 	u64 last_msg;
 	struct dcp_v14_link *auto_reply_link;
 	bool has_auto_reply;
+	bool auto_reply_rpc;
 	u64 auto_reply_msg;
 };
 
@@ -61,7 +62,17 @@ static int dcp_v14_test_rtkit_send(struct apple_rtkit *rtk, u8 endpoint,
 		return dcp_v14_test_ctx.send_ret;
 	if (dcp_v14_test_ctx.has_auto_reply && dcp_v14_test_ctx.auto_reply_link)
 		dcp_v14_link_receive(dcp_v14_test_ctx.auto_reply_link,
-				     dcp_v14_test_ctx.auto_reply_msg);
+				     dcp_v14_test_ctx.auto_reply_msg, 0);
+	else if (dcp_v14_test_ctx.auto_reply_rpc && dcp_v14_test_ctx.auto_reply_link &&
+		 !(message & BIT_ULL(6))) {
+		struct dcp_v14_link *link = dcp_v14_test_ctx.auto_reply_link;
+		struct apple_dcp_link_stream_layout layout;
+
+		apple_dcp_link_stream_layout(APPLE_DCP_LINK_SIDE_AP, 0, false, &layout);
+		link_event(link, DCP_V14_EVENT_REPLY, apple_dcp_link_rpc_reply(message), 0,
+			   link->rpc + layout.local_offset, link->calls[0].size);
+		link->calls[0].active = false;
+	}
 	return 0;
 }
 
@@ -170,7 +181,7 @@ static void dcp_v14_link_start_bad_ready_marks_failed_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp_v14_link_failed(&link));
 
 	/* Late READY messages must be ignored once startup failed. */
-	dcp_v14_link_receive(&link, DCP_V14_LINK_READY_MSG);
+	dcp_v14_link_receive(&link, DCP_V14_LINK_READY_MSG, 0);
 	KUNIT_EXPECT_EQ(test, link.ready_result, -EPROTO);
 }
 
@@ -224,7 +235,7 @@ static void dcp_v14_link_set_idle_work_null_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test,
 			apple_dcp_link_stream_message(cb_msg, 0, false, &cb_msg),
 			0);
-	dcp_v14_link_receive(&link, cb_msg);
+	dcp_v14_link_receive(&link, cb_msg, 0);
 	KUNIT_ASSERT_EQ(test, link.event_count, 1U);
 
 	dcp_v14_link_set_idle_work(&link, NULL);
@@ -253,6 +264,62 @@ static void dcp_v14_link_call_guarded_null_vetoed_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp_v14_link_failed(&link));
 }
 
+static int dcp_v14_test_ack(void *cookie, u32 tag, const void *in, u32 in_size,
+			    void *out, u32 out_size)
+{
+	return 0;
+}
+
+/* A D589 keeps the receive time of its mailbox message, and 0 stays unknown. */
+static void dcp_v14_link_swap_receive_time_test(struct kunit *test)
+{
+	struct apple_dcp_link_stream_layout layout;
+	struct apple_dcp_link_rpc_header *packet;
+	struct dcp_v14_link link;
+	u64 message;
+
+	dcp_v14_test_setup(test, &link, 0x700000);
+	dcp_v14_test_ctx.auto_reply_link = &link;
+	dcp_v14_test_ctx.has_auto_reply = true;
+	dcp_v14_test_ctx.auto_reply_msg = DCP_V14_LINK_READY_MSG;
+
+	KUNIT_ASSERT_EQ(test, dcp_v14_link_start(&link), 0);
+	dcp_v14_test_ctx.has_auto_reply = false;
+	dcp_v14_test_ctx.auto_reply_rpc = true;
+
+	KUNIT_ASSERT_EQ(test,
+			apple_dcp_link_stream_layout(APPLE_DCP_LINK_SIDE_AP, 0,
+						     false, &layout),
+			0);
+	packet = link.rpc + layout.remote_offset;
+	apple_dcp_link_rpc_header_encode(packet, DCP_V14_TAG_D589,
+					 DCP_V14_D589_IN_SIZE, 0);
+	put_unaligned_le32(7, packet + 1);
+	KUNIT_ASSERT_EQ(test,
+			apple_dcp_link_rpc_message(0,
+						   sizeof(*packet) + DCP_V14_D589_IN_SIZE,
+						   false, &message),
+			0);
+	dcp_v14_link_receive(&link, message, 123456789);
+	KUNIT_ASSERT_EQ(test, dcp_v14_link_pump(&link, 0, dcp_v14_test_ack, NULL), 0);
+	KUNIT_EXPECT_EQ(test, link.completed_swap, 7U);
+	KUNIT_EXPECT_EQ(test, link.completed_swap_ns, 123456789ULL);
+
+	/* An outer A407 submission clears the previous swap completion and time. */
+	KUNIT_ASSERT_EQ(test,
+			dcp_v14_link_call(&link, DCP_V14_TAG('A', 407), NULL, 0,
+					  NULL, 0, 0, dcp_v14_test_ack, NULL),
+			0);
+	KUNIT_EXPECT_EQ(test, link.completed_swap, 0U);
+	KUNIT_EXPECT_EQ(test, link.completed_swap_ns, 0ULL);
+
+	put_unaligned_le32(8, packet + 1);
+	dcp_v14_link_receive(&link, message, 0);
+	KUNIT_ASSERT_EQ(test, dcp_v14_link_pump(&link, 0, dcp_v14_test_ack, NULL), 0);
+	KUNIT_EXPECT_EQ(test, link.completed_swap, 8U);
+	KUNIT_EXPECT_EQ(test, link.completed_swap_ns, 0ULL);
+}
+
 static struct kunit_case dcp_v14_link_test_cases[] = {
 	KUNIT_CASE(dcp_v14_link_start_init_msg_error_frees_dma_test),
 	KUNIT_CASE(dcp_v14_link_start_ep_error_frees_dma_test),
@@ -261,6 +328,7 @@ static struct kunit_case dcp_v14_link_test_cases[] = {
 	KUNIT_CASE(dcp_v14_link_submit_send_fail_clears_active_test),
 	KUNIT_CASE(dcp_v14_link_set_idle_work_null_test),
 	KUNIT_CASE(dcp_v14_link_call_guarded_null_vetoed_test),
+	KUNIT_CASE(dcp_v14_link_swap_receive_time_test),
 	{}
 };
 

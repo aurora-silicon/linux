@@ -46,6 +46,10 @@ struct dcp_v14_link {
 	unsigned int callback_count;
 	/* Callback handlers running on the caller's stack. */
 	unsigned int callback_depth;
+	/* RPC owner only, reset on each outer A407 submission. */
+	u32 completed_swap;
+	/* Mailbox receive time of that swap's D589, 0 if not known. */
+	u64 completed_swap_ns;
 	bool failed;
 	bool enabled;
 	struct work_struct *idle_work;
@@ -81,7 +85,7 @@ struct dcp_v14_link {
 void dcp_v14_link_init(struct dcp_v14_link *link, struct device *dev,
 		       struct apple_rtkit *rtk);
 int dcp_v14_link_start(struct dcp_v14_link *link);
-void dcp_v14_link_receive(struct dcp_v14_link *link, u64 message);
+void dcp_v14_link_receive(struct dcp_v14_link *link, u64 message, u64 received_ns);
 void dcp_v14_link_fail(struct dcp_v14_link *link);
 bool dcp_v14_link_failed(struct dcp_v14_link *link);
 void dcp_v14_link_set_idle_work(struct dcp_v14_link *link, struct work_struct *work);
