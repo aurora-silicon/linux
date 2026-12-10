@@ -2355,9 +2355,10 @@ static void pmp_floor_idle_work(struct work_struct *work)
 }
 
 /*
- * Validate this boot's tables and registers. Then, where the client's power
- * request is admitted first, check that the PMP acknowledges it and that
- * nothing else holds it; otherwise make the single request read.
+ * Validate this boot's tables and registers. For multi-client floors (f->all),
+ * also derive any PS-grouped CPU-client bits from
+ * apple,tunable-soc-device-ps-group so pmp_floor_claim_ps() can assert
+ * unacknowledged clusters; otherwise make the single request read.
  */
 static int pmp_floor_admit(struct pmp_floor *f)
 {
@@ -2374,13 +2375,15 @@ static int pmp_floor_admit(struct pmp_floor *f)
 					&f->layout);
 	if (f->why)
 		return -EINVAL;
-	psg = of_get_property(f->pmp, "apple,tunable-soc-device-ps-group", &plen);
-	if (psg) {
-		if (plen != sizeof(u64)) {
-			f->why = "soc-device-ps-group table";
-			return -EINVAL;
+	if (f->all) {
+		psg = of_get_property(f->pmp, "apple,tunable-soc-device-ps-group", &plen);
+		if (psg) {
+			if (plen != sizeof(u64)) {
+				f->why = "soc-device-ps-group table";
+				return -EINVAL;
+			}
+			f->ps_mask = pmp_floor_cpu_ps_mask(dev, dlen, get_unaligned_le64(psg));
 		}
-		f->ps_mask = pmp_floor_cpu_ps_mask(dev, dlen, get_unaligned_le64(psg));
 	}
 	res = platform_get_resource(to_platform_device(f->dev), IORESOURCE_MEM, 0);
 	if (!res || resource_size(res) < pmp_floor_layout_end(&f->layout)) {
@@ -3266,10 +3269,16 @@ static int pmp_floor_claim_ps(struct pmp_floor *f)
 static void pmp_floor_unclaim_ps(struct pmp_floor *f)
 {
 	unsigned int id;
+	int ret;
 
-	for (id = 0; id < 64; id++)
-		if (f->ps_claimed & BIT_ULL(id))
-			apple_pmp_report_set_state(f->rep, id, false, true);
+	for (id = 0; id < 64; id++) {
+		if (!(f->ps_claimed & BIT_ULL(id)))
+			continue;
+		ret = apple_pmp_report_set_state(f->rep, id, false, true);
+		if (ret)
+			dev_dbg(f->dev, "memory floor: failed to withdraw PS bit %u (%d)\n",
+				id, ret);
+	}
 	f->ps_claimed = 0;
 }
 
