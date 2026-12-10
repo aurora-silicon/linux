@@ -3988,6 +3988,73 @@ mod tests {
         assert!(!fw::classic_pipe_reclaimable(false, true, 5, 6));
     }
 
+    /// A closed context's ContextKill is published only while no other context's work runs, as
+    /// stock publishes a compute exit's kill (`publish_compute_exit`, `kill_unsafe`,
+    /// `foreign_compute_running`, `kill_beside`, g17/runtime/compute_exit.rs). J700 boot
+    /// 970922e7, conc-fault-c arm 2's injector round: the injector's compute hang ran from +2 s,
+    /// beside set X's clients, which kept closing their queues; the firmware crash at +56.5 s
+    /// came in `agx_scheduler`, where stock saw kills published beside other work crash it.
+    #[test]
+    fn test_sksm_kill_hold() {
+        use fw::{sksm_kill_now, KillNow};
+        const MS: u64 = 1_000_000;
+        /* A set X client closes a queue whose graph has not drained while the hang runs: its
+         * kill waits, however long, for the hang to end or the GPU to stall. */
+        assert_eq!(
+            sksm_kill_now(false, false, true, false, false, 0, true),
+            KillNow::Hold
+        );
+        assert_eq!(
+            sksm_kill_now(false, false, true, false, false, 30_000 * MS, true),
+            KillNow::Hold
+        );
+        /* Another context's render in flight holds it too; with neither it goes. */
+        assert_eq!(
+            sksm_kill_now(false, false, false, true, false, 0, true),
+            KillNow::Hold
+        );
+        assert_eq!(
+            sksm_kill_now(false, false, false, false, false, 0, true),
+            KillNow::Now
+        );
+        /* A GPU that retired nothing for five seconds has stopped: the kill goes. */
+        assert_eq!(
+            sksm_kill_now(false, false, true, true, true, 0, false),
+            KillNow::Now
+        );
+        /* A context whose compute failed: its kill waits only for other contexts' compute, ... */
+        assert_eq!(
+            sksm_kill_now(false, true, false, true, false, 0, false),
+            KillNow::Now
+        );
+        assert_eq!(
+            sksm_kill_now(false, true, true, false, false, 4_999 * MS, true),
+            KillNow::Hold
+        );
+        /* ... and goes beside it after five seconds, one per 250 ms. */
+        assert_eq!(
+            sksm_kill_now(false, true, true, false, false, 5_000 * MS, true),
+            KillNow::Beside
+        );
+        assert_eq!(
+            sksm_kill_now(false, true, true, false, false, 5_000 * MS, false),
+            KillNow::Hold
+        );
+        /* M5: a failed context's kill goes at once; another waits at most 26 s. */
+        assert_eq!(
+            sksm_kill_now(true, true, true, true, false, 0, false),
+            KillNow::Now
+        );
+        assert_eq!(
+            sksm_kill_now(true, false, true, true, false, 25_999 * MS, true),
+            KillNow::Hold
+        );
+        assert_eq!(
+            sksm_kill_now(true, false, true, true, false, 26_000 * MS, false),
+            KillNow::Now
+        );
+    }
+
     /// A command a restart publishes again keeps the watchdog's account of it, and its first
     /// expiry after the restart is free, as stock keeps a job's timeout data across its replay
     /// (`take_replay_timeout`, g17/job.rs:618-621). J700 boot 970922e7, conc-fault-c arm 2's

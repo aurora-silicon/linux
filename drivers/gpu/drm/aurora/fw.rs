@@ -558,6 +558,81 @@ impl QuarantineWaiting {
     }
 }
 
+/// A failed context's ContextKill held while other contexts' compute runs goes beside it after
+/// this long (stock `KILL_WAIT_LIMIT_NS`, g17/runtime/compute_exit.rs:26-29).
+const SKSM_KILL_WAIT_LIMIT_NS: u64 = 5_000_000_000;
+/// At most one kill goes beside other contexts' compute per this interval (stock
+/// `PRESSED_KILL_INTERVAL_NS`, g17/runtime/compute_exit.rs:44).
+const SKSM_KILL_BESIDE_INTERVAL_NS: u64 = 250_000_000;
+/// M5: a held kill of a context whose compute did not fail goes this long after it was held
+/// (stock `RECOVERY_WAIT_MS`, g17/timeout.rs:28-29: two-second polls for the allowance, the four
+/// execution renewals and the eight deferrals).
+const SKSM_KILL_RECOVERY_WAIT_NS: u64 = 26_000_000_000;
+
+/// When a closed context's ContextKill is published (`sksm_kill_now`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KillNow {
+    Now,
+    /// Beside other contexts' compute, once held `SKSM_KILL_WAIT_LIMIT_NS`: it takes the
+    /// interval's token.
+    Beside,
+    Hold,
+}
+
+/// Whether a closed context's ContextKill is published now, as stock decides a compute exit's
+/// kill (`publish_compute_exit`, `foreign_compute_running`, `kill_unsafe`, `kill_beside`,
+/// g17/runtime/compute_exit.rs:85-97, 320-372, 690-779). A kill while other contexts' commands
+/// run makes firmware restart the GPU, and repeated ones crash it: stock saw `agx_scheduler`
+/// crash on the M4 Pro after kills published beside work a restart had resumed
+/// (g17/queue/compute/exit.rs:154-158). So:
+/// - the kill of a context whose compute `failed`, whose held commands never retire, waits only
+///   while another context's compute runs (`foreign_compute`), and goes beside it once it was
+///   held `SKSM_KILL_WAIT_LIMIT_NS` (`held_ns`), one per `SKSM_KILL_BESIDE_INTERVAL_NS`
+///   (`token`); on M5 it goes at once;
+/// - any other kill waits while another context's render or compute is in flight; on M5 at
+///   most `SKSM_KILL_RECOVERY_WAIT_NS`;
+/// - either goes at once on a GPU that retired nothing for five seconds (`stalled`).
+///
+/// Stock also lets a failed context's kill go beside under GPU memory pressure, read from its
+/// memory ledger; there is none here.
+pub(crate) fn sksm_kill_now(
+    m5: bool,
+    failed: bool,
+    foreign_compute: bool,
+    foreign_render: bool,
+    stalled: bool,
+    held_ns: u64,
+    token: bool,
+) -> KillNow {
+    if stalled {
+        return KillNow::Now;
+    }
+    if failed {
+        if m5 || !foreign_compute {
+            KillNow::Now
+        } else if token && held_ns >= SKSM_KILL_WAIT_LIMIT_NS {
+            KillNow::Beside
+        } else {
+            KillNow::Hold
+        }
+    } else if (m5 && held_ns >= SKSM_KILL_RECOVERY_WAIT_NS) || !(foreign_compute || foreign_render)
+    {
+        KillNow::Now
+    } else {
+        KillNow::Hold
+    }
+}
+
+/// A closed context's ContextKill held for a moment without other contexts' work
+/// (`Firmware::kill_or_hold`). It keeps the context, and with it the scheduler page the kill
+/// names, until the kill is published.
+struct HeldKill {
+    ctx: Arc<crate::queue::SksmContext>,
+    cookie: u64,
+    failed: bool,
+    since: u64,
+}
+
 /// Take every entry of `slots` that `ready` accepts and pass it to `release` with no lock held
 /// (releasing an entry can drop the last reference to a VM, which may need the quarantine and
 /// pool locks). Candidates are found under one lock hold and recorded as bits; each is then
@@ -2544,6 +2619,11 @@ pub(crate) struct Firmware {
         Mutex<[Option<KBox<crate::queue::SksmRenderGraph>>; SKSM_RENDER_GRAPH_SLOTS]>,
     /// The quarantined SKSM graphs an event pass sweeps the quarantine for.
     sksm_quarantine_waiting: QuarantineWaiting,
+    /// Closed contexts' ContextKills held while other contexts' work runs (`kill_or_hold`).
+    #[pin]
+    held_kills: Mutex<KVec<HeldKill>>,
+    /// When the last held kill went beside other contexts' compute (`KillNow::Beside`).
+    kill_beside_at: AtomicU64,
     /// SKSM queues open, each of which may need a render graph for its first render pair
     /// (`render_pair_demand`).
     sksm_queues: AtomicU32,
@@ -2753,6 +2833,8 @@ impl Firmware {
                 quarantined_sksm_comp <- new_mutex!([const { None }; SKSM_COMP_GRAPH_SLOTS]),
                 quarantined_sksm_render <- new_mutex!([const { None }; SKSM_RENDER_GRAPH_SLOTS]),
                 sksm_quarantine_waiting: QuarantineWaiting::new(),
+                held_kills <- new_mutex!(KVec::new()),
+                kill_beside_at: AtomicU64::new(0),
                 sksm_queues: AtomicU32::new(0),
                 render_sibling_owners <- new_mutex!(KVec::new()),
                 sksm_target_arena <- new_mutex!(VaArena::new(
@@ -8050,6 +8132,143 @@ impl Firmware {
         (word >> SKSM_COMP_QID_BASE) & (u64::MAX >> (u64::BITS as usize - SKSM_COMP_GRAPH_SLOTS))
     }
 
+    /// Whether another context's compute and render run, a command pending on a registered SKSM
+    /// slot none of whose QIDs is the context's (`own`), and whether the GPU stalled, retiring
+    /// nothing for five seconds (stock `foreign_compute_running`, `kill_unsafe`, `since_retired`,
+    /// `LIVENESS_NS`, g17/runtime/compute_exit.rs:699-779).
+    fn foreign_work(&self, own: u128, now: u64) -> (bool, bool, bool) {
+        let slots = self.slots.lock();
+        let (mut compute, mut render, mut retired_at) = (false, false, 0u64);
+        for (qid, e) in slots.iter().enumerate() {
+            let Some(e) = e.as_ref() else {
+                continue;
+            };
+            retired_at = retired_at.max(e.slot.newest_retired().1);
+            let Some(w) = e.watch.and_then(|w| w.sksm) else {
+                continue;
+            };
+            let mine = |q: u32| 1u128.checked_shl(q).is_some_and(|bit| own & bit != 0);
+            if mine(qid as u32) || (w.render && mine(e.aux_qid)) || e.slot.in_flight() == 0 {
+                continue;
+            }
+            if w.render {
+                render = true;
+            } else {
+                compute = true;
+            }
+        }
+        let stalled = retired_at == 0 || now.saturating_sub(retired_at) >= SKSM_LIVENESS_NS;
+        (compute, render, stalled)
+    }
+
+    /// `sksm_kill_now` for a kill of the context whose queues are `own`, held `held_ns`.
+    fn kill_decision(&self, own: u128, failed: bool, held_ns: u64, now: u64) -> KillNow {
+        let (compute, render, stalled) = self.foreign_work(own, now);
+        let token = now.saturating_sub(self.kill_beside_at.load(Ordering::Relaxed))
+            >= SKSM_KILL_BESIDE_INTERVAL_NS;
+        sksm_kill_now(
+            self.spec.is_m5_family(),
+            failed,
+            compute,
+            render,
+            stalled,
+            held_ns,
+            token,
+        )
+    }
+
+    /// Publish the ContextKill of closed context `ctx` with `cookie`, or hold it while other
+    /// contexts' work runs (`sksm_kill_now`), as stock publishes a closed context's kill from its
+    /// event worker only then (`service_compute_exit`). A held kill goes on a later quarantine
+    /// sweep or watchdog pass (`post_held_kills`); the context's graphs wait in the quarantine
+    /// for its acknowledgement meanwhile. `failed`: the context's compute failed.
+    pub(crate) fn kill_or_hold(
+        &self,
+        ctx: &Arc<crate::queue::SksmContext>,
+        cookie: u64,
+        failed: bool,
+    ) {
+        let now = crate::fence::now_ns();
+        if self.kill_decision(ctx.qid_mask(), failed, 0, now) == KillNow::Hold {
+            let kill = HeldKill {
+                ctx: ctx.clone(),
+                cookie,
+                failed,
+                since: now,
+            };
+            if self.held_kills.lock().push(kill, GFP_KERNEL).is_ok() {
+                return;
+            }
+        }
+        let _ = self.sksm_context_kill(ctx.scheduler_va(), cookie);
+    }
+
+    /// Publish the held kills that may go now (`kill_or_hold`), oldest first. Runs on every
+    /// quarantine sweep, which an event pass queues while a killed graph waits there, and on the
+    /// progress watchdog's passes, which run while other contexts' commands are pending: a pass
+    /// after their work ended, as stock's event worker looks again every `KILL_RETRY_NS`
+    /// (`kill_retry_delay`, g17/runtime/compute_exit.rs:715-726).
+    fn post_held_kills(&self) {
+        loop {
+            if !self.is_healthy() || self.is_classic_recovering() {
+                return;
+            }
+            let now = crate::fence::now_ns();
+            let (kill, why, held_ns) = {
+                let mut held = self.held_kills.lock();
+                let mut pick = None;
+                for (i, k) in held.iter().enumerate() {
+                    let held_ns = now.saturating_sub(k.since);
+                    let why = self.kill_decision(k.ctx.qid_mask(), k.failed, held_ns, now);
+                    if why != KillNow::Hold {
+                        pick = Some((i, why, held_ns));
+                        break;
+                    }
+                }
+                let Some((i, why, held_ns)) = pick else {
+                    return;
+                };
+                let Ok(kill) = held.remove(i) else {
+                    return;
+                };
+                (kill, why, held_ns)
+            };
+            if why == KillNow::Beside {
+                self.kill_beside_at.store(now.max(1), Ordering::Relaxed);
+            }
+            let posted = self.sksm_context_kill(kill.ctx.scheduler_va(), kill.cookie);
+            if !self.raw_dev.is_null() {
+                // SAFETY: `raw_dev` is live for `Firmware` lifetime.
+                let dev: &kernel::device::Device =
+                    unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                let failed = if kill.failed {
+                    ", its compute failed"
+                } else {
+                    ""
+                };
+                let beside = if why == KillNow::Beside {
+                    "; beside their compute"
+                } else {
+                    ""
+                };
+                let taken = if posted {
+                    ""
+                } else {
+                    "; firmware did not take it"
+                };
+                dev_warn!(
+                    dev,
+                    "ContextKill of a closed context (cookie {:#x}{}) published after {} ms held while other contexts' work ran{}{}\n",
+                    kill.cookie,
+                    failed,
+                    held_ns / 1_000_000,
+                    beside,
+                    taken,
+                );
+            }
+        }
+    }
+
     /// Let quarantined SKSM compute/render graphs go whose firmware contexts have acknowledged
     /// `ContextKill` (`EVENT_TAG_CTX_KILLED`), or, with no kill posted, finished draining or
     /// crossed a full GPU recovery (`reset_generation` advanced); every one once firmware stopped
@@ -8059,6 +8278,8 @@ impl Firmware {
     /// recovery ends; never in a client's checkout or QID allocation, which would wait for the
     /// graph's FreeListRelease round trip (stock `service_compute_pools`).
     pub(crate) fn reclaim_quarantined_sksm(&self) {
+        /* A held kill that may go now goes first: its graphs wait here for it. */
+        self.post_held_kills();
         let cur_rgen = self.reset_generation();
         let stopped = self.stopped();
         /* After a `fail_stop`, firmware may still run and drain a graph's work; nothing it can
@@ -8902,6 +9123,8 @@ impl Firmware {
                 Self::fail_sksm_vm(&slots, t);
             }
         }
+        /* A closed context's kill held while this work ran may go now. */
+        self.post_held_kills();
         let w =
             self.progress_watchdog.load(Ordering::Acquire) as usize as *mut shim::DelayedWorkCtx;
         if let Some(t) = timed_out {
@@ -9641,6 +9864,9 @@ impl Firmware {
             );
             drop(rend);
             self.sksm_quarantine_waiting.clear();
+            /* Nothing is killed any more: the held kills' contexts go. */
+            let held = core::mem::take(&mut *self.held_kills.lock());
+            drop(held);
         }
         {
             /* Firmware is stopped: nothing can still run in a quarantined pipe. */

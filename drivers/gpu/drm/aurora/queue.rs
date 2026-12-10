@@ -2210,7 +2210,7 @@ impl SksmContext {
     }
 
     /// The scheduler page queue records, configurations and kicks name.
-    fn scheduler_va(&self) -> u64 {
+    pub(crate) fn scheduler_va(&self) -> u64 {
         self.page.gpu_va
     }
 
@@ -2246,7 +2246,7 @@ impl SksmContext {
         }
     }
 
-    fn qid_mask(&self) -> u128 {
+    pub(crate) fn qid_mask(&self) -> u128 {
         u128::from(self.qids[0].load(Ordering::Relaxed))
             | (u128::from(self.qids[1].load(Ordering::Relaxed)) << 64)
     }
@@ -2254,30 +2254,32 @@ impl SksmContext {
     /// Kill the context, once, with `cookie` (`ContextKill`, naming its scheduler page, as stock's
     /// does, g17/runtime/compute_exit.rs:414): every queue of it stops. Returns the cookie the
     /// context was killed with, an earlier one if it was killed already, or 0 when it was not and
-    /// `post` is false. A kill firmware may not have taken still counts, so the page is kept.
-    fn kill(&self, cookie: u64, post: bool) -> u64 {
+    /// `post` is false. The kill is published now or held while other contexts' work runs
+    /// (`Firmware::kill_or_hold`; `failed`: the context's compute failed). A kill firmware may
+    /// not have taken yet still counts, so the page is kept.
+    fn kill(self: &Arc<Self>, cookie: u64, post: bool, failed: bool) -> u64 {
         let held = self.kill_cookie.load(Ordering::Acquire);
         if held != 0 || !post {
             return held;
         }
-        let _ = self.fw.sksm_context_kill(self.scheduler_va(), cookie);
-        match self
-            .kill_cookie
-            .compare_exchange(0, cookie, Ordering::AcqRel, Ordering::Acquire)
+        if let Err(held) =
+            self.kill_cookie
+                .compare_exchange(0, cookie, Ordering::AcqRel, Ordering::Acquire)
         {
-            Ok(_) => cookie,
-            Err(held) => held,
+            return held;
         }
+        self.fw.kill_or_hold(self, cookie, failed);
+        cookie
     }
 
     /// The kill of a graph of this context its slot's watchdog posted (`watchdog`, 0 for none),
-    /// else the context's, posting one with `cookie` if `post`.
-    fn graph_kill(&self, watchdog: u64, cookie: u64, post: bool) -> u64 {
+    /// else the context's, posting one with `cookie` if `post` (`kill`).
+    fn graph_kill(self: &Arc<Self>, watchdog: u64, cookie: u64, post: bool, failed: bool) -> u64 {
         if watchdog != 0 {
             self.note_kill(watchdog);
             return watchdog;
         }
-        self.kill(cookie, post)
+        self.kill(cookie, post, failed)
     }
 
     fn note_published(&self) {
@@ -11349,7 +11351,7 @@ impl Queue {
             .fw
             .sksm_release_scheduler_state(ctx.cpu(), ctx.scheduler_va())
         {
-            ctx.kill((u64::from(self.qid) + 1) | (1u64 << 62), true);
+            ctx.kill((u64::from(self.qid) + 1) | (1u64 << 62), true, false);
         }
     }
 
@@ -11419,6 +11421,7 @@ impl Queue {
                         slot.watchdog_kill(),
                         (u64::from(qid) + 1) | (sc.submitted.wrapping_add(1) << 16),
                         true,
+                        failed,
                     );
                     self.fw.log_sksm_quarantine(
                         "compute",
@@ -11451,6 +11454,7 @@ impl Queue {
                 slot.watchdog_kill(),
                 (u64::from(qid) + 1) | (sc.submitted.wrapping_add(1) << 16),
                 kill,
+                failed,
             );
             /* Keep VM/ASID pinned (user BOs go to the scratch page once userspace has
              * released the VM and no queue uses it) so firmware never triggers an
@@ -11543,6 +11547,7 @@ impl Queue {
                             | (sr.submitted.wrapping_add(1) << 16)
                             | (1u64 << 63),
                         true,
+                        failed,
                     );
                     let (d_ta, d_fs) = sr.read_pair_done();
                     self.fw.log_sksm_quarantine(
@@ -11572,6 +11577,7 @@ impl Queue {
             let kill_cookie = sr.ctx.kill(
                 (u64::from(sr.fs_qid) + 1) | (sr.submitted.wrapping_add(1) << 16) | (1u64 << 63),
                 kill,
+                failed,
             );
             let (d_ta, d_fs) = sr.read_pair_done();
             self.fw.log_sksm_quarantine(
