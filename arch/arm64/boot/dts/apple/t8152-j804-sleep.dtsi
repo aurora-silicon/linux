@@ -95,7 +95,7 @@
 		 * SMC.OutboxNotEmpty (237), MTP.OutboxNotEmpty (48).
 		 */
 		apple,wake-enable = <165 181 237 48>;
-		/* PMU RTC: peripheral source 2, routed through NUB.SPMI0.SW3 (wake source 152). */
+		/* PMU RTC: peripheral source 2, routed through NUB.SPMI0.SW3 (wake source 165). */
 		apple,spmi-pmu-sources = <0x600 0x4>;
 		apple,display-coprocessors = <&dcp_sleep>, <&dcpext_iboot>, <&dcpext1_iboot>;
 		apple,apcie = <&apcie_shared>;
