@@ -753,6 +753,7 @@
 			#address-cells = <1>;
 			#size-cells = <0>;
 			power-domains = <&ps_i2c2>;
+			resets = <&ps_i2c2>;
 			status = "disabled";
 		};
 
@@ -1795,6 +1796,7 @@
 			#address-cells = <1>;
 			#size-cells = <0>;
 			power-domains = <&ps_i2c0>;
+			resets = <&ps_i2c0>;
 			status = "disabled";
 		};
 
