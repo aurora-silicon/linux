@@ -191,6 +191,10 @@ impl Job {
             if slept_us >= max_us {
                 return Err(ETIMEDOUT);
             }
+            /* A killed client leaves at once, as from the fence wait (interruptible). */
+            if shim::cond_resched_or_fatal() {
+                return Err(EINTR);
+            }
             kernel::time::delay::fsleep(kernel::time::Delta::from_micros(50));
             slept_us = slept_us.saturating_add(50);
         }

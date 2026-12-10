@@ -1513,7 +1513,13 @@ fn alloc_sksm_wn<'a>(
         }
         match vm.sksm_wn_holder_fence() {
             Some(f) => shim::fence_wait(f.raw(), wait_ms)?,
-            None => fsleep(Delta::from_micros(50)),
+            None => {
+                /* A killed client leaves at once, as from the fence wait (interruptible). */
+                if shim::cond_resched_or_fatal() {
+                    return Err(EINTR);
+                }
+                fsleep(Delta::from_micros(50));
+            }
         }
     }
     Err(ETIMEDOUT)
