@@ -17140,9 +17140,28 @@ static int dcp_platform_restore(struct device *dev)
 }
 #endif
 
+static __maybe_unused int dcp_platform_pm_prepare(struct device *dev)
+{
+	struct apple_dcp *dcp = dev_get_drvdata(dev);
+	int ret = dcp_platform_prepare(dev);
+
+	if (ret >= 0 && dcp && pm_suspend_via_firmware())
+		dcp_hdcp_pm_sleep(dcp, true);
+	return ret;
+}
+
+static __maybe_unused void dcp_platform_pm_complete(struct device *dev)
+{
+	struct apple_dcp *dcp = dev_get_drvdata(dev);
+
+	dcp_platform_complete(dev);
+	if (dcp)
+		dcp_hdcp_pm_sleep(dcp, false);
+}
+
 static const struct dev_pm_ops dcp_platform_pm_ops = {
-	.prepare = pm_sleep_ptr(dcp_platform_prepare),
-	.complete = pm_sleep_ptr(dcp_platform_complete),
+	.prepare = pm_sleep_ptr(dcp_platform_pm_prepare),
+	.complete = pm_sleep_ptr(dcp_platform_pm_complete),
 	.suspend = pm_sleep_ptr(dcp_platform_suspend),
 	.resume = pm_sleep_ptr(dcp_platform_resume),
 #ifdef CONFIG_HIBERNATION

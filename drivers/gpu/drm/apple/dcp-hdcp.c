@@ -98,6 +98,8 @@ struct dcp_hdcp {
 	bool cancel;
 	/* DCP was told @session is encrypted, and offers no other until it closes it. */
 	bool authed;
+	/* From a deep sleep's prepare to its complete: no session is taken. */
+	bool sleeping;
 	/* The AP authenticates again on it: DCP is not told. Only on @wq. */
 	bool quiet;
 	struct dcp_hdcp_event queue[DCP_HDCP_QUEUE];
@@ -440,7 +442,8 @@ static void dcp_hdcp_sync_locked(struct dcp_hdcp *h)
 	u8 type;
 
 	relay = READ_ONCE(h->relay) != NULL;
-	a = dcp_hdcp_bind(&h->link, relay, apple_sep_hdcp_available(), now);
+	a = dcp_hdcp_bind(&h->link, relay,
+			  apple_sep_hdcp_available() && !READ_ONCE(h->sleeping), now);
 	dcp_hdcp_want(h, &want, &type);
 	b = dcp_hdcp_request(&h->link, want, type, now);
 	dcp_hdcp_apply(h, a == DCP_HDCP_TEARDOWN ? a : b);
@@ -1301,6 +1304,24 @@ void dcp_hdcp_quiesce(struct apple_dcp *dcp)
 
 	dcp_hdcp_link_changed(dcp);
 	if (h)
+		flush_work(&h->teardown_work);
+}
+
+/*
+ * Around a deep sleep, from the PM prepare. The SEP may be told to sleep before
+ * the display's suspend (T6040, T6041). It takes no commands from then on, and
+ * sleeping with a session open resets the Mac. So end the session before any
+ * device suspends and take no other until the sleep is over, or was refused.
+ */
+void dcp_hdcp_pm_sleep(struct apple_dcp *dcp, bool sleep)
+{
+	struct dcp_hdcp *h = READ_ONCE(dcp->hdcp);
+
+	if (!h || READ_ONCE(h->sleeping) == sleep)
+		return;
+	WRITE_ONCE(h->sleeping, sleep);
+	dcp_hdcp_sync(h);
+	if (sleep)
 		flush_work(&h->teardown_work);
 }
 
