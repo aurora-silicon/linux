@@ -114,6 +114,7 @@ struct dcp_hdcp {
 	struct work_struct event_work;
 	struct work_struct teardown_work;
 	struct delayed_work reauth_work;
+	/* Not on wq: it takes connection_mutex, which dcp_hdcp_quiesce() flushes wq under. */
 	struct work_struct prop_work;
 	struct work_struct relay_work;
 	struct work_struct caps_work;
@@ -430,7 +431,7 @@ static void dcp_hdcp_apply(struct dcp_hdcp *h, enum dcp_hdcp_action action)
 	} else if (action == DCP_HDCP_KICK) {
 		mod_delayed_work(h->wq, &h->reauth_work, 0);
 	}
-	queue_work(h->wq, &h->prop_work);
+	schedule_work(&h->prop_work);
 }
 
 /* The bound state of both sides, then what the connector asks for. */
@@ -624,7 +625,7 @@ static void dcp_hdcp_run(struct dcp_hdcp *h)
 	if (action != DCP_HDCP_TEARDOWN)
 		dcp_hdcp_apply(h, action);
 	else
-		queue_work(h->wq, &h->prop_work);
+		schedule_work(&h->prop_work);
 }
 
 /* Takes the session DCP holds for a new authentication, if one may start now. */
@@ -692,7 +693,7 @@ static void dcp_hdcp_close(struct dcp_hdcp *h, struct apple_epic_service *servic
 	if (h->session == service)
 		h->session = NULL;
 	spin_unlock_irqrestore(&h->svc_lock, flags);
-	queue_work(h->wq, &h->prop_work);
+	schedule_work(&h->prop_work);
 }
 
 static void dcp_hdcp_event_work(struct work_struct *work)
