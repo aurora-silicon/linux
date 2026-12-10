@@ -6502,6 +6502,12 @@ impl Queue {
         {
             m5_render_pool_fits(&self.m5_render_need(cmd)?)?;
         }
+        /* Classic firmware takes a render's attachments: mapped for it, as stock checks them. */
+        if self.spec.is_classic() {
+            let att = &cmd.attachments;
+            self.vm
+                .check_attachments(att.ranges.get(..att.count).ok_or(EINVAL)?)?;
+        }
         Ok(())
     }
 
@@ -9009,6 +9015,14 @@ impl Queue {
                                 &geo,
                                 self.vm.asid(),
                                 target_stamp,
+                            );
+                            cmd::encode_classic_fs_attachments(
+                                fs_s,
+                                is_g15_abi,
+                                cmd.attachments
+                                    .ranges
+                                    .get(..cmd.attachments.count)
+                                    .unwrap_or(&[]),
                             );
                         }
                         rw.clean_range_nodsb(ta_work_off, 0x940);

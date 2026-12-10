@@ -326,8 +326,9 @@ impl AuroraFile {
                     );
         }
         /* Where a queue runs its renders on two pairs, ordered by their attachments (stock
-         * takes them on every M5, `DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS`). */
-        if reg.spec.render_pairs() > 1 {
+         * takes them on every M5, `DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS`), and on Classic, whose
+         * firmware takes a render's fragment attachments (stock g16/engine.rs:4267-4273). */
+        if reg.spec.render_pairs() > 1 || reg.spec.is_classic() {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_RENDER_ATTACHMENTS);
         }

@@ -7386,6 +7386,48 @@ mod tests {
         assert!(ring::RenderLimits::of(max).attachments);
     }
 
+    /// Classic takes a render's fragment attachments, which its firmware gets in the FS
+    /// microsequence as stock writes them: each range 128-byte granular with its block count,
+    /// then the count, and the finalize record's flag (`render_attachments_for`,
+    /// g16/encode/render.rs:918-938). G17P, with one pair, is not offered them.
+    #[test]
+    fn test_classic_fragment_attachments() {
+        for (id, classic) in [(0x8132, true), (0x6030, true), (0x8140, false)] {
+            let spec = ok!(chip::lookup_by_id(id));
+            assert_eq!(ring::RenderLimits::of(spec).attachments, classic);
+        }
+        let get32 = |q: &[u8], off: usize| -> u32 {
+            q.get(off..off + 4)
+                .and_then(|b| <[u8; 4]>::try_from(b).ok())
+                .map_or(0, u32::from_le_bytes)
+        };
+        let get64 = |q: &[u8], off: usize| -> u64 {
+            u64::from(get32(q, off)) | (u64::from(get32(q, off + 4)) << 32)
+        };
+        let ranges = [
+            (0x10_d700_0040u64, 0x10_d700_0040 + 0x7e_9000),
+            (0x10_d500_0000, 0x10_d500_0000 + 0x80),
+            (0x10_d600_0000, 0x10_d600_0000 + 0x1f_a400),
+        ];
+        for (g15, finalize) in [(false, 0x288usize), (true, 0x280)] {
+            let mut q = [0u8; 0x380];
+            cmd::encode_classic_fs_attachments(&mut q, g15, &ranges);
+            assert_eq!(get64(&q, 0xa8), 0x10_d700_0000);
+            assert_eq!(get32(&q, 0xb0), 0x7e_9080 / 128);
+            assert_eq!(get32(&q, 0xb4), 0x0001_0018);
+            assert_eq!(get64(&q, 0xb8), 0x10_d500_0000);
+            assert_eq!(get32(&q, 0xc0), 1);
+            assert_eq!(get32(&q, 0xd0), 0x1f_a400 / 128);
+            assert_eq!(get32(&q, 0x1a8), 3);
+            assert_eq!(q.get(finalize + 0xa4).copied(), Some(1));
+            /* None: no count, no flag. */
+            let mut q = [0u8; 0x380];
+            cmd::encode_classic_fs_attachments(&mut q, g15, &[]);
+            assert_eq!(get32(&q, 0x1a8), 0);
+            assert_eq!(q.get(finalize + 0xa4).copied(), Some(0));
+        }
+    }
+
     /// A render takes a pair of its queue as stock's admission picks one for an owner
     /// (`acquire_for`; `a_shallow_two_pair_queue_stays_on_its_busy_pair`,
     /// `an_unsustained_two_pair_queue_stays_on_one_pair_until_full`,

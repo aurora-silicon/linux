@@ -96,7 +96,8 @@ pub(crate) struct RenderLimits {
     /// The compute flags the tier takes.
     pub(crate) compute_flags: u32,
     /// Render packets take `DRM_AURORA_SUB_ATTACHMENTS` (`DRM_AURORA_FEAT_RENDER_ATTACHMENTS`):
-    /// where a queue runs its renders on two pairs, which the attachments order.
+    /// where a queue runs its renders on two pairs, which the attachments order, and on Classic,
+    /// whose firmware takes them.
     pub(crate) attachments: bool,
 }
 
@@ -123,7 +124,7 @@ impl RenderLimits {
             classic: spec.is_classic(),
             render_flags,
             compute_flags,
-            attachments: spec.render_pairs() > 1,
+            attachments: spec.render_pairs() > 1 || spec.is_classic(),
         }
     }
 

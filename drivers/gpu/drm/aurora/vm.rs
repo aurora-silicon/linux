@@ -2786,6 +2786,37 @@ impl Vm {
         st != uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_OK
     }
 
+    /// Check that a Classic render's attachment ranges (`[start, end)`), 128-byte granular, are
+    /// mapped readable and writable, as stock checks them before firmware takes them
+    /// (`check_attachments`, `SpanBatch`, g16/command.rs:933-963, 1074-1097): ENOENT where a
+    /// span is not all mapped, else EACCES where a mapping lacks the access.
+    pub(crate) fn check_attachments(&self, ranges: &[(u64, u64)]) -> Result {
+        let rw = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ
+            | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE;
+        let g = self.inner.lock();
+        for &(start, end) in ranges {
+            if end > u64::MAX - 127 {
+                return Err(EINVAL);
+            }
+            let first = start & !127;
+            let last = (end + 127) & !127;
+            if (last - first) / 128 > u64::from(u32::MAX) {
+                return Err(EINVAL);
+            }
+            let mut denied = false;
+            let mut va = first;
+            while va < last {
+                let (m_va, m) = g.mappings.find(va).ok_or(ENOENT)?;
+                denied |= m.prot & rw != rw;
+                va = m_va.saturating_add(m.size);
+            }
+            if denied {
+                return Err(EACCES);
+            }
+        }
+        Ok(())
+    }
+
     /// Resolve a writable user GPU VA covering an 8-byte timestamp cell to `(bo, byte_offset)`.
     pub(crate) fn lookup_bo_at_va(&self, va: u64) -> Option<(ARef<AuroraBo>, usize)> {
         let end = va.checked_add(8)?;

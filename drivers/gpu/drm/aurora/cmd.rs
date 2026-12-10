@@ -1750,6 +1750,30 @@ pub(crate) fn encode_classic_ta_v26(
     put_u32(q, f + 0x94, 0x4000_0002);
 }
 
+/// A Classic render's fragment attachments in its FS microsequence `q`: each range its tile stores
+/// may write, 128-byte granular, their count, and the finalize record's flag that there are some,
+/// written after the rest as stock writes them (`render_attachments_for`,
+/// g16/encode/render.rs:918-938; g16/engine.rs:4267-4273). `ranges` are `[start, end)`, at most
+/// `MAX_ATTACHMENTS`, each checked mapped (`Vm::check_attachments`).
+pub(crate) fn encode_classic_fs_attachments(q: &mut [u8], is_g15s: bool, ranges: &[(u64, u64)]) {
+    const BASE: usize = 0xa8;
+    let f: usize = if is_g15s { 0x280 } else { 0x288 };
+    let ranges = ranges.get(..ranges.len().min(16)).unwrap_or(&[]);
+    for (i, &(start, end)) in ranges.iter().enumerate() {
+        let first = start & !127;
+        let last = end.wrapping_add(127) & !127;
+        let off = BASE + 16 * i;
+        put_u64(q, off, first);
+        put_u32(q, off + 8, (last.wrapping_sub(first) / 128) as u32);
+        put_u16(q, off + 0xc, 0x18);
+        put_u16(q, off + 0xe, 1);
+    }
+    put_u32(q, BASE + 0x100, ranges.len() as u32);
+    if let Some(flag) = q.get_mut(f + 0xa4) {
+        *flag = u8::from(!ranges.is_empty());
+    }
+}
+
 /// Wire-exact Classic 27.2 (26B123 G16G & G15S) Fragment descriptor (0xca0 B) + microsequence (0x380/0x340 B).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_classic_fs_v26(
