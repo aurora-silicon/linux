@@ -315,6 +315,11 @@ pub(crate) struct M5Board {
     /// The board's own HW data words where the generic encoding leaves others, at their offsets
     /// in the board's HW data (stock `Board::hw_words`, :2938-2940).
     pub(crate) hw_words: &'static [(usize, u32)],
+    /// A common-interface board's power-policy and region C words where its own differ from the
+    /// J813 template's, at their common 26A428 offsets (stock `Board::policy_words`,
+    /// `region_c_words`, g17/fw/m5/initdata.rs:2941-2946).
+    pub(crate) policy_words: &'static [(usize, u32)],
+    pub(crate) region_c_words: &'static [(usize, u32)],
 }
 
 /// The main-domain state frequencies of every T6050 board, MHz (stock g17/fw/m5/initdata.rs:3643
@@ -412,6 +417,8 @@ pub(crate) static M5_J714: M5Board = M5Board {
     common26: false,
     perf_state_count: 13,
     hw_words: &[],
+    policy_words: &[],
+    region_c_words: &[],
 };
 
 /// J716c ADT perf-states / perf-states-sram: four tables (0 == 3, 1 == 2) (stock
@@ -506,6 +513,8 @@ pub(crate) static M5_J716C: M5Board = M5Board {
     common26: false,
     perf_state_count: 13,
     hw_words: &[],
+    policy_words: &[],
+    region_c_words: &[],
 };
 
 /// The eight-cluster operand state (stock `g17/fw/compute.rs:243` `OperandState::EIGHT_BY_TEN`).
@@ -668,6 +677,8 @@ pub(crate) static M5_J775D: M5Board = M5Board {
     common26: false,
     perf_state_count: 13,
     hw_words: &[],
+    policy_words: &[],
+    region_c_words: &[],
 };
 
 /// One-table states (MHz, core mV, SRAM mV), the other tables 0 (stock initdata.rs:3683
@@ -714,7 +725,9 @@ const OPERAND_ONE_BY_TEN: M5Operand = M5Operand {
 
 /// M5 (T8142, MacBook Air J813): one cluster of ten core slots, eight enabled, on the common
 /// 26A428 interface (stock `g17/fw/m5/initdata.rs:3076-3117` `J813`, `hw/t8142.rs:64-87` `BASE`).
-pub(crate) static M5_J813: M5Board = M5Board {
+pub(crate) static M5_J813: M5Board = M5_J813_BASE;
+
+const M5_J813_BASE: M5Board = M5Board {
     board: "J813",
     id_variant: 2,
     num_dies: 1,
@@ -760,6 +773,125 @@ pub(crate) static M5_J813: M5Board = M5Board {
         (0x2720, 1),
         (0x2724, 0),
     ],
+    policy_words: &[],
+    region_c_words: &[],
+};
+
+/// `/arm-io/sgx` `gpu-num-perf-states` on the J704 (stock initdata.rs:3151).
+const J704_GPU_NUM_PERF_STATES: u32 = 13;
+
+/// `/arm-io/sgx` `perf-states` (MHz, mV) and `perf-states-sram` (mV) of the J704 (stock
+/// initdata.rs:3155-3160 `J704_GPU_PERF_STATES`).
+#[rustfmt::skip]
+const J704_GPU_PERF_STATES: [M5PerfState; 14] = one_table([
+    (0, 125, 770), (338, 610, 770), (486, 625, 770), (636, 655, 770),
+    (796, 700, 770), (888, 725, 770), (988, 745, 770), (1084, 775, 775),
+    (1182, 805, 805), (1278, 840, 840), (1374, 885, 885), (1470, 940, 940),
+    (1578, 1010, 1010), (1620, 1030, 1030),
+]);
+
+/// The J704's rows of `/arm-io/aon-ptd` `ptd_data_table` the firmware reads: RT0g first, then
+/// LFCR, LFXG and PLXG (stock initdata.rs:3162-3170 `J704_AON_RECORDS`).
+static AON_PTD_J704: [[u32; 3]; 4] = [
+    [0x6730_5452, 0x0028_0001, 0x0000_1401],
+    [0x5243_464c, 0x00b1_0001, 0x0000_ff01],
+    [0x4758_464c, 0x014f_0001, 0x0000_ff01],
+    [0x4758_4c50, 0x014e_0001, 0x0000_ff01],
+];
+
+/// The J704's maximum GPU power, mW: 1.030 V x 37000 mA with `gpu-supports-higher-mA` (stock
+/// initdata.rs:3172-3175 `J704_MAX_POWER_MW`).
+const J704_MAX_POWER_MW: u32 = 38110;
+/// `gpu-num-perf-states` x 100.
+const J704_PERF_LIMIT: u32 = J704_GPU_NUM_PERF_STATES * 100;
+
+/// Each state's power relative to the top state from the M5 GPU power model (stock
+/// initdata.rs:3177-3188 `J704_GPU_RELATIVE_POWER`); no auxiliary domain.
+#[rustfmt::skip]
+static J704_RELATIVE_POWER: [[u32; 14]; 2] = [
+    [0, 0x4138_5b11, 0x4172_22f9, 0x41a0_41e5, 0x41d9_6af3, 0x41ff_232c, 0x4213_732e,
+     0x422d_41a8, 0x424a_568b, 0x426d_5038, 0x428e_b19f, 0x42ae_ef46, 0x42c4_1dd3, 0x42c8_0000],
+    [0; 14],
+];
+
+/// The J704's power-policy words (common 26A428 offsets) where they differ from the J813's: the
+/// same quantities from its own state count and maximum power (stock initdata.rs:3190-3221
+/// `J704_POLICY_WORDS`).
+#[rustfmt::skip]
+const J704_POLICY_WORDS: &[(usize, u32)] = &[
+    // gpu-num-perf-states x 100.
+    (0x0048, J704_PERF_LIMIT), (0x0088, J704_PERF_LIMIT), (0x0a04, J704_PERF_LIMIT),
+    (0x0a08, J704_PERF_LIMIT), (0x0a48, J704_PERF_LIMIT), (0x0abc, J704_PERF_LIMIT),
+    (0x0b8c, J704_PERF_LIMIT), (0x22d4, J704_PERF_LIMIT), (0x236c, J704_PERF_LIMIT),
+    (0x2370, J704_PERF_LIMIT), (0x23b0, J704_PERF_LIMIT), (0x2928, J704_PERF_LIMIT),
+    (0x2bd0, J704_PERF_LIMIT), (0x2bd4, J704_PERF_LIMIT), (0x2c14, J704_PERF_LIMIT),
+    (0x2d60, J704_PERF_LIMIT), (0x2e1c, J704_PERF_LIMIT), (0x2fb4, J704_PERF_LIMIT),
+    (0x2fb8, J704_PERF_LIMIT), (0x3020, J704_PERF_LIMIT), (0x3024, J704_PERF_LIMIT),
+    (0x3030, J704_PERF_LIMIT), (0x3064, J704_PERF_LIMIT),
+    // The same as a float and in 16.16.
+    (0x22b0, 0x44a2_8000), (0x2810, J704_PERF_LIMIT << 16), (0x2854, J704_PERF_LIMIT << 16),
+    // (gpu-num-perf-states - 1) x 100.
+    (0x301c, (J704_GPU_NUM_PERF_STATES - 1) * 100),
+    // The maximum power, mW, and as a float.
+    (0x0a14, J704_MAX_POWER_MW), (0x0acc, J704_MAX_POWER_MW), (0x2aa0, J704_MAX_POWER_MW),
+    (0x2aa4, J704_MAX_POWER_MW), (0x2aa8, J704_MAX_POWER_MW), (0x2be0, J704_MAX_POWER_MW),
+    (0x09f0, 0x4714_de00), (0x2bdc, 0x4714_de00),
+    // -(gpu-num-perf-states x 100) / maximum power: -1300 / 38110 (J813: -1200 / 24240).
+    (0x09fc, 0xbd0b_b8cc),
+    // (gpu-num-perf-states - 1) x 100 / 95: 1200 / 95 (J813: 1100 / 95).
+    (0x0b84, 0x414a_1af3),
+    // The top state's frequency, MHz.
+    (0x22b4, 1620),
+    // Leakage inputs: the GPU leakage efuse fields at 0x3882c8000 of that J704, as single-precision
+    // floats: (word 0xfc >> 14 & 0x1fff) x 0.2 = 561 x 0.2, (word 0x100 & 0x1fff) x 2 = 716 x 2 and
+    // (word 0x124 >> 18 & 0x1ff) = 101.
+    (0x6c6c, 0x42e0_6667), (0x6cac, 0x44b3_0000), (0x6cec, 0x42ca_0000),
+];
+
+/// Region C where the J704's differs from the J813's: the maximum power and the state limit
+/// (stock initdata.rs:3223-3228 `J704_REGION_C_WORDS`).
+const J704_REGION_C_WORDS: [(usize, u32); 4] = [
+    (0x088, J704_MAX_POWER_MW),
+    (0x08c, J704_PERF_LIMIT),
+    (0x090, J704_PERF_LIMIT),
+    (0x09c, J704_PERF_LIMIT),
+];
+
+/// The J704 (MacBook Pro 14-inch, M5): the J813's GPU with thirteen performance states and the
+/// higher current limit, from its ADT (stock `g17/fw/m5/initdata.rs:3121-3143` `J704`).
+pub(crate) static M5_J704: M5Board = M5Board {
+    board: "J704",
+    perf_states: Some(&J704_GPU_PERF_STATES),
+    max_power_f32: 0x4714_de00,
+    rel_freq: relative_frequency(&J704_STATE_MHZ, 1),
+    rel_power: Some(&J704_RELATIVE_POWER),
+    perf_state_count: J704_GPU_NUM_PERF_STATES,
+    /* The J813's words without its +0x1118 clear: with thirteen states that word is state 13's
+     * frequency, which the perf-state rows write. */
+    hw_words: &[
+        (0x0fa8, 0x8000),
+        (0x0fb4, 2),
+        (0x0fb8, 0),
+        (0x1044, 0xc),
+        (0x10d4, 0x17),
+        (0x2660, 4),
+        (0x2720, 1),
+        (0x2724, 0),
+    ],
+    policy_words: J704_POLICY_WORDS,
+    region_c_words: &J704_REGION_C_WORDS,
+    ..M5_J813_BASE
+};
+
+/// [`J704_GPU_PERF_STATES`]' frequencies, for its relative-frequency curve.
+const J704_STATE_MHZ: [u32; 14] = {
+    let mut mhz = [0; 14];
+    let mut state = 0;
+    while state < 14 {
+        mhz[state] = J704_GPU_PERF_STATES[state].0;
+        state += 1;
+    }
+    mhz
 };
 
 /// [`J813_GPU_PERF_STATES`]' frequencies, for its relative-frequency curve.
@@ -819,7 +951,7 @@ const _: () = {
 };
 
 /// The boards of `CHIPS`' M5 specs, in the order [`select_m5_board`] indexes them.
-static M5_BOARDS: [&M5Board; 4] = [&M5_J714, &M5_J716C, &M5_J775D, &M5_J813];
+static M5_BOARDS: [&M5Board; 5] = [&M5_J714, &M5_J716C, &M5_J775D, &M5_J813, &M5_J704];
 /// Index into `M5_BOARDS` of the probed GPU's board (stock `pool::select_render_pool` keeps the
 /// probed board's pool geometry the same way). The J714 until a probe selects another.
 static M5_BOARD: AtomicUsize = AtomicUsize::new(0);
@@ -1374,7 +1506,7 @@ const fn sksm_spec(
     }
 }
 
-pub(crate) static CHIPS: [ChipSpec; 7] = [
+pub(crate) static CHIPS: [ChipSpec; 8] = [
     classic_42(
         "Apple G15S (M3 Pro)",
         0x6030,
@@ -1521,6 +1653,31 @@ pub(crate) static CHIPS: [ChipSpec; 7] = [
         &MMIO_PROFILE_G17G,
         &AON_PTD_G17G,
         Some(&M5_J813),
+    ),
+    /* The J704 (MacBook Pro 14-inch, M5): the J813's GPU and register windows with its own
+     * board, AON rows and maximum power (stock hw/t8142.rs:103-128, initdata.rs:3121-3175). */
+    sksm_spec(
+        "Apple G17G (M5)",
+        0x8142,
+        17,
+        'G',
+        300,
+        TIER_HAL300,
+        CHIP_F_DUAL_ASC
+            | CHIP_F_RAY_TRAVERSAL
+            | CHIP_F_CLEAN_TABLES
+            | CHIP_F_M5_FW_PREP
+            | CHIP_F_SKSM_AWAIT_ACK
+            | CHIP_F_M5_COMPUTE_RESOURCES,
+        5,
+        62,
+        SPARSE_RO_OFFSET_G17,
+        0x40000,
+        J704_MAX_POWER_MW,
+        0x5_8000_0000,
+        &MMIO_PROFILE_G17G,
+        &AON_PTD_J704,
+        Some(&M5_J704),
     ),
 ];
 

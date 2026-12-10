@@ -717,10 +717,17 @@ const COMMON26_POLICY_NEW_WORDS: [(usize, u32); 10] = [
 
 /// Encode the common 26A428 power policy `p`: the board's 25G76 words relocated byte by byte,
 /// the 512-entry 0x7fff table they carry at 25G76 +0x1c97, the fields the interface added, the
-/// AON row tag the policy names (the board's first record) and its pointers to the policy state,
-/// the AON PTD and the boot timestamp (stock `encode_common26_bundle_policy`,
-/// g17/fw/m5/initdata.rs:2785-2858, and `write_relocated_words`, :1554-1580).
-fn encode_common26_policy(p: &mut [u8], aon_tag: u32, state_va: u64, aon_ptd_va: u64) {
+/// AON row tag the policy names (the board's first record), the board's own `words` and its
+/// pointers to the policy state, the AON PTD and the boot timestamp (stock
+/// `encode_common26_bundle_policy`, g17/fw/m5/initdata.rs:2785-2858, and
+/// `write_relocated_words`, :1554-1580).
+fn encode_common26_policy(
+    p: &mut [u8],
+    aon_tag: u32,
+    words: &[(usize, u32)],
+    state_va: u64,
+    aon_ptd_va: u64,
+) {
     let mut put_byte = |source: usize, byte: u8| {
         let target = COMMON26_POLICY_BANDS
             .iter()
@@ -747,6 +754,9 @@ fn encode_common26_policy(p: &mut [u8], aon_tag: u32, state_va: u64, aon_ptd_va:
         put_u32(p, off, val);
     }
     put_u32(p, 0x64e0, aon_tag);
+    for &(off, val) in words {
+        put_u32(p, off, val);
+    }
     put_u64(p, 0x3d30, state_va);
     put_u64(p, 0x64d8, aon_ptd_va);
     put_u64(p, 0x6c14, 0);
@@ -1491,7 +1501,7 @@ fn populate_m5_hwdata(
         };
         if let Some(p) = hw.get_mut(pol..pol + size) {
             let tag = spec.aon_ptd_records.first().map_or(0, |record| record[0]);
-            encode_common26_policy(p, tag, policy_state_va, aon_ptd_va);
+            encode_common26_policy(p, tag, board.policy_words, policy_state_va, aon_ptd_va);
             if pol_27_2 {
                 relocate_in_place(p, COMMON26_27_2_POLICY_BANDS);
                 for &(off, val) in COMMON26_27_2_POLICY_WORDS {
@@ -1658,7 +1668,7 @@ fn populate_m5_hwdata(
     }
 
     if common26 {
-        encode_common26_region_c(rc, board.idle_standby_us);
+        encode_common26_region_c(rc, board.idle_standby_us, board.region_c_words);
         return;
     }
     /* RegionC M5 26A428 policy */
@@ -1745,10 +1755,10 @@ fn encode_region_c_25g76(rc: &mut [u8]) {
 }
 
 /// Region C of a board on the common 26A428 interface: its 25G76 one moved, the fields the
-/// interface added, and the board's idle standby timer, us (stock
-/// `encode_common26_board_region_c`, g17/fw/m5/initdata.rs:2860-2877, and
-/// `COMMON26_REGION_C_NEW_WORDS`, :2368-2372).
-fn encode_common26_region_c(rc: &mut [u8], idle_standby_us: u32) {
+/// interface added, the board's idle standby timer, us, and its own `words` (stock
+/// `encode_common26_board_region_c`, g17/fw/m5/initdata.rs:2860-2877,
+/// `COMMON26_REGION_C_NEW_WORDS`, :2368-2372, and `set_m5_region_words`, :4176-4186).
+fn encode_common26_region_c(rc: &mut [u8], idle_standby_us: u32, words: &[(usize, u32)]) {
     if rc.len() < 0xe80 {
         return;
     }
@@ -1757,6 +1767,9 @@ fn encode_common26_region_c(rc: &mut [u8], idle_standby_us: u32) {
         put_u32(rc, off, val);
     }
     put_u32(rc, 0x07c8, idle_standby_us);
+    for &(off, val) in words {
+        put_u32(rc, off, val);
+    }
 }
 
 /// Encode the full M5 HAL300 RegionC policy/watchdog/power block (`0x1ca0` bytes), with the
