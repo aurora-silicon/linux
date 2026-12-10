@@ -17,7 +17,9 @@ Description:
 			will show it is not bound, or when it cannot report its
 			presents. Not applicable where no display driver can
 			ever show it (booted with nomodeset, or the display is
-			disabled): such captures are admitted uncovered,
+			disabled), and for a microphone next to a display whose
+			driver has no support for drawing the indicator on its
+			firmware: such captures are admitted uncovered,
 			counted in "uncovered" and logged once per capture, and
 			their devices read "none".
 			Every time that display lights again (unblank, rebind,
@@ -91,7 +93,8 @@ Description:
 		  broken invariant, logged the first time, and the captures
 		  the kernel indicator covered are stopped;
 		- a capture was admitted where no display driver can ever
-		  show the indicator (nomodeset, a disabled display).
+		  show the indicator (nomodeset, a disabled display, or for a
+		  microphone a display driver that cannot draw it).
 
 What:		/sys/module/capture_privacy/parameters/position
 Date:		December 2026

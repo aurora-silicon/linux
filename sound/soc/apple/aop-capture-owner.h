@@ -47,24 +47,34 @@ static struct aop_capture_activity aop_capture_activity[AOP_CAPTURE_ACTIVITY_SLO
 
 /*
  * "none" without an indicator route, while the capture privacy core makes no
- * claim for the route's display (mode 0, or no display driver can ever show
- * the indicator), or during a capture admitted with the internal panel
- * unlit. Otherwise the PCM reports "kernel".
+ * claim for the route's display (mode 0, or nothing can ever show the
+ * indicator there), or during a capture admitted with the internal panel
+ * unlit. Otherwise the PCM reports "kernel". The core is asked outside our
+ * lock: it reports a cover change, which takes ours, with its own locks held.
  */
 static ssize_t capture_privacy_indicator_show(struct device *dev,
 					      struct device_attribute *attr, char *buf)
 {
-	bool desktop = false;
+	struct device_node *display = NULL;
+	bool ours = false, desktop = false;
 	unsigned int i;
 
-	scoped_guard(mutex, &aop_capture_owner_lock)
-		for (i = 0; i < AOP_CAPTURE_ACTIVITY_SLOTS; i++)
-			if (aop_capture_activity[i].pcm == dev)
-				desktop = aop_capture_activity[i].no_indicator_route ||
-					  !capture_privacy_claims(of_fwnode_handle(
-						aop_capture_activity[i].display)) ||
-					  (aop_capture_activity[i].active &&
-					   aop_capture_activity[i].desktop);
+	scoped_guard(mutex, &aop_capture_owner_lock) {
+		for (i = 0; i < AOP_CAPTURE_ACTIVITY_SLOTS; i++) {
+			if (aop_capture_activity[i].pcm != dev)
+				continue;
+			ours = true;
+			desktop = aop_capture_activity[i].no_indicator_route ||
+				  (aop_capture_activity[i].active &&
+				   aop_capture_activity[i].desktop);
+			display = of_node_get(aop_capture_activity[i].display);
+			break;
+		}
+	}
+	/* Both microphone kinds are gated alike. */
+	if (ours && !desktop)
+		desktop = !capture_privacy_claims(of_fwnode_handle(display), CAPTURE_PRIVACY_MIC);
+	of_node_put(display);
 	return sysfs_emit(buf, desktop ? "none\n" : "kernel\n");
 }
 static DEVICE_ATTR_RO(capture_privacy_indicator);

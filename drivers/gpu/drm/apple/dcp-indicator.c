@@ -659,9 +659,10 @@ static bool dcp_indicator_backend_fills(const struct apple_dcp *dcp)
  * From the DRM bind, once the CRTC exists. Every profile of the shared swap
  * builder reports its presents (H17P from the scanout snapshot, H17G and
  * older firmware from the swap completion). A display whose backend never
- * fills the slot still registers when the DT wires capture devices to it,
- * without the confirm capability, so strict mode refuses those captures as
- * unconfirmable (-EOPNOTSUPP) instead of timing out on every one.
+ * fills the slot still registers when the DT wires capture devices to it, and
+ * says that it can draw no indicator: strict mode lets its microphones run
+ * uncovered and refuses a gated camera. One that fills the slot but could not
+ * reserve the surface is refused as unconfirmable.
  */
 void dcp_indicator_bind(struct apple_dcp *dcp)
 {
@@ -682,8 +683,10 @@ void dcp_indicator_bind(struct apple_dcp *dcp)
 	spin_unlock_irqrestore(&ci->lock, flags);
 	ci->cp.panel = of_fwnode_handle(dcp->dev->of_node);
 	ci->cp.ops = &dcp_cp_ops;
-	ci->cp.caps = ci->has_surf && dcp_indicator_backend_fills(dcp) ?
-		      CAPTURE_PRIVACY_CAP_CONFIRM : 0;
+	if (!dcp_indicator_backend_fills(dcp))
+		ci->cp.caps = CAPTURE_PRIVACY_CAP_NO_INDICATOR;
+	else
+		ci->cp.caps = ci->has_surf ? CAPTURE_PRIVACY_CAP_CONFIRM : 0;
 	ret = capture_privacy_provider_register(&ci->cp);
 	if (ret) {
 		dev_warn(dcp->dev, "capture privacy provider not registered: %d\n", ret);

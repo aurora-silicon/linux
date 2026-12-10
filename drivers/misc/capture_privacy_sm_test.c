@@ -39,15 +39,16 @@ static void cp_strict_no_provider_refuses(struct kunit *test)
 
 /*
  * No provider by design (nomodeset, a disabled display): not applicable in
- * every mode, admitted uncovered. A registered provider is never by design.
+ * every mode, admitted uncovered. So is a kind its display driver can draw
+ * no indicator for. A provider that can confirm is never by design.
  */
 static void cp_no_provider_by_design_admits(struct kunit *test)
 {
 	KUNIT_EXPECT_EQ(test, cp_admission_check(CP_MODE_STRICT, false, false, true, 0, CAM), 1);
 	KUNIT_EXPECT_EQ(test, cp_admission_check(CP_MODE_LOCKED, false, false, true, 0, RAW), 1);
 	KUNIT_EXPECT_EQ(test, cp_admission_check(CP_MODE_STRICT, false, false, true, CAM, CAM), -EBUSY);
-	KUNIT_EXPECT_EQ(test, cp_admission_check(CP_MODE_STRICT, true, false, true, 0, CAM),
-			-EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, cp_admission_check(CP_MODE_STRICT, true, false, true, 0, MIC), 1);
+	KUNIT_EXPECT_EQ(test, cp_admission_check(CP_MODE_LOCKED, true, false, true, 0, RAW), 1);
 	KUNIT_EXPECT_EQ(test, cp_admission_check(CP_MODE_STRICT, true, true, true, 0, CAM), 0);
 }
 

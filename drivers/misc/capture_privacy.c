@@ -181,6 +181,12 @@ static bool cp_can_confirm(const struct capture_privacy_provider *p)
 	return p && (p->caps & CAPTURE_PRIVACY_CAP_CONFIRM);
 }
 
+/* The display driver has no way to draw the indicator on its panel. */
+static bool cp_no_indicator(const struct capture_privacy_provider *p)
+{
+	return p && !cp_can_confirm(p) && (p->caps & CAPTURE_PRIVACY_CAP_NO_INDICATOR);
+}
+
 /*
  * No provider can ever register for @fwnode: the user booted without display
  * drivers (nomodeset), or the firmware disabled that display. Capture next to
@@ -193,6 +199,22 @@ static bool cp_no_provider_by_design(struct fwnode_handle *fwnode)
 	if (IS_ENABLED(CONFIG_VIDEO) && video_firmware_drivers_only())
 		return true;
 	return !fwnode_device_is_available(fwnode);
+}
+
+/*
+ * ctl held. The kinds that run uncovered next to this panel because nothing
+ * can ever show their indicator there: all of them where no display driver can
+ * register, and microphones where the driver says it cannot draw one. A
+ * display that is only not bound yet, or only fails to draw, is neither.
+ */
+static u32 cp_ungated_kinds(const struct cp_panel *panel)
+{
+	const struct capture_privacy_provider *p = panel->provider;
+
+	lockdep_assert_held(&panel->ctl);
+	if (!p)
+		return cp_no_provider_by_design(panel->fwnode) ? CAPTURE_PRIVACY_KINDS : 0;
+	return cp_no_indicator(p) ? CAPTURE_PRIVACY_MIC | CAPTURE_PRIVACY_MIC_RAW : 0;
 }
 
 /*
@@ -210,6 +232,12 @@ static int cp_show(struct cp_panel *panel, u64 *genp)
 	int ret;
 
 	lockdep_assert_held(&panel->ctl);
+	/* It can draw nothing: nothing is asked of it. */
+	if (cp_no_indicator(p)) {
+		if (genp)
+			*genp = panel->sm.gen;
+		return 0;
+	}
 	spin_lock_irqsave(&panel->lock, flags);
 	gen = cp_sm_request(&panel->sm);
 	mask = panel->sm.shown;
@@ -327,6 +355,36 @@ static void cp_dark(struct cp_panel *panel, bool running_on)
 							  CAPTURE_PRIVACY_COVER_DESKTOP);
 }
 
+/*
+ * ctl held. The panel changed (dark, lit, a raised policy) next to a display
+ * that can draw no indicator: the microphones run on uncovered, as a new one
+ * would be admitted. Anything else a raised mode found running is revoked.
+ */
+static void cp_event_no_indicator(struct cp_panel *panel)
+{
+	u32 ungated = cp_ungated_kinds(panel);
+	unsigned long flags;
+	u32 revoked;
+
+	spin_lock_irqsave(&panel->lock, flags);
+	panel->uncovered_done = panel->uncovered_seq;
+	panel->lost_done = panel->lost_seq;
+	panel->policy_done = panel->policy_seq;
+	panel->raise_done = panel->raise_seq;
+	panel->ready_done = panel->ready_seq;
+	if (cp_mode_now() == CP_MODE_OFF) {
+		spin_unlock_irqrestore(&panel->lock, flags);
+		return;
+	}
+	revoked = panel->sm.active & ~ungated;
+	panel->sm.active &= ungated;
+	panel->sm.uncovered = panel->sm.active;
+	panel->sm.continued = 0;
+	spin_unlock_irqrestore(&panel->lock, flags);
+	cp_revoke(panel, revoked);
+	cp_set_cover(panel, ungated, CAPTURE_PRIVACY_COVER_NONE);
+}
+
 static void cp_event(struct work_struct *work)
 {
 	struct cp_panel *panel = container_of(work, struct cp_panel, event);
@@ -336,6 +394,10 @@ static void cp_event(struct work_struct *work)
 	bool lit, raised = false, rearm = false;
 
 	guard(mutex)(&panel->ctl);
+	if (cp_no_indicator(panel->provider)) {
+		cp_event_no_indicator(panel);
+		return;
+	}
 	spin_lock_irqsave(&panel->lock, flags);
 	lit = panel->lit;
 	lost = panel->lost_seq;
@@ -489,8 +551,9 @@ int capture_privacy_provider_register(struct capture_privacy_provider *p)
 	p->priv = panel;
 	spin_unlock_irqrestore(&cp_prov_lock, flags);
 	if (!cp_can_confirm(p))
-		pr_info("%pfwP: display cannot confirm the indicator; strict mode refuses its captures\n",
-			p->panel);
+		pr_info("%pfwP: display cannot %s\n", p->panel, cp_no_indicator(p) ?
+			"show the indicator; its microphones run without one" :
+			"confirm the indicator; strict mode refuses its captures");
 	return 0;
 }
 EXPORT_SYMBOL_GPL(capture_privacy_provider_register);
@@ -691,12 +754,12 @@ capture_privacy_acquire(struct device *dev, struct fwnode_handle *fwnode,
 	mode = cp_mode_now();
 	p = panel->provider;
 	ret = cp_admission_check(mode, p, cp_can_confirm(p),
-				 !p && cp_no_provider_by_design(fwnode), panel->sm.active, kind);
+				 cp_ungated_kinds(panel) & kind, panel->sm.active, kind);
 	if (ret == 1) {
 		/* Mode off, or not applicable: not gated, not covered, nothing shown. */
 		if (mode != CP_MODE_OFF) {
 			atomic_inc(&cp_uncovered);
-			dev_info(dev, "capture not gated: no display driver can show its indicator\n");
+			dev_info(dev, "capture not gated: no display can show its indicator\n");
 		}
 		spin_lock_irqsave(&panel->lock, flags);
 		panel->sm.pending = kind;
@@ -811,13 +874,25 @@ bool capture_privacy_enforced(void)
 EXPORT_SYMBOL_GPL(capture_privacy_enforced);
 
 /*
- * Whether captures next to @fwnode are gated: the ownership ABI of their
- * devices may claim "kernel" for their lifetime. False in mode 0, and where no
- * display driver can ever show the indicator (nomodeset, a disabled display).
+ * Whether captures of @kind next to @fwnode are gated: the ownership ABI of
+ * their devices may claim "kernel". False in mode 0, and where nothing can
+ * ever show their indicator (nomodeset, a disabled display, or for a
+ * microphone a display driver that cannot draw it). Sleeps.
  */
-bool capture_privacy_claims(struct fwnode_handle *fwnode)
+bool capture_privacy_claims(struct fwnode_handle *fwnode, enum capture_privacy_kind kind)
 {
-	return fwnode && capture_privacy_enforced() && !cp_no_provider_by_design(fwnode);
+	struct cp_panel *panel;
+
+	if (!fwnode || !capture_privacy_enforced())
+		return false;
+	guard(mutex)(&cp_lock);
+	list_for_each_entry(panel, &cp_panels, node) {
+		if (panel->fwnode == fwnode) {
+			guard(mutex)(&panel->ctl);
+			return !(cp_ungated_kinds(panel) & kind);
+		}
+	}
+	return !cp_no_provider_by_design(fwnode);
 }
 EXPORT_SYMBOL_GPL(capture_privacy_claims);
 

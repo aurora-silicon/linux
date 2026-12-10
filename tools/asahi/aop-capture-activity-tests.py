@@ -125,9 +125,14 @@ static struct device_node *of_parse_phandle(const struct device_node *np, const 
 }
 static void of_node_put(struct device_node *np) { if (np) np->refs--; }
 static struct fwnode_handle *of_fwnode_handle(struct device_node *np) { return (void *)np; }
+static struct device_node *of_node_get(struct device_node *np) { if (np) np->refs++; return np; }
 /* Whether the core claims the display: mode 1/2 and a display driver that can show the indicator. */
 static bool claims = true;
-static bool capture_privacy_claims(struct fwnode_handle *fw) { return fw && claims; }
+static bool capture_privacy_claims(struct fwnode_handle *fw, enum capture_privacy_kind kind)
+{
+	assert(kind == CAPTURE_PRIVACY_MIC);
+	return fw && claims;
+}
 
 /* The capture privacy core: refuses with @answer, else admits with @cover. */
 static int answer;

@@ -189,7 +189,7 @@ static void cp_core_no_provider(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, PTR_ERR(cp_acq(ctx, CAPTURE_PRIVACY_MIC)), -ENODEV);
 	KUNIT_EXPECT_FALSE(test, capture_privacy_kernel_covers(ctx->fw));
 	/* It is expected to bind: the devices keep claiming "kernel". */
-	KUNIT_EXPECT_TRUE(test, capture_privacy_claims(ctx->fw));
+	KUNIT_EXPECT_TRUE(test, capture_privacy_claims(ctx->fw, CAPTURE_PRIVACY_CAMERA));
 }
 
 static bool cp_test_by_design(struct fwnode_handle *fwnode)
@@ -209,7 +209,7 @@ static void cp_core_no_provider_by_design(struct kunit *test)
 	int before = atomic_read(&cp_uncovered);
 
 	kunit_activate_static_stub(test, cp_no_provider_by_design, cp_test_by_design);
-	KUNIT_EXPECT_FALSE(test, capture_privacy_claims(ctx->fw));
+	KUNIT_EXPECT_FALSE(test, capture_privacy_claims(ctx->fw, CAPTURE_PRIVACY_CAMERA));
 	h = cp_acq(ctx, CAPTURE_PRIVACY_CAMERA);
 	KUNIT_ASSERT_FALSE(test, IS_ERR(h));
 	KUNIT_EXPECT_EQ(test, capture_privacy_cover(h), CAPTURE_PRIVACY_COVER_NONE);
@@ -304,8 +304,101 @@ static void cp_core_unconfirmable(struct kunit *test)
 	ctx->fake.p.caps = 0;
 	cp_lit(test, ctx);
 	KUNIT_EXPECT_EQ(test, PTR_ERR(cp_acq(ctx, CAPTURE_PRIVACY_CAMERA)), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, PTR_ERR(cp_acq(ctx, CAPTURE_PRIVACY_MIC)), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, PTR_ERR(cp_acq(ctx, CAPTURE_PRIVACY_MIC_RAW)), -EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test, ctx->fake.shows, 0);
 	KUNIT_EXPECT_FALSE(test, capture_privacy_kernel_covers(ctx->fw));
+	KUNIT_EXPECT_TRUE(test, capture_privacy_claims(ctx->fw, CAPTURE_PRIVACY_MIC));
+}
+
+/*
+ * A display driver that can draw no indicator at all: microphones run
+ * uncovered and counted, also across a blank and opened while dark, and their
+ * devices claim nothing. A gated camera is still refused, and nothing is ever
+ * asked of the display.
+ */
+static void cp_core_no_indicator(struct kunit *test)
+{
+	struct cp_test_ctx *ctx = test->priv;
+	struct capture_privacy_handle *m, *r;
+	int before = atomic_read(&cp_uncovered);
+
+	cp_panel_off = CP_PANEL_OFF_REVOKE;
+	ctx->fake.p.caps = CAPTURE_PRIVACY_CAP_NO_INDICATOR;
+	cp_lit(test, ctx);
+	KUNIT_EXPECT_FALSE(test, capture_privacy_claims(ctx->fw, CAPTURE_PRIVACY_MIC));
+	KUNIT_EXPECT_FALSE(test, capture_privacy_claims(ctx->fw, CAPTURE_PRIVACY_MIC_RAW));
+	KUNIT_EXPECT_TRUE(test, capture_privacy_claims(ctx->fw, CAPTURE_PRIVACY_CAMERA));
+	KUNIT_EXPECT_FALSE(test, capture_privacy_kernel_covers(ctx->fw));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(cp_acq(ctx, CAPTURE_PRIVACY_CAMERA)), -EOPNOTSUPP);
+	m = cp_acq(ctx, CAPTURE_PRIVACY_MIC);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(m));
+	KUNIT_EXPECT_EQ(test, capture_privacy_cover(m), CAPTURE_PRIVACY_COVER_NONE);
+	KUNIT_EXPECT_EQ(test, atomic_read(&cp_uncovered), before + 1);
+	/* Blank, with a microphone opened in the dark, and relight. */
+	capture_privacy_output_lost(&ctx->fake.p);
+	cp_drain(ctx);
+	cp_mode = CP_MODE_LOCKED;
+	r = cp_acq(ctx, CAPTURE_PRIVACY_MIC_RAW);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(r));
+	capture_privacy_output_ready(&ctx->fake.p);
+	cp_drain(ctx);
+	KUNIT_EXPECT_EQ(test, ctx->revoked, 0);
+	KUNIT_EXPECT_EQ(test, capture_privacy_cover(m), CAPTURE_PRIVACY_COVER_NONE);
+	KUNIT_EXPECT_EQ(test, capture_privacy_cover(r), CAPTURE_PRIVACY_COVER_NONE);
+	KUNIT_EXPECT_EQ(test, PTR_ERR(cp_acq(ctx, CAPTURE_PRIVACY_MIC)), -EBUSY);
+	capture_privacy_release(m);
+	KUNIT_EXPECT_EQ(test, ctx->fake.shows, 0);
+	/* Unbound: fail closed again, for the one running and for a new one. */
+	capture_privacy_provider_unregister(&ctx->fake.p);
+	KUNIT_EXPECT_EQ(test, ctx->revoked, 1);
+	KUNIT_EXPECT_EQ(test, PTR_ERR(cp_acq(ctx, CAPTURE_PRIVACY_MIC)), -ENODEV);
+	capture_privacy_release(r);
+	KUNIT_EXPECT_EQ(test, ctx->fake.shows, 0);
+}
+
+/* Raising the mode there stops a camera and leaves a microphone running. */
+static void cp_core_no_indicator_mode_raise(struct kunit *test)
+{
+	struct cp_test_ctx *ctx = test->priv;
+	struct capture_privacy_handle *c, *m;
+
+	ctx->fake.p.caps = CAPTURE_PRIVACY_CAP_NO_INDICATOR;
+	cp_mode = CP_MODE_OFF;
+	cp_lit(test, ctx);
+	c = cp_acq(ctx, CAPTURE_PRIVACY_CAMERA);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(c));
+	m = cp_acq(ctx, CAPTURE_PRIVACY_MIC);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(m));
+	/* A blank in mode 0 is nothing to anyone. */
+	capture_privacy_output_lost(&ctx->fake.p);
+	cp_drain(ctx);
+	KUNIT_EXPECT_EQ(test, ctx->revoked, 0);
+	KUNIT_EXPECT_EQ(test, cp_mode_set("1", NULL), 0);
+	cp_drain(ctx);
+	KUNIT_EXPECT_EQ(test, ctx->revoked, 1);
+	KUNIT_EXPECT_TRUE(test, c->revoked);
+	KUNIT_EXPECT_FALSE(test, m->revoked);
+	KUNIT_EXPECT_EQ(test, capture_privacy_cover(m), CAPTURE_PRIVACY_COVER_NONE);
+	KUNIT_EXPECT_EQ(test, ctx->fake.shows, 0);
+	capture_privacy_release(c);
+	capture_privacy_release(m);
+}
+
+/* A display that can confirm gates its microphones, whatever else it says. */
+static void cp_core_no_indicator_but_confirms(struct kunit *test)
+{
+	struct cp_test_ctx *ctx = test->priv;
+	struct capture_privacy_handle *h;
+
+	ctx->fake.p.caps = CAPTURE_PRIVACY_CAP_NO_INDICATOR | CAPTURE_PRIVACY_CAP_CONFIRM;
+	cp_lit(test, ctx);
+	KUNIT_EXPECT_TRUE(test, capture_privacy_claims(ctx->fw, CAPTURE_PRIVACY_MIC));
+	h = cp_acq(ctx, CAPTURE_PRIVACY_MIC);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(h));
+	KUNIT_EXPECT_EQ(test, capture_privacy_cover(h), CAPTURE_PRIVACY_COVER_KERNEL);
+	KUNIT_EXPECT_EQ(test, ctx->fake.shows, 1);
+	capture_privacy_release(h);
 }
 
 /* Fail closed: the display driver went away (unbind) after boot. */
@@ -860,6 +953,9 @@ static struct kunit_case cp_core_cases[] = {
 	KUNIT_CASE(cp_core_by_design_mode_raise),
 	KUNIT_CASE(cp_core_unbound_mode_raise),
 	KUNIT_CASE(cp_core_unconfirmable),
+	KUNIT_CASE(cp_core_no_indicator),
+	KUNIT_CASE(cp_core_no_indicator_mode_raise),
+	KUNIT_CASE(cp_core_no_indicator_but_confirms),
 	KUNIT_CASE(cp_core_unbound),
 	KUNIT_CASE(cp_core_admit_and_release),
 	KUNIT_CASE(cp_core_mix),

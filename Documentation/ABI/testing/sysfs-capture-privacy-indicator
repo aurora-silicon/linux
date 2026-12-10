@@ -28,7 +28,9 @@ Description:
 			The kernel makes no claim: capture_privacy.mode is 0, or
 			no display driver can ever show the indicator for this
 			device (booted with nomodeset, or its display is
-			disabled), or the device is a camera with its own
+			disabled), or the device is a microphone next to a
+			display whose driver cannot draw the indicator on its
+			firmware, or the device is a camera with its own
 			hardware in-use light and capture_privacy.camera is
 			"auto" (the light is its indicator). Captures are not
 			gated.
@@ -40,8 +42,8 @@ Description:
 		device's "add" uevent. Camera nodes keep their value for the
 		device's lifetime, except that a camera with a light reads
 		"kernel" once capture_privacy.camera is raised to "on". A microphone PCM also reads "none" while a
-		capture runs that the kernel does not cover (the panel is dark),
-		and "kernel" again once the panel shows its indicator or the
+		capture runs that the kernel does not cover (the panel is dark,
+		or cannot show the indicator), and "kernel" again once the panel shows its indicator or the
 		capture stopped; its changes wake poll(2) with POLLPRI.
 
 		"kernel" covers the built-in panel only. A desktop that shows

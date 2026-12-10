@@ -81,6 +81,13 @@ struct capture_privacy_provider_ops {
 
 /* The provider reports every completed present carrying the indicator. */
 #define CAPTURE_PRIVACY_CAP_CONFIRM	BIT(0)
+/*
+ * The driver has no way to draw the indicator on this display at all, for as
+ * long as it stays registered (not a draw that failed). Microphones next to
+ * it run uncovered, as with no display driver; cameras are still refused.
+ * Ignored together with CAPTURE_PRIVACY_CAP_CONFIRM.
+ */
+#define CAPTURE_PRIVACY_CAP_NO_INDICATOR	BIT(1)
 
 struct capture_privacy_provider {
 	struct fwnode_handle *panel;
@@ -128,7 +135,7 @@ void capture_privacy_release(struct capture_privacy_handle *h);
 enum capture_privacy_cover capture_privacy_cover(struct capture_privacy_handle *h);
 bool capture_privacy_kernel_covers(struct fwnode_handle *panel);
 bool capture_privacy_enforced(void);
-bool capture_privacy_claims(struct fwnode_handle *panel);
+bool capture_privacy_claims(struct fwnode_handle *panel, enum capture_privacy_kind kind);
 bool capture_privacy_camera_gated(bool hw_light);
 #else
 static inline int capture_privacy_provider_register(struct capture_privacy_provider *p)
@@ -169,7 +176,8 @@ static inline bool capture_privacy_enforced(void)
 	return false;
 }
 
-static inline bool capture_privacy_claims(struct fwnode_handle *panel)
+static inline bool capture_privacy_claims(struct fwnode_handle *panel,
+					  enum capture_privacy_kind kind)
 {
 	return false;
 }

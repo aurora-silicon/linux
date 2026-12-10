@@ -1477,7 +1477,8 @@ static ssize_t capture_privacy_indicator_show(struct device *dev,
 	struct apple_isp *isp = video_get_drvdata(to_video_device(dev));
 
 	return sysfs_emit(buf, "%s\n",
-			  capture_privacy_claims(of_fwnode_handle(isp->dcp_np)) &&
+			  capture_privacy_claims(of_fwnode_handle(isp->dcp_np),
+						 CAPTURE_PRIVACY_CAMERA) &&
 			  capture_privacy_camera_gated(isp->camera_light) ?
 			  "kernel" : "none");
 }
