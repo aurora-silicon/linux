@@ -5186,6 +5186,11 @@ impl Firmware {
     /// crossed a full GPU recovery (`reset_generation` advanced).
     pub(crate) fn reclaim_quarantined_sksm(&self) {
         let cur_rgen = self.reset_generation();
+        /* After a `fail_stop`, firmware may still run and drain a graph's work; nothing it can
+         * still use is freed until it stopped (as for Classic, 90f8436d). */
+        if !self.is_healthy() && !self.stopped() {
+            return;
+        }
         /* Dropping a graph can drop the last reference to its pinned VM: never under the lock. */
         /* A graph whose QID has a channel-error ack firmware has not consumed stays: the ack
          * names its QueueRecord (`channel_ack_pending`). */
