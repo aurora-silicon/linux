@@ -4545,6 +4545,25 @@ mod tests {
         assert!(!queue::BulkScrub::default().usable());
     }
 
+    /// SKSM render: as a compute pool, a render graph's bulk (PB scratch and discard pages, TVB,
+    /// TPC, state and target records, and on G17P its USC pool) is scrubbed before a VM maps it
+    /// only when a VM may have written it. The bulk the idle shrink freed comes back fresh
+    /// (`restore_bulk`) and goes to its next VM without the scrub; the retained set (kick rings,
+    /// descriptors, metrics, PB graph) is cleared at every bind, as before.
+    #[test]
+    fn test_sksm_render_bulk_scrub_after_restore() {
+        let mut b = queue::BulkScrub::default();
+        /* Created: mapped into its VM at once; its next owner scrubs it. */
+        b.mapped();
+        assert!(!b.usable());
+        /* Shrunk, then restored on a checkout: bound without the bulk scrub. */
+        b.fresh();
+        assert!(b.usable());
+        /* That owner mapped it: the one after it scrubs. */
+        b.mapped();
+        assert!(!b.usable());
+    }
+
     /// The backlog worker builds a queue's graphs without holding its lock: a second KICK during
     /// a build takes the lock at once, as stock's submit never waits for its publication worker
     /// (g17/runtime.rs:4838-4896). What was built is put in place under the lock, or handed back

@@ -3406,6 +3406,8 @@ pub(crate) struct SksmRenderGraph {
     fl_state: FwObj,
     /// `None` once the idle shrink freed it.
     bulk: Option<SksmRenderBulk>,
+    /// Whether `bind_vm` scrubs the bulk before the next VM maps it.
+    bulk_scrub: BulkScrub,
     /// G17P: bytes of the graph's USC pool.
     rpool_bytes: usize,
     /// M5: the pool this owner's renders run with, built to their plans
@@ -3661,6 +3663,9 @@ impl SksmRenderGraph {
             self.free_bulk();
             return Err(e);
         }
+        /* Fresh from `create_internal_bo` and `fw_alloc`, pool seeded: `bind_vm` maps it
+         * without a scrub. */
+        self.bulk_scrub.fresh();
         if self.is_m5 {
             let (tvb_blocks, tvb_blk_bytes, _) = lay.tvb_geometry();
             self.fw.sksm_install_pb_desc(
@@ -4040,11 +4045,11 @@ impl SksmRenderGraph {
         [self.ta_qid, self.fs_qid]
     }
 
-    /// Return every page this graph maps into a client VM to its freshly created state: zero
-    /// the data pages, kick rings and descriptors, and rewrite the render pool page tables and
-    /// the PB graph, which the previous owner could write. Fails without changing ownership
-    /// if a BO cannot be mapped for the scrub.
-    fn scrub_client_pages(&self) -> Result {
+    /// Return the bulk to its freshly created state: zero its data pages, state and target
+    /// records, and rewrite the render pool page tables, which the previous owner could write
+    /// (they hold its renders' parameter, tiling and scratch memory). Fails without changing
+    /// ownership if a BO cannot be mapped for the scrub.
+    fn scrub_bulk(&self) -> Result {
         let bulk = self.bulk.as_ref().ok_or(EINVAL)?;
         scrub_bo_range(&bulk.pb_aux_bo, 0, SKSM_PB_AUX_BYTES)?;
         scrub_bo_range(&bulk.tvb_bo, 0, self.tvb_blocks * self.tvb_blk_bytes)?;
@@ -4057,6 +4062,15 @@ impl SksmRenderGraph {
             )?;
             rpool.reseed_tables(bo)?;
         }
+        zero_fw_obj(&bulk.state_obj);
+        zero_fw_obj(&bulk.target_rec);
+        Ok(())
+    }
+
+    /// Return every other page this graph maps into a client VM to its freshly created state:
+    /// zero the kick rings, descriptors and metrics, and rewrite the PB graph, which the
+    /// previous owner could write.
+    fn scrub_retained(&self) {
         if self.is_m5 {
             /* Read-only to the client on M5: the KickEntry the next kick names as its parent
              * (TA and FS entries are both indexed by the TA queue's kick timestamp) stays as
@@ -4072,9 +4086,7 @@ impl SksmRenderGraph {
             zero_fw_obj(&self.fs_kick_ring);
         }
         zero_fw_obj(&self.descriptors);
-        zero_fw_obj(&bulk.state_obj);
         zero_fw_obj(&self.metrics);
-        zero_fw_obj(&bulk.target_rec);
 
         let mut block_gvas = [0u64; 48];
         let n = self.tvb_blocks.min(block_gvas.len());
@@ -4107,15 +4119,20 @@ impl SksmRenderGraph {
             self.pb_graph.clean_all();
         }
         shim::dsb_sy();
-        Ok(())
     }
 
     fn bind_vm(&mut self, bound_dev: &Device<Bound>, vm: &Vm) -> Result {
         if self.mapped_vm_id == vm.id {
             return Ok(());
         }
-        /* Nothing the previous owner could read or write may reach the next one. */
-        self.scrub_client_pages()?;
+        /* Nothing the previous owner could read or write may reach the next one. A bulk no VM
+         * mapped since it was allocated holds nothing of anyone's and goes to the next VM as it
+         * is: the idle shrink's bulk, fresh from `restore_bulk`. */
+        if !self.bulk_scrub.usable() {
+            self.scrub_bulk()?;
+        }
+        self.scrub_retained();
+        self.bulk_scrub.mapped();
         self.map_ranges(bound_dev, vm, false)?;
         if self.is_m5 {
             /* M5: the new owner's pool comes with its first render (`ensure_m5_render_pool`).
@@ -4523,6 +4540,8 @@ impl SksmRenderGraph {
                 fl_ctrl,
                 fl_state,
                 bulk: Some(bulk),
+                /* Mapped into `vm` below. */
+                bulk_scrub: BulkScrub::default(),
                 rpool_bytes: rpool_bytes as usize,
                 plan_pool: None,
                 plan_pool_used: false,
