@@ -97,6 +97,12 @@ enum drm_aurora_cap_flags {
  * rendering buffer, which backs the payload and child grid that stage writes
  * for its mesh stage. The kernel allocates it for the render graph at its first
  * such render, in the VM's own window, and keeps it with the graph.
+ *
+ * DRM_AURORA_FEAT_RENDER_ATTACHMENTS: DRM_AURORA_PKT_RENDER packets accept one
+ * DRM_AURORA_SUB_ATTACHMENTS sub-block listing the ranges the render's tile
+ * stores may write (struct drm_aurora_attachment entries). The kernel orders
+ * renders of a queue that run on different render pairs by them. Without this
+ * bit, the sub-block is refused with EOPNOTSUPP.
  */
 enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_COMPUTE_RESOURCES		= 1ULL << 0,
@@ -107,6 +113,7 @@ enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_VM_STATUS_ERROR			= 1ULL << 5,
 	DRM_AURORA_FEAT_RENDER_RESOURCES_V2		= 1ULL << 6,
 	DRM_AURORA_FEAT_TASK_MESH_STORAGE		= 1ULL << 7,
+	DRM_AURORA_FEAT_RENDER_ATTACHMENTS		= 1ULL << 8,
 };
 
 enum drm_aurora_sched_tier {
@@ -399,6 +406,7 @@ enum drm_aurora_sub_type {
 	DRM_AURORA_SUB_RESOURCES	= 1, /* M5 compute dispatch or render program storage */
 	DRM_AURORA_SUB_TIMESTAMPS	= 2, /* Direct GPU BO VA timestamp writes */
 	DRM_AURORA_SUB_RENDER_PROGRAMS_V2 = 3, /* M5 render program storage, version 2 */
+	DRM_AURORA_SUB_ATTACHMENTS	= 4, /* Ranges a render's tile stores may write */
 };
 
 struct drm_aurora_sub_hdr {
@@ -625,6 +633,32 @@ struct drm_aurora_render_program_v2 {
 	struct drm_aurora_render_program legacy;
 	__u32 threads;			/* Mesh or object workgroup invocations; 0 otherwise */
 	__u32 usage_flags;		/* enum drm_aurora_render_program_flags */
+};
+
+/*
+ * DRM_AURORA_SUB_ATTACHMENTS payload: an array the sub-block header's count long,
+ * at least 1 and at most DRM_AURORA_MAX_ATTACHMENTS, of struct
+ * drm_aurora_attachment, on a DRM_AURORA_PKT_RENDER packet of a device reporting
+ * DRM_AURORA_FEAT_RENDER_ATTACHMENTS.
+ *
+ * At most one per packet. It describes that packet only: a render without it
+ * is ordered against no other render by its attachments. Anything else is
+ * refused with EINVAL; the sub-block on any other packet type or device is
+ * refused with EOPNOTSUPP.
+ */
+#define DRM_AURORA_MAX_ATTACHMENTS	16
+
+/**
+ * struct drm_aurora_attachment - A range a render's tile stores may write.
+ *
+ * Mirrors struct drm_asahi_attachment. A range may span several mappings and
+ * the gaps between them: a coarser range only orders more.
+ */
+struct drm_aurora_attachment {
+	__u64 pointer;			/* GPU VA of the range */
+	__u64 size;			/* Bytes, non-zero; pointer + size does not wrap */
+	__u32 pad;			/* MBZ */
+	__u32 flags;			/* MBZ */
 };
 
 /* =========================================================================
