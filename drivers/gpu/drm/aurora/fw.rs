@@ -496,6 +496,35 @@ struct ClassicRenderPipePool {
     pipes: [Option<KBox<ClassicRenderPipe>>; CLASSIC_RENDER_MAX_PAIRS],
 }
 
+/// A Classic render pair as a lease sees it (`classic_pair_pick`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PairLease {
+    /// Checked out: leased, or being zeroed (`Firmware::run_classic_scrub`).
+    Taken,
+    /// Free and never used: its pool is made at the lease, from fresh pages.
+    New,
+    /// Free; its pool holds the data of the VM of this uid (0: none, zeroed).
+    Owned(u64),
+}
+
+/// The free pair a lease by the VM of `uid` takes, and whether it must be zeroed before it is
+/// mapped: first a pair whose pool holds no VM's data, or `uid`'s own, which the lease only maps;
+/// else the lowest free pair, a new one or one holding another VM's data, which the lease zeroes
+/// before it maps anything (`Vm::ensure_classic_render_ready`). A pair the scrub worker holds is
+/// taken: a lease never sees a pair whose zeroing has not finished.
+pub(crate) fn classic_pair_pick(pairs: &[PairLease], uid: u64) -> Option<(usize, bool)> {
+    if let Some(i) = pairs
+        .iter()
+        .position(|p| matches!(*p, PairLease::Owned(o) if o == 0 || o == uid))
+    {
+        return Some((i, false));
+    }
+    pairs
+        .iter()
+        .position(|p| *p != PairLease::Taken)
+        .map(|i| (i, matches!(pairs[i], PairLease::Owned(_))))
+}
+
 #[derive(Copy, Clone, Default)]
 struct TvbGrowReq {
     vm_slot: i32,
@@ -1268,6 +1297,15 @@ extern "C" fn stamp_rescan_cb(ctx: *mut c_void) -> bool {
     fw.rescan_stamps()
 }
 
+extern "C" fn classic_scrub_work_cb(ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` is `&Firmware`, and `Firmware`'s drop cancels and frees this work first.
+    let fw = unsafe { &*(ctx.cast::<Firmware>()) };
+    fw.run_classic_scrub();
+}
+
 extern "C" fn classic_power_work_cb(ctx: *mut c_void) {
     if ctx.is_null() {
         return;
@@ -1963,6 +2001,8 @@ pub(crate) struct Firmware {
     #[pin]
     classic_power: SpinLockIrq<ClassicPower>,
     classic_power_work: AtomicU64,
+    /// Classic: zeroes render pairs given back by a VM (`run_classic_scrub`).
+    classic_scrub_work: AtomicU64,
     /// The `power_now` before which a publication changes nothing in the governor
     /// (`Governor::steady_until`, with its window's close armed); 0 when it may.
     classic_power_steady: AtomicU64,
@@ -2212,6 +2252,7 @@ impl Firmware {
                     ready: false,
                 }),
                 classic_power_work: AtomicU64::new(0),
+                classic_scrub_work: AtomicU64::new(0),
                 classic_power_steady: AtomicU64::new(0),
                 classic_globals_cpu: AtomicU64::new(0),
                 power_epoch: Instant::now(),
@@ -2364,6 +2405,15 @@ impl Firmware {
             }
             fw.classic_power_work
                 .store(pw as usize as u64, Ordering::Release);
+            let zw = shim::delayed_work_alloc(
+                classic_scrub_work_cb,
+                Arc::as_ptr(&fw).cast::<Firmware>() as *mut c_void,
+            );
+            if zw.is_null() {
+                return Err(ENOMEM);
+            }
+            fw.classic_scrub_work
+                .store(zw as usize as u64, Ordering::Release);
             fw.boot_classic(topo, opp, asc)?;
         } else {
             let w = shim::work_alloc(
@@ -4639,6 +4689,10 @@ impl Firmware {
             shim::clean_range(g.add(0x80), 64);
         }
         shim::dsb_sy();
+    }
+
+    fn classic_scrub_work(&self) -> *mut shim::DelayedWorkCtx {
+        self.classic_scrub_work.load(Ordering::Acquire) as usize as *mut shim::DelayedWorkCtx
     }
 
     fn classic_power_work(&self) -> *mut shim::DelayedWorkCtx {
@@ -6944,24 +6998,27 @@ impl Firmware {
         }
     }
 
-    /// Check out a device-lifetime Classic 27.2 Render `(TA, FS)` pipe pair (max 20 active VMs;
-    /// firmware events `0x58..=0x7f` stay disjoint from Compute events `15..=46`).
-    /// Always prefers the lowest free `pair_id` so warm device-lifetime PB/UMA pools are reused.
-    pub(crate) fn checkout_classic_render_pipe(&self) -> Result<KBox<ClassicRenderPipe>> {
+    /// Check out a device-lifetime Classic 27.2 Render `(TA, FS)` pipe pair for the VM of `uid`
+    /// (max 20 active VMs; firmware events `0x58..=0x7f` stay disjoint from Compute events
+    /// `15..=46`), as `classic_pair_pick` chooses: a zeroed pair or the VM's own first, so the
+    /// lease only maps it, else the lowest free one, so warm device-lifetime pools are reused.
+    pub(crate) fn checkout_classic_render_pipe(&self, uid: u64) -> Result<KBox<ClassicRenderPipe>> {
         let mut waited = 0u32;
         let (pair_id, existing) = loop {
             let found = {
                 let mut pool = self.classic_render_pipes.lock();
-                let mut chosen: Option<u32> = None;
-                let cap = CLASSIC_RENDER_MAX_PAIRS as u32;
-                for id in 0..cap {
+                let mut pairs = [PairLease::Taken; CLASSIC_RENDER_MAX_PAIRS];
+                for (id, p) in pairs.iter_mut().enumerate() {
                     if (pool.in_use & (1u32 << id)) == 0 {
-                        pool.in_use |= 1u32 << id;
-                        chosen = Some(id);
-                        break;
+                        *p = pool.pipes[id].as_ref().map_or(PairLease::New, |pipe| {
+                            PairLease::Owned(pipe.pool.as_ref().map_or(0, |rp| rp.owner()))
+                        });
                     }
                 }
-                chosen.map(|id| (id, pool.pipes[id as usize].take()))
+                classic_pair_pick(&pairs, uid).map(|(id, _)| {
+                    pool.in_use |= 1u32 << id;
+                    (id as u32, pool.pipes[id].take())
+                })
             };
             if let Some(pair) = found {
                 break pair;
@@ -7081,11 +7138,78 @@ impl Firmware {
     /// noting when it went idle.
     pub(crate) fn return_classic_render_pipe(&self, mut pipe: KBox<ClassicRenderPipe>) {
         pipe.idle_since = Some(Instant::now());
+        let dirty = pipe.pool.as_ref().is_some_and(|rp| rp.owner() != 0);
         let id = pipe.pair_id as usize;
         if id < CLASSIC_RENDER_MAX_PAIRS {
             let mut pool = self.classic_render_pipes.lock();
             pool.pipes[id] = Some(pipe);
             pool.in_use &= !(1u32 << id);
+        }
+        if dirty {
+            /* Zero it once firmware may rewrite its allocators (`run_classic_scrub`). */
+            let ms = crate::vm::CLASSIC_REINIT_IDLE
+                .as_millis_ceil()
+                .clamp(1, 1000) as u32;
+            shim::delayed_work_arm(self.classic_scrub_work(), ms);
+        }
+    }
+
+    /// Classic: zero the render pairs VMs gave back, off any KICK, so a lease by another VM only
+    /// maps a pair and needs no zeroing of its own (`classic_pair_pick`). Beyond stock, whose
+    /// G16 builds a fresh render arena for each VM in its submit ioctl (`RenderArena::new` in
+    /// `Cache::prepare`, g16/resources.rs:2676-2684; g16/queue.rs:306-327). A pair is zeroed
+    /// once it has been idle `CLASSIC_REINIT_IDLE` (firmware may still use its allocator state
+    /// until then, as at a lease) and outside a recovery, held checked out meanwhile, so no
+    /// lease sees it before its zeroing has finished. One that fails to zero keeps its owner:
+    /// a lease by another VM zeroes it first, as before.
+    fn run_classic_scrub(&self) {
+        let mut next: Option<Delta> = None;
+        loop {
+            if self.shutdown_done.load(Ordering::Acquire) || !self.is_healthy() {
+                return;
+            }
+            let Ok(_gate) = self.enter_kick_gate() else {
+                return;
+            };
+            let now = Instant::now();
+            let taken = {
+                let mut pool = self.classic_render_pipes.lock();
+                let mut found = None;
+                for id in 0..CLASSIC_RENDER_MAX_PAIRS {
+                    if (pool.in_use & (1u32 << id)) != 0 {
+                        continue;
+                    }
+                    let Some(pipe) = pool.pipes[id].as_ref() else {
+                        continue;
+                    };
+                    if pipe.pool.as_ref().is_none_or(|rp| rp.owner() == 0) {
+                        continue;
+                    }
+                    let idle = pipe.idle_since.map_or(Delta::ZERO, |t| now - t);
+                    let left = crate::vm::CLASSIC_REINIT_IDLE - idle;
+                    if left.is_negative() || left.is_zero() {
+                        pool.in_use |= 1u32 << id;
+                        found = pool.pipes[id].take();
+                        break;
+                    }
+                    next = Some(next.map_or(left, |n| n.min(left)));
+                }
+                found
+            };
+            let Some(pipe) = taken else {
+                break;
+            };
+            if let Some(rp) = pipe.pool.as_deref() {
+                let _ = crate::vm::Vm::scrub_classic_render_pair(rp);
+            }
+            let id = pipe.pair_id as usize;
+            let mut pool = self.classic_render_pipes.lock();
+            pool.pipes[id] = Some(pipe);
+            pool.in_use &= !(1u32 << id);
+        }
+        if let Some(delay) = next {
+            let ms = delay.as_millis_ceil().clamp(1, i64::from(u32::MAX)) as u32;
+            shim::delayed_work_arm(self.classic_scrub_work(), ms);
         }
     }
 
@@ -8378,6 +8502,7 @@ impl Firmware {
         shim::hrtimer_cancel(self.stamp_rescan());
         shim::delayed_work_cancel(self.m5_idle_work());
         shim::delayed_work_cancel(self.classic_power_work());
+        shim::delayed_work_cancel(self.classic_scrub_work());
         self.abort_all_slots(ENODEV);
         self.release_m5_gating_hold();
 
@@ -8606,5 +8731,7 @@ impl PinnedDrop for Firmware {
         shim::delayed_work_destroy(iw as usize as *mut shim::DelayedWorkCtx);
         let pw = self.classic_power_work.swap(0, Ordering::AcqRel);
         shim::delayed_work_destroy(pw as usize as *mut shim::DelayedWorkCtx);
+        let zw = self.classic_scrub_work.swap(0, Ordering::AcqRel);
+        shim::delayed_work_destroy(zw as usize as *mut shim::DelayedWorkCtx);
     }
 }

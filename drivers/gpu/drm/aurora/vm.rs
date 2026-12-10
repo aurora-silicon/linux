@@ -240,6 +240,12 @@ pub(crate) struct ClassicRenderPool {
 }
 
 impl ClassicRenderPool {
+    /// The `Vm::uid` of the VM whose data the pool's pages may hold (0: none, zeroed or never
+    /// written).
+    pub(crate) fn owner(&self) -> u64 {
+        self.owner_vm_uid.load(Ordering::Acquire)
+    }
+
     /// Where firmware writes the TA and FS ticks of the pass in slot `rslot`: its scene's
     /// +0x600 (stock g16/encode/render.rs:216-223, g16/poll.rs:2125-2131).
     pub(crate) fn pass_ticks(&self, rslot: usize) -> FwTimes {
@@ -1883,7 +1889,7 @@ impl Vm {
                 Some(claim) => claim,
                 None => self.quota.claim(QuotaKind::ClassicRenderPair)?,
             };
-            let pipe = fw.checkout_classic_render_pipe()?;
+            let pipe = fw.checkout_classic_render_pipe(self.uid)?;
             let pair_id = pipe.pair_id;
             let slot = match Arc::pin_init(
                 StampSlot::new_with_base(pair_id, pipe.stamp_base, self.status_page_ptr()),
@@ -2123,6 +2129,14 @@ impl Vm {
     /// the previous owner could write the UMA freelist and the page lists, and firmware keeps the
     /// freelist cursors in the UMA manager. Fails if a BO cannot be mapped, so unscrubbed pages
     /// are never handed over.
+    /// Zero a pair a VM gave back, off any KICK (`Firmware::run_classic_scrub`), as a lease by
+    /// another VM would (`full_handover`), and mark its pool clean: the next lease only maps it.
+    pub(crate) fn scrub_classic_render_pair(rp: &ClassicRenderPool) -> Result {
+        Self::scrub_classic_render_slots(rp, true)?;
+        rp.owner_vm_uid.store(0, Ordering::Release);
+        Ok(())
+    }
+
     fn scrub_classic_render_slots(rp: &ClassicRenderPool, full_handover: bool) -> Result {
         if full_handover {
             Self::zero_internal_bo(&rp.pb_heap_bo, PB_HEAP_BYTES)?;

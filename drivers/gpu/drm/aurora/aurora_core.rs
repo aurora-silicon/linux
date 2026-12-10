@@ -3806,6 +3806,81 @@ mod tests {
         assert_eq!(*m.lock(), None);
     }
 
+    /// A Classic render pair a VM gave back is never leased to another VM before it is zeroed:
+    /// a lease takes a zeroed pair (or its own VM's) first and only maps it; otherwise one it
+    /// must zero before mapping; never one the scrub worker holds.
+    #[test]
+    fn test_classic_pair_zeroed_before_lease() {
+        use fw::{classic_pair_pick as pick, PairLease::*};
+        let (a, b) = (11u64, 22u64);
+        /* VM A gave pair 0 back, not zeroed yet: B gets it only to zero it first. */
+        assert_eq!(pick(&[Owned(a)], b), Some((0, true)));
+        /* While the worker zeroes it, nobody gets it. */
+        assert_eq!(pick(&[Taken], b), None);
+        /* Zeroed: B only maps it. */
+        assert_eq!(pick(&[Owned(0)], b), Some((0, false)));
+        /* A zeroed pair, or B's own, goes before a dirty or new one. */
+        assert_eq!(pick(&[Owned(a), New, Owned(0)], b), Some((2, false)));
+        assert_eq!(pick(&[Owned(a), Owned(b)], b), Some((1, false)));
+        /* A dirty pair for its own VM needs no zeroing. */
+        assert_eq!(pick(&[Owned(a)], a), Some((0, false)));
+        /* No clean pair: the lowest free, new (fresh pages) or dirty (zeroed first). */
+        assert_eq!(pick(&[Taken, New, Owned(a)], b), Some((1, false)));
+        assert_eq!(pick(&[Taken, Owned(a), New], b), Some((1, true)));
+        /* Never a dirty pair of another VM without its zeroing, whatever the mix. */
+        let mixes: [&[fw::PairLease]; 4] = [
+            &[Owned(a), Taken],
+            &[Taken, Owned(a), Owned(33)],
+            &[Owned(a), New],
+            &[Owned(33), Owned(a), Taken, New],
+        ];
+        for m in mixes {
+            if let Some((i, zero)) = pick(m, b) {
+                let dirty = matches!(m[i], Owned(o) if o != 0 && o != b);
+                assert!(!dirty || zero);
+                assert!(m[i] != Taken);
+            }
+        }
+    }
+
+    /// What mapping a Classic render pair's ~122 MiB (7808 16 KiB pages, `CLASSIC_RENDER_POOL_
+    /// BYTES`) into a VM costs on its own, without the zeroing a lease no longer does: timed and
+    /// logged, the mapping checked.
+    #[test]
+    fn test_classic_pair_map_cost() {
+        let pages = vm::CLASSIC_RENDER_POOL_BYTES / 16384;
+        let pt = uat::PgTable::new(core::ptr::null_mut());
+        assert!(pt.is_ok());
+        let Ok(mut pt) = pt else { return };
+        let mut list: KVVec<u64> = KVVec::new();
+        assert!(list.reserve(pages, GFP_KERNEL).is_ok());
+        for i in 0..pages {
+            assert!(list
+                .push(0x8_0000_0000 + (i as u64) * 16384, GFP_KERNEL)
+                .is_ok());
+        }
+        let va = 0x70_1000_0000u64;
+        let t0 = shim::timer_ns();
+        let r = pt.map_fw_pages(va, &list, uat::PTE_GPU_SHARED_RW);
+        let ns = shim::timer_ns().saturating_sub(t0);
+        assert!(r.is_ok());
+        pr_info!(
+            "aurora: KUnit: mapping a Classic render pair ({} pages, {} MiB) took {} us\n",
+            pages,
+            vm::CLASSIC_RENDER_POOL_BYTES >> 20,
+            ns / 1000
+        );
+        assert_eq!(pt.lookup(va) & uat::PTE_ADDR_MASK, 0x8_0000_0000);
+        let last = va + ((pages - 1) as u64) * 16384;
+        assert_eq!(
+            pt.lookup(last) & uat::PTE_ADDR_MASK,
+            0x8_0000_0000 + ((pages - 1) as u64) * 16384
+        );
+        assert_eq!(pt.unmap_range(va, (pages as u64) * 16384), pages as u64);
+        let freed = pt.take_freed_pt();
+        uat::PgTable::free_pt_pages(core::ptr::null_mut(), freed);
+    }
+
     /// What the backlog worker allocates for a file's kicks is charged to the memory cgroup the
     /// file was opened in, and the worker's own is back after (stock memacct.rs `charging`,
     /// `charging_restores_the_memory_cgroup`).
