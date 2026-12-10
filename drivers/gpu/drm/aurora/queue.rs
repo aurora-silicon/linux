@@ -5065,6 +5065,10 @@ impl Queue {
                         pipe.slot_ta_head[rslot] = ta_head;
                         pipe.slot_fs_head[rslot] = fs_head;
                         pipe.registered = true;
+                        /* A stop the sweep of which missed this push (see below). */
+                        if !self.fw.is_healthy() {
+                            st.stamp_slot.abort_all(EIO);
+                        }
                         drop(rp_guard);
                         self.fw.classic_note_render(self.vm.id, fence.clone());
                         g.last_was_compute = false;
@@ -5772,6 +5776,19 @@ impl Queue {
                         g.last_was_compute = false;
                         fence
                     };
+                    /* `fail_stop` clears `healthy` and then sweeps every slot once. A stop that
+                     * raced this kick in the gate (an IRQ, another queue's refused doorbell, a
+                     * recovery overrun) may have swept this slot before the push, and with
+                     * firmware stopped the fence would never end: end it here. The sweep and the
+                     * push meet under the slot's lock, so this load sees the stop whenever the
+                     * sweep came first. A Classic render's pair slot was checked above. */
+                    if !self.fw.is_healthy() && (is_compute || !self.spec.is_classic()) {
+                        if is_compute {
+                            self.stamp_slot.abort_all(EIO);
+                        } else {
+                            self.render_stamp_slot.abort_all(EIO);
+                        }
+                    }
                     break 'retry fence;
                 };
 
