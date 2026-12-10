@@ -84,6 +84,19 @@ enum drm_aurora_cap_flags {
  * VM's first failure as a negative errno, stored before any fence of the
  * failed job signals, so after a successful fence wait a load of it replaces
  * a status check (the word stock keeps with DRM_ASAHI_FEATURE_VM_STATUS_MIRROR).
+ *
+ * DRM_AURORA_FEAT_RENDER_RESOURCES_V2: HAL300: DRM_AURORA_PKT_RENDER packets
+ * accept one DRM_AURORA_SUB_RENDER_PROGRAMS_V2 sub-block instead of the
+ * DRM_AURORA_SUB_RESOURCES one: the same list in struct
+ * drm_aurora_render_program_v2 entries, which may name a mesh or an object
+ * stage. The kernel plans those on the tiling engine and runs the render with
+ * them. Without this bit, the sub-block is refused with EOPNOTSUPP.
+ *
+ * DRM_AURORA_FEAT_TASK_MESH_STORAGE: HAL300: a render whose object stage is an
+ * API task stage (DRM_AURORA_RENDER_PROGRAM_TASK) runs with the TA mesh
+ * rendering buffer, which backs the payload and child grid that stage writes
+ * for its mesh stage. The kernel allocates it for the render graph at its first
+ * such render, in the VM's own window, and keeps it with the graph.
  */
 enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_COMPUTE_RESOURCES		= 1ULL << 0,
@@ -92,6 +105,8 @@ enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_COMPUTE_NO_QUERY_ACCESS		= 1ULL << 3,
 	DRM_AURORA_FEAT_MSAA_ZLS_COMPRESSION		= 1ULL << 4,
 	DRM_AURORA_FEAT_VM_STATUS_ERROR			= 1ULL << 5,
+	DRM_AURORA_FEAT_RENDER_RESOURCES_V2		= 1ULL << 6,
+	DRM_AURORA_FEAT_TASK_MESH_STORAGE		= 1ULL << 7,
 };
 
 enum drm_aurora_sched_tier {
@@ -383,6 +398,7 @@ struct drm_aurora_pkt_hdr {
 enum drm_aurora_sub_type {
 	DRM_AURORA_SUB_RESOURCES	= 1, /* M5 compute dispatch or render program storage */
 	DRM_AURORA_SUB_TIMESTAMPS	= 2, /* Direct GPU BO VA timestamp writes */
+	DRM_AURORA_SUB_RENDER_PROGRAMS_V2 = 3, /* M5 render program storage, version 2 */
 };
 
 struct drm_aurora_sub_hdr {
@@ -575,6 +591,40 @@ struct drm_aurora_render_program {
 	__u32 imageblock_bytes;		/* Fragment imageblock storage; 0 for vertex */
 	__u32 multisample_bytes;	/* Fragment multisample storage; 0 for vertex */
 	__u32 flags;			/* MBZ */
+};
+
+/*
+ * DRM_AURORA_SUB_RENDER_PROGRAMS_V2 payload: an array of struct
+ * drm_aurora_render_program_v2, the sub-block header's count long (at least 1),
+ * on a DRM_AURORA_PKT_RENDER packet of a device reporting
+ * DRM_AURORA_FEAT_RENDER_RESOURCES_V2. At most one render program list per
+ * packet, of either version; the rules of DRM_AURORA_SUB_RESOURCES apply.
+ */
+
+/* struct drm_aurora_render_program_v2 usage_flags (stock's DRM_ASAHI_RENDER_PROGRAM_*). */
+enum drm_aurora_render_program_flags {
+	/* The program is the render's mesh stage. */
+	DRM_AURORA_RENDER_PROGRAM_MESH		= 1U << 1,
+	/* The program is the render's object stage, which feeds its mesh stage. */
+	DRM_AURORA_RENDER_PROGRAM_OBJECT	= 1U << 2,
+	/* With OBJECT: the object stage is an API task stage, which writes a payload
+	 * and child grid for the mesh stage. Requires DRM_AURORA_FEAT_TASK_MESH_STORAGE. */
+	DRM_AURORA_RENDER_PROGRAM_TASK		= 1U << 3,
+};
+
+/**
+ * struct drm_aurora_render_program_v2 - Storage of one linked render program,
+ * version 2: version 1 and, for a mesh or object stage, its workgroup.
+ *
+ * A mesh or object program is a stage 0 (vertex) entry with threads set; it may
+ * have threadgroup storage, and no auxiliary entries, imageblock or multisample
+ * storage. Every other entry is a version 1 entry with threads and usage_flags 0.
+ * MESH and OBJECT never go together.
+ */
+struct drm_aurora_render_program_v2 {
+	struct drm_aurora_render_program legacy;
+	__u32 threads;			/* Mesh or object workgroup invocations; 0 otherwise */
+	__u32 usage_flags;		/* enum drm_aurora_render_program_flags */
 };
 
 /* =========================================================================
