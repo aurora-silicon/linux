@@ -2794,18 +2794,19 @@ impl Firmware {
 
     fn alloc_and_init_classic(&self, topo: &Topology, opp: &OppTable) -> Result<OwnedInitData> {
         let p = self.profile;
-        let root = self.pool.alloc(p.initdata_root_size, PTE_FW_SHARED_RW)?;
-        let region_a = self.pool.alloc(0x4000, PTE_FW_SHARED_RW)?;
-        let fwctl = self.pool.alloc(0x4000, PTE_FW_SHARED_RW)?;
-        let log_buf = self
-            .pool
-            .alloc(initdata::CLASSIC_LOG_BUF_SIZE, PTE_FW_SHARED_RW)?;
-        let bundle = self.pool.alloc(0x8000, PTE_FW_CACHED_RW)?;
-        let priv_cluster = self.pool.alloc(0x90000, PTE_FW_SHARED_RW)?;
-        let hwdata_b = self.pool.alloc(0x8000, PTE_FW_SHARED_RW)?;
-        let policy = self.pool.alloc(0x4000, PTE_FW_SHARED_RW)?;
-        let lower_uma = self.pool.alloc(0x8000, PTE_GPU_FW_SHARED_RW)?;
-        let lower_param = self.pool.alloc(0x8000, PTE_GPU_FW_SHARED_RW)?;
+        /* Every initdata object is write-combined, as stock g16 maps its boot-session objects
+         * (`Objects::alloc_split`, g16/object.rs:994-1020); the firmware side keeps its class. */
+        let wc = |size: usize, pte: u64| self.pool.alloc_raw_wc(size, pte, true);
+        let root = wc(p.initdata_root_size, PTE_FW_SHARED_RW)?;
+        let region_a = wc(0x4000, PTE_FW_SHARED_RW)?;
+        let fwctl = wc(0x4000, PTE_FW_SHARED_RW)?;
+        let log_buf = wc(initdata::CLASSIC_LOG_BUF_SIZE, PTE_FW_SHARED_RW)?;
+        let bundle = wc(0x8000, PTE_FW_CACHED_RW)?;
+        let priv_cluster = wc(0x90000, PTE_FW_SHARED_RW)?;
+        let hwdata_b = wc(0x8000, PTE_FW_SHARED_RW)?;
+        let policy = wc(0x4000, PTE_FW_SHARED_RW)?;
+        let lower_uma = wc(0x8000, PTE_GPU_FW_SHARED_RW)?;
+        let lower_param = wc(0x8000, PTE_GPU_FW_SHARED_RW)?;
 
         let mut data = InitData {
             profile: p,
@@ -3369,7 +3370,8 @@ impl Firmware {
     }
 
     fn register_classic_context(&self, is_g15s: bool) -> Result {
-        let reg = self.alloc_fw_obj(0x10000, false)?;
+        /* Write-combined, as stock's boot-session graph objects (g16/graph.rs:163-176). */
+        let reg = self.pool.alloc_raw_wc(0x10000, PTE_FW_SHARED_RW, true)?;
         let base_va = reg.gpu_va;
         let sched_ctx_va = base_va;
         let qstate_va = base_va + 0x0100;
@@ -6050,18 +6052,10 @@ impl Firmware {
         Ok(())
     }
 
-    pub(crate) fn alloc_fw_obj(&self, size: usize, gpu_accessible: bool) -> Result<FwObj> {
-        let pte = if gpu_accessible {
-            PTE_GPU_FW_SHARED_RW
-        } else {
-            PTE_FW_SHARED_RW
-        };
-        self.pool.alloc(size, pte)
-    }
-
-    /// `alloc_fw_obj` without the table sync: for a graph's build, which syncs once at its end,
-    /// before firmware can reach any of its objects (`sync_and_tlbi_fw`), as stock maps a range
-    /// with one cache maintenance pass and one invalidation (pgtable.rs:1269-1271).
+    /// A write-back firmware object without the table sync: for a graph's build, which syncs once
+    /// at its end, before firmware can reach any of its objects (`sync_and_tlbi_fw`), as stock
+    /// maps a range with one cache maintenance pass and one invalidation
+    /// (pgtable.rs:1269-1271).
     pub(crate) fn alloc_fw_obj_nosync(&self, size: usize, gpu_accessible: bool) -> Result<FwObj> {
         let pte = if gpu_accessible {
             PTE_GPU_FW_SHARED_RW
