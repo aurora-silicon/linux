@@ -5905,16 +5905,19 @@ static void dcp_hdr_metadata_sync(struct apple_dcp *dcp, struct drm_crtc *crtc,
 
 /*
  * A T6050 external engine leaves a mode black when its firmware compresses it
- * with DSC: on the J716s a USB-C display at 2560x1600@240 and @260, which the
- * firmware lists as DSC required for every color element, while the same
- * display runs uncompressed up to 180 Hz. The J716s ADT gives these engines no
- * clock-ids, so the driver has no provider clock to answer the firmware with.
- * Until that is solved, such an engine never selects a color element the
+ * with DSC: on the J716s (firmware 27.3) a USB-C display at 2560x1600@240 and
+ * @260, which the firmware lists as DSC required for every color element,
+ * while the same display runs uncompressed up to 180 Hz. Why is not known
+ * (#5409). It is not the missing provider clock alone: the T6041 external
+ * engines have no clock-ids either (in the ADT and here, num_firmware_clocks
+ * 0), and a J616s runs a USB-C display at 2560x1440@280 with DSC. So the
+ * check stays on the T6050 external engine, where the black picture was seen,
+ * until the cause is found. Such an engine never selects a color element the
  * firmware lists in DSCRequiredColorElementIDs, the list it sends with each
  * timing of the connected display (dcp_color_request.no_dsc), and offers a
  * timing only when one of its SDR elements is not on it. Over HDMI at
  * 2560x1600@165 that keeps the timing on 8-bit RGB, where 10-bit RGB needs
- * DSC; no link rate or lane count is assumed.  The fixed HDMI port is left
+ * DSC; no link rate or lane count is assumed. The fixed HDMI port is left
  * out (dcp_unclocked_refuses_dsc()).
  */
 static bool dcp_ext_unclocked(struct apple_dcp *dcp)
