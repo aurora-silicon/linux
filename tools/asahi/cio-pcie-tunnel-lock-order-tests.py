@@ -23,9 +23,19 @@ sleeping call under the hand-off spinlock.
 - A bind retry does not delay a run a callback queued meanwhile, and the
   retries end in a reported failure.
 
+The production apple_pcie_tunnel_quiesce() from drivers/pci/controller/pcie-apple.c
+then runs on a modeled tunneled hierarchy (root port, a dock's switch, its hotplug
+downstream ports and functions) whose first downstream port has a pciehp IRQ
+thread under way: the router behind the dock lost its tunnel first, as on a
+deauthorization. That thread takes pci_rescan_remove_lock to remove what is below
+its port, and removing the port waits for the thread (free_irq()), so the
+quiesce must let it finish before it takes the lock, and must not wait for it
+inside pci_walk_bus(), whose bus lock the thread's removals need.
+
 --old-ref REV compiles the functions from REV and expects failure
-(dea0e6bc0f89: the callbacks take pcie_tunnel_lock, held across PCI probe, and
-the deactivation unbinds the PCI functions under tb->lock).
+(dea0e6bc0f89: the callbacks take pcie_tunnel_lock, held across PCI probe, the
+deactivation unbinds the PCI functions under tb->lock, and the quiesce removes a
+hotplug port whose IRQ thread waits for the rescan lock it holds).
 --mutation NAME mutates the production source and expects failure.
 """
 import argparse
@@ -36,6 +46,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 DRIVER = 'drivers/thunderbolt/apple.c'
+PCIE = 'drivers/pci/controller/pcie-apple.c'
 FUNCTIONS = ('apple_cio_quiesce_pcie_tunnel_locked', 'apple_cio_pcie_tunnel_work',
              'apple_nhi_pci_tunnel_deactivate', 'apple_nhi_pci_tunnel_post_activate',
              'apple_cio_stop_pcie_tunnel', 'apple_cio_reopen_pcie_tunnel')
@@ -53,6 +64,9 @@ MUTATIONS = {
     # A bind retry pushes back a run a callback queued meanwhile.
     'retry-overrides-kick': ('apple_cio_pcie_tunnel_work', 'queue_delayed_work(',
                              'mod_delayed_work('),
+    # The quiesce removes the hierarchy without letting its hotplug threads finish.
+    'no-hotplug-settle': ('apple_pcie_tunnel_quiesce',
+                          'apple_pcie_tunnel_settle_hotplug(bridge->bus);', '(void)bridge;'),
     # A teardown leaves the hierarchy in place.
     'teardown-keeps-hierarchy': ('apple_nhi_pci_tunnel_deactivate',
                                  'WRITE_ONCE(acio->pcie_quiesce_pending, true);', ''),
@@ -67,7 +81,7 @@ def show(ref, path):
 
 
 def function(source, name):
-    start = re.search(r'^(?:static\s+)?(?:bool|int|void)\s+' + name + r'\([^{;]*\)\s*\{',
+    start = re.search(r'^(?:static\s+)?(?:bool|int|void|struct \w+)\s+' + name + r'\([^{;]*\)\s*\{',
                       source, re.M).start()
     end = source.index('{', start) + 1
     depth = 1
@@ -75,6 +89,11 @@ def function(source, name):
         depth += (source[end] == '{') - (source[end] == '}')
         end += 1
     return source[start:end]
+
+
+def struct(source, name):
+    m = re.search(r'^struct ' + name + r' \{.*?^\};', source, re.M | re.S)
+    return m.group(0) if m else ''
 
 
 def define(source, name):
@@ -256,7 +275,8 @@ static void pci_function_drivers(void)
 	mutex_unlock(&rescan_lock);
 }
 
-static int apple_pcie_tunnel_quiesce(struct device *dev)
+/* The ACIO cases' host: probe and removal of PCI function drivers. */
+static int acio_host_quiesce(struct device *dev)
 {
 	pci_function_drivers();
 	event('Q');
@@ -283,6 +303,155 @@ static void typec_thunderbolt_switch_notify_ready(struct typec_thunderbolt_switc
 static void typec_thunderbolt_switch_notify(struct typec_thunderbolt_switch_dev *sw)
 {
 	sw->revalidate++;
+}
+'''
+
+PCI_PREFIX = r'''
+/* --- the tunneled hierarchy, for apple_pcie_tunnel_quiesce() --- */
+#define GFP_KERNEL 0
+#define dev_info(dev, ...) ((void)(dev))
+struct list_head { struct list_head *next, *prev; };
+#define list_entry(p, type, member) container_of(p, type, member)
+#define list_for_each_entry(pos, head, member) \
+	for (pos = list_entry((head)->next, __typeof__(*pos), member); &pos->member != (head); \
+	     pos = list_entry(pos->member.next, __typeof__(*pos), member))
+#define list_for_each_entry_safe(pos, n, head, member) \
+	for (pos = list_entry((head)->next, __typeof__(*pos), member), \
+	     n = list_entry(pos->member.next, __typeof__(*pos), member); &pos->member != (head); \
+	     pos = n, n = list_entry(n->member.next, __typeof__(*n), member))
+static void list_init(struct list_head *h) { h->next = h->prev = h; }
+static void list_add_tail(struct list_head *e, struct list_head *h)
+{
+	e->prev = h->prev; e->next = h; h->prev->next = e; h->prev = e;
+}
+static void list_del(struct list_head *e) { e->prev->next = e->next; e->next->prev = e->prev; }
+
+struct pci_bus { struct list_head devices; };
+struct pci_dev {
+	struct list_head bus_list;
+	struct pci_bus *subordinate;
+	const char *name;
+	int irq;
+	bool bridge, disconnected, removed, ist_running;
+};
+struct apple_pcie_hw { bool tunneled; };
+struct apple_pcie_port { struct list_head entry; bool started, needs_stop; };
+struct apple_pcie {
+	const struct apple_pcie_hw *hw;
+	bool bus_stopped;
+	struct list_head ports;
+};
+struct pci_host_bridge { struct pci_bus *bus; struct apple_pcie priv; };
+typedef int (*apple_pcie_dart_fn)(struct device *);
+
+static struct pci_host_bridge *drvdata;
+static bool bus_sem_read;
+static int removals, port_stops, ist_removals;
+static struct pci_dev *devs[8];
+static int ndevs;
+
+static struct pci_host_bridge *dev_get_drvdata(struct device *dev) { return drvdata; }
+static struct apple_pcie *pci_host_bridge_priv(struct pci_host_bridge *b) { return &b->priv; }
+static bool pci_is_bridge(struct pci_dev *pdev) { return pdev->bridge; }
+static int pci_dev_set_disconnected(struct pci_dev *pdev, void *unused)
+{
+	pdev->disconnected = true;
+	return 0;
+}
+
+static int walk(struct pci_bus *bus, int (*cb)(struct pci_dev *, void *), void *data)
+{
+	struct pci_dev *pdev;
+	int ret;
+
+	list_for_each_entry(pdev, &bus->devices, bus_list) {
+		if ((ret = cb(pdev, data)))
+			return ret;
+		if (pdev->subordinate && (ret = walk(pdev->subordinate, cb, data)))
+			return ret;
+	}
+	return 0;
+}
+
+/* Holds pci_bus_sem for reading, as the PCI core does. */
+static void pci_walk_bus(struct pci_bus *bus, int (*cb)(struct pci_dev *, void *), void *data)
+{
+	bus_sem_read = true;
+	walk(bus, cb, data);
+	bus_sem_read = false;
+}
+
+static int pci_irq_vector(struct pci_dev *pdev, unsigned int nr)
+{
+	return nr ? -EINVAL : pdev->irq;
+}
+
+static void *krealloc_array(void *p, size_t n, size_t size, int gfp)
+{
+	return realloc(p, n * size);
+}
+
+static void kfree(void *p) { free(p); }
+static void pci_lock_rescan_remove(void) { mutex_lock(&rescan_lock); }
+static void pci_unlock_rescan_remove(void) { mutex_unlock(&rescan_lock); }
+
+static void remove_subtree(struct pci_dev *pdev, bool by_ist)
+{
+	struct pci_dev *child, *tmp;
+
+	CHECK(rescan_lock.m.held);
+	if (pdev->subordinate)
+		list_for_each_entry_safe(child, tmp, &pdev->subordinate->devices, bus_list)
+			remove_subtree(child, by_ist);
+	/* pciehp_remove() -> free_irq() waits for the port's IRQ thread. */
+	if (pdev->ist_running)
+		FAIL("%s removed while its pciehp IRQ thread waits for pci_rescan_remove_lock", pdev->name);
+	/* pci_destroy_dev() takes pci_bus_sem for writing. */
+	CHECK(!bus_sem_read);
+	list_del(&pdev->bus_list);
+	pdev->removed = true;
+	by_ist ? ist_removals++ : removals++;
+}
+
+static void pci_stop_and_remove_bus_device(struct pci_dev *pdev) { remove_subtree(pdev, false); }
+
+/* The port's pciehp IRQ thread: pciehp_unconfigure_device() under the rescan lock. */
+static void run_ist(struct pci_dev *port)
+{
+	struct pci_dev *child, *tmp;
+
+	if (bus_sem_read)
+		FAIL("waiting for %s's IRQ thread inside pci_walk_bus(): its removals need pci_bus_sem", port->name);
+	if (rescan_lock.m.held)
+		FAIL("waiting for %s's IRQ thread with pci_rescan_remove_lock held", port->name);
+	port->ist_running = false;
+	pci_lock_rescan_remove();
+	list_for_each_entry_safe(child, tmp, &port->subordinate->devices, bus_list)
+		remove_subtree(child, true);
+	pci_unlock_rescan_remove();
+}
+
+static void synchronize_irq(unsigned int irq)
+{
+	might_sleep();
+	for (int i = 0; i < ndevs; i++)
+		if (devs[i]->irq == (int)irq && devs[i]->ist_running)
+			run_ist(devs[i]);
+}
+
+static void apple_pcie_port_disable_irq(struct apple_pcie_port *port) { }
+static int apple_dart_quiesce_commands(struct device *dev) { return 0; }
+static int apple_pcie_walk_tunnel_darts(struct apple_pcie *pcie, apple_pcie_dart_fn fn, bool required)
+{
+	CHECK(pcie->bus_stopped);
+	return 0;
+}
+
+static int apple_pcie_tunnel_stop(struct apple_pcie_port *port)
+{
+	port_stops++;
+	port->started = false;
+	return 0;
 }
 '''
 
@@ -531,6 +700,52 @@ static void case_retries_end(void)
 	CHECK((int)strlen(events) == APPLE_CIO_PCIE_BIND_RETRIES + 1);
 }
 
+static void case_quiesce_settles_hotplug(void)
+{
+	static struct pci_bus root_bus, rp_bus, us_bus, ds1_bus;
+	static struct pci_dev rp = { .name = "root port", .irq = 30, .bridge = true },
+		us = { .name = "dock upstream port", .irq = 31, .bridge = true },
+		ds1 = { .name = "dock downstream port 1", .irq = 32, .bridge = true },
+		ds2 = { .name = "dock downstream port 2", .irq = 33, .bridge = true },
+		behind = { .name = "function behind the chained router" },
+		nic = { .name = "dock network function", .irq = 34 };
+	static const struct apple_pcie_hw hw = { .tunneled = true };
+	static struct pci_host_bridge bridge;
+	static struct apple_pcie_port port = { .started = true };
+	static struct device host_dev;
+	struct pci_dev *all[] = { &rp, &us, &ds1, &ds2, &behind, &nic };
+
+	setup();
+	list_init(&root_bus.devices); list_init(&rp_bus.devices);
+	list_init(&us_bus.devices); list_init(&ds1_bus.devices);
+	rp.subordinate = &rp_bus; us.subordinate = &us_bus; ds1.subordinate = &ds1_bus;
+	list_add_tail(&rp.bus_list, &root_bus.devices);
+	list_add_tail(&us.bus_list, &rp_bus.devices);
+	list_add_tail(&ds1.bus_list, &us_bus.devices);
+	list_add_tail(&ds2.bus_list, &us_bus.devices);
+	list_add_tail(&nic.bus_list, &us_bus.devices);
+	list_add_tail(&behind.bus_list, &ds1_bus.devices);
+	ndevs = 0;
+	for (unsigned int i = 0; i < sizeof(all) / sizeof(all[0]); i++)
+		devs[ndevs++] = all[i];
+	/* The router behind the dock lost its tunnel first: ds1's IRQ thread is under way. */
+	ds1.ist_running = true;
+	bridge.bus = &root_bus;
+	bridge.priv.hw = &hw;
+	list_init(&bridge.priv.ports);
+	list_add_tail(&port.entry, &bridge.priv.ports);
+	drvdata = &bridge;
+
+	CHECK(!apple_pcie_tunnel_quiesce(&host_dev));
+	for (int i = 0; i < ndevs; i++)
+		CHECK(devs[i]->removed && devs[i]->disconnected);
+	CHECK(ist_removals == 1 && removals == 5 && port_stops == 1);
+	CHECK(bridge.priv.bus_stopped && !rescan_lock.m.held && !bus_sem_read);
+	/* A second quiesce of a stopped host touches nothing. */
+	CHECK(!apple_pcie_tunnel_quiesce(&host_dev));
+	CHECK(removals == 5 && port_stops == 1);
+}
+
 int main(void)
 {
 	case_lock_order();
@@ -541,23 +756,36 @@ int main(void)
 	case_system_sleep();
 	case_retry_keeps_callback_run();
 	case_retries_end();
-	printf("cio-pcie-tunnel-lock-order: 8 cases passed\n");
+	case_quiesce_settles_hotplug();
+	printf("cio-pcie-tunnel-lock-order: 9 cases passed\n");
 	return 0;
 }
 '''
 
 
+PCI_FUNCTIONS = ('apple_pcie_tunnel_add_bridge_irqs', 'apple_pcie_tunnel_settle_hotplug',
+                 'apple_pcie_tunnel_quiesce')
+
+
 def build(ref, mutation):
     source = show(ref, DRIVER)
+    pci = show(ref, PCIE)
     funcs = {name: function(source, name) for name in FUNCTIONS}
+    # Older revisions have no settle helpers: their quiesce runs alone.
+    funcs.update({name: function(pci, name) for name in PCI_FUNCTIONS
+                  if name == 'apple_pcie_tunnel_quiesce' or name + '(' in pci})
     if mutation:
         name, old, new = MUTATIONS[mutation]
         if old not in funcs[name]:
             raise SystemExit(f'mutation {mutation}: pattern not found')
         funcs[name] = funcs[name].replace(old, new, 1)
+    # The ACIO cases call the modeled host; the hierarchy case calls the production quiesce.
+    acio = '\n\n'.join(funcs[n] for n in FUNCTIONS).replace('apple_pcie_tunnel_quiesce(', 'acio_host_quiesce(')
     defines = '\n'.join(define(source, name) for name in
                         ('APPLE_CIO_PCIE_BIND_RETRIES', 'APPLE_CIO_PCIE_BIND_WAIT_MS'))
-    return PREFIX + defines + '\n' + '\n\n'.join(funcs[n] for n in FUNCTIONS) + MAIN
+    pcie = '\n\n'.join([struct(pci, 'apple_pcie_tunnel_irqs')] +
+                        [funcs[n] for n in PCI_FUNCTIONS if n in funcs])
+    return PREFIX + defines + '\n' + acio + PCI_PREFIX + pcie + MAIN
 
 
 def main():

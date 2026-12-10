@@ -419,7 +419,8 @@ ASAHI_TESTS = {
     'cio-pcie-tunnel-lock-order-tests.py': [(out(), PASS),
                                             (out() + ['--old-ref', 'dea0e6bc0f89c'], KILL)]
         + mutations('--mutation', ('post-activate-waits', 'deactivate-quiesces',
-                                   'retry-overrides-kick', 'teardown-keeps-hierarchy'), out()),
+                                   'retry-overrides-kick', 'teardown-keeps-hierarchy',
+                                   'no-hotplug-settle'), out()),
     'centauri-wifi-pm-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-wifi-avoid-tests.py': [([], PASS), (['--negative-control'], KILL)],
     'centauri-scan-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
