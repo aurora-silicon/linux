@@ -258,6 +258,10 @@ pub(crate) struct M5Board {
     /// The main and auxiliary domains' relative power curves (IEEE singles, HW data +0x19e4 and
     /// +0x1a64) where the board's controller defaults write their own over J714's.
     pub(crate) rel_power: Option<&'static [[u32; 14]; 2]>,
+    /// The firmware compute queues one command queue's independent compute kicks may spread
+    /// over (stock `Board::compute_channels`, g17/fw/m5/initdata.rs:3958-3966): three on the M5
+    /// Pro, one where the board's own macOS driver keeps a command queue on one.
+    pub(crate) compute_channels: u8,
 }
 
 /// The main-domain state frequencies of every T6050 board, MHz (stock g17/fw/m5/initdata.rs:3643
@@ -348,6 +352,9 @@ pub(crate) static M5_J714: M5Board = M5Board {
     firmware_cross_waits: true,
     g17d_forms: false,
     rel_power: None,
+    /* macOS runs an M5 Pro command queue on up to three firmware compute queues of one context
+     * (stock initdata.rs:2990-2992). */
+    compute_channels: 3,
 };
 
 /// J716c ADT perf-states / perf-states-sram: four tables (0 == 3, 1 == 2) (stock
@@ -412,6 +419,8 @@ pub(crate) static M5_J716C: M5Board = M5Board {
     firmware_cross_waits: true,
     g17d_forms: false,
     rel_power: None,
+    /* One (stock initdata.rs:3029). */
+    compute_channels: 1,
 };
 
 /// The eight-cluster operand state (stock `g17/fw/compute.rs:243` `OperandState::EIGHT_BY_TEN`).
@@ -567,6 +576,8 @@ pub(crate) static M5_J775D: M5Board = M5Board {
     firmware_cross_waits: false,
     g17d_forms: true,
     rel_power: Some(&J775D_RELATIVE_POWER),
+    /* One (stock initdata.rs:3080). */
+    compute_channels: 1,
 };
 
 const _: () = {
@@ -599,6 +610,12 @@ const _: () = {
     /* Both take other queues' waits in firmware (stock initdata.rs:3970-3982). */
     assert!(M5_J714.firmware_cross_waits && M5_J716C.firmware_cross_waits);
     assert!(!M5_J775D.firmware_cross_waits);
+    /* At most `COMPUTE_CHANNELS_MAX` (stock g17/pairs.rs:37). */
+    assert!(
+        M5_J714.compute_channels == 3
+            && M5_J716C.compute_channels == 1
+            && M5_J775D.compute_channels == 1
+    );
 };
 
 /// The boards of `CHIPS`' M5 specs, in the order [`select_m5_board`] indexes them.
