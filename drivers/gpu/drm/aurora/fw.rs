@@ -26,7 +26,7 @@ use crate::file::QuotaClaim;
 use crate::initdata::{self, FwBuf, InitData};
 use crate::regs;
 use crate::shim::{self, AppleMbox, IoRegion};
-use crate::target::{target_arena_end, target_arena_start, TargetArena};
+use crate::target::{target_arena_end, target_arena_start, VaArena, M5_POOL_ARENA_START};
 use crate::uat::{
     Uat, PTE_FW_CACHED_RW, PTE_FW_SHARED_RW, PTE_GPU_FW_SHARED_RW, PTE_GPU_SHARED_RW,
 };
@@ -1839,7 +1839,10 @@ pub(crate) struct Firmware {
     #[pin]
     /* GPU VA of the render graphs' grown target objects (`target.rs`). A leaf lock: held only
      * to pick or give back a range. */
-    sksm_target_arena: Mutex<TargetArena>,
+    sksm_target_arena: Mutex<VaArena>,
+    #[pin]
+    /* M5: GPU VA of the compute pools grown for a plan (`target.rs`); a leaf lock. */
+    m5_pool_arena: Mutex<VaArena>,
     #[pin]
     sksm_tvb_queue: SpinLockIrq<TvbGrowQueue>,
     #[pin]
@@ -2014,9 +2017,13 @@ impl Firmware {
                 }),
                 quarantined_sksm_comp <- new_mutex!([const { None }; SKSM_COMP_GRAPH_SLOTS]),
                 quarantined_sksm_render <- new_mutex!([const { None }; SKSM_RENDER_GRAPH_SLOTS]),
-                sksm_target_arena <- new_mutex!(TargetArena::new(
+                sksm_target_arena <- new_mutex!(VaArena::new(
                     target_arena_start(spec.is_m5_family()),
                     target_arena_end(spec.is_m5_family()),
+                )),
+                m5_pool_arena <- new_mutex!(VaArena::new(
+                    M5_POOL_ARENA_START,
+                    crate::vm::M5_CANONICAL_RESV_END,
                 )),
                 sksm_tvb_queue <- new_spinlock_irq!(TvbGrowQueue {
                     ring: [TvbGrowReq {
@@ -6546,6 +6553,17 @@ impl Firmware {
     /// Give back the grown-target arena range at `gva`.
     pub(crate) fn free_target_va(&self, gva: u64) {
         self.sksm_target_arena.lock().free(gva);
+    }
+
+    /// Reserve `bytes` of GPU VA for an M5 compute pool grown for a plan (`ENOMEM` when no free
+    /// range holds them).
+    pub(crate) fn alloc_pool_va(&self, bytes: u64) -> Result<u64> {
+        self.m5_pool_arena.lock().alloc(bytes, PAGE_SIZE as u64)
+    }
+
+    /// Give back the M5 compute pools' arena range at `gva`.
+    pub(crate) fn free_pool_va(&self, gva: u64) {
+        self.m5_pool_arena.lock().free(gva);
     }
 
     /// Bytes the grown-target arena spans.

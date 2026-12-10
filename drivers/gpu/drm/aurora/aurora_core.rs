@@ -4081,7 +4081,7 @@ mod tests {
     fn test_sksm_target_growth() {
         use target::{
             plan_growth, stamp_passed, target_arena_end, target_arena_start, Growth,
-            SksmTargetLayout, TargetArena, TpcGeometry, DEFAULT_RECORD_STRIDE,
+            SksmTargetLayout, TpcGeometry, VaArena, DEFAULT_RECORD_STRIDE,
         };
         /* M5's 64 MiB slices leave its arena from 0x10_8200_0000, G17P's 32 MiB ones from
          * 0x10_4200_0000. */
@@ -4201,7 +4201,7 @@ mod tests {
 
         /* First fit, ranges given back, no overlap. */
         let base = target_arena_start(true);
-        let mut a = TargetArena::new(base, base + 0x10_0000);
+        let mut a = VaArena::new(base, base + 0x10_0000);
         assert_eq!(a.bytes(), 0x10_0000);
         let pg = chip::PAGE_SIZE as u64;
         let x = a.alloc(0x1_0000, pg).unwrap();
@@ -4574,27 +4574,27 @@ mod tests {
         assert!(resources::M5Policy::new(&chip::M5_J714, &[], 10).is_err());
         assert!(resources::M5Policy::new(&chip::M5_J714, &[0, 0], 10).is_err());
         assert!(resources::M5Policy::new(&chip::M5_J714, &[0x3ff, 0x3ff], 4).is_err());
-        /* Pool geometry and the per-queue arena half: 189 blocks fit, 190 do not. */
+        /* A plan's pool can take the board's whole inventory, as in stock (no 768 MiB or
+         * 189-block cap): 1024 blocks of 4 MiB on the M5 Pro, and the pools' arena holds it. */
+        let arena = vm::M5_CANONICAL_RESV_END - target::M5_POOL_ARENA_START;
         let j714 = &chip::M5_J714;
         assert!(resources::PoolGeometry::g17s(j714, 0).is_err());
         assert!(resources::PoolGeometry::g17s(j714, 0x401).is_err());
-        assert!(
-            queue::m5_compute_pool_fits(&resources::PoolGeometry::g17s(j714, 189).unwrap()).is_ok()
-        );
+        let full = resources::PoolGeometry::g17s(j714, 0x400).unwrap();
         assert_eq!(
-            queue::m5_compute_pool_fits(&resources::PoolGeometry::g17s(j714, 190).unwrap()).err(),
-            Some(ENOMEM)
+            full.backing_bytes().unwrap(),
+            0x80_0000 + 0x4000 + 0x1_0000_0000
         );
+        assert!(full.backing_bytes().unwrap() as u64 * 8 <= arena);
         /* M5 Max: 8 MiB blocks over an 8 GiB inventory (a 16 MiB directory). */
         let j716c = &chip::M5_J716C;
         assert!(resources::PoolGeometry::g17s(j716c, 0x401).is_err());
-        assert!(
-            queue::m5_compute_pool_fits(&resources::PoolGeometry::g17s(j716c, 93).unwrap()).is_ok()
-        );
+        let full = resources::PoolGeometry::g17s(j716c, 0x400).unwrap();
         assert_eq!(
-            queue::m5_compute_pool_fits(&resources::PoolGeometry::g17s(j716c, 94).unwrap()).err(),
-            Some(ENOMEM)
+            full.backing_bytes().unwrap(),
+            0x100_0000 + 0x4000 + 0x2_0000_0000
         );
+        assert!(full.backing_bytes().unwrap() as u64 * 4 <= arena);
         /* The default pool is stock's default geometry, and the graph's pool layout (tables
          * and blocks) is the stock geometry's backing for every planned block count. */
         let def =

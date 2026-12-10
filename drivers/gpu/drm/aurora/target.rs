@@ -202,16 +202,21 @@ impl TpcGeometry {
     }
 }
 
-/// First-fit allocator of grown objects' GPU VA in `[start, end)`. Device-wide: every grown
-/// object is also mapped in the firmware's lower table, which all render graphs share.
-pub(crate) struct TargetArena {
+/// Start of the M5 compute pools' arena in the canonical range every M5 VM keeps from user binds
+/// (`vm.rs`), above the compute and render control rings, to the canonical range's end.
+pub(crate) const M5_POOL_ARENA_START: u64 = 0x84_0000_0000;
+
+/// First-fit allocator of GPU VA in `[start, end)` for objects the driver places itself: grown
+/// render targets and M5 compute pools. An arena of objects mapped in the firmware's lower
+/// table, which every context shares, is device-wide.
+pub(crate) struct VaArena {
     start: u64,
     end: u64,
     /// Allocated `(start, end)` ranges, sorted and disjoint.
     used: KVec<(u64, u64)>,
 }
 
-impl TargetArena {
+impl VaArena {
     pub(crate) const fn new(start: u64, end: u64) -> Self {
         Self {
             start,
@@ -342,18 +347,25 @@ pub(crate) const fn stamp_passed(current: u32, target: u32) -> bool {
     current.wrapping_sub(target) < 0x8000_0000
 }
 
+/// The arena a grown object's VA comes from.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum VaFrom {
+    /// The grown-target arena (`Firmware::alloc_target_va`).
+    Targets,
+    /// The M5 compute pools' arena (`Firmware::alloc_pool_va`).
+    Pools,
+}
+
 /// A grown records or TPC object (or an M5 compute pool grown for a plan, or a G17P tiler heap
 /// extension): a GEM BO mapped read-write at `gva` in the owning client's VM and in the
 /// firmware's lower table, and charged to the device memory budget. `bytes` is the GPU VA it
-/// spans. Dropping it removes the lower-table mapping and, for VA from the
-/// grown-target arena, gives the VA back, then frees the BO and the charge; its owner removes
-/// the client mapping first.
+/// spans. Dropping it removes the lower-table mapping and gives the VA back, then frees the BO
+/// and the charge; its owner removes the client mapping first.
 pub(crate) struct GrownObj {
     fw: Arc<Firmware>,
     pub(crate) gva: u64,
     pub(crate) bytes: u64,
-    /// `gva` came from the grown-target arena.
-    arena: bool,
+    from: VaFrom,
     /// Kernel mapping of a records object, which the CPU clears before each render uses it.
     vmap: Option<VMapOwned<AuroraGemData, 0>>,
     bo: ARef<AuroraBo>,
@@ -370,7 +382,7 @@ impl GrownObj {
         bytes: u64,
         cpu: bool,
     ) -> Result<Self> {
-        Self::alloc(ddev, fw, vm, None, bytes, cpu, None)
+        Self::alloc(ddev, fw, vm, VaFrom::Targets, bytes, cpu, None)
     }
 
     /// A G17P tiler heap extension: `blocks` blocks of `blk` bytes, one every `stride` bytes of
@@ -386,27 +398,34 @@ impl GrownObj {
         stride: u64,
     ) -> Result<Self> {
         let bytes = blocks.checked_mul(blk).ok_or(ENOMEM)? as u64;
-        Self::alloc(ddev, fw, vm, None, bytes, false, Some((blk, stride)))
+        Self::alloc(
+            ddev,
+            fw,
+            vm,
+            VaFrom::Targets,
+            bytes,
+            false,
+            Some((blk, stride)),
+        )
     }
 
-    /// As `new`, at `gva`, a range its caller owns.
-    pub(crate) fn new_at(
+    /// As `new`, for an M5 compute pool, at VA from the pools' arena.
+    pub(crate) fn new_pool(
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         fw: &Arc<Firmware>,
         vm: &Vm,
-        gva: u64,
         bytes: u64,
     ) -> Result<Self> {
-        Self::alloc(ddev, fw, vm, Some(gva), bytes, false, None)
+        Self::alloc(ddev, fw, vm, VaFrom::Pools, bytes, false, None)
     }
 
-    /// `bytes` of backing at `at` or from the arena; with `blocks`, as blocks of `blk` bytes one
+    /// `bytes` of backing at VA from `from`'s arena; with `blocks`, as blocks of `blk` bytes one
     /// every `stride` bytes of VA.
     fn alloc(
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         fw: &Arc<Firmware>,
         vm: &Vm,
-        at: Option<u64>,
+        from: VaFrom,
         bytes: u64,
         cpu: bool,
         blocks: Option<(usize, u64)>,
@@ -442,15 +461,15 @@ impl GrownObj {
         };
         let bound_dev: &kernel::device::Device<kernel::device::Bound> = ddev.as_ref().as_ref();
         let pages = gem::bo_dma_pages(&bo, bound_dev, 0, bytes, false)?;
-        let gva = match at {
-            Some(gva) => gva,
-            None => fw.alloc_target_va(span, align)?,
+        let gva = match from {
+            VaFrom::Targets => fw.alloc_target_va(span, align)?,
+            VaFrom::Pools => fw.alloc_pool_va(span)?,
         };
         let obj = Self {
             fw: fw.clone(),
             gva,
             bytes: span,
-            arena: at.is_none(),
+            from,
             vmap,
             bo,
             _charge: charge,
@@ -490,8 +509,9 @@ impl GrownObj {
 impl Drop for GrownObj {
     fn drop(&mut self) {
         self.fw.unmap_lower_range(self.gva, self.bytes);
-        if self.arena {
-            self.fw.free_target_va(self.gva);
+        match self.from {
+            VaFrom::Targets => self.fw.free_target_va(self.gva),
+            VaFrom::Pools => self.fw.free_pool_va(self.gva),
         }
     }
 }

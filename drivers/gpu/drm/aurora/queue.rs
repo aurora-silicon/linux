@@ -47,7 +47,7 @@ use crate::target::{
 };
 use crate::vm::{
     QueueAttach, Vm, WnLease, CLASSIC_RENDER_SLOTS, CLASSIC_TILEMAP_BYTES, CLASSIC_TPC_BYTES,
-    M5_CANONICAL_RESV_END, M5_CANONICAL_RESV_START,
+    M5_CANONICAL_RESV_END,
 };
 
 const MAX_IN_SYNCS: usize = 2048;
@@ -291,19 +291,8 @@ const SKSM_GRAPH_CURSORS_OFF: usize = 0x8000;
 const SKSM_GRAPH_ITEMS_OFF: usize = 0x4000;
 const SKSM_SUPPORT_STAMP_OFF: usize = 0x300;
 
-/// Grown M5 compute pools live in the stock canonical arena (`mmu/layout.rs`
-/// `CANONICAL_RANGE`, kept from user binds in every M5 VM by `vm.rs`), above the compute
-/// and render control rings: one slot per SKSM compute QID (`qid & 31`; compute QIDs are
-/// `32..64`), split in two halves so a larger backing is mapped beside the one it replaces
-/// and a failed growth leaves the current backing in place.
-const M5_COMPUTE_POOL_ARENA: u64 = 0x84_0000_0000;
-const M5_COMPUTE_POOL_SLOT_BYTES: u64 = 0x6000_0000;
-const M5_COMPUTE_POOL_HALF_BYTES: u64 = M5_COMPUTE_POOL_SLOT_BYTES / 2;
-const _: () = {
-    assert!(M5_COMPUTE_POOL_ARENA >= M5_CANONICAL_RESV_START);
-    assert!(M5_COMPUTE_POOL_ARENA + 32 * M5_COMPUTE_POOL_SLOT_BYTES <= M5_CANONICAL_RESV_END);
-    assert!(M5_COMPUTE_POOL_HALF_BYTES % (PAGE_SIZE as u64) == 0);
-};
+/// End of the M5 render graphs' control rings in the canonical range (`SksmRenderLayout`).
+const M5_RENDER_CTRL_END: u64 = 0x81_0000_0000 + 32 * 0x0800_0000;
 
 /// The firmware priority class [`render_plans_fit`] plans at. Queues take classes 1 to 3 here
 /// (REALTIME, class 0, is refused), which stock plans from one budget (`M5Policy::plan`), so
@@ -319,32 +308,30 @@ pub(crate) fn render_plans_fit(policy: &resources::M5Policy) -> bool {
     policy.render_pool_backs(SKSM_M5_RENDER_POOL_BYTES as u64, RENDER_PLAN_CHECK_PRIORITY)
 }
 
-/// Refuse a planned M5 compute pool that one half of its queue's arena slot cannot back.
-/// Stock refuses backing it cannot admit with ENOMEM as well.
-pub(crate) fn m5_compute_pool_fits(geometry: &PoolGeometry) -> Result {
-    if geometry.backing_bytes()? as u64 > M5_COMPUTE_POOL_HALF_BYTES {
+/* Grown M5 compute pools take VA in the stock canonical range (`mmu/layout.rs`
+ * `CANONICAL_RANGE`, kept from user binds in every M5 VM by `vm.rs`), above the compute and
+ * render control rings. */
+const _: () = assert!(
+    crate::target::M5_POOL_ARENA_START >= M5_RENDER_CTRL_END
+        && crate::target::M5_POOL_ARENA_START < M5_CANONICAL_RESV_END
+);
+
+/// Refuse a packet whose M5 render plan's minimum the render graph's pool does not hold, before
+/// anything of its KICK is committed. A compute plan's pool is admitted where it is placed and
+/// charged, up to the board's inventory, as in stock (`VaArena`, `GrownPool`).
+fn plan_fits(cmd: &DecodedCmd) -> Result {
+    if cmd.has_resources
+        && cmd.pkt_type != uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16
+        && cmd.render_plan.minimum_bytes > SKSM_M5_RENDER_POOL_BYTES as u64
+    {
         return Err(ENOMEM);
     }
     Ok(())
 }
 
-/// Refuse a packet whose plan no pool slot can back, before anything of its KICK is committed:
-/// an M5 compute plan one half of its queue's arena slot cannot back, or an M5 render plan whose
-/// minimum the render graph's pool does not hold.
-fn plan_fits(cmd: &DecodedCmd) -> Result {
-    if cmd.has_resources {
-        if cmd.pkt_type == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16 {
-            m5_compute_pool_fits(&cmd.compute_plan.geometry)?;
-        } else if cmd.render_plan.minimum_bytes > SKSM_M5_RENDER_POOL_BYTES as u64 {
-            return Err(ENOMEM);
-        }
-    }
-    Ok(())
-}
-
 /// An M5 compute queue's pool grown past its graph's default pool for a larger plan: a
-/// backing of `blocks` blocks (directory, block list and blocks in one BO) at a fixed VA of the
-/// queue's arena slot, charged to the device memory budget.
+/// backing of `blocks` blocks (directory, block list and blocks in one BO) at VA from the
+/// device's compute-pool arena, charged to the device memory budget.
 struct GrownPool {
     obj: GrownObj,
     blocks: usize,
@@ -2236,11 +2223,12 @@ impl SksmComputeGraph {
     /// blocks (stock `ComputeQueue::{begin_growth, finish_growth}`). The caller has retired every
     /// compute kick of the queue. Once firmware has drained it, a free list firmware has seen is
     /// released (`FreeListRelease`) before the larger pool's descriptor replaces it in the same
-    /// page-pool row. The larger pool sits in the queue's slot of the canonical arena, in the half
-    /// the pool in use does not, and is charged to the device memory budget. Any failure before
-    /// that install leaves the pool in use mapped and installed. Pools only grow while the queue
-    /// holds the graph: `restore_default_pool` and `unbind_vm` give the grown pool back when the
-    /// graph is checked in.
+    /// page-pool row. As in stock (`g17/freelist.rs:439-460`), a plan's pool can take the board's
+    /// whole inventory (`PoolGeometry::g17s` refuses more) and is admitted against the device
+    /// memory budget, failing with ENOMEM; its VA comes from the device's compute-pool arena. Any
+    /// failure before that install leaves the pool in use mapped and installed. Pools only grow
+    /// while the queue holds the graph: `restore_default_pool` and `unbind_vm` give the grown
+    /// pool back when the graph is checked in.
     fn grow_m5_pool(
         &mut self,
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
@@ -2253,7 +2241,11 @@ impl SksmComputeGraph {
         if self.pool_blocks() >= geometry.blocks {
             return Ok(());
         }
-        m5_compute_pool_fits(geometry)?;
+        let board = crate::chip::m5_board();
+        let bytes = geometry.backing_bytes()?;
+        if SksmPoolLayout::m5_with_blocks(board, false, 0, geometry.blocks).total != bytes {
+            return Err(EINVAL);
+        }
         let mut polls = 0u32;
         while !self.is_drained() {
             if !self.fw.is_healthy() {
@@ -2265,17 +2257,9 @@ impl SksmComputeGraph {
             fsleep(Delta::from_micros(50));
             polls += 1;
         }
-        let slot = M5_COMPUTE_POOL_ARENA + u64::from(self.qid & 31) * M5_COMPUTE_POOL_SLOT_BYTES;
-        let gva = match &self.grown_pool {
-            Some(p) if p.obj.gva == slot => slot + M5_COMPUTE_POOL_HALF_BYTES,
-            _ => slot,
-        };
-        let pool =
-            SksmPoolLayout::m5_with_blocks(crate::chip::m5_board(), false, gva, geometry.blocks);
-        if pool.total != geometry.backing_bytes()? {
-            return Err(EINVAL);
-        }
-        let obj = GrownObj::new_at(ddev, &self.fw, vm, gva, pool.total as u64)?;
+        let obj = GrownObj::new_pool(ddev, &self.fw, vm, bytes as u64)?;
+        let gva = obj.gva;
+        let pool = SksmPoolLayout::m5_with_blocks(board, false, gva, geometry.blocks);
         let installed = pool.seed_tables(obj.bo()).and_then(|()| {
             if self.submitted > 0 && !self.fw.sksm_release_freelist(self.fl_gen, self.fl_slot) {
                 return Err(EIO);
