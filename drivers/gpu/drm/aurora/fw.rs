@@ -3445,6 +3445,7 @@ impl Firmware {
 
         let owned = self.alloc_and_init_sksm(topo, opp)?;
         let root_va = owned.data.root.gpu_va;
+        let (log_va, log_size) = (owned.data.log_buf.gpu_va, owned.data.log_buf.size);
         let pri_ctrl = owned.data.pri_ctrl_state;
         let sec_ctrl = owned.data.sec_ctrl_state;
         self.event_state_ptr
@@ -3490,6 +3491,25 @@ impl Firmware {
          * macOS publishes GFX1's first, then GFX's, each followed by its POWER_ON_DONE (stock
          * g17/mod.rs:2917-2929). */
         if common26 {
+            /* Each coprocessor's log buffer, GFX1's first, before any endpoint of theirs starts,
+             * as macOS 27.0 hands them on the J813 (stock g17/mod.rs:2898-2908, with 0x8000 bytes
+             * each, g17/initdata/m5.rs:30-34): the halves of the SKSM log buffer. */
+            let half = log_size / 2;
+            for (rtk, va) in [(rtk_sec, log_va), (Some(rtk_pri), log_va + half as u64)] {
+                let Some(rtk) = rtk else {
+                    continue;
+                };
+                // SAFETY: `rtk` is live.
+                to_result(unsafe {
+                    bindings::apple_rtkit_send_message(
+                        rtk,
+                        regs::EP_CRASHLOG,
+                        regs::rtkit_msg_log_buffer(va, half),
+                        core::ptr::null_mut(),
+                        false,
+                    )
+                })?;
+            }
             for (rtk, root) in [(rtk_sec, root_va + 0x8000), (Some(rtk_pri), root_va)] {
                 let Some(rtk) = rtk else {
                     continue;

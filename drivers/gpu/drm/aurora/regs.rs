@@ -31,6 +31,13 @@ pub(crate) const SGX_SCRATCH_STATUS: usize = 0x00d6_40c0;
 /* RTKit firmware endpoints & verified mailbox message framing */
 pub(crate) const EP_FIRMWARE: u8 = 0x20;
 pub(crate) const EP_DOORBELL: u8 = 0x21;
+/// RTKit's crashlog endpoint (stock `EP_CRASHLOG`, g17/mod.rs:319).
+pub(crate) const EP_CRASHLOG: u8 = 0x01;
+/// Host message on the crashlog endpoint handing a coprocessor a log buffer of the host's: its
+/// size in 4 KiB pages at bit 44 and its address below (stock `MSG_LOG_BUFFER`, g17/mod.rs:326-335).
+pub(crate) const fn rtkit_msg_log_buffer(va: u64, size: usize) -> u64 {
+    (0x9 << 52) | ((size as u64 >> 12) << 44) | (va & ((1 << 44) - 1))
+}
 
 pub(crate) const RTKIT_MSG_INITDATA_ACK: u64 = 0x09;
 pub(crate) const RTKIT_MSG_EVENTS: u64 = 0x42 << 48;
