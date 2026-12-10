@@ -13,6 +13,7 @@
 	 */
 	panel {
 		compatible = "apple,panel-j714", "apple,panel-mini-led", "apple,panel";
+		apple,max-brightness = <600>;
 		width-mm = <302>;
 		height-mm = <196>;
 		adj-height-mm = <189>;

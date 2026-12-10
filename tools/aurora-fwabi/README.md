@@ -64,6 +64,12 @@ that must fail.
   Pro/Max/Ultra class (G13X) carries the same SGX-relative slots as the M1
   (G13G); its chips get facts with its 27.2 table.
 
+- `gpu-cluster-check.py`: the `clusters` entry of
+  `drivers/gpu/drm/asahi/gpu-fw-facts.json` (the objects of the two shared
+  init-data allocations in order, and their packing rule) against the
+  cluster offsets and sizes in `g18/fw/`, `m5/` and `g17/fw/m5/initdata.rs`,
+  and against the order in which the driver's own layout functions list the
+  same objects.
 - `gpu-struct-check.py`: `drivers/gpu/drm/asahi/gpu-initdata-fields.json`
   (per firmware build, GPU and init-data object, the fields the macOS GPU
   driver stores to when it builds the init data, from the restore image's
@@ -98,7 +104,8 @@ that must fail.
   M5 25G76 hardware-data, status config and AON PTD sizes; the J700 status
   config offset, which follows status B). COPIES: every constant of
   `m5/initdata.rs` and `g17/fw/m5/initdata.rs` that has the name of a proven
-  constant must equal it (58 copies, MAIN_SECONDARY_KIND among them).
+  constant must equal it (82 copies, MAIN_SECONDARY_KIND among them; the G17
+  builder's COMMON26_X constants are copies of the proven G18G_26A428_X).
 
 - `gpu-ver-layout-check.py`: the per-version (`#[ver]`) fields of the classic
   firmware structs (`drivers/gpu/drm/asahi/fw/`) against `gpu-ver-fields.json`:
@@ -107,18 +114,35 @@ that must fail.
   instantiates (12.3 21E230, 12.4 21F2081 and 13.5 22G74 restore images). Kext
   objects (QueueInfo) come from the kernelcache; the seven microsequence ops
   (`microseq::<Op>`) come from the ARM GPU firmware of the same images (the
-  interpreter's loads and stores through the op pointer, per opcode). Every
+  interpreter's loads and stores through the op pointer, per opcode; armfw_g13g,
+  armfw_g14g, and armfw_g14c for G14X). The Run* work commands (vertex,
+  fragment, compute) and the structs behind command and op pointers (job
+  parameters, tiling parameters, the event notifier) come from the same
+  firmware: the loads and stores its command consumers make through the command
+  pointer and through the pointers loaded from it. The channel messages
+  (`channels::<Msg>`) come from the same firmware: the stride of the ring
+  that carries each one (`size`), and for the device-control messages the
+  loads each case of the firmware's dispatch makes through the message
+  (`cases`, compared with the variant whose discriminant is the case number;
+  tagged enums, their `#[ver]` variants and version-dependent consts are
+  modelled). Every
   access must start a field of that combination's layout, cover whole
   consecutive fields, lie inside an opaque byte array or read the high word of
-  an 8-byte field, unless it is listed (UNMATCHED, with a reason). Every `#[ver]`
+  an 8-byte field, unless it is listed (UNMATCHED, with a reason); a load the
+  firmware uses as a base (kind `ptr`) must be 8 bytes at a GPU pointer field
+  (or inside an opaque byte array). Every `#[ver]`
   field of a covered struct, and of the structs embedded in it, must be needed by
   the facts (flipping its condition makes an access miss), or it must be listed
   with a reason. A source file whose every `#[ver]` is such a field is bound
-  (today: `fw/workqueue.rs` and `fw/microseq.rs`).
+  (today: `fw/workqueue.rs`, `fw/microseq.rs`, `fw/vertex.rs`,
+  `fw/fragment.rs`, `fw/compute.rs`, `fw/event.rs` and `fw/channels.rs`). A `#[ver]` on an
+  assignment `s.<field> = ...` in a covered struct's `impl Default` counts when
+  it repeats that field's own condition.
 
 - `gpu-struct-layout-check.py`: the G17 table-model firmware structs against
   `gpu-initdata-fields.json`. It computes each struct's repr(C) layout from
-  the Rust definition: HwData25G83 at the 25G83 hardware data,
+  the Rust definition: HwData25G83 at the M4 Pro/Max (G16X)
+  25G83 hardware data, whose power-configuration offsets are checked too,
   AuxPerfTable at both of its places in it, and RegisterTable at +0x640 of the
   26A428 and 26B123 hardware data (filled by the builder in a 60-entry loop). Every scalar field must be a builder
   field, array start or callee-filled offset. The exceptions are unk_* fields
@@ -211,12 +235,12 @@ files a release in a comment, a log string or a profile name is no row, and
 a switch case, a comparison or a release a profile merely admits is CANNOT
 (input `none`: behaviour, not a firmware value). `--aura` imports and runs
 that checkout's `aura_fw_gen.py`, so point it only at a checkout you trust.
-`INVENTORY.md` is its output; rerun it after a table moves. `inventory-tests.py` (suite `fwabi-inventory`) fails when a
-generator binding is not seen or a rule stops matching. `inventory.py --check INVENTORY.md` (suite
-`fwabi-inventory-current`) fails when the file differs from a fresh run: host-tests has no aura checkout, so it
-compares the kernel rows only (area, file, symbol, site count, status, note; not line numbers, which any edit above
-a table moves). With `--aura` it compares the whole file except the `Generated by` line. Regenerate with
-`inventory.py --aura <aura main checkout> --out INVENTORY.md` in the PR that changes a row.
+The inventory is not committed: every PR that moved a row conflicted on a
+committed copy. Print it with `inventory.py --aura <aura main checkout>` (or
+write it with `--out FILE`; `INVENTORY.md` here is git-ignored). Its rows come
+from the generators' own bindings, whose `--check` suites fail on a stale table,
+and `inventory-tests.py` (suite `fwabi-inventory`) fails when a generator binding
+is not seen or a rule stops matching.
 
 Each rule also names its input: `ipsw` (the restore image alone),
 `kdk` (also needs the build's debug kit for kext symbols) or `live` (only a
@@ -289,6 +313,15 @@ the restore image:
 - pmgr2 (`/arm-io/pmgr-child`, T8152): the 48-byte `devices` entries with
   no_ps (flag 0x10) clear, split by the block in the top byte of the PS word,
   without the CPU core domains.
+
+T8132 (both lists) and T8122 (its `ps-aon` list) carry no list: the driver
+reads every word the running board's ADT marks in `ps-regs` at the probe, from
+the copy aura keeps in the `/reserved-memory` phram node labelled `adt`. The
+tree iBoot hands over leaves out the blocks a board doesn't have (J773g on
+27.2: 123 of the restore image's 158 `ps` words, 18 of its 20 `ps-aon` words),
+which no SoC-wide list can follow. `ADT_PROFILES` names those profiles: their
+header must carry no such list, and every board of that PMGR in
+`sleep-adt.json` must have a nonempty one.
 
 Regenerate with `sleep-adt-check.py --from-adt --build BUILD DeviceTree.bin...`
 using the im4p payloads (`ipsw extract --dtree`, then `ipsw img4 im4p
