@@ -3289,9 +3289,26 @@ impl Firmware {
         Err(ETIMEDOUT)
     }
 
-    fn sksm_preboot_hw_setup(&self) {
+    fn sksm_preboot_hw_setup(&self) -> Result {
         if self.sgx_base.is_null() {
-            return;
+            return Ok(());
+        }
+        /* The common interface's firmware (the J813's) has its start control set before either
+         * coprocessor starts, where macOS writes it at platform init; it reads 0x30000, or
+         * 0x30001 once set, and anything else is refused (stock `Regs::set_m5_start_control`,
+         * regs.rs:1004-1015, g17/mod.rs:2766-2773). */
+        if self.spec.m5.is_some_and(|board| board.common26)
+            && self.sgx_size > (regs::SGX_G17_M5_PREP + 4) as u64
+        {
+            // SAFETY: bounds checked above.
+            unsafe {
+                let p = self.sgx_base.add(regs::SGX_G17_M5_PREP).cast::<u32>();
+                let v = core::ptr::read_volatile(p);
+                if v != 0x30000 && v != 0x30001 {
+                    return Err(EIO);
+                }
+                core::ptr::write_volatile(p, v | 1);
+            }
         }
         if self.spec.has_flag(CHIP_F_FABRIC_BRIDGE)
             && self.sgx_size > (regs::SGX_G17_BRIDGE_CTRL_1 + 4) as u64
@@ -3306,6 +3323,21 @@ impl Firmware {
             }
             shim::dsb_sy();
         }
+        Ok(())
+    }
+
+    /// Clears the G17 gating disable bits (stock `Regs::enable_g17_gating`, regs.rs:1023-1028).
+    fn clear_g17_gating(&self) {
+        if self.sgx_base.is_null() || self.sgx_size <= (regs::SGX_G17_GATING_CTRL + 4) as u64 {
+            return;
+        }
+        // SAFETY: bounds checked above.
+        unsafe {
+            let p = self.sgx_base.add(regs::SGX_G17_GATING_CTRL).cast::<u32>();
+            let v = core::ptr::read_volatile(p);
+            core::ptr::write_volatile(p, v & !0x6);
+        }
+        shim::dsb_sy();
     }
 
     fn sksm_postboot_hw_setup(&self) {
@@ -3313,6 +3345,7 @@ impl Firmware {
             return;
         }
         if self.spec.has_flag(CHIP_F_M5_FW_PREP)
+            && !self.spec.m5.is_some_and(|board| board.common26)
             && self.sgx_size > (regs::SGX_G17_M5_PREP + 4) as u64
         {
             // SAFETY: bounds checked above.
@@ -3322,13 +3355,8 @@ impl Firmware {
                 core::ptr::write_volatile(p, v | 1);
             }
         }
-        if !self.spec.is_m5_family() && self.sgx_size > (regs::SGX_G17_GATING_CTRL + 4) as u64 {
-            // SAFETY: bounds checked above.
-            unsafe {
-                let p = self.sgx_base.add(regs::SGX_G17_GATING_CTRL).cast::<u32>();
-                let v = core::ptr::read_volatile(p);
-                core::ptr::write_volatile(p, v & !0x6);
-            }
+        if !self.spec.is_m5_family() {
+            self.clear_g17_gating();
         }
         shim::dsb_sy();
     }
@@ -3338,7 +3366,7 @@ impl Firmware {
         let await_ack = self.spec.has_flag(CHIP_F_SKSM_AWAIT_ACK);
 
         /* 1. Enable fabric bridge BEFORE starting any ASC CPU (required on T8140 G17P) */
-        self.sksm_preboot_hw_setup();
+        self.sksm_preboot_hw_setup()?;
 
         /* 2. Register RTKit instance(s) BEFORE starting ASC CPU(s) */
         let rtk_pri = self.init_rtkit_instance(0, false, false)?;
@@ -3348,35 +3376,55 @@ impl Firmware {
             None
         };
 
-        /* 3. Sequentially start primary ASC -> wake -> start_ep(0x20, 0x21) */
-        // SAFETY: `rtk_pri` is live.
-        unsafe { bindings::apple_rtkit_set_recv_enabled(rtk_pri, true) };
-        if !self.mbox_pri.is_null() {
-            shim::mbox_start_cpu(self.mbox_pri)?;
-        } else if asc.size >= (regs::ASC_CPU_CONTROL + 4) as u64 {
-            let v = asc.read32(regs::ASC_CPU_CONTROL);
-            asc.write32(regs::ASC_CPU_CONTROL, v | regs::ASC_CPU_RUN);
-        }
-        // SAFETY: `rtk_pri` is live.
-        to_result(unsafe { bindings::apple_rtkit_wake(rtk_pri) })?;
-        // SAFETY: `rtk_pri` is live.
-        to_result(unsafe { bindings::apple_rtkit_start_ep(rtk_pri, regs::EP_FIRMWARE) })?;
-        // SAFETY: `rtk_pri` is live.
-        to_result(unsafe { bindings::apple_rtkit_start_ep(rtk_pri, regs::EP_DOORBELL) })?;
-
-        /* 4. Then start secondary ASC -> wake -> start_ep(0x20, 0x21) */
-        if let Some(sec) = rtk_sec {
-            // SAFETY: `sec` is live.
-            unsafe { bindings::apple_rtkit_set_recv_enabled(sec, true) };
-            if !self.mbox_sec.is_null() {
-                shim::mbox_start_cpu(self.mbox_sec)?;
+        /* 3. Start each ASC -> wake -> start_ep(0x20, 0x21): the primary, then the secondary.
+         * The common interface's firmware (the J813's) boots GFX1, the secondary, first, and
+         * starts each one's endpoints only as it hands it its InitData (stock `Firmware::new`,
+         * g17/mod.rs:2849-2856, and `Coprocessor::init`, :684-697). */
+        let common26 = self.spec.m5.is_some_and(|board| board.common26);
+        let start_eps = |rtk: *mut bindings::apple_rtkit| -> Result {
+            // SAFETY: `rtk` is live.
+            to_result(unsafe { bindings::apple_rtkit_start_ep(rtk, regs::EP_FIRMWARE) })?;
+            // SAFETY: `rtk` is live.
+            to_result(unsafe { bindings::apple_rtkit_start_ep(rtk, regs::EP_DOORBELL) })
+        };
+        let start = |rtk: *mut bindings::apple_rtkit, secondary: bool| -> Result {
+            // SAFETY: `rtk` is live.
+            unsafe { bindings::apple_rtkit_set_recv_enabled(rtk, true) };
+            let mbox = if secondary {
+                self.mbox_sec
+            } else {
+                self.mbox_pri
+            };
+            if !mbox.is_null() {
+                shim::mbox_start_cpu(mbox)?;
+            } else if !secondary && asc.size >= (regs::ASC_CPU_CONTROL + 4) as u64 {
+                let v = asc.read32(regs::ASC_CPU_CONTROL);
+                asc.write32(regs::ASC_CPU_CONTROL, v | regs::ASC_CPU_RUN);
             }
-            // SAFETY: `sec` is live.
-            to_result(unsafe { bindings::apple_rtkit_wake(sec) })?;
-            // SAFETY: `sec` is live.
-            to_result(unsafe { bindings::apple_rtkit_start_ep(sec, regs::EP_FIRMWARE) })?;
-            // SAFETY: `sec` is live.
-            to_result(unsafe { bindings::apple_rtkit_start_ep(sec, regs::EP_DOORBELL) })?;
+            // SAFETY: `rtk` is live.
+            to_result(unsafe { bindings::apple_rtkit_wake(rtk) })?;
+            if common26 {
+                Ok(())
+            } else {
+                start_eps(rtk)
+            }
+        };
+        match rtk_sec {
+            Some(sec) if common26 => {
+                start(sec, true)?;
+                start(rtk_pri, false)?;
+            }
+            _ => {
+                start(rtk_pri, false)?;
+                if let Some(sec) = rtk_sec {
+                    start(sec, true)?;
+                }
+            }
+        }
+        /* 4. Both run: the common interface's firmware has its gating cleared now, as macOS 27.0
+         * clears it on the J813 (stock g17/mod.rs:2858-2866). */
+        if common26 {
+            self.clear_g17_gating();
         }
 
         /* 5. Adopt PublishedRoots L1[2] BEFORE allocating & mapping InitData */
@@ -3438,14 +3486,36 @@ impl Firmware {
         self.uat.sync_and_mirror();
         self.sksm_postboot_hw_setup();
 
-        /* 6. Send InitData to primary (and secondary) + await 0x09 ACK */
-        self.send_sksm_initdata(rtk_pri, root_va, await_ack)?;
-        if let Some(sec) = rtk_sec {
-            self.send_sksm_initdata(sec, root_va + 0x8000, await_ack)?;
+        /* 6. Send InitData to primary (and secondary) + await 0x09 ACK. The common interface's
+         * macOS publishes GFX1's first, then GFX's, each followed by its POWER_ON_DONE (stock
+         * g17/mod.rs:2917-2929). */
+        if common26 {
+            for (rtk, root) in [(rtk_sec, root_va + 0x8000), (Some(rtk_pri), root_va)] {
+                let Some(rtk) = rtk else {
+                    continue;
+                };
+                start_eps(rtk)?;
+                self.send_sksm_initdata(rtk, root, await_ack)?;
+                // SAFETY: `rtk` is live.
+                to_result(unsafe {
+                    bindings::apple_rtkit_send_message(
+                        rtk,
+                        regs::EP_DOORBELL,
+                        regs::RTKIT_MSG_POWER_ON_DONE,
+                        core::ptr::null_mut(),
+                        false,
+                    )
+                })?;
+            }
+        } else {
+            self.send_sksm_initdata(rtk_pri, root_va, await_ack)?;
+            if let Some(sec) = rtk_sec {
+                self.send_sksm_initdata(sec, root_va + 0x8000, await_ack)?;
+            }
         }
 
         /* 7. Send POWER_ON_DONE (0x89 << 48) on EP 0x21 */
-        if await_ack {
+        if await_ack && !common26 {
             // SAFETY: `rtk_pri` / `rtk_sec` are live.
             unsafe {
                 let _ = bindings::apple_rtkit_send_message(
