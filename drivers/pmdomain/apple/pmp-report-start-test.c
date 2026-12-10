@@ -643,6 +643,33 @@ static void pmp_fast_die_t6030_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, offs->dvfs_first + offs->dvfs_count - 1, 0x12f);
 }
 
+/*
+ * The T8132 report as its PMP's table of PTD entries gives it: PMP-STATUS 1,
+ * SOC-DEV-PS-REQ 392, SOC-DEV-PS-ACK 400, SOC-DEV-DVFS 408 to 431, and
+ * FAST-DIE-CE 465 (E, P). An entry is read in 16 bytes from the base and
+ * written in 8 bytes from the update aperture.
+ */
+static void pmp_fast_die_t8132_test(struct kunit *test)
+{
+	const struct apple_pmp_report_offsets *offs = NULL;
+	const struct of_device_id *id;
+
+	for (id = apple_pmp_report_of_match; id->compatible[0]; id++)
+		if (!strcmp(id->compatible, "apple,t8132-pmp-v2-report"))
+			offs = id->data;
+	KUNIT_ASSERT_NOT_NULL(test, offs);
+
+	KUNIT_EXPECT_EQ(test, offs->status, 1 * 16);
+	KUNIT_EXPECT_EQ(test, offs->fast_die, 465 * 16);
+	KUNIT_EXPECT_EQ(test, offs->fast_die_lanes, 2);
+	KUNIT_EXPECT_TRUE(test, offs->fast_die_wide);
+	KUNIT_EXPECT_EQ(test, offs->tgt_read, 392 * 16);
+	KUNIT_EXPECT_EQ(test, offs->tgt_write, offs->update + 392 * 8);
+	KUNIT_EXPECT_EQ(test, offs->actual, 400 * 16);
+	KUNIT_EXPECT_EQ(test, offs->dvfs_first, 408);
+	KUNIT_EXPECT_EQ(test, offs->dvfs_first + offs->dvfs_count - 1, 431);
+}
+
 static void pmp_fast_die_t8142_test(struct kunit *test)
 {
 	const struct apple_pmp_report_offsets *offs = NULL;
@@ -749,6 +776,7 @@ static struct kunit_case pmp_fast_die_cases[] = {
 	KUNIT_CASE(pmp_fast_die_running_test),
 	KUNIT_CASE(pmp_fast_die_lookup_test),
 	KUNIT_CASE(pmp_fast_die_t6030_test),
+	KUNIT_CASE(pmp_fast_die_t8132_test),
 	KUNIT_CASE(pmp_fast_die_t8142_test),
 	KUNIT_CASE(pmp_fast_die_t8152_test),
 	KUNIT_CASE(pmp_report_mark_crashed_test),
