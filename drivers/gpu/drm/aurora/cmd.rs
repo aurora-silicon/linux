@@ -4,6 +4,7 @@
 //! Classic 27.2 (M3/M4) compute and render (TA + Fragment) submissions.
 
 use crate::abi::{put_u16, put_u32, put_u64};
+use core::sync::atomic::{AtomicU32, Ordering};
 use kernel::error::{
     code::{EINVAL, ENOSPC},
     Result,
@@ -2027,13 +2028,41 @@ pub(crate) const SKSM_M5_RENDER_POOL_BYTES: usize = 16 * 0x40_0000;
 pub(crate) const SKSM_PB_SCENES: usize = 0x50;
 pub(crate) const SKSM_PB_FIRST_SCENE: usize = 1;
 
-const SKSM_RENDER_PRED_ID: u32 = 0x0100_0201;
-const SKSM_FS_CURR_ID: u32 = 0x0200_0202;
-const SKSM_TA_CURR_ID: u32 = 0x0200_0203;
-const SKSM_TA_PRED_ID: u32 = SKSM_RENDER_PRED_ID;
-const SKSM_FS_PRED_ID: u32 = SKSM_RENDER_PRED_ID;
-const SKSM_TA_OBJ_IDS: u64 = ((SKSM_TA_PRED_ID as u64) << 32) | (SKSM_TA_CURR_ID as u64);
-const SKSM_FS_OBJ_IDS: u64 = ((SKSM_FS_PRED_ID as u64) << 32) | (SKSM_FS_CURR_ID as u64);
+/// Firmware object identities, unique for the module's lifetime and never zero (stock
+/// `ids::OBJECTS`, g17/ids.rs:9-57). A render graph takes one as the predecessor of its renders,
+/// and each render two consecutive ones, fragment first.
+static OBJECTS: AtomicU32 = AtomicU32::new(1);
+
+/// Reserve `count` consecutive object IDs; the first of them, or `None` once they ran out.
+fn reserve_objects(count: u32) -> Option<u32> {
+    let mut old = OBJECTS.load(Ordering::Acquire);
+    loop {
+        let next = old.checked_add(count)?;
+        match OBJECTS.compare_exchange_weak(old, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(old),
+            Err(current) => old = current,
+        }
+    }
+}
+
+/// A new render graph's object ID, the predecessor of each of its renders (stock
+/// `Counter::object`, taken in g17/queue/render/memory.rs:681).
+pub(crate) fn render_graph_object() -> Option<u32> {
+    reserve_objects(1).filter(|&id| id != 0)
+}
+
+/// A render's tiling and fragment object-ID words, in the graph whose object is `predecessor`:
+/// the predecessor in bits 63:32 and the render's own ID below, the fragment's first (stock
+/// `Counter::render_pair` and `ObjectIds::word`, g17/ids.rs:41-56, g17/fw/mod.rs:93-99; taken for
+/// every render, g17/queue/render.rs:778-784).
+pub(crate) fn render_object_ids(predecessor: u32) -> Option<(u64, u64)> {
+    let fragment = reserve_objects(2)?;
+    if predecessor == 0 || fragment == 0 {
+        return None;
+    }
+    let word = |current: u32| (u64::from(predecessor) << 32) | u64::from(current);
+    Some((word(fragment + 1), word(fragment)))
+}
 
 /// Write SKSM viewport words (0x28 B) into the deflake / context-store buffer.
 /// `ctrl` is `0x0c00` on G17P (at `+0x900`) and `0x3000` on M5 (at `stream_off + 0x40`).
@@ -2471,6 +2500,9 @@ pub(crate) struct SksmRenderArgs<'a> {
     pub(crate) num_clusters: u32,
     pub(crate) fragment_busy: bool,
     pub(crate) work_state_word: u32,
+    /// The tiling and fragment object-ID words ([`render_object_ids`]).
+    pub(crate) ta_ids: u64,
+    pub(crate) fs_ids: u64,
 }
 
 struct SksmRenderPassDerived {
@@ -2717,9 +2749,9 @@ pub(crate) fn encode_sksm_render_g17p(
         rw.push(0x1c910, a.pm_metric);
         rw.push(0x0a5a1, 0x0060_0040_0020);
         rw.push(0x0d419, 0x0002_0000_0001);
-        rw.push(0x1ca10, SKSM_TA_OBJ_IDS);
-        rw.push(0x014a1, SKSM_TA_OBJ_IDS);
-        rw.push(0x0a349, SKSM_TA_OBJ_IDS);
+        rw.push(0x1ca10, a.ta_ids);
+        rw.push(0x014a1, a.ta_ids);
+        rw.push(0x0a349, a.ta_ids);
         rw.push(0x10209, key);
         rw.push(0x1c9f0, key);
         rw.push(0x14320, key);
@@ -2742,7 +2774,7 @@ pub(crate) fn encode_sksm_render_g17p(
     ta[0x7b0] = a.pass_seq;
     ta[0x7b1] = a.pass_seq;
     put_u32(ta, 0x7d6, deflake_2a0 as u32);
-    put_u32(ta, 0x86e, SKSM_TA_PRED_ID);
+    put_u32(ta, 0x86e, (a.ta_ids >> 32) as u32);
     put_u32(ta, 0x876, u32::MAX);
     put_u64(ta, 0x87a, p.sampler_heap);
     put_u32(ta, 0x882, p.sampler_count);
@@ -2766,7 +2798,7 @@ pub(crate) fn encode_sksm_render_g17p(
         0x8c6,
         (a.ta_kick_ts & 0x00ff_ffff_ffff) | (u64::from(a.pass_seq) << 40),
     );
-    put_u64(ta, 0x8ce, u64::from(SKSM_TA_CURR_ID));
+    put_u64(ta, 0x8ce, a.ta_ids & 0xffff_ffff);
     put_u32(ta, 0x8d6, a.ordinal as u32);
     put_u64(ta, 0x8fe, a.timestamp_va);
     ta[0x932] = 0x44;
@@ -2890,9 +2922,9 @@ pub(crate) fn encode_sksm_render_g17p(
         rw.push(0x1a0f9, 8);
         rw.push(0x0a5a9, 0x0060_0040_0020);
         rw.push(0x0d429, 0x0002_0000_0001);
-        rw.push(0x160e0, SKSM_FS_OBJ_IDS);
-        rw.push(0x01499, SKSM_FS_OBJ_IDS);
-        rw.push(0x0a341, SKSM_FS_OBJ_IDS);
+        rw.push(0x160e0, a.fs_ids);
+        rw.push(0x01499, a.fs_ids);
+        rw.push(0x0a341, a.fs_ids);
         rw.push(0x1c838, u64::from(a.pb_slot));
         rw.push(0x1ca28, a.pm_scratch);
         rw.push(0x10211, key);
@@ -3000,7 +3032,7 @@ pub(crate) fn encode_sksm_render_g17p(
     put_u64(fs, 0x1fac, (d.tib_blocks << 33) | 0x300);
 
     put_u32(fs, 0x2104, a.sgx_2104);
-    put_u32(fs, 0x2108, SKSM_FS_PRED_ID);
+    put_u32(fs, 0x2108, (a.fs_ids >> 32) as u32);
     put_u32(fs, 0x210c, a.sgx_210c);
     put_u32(fs, 0x2110, u32::MAX);
     put_u32(fs, 0x2124, 1);
@@ -3015,7 +3047,7 @@ pub(crate) fn encode_sksm_render_g17p(
         0x2160,
         (a.fs_kick_ts & 0x00ff_ffff_ffff) | (u64::from(a.pass_seq) << 40),
     );
-    put_u64(fs, 0x2168, u64::from(SKSM_FS_CURR_ID));
+    put_u64(fs, 0x2168, a.fs_ids & 0xffff_ffff);
     put_u32(fs, 0x2170, a.ordinal as u32);
     put_u64(fs, 0x2198, a.timestamp_va);
     put_u64(fs, 0x21a0, a.timestamp_va + 8);
@@ -3235,9 +3267,9 @@ pub(crate) fn encode_sksm_render_m5(
         rw.push(0x1ca30, a.pm_scratch);
         rw.push(0x16c39, a.pm_scratch);
         rw.push(0x1c910, a.pm_metric);
-        rw.push(0x1ca10, SKSM_TA_OBJ_IDS);
-        rw.push(0x014a1, SKSM_TA_OBJ_IDS);
-        rw.push(0x0a349, SKSM_TA_OBJ_IDS);
+        rw.push(0x1ca10, a.ta_ids);
+        rw.push(0x014a1, a.ta_ids);
+        rw.push(0x0a349, a.ta_ids);
         rw.push(0x0a739, 0);
         rw.push(0x10209, key);
         rw.push(0x1c9f0, key);
@@ -3273,7 +3305,7 @@ pub(crate) fn encode_sksm_render_m5(
     ta[0x7b1] = a.pass_seq;
     put_u64(ta, 0x7d6, deflake_stream);
     put_u64(ta, 0x85e, 0x700); /* dispatch mirror */
-    put_u32(ta, 0x86e, SKSM_TA_PRED_ID);
+    put_u32(ta, 0x86e, (a.ta_ids >> 32) as u32);
     put_u32(ta, 0x876, u32::MAX);
     put_u32(
         ta,
@@ -3292,7 +3324,7 @@ pub(crate) fn encode_sksm_render_m5(
         0x8c6,
         (a.ta_kick_ts & 0x00ff_ffff_ffff) | (u64::from(a.pass_seq) << 40),
     );
-    put_u64(ta, 0x8ce, u64::from(SKSM_TA_CURR_ID));
+    put_u64(ta, 0x8ce, a.ta_ids & 0xffff_ffff);
     put_u64(ta, 0x8fe, a.timestamp_va);
     put_u64(ta, 0x906, a.timestamp_va + 8);
     put_u64(ta, 0x92e, a.fl_ctrl_va);
@@ -3393,9 +3425,9 @@ pub(crate) fn encode_sksm_render_m5(
         rw.push(0x0d469, 0);
         rw.push(0x1a0f9, 8);
         rw.push(0x1a151, 0);
-        rw.push(0x160e0, SKSM_FS_OBJ_IDS);
-        rw.push(0x01499, SKSM_FS_OBJ_IDS);
-        rw.push(0x0a341, SKSM_FS_OBJ_IDS);
+        rw.push(0x160e0, a.fs_ids);
+        rw.push(0x01499, a.fs_ids);
+        rw.push(0x0a341, a.fs_ids);
         rw.push(0x1c838, u64::from(a.pb_slot));
         rw.push(0x1ca28, a.pm_scratch);
         rw.push(0x0a741, 3);
@@ -3582,7 +3614,7 @@ pub(crate) fn encode_sksm_render_m5(
     put_u32(fs, 0x1fb0, u32::from(p.sample_size_bytes));
     put_u64(fs, 0x1fd0, u64::from(p.isp_zls_pixels));
 
-    put_u32(fs, 0x2108, SKSM_FS_PRED_ID);
+    put_u32(fs, 0x2108, (a.fs_ids >> 32) as u32);
     put_u32(fs, 0x2110, u32::MAX);
     put_u32(fs, 0x2124, u32::from(empty_flag));
     put_u32(fs, 0x2128, u32::from(store_flag));
@@ -3597,7 +3629,7 @@ pub(crate) fn encode_sksm_render_m5(
         0x2160,
         (a.fs_kick_ts & 0x00ff_ffff_ffff) | (u64::from(a.pass_seq) << 40),
     );
-    put_u64(fs, 0x2168, u64::from(SKSM_FS_CURR_ID));
+    put_u64(fs, 0x2168, a.fs_ids & 0xffff_ffff);
     put_u64(fs, 0x2198, a.timestamp_va + 16);
     put_u64(fs, 0x21a0, a.timestamp_va + 24);
     put_u64(fs, 0x21c8, a.fl_ctrl_va);

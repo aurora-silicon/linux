@@ -2385,6 +2385,9 @@ pub(crate) struct SksmRenderGraph {
     last_target_stamp: u32,
     submitted: u64,
     wn_next: u32,
+    /// The graph's firmware object ID, the predecessor of each of its renders' IDs
+    /// (`cmd::render_object_ids`).
+    obj_pred: u32,
     m5_installed: bool,
     /// The TA and FS item producers an M5 install was published up to, and the reset generation
     /// it was published in, until firmware consumed it (`Queue::install_m5_render`).
@@ -3242,6 +3245,7 @@ impl SksmRenderGraph {
             }
             queues.clean_all();
 
+            let obj_pred = cmd::render_graph_object().ok_or(EOVERFLOW)?;
             /* The graph owns every backing object, and from here on both QIDs, before anything
              * is mapped: if mapping fails, `unbind_vm` and its `Drop` remove all of its mappings
              * before any page is freed. */
@@ -3305,6 +3309,7 @@ impl SksmRenderGraph {
                 last_target_stamp: 0,
                 submitted: 0,
                 wn_next: 0x40,
+                obj_pred,
                 m5_installed: false,
                 m5_install_end: None,
                 policy: *policy,
@@ -5900,6 +5905,8 @@ impl Queue {
                             (None, Some(share)) => RenderWnTurn::Shared(share),
                             (None, None) => return Err(ENODEV),
                         };
+                        let (ta_ids, fs_ids) =
+                            cmd::render_object_ids(sr.obj_pred).ok_or(EOVERFLOW)?;
                         let sk_room = room.as_mut().ok_or(ENODEV)?;
                         let is_m5 = sr.is_m5;
                         let SksmPolicy {
@@ -6163,6 +6170,8 @@ impl Queue {
                             num_clusters,
                             fragment_busy,
                             work_state_word: wn_word,
+                            ta_ids,
+                            fs_ids,
                         };
 
                         // SAFETY: `desc_off + 0x8000 <= descriptors.size`.

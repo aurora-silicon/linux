@@ -890,6 +890,8 @@ mod tests {
                 num_clusters: 2,
                 fragment_busy: false,
                 work_state_word: 0x40,
+                ta_ids: 0x5_0000_0007,
+                fs_ids: 0x5_0000_0006,
             };
             cmd::encode_sksm_render_m5(&mut ta, &mut fs, &rargs);
             let n_ta = u32::from_le_bytes([ta[0x768], ta[0x769], ta[0x76a], ta[0x76b]]) as usize;
@@ -3136,6 +3138,21 @@ mod tests {
             u64::MAX / 2
         );
         assert_eq!(shim::counter_to_ns(5, 0), 0);
+    }
+
+    /// Every render takes two new object IDs, fragment first, after its graph's (stock
+    /// g17/ids.rs:41-56).
+    #[test]
+    fn test_render_object_ids() {
+        let graph = cmd::render_graph_object().unwrap();
+        let (ta, fs) = cmd::render_object_ids(graph).unwrap();
+        let (ta2, fs2) = cmd::render_object_ids(graph).unwrap();
+        assert_eq!([ta >> 32, fs >> 32, ta2 >> 32], [u64::from(graph); 3]);
+        assert_eq!(ta & 0xffff_ffff, (fs & 0xffff_ffff) + 1);
+        assert!((fs & 0xffff_ffff) > u64::from(graph));
+        assert!(fs2 > ta);
+        assert_eq!(ta2, fs2 + 1);
+        assert!(cmd::render_object_ids(0).is_none());
     }
 
     /// A submission's renders share a WorkNode by stock's rule (g17/queue/mod.rs:32-48, and its
