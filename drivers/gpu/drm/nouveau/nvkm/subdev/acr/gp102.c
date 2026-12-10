@@ -88,8 +88,8 @@ gp102_acr_wpr_build(struct nvkm_acr *acr, struct nvkm_acr_lsf *rtos)
 			.falcon_id = lsfw->id,
 			.lsb_offset = lsfw->offset.lsb,
 			.bootstrap_owner = NVKM_ACR_LSF_SEC2,
-			.lazy_bootstrap = (rtos && lsfw->id != rtos->id &&
-					   lsfw->id != NVKM_ACR_LSF_NVDEC),
+			.lazy_bootstrap = (lsfw->id != NVKM_ACR_LSF_NVDEC &&
+					   (!rtos || lsfw->id != rtos->id)),
 			.bin_version = sig->version,
 			.status = WPR_HEADER_V1_STATUS_COPY,
 		};
