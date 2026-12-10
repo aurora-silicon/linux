@@ -26,6 +26,15 @@ index of the triple's reg). On every named board the define must equal a
 word of that name in the binding's reg. ALIASES names the few defines whose
 name is not the ADT's.
 
+  pmgr1 without "ps-regs" (T8140, T8142, T6050): "devices" is in the pmgr2
+      form, "ps-groups" (12-byte entries) naming each block's reg. Each block's
+      words are kept as "ps" (OS-managed), "no_ps" (flag 0x10) and "cores".
+      ADT_WORDS lists them differently from the bindings above: every word a
+      list carries must be in the ADT, and every OS-managed word of the ADT in
+      the list. T6050's lists leave more out, so there every word of the ADT
+      must be in the list or in the driver's own no_ps table. KNOWN and
+      UNLISTED name the few exceptions with the reason.
+
 T8132 (both lists) and T8122 (its "ps-aon" list) carry no list: their driver
 reads every word the running board's own ADT marks in /arm-io/pmgr "ps-regs" at
 the probe (.ps_adt), and iBoot's tree leaves out what a board doesn't have.
@@ -82,7 +91,34 @@ ADT_PROFILES = [
 # The profile field each reg index fills
 FIELDS = {0: 'ps_all', 1: 'ps_aon_all'}
 
-CPU_CORE = re.compile(r'[EP]CPU_\d+')
+CPU_CORE = re.compile(r'[EMP]CPU\d?_\d+')
+
+T6050_BLOCKS = {'T6050_PS0': 0, 'T6050_PS1': 1, 'T6050_PS_AON': 2, 'T6050_PS_GPX': 3, 'T6050_PS_MEDIA': 4,
+                'T6050_PS_GFX_AON': 5}
+
+# (header under drivers/soc/apple, u32 array, ADT pmgr compatible, block (None: the words name their own),
+# boards). A list with a block: ADT's OS-managed words <= list <= ADT's words.
+# A list without one: list + t6050_no_ps == ADT's words except the cores.
+ADT_WORDS = [
+    ('sleep.c', 't8140_ps_all', 'pmgr1,t8140', 0, ('j700',)),
+    ('sleep.c', 't8140_ps_aon_all', 'pmgr1,t8140', 1, ('j700',)),
+    ('sleep.c', 't8142_ps_all', 'pmgr1,t8142', 0, ('j704', 'j813', 'j815')),
+    ('sleep.c', 't8142_ps_aon_all', 'pmgr1,t8142', 1, ('j704', 'j813', 'j815')),
+    ('sleep-t6050-tables.h', 't6050_ps_all', 'pmgr1,t6050', None, ('j714s', 'j716s')),
+    ('sleep-t6050-tables.h', 't6050_j716c_ps_all', 'pmgr1,t6050', None, ('j714c', 'j716c')),
+]
+NO_PS = ('sleep-t6050.h', 't6050_no_ps')
+# array -> words it may carry that the restore image's ADT has no device for
+KNOWN = {
+    # the Neural Engine's TDBASE and MPM words: T8142's ADT has them at the same place, and the power-gate polls
+    # taken from macOS (t8140_ps_engine_polled) name them. Open question, linux#5253.
+    't8140_ps_all': {(0, 0xc008), (0, 0xc010)},
+    # ANE_SYS, which this ADT lists no device for, only for the words under it
+    't6050_ps_all': {(1, 0x3a8)},
+    't6050_j716c_ps_all': {(1, 0x3a8)},
+}
+# ADT words no T6050 list or no_ps table has: NUB_GFX_SRAM, outside the block's mapped words
+UNLISTED = {(5, 0x4000)}
 
 T6020_BOARDS = ('j414s', 'j416s', 'j474s')
 T6021_BOARDS = ('j414c', 'j416c', 'j475c', 'j475d', 'j180d')
@@ -107,6 +143,9 @@ NAMED = [
     ('sleep-t6030.h', 'T6030_AON_', ('pmgr1,t6030',), 1, T6030_BOARDS),
     # the GPU power-state block (ps-regs reg 44): AFR
     ('sleep-t6030.h', 'T6030_PS_GPU_', ('pmgr1,t6030',), 44, T6030_BOARDS),
+    # the block in place of the reg
+    ('sleep-t8152.h', 'T8152_PS_', ('pmgr2,t8152',), 0, ('j804', 'j833ct', 'j873g')),
+    ('sleep-t8152.h', 'T8152_PS_AON_', ('pmgr2,t8152',), 1, ('j804', 'j833ct', 'j873g')),
 ]
 
 # define -> ADT device name, where the define does not carry the ADT's name
@@ -142,22 +181,46 @@ def adt_child(node, *path):
     return node
 
 
+def devices2(props):
+    """(flags, block, word offset, id, name) of each entry of a pmgr2-form "devices"."""
+    dev = props['devices']
+    if len(dev) % 48:
+        raise ValueError(f'devices: {len(dev)} bytes is not a whole number of 48-byte entries')
+    for i in range(0, len(dev), 48):
+        flags, _, _, _, word, _, ident, _ = struct.unpack_from('<8I', dev, i)
+        yield flags, word >> 24, word & 0xffffff, ident, dev[i + 32:i + 48].split(b'\0')[0].decode()
+
+
+def ps_words(adt):
+    """ADT bytes -> {'ps' / 'no_ps' / 'cores': {block: [PS word offsets]}} of a pmgr1 with pmgr2-form devices,
+    or None. A no_ps entry at offset 0 of block 0 is a virtual device without a word."""
+    root, _ = adt_parse(adt)
+    pmgr = adt_child(root, 'arm-io', 'pmgr')
+    if not pmgr or 'ps-regs' in pmgr[0] or 'ps-groups' not in pmgr[0]:
+        return None
+    out = {}
+    for flags, block, off, ident, name in devices2(pmgr[0]):
+        no_ps = flags & 0x10
+        if no_ps and not (block or off):
+            continue
+        kind = 'cores' if CPU_CORE.fullmatch(name) else 'no_ps' if no_ps else 'ps'
+        words = out.setdefault(kind, {}).setdefault(block, [])
+        if off not in words:
+            words.append(off)
+    return out
+
+
 def ps_lists(adt):
     """ADT bytes -> (pmgr compatible, {reg index / block: [PS word offsets]})."""
     root, _ = adt_parse(adt)
     child = adt_child(root, 'arm-io', 'pmgr-child')
     if child and child[0].get('compatible', b'').startswith(b'pmgr2,'):
         props = child[0]
-        dev = props['devices']
-        if len(dev) % 48:
-            raise ValueError(f'pmgr-child devices: {len(dev)} bytes is not a whole number of 48-byte entries')
         out = {}
-        for i in range(0, len(dev), 48):
-            flags, _, _, _, word, _, ident, _ = struct.unpack_from('<8I', dev, i)
-            name = dev[i + 32:i + 48].split(b'\0')[0].decode()
+        for flags, block, off, ident, name in devices2(props):
             if flags & 0x10 or not ident or CPU_CORE.fullmatch(name):
                 continue
-            out.setdefault(word >> 24, []).append(word & 0xffffff)
+            out.setdefault(block, []).append(off)
     else:
         pmgr = adt_child(root, 'arm-io', 'pmgr')
         if not pmgr or 'ps-regs' not in pmgr[0]:
@@ -174,8 +237,15 @@ def ps_lists(adt):
 
 
 def ps_names(adt, names):
-    """ADT bytes -> {name: [[reg, word offset], ...]} for the pmgr1 devices of these names."""
+    """ADT bytes -> {name: [[reg / block, word offset], ...]} for the PMGR devices of these names."""
     root, _ = adt_parse(adt)
+    child = adt_child(root, 'arm-io', 'pmgr-child')
+    if child and child[0].get('compatible', b'').startswith(b'pmgr2,'):
+        out = {}
+        for _, block, off, _, name in devices2(child[0]):
+            if name in names:
+                out.setdefault(name, []).append([block, off])
+        return out
     pmgr = adt_child(root, 'arm-io', 'pmgr')
     if not pmgr or 'ps-regs' not in pmgr[0] or 'devices' not in pmgr[0]:
         raise ValueError('no /arm-io/pmgr ps-regs and devices')
@@ -219,6 +289,7 @@ def from_adt(paths, build, root):
     Boards not in this run keep their entry, so a board new in a later build can be added.
     Every payload left out is reported. A payload for a board already in DATA that no longer
     reads as a bound PMGR is an error and nothing is written, so no entry goes stale silently."""
+    words = {c for _, _, c, _, _ in ADT_WORDS}
     socs = {c for _, _, c, _, _ in BINDINGS} | {c for _, _, c, _ in ADT_PROFILES}
     named = {}
     for _, _, name, _, bind in named_defines(root):
@@ -235,13 +306,17 @@ def from_adt(paths, build, root):
             print(f'SKIP {p}: no target-type')
             continue
         try:
-            compat, lists = ps_lists(adt)
+            split = ps_words(adt)
+            if split:
+                compat = adt_child(adt_parse(adt)[0], 'arm-io', 'pmgr')[0]['compatible'].split(b'\0')[0].decode()
+            else:
+                compat, lists = ps_lists(adt)
             names = ({k: [[r, hex(o)] for r, o in v] for k, v in sorted(ps_names(adt, named[compat]).items())}
                      if compat in named else None)
         except (ValueError, KeyError, struct.error) as e:
             why = f'does not parse: {e}'
         else:
-            why = None if compat in socs or compat in named else f'{compat} has no binding'
+            why = None if compat in (words if split else socs) or compat in named else f'{compat} has no binding'
         if why:
             if board in boards:
                 stale.append(f'{p}: board {board} is in {DATA} but its ADT {why}')
@@ -249,7 +324,10 @@ def from_adt(paths, build, root):
                 print(f'SKIP {p}: {why}')
             continue
         entry = {'build': build, 'pmgr': compat}
-        if compat in socs:
+        if split:
+            entry |= {k: {str(r): [hex(x) for x in v] for r, v in sorted(split.get(k, {}).items())}
+                      for k in ('ps', 'no_ps', 'cores')}
+        elif compat in socs:
             entry['ps'] = {str(r): [hex(x) for x in v] for r, v in sorted(lists.items())}
         if compat in named:
             entry['names'] = names
@@ -303,9 +381,75 @@ def check(root):
                              f'list only {sorted(hex(x) for x in set(have) - want)}')
         if len(errors) != n_err:
             failed.add(name)
+    errors += check_adt_words(root, boards, failed)
     errors += named(root, boards)[0]
     errors += check_adt_profiles(root, boards)
     return errors, notes, failed
+
+
+def block_words(root, header, name, table=r'static const u32 {}\[\]', macro='T6050_W'):
+    """[(block, offset)] of a T6050 array (its #include expanded), or None. Any element that is not
+    macro(block, offset) is an error, so none is left out of the comparison."""
+    text = (root / SOC / header).read_text()
+    text = re.sub(r'^#include "(sleep-[\w-]+\.inc)"$', lambda m: (root / SOC / m[1]).read_text(), text, flags=re.M)
+    m = re.search(rf'{table.format(re.escape(name))}\s*=\s*\{{(.*?)\n\}};', _dt.strip_comments(text), re.S)
+    if not m:
+        return None
+    one = rf'{macro}\(\s*(\w+)\s*,\s*(0x[0-9a-fA-F]+)\s*\)'
+    if macro != 'T6050_W':
+        one = rf'\{{\s*{one}\s*,\s*"\w+"\s*\}}'
+    if re.sub(rf'{one}|[\s,]', '', m[1]):
+        raise ValueError(f'{name}: an element is not {macro}(block, offset)')
+    out = re.findall(one, m[1])
+    if any(b not in T6050_BLOCKS for b, _ in out):
+        raise ValueError(f'{name}: names a block that is not a power-state one')
+    return [(T6050_BLOCKS[b], int(o, 16)) for b, o in out]
+
+
+def check_adt_words(root, boards, failed):
+    """errors of the ADT_WORDS lists; a failing list's name goes into failed."""
+    errors = []
+    for header, name, compat, block, want_boards in ADT_WORDS:
+        bad = []
+        try:
+            no_ps = []
+            if block is None:
+                have = block_words(root, header, name)
+                no_ps = block_words(root, *NO_PS, r'static const struct \{{ u32 word; const char \*name; \}} {}\[\]',
+                                    'SLEEP_REGION_WORD')
+            else:
+                have = array((root / SOC / header).read_text(), name)
+                have = have and [(block, x) for x in have]
+            if not have or no_ps is None:
+                raise ValueError(f'{name} or {NO_PS[1]} not found')
+        except ValueError as e:
+            errors.append(f'{header}: {e}')
+            failed.add(name)
+            continue
+        if len(set(have)) != len(have):
+            bad.append('lists a word twice')
+        known = KNOWN.get(name, set())
+        for board in want_boards:
+            b = boards.get(board)
+            if not b or b['pmgr'] != compat or 'no_ps' not in b:
+                bad.append(f'board {board} has no {compat} words in {DATA}')
+                continue
+            adt = {k: {(int(r), int(x, 16)) for r, v in b[k].items() for x in v if block in (None, int(r))}
+                   for k in ('ps', 'no_ps', 'cores')}
+            cores, every = adt['cores'], adt['ps'] | adt['no_ps'] | adt['cores']
+            need = adt['ps'] | adt['no_ps'] if block is None else adt['ps']
+            missing = need - cores - set(have) - set(no_ps) - (UNLISTED if block is None else set())
+            extra = (set(have) | set(no_ps)) - every - known
+            gone = known & every
+            if missing or extra or gone:
+                def show(words):
+                    return sorted(f'{r}:{x:#x}' for r, x in words)
+                bad.append(f'!= {board} ADT: missing {show(missing)}, not in the ADT {show(extra)}, '
+                           f'in the ADT after all {show(gone)}')
+        errors += [f'{header}: {name} {x}' for x in bad]
+        if bad:
+            failed.add(name)
+    return errors
 
 
 def named(root, boards=None):
@@ -380,7 +524,8 @@ def main():
         print('NOTE', n)
     for e in errors:
         print('MISMATCH', e)
-    print(f'{len(BINDINGS) - len(failed)}/{len(BINDINGS)} power-state lists equal the ADT, '
+    n = len(BINDINGS) + len(ADT_WORDS)
+    print(f'{n - len(failed)}/{n} power-state lists match the ADT, '
           f'{len(named(a.root)[1])}/{len(named_defines(a.root))} named power-state words equal it')
     print(f'{len(ADT_PROFILES)} profiles read theirs from the running board\'s ADT')
     return 1 if errors else 0

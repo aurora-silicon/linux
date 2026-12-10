@@ -325,6 +325,13 @@ the restore image:
   no_ps (flag 0x10) clear, split by the block in the top byte of the PS word,
   without the CPU core domains.
 
+- pmgr1 without `ps-regs` (T8140, T8142, T6050): `devices` in the pmgr2 form.
+  These lists (`ADT_WORDS`) carry some no_ps words and leave others out, so
+  the rule is: every word of a list is in the ADT, and every OS-managed word
+  of the ADT is in the list. T6050's lists plus the driver's `t6050_no_ps`
+  table must be the ADT's words without the cores. Three words the 26B123 ADT
+  has no device for (two on T8140, one on T6050) are named in `KNOWN`.
+
 T8132 (both lists) and T8122 (its `ps-aon` list) carry no list: the driver
 reads every word the running board's ADT marks in `ps-regs` at the probe, from
 the copy aura keeps in the `/reserved-memory` phram node labelled `adt`. The
