@@ -254,13 +254,16 @@ pub(crate) const fn sksm_render_pair_of(ta_qid: u32) -> u32 {
 const _: () = {
     assert!(SKSM_RENDER_GRAPH_SLOTS <= u32::BITS as usize);
     assert!(sksm_render_pair_qids(SKSM_RENDER_GRAPH_SLOTS as u32 - 1).1 < MAX_QIDS);
+    /* The scrub worker tries compute slots as bits 0..32 and render slots as 32..64. */
+    assert!(SKSM_COMP_GRAPH_SLOTS <= 32 && SKSM_RENDER_GRAPH_SLOTS <= 32);
 };
 
 /// The SKSM render pool slot a checkout takes, given the slots in use, those holding a warm pooled
-/// graph and those holding any pooled graph (warm, or shrunk to its retained set by the idle
-/// shrink): the lowest free slot holding a warm graph, so a queue gets one whenever the pool has
-/// one; else the lowest free slot holding a shrunk graph, whose bulk is then re-created; else the
-/// lowest free slot, where a graph is created. `None` when every slot is in use.
+/// graph whose bulk may go to the next VM as it is (`warm`) and those holding any pooled graph
+/// (also one shrunk to its retained set by the idle shrink, or with a bulk the scrub worker has
+/// not finished): the lowest free slot holding a warm graph, so a queue gets one whenever the
+/// pool has one; else the lowest free slot holding another pooled graph, whose bulk is then made
+/// anew; else the lowest free slot, where a graph is created. `None` when every slot is in use.
 pub(crate) const fn render_checkout_slot(in_use: u32, warm: u32, pooled: u32) -> Option<u32> {
     let free = !in_use & (u32::MAX >> (u32::BITS - SKSM_RENDER_GRAPH_SLOTS as u32));
     let pick = if free & warm != 0 {
@@ -296,6 +299,10 @@ pub(crate) trait PooledGraph {
     fn firmware_done(&self) -> bool;
     /// Free the bulk and keep the retained set. Never allocates.
     fn shrink(&mut self);
+    /// The graph holds a bulk that may go to the next VM as it is (`crate::queue::BulkScrub`).
+    fn ready(&self) -> bool {
+        self.warm()
+    }
     /// The graph holds a bulk a VM may have written, which the scrub worker has not started on
     /// (`crate::queue::BulkScrub`).
     fn scrub_pending(&self) -> bool {
@@ -319,6 +326,9 @@ impl<T: PooledGraph> PooledGraph for KBox<T> {
     }
     fn shrink(&mut self) {
         (**self).shrink()
+    }
+    fn ready(&self) -> bool {
+        (**self).ready()
     }
     fn scrub_pending(&self) -> bool {
         (**self).scrub_pending()
@@ -387,6 +397,16 @@ impl<G: PooledGraph, const N: usize> IdlePool<G, N> {
     /// The slots holding a warm graph.
     pub(crate) fn warm(&self) -> u64 {
         self.slots_where(PooledGraph::warm)
+    }
+
+    /// The slots holding a graph whose bulk may go to the next VM as it is.
+    pub(crate) fn ready(&self) -> u64 {
+        self.slots_where(PooledGraph::ready)
+    }
+
+    /// The slots holding a graph whose bulk the scrub worker has to zero.
+    pub(crate) fn scrub_pending(&self) -> u64 {
+        self.slots_where(PooledGraph::scrub_pending)
     }
 
     fn slots_where(&self, f: impl Fn(&G) -> bool) -> u64 {
@@ -7453,14 +7473,17 @@ impl Firmware {
     }
 
     /// Reserve a device-lifetime SKSM Render graph pool slot (`render_checkout_slot`), returning
-    /// the graph it holds, if any: warm, or shrunk to its retained set by the idle shrink.
+    /// the graph it holds, if any: warm with a bulk that may go to the next VM as it is, or else
+    /// one whose bulk the checkout makes anew (shrunk to its retained set by the idle shrink, or
+    /// with a bulk the scrub worker has not finished, `crate::queue::BulkScrub`).
     pub(crate) fn checkout_sksm_render_slot(
         &self,
     ) -> Result<(u32, Option<KBox<crate::queue::SksmRenderGraph>>)> {
         self.reclaim_quarantined_sksm();
         let mut pool = self.sksm_render_graphs.lock();
-        /* `SKSM_RENDER_GRAPH_SLOTS <= u32::BITS`: every occupied slot fits in a `u32`. */
-        let warm = pool.graphs.warm() as u32;
+        /* `SKSM_RENDER_GRAPH_SLOTS <= u32::BITS`: every occupied slot fits in a `u32`. A warm
+         * graph whose bulk is not ready counts as pooled: its bulk is made anew. */
+        let warm = pool.graphs.ready() as u32;
         let pooled = pool.graphs.occupied() as u32;
         let id = render_checkout_slot(pool.in_use, warm, pooled).ok_or(ENOSPC)?;
         pool.in_use |= 1u32 << id;
@@ -7547,11 +7570,17 @@ impl Firmware {
     ) {
         let id = slot_id as usize;
         if id < SKSM_RENDER_GRAPH_SLOTS {
+            /* A bulk a VM may have written is scrubbed by the scrub worker. */
+            let dirty = g.as_ref().is_some_and(|graph| graph.scrub_pending());
             let mut pool = self.sksm_render_graphs.lock();
             if let Some(graph) = g {
                 pool.graphs.put(id, graph, Instant::now());
             }
             pool.in_use &= !(1u32 << id);
+            drop(pool);
+            if dirty {
+                self.arm_sksm_scrub();
+            }
         }
     }
 
@@ -7612,10 +7641,12 @@ impl Firmware {
     /// g17/queue/compute.rs:2280-2300). Runs from `sksm_scrub_work` on `system_dfl_wq`, in
     /// process context, under no spinlock, outside a recovery (the kick gate) as the idle shrink.
     ///
-    /// Each job zeroes one graph's bulk through its own references to the BOs, without the pool
-    /// lock: a checkout meanwhile replaces the bulk rather than wait, and never maps it. A graph
-    /// whose scrub fails is not tried again: its next checkout replaces the bulk. A graph given
-    /// back while this runs arms it again.
+    /// A compute pool's job zeroes it through the worker's own references to the BO, without the
+    /// pool lock: a checkout of its QID meanwhile replaces the pool rather than wait, and never
+    /// maps it. A render graph is held out of its slot, which stays in use, while its whole bulk
+    /// is zeroed, records included: a checkout meanwhile takes another slot. A graph whose scrub
+    /// fails is not tried again: its next checkout makes its bulk anew. A graph given back while
+    /// this runs arms it again.
     fn run_sksm_scrub(&self) {
         let mut tried = 0u64;
         loop {
@@ -7625,14 +7656,41 @@ impl Firmware {
             let Ok(_gate) = self.enter_kick_gate() else {
                 return;
             };
+            /* Compute pools first, then render bulks: render slots are tried as bits 32 and up
+             * (`SKSM_COMP_GRAPH_SLOTS <= 32`, `SKSM_RENDER_GRAPH_SLOTS <= 32`). */
             let begun = self.sksm_comp_graphs.lock().begin_scrub(tried);
-            let Some((i, job)) = begun else {
+            if let Some((i, job)) = begun {
+                tried |= 1u64 << i;
+                let ok = job.run().is_ok();
+                self.sksm_comp_graphs.lock().finish_scrub(i, job.gen(), ok);
+                continue;
+            }
+            /* A render graph is held out of its slot, which stays in use, so the worker zeroes
+             * its records too; a checkout meanwhile takes another slot, as a Classic lease skips
+             * a pair being zeroed. */
+            let Some((id, mut g)) = self.take_render_scrub((tried >> 32) as u32) else {
                 return;
             };
-            tried |= 1u64 << i;
-            let ok = job.run().is_ok();
-            self.sksm_comp_graphs.lock().finish_scrub(i, job.gen(), ok);
+            tried |= 1u64 << (32 + id);
+            g.scrub_given_back();
+            self.return_sksm_render_graph(id, Some(g));
         }
+    }
+
+    /// The lowest render slot not in use nor in `skip` whose graph's bulk the scrub worker has to
+    /// zero, with that graph, held out of the pool with its slot in use until
+    /// `return_sksm_render_graph`.
+    fn take_render_scrub(&self, skip: u32) -> Option<(u32, KBox<crate::queue::SksmRenderGraph>)> {
+        let mut pool = self.sksm_render_graphs.lock();
+        /* `SKSM_RENDER_GRAPH_SLOTS <= u32::BITS`: every slot fits in a `u32`. */
+        let pick = pool.graphs.scrub_pending() as u32 & !pool.in_use & !skip;
+        if pick == 0 {
+            return None;
+        }
+        let id = pick.trailing_zeros();
+        let g = pool.graphs.take(id as usize)?;
+        pool.in_use |= 1u32 << id;
+        Some((id, g))
     }
 
     /// Free the bulk of the pooled SKSM graphs left idle for `SKSM_GRAPH_IDLE_SHRINK`, down to a

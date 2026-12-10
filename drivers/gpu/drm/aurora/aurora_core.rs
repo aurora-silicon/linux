@@ -4604,6 +4604,31 @@ mod tests {
         assert!(!queue::BulkScrub::default().usable());
     }
 
+    /// SKSM render: a dirty bulk is never handed out either. The scrub worker holds a render
+    /// graph out of its slot, which stays in use, while it zeroes the whole bulk, records
+    /// included, as a Classic pair is held while it is zeroed. A checkout takes the lowest free
+    /// slot whose graph's bulk is ready (fresh, or zeroed by the worker), else another pooled
+    /// graph, whose bulk it makes anew rather than wait, and never the slot the worker holds.
+    #[test]
+    fn test_sksm_render_dirty_bulks_never_handed_out() {
+        /* Slot 0 warm but dirty, slot 1 warm and scrubbed: slot 1. */
+        assert_eq!(fw::render_checkout_slot(0, 0b10, 0b11), Some(1));
+        /* With slot 1 in use, the dirty one is taken as a pooled graph: its bulk is made anew. */
+        assert_eq!(fw::render_checkout_slot(0b10, 0b10, 0b11), Some(0));
+        /* The worker holds slot 0 (in use) and slot 1 is in use: an empty slot gets a new graph,
+         * rather than a wait for the worker. */
+        assert_eq!(fw::render_checkout_slot(0b11, 0, 0), Some(2));
+        /* Zeroed by the worker: ready; mapped by its next owner: dirty again. */
+        let mut b = queue::BulkScrub::default();
+        b.mapped();
+        let g = ok!(b.begin());
+        assert!(!b.usable());
+        b.finish(g, true);
+        assert!(b.usable());
+        b.mapped();
+        assert!(!b.usable());
+    }
+
     /// The backlog worker builds a queue's graphs without holding its lock: a second KICK during
     /// a build takes the lock at once, as stock's submit never waits for its publication worker
     /// (g17/runtime.rs:4838-4896). What was built is put in place under the lock, or handed back

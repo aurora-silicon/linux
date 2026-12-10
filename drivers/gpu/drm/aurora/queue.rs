@@ -2200,10 +2200,10 @@ impl KickParent {
 /// next (`bind_vm`): a compute pool's blocks hold its work's stack and scratch memory, and its
 /// tables are client-writable. The default, a bulk a VM may have written, is scrubbed.
 ///
-/// A compute pool given back is scrubbed by the scrub worker (`Firmware::run_sksm_scrub`), off
-/// any KICK and off the give-back. A checkout maps a pool as it is only when no VM wrote it since
-/// it was allocated or scrubbed (`usable`); it replaces any other with a fresh one rather than
-/// wait for the worker, so a dirty pool never reaches another VM.
+/// A bulk given back is scrubbed by the scrub worker (`Firmware::run_sksm_scrub`), off any KICK
+/// and off the give-back. A checkout maps a bulk as it is only when no VM wrote it since it was
+/// allocated or scrubbed (`usable`); it replaces any other with a fresh one rather than wait for
+/// the worker, so a dirty bulk never reaches another VM.
 #[derive(Copy, Clone, Default)]
 pub(crate) struct BulkScrub {
     state: BulkState,
@@ -3495,7 +3495,7 @@ pub(crate) struct SksmRenderGraph {
     fl_state: FwObj,
     /// `None` once the idle shrink freed it.
     bulk: Option<SksmRenderBulk>,
-    /// Whether `bind_vm` scrubs the bulk before the next VM maps it.
+    /// Whether the bulk may go to the next VM as it is (`BulkScrub::usable`).
     bulk_scrub: BulkScrub,
     /// G17P: bytes of the graph's USC pool.
     rpool_bytes: usize,
@@ -3731,7 +3731,23 @@ impl SksmRenderGraph {
             self.fw
                 .unmap_lower_ranges(&self.layout().bulk_lower_ranges());
             self.bulk = None;
+            self.bulk_scrub.dropped();
         }
+    }
+
+    /// Zero the bulk of a graph given back with one a VM may have written, for the scrub worker,
+    /// which holds the graph out of its pool slot meanwhile (`Firmware::run_sksm_scrub`). A bulk
+    /// it fails to zero is not tried again: the next checkout that takes the graph makes its bulk
+    /// anew.
+    pub(crate) fn scrub_given_back(&mut self) {
+        if self.bulk.is_none() {
+            return;
+        }
+        let Some(gen) = self.bulk_scrub.begin() else {
+            return;
+        };
+        let ok = self.scrub_bulk().is_ok();
+        self.bulk_scrub.finish(gen, ok);
     }
 
     /// Re-create the bulk of a graph the idle shrink left with its retained set, as `create`
@@ -4136,8 +4152,7 @@ impl SksmRenderGraph {
 
     /// Return the bulk to its freshly created state: zero its data pages, state and target
     /// records, and rewrite the render pool page tables, which the previous owner could write
-    /// (they hold its renders' parameter, tiling and scratch memory). Fails without changing
-    /// ownership if a BO cannot be mapped for the scrub.
+    /// (they hold its renders' parameter, tiling and scratch memory).
     fn scrub_bulk(&self) -> Result {
         let bulk = self.bulk.as_ref().ok_or(EINVAL)?;
         scrub_bo_range(&bulk.pb_aux_bo, 0, SKSM_PB_AUX_BYTES)?;
@@ -4153,6 +4168,7 @@ impl SksmRenderGraph {
         }
         zero_fw_obj(&bulk.state_obj);
         zero_fw_obj(&bulk.target_rec);
+        shim::dsb_sy();
         Ok(())
     }
 
@@ -4214,11 +4230,11 @@ impl SksmRenderGraph {
         if self.mapped_vm_id == vm.id {
             return Ok(());
         }
-        /* Nothing the previous owner could read or write may reach the next one. A bulk no VM
-         * mapped since it was allocated holds nothing of anyone's and goes to the next VM as it
-         * is: the idle shrink's bulk, fresh from `restore_bulk`. */
+        /* Nothing the previous owner could read or write may reach the next one. The bulk holds
+         * nothing a VM wrote since it was allocated or scrubbed: the checkout replaced any other
+         * (`BulkScrub`), and a dirty one is never mapped. The retained set is cleared here. */
         if !self.bulk_scrub.usable() {
-            self.scrub_bulk()?;
+            return Err(EINVAL);
         }
         self.scrub_retained();
         self.bulk_scrub.mapped();
@@ -4296,6 +4312,13 @@ impl SksmRenderGraph {
         let (slot_id, existing) = fw.checkout_sksm_render_slot()?;
         if let Some(mut sr) = existing {
             let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
+            /* A bulk the scrub worker has not zeroed (or could not) goes, and a fresh one replaces
+             * it (`BulkScrub`). The checkout takes such a graph only when no free slot holds one
+             * whose bulk is ready (`render_checkout_slot`), and never one the worker holds: its
+             * slot is in use until the worker gives it back. */
+            if !sr.bulk_scrub.usable() {
+                sr.free_bulk();
+            }
             /* A graph the idle shrink left with its retained set gets its bulk back first. */
             if let Err(e) = sr.restore_bulk(ddev, vm) {
                 /* Back to its slot as it was: its retained set stays with the pair. */
@@ -4859,6 +4882,12 @@ impl PooledGraph for SksmRenderGraph {
     }
     fn shrink(&mut self) {
         self.free_bulk();
+    }
+    fn ready(&self) -> bool {
+        self.bulk.is_some() && self.bulk_scrub.usable()
+    }
+    fn scrub_pending(&self) -> bool {
+        self.bulk.is_some() && self.bulk_scrub.pending()
     }
 }
 
