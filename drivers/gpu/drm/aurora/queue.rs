@@ -17,6 +17,7 @@ use kernel::time::{delay::fsleep, Delta};
 use kernel::uapi;
 
 use crate::abi::{put_u32, put_u64};
+use crate::admission::Ticket;
 use crate::chip::{ChipSpec, DEFAULT_RING_BYTES, MAX_RING_BYTES, MIN_RING_BYTES, PAGE_SIZE};
 use crate::cmd::{
     self, ClassicGeometry, ClassicPassRefs, ClassicRenderRefs, ComputeEncodeParams,
@@ -3216,6 +3217,9 @@ struct QueueInner {
     cmds_scratch: KVec<DecodedCmd>,
     /// The private copy each packet is decoded from (`ring::read_next`), `MAX_PKT_BYTES` long.
     pkt_buf: KVec<u8>,
+    /// A18 Pro: the admission place (`Firmware::admit_mesh`) of the packet ending at `.0`, kept
+    /// while its kick is retried.
+    mesh_ticket: Option<(u32, Ticket)>,
     ring_vmap_ptr: *mut u8,
     progress_vmap_ptr: *mut uapi::drm_aurora_queue_progress,
 }
@@ -3459,6 +3463,7 @@ impl Queue {
                     destroyed: false,
                     cmds_scratch: KVec::new(),
                     pkt_buf,
+                    mesh_ticket: None,
                     ring_vmap_ptr: ring_ptr,
                     progress_vmap_ptr: prog_ptr,
                 }),
@@ -4410,6 +4415,29 @@ impl Queue {
                     } else {
                         None
                     };
+
+                    /* A18 Pro: a render with mesh shading runs for one VM at a time, and another
+                     * VM's compute waits for it; other renders never wait. Asked last, once the
+                     * command can run. */
+                    let exclusive = !is_compute
+                        && cmd.render.render_flags
+                            & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT
+                            != 0;
+                    if (exclusive || is_compute)
+                        && self.spec.sched_tier
+                            == uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200
+                    {
+                        /* The place a retried kick of this packet left, if any; any other ends. */
+                        let mut ticket = g
+                            .mesh_ticket
+                            .take()
+                            .and_then(|(end, t)| (end == cmd.end_cons).then_some(t));
+                        let admitted =
+                            self.fw
+                                .admit_mesh(self.vm.id, exclusive, &mut ticket, wait_ms);
+                        g.mesh_ticket = ticket.map(|t| (cmd.end_cons, t));
+                        admitted?;
+                    }
 
                     /* A Classic render holds its pair's lock (`lock_classic_render`) from here
                      * to the post, so nothing below may take it again. A stopped GPU needs no
@@ -6113,6 +6141,9 @@ impl Queue {
                     }
                     break 'retry fence;
                 };
+                if let Some((_, ticket)) = g.mesh_ticket.take() {
+                    ticket.commit(&fence);
+                }
 
                 last_fence = Some(fence);
                 /* Advance consumer offset per committed packet so a later packet failure never replays earlier ones. */
@@ -6145,6 +6176,13 @@ impl Queue {
         cmds.clear();
         g.cmds_scratch = cmds;
         g.pkt_buf = pkt_buf;
+        /* A packet the retried kick goes on from keeps its admission place; after any other
+         * failure it is not submitted again, and its job ends. */
+        if let Err(e) = res.as_ref() {
+            if ![EAGAIN, EINTR, ERESTARTSYS, ETIMEDOUT].contains(e) {
+                g.mesh_ticket = None;
+            }
+        }
         let last_was_compute = g.last_was_compute;
         drop(g);
 

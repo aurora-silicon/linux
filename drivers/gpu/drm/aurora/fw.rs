@@ -16,6 +16,7 @@ use kernel::time::{delay::fsleep, Delta, Instant, Monotonic};
 use crate::abi::{
     self, put_u32, put_u64, AbiProfile, FwDevctlRec, FwEventRecord, FwRingState, SksmWorkSlot,
 };
+use crate::admission::{Admission, Job, Ticket};
 use crate::chip::{
     ChipSpec, HostBlockMode, OppTable, Topology, UatMode, CHIP_F_AXI2AF, CHIP_F_DUAL_ASC,
     CHIP_F_FABRIC_BRIDGE, CHIP_F_M5_FW_PREP, CHIP_F_SKSM_AWAIT_ACK, MAX_QIDS, PAGE_SIZE,
@@ -1557,6 +1558,11 @@ pub(crate) struct Firmware {
     quarantined_classic_render: Mutex<[Option<ClassicRenderQuarantine>; CLASSIC_RENDER_MAX_PAIRS]>,
     #[pin]
     classic_engine_track: Mutex<ClassicEngineTrack>,
+    /// A18 Pro: renders with mesh shading run for one VM at a time (`admit_mesh`).
+    #[pin]
+    mesh_admission: Mutex<Admission<Job>>,
+    /// `mesh_admission` holds or waits for something: compute must ask it.
+    mesh_busy: AtomicBool,
     #[pin]
     sksm_comp_graphs: Mutex<IdlePool<KBox<crate::queue::SksmComputeGraph>, SKSM_COMP_GRAPH_SLOTS>>,
     /// Per QID, the scheduler page (`ctx_state`) of a context firmware killed, kept
@@ -1738,6 +1744,8 @@ impl Firmware {
                 quarantined_classic_comp <- new_mutex!([const { None }; CLASSIC_COMP_MAX_PIPES]),
                 quarantined_classic_render <- new_mutex!([const { None }; CLASSIC_RENDER_MAX_PAIRS]),
                 classic_engine_track <- new_mutex!(ClassicEngineTrack::new()),
+                mesh_admission <- new_mutex!(Admission::new()),
+                mesh_busy: AtomicBool::new(false),
                 sksm_comp_graphs <- new_mutex!(IdlePool::new()),
                 killed_sched_pages <- new_mutex!(KilledSchedPages::new()),
                 sksm_render_graphs <- new_mutex!(SksmRenderGraphPool {
@@ -4978,7 +4986,7 @@ impl Firmware {
         }
     }
 
-    fn wait_fence_list(fences: &[Fence], wait_ms: u32) -> Result {
+    pub(crate) fn wait_fence_list(fences: &[Fence], wait_ms: u32) -> Result {
         for f in fences.iter() {
             if shim::fence_is_signaled(f.raw()) {
                 continue;
@@ -4999,6 +5007,48 @@ impl Firmware {
             }
         }
         Ok(())
+    }
+
+    /// A18 Pro: admit a render with mesh shading (`exclusive`) or a compute command of `vm_id`
+    /// as stock admits them (g17/runtime/traversal.rs:60-116), waiting for the jobs that keep it
+    /// out. Asked last, once the command can run. `ticket` is the command's place: it gives the
+    /// job the command's fence at its commit, and the caller keeps it while the kick is retried,
+    /// so the command keeps its place in line as a stock job does until it runs. A compute
+    /// command gets none while nothing is admitted or waiting.
+    pub(crate) fn admit_mesh(
+        &self,
+        vm_id: u32,
+        exclusive: bool,
+        ticket: &mut Option<Ticket>,
+        wait_ms: u32,
+    ) -> Result {
+        if ticket.is_none() {
+            if !exclusive && !self.mesh_busy.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            *ticket = Some(Ticket::new(Job::new()?));
+        }
+        let job = ticket.as_ref().and_then(Ticket::job).ok_or(EINVAL)?.clone();
+        loop {
+            if !self.is_healthy() {
+                return Err(EIO);
+            }
+            let blocker = {
+                let mut st = self.mesh_admission.lock();
+                let client = u64::from(vm_id);
+                let blocker = if exclusive {
+                    st.exclusive(client, &job, Job::ended)
+                } else {
+                    st.compute(client, &job, Job::ended)
+                };
+                self.mesh_busy.store(st.busy(), Ordering::Release);
+                blocker
+            };
+            match blocker {
+                None => return Ok(()),
+                Some(other) => other.wait(wait_ms)?,
+            }
+        }
     }
 
     /// Classic 27.2 cross-VM safety: atomically wait for any active or mid-publish Compute

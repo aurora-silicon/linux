@@ -4,6 +4,7 @@
 //! (G15S, G16G, G17P, G17S, and G17C).
 
 mod abi;
+mod admission;
 mod chip;
 mod cmd;
 mod driver;
@@ -1271,6 +1272,196 @@ mod tests {
         wait.clear();
         assert!(!tr.render_blockers(2, true, &mut wait));
         assert!(wait.is_empty());
+    }
+
+    /// Stock's admission tests (g17/traversal.rs:118-276), `traversal` being `exclusive` here.
+    const ADM_A: u64 = 1;
+    const ADM_B: u64 = 2;
+    const ADM_C: u64 = 3;
+
+    /// Jobs are numbers; a job has ended when its bit is set in `ended`.
+    fn adm_ended(mask: u64) -> impl Fn(&u32) -> bool {
+        move |job| mask & (1 << job) != 0
+    }
+
+    #[test]
+    fn test_admission_one_client_s_exclusive_commands_run_together() {
+        let mut gate = admission::Admission::<u32>::new();
+        assert_eq!(gate.exclusive(ADM_A, &1, adm_ended(0)), None);
+        assert_eq!(gate.exclusive(ADM_A, &2, adm_ended(0)), None);
+        // Asking again changes nothing.
+        assert_eq!(gate.exclusive(ADM_A, &1, adm_ended(0)), None);
+        assert!(gate.busy());
+    }
+
+    #[test]
+    fn test_admission_another_client_s_exclusive_command_waits_for_the_running_one() {
+        let mut gate = admission::Admission::<u32>::new();
+        assert_eq!(gate.exclusive(ADM_A, &1, adm_ended(0)), None);
+        assert_eq!(gate.exclusive(ADM_B, &2, adm_ended(0)), Some(1));
+        // Still running: still refused, on the same job.
+        assert_eq!(gate.exclusive(ADM_B, &2, adm_ended(0)), Some(1));
+        // The running command ended: the refused client is admitted.
+        assert_eq!(gate.exclusive(ADM_B, &2, adm_ended(1 << 1)), None);
+    }
+
+    #[test]
+    fn test_admission_the_first_refused_client_goes_before_the_holder_s_next_command() {
+        let mut gate = admission::Admission::<u32>::new();
+        assert_eq!(gate.exclusive(ADM_A, &1, adm_ended(0)), None);
+        assert_eq!(gate.exclusive(ADM_B, &2, adm_ended(0)), Some(1));
+        // The holder's next command is behind ADM_B's refused command, not beside its own work.
+        assert_eq!(gate.exclusive(ADM_A, &3, adm_ended(0)), Some(2));
+        // ADM_A third client is behind the running work.
+        assert_eq!(gate.exclusive(ADM_C, &4, adm_ended(0)), Some(1));
+        // ADM_A's first command ended: ADM_A still waits for ADM_B's command, which is admitted next.
+        assert_eq!(gate.exclusive(ADM_A, &3, adm_ended(1 << 1)), Some(2));
+        assert_eq!(gate.exclusive(ADM_B, &2, adm_ended(1 << 1)), None);
+        // And ADM_A is refused for ADM_B's running command, first in line again.
+        assert_eq!(gate.exclusive(ADM_A, &3, adm_ended(1 << 1)), Some(2));
+        assert_eq!(gate.exclusive(ADM_A, &3, adm_ended(1 << 1 | 1 << 2)), None);
+    }
+
+    #[test]
+    fn test_admission_a_refused_command_that_ended_gives_up_its_place() {
+        let mut gate = admission::Admission::<u32>::new();
+        assert_eq!(gate.exclusive(ADM_A, &1, adm_ended(0)), None);
+        assert_eq!(gate.exclusive(ADM_B, &2, adm_ended(0)), Some(1));
+        // ADM_B's command was cancelled: ADM_A's next command is not held behind it.
+        assert_eq!(gate.exclusive(ADM_A, &3, adm_ended(1 << 2)), None);
+    }
+
+    #[test]
+    fn test_admission_a_client_with_the_limit_in_flight_waits_for_one_of_its_own() {
+        let mut gate = admission::Admission::<u32>::new();
+        for job in 0..16u32 {
+            assert_eq!(gate.exclusive(ADM_A, &job, adm_ended(0)), None);
+        }
+        assert_eq!(gate.exclusive(ADM_A, &40, adm_ended(0)), Some(0));
+        assert_eq!(gate.exclusive(ADM_A, &40, adm_ended(1 << 5)), None);
+    }
+
+    #[test]
+    fn test_admission_other_clients_compute_waits_for_a_exclusive_command() {
+        let mut gate = admission::Admission::<u32>::new();
+        // Nothing traces rays: compute is never held, and nothing is remembered.
+        assert_eq!(gate.compute(ADM_B, &9, adm_ended(0)), None);
+        assert!(!gate.busy());
+        assert_eq!(gate.exclusive(ADM_A, &1, adm_ended(0)), None);
+        // The traversal client's own compute commands go on.
+        assert_eq!(gate.compute(ADM_A, &2, adm_ended(0)), None);
+        // Another client's waits for the traversal command.
+        assert_eq!(gate.compute(ADM_B, &3, adm_ended(0)), Some(1));
+        assert_eq!(gate.compute(ADM_C, &4, adm_ended(0)), Some(1));
+        // The traversal command ended: both go on.
+        assert_eq!(gate.compute(ADM_C, &4, adm_ended(1 << 1)), None);
+        assert_eq!(gate.compute(ADM_B, &3, adm_ended(1 << 1)), None);
+    }
+
+    #[test]
+    fn test_admission_a_compute_command_that_waited_runs_before_more_exclusive_work() {
+        let mut gate = admission::Admission::<u32>::new();
+        assert_eq!(gate.exclusive(ADM_A, &1, adm_ended(0)), None);
+        assert_eq!(gate.compute(ADM_B, &2, adm_ended(0)), Some(1));
+        // The traversal client's next command is behind ADM_B's compute command.
+        assert_eq!(gate.exclusive(ADM_A, &3, adm_ended(0)), Some(2));
+        // The first traversal command ended: the compute command is admitted and runs, and
+        // the traversal client keeps waiting for it.
+        assert_eq!(gate.compute(ADM_B, &2, adm_ended(1 << 1)), None);
+        assert_eq!(gate.exclusive(ADM_A, &3, adm_ended(1 << 1)), Some(2));
+        // The compute command ended: traversal work is admitted again.
+        assert_eq!(gate.exclusive(ADM_A, &3, adm_ended(1 << 1 | 1 << 2)), None);
+        // Compute of ADM_B waits again, and has the turn again.
+        assert_eq!(gate.compute(ADM_B, &4, adm_ended(1 << 1 | 1 << 2)), Some(3));
+    }
+
+    #[test]
+    fn test_admission_a_waiting_compute_command_does_not_hold_its_own_client_s_exclusive() {
+        let mut gate = admission::Admission::<u32>::new();
+        assert_eq!(gate.exclusive(ADM_A, &1, adm_ended(0)), None);
+        assert_eq!(gate.compute(ADM_B, &2, adm_ended(0)), Some(1));
+        // ADM_B's own traversal command is refused for ADM_A's running one, not for ADM_B's compute.
+        assert_eq!(gate.exclusive(ADM_B, &3, adm_ended(0)), Some(1));
+        assert_eq!(gate.exclusive(ADM_B, &3, adm_ended(1 << 1)), None);
+    }
+
+    #[test]
+    fn test_admission_a_waiting_compute_command_that_ended_gives_up_its_turn() {
+        let mut gate = admission::Admission::<u32>::new();
+        assert_eq!(gate.exclusive(ADM_A, &1, adm_ended(0)), None);
+        assert_eq!(gate.compute(ADM_B, &2, adm_ended(0)), Some(1));
+        // The compute command was cancelled while it waited.
+        assert_eq!(gate.exclusive(ADM_A, &3, adm_ended(1 << 2)), None);
+        // Both traversal commands ended: ADM_B's next compute command goes on, nothing is left.
+        assert_eq!(
+            gate.compute(ADM_B, &5, adm_ended(1 << 1 | 1 << 2 | 1 << 3)),
+            None
+        );
+        assert!(!gate.busy());
+    }
+
+    #[test]
+    fn test_admission_a_waiting_compute_command_and_a_refused_client_both_get_their_turn() {
+        let mut gate = admission::Admission::<u32>::new();
+        assert_eq!(gate.exclusive(ADM_A, &1, adm_ended(0)), None);
+        // ADM_B's traversal command is first in line, ADM_C's compute command waited.
+        assert_eq!(gate.exclusive(ADM_B, &2, adm_ended(0)), Some(1));
+        assert_eq!(gate.compute(ADM_C, &3, adm_ended(0)), Some(1));
+        // ADM_A's next command is behind ADM_C's compute command.
+        assert_eq!(gate.exclusive(ADM_A, &4, adm_ended(0)), Some(3));
+        // ADM_A's first command ended. ADM_C's compute command runs; both traversal clients wait for it.
+        let first = 1 << 1;
+        assert_eq!(gate.compute(ADM_C, &3, adm_ended(first)), None);
+        assert_eq!(gate.exclusive(ADM_B, &2, adm_ended(first)), Some(3));
+        assert_eq!(gate.exclusive(ADM_A, &4, adm_ended(first)), Some(3));
+        // It ended: ADM_B, first in line, is admitted; ADM_A is behind ADM_B's command.
+        let compute = first | 1 << 3;
+        assert_eq!(gate.exclusive(ADM_A, &4, adm_ended(compute)), Some(2));
+        assert_eq!(gate.exclusive(ADM_B, &2, adm_ended(compute)), None);
+        assert_eq!(gate.exclusive(ADM_A, &4, adm_ended(compute)), Some(2));
+        // ADM_B's command ended: ADM_A is admitted, and nothing else is left.
+        assert_eq!(gate.exclusive(ADM_A, &4, adm_ended(compute | 1 << 2)), None);
+        assert_eq!(
+            gate.compute(ADM_C, &5, adm_ended(compute | 1 << 2 | 1 << 4)),
+            None
+        );
+        assert!(!gate.busy());
+    }
+
+    #[test]
+    fn test_admission_everything_ended_leaves_nothing_behind() {
+        let mut gate = admission::Admission::<u32>::new();
+        assert_eq!(gate.exclusive(ADM_A, &1, adm_ended(0)), None);
+        assert_eq!(gate.exclusive(ADM_B, &2, adm_ended(0)), Some(1));
+        assert_eq!(gate.compute(ADM_C, &3, adm_ended(0)), Some(1));
+        assert_eq!(gate.compute(ADM_C, &3, adm_ended(0b1110)), None);
+        assert!(!gate.busy());
+    }
+
+    /// An admitted job ends when its fence signals, or at once if it is never committed.
+    #[test]
+    fn test_admission_job_ends_with_its_command() {
+        let slot = kernel::sync::Arc::pin_init(
+            fence::StampSlot::new(3, core::ptr::null_mut()),
+            GFP_KERNEL,
+        )
+        .unwrap();
+        let dropped = admission::Job::new().unwrap();
+        drop(admission::Ticket::new(dropped.clone()));
+        assert!(dropped.ended());
+        assert!(dropped.wait(1).is_ok());
+
+        let job = admission::Job::new().unwrap();
+        let ticket = admission::Ticket::new(job.clone());
+        assert!(!job.ended());
+        assert_eq!(job.wait(1).err(), Some(ETIMEDOUT));
+        let (fence, stamp) = slot.push(false).unwrap();
+        ticket.commit(&fence);
+        assert!(!job.ended());
+        assert_eq!(slot.retire_hardirq(stamp, 1), 1);
+        assert!(job.ended());
+        assert!(job.wait(1).is_ok());
+        assert!(job != dropped && job == job.clone());
     }
 
     /// Each tier takes the render and compute flags stock's does (g16/command.rs:550-592 and
