@@ -1201,9 +1201,10 @@ void dcp_hdcp_link_changed(struct apple_dcp *dcp)
 	mutex_lock(&h->lock);
 	h->gen++;
 	action = dcp_hdcp_link_event(&h->link, h->gen, jiffies);
+	/* A session held with nothing running ends too: DCP waits for that. */
+	if (action == DCP_HDCP_TEARDOWN || READ_ONCE(h->dev_begun))
+		dcp_hdcp_apply(h, DCP_HDCP_TEARDOWN);
 	mutex_unlock(&h->lock);
-	if (action == DCP_HDCP_TEARDOWN)
-		dcp_hdcp_apply(h, action);
 	dcp_hdcp_sync(h);
 }
 

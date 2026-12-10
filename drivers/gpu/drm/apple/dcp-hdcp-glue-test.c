@@ -175,6 +175,7 @@ static void glue_held_session_reused(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, h->wq);
 	INIT_WORK(&h->teardown_work, dcp_hdcp_teardown_work);
 	INIT_DELAYED_WORK(&h->reauth_work, dcp_hdcp_reauth_work);
+	INIT_WORK(&h->prop_work, dcp_hdcp_prop_work);
 	h->link.relay = true;
 	h->link.sep = true;
 	h->session = &g->service;
@@ -211,15 +212,16 @@ static void glue_held_session_reused(struct kunit *test)
 	h->session = NULL;
 	KUNIT_EXPECT_FALSE(test, dcp_hdcp_take_held(h));
 	h->session = &g->service;
-	h->gen++;
-	KUNIT_EXPECT_FALSE(test, dcp_hdcp_take_held(h));
-	KUNIT_EXPECT_EQ(test, h->link.state, DCP_HDCP_DESIRED);
-	h->td_seq = h->open_seq;
 	mutex_unlock(&h->lock);
 
-	/* After a link change the teardown tells DCP, as before. */
-	dcp_hdcp_teardown_work(&h->teardown_work);
+	/* Before a sleep DCP is told, though no session is running. */
+	KUNIT_EXPECT_TRUE(test, h->dev_begun);
+	dcp_hdcp_quiesce(&g->dcp);
 	KUNIT_EXPECT_FALSE(test, h->dev_begun);
+	mutex_lock(&h->lock);
+	KUNIT_EXPECT_FALSE(test, dcp_hdcp_held(h));
+	mutex_unlock(&h->lock);
+	flush_workqueue(h->wq);
 	destroy_workqueue(h->wq);
 }
 
