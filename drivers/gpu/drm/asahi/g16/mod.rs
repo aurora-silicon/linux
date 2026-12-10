@@ -468,6 +468,24 @@ impl Shared {
         f().map(Some)
     }
 
+    /// Runs `f` under `self.state` if the device is healthy and no render slot was ever
+    /// quarantined. The lock keeps every publication out until `f` is done.
+    pub(crate) fn with_unharmed_firmware<T>(
+        &self,
+        f: impl FnOnce(&mut Firmware) -> T,
+    ) -> Option<T> {
+        let mut state = self.state.lock();
+        let fw = state.as_deref_mut()?;
+        if self.crashed.load(Ordering::Acquire)
+            || fw.recovery.failed().is_some()
+            || fw.slots.quarantined_render_mask() != 0
+            || fw.pools.quarantined_mask() != 0
+        {
+            return None;
+        }
+        Some(f(fw))
+    }
+
     /// Arms the idle UMA shrink delayed work item on `system_dfl` after `delay_ms` ms
     /// (no-op if already pending, keeping the earlier expiry).
     pub(crate) fn arm_uma_shrink(self: &Arc<Self>, delay_ms: u32) {
@@ -485,8 +503,9 @@ impl Shared {
 
     /// Runs on `system_dfl` outside `self.state`: shrinks the base UMA pools of every open VM
     /// that has been render-idle for at least `IDLE_SHRINK_MS` (5 s) and whose descriptors firmware
-    /// can't reach. Re-arms only for VMs still counting those 5 s down; later GPU work re-arms it
-    /// for the rest, so an idle GPU runs it at most once more.
+    /// can't reach, and releases its demand-grown render memory. Re-arms only for VMs still
+    /// counting those 5 s down; later GPU work re-arms it for the rest, so an idle GPU runs it at
+    /// most once more.
     #[inline(never)]
     fn run_uma_shrink(self: Arc<Self>) {
         let shrink_ms = pools::uma_shrink::IDLE_SHRINK_MS;

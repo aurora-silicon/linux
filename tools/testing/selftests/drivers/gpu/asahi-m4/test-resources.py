@@ -3665,6 +3665,156 @@ pub mod g16 {
         assert!(sync::Arc::strong_count(&vq) > 1, "quarantined leases stay retained");
     }
 
+    // An idle VM that stays open gives a pass slot tier back once every slot of it is displaced.
+    #[test]fn idle_vm_releases_a_pass_tier_only_once_all_its_slots_are_displaced(){
+        use g16::resources::{ComputeArena, EXT_RENDER_TIERS};
+        use g16::slots::PassSlot;
+        let mut s = Slots::new().unwrap();
+        let mut o = Objects::new();
+        let geo = g16::encode::Geometry { tpc_bytes: 0x1000, tilemap_bytes: 0x2000 };
+        let mut prep = |n: usize| {
+            let mut passes = KVec::new();
+            for k in 0..n {
+                passes.push(PassSlot::new(&mut o, k as u64, 1, &g16::object::test_cmds(k as u64)).unwrap(), 0).unwrap();
+            }
+            let arena = sync::Arc::new(render_arena(passes), 0).unwrap();
+            (ComputeArena { compute: KVec::new(), render: Some(arena.clone()), hw_slots: None, shared_uma: None }, arena)
+        };
+        let hold = |s: &mut Slots, v: &sync::Arc<g16::vm::VmState>, prep: &ComputeArena, k: usize| {
+            s.claim_pass_in(prep, k, Some(v.id), geo.tilemap_bytes).unwrap();
+            let mut c = Claims::new();
+            c.pass[0] = k as u32;
+            c.pass_count = 1;
+            c.pass_mask = 1u64 << k;
+            s.hold_render_pass(k, v, prep).unwrap();
+            c
+        };
+        let (a, b) = (vm(1), vm(2));
+        let (pa, arena_a) = prep(18);
+        let (pb, arena_b) = prep(18);
+        let (t0, t1) = (EXT_RENDER_TIERS[0].0..EXT_RENDER_TIERS[0].1, EXT_RENDER_TIERS[1].0..EXT_RENDER_TIERS[1].1);
+        let run = |s: &mut Slots, v: &sync::Arc<g16::vm::VmState>, p: &ComputeArena, k: usize| {
+            let mut c = hold(s, v, p, k);
+            s.publish(&mut c).unwrap();
+            s.retire(&mut c).unwrap();
+        };
+        // B, then A with its last render in tier 1.
+        run(&mut s, &b, &pb, 3);
+        run(&mut s, &a, &pa, 4);
+        run(&mut s, &a, &pa, 9);
+        run(&mut s, &a, &pa, 10);
+        let held = sync::Arc::strong_count(&arena_a);
+        assert!(!s.release_idle_passes(a.id, t1.clone()), "A's last pass slot is not displaced");
+        assert_eq!(sync::Arc::strong_count(&arena_a), held, "a refused release drops nothing");
+        // A's own wakeup on a base slot displaces it. The render must have retired.
+        let mut c = hold(&mut s, &a, &pa, 0);
+        assert!(!s.release_idle_passes(a.id, 0..2));
+        s.publish(&mut c).unwrap();
+        assert!(!s.release_idle_passes(a.id, 0..2));
+        assert!(!s.release_idle_passes(a.id, t1.clone()));
+        s.retire(&mut c).unwrap();
+        assert!(!s.release_idle_passes(a.id, 0..2));
+        assert!(s.release_idle_passes(a.id, t1.clone()));
+        assert!(s.release_idle_passes(a.id, t0.clone()));
+        assert_eq!(sync::Arc::strong_count(&arena_a), held - 2, "only base slot 0 is leased");
+        // B's lease in the same tier stays, and nothing hands A's old storage out again: the
+        // slot it is on next gets a full scrub.
+        assert_eq!(sync::Arc::strong_count(&arena_b), 3);
+        assert!(s.release_idle_passes(a.id, t1));
+        s.claim_pass_in(&pa, 9, Some(a.id), geo.tilemap_bytes).unwrap();
+        assert!(s.render_needs_full_work(9));
+        // A slot being scrubbed off the lock keeps its tier.
+        s.note_render_retired();
+        let batch = s.stage_and_take_scrubs(true);
+        assert!(s.scrubbing_active());
+        assert!(!s.release_idle_passes(b.id, t0.clone()));
+        drop(batch);
+        assert!(s.release_idle_passes(b.id, t0));
+        assert_eq!(sync::Arc::strong_count(&arena_b), 2);
+    }
+
+    // An idle VM's grown PB heap goes only after the VM rendered with a smaller one.
+    #[test]fn idle_vm_releases_its_grown_pb_heap_only_after_a_smaller_epoch_retired(){
+        use g16::resources::PbOwnerArena;
+        let factory = g16::object::Factory;
+        let budget = g16::budget::Budget::new().unwrap();
+        let mut p = g16::pools::Pools::new(&driver::AsahiDrmDevice(device::Device));
+        let epoch = |v: &sync::Arc<g16::vm::VmState>, k: usize, blocks: u32| {
+            let e = g16::pools::PbEpoch::new(
+                &factory, v, g16::budget::Budget::reserve(&budget, 1).unwrap().take().unwrap(),
+            ).unwrap();
+            e.prepare(k, g16::hw::client::pb_heap(0), blocks).unwrap();
+            e.expose();
+            e
+        };
+        let arena = |r: &sync::Arc<g16::resources::RenderArena>| Some(PbOwnerArena::Base(r.clone()));
+        let heap = || sync::Arc::new(render_arena(KVec::new()), 0).unwrap();
+        let (a, b) = (vm(1), vm(2));
+        let mask = 0b11;
+        let pick = |p: &g16::pools::Pools| p.pick_slot_in_mask_blocks_mode(&a, false, mask, 0, 512, false);
+        let run = |p: &mut g16::pools::Pools, v: &sync::Arc<g16::vm::VmState>, k: usize, blocks: u32,
+                   r: &sync::Arc<g16::resources::RenderArena>, completed: bool| {
+            let e = epoch(v, k, blocks);
+            let bind = p.bind(k, false);
+            p.hold_alloc(k, v, arena(r), None).unwrap();
+            let sq = p.publish_flight(k);
+            p.retire_flight(k, sq, &e, bind, completed).unwrap();
+        };
+        let (big, small, other) = (heap(), heap(), heap());
+        run(&mut p, &a, 0, 2048, &big, true);
+        assert_eq!(pick(&p), Some(0), "a larger epoch would serve a smaller heap's render");
+        assert!(!p.release_idle_heap(&a, 512), "the slot still names the grown heap");
+        assert!(p.reusable(0, &a).is_none(), "A must not reuse the epoch of the grown heap");
+        assert!(!p.can_pipeline_in_mask_blocks_mode(&a, mask, 0, 512, false));
+        assert_eq!(pick(&p), Some(1), "A's next render goes to its other slot");
+        // Another VM displaces the slot, but A's context still has the old manager to write back.
+        run(&mut p, &b, 5, 2048, &other, true);
+        assert!(!p.release_idle_heap(&a, 512));
+        assert_eq!(sync::Arc::strong_count(&big), 2);
+        // A failed render need not have run its InitBM.
+        run(&mut p, &a, 1, 512, &small, false);
+        assert!(!p.release_idle_heap(&a, 512));
+        run(&mut p, &b, 5, 2048, &other, true);
+        // Nor has one in flight.
+        let e = epoch(&a, 1, 512);
+        let bind = p.bind(1, false);
+        p.hold_alloc(1, &a, arena(&small), None).unwrap();
+        let sq = p.publish_flight(1);
+        assert!(!p.release_idle_heap(&a, 512));
+        p.retire_flight(1, sq, &e, bind, true).unwrap();
+        assert_eq!(sync::Arc::strong_count(&big), 2);
+        let bind = p.bind(1, true);
+        p.hold_alloc(1, &a, arena(&small), None).unwrap();
+        let sq = p.publish_flight(1);
+        assert!(!p.release_idle_heap(&a, 512), "A has a render in flight");
+        p.retire_flight(1, sq, &e, bind, true).unwrap();
+        assert!(p.release_idle_heap(&a, 512));
+        assert_eq!(sync::Arc::strong_count(&big), 1, "the lease on the grown heap");
+        // A's current slot and the other VM's grown heap are untouched.
+        assert!(p.reusable(1, &a).is_some());
+        assert_eq!(sync::Arc::strong_count(&small), 2);
+        assert!(p.reusable(5, &b).is_some());
+        assert_eq!(sync::Arc::strong_count(&other), 2);
+        // Growing again works as for a new VM.
+        assert_eq!(p.pick_slot_in_mask_blocks_mode(&a, false, mask, 0, 2048, false), Some(0));
+        run(&mut p, &a, 0, 2048, &big, true);
+        assert!(!p.release_idle_heap(&a, 512));
+
+        // The grown epoch was published last but seen to retire first: it is still the one the
+        // engines, and A's context, ran last, also after another VM displaced it.
+        let (small, big) = (epoch(&a, 1, 512), epoch(&a, 0, 2048));
+        let (bs, bb) = (p.bind(1, false), p.bind(0, false));
+        let (ss, sb) = (p.publish_flight(1), p.publish_flight(0));
+        p.retire_flight(0, sb, &big, bb, true).unwrap();
+        p.retire_flight(1, ss, &small, bs, true).unwrap();
+        assert!(!p.release_idle_heap(&a, 512));
+        run(&mut p, &b, 5, 2048, &other, true);
+        assert!(!p.release_idle_heap(&a, 512));
+        let next = heap();
+        run(&mut p, &a, 1, 512, &next, true);
+        assert!(p.release_idle_heap(&a, 512));
+    }
+
     #[test]fn dual_pipe_closed_compute_vms_pin_only_one_unit_per_pipe(){
         use g16::hw::sizes::COMPUTE_UNITS;
         use g16::resources::{COMPUTE_OWNER_ARENAS, ComputeArena};

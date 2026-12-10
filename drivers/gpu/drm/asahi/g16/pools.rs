@@ -16,6 +16,9 @@ pub(crate) mod lifetime;
 #[path = "pools/uma_shrink.rs"]
 pub(crate) mod uma_shrink;
 
+#[path = "pools/idle_ext.rs"]
+pub(crate) mod idle_ext;
+
 use super::fw::buffer::{self, uma_manager};
 use super::hw::{client, engine, pte, sizes};
 use super::object::{Class, Factory, FwObject, Objects, Request};
@@ -55,6 +58,8 @@ pub(crate) struct UmaShrinkStats {
     pub(crate) max_ns: AtomicU64,
     /// Last observed circular ring free count `(w24 - w20) & 0x3fff`.
     pub(crate) last_free: AtomicU64,
+    /// Bytes of demand-grown pass slots and PB heap released by idle VMs.
+    pub(crate) ext_released: AtomicU64,
 }
 
 impl UmaShrinkStats {
@@ -70,6 +75,7 @@ impl UmaShrinkStats {
             unsafe_skip: AtomicU64::new(0),
             max_ns: AtomicU64::new(0),
             last_free: AtomicU64::new(0),
+            ext_released: AtomicU64::new(0),
         }
     }
 }
@@ -95,7 +101,7 @@ pub(crate) enum UmaUnitShrink {
 pub(crate) fn write_uma_shrink_stats(f: &mut impl fmt::Write) -> fmt::Result {
     writeln!(
         f,
-        "uma_shrink: ms {} built {} shrunk {} detached {} regrown {} readded {} fails {} unsettled {} unsafe_skip {} max_ns {} last_free {}",
+        "uma_shrink: ms {} built {} shrunk {} detached {} regrown {} readded {} fails {} unsettled {} unsafe_skip {} max_ns {} last_free {} ext_released {}",
         uma_shrink::IDLE_SHRINK_MS,
         UMA_SHRINK.built.load(Ordering::Relaxed),
         UMA_SHRINK.shrunk.load(Ordering::Relaxed),
@@ -107,6 +113,7 @@ pub(crate) fn write_uma_shrink_stats(f: &mut impl fmt::Write) -> fmt::Result {
         UMA_SHRINK.unsafe_skip.load(Ordering::Relaxed),
         UMA_SHRINK.max_ns.load(Ordering::Relaxed),
         UMA_SHRINK.last_free.load(Ordering::Relaxed),
+        UMA_SHRINK.ext_released.load(Ordering::Relaxed),
     )
 }
 
@@ -1657,6 +1664,56 @@ impl Pools {
             }
         }
         remaining
+    }
+    /// Lets go of the PB heap of `vm` above its first `base_blocks` blocks, while the VM has no
+    /// render left. From now on its next render starts a fresh epoch instead of reusing one of a
+    /// larger heap.
+    ///
+    /// Returns whether that part of the heap may be unmapped: every epoch that names it was
+    /// displaced from its slot, as [`Self::reclaim_closed`] needs, and is not the last one the
+    /// VM's own context ran ([`Self::vm_last`]), which that context's next InitBM still writes
+    /// back. If not, it is safe once the VM has rendered with a smaller heap.
+    pub(crate) fn release_idle_heap(
+        &mut self,
+        vm: &Arc<super::vm::VmState>,
+        base_blocks: u32,
+    ) -> bool {
+        let grown = |epoch: &Option<Arc<PbEpoch>>| {
+            epoch
+                .as_ref()
+                .is_some_and(|e| Arc::ptr_eq(&e._vm, vm) && e.heap_blocks() > base_blocks)
+        };
+        let of_vm = |lease: &Option<Arc<super::vm::VmState>>| {
+            lease.as_ref().is_some_and(|v| Arc::ptr_eq(v, vm))
+        };
+        let last = self.vm_last.get(vm.slot as usize).and_then(Option::as_ref);
+        // When the VM's last epoch was published. Retirements of different render queue pairs may
+        // be observed out of order, so a grown heap must also have been published before it.
+        let last_seq = (0..sizes::PB_SLOTS)
+            .find(|&k| {
+                last.zip(self.owners[k].as_ref())
+                    .is_some_and(|(last, owner)| Arc::ptr_eq(last, owner))
+            })
+            .map(|k| self.slot_seq[k]);
+        let mut in_use = last.is_none_or(|e| e.heap_blocks() > base_blocks);
+        for k in 0..sizes::PB_SLOTS {
+            in_use |= of_vm(&self.pending_vms[k]) || grown(&self.quarantined_epochs[k]);
+            if grown(&self.owners[k]) {
+                self.keep[k] = false;
+                self.binds[k] = self.binds[k].wrapping_add(1);
+                in_use |= !self.slot_displaced(k)
+                    || last_seq.is_none_or(|seq| seq < self.slot_seq[k]);
+            }
+        }
+        if in_use {
+            return false;
+        }
+        for k in 0..sizes::PB_SLOTS {
+            if of_vm(&self.owner_vms[k]) && self.slot_displaced(k) {
+                self.owner_arenas[k] = None;
+            }
+        }
+        true
     }
     #[allow(dead_code)]
     pub(crate) fn retire_binding(&mut self, k: usize, epoch: &Arc<PbEpoch>) -> Result {
