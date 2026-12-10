@@ -56,7 +56,18 @@
 	};
 	event-log-handler@300700000 {
 		compatible = "apple,t8140-event-log", "apple,soc-event-log";
-		/* ADT /arm-io/event-log-handler banks; firmware/AP access is unqualified. */
+		/* ADT /arm-io/event-log-handler event-logs: <line reg offset> */
+		apple,event-logs = <0 0 0x380b0>,
+				   <0 0 0x76000>,
+				   <1 1 0x3c25c>,
+				   <2 2 0x6c004>,
+				   <3 3 0x78000>,
+				   <4 4 0x3ff0>,
+				   <5 5 0xff0>,
+				   <6 6 0x2a00>,
+				   <7 7 0xff0>,
+				   <8 8 0xa98c4>,
+				   <8 9 0x200>;
 		reg = <0x3 0x00700000 0x0 0xcc000>,
 		      <0x3 0x08280000 0x0 0x80000>,
 		      <0x3 0x00000000 0x0 0x70000>,

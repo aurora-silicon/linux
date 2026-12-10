@@ -111,6 +111,11 @@ struct dcp_iboot {
 	struct drm_crtc crtc;
 	struct drm_encoder encoder;
 	struct drm_connector connector;
+
+	/* Content Protection state for the iBoot connector (dcp-hdcp.c). */
+	bool hdcp_attached;
+	bool hdcp_want;
+	u8 hdcp_type;
 };
 
 static inline struct dcp_iboot *to_dcp_iboot(struct drm_device *drm)
@@ -126,6 +131,7 @@ void t8152_typec_unregister(void);
 /* iomfb_iboot.c */
 int dcp_iboot_probe(struct apple_dcp *dcp);
 void dcp_iboot_remove(struct apple_dcp *dcp);
+int dcp_iboot_wait_audio_dma_idle(struct apple_dcp *dcp);
 int dcp_iboot_wait_hpd(struct dcp_iboot *ib);
 int dcp_iboot_get_modes(struct dcp_iboot *ib);
 

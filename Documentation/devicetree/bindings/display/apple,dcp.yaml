@@ -228,9 +228,10 @@ properties:
     description: |
       Swap slot the kernel reserves for the software camera indicator, a
       kernel-owned overlay on the internal panel that the camera driver shows
-      while it streams, on a best-effort basis: the camera does not depend on
-      it. The slot must not be enabled in apple,iomfb-surfaces. Userspace cannot
-      use the slot. This is a software indicator, not a privacy guarantee.
+      while it streams. A camera whose apple,camera-indicator names this
+      display waits for the overlay before it captures. The slot must not be
+      enabled in apple,iomfb-surfaces. Userspace cannot use the slot. This is a
+      software indicator, not a privacy guarantee.
 
   apple,power-lut-data-x:
     $ref: /schemas/types.yaml#/definitions/uint8-array
@@ -425,6 +426,19 @@ properties:
     $ref: /schemas/types.yaml#/definitions/uint32
     description: Display coprocessor index on multi-DCP systems.
 
+  apple,hdcp-channels:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 1
+    maxItems: 2
+    items:
+      maximum: 0x10e
+    description:
+      The Secure Enclave's HDCP interface channels assigned to this display
+      coprocessor, as the Apple Device Tree gives them. The first is the HDCP
+      2.2 transmitter channel of its external output. On multi-die SoCs bits 8
+      and up hold the die number. Absent when the coprocessor has no HDCP
+      transmitter.
+
   apple,sleep-host-stop:
     type: boolean
     description:
@@ -461,6 +475,28 @@ properties:
   apple,notch-height:
     $ref: /schemas/types.yaml#/definitions/uint32
     description: Height in pixels reserved for the display notch.
+
+  apple,panel-camera-above-active-area:
+    type: boolean
+    description:
+      The built-in camera opening is in the bezel above the active panel
+      area, which has no cutout.
+
+  apple,panel-cutout:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description:
+      Native panel geometry and the outline of the camera housing, in pixels
+      measured from the upper left of the full panel. A housing attached to
+      the top edge has y and top radius set to zero.
+    items:
+      - description: Native panel width
+      - description: Native panel height including the notch rows
+      - description: Cutout left edge
+      - description: Cutout top edge
+      - description: Cutout width
+      - description: Cutout height
+      - description: Radius of the top corners
+      - description: Radius of the bottom corners
 
   apple,pmc-interface:
     $ref: /schemas/types.yaml#/definitions/phandle

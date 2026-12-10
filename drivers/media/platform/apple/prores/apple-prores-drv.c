@@ -1010,6 +1010,11 @@ struct apr_variant {
 	/* Optional per-machine APRI file that replaces the built-in rows. */
 	const char *firmware_name;
 	const struct apri_layout *apri;
+	/*
+	 * The same compatible's engine without the SCODEC windows, used for a
+	 * node whose reg-names lack one of this variant's windows.
+	 */
+	const struct apr_variant *standalone;
 };
 
 /*
@@ -1343,6 +1348,25 @@ static const struct apr_variant apr_t6000 = {
 	.desc_bytes = APR_ENCODE_DESC_BYTES,
 };
 
+/*
+ * T6041 apr1, outside the SCODEC block: core and wrapper windows only, its
+ * own wrapper rows and no built-in rows, so it runs only with its file.
+ */
+static const struct apr_variant apr_t6041_standalone = {
+	.build_desc = apr_build_desc,
+	.stats = {
+		{ APR_REG_STATS0_LO, APR_REG_STATS0_HI, APR_REG_STATS0_SIZE },
+		{ APR_REG_STATS1_LO, APR_REG_STATS1_HI, APR_REG_STATS1_SIZE },
+	},
+	.reg_names = { "core", "wrapper" },
+	.num_regs = 2,
+	.num_irqs = 1,
+	.ring_bytes = APR_RING_BYTES,
+	.desc_bytes = APR_DESC_BYTES,
+	.firmware_name = APRI_T6041_STANDALONE_FIRMWARE_NAME,
+	.apri = &apri_t6041_standalone,
+};
+
 static const struct apr_variant apr_t6041 = {
 	.build_desc = apr_build_desc,
 	.stats = {
@@ -1362,6 +1386,44 @@ static const struct apr_variant apr_t6041 = {
 	.desc_bytes = APR_DESC_BYTES,
 	.firmware_name = APRI_T6041_FIRMWARE_NAME,
 	.apri = &apri_t6041,
+	.standalone = &apr_t6041_standalone,
+};
+
+/* T6031 and T6032 apr1 (and T6032 apr3): the engine outside the SCODEC block. */
+static const struct apr_variant apr_t6031_standalone = {
+	.build_desc = apr_build_desc_v0,
+	.stats = {
+		{ APR_REG_STATS0_LO, APR_REG_STATS0_HI, APR_REG_STATS0_SIZE },
+		{ APR_REG_STATS1_LO, APR_REG_STATS1_HI, APR_REG_STATS1_SIZE },
+	},
+	.reg_names = { "core", "wrapper" },
+	.num_regs = 2,
+	.num_irqs = 1,
+	.ring_bytes = APR_RING_BYTES,
+	.desc_bytes = APR_DESC_BYTES,
+	.firmware_name = APRI_T6031_STANDALONE_FIRMWARE_NAME,
+	.apri = &apri_t6031_standalone,
+};
+
+/*
+ * T6031 and T6032 (M3 Max, M3 Ultra): the SCODEC ProRes engine of T6030's
+ * generation, with the core, wrapper and aux windows and one interrupt. No
+ * built-in rows: the per-machine file carries all three blocks.
+ */
+static const struct apr_variant apr_t6031 = {
+	.build_desc = apr_build_desc_v0,
+	.stats = {
+		{ APR_REG_STATS0_LO, APR_REG_STATS0_HI, APR_REG_STATS0_SIZE },
+		{ APR_REG_STATS1_LO, APR_REG_STATS1_HI, APR_REG_STATS1_SIZE },
+	},
+	.reg_names = { "core", "wrapper", "aux" },
+	.num_regs = 3,
+	.num_irqs = 1,
+	.ring_bytes = APR_RING_BYTES,
+	.desc_bytes = APR_DESC_BYTES,
+	.firmware_name = APRI_T6031_FIRMWARE_NAME,
+	.apri = &apri_t6031,
+	.standalone = &apr_t6031_standalone,
 };
 
 /* T6041's engine and windows, with T8132's own wrapper table; no built-in rows. */
@@ -1426,6 +1488,22 @@ static const struct apr_variant apr_t8142 = {
 	.desc_bytes = APR_DESC_BYTES,
 	.firmware_name = APRI_T8142_FIRMWARE_NAME,
 	.apri = &apri_t8142,
+};
+
+/* T8142's engine and windows, with 0 EL1 wrapper rows; no built-in rows. */
+static const struct apr_variant apr_t8152 = {
+	.build_desc = apr_build_desc,
+	.stats = {
+		{ APR_REG_STATS0_LO, APR_REG_STATS0_HI, APR_REG_STATS0_SIZE },
+		{ APR_REG_STATS1_LO, APR_REG_STATS1_HI, APR_REG_STATS1_SIZE },
+	},
+	.reg_names = { "core", "wrapper", "aux", "ctrl" },
+	.num_regs = 4,
+	.num_irqs = 1,
+	.ring_bytes = APR_RING_BYTES,
+	.desc_bytes = APR_DESC_BYTES,
+	.firmware_name = APRI_T8152_FIRMWARE_NAME,
+	.apri = &apri_t8152,
 };
 
 struct apr_ctx;
@@ -3497,6 +3575,17 @@ static int apr_select_tunables(struct apr_dev *apr)
 	return 0;
 }
 
+static bool apr_has_windows(struct device *dev, const struct apr_variant *v)
+{
+	unsigned int i;
+
+	for (i = 0; i < v->num_regs; i++)
+		if (of_property_match_string(dev->of_node, "reg-names",
+					     v->reg_names[i]) < 0)
+			return false;
+	return true;
+}
+
 static int apr_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -3513,6 +3602,22 @@ static int apr_probe(struct platform_device *pdev)
 	apr->variant = of_device_get_match_data(dev);
 	if (!apr->variant)
 		return -ENODEV;
+	/*
+	 * One compatible can name engines with fewer windows than its variant
+	 * drives: T6031, T6032 and T6041 also have a ProRes engine outside the
+	 * SCODEC block, without its windows. Such an engine takes the
+	 * variant's standalone description, or is left alone without one.
+	 */
+	if (!apr_has_windows(dev, apr->variant) && apr->variant->standalone)
+		apr->variant = apr->variant->standalone;
+	for (i = 0; i < apr->variant->num_regs; i++) {
+		if (of_property_match_string(dev->of_node, "reg-names",
+					     apr->variant->reg_names[i]) < 0) {
+			dev_info(dev, "no \"%s\" window, engine not used\n",
+				 apr->variant->reg_names[i]);
+			return -ENODEV;
+		}
+	}
 	ret = apr_select_tunables(apr);
 	if (ret)
 		return ret;
@@ -3741,6 +3846,8 @@ EXPORT_SYMBOL_IF_KUNIT(apr_kunit_get_watchdog_state);
 static const struct of_device_id apr_of_match[] = {
 	{ .compatible = "apple,t6000-prores", .data = &apr_t6000 },
 	{ .compatible = "apple,t6030-prores", .data = &apr_t8122 },
+	{ .compatible = "apple,t6031-prores", .data = &apr_t6031 },
+	{ .compatible = "apple,t6032-prores", .data = &apr_t6031 },
 	{ .compatible = "apple,t6041-prores", .data = &apr_t6041 },
 	{ .compatible = "apple,t6050-prores", .data = &apr_t6050 },
 	{ .compatible = "apple,t8112-prores", .data = &apr_t8112 },
@@ -3748,6 +3855,7 @@ static const struct of_device_id apr_of_match[] = {
 	{ .compatible = "apple,t8132-prores", .data = &apr_t8132 },
 	{ .compatible = "apple,t8140-prores", .data = &apr_t8140 },
 	{ .compatible = "apple,t8142-prores", .data = &apr_t8142 },
+	{ .compatible = "apple,t8152-prores", .data = &apr_t8152 },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, apr_of_match);
@@ -3765,7 +3873,11 @@ module_platform_driver(apr_driver);
 
 MODULE_DESCRIPTION("Apple ProRes codec");
 MODULE_LICENSE("GPL");
+MODULE_FIRMWARE(APRI_T6031_FIRMWARE_NAME);
+MODULE_FIRMWARE(APRI_T6031_STANDALONE_FIRMWARE_NAME);
 MODULE_FIRMWARE(APRI_T6041_FIRMWARE_NAME);
+MODULE_FIRMWARE(APRI_T6041_STANDALONE_FIRMWARE_NAME);
 MODULE_FIRMWARE(APRI_T6050_FIRMWARE_NAME);
 MODULE_FIRMWARE(APRI_T8132_FIRMWARE_NAME);
 MODULE_FIRMWARE(APRI_T8142_FIRMWARE_NAME);
+MODULE_FIRMWARE(APRI_T8152_FIRMWARE_NAME);

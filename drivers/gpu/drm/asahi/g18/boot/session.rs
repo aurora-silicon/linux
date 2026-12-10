@@ -191,6 +191,7 @@ pub(crate) fn start_drm(pdev:&platform::Device<Core<'_>>,probe:T8152Probe)
     owner.work(|session| {
         session.run()?;
         session.init_application_job()?;
+        session.set_idle_power_off(true)?;
         Ok(())
     }).map_err(|failure| match failure {
         Failure::Fatal(error) => error,

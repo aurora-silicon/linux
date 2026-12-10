@@ -108,6 +108,11 @@ pub(crate) struct Config {
     /// Whether this chip/firmware combination accepts DRM_ASAHI_RENDER_FEW_PRIMITIVES
     /// (`isp_control |= 1`) without hanging. Reported as DRM_ASAHI_FEATURE_FEW_PRIMITIVES.
     pub(crate) supports_few_primitives: bool,
+    /// The most mesh workgroups the GPU was measured to run at once, reported to userspace
+    /// (`max_mesh_workgroups`); 0 where nobody has measured it.
+    pub(crate) max_mesh_workgroups: u32,
+    /// Statistics-ring protocol decoded beyond utilisation (`agx_stats` / `gpu_freq`).
+    pub(crate) telemetry_protocol: crate::g17::telemetry::Protocol,
 }
 
 /// SRAM in the "sgx" window that a stop in `.prepare` saves with the firmware running and the
@@ -288,6 +293,12 @@ pub(crate) mod t8132 {
         // macOS 26B123 programs 48 KiB tiles (MSAA4, 32x16 utiles) on this GPU.
         max_tile_buffer: super::sizes::TILE_BUFFER_48K,
         supports_few_primitives: true,
+        // Measured on a 10-core M4 (J773g, G16G B0, firmware 26B123): Vulkan mesh draws of
+        // 1000..8192 workgroups (plus 64x64 task+mesh fanout) counting themselves in and out
+        // with atomics never exceeded 128 concurrent workgroups across 1..256 invocations and
+        // 0..28 KiB of shared memory.
+        max_mesh_workgroups: 128,
+        telemetry_protocol: crate::g17::telemetry::Protocol::PSTATE_8MS,
     };
 
     /// What iBoot writes into the 25G83 build b000 TEXT it loads, in TEXT order:
@@ -473,6 +484,14 @@ pub(crate) mod t6030 {
         max_tile_buffer: super::sizes::TILE_BUFFER_48K,
         // Verified on J516s (T6030 / G15S B1): DRM_ASAHI_RENDER_FEW_PRIMITIVES runs clean.
         supports_few_primitives: true,
+        // Measured on an 18-core M3 Pro (J516s, G15S B1, firmware 26B123): across 49 mesh-draw
+        // configurations (1000-8192 workgroups, 1-128 invocations, 0-28 KiB shared memory, and
+        // zero-output / 4096-iter spin draws) whose workgroups count themselves in and out with
+        // atomics, at most 128 ran at once (32 at 16 KiB shared, 16 at 28 KiB shared).
+        max_mesh_workgroups: 128,
+        // Qualified on J516s (T6030 / G15S B1, firmware 26B123): 8 ms cadence
+        // (tags 0x13/0x19/0x1b, 9-row firmware DVFS table S0..S8 up to 1380 MHz).
+        telemetry_protocol: crate::g17::telemetry::Protocol::PSTATE_8MS,
     };
 
     const LAYOUT: FwLayout = FwLayout {
@@ -489,9 +508,12 @@ pub(crate) mod t6030 {
             spans: &[(0, 0, 0x14000), (0x18000, 0x14000, 0xc000)],
             pointer: 0x12068,
         },
-        // Offset on the PPL handoff page where the G15S 26B123 firmware records
-        // whether the GPU is powered during idle power-gating.
-        powered: Some(0x638),
+        // G15S 26B123 uses handoff +0x638 only for the PPL UAT root[2] unmap/remap
+        // hypercall (0 = mapped/awake, 1 = unmapped), not idle power-gating.
+        // Hold the GPU powered while awake so register and telemetry reads stay
+        // safe without a handoff powered bit until G15S idle gating is qualified.
+        powered: None,
+        idle_power_off: false,
         ..FW_26B123
     };
 
@@ -610,6 +632,8 @@ pub(crate) mod t6031 {
         cross_engine_hold: true,
         max_tile_buffer: super::sizes::TILE_BUFFER_32K,
         supports_few_primitives: false,
+        max_mesh_workgroups: 0,
+        telemetry_protocol: crate::g17::telemetry::Protocol::NONE,
     };
 
     /// Only what identifies the handoff and the image: the rest of a start is not known.
@@ -626,6 +650,7 @@ pub(crate) mod t6031 {
             pointer: 0,
         },
         powered: None,
+        idle_power_off: false,
         // Not taken over from the T6030's 26B123 values: the first two differ between T6030 and
         // T6031 on 14.x (`g15::board::record`, `g15::hw::t6031`), the third was never compared.
         unmeasured: &[
@@ -764,6 +789,10 @@ pub(crate) mod t8122 {
         cross_engine_hold: true,
         max_tile_buffer: super::sizes::TILE_BUFFER_32K,
         supports_few_primitives: false,
+        // Measured on the J613 (10-core G15G C0, 26B123): Vulkan VK_EXT_mesh_shader
+        // atomic concurrency sweep across 52 configurations (260 draws) plateaus at 128.
+        max_mesh_workgroups: 128,
+        telemetry_protocol: crate::g17::telemetry::Protocol::NONE,
     };
 
     /// 26B123 G15G: __TEXT 0x64000 as on G16G, __DATA 0xb4000 and the 0x8000 __DATA_SHARED_RO
@@ -776,8 +805,10 @@ pub(crate) mod t8122 {
         // The G15 family's 26B123 protocol: the J615 firmware installs root[1] at root + 3
         // pages with 0x403 attributes, the G15S convention, not G16G's.
         abi: super::FwAbi::V26B123G15S,
-        // Not known for this firmware; the host keeps reading GPU registers while it runs, as
-        // the m3 runtime does.
+        // T8122 26B123 has no PPL handoff powered byte (the 16 KiB uat-handoff page is
+        // static across idle/active transitions); firmware-managed idle power-off is
+        // enabled via `idle_power_off: true` (inherited from `FW_26B123`) and guarded by
+        // the always-on Fender pstate word.
         powered: None,
         ..FW_26B123
     };
@@ -997,9 +1028,12 @@ pub(crate) struct FwLayout {
     /// How the host starts this firmware.
     pub(crate) start: Start,
     /// Where on the PPL handoff page the firmware records whether the GPU is powered, for a
-    /// firmware that powers it down while idle; `None` for one that keeps it powered while it
-    /// runs. While that byte is 0 the host reads no GPU register.
+    /// firmware that powers it down while idle; `None` when the firmware does not publish a
+    /// handoff powered byte. While that byte is 0 the host reads no GPU register.
     pub(crate) powered: Option<usize>,
+    /// Whether the boot power policy allows the firmware to power the GPU down while idle
+    /// (`GLOBALS_IDLE_POWER_OFF` + `DevCtl::idle_power_off(true)` + PMGR auto-PM).
+    pub(crate) idle_power_off: bool,
     /// What else a start of this firmware needs that is not measured yet, which refuses it.
     pub(crate) unmeasured: &'static [&'static str],
 }
@@ -1082,6 +1116,7 @@ pub(crate) const FW_25G83: FwLayout = FwLayout {
     start: Start::Wake25G83,
     // The GPU stays powered from START until the firmware stops.
     powered: None,
+    idle_power_off: false,
     unmeasured: &[],
 };
 
@@ -1122,6 +1157,7 @@ pub(crate) const FW_26B123: FwLayout = FwLayout {
     // the next work, under the PPL handoff lock, and sets this byte to 1 after each power-up
     // and to 0 after each power-down.
     powered: Some(0x648),
+    idle_power_off: true,
     unmeasured: &[],
 };
 

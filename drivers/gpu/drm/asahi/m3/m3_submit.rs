@@ -11,7 +11,7 @@ use core::{cell::RefCell, sync::atomic::{AtomicBool, AtomicU8, Ordering}};
 pub(crate) struct Completion;
 #[vtable]
 impl FenceOps for Completion {
-    fn get_driver_name<'a>(self:&'a FenceObject<Self>)->&'a CStr {c_str!("asahi")}
+    fn get_driver_name<'a>(self:&'a FenceObject<Self>)->&'a CStr {c_str!("aurora")}
     fn get_timeline_name<'a>(self:&'a FenceObject<Self>)->&'a CStr {c_str!("m3-native")}
 }
 pub(crate) struct Destination {
@@ -400,7 +400,7 @@ impl Queue {
         let priority=match priority {3=>sched::Priority::Low,2=>sched::Priority::Normal,
             1=>sched::Priority::High,0=>sched::Priority::Kernel,_=>return Err(EINVAL)};
         Ok(Self {entity:sched::Entity::new(&scheduler,priority)?,_scheduler:scheduler,
-            shared:Sink::M3(shared),vm,usc,fences:FenceContexts::new(1,c_str!("asahi_m3_queue"),kernel::static_lock_class!())?,
+            shared:Sink::M3(shared),vm,usc,fences:FenceContexts::new(1,c_str!("aurora_m3_queue"),kernel::static_lock_class!())?,
             early_tiling,fragment_barriers:false,wide_visibility,zls_compression_all_layouts:false,samplers_and_helpers:false,urgency,preempt_alloc:None,
             #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
             render_queue: None})
@@ -415,7 +415,7 @@ impl Queue {
         let priority=match priority {3=>sched::Priority::Low,2=>sched::Priority::Normal,
             1=>sched::Priority::High,0=>sched::Priority::Kernel,_=>return Err(EINVAL)};
         Ok(Self {entity:sched::Entity::new(&scheduler,priority)?,_scheduler:scheduler,
-            shared:Sink::G14V27_2(runtime),vm,usc,fences:FenceContexts::new(1,c_str!("asahi_g14_queue"),kernel::static_lock_class!())?,
+            shared:Sink::G14V27_2(runtime),vm,usc,fences:FenceContexts::new(1,c_str!("aurora_g14_queue"),kernel::static_lock_class!())?,
             early_tiling:false,fragment_barriers:true,wide_visibility:false,
             // The G14 render command carries the depth and stencil load, store and partial
             // compression words in every layout (g14_v27_2_render.rs).

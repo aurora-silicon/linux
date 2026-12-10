@@ -136,13 +136,28 @@ impl Queue {
     fn holds_only_owed_stamp(&self) -> bool {
         self.released && self.active.len != 0 && self.active.iter().all(|active| active.stamps_owed)
     }
-    /// Commands of this queue may still run: it is in flight (`Queue::in_flight`), and not only
-    /// with its closed owner's commands that all retired on their completion records and wait
-    /// for stamps that no later command brings (`holds_only_owed_stamp`). Such a queue stays in
-    /// flight until its own context is killed. An open owner's queue counts as long as it holds
-    /// a command.
+    /// The firmware holds commands of this queue it has not been seen to finish: a published
+    /// command still retained (`active`), or a configuration it has not consumed. Unlike
+    /// `Queue::in_flight`, also while the queue is quarantined: on 25G83 the host cannot take
+    /// published work back, so the queues of a VM that a restart failed keep their commands in
+    /// the firmware, which runs and re-walks them when it resumes.
+    fn firmware_published(&self) -> bool {
+        self.active.len != 0 || self.configuration.is_some()
+    }
+    /// Commands of this queue may still run, for a kill of another context
+    /// (`foreign_compute_running`): the firmware holds some (`firmware_published`), quarantined
+    /// or not, and not only its closed owner's commands that all retired on their completion
+    /// records and wait for stamps that no later command brings (`holds_only_owed_stamp`). Such a
+    /// queue stays held until its own context is killed. An open owner's queue counts as long as
+    /// it holds a command.
+    ///
+    /// A quarantined queue counts: right after a restart, the restart has quarantined every VM it
+    /// failed while the firmware resumes their work, and a kill published then went out beside
+    /// it unseen. On m4.197 and m4.201 every kill left 0.06-3 ms after a restart's resumption,
+    /// none counted as beside, and two were followed by a firmware crash in agx_scheduler 1.7 and
+    /// 24 ms later. Such a kill now waits for that work like any other (`kill_beside`).
     pub(crate) fn running_commands(&self) -> bool {
-        self.in_flight() && !self.holds_only_owed_stamp()
+        self.firmware_published() && !self.holds_only_owed_stamp()
     }
     /// M5: the watchdog failed this queue's command, and nothing has killed it yet. Its
     /// commands may never retire on their own (a dispatch that does not terminate), so a kill

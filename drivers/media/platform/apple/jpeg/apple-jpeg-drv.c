@@ -1653,9 +1653,9 @@ static const struct of_device_id aj_of_match[] = {
 	{ .compatible = "apple,t8103-jpeg", .data = &apple_jpeg_t6000 },
 	{ .compatible = "apple,t6000-jpeg", .data = &apple_jpeg_t6000 },
 	{ .compatible = "apple,t8112-jpeg", .data = &apple_jpeg_t8112 },
-	{ .compatible = "apple,t6020-jpeg", .data = &apple_jpeg_t8112 },
-	{ .compatible = "apple,t6021-jpeg", .data = &apple_jpeg_t8112 },
-	{ .compatible = "apple,t6022-jpeg", .data = &apple_jpeg_t8112 },
+	{ .compatible = "apple,t6020-jpeg", .data = &apple_jpeg_t6020 },
+	{ .compatible = "apple,t6021-jpeg", .data = &apple_jpeg_t6020 },
+	{ .compatible = "apple,t6022-jpeg", .data = &apple_jpeg_t6020 },
 	{ .compatible = "apple,t8122-jpeg", .data = &apple_jpeg_t8122 },
 	{ .compatible = "apple,t6030-jpeg", .data = &apple_jpeg_t8122 },
 	{ .compatible = "apple,t6031-jpeg", .data = &apple_jpeg_t8122 },
@@ -1666,6 +1666,7 @@ static const struct of_device_id aj_of_match[] = {
 	/* T6050's revision, reset image and job programming (traced on a J815). */
 	{ .compatible = "apple,t8142-jpeg", .data = &apple_jpeg_t6050 },
 	{ .compatible = "apple,t8140-jpeg", .data = &apple_jpeg_t8140 },
+	{ .compatible = "apple,t8152-jpeg", .data = &apple_jpeg_t8152 },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, aj_of_match);

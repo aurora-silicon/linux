@@ -111,6 +111,7 @@ use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 struct Error(i32);
 const EIO: Error = Error(-5);
 const ENOMEM: Error = Error(-12);
+const ENOSPC: Error = Error(-28);
 const ECANCELED: Error = Error(-125);
 const GFP_KERNEL: u32 = 0;
 type Result<T = ()> = std::result::Result<T, Error>;
@@ -327,7 +328,7 @@ fn concurrent_completers_preserve_strict_fifo_signal_order() {
 }
 
 mod cumulative_syncs_test {
-    use super::{Error, Result, EIO, ENOMEM};
+    use super::{Error, Result, EIO, ENOMEM, ENOSPC};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -553,6 +554,7 @@ typedef uint64_t u64;
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define GFP_KERNEL 0
 #define READ_ONCE(x) (x)
+#define noinline_for_stack __attribute__((noinline))
 
 static inline void smp_rmb(void)
 {

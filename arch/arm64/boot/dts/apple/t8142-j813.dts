@@ -261,6 +261,15 @@
 	apple,sleep-ssps-rules;
 };
 
+/*
+ * The MagSafe 3 port's PD controller (t8142-magsafe.dtsi) follows the system's sleep and
+ * its rules, as on hpm0/hpm1 and on the J815.
+ */
+&hpm5 {
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
+};
+
 &smc_hwmon {
 	#thermal-sensor-cells = <1>;
 };
@@ -1251,3 +1260,5 @@
 };
 
 #include "t8142-j813-usb4.dtsi"
+
+#include "macbook-air-13-camera-cutout.dtsi"

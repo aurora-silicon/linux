@@ -106,10 +106,14 @@ impl RenderIds {
                 Err(_) => {}
             }
         }
-        let claim = state.leases.claim(cell.owner, |_| false).map_err(|error| match error {
-            render_ids::Error::Busy | render_ids::Error::PendingRelease => ENOSPC,
-            render_ids::Error::Overflow => EOVERFLOW,
-            _ => EIO,
+        let claim = state.leases.claim(cell.owner, |_| false).map_err(|error| {
+            let err = match error {
+                render_ids::Error::Busy | render_ids::Error::PendingRelease => ENOSPC,
+                render_ids::Error::Overflow => EOVERFLOW,
+                _ => EIO,
+            };
+
+            err
         })?;
         let index = usize::from(claim.lease.slot - render_ids::FIRST);
         state.cells[index] = Some(cell.clone());
@@ -370,8 +374,15 @@ pub(crate) struct Pages {
     /// The charge of an M5 backing sized by a client's request, released with it. It is the
     /// backing's only count: the backing itself is not counted as kernel memory.
     charge: Option<crate::memacct::Charge>,
+    /// Last field: bumps `LOWER_FREED` only after `backing` has unmapped its lower-VA span.
+    _freed: LowerFreed,
 }
-impl Drop for Pages {
+
+/// Drops after [`Pages::backing`] so [`lower_pressure`] clears only once the
+/// lower-VA span is actually free for another caller to place into.
+struct LowerFreed;
+
+impl Drop for LowerFreed {
     fn drop(&mut self) {
         LOWER_FREED.fetch_add(1, Ordering::AcqRel);
     }
@@ -380,7 +391,7 @@ impl Pages {
     fn new(alloc: &Allocator<'_>, blocks: usize, runs: RunLayout) -> Result<Self> {
         let size = TABLE_SIZE + blocks * FREE_LIST_BLOCK_SIZE;
         let backing = place_lower(size, || {
-            alloc.lower(
+            alloc.lower_pool(
                 size,
                 mmu::UAT_PGSZ as u64,
                 mmu::PROT_GPU_SHARED_RW,
@@ -396,6 +407,7 @@ impl Pages {
             backing,
             layout: PageLayout::Neo { blocks, runs },
             charge: None,
+            _freed: LowerFreed,
         })
     }
     /// Fresh compute backing at the admitted capacity, built off-lock, in the
@@ -445,7 +457,12 @@ impl Pages {
             None => (alloc.lower(size, mmu::UAT_PGSZ as u64,
                 mmu::PROT_GPU_SHARED_RW, CpuMap::WriteCombined)?, None),
         };
-        let mut pages = Self { backing, layout: PageLayout::M5(geometry), charge };
+        let mut pages = Self {
+            backing,
+            layout: PageLayout::M5(geometry),
+            charge,
+            _freed: LowerFreed,
+        };
         pages.populate_m5()?;
         Ok(pages)
     }
@@ -1526,6 +1543,23 @@ impl RenderIds {
         self.used[0].load(Ordering::Acquire).count_ones()
             + (self.used[1].load(Ordering::Acquire) & !(1u64 << 63)).count_ones()
     }
+
+    /// The firmware is stopped and every pair that named a lease is gone.
+    /// Leftover cells re-claim on the next pin; stale pins fail with StaleLease.
+    pub(crate) fn reset_to_probe(&self) {
+        let mut state = self.state.lock();
+        let cells = core::mem::replace(
+            &mut state.cells,
+            [const { None }; render_ids::COUNT],
+        );
+        state.leases = render_ids::State::new();
+        self.used[0].store(0, Ordering::Release);
+        self.used[1].store(1u64 << 63, Ordering::Release);
+        drop(state);
+        drop(cells);
+        self.available.notify();
+    }
+
 }
 
 #[kunit_tests(asahi_g17_render_id_capacity)]
@@ -1649,5 +1683,38 @@ mod capacity_tests {
         assert!(consumed.cancel_prepare().unwrap().is_none());
         assert!(consumed.released());
         assert_eq!(consumed.release_witness(), None);
+    }
+    #[test]
+    fn lower_freed_guard_runs_after_backing_unmap() {
+        struct UnmapProbe {
+            unmapped: Arc<AtomicBool>,
+            freed_at_unmap: Arc<AtomicU64>,
+        }
+        impl Drop for UnmapProbe {
+            fn drop(&mut self) {
+                self.freed_at_unmap.store(LOWER_FREED.load(Ordering::Acquire), Ordering::Release);
+                self.unmapped.store(true, Ordering::Release);
+            }
+        }
+        struct Holder {
+            _backing: UnmapProbe,
+            _freed: LowerFreed,
+        }
+
+        let before = LOWER_FREED.load(Ordering::Acquire);
+        let unmapped = Arc::new(AtomicBool::new(false), GFP_KERNEL).unwrap();
+        let freed_at_unmap = Arc::new(AtomicU64::new(u64::MAX), GFP_KERNEL).unwrap();
+        let holder = Holder {
+            _backing: UnmapProbe {
+                unmapped: unmapped.clone(),
+                freed_at_unmap: freed_at_unmap.clone(),
+            },
+            _freed: LowerFreed,
+        };
+        drop(holder);
+        assert!(unmapped.load(Ordering::Acquire));
+        // Backing unmapped before LOWER_FREED was incremented; guard bumped it strictly after.
+        assert_eq!(freed_at_unmap.load(Ordering::Acquire), before);
+        assert_eq!(LOWER_FREED.load(Ordering::Acquire), before.wrapping_add(1));
     }
 }

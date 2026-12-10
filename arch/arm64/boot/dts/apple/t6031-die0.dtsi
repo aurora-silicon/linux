@@ -373,6 +373,7 @@
 
 		smc_hwmon: hwmon {
 			compatible = "apple,smc-hwmon";
+			#thermal-sensor-cells = <1>;
 		};
 
 		smc_reboot: reboot {

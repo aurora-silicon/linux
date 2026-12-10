@@ -137,6 +137,13 @@ struct apple_epic_service_ops {
 	bool defer_start;
 
 	/*
+	 * A singleton instance its owner still holds open in the firmware,
+	 * which keeps such an instance after announcing its successor until
+	 * the owner closes it: the successor leaves it to the owner, which
+	 * closes and retires it. Called from the receive path.
+	 */
+	bool (*held)(struct apple_epic_service *service);
+	/*
 	 * Optional admission, before OPEN/publication. Must not retain service
 	 * on failure; teardown must accept a failed/partial preparation.
 	 */
@@ -354,6 +361,21 @@ static inline bool afk_service_supersede(struct apple_epic_service *service,
 	}
 	spin_unlock_irqrestore(&service->lock, flags);
 	return superseded;
+}
+
+/* Whether @service, a live instance of @ops, is still held open by its owner. */
+static inline bool afk_service_held(struct apple_epic_service *service,
+				    const struct apple_epic_service_ops *ops)
+{
+	unsigned long flags;
+	bool live;
+
+	if (!ops->singleton || !ops->held)
+		return false;
+	spin_lock_irqsave(&service->lock, flags);
+	live = service->ops == ops && service->enabled && !service->torndown;
+	spin_unlock_irqrestore(&service->lock, flags);
+	return live && ops->held(service);
 }
 
 static inline bool afk_service_matches(struct apple_epic_service *service,
@@ -773,6 +795,8 @@ int afk_receive_message_early(struct apple_dcp_afkep *ep, u64 message);
 int afk_send_epic(struct apple_dcp_afkep *ep, u32 channel, u16 tag,
 		  enum epic_type etype, enum epic_category ecat, u8 stype,
 		  const void *payload, size_t payload_len);
+int afk_service_report(struct apple_epic_service *service, u8 stype,
+		       const void *payload, size_t payload_len);
 int afk_send_command(struct apple_epic_service *service, u8 type,
 		     const void *payload, size_t payload_len, void *output,
 		     size_t output_len, u32 *retcode);
@@ -810,6 +834,9 @@ int afk_service_call_timeout_len(struct apple_epic_service *service, u16 group,
 				 size_t *received);
 bool afk_service_call_ring_unread(struct apple_epic_service *service, u16 group,
 				  u32 command, const void *data, size_t data_len);
+int afk_service_call_nowait(struct apple_epic_service *service, u16 group,
+			    u32 command, const void *data, size_t data_len,
+			    size_t data_pad, size_t output_pad);
 
 /* Strict variants return only firmware-reported bytes; legacy callers unchanged. */
 int afk_send_command_with_reply_len(struct apple_epic_service *service, u8 type,
