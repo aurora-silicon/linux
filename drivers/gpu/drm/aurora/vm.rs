@@ -1836,9 +1836,11 @@ impl Vm {
     }
 
     fn create_classic_compute_pool(fw: &Arc<Firmware>) -> Result<KBox<ClassicComputePool>> {
-        let descriptor_fw = fw.alloc_fw_obj_nosync(PAGE_SIZE, false)?;
-        let counter_fw = fw.alloc_fw_obj_nosync(PAGE_SIZE, false)?;
-        let its_fw = fw.alloc_fw_obj_nosync(PAGE_SIZE, false)?;
+        /* Write-combined, as stock g16 maps the compute UMA page and counter
+         * (g16/slots.rs:309-313, g16/resources.rs:294-296). */
+        let descriptor_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
+        let counter_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
+        let its_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
         fw.sync_and_tlbi_fw();
 
         let uma_slot: u32 = 1;
@@ -1919,7 +1921,8 @@ impl Vm {
         /* Seed this VM's private pool_state (8192 x 4 KiB freelist entries) & page_list (16 x 2 MiB rows) */
         Self::seed_uma_tables(&pool_state, &page_list, C_POOL_GVA)?;
 
-        let aux_fw = fw.alloc_fw_obj_nosync(COMPUTE_AUX_BYTES, true)?;
+        /* Write-combined, as stock g16's per-VM objects (g16/object.rs:695-885). */
+        let aux_fw = fw.alloc_fw_obj_wc_nosync(COMPUTE_AUX_BYTES, true)?;
         fw.sync_and_tlbi_fw();
         aux_fw.clean_all();
 
@@ -2540,14 +2543,18 @@ impl Vm {
         let uma_state = PinnedPages::new(dev, COMPUTE_STATE_BYTES)?;
         let uma_list = PinnedPages::new(dev, COMPUTE_LIST_BYTES)?;
 
-        let uma_aux_fw = fw.alloc_fw_obj_nosync(PAGE_SIZE, true)?;
-        let uma_desc_fw = fw.alloc_fw_obj_nosync(PAGE_SIZE, false)?;
-        let uma_submitted_fw = fw.alloc_fw_obj_nosync(PAGE_SIZE, false)?;
-        let pb_pages_fw = fw.alloc_fw_obj_nosync(0x8000, true)?;
-        let pb_blocks_fw = fw.alloc_fw_obj_nosync(0x8000, false)?;
-        let pb_ring_fw = fw.alloc_fw_obj_nosync(PAGE_SIZE, false)?;
-        let pb_counter_fw = fw.alloc_fw_obj_nosync(PAGE_SIZE, false)?;
-        let pb_mgr_fw = fw.alloc_fw_obj_nosync(PAGE_SIZE, false)?;
+        /* The UMA and PB records are write-combined, as stock g16 maps its render UMA set and PB
+         * records (g16/resources.rs:443-462, 784-823); stock's write-back descriptor, PB manager
+         * records and block lists are written only at setup and handover here, with no
+         * maintenance either way. */
+        let uma_aux_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, true)?;
+        let uma_desc_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
+        let uma_submitted_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
+        let pb_pages_fw = fw.alloc_fw_obj_wc_nosync(0x8000, true)?;
+        let pb_blocks_fw = fw.alloc_fw_obj_wc_nosync(0x8000, false)?;
+        let pb_ring_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
+        let pb_counter_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
+        let pb_mgr_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
 
         let mut slots: KVec<ClassicRenderPassSlot> =
             KVec::with_capacity(CLASSIC_RENDER_SLOTS, GFP_KERNEL)?;
@@ -2577,8 +2584,9 @@ impl Vm {
             } else {
                 fw.map_fw_pages(tpc.range(0, CLASSIC_TPC_BYTES)?, true)?
             };
-            let scene_user_fw = fw.alloc_fw_obj_nosync(0x10000, true)?;
-            let scene_fw = fw.alloc_fw_obj_nosync(0x4000, true)?;
+            /* Write-combined, as stock g16 maps a pass slot's scenes (g16/slots.rs:557-659). */
+            let scene_user_fw = fw.alloc_fw_obj_wc_nosync(0x10000, true)?;
+            let scene_fw = fw.alloc_fw_obj_wc_nosync(0x4000, true)?;
             scene_user_fw.clean_all();
             scene_fw.clean_all();
 
