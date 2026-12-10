@@ -1580,6 +1580,118 @@ mod tests {
     }
 
     #[test]
+    fn test_m5_pool_owner_change_matches_create() {
+        /* An M5 owner change leaves a pool's tables, free-list control and page-pool row as
+         * `create` leaves them, on the M5 Pro's and the M5 Max's geometry, render pair and
+         * compute QID alike, whatever firmware and the previous owner left in them. Only the
+         * control's firmware-completed counter differs: it carries the host submitted count. */
+        let rd32 = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        let rd64 = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        let state_va = 0xffff_fe00_0030_0000u64;
+        for board in [&chip::M5_J714, &chip::M5_J716C] {
+            let dir_entries = board.dir_entries() as usize;
+            for is_render in [true, false] {
+                /* Render pair 2's USC pool in its 128 MiB slot, or compute QID 32's. */
+                let (gva, slot) = if is_render {
+                    (0x12_0000_0000 + 2 * 0x0800_0000, 131)
+                } else {
+                    (0x84_0000_0000, 32)
+                };
+                let lay = if is_render {
+                    queue::SksmPoolLayout::m5_render(board, gva)
+                } else {
+                    let blocks = resources::default_pool_blocks(board);
+                    queue::SksmPoolLayout::m5_with_blocks(board, false, gva, blocks)
+                };
+                if is_render {
+                    assert!(lay.total <= 0x0800_0000);
+                    assert_eq!(lay.blocks * lay.blk_bytes, cmd::SKSM_M5_RENDER_POOL_BYTES);
+                }
+                assert_eq!(lay.blk_bytes, board.block_bytes());
+                /* The block list starts on a page of its own, as stock's directory rounds. */
+                assert_eq!((dir_entries * 8) % chip::PAGE_SIZE, 0);
+                assert_eq!(lay.table_bytes, dir_entries * 8 + chip::PAGE_SIZE);
+                let freelist = gva + (dir_entries * 8) as u64;
+                let first_block = gva + lay.table_bytes as u64;
+                let pages = lay.blocks * (lay.blk_bytes >> 12);
+
+                let mut created: KVVec<u8> =
+                    KVVec::with_capacity(lay.table_bytes, GFP_KERNEL).unwrap();
+                created.resize(lay.table_bytes, 0, GFP_KERNEL).unwrap();
+                lay.encode_tables(&mut created);
+                let (mut c_ctrl, mut c_row) = ([0u8; 0x100], [0u8; 0x40]);
+                lay.encode_m5_freelist(slot, state_va, [0; 8], &mut c_ctrl, &mut c_row);
+
+                /* Every page of every block in the directory, nothing past them; every block in
+                 * the block list, nothing past it. */
+                for p in [0, 1, pages - 1] {
+                    assert_eq!(rd64(&created, p * 8), first_block + (p as u64) * 0x1000);
+                }
+                assert_eq!(rd64(&created, pages * 8), 0);
+                for b in 0..lay.blocks {
+                    assert_eq!(
+                        rd64(&created, dir_entries * 8 + b * 8),
+                        first_block + (b * lay.blk_bytes) as u64
+                    );
+                }
+                assert_eq!(rd64(&created, dir_entries * 8 + lay.blocks * 8), 0);
+                /* The control and the row name the same directory, block list and counts. */
+                assert_eq!(rd64(&c_ctrl, 0x14), gva);
+                assert_eq!(rd32(&c_ctrl, 0x1c) as usize, dir_entries);
+                assert_eq!(rd32(&c_ctrl, 0x24) as usize, pages);
+                assert_eq!(rd64(&c_ctrl, 0x30), freelist);
+                assert_eq!(rd32(&c_ctrl, 0x38) as usize, lay.blocks);
+                assert_eq!(rd32(&c_ctrl, 0x40) as usize, lay.blk_bytes >> 12);
+                assert_eq!(rd64(&c_ctrl, 0x6c), state_va);
+                assert_eq!(rd32(&c_ctrl, 0x80), if is_render { 4 } else { 1 });
+                assert_eq!(rd64(&c_row, 0x00), gva >> 7);
+                assert_eq!(rd64(&c_row, 0x08), (pages as u64) << 32);
+                assert_eq!(
+                    rd64(&c_row, 0x10),
+                    pages as u64 | ((dir_entries as u64) << 32)
+                );
+                assert_eq!(
+                    rd64(&c_row, 0x20),
+                    (freelist >> 6) | (((lay.blk_bytes as u64) >> 12) << 44)
+                );
+                assert_eq!(rd64(&c_row, 0x28) as usize, lay.blocks);
+                assert_eq!(rd64(&c_row, 0x38) as usize, lay.blocks);
+
+                /* What a previous owner and firmware leave: written-over tables, a cleared
+                 * directory entry, and moved cursors and counts in the control and the row. */
+                let mut used: KVVec<u8> =
+                    KVVec::with_capacity(lay.table_bytes, GFP_KERNEL).unwrap();
+                used.resize(lay.table_bytes, 0xa5, GFP_KERNEL).unwrap();
+                used[..8].fill(0);
+                let (mut u_ctrl, mut u_row) = ([0xeeu8; 0x100], [0xeeu8; 0x40]);
+                let submitted = 0x1234_5678u64;
+                lay.encode_tables(&mut used);
+                lay.encode_m5_freelist(
+                    slot,
+                    state_va,
+                    submitted.to_le_bytes(),
+                    &mut u_ctrl,
+                    &mut u_row,
+                );
+                assert!(used[..] == created[..]);
+                assert!(u_row == c_row);
+                assert!(u_ctrl[..0x74] == c_ctrl[..0x74]);
+                assert_eq!(rd64(&u_ctrl, 0x74), submitted);
+                assert!(u_ctrl[0x7c..] == c_ctrl[0x7c..]);
+            }
+        }
+        /* The probed board's render pools are the ones `create` and the owner change use. */
+        let gva = 0x12_0000_0000u64;
+        let new = queue::SksmPoolLayout::new(true, true, gva);
+        let board = queue::SksmPoolLayout::m5_render(chip::m5_board(), gva);
+        assert_eq!((new.blocks, new.blk_bytes), (board.blocks, board.blk_bytes));
+        assert_eq!(
+            (new.table_bytes, new.total),
+            (board.table_bytes, board.total)
+        );
+    }
+
+    #[test]
     fn test_classic_allocators_reencode_matches_fresh() {
         /* An owner change writes the Classic UMA manager and PB block list exactly as a new pool
          * has them, whatever firmware or the previous owner left there: no freelist cursor

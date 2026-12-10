@@ -3504,51 +3504,17 @@ impl Firmware {
         shim::dsb_sy();
     }
 
-    /// Install an M5 compute or render `PagePoolDescriptor` at `slot` (0x40-byte stride).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn sksm_install_page_pool_m5(
-        &self,
-        slot: u32,
-        dir_gva: u64,
-        freelist_gva: u64,
-        blocks: usize,
-        dir_entries: u32,
-        block_bytes: usize,
-        freelist_bytes: usize,
-        is_render: bool,
-    ) {
+    /// Install an M5 compute or render `PagePoolDescriptor` row (`cmd::encode_sksm_page_pool_m5`)
+    /// at `slot` (0x40-byte stride).
+    pub(crate) fn sksm_install_page_pool_m5(&self, slot: u32, row: &[u8; 0x40]) {
         let pp_cpu = self.sksm_pp_cpu.load(Ordering::Acquire) as usize as *mut u8;
         let off = (slot as usize) * 0x40;
         if pp_cpu.is_null() || off + 0x40 > PAGE_SIZE {
             return;
         }
-        let pages = (blocks as u64) * ((block_bytes as u64) >> 12);
         // SAFETY: `off + 0x40 <= PAGE_SIZE` inside `page_pool_desc`.
         unsafe {
-            let p = core::slice::from_raw_parts_mut(pp_cpu.add(off), 0x40);
-            put_u64(p, 0x00, dir_gva >> 7);
-            put_u64(p, 0x08, pages << 32);
-            put_u64(p, 0x10, pages | (u64::from(dir_entries) << 32));
-            put_u64(p, 0x18, 0);
-            if is_render {
-                put_u64(
-                    p,
-                    0x20,
-                    (freelist_gva >> 6) | (((block_bytes as u64) >> 12) << 44),
-                );
-                put_u64(p, 0x28, blocks as u64);
-                put_u64(p, 0x30, 0);
-                put_u64(p, 0x38, blocks as u64);
-            } else {
-                put_u64(
-                    p,
-                    0x20,
-                    (freelist_gva >> 6) | (((freelist_bytes as u64) >> 12) << 44),
-                );
-                put_u64(p, 0x28, 0);
-                put_u64(p, 0x30, 0);
-                put_u64(p, 0x38, 0);
-            }
+            core::ptr::copy_nonoverlapping(row.as_ptr(), pp_cpu.add(off), 0x40);
         }
         // SAFETY: aligned cache clean.
         unsafe { shim::clean_range(pp_cpu.add(off), 64) };

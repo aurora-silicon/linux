@@ -785,6 +785,31 @@ pub(crate) fn encode_sksm_freelist_m5(
     }
 }
 
+/// Encode an M5 (G17S) compute or render `PagePoolDescriptor` row (0x40 B) in the G17S block
+/// format as a fresh pool has it (stock `g17/fw/m5/pool.rs` `initial_uma_descriptor`). Firmware
+/// moves its allocation cursors and counts in the row as it hands out blocks.
+pub(crate) fn encode_sksm_page_pool_m5(
+    row: &mut [u8],
+    dir_va: u64,
+    freelist_va: u64,
+    blocks: usize,
+    dir_entries: u32,
+    block_bytes: usize,
+) {
+    let pages = (blocks as u64) * ((block_bytes as u64) >> 12);
+    row[..0x40].fill(0);
+    put_u64(row, 0x00, dir_va >> 7);
+    put_u64(row, 0x08, pages << 32);
+    put_u64(row, 0x10, pages | (u64::from(dir_entries) << 32));
+    put_u64(
+        row,
+        0x20,
+        (freelist_va >> 6) | (((block_bytes as u64) >> 12) << 44),
+    );
+    put_u64(row, 0x28, blocks as u64);
+    put_u64(row, 0x38, blocks as u64);
+}
+
 /// Encode Classic 27.2 (26B123 G16G & G15S) Compute work image (`0x1000`+ B)
 /// and `0x300`-byte microsequence (mirrored at `w[0x900..0xc00]` and written
 /// to `seq_out` when provided).

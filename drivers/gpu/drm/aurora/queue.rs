@@ -681,12 +681,11 @@ impl SksmPoolLayout {
              * starts with the stock default of 32 MiB (eight M5 Pro blocks) and grows to its
              * queue's plans (`grow_m5_pool`). */
             let board = crate::chip::m5_board();
-            let blocks = if is_render {
-                SKSM_M5_RENDER_POOL_BYTES / board.block_bytes()
+            if is_render {
+                Self::m5_render(board, gva)
             } else {
-                resources::default_pool_blocks(board)
-            };
-            Self::m5_with_blocks(board, is_render, gva, blocks)
+                Self::m5_with_blocks(board, false, gva, resources::default_pool_blocks(board))
+            }
         } else {
             let blocks = if is_render {
                 SKSM_G17P_RENDER_BLOCKS
@@ -729,6 +728,17 @@ impl SksmPoolLayout {
             table_bytes,
             total: table_bytes + blocks * blk_bytes,
         }
+    }
+
+    /// The USC pool of an M5 render graph at `gva` on `board`: `SKSM_M5_RENDER_POOL_BYTES` in the
+    /// board's blocks.
+    pub(crate) const fn m5_render(board: &crate::chip::M5Board, gva: u64) -> Self {
+        Self::m5_with_blocks(
+            board,
+            true,
+            gva,
+            SKSM_M5_RENDER_POOL_BYTES / board.block_bytes(),
+        )
     }
 
     #[inline]
@@ -783,39 +793,57 @@ impl SksmPoolLayout {
         }
     }
 
+    /// M5: encode the free-list control header (0x100 B) of this pool in firmware slot
+    /// `fl_slot`, with its firmware-completed counter (`pool::COMPLETED`, +0x74) set to
+    /// `completed` (little endian), and its page-pool row, both as a fresh pool over the tables
+    /// `encode_tables` writes has them (stock `g17/fw/m5/pool.rs` `encode_g17s_render_state`,
+    /// `encode_g17s_compute_state`, `initial_uma_descriptor`). Firmware's allocation cursors
+    /// and counts in either start over.
+    pub(crate) fn encode_m5_freelist(
+        &self,
+        fl_slot: u32,
+        state_va: u64,
+        completed: [u8; 8],
+        ctrl: &mut [u8],
+        row: &mut [u8; 0x40],
+    ) {
+        let freelist_gva = self.gva + self.m5_dir_bytes() as u64;
+        cmd::encode_sksm_freelist_m5(
+            ctrl,
+            fl_slot,
+            self.gva,
+            freelist_gva,
+            state_va,
+            self.blocks as u32,
+            self.dir_entries,
+            self.blk_bytes,
+            PAGE_SIZE,
+            self.is_render,
+        );
+        ctrl[0x74..0x7c].copy_from_slice(&completed);
+        cmd::encode_sksm_page_pool_m5(
+            row,
+            self.gva,
+            freelist_gva,
+            self.blocks,
+            self.dir_entries,
+            self.blk_bytes,
+        );
+    }
+
     /// Encode the pool's FreeList control/state and install it in firmware slot `fl_slot`.
     fn install(&self, fw: &Firmware, fl_slot: u32, fl_ctrl: &FwObj, fl_state: &FwObj) {
         if self.is_m5 {
-            let freelist_gva = self.gva + self.m5_dir_bytes() as u64;
+            let mut row = [0u8; 0x40];
             // SAFETY: `fl_ctrl` & `fl_state` are 16 KiB coherent DMA pages.
             unsafe {
                 let cs = core::slice::from_raw_parts_mut(fl_ctrl.cpu, 0x100);
-                cmd::encode_sksm_freelist_m5(
-                    cs,
-                    fl_slot,
-                    self.gva,
-                    freelist_gva,
-                    fl_state.gpu_va,
-                    self.blocks as u32,
-                    self.dir_entries,
-                    self.blk_bytes,
-                    PAGE_SIZE,
-                    self.is_render,
-                );
+                self.encode_m5_freelist(fl_slot, fl_state.gpu_va, [0; 8], cs, &mut row);
                 core::ptr::write_bytes(fl_state.cpu, 0, 0x40);
             }
             fl_ctrl.clean_range(0, 0x100);
             fl_state.clean_range(0, 0x40);
-            fw.sksm_install_page_pool_m5(
-                fl_slot,
-                self.gva,
-                freelist_gva,
-                self.blocks,
-                self.dir_entries,
-                self.blk_bytes,
-                PAGE_SIZE,
-                true, /* G17S block descriptor format */
-            );
+            fw.sksm_install_page_pool_m5(fl_slot, &row);
         } else {
             // SAFETY: `fl_ctrl` & `fl_state` are 16 KiB coherent DMA pages.
             unsafe {
@@ -862,35 +890,14 @@ impl SksmPoolLayout {
         fl_state: &FwObj,
         completed: [u8; 8],
     ) {
-        let freelist_gva = self.gva + self.m5_dir_bytes() as u64;
+        let mut row = [0u8; 0x40];
         // SAFETY: `fl_ctrl` is a 16 KiB coherent DMA page; only its first 0x100 bytes are used.
         unsafe {
             let cs = core::slice::from_raw_parts_mut(fl_ctrl.cpu, 0x100);
-            cmd::encode_sksm_freelist_m5(
-                cs,
-                fl_slot,
-                self.gva,
-                freelist_gva,
-                fl_state.gpu_va,
-                self.blocks as u32,
-                self.dir_entries,
-                self.blk_bytes,
-                PAGE_SIZE,
-                self.is_render,
-            );
-            cs[0x74..0x7c].copy_from_slice(&completed);
+            self.encode_m5_freelist(fl_slot, fl_state.gpu_va, completed, cs, &mut row);
         }
         fl_ctrl.clean_range(0, 0x100);
-        fw.sksm_install_page_pool_m5(
-            fl_slot,
-            self.gva,
-            freelist_gva,
-            self.blocks,
-            self.dir_entries,
-            self.blk_bytes,
-            PAGE_SIZE,
-            true, /* G17S block descriptor format */
-        );
+        fw.sksm_install_page_pool_m5(fl_slot, &row);
     }
 }
 
@@ -1286,14 +1293,9 @@ impl SksmComputeGraph {
     }
 
     /// Re-create the bulk of a graph the idle shrink left with its retained set, as `create`
-    /// creates it (`SksmComputeBulk::new`), and map its lower-table alias. On M5 the new pool then
-    /// goes into the QID's free-list control and page-pool row as stock re-arms an idle queue's
-    /// pool with fresh backing: the control header is rewritten for the new pages, carrying the
-    /// firmware-completed counter, the state object (the host submitted counter) is kept, and the
-    /// page-pool descriptor row is rewritten (`g17/freelist.rs` `ComputePool::rearm`,
-    /// `write_pages`; `g17/queue/compute.rs` `Queue::rearm`). On G17P, `bind_vm` encodes and
-    /// installs the free list for every owner, as `create` does. On failure the graph is left as
-    /// it was, shrunk.
+    /// creates it (`SksmComputeBulk::new`), and map its lower-table alias. The new pool goes into
+    /// the QID's free list in `bind_vm`, which every checkout runs next and which installs it for
+    /// each new owner. On failure the graph is left as it was, shrunk.
     fn restore_bulk(&mut self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, vm: &Vm) -> Result {
         if self.bulk.is_some() {
             return Ok(());
@@ -1303,14 +1305,6 @@ impl SksmComputeGraph {
         if let Err(e) = self.map_bulk_lower(bound_dev, vm) {
             self.free_bulk();
             return Err(e);
-        }
-        if self.is_m5 {
-            self.layout().pool().reinstall_m5(
-                &self.fw,
-                self.fl_slot,
-                &self.fl_ctrl,
-                &self.fl_state,
-            );
         }
         self.fw.sync_and_tlbi_fw();
         shim::dsb_sy();
@@ -1396,17 +1390,21 @@ impl SksmComputeGraph {
             self.kick_parent.clear();
         }
         self.map_ranges(bound_dev, vm, false)?;
-        if !self.is_m5 {
-            /* G17P: then, in `create`'s order, the freelist over the re-seeded pool tables is
-             * encoded and installed again, so it is exactly what a fresh graph has (the previous
-             * owner's was handed back with FreeListRelease when the graph was returned). M5
-             * keeps its freelist: J714s ran the whole handover row clean with that. */
-            self.layout()
-                .pool()
-                .install(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
-            self.fw.sync_and_tlbi_fw();
-            shim::dsb_sy();
+        /* Then, in `create`'s order, the freelist over the re-seeded pool tables (the previous
+         * owner's was handed back with FreeListRelease when the graph was returned, or never
+         * ran anything). G17P encodes and installs it as a fresh graph has it. M5 writes the
+         * control header and the page-pool row as a fresh pool has them, carrying the
+         * firmware-completed counter, as stock re-arms a compute pool for its next owner
+         * (`g17/queue/compute.rs` `Queue::rearm`; `g17/freelist.rs` `ComputePool::write_pages`):
+         * the previous owner's firmware cursors in them no longer describe the re-seeded tables. */
+        let pool = self.layout().pool();
+        if self.is_m5 {
+            pool.reinstall_m5(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
+        } else {
+            pool.install(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
         }
+        self.fw.sync_and_tlbi_fw();
+        shim::dsb_sy();
         if self.mapped_asid != vm.asid {
             /* Clear QueueRecord::unk_38 on owner switch (matches QueueRecord::set_compute_owner). */
             if !self.is_m5 {
@@ -2141,10 +2139,8 @@ impl SksmRenderGraph {
     /// Re-create the bulk of a graph the idle shrink left with its retained set, as `create`
     /// creates it (`SksmRenderBulk::new`), and map its lower-table aliases. On M5 the PB
     /// descriptor is then installed as `create` installs it, over the PB page list the pair
-    /// kept, and the new pool goes into the pair's free-list control and page-pool row as stock
-    /// repopulates a re-armed render pool: the control header is rewritten for the new pages with
-    /// the firmware-completed counter set to the host submitted counter the kept state object
-    /// holds (`g17/freelist.rs` `RenderPool::rearm`, `repopulate`). On G17P, `bind_vm` installs
+    /// kept. The new pool goes into the pair's free list in `bind_vm`, which every checkout runs
+    /// next and which stages the pool for each new owner (`restage_m5_pool`); on G17P it installs
     /// the PB descriptor and the free list for every owner, as `create` does. On failure the
     /// graph is left as it was, shrunk.
     fn restore_bulk(&mut self, ddev: &AuroraDrmDevice<kernel::drm::Registered>, vm: &Vm) -> Result {
@@ -2165,24 +2161,35 @@ impl SksmRenderGraph {
                 self.pb_page_list_client,
                 (tvb_blocks * (tvb_blk_bytes / 0x8000)) as u32,
             );
-            let mut submitted = [0u8; 8];
-            // SAFETY: `fl_state` is a 16 KiB coherent DMA page; the host submitted counter is
-            // its first u64, little endian.
-            unsafe {
-                shim::flush_inval_range(self.fl_state.cpu, 64);
-                core::ptr::copy_nonoverlapping(self.fl_state.cpu, submitted.as_mut_ptr(), 8);
-            }
-            lay.pool().reinstall_m5_completed(
-                &self.fw,
-                self.fl_slot,
-                &self.fl_ctrl,
-                &self.fl_state,
-                submitted,
-            );
         }
         self.fw.sync_and_tlbi_fw();
         shim::dsb_sy();
         Ok(())
+    }
+
+    /// M5: stage the pair's USC pool for a new owner over the tables `scrub_client_pages`
+    /// re-seeded, as stock stages a render pool whose owner changed (`g17/runtime/render/pools.rs`
+    /// `stage`; `g17/freelist.rs` `RenderPool::repopulate`, `m5_descriptor`): the free-list
+    /// control header and the page-pool row are written as `create` writes them, the control's
+    /// firmware-completed counter set to the host submitted counter the kept state object holds.
+    /// The previous owner's firmware left its allocation cursors and counts in both, which no
+    /// longer describe the re-seeded directory and block list. The graph was given back only
+    /// once firmware consumed that owner's `FreeListRelease`, or with nothing ever submitted.
+    fn restage_m5_pool(&self) {
+        let mut submitted = [0u8; 8];
+        // SAFETY: `fl_state` is a 16 KiB coherent DMA page; the host submitted counter is its
+        // first u64, little endian.
+        unsafe {
+            shim::flush_inval_range(self.fl_state.cpu, 64);
+            core::ptr::copy_nonoverlapping(self.fl_state.cpu, submitted.as_mut_ptr(), 8);
+        }
+        self.layout().pool().reinstall_m5_completed(
+            &self.fw,
+            self.fl_slot,
+            &self.fl_ctrl,
+            &self.fl_state,
+            submitted,
+        );
     }
 
     /// Remove every mapping of this graph from `vm` (one TLBI), and free its grown target
@@ -2370,10 +2377,13 @@ impl SksmRenderGraph {
         /* Nothing the previous owner could read or write may reach the next one. */
         self.scrub_client_pages()?;
         self.map_ranges(bound_dev, vm, false)?;
-        if !self.is_m5 {
+        if self.is_m5 {
+            /* M5: the pool's free list over its re-seeded tables. The PB keeps its descriptor
+             * and is reset through the control block the return path re-armed. */
+            self.restage_m5_pool();
+        } else {
             /* G17P: then, in `create`'s order, the PB descriptor and the freelist over the
-             * re-encoded PB graph and pool tables are installed again, as for a fresh graph. M5
-             * keeps both: J714s ran the whole handover row clean with that. */
+             * re-encoded PB graph and pool tables are installed again, as for a fresh graph. */
             let (tvb_blocks, tvb_blk_bytes, _) = self.layout().tvb_geometry();
             self.fw.sksm_install_pb_desc(
                 self.pb_slot,
@@ -2383,9 +2393,9 @@ impl SksmRenderGraph {
             self.layout()
                 .pool()
                 .install(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
-            self.fw.sync_and_tlbi_fw();
-            shim::dsb_sy();
         }
+        self.fw.sync_and_tlbi_fw();
+        shim::dsb_sy();
 
         if self.mapped_asid != vm.asid {
             self.needs_reconfig = true;
