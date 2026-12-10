@@ -4272,6 +4272,44 @@ mod tests {
         assert_eq!(B, 500_000_000);
     }
 
+    /// A kept command waits first for what it was kept behind (another VM's Classic work, a
+    /// firmware event pass), whose error is not its own, as stock's G16 engine keeps a command
+    /// behind another VM's work pending without failing it (g16/engine.rs:3-13); an input that
+    /// ended with an error still cancels it, as stock cancels a job whose input failed
+    /// (g16/queue.rs:33-35).
+    #[test]
+    fn test_kept_gate_error_is_not_the_commands() {
+        use kernel::dma_fence::RawDmaFence;
+        use queue::next_wait;
+        let slot = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(6, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let (pending, _) = ok!(slot.push(true));
+        let failed_gate = ok!(shim::OutFence::new()).arm(&[core::ptr::null_mut()], Some(EIO));
+        let failed_input = ok!(shim::OutFence::new()).arm(&[core::ptr::null_mut()], Some(EIO));
+        assert!(shim::fence_is_signaled(failed_gate.raw()));
+
+        /* A pending gate is waited for first. */
+        let mut gate = Some(pending.clone());
+        let mut waits = KVec::new();
+        let mut failed = false;
+        let next = next_wait(&mut gate, &mut waits, &mut failed);
+        assert_eq!(next.map(|f| f.raw()), Some(pending.raw()));
+        assert!(!failed);
+        /* A gate that ended with an error: dropped, the command not failed. */
+        gate = Some(failed_gate);
+        assert!(next_wait(&mut gate, &mut waits, &mut failed).is_none());
+        assert!(gate.is_none());
+        assert!(!failed);
+        /* An input that ended with an error cancels the command. */
+        assert!(waits.push(failed_input, GFP_KERNEL).is_ok());
+        assert!(next_wait(&mut gate, &mut waits, &mut failed).is_none());
+        assert!(waits.is_empty());
+        assert!(failed);
+        slot.abort_all(ECANCELED);
+    }
+
     /// The backlog worker builds a queue's graphs without holding its lock: a second KICK during
     /// a build takes the lock at once, as stock's submit never waits for its publication worker
     /// (g17/runtime.rs:4838-4896). What was built is put in place under the lock, or handed back

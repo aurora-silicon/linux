@@ -4833,12 +4833,14 @@ pub(crate) struct Queue {
 /// later one is kept behind it, so the queue publishes in submission order: stock publishes from
 /// the ioctl only behind no backlog (g17/queue/mod.rs:560-563).
 struct Deferred {
-    /// What it waits for: in-fences firmware cannot take, and another VM's Classic work holding
-    /// the shared slot (`Firmware::classic_begin_compute`). None for an SKSM queue's first
-    /// compute or render command, kept only so that the worker builds its graph
-    /// (`sksm_graph_from_worker`).
+    /// Its inputs: in-fences firmware cannot take.
     waits: KVec<Fence>,
-    /// A wait ended with an error: its commands are cancelled (ECANCELED), as stock cancels a
+    /// What its next command was kept behind, waited for first: another VM's Classic work holding
+    /// the shared slot (`Firmware::classic_begin_compute`), or the next firmware event pass. Not
+    /// one of its inputs: its error is not the command's (`next_wait`). None for one kept only so
+    /// that the worker builds or prepares what it needs (`sksm_graph_from_worker`).
+    gate: Option<Fence>,
+    /// An input ended with an error: its commands are cancelled (ECANCELED), as stock cancels a
     /// job whose input failed (g16/queue.rs:33-35).
     failed: bool,
     cmds: KVec<DecodedCmd>,
@@ -4849,16 +4851,9 @@ struct Deferred {
 }
 
 impl Deferred {
-    /// Drop the waits that signalled; the first that has not, if any.
+    /// What it waits for next, if anything (`next_wait`).
     fn pending_wait(&mut self) -> Option<Fence> {
-        while let Some(f) = self.waits.last() {
-            if !shim::fence_is_signaled(f.raw()) {
-                return Some(f.clone());
-            }
-            self.failed |= shim::fence_error(f.raw()) < 0;
-            self.waits.pop();
-        }
-        None
+        next_wait(&mut self.gate, &mut self.waits, &mut self.failed)
     }
 }
 
@@ -4868,6 +4863,32 @@ impl Deferred {
 /// survived (`Queue::keep_surviving_kicks`).
 pub(crate) fn surviving_kick(last: Option<(u32, u64)>, kept: Option<u64>) -> Option<(u32, u64)> {
     last.zip(kept).map(|((qid, _), ts)| (qid, ts))
+}
+
+/// What a kept command waits for next (`Deferred::pending_wait`): first what it was kept behind
+/// (`gate`), whose error is not its own, as stock's G16 engine keeps a command behind another
+/// VM's work pending without failing it (g16/engine.rs:3-13); then its inputs (`waits`), the
+/// first that has not signalled, dropping those that have and noting in `failed` an input that
+/// ended with an error, as stock cancels a job whose input failed (g16/queue.rs:33-35).
+pub(crate) fn next_wait(
+    gate: &mut Option<Fence>,
+    waits: &mut KVec<Fence>,
+    failed: &mut bool,
+) -> Option<Fence> {
+    if let Some(f) = gate.as_ref() {
+        if !shim::fence_is_signaled(f.raw()) {
+            return Some(f.clone());
+        }
+        *gate = None;
+    }
+    while let Some(f) = waits.last() {
+        if !shim::fence_is_signaled(f.raw()) {
+            return Some(f.clone());
+        }
+        *failed |= shim::fence_error(f.raw()) < 0;
+        waits.pop();
+    }
+    None
 }
 
 /// Kicks a queue keeps at most: one more waits for the oldest, as a full in-flight window does.
@@ -6014,6 +6035,7 @@ impl Queue {
                     cons,
                     prod_bytes,
                     waits,
+                    None,
                     ring_slice,
                     ring_mask,
                     &render_limits,
@@ -8681,37 +8703,32 @@ impl Queue {
         let deferring = blocked.is_some() || head.is_some() || fw_waits.adopted;
         if deferring {
             if let Some((ci, cons, blocker)) = blocked.take() {
-                let mut waits = KVec::new();
-                let pushed =
-                    blocker.map_or(Ok(()), |f| waits.push(f, GFP_KERNEL).map_err(Error::from));
                 if let Some(mut h) = head.take() {
                     /* `h.next` is that command. Without its blocker's fence it is tried again. */
-                    requeued = Some(match waits.last() {
-                        Some(f) if pushed.is_ok() => Next::Wait(f.clone()),
-                        _ => Next::Retry,
+                    requeued = Some(match blocker.as_ref() {
+                        Some(f) => Next::Wait(f.clone()),
+                        None => Next::Retry,
                     });
-                    h.waits = waits;
+                    h.gate = blocker;
                     self.requeue(&mut g, h);
                 } else {
-                    kept = Some(
-                        pushed
-                            .and_then(|()| fw_waits.drain_into(&mut waits))
-                            .and_then(|()| {
-                                self.keep(
-                                    &mut g,
-                                    &cmds[ci..],
-                                    cons,
-                                    prod_bytes,
-                                    waits,
-                                    ring_slice,
-                                    ring_mask,
-                                    &render_limits,
-                                    compute_resources.as_ref(),
-                                    &mut pkt_buf,
-                                    out,
-                                )
-                            }),
-                    );
+                    let mut waits = KVec::new();
+                    kept = Some(fw_waits.drain_into(&mut waits).and_then(|()| {
+                        self.keep(
+                            &mut g,
+                            &cmds[ci..],
+                            cons,
+                            prod_bytes,
+                            waits,
+                            blocker,
+                            ring_slice,
+                            ring_mask,
+                            &render_limits,
+                            compute_resources.as_ref(),
+                            &mut pkt_buf,
+                            out,
+                        )
+                    }));
                 }
             } else if head.is_none() && res.is_ok() && fw_waits.untaken() {
                 let mut waits = KVec::new();
@@ -8722,6 +8739,7 @@ impl Queue {
                         prod_bytes,
                         prod_bytes,
                         waits,
+                        None,
                         ring_slice,
                         ring_mask,
                         &render_limits,
@@ -8865,9 +8883,9 @@ impl Queue {
         Ok(Next::Done)
     }
 
-    /// Keep the rest of a KICK in the backlog until `waits` have signalled (`Deferred`):
-    /// `first`, then the ring's packets from `cons` to `prod`, decoded now, after which the ring
-    /// moves past them. The worker learns of a backlog that was empty. Returns the fence the
+    /// Keep the rest of a KICK in the backlog until `gate`, what its first command was kept
+    /// behind, and `waits`, its inputs, have signalled (`Deferred`): `first`, then the ring's
+    /// packets from `cons` to `prod`, decoded now, after which the ring moves past them. The worker learns of a backlog that was empty. Returns the fence the
     /// kick's outputs get, which resolves once it has published.
     #[allow(clippy::too_many_arguments)]
     fn keep(
@@ -8877,6 +8895,7 @@ impl Queue {
         mut cons: u32,
         prod: u32,
         waits: KVec<Fence>,
+        gate: Option<Fence>,
         ring_slice: &[u8],
         ring_mask: u32,
         render_limits: &ring::RenderLimits,
@@ -8951,6 +8970,7 @@ impl Queue {
         let was_idle = g.backlog.is_empty();
         let kept = Deferred {
             waits,
+            gate,
             failed: false,
             cmds,
             next: 0,
