@@ -3066,6 +3066,11 @@ static const struct dwc3_apple_hw dwc3_apple_t6030_hw = {
 	.sleep_cio_wait = true,
 };
 
+/* T8122: T6030's CIO wait, without its strict USB3 setup. */
+static const struct dwc3_apple_hw dwc3_apple_t8122_hw = {
+	.sleep_cio_wait = true,
+};
+
 static const struct dwc3_apple_hw dwc3_apple_t6040_hw = {
 	.usb3_pipe_reset = true,
 	/* A USB4 port's PHY says -ENOLINK until the Type-C controller has set CIO up again. */
@@ -3081,6 +3086,7 @@ static const struct of_device_id dwc3_apple_of_match[] = {
 	{ .compatible = "apple,t8132-dwc3", .data = &dwc3_apple_t8132_hw },
 	{ .compatible = "apple,t8140-dwc3", .data = &dwc3_apple_t8140_hw },
 	{ .compatible = "apple,t8142-dwc3", .data = &dwc3_apple_t8142_hw },
+	{ .compatible = "apple,t8122-dwc3", .data = &dwc3_apple_t8122_hw },
 	{ .compatible = "apple,t6030-dwc3", .data = &dwc3_apple_t6030_hw },
 	{ .compatible = "apple,t6040-dwc3", .data = &dwc3_apple_t6040_hw },
 	{ .compatible = "apple,t6050-dwc3", .data = &dwc3_apple_t6050_hw },
