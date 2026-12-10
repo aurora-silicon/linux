@@ -1173,25 +1173,41 @@ bad_sgl:
 	return BLK_STS_IOERR;
 }
 
-static blk_status_t apple_nvme_setup_prp_simple(struct apple_nvme *anv,
-						struct request *req,
-						struct nvme_rw_command *cmnd,
-						struct bio_vec *bv)
+/*
+ * Map a single segment as at most two PRP entries. The PRP geometry follows
+ * the mapped DMA address, which an IOMMU may place at a different offset
+ * within a controller page than the CPU address: -EAGAIN (after unmapping)
+ * if it needs more than two entries, so the caller takes the PRP list path.
+ */
+static int apple_nvme_setup_prp_simple(struct apple_nvme *anv,
+				       struct request *req,
+				       struct nvme_rw_command *cmnd,
+				       struct bio_vec *bv)
 {
 	struct apple_nvme_iod *iod = blk_mq_rq_to_pdu(req);
-	unsigned int offset = bv->bv_offset & (NVME_CTRL_PAGE_SIZE - 1);
-	unsigned int first_prp_len = NVME_CTRL_PAGE_SIZE - offset;
+	unsigned int offset, first_prp_len;
+	dma_addr_t dma_addr;
 
-	iod->first_dma = dma_map_bvec(anv->dev, bv, rq_dma_dir(req), 0);
-	if (dma_mapping_error(anv->dev, iod->first_dma))
-		return BLK_STS_RESOURCE;
+	dma_addr = dma_map_bvec(anv->dev, bv, rq_dma_dir(req), 0);
+	if (dma_mapping_error(anv->dev, dma_addr))
+		return -ENOMEM;
+
+	offset = dma_addr & (NVME_CTRL_PAGE_SIZE - 1);
+	if (unlikely(offset + bv->bv_len > NVME_CTRL_PAGE_SIZE * 2)) {
+		dma_unmap_page(anv->dev, dma_addr, bv->bv_len,
+			       rq_dma_dir(req));
+		return -EAGAIN;
+	}
+
+	first_prp_len = NVME_CTRL_PAGE_SIZE - offset;
+	iod->first_dma = dma_addr;
 	iod->dma_len = bv->bv_len;
 
-	cmnd->dptr.prp1 = cpu_to_le64(iod->first_dma);
+	cmnd->dptr.prp1 = cpu_to_le64(dma_addr);
 	cmnd->dptr.prp2 = 0;
 	if (bv->bv_len > first_prp_len)
-		cmnd->dptr.prp2 = cpu_to_le64(iod->first_dma + first_prp_len);
-	return BLK_STS_OK;
+		cmnd->dptr.prp2 = cpu_to_le64(dma_addr + first_prp_len);
+	return 0;
 }
 
 static blk_status_t apple_nvme_map_data(struct apple_nvme *anv,
@@ -1207,9 +1223,16 @@ static blk_status_t apple_nvme_map_data(struct apple_nvme *anv,
 		unsigned int offset = bv.bv_offset & (NVME_CTRL_PAGE_SIZE - 1);
 
 		if (!is_zone_device_page(bv.bv_page) &&
-		    offset + bv.bv_len <= NVME_CTRL_PAGE_SIZE * 2)
-			return apple_nvme_setup_prp_simple(anv, req, &cmnd->rw,
-							   &bv);
+		    blk_rq_payload_bytes(req) == bv.bv_len &&
+		    offset + bv.bv_len <= NVME_CTRL_PAGE_SIZE * 2) {
+			int rc = apple_nvme_setup_prp_simple(anv, req,
+							     &cmnd->rw, &bv);
+
+			if (!rc)
+				return BLK_STS_OK;
+			if (rc != -EAGAIN)
+				return BLK_STS_RESOURCE;
+		}
 	}
 
 	iod->dma_len = 0;
