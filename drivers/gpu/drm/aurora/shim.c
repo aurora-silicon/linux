@@ -37,6 +37,7 @@
 #include <linux/soc/apple/clpc.h>
 #include <linux/soc/apple/mailbox.h>
 #include <linux/soc/apple/pmgr-misc.h>
+#include <linux/soc/apple/pmgr-pwrstate.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
@@ -70,6 +71,7 @@ struct aurora_pm_ctx {
 struct aurora_pm_ctx *aurora_shim_pm_attach(struct device *dev,
 					    bool is_classic, bool prepare_pmp);
 void aurora_shim_pm_post_fw_ready(struct aurora_pm_ctx *ctx);
+int aurora_shim_set_auto_pm(struct device *dev, bool enable);
 void aurora_shim_pm_detach(struct aurora_pm_ctx *ctx);
 int aurora_shim_of_mem_region(struct device *dev, const char *name,
 			      u64 *phys_out, u64 *size_out, void **cpu_out,
@@ -346,6 +348,18 @@ struct aurora_pm_ctx *aurora_shim_pm_attach(struct device *dev,
 err:
 	aurora_shim_pm_detach(ctx);
 	return ERR_PTR(ret);
+}
+
+/*
+ * PMGR automatic power management of the device's GPU domain, which lets a firmware that powers
+ * the GPU off while idle change the domain's actual state behind the retained vote (stock
+ * g16/glue.c asahi_g16_set_auto_pm). A PMGR without it is not an error.
+ */
+int aurora_shim_set_auto_pm(struct device *dev, bool enable)
+{
+	int ret = apple_pmgr_ps_set_auto_pm(dev, enable);
+
+	return ret == -EOPNOTSUPP ? 0 : ret;
 }
 
 void aurora_shim_pm_post_fw_ready(struct aurora_pm_ctx *ctx)

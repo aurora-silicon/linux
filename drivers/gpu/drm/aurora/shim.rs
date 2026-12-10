@@ -55,6 +55,7 @@ extern "C" {
         prepare_pmp: bool,
     ) -> *mut PmCtx;
     fn aurora_shim_pm_post_fw_ready(ctx: *mut PmCtx);
+    fn aurora_shim_set_auto_pm(dev: *mut bindings::device, enable: bool) -> c_int;
     fn aurora_shim_pm_detach(ctx: *mut PmCtx);
     fn aurora_shim_of_mem_region(
         dev: *mut bindings::device,
@@ -968,6 +969,15 @@ pub(crate) fn timer_freq() -> u64 {
 
 /// Set once this module is pinned until reboot.
 static MODULE_RETAINED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Turn PMGR automatic power management of `dev`'s GPU domain on or off.
+pub(crate) fn set_auto_pm(dev: *mut bindings::device, enable: bool) -> Result {
+    if dev.is_null() {
+        return Err(ENODEV);
+    }
+    // SAFETY: `dev` is the bound GPU device.
+    to_result(unsafe { aurora_shim_set_auto_pm(dev, enable) })
+}
 
 /// Pin this module until reboot, once: the GPU firmware runs from probe on and calls back into
 /// this module, and it cannot be started again on this boot. Fails (`ENODEV`, nothing pinned)

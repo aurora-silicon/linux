@@ -1151,6 +1151,28 @@ impl Uat {
         }
     }
 
+    /// Run `f` with the GPU held powered, or return `None` while the firmware has it powered
+    /// down (or the handoff lock cannot be taken). A firmware that powers the GPU off while idle
+    /// changes its power only under the PPL handoff lock and records the result in the handoff
+    /// byte at `powered` before releasing it, so holding the lock across that byte and `f` keeps
+    /// the GPU up for `f` (stock g16/boot.rs:530-547 `while_powered`). Reading a GPU register
+    /// while it is down takes an SError.
+    pub(crate) fn while_gpu_powered<T>(&self, powered: usize, f: impl FnOnce() -> T) -> Option<T> {
+        if self.handoff_cpu.is_null() || !self.ppl_lock() {
+            return None;
+        }
+        let p = self.handoff_cpu.cast::<u8>();
+        if self.handoff_is_wb {
+            // SAFETY: the handoff mapping is at least a page long.
+            shim::flush_inval_range(unsafe { p.add(powered & !63) }, 64);
+        }
+        // SAFETY: as above.
+        let on = unsafe { core::ptr::read_volatile(p.add(powered)) } != 0;
+        let r = on.then(f);
+        self.ppl_unlock();
+        r
+    }
+
     /// Classic 27.2 pre-RUN PPL V3 + L1[2] + TTBAT[0] publication.
     pub(crate) fn pre_run_ppl_bootstrap(&self) {
         let kpt = self.kernel_pt.lock();

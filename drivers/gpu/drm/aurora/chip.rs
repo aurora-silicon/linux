@@ -55,6 +55,16 @@ pub(crate) const CHIP_F_SKSM_AWAIT_ACK: u32 = 1 << 7;
 /// block size and address inventory (`SKSM_M5_RENDER_BLOCK_BYTES`,
 /// `SKSM_M5_RENDER_DIR_ENTRIES`) are this part's (stock J714 `render_pool`).
 pub(crate) const CHIP_F_M5_COMPUTE_RESOURCES: u32 = 1 << 8;
+/// The Classic firmware may power the GPU off while idle: the boot policy allows it, PMGR
+/// automatic PM is on, and the host reads GPU registers only while the PPL handoff byte at
+/// `CLASSIC_HANDOFF_POWERED` says the GPU is powered (stock g16/hw.rs:1137-1161 `FW_26B123`,
+/// `powered: Some(0x648)`, `idle_power_off: true`, which the T8132 runs). The G15S 26B123 layout
+/// keeps the GPU powered instead, without that byte (g16/hw.rs:497-517).
+pub(crate) const CHIP_F_IDLE_POWER_OFF: u32 = 1 << 9;
+
+/// Where the Classic 27.2 firmware that powers the GPU off while idle records on the PPL handoff
+/// page whether it is powered, under the handoff lock (stock g16/hw.rs:1155-1159).
+pub(crate) const CLASSIC_HANDOFF_POWERED: usize = 0x648;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum UatMode {
@@ -780,7 +790,7 @@ pub(crate) static CHIPS: [ChipSpec; 5] = [
         HostBlockMode::Standard13,
         /* Stock TILE_BUFFER_48K: macOS 26B123 programs 48 KiB tiles (g16/hw.rs:294). */
         49152,
-        CHIP_F_AXI2AF | CHIP_F_PMP_GPU_PREP,
+        CHIP_F_AXI2AF | CHIP_F_PMP_GPU_PREP | CHIP_F_IDLE_POWER_OFF,
         CLASSIC_VM_COMPUTE_PIPES as u8,
         0x03_0000_0000,
         &MMIO_PROFILE_G16G,

@@ -10,7 +10,8 @@ use crate::abi::{
     FwEventRecord, FwRegmapEntry, FwRingState, FwRoot, FwUatLevel, SksmWorkSlot,
 };
 use crate::chip::{
-    ChipSpec, OppTable, Topology, CHIP_F_DUAL_ASC, PAGE_MASK, PAGE_SHIFT, PAGE_SIZE,
+    ChipSpec, OppTable, Topology, CHIP_F_DUAL_ASC, CHIP_F_IDLE_POWER_OFF, PAGE_MASK, PAGE_SHIFT,
+    PAGE_SIZE,
 };
 use crate::uat::{
     Uat, PTE_FW_MMIO_RO, PTE_FW_MMIO_RW, PTE_FW_SHARED_RW, PTE_GPU_FW_SHARED_RW, PTE_GPU_SHARED_RW,
@@ -1881,6 +1882,14 @@ pub(crate) fn populate_classic_bundle(
     /* 4. GLOBALS (startup pstate selectors at safe S1 = 100) */
     for &(off, val) in GLOB_FIXED {
         put_u32(glob, c27_glob_off(off, is_g15), val);
+    }
+    /* Where the firmware powers the GPU off while idle, its core timer runs first, for 40 ms,
+     * and the Fender timer then for 2 ms, so a short gap between submissions resumes at once
+     * and the whole domain still idles after the same total (stock g16/fw/initdata.rs:565-577
+     * `set_runtime_idle_delays`, applied by g16/initdata.rs:312-314). */
+    if spec.has_flag(CHIP_F_IDLE_POWER_OFF) {
+        put_u32(glob, c27_glob_off(0x09b8, is_g15), 40);
+        put_u32(glob, c27_glob_off(0x09bc, is_g15), 2);
     }
     put_u32(glob, 0x8c, 100);
     put_u32(glob, 0x90, 100);

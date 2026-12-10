@@ -19,7 +19,8 @@ use crate::abi::{
 use crate::admission::{Admission, Job, Ticket};
 use crate::chip::{
     ChipSpec, HostBlockMode, OppTable, Topology, UatMode, CHIP_F_AXI2AF, CHIP_F_DUAL_ASC,
-    CHIP_F_FABRIC_BRIDGE, CHIP_F_M5_FW_PREP, CHIP_F_SKSM_AWAIT_ACK, MAX_QIDS, PAGE_SIZE,
+    CHIP_F_FABRIC_BRIDGE, CHIP_F_IDLE_POWER_OFF, CHIP_F_M5_FW_PREP, CHIP_F_SKSM_AWAIT_ACK,
+    CLASSIC_HANDOFF_POWERED, MAX_QIDS, PAGE_SIZE,
 };
 use crate::fence::StampSlot;
 use crate::file::QuotaClaim;
@@ -2672,13 +2673,19 @@ impl Firmware {
             0,
         )?;
 
-        /* 3. Submit IDLE_POWER_OFF (0x0a, arg0=0 hold awake) & wait cons/comp >= 3 */
+        /* 3. The idle policy: IDLE_POWER_OFF(1) lets the firmware power the GPU off while
+         * idle, IDLE_POWER_OFF(0) keeps it powered. Stock allows it where the firmware records
+         * the power state on the handoff page (the T8132), keeps the G15S powered, and keeps
+         * GLOBALS +0x30 in step so a firmware re-import of the globals keeps the policy
+         * (g16/boot.rs:932-951, hw.rs:511-516 and 1155-1160). */
+        let allow_idle = self.spec.has_flag(CHIP_F_IDLE_POWER_OFF);
+        self.classic_write_globals(&[(0x30, u32::from(allow_idle))]);
         self.submit_classic_devctl_rec(
             rtk,
             ctrl_state,
             devctl_ring,
             abi::DEVCTL_IDLE_POWER_OFF,
-            0,
+            u32::from(allow_idle),
         )?;
 
         /* 4. Arm receive doorbell & confirm firmware settles cleanly */
@@ -2705,18 +2712,19 @@ impl Firmware {
                         .store(pol as usize as u64, Ordering::Release);
                     self.classic_ceiling
                         .store(ceiling as u32, Ordering::Release);
-                    // SAFETY: `policy` (`globals`) is a live 16 KiB coherent DMA buffer.
-                    unsafe {
-                        for off in CLASSIC_PSTATE_SELECTORS {
-                            core::ptr::write_volatile(
-                                pol.add(off).cast::<u32>(),
-                                pstate_val.to_le(),
-                            );
-                        }
-                        shim::clean_range(pol.add(0x80), 64);
-                    }
-                    shim::dsb_sy();
                 }
+            }
+        }
+        self.classic_write_globals(&CLASSIC_PSTATE_SELECTORS.map(|off| (off, pstate_val)));
+
+        /* With the idle policy allowing it, PMGR automatic PM lets the firmware change the GFX
+         * domain's actual state behind the retained vote (stock g16/boot.rs:1198-1202). */
+        if allow_idle {
+            if let Err(e) = shim::set_auto_pm(self.raw_dev, true) {
+                // SAFETY: `raw_dev` is live during probe.
+                let dev: &kernel::device::Device =
+                    unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                dev_warn!(dev, "PMGR automatic PM not enabled: {:?}\n", e);
             }
         }
         if !self.raw_dev.is_null() {
@@ -2732,6 +2740,29 @@ impl Firmware {
             );
         }
         Ok(())
+    }
+
+    /// Write `words` (offset, value) into the Classic GLOBALS object the firmware reads live.
+    fn classic_write_globals(&self, words: &[(usize, u32)]) {
+        let store = self.init_store.lock();
+        let Some(ref owned) = *store else {
+            return;
+        };
+        let glob = owned.data.policy;
+        if glob.cpu.is_null() {
+            return;
+        }
+        for &(off, val) in words {
+            if off + 4 > glob.size {
+                continue;
+            }
+            // SAFETY: `policy` (`globals`) is a live coherent DMA buffer of `size` bytes.
+            unsafe {
+                core::ptr::write_volatile(glob.cpu.add(off).cast::<u32>(), val.to_le());
+                shim::clean_range(glob.cpu.add(off & !63), 64);
+            }
+        }
+        shim::dsb_sy();
     }
 
     fn register_classic_context(&self, is_g15s: bool) -> Result {
@@ -3332,13 +3363,23 @@ impl Firmware {
                         let w1 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[1]));
                         let w2 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[2]));
                         let w3 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[3]));
-                        let (finfo, faddr) = if !self.sgx_base.is_null() && self.sgx_size > 0xd8d0 {
+                        /* A firmware that powers the GPU off while idle has its registers read
+                         * only while the handoff page says it is powered (stock
+                         * g16/boot.rs:530-547 `while_powered`, for `fault_scan`). */
+                        let read_fault = || {
                             (
                                 core::ptr::read_volatile(self.sgx_base.add(0xd8c0).cast::<u64>()),
                                 core::ptr::read_volatile(self.sgx_base.add(0xd8c8).cast::<u64>()),
                             )
-                        } else {
+                        };
+                        let (finfo, faddr) = if self.sgx_base.is_null() || self.sgx_size <= 0xd8d0 {
                             (0, 0)
+                        } else if self.spec.has_flag(CHIP_F_IDLE_POWER_OFF) {
+                            self.uat
+                                .while_gpu_powered(CLASSIC_HANDOFF_POWERED, read_fault)
+                                .unwrap_or((0, 0))
+                        } else {
+                            read_fault()
                         };
                         if !self.raw_dev.is_null() && self.allow_fw_event_log() {
                             let dev: &kernel::device::Device =
@@ -7834,9 +7875,17 @@ impl Firmware {
 
         /* Phase A: Quiesce primary (GFX) FIRST, then secondary (GFX1).
          * On dual-ASC SKSM chips (G17P/M5), GFX depends on GFX1 during IOP idle. */
-        if !pri.is_null() && is_classic && was_healthy {
+        let idle_allowed = self.spec.has_flag(CHIP_F_IDLE_POWER_OFF);
+        if idle_allowed && was_healthy {
+            /* The boot turned PMGR automatic PM on: the GPU domain goes back to the host's vote
+             * before the firmware stops. */
+            let _ = shim::set_auto_pm(self.raw_dev, false);
+        }
+        if !pri.is_null() && is_classic && was_healthy && !idle_allowed {
             /* Release boot-time IDLE_POWER_OFF(0) hold before idling/halting ASC
-             * so Classic 27.2 GPU rails quiesce cleanly before ps_gfx power-gates. */
+             * so Classic 27.2 GPU rails quiesce cleanly before ps_gfx power-gates. A firmware
+             * the boot already let power the GPU off has nothing to release, and its devctl
+             * generation register must not be written while the GPU may be off. */
             let devctl = {
                 let guard = self.init_store.lock();
                 guard
