@@ -167,6 +167,17 @@ that must fail.
   bind TIMESTAMP, TIMESTAMP_START, STREAM_END, WORD_OP_BYTES and the render
   timestamp_op.
 
+- `gpu-initdata-shapes-check.py`: `drivers/gpu/drm/asahi/gpu-initdata-shapes.json`
+  (the InitData tables the macOS GPU driver fills in loops, which
+  `gpu-initdata-fields.json` cannot list) and the object sizes of
+  `gpu-fw-facts.json` against the three G17/G18 InitData encoders: the channel
+  table, ring states, register map, status block and device control ring, and
+  that the main configuration, region C and status block hold macOS's object.
+
+- `gpu-g14-queues-check.py`: the queue numbers, ring places, timeout record, per-command
+  record, FwUtil tunables and auxiliary operating-point table shape of the M1/M2 27.2 driver
+  against `drivers/gpu/drm/asahi/gpu-g14-queues.json` (the macOS 27.2 driver and firmware).
+
 - `gpu-image-check.py`: `drivers/gpu/drm/asahi/gpu-fw-images.json` (per
   firmware build, GPU image, role and silicon revision member, the loaded
   segments of the firmware image: offset from the first segment and size,
@@ -421,6 +432,11 @@ Current run (27.2 facts, 46 call sites): 43 agree. The three that do not:
   `dcpep_pipe_cfg_031` (A033), `dcpep_dfb_query` (A035), `dcpep_get_dfb_info`
   (A036) and `dcpep_get_dfb_compression_info` (A037). (The swap submit
   MISMATCH there, driver 7472 against 4084, is the same one as on the
-  default 27.0/27.2 interfaces, not a sixth difference.) No H17P DCP runs
-  those tables today: T8140
-  stays on its pinned H17P backend whatever the firmware.
+  default 27.0/27.2 interfaces, not a sixth difference.) On 27.2 the H17P
+  DCP runs `dcp_methods_27_2_h17p` instead: the 27.2 table with those five
+  methods on their H17P tags (three lower). `dcp-fw-gen.py` binds it to
+  27.2-h17p and, through `SHAPE_BASES`, checks that every method has the
+  request and reply sizes of its `dcp_methods_27_2` tag in 27.2. The five
+  old tags have other sizes on H17P, so the check tells a missed
+  renumbering apart. On other firmware T8140 stays on its pinned H17P
+  backend.
