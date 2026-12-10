@@ -906,53 +906,93 @@ static void apple_pmp_test_unbudgeted_dark(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, budgeted.total_mw, 18000);
 }
 
+/* Rail polls run 500 ms apart plus workqueue and SMC time; J773g measured 504-509 ms. */
+#define APPLE_PMP_TEST_POLL_NS 505000000ULL
+
+static void apple_pmp_test_missing_steady(struct kunit *test,
+					  struct apple_pmp_power_policy *state,
+					  unsigned long long *now)
+{
+	const u32 load[3] = {8000, 1100, 12000};
+	unsigned int i;
+
+	apple_pmp_power_init_unbudgeted(state);
+	apple_pmp_power_set_active(state, 7);
+	for (i = 0; i < 60; i++)
+		apple_pmp_power_sample(state, *now += APPLE_PMP_TEST_POLL_NS, load, 70000, 0);
+	KUNIT_EXPECT_FALSE(test, state->fault);
+	KUNIT_EXPECT_EQ(test, state->level[0] + state->level[1] + state->level[2], 0U);
+}
+
 static void apple_pmp_test_unbudgeted_missing(struct kunit *test)
 {
 	struct apple_pmp_power_policy state, budgeted;
-	u32 load[3] = {15000, 3000, 2000};
+	const u32 load[3] = {8000, 1100, 12000};
+	const unsigned long long poll = APPLE_PMP_TEST_POLL_NS;
 	unsigned long long now = 0, last;
 	unsigned int i;
 
-	apple_pmp_power_init_unbudgeted(&state);
-	apple_pmp_power_set_active(&state, 7);
-	for (i = 0; i < 60; i++)
-		apple_pmp_power_sample(&state, now += 500000000ULL, load, 56000, 0);
-	KUNIT_EXPECT_FALSE(test, state.fault);
-	KUNIT_EXPECT_EQ(test, state.level[0] + state.level[1] + state.level[2], 0U);
-	/* Two zero CPU rail reads 500 ms apart hold the levels and sample time. */
+	/* Three zero reads on the jittered cadence, then a real sample 2.02 s
+	 * after the last real one: all held, and the real sample is no gap.
+	 */
+	apple_pmp_test_missing_steady(test, &state, &now);
 	last = state.last_ns;
-	KUNIT_EXPECT_TRUE(test, apple_pmp_power_missing(&state, now += 500000000ULL));
-	KUNIT_EXPECT_TRUE(test, apple_pmp_power_missing(&state, now += 500000000ULL));
-	KUNIT_EXPECT_FALSE(test, state.fault);
-	KUNIT_EXPECT_EQ(test, state.last_ns, last);
-	KUNIT_EXPECT_EQ(test, state.level[0] + state.level[1] + state.level[2], 0U);
-	/* The next real sample is no gap. */
-	apple_pmp_power_sample(&state, now += 500000000ULL, load, 56000, 0);
+	for (i = 0; i < 3; i++) {
+		KUNIT_EXPECT_TRUE(test, apple_pmp_power_missing(&state, now += poll));
+		KUNIT_EXPECT_EQ(test, state.last_ns, last);
+	}
+	apple_pmp_power_sample(&state, now += poll, load, 70000, 0);
+	KUNIT_EXPECT_GT(test, now - last, 2000000000ULL);
 	KUNIT_EXPECT_FALSE(test, state.fault);
 	KUNIT_EXPECT_EQ(test, state.last_ns, now);
 	KUNIT_EXPECT_EQ(test, state.level[0] + state.level[1] + state.level[2], 0U);
-	/* Held up to the 2 s gap window, then full protection. */
-	last = now;
-	for (i = 0; i < 4; i++)
-		KUNIT_EXPECT_TRUE(test, apple_pmp_power_missing(&state, now += 500000000ULL));
-	KUNIT_EXPECT_EQ(test, now - last, 2000000000ULL);
-	KUNIT_EXPECT_FALSE(test, apple_pmp_power_missing(&state, now += 500000000ULL));
+
+	/* A late real sample 2.4 s after the last real one, after held zero
+	 * reads, is no gap either.
+	 */
+	apple_pmp_test_missing_steady(test, &state, &now);
+	last = state.last_ns;
+	for (i = 0; i < 3; i++)
+		KUNIT_EXPECT_TRUE(test, apple_pmp_power_missing(&state, now += poll));
+	now = last + 2400000000ULL;
+	apple_pmp_power_sample(&state, now, load, 70000, 0);
+	KUNIT_EXPECT_FALSE(test, state.fault);
+	KUNIT_EXPECT_EQ(test, state.level[0] + state.level[1] + state.level[2], 0U);
+	/* With no zero read in between, the same delay is still a telemetry gap. */
+	apple_pmp_power_sample(&state, now += 2400000000ULL, load, 70000, 0);
 	KUNIT_EXPECT_TRUE(test, state.fault);
-	KUNIT_EXPECT_EQ(test, state.level[0], 8U);
-	KUNIT_EXPECT_EQ(test, state.level[1], 8U);
-	KUNIT_EXPECT_EQ(test, state.level[2], 8U);
-	/* Zero reads that go on keep full protection and never let it go stale. */
-	for (i = 0; i < 20; i++) {
-		apple_pmp_power_missing(&state, now += 500000000ULL);
-		KUNIT_EXPECT_LE(test, now - state.last_ns, 2000000000ULL);
+
+	/* Zero reads past 2 s: every one from there fails closed, the last real
+	 * sample time stays put, and real samples then recover as from any fault.
+	 */
+	apple_pmp_test_missing_steady(test, &state, &now);
+	last = state.last_ns;
+	for (i = 0; i < 3; i++)
+		KUNIT_EXPECT_TRUE(test, apple_pmp_power_missing(&state, now += poll));
+	KUNIT_EXPECT_FALSE(test, state.fault);
+	for (i = 0; i < 7; i++) {
+		KUNIT_EXPECT_FALSE(test, apple_pmp_power_missing(&state, now += poll));
+		KUNIT_EXPECT_TRUE(test, state.fault);
+		KUNIT_EXPECT_EQ(test, state.last_ns, last);
+		KUNIT_EXPECT_EQ(test, state.level[0] + state.level[1] + state.level[2], 24U);
 	}
+	for (i = 0; i < 2; i++)
+		apple_pmp_power_sample(&state, now += poll, load, 70000, 0);
 	KUNIT_EXPECT_TRUE(test, state.fault);
 	KUNIT_EXPECT_EQ(test, state.level[0] + state.level[1] + state.level[2], 24U);
+	apple_pmp_power_sample(&state, now += poll, load, 70000, 0);
+	KUNIT_EXPECT_FALSE(test, state.fault);
+	KUNIT_EXPECT_EQ(test, state.level[0] + state.level[1] + state.level[2], 23U);
+	for (i = 0; i < 50; i++)
+		apple_pmp_power_sample(&state, now += poll, load, 70000, 0);
+	KUNIT_EXPECT_FALSE(test, state.fault);
+	KUNIT_EXPECT_EQ(test, state.level[0] + state.level[1] + state.level[2], 0U);
+
 	/* No real sample yet: fail closed. */
 	apple_pmp_power_init_unbudgeted(&state);
 	KUNIT_EXPECT_FALSE(test, apple_pmp_power_missing(&state, 500000000ULL));
 	KUNIT_EXPECT_TRUE(test, state.fault);
-	/* A budgeted (Air) board fails closed on the first zero read. */
+	/* A budgeted (Air) board fails closed on the first zero read, as before. */
 	apple_pmp_power_init(&budgeted);
 	apple_pmp_power_set_active(&budgeted, 7);
 	now = 0;

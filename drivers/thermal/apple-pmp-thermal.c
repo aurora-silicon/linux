@@ -213,7 +213,7 @@ static void apple_pmp_power_work(struct work_struct *work)
 	 * for a read started in its own epoch, even if detach/attach was brief.
 	 */
 	u64 epoch = apple_pmp_gpu_epoch(pmp_thermal.sensors);
-	bool dark = false, zero = false, held = false;
+	bool dark = false, zero = false, held = false, start = false;
 	u64 now;
 	int ret;
 
@@ -278,10 +278,12 @@ static void apple_pmp_power_work(struct work_struct *work)
 		 * holds it on unbudgeted boards for at most the gap window.
 		 */
 		if (zero && pmp_thermal.enabled && !pmp_thermal.cached_error &&
-		    now - pmp_thermal.cooling.last_ns <= 500000000ULL)
+		    now - pmp_thermal.cooling.last_ns <= 500000000ULL) {
+			start = !p->zero_ns;
 			held = apple_pmp_power_missing(p, now);
-		else
+		} else {
 			apple_pmp_power_sample(p, now, mw, pmp_thermal.cached_mc, ret);
+		}
 		apple_pmp_gpu_publish(pmp_thermal.sensors, epoch, p->level[2],
 				      active & BIT(2) ? p->last_ns : 0);
 	}
@@ -290,9 +292,9 @@ static void apple_pmp_power_work(struct work_struct *work)
 		p->sustainable_mw, p->allowed_mw, p->credit_mj,
 		p->level[0], p->level[1], p->level[2], ret);
 	mutex_unlock(&pmp_thermal.lock);
-	if (held)
+	if (held && start)
 		pr_info_ratelimited("apple-pmp-thermal: CPU rails read zero; holding the last power sample\n");
-	else if (ret)
+	else if (ret && !held)
 		pr_warn_ratelimited("apple-pmp-thermal: power telemetry error %d, retaining minimum CPU/GPU ceilings\n",
 				    ret);
 	queue_delayed_work(system_dfl_wq, &pmp_thermal.power_work,

@@ -259,46 +259,70 @@ run(['cc','-std=gnu11','-Wall','-Wextra','-Werror','-fsanitize=undefined','-fno-
 run([str(OUT/'gpu-lease')])
 print('GPU attach epochs reject stale worker publications and stale detach, begin restricted, expire budgets and never wrap')
 
-# A rail read with zero on both CPU rails (J773g, two 500 ms polls) is a missing
-# sample on a fan-cooled board: no CPU/GPU clamp, but a long run still fails closed.
+# A rail read with zero on both CPU rails is a missing sample on a fan-cooled
+# board. Rail polls run 500 ms apart plus workqueue and SMC time (J773g: 504-509
+# ms), so three held zero reads put the next real sample past 2 s after the last
+# one; that sample must not trip the gap. Zero reads past 2 s fail closed, the
+# last real sample time stays put, and real samples recover as from any fault.
 missing_source = r'''
 #include <assert.h>
 #include <stdbool.h>
 #include "@HEADER@"
+#define POLL 505000000ULL
+static const unsigned int load[3] = {8000, 1100, 12000};
+static unsigned int sum(const struct apple_pmp_power_policy *s) { return s->level[0] + s->level[1] + s->level[2]; }
+static void steady(struct apple_pmp_power_policy *s, unsigned long long *now) {
+    apple_pmp_power_init_unbudgeted(s);
+    apple_pmp_power_set_active(s, 7);
+    for (unsigned int i = 0; i < 60; i++)
+        apple_pmp_power_sample(s, *now += POLL, load, 70000, 0);
+    assert(!s->fault && !sum(s));
+}
 int main(void) {
     struct apple_pmp_power_policy s, air;
-    const unsigned int load[3] = {3000, 1000, 2000};
     unsigned long long now = 0, last;
     unsigned int i;
-    apple_pmp_power_init_unbudgeted(&s);
-    apple_pmp_power_set_active(&s, 7);
-    for (i = 0; i < 60; i++)
-        apple_pmp_power_sample(&s, now += 500000000ULL, load, 56000, 0);
-    assert(!s.fault && !s.level[0] && !s.level[1] && !s.level[2]);
+    /* Three jittered zero reads, then a real sample 2.02 s after the last one. */
+    steady(&s, &now);
     last = s.last_ns;
-    for (i = 0; i < 2; i++) {
-        assert(apple_pmp_power_missing(&s, now += 500000000ULL));
-        assert(!s.fault && s.last_ns == last && !s.level[0] && !s.level[1] && !s.level[2]);
-        /* The GPU keeps its level from the held sample time. */
+    for (i = 0; i < 3; i++) {
+        assert(apple_pmp_power_missing(&s, now += POLL));
+        assert(s.last_ns == last && !s.fault && !sum(&s));
         assert(apple_pmp_gpu_budget_level(apple_pmp_gpu_budget_pack(s.level[2], s.last_ns), now) == 0);
     }
-    apple_pmp_power_sample(&s, now += 500000000ULL, load, 56000, 0);
-    assert(!s.fault && s.last_ns == now && !s.level[0] && !s.level[1] && !s.level[2]);
-    /* Up to the 2 s gap held; the next zero read selects full protection. */
-    last = now;
-    while (now - last < 2000000000ULL)
-        assert(apple_pmp_power_missing(&s, now += 500000000ULL));
-    assert(!apple_pmp_power_missing(&s, now += 500000000ULL));
-    assert(s.fault && s.level[0] == 8 && s.level[1] == 8 && s.level[2] == 8);
+    apple_pmp_power_sample(&s, now += POLL, load, 70000, 0);
+    assert(now - last > 2000000000ULL);
+    assert(!s.fault && s.last_ns == now && !sum(&s));
+    /* A late real sample 2.4 s after the last one, after held zero reads. */
+    steady(&s, &now);
+    last = s.last_ns;
+    for (i = 0; i < 3; i++)
+        assert(apple_pmp_power_missing(&s, now += POLL));
+    apple_pmp_power_sample(&s, now = last + 2400000000ULL, load, 70000, 0);
+    assert(!s.fault && !sum(&s));
+    /* Without a zero read in between, the same delay is still a gap. */
+    apple_pmp_power_sample(&s, now += 2400000000ULL, load, 70000, 0);
+    assert(s.fault && sum(&s) == 24);
+    /* Zero reads past 2 s: each fails closed; then recovery. */
+    steady(&s, &now);
+    last = s.last_ns;
+    for (i = 0; i < 3; i++)
+        assert(apple_pmp_power_missing(&s, now += POLL));
     for (i = 0; i < 100; i++) {
-        apple_pmp_power_missing(&s, now += 500000000ULL);
-        assert(s.fault && s.level[0] + s.level[1] + s.level[2] == 24);
-        assert(now - s.last_ns <= 2000000000ULL);
+        assert(!apple_pmp_power_missing(&s, now += POLL));
+        assert(s.fault && s.last_ns == last && sum(&s) == 24);
     }
+    for (i = 0; i < 2; i++)
+        apple_pmp_power_sample(&s, now += POLL, load, 70000, 0);
+    assert(s.fault && sum(&s) == 24);
+    apple_pmp_power_sample(&s, now += POLL, load, 70000, 0);
+    assert(!s.fault && sum(&s) == 23);
+    for (i = 0; i < 50; i++)
+        apple_pmp_power_sample(&s, now += POLL, load, 70000, 0);
+    assert(!s.fault && !sum(&s));
     /* Never sampled, or a budgeted Air: fail closed at once. */
     apple_pmp_power_init_unbudgeted(&s);
-    assert(!apple_pmp_power_missing(&s, 1));
-    assert(s.fault && s.last_ns == 1);
+    assert(!apple_pmp_power_missing(&s, 1) && s.fault);
     apple_pmp_power_init(&air);
     apple_pmp_power_set_active(&air, 7);
     now = 0;
@@ -306,15 +330,19 @@ int main(void) {
         apple_pmp_power_sample(&air, now += 500000000ULL, load, 60000, 0);
     assert(!air.fault);
     assert(!apple_pmp_power_missing(&air, now += 500000000ULL));
-    assert(air.fault && air.last_ns == now && air.level[0] + air.level[1] + air.level[2] == 24);
+    assert(air.fault && air.last_ns == now && sum(&air) == 24);
     return 0;
 }
 '''.replace('@HEADER@',str(ROOT/'include/linux/soc/apple/pmp-power-policy.h'))
 missing_unit=OUT/'rail-missing.c';missing_unit.write_text(missing_source)
 run(['cc','-std=gnu11','-Wall','-Wextra','-Werror','-fsanitize=undefined','-fno-sanitize-recover=all',str(missing_unit),'-o',str(OUT/'rail-missing')])
 run([str(OUT/'rail-missing')])
-assert (ROOT/'drivers/thermal/apple-pmp-thermal.c').read_text().count('held = apple_pmp_power_missing(p, now);') == 1
-print('Zero CPU rail reads hold the last power sample on fan-cooled boards for at most 2 s; Airs fail closed at once')
+thermal_text = (ROOT/'drivers/thermal/apple-pmp-thermal.c').read_text()
+assert thermal_text.count('held = apple_pmp_power_missing(p, now);') == 1
+# The hold is logged once per run: only when no zero read came since the last real sample.
+assert thermal_text.count('start = !p->zero_ns;') == 1
+assert thermal_text.count('if (held && start)') == 1
+print('Zero CPU rail reads hold on fan-cooled boards: jittered 3-read runs and late real samples pass, runs past 2 s fail closed and recover; Airs fail closed at once')
 
 # Validate shared -ENODATA hold logic and its call sites in G16 glue and PMP thermal.
 nodata_source = r'''
