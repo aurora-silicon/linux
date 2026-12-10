@@ -410,5 +410,9 @@ ssize_t sep_stac_ta_read(u8 id, u8 *buf, size_t len);
 void sep_stac_ta_unregister(void);
 void sep_stac_ta_identify(void);
 bool sep_stac_ta_autopair(void);
+int sep_stac_ta_capture_arm(bool enable);
+bool sep_stac_ta_capture_ready(void);
+ssize_t sep_stac_ta_capture_take(u8 *out, size_t cap);
+size_t sep_stac_ta_capture_len(void);
 
 #endif /* SEP_SHIM_H */

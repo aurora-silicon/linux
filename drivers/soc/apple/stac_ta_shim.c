@@ -68,10 +68,11 @@ static struct {
 };
 
 #define SEP_TA_REASM_MAX	16384
+#define SEP_TA_B6_LEN		10818
 #define SEP_TA_DIRECT_MAX	42
 #define SEP_TA_CHUNK_OUT	39
 
-/* The one reply awaited, plus the input reassembler. */
+/* The one reply awaited, plus reassembler and 0xb6 capture slot. */
 static struct {
 	spinlock_t lock;	/* all of it, against the report callback */
 	u8 want;		/* the reply's report ID; 0 while none is awaited */
@@ -88,6 +89,10 @@ static struct {
 	size_t reasm_tail_len;
 	u8 reasm_tail[108];
 	u8 reasm_buf[SEP_TA_REASM_MAX];
+	/* Unsolicited 0xb6 Touch ID capture buffer */
+	bool cap_armed;
+	bool cap_ready;
+	u8 cap_buf[SEP_TA_B6_LEN];
 } sep_ta_rx = {
 	.lock = __SPIN_LOCK_UNLOCKED(sep_ta_rx.lock),
 };
@@ -190,6 +195,8 @@ static void sep_ta_attach(void *ctx, struct apple_ta_device *ta)
 	atomic_set(&sep_ta.dropped, 0);
 	spin_lock_irqsave(&sep_ta_rx.lock, flags);
 	sep_ta_rx.reasm_active = false;
+	sep_ta_rx.cap_armed = false;
+	WRITE_ONCE(sep_ta_rx.cap_ready, false);
 	spin_unlock_irqrestore(&sep_ta_rx.lock, flags);
 	mutex_unlock(&sep_ta.lock);
 	sep_ta.attached(ctx);
@@ -198,14 +205,29 @@ static void sep_ta_attach(void *ctx, struct apple_ta_device *ta)
 static void sep_ta_detach(void *ctx, struct apple_ta_device *ta)
 {
 	unsigned long flags;
+	bool armed;
 	int dropped;
 
 	mutex_lock(&sep_ta.lock);
 	spin_lock_irqsave(&sep_ta_rx.lock, flags);
+	armed = sep_ta_rx.cap_armed;
 	sep_ta_rx.reasm_active = false;
+	sep_ta_rx.cap_armed = false;
+	WRITE_ONCE(sep_ta_rx.cap_ready, false);
 	spin_unlock_irqrestore(&sep_ta_rx.lock, flags);
-	if (sep_ta.ta == ta)
+	if (sep_ta.ta == ta) {
+		/*
+		 * A capture armed when the channel goes away (an unbind of the
+		 * enclave driver, a transport switch): pause the sensor if the
+		 * device is still there. On an unplug the send just fails.
+		 */
+		if (armed) {
+			u8 pause[2] = { 0x78, 0x00 };
+
+			apple_ta_send(ta, HID_FEATURE_REPORT, pause, sizeof(pause));
+		}
 		sep_ta.ta = NULL;
+	}
 	mutex_unlock(&sep_ta.lock);
 	dropped = atomic_xchg(&sep_ta.dropped, 0);
 	if (dropped)
@@ -227,6 +249,11 @@ static bool sep_ta_deliver_logical(const u8 *rep, size_t rlen)
 		}
 		sep_ta_rx.want = 0;
 		complete(&sep_ta_rx.done);
+		return true;
+	}
+	if (sep_ta_rx.cap_armed && rep[0] == 0xb6 && rlen == SEP_TA_B6_LEN) {
+		memcpy(sep_ta_rx.cap_buf, rep, SEP_TA_B6_LEN);
+		WRITE_ONCE(sep_ta_rx.cap_ready, true);
 		return true;
 	}
 	return false;
@@ -606,6 +633,62 @@ void sep_stac_ta_identify(void)
 		queue_work(system_freezable_wq, &sep_ta.identify_work);
 }
 
+int sep_stac_ta_capture_arm(bool enable)
+{
+	u8 cmd[2] = { enable ? 0x7a : 0x78, 0x00 };
+	unsigned long flags;
+	int ret;
+
+	mutex_lock(&sep_ta.lock);
+	if (!sep_ta.ta) {
+		mutex_unlock(&sep_ta.lock);
+		return -ENODEV;
+	}
+	spin_lock_irqsave(&sep_ta_rx.lock, flags);
+	sep_ta_rx.cap_armed = enable;
+	if (enable)
+		WRITE_ONCE(sep_ta_rx.cap_ready, false);
+	spin_unlock_irqrestore(&sep_ta_rx.lock, flags);
+	if (enable)
+		sep_ta_resync();
+	ret = apple_ta_send(sep_ta.ta, HID_FEATURE_REPORT, cmd, sizeof(cmd));
+	if (ret < 0 && enable) {
+		/* The keyboard was not armed: take no frames for a verify. */
+		spin_lock_irqsave(&sep_ta_rx.lock, flags);
+		sep_ta_rx.cap_armed = false;
+		spin_unlock_irqrestore(&sep_ta_rx.lock, flags);
+	}
+	mutex_unlock(&sep_ta.lock);
+	return ret < 0 ? ret : 0;
+}
+
+size_t sep_stac_ta_capture_len(void)
+{
+	return SEP_TA_B6_LEN;
+}
+
+bool sep_stac_ta_capture_ready(void)
+{
+	return READ_ONCE(sep_ta_rx.cap_ready);
+}
+
+ssize_t sep_stac_ta_capture_take(u8 *out, size_t cap)
+{
+	unsigned long flags;
+	ssize_t ret = 0;
+
+	if (cap < SEP_TA_B6_LEN)
+		return -EINVAL;
+	spin_lock_irqsave(&sep_ta_rx.lock, flags);
+	if (READ_ONCE(sep_ta_rx.cap_ready)) {
+		memcpy(out, sep_ta_rx.cap_buf, SEP_TA_B6_LEN);
+		WRITE_ONCE(sep_ta_rx.cap_ready, false);
+		ret = SEP_TA_B6_LEN;
+	}
+	spin_unlock_irqrestore(&sep_ta_rx.lock, flags);
+	return ret;
+}
+
 #else /* !IS_REACHABLE(CONFIG_HID_APPLE_TA) */
 
 int sep_stac_ta_register(void *ctx, sep_stac_ta_event_fn attached,
@@ -640,6 +723,26 @@ void sep_stac_ta_identify(void)
 bool sep_stac_ta_autopair(void)
 {
 	return false;
+}
+
+int sep_stac_ta_capture_arm(bool enable)
+{
+	return -ENODEV;
+}
+
+bool sep_stac_ta_capture_ready(void)
+{
+	return false;
+}
+
+size_t sep_stac_ta_capture_len(void)
+{
+	return 0;
+}
+
+ssize_t sep_stac_ta_capture_take(u8 *out, size_t cap)
+{
+	return 0;
 }
 
 #endif

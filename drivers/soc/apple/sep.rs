@@ -464,8 +464,12 @@ struct EnrolMaterial {
     snapshot_identity: Option<keybag::SnapshotIdentity>,
 }
 
+/// An open image operation: PREPARE_IMAGE_PROCESSING answered, IMAGE_CLEANUP
+/// sent on drop. It holds `sbio_image_lock` for its whole life, so nothing
+/// that must not land inside an image operation (UPDATE_DEVICE_LIST) can.
 struct ImageContext<'a> {
     sep: &'a SepData,
+    _op: MutexGuard<'a, ()>,
 }
 
 impl Drop for ImageContext<'_> {
@@ -513,6 +517,7 @@ enum ImageOutcome {
 
 enum CaptureWait {
     Ready(u32),
+    TaReady,
     Timeout,
     Fault(u8),
     Abandon,
@@ -823,6 +828,12 @@ struct SepData {
     #[pin]
     sbio_exchange_lock: Mutex<()>,
 
+    // One image operation (PREPARE_IMAGE_PROCESSING to IMAGE_CLEANUP) at a
+    // time; taken before the prepare and held by `ImageContext`. The
+    // keyboard client's UPDATE_DEVICE_LIST waits for it.
+    #[pin]
+    sbio_image_lock: Mutex<()>,
+
     #[pin]
     sbio_rx: Mutex<transfer::Reassembly>,
 
@@ -996,6 +1007,8 @@ struct SepData {
     // detach-finalise steps run (see `stac_client`). On from probe; the
     // write-only `ta_session` parameter re-runs a session by hand.
     stac_ta_session: Atomic<bool>,
+    #[pin]
+    pub(crate) ta_bio_device: Mutex<Option<[u8; 20]>>,
 
     // The HDCP endpoint (see `hdcp`): its buffers, the sessions per slot
     // (held for a whole step, so one exchange is in flight), the reply wait,
@@ -1505,6 +1518,7 @@ impl SepData {
                 stac_layout: Atomic::new(0),
                 stac_absent_logged: Atomic::new(false),
                 stac_ta_session: Atomic::new(true),
+                ta_bio_device <- new_mutex!(Option::<[u8; 20]>::None),
                 ool_hdcp <- new_mutex!(Some(ool_hdcp)),
                 hdcp_state <- new_mutex!(hdcp::State::new()),
                 hdcp_rx <- new_mutex!(hdcp::Exchange::new()),
@@ -1539,6 +1553,7 @@ impl SepData {
                 srep_layout: Atomic::new(0),
                 dma_ring <- new_mutex!(Some(dma_ring)),
                 sbio_exchange_lock <- new_mutex!(()),
+                sbio_image_lock <- new_mutex!(()),
                 sbio_rx <- new_mutex!(transfer::Reassembly::new()),
                 sbio_wq <- new_condvar!("SepData::sbio_wq"),
                 sbio_ready: Atomic::new(false),
