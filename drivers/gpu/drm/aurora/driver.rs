@@ -3,7 +3,7 @@
 //! Aurora DRM driver registration, platform probe/unbind, and Device Tree
 //! match table (G15S, G16G, G17P, and the T6050's G17S and G17C).
 
-use core::sync::atomic::{AtomicI64, AtomicU32};
+use core::sync::atomic::AtomicU32;
 use kernel::bindings;
 use kernel::device::{Core, DeviceContext};
 use kernel::dma::{Device as DmaDevice, DmaMask};
@@ -44,7 +44,8 @@ pub(crate) struct AuroraRegData<'a> {
     pub(crate) compute_policy: Option<M5Policy>,
     pub(crate) uat: Arc<Uat>,
     pub(crate) fw: Arc<Firmware>,
-    pub(crate) mem_bytes: AtomicI64,
+    /// GPU memory accounting and admission (stock `memacct::LEDGER`).
+    pub(crate) ledger: crate::gem::Ledger,
     pub(crate) next_vm_id: AtomicU32,
     pub(crate) next_queue_id: AtomicU32,
     /// The device's pools shared between processes.
@@ -193,10 +194,9 @@ impl platform::Driver for AuroraPlatformDriver {
                 .filter(|asc| asc.phys != sgx.phys)
                 .unwrap_or(IoRegion::NONE);
 
-            let mem_pct = crate::module_parameters::mem_limit_pct.value();
             let sf_param = crate::module_parameters::soft_faults.value();
             let soft_faults = sf_param == 1 || (sf_param == 2 && spec.gpu_gen >= 16);
-            let topo = Topology::discover(spec, sgx.base, sgx.size, mem_pct, soft_faults);
+            let topo = Topology::discover(spec, sgx.base, sgx.size, soft_faults);
             if chip_id == 0x6050 {
                 /* Every T6050 board binds the same node; the ID registers name the board (stock
                  * hw/t6050.rs:439). Nothing has reached the firmware yet. */
@@ -357,6 +357,7 @@ impl platform::Driver for AuroraPlatformDriver {
                 let uat_reg = uat.clone();
                 let fw_reg = fw.clone();
                 let quota = crate::file::FileQuota::new(spec)?;
+                let ledger = crate::gem::Ledger::new(topo.memory_limit, topo.client_memory_limit);
                 let reg_init = pin_init!(AuroraRegData {
                     raw_dev,
                     spec,
@@ -364,7 +365,7 @@ impl platform::Driver for AuroraPlatformDriver {
                     compute_policy,
                     uat: uat_reg,
                     fw: fw_reg,
-                    mem_bytes: AtomicI64::new(0),
+                    ledger,
                     next_vm_id: AtomicU32::new(1),
                     next_queue_id: AtomicU32::new(1),
                     quota,

@@ -1359,7 +1359,6 @@ impl Topology {
         spec: &ChipSpec,
         sgx_base: *mut u8,
         sgx_size: u64,
-        mem_limit_pct: u32,
         soft_faults: bool,
     ) -> Self {
         let mut t = Self {
@@ -1431,9 +1430,12 @@ impl Topology {
 
         let ram = shim::sys_ram_bytes();
         t.total_system_ram = if ram != 0 { ram } else { 16u64 << 30 };
-        let pct = u64::from(mem_limit_pct.clamp(10, 95));
-        t.memory_limit = (t.total_system_ram / 100) * pct;
-        t.client_memory_limit = t.memory_limit;
+        /* What userspace may hold that is never reclaimed, which with no idle reclaim is every
+         * user object: stock's shares of RAM, per device and per client, as its GET_PARAMS
+         * exports them for such VMs (`exported_limits`, memacct.rs:306-325). */
+        t.memory_limit = crate::gem::pct_of(t.total_system_ram, crate::gem::UNRECLAIMABLE_PCT);
+        t.client_memory_limit =
+            crate::gem::pct_of(t.total_system_ram, crate::gem::CLIENT_UNRECLAIMABLE_PCT);
 
         if soft_faults {
             t.runtime_caps |= u64::from(uapi::drm_aurora_cap_flags_DRM_AURORA_CAP_SOFT_FAULTS);

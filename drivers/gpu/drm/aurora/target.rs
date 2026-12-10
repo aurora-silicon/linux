@@ -505,9 +505,9 @@ impl GrownObj {
             Place::Whole { align } => (bytes, align),
         };
         let size = usize::try_from(bytes).map_err(|_| ENOMEM)?;
-        let charge = ddev.registration_data_with(|reg| {
-            gem::MemReservation::try_reserve(&reg.mem_bytes, bytes, reg.topo.memory_limit)
-        })?;
+        /* A kernel object: counted, never refused (`gem::Ledger`). */
+        let charge =
+            ddev.registration_data_with(|reg| gem::MemReservation::kernel(&reg.ledger, bytes));
         let bound_dev: &kernel::device::Device<kernel::device::Bound> = ddev.as_ref().as_ref();
         let mem = if cpu {
             PinnedPages::new_mapped(bound_dev.as_raw(), size)?

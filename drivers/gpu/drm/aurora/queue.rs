@@ -2045,20 +2045,18 @@ struct SksmComputeBulk {
     _charge: gem::MemReservation,
 }
 
-/// Charge a graph's retained firmware objects against the same device memory budget as user
-/// BOs, once their sizes are known: a refusal frees them with the graph's other objects.
+/// Count a graph's retained firmware objects in the device's ledger, once their sizes are known:
+/// kernel objects, counted towards the device's limit and never refused (`gem::Ledger`).
 fn charge_retained(
     ddev: &AuroraDrmDevice<kernel::drm::Registered>,
     objs: &[&FwObj],
     extra: Option<&FwObj>,
-) -> Result<gem::MemReservation> {
+) -> gem::MemReservation {
     let mut bytes = extra.map_or(0, |o| o.size as u64);
     for o in objs {
         bytes += o.size as u64;
     }
-    ddev.registration_data_with(|reg| {
-        gem::MemReservation::try_reserve(&reg.mem_bytes, bytes, reg.topo.memory_limit)
-    })
+    ddev.registration_data_with(|reg| gem::MemReservation::kernel(&reg.ledger, bytes))
 }
 
 /// The words a context gives the WorkNodes of its work storage (`Vm::claim_sksm_wn`): one
@@ -2172,7 +2170,7 @@ pub(crate) struct SksmContext {
 }
 
 impl SksmContext {
-    /// A fresh context, its scheduler page and WorkHead seeded, charged to the device's memory.
+    /// A fresh context, its scheduler page and WorkHead seeded, counted in the device's ledger.
     fn new(
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         fw: &Arc<Firmware>,
@@ -2183,7 +2181,10 @@ impl SksmContext {
         if fw.is_killed_sched_page(page.gpu_va) {
             return Err(EBUSY);
         }
-        let charge = charge_retained(ddev, &[&page], None)?;
+        /* A kernel object: counted, never refused (`gem::Ledger`). */
+        let charge = ddev.registration_data_with(|reg| {
+            gem::MemReservation::kernel(&reg.ledger, page.size as u64)
+        });
         let qos_id = fw.sksm_qos_acquire_id().ok_or(EBUSY)?;
         // SAFETY: `page` is 48 KiB WriteCombined DMA memory.
         unsafe { seed_sksm_ctx_state_wc(page.cpu, page.gpu_va) };
@@ -2315,14 +2316,10 @@ impl SksmComputeBulk {
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         lay: &SksmComputeLayout,
     ) -> Result<Self> {
-        /* Count the graph's pages against the same budget as user BOs before allocating any. */
+        /* A kernel object: counted towards the device's limit, never refused (`gem::Ledger`). */
         let charge = ddev.registration_data_with(|reg| {
-            gem::MemReservation::try_reserve(
-                &reg.mem_bytes,
-                lay.pinned_bytes() as u64,
-                reg.topo.memory_limit,
-            )
-        })?;
+            gem::MemReservation::kernel(&reg.ledger, lay.pinned_bytes() as u64)
+        });
         /* USC private-memory pool (pinned pages) with seeded page tables */
         let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
         let pool = lay.pool();
@@ -3244,7 +3241,7 @@ impl SksmComputeGraph {
                 &fl_state,
             ],
             context_high.as_ref(),
-        )?;
+        );
         /* Compute free-list slots occupy 1..=128 as `qid + 1`; render pools occupy 129..=255. */
         let fl_slot = qid + 1;
 
@@ -3872,14 +3869,10 @@ impl SksmRenderBulk {
         fw: &Firmware,
         lay: &SksmRenderLayout,
     ) -> Result<Self> {
-        /* Count the graph's pages against the same budget as user BOs before allocating any. */
+        /* A kernel object: counted towards the device's limit, never refused (`gem::Ledger`). */
         let charge = ddev.registration_data_with(|reg| {
-            gem::MemReservation::try_reserve(
-                &reg.mem_bytes,
-                lay.pinned_bytes() as u64,
-                reg.topo.memory_limit,
-            )
-        })?;
+            gem::MemReservation::kernel(&reg.ledger, lay.pinned_bytes() as u64)
+        });
         let dev = {
             let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
             bound_dev.as_raw()
@@ -4325,9 +4318,8 @@ impl SksmRenderGraph {
         let bytes = ((required - blocks) * self.tvb_blk_bytes) as u64;
         let admitted = idle
             || ddev.registration_data_with(|reg| {
-                let limit = reg.topo.memory_limit;
-                let used = reg.mem_bytes.load(Ordering::Relaxed).max(0) as u64;
-                used.saturating_add(bytes) <= limit - limit / 8
+                let limit = reg.ledger.device_limit();
+                reg.ledger.device_used().saturating_add(bytes) <= limit - limit / 8
             });
         let step = tvb_step(blocks, required, idle, deferred, admitted);
         if step == TvbStep::Defer {
@@ -4870,7 +4862,7 @@ impl SksmRenderGraph {
                     &fl_state,
                 ],
                 None,
-            )?;
+            );
 
             /* Both records name the queue's context (`SksmContext`). */
             let scheduler_va = ctx.scheduler_va();

@@ -15,27 +15,19 @@ use crate::chip::PAGE_SIZE;
 use crate::driver::{AuroraDrmDevice, AuroraDrmDriver};
 use crate::shim::{self, UserptrPin};
 
-/// The memory of the BOs a DRM file created, for its fdinfo: every byte, and those whose pages
-/// are pinned (a userptr's at once, a shmem BO's once its pages were first mapped for the GPU;
-/// nothing unpins them before the BO is freed). Also the memory cgroup of the task that opened
-/// the file, which what its queues' backlog workers allocate is charged to (stock
+/// The memory a DRM file accounts for, as stock's client does (`memacct::Client`): its BOs for its
+/// fdinfo, every byte and those whose pages are pinned (a userptr's at once, a shmem BO's once its
+/// pages were first mapped for the GPU; nothing unpins them before the BO is freed); what it holds
+/// that is never reclaimed, for the per-client limit (`Ledger`); and the memory cgroup of the task
+/// that opened the file, which what its queues' backlog workers allocate is charged to (stock
 /// `memacct::Client`, taken at open, file.rs:716).
 pub(crate) struct FileMem {
     total: AtomicU64,
     resident: AtomicU64,
-    /// Bytes of user memory the file's userptr BOs pin (`try_pin`).
-    pinned: AtomicU64,
+    /// Bytes of the file's user objects, its BOs and userptr BOs, which are never reclaimed
+    /// (stock `Client::unreclaimable`).
+    unreclaimable: AtomicU64,
     memcg: shim::MemCgroup,
-}
-
-/// Percent of RAM one client's pinned user memory stays within: stock's default per-client
-/// limit on what idle reclaim never releases (`CLIENT_UNRECLAIMABLE_PCT`, memacct.rs:130).
-pub(crate) const CLIENT_PIN_PCT: u64 = 50;
-
-/// The bytes of user memory one client may pin of `total_ram`: `CLIENT_PIN_PCT` of it, as stock
-/// takes a percentage of RAM (`pct_of`, memacct.rs:151-158).
-pub(crate) const fn client_pin_limit(total_ram: u64) -> u64 {
-    total_ram / 100 * CLIENT_PIN_PCT + total_ram % 100 * CLIENT_PIN_PCT / 100
 }
 
 impl FileMem {
@@ -44,40 +36,15 @@ impl FileMem {
         Self {
             total: AtomicU64::new(0),
             resident: AtomicU64::new(0),
-            pinned: AtomicU64::new(0),
+            unreclaimable: AtomicU64::new(0),
             memcg: shim::MemCgroup::current(),
         }
     }
 
-    /// Take `bytes` of the file's pinned user memory if it stays within `limit`; else ENOMEM, as
-    /// stock's ledger refuses a userptr over the client's limit before it pins
-    /// (`LEDGER.admit`, file.rs:1299-1307; `Ledger::reserve`, memacct.rs:437-441).
-    pub(crate) fn try_pin(&self, bytes: u64, limit: u64) -> Result {
-        let mut cur = self.pinned.load(Ordering::Relaxed);
-        loop {
-            let next = cur.checked_add(bytes).ok_or(ENOMEM)?;
-            if next > limit {
-                return Err(ENOMEM);
-            }
-            match self
-                .pinned
-                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed)
-            {
-                Ok(_) => return Ok(()),
-                Err(actual) => cur = actual,
-            }
-        }
-    }
-
-    /// Give back `bytes` taken with `try_pin`.
-    pub(crate) fn unpin(&self, bytes: u64) {
-        self.pinned.fetch_sub(bytes, Ordering::AcqRel);
-    }
-
-    /// Bytes of user memory the file's userptr BOs pin.
+    /// Bytes the file holds that are never reclaimed.
     #[cfg(CONFIG_KUNIT = "y")]
-    pub(crate) fn pinned(&self) -> u64 {
-        self.pinned.load(Ordering::Relaxed)
+    pub(crate) fn unreclaimable(&self) -> u64 {
+        self.unreclaimable.load(Ordering::Relaxed)
     }
 
     /// Run `f` charging the pages it populates to the file's memory cgroup, as its ioctls are
@@ -95,132 +62,207 @@ impl FileMem {
     }
 }
 
-pub(crate) struct MemReservation {
-    bytes: i64,
-    counter: *const core::sync::atomic::AtomicI64,
-    /// The creating file's tally, and whether this BO counts as resident in it.
-    file: Option<Arc<FileMem>>,
-    resident: AtomicBool,
-    /// The bytes also count as the file's pinned user memory (`FileMem::try_pin`).
-    pinned: bool,
+/// The share of RAM, in percent, that what is never reclaimed may take on the device: stock's
+/// `UNRECLAIMABLE_PCT` (memacct.rs:127-131).
+pub(crate) const UNRECLAIMABLE_PCT: u64 = 67;
+/// The share of RAM, in percent, that what one client holds and is never reclaimed may take:
+/// stock's `CLIENT_UNRECLAIMABLE_PCT` (memacct.rs:127-131).
+pub(crate) const CLIENT_UNRECLAIMABLE_PCT: u64 = 50;
+
+/// `pct` percent of `total`, as stock takes a share of RAM (`pct_of`, memacct.rs:151-158).
+pub(crate) const fn pct_of(total: u64, pct: u64) -> u64 {
+    total / 100 * pct + total % 100 * pct / 100
 }
 
-// SAFETY: `counter` points to the DRM device's `AtomicI64`, which outlives all GEM BOs.
+/// Add `bytes` to `counter` unless it would then exceed `limit` (0: no limit) together with
+/// `extra`; concurrent callers cannot overshoot (stock `try_add_within`, memacct.rs:198-212).
+fn try_add_within(counter: &AtomicU64, bytes: u64, limit: u64, extra: u64) -> bool {
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        let Some(new) = cur.checked_add(bytes) else {
+            return false;
+        };
+        if limit != 0 && new.saturating_add(extra) > limit {
+            return false;
+        }
+        match counter.compare_exchange_weak(cur, new, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// Take back `bytes` added to `counter` (stock `sub`, memacct.rs:231-237).
+fn sub(counter: &AtomicU64, bytes: u64) {
+    let prev = counter.fetch_sub(bytes, Ordering::AcqRel);
+    if prev < bytes {
+        pr_warn!(
+            "drm_aurora: GPU memory accounting underflow ({} < {})\n",
+            prev,
+            bytes
+        );
+        counter.store(0, Ordering::Relaxed);
+    }
+}
+
+/// The device's GPU memory ledger (stock `memacct::Ledger`). drm/aurora's user VMs have no idle
+/// reclaim: a shmem BO's pages are pinned at its first GPU map and stay until it is freed. So
+/// every user object, a BO or a userptr, counts as memory that is never reclaimed, within stock's
+/// shares of RAM for such memory, per client and per device (`Ledger::admit`, memacct.rs:382-461),
+/// and a refusal fails its creation with ENOMEM. Kernel objects (graphs, pools, contexts and what
+/// they grow) are counted but never refused, as stock's are, and stay out of the user check: the
+/// queues a client opens do not shrink what its objects may take. That last point is where this
+/// departs from stock's path for VMs without reclaim, which counts kernel memory in the device's
+/// check; stock's G17 user VMs have idle reclaim and admit user objects with no size limit at all.
+pub(crate) struct Ledger {
+    /// User objects (stock `user_unreclaimable`).
+    user: AtomicU64,
+    /// Kernel objects (stock `kernel_resident`).
+    kernel: AtomicU64,
+    /// The device's limit on `user`.
+    device_limit: u64,
+    /// Each client's limit on its user objects (`FileMem::unreclaimable`).
+    client_limit: u64,
+}
+
+impl Ledger {
+    pub(crate) const fn new(device_limit: u64, client_limit: u64) -> Self {
+        Self {
+            user: AtomicU64::new(0),
+            kernel: AtomicU64::new(0),
+            device_limit,
+            client_limit,
+        }
+    }
+
+    /// The device's limit (0: none).
+    pub(crate) fn device_limit(&self) -> u64 {
+        self.device_limit
+    }
+
+    /// The bytes held on the device, user and kernel together (stock `unreclaimable_headroom`,
+    /// memacct.rs:350-380), for best-effort kernel growth to leave room.
+    pub(crate) fn device_used(&self) -> u64 {
+        self.user
+            .load(Ordering::Relaxed)
+            .saturating_add(self.kernel.load(Ordering::Relaxed))
+    }
+
+    /// `(user, kernel)` bytes.
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn totals(&self) -> (u64, u64) {
+        (
+            self.user.load(Ordering::Relaxed),
+            self.kernel.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// What a `MemReservation` counts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Charge {
+    /// Nothing: a dma-buf another device exported, charged to its exporter.
+    None,
+    /// A user object of `file`, admitted within the limits (stock `Ledger::admit`).
+    User,
+    /// A kernel object, never refused (stock `kernel_resident`).
+    Kernel,
+}
+
+/// Bytes counted in the device's `Ledger`, given back when this is dropped.
+pub(crate) struct MemReservation {
+    bytes: u64,
+    charge: Charge,
+    ledger: *const Ledger,
+    /// The file a user object counts for.
+    file: Option<Arc<FileMem>>,
+    /// Whether a user BO counts as resident in its file's tally.
+    resident: AtomicBool,
+}
+
+// SAFETY: `ledger` points to the DRM device's `Ledger` (`AuroraRegData::ledger`), which outlives
+// every object holding a reservation.
 unsafe impl Send for MemReservation {}
 // SAFETY: Atomic updates only.
 unsafe impl Sync for MemReservation {}
 
 impl MemReservation {
-    fn none() -> Self {
+    /// No charge: a dma-buf another device exported is charged to its exporter (stock
+    /// `Charge::none`, memacct.rs:752-766).
+    pub(crate) fn none() -> Self {
         Self {
             bytes: 0,
-            counter: core::ptr::null(),
+            charge: Charge::None,
+            ledger: core::ptr::null(),
             file: None,
             resident: AtomicBool::new(false),
-            pinned: false,
         }
     }
 
     /// Count this BO's pages as resident in its file's tally, once.
     fn note_resident(&self) {
-        if let Some(file) = self.file.as_ref() {
+        if let (Charge::User, Some(file)) = (self.charge, self.file.as_ref()) {
             if !self.resident.swap(true, Ordering::Relaxed) {
-                file.resident
-                    .fetch_add(self.bytes as u64, Ordering::Relaxed);
+                file.resident.fetch_add(self.bytes, Ordering::Relaxed);
             }
         }
     }
 
-    pub(crate) fn try_reserve(
-        counter: &core::sync::atomic::AtomicI64,
-        bytes: u64,
-        limit: u64,
-    ) -> Result<Self> {
-        Self::reserve(counter, bytes, limit, None)
-    }
-
-    /// `try_reserve_for` for a userptr BO, whose bytes `file` pins: they also stay within the
-    /// file's `pin_limit` (`FileMem::try_pin`), checked first, as stock checks the client's limit
-    /// with the device's before it pins (memacct.rs:437-441).
-    pub(crate) fn try_reserve_pinned(
-        counter: &core::sync::atomic::AtomicI64,
-        bytes: u64,
-        limit: u64,
-        file: &Arc<FileMem>,
-        pin_limit: u64,
-    ) -> Result<Self> {
-        file.try_pin(bytes, pin_limit)?;
-        match Self::reserve(counter, bytes, limit, Some(file)) {
-            Ok(mut r) => {
-                r.pinned = true;
-                Ok(r)
-            }
-            Err(e) => {
-                file.unpin(bytes);
-                Err(e)
-            }
+    /// A user object of `bytes` that `file` creates, a GEM object or a userptr, admitted as stock
+    /// admits an object of a VM without idle reclaim (`Ledger::admit`, `reserve`,
+    /// memacct.rs:382-461): within the file's limit on its user objects, then within the device's
+    /// on all user objects; else ENOMEM, with nothing taken.
+    pub(crate) fn user(ledger: &Ledger, bytes: u64, file: &Arc<FileMem>) -> Result<Self> {
+        if !try_add_within(&file.unreclaimable, bytes, ledger.client_limit, 0) {
+            return Err(ENOMEM);
         }
+        if !try_add_within(&ledger.user, bytes, ledger.device_limit, 0) {
+            sub(&file.unreclaimable, bytes);
+            return Err(ENOMEM);
+        }
+        file.total.fetch_add(bytes, Ordering::Relaxed);
+        Ok(Self {
+            bytes,
+            charge: Charge::User,
+            ledger: core::ptr::from_ref(ledger),
+            file: Some(file.clone()),
+            resident: AtomicBool::new(false),
+        })
     }
 
-    /// `try_reserve` for a BO `file` created, counted in its fdinfo.
-    fn try_reserve_for(
-        counter: &core::sync::atomic::AtomicI64,
-        bytes: u64,
-        limit: u64,
-        file: &Arc<FileMem>,
-    ) -> Result<Self> {
-        Self::reserve(counter, bytes, limit, Some(file))
-    }
-
-    fn reserve(
-        counter: &core::sync::atomic::AtomicI64,
-        bytes: u64,
-        limit: u64,
-        file: Option<&Arc<FileMem>>,
-    ) -> Result<Self> {
-        let add = i64::try_from(bytes).map_err(|_| ENOMEM)?;
-        let mut cur = counter.load(Ordering::Relaxed);
-        loop {
-            let base = cur.max(0) as u64;
-            if base.saturating_add(bytes) > limit {
-                return Err(ENOMEM);
-            }
-            let next = cur.checked_add(add).ok_or(ENOMEM)?;
-            match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
-                Ok(_) => {
-                    if let Some(file) = file {
-                        file.total.fetch_add(bytes, Ordering::Relaxed);
-                    }
-                    return Ok(Self {
-                        bytes: add,
-                        counter: core::ptr::from_ref(counter),
-                        file: file.cloned(),
-                        resident: AtomicBool::new(false),
-                        pinned: false,
-                    });
-                }
-                Err(actual) => cur = actual,
-            }
+    /// A kernel object: counted, never refused, and not in the user objects' check (stock
+    /// `kernel_resident`, memacct.rs:41-50, 436-441).
+    pub(crate) fn kernel(ledger: &Ledger, bytes: u64) -> Self {
+        ledger.kernel.fetch_add(bytes, Ordering::AcqRel);
+        Self {
+            bytes,
+            charge: Charge::Kernel,
+            ledger: core::ptr::from_ref(ledger),
+            file: None,
+            resident: AtomicBool::new(false),
         }
     }
 }
 
 impl Drop for MemReservation {
     fn drop(&mut self) {
-        if self.bytes != 0 && !self.counter.is_null() {
-            // SAFETY: counter lives on `AuroraRegData` for the lifetime of the DRM device.
-            unsafe {
-                (*self.counter).fetch_sub(self.bytes, Ordering::Relaxed);
-            }
+        if self.ledger.is_null() {
+            return;
         }
-        if let Some(file) = self.file.as_ref() {
-            let bytes = self.bytes as u64;
-            file.total.fetch_sub(bytes, Ordering::Relaxed);
-            if *self.resident.get_mut() {
-                file.resident.fetch_sub(bytes, Ordering::Relaxed);
-            }
-            if self.pinned {
-                file.unpin(bytes);
+        // SAFETY: the ledger lives on `AuroraRegData` for the lifetime of the DRM device.
+        let ledger = unsafe { &*self.ledger };
+        match self.charge {
+            Charge::None => {}
+            Charge::Kernel => sub(&ledger.kernel, self.bytes),
+            Charge::User => {
+                sub(&ledger.user, self.bytes);
+                if let Some(file) = self.file.as_ref() {
+                    sub(&file.unreclaimable, self.bytes);
+                    sub(&file.total, self.bytes);
+                    if *self.resident.get_mut() {
+                        sub(&file.resident, self.bytes);
+                    }
+                }
             }
         }
     }
@@ -331,13 +373,11 @@ pub(crate) fn create_user_bo(
     size: usize,
     flags: u32,
     owner_vm_id: u32,
-    dev_mem_counter: &core::sync::atomic::AtomicI64,
-    memory_limit: u64,
+    ledger: &Ledger,
     file_mem: &Arc<FileMem>,
 ) -> Result<ARef<AuroraBo>> {
     let aligned = align_bo_size(size)?;
-    let reservation =
-        MemReservation::try_reserve_for(dev_mem_counter, aligned as u64, memory_limit, file_mem)?;
+    let reservation = MemReservation::user(ledger, aligned as u64, file_mem)?;
     let map_wc = (flags & uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_WRITEBACK) == 0;
     AuroraBo::new(
         ddev,
@@ -393,24 +433,16 @@ pub(crate) fn create_userptr_bo(
     size: u64,
     flags: u32,
     owner_vm_id: u32,
-    dev_mem_counter: &core::sync::atomic::AtomicI64,
-    memory_limit: u64,
+    ledger: &Ledger,
     file_mem: &Arc<FileMem>,
-    pin_limit: u64,
 ) -> Result<ARef<AuroraBo>> {
     let mask = (PAGE_SIZE as u64) - 1;
     if size == 0 || (userptr & mask) != 0 || (size & mask) != 0 {
         return Err(EINVAL);
     }
-    /* Bounded by the device's limit and the file's share of pinned memory, not RLIMIT_MEMLOCK,
-     * as stock bounds userptr pins (gem.rs:493-501, file.rs:894-898): checked before pinning. */
-    let reservation = MemReservation::try_reserve_pinned(
-        dev_mem_counter,
-        size,
-        memory_limit,
-        file_mem,
-        pin_limit,
-    )?;
+    /* Bounded by the file's and the device's share of RAM, not RLIMIT_MEMLOCK, as stock bounds
+     * userptr pins (gem.rs:493-501, file.rs:894-898, 1299-1307): checked before pinning. */
+    let reservation = MemReservation::user(ledger, size, file_mem)?;
     /* The pin below holds every page. */
     reservation.note_resident();
     let readonly = (flags & uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_USERPTR_RO) != 0;

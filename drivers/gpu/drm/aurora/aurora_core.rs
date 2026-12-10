@@ -36,10 +36,6 @@ kernel::module_platform_driver! {
             default: 2,
             description: "Soft fault mode (0=disabled, 1=enabled, 2=auto: enabled on G16+)",
         },
-        mem_limit_pct: u32 {
-            default: 75,
-            description: "GPU memory limit as percentage of system RAM (10..95)",
-        },
         hang_timeout_ms: u32 {
             default: 5000,
             description: "Hardware hang timeout in milliseconds",
@@ -5378,48 +5374,73 @@ mod tests {
         assert_eq!(prio, 1);
     }
 
-    /// A client's userptr pins stay within stock's per-client share of RAM, refused with ENOMEM
-    /// before pinning, and RLIMIT_MEMLOCK does not bound them (stock gem.rs:493-501,
-    /// file.rs:1299-1307, memacct.rs:130, 437-441); they also count against the device's limit.
+    /// GPU memory is admitted with stock's limits for user VMs without idle reclaim (memacct.rs
+    /// `Ledger::admit`): a user object, a GEM object or a userptr, stays within half of RAM per
+    /// client and 67% per device, counting user objects only, and a refusal takes nothing. Kernel
+    /// objects are counted but never refused, and stay out of the user objects' check. Every
+    /// release gives its bytes back, also after the creating file went (an exported BO its importer
+    /// frees), and an import counts nothing.
     #[test]
-    fn test_userptr_pin_limit() {
-        use core::sync::atomic::{AtomicI64, Ordering};
-        /* Half of RAM, as stock takes a percentage of it. */
-        assert_eq!(gem::client_pin_limit(16 << 30), 8 << 30);
-        assert_eq!(gem::client_pin_limit(199), 99);
-        assert_eq!(gem::client_pin_limit(0), 0);
-
+    fn test_mem_ledger_unreclaimable() {
+        use kernel::sync::Arc;
         let page = 1u64 << 14;
-        let file = kernel::sync::Arc::new(gem::FileMem::new(), GFP_KERNEL);
-        assert!(file.is_ok());
-        let Ok(file) = file else { return };
-        assert!(file.try_pin(3 * page, 4 * page).is_ok());
-        assert_eq!(file.try_pin(2 * page, 4 * page).err(), Some(ENOMEM));
-        assert_eq!(file.pinned(), 3 * page);
-        file.unpin(3 * page);
-        assert_eq!(file.pinned(), 0);
+        /* Stock's shares of RAM. */
+        assert_eq!(
+            gem::pct_of(16 << 30, gem::CLIENT_UNRECLAIMABLE_PCT),
+            8 << 30
+        );
+        assert_eq!(gem::pct_of(199, gem::CLIENT_UNRECLAIMABLE_PCT), 99);
+        assert_eq!(gem::pct_of(100 * page, gem::UNRECLAIMABLE_PCT), 67 * page);
+        let ledger = gem::Ledger::new(67 * page, 50 * page);
+        let a = ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL));
+        let b = ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL));
 
-        /* Through a BO's reservation: the file's share first, then the device's limit. */
-        let dev = AtomicI64::new(0);
-        let a = gem::MemReservation::try_reserve_pinned(&dev, 2 * page, 8 * page, &file, 3 * page);
-        assert!(a.is_ok());
+        /* A client stops at its half: one page more is refused, and nothing is taken. */
+        let a1 = ok!(gem::MemReservation::user(&ledger, 50 * page, &a));
         assert_eq!(
-            (file.pinned(), dev.load(Ordering::Relaxed)),
-            (2 * page, 2 * page as i64)
+            gem::MemReservation::user(&ledger, page, &a).err(),
+            Some(ENOMEM)
         );
-        /* Over the file's share: nothing taken. */
-        let b = gem::MemReservation::try_reserve_pinned(&dev, 2 * page, 8 * page, &file, 3 * page);
-        assert_eq!(b.err(), Some(ENOMEM));
         assert_eq!(
-            (file.pinned(), dev.load(Ordering::Relaxed)),
-            (2 * page, 2 * page as i64)
+            (a.unreclaimable(), ledger.totals()),
+            (50 * page, (50 * page, 0))
         );
-        /* Over the device's limit: the file's share is given back. */
-        let c = gem::MemReservation::try_reserve_pinned(&dev, page, 2 * page, &file, 8 * page);
-        assert_eq!(c.err(), Some(ENOMEM));
-        assert_eq!(file.pinned(), 2 * page);
-        drop(a);
-        assert_eq!((file.pinned(), dev.load(Ordering::Relaxed)), (0, 0));
+        assert_eq!(a.bytes(), (50 * page, 0));
+        /* The device stops at 67% across clients. */
+        let b1 = ok!(gem::MemReservation::user(&ledger, 17 * page, &b));
+        assert_eq!(
+            gem::MemReservation::user(&ledger, page, &b).err(),
+            Some(ENOMEM)
+        );
+        assert_eq!(b.unreclaimable(), 17 * page);
+        drop(b1);
+
+        /* Kernel objects are never refused, even past the device's limit, and user objects still
+         * get their whole share beside them. */
+        let k = gem::MemReservation::kernel(&ledger, 80 * page);
+        assert_eq!(ledger.totals(), (50 * page, 80 * page));
+        assert_eq!(ledger.device_used(), 130 * page);
+        let b2 = ok!(gem::MemReservation::user(&ledger, 17 * page, &b));
+        assert_eq!(ledger.totals(), (67 * page, 80 * page));
+        assert_eq!(b.unreclaimable(), 17 * page);
+        let k2 = gem::MemReservation::kernel(&ledger, page);
+        assert_eq!(
+            gem::MemReservation::user(&ledger, page, &b).err(),
+            Some(ENOMEM)
+        );
+
+        /* Every release gives its bytes back: the creating file can go first (an exported BO
+         * its importer frees later), and an import counts nothing. */
+        drop(b);
+        let imported = gem::MemReservation::none();
+        drop(b2);
+        drop(imported);
+        drop(k);
+        drop(k2);
+        assert_eq!(ledger.totals(), (50 * page, 0));
+        drop(a1);
+        assert_eq!(ledger.totals(), (0, 0));
+        assert_eq!((a.unreclaimable(), a.bytes()), (0, (0, 0)));
     }
 
     /// Classic: a free shared slot goes first to the waiting queue of another VM at the highest
@@ -9459,7 +9480,7 @@ mod tests {
     #[test]
     fn test_m5_initdata_abi_profiles() {
         let spec = ok!(chip::select_t6050(0x0b04_1100, 0x0011_040a));
-        let topo = chip::Topology::discover(spec, core::ptr::null_mut(), 0, 90, false);
+        let topo = chip::Topology::discover(spec, core::ptr::null_mut(), 0, false);
         let opp = chip::OppTable::load(core::ptr::null_mut(), false, 720);
 
         let rd32 = |buf: &[u8], off: usize| -> u32 {

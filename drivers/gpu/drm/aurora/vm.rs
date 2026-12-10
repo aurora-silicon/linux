@@ -1903,14 +1903,10 @@ impl Vm {
             return Ok(());
         }
         let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
-        /* Count the pool against the same budget as user BOs before allocating any of it. */
+        /* A kernel object: counted towards the device's limit, never refused (`gem::Ledger`). */
         let charge = ddev.registration_data_with(|reg| {
-            gem::MemReservation::try_reserve(
-                &reg.mem_bytes,
-                CLASSIC_COMPUTE_VM_BYTES as u64,
-                reg.topo.memory_limit,
-            )
-        })?;
+            gem::MemReservation::kernel(&reg.ledger, CLASSIC_COMPUTE_VM_BYTES as u64)
+        });
         let dev = bound_dev.as_raw();
         let pool = PinnedPages::new(dev, COMPUTE_POOL_BYTES)?;
         let pool_state = PinnedPages::new(dev, COMPUTE_STATE_BYTES)?;
@@ -2526,14 +2522,10 @@ impl Vm {
         let is_g15_abi = spec.is_classic_g15();
         let param_id = pair_id;
 
-        /* Count the pool against the same budget as user BOs before allocating any of it. */
+        /* A kernel object: counted towards the device's limit, never refused (`gem::Ledger`). */
         let charge = ddev.registration_data_with(|reg| {
-            gem::MemReservation::try_reserve(
-                &reg.mem_bytes,
-                CLASSIC_RENDER_POOL_BYTES as u64,
-                reg.topo.memory_limit,
-            )
-        })?;
+            gem::MemReservation::kernel(&reg.ledger, CLASSIC_RENDER_POOL_BYTES as u64)
+        });
 
         let dev = bound_dev.as_raw();
         let pb_heap = PinnedPages::new(dev, PB_HEAP_BYTES)?;

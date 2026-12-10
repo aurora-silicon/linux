@@ -519,8 +519,7 @@ impl AuroraFile {
             args.size as usize,
             args.flags,
             owner_vm_id,
-            &reg.mem_bytes,
-            reg.topo.memory_limit,
+            &reg.ledger,
             &file.inner().mem,
         )?;
         let aligned_size = bo.size() as u64;
@@ -606,10 +605,8 @@ impl AuroraFile {
             args.size,
             args.flags,
             owner_vm_id,
-            &reg.mem_bytes,
-            reg.topo.memory_limit,
+            &reg.ledger,
             &file.inner().mem,
-            gem::client_pin_limit(reg.topo.total_system_ram),
         )?;
         if bind_on_create {
             if let Some(ref vm) = vm_opt {
