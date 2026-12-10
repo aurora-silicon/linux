@@ -4386,6 +4386,34 @@ mod tests {
         assert_eq!(settle(false, 2, 3), FwSettle::Host);
     }
 
+    /// SKSM: a compute command that may read queries orders after the queue's earlier work that
+    /// carries host-written timestamps; while that work is pending, the KICK keeps the command
+    /// for the backlog worker behind the first such fence still pending, instead of waiting, as
+    /// stock's publication waits for such writers (g17/queue/mod.rs:1005-1050).
+    #[test]
+    fn test_ts_barrier_on_worker() {
+        use kernel::dma_fence::RawDmaFence;
+        use queue::first_unsignalled;
+        let slot = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(6, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let (pending, _) = ok!(slot.push(true));
+        let done = ok!(shim::OutFence::new()).arm(&[core::ptr::null_mut()], None);
+        assert!(shim::fence_is_signaled(done.raw()));
+        /* The first still pending is waited behind; signalled ones are passed over. */
+        let fences = [None, Some(done.clone()), Some(pending.clone())];
+        assert_eq!(
+            first_unsignalled(&fences).map(|f| f.raw()),
+            Some(pending.raw())
+        );
+        /* All retired: nothing to wait behind, the command goes on. */
+        assert!(first_unsignalled(&[None, Some(done)]).is_none());
+        assert!(first_unsignalled(&[]).is_none());
+        slot.abort_all(ECANCELED);
+        assert!(first_unsignalled(&fences).is_none());
+    }
+
     /// The backlog worker builds a queue's graphs without holding its lock: a second KICK during
     /// a build takes the lock at once, as stock's submit never waits for its publication worker
     /// (g17/runtime.rs:4838-4896). What was built is put in place under the lock, or handed back

@@ -255,6 +255,16 @@ impl FwWaits {
     }
 }
 
+/// The first of `fences` that has not signalled: what a command waits behind (`kick_core`'s
+/// timestamp barrier).
+pub(crate) fn first_unsignalled(fences: &[Option<Fence>]) -> Option<Fence> {
+    fences
+        .iter()
+        .flatten()
+        .find(|f| !shim::fence_is_signaled(f.raw()))
+        .cloned()
+}
+
 /// What becomes of a wait firmware was to take for another queue's kick of reset generation
 /// `src_gen` (`FwWaits::settled`), in reset generation `rgen`: signalled, it is dropped; of the
 /// same generation, firmware still waits for it; else a recovery may have killed that kick, and
@@ -6539,7 +6549,10 @@ impl Queue {
                      * carries host-written retirement timestamps (e.g. query pools or stamped VkEvents)
                      * that have not yet retired, wait for its completion fence BEFORE entering the kick
                      * gate so `TimestampWrite::write_hardirq()` has written and cleaned the timestamp
-                     * memory before a dependent compute dispatch (such as a GPU VkEvent poll) reads it. */
+                     * memory before a dependent compute dispatch (such as a GPU VkEvent poll) reads it.
+                     * Off the KICK: the command, and the rest of the KICK, go to the backlog worker
+                     * behind that fence, as stock's publication waits for such writers
+                     * (g17/queue/mod.rs:1005-1050), not its submit. */
                     /* Only a compute command that may access queries reads it: stock waits for
                      * such writers only then (`same_engine_wait_completed`,
                      * `cross_engine_wait_completed`, g17/queue/mod.rs:1005-1050). */
@@ -6552,31 +6565,11 @@ impl Queue {
                             if !self.render_busy(&g, 0) && !self.render_busy(&g, 1) {
                                 g.pending_render_ts = false;
                             } else if cmd.compute.prior_render != 0 {
-                                for rf in self.render_pending_of(&g).iter().flatten() {
-                                    // SAFETY: `rf.raw()` is a live referenced `struct dma_fence`.
-                                    let ret = unsafe {
-                                        bindings::dma_fence_wait_timeout(
-                                            rf.raw(),
-                                            true,
-                                            bindings::__msecs_to_jiffies(wait_ms) as isize,
-                                        )
-                                    };
-                                    if ret <= 0 {
-                                        if ret == 0 {
-                                            self.fw.log_kick_timeout(
-                                                "ts_render_wait",
-                                                self.qid,
-                                                self.vm.asid(),
-                                                rend_slot.in_flight() as u32,
-                                                wait_ms,
-                                            );
-                                        }
-                                        return Err(if ret < 0 {
-                                            Error::from_errno(ret as i32)
-                                        } else {
-                                            ETIMEDOUT
-                                        });
-                                    }
+                                if let Some(rf) = first_unsignalled(&self.render_pending_of(&g)) {
+                                    /* Kept for the backlog worker, or requeued by it, behind
+                                     * the render, with the queue's lock released. */
+                                    blocked = Some((ci, tmp_cons, Some(rf)));
+                                    return Err(EAGAIN);
                                 }
                                 if !self.render_busy(&g, 0) && !self.render_busy(&g, 1) {
                                     g.pending_render_ts = false;
@@ -6589,31 +6582,9 @@ impl Queue {
                             if pending.iter().all(Option::is_none) {
                                 g.pending_comp_ts = false;
                             } else if cmd.compute.prior_compute != 0 {
-                                for cf in pending.iter().flatten() {
-                                    // SAFETY: `cf.raw()` is a live referenced `struct dma_fence`.
-                                    let ret = unsafe {
-                                        bindings::dma_fence_wait_timeout(
-                                            cf.raw(),
-                                            true,
-                                            bindings::__msecs_to_jiffies(wait_ms) as isize,
-                                        )
-                                    };
-                                    if ret <= 0 {
-                                        if ret == 0 {
-                                            self.fw.log_kick_timeout(
-                                                "ts_comp_wait",
-                                                self.qid,
-                                                self.vm.asid(),
-                                                comp_slot.in_flight() as u32,
-                                                wait_ms,
-                                            );
-                                        }
-                                        return Err(if ret < 0 {
-                                            Error::from_errno(ret as i32)
-                                        } else {
-                                            ETIMEDOUT
-                                        });
-                                    }
+                                if let Some(cf) = first_unsignalled(&pending) {
+                                    blocked = Some((ci, tmp_cons, Some(cf)));
+                                    return Err(EAGAIN);
                                 }
                                 /* Each channel retires in order: its newest has, so all have. */
                                 g.pending_comp_ts = false;
