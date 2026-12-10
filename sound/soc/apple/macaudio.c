@@ -45,6 +45,8 @@
 #include <uapi/linux/input-event-codes.h>
 #include <uapi/linux/sched/types.h>
 
+#include "../codecs/tas2770.h"
+
 #define DRIVER_NAME "snd-soc-macaudio"
 
 /*
@@ -129,8 +131,6 @@ struct macaudio_platform_cfg {
 	enum macaudio_amp_type amp;
 	enum macaudio_spkr_config speakers;
 	bool stereo;
-	/* The amps' highest gain ("Amp Gain Volume"); not for the SN012776 */
-	int amp_gain;
 	int safe_vol;
 	/*
 	 * The speaker codec's output widget, "OUT" (the TAS and SSM
@@ -185,6 +185,14 @@ struct macaudio_platform_cfg {
 	bool tweeter_hpf_granted;
 	/* The speaker links' DAI format, if not dai_fmt */
 	unsigned int spk_dai_fmt;
+	/*
+	 * Policy, not a hardware fact: a ceiling on each amp's level from the
+	 * ADT, for a machine whose speaker-config rows have not been read on
+	 * real hardware yet. The amp then runs at the lower of its row and
+	 * this value, never above the gain the driver gave it before. Zero:
+	 * no ceiling, the ADT row alone.
+	 */
+	int gain_policy_max;
 	/*
 	 * The speakers can only be fed from the secondary front-end: each
 	 * front-end owns the DMA channel of one serializer (AOP-fed models).
@@ -287,6 +295,7 @@ struct macaudio_snd_data {
 	bool has_speakers;
 	bool has_sense;
 	bool has_safety;
+	int tas_amp_count;
 	unsigned int max_channels;
 	struct gpio_descs *speaker_id_gpios;
 
@@ -2890,48 +2899,80 @@ static bool macaudio_speakers_allowed(const struct macaudio_platform_cfg *cfg)
 }
 
 /*
- * An SN012776's operating level: the second byte of its apple,speaker-config,
- * the amp's row of its group's speaker-config in the Mac's ADT, which the
- * boot loader copies to the amp's node. Only its low five bits are the level.
+ * The loader exports each amp's four-byte row of the Mac's ADT
+ * speaker-config. The row's second byte carries the operating gain.
  */
-#define SN012776_ROW_LEN	4
-#define SN012776_ROW_LEVEL	1
+#define MACAUDIO_AMP_ROW_LEN	4
+#define MACAUDIO_AMP_ROW_LEVEL	1
 #define SN012776_LEVEL_MASK	0x1f
 /* The highest level the amp's "Amp Gain Volume" takes */
 #define SN012776_LEVEL_MAX	0x14
 
-static int macaudio_sn012776_level(struct device_node *amp)
+static int macaudio_amp_level_byte(struct device_node *amp)
 {
-	u8 row[SN012776_ROW_LEN];
-	int level;
+	u8 row[MACAUDIO_AMP_ROW_LEN];
 
-	if (of_property_count_u8_elems(amp, "apple,speaker-config") != SN012776_ROW_LEN ||
-	    of_property_read_u8_array(amp, "apple,speaker-config", row, SN012776_ROW_LEN))
+	if (of_property_count_u8_elems(amp, "apple,speaker-config") != MACAUDIO_AMP_ROW_LEN ||
+	    of_property_read_u8_array(amp, "apple,speaker-config", row, sizeof(row)))
 		return -ENOENT;
 
-	level = row[SN012776_ROW_LEVEL] & SN012776_LEVEL_MASK;
+	return row[MACAUDIO_AMP_ROW_LEVEL];
+}
+
+static int macaudio_sn012776_level(struct device_node *amp)
+{
+	int level = macaudio_amp_level_byte(amp);
+
+	if (level < 0)
+		return level;
+
+	level &= SN012776_LEVEL_MASK;
 	return level <= SN012776_LEVEL_MAX ? level : -ERANGE;
+}
+
+static int macaudio_tas5770_level(struct device_node *amp)
+{
+	int level;
+
+	if (!of_device_is_compatible(amp, "ti,tas5770l"))
+		return -EINVAL;
+
+	level = macaudio_amp_level_byte(amp);
+	if (level < 0)
+		return level;
+
+	/* ASoC uses a zero platform maximum to mean no limit. */
+	return level > 0 && level <= TAS2770_AMP_GAIN_MAX ? level : -ERANGE;
+}
+
+/*
+ * The amp level after the machine's policy ceiling (gain_policy_max), if it
+ * has one. Errors and levels at or below the ceiling pass through.
+ */
+static int macaudio_amp_level_policy(const struct macaudio_platform_cfg *cfg, int level)
+{
+	return cfg->gain_policy_max && level > cfg->gain_policy_max ?
+		cfg->gain_policy_max : level;
 }
 
 /*
  * A fixed ceiling holds only at the amp level it was computed for.
  */
-static bool macaudio_sn012776_level_allowed(const struct macaudio_platform_cfg *cfg,
-					    int level)
+static bool macaudio_amp_level_allowed(const struct macaudio_platform_cfg *cfg, int level)
 {
 	return level >= 0 && (!cfg->spk_fixed_ceiling || level == cfg->spk_ceiling_level);
 }
 
 /*
- * Speakers on SN012776 amps run only when every amp has its level from the
- * Mac, and under a fixed ceiling only at the level that ceiling was computed
- * for; on a v2-only machine every amp also requires its DC-blocker setting
- * from the boot loader. Otherwise the speakers stay off while the jack stays
- * available.
+ * Speakers on SN012776 or TAS5770L amps run only when every amp has its
+ * level from the Mac. A fixed ceiling also requires the level it was
+ * computed for, and on a v2-only machine every amp also requires its
+ * DC-blocker setting from the boot loader. Otherwise the speakers stay off
+ * while the jack stays available.
  */
-static bool macaudio_sn012776_levels_present(struct device *dev,
-					     const struct macaudio_platform_cfg *cfg,
-					     struct device_node *codec)
+static int macaudio_amp_level_count(struct device *dev,
+				   const struct macaudio_platform_cfg *cfg,
+				   struct device_node *codec)
 {
 	struct of_phandle_args args;
 	int i, n, level;
@@ -2942,12 +2983,13 @@ static bool macaudio_sn012776_levels_present(struct device *dev,
 
 		if (of_parse_phandle_with_args(codec, "sound-dai",
 					       "#sound-dai-cells", i, &args))
-			return false;
-		level = macaudio_sn012776_level(args.np);
-		ok = macaudio_sn012776_level_allowed(cfg, level);
+			return 0;
+		level = cfg->amp == AMP_TAS5770 ? macaudio_tas5770_level(args.np) :
+						 macaudio_sn012776_level(args.np);
+		ok = level >= 0 && macaudio_amp_level_allowed(cfg, level);
 		if (level < 0)
 			dev_err(dev, "%pOF: %s amp level from the boot loader\n", args.np,
-				level == -ENOENT ? "no" : "out-of-range");
+				level == -ENOENT ? "no" : "invalid");
 		else if (!ok)
 			dev_err(dev, "%pOF: amp level %d, the fixed ceiling holds only at %d\n",
 				args.np, level, cfg->spk_ceiling_level);
@@ -2959,29 +3001,37 @@ static bool macaudio_sn012776_levels_present(struct device *dev,
 			dev_info(dev, "%pOF: amp level %d from the boot loader\n", args.np, level);
 		of_node_put(args.np);
 		if (!ok)
-			return false;
+			return 0;
 	}
-	return n > 0;
+	return n > 0 ? n : 0;
 }
 
 /*
- * Every SN012776's "Amp Gain Volume" ends at its own level; the lease fixes
- * it there (macaudio_spk_fix_amp_gains()).
+ * Each amp's "Amp Gain Volume" ends at its own level from the ADT. The
+ * lease fixes it there (macaudio_spk_fix_amp_gains()).
  */
-static int macaudio_limit_sn012776_levels(struct snd_soc_card *card)
+static int macaudio_limit_amp_levels(struct snd_soc_card *card)
 {
+	struct macaudio_snd_data *ma = snd_soc_card_get_drvdata(card);
 	struct snd_soc_component *component;
 	char name[SNDRV_CTL_ELEM_ID_NAME_MAXLEN];
-	int level, ret;
+	bool tas = ma->cfg->amp == AMP_TAS5770;
+	const char *compatible = tas ? "ti,tas5770l" : "ti,sn012776";
+	int count = 0, level, ret;
 
 	for_each_card_components(card, component) {
 		struct device_node *np = component->dev->of_node;
 
-		if (!np || !of_device_is_compatible(np, "ti,sn012776"))
+		if (!np || !of_device_is_compatible(np, compatible))
 			continue;
-		level = macaudio_sn012776_level(np);
+		level = tas ? macaudio_tas5770_level(np) : macaudio_sn012776_level(np);
 		if (level < 0)
 			return dev_err_probe(card->dev, level, "%pOF: no amp level\n", np);
+		if (macaudio_amp_level_policy(ma->cfg, level) != level) {
+			dev_info(card->dev, "%pOF: amp level %d from the ADT, held at the policy ceiling %d\n",
+				 np, level, ma->cfg->gain_policy_max);
+			level = ma->cfg->gain_policy_max;
+		}
 		snprintf(name, sizeof(name), "%s%sAmp Gain Volume",
 			 component->name_prefix ?: "",
 			 component->name_prefix ? " " : "");
@@ -2989,7 +3039,12 @@ static int macaudio_limit_sn012776_levels(struct snd_soc_card *card)
 		if (ret != 1)
 			return dev_err_probe(card->dev, ret < 0 ? ret : -EINVAL,
 					     "limit on '%s': %d\n", name, ret);
+		count++;
 	}
+	if (tas && count != ma->tas_amp_count)
+		return dev_err_probe(card->dev, -EINVAL,
+				     "restricted %d of %d TAS amp gains\n",
+				     count, ma->tas_amp_count);
 	return 0;
 }
 
@@ -3209,17 +3264,18 @@ static int macaudio_parse_of(struct macaudio_snd_data *ma)
 				dev_err(card->dev, "driver can't assure safety on this model, disabling speakers\n");
 				continue;
 			}
-			if (ma->cfg->amp == AMP_SN012776) {
+			if (ma->cfg->amp == AMP_SN012776 || ma->cfg->amp == AMP_TAS5770) {
 				struct device_node *spk_codec = of_get_child_by_name(np, "codec");
-				bool levels = spk_codec &&
-					macaudio_sn012776_levels_present(card->dev, ma->cfg,
-									 spk_codec);
+				int levels = spk_codec ?
+					macaudio_amp_level_count(card->dev, ma->cfg, spk_codec) : 0;
 
 				of_node_put(spk_codec);
 				if (!levels) {
 					dev_err(card->dev, "no usable amp configuration from the boot loader, disabling speakers\n");
 					continue;
 				}
+				if (ma->cfg->amp == AMP_TAS5770)
+					ma->tas_amp_count = levels;
 			}
 			ma->has_speakers = 1;
 		}
@@ -4386,8 +4442,6 @@ static int macaudio_set_speaker(struct snd_soc_card *card, const char *prefix, b
 	case AMP_TAS5770:
 		if (ma->cfg->stereo)
 			CHECK_CONCAT(macaudio_set_fixed_enum, "ASI1 Sel", "Left");
-
-		CHECK_CONCAT(snd_soc_limit_volume, "Amp Gain Volume", ma->cfg->amp_gain);
 		break;
 	case AMP_SN012776:
 		if (ma->cfg->stereo)
@@ -4395,7 +4449,7 @@ static int macaudio_set_speaker(struct snd_soc_card *card, const char *prefix, b
 
 		/*
 		 * Each amp's gain ends at its level from the Mac's ADT
-		 * (macaudio_limit_sn012776_levels()). The tweeters' playback
+		 * (macaudio_limit_amp_levels()). The tweeters' playback
 		 * high-pass starts at the codec's highest corner frequency;
 		 * the woofers keep the corner the amps were given from the ADT.
 		 */
@@ -4449,8 +4503,8 @@ static int macaudio_fixup_controls(struct snd_soc_card *card)
 
 	macaudio_protect_sense(card);
 
-	if (ma->cfg->amp == AMP_SN012776) {
-		int ret = macaudio_limit_sn012776_levels(card);
+	if (ma->cfg->amp == AMP_SN012776 || ma->cfg->amp == AMP_TAS5770) {
+		int ret = macaudio_limit_amp_levels(card);
 
 		if (ret)
 			return ret;
@@ -4846,25 +4900,31 @@ static const struct snd_soc_dapm_route macaudio_dapm_routes[] = {
 };
 
 /*
- *	enable	amp		speakers	stereo	gain	safe_vol
+ *	enable	amp		speakers	stereo	safe_vol
  *
- * An SN012776's gain is not here: each amp's operating level comes from the
- * Mac's ADT, through the amp's apple,speaker-config.
+ * Each SN012776 or TAS5770L operating gain comes from the Mac's ADT,
+ * through the amp's apple,speaker-config.
  */
 static struct macaudio_platform_cfg macaudio_j180_cfg = {
-	false,	AMP_SN012776,	SPKR_1W1T,	false,	0,	-20,
+	false,	AMP_SN012776,	SPKR_1W1T,	false,	-20,
 };
-
 static struct macaudio_platform_cfg macaudio_j274_cfg = {
-	true,	AMP_TAS5770,	SPKR_1W,	false,	20,	-20,
+	true,	AMP_TAS5770,	SPKR_1W,	false,	-20,
 };
 
+/*
+ * gain_policy_max 15 is the cap this driver gave the J293 before the gains
+ * came from the ADT, not a value read from the Mac. Nobody has read a
+ * J293's four speaker-config rows on hardware yet, so no J293 amp runs above
+ * its old gain. Drop it once a J293 owner has posted the rows.
+ */
 static struct macaudio_platform_cfg macaudio_j293_cfg = {
-	true,	AMP_TAS5770,	SPKR_2W,	true,	15,	-20,
+	true,	AMP_TAS5770,	SPKR_2W,	true,	-20,
+	.gain_policy_max = 15,
 };
 
 static struct macaudio_platform_cfg macaudio_j313_cfg = {
-	true,	AMP_TAS5770,	SPKR_1W,	true,	10,	-20,
+	true,	AMP_TAS5770,	SPKR_1W,	true,	-20,
 };
 
 /*
@@ -5067,35 +5127,35 @@ static struct macaudio_platform_cfg macaudio_j815_cfg = {
 };
 
 static struct macaudio_platform_cfg macaudio_j314_cfg = {
-	true,	AMP_SN012776,	SPKR_2W1T,	true,	0,	-20,
+	true,	AMP_SN012776,	SPKR_2W1T,	true,	-20,
 };
 
 /* Granted, the tweeters restore their DT corner (see tweeter_hpf_granted) */
 static struct macaudio_platform_cfg macaudio_j316_cfg = {
-	true,	AMP_SN012776,	SPKR_2W1T,	true,	0,	-20,
+	true,	AMP_SN012776,	SPKR_2W1T,	true,	-20,
 	.tweeter_hpf_granted = true,
 };
 
 static struct macaudio_platform_cfg macaudio_j37x_j47x_cfg = {
-	true,	AMP_SN012776,	SPKR_1W,	false,	0,	-20,
+	true,	AMP_SN012776,	SPKR_1W,	false,	-20,
 };
 
 /* Granted, the tweeters restore their DT corner (see tweeter_hpf_granted) */
 static struct macaudio_platform_cfg macaudio_j413_cfg = {
-	true,	AMP_SN012776,	SPKR_1W1T,	true,	0,	-20,
+	true,	AMP_SN012776,	SPKR_1W1T,	true,	-20,
 	.tweeter_hpf_granted = true,
 };
 
 static struct macaudio_platform_cfg macaudio_j415_cfg = {
-	true,	AMP_SN012776,	SPKR_2W1T,	true,	0,	-20,
+	true,	AMP_SN012776,	SPKR_2W1T,	true,	-20,
 };
 
 static struct macaudio_platform_cfg macaudio_j45x_cfg = {
-	false,	AMP_SSM3515,	SPKR_1W1T,	true,	9,	-20, /* TODO: gain?? */
+	false,	AMP_SSM3515,	SPKR_1W1T,	true,	-20,
 };
 
 static struct macaudio_platform_cfg macaudio_j493_cfg = {
-	true,	AMP_SN012776,	SPKR_2W,	true,	0,	-20,
+	true,	AMP_SN012776,	SPKR_2W,	true,	-20,
 };
 
 /*
@@ -5299,7 +5359,7 @@ static struct macaudio_platform_cfg macaudio_j616_jack_cfg = {
 };
 
 static struct macaudio_platform_cfg macaudio_fallback_cfg = {
-	false,	AMP_NONE,	SPKR_NONE,	false,	0,	0,
+	false,	AMP_NONE,	SPKR_NONE,	false,	0,
 };
 
 /*
