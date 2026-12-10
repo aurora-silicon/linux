@@ -2974,17 +2974,21 @@ impl SksmComputeGraph {
         }
     }
 
-    /// Whether the quarantine can let this graph go: firmware acknowledged its kill, or, with
-    /// none posted, its work drained; or a recovery ran since. A posted kill still names the
-    /// context until acknowledged, even once its commands retired, so the QID gets no successor
-    /// before that (stock `Queue::reusable`, `kill_unfinished`).
-    pub(crate) fn can_reclaim(&self, cur_rgen: u64, was_killed: impl Fn(u64) -> bool) -> bool {
-        let settled = if self.kill_cookie != 0 {
-            was_killed(self.kill_cookie)
-        } else {
-            self.is_drained()
-        };
-        settled || cur_rgen > self.quarantine_rgen
+    /// Whether the quarantine can let this graph go (`quarantine_settled`).
+    pub(crate) fn can_reclaim(
+        &self,
+        cur_rgen: u64,
+        stopped: bool,
+        was_killed: impl Fn(u64) -> bool,
+    ) -> bool {
+        let killed = self.kill_cookie != 0;
+        quarantine_settled(
+            killed,
+            killed && was_killed(self.kill_cookie),
+            || self.is_drained(),
+            cur_rgen > self.quarantine_rgen,
+            stopped,
+        )
     }
 
     /// Return every other page this graph maps into a client VM to its freshly created state.
@@ -3515,7 +3519,16 @@ impl SksmComputeGraph {
         if self.submitted == 0 {
             return true;
         }
-        // SAFETY: `SKSM_GRAPH_CURSORS_OFF + 0x80 <= 0xc000` and `SKSM_SUPPORT_STAMP_OFF + 4 <= PAGE_SIZE`.
+        if !self.items_consumed() {
+            return false;
+        }
+        self.last_target_stamp == 0
+            || self.stored_stamp().wrapping_sub(self.last_target_stamp) < 0x8000_0000
+    }
+
+    /// Firmware consumed every item published on the queue (its done and read cursors).
+    fn items_consumed(&self) -> bool {
+        // SAFETY: `SKSM_GRAPH_CURSORS_OFF + 0x80 <= 0xc000`.
         unsafe {
             shim::flush_inval_range(self.graph.cpu.add(SKSM_GRAPH_CURSORS_OFF), 0x80);
             let done = u32::from_le(core::ptr::read_volatile(
@@ -3527,19 +3540,62 @@ impl SksmComputeGraph {
                     .add(SKSM_GRAPH_CURSORS_OFF + 0x30)
                     .cast::<u32>(),
             ));
-            if done != self.item_prod || read != self.item_prod {
-                return false;
-            }
-            if self.last_target_stamp == 0 {
-                return true;
-            }
-            shim::flush_inval_range(self.support.cpu.add(SKSM_SUPPORT_STAMP_OFF), 64);
-            let cur = u32::from_le(core::ptr::read_volatile(
-                self.support.cpu.add(SKSM_SUPPORT_STAMP_OFF).cast::<u32>(),
-            ));
-            cur.wrapping_sub(self.last_target_stamp) < 0x8000_0000
+            done == self.item_prod && read == self.item_prod
         }
     }
+
+    /// The raw completion stamp firmware stored last for the queue.
+    fn stored_stamp(&self) -> u32 {
+        // SAFETY: `SKSM_SUPPORT_STAMP_OFF + 4 <= PAGE_SIZE`.
+        unsafe {
+            shim::flush_inval_range(self.support.cpu.add(SKSM_SUPPORT_STAMP_OFF), 64);
+            u32::from_le(core::ptr::read_volatile(
+                self.support.cpu.add(SKSM_SUPPORT_STAMP_OFF).cast::<u32>(),
+            ))
+        }
+    }
+
+    /// Whether the firmware failed a command of this queue (`fault`, the newest reported one's
+    /// stamp, `StampSlot::compute_fault`) and still holds commands of it that never run
+    /// (`compute_fault_pending`).
+    fn fault_pending(&self, fault: Option<u32>) -> bool {
+        fault.is_some()
+            && self.submitted != 0
+            && compute_fault_pending(
+                fault,
+                self.items_consumed(),
+                self.stored_stamp(),
+                self.last_target_stamp,
+            )
+    }
+}
+
+/// Whether a compute queue's commands still wait on a failure the firmware reported: stock's
+/// `Queue::fault_pending` (g17/queue/compute.rs:1018-1028), which `compute_failed` asks of
+/// every compute queue of a closed context (g17/runtime/compute_exit.rs:742-747). `fault` is the
+/// newest failed command's raw stamp (`StampSlot::note_compute_fault`), which only a firmware
+/// compute fault sets, as only `Event::ComputeFault` and a compute `Event::ChannelError` set
+/// stock's (`Queue::note_fault`, g17/event.rs:82-97, g17/runtime/events.rs:108-116); a restart
+/// that finds a VM guilty does not. The fault stays pending until the queue's commands are
+/// witnessed retired: firmware consumed all of its items (`consumed`) and the stored stamp
+/// (`stored`), or the fault's own when newer, covers the newest command's (`target`, 0 for
+/// none), as stock's witness (`witness_stamp`, `quarantined_retired`,
+/// g17/queue/compute.rs:1030-1037, g17/queue/compute/retirement.rs:206-226).
+pub(crate) const fn compute_fault_pending(
+    fault: Option<u32>,
+    consumed: bool,
+    stored: u32,
+    target: u32,
+) -> bool {
+    let Some(fault) = fault else {
+        return false;
+    };
+    let witness = if crate::fence::stamp_newer(fault, stored) {
+        fault
+    } else {
+        stored
+    };
+    !(consumed && (target == 0 || witness.wrapping_sub(target) < 0x8000_0000))
 }
 
 impl PooledGraph for SksmComputeGraph {
@@ -4315,17 +4371,21 @@ impl SksmRenderGraph {
         }
     }
 
-    /// Whether the quarantine can let this graph go: firmware acknowledged its kill, or, with
-    /// none posted, its work drained; or a recovery ran since. A posted kill still names the
-    /// context until acknowledged, even once its commands retired, so the QID gets no successor
-    /// before that (stock `Queue::reusable`, `kill_unfinished`).
-    pub(crate) fn can_reclaim(&self, cur_rgen: u64, was_killed: impl Fn(u64) -> bool) -> bool {
-        let settled = if self.kill_cookie != 0 {
-            was_killed(self.kill_cookie)
-        } else {
-            self.is_drained()
-        };
-        settled || cur_rgen > self.quarantine_rgen
+    /// Whether the quarantine can let this graph go (`quarantine_settled`).
+    pub(crate) fn can_reclaim(
+        &self,
+        cur_rgen: u64,
+        stopped: bool,
+        was_killed: impl Fn(u64) -> bool,
+    ) -> bool {
+        let killed = self.kill_cookie != 0;
+        quarantine_settled(
+            killed,
+            killed && was_killed(self.kill_cookie),
+            || self.is_drained(),
+            cur_rgen > self.quarantine_rgen,
+            stopped,
+        )
     }
 
     /// The pair's QIDs: tiling, fragment.
@@ -5589,6 +5649,29 @@ pub(crate) const fn failed_open_owner(
     }
 }
 
+/// Whether the quarantine can let a graph go. A graph whose context was killed (`killed`) goes
+/// once firmware acknowledged that kill (`kill_acked`), or has stopped: the kill names the
+/// context and its queues until then, even once their commands retired, so the QID and the
+/// graph get no successor before that, as a stock queue whose context's kill is unfinished is not
+/// reusable and a recovery does not finish it (`Queue::reusable`, `kill_unfinished`,
+/// g17/queue/compute.rs:2196-2228; `Kill::unfinished`, g17/context.rs:279-310; a restart
+/// between a kill's publication and its acknowledgement does not count, `restarted_since`,
+/// g17/context.rs:1466-1481). One with no kill goes once its work drained (`drained`), or once a
+/// recovery ran since its quarantine (`restarted`).
+pub(crate) fn quarantine_settled(
+    killed: bool,
+    kill_acked: bool,
+    drained: impl FnOnce() -> bool,
+    restarted: bool,
+    stopped: bool,
+) -> bool {
+    if killed {
+        kill_acked || stopped
+    } else {
+        restarted || drained()
+    }
+}
+
 /// What a queue's close does with one of its SKSM graphs (`graph_release`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum GraphRelease {
@@ -5605,20 +5688,25 @@ pub(crate) enum GraphRelease {
 /// What a queue's close does with one of its SKSM graphs (`Queue::release_sksm_compute`,
 /// `release_sksm_render`), by the firmware's state (`healthy`, `stopped`) and the graph's: its
 /// work `drained`, a channel-error ack of it firmware has not consumed (`ack_unposted`), its
-/// context `killed` already. Released only when nothing of it remains for firmware. Otherwise
-/// quarantined while firmware runs, its context killed by a healthy firmware unless it was
-/// already: a context is killed at most once (`SksmContext::kill`), as stock kills one only
-/// while no kill of it was published (`kill_releases_render`, `render_kill_eligible`,
+/// context `killed` already, or its context's compute `failed` (`compute_fault_pending`).
+/// Released only when nothing of it remains for firmware and its context's compute did not
+/// fail. Otherwise quarantined while firmware runs, its context killed by a healthy firmware
+/// unless it was already: a context is killed at most once (`SksmContext::kill`), as stock kills
+/// one only while no kill of it was published (`kill_releases_render`, `render_kill_eligible`,
 /// `publish_compute_exit`, g17/runtime/compute_exit.rs:69-80, 322-326, 478-487): on stock, a
 /// second kill of a killed context made the firmware fault on the killed pair's own tiling queue.
+/// A closed context whose compute failed is killed even when its graphs drained, as stock's
+/// `kill_route` takes the kill through the compute exit for it
+/// (g17/runtime/compute_exit.rs:124-134, 469-477).
 pub(crate) const fn graph_release(
     healthy: bool,
     stopped: bool,
     drained: bool,
     ack_unposted: bool,
     killed: bool,
+    failed: bool,
 ) -> GraphRelease {
-    if healthy && drained && !ack_unposted && !killed {
+    if healthy && drained && !ack_unposted && !killed && !failed {
         GraphRelease::Release
     } else if !stopped {
         GraphRelease::Quarantine {
@@ -10840,17 +10928,18 @@ impl Queue {
             );
             match built {
                 Ok(Built::Installed) => continue,
+                /* Built but never bound: nothing of it was published. */
                 Ok(Built::Returned(Prebuilt::Compute(sc))) => {
-                    self.release_sksm_compute(sc, &self.stamp_slot, &mut None);
+                    self.release_sksm_compute(sc, &self.stamp_slot, &mut None, false);
                 }
                 Ok(Built::Returned(Prebuilt::Render(sr))) => {
-                    self.release_sksm_render(sr, &self.render_stamp_slot, &mut None);
+                    self.release_sksm_render(sr, &self.render_stamp_slot, &mut None, false);
                 }
                 Ok(Built::Returned(Prebuilt::ComputeSibling(sib))) => {
                     self.unbuild_compute_sibling(sib);
                 }
                 Ok(Built::Returned(Prebuilt::RenderSibling(mut sib))) => {
-                    self.release_sksm_render(sib.graph, &sib.slot, &mut sib.claim);
+                    self.release_sksm_render(sib.graph, &sib.slot, &mut sib.claim, false);
                 }
                 Ok(Built::Nothing) | Err(_) => {}
             }
@@ -10888,7 +10977,8 @@ impl Queue {
                 };
                 owners.swap_remove(i);
                 if let Some(mut sib) = sib {
-                    if q.release_sksm_render(sib.graph, &sib.slot, &mut sib.claim) {
+                    /* An open queue's idle pair: its context is not closed, so not killed. */
+                    if q.release_sksm_render(sib.graph, &sib.slot, &mut sib.claim, false) {
                         q.vm.note_quarantine();
                     }
                     sib.slot.drain_retired_timestamps();
@@ -10946,7 +11036,7 @@ impl Queue {
     /// Give back a sibling channel built but not bound (`prebuild`).
     fn unbuild_compute_sibling(&self, mut sib: ComputeSibling) {
         let qid = sib.graph.qid;
-        if !self.release_sksm_compute(sib.graph, &sib.slot, &mut sib.claim) {
+        if !self.release_sksm_compute(sib.graph, &sib.slot, &mut sib.claim, false) {
             self.fw.free_qid(qid);
         }
     }
@@ -10961,11 +11051,14 @@ impl Queue {
     /// teardown releases a context once its queues are idle (g17/runtime/teardown.rs:105-140),
     /// before any of its graphs can go to another owner. `used`: a graph published work naming
     /// it. A killed context is not released, nor one whose graphs did not drain or have a
-    /// channel-error ack firmware has not taken: their releases kill it. One firmware does not
+    /// channel-error ack firmware has not taken: their releases kill it. Nor one whose compute
+    /// `failed` (`compute_fault_pending`): stock kills such a context (`kill_route`,
+    /// g17/runtime/compute_exit.rs:124-134), and its graphs' release does. One firmware does not
     /// release is killed. A killed context's graphs go to the quarantine.
     fn release_context(
         &self,
         used: bool,
+        failed: bool,
         drained: impl Fn() -> bool,
         acks_pending: impl Fn(&Firmware) -> bool,
     ) {
@@ -10975,7 +11068,7 @@ impl Queue {
         if used {
             ctx.note_published();
         }
-        if !ctx.published.load(Ordering::Relaxed) || ctx.killed() {
+        if !ctx.published.load(Ordering::Relaxed) || ctx.killed() || failed {
             return;
         }
         let mut done = false;
@@ -11003,13 +11096,15 @@ impl Queue {
 
     /// Give compute channel graph `sc` back once firmware is done with it, as the queue's drop
     /// does for each of its channels: to the pool when it drained and firmware released its
-    /// state, else into the quarantine with `claim`. `slot` is the channel's stamp slot. True when
-    /// the graph went to the quarantine, which keeps its QID and the VM.
+    /// state, else into the quarantine with `claim`. `slot` is the channel's stamp slot; `failed`,
+    /// that the queue's context's compute failed (`graph_release`). True when the graph went to
+    /// the quarantine, which keeps its QID and the VM.
     fn release_sksm_compute(
         &self,
         mut sc: KBox<SksmComputeGraph>,
         slot: &StampSlot,
         claim: &mut Option<QuotaClaim>,
+        failed: bool,
     ) -> bool {
         let qid = sc.qid;
         let mut kept = false;
@@ -11039,6 +11134,7 @@ impl Queue {
             drained,
             ack_unposted,
             sc.ctx.killed(),
+            failed,
         );
         if route == GraphRelease::Release {
             if sc.submitted > 0 {
@@ -11130,13 +11226,15 @@ impl Queue {
 
     /// Give render graph `sr` back once firmware is done with it, as the queue's drop does for
     /// each of its render pairs: to the pool when it drained and firmware released its state,
-    /// else into the quarantine with `claim`. `slot` is the pair's stamp slot. True when the
-    /// graph went to the quarantine, which keeps the VM.
+    /// else into the quarantine with `claim`. `slot` is the pair's stamp slot; `failed`, that the
+    /// queue's context's compute failed (`graph_release`). True when the graph went to the
+    /// quarantine, which keeps the VM.
     fn release_sksm_render(
         &self,
         mut sr: KBox<SksmRenderGraph>,
         slot: &StampSlot,
         claim: &mut Option<QuotaClaim>,
+        failed: bool,
     ) -> bool {
         let mut kept = false;
         let mut drained = sr.is_drained();
@@ -11164,6 +11262,7 @@ impl Queue {
             drained,
             ack_unposted,
             sr.ctx.killed(),
+            failed,
         );
         if route == GraphRelease::Release {
             if sr.submitted > 0 {
@@ -11319,6 +11418,17 @@ impl Queue {
                     fsleep(Delta::from_millis(1));
                 }
             }
+            /* Whether the context's compute failed: the firmware failed a command of a compute
+             * queue of it and still holds commands of it (stock `compute_failed`,
+             * g17/runtime/compute_exit.rs:742-747). Its context is then killed, once, and none of
+             * its graphs goes back before the kill is acknowledged (`graph_release`,
+             * `quarantine_settled`). */
+            let failed = sksm_siblings
+                .iter()
+                .any(|s| s.graph.fault_pending(s.slot.compute_fault()))
+                || sksm_comp
+                    .as_deref()
+                    .is_some_and(|g| g.fault_pending(self.stamp_slot.compute_fault()));
             /* The queue's context first, before any graph can go to another owner. */
             {
                 let comps = || {
@@ -11331,6 +11441,7 @@ impl Queue {
                     || Iterator::chain(rend_sib.iter().map(|s| &*s.graph), sksm_rend.as_deref());
                 self.release_context(
                     comps().any(|g| g.submitted > 0) || rends().any(|g| g.submitted > 0),
+                    failed,
                     || comps().all(|g| g.is_drained()) && rends().all(|g| g.is_drained()),
                     |fw| {
                         comps().any(|g| fw.channel_ack_pending(&[g.qid], true))
@@ -11342,7 +11453,7 @@ impl Queue {
              * (`rollback_unpublished_compute`, g17/runtime.rs:1311-1320). */
             for mut sib in sksm_siblings {
                 let qid = sib.graph.qid;
-                let kept = self.release_sksm_compute(sib.graph, &sib.slot, &mut sib.claim);
+                let kept = self.release_sksm_compute(sib.graph, &sib.slot, &mut sib.claim, failed);
                 sib.slot.drain_retired_timestamps();
                 if !kept {
                     self.fw.free_qid(qid);
@@ -11351,17 +11462,18 @@ impl Queue {
             }
             if let Some(sc) = sksm_comp {
                 keep_qid_quarantined =
-                    self.release_sksm_compute(sc, &self.stamp_slot, &mut qid_claim);
+                    self.release_sksm_compute(sc, &self.stamp_slot, &mut qid_claim, failed);
                 quarantined_vm |= keep_qid_quarantined;
             }
             /* The second render pair before the queue's own, as compute siblings go first. */
             if let Some(mut sib) = rend_sib {
-                quarantined_vm |= self.release_sksm_render(sib.graph, &sib.slot, &mut sib.claim);
+                quarantined_vm |=
+                    self.release_sksm_render(sib.graph, &sib.slot, &mut sib.claim, failed);
                 sib.slot.drain_retired_timestamps();
             }
             if let Some(sr) = sksm_rend {
                 quarantined_vm |=
-                    self.release_sksm_render(sr, &self.render_stamp_slot, &mut rend_claim);
+                    self.release_sksm_render(sr, &self.render_stamp_slot, &mut rend_claim, failed);
             }
         }
         Released {

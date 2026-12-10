@@ -4159,6 +4159,9 @@ impl Firmware {
         if compute {
             let slots = self.slots.lock();
             if let Some(ent) = slots[qid as usize].as_ref() {
+                /* The queue's teardown kills its context while the firmware holds commands of
+                 * it (`queue::compute_fault_pending`). */
+                ent.slot.note_compute_fault(stamp);
                 /* Work the stamp cell shows finished retires first; the named command fails
                  * only if it is one this queue has pending, and only then is its VM faulted. */
                 // SAFETY: as in `retire_qid_hardirq`.
@@ -7714,10 +7717,12 @@ impl Firmware {
     }
 
     /// Reclaim quarantined SKSM compute/render graphs whose firmware contexts have
-    /// finished draining, acknowledged `ContextKill` (`EVENT_TAG_CTX_KILLED`), or
-    /// crossed a full GPU recovery (`reset_generation` advanced).
+    /// acknowledged `ContextKill` (`EVENT_TAG_CTX_KILLED`), or, with no kill posted, finished
+    /// draining or crossed a full GPU recovery (`reset_generation` advanced); every one once
+    /// firmware stopped (`queue::quarantine_settled`).
     pub(crate) fn reclaim_quarantined_sksm(&self) {
         let cur_rgen = self.reset_generation();
+        let stopped = self.stopped();
         /* After a `fail_stop`, firmware may still run and drain a graph's work; nothing it can
          * still use is freed until it stopped (as for Classic, 90f8436d). */
         if !self.is_healthy() && !self.stopped() {
@@ -7729,7 +7734,7 @@ impl Firmware {
         reclaim_ready(
             &self.quarantined_sksm_comp,
             |g| {
-                g.can_reclaim(cur_rgen, |c| self.was_cookie_killed(c))
+                g.can_reclaim(cur_rgen, stopped, |c| self.was_cookie_killed(c))
                     && !self.channel_ack_pending(&[g.qid], false)
             },
             |mut g| {
@@ -7745,7 +7750,7 @@ impl Firmware {
         reclaim_ready(
             &self.quarantined_sksm_render,
             |g| {
-                g.can_reclaim(cur_rgen, |c| self.was_cookie_killed(c))
+                g.can_reclaim(cur_rgen, stopped, |c| self.was_cookie_killed(c))
                     && !self.channel_ack_pending(&g.qids(), false)
             },
             |mut g| {

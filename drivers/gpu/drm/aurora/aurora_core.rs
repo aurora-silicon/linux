@@ -4534,45 +4534,159 @@ mod tests {
     fn test_graph_release_kills_once() {
         use queue::{graph_release, GraphRelease};
         let quarantine = |kill| GraphRelease::Quarantine { kill };
-        /* (healthy, stopped, drained, ack_unposted, killed) */
+        /* (healthy, stopped, drained, ack_unposted, killed, failed) */
         assert_eq!(
-            graph_release(true, false, true, false, false),
+            graph_release(true, false, true, false, false, false),
             GraphRelease::Release
         );
         /* Work still in it: its context is killed, once. */
         assert_eq!(
-            graph_release(true, false, false, false, false),
+            graph_release(true, false, false, false, false, false),
             quarantine(true)
         );
         assert_eq!(
-            graph_release(true, false, false, false, true),
+            graph_release(true, false, false, false, true, false),
             quarantine(false)
         );
         /* A killed context's drained graph waits for the kill's acknowledgement, unkilled
          * again. */
         assert_eq!(
-            graph_release(true, false, true, false, true),
+            graph_release(true, false, true, false, true, false),
             quarantine(false)
         );
         /* A channel-error ack firmware has not consumed names the queue: it stays. */
         assert_eq!(
-            graph_release(true, false, true, true, false),
+            graph_release(true, false, true, true, false, false),
             quarantine(true)
         );
         /* An unhealthy firmware that still runs takes no release and no kill. */
         assert_eq!(
-            graph_release(false, false, true, false, false),
+            graph_release(false, false, true, false, false, false),
             quarantine(false)
         );
         /* A stopped one runs nothing of it any more. */
         assert_eq!(
-            graph_release(false, true, false, false, false),
+            graph_release(false, true, false, false, false, false),
             GraphRelease::Free
         );
         assert_eq!(
-            graph_release(false, true, true, false, true),
+            graph_release(false, true, true, false, true, false),
             GraphRelease::Free
         );
+    }
+
+    /// A closed context whose compute failed is killed even when its graphs drained, as stock's
+    /// `kill_route` takes the kill through its compute exit when `compute_failed`
+    /// (g17/runtime/compute_exit.rs:124-134, 469-477, 742-747), and only once; its graphs then
+    /// wait in the quarantine for that kill's acknowledgement, which a recovery does not stand
+    /// in for (`quarantine_settled`). A drained one whose compute did not fail goes back as before.
+    #[test]
+    fn test_failed_context_killed_once_before_pooling() {
+        use queue::{graph_release, quarantine_settled, GraphRelease};
+        let quarantine = |kill| GraphRelease::Quarantine { kill };
+        /* (healthy, stopped, drained, ack_unposted, killed, failed) */
+        assert_eq!(
+            graph_release(true, false, true, false, false, false),
+            GraphRelease::Release
+        );
+        assert_eq!(
+            graph_release(true, false, true, false, false, true),
+            quarantine(true)
+        );
+        /* Its other graphs, after the first one's kill: no second kill. */
+        assert_eq!(
+            graph_release(true, false, true, false, true, true),
+            quarantine(false)
+        );
+        /* A stopped firmware runs none of it. */
+        assert_eq!(
+            graph_release(false, true, true, false, false, true),
+            GraphRelease::Free
+        );
+        /* (killed, kill_acked, drained, restarted, stopped): the killed graph stays until the
+         * kill is acknowledged, whatever restarts happened, or until firmware stopped. */
+        let never = || -> bool { false };
+        assert!(!quarantine_settled(true, false, || true, false, false));
+        assert!(!quarantine_settled(true, false, || true, true, false));
+        assert!(quarantine_settled(true, true, never, false, false));
+        assert!(quarantine_settled(true, false, never, false, true));
+        /* Without a kill, as before: once drained, or after a recovery. */
+        assert!(quarantine_settled(false, false, || true, false, false));
+        assert!(quarantine_settled(false, false, never, true, false));
+        assert!(!quarantine_settled(false, false, never, false, false));
+    }
+
+    /// Stock's compute failure is a firmware compute fault whose queue's commands are not yet
+    /// witnessed retired (`Queue::fault_pending`, g17/queue/compute.rs:1018-1037), its witness
+    /// the stored stamp or the fault's own when newer, over a consumed ring (`quarantined_retired`,
+    /// g17/queue/compute/retirement.rs:206-226). The slot keeps the newest fault (`note_fault`).
+    #[test]
+    fn test_compute_fault_pending() {
+        use queue::compute_fault_pending;
+        /* Raw stamps: kick n stamps n * 0x100. Commands up to kick 7 published. */
+        let target = 7 * 0x100;
+        /* (fault, consumed, stored, target) */
+        assert!(!compute_fault_pending(None, false, 0, target));
+        /* Kick 5 failed, 6 and 7 never run: held. */
+        assert!(compute_fault_pending(
+            Some(5 * 0x100),
+            true,
+            4 * 0x100,
+            target
+        ));
+        assert!(compute_fault_pending(
+            Some(5 * 0x100),
+            false,
+            4 * 0x100,
+            target
+        ));
+        /* The last kick failed and firmware consumed the ring: its fault witnesses it. */
+        assert!(!compute_fault_pending(
+            Some(7 * 0x100),
+            true,
+            6 * 0x100,
+            target
+        ));
+        /* ... but not while firmware still holds an item of it. */
+        assert!(compute_fault_pending(
+            Some(7 * 0x100),
+            false,
+            6 * 0x100,
+            target
+        ));
+        /* A later stamp stored after the fault witnesses everything. */
+        assert!(!compute_fault_pending(
+            Some(5 * 0x100),
+            true,
+            7 * 0x100,
+            target
+        ));
+        /* Across the stamp wrap. */
+        assert!(!compute_fault_pending(
+            Some(0x100),
+            true,
+            0xffff_ff00,
+            0x100
+        ));
+        assert!(compute_fault_pending(
+            Some(0xffff_ff00),
+            true,
+            0xffff_fe00,
+            0x100
+        ));
+
+        let slot = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(32, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        assert_eq!(slot.compute_fault(), None);
+        slot.note_compute_fault(5 * 0x100);
+        slot.note_compute_fault(3 * 0x100);
+        assert_eq!(slot.compute_fault(), Some(5 * 0x100));
+        slot.note_compute_fault(0);
+        assert_eq!(slot.compute_fault(), Some(5 * 0x100));
+        slot.note_compute_fault(9 * 0x100);
+        assert_eq!(slot.compute_fault(), Some(9 * 0x100));
     }
 
     /// The J700 integ-8 wide dEQP-VK pass at `--jobs 4` (2026-12-10, kernel 6b33ef837a52,

@@ -716,6 +716,12 @@ const LATE_KICKS: usize = 16;
 /// How long an event's noted completion keeps the stamps read again (`needs_rescan`): stock's
 /// `RENDER_EVENT_MASK_GRACE_NS`, ten 50 us rescans (g17/runtime/render/observe.rs:10-13).
 const EVENT_NOTED_GRACE_NS: u64 = 500_000;
+/// Raw completion stamp `a` is newer than `b` (stock `retirement::stamp_newer`,
+/// g17/queue/compute/retirement.rs:56-59).
+pub(crate) const fn stamp_newer(a: u32, b: u32) -> bool {
+    let delta = a.wrapping_sub(b);
+    delta != 0 && delta < 0x8000_0000
+}
 
 // SAFETY: `vm_status_ptr` points to a pinned shmem vmap detached under `SpinLockIrq` before drop;
 // `FwTimes` records and `ticks` words stay mapped while their entries can retire; `worker` is
@@ -753,6 +759,9 @@ pub(crate) struct StampSlot {
     /// M5: the cookie of the ContextKill the watchdog posted for this slot's timed-out compute
     /// context, which the queue's teardown takes over instead of posting another; 0 for none.
     watchdog_kill: AtomicU64,
+    /// SKSM compute: the stamp of the newest command the firmware reported failed
+    /// (`note_compute_fault`), with bit 32 set; 0 for none.
+    compute_fault: AtomicU64,
     /// G17P render pair: a firmware restart blamed its work as collateral while
     /// `newest_executed` read `mark - 1` (`note_collateral`); 0 for none.
     collateral: AtomicU64,
@@ -857,6 +866,7 @@ impl StampSlot {
             retired_at_ns: AtomicU64::new(0),
             allowance_ms: AtomicU32::new(0),
             watchdog_kill: AtomicU64::new(0),
+            compute_fault: AtomicU64::new(0),
             collateral: AtomicU64::new(0),
             running_restart: AtomicU64::new(0),
             running_mark: AtomicU64::new(0),
@@ -1655,6 +1665,34 @@ impl StampSlot {
     /// or 0.
     pub(crate) fn watchdog_kill(&self) -> u64 {
         self.watchdog_kill.load(Ordering::Acquire)
+    }
+
+    /// The firmware failed the command of this compute slot whose raw completion stamp is
+    /// `stamp` (`Event::ComputeFault`, or a `ChannelError` of the compute engine). The newest
+    /// such stamp is kept, as stock keeps its queue's (`Queue::note_fault`,
+    /// g17/queue/compute.rs:987-998, from `compute_fault`, g17/runtime/events.rs:108-116 and
+    /// g17/event.rs:82-97). Any context.
+    pub(crate) fn note_compute_fault(&self, stamp: u32) {
+        let new = (1u64 << 32) | u64::from(stamp);
+        let mut old = self.compute_fault.load(Ordering::Acquire);
+        while old == 0 || stamp_newer(stamp, old as u32) {
+            match self.compute_fault.compare_exchange_weak(
+                old,
+                new,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(seen) => old = seen,
+            }
+        }
+    }
+
+    /// The raw stamp of the newest command of this slot the firmware reported failed
+    /// (`note_compute_fault`), if any.
+    pub(crate) fn compute_fault(&self) -> Option<u32> {
+        let v = self.compute_fault.load(Ordering::Acquire);
+        (v != 0).then_some(v as u32)
     }
 
     /// A stage of the oldest pending command moved (a render's tiling stamp): it made progress
