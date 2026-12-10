@@ -2687,6 +2687,9 @@ pub(crate) struct Firmware {
     sksm_tvb_queue: SpinLockIrq<TvbGrowQueue>,
     #[pin]
     classic_tx: Mutex<ClassicTxState>,
+    /// Classic: the renders published on the device, every queue and VM, for a render's work UUID
+    /// (stock's engine-wide `draw`, g16/engine.rs:4116).
+    classic_draws: AtomicU64,
     #[pin]
     sksm_tx: Mutex<SksmTxState>,
     #[pin]
@@ -2912,6 +2915,7 @@ impl Firmware {
                     reserved: [0; 12],
                     devctl_prod: 1,
                 }),
+                classic_draws: AtomicU64::new(0),
                 sksm_tx <- new_mutex!(SksmTxState {
                     work_prod: [0; 12],
                     work_reserved: [0; 12],
@@ -5368,6 +5372,14 @@ impl Firmware {
 
     /// Publish performance state `target` in the GLOBALS p-state selectors, in hundredths
     /// (stock g16/power.rs:593-596; 26B123 offsets 0x8c, 0x90 and 0x9c).
+    /// Classic: the engine-wide ordinal of the render being published, from 1, and its work UUID,
+    /// one more: stock's `draw` and `uuid: draw + 1` (g16/engine.rs:2771, 4116), so two pairs or
+    /// VMs never give firmware one UUID.
+    pub(crate) fn classic_next_draw_uuid(&self) -> u32 {
+        let draw = self.classic_draws.fetch_add(1, Ordering::Relaxed) + 1;
+        (draw as u32).wrapping_add(1)
+    }
+
     fn classic_publish_pstate(&self, target: u32) {
         let g = self.classic_globals_cpu.load(Ordering::Acquire) as usize as *mut u8;
         if g.is_null() {

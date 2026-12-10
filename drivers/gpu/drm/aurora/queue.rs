@@ -8891,7 +8891,7 @@ impl Queue {
                         let is_first_r = !pipe.registered;
                         let prev_submitted = pipe.submitted;
                         let prev_fs_target = pipe.last_target;
-                        let draw_uuid = (pipe.submitted as u32).wrapping_add(1);
+                        let draw_uuid = self.fw.classic_next_draw_uuid();
                         pipe.submitted = pipe.submitted.wrapping_add(1);
                         pipe.last_target = target_stamp;
                         pipe.last_rgen = prepared_rgen;
