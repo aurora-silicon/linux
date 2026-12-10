@@ -1447,6 +1447,66 @@ struct QidPool {
     bitmap: [u64; 2], /* 128 QIDs: [0..32) and [64..96) render TA/FS pairs, [32..64) compute */
 }
 
+/// The queue a firmware restart blames: the restart record's stamp field when it names a QID,
+/// else -1 (stock `RestartEventRecord`, g17/fw/channels.rs:52-60, `{tag, generation: u64, stamp:
+/// i32}`, whose stamp `State::request` takes as the blamed QID when it is in `0..QIDS`, -1 being
+/// no attribution, g17/recovery.rs:277-301). `stamp` is the record's third word after the tag.
+pub(crate) fn restart_blamed_qid(stamp: u32) -> i32 {
+    if stamp < MAX_QIDS {
+        stamp as i32
+    } else {
+        -1
+    }
+}
+
+/// An M5 firmware restart's verdict (`m5_restart_culprit`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum M5Restart {
+    /// The blamed queue is a render queue of this ASID's VM with work in flight: the VM is guilty.
+    Guilty(u32),
+    /// The blamed queue is a compute queue, which a restart does not fail.
+    Compute,
+    /// The blamed queue holds nothing in flight.
+    Idle,
+    /// No queue holds the blamed QID, or the restart blames none.
+    Unowned,
+}
+
+/// Whose hang an M5 (HAL300) firmware restart is, as stock judges one there. M5 firmware leaves
+/// no evidence to check its blame against: its recovery record and slot mask are only logged,
+/// and no slot keys are sampled, so the firmware's blame stands unconfirmed (`Attribution::Firmware`,
+/// g17/initdata.rs:2315-2323, g17/recovery/attribution.rs:189-193, 241-244), and M5 keeps no
+/// collateral marks, so a first blame counts (`marks_collateral`, `collateral_before` and
+/// `note_collateral` are off on M5, g17/runtime/events.rs:256-268). That blame fails only a
+/// render: `settle_blamed_render` looks for the render pair holding the QID
+/// (g17/runtime/render/settle.rs:285-302), whose VM then fails with EIO and loses its device
+/// (`fail_after_observation`, g17/queue/render.rs:3617-3716). A blamed compute queue's command is
+/// not failed by the restart, and a queue with nothing in flight leaves the blame unresolved
+/// (`oldest_spared` None, g17/recovery.rs:636-638). `candidates` are the queues registered as the
+/// blamed QID's owner was at the event: `(fs or compute QID, TA QID or u32::MAX, ASID, commands
+/// in flight)`.
+pub(crate) fn m5_restart_culprit(
+    blamed_qid: i32,
+    candidates: impl IntoIterator<Item = (u32, u32, u32, usize)>,
+) -> M5Restart {
+    let Ok(blamed) = u32::try_from(blamed_qid) else {
+        return M5Restart::Unowned;
+    };
+    let Some((_, aux, asid, in_flight)) = candidates
+        .into_iter()
+        .find(|&(qid, aux, _, _)| qid == blamed || aux == blamed)
+    else {
+        return M5Restart::Unowned;
+    };
+    if aux == u32::MAX {
+        M5Restart::Compute
+    } else if in_flight == 0 {
+        M5Restart::Idle
+    } else {
+        M5Restart::Guilty(asid)
+    }
+}
+
 struct SlotEntry {
     slot: Arc<StampSlot>,
     user_stamp_cpu: usize,
@@ -3466,13 +3526,16 @@ impl Firmware {
                         self.classic_last_fault_addr.store(faddr, Ordering::Release);
                         /* Which registration the QID names now: a queue dropped before the
                          * recovery runs frees its QID, and its next owner is not to blame. */
+                        let blamed_qid = restart_blamed_qid(w2);
                         let (blamed_gen, fault_gen) = {
                             let slots = self.slots.lock();
                             let blamed = slots
                                 .iter()
                                 .enumerate()
                                 .filter_map(|(q, e)| e.as_ref().map(|e| (q, e)))
-                                .find(|(q, e)| *q as u32 == w2 || e.aux_qid == w2)
+                                .find(|(q, e)| {
+                                    blamed_qid >= 0 && (*q as u32 == w2 || e.aux_qid == w2)
+                                })
                                 .map_or(0, |(_, e)| e.reg_gen);
                             (blamed, self.slot_reg_gen.load(Ordering::Relaxed))
                         };
@@ -3481,7 +3544,7 @@ impl Firmware {
                         self.classic_last_fault_gen
                             .store(fault_gen, Ordering::Release);
                         self.classic_last_blamed_qid
-                            .store(w2 as i32, Ordering::Release);
+                            .store(blamed_qid, Ordering::Release);
                         let w = self.classic_recovery_work.load(Ordering::Acquire) as usize
                             as *mut shim::WorkCtx;
                         let _ = shim::work_queue(w);
@@ -6216,6 +6279,13 @@ impl Firmware {
                 let verdict = (!is_classic && !is_m5).then(|| {
                     self.g17p_restart_verdict(fw_gen, blamed_qid, blamed_gen, fault_asid, fault_gen)
                 });
+                /* M5: the VM of a blamed render in flight at the halt, as stock judges M5
+                 * restarts (`m5_restart_culprit`). */
+                let m5_guilty = if is_m5 {
+                    self.m5_restart_verdict(fw_gen, blamed_qid, blamed_gen)
+                } else {
+                    None
+                };
 
                 /* Wait for any in-progress host kick publishers to drain out of rings/PointerBlocks
                  * before publishing recovery targets and acknowledging phase = 2, as stock's
@@ -6359,10 +6429,20 @@ impl Firmware {
                             }
                             continue;
                         }
-                        let guilty = (blamed_qid >= 0
-                            && ent.reg_gen == blamed_gen
-                            && (qid as u32 == blamed_qid as u32
-                                || ent.aux_qid == blamed_qid as u32))
+                        /* M5: every queue of the guilty VM registered before the restart fails, as
+                         * stock fails the VM of a blamed render (`settle_render_vm` and
+                         * `fail_compute_vm`, g17/runtime/render.rs:1413-1434, g17/runtime.rs:
+                         * 3449-3470); a blamed compute queue fails nothing. */
+                        let blamed = if is_m5 {
+                            m5_guilty
+                                .is_some_and(|asid| ent.asid == asid && ent.reg_gen < fault_gen)
+                        } else {
+                            blamed_qid >= 0
+                                && ent.reg_gen == blamed_gen
+                                && (qid as u32 == blamed_qid as u32
+                                    || ent.aux_qid == blamed_qid as u32)
+                        };
+                        let guilty = blamed
                             || (fault_asid != 0
                                 && ent.asid == fault_asid
                                 && ent.reg_gen < fault_gen);
@@ -6401,6 +6481,60 @@ impl Firmware {
         if self.spec.is_classic() {
             /* Outside the recovery window: dropping a pinned VM waits for recovery to end. */
             self.reclaim_quarantined_classic();
+        }
+    }
+
+    /// M5: the verdict of firmware restart `fw_gen` blaming `blamed_qid` (registration
+    /// `blamed_gen`), read while firmware is halted in phase 1 (`m5_restart_culprit`), logged as
+    /// the G17P verdict is. Returns the guilty VM's ASID.
+    fn m5_restart_verdict(&self, fw_gen: u64, blamed_qid: i32, blamed_gen: u64) -> Option<u32> {
+        let verdict = {
+            let slots = self.slots.lock();
+            m5_restart_culprit(
+                blamed_qid,
+                slots
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(q, e)| e.as_ref().map(|e| (q, e)))
+                    .filter(|(_, e)| e.reg_gen == blamed_gen)
+                    .map(|(q, e)| (q as u32, e.aux_qid, e.asid, e.slot.in_flight())),
+            )
+        };
+        if !self.raw_dev.is_null() {
+            // SAFETY: `raw_dev` is live for `Firmware` lifetime.
+            let dev: &kernel::device::Device =
+                unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+            match verdict {
+                M5Restart::Guilty(asid) => dev_warn!(
+                    dev,
+                    "M5 recovery gen {}: firmware blamed queue {}; asid {} guilty: its render was in flight; its VM's work fails\n",
+                    fw_gen,
+                    blamed_qid,
+                    asid,
+                ),
+                M5Restart::Compute => dev_warn!(
+                    dev,
+                    "M5 recovery gen {}: firmware blamed queue {}; no culprit: a compute queue, which a restart does not fail\n",
+                    fw_gen,
+                    blamed_qid,
+                ),
+                M5Restart::Idle => dev_warn!(
+                    dev,
+                    "M5 recovery gen {}: firmware blamed queue {}; no culprit: nothing of it was in flight\n",
+                    fw_gen,
+                    blamed_qid,
+                ),
+                M5Restart::Unowned => dev_warn!(
+                    dev,
+                    "M5 recovery gen {}: firmware blamed queue {}; no culprit: no queue holds it\n",
+                    fw_gen,
+                    blamed_qid,
+                ),
+            }
+        }
+        match verdict {
+            M5Restart::Guilty(asid) => Some(asid),
+            _ => None,
         }
     }
 

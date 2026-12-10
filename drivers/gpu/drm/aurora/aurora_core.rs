@@ -97,6 +97,53 @@ mod tests {
         assert!(!gem::user_bo_exportable(private | writeback));
     }
 
+    /// The J714s's integ-2 watchdog row (2026-12-10, results 20261210T112809Z): each M5 restart's
+    /// event words (`fw event tag=4 w=[..]`, the generation's two words, then the stamp) and the
+    /// queues it found, judged as stock judges M5 restarts. The recovery records beside them
+    /// (reason, slots walked, slot mask) are only logged, as stock logs them, and steer nothing.
+    #[test]
+    fn test_m5_restart_blame() {
+        use fw::{m5_restart_culprit, restart_blamed_qid, M5Restart};
+        const NONE: u32 = u32::MAX;
+        /* render-alone, gen 1, w=[0x0,0x0,0x7,0x0], record reason 0, slots walked 1, slot mask
+         * 0x2: the hang client (asid 8) alone, its render pair 6/7 in flight. */
+        let alone = [(7, 6, 8, 1usize), (35, NONE, 8, 0)];
+        assert_eq!(restart_blamed_qid(0x7), 7);
+        assert_eq!(m5_restart_culprit(7, alone), M5Restart::Guilty(8));
+        /* render-shared: the innocent (asid 8) started first, on compute QIDs 35-37 and pair
+         * 6/7; the hang client (asid 9) 3 s later, on compute QID 38 and pair 8/9. */
+        let shared = [
+            (35, NONE, 8, 1usize),
+            (36, NONE, 8, 1),
+            (37, NONE, 8, 1),
+            (7, 6, 8, 1),
+            (38, NONE, 9, 0),
+            (9, 8, 9, 1),
+        ];
+        /* gen 2, w=[0x1,0x0,0x24,0x0], record reason 2, slots walked 3, slot mask 0x441: the
+         * firmware blamed the innocent's compute QID 36. A restart fails no compute command, so
+         * the innocent keeps its device (integ-2 failed its VM here). */
+        assert_eq!(restart_blamed_qid(0x24), 36);
+        assert_eq!(m5_restart_culprit(36, shared), M5Restart::Compute);
+        /* gen 3, w=[0x2,0x0,0x9,0x0], record reason 2, slots walked 1, slot mask 0x2: the hang
+         * client's render, in flight: its VM is guilty, by its 3D or its TA QID. */
+        assert_eq!(restart_blamed_qid(0x9), 9);
+        assert_eq!(m5_restart_culprit(9, shared), M5Restart::Guilty(9));
+        assert_eq!(m5_restart_culprit(8, shared), M5Restart::Guilty(9));
+        /* A blamed render with nothing in flight, a QID nobody holds, and a restart that names
+         * no queue (stamp -1) or an impossible one: no culprit. */
+        assert_eq!(m5_restart_culprit(9, [(9, 8, 9, 0usize)]), M5Restart::Idle);
+        assert_eq!(m5_restart_culprit(40, shared), M5Restart::Unowned);
+        assert_eq!(restart_blamed_qid(u32::MAX), -1);
+        assert_eq!(restart_blamed_qid(128), -1);
+        assert_eq!(m5_restart_culprit(-1, shared), M5Restart::Unowned);
+        /* A compute slot's TA QID is u32::MAX: a restart naming no queue never matches one. */
+        assert_eq!(
+            m5_restart_culprit(restart_blamed_qid(u32::MAX), shared),
+            M5Restart::Unowned
+        );
+    }
+
     #[test]
     fn test_chip_table_coverage() {
         /* The families of driver.rs `OF_TABLE`; T6050 has three boards. */
