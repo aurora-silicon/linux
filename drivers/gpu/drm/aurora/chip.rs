@@ -1310,6 +1310,14 @@ impl ChipSpec {
         self.hal_gen >= 300
     }
 
+    /// Whether the GPU speaks the HAL400 firmware interface (`hal_gen >= 400`, the M6), a
+    /// HAL300 GPU whose compute command, queue configuration, kick entry and pool forms are
+    /// HAL400's (stock g18/fw), as one set.
+    #[inline]
+    pub(crate) const fn is_hal400(&self) -> bool {
+        self.hal_gen >= 400
+    }
+
     /// Whether a kick waits in firmware for other queues' kicks of its VM (`FwWaits`), and
     /// DRM_AURORA_FEAT_COMPUTE_VISIBLE_COMPLETION is reported: on the M5 boards that do so in
     /// stock (`M5Board::firmware_cross_waits`; g17/mod.rs:3313-3317).

@@ -558,6 +558,120 @@ pub(crate) fn encode_sksm_compute_m5(d: &mut [u8], a: &SksmComputeArgs) {
     put_u64(d, 0xfcd + t, identity);
 }
 
+/// Bytes of a HAL400 compute command (stock `G18_COMPUTE_COMMAND_BYTES`, g18/fw/compute.rs:16).
+pub(crate) const HAL400_COMPUTE_BYTES: usize = 0x1020;
+
+/// The HAL400 compute command's control word (`0x1a440`, and `+0xf08`) for stock's inputs: no
+/// CS mode, `a10aac` 1, `a6d0` 1, `d540` 0 (g18/fw/compute.rs:283-313).
+const HAL400_COMPUTE_CONTROL: u64 = 0x1_5402_4231;
+
+/// Encode the HAL400 compute command (`HAL400_COMPUTE_BYTES`) of a dispatch, as stock encodes
+/// one without a resource plan (`encode_g18_compute_command`, g18/fw/compute.rs:163-236, 264-446):
+/// its inputs as `prepare_application_compute_attempt` and `G18ComputeMemory::prepare` set them
+/// with the default knobs (g18/initdata/application_compute.rs:48-73, 486-507;
+/// g18/runtime/compute.rs:206-244). Those are the SMA pair (16, 6), no SMA units, the native
+/// `d514` (0xffffffff), the first `0xa731` 0, the preemption pointers at +0x1b80 of the
+/// preemption object and the buffer compute mode (`0x10c08860`). The channel at `operand_gva`
+/// holds the board's two operand banks (`operand`, its `M5Board::operand`), each padded by 64
+/// bytes a cluster to 1 KiB, then the control block (stock `G18ComputeChannelLayout`,
+/// g18/fw/compute_memory.rs:30-63).
+pub(crate) fn encode_sksm_compute_hal400(
+    d: &mut [u8],
+    a: &SksmComputeArgs,
+    operand: crate::chip::M5Operand,
+) {
+    d[..HAL400_COMPUTE_BYTES].fill(0);
+    let bank_bytes = (operand.bank + u64::from(a.num_clusters) * 64 + 0x3ff) & !0x3ff;
+    let pre = a.preempt_gva;
+    let key = (u64::from(a.context_id) << 8) | u64::from(a.work_state_word & 0x3f);
+    let identity = 0x0000_0001_0000_0001u64;
+    let first = (a.operand_gva + bank_bytes) & 0x7ff_ffff_fc00;
+    let second = a.operand_gva & 0x7ff_ffff_fc00;
+    let control = a.operand_gva + bank_bytes * 2;
+
+    put_u32(d, 0x000, 3);
+    put_u64(d, 0x004, u64::from(a.kick_count) + 1);
+    put_u32(d, 0x00c, a.context_id);
+    put_u64(d, 0x010, a.work_state_va);
+
+    let main = {
+        let mut rw = RegWriter::new(d, 0x040);
+        rw.push(0x1a510, pre);
+        rw.push(0x1a420, a.cdm_base_va);
+        rw.push(0x1a4d0, pre + 0x1b80);
+        rw.push(0x1a4d8, pre + 0x1b88);
+        rw.push(0x1a4e0, pre + 0x1b90);
+        rw.push(0x1a4e8, pre + 0x1b98);
+        rw.push(0x1a440, HAL400_COMPUTE_CONTROL);
+        rw.push(0x0a5e1, 16 | (6 << 16));
+        rw.push(0x1a458, 0x10c0_8860);
+        rw.push(0x101d9, 0x1c);
+        rw.push(0x0a111, 0xffff_0000_0000);
+        rw.push(0x0a131, 0x70_0000_0000);
+        rw.push(0x0a151, 0x71_0000_0000);
+        for reg in [
+            0x1a079, 0x1a081, 0x1a049, 0x1a051, 0x1a0a9, 0x1a0b1, 0x101d1,
+        ] {
+            rw.push(reg, 0);
+        }
+        rw.push(0x1a0d9, 8);
+        rw.push(0x1a109, 1);
+        rw.push(0x107a1, 0x00ff_0000);
+        rw.push(0x1a540, identity);
+        rw.push(0x11209, identity);
+        rw.push(0x0a351, identity);
+        rw.push(0x0a731, 0);
+        rw.push(0x10201, key);
+        rw.push(0x10428, key);
+        rw.push(0x10241, i64::from(a.free_list_slot as i32) as u64);
+        rw.push(0x0a611, 0);
+        rw.push(0x10229, (control & 0x7ff_ffff_ffc0) | (1 << 60));
+        rw.push(0x10099, first | 5);
+        rw.push(0x10091, first + operand.bank);
+        rw.push(0x0a5c1, second | 5);
+        rw.push(0x0a5c9, second + operand.bank);
+        let main = rw.count;
+        rw.push(0x0a731, 0);
+        rw.push(0x1a440, HAL400_COMPUTE_CONTROL | 8);
+        put_u16(d, 0x018, main as u16);
+        main
+    };
+    let total = main + 2;
+    put_u16(d, 0x01a, total as u16);
+    put_u16(d, 0x01c, total as u16);
+    put_u64(d, 0x040 + 0x700, a.desc_low_va + 0x040);
+    put_u16(d, 0x040 + 0x708, total as u16);
+
+    let secondary = {
+        let mut rw = RegWriter::new(d, 0x760);
+        rw.push(0x10099, second | 5);
+        rw.push(0x10091, second + operand.bank);
+        rw.push(0x0a5c1, first | 5);
+        rw.push(0x0a5c9, first + operand.bank);
+        rw.count
+    };
+    put_u64(d, 0x760 + 0x700, a.desc_low_va + 0x760);
+    put_u16(d, 0x760 + 0x708, secondary as u16);
+
+    put_u64(d, 0xed8, pre);
+    put_u64(d, 0xee0, a.cdm_end_va);
+    put_u64(d, 0xf08, HAL400_COMPUTE_CONTROL);
+    put_u32(d, 0xf20, 1);
+    put_u32(d, 0xf28, u32::MAX);
+    put_u64(d, 0xf40, a.stamp_va);
+    put_u64(d, 0xf48, a.aux_stamp_va);
+    put_u32(d, 0xf50, a.stamp_val);
+    put_u32(d, 0xf54, a.qid);
+    /* The kick's queue timestamp, as stock names it: its completion of the stamp is the entry's
+     * stamp, `stamp >> 8` with 256 entries from base 1 (g18/fw/compute.rs:141-157). */
+    put_u64(d, 0xf60, a.kick_ts);
+    put_u64(d, 0xf68, 1);
+    put_u64(d, 0xf7c, a.ts_start_va);
+    put_u64(d, 0xf84, a.ts_end_va);
+    put_u64(d, 0xfac, a.free_list_control_va);
+    put_u64(d, 0x1006, 0x00ff_0000);
+}
+
 /// Encode 0x200-byte SKSM KickEntry for a compute submission.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_sksm_kick_entry(

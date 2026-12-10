@@ -7133,13 +7133,21 @@ impl Queue {
                                 common26,
                             };
 
-                            // SAFETY: `desc_off + 0x1000 <= descriptors.size`.
+                            let hal400 = self.spec.is_hal400();
+                            // SAFETY: `desc_off + SKSM_COMP_DESC_STRIDE <= descriptors.size`,
+                            // and a command takes at most `HAL400_COMPUTE_BYTES` of its slot.
                             unsafe {
                                 let dst = core::slice::from_raw_parts_mut(
                                     sc.descriptors.cpu.add(desc_off),
-                                    0x1000,
+                                    cmd::HAL400_COMPUTE_BYTES,
                                 );
-                                if is_m5 {
+                                if hal400 {
+                                    cmd::encode_sksm_compute_hal400(
+                                        dst,
+                                        &cargs,
+                                        crate::chip::m5_board().operand,
+                                    );
+                                } else if is_m5 {
                                     cmd::encode_sksm_compute_m5(dst, &cargs);
                                 } else {
                                     cmd::encode_sksm_compute_g17p(dst, &cargs);

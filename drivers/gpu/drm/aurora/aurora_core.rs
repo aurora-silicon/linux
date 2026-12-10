@@ -7303,6 +7303,60 @@ mod tests {
         }
     }
 
+    /// The HAL400 GPU's compute commands are stock's, word for word: each digest is that of
+    /// stock's own command (`encode_g18_compute_command` with `prepare_application_compute_attempt`'s
+    /// inputs and the default knobs, g18/initdata/application_compute.rs:486-507) for the same
+    /// dispatch of the offline word diff, the queue's first and its 0x101st.
+    #[test]
+    fn test_hal400_compute_matches_stock() {
+        for (generation, expected) in [
+            (1u32, 0x4daf_08b7_5029_dd33u64),
+            (0x101, 0x37d5_e2ee_08e0_8ef2),
+        ] {
+            let args = cmd::SksmComputeArgs {
+                desc_low_va: 0x70_0800_4000,
+                preempt_gva: 0x80_1100_0000,
+                operand_gva: 0x70_0810_0000,
+                usage_gva: 0,
+                usage_fw_va: 0,
+                cdm_base_va: 0x10_0040_4000,
+                cdm_end_va: 0x10_0040_40fc,
+                sampler_heap_va: 0,
+                sampler_count: 0,
+                usc_exec_base: 0,
+                work_state_va: 0xffff_fe00_1400_4100,
+                work_state_word: 0x41,
+                free_list_slot: 1,
+                free_list_control_va: 0xffff_fe00_1500_0000,
+                stamp_va: 0xffff_fe00_1600_0000,
+                aux_stamp_va: 0xffff_fe00_1600_0040,
+                status_va: [0; 2],
+                ts_start_va: 0xffff_fe00_1600_0080,
+                ts_end_va: 0xffff_fe00_1600_00c0,
+                qid: 11,
+                context_id: 8,
+                context_generation: 0,
+                kick_ts: u64::from(generation),
+                kick_count: generation - 1,
+                parent_pipelined: false,
+                stamp_val: generation << 8,
+                num_clusters: 2,
+                matrix_ops: false,
+                resource_control: 0,
+                resource_policy: 0,
+                g17d: false,
+                common26: true,
+            };
+            let mut d = [0u8; cmd::HAL400_COMPUTE_BYTES];
+            cmd::encode_sksm_compute_hal400(&mut d, &args, chip::M5_J873.operand);
+            let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+            for &byte in d.iter() {
+                digest = (digest ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+            }
+            assert_eq!(digest, expected);
+        }
+    }
+
     /// The common 26A428 GPU's render commands are stock's, word for word: the digest is that of
     /// stock's own TA and fragment commands (`encode_to_workspace` with the J813 board,
     /// g17/fw/m5/render_assembly.rs:40-80) for the one-pixel render of the offline word diff.
