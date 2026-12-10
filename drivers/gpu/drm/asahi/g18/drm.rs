@@ -247,8 +247,9 @@ impl gpu::Gpu for G18DrmGpu {
         params.num_clusters_total = self.topology.clusters;
         params.num_cores_per_cluster = self.topology.cores_per_cluster;
         params.core_masks = self.topology.masks.map(|mask| mask.into());
-        // No G18 clock policy is implemented by this adapter.
-        params.max_frequency_khz = 0;
+        // Report the top performance state programmed into G18G hw_data, matching
+        // M5 (`g17/mod.rs`), so userspace queries do not see 0 MHz.
+        params.max_frequency_khz = crate::g18::fw::initdata::j873_max_frequency_khz();
         params.usc_generation = G18_USC_GENERATION;
         params.gpu_hal_generation = G18_UAPI_HAL_GENERATION;
         params.max_commands_per_submission = file::MAX_COMMANDS_PER_SUBMISSION;
@@ -1120,5 +1121,15 @@ mod tests {
     fn widest_cluster() {
         let t = G18Topology::observed(1, 32, &[u32::MAX]).unwrap();
         assert_eq!(t.masks[0], u32::MAX);
+    }
+
+    #[test]
+    fn j873_max_frequency_matches_perf_ladder() {
+        use crate::g18::fw::initdata::{
+            j873_max_frequency_khz, J873_GPU_NUM_PERF_STATES, J873_GPU_PERF_STATES,
+        };
+        let top = J873_GPU_PERF_STATES[J873_GPU_NUM_PERF_STATES as usize].0 * 1000;
+        assert_eq!(j873_max_frequency_khz(), 1_735_000);
+        assert_eq!(j873_max_frequency_khz(), top);
     }
 }
