@@ -25,7 +25,7 @@
 #include "t8142-j813-audio.dtsi"
 
 &aop_audio {
-	/* The microphone card's name: AppleJ704HPAI. */
+	/* The microphone card's id: AppleJ704Mic. */
 	apple,chassis-name = "J704";
 	apple,machine-kind = "MacBook Pro";
 	/* ADT iop-audio-controller/audio-speaker: 6 slots, 12 sense words. */

@@ -910,11 +910,3 @@
  */
 #include "t604x-usb4-typec.dtsi"
 #include "t6040-usb4-routers.dtsi"
-
-/*
- * The routers' LSTX pins (AOP GPIO 49, 51, 53) are in the AOP pin controller. No display gate
- * chain uses it on this board, so it is enabled here.
- */
-&pinctrl_aop {
-	status = "okay";
-};

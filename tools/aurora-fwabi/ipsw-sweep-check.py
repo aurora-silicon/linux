@@ -4,7 +4,8 @@
 
 The sweep (tools/aurora-fwabi/ipsw-sweep.json) records, for every macOS
 firmware generation the drivers support, the values the firmware-ABI ingest
-computed from Apple's restore images and debug kits:
+computed from Apple's restore images (and, for builds swept before the
+kernelcache scan was proven, their debug kits; see README.md, Inventory):
 
   identity   every firmware identity constant the drivers ship (DCP/PMP UUIDs,
              AVE TEXT CRCs, GPU normalized TEXT digests, ANE code pins), its
@@ -43,14 +44,134 @@ def num(x):
     return int(x.replace('_', ''), 0)
 
 
-def lit(text):
-    """The value of an integer literal however it is spelled: 0x or 0X, digit separators, C/Rust suffixes
-    (U, L, ULL, u64), wrapping parentheses. None if it is not a single literal."""
-    t = re.sub(r'\s+', '', text)
-    while t.startswith('(') and t.endswith(')'):
+def strip_comments(text, nested=False):
+    """Strip // and /* ... */ comments while leaving quoted literals intact.
+    Returns None if a block comment is unterminated."""
+    out = []
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        # Rust raw string literals: r"...", r#"..."#, br#"..."#
+        if nested and c in ('r', 'b'):
+            rm = re.match(r'b?r(#*)"', text[i:])
+            if rm:
+                end_tok = '"' + rm[1]
+                end = text.find(end_tok, i + len(rm[0]))
+                if end == -1:
+                    out.append(text[i:])
+                    break
+                end += len(end_tok)
+                out.append(text[i:end])
+                i = end
+                continue
+        # Single-character literals ('x', '\n', '\"', '\'') without catching Rust lifetimes ('a)
+        if c == "'":
+            cm = re.match(r"'(?:\\.|[^'\\\n])'", text[i:])
+            if cm:
+                out.append(cm[0])
+                i += len(cm[0])
+                continue
+        if c == '"':
+            out.append(c)
+            i += 1
+            while i < n:
+                ch = text[i]
+                out.append(ch)
+                i += 1
+                if ch == '\\' and i < n:
+                    out.append(text[i])
+                    i += 1
+                elif ch == '"':
+                    break
+            continue
+        if c == '/' and i + 1 < n and text[i + 1] == '/':
+            i += 2
+            while i < n and text[i] != '\n':
+                i += 1
+            continue
+        if c == '/' and i + 1 < n and text[i + 1] == '*':
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if nested and text[i] == '/' and i + 1 < n and text[i + 1] == '*':
+                    depth += 1
+                    i += 2
+                elif text[i] == '*' and i + 1 < n and text[i + 1] == '/':
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            if depth > 0:
+                return None
+            out.append(' ')
+            continue
+        out.append(c)
+        i += 1
+    return ''.join(out)
+
+
+def _enclosing_parens(t):
+    if not (t.startswith('(') and t.endswith(')')):
+        return False
+    depth = 0
+    for idx, ch in enumerate(t):
+        if ch == '(':
+            depth += 1
+        elif ch == ')':
+            depth -= 1
+            if depth == 0 and idx != len(t) - 1:
+                return False
+    return depth == 0
+
+
+def lit(text, c_octal=False):
+    """The value of an integer literal however it is spelled: 0x/0X, 0b/0B, 0o/0O, C11 octal (when
+    c_octal=True), digit separators, C/Rust suffixes (U, L, ULL, u64), inline comments, wrapping
+    parentheses. None if it is not a single valid literal."""
+    cleaned = strip_comments(text, nested=not c_octal)
+    if cleaned is None:
+        return None
+    t = re.sub(r'\s+', '', cleaned)
+    while _enclosing_parens(t):
         t = t[1:-1]
-    m = re.fullmatch(r'(0[xX][0-9a-fA-F_]+|\d[\d_]*)(?:[uUlL]{0,3}|[ui](?:8|16|32|64|128|size))', t)
-    return int(m[1].replace('_', '').lower(), 0) if m else None
+    if c_octal:
+        m = re.fullmatch(
+            r'(0[xX][0-9a-fA-F_]+|0[bB][01_]+|0[0-7_]*|[1-9][0-9_]*)'
+            r'(?:[uU](?:ll|LL|[lL])?|(?:ll|LL|[lL])[uU]?)?',
+            t,
+        )
+        if not m:
+            return None
+        body = m[1].replace('_', '')
+        if body.startswith(('0x', '0X')):
+            base = 16
+        elif body.startswith(('0b', '0B')):
+            base = 2
+        elif len(body) > 1 and body.startswith('0'):
+            base = 8
+        else:
+            base = 10
+    else:
+        m = re.fullmatch(
+            r'(0[xX][0-9a-fA-F_]+|0[oO][0-7_]+|0[bB][01_]+|\d[\d_]*)'
+            r'(?:_?(?:[ui](?:8|16|32|64|128|size)))?',
+            t,
+        )
+        if not m:
+            return None
+        body = m[1].replace('_', '')
+        if body.startswith(('0x', '0X')):
+            base = 16
+        elif body.startswith(('0o', '0O')):
+            base = 8
+        elif body.startswith(('0b', '0B')):
+            base = 2
+        else:
+            base = 10
+    try:
+        return int(body, base)
+    except ValueError:
+        return None
 
 
 def files(tree):
@@ -68,8 +189,8 @@ def files(tree):
 
 def name_at(t, pos):
     line = t[t.rfind('\n', 0, pos) + 1:t.find('\n', pos)]
-    m = re.search(r'#define\s+(\w+)', line) or re.search(r'(?:const|static|let)\s+(?:mut\s+)?(\w+)', line) \
-        or re.search(r'(\w+)\s*[:=]', line)
+    m = re.search(r'#define\s+(\w+)', line) or re.search(r'\bchar\s+(\w+)\s*\[', line) \
+        or re.search(r'(?:const|static|let)\s+(?:mut\s+)?(\w+)', line) or re.search(r'(\w+)\s*[:=]', line)
     if m:
         return m[1]
     prev = t[max(0, pos - 400):pos]
@@ -86,7 +207,7 @@ def identity(tree):
         for m in UUID.finditer(t):
             add('uuid', rel, name_at(t, m.start()), m[1].upper())
         for m in re.finditer(r'#define\s+(AVE_FW_TEXT_CRC_\w+)[ \t]+([^\n]*)', t):
-            v = lit(re.sub(r'/\*.*?\*/|//.*', '', m[2]))
+            v = lit(m[2], c_octal=True)
             add('ave-crc', rel, m[1], f'0x{v:08x}' if v is not None else f'unreadable: {m[2].strip()}')
         for m in re.finditer(r'\[\s*((?:0[xX][0-9a-fA-F]{2}\s*,\s*){31}0[xX][0-9a-fA-F]{2})\s*,?\s*\]', t):
             before = t[max(0, m.start() - 1200):m.start()]
@@ -126,11 +247,13 @@ def gpu_abi(tree):
     for rel, t in files(tree):
         if not rel.startswith('drivers/gpu/drm/asahi/'):
             continue
-        for m in re.finditer(r'const\s+(ABI_ALLOCATION_SIZES\w*)\s*:\s*\[[^\]]*\]\s*=\s*\[(.*?)\];', t, re.S):
-            items = [x for x in re.sub(r'//[^\n]*|/\*.*?\*/', '', m[2], flags=re.S).split(',') if x.strip()]
+        cleaned = strip_comments(t, nested=True)
+        src = cleaned if cleaned is not None else t
+        for m in re.finditer(r'const\s+(ABI_ALLOCATION_SIZES\w*)\s*:\s*\[[^\]]*\]\s*=\s*\[(.*?)\];', src, re.S):
+            items = [x for x in m[2].split(',') if x.strip()]
             vals = [lit(x) for x in items]
             arrs[m[1]] = None if None in vals else vals   # None: declared but not readable
-        for m in re.finditer(r'const\s+(\w*VERSION_WORD\w*)\s*:\s*u64\s*=\s*([^;]+);', t):
+        for m in re.finditer(r'const\s+(\w*VERSION_WORD\w*)\s*:\s*u64\s*=\s*([^;]+);', src):
             words[m[1]] = lit(m[2])
     return arrs, words
 

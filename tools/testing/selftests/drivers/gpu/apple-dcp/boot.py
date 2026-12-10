@@ -463,7 +463,6 @@ struct apple_dcp_hw_data {
     bool afk_name_fallback, v27_early_stop, v27_idle_cache, only_120hz_modes;
     /* Read by the DRM start's ready wait, not by dcp_apply_dt_profile(). */
     unsigned int ready_timeout_ms;
-    bool no_fw27_panel_pq;
     bool pinned_dual_stream;
     bool fw27_xrgb_alpha_only, fw27_xrgb_x_alpha;
     const struct dcp_s2r_layout *s2r_layout;
@@ -921,6 +920,7 @@ enum dcp_iomfb_method_profile {
 struct device_node { const char *compatible; };
 struct device { struct device_node *of_node; };
 struct apple_dcp_hw_data {
+    bool v27_sleep_transport;
     bool adopt_live_session;
     enum dcp_iomfb_method_profile iomfb_method_profile;
 };
@@ -930,10 +930,6 @@ struct apple_dcp {
     enum dcp_firmware_version fw_compat;
     const struct dcp_method_entry *v27_methods;
 };
-static int of_device_is_compatible(const struct device_node *np, const char *s)
-{
-    return np && np->compatible && !strcmp(np->compatible, s);
-}
 static void *devm_kmemdup(struct device *dev, const void *src, size_t len, unsigned int gfp)
 {
     void *copy = malloc(len);
@@ -1045,28 +1041,30 @@ int main(void)
     expect_tag_fail(future_27_x, "A442");
 
     /*
-     * Sleep transport admission keys on T6050 DCP/DCPEXT and table completeness.
-     * No of_machine_is_compatible() stub exists in this translation unit, enforcing
-     * at compile time that admission does not gate on a board model.
+     * Sleep transport admission keys on hw.v27_sleep_transport and table
+     * completeness. Neither of_machine_is_compatible() nor
+     * of_device_is_compatible() exists in this translation unit, enforcing
+     * at compile time that admission does not gate on a board or SoC string.
      */
     struct apple_dcp dcp = {
         .dev = &dev,
-        .hw = { .adopt_live_session = true, .iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT },
+        .hw = {
+            .v27_sleep_transport = true,
+            .adopt_live_session = true,
+            .iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT,
+        },
         .fw_compat = DCP_FIRMWARE_V_27_0,
     };
-    const char *t6050_compats[] = { "apple,t6050-dcp", "apple,t6050-dcpext" };
-    for (unsigned int i = 0; i < ARRAY_SIZE(t6050_compats); i++) {
-        node.compatible = t6050_compats[i];
-        dcp.v27_methods = m27_0; assert(dcp_v27_sleep_transport_supported(&dcp));
-        dcp.v27_methods = j714s; assert(dcp_v27_sleep_transport_supported(&dcp));
-        dcp.v27_methods = m27_2; assert(dcp_v27_sleep_transport_supported(&dcp));
-        dcp.v27_methods = m27_3; assert(!dcp_v27_sleep_transport_supported(&dcp));
-        dcp.v27_methods = partial_27_2; assert(!dcp_v27_sleep_transport_supported(&dcp));
-        dcp.v27_methods = NULL; assert(!dcp_v27_sleep_transport_supported(&dcp));
-    }
+    dcp.v27_methods = m27_0; assert(dcp_v27_sleep_transport_supported(&dcp));
+    dcp.v27_methods = j714s; assert(dcp_v27_sleep_transport_supported(&dcp));
+    dcp.v27_methods = m27_2; assert(dcp_v27_sleep_transport_supported(&dcp));
+    dcp.v27_methods = m27_3; assert(!dcp_v27_sleep_transport_supported(&dcp));
+    dcp.v27_methods = partial_27_2; assert(!dcp_v27_sleep_transport_supported(&dcp));
+    dcp.v27_methods = NULL; assert(!dcp_v27_sleep_transport_supported(&dcp));
+
     dcp.v27_methods = m27_2;
-    node.compatible = "apple,t6041-dcp"; assert(!dcp_v27_sleep_transport_supported(&dcp));
-    node.compatible = "apple,t6050-dcp";
+    dcp.hw.v27_sleep_transport = false; assert(!dcp_v27_sleep_transport_supported(&dcp));
+    dcp.hw.v27_sleep_transport = true;
     dcp.hw.adopt_live_session = false; assert(!dcp_v27_sleep_transport_supported(&dcp));
     dcp.hw.adopt_live_session = true;
     dcp.hw.iomfb_method_profile = DCP_IOMFB_METHODS_H17G; assert(!dcp_v27_sleep_transport_supported(&dcp));

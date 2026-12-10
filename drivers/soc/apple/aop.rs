@@ -2249,6 +2249,12 @@ impl AopData {
     /// When the firmware bootargs declare `ED0p` (`allow_ed0p`), macOS 27
     /// firmware may also supply one translated `__EDATA` segment after
     /// `__ETEXT`, while `__OS_LOG` remains identity-mapped.
+    ///
+    /// Nothing is stored: [`Self::fw_set_load`] returns the device tree's set
+    /// until a resume from disk replaced it, so only
+    /// [`Self::remap_fw_regions_cold`] records a set. The device tree may list
+    /// more regions than [`FW_SET_MAX`] (18 on the T8132 AOP: the firmware
+    /// segments plus its MMIO windows), and the probe must not fail on that.
     fn check_fw_regions(
         dev: &device::Device,
         ec0p: u64,
@@ -2256,9 +2262,7 @@ impl AopData {
     ) -> Result<Option<(u64, u64)>> {
         let set = Self::fw_set_load(dev)?;
         let domain = Self::fw_domain(dev)?;
-        let external_data = Self::check_fw_set(dev, Some(domain), ec0p, allow_ed0p, &set)?;
-        Self::fw_set_store(&set)?;
-        Ok(external_data)
+        Self::check_fw_set(dev, Some(domain), ec0p, allow_ed0p, &set)
     }
 
     /// The device's translated IOMMU domain, which the firmware segments are

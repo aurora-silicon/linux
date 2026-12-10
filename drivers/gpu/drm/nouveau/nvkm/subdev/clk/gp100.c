@@ -110,6 +110,8 @@
 #define GP100_PWR_STEP_KHZ		100000U
 #define GP100_PWR_SENSORLESS_BOOST_MS	30000U
 #define GP100_PWR_MAX_TICK_MS		5000U
+/* One thermal-cap step per guard poll: 25 MHz core (GPC2CLK = 2x core). */
+#define GP100_THERM_STEP_KHZ		50000U
 
 enum gp100_clk_apply_mode {
 	GP100_APPLY_MANUAL,
@@ -166,6 +168,11 @@ struct gp100_clk {
 	bool guard_active;
 	atomic_t lost;
 	struct gp100_devfreq *devfreq;
+	/* Time with at least one waited-on fence outstanding. */
+	spinlock_t busy_lock;
+	unsigned int busy_count;
+	ktime_t busy_since;
+	u64 busy_ns;
 	struct nvbios_pll gpcpll;
 	bool gpcpll_valid;
 	bool gpc_writable;
@@ -203,6 +210,17 @@ struct gp100_clk {
 	u32 boost_accum_ms;
 	ktime_t pwr_last_tick;
 	int therm_throttle_c;
+	int therm_hyst_c;
+	u32 therm_cap_khz;
+	ktime_t therm_last_tick;
+	/* Last GPC clock asked for by devfreq or a manual pstate. */
+	u32 want_khz;
+	/* Inputs of the last upward re-plan of a pinned clock. */
+	u32 pin_up_khz;
+	int pin_up_temp_c;
+	u32 pin_up_max_uv;
+	ktime_t pin_up_tick;
+	bool pin_up_failed;
 
 	/* Staged request validated by calc() and re-planned under lock in prog(). */
 	bool staged_valid;
@@ -302,6 +320,15 @@ gp100_clk_therm_limit_c(struct nvkm_device *device)
 		limit = policy_c;
 
 	return limit;
+}
+
+static int
+gp100_clk_therm_hyst_c(struct nvkm_device *device)
+{
+	/* nvkm_therm enforces a VBIOS-or-default hysteresis of >= 2 C. */
+	if (device->therm && device->therm->bios_sensor.thrs_down_clock.hysteresis)
+		return device->therm->bios_sensor.thrs_down_clock.hysteresis;
+	return 2;
 }
 
 static u32
@@ -494,8 +521,31 @@ gp100_clk_bios_base_khz(struct nvkm_clk *base)
 	return 0;
 }
 
+/*
+ * Sustained (sensorless) GPC ceiling: the VBIOS rated boost clock when the
+ * performance table provides one above the base clock, else the base clock.
+ * The rated boost clock is the operating point the board's cooling and power
+ * delivery are specified for; base remains the floor of this cap.
+ */
 static u32
 gp100_clk_sustained_cap_khz(const struct gp100_clk *clk)
+{
+	u32 cap = (clk->base_gpc_khz >= GP100_GPC2CLK_MIN_KHZ)
+		  ? clk->base_gpc_khz
+		  : clk->sppll0_khz;
+
+	if (clk->base_gpc_khz >= GP100_GPC2CLK_MIN_KHZ &&
+	    clk->base.boost_khz > clk->base_gpc_khz)
+		cap = clk->base.boost_khz;
+
+	if (clk->hw_max_khz)
+		cap = min(cap, clk->hw_max_khz);
+	return cap;
+}
+
+/* VBIOS base clock: the ceiling once measured power reaches critical. */
+static u32
+gp100_clk_base_cap_khz(const struct gp100_clk *clk)
 {
 	u32 cap = (clk->base_gpc_khz >= GP100_GPC2CLK_MIN_KHZ)
 		  ? clk->base_gpc_khz
@@ -544,7 +594,7 @@ gp100_clk_update_power_cap_locked(struct gp100_clk *clk, bool force_poll)
 	struct nvkm_iccsense *icc = device->iccsense;
 	ktime_t now = ktime_get();
 	s64 delta_ms;
-	u32 sustained, floor_khz;
+	u32 sustained, base_cap, floor_khz;
 	bool use_sensor;
 
 	if (!clk->hw_max_khz)
@@ -573,6 +623,7 @@ gp100_clk_update_power_cap_locked(struct gp100_clk *clk, bool force_poll)
 	}
 
 	sustained = gp100_clk_sustained_cap_khz(clk);
+	base_cap = gp100_clk_base_cap_khz(clk);
 	floor_khz = gp100_clk_lowest_opp_khz(clk->sppll0_khz);
 	if (!floor_khz)
 		floor_khz = GP100_GPC2CLK_MIN_KHZ;
@@ -590,9 +641,9 @@ gp100_clk_update_power_cap_locked(struct gp100_clk *clk, bool force_poll)
 				      : clk->pwr_cap_khz;
 
 			if (crit_uw && (u64)uw >= crit_uw) {
-				if (sustained && ref_khz > sustained)
+				if (base_cap && ref_khz > base_cap)
 					clk->pwr_cap_khz = min(clk->pwr_cap_khz,
-							       sustained);
+							       base_cap);
 				else if (ref_khz > floor_khz + GP100_PWR_STEP_KHZ)
 					clk->pwr_cap_khz = ref_khz - GP100_PWR_STEP_KHZ;
 				else
@@ -629,7 +680,7 @@ gp100_clk_update_power_cap_locked(struct gp100_clk *clk, bool force_poll)
 		}
 		if (__ratelimit(&sens_rs))
 			nvkm_warn(subdev,
-				  "power sensor read failed (%d); switching to sensorless VBIOS base cap\n",
+				  "power sensor read failed (%d); switching to sensorless VBIOS rated boost cap\n",
 				  uw);
 		return;
 	}
@@ -637,8 +688,8 @@ gp100_clk_update_power_cap_locked(struct gp100_clk *clk, bool force_poll)
 	/*
 	 * Without a readable board power sensor (e.g., when firmware locks
 	 * the I2C power-sensor bus against Level-0 writes), allow short burst
-	 * boost above VBIOS base and cap sustained load back to the VBIOS
-	 * base point (lowering both frequency and Vcore). Charge full elapsed
+	 * boost above the VBIOS rated boost clock and cap sustained load back
+	 * to it (lowering both frequency and Vcore). Charge full elapsed
 	 * boost time up to the remaining budget so delayed guard work cannot
 	 * undercount sustained boost; recharge only at idle/low clocks
 	 * (<= SPPLL0), bounded per tick.
@@ -659,7 +710,7 @@ gp100_clk_update_power_cap_locked(struct gp100_clk *clk, bool force_poll)
 			clk->pwr_cap_khz = sustained;
 			if (__ratelimit(&pwr_rs))
 				nvkm_info(subdev,
-					  "power guard: no readable power sensor; capping sustained load to VBIOS base (%u MHz core)\n",
+					  "power guard: no readable power sensor; capping sustained load to VBIOS rated boost (%u MHz core)\n",
 					  sustained / 2000);
 		}
 	} else if (clk->cur_khz <= clk->sppll0_khz) {
@@ -679,6 +730,102 @@ gp100_clk_update_power_cap_locked(struct gp100_clk *clk, bool force_poll)
 			}
 		}
 	}
+}
+
+/*
+ * Graduated thermal control below the VBIOS rated thermal limit: one step
+ * down per guard poll while the GPU is within one hysteresis band of the
+ * limit, one step back up once it is two bands below, hold in between.
+ * Temperature also lowers the VFE ceiling and the reliability voltage on its
+ * own; this cap keeps sustained load from reaching the limit, where the
+ * fail-safe step-down to SPPLL0 in gp100_clk_plan_gpc_locked() takes over.
+ */
+static void
+gp100_clk_update_therm_cap_locked(struct gp100_clk *clk, int temp_c)
+{
+	static DEFINE_RATELIMIT_STATE(therm_cap_rs, 30 * HZ, 1);
+	struct nvkm_subdev *subdev = &clk->base.subdev;
+	int soft_c = clk->therm_throttle_c - clk->therm_hyst_c;
+	ktime_t now = ktime_get();
+	u32 floor_khz, ref_khz;
+
+	if (!clk->hw_max_khz)
+		return;
+
+	if (!clk->therm_cap_khz)
+		clk->therm_cap_khz = clk->hw_max_khz;
+
+	/* A failed read is handled as a thermal fault by the planner. */
+	if (temp_c < 0)
+		return;
+
+	/* One step per guard period, however often the guard is called. */
+	if (clk->therm_last_tick &&
+	    ktime_ms_delta(now, clk->therm_last_tick) < GP100_GUARD_POLL_MS)
+		return;
+	clk->therm_last_tick = now;
+
+	floor_khz = gp100_clk_lowest_opp_khz(clk->sppll0_khz);
+	if (!floor_khz)
+		floor_khz = GP100_GPC2CLK_MIN_KHZ;
+
+	if (temp_c >= soft_c) {
+		/*
+		 * Step down only while the GPU is busy: something asked for
+		 * more than the lowest operating point and for at least the
+		 * clock it now runs at. A hot but idle GPU keeps its cap so
+		 * the next load is not stranded at the floor.
+		 */
+		if (clk->want_khz <= floor_khz || clk->want_khz < clk->cur_khz)
+			return;
+		/*
+		 * Step from the clock actually running when the live VFE
+		 * ceiling holds it below the cap, so the first step bites.
+		 */
+		ref_khz = clk->therm_cap_khz;
+		if (clk->cur_khz && clk->cur_khz < ref_khz)
+			ref_khz = clk->cur_khz;
+		clk->therm_cap_khz = (ref_khz > floor_khz + GP100_THERM_STEP_KHZ)
+				     ? ref_khz - GP100_THERM_STEP_KHZ
+				     : floor_khz;
+		if (__ratelimit(&therm_cap_rs))
+			nvkm_info(subdev,
+				  "thermal control: %d C (limit %d C); capping GPC to %u MHz core\n",
+				  temp_c, clk->therm_throttle_c,
+				  clk->therm_cap_khz / 2000);
+	} else if (temp_c <= soft_c - clk->therm_hyst_c &&
+		   clk->therm_cap_khz < clk->hw_max_khz) {
+		clk->therm_cap_khz = min(clk->hw_max_khz,
+					 clk->therm_cap_khz + GP100_THERM_STEP_KHZ);
+	}
+}
+
+/*
+ * A pinned clock below its request is re-planned when its capped target,
+ * the temperature or the voltage headroom (both feed the live VFE
+ * ceiling) changed since the last attempt, so a rate the PLL cannot hit
+ * is not re-planned on every poll. A failed attempt is retried once per
+ * guard period.
+ */
+static bool
+gp100_clk_pin_replan_due(struct gp100_clk *clk, u32 up_khz, int temp_c,
+			 u32 max_uv)
+{
+	ktime_t now = ktime_get();
+
+	if (up_khz <= clk->cur_khz)
+		return false;
+	if (up_khz == clk->pin_up_khz && temp_c == clk->pin_up_temp_c &&
+	    max_uv == clk->pin_up_max_uv &&
+	    (!clk->pin_up_failed ||
+	     ktime_ms_delta(now, clk->pin_up_tick) < GP100_GUARD_POLL_MS))
+		return false;
+	clk->pin_up_khz = up_khz;
+	clk->pin_up_temp_c = temp_c;
+	clk->pin_up_max_uv = max_uv;
+	clk->pin_up_tick = now;
+	clk->pin_up_failed = false;
+	return true;
 }
 
 static u32
@@ -1631,6 +1778,8 @@ gp100_clk_plan_gpc_locked(struct gp100_clk *clk, u32 req_khz,
 	gp100_clk_update_power_cap_locked(clk, false);
 	if (clk->pwr_cap_khz)
 		ceiling_khz = min(ceiling_khz, clk->pwr_cap_khz);
+	if (clk->therm_cap_khz)
+		ceiling_khz = min(ceiling_khz, clk->therm_cap_khz);
 
 	target_khz = min(req_khz, ceiling_khz);
 	plan->temp_c = temp;
@@ -1960,18 +2109,23 @@ gp100_clk_enforce_guard(struct nvkm_clk *base)
 
 	gp100_clk_update_power_cap_locked(clk, true);
 
+	if (device->therm) {
+		temp = nvkm_therm_temp_get(device->therm);
+		gp100_clk_update_therm_cap_locked(clk, temp);
+	}
+
 	if (!clk->reclocked && !gp100_clk_is_pinned(base))
 		goto out_unlock;
 
 	cur_khz = clk->cur_khz;
 
-	if (device->therm) {
-		temp = nvkm_therm_temp_get(device->therm);
-		if (temp < 0 || temp >= clk->therm_throttle_c)
-			need_stepdown = true;
-	}
+	if (device->therm && (temp < 0 || temp >= clk->therm_throttle_c))
+		need_stepdown = true;
 
 	if (!need_stepdown && clk->pwr_cap_khz && cur_khz > clk->pwr_cap_khz)
+		need_stepdown = true;
+
+	if (!need_stepdown && clk->therm_cap_khz && cur_khz > clk->therm_cap_khz)
 		need_stepdown = true;
 
 	if (!need_stepdown) {
@@ -2001,12 +2155,35 @@ gp100_clk_enforce_guard(struct nvkm_clk *base)
 
 		if (clk->pwr_cap_khz)
 			step_req = min(step_req, clk->pwr_cap_khz);
+		if (clk->therm_cap_khz)
+			step_req = min(step_req, clk->therm_cap_khz);
 		if (ceiling_khz && ceiling_khz < step_req)
 			step_req = ceiling_khz;
 
+		clk->pin_up_khz = 0;
 		if (!gp100_clk_plan_gpc_locked(clk, step_req, &plan))
 			gp100_clk_apply_plan_locked(clk, &plan,
 						    GP100_APPLY_GUARD);
+	} else if (gp100_clk_is_pinned(base) && clk->want_khz > cur_khz) {
+		/*
+		 * Nothing re-requests a pinned clock, so restore it here as
+		 * the power and thermal caps recover.
+		 */
+		u32 up_khz = clk->want_khz;
+
+		if (clk->pwr_cap_khz)
+			up_khz = min(up_khz, clk->pwr_cap_khz);
+		if (clk->therm_cap_khz)
+			up_khz = min(up_khz, clk->therm_cap_khz);
+		if (gp100_clk_pin_replan_due(clk, up_khz, temp, max_uv)) {
+			int ret = gp100_clk_plan_gpc_locked(clk, up_khz, &plan);
+
+			if (!ret && plan.khz > cur_khz)
+				ret = gp100_clk_apply_plan_locked(clk, &plan,
+								  GP100_APPLY_MANUAL);
+			if (ret)
+				clk->pin_up_failed = true;
+		}
 	}
 
 out_unlock:
@@ -2072,7 +2249,8 @@ gp100_clk_init(struct nvkm_clk *base)
 	struct nvkm_device *device = subdev->device;
 	struct nvkm_bios *bios = device->bios;
 	int cur_uv = -ENODEV;
-	int temp = 50;
+	int temp = 50, tbl_temp;
+	s32 tmin_c;
 	u32 plm, max_uv = 0;
 	bool volt_rw;
 
@@ -2087,6 +2265,7 @@ gp100_clk_init(struct nvkm_clk *base)
 			       GP100_TRIM_PLM_W_L0);
 	clk->sppll0_khz = gp100_clk_read_sppll0(device);
 	clk->therm_throttle_c = gp100_clk_therm_limit_c(device);
+	clk->therm_hyst_c = gp100_clk_therm_hyst_c(device);
 	clk->base_gpc_khz = gp100_clk_bios_base_khz(base);
 	gp100_clk_probe_power_sensor(clk);
 
@@ -2203,17 +2382,29 @@ gp100_clk_init(struct nvkm_clk *base)
 	}
 	base->temp = temp;
 
+	/*
+	 * The operating-point table spans the whole VBIOS V/F curve: take its
+	 * ceiling at the coolest temperature the curve is defined for, not at
+	 * the temperature of this init, so a warm (re)load does not shrink
+	 * the table until the next one. The planner applies the live ceiling
+	 * (current temperature and voltage headroom) to every request.
+	 */
+	tbl_temp = temp;
+	if (bios && !nvbios_vfe_temp_min_c(bios, &tmin_c) && tmin_c < temp)
+		tbl_temp = tmin_c;
+
 	volt_rw = device->volt && nvkm_volt_can_set(device->volt);
 	if (device->volt) {
 		cur_uv = nvkm_volt_get(device->volt);
 		if (cur_uv > 0 && !clk->boot_uv)
 			clk->boot_uv = (u32)cur_uv;
-		max_uv = volt_rw ? nvkm_volt_max_uv(device->volt, temp)
+		max_uv = volt_rw ? nvkm_volt_max_uv(device->volt, tbl_temp)
 				 : (cur_uv > 0 ? (u32)cur_uv : 0);
 	}
 
 	if (bios && max_uv > 0 &&
-	    !nvbios_vfe_gpc_max_khz(bios, max_uv, temp, &clk->vfe_max_khz)) {
+	    !nvbios_vfe_gpc_max_khz(bios, max_uv, tbl_temp,
+				    &clk->vfe_max_khz)) {
 		clk->hw_max_khz = 0;
 		if (clk->gpc_writable && clk->sppll0_khz) {
 			u32 sppll_ceil = min(clk->sppll0_khz, clk->vfe_max_khz);
@@ -2246,6 +2437,7 @@ gp100_clk_init(struct nvkm_clk *base)
 		} else if (clk->hw_max_khz >= GP100_GPC2CLK_MIN_KHZ) {
 			base->allow_reclock = true;
 			clk->pwr_cap_khz = clk->hw_max_khz;
+			clk->therm_cap_khz = clk->hw_max_khz;
 			clk->boost_accum_ms = 0;
 			clk->pwr_sustained_capped = false;
 			clk->pwr_last_tick = ktime_get();
@@ -2253,12 +2445,13 @@ gp100_clk_init(struct nvkm_clk *base)
 		} else {
 			clk->hw_max_khz = 0;
 			clk->pwr_cap_khz = 0;
+			clk->therm_cap_khz = 0;
 			base->allow_reclock = false;
 		}
 
 		nvkm_info(subdev,
-			  "GPC VFE ceiling @ %u uV, %d C (therm limit %d C): %u kHz (core %u MHz), SPPLL0=%u kHz, reclock %s (max core %u MHz, base %u MHz, volt %s)\n",
-			  max_uv, temp, clk->therm_throttle_c,
+			  "GPC VFE ceiling @ %u uV, %d C (now %d C, therm limit %d C): %u kHz (core %u MHz), SPPLL0=%u kHz, reclock %s (max core %u MHz, base %u MHz, volt %s)\n",
+			  max_uv, tbl_temp, temp, clk->therm_throttle_c,
 			  clk->vfe_max_khz, clk->vfe_max_khz / 2000,
 			  clk->sppll0_khz,
 			  base->allow_reclock ? "enabled" : "disabled",
@@ -2272,7 +2465,7 @@ gp100_clk_init(struct nvkm_clk *base)
 					  clk->pwr_limit_mw, clk->pwr_crit_mw);
 			else
 				nvkm_info(subdev,
-					  "power guard: no readable power sensor; capping sustained boost > %u s to VBIOS base %u MHz core\n",
+					  "power guard: no readable power sensor; capping sustained boost > %u s to VBIOS rated boost %u MHz core\n",
 					  GP100_PWR_SENSORLESS_BOOST_MS / 1000,
 					  gp100_clk_sustained_cap_khz(clk) / 2000);
 		}
@@ -2352,6 +2545,7 @@ gp100_clk_prog(struct nvkm_clk *base)
 	}
 	req_khz = clk->staged_req_khz;
 	clk->staged_valid = false;
+	clk->want_khz = req_khz;
 
 	ret = gp100_clk_plan_gpc_locked(clk, req_khz, &plan);
 	if (!ret)
@@ -2385,6 +2579,7 @@ gp100_clk_set_gpc_khz(struct nvkm_clk *base, u32 gpc2_khz, u32 *actual_khz)
 		return -EBUSY;
 	}
 
+	clk->want_khz = gpc2_khz;
 	ret = gp100_clk_plan_gpc_locked(clk, gpc2_khz, &plan);
 	if (!ret)
 		ret = gp100_clk_apply_plan_locked(clk, &plan, GP100_APPLY_AUTO);
@@ -2432,6 +2627,43 @@ gp100_clk_snap_gpcpll_khz(struct nvkm_clk *base, u32 target_khz)
 	return gp100_pll_calc_mnp(&clk->gpcpll, target_khz, NULL, NULL, NULL);
 }
 
+static void
+gp100_clk_busy(struct nvkm_clk *base, bool busy)
+{
+	struct gp100_clk *clk = gp100_clk(base);
+	ktime_t now = ktime_get();
+	unsigned long flags;
+
+	spin_lock_irqsave(&clk->busy_lock, flags);
+	if (busy) {
+		if (!clk->busy_count++)
+			clk->busy_since = now;
+	} else if (clk->busy_count && !--clk->busy_count) {
+		clk->busy_ns += ktime_to_ns(ktime_sub(now, clk->busy_since));
+	}
+	spin_unlock_irqrestore(&clk->busy_lock, flags);
+}
+
+/* Fence-outstanding time since the previous call, in ns. */
+u64
+gp100_clk_take_busy_ns(struct nvkm_clk *base)
+{
+	struct gp100_clk *clk = gp100_clk(base);
+	ktime_t now = ktime_get();
+	unsigned long flags;
+	u64 ns;
+
+	spin_lock_irqsave(&clk->busy_lock, flags);
+	ns = clk->busy_ns;
+	if (clk->busy_count) {
+		ns += ktime_to_ns(ktime_sub(now, clk->busy_since));
+		clk->busy_since = now;
+	}
+	clk->busy_ns = 0;
+	spin_unlock_irqrestore(&clk->busy_lock, flags);
+	return ns;
+}
+
 struct gp100_devfreq *
 gp100_clk_get_devfreq(struct nvkm_clk *base)
 {
@@ -2451,6 +2683,7 @@ gp100_clk = {
 	.calc = gp100_clk_calc,
 	.prog = gp100_clk_prog,
 	.tidy = gp100_clk_tidy,
+	.busy = gp100_clk_busy,
 	.domains = {
 		{ nv_clk_src_crystal, 0xff },
 		{ nv_clk_src_href, 0xff },
@@ -2475,6 +2708,7 @@ gp100_clk_new(struct nvkm_device *device, enum nvkm_subdev_type type, int inst,
 		return -ENOMEM;
 
 	mutex_init(&clk->lock);
+	spin_lock_init(&clk->busy_lock);
 	INIT_DELAYED_WORK(&clk->guard_work, gp100_clk_guard_work);
 	*pclk = &clk->base;
 
