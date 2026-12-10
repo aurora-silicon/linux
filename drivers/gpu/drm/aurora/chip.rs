@@ -1104,7 +1104,11 @@ const fn sksm_spec(
         /* 64 KiB tiles on M5 only; stock programs 48 KiB on the A18 Pro
          * (g17/fw/variant.rs:194). */
         max_tile_buffer_bytes: if m5.is_some() { 65536 } else { 49152 },
-        max_mesh_workgroups: if hal_gen >= 300 { 2048 } else { 1024 },
+        /* M5: stock reports 0, nobody having measured how many mesh workgroups an M5 runs at
+         * once (hw/t6050.rs:53, t8142.rs:51; g17/mod.rs:274-277): userspace takes the bound as
+         * the slots of its mesh spill pool, and a bound too low can deadlock its mesh shaders,
+         * so with 0 it refuses the mesh shaders that would spill. */
+        max_mesh_workgroups: if hal_gen >= 300 { 0 } else { 1024 },
         vm_compute_pipes: 0,
         max_power_budget,
         vm_start: VM_START_DEFAULT,
