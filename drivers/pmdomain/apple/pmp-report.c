@@ -84,6 +84,9 @@
  * @pwrstate: with @starts_pmp, the compatible of the SoC's PMGR power states
  * @devices_ordered: with @starts_pmp, soc-device record i holds device ID
  *	i + 1
+ * @floor_ordered_slots: CPU memory floor admission also accepts EACC for
+ *	EACC0 and requires the CPU clients to own the first SOC-DEV-DVFS
+ *	entries, in soc-device record order
  * @floor_all_clients: a CPU memory floor is stored to every CPU client's
  *	entry (the E and P clusters), and no request entry is ever read
  * @floor_confirm: the first DVFS-STATE response follows a CPU memory floor
@@ -113,6 +116,7 @@ struct apple_pmp_report_offsets {
 	const char *fallback;
 	const char *pwrstate;
 	bool devices_ordered;
+	bool floor_ordered_slots;
 	bool floor_all_clients;
 	bool floor_confirm;
 	bool start_at_probe;
@@ -2389,8 +2393,8 @@ static int pmp_floor_admit(struct pmp_floor *f)
 	lockdep_assert_held(&f->lock);
 	dev = of_get_property(f->pmp, "apple,tunable-soc-device", &dlen);
 	rng = of_get_property(f->pmp, "apple,tunable-ptd-range", &rlen);
-	f->why = pmp_floor_tables_check(dev, dlen > 0 ? dlen : 0, rng, rlen > 0 ? rlen : 0,
-					&f->layout);
+	f->why = pmp_floor_tables_check_ordered(dev, dlen > 0 ? dlen : 0, rng, rlen > 0 ? rlen : 0,
+						&f->layout, rep->offsets->floor_ordered_slots);
 	if (f->why)
 		return -EINVAL;
 	res = platform_get_resource(to_platform_device(f->dev), IORESOURCE_MEM, 0);
@@ -2409,11 +2413,9 @@ static int pmp_floor_admit(struct pmp_floor *f)
 	if (f->all) {
 		unsigned int i;
 
-		/* The global DVFS state is up before any device floor. */
-		if (!f->resp[0]) {
-			f->why = "DVFS-STATE not ready";
-			return -EIO;
-		}
+		/* The global DVFS state is up before any device floor; retried until it is. */
+		if (!f->resp[0])
+			return -EAGAIN;
 		f->others = 0;
 		for (i = 0; i < f->layout.clients; i++)
 			if (i != PMP_FLOOR_PACC0)
@@ -2444,9 +2446,11 @@ static void pmp_floor_start_work(struct work_struct *work)
 		goto out;
 	status = apple_sleep_pmp_sram_ok() ?
 		 readq(f->rep->base + f->rep->offsets->status) : 0;
-	if (status != PMP_REPORT_READY) {
+	ret = status == PMP_REPORT_READY ? pmp_floor_admit(f) : -EAGAIN;
+	if (ret == -EAGAIN) {
 		if (++f->start_polls >= PMP_FLOOR_START_POLLS) {
-			f->why = "PMP never reported READY";
+			f->why = status == PMP_REPORT_READY ? "DVFS-STATE not ready" :
+				 "PMP never reported READY";
 			dev_warn(f->dev, "memory floor refused: %s (status %#llx)\n",
 				 f->why, status);
 		} else {
@@ -2454,7 +2458,6 @@ static void pmp_floor_start_work(struct work_struct *work)
 		}
 		goto out;
 	}
-	ret = pmp_floor_admit(f);
 	if (ret) {
 		dev_warn(f->dev, "memory floor refused: %s (%d); nothing written\n", f->why, ret);
 		goto out;
@@ -3102,19 +3105,28 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_j613_25g83 = {
 /*
  * T6031, from the J516C ADT ptd-range: SOC-DEV-PS-REQ at PTD index 0x200
  * (read 0x2000, update 0x10000 + 0x1000), SOC-DEV-PS-ACK at 0x208 (0x2080),
- * PMP-STATUS at 0x1 (0x10): the T6020 apertures. Its soc-device records are
- * in ID order, as on T6030.
+ * SOC-DEV-DVFS at 0x210 (48 entries), FAST-DIE-CE at 0x270 (0x2700; E, P0,
+ * P1) and PMP-STATUS at 0x1 (0x10): the T6020 apertures. Its soc-device
+ * records are in ID order, as on T6030. Like T600x it has three CPU clients
+ * (EACC0 or EACC, PACC0, PACC1), and a CPU memory floor is stored to each.
  */
 static const struct apple_pmp_report_offsets apple_pmp_offsets_t6031 = {
 	.tgt_read = 0x2000,
 	.tgt_write = 0x11000,
+	.update = 0x10000,
+	.dvfs_first = 0x210,
+	.dvfs_count = 48,
 	.actual = 0x2080,
 	.status = 0x10,
+	.fast_die = 0x2700,
+	.fast_die_lanes = 3,
 	.starts_pmp = true,
 	.name = "T6031",
 	.fallback = "chosen.aurora,t6031-dcp=0 in the boot loader's configuration",
 	.pwrstate = "apple,t6031-pmgr-pwrstate",
 	.devices_ordered = true,
+	.floor_ordered_slots = true,
+	.floor_all_clients = true,
 };
 
 /* The fast die-temperature report is the low two bytes of entry 0x1c1. */
