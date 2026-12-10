@@ -1133,6 +1133,36 @@ mod tests {
         for lim in [&m5, &g17p, &classic] {
             assert!(decode(&good, lim).is_ok());
         }
+        /* The prior_* fields are booleans; any other value is refused, as stock refuses a
+         * barrier it cannot honour (g17/command.rs:443-449). */
+        let prior = uapi::drm_aurora_pkt_render {
+            ta_prior_render: 1,
+            ta_prior_compute: 1,
+            frag_prior_render: 1,
+            frag_prior_compute: 1,
+            ..good
+        };
+        assert!(decode(&prior, &m5).is_ok());
+        for bad in [
+            uapi::drm_aurora_pkt_render {
+                ta_prior_render: 2,
+                ..good
+            },
+            uapi::drm_aurora_pkt_render {
+                ta_prior_compute: 1 << 32,
+                ..good
+            },
+            uapi::drm_aurora_pkt_render {
+                frag_prior_render: u64::MAX,
+                ..good
+            },
+            uapi::drm_aurora_pkt_render {
+                frag_prior_compute: 2,
+                ..good
+            },
+        ] {
+            assert_eq!(decode(&bad, &m5).err(), Some(EINVAL));
+        }
         /* Utiles stock allows: 16x16, 32x16 and 32x32 (g17/command.rs:850-880). */
         for (w, h) in [(16, 16), (32, 16), (32, 32)] {
             let mut r = good;
@@ -1237,6 +1267,28 @@ mod tests {
         }
         let huge = base + (1 << 31) + 4;
         assert!(decode(base, huge, &sksm).is_ok());
+        /* The prior_* fields are booleans (stock g17/command.rs:443-449). */
+        let decode_prior = |prior_render: u64, prior_compute: u64| {
+            let mut buf = [0u8; 128];
+            let hdr = uapi::drm_aurora_pkt_hdr {
+                type_: uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16,
+                flags: 0,
+                size_bytes: (hsz + csz) as u32,
+            };
+            let c = uapi::drm_aurora_pkt_compute {
+                prior_render,
+                prior_compute,
+                cdm_ctrl_stream_base: base,
+                cdm_ctrl_stream_end: base + 4,
+                ..Default::default()
+            };
+            let off = put_pod(&mut buf, 0, &hdr);
+            put_pod(&mut buf, off, &c);
+            ring::decode_packet(&buf[..hsz + csz], &sksm, None).map(|_| ())
+        };
+        assert!(decode_prior(1, 1).is_ok());
+        assert_eq!(decode_prior(2, 0).err(), Some(EINVAL));
+        assert_eq!(decode_prior(0, 1 << 40).err(), Some(EINVAL));
         assert_eq!(decode(base, huge, &classic).err(), Some(EINVAL));
         assert!(decode(base, huge - 4, &classic).is_ok());
     }

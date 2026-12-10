@@ -344,6 +344,14 @@ pub(crate) fn decode_packet(
                 || r.layers > MAX_FB_LAYERS
                 || (r.render_flags & !limits.render_flags) != 0
                 || r.sampler_count > MAX_SAMPLER_COUNT
+                || [
+                    r.ta_prior_render,
+                    r.ta_prior_compute,
+                    r.frag_prior_render,
+                    r.frag_prior_compute,
+                ]
+                .iter()
+                .any(|&p| p > 1)
                 || r.pad_sampler != 0
                 || r.bg.pad != 0
                 || r.eot.pad != 0
@@ -358,7 +366,11 @@ pub(crate) fn decode_packet(
         }
         uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE => {
             let c: uapi::drm_aurora_pkt_compute = read_pod(pkt, off).ok_or(EINVAL)?;
+            /* The prior_* fields are booleans: like stock, which refuses a barrier it cannot
+             * honour (g17/command.rs:443-449), any other value is refused. */
             if (c.compute_flags & !limits.compute_flags) != 0
+                || c.prior_render > 1
+                || c.prior_compute > 1
                 || c.pad != 0
                 || c.pad1 != 0
                 || c.sampler_count > MAX_SAMPLER_COUNT

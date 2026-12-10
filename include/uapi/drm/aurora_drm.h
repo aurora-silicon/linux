@@ -410,8 +410,8 @@ enum drm_aurora_render_flags {
  */
 struct drm_aurora_pkt_render {
 	/*
-	 * Non-zero: wait for the queue's previous render (or compute) before TA
-	 * (or 3D) starts.
+	 * 1: wait for the queue's previous render (or compute) before TA (or 3D)
+	 * starts; 0: do not. Any other value is refused with EINVAL.
 	 */
 	__u64 ta_prior_render;
 	__u64 ta_prior_compute;
@@ -483,8 +483,8 @@ enum drm_aurora_compute_flags {
  * Base compute packet (immediately follows drm_aurora_pkt_hdr).
  */
 struct drm_aurora_pkt_compute {
-	__u64 prior_render;		/* Non-zero: wait for the queue's previous render */
-	__u64 prior_compute;		/* Non-zero: wait for the queue's previous compute */
+	__u64 prior_render;		/* 1: wait for the queue's previous render (0 or 1) */
+	__u64 prior_compute;		/* 1: wait for the queue's previous compute (0 or 1) */
 	__u64 cdm_ctrl_stream_base;
 	__u64 cdm_ctrl_stream_end;
 	__u32 compute_flags;		/* enum drm_aurora_compute_flags */
