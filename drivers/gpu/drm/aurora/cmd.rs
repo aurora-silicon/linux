@@ -900,7 +900,8 @@ pub(crate) fn put_sksm_queue_record_policy(dst: &mut [u8], is_m5: bool, policy: 
     }
 }
 
-/// Encode a 0xc0-byte SKSM QueueConfig (tag = 0x0f) for Compute (dm=2), TA (dm=0), or FS (dm=1).
+/// Encode a SKSM QueueConfig (tag = 0x0f) for Compute (dm=2), TA (dm=0), or FS (dm=1) in a 0xc0-byte
+/// record: 0x86 bytes, or HAL400's 0x98.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_sksm_queue_config(
     dst: &mut [u8],
@@ -925,7 +926,11 @@ pub(crate) fn encode_sksm_queue_config(
     fragment_qid: u32,
     comp_seed: Option<u64>,
     context_update: bool,
+    hal400: bool,
 ) {
+    /* HAL400 adds 12 bytes at +0x6e (stock: "M6 adds 12 bytes at config +0x6e", 0x98 bytes,
+     * g18/queue/probe.rs:7, 153-168). */
+    let m6 = if hal400 { 12 } else { 0 };
     dst[..0xc0].fill(0);
     put_u32(dst, 0x00, 0x0f);
     put_u64(dst, 0x08, kick_ring_va);
@@ -949,10 +954,10 @@ pub(crate) fn encode_sksm_queue_config(
     put_u16(dst, 0x5e, policy);
     put_u16(dst, 0x62, u16::from(context_update));
     put_u16(dst, 0x66, 1);
-    put_u64(dst, 0x6e, pb_va);
-    put_u64(dst, 0x76, pb_token);
-    put_u32(dst, 0x7e, pb_slot);
-    put_u32(dst, 0x82, fragment_qid);
+    put_u64(dst, 0x6e + m6, pb_va);
+    put_u64(dst, 0x76 + m6, pb_token);
+    put_u32(dst, 0x7e + m6, pb_slot);
+    put_u32(dst, 0x82 + m6, fragment_qid);
 }
 
 /// Encode a 0x18-byte SKSM KickAnnounce (tag = 0x0e).

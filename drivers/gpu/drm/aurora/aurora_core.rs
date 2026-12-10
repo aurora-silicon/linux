@@ -7357,6 +7357,45 @@ mod tests {
         }
     }
 
+    /// The HAL400 QueueConfig is stock's 0x98 bytes, with 12 bytes at +0x6e: the digest is that of
+    /// stock's job configuration (g18/queue/probe.rs:365-376) for the same queue, encoded with its
+    /// values.
+    #[test]
+    fn test_hal400_queue_config_matches_stock() {
+        let mut cfg = [0u8; 0xc0];
+        cmd::encode_sksm_queue_config(
+            &mut cfg,
+            0x80_1a00_0000,
+            0xffff_fe00_1a00_0000,
+            11,
+            false,
+            2,
+            2,
+            2,
+            8,
+            0xffff_fe00_1500_0000,
+            0,
+            1,
+            0xffff_fe00_1900_0300,
+            0,
+            false,
+            0,
+            0,
+            u64::MAX,
+            u32::MAX,
+            u32::MAX,
+            None,
+            true,
+            true,
+        );
+        let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+        for &byte in cfg.iter().take(0x98) {
+            digest = (digest ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+        assert_eq!(digest, 0x8263_df16_894e_c137);
+        assert!(cfg.iter().skip(0x98).all(|&byte| byte == 0));
+    }
+
     /// The common 26A428 GPU's render commands are stock's, word for word: the digest is that of
     /// stock's own TA and fragment commands (`encode_to_workspace` with the J813 board,
     /// g17/fw/m5/render_assembly.rs:40-80) for the one-pixel render of the offline word diff.
@@ -7548,6 +7587,7 @@ mod tests {
                     fragment_qid,
                     update.then_some(0x2344 | (0x44 << 40)),
                     update,
+                    false,
                 );
                 fnv(&cfg);
             }

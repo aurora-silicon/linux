@@ -5567,6 +5567,7 @@ impl Queue {
                     u32::MAX,
                     None,
                     true,
+                    self.spec.is_hal400(),
                 );
             }
             sc.records.clean_range(0, 0xc0);
@@ -5710,6 +5711,7 @@ impl Queue {
                     sr.pb_slot, /* M5 puts pb_slot in fragment_qid */
                     Some(ta_seed),
                     true,
+                    self.spec.is_hal400(),
                 );
                 let fs_cfg = core::slice::from_raw_parts_mut(sr.records.cpu.add(0x100), 0xc0);
                 cmd::encode_sksm_queue_config(
@@ -5735,6 +5737,7 @@ impl Queue {
                     u32::MAX,
                     Some(init_seed),
                     true,
+                    self.spec.is_hal400(),
                 );
             }
             sr.records.clean_range(0, 0x200);
@@ -7238,6 +7241,7 @@ impl Queue {
                                             None
                                         },
                                         is_first || emit_cfg,
+                                        self.spec.is_hal400(),
                                     );
                                 }
                                 /* The M5 Pro's current-kick notification; the G17P's and the
@@ -8248,6 +8252,7 @@ impl Queue {
                                     sr.fs_qid,
                                     cfg_update.then_some(prev_seed),
                                     cfg_update,
+                                    self.spec.is_hal400(),
                                 );
                                 let fs_cfg =
                                     core::slice::from_raw_parts_mut(rbase.add(0x100), 0xc0);
@@ -8274,6 +8279,7 @@ impl Queue {
                                     u32::MAX,
                                     cfg_update.then_some(prev_seed),
                                     cfg_update,
+                                    self.spec.is_hal400(),
                                 );
                             }
                             /* The M5 Pro's current-kick notification; the G17P's KickAnnounce, which
