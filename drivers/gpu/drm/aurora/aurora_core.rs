@@ -3584,8 +3584,6 @@ mod tests {
         assert!(!at_kick(true, 1, true, false, false));
     }
 
-    /// Two retired compute kicks of 100 us or more make a channel's work sustained, with stock's
-    /// hysteresis (`heavy_run`, `sustained`, g17/pairs.rs:137-156).
     /// The M5 Pro keeps one render pair per queue at depth 64, and the M5 Max takes two at 32
     /// each, as stock gives them (`pairs_for_clusters`, `render_depth_for`, g17/pairs.rs:43-67).
     /// Only the M5 Max is offered the attachments that order its two pairs.
@@ -3742,6 +3740,8 @@ mod tests {
         assert_eq!(queue::render_cluster_affinity(1, 0), 0);
     }
 
+    /// Two retired compute kicks of 100 us or more make a channel's work sustained, with stock's
+    /// hysteresis (`heavy_run`, `sustained`, g17/pairs.rs:137-156).
     #[test]
     fn test_compute_heavy_run() {
         use fence::heavy_run;
