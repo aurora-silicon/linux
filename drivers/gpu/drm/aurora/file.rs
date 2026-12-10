@@ -609,6 +609,7 @@ impl AuroraFile {
             &reg.mem_bytes,
             reg.topo.memory_limit,
             &file.inner().mem,
+            gem::client_pin_limit(reg.topo.total_system_ram),
         )?;
         if bind_on_create {
             if let Some(ref vm) = vm_opt {

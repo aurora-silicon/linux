@@ -23,7 +23,19 @@ use crate::shim::{self, UserptrPin};
 pub(crate) struct FileMem {
     total: AtomicU64,
     resident: AtomicU64,
+    /// Bytes of user memory the file's userptr BOs pin (`try_pin`).
+    pinned: AtomicU64,
     memcg: shim::MemCgroup,
+}
+
+/// Percent of RAM one client's pinned user memory stays within: stock's default per-client
+/// limit on what idle reclaim never releases (`CLIENT_UNRECLAIMABLE_PCT`, memacct.rs:130).
+pub(crate) const CLIENT_PIN_PCT: u64 = 50;
+
+/// The bytes of user memory one client may pin of `total_ram`: `CLIENT_PIN_PCT` of it, as stock
+/// takes a percentage of RAM (`pct_of`, memacct.rs:151-158).
+pub(crate) const fn client_pin_limit(total_ram: u64) -> u64 {
+    total_ram / 100 * CLIENT_PIN_PCT + total_ram % 100 * CLIENT_PIN_PCT / 100
 }
 
 impl FileMem {
@@ -32,8 +44,40 @@ impl FileMem {
         Self {
             total: AtomicU64::new(0),
             resident: AtomicU64::new(0),
+            pinned: AtomicU64::new(0),
             memcg: shim::MemCgroup::current(),
         }
+    }
+
+    /// Take `bytes` of the file's pinned user memory if it stays within `limit`; else ENOMEM, as
+    /// stock's ledger refuses a userptr over the client's limit before it pins
+    /// (`LEDGER.admit`, file.rs:1299-1307; `Ledger::reserve`, memacct.rs:437-441).
+    pub(crate) fn try_pin(&self, bytes: u64, limit: u64) -> Result {
+        let mut cur = self.pinned.load(Ordering::Relaxed);
+        loop {
+            let next = cur.checked_add(bytes).ok_or(ENOMEM)?;
+            if next > limit {
+                return Err(ENOMEM);
+            }
+            match self
+                .pinned
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed)
+            {
+                Ok(_) => return Ok(()),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Give back `bytes` taken with `try_pin`.
+    pub(crate) fn unpin(&self, bytes: u64) {
+        self.pinned.fetch_sub(bytes, Ordering::AcqRel);
+    }
+
+    /// Bytes of user memory the file's userptr BOs pin.
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn pinned(&self) -> u64 {
+        self.pinned.load(Ordering::Relaxed)
     }
 
     /// Run `f` charging the pages it populates to the file's memory cgroup, as its ioctls are
@@ -57,6 +101,8 @@ pub(crate) struct MemReservation {
     /// The creating file's tally, and whether this BO counts as resident in it.
     file: Option<Arc<FileMem>>,
     resident: AtomicBool,
+    /// The bytes also count as the file's pinned user memory (`FileMem::try_pin`).
+    pinned: bool,
 }
 
 // SAFETY: `counter` points to the DRM device's `AtomicI64`, which outlives all GEM BOs.
@@ -71,6 +117,7 @@ impl MemReservation {
             counter: core::ptr::null(),
             file: None,
             resident: AtomicBool::new(false),
+            pinned: false,
         }
     }
 
@@ -90,6 +137,29 @@ impl MemReservation {
         limit: u64,
     ) -> Result<Self> {
         Self::reserve(counter, bytes, limit, None)
+    }
+
+    /// `try_reserve_for` for a userptr BO, whose bytes `file` pins: they also stay within the
+    /// file's `pin_limit` (`FileMem::try_pin`), checked first, as stock checks the client's limit
+    /// with the device's before it pins (memacct.rs:437-441).
+    pub(crate) fn try_reserve_pinned(
+        counter: &core::sync::atomic::AtomicI64,
+        bytes: u64,
+        limit: u64,
+        file: &Arc<FileMem>,
+        pin_limit: u64,
+    ) -> Result<Self> {
+        file.try_pin(bytes, pin_limit)?;
+        match Self::reserve(counter, bytes, limit, Some(file)) {
+            Ok(mut r) => {
+                r.pinned = true;
+                Ok(r)
+            }
+            Err(e) => {
+                file.unpin(bytes);
+                Err(e)
+            }
+        }
     }
 
     /// `try_reserve` for a BO `file` created, counted in its fdinfo.
@@ -126,6 +196,7 @@ impl MemReservation {
                         counter: core::ptr::from_ref(counter),
                         file: file.cloned(),
                         resident: AtomicBool::new(false),
+                        pinned: false,
                     });
                 }
                 Err(actual) => cur = actual,
@@ -147,6 +218,9 @@ impl Drop for MemReservation {
             file.total.fetch_sub(bytes, Ordering::Relaxed);
             if *self.resident.get_mut() {
                 file.resident.fetch_sub(bytes, Ordering::Relaxed);
+            }
+            if self.pinned {
+                file.unpin(bytes);
             }
         }
     }
@@ -322,13 +396,21 @@ pub(crate) fn create_userptr_bo(
     dev_mem_counter: &core::sync::atomic::AtomicI64,
     memory_limit: u64,
     file_mem: &Arc<FileMem>,
+    pin_limit: u64,
 ) -> Result<ARef<AuroraBo>> {
     let mask = (PAGE_SIZE as u64) - 1;
     if size == 0 || (userptr & mask) != 0 || (size & mask) != 0 {
         return Err(EINVAL);
     }
-    let reservation =
-        MemReservation::try_reserve_for(dev_mem_counter, size, memory_limit, file_mem)?;
+    /* Bounded by the device's limit and the file's share of pinned memory, not RLIMIT_MEMLOCK,
+     * as stock bounds userptr pins (gem.rs:493-501, file.rs:894-898): checked before pinning. */
+    let reservation = MemReservation::try_reserve_pinned(
+        dev_mem_counter,
+        size,
+        memory_limit,
+        file_mem,
+        pin_limit,
+    )?;
     /* The pin below holds every page. */
     reservation.note_resident();
     let readonly = (flags & uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_USERPTR_RO) != 0;

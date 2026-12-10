@@ -3663,6 +3663,50 @@ mod tests {
         assert_eq!(nice, -20);
     }
 
+    /// A client's userptr pins stay within stock's per-client share of RAM, refused with ENOMEM
+    /// before pinning, and RLIMIT_MEMLOCK does not bound them (stock gem.rs:493-501,
+    /// file.rs:1299-1307, memacct.rs:130, 437-441); they also count against the device's limit.
+    #[test]
+    fn test_userptr_pin_limit() {
+        use core::sync::atomic::{AtomicI64, Ordering};
+        /* Half of RAM, as stock takes a percentage of it. */
+        assert_eq!(gem::client_pin_limit(16 << 30), 8 << 30);
+        assert_eq!(gem::client_pin_limit(199), 99);
+        assert_eq!(gem::client_pin_limit(0), 0);
+
+        let page = 1u64 << 14;
+        let file = kernel::sync::Arc::new(gem::FileMem::new(), GFP_KERNEL);
+        assert!(file.is_ok());
+        let Ok(file) = file else { return };
+        assert!(file.try_pin(3 * page, 4 * page).is_ok());
+        assert_eq!(file.try_pin(2 * page, 4 * page).err(), Some(ENOMEM));
+        assert_eq!(file.pinned(), 3 * page);
+        file.unpin(3 * page);
+        assert_eq!(file.pinned(), 0);
+
+        /* Through a BO's reservation: the file's share first, then the device's limit. */
+        let dev = AtomicI64::new(0);
+        let a = gem::MemReservation::try_reserve_pinned(&dev, 2 * page, 8 * page, &file, 3 * page);
+        assert!(a.is_ok());
+        assert_eq!(
+            (file.pinned(), dev.load(Ordering::Relaxed)),
+            (2 * page, 2 * page as i64)
+        );
+        /* Over the file's share: nothing taken. */
+        let b = gem::MemReservation::try_reserve_pinned(&dev, 2 * page, 8 * page, &file, 3 * page);
+        assert_eq!(b.err(), Some(ENOMEM));
+        assert_eq!(
+            (file.pinned(), dev.load(Ordering::Relaxed)),
+            (2 * page, 2 * page as i64)
+        );
+        /* Over the device's limit: the file's share is given back. */
+        let c = gem::MemReservation::try_reserve_pinned(&dev, page, 2 * page, &file, 8 * page);
+        assert_eq!(c.err(), Some(ENOMEM));
+        assert_eq!(file.pinned(), 2 * page);
+        drop(a);
+        assert_eq!((file.pinned(), dev.load(Ordering::Relaxed)), (0, 0));
+    }
+
     /// What the backlog worker allocates for a file's kicks is charged to the memory cgroup the
     /// file was opened in, and the worker's own is back after (stock memacct.rs `charging`,
     /// `charging_restores_the_memory_cgroup`).
