@@ -5812,7 +5812,7 @@ mod tests {
             assert_eq!(f.pop_front(), Some(i));
         }
         /* Back as the oldest, into the slot the last take left: no room needed. */
-        assert!(f.push_front(499).is_ok());
+        f.put_back(499);
         assert_eq!(f.first().copied(), Some(499));
         if let Some(v) = f.first_mut() {
             *v = 498;
@@ -5838,6 +5838,73 @@ mod tests {
         }
         assert_eq!(all, [7, 8]);
         assert!(f.is_empty());
+    }
+
+    /// A publication that takes a queue's last kept kick and cannot publish it yet (its pass slot
+    /// busy, a WorkNode or ring room to wait for) puts it back however long the backlog was:
+    /// draining a store grown past 64 kicks frees nothing the put-back needs, so the kick keeps
+    /// its place ahead of every later one and is never failed in the requeue (it was, with
+    /// ENOMEM, its render never run while its out-fence signalled). Only an idle queue, which
+    /// took nothing, frees the store; a stock scheduler never drops a job it could not publish.
+    #[test]
+    fn test_requeue_after_drain_keeps_kick() {
+        use crate::queue::Fifo;
+        let mut f: Fifo<u32> = Fifo::new();
+        /* Depth 16 on Classic: 8 renders in flight, 8 kept, churned well past 64 kicks. */
+        let mut next = 0u32;
+        for _ in 0..8 {
+            ok!(f.reserve());
+            assert!(f.push_back(next).is_ok());
+            next += 1;
+        }
+        for i in 0..200u32 {
+            /* The worker: room before the take, the take, the publication. */
+            ok!(f.reserve());
+            assert_eq!(f.pop_front(), Some(i));
+            /* The next KICK keeps one more behind them. */
+            ok!(f.reserve());
+            assert!(f.push_back(next).is_ok());
+            next += 1;
+        }
+        /* The KICKs stop. The worker publishes all but the last... */
+        for i in 200..207u32 {
+            ok!(f.reserve());
+            assert_eq!(f.pop_front(), Some(i));
+        }
+        /* ...takes the last, which drains the store, finds it cannot publish it yet, and puts
+         * it back. */
+        ok!(f.reserve());
+        assert_eq!(f.pop_front(), Some(207));
+        assert!(f.is_empty());
+        f.put_back(207);
+        assert!(!f.is_empty());
+        assert_eq!(f.first().copied(), Some(207));
+        /* A KICK keeps one more meanwhile: it comes after the kick put back. */
+        ok!(f.reserve());
+        assert!(f.push_back(208).is_ok());
+        ok!(f.reserve());
+        assert_eq!(f.pop_front(), Some(207));
+        ok!(f.reserve());
+        assert_eq!(f.pop_front(), Some(208));
+        assert!(f.is_empty());
+        /* Idle, nothing taken: the grown store goes, and kicks are kept again. */
+        f.trim();
+        assert!(f.is_empty());
+        assert!(f.pop_front().is_none());
+        ok!(f.reserve());
+        assert!(f.push_back(209).is_ok());
+        /* The only kick of a trimmed store, taken and put back. */
+        ok!(f.reserve());
+        assert_eq!(f.pop_front(), Some(209));
+        f.put_back(209);
+        assert_eq!(f.first().copied(), Some(209));
+        assert_eq!(f.pop_front(), Some(209));
+        assert!(f.is_empty());
+        /* trim keeps what is kept. */
+        ok!(f.reserve());
+        assert!(f.push_back(210).is_ok());
+        f.trim();
+        assert_eq!(f.pop_front(), Some(210));
     }
 
     /// A kick that waits for another queue's kick the backlog keeps unpublished (as it keeps one

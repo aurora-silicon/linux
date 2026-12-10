@@ -5689,9 +5689,11 @@ pub(crate) fn next_wait(
 /// A queue's kept kicks, oldest first, as many as its KICKs keep: stock's scheduler takes every
 /// job a submit brings, and only its publication waits, for a credit, through a fence callback
 /// (`RtInner::drain`, g17/job.rs:940-990), so a KICK never waits for room. The oldest is taken and
-/// put back without moving the rest; the room the taken ones leave goes once it is half the
-/// store, and a drained store past `FIFO_KEEP` is freed. It grows without contiguous pages
-/// (`KVVec`), as stock's frontiers do (g17/queue/mod.rs:132-143).
+/// put back in the slot it left (`put_back`), without moving the rest and without room, so a
+/// publication never loses the kick it took, as stock's scheduler keeps a job it cannot publish
+/// yet at its head. The room the taken ones leave goes once it is half the store (`reserve`), and
+/// a drained store past `FIFO_KEEP` is freed only by an idle queue, which took nothing (`trim`).
+/// It grows without contiguous pages (`KVVec`), as stock's frontiers do (g17/queue/mod.rs:132-143).
 pub(crate) struct Fifo<T> {
     slots: KVVec<Option<T>>,
     /// The oldest's slot; every slot from it on is full, every one before it empty.
@@ -5721,14 +5723,28 @@ impl<T> Fifo<T> {
         self.slots.get_mut(self.head).and_then(Option::as_mut)
     }
 
-    /// Room for one more at either end.
+    /// Room for one more at either end. Never between a `pop_front` and its `put_back`: it reuses
+    /// the slots the taken ones left.
     pub(crate) fn reserve(&mut self) -> Result {
-        if self.head > FIFO_KEEP && 2 * self.head >= self.slots.len() {
+        if self.is_empty() {
+            /* Drained: start again at the front, keeping the store. */
+            self.slots.clear();
+            self.head = 0;
+        } else if self.head > FIFO_KEEP && 2 * self.head >= self.slots.len() {
             /* The empty slots are the taken ones, all before `head`. */
             self.slots.retain(|s| s.is_some());
             self.head = 0;
         }
         Ok(self.slots.reserve(1, GFP_KERNEL)?)
+    }
+
+    /// Free a drained store past `FIFO_KEEP`. Only from a publication that found the queue idle
+    /// and took nothing: a `put_back` needs the slot its take left.
+    pub(crate) fn trim(&mut self) {
+        if self.is_empty() && self.slots.capacity() > FIFO_KEEP {
+            self.slots = KVVec::new();
+            self.head = 0;
+        }
     }
 
     /// Add `v` as the newest, with the room `reserve` made; `v` back without it.
@@ -5739,7 +5755,7 @@ impl<T> Fifo<T> {
         }
     }
 
-    /// Put `v` back as the oldest: into the slot the last `pop_front` left, else with the room
+    /// Add `v` as the oldest: into the slot the last `pop_front` left, else with the room
     /// `reserve` made; `v` back without it.
     pub(crate) fn push_front(&mut self, v: T) -> Result<(), T> {
         if let Some(h) = self.head.checked_sub(1) {
@@ -5757,18 +5773,26 @@ impl<T> Fifo<T> {
         }
     }
 
-    /// Take the oldest.
+    /// Put `v`, the oldest the last `pop_front` took, back in the slot that take left: it needs no
+    /// room, so it never fails. Nothing reuses or frees that slot before the put-back
+    /// (`reserve`, `trim` and `take_all` never run between them); were it gone, the room the
+    /// caller's `reserve` made before the take holds `v`.
+    pub(crate) fn put_back(&mut self, v: T) {
+        if let Some(h) = self.head.checked_sub(1) {
+            if let Some(slot) = self.slots.get_mut(h) {
+                *slot = Some(v);
+                self.head = h;
+                return;
+            }
+        }
+        let _ = self.slots.insert_within_capacity(0, Some(v));
+    }
+
+    /// Take the oldest. Its slot stays, empty, for `put_back`, until the next `reserve`, `trim`
+    /// or `take_all`.
     pub(crate) fn pop_front(&mut self) -> Option<T> {
         let v = self.slots.get_mut(self.head)?.take();
         self.head += 1;
-        if self.is_empty() {
-            if self.slots.capacity() > FIFO_KEEP {
-                self.slots = KVVec::new();
-            } else {
-                self.slots.clear();
-            }
-            self.head = 0;
-        }
         v
     }
 
@@ -7062,7 +7086,9 @@ impl Queue {
             None => {
                 let Some(first) = g.backlog.first_mut() else {
                     /* Nothing kept: sibling claims taken for the worker go back, and the queue
-                     * waits for no Classic slot. */
+                     * waits for no Classic slot. Nothing is taken: a store a long backlog grew
+                     * goes. */
+                    g.backlog.trim();
                     g.sibling_claim = None;
                     g.render_sibling_quota = None;
                     if self.spec.is_classic() {
@@ -7090,6 +7116,11 @@ impl Queue {
                 }
                 if let Some(f) = first.pending_wait() {
                     return Ok(Next::Wait(f));
+                }
+                /* What putting it back could need is made before it is taken: a requeue never
+                 * fails, as stock's scheduler never drops a job it could not publish yet. */
+                if g.backlog.reserve().is_err() {
+                    return Ok(Next::Retry);
                 }
                 let first = g.backlog.pop_front().ok_or(EINVAL)?;
                 if first.failed {
@@ -10036,7 +10067,7 @@ impl Queue {
                         None => Next::Retry,
                     });
                     h.gate = blocker;
-                    self.requeue(&mut g, h);
+                    Self::requeue(&mut g, h);
                 } else {
                     /* The firmware waits it adopted are taken again at its publication. */
                     let mut inputs = KVec::new();
@@ -10099,7 +10130,7 @@ impl Queue {
                  * failed; a wait on the queue's own work that ran out has it tried again. */
                 if let Err(e) = res {
                     if [EAGAIN, EINTR, ERESTARTSYS, ETIMEDOUT].contains(&e) {
-                        self.requeue(&mut g, h);
+                        Self::requeue(&mut g, h);
                         return Ok(Next::Retry);
                     }
                 }
@@ -10367,11 +10398,10 @@ impl Queue {
         }
     }
 
-    /// Put the backlog's oldest kick back in front, taken from it this pass (so it has room).
-    fn requeue(&self, g: &mut QueueInner, h: Deferred) {
-        if let Err(h) = g.backlog.push_front(h) {
-            self.finish_deferred_in(g, h, Some(ENOMEM));
-        }
+    /// Put the backlog's oldest kick back in front, taken from it this pass: into the slot its take
+    /// left (`Fifo::put_back`), so it is never lost, however long the backlog was.
+    fn requeue(g: &mut QueueInner, h: Deferred) {
+        g.backlog.put_back(h);
     }
 
     /// End kept kick `d`: its outputs resolve once the queue's work published before has
