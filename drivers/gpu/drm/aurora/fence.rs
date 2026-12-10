@@ -346,7 +346,7 @@ impl AuroraFenceData {
 #[vtable]
 impl FenceOps for AuroraFenceData {
     fn get_driver_name<'a>(self: &'a FenceObject<Self>) -> &'a CStr {
-        c"aurora"
+        c"aurora-agx"
     }
 
     fn get_timeline_name<'a>(self: &'a FenceObject<Self>) -> &'a CStr {

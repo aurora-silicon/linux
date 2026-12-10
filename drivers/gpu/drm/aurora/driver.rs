@@ -30,7 +30,7 @@ const INFO: drm::driver::DriverInfo = drm::driver::DriverInfo {
     major: 3,
     minor: 1,
     patchlevel: 0,
-    name: c"aurora",
+    name: c"aurora-agx",
     desc: c"Aurora GPU driver for Apple Silicon AGX",
 };
 
