@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""The classic GPU firmware structs' #[ver] fields must match the kext facts.
+"""The classic GPU firmware structs' #[ver] fields must match the kext and firmware facts.
 
 Control: gpu-ver-layout-check.py passes on the tree, binds fw/workqueue.rs, fw/microseq.rs,
-fw/vertex.rs, fw/fragment.rs, fw/compute.rs and fw/event.rs and needs QueueInfo's unk_84_0 gate, the microseq
-op gates and the Run* command gates. Mutations prove it reads both sides: a narrower gate, a gate
-removed (also a Run* gate only a pointer load proves), a G14X-only gate change
-(only the G14X firmware facts see it), a wider field (in a kext object and in a firmware op), an
-access no field starts (kext and firmware), a pointer load onto scalar fields, a Default-impl statement gate that differs from its field's
-gate, a kext access to the listed tail field, a stale
-UNMATCHED entry, and a missing instantiated combination must each fail.
+fw/vertex.rs, fw/fragment.rs, fw/compute.rs, fw/event.rs and fw/channels.rs, and needs QueueInfo's
+unk_84_0 gate, the microseq op gates, the Run* command gates and the channel gates. Mutations prove
+it reads both sides. Each of these must fail:
+- a narrower gate; a gate removed (also a Run* gate that only a pointer load proves);
+- a G14X-only gate change (only the G14X firmware facts see it);
+- a wider field (in a kext object and in a firmware op);
+- an access no field starts (kext and firmware); a pointer load onto scalar fields;
+- a Default-impl statement gate that differs from its field's gate;
+- a removed enum-variant gate; a const arm that overlaps the other arm;
+- a per-version pad that applies to another version; a ring stride the layout does not give;
+- a kext access to the listed tail field; a stale UNMATCHED entry;
+- a missing instantiated combination.
 
 Usage: tools/aurora-fwabi/gpu-ver-layout-check-tests.py [--mutation NAME]
 """
@@ -31,6 +36,10 @@ MS = 'drivers/gpu/drm/asahi/fw/microseq.rs'
 VX = 'drivers/gpu/drm/asahi/fw/vertex.rs'
 EV = 'drivers/gpu/drm/asahi/fw/event.rs'
 EV_STMT = '            #[ver(V >= V13_0B4)]\n            s.unk_buf ='
+CH = 'drivers/gpu/drm/asahi/fw/channels.rs'
+CH_VARIANT = '    #[ver(V >= V13_3)]\n    Unk0d('
+CH_ARM = '    #[ver(V >= V13_2 && G == G14)]\n    {\n        0x3c'
+CH_PAD = '    #[ver(V >= V13_2 && G == G14)]\n    pub(crate) __pad: Pad<0x2b>,'
 RV_GATE = '        #[ver(V >= V13_0B4)]\n        pub(crate) counter: U64,\n\n        pub(crate) vm_slot: u32,\n'
 FC_GATE = '    #[ver(V < V13_0B4)]\n    pub(crate) unk_18: u32,\n    pub(crate) job_params2:'
 SV_G14X = "    pub(crate) job_params1: Option<GpuWeakPointer<vertex::raw::JobParameters1::ver<'a>>>,\n" \
@@ -48,6 +57,9 @@ SOURCE_MUTATIONS = {
     'op-g14x': (MS, SV_G14X, SV_G14X.replace('G >= G14X', 'G >= G14X && V < V13_5')),
     'op-width': (MS, '    pub(crate) buffer_slot: u32,\n    pub(crate) unk_44: u32,\n',
                  '    pub(crate) buffer_slot: u32,\n    pub(crate) unk_44: U64,\n'),
+    'enum-variant-gate': (CH, CH_VARIANT, '    Unk0d('),
+    'const-arm': (CH, CH_ARM, CH_ARM.replace('G == G14', 'G >= G14')),
+    'dup-pad-gate': (CH, CH_PAD, CH_PAD.replace('V >= V13_2 && G == G14', 'G == G14')),
     'stmt-gate': (EV, EV_STMT, EV_STMT.replace('V13_0B4', 'V13_3')),
     'run-no-gate': (VX, RV_GATE, RV_GATE.replace('        #[ver(V >= V13_0B4)]\n', '', 1)),
 }
@@ -61,6 +73,7 @@ FACT_MUTATIONS = {
     'fact-access': lambda f: access(f, 'G13 V12_3', 0x3, 4),
     'fact-tail-stored': lambda f: access(f, 'G13 V13_5', 0xb4, 4),
     'fact-op-access': lambda f: access(f, 'G13 V12_3', 0x2, 4, 'microseq::StartCompute', 'ld'),
+    'fact-ring-size': lambda f: f['objects']['channels::StatsMsg']['G13 V12_3'].__setitem__('size', '0x40'),
     'fact-ptr-scalar': lambda f: access(f, 'G13 V12_3', 0x4, 8, 'vertex::RunVertex', 'ptr'),
     'fact-unmatched-stale': lambda f: [c['access'].remove(a) for c in f['objects']['microseq::FinalizeCompute'].values()
                                        for a in list(c['access']) if a[0] == '0x5d'],
@@ -92,10 +105,10 @@ def main():
     errors, n, proven = chk.check(root, facts)
     print('\n'.join(errors))
     assert not errors, 'the classic GPU firmware structs differ from the kext/firmware facts'
-    assert n >= 1400, f'only {n} kext/firmware accesses checked'
-    assert proven >= 61, f'only {proven} #[ver] gates needed by the facts'
+    assert n >= 1540, f'only {n} kext/firmware accesses checked'
+    assert proven >= 75, f'only {proven} #[ver] gates needed by the facts'
     bound = chk.bindings(root)
-    for rs in ('workqueue', 'microseq', 'vertex', 'fragment', 'compute', 'event'):
+    for rs in ('workqueue', 'microseq', 'vertex', 'fragment', 'compute', 'event', 'channels'):
         assert (f'fw/{rs}.rs', '#[ver(') in bound, bound
     gens, vers, combos = chk.agx_versions(ROOT)
     assert len(combos) == 5 and ('G14X', 'V13_5') in combos, combos

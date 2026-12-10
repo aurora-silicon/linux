@@ -112,7 +112,13 @@ that must fail.
   fragment, compute) and the structs behind command and op pointers (job
   parameters, tiling parameters, the event notifier) come from the same
   firmware: the loads and stores its command consumers make through the command
-  pointer and through the pointers loaded from it. Every
+  pointer and through the pointers loaded from it. The channel messages
+  (`channels::<Msg>`) come from the same firmware: the stride of the ring
+  that carries each one (`size`), and for the device-control messages the
+  loads each case of the firmware's dispatch makes through the message
+  (`cases`, compared with the variant whose discriminant is the case number;
+  tagged enums, their `#[ver]` variants and version-dependent consts are
+  modelled). Every
   access must start a field of that combination's layout, cover whole
   consecutive fields, lie inside an opaque byte array or read the high word of
   an 8-byte field, unless it is listed (UNMATCHED, with a reason); a load the
@@ -122,7 +128,7 @@ that must fail.
   the facts (flipping its condition makes an access miss), or it must be listed
   with a reason. A source file whose every `#[ver]` is such a field is bound
   (today: `fw/workqueue.rs`, `fw/microseq.rs`, `fw/vertex.rs`,
-  `fw/fragment.rs`, `fw/compute.rs` and `fw/event.rs`). A `#[ver]` on an
+  `fw/fragment.rs`, `fw/compute.rs`, `fw/event.rs` and `fw/channels.rs`). A `#[ver]` on an
   assignment `s.<field> = ...` in a covered struct's `impl Default` counts when
   it repeats that field's own condition.
 

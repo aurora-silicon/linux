@@ -10,24 +10,33 @@ each covered struct, the offsets and widths of every load and store made to the 
 macOS side of that firmware release: the AGX kext of the release's restore-image kernelcache
 (objects it builds or resets) or the ARM GPU firmware of the same restore image (objects it reads,
 e.g. each microsequence op through the interpreter's op pointer, each Run* work command and the
-objects its pointers lead to). Kind 'ptr' marks a load whose value the firmware then uses as the
-base of further accesses.
+objects its pointers lead to, the device-control messages per case of the firmware's dispatch).
+Kind 'ptr' marks a load whose value the firmware then uses as the base of further accesses. A
+'size' is the stride of the firmware ring that carries the object (one message per entry).
 
 For each struct in STRUCTS this check computes its layout per combination from the Rust
 definition (repr(C), the packed(1) pointer and U32/U64 types, Pad<N>, Array<N, T> with literal,
-const or constant-expression N, [T; N], nested and tuple structs, repr(u32) enums; op headers are
-u32; a struct name resolves in its own file first) and proves:
+const, version-dependent const (`NAME::ver`) or constant-expression N, [T; N], nested and tuple
+structs, repr(u32) enums, repr(C, u32) tagged enums (a u32 tag, then the variant payloads; a
+variant's discriminant is its index among the variants present in that combination); op headers
+are u32; a struct name resolves in its own file first) and proves:
 
   FIT       every access lands on the start of a field of that combination's layout and is no
             wider than the field, or covers whole consecutive fields exactly (a paired access), or
             lies inside one opaque byte array, or reads the high word of an 8-byte field; a 'ptr'
             access must be 8 bytes at the start of a GPU pointer field (or inside an opaque byte
-            array); an access
+            array); for a tagged enum, the accesses of each firmware case must fit the variant whose
+            discriminant is the case number (cases past the last variant are not compared); a
+            'size' must equal the layout size; an access
             that starts inside a field listed in UNMATCHED (with the reason) may miss, and is then
             not used as evidence;
-  GATES     every #[ver] field of the struct and of the structs embedded in it is either needed by
-            the facts (in some combination, flipping its condition makes an access miss) or listed
-            in UNEVIDENCED with its reason; a listed field that the facts need fails.
+  GATES     every #[ver] field of the struct and of the structs embedded in it (also every #[ver]
+            variant and variant field of a tagged enum, and every arm of a version-dependent const
+            those fields name) is either needed by the facts (in some combination, flipping its
+            condition makes an access or a size miss; flipping a const arm makes the other arm's
+            value apply where this one did, and this one's where it did not) or listed in
+            UNEVIDENCED with its reason; a listed field that the facts need fails. A field name
+            that repeats (one arm per version) is `name#k`, the k-th of that name.
 
 BINDINGS are the source files whose every #[ver] is a field gate of a struct in STRUCTS or of a
 struct embedded in one: their inventory row (`#[ver(`) is proven by this check.
@@ -68,6 +77,9 @@ STRUCTS = {
     'compute::JobParameters1': 'fw/compute.rs',
     'compute::JobParameters2': 'fw/compute.rs',
     'event::Notifier': 'fw/event.rs',
+    'channels::DeviceControlMsg': 'fw/channels.rs',
+    'channels::RunWorkQueueMsg': 'fw/channels.rs',
+    'channels::StatsMsg': 'fw/channels.rs',
 }
 # Gated fields no access needs, with the reason: struct -> {field: reason}.
 UNEVIDENCED = {
@@ -115,6 +127,11 @@ UNMATCHED = {
     'compute::JobParameters1': {
         'iogpu_unk_40': 'the firmware loads 8 bytes at 0x60; Rust declares iogpu_unk_40 as u32 '
                         'followed by padding',
+    },
+    'channels::DeviceControlMsg': {
+        'RecoverChannel.work_queue': 'the 12.x firmware (V12_3, V12_4) loads the work-queue pointer of '
+                                     'this message at 0xc and the 13.5 firmware at 0x8; Rust declares it '
+                                     'at 0x8 for every version (the driver never sends this message)',
     },
     'compute::JobParameters2': {
         'unk_0_0': 'the firmware stores 8 bytes at 0x0 (V >= V13_0B4); Rust splits them into '
@@ -185,8 +202,52 @@ class Model:
             self.structs.setdefault(name, ([(f'{i}', t, None) for i, t in enumerate(tys)],
                                            'repr(C, packed' in attrs))
         self.enums = set(re.findall(r'#\[repr\(u32\)\]\s*(?:#\[[^\]]*\]\s*)*pub\(crate\)\s+enum\s+(\w+)', text))
+        # repr(C, u32) enums: name -> [(variant, cond)]; each variant's payload is the struct `Enum::Variant`.
+        self.tagged = {}
+        for m in re.finditer(r'#\[repr\(C, u32\)\]\s*(?:#\[[^\]]*\]\s*)*pub\(crate\)\s+enum\s+(\w+)\s*\{(.*?)\n\}',
+                             text, re.S):
+            parsed = self.tagged_enum(m[1], m[2])
+            if parsed is not None:
+                self.tagged.setdefault(m[1], parsed)
+        # Consts whose value depends on the version: name -> [(cond, value)].
+        self.gconsts = {}
+        for m in re.finditer(r'\bconst\s+(\w+)\s*:\s*usize\s*=\s*\{((?:(?!\bconst\s).)*?)\n\};', text, re.S):
+            arms = re.findall(r'#\[ver\((.*?)\)\]\s*\{\s*(0x[0-9a-fA-F]+|\d+)\s*\}', m[2])
+            if arms:
+                self.gconsts.setdefault(m[1], [(c, int(x, 0)) for c, x in arms])
         for m in re.finditer(r'\bconst\s+(\w+)\s*:\s*usize\s*=\s*(0x[0-9a-fA-F]+|\d+)\s*;', text):
             self.consts.setdefault(m[1], int(m[2], 0))
+
+    def tagged_enum(self, name, body):
+        """[(variant, cond)] of a repr(C, u32) enum body, registering each payload as the struct
+        `name::Variant`; None if a line is not understood (the enum is then not modelled)."""
+        variants, structs, cur, cond = [], {}, None, None
+        for line in body.splitlines():
+            line = re.sub(r'\s*//.*$', '', line).strip()
+            c = re.fullmatch(r'#\[ver\((.*)\)\]', line)
+            if not line or c:
+                cond = c[1] if c else cond
+                continue
+            if cur is not None:
+                if line.startswith('}'):
+                    cur = None
+                    continue
+                f = re.fullmatch(r'(\w+)\s*:\s*(.+?),', line)
+                if not f:
+                    return None
+                structs[cur][0].append((f[1], f[2], cond))
+                cond = None
+                continue
+            v = (re.fullmatch(r'(\w+)\s*\{', line) or re.fullmatch(r'(\w+)\((.+)\),', line)
+                 or re.fullmatch(r'(\w+),', line))
+            if not v:
+                return None
+            variants.append((v[1], cond))
+            structs[f'{name}::{v[1]}'] = ([('0', v[2], None)] if v.re.groups == 2 else [], False)
+            cur, cond = (f'{name}::{v[1]}' if line.endswith('{') else None), None
+        for k, val in structs.items():
+            self.structs.setdefault(k, val)
+        return variants
 
     def holds(self, cond, g, v):
         if cond is None:
@@ -198,12 +259,25 @@ class Model:
         assert re.fullmatch(r'[\d\s<>=!&|()]+', e), f'condition not understood: {cond}'
         return eval(e.replace('&&', ' and ').replace('||', ' or '))
 
-    def count(self, n):
-        """Array length: a literal, a usize const, or a constant expression of literals."""
+    def gconst(self, name, g, v, flip=None):
+        """Value of a version-dependent const; flip = (name, arm) negates that arm's condition, so where
+        it held the other arm's value applies and where it did not its own value does."""
+        arms = self.gconsts[name]
+        on = [self.holds(c, g, v) != (flip == (name, k)) for k, (c, _) in enumerate(arms)]
+        if isinstance(flip, tuple) and flip[0] == name and on[flip[1]]:
+            return arms[flip[1]][1]
+        k = next((k for k, o in enumerate(on) if o), None)
+        if k is None:
+            k = next(k for k in range(len(arms)) if flip != (name, k))
+        return arms[k][1]
+
+    def count(self, n, g=None, v=None, flip=None):
+        """Array length: a literal, a usize const, a version-dependent const (`NAME::ver`), or a constant
+        expression of those."""
         n = n.strip()
         if n in self.consts:
             return self.consts[n]
-        e = n.strip('{} ')
+        e = re.sub(r'\b(\w+)::ver\b', lambda m: str(self.gconst(m[1], g, v, flip)), n.strip('{} '))
         assert re.fullmatch(r'[0-9a-fA-Fx+*\- ()]+', e), f'array length not understood: {n}'
         return eval(e, {'__builtins__': {}})
 
@@ -232,12 +306,17 @@ class Model:
             return PRIM[t][0], PRIM[t][1], [(0, PRIM[t][0], pre, 'ptr' if t.startswith('Gpu') else '')]
         if t in self.enums:
             return 4, 4, [(0, 4, pre, '')]
+        if t in self.tagged:
+            off, align, _ = self.payload(t, g, v, flip)
+            size = off + max(self.layout(f'{t}::{n}', g, v, flip)[0] for n in self.variants(t, g, v, flip))
+            return -(-size // align) * align, align, [(0, 4, f'{pre}.tag' if pre else 'tag', '')]
         m = re.fullmatch(r'Pad<(.+)>', t)
         if m:
-            return self.count(m[1]), 1, []
+            return self.count(m[1], g, v, flip), 1, []
         m = re.fullmatch(r'Array<([^,]+),\s*(.+)>', t) or re.fullmatch(r'\[(.+);\s*([^;]+)\]', t)
         if m:
-            n, et = (self.count(m[1]), m[2]) if t.startswith('Array') else (self.count(m[2]), m[1])
+            n, et = ((self.count(m[1], g, v, flip), m[2]) if t.startswith('Array')
+                     else (self.count(m[2], g, v, flip), m[1]))
             if self.norm(et) in ('u8', 'i8'):
                 return n, 1, [(0, n, pre, 'bytes')]
             sz, al, leaves = self.layout(et, g, v, flip, pre + '[0]')
@@ -246,9 +325,9 @@ class Model:
         assert t in self.structs, f'type not understood: {t}'
         fields, packed = self.structs[t]
         off, align, out = 0, 1, []
-        for name, ft, cond in fields:
+        for (name, ft, cond), ident in zip(fields, self.idents(t)):
             on = self.holds(cond, g, v)
-            if flip == (t, name):
+            if flip == (t, ident):
                 on = not on
             if not on:
                 continue
@@ -259,6 +338,39 @@ class Model:
             off += sz
             align = max(align, al)
         return -(-off // align) * align, align, out
+
+    def idents(self, t):
+        """Field identities of struct t: the name, or `name#k` (k-th of that name) when a name repeats
+        (one field per version, e.g. two `__pad` arms)."""
+        names = [f for f, _, _ in self.structs[t][0]]
+        seen = {}
+        out = []
+        for f in names:
+            seen[f] = seen.get(f, 0) + 1
+            out.append(f if names.count(f) == 1 else f'{f}#{seen[f] - 1}')
+        return out
+
+    def variants(self, t, g, v, flip=None):
+        """Variants of tagged enum t present in (g, v), in discriminant order."""
+        return [n for n, c in self.tagged[t] if self.holds(c, g, v) != (flip == (t, n))]
+
+    def payload(self, t, g, v, flip=None):
+        """(payload offset, enum alignment, variants) of tagged enum t: a u32 tag, then the union of the
+        variant structs (repr(C, u32))."""
+        names = self.variants(t, g, v, flip)
+        align = max([4] + [self.layout(f'{t}::{n}', g, v, flip)[1] for n in names])
+        return -(-4 // align) * align, align, names
+
+    def variant_layout(self, t, n, g, v, flip=None):
+        """Leaves of the message `t::n`: the tag at 0 and the variant's fields after it."""
+        off, _, _ = self.payload(t, g, v, flip)
+        _, _, leaves = self.layout(f'{t}::{n}', g, v, flip, n)
+        return [(0, 4, 'tag', '')] + [(off + o, s, p, q) for o, s, p, q in leaves]
+
+    def gconsts_of(self, t):
+        """Version-dependent consts the fields of struct t name."""
+        return {c for _, ft, _ in self.structs.get(t, ([], 0))[0]
+                for c in re.findall(r'\b(\w+)::ver\b', ft) if c in self.gconsts}
 
     def embedded(self, t, seen=None):
         """Struct names embedded by value in t (t included)."""
@@ -271,6 +383,10 @@ class Model:
             seen.add(t)
             for _, ft, _ in self.structs[t][0]:
                 self.embedded(ft, seen)
+        if t in self.tagged and t not in seen:
+            seen.add(t)
+            for n, _ in self.tagged[t]:
+                self.embedded(f'{t}::{n}', seen)
         return seen
 
 
@@ -338,36 +454,61 @@ def check(root, facts):
         def holder(leaves, off):
             return next((p for o, s, p, _ in leaves if o <= off < o + s), None)
 
-        def unmatched(g, v):
-            _, _, leaves = model.layout(struct, g, v)
-            return [a for a in obj.get(f'{g} {v}', {}).get('access', [])
-                    if holder(leaves, int(a[0], 16)) in listed and not fits(leaves, int(a[0], 16), a[1], a[2])]
+        def views(g, v, flip=None):
+            """[(label, leaves, accesses)] of one combination: the object's accesses against its layout,
+            or for a tagged enum each firmware case against the variant of that discriminant (cases
+            past the last variant have no Rust message and are not compared)."""
+            fact = obj.get(f'{g} {v}', {})
+            if struct not in model.tagged:
+                return [('', model.layout(struct, g, v, flip)[2], fact.get('access', []))]
+            names = model.variants(struct, g, v, flip)
+            return [(f' case {c} ({names[int(c, 16)]})', model.variant_layout(struct, names[int(c, 16)], g, v, flip), a)
+                    for c, a in fact.get('cases', {}).items() if int(c, 16) < len(names)]
 
-        def accesses(g, v):
-            skip = unmatched(g, v)
-            return [a for a in obj.get(f'{g} {v}', {}).get('access', []) if a not in skip]
+        def unmatched(g, v):
+            return [(lbl, a) for lbl, leaves, acc in views(g, v) for a in acc
+                    if holder(leaves, int(a[0], 16)) in listed and not fits(leaves, int(a[0], 16), a[1], a[2])]
 
         def misses(flip=None):
             bad = []
             for g, v in combos:
-                _, _, leaves = model.layout(struct, g, v, flip)
-                bad += [(g, v, a) for a in accesses(g, v) if not fits(leaves, int(a[0], 16), a[1], a[2])]
+                skip = unmatched(g, v)
+                for (lbl, leaves, acc), (_, base, _) in zip(views(g, v, flip), views(g, v)):
+                    bad += [(g, v, f'{lbl}: {a[2]} {a[0]} width {a[1]} is not a field of the layout')
+                            for a in acc if (lbl, a) not in skip and not fits(leaves, int(a[0], 16), a[1], a[2])]
+                size = obj.get(f'{g} {v}', {}).get('size')
+                if size is not None and int(size, 16) != model.layout(struct, g, v, flip)[0]:
+                    bad.append((g, v, f': size {size} (ring stride) is not the layout size '
+                                      f'{model.layout(struct, g, v, flip)[0]:#x}'))
             return bad
-        for g, v, (o, w, kind) in misses():
-            errs.append(f'{key} ({g} {v}): {kind} {o} width {w} is not a field of the layout')
+        for g, v, what in misses():
+            errs.append(f'{key} ({g} {v}){what}')
         seen = set()
         for g, v in combos:
-            _, _, leaves = model.layout(struct, g, v)
-            seen |= {holder(leaves, int(o, 16)) for o, w, kind in unmatched(g, v)}
+            for lbl, leaves, acc in views(g, v):
+                seen |= {holder(leaves, int(a[0], 16)) for a in acc if (lbl, a) in unmatched(g, v)}
         for f in listed:
             if f not in seen:
                 errs.append(f'{key}: UNMATCHED {f} excuses no access of the facts (remove it)')
-        n += sum(len(accesses(g, v)) for g, v in combos)
+        n += sum(len(acc) for g, v in combos for _, _, acc in views(g, v))
+        n -= sum(len(unmatched(g, v)) for g, v in combos)
+        n += sum('size' in obj.get(f'{g} {v}', {}) for g, v in combos)
         for t in sorted(model.embedded(struct)):
-            for f, _, c in model.structs[t][0]:
+            members = ([(i, None, c) for i, (_, _, c) in zip(model.idents(t), model.structs[t][0])]
+                       if t in model.structs else []) + [(name, None, c) for name, c in model.tagged.get(t, [])]
+            for f, _, c in members:
                 if c:
                     k = (mod, t, f)
                     gates[k] = gates.get(k, False) or bool(misses((t, f)))
+            for name in model.gconsts_of(t):
+                for g, v in combos:
+                    on = sum(model.holds(c, g, v) for c, _ in model.gconsts[name])
+                    msg = f'const {name}: {on} arms hold in {g} {v} (exactly one must)'
+                    if on != 1 and msg not in errs:
+                        errs.append(msg)
+                for arm in range(len(model.gconsts[name])):
+                    k = (mod, name, f'#{arm}')
+                    gates[k] = gates.get(k, False) or bool(misses((name, arm)))
     for (mod, t, f), needed in sorted(gates.items()):
         why = UNEVIDENCED.get(t, {})
         if needed and f in why:
@@ -384,7 +525,8 @@ def check(root, facts):
 
 def bindings(root):
     """[(path under drivers/gpu/drm/asahi, '#[ver(')] for each file whose every #[ver] gates a field of a
-    struct in STRUCTS or of a struct embedded in one, or gates an assignment `s.<field> = ...` in that
+    struct in STRUCTS or of a struct embedded in one (a variant or a variant field of a covered tagged
+    enum, an arm of a version-dependent const such a field names), or gates an assignment `s.<field> = ...` in that
     struct's `impl Default` under the field's own condition (it exists exactly when the field does)."""
     gens, vers, _ = agx_versions(root)
     model_of = models(root, gens, vers)
@@ -397,7 +539,17 @@ def bindings(root):
                 mod, struct = split_key(key, p)
                 covered |= model_of(mod).embedded(struct)
         inside = 0
+        consts = set().union(*(model.gconsts_of(s) for s in covered))
+        for c in consts:
+            m = re.search(rf'\bconst\s+{c}\s*:\s*usize\s*=\s*\{{(.*?)\n\}};', text, re.S)
+            inside += len(re.findall(r'#\[ver\(', m[1])) if m else 0
         for s in covered:
+            if s in model.tagged:
+                m = re.search(rf'pub\(crate\)\s+enum\s+{s}\s*\{{(.*?)\n\}}', text, re.S)
+                inside += len(re.findall(r'#\[ver\(', m[1])) if m else 0
+                continue
+            if '::' in s:
+                continue        # an enum variant: counted with its enum
             m = re.search(rf'pub\(crate\)\s+struct\s+{s}\b[^{{;(]*\{{(.*?)\n\s*\}}', text, re.S)
             inside += len(re.findall(r'#\[ver\(', m[1])) if m else 0
             m = re.search(rf'impl\s+Default\s+for\s+{s}(?:::ver)?\s*\{{(.*?)\n\s*\}}', text, re.S)
