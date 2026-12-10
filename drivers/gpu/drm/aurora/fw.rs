@@ -1148,6 +1148,22 @@ static SKSM_RTKIT_OPS: bindings::apple_rtkit_ops = bindings::apple_rtkit_ops {
  * Owned InitData Backing Store
  * ========================================================================= */
 
+/// Records of the M5 compute completion ring (completion ring 0): one 0x40-byte record per
+/// compute kick firmware completed, written before the kick's stamp (stock `ComputeCompletion`
+/// and `COMPUTE_COMPLETION_SLOTS`, g17/initdata.rs:36-75).
+const M5_COMP_RECORDS: usize = 0x800;
+const M5_COMP_RECORD_BYTES: usize = 0x40;
+/// Timestamp bits of a record's start and end words (stock `COMPLETION_TIME_MASK`).
+const M5_COMP_TIME_MASK: u64 = 0x003f_ffff_ffff_ffff;
+
+/// Where the host's walk of the M5 compute completion ring stands (stock
+/// `retirement::walk_completions`): the slot firmware writes next, and every slot's control word
+/// as the walk last read it. Empty until the ring exists.
+struct CompScan {
+    next: usize,
+    seen: KVec<u64>,
+}
+
 struct OwnedInitData {
     _root: FwObj,
     _region_a: FwObj,
@@ -1377,6 +1393,11 @@ pub(crate) struct Firmware {
     slots: SpinLockIrq<[Option<SlotEntry>; MAX_QIDS as usize]>,
     #[pin]
     event_lock: SpinLockIrq<()>,
+    /// CPU address of the M5 compute completion ring, 0 elsewhere (`fold_m5_compute_records`).
+    m5_comp_records_cpu: AtomicU64,
+    /// Taken before `slots`.
+    #[pin]
+    comp_scan: SpinLockIrq<CompScan>,
 }
 
 // SAFETY: All interior pointers are synchronized by atomics, leaf SpinLockIrq, or Mutex.
@@ -1565,6 +1586,11 @@ impl Firmware {
                 event7_logged: AtomicBool::new(false),
                 slots <- new_spinlock_irq!([const { None }; MAX_QIDS as usize]),
                 event_lock <- new_spinlock_irq!(()),
+                m5_comp_records_cpu: AtomicU64::new(0),
+                comp_scan <- new_spinlock_irq!(CompScan {
+                    next: 0,
+                    seen: KVec::new(),
+                }),
             }),
             GFP_KERNEL,
         )?;
@@ -1852,6 +1878,13 @@ impl Firmware {
 
         self.sksm_zero_cpu
             .store(zero_page.cpu as usize as u64, Ordering::Release);
+        if self.spec.is_m5_family() {
+            /* The ring starts empty: every slot's control word is 0. */
+            let seen = KVec::from_elem(0u64, M5_COMP_RECORDS, GFP_KERNEL)?;
+            *self.comp_scan.lock() = CompScan { next: 0, seen };
+            self.m5_comp_records_cpu
+                .store(comp_ring0.cpu as usize as u64, Ordering::Release);
+        }
         self.sksm_csched_va
             .store(compute_sched.gpu_va, Ordering::Release);
         self.sksm_qos_cpu
@@ -2677,6 +2710,7 @@ impl Firmware {
                 shim::flush_inval_range(rec.cast::<u8>(), core::mem::size_of::<FwEventRecord>());
                 let tag = u32::from_le(core::ptr::read_volatile(&raw const (*rec).tag));
                 if tag == abi::EVENT_TAG_STAMP {
+                    self.fold_m5_compute_records();
                     /* 128-bit event completion bitmask across words[0..4] */
                     for w in 0..4usize {
                         let mut bits =
@@ -3367,6 +3401,53 @@ impl Firmware {
         // SAFETY: the caller guarantees `p` is a live `user_stamp` cell.
         let raw = u32::from_le(unsafe { core::ptr::read_volatile(p.cast::<u32>()) });
         u64::from(raw / 0x100)
+    }
+
+    /// Hand every M5 compute completion record firmware appended since the last walk to the slot
+    /// of its QID (`StampSlot::note_compute_record`), as stock's compute retirement takes a
+    /// kick's execution times from its record (g17/initdata.rs:1280-1345,
+    /// g17/queue/compute/retirement.rs:416-474). A record precedes its kick's stamp, so a walk
+    /// before the stamps are read finds the record of every kick they retire. The walk stops at
+    /// the first slot whose control word it has seen, where firmware writes next, or at a record
+    /// whose times firmware is still writing, which the next walk reads again.
+    fn fold_m5_compute_records(&self) {
+        let ring = self.m5_comp_records_cpu.load(Ordering::Acquire) as usize as *mut u8;
+        if ring.is_null() {
+            return;
+        }
+        let mut scan = self.comp_scan.lock();
+        if scan.seen.len() != M5_COMP_RECORDS {
+            return;
+        }
+        let slots = self.slots.lock();
+        for _ in 0..M5_COMP_RECORDS {
+            let at = scan.next;
+            // SAFETY: `at < M5_COMP_RECORDS`; the ring is a device-lifetime object of
+            // `M5_COMP_RECORDS` records.
+            let rec = unsafe { ring.add(at * M5_COMP_RECORD_BYTES) };
+            shim::flush_inval_range(rec, M5_COMP_RECORD_BYTES);
+            // SAFETY: `word < 8` of the record above.
+            let read = |word: usize| unsafe {
+                u64::from_le(core::ptr::read_volatile(rec.cast::<u64>().add(word)))
+            };
+            let control = read(0);
+            if control == scan.seen[at] {
+                break;
+            }
+            let start = read(2) & M5_COMP_TIME_MASK;
+            let end = read(5) & M5_COMP_TIME_MASK;
+            if start == 0 || end == 0 {
+                break;
+            }
+            scan.seen[at] = control;
+            scan.next = (at + 1) % M5_COMP_RECORDS;
+            let qid = ((control >> 9) & 0x7f) as usize;
+            let kick =
+                (((control >> 8) & 0x00ff_ffff_ff00) | ((control >> 48) & 0xff)) & 0xff_ffff_ffff;
+            if let Some(ent) = slots[qid].as_ref() {
+                ent.slot.note_compute_record(kick, start, end);
+            }
+        }
     }
 
     /// Retire `ev`'s slot up to its stamp cell. Runs under `slots`, so `unregister_slot` (and

@@ -84,15 +84,17 @@ impl Drop for TimestampWrite {
     }
 }
 
-/// Where firmware writes a command's start and end ticks: a record the queue owns, keeps
-/// mapped while the command can retire, and zeroes before each use (stock
-/// g17/queue/render/memory.rs:799-829).
+/// Where a command's start and end ticks come from: a record the queue owns, keeps mapped
+/// while the command can retire, and zeroes before each use (stock
+/// g17/queue/render/memory.rs:799-829), or, for M5 compute, the firmware's completion record.
 #[derive(Clone, Copy)]
 pub(crate) enum FwTimes {
     /// None: the command's user timestamp cells get the retirement time.
     None,
-    /// M5 compute: `[start, end]`.
-    Compute(*const u64),
+    /// M5 compute: `[start, end]` of its compute completion record, zero until
+    /// `StampSlot::note_compute_record` hands it over (stock takes M5 compute execution times
+    /// from that record, g17/queue/compute.rs:1550-1582).
+    M5Compute([u64; 2]),
     /// G17P compute: `[start, end]`.
     G17pCompute(*const u64),
     /// G17P render: the pass's `[start, end]`, stock's `[start, start, start, end]`.
@@ -107,7 +109,10 @@ impl FwTimes {
     fn read(self) -> Option<[u64; 4]> {
         let (p, words) = match self {
             Self::None => return None,
-            Self::Compute(p) | Self::G17pCompute(p) | Self::G17pRender(p) => (p, 2),
+            Self::M5Compute([start, end]) => {
+                return (start != 0 && end >= start).then_some([start, end, 0, 0]);
+            }
+            Self::G17pCompute(p) | Self::G17pRender(p) => (p, 2),
             Self::M5Render(p) => (p, 4),
         };
         /* Firmware wrote the record behind the CPU cache; the kick left it clean. */
@@ -123,7 +128,7 @@ impl FwTimes {
         };
         let stage_ok = |s: u64, e: u64| s != 0 && e >= s;
         let ok = match self {
-            Self::Compute(_) | Self::G17pCompute(_) => stage_ok(t[0], t[1]),
+            Self::G17pCompute(_) => stage_ok(t[0], t[1]),
             _ => stage_ok(t[0], t[1]) && stage_ok(t[2], t[3]),
         };
         ok.then_some(t)
@@ -343,6 +348,9 @@ struct StampEntry {
     timestamps: Option<KVec<TimestampWrite>>,
     is_compute: bool,
     fw_times: FwTimes,
+    /// The firmware kick timestamp of an M5 compute command, which its completion record names
+    /// (`set_kick`); 0 until set.
+    kick: u64,
 }
 
 impl StampEntry {
@@ -354,6 +362,7 @@ impl StampEntry {
             timestamps: None,
             is_compute: false,
             fw_times: FwTimes::None,
+            kick: 0,
         }
     }
 }
@@ -570,6 +579,7 @@ impl StampSlot {
                 timestamps,
                 is_compute,
                 fw_times,
+                kick: 0,
             },
         );
         g.head = g.head.wrapping_add(1);
@@ -625,6 +635,34 @@ impl StampSlot {
         };
         for item in to_drop[..count].iter_mut() {
             let _ = item.take();
+        }
+    }
+
+    /// Name the firmware kick of the newest command, `stamp`, before its kick is published, so
+    /// that its completion record finds it (`note_compute_record`).
+    pub(crate) fn set_kick(&self, stamp: u64, kick: u64) {
+        let mut g = self.inner.lock();
+        if g.head == g.tail {
+            return;
+        }
+        let idx = g.head.wrapping_sub(1) & STAMP_RING_MASK;
+        if g.ring[idx].stamp_value == stamp {
+            g.ring[idx].kick = kick;
+        }
+    }
+
+    /// Give the pending M5 compute command whose kick timestamp ends in the 40 bits `kick` the
+    /// `[start, end]` of its completion record. Runs in any context.
+    pub(crate) fn note_compute_record(&self, kick: u64, start: u64, end: u64) {
+        let mut g = self.inner.lock();
+        let mut i = g.tail;
+        while i != g.head {
+            let e = &mut g.ring[i & STAMP_RING_MASK];
+            if matches!(e.fw_times, FwTimes::M5Compute(_)) && e.kick & 0xff_ffff_ffff == kick {
+                e.fw_times = FwTimes::M5Compute([start, end]);
+                return;
+            }
+            i = i.wrapping_add(1);
         }
     }
 

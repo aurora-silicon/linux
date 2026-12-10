@@ -4533,14 +4533,14 @@ impl Queue {
                             g.last_was_compute = true;
                             fence
                         } else {
-                            /* The command's ticks land in its record slot's (`ts_va`). */
+                            /* G17P writes the command's ticks into its record slot (`ts_va`); M5's
+                             * come with its completion record (`set_kick` below). */
                             let fw_times = g.sksm_compute.as_ref().map_or(FwTimes::None, |sc| {
-                                let rslot = (sc.submitted as usize) % SKSM_COMP_REC_SLOTS;
-                                let p = sc.ticks(rslot).0.cast::<u64>();
                                 if sc.is_m5 {
-                                    FwTimes::Compute(p)
+                                    FwTimes::M5Compute([0; 2])
                                 } else {
-                                    FwTimes::G17pCompute(p)
+                                    let rslot = (sc.submitted as usize) % SKSM_COMP_REC_SLOTS;
+                                    FwTimes::G17pCompute(sc.ticks(rslot).0.cast::<u64>())
                                 }
                             });
                             let (fence, stamp_val) =
@@ -4583,6 +4583,9 @@ impl Queue {
                             let emit_cfg = !is_m5 && (is_first || sc.needs_reconfig);
                             sc.needs_reconfig = false;
                             let (prev_ts, kick_ts) = self.fw.qid_next_ts(self.qid);
+                            if is_m5 {
+                                self.stamp_slot.set_kick(stamp_val, kick_ts);
+                            }
                             sc.submitted = sc.submitted.wrapping_add(1);
                             let wn_off = 0x4000 + wn_idx * 0x100;
                             let work_node_va = sc.ctx_state.gpu_va + wn_off as u64;

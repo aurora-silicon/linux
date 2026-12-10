@@ -2365,7 +2365,6 @@ mod tests {
         let ran: [u64; 2] = [1000, 2000];
         let skipped: [u64; 2] = [3000, 3000];
         let render_skipped: [u64; 2] = [4000, 4000];
-        let m5_zero: [u64; 2] = [0, 0];
         let push = |t: FwTimes, compute: bool| {
             slot.push_full(&mut slot.prepare(compute).unwrap(), None, t)
                 .unwrap()
@@ -2373,8 +2372,8 @@ mod tests {
         let (f1, _) = push(FwTimes::G17pCompute(ran.as_ptr()), true);
         let (f2, _) = push(FwTimes::G17pCompute(skipped.as_ptr()), true);
         let (f3, _) = push(FwTimes::G17pRender(render_skipped.as_ptr()), false);
-        /* M5 compute ticks stay zero even for executed work: never judged. */
-        let (f4, s4) = push(FwTimes::Compute(m5_zero.as_ptr()), true);
+        /* An M5 compute command whose completion record never came has no ticks: never judged. */
+        let (f4, s4) = push(FwTimes::M5Compute([0; 2]), true);
         assert_eq!(slot.retire_hardirq(s4, 1), 4);
         // SAFETY: the fences are live; `error` is read after they signalled.
         unsafe {
@@ -2485,7 +2484,7 @@ mod tests {
             .push_full(
                 &mut slot.prepare(true).unwrap(),
                 None,
-                FwTimes::Compute(comp.as_ptr()),
+                FwTimes::M5Compute(comp),
             )
             .unwrap();
         let (_, _) = slot
@@ -2526,6 +2525,40 @@ mod tests {
         assert_eq!(usage.ns(ENGINE_COMPUTE), 1_000_000_000);
         assert_eq!(usage.ns(ENGINE_TILING), ns(freq / 2));
         assert_eq!(usage.ns(ENGINE_RENDER), 3_000_000_000 + ns(freq / 4));
+    }
+
+    /// An M5 compute command gets its ticks from the completion record that names its kick (the
+    /// low 40 bits of its timestamp), not from another command's.
+    #[test]
+    fn test_m5_compute_record_ticks() {
+        use fence::{EngineTime, FwTimes, ENGINE_COMPUTE};
+        let freq = fence::COMMAND_TIMESTAMP_HZ;
+        let usage = kernel::sync::Arc::new(EngineTime::new(), GFP_KERNEL).unwrap();
+        let slot = kernel::sync::Arc::pin_init(
+            fence::StampSlot::new(33, core::ptr::null_mut()),
+            GFP_KERNEL,
+        )
+        .unwrap();
+        slot.set_usage(usage.clone());
+        let push = || {
+            slot.push_full(
+                &mut slot.prepare(true).unwrap(),
+                None,
+                FwTimes::M5Compute([0; 2]),
+            )
+            .unwrap()
+        };
+        let (_, s1) = push();
+        slot.set_kick(s1, 0x100_0000_0005);
+        let (_, s2) = push();
+        slot.set_kick(s2, 0x100_0000_0006);
+        /* A record for a kick no pending command has changes nothing. */
+        slot.note_compute_record(0x7, 10, 20);
+        slot.note_compute_record(0x6, 1000 + freq, 1000 + 2 * freq);
+        slot.note_compute_record(0x5, 1000, 1000 + freq / 2);
+        assert_eq!(slot.retire_hardirq(s2, 1), 2);
+        /* Back-to-back kicks of one queue: half a second, then a whole one. */
+        assert_eq!(usage.ns(ENGINE_COMPUTE), 1_500_000_000);
     }
 
     /// Mirrors stock g17/fw/channels.rs `a_compute_fault_names_its_queue_and_stamp`,
