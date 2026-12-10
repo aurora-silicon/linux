@@ -184,10 +184,14 @@
 			      <0x320 0x1f00000>, <0x328 0x1f0bfff>;
 	apple,sleep-restore-late = <0x80 0x0>, <0x228 0x3f3f3f3f>,
 				   <0x22c 0x1010101>, <0x104 0x0>;
+	status = "okay";
 };
 
-/* apple_sep enables the SEP and its DART when it loads. */
 &sep_mbox {
+	status = "okay";
+};
+
+&sep {
 	status = "okay";
 };
 
