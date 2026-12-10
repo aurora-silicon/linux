@@ -176,7 +176,7 @@ struct snd_dma_buffer {
 	dma_addr_t addr;
 	size_t bytes;
 };
-struct snd_card { size_t total_pcm_alloc_bytes; };
+struct snd_card { size_t total_pcm_alloc_bytes; void *private_data; };
 struct snd_pcm_hardware { unsigned int info; unsigned long long formats; unsigned int channels_min, channels_max;
 	unsigned int periods_min, periods_max; size_t period_bytes_min, period_bytes_max, buffer_bytes_max, fifo_size; };
 struct snd_pcm_runtime {
@@ -212,6 +212,11 @@ struct dcp_audio {
 	void *silence;
 	dma_addr_t silence_addr;
 	struct snd_pcm_chmap_elem selected_chmap;
+};
+struct dcpaud_card {
+	struct dcp_audio *dcpaud;
+	struct device *dcp_dev;
+	struct device *dma_dev;
 };
 static const struct snd_pcm_hardware dcp_pcm_hw = { .formats = PLUGGED_FORMATS };
 static const struct snd_pcm_hardware dcp_pcm_hw_unplugged = { .formats = UNPLUGGED_FORMATS };
@@ -620,6 +625,7 @@ def main():
         source = source.replace(old, new)
 
     code = (HARNESS +
+            function(source, 'dcpaud_substream_dcp_dev') +
             function(source, 'dcpaud_init_dma') +
             function(source, 'dcpaud_connection_up') +
             function(source, 'dcpaud_free_void_buffer') +
