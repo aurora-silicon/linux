@@ -179,6 +179,25 @@ impl platform::Driver for AuroraPlatformDriver {
                 spec.has_flag(crate::chip::CHIP_F_PMP_GPU_PREP),
             )?;
 
+            /* The common interface's GPU (the J813's) runs its firmware with the GFX domain held at
+             * its top state and PMGR automatic power management off, so nothing gates the domain
+             * under the firmware (stock `asahi_j813_hold_power`, `asahi_j813_power_on_gfx`,
+             * g17/pmpdash.c:63-130, g17/mod.rs:2296-2315). The runtime-PM hold above powers the
+             * domain through genpd; turn automatic PM off. A domain PMGR leaves to its firmware
+             * or to the hardware keeps its own. */
+            if spec.m5.is_some_and(|board| board.common26) {
+                match crate::shim::set_auto_pm(raw_dev, false) {
+                    Ok(()) => {}
+                    Err(e) if e == EPERM => {
+                        dev_info!(dev, "Aurora GPU: the GFX domain manages its own power\n");
+                    }
+                    Err(e) => {
+                        dev_err!(dev, "Aurora GPU: GFX domain not held on: {:?}\n", e);
+                        return Err(e);
+                    }
+                }
+            }
+
             let mask = DmaMask::new::<42>();
             // SAFETY: DMA mask setup during probe before any DMA allocations.
             unsafe { pdev.dma_set_mask_and_coherent(mask) }?;
