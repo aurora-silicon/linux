@@ -167,6 +167,16 @@ extern "C" {
     fn aurora_shim_backlog_arm(backlog: *mut c_void, fence: *mut bindings::dma_fence) -> bool;
     fn aurora_shim_backlog_stop(backlog: *mut c_void);
     fn aurora_shim_backlog_free(backlog: *mut c_void);
+    fn aurora_shim_progress_alloc() -> *mut c_void;
+    fn aurora_shim_progress_observe(progress: *mut c_void) -> u64;
+    fn aurora_shim_progress_wait(
+        progress: *mut c_void,
+        observed: u64,
+        slice_ns: u64,
+        out: *mut *mut bindings::dma_fence,
+    ) -> c_int;
+    fn aurora_shim_progress_notify(progress: *mut c_void);
+    fn aurora_shim_progress_free(progress: *mut c_void);
     fn aurora_shim_memcg_get() -> *mut c_void;
     fn aurora_shim_memcg_put(memcg: *mut c_void);
     fn aurora_shim_memcg_enter(memcg: *mut c_void) -> *mut c_void;
@@ -941,6 +951,67 @@ impl Backlog {
         unsafe {
             aurora_shim_backlog_arm(self.0.as_ptr(), kernel::dma_fence::RawDmaFence::raw(fence))
         }
+    }
+}
+
+/// The firmware's event passes, as work waits on them: stock's `progress` availability domain,
+/// which each event pass notifies (g17/availability.rs; g17/runtime/events.rs:725-735). A waiter
+/// samples the pass count (`observe`), checks what it waits for, then waits for the next pass
+/// (`wait`), bounded by a slice as stock bounds it (`wait_release`, g17/runtime.rs:5427-5449).
+pub(crate) struct Progress(core::ptr::NonNull<c_void>);
+
+// SAFETY: the object is used through its own spinlock and atomics, from any context.
+unsafe impl Send for Progress {}
+// SAFETY: as above.
+unsafe impl Sync for Progress {}
+
+impl Progress {
+    pub(crate) fn new() -> Result<Self> {
+        // SAFETY: allocates an object `Drop` frees.
+        core::ptr::NonNull::new(unsafe { aurora_shim_progress_alloc() })
+            .map(Self)
+            .ok_or(ENOMEM)
+    }
+
+    /// The pass count, sampled before checking what a wait is for (stock `observe`).
+    pub(crate) fn observe(&self) -> u64 {
+        // SAFETY: a live progress object.
+        unsafe { aurora_shim_progress_observe(self.0.as_ptr()) }
+    }
+
+    /// A fence the next event pass after the sample `observed` signals, or a timer `slice_ns`
+    /// after the first waiter of that pass at the latest. `None` when a pass ran since
+    /// `observed`: the caller checks again at once. ENOMEM without memory for the fence.
+    pub(crate) fn wait(
+        &self,
+        observed: u64,
+        slice_ns: u64,
+    ) -> Result<Option<kernel::dma_fence::Fence>> {
+        let mut f: *mut bindings::dma_fence = core::ptr::null_mut();
+        // SAFETY: a live progress object; `f` is valid for the call.
+        let ret = unsafe { aurora_shim_progress_wait(self.0.as_ptr(), observed, slice_ns, &mut f) };
+        if ret < 0 {
+            return Err(Error::from_errno(ret));
+        }
+        if ret != 0 || f.is_null() {
+            return Ok(None);
+        }
+        // SAFETY: `f` is a live fence whose reference the call took for us.
+        Ok(Some(unsafe { kernel::dma_fence::Fence::from_raw(f) }))
+    }
+
+    /// An event pass ran: count it and wake what waits on it. Any context, including the event
+    /// interrupt; without waiters it costs an increment and a load.
+    pub(crate) fn notify(&self) {
+        // SAFETY: a live progress object.
+        unsafe { aurora_shim_progress_notify(self.0.as_ptr()) }
+    }
+}
+
+impl Drop for Progress {
+    fn drop(&mut self) {
+        // SAFETY: a live progress object; nothing uses it after this.
+        unsafe { aurora_shim_progress_free(self.0.as_ptr()) }
     }
 }
 

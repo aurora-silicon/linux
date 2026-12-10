@@ -1261,6 +1261,18 @@ extern "C" fn classic_recovery_work_cb(ctx: *mut c_void) {
     fw.run_classic_recovery();
 }
 
+/// An event pass a waiter asked for (`Firmware::request_event_pass`).
+extern "C" fn event_pass_work_cb(ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` is `&Firmware` and `shutdown()` disables this work before `Firmware` drops.
+    let fw = unsafe { &*(ctx.cast::<Firmware>()) };
+    if fw.is_healthy() {
+        fw.drain_events_hardirq();
+    }
+}
+
 /// SKSM events answered in task context: TVB-grow replies, and graphs whose context firmware
 /// acknowledged killing (`EVENT_TAG_CTX_KILLED`), settled on that acknowledgement.
 extern "C" fn sksm_event_work_cb(ctx: *mut c_void) {
@@ -2025,6 +2037,8 @@ pub(crate) struct Firmware {
     /// Source of `SlotEntry::reg_gen`, taken under `slots`.
     slot_reg_gen: AtomicU64,
     sksm_event_work: AtomicU64,
+    /// SKSM: an event pass run on request (`request_event_pass`), as stock's `queue_events`.
+    event_pass_work: AtomicU64,
     /// The idle shrink of the SKSM graph pools (`run_sksm_idle_shrink`).
     sksm_shrink_work: AtomicU64,
     /// Posts channel-error acks the DevCtl ring refused, reaps consumed ones, and reports the
@@ -2067,6 +2081,11 @@ pub(crate) struct Firmware {
     /// Where queues' deferred publication runs (`shim::Backlog`): off the CPU of the KICK that
     /// kept the work, as stock's publication worker (`shim::BacklogWq`).
     pub(crate) backlog_wq: shim::BacklogWq,
+    /// The firmware's event passes, for work that waits on the next one: a command whose M5
+    /// install firmware has not consumed yet (`Queue::install_m5_compute`). Each event pass
+    /// notifies it, as each of stock's notifies its `progress` domain
+    /// (g17/runtime/events.rs:725-735, g17/runtime.rs:5299-5304).
+    progress: shim::Progress,
     /// A18 Pro: renders with mesh shading run for one VM at a time (`admit_mesh`).
     #[pin]
     mesh_admission: Mutex<Admission<Job>>,
@@ -2157,6 +2176,7 @@ impl Firmware {
         let profile = abi::select_profile(spec, raw_dev);
         let pool = FwPool::new(raw_dev, spec, uat.clone())?;
         let backlog_wq = shim::BacklogWq::new()?;
+        let progress = shim::Progress::new()?;
         let mbox_pri = if !spec.is_classic() {
             shim::mbox_get(raw_dev, 0)
         } else {
@@ -2264,6 +2284,7 @@ impl Firmware {
                 classic_last_fault_gen: AtomicU64::new(0),
                 slot_reg_gen: AtomicU64::new(1),
                 sksm_event_work: AtomicU64::new(0),
+                event_pass_work: AtomicU64::new(0),
                 sksm_shrink_work: AtomicU64::new(0),
                 channel_ack_work: AtomicU64::new(0),
                 stamp_rescan: AtomicU64::new(0),
@@ -2285,6 +2306,7 @@ impl Firmware {
                 quarantined_classic_render <- new_mutex!([const { None }; CLASSIC_RENDER_MAX_PAIRS]),
                 classic_engine_track <- new_mutex!(ClassicEngineTrack::new()),
                 backlog_wq,
+                progress,
                 mesh_admission <- new_mutex!(Admission::new()),
                 mesh_busy: AtomicBool::new(false),
                 sksm_comp_graphs <- new_mutex!(IdlePool::new()),
@@ -2420,6 +2442,15 @@ impl Firmware {
             }
             fw.sksm_event_work
                 .store(w as usize as u64, Ordering::Release);
+            let pw = shim::work_alloc(
+                event_pass_work_cb,
+                Arc::as_ptr(&fw).cast::<Firmware>() as *mut c_void,
+            );
+            if pw.is_null() {
+                return Err(ENOMEM);
+            }
+            fw.event_pass_work
+                .store(pw as usize as u64, Ordering::Release);
             let sw = shim::delayed_work_alloc(
                 sksm_idle_shrink_work_cb,
                 Arc::as_ptr(&fw).cast::<Firmware>() as *mut c_void,
@@ -3768,6 +3799,32 @@ impl Firmware {
             }
             self.stats_draining.store(false, Ordering::Release);
         }
+
+        /* Work waiting on firmware's progress, such as an M5 install, checks again now. */
+        self.progress.notify();
+    }
+
+    /// Run one event pass soon, on a work item, as stock's publication queues its event worker
+    /// when an install is still pending (`queue_events`, g17/runtime.rs:5061; g17/mod.rs:1968):
+    /// a firmware that consumes the install without an event still ends the wait at that pass,
+    /// not at the slice. Nothing on Classic.
+    pub(crate) fn request_event_pass(&self) {
+        let w = self.event_pass_work.load(Ordering::Acquire) as usize as *mut shim::WorkCtx;
+        if !w.is_null() {
+            let _ = shim::work_queue(w);
+        }
+    }
+
+    /// Sample the firmware's event pass count, before checking what firmware has consumed
+    /// (`shim::Progress::observe`).
+    pub(crate) fn progress_observe(&self) -> u64 {
+        self.progress.observe()
+    }
+
+    /// A fence the next event pass after `observed` signals, or `slice_ns` after its first waiter
+    /// at the latest; `None` to check again at once (`shim::Progress::wait`).
+    pub(crate) fn progress_wait(&self, observed: u64, slice_ns: u64) -> Result<Option<Fence>> {
+        self.progress.wait(observed, slice_ns)
     }
 
     /// The statistics ring states of the primary and secondary firmware, 0 where there is none.
@@ -8454,11 +8511,14 @@ impl Firmware {
             self.classic_recovery_work.swap(0, Ordering::AcqRel) as usize as *mut shim::WorkCtx;
         let event_work =
             self.sksm_event_work.swap(0, Ordering::AcqRel) as usize as *mut shim::WorkCtx;
+        let pass_work =
+            self.event_pass_work.swap(0, Ordering::AcqRel) as usize as *mut shim::WorkCtx;
         /* A recovery or SKSM event work item still running finishes now, before anything below
          * tears down what it uses (the RTKit handles, the rings); an IRQ that loaded a pointer
          * before the swap can no longer queue it. Only the kfree waits for the end. */
         shim::work_disable(work);
         shim::work_disable(event_work);
+        shim::work_disable(pass_work);
         /* A queue dropped later may arm the shrink again; it then finds `shutdown_done` set.
          * `Firmware`'s drop frees the work item. */
         shim::delayed_work_cancel(self.sksm_shrink_work());
@@ -8684,6 +8744,7 @@ impl Firmware {
         let _ = self.classic_comp_pool.lock().take();
         shim::work_destroy(work);
         shim::work_destroy(event_work);
+        shim::work_destroy(pass_work);
         shim::work_destroy(ww);
     }
 }

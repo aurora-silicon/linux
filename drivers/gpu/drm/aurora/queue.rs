@@ -583,6 +583,72 @@ enum Need {
     RenderSibling(QuotaClaim),
 }
 
+/// What a command does about its graph's M5 install (`Queue::install_m5_compute`,
+/// `install_m5_render`) once it is published. Stock's publication publishes the install and
+/// returns EAGAIN until firmware has consumed it (`install_m5`, g17/queue/compute.rs:3819-3830,
+/// 3871-3872), queues an event pass (`queue_events`), then waits, holding nothing, for the next
+/// event pass or one admission slice, and tries again (g17/runtime.rs:5038-5063, `wait_release`
+/// 5427-5449), instead of sleeping on it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum InstallWait {
+    /// Consumed: the command goes on.
+    Proceed,
+    /// A KICK (`from_kick`): the command, and the rest of the KICK, go to the backlog worker; a
+    /// KICK never waits for an install.
+    KeepForWorker,
+    /// The backlog worker: try again at the next firmware event pass, one it asks for
+    /// (`Firmware::request_event_pass`), or one admission slice later (`install_slice_ns`), with
+    /// the queue's lock released meanwhile.
+    RetryLater,
+    /// The worker has waited the queue's bound since the install was published.
+    TimedOut,
+}
+
+pub(crate) const fn install_wait(
+    consumed: bool,
+    from_kick: bool,
+    waited_ns: u64,
+    limit_ns: u64,
+) -> InstallWait {
+    if consumed {
+        InstallWait::Proceed
+    } else if from_kick {
+        InstallWait::KeepForWorker
+    } else if waited_ns >= limit_ns {
+        InstallWait::TimedOut
+    } else {
+        InstallWait::RetryLater
+    }
+}
+
+/// Stock's admission slice: the longest a publication waits for an event pass before it checks
+/// again (`Admission::slice_ms`, g17/preparation.rs:110-115).
+pub(crate) const ADMISSION_SLICE_NS: u64 = 10_000_000;
+
+/// How long a pending install waits for the next event pass at most: an admission slice, or what
+/// is left of the install's bound (`waited_ns` of `limit_ns`) when less, as stock's slice is the
+/// least of 10 ms and what is left of its admission budget (g17/preparation.rs:110-115).
+pub(crate) const fn install_slice_ns(waited_ns: u64, limit_ns: u64) -> u64 {
+    let left = limit_ns.saturating_sub(waited_ns);
+    if left < ADMISSION_SLICE_NS {
+        left
+    } else {
+        ADMISSION_SLICE_NS
+    }
+}
+
+/// What an install step left (`Queue::install_m5_compute`, `install_m5_render`).
+enum Install {
+    /// Installed: the command goes on.
+    Ready,
+    /// A GPU recovery ran meanwhile: the command prepares again.
+    Recovered,
+    /// Published, not consumed yet: kept for the backlog worker, or tried again by it
+    /// (`install_wait`), once the fence, the next event pass or a slice, signals; without one
+    /// (no memory for it), shortly.
+    Pending(Option<Fence>),
+}
+
 /// What it built (`Need`).
 enum Prebuilt {
     Compute(KBox<SksmComputeGraph>),
@@ -1719,9 +1785,10 @@ pub(crate) struct SksmComputeGraph {
     submitted: u64,
     wn_next: u32,
     m5_installed: bool,
-    /// The item producer an M5 install was published up to, and the reset generation it was
-    /// published in, until firmware consumed it (`Queue::install_m5_compute`).
-    m5_install_end: Option<(u32, u64)>,
+    /// The item producer an M5 install was published up to, the reset generation it was
+    /// published in and when (ns, `shim::timer_ns`), until firmware consumed it
+    /// (`Queue::install_m5_compute`).
+    m5_install_end: Option<(u32, u64, u64)>,
     /// The profile the queue record holds (`set_policy`).
     policy: SksmPolicy,
     /// The process the queue record and QueueConfigs name (`set_owner`).
@@ -2977,9 +3044,9 @@ pub(crate) struct SksmRenderGraph {
     /// (`cmd::render_object_ids`).
     obj_pred: u32,
     m5_installed: bool,
-    /// The TA and FS item producers an M5 install was published up to, and the reset generation
-    /// it was published in, until firmware consumed it (`Queue::install_m5_render`).
-    m5_install_end: Option<((u32, u32), u64)>,
+    /// The TA and FS item producers an M5 install was published up to, the reset generation it
+    /// was published in and when (ns), until firmware consumed it (`Queue::install_m5_render`).
+    m5_install_end: Option<((u32, u32), u64, u64)>,
     /// The profile the TA and FS queue records hold (`set_policy`).
     policy: SksmPolicy,
     /// The process the TA and FS queue records and QueueConfigs name (`set_owner`).
@@ -5060,51 +5127,71 @@ impl Queue {
 
     /// M5: install compute channel `sc` (stamp slot `slot`), or configure it again after a GPU
     /// recovery or an owner change, before its next kick. The configuration is published inside
-    /// the kick gate and the item producer it ends at is recorded; firmware consuming it is waited
-    /// for outside the gate, bounded like every wait on the queue's own work. A timeout keeps the
-    /// recorded end, so a later kick waits for that install instead of publishing a second one
-    /// (stock g17/queue/compute.rs:3816-3856, `install_m5`, which records `m5_install` and
-    /// retries). False: a GPU recovery ran meanwhile, and the kick prepares again.
+    /// the kick gate and the item producer it ends at is recorded; until firmware has consumed
+    /// it the command is pending (`install_wait`): a KICK keeps it for the backlog worker, which
+    /// tries again at the next firmware event pass, or one admission slice later, with the
+    /// queue's lock released, as stock returns EAGAIN and waits on its `progress` domain
+    /// (g17/queue/compute.rs:3816-3872, `install_m5`, which records `m5_install`;
+    /// g17/runtime.rs:5038-5063). It used to sleep on it in 1 ms steps under the queue's lock.
+    /// Bounded like every wait on the queue's own work, from when it was published; a timeout
+    /// keeps the recorded end, so a later try waits for that install instead of publishing a
+    /// second one.
     fn install_m5_compute(
         &self,
         sc: &mut SksmComputeGraph,
         slot: &StampSlot,
         rgen: u64,
         wait_ms: u32,
-    ) -> Result<bool> {
+        from_kick: bool,
+    ) -> Result<Install> {
         let prio = self.policy.prio;
         let qid = sc.qid;
         loop {
             /* An install a recovery has passed since is not waited for: the recovery dropped
              * the queue's unconsumed items, and `needs_reconfig` publishes it again. */
-            if sc.m5_install_end.is_some_and(|(_, at)| at != rgen) {
+            if sc.m5_install_end.is_some_and(|(_, at, _)| at != rgen) {
                 sc.m5_install_end = None;
             }
-            if let Some((end, _)) = sc.m5_install_end {
-                let mut done = false;
-                for _ in 0..wait_ms {
-                    if sc.read_item_done() == end {
-                        done = true;
-                        break;
-                    }
-                    if self.fw.reset_generation() != rgen {
-                        sc.m5_install_end = None;
-                        return Ok(false);
-                    }
-                    if !self.fw.is_healthy() {
-                        return Err(EIO);
-                    }
-                    fsleep(Delta::from_millis(1));
+            if let Some((end, _, since)) = sc.m5_install_end {
+                if self.fw.reset_generation() != rgen {
+                    sc.m5_install_end = None;
+                    return Ok(Install::Recovered);
                 }
-                if !done {
-                    self.fw.log_kick_timeout(
-                        "m5_comp_install",
-                        qid,
-                        self.vm.asid(),
-                        slot.in_flight() as u32,
-                        wait_ms,
-                    );
-                    return Err(ETIMEDOUT);
+                if !self.fw.is_healthy() {
+                    return Err(EIO);
+                }
+                /* Sampled before the check: a pass after it wakes the wait below. */
+                let seen = self.fw.progress_observe();
+                let now = shim::timer_ns();
+                let waited = now.saturating_sub(since);
+                let limit = u64::from(wait_ms) * 1_000_000;
+                match install_wait(sc.read_item_done() == end, from_kick, waited, limit) {
+                    InstallWait::Proceed => {}
+                    InstallWait::TimedOut => {
+                        self.fw.log_kick_timeout(
+                            "m5_comp_install",
+                            qid,
+                            self.vm.asid(),
+                            slot.in_flight() as u32,
+                            wait_ms,
+                        );
+                        /* Logged once per bound: the next try counts from here. */
+                        sc.m5_install_end = Some((end, rgen, now));
+                        return Err(ETIMEDOUT);
+                    }
+                    InstallWait::KeepForWorker | InstallWait::RetryLater => {
+                        match self.fw.progress_wait(seen, install_slice_ns(waited, limit)) {
+                            /* A pass ran since the check: check again now. */
+                            Ok(None) => continue,
+                            Ok(Some(f)) => {
+                                /* Stock queues an event pass on each EAGAIN (`queue_events`):
+                                 * the wait ends at that pass at the latest. */
+                                self.fw.request_event_pass();
+                                return Ok(Install::Pending(Some(f)));
+                            }
+                            Err(_) => return Ok(Install::Pending(None)),
+                        }
+                    }
                 }
                 sc.m5_install_end = None;
                 sc.m5_installed = true;
@@ -5113,14 +5200,14 @@ impl Queue {
                 self.fw.release_killed_sched_page(qid);
             }
             if !sc.is_m5 || (sc.m5_installed && !sc.needs_reconfig) {
-                return Ok(true);
+                return Ok(Install::Ready);
             }
             let mut room = self
                 .fw
                 .reserve_room(SubmitRing::Sksm(usize::from(prio) * 3 + 2), 1)?;
             let _gate = self.fw.enter_kick_gate()?;
             if self.fw.reset_generation() != rgen {
-                return Ok(false);
+                return Ok(Install::Recovered);
             }
             let reconfig = sc.m5_installed;
             let cfg_va = sc.records.gpu_va;
@@ -5170,50 +5257,67 @@ impl Queue {
                 "M5 compute install doorbell refused",
             );
             sc.needs_reconfig = false;
-            sc.m5_install_end = Some((sc.item_prod, rgen));
+            sc.m5_install_end = Some((sc.item_prod, rgen, shim::timer_ns()));
         }
     }
 
     /// M5: install this queue's render pair, or configure it again, as `install_m5_compute` does
-    /// for compute: published inside the kick gate, its end recorded, and waited for outside it.
+    /// for compute: published inside the kick gate, its end recorded, and pending until firmware
+    /// consumed it, a KICK keeping the command for the backlog worker, which tries again at the
+    /// next event pass.
     fn install_m5_render(
         &self,
         sr: &mut SksmRenderGraph,
         slot: &StampSlot,
         rgen: u64,
         wait_ms: u32,
-    ) -> Result<bool> {
+        from_kick: bool,
+    ) -> Result<Install> {
         let prio = self.policy.prio;
         loop {
             /* As in `install_m5_compute`: not an install from before a recovery. */
-            if sr.m5_install_end.is_some_and(|(_, at)| at != rgen) {
+            if sr.m5_install_end.is_some_and(|(_, at, _)| at != rgen) {
                 sr.m5_install_end = None;
             }
-            if let Some((end, _)) = sr.m5_install_end {
-                let mut done = false;
-                for _ in 0..wait_ms {
-                    if sr.read_pair_done() == end {
-                        done = true;
-                        break;
-                    }
-                    if self.fw.reset_generation() != rgen {
-                        sr.m5_install_end = None;
-                        return Ok(false);
-                    }
-                    if !self.fw.is_healthy() {
-                        return Err(EIO);
-                    }
-                    fsleep(Delta::from_millis(1));
+            if let Some((end, _, since)) = sr.m5_install_end {
+                if self.fw.reset_generation() != rgen {
+                    sr.m5_install_end = None;
+                    return Ok(Install::Recovered);
                 }
-                if !done {
-                    self.fw.log_kick_timeout(
-                        "m5_rend_install",
-                        sr.fs_qid,
-                        self.vm.asid(),
-                        slot.in_flight() as u32,
-                        wait_ms,
-                    );
-                    return Err(ETIMEDOUT);
+                if !self.fw.is_healthy() {
+                    return Err(EIO);
+                }
+                /* Sampled before the check: a pass after it wakes the wait below. */
+                let seen = self.fw.progress_observe();
+                let now = shim::timer_ns();
+                let waited = now.saturating_sub(since);
+                let limit = u64::from(wait_ms) * 1_000_000;
+                match install_wait(sr.read_pair_done() == end, from_kick, waited, limit) {
+                    InstallWait::Proceed => {}
+                    InstallWait::TimedOut => {
+                        self.fw.log_kick_timeout(
+                            "m5_rend_install",
+                            sr.fs_qid,
+                            self.vm.asid(),
+                            slot.in_flight() as u32,
+                            wait_ms,
+                        );
+                        sr.m5_install_end = Some((end, rgen, now));
+                        return Err(ETIMEDOUT);
+                    }
+                    InstallWait::KeepForWorker | InstallWait::RetryLater => {
+                        match self.fw.progress_wait(seen, install_slice_ns(waited, limit)) {
+                            /* A pass ran since the check: check again now. */
+                            Ok(None) => continue,
+                            Ok(Some(f)) => {
+                                /* Stock queues an event pass on each EAGAIN (`queue_events`):
+                                 * the wait ends at that pass at the latest. */
+                                self.fw.request_event_pass();
+                                return Ok(Install::Pending(Some(f)));
+                            }
+                            Err(_) => return Ok(Install::Pending(None)),
+                        }
+                    }
                 }
                 sr.m5_install_end = None;
                 sr.m5_installed = true;
@@ -5221,14 +5325,14 @@ impl Queue {
                 self.fw.release_killed_sched_page(sr.fs_qid);
             }
             if !sr.is_m5 || (sr.m5_installed && !sr.needs_reconfig) {
-                return Ok(true);
+                return Ok(Install::Ready);
             }
             let mut room = self
                 .fw
                 .reserve_room(SubmitRing::Sksm(usize::from(prio) * 3 + 2), 2)?;
             let _gate = self.fw.enter_kick_gate()?;
             if self.fw.reset_generation() != rgen {
-                return Ok(false);
+                return Ok(Install::Recovered);
             }
             let reconfig = sr.m5_installed;
             let ta_cfg_va = sr.records.gpu_va;
@@ -5318,7 +5422,7 @@ impl Queue {
                 "M5 render install doorbell refused",
             );
             sr.needs_reconfig = false;
-            sr.m5_install_end = Some(((sr.ta_item_prod, sr.fs_item_prod), rgen));
+            sr.m5_install_end = Some(((sr.ta_item_prod, sr.fs_item_prod), rgen, shim::timer_ns()));
         }
     }
 
@@ -6155,8 +6259,21 @@ impl Queue {
                                  * must not wait on them. */
                                 sc.kick_parent.clear();
                             }
-                            if !self.install_m5_compute(sc, &comp_slot, prep_rgen, wait_ms)? {
-                                continue 'retry;
+                            match self.install_m5_compute(
+                                sc,
+                                &comp_slot,
+                                prep_rgen,
+                                wait_ms,
+                                ring_prod.is_some(),
+                            )? {
+                                Install::Ready => {}
+                                Install::Recovered => continue 'retry,
+                                Install::Pending(next_pass) => {
+                                    /* Kept for the backlog worker, or requeued by it, with the
+                                     * queue's lock released until the next event pass. */
+                                    blocked = Some((ci, tmp_cons, next_pass));
+                                    return Err(EAGAIN);
+                                }
                             }
                             let dslot = (sc.submitted as usize) % sc.desc_slots;
                             let rslot = (sc.submitted as usize) % SKSM_COMP_REC_SLOTS;
@@ -6195,8 +6312,19 @@ impl Queue {
                                     &self.m5_render_need(cmd)?,
                                 )?;
                             }
-                            if !self.install_m5_render(sr, &rend_slot, prep_rgen, wait_ms)? {
-                                continue 'retry;
+                            match self.install_m5_render(
+                                sr,
+                                &rend_slot,
+                                prep_rgen,
+                                wait_ms,
+                                ring_prod.is_some(),
+                            )? {
+                                Install::Ready => {}
+                                Install::Recovered => continue 'retry,
+                                Install::Pending(next_pass) => {
+                                    blocked = Some((ci, tmp_cons, next_pass));
+                                    return Err(EAGAIN);
+                                }
                             }
                             sr.wait_rec_consumed((sr.submitted as usize) % SKSM_RENDER_REC_SLOTS)?;
                             wn_share = render_wn[rend_pair].take_share(prep_rgen, false);

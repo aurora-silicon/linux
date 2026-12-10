@@ -130,6 +130,12 @@ int aurora_shim_backlog_selftest(int *cpus, int *nice, int *online);
 bool aurora_shim_backlog_arm(void *backlog, struct dma_fence *fence);
 void aurora_shim_backlog_stop(void *backlog);
 void aurora_shim_backlog_free(void *backlog);
+void *aurora_shim_progress_alloc(void);
+u64 aurora_shim_progress_observe(void *progress);
+int aurora_shim_progress_wait(void *progress, u64 observed, u64 slice_ns,
+			      struct dma_fence **out);
+void aurora_shim_progress_notify(void *progress);
+void aurora_shim_progress_free(void *progress);
 void *aurora_shim_memcg_get(void);
 void aurora_shim_memcg_put(void *memcg);
 void *aurora_shim_memcg_enter(void *memcg);
@@ -1365,6 +1371,180 @@ void aurora_shim_backlog_stop(void *backlog)
 void aurora_shim_backlog_free(void *backlog)
 {
 	kfree(backlog);
+}
+
+/*
+ * The firmware's event passes, as work waits on them (stock `Availability`,
+ * g17/availability.rs, the `progress` domain each event pass notifies,
+ * g17/runtime/events.rs:725-735): a pass count a waiter samples before it
+ * checks what it waits for, and a fence the next pass signals, made for the
+ * first waiter, which every later waiter shares until then. Its timer signals
+ * it one slice after that first waiter at the latest, as stock bounds each
+ * such wait by an admission slice (`wait_release`, g17/runtime.rs:5427-5449).
+ */
+struct aurora_progress {
+	spinlock_t lock;
+	/* The fence the next pass signals, with a reference; NULL without waiters. */
+	struct dma_fence *fence;
+	atomic64_t passes;
+	u64 context;
+	u64 seqno;
+	struct hrtimer timer;
+};
+
+struct aurora_progress_fence {
+	struct dma_fence base;
+	spinlock_t lock;
+};
+
+static const char *aurora_progress_driver_name(struct dma_fence *fence)
+{
+	return "aurora-agx";
+}
+
+static const char *aurora_progress_timeline_name(struct dma_fence *fence)
+{
+	return "aurora-progress";
+}
+
+static const struct dma_fence_ops aurora_progress_ops = {
+	.get_driver_name = aurora_progress_driver_name,
+	.get_timeline_name = aurora_progress_timeline_name,
+};
+
+/*
+ * Signal @p's fence, if it has one. Under @p's lock, so that the fences of its
+ * timeline signal in order. Any context.
+ */
+static void aurora_progress_signal(struct aurora_progress *p)
+{
+	struct dma_fence *fence;
+	unsigned long flags;
+
+	spin_lock_irqsave(&p->lock, flags);
+	fence = p->fence;
+	WRITE_ONCE(p->fence, NULL);
+	if (fence)
+		dma_fence_signal(fence);
+	spin_unlock_irqrestore(&p->lock, flags);
+	dma_fence_put(fence);
+}
+
+static enum hrtimer_restart aurora_progress_timer(struct hrtimer *timer)
+{
+	aurora_progress_signal(container_of(timer, struct aurora_progress, timer));
+	return HRTIMER_NORESTART;
+}
+
+void *aurora_shim_progress_alloc(void)
+{
+	struct aurora_progress *p = kzalloc(sizeof(*p), GFP_KERNEL);
+
+	if (p) {
+		spin_lock_init(&p->lock);
+		p->context = dma_fence_context_alloc(1);
+		hrtimer_setup(&p->timer, aurora_progress_timer, CLOCK_MONOTONIC,
+			      HRTIMER_MODE_REL_HARD);
+	}
+	return p;
+}
+
+/*
+ * The pass count, sampled before a waiter checks what it waits for
+ * (stock `Availability::observe`).
+ */
+u64 aurora_shim_progress_observe(void *progress)
+{
+	struct aurora_progress *p = progress;
+
+	return atomic64_read_acquire(&p->passes);
+}
+
+/*
+ * Wait for the next event pass after the sample @observed (stock
+ * `Availability::wait`): 0 with *@out a fence, with a reference for the
+ * caller, that the next pass signals, or the timer @slice_ns after the first
+ * waiter of that pass at the latest; 1 when a pass ran since @observed, so
+ * the caller checks again at once; -ENOMEM. Process context.
+ */
+int aurora_shim_progress_wait(void *progress, u64 observed, u64 slice_ns,
+			      struct dma_fence **out)
+{
+	struct aurora_progress *p = progress;
+	struct aurora_progress_fence *nf = NULL;
+	struct dma_fence *fence;
+	unsigned long flags;
+
+	*out = NULL;
+	for (;;) {
+		if (atomic64_read(&p->passes) != observed) {
+			kfree(nf);
+			return 1;
+		}
+		spin_lock_irqsave(&p->lock, flags);
+		fence = p->fence;
+		if (!fence && nf) {
+			spin_lock_init(&nf->lock);
+			dma_fence_init(&nf->base, &aurora_progress_ops,
+				       &nf->lock, p->context, ++p->seqno);
+			/* @p holds the reference init took, until it signals. */
+			fence = &nf->base;
+			WRITE_ONCE(p->fence, fence);
+			nf = NULL;
+			hrtimer_start(&p->timer, ns_to_ktime(slice_ns),
+				      HRTIMER_MODE_REL_HARD);
+		}
+		if (fence)
+			dma_fence_get(fence);
+		spin_unlock_irqrestore(&p->lock, flags);
+		if (fence)
+			break;
+		nf = kzalloc(sizeof(*nf), GFP_KERNEL);
+		if (!nf)
+			return -ENOMEM;
+	}
+	/*
+	 * Pairs with the barrier in aurora_shim_progress_notify(): either that
+	 * pass sees the fence and signals it, or this sees its count.
+	 */
+	smp_mb();
+	if (atomic64_read(&p->passes) != observed) {
+		dma_fence_put(fence);
+		return 1;
+	}
+	*out = fence;
+	return 0;
+}
+
+/*
+ * An event pass ran: count it and wake what waits on it. Without waiters it
+ * costs an increment and a load. Any context, including the event interrupt.
+ */
+void aurora_shim_progress_notify(void *progress)
+{
+	struct aurora_progress *p = progress;
+
+	if (!p)
+		return;
+	atomic64_inc(&p->passes);
+	/* Pairs with the barrier in aurora_shim_progress_wait(). */
+	smp_mb__after_atomic();
+	if (!READ_ONCE(p->fence))
+		return;
+	hrtimer_try_to_cancel(&p->timer);
+	aurora_progress_signal(p);
+}
+
+/* Signal what still waits and free @progress. */
+void aurora_shim_progress_free(void *progress)
+{
+	struct aurora_progress *p = progress;
+
+	if (!p)
+		return;
+	hrtimer_cancel(&p->timer);
+	aurora_progress_signal(p);
+	kfree(p);
 }
 
 struct aurora_backlog_probe {

@@ -3931,6 +3931,139 @@ mod tests {
         assert!(!live(Some(true), 100, 100 + GRACE));
     }
 
+    /// An M5 graph's install is published, then the command waits for firmware to consume it
+    /// without holding anything: a KICK keeps it for the backlog worker and never waits, and the
+    /// worker tries again at the next event pass with the queue's lock released, as stock returns
+    /// EAGAIN from `install_m5` and retries its publication (g17/queue/compute.rs:3819-3830,
+    /// 3871-3872), instead of sleeping on it in 1 ms steps under the lock.
+    #[test]
+    fn test_m5_install_never_waits_in_kick() {
+        use queue::{install_wait as wait, InstallWait as W};
+        const B: u64 = 1_000_000;
+        /* Consumed: the command goes on, from a KICK or the worker. */
+        assert_eq!(wait(true, true, 0, B), W::Proceed);
+        assert_eq!(wait(true, false, 0, B), W::Proceed);
+        assert_eq!(wait(true, false, B, B), W::Proceed);
+        /* A KICK keeps it for the worker, however long the install has been pending. */
+        assert_eq!(wait(false, true, 0, B), W::KeepForWorker);
+        assert_eq!(wait(false, true, B, B), W::KeepForWorker);
+        assert_eq!(wait(false, true, u64::MAX, B), W::KeepForWorker);
+        /* The worker tries again until the bound, counted from the publish. */
+        assert_eq!(wait(false, false, 0, B), W::RetryLater);
+        assert_eq!(wait(false, false, B - 1, B), W::RetryLater);
+        assert_eq!(wait(false, false, B, B), W::TimedOut);
+        assert_eq!(wait(false, false, u64::MAX, B), W::TimedOut);
+    }
+
+    /// A pending M5 install is tried again at the next firmware event pass, as stock's publication
+    /// waits on its `progress` domain, which each event pass notifies (g17/runtime.rs:5038-5063,
+    /// 5427-5449; g17/runtime/events.rs:725-735): nothing runs while firmware is quiet, the
+    /// backlog worker runs as soon as a pass does, a pass the EAGAIN asks for ends the wait as
+    /// stock's `queue_events` does (g17/runtime.rs:5061), and one admission slice is the fallback
+    /// (g17/preparation.rs:110-115).
+    #[test]
+    fn test_m5_install_retry_on_event_pass() {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        use kernel::dma_fence::RawDmaFence;
+        use kernel::time::{delay::fsleep, Delta};
+        use queue::{install_slice_ns as slice, ADMISSION_SLICE_NS as S};
+
+        /* The fallback: one slice, or what is left of the install's bound when that is less. */
+        assert_eq!(slice(0, 10 * S), S);
+        assert_eq!(slice(10 * S - 3, 10 * S), 3);
+        assert_eq!(slice(0, S / 2), S / 2);
+
+        /// Counts the backlog's runs.
+        ///
+        /// # Safety
+        ///
+        /// `ctx` is the test's `AtomicU32`, which outlives the backlog that calls this.
+        unsafe extern "C" fn ran(ctx: *mut core::ffi::c_void) {
+            // SAFETY: `ctx` is the test's counter, which outlives the backlog.
+            unsafe { &*ctx.cast::<AtomicU32>() }.fetch_add(1, Ordering::AcqRel);
+        }
+        let runs = AtomicU32::new(0);
+        let wq = shim::BacklogWq::new();
+        assert!(wq.is_ok());
+        let Ok(wq) = wq else { return };
+        let p = shim::Progress::new();
+        assert!(p.is_ok());
+        let Ok(p) = p else { return };
+        let ctx = (&raw const runs).cast_mut().cast::<core::ffi::c_void>();
+        let b = shim::Backlog::new(ran, ctx, &wq);
+        assert!(b.is_some());
+        let Some(b) = b else { return };
+        const LONG: u64 = 1_000_000_000_000;
+
+        /* A pass since the sample: no fence, the caller checks again at once. */
+        let seen = p.observe();
+        p.notify();
+        assert!(matches!(p.wait(seen, LONG), Ok(None)));
+
+        /* Firmware quiet: the worker waits for the next pass, and nothing runs. */
+        let seen = p.observe();
+        let f = p.wait(seen, LONG);
+        assert!(matches!(f, Ok(Some(_))));
+        let Ok(Some(f)) = f else { return };
+        assert!(b.arm(&f));
+        fsleep(Delta::from_millis(5));
+        assert_eq!(runs.load(Ordering::Acquire), 0);
+        assert!(!shim::fence_is_signaled(f.raw()));
+        /* A second waiter of the same pass shares its fence. */
+        let g = p.wait(seen, LONG);
+        assert!(matches!(&g, Ok(Some(g)) if g.raw() == f.raw()));
+
+        /* The next pass wakes it at once. */
+        p.notify();
+        assert!(shim::fence_is_signaled(f.raw()));
+        let mut waited = 0;
+        while runs.load(Ordering::Acquire) == 0 && waited < 1000 {
+            fsleep(Delta::from_millis(1));
+            waited += 1;
+        }
+        assert_eq!(runs.load(Ordering::Acquire), 1);
+
+        /* Firmware consumes an install without an event: the pass the EAGAIN asked for, run on a
+         * work item as `Firmware::request_event_pass` runs it, ends the wait, not the slice. */
+        /// Runs one event pass's notification.
+        ///
+        /// # Safety
+        ///
+        /// `ctx` is the test's `shim::Progress`, which outlives the work item.
+        unsafe extern "C" fn pass(ctx: *mut core::ffi::c_void) {
+            // SAFETY: `ctx` is the test's progress object, which outlives the work item.
+            unsafe { &*ctx.cast::<shim::Progress>() }.notify();
+        }
+        let pw = shim::work_alloc(pass, (&raw const p).cast_mut().cast::<core::ffi::c_void>());
+        assert!(!pw.is_null());
+        if pw.is_null() {
+            return;
+        }
+        let seen = p.observe();
+        let k = p.wait(seen, LONG);
+        assert!(matches!(k, Ok(Some(_))));
+        if let Ok(Some(k)) = k {
+            assert!(b.arm(&k));
+            assert!(shim::work_queue(pw));
+            assert!(shim::fence_wait(k.raw(), 1000).is_ok());
+            let mut waited = 0;
+            while runs.load(Ordering::Acquire) == 1 && waited < 1000 {
+                fsleep(Delta::from_millis(1));
+                waited += 1;
+            }
+            assert_eq!(runs.load(Ordering::Acquire), 2);
+        }
+        shim::work_disable(pw);
+        shim::work_destroy(pw);
+
+        /* No pass at all: the slice ends the wait. */
+        let seen = p.observe();
+        let h = p.wait(seen, 1_000_000);
+        assert!(matches!(h, Ok(Some(_))));
+        let Ok(Some(h)) = h else { return };
+        assert!(shim::fence_wait(h.raw(), 1000).is_ok());
+    }
+
     /// The backlog worker builds a queue's graphs without holding its lock: a second KICK during
     /// a build takes the lock at once, as stock's submit never waits for its publication worker
     /// (g17/runtime.rs:4838-4896). What was built is put in place under the lock, or handed back
