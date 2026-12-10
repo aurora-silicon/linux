@@ -7415,6 +7415,53 @@ mod tests {
         assert_eq!(fnv([&kicks[0], &kicks[1]]), 0x1216_1381_110a_0cb2);
     }
 
+    /// The common 26A428 GPU's tiling kick waits for the last fragment kick of another pair, as
+    /// stock's `CrossPairOrder::All` does (g17/queue/render.rs:941-968, 4475-4490).
+    #[test]
+    fn test_common26_cross_pair_wait() {
+        let own = [4, 5];
+        let mut deps = [(0u32, 0u64, 0u64); 2];
+        let mut len = 0;
+        assert_eq!(
+            queue::sksm_cross_pair_wait(&mut deps, &mut len, None, own),
+            None
+        );
+        /* The pair's own fragment kick: its tiling ring already orders it. */
+        assert_eq!(
+            queue::sksm_cross_pair_wait(&mut deps, &mut len, Some((5, 1)), own),
+            None
+        );
+        assert_eq!(len, 0);
+        assert_eq!(
+            queue::sksm_cross_pair_wait(&mut deps, &mut len, Some((9, 5)), own),
+            Some(0)
+        );
+        assert_eq!((len, deps), (1, [(9, 5, 2), (0, 0, 0)]));
+        /* A wait on the same QID keeps its slot and the later timestamp, across the wrap too. */
+        assert_eq!(
+            queue::sksm_cross_pair_wait(&mut deps, &mut len, Some((9, 3)), own),
+            Some(0)
+        );
+        assert_eq!(deps, [(9, 5, 2), (0, 0, 0)]);
+        deps = [(9, (1 << 40) - 1, 1), (0, 0, 0)];
+        assert_eq!(
+            queue::sksm_cross_pair_wait(&mut deps, &mut len, Some((9, 2)), own),
+            Some(0)
+        );
+        assert_eq!(deps, [(9, 2, 1), (0, 0, 0)]);
+        assert_eq!(
+            queue::sksm_cross_pair_wait(&mut deps, &mut len, Some((7, 2)), own),
+            Some(1)
+        );
+        assert_eq!((len, deps), (2, [(9, 2, 1), (7, 2, 2)]));
+        /* No room left: no wait. */
+        assert_eq!(
+            queue::sksm_cross_pair_wait(&mut deps, &mut len, Some((8, 2)), own),
+            None
+        );
+        assert_eq!(len, 2);
+    }
+
     /// The common 26A428 GPU's pools are stock's, byte for byte: each digest is that of stock's own
     /// control, page-pool row, directory and freelist for the J813's compute and render pool of
     /// eight blocks (`encode_g17s_compute_state`, `encode_g17s_render_state`,

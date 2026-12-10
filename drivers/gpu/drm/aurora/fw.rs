@@ -2017,6 +2017,9 @@ pub(crate) struct Firmware {
     fw_event_log_budget: AtomicU32,
     fw_event_log_last_tick: AtomicU64,
     reset_gen: AtomicU64,
+    /// The common 26A428 interface: the last fragment kick published on any render pair,
+    /// `ts | qid << 40`, or 0 (stock `LAST_FRAGMENT`, g17/queue/render.rs:912-915).
+    last_fragment_kick: AtomicU64,
     classic_recovery_work: AtomicU64,
     /// The Classic p-state governor (`classic_power_service`): its state, its work, the GLOBALS
     /// object it publishes the selectors in, and the start of its clock.
@@ -2273,6 +2276,7 @@ impl Firmware {
                 fw_event_log_budget: AtomicU32::new(16),
                 fw_event_log_last_tick: AtomicU64::new(0),
                 reset_gen: AtomicU64::new(0),
+                last_fragment_kick: AtomicU64::new(0),
                 classic_recovery_work: AtomicU64::new(0),
                 progress_watchdog: AtomicU64::new(0),
                 wedged_work: AtomicU64::new(0),
@@ -6746,6 +6750,9 @@ impl Firmware {
                 if recovered {
                     /* Step 3: Resume firmware (`phase = 0`) and publish new reset generation. */
                     write_phase(0);
+                    /* No kick waits across a recovery (`FwWaits::take`): forget the last
+                     * fragment kick before the new generation takes kicks. */
+                    self.last_fragment_kick.store(0, Ordering::Release);
                     let r = self.reset_gen.fetch_add(1, Ordering::AcqRel) + 1;
                     if !self.raw_dev.is_null() {
                         // SAFETY: `raw_dev` is live for `Firmware` lifetime.
@@ -8495,6 +8502,19 @@ impl Firmware {
     }
 
     #[inline]
+    /// The common 26A428 interface: the last fragment kick published on any render pair, as
+    /// `(qid, ts)`.
+    pub(crate) fn last_fragment_kick(&self) -> Option<(u32, u64)> {
+        let word = self.last_fragment_kick.load(Ordering::Acquire);
+        (word != 0).then_some(((word >> 40) as u32, word & ((1 << 40) - 1)))
+    }
+
+    /// The common 26A428 interface: record fragment kick `(qid, ts)` as the last published.
+    pub(crate) fn note_fragment_kick(&self, qid: u32, ts: u64) {
+        let word = (ts & ((1 << 40) - 1)) | (u64::from(qid) << 40);
+        self.last_fragment_kick.store(word, Ordering::Release);
+    }
+
     pub(crate) fn reset_generation(&self) -> u64 {
         self.reset_gen.load(Ordering::Acquire)
     }

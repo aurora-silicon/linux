@@ -804,6 +804,38 @@ const _: () = {
     assert!(ultra.total as u64 <= crate::target::M5_DEFAULT_POOL_SLOT);
 };
 
+/// Whether kick timestamp `a` is later than `b` in the firmware's 40-bit order (stock
+/// `KickTimestamp::is_later_than`, g17/fw/kick.rs:106-109).
+const fn kick_ts_later(a: u64, b: u64) -> bool {
+    let delta = a.wrapping_sub(b) & ((1 << 40) - 1);
+    delta != 0 && delta < (1 << 39)
+}
+
+/// The common 26A428 interface: make the tiling kick of the pair `own` (TA and fragment QIDs),
+/// whose `deps[..*len]` are its explicit dependencies, wait for `last`, the last fragment kick
+/// published on any pair, unless it is the pair's own: its tiling ring already runs the pair's
+/// kicks in order. A dependency on the same QID keeps its slot and takes the later timestamp
+/// (stock `CrossPairOrder::All` and its use, g17/queue/render.rs:941-968, 1395-1414). Returns
+/// the wait's slot, which the caller puts in class 2.
+pub(crate) fn sksm_cross_pair_wait(
+    deps: &mut [(u32, u64, u64)],
+    len: &mut usize,
+    last: Option<(u32, u64)>,
+    own: [u32; 2],
+) -> Option<usize> {
+    let (qid, ts) = last.filter(|&(qid, _)| !own.contains(&qid))?;
+    if let Some(slot) = deps.get(..*len)?.iter().position(|dep| dep.0 == qid) {
+        let dep = deps.get_mut(slot)?;
+        if kick_ts_later(ts, dep.1) {
+            dep.1 = ts;
+        }
+        return Some(slot);
+    }
+    *deps.get_mut(*len)? = (qid, ts, 2);
+    *len += 1;
+    Some(*len - 1)
+}
+
 /// The class of a kick's explicit wait on another engine's kick: the completion class (1) on M5,
 /// where explicit waits take it, the pipelined class (2) on G17P and with the G17D forms (stock
 /// g17/fw/m5/compute.rs:40-48 `explicit_dependency`, g17/queue/render.rs:1385).
@@ -8286,10 +8318,26 @@ impl Queue {
                                 fs_deps_len += 1;
                             }
                         }
-                        /* The common 26A428 interface's TA and fragment dependencies all take the
-                         * completion class (1), as macOS 27.0's own J813/J815 kicks do (stock
-                         * g17/queue/render.rs:1432-1441). That class holds a kick until the kick it
-                         * names has completed (stock `COMPLETION_DEPENDENCY`,
+                        /* On the common 26A428 interface a tiling kick also waits for the last
+                         * fragment kick published on another pair, in class 2, as macOS 27.0
+                         * orders them there: its TA kick for render n names render n - 1's 3D kick
+                         * (stock g17/queue/render.rs:1386-1414). Without it a TA ran beside another
+                         * context's 3D, and that 3D faulted fetching its tile data through the
+                         * TA's VM slot. */
+                        let cross_pair = if common26 {
+                            sksm_cross_pair_wait(
+                                &mut ta_deps,
+                                &mut ta_deps_len,
+                                self.fw.last_fragment_kick(),
+                                [sr.ta_qid, sr.fs_qid],
+                            )
+                        } else {
+                            None
+                        };
+                        /* The common 26A428 interface's other TA and fragment dependencies all
+                         * take the completion class (1), as macOS 27.0's own J813/J815 kicks do
+                         * (stock g17/queue/render.rs:1432-1441). That class holds a kick until the
+                         * kick it names has completed (stock `COMPLETION_DEPENDENCY`,
                          * g17/fw/m5/compute.rs:32-33), so a dependent render's tiling kick still
                          * waits for the fragment kick it names to finish. */
                         if common26 {
@@ -8298,6 +8346,9 @@ impl Queue {
                                 fs_deps[..fs_deps_len].iter_mut(),
                             ) {
                                 dep.2 = 1;
+                            }
+                            if let Some(slot) = cross_pair {
+                                ta_deps[slot].2 = 2;
                             }
                         }
 
@@ -8617,6 +8668,9 @@ impl Queue {
 
                         let fs_qid_rec = sr.fs_qid;
                         g.last_fs_kick[rend_pair] = Some((fs_qid_rec, kick_ts));
+                        if common26 {
+                            self.fw.note_fragment_kick(fs_qid_rec, kick_ts);
+                        }
                         g.render_live_seq = g.render_live_seq.wrapping_add(1);
                         let seq = g.render_live_seq;
                         if let Some(live) = g.render_live.as_mut() {
