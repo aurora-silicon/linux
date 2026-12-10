@@ -13,6 +13,7 @@ mod file;
 mod fw;
 mod gem;
 mod initdata;
+mod power;
 mod queue;
 mod regs;
 mod resources;
@@ -1943,6 +1944,95 @@ mod tests {
                 assert_eq!(s3.stride, 0x200_0000);
             }
         }
+    }
+
+    #[test]
+    fn test_classic_governor_as_stock() {
+        use power::{demand, smooth, top_of, utilization, Governor, FLOOR, RAMP_WINDOW_NS};
+        use power::{PSTATE_MAX, WINDOW_NS};
+        /* stock g16/power/policy.rs tests, with the ten-row top state. */
+        const TOP: u32 = 9;
+        const T: u64 = 1_000_000_000;
+        let w = WINDOW_NS;
+        assert_eq!(utilization(w / 4, w), 25);
+        assert_eq!(utilization(2 * w, w), 100);
+        assert_eq!(utilization(0, 0), 100);
+        assert_eq!(utilization(u64::MAX, u64::MAX), 100);
+        assert_eq!(smooth(100, 0, w), 75);
+        assert_eq!(smooth(100, 0, 4 * w), 0);
+        assert_eq!(demand(FLOOR, 70, 0, TOP), TOP);
+        assert_eq!(demand(4, 50, 0, TOP), 5);
+        assert_eq!(demand(TOP, 5, 80, TOP), TOP);
+        assert_eq!(demand(6, 20, 20, TOP), 5);
+        assert_eq!(demand(TOP, 0, 5, TOP), FLOOR);
+        assert_eq!(demand(FLOOR, 25, 24, TOP), FLOOR);
+        assert_eq!(
+            (top_of(10), top_of(11), top_of(12), top_of(0)),
+            (9, 10, PSTATE_MAX, FLOOR)
+        );
+        let started = || {
+            let mut g = Governor::new(TOP);
+            assert_eq!(g.govern(T, TOP, false), FLOOR);
+            g
+        };
+        /* Busy time runs from publication to drain (busy_time_runs_from_publication_to_drain). */
+        let mut g = started();
+        g.busy(T + 1_000_000);
+        g.busy(T + 3_000_000);
+        g.idle(T + 6_000_000);
+        g.idle(T + 9_000_000);
+        assert_eq!(g.govern(T + w - 1, TOP, false), FLOOR);
+        assert_eq!(g.govern(T + w, TOP, false), FLOOR);
+        assert_eq!(g.average, 6);
+        /* A busy engine reaches the top; idle, it is polled back to the floor and left alone
+         * (an_idle_engine_is_polled_back_to_the_floor_and_then_left_alone). */
+        let mut g = started();
+        g.busy(T);
+        for n in 1..=8 {
+            assert_eq!(g.govern(T + n * w, TOP, true), TOP);
+        }
+        let mut now = T + 8 * w;
+        g.idle(now);
+        let mut passes = 0;
+        while g.decaying() {
+            assert_eq!(g.next_check(now, TOP), Some(w));
+            now += w;
+            g.govern(now, TOP, false);
+            passes += 1;
+            assert!(passes <= 10);
+        }
+        assert!(g.demand == FLOOR && passes > 1);
+        assert_eq!(g.next_check(now, TOP), None);
+        /* An 80% burst from the floor reaches the top at the ramp window, a 50% one steps once
+         * (fast_ramp_raises_active_bursts_while_preserving_decay_and_cooling_ceiling). */
+        let mut g = started();
+        g.top = PSTATE_MAX;
+        let mut t = T;
+        for _ in 0..20 {
+            g.busy(t);
+            g.idle(t + 200_000);
+            t += 250_000;
+        }
+        g.busy(t);
+        assert_eq!(g.govern(t, PSTATE_MAX, true), PSTATE_MAX);
+        let mut g = started();
+        g.top = PSTATE_MAX;
+        g.busy(T);
+        g.idle(T + 2_500_000);
+        g.busy(T + RAMP_WINDOW_NS);
+        assert_eq!(g.govern(T + RAMP_WINDOW_NS, PSTATE_MAX, true), FLOOR + 1);
+        /* Light 60 Hz frames never pump to the top and settle on the floor. */
+        let mut g = started();
+        g.top = PSTATE_MAX;
+        let mut now = T;
+        for _ in 0..10 {
+            g.busy(now);
+            assert!(g.govern(now + 2_500_000, PSTATE_MAX, true) <= FLOOR + 1);
+            g.idle(now + 2_500_000);
+            now += 16_666_667;
+            assert!(g.govern(now, PSTATE_MAX, false) <= FLOOR + 1);
+        }
+        assert_eq!(g.demand, FLOOR);
     }
 
     #[test]

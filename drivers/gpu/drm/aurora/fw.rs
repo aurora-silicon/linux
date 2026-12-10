@@ -25,6 +25,7 @@ use crate::chip::{
 use crate::fence::StampSlot;
 use crate::file::QuotaClaim;
 use crate::initdata::{self, FwBuf, InitData};
+use crate::power::{self, Governor};
 use crate::regs;
 use crate::shim::{self, AppleMbox, IoRegion};
 use crate::target::{target_arena_end, target_arena_start, VaArena, M5_POOL_ARENA_START};
@@ -805,6 +806,14 @@ impl Drop for RingRoom<'_> {
     }
 }
 
+/// The Classic p-state governor and the state it last published (stock g16/power.rs `Power`).
+pub(crate) struct ClassicPower {
+    gov: Governor,
+    effective: u32,
+    /// Set once the boot has published the start state.
+    ready: bool,
+}
+
 /// G17P core power held for a render pair's first registration (`Firmware::hold_render_power`),
 /// released on drop.
 pub(crate) struct RenderPowerHold<'a>(&'a Firmware);
@@ -1157,6 +1166,15 @@ extern "C" fn stamp_rescan_cb(ctx: *mut c_void) -> bool {
     // SAFETY: `ctx` is `&Firmware`, and `Firmware`'s drop cancels and frees this timer first.
     let fw = unsafe { &*(ctx.cast::<Firmware>()) };
     fw.rescan_stamps()
+}
+
+extern "C" fn classic_power_work_cb(ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` is `&Firmware`, and `Firmware`'s drop cancels and frees this work first.
+    let fw = unsafe { &*(ctx.cast::<Firmware>()) };
+    fw.classic_power_service(false);
 }
 
 extern "C" fn m5_gating_idle_work_cb(ctx: *mut c_void) {
@@ -1773,15 +1791,18 @@ pub(crate) struct Firmware {
     fw_event_log_last_tick: AtomicU64,
     reset_gen: AtomicU64,
     classic_recovery_work: AtomicU64,
+    /// The Classic p-state governor (`classic_power_service`): its state, its work, the GLOBALS
+    /// object it publishes the selectors in, and the start of its clock.
+    #[pin]
+    classic_power: SpinLockIrq<ClassicPower>,
+    classic_power_work: AtomicU64,
+    classic_globals_cpu: AtomicU64,
+    power_epoch: Instant<Monotonic>,
     classic_recovery_active: AtomicBool,
     /// Classic: the progress watchdog (`check_progress`), armed while work is in flight.
     progress_watchdog: AtomicU64,
     /// Sends the DRM wedged uevent after a fail-stop, in task context (`report_wedged_work_cb`).
     wedged_work: AtomicU64,
-    /// Classic: the CPU address of the Globals the p-state ceiling selectors live in, and the
-    /// ceiling the boot raised them to (`boot_classic` step 6), for the fail-stop's floor.
-    classic_globals_cpu: AtomicU64,
-    classic_ceiling: AtomicU32,
     kick_in_flight: AtomicU32,
     classic_last_fault_info: AtomicU64,
     classic_last_fault_addr: AtomicU64,
@@ -1996,9 +2017,15 @@ impl Firmware {
                 classic_recovery_work: AtomicU64::new(0),
                 progress_watchdog: AtomicU64::new(0),
                 wedged_work: AtomicU64::new(0),
-                classic_globals_cpu: AtomicU64::new(0),
-                classic_ceiling: AtomicU32::new(0),
                 wedge_target <- new_mutex!(None),
+                classic_power <- new_spinlock_irq!(ClassicPower {
+                    gov: Governor::new(power::FLOOR),
+                    effective: 1,
+                    ready: false,
+                }),
+                classic_power_work: AtomicU64::new(0),
+                classic_globals_cpu: AtomicU64::new(0),
+                power_epoch: Instant::now(),
                 classic_recovery_active: AtomicBool::new(false),
                 kick_in_flight: AtomicU32::new(0),
                 classic_last_fault_info: AtomicU64::new(0),
@@ -2127,6 +2154,15 @@ impl Firmware {
             .store(pw as usize as u64, Ordering::Release);
 
         if spec.is_classic() {
+            let pw = shim::delayed_work_alloc(
+                classic_power_work_cb,
+                Arc::as_ptr(&fw).cast::<Firmware>() as *mut c_void,
+            );
+            if pw.is_null() {
+                return Err(ENOMEM);
+            }
+            fw.classic_power_work
+                .store(pw as usize as u64, Ordering::Release);
             fw.boot_classic(topo, opp, asc)?;
         } else {
             let w = shim::work_alloc(
@@ -2700,22 +2736,27 @@ impl Firmware {
         /* 5. Register shared Classic 27.2 scheduling context via TA zero-stamp barrier */
         self.register_classic_context(is_g15s)?;
 
-        /* 6. Lift Classic 27.2 pstate selectors from startup S1 (100) to full OPP ceiling */
-        let ceiling = (opp.count.saturating_sub(1)).clamp(1, 10);
-        let pstate_val = (ceiling as u32) * 100;
+        /* 6. The init data published S1 (100) in the three p-state selectors; from the first
+         * publication on, the utilization governor requests S2 up to the board's top state from
+         * the GPU's busy share (stock g16/power.rs:526-602 `service_power`, g16/initdata.rs:315
+         * for the S1 start). */
+        let top = power::top_of(opp.count as u32);
         {
             let store = self.init_store.lock();
             if let Some(ref owned) = *store {
                 let pol = owned.data.policy.cpu;
+                /* The selectors lie in the first 0x100 bytes (`floor_classic_power` too). */
                 if !pol.is_null() && owned.data.policy.size >= 0x100 {
                     self.classic_globals_cpu
                         .store(pol as usize as u64, Ordering::Release);
-                    self.classic_ceiling
-                        .store(ceiling as u32, Ordering::Release);
                 }
             }
         }
-        self.classic_write_globals(&CLASSIC_PSTATE_SELECTORS.map(|off| (off, pstate_val)));
+        {
+            let mut p = self.classic_power.lock();
+            p.gov = Governor::new(top);
+            p.ready = true;
+        }
 
         /* With the idle policy allowing it, PMGR automatic PM lets the firmware change the GFX
          * domain's actual state behind the retained vote (stock g16/boot.rs:1198-1202). */
@@ -2733,10 +2774,11 @@ impl Firmware {
                 unsafe { kernel::device::Device::from_raw(self.raw_dev) };
             dev_info!(
                 dev,
-                "Classic 27.2 pstate ceiling raised to S{} ({} MHz, selector={})\n",
-                ceiling,
-                opp.freq_mhz[ceiling],
-                pstate_val,
+                "Classic 27.2 p-state governed from S{} to S{} ({} to {} MHz), S1 until the first work\n",
+                power::FLOOR,
+                top,
+                opp.freq_mhz[power::FLOOR as usize],
+                opp.freq_mhz[top as usize],
             );
         }
         Ok(())
@@ -4252,7 +4294,12 @@ impl Firmware {
             let now = unsafe { Self::read_user_stamp(stamp) };
             ent.slot.front_finished(now)
         });
+        let drained =
+            self.spec.is_classic() && !slots.iter().flatten().any(|e| e.slot.in_flight() > 0);
         drop(slots);
+        if drained {
+            self.classic_power_drained();
+        }
         self.note_m5_busy();
         lagging
     }
@@ -4308,6 +4355,82 @@ impl Firmware {
 
     fn stamp_rescan(&self) -> *mut shim::HrTimerCtx {
         self.stamp_rescan.load(Ordering::Acquire) as usize as *mut shim::HrTimerCtx
+    }
+
+    fn power_now(&self) -> u64 {
+        self.power_epoch.elapsed().as_nanos() as u64
+    }
+
+    /// The Classic governor's service (stock g16/power.rs:526-602 `service_power`, without the
+    /// thermal and CLPC ceilings: the ceiling is the board's top state). It runs before every
+    /// publication (`publishing`; stock g16/engine.rs:1194 then `stat_publish`, 4536), which then
+    /// counts as busy, and from `classic_power_work` while the governor has something to check.
+    /// A changed state is written to the three GLOBALS selectors before the publication's
+    /// doorbell.
+    pub(crate) fn classic_power_service(&self, publishing: bool) {
+        let now = self.power_now();
+        let mut p = self.classic_power.lock();
+        if !p.ready {
+            return;
+        }
+        let limit = p.gov.top;
+        let busy = p.gov.is_busy();
+        let target = p.gov.govern(now, limit, busy);
+        if target != p.effective {
+            self.classic_publish_pstate(target);
+            p.effective = target;
+        }
+        if publishing {
+            p.gov.busy(now);
+        }
+        let next = p.gov.next_check(now, limit);
+        drop(p);
+        if let Some(ns) = next {
+            shim::delayed_work_arm(
+                self.classic_power_work(),
+                ns.div_ceil(1_000_000).min(u64::from(u32::MAX)) as u32,
+            );
+        }
+    }
+
+    /// Every Classic submission retired: the governor's engine drained (stock g16/poll.rs:1886-
+    /// 1891). A decaying state is given back a window later.
+    fn classic_power_drained(&self) {
+        let now = self.power_now();
+        let mut p = self.classic_power.lock();
+        if !p.ready {
+            return;
+        }
+        p.gov.idle(now);
+        let next = p.gov.next_check(now, p.gov.top);
+        drop(p);
+        if let Some(ns) = next {
+            shim::delayed_work_arm(
+                self.classic_power_work(),
+                ns.div_ceil(1_000_000).min(u64::from(u32::MAX)) as u32,
+            );
+        }
+    }
+
+    /// Publish performance state `target` in the GLOBALS p-state selectors, in hundredths
+    /// (stock g16/power.rs:593-596; 26B123 offsets 0x8c, 0x90 and 0x9c).
+    fn classic_publish_pstate(&self, target: u32) {
+        let g = self.classic_globals_cpu.load(Ordering::Acquire) as usize as *mut u8;
+        if g.is_null() {
+            return;
+        }
+        // SAFETY: `classic_globals_cpu` is the live GLOBALS object (16 KiB coherent DMA).
+        unsafe {
+            for off in [0x8cusize, 0x90, 0x9c] {
+                core::ptr::write_volatile(g.add(off).cast::<u32>(), (target * 100).to_le());
+            }
+            shim::clean_range(g.add(0x80), 64);
+        }
+        shim::dsb_sy();
+    }
+
+    fn classic_power_work(&self) -> *mut shim::DelayedWorkCtx {
+        self.classic_power_work.load(Ordering::Acquire) as usize as *mut shim::DelayedWorkCtx
     }
 
     fn m5_idle_work(&self) -> *mut shim::DelayedWorkCtx {
@@ -4459,6 +4582,7 @@ impl Firmware {
         if rtk.is_null() || priv_cpu.is_null() {
             return Err(ENODEV);
         }
+        self.classic_power_service(true);
         let mut tx = self.classic_tx.lock();
         let ch = room.take(&mut tx.reserved);
         let st_off = 0x400 + ch * 0x40;
@@ -7701,11 +7825,16 @@ impl Firmware {
     }
 
     /// A failed device must not stay at its last performance request (stock `floor_power`,
-    /// g16/recovery.rs:317-370): write S1 to the Classic Globals p-state ceiling selectors the
-    /// boot raised, and log the one fail-stop summary. Nothing firmware-owned is touched.
+    /// g16/recovery.rs:317-370): stop the p-state governor, write S1 to the Classic Globals
+    /// p-state selectors, and log the one fail-stop summary. Nothing firmware-owned is touched.
     fn floor_classic_power(&self, err: Error) {
         let globals = self.classic_globals_cpu.load(Ordering::Acquire) as usize as *mut u8;
-        let before = self.classic_ceiling.load(Ordering::Acquire);
+        /* No service raises it again (`classic_power_service` returns while not ready). */
+        let before = {
+            let mut p = self.classic_power.lock();
+            p.ready = false;
+            p.effective
+        };
         let mut written = 0usize;
         if !globals.is_null() {
             // SAFETY: the Globals stay allocated as long as `Firmware` (`init_store`); the
@@ -7733,7 +7862,7 @@ impl Firmware {
             };
             dev_err!(
                 dev,
-                "fail-stop ({:?}): host ceiling S{} -> {} ({}/{} selectors written)\n",
+                "fail-stop ({:?}): host p-state S{} -> {} ({}/{} selectors written)\n",
                 err,
                 before,
                 outcome,
@@ -7866,6 +7995,7 @@ impl Firmware {
         /* Not healthy any more: a rescan that runs from here on returns at once. */
         shim::hrtimer_cancel(self.stamp_rescan());
         shim::delayed_work_cancel(self.m5_idle_work());
+        shim::delayed_work_cancel(self.classic_power_work());
         self.abort_all_slots(ENODEV);
         self.release_m5_gating_hold();
 
@@ -8092,5 +8222,7 @@ impl PinnedDrop for Firmware {
         shim::hrtimer_destroy(rt as usize as *mut shim::HrTimerCtx);
         let iw = self.m5_idle_work.swap(0, Ordering::AcqRel);
         shim::delayed_work_destroy(iw as usize as *mut shim::DelayedWorkCtx);
+        let pw = self.classic_power_work.swap(0, Ordering::AcqRel);
+        shim::delayed_work_destroy(pw as usize as *mut shim::DelayedWorkCtx);
     }
 }
