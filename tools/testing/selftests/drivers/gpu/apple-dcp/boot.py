@@ -440,13 +440,19 @@ def v27_panel_handoff(root):
     layouts = block(internal, 'struct dcp_s2r_layout {') + ';\n' + ''.join(
         block(source, f'static const struct dcp_s2r_layout {name} =') + ';\n'
         for name in sorted(set(re.findall(r'\.s2r_layout = &(\w+),', match))))
+    regs = block(internal, 'struct dcp_expected_reg {') + ';\n' + ''.join(
+        block(source, f'static const struct dcp_expected_reg {name}[] =') + ';\n'
+        for name in sorted(set(re.findall(r'\.expected_regs = (\w+),', match))))
     return r'''
 #include <assert.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 typedef uint8_t u8;
 typedef uint32_t u32;
+typedef uint64_t u64;
 enum { DCP_FIRMWARE_V_27_0 = 27 };
 struct device_node {
     bool rtkit_handoff;
@@ -454,6 +460,7 @@ struct device_node {
     u32 value;
 };
 struct device { struct device_node *of_node; };
+''' + regs + r'''
 struct apple_dcp_hw_data {
     bool adopt_live_session;
     const char *iboot_handoff;
@@ -466,6 +473,8 @@ struct apple_dcp_hw_data {
     bool pinned_dual_stream;
     bool fw27_xrgb_alpha_only, fw27_xrgb_x_alpha;
     const struct dcp_s2r_layout *s2r_layout;
+    const struct dcp_expected_reg *expected_regs;
+    size_t num_expected_regs;
 };
 struct apple_dcp {
     struct device *dev;

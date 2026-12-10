@@ -402,6 +402,12 @@ enum dcp_iomfb_method_profile {
 	DCP_IOMFB_METHODS_J613_EXT26,
 };
 
+struct dcp_expected_reg {
+	const char *name;
+	u64 start;
+	u64 size;
+};
+
 struct apple_dcp_hw_data {
 	u8 firmware_dma_bits;
 	u32 num_dptx_ports;
@@ -581,6 +587,15 @@ struct apple_dcp_hw_data {
 	 * internal T8140 H17P; see dcp_surface_element_geometry().
 	 */
 	bool surface_element_geometry;
+	/* Failure to probe or bind leaves an unusable pipe instead of failing DRM bind. */
+	bool ext_failsafe;
+	/* Desktop external processor: route powers fixed PHY and settles converter rails. */
+	bool desktop_external;
+	/* Non-native 14.7 / idle-only external session policy (T6030 dcpext). */
+	bool ext_session_14_7;
+	/* Register windows that firmware maps by index; validated against DT at probe. */
+	const struct dcp_expected_reg *expected_regs;
+	size_t num_expected_regs;
 };
 
 static inline bool dcp_camera_indicator_unsupported(const struct apple_dcp_hw_data *hw)
