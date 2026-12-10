@@ -1483,6 +1483,10 @@ pub(crate) fn sksm_renew(
 /// VMs are guilty, one bit each.
 struct G17pVerdict {
     guilty: u64,
+    /// Only slots registered before this (`SlotEntry::reg_gen`) are blamed by ASID: the fault's
+    /// registration point for a page fault, else the verdict's. An ASID changes owner only once
+    /// no slot names it, so a later registration naming it is another VM's.
+    before: u64,
 }
 
 /// Where a G17P restart's blame fell (`Firmware::g17p_restart_verdict`).
@@ -1771,7 +1775,11 @@ pub(crate) struct Firmware {
     /// The registration (`SlotEntry::reg_gen`) the blamed QID named when the fault was
     /// reported; 0 for none. A recovery blames that registration only, never a later owner.
     classic_last_blamed_gen: AtomicU64,
-    /// Source of `SlotEntry::reg_gen`.
+    /// The first registration (`SlotEntry::reg_gen`) made after the fault was reported; 0 for
+    /// none. An ASID changes owner only once no slot names it, so a recovery blames by ASID
+    /// only registrations older than this, never a VM the ASID was bound to since.
+    classic_last_fault_gen: AtomicU64,
+    /// Source of `SlotEntry::reg_gen`, taken under `slots`.
     slot_reg_gen: AtomicU64,
     sksm_event_work: AtomicU64,
     /// The idle shrink of the SKSM graph pools (`run_sksm_idle_shrink`).
@@ -1976,6 +1984,7 @@ impl Firmware {
                 classic_last_fault_addr: AtomicU64::new(0),
                 classic_last_blamed_qid: AtomicI32::new(-1),
                 classic_last_blamed_gen: AtomicU64::new(0),
+                classic_last_fault_gen: AtomicU64::new(0),
                 slot_reg_gen: AtomicU64::new(1),
                 sksm_event_work: AtomicU64::new(0),
                 sksm_shrink_work: AtomicU64::new(0),
@@ -3309,17 +3318,20 @@ impl Firmware {
                         self.classic_last_fault_addr.store(faddr, Ordering::Release);
                         /* Which registration the QID names now: a queue dropped before the
                          * recovery runs frees its QID, and its next owner is not to blame. */
-                        let blamed_gen = {
+                        let (blamed_gen, fault_gen) = {
                             let slots = self.slots.lock();
-                            slots
+                            let blamed = slots
                                 .iter()
                                 .enumerate()
                                 .filter_map(|(q, e)| e.as_ref().map(|e| (q, e)))
                                 .find(|(q, e)| *q as u32 == w2 || e.aux_qid == w2)
-                                .map_or(0, |(_, e)| e.reg_gen)
+                                .map_or(0, |(_, e)| e.reg_gen);
+                            (blamed, self.slot_reg_gen.load(Ordering::Relaxed))
                         };
                         self.classic_last_blamed_gen
                             .store(blamed_gen, Ordering::Release);
+                        self.classic_last_fault_gen
+                            .store(fault_gen, Ordering::Release);
                         self.classic_last_blamed_qid
                             .store(w2 as i32, Ordering::Release);
                         let w = self.classic_recovery_work.load(Ordering::Acquire) as usize
@@ -5718,6 +5730,7 @@ impl Firmware {
         let faddr = self.classic_last_fault_addr.swap(0, Ordering::AcqRel);
         let blamed_qid = self.classic_last_blamed_qid.swap(-1, Ordering::AcqRel);
         let blamed_gen = self.classic_last_blamed_gen.swap(0, Ordering::AcqRel);
+        let fault_gen = self.classic_last_fault_gen.swap(0, Ordering::AcqRel);
         let priv_cpu = self.priv_cpu_ptr.load(Ordering::Acquire) as usize as *mut u8;
         if !priv_cpu.is_null() && self.healthy.load(Ordering::Acquire) {
             let is_classic = self.spec.is_classic();
@@ -5831,8 +5844,9 @@ impl Firmware {
 
                 /* G17P: judge the restart from what the halted firmware left, before anything
                  * moves (stock `recovery::service`, g17/recovery.rs:311-366). */
-                let verdict = (!is_classic && !is_m5)
-                    .then(|| self.g17p_restart_verdict(fw_gen, blamed_qid, blamed_gen, fault_asid));
+                let verdict = (!is_classic && !is_m5).then(|| {
+                    self.g17p_restart_verdict(fw_gen, blamed_qid, blamed_gen, fault_asid, fault_gen)
+                });
 
                 /* Wait for any in-progress host kick publishers to drain out of rings/PointerBlocks
                  * before publishing recovery targets and acknowledging phase = 2, as stock's
@@ -5864,7 +5878,10 @@ impl Firmware {
                 let mut restart_counts = (0usize, 0usize);
                 if let Some(v) = verdict.as_ref() {
                     for ent in self.slots.lock().iter().flatten() {
-                        let guilty = v.guilty & (1u64 << (ent.asid & 63)) != 0;
+                        /* By ASID, only slots registered before the evidence: the ASID may
+                         * be bound to another VM since. */
+                        let guilty =
+                            v.guilty & (1u64 << (ent.asid & 63)) != 0 && ent.reg_gen < v.before;
                         if guilty {
                             ent.slot.note_fault_hardirq(
                                 kernel::uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT,
@@ -5942,7 +5959,7 @@ impl Firmware {
                      * for good and hand it another client's fault address. Work a stamp cell
                      * shows finished retires as done first. Guilt is decided under the same lock
                      * hold that acts on the slot, so a QID registered again in between is never
-                     * blamed for its previous owner. */
+                     * blamed for its previous owner, nor an ASID bound to another VM since. */
                     for qid in 0..MAX_QIDS as usize {
                         let slots = self.slots.lock();
                         let Some(ent) = slots[qid].as_ref() else {
@@ -5955,7 +5972,7 @@ impl Firmware {
                          * and `report`, g17/completion.rs:904-945; g17/recovery.rs:391-397,
                          * 415-425; g17/replay.rs:41-46). */
                         if let Some(v) = verdict.as_ref() {
-                            if v.guilty & (1u64 << (ent.asid & 63)) != 0 {
+                            if v.guilty & (1u64 << (ent.asid & 63)) != 0 && ent.reg_gen < v.before {
                                 ent.slot.abort_all(EIO);
                             } else {
                                 // SAFETY: as in `retire_qid_hardirq`.
@@ -5969,7 +5986,9 @@ impl Firmware {
                             && ent.reg_gen == blamed_gen
                             && (qid as u32 == blamed_qid as u32
                                 || ent.aux_qid == blamed_qid as u32))
-                            || (fault_asid != 0 && ent.asid == fault_asid);
+                            || (fault_asid != 0
+                                && ent.asid == fault_asid
+                                && ent.reg_gen < fault_gen);
                         // SAFETY: as in `retire_qid_hardirq`.
                         let hw_stamp =
                             unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) };
@@ -6038,8 +6057,10 @@ impl Firmware {
         blamed_qid: i32,
         blamed_gen: u64,
         fault_asid: u32,
+        fault_gen: u64,
     ) -> G17pVerdict {
         let slots = self.slots.lock();
+        let verdict_gen = self.slot_reg_gen.load(Ordering::Relaxed);
         for ent in slots.iter().flatten() {
             // SAFETY: as in `retire_qid_hardirq`.
             let hw_stamp = unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) };
@@ -6164,6 +6185,11 @@ impl Firmware {
             guilty: match verdict {
                 Blame::Guilty(asid) => 1u64 << (asid & 63),
                 _ => 0,
+            },
+            before: if fault_asid != 0 && fault_gen != 0 {
+                fault_gen
+            } else {
+                verdict_gen
             },
         }
     }
@@ -7022,14 +7048,15 @@ impl Firmware {
         watch: Option<ProgressWatch>,
     ) {
         if ev < MAX_QIDS && user_stamp_cpu != 0 {
-            let reg_gen = self.slot_reg_gen.fetch_add(1, Ordering::Relaxed);
             let tiling_seen = watch
                 .filter(|w| w.tiling_stamp_cpu != 0)
                 // SAFETY: a watched tiling stamp cell lives as long as the registration.
                 .map_or(0, |w| unsafe {
                     Self::read_stamp_word(w.tiling_stamp_cpu as *mut u8)
                 });
-            self.slots.lock()[ev as usize] = Some(SlotEntry {
+            let mut slots = self.slots.lock();
+            let reg_gen = self.slot_reg_gen.fetch_add(1, Ordering::Relaxed);
+            slots[ev as usize] = Some(SlotEntry {
                 slot,
                 user_stamp_cpu,
                 asid,
