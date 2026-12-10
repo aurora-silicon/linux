@@ -137,6 +137,8 @@ struct aop_capture_gate_slot {
 	struct capture_privacy_handle *h;
 	struct snd_pcm *pcm;
 	struct work_struct revoke;
+	/* The admission in h was revoked; cleared when it ends. */
+	bool revoked;
 };
 
 #define AOP_CAPTURE_GATE_SLOTS 2
@@ -153,6 +155,9 @@ static void aop_capture_revoke_work(struct work_struct *work)
 	if (!pcm)
 		return;
 	guard(mutex)(&pcm->open_mutex);
+	/* The revoked stream has gone meanwhile: not the next one's to pay for. */
+	if (!READ_ONCE(slot->revoked))
+		return;
 	ss = pcm->streams[SNDRV_PCM_STREAM_CAPTURE].substream;
 	if (!ss || !ss->runtime)
 		return;
@@ -165,6 +170,7 @@ static void aop_capture_privacy_revoke(void *data)
 {
 	struct aop_capture_gate_slot *slot = data;
 
+	WRITE_ONCE(slot->revoked, true);
 	schedule_work(&slot->revoke);
 }
 
@@ -236,6 +242,8 @@ static int aop_capture_gate(struct device *mic, const char *prop,
 				return 0;
 			capture_privacy_release(slot->h);
 			slot->h = NULL;
+			/* No revoke of it can come any more; drop one still queued. */
+			WRITE_ONCE(slot->revoked, false);
 			break;
 		}
 		if (slot->h)

@@ -28,8 +28,8 @@ the PCM directly (raw ALSA, no sound server):
 - after the microphone device unbinds, the slot is gone and its display
   reference is put.
 
---no-notify, --activate-on-refusal and --always-kernel are mutants the tests
-must catch.
+--no-notify, --activate-on-refusal, --always-kernel and --stale-revoke are
+mutants the tests must catch.
 """
 import argparse
 from pathlib import Path
@@ -43,6 +43,8 @@ HEADER = ROOT / 'sound/soc/apple/aop-capture-owner.h'
 NOTIFY = '\t\tsysfs_notify(&pcm->kobj, NULL, "capture_active");\n'
 GATE = '\t\tif (IS_ERR(h))\n\t\t\treturn '
 OWNER = 'return sysfs_emit(buf, desktop ? "none\\n" : "kernel\\n");'
+
+STALE = 'WRITE_ONCE(slot->revoked, false);'
 
 
 def extract_fn(src: str, name: str) -> str:
@@ -96,6 +98,8 @@ static int aop_capture_owner_lock, aop_capture_gate_lock;
 #define sysfs_notify(kobj, dir, attr) \
 	(strcmp(attr, "capture_active") ? (kobj)->owner_notified++ : (kobj)->notified++)
 #define INIT_WORK(w, fn) ((void)(w), (void)(fn))
+#define schedule_work(w) ((void)(w), revoke_works++)
+static int revoke_works;
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
 #define PTR_ERR(p) ((long)(intptr_t)(p))
@@ -267,6 +271,14 @@ int main(void)
 	aop_capture_activity[0].no_indicator_route = false;
 	aop_capture_activity[1].no_indicator_route = false;
 
+	/* A revoke still queued when its admission ends must not stop the next stream. */
+	assert(aop_capture_gate(&mic, HQ, MIC, true) == 0 && held == 1);
+	aop_capture_privacy_revoke(&aop_capture_gates[0]);
+	assert(revoke_works == 1 && aop_capture_gates[0].revoked);
+	assert(aop_capture_gate(&mic, HQ, MIC, false) == 0 && held == 0);
+	assert(!aop_capture_gates[0].revoked);
+	hq.kobj.notified = 6;
+
 	/* The microphone device unbinds: its slot is gone. */
 	aop_capture_activity_drop(&aop_capture_activity[0]);
 	assert(aop_capture_gate(&mic, HQ, MIC, true) == 0);
@@ -287,6 +299,7 @@ def main() -> int:
     ap.add_argument('--no-notify', action='store_true')
     ap.add_argument('--activate-on-refusal', action='store_true')
     ap.add_argument('--always-kernel', action='store_true')
+    ap.add_argument('--stale-revoke', action='store_true')
     args = ap.parse_args()
 
     src = HEADER.read_text()
@@ -301,16 +314,19 @@ def main() -> int:
              extract_fn(src, 'aop_capture_activity_drop'),
              extract_fn(src, 'aop_capture_activity_set'),
              extract_fn(src, 'aop_capture_privacy_cover'),
+             extract_fn(src, 'aop_capture_privacy_revoke'),
              'static const struct capture_privacy_consumer_ops aop_capture_privacy_ops = {\n'
              '\t.cover_changed = aop_capture_privacy_cover,\n};',
              extract_fn(src, 'aop_capture_gate_slot'),
              extract_fn(src, 'aop_capture_gate')]
     code = '\n\n'.join(parts)
-    assert code.count(NOTIFY) == 1 and code.count(GATE) == 1 and code.count(OWNER) == 1
+    assert all(code.count(x) == 1 for x in (NOTIFY, GATE, OWNER, STALE))
     if args.no_notify:
         code = code.replace(NOTIFY, '')
     if args.activate_on_refusal:
         code = code.replace(GATE, '\t\tif (IS_ERR(h) && (aop_capture_activity_set(mic, prop, on, false), 1))\n\t\t\treturn ')
+    if args.stale_revoke:
+        code = code.replace(STALE, '')
     if args.always_kernel:
         code = code.replace(OWNER, 'return sysfs_emit(buf, desktop && 0 ? "none\\n" : "kernel\\n");')
 
