@@ -113,6 +113,9 @@ struct HeapMapping {
 struct HeapMappings {
     #[pin]
     list: Mutex<KVec<HeapMapping>>,
+    /// The PB backing version (`Pools::version`) `list` was last reconciled with, 0 if none or
+    /// changed since; accessed under `list`'s lock.
+    version: AtomicU64,
 }
 
 /// G15 state of one user VM, shared by the registry, its queues and its jobs.
@@ -165,11 +168,21 @@ impl VmState {
         .map_err(|_| ENOMEM)
     }
 
-    /// Maps the backed chunks (`gems`, in heap order) this VM does not hold yet. A chunk whose
-    /// object changed since (freed and backed again) is unmapped first, with everything above
-    /// it, and so are chunks past the backing.
-    pub(crate) fn map_heap(&self, gems: impl Iterator<Item = ARef<gem::Object>>) -> Result {
+    /// Maps the backed chunks (`gems`, in heap order, of backing `version`) this VM does not
+    /// hold yet. A chunk whose object changed since (freed and backed again) is unmapped first,
+    /// with everything above it, and so are chunks past the backing. A VM already reconciled
+    /// with `version` holds exactly these chunks: `gems` is not walked.
+    pub(crate) fn map_heap(
+        &self,
+        version: u64,
+        gems: impl Iterator<Item = ARef<gem::Object>>,
+    ) -> Result {
         let mut heap = self.heap.list.lock();
+        if self.heap.version.load(Ordering::Relaxed) == version {
+            return Ok(());
+        }
+        // A failure below leaves a partial list: never reconciled.
+        self.heap.version.store(0, Ordering::Relaxed);
         let mut n = 0;
         for (i, gem) in gems.enumerate() {
             n = i + 1;
@@ -182,6 +195,7 @@ impl VmState {
             self.map_one(&mut heap, i, gem)?;
         }
         heap.truncate(n);
+        self.heap.version.store(version, Ordering::Relaxed);
         Ok(())
     }
 
@@ -192,12 +206,15 @@ impl VmState {
             // Already mapped (a flight of the same VM came first).
             return Ok(());
         }
+        self.heap.version.store(0, Ordering::Relaxed);
         self.map_one(&mut heap, i, gem)
     }
 
     /// Unmaps the heap chunks from index `keep` on.
     pub(crate) fn unmap_heap_above(&self, keep: usize) {
-        self.heap.list.lock().truncate(keep);
+        let mut heap = self.heap.list.lock();
+        self.heap.version.store(0, Ordering::Relaxed);
+        heap.truncate(keep);
     }
 }
 
@@ -333,6 +350,7 @@ pub(crate) fn new_vm(gpu: &Gpu, kernel_range: Range<u64>) -> Result<mmu::Vm> {
     let heap = Arc::pin_init(
         pin_init!(HeapMappings {
             list <- new_mutex!(KVec::new(), "g15::HeapMappings::list"),
+            version: AtomicU64::new(0),
         }),
         GFP_KERNEL,
     )?;
