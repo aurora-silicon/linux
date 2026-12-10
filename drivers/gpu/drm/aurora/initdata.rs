@@ -1008,6 +1008,14 @@ fn populate_m5_hwdata(
         );
     }
 
+    /* Stock's two words in the shared cluster's 0x1048-byte block, at +0x3380 on 25G76 and
+     * +0x34c0 on every M5 layout: 25G76's +0x3d98 and +0x3db0, all ones
+     * (`encode_m5_bundle_policy_for_layout`, g17/fw/m5/initdata.rs:4380-4387, with
+     * `M5_25G76_POLICY_WORDS`, :524-525). */
+    for off in [0x3d98usize, 0x3db0] {
+        put_u32(hw, off - 0x3380 + 0x34c0, u32::MAX);
+    }
+
     /* Policy core block (@ bundle + 0x5380; size 0x126b0 on 27.0, 0x12728 on 27.2+) */
     let pol = 0x5380usize;
     let pol_27_2 = m5_uses_27_2_layout(abi_id);
