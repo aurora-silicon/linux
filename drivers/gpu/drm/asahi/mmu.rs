@@ -3476,7 +3476,7 @@ impl Vm {
     /// Maps each `(addr, size, gem, prot)` of `maps` as [`Self::map_at`] without a guard does,
     /// under one residency entry, one device-binding lease and one exec lock. On failure the
     /// mappings made so far are dropped after the exec lock is released.
-    #[cfg(CONFIG_DRM_ASAHI_G15)]
+    #[cfg(any(CONFIG_DRM_ASAHI_G15, CONFIG_DRM_ASAHI_G16))]
     pub(crate) fn map_at_many(
         &self,
         maps: &[(u64, usize, &gem::Object, Prot)],
