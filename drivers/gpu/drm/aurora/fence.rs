@@ -84,8 +84,10 @@ impl Drop for TimestampWrite {
 pub(crate) enum FwTimes {
     /// None: the command's user timestamp cells get the retirement time.
     None,
-    /// Compute: `[start, end]`.
+    /// M5 compute: `[start, end]` (left zero by firmware even for executed work).
     Compute(*const u64),
+    /// G17P compute: `[start, end]`.
+    G17pCompute(*const u64),
     /// G17P render: the pass's `[start, end]`, stock's `[start, start, start, end]`.
     G17pRender(*const u64),
     /// M5 render: `[tiling start, tiling end, fragment start, fragment end]`.
@@ -98,7 +100,7 @@ impl FwTimes {
     fn read(self) -> Option<[u64; 4]> {
         let (p, words) = match self {
             Self::None => return None,
-            Self::Compute(p) | Self::G17pRender(p) => (p, 2),
+            Self::Compute(p) | Self::G17pCompute(p) | Self::G17pRender(p) => (p, 2),
             Self::M5Render(p) => (p, 4),
         };
         /* Firmware wrote the record behind the CPU cache; the kick left it clean. */
@@ -114,10 +116,22 @@ impl FwTimes {
         };
         let stage_ok = |s: u64, e: u64| s != 0 && e >= s;
         let ok = match self {
-            Self::Compute(_) => stage_ok(t[0], t[1]),
+            Self::Compute(_) | Self::G17pCompute(_) => stage_ok(t[0], t[1]),
             _ => stage_ok(t[0], t[1]) && stage_ok(t[2], t[3]),
         };
         ok.then_some(t)
+    }
+
+    /// Whether `ticks` (`read`) are the zero-length record G17P firmware leaves for a command
+    /// it retired without running it, as on a QID it still has killed (stock
+    /// `retirement::unexecuted`, g17/queue/compute.rs:2497-2507). M5 leaves compute ticks zero
+    /// even for executed work, so only G17P records are judged.
+    fn unexecuted(self, ticks: Option<&[u64; 4]>) -> bool {
+        match (self, ticks) {
+            (Self::G17pCompute(_), Some(t)) => t[0] == t[1],
+            (Self::G17pRender(_), Some(t)) => t[0] == t[3],
+            _ => false,
+        }
     }
 }
 
@@ -572,10 +586,23 @@ impl StampSlot {
              * entry before it retired. */
             while g.tail != g.head {
                 let idx = g.tail & STAMP_RING_MASK;
-                let failed = g.ring[idx].failed.take();
+                let mut failed = g.ring[idx].failed.take();
                 let stamp = g.ring[idx].stamp_value;
                 if failed.is_none() && stamp > g.retired_stamp {
                     break;
+                }
+                /* A completed command's firmware ticks go to its user timestamp cells and its
+                 * file's busy time; without them the cells get the retirement time. A G17P
+                 * command firmware retired without running it never reports success: it ends
+                 * with ENODATA, as stock's retirement poll reports it (`classify_unexecuted`). */
+                let mut ticks = if failed.is_none() {
+                    g.ring[idx].fw_times.read()
+                } else {
+                    None
+                };
+                if g.ring[idx].fw_times.unexecuted(ticks.as_ref()) {
+                    failed = Some(ENODATA);
+                    ticks = None;
                 }
                 if stamp > g.retired_stamp {
                     g.retired_stamp = stamp;
@@ -589,13 +616,6 @@ impl StampSlot {
                         .fetch_max(g.failed_unsettled, Ordering::AcqRel);
                     g.failed_unsettled = 0;
                 }
-                /* A completed command's firmware ticks go to its user timestamp cells and its
-                 * file's busy time; without them the cells get the retirement time. */
-                let ticks = if failed.is_none() {
-                    g.ring[idx].fw_times.read()
-                } else {
-                    None
-                };
                 let is_compute = g.ring[idx].is_compute;
                 let inner = &mut *g;
                 if let (Some(t), Some(usage)) = (ticks.as_ref(), inner.usage.as_ref()) {

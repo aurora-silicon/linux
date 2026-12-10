@@ -2115,6 +2115,39 @@ mod tests {
     }
 
     #[test]
+    fn test_g17p_unexecuted_command_never_succeeds() {
+        use fence::FwTimes;
+        use kernel::dma_fence::RawDmaFence;
+        let slot = kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(32, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        )
+        .unwrap();
+        /* G17P leaves a zero-length record for a command it retired without running it. */
+        let ran: [u64; 2] = [1000, 2000];
+        let skipped: [u64; 2] = [3000, 3000];
+        let render_skipped: [u64; 2] = [4000, 4000];
+        let m5_zero: [u64; 2] = [0, 0];
+        let push = |t: FwTimes, compute: bool| {
+            slot.push_full(&mut slot.prepare(compute).unwrap(), None, t)
+                .unwrap()
+        };
+        let (f1, _) = push(FwTimes::G17pCompute(ran.as_ptr()), true);
+        let (f2, _) = push(FwTimes::G17pCompute(skipped.as_ptr()), true);
+        let (f3, _) = push(FwTimes::G17pRender(render_skipped.as_ptr()), false);
+        /* M5 compute ticks stay zero even for executed work: never judged. */
+        let (f4, s4) = push(FwTimes::Compute(m5_zero.as_ptr()), true);
+        assert_eq!(slot.retire_hardirq(s4, 1), 4);
+        // SAFETY: the fences are live; `error` is read after they signalled.
+        unsafe {
+            assert_eq!((*f1.raw()).error, 0);
+            assert_eq!((*f2.raw()).error, ENODATA.to_errno());
+            assert_eq!((*f3.raw()).error, ENODATA.to_errno());
+            assert_eq!((*f4.raw()).error, 0);
+        }
+    }
+
+    #[test]
     fn test_stamp_rollback_before_publish() {
         use kernel::dma_fence::RawDmaFence;
         let slot = kernel::sync::Arc::pin_init(

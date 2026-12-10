@@ -4375,7 +4375,12 @@ impl Queue {
                                 let rslot = (sc.submitted as usize) % SKSM_COMP_REC_SLOTS;
                                 let at = rslot * SKSM_COMP_REC_STRIDE + SKSM_REC_TS_OFF;
                                 // SAFETY: `at + 0x10 <= records.size`.
-                                FwTimes::Compute(unsafe { sc.records.cpu.add(at) }.cast::<u64>())
+                                let p = unsafe { sc.records.cpu.add(at) }.cast::<u64>();
+                                if sc.is_m5 {
+                                    FwTimes::Compute(p)
+                                } else {
+                                    FwTimes::G17pCompute(p)
+                                }
                             });
                             let (fence, stamp_val) =
                                 self.stamp_slot
