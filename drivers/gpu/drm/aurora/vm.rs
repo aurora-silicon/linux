@@ -322,9 +322,11 @@ static NEXT_VM_UID: AtomicU64 = AtomicU64::new(1);
 /// WorkNodes per VM: indices 0..63 (`0x40 + idx`, `idx == 63` never used).
 pub(crate) const SKSM_WN_COUNT: usize = 63;
 
-/// What a committed command's WorkNode waits on: its stamp retiring on `slot`, and firmware
-/// counting `min_comp` completions in the WorkNode (`comp`, at `+0x0c`); or the command ending
-/// without that count, cancelled by a recovery or failed (`StampSlot::settled_unfinished`). The
+/// What a WorkNode waits on: the stamp of the last command sharing it retiring on `slot`, and
+/// firmware counting `min_comp` completions, every kick of its commands, in the WorkNode (`comp`,
+/// at `+0x0c`); or that command ending without the count, cancelled by a recovery or failed
+/// (`StampSlot::settled_unfinished`). While `open`, the KICK that took it may still add commands
+/// to it (stock's work-state lease, held by its submission: g17/context.rs:1166-1172). The
 /// WorkNode is initialized again when it is next used, as stock does (g17/context.rs:163-178).
 #[derive(Clone, Copy)]
 pub(crate) struct WnLease {
@@ -332,10 +334,14 @@ pub(crate) struct WnLease {
     pub(crate) stamp: u64,
     pub(crate) comp: *const u32,
     pub(crate) min_comp: u32,
+    pub(crate) open: bool,
 }
 
 impl WnLease {
     fn completed(&self) -> bool {
+        if self.open {
+            return false;
+        }
         // SAFETY: a queue gives back its leases (`release_sksm_wns_of`) before its stamp slot
         // and the graph holding the WorkNode can go away.
         unsafe {
@@ -569,6 +575,35 @@ impl Vm {
         }
     }
 
+    /// Another committed command, with `stamp`, shares the open WorkNode `idx`, whose commands
+    /// now count `min_comp` kicks in all (stock `WorkStateLease::add_submitted_kicks`).
+    pub(crate) fn extend_sksm_wn(&self, idx: usize, stamp: u64, min_comp: u32) {
+        if let Some(lease) = self
+            .sksm_wn
+            .lock()
+            .lease
+            .get_mut(idx)
+            .and_then(Option::as_mut)
+        {
+            lease.stamp = stamp;
+            lease.min_comp = min_comp;
+        }
+    }
+
+    /// No further command joins WorkNode `idx`: it goes back once its commands completed (stock
+    /// drops a submission's work-state lease with it, g17/context.rs:1391-1400).
+    pub(crate) fn close_sksm_wn(&self, idx: usize) {
+        if let Some(lease) = self
+            .sksm_wn
+            .lock()
+            .lease
+            .get_mut(idx)
+            .and_then(Option::as_mut)
+        {
+            lease.open = false;
+        }
+    }
+
     /// The fence of the pending command holding one of this VM's WorkNodes with the fewest
     /// commands of its queue ahead of it, to wait for when no WorkNode is free.
     pub(crate) fn sksm_wn_holder_fence(&self) -> Option<Fence> {
@@ -578,11 +613,12 @@ impl Vm {
             l.stamp
                 .saturating_sub(unsafe { &*l.slot }.retired_lockless())
         };
+        /* An open WorkNode goes back only once its KICK closed it, whatever its fences do. */
         let lease = t
             .lease
             .iter()
             .flatten()
-            .filter(|l| !l.completed())
+            .filter(|l| !l.open && !l.completed())
             .min_by_key(|l| ahead(l))?;
         // SAFETY: as in `WnLease::completed`.
         unsafe { &*lease.slot }.pending_fence(lease.stamp)

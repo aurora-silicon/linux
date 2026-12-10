@@ -3138,6 +3138,21 @@ mod tests {
         assert_eq!(shim::counter_to_ns(5, 0), 0);
     }
 
+    /// A submission's renders share a WorkNode by stock's rule (g17/queue/mod.rs:32-48, and its
+    /// test at 2111-2120): up to an eighth of the render depth, splitting after a host-timestamp
+    /// writer and before a compute command that may access queries.
+    #[test]
+    fn test_wn_share_rule() {
+        use crate::queue::{wn_batch_limit, wn_split_before};
+        assert_eq!(wn_batch_limit(true), 8);
+        assert_eq!(wn_batch_limit(false), 4);
+        assert!(!wn_split_before(0, 8, true, true));
+        assert!(!wn_split_before(7, 8, false, false));
+        assert!(wn_split_before(8, 8, false, false));
+        assert!(wn_split_before(1, 8, true, false));
+        assert!(wn_split_before(1, 8, false, true));
+    }
+
     /// fdinfo's state frequency, as stock reads it (`g17/telemetry.rs`, `g17/stats.rs`): a 0x1b
     /// report names the state in words 1 and 3, gated cores run at no state, and a stale state
     /// gives no current frequency.

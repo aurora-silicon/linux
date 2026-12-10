@@ -1327,8 +1327,16 @@ struct WnClaim<'a> {
 impl WnClaim<'_> {
     /// Keep the WorkNode for the committed command of `slot` with `stamp`, until that stamp
     /// retired and firmware counted `min_comp` completions in the WorkNode, which lives in
-    /// `ctx_cpu` (any queue of the VM then takes it back: `Vm::claim_sksm_wn`).
-    fn keep(self, slot: &StampSlot, stamp: u64, ctx_cpu: *mut u8, min_comp: u32) -> (u32, usize) {
+    /// `ctx_cpu` (any queue of the VM then takes it back: `Vm::claim_sksm_wn`). An `open` one
+    /// stays until its KICK closes it too, as later commands may share it ([`RenderWn`]).
+    fn keep(
+        self,
+        slot: &StampSlot,
+        stamp: u64,
+        ctx_cpu: *mut u8,
+        min_comp: u32,
+        open: bool,
+    ) -> (u32, usize) {
         let wn_off = 0x4000 + self.idx * 0x100;
         // SAFETY: `ctx_state` is 48 KiB; `wn_off + 0x0c < 0x8000`.
         let comp = unsafe { ctx_cpu.add(wn_off + 0x0c) }.cast::<u32>();
@@ -1339,6 +1347,7 @@ impl WnClaim<'_> {
                 stamp,
                 comp,
                 min_comp,
+                open,
             },
         );
         let claimed = (self.word, self.idx);
@@ -1350,6 +1359,126 @@ impl WnClaim<'_> {
 impl Drop for WnClaim<'_> {
     fn drop(&mut self) {
         self.vm.release_sksm_wn(self.idx);
+    }
+}
+
+/// Whether a submission's next command takes a WorkNode of its own instead of sharing the one
+/// `len` commands share (stock `work_state_split_before`, g17/queue/mod.rs:41-48): once `limit`
+/// share it, after a command whose timestamps the host writes (`prev_outputs`), and for a compute
+/// command that may access queries (`query_access`).
+pub(crate) const fn wn_split_before(
+    len: usize,
+    limit: usize,
+    prev_outputs: bool,
+    query_access: bool,
+) -> bool {
+    len > 0 && (len >= limit || prev_outputs || query_access)
+}
+
+/// Commands that share one WorkNode at most: an eighth of the render depth, and no fewer than
+/// stock's T8140 `RENDER_DEPTH` of 32 gives (stock `WORK_STATE_BATCH_LIMIT`,
+/// `work_state_batch_limit`, g17/queue/mod.rs:32-39): 8 on M5, 4 on G17P.
+pub(crate) const fn wn_batch_limit(is_m5: bool) -> usize {
+    let limit = sksm_render_slots(is_m5) / 8;
+    if limit > 4 {
+        limit
+    } else {
+        4
+    }
+}
+
+/// The WorkNode a KICK's renders share. Stock shares one work state among consecutive commands
+/// of a submission ioctl, both engines' (g17/queue/mod.rs:855-893), counting each command's
+/// kicks on it as it is published (`WorkStateLease::add_submitted_kicks`). drm/aurora's render
+/// and compute graphs keep their WorkNodes in separate scheduler pages, so only renders share
+/// here: a compute command always takes its own, as stock gives one to every compute command
+/// that may access queries, which drm/aurora's UAPI does not tell apart.
+struct RenderWn<'a> {
+    open: Option<RenderWnShare<'a>>,
+    limit: usize,
+}
+
+/// The open WorkNode of [`RenderWn`]: index and word, the reset generation it was taken in, the
+/// renders sharing it, their kicks, and whether the last of them writes host timestamps. No
+/// render joins it once it is dropped, and it goes back when its renders completed.
+struct RenderWnShare<'a> {
+    vm: &'a Vm,
+    idx: usize,
+    word: u32,
+    rgen: u64,
+    len: usize,
+    kicks: u32,
+    outputs: bool,
+}
+
+impl Drop for RenderWnShare<'_> {
+    fn drop(&mut self) {
+        self.vm.close_sksm_wn(self.idx);
+    }
+}
+
+/// The WorkNode a render takes: its own, claimed before the kick gate, or the open one.
+enum RenderWnTurn<'a> {
+    Own(WnClaim<'a>),
+    Shared(RenderWnShare<'a>),
+}
+
+/// Kicks a render counts on its WorkNode: tiling and fragment.
+const RENDER_WN_KICKS: u32 = 2;
+
+impl<'a> RenderWn<'a> {
+    fn new(is_m5: bool) -> Self {
+        Self {
+            open: None,
+            limit: wn_batch_limit(is_m5),
+        }
+    }
+
+    /// The open WorkNode, for the next render, prepared in reset generation `rgen`, to share;
+    /// `None`, closing it, where stock splits. One taken before a recovery is never shared.
+    fn take_share(&mut self, rgen: u64) -> Option<RenderWnShare<'a>> {
+        let share = self.open.take()?;
+        (share.rgen == rgen && !wn_split_before(share.len, self.limit, share.outputs, false))
+            .then_some(share)
+    }
+}
+
+impl<'a> RenderWnTurn<'a> {
+    /// The committed render, with `stamp` on `slot`, keeps its WorkNode in `ctx_cpu` open for
+    /// the renders after it (in reset generation `rgen`; `outputs`: it writes host timestamps).
+    /// Returns it, and for a shared one the kicks now counted on it.
+    fn commit(
+        self,
+        slot: &StampSlot,
+        stamp: u64,
+        ctx_cpu: *mut u8,
+        rgen: u64,
+        outputs: bool,
+    ) -> (RenderWnShare<'a>, Option<u32>) {
+        match self {
+            Self::Own(claim) => {
+                let vm = claim.vm;
+                let (word, idx) = claim.keep(slot, stamp, ctx_cpu, RENDER_WN_KICKS, true);
+                let share = RenderWnShare {
+                    vm,
+                    idx,
+                    word,
+                    rgen,
+                    len: 1,
+                    kicks: RENDER_WN_KICKS,
+                    outputs,
+                };
+                (share, None)
+            }
+            Self::Shared(mut share) => {
+                share.len += 1;
+                share.kicks += RENDER_WN_KICKS;
+                share.outputs = outputs;
+                share.vm.extend_sksm_wn(share.idx, stamp, share.kicks);
+                let kicks = share.kicks;
+                (share, Some(kicks))
+            }
+        }
     }
 }
 
@@ -1410,6 +1539,33 @@ unsafe fn init_sksm_work_node_wc(
         core::ptr::write_volatile(wn_cnt, kicks.to_le());
         shim::dsb_sy();
     }
+}
+
+/// Publish a render's kicks on its WorkNode: initialize a fresh one with its `kicks`, or set the
+/// count of a shared one to `shared`, every kick counted on it now (stock
+/// `WorkStorage::change_count`, g17/context.rs:207-225).
+///
+/// # Safety
+/// As [`init_sksm_work_node_wc`].
+unsafe fn publish_sksm_work_node_wc(
+    ctx_cpu: *mut u8,
+    ctx_gpu_va: u64,
+    wn_idx: usize,
+    wn_word: u32,
+    kicks: u32,
+    shared: Option<u32>,
+) {
+    let Some(count) = shared else {
+        // SAFETY: as the caller's.
+        unsafe { init_sksm_work_node_wc(ctx_cpu, ctx_gpu_va, wn_idx, wn_word, kicks) };
+        return;
+    };
+    // SAFETY: Caller guarantees `ctx_cpu` covers `0xc000` bytes and `wn_idx < 63`.
+    unsafe {
+        let wn_cnt = ctx_cpu.add(0x8200 + wn_idx * 0x40).cast::<u32>();
+        core::ptr::write_volatile(wn_cnt, count.to_le());
+    }
+    shim::dsb_sy();
 }
 
 /// Seed SKSM `Scheduler` (`+0x0000..+0x4000`) and `WorkHead` (`+0x8100`) in WriteCombined `ctx_state`.
@@ -4262,6 +4418,7 @@ impl Queue {
         let mut last_fence: Option<Fence> = None;
         let mut cmds = core::mem::take(&mut g.cmds_scratch);
         let mut pkt_buf = core::mem::take(&mut g.pkt_buf);
+        let mut render_wn = RenderWn::new(self.spec.is_m5_family());
         let res: Result = (|| loop {
             cmds.clear();
             let mut tmp_cons = g.cons_bytes;
@@ -4577,6 +4734,7 @@ impl Queue {
                     let mut room;
                     let mut room2 = None;
                     let mut wn = None;
+                    let mut wn_share = None;
                     let mut render_power = None;
                     let mut prior_render_bar = None;
                     if self.spec.is_classic() {
@@ -4643,7 +4801,15 @@ impl Queue {
                                 continue 'retry;
                             }
                             sr.wait_rec_consumed((sr.submitted as usize) % SKSM_RENDER_REC_SLOTS)?;
-                            wn = Some(alloc_sksm_wn(&self.fw, &self.vm, &mut sr.wn_next, wait_ms)?);
+                            wn_share = render_wn.take_share(prep_rgen);
+                            if wn_share.is_none() {
+                                wn = Some(alloc_sksm_wn(
+                                    &self.fw,
+                                    &self.vm,
+                                    &mut sr.wn_next,
+                                    wait_ms,
+                                )?);
+                            }
                             let ring = usize::from(self.policy.prio) * 3;
                             if sr.is_m5 {
                                 room = Some(self.fw.reserve_room(SubmitRing::Sksm(ring + 2), 2)?);
@@ -4947,8 +5113,13 @@ impl Queue {
                              * only now, so a failed attempt never leaves a gap in the chain. */
                             rollback.commit();
                             /* One completion: the compute command. */
-                            let (wn_word, wn_idx) =
-                                wn_claim.keep(&self.stamp_slot, stamp_val, sc.ctx_state.cpu, 1);
+                            let (wn_word, wn_idx) = wn_claim.keep(
+                                &self.stamp_slot,
+                                stamp_val,
+                                sc.ctx_state.cpu,
+                                1,
+                                false,
+                            );
                             let emit_cfg = !is_m5 && (is_first || sc.needs_reconfig);
                             sc.needs_reconfig = false;
                             let (prev_ts, kick_ts) = self.fw.qid_next_ts(self.qid);
@@ -5724,7 +5895,11 @@ impl Queue {
                         };
                         let sr: &mut SksmRenderGraph =
                             &mut **g.sksm_render.as_mut().ok_or(ENODEV)?;
-                        let wn_claim = wn.take().ok_or(ENODEV)?;
+                        let wn_turn = match (wn.take(), wn_share.take()) {
+                            (Some(claim), _) => RenderWnTurn::Own(claim),
+                            (None, Some(share)) => RenderWnTurn::Shared(share),
+                            (None, None) => return Err(ENODEV),
+                        };
                         let sk_room = room.as_mut().ok_or(ENODEV)?;
                         let is_m5 = sr.is_m5;
                         let SksmPolicy {
@@ -5758,9 +5933,16 @@ impl Queue {
                         /* Nothing below fails: the work is published. The kick timestamps are taken
                          * only now, so a failed attempt never leaves a gap in the chain. */
                         rollback.commit();
-                        /* Two completions: tiling and fragment. */
-                        let (wn_word, wn_idx) =
-                            wn_claim.keep(&self.render_stamp_slot, stamp_val, sr.ctx_state.cpu, 2);
+                        /* Two completions, tiling and fragment, on a WorkNode it may share. */
+                        let (wn_held, wn_kicks) = wn_turn.commit(
+                            &self.render_stamp_slot,
+                            stamp_val,
+                            sr.ctx_state.cpu,
+                            prep_rgen,
+                            cmd.has_timestamps,
+                        );
+                        let (wn_word, wn_idx) = (wn_held.word, wn_held.idx);
+                        render_wn.open = Some(wn_held);
                         let emit_cfg = !is_m5 && (is_first || sr.needs_reconfig);
                         sr.needs_reconfig = false;
                         let (prev_ts, kick_ts) = self.fw.qid_next_ts(sr.ta_qid);
@@ -6218,12 +6400,13 @@ impl Queue {
                              * submitted=2) & commit accounting counters before releasing power hold. */
                             // SAFETY: `ctx_state` is 48 KiB WriteCombined, `wn_idx < 63`, `pb_counter_off` & `fl_state + 0` are coherent.
                             unsafe {
-                                init_sksm_work_node_wc(
+                                publish_sksm_work_node_wc(
                                     sr.ctx_state.cpu,
                                     sr.ctx_state.gpu_va,
                                     wn_idx,
                                     wn_word,
-                                    2,
+                                    RENDER_WN_KICKS,
+                                    wn_kicks,
                                 );
 
                                 let fp = sr.fl_state.cpu.cast::<u64>();
@@ -6310,12 +6493,13 @@ impl Queue {
                                     qos_slot,
                                     fs_rce,
                                 );
-                                init_sksm_work_node_wc(
+                                publish_sksm_work_node_wc(
                                     sr.ctx_state.cpu,
                                     sr.ctx_state.gpu_va,
                                     wn_idx,
                                     wn_word,
-                                    2,
+                                    RENDER_WN_KICKS,
+                                    wn_kicks,
                                 );
 
                                 let fp = sr.fl_state.cpu.cast::<u64>();
@@ -6476,6 +6660,9 @@ impl Queue {
                 return Ok(());
             }
         })();
+        /* The KICK's renders are all published: their last WorkNode goes back once they
+         * completed. */
+        drop(render_wn);
         cmds.clear();
         g.cmds_scratch = cmds;
         g.pkt_buf = pkt_buf;
