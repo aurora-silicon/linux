@@ -3791,7 +3791,10 @@ static void apple_clpc_ane_cluster_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8142.ane_cluster, 1u);
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8142.ane_cluster_khz, 4176000u);
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8140.ane_cluster_khz, 0u);
-	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8152.ane_cluster_khz, 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8152.ane_cluster, 1u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8152.ane_cluster_khz, 4788000u);
+	KUNIT_EXPECT_STREQ(test, apple_clpc_hw_t8152.ane_cluster_machine,
+			   "apple,j873g");
 }
 
 static void apple_clpc_ane_states_test(struct kunit *test)
@@ -5130,6 +5133,16 @@ static const struct apple_clpc_hw apple_clpc_hw_t8152 = {
 	 * ane0, 285.7 us on ane1).
 	 */
 	.ane = { [APPLE_CLPC_DCS] = 7, [APPLE_CLPC_SOC] = 4 },
+	/*
+	 * J873g's fANE0/fANE1 clocks ride the P-core shared clock (policy for
+	 * /cpus/cpu-map/cluster1, the two t8152-p cores): holding that cluster
+	 * at its top OPP while ANE work is in flight cut a 260 ms parakeet
+	 * encoder step to 105 ms. Other T8152 boards may bind the ANE clocks
+	 * to a different cluster, so the floor stays scoped to J873g.
+	 */
+	.ane_cluster = 1,
+	.ane_cluster_khz = 4788000,
+	.ane_cluster_machine = "apple,j873g",
 };
 
 /*
