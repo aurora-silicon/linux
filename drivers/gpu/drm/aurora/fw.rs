@@ -1337,6 +1337,8 @@ struct CompScan {
     next: usize,
     seen: KVec<u64>,
     unfinished: [Option<usize>; COMP_UNFINISHED],
+    /// Timer counter at the last whole-ring read (`fold_compute_records`).
+    resynced_at: u64,
 }
 
 /// Records of the compute completion ring a walk reads again because firmware was still
@@ -1350,11 +1352,15 @@ impl CompScan {
             next: 0,
             seen: KVec::new(),
             unfinished: [None; COMP_UNFINISHED],
+            resynced_at: 0,
         }
     }
 
     /// Read slot `at` again on later walks, giving up the oldest such slot if need be.
     fn read_again(&mut self, at: usize) {
+        if self.unfinished.contains(&Some(at)) {
+            return;
+        }
         self.unfinished.rotate_right(1);
         self.unfinished[0] = Some(at);
     }
@@ -3206,11 +3212,14 @@ impl Firmware {
                     );
                     let tag = u32::from_le(core::ptr::read_volatile(&raw const (*rec).tag));
                     if tag == abi::EVENT_TAG_STAMP {
-                        self.fold_compute_records();
                         /* 128-bit event completion bitmask across words[0..4] */
-                        for w in 0..4usize {
-                            let mut bits =
-                                u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[w]));
+                        let mut events = [0u32; 4];
+                        for (w, e) in events.iter_mut().enumerate() {
+                            *e = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[w]));
+                        }
+                        self.fold_compute_records(&events);
+                        for (w, &mask) in events.iter().enumerate() {
+                            let mut bits = mask;
                             while bits != 0 {
                                 let b = bits.trailing_zeros();
                                 bits &= bits - 1;
@@ -4028,7 +4037,14 @@ impl Firmware {
     /// the first slot whose control word it has seen, where firmware writes next. A record whose
     /// times firmware is still writing is read again by later walks, and the walk goes on past it,
     /// as stock's does (`fold_reader` leaves such a record unobserved and reads the others).
-    fn fold_compute_records(&self) {
+    ///
+    /// When a stamp of `events` covers a compute command whose record the walk did not find, the
+    /// whole ring is read once and the next walk starts after its newest record, as stock does
+    /// (`resync_compute_completions`, g17/initdata.rs:1314-1345, run when a covered request is
+    /// still unobserved, g17/runtime.rs:3543-3558): firmware's first record need not be in slot
+    /// 0, and a walk that stopped short of it would never reach it. In hard IRQ that read runs
+    /// at most every 100 ms.
+    fn fold_compute_records(&self, events: &[u32; 4]) {
         let ring = self.comp_records_cpu.load(Ordering::Acquire) as usize as *mut u8;
         if ring.is_null() {
             return;
@@ -4038,42 +4054,22 @@ impl Firmware {
             return;
         }
         let slots = self.slots.lock();
-        /* `(control, start, end)` of record `at < COMP_RECORDS` as firmware last wrote it. */
-        let read = |at: usize| {
-            // SAFETY: `at < COMP_RECORDS`; the ring is a device-lifetime object of
-            // `COMP_RECORDS` records.
-            let rec = unsafe { ring.add(at * COMP_RECORD_BYTES) };
-            shim::flush_inval_range(rec, COMP_RECORD_BYTES);
-            // SAFETY: `word < 8` of the record above.
-            let word = |w: usize| unsafe {
-                u64::from_le(core::ptr::read_volatile(rec.cast::<u64>().add(w)))
-            };
-            (word(0), word(2) & COMP_TIME_MASK, word(5) & COMP_TIME_MASK)
-        };
-        let note = |control: u64, start: u64, end: u64| {
-            let qid = ((control >> 9) & 0x7f) as usize;
-            let kick =
-                (((control >> 8) & 0x00ff_ffff_ff00) | ((control >> 48) & 0xff)) & 0xff_ffff_ffff;
-            if let Some(ent) = slots[qid].as_ref() {
-                ent.slot.note_compute_record(kick, start, end);
-            }
-        };
         for i in 0..COMP_UNFINISHED {
             let Some(at) = scan.unfinished[i] else {
                 continue;
             };
-            let (control, start, end) = read(at);
+            let (control, start, end) = Self::compute_record(ring, at);
             if control != scan.seen[at] {
                 /* Firmware reused the slot: the walk reads its new record when it gets there. */
                 scan.unfinished[i] = None;
             } else if start != 0 && end != 0 {
                 scan.unfinished[i] = None;
-                note(control, start, end);
+                Self::hand_compute_record(&slots[..], control, start, end);
             }
         }
         for _ in 0..COMP_RECORDS {
             let at = scan.next;
-            let (control, start, end) = read(at);
+            let (control, start, end) = Self::compute_record(ring, at);
             if control == scan.seen[at] {
                 break;
             }
@@ -4082,8 +4078,66 @@ impl Firmware {
             if start == 0 || end == 0 {
                 scan.read_again(at);
             } else {
-                note(control, start, end);
+                Self::hand_compute_record(&slots[..], control, start, end);
             }
+        }
+        let missing = events.iter().enumerate().any(|(w, &mask)| {
+            (0..32).filter(|b| mask & (1 << b) != 0).any(|b| {
+                slots
+                    .get(w * 32 + b)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|ent| {
+                        // SAFETY: as in `retire_qid_hardirq`.
+                        let hw = unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) };
+                        ent.slot.awaits_compute_record(hw)
+                    })
+            })
+        });
+        let now = shim::timer_counter();
+        if !missing || now.wrapping_sub(scan.resynced_at) < shim::timer_freq() / 10 {
+            return;
+        }
+        scan.resynced_at = now;
+        let mut newest: Option<(usize, u64)> = None;
+        for at in 0..COMP_RECORDS {
+            let (control, start, end) = Self::compute_record(ring, at);
+            scan.seen[at] = control;
+            if control == 0 {
+                continue;
+            }
+            if newest.is_none_or(|(_, latest)| end > latest) {
+                newest = Some((at, end));
+            }
+            if start != 0 && end != 0 {
+                Self::hand_compute_record(&slots[..], control, start, end);
+            } else {
+                scan.read_again(at);
+            }
+        }
+        scan.next = newest.map_or(0, |(at, _)| (at + 1) % COMP_RECORDS);
+    }
+
+    /// Compute completion record `at` of `ring`: its control word and `[start, end]` ticks.
+    fn compute_record(ring: *mut u8, at: usize) -> (u64, u64, u64) {
+        // SAFETY: `at < COMP_RECORDS`; the ring is a device-lifetime object of `COMP_RECORDS`
+        // records.
+        let rec = unsafe { ring.add(at * COMP_RECORD_BYTES) };
+        shim::flush_inval_range(rec, COMP_RECORD_BYTES);
+        // SAFETY: `word < 8` of the record above.
+        let read = |word: usize| unsafe {
+            u64::from_le(core::ptr::read_volatile(rec.cast::<u64>().add(word)))
+        };
+        (read(0), read(2) & COMP_TIME_MASK, read(5) & COMP_TIME_MASK)
+    }
+
+    /// Give a record's `[start, end]` to the pending command of the QID and kick its control word
+    /// names (stock `fold_reader`, g17/queue/compute/retirement.rs:420-425).
+    fn hand_compute_record(slots: &[Option<SlotEntry>], control: u64, start: u64, end: u64) {
+        let qid = ((control >> 9) & 0x7f) as usize;
+        let kick =
+            (((control >> 8) & 0x00ff_ffff_ff00) | ((control >> 48) & 0xff)) & 0xff_ffff_ffff;
+        if let Some(ent) = slots.get(qid).and_then(Option::as_ref) {
+            ent.slot.note_compute_record(kick, start, end);
         }
     }
 
@@ -4126,7 +4180,8 @@ impl Firmware {
             return false;
         }
         let _guard = self.event_lock.lock();
-        self.fold_compute_records();
+        /* No stamp event here: the walk only, without the whole-ring read. */
+        self.fold_compute_records(&[0; 4]);
         let gpu_ts = shim::timer_counter();
         let slots = self.slots.lock();
         let mut lagging = false;

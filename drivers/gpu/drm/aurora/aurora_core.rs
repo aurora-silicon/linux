@@ -3672,13 +3672,38 @@ mod tests {
         slot.set_kick(s1, 0x100_0000_0005);
         let (_, s2) = push();
         slot.set_kick(s2, 0x100_0000_0006);
+        /* A stamp that covers a command without its record has the whole ring read
+         * (`Firmware::fold_compute_records`, stock `resync_compute_completions`). */
+        let hw = |s: u64| s & 0x00ff_ffff;
+        assert!(slot.awaits_compute_record(hw(s2)));
         /* A record for a kick no pending command has changes nothing. */
         slot.note_compute_record(0x7, 10, 20);
         slot.note_compute_record(0x6, 1000 + freq, 1000 + 2 * freq);
+        assert!(slot.awaits_compute_record(hw(s2)));
+        assert!(!slot.awaits_compute_record(hw(s1) - 1));
         slot.note_compute_record(0x5, 1000, 1000 + freq / 2);
+        assert!(!slot.awaits_compute_record(hw(s2)));
         assert_eq!(slot.retire_hardirq(s2, 1), 2);
         /* Back-to-back kicks of one queue: half a second, then a whole one. */
         assert_eq!(usage.ns(ENGINE_COMPUTE), 1_500_000_000);
+
+        /* G17P compute takes its ticks from the same ring. */
+        let g17p = kernel::sync::Arc::pin_init(
+            fence::StampSlot::new(34, core::ptr::null_mut()),
+            GFP_KERNEL,
+        )
+        .unwrap();
+        let (_, s3) = g17p
+            .push_full(
+                &mut g17p.prepare(true).unwrap(),
+                None,
+                FwTimes::G17pCompute([0; 2]),
+            )
+            .unwrap();
+        g17p.set_kick(s3, 0x200_0000_0009);
+        assert!(g17p.awaits_compute_record(hw(s3)));
+        g17p.note_compute_record(0x9, 2000, 2000 + freq);
+        assert!(!g17p.awaits_compute_record(hw(s3)));
     }
 
     /// Classic ticks as stock reads them: a compute's `[start, end]` 4-byte aligned in its work

@@ -788,6 +788,36 @@ impl StampSlot {
         }
     }
 
+    /// Whether the 24-bit hardware stamp `hw_stamp` (`raw / 0x100`) covers a pending SKSM compute
+    /// command whose completion record has not been handed over (`note_compute_record`): stock
+    /// then reads the whole completion ring once (`resync_compute_completions`). Runs in any
+    /// context.
+    pub(crate) fn awaits_compute_record(&self, hw_stamp: u64) -> bool {
+        let g = self.inner.lock();
+        let delta = (hw_stamp as u32).wrapping_sub(g.retired_stamp as u32) & 0x00ff_ffff;
+        if delta == 0 || delta >= 0x0080_0000 {
+            return false;
+        }
+        let target = g.retired_stamp.wrapping_add(u64::from(delta));
+        let mut i = g.tail;
+        while i != g.head {
+            let e = &g.ring[i & STAMP_RING_MASK];
+            if e.stamp_value > target {
+                break;
+            }
+            if e.failed.is_none()
+                && matches!(
+                    e.fw_times,
+                    FwTimes::M5Compute([0, _]) | FwTimes::G17pCompute([0, _])
+                )
+            {
+                return true;
+            }
+            i = i.wrapping_add(1);
+        }
+        false
+    }
+
     /// Whether a queued command of this slot has timestamps the host writes when it retires:
     /// a firmware wait on a later command could end before they are written (stock
     /// `Refusal::ProducerPending`).
