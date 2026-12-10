@@ -491,7 +491,7 @@ pub(crate) fn render_join<'a>(
 }
 
 /// Whether a KICK that keeps compute commands for the backlog worker takes a QID claim for a
-/// sibling channel the worker may bind (`bind_compute_sibling`): when the chip has more compute
+/// sibling channel the worker may bind (`build_compute_sibling`): when the chip has more compute
 /// channels than the queue has bound (`bound`, the primary included) and the queue holds no such
 /// claim yet. The claim counts against the calling process, which the worker is not. Binding a
 /// sibling is optional: a refused claim keeps the KICK, whose commands then stay on the bound
@@ -513,7 +513,7 @@ pub(crate) const fn classic_render_claim_at_kick(has_pair: bool, has_claim: bool
 }
 
 /// What a command does that a sibling not bound yet would run: an M5 compute channel at fan-out
-/// (`bind_compute_sibling`), or an M5 Max queue's second render pair (`bind_render_sibling`).
+/// (`build_compute_sibling`), or an M5 Max queue's second render pair (`build_render_sibling`).
 /// Binding one builds a graph, which stock does on its publication worker, never in its submit
 /// ioctl (`try_add_compute_sibling` in `compute_packet`, g17/runtime.rs:4838, 4995;
 /// `build_render_pair` of a sibling in `ensure_render`, g17/runtime/render/prepare.rs:921-950).
@@ -540,9 +540,59 @@ pub(crate) const fn sibling_bind(from_kick: bool, has_claim: bool) -> SiblingBin
     }
 }
 
+/// What `build_unlocked` did.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Built<T> {
+    /// Nothing was wanted.
+    Nothing,
+    /// Built and put in place.
+    Installed,
+    /// Built, but not wanted any more once built: the caller gives it back.
+    Returned(T),
+}
+
+/// Build something the state behind `lock` lacks without holding `lock` while it builds: `want`
+/// says, under the lock, what to build (taking what the build consumes, such as a claim);
+/// `build` runs unlocked; `install`, under the lock again, puts it in place or hands it back.
+/// The backlog worker builds a queue's graphs so, as stock's publication worker builds while
+/// its submit ioctl only queues (`compute_packet`, g17/runtime.rs:4838-4896; `ensure_render`,
+/// g17/runtime/render/prepare.rs:921-950): a KICK, which takes the queue's lock, never waits
+/// for a build.
+pub(crate) fn build_unlocked<S, W, T>(
+    lock: &Mutex<S>,
+    want: impl FnOnce(&mut S) -> Option<W>,
+    build: impl FnOnce(W) -> Result<T>,
+    install: impl FnOnce(&mut S, T) -> Option<T>,
+) -> Result<Built<T>> {
+    let Some(w) = want(&mut lock.lock()) else {
+        return Ok(Built::Nothing);
+    };
+    let t = build(w)?;
+    Ok(match install(&mut lock.lock(), t) {
+        None => Built::Installed,
+        Some(t) => Built::Returned(t),
+    })
+}
+
+/// What the backlog worker builds for its kept kicks before it publishes (`Queue::prebuild`).
+enum Need {
+    Compute,
+    Render,
+    ComputeSibling(QuotaClaim),
+    RenderSibling(QuotaClaim),
+}
+
+/// What it built (`Need`).
+enum Prebuilt {
+    Compute(KBox<SksmComputeGraph>),
+    Render(KBox<SksmRenderGraph>),
+    ComputeSibling(ComputeSibling),
+    RenderSibling(RenderSibling),
+}
+
 /// Whether a KICK that keeps renders for the backlog worker takes the render-graph claim of its
 /// queue's second render pair (M5 Max, `pairs` > 1): when the queue has claimed that pair but
-/// not bound it (`claimed`, `bound`), so the worker's render may bind it (`bind_render_sibling`),
+/// not bound it (`claimed`, `bound`), so the worker may bind it (`build_render_sibling`),
 /// and holds no such claim yet. A refused claim keeps the KICK: its renders then run on the first
 /// pair.
 pub(crate) const fn render_sibling_claim_at_kick(
@@ -5670,7 +5720,7 @@ impl Queue {
                             }
                             .map(|(pair, _)| pair);
                             let Some(pair) =
-                                self.pick_render_pair(ddev, &mut g, join, ring_prod.is_some())
+                                self.pick_render_pair(&mut g, join, ring_prod.is_some())
                             else {
                                 /* The second pair is bound on the backlog worker. */
                                 blocked = Some((ci, tmp_cons, None));
@@ -5758,9 +5808,10 @@ impl Queue {
                                         }
                                         None
                                     }
-                                    SiblingBind::Bind => {
-                                        self.bind_compute_sibling(ddev, &mut g).ok()
-                                    }
+                                    /* The worker binds it before it publishes (`prebuild`),
+                                     * outside the queue's lock: a claim taken since waits for
+                                     * the next. */
+                                    SiblingBind::Bind => None,
                                     SiblingBind::NoSibling => None,
                                 }
                             }
@@ -8465,6 +8516,8 @@ impl Queue {
          * under the client's (`memacct::Client::charging`, g17/runtime.rs:2195, 2380,
          * g17/runtime/render/prepare.rs:251-253). */
         self.mem.charging(|| loop {
+            /* What the kept kicks need built, outside the queue's lock. */
+            self.prebuild(&reg);
             let mut stack_out: [Option<OutSync>; 4] = [const { None }; 4];
             let mut out = OutFenceLease::take(self);
             match self.kick_core(
@@ -8671,7 +8724,6 @@ impl Queue {
     /// back, and the render runs on the queue's own.
     fn pick_render_pair(
         &self,
-        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         g: &mut QueueInner,
         join: Option<usize>,
         from_kick: bool,
@@ -8691,7 +8743,7 @@ impl Queue {
         let held = if g.render_sibling_claimed { 2 } else { 1 };
         let mut pair = render_pair(&pairs[..held], render_depth(true, RENDER_PAIRS_MAX), join);
         if pair == 1 && g.render_sibling.is_none() {
-            let bound = match sibling_bind(from_kick, g.render_sibling_quota.is_some()) {
+            let keep_claim = match sibling_bind(from_kick, g.render_sibling_quota.is_some()) {
                 SiblingBind::ClaimAndKeep => {
                     if g.render_sibling_quota.is_none() {
                         g.render_sibling_quota = self.quota.claim(QuotaKind::SksmRenderGraph).ok();
@@ -8702,14 +8754,17 @@ impl Queue {
                     }
                     false
                 }
-                SiblingBind::Bind => self.bind_render_sibling(ddev, g).is_ok(),
+                /* The worker binds the pair before it publishes (`prebuild`), outside the
+                 * queue's lock; a claim taken since leaves this render on the first pair and the
+                 * pair to the next. */
+                SiblingBind::Bind => true,
                 SiblingBind::NoSibling => false,
             };
-            if !bound {
+            if !keep_claim {
                 self.unclaim_render_sibling();
                 g.render_sibling_claimed = false;
-                pair = 0;
             }
+            pair = 0;
         }
         g.render_seq = g.render_seq.wrapping_add(1);
         g.render_order[pair] = g.render_seq;
@@ -8740,16 +8795,14 @@ impl Queue {
             .retain(|o| !core::ptr::eq(o.0, me));
     }
 
-    /// Bind the queue's claimed second render pair on the backlog worker, under the render-graph
-    /// claim a KICK took (`pick_render_pair`): a render graph for pair 1, with a stamp slot of its
-    /// own, as stock builds a claimed sibling.
-    fn bind_render_sibling(
+    /// Build the queue's claimed second render pair on the backlog worker, outside its lock
+    /// (`prebuild`), under the render-graph claim a KICK took (`pick_render_pair`): a render graph
+    /// for pair 1, with a stamp slot of its own, as stock builds a claimed sibling.
+    fn build_render_sibling(
         &self,
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
-        g: &mut QueueInner,
-    ) -> Result {
-        /* The graph counts against the process whose KICK took the claim. */
-        let claim = g.render_sibling_quota.take().ok_or(ENOSPC)?;
+        claim: QuotaClaim,
+    ) -> Result<RenderSibling> {
         let slot = Arc::pin_init(
             StampSlot::new(self.qid, self.vm.status_page_ptr()),
             GFP_KERNEL,
@@ -8767,12 +8820,121 @@ impl Queue {
             &slot,
             1,
         )?;
-        g.render_sibling = Some(RenderSibling {
+        Ok(RenderSibling {
             graph,
             slot,
             claim: Some(claim),
-        });
-        Ok(())
+        })
+    }
+
+    /// Build, outside the queue's lock, what its kept kicks need that it lacks (`Need`): the
+    /// first compute and render graphs, and a sibling channel or second render pair a KICK took
+    /// the claim for. Each is put in place under the lock once built (`build_unlocked`), so a
+    /// KICK never waits for a build. What cannot be built is left to the publication, which
+    /// reports it.
+    fn prebuild(&self, ddev: &AuroraDrmDevice<kernel::drm::Registered>) {
+        let classic = self.spec.is_classic();
+        for _ in 0..4 {
+            let built = build_unlocked(
+                &self.inner,
+                |g| {
+                    let compute = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
+                    let rest = || g.backlog.iter().flat_map(|d| d.cmds.iter().skip(d.next));
+                    let computes = rest().any(|c| c.pkt_type == compute);
+                    let renders = rest().any(|c| c.pkt_type != compute);
+                    if classic {
+                        None
+                    } else if computes && g.sksm_compute.is_none() {
+                        Some(Need::Compute)
+                    } else if renders && g.sksm_render.is_none() && g.sksm_render_claim.is_some() {
+                        Some(Need::Render)
+                    } else if computes && 1 + g.sksm_siblings.len() < self.spec.compute_channels() {
+                        g.sibling_claim.take().map(Need::ComputeSibling)
+                    } else if renders
+                        && self.spec.render_pairs() > 1
+                        && g.render_sibling_claimed
+                        && g.render_sibling.is_none()
+                        && g.sksm_render.is_some()
+                    {
+                        g.render_sibling_quota.take().map(Need::RenderSibling)
+                    } else {
+                        None
+                    }
+                },
+                |need| {
+                    Ok(match need {
+                        Need::Compute => Prebuilt::Compute(SksmComputeGraph::checkout_or_create(
+                            ddev,
+                            &self.fw,
+                            &self.vm,
+                            self.spec,
+                            self.qid,
+                            &self.policy,
+                            self.owner_pid,
+                            &self.stamp_slot,
+                        )?),
+                        Need::Render => Prebuilt::Render(SksmRenderGraph::checkout_or_create(
+                            ddev,
+                            self.fw.clone(),
+                            &self.vm,
+                            self.spec,
+                            &self.policy,
+                            self.owner_pid,
+                            &self.render_stamp_slot,
+                            0,
+                        )?),
+                        Need::ComputeSibling(claim) => {
+                            Prebuilt::ComputeSibling(self.build_compute_sibling(ddev, claim)?)
+                        }
+                        Need::RenderSibling(claim) => {
+                            Prebuilt::RenderSibling(self.build_render_sibling(ddev, claim)?)
+                        }
+                    })
+                },
+                |g, built| match built {
+                    Prebuilt::Compute(sc) if g.sksm_compute.is_none() => {
+                        g.sksm_compute = Some(sc);
+                        None
+                    }
+                    Prebuilt::Render(sr) if g.sksm_render.is_none() => {
+                        g.sksm_render = Some(sr);
+                        None
+                    }
+                    Prebuilt::ComputeSibling(sib)
+                        if g.sksm_siblings.reserve(1, GFP_KERNEL).is_ok() =>
+                    {
+                        g.sksm_siblings
+                            .push_within_capacity(sib)
+                            .err()
+                            .map(|e| Prebuilt::ComputeSibling(e.0))
+                    }
+                    Prebuilt::RenderSibling(sib)
+                        if g.render_sibling.is_none() && g.render_sibling_claimed =>
+                    {
+                        g.render_sibling = Some(sib);
+                        None
+                    }
+                    other => Some(other),
+                },
+            );
+            match built {
+                Ok(Built::Installed) => continue,
+                Ok(Built::Returned(Prebuilt::Compute(sc))) => {
+                    self.release_sksm_compute(sc, &self.stamp_slot, &mut None);
+                }
+                Ok(Built::Returned(Prebuilt::Render(sr))) => {
+                    self.release_sksm_render(sr, &self.render_stamp_slot, &mut None);
+                }
+                Ok(Built::Returned(Prebuilt::ComputeSibling(sib))) => {
+                    self.unbuild_compute_sibling(sib);
+                }
+                Ok(Built::Returned(Prebuilt::RenderSibling(mut sib))) => {
+                    self.release_sksm_render(sib.graph, &sib.slot, &mut sib.claim);
+                }
+                Ok(Built::Nothing) | Err(_) => {}
+            }
+            break;
+        }
     }
 
     /// Take other queues' idle second render pairs back while the open queues need more render
@@ -8814,19 +8976,16 @@ impl Queue {
         }
     }
 
-    /// M5: bind a sibling compute channel to the queue on the backlog worker, as stock adds one
-    /// on its publication worker when its compute fans out and every bound channel is busy
-    /// (`try_add_compute_sibling`, g17/runtime.rs:2268-2360, 4995): under the QID claim a KICK
-    /// took (`sibling_bind`), a QID, a stamp slot for it, and a compute graph on it, the QID's
-    /// pooled one where it has one. Its channel, or why none could be bound.
-    fn bind_compute_sibling(
+    /// M5: build a sibling compute channel for the queue on the backlog worker, outside its lock
+    /// (`prebuild`), as stock adds one on its publication worker when its compute fans out and
+    /// every bound channel is busy (`try_add_compute_sibling`, g17/runtime.rs:2268-2360, 4995):
+    /// under the QID claim a KICK took (`sibling_bind`), a QID, a stamp slot for it, and a compute
+    /// graph on it, the QID's pooled one where it has one.
+    fn build_compute_sibling(
         &self,
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
-        g: &mut QueueInner,
-    ) -> Result<usize> {
-        g.sksm_siblings.reserve(1, GFP_KERNEL)?;
-        /* The QID counts against the process whose KICK took the claim. */
-        let claim = g.sibling_claim.take().ok_or(ENOSPC)?;
+        claim: QuotaClaim,
+    ) -> Result<ComputeSibling> {
         let qid = self.fw.alloc_qid()?;
         let slot = match Arc::pin_init(StampSlot::new(qid, self.vm.status_page_ptr()), GFP_KERNEL) {
             Ok(slot) => slot,
@@ -8855,20 +9014,19 @@ impl Queue {
                 return Err(e);
             }
         };
-        let sib = ComputeSibling {
+        Ok(ComputeSibling {
             graph,
             slot,
             claim: Some(claim),
-        };
-        if let Err(err) = g.sksm_siblings.push_within_capacity(sib) {
-            /* Reserved above. */
-            let mut sib = err.0;
-            if !self.release_sksm_compute(sib.graph, &sib.slot, &mut sib.claim) {
-                self.fw.free_qid(qid);
-            }
-            return Err(ENOMEM);
+        })
+    }
+
+    /// Give back a sibling channel built but not bound (`prebuild`).
+    fn unbuild_compute_sibling(&self, mut sib: ComputeSibling) {
+        let qid = sib.graph.qid;
+        if !self.release_sksm_compute(sib.graph, &sib.slot, &mut sib.claim) {
+            self.fw.free_qid(qid);
         }
-        Ok(g.sksm_siblings.len())
     }
 
     /// Give compute channel graph `sc` back once firmware is done with it, as the queue's drop

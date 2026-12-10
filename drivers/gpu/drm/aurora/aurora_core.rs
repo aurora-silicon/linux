@@ -3734,6 +3734,78 @@ mod tests {
         assert!(!live(Some(true), 100, 100 + GRACE));
     }
 
+    /// The backlog worker builds a queue's graphs without holding its lock: a second KICK during
+    /// a build takes the lock at once, as stock's submit never waits for its publication worker
+    /// (g17/runtime.rs:4838-4896). What was built is put in place under the lock, or handed back
+    /// when it is not wanted any more.
+    #[test]
+    fn test_build_outside_queue_lock() {
+        use queue::{build_unlocked, Built};
+        let m = KBox::pin_init(kernel::new_mutex!(None::<u32>), GFP_KERNEL);
+        assert!(m.is_ok());
+        let Ok(m) = m else { return };
+        /* A second KICK during the build gets the lock. */
+        let mut free_during_build = false;
+        let r = build_unlocked(
+            &m,
+            |s| s.is_none().then_some(7u32),
+            |w| {
+                free_during_build = m.try_lock().is_some();
+                Ok(w * 2)
+            },
+            |s, t| {
+                if s.is_none() {
+                    *s = Some(t);
+                    None
+                } else {
+                    Some(t)
+                }
+            },
+        );
+        assert!(free_during_build);
+        assert_eq!(r, Ok(Built::Installed));
+        assert_eq!(*m.lock(), Some(14));
+
+        /* Nothing wanted: nothing built. */
+        let mut built = false;
+        let r = build_unlocked(
+            &m,
+            |s| s.is_none().then_some(1u32),
+            |w| {
+                built = true;
+                Ok(w)
+            },
+            |_, t| Some(t),
+        );
+        assert!(!built);
+        assert_eq!(r, Ok(Built::Nothing));
+
+        /* Put in place by someone else while it was built: handed back. */
+        *m.lock() = None;
+        let r = build_unlocked(
+            &m,
+            |s| s.is_none().then_some(3u32),
+            |w| {
+                *m.lock() = Some(1);
+                Ok(w)
+            },
+            |s, t| if s.is_none() { None } else { Some(t) },
+        );
+        assert_eq!(r, Ok(Built::Returned(3)));
+        assert_eq!(*m.lock(), Some(1));
+
+        /* A failed build leaves the state alone. */
+        *m.lock() = None;
+        let r = build_unlocked(
+            &m,
+            |_| Some(0u32),
+            |_| Err::<u32, _>(ENOMEM),
+            |_, t| Some(t),
+        );
+        assert_eq!(r, Err(ENOMEM));
+        assert_eq!(*m.lock(), None);
+    }
+
     /// What the backlog worker allocates for a file's kicks is charged to the memory cgroup the
     /// file was opened in, and the worker's own is back after (stock memacct.rs `charging`,
     /// `charging_restores_the_memory_cgroup`).
