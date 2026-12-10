@@ -751,8 +751,11 @@ static void t6041_apcie_wake_auto(struct t6041_sleep *s)
 	unsigned int i;
 
 	for (i = 0; i < T6041_APCIE_PS_COUNT; i++) {
-		u32 v = readl(s->ps_apcie[i]);
+		u32 v;
 
+		if (!s->ps_apcie[i])
+			continue;
+		v = readl(s->ps_apcie[i]);
 		if (FIELD_GET(PS_TARGET, v) != 0xf || !(v & PS_AUTO_ENABLE))
 			continue;
 		if (t6041_ps_clear_auto(s->ps_apcie[i]))
@@ -771,6 +774,12 @@ static void t6041_ps_lower_pair(void __iomem *reg, u32 first, u32 second)
 	if (!FIELD_GET(PS_TARGET, v) && !FIELD_GET(PS_ACTUAL, v))
 		return;
 	writel(first, reg);
+	if (v & PS_AUTO_ENABLE) {
+		u32 target = FIELD_GET(PS_TARGET, first);
+
+		if (target)
+			t6041_poll_until_us(reg, v, FIELD_GET(PS_ACTUAL, v) == target, 5000);
+	}
 	writel(second, reg);
 }
 
@@ -1258,16 +1267,27 @@ static int t6041_apcie_raise(struct t6041_sleep *s)
  */
 static unsigned int t6041_gp_pcie_clk(struct t6041_sleep *s)
 {
+	void __iomem *ps_sys_gp = s->ps_apcie[T6041_APCIE_SYS_GP];
+	u32 sys_gp_pre = 0;
+	bool sys_gp_was_auto = false;
 	unsigned int i, late = 0;
 	u32 v;
 
 	if (s->gp_saved && s->gp_up) {
-		if (FIELD_GET(PS_TARGET, readl(s->ps_apcie[T6041_APCIE_GP])) == 0xf &&
+		if (s->ps_apcie[T6041_APCIE_GP] &&
+		    FIELD_GET(PS_TARGET, readl(s->ps_apcie[T6041_APCIE_GP])) == 0xf &&
 		    t6041_ps_clear_auto(s->ps_apcie[T6041_APCIE_GP]))
 			late |= s->gp_up;
-		if (FIELD_GET(PS_TARGET, readl(s->ps_apcie[T6041_APCIE_SYS_GP])) == 0xf &&
-		    t6041_ps_clear_auto(s->ps_apcie[T6041_APCIE_SYS_GP]))
-			late |= s->gp_up;
+		if (ps_sys_gp) {
+			sys_gp_pre = readl(ps_sys_gp);
+			if (FIELD_GET(PS_TARGET, sys_gp_pre) == 0xf &&
+			    (sys_gp_pre & PS_AUTO_ENABLE)) {
+				if (t6041_ps_clear_auto(ps_sys_gp))
+					late |= s->gp_up;
+				else
+					sys_gp_was_auto = true;
+			}
+		}
 	}
 
 	for (i = 0; i < T6041_GP_PORTS; i++) {
@@ -1278,8 +1298,9 @@ static unsigned int t6041_gp_pcie_clk(struct t6041_sleep *s)
 
 		if (!s->gp_saved || !(s->gp_up & BIT(i)))
 			continue;
-		if (FIELD_GET(PS_ACTUAL, readl(s->ps_apcie[T6041_APCIE_GP])) != 0xf ||
-		    FIELD_GET(PS_ACTUAL, readl(s->ps_apcie[T6041_APCIE_SYS_GP])) != 0xf) {
+		if (!s->ps_apcie[T6041_APCIE_GP] || !ps_sys_gp ||
+		    FIELD_GET(PS_ACTUAL, readl(s->ps_apcie[T6041_APCIE_GP])) != 0xf ||
+		    FIELD_GET(PS_ACTUAL, readl(ps_sys_gp)) != 0xf) {
 			late |= BIT(i);
 			continue;
 		}
@@ -1305,6 +1326,11 @@ static unsigned int t6041_gp_pcie_clk(struct t6041_sleep *s)
 		if (readl_poll_timeout_atomic(port + 0x804, v, v & BIT(0), 1, 50000))
 			late |= BIT(i);
 	}
+
+	if (sys_gp_was_auto && FIELD_GET(PS_AUTO_STATE, sys_gp_pre))
+		writel((readl(ps_sys_gp) & ~(PS_BUSY | PS_FLAGS | PS_AUTO_STATE)) |
+		       (sys_gp_pre & PS_AUTO_STATE) | PS_AUTO_ENABLE, ps_sys_gp);
+
 	return late;
 }
 

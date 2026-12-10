@@ -1290,6 +1290,13 @@
 
 &ps_apcie_sys_gp {
 	apple,always-on;
+	apple,auto-pm;
+	status = "okay";
+};
+
+&ps_apcie_phy_sw {
+	apple,always-on;
+	apple,auto-pm;
 	status = "okay";
 };
 
