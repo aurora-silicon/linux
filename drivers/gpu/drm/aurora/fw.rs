@@ -1069,6 +1069,8 @@ struct SlotEntry {
     user_stamp_cpu: usize,
     asid: u32,
     aux_qid: u32,
+    /// Unique per registration (`register_slot`): tells a QID's owners apart.
+    reg_gen: u64,
 }
 
 struct KilledCookies {
@@ -1137,6 +1139,11 @@ pub(crate) struct Firmware {
     classic_last_fault_info: AtomicU64,
     classic_last_fault_addr: AtomicU64,
     classic_last_blamed_qid: AtomicI32,
+    /// The registration (`SlotEntry::reg_gen`) the blamed QID named when the fault was
+    /// reported; 0 for none. A recovery blames that registration only, never a later owner.
+    classic_last_blamed_gen: AtomicU64,
+    /// Source of `SlotEntry::reg_gen`.
+    slot_reg_gen: AtomicU64,
     sksm_event_work: AtomicU64,
     /// The idle shrink of the SKSM graph pools (`run_sksm_idle_shrink`).
     sksm_shrink_work: AtomicU64,
@@ -1304,6 +1311,8 @@ impl Firmware {
                 classic_last_fault_info: AtomicU64::new(0),
                 classic_last_fault_addr: AtomicU64::new(0),
                 classic_last_blamed_qid: AtomicI32::new(-1),
+                classic_last_blamed_gen: AtomicU64::new(0),
+                slot_reg_gen: AtomicU64::new(1),
                 sksm_event_work: AtomicU64::new(0),
                 sksm_shrink_work: AtomicU64::new(0),
                 channel_ack_work: AtomicU64::new(0),
@@ -2566,6 +2575,19 @@ impl Firmware {
                     self.fault_count.fetch_add(1, Ordering::Relaxed);
                     self.classic_last_fault_info.store(finfo, Ordering::Release);
                     self.classic_last_fault_addr.store(faddr, Ordering::Release);
+                    /* Which registration the QID names now: a queue dropped before the
+                     * recovery runs frees its QID, and its next owner is not to blame. */
+                    let blamed_gen = {
+                        let slots = self.slots.lock();
+                        slots
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(q, e)| e.as_ref().map(|e| (q, e)))
+                            .find(|(q, e)| *q as u32 == w2 || e.aux_qid == w2)
+                            .map_or(0, |(_, e)| e.reg_gen)
+                    };
+                    self.classic_last_blamed_gen
+                        .store(blamed_gen, Ordering::Release);
                     self.classic_last_blamed_qid
                         .store(w2 as i32, Ordering::Release);
                     let w = self.classic_recovery_work.load(Ordering::Acquire) as usize
@@ -4723,6 +4745,7 @@ impl Firmware {
         let finfo = self.classic_last_fault_info.swap(0, Ordering::AcqRel);
         let faddr = self.classic_last_fault_addr.swap(0, Ordering::AcqRel);
         let blamed_qid = self.classic_last_blamed_qid.swap(-1, Ordering::AcqRel);
+        let blamed_gen = self.classic_last_blamed_gen.swap(0, Ordering::AcqRel);
         let priv_cpu = self.priv_cpu_ptr.load(Ordering::Acquire) as usize as *mut u8;
         if !priv_cpu.is_null() && self.healthy.load(Ordering::Acquire) {
             let is_classic = self.spec.is_classic();
@@ -4897,6 +4920,7 @@ impl Firmware {
                             continue;
                         };
                         let guilty = (blamed_qid >= 0
+                            && ent.reg_gen == blamed_gen
                             && (qid as u32 == blamed_qid as u32
                                 || ent.aux_qid == blamed_qid as u32))
                             || (fault_asid != 0 && ent.asid == fault_asid);
@@ -5733,11 +5757,13 @@ impl Firmware {
         aux_qid: u32,
     ) {
         if ev < MAX_QIDS && user_stamp_cpu != 0 {
+            let reg_gen = self.slot_reg_gen.fetch_add(1, Ordering::Relaxed);
             self.slots.lock()[ev as usize] = Some(SlotEntry {
                 slot,
                 user_stamp_cpu,
                 asid,
                 aux_qid,
+                reg_gen,
             });
         }
     }
