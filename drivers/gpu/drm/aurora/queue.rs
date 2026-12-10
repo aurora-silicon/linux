@@ -4973,10 +4973,10 @@ impl Queue {
             .map(|policy| ring::PlanResources {
                 policy,
                 priority: self.policy.prio,
-                /* Every M5 takes render programs, its pools built to their plans (stock
-                 * `M5_FEATURES`, g17/mod.rs:1332-1337). */
+                /* Every M5 takes render programs, version 2 with mesh and object stages too, its
+                 * pools built to their plans (stock `M5_FEATURES`, g17/mod.rs:1332-1343). */
                 render: true,
-                render_v2: false,
+                render_v2: true,
             });
         let is_g15_abi = self.spec.is_classic_g15();
         let mut last_fence: Option<Fence> = None;

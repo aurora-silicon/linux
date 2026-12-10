@@ -312,11 +312,18 @@ impl AuroraFile {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_RESOURCES);
         }
-        /* Every M5 takes render programs too, its render pools built to their plans (stock
-         * `M5_FEATURES`, g17/mod.rs:1332-1337). */
+        /* Every M5 takes render programs too, version 2 with mesh and object stages included, and
+         * binds the mesh rendering buffer to task stages, its render pools built to their plans
+         * (stock `M5_FEATURES`, g17/mod.rs:1332-1343, 3305-3311). */
         if reg.compute_policy.is_some() {
             args.feat_compat |=
-                u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_RENDER_RESOURCES);
+                u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_RENDER_RESOURCES)
+                    | u64::from(
+                        uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_RENDER_RESOURCES_V2,
+                    )
+                    | u64::from(
+                        uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_TASK_MESH_STORAGE,
+                    );
         }
         /* Where kicks wait in firmware for other queues' compute, which then needs the flush. */
         if reg.spec.firmware_cross_waits() {
