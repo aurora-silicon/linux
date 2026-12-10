@@ -3946,8 +3946,8 @@ impl Firmware {
         let scratch = self.engine.scratch.as_deref_mut().ok_or(ENOMEM)?;
         let w = image(&mut scratch.cw)?;
         let q = image(&mut scratch.cq)?;
-        // User results are published coherently after the complete retirement receipt.
-        // The firmware's internal timestamp pair remains enabled.
+        // User results are published coherently after the complete retirement receipt, from
+        // the unit's ITS pair, which the encoder names as the firmware's destination pair.
         encode::encode_compute_rt(
             self.init.abi.compute(),
             &refs,
