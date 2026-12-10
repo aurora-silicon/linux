@@ -8318,8 +8318,10 @@ impl Queue {
                                 cmd::encode_classic_compute(w_dst, Some(s_dst), &p);
                             }
                             self.vm.mark_binding_published();
-                            cwork.clean_range(cw_off, 0xc00);
-                            cwork.clean_range(cs_off, 0x300);
+                            /* Completed by the barrier before the queue-state producer below, as the
+                             * render path cleans its work images and orders them with one barrier. */
+                            cwork.clean_range_nodsb(cw_off, 0xc00);
+                            cwork.clean_range_nodsb(cs_off, 0x300);
 
                             /* Optional FS -> Compute hardware barrier (waiting on VM FS user_stamp).
                              * It holds on G15S, whose FS -> compute barriers always do, when the
@@ -8346,7 +8348,7 @@ impl Queue {
                                             || self.fw.classic_initbm_in_flight(),
                                     );
                                 }
-                                cwork.clean_range(cb_off, 0x40);
+                                cwork.clean_range_nodsb(cb_off, 0x40);
                                 let ridx = (c_head & 0xff) as usize;
                                 c_head = (c_head + 1) & 0xff;
                                 // SAFETY: `CL_RING_OFF + ridx * 8` is inside `fw_scratch`.
@@ -8372,6 +8374,8 @@ impl Queue {
                                     scratch.cpu.add(CL_THRESHOLD_OFF).cast::<u32>(),
                                     (stamp_val as u32).to_le(),
                                 );
+                                /* The work image cleans above, the ring entry and the threshold,
+                                 * complete before the producer exposes them. */
                                 shim::dsb_sy();
                                 core::ptr::write_volatile(
                                     scratch.cpu.add(CL_QSTATE_OFF + 0x40).cast::<u32>(),
