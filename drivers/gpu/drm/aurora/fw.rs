@@ -2690,6 +2690,9 @@ pub(crate) struct Firmware {
     /// Classic: the renders published on the device, every queue and VM, for a render's work UUID
     /// (stock's engine-wide `draw`, g16/engine.rs:4116).
     classic_draws: AtomicU64,
+    /// Classic: the compute commands published on the device, for a command's compute index
+    /// (stock's engine-wide ordinal `n`, g16/engine.rs:3840).
+    classic_computes: AtomicU64,
     #[pin]
     sksm_tx: Mutex<SksmTxState>,
     #[pin]
@@ -2916,6 +2919,7 @@ impl Firmware {
                     devctl_prod: 1,
                 }),
                 classic_draws: AtomicU64::new(0),
+                classic_computes: AtomicU64::new(0),
                 sksm_tx <- new_mutex!(SksmTxState {
                     work_prod: [0; 12],
                     work_reserved: [0; 12],
@@ -5378,6 +5382,13 @@ impl Firmware {
     pub(crate) fn classic_next_draw_uuid(&self) -> u32 {
         let draw = self.classic_draws.fetch_add(1, Ordering::Relaxed) + 1;
         (draw as u32).wrapping_add(1)
+    }
+
+    /// Classic: the engine-wide index of the compute command being published, from 0: stock's
+    /// `compute_index: n - 1` and command ID (g16/engine.rs:3840, 3933-3934), so two pipes or VMs
+    /// never give firmware one index.
+    pub(crate) fn classic_next_compute_index(&self) -> u32 {
+        self.classic_computes.fetch_add(1, Ordering::Relaxed) as u32
     }
 
     fn classic_publish_pstate(&self, target: u32) {

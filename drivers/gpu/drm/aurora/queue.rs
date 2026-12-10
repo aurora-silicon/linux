@@ -8262,7 +8262,7 @@ impl Queue {
                             let notifier_va = scratch.gpu_va + (CL_NOTIFIER_OFF + 0x400) as u64;
                             let fw_stamp_va = scratch.gpu_va + CL_FW_STAMP_OFF as u64;
                             let target_stamp = (stamp_val as u32).wrapping_mul(0x100);
-                            let comp_idx = pipe.submitted as u32;
+                            let comp_idx = self.fw.classic_next_compute_index();
                             let is_first = !pipe.registered;
                             pipe.submitted = pipe.submitted.wrapping_add(1);
                             pipe.last_target = target_stamp;
