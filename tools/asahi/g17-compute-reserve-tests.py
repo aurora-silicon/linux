@@ -28,9 +28,12 @@ owner's spares, and what a queue gives back returns to its owner:
   owner's backing, return it only once its client views are gone, free an idle or
   unknown owner's and pages whose tables cannot be reset, and free every spare
   exactly once.
+- compiled: the production retire_for_cold_boot() (the firmware reboot after a hibernation
+  restore) keeps the SUBMIT-prepared shared aperture, scheduler and owner reserves, and
+  install_compute_shared() installs the aperture afterwards.
 
 --mutation allocating-bind / allocating-graph / publication-allocates /
-claim-after-provision / provision-in-enqueue / m5-reset-allocates / reset-fail-silent / closed-provision-ok / free-returned / bind-other-owner / kit-needs-qid /
+claim-after-provision / provision-in-enqueue / m5-reset-allocates / reset-fail-silent / closed-provision-ok / cold-boot-drops-prepared / free-returned / bind-other-owner / kit-needs-qid /
 keep-idle / return-before-unmap / submit-no-reclaim / reclaim-unbounded inject a fault and
 must be caught.
 """
@@ -66,7 +69,7 @@ def code(text):
 def sources(mutation):
     files = {name: (G17 / name).read_text() for name in
              ['freelist.rs', 'kick.rs', 'queue/compute.rs', 'runtime.rs', 'runtime/backend.rs',
-              'queue/mod.rs', 'queue/compute/reserve.rs', 'fw/m5/pool.rs']}
+              'queue/mod.rs', 'queue/compute/reserve.rs', 'fw/m5/pool.rs', 'runtime/render.rs', 'initdata.rs']}
     if mutation == 'allocating-bind':
         files['freelist.rs'] = files['freelist.rs'].replace(
             '        let PoolObjects { control, state } = objects;',
@@ -106,6 +109,12 @@ def sources(mutation):
     elif mutation == 'closed-provision-ok':
         files['runtime.rs'] = files['runtime.rs'].replace(
             '        if closed {\n            return Err(ECANCELED);\n        }\n', '', 1)
+    elif mutation == 'cold-boot-drops-prepared':
+        # As before the shared objects were prepared at SUBMIT: the cold boot forgot what was in flight.
+        files['runtime/render.rs'] = files['runtime/render.rs'].replace(
+            '        self.replay_outer_wait = None;\n',
+            '        self.prepared_shared = None;\n        self.prepared_scheduler = None;\n        self.reserves.clear();\n'
+            '        self.replay_outer_wait = None;\n', 1)
     elif mutation == 'free-returned':
         files['runtime.rs'] = files['runtime.rs'].replace(
             '                keep_backing(&self.reserves, &mut vacated);\n', '', 1)
@@ -602,8 +611,106 @@ fn main() {
     return []
 
 
+def cold_boot(files):
+    """Runs the production retire_for_cold_boot() (hibernation restore) and install_compute_shared()."""
+    retire = item(files['runtime/render.rs'], '    pub(in crate::g17) fn retire_for_cold_boot(')
+    install = item(files['initdata.rs'], '    pub(super) fn install_compute_shared(')
+    source = r"""
+#![allow(dead_code)]
+type Result<T = ()> = std::result::Result<T, i32>;
+type KVec<T> = Vec<T>;
+type KBox<T> = Box<T>;
+const EIO: i32 = -5;
+macro_rules! pr_err { ($($t:tt)*) => {} }
+mod kick { pub type Id = u8; }
+struct Ids(Vec<kick::Id>);
+impl Ids { fn release(&mut self, id: kick::Id) -> Result { self.0.push(id); Ok(()) } fn reset_to_probe(&mut self) -> Result { Ok(()) } }
+struct Buffers;
+impl Buffers { fn unreserve_owner<T>(&mut self, _: T) -> Result { Ok(()) } fn reset_to_probe(&mut self) {} }
+struct Pair;
+impl Pair { fn kick_ids(&self) -> [kick::Id; 2] { [1, 2] } fn buffer_id(&self) -> u64 { 7 } fn retire_for_cold_boot(&mut self) {} }
+struct Parked;
+impl Parked { fn kick_ids(&self) -> [kick::Id; 2] { [3, 4] } fn retire_for_cold_boot(&mut self) {} }
+struct Reservation { ids: [kick::Id; 2], buffer: (u8, u64) }
+struct Entry { reservation: Reservation, pair: Option<KBox<Pair>>, parked: Option<Parked> }
+struct Abandon;
+impl Abandon { fn abandon_for_cold_boot(&mut self) {} }
+struct Render { entries: Vec<Option<Entry>>, kept_pairs: KVec<Parked>, kept_graphs: KVec<()>, retired: KVec<()>,
+    pools: Abandon, grow: Abandon, next_pm_generation: u64 }
+struct Queue { outlived: bool }
+impl Queue { fn retire_for_cold_boot(&mut self) { self.outlived = true; } }
+struct Slot(Option<KBox<Queue>>);
+impl Slot { fn take(&mut self) -> Option<KBox<Queue>> { self.0.take() } }
+struct ComputeReservation { id: kick::Id }
+struct ComputeEntry { reservation: ComputeReservation, queue: Slot }
+struct Admission;
+impl Admission { fn reset_occupancy_after_cold_boot(&mut self) {} }
+/// Prepared at SUBMIT: the G17P shared aperture and scheduler, and an owner's spare compute backing.
+#[derive(Debug, PartialEq)] struct ComputeShared(u32);
+#[derive(Debug, PartialEq)] struct ComputeScheduler(u32);
+#[derive(Debug, PartialEq)] struct OwnerReserve { owner: u64, spares: u32 }
+struct Registry {
+    render: Render, qids: Ids, buffers: Buffers, compute: Vec<Option<ComputeEntry>>, admission: Admission,
+    teardown: Abandon, observations: Vec<u64>, completion_cursor: u64, completion_seen: [u64; 4],
+    replay_outer_wait: Option<u64>, replay_consumer_wait: Option<u64>,
+    prepared_shared: Option<ComputeShared>, prepared_scheduler: Option<ComputeScheduler>,
+    reserves: KVec<KBox<OwnerReserve>>,
+}
+impl Registry {
+    fn sync_render_holds(&mut self) {}
+    fn note_build_room(&mut self) {}
+""" + retire.replace('pub(in crate::g17) ', '') + r"""
+}
+struct InitData { compute_shared: Option<ComputeShared>, published: u32 }
+impl InitData {
+    fn publish_compute_shared(&mut self) -> Result { self.published += 1; Ok(()) }
+""" + install.replace('pub(super) ', '') + r"""
+}
+fn main() {
+    let mut registry = Registry {
+        render: Render { entries: vec![Some(Entry { reservation: Reservation { ids: [1, 2], buffer: (7, 0) },
+            pair: Some(Box::new(Pair)), parked: Some(Parked) }), None], kept_pairs: vec![Parked], kept_graphs: vec![()],
+            retired: vec![()], pools: Abandon, grow: Abandon, next_pm_generation: 9 },
+        qids: Ids(Vec::new()), buffers: Buffers,
+        compute: vec![Some(ComputeEntry { reservation: ComputeReservation { id: 5 }, queue: Slot(Some(Box::new(Queue { outlived: false }))) })],
+        admission: Admission, teardown: Abandon, observations: vec![1], completion_cursor: 3, completion_seen: [1; 4],
+        replay_outer_wait: Some(1), replay_consumer_wait: Some(1),
+        prepared_shared: Some(ComputeShared(1)), prepared_scheduler: Some(ComputeScheduler(2)),
+        reserves: vec![Box::new(OwnerReserve { owner: 11, spares: 3 })],
+    };
+    registry.retire_for_cold_boot();
+    assert!(registry.compute.iter().all(Option::is_none), "the cold boot retires every compute queue");
+    assert!(registry.qids.0.contains(&5), "a retired compute queue's QID is released");
+    assert_eq!(registry.prepared_shared, Some(ComputeShared(1)), "the SUBMIT-prepared shared aperture survives a cold boot");
+    assert_eq!(registry.prepared_scheduler, Some(ComputeScheduler(2)), "the SUBMIT-prepared scheduler survives a cold boot");
+    assert_eq!(registry.reserves, vec![Box::new(OwnerReserve { owner: 11, spares: 3 })],
+        "an owner's SUBMIT-provisioned compute backing survives a cold boot");
+    // The rebooted firmware's first compute publication installs what was prepared.
+    let mut init = InitData { compute_shared: None, published: 0 };
+    assert_eq!(init.install_compute_shared(&mut registry.prepared_shared), Ok(()),
+        "a publication after the cold boot installs the prepared aperture");
+    assert_eq!((init.compute_shared, init.published, registry.prepared_shared.is_none()), (Some(ComputeShared(1)), 1, true));
+    let mut none = None;
+    assert_eq!(InitData { compute_shared: None, published: 0 }.install_compute_shared(&mut none), Err(EIO));
+    println!("PASS cold boot: retire_for_cold_boot retires the compute queues and keeps the SUBMIT-prepared aperture, scheduler and owner reserves; the next publication installs the aperture");
+}
+"""
+    with tempfile.TemporaryDirectory(prefix='g17-cold-boot-') as tmp:
+        path = Path(tmp) / 'cold.rs'
+        path.write_text(source)
+        build = subprocess.run([os.environ.get('RUSTC', 'rustc'), '--edition=2021', '-Awarnings', str(path),
+                                '-o', str(path.with_suffix(''))], capture_output=True, text=True)
+        if build.returncode != 0:
+            return [f'FAIL line 0: compiled cold boot does not build:\n{build.stderr}']
+        run = subprocess.run([str(path.with_suffix(''))], capture_output=True, text=True, timeout=30)
+        if run.returncode != 0:
+            return [f'FAIL line 0: compiled cold boot: {run.stderr.strip()}']
+        print(run.stdout.strip())
+    return []
+
+
 def check(files):
-    failures = structure(files) + compiled(files) + provision_loop(files) + provision_pass(files)
+    failures = structure(files) + compiled(files) + provision_loop(files) + provision_pass(files) + cold_boot(files)
     for name, signature, why in BINDS:
         text = files[name]
         if signature not in text:
@@ -622,7 +729,7 @@ def check(files):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--mutation', choices=['allocating-bind', 'allocating-graph', 'publication-allocates',
-                                               'claim-after-provision', 'provision-in-enqueue', 'm5-reset-allocates', 'reset-fail-silent', 'closed-provision-ok', 'free-returned', 'bind-other-owner',
+                                               'claim-after-provision', 'provision-in-enqueue', 'm5-reset-allocates', 'reset-fail-silent', 'closed-provision-ok', 'cold-boot-drops-prepared', 'free-returned', 'bind-other-owner',
                                                'kit-needs-qid', 'keep-idle', 'return-before-unmap',
                                                'submit-no-reclaim', 'reclaim-unbounded', 'kit-kept-bound',
                                                'kit-dropped-for-sibling', 'kit-freed-without-queue'])

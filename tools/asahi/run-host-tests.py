@@ -642,7 +642,7 @@ ASAHI_TESTS = {
     'g17-compute-reserve-tests.py': [([], PASS)] + mutations(
         '--mutation', ['allocating-bind', 'allocating-graph', 'publication-allocates',
                        'claim-after-provision', 'provision-in-enqueue', 'm5-reset-allocates',
-                       'reset-fail-silent', 'closed-provision-ok',
+                       'reset-fail-silent', 'closed-provision-ok', 'cold-boot-drops-prepared',
                        'free-returned', 'bind-other-owner', 'kit-needs-qid',
                        'keep-idle', 'return-before-unmap', 'submit-no-reclaim',
                        'reclaim-unbounded', 'kit-kept-bound', 'kit-dropped-for-sibling',
