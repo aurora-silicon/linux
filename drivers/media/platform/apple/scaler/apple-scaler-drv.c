@@ -32,12 +32,14 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
 #include <linux/reset.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
+#include <linux/soc/apple/dart.h>
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
 
@@ -67,9 +69,12 @@
  * struct apple_scaler_variant - per-SoC engine description
  * @hw_version: MSR hardware-version of this SoC (from the hardware description)
  * @num_reg: number of register apertures the binding describes
+ * @msr10: the engine uses the MSR10 32-bit DMA address register layout
  * @msr20: the engine has the MSR20-generation control block
  * @fw_fronted: hardware-version 23 and later: jobs go through firmware queues
  *	(see asc_v23_probe())
+ * @postoffice_mbox: fw_fronted: firmware mailbox is a PostOffice block at
+ *	reg[5] + MSR26_MBOX (MSR26 / T8152) rather than the MSR23 A2I/I2A block
  * @fw_name: fw_fronted: the core's image, uploaded only when the SRAM holds none
  * @powerup: fw_fronted: the register writes that prepare the engine before its
  *	core starts
@@ -78,8 +83,10 @@
 struct apple_scaler_variant {
 	u32 hw_version;
 	unsigned int num_reg;
+	bool msr10;
 	bool msr20;
 	bool fw_fronted;
+	bool postoffice_mbox;
 	const char *fw_name;
 	const struct msr23_wr *powerup;
 	unsigned int num_powerup;
@@ -96,6 +103,7 @@ struct apple_scaler {
 	const struct apple_scaler_variant *variant;
 	struct dev_pm_domain_list *pd_list;
 	struct reset_control *rst;
+	struct device *dart;
 	struct mutex lock;	/* serialises ioctls and queue state */
 	struct v4l2_device v4l2_dev;
 	struct video_device vdev;
@@ -182,15 +190,39 @@ static int asc_hw_init(struct apple_scaler *asc)
 
 /*
  * Reset the engine; if it does not go idle, fall back to the PMGR reset of
- * its power domain and try once more.
+ * its power domain and try once more. The scaler's DART shares that PMGR
+ * domain, so save its translation state before pulsing the reset and restore
+ * it afterwards; otherwise the reset wipes the live TTBRs behind apple-dart's
+ * back and the next autosuspend saves zeros until reboot.
  */
 static int asc_reset_engine(struct apple_scaler *asc)
 {
 	int ret = asc_hw_init(asc);
+	int rst_ret, dart_ret;
 
-	if (ret && asc->rst && !reset_control_reset(asc->rst))
-		ret = asc_hw_init(asc);
-	return ret;
+	if (!ret || !asc->rst || !asc->dart)
+		return ret;
+
+	dart_ret = apple_dart_state_save(asc->dart);
+	if (dart_ret) {
+		dev_err_ratelimited(asc->dev,
+				    "failed to save DART state before PMGR reset: %d\n",
+				    dart_ret);
+		return dart_ret;
+	}
+
+	rst_ret = reset_control_reset(asc->rst);
+	dart_ret = apple_dart_state_restore(asc->dart);
+	if (dart_ret) {
+		dev_err_ratelimited(asc->dev,
+				    "failed to restore DART state after PMGR reset: %d\n",
+				    dart_ret);
+		return dart_ret;
+	}
+	if (rst_ret)
+		return rst_ret;
+
+	return asc_hw_init(asc);
 }
 
 static void asc_complete(struct apple_scaler *asc, struct apple_scaler_ctx *ctx, int err,
@@ -396,6 +428,7 @@ static void asc_device_run(void *priv)
 	spin_lock_irqsave(&asc->hw_lock, flags);
 	/* Job tags as the engine is driven on macOS: a counter above bit 3, bit 2 set. */
 	job.transform_id = (++asc->transform_id << 3) | BIT(2);
+	job.msr10 = asc->variant->msr10;
 	job.msr20 = asc->variant->msr20;
 	n = asc_job_build(&job, asc->writes, ARRAY_SIZE(asc->writes));
 	if (n < 0) {
@@ -437,7 +470,8 @@ static const struct v4l2_m2m_ops asc_m2m_ops = {
  */
 /*
  * MSR23 builds its jobs (apple-scaler-msr23.c) for B,G,R,A, NV12, NV16, NV24,
- * P010 and GREY. The older engines never offer the MSR23-only formats.
+ * P010, GREY and Apple lossless 4:2:0 (AL8V). The older engines never offer
+ * the MSR23-only formats.
  */
 static bool asc_fmt_ok(const struct apple_scaler *asc, const struct asc_format *f)
 {
@@ -452,6 +486,7 @@ static bool asc_fmt_ok(const struct apple_scaler *asc, const struct asc_format *
 		case V4L2_PIX_FMT_NV24:
 		case V4L2_PIX_FMT_P010:
 		case V4L2_PIX_FMT_GREY:
+		case V4L2_PIX_FMT_APPLE_L8V0:
 			return true;
 		}
 		return false;
@@ -1190,6 +1225,22 @@ static int asc_identify(struct apple_scaler *asc)
 #define MSR23_A2I_SEND		0x108800
 #define MSR23_I2A_RECV		0x108830
 #define MSR23_MBOX_EMPTY	BIT(17)
+#define MSR26_MBOX		0x158000	/* reg[5]: MSR-side PostOffice block (T8152) */
+#define MSR26_MBOX_STATUS	(MSR26_MBOX + 0x20)
+#define MSR26_MBOX_CTRL0	(MSR26_MBOX + 0x30)
+#define MSR26_MBOX_CTRL1	(MSR26_MBOX + 0x34)
+#define MSR26_MBOX_ENABLE	(MSR26_MBOX + 0x58)
+#define MSR26_MBOX_SEND		(MSR26_MBOX + 0x90)
+/*
+ * T8152 SoC PostOffice mailbox #10 with alias: reg[11] + 2 * 10 * 0x80.
+ * Same counted-FIFO layout as apple_mbox_t8152_smc_hw (+0x00..+0x0c RX,
+ * +0x20 status with RX occupancy in bits [3:0]).
+ */
+#define MSR26_SOC_PO_OFF	0xa00
+#define MSR26_SOC_PO_SIZE	0x80
+#define MSR26_SOC_PO_RECV	0x00
+#define MSR26_SOC_PO_STATUS	0x20
+#define MSR26_SOC_PO_RX_CNT	GENMASK(3, 0)
 #define MSR23_FW_STATE		0x78		/* reg[0] */
 #define MSR23_MAGIC_LIVE	0x4556494c
 #define MSR23_MAGIC_STAR	0x52415453
@@ -1201,6 +1252,7 @@ struct msr23_wr {
 	u32 off;
 	u32 val;
 	u16 settle_us;	/* wait this long after the write */
+	u32 mask;	/* non-zero: read-modify-write (clear mask, set val & mask) */
 };
 
 /*
@@ -1249,6 +1301,47 @@ static const struct msr23_wr msr23_t8142_powerup[] = {
 };
 
 /*
+ * T8152 (MSR26): engine reset followed by PIODMA (reg[1]) and MSR (reg[0])
+ * RMW tunables before starting the pre-loaded Cortex-M core. AXI2AF (reg[3])
+ * is omitted because EL1 writes to that fabric aperture hang the bus on T8152.
+ */
+static const struct msr23_wr msr26_t8152_powerup[] = {
+	{0, 0x00004, 0x00000001}, {0, 0x00004, 0x00000000, 1000}, {0, 0x00050, 0x00000000},
+	{0, 0x00048, 0x00000000}, {0, 0x00050, 0x00000003},
+	/* PIODMA (reg[1]) */
+	{1, 0x00000, 0x00000000, 0, 0x00000002}, {1, 0x00010, 0x00000002, 0, 0x1ff8000f},
+	{1, 0x00014, 0x00000002, 0, 0x1ff8000f}, {1, 0x00018, 0x00000003, 0, 0x1ff8000f},
+	{1, 0x0001c, 0x00000000, 0, 0x0000000f}, {1, 0x00020, 0x00000000, 0, 0x0000000f},
+	/* MSR (reg[0]) */
+	{0, 0x00028, 0x0101005f, 0, 0xffff00ff}, {0, 0x0002c, 0x0000005e, 0, 0x000000ff},
+	{0, 0x00030, 0x0000015c, 0, 0x00000fff}, {0, 0x0003c, 0x00000000, 0, 0xffffffff},
+	{0, 0x00040, 0x00000000, 0, 0xffffffff}, {0, 0x0004c, 0x00ffffff, 0, 0x00ffffff},
+	{0, 0x00050, 0x00000003, 0, 0x00000003}, {0, 0x00054, 0x00000003, 0, 0x00000003},
+	{0, 0x10308, 0x0000000c, 0, 0x0000003f}, {0, 0x1030c, 0x00000006, 0, 0x0000003f},
+	{0, 0x10310, 0x00000004, 0, 0x0000000f}, {0, 0x10314, 0x00000002, 0, 0x0000000f},
+	{0, 0x10318, 0x00000001, 0, 0x0000000f},
+	{0, 0x10708, 0x00010012, 0, 0x01ff01ff}, {0, 0x1070c, 0x0002001c, 0, 0x01ff01ff},
+	{0, 0x10710, 0x00040030, 0, 0x01ff01ff}, {0, 0x10714, 0x00080042, 0, 0x01ff01ff},
+	{0, 0x10724, 0x00000040, 0, 0x000007ff}, {0, 0x10738, 0x00000040, 0, 0x000007ff},
+	{0, 0x1074c, 0x00000040, 0, 0x000007ff}, {0, 0x10760, 0x00000040, 0, 0x000007ff},
+	{0, 0x10764, 0x00000028, 0, 0x000007ff}, {0, 0x10774, 0x0000004c, 0, 0x000007ff},
+	{0, 0x10778, 0x0000003c, 0, 0x000007ff}, {0, 0x10788, 0x00000040, 0, 0x000007ff},
+	{0, 0x1078c, 0x0000000c, 0, 0x000007ff}, {0, 0x1079c, 0x00000010, 0, 0x000007ff},
+	{0, 0x107a0, 0x0000000c, 0, 0x000007ff}, {0, 0x107b0, 0x00000040, 0, 0x000007ff},
+	{0, 0x107c4, 0x00000040, 0, 0x000007ff}, {0, 0x107d8, 0x0000006c, 0, 0x000007ff},
+	{0, 0x107dc, 0x00000054, 0, 0x000007ff}, {0, 0x107ec, 0x000000d8, 0, 0x000007ff},
+	{0, 0x107f0, 0x000000a4, 0, 0x000007ff}, {0, 0x10800, 0x000000b0, 0, 0x000007ff},
+	{0, 0x10804, 0x00000088, 0, 0x000007ff}, {0, 0x10814, 0x00000040, 0, 0x000007ff},
+	{0, 0x10828, 0x00000040, 0, 0x000007ff}, {0, 0x1083c, 0x000000ac, 0, 0x000007ff},
+	{0, 0x10840, 0x00000084, 0, 0x000007ff}, {0, 0x10850, 0x00000040, 0, 0x000007ff},
+	{0, 0x10854, 0x00000024, 0, 0x000007ff}, {0, 0x10864, 0x00000040, 0, 0x000007ff},
+	{0, 0x10878, 0x00000040, 0, 0x000007ff}, {0, 0x1087c, 0x00000014, 0, 0x000007ff},
+	{0, 0x1088c, 0x00000034, 0, 0x000007ff}, {0, 0x10890, 0x00000028, 0, 0x000007ff},
+	{0, 0x108a0, 0x0000001c, 0, 0x000007ff}, {0, 0x108a4, 0x00000014, 0, 0x000007ff},
+	{0, 0x108b4, 0x00000040, 0, 0x000007ff}, {0, 0x108c8, 0x00000040, 0, 0x000007ff},
+};
+
+/*
  * Jobs.
  * Everything the firmware reads is DMA memory addressed by its offset in the
  * DART window that starts at 1 << 40:
@@ -1286,6 +1379,7 @@ struct msr23 {
 	struct device *dev;
 	struct apple_scaler *asc;
 	void __iomem *w[10];
+	void __iomem *po;	/* MSR26: SoC PostOffice mailbox #10 (reg[11] + 0xa00) */
 	void __iomem *dart;	/* read only: the window registers and the error word */
 	resource_size_t w5_phys;
 	/* shared pages, in the order of S3's messages (ids 0x10, 0x01, 0x02, 0x23) */
@@ -1356,11 +1450,19 @@ static int msr23_s0(struct msr23 *m, const struct firmware *fw)
 		!fw ? "no file to compare" :
 		same ? "SRAM == file (pre-loaded by iBoot)" :
 		valid ? "SRAM holds a different image" : "SRAM empty");
-	dev_dbg(m->dev,
-		"MSR23 S0: state +0x78 %#x status %#x magic %#x log wptr %#x mbox a2i %#x i2a %#x/%#x %#x/%#x (before the start: 0, -, -, -, 0x20001 x4)\n",
-		readl(w0 + MSR23_FW_STATE), readl(w5 + MSR23_STATUS), readl(w5 + MSR23_DRAM_MAGIC),
-		readl(w5 + MSR23_LOG_WPTR), readl(w5 + MSR23_A2I_CTRL), readl(w5 + MSR23_I2A_CTRL),
-		readl(w5 + 0x124110), readl(w5 + 0x124114), readl(w5 + 0x100058));
+	if (m->asc->variant->postoffice_mbox)
+		dev_dbg(m->dev,
+			"MSR26 S0: state +0x78 %#x status %#x magic %#x log wptr %#x po_status %#x +0x100058 %#x\n",
+			readl(w0 + MSR23_FW_STATE), readl(w5 + MSR23_STATUS),
+			readl(w5 + MSR23_DRAM_MAGIC), readl(w5 + MSR23_LOG_WPTR),
+			readl(w5 + MSR26_MBOX_STATUS), readl(w5 + 0x100058));
+	else
+		dev_dbg(m->dev,
+			"MSR23 S0: state +0x78 %#x status %#x magic %#x log wptr %#x mbox a2i %#x i2a %#x/%#x %#x/%#x (before the start: 0, -, -, -, 0x20001 x4)\n",
+			readl(w0 + MSR23_FW_STATE), readl(w5 + MSR23_STATUS),
+			readl(w5 + MSR23_DRAM_MAGIC), readl(w5 + MSR23_LOG_WPTR),
+			readl(w5 + MSR23_A2I_CTRL), readl(w5 + MSR23_I2A_CTRL),
+			readl(w5 + 0x124110), readl(w5 + 0x124114), readl(w5 + 0x100058));
 	return valid && (same || !fw);
 }
 
@@ -1427,6 +1529,19 @@ static int msr23_recv(struct msr23 *m, u32 msg[4], unsigned int timeout_us)
 	u32 ctl;
 	int ret;
 
+	if (m->asc->variant->postoffice_mbox) {
+		ret = readl_poll_timeout(m->po + MSR26_SOC_PO_STATUS, ctl,
+					 (ctl & MSR26_SOC_PO_RX_CNT) != 0,
+					 100, timeout_us);
+		if (ret)
+			return ret;
+		msg[0] = readl(m->po + MSR26_SOC_PO_RECV + 0x0);
+		msg[1] = readl(m->po + MSR26_SOC_PO_RECV + 0x4);
+		msg[2] = readl(m->po + MSR26_SOC_PO_RECV + 0x8);
+		msg[3] = readl(m->po + MSR26_SOC_PO_RECV + 0xc);
+		return 0;
+	}
+
 	ret = readl_poll_timeout(m->w[5] + MSR23_I2A_CTRL, ctl, !(ctl & MSR23_MBOX_EMPTY), 100,
 				 timeout_us);
 	if (ret)
@@ -1440,8 +1555,20 @@ static int msr23_recv(struct msr23 *m, u32 msg[4], unsigned int timeout_us)
 
 static int msr23_send(struct msr23 *m, u64 msg0, u64 msg1)
 {
-	u32 ctl = readl(m->w[5] + MSR23_A2I_CTRL);
+	u32 ctl;
 
+	if (m->asc->variant->postoffice_mbox) {
+		ctl = readl(m->w[5] + MSR26_MBOX_STATUS);
+		writel(lower_32_bits(msg0), m->w[5] + MSR26_MBOX_SEND + 0x0);
+		writel(upper_32_bits(msg0), m->w[5] + MSR26_MBOX_SEND + 0x4);
+		writel(lower_32_bits(msg1), m->w[5] + MSR26_MBOX_SEND + 0x8);
+		writel(upper_32_bits(msg1), m->w[5] + MSR26_MBOX_SEND + 0xc);
+		dev_dbg(m->dev, "MSR26 S3: sent %#018llx %#llx (status before %#x after %#x)\n",
+			msg0, msg1, ctl, readl(m->w[5] + MSR26_MBOX_STATUS));
+		return 0;
+	}
+
+	ctl = readl(m->w[5] + MSR23_A2I_CTRL);
 	writel(lower_32_bits(msg0), m->w[5] + MSR23_A2I_SEND + 0x0);
 	writel(upper_32_bits(msg0), m->w[5] + MSR23_A2I_SEND + 0x4);
 	writel(lower_32_bits(msg1), m->w[5] + MSR23_A2I_SEND + 0x8);
@@ -1464,14 +1591,36 @@ static int msr23_s2(struct msr23 *m)
 	for (i = 0; i < var->num_powerup; i++) {
 		const struct msr23_wr *wr = &var->powerup[i];
 
-		writel(wr->val, m->w[wr->win] + wr->off);
+		if (wr->mask) {
+			u32 cur = readl(m->w[wr->win] + wr->off);
+
+			writel((cur & ~wr->mask) | (wr->val & wr->mask),
+			       m->w[wr->win] + wr->off);
+		} else {
+			writel(wr->val, m->w[wr->win] + wr->off);
+		}
 		if (wr->settle_us)
 			usleep_range(wr->settle_us, 2 * wr->settle_us);
 	}
 
-	for (i = 0; i < ARRAY_SIZE(mbox); i++) {
-		v = readl(w5 + mbox[i]);
-		writel(v & ~1U, w5 + mbox[i]);
+	if (var->postoffice_mbox) {
+		writel(0x111, w5 + MSR26_MBOX_CTRL1);
+		(void)readl(w5 + MSR26_MBOX_CTRL1);
+		writel(0x101, w5 + MSR26_MBOX_CTRL0);
+		writel(1, w5 + MSR26_MBOX_ENABLE);
+		/* Drain any stale replies left in the SoC PostOffice RX FIFO. */
+		for (i = 0; i < 16 && (readl(m->po + MSR26_SOC_PO_STATUS) & MSR26_SOC_PO_RX_CNT);
+		     i++) {
+			(void)readl(m->po + MSR26_SOC_PO_RECV + 0x0);
+			(void)readl(m->po + MSR26_SOC_PO_RECV + 0x4);
+			(void)readl(m->po + MSR26_SOC_PO_RECV + 0x8);
+			(void)readl(m->po + MSR26_SOC_PO_RECV + 0xc);
+		}
+	} else {
+		for (i = 0; i < ARRAY_SIZE(mbox); i++) {
+			v = readl(w5 + mbox[i]);
+			writel(v & ~1U, w5 + mbox[i]);
+		}
 	}
 	v = readl(w0 + MSR23_FW_STATE);
 	writel(0xe, w5 + MSR23_CPU_START);
@@ -1489,8 +1638,9 @@ static int msr23_s2(struct msr23 *m)
 	}
 	ret = msr23_recv(m, msg, 100000);
 	if (ret)
-		dev_warn(m->dev, "MSR23 S2: no hello in the mailbox (i2a %#x)\n",
-			 readl(w5 + MSR23_I2A_CTRL));
+		dev_warn(m->dev, "MSR23 S2: no hello in the mailbox (status %#x)\n",
+			 var->postoffice_mbox ? readl(m->po + MSR26_SOC_PO_STATUS) :
+						readl(w5 + MSR23_I2A_CTRL));
 	else
 		dev_dbg(m->dev,
 			"MSR23 S2: hello %08x %08x %08x %08x (want 00000100 0 0 00100100)\n",
@@ -1594,6 +1744,7 @@ static void msr23_sub(u32 v4l2, u32 *hs, u32 *vs)
 	case V4L2_PIX_FMT_NV12:
 	case V4L2_PIX_FMT_NV12M:
 	case V4L2_PIX_FMT_P010:
+	case V4L2_PIX_FMT_APPLE_L8V0:
 		*hs = 2;
 		*vs = 2;
 		return;
@@ -1614,10 +1765,18 @@ static void msr23_pic(struct msr23_pic *p, const struct v4l2_pix_format_mplane *
 {
 	u32 hs, vs;
 
-	msr23_sub(f->pixelformat, &hs, &vs);
 	p->fourcc = f->pixelformat;
 	p->width = f->width;
 	p->height = f->height;
+	if (f->pixelformat == V4L2_PIX_FMT_APPLE_L8V0) {
+		struct asc_lossless_geom g;
+
+		asc_lossless_geom(f->width, f->height, &g);
+		p->stride[0] = g.y_pitch;
+		p->stride[1] = g.c_pitch;
+		return;
+	}
+	msr23_sub(f->pixelformat, &hs, &vs);
 	p->stride[0] = f->plane_fmt[0].bytesperline;
 	if (!hs)
 		p->stride[1] = 0;
@@ -1648,8 +1807,10 @@ static bool msr23_full(const struct v4l2_pix_format_mplane *f)
 static int msr23_job_of(const struct apple_scaler_ctx *ctx, struct msr23_job *job)
 {
 	const struct v4l2_pix_format_mplane *s = &ctx->src, *d = &ctx->dst;
-	bool ys = v4l2_is_format_yuv(v4l2_format_info(s->pixelformat));
-	bool yd = v4l2_is_format_yuv(v4l2_format_info(d->pixelformat));
+	const struct asc_format *sf = asc_find_format(s->pixelformat);
+	const struct asc_format *df = asc_find_format(d->pixelformat);
+	bool ys = sf ? sf->yuv : v4l2_is_format_yuv(v4l2_format_info(s->pixelformat));
+	bool yd = df ? df->yuv : v4l2_is_format_yuv(v4l2_format_info(d->pixelformat));
 	const struct v4l2_pix_format_mplane *y = ys ? s : d;
 
 	if (ys && yd && (msr23_enc(s) != msr23_enc(d) || msr23_full(s) != msr23_full(d)))
@@ -1740,10 +1901,33 @@ static int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx, struct vb2_b
 	/* NC0 at the start of the spill buffer, NC1 after it */
 	msr23_ptr(img, MSR23_PTR_NC0, spill_iova);
 	msr23_ptr(img, MSR23_PTR_NC1, spill_iova + (dma_addr_t)out.nc0 * MSR23_NC_PAGE);
-	for (k = 0; k < out.planes[0]; k++)
-		msr23_ptr(img, MSR23_PTR_SRC(k), msr23_plane(&ctx->src, src, k));
-	for (k = 0; k < out.planes[1]; k++)
-		msr23_ptr(img, MSR23_PTR_DST(k), msr23_plane(&ctx->dst, dst, k) + out.dst_off[k]);
+	if (ctx->src.pixelformat == V4L2_PIX_FMT_APPLE_L8V0) {
+		struct asc_lossless_geom g;
+		dma_addr_t base = vb2_dma_contig_plane_dma_addr(src, 0);
+
+		asc_lossless_geom(ctx->src.width, ctx->src.height, &g);
+		msr23_ptr(img, MSR23_PTR_SRC(0), base);
+		msr23_ptr(img, MSR23_PTR_SRC(1), base + g.c);
+		msr23_ptr(img, MSR23_PTR_SRC_META(0), base + g.y_meta);
+		msr23_ptr(img, MSR23_PTR_SRC_META(1), base + g.c_meta);
+	} else {
+		for (k = 0; k < out.planes[0]; k++)
+			msr23_ptr(img, MSR23_PTR_SRC(k), msr23_plane(&ctx->src, src, k));
+	}
+	if (ctx->dst.pixelformat == V4L2_PIX_FMT_APPLE_L8V0) {
+		struct asc_lossless_geom g;
+		dma_addr_t base = vb2_dma_contig_plane_dma_addr(dst, 0);
+
+		asc_lossless_geom(ctx->dst.width, ctx->dst.height, &g);
+		msr23_ptr(img, MSR23_PTR_DST(0), base);
+		msr23_ptr(img, MSR23_PTR_DST(1), base + g.c);
+		msr23_ptr(img, MSR23_PTR_DST_META(0), base + g.y_meta);
+		msr23_ptr(img, MSR23_PTR_DST_META(1), base + g.c_meta);
+	} else {
+		for (k = 0; k < out.planes[1]; k++)
+			msr23_ptr(img, MSR23_PTR_DST(k),
+				  msr23_plane(&ctx->dst, dst, k) + out.dst_off[k]);
+	}
 	/*
 	 * Block 0 +0x60 is the frame id too: it must equal the record's word 1
 	 * (the tiler refuses a job where they differ).
@@ -1922,7 +2106,8 @@ static int asc_v23_probe(struct apple_scaler *asc, struct platform_device *pdev)
 	ret = devm_add_action_or_reset(dev, msr23_cancel_work, m);
 	if (ret)
 		return ret;
-	for (i = 0; i < ARRAY_SIZE(m->w); i++) {
+	/* On MSR26 (T8152), reg[8] is PMGR; map reg[0..7] and only mailbox #10 of reg[11]. */
+	for (i = 0; i < (asc->variant->postoffice_mbox ? 8 : ARRAY_SIZE(m->w)); i++) {
 		struct resource *res = platform_get_resource(pdev, IORESOURCE_MEM, i);
 
 		if (!res)
@@ -1933,6 +2118,15 @@ static int asc_v23_probe(struct apple_scaler *asc, struct platform_device *pdev)
 			return -ENOMEM;
 		if (i == 5)
 			m->w5_phys = res->start;
+	}
+	if (asc->variant->postoffice_mbox) {
+		struct resource *po_res = platform_get_resource(pdev, IORESOURCE_MEM, 11);
+
+		if (!po_res || resource_size(po_res) < MSR26_SOC_PO_OFF + MSR26_SOC_PO_SIZE)
+			return dev_err_probe(dev, -EINVAL, "MSR26: no PostOffice reg[11]\n");
+		m->po = devm_ioremap(dev, po_res->start + MSR26_SOC_PO_OFF, MSR26_SOC_PO_SIZE);
+		if (!m->po)
+			return -ENOMEM;
 	}
 	{
 		struct device_node *dn = of_parse_phandle(dev->of_node, "iommus", 0);
@@ -2086,6 +2280,11 @@ static int asc_register_video(struct apple_scaler *asc)
 	return video_register_device(vdev, VFL_TYPE_VIDEO, APPLE_M2M_VIDEO_NR);
 }
 
+static void asc_put_device(void *dev)
+{
+	put_device(dev);
+}
+
 static int asc_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -2142,8 +2341,28 @@ static int asc_probe(struct platform_device *pdev)
 	asc->rst = devm_reset_control_get_optional_exclusive(dev, NULL);
 	if (IS_ERR(asc->rst))
 		return dev_err_probe(dev, PTR_ERR(asc->rst), "failed to get reset\n");
+	if (asc->rst) {
+		struct of_phandle_args iommu_spec;
 
-	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(64));
+		if (!of_parse_phandle_with_args(dev->of_node, "iommus", "#iommu-cells", 0,
+						&iommu_spec)) {
+			struct platform_device *dart_pdev;
+
+			dart_pdev = of_find_device_by_node(iommu_spec.np);
+			of_node_put(iommu_spec.np);
+			if (dart_pdev) {
+				asc->dart = &dart_pdev->dev;
+				ret = devm_add_action_or_reset(dev, asc_put_device, asc->dart);
+				if (ret)
+					return ret;
+			}
+		}
+		if (!asc->dart)
+			dev_warn(dev, "no DART device for PMGR reset recovery\n");
+	}
+
+	ret = dma_set_mask_and_coherent(dev,
+					asc->variant->msr10 ? DMA_BIT_MASK(32) : DMA_BIT_MASK(64));
 	if (ret)
 		return ret;
 
@@ -2176,10 +2395,11 @@ static void asc_remove(struct platform_device *pdev)
 	video_unregister_device(&asc->vdev);
 }
 
-/* M1: one engine with no PIODMA-side register range. */
+/* M1: one engine with no PIODMA-side register range and 32-bit DMA address slots. */
 static const struct apple_scaler_variant apple_scaler_t8103 = {
 	.hw_version = 10,
 	.num_reg = 2,
+	.msr10 = true,
 };
 
 static const struct apple_scaler_variant apple_scaler_t6000 = {
@@ -2255,6 +2475,21 @@ static const struct apple_scaler_variant apple_scaler_t6050 = {
 	.num_powerup = ARRAY_SIZE(msr23_t8142_powerup),
 };
 
+/*
+ * M6 (T8152): MSR hardware-version 26, firmware-fronted with a PostOffice
+ * mailbox at reg[5] + 0x158000 and MSR26 AXI2AF/PIODMA/MSR RMW tunables.
+ */
+static const struct apple_scaler_variant apple_scaler_t8152 = {
+	.hw_version = 26,
+	.num_reg = 12,
+	.msr20 = true,
+	.fw_fronted = true,
+	.postoffice_mbox = true,
+	.fw_name = "apple/msr-t8152.bin",
+	.powerup = msr26_t8152_powerup,
+	.num_powerup = ARRAY_SIZE(msr26_t8152_powerup),
+};
+
 static const struct of_device_id asc_of_match[] = {
 	{ .compatible = "apple,t8103-scaler", .data = &apple_scaler_t8103 },
 	{ .compatible = "apple,t6000-scaler", .data = &apple_scaler_t6000 },
@@ -2271,6 +2506,7 @@ static const struct of_device_id asc_of_match[] = {
 	{ .compatible = "apple,t8140-scaler", .data = &apple_scaler_t8140 },
 	{ .compatible = "apple,t8142-scaler", .data = &apple_scaler_t8142 },
 	{ .compatible = "apple,t6050-scaler", .data = &apple_scaler_t6050 },
+	{ .compatible = "apple,t8152-scaler", .data = &apple_scaler_t8152 },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, asc_of_match);

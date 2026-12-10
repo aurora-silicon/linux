@@ -771,24 +771,18 @@ impl Queue {
         )?;
         let mut range = alloc.uat.kernel_lower_dynamic_range();
         let (low, client) = loop {
-            let low = high
-                .alias_in(
-                    alloc.uat.kernel_lower_vm(),
-                    range.clone(),
-                    mmu::UAT_PGSZ as u64,
-                    mmu::PROT_GPU_SHARED_RW,
-                )?;
-            let end = low
-                .iova()
-                .checked_add(KICK_RING_SIZE as u64)
-                .ok_or_else(|| {
-                    EOVERFLOW
-                })?;
-            match high.map_alias(client, low.iova(), CLIENT_KICK_PROT) {
+            let low = high.alias_in_highest(
+                alloc.uat.kernel_lower_vm(),
+                range.clone(),
+                mmu::UAT_PGSZ as u64,
+                mmu::PROT_GPU_SHARED_RW,
+            )?;
+            let address = low.iova();
+            match high.map_alias(client, address, CLIENT_KICK_PROT) {
                 Ok(client) => break (low, client),
-                Err(error) if error == ENOSPC && end < range.end => {
+                Err(error) if error == ENOSPC && address > range.start => {
                     drop(low);
-                    range.start = end;
+                    range.end = address;
                 }
                 Err(error) => {
                     return Err(error);

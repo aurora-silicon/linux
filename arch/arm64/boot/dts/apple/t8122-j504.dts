@@ -85,6 +85,10 @@
 	status = "okay";
 };
 
+&apcie1_piodma {
+	status = "okay";
+};
+
 /*
  * Provide labels for the USB type C ports.
  */
@@ -312,7 +316,6 @@
 
 &isp {
 	apple,platform-id = <4>;
-	apple,camera-indicator = <&dcp>;
 };
 
 /* Touch ID; its data-ready line (AP GPIO 199) is left out, so it polls. */
@@ -340,3 +343,5 @@
 		status = "disabled";
 	};
 };
+
+#include "macbook-pro-14-lcd-camera-cutout.dtsi"

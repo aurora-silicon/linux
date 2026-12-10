@@ -8,6 +8,13 @@
 
 static const struct ane_fw_platform ane_cold_t8140 = { .dart_revision = 0x203 };
 static const struct ane_fw_platform ane_cold_t6050 = { .dart_revision = 0x204 };
+static const struct ane_fw_platform ane_cold_t8152 = {
+	.dart_revision = 0x300,
+	.dart_count = 4,
+	.no_ce = true,
+	.cpu_with_sys = true,
+	.cold_status = 0xa,
+};
 
 static struct ane_fw_cold_state ane_cold_fixture(void)
 {
@@ -135,6 +142,54 @@ static void ane_cold_dart_test(struct kunit *test)
 			KUNIT_EXPECT_TRUE(test, ane_fw_cold_valid(&s, &ane_cold_t8140, true));
 		}
 	}
+}
+
+/*
+ * T8152 H18G: four Gen3 DARTs (revision 0x300), no host CE state check,
+ * ASCWrapV8 cold status 0xa, and ANE0_CPU / PWGATE powered with ANE0_SYS.
+ */
+static void ane_cold_t8152_test(struct kunit *test)
+{
+	struct ane_fw_cold_state s = ane_cold_fixture();
+
+	for (unsigned int i = 0; i < 4; i++)
+		s.dart[i].version = 0x2a2a0300;
+	s.status = 0xa;
+	/* Non-zero CE fields are ignored when no_ce is set. */
+	s.ce_state = 3;
+	s.ce_error = 1;
+	KUNIT_EXPECT_TRUE(test, ane_fw_cold_valid(&s, &ane_cold_t8152, true));
+	KUNIT_EXPECT_TRUE(test, ane_fw_cold_engine_restartable(&s, &ane_cold_t8152));
+	/* H17 cold status 0x6a is refused on T8152, and 0xa is refused on H17. */
+	s.status = 0x6a;
+	KUNIT_EXPECT_FALSE(test, ane_fw_cold_valid(&s, &ane_cold_t8152, true));
+	s.status = 0xa;
+	{
+		struct ane_fw_cold_state h17 = ane_cold_fixture();
+
+		h17.status = 0xa;
+		KUNIT_EXPECT_FALSE(test, ane_fw_cold_valid(&h17, &ane_cold_t8140, true));
+	}
+	/* PMGR2 ps_ane0 powers ANE0_CPU and opens PWGATE alongside ANE0_SYS. */
+	s.sys = 0x0f0000ff;
+	s.cpu = 0x0f0000ff;
+	s.gate_request = 0;
+	s.gate_ack = 1;
+	KUNIT_EXPECT_TRUE(test, ane_fw_cold_valid(&s, &ane_cold_t8152, true));
+	KUNIT_EXPECT_FALSE(test, ane_fw_cold_pmgr_soc_valid(&s, &ane_cold_t8140, true));
+	KUNIT_EXPECT_FALSE(test, ane_fw_cold_gate_soc_valid(&s, &ane_cold_t8140));
+	/* ANE0_CPU on while ANE0_SYS is off is still refused on T8152. */
+	s.sys = 0x0f000300;
+	KUNIT_EXPECT_FALSE(test, ane_fw_cold_pmgr_soc_valid(&s, &ane_cold_t8152, true));
+	s.sys = 0x0f0000ff;
+	/* Fault or wrong revision on the fourth DART must still be refused. */
+	s.dart[3].error = 1;
+	KUNIT_EXPECT_FALSE(test, ane_fw_cold_valid(&s, &ane_cold_t8152, true));
+	KUNIT_EXPECT_FALSE(test, ane_fw_cold_engine_restartable(&s, &ane_cold_t8152));
+	s.dart[3].error = 0;
+	s.dart[3].version = 0x2a2a0204;
+	KUNIT_EXPECT_FALSE(test, ane_fw_cold_valid(&s, &ane_cold_t8152, true));
+	KUNIT_EXPECT_FALSE(test, ane_fw_cold_engine_restartable(&s, &ane_cold_t8152));
 }
 
 static void ane_cold_command_policy_test(struct kunit *test)
@@ -618,6 +673,7 @@ static struct kunit_case ane_cold_cases[] = {
 	KUNIT_CASE(ane_cold_step_test),
 	KUNIT_CASE(ane_cold_warm_test),
 	KUNIT_CASE(ane_cold_dart_test),
+	KUNIT_CASE(ane_cold_t8152_test),
 	KUNIT_CASE(ane_cold_command_policy_test),
 	{}
 };

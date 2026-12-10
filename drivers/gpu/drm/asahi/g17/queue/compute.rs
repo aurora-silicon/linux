@@ -248,7 +248,7 @@ impl DescriptorRing {
             mmu::PROT_FW_SHARED_RW,
             CpuMap::WriteCombined,
         )?;
-        let low = object.alias_in(
+        let low = object.alias_in_highest(
             alloc.uat.kernel_lower_vm(),
             alloc.uat.kernel_lower_dynamic_range(),
             mmu::UAT_PGSZ as u64,

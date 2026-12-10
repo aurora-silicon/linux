@@ -13,15 +13,23 @@ reach without DRM sync objects:
   result through submit_result, so a late ENOMEM/ENOSPC is EIO;
 - drm_asahi_submit::flags stays MBZ;
 - only G17 reports DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED;
+- a queue-budget wait that fails after the outputs were resolved (EIO, ENOENT)
+  hands them to the queue, which fails them through fail_unsubmitted, with the
+  queue's preallocated allocation_failure if no fresh error fence can be had
+  (KUnit asahi_g17_aggregate_promise checks what that installs);
 - the submission's fence reaches the outputs only after the enqueue loop
   (Outputs::install), and is left out only while no command was queued;
 - creating the submission stores nothing in an output: the cumulative signal
   is prepared there and committed by install;
-- a failure after a command was queued is never ENOMEM.
+- a failure after a command was queued is never ENOMEM;
+- a failed queue-budget wait leaves the outputs alone when the ioctl is called
+  again as it is (ERESTARTSYS, EAGAIN) or refused, as the install does
+  (fence::untouched).
 
 --mutation new-installs / drop-installs / no-errno-map / flags-accepted /
-not-reported / install-early / ignore-queued / queued-enomem inject each fault
-and must be caught.
+not-reported / admission-untouched / no-failure-fallback / rebuild-after-admission /
+install-early /
+ignore-queued / queued-enomem / wait-fails-retried inject each fault and must be caught.
 """
 import argparse
 import re
@@ -54,6 +62,26 @@ def sources(mutation):
             'let result = super::fence::submit_result(outputs.published(), result);', '', 1)
     elif mutation == 'flags-accepted':
         files['file.rs'] = files['file.rs'].replace('if data.flags != 0 || data.pad != 0 {', 'if data.pad != 0 {', 1)
+    elif mutation == 'admission-untouched':
+        files['file.rs'] = files['file.rs'].replace(
+            '                guard.queue.fail_admission(syncs, data.in_sync_count as usize, error);\n', '', 1)
+    elif mutation == 'rebuild-after-admission':
+        rebuild = ('            if let Err(e) = guard.rebuild_if_needed(reg_data, file.inner().usage.clone()) {\n'
+                   '                guard.return_cmdbuf(cmdbuf);\n'
+                   '                return Err(e);\n'
+                   '            }\n')
+        text = files['file.rs']
+        assert rebuild in text
+        text = text.replace(rebuild, '', 1)
+        tail = '        };\n        let ret = guard.queue.submit('
+        assert tail in text
+        files['file.rs'] = text.replace(tail, '        };\n' + rebuild.replace('            ', '        ', 1)
+                                        .replace('\n                ', '\n            ').replace('\n            }', '\n        }')
+                                        + '        let ret = guard.queue.submit(', 1)
+    elif mutation == 'no-failure-fallback':
+        files['g17/fence.rs'] = files['g17/fence.rs'].replace(
+            'let fence = fence.as_ref().unwrap_or(allocation_failure);',
+            'let Ok(fence) = fence.as_ref() else { return };', 1)
     elif mutation == 'install-early':
         files['g17/fence.rs'] = files['g17/fence.rs'].replace(
             'bundle.prepare(&submission.fence(), compute_only)?;\n        }\n        Ok(submission)',
@@ -61,6 +89,10 @@ def sources(mutation):
     elif mutation == 'ignore-queued':
         files['g17/queue/mod.rs'] = files['g17/queue/mod.rs'].replace(
             'untouched(enqueued != 0, &result)', 'untouched(false, &result)', 1)
+    elif mutation == 'wait-fails-retried':
+        files['g17/fence.rs'] = files['g17/fence.rs'].replace(
+            '    if untouched(false, &Err(error)) {\n        return;\n    }\n',
+            '    if error == ERESTARTSYS || untouched_refusal(false, &Err(error)) {\n        return;\n    }\n', 1)
     elif mutation == 'queued-enomem':
         files['g17/queue/mod.rs'] = files['g17/queue/mod.rs'].replace(
             '.push_within_capacity(order.sequence, fences).map_err(|_| EIO)?;',
@@ -109,6 +141,23 @@ def check(files):
         failures.append('FAIL line 5: drm_asahi_submit::flags is not MBZ')
     if 'DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED' not in item(files['g17/mod.rs'], 'fn get_params('):
         failures.append('FAIL line 6: G17 does not report the feature')
+    wait = item(ioctl, 'if let Err(error) = room.wait() {')
+    if 'guard.queue.fail_admission(syncs, data.in_sync_count as usize, error);' not in wait:
+        failures.append('FAIL line 10: a failed queue-budget wait leaves the resolved outputs untouched')
+    g17 = item(item(queue, 'impl<B: Backend> crate::queue::Queue for Queue<B>'), 'fn fail_admission(')
+    if 'super::fence::fail_unsubmitted(' not in g17:
+        failures.append('FAIL line 11: G17 does not fail the outputs of a failed queue-budget wait')
+    rebuild = ioctl.find('guard.rebuild_if_needed(')
+    room = ioctl.find('let Some(room) = guard.queue.admission().filter(|room| room.must_wait()) else {')
+    if not 0 <= rebuild < room:
+        failures.append('FAIL line 13: a submitter checks a room other than the live, rebuilt queue\'s')
+    unsubmitted = item(fence, 'pub(crate) fn fail_unsubmitted(')
+    if 'if untouched(false, &Err(error)) {\n        return;\n    }' not in unsubmitted:
+        failures.append('FAIL line 25: a failed wait fails outputs the ioctl is called again with (EAGAIN, ERESTARTSYS)')
+    resolved = item(fence, 'fn fail_resolved(')
+    if ('fail_resolved(fence, syncs, input_count, allocation_failure);' not in unsubmitted
+            or 'let fence = fence.as_ref().unwrap_or(allocation_failure);' not in resolved):
+        failures.append('FAIL line 12: a failed wait whose error fence cannot be allocated leaves the outputs')
     publish = '\n'.join(l.split('//')[0] for l in item(fence, 'fn publish_source(').split('\n'))
     if 'install(' in publish or 'commit(' in publish:
         failures.append('FAIL line 7: creating the submission stores it in the outputs')
@@ -131,8 +180,10 @@ def check(files):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--mutation', choices=['new-installs', 'drop-installs', 'no-errno-map',
-                                               'flags-accepted', 'not-reported', 'install-early',
-                                               'ignore-queued', 'queued-enomem'])
+                                               'flags-accepted', 'not-reported', 'admission-untouched',
+                                               'no-failure-fallback', 'rebuild-after-admission',
+                                               'install-early', 'ignore-queued', 'queued-enomem',
+                                               'wait-fails-retried'])
     args = parser.parse_args()
     failures = check(sources(args.mutation))
     for f in failures:

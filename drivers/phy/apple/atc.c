@@ -919,6 +919,8 @@ struct atcphy_cio_sleep {
  *                 off for a PIPE or lane change and is not powered on again yet
  * @usb3_port_work: Retries the power-on of @usb3_port_off after a USB failure
  * @usb3_port_retries: Retries left for @usb3_port_work
+ * @pipe_retry_work: Retries the PIPE handoff that a fixed-hub host's start left owed
+ * @pipe_retries: Retries left for @pipe_retry_work
  * @sleep_finish_work: Ends a sleep for the controller, outside its device lock
  * @sleep_finish_kept: Whether the controller kept its state, for @sleep_finish_work
  * @mode: Current PHY operating mode
@@ -1084,6 +1086,8 @@ struct apple_atcphy {
 	bool usb3_port_off;
 	struct delayed_work usb3_port_work;
 	unsigned int usb3_port_retries;
+	struct delayed_work pipe_retry_work;
+	unsigned int pipe_retries;
 	struct work_struct sleep_finish_work;
 	struct completion sleep_finish_done;
 	bool sleep_finish_kept;
@@ -5699,6 +5703,7 @@ static int atcphy_usb3_route(struct apple_atcphy *atcphy, bool host)
 }
 
 static int atcphy_mux_switch(struct apple_atcphy *atcphy, enum atcphy_mode target_mode);
+static void atcphy_pipe_retry_queue(struct apple_atcphy *atcphy);
 
 static int atcphy_usb3_set_mode(struct phy *phy, enum phy_mode mode, int submode)
 {
@@ -5851,12 +5856,17 @@ static int atcphy_usb3_set_mode(struct phy *phy, enum phy_mode mode, int submode
 	 * the PIPE parked if that works: the Type-C mux update that restores
 	 * the lanes or retries the handoff routes the PIPE, with the
 	 * SuperSpeed port off. On a fixed-USB3 port the controller's next
-	 * power-on of this PHY tries again.
+	 * power-on of this PHY tries again. Where a mux update takes the
+	 * SuperSpeed port down around a PIPE change (see atcphy_usb3_pm_get()),
+	 * a handoff that is all that is owed is retried once the controller
+	 * runs, see atcphy_pipe_retry_work().
 	 */
 	if (atcphy_park_pipehandler(atcphy, false))
 		dev_warn(atcphy->dev, "Host starts with its PIPE not parked\n");
 	else
 		dev_dbg(atcphy->dev, "Host starts without USB3: %d\n", ret);
+	if (atcphy->fixed_usb2 && atcphy->hw->has_t8140_dp && !atcphy->mode_dirty)
+		atcphy_pipe_retry_queue(atcphy);
 	return 0;
 }
 
@@ -5996,8 +6006,11 @@ static int atcphy_dpphy_set_mode(struct phy *phy, enum phy_mode mode, int submod
 
 	if (atcphy->hw->gen == ATCPHY_GENERATION_T8132)
 		return atcphy_dpphy_set_mode_t8132(atcphy, mode);
-	/* Nothing to do here since the setup already happened in mux_set */
-	if (mode == PHY_MODE_DP && submode == 0)
+	/*
+	 * The submode is the DCP index; on an ATC the display crossbar selects
+	 * the DCP, so any submode is fine. Setup already happened in mux_set.
+	 */
+	if (mode == PHY_MODE_DP)
 		return 0;
 	return -EINVAL;
 }
@@ -6010,8 +6023,6 @@ static int atcphy_dpphy_validate(struct phy *phy, enum phy_mode mode, int submod
 	enum atcphy_mode pending_mode;
 
 	if (mode != PHY_MODE_DP)
-		return -EINVAL;
-	if (submode != 0 && !atcphy_t8132_dp_on(atcphy))
 		return -EINVAL;
 
 	/*
@@ -7659,11 +7670,15 @@ static int atcphy_mux_set_locked(struct apple_atcphy *atcphy, enum atcphy_mode t
 }
 
 /* Whether an update to @target_mode has nothing left to do, recording the request if so */
-static bool atcphy_mux_done(struct apple_atcphy *atcphy, enum atcphy_mode target_mode)
+static bool atcphy_mux_done(struct apple_atcphy *atcphy, enum atcphy_mode target_mode,
+			    bool retry)
 {
 	enum atcphy_mode eff_mode;
 
 	guard(mutex)(&atcphy->lock);
+	/* A retry yields to a Type-C update that changed the mode while it waited. */
+	if (retry && atcphy->typec_mode != target_mode)
+		return true;
 	if (!atcphy_mux_is_noop(atcphy, target_mode))
 		return false;
 	eff_mode = atcphy->usb2_device ?
@@ -7674,7 +7689,14 @@ static bool atcphy_mux_done(struct apple_atcphy *atcphy, enum atcphy_mode target
 	return true;
 }
 
-static int atcphy_mux_update_to(struct apple_atcphy *atcphy, enum atcphy_mode target_mode)
+/*
+ * Apply @target_mode. A @retry applies again the mode the mux last asked for, on the PHY's own
+ * account rather than for a Type-C event: it yields to a Type-C update that changed the mode
+ * before it started or while it waited for the SuperSpeed root hub, instead of switching the
+ * lanes back to a mode the mux no longer asks for.
+ */
+static int __atcphy_mux_update_to(struct apple_atcphy *atcphy, enum atcphy_mode target_mode,
+				  bool retry)
 {
 	struct atcphy_usb3_pm pm = {};
 	bool in_mode, port_on, usb_err = true;
@@ -7687,6 +7709,8 @@ static int atcphy_mux_update_to(struct apple_atcphy *atcphy, enum atcphy_mode ta
 					       atcphy_mux_check(atcphy, target_mode)) ?
 			eff_mode : target_mode;
 
+		if (retry && atcphy->typec_mode != target_mode)
+			return 0;
 		if (atcphy->cio_sleep.prepared)
 			return atcphy_mux_is_noop(atcphy, target_mode) ? 0 : -EBUSY;
 		if ((eff_mode != atcphy->mode || atcphy->mode_dirty) && !atcphy->t8132_failed &&
@@ -7763,7 +7787,7 @@ static int atcphy_mux_update_to(struct apple_atcphy *atcphy, enum atcphy_mode ta
 	 * Another update holds the root hub for the whole of its change. One that finished
 	 * while this one waited may have left nothing to do: don't cycle the port again.
 	 */
-	if (atcphy_mux_done(atcphy, target_mode))
+	if (atcphy_mux_done(atcphy, target_mode, retry))
 		goto put;
 
 	/*
@@ -7817,9 +7841,71 @@ out:
 	return ret;
 }
 
+static int atcphy_mux_update_to(struct apple_atcphy *atcphy, enum atcphy_mode target_mode)
+{
+	return __atcphy_mux_update_to(atcphy, target_mode, false);
+}
+
 static int atcphy_mux_update(struct apple_atcphy *atcphy, const struct typec_mux_state *state)
 {
 	return atcphy_mux_update_to(atcphy, atcphy_typec_target_mode(atcphy, state));
+}
+
+/*
+ * xHCI routes the PIPE of a host behind a fixed hub from its probe, before xhci_run()
+ * starts the controller, and the halted controller doesn't acknowledge the PIPE lock. A
+ * host that starts with the mux already in USB3, after a rebind of its driver or a sleep
+ * that stopped it, so starts with the handoff owed (see atcphy_usb3_set_mode()). No
+ * Type-C event follows to retry it: the PIPE stays parked, and the next sleep stops the
+ * host for the handoff instead of keeping it in place. Retry it once the controller runs,
+ * as a mux update to the same mode does, with the SuperSpeed port off around it. The
+ * update takes the controller's device lock, which its probe holds, and needs its
+ * SuperSpeed root hub, which xHCI registers as it starts. Until then (-EAGAIN), and while
+ * the lock is still refused (-ETIMEDOUT), it is retried with the backoff of
+ * atcphy_usb3_port_retry(). A Type-C update that changes the mode meanwhile, such as a
+ * DisplayPort entry or an unplug, wins: the retry then does nothing.
+ */
+static void atcphy_pipe_retry_work(struct work_struct *work)
+{
+	struct apple_atcphy *atcphy = container_of(to_delayed_work(work), struct apple_atcphy,
+						   pipe_retry_work);
+	enum atcphy_mode mode;
+	unsigned int retry;
+	int ret;
+
+	scoped_guard(mutex, &atcphy->lock) {
+		if (!atcphy->host_active)
+			return;
+		mode = atcphy->typec_mode;
+	}
+	ret = atcphy_rpm_get(atcphy);
+	if (!ret) {
+		ret = __atcphy_mux_update_to(atcphy, mode, true);
+		atcphy_rpm_put(atcphy);
+	}
+	if (!ret) {
+		dev_dbg(atcphy->dev, "PIPE handoff owed since the host start done: mode %d\n",
+			mode);
+		return;
+	}
+	scoped_guard(mutex, &atcphy->lock) {
+		if ((ret != -EAGAIN && ret != -ETIMEDOUT) || !atcphy->pipe_retries) {
+			dev_warn(atcphy->dev,
+				 "PIPE handoff owed since the host start not done: %d\n", ret);
+			return;
+		}
+		retry = ATCPHY_USB3_PORT_RETRIES - atcphy->pipe_retries--;
+	}
+	mod_delayed_work(system_freezable_wq, &atcphy->pipe_retry_work,
+			 atcphy_usb3_port_retry_delay(retry));
+}
+
+static void atcphy_pipe_retry_queue(struct apple_atcphy *atcphy)
+{
+	lockdep_assert_held(&atcphy->lock);
+	atcphy->pipe_retries = ATCPHY_USB3_PORT_RETRIES - 1;
+	mod_delayed_work(system_freezable_wq, &atcphy->pipe_retry_work,
+			 atcphy_usb3_port_retry_delay(0));
 }
 
 static void atcphy_cio_dp_usb3_apply_common(struct apple_atcphy *atcphy)
@@ -9470,6 +9556,9 @@ static int atcphy_probe(struct platform_device *pdev)
 	ret = devm_delayed_work_autocancel(dev, &atcphy->usb3_port_work, atcphy_usb3_port_work);
 	if (ret)
 		return ret;
+	ret = devm_delayed_work_autocancel(dev, &atcphy->pipe_retry_work, atcphy_pipe_retry_work);
+	if (ret)
+		return ret;
 	init_completion(&atcphy->sleep_finish_done);
 	complete(&atcphy->sleep_finish_done);
 	ret = devm_work_autocancel(dev, &atcphy->sleep_finish_work, atcphy_sleep_finish_work);
@@ -9975,7 +10064,9 @@ static struct apple_atcphy *atcphy_from_usb2_phy(struct phy *phy)
 /*
  * After a sleep in place the PHY goes back to what the mux last asked for. The wake set the
  * block up in its mode again and the controller's core routed the PIPE, so a mux update is
- * left only if the mux changed during the sleep or that setup failed.
+ * left only if the mux changed during the sleep or that setup failed. That update is a
+ * retry: it may wait for the SuperSpeed root hub behind a Type-C update, and yields to one
+ * that changed the mode meanwhile, such as a DisplayPort entry or an unplug.
  */
 static void atcphy_sleep_ss_up(struct apple_atcphy *atcphy)
 {
@@ -9999,7 +10090,7 @@ static void atcphy_sleep_ss_up(struct apple_atcphy *atcphy)
 		}
 	}
 	if (update) {
-		ret = atcphy_mux_update_to(atcphy, mode);
+		ret = __atcphy_mux_update_to(atcphy, mode, true);
 		/* Nothing else applies the mode again before the next Type-C event. */
 		if (ret)
 			dev_warn(atcphy->dev, "mode %d not applied again after the sleep: %d\n",
@@ -10387,6 +10478,27 @@ static int atcphy_suspend(struct device *dev)
 	if (atcphy->cio_sleep.prepared) {
 		atcphy->t8132_suspended = true;
 		return 0;
+	}
+	/*
+	 * A deep sleep powers the domain off. If DWC3 stayed stopped across a
+	 * back-to-back suspend (or never started on a DP-only cable), its
+	 * usb3 power_off path did not run to release a mux-owned common epoch
+	 * re-established after the preceding resume. Tear down that idle
+	 * non-CIO common epoch here: DWC3 is already stopped (dwc3_running is
+	 * false and PIPE is parked at DUMMY), and any DisplayPort consumer
+	 * (apple-dcp, linked via its dp-phy DT supplier) has already suspended
+	 * ahead of this PHY in DPM order.
+	 */
+	if (atcphy->t8132_common_owned &&
+	    pm_suspend_target_state == PM_SUSPEND_MEM &&
+	    !atcphy->t8132_failed && !atcphy->dwc3_running &&
+	    !atcphy->cio_powered && !atcphy_mode_is_cio(atcphy->mode) &&
+	    !atcphy->pipe_pending &&
+	    atcphy->pipe_state == ATCPHY_PIPEHANDLER_STATE_DUMMY) {
+		int ret = atcphy_configure(atcphy, APPLE_ATCPHY_MODE_OFF);
+
+		if (ret)
+			return ret;
 	}
 	/*
 	 * An active one survives suspend-to-idle while DWC3 runs on it, as a

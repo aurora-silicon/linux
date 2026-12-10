@@ -130,6 +130,9 @@ def callers():
         assert 'DeferredBatch::reclaim()?' in body and 'DeferredBatch::publication()' not in body, signature
         assert 'self.lower_window_short(' in body and 'if pools {' in body, signature
         assert 'self.shared.channels.notify()' in body, signature
+        assert 'self.shared.queue_events()' in body, signature
+    render_reclaim = item(submit, '    fn reclaim_render_capacity(')
+    assert 'Ok(freed)' in render_reclaim and 'published != 0\n' not in render_reclaim, render_reclaim
     assert 'self.render.len() < self.render.capacity()' in item(runtime, '    pub(super) fn render_backing_room('), 'room rule'
     assert 'self.vacated.len() < self.vacated.capacity()' in item(runtime, '    pub(super) fn vacated_room('), 'vacated room rule'
     short = item(runtime, '    fn lower_window_short(')
@@ -348,6 +351,166 @@ fn main() {
 '''
 
 
+def render_reclaim_fixture():
+    submit = (ROOT / 'runtime/render/submit.rs').read_text()
+    reclaim_fn = item(submit, '    fn reclaim_render_capacity(')
+    return r'''
+#![allow(dead_code, unused_imports, unused_variables, unused_mut)]
+use std::sync::{Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}};
+type Result<T=()> = std::result::Result<T, i32>;
+const ENODEV: i32 = -19;
+const ENOMEM: i32 = -12;
+const EAGAIN: i32 = -11;
+mod g17 {
+    pub const MSG_CONTROL_NOTIFY: u32 = 1;
+    pub mod recovery {
+        pub struct Memory;
+        impl Memory {
+            pub fn recovery_state(_init: &()) -> crate::Result<u32> { Ok(0) }
+        }
+    }
+    pub mod runtime {
+        pub fn now_ns() -> u64 { 1 }
+    }
+}
+use g17::runtime::now_ns;
+fn fence(_: Ordering) {}
+static RECLAIM_ENOMEM: AtomicBool = AtomicBool::new(false);
+// A vacated pool given back to an unclaimed owner frees its backing.
+struct Vacated;
+impl Vacated { fn frees_backing(&self) -> bool { true } }
+struct DeferredBatch {
+    render: Vec<u32>,
+    vacated: Vec<Vacated>,
+    bindings: Vec<u32>,
+    finished: bool,
+}
+impl DeferredBatch {
+    fn reclaim() -> Result<Self> {
+        if RECLAIM_ENOMEM.load(Ordering::Acquire) { return Err(ENOMEM); }
+        Ok(Self { render: Vec::new(), vacated: Vec::new(), bindings: Vec::new(), finished: false })
+    }
+    fn finish(mut self) { self.finished = true; }
+}
+struct Recovery;
+impl Recovery { fn pending(&self) -> bool { false } }
+struct Primary { notifies: AtomicUsize }
+impl Primary { fn notify(&self, _: u32) -> Result { self.notifies.fetch_add(1, Ordering::SeqCst); Ok(()) } }
+struct Queues {
+    observe_frees: bool,
+    publish_count: usize,
+    vacate_eagain: bool,
+}
+impl Queues {
+    fn observe_pool_releases(&mut self, _init: &(), deferred: &mut DeferredBatch) -> Result<usize> {
+        if self.observe_frees { deferred.vacated.push(Vacated); Ok(1) } else { Ok(0) }
+    }
+    fn reclaim_idle_render_pools(&mut self, _init: &(), _deferred: &mut DeferredBatch) -> Result { Ok(()) }
+    fn vacate_idle_pools(&mut self, _init: &(), _cap: usize, _now: u64, _expiry: u64) -> Result<(usize, usize)> {
+        if self.vacate_eagain { return Err(EAGAIN); }
+        Ok((self.publish_count, 0))
+    }
+}
+struct Firmware {
+    init: (),
+    recovery: Recovery,
+    queues: Queues,
+    primary: Primary,
+    backpressured: bool,
+}
+impl Firmware { fn render_control_backpressured(&self) -> bool { self.backpressured } }
+struct Lease;
+impl Lease { fn is_current(&self) -> bool { true } }
+struct Preparations;
+impl Preparations { fn try_enter(&self) -> Result<Lease> { Ok(Lease) } }
+struct Channels { notifies: AtomicUsize }
+impl Channels { fn notify(&self) { self.notifies.fetch_add(1, Ordering::SeqCst); } }
+struct StateLock {
+    inner: Mutex<Option<Box<Firmware>>>,
+    locks: AtomicUsize,
+}
+impl StateLock {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Box<Firmware>>> {
+        self.locks.fetch_add(1, Ordering::SeqCst);
+        self.inner.lock().unwrap()
+    }
+}
+struct Shared {
+    preparations: Preparations,
+    state: StateLock,
+    crashed: AtomicBool,
+    channels: Channels,
+    renders: Channels,
+    events_queued: AtomicUsize,
+}
+impl Shared {
+    fn queue_events(&self) { self.events_queued.fetch_add(1, Ordering::SeqCst); }
+}
+struct Backend { shared: Shared, short: bool }
+impl Backend {
+    fn render_lower_span(&self) -> u64 { 46 * 1024 * 1024 }
+    fn lower_window_short(&self, _span: u64) -> bool { self.short }
+''' + reclaim_fn.replace('crate::g17::', 'g17::').replace('super::super::', '') + r'''
+}
+fn make_backend(queues: Queues, short: bool) -> Backend {
+    Backend {
+        shared: Shared {
+            preparations: Preparations,
+            state: StateLock {
+                inner: Mutex::new(Some(Box::new(Firmware {
+                    init: (),
+                    recovery: Recovery,
+                    queues,
+                    primary: Primary { notifies: AtomicUsize::new(0) },
+                    backpressured: false,
+                }))),
+                locks: AtomicUsize::new(0),
+            },
+            crashed: AtomicBool::new(false),
+            channels: Channels { notifies: AtomicUsize::new(0) },
+            renders: Channels { notifies: AtomicUsize::new(0) },
+            events_queued: AtomicUsize::new(0),
+        },
+        short,
+    }
+}
+fn main() {
+    // 1. Publishing a firmware release without freeing backing must return Ok(false)
+    //    and queue the event worker (not spin caller or notify channels).
+    RECLAIM_ENOMEM.store(false, Ordering::Release);
+    let b = make_backend(Queues { observe_frees: false, publish_count: 1, vacate_eagain: false }, true);
+    let freed = b.reclaim_render_capacity().unwrap();
+    assert!(!freed, "publish-only reclaim must return Ok(false) so caller waits for consumption");
+    assert_eq!(b.shared.events_queued.load(Ordering::SeqCst), 1, "publish-only reclaim must wake event worker");
+    assert_eq!(b.shared.channels.notifies.load(Ordering::SeqCst), 0, "publish-only reclaim must not notify channels");
+    assert_eq!(b.shared.renders.notifies.load(Ordering::SeqCst), 0, "publish-only reclaim must not notify renders");
+
+    // 2. Observing consumed backing returns Ok(true) and notifies channels.
+    let b = make_backend(Queues { observe_frees: true, publish_count: 0, vacate_eagain: false }, true);
+    let freed = b.reclaim_render_capacity().unwrap();
+    assert!(freed, "freed backing must return Ok(true)");
+    assert_eq!(b.shared.channels.notifies.load(Ordering::SeqCst), 1, "freed backing must notify channels");
+    assert_eq!(b.shared.renders.notifies.load(Ordering::SeqCst), 1, "freed backing must notify renders");
+    assert_eq!(b.shared.events_queued.load(Ordering::SeqCst), 0, "no firmware publish means no extra event queue");
+
+    // 3. EAGAIN after observing freed backing still reports freed=true.
+    let b = make_backend(Queues { observe_frees: true, publish_count: 0, vacate_eagain: true }, true);
+    let freed = b.reclaim_render_capacity().unwrap();
+    assert!(freed, "EAGAIN after freeing backing must still report Ok(true)");
+    assert_eq!(b.shared.channels.notifies.load(Ordering::SeqCst), 1, "EAGAIN after freeing must still notify channels");
+    assert_eq!(b.shared.renders.notifies.load(Ordering::SeqCst), 1, "EAGAIN after freeing must still notify renders");
+
+    // 4. ENOMEM in DeferredBatch::reclaim() exits cleanly without taking state.lock().
+    RECLAIM_ENOMEM.store(true, Ordering::Release);
+    let b = make_backend(Queues { observe_frees: false, publish_count: 0, vacate_eagain: false }, true);
+    assert_eq!(b.reclaim_render_capacity(), Err(ENOMEM), "batch ENOMEM must propagate");
+    assert_eq!(b.shared.state.locks.load(Ordering::SeqCst), 0, "batch ENOMEM must never lock device state");
+    RECLAIM_ENOMEM.store(false, Ordering::Release);
+    println!("PASS reclaim_render_capacity wakes event worker on publish, returns Ok(freed), and never locks on batch ENOMEM");
+}
+'''
+
+
 def main():
     callers()
     source = fixture()
@@ -368,6 +531,19 @@ def main():
                       'let _ = self.reclaim_capacity(admission, reclaim_backing, min_span)?;'),
          'must retry immediately when reclaim freed backing'),
     ]
+    render_reclaim = render_reclaim_fixture()
+    render_reclaim_mutations = [
+        ('render-reclaim-fixed', render_reclaim, None),
+        ('render-reclaim-return-published',
+         render_reclaim.replace('Ok(_) => Ok(freed),', 'Ok(published) => Ok(published || freed),'),
+         'publish-only reclaim must return Ok(false)'),
+        ('render-reclaim-no-queue-events',
+         render_reclaim.replace('self.shared.queue_events();', ''),
+         'publish-only reclaim must wake event worker'),
+        ('render-reclaim-eagain-drops-freed',
+         render_reclaim.replace('Err(error) if error == EAGAIN => Ok(freed),', 'Err(error) if error == EAGAIN => Ok(false),'),
+         'EAGAIN after freeing backing must still report Ok(true)'),
+    ]
     with tempfile.TemporaryDirectory(prefix='g17-shared-pools-') as tmp:
         for name, code in mutations:
             path = Path(tmp) / (name + '.rs')
@@ -381,9 +557,10 @@ def main():
             else:
                 assert result.returncode != 0 and 'must retain pool backing' in result.stderr, result.stderr
                 print('PASS negative control:', name)
-        for name, code, expected_err in flow_mutations:
+        for name, code, expected_err in flow_mutations + render_reclaim_mutations:
             if expected_err is not None:
-                assert code != flow, f'mutation {name} had no effect'
+                base = flow if name in ('reclaim-zero-vacated', 'hardcoded-44-block-span', 'sleep-after-reclaim') else render_reclaim
+                assert code != base, f'mutation {name} had no effect'
             path = Path(tmp) / (name + '.rs')
             binary = path.with_suffix('')
             path.write_text(code)

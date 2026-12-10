@@ -45,6 +45,7 @@
 #include "dcp-hdcp-tx.h"
 #include "dcp-hdcp-wire.h"
 #include "dcp-internal.h"
+#include "iomfb_iboot.h"
 
 
 /*
@@ -78,8 +79,18 @@ struct dcp_hdcp {
 	struct apple_epic_service *relay;
 	struct apple_epic_service *iface[DCP_HDCP_IFACES];
 	struct apple_epic_service *session;
-	/* Sessions DCP announced for HDCP 1.x: declined, this is HDCP 2.2 only. */
-	struct apple_epic_service *hdcp1[DCP_HDCP_IFACES];
+	/* Latest announced session per protocol version; a successor retires the old slot. */
+	struct apple_epic_service *hdcp1;
+	u32 hdcp1_channel;
+	struct apple_epic_service *hdcp2;
+	u32 hdcp2_channel;
+	/*
+	 * The classless compact session announced just before hdcp2 in the same
+	 * DCP poweron: another protocol version's, which the firmware closes
+	 * before it powers down. Kept to answer that, never authenticated.
+	 */
+	struct apple_epic_service *hdcp2_sibling;
+	u32 hdcp2_sibling_channel;
 	unsigned long ev_bits;
 	/* The device service was asked for a session (query) and not yet told it ended. */
 	bool dev_begun;
@@ -224,9 +235,8 @@ static void dcp_hdcp_report(void *ctx, enum dcp_hdcp_progress_code code,
 	msg.call.data_len = cpu_to_le32(sizeof(msg.report));
 	msg.call.magic = cpu_to_le32(EPIC_SERVICE_CALL_MAGIC);
 	dcp_hdcp_report_encode(&msg.report, code, active, repeater, encrypted);
-	ret = afk_send_epic(service->ep, service->channel, 0, EPIC_TYPE_NOTIFY,
-			    EPIC_CAT_REPORT, EPIC_SUBTYPE_STD_SERVICE, &msg,
-			    sizeof(msg));
+	ret = afk_service_report(service, EPIC_SUBTYPE_STD_SERVICE, &msg,
+				 sizeof(msg));
 	if (ret)
 		dev_dbg(h->dcp->dev, "HDCP: progress %#x not reported: %d\n",
 			code, ret);
@@ -252,14 +262,25 @@ static int dcp_hdcp_wait(void *ctx, enum dcp_hdcp_auth_op op, unsigned int ms)
 	return got ? 0 : -ETIMEDOUT;
 }
 
+static struct drm_connector *dcp_hdcp_drm_connector(struct dcp_hdcp *h)
+{
+	struct apple_connector *connector = READ_ONCE(h->dcp->connector);
+	struct dcp_iboot *ib;
+
+	if (connector)
+		return &connector->base;
+	ib = READ_ONCE(h->dcp->iboot);
+	return ib ? &ib->connector : NULL;
+}
+
 static int dcp_hdcp_revoked(void *ctx, u8 *ids, unsigned int count)
 {
 	struct dcp_hdcp *h = ctx;
-	struct apple_connector *connector = READ_ONCE(h->dcp->connector);
+	struct drm_connector *conn = dcp_hdcp_drm_connector(h);
 
-	if (!connector)
+	if (!conn)
 		return -ENODEV;
-	return drm_hdcp_check_ksvs_revoked(connector->base.dev, ids, count);
+	return drm_hdcp_check_ksvs_revoked(conn->dev, ids, count);
 }
 
 static void dcp_hdcp_sleep(void *ctx, unsigned int ms)
@@ -371,10 +392,18 @@ static const struct dcp_hdcp_tx_ops dcp_hdcp_tx_ops = {
 static void dcp_hdcp_want(struct dcp_hdcp *h, bool *want, u8 *type)
 {
 	struct apple_connector *connector = READ_ONCE(h->dcp->connector);
+	struct dcp_iboot *ib;
 
-	*want = connector && READ_ONCE(connector->hdcp_attached) &&
-		READ_ONCE(connector->hdcp_want);
-	*type = connector ? READ_ONCE(connector->hdcp_type) : 0;
+	if (connector) {
+		*want = READ_ONCE(connector->hdcp_attached) &&
+			READ_ONCE(connector->hdcp_want);
+		*type = READ_ONCE(connector->hdcp_type);
+		return;
+	}
+	ib = READ_ONCE(h->dcp->iboot);
+	*want = ib && READ_ONCE(ib->hdcp_attached) &&
+		READ_ONCE(ib->hdcp_want);
+	*type = ib ? READ_ONCE(ib->hdcp_type) : 0;
 }
 
 static void dcp_hdcp_apply(struct dcp_hdcp *h, enum dcp_hdcp_action action)
@@ -417,23 +446,28 @@ static void dcp_hdcp_sync(struct dcp_hdcp *h)
 static void dcp_hdcp_prop_work(struct work_struct *work)
 {
 	struct dcp_hdcp *h = container_of(work, struct dcp_hdcp, prop_work);
-	struct apple_connector *connector = READ_ONCE(h->dcp->connector);
+	struct drm_connector *conn = dcp_hdcp_drm_connector(h);
 	struct drm_device *drm;
+	bool want;
+	u8 type;
 	u64 value;
 
-	if (!connector || !READ_ONCE(connector->hdcp_attached))
+	if (!conn)
+		return;
+	dcp_hdcp_want(h, &want, &type);
+	if (!want)
 		return;
 	mutex_lock(&h->lock);
 	value = dcp_hdcp_property(&h->link);
 	mutex_unlock(&h->lock);
 	/* UNDESIRED is userspace's to set, never the driver's. */
-	if (value == DRM_MODE_CONTENT_PROTECTION_UNDESIRED ||
-	    !READ_ONCE(connector->hdcp_want))
+	if (value == DRM_MODE_CONTENT_PROTECTION_UNDESIRED)
 		return;
-	drm = connector->base.dev;
+	drm = conn->dev;
 	drm_modeset_lock(&drm->mode_config.connection_mutex, NULL);
-	if (READ_ONCE(connector->hdcp_want))
-		drm_hdcp_update_content_protection(&connector->base, value);
+	dcp_hdcp_want(h, &want, &type);
+	if (want)
+		drm_hdcp_update_content_protection(conn, value);
 	drm_modeset_unlock(&drm->mode_config.connection_mutex);
 }
 
@@ -640,41 +674,123 @@ static void dcp_hdcp_queue(struct dcp_hdcp *h, struct apple_epic_service *servic
 static bool dcp_hdcp_is_hdcp1(struct dcp_hdcp *h, struct apple_epic_service *service)
 {
 	unsigned long flags;
-	bool ret = false;
-	int i;
+	bool ret;
 
 	spin_lock_irqsave(&h->svc_lock, flags);
-	for (i = 0; i < DCP_HDCP_IFACES; i++)
-		ret |= h->hdcp1[i] == service;
+	ret = h->hdcp1 == service;
 	spin_unlock_irqrestore(&h->svc_lock, flags);
 	return ret;
 }
 
 /*
- * DCP announces one session per protocol version; the provider class says
- * which, where the announcement carries one. A session without a class is
- * taken for HDCP 2.2: the receiver registers it reads decide.
+ * Whether @service is a session this driver doesn't authenticate on: one DCP
+ * announced as HDCP 1.x, or the classless sibling kept only to be closed.
+ */
+static bool dcp_hdcp_declines(struct dcp_hdcp *h, struct apple_epic_service *service)
+{
+	unsigned long flags;
+	bool ret;
+
+	spin_lock_irqsave(&h->svc_lock, flags);
+	ret = h->hdcp1 == service || h->hdcp2_sibling == service;
+	spin_unlock_irqrestore(&h->svc_lock, flags);
+	return ret;
+}
+
+/*
+ * Drop an active session from the link policy and advance the generation so a
+ * late authentication result cannot match a renewal, then tear down encryption
+ * and republish the Content Protection property.
+ */
+static void dcp_hdcp_session_drop(struct dcp_hdcp *h)
+{
+	enum dcp_hdcp_action action;
+
+	mutex_lock(&h->lock);
+	action = dcp_hdcp_closed(&h->link, h->session_gen, jiffies);
+	h->gen++;
+	mutex_unlock(&h->lock);
+	wake_up_all(&h->ev_wq);
+	dcp_hdcp_apply(h, action == DCP_HDCP_NONE ? DCP_HDCP_TEARDOWN : action);
+}
+
+/*
+ * DCP announces one session per protocol version on each link-up without
+ * always tearing down the previous channels on classic AFK endpoints. Track
+ * the latest session for HDCP 1.x and HDCP 2.2 separately so each new
+ * announcement retires its predecessor and returns the AFK slot to the pool.
+ * A session without a class is taken for HDCP 2.2: the receiver registers it
+ * reads decide. A compact announcement names no version, so the latest two
+ * of one poweron are kept (see hdcp2_sibling).
  */
 static void dcp_hdcp_session_init(struct apple_epic_service *service,
 				  const char *name, const char *class, s64 unit)
 {
 	struct dcp_hdcp *h = dcp_hdcp_of(service);
+	struct apple_epic_service *old = NULL, *old_sibling = NULL;
+	bool hdcp1, was_active = false;
 	unsigned long flags;
-	int i;
+	u32 old_channel = 0, old_sibling_channel = 0;
 
-	if (!h || !class || !strstr(class, "HDCP1"))
+	if (!h)
 		return;
+	hdcp1 = class && strstr(class, "HDCP1");
 	spin_lock_irqsave(&h->svc_lock, flags);
-	for (i = 0; i < DCP_HDCP_IFACES; i++) {
-		if (h->hdcp1[i] == service)
-			break;
-		if (!h->hdcp1[i]) {
-			h->hdcp1[i] = service;
-			break;
+	if (hdcp1) {
+		if (h->hdcp2 == service)
+			h->hdcp2 = NULL;
+		if (h->hdcp1 && h->hdcp1 != service) {
+			old = h->hdcp1;
+			old_channel = h->hdcp1_channel;
 		}
+		h->hdcp1 = service;
+		h->hdcp1_channel = service->channel;
+	} else {
+		if (h->hdcp1 == service)
+			h->hdcp1 = NULL;
+		if (h->hdcp2_sibling == service)
+			h->hdcp2_sibling = NULL;
+		/*
+		 * A compact announcement names no protocol version, so the two
+		 * sessions DCP announces together on one link-up (one per
+		 * version) both land here. The earlier one is kept as the
+		 * sibling: DCP sends it AUTH_CLOSE before it powers the pipe
+		 * down, and a retired channel can't answer that, which stalls
+		 * the power-off (setPowerState(0) times out on a T6040
+		 * external DCP at suspend). Only the latest two stay.
+		 */
+		if (h->hdcp2 && h->hdcp2 != service &&
+		    !(class && strstr(class, "HDCP2")) &&
+		    h->hdcp2->ep == service->ep &&
+		    READ_ONCE(h->hdcp2->power_gen) == READ_ONCE(service->power_gen)) {
+			old_sibling = h->hdcp2_sibling;
+			old_sibling_channel = h->hdcp2_sibling_channel;
+			h->hdcp2_sibling = h->hdcp2;
+			h->hdcp2_sibling_channel = h->hdcp2_channel;
+		} else if (h->hdcp2 && h->hdcp2 != service) {
+			old = h->hdcp2;
+			old_channel = h->hdcp2_channel;
+			old_sibling = h->hdcp2_sibling;
+			old_sibling_channel = h->hdcp2_sibling_channel;
+			h->hdcp2_sibling = NULL;
+		}
+		if (h->session && (h->session == old || h->session == old_sibling)) {
+			h->closed = true;
+			h->session = NULL;
+			was_active = true;
+		}
+		h->hdcp2 = service;
+		h->hdcp2_channel = service->channel;
 	}
 	spin_unlock_irqrestore(&h->svc_lock, flags);
-	dev_dbg(h->dcp->dev, "HDCP: HDCP 1.x session announced, declined\n");
+	if (was_active)
+		dcp_hdcp_session_drop(h);
+	if (old)
+		afk_service_retire_channel(old, old_channel);
+	if (old_sibling && old_sibling != old)
+		afk_service_retire_channel(old_sibling, old_sibling_channel);
+	if (hdcp1)
+		dev_dbg(h->dcp->dev, "HDCP: HDCP 1.x session announced, declined\n");
 }
 
 static int dcp_hdcp_session_call(struct apple_epic_service *service, u16 group,
@@ -689,7 +805,7 @@ static int dcp_hdcp_session_call(struct apple_epic_service *service, u16 group,
 	if (h && !group && command == DCP_HDCP_AUTH_OPEN) {
 		mutex_lock(&h->lock);
 		dcp_hdcp_sync_locked(h);
-		accept = !dcp_hdcp_is_hdcp1(h, service) &&
+		accept = !dcp_hdcp_declines(h, service) &&
 			 dcp_hdcp_open(&h->link, h->gen, jiffies);
 		if (accept)
 			h->session_gen = h->gen;
@@ -747,24 +863,24 @@ static void dcp_hdcp_session_teardown(struct apple_epic_service *service)
 	struct dcp_hdcp *h = dcp_hdcp_of(service);
 	unsigned long flags;
 	bool ours;
-	int i;
 
 	if (!h)
 		return;
 	spin_lock_irqsave(&h->svc_lock, flags);
-	for (i = 0; i < DCP_HDCP_IFACES; i++)
-		if (h->hdcp1[i] == service)
-			h->hdcp1[i] = NULL;
+	if (h->hdcp1 == service)
+		h->hdcp1 = NULL;
+	if (h->hdcp2 == service)
+		h->hdcp2 = NULL;
+	if (h->hdcp2_sibling == service)
+		h->hdcp2_sibling = NULL;
 	ours = h->session == service;
 	if (ours) {
 		h->closed = true;
 		h->session = NULL;
 	}
 	spin_unlock_irqrestore(&h->svc_lock, flags);
-	if (ours) {
-		wake_up_all(&h->ev_wq);
-		dcp_hdcp_apply(h, DCP_HDCP_TEARDOWN);
-	}
+	if (ours)
+		dcp_hdcp_session_drop(h);
 }
 
 static void dcp_hdcp_relay_work(struct work_struct *work)
@@ -860,6 +976,7 @@ static void dcp_hdcp_other_init(struct apple_epic_service *service,
 	.name = "dcpdp-device-epic",					\
 	.compact_full = "dcpdp-device-epic:0",				\
 	.singleton = true,						\
+	.reusable = true,						\
 	.init = dcp_hdcp_relay_init,					\
 	.teardown = dcp_hdcp_relay_teardown,				\
 }
@@ -868,6 +985,7 @@ static const struct apple_epic_service_ops dcp_hdcp_service_ops[] = {
 	DCP_HDCP_RELAY_OPS,
 	{
 		.name = "dcpdptx-hdcp-interface",
+		.reusable = true,
 		.init = dcp_hdcp_iface_init,
 		.teardown = dcp_hdcp_iface_teardown,
 	},
@@ -877,8 +995,10 @@ static const struct apple_epic_service_ops dcp_hdcp_service_ops[] = {
 		/*
 		 * Not a singleton: DCP announces one session per protocol
 		 * version and closes each before it powers down, so every
-		 * one needs its handler to answer.
+		 * one needs its handler to answer. Each protocol version
+		 * retires its own predecessor in dcp_hdcp_session_init().
 		 */
+		.reusable = true,
 		.init = dcp_hdcp_session_init,
 		.call_v2 = dcp_hdcp_session_call,
 		.teardown = dcp_hdcp_session_teardown,
@@ -887,6 +1007,11 @@ static const struct apple_epic_service_ops dcp_hdcp_service_ops[] = {
 };
 
 /* The DP device endpoint when this file starts it: the sink's services. */
+static const struct apple_epic_service_ops dcp_hdcp_other_ops = {
+	.name = "*",
+	.init = dcp_hdcp_other_init,
+};
+
 static const struct apple_epic_service_ops dcp_hdcp_dpdev_ops[] = {
 	DCP_HDCP_RELAY_OPS,
 	{ .name = "*", .init = dcp_hdcp_other_init },
@@ -902,6 +1027,14 @@ dcp_hdcp_match_service(struct apple_dcp_afkep *ep, const char *service_name,
 
 	if (!ep || !READ_ONCE(ep->dcp->hdcp) || !service_name)
 		return NULL;
+	if (ep->dcp->hw.afk_announced_names) {
+		const char *colon = strchr(service_name, ':');
+
+		if (colon) {
+			cut = cut || strlen(service_name) >= AFK_COMPACT_NAME_LEN - 1;
+			service_name = colon + 1;
+		}
+	}
 	for (ops = dcp_hdcp_service_ops; ops->name[0]; ops++) {
 		len = strlen(ops->name);
 		if (!strncmp(ops->name, service_name, len) &&
@@ -935,6 +1068,8 @@ static struct apple_dcp_afkep *dcp_hdcp_start_one(struct apple_dcp *dcp, u8 endp
 		return NULL;
 	}
 	ep->debugfs_entry = dcp->ep_debugfs[endpoint - 0x20];
+	if (dcp->hw.afk_announced_names && endpoint == DPDEV_ENDPOINT)
+		ep->unmatched_ops = &dcp_hdcp_other_ops;
 	/* Routed before the start: afk_start() waits for the firmware's answer. */
 	WRITE_ONCE(*slot, ep);
 	ret = afk_start(ep);
@@ -993,6 +1128,8 @@ void dcp_hdcp_link_changed(struct apple_dcp *dcp)
 
 static bool dcp_hdcp_channel(struct apple_dcp *dcp, u32 *channel)
 {
+	if (!dcp || !dcp->dev || !dcp->dev->of_node)
+		return false;
 	return !of_property_read_u32_index(dcp->dev->of_node,
 					   "apple,hdcp-channels", 0, channel);
 }
@@ -1113,14 +1250,34 @@ int dcp_hdcp_attach_connector(struct apple_connector *connector,
 	return 0;
 }
 
-void dcp_hdcp_atomic_check(struct drm_connector *conn,
-			   struct drm_atomic_commit *state)
+int dcp_hdcp_attach_iboot(struct dcp_iboot *ib)
+{
+	bool channel;
+	int ret;
+
+	if (!ib || !ib->dcp || ib->hdcp_attached)
+		return 0;
+	channel = !!dcp_hdcp_init(ib->dcp);
+	if (!dcp_hdcp_attach_property(true, channel,
+				      IS_ENABLED(CONFIG_APPLE_SEP_HDCP_INTERFACE)))
+		return 0;
+	ret = drm_connector_attach_content_protection_property(&ib->connector,
+							       true);
+	if (ret)
+		return ret;
+	WRITE_ONCE(ib->hdcp_attached, true);
+	return 0;
+}
+
+static void dcp_hdcp_atomic_check_conn(struct drm_connector *conn,
+				       struct drm_atomic_commit *state,
+				       bool attached)
 {
 	struct drm_connector_state *old = drm_atomic_get_old_connector_state(state, conn);
 	struct drm_connector_state *new = drm_atomic_get_new_connector_state(state, conn);
 	struct drm_crtc_state *crtc_state;
 
-	if (!to_apple_connector(conn)->hdcp_attached || !old || !new)
+	if (!attached || !old || !new)
 		return;
 	/* A connector switched off keeps asking: DESIRED again when it is back. */
 	if (!new->crtc) {
@@ -1136,6 +1293,21 @@ void dcp_hdcp_atomic_check(struct drm_connector *conn,
 	if ((crtc_state && drm_atomic_crtc_needs_modeset(crtc_state)) ||
 	    old->hdcp_content_type != new->hdcp_content_type)
 		new->content_protection = DRM_MODE_CONTENT_PROTECTION_DESIRED;
+}
+
+void dcp_hdcp_atomic_check(struct drm_connector *conn,
+			   struct drm_atomic_commit *state)
+{
+	dcp_hdcp_atomic_check_conn(conn, state,
+				   to_apple_connector(conn)->hdcp_attached);
+}
+
+void dcp_hdcp_iboot_atomic_check(struct drm_connector *conn,
+				 struct drm_atomic_commit *state)
+{
+	struct dcp_iboot *ib = to_dcp_iboot(conn->dev);
+
+	dcp_hdcp_atomic_check_conn(conn, state, READ_ONCE(ib->hdcp_attached));
 }
 
 void dcp_hdcp_commit(struct drm_atomic_commit *state)
@@ -1157,6 +1329,27 @@ void dcp_hdcp_commit(struct drm_atomic_commit *state)
 		dcp = pdev ? platform_get_drvdata(pdev) : NULL;
 		if (dcp && READ_ONCE(dcp->hdcp))
 			dcp_hdcp_sync(dcp->hdcp);
+	}
+}
+
+void dcp_hdcp_iboot_commit(struct drm_atomic_commit *state)
+{
+	struct drm_connector_state *new;
+	struct drm_connector *conn;
+	int i;
+
+	for_each_new_connector_in_state(state, conn, new, i) {
+		struct dcp_iboot *ib = to_dcp_iboot(conn->dev);
+		struct dcp_hdcp *h;
+
+		if (!READ_ONCE(ib->hdcp_attached))
+			continue;
+		WRITE_ONCE(ib->hdcp_type, new->hdcp_content_type);
+		WRITE_ONCE(ib->hdcp_want, new->content_protection !=
+				DRM_MODE_CONTENT_PROTECTION_UNDESIRED);
+		h = ib->dcp ? READ_ONCE(ib->dcp->hdcp) : NULL;
+		if (h)
+			dcp_hdcp_sync(h);
 	}
 }
 
