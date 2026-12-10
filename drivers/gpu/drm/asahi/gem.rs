@@ -431,9 +431,11 @@ pub(crate) fn new_object(
 /// Create a user-memory object over `pages`, the caller's memory pinned by [`UserPages::pin`].
 ///
 /// `commit` is the admission of the pages' size for the creating client. The pages count as held
-/// by the GPU for the object's whole life, but are not attributed to the process again: they are
-/// already part of its memory (anonymous memory or page cache it maps). The object cannot be
-/// exported, CPU-mapped through the driver, vmapped, purged or idle-reclaimed.
+/// by the GPU and are attributed to `pages.mm` for OOM scoring for the object's whole life:
+/// long-term pinned file-backed pages remain un-evictable even when never faulted into CPU PTEs
+/// or after reclaim unmaps those PTEs (and unmapped anonymous pages outlive their VMA), so
+/// omitting OOM attribution leaves the pinner nearly invisible to `oom_badness()`. The object
+/// cannot be exported, CPU-mapped through the driver, vmapped, purged or idle-reclaimed.
 pub(crate) fn new_user_memory_object(
     dev: &AsahiDrmDevice,
     parent: &kernel::device::Device<kernel::device::Bound>,
@@ -447,6 +449,7 @@ pub(crate) fn new_user_memory_object(
         return Err(EINVAL);
     }
     let writable = pages.writable;
+    let mm = pages.mm.clone();
     // The page array is a heap allocation: moving `pages` into the object leaves it in place.
     let array = core::ptr::slice_from_raw_parts(pages.pages.as_ptr(), pages.pages.len());
     // SAFETY:
@@ -480,7 +483,7 @@ pub(crate) fn new_user_memory_object(
                 flags,
                 exportable: false,
                 kernel: false,
-                charge: memacct::Charge::user(commit, None),
+                charge: memacct::Charge::user(commit, Some(mm)),
                 user_memory: Some(pages),
             },
         )
@@ -506,6 +509,8 @@ pub(crate) struct UserPages {
     mm: ARef<Mm>,
     /// Pages counted in `pinned_vm`: all of the range, including any not pinned yet.
     counted: i64,
+    /// File-LRU pages among `pages` accounted via `si_mem_account_pinned_file_pages()`.
+    file_pinned_pages: i64,
     /// The fragment pins of a process with a smaller page size, which hold `pages` (null when
     /// `pages` are ordinary pins).
     fragments: *mut core::ffi::c_void,
@@ -517,8 +522,37 @@ unsafe impl Send for UserPages {}
 // SAFETY: Shared access only reads the array.
 unsafe impl Sync for UserPages {}
 
-/// Pages pinned per `pin_user_pages_fast()` call.
-const PIN_CHUNK: usize = 16384;
+/// Pages pinned per `pin_user_pages_fast()` call (64 MiB at 16 KiB pages, 16 MiB at 4 KiB).
+const PIN_CHUNK: usize = 4096;
+
+/// System memory reserve kept free/reclaimable below `GEM_USERPTR` pins: 1/8 of RAM, capped at
+/// 2 GiB (e.g. ~1.89 GiB on a 16 GiB laptop, 2 GiB on 32-128 GiB systems, 128 MiB in a 1 GiB VM).
+/// Keeps enough headroom for the desktop compositor, executable page cache, and kernel allocations
+/// so an oversized userptr import fails cleanly with `ENOMEM` rather than entering zram/pagecache
+/// reclaim livelock.
+fn userptr_reserve_bytes(total_ram: u64) -> u64 {
+    (total_ram / 8).min(2048 << 20)
+}
+
+/// Whether a pinned chunk pushed available memory below `reserve` by consuming
+/// new headroom (either pinning evictable file-LRU pages or faulting/swapping
+/// pages in). Pinning already-resident anonymous memory does not reduce
+/// `si_mem_available()`, so it is allowed even when available memory is already
+/// below `reserve`.
+fn userptr_chunk_exceeded_reserve(
+    avail_before: u64,
+    avail_after: u64,
+    file_pages_pinned: i64,
+    reserve: u64,
+) -> bool {
+    avail_after < reserve && (file_pages_pinned > 0 || avail_after < avail_before)
+}
+
+fn current_userptr_available_bytes() -> u64 {
+    // SAFETY: `si_mem_available()` is safe to call from sleepable ioctl context and already
+    // excludes long-term pinned file-LRU pages via `si_mem_account_pinned_file_pages()`.
+    unsafe { asahi_userptr_mem_available() }
+}
 
 impl UserPages {
     /// Pins the `size` bytes at `addr` in the calling process, for device writes as well if
@@ -526,7 +560,9 @@ impl UserPages {
     ///
     /// All of the range is pinned, long-term, or none of it. Fails with `EFAULT` when a page cannot
     /// be pinned: unmapped, a device or PFN mapping, or a writable pin of a mapping that is not
-    /// writable or whose filesystem tracks writes (`FOLL_LONGTERM` refuses those). In a process
+    /// writable or whose filesystem tracks writes (`FOLL_LONGTERM` refuses those). Fails with
+    /// `ENOMEM` before pushing available system memory below [`userptr_reserve_bytes`], so an
+    /// oversized userptr import cannot stall reclaim or invoke the global OOM killer. In a process
     /// whose page size is smaller than the native one, a native page is accepted only where the
     /// process maps all of it, in order at consecutive addresses (`EFAULT` otherwise). The pages
     /// are added to the mm's `pinned_vm`, which other long-term pinners compare with
@@ -545,6 +581,21 @@ impl UserPages {
             .mm()
             .map(|mm| ARef::from(&**mm))
             .ok_or(EFAULT)?;
+        let reserve = userptr_reserve_bytes(memacct::total_ram_bytes());
+        let mut file_vma_bytes = 0u64;
+        // SAFETY: Reads `current->mm` under `mmap_read_lock_killable`.
+        let file_ret = unsafe {
+            asahi_userptr_range_file_lru_bytes(addr as _, size as _, &mut file_vma_bytes)
+        };
+        if file_ret < 0 {
+            return Err(Error::from_errno(file_ret as i32));
+        }
+        if file_vma_bytes != 0 {
+            let avail = current_userptr_available_bytes();
+            if avail < reserve || file_vma_bytes.saturating_add(reserve) > avail {
+                return Err(ENOMEM);
+            }
+        }
         let added = i64::try_from(count).map_err(|_| ENOMEM)?;
         Self::pinned_vm(&mm).fetch_add(added, Ordering::AcqRel);
         // From here on, dropping `this` unpins what it holds and uncounts all `count` pages.
@@ -553,6 +604,7 @@ impl UserPages {
             writable,
             mm,
             counted: added,
+            file_pinned_pages: 0,
             fragments: core::ptr::null_mut(),
         };
         this.pages.reserve(count, GFP_KERNEL)?;
@@ -562,6 +614,7 @@ impl UserPages {
         }
         // SAFETY: No preconditions; it reads the current mm.
         if unsafe { asahi_user_mm_is_subpage() } {
+            let avail_before = current_userptr_available_bytes();
             // SAFETY: The array has room for `count` entries. On success the call stored `count`
             // pages, which the records it returned in `fragments` hold.
             let ret = unsafe {
@@ -578,9 +631,27 @@ impl UserPages {
             }
             // SAFETY: See above.
             unsafe { this.pages.inc_len(count) };
+            // SAFETY: `this.pages[..count]` holds valid pinned `struct page *` pointers.
+            let file_pages = unsafe {
+                asahi_count_file_lru_pages(this.pages.as_mut_ptr().cast(), count as _)
+            } as i64;
+            if file_pages != 0 {
+                // SAFETY: Paired with `-this.file_pinned_pages` in `Drop`.
+                unsafe { asahi_userptr_account_pinned_file_pages(file_pages) };
+                this.file_pinned_pages = file_pages;
+            }
+            let avail_after = current_userptr_available_bytes();
+            if userptr_chunk_exceeded_reserve(avail_before, avail_after, file_pages, reserve) {
+                return Err(ENOMEM);
+            }
             return Ok(this);
         }
         while this.pages.len() < count {
+            // SAFETY: Checks `fatal_signal_pending(current)`.
+            if unsafe { asahi_userptr_fatal_signal_pending() } {
+                return Err(EINTR);
+            }
+            let avail_before = current_userptr_available_bytes();
             let done = this.pages.len();
             let chunk = (count - done).min(PIN_CHUNK);
             // SAFETY: The array has room for `count` entries, of which `done` are in use; the
@@ -603,6 +674,19 @@ impl UserPages {
             let ret = (ret as usize).min(chunk);
             // SAFETY: The call stored `ret` valid page pointers after the first `done`.
             unsafe { this.pages.inc_len(ret) };
+            // SAFETY: `this.pages[done..done + ret]` holds valid pinned `struct page *` pointers.
+            let file_pages = unsafe {
+                asahi_count_file_lru_pages(this.pages.as_mut_ptr().add(done).cast(), ret as _)
+            } as i64;
+            if file_pages != 0 {
+                // SAFETY: Paired with `-this.file_pinned_pages` in `Drop`.
+                unsafe { asahi_userptr_account_pinned_file_pages(file_pages) };
+                this.file_pinned_pages = this.file_pinned_pages.saturating_add(file_pages);
+            }
+            let avail_after = current_userptr_available_bytes();
+            if userptr_chunk_exceeded_reserve(avail_before, avail_after, file_pages, reserve) {
+                return Err(ENOMEM);
+            }
         }
         Ok(this)
     }
@@ -634,6 +718,10 @@ impl Drop for UserPages {
                     self.writable,
                 )
             };
+        }
+        if self.file_pinned_pages != 0 {
+            // SAFETY: Reverses the positive accounting added while pinning `self.pages`.
+            unsafe { asahi_userptr_account_pinned_file_pages(-self.file_pinned_pages) };
         }
         Self::pinned_vm(&self.mm).fetch_sub(self.counted, Ordering::AcqRel);
     }
@@ -849,6 +937,26 @@ mod allocation_policy_tests {
         assert!(user_pages_bounded_reclaim(3_257_113_344, true));
         assert!(!user_pages_bounded_reclaim(3_257_113_344, false));
     }
+
+    #[test]
+    fn userptr_headroom_policy() {
+        assert_eq!(userptr_reserve_bytes(512 << 20), 64 << 20);
+        assert_eq!(userptr_reserve_bytes(1024 << 20), 128 << 20);
+        assert_eq!(userptr_reserve_bytes(16 << 30), 2048 << 20);
+        assert_eq!(userptr_reserve_bytes(128 << 30), 2048 << 20);
+        let reserve = userptr_reserve_bytes(16 << 30);
+        // Above reserve: always allowed.
+        assert!(!userptr_chunk_exceeded_reserve(4 << 30, 3 << 30, 1024, reserve));
+        assert!(!userptr_chunk_exceeded_reserve(3 << 30, reserve, 1024, reserve));
+        // Already-resident anonymous memory below reserve: does not drop avail -> allowed.
+        assert!(!userptr_chunk_exceeded_reserve(1 << 30, 1 << 30, 0, reserve));
+        assert!(!userptr_chunk_exceeded_reserve(1 << 30, 1100 << 20, 0, reserve));
+        // Faulting/swapping anonymous pages below reserve: drops avail -> refused.
+        assert!(userptr_chunk_exceeded_reserve(2100 << 20, 2000 << 20, 0, reserve));
+        assert!(userptr_chunk_exceeded_reserve(1 << 30, 960 << 20, 0, reserve));
+        // Pinning file-LRU pages below reserve: always refused.
+        assert!(userptr_chunk_exceeded_reserve(1 << 30, 1 << 30, 64, reserve));
+    }
 }
 
 #[kernel::macros::kunit_tests(asahi_gem_user_memory)]
@@ -1041,9 +1149,21 @@ pub(crate) fn prepare_new_object_g15(gem: &Object) -> Result {
     Ok(())
 }
 
-// user_pages.c: long-term pins in a process whose page size is smaller than the native one.
+// user_pages.c: long-term userptr pinning helpers and subpage fragment support.
 extern "C" {
     fn asahi_user_mm_is_subpage() -> bool;
+    fn asahi_userptr_mem_available() -> u64;
+    fn asahi_userptr_fatal_signal_pending() -> bool;
+    fn asahi_userptr_range_file_lru_bytes(
+        addr: core::ffi::c_ulong,
+        size: core::ffi::c_ulong,
+        out_bytes: *mut u64,
+    ) -> core::ffi::c_long;
+    fn asahi_count_file_lru_pages(
+        pages: *mut *mut core::ffi::c_void,
+        count: core::ffi::c_ulong,
+    ) -> u64;
+    fn asahi_userptr_account_pinned_file_pages(nr_pages: i64);
     fn asahi_pin_user_fragments(
         start: core::ffi::c_ulong,
         nr_pages: core::ffi::c_ulong,
