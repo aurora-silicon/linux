@@ -96,6 +96,10 @@ struct dcp_hdcp {
 	bool dev_begun;
 	bool closed;
 	bool cancel;
+	/* DCP was told @session is encrypted, and offers no other until it closes it. */
+	bool authed;
+	/* The AP authenticates again on it: DCP is not told. Only on @wq. */
+	bool quiet;
 	struct dcp_hdcp_event queue[DCP_HDCP_QUEUE];
 	unsigned int q_head, q_tail;
 	wait_queue_head_t ev_wq;
@@ -107,6 +111,7 @@ struct dcp_hdcp {
 	struct workqueue_struct *wq;
 	struct work_struct event_work;
 	struct work_struct teardown_work;
+	struct delayed_work reauth_work;
 	struct work_struct prop_work;
 	struct work_struct relay_work;
 	struct work_struct caps_work;
@@ -221,13 +226,16 @@ static void dcp_hdcp_report(void *ctx, enum dcp_hdcp_progress_code code,
 			    bool active, bool repeater, bool encrypted)
 {
 	struct dcp_hdcp *h = ctx;
-	struct apple_epic_service *service = dcp_hdcp_pin(h, &h->session);
+	struct apple_epic_service *service;
 	struct {
 		struct epic_service_call call;
 		struct dcp_hdcp_report report;
 	} __packed msg = {};
 	int ret;
 
+	if (h->quiet)
+		return;
+	service = dcp_hdcp_pin(h, &h->session);
 	if (!service)
 		return;
 	msg.call.group = cpu_to_le16(DCP_HDCP_REPORT_GROUP);
@@ -417,6 +425,8 @@ static void dcp_hdcp_apply(struct dcp_hdcp *h, enum dcp_hdcp_action action)
 		spin_unlock_irqrestore(&h->svc_lock, flags);
 		wake_up_all(&h->ev_wq);
 		queue_work(h->wq, &h->teardown_work);
+	} else if (action == DCP_HDCP_KICK) {
+		mod_delayed_work(h->wq, &h->reauth_work, 0);
 	}
 	queue_work(h->wq, &h->prop_work);
 }
@@ -506,12 +516,25 @@ static void dcp_hdcp_dev_end(struct dcp_hdcp *h)
 	afk_service_put(relay);
 }
 
+/*
+ * Whether DCP still holds an authenticated session open on this link. DCP
+ * closes it, and only then offers another, when the link or the sink says so.
+ * The AP ending the encryption is no reason for either, so what the connector
+ * asks for next has to authenticate on this session.
+ */
+static bool dcp_hdcp_held(struct dcp_hdcp *h)
+{
+	lockdep_assert_held(&h->lock);
+	guard(spinlock_irqsave)(&h->svc_lock);
+	return h->authed && h->session && !h->closed && h->session_gen == h->gen;
+}
+
 /* Encryption off, the SEP session closed, DCP told; the picture stays. */
 static void dcp_hdcp_teardown_work(struct work_struct *work)
 {
 	struct dcp_hdcp *h = container_of(work, struct dcp_hdcp, teardown_work);
 	unsigned long flags;
-	bool was_open, stale;
+	bool was_open, stale, held;
 
 	/*
 	 * A session DCP opened after this teardown was asked for has already
@@ -524,6 +547,18 @@ static void dcp_hdcp_teardown_work(struct work_struct *work)
 		return;
 	was_open = h->tx.sep_open;
 	dcp_hdcp_abort(&h->tx);
+	/*
+	 * A session DCP holds is as it was for DCP: told it is idle and then
+	 * authenticated again, DCP offers no more sessions after a sleep.
+	 */
+	mutex_lock(&h->lock);
+	held = dcp_hdcp_held(h);
+	mutex_unlock(&h->lock);
+	if (held) {
+		/* Another content type may be wanted already. */
+		mod_delayed_work(h->wq, &h->reauth_work, 0);
+		return;
+	}
 	if (was_open)
 		dcp_hdcp_report(h, DCP_HDCP_PROGRESS_IDLE, false, false, false);
 	dcp_hdcp_dev_end(h);
@@ -534,11 +569,14 @@ static void dcp_hdcp_run(struct dcp_hdcp *h)
 {
 	struct apple_epic_service *relay = dcp_hdcp_pin(h, &h->relay);
 	enum dcp_hdcp_action action;
+	unsigned int seq;
 	u32 gen;
 	int ret;
 
 	mutex_lock(&h->lock);
 	gen = h->session_gen;
+	scoped_guard(spinlock_irqsave, &h->svc_lock)
+		seq = h->open_seq;
 	h->tx.type = h->link.type;
 	/* Only a session the policy took, on its generation. */
 	if (h->link.state != DCP_HDCP_AUTH || h->link.generation != gen) {
@@ -572,6 +610,9 @@ static void dcp_hdcp_run(struct dcp_hdcp *h)
 	} else {
 		dev_info(h->dcp->dev, "HDCP: encrypted, type %u%s\n", h->tx.type,
 			 h->tx.repeater ? " (repeater)" : "");
+		/* Not for a session DCP opened meanwhile. */
+		scoped_guard(spinlock_irqsave, &h->svc_lock)
+			h->authed |= seq == h->open_seq;
 	}
 	mutex_lock(&h->lock);
 	action = dcp_hdcp_auth_done(&h->link, gen, ret, jiffies);
@@ -581,6 +622,45 @@ static void dcp_hdcp_run(struct dcp_hdcp *h)
 		dcp_hdcp_apply(h, action);
 	else
 		queue_work(h->wq, &h->prop_work);
+}
+
+/* Takes the session DCP holds for a new authentication, if one may start now. */
+static bool dcp_hdcp_take_held(struct dcp_hdcp *h)
+{
+	lockdep_assert_held(&h->lock);
+	if (!dcp_hdcp_held(h) || !dcp_hdcp_open(&h->link, h->gen, jiffies))
+		return false;
+	guard(spinlock_irqsave)(&h->svc_lock);
+	h->ev_bits = 0;
+	h->cancel = false;
+	h->open_seq++;
+	return true;
+}
+
+static void dcp_hdcp_reauth_work(struct work_struct *work)
+{
+	struct dcp_hdcp *h = container_of(to_delayed_work(work),
+					  struct dcp_hdcp, reauth_work);
+	unsigned long now;
+	bool take;
+
+	mutex_lock(&h->lock);
+	take = dcp_hdcp_take_held(h);
+	mutex_unlock(&h->lock);
+	if (!take)
+		return;
+	h->quiet = true;
+	dcp_hdcp_run(h);
+	h->quiet = false;
+
+	/* A failure's backoff: DCP offers no session to retry on. */
+	mutex_lock(&h->lock);
+	now = jiffies;
+	if (dcp_hdcp_held(h) && h->link.state == DCP_HDCP_DESIRED)
+		mod_delayed_work(h->wq, &h->reauth_work,
+				 time_before(now, h->link.retry_at) ?
+				 h->link.retry_at - now : 0);
+	mutex_unlock(&h->lock);
 }
 
 static void dcp_hdcp_close(struct dcp_hdcp *h, struct apple_epic_service *service)
@@ -816,6 +896,7 @@ static int dcp_hdcp_session_call(struct apple_epic_service *service, u16 group,
 			h->ev_bits = 0;
 			h->closed = false;
 			h->cancel = false;
+			h->authed = false;
 			h->open_seq++;
 		} else if (h->session == service) {
 			/* The slot of an earlier session, declined this time. */
@@ -1156,6 +1237,7 @@ struct dcp_hdcp *dcp_hdcp_init(struct apple_dcp *dcp)
 	init_waitqueue_head(&h->ev_wq);
 	INIT_WORK(&h->event_work, dcp_hdcp_event_work);
 	INIT_WORK(&h->teardown_work, dcp_hdcp_teardown_work);
+	INIT_DELAYED_WORK(&h->reauth_work, dcp_hdcp_reauth_work);
 	INIT_WORK(&h->prop_work, dcp_hdcp_prop_work);
 	INIT_WORK(&h->relay_work, dcp_hdcp_relay_work);
 	INIT_WORK(&h->caps_work, dcp_hdcp_caps_work);
@@ -1192,6 +1274,7 @@ void dcp_hdcp_fini(struct apple_dcp *dcp)
 	wake_up_all(&h->ev_wq);
 	disable_work_sync(&h->event_work);
 	disable_work_sync(&h->teardown_work);
+	disable_delayed_work_sync(&h->reauth_work);
 	disable_work_sync(&h->prop_work);
 	disable_work_sync(&h->relay_work);
 	disable_work_sync(&h->caps_work);
