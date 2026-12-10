@@ -50,6 +50,10 @@ struct QosState {
     intervals: u64,
     in_flight: [u32; QUEUES],
     dm_in_flight: [u32; DATA_MASTERS],
+    /// Commands in flight naming each QoS ID's row.
+    owner_in_flight: [u32; QUEUES],
+    /// QoS IDs released while their work was in flight: their rows are cleared once it ends.
+    released: u128,
 }
 
 /// The SKSM QoS table (stock `fw::qos::Qos`, 0xe40 bytes) and its host accounting. Commands
@@ -84,6 +88,8 @@ impl SksmQos {
                 intervals: 0,
                 in_flight: [0; QUEUES],
                 dm_in_flight: [0; DATA_MASTERS],
+                owner_in_flight: [0; QUEUES],
+                released: 0,
             }),
         })
     }
@@ -160,9 +166,40 @@ impl SksmQos {
             }
             st.in_flight[q] += 1;
             st.dm_in_flight[d] += 1;
+            st.owner_in_flight[s] += 1;
+            /* A new owner writes its own row. */
+            st.released &= !(1u128 << s);
         }
         shim::dsb_sy();
         true
+    }
+
+    /// Clear QoS ID `qos`'s scheduler page and share, which no queue names any more: the page
+    /// may go to another owner. With work still in flight naming it, that happens when the work
+    /// ends (stock `forget_released` and `forget`, g17/context.rs:1430-1450, g17/qos.rs:243-263).
+    pub(crate) fn forget(&self, qos: u32) {
+        let s = qos as usize;
+        if s >= QUEUES {
+            return;
+        }
+        let mut st = self.state.lock();
+        if st.owner_in_flight[s] != 0 {
+            st.released |= 1u128 << s;
+            return;
+        }
+        Self::clear_owner(self.table(), s);
+    }
+
+    fn clear_owner(cpu: *mut u8, s: usize) {
+        if cpu.is_null() {
+            return;
+        }
+        // SAFETY: as in `publish`; both words lie in the table.
+        unsafe {
+            cpu.add(0x800 + s * 8).cast::<u64>().write_volatile(0);
+            cpu.add(0xc00 + s * 4).cast::<u32>().write_volatile(0);
+        }
+        shim::dsb_sy();
     }
 
     /// The commands of `owners` ended: retired, failed, cancelled by a restart, or never exposed.
@@ -187,6 +224,12 @@ impl SksmQos {
             }
             st.in_flight[q] -= 1;
             st.dm_in_flight[d] -= 1;
+            let s = usize::from(o.qos);
+            st.owner_in_flight[s] = st.owner_in_flight[s].saturating_sub(1);
+            if st.owner_in_flight[s] == 0 && st.released & (1u128 << s) != 0 {
+                st.released &= !(1u128 << s);
+                Self::clear_owner(cpu, s);
+            }
         }
         if cleared {
             shim::dsb_sy();

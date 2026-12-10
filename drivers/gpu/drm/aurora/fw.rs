@@ -7830,6 +7830,8 @@ impl Firmware {
 
     pub(crate) fn free_qid(&self, qid: u32) {
         if qid < MAX_QIDS {
+            /* An SKSM queue's QoS ID is its QID (a render pair's, its tiling QID). */
+            self.sksm_qos.forget(qid);
             let mut g = self.qids.lock();
             g.bitmap[(qid / 64) as usize] &= !(1u64 << (qid % 64));
         }

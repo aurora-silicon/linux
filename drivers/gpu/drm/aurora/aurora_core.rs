@@ -3494,8 +3494,9 @@ mod tests {
 
     /// The QoS table follows the commands in flight, as stock's accounting does: a data master
     /// with nothing in flight starts a busy interval (busy start and interval count), a busy one
-    /// only counts the submission, and a queue's last command to leave its slot (retired or
-    /// rolled back) clears the queue's row.
+    /// only counts the submission, a queue's last command to leave its slot (retired or rolled
+    /// back) clears the queue's row, and a released QoS ID loses its scheduler page once no
+    /// command in flight names it.
     #[test]
     fn test_sksm_qos_busy_intervals() {
         use qos::{QosOwner, SksmQos};
@@ -3561,9 +3562,16 @@ mod tests {
         assert_eq!(u64_at(&table, 0xe00), 4);
         assert_eq!(u64_at(&table, 0x600 + 42 * 4) & 0xffff_ffff, 2);
         assert!(!qos.publish(&[compute[0], compute[0]], 0x1234_0000, 3, 0x2000));
+        /* A QoS ID released with its work in flight keeps its scheduler page until the work
+         * ends; one with none loses it at once. */
+        qos.forget(42);
+        assert_eq!(u64_at(&table, 0x800 + 42 * 8), 0x5678_0000);
         qos.complete(&render);
         assert_eq!(row(&table, 41), [0xff, 0]);
         assert_eq!(row(&table, 42), [0xff, 0]);
+        assert_eq!(u64_at(&table, 0x800 + 42 * 8), 0);
+        qos.forget(40);
+        assert_eq!(u64_at(&table, 0x800 + 40 * 8), 0);
     }
 
     #[test]
