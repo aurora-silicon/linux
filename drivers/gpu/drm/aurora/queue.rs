@@ -26,7 +26,10 @@ use crate::cmd::{
     SKSM_ITEM_RING_ENTRIES, SKSM_PB_FIRST_SCENE, SKSM_PB_SCENES,
 };
 use crate::driver::AuroraDrmDevice;
-use crate::fence::{self, EngineTime, FwSource, FwTimes, StampPrep, StampSlot, TimestampWrite};
+use crate::fence::{
+    self, EngineTime, FwSource, FwTimes, Parked, ReplayDecision, SetMember, StampPrep, StampSlot,
+    TimestampWrite,
+};
 use crate::file::{AuroraFile, FileQuota, QuotaClaim, QuotaKind};
 use crate::fw::{
     ClassicClaim, ClassicCompPipe, Firmware, FwObj, MeshAdmission, PooledGraph, RingRoom,
@@ -5055,6 +5058,25 @@ pub(crate) struct SiblingOwner(*const Queue);
 // before it frees anything.
 unsafe impl Send for SiblingOwner {}
 
+/// A published G17P SKSM command, kept until it retires, so that a firmware restart that
+/// drops it unexecuted can publish it again under its fence, as stock keeps each published
+/// command's packet until it retires (each render pair's and compute queue's `Active`,
+/// g17/queue/render.rs:228, g17/queue/compute.rs:627; `Packet`, g17/job.rs:126).
+#[derive(Clone)]
+struct Retained {
+    /// Its stamp on its engine's slot. The store holds it while the slot has it pending; a later
+    /// command takes its place once it retired (`RETAINED`).
+    stamp: u64,
+    cmd: DecodedCmd,
+}
+
+/// Commands a G17P queue keeps (`Retained`), per engine: as many as its slot has in flight at
+/// most, its compute channel's `SKSM_COMP_WINDOW` and its render pair's depth. Each is kept at
+/// its stamp modulo that, and the commands a slot has pending have consecutive stamps.
+const RETAINED: [usize; 2] = [SKSM_COMP_WINDOW, render_depth(false, 1)];
+const RETAINED_COMPUTE: usize = 0;
+const RETAINED_RENDER: usize = 1;
+
 struct QueueInner {
     cons_bytes: u32,
     classic_comp: Option<KBox<ClassicCompPipe>>,
@@ -5103,10 +5125,16 @@ struct QueueInner {
     /// Classic: when the command now waiting for room on a full submit channel first found it
     /// full (`await_fw`).
     classic_room_since: Option<u64>,
+    /// When the work a G17P restart kept was first seen to replay or fail
+    /// (`Queue::settle_restart`), for the second look `ABANDON_GRACE_NS` later; 0 for none.
+    replay_seen: u64,
     destroyed: bool,
     cmds_scratch: KVec<DecodedCmd>,
     /// The private copy each packet is decoded from (`ring::read_next`), `MAX_PKT_BYTES` long.
     pkt_buf: KVec<u8>,
+    /// G17P: the published commands of the compute channel and the render pair (`Retained`),
+    /// each store made at its engine's first publication.
+    retained: [KVVec<Option<Retained>>; 2],
     /// A18 Pro: the admission place (`Firmware::admit_mesh`) of the packet ending at `.0`, kept
     /// while its kick is retried.
     mesh_ticket: Option<(u32, Ticket)>,
@@ -5122,6 +5150,34 @@ struct QueueInner {
 unsafe impl Send for QueueInner {}
 
 impl QueueInner {
+    /// Keep `cmd`, published on `engine` (`RETAINED_COMPUTE` or `RETAINED_RENDER`) with
+    /// `stamp`, until it retires (`Retained`).
+    fn retain(&mut self, engine: usize, stamp: u64, cmd: &DecodedCmd) {
+        let Some(n) = RETAINED.get(engine) else {
+            return;
+        };
+        if let Some(r) = self
+            .retained
+            .get_mut(engine)
+            .and_then(|store| store.get_mut(stamp as usize % n))
+        {
+            *r = Some(Retained {
+                stamp,
+                cmd: cmd.clone(),
+            });
+        }
+    }
+
+    /// The command `engine` published with `stamp`, while its slot has it pending.
+    fn retained(&self, engine: usize, stamp: u64) -> Option<&Retained> {
+        let n = RETAINED.get(engine)?;
+        self.retained
+            .get(engine)?
+            .get(stamp as usize % n)?
+            .as_ref()
+            .filter(|r| r.stamp == stamp)
+    }
+
     /// The graph of compute channel `ch`: the queue's own for 0, else a sibling's.
     fn comp_graph(&mut self, ch: usize) -> Result<&mut SksmComputeGraph> {
         match ch {
@@ -5228,8 +5284,17 @@ struct Deferred {
     cmds: KVec<DecodedCmd>,
     /// Its first command not published yet.
     next: usize,
-    /// The fence its out-syncs got at its KICK, resolved once it has published.
-    out: Fence,
+    /// The fence its out-syncs got at its KICK, resolved once it has published; none for a
+    /// replay.
+    out: Option<Fence>,
+    /// A replay (`Queue::settle_restart`): for each command, what a G17P restart dropped
+    /// unexecuted, published again under its own fence. Empty for a kept KICK.
+    replay: KVec<Replayed>,
+}
+
+/// A command of a replay (`Deferred::replay`): what its slot gave back (`StampSlot::take_set`).
+struct Replayed {
+    parked: Parked,
 }
 
 impl Deferred {
@@ -5276,6 +5341,16 @@ pub(crate) fn next_wait(
 /// Kicks a queue keeps at most: one more waits for the oldest, as a full in-flight window does.
 const BACKLOG_KICKS: usize = 64;
 
+/// A G17P queue decides to publish again, or fail, the work a restart dropped only when two
+/// looks this far apart agree (stock `ABANDON_GRACE_NS`, g17/queue/render.rs:331-333).
+const ABANDON_GRACE_NS: u64 = 2_000_000;
+
+/// How long after a G17P restart a compute command it kept (`StampSlot::mark_g17p_restart`) may
+/// wait for firmware to retire it: past that it fails with ECANCELED, as before compute was kept,
+/// long before the watchdog's first look (`SKSM_POLL_MS`). Stock waits as long for the proof a
+/// compute replay needs (`CONSUMER_WAIT_NS`, g17/runtime/compute_replay.rs:9-10).
+const KEPT_COMPUTE_NS: u64 = 300_000_000;
+
 /// What a pass over the backlog left (`Queue::kick_core`).
 enum Next {
     /// The kick, or the backlog's oldest kick, published.
@@ -5287,6 +5362,9 @@ enum Next {
     /// The oldest kick waits for another VM's Classic claim that is still publishing, or for the
     /// queue's own work: try again soon.
     Retry,
+    /// The work a G17P restart kept waits for its queue's decision (`Queue::settle_restart`):
+    /// look again `ABANDON_GRACE_NS` later.
+    Later,
 }
 
 /// The backlog worker (`shim::Backlog`): publish what the queue's kept kicks no longer wait
@@ -5300,8 +5378,10 @@ unsafe extern "C" fn backlog_work(ctx: *mut core::ffi::c_void) {
     // SAFETY: `ctx` is the queue, which stops the worker before it goes (`close_backlog`).
     let q = unsafe { &*ctx.cast::<Queue>() };
     let next = q.publish_backlog();
-    if matches!(next, Next::Retry) {
-        fsleep(Delta::from_micros(50));
+    match next {
+        Next::Retry => fsleep(Delta::from_micros(50)),
+        Next::Later => fsleep(Delta::from_micros((ABANDON_GRACE_NS / 1000) as i64)),
+        _ => {}
     }
     let g = q.inner.lock();
     let Some(w) = g.worker.as_ref() else {
@@ -5309,7 +5389,7 @@ unsafe extern "C" fn backlog_work(ctx: *mut core::ffi::c_void) {
     };
     match next {
         Next::Wait(f) if w.arm(&f) => {}
-        Next::Wait(_) | Next::Retry => w.kick(),
+        Next::Wait(_) | Next::Retry | Next::Later => w.kick(),
         Next::Done | Next::Idle => {}
     }
 }
@@ -5560,9 +5640,11 @@ impl Queue {
                     pending_comp_ts: false,
                     last_sksm_reset_gen: 0,
                     classic_room_since: None,
+                    replay_seen: 0,
                     destroyed: false,
                     cmds_scratch: KVec::new(),
                     pkt_buf,
+                    retained: [KVVec::new(), KVVec::new()],
                     mesh_ticket: None,
                     backlog: KVec::new(),
                     worker: None,
@@ -5613,6 +5695,11 @@ impl Queue {
         );
         let worker =
             shim::Backlog::new(backlog_work, Arc::as_ptr(&q).cast_mut().cast()).ok_or(ENOMEM)?;
+        /* G17P: work a restart kept is held for the worker's decision (`settle_restart`). */
+        if !q.spec.is_classic() && !q.spec.is_m5_family() {
+            q.stamp_slot.set_replay_worker(worker.as_raw());
+            q.render_stamp_slot.set_replay_worker(worker.as_raw());
+        }
         q.inner.lock().worker = Some(worker);
         Ok(q)
     }
@@ -6394,11 +6481,14 @@ impl Queue {
          * kept kicks it waits for the oldest instead, as a full in-flight window does. */
         if ring_prod.is_some() && (!waits.is_empty() || !g.backlog.is_empty()) {
             if g.backlog.len() >= BACKLOG_KICKS {
-                let oldest = g.backlog[0].out.clone();
+                /* A replay has no outputs: the oldest kept KICK's. */
+                let oldest = g.backlog.iter().find_map(|d| d.out.clone());
                 drop(g);
-                let e = shim::fence_wait(oldest.raw(), wait_ms)
-                    .err()
-                    .unwrap_or(EAGAIN);
+                let e = oldest.map_or(EAGAIN, |oldest| {
+                    shim::fence_wait(oldest.raw(), wait_ms)
+                        .err()
+                        .unwrap_or(EAGAIN)
+                });
                 return self
                     .kick_failed(
                         e,
@@ -6490,6 +6580,12 @@ impl Queue {
             }
 
             for (ci, cmd) in cmds.iter().enumerate() {
+                /* A replay's command is published again under the fence it had, its
+                 * republications counted (`Deferred::replay`). */
+                let replay = head
+                    .as_ref()
+                    .and_then(|h| h.replay.get(h.next))
+                    .map(|r| (r.parked.fence.clone(), r.parked.replays));
                 /* Prepared again from the start if a GPU recovery runs before the kick gate. */
                 let fence = 'retry: loop {
                     let prep_rgen = self.fw.reset_generation();
@@ -6915,7 +7011,11 @@ impl Queue {
                      * stamp commit: the graph, pool growth, an M5 install, the descriptor and record
                      * slots, a WorkNode, room on the firmware rings, the timestamp cells and the G17P
                      * power hold. After the commit nothing fails (stock g17/mod.rs:955-975). */
-                    let ts_writes = self.resolve_timestamps(cmd, is_compute)?;
+                    /* A replay's timestamp cells are the ones it had, given back once it commits. */
+                    let ts_writes = match replay {
+                        Some(_) => None,
+                        None => self.resolve_timestamps(cmd, is_compute)?,
+                    };
                     let mut room;
                     let mut room2 = None;
                     let mut wn = None;
@@ -7211,9 +7311,29 @@ impl Queue {
                         }
                     }
 
+                    /* G17P keeps what it publishes until it retires (`Retained`): the engine's
+                     * store is made at its first publication, before the kick gate. */
+                    if !self.spec.is_classic() && !self.spec.is_m5_family() {
+                        let engine = if is_compute {
+                            RETAINED_COMPUTE
+                        } else {
+                            RETAINED_RENDER
+                        };
+                        if let (Some(store), Some(&n)) =
+                            (g.retained.get_mut(engine), RETAINED.get(engine))
+                        {
+                            if store.is_empty() {
+                                store.resize(n, None, GFP_KERNEL)?;
+                            }
+                        }
+                    }
+
                     /* The command's fence, allocated before the kick gate; declared before the gate's
                      * guard, so what the push replaces is released after the gate. */
-                    let mut stamp_prep: StampPrep = if is_compute {
+                    let mut stamp_prep: StampPrep = if let Some((f, n)) = replay.as_ref() {
+                        let slot = if is_compute { &comp_slot } else { &rend_slot };
+                        slot.prepare_replay(f, is_compute, n.saturating_add(1))
+                    } else if is_compute {
                         comp_slot.prepare(true)?
                     } else if self.spec.is_classic() {
                         classic_render
@@ -7551,6 +7671,14 @@ impl Queue {
                             /* Nothing below fails: the work is published. The kick timestamp is taken
                              * only now, so a failed attempt never leaves a gap in the chain. */
                             rollback.commit();
+                            if replay.is_some() {
+                                if let Some(r) =
+                                    head.as_mut().and_then(|h| h.replay.get_mut(h.next))
+                                {
+                                    r.parked.timestamps = comp_slot
+                                        .attach_timestamps(stamp_val, r.parked.timestamps.take());
+                                }
+                            }
                             /* One completion, the compute command, on a WorkNode it may share. */
                             let (wn_held, wn_kicks) = wn_turn.commit(
                                 &comp_slot,
@@ -7582,6 +7710,10 @@ impl Queue {
                             let pred_va = sc.records.gpu_va + (rec_off + 0x400) as u64;
                             let ann_va = sc.records.gpu_va + (rec_off + 0x800) as u64;
                             let (ticks_cpu, ts_va) = sc.ticks(rslot);
+                            /* G17P: the words a restart reads to tell whether it ran. */
+                            if !is_m5 {
+                                comp_slot.set_ticks(stamp_val, ticks_cpu.cast_const().cast());
+                            }
                             let target_stamp = (stamp_val as u32).wrapping_mul(0x100);
                             sc.last_target_stamp = target_stamp;
                             let support_va = sc.support.gpu_va;
@@ -7887,6 +8019,9 @@ impl Queue {
                                 );
                             }
                             g.last_comp_kick[comp_ch] = Some((comp_qid, kick_ts));
+                            if !is_m5 {
+                                g.retain(RETAINED_COMPUTE, stamp_val, cmd);
+                            }
                             g.comp_seq += 1;
                             g.comp_order[comp_ch] = g.comp_seq;
                             /* On M5 another queue of the VM may wait for this command in firmware
@@ -8415,6 +8550,12 @@ impl Queue {
                         /* Nothing below fails: the work is published. The kick timestamps are taken
                          * only now, so a failed attempt never leaves a gap in the chain. */
                         rollback.commit();
+                        if replay.is_some() {
+                            if let Some(r) = head.as_mut().and_then(|h| h.replay.get_mut(h.next)) {
+                                r.parked.timestamps = rend_slot
+                                    .attach_timestamps(stamp_val, r.parked.timestamps.take());
+                            }
+                        }
                         /* Two completions, tiling and fragment, on a WorkNode it may share. */
                         let (wn_held, wn_kicks) = wn_turn.commit(
                             &rend_slot,
@@ -9146,6 +9287,9 @@ impl Queue {
 
                         let fs_qid_rec = sr.fs_qid;
                         g.last_fs_kick[rend_pair] = Some((fs_qid_rec, kick_ts));
+                        if !is_m5 {
+                            g.retain(RETAINED_RENDER, stamp_val, cmd);
+                        }
                         g.render_live_seq = g.render_live_seq.wrapping_add(1);
                         let seq = g.render_live_seq;
                         if let Some(live) = g.render_live.as_mut() {
@@ -9516,7 +9660,8 @@ impl Queue {
             failed: false,
             cmds,
             next: 0,
-            out: fence.clone(),
+            out: Some(fence.clone()),
+            replay: KVec::new(),
         };
         if g.backlog.push_within_capacity(kept).is_err() {
             return Err(ENOMEM);
@@ -9604,6 +9749,16 @@ impl Queue {
         rend: [Option<Fence>; RENDER_PAIRS_MAX],
         error: Option<Error>,
     ) {
+        /* A replay's commands not published again end with its error, as stock fails a parked
+         * replay's successors with it (`fail_replay`, g17/queue/render.rs:3312-3335). */
+        let next = d.next;
+        for r in d.replay.into_iter().skip(next) {
+            r.parked.fence.set_error(error.unwrap_or(ECANCELED));
+            r.parked.fence.signal();
+        }
+        let Some(out) = d.out else {
+            return;
+        };
         /* Every compute channel's and render pair's newest command, as a KICK's. */
         let mut leaves = [core::ptr::null_mut(); OUT_LEAVES];
         for (leaf, f) in leaves
@@ -9612,7 +9767,7 @@ impl Queue {
         {
             *leaf = f.as_ref().map_or(core::ptr::null_mut(), |f| f.raw());
         }
-        shim::out_resolve(&d.out, &leaves, error);
+        shim::out_resolve(&out, &leaves, error);
     }
 
     /// Publish the backlog's kicks that no longer wait, oldest first (the backlog worker,
@@ -9623,6 +9778,10 @@ impl Queue {
             self.cancel_backlog(ENODEV);
             return Next::Idle;
         };
+        /* Work a G17P restart kept is decided on first: a replay comes before every kept KICK. */
+        if let Some(next) = self.settle_restart() {
+            return next;
+        }
         /* What it allocates for the file's kicks (graphs, pools, targets) is charged to the
          * file's memory cgroup, as in its KICK: stock builds a client's backing on its worker
          * under the client's (`memacct::Client::charging`, g17/runtime.rs:2195, 2380,
@@ -9651,6 +9810,209 @@ impl Queue {
         })
     }
 
+    /// G17P: decide on the work a firmware restart kept on the queue's compute channel and
+    /// render pair (`StampSlot::mark_g17p_restart`), which its slots hold once firmware retired
+    /// it, with everything after it (`StampSlot::restart_set`). The two slots' pending commands
+    /// form one set, in publication order, decided as stock decides a pair's
+    /// (`replay_abandoned`, g17/queue/render.rs:3031-3192; `decide_replay`):
+    /// - commands that ran before anything was dropped retire as before;
+    /// - a set firmware retired whole without running any of it is published again, in its
+    ///   order and under its fences, ahead of every kept KICK (`Deferred::replay`);
+    /// - a set where something ran after a dropped command, or a dropped command started, fails
+    ///   with ENODATA, which stays out of the VM status (stock `fail_dropped`, 3193-3230);
+    /// - a set with failed work retires as before (`Refuse`);
+    /// - a set with something still running waits; a compute command firmware has not retired
+    ///   `KEPT_COMPUTE_NS` after the restart fails with ECANCELED, as before.
+    ///
+    /// Replaying or failing needs two looks `ABANDON_GRACE_NS` apart. Stock decides each render
+    /// pair and compute queue apart, and fails a render whose dropped group a compute command
+    /// waited on in firmware (`lost`): that wait ends when firmware retires the group, and the
+    /// command may read what it never wrote. Here a queue's two engines decide together: a
+    /// compute command that waited on a dropped render and ran fails the set, and one dropped
+    /// with it is published again after it, its firmware wait published with it. Runs on the
+    /// backlog worker, never while firmware is in recovery. `Some` while the decision waits.
+    fn settle_restart(&self) -> Option<Next> {
+        if self.spec.is_classic() || self.spec.is_m5_family() {
+            return None;
+        }
+        let slots = [&*self.stamp_slot, &*self.render_stamp_slot];
+        let Some(kept_at) = slots.iter().filter_map(|slot| slot.kept_since()).min() else {
+            for slot in slots {
+                slot.watch_restart(false);
+            }
+            return None;
+        };
+        if self.fw.is_classic_recovering() {
+            return Some(Next::Later);
+        }
+        let now = fence::now_ns();
+        let mut g = self.inner.lock();
+        let mut members: KVec<SetMember> = KVec::new();
+        if members
+            .reserve(2 * fence::STAMP_RING_SIZE, GFP_KERNEL)
+            .is_err()
+        {
+            return Some(Next::Later);
+        }
+        let compute_members = {
+            slots[0].restart_set(&mut members);
+            members.len()
+        };
+        slots[1].restart_set(&mut members);
+        let is_compute = |i: usize| i < compute_members;
+        let mut order: KVec<usize> = KVec::new();
+        if order.reserve(members.len(), GFP_KERNEL).is_err() {
+            return Some(Next::Later);
+        }
+        for i in 0..members.len() {
+            let _ = order.push_within_capacity(i);
+        }
+        order.sort_unstable_by_key(|&i| members.get(i).map_or(0, |m| m.published));
+        /* Commands about to retire as decided before are no part of the set. */
+        let set = || {
+            order
+                .iter()
+                .filter_map(|&i| members.get(i).map(|m| (i, m)))
+                .filter(|(_, m)| !m.released)
+        };
+        /* What ran before anything was dropped retires as before. */
+        if let Some((_, ran)) = set()
+            .take_while(|(_, m)| m.group.innocent && m.group.ran)
+            .last()
+        {
+            let through = ran.published;
+            drop(g);
+            for slot in slots {
+                slot.release_kept(through);
+            }
+            return Some(Next::Later);
+        }
+        let decision = fence::decide_replay(set().map(|(_, m)| m.group));
+        match decision {
+            ReplayDecision::Wait => {
+                g.replay_seen = 0;
+                if !set().any(|(_, m)| m.kept_compute) {
+                    /* Each retirement of the rest tells the worker. */
+                    for slot in slots {
+                        slot.watch_restart(true);
+                    }
+                    return None;
+                }
+                if now.saturating_sub(kept_at) < KEPT_COMPUTE_NS {
+                    return Some(Next::Later);
+                }
+                drop(g);
+                slots[0].fail_kept_compute(ECANCELED);
+                return Some(Next::Later);
+            }
+            ReplayDecision::Refuse => {
+                g.replay_seen = 0;
+                drop(g);
+                for slot in slots {
+                    slot.release_kept(u64::MAX);
+                }
+                return None;
+            }
+            ReplayDecision::Replay | ReplayDecision::Fail => {}
+        }
+        if g.replay_seen == 0 || now.saturating_sub(g.replay_seen) < ABANDON_GRACE_NS {
+            if g.replay_seen == 0 {
+                g.replay_seen = now;
+            }
+            return Some(Next::Later);
+        }
+        /* The slots give up all they have pending: nothing may be about to retire. */
+        if members.iter().any(|m| m.released) {
+            return Some(Next::Later);
+        }
+        g.replay_seen = 0;
+        let engine = |i: usize| {
+            if is_compute(i) {
+                RETAINED_COMPUTE
+            } else {
+                RETAINED_RENDER
+            }
+        };
+        /* Everything a replay needs, made before the slots give their commands up. */
+        let mut cmds: KVec<DecodedCmd> = KVec::new();
+        let mut replay: KVec<Replayed> = KVec::new();
+        let mut parked: [KVec<Parked>; 2] = [KVec::new(), KVec::new()];
+        let ready = decision == ReplayDecision::Replay
+            && set().all(|(i, m)| g.retained(engine(i), m.stamp).is_some())
+            && cmds.reserve(members.len(), GFP_KERNEL).is_ok()
+            && replay.reserve(members.len(), GFP_KERNEL).is_ok()
+            && parked
+                .iter_mut()
+                .all(|p| p.reserve(fence::STAMP_RING_SIZE, GFP_KERNEL).is_ok())
+            && g.backlog.reserve(1, GFP_KERNEL).is_ok();
+        if !ready {
+            /* What cannot run again in order fails at once, without poisoning its VM. */
+            drop(g);
+            for slot in slots {
+                slot.abort_all(ENODATA);
+            }
+            self.fw
+                .note_restart_replay(self.qid, self.vm.asid(), members.len(), false);
+            return None;
+        }
+        for (slot, out) in slots.iter().zip(parked.iter_mut()) {
+            slot.take_set(out);
+        }
+        let [comp, rend] = parked;
+        let mut comp = comp.into_iter().peekable();
+        let mut rend = rend.into_iter().peekable();
+        loop {
+            let take_comp = match (comp.peek(), rend.peek()) {
+                (Some(c), Some(r)) => c.published < r.published,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
+            };
+            let (e, p) = if take_comp {
+                (RETAINED_COMPUTE, comp.next())
+            } else {
+                (RETAINED_RENDER, rend.next())
+            };
+            let Some(p) = p else {
+                break;
+            };
+            let Some(r) = g.retained(e, p.stamp) else {
+                p.fence.set_error(ENODATA);
+                p.fence.signal();
+                continue;
+            };
+            if cmds.push_within_capacity(r.cmd.clone()).is_err() {
+                p.fence.set_error(ENODATA);
+                p.fence.signal();
+                continue;
+            }
+            if let Err(back) = replay.push_within_capacity(Replayed { parked: p }) {
+                cmds.pop();
+                back.0.parked.fence.set_error(ENODATA);
+                back.0.parked.fence.signal();
+            }
+        }
+        let n = cmds.len();
+        let d = Deferred {
+            waits: KVec::new(),
+            gate: None,
+            failed: false,
+            cmds,
+            next: 0,
+            out: None,
+            replay,
+        };
+        if let Err(InsertError::IndexOutOfBounds(d) | InsertError::OutOfCapacity(d)) =
+            g.backlog.insert_within_capacity(0, d)
+        {
+            self.finish_deferred_in(&g, d, Some(ENODATA));
+        }
+        drop(g);
+        self.fw
+            .note_restart_replay(self.qid, self.vm.asid(), n, true);
+        None
+    }
+
     /// Cancel every kept kick with `error`, oldest first.
     fn cancel_backlog(&self, error: Error) {
         let kept = core::mem::take(&mut self.inner.lock().backlog);
@@ -9663,6 +10025,12 @@ impl Queue {
     /// for (killable), publishing as they can, and the rest are cancelled (ECANCELED, in
     /// order), as a closing stock queue does (g16/queue.rs:21-24).
     fn close_backlog(&self) {
+        /* The slots stop holding work a restart kept before the worker goes; what they hold
+         * retires as before. */
+        for slot in [&self.stamp_slot, &self.render_stamp_slot] {
+            slot.set_replay_worker(core::ptr::null_mut());
+            slot.release_kept(u64::MAX);
+        }
         let worker = self.inner.lock().worker.take();
         drop(worker);
         let deadline = crate::fence::now_ns().saturating_add(1_000_000_000);
@@ -9676,7 +10044,7 @@ impl Queue {
                         break;
                     }
                 }
-                Next::Retry | Next::Done => fsleep(Delta::from_micros(50)),
+                Next::Retry | Next::Later | Next::Done => fsleep(Delta::from_micros(50)),
             }
         }
         self.cancel_backlog(ECANCELED);

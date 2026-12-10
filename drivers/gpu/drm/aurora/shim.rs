@@ -919,6 +919,11 @@ impl Backlog {
         unsafe { aurora_shim_backlog_kick(self.0.as_ptr()) }
     }
 
+    /// The C object, for `backlog_kick_raw` from a context that cannot reach `self`.
+    pub(crate) fn as_raw(&self) -> *mut c_void {
+        self.0.as_ptr()
+    }
+
     /// Run the function once `fence` has signalled: false when it has already. Callers
     /// serialize this.
     pub(crate) fn arm(&self, fence: &kernel::dma_fence::Fence) -> bool {
@@ -988,6 +993,17 @@ impl Drop for Progress {
         // SAFETY: a live progress object; nothing uses it after this.
         unsafe { aurora_shim_progress_free(self.0.as_ptr()) }
     }
+}
+
+/// Run the function of the backlog `raw` (`Backlog::as_raw`) soon, in any context.
+///
+/// # Safety
+///
+/// `raw` is a live backlog object: its owner clears every copy of it before it stops it.
+pub(crate) unsafe fn backlog_kick_raw(raw: *mut c_void) {
+    // SAFETY: a live backlog object, as the caller guarantees; queueing its work takes an
+    // IRQ-safe lock, so it runs in any context.
+    unsafe { aurora_shim_backlog_kick(raw) }
 }
 
 /// A reference to a client's memory cgroup, taken in its ioctl (stock `memacct::Client`,

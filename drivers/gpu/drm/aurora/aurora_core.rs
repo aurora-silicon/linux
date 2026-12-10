@@ -3965,6 +3965,269 @@ mod tests {
         assert_eq!(slot.in_flight(), 0);
     }
 
+    /// Stock's own `replay::decide` cases (g17/replay.rs:89-170), on `decide_replay`. Stock's
+    /// `blamed` ones are left out: collateral blame does not refuse a replay here.
+    #[test]
+    fn test_g17p_replay_decide() {
+        use fence::{decide_replay as decide, ReplayDecision as D, ReplayGroup as G};
+        let group = |innocent, abandoned, exhausted| G {
+            innocent,
+            abandoned,
+            exhausted,
+            ran: false,
+            lost: false,
+        };
+        const OK: G = G {
+            innocent: true,
+            abandoned: true,
+            exhausted: false,
+            ran: false,
+            lost: false,
+        };
+        const RAN: G = G {
+            abandoned: false,
+            ran: true,
+            ..OK
+        };
+        const LOST: G = G {
+            abandoned: false,
+            lost: true,
+            ..OK
+        };
+        /* Every group abandoned and innocent is replayed; nothing retained never is. */
+        assert_eq!(decide([OK].into_iter()), D::Replay);
+        assert_eq!(decide([OK, OK, OK].into_iter()), D::Replay);
+        assert_eq!(decide([].into_iter()), D::Refuse);
+        /* Guilty work is never replayed. */
+        assert_eq!(decide([group(false, true, false)].into_iter()), D::Refuse);
+        assert_eq!(
+            decide([OK, group(false, true, false)].into_iter()),
+            D::Refuse
+        );
+        /* A live group waits and stops the walk. */
+        assert_eq!(decide([OK, group(true, false, false)].into_iter()), D::Wait);
+        assert_eq!(
+            decide([group(true, false, false), group(false, true, false)].into_iter()),
+            D::Wait
+        );
+        let mut seen = 0;
+        let groups = [group(true, false, false), OK, OK]
+            .into_iter()
+            .inspect(|_| seen += 1);
+        assert_eq!(decide(groups), D::Wait);
+        assert_eq!(seen, 1);
+        /* An exhausted successor refuses; an exhausted front is replayed (and fails). */
+        assert_eq!(decide([OK, group(true, true, true)].into_iter()), D::Refuse);
+        assert_eq!(decide([group(true, true, true), OK].into_iter()), D::Replay);
+        assert_eq!(
+            decide([group(true, true, true), group(true, true, true)].into_iter()),
+            D::Replay
+        );
+        /* A group that ran after dropped ones fails the set; one that ran first retires. */
+        assert_eq!(decide([OK, OK, RAN, RAN].into_iter()), D::Fail);
+        assert_eq!(decide([OK, RAN, OK].into_iter()), D::Fail);
+        assert_eq!(decide([group(true, true, true), RAN].into_iter()), D::Fail);
+        assert_eq!(decide([RAN].into_iter()), D::Wait);
+        assert_eq!(decide([RAN, OK].into_iter()), D::Wait);
+        /* A started dropped group fails the set; failing still waits and refuses. */
+        assert_eq!(decide([OK, LOST].into_iter()), D::Fail);
+        assert_eq!(decide([LOST, OK].into_iter()), D::Fail);
+        assert_eq!(
+            decide([OK, RAN, group(true, false, false)].into_iter()),
+            D::Wait
+        );
+        assert_eq!(
+            decide([OK, RAN, group(false, true, false)].into_iter()),
+            D::Refuse
+        );
+    }
+
+    /// What a pending G17P command is to the replay decision, from its record. Render passes:
+    /// the J700 integ-4p8 row's running render (gen 3, tiler 7093672330, fragment end unwritten)
+    /// and `test_g17p_restart_marks`'s finished one. Compute words: stock's own retirement cases
+    /// (g17/queue/compute/retirement.rs:547-680: `[10, 20]` ran, `[5, 5]` a zero-duration record),
+    /// and a one-tick cancellation record, which stock's `CANCELLED_TICKS` names.
+    #[test]
+    fn test_g17p_restart_group() {
+        use fence::{restart_group as group, ReplayGroup as G, RestartRecord as R};
+        let ran = G {
+            innocent: true,
+            ran: true,
+            ..G::default()
+        };
+        let abandoned = G {
+            innocent: true,
+            abandoned: true,
+            ..G::default()
+        };
+        let lost = G {
+            innocent: true,
+            lost: true,
+            ..G::default()
+        };
+        let live = G {
+            innocent: true,
+            ..G::default()
+        };
+        /* Renders: run to their end, never touched, or started and dropped. */
+        assert_eq!(group(R::Render([100, 200]), true, true, false), ran);
+        assert_eq!(group(R::Render([0, 0]), true, true, false), abandoned);
+        assert_eq!(
+            group(R::Render([7_093_672_330, 0]), true, true, false),
+            lost
+        );
+        /* Not kept by the restart: published after it, it is never run again. */
+        assert_eq!(group(R::Render([0, 0]), true, false, false), lost);
+        /* Not retired yet, or failed. */
+        assert_eq!(group(R::Render([0, 0]), false, true, false), live);
+        assert_eq!(
+            group(R::Render([0, 0]), true, true, true),
+            G {
+                innocent: false,
+                ..G::default()
+            }
+        );
+        /* Compute: words that start and end together, or a tick apart, never ran. */
+        assert_eq!(group(R::Compute([10, 20]), true, true, false), ran);
+        assert_eq!(group(R::Compute([5, 5]), true, true, false), abandoned);
+        assert_eq!(group(R::Compute([0, 0]), true, true, false), abandoned);
+        assert_eq!(group(R::Compute([5, 6]), true, true, false), abandoned);
+        assert_eq!(group(R::Compute([10, 0]), true, true, false), lost);
+        assert_eq!(group(R::None, true, true, false), lost);
+    }
+
+    /// Work a G17P restart kept and firmware then retired unexecuted is held for its queue's
+    /// decision, taken out, and published again under the fence it had; a replay push undone
+    /// leaves that fence to its queue; work that ran first retires as before; a set where
+    /// something ran after a dropped command fails. Compute is kept only when its words show it
+    /// never ran, and fails as before when firmware does not retire it. Words as
+    /// `test_g17p_restart_group`'s.
+    #[test]
+    fn test_g17p_restart_hold_and_replay() {
+        use fence::{decide_replay, FwTimes, Parked, ReplayDecision, SetMember};
+        use kernel::dma_fence::RawDmaFence;
+        extern "C" fn noop(_: *mut core::ffi::c_void) {}
+        let worker = ok!(shim::Backlog::new(noop, core::ptr::null_mut()));
+        let slot = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(1, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        slot.set_replay_worker(worker.as_raw());
+        // SAFETY: the fences are live; `error` is read after they signalled.
+        let error = |f: &kernel::dma_fence::Fence| unsafe { (*f.raw()).error };
+        let signalled = |f: &kernel::dma_fence::Fence| shim::fence_is_signaled(f.raw());
+        let push = |p: *const u64| {
+            Value::value(slot.push_full(
+                &mut Value::value(slot.prepare(false))?,
+                None,
+                FwTimes::G17pRender(p),
+            ))
+        };
+        let set = |out: &mut KVec<SetMember>| {
+            out.clear();
+            slot.restart_set(out);
+            decide_replay(out.iter().map(|m| m.group))
+        };
+        let mut members = KVec::new();
+        ok!(members.reserve(fence::STAMP_RING_SIZE, GFP_KERNEL));
+        let mut parked: KVec<Parked> = KVec::new();
+        ok!(parked.reserve(fence::STAMP_RING_SIZE, GFP_KERNEL));
+        let unrun: [u64; 2] = [0, 0];
+        let mut first: [u64; 2] = [0, 0];
+        /* Two renders kept, which firmware then retires without running: held, unsignalled. */
+        let (f1, _) = ok!(push(first.as_ptr()));
+        let (f2, s2) = ok!(push(unrun.as_ptr()));
+        assert_eq!(slot.mark_g17p_restart(false), (0, 2));
+        assert!(slot.kept_since().is_some());
+        assert_eq!(slot.retire_hardirq(s2, 1), 0);
+        assert!(!signalled(&f1) && !signalled(&f2));
+        assert!(!slot.front_finished(s2));
+        assert_eq!(set(&mut members), ReplayDecision::Replay);
+        /* Taken out whole, in order, with their fences. */
+        slot.take_set(&mut parked);
+        assert_eq!(slot.in_flight(), 0);
+        assert_eq!(parked.len(), 2);
+        let p1 = ok!(parked.first());
+        assert_eq!(p1.fence.raw(), f1.raw());
+        assert!(slot.kept_since().is_none());
+        /* Published again under its own fence, it runs and retires with it. */
+        let mut prep = slot.prepare_replay(&p1.fence, false, p1.replays + 1);
+        first = [100, 200];
+        core::hint::black_box(&first);
+        let (again, s3) = ok!(slot.push_full(&mut prep, None, FwTimes::G17pRender(first.as_ptr())));
+        assert_eq!(again.raw(), f1.raw());
+        assert!(slot.attach_timestamps(s3, None).is_none());
+        assert_eq!(slot.retire_hardirq(s3, 1), 1);
+        assert!(signalled(&f1));
+        assert_eq!(error(&f1), 0);
+        /* A replay push undone leaves the fence to its queue, which ends it. */
+        let p2 = ok!(parked.get(1));
+        let mut prep = slot.prepare_replay(&p2.fence, false, p2.replays + 1);
+        let (_, s4) = ok!(slot.push_full(&mut prep, None, FwTimes::G17pRender(unrun.as_ptr())));
+        assert!(slot.rollback(s4, EIO));
+        assert!(!signalled(&f2));
+        p2.fence.set_error(ENODATA);
+        p2.fence.signal();
+        assert_eq!(error(&f2), ENODATA.to_errno());
+        /* A kept render that runs after the restart retires as before. */
+        let mut later: [u64; 2] = [0, 0];
+        let (f5, s5) = ok!(push(later.as_ptr()));
+        assert_eq!(slot.mark_g17p_restart(false), (0, 1));
+        later = [100, 200];
+        core::hint::black_box(&later);
+        assert_eq!(slot.retire_hardirq(s5, 1), 0);
+        assert_eq!(set(&mut members), ReplayDecision::Wait);
+        let through = ok!(members.first()).published;
+        slot.release_kept(through);
+        assert!(signalled(&f5));
+        assert_eq!(error(&f5), 0);
+        /* Something that ran after a dropped one fails the set. */
+        let mut ran: [u64; 2] = [0, 0];
+        let (f6, _) = ok!(push(unrun.as_ptr()));
+        let (f7, s7) = ok!(push(ran.as_ptr()));
+        assert_eq!(slot.mark_g17p_restart(false), (0, 2));
+        ran = [100, 200];
+        core::hint::black_box(&ran);
+        assert_eq!(slot.retire_hardirq(s7, 1), 0);
+        assert_eq!(set(&mut members), ReplayDecision::Fail);
+        slot.abort_all(ENODATA);
+        assert_eq!(
+            (error(&f6), error(&f7)),
+            (ENODATA.to_errno(), ENODATA.to_errno())
+        );
+        /* Compute: kept only when its words show it never ran; failed as before when firmware
+         * does not retire it. */
+        let comp = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(44, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        comp.set_replay_worker(worker.as_raw());
+        let zero: [u64; 2] = [5, 5];
+        let started: [u64; 2] = [10, 20];
+        let (c1, cs1) = ok!(comp.push_full(
+            &mut ok!(comp.prepare(true)),
+            None,
+            FwTimes::G17pCompute([0; 2]),
+        ));
+        comp.set_ticks(cs1, started.as_ptr());
+        let (c2, cs2) = ok!(comp.push_full(
+            &mut ok!(comp.prepare(true)),
+            None,
+            FwTimes::G17pCompute([0; 2]),
+        ));
+        comp.set_ticks(cs2, zero.as_ptr());
+        assert_eq!(comp.mark_g17p_restart(false), (1, 1));
+        comp.retire_hardirq(cs1, 1);
+        assert_eq!(error(&c1), ECANCELED.to_errno());
+        assert!(!signalled(&c2));
+        comp.fail_kept_compute(ECANCELED);
+        assert_eq!(error(&c2), ECANCELED.to_errno());
+        /* The worker goes only after the slots let it go. */
+        slot.set_replay_worker(core::ptr::null_mut());
+        comp.set_replay_worker(core::ptr::null_mut());
+        drop(worker);
+    }
+
     /// A G17P restart keeps the renders that had not started, and firmware runs them after it:
     /// the first publication after it still waits in firmware for the newest one
     /// (`Queue::keep_surviving_kicks`), as stock waits for every retained render whose fence has

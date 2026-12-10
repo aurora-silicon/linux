@@ -400,14 +400,24 @@ struct StampEntry {
     kick: u64,
     /// Its place in the device's publication order (`PUBLICATIONS`), from 1.
     published: u64,
-    /// G17P render: pending, unstarted, at a firmware restart (`mark_g17p_restart`). Firmware
-    /// runs it as usual afterwards; retired without its pass record, it did not run and ends
-    /// with ENODATA, never success (stock's `classify_unexecuted`, g17/replay.rs:41-46).
+    /// G17P: pending, unstarted, at a firmware restart (`mark_g17p_restart`). Firmware runs it
+    /// as usual afterwards, or retires it without running it: once retired it is held, with
+    /// what comes after it, until its queue decides (`restart_set`) whether its set runs again
+    /// (`take_set`), fails (`abort_all`) or retires as before (`release_kept`): then, retired
+    /// without its pass record, it did not run and ends with ENODATA, never success (stock's
+    /// `classify_unexecuted`, g17/replay.rs:41-46).
     unstarted_at_restart: bool,
     /// SKSM: the queues the command was published on in the QoS table (`set_qos`), the first
     /// `qos_owners` of them; they complete when the entry leaves the ring.
     qos: [QosOwner; 2],
     qos_owners: u8,
+    /// Its queue's decision lets it retire as before (`release_kept`).
+    released: bool,
+    /// How many times a restart dropped it unexecuted and it was published again (`take_set`).
+    replays: u8,
+    /// G17P compute: its `[start, end]` timestamp words, which firmware writes as it runs it
+    /// (`set_ticks`); null until set.
+    ticks: *const u64,
 }
 
 impl StampEntry {
@@ -424,6 +434,9 @@ impl StampEntry {
             unstarted_at_restart: false,
             qos: [QosOwner::NONE; 2],
             qos_owners: 0,
+            released: false,
+            replays: 0,
+            ticks: core::ptr::null(),
         }
     }
 }
@@ -454,6 +467,167 @@ fn g17p_pass(p: *const u64) -> [u64; 2] {
     }
 }
 
+/// One pending command in a G17P queue's decision on the work a firmware restart dropped
+/// (stock `replay::Group`, g17/replay.rs:7-25). Stock's `blamed` is not kept: a restart's
+/// collateral blame is no guilt, so its work stays replayable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReplayGroup {
+    /// Not failed: no restart found it guilty or interrupted it, nothing failed it since.
+    pub(crate) innocent: bool,
+    /// Retired by firmware without running, and none of it ran: it may run again.
+    pub(crate) abandoned: bool,
+    /// Already published again as often as it may be.
+    pub(crate) exhausted: bool,
+    /// Retired by firmware after running to its end.
+    pub(crate) ran: bool,
+    /// Retired by firmware without running to its end, but not to run again: it may have run
+    /// partly, or it was not pending at the restart.
+    pub(crate) lost: bool,
+}
+
+/// What a G17P queue does with the work a firmware restart dropped (stock `replay::Decision`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReplayDecision {
+    Replay,
+    /// Something may still run: look again once it retired.
+    Wait,
+    /// Never publish this set again: it retires as before (`StampSlot::release_kept`).
+    Refuse,
+    /// Firmware retired it all, but what it dropped cannot run again in order: it all fails.
+    Fail,
+}
+
+/// Stock's `replay::decide` (g17/replay.rs:39-87), its groups read in publication order and the
+/// first that decides stopping the walk. After a restart the firmware retires the groups it had
+/// started without running them, while those it had not run as usual. A set is published again
+/// only whole, so that nothing of it runs after a later command: a command that ran after a
+/// dropped one, or a dropped one that started or was not pending at the restart, fails the set;
+/// one that ran before every dropped one is left to retire. An exhausted front is replayed (its
+/// republication fails it, and the rest with it); an exhausted successor refuses the set.
+pub(crate) fn decide_replay(groups: impl Iterator<Item = ReplayGroup>) -> ReplayDecision {
+    let mut front_exhausted = None;
+    let mut successor_exhausted = false;
+    let mut dropped = false;
+    let mut unordered = false;
+    for group in groups {
+        if !group.innocent {
+            return ReplayDecision::Refuse;
+        }
+        if group.ran {
+            if !dropped {
+                return ReplayDecision::Wait;
+            }
+            unordered = true;
+            continue;
+        }
+        if group.lost {
+            dropped = true;
+            unordered = true;
+            continue;
+        }
+        if !group.abandoned {
+            return ReplayDecision::Wait;
+        }
+        dropped = true;
+        match front_exhausted {
+            None => front_exhausted = Some(group.exhausted),
+            Some(_) => successor_exhausted |= group.exhausted,
+        }
+    }
+    if unordered {
+        return ReplayDecision::Fail;
+    }
+    match front_exhausted {
+        Some(true) => ReplayDecision::Replay,
+        Some(false) if !successor_exhausted => ReplayDecision::Replay,
+        _ => ReplayDecision::Refuse,
+    }
+}
+
+/// The record a pending G17P command is judged by after a restart (`restart_group`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RestartRecord {
+    /// A render's pass `[tiler start, fragment end]` (`g17p_pass`).
+    Render([u64; 2]),
+    /// A compute command's timestamp words `[start, end]` (`StampEntry::ticks`).
+    Compute([u64; 2]),
+    /// Neither, or not readable: it is never published again.
+    None,
+}
+
+/// Ticks a G17P compute record of a command a restart cancelled spans at most: stock reads one
+/// that ends no later as unexecuted (`CANCELLED_TICKS` and `unexecuted`,
+/// g17/queue/compute/retirement.rs:150-162).
+const CANCELLED_TICKS: u64 = 1;
+
+/// A pending G17P command as `decide_replay` takes it, after a restart: its `record`, whether
+/// its stamp covers it (firmware retired it), whether the restart kept it to run after it
+/// (`StampEntry::unstarted_at_restart`) and whether it failed. A render ran when both its tiler
+/// start and fragment end are written (stock `Snapshot::executed`, g17/queue/render/
+/// retirement.rs:122-124); a compute command did not when its words start and end together
+/// (stock `retirement::unexecuted`). Only one the restart kept, with nothing of it written since,
+/// may run again: a render whose pass reads `[0, 0]` (stock `untouched`), a compute command whose
+/// words read unexecuted.
+pub(crate) fn restart_group(
+    record: RestartRecord,
+    covered: bool,
+    kept: bool,
+    failed: bool,
+) -> ReplayGroup {
+    let mut group = ReplayGroup {
+        innocent: !failed,
+        ..ReplayGroup::default()
+    };
+    if failed || !covered {
+        return group;
+    }
+    let (ran, untouched) = match record {
+        RestartRecord::Render([start, end]) => (start != 0 && end != 0, start == 0 && end == 0),
+        RestartRecord::Compute([start, end]) => {
+            let unexecuted =
+                start == end || (start != 0 && end >= start && end - start <= CANCELLED_TICKS);
+            (!unexecuted && start != 0 && end > start, unexecuted)
+        }
+        RestartRecord::None => (false, false),
+    };
+    if ran {
+        group.ran = true;
+    } else if kept && untouched {
+        group.abandoned = true;
+    } else {
+        group.lost = true;
+    }
+    group
+}
+
+/// One pending command of a G17P slot in its queue's decision after a restart (`restart_set`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SetMember {
+    /// Its place in the device's publication order: its queue's slots merge by it.
+    pub(crate) published: u64,
+    pub(crate) stamp: u64,
+    pub(crate) group: ReplayGroup,
+    /// A compute command a restart kept that firmware has not retired (`fail_kept_compute`).
+    pub(crate) kept_compute: bool,
+    /// Its queue let it retire as before (`release_kept`); it is about to.
+    pub(crate) released: bool,
+}
+
+/// A command a restart dropped, taken from its slot to be published again (`take_set`).
+pub(crate) struct Parked {
+    pub(crate) stamp: u64,
+    pub(crate) published: u64,
+    pub(crate) fence: Fence,
+    pub(crate) timestamps: Option<KVec<TimestampWrite>>,
+    /// Its republications so far.
+    pub(crate) replays: u8,
+}
+
+/// `[start, end]` of a G17P compute command's timestamp words, 0 while unwritten.
+fn g17p_ticks(p: *const u64) -> [u64; 2] {
+    g17p_pass(p)
+}
+
 /// A stamp slot entry's fence allocated before the kick gate (`StampSlot::prepare`), and what
 /// `push_full` replaced that may sleep when released. Declared before the kick gate's guard so
 /// that it is dropped after the gate.
@@ -461,6 +635,9 @@ pub(crate) struct StampPrep {
     fence: Option<Fence>,
     is_compute: bool,
     stale: Option<KVec<TimestampWrite>>,
+    /// A command published again after a restart dropped it (`prepare_replay`): its
+    /// republications, this one included; 0 for a new command.
+    replays: u8,
 }
 
 struct StampSlotInner {
@@ -487,6 +664,14 @@ struct StampSlotInner {
     late_next: usize,
     /// SKSM: the QoS table this slot's commands were published in (`set_qos`).
     qos: Option<Arc<SksmQos>>,
+    /// The backlog worker of the queue this slot belongs to (`shim::Backlog::as_raw`), kicked
+    /// when work a restart kept needs its queue's decision (`restart_set`); null for none.
+    worker: *mut core::ffi::c_void,
+    /// When the last restart kept work of this slot to run after it (`now_ns`); 0 for none.
+    kept_at: u64,
+    /// Its queue waits for work of this slot to retire before it decides on what a restart
+    /// kept (`watch_restart`): each retirement tells `worker`.
+    watch: bool,
 }
 
 impl Drop for StampSlotInner {
@@ -515,7 +700,8 @@ impl StampSlotInner {
 const LATE_KICKS: usize = 16;
 
 // SAFETY: `vm_status_ptr` points to a pinned shmem vmap detached under `SpinLockIrq` before drop;
-// `FwTimes` records stay mapped while their entries can retire.
+// `FwTimes` records and `ticks` words stay mapped while their entries can retire; `worker` is
+// cleared under `SpinLockIrq` before its backlog is stopped.
 unsafe impl Send for StampSlotInner {}
 
 /// Per-QID O(1) retirement state.
@@ -639,6 +825,9 @@ impl StampSlot {
                 late_kicks: [0; LATE_KICKS],
                 late_next: 0,
                 qos: None,
+                worker: core::ptr::null_mut(),
+                kept_at: 0,
+                watch: false,
             }),
             settled_unfinished: AtomicU64::new(0),
             retired_mirror: AtomicU64::new(base_stamp),
@@ -752,7 +941,19 @@ impl StampSlot {
             fence: Some(Fence::from_fence(&fobj)),
             is_compute,
             stale: None,
+            replays: 0,
         })
+    }
+
+    /// What `push_full` takes to publish again, under its own `fence`, a command a restart
+    /// dropped unexecuted (`take_set`), for the `replays`th time. Allocates nothing.
+    pub(crate) fn prepare_replay(&self, fence: &Fence, is_compute: bool, replays: u8) -> StampPrep {
+        StampPrep {
+            fence: Some(fence.clone()),
+            is_compute,
+            stale: None,
+            replays,
+        }
     }
 
     /// Queue a command with the fence `prep` holds; `fw_times` is where firmware writes its
@@ -794,6 +995,9 @@ impl StampSlot {
                 unstarted_at_restart: false,
                 qos: [QosOwner::NONE; 2],
                 qos_owners: 0,
+                released: false,
+                replays: prep.replays,
+                ticks: core::ptr::null(),
             },
         );
         g.head = g.head.wrapping_add(1);
@@ -807,7 +1011,7 @@ impl StampSlot {
     /// entry's fence is signaled with `err`. Does nothing, and returns false, unless `stamp` is
     /// still the newest pending entry (for example after `abort_all()` took it).
     pub(crate) fn rollback(&self, stamp: u64, err: Error) -> bool {
-        let (fence, timestamps) = {
+        let (fence, timestamps, replayed) = {
             let mut g = self.inner.lock();
             if g.head == g.tail || g.next_stamp != stamp {
                 return false;
@@ -819,16 +1023,19 @@ impl StampSlot {
             let fence = g.ring[idx].fence.take();
             let timestamps = g.ring[idx].timestamps.take();
             g.complete_qos(idx);
+            let replayed = g.ring[idx].replays != 0;
             g.head = g.head.wrapping_sub(1);
             g.next_stamp = g.next_stamp.wrapping_sub(1);
             if g.head == g.tail {
                 self.progress_ns.store(0, Ordering::Relaxed);
             }
-            (fence, timestamps)
+            (fence, timestamps, replayed)
         };
         /* Task context: the timestamp vmaps may be released here. */
         drop(timestamps);
-        if let Some(f) = fence {
+        /* A command published again keeps its fence in its queue's replay (`prepare_replay`),
+         * which ends it. */
+        if let Some(f) = fence.filter(|_| !replayed) {
             f.set_error(err);
             f.signal();
         }
@@ -921,6 +1128,163 @@ impl StampSlot {
             }
         }
         None
+    }
+
+    /// The backlog worker of this slot's queue (`shim::Backlog::as_raw`), or null once it goes:
+    /// work a restart kept is held for its queue's decision only while there is one.
+    pub(crate) fn set_replay_worker(&self, worker: *mut core::ffi::c_void) {
+        self.inner.lock().worker = worker;
+    }
+
+    /// While `on`, tell the queue's worker of each retirement of this slot: its queue's decision
+    /// on what a restart kept waits for work here (`restart_set`).
+    pub(crate) fn watch_restart(&self, on: bool) {
+        self.inner.lock().watch = on;
+    }
+
+    /// G17P compute: the `[start, end]` timestamp words firmware writes for the newest command,
+    /// `stamp`, as it runs it, which a restart reads (`mark_g17p_restart`, `restart_set`).
+    pub(crate) fn set_ticks(&self, stamp: u64, ticks: *const u64) {
+        let mut g = self.inner.lock();
+        if g.head == g.tail {
+            return;
+        }
+        let idx = g.head.wrapping_sub(1) & STAMP_RING_MASK;
+        if g.ring[idx].stamp_value == stamp {
+            g.ring[idx].ticks = ticks;
+        }
+    }
+
+    /// Give the newest command, `stamp`, published again after a restart (`prepare_replay`),
+    /// the timestamp cells it had (`take_set`), before its kick is published. Returns them when
+    /// it is not the newest command.
+    pub(crate) fn attach_timestamps(
+        &self,
+        stamp: u64,
+        timestamps: Option<KVec<TimestampWrite>>,
+    ) -> Option<KVec<TimestampWrite>> {
+        let timestamps = timestamps?;
+        let mut g = self.inner.lock();
+        let idx = g.head.wrapping_sub(1) & STAMP_RING_MASK;
+        if g.head == g.tail || g.ring[idx].stamp_value != stamp {
+            return Some(timestamps);
+        }
+        g.ring[idx].timestamps = Some(timestamps);
+        g.host_ts_through = stamp;
+        None
+    }
+
+    /// When the last restart kept work of this slot to run after it (`now_ns`), while some of
+    /// it is pending and its queue has not decided on it (`restart_set`).
+    pub(crate) fn kept_since(&self) -> Option<u64> {
+        let g = self.inner.lock();
+        let mut i = g.tail;
+        while i != g.head {
+            let e = &g.ring[i & STAMP_RING_MASK];
+            if e.unstarted_at_restart && !e.released && e.failed.is_none() {
+                return Some(g.kept_at);
+            }
+            i = i.wrapping_add(1);
+        }
+        None
+    }
+
+    /// G17P: every pending command of the slot as its queue's decision on the work a restart
+    /// kept takes it (`restart_group`), oldest first, into `out`, which has room for
+    /// `STAMP_RING_SIZE` more. Firmware stores a command's records before its stamp, so a
+    /// covered command's are final.
+    pub(crate) fn restart_set(&self, out: &mut KVec<SetMember>) {
+        let g = self.inner.lock();
+        let mut i = g.tail;
+        while i != g.head {
+            let e = &g.ring[i & STAMP_RING_MASK];
+            i = i.wrapping_add(1);
+            let covered = e.stamp_value <= g.retired_stamp;
+            let record = match e.fw_times {
+                FwTimes::G17pRender(p) => RestartRecord::Render(g17p_pass(p)),
+                FwTimes::G17pCompute(_) if !e.ticks.is_null() => {
+                    RestartRecord::Compute(g17p_ticks(e.ticks))
+                }
+                _ => RestartRecord::None,
+            };
+            let kept = e.unstarted_at_restart && !e.released;
+            let member = SetMember {
+                published: e.published,
+                stamp: e.stamp_value,
+                group: restart_group(record, covered, kept, e.failed.is_some()),
+                kept_compute: kept
+                    && !covered
+                    && e.failed.is_none()
+                    && matches!(e.fw_times, FwTimes::G17pCompute(_)),
+                released: e.released,
+            };
+            if out.push_within_capacity(member).is_err() {
+                break;
+            }
+        }
+    }
+
+    /// Let the commands a restart kept, published no later than `through` (the device's
+    /// publication order), retire as before: their queue decided not to publish them again.
+    /// Any context.
+    pub(crate) fn release_kept(&self, through: u64) {
+        {
+            let mut g = self.inner.lock();
+            let mut i = g.tail;
+            while i != g.head {
+                let e = &mut g.ring[i & STAMP_RING_MASK];
+                i = i.wrapping_add(1);
+                if e.unstarted_at_restart && e.published <= through {
+                    e.released = true;
+                }
+            }
+        }
+        self.retire_to(None, shim::timer_counter());
+    }
+
+    /// Take every pending command out of the slot to publish it again (`prepare_replay`), oldest
+    /// first, into `out`, which has room for `STAMP_RING_SIZE` more: its queue decided that
+    /// firmware retired them all without running them (`decide_replay`). Their WorkNodes go
+    /// back, as for commands a recovery cancelled.
+    pub(crate) fn take_set(&self, out: &mut KVec<Parked>) {
+        let mut g = self.inner.lock();
+        while g.tail != g.head {
+            let idx = g.tail & STAMP_RING_MASK;
+            let Some(fence) = g.ring[idx].fence.take() else {
+                g.complete_qos(idx);
+                g.tail = g.tail.wrapping_add(1);
+                continue;
+            };
+            let e = &mut g.ring[idx];
+            let parked = Parked {
+                stamp: e.stamp_value,
+                published: e.published,
+                fence,
+                timestamps: e.timestamps.take(),
+                replays: e.replays,
+            };
+            e.unstarted_at_restart = false;
+            e.released = false;
+            /* It leaves the ring: its QoS owners complete, as at a retirement; its
+             * republication takes its own (`set_qos`). */
+            g.complete_qos(idx);
+            self.settled_unfinished
+                .fetch_max(parked.stamp, Ordering::AcqRel);
+            if let Err(back) = out.push_within_capacity(parked) {
+                /* No room: it stays, failed, to retire as before. */
+                let back = back.0;
+                let e = &mut g.ring[idx];
+                e.fence = Some(back.fence);
+                e.timestamps = back.timestamps;
+                e.failed = Some(ENODATA);
+                break;
+            }
+            g.tail = g.tail.wrapping_add(1);
+        }
+        g.kept_at = 0;
+        if g.tail == g.head {
+            self.progress_ns.store(0, Ordering::Relaxed);
+        }
     }
 
     /// Give the pending SKSM compute command whose kick timestamp ends in the 40 bits `kick` the
@@ -1082,13 +1446,17 @@ impl StampSlot {
     /// - A render whose tiler started and whose fragment end is unwritten was interrupted: the
     ///   restart drops it, and it may have run partly, so it fails with ECANCELED and is never
     ///   run again (stock `settle_interrupted_front`, g17/queue/render.rs:3236-3241).
-    /// - A render that has not started runs as usual after the restart (g17/replay.rs:41-46);
-    ///   retired without running, it ends with ENODATA (`unstarted_at_restart`).
+    /// - A render that has not started runs as usual after the restart (g17/replay.rs:41-46),
+    ///   or firmware retires it without running it (`unstarted_at_restart`).
+    /// - A compute command whose timestamp words show it never ran (stock's
+    ///   `retirement::unexecuted`, start and end together) is kept so too. Its queue fails it
+    ///   with ECANCELED, as before, unless firmware retires it soon (`KEPT_COMPUTE_NS`).
     /// - A render that finished both stages ran; it retires with its stamp.
-    /// - Any other command (G17P compute) fails with ECANCELED, as before.
+    /// - Any other command (a G17P compute command that started) fails with ECANCELED.
     ///
-    /// The failed ones end once every command before them retired (`retire_hardirq`). Returns
-    /// how many failed and how many were kept to run.
+    /// What was kept is held, once retired, for its queue's decision (`restart_set`); its
+    /// queue's worker is told. The failed ones end once every command before them retired
+    /// (`retire_hardirq`). Returns how many failed and how many were kept to run.
     pub(crate) fn mark_g17p_restart(&self, guilty: bool) -> (usize, usize) {
         let mut g = self.inner.lock();
         let (mut failed, mut kept) = (0, 0);
@@ -1099,25 +1467,73 @@ impl StampSlot {
             if e.failed.is_some() {
                 continue;
             }
-            let fail = match (guilty, e.fw_times) {
-                (true, _) => Some(EIO),
+            let keep = match (guilty, e.fw_times) {
+                (true, _) => Err(EIO),
                 (false, FwTimes::G17pRender(p)) => match g17p_pass(p) {
-                    [0, 0] => {
-                        e.unstarted_at_restart = true;
-                        kept += 1;
-                        None
-                    }
-                    [s, e] if s != 0 && e != 0 => None,
-                    _ => Some(ECANCELED),
+                    [0, 0] => Ok(true),
+                    [s, e] if s != 0 && e != 0 => Ok(false),
+                    _ => Err(ECANCELED),
                 },
-                (false, _) => Some(ECANCELED),
+                (false, FwTimes::G17pCompute(_)) if !e.ticks.is_null() => {
+                    match restart_group(
+                        RestartRecord::Compute(g17p_ticks(e.ticks)),
+                        true,
+                        true,
+                        false,
+                    ) {
+                        ReplayGroup {
+                            abandoned: true, ..
+                        } => Ok(true),
+                        _ => Err(ECANCELED),
+                    }
+                }
+                (false, _) => Err(ECANCELED),
             };
-            if fail.is_some() {
-                e.failed = fail;
-                failed += 1;
+            match keep {
+                Ok(true) => {
+                    e.unstarted_at_restart = true;
+                    e.released = false;
+                    kept += 1;
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    e.failed = Some(err);
+                    failed += 1;
+                }
+            }
+        }
+        if kept != 0 {
+            g.kept_at = now_ns();
+            if !g.worker.is_null() {
+                // SAFETY: a set `worker` is its queue's live backlog, cleared under this lock
+                // before it is stopped.
+                unsafe { shim::backlog_kick_raw(g.worker) };
             }
         }
         (failed, kept)
+    }
+
+    /// Fail with `err` the compute commands a restart kept (`mark_g17p_restart`) that firmware
+    /// has not retired, which end then as they did before compute was kept. Any context.
+    pub(crate) fn fail_kept_compute(&self, err: Error) {
+        {
+            let mut g = self.inner.lock();
+            let retired = g.retired_stamp;
+            let mut i = g.tail;
+            while i != g.head {
+                let e = &mut g.ring[i & STAMP_RING_MASK];
+                i = i.wrapping_add(1);
+                if e.unstarted_at_restart
+                    && !e.released
+                    && e.failed.is_none()
+                    && e.stamp_value > retired
+                    && matches!(e.fw_times, FwTimes::G17pCompute(_))
+                {
+                    e.failed = Some(err);
+                }
+            }
+        }
+        self.retire_to(None, shim::timer_counter());
     }
 
     /// G17P render pair: a firmware restart blamed its work as collateral (stock
@@ -1213,7 +1629,8 @@ impl StampSlot {
             return false;
         }
         let e = &g.ring[g.tail & STAMP_RING_MASK];
-        if e.failed.is_some() {
+        /* Work a restart kept waits for its queue's decision, not for a retirement. */
+        if e.failed.is_some() || (e.unstarted_at_restart && !e.released && !g.worker.is_null()) {
             return false;
         }
         match e.fw_times {
@@ -1301,11 +1718,24 @@ impl StampSlot {
              * entry before it retired. */
             while g.tail != g.head {
                 let idx = g.tail & STAMP_RING_MASK;
-                let mut failed = g.ring[idx].failed.take();
                 let stamp = g.ring[idx].stamp_value;
-                if failed.is_none() && stamp > g.retired_stamp {
+                let e = &g.ring[idx];
+                if e.failed.is_none() && stamp > g.retired_stamp {
                     break;
                 }
+                /* Work a G17P restart kept, which firmware has retired: held, with what comes
+                 * after it, until its queue decides whether it runs again (`restart_set`). */
+                if e.failed.is_none()
+                    && e.unstarted_at_restart
+                    && !e.released
+                    && !g.worker.is_null()
+                {
+                    // SAFETY: a set `worker` is its queue's live backlog, cleared under this lock
+                    // before it is stopped.
+                    unsafe { shim::backlog_kick_raw(g.worker) };
+                    break;
+                }
+                let mut failed = g.ring[idx].failed.take();
                 /* A completed command's firmware ticks go to its user timestamp cells and its
                  * file's busy time; without them the cells get the retirement time. A G17P
                  * command firmware retired without running it never reports success: it ends
@@ -1406,6 +1836,11 @@ impl StampSlot {
             }
             self.retired_mirror
                 .store(g.retired_stamp, Ordering::Release);
+            if retired != 0 && g.watch && !g.worker.is_null() {
+                // SAFETY: a set `worker` is its queue's live backlog, cleared under this lock
+                // before it is stopped.
+                unsafe { shim::backlog_kick_raw(g.worker) };
+            }
             if retired != 0 {
                 let now = now_ns();
                 let since = if g.head == g.tail { 0 } else { now };
