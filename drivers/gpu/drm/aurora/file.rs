@@ -308,7 +308,9 @@ impl AuroraFile {
         /* Every queue takes the hint; only SKSM queues use it (sharing WorkNodes). */
         args.feat_compat |=
             u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_NO_QUERY_ACCESS);
-        if reg.compute_policy.is_some() {
+        /* HAL400 plans no compute resources (`ring::RenderLimits::hal400`): stock g18 reports its
+         * own G18 feature and no M5 one (g18/drm.rs:214-219). */
+        if reg.compute_policy.is_some() && !reg.spec.is_hal400() {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_RESOURCES);
         }

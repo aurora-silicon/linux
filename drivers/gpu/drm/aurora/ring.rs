@@ -36,7 +36,8 @@ const AS_BUILD: u32 = uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_AS_BUILD
 const NO_QUERY_ACCESS: u32 = uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_NO_QUERY_ACCESS;
 /// Compute flags of the HAL300 command set, which has no AS-build flag (stock
 /// g17/command.rs:999-1013).
-const M5_COMPUTE_FLAGS: u32 = uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_USES_MATRIX
+const USES_MATRIX: u32 = uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_USES_MATRIX;
+const M5_COMPUTE_FLAGS: u32 = USES_MATRIX
     | uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_VISIBLE_COMPLETION
     | NO_QUERY_ACCESS;
 
@@ -98,6 +99,13 @@ pub(crate) struct RenderLimits {
     /// Render packets take `DRM_AURORA_SUB_ATTACHMENTS` (`DRM_AURORA_FEAT_RENDER_ATTACHMENTS`):
     /// where a queue runs its renders on two pairs, which the attachments order.
     pub(crate) attachments: bool,
+    /// HAL400: a compute packet with a sampler heap or samplers, matrix operations or a
+    /// `DRM_AURORA_SUB_RESOURCES` sub-block is refused with EOPNOTSUPP. Stock g18 admits none of
+    /// them: its compute admission refuses a sampler heap, samplers and every flag outside its
+    /// own (g18/drm.rs:966-975), and the G18 resource plan is its own UAPI, not the M5 one
+    /// (:976-1001, 1016). Its compute kick entries never set the matrix bit 63
+    /// (g18/queue/probe.rs:336).
+    pub(crate) hal400: bool,
 }
 
 impl RenderLimits {
@@ -124,6 +132,7 @@ impl RenderLimits {
             render_flags,
             compute_flags,
             attachments: spec.render_pairs() > 1,
+            hal400: spec.is_hal400(),
         }
     }
 
@@ -192,6 +201,7 @@ impl RenderLimits {
         render_flags: RENDER_FLAGS | M5_RENDER_FLAGS,
         compute_flags: M5_COMPUTE_FLAGS,
         attachments: true,
+        hal400: false,
     };
 }
 
@@ -460,6 +470,13 @@ pub(crate) fn decode_packet(
             {
                 return Err(EINVAL);
             }
+            if limits.hal400
+                && (c.sampler_heap != 0
+                    || c.sampler_count != 0
+                    || c.compute_flags & USES_MATRIX != 0)
+            {
+                return Err(EOPNOTSUPP);
+            }
             limits.check_compute(&c)?;
             out.compute = c;
             off += COMPUTE_SIZE;
@@ -491,11 +508,16 @@ pub(crate) fn decode_packet(
                 out.has_timestamps = true;
             }
             uapi::drm_aurora_sub_type_DRM_AURORA_SUB_RESOURCES => {
+                let is_compute =
+                    u32::from(hdr.type_) == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE;
+                if is_compute && limits.hal400 {
+                    return Err(EOPNOTSUPP);
+                }
                 let res = resources.ok_or(EOPNOTSUPP)?;
                 if out.has_resources {
                     return Err(EINVAL);
                 }
-                if u32::from(hdr.type_) == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE {
+                if is_compute {
                     out.compute_plan =
                         decode_compute_resources(pkt, pay_off, pay_len, sub.count, res)?;
                 } else if res.render {

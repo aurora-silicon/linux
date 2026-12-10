@@ -7407,6 +7407,127 @@ mod tests {
         }
     }
 
+    /// HAL400 compute admission is stock g18's (g18/drm.rs:966-975): a sampler heap, samplers,
+    /// matrix operations and an M5 resources sub-block are refused with EOPNOTSUPP, where a
+    /// HAL300 GPU takes them, and a plain compute packet passes on both. The command keeps d62a
+    /// at 0 (0x1a458 = 0x10c08860), as stock writes it for a command without the texture-state
+    /// flag (g18/initdata/application_compute.rs:106-116), which drm/aurora's UAPI does not have.
+    #[test]
+    fn test_hal400_compute_admission_matches_stock() {
+        let hal400 = ring::RenderLimits::of(ok!(chip::lookup_by_id(0x8152)));
+        let m5 = ring::RenderLimits::KUNIT;
+        assert!(hal400.hal400 && !m5.hal400);
+        let hsz = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
+        let csz = core::mem::size_of::<uapi::drm_aurora_pkt_compute>();
+        let decode = |c: &uapi::drm_aurora_pkt_compute, lim: &ring::RenderLimits| {
+            let mut buf = [0u8; 128];
+            let hdr = uapi::drm_aurora_pkt_hdr {
+                type_: uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16,
+                flags: 0,
+                size_bytes: (hsz + csz) as u32,
+            };
+            let off = put_pod(&mut buf, 0, &hdr);
+            put_pod(&mut buf, off, c);
+            ring::decode_packet(buf.get(..hsz + csz).ok_or(EFAULT)?, lim, None).map(|_| ())
+        };
+        let plain = uapi::drm_aurora_pkt_compute {
+            cdm_ctrl_stream_base: 0x10_0000_4000,
+            cdm_ctrl_stream_end: 0x10_0000_8000,
+            ..Default::default()
+        };
+        assert!(decode(&plain, &hal400).is_ok());
+        assert!(decode(&plain, &m5).is_ok());
+        for refused in [
+            uapi::drm_aurora_pkt_compute {
+                sampler_heap: 0x10_0001_0000,
+                ..plain
+            },
+            uapi::drm_aurora_pkt_compute {
+                sampler_count: 4,
+                ..plain
+            },
+            uapi::drm_aurora_pkt_compute {
+                compute_flags: uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_USES_MATRIX,
+                ..plain
+            },
+        ] {
+            assert_eq!(decode(&refused, &hal400).err(), Some(EOPNOTSUPP));
+            assert!(decode(&refused, &m5).is_ok());
+        }
+
+        let policy = ok!(j714s_policy());
+        let res = ring::PlanResources {
+            policy: &policy,
+            priority: 2,
+            render: true,
+            render_v2: true,
+        };
+        let mut buf: KVec<u8> = ok!(KVec::with_capacity(
+            uapi::DRM_AURORA_MAX_PKT_BYTES as usize,
+            GFP_KERNEL
+        ));
+        ok!(buf.resize(uapi::DRM_AURORA_MAX_PKT_BYTES as usize, 0, GFP_KERNEL));
+        let n = compute_resources_packet(&mut buf, &[program(0, 0, 0, 0, 0, 64)], |_| {});
+        let pkt = ok!(buf.get(..n));
+        assert_eq!(
+            ring::decode_packet(pkt, &hal400, Some(&res)).err(),
+            Some(EOPNOTSUPP)
+        );
+        assert!(ring::decode_packet(pkt, &m5, Some(&res)).is_ok());
+
+        let args = cmd::SksmComputeArgs {
+            desc_low_va: 0x70_0800_4000,
+            preempt_gva: 0x80_1100_0000,
+            operand_gva: 0x70_0810_0000,
+            usage_gva: 0,
+            usage_fw_va: 0,
+            cdm_base_va: 0x10_0040_4000,
+            cdm_end_va: 0x10_0040_40fc,
+            sampler_heap_va: 0,
+            sampler_count: 0,
+            usc_exec_base: 0,
+            work_state_va: 0xffff_fe00_1400_4100,
+            work_state_word: 0x41,
+            free_list_slot: 1,
+            free_list_control_va: 0xffff_fe00_1500_0000,
+            stamp_va: 0xffff_fe00_1600_0000,
+            aux_stamp_va: 0xffff_fe00_1600_0040,
+            status_va: [0; 2],
+            ts_start_va: 0xffff_fe00_1600_0080,
+            ts_end_va: 0xffff_fe00_1600_00c0,
+            qid: 11,
+            context_id: 8,
+            context_generation: 0,
+            kick_ts: 1,
+            kick_count: 0,
+            parent_pipelined: false,
+            stamp_val: 1 << 8,
+            num_clusters: 2,
+            matrix_ops: false,
+            resource_control: 0,
+            resource_policy: 0,
+            g17d: false,
+            common26: true,
+        };
+        let mut d = [0u8; cmd::HAL400_COMPUTE_BYTES];
+        cmd::encode_sksm_compute_hal400(&mut d, &args, chip::M5_J873.operand);
+        let rd = |off: usize, len: usize| -> u64 {
+            let mut b = [0u8; 8];
+            if let (Some(dst), Some(src)) = (b.get_mut(..len), d.get(off..off + len)) {
+                dst.copy_from_slice(src);
+            }
+            u64::from_le_bytes(b)
+        };
+        let mut texture = 0usize;
+        for i in 0..rd(0x18, 2) as usize {
+            if rd(0x40 + i * 12, 4) == 0x1a458 {
+                assert_eq!(rd(0x40 + i * 12 + 4, 8), 0x10c0_8860);
+                texture += 1;
+            }
+        }
+        assert_eq!(texture, 1);
+    }
+
     /// The HAL400 GPU's compute kick entries are stock's, word for word: each digest is that of
     /// stock's own entry (`prepare_m5_sksm_entry` with the operands of
     /// `prepare_application_compute_rebind`, g18/queue/probe.rs:331-347) for the queue's first and
