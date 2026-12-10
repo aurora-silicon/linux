@@ -763,6 +763,9 @@ pub(crate) struct Engine {
     /// Absolute deadline (`ktime_get_ns`) for busy-state same-queue horizon micro-coalescing
     /// (0 when no batch is held).
     pub(crate) coalesce_deadline_ns: u64,
+    /// A ready render has waited for compute flights to retire and has not been picked since
+    /// (`Firmware::render_waits_on_compute`). While set, no compute is published.
+    pub(crate) render_waits_compute: bool,
     /// Progress tracking of the oldest flights of compute pipes `0..COMPUTE_PIPES` and of each
     /// render pair (`COMPUTE_PIPES + pair`; stages `COMPUTE_PIPES + 2 * pair + {0, 1}`).
     pub(crate) progress_flight: [u64; sizes::COMPUTE_PIPES + sizes::RENDER_PAIRS],
@@ -817,6 +820,7 @@ impl Engine {
             housekeeping_owed: false,
             held_wait: false,
             coalesce_deadline_ns: 0,
+            render_waits_compute: false,
             progress_flight: [0; sizes::COMPUTE_PIPES + sizes::RENDER_PAIRS],
             progress: [None; sizes::COMPUTE_PIPES + 2 * sizes::RENDER_PAIRS],
             stats: KBox::zeroed(GFP_KERNEL)?,
@@ -861,9 +865,12 @@ impl Engine {
     /// least recently, then submission order. `QueueState::priority` is
     /// `DRM_ASAHI_PRIORITY_REALTIME - priority` as `file.rs` passes it, so a smaller value
     /// outranks.
-    fn pick(&self) -> Option<usize> {
+    fn pick(&self, hold_compute: bool) -> Option<usize> {
         let mut best: Option<usize> = None;
         for (i, job) in self.pending.iter().enumerate() {
+            if hold_compute && is_compute_next(job) {
+                continue;
+            }
             // Exact per-command predecessors may retire before their entire job. Let the
             // predecessor job advance rather than idling behind a waiting younger job.
             if matches!(job.check_command_dependencies(job.progress.sent()), Err(e) if e == EAGAIN)
@@ -898,6 +905,11 @@ impl Engine {
 /// A command from the retained userspace snapshot.
 fn command(job: &Job, k: u32) -> Option<&Command> {
     job.commands.get(k as usize)
+}
+
+/// Whether `job`'s next unsent command is a compute dispatch.
+fn is_compute_next(job: &Job) -> bool {
+    matches!(command(job, job.progress.sent()), Some(Command::Compute(_)))
 }
 
 /// Pushes a job's completion; [`Job::complete`] only acts the first time.
@@ -1232,10 +1244,18 @@ impl Firmware {
         {
             self.engine.handoff_avoid_pipes = 0;
             self.engine.handoff_avoid_pairs = 0;
-            let Some(index) = self.engine.pick() else {
+            let hold_compute = self.render_waits_on_compute();
+            let Some(index) = self.engine.pick(hold_compute) else {
                 break;
             };
             let mut job = self.engine.pending[index].clone();
+            if matches!(command(&job, job.progress.sent()), Some(Command::Render(_)))
+                && !self.engine.flights.iter().any(|f| f.computes != 0)
+            {
+                // Served: no compute is left to wait for, so this render is published now or
+                // waits for something else, and compute need not stay held for it.
+                self.engine.render_waits_compute = false;
+            }
             // Even a failed job may have an earlier command in flight. An aggregate
             // error fence must not race that command's access to user buffers: healthy
             // non-InitBM commands (compute or warm-PB render of any VM) queue behind
@@ -1267,7 +1287,7 @@ impl Firmware {
                     if i == index || (i > index && Arc::ptr_eq(&cand.queue, &job.queue)) {
                         continue;
                     }
-                    if !self.can_queue_behind(cand) {
+                    if (hold_compute && is_compute_next(cand)) || !self.can_queue_behind(cand) {
                         continue;
                     }
                     // Preserve per-queue FIFO: never jump a later job of a queue ahead of
@@ -1574,6 +1594,52 @@ impl Firmware {
         (0..sizes::RENDER_PAIRS).min_by_key(|&pair| load[pair])
     }
 
+    /// Whether no compute may be published because a ready render at the head of its queue
+    /// waits for compute flights to retire (where [`Self::render_beside_compute`] is false, see
+    /// [`Self::needs_engine_drain`]). The render then waits only for the compute already in
+    /// flight, not for whatever the compute queues keep submitting. The hold lasts until that
+    /// render is picked, so a higher-priority compute queue cannot take the engine back in the
+    /// moment its last flight retires.
+    fn render_waits_on_compute(&mut self) -> bool {
+        if self.render_beside_compute() || !self.ready_render_pending() {
+            self.engine.render_waits_compute = false;
+        } else if self.engine.flights.iter().any(|f| f.computes != 0) {
+            self.engine.render_waits_compute = true;
+        }
+        self.engine.render_waits_compute
+    }
+
+    /// Whether a render may run beside compute of its own VM ([`super::hw::Config`]). Where it
+    /// may not, a render waits for every compute flight to retire, of any VM.
+    fn render_beside_compute(&self) -> bool {
+        self.cfg.render_beside_compute
+    }
+
+    /// Compute flights the engine may hold at once. Where a render may not run beside compute,
+    /// no more compute is in flight than one VM may run at once, so a render that arrives waits
+    /// for about one dispatch rather than for every dispatch queued ahead of it.
+    fn compute_flight_cap(&self) -> usize {
+        if self.render_beside_compute() {
+            params::compute_flights()
+        } else {
+            params::compute_flights().min(super::hw::sizes::MAX_VM_COMPUTE_PIPES)
+        }
+    }
+
+    /// Whether a render is the head job of its queue with its command dependencies met.
+    fn ready_render_pending(&self) -> bool {
+        self.engine.pending.iter().enumerate().any(|(i, job)| {
+            matches!(command(job, job.progress.sent()), Some(Command::Render(_)))
+                && !self.engine.pending[..i]
+                    .iter()
+                    .any(|e| Arc::ptr_eq(&e.queue, &job.queue))
+                && !matches!(
+                    job.check_command_dependencies(job.progress.sent()),
+                    Err(e) if e == EAGAIN
+                )
+        })
+    }
+
     /// Whether `job` requires `self.engine.flights` to drain to empty before it can
     /// publish (so `alt`-class bypass must not keep refilling the engine ahead of it).
     fn needs_engine_drain(&self, job: &Arc<Job>) -> bool {
@@ -1589,6 +1655,7 @@ impl Firmware {
         } else {
             0
         };
+        let beside_compute = self.render_beside_compute();
         job.vm.status.get() != 0
             || self.engine.flights.iter().any(|f| {
                 f.doomed
@@ -1596,7 +1663,9 @@ impl Firmware {
                     || f.initbm
                     || (is_compute && scs_compute_conflict(f, &job.vm, is_rt_compute))
                     || (is_compute && compute_uma_conflict(f, &job.vm, uma_mask))
-                    || (is_render && f.computes != 0 && !Arc::ptr_eq(&f.job.vm, &job.vm))
+                    || (is_render
+                        && f.computes != 0
+                        && (!beside_compute || !Arc::ptr_eq(&f.job.vm, &job.vm)))
                     || (is_render
                         && f.renders != 0
                         && (f.mesh_output || is_mesh_render)
@@ -1817,7 +1886,7 @@ impl Firmware {
                     && !uma_conflict
                     && !self.slots.compute_uma_quarantined(uma_mask)
                     && !waits_for_timestamps
-                    && compute_count < params::compute_flights()
+                    && compute_count < self.compute_flight_cap()
                     && !self.slots.compute_exhausted()
                     && super::recovery::logic::next_ordinal(e.ordinal).is_some()
                     && job
@@ -1832,7 +1901,10 @@ impl Firmware {
                 let cross_vm = e.handoff_avoid_pairs & (1u8 << pair) != 0
                     || e.flights
                         .iter()
-                        .any(|f| cross_vm_render_conflict(f, &job.vm, pair, r.mesh_output()));
+                        .any(|f| {
+                            cross_vm_render_conflict(f, &job.vm, pair, r.mesh_output())
+                                || (f.computes != 0 && !self.render_beside_compute())
+                        });
                 let render_count: usize = e.flights.iter().map(|f| f.renders as usize).sum();
                 !cross_vm
                     && render_count < params::render_flights()
@@ -2896,7 +2968,10 @@ impl Firmware {
                     .engine
                     .flights
                     .iter()
-                    .any(|fl| cross_vm_render_conflict(fl, &job.vm, pair, head_mesh))
+                    .any(|fl| {
+                        cross_vm_render_conflict(fl, &job.vm, pair, head_mesh)
+                            || (fl.computes != 0 && !self.render_beside_compute())
+                    })
             {
                 return Err(EAGAIN);
             }

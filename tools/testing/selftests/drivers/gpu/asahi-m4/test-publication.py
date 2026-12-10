@@ -251,6 +251,9 @@ impl Job {
     fn mark_terminal_retired(&self)->Result{assert!(!self.progress.pending.load(Ordering::Relaxed));self.terminal_marked.store(true,Ordering::Relaxed);Ok(())}
 }
 fn command(job:&Job,k:u32)->Option<&Command>{job.commands.get(k as usize)}
+__IS_COMPUTE_NEXT__
+// Config::render_beside_compute: true as on the T8132; tests set false for the T8122 (linux#5407).
+thread_local!{static RENDER_BESIDE_COMPUTE:core::cell::Cell<bool>=const{core::cell::Cell::new(true)};}
 type Completions=Vec<(u32,Result)>;
 fn complete(done:&mut Completions,job:&Arc<Job>,result:Result){done.push((job.id,result));}
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -263,7 +266,7 @@ impl Flight{fn new(job:Arc<Job>)->Self{Self{mesh_output:false,job,claims:Claims,
 __SCS_COMPUTE_CONFLICT__
 __COMPUTE_UMA_CONFLICT__
 __CROSS_VM_RENDER_CONFLICT__
-struct Engine{ordinal:u64,draw:u64,pending:Vec<Arc<Job>>,flights:Vec<Flight>,frozen:bool,turn:u64,stats:Stats,chan_wait:bool,slot_wait:bool,held_wait:bool,handoff_avoid_pipes:u32,handoff_avoid_pairs:u8,coalesce_deadline_ns:u64}
+struct Engine{ordinal:u64,draw:u64,pending:Vec<Arc<Job>>,flights:Vec<Flight>,frozen:bool,turn:u64,stats:Stats,chan_wait:bool,slot_wait:bool,held_wait:bool,handoff_avoid_pipes:u32,handoff_avoid_pairs:u8,coalesce_deadline_ns:u64,render_waits_compute:bool}
 impl Engine {
     __PICK__
     __UNPEND__
@@ -377,6 +380,9 @@ impl Firmware {
     __RENDER_PAIR_FOR__
     __RENDER_HANDOFF_PAIR__
     __NEEDS_ENGINE_DRAIN__
+    fn render_beside_compute(&self)->bool{crate::RENDER_BESIDE_COMPUTE.with(|c|c.get())}
+    __RENDER_WAITS_ON_COMPUTE__
+    __READY_RENDER_PENDING__
     __RENDER_CAN_PIPELINE__
     __HOLD_CAUSE_FN__
     __NOTE_HOLD__
@@ -445,7 +451,7 @@ fn job(id:u32,render:bool,sent:u32,dependency:Result)->Arc<Job>{
 }
 fn firmware(jobs:Vec<Arc<Job>>,stages:Vec<(Result,bool)>)->Firmware{
     Firmware{session:Session{shared:Shared{sleeping:AtomicBool::new(false)},rings:vec![],ring_fail:false,checks:AtomicU32::new(0),transports:AtomicU32::new(0)},objects:Checks,recovery:Recovery{error:None,publication_wait_deadline:None},
-        engine:Engine{ordinal:0,draw:0,pending:jobs,flights:vec![],frozen:false,turn:0,stats:Stats::default(),chan_wait:false,slot_wait:false,held_wait:false,handoff_avoid_pipes:0,handoff_avoid_pairs:0,coalesce_deadline_ns:0},
+        engine:Engine{ordinal:0,draw:0,pending:jobs,flights:vec![],frozen:false,turn:0,stats:Stats::default(),chan_wait:false,slot_wait:false,held_wait:false,handoff_avoid_pipes:0,handoff_avoid_pairs:0,coalesce_deadline_ns:0,render_waits_compute:false},
         slots:Slots{compute_exhausted:false,render_exhausted:false,releases:0,quarantines:0},pools:Pools{exhausted:false,exhausted_vm:None,block_pipeline_vm:None},power:Power::default(),
         unavailable:vec![],stages:stages.into_iter().map(|(result,visible)|Stage{result,visible}).collect(),
         retained:vec![],attempted:vec![],fail_stops:0,allow_behind:false,block_render_behind:false,block_compute_behind:false,
@@ -617,6 +623,59 @@ fn firmware(jobs:Vec<Arc<Job>>,stages:Vec<(Result,bool)>)->Firmware{
         assert_eq!(f.publish_checked(&mut done),Ok(()));
         assert_eq!(f.attempted,[3,2]);
         assert_eq!(f.engine.pending.len(),1);
+    }
+    #[test]fn a_waiting_render_holds_new_compute_until_it_is_served(){
+        // linux#5407 (T8122): a render never runs beside compute. While a ready render waits
+        // for the compute in flight, newer compute is not published, even from a
+        // higher-priority queue, and the hold lasts until the render is picked.
+        crate::RENDER_BESIDE_COMPUTE.with(|c|c.set(false));
+        let vm1=mk_vm(1);
+        let mk_prio=|id:u32,render:bool,priority:u32|Arc::new(Job{
+            id,vm:vm1.clone(),
+            queue:Queue::new(0,priority),
+            progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
+            commands:vec![if render{Command::Render(RenderCommand)}else{Command::Compute(ComputeCommand{query_access:false,rt:false})}],
+            dependency:Ok(()),terminal_marked:AtomicBool::new(false),resources:Resources,
+        });
+        let c_active=mk_prio(1,false,1);
+        let c_high=mk_prio(2,false,1);
+        let r_low=mk_prio(3,true,3);
+        let mut f=firmware(vec![c_high,r_low],vec![(Ok(()),true),(Ok(()),true)]);
+        let mut active=Flight::new(c_active);
+        active.computes=1;
+        f.engine.flights.push(active);
+        f.allow_behind=true;
+        let mut done=vec![];
+        assert_eq!(f.publish_checked(&mut done),Ok(()));
+        assert!(f.attempted.is_empty());
+        assert!(f.engine.render_waits_compute);
+        assert_eq!(f.publish_checked(&mut done),Ok(()));
+        assert!(f.attempted.is_empty());
+        // The compute retires: the render goes first, then the held compute.
+        f.engine.flights.clear();
+        assert_eq!(f.publish_checked(&mut done),Ok(()));
+        assert_eq!(f.attempted.first(),Some(&3));
+        assert!(!f.engine.render_waits_compute);
+        crate::RENDER_BESIDE_COMPUTE.with(|c|c.set(true));
+    }
+    #[test]fn no_hold_where_renders_may_run_beside_compute(){
+        let vm1=mk_vm(1);
+        let mk_prio=|id:u32,render:bool,priority:u32|Arc::new(Job{
+            id,vm:vm1.clone(),
+            queue:Queue::new(0,priority),
+            progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
+            commands:vec![if render{Command::Render(RenderCommand)}else{Command::Compute(ComputeCommand{query_access:false,rt:false})}],
+            dependency:Ok(()),terminal_marked:AtomicBool::new(false),resources:Resources,
+        });
+        let mut f=firmware(vec![mk_prio(2,false,1),mk_prio(3,true,3)],vec![(Ok(()),true),(Ok(()),true)]);
+        let mut active=Flight::new(mk_prio(1,false,1));
+        active.computes=1;
+        f.engine.flights.push(active);
+        f.allow_behind=true;
+        let mut done=vec![];
+        assert_eq!(f.publish_checked(&mut done),Ok(()));
+        assert_eq!(f.attempted,[2,3]);
+        assert!(!f.engine.render_waits_compute);
     }
     #[test]fn alt_bypass_does_not_starve_same_vm_initbm_render(){
         let vm1=mk_vm(1);
@@ -949,6 +1008,8 @@ mod queue_behind_scope {
         __RENDER_PAIR_FOR__
         __RENDER_HANDOFF_PAIR__
         __NEEDS_ENGINE_DRAIN__
+        fn render_beside_compute(&self)->bool{crate::RENDER_BESIDE_COMPUTE.with(|c|c.get())}
+        __COMPUTE_FLIGHT_CAP__
         __RENDER_CAN_PIPELINE__
         __BLOCKED_ON_SLOT_HEADROOM__
         __CAN_QUEUE_BEHIND__
@@ -1248,6 +1309,17 @@ mod queue_behind_scope {
         p.engine.flights=vec![mk_flight(vm1_r.clone(),0,1),mk_flight(vm1_c.clone(),1,0)];
         assert!(!p.can_queue_behind(&vm2_r) && p.needs_engine_drain(&vm2_r));
         assert!(!p.can_queue_behind(&vm2_c) && p.needs_engine_drain(&vm2_c));
+        // Where a render may not run beside compute (T8122, linux#5407), a VM1 render drains
+        // behind VM1 compute too, and at most MAX_VM_COMPUTE_PIPES compute flights are held.
+        crate::RENDER_BESIDE_COMPUTE.with(|c|c.set(false));
+        p.engine.flights=vec![mk_flight(vm1_c.clone(),1,0)];
+        assert!(!p.can_queue_behind(&vm1_r) && p.needs_engine_drain(&vm1_r));
+        assert!(p.can_queue_behind(&vm1_c) && !p.needs_engine_drain(&vm1_c));
+        p.engine.flights=vec![mk_flight(vm1_c.clone(),1,0),mk_flight(vm1_c.clone(),1,0)];
+        assert!(!p.can_queue_behind(&vm1_c) && !p.needs_engine_drain(&vm1_c));
+        p.engine.flights=vec![mk_flight(vm1_r.clone(),0,1)];
+        assert!(p.can_queue_behind(&vm1_c) && !p.needs_engine_drain(&vm1_c));
+        crate::RENDER_BESIDE_COMPUTE.with(|c|c.set(true));
     }
     #[test]fn render_pairs_lease_one_vm_each_and_hand_off_when_all_are_taken(){
         // Two render pairs in this harness. VM ids are deliberately not their pair parity.
@@ -3417,7 +3489,11 @@ harness = harness.replace(
 )
 for token, declaration in {
     '__PUBLICATION_ERROR__': 'enum PublicationError {',
-    '__PICK__': 'fn pick(&self)',
+    '__PICK__': 'fn pick(&self, hold_compute: bool)',
+    '__IS_COMPUTE_NEXT__': 'fn is_compute_next(',
+    '__RENDER_WAITS_ON_COMPUTE__': 'fn render_waits_on_compute(',
+    '__READY_RENDER_PENDING__': 'fn ready_render_pending(',
+    '__COMPUTE_FLIGHT_CAP__': 'fn compute_flight_cap(',
     '__UNPEND__': 'fn unpend(&mut self',
     '__FLUSH_DOORBELLS__': 'fn flush_doorbells(',
     '__PUBLISH_PREFIX__': 'fn publish_prefix(',
