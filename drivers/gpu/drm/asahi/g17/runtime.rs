@@ -35,7 +35,8 @@ const FIRST_COMPUTE_QID: u8 = 4;
 const WORK_RING_WAIT_NS: u64 = super::job::TIMEOUT_MS as u64 * 1_000_000;
 /// Bound for a compute SUBMIT whose backing found the lower range short: idle pools are given
 /// back, and the firmware consumes their releases, well within it; then the SUBMIT fails with
-/// ENOSPC.
+/// ENOSPC. What is still short after that is held by running work, which can run up to the job
+/// timeout: a longer wait would hold the client's ioctl for other clients' work, not reclaim.
 const PROVISION_RECLAIM_NS: u64 = 1_000_000_000;
 
 /// Pending admission keeps exactly retired compute backing available for reuse.

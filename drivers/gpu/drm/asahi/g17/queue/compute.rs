@@ -2317,7 +2317,10 @@ impl Queue {
     pub(crate) fn backing_fits(&self, required: ComputeCapacity) -> bool {
         self.pool.fits_capacity(required)
     }
-    /// `owner` closed: its backing here is no longer kept for it.
+    /// `owner` closed: its backing here is no longer kept for it. Its pages stay charged to the
+    /// closed client's memory cgroup until the queue is vacated: once idle, at the latest after
+    /// `COMPUTE_WARM_EXPIRY_NS` (runtime.rs), sooner past the warm cap or while the lower range
+    /// is short.
     pub(crate) fn untag_backing(&mut self, owner: u64) {
         if self.backing_owner == Some(owner) {
             self.backing_owner = None;
