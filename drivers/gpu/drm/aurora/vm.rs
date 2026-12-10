@@ -368,6 +368,9 @@ pub(crate) struct Vm {
     /// Unique for the driver's lifetime; decides whether pooled pages change owner.
     uid: u64,
     pub(crate) asid: u32,
+    /// The ASID's reuse generation when this VM took it (`Uat::alloc_asid`): the firmware's
+    /// allocation generation of the context.
+    pub(crate) asid_generation: u8,
     pub(crate) kernel_start: u64,
     pub(crate) kernel_end: u64,
     raw_dev: *mut bindings::device,
@@ -468,7 +471,7 @@ impl Vm {
             }
         };
         let uat_for_err = uat.clone();
-        let asid = match uat.alloc_asid(pt.l1_dma) {
+        let (asid, asid_generation) = match uat.alloc_asid(pt.l1_dma) {
             Ok(a) => a,
             Err(e) => {
                 shim::dma_free(raw_dev, PAGE_SIZE, scratch_page_cpu, scratch_page_dma);
@@ -482,6 +485,7 @@ impl Vm {
                 id,
                 uid,
                 asid,
+                asid_generation,
                 kernel_start: kstart,
                 kernel_end: kend,
                 raw_dev,

@@ -589,6 +589,7 @@ mod tests {
                 ts_end_va: 0xffff_fc20_0090_0008,
                 qid: 32,
                 context_id: 6,
+                context_generation: 1,
                 kick_ts: u64::from(kc) + 1,
                 kick_count: kc,
                 parent_pipelined: kc == 0,
@@ -632,6 +633,7 @@ mod tests {
             ts_end_va: 0xffff_fc20_0090_0008,
             qid: 32,
             context_id: 6,
+            context_generation: 1,
             kick_ts: 1,
             kick_count: 0,
             parent_pipelined: true,
@@ -840,6 +842,7 @@ mod tests {
                 pkt: &pkt,
                 usc_exec_base: 0x100_0000_0000,
                 context_id: 6,
+                context_generation: 1,
                 pb_slot: 2,
                 fl_slot: 129,
                 fl_ctrl_va: 0xffff_fc20_0030_0000,
@@ -3138,6 +3141,17 @@ mod tests {
             u64::MAX / 2
         );
         assert_eq!(shim::counter_to_ns(5, 0), 0);
+    }
+
+    /// An ASID's reuse generation counts its VMs, and is never 0 on M5 (stock mmu.rs:4490-4499).
+    #[test]
+    fn test_asid_generation() {
+        use crate::uat::next_asid_generation;
+        assert_eq!(next_asid_generation(0, true), 1);
+        assert_eq!(next_asid_generation(7, true), 8);
+        assert_eq!(next_asid_generation(255, true), 1);
+        assert_eq!(next_asid_generation(0, false), 1);
+        assert_eq!(next_asid_generation(255, false), 0);
     }
 
     /// Every render takes two new object IDs, fragment first, after its graph's (stock

@@ -706,8 +706,22 @@ impl Drop for PgTable {
  * UAT Controller (TTBAT, PPL Handoff, PublishedRoots Adoption, Coalesced TLBI)
  * ========================================================================= */
 
+/// The reuse generation an ASID takes after `generation`: on M5 (`m5`) it wraps from 255 to 1,
+/// never 0, which M5's context token reserves for none; elsewhere it wraps to 0 (stock
+/// mmu.rs:4490-4499).
+pub(crate) const fn next_asid_generation(generation: u8, m5: bool) -> u8 {
+    match generation.checked_add(1) {
+        Some(next) => next,
+        None if m5 => 1,
+        None => 0,
+    }
+}
+
 struct AsidState {
     bitmap: u64,
+    /// Each ASID's reuse generation, bumped whenever a VM takes it (stock `context_generations`,
+    /// mmu.rs:4490-4499).
+    generations: [u8; MAX_ASIDS],
 }
 
 #[pin_data(PinnedDrop)]
@@ -932,7 +946,10 @@ impl Uat {
                 zero_page_dma,
                 scratch_page_cpu,
                 scratch_page_dma,
-                asids <- new_spinlock_irq!(AsidState { bitmap }),
+                asids <- new_spinlock_irq!(AsidState {
+                    bitmap,
+                    generations: [0; MAX_ASIDS],
+                }),
                 kernel_pt <- new_mutex!(kpt),
                 kernel_lower_pt <- new_mutex!(klpt),
                 tlbi_count: AtomicU64::new(0),
@@ -1253,15 +1270,20 @@ impl Uat {
         shim::tlbi_vmalle1os();
     }
 
-    pub(crate) fn alloc_asid(&self, ttb0_dma: u64) -> Result<u32> {
-        let slot = {
+    /// Take a free ASID for the page tables at `ttb0_dma`. Returns it and its new reuse
+    /// generation, which an M5 context token carries and so is never 0 there: it wraps from 255 to
+    /// 1, where it wraps to 0 elsewhere (stock mmu.rs:4490-4499).
+    pub(crate) fn alloc_asid(&self, ttb0_dma: u64) -> Result<(u32, u8)> {
+        let (slot, generation) = {
             let mut g = self.asids.lock();
             let free = (!g.bitmap).trailing_zeros() as usize;
             if free >= MAX_ASIDS {
                 return Err(ENOSPC);
             }
             g.bitmap |= 1u64 << free;
-            free
+            let generation = next_asid_generation(g.generations[free], self.spec.is_m5_family());
+            g.generations[free] = generation;
+            (free, generation)
         };
 
         let ttb1_val = if self.spec.uat_mode == UatMode::PublishedRoots {
@@ -1291,7 +1313,7 @@ impl Uat {
             self.ppl_unlock();
         }
         self.tlbi_asid(slot as u32);
-        Ok(slot as u32)
+        Ok((slot as u32, generation))
     }
 
     /// Detach `asid` from its page tables and make it reusable. Returns false if the firmware

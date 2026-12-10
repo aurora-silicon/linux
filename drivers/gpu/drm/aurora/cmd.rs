@@ -247,6 +247,8 @@ pub(crate) struct SksmComputeArgs {
     pub(crate) ts_end_va: u64,
     pub(crate) qid: u32,
     pub(crate) context_id: u32,
+    /// The context's allocation generation (`Vm::asid_generation`).
+    pub(crate) context_generation: u8,
     pub(crate) kick_ts: u64,
     pub(crate) kick_count: u32,
     /// M5: the kick's implicit parent takes the pipelined class (2), which the descriptor's
@@ -369,7 +371,7 @@ pub(crate) fn encode_sksm_compute_g17p(d: &mut [u8], a: &SksmComputeArgs) {
     put_u32(d, 0xfba, 0xe0a0_0001);
     d[0xfc5] = 0x9f;
     put_u64(d, 0xfcb, a.usage_fw_va);
-    d[0xfd3] = 1;
+    d[0xfd3] = a.context_generation;
 }
 
 /// Encode wire-exact M5 HAL300 ComputeDescriptor (0x1000-byte prefix).
@@ -2459,6 +2461,8 @@ pub(crate) struct SksmRenderArgs<'a> {
     pub(crate) pkt: &'a uapi::drm_aurora_pkt_render,
     pub(crate) usc_exec_base: u64,
     pub(crate) context_id: u32,
+    /// The context's allocation generation (`Vm::asid_generation`).
+    pub(crate) context_generation: u8,
     pub(crate) pb_slot: u32,
     pub(crate) fl_slot: u32,
     pub(crate) fl_ctrl_va: u64,
@@ -2809,7 +2813,7 @@ pub(crate) fn encode_sksm_render_g17p(
         ta[0x93f] = 0x91;
     }
     put_u64(ta, 0x945, a.ta_status_va);
-    ta[0x94d] = 1; /* context_generation */
+    ta[0x94d] = a.context_generation;
 
     /* ---- Fragment Descriptor (0x2240 B, 4 arrays at +0xa0/+0x7c0/+0xee0/+0x1600) ---- */
     let mut tile_state = 0x3717fu64
@@ -3056,7 +3060,7 @@ pub(crate) fn encode_sksm_render_g17p(
     fs[0x21d6] = 1;
     put_u64(fs, 0x21d7, a.fs_status_va);
     put_u64(fs, 0x21df, a.fs_status_fw_va);
-    fs[0x21e7] = 1; /* context_generation */
+    fs[0x21e7] = a.context_generation;
     fs[0x2208] = 1;
     fs[0x220c] = 1;
     fs[0x222d] = 1;
@@ -3084,7 +3088,9 @@ pub(crate) fn encode_sksm_render_m5(
     fs[..0x2240].fill(0);
 
     let key = (u64::from(a.context_id) << 8) | u64::from(a.work_state_word & 0x3f);
-    let ctx_token = (u64::from(a.context_id) << 58) | 1;
+    /* The context token: the context above its allocation generation (stock `context_token`,
+     * g17/fw/m5/render_tail.rs). */
+    let ctx_token = (u64::from(a.context_id) << 58) | u64::from(a.context_generation);
     let clusters = a.num_clusters.max(1);
     let few_primitives =
         (p.render_flags & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_FEW_PRIMITIVES) != 0;
