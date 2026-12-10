@@ -11,17 +11,16 @@
 //! on its own, the replaced object kept until the renders that use it have finished.
 
 use kernel::alloc::kvec::PushError;
-use kernel::drm::gem::{shmem::VMapOwned, BaseObject};
 use kernel::prelude::*;
-use kernel::sync::aref::ARef;
 use kernel::sync::Arc;
 use kernel::uapi;
 
 use crate::chip::PAGE_SIZE;
 use crate::driver::AuroraDrmDevice;
 use crate::fw::Firmware;
-use crate::gem::{self, AuroraBo, AuroraGemData};
+use crate::gem;
 use crate::queue::{sksm_render_compact_slice, sksm_render_slots, SKSM_RENDER_COMPACT_BASE};
+use crate::shim::PinnedPages;
 use crate::vm::Vm;
 
 /// Target record stride of a render graph's default records object, one record per render slot.
@@ -389,19 +388,20 @@ enum VaFrom {
 }
 
 /// A grown records or TPC object (or an M5 compute pool grown for a plan, an M5 render pool, or a
-/// G17P tiler heap extension): a GEM BO mapped read-write at `gva` in the owning client's VM and, unless its VA is
-/// from that VM's window, in the firmware's lower table, and charged to the device memory budget.
-/// `bytes` is the GPU VA it spans. Its owner removes the client mapping, and gives back a VA from
-/// the client's window (`GrownObj::discard`); dropping it then removes the lower-table mapping
-/// and gives back a device arena's VA, and frees the BO and the charge.
+/// G17P tiler heap extension): pinned pages (`PinnedPages`) mapped read-write at `gva` in the
+/// owning client's VM and, unless its VA is from that VM's window, in the firmware's lower table,
+/// and charged to the device memory budget. `bytes` is the GPU VA it spans. Its owner removes the
+/// client mapping, and gives back a VA from the client's window (`GrownObj::discard`); dropping
+/// it then removes the lower-table mapping and gives back a device arena's VA, and frees the
+/// pages and the charge.
 pub(crate) struct GrownObj {
     fw: Arc<Firmware>,
     pub(crate) gva: u64,
     pub(crate) bytes: u64,
     from: VaFrom,
-    /// Kernel mapping of a records object, which the CPU clears before each render uses it.
-    vmap: Option<VMapOwned<AuroraGemData, 0>>,
-    bo: ARef<AuroraBo>,
+    /// The pages; a records object's with a kernel mapping, which the CPU clears before each
+    /// render uses it.
+    mem: PinnedPages,
     _charge: gem::MemReservation,
 }
 
@@ -508,17 +508,15 @@ impl GrownObj {
         let charge = ddev.registration_data_with(|reg| {
             gem::MemReservation::try_reserve(&reg.mem_bytes, bytes, reg.topo.memory_limit)
         })?;
-        let bo = gem::create_internal_bo(ddev, size, false)?;
-        if bo.size() as u64 != bytes {
+        let bound_dev: &kernel::device::Device<kernel::device::Bound> = ddev.as_ref().as_ref();
+        let mem = if cpu {
+            PinnedPages::new_mapped(bound_dev.as_raw(), size)?
+        } else {
+            PinnedPages::new(bound_dev.as_raw(), size)?
+        };
+        if mem.size() as u64 != bytes {
             return Err(EINVAL);
         }
-        let vmap = if cpu {
-            Some(bo.owned_vmap::<0>()?)
-        } else {
-            None
-        };
-        let bound_dev: &kernel::device::Device<kernel::device::Bound> = ddev.as_ref().as_ref();
-        let pages = gem::bo_dma_pages(&bo, bound_dev, 0, bytes, false)?;
         let gva = match from {
             VaFrom::Targets => fw.alloc_target_va(span, align)?,
             VaFrom::Pools => fw.alloc_pool_va(span)?,
@@ -530,10 +528,10 @@ impl GrownObj {
             gva,
             bytes: span,
             from,
-            vmap,
-            bo,
+            mem,
             _charge: charge,
         };
+        let pages = obj.mem.pages();
         let map = |va: u64, pages: &[u64]| {
             vm.map_internal_pages(va, pages).and_then(|()| {
                 if from == VaFrom::Window {
@@ -543,7 +541,7 @@ impl GrownObj {
             })
         };
         let mapped = match place {
-            Place::Whole { .. } => map(gva, &pages),
+            Place::Whole { .. } => map(gva, pages),
             Place::Blocks { blk, stride } => pages
                 .chunks(blk / PAGE_SIZE)
                 .zip((0u64..).map(|i| gva + i * stride))
@@ -562,16 +560,16 @@ impl GrownObj {
         Ok(obj)
     }
 
-    /// The object's BO.
+    /// The object's pages.
     #[inline]
-    pub(crate) fn bo(&self) -> &AuroraBo {
-        &self.bo
+    pub(crate) fn mem(&self) -> &PinnedPages {
+        &self.mem
     }
 
     /// Kernel address of the object's first byte, for a records object.
     #[inline]
     fn cpu(&self) -> Option<*mut u8> {
-        self.vmap.as_ref().map(|m| m.addr.cast::<u8>())
+        self.mem.cpu()
     }
 }
 

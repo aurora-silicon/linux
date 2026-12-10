@@ -95,6 +95,12 @@ extern "C" {
         max_pages: usize,
         cpu_out: *mut *mut c_void,
     ) -> c_int;
+    fn aurora_shim_mem_write(
+        handle: *mut FwMemHandle,
+        off: usize,
+        src: *const c_void,
+        len: usize,
+    ) -> c_int;
     #[cfg(CONFIG_KUNIT = "y")]
     fn aurora_shim_mem_live() -> core::ffi::c_long;
     fn aurora_shim_fw_free(handle: *mut FwMemHandle);
@@ -495,6 +501,8 @@ pub(crate) fn dma_free(dev: *mut bindings::device, size: usize, cpu: *mut u8, dm
 /// How the driver's pinned, never user-mapped memory (`mem_alloc`) is mapped in the kernel.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(crate) enum MemMap {
+    /// None: written page by page (`PinnedPages::write`).
+    None,
     /// One cacheable mapping of the whole object.
     WriteBack,
     /// One write-combined mapping of the whole object.
@@ -554,8 +562,8 @@ pub(crate) fn fill_chunks(
 /// Pinned memory the driver owns and maps only for the GPU and its firmware, never into a process
 /// nor exported: `size` bytes of zeroed pages from the page allocator in chunks (`fill_chunks`),
 /// each mapped for `dev` (DMA addresses, or physical ones without a device), with the kernel
-/// mapping and accounting `opts` asks for. Returns the kernel mapping, the DMA address of each
-/// page, and the handle `fw_free` frees once nothing maps the pages.
+/// mapping and accounting `opts` asks for. Returns the kernel mapping (null for `MemMap::None`),
+/// the DMA address of each page, and the handle `fw_free` frees once nothing maps the pages.
 pub(crate) fn mem_alloc(
     dev: *mut bindings::device,
     size: usize,
@@ -570,6 +578,7 @@ pub(crate) fn mem_alloc(
         pages.push(0, GFP_KERNEL).ok()?;
     }
     let flags = match opts.map {
+        MemMap::None => 0,
         MemMap::WriteBack => MEM_VMAP,
         MemMap::WriteCombined => MEM_VMAP | MEM_WC,
     } | if opts.account { MEM_ACCOUNT } else { 0 };
@@ -619,6 +628,99 @@ pub(crate) fn fw_alloc_wc(
         account: false,
     };
     mem_alloc(dev, size, opts)
+}
+
+/// The largest chunk of a graph's pinned pages (`PinnedPages`): 2^6 pages, 1 MiB at the Macs'
+/// 16 KiB pages, one G17P pool block.
+pub(crate) const MEM_CHUNK_MAX_ORDER: u32 = 6;
+
+/// A graph's pool, bulk or grown object: pinned pages the driver maps only for the GPU and its
+/// firmware, never into a process nor exported, with a kernel mapping only where the CPU writes
+/// it whole (`new_mapped`), else written page by page (`mem_alloc`). It takes them from
+/// the page allocator in chunks of up to `MEM_CHUNK_MAX_ORDER`, zeroed, charged to the active
+/// memory cgroup (the file's on the backlog worker), each mapped for `dev`, where stock takes a
+/// shmem object (`KernelObject::backing`, g17/object.rs:119-123). The pages go back when the last
+/// holder drops it, which is after the graph unmapped them from the client VM and the firmware
+/// lower table, with the TLBI (`release_after_unmap`), or after a scrub job that held them ended.
+pub(crate) struct PinnedPages {
+    handle: *mut FwMemHandle,
+    /// The DMA address of each page.
+    pages: KVec<u64>,
+    /// The cacheable kernel mapping of `new_mapped`, else null.
+    cpu: *mut u8,
+}
+
+// SAFETY: the object is the C allocator's, usable and freed from any task; `write` only touches
+// device memory through it.
+unsafe impl Send for PinnedPages {}
+// SAFETY: as above; nothing in it changes after `new`.
+unsafe impl Sync for PinnedPages {}
+
+impl PinnedPages {
+    /// `size` bytes of zeroed pinned pages for `dev`.
+    pub(crate) fn new(dev: *mut bindings::device, size: usize) -> Result<Self> {
+        Self::alloc(dev, size, MemMap::None)
+    }
+
+    /// `new`, with one cacheable kernel mapping of the whole object (`cpu`).
+    pub(crate) fn new_mapped(dev: *mut bindings::device, size: usize) -> Result<Self> {
+        Self::alloc(dev, size, MemMap::WriteBack)
+    }
+
+    fn alloc(dev: *mut bindings::device, size: usize, map: MemMap) -> Result<Self> {
+        let opts = MemOpts {
+            map,
+            max_order: MEM_CHUNK_MAX_ORDER,
+            account: true,
+        };
+        let (cpu, pages, handle) = mem_alloc(dev, size, opts).ok_or(ENOMEM)?;
+        Ok(Self { handle, pages, cpu })
+    }
+
+    /// The kernel mapping of `new_mapped`.
+    pub(crate) fn cpu(&self) -> Option<*mut u8> {
+        (!self.cpu.is_null()).then_some(self.cpu)
+    }
+
+    /// Bytes the object holds.
+    pub(crate) fn size(&self) -> usize {
+        self.pages.len() * crate::chip::PAGE_SIZE
+    }
+
+    /// The DMA address of each page, for mapping them.
+    pub(crate) fn pages(&self) -> &[u64] {
+        &self.pages
+    }
+
+    /// The pages holding `[off, off + len)`, both page-aligned (`EINVAL` otherwise).
+    pub(crate) fn range(&self, off: usize, len: usize) -> Result<&[u64]> {
+        let pg = crate::chip::PAGE_SIZE;
+        if off % pg != 0 || len % pg != 0 {
+            return Err(EINVAL);
+        }
+        let end = off.checked_add(len).ok_or(EINVAL)? / pg;
+        self.pages.get(off / pg..end).ok_or(EINVAL)
+    }
+
+    /// Copy `src` to `off`, page by page, cleaned to the point of coherency for the GPU.
+    pub(crate) fn write(&self, off: usize, src: &[u8]) -> Result {
+        // SAFETY: a live complete object; the C side checks the range.
+        to_result(unsafe {
+            aurora_shim_mem_write(self.handle, off, src.as_ptr().cast(), src.len())
+        })
+    }
+
+    /// Zero `[off, off + len)`, as `write`.
+    pub(crate) fn zero(&self, off: usize, len: usize) -> Result {
+        // SAFETY: as in `write`; a null source writes zeroes.
+        to_result(unsafe { aurora_shim_mem_write(self.handle, off, core::ptr::null(), len) })
+    }
+}
+
+impl Drop for PinnedPages {
+    fn drop(&mut self) {
+        fw_free(self.handle);
+    }
 }
 
 /// Objects of `mem_alloc` not yet freed (`fw_free`).

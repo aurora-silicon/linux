@@ -44,7 +44,7 @@ use crate::gem::{self, AuroraBo};
 use crate::qos::QosOwner;
 use crate::resources::{self, M5Policy, PoolGeometry, DEFAULT_POOL_BLOCKS};
 use crate::ring::{self, DecodedCmd};
-use crate::shim;
+use crate::shim::{self, PinnedPages};
 use crate::target::{
     target_arena_start, GrownObj, SksmTargetLayout, SksmTargets, TargetRefusal, TpcGeometry,
     DEFAULT_RECORD_STRIDE,
@@ -1081,11 +1081,9 @@ enum MapPages<'a> {
     None,
     /// Pages of a firmware object.
     Pages(&'a [u64]),
-    /// `len` bytes of a BO from byte `off`.
-    Bo(&'a AuroraBo, usize, usize),
-    /// `n` blocks of `blk` bytes of a BO, one every `stride` bytes of GPU VA.
+    /// `n` blocks of `blk` bytes from the start of `pages`, one every `stride` bytes of GPU VA.
     Blocks {
-        bo: &'a AuroraBo,
+        pages: &'a [u64],
         n: usize,
         blk: usize,
         stride: u64,
@@ -1118,7 +1116,6 @@ fn map_pages_at(
 fn map_graph_range(
     vm: &Vm,
     fw: &Firmware,
-    bound_dev: &Device<Bound>,
     (gva, bytes): (u64, u64),
     perm: ClientPerm,
     lower: bool,
@@ -1135,17 +1132,12 @@ fn map_graph_range(
             }
             map_pages_at(vm, fw, gva, pages, perm, lower)
         }
-        MapPages::Bo(bo, off, len) => {
-            if len as u64 > bytes {
-                return Err(EINVAL);
-            }
-            let pages = gem::bo_dma_pages(bo, bound_dev, off as u64, len as u64, false)?;
-            if pages_span(&pages) > bytes {
-                return Err(EINVAL);
-            }
-            map_pages_at(vm, fw, gva, &pages, perm, lower)
-        }
-        MapPages::Blocks { bo, n, blk, stride } => {
+        MapPages::Blocks {
+            pages,
+            n,
+            blk,
+            stride,
+        } => {
             let span = (n as u64)
                 .checked_sub(1)
                 .and_then(|k| k.checked_mul(stride))
@@ -1154,12 +1146,10 @@ fn map_graph_range(
             if span > bytes || blk == 0 || blk % PAGE_SIZE != 0 || (blk as u64) > stride {
                 return Err(EINVAL);
             }
-            let total = n.checked_mul(blk).ok_or(EINVAL)?;
-            let pages = gem::bo_dma_pages(bo, bound_dev, 0, total as u64, false)?;
             let per_blk = blk / PAGE_SIZE;
-            if pages.len() != n * per_blk {
-                return Err(EINVAL);
-            }
+            let pages = pages
+                .get(..n.checked_mul(per_blk).ok_or(EINVAL)?)
+                .ok_or(EINVAL)?;
             for (i, blk_pages) in pages.chunks(per_blk).enumerate() {
                 map_pages_at(vm, fw, gva + (i as u64) * stride, blk_pages, perm, lower)?;
             }
@@ -1276,10 +1266,10 @@ impl SksmComputeLayout {
         table_ranges(&SKSM_COMPUTE_MAPS, self.is_m5, false, |o| self.range(o))
     }
 
-    /// Shmem bytes a compute graph allocates (its USC pool BO; everything else is firmware
+    /// Pinned bytes a compute graph allocates (its USC pool; everything else is firmware
     /// memory), all of it in the graph's bulk. The bulk holds this charge against the device
     /// memory budget, like user BOs, and gives it back when the idle shrink frees it.
-    pub(crate) fn shmem_bytes(&self) -> usize {
+    pub(crate) fn pinned_bytes(&self) -> usize {
         self.pool().total
     }
 
@@ -1529,11 +1519,11 @@ impl SksmRenderLayout {
         n * blk
     }
 
-    /// Shmem bytes a render graph allocates: PB scratch and discard, TVB, TPC (and GTP
+    /// Pinned bytes a render graph allocates: PB scratch and discard, TVB, TPC (and GTP
     /// slices) and, on G17P, its USC pool, all of it in the graph's bulk. The bulk holds this
     /// charge against the device memory budget, like user BOs, and gives it back when the idle
     /// shrink frees it.
-    pub(crate) fn shmem_bytes(&self) -> usize {
+    pub(crate) fn pinned_bytes(&self) -> usize {
         SKSM_PB_AUX_BYTES
             + self.tvb_bytes()
             + self.target_bytes()
@@ -1628,15 +1618,15 @@ impl SksmPoolLayout {
         (self.dir_entries as usize) * 8
     }
 
-    /// Write the pool's page tables into `bo`, fresh from `create_internal_bo` and so zero, as a
+    /// Write the pool's page tables into `mem`, fresh from the page allocator and so zero, as a
     /// fresh pool has them (`encode_tables`): only the spans that hold anything
     /// (`table_spans`), encoded in place a few KiB at a time, as stock initializes a pool's
     /// tables in its mapped backing (`Pages::from_backing`, g17/freelist.rs:391-409). It used to
     /// encode all of `[0, table_bytes)` (2 MiB and more) into a temporary: its kvmalloc tried a
     /// high-order allocation, which wakes kswapd and kcompactd when it fails, then vmalloc'd
     /// and vfree'd it, and the copy rewrote zeroes over zeroes.
-    fn seed_tables(&self, bo: &AuroraBo) -> Result {
-        if bo.size() < self.total {
+    fn seed_tables(&self, mem: &PinnedPages) -> Result {
+        if mem.size() < self.total {
             return Err(EINVAL);
         }
         const CHUNK: usize = 0x1000;
@@ -1649,7 +1639,7 @@ impl SksmPoolLayout {
                 for i in 0..n / 8 {
                     put_u64(&mut chunk, i * 8, self.table_qword(at / 8 + i));
                 }
-                shim::gem_write_range(bo.as_raw(), at, &chunk[..n])?;
+                mem.write(at, &chunk[..n])?;
                 at += n;
             }
         }
@@ -1658,12 +1648,12 @@ impl SksmPoolLayout {
 
     /// `seed_tables` for a pool another owner used, which may have written anywhere in its
     /// tables: zeroed first, page by page.
-    fn reseed_tables(&self, bo: &AuroraBo) -> Result {
-        if bo.size() < self.total {
+    fn reseed_tables(&self, mem: &PinnedPages) -> Result {
+        if mem.size() < self.total {
             return Err(EINVAL);
         }
-        shim::gem_zero_range(bo.as_raw(), 0, self.table_bytes)?;
-        self.seed_tables(bo)
+        mem.zero(0, self.table_bytes)?;
+        self.seed_tables(mem)
     }
 
     /// The byte ranges `(offset, length)` of the tables that hold anything in a fresh pool; the
@@ -1964,11 +1954,11 @@ pub(crate) struct SksmComputeGraph {
     quarantine_claim: Option<QuotaClaim>,
 }
 
-/// The bulk of an SKSM compute graph: its USC pool at the QID's fixed GPU VA, with the shmem
-/// charge for it.
+/// The bulk of an SKSM compute graph: its USC pool at the QID's fixed GPU VA, with the device
+/// memory charge for it. The scrub worker's job holds the pool too while it zeroes it.
 struct SksmComputeBulk {
-    pool_bo: ARef<AuroraBo>,
-    /// `SksmComputeLayout::shmem_bytes` held against the device memory budget.
+    pool: Arc<PinnedPages>,
+    /// `SksmComputeLayout::pinned_bytes` held against the device memory budget.
     _charge: gem::MemReservation,
 }
 
@@ -2203,20 +2193,24 @@ impl SksmComputeBulk {
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         lay: &SksmComputeLayout,
     ) -> Result<Self> {
-        /* Count the graph's shmem against the same budget as user BOs before allocating any. */
+        /* Count the graph's pages against the same budget as user BOs before allocating any. */
         let charge = ddev.registration_data_with(|reg| {
             gem::MemReservation::try_reserve(
                 &reg.mem_bytes,
-                lay.shmem_bytes() as u64,
+                lay.pinned_bytes() as u64,
                 reg.topo.memory_limit,
             )
         })?;
-        /* USC private-memory pool BO (non-contiguous shmem pages) with seeded page tables */
+        /* USC private-memory pool (pinned pages) with seeded page tables */
+        let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
         let pool = lay.pool();
-        let pool_bo = gem::create_internal_bo(ddev, pool.total, false)?;
-        pool.seed_tables(&pool_bo)?;
+        let mem = Arc::new(
+            PinnedPages::new(bound_dev.as_raw(), pool.total)?,
+            GFP_KERNEL,
+        )?;
+        pool.seed_tables(&mem)?;
         Ok(Self {
-            pool_bo,
+            pool: mem,
             _charge: charge,
         })
     }
@@ -2280,7 +2274,7 @@ enum BulkState {
     Scrubbed,
     /// The scrub worker could not zero it. It does not try again: a checkout replaces it.
     Failed,
-    /// Fresh from its allocation (`restore_bulk`): zero BOs, seeded pool tables, and no VM
+    /// Fresh from its allocation (`restore_bulk`): zero pages, seeded pool tables, and no VM
     /// mapped it since.
     Fresh,
 }
@@ -2336,12 +2330,12 @@ impl BulkScrub {
 }
 
 /// The scrub of a pooled compute graph's pool that the scrub worker runs outside the pool lock,
-/// through its own reference to the pool BO (`Firmware::run_sksm_scrub`). A checkout that takes
-/// the graph meanwhile replaces the pool rather than wait (`BulkScrub`); the job's reference
-/// keeps the old BO until it ends, and its end then changes nothing.
+/// through its own reference to the pool's pages (`Firmware::run_sksm_scrub`). A checkout that
+/// takes the graph meanwhile replaces the pool rather than wait (`BulkScrub`); the job's
+/// reference keeps the old pages until it ends, and its end then changes nothing.
 pub(crate) struct BulkScrubJob {
     gen: u32,
-    bo: ARef<AuroraBo>,
+    mem: Arc<PinnedPages>,
     pool: SksmPoolLayout,
     /// Bytes of the pool, tables included.
     pool_bytes: usize,
@@ -2356,18 +2350,20 @@ impl BulkScrubJob {
     /// Zero the pool's blocks, then its tables, and seed them again as `create` leaves them.
     pub(crate) fn run(&self) -> Result {
         let data = self.pool_bytes.saturating_sub(self.pool.table_bytes);
-        scrub_bo_range(&self.bo, self.pool.table_bytes, data)?;
-        self.pool.reseed_tables(&self.bo)?;
+        self.mem.zero(self.pool.table_bytes, data)?;
+        self.pool.reseed_tables(&self.mem)?;
         shim::dsb_sy();
         Ok(())
     }
 }
 
-/// Zero `[offset, offset + len)` of `bo` page by page. Fails, without handing anything over,
-/// when the range is out of bounds or the pages cannot be pinned, so callers never expose
-/// unscrubbed pages.
-fn scrub_bo_range(bo: &AuroraBo, offset: usize, len: usize) -> Result {
-    shim::gem_zero_range(bo.as_raw(), offset, len)
+/// Free a graph's `bulk` after `unmap` removed its pages from the firmware lower table, with the
+/// TLBI (the graph is unbound from every client VM already), as stock frees a pool's backing only
+/// once nothing maps it (`ComputePool::take_pages`, g17/freelist.rs:1254-1257). Its pinned pages
+/// go back then, or once a scrub job that still holds them ends (`BulkScrubJob`).
+pub(crate) fn release_after_unmap<B>(unmap: impl FnOnce(), bulk: B) {
+    unmap();
+    drop(bulk);
 }
 
 /// Zero a whole firmware object and write it back to memory.
@@ -2753,10 +2749,12 @@ impl SksmComputeGraph {
             CompObj::Preempt => MapPages::Pages(&self.preempt.pages),
             CompObj::Usage => MapPages::Pages(&self.usage.pages),
             CompObj::Operand => MapPages::Pages(&self.operand.pages),
-            CompObj::Pool => MapPages::Bo(
-                &self.bulk.as_ref().ok_or(EINVAL)?.pool_bo,
-                0,
-                self.pool_bytes,
+            CompObj::Pool => MapPages::Pages(
+                self.bulk
+                    .as_ref()
+                    .ok_or(EINVAL)?
+                    .pool
+                    .range(0, self.pool_bytes)?,
             ),
         })
     }
@@ -2764,13 +2762,12 @@ impl SksmComputeGraph {
     /// Map every entry of `SKSM_COMPUTE_MAPS` into `vm` and, at creation (`with_lower`), into
     /// the firmware lower table. On error the caller unmaps with `unbind_vm` (and, at creation,
     /// by dropping the graph).
-    fn map_ranges(&self, bound_dev: &Device<Bound>, vm: &Vm, with_lower: bool) -> Result {
+    fn map_ranges(&self, vm: &Vm, with_lower: bool) -> Result {
         let lay = self.layout();
         for m in SKSM_COMPUTE_MAPS.iter() {
             map_graph_range(
                 vm,
                 &self.fw,
-                bound_dev,
                 lay.range(m.obj),
                 m.perm(self.is_m5),
                 with_lower && m.lower,
@@ -2782,13 +2779,12 @@ impl SksmComputeGraph {
 
     /// Map the bulk's entries of `SKSM_COMPUTE_MAPS` into the firmware lower table, as creation
     /// does (`bind_vm` maps them into the client VM). On error the caller frees the bulk.
-    fn map_bulk_lower(&self, bound_dev: &Device<Bound>, vm: &Vm) -> Result {
+    fn map_bulk_lower(&self, vm: &Vm) -> Result {
         let lay = self.layout();
         for m in SKSM_COMPUTE_MAPS.iter().filter(|m| m.bulk && m.lower) {
             map_graph_range(
                 vm,
                 &self.fw,
-                bound_dev,
                 lay.range(m.obj),
                 ClientPerm::None,
                 true,
@@ -2802,10 +2798,9 @@ impl SksmComputeGraph {
     /// lower-table aliases go, with a TLBI, before its pages, then its charge goes back. A pooled
     /// graph is unbound from every client VM, and the retained set is untouched.
     fn free_bulk(&mut self) {
-        if self.bulk.is_some() {
-            self.fw
-                .unmap_lower_ranges(&self.layout().bulk_lower_ranges());
-            self.bulk = None;
+        if let Some(bulk) = self.bulk.take() {
+            let ranges = self.layout().bulk_lower_ranges();
+            release_after_unmap(|| self.fw.unmap_lower_ranges(&ranges), bulk);
             self.bulk_scrub.dropped();
         }
     }
@@ -2813,11 +2808,11 @@ impl SksmComputeGraph {
     /// The scrub of a pool a VM may have written, for the scrub worker
     /// (`PooledGraph::begin_scrub`): its blocks, then its tables, as `create` leaves them.
     fn begin_bulk_scrub(&mut self) -> Option<BulkScrubJob> {
-        let bo = self.bulk.as_ref()?.pool_bo.clone();
+        let mem = self.bulk.as_ref()?.pool.clone();
         let gen = self.bulk_scrub.begin()?;
         Some(BulkScrubJob {
             gen,
-            bo,
+            mem,
             pool: SksmPoolLayout::new(self.is_m5, false, self.pool_gva),
             pool_bytes: self.pool_bytes,
         })
@@ -2831,13 +2826,12 @@ impl SksmComputeGraph {
         if self.bulk.is_some() {
             return Ok(());
         }
-        let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
         self.bulk = Some(SksmComputeBulk::new(ddev, &self.layout())?);
-        if let Err(e) = self.map_bulk_lower(bound_dev, vm) {
+        if let Err(e) = self.map_bulk_lower(vm) {
             self.free_bulk();
             return Err(e);
         }
-        /* Fresh from `create_internal_bo` and seeded: `bind_vm` maps it without a scrub. */
+        /* Fresh from the page allocator and seeded: `bind_vm` maps it without a scrub. */
         self.bulk_scrub.fresh();
         self.fw.sync_and_tlbi_fw();
         shim::dsb_sy();
@@ -2891,7 +2885,7 @@ impl SksmComputeGraph {
         shim::dsb_sy();
     }
 
-    fn bind_vm(&mut self, bound_dev: &Device<Bound>, vm: &Vm) -> Result {
+    fn bind_vm(&mut self, vm: &Vm) -> Result {
         if self.mapped_vm_id == vm.id {
             return Ok(());
         }
@@ -2906,7 +2900,7 @@ impl SksmComputeGraph {
         if !self.is_m5 {
             self.kick_parent.clear();
         }
-        self.map_ranges(bound_dev, vm, false)?;
+        self.map_ranges(vm, false)?;
         /* Then, in `create`'s order, the freelist over the re-seeded pool tables (the previous
          * owner's was handed back with FreeListRelease when the graph was returned, or never
          * ran anything). G17P encodes and installs it as a fresh graph has it. M5 writes the
@@ -2951,9 +2945,8 @@ impl SksmComputeGraph {
         stamp_slot: &Arc<StampSlot>,
     ) -> Result<KBox<Self>> {
         if let Some(mut sc) = fw.take_sksm_comp_graph(qid) {
-            let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
             /* A pool the scrub worker has not finished (or could not scrub) goes, and a fresh
-             * one replaces it, rather than wait for the worker: the worker's job keeps its BOs
+             * one replaces it, rather than wait for the worker: the worker's job keeps its pages
              * until it ends (`BulkScrub`). */
             if !sc.bulk_scrub.usable() {
                 sc.free_bulk();
@@ -2964,7 +2957,7 @@ impl SksmComputeGraph {
                 fw.return_sksm_comp_graph(sc);
                 return Err(e);
             }
-            if let Err(e) = sc.bind_vm(bound_dev, vm) {
+            if let Err(e) = sc.bind_vm(vm) {
                 /* Firmware's install of the QID still names this graph: never free it. Unbound,
                  * it keeps no owner (`mapped_vm_id` stays clear), so the next checkout scrubs
                  * and maps it again from the start. */
@@ -3064,7 +3057,6 @@ impl SksmComputeGraph {
         stamp_slot: &Arc<StampSlot>,
     ) -> Result<KBox<Self>> {
         let is_m5 = spec.is_m5_family();
-        let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
         /* Every address and size below comes from the layout `SKSM_COMPUTE_MAPS` is walked with. */
         let lay = SksmComputeLayout::new(is_m5, qid);
         let (kick_gva, kick_bytes) = lay.range(CompObj::KickRing);
@@ -3230,7 +3222,7 @@ impl SksmComputeGraph {
         });
 
         /* Phase 2: map into the client VM and the lower table. */
-        if let Err(e) = g.map_ranges(bound_dev, vm, true) {
+        if let Err(e) = g.map_ranges(vm, true) {
             g.unbind_vm(vm);
             return Err(e);
         }
@@ -3366,7 +3358,7 @@ impl SksmComputeGraph {
         let obj = GrownObj::new_pool(ddev, &self.fw, vm, bytes as u64)?;
         let gva = obj.gva;
         let pool = SksmPoolLayout::m5_with_blocks(board, false, gva, geometry.blocks);
-        let installed = pool.seed_tables(obj.bo()).and_then(|()| {
+        let installed = pool.seed_tables(obj.mem()).and_then(|()| {
             if self.submitted > 0 && !self.fw.sksm_release_freelist(self.fl_gen, self.fl_slot) {
                 return Err(EIO);
             }
@@ -3608,20 +3600,21 @@ pub(crate) struct SksmRenderGraph {
     _qids: RenderQids,
 }
 
-/// The bulk of an SKSM render graph, at the pair's fixed GPU VAs, with the shmem charge for it.
+/// The bulk of an SKSM render graph, at the pair's fixed GPU VAs, with the device memory charge
+/// for it.
 struct SksmRenderBulk {
     /// Per-slot deflake, TA and FS status and aux_fb (`sksm_render_slots` x 0x18000).
     state_obj: FwObj,
     /// PB scratch, then PB discard pages.
-    pb_aux_bo: ARef<AuroraBo>,
-    tvb_bo: ARef<AuroraBo>,
+    pb_aux: PinnedPages,
+    tvb: PinnedPages,
     /// Per-slot target records (`sksm_render_slots` x `DEFAULT_RECORD_STRIDE`).
     target_rec: FwObj,
     /// TPC (and, on M5, GTP slices).
-    target_bo: ARef<AuroraBo>,
+    target: PinnedPages,
     /// G17P: the graph's USC pool (an M5 render graph has none).
-    rpool_bo: Option<ARef<AuroraBo>>,
-    /// `SksmRenderLayout::shmem_bytes` held against the device memory budget.
+    rpool: Option<PinnedPages>,
+    /// `SksmRenderLayout::pinned_bytes` held against the device memory budget.
     _charge: gem::MemReservation,
 }
 
@@ -3634,41 +3627,45 @@ impl SksmRenderBulk {
         fw: &Firmware,
         lay: &SksmRenderLayout,
     ) -> Result<Self> {
-        /* Count the graph's shmem against the same budget as user BOs before allocating any. */
+        /* Count the graph's pages against the same budget as user BOs before allocating any. */
         let charge = ddev.registration_data_with(|reg| {
             gem::MemReservation::try_reserve(
                 &reg.mem_bytes,
-                lay.shmem_bytes() as u64,
+                lay.pinned_bytes() as u64,
                 reg.topo.memory_limit,
             )
         })?;
+        let dev = {
+            let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
+            bound_dev.as_raw()
+        };
         let (state_gva, state_bytes) = lay.range(RendObj::State);
         let state_obj = fw.alloc_fw_obj_with_lower_nosync(state_bytes as usize, state_gva)?;
-        let pb_aux_bo = gem::create_internal_bo(ddev, SKSM_PB_AUX_BYTES, false)?;
+        let pb_aux = PinnedPages::new(dev, SKSM_PB_AUX_BYTES)?;
         /* TVB parameter blocks, mapped with 32 KiB guard pages in the compact window */
-        let tvb_bo = gem::create_internal_bo(ddev, lay.tvb_bytes(), false)?;
+        let tvb = PinnedPages::new(dev, lay.tvb_bytes())?;
         /* Target records for tilemap/layermeta/heapmeta, followed by TPC (+ M5 GTP slices)
          * cleanly past them (below the TVB). */
         let (target_gva, target_rec_bytes) = lay.range(RendObj::TargetRec);
         let target_rec =
             fw.alloc_fw_obj_with_lower_nosync(target_rec_bytes as usize, target_gva)?;
-        let target_bo = gem::create_internal_bo(ddev, lay.target_bytes(), false)?;
+        let target = PinnedPages::new(dev, lay.target_bytes())?;
         /* G17P: the render USC pool with seeded page tables. */
-        let rpool_bo = match lay.pool() {
-            Some(rpool) => {
-                let bo = gem::create_internal_bo(ddev, rpool.total, false)?;
-                rpool.seed_tables(&bo)?;
-                Some(bo)
+        let rpool = match lay.pool() {
+            Some(pool) => {
+                let mem = PinnedPages::new(dev, pool.total)?;
+                pool.seed_tables(&mem)?;
+                Some(mem)
             }
             None => None,
         };
         Ok(Self {
             state_obj,
-            pb_aux_bo,
-            tvb_bo,
+            pb_aux,
+            tvb,
             target_rec,
-            target_bo,
-            rpool_bo,
+            target,
+            rpool,
             _charge: charge,
         })
     }
@@ -3724,18 +3721,20 @@ impl SksmRenderGraph {
                     .pages_slice(0x8000, self.pb_page_bytes as usize),
             ),
             RendObj::Metrics => MapPages::Pages(&self.metrics.pages),
-            RendObj::PbScratch => MapPages::Bo(&bulk()?.pb_aux_bo, 0, 4 * PAGE_SIZE),
-            RendObj::PbDiscard => MapPages::Bo(&bulk()?.pb_aux_bo, 4 * PAGE_SIZE, 2 * PAGE_SIZE),
+            RendObj::PbScratch => MapPages::Pages(bulk()?.pb_aux.range(0, 4 * PAGE_SIZE)?),
+            RendObj::PbDiscard => {
+                MapPages::Pages(bulk()?.pb_aux.range(4 * PAGE_SIZE, 2 * PAGE_SIZE)?)
+            }
             RendObj::Tvb => MapPages::Blocks {
-                bo: &bulk()?.tvb_bo,
+                pages: bulk()?.tvb.pages(),
                 n: self.tvb_blocks,
                 blk: self.tvb_blk_bytes,
                 stride: self.tvb_stride,
             },
             RendObj::TargetRec => MapPages::Pages(&bulk()?.target_rec.pages),
-            RendObj::Tpc => MapPages::Bo(&bulk()?.target_bo, 0, self.target_bytes),
-            RendObj::Pool => match &bulk()?.rpool_bo {
-                Some(bo) => MapPages::Bo(bo, 0, self.rpool_bytes),
+            RendObj::Tpc => MapPages::Pages(bulk()?.target.range(0, self.target_bytes)?),
+            RendObj::Pool => match &bulk()?.rpool {
+                Some(mem) => MapPages::Pages(mem.range(0, self.rpool_bytes)?),
                 None => MapPages::None,
             },
         })
@@ -3744,13 +3743,12 @@ impl SksmRenderGraph {
     /// Map every entry of `SKSM_RENDER_MAPS` into `vm` and, at creation (`with_lower`), into
     /// the firmware lower table. On error the caller unmaps with `unbind_vm` (and, at creation,
     /// by dropping the graph).
-    fn map_ranges(&self, bound_dev: &Device<Bound>, vm: &Vm, with_lower: bool) -> Result {
+    fn map_ranges(&self, vm: &Vm, with_lower: bool) -> Result {
         let lay = self.layout();
         for m in SKSM_RENDER_MAPS.iter() {
             map_graph_range(
                 vm,
                 &self.fw,
-                bound_dev,
                 lay.range(m.obj),
                 m.perm(self.is_m5),
                 with_lower && m.lower,
@@ -3762,13 +3760,12 @@ impl SksmRenderGraph {
 
     /// Map the bulk's entries of `SKSM_RENDER_MAPS` into the firmware lower table, as creation
     /// does (`bind_vm` maps them into the client VM). On error the caller frees the bulk.
-    fn map_bulk_lower(&self, bound_dev: &Device<Bound>, vm: &Vm) -> Result {
+    fn map_bulk_lower(&self, vm: &Vm) -> Result {
         let lay = self.layout();
         for m in SKSM_RENDER_MAPS.iter().filter(|m| m.bulk && m.lower) {
             map_graph_range(
                 vm,
                 &self.fw,
-                bound_dev,
                 lay.range(m.obj),
                 ClientPerm::None,
                 true,
@@ -3784,10 +3781,9 @@ impl SksmRenderGraph {
     /// unbound from every client VM, its grown target objects already freed, and the retained
     /// set is untouched.
     fn free_bulk(&mut self) {
-        if self.bulk.is_some() {
-            self.fw
-                .unmap_lower_ranges(&self.layout().bulk_lower_ranges());
-            self.bulk = None;
+        if let Some(bulk) = self.bulk.take() {
+            let ranges = self.layout().bulk_lower_ranges();
+            release_after_unmap(|| self.fw.unmap_lower_ranges(&ranges), bulk);
             self.bulk_scrub.dropped();
         }
     }
@@ -3818,15 +3814,14 @@ impl SksmRenderGraph {
         if self.bulk.is_some() {
             return Ok(());
         }
-        let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
         let lay = self.layout();
         self.bulk = Some(SksmRenderBulk::new(ddev, &self.fw, &lay)?);
-        if let Err(e) = self.map_bulk_lower(bound_dev, vm) {
+        if let Err(e) = self.map_bulk_lower(vm) {
             self.free_bulk();
             return Err(e);
         }
-        /* Fresh from `create_internal_bo` and `fw_alloc`, pool seeded: `bind_vm` maps it
-         * without a scrub. */
+        /* Fresh from the page allocator and `fw_alloc`, pool seeded: `bind_vm` maps it without
+         * a scrub. */
         self.bulk_scrub.fresh();
         if self.is_m5 {
             let (tvb_blocks, tvb_blk_bytes, _) = lay.tvb_geometry();
@@ -3890,7 +3885,7 @@ impl SksmRenderGraph {
         let installed = if pool.total as u64 != bytes {
             Err(EINVAL)
         } else {
-            pool.seed_tables(obj.bo()).and_then(|()| {
+            pool.seed_tables(obj.mem()).and_then(|()| {
                 if self.plan_pool_used && !self.fw.sksm_release_freelist(self.fl_gen, self.fl_slot)
                 {
                     return Err(EIO);
@@ -4226,16 +4221,15 @@ impl SksmRenderGraph {
     /// (they hold its renders' parameter, tiling and scratch memory).
     fn scrub_bulk(&self) -> Result {
         let bulk = self.bulk.as_ref().ok_or(EINVAL)?;
-        scrub_bo_range(&bulk.pb_aux_bo, 0, SKSM_PB_AUX_BYTES)?;
-        scrub_bo_range(&bulk.tvb_bo, 0, self.tvb_blocks * self.tvb_blk_bytes)?;
-        scrub_bo_range(&bulk.target_bo, 0, self.target_bytes)?;
-        if let (Some(rpool), Some(bo)) = (self.layout().pool(), &bulk.rpool_bo) {
-            scrub_bo_range(
-                bo,
-                rpool.table_bytes,
-                self.rpool_bytes.saturating_sub(rpool.table_bytes),
+        bulk.pb_aux.zero(0, SKSM_PB_AUX_BYTES)?;
+        bulk.tvb.zero(0, self.tvb_blocks * self.tvb_blk_bytes)?;
+        bulk.target.zero(0, self.target_bytes)?;
+        if let (Some(pool), Some(mem)) = (self.layout().pool(), &bulk.rpool) {
+            mem.zero(
+                pool.table_bytes,
+                self.rpool_bytes.saturating_sub(pool.table_bytes),
             )?;
-            rpool.reseed_tables(bo)?;
+            pool.reseed_tables(mem)?;
         }
         zero_fw_obj(&bulk.state_obj);
         zero_fw_obj(&bulk.target_rec);
@@ -4297,7 +4291,7 @@ impl SksmRenderGraph {
         shim::dsb_sy();
     }
 
-    fn bind_vm(&mut self, bound_dev: &Device<Bound>, vm: &Vm) -> Result {
+    fn bind_vm(&mut self, vm: &Vm) -> Result {
         if self.mapped_vm_id == vm.id {
             return Ok(());
         }
@@ -4309,7 +4303,7 @@ impl SksmRenderGraph {
         }
         self.scrub_retained();
         self.bulk_scrub.mapped();
-        self.map_ranges(bound_dev, vm, false)?;
+        self.map_ranges(vm, false)?;
         if self.is_m5 {
             /* M5: the new owner's pool comes with its first render (`ensure_m5_render_pool`).
              * The PB keeps its descriptor and is reset through the control block the return path
@@ -4382,7 +4376,6 @@ impl SksmRenderGraph {
         };
         let (slot_id, existing) = fw.checkout_sksm_render_slot()?;
         if let Some(mut sr) = existing {
-            let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
             /* A bulk the scrub worker has not zeroed (or could not) goes, and a fresh one replaces
              * it (`BulkScrub`). The checkout takes such a graph only when no free slot holds one
              * whose bulk is ready (`render_checkout_slot`), and never one the worker holds: its
@@ -4396,7 +4389,7 @@ impl SksmRenderGraph {
                 fw.return_sksm_render_graph(slot_id, Some(sr));
                 return Err(e);
             }
-            if let Err(e) = sr.bind_vm(bound_dev, vm) {
+            if let Err(e) = sr.bind_vm(vm) {
                 /* Firmware's install of the pair still names this graph: never free it. Unbound,
                  * it keeps no owner, so the next checkout scrubs and maps it again. */
                 sr.unbind_vm(vm);
@@ -4518,7 +4511,6 @@ impl SksmRenderGraph {
         render_stamp_slot: &Arc<StampSlot>,
     ) -> Result<KBox<Self>> {
         let is_m5 = spec.is_m5_family();
-        let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
 
         let (ta_qid, fs_qid) = fw.alloc_render_qid_pair()?;
         let pair_idx = crate::fw::sksm_render_pair_of(ta_qid); /* 0..SKSM_RENDER_GRAPH_SLOTS */
@@ -4769,7 +4761,7 @@ impl SksmRenderGraph {
         };
 
         /* Phase 2: map into the client VM and the lower table. */
-        if let Err(e) = g.map_ranges(bound_dev, vm, true) {
+        if let Err(e) = g.map_ranges(vm, true) {
             g.unbind_vm(vm);
             return Err(e);
         }

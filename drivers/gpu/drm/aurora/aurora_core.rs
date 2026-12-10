@@ -3051,20 +3051,20 @@ mod tests {
 
         /* One Classic render pair's pool is what J773g measured pinned per pair (124,688 kB). */
         assert_eq!(vm::CLASSIC_RENDER_POOL_BYTES, 124_688 * 1024);
-        /* The shmem each pooled SKSM graph charges is what idle J714s and J700 pinned per graph
+        /* The memory each pooled SKSM graph charges is what idle J714s and J700 pinned per graph
          * after a run (four compute and three render graphs, all clients gone). An M5 render
          * graph no longer holds a pool (64 MiB of blocks, an 8 MiB directory and a 16 KiB block
          * list, 73,744 KiB): its owners' pools are built to their plans and go with them. */
         for (is_m5, compute_kib, render_kib) in [(true, 40_976, 18_784), (false, 23_616, 55_456)] {
             for qid in 32..64u32 {
                 assert_eq!(
-                    queue::SksmComputeLayout::new(is_m5, qid).shmem_bytes(),
+                    queue::SksmComputeLayout::new(is_m5, qid).pinned_bytes(),
                     compute_kib * 1024
                 );
             }
             for pair in 0..fw::SKSM_RENDER_GRAPH_SLOTS as u32 {
                 assert_eq!(
-                    queue::SksmRenderLayout::new(is_m5, pair).shmem_bytes(),
+                    queue::SksmRenderLayout::new(is_m5, pair).pinned_bytes(),
                     render_kib * 1024
                 );
             }
@@ -5412,6 +5412,82 @@ mod tests {
             assert_eq!(pages.len(), 70);
             assert_eq!(nonzero, 0);
             assert_eq!(shim::mem_live(), live);
+        }
+    }
+
+    /// A graph's pinned pages go only after they left the firmware lower table, with the TLBI
+    /// (`release_after_unmap`, as `free_bulk` and the graphs' drops order it); pages a scrub job
+    /// still holds go back when the job ends, never before.
+    #[test]
+    fn test_pinned_pages_free_order() {
+        use core::cell::Cell;
+        struct Bulk<'a> {
+            step: &'a Cell<u32>,
+            freed_at: &'a Cell<u32>,
+        }
+        impl Drop for Bulk<'_> {
+            fn drop(&mut self) {
+                self.freed_at.set(self.step.get());
+                self.step.set(self.step.get() + 1);
+            }
+        }
+        let (step, unmapped_at, freed_at) = (Cell::new(1u32), Cell::new(0u32), Cell::new(0u32));
+        let bulk = Bulk {
+            step: &step,
+            freed_at: &freed_at,
+        };
+        queue::release_after_unmap(
+            || {
+                unmapped_at.set(step.get());
+                step.set(step.get() + 1);
+            },
+            bulk,
+        );
+        assert_eq!((unmapped_at.get(), freed_at.get()), (1, 2));
+
+        /* The bulk's pool, which a scrub job also holds: freed once both let go. */
+        let live = shim::mem_live();
+        let pages = ok!(shim::PinnedPages::new(
+            core::ptr::null_mut(),
+            4 * chip::PAGE_SIZE
+        ));
+        let mem = ok!(kernel::sync::Arc::new(pages, GFP_KERNEL));
+        assert_eq!(shim::mem_live(), live + 1);
+        let job = mem.clone();
+        queue::release_after_unmap(|| (), mem);
+        assert_eq!(shim::mem_live(), live + 1);
+        drop(job);
+        assert_eq!(shim::mem_live(), live);
+    }
+
+    /// A graph's pinned pages are zeroed when they are handed out, also right after a written
+    /// object of the same size went back; writes reach them page by page; ranges are
+    /// page-aligned and inside the object.
+    #[test]
+    fn test_pinned_pages_zeroed() {
+        let pg = chip::PAGE_SIZE;
+        for _ in 0..2 {
+            let mem = ok!(shim::PinnedPages::new_mapped(core::ptr::null_mut(), 5 * pg));
+            let cpu = ok!(mem.cpu());
+            /* Read afresh after each write, which goes through the C side. */
+            // SAFETY: `new_mapped` maps all `5 * pg` bytes at `cpu` while `mem` lives.
+            let at = |i: usize| unsafe { core::ptr::read_volatile(cpu.add(i)) };
+            let nonzero = (0..5 * pg).filter(|&i| at(i) != 0).count();
+            assert_eq!(nonzero, 0);
+            assert!(mem.write(pg - 2, &[0xa5; 4]).is_ok());
+            assert_eq!([at(pg - 2), at(pg - 1), at(pg), at(pg + 1)], [0xa5; 4]);
+            assert!(mem.zero(pg - 1, 2).is_ok());
+            assert_eq!(
+                [at(pg - 2), at(pg - 1), at(pg), at(pg + 1)],
+                [0xa5, 0, 0, 0xa5]
+            );
+            assert!(mem.write(5 * pg - 1, &[1, 2]).is_err());
+            assert_eq!(mem.size(), 5 * pg);
+            assert_eq!(ok!(mem.range(pg, 2 * pg)).len(), 2);
+            assert!(mem.range(1, pg).is_err());
+            assert!(mem.range(4 * pg, 2 * pg).is_err());
+            /* Dirty it before it goes back: the next round may get its pages. */
+            assert!(mem.write(0, &[0x5a; 64]).is_ok());
         }
     }
 
@@ -7814,7 +7890,7 @@ mod tests {
         let board = chip::m5_board();
         let comp = queue::SksmComputeLayout::new(true, 32);
         assert_eq!(
-            comp.shmem_bytes(),
+            comp.pinned_bytes(),
             ok!(ok!(resources::PoolGeometry::g17s(
                 board,
                 resources::DEFAULT_POOL_BLOCKS

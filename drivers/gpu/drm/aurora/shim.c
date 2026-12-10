@@ -93,6 +93,8 @@ void *aurora_shim_mem_new(struct device *dev, size_t nr_pages,
 int aurora_shim_mem_add_chunk(void *handle, unsigned int order);
 int aurora_shim_mem_finish(void *handle, u64 *pages_out, size_t max_pages,
 			   void **cpu_out);
+int aurora_shim_mem_write(void *handle, size_t off, const void *src,
+			  size_t len);
 long aurora_shim_mem_live(void);
 void aurora_shim_fw_free(void *handle);
 void *aurora_shim_work_alloc(void (*fn)(void *), void *ctx);
@@ -229,13 +231,36 @@ void aurora_shim_gem_set_ro_mmap(struct drm_gem_object *obj)
 }
 
 /*
- * Copy @len bytes from @src (or zeros when @src is NULL) to @off in a shmem GEM
- * object one page at a time and clean them to the point of coherency, for the
- * GPU. Unlike a vmap of the whole object, this needs no large kernel mapping,
- * which can fail under memory pressure for the tens of MiB the driver scrubs
- * when pooled state changes owner. The pages are pinned for the device SG
- * table, which the driver keeps for the object's lifetime anyway.
+ * Copy @len bytes from @src (or zeros when @src is NULL) to [@off, @off + @len)
+ * of the pages @pages lists, one page at a time, and clean them to the point of
+ * coherency, for the GPU. The caller checked the range against the pages.
  */
+static void aurora_shim_pages_write(struct page **pages, size_t off,
+				    const void *src, size_t len)
+{
+	size_t end = off + len;
+
+	while (off < end) {
+		size_t in = offset_in_page(off);
+		size_t n = min_t(size_t, PAGE_SIZE - in, end - off);
+		void *va = kmap_local_page(pages[off >> PAGE_SHIFT]);
+
+		if (src) {
+			memcpy(va + in, src, n);
+			src += n;
+		} else {
+			memset(va + in, 0, n);
+		}
+		aurora_shim_clean_range_nodsb(va + in, n);
+		kunmap_local(va);
+		off += n;
+		cond_resched();
+	}
+#ifdef CONFIG_ARM64
+	asm volatile("dsb sy" : : : "memory");
+#endif
+}
+
 /*
  * Copy @len bytes from @src (or zeros when @src is NULL) to @off in a shmem GEM
  * object one page at a time and clean them to the point of coherency, for the
@@ -260,25 +285,7 @@ int aurora_shim_gem_write_range(struct drm_gem_object *obj, size_t off,
 		return PTR_ERR(sgt);
 	if (!shmem->pages)
 		return -EINVAL;
-	while (off < end) {
-		size_t in = offset_in_page(off);
-		size_t n = min_t(size_t, PAGE_SIZE - in, end - off);
-		void *va = kmap_local_page(shmem->pages[off >> PAGE_SHIFT]);
-
-		if (src) {
-			memcpy(va + in, src, n);
-			src += n;
-		} else {
-			memset(va + in, 0, n);
-		}
-		aurora_shim_clean_range_nodsb(va + in, n);
-		kunmap_local(va);
-		off += n;
-		cond_resched();
-	}
-#ifdef CONFIG_ARM64
-	asm volatile("dsb sy" : : : "memory");
-#endif
+	aurora_shim_pages_write(shmem->pages, off, src, len);
 	return 0;
 }
 
@@ -638,7 +645,8 @@ void aurora_shim_dma_free(struct device *dev, size_t size, void *cpu, u64 dma)
  * AURORA_MEM_ACCOUNT charges the pages to the active memory cgroup
  * (__GFP_ACCOUNT), as the backlog worker sets it to the file's. AURORA_MEM_VMAP
  * gives the object one kernel mapping, write-combined with AURORA_MEM_WC (whose
- * pages are cleaned and invalidated first).
+ * pages are cleaned and invalidated first); without it the pages are written
+ * through aurora_shim_mem_write().
  */
 #define AURORA_MEM_WC		BIT(0)
 #define AURORA_MEM_VMAP		BIT(1)
@@ -780,6 +788,24 @@ int aurora_shim_mem_finish(void *handle, u64 *pages_out, size_t max_pages,
 	if (!m->cpu)
 		return -ENOMEM;
 	*cpu_out = m->cpu;
+	return 0;
+}
+
+/* aurora_shim_gem_write_range() for a complete object of aurora_shim_mem_new(). */
+int aurora_shim_mem_write(void *handle, size_t off, const void *src,
+			  size_t len)
+{
+	struct aurora_fw_mem *m = handle;
+	size_t end;
+
+	if (!m || m->filled != m->nr_pages)
+		return -EINVAL;
+	if (!len)
+		return 0;
+	if (check_add_overflow(off, len, &end) ||
+	    end > m->nr_pages * PAGE_SIZE)
+		return -EINVAL;
+	aurora_shim_pages_write(m->pages, off, src, len);
 	return 0;
 }
 
