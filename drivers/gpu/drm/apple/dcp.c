@@ -11715,7 +11715,8 @@ static bool dcp_s2r_ext_by_layout(struct apple_dcp *dcp)
 
 static const struct dcp_s2r_layout *dcp_s2r_layout(struct apple_dcp *dcp)
 {
-	if (dcp_s2r_is_t8142_ext(dcp))
+	if (dcp_s2r_is_t8142_ext(dcp) && dcp->index >= 1 &&
+	    dcp->index <= dcp->hw.s2r_indexed_layouts)
 		return &dcp_s2r_t8142_ext[dcp->index - 1];
 	if (dcp->hw.s2r_layout)
 		return dcp->hw.s2r_layout;
