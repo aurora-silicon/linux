@@ -97,13 +97,20 @@ that must fail.
   constant must equal it (58 copies, MAIN_SECONDARY_KIND among them).
 
 - `gpu-ver-layout-check.py`: the per-version (`#[ver]`) fields of the classic
-  firmware structs (`drivers/gpu/drm/asahi/fw/`) against `gpu-ver-fields.json`,
-  the offsets and widths of the kext's loads and stores to each covered object
-  in every (G, V) combination `rust/macros/versions.rs` instantiates (12.3 21E230,
-  12.4 21F2081 and 13.5 22G74 kernelcaches). Every access must start a field of
-  that combination's layout. Every `#[ver]` field must be needed by the facts
-  (flipping its condition makes an access miss), or it must be listed with a reason. A source file whose
-  every `#[ver]` is such a field is bound (today: `fw/workqueue.rs`, QueueInfo).
+  firmware structs (`drivers/gpu/drm/asahi/fw/`) against `gpu-ver-fields.json`:
+  the offsets and widths of the loads and stores the macOS side makes to each
+  covered object, in every (G, V) combination `rust/macros/versions.rs`
+  instantiates (12.3 21E230, 12.4 21F2081 and 13.5 22G74 restore images). Kext
+  objects (QueueInfo) come from the kernelcache; the seven microsequence ops
+  (`microseq::<Op>`) come from the ARM GPU firmware of the same images (the
+  interpreter's loads and stores through the op pointer, per opcode). Every
+  access must start a field of that combination's layout, cover whole
+  consecutive fields, lie inside an opaque byte array or read the high word of
+  an 8-byte field, unless it is listed (UNMATCHED, with a reason). Every `#[ver]`
+  field of a covered struct, and of the structs embedded in it, must be needed by
+  the facts (flipping its condition makes an access miss), or it must be listed
+  with a reason. A source file whose every `#[ver]` is such a field is bound
+  (today: `fw/workqueue.rs` and `fw/microseq.rs`).
 
 - `gpu-struct-layout-check.py`: the G17 table-model firmware structs against
   `gpu-initdata-fields.json`. It computes each struct's repr(C) layout from
