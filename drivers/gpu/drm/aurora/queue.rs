@@ -3645,10 +3645,11 @@ impl SksmRenderBulk {
         /* TVB parameter blocks, mapped with 32 KiB guard pages in the compact window */
         let tvb = PinnedPages::new(dev, lay.tvb_bytes())?;
         /* Target records for tilemap/layermeta/heapmeta, followed by TPC (+ M5 GTP slices)
-         * cleanly past them (below the TVB). */
+         * cleanly past them (below the TVB). The records are write-combined, as stock maps them
+         * (g17/buffer/target.rs:272-276): each render clears its own with plain stores. */
         let (target_gva, target_rec_bytes) = lay.range(RendObj::TargetRec);
         let target_rec =
-            fw.alloc_fw_obj_with_lower_nosync(target_rec_bytes as usize, target_gva)?;
+            fw.alloc_fw_obj_with_lower_wc_nosync(target_rec_bytes as usize, target_gva)?;
         let target = PinnedPages::new(dev, lay.target_bytes())?;
         /* G17P: the render USC pool with seeded page tables. */
         let rpool = match lay.pool() {
@@ -8800,13 +8801,13 @@ impl Queue {
                             let base_off = rslot * stride;
                             let base_va = rec_gva + base_off as u64;
                             let rec_used = layout.record_span() as usize;
+                            /* Write-combined: cleared with stores only, ordered with the commands
+                             * by the publish below (stock `Target::prepare`,
+                             * g17/buffer/target.rs:417-435). */
                             // SAFETY: the records object in use maps `sksm_render_slots * stride` bytes at
                             // `rec_cpu`, and `rec_used <= stride`: `ensure_targets` made `stride` hold
                             // `layout.record`, rounded up to 64 bytes within the page-aligned stride.
-                            unsafe {
-                                core::ptr::write_bytes(rec_cpu.add(base_off), 0, rec_used);
-                                shim::clean_range(rec_cpu.add(base_off), rec_used);
-                            }
+                            unsafe { core::ptr::write_bytes(rec_cpu.add(base_off), 0, rec_used) };
                             (
                                 base_va,
                                 base_va + layout.layer_off,

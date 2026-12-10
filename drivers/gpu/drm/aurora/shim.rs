@@ -642,7 +642,7 @@ pub(crate) struct PinnedPages {
     handle: *mut FwMemHandle,
     /// The DMA address of each page.
     pages: KVec<u64>,
-    /// The cacheable kernel mapping of `new_mapped`, else null.
+    /// The write-combined kernel mapping of `new_mapped`, else null.
     cpu: *mut u8,
 }
 
@@ -658,9 +658,10 @@ impl PinnedPages {
         Self::alloc(dev, size, MemMap::None)
     }
 
-    /// `new`, with one cacheable kernel mapping of the whole object (`cpu`).
+    /// `new`, with one write-combined kernel mapping of the whole object (`cpu`), as stock maps
+    /// the target records it is for (`KernelObject::backing`, g17/buffer/target.rs:272-276).
     pub(crate) fn new_mapped(dev: *mut bindings::device, size: usize) -> Result<Self> {
-        Self::alloc(dev, size, MemMap::WriteBack)
+        Self::alloc(dev, size, MemMap::WriteCombined)
     }
 
     fn alloc(dev: *mut bindings::device, size: usize, map: MemMap) -> Result<Self> {
