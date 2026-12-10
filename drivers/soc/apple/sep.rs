@@ -14,6 +14,7 @@ mod ratelimit;
 mod apfs_read;
 mod attach;
 mod bio;
+mod capture;
 mod catacomb;
 mod control;
 mod der;
@@ -25,6 +26,13 @@ mod hibe;
 mod hwrng;
 mod image;
 mod key;
+mod key_command;
+mod key_context;
+mod key_context_state;
+mod key_device;
+mod key_request;
+mod key_result;
+mod key_wait;
 mod keybag;
 mod keybag_identity;
 mod os_identity;
@@ -185,6 +193,12 @@ static_assert!(SLEEP_DRAIN_MS as u64 > SBIO_TIMEOUT_MS as u64);
 // so it gets the same bound as a capture draining before sleep.
 const WORKER_EXIT_WAIT_MS: time::Msecs = SLEEP_DRAIN_MS;
 
+// How long a /dev/sep-bio open or capture start waits for a touch-gated
+// /dev/sep-key call to give the sensor up: the call's capture ends the same
+// way as one ended for sleep, so it gets the same bound.
+const BIO_PREEMPT_WAIT_MS: u32 = SLEEP_DRAIN_MS;
+const BIO_PREEMPT_POLL_MS: u32 = 10;
+
 const SKS_ALLOC: usize = 0x8000;
 
 const SKS_SECRET_LEN: usize = 32;
@@ -309,6 +323,40 @@ const SKS_LOCK_STATE_VARIANT: u32 = 1;
 #[derive(Clone, Copy)]
 enum LockState {
     Unlocked,
+}
+
+/// A Unix user's own biometric user: the designation of its key bag
+/// (`userbag::bag_designation`) and the uid whose catacomb file it uses.
+/// A Touch ID match for one of that bag's keys runs in this user's domain,
+/// as macOS matches against the logged-in user's catacomb: a match against
+/// another user's templates does not satisfy the key.
+///
+/// `gen` is the bag's lock generation when the subject was taken
+/// (`userbag::LoadedBags`): a lock or logout since then changes it, and a
+/// match for a subject whose bag has moved on is not reported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BioSubject {
+    pub(crate) user: i32,
+    pub(crate) uid: u32,
+    pub(crate) gen: u64,
+}
+
+/// Routes Touch ID to a bag user while a touch-gated call or an enrolment
+/// runs, under `catacomb_writer`; the configured user again when it ends, on
+/// every path.
+pub(crate) struct SubjectScope<'a>(&'a SepData);
+
+impl<'a> SubjectScope<'a> {
+    pub(crate) fn new(sep: &'a SepData, subject: BioSubject) -> Self {
+        *sep.bio_subject.lock() = Some(subject);
+        SubjectScope(sep)
+    }
+}
+
+impl Drop for SubjectScope<'_> {
+    fn drop(&mut self) {
+        *self.0.bio_subject.lock() = None;
+    }
 }
 
 impl LockState {
@@ -492,6 +540,9 @@ enum RestoreOutcome {
     Failed,
     // 0x8002 cold-transition; tolerated only for the lockout record, never a catacomb
     EmptyTolerated,
+    // A bag user's catacomb answered 0x8002 and the enclave then listed none
+    // of its identities: its saved templates did not come back.
+    LoadedEmpty,
 }
 
 const PRIVATE_TYPE_CATACOMB_MASTER: u8 = 0xF2;
@@ -775,6 +826,10 @@ struct SepData {
     templates_restored: Atomic<bool>,
     // Provisional cold restore; COMPLETE_INIT must still prove the device view.
     cold_restore_candidate: Atomic<bool>,
+    /// Every attach step of the cold restore succeeded, whatever the
+    /// configured user's identity count: enough for a match in a bag user's
+    /// own domain, whose catacomb is loaded and checked on its own.
+    components_restored: Atomic<bool>,
     // The enclave answered the stored master Catacomb with a refusal this
     // boot: the stored enrolment cannot be restored.
     stored_set_refused: Atomic<bool>,
@@ -803,6 +858,11 @@ struct SepData {
     // password re-arm); `match_context_generation` numbers them for the log.
     #[pin]
     match_context: Mutex<Option<[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]>>,
+    // The subject the open match operation was opened for (None for the
+    // configured user): a later touch of the prompt reuses it only for the
+    // same subject, at the same bag lock generation.
+    #[pin]
+    match_scope_subject: Mutex<Option<BioSubject>>,
     match_context_generation: Atomic<u32>,
 
     // Every live cold-match credential: the SCRD contexts that a flags-0
@@ -818,6 +878,17 @@ struct SepData {
     // logout (see `userbag::LoadedBags`).
     #[pin]
     user_bags: Mutex<userbag::LoadedBags>,
+
+    // Touch ID's failed attempts, lockout and after-boot wait of each account
+    // that matches in its own domain; `bio_lockout` and `bio_after_boot` are
+    // the configured user's.
+    #[pin]
+    account_gates: Mutex<userbag::AccountGates>,
+
+    // The biometric user a match addresses while a touch-gated call on a
+    // user-bag key waits (see `BioSubject`); none means the configured user.
+    #[pin]
+    bio_subject: Mutex<Option<BioSubject>>,
 
     // The sensor stayed powered and registered after the last verify, so the
     // next verify captures without a new bring-up, as macOS does. Cleared by
@@ -990,7 +1061,18 @@ struct SepData {
 
     // /dev/sep-key: P-256 keys created inside the SEP (see `key`).
     #[pin]
-    key_dev: Mutex<Option<shim::BioChardev>>,
+    key_dev: Mutex<Option<key_device::Registration>>,
+    key_calls: Atomic<u32>,
+    key_context_generation: Atomic<u64>,
+    #[pin]
+    key_contexts: Mutex<KVec<Arc<key_context::Context>>>,
+    key_context_queue: workqueue::OwnedQueue,
+    key_auth_queue: workqueue::OwnedQueue,
+    #[pin]
+    key_commands: Mutex<key_command::State>,
+    #[pin]
+    capture: Mutex<capture::State>,
+    key_sensor_waiting: Atomic<bool>,
 
     // /dev/sep-key: one identity-bag load, operation and unload at a time.
     // The device's ioctls run concurrently (a touch wait must not block
@@ -1007,6 +1089,9 @@ struct SepData {
     key_touch_active: Atomic<bool>,
     /// `SEP_KEY_CANCEL`: ends the touch-gated operation that is waiting.
     key_touch_cancel: Atomic<bool>,
+    /// `/dev/sep-bio` opens and capture starts waiting for a touch-gated call
+    /// to give the sensor up.
+    bio_wants_sensor: Atomic<u32>,
     /// An unconfirmed credential disposal disables private key operations.
     key_context_failed: Atomic<bool>,
     // The enclave status of the last /dev/sep-key signature (self-test).
@@ -1021,6 +1106,10 @@ struct SepData {
     // (SEP_BIO_REQUIRE_PASSWORD): every verify is refused without a capture
     // until a password authentication re-arms it. Never recorded.
     bio_after_boot: Atomic<bool>,
+
+    // SEP_BIO_REQUIRE_PASSWORD was called this boot: each account with its
+    // own fingerprints then also waits for its own password (`account_gates`).
+    bio_after_boot_asked: Atomic<bool>,
 
     // The refusal of a verify during a lockout has been logged.
     bio_lockout_logged: Atomic<bool>,
@@ -1350,12 +1439,16 @@ impl SepData {
                 factory_records <- new_mutex!(None),
                 templates_restored: Atomic::new(false),
                 cold_restore_candidate: Atomic::new(false),
+                components_restored: Atomic::new(false),
                 stored_set_refused: Atomic::new(false),
                 enrol_material <- new_mutex!(None),
                 match_context <- new_mutex!(None),
+                match_scope_subject <- new_mutex!(None),
                 match_context_generation: Atomic::new(0),
                 cold_match_contexts <- new_mutex!(KVec::new()),
                 user_bags <- new_mutex!(userbag::LoadedBags::new()),
+                account_gates <- new_mutex!(userbag::AccountGates::new()),
+                bio_subject <- new_mutex!(None),
                 sensor_kept: Atomic::new(false),
                 sensor_reset_in_capture: Atomic::new(false),
                 bg_ops_ready: Atomic::new(false),
@@ -1427,14 +1520,24 @@ impl SepData {
                 bio_dev <- new_mutex!(None),
                 rearm_dev <- new_mutex!(None),
                 key_dev <- new_mutex!(None),
+                key_calls: Atomic::new(0),
+                key_context_generation: Atomic::new(0),
+                key_contexts <- new_mutex!(KVec::new()),
+                key_context_queue: workqueue::OwnedQueue::new_ordered(c"sep_context")?,
+                key_auth_queue: workqueue::OwnedQueue::new_ordered(c"sep_auth")?,
+                key_commands <- new_mutex!(key_command::State::new()),
+                capture <- new_mutex!(capture::State::new()),
+                key_sensor_waiting: Atomic::new(false),
                 key_bag_lock <- new_mutex!(()),
                 key_touch <- new_mutex!(None),
                 key_touch_active: Atomic::new(false),
                 key_touch_cancel: Atomic::new(false),
+                bio_wants_sensor: Atomic::new(0),
                 key_context_failed: Atomic::new(false),
                 last_key_status: Atomic::new(0),
                 bio_lockout: Atomic::new(false),
                 bio_after_boot: Atomic::new(false),
+                bio_after_boot_asked: Atomic::new(false),
                 bio_lockout_logged: Atomic::new(false),
                 bio_nomatch_streak: Atomic::new(0),
                 enclave_failures_owed: Atomic::new(false),
@@ -3767,6 +3870,10 @@ impl SepData {
         self.scrd_wq.notify_all();
         self.hdcp_wq.notify_all();
         pm::unregister();
+        self.cancel_key(ENODEV);
+        self.cancel_context_commands(ENODEV);
+        self.revoke_key_contexts(ENODEV);
+        self.key_auth_queue.drain();
         // Release any capture start still held for a resume that will not be
         // reported now.
         self.sleep_finished();
@@ -3780,6 +3887,12 @@ impl SepData {
         drop(dev);
         let dev = self.key_dev.lock().take();
         drop(dev);
+        // Files outlive the registration; their calls end before the
+        // hardware goes.
+        key_device::wait_for_calls(self);
+        // After the calls: a grant an AUTH still in flight set is disposed
+        // of with the rest.
+        self.remove_key_contexts();
 
         self.rng_shutdown.store(true, Relaxed);
         self.control_wq.notify_all();
