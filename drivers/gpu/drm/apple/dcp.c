@@ -13142,8 +13142,54 @@ static bool dcp_ext_idle_failed_dark(struct apple_dcp *dcp)
 	return dcp_ext_idle_failed_dark_locked(dcp);
 }
 
+/*
+ * A DPTX call that timed out is still the firmware's: a connect to a dock
+ * whose sink never comes up gives up on validate_connection or
+ * release_display while the firmware still trains or tears down that link on
+ * the DP PHY and the crossbar, and answers once it is done. The call's slot
+ * stays taken until then (afk_host_idle()). Stopped and powered down under
+ * that work, the firmware crashes: J773g dcpext1 took an SError and came back
+ * crashed on the next wake, after a connect timed out just before the sleep.
+ * Wait for those answers before the display is withdrawn, and for the
+ * withdrawal's own, before the firmware is stopped. @deadline bounds both
+ * waits together; past it the sleep goes on as before.
+ */
+static void dcp_s2r_ext_dptx_settle(struct apple_dcp *dcp, ktime_t deadline, const char *when)
+{
+	struct apple_dcp_afkep *eps[] = { dcp->dptx_controller_ep, dcp->dptxep };
+	ktime_t start = ktime_get();
+	unsigned int i;
+	int busy;
+
+	for (;;) {
+		apple_rtkit_poll(dcp->rtk);
+		apple_rtkit_flush_rx(dcp->rtk);
+		busy = 0;
+		for (i = 0; i < ARRAY_SIZE(eps); i++) {
+			if (IS_ERR_OR_NULL(eps[i]) || !eps[i]->wq)
+				continue;
+			flush_workqueue(eps[i]->wq);
+			if (!busy && !afk_host_idle(eps[i]))
+				busy = eps[i]->endpoint;
+		}
+		if (!busy || READ_ONCE(dcp->crashed))
+			break;
+		if (ktime_after(ktime_get(), deadline)) {
+			dev_warn(dcp->dev,
+				 "DPTX endpoint %#x still owes an answer %s: stopping the firmware anyway\n",
+				 busy, when);
+			return;
+		}
+		usleep_range(5000, 10000);
+	}
+	if (ktime_ms_delta(ktime_get(), start) >= 10)
+		dev_info(dcp->dev, "DPTX calls answered %s after %lld ms\n", when,
+			 ktime_ms_delta(ktime_get(), start));
+}
+
 static int dcp_s2r_ext_suspend(struct apple_dcp *dcp)
 {
+	ktime_t settle;
 	int ret;
 
 	ret = dcp_ext_idle_suspend(dcp);
@@ -13199,12 +13245,16 @@ static int dcp_s2r_ext_suspend(struct apple_dcp *dcp)
 
 	dcp_disable_typec_work(dcp, false);
 	dcp_s2r_hdmi_irq_disable(dcp);
+	/* The connects are drained above: what they left unanswered goes first. */
+	settle = ktime_add_ms(ktime_get(), DCP_V27_EXT_WITHDRAW_MS);
+	dcp_s2r_ext_dptx_settle(dcp, settle, "before the withdrawal");
 	ret = dcp_s2r_ext_disconnect(dcp);
 	if (ret) {
 		dcp_enable_typec_work(dcp);
 		dcp_s2r_hdmi_irq_enable(dcp);
 		return ret;
 	}
+	dcp_s2r_ext_dptx_settle(dcp, settle, "after the withdrawal");
 
 	dcp_drain_for_sleep(dcp);
 	cancel_delayed_work_sync(&dcp->swap_watchdog_wq);
