@@ -44,8 +44,8 @@ pub(crate) struct AuroraRegData<'a> {
     pub(crate) compute_policy: Option<M5Policy>,
     pub(crate) uat: Arc<Uat>,
     pub(crate) fw: Arc<Firmware>,
-    /// GPU memory accounting and admission (stock `memacct::LEDGER`).
-    pub(crate) ledger: crate::gem::Ledger,
+    /// GPU memory accounting and admission (stock `memacct::LEDGER`), shared with the firmware.
+    pub(crate) ledger: Arc<crate::gem::Ledger>,
     pub(crate) next_vm_id: AtomicU32,
     pub(crate) next_queue_id: AtomicU32,
     /// The device's pools shared between processes.
@@ -323,8 +323,13 @@ impl platform::Driver for AuroraPlatformDriver {
             );
             dev_info!(dev, "Aurora GPU probe [3/5]: UAT initialized\n");
 
-            /* Stage 4: RTKit firmware boot */
+            /* Stage 4: RTKit firmware boot. The firmware reads the ledger's pressure for the kills it
+             * holds (`fw::sksm_kill_now`). */
             dev_info!(dev, "Aurora GPU probe [4/5]: starting RTKit firmware\n");
+            let ledger = Arc::new(
+                crate::gem::Ledger::new(topo.memory_limit, topo.client_memory_limit),
+                GFP_KERNEL,
+            )?;
             let fw = Firmware::boot(
                 raw_dev,
                 raw_pdev,
@@ -332,6 +337,7 @@ impl platform::Driver for AuroraPlatformDriver {
                 &topo,
                 &opp,
                 uat.clone(),
+                ledger.clone(),
                 &asc,
                 &sgx,
             )?;
@@ -357,7 +363,6 @@ impl platform::Driver for AuroraPlatformDriver {
                 let uat_reg = uat.clone();
                 let fw_reg = fw.clone();
                 let quota = crate::file::FileQuota::new(spec)?;
-                let ledger = crate::gem::Ledger::new(topo.memory_limit, topo.client_memory_limit);
                 let reg_init = pin_init!(AuroraRegData {
                     raw_dev,
                     spec,

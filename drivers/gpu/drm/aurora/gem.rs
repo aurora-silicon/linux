@@ -148,6 +148,13 @@ impl Ledger {
             .saturating_add(self.kernel.load(Ordering::Relaxed))
     }
 
+    /// User and kernel objects take more than seven eighths of the device's limit (stock
+    /// `memory_pressed`, g17/runtime/compute_exit.rs:161-170): a failed context's held kill may
+    /// go beside other contexts' compute (`fw::sksm_kill_now`).
+    pub(crate) fn pressed(&self) -> bool {
+        self.device_limit != 0 && self.device_used() > self.device_limit - self.device_limit / 8
+    }
+
     /// `(user, kernel)` bytes.
     #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn totals(&self) -> (u64, u64) {

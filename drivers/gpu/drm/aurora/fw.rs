@@ -573,8 +573,8 @@ const SKSM_KILL_RECOVERY_WAIT_NS: u64 = 26_000_000_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum KillNow {
     Now,
-    /// Beside other contexts' compute, once held `SKSM_KILL_WAIT_LIMIT_NS`: it takes the
-    /// interval's token.
+    /// Beside other contexts' compute, once held `SKSM_KILL_WAIT_LIMIT_NS` or while GPU memory
+    /// is pressed: it takes the interval's token.
     Beside,
     Hold,
 }
@@ -593,8 +593,10 @@ pub(crate) enum KillNow {
 ///   most `SKSM_KILL_RECOVERY_WAIT_NS`;
 /// - either goes at once on a GPU that retired nothing for five seconds (`stalled`).
 ///
-/// Stock also lets a failed context's kill go beside under GPU memory pressure, read from its
-/// memory ledger; there is none here.
+/// A failed context's kill also goes beside other contexts' compute at once while GPU memory is
+/// `pressed` (`gem::Ledger::pressed`), as stock's does (`kill_beside`), one per interval too:
+/// what the killed context holds is freed only after its kill.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn sksm_kill_now(
     m5: bool,
     failed: bool,
@@ -603,6 +605,7 @@ pub(crate) fn sksm_kill_now(
     stalled: bool,
     held_ns: u64,
     token: bool,
+    pressed: bool,
 ) -> KillNow {
     if stalled {
         return KillNow::Now;
@@ -610,7 +613,7 @@ pub(crate) fn sksm_kill_now(
     if failed {
         if m5 || !foreign_compute {
             KillNow::Now
-        } else if token && held_ns >= SKSM_KILL_WAIT_LIMIT_NS {
+        } else if token && (pressed || held_ns >= SKSM_KILL_WAIT_LIMIT_NS) {
             KillNow::Beside
         } else {
             KillNow::Hold
@@ -2456,6 +2459,8 @@ pub(crate) struct Firmware {
     spec: &'static ChipSpec,
     profile: &'static AbiProfile,
     uat: Arc<Uat>,
+    /// The device's GPU memory ledger (`gem::Ledger::pressed`).
+    ledger: Arc<crate::gem::Ledger>,
     pool: Arc<FwPool>,
     sgx_phys: u64,
     sgx_base: *mut u8,
@@ -2686,6 +2691,7 @@ impl Firmware {
         topo: &Topology,
         opp: &OppTable,
         uat: Arc<Uat>,
+        ledger: Arc<crate::gem::Ledger>,
         asc: &IoRegion,
         sgx: &IoRegion,
     ) -> Result<Arc<Self>> {
@@ -2710,6 +2716,7 @@ impl Firmware {
                 spec,
                 profile,
                 uat,
+                ledger,
                 pool,
                 sgx_phys: sgx.phys,
                 sgx_base: sgx.base,
@@ -8174,6 +8181,7 @@ impl Firmware {
             stalled,
             held_ns,
             token,
+            self.ledger.pressed(),
         )
     }
 

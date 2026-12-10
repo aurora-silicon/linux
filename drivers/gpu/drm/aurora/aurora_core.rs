@@ -3998,61 +3998,79 @@ mod tests {
     fn test_sksm_kill_hold() {
         use fw::{sksm_kill_now, KillNow};
         const MS: u64 = 1_000_000;
+        let kill = |m5, failed, compute, render, stalled, held, token, pressed| {
+            sksm_kill_now(m5, failed, compute, render, stalled, held, token, pressed)
+        };
         /* A set X client closes a queue whose graph has not drained while the hang runs: its
-         * kill waits, however long, for the hang to end or the GPU to stall. */
+         * kill waits, however long, for the hang to end or the GPU to stall, pressed or not. */
         assert_eq!(
-            sksm_kill_now(false, false, true, false, false, 0, true),
+            kill(false, false, true, false, false, 0, true, false),
             KillNow::Hold
         );
         assert_eq!(
-            sksm_kill_now(false, false, true, false, false, 30_000 * MS, true),
+            kill(false, false, true, false, false, 30_000 * MS, true, true),
             KillNow::Hold
         );
         /* Another context's render in flight holds it too; with neither it goes. */
         assert_eq!(
-            sksm_kill_now(false, false, false, true, false, 0, true),
+            kill(false, false, false, true, false, 0, true, false),
             KillNow::Hold
         );
         assert_eq!(
-            sksm_kill_now(false, false, false, false, false, 0, true),
+            kill(false, false, false, false, false, 0, true, false),
             KillNow::Now
         );
         /* A GPU that retired nothing for five seconds has stopped: the kill goes. */
         assert_eq!(
-            sksm_kill_now(false, false, true, true, true, 0, false),
+            kill(false, false, true, true, true, 0, false, false),
             KillNow::Now
         );
         /* A context whose compute failed: its kill waits only for other contexts' compute, ... */
         assert_eq!(
-            sksm_kill_now(false, true, false, true, false, 0, false),
+            kill(false, true, false, true, false, 0, false, false),
             KillNow::Now
         );
         assert_eq!(
-            sksm_kill_now(false, true, true, false, false, 4_999 * MS, true),
+            kill(false, true, true, false, false, 4_999 * MS, true, false),
             KillNow::Hold
         );
-        /* ... and goes beside it after five seconds, one per 250 ms. */
+        /* ... and goes beside it after five seconds, or at once while memory is pressed, one
+         * per 250 ms. */
         assert_eq!(
-            sksm_kill_now(false, true, true, false, false, 5_000 * MS, true),
+            kill(false, true, true, false, false, 5_000 * MS, true, false),
             KillNow::Beside
         );
         assert_eq!(
-            sksm_kill_now(false, true, true, false, false, 5_000 * MS, false),
+            kill(false, true, true, false, false, 0, true, true),
+            KillNow::Beside
+        );
+        assert_eq!(
+            kill(false, true, true, false, false, 5_000 * MS, false, true),
             KillNow::Hold
         );
         /* M5: a failed context's kill goes at once; another waits at most 26 s. */
         assert_eq!(
-            sksm_kill_now(true, true, true, true, false, 0, false),
+            kill(true, true, true, true, false, 0, false, false),
             KillNow::Now
         );
         assert_eq!(
-            sksm_kill_now(true, false, true, true, false, 25_999 * MS, true),
+            kill(true, false, true, true, false, 25_999 * MS, true, true),
             KillNow::Hold
         );
         assert_eq!(
-            sksm_kill_now(true, false, true, true, false, 26_000 * MS, false),
+            kill(true, false, true, true, false, 26_000 * MS, false, false),
             KillNow::Now
         );
+        /* The ledger is pressed past seven eighths of its limit (stock `memory_pressed`). */
+        let ledger = gem::Ledger::new(800, 400);
+        let first = gem::MemReservation::kernel(&ledger, 700);
+        assert!(!ledger.pressed());
+        let second = gem::MemReservation::kernel(&ledger, 1);
+        assert!(ledger.pressed());
+        drop(second);
+        assert!(!ledger.pressed());
+        drop(first);
+        assert!(!gem::Ledger::new(0, 0).pressed());
     }
 
     /// A command a restart publishes again keeps the watchdog's account of it, and its first
