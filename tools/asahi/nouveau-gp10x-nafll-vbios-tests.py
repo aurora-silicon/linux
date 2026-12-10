@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Host tests for GP10x VBIOS NAFLL and VIN (ADC) descriptor table parsers."""
+
+import argparse
+from pathlib import Path
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+MUTATIONS = {
+    "no-range-check": (
+        "\tif (!nvbios_range_ok(bios, off, hdr_sz + ent_cnt * ent_sz))\n"
+        "\t\treturn -EINVAL;\n",
+        "\t/* mutated: skip table bounds check */\n",
+    ),
+    "wrong-vin-slope": (
+        "\t\tvin->slope_uv = s_int * 1000U + s_frac;\n",
+        "\t\tvin->slope_uv = s_int * 100U + s_frac;\n",
+    ),
+    "no-sram-vselect-guard": (
+        "\t\tif (e->vin_idx_sram == NVBIOS_VIN_ID_UNDEFINED &&\n"
+        "\t\t    e->vselect_mode != NVBIOS_NAFLL_VSELECT_LOGIC)\n"
+        "\t\t\treturn -EINVAL;\n",
+        "\t\t/* mutated: skip SRAM vselect guard */\n",
+    ),
+    "no-shared-mask": (
+        "\t\t\tvin->entries[e->vin_idx_logic].flls_shared_mask |=\n"
+        "\t\t\t\tBIT(e->id);\n",
+        "\t\t\t/* mutated: do not update flls_shared_mask */\n",
+    ),
+    "allow-zero-mdiv": (
+        "\t\tif (e->id >= 32 || !e->mdiv || !e->ref_freq_mhz)\n"
+        "\t\t\treturn -EINVAL;\n",
+        "\t\tif (e->id >= 32 || !e->ref_freq_mhz)\n"
+        "\t\t\treturn -EINVAL;\n",
+    ),
+    "skip-disabled-vin-ref": (
+        "\t\t\tif (e->vin_idx_logic >= vin->count ||\n"
+        "\t\t\t    vin->entries[e->vin_idx_logic].type ==\n"
+        "\t\t\t    NVBIOS_VIN_TYPE_DISABLED)\n"
+        "\t\t\t\treturn -EINVAL;\n",
+        "\t\t\tif (e->vin_idx_logic >= vin->count)\n"
+        "\t\t\t\treturn -EINVAL;\n",
+    ),
+}
+
+
+HARNESS_HEAD = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int8_t s8;
+typedef int32_t s32;
+
+#define BIT(n) (1U << (n))
+
+static inline s32 sign_extend32(u32 value, int index)
+{
+	u8 shift = 31 - index;
+	return (s32)(value << shift) >> shift;
+}
+
+struct nvkm_bios {
+	u8 *data;
+	u32 size;
+};
+
+struct bit_entry {
+	u8 id;
+	u8 version;
+	u16 length;
+	u16 offset;
+};
+
+static inline u8 nvbios_rd08(struct nvkm_bios *b, u32 a)
+{
+	assert(a < b->size);
+	return b->data[a];
+}
+
+static inline u16 nvbios_rd16(struct nvkm_bios *b, u32 a)
+{
+	assert(a + 2 <= b->size);
+	return (u16)b->data[a] | ((u16)b->data[a + 1] << 8);
+}
+
+static inline u32 nvbios_rd32(struct nvkm_bios *b, u32 a)
+{
+	assert(a + 4 <= b->size);
+	return (u32)b->data[a] | ((u32)b->data[a + 1] << 8) |
+	       ((u32)b->data[a + 2] << 16) | ((u32)b->data[a + 3] << 24);
+}
+
+static u16 g_bit_c_off;
+static u16 g_bit_c_len;
+static bool g_bit_c_present;
+
+static int bit_entry(struct nvkm_bios *bios, u8 type, struct bit_entry *bit)
+{
+	(void)bios;
+	if (type != 'C' || !g_bit_c_present)
+		return -ENOENT;
+	bit->id = 'C';
+	bit->version = 2;
+	bit->length = g_bit_c_len;
+	bit->offset = g_bit_c_off;
+	return 0;
+}
+"""
+
+
+HARNESS_TESTS = r"""
+static void wr16(u8 *buf, u32 off, u16 v)
+{
+	buf[off] = v & 0xff;
+	buf[off + 1] = (v >> 8) & 0xff;
+}
+
+static void wr32(u8 *buf, u32 off, u32 v)
+{
+	buf[off] = v & 0xff;
+	buf[off + 1] = (v >> 8) & 0xff;
+	buf[off + 2] = (v >> 16) & 0xff;
+	buf[off + 3] = (v >> 24) & 0xff;
+}
+
+static void build_valid_rom(u8 *rom, u32 sz)
+{
+	u32 bit_c = 0x40;
+	u32 fll = 0x100;
+	u32 vin = 0x200;
+
+	memset(rom, 0, sz);
+	g_bit_c_present = true;
+	g_bit_c_off = bit_c;
+	g_bit_c_len = 28;
+
+	wr32(rom, bit_c + 0x10, fll);
+	wr32(rom, bit_c + 0x14, vin);
+
+	/* VIN v1.0: 3 entries (2 active V10 + 1 disabled), 10.0 mV/code + 450.0 mV */
+	rom[vin + 0] = 0x10;
+	rom[vin + 1] = 9;
+	rom[vin + 2] = 3;
+	rom[vin + 3] = 3;
+	rom[vin + 4] = 0x0a; /* cal_rev=2, disable_allowed=1, cal_type=0->V10 */
+	wr32(rom, vin + 5, 0x07082800U);
+
+	/* [0] GPC0 logic ADC (id=3) */
+	rom[vin + 9 + 0] = NVBIOS_VIN_TYPE_V10;
+	rom[vin + 9 + 1] = 0;
+	rom[vin + 9 + 2] = 3;
+	/* [1] SRAM ADC (id=10) */
+	rom[vin + 12 + 0] = NVBIOS_VIN_TYPE_V10;
+	rom[vin + 12 + 1] = 0;
+	rom[vin + 12 + 2] = 10;
+	/* [2] disabled */
+	rom[vin + 15 + 0] = NVBIOS_VIN_TYPE_DISABLED;
+	rom[vin + 15 + 1] = 0;
+	rom[vin + 15 + 2] = 0xff;
+
+	/* FLL v1.0: 2 entries (1 active GPC0 + 1 disabled) */
+	rom[fll + 0] = 0x10;
+	rom[fll + 1] = 6;
+	rom[fll + 2] = 15;
+	rom[fll + 3] = 2;
+	wr16(rom, fll + 4, 810);
+
+	/* [0] GPC0 NAFLL (id=3, vin_logic=0, vin_sram=1, mdiv=16, ref=405, ffr=810) */
+	rom[fll + 6 + 0] = NVBIOS_NAFLL_TYPE_AVFS;
+	rom[fll + 6 + 1] = 0x00;
+	rom[fll + 6 + 2] = 3;
+	wr16(rom, fll + 6 + 3, (10U << 2) | NVBIOS_NAFLL_VSELECT_MIN);
+	rom[fll + 6 + 5] = 0;
+	rom[fll + 6 + 6] = 1;
+	wr16(rom, fll + 6 + 7, 16U | BIT(5));
+	rom[fll + 6 + 9] = 7;
+	rom[fll + 6 + 10] = 0;
+	wr16(rom, fll + 6 + 11, 405);
+	wr16(rom, fll + 6 + 13, 810);
+
+	/* [1] disabled */
+	rom[fll + 6 + 15 + 0] = NVBIOS_NAFLL_TYPE_DISABLED;
+}
+
+int main(void)
+{
+	u8 rom[1024];
+	struct nvkm_bios bios = { .data = rom, .size = sizeof(rom) };
+	struct nvbios_vin_table vin;
+	struct nvbios_nafll_table nafll;
+	int ret;
+
+	/* 1. Happy path */
+	build_valid_rom(rom, sizeof(rom));
+	ret = nvbios_vin_parse(&bios, &vin);
+	assert(ret == 0);
+	assert(vin.version == 0x10);
+	assert(vin.count == 3);
+	assert(vin.cal_rev == 2);
+	assert(vin.disable_allowed);
+	assert(vin.cal_type == NVBIOS_VIN_CAL_TYPE_V10);
+	assert(vin.slope_uv == 10000U);
+	assert(vin.intercept_uv == 450000U);
+	assert(vin.entries[0].id == 3);
+	assert(vin.entries[1].id == 10);
+	assert(vin.entries[2].type == NVBIOS_VIN_TYPE_DISABLED);
+
+	ret = nvbios_nafll_parse(&bios, &vin, &nafll);
+	assert(ret == 0);
+	assert(nafll.version == 0x10);
+	assert(nafll.count == 2);
+	assert(nafll.max_min_freq_mhz == 810);
+	assert(nafll.entries[0].type == NVBIOS_NAFLL_TYPE_AVFS);
+	assert(nafll.entries[0].id == 3);
+	assert(nafll.entries[0].mdiv == 16);
+	assert(nafll.entries[0].skip_pldiv_below_dvco_min);
+	assert(nafll.entries[0].vselect_mode == NVBIOS_NAFLL_VSELECT_MIN);
+	assert(nafll.entries[0].hysteresis_threshold == 10);
+	assert(nafll.entries[0].ref_freq_mhz == 405);
+	assert(nafll.entries[0].ffr_cutoff_freq_mhz == 810);
+	assert(vin.entries[0].flls_shared_mask == BIT(3));
+	assert(vin.entries[1].flls_shared_mask == BIT(3));
+	assert(nafll.entries[1].type == NVBIOS_NAFLL_TYPE_DISABLED);
+
+	/* 2. Truncated VIN table rejected */
+	build_valid_rom(rom, sizeof(rom));
+	bios.size = 0x200 + 9 + 2;
+	assert(nvbios_vin_parse(&bios, &vin) == -EINVAL);
+	bios.size = sizeof(rom);
+
+	/* 3. Undefined SRAM VIN allowed only with VSELECT_LOGIC */
+	build_valid_rom(rom, sizeof(rom));
+	assert(nvbios_vin_parse(&bios, &vin) == 0);
+	rom[0x100 + 6 + 6] = NVBIOS_VIN_ID_UNDEFINED;
+	assert(nvbios_nafll_parse(&bios, &vin, &nafll) == -EINVAL);
+	wr16(rom, 0x100 + 6 + 3, (10U << 2) | NVBIOS_NAFLL_VSELECT_LOGIC);
+	assert(nvbios_nafll_parse(&bios, &vin, &nafll) == 0);
+
+	/* 4. Zero mdiv rejected */
+	build_valid_rom(rom, sizeof(rom));
+	assert(nvbios_vin_parse(&bios, &vin) == 0);
+	wr16(rom, 0x100 + 6 + 7, 0);
+	assert(nvbios_nafll_parse(&bios, &vin, &nafll) == -EINVAL);
+
+	/* 5. Reference to disabled VIN entry rejected */
+	build_valid_rom(rom, sizeof(rom));
+	assert(nvbios_vin_parse(&bios, &vin) == 0);
+	rom[0x100 + 6 + 5] = 2; /* disabled VIN entry */
+	assert(nvbios_nafll_parse(&bios, &vin, &nafll) == -EINVAL);
+
+	/* 6. Missing BIT 'C' returns -ENOENT */
+	g_bit_c_present = false;
+	assert(nvbios_vin_parse(&bios, &vin) == -ENOENT);
+	assert(nvbios_nafll_parse(&bios, NULL, &nafll) == -ENOENT);
+
+	printf("gp10x-nafll-vbios-tests: all passed\n");
+	return 0;
+}
+"""
+
+
+def build_source(mutation: str | None) -> str:
+    hdr = (ROOT / "drivers/gpu/drm/nouveau/include/nvkm/subdev/bios/nafll.h").read_text()
+    src = (ROOT / "drivers/gpu/drm/nouveau/nvkm/subdev/bios/nafll.c").read_text()
+
+    if mutation is not None:
+        old, new = MUTATIONS[mutation]
+        if old not in src:
+            raise SystemExit(f"mutation {mutation!r} anchor not found")
+        src = src.replace(old, new, 1)
+
+    hdr_lines = [l for l in hdr.splitlines() if not l.startswith("#include <linux/")]
+    src_lines = [
+        l for l in src.splitlines()
+        if not l.startswith("#include <linux/") and not l.startswith("#include <subdev/")
+    ]
+    return "\n".join([
+        HARNESS_HEAD,
+        "\n".join(hdr_lines),
+        "\n".join(src_lines),
+        HARNESS_TESTS,
+    ])
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--cc", default="clang")
+    ap.add_argument("--mutate", choices=sorted(MUTATIONS), default=None)
+    ap.add_argument("--out", default="/tmp/nouveau-gp10x-nafll-vbios-tests")
+    args = ap.parse_args()
+
+    out = Path(args.out)
+    src_path = out.with_suffix(".c")
+    src_path.write_text(build_source(args.mutate))
+
+    cmd = [
+        args.cc, "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=all",
+        str(src_path), "-o", str(out),
+    ]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.stderr.write(r.stdout + r.stderr)
+        return r.returncode
+
+    run = subprocess.run([str(out)], capture_output=True, text=True)
+    sys.stdout.write(run.stdout)
+    sys.stderr.write(run.stderr)
+    return run.returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

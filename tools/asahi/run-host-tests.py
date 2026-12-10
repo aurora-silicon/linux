@@ -211,6 +211,13 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('keep-fb-null-intr',
                                    'keep-pmu-null-intr',
                                    'keep-therm-null-intr'), out()),
+    'nouveau-gp10x-nafll-vbios-tests.py': [(out(), PASS)]
+        + mutations('--mutate', ('no-range-check',
+                                 'wrong-vin-slope',
+                                 'no-sram-vselect-guard',
+                                 'no-shared-mask',
+                                 'allow-zero-mdiv',
+                                 'skip-disabled-vin-ref'), out()),
     'nouveau-falcon-oneinit-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-pmc-enable',
                                    'drop-reset-pmc-check',
