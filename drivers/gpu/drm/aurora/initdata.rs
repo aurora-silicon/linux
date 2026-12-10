@@ -25,8 +25,6 @@ pub(crate) const CLASSIC_LOWER_PARAM_VA: u64 = 0x70_0000_8000;
 pub(crate) const CLASSIC_LOG_BUF_SIZE: usize = 0x10000;
 
 /* G17P (T8140) context-0 low aliases */
-const LOW_PB_DESCRIPTORS: u64 = 0x70_0183_8000;
-const LOW_PAGE_POOL_DESCRIPTORS: u64 = 0x70_0184_0000;
 const LOW_COMPLETION_RINGS: [u64; 2] = [0x70_03f0_0000, 0x70_03f2_8000];
 const LOW_RENDER_PAGE_LIST: u64 = 0x70_0000_0000;
 const LOW_COMPUTE_POOL_PAGE_LIST: u64 = 0x70_0200_0000;
@@ -607,6 +605,214 @@ static M5_STATUS_CONFIG_WORDS: &[(usize, u32)] = &[
     (0x624, 0x0000_0020), (0x628, 0x0000_04b0), (0x638, 0x0000_044c),
 ];
 
+/// The board's 25G76 power-policy words at their 25G76 bundle offsets (its policy at +0x5240,
+/// the 0x1048-byte block at +0x3380), which the common 26A428 interface takes relocated (stock
+/// `M5_25G76_POLICY_WORDS`, g17/fw/m5/initdata.rs:524-604).
+#[rustfmt::skip]
+const POLICY_WORDS_25G76: &[(usize, u32)] = &[
+    (0x3d98, 0xffffffff), (0x3db0, 0xffffffff), (0x5244, 0x00030d40),
+    (0x5248, 0x00030d40), (0x5250, 0x00000004), (0x5254, 0x3f800000),
+    (0x526c, 0x00000001), (0x5270, 0x00000001), (0x5280, 0x00000064),
+    (0x5284, 0x00000001), (0x5288, 0x000004b0), (0x5290, 0x00000064),
+    (0x52a0, 0x00000004), (0x52a4, 0x3f800000), (0x52ac, 0x00000001),
+    (0x52b0, 0x00000001), (0x52c0, 0x00000064), (0x52c4, 0x00000001),
+    (0x52c8, 0x000004b0), (0x52d0, 0x00000064), (0x5300, 0x3f828f5c),
+    (0x5304, 0x3f828f5c), (0x5308, 0x3f828f5c), (0x530c, 0x3f828f5c),
+    (0x5310, 0x3f828f5c), (0x5314, 0x3f828f5c), (0x5318, 0x3f828f5c),
+    (0x531c, 0x3f828f5c), (0x5320, 0x3f828f5c), (0x5324, 0x3f828f5c),
+    (0x5328, 0x3f828f5c), (0x532c, 0x3f828f5c), (0x5330, 0x3f828f5c),
+    (0x5bf8, 0x00000271), (0x5c04, 0x3f7f2e9f), (0x5c0c, 0x3b516154),
+    (0x5c14, 0x3ca59586), (0x5c20, 0x46bd6000), (0x5c24, 0x40a90fe4),
+    (0x5c2c, 0xbd4ac5b4), (0x5c30, 0x00000028), (0x5c34, 0x000004b0),
+    (0x5c38, 0x000004b0), (0x5c44, 0x00005eb0), (0x5c78, 0x000004b0),
+    (0x5cb0, 0x00000008), (0x5cbc, 0x3f000000), (0x5cc4, 0x3f000000),
+    (0x5ccc, 0x3f99999a), (0x5cd8, 0x47800000), (0x5cdc, 0x3e800000),
+    (0x5ce8, 0x00000028), (0x5cec, 0x000004b0), (0x5cfc, 0x00005eb0),
+    (0x5d08, 0x00000010), (0x5d10, 0x0005dc00), (0x5d68, 0x0000004a),
+    (0x5d70, 0x0000005a), (0x5d74, 0x00000032), (0x5d78, 0x00000006),
+    (0x5d80, 0x00000006), (0x5d84, 0x00000001), (0x5d8c, 0x3f4ccccd),
+    (0x5d90, 0x3f7eb852), (0x5d94, 0x3e4ccccd), (0x5d98, 0x3ba3d70a),
+    (0x5d9c, 0x3f144b3c), (0x5da0, 0x3f144b3c), (0x5da8, 0x42be0000),
+    (0x5dac, 0x4029eb85), (0x5db0, 0x4029eb85), (0x5db4, 0x4139435e),
+    (0x5db8, 0x00000064), (0x5dbc, 0x000004b0), (0x5dc0, 0x00000064),
+    (0x5dcc, 0x0000004a), (0x5dd4, 0x00000001), (0x5e00, 0x00000064),
+    (0x5e20, 0x00000401), (0x5e24, 0x00006400), (0x5e2c, 0x001f4000),
+    (0x5e30, 0x0000c800), (0x5e34, 0x000fa000), (0x5e38, 0x00012c00),
+    (0x5e3c, 0x0007d000), (0x5e40, 0x00012c00), (0x5e44, 0x0003e800),
+    (0x5e48, 0x00012c00), (0x5e4c, 0x00000100), (0x5ea4, 0x00000001),
+    (0x5ed0, 0x00000001), (0x74d8, 0x47800000), (0x74dc, 0x42200000),
+    (0x74e0, 0x44960000), (0x74e4, 0x0000062a), (0x74f8, 0x00000028),
+    (0x7500, 0x42c80000), (0x7504, 0x000004b0), (0x750c, 0x3f4ccccd),
+    (0x7510, 0x3e4ccccd), (0x7550, 0xdcdcfbfa), (0x7558, 0x00001f40),
+    (0x7560, 0x00000004), (0x7574, 0x3f800000), (0x757c, 0x3d0f5c28),
+    (0x7588, 0x47800000), (0x758c, 0x41980000), (0x7598, 0x00000028),
+    (0x759c, 0x000004b0), (0x75a0, 0x000004b0), (0x75ac, 0x00002af8),
+    (0x75e0, 0x000004b0), (0x77f8, 0x00000002), (0x77fc, 0x42000006),
+    (0x7a10, 0xb8520000), (0x7a14, 0x00003f7e), (0x7a18, 0xd70a0000),
+    (0x7a1c, 0x00003ba3), (0x7a24, 0x000043c8), (0x7a30, 0x00004780),
+    (0x7a34, 0x000042c8), (0x7a3c, 0x0384bac8), (0x7a40, 0x03e80000),
+    (0x7a44, 0x03e80000), (0x7a4c, 0x80000000), (0x7a50, 0x26ac453b),
+    (0x7a84, 0x03e80000), (0x7aa0, 0x00c80000), (0x7b58, 0x000004b0),
+    (0x7b6c, 0x00000001), (0x7ba0, 0x00000101), (0x7ba4, 0x00000200),
+    (0x7bbc, 0x00023f00), (0x7bc0, 0x00000100), (0x7bc4, 0x00000100),
+    (0x7bdc, 0x00024000), (0x7be0, 0x00000100), (0x7be4, 0x00000100),
+    (0x7bfc, 0x00024100), (0x7c48, 0x00000001), (0x7c50, 0x00005eb0),
+    (0x7c54, 0x00005eb0), (0x7c58, 0x00005eb0), (0x7c68, 0x3f800000),
+    (0x7c6c, 0x00000004), (0x7c70, 0x00000008), (0x7c74, 0x0002ee00),
+    (0x7d44, 0x0000007c), (0x7d50, 0x3f77bdef), (0x7d58, 0x3d042108),
+    (0x7d60, 0x3e0a3d71), (0x7d6c, 0x47800000), (0x7d70, 0x401ae148),
+    (0x7d7c, 0x00000028), (0x7d80, 0x000004b0), (0x7d84, 0x000004b0),
+    (0x7d8c, 0x46bd6000), (0x7d90, 0x00005eb0), (0x7d9c, 0x000000f8),
+    (0x7da4, 0x005ad200), (0x7dc4, 0x000004b0), (0x7e04, 0x00000001),
+    (0x7ed4, 0x00000032), (0x7ed8, 0x00000001), (0x7ee0, 0x3f638e39),
+    (0x7ee4, 0x3f2aaaab), (0x7ee8, 0x3de38e39), (0x7eec, 0x3eaaaaab),
+    (0x7ef0, 0xbecccccd), (0x7ef4, 0xbf4ccccd), (0x7efc, 0x47800000),
+    (0x7f00, 0xc0a00000), (0x7f04, 0xc0a00000), (0x7f0c, 0x00000064),
+    (0x7f10, 0x000004b0), (0x7f14, 0x00000064), (0x7f1c, 0x45fa0000),
+    (0x7f20, 0x00000578), (0x7f28, 0x0000000e), (0x7f2c, 0x00000048),
+    (0x7f30, 0x00000018), (0x7f34, 0x001a5e00), (0x7f3c, 0x0008ca00),
+    (0x7f48, 0x47800000), (0x7f70, 0x00001f40), (0x7f74, 0x00000004),
+    (0x7f78, 0x000009c4), (0x7f7c, 0x00000258), (0x7f80, 0x00000002),
+    (0x7f84, 0x00000004), (0x7f88, 0x00000032), (0x7fb8, 0x47800000),
+    (0x7fc8, 0x00000028), (0x7fcc, 0x000004b0), (0x8098, 0x00000001),
+    (0x80ac, 0x0000000a), (0x80b8, 0x00000001), (0x8174, 0xac000000),
+    (0x8178, 0xe800000d), (0x817c, 0xb8000003), (0x8180, 0xb000000b),
+    (0x8184, 0xb0000004), (0x8188, 0xbc000004), (0x818c, 0x20000002),
+    (0x8198, 0x00000001), (0x81b4, 0x00000004), (0x81c0, 0x3f780000),
+    (0x81c8, 0x3d000000), (0x81d0, 0x40a00000), (0x81dc, 0x47800000),
+    (0x81e0, 0x41700000), (0x81ec, 0x0000044c), (0x81f0, 0x000004b0),
+    (0x81f4, 0x000004b0), (0x8200, 0x000004b0), (0x8234, 0x000004b0),
+    (0x827c, 0x00000064), (0x8290, 0xdcdcfbfa), (0x8298, 0x0000007d),
+    (0x829c, 0x00000001), (0x8ee0, 0xdcdcfbfb), (0x8ee8, 0x00000001),
+    (0xaeec, 0x41c80000), (0xaef0, 0x41c80000), (0xb6a8, 0x67305452),
+    (0xb6e8, 0x00000001), (0xb728, 0x5243464c), (0xb72c, 0x4758464c),
+    (0xb738, 0x47584c50), (0xb748, 0x00000001), (0xb7a8, 0x00000001),
+    (0xb7b4, 0x42b73333), (0xb7f4, 0x449b8000), (0xb834, 0x42bc0000),
+    (0xb8e0, 0x0000186a),
+];
+
+/// The common 26A428 power policy's size (stock `ABI_ALLOCATION_SIZES_26A428`, :1162-1165).
+const COMMON26_POLICY_SIZE: usize = 0x7800;
+
+/// Where the 25G76 policy's bytes (relative to the policy) sit in the common 26A428 one, by the
+/// kext's initPowerAndPerformanceData stores: `(start, end, delta)` (stock
+/// `COMMON26_POLICY_BANDS`, :2330-2352). The 25G76 words outside them have no place.
+#[rustfmt::skip]
+const COMMON26_POLICY_BANDS: &[(usize, usize, isize)] = &[
+    (0x0000, 0x009c, 0), (0x00a0, 0x0200, 0x10), (0x09b8, 0x295c, 0x10),
+    (0x2960, 0x29c1, 0x29), (0x2a01, 0x2a05, 0x8d), (0x2a08, 0x2e5c, 0x90),
+    (0x2e6c, 0x2e70, 0x9c), (0x2e78, 0x2e7c, 0x74), (0x2f37, 0x2f43, -0x2b),
+    (0x2f43, 0x2f53, 0x71), (0x2f58, 0x3260, 0x70), (0x3c98, 0x3cac, 0x98),
+    (0x5cac, 0x5cb4, 0x98), (0x63a4, 0x63f4, 0xa0), (0x6458, 0x645c, 0x78),
+    (0x6460, 0x6468, 0x78), (0x651c, 0x66a8, 0x6f8), (0x6a18, 0x6a1c, 0x710),
+];
+
+/// The policy fields the common 26A428 interface added, as macOS sets them on the J873 (stock
+/// `COMMON26_POLICY_NEW_WORDS`, :2354-2361).
+#[rustfmt::skip]
+const COMMON26_POLICY_NEW_WORDS: [(usize, u32); 10] = [
+    (0x009c, 1), (0x00a0, 1), (0x00a4, 1), (0x00a8, 1), (0x0104, 0x3f82_8f5c), (0x0b4c, 1),
+    (0x2a88, 0x7148_0000), (0x2a90, 0x0064_0000), (0x30b0, 0x42c8_0000), (0x6520, 1),
+];
+
+/// Encode the common 26A428 power policy `p`: the board's 25G76 words relocated byte by byte,
+/// the 512-entry 0x7fff table they carry at 25G76 +0x1c97, the fields the interface added, the
+/// AON row tag the policy names (the board's first record) and its pointers to the policy state,
+/// the AON PTD and the boot timestamp (stock `encode_common26_bundle_policy`,
+/// g17/fw/m5/initdata.rs:2785-2858, and `write_relocated_words`, :1554-1580).
+fn encode_common26_policy(p: &mut [u8], aon_tag: u32, state_va: u64, aon_ptd_va: u64) {
+    let mut put_byte = |source: usize, byte: u8| {
+        let target = COMMON26_POLICY_BANDS
+            .iter()
+            .find(|&&(start, end, _)| (start..end).contains(&source))
+            .map(|&(_, _, delta)| source.wrapping_add_signed(delta));
+        if let Some(b) = target.and_then(|target| p.get_mut(target)) {
+            *b = byte;
+        }
+    };
+    for &(off, val) in POLICY_WORDS_25G76 {
+        let Some(source) = off.checked_sub(0x5240).filter(|&source| source < 0x6a30) else {
+            continue;
+        };
+        for (i, byte) in val.to_le_bytes().into_iter().enumerate() {
+            if byte != 0 {
+                put_byte(source + i, byte);
+            }
+        }
+    }
+    for i in 0..1024 {
+        put_byte(0x1c97 + i, if i % 2 == 0 { 0xff } else { 0x7f });
+    }
+    for (off, val) in COMMON26_POLICY_NEW_WORDS {
+        put_u32(p, off, val);
+    }
+    put_u32(p, 0x64e0, aon_tag);
+    put_u64(p, 0x3d30, state_va);
+    put_u64(p, 0x64d8, aon_ptd_va);
+    put_u64(p, 0x6c14, 0);
+}
+
+/// The status-config fields of the common 26A428 interface past the 25G76 words both it and the
+/// M5 Pro's take ([`M5_STATUS_CONFIG_WORDS`]), as macOS sets them on the J873: the words it added,
+/// the last of the six at +0x5a4 moved to the second place, and the two 16x16 tables it copies in
+/// at +0x1e8 and +0x3e8 (stock `encode_common26_primary_status_b`, g17/fw/m5/initdata.rs:2690-2722,
+/// `COMMON26_STATUS_CONFIG_NEW_WORDS`, :2363-2366).
+fn encode_common26_status_config(sc: &mut [u8]) {
+    for (off, val) in [(0x1dc, 1), (0x1e0, 29000), (0x4e8, 0x0001_0001)] {
+        put_u32(sc, off, val);
+    }
+    let mut words = [0u32; 6];
+    for (i, word) in words.iter_mut().enumerate() {
+        *word = sc
+            .get(0x5a4 + i * 4..0x5a8 + i * 4)
+            .and_then(|b| b.try_into().ok())
+            .map_or(0, u32::from_le_bytes);
+    }
+    let rotated = [
+        words[0], words[5], words[1], words[2], words[3], words[4], 0, 0,
+    ];
+    for (i, val) in rotated.into_iter().enumerate() {
+        put_u32(sc, 0x59c + i * 4, val);
+    }
+    for row in 0..16 {
+        for col in 0..16 {
+            let active = row != 0 && col != 0;
+            put_u16(
+                sc,
+                0x1e8 + 2 * (row * 16 + col),
+                if active { (col * 0x1000 - 1) as u16 } else { 0 },
+            );
+            if let Some(b) = sc.get_mut(0x3e8 + row * 16 + col) {
+                *b = if active { (col * 0x10 - 1) as u8 } else { 0 };
+            }
+        }
+    }
+}
+
+/// The lower-VM aliases the main configs and the HW data name: the PB and page-pool descriptor
+/// tables and the first completion ring. The common 26A428 interface has them 8 GiB higher, where
+/// macOS 27.0 keeps them on the J813 (stock `REGION_VIEW_LOW_ADDRS`,
+/// `COMMON26_REGION_VIEW_LOW_ADDRS`, g17/fw/m5/initdata.rs:313-317, and `COMPLETION_LOW`,
+/// `COMMON26_COMPLETION_LOW`, g17/initdata/m5.rs:23-27).
+struct LowAliases {
+    pb: u64,
+    page_pool: u64,
+    completions: u64,
+}
+
+const fn low_aliases(common26: bool) -> LowAliases {
+    let base = if common26 {
+        0x72_0000_0000
+    } else {
+        0x70_0000_0000
+    };
+    LowAliases {
+        pb: base + 0x0183_8000,
+        page_pool: base + 0x0184_0000,
+        completions: base + 0x0184_8000,
+    }
+}
+
 /// Whether an M5 HAL300 firmware profile uses the 27.2+ (26B123) InitData layout
 /// (larger power policy 0x126b0 -> 0x12728 and status config 0x780 -> 0x790).
 #[inline]
@@ -643,6 +849,14 @@ const ALLOCATION_SIZES_M5: AllocationSizes = [
 const ALLOCATION_SIZES_M5_27_2: AllocationSizes = [
     0x2850, 0x0c18, 0x1048, 0x0e10, 0x12728, 0x0068, 0x0800, 0x0088, 0x1800, 0x04c0, 0x4000, 0x0030,
     0xe730, 0x0790, 0x0020, 0x01b0, 0x4800, 0x28800, 0x79800, 0x9000, 0x00a8, 0x0008, 0x1ca0, 0x00e4,
+];
+
+/// The common 26A428 interface (the J873's, which the J813's firmware reads): a smaller HW data,
+/// policy, status config and region C (stock `ABI_ALLOCATION_SIZES_26A428`, :1162-1165).
+#[rustfmt::skip]
+const ALLOCATION_SIZES_COMMON26: AllocationSizes = [
+    0x2848, 0x0c18, 0x1048, 0x0e10, 0x7800, 0x0068, 0x0800, 0x0088, 0x1800, 0x04c0, 0x4000, 0x0030,
+    0xe730, 0x06d0, 0x0020, 0x01b0, 0x4800, 0x28800, 0x79800, 0x9000, 0x0060, 0x0008, 0x0e80, 0x00e4,
 ];
 
 /// The data master of each work channel, whose ring and ring state the channel names (stock
@@ -756,6 +970,7 @@ const fn sksm_layout(t: &AllocationSizes) -> SksmLayout {
 const LAYOUT_HAL200: SksmLayout = sksm_layout(&ALLOCATION_SIZES_HAL200);
 const LAYOUT_M5: SksmLayout = sksm_layout(&ALLOCATION_SIZES_M5);
 const LAYOUT_M5_27_2: SksmLayout = sksm_layout(&ALLOCATION_SIZES_M5_27_2);
+const LAYOUT_COMMON26: SksmLayout = sksm_layout(&ALLOCATION_SIZES_COMMON26);
 
 /* The offsets these builds were first written with. */
 const _: () = {
@@ -776,12 +991,22 @@ const _: () = {
     assert!(n.main_config[0] == 0x2a400 && n.views[3] == 0x17ac0 && n.work_rings[9] == 0x18400);
     assert!(n.status_a[0] == 0xf240 && n.secondary_extra == 0x177800);
     assert!(n.policy_state == 0x1778c0 && n.views[2] == 0x4540);
+    /* The common 26A428 offsets stock's table gives (COMMON26_SHARED_LAYOUT and
+     * COMMON26_PRIVATE_LAYOUT). */
+    let c = LAYOUT_COMMON26;
+    assert!(c.main_config[0] == 0x1f4c0 && c.main_config[1] == 0x23980 && c.repeated == 0xd400);
+    assert!(c.views[3] == 0xcb80 && c.views[4] == 0xcc00 && c.work_rings[9] == 0xd4c0);
+    assert!(c.status_config == 0xea80 && c.status_a[0] == 0xf180 && c.status_a[1] == 0xc3440);
+    assert!(c.control_state[1] == 0x177700 && c.secondary_extra == 0x177740);
+    assert!(c.policy_state == 0x1777c0);
 };
 
 /// The layout of the InitData the booted SKSM firmware reads.
 pub(crate) fn sksm_layout_of(spec: &ChipSpec, abi: FwAbiId) -> &'static SksmLayout {
     if !spec.is_m5_family() {
         &LAYOUT_HAL200
+    } else if spec.m5.is_some_and(|board| board.common26) {
+        &LAYOUT_COMMON26
     } else if m5_uses_27_2_layout(abi) {
         &LAYOUT_M5_27_2
     } else {
@@ -945,14 +1170,24 @@ fn populate_m5_hwdata(
         (0x26e8, 0x0000_0001),
     ];
 
+    let board = spec.m5.unwrap_or(&crate::chip::M5_J714);
+    /* The common 26A428 HW data lacks the M5 Pro firmware's eight bytes at 0x267c: past them its
+     * fields sit eight bytes lower (stock `hw_offset`, g17/fw/m5/initdata.rs:2880-2887). */
+    let common26 = board.common26;
+    let hw_at = |off: usize| {
+        if common26 && off >= 0x2684 {
+            off - 8
+        } else {
+            off
+        }
+    };
     for &(off, val) in M5_PLAT {
-        put_u32(hw, m5_hw_reloc(off), val);
+        put_u32(hw, hw_at(m5_hw_reloc(off)), val);
     }
     for i in 0..12 {
-        put_u32(hw, m5_hw_reloc(0x25b4 + i * 4), u32::MAX);
+        put_u32(hw, hw_at(m5_hw_reloc(0x25b4 + i * 4)), u32::MAX);
     }
 
-    let board = spec.m5.unwrap_or(&crate::chip::M5_J714);
     /* A board with its own table (`M5Board::perf_states`) takes its rows from it, with this
      * part's loader voltages where they checked out (`OppTable::load_m5_rows`). */
     let rows = opp.m5_rows.map(|r| r.states);
@@ -961,7 +1196,7 @@ fn populate_m5_hwdata(
     let aux_rows = opp.m5_rows.and_then(|r| r.aux);
     let has_aux = aux_rows.is_some() || opp.aux_count >= 2;
     let n_states: u32 = match rows {
-        Some(r) => (r.len() - 1) as u32,
+        Some(_) => board.perf_state_count,
         None => (opp.count.saturating_sub(1)).clamp(1, 13) as u32,
     };
     /* Core slots: the board's, whichever cores are fused off (stock `set_m5_core_counts`). */
@@ -983,14 +1218,23 @@ fn populate_m5_hwdata(
         put_u32(hw, 0x1048, cores);
     }
     put_u32(hw, 0x2660, 0);
-    put_u32(hw, 0x268c, enabled_cores); /* M5_HW_ENABLED_CORES */
+    put_u32(hw, hw_at(0x268c), enabled_cores); /* M5_HW_ENABLED_CORES */
     /* min parameter buffer (already post-insert offset) */
-    put_u32(hw, 0x26b0, board.min_parameter_buffer);
-    put_u32(hw, 0x271c, 2000); /* pause timeout us (0x2714 + 8) */
-    put_u32(hw, 0x2728, 0);
-    put_u32(hw, 0x272c, 1); /* already post-insert offset */
-    put_u32(hw, 0x283a + 8, 1);
-    put_u32(hw, 0x283e + 8, 1);
+    put_u32(hw, hw_at(0x26b0), board.min_parameter_buffer);
+    /* Pause timeout, us (0x2714 + 8): deliberately 2000 on every board, not stock's 150, at which
+     * stock's own note recorded reason-5 recoveries (g17/fw/m5/initdata.rs:2289-2296). */
+    put_u32(hw, hw_at(0x271c), 2000);
+    put_u32(hw, hw_at(0x2728), 0);
+    put_u32(hw, hw_at(0x272c), 1); /* already post-insert offset */
+    /* The common interface's firmware also seeds its KSM kick queues from here: the first kick's
+     * timestamp and the ring's entries (stock `encode_m5_hw_data`, initdata.rs:4140-4147, with
+     * `KickTimestamp::FIRST` and `KICK_SLOTS`, g17/fw/kick.rs:26, :68). */
+    if common26 {
+        put_u64(hw, hw_at(0x2730), 1);
+        put_u32(hw, hw_at(0x2738), 256);
+    }
+    put_u32(hw, hw_at(0x283a + 8), 1);
+    put_u32(hw, hw_at(0x283e + 8), 1);
 
     let max_idx = opp.count.saturating_sub(1);
     let used = (n_states as usize) + 1;
@@ -1131,12 +1375,11 @@ fn populate_m5_hwdata(
     }
 
     /* Completion rings (all 4 slots on M5 @ 0x70_0184_8000 + slot*0x28000) & QoS/kick_shared pointers */
-    const M5_LOW_COMP_BASE: u64 = 0x70_0184_8000;
     const M5_COMP_STRIDE: u64 = 0x2_8000;
     let _ = comp1_va;
     for slot in 0..4usize {
-        let base = (0x2734 + 8) + slot * 0x20;
-        let low_va = M5_LOW_COMP_BASE + (slot as u64) * M5_COMP_STRIDE;
+        let base = hw_at((0x2734 + 8) + slot * 0x20);
+        let low_va = low_aliases(common26).completions + (slot as u64) * M5_COMP_STRIDE;
         let high_va = comp0_va + (slot as u64) * M5_COMP_STRIDE;
         put_u64(hw, base, low_va);
         put_u64(hw, base + 0x08, high_va);
@@ -1144,8 +1387,11 @@ fn populate_m5_hwdata(
         put_u32(hw, base + 0x14, 0x40);
         put_u32(hw, base + 0x18, slot as u32);
     }
-    put_u64(hw, 0x27cc + 8, qos_va);
-    put_u64(hw, 0x27dc, kick_shared_va);
+    put_u64(hw, hw_at(0x27cc + 8), qos_va);
+    put_u64(hw, hw_at(0x27dc), kick_shared_va);
+    for &(off, val) in board.hw_words {
+        put_u32(hw, off, val);
+    }
     if abi_id == FwAbiId::V27_3 && hw.len() >= M5_HW_DATA_SIZE {
         relocate_in_place(&mut hw[..M5_HW_DATA_SIZE], M5_27_3_HW_DATA_BANDS);
         put_u32(
@@ -1156,9 +1402,9 @@ fn populate_m5_hwdata(
     }
 
     /* Stock's two words in the shared cluster's 0x1048-byte block, at +0x3380 on 25G76 and
-     * +0x34c0 on every M5 layout: 25G76's +0x3d98 and +0x3db0, all ones
-     * (`encode_m5_bundle_policy_for_layout`, g17/fw/m5/initdata.rs:4380-4387, with
-     * `M5_25G76_POLICY_WORDS`, :524-525). */
+     * +0x34c0 on every M5 layout and the common one: 25G76's +0x3d98 and +0x3db0, all ones
+     * (`encode_m5_bundle_policy_for_layout`, g17/fw/m5/initdata.rs:4380-4387, and
+     * `encode_common26_bundle_policy`, :2804-2811, with `M5_25G76_POLICY_WORDS`, :524-525). */
     for off in [0x3d98usize, 0x3db0] {
         put_u32(hw, off - 0x3380 + 0x34c0, u32::MAX);
     }
@@ -1171,7 +1417,12 @@ fn populate_m5_hwdata(
     } else {
         0x126b0
     };
-    if hw.len() >= pol + pol_size {
+    if common26 {
+        if let Some(p) = hw.get_mut(pol..pol + COMMON26_POLICY_SIZE) {
+            let tag = spec.aon_ptd_records.first().map_or(0, |record| record[0]);
+            encode_common26_policy(p, tag, policy_state_va, aon_ptd_va);
+        }
+    } else if hw.len() >= pol + pol_size {
         let p = &mut hw[pol..pol + pol_size];
         let max_pct = n_states * 100;
         let max_pwr: u32 = if spec.max_power_budget != 0 {
@@ -1329,6 +1580,10 @@ fn populate_m5_hwdata(
         }
     }
 
+    if common26 {
+        encode_common26_region_c(rc, board.idle_standby_us);
+        return;
+    }
     /* RegionC M5 26A428 policy */
     let max_pwr: u32 = if spec.max_power_budget != 0 {
         spec.max_power_budget
@@ -1338,14 +1593,12 @@ fn populate_m5_hwdata(
     encode_m5_region_c(rc, n_states, max_pwr, board.idle_standby_us);
 }
 
-/// Encode the full M5 HAL300 RegionC policy/watchdog/power block (`0x1ca0` bytes), with the
-/// board's idle standby timer (us).
-pub(crate) fn encode_m5_region_c(rc: &mut [u8], n_states: u32, max_pwr: u32, idle_standby_us: u32) {
-    if rc.len() < 0x1ca0 {
-        return;
-    }
+/// Region C as the board's 25G76 firmware had it (the runs and the J813 profile's words), its
+/// fields from +0x38 on moved up by four as the common 26A428 interface has them (stock
+/// `encode_region_c_for_profile(J813G17G25G76)` and the shift of `encode_common26_region_c` and
+/// `encode_common26_board_region_c`, g17/fw/m5/initdata.rs:1003-1035, 1865-1882, 2860-2877).
+fn encode_region_c_25g76(rc: &mut [u8]) {
     rc.fill(0);
-
     /* Base RegionC runs (matching common26 source layout before +4 and M5 shifts) */
     put_u32(rc, 0x0024, 0xbb8);
     put_u32(rc, 0x0030, 1);
@@ -1410,9 +1663,34 @@ pub(crate) fn encode_m5_region_c(rc: &mut [u8], n_states: u32, max_pwr: u32, idl
         put_u32(rc, off, val);
     }
 
-    /* Common 26A428 RegionC shift (+4 at 0x38..0xe78) and ADT words */
     rc.copy_within(0x0038..0x0e78, 0x003c);
     rc[0x0038..0x003c].fill(0);
+}
+
+/// Region C of a board on the common 26A428 interface: its 25G76 one moved, the fields the
+/// interface added, and the board's idle standby timer, us (stock
+/// `encode_common26_board_region_c`, g17/fw/m5/initdata.rs:2860-2877, and
+/// `COMMON26_REGION_C_NEW_WORDS`, :2368-2372).
+fn encode_common26_region_c(rc: &mut [u8], idle_standby_us: u32) {
+    if rc.len() < 0xe80 {
+        return;
+    }
+    encode_region_c_25g76(rc);
+    for (off, val) in [(0x038, 1), (0x9b0, 0x200), (0x9dc, 50), (0xe0c, 250)] {
+        put_u32(rc, off, val);
+    }
+    put_u32(rc, 0x07c8, idle_standby_us);
+}
+
+/// Encode the full M5 HAL300 RegionC policy/watchdog/power block (`0x1ca0` bytes), with the
+/// board's idle standby timer (us).
+pub(crate) fn encode_m5_region_c(rc: &mut [u8], n_states: u32, max_pwr: u32, idle_standby_us: u32) {
+    if rc.len() < 0x1ca0 {
+        return;
+    }
+    encode_region_c_25g76(rc);
+    /* The J873 ADT's words, which the M5 Pro's region C starts from (stock
+     * `COMMON26_REGION_C_ADT_WORDS`, g17/fw/m5/initdata.rs:1859-1863). */
     put_u32(rc, 0x07c8, 1500);
     put_u32(rc, 0x07e4, 0x3f4c_cccd);
     put_u32(rc, 0x009c, 1300);
@@ -1449,8 +1727,10 @@ pub(crate) fn populate_sksm_bundle(
 ) {
     let is_m5 = spec.is_m5_family();
     let abi_id = out.profile.abi_id;
-    let m5_27_2 = is_m5 && m5_uses_27_2_layout(abi_id);
+    let common26 = spec.m5.is_some_and(|board| board.common26);
+    let m5_27_2 = is_m5 && !common26 && m5_uses_27_2_layout(abi_id);
     let layout = sksm_layout_of(spec, abi_id);
+    let low = low_aliases(common26);
     let bva = out.bundle.gpu_va;
     let pva = out.priv_cluster.gpu_va;
     let [pri_mc_off, sec_mc_off] = layout.main_config;
@@ -1489,18 +1769,14 @@ pub(crate) fn populate_sksm_bundle(
         put_u64(pp, 0x30, c_pages);
 
         if let Some(u) = uat {
+            let _ = u.map_lower_fw_pages(low.pb, out.pb_desc.pages(), PTE_GPU_SHARED_RW);
             let _ =
-                u.map_lower_fw_pages(LOW_PB_DESCRIPTORS, out.pb_desc.pages(), PTE_GPU_SHARED_RW);
-            let _ = u.map_lower_fw_pages(
-                LOW_PAGE_POOL_DESCRIPTORS,
-                out.page_pool_desc.pages(),
-                PTE_GPU_SHARED_RW,
-            );
+                u.map_lower_fw_pages(low.page_pool, out.page_pool_desc.pages(), PTE_GPU_SHARED_RW);
             if is_m5 {
                 for slot in 0..4u64 {
                     let off = slot * 0x2_8000;
                     let _ = u.map_lower_fw_pages(
-                        0x70_0184_8000 + off,
+                        low.completions + off,
                         out.comp_ring0.pages_slice(off as usize, 0x2_0000),
                         PTE_GPU_SHARED_RW,
                     );
@@ -1630,12 +1906,16 @@ pub(crate) fn populate_sksm_bundle(
             out.region_a.gpu_va
         },
     );
-    put_u64(bundle, pri_mc_off + 0x2d8, LOW_PB_DESCRIPTORS);
+    put_u64(bundle, pri_mc_off + 0x2d8, low.pb);
     put_u64(bundle, pri_mc_off + 0x2e0, out.pb_desc.gpu_va);
-    put_u64(bundle, pri_mc_off + 0x2e8, LOW_PAGE_POOL_DESCRIPTORS);
+    put_u64(bundle, pri_mc_off + 0x2e8, low.page_pool);
     put_u64(bundle, pri_mc_off + 0x2f0, out.page_pool_desc.gpu_va);
-    put_u32(bundle, pri_mc_off + 0x32c, 1);
-    put_u32(bundle, pri_mc_off + 0x344, 0xabcd_abcd);
+    /* The G17P's and the M5 Pro's firmware take both primary sentinels; the common interface's
+     * main config has none (stock `encode_main_config_for_profile`, g17/fw/m5/initdata.rs:968-973). */
+    if !common26 {
+        put_u32(bundle, pri_mc_off + 0x32c, 1);
+        put_u32(bundle, pri_mc_off + 0x344, 0xabcd_abcd);
+    }
     put_u32(bundle, pri_mc_off + 0x3e0, 0xff);
 
     /* Secondary MainConfig */
@@ -1663,8 +1943,8 @@ pub(crate) fn populate_sksm_bundle(
         [ssa + 0x240, ssa + 0xa6ac0, ssa + 0x280, ssa + 0xafac0],
     );
     put_ch(bundle, sec_mc_off, 15, [ssa + 0x2d2c0, 0, 0, 0]);
-    put_u64(bundle, sec_mc_off + 0x2d8, LOW_PB_DESCRIPTORS);
-    put_u64(bundle, sec_mc_off + 0x2e8, LOW_PAGE_POOL_DESCRIPTORS);
+    put_u64(bundle, sec_mc_off + 0x2d8, low.pb);
+    put_u64(bundle, sec_mc_off + 0x2e8, low.page_pool);
     put_u32(bundle, sec_mc_off + 0x300, if is_m5 { 0x0c } else { 0x04 });
     put_u64(
         bundle,
@@ -1694,7 +1974,11 @@ pub(crate) fn populate_sksm_bundle(
     if is_m5 {
         let status_b_va = pva + status_b_off as u64;
         let cfg_rel = pwr_state_off - status_b_off; /* 0xe740 */
-        let link_off = if m5_27_2 { 0x784 } else { 0x774 };
+        /* The status config's half of the cross-link: +0x774 on the M5 Pro's 26A428 (+0x784 once
+         * 26B123 moved it), +0x6c4 on the common interface (stock `COMMON26_STATUS_CONFIG_LINK_WORD`,
+         * g17/fw/m5/initdata.rs:2318-2320). */
+        let link_at = if common26 { 0x6c4 } else { 0x774 };
+        let link_off = if m5_27_2 { 0x784 } else { link_at };
         put_u64(priv_buf, status_b_off + 0x4ac0, out.fwctl.gpu_va);
         put_u64(priv_buf, status_b_off + 0x4ac8, out.fwctl.gpu_va + 0x40);
         put_u32(priv_buf, status_b_off + 0xe714, 1);
@@ -1707,8 +1991,11 @@ pub(crate) fn populate_sksm_bundle(
         for &(off, val) in M5_STATUS_CONFIG_WORDS {
             put_u32(priv_buf, pwr_state_off + off, val);
         }
-        put_u32(priv_buf, pwr_state_off + 0x774, 1);
-        put_u64(priv_buf, pwr_state_off + 0x778, status_b_va + 0xe71c);
+        if common26 {
+            encode_common26_status_config(&mut priv_buf[pwr_state_off..pwr_state_off + 0x6d0]);
+        }
+        put_u32(priv_buf, pwr_state_off + link_at, 1);
+        put_u64(priv_buf, pwr_state_off + link_at + 4, status_b_va + 0xe71c);
         if m5_27_2 && priv_buf.len() >= pwr_state_off + M5_27_2_STATUS_CONFIG_SIZE {
             let sc = &mut priv_buf[pwr_state_off..pwr_state_off + M5_27_2_STATUS_CONFIG_SIZE];
             relocate_in_place(sc, M5_27_2_STATUS_CONFIG_BANDS);

@@ -304,6 +304,17 @@ pub(crate) struct M5Board {
     /// over (stock `Board::compute_channels`, g17/fw/m5/initdata.rs:3958-3966): three on the M5
     /// Pro, one where the board's own macOS driver keeps a command queue on one.
     pub(crate) compute_channels: u8,
+    /// Whether the board's firmware reads the common 26A428 InitData interface (the J873's) rather
+    /// than the M5 Pro's: its own allocation sizes, no eight-byte HW data insert, a policy and
+    /// region C relocated from the board's 25G76 ones (stock `Board::graph`, `hw_data_insert`,
+    /// g17/fw/m5/initdata.rs:2889-2896, `COMMON26_GRAPH`, :2439-2452).
+    pub(crate) common26: bool,
+    /// Performance states after the off state, the HW data's count (stock
+    /// `Board::perf_state_count`, :2903-2904).
+    pub(crate) perf_state_count: u32,
+    /// The board's own HW data words where the generic encoding leaves others, at their offsets
+    /// in the board's HW data (stock `Board::hw_words`, :2938-2940).
+    pub(crate) hw_words: &'static [(usize, u32)],
 }
 
 /// The main-domain state frequencies of every T6050 board, MHz (stock g17/fw/m5/initdata.rs:3643
@@ -398,6 +409,9 @@ pub(crate) static M5_J714: M5Board = M5Board {
     /* macOS runs an M5 Pro command queue on up to three firmware compute queues of one context
      * (stock initdata.rs:2990-2992). */
     compute_channels: 3,
+    common26: false,
+    perf_state_count: 13,
+    hw_words: &[],
 };
 
 /// J716c ADT perf-states / perf-states-sram: four tables (0 == 3, 1 == 2) (stock
@@ -489,6 +503,9 @@ pub(crate) static M5_J716C: M5Board = M5Board {
     rel_power: None,
     /* One (stock initdata.rs:3029). */
     compute_channels: 1,
+    common26: false,
+    perf_state_count: 13,
+    hw_words: &[],
 };
 
 /// The eight-cluster operand state (stock `g17/fw/compute.rs:243` `OperandState::EIGHT_BY_TEN`).
@@ -648,6 +665,112 @@ pub(crate) static M5_J775D: M5Board = M5Board {
     rel_power: Some(&J775D_RELATIVE_POWER),
     /* One (stock initdata.rs:3080). */
     compute_channels: 1,
+    common26: false,
+    perf_state_count: 13,
+    hw_words: &[],
+};
+
+/// One-table states (MHz, core mV, SRAM mV), the other tables 0 (stock initdata.rs:3683
+/// `one_table`).
+const fn one_table(states: [(u32, u32, u32); 14]) -> [M5PerfState; 14] {
+    let mut out = [(0, [0; M5_PERF_TABLES], [0; M5_PERF_TABLES]); 14];
+    let mut state = 0;
+    while state < 14 {
+        let (frequency, core, sram) = states[state];
+        out[state].0 = frequency;
+        out[state].1[0] = core;
+        out[state].2[0] = sram;
+        state += 1;
+    }
+    out
+}
+
+/// J813 ADT sgx `perf-states` and `perf-states-sram` (MHz, mV): twelve states after the off
+/// state; the last row repeats the top one, which the HW data's count of twelve leaves out (stock
+/// g17/fw/m5/initdata.rs:3660-3676 `J813_GPU_PERF_STATES`).
+#[rustfmt::skip]
+const J813_GPU_PERF_STATES: [M5PerfState; 14] = one_table([
+    (0, 125, 770), (338, 660, 770), (486, 675, 770), (636, 690, 770),
+    (796, 705, 770), (888, 735, 770), (988, 760, 770), (1084, 790, 790),
+    (1182, 830, 830), (1278, 865, 865), (1374, 890, 890), (1470, 945, 945),
+    (1578, 1010, 1010), (1578, 1010, 1010),
+]);
+
+/// The J813's relative performance per state, read out of macOS 27.0's own HW data (stock
+/// initdata.rs:3663-3669 `J813_GPU_RELATIVE_POWER`); no auxiliary domain, so its curve is 0.
+#[rustfmt::skip]
+static J813_RELATIVE_POWER: [[u32; 14]; 2] = [
+    [0, 0x419b_36eb, 0x41d0_6202, 0x4205_907a, 0x4227_4b32, 0x4247_eae1, 0x426b_0873,
+     0x428a_5bac, 0x42a4_5b3f, 0x42ab_4981, 0x42b0_3cd5, 0x42bb_20f3, 0x42c8_0000, 0],
+    [0; 14],
+];
+
+/// The one-cluster operand state (stock `g17/fw/compute.rs:211` `OperandState::ONE_BY_TEN`).
+const OPERAND_ONE_BY_TEN: M5Operand = M5Operand {
+    bank: 0xf000,
+    tail: 0x1f000,
+    size: 0x20000,
+};
+
+/// M5 (T8142, MacBook Air J813): one cluster of ten core slots, eight enabled, on the common
+/// 26A428 interface (stock `g17/fw/m5/initdata.rs:3076-3117` `J813`, `hw/t8142.rs:64-87` `BASE`).
+pub(crate) static M5_J813: M5Board = M5Board {
+    board: "J813",
+    id_variant: 2,
+    num_dies: 1,
+    clusters: 1,
+    gpu_cores: 10,
+    core_revision: (0x20, 5),
+    perf_tables: 1,
+    perf_states: Some(&J813_GPU_PERF_STATES),
+    aux_perf_states: None,
+    /* `min_parameter_buffer_pages(1) << 15`. */
+    min_parameter_buffer: 0x0018_0000,
+    /* Half J714's: 2 MiB render blocks in a 2 GiB inventory. */
+    render_pool: (0x20_0000, 1 << 31),
+    /* `idle_standby_us: None`: the board's own region C keeps 25G76's 1250 us. */
+    idle_standby_us: 1250,
+    /* One memory cache controller (/arm-io/sgx active-mcc-bit-vector). */
+    mcc_mask: Some(0x1),
+    topology_words: None,
+    operand: OPERAND_ONE_BY_TEN,
+    /* `uat_quirks: UatQuirks::DEFAULT` (hw/t8142.rs:41). */
+    page_tlbi: false,
+    /* 1.010 V x 24000 mA = 24240 mW (initdata.rs:3164-3166), as the 25G76 policy has it. */
+    max_power_f32: 0x46bd_6000,
+    controller_words: &[],
+    rel_freq: relative_frequency(&J813_STATE_MHZ, 1),
+    /* `firmware_cross_waits`: the J813 forms (initdata.rs:3969-3982). */
+    firmware_cross_waits: true,
+    g17d_forms: false,
+    rel_power: Some(&J813_RELATIVE_POWER),
+    compute_channels: 1,
+    common26: true,
+    perf_state_count: 12,
+    /* Words of macOS 27.0's own HW data on this machine that the inherited 25G76 template and
+     * the generic encoding leave different (initdata.rs:3107-3110). */
+    hw_words: &[
+        (0x0fa8, 0x8000),
+        (0x0fb4, 2),
+        (0x0fb8, 0),
+        (0x1044, 0xc),
+        (0x10d4, 0x17),
+        (0x1118, 0),
+        (0x2660, 4),
+        (0x2720, 1),
+        (0x2724, 0),
+    ],
+};
+
+/// [`J813_GPU_PERF_STATES`]' frequencies, for its relative-frequency curve.
+const J813_STATE_MHZ: [u32; 14] = {
+    let mut mhz = [0; 14];
+    let mut state = 0;
+    while state < 14 {
+        mhz[state] = J813_GPU_PERF_STATES[state].0;
+        state += 1;
+    }
+    mhz
 };
 
 const _: () = {
@@ -696,7 +819,7 @@ const _: () = {
 };
 
 /// The boards of `CHIPS`' M5 specs, in the order [`select_m5_board`] indexes them.
-static M5_BOARDS: [&M5Board; 3] = [&M5_J714, &M5_J716C, &M5_J775D];
+static M5_BOARDS: [&M5Board; 4] = [&M5_J714, &M5_J716C, &M5_J775D, &M5_J813];
 /// Index into `M5_BOARDS` of the probed GPU's board (stock `pool::select_render_pool` keeps the
 /// probed board's pool geometry the same way). The J714 until a probe selects another.
 static M5_BOARD: AtomicUsize = AtomicUsize::new(0);
@@ -1065,7 +1188,66 @@ static MMIO_PROFILE_G17D: MmioProfile = MmioProfile {
     empty_rw_mask: 0,
 };
 
+/// J813: J714's 26A428 slots at the J813's addresses, read out of macOS 27.0's own HW data
+/// bundle (stock `g17/fw/m5/initdata.rs:3806-3838` `J813_REGISTER_WINDOWS`); GPU blocks as SGX
+/// offsets from `J813_GPU_BASE`, 0x5_8000_0000.
+#[rustfmt::skip]
+static MMIO_G17G_WINS: [MmioWin; 22] = [
+    w(0, 1, true, false, 0x3_8101_4000, 0x04000, 0, 0),
+    w(3, 1, true, false, 0x2_2010_4000, 0x18000, 0, 0),
+    w(8, 1, true, false, 0x3_a135_0000, 0x04000, 0, 0),
+    w(9, 1, true, false, 0x3_803d_0000, 0x04000, 0, 0),
+    w(10, 1, false, false, 0x3_803c_0000, 0x04000, 0, 0),
+    w(12, 1, true, false, 0x4_2165_c000, 0x04000, 0, 0),
+    w(14, 1, false, false, 0x3_8028_0000, 0x08000, 0, 0),
+    w(15, 1, true, false, 0x3_8c84_0000, 0x24000, 0, 0),
+    w(17, 1, true, true, 0x0000_0000, 0x21400, 0, 0),
+    w(22, 1, true, true, 0x0100_0000, 0x08000, 0, 0),
+    w(24, 1, true, true, 0x00ec_0000, 0x10000, 0, 0),
+    w(31, 1, true, true, 0x00d0_4000, 0x08000, 0, 0x00d0_4000),
+    w(32, 1, true, true, 0x00d0_d000, 0x01000, 0, 0x00d0_d000),
+    w(33, 1, true, true, 0x00d5_0000, 0x10000, 0, 0x00d5_0000),
+    w(34, 1, true, true, 0x00d1_0000, 0x04000, 0, 0x00d1_0000),
+    w(36, 1, true, true, 0x00d4_0000, 0x04000, 0, 0x00d4_0000),
+    w(37, 1, true, true, 0x00d6_0000, 0x08000, 0, 0x00d6_0000),
+    w(40, 1, true, true, 0x00e0_0000, 0x04000, 0, 0x00e0_0000),
+    w(44, 2, true, true, 0x00e0_8000, 0x08000, 0x008000, 0),
+    w(46, 1, true, true, 0x00e3_3800, 0x04000, 0, 0),
+    w(47, 1, true, true, 0x00e3_5000, 0x04000, 0, 0),
+    w(56, 1, false, true, 0x0001_4400, 0x00400, 0, 0x0001_4400),
+];
+
+/// The flag every one of the J813's 60 slots carries, used or not, from macOS 27.0's own bundle
+/// (stock initdata.rs:3840-3845 `J813_HW_REGISTER_SLOT_FLAGS`), as the mask of slots flagged 2.
+#[rustfmt::skip]
+const J813_SLOT_FLAGS: [u32; 60] = [
+    2, 0, 2, 2, 0, 2, 2, 2, 2, 2, 0, 0, 2, 0, 0, 2, 0, 2, 0, 0, 0, 0, 2, 0, 2, 2, 2, 2, 0, 0, 0, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0, 2, 2, 2, 2, 0, 0, 2, 0,
+];
+
+const fn slot_mask(flags: &[u32; 60]) -> u64 {
+    let mut mask = 0;
+    let mut slot = 0;
+    while slot < 60 {
+        if flags[slot] == 2 {
+            mask |= 1 << slot;
+        }
+        slot += 1;
+    }
+    mask
+}
+
+static MMIO_PROFILE_G17G: MmioProfile = MmioProfile {
+    windows: &MMIO_G17G_WINS,
+    max_slots: 60,
+    force_rw_pte: true,
+    empty_rw_mask: slot_mask(&J813_SLOT_FLAGS),
+};
+
 static AON_PTD_EMPTY: [[u32; 3]; 0] = [];
+/// J813's row tagged RT0g (one GPU cluster), as its 25G76 AON block carries (stock
+/// `g17/fw/m5/initdata.rs:1890-1891` `J813_AON_RECORDS`).
+static AON_PTD_G17G: [[u32; 3]; 1] = [[0x6730_5452, 0x001d_0001, 0x0000_1401]];
 static AON_PTD_G17S: [[u32; 3]; 3] = [
     [0x6730_5452, 0x0079_0001, 0x0000_1401],
     [0x6731_5452, 0x00bc_0001, 0x0000_1401],
@@ -1192,7 +1374,7 @@ const fn sksm_spec(
     }
 }
 
-pub(crate) static CHIPS: [ChipSpec; 6] = [
+pub(crate) static CHIPS: [ChipSpec; 7] = [
     classic_42(
         "Apple G15S (M3 Pro)",
         0x6030,
@@ -1313,6 +1495,32 @@ pub(crate) static CHIPS: [ChipSpec; 6] = [
         &MMIO_PROFILE_G17D,
         &AON_PTD_G17D,
         Some(&M5_J775D),
+    ),
+    /* GPU variant G, HAL generation 300, 42-bit UAT, secondary root at 0x40000, crash logs in
+     * the firmware's own data (stock hw/t8142.rs:15-58 `PROBE`). The maximum power is the
+     * J813's, 24240 mW (g17/fw/m5/initdata.rs:3164-3166). */
+    sksm_spec(
+        "Apple G17G (M5)",
+        0x8142,
+        17,
+        'G',
+        300,
+        TIER_HAL300,
+        CHIP_F_DUAL_ASC
+            | CHIP_F_RAY_TRAVERSAL
+            | CHIP_F_CLEAN_TABLES
+            | CHIP_F_M5_FW_PREP
+            | CHIP_F_SKSM_AWAIT_ACK
+            | CHIP_F_M5_COMPUTE_RESOURCES,
+        5,
+        62,
+        SPARSE_RO_OFFSET_G17,
+        0x40000,
+        24_240,
+        0x5_8000_0000,
+        &MMIO_PROFILE_G17G,
+        &AON_PTD_G17G,
+        Some(&M5_J813),
     ),
 ];
 

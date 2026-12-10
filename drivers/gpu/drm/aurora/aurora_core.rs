@@ -7021,6 +7021,156 @@ mod tests {
         );
     }
 
+    /// FNV-1a over a board's whole InitData graph: both roots, region A (the AON PTD at +0x2000),
+    /// the bundle, the private cluster and region C, built with every object at the offline word
+    /// diff's addresses, no DT operating points and the board's own rows.
+    fn graph_digest(spec: &'static chip::ChipSpec, prof: &'static abi::AbiProfile) -> u64 {
+        const BASE: u64 = 0xffff_fc20_0000_0000;
+        let j813 = spec.chip_id == 0x8142;
+        let topo = chip::Topology {
+            gpu_revision: 0x11,
+            id_version_raw: if j813 { 0x0b02_2000 } else { 0x0b03_1100 },
+            id_counts_raw: if j813 { 0x0011_010a } else { 0x0011_020a },
+            num_dies: 1,
+            num_clusters_total: if j813 { 1 } else { 2 },
+            num_cores_per_cluster: 10,
+            num_cores_total: if j813 { 8 } else { 20 },
+            core_masks: core::array::from_fn(|i| match (j813, i) {
+                (true, 0) => 0x3bd,
+                (true, _) => 0,
+                _ => 0x3ff,
+            }),
+            total_system_ram: if j813 { 16 << 30 } else { 24 << 30 },
+            memory_limit: if j813 { 16 << 30 } else { 24 << 30 },
+            client_memory_limit: if j813 { 16 << 30 } else { 24 << 30 },
+            timestamp_freq_hz: 24_000_000,
+            runtime_caps: 0,
+        };
+        let mut opp = chip::OppTable::load(core::ptr::null_mut(), false, 775);
+        if let Some(board) = spec.m5 {
+            opp.m5_rows = board.perf_states.map(|states| chip::M5PerfRows {
+                states: *states,
+                aux: board.aux_perf_states.copied(),
+                loader: Err(chip::LoaderOppError::NotFilled),
+            });
+        }
+        let sizes: [(usize, u64); 14] = [
+            (prof.initdata_root_size, BASE + 0x1a_8000),
+            (0x4000, BASE + 0x1b_8000),
+            (0x4000, BASE + 0x1c_0000),
+            (0x10000, 0xffff_fc20_1000_0000),
+            (0x34000, BASE + 0xc078_8000),
+            (0x180000, BASE + 0x2_0000),
+            (0x4000, BASE + 0x1a_0000),
+            (0x4000, BASE + 0x1c_8000),
+            (0x4000, BASE + 0xc07e_0000),
+            (0x4000, BASE + 0x15e_0000),
+            (0x4000, BASE + 0x15e_8000),
+            (0xa0000, BASE + 0xc07e_8000),
+            (0x4000, BASE + 0xc081_0000),
+            (0x4000, BASE + 0x1d_8000),
+        ];
+        let mut v: KVec<KVVec<u8>> = KVec::new();
+        for (size, _) in sizes {
+            let mut b: KVVec<u8> = ok!(KVVec::with_capacity(size, GFP_KERNEL));
+            ok!(b.resize(size, 0, GFP_KERNEL));
+            ok!(v.push(b, GFP_KERNEL));
+        }
+        let mut bufs = v.iter_mut().zip(sizes).map(|(b, (_, va))| initdata::FwBuf {
+            cpu: b.as_mut_ptr(),
+            pages_ptr: core::ptr::null(),
+            nr_pages: 0,
+            gpu_va: va,
+            size: b.len(),
+        });
+        let mut next = || bufs.next().unwrap_or(initdata::FwBuf::empty());
+        let mut data = initdata::InitData {
+            profile: prof,
+            root: next(),
+            region_a: next(),
+            fwctl: next(),
+            log_buf: next(),
+            bundle: next(),
+            priv_cluster: next(),
+            hwdata_b: initdata::FwBuf::empty(),
+            policy: next(),
+            qos: next(),
+            zero_page: next(),
+            pb_desc: next(),
+            page_pool_desc: next(),
+            comp_ring0: next(),
+            comp_ring1: next(),
+            lower_uma: next(),
+            lower_param: initdata::FwBuf::empty(),
+            pri_ctrl_state: core::ptr::null_mut(),
+            sec_ctrl_state: core::ptr::null_mut(),
+            pri_devctl_ring: core::ptr::null_mut(),
+            sec_devctl_ring: core::ptr::null_mut(),
+            event_state: core::ptr::null_mut(),
+            event_ring: core::ptr::null_mut(),
+            sec_event_state: core::ptr::null_mut(),
+            sec_event_ring: core::ptr::null_mut(),
+            work_states: [core::ptr::null_mut(); 12],
+            work_rings: [core::ptr::null_mut(); 12],
+            ready_ctrl_word: core::ptr::null_mut(),
+            pri_devctl_prod: 0,
+        };
+        // SAFETY: `bundle` is its own 0x34000-byte allocation and this is its only live slice.
+        initdata::populate_mmio_regmap(spec, spec.default_sgx_phys, None, unsafe {
+            data.bundle.as_mut_slice()
+        });
+        initdata::populate_sksm_bundle(spec, &topo, None, &opp, &mut data);
+        let part = |i: usize, range: core::ops::Range<usize>| v.get(i).and_then(|b| b.get(range));
+        let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+        for (i, range) in [
+            (0, 0..0xc8),
+            (0, 0x8000..0x80c8),
+            (1, 0..0x4000),
+            (4, 0..0x34000),
+            (5, 0..0x180000),
+            (6, 0..0x4000),
+        ] {
+            for &byte in ok!(part(i, range)) {
+                digest = (digest ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        digest
+    }
+
+    /// The common 26A428 graph is stock's, word for word: J813's digest is that of stock's own
+    /// encoding (`InitData::build_m5` with its common26 branches, g17/initdata/m5.rs:240-430) at
+    /// the same addresses, with our one deliberate difference, the 2000 us pause timeout at HW
+    /// data +0x2714 (stock writes 150), put in. The M5 Pro, Max and Ultra graphs and the G17P one
+    /// keep the encodings they had before the common interface's.
+    #[test]
+    fn test_sksm_graphs_match_stock() {
+        let t6050 = |version| chip::select_t6050(version, 0x0011_020a);
+        assert_eq!(
+            graph_digest(ok!(chip::lookup_by_id(0x8142)), &abi::PROFILE_HAL300_27_0),
+            0xda62_1faa_5c0d_31cc
+        );
+        assert_eq!(
+            graph_digest(ok!(t6050(0x0b03_1100)), &abi::PROFILE_HAL300_27_0),
+            0x2e32_7367_a248_a7f6
+        );
+        assert_eq!(
+            graph_digest(ok!(t6050(0x0b04_1100)), &abi::PROFILE_HAL300_27_0),
+            0xcbed_0377_0369_9d0e
+        );
+        assert_eq!(
+            graph_digest(
+                ok!(chip::select_t6050(0x0b06_1100, 0x0012_020a)),
+                &abi::PROFILE_HAL300_27_0
+            ),
+            0xf058_5c6e_0360_b974
+        );
+        let j700 = ok!(chip::lookup_by_id(0x8140));
+        assert_eq!(
+            graph_digest(j700, abi::select_profile(j700, core::ptr::null_mut())),
+            0xe769_5435_83c2_79de
+        );
+    }
+
     #[test]
     fn test_m5_initdata_abi_profiles() {
         let spec = ok!(chip::select_t6050(0x0b04_1100, 0x0011_040a));
