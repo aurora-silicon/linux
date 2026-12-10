@@ -439,10 +439,10 @@ pub(crate) trait InlineDoorbellBackend {
 /// It performs all completion signalling after releasing the device mutex.
 pub(crate) trait Backend: InlineDoorbellBackend + Send + Sync {
     /// Device detector retained by render completions after queue teardown.
-    fn input_sources(&self, _inputs: &[crate::file::SyncItem])
+    fn input_sources(&self, _inputs: &super::sync_input::CollectedInputs)
         -> Option<Arc<super::sync_input::Sources>> { None }
     /// Firmware input sources for a render consumer (same-execution M5 queues only).
-    fn render_input_sources(&self, _inputs: &[crate::file::SyncItem])
+    fn render_input_sources(&self, _inputs: &super::sync_input::CollectedInputs)
         -> Option<Arc<super::sync_input::Sources>> { None }
 
     fn feed(&self) -> Option<Arc<super::feed::Feed>> {

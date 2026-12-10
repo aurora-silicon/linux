@@ -225,12 +225,15 @@ impl job::Backend for Backend {
     fn render_depth(&self) -> u32 {
         u32::from(self.render_depth)
     }
-    fn input_sources(&self, inputs: &[crate::file::SyncItem])
+    fn input_sources(&self, inputs: &crate::g17::sync_input::CollectedInputs)
         -> Option<Arc<crate::g17::sync_input::Sources>>
     {
         use crate::g17::{fence, sync_input};
         use sync_input::{refuse, Refusal};
-        let count = inputs.iter().filter(|s| s.fence.is_some()).count();
+        let count = inputs.len();
+        if count == 0 {
+            return None;
+        }
         let mut heads = KVec::with_capacity(count, GFP_KERNEL).ok()?;
         let mut sources: KVec<sync_input::Source> = KVec::with_capacity(count, GFP_KERNEL).ok()?;
         let mut source_keys: KVec<Option<(u64, u64)>> = KVec::with_capacity(count, GFP_KERNEL).ok()?;
@@ -247,11 +250,12 @@ impl job::Backend for Backend {
             }
             Some(port.generation())
         });
-        for input in inputs.iter().filter_map(|input| input.fence.as_ref()) {
-            let status = job::fence_status(input);
-            if status > 0 { continue; }
-            if status < 0 { return refuse(Refusal::Failed); }
-            let Some(leaves) = sync_input::collect_coalesced(input) else {
+        for item in inputs.iter() {
+            let input = &item.head;
+            let Some(leaves) = item.leaves.as_deref() else {
+                let status = job::fence_status(input);
+                if status > 0 { continue; }
+                if status < 0 { return refuse(Refusal::Failed); }
                 sync_input::note_refusal(Refusal::Collect);
                 kept_host = true;
                 continue;
@@ -259,8 +263,14 @@ impl job::Backend for Backend {
             let mut input_converted = false;
             let mut input_retained: KVec<Fence> = KVec::new();
             for leaf in &*leaves {
-                if leaf.status > 0 { continue; }
-                if leaf.status < 0 { return refuse(Refusal::Failed); }
+                let leaf_status = if leaf.status < 0 {
+                    leaf.status
+                } else {
+                    // SAFETY: `leaf` owns a live `dma_fence` reference inside `inputs`.
+                    unsafe { sync_input::fence_status_raw(leaf.fence) }
+                };
+                if leaf_status > 0 { continue; }
+                if leaf_status < 0 { return refuse(Refusal::Failed); }
                 // SAFETY: Collection owns each leaf until this lookup finishes.
                 let Some(submission) = (unsafe { fence::exported_source_raw(leaf.fence) }) else {
                     // SAFETY: As above.
@@ -433,7 +443,7 @@ impl job::Backend for Backend {
         sync_input::Sources::new(heads, sources, coalesced_errors, publication_waits, chain).ok()
     }
 
-    fn render_input_sources(&self, inputs: &[crate::file::SyncItem])
+    fn render_input_sources(&self, inputs: &crate::g17::sync_input::CollectedInputs)
         -> Option<Arc<crate::g17::sync_input::Sources>>
     {
         use crate::g17::{fence, queue::render::RENDER_INPUT_SOURCES_MAX, sync_input};
@@ -442,7 +452,10 @@ impl job::Backend for Backend {
         if !self.firmware_render_consumers() || consumer_share == 0 {
             return refuse(Refusal::ConsumerRender);
         }
-        let count = inputs.iter().filter(|s| s.fence.is_some()).count();
+        let count = inputs.len();
+        if count == 0 {
+            return None;
+        }
         let mut heads = KVec::with_capacity(count, GFP_KERNEL).ok()?;
         let mut sources: KVec<sync_input::Source> = KVec::with_capacity(count, GFP_KERNEL).ok()?;
         let mut source_keys: KVec<Option<(u64, u64)>> = KVec::with_capacity(count, GFP_KERNEL).ok()?;
@@ -460,11 +473,12 @@ impl job::Backend for Backend {
             }
             Some(port.generation())
         });
-        for input in inputs.iter().filter_map(|input| input.fence.as_ref()) {
-            let status = job::fence_status(input);
-            if status > 0 { continue; }
-            if status < 0 { return refuse(Refusal::Failed); }
-            let Some(leaves) = sync_input::collect_coalesced(input) else {
+        for item in inputs.iter() {
+            let input = &item.head;
+            let Some(leaves) = item.leaves.as_deref() else {
+                let status = job::fence_status(input);
+                if status > 0 { continue; }
+                if status < 0 { return refuse(Refusal::Failed); }
                 sync_input::note_refusal(Refusal::Collect);
                 kept_host = true;
                 continue;
@@ -472,8 +486,14 @@ impl job::Backend for Backend {
             let mut input_converted = false;
             let mut input_retained: KVec<Fence> = KVec::new();
             for leaf in &*leaves {
-                if leaf.status > 0 { continue; }
-                if leaf.status < 0 { return refuse(Refusal::Failed); }
+                let leaf_status = if leaf.status < 0 {
+                    leaf.status
+                } else {
+                    // SAFETY: `leaf` owns a live `dma_fence` reference inside `inputs`.
+                    unsafe { sync_input::fence_status_raw(leaf.fence) }
+                };
+                if leaf_status > 0 { continue; }
+                if leaf_status < 0 { return refuse(Refusal::Failed); }
                 // SAFETY: Collection owns each leaf until this lookup finishes.
                 let Some(submission) = (unsafe { fence::exported_source_raw(leaf.fence) }) else {
                     // SAFETY: As above.
