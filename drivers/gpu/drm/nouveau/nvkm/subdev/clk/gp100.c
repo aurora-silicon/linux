@@ -24,6 +24,7 @@
 #include <subdev/bios/pll.h>
 #include <subdev/bios/vfe.h>
 #include <subdev/bios/vpstate.h>
+#include <subdev/fb.h>
 #include <subdev/iccsense.h>
 #include <subdev/therm.h>
 #include <subdev/volt.h>
@@ -166,6 +167,7 @@ struct gp100_clk {
 	struct mutex lock; /* serializes TRIM counter, PLL, mux and V/F state */
 	struct delayed_work guard_work;
 	bool guard_active;
+	bool force_boot_mclk_pending;
 	atomic_t lost;
 	struct gp100_devfreq *devfreq;
 	/* Wake boost: queued by the first submission after an idle gap. */
@@ -2194,13 +2196,27 @@ gp100_clk_guard_work(struct work_struct *work)
 {
 	struct gp100_clk *clk = container_of(work, struct gp100_clk,
 					     guard_work.work);
+	struct nvkm_device *device = clk->base.subdev.device;
 
 	if (!READ_ONCE(clk->guard_active))
 		return;
 
-	gp100_clk_enforce_guard(&clk->base);
+	if (READ_ONCE(clk->force_boot_mclk_pending)) {
+		if (!gp100_clk_device_lost(&clk->base) &&
+		    device->fb && device->fb->ram) {
+			if (gp100_ram_force_boot_mclk(device->fb->ram) != -EBUSY)
+				WRITE_ONCE(clk->force_boot_mclk_pending, false);
+		} else {
+			WRITE_ONCE(clk->force_boot_mclk_pending, false);
+		}
+	}
 
-	if (READ_ONCE(clk->guard_active))
+	if (clk->base.allow_reclock)
+		gp100_clk_enforce_guard(&clk->base);
+
+	if (READ_ONCE(clk->guard_active) &&
+	    (clk->base.allow_reclock ||
+	     READ_ONCE(clk->force_boot_mclk_pending)))
 		schedule_delayed_work(&clk->guard_work,
 				      msecs_to_jiffies(GP100_GUARD_POLL_MS));
 }
@@ -2251,7 +2267,7 @@ gp100_clk_init(struct nvkm_clk *base)
 	int temp = 50, tbl_temp;
 	s32 tmin_c;
 	u32 plm, max_uv = 0;
-	bool volt_rw;
+	bool volt_rw, fan_degraded;
 
 	base->astate = base->state_nr ? base->state_nr - 1 : 0;
 	base->dstate = 0;
@@ -2401,6 +2417,15 @@ gp100_clk_init(struct nvkm_clk *base)
 				 : (cur_uv > 0 ? (u32)cur_uv : 0);
 	}
 
+	fan_degraded = device->therm && nvkm_therm_fan_degraded(device->therm);
+	if (fan_degraded) {
+		if (device->fb && device->fb->ram &&
+		    gp100_ram_force_boot_mclk(device->fb->ram) == -EBUSY)
+			WRITE_ONCE(clk->force_boot_mclk_pending, true);
+	} else if (device->fb && device->fb->ram) {
+		gp100_ram_boot_mclk_qdr(device->fb->ram);
+	}
+
 	if (bios && max_uv > 0 &&
 	    !nvbios_vfe_gpc_max_khz(bios, max_uv, tbl_temp,
 				    &clk->vfe_max_khz)) {
@@ -2429,9 +2454,9 @@ gp100_clk_init(struct nvkm_clk *base)
 			clk->hw_max_khz = max3(sppll_max, boot_max, gpcpll_max);
 		}
 
-		if (device->therm && nvkm_therm_fan_degraded(device->therm)) {
+		if (fan_degraded) {
 			nvkm_warn(subdev,
-				  "fan control unavailable (PMU halted, PWM locked); keeping boot core clocks for thermal safety\n");
+				  "fan control unavailable (PMU halted, PWM locked); keeping boot clocks for thermal safety\n");
 			base->allow_reclock = false;
 		} else if (clk->hw_max_khz >= GP100_GPC2CLK_MIN_KHZ) {
 			base->allow_reclock = true;
@@ -2489,6 +2514,10 @@ gp100_clk_init(struct nvkm_clk *base)
 		}
 		if (gp100_clk_is_pinned(base))
 			nvkm_clk_pwrsrc(device);
+	} else if (READ_ONCE(clk->force_boot_mclk_pending)) {
+		WRITE_ONCE(clk->guard_active, true);
+		schedule_delayed_work(&clk->guard_work,
+				      msecs_to_jiffies(GP100_GUARD_POLL_MS));
 	}
 
 	return 0;
@@ -2498,6 +2527,7 @@ static void
 gp100_clk_fini(struct nvkm_clk *base)
 {
 	struct gp100_clk *clk = gp100_clk(base);
+	struct nvkm_device *device = base->subdev.device;
 
 	if (clk->boost_enabled) {
 		disable_work_sync(&clk->boost_work);
@@ -2505,6 +2535,7 @@ gp100_clk_fini(struct nvkm_clk *base)
 	}
 	gp100_devfreq_fini(base, &clk->devfreq);
 	WRITE_ONCE(clk->guard_active, false);
+	WRITE_ONCE(clk->force_boot_mclk_pending, false);
 	cancel_delayed_work_sync(&clk->guard_work);
 	mutex_lock(&clk->lock);
 	clk->boost_accum_ms = 0;
@@ -2512,8 +2543,12 @@ gp100_clk_fini(struct nvkm_clk *base)
 	clk->pwr_cap_khz = clk->hw_max_khz;
 	clk->pwr_last_tick = 0;
 	mutex_unlock(&clk->lock);
-	if (!gp100_clk_device_lost(base))
+	if (!gp100_clk_device_lost(base)) {
 		gp100_clk_restore_boot(clk);
+		if (device->fb && device->fb->ram &&
+		    gp100_ram_idle_park_supported(device->fb->ram))
+			gp100_ram_force_boot_mclk(device->fb->ram);
+	}
 }
 
 static int

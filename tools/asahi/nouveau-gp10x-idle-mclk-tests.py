@@ -128,6 +128,16 @@ def build_source(mutation: str | None) -> str:
         new = "if (0 && !gp100_ram_wait_engines_idle(device, 2000)) {"
         assert old in ram_disp_and_park, "mutation target missing"
         ram_disp_and_park = ram_disp_and_park.replace(old, new, 1)
+    elif mutation == "drop-force-boot-mclk-lock":
+        old = "\tif (ret != -EBUSY)\n\t\tWRITE_ONCE(gr->idle_park_ready, false);\n\tmutex_unlock(&gr->mclk_lock);"
+        new = "\tmutex_unlock(&gr->mclk_lock);"
+        assert old in ram_disp_and_park, "mutation target missing"
+        ram_disp_and_park = ram_disp_and_park.replace(old, new, 1)
+    elif mutation == "drop-force-boot-ebusy-retry":
+        old = "\tif (ret != -EBUSY)\n\t\tWRITE_ONCE(gr->idle_park_ready, false);"
+        new = "\tWRITE_ONCE(gr->idle_park_ready, false);"
+        assert old in ram_disp_and_park, "mutation target missing"
+        ram_disp_and_park = ram_disp_and_park.replace(old, new, 1)
     elif mutation == "drop-fb-active-guard":
         old = "atomic_read(&gr->fb_active_count) > 0 ||"
         new = "(0 && atomic_read(&gr->fb_active_count) > 0) ||"
@@ -207,6 +217,7 @@ typedef uint64_t u64;
 #define GP100_PGRAPH_BUSY		0x40060c
 #define GP100_PGRAPH_STATUS		0x400700
 #define GP100_FBPA_TRAIN_CMD_STOP	0x000c0000U
+#define GP100_FBPA_TRAIN_CMD_TRACK	0x250c0000U
 
 #define GP100_PDISP_CAP			0x612004
 #define GP100_PDISP_SOR_ARM(i)		(0x640200 + ((i) * 0x20))
@@ -324,7 +335,7 @@ static inline void nvkm_ram_fb_active_put(struct nvkm_ram *ram)
 		ram->func->fb_active_put(ram);
 }
 
-struct gp100_ram_vbios_cfg { u8 bank; };
+struct gp100_ram_vbios_cfg { u8 bank; bool is_qdr; };
 struct gp100_refmpll_plan { u8 m, n, p; };
 struct gp100_drampll_plan { u8 ref_m, ref_n, ref_p, dram_n, dram_p; };
 struct gp100_ram_saved {
@@ -385,6 +396,7 @@ struct nvkm_device {
 };
 
 #define nvkm_debug(s, fmt, ...) do { (void)(s); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
+#define nvkm_info(s, fmt, ...)  do { (void)(s); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
 #define nvkm_warn(s, fmt, ...)  do { (void)(s); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
 #define nvkm_error(s, fmt, ...) do { (void)(s); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
 
@@ -480,11 +492,13 @@ static bool gp100_ram_switch_refmpll(struct nvkm_device *dev, u32 fbpa_mask,
 				     const struct gp100_ram_vbios_cfg *cfg,
 				     u32 coeff, u32 ssd0, u32 ssd1,
 				     const struct gp100_ram_saved *s,
-				     bool from_drampll, bool drampll_active,
+				     bool from_drampll, bool from_qdr,
+				     bool drampll_active,
 				     bool rollback, bool *pll_ok)
 {
 	(void)fbpa_mask; (void)cfg; (void)coeff; (void)ssd0; (void)ssd1;
-	(void)s; (void)from_drampll; (void)drampll_active; (void)rollback;
+	(void)s; (void)from_drampll; (void)from_qdr;
+	(void)drampll_active; (void)rollback;
 	dev->hw.refmpll_switches++;
 	if (dev->hw.fail_next_switch) {
 		dev->hw.fail_next_switch = false;
@@ -880,6 +894,31 @@ static void test_park_unpark_transitions(void)
 	dev.hw.pmc_boot0 = 0xffffffff;
 	assert(gp100_ram_set_idle_park(&ram, false) == -ENODEV);
 	assert(gp100_ram_idle_park_supported(&ram) == false);
+
+	/*
+	 * Thermal-safety force boot MCLK: if engines are busy (-EBUSY), keep
+	 * idle_park_ready armed so the guard worker retries; once parked,
+	 * permanently disable subsequent unparks.
+	 */
+	dev.hw.pmc_boot0 = 0x134000a1;
+	dev.hw.mclk_mhz = 5001;
+	gr.high_mhz = 5001;
+	gr.high_cfg.is_qdr = true;
+	gr.idle_park_ready = true;
+	gr.parked = false;
+	gr.last_active_jiffies = mock_jiffies;
+	dev.hw.pgraph_busy = 1;
+	assert(gp100_ram_force_boot_mclk(&ram) == -EBUSY);
+	assert(gr.parked == false);
+	assert(gp100_ram_idle_park_supported(&ram) == true);
+	dev.hw.pgraph_busy = 0;
+	assert(gp100_ram_force_boot_mclk(&ram) == 0);
+	assert(gr.parked == true);
+	assert(dev.hw.mclk_mhz == 403);
+	assert(gp100_ram_idle_park_supported(&ram) == false);
+	gp100_ram_idle_touch(&ram);
+	assert(gr.parked == true);
+	assert(dev.hw.mclk_mhz == 403);
 }
 
 int main(void)
