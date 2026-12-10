@@ -820,12 +820,8 @@ fn populate_m5_hwdata(
     /* The relative-frequency curve of the board's states, based at its performance floor
      * (stock `encode_m5_hw_data`, initdata.rs:4133-4141): states past the HW data's count
      * read 0. */
-    for index in 0..16 {
-        let rel = if index < used {
-            board.rel_freq[index]
-        } else {
-            0
-        };
+    for (index, &curve) in board.rel_freq.iter().enumerate() {
+        let rel = if index < used { curve } else { 0 };
         put_u32(hw, 0x1a24 + index * 4, rel); /* COMMON26_HW_PERF_RELATIVE_B */
         if opp.aux_count >= 2 {
             put_u32(hw, 0x1aa4 + index * 4, rel); /* M5_HW_AUX_RELATIVE_FREQUENCY */

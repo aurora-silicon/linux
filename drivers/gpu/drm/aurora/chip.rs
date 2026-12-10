@@ -199,6 +199,10 @@ const M5_STATE_MHZ: [u32; 14] = [
 /// `(f - f[floor]) x 100 / (f[13] - f[floor])` in single precision, in Hz before the multiply
 /// and divide (stock initdata.rs:1664-1681 `relative_frequency`). Evaluated only at compile
 /// time, so no kernel code runs floating point.
+#[expect(
+    clippy::float_arithmetic,
+    reason = "a const fn the board tables evaluate at compile time"
+)]
 const fn relative_frequency(mhz: &[u32; 14], floor: usize) -> [u32; 16] {
     let mut values = [0; 16];
     let base = mhz[floor] as u64 * 1_000_000;
