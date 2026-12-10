@@ -2461,8 +2461,8 @@ static int apple_smc_freeze(struct device *dev)
 	/*
 	 * No command reaches the quiesced SMC: one would time out and keep the command lane
 	 * reserved (saved_pending), and every command after it, the restore's key count
-	 * included, would fail with -EBUSY (J815 run 13: a Te04 read did, battery and charge
-	 * limit dead for the rest of the boot). A command now fails at once with -EIO. This
+	 * included, would fail with -EBUSY (a sensor read did, and the battery and charge limit
+	 * stayed dead for the rest of the boot). A command now fails at once with -EIO. This
 	 * covers the loading kernel only; the restored kernel's guard is apple_smc_reset_lane().
 	 */
 	mutex_lock(&smc->mutex);

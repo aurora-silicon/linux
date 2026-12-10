@@ -192,9 +192,9 @@ static u64 hibernate_boot_layout(void)
 		 * The restored kernel never writes the image's release addresses
 		 * (cpu_prepare runs once, at boot; after a restore its CPUs come
 		 * from the boot kernel's pen or the platform's power-on), and
-		 * aura places the spin table and the mailbox independently: on
-		 * J815 their distance changed by 64 KiB between two boots
-		 * (2026-12-05), which refused a valid image.
+		 * aura places the spin table and the mailbox independently, so
+		 * their distance can change between two boots, which would refuse
+		 * a valid image.
 		 */
 		if (lay.have_base)
 			rel = !!rel;

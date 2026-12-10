@@ -1083,11 +1083,10 @@ impl Firmware {
         self.uat.invalidate_reserved_tables();
         let root_entries = self.uat.adopt_firmware_root_entries().inspect_err(at("adopt"))?;
         let relinked = self.uat.restore_kernel_links(tables).inspect_err(at("relink"))?;
-        // Leaves on VA the allocator holds free: every restore so far found hundreds (661, 645,
-        // 557 on 2026-12-05). Nothing owns them, so nothing would ever unmap them, and a new
-        // kernel object placed on one is refused (prepare_map's EBUSY, which a fresh client
-        // got after run 13). Clear them before the graph and the new queues are mapped, as the
-        // G17P cold boot does.
+        // Leaves on VA the allocator holds free: a restore finds hundreds of them. Nothing owns
+        // them, so nothing would ever unmap them, and a new kernel object placed on one is
+        // refused (prepare_map's EBUSY for a fresh client). Clear them before the graph and the
+        // new queues are mapped, as the G17P cold boot does.
         let (stray, first_stray) = self.uat.kernel_dynamic_holes(true).inspect_err(at("holes"))?;
         if stray != 0 {
             dev_warn!(

@@ -90,7 +90,7 @@ const BASE: Config = Config {
     sleep_restart: true,
     // A cold hibernation restore keeps the clients' VMs and builds each queue again before its
     // next submission, as on T6040. Losing them left the compositor on a VM with a sticky error:
-    // a new GL context reuses that VM, so the screen stayed black (J815 run 10, 2026-12-05).
+    // a new GL context reuses that VM, so the screen stayed black.
     hib_keep_clients: true,
     ..PROBE
 };

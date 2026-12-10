@@ -1684,8 +1684,8 @@ static void dchid_handle_init(struct dockchannel_hid *dchid, void *data, size_t 
 	/*
 	 * The firmware announces an interface once per instance. Announced again after a resume
 	 * from disk through a boot: the boot loader started a new MTP instance, which the image's
-	 * HID device has never been started on (J815 2026-12-05 run 14: keyboard and trackpad
-	 * dead, "Tried to initialize already started interface"). Rebuild the interface; its GPIO
+	 * HID device has never been started on (without this: keyboard and trackpad dead,
+	 * "Tried to initialize already started interface"). Rebuild the interface; its GPIO
 	 * requests come again with this announcement. Non-zero, as the other cold paths test it:
 	 * -ENODATA (no valid load record) is a restore all the same; an in-place one reads 0.
 	 */

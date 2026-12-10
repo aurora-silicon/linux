@@ -7583,7 +7583,7 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 		ret = -EBUSY;
 		dev_info(s->dev, "test: refused at the last check (refuse_late)\n");
 	}
-	/* Every SoC: a refusal that names no step can't be told from another (J815, 2026-12-05). */
+	/* Every SoC: a refusal that names no step can't be told from another. */
 	if (ret)
 		dev_info(s->dev, "refused at .enter: %s: %d\n", step, ret);
 	if (!ret && s->soc->ops->display_stop) {

@@ -490,8 +490,7 @@ static void dcp_panel_led_update(struct apple_dcp *dcp, bool lit);
  * The image holds the state of the freeze, which blanked the panel (DPMS off).
  * The DRM resume enabled the CRTC again while the firmware was still down, so
  * dcp_poweron() returned early, and the recommit keeps the CRTC active, so it
- * never runs: an active CRTC is lit here, or the panel stays at level 0 (J815,
- * first real resume from disk, 2026-12-05).
+ * never runs: an active CRTC is lit here, or the panel stays at level 0.
  */
 void dcp_backlight_hib_prepare(struct apple_dcp *dcp, bool active)
 {

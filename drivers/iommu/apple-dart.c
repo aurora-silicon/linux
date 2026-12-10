@@ -3407,12 +3407,16 @@ static int apple_dart_check_fw_map(struct apple_dart_domain *domain, u64 dva,
 		/*
 		 * Its live roots are the loader's until the deferred restore, and
 		 * nothing of ours is published into them meanwhile (the flush skips
-		 * it). The restore re-reads the roots and republishes the whole
-		 * page table, never writing a firmware slot, so a mapping made now
-		 * is checked against the right roots then. Failing here instead
-		 * refused every mapping of a domain shared with an external
-		 * display that never came up after a resume from disk (J815
-		 * 2026-12-05: KWin could not import a buffer, console left up).
+		 * it; the block is powered down, so nothing walks them either).
+		 * The restore re-reads the roots and republishes the whole page
+		 * table in adopt mode (apple_dart_publish_root()): a slot of ours
+		 * that the loader's root also fills keeps the loader's leaf only
+		 * when that leaf translates every page we mapped there the same
+		 * way, and is otherwise taken over by ours. So a mapping accepted
+		 * now is never left behind a firmware leaf. Refusing it instead
+		 * failed every mapping of a domain shared with an external display
+		 * that did not come up after a resume from disk (the compositor
+		 * could not import a buffer).
 		 */
 		if (apple_dart_restore_deferred(dart))
 			continue;
@@ -9192,8 +9196,8 @@ static int apple_dart_restore(struct device *dev)
 	 * test_resume (no boot): the roots are still the ones the image
 	 * describes and the consumers' firmware kept running through them.
 	 * Re-importing would clear and republish live page tables under a
-	 * display that scans out through them (hung the J815 restore,
-	 * 2026-12-05). Do what .thaw does.
+	 * display that scans out through them (hangs the restore). Do what
+	 * .thaw does.
 	 */
 	if (pm_hibernate_restored_in_place()) {
 		WRITE_ONCE(dart->restore_pending, false);
