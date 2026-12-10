@@ -387,6 +387,11 @@ static const struct aic_info aic3_t6041_info __initconst = {
 	.fw_suspend = true,
 };
 
+/*
+ * The M3 family's AICv3: T6030 (M3 Pro), and the same aic,3 in the ADTs of T8122 (M3) and
+ * T6031/T6034 (M3 Max). Its configuration is kept across a firmware-driven suspend or a
+ * hibernation by reading it back before and writing it again after.
+ */
 static const struct aic_info aic3_t6030_info __initconst = {
 	.version = 3,
 	.irq_cfg = AIC3_IRQ_CFG,
@@ -466,8 +471,13 @@ static const struct of_device_id aic_info_match[] = {
 		.data = &aic3_info,
 	},
 	{
+		/* T6034's AIC is the T6031's. */
+		.compatible = "apple,t6031-aic3",
+		.data = &aic3_t6030_info,
+	},
+	{
 		.compatible = "apple,t8122-aic3",
-		.data = &aic3_info,
+		.data = &aic3_t6030_info,
 	},
 	{}
 };
