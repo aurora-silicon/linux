@@ -124,6 +124,58 @@ pub(crate) const CLASSIC_COMP_MAX_PIPES: usize = 32;
 pub(crate) const SKSM_COMP_QID_BASE: u32 = 32;
 /// SKSM compute graphs, one per compute QID in `[32 .. 64)`.
 pub(crate) const SKSM_COMP_GRAPH_SLOTS: usize = 32;
+
+/// The scheduler pages of killed SKSM contexts, one per QID (a render pair's under its
+/// fragment QID).
+///
+/// Firmware keeps a QID it killed (`ContextKill`) killed until a queue configuration binds it to
+/// a scheduler page other than the one it has for it: until then each command of the QID is
+/// retired unexecuted, with its stamp and a zero-length record (stock
+/// g17/queue/compute.rs:2497-2507 `recycle_killed`). A killed graph's objects go back to the
+/// firmware VA allocator, which hands a request the last freed VA of its size, so the QID's next
+/// graph got the killed scheduler page's address back, and every job of every later client on
+/// the QID "completed" without running. The killed page stays here, allocated, so the next
+/// graph's page differs; it goes once firmware consumed the next owner's configuration
+/// (`release`). Firmware's QoS row of the QID names the page until then, too.
+pub(crate) struct KilledSchedPages {
+    pages: [Option<KBox<FwObj>>; MAX_QIDS as usize],
+}
+
+impl KilledSchedPages {
+    pub(crate) const fn new() -> Self {
+        Self {
+            pages: [const { None }; MAX_QIDS as usize],
+        }
+    }
+
+    /// Keep `page`, the scheduler page of `qid`'s killed context. Returns a page of an earlier
+    /// kill of the QID this replaces, for the caller to drop outside the lock. If even the
+    /// small record cannot be allocated, the page is never freed: it must not be reused.
+    pub(crate) fn park(&mut self, qid: u32, page: FwObj) -> Option<FwObj> {
+        let Some(slot) = self.pages.get_mut(qid as usize) else {
+            core::mem::forget(page);
+            return None;
+        };
+        match KBox::new(page, GFP_KERNEL) {
+            Ok(b) => slot.replace(b).map(KBox::into_inner),
+            Err(_) => None,
+        }
+    }
+
+    /// `qid` is bound to another scheduler page and firmware has seen it: the killed page can go
+    /// (returned, for the caller to drop outside the lock).
+    pub(crate) fn release(&mut self, qid: u32) -> Option<FwObj> {
+        self.pages
+            .get_mut(qid as usize)?
+            .take()
+            .map(KBox::into_inner)
+    }
+
+    /// The GPU VA of `qid`'s parked killed page, if any.
+    pub(crate) fn parked_va(&self, qid: u32) -> Option<u64> {
+        self.pages.get(qid as usize)?.as_ref().map(|p| p.gpu_va)
+    }
+}
 /// SKSM render graphs, one per `(TA, FS)` QID pair (`sksm_render_pair_qids`).
 ///
 /// Every queue holds one compute QID for its lifetime, so the device admits at most
@@ -587,6 +639,19 @@ unsafe impl Send for FwObj {}
 unsafe impl Sync for FwObj {}
 
 impl FwObj {
+    /// An object that owns nothing; dropping it frees nothing.
+    pub(crate) fn empty() -> Self {
+        Self {
+            handle: core::ptr::null_mut(),
+            cpu: core::ptr::null_mut(),
+            pages: KVec::new(),
+            gpu_va: 0,
+            lower_va: 0,
+            size: 0,
+            pool: None,
+        }
+    }
+
     pub(crate) fn as_fw_buf(&self) -> FwBuf {
         FwBuf {
             cpu: self.cpu,
@@ -1173,6 +1238,10 @@ pub(crate) struct Firmware {
     classic_engine_track: Mutex<ClassicEngineTrack>,
     #[pin]
     sksm_comp_graphs: Mutex<IdlePool<KBox<crate::queue::SksmComputeGraph>, SKSM_COMP_GRAPH_SLOTS>>,
+    /// Per QID, the scheduler page (`ctx_state`) of a context firmware killed, kept
+    /// until the QID is bound to another page (`KilledSchedPages`).
+    #[pin]
+    killed_sched_pages: Mutex<KilledSchedPages>,
     #[pin]
     sksm_render_graphs: Mutex<SksmRenderGraphPool>,
     #[pin]
@@ -1336,6 +1405,7 @@ impl Firmware {
                     pub_renders: KVec::new(),
                 }),
                 sksm_comp_graphs <- new_mutex!(IdlePool::new()),
+                killed_sched_pages <- new_mutex!(KilledSchedPages::new()),
                 sksm_render_graphs <- new_mutex!(SksmRenderGraphPool {
                     in_use: 0,
                     graphs: IdlePool::new(),
@@ -5228,6 +5298,15 @@ impl Firmware {
                 let qid = g.qid;
                 self.finish_slot(qid);
                 g.unbind_pinned_vm();
+                /* A killed context's scheduler page stays out of the allocator until the QID's
+                 * next owner is bound to another one (`KilledSchedPages`). */
+                let old = if g.kill_posted() {
+                    let page = g.take_sched_page();
+                    self.killed_sched_pages.lock().park(qid, page)
+                } else {
+                    None
+                };
+                drop(old);
                 drop(g);
                 self.free_qid(qid);
             },
@@ -5242,6 +5321,14 @@ impl Firmware {
                 let slot_id = g.slot_id;
                 self.finish_slot(g.fs_qid);
                 g.unbind_pinned_vm();
+                /* As for compute: a killed pair's scheduler page stays allocated. */
+                let old = if g.kill_posted() {
+                    let page = g.take_sched_page();
+                    self.killed_sched_pages.lock().park(g.fs_qid, page)
+                } else {
+                    None
+                };
+                drop(old);
                 drop(g);
                 self.return_sksm_render_graph(slot_id, None);
             },
@@ -5306,6 +5393,18 @@ impl Firmware {
     pub(crate) fn arm_sksm_idle_shrink(&self, delay: Delta) {
         let ms = delay.as_millis_ceil().clamp(1, i64::from(u32::MAX)) as u32;
         shim::delayed_work_arm(self.sksm_shrink_work(), ms);
+    }
+
+    /// `qid`'s next owner is bound to its own scheduler page and firmware has seen it (its M5
+    /// install was consumed, or it published and released normally): free the killed page.
+    pub(crate) fn release_killed_sched_page(&self, qid: u32) {
+        let page = self.killed_sched_pages.lock().release(qid);
+        drop(page);
+    }
+
+    /// The GPU VA of `qid`'s parked killed scheduler page, if any.
+    pub(crate) fn killed_sched_page_va(&self, qid: u32) -> Option<u64> {
+        self.killed_sched_pages.lock().parked_va(qid)
     }
 
     fn channel_ack_work(&self) -> *mut shim::DelayedWorkCtx {

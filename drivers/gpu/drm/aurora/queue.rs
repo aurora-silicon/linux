@@ -1335,10 +1335,28 @@ impl SksmComputeGraph {
         }
     }
 
+    /// Whether the quarantine can let this graph go: firmware acknowledged its kill, or, with
+    /// none posted, its work drained; or a recovery ran since. A posted kill still names the
+    /// context until acknowledged, even once its commands retired, so the QID gets no successor
+    /// before that (stock `Queue::reusable`, `kill_unfinished`).
     pub(crate) fn can_reclaim(&self, cur_rgen: u64, was_killed: impl Fn(u64) -> bool) -> bool {
-        self.is_drained()
-            || (self.kill_cookie != 0 && was_killed(self.kill_cookie))
-            || cur_rgen > self.quarantine_rgen
+        let settled = if self.kill_cookie != 0 {
+            was_killed(self.kill_cookie)
+        } else {
+            self.is_drained()
+        };
+        settled || cur_rgen > self.quarantine_rgen
+    }
+
+    /// Whether a `ContextKill` was posted for this graph's context.
+    pub(crate) fn kill_posted(&self) -> bool {
+        self.kill_cookie != 0
+    }
+
+    /// Take the scheduler page (`ctx_state`) out of a graph being freed, so that it stays
+    /// allocated (`KilledSchedPages`).
+    pub(crate) fn take_sched_page(&mut self) -> FwObj {
+        core::mem::replace(&mut self.ctx_state, FwObj::empty())
     }
 
     /// Return every page this graph maps into a client VM to its freshly created state: zero
@@ -1479,6 +1497,11 @@ impl SksmComputeGraph {
         let support = fw.alloc_fw_obj(if is_m5 { PAGE_SIZE } else { 0xc000 }, false)?;
         let records = fw.alloc_fw_obj(SKSM_COMP_REC_SLOTS * SKSM_COMP_REC_STRIDE, false)?;
         let ctx_state = fw.alloc_fw_obj_wc(0xc000, false)?;
+        /* Never the scheduler page of a killed context firmware still has for this QID: its
+         * commands would retire unexecuted (`KilledSchedPages`, which keeps that page allocated). */
+        if fw.killed_sched_page_va(qid) == Some(ctx_state.gpu_va) {
+            return Err(EBUSY);
+        }
         let preempt = fw.alloc_fw_obj_with_lower(preempt_bytes as usize, preempt_gva)?;
         let usage = fw.alloc_fw_obj_with_lower(usage_bytes as usize, usage_gva)?;
         let operand = fw.alloc_fw_obj_with_lower(operand_bytes as usize, operand_gva)?;
@@ -2243,10 +2266,27 @@ impl SksmRenderGraph {
         }
     }
 
+    /// Whether the quarantine can let this graph go: firmware acknowledged its kill, or, with
+    /// none posted, its work drained; or a recovery ran since. A posted kill still names the
+    /// context until acknowledged, even once its commands retired, so the QID gets no successor
+    /// before that (stock `Queue::reusable`, `kill_unfinished`).
     pub(crate) fn can_reclaim(&self, cur_rgen: u64, was_killed: impl Fn(u64) -> bool) -> bool {
-        self.is_drained()
-            || (self.kill_cookie != 0 && was_killed(self.kill_cookie))
-            || cur_rgen > self.quarantine_rgen
+        let settled = if self.kill_cookie != 0 {
+            was_killed(self.kill_cookie)
+        } else {
+            self.is_drained()
+        };
+        settled || cur_rgen > self.quarantine_rgen
+    }
+
+    /// Whether a `ContextKill` was posted for this pair's context.
+    pub(crate) fn kill_posted(&self) -> bool {
+        self.kill_cookie != 0
+    }
+
+    /// Take the scheduler page (`ctx_state`) out of a graph being freed (`KilledSchedPages`).
+    pub(crate) fn take_sched_page(&mut self) -> FwObj {
+        core::mem::replace(&mut self.ctx_state, FwObj::empty())
     }
 
     /// The pair's QIDs: tiling, fragment.
@@ -2445,6 +2485,10 @@ impl SksmRenderGraph {
             let fs_support = fw.alloc_fw_obj(PAGE_SIZE, false)?;
             let records = fw.alloc_fw_obj(SKSM_RENDER_REC_SLOTS * SKSM_RENDER_REC_STRIDE, false)?;
             let ctx_state = fw.alloc_fw_obj_wc(0xc000, false)?;
+            /* As for compute: never a killed context's page firmware still has for the pair. */
+            if fw.killed_sched_page_va(fs_qid) == Some(ctx_state.gpu_va) {
+                return Err(EBUSY);
+            }
 
             /* Parameter Buffer Graph + compact aliases for page_list, metrics, scratch, discard */
             let pb_bytes: usize = if is_m5 { 0xc000 } else { 0x48000 };
@@ -3310,6 +3354,9 @@ impl Queue {
                 }
                 sc.m5_install_end = None;
                 sc.m5_installed = true;
+                /* Firmware consumed the configuration binding the QID to this graph's scheduler
+                 * page: a killed context's page the QID named before can go. */
+                self.fw.release_killed_sched_page(self.qid);
             }
             if !sc.is_m5 || (sc.m5_installed && !sc.needs_reconfig) {
                 return Ok(true);
@@ -3410,6 +3457,8 @@ impl Queue {
                 }
                 sr.m5_install_end = None;
                 sr.m5_installed = true;
+                /* As for compute: firmware consumed the configuration naming this page. */
+                self.fw.release_killed_sched_page(sr.fs_qid);
             }
             if !sr.is_m5 || (sr.m5_installed && !sr.needs_reconfig) {
                 return Ok(true);
@@ -6063,6 +6112,9 @@ impl PinnedDrop for Queue {
                             sc.restore_default_pool();
                             sc.unbind_vm(&self.vm);
                             self.fw.return_sksm_comp_graph(sc);
+                            /* This owner published on its own scheduler page (G17P binds it at the
+                             * first kick): a killed predecessor's page can go. */
+                            self.fw.release_killed_sched_page(self.qid);
                         } else {
                             /* Release timed out: keep VM/ASID pinned (user BOs go to the scratch page
                              * once userspace has released the VM and no queue uses it). */
@@ -6188,7 +6240,10 @@ impl PinnedDrop for Queue {
                             sr.fs_rec_item_end = [None; SKSM_RENDER_REC_SLOTS];
                             sr.needs_reconfig = true;
                             sr.unbind_vm(&self.vm);
+                            let fs_qid = sr.fs_qid;
                             self.fw.return_sksm_render_graph(slot_id, Some(sr));
+                            /* As for compute (G17P binds the page at the first kick). */
+                            self.fw.release_killed_sched_page(fs_qid);
                         } else {
                             /* Release timed out: ask firmware to stop context and quarantine until reclaimed. */
                             let kill_cookie = (u64::from(sr.fs_qid) + 1)

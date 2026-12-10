@@ -2043,6 +2043,65 @@ mod tests {
     }
 
     #[test]
+    fn test_killed_sched_page_parked_per_qid() {
+        use crate::chip::MAX_QIDS;
+        use crate::fw::{FwObj, KilledSchedPages, SKSM_COMP_QID_BASE};
+        let page = |va: u64| {
+            let mut p = FwObj::empty();
+            p.gpu_va = va;
+            p
+        };
+        let qid = SKSM_COMP_QID_BASE;
+        let mut k = KilledSchedPages::new();
+        assert_eq!(k.parked_va(qid), None);
+        /* A killed context's page stays until the QID's next owner is bound elsewhere. */
+        assert!(k.park(qid, page(0x1000)).is_none());
+        assert_eq!(k.parked_va(qid), Some(0x1000));
+        assert_eq!(k.parked_va(qid + 1), None);
+        /* Another kill of the QID replaces it and hands the older page back to be freed. */
+        assert_eq!(k.park(qid, page(0x2000)).map(|p| p.gpu_va), Some(0x1000));
+        assert_eq!(k.release(qid).map(|p| p.gpu_va), Some(0x2000));
+        assert_eq!(k.parked_va(qid), None);
+        assert!(k.release(qid).is_none());
+        /* A render pair's page is kept under its fragment QID; QIDs out of range never are. */
+        assert!(k.park(qid - 1, page(0x3000)).is_none());
+        assert_eq!(k.parked_va(qid - 1), Some(0x3000));
+        assert!(k.park(MAX_QIDS, page(0x4000)).is_none());
+        assert_eq!(k.parked_va(MAX_QIDS), None);
+    }
+
+    #[test]
+    fn test_old_owner_stamps_never_retire_new_work() {
+        /* A QID's next owner continues from the previous owner's last stamp (`stamp_base`) or,
+         * on a fresh graph, starts at 0 over a zeroed stamp cell. Neither the previous owner's
+         * last stamp nor a zeroed cell may retire the new owner's commands; only their own
+         * stamps do. */
+        for base in [0u64, 157, 0x00ff_fff0] {
+            let slot = kernel::sync::Arc::pin_init(
+                fence::StampSlot::new_with_base(32, base, core::ptr::null_mut()),
+                GFP_KERNEL,
+            )
+            .unwrap();
+            let (_, s1) = slot.push(true).unwrap();
+            let (_, s2) = slot.push(true).unwrap();
+            assert_eq!(s1, base + 1);
+            /* A fresh graph's cell reads 0; a pooled graph's holds its last owner's stamps. */
+            let stale: [u64; 2] = if base == 0 {
+                [0, 0x00ff_ffff]
+            } else {
+                [base, base - 1]
+            };
+            for st in stale {
+                assert_eq!(slot.retire_hardirq(st & 0x00ff_ffff, 1), 0);
+                assert_eq!(slot.in_flight(), 2);
+            }
+            assert_eq!(slot.retire_hardirq(s1 & 0x00ff_ffff, 1), 1);
+            assert_eq!(slot.retire_hardirq(s2 & 0x00ff_ffff, 1), 1);
+            assert_eq!(slot.in_flight(), 0);
+        }
+    }
+
+    #[test]
     fn test_stamp_rollback_before_publish() {
         use kernel::dma_fence::RawDmaFence;
         let slot = kernel::sync::Arc::pin_init(
