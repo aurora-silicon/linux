@@ -206,10 +206,11 @@ fn cross_vm_render_conflict(
     pair: usize,
     mesh_output: bool,
 ) -> bool {
-    !Arc::ptr_eq(&f.job.vm, vm)
-        && (f.computes != 0
-            || (f.renders != 0
-                && (f.render_pair as usize == pair || f.mesh_output || mesh_output)))
+    // linux#5407 experiment: no render beside compute of any VM, the same VM included.
+    f.computes != 0
+        || (!Arc::ptr_eq(&f.job.vm, vm)
+            && f.renders != 0
+            && (f.render_pair as usize == pair || f.mesh_output || mesh_output))
 }
 
 /// Resolved ring-barrier placement for one render pass (legacy, `FRAGMENT_BARRIERS`, or
@@ -1596,12 +1597,12 @@ impl Firmware {
                     || f.initbm
                     || (is_compute && scs_compute_conflict(f, &job.vm, is_rt_compute))
                     || (is_compute && compute_uma_conflict(f, &job.vm, uma_mask))
-                    || (is_render && f.computes != 0 && !Arc::ptr_eq(&f.job.vm, &job.vm))
+                    || (is_render && f.computes != 0)
                     || (is_render
                         && f.renders != 0
                         && (f.mesh_output || is_mesh_render)
                         && !Arc::ptr_eq(&f.job.vm, &job.vm))
-                    || (is_compute && f.renders != 0 && !Arc::ptr_eq(&f.job.vm, &job.vm))
+                    || (is_compute && f.renders != 0)
             })
             || (is_render && !self.render_can_pipeline(job))
     }
@@ -1800,7 +1801,7 @@ impl Firmware {
                 let cross_vm_render = e
                     .flights
                     .iter()
-                    .any(|f| f.renders != 0 && !Arc::ptr_eq(&f.job.vm, &job.vm));
+                    .any(|f| f.renders != 0);
                 let scs = job.resources.compute_scs() || c.is_rt();
                 let uma_mask = job.resources.compute_uma_mask();
                 let scs_conflict = e
