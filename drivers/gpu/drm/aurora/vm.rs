@@ -31,7 +31,7 @@ use crate::fw::{
     CL_R_FS_QSTATE_OFF, CL_R_FS_USER_STAMP_OFF, CL_R_TA_QSTATE_OFF, CL_R_TA_USER_STAMP_OFF,
 };
 use crate::gem::{self, AuroraBo};
-use crate::shim;
+use crate::shim::{self, PinnedPages};
 use crate::target::{target_arena_end, target_arena_start, VaArena};
 use crate::uat::{PgTable, Uat, PTE_GPU_FW_SHARED_RW, PTE_GPU_SHARED_RO, PTE_GPU_SHARED_RW};
 
@@ -50,8 +50,8 @@ const VALID_VM_PROT: u32 = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ
     | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_CACHED;
 
 const COMPUTE_POOL_BYTES: usize = 0x0200_0000; /* 32 MiB */
-const COMPUTE_STATE_BYTES: usize = 0x0002_0000; /* 128 KiB (8192 x 8 B seeds) */
-const COMPUTE_LIST_BYTES: usize = 0x0000_4000; /* 16 KiB (16 x 64 B rows) */
+pub(crate) const COMPUTE_STATE_BYTES: usize = 0x0002_0000; /* 128 KiB (8192 x 8 B seeds) */
+pub(crate) const COMPUTE_LIST_BYTES: usize = 0x0000_4000; /* 16 KiB (16 x 64 B rows) */
 /// UMA freelist seeds: one per 4 KiB of the 32 MiB pool.
 const UMA_SEEDS: usize = COMPUTE_POOL_BYTES / 0x1000;
 const COMPUTE_PREEMPT_BYTES: usize = 0x0000_4000;
@@ -178,23 +178,16 @@ pub(crate) struct ClassicRenderAcquire {
     pub(crate) aux_gva: u64,
 }
 
+/// One pass slot's objects, in pinned pages (`PinnedPages`) except the scenes.
 struct ClassicRenderPassSlot {
-    pre0_bo: ARef<AuroraBo>,
-    pre1_bo: ARef<AuroraBo>,
-    pre2_bo: ARef<AuroraBo>,
-    heap_meta_bo: ARef<AuroraBo>,
-    aux_bo: ARef<AuroraBo>,
-    scene_list_bo: ARef<AuroraBo>,
-    tpc_bo: ARef<AuroraBo>,
-    tilemap_bo: ARef<AuroraBo>,
-    pre0_pages: KVVec<u64>,
-    pre1_pages: KVVec<u64>,
-    pre2_pages: KVVec<u64>,
-    heap_meta_pages: KVVec<u64>,
-    aux_pages: KVVec<u64>,
-    scene_list_pages: KVVec<u64>,
-    tpc_pages: KVVec<u64>,
-    tilemap_pages: KVVec<u64>,
+    pre0: PinnedPages,
+    pre1: PinnedPages,
+    pre2: PinnedPages,
+    heap_meta: PinnedPages,
+    aux: PinnedPages,
+    scene_list: PinnedPages,
+    tpc: PinnedPages,
+    tilemap: PinnedPages,
     scene_user_fw: FwObj,
     scene_fw: FwObj,
     tpc_fw: u64,
@@ -209,14 +202,10 @@ struct ClassicRenderPassSlot {
 
 pub(crate) struct ClassicRenderPool {
     fw: Arc<Firmware>,
-    pb_heap_bo: ARef<AuroraBo>,
-    uma_pool_bo: ARef<AuroraBo>,
-    uma_state_bo: ARef<AuroraBo>,
-    uma_list_bo: ARef<AuroraBo>,
-    pb_heap_pages: KVVec<u64>,
-    uma_pool_pages: KVVec<u64>,
-    uma_state_pages: KVVec<u64>,
-    uma_list_pages: KVVec<u64>,
+    pb_heap: PinnedPages,
+    uma_pool: PinnedPages,
+    uma_state: PinnedPages,
+    uma_list: PinnedPages,
     uma_aux_fw: FwObj,
     uma_desc_fw: FwObj,
     uma_submitted_fw: FwObj,
@@ -390,11 +379,11 @@ pub(crate) struct ClassicComputePool {
 struct VmClassicComputeState {
     /// The pool's pages, counted against the device memory budget as user BOs are.
     _charge: gem::MemReservation,
-    _pool_bo: ARef<AuroraBo>,
-    _pool_state_bo: ARef<AuroraBo>,
-    _page_list_bo: ARef<AuroraBo>,
-    _preempt_bo: ARef<AuroraBo>,
-    _context_store_bo: ARef<AuroraBo>,
+    pool: PinnedPages,
+    pool_state: PinnedPages,
+    page_list: PinnedPages,
+    preempt: PinnedPages,
+    context_store: PinnedPages,
     aux_fw: FwObj,
 }
 
@@ -1646,8 +1635,8 @@ impl Vm {
 
     /// Zero the first `len` bytes of `bo` page by page (no vmap of the whole BO). Fails if the
     /// pages cannot be pinned, so callers never hand unscrubbed pages to another VM.
-    fn zero_internal_bo(bo: &AuroraBo, len: usize) -> Result {
-        shim::gem_zero_range(bo.as_raw(), 0, len)
+    fn zero_internal(mem: &PinnedPages, len: usize) -> Result {
+        mem.zero(0, len)
     }
 
     /// Seed a UMA freelist (8192 x 4 KiB pages of the 32 MiB pool at `pool_gva`) and its page
@@ -1657,13 +1646,17 @@ impl Vm {
     /// g16/slots.rs:208-238). It used to encode both into kvmalloc'd temporaries first: the
     /// 128 KiB one tried a high-order allocation, which wakes kswapd and kcompactd when it fails,
     /// then fell back to vmalloc and vfree, on a VM's first compute.
-    fn seed_uma_tables(state_bo: &AuroraBo, list_bo: &AuroraBo, pool_gva: u64) -> Result {
+    pub(crate) fn seed_uma_tables(
+        state: &PinnedPages,
+        list: &PinnedPages,
+        pool_gva: u64,
+    ) -> Result {
         const CHUNK: usize = 0x1000;
         let mut chunk: KVec<u8> = KVec::with_capacity(CHUNK, GFP_KERNEL)?;
         chunk.resize(CHUNK, 0, GFP_KERNEL)?;
-        for (bo, bytes, list) in [
-            (state_bo, COMPUTE_STATE_BYTES, false),
-            (list_bo, COMPUTE_LIST_BYTES, true),
+        for (mem, bytes, is_list) in [
+            (state, COMPUTE_STATE_BYTES, false),
+            (list, COMPUTE_LIST_BYTES, true),
         ] {
             let mut at = 0usize;
             while at < bytes {
@@ -1672,10 +1665,10 @@ impl Vm {
                     put_u64(
                         &mut chunk,
                         i * 8,
-                        classic_uma_seed_qword(list, at / 8 + i, pool_gva),
+                        classic_uma_seed_qword(is_list, at / 8 + i, pool_gva),
                     );
                 }
-                shim::gem_write_range(bo.as_raw(), at, &chunk[..n])?;
+                mem.write(at, &chunk[..n])?;
                 at += n;
             }
         }
@@ -1728,7 +1721,7 @@ impl Vm {
     /// Runs when the pool is created and, with the pair drained and idle for
     /// `CLASSIC_REINIT_IDLE`, before it is mapped into another VM.
     fn init_classic_render_allocators(rp: &ClassicRenderPool) -> Result {
-        Self::seed_uma_tables(&rp.uma_state_bo, &rp.uma_list_bo, R_POOL_GVA)?;
+        Self::seed_uma_tables(&rp.uma_state, &rp.uma_list, R_POOL_GVA)?;
         Self::seed_pb_page_list(&rp.pb_pages_fw);
         // SAFETY: `pb_blocks_fw` is a 0x8000-byte and every other object a 16 KiB coherent DMA
         // allocation; the pair is idle and only its holder writes it: the leasing VM under its
@@ -1886,45 +1879,16 @@ impl Vm {
                 reg.topo.memory_limit,
             )
         })?;
-        let pool_bo = gem::create_internal_bo(ddev, COMPUTE_POOL_BYTES, false)?;
-        let pool_state_bo = gem::create_internal_bo(ddev, COMPUTE_STATE_BYTES, false)?;
-        let page_list_bo = gem::create_internal_bo(ddev, COMPUTE_LIST_BYTES, false)?;
-        let preempt_bo = gem::create_internal_bo(ddev, COMPUTE_PREEMPT_BYTES, false)?;
-        let context_store_bo = gem::create_internal_bo(ddev, COMPUTE_CTX_STORE_BYTES, false)?;
+        let dev = bound_dev.as_raw();
+        let pool = PinnedPages::new(dev, COMPUTE_POOL_BYTES)?;
+        let pool_state = PinnedPages::new(dev, COMPUTE_STATE_BYTES)?;
+        let page_list = PinnedPages::new(dev, COMPUTE_LIST_BYTES)?;
+        let preempt = PinnedPages::new(dev, COMPUTE_PREEMPT_BYTES)?;
+        let context_store = PinnedPages::new(dev, COMPUTE_CTX_STORE_BYTES)?;
 
         /* Seed this VM's private pool_state (8192 x 4 KiB freelist entries) & page_list (16 x 2 MiB rows) */
-        Self::seed_uma_tables(&pool_state_bo, &page_list_bo, C_POOL_GVA)?;
+        Self::seed_uma_tables(&pool_state, &page_list, C_POOL_GVA)?;
 
-        let pool_pages =
-            gem::bo_dma_pages(&pool_bo, bound_dev, 0, COMPUTE_POOL_BYTES as u64, false)?;
-        let state_pages = gem::bo_dma_pages(
-            &pool_state_bo,
-            bound_dev,
-            0,
-            COMPUTE_STATE_BYTES as u64,
-            false,
-        )?;
-        let list_pages = gem::bo_dma_pages(
-            &page_list_bo,
-            bound_dev,
-            0,
-            COMPUTE_LIST_BYTES as u64,
-            false,
-        )?;
-        let preempt_pages = gem::bo_dma_pages(
-            &preempt_bo,
-            bound_dev,
-            0,
-            COMPUTE_PREEMPT_BYTES as u64,
-            false,
-        )?;
-        let ctx_pages = gem::bo_dma_pages(
-            &context_store_bo,
-            bound_dev,
-            0,
-            COMPUTE_CTX_STORE_BYTES as u64,
-            false,
-        )?;
         let aux_fw = fw.alloc_fw_obj_nosync(COMPUTE_AUX_BYTES, true)?;
         fw.sync_and_tlbi_fw();
         aux_fw.clean_all();
@@ -1934,11 +1898,11 @@ impl Vm {
         let state = KBox::new(
             VmClassicComputeState {
                 _charge: charge,
-                _pool_bo: pool_bo,
-                _pool_state_bo: pool_state_bo,
-                _page_list_bo: page_list_bo,
-                _preempt_bo: preempt_bo,
-                _context_store_bo: context_store_bo,
+                pool,
+                pool_state,
+                page_list,
+                preempt,
+                context_store,
                 aux_fw,
             },
             GFP_KERNEL,
@@ -1948,11 +1912,11 @@ impl Vm {
             let mut g = self.inner.lock();
             /* In `CLASSIC_COMPUTE_CLIENT_RANGES` order, which teardown unmaps. */
             for (&range, pages) in CLASSIC_COMPUTE_CLIENT_RANGES.iter().zip([
-                pool_pages.as_slice(),
-                state_pages.as_slice(),
-                list_pages.as_slice(),
-                preempt_pages.as_slice(),
-                ctx_pages.as_slice(),
+                state.pool.pages(),
+                state.pool_state.pages(),
+                state.page_list.pages(),
+                state.preempt.pages(),
+                state.context_store.pages(),
                 state.aux_fw.pages.as_slice(),
             ]) {
                 Self::map_within(&mut g.pt, range, range.0, pages)?;
@@ -2230,10 +2194,10 @@ impl Vm {
             /* Every object lies inside a range of `CLASSIC_RENDER_CLIENT_RANGES`, which
              * teardown unmaps: the six pool ranges in order, then one span per pass slot. */
             for (&range, pages) in CLASSIC_RENDER_CLIENT_RANGES.iter().zip([
-                rp.pb_heap_pages.as_slice(),
-                rp.uma_pool_pages.as_slice(),
-                rp.uma_state_pages.as_slice(),
-                rp.uma_list_pages.as_slice(),
+                rp.pb_heap.pages(),
+                rp.uma_pool.pages(),
+                rp.uma_state.pages(),
+                rp.uma_list.pages(),
                 rp.uma_aux_fw.pages.as_slice(),
                 rp.pb_pages_fw.pages.as_slice(),
             ]) {
@@ -2245,14 +2209,14 @@ impl Vm {
                 .zip(CLASSIC_RENDER_CLIENT_RANGES[6..].iter())
             {
                 for (base_va, pages) in [
-                    (sl.pre_gva[0], sl.pre0_pages.as_slice()),
-                    (sl.pre_gva[1], sl.pre1_pages.as_slice()),
-                    (sl.pre_gva[2], sl.pre2_pages.as_slice()),
-                    (sl.heap_gva, sl.heap_meta_pages.as_slice()),
-                    (sl.aux_gva, sl.aux_pages.as_slice()),
-                    (sl.scene_list_gva, sl.scene_list_pages.as_slice()),
-                    (sl.tpc_gva, sl.tpc_pages.as_slice()),
-                    (sl.tilemap_gva, sl.tilemap_pages.as_slice()),
+                    (sl.pre_gva[0], sl.pre0.pages()),
+                    (sl.pre_gva[1], sl.pre1.pages()),
+                    (sl.pre_gva[2], sl.pre2.pages()),
+                    (sl.heap_gva, sl.heap_meta.pages()),
+                    (sl.aux_gva, sl.aux.pages()),
+                    (sl.scene_list_gva, sl.scene_list.pages()),
+                    (sl.tpc_gva, sl.tpc.range(0, CLASSIC_TPC_BYTES)?),
+                    (sl.tilemap_gva, sl.tilemap.range(0, CLASSIC_TILEMAP_BYTES)?),
                     (sl.scene_user_gva, sl.scene_user_fw.pages.as_slice()),
                 ] {
                     Self::map_within(&mut g.pt, span, base_va, pages)?;
@@ -2406,21 +2370,21 @@ impl Vm {
         /* Sampled first: a recovery while this runs leaves its generation to zero again. */
         let rgen = rp.fw.reset_generation();
         if full_handover {
-            Self::zero_internal_bo(&rp.pb_heap_bo, PB_HEAP_BYTES)?;
-            Self::zero_internal_bo(&rp.uma_pool_bo, COMPUTE_POOL_BYTES)?;
+            Self::zero_internal(&rp.pb_heap, PB_HEAP_BYTES)?;
+            Self::zero_internal(&rp.uma_pool, COMPUTE_POOL_BYTES)?;
             Self::init_classic_render_allocators(rp)?;
             for sl in rp.slots.iter() {
-                Self::zero_internal_bo(&sl.pre0_bo, CLASSIC_PASS_SLOT_BOS[0])?;
-                Self::zero_internal_bo(&sl.pre1_bo, CLASSIC_PASS_SLOT_BOS[1])?;
-                Self::zero_internal_bo(&sl.pre2_bo, CLASSIC_PASS_SLOT_BOS[2])?;
-                Self::zero_internal_bo(&sl.heap_meta_bo, CLASSIC_PASS_SLOT_BOS[3])?;
-                Self::zero_internal_bo(&sl.aux_bo, CLASSIC_PASS_SLOT_BOS[4])?;
-                Self::zero_internal_bo(&sl.scene_list_bo, CLASSIC_PASS_SLOT_BOS[5])?;
-                Self::zero_internal_bo(&sl.tilemap_bo, CLASSIC_TILEMAP_BYTES)?;
+                Self::zero_internal(&sl.pre0, CLASSIC_PASS_SLOT_BOS[0])?;
+                Self::zero_internal(&sl.pre1, CLASSIC_PASS_SLOT_BOS[1])?;
+                Self::zero_internal(&sl.pre2, CLASSIC_PASS_SLOT_BOS[2])?;
+                Self::zero_internal(&sl.heap_meta, CLASSIC_PASS_SLOT_BOS[3])?;
+                Self::zero_internal(&sl.aux, CLASSIC_PASS_SLOT_BOS[4])?;
+                Self::zero_internal(&sl.scene_list, CLASSIC_PASS_SLOT_BOS[5])?;
+                Self::zero_internal(&sl.tilemap, CLASSIC_TILEMAP_BYTES)?;
             }
         }
         for sl in rp.slots.iter() {
-            Self::zero_internal_bo(&sl.tpc_bo, CLASSIC_TPC_BYTES)?;
+            Self::zero_internal(&sl.tpc, CLASSIC_TPC_BYTES)?;
             // SAFETY: `scene_user_fw` (0x10000) and `scene_fw` (0x4000) are valid DMA pages.
             unsafe {
                 core::ptr::write_bytes(sl.scene_user_fw.cpu, 0, 0x10000);
@@ -2542,24 +2506,11 @@ impl Vm {
             )
         })?;
 
-        let pb_heap_bo = gem::create_internal_bo(ddev, PB_HEAP_BYTES, false)?;
-        let uma_pool_bo = gem::create_internal_bo(ddev, COMPUTE_POOL_BYTES, false)?;
-        let uma_state_bo = gem::create_internal_bo(ddev, COMPUTE_STATE_BYTES, false)?;
-        let uma_list_bo = gem::create_internal_bo(ddev, COMPUTE_LIST_BYTES, false)?;
-
-        let pb_heap_pages =
-            gem::bo_dma_pages(&pb_heap_bo, bound_dev, 0, PB_HEAP_BYTES as u64, false)?;
-        let uma_pool_pages =
-            gem::bo_dma_pages(&uma_pool_bo, bound_dev, 0, COMPUTE_POOL_BYTES as u64, false)?;
-        let uma_state_pages = gem::bo_dma_pages(
-            &uma_state_bo,
-            bound_dev,
-            0,
-            COMPUTE_STATE_BYTES as u64,
-            false,
-        )?;
-        let uma_list_pages =
-            gem::bo_dma_pages(&uma_list_bo, bound_dev, 0, COMPUTE_LIST_BYTES as u64, false)?;
+        let dev = bound_dev.as_raw();
+        let pb_heap = PinnedPages::new(dev, PB_HEAP_BYTES)?;
+        let uma_pool = PinnedPages::new(dev, COMPUTE_POOL_BYTES)?;
+        let uma_state = PinnedPages::new(dev, COMPUTE_STATE_BYTES)?;
+        let uma_list = PinnedPages::new(dev, COMPUTE_LIST_BYTES)?;
 
         let uma_aux_fw = fw.alloc_fw_obj_nosync(PAGE_SIZE, true)?;
         let uma_desc_fw = fw.alloc_fw_obj_nosync(PAGE_SIZE, false)?;
@@ -2583,72 +2534,20 @@ impl Vm {
             let tpc_gva = base + 0x080000;
             let tilemap_gva = base + 0x280000;
 
-            let pre0_bo = gem::create_internal_bo(ddev, CLASSIC_PASS_SLOT_BOS[0], false)?;
-            let pre1_bo = gem::create_internal_bo(ddev, CLASSIC_PASS_SLOT_BOS[1], false)?;
-            let pre2_bo = gem::create_internal_bo(ddev, CLASSIC_PASS_SLOT_BOS[2], false)?;
-            let heap_meta_bo = gem::create_internal_bo(ddev, CLASSIC_PASS_SLOT_BOS[3], false)?;
-            let aux_bo = gem::create_internal_bo(ddev, CLASSIC_PASS_SLOT_BOS[4], false)?;
-            let scene_list_bo = gem::create_internal_bo(ddev, CLASSIC_PASS_SLOT_BOS[5], false)?;
-            let tpc_bo = gem::create_internal_bo(ddev, CLASSIC_PASS_SLOT_BOS[6], false)?;
-            let tilemap_bo = gem::create_internal_bo(ddev, CLASSIC_PASS_SLOT_BOS[7], false)?;
-
-            let pre0_pages = gem::bo_dma_pages(
-                &pre0_bo,
-                bound_dev,
-                0,
-                CLASSIC_PASS_SLOT_BOS[0] as u64,
-                false,
-            )?;
-            let pre1_pages = gem::bo_dma_pages(
-                &pre1_bo,
-                bound_dev,
-                0,
-                CLASSIC_PASS_SLOT_BOS[1] as u64,
-                false,
-            )?;
-            let pre2_pages = gem::bo_dma_pages(
-                &pre2_bo,
-                bound_dev,
-                0,
-                CLASSIC_PASS_SLOT_BOS[2] as u64,
-                false,
-            )?;
-            let heap_meta_pages = gem::bo_dma_pages(
-                &heap_meta_bo,
-                bound_dev,
-                0,
-                CLASSIC_PASS_SLOT_BOS[3] as u64,
-                false,
-            )?;
-            let aux_pages = gem::bo_dma_pages(
-                &aux_bo,
-                bound_dev,
-                0,
-                CLASSIC_PASS_SLOT_BOS[4] as u64,
-                false,
-            )?;
-            let scene_list_pages = gem::bo_dma_pages(
-                &scene_list_bo,
-                bound_dev,
-                0,
-                CLASSIC_PASS_SLOT_BOS[5] as u64,
-                false,
-            )?;
-            let tpc_pages =
-                gem::bo_dma_pages(&tpc_bo, bound_dev, 0, CLASSIC_TPC_BYTES as u64, false)?;
-            let tilemap_pages = gem::bo_dma_pages(
-                &tilemap_bo,
-                bound_dev,
-                0,
-                CLASSIC_TILEMAP_BYTES as u64,
-                false,
-            )?;
+            let pre0 = PinnedPages::new(dev, CLASSIC_PASS_SLOT_BOS[0])?;
+            let pre1 = PinnedPages::new(dev, CLASSIC_PASS_SLOT_BOS[1])?;
+            let pre2 = PinnedPages::new(dev, CLASSIC_PASS_SLOT_BOS[2])?;
+            let heap_meta = PinnedPages::new(dev, CLASSIC_PASS_SLOT_BOS[3])?;
+            let aux = PinnedPages::new(dev, CLASSIC_PASS_SLOT_BOS[4])?;
+            let scene_list = PinnedPages::new(dev, CLASSIC_PASS_SLOT_BOS[5])?;
+            let tpc = PinnedPages::new(dev, CLASSIC_PASS_SLOT_BOS[6])?;
+            let tilemap = PinnedPages::new(dev, CLASSIC_PASS_SLOT_BOS[7])?;
 
             /* G15S reads `tpc_gva` from TTB0; only G16G needs a TTB1 firmware TPC alias. */
             let tpc_fw = if is_g15_abi {
                 0
             } else {
-                fw.map_fw_pages(&tpc_pages, true)?
+                fw.map_fw_pages(tpc.range(0, CLASSIC_TPC_BYTES)?, true)?
             };
             let scene_user_fw = fw.alloc_fw_obj_nosync(0x10000, true)?;
             let scene_fw = fw.alloc_fw_obj_nosync(0x4000, true)?;
@@ -2657,22 +2556,14 @@ impl Vm {
 
             slots.push(
                 ClassicRenderPassSlot {
-                    pre0_bo,
-                    pre1_bo,
-                    pre2_bo,
-                    heap_meta_bo,
-                    aux_bo,
-                    scene_list_bo,
-                    tpc_bo,
-                    tilemap_bo,
-                    pre0_pages,
-                    pre1_pages,
-                    pre2_pages,
-                    heap_meta_pages,
-                    aux_pages,
-                    scene_list_pages,
-                    tpc_pages,
-                    tilemap_pages,
+                    pre0,
+                    pre1,
+                    pre2,
+                    heap_meta,
+                    aux,
+                    scene_list,
+                    tpc,
+                    tilemap,
                     scene_user_fw,
                     scene_fw,
                     tpc_fw,
@@ -2693,14 +2584,10 @@ impl Vm {
         let pool = KBox::new(
             ClassicRenderPool {
                 fw: fw.clone(),
-                pb_heap_bo,
-                uma_pool_bo,
-                uma_state_bo,
-                uma_list_bo,
-                pb_heap_pages,
-                uma_pool_pages,
-                uma_state_pages,
-                uma_list_pages,
+                pb_heap,
+                uma_pool,
+                uma_state,
+                uma_list,
                 uma_aux_fw,
                 uma_desc_fw,
                 uma_submitted_fw,

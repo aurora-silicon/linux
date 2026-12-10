@@ -191,8 +191,6 @@ int aurora_shim_sgt_iter_pages(struct sg_table *sgt, u64 *phys_out,
 			       size_t max_pages);
 void aurora_shim_gem_set_ro_mmap(struct drm_gem_object *obj);
 int aurora_shim_vma_allow(struct drm_gem_object *obj, struct drm_file *file);
-int aurora_shim_gem_write_range(struct drm_gem_object *obj, size_t off,
-				const void *src, size_t len);
 void aurora_shim_vma_revoke(struct drm_gem_object *obj, struct drm_file *file);
 void aurora_shim_warn_render_target(struct device *dev, int err, u32 width,
 				    u32 height, u32 layers, u32 samples,
@@ -259,34 +257,6 @@ static void aurora_shim_pages_write(struct page **pages, size_t off,
 #ifdef CONFIG_ARM64
 	asm volatile("dsb sy" : : : "memory");
 #endif
-}
-
-/*
- * Copy @len bytes from @src (or zeros when @src is NULL) to @off in a shmem GEM
- * object one page at a time and clean them to the point of coherency, for the
- * GPU. Unlike a vmap of the whole object, this needs no large kernel mapping,
- * which can fail under memory pressure for the tens of MiB the driver scrubs
- * when pooled state changes owner. The pages are pinned for the device SG
- * table, which the driver keeps for the object's lifetime anyway.
- */
-int aurora_shim_gem_write_range(struct drm_gem_object *obj, size_t off,
-				const void *src, size_t len)
-{
-	struct drm_gem_shmem_object *shmem = to_drm_gem_shmem_obj(obj);
-	struct sg_table *sgt;
-	size_t end;
-
-	if (!len)
-		return 0;
-	if (check_add_overflow(off, len, &end) || end > obj->size)
-		return -EINVAL;
-	sgt = drm_gem_shmem_get_pages_sgt(shmem);
-	if (IS_ERR(sgt))
-		return PTR_ERR(sgt);
-	if (!shmem->pages)
-		return -EINVAL;
-	aurora_shim_pages_write(shmem->pages, off, src, len);
-	return 0;
 }
 
 int aurora_shim_vma_allow(struct drm_gem_object *obj, struct drm_file *file)
@@ -791,7 +761,11 @@ int aurora_shim_mem_finish(void *handle, u64 *pages_out, size_t max_pages,
 	return 0;
 }
 
-/* aurora_shim_gem_write_range() for a complete object of aurora_shim_mem_new(). */
+/*
+ * Copy @len bytes from @src (or zeros when @src is NULL) to @off in a complete
+ * object of aurora_shim_mem_new(), page by page, cleaned to the point of
+ * coherency for the GPU: no kernel mapping of the whole object is needed.
+ */
 int aurora_shim_mem_write(void *handle, size_t off, const void *src,
 			  size_t len)
 {

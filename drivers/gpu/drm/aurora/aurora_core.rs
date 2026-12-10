@@ -5491,6 +5491,34 @@ mod tests {
         }
     }
 
+    /// Classic: a UMA pool's freelist and page list are seeded into pinned pages, as the SKSM
+    /// pools' tables are, with the words `classic_uma_seed_qword` gives: one seed per 4 KiB page
+    /// of the pool, then zeroes; one row per 2 MiB, 64 bytes apart.
+    #[test]
+    fn test_classic_uma_seed_pinned() {
+        use vm::{classic_uma_seed_qword as q, COMPUTE_LIST_BYTES, COMPUTE_STATE_BYTES};
+        const GVA: u64 = 0x70_0400_0000;
+        let state = ok!(shim::PinnedPages::new_mapped(
+            core::ptr::null_mut(),
+            COMPUTE_STATE_BYTES
+        ));
+        let list = ok!(shim::PinnedPages::new_mapped(
+            core::ptr::null_mut(),
+            COMPUTE_LIST_BYTES
+        ));
+        assert!(vm::Vm::seed_uma_tables(&state, &list, GVA).is_ok());
+        let (sp, lp) = (ok!(state.cpu()), ok!(list.cpu()));
+        // SAFETY: both objects are mapped whole at `sp` and `lp` while they live.
+        let qword =
+            |p: *mut u8, i: usize| unsafe { core::ptr::read_volatile(p.add(i * 8).cast::<u64>()) };
+        for i in [0usize, 1, 8191, 8192, COMPUTE_STATE_BYTES / 8 - 1] {
+            assert_eq!(qword(sp, i), q(false, i, GVA));
+        }
+        for i in [0usize, 1, 8, 15 * 8, 16 * 8, COMPUTE_LIST_BYTES / 8 - 1] {
+            assert_eq!(qword(lp, i), q(true, i, GVA));
+        }
+    }
+
     /// The backlog worker builds a queue's graphs without holding its lock: a second KICK during
     /// a build takes the lock at once, as stock's submit never waits for its publication worker
     /// (g17/runtime.rs:4838-4896). What was built is put in place under the lock, or handed back

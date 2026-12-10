@@ -282,12 +282,6 @@ extern "C" {
         obj: *mut bindings::drm_gem_object,
         file: *mut bindings::drm_file,
     ) -> c_int;
-    fn aurora_shim_gem_write_range(
-        obj: *mut bindings::drm_gem_object,
-        off: usize,
-        src: *const c_void,
-        len: usize,
-    ) -> c_int;
     fn aurora_shim_vma_revoke(obj: *mut bindings::drm_gem_object, file: *mut bindings::drm_file);
     fn aurora_shim_warn_render_target(
         dev: *mut bindings::device,
@@ -1691,23 +1685,6 @@ pub(crate) fn mem_unmap(cpu: *mut u8, is_wb: bool) {
 pub(crate) fn gem_set_ro_mmap(obj: *mut bindings::drm_gem_object) {
     // SAFETY: `obj` is a freshly constructed shmem GEM object before exposure to userspace.
     unsafe { aurora_shim_gem_set_ro_mmap(obj) };
-}
-
-/// Zero `[off, off + len)` of a shmem GEM object page by page (no whole-object vmap) and clean
-/// it for the GPU. `EINVAL` if the range is out of bounds.
-pub(crate) fn gem_zero_range(obj: *mut bindings::drm_gem_object, off: usize, len: usize) -> Result {
-    // SAFETY: `obj` is a live shmem GEM object; a null source means zero-fill.
-    to_result(unsafe { aurora_shim_gem_write_range(obj, off, core::ptr::null(), len) })
-}
-
-/// Copy `src` to byte `off` of a shmem GEM object page by page and clean it for the GPU.
-pub(crate) fn gem_write_range(
-    obj: *mut bindings::drm_gem_object,
-    off: usize,
-    src: &[u8],
-) -> Result {
-    // SAFETY: `obj` is a live shmem GEM object and `src` is valid for `src.len()` bytes.
-    to_result(unsafe { aurora_shim_gem_write_range(obj, off, src.as_ptr().cast(), src.len()) })
 }
 
 #[inline]
