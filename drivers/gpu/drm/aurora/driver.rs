@@ -137,6 +137,93 @@ kernel::of_device_table!(
     ]
 );
 
+/// A PMGR2 PSD service's state (power state in bits 2:0), request and acknowledge words (stock
+/// `T8152_PSD_*`, g18/regs.rs:285-293).
+const PSD_STATE: usize = 0x80;
+const PSD_REQUEST: usize = 0x90;
+const PSD_ACK: usize = 0xbc;
+/// The state a cold service idles in.
+const PSD_IDLE: u32 = 6;
+
+/// The T8152 GPU's PSD services in their native power-on order, sgx (3), gfx1-asc (82) and
+/// gfx-asc (81), each with the active state it is brought to (stock `ensure_psd_powered` and
+/// `T8152PsdService`, g18/boot/mod.rs:1990-2040, g18/regs.rs:297-339).
+const PSD_POWER_ON: [(&CStr, u32, u32); 3] = [
+    (c"psd-sgx", 3, 0),
+    (c"psd-gfx1-asc", 82, 2),
+    (c"psd-gfx-asc", 81, 2),
+];
+
+/// Power on the GPU's PSD services still in cold idle, in native order, as stock does at probe:
+/// services already active are left alone, and one in neither state refuses the GPU before any
+/// write. Each request is complete when its ACK is set; STATE is read only then, since reading it
+/// clears ACK, and must be the requested state (stock `wait_psd_state`, g18/boot/mod.rs:1876-1900).
+fn power_on_psd(pdev: *mut bindings::platform_device, dev: &kernel::device::Device) -> Result {
+    let mut blocks = KVec::with_capacity(PSD_POWER_ON.len(), GFP_KERNEL)?;
+    for (name, _, _) in PSD_POWER_ON {
+        let block = IoRegion::ioremap(pdev, -1, Some(name)).ok_or(ENODEV)?;
+        if block.size < (PSD_ACK + 4) as u64 {
+            return Err(EINVAL);
+        }
+        blocks.push(block, GFP_KERNEL)?;
+    }
+    let mut states = [0u32; 3];
+    for ((block, (_, service, active)), state) in
+        blocks.iter().zip(PSD_POWER_ON).zip(states.iter_mut())
+    {
+        let ack = block.read32(PSD_ACK);
+        *state = block.read32(PSD_STATE) & 0x7;
+        if *state != active && *state != PSD_IDLE {
+            dev_err!(
+                dev,
+                "Aurora GPU: PSD service {} is neither active nor idle (state {}, ack {:#x})\n",
+                service,
+                *state,
+                ack
+            );
+            return Err(EBUSY);
+        }
+    }
+    for ((block, (_, service, active)), state) in blocks.iter().zip(PSD_POWER_ON).zip(states) {
+        if state == active {
+            continue;
+        }
+        block.write32(PSD_REQUEST, active);
+        let mut acked = None;
+        for _ in 0..1000 {
+            if block.read32(PSD_ACK) & 1 != 0 {
+                acked = Some(block.read32(PSD_STATE) & 0x7);
+                break;
+            }
+            kernel::time::delay::fsleep(kernel::time::Delta::from_millis(1));
+        }
+        match acked {
+            Some(reached) if reached == active => {
+                dev_info!(dev, "Aurora GPU: PSD service {} powered on\n", service);
+            }
+            Some(reached) => {
+                dev_err!(
+                    dev,
+                    "Aurora GPU: PSD service {} acknowledged state {}, not {}\n",
+                    service,
+                    reached,
+                    active
+                );
+                return Err(EIO);
+            }
+            None => {
+                dev_err!(
+                    dev,
+                    "Aurora GPU: PSD service {} did not acknowledge\n",
+                    service
+                );
+                return Err(ETIMEDOUT);
+            }
+        }
+    }
+    Ok(())
+}
+
 impl platform::Driver for AuroraPlatformDriver {
     type IdInfo = u32;
     type Data<'bound> = AuroraPlatformData<'bound>;
@@ -229,6 +316,12 @@ impl platform::Driver for AuroraPlatformDriver {
             let mask = DmaMask::new::<42>();
             // SAFETY: DMA mask setup during probe before any DMA allocations.
             unsafe { pdev.dma_set_mask_and_coherent(mask) }?;
+
+            /* A GPU on PSD services cold-boots with them idle, where an SGX read can raise an
+             * SError: power them on before the ID registers are read. */
+            if spec.has_flag(crate::chip::CHIP_F_PSD_POWER) {
+                power_on_psd(raw_pdev, dev)?;
+            }
 
             /* Stage 2: Map MMIO (honoring IORESOURCE_MEM_NONPOSTED + asc 0x4000 clamp) */
             let asc = IoRegion::ioremap(raw_pdev, 0, Some(c"asc")).ok_or(ENODEV)?;

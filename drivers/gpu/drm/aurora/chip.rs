@@ -64,6 +64,11 @@ pub(crate) const CHIP_F_M5_COMPUTE_RESOURCES: u32 = 1 << 8;
 /// keeps the GPU powered instead, without that byte (g16/hw.rs:497-517).
 pub(crate) const CHIP_F_IDLE_POWER_OFF: u32 = 1 << 9;
 
+/// The GPU is powered by PMGR2 PSD services the driver requests, not by a power domain: the
+/// T8152's sgx, gfx1-asc and gfx-asc, whose blocks the GPU node lists as `psd-*` (stock
+/// `ensure_psd_powered`, g18/boot/mod.rs:1990-2040).
+pub(crate) const CHIP_F_PSD_POWER: u32 = 1 << 10;
+
 /// Where the Classic 27.2 firmware that powers the GPU off while idle records on the PPL handoff
 /// page whether it is powered, under the handoff lock (stock g16/hw.rs:1155-1159).
 pub(crate) const CLASSIC_HANDOFF_POWERED: usize = 0x648;
@@ -1962,7 +1967,8 @@ pub(crate) static CHIPS: [ChipSpec; 9] = [
             | CHIP_F_CLEAN_TABLES
             | CHIP_F_M5_FW_PREP
             | CHIP_F_SKSM_AWAIT_ACK
-            | CHIP_F_M5_COMPUTE_RESOURCES,
+            | CHIP_F_M5_COMPUTE_RESOURCES
+            | CHIP_F_PSD_POWER,
         5,
         62,
         SPARSE_RO_OFFSET_G17,
