@@ -201,6 +201,7 @@ int dcp_fabric_pm_register(void);
 void dcp_fabric_pm_unregister(void);
 bool dcp_hold_resume_event(struct platform_device *pdev);
 bool dcp_s2r_firmware_stopped(struct platform_device *pdev);
+void dcp_dark_finish(struct platform_device *pdev);
 int dcp_t6041_s2r_all(bool start);
 bool dcp_ext_relinks(struct apple_dcp *dcp);
 void dcp_t6041_hib_restore(void);
