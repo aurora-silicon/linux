@@ -174,6 +174,10 @@ that must fail.
   table, ring states, register map, status block and device control ring, and
   that the main configuration, region C and status block hold macOS's object.
 
+- `gpu-g14-queues-check.py`: the queue numbers, ring places, timeout record, per-command
+  record, FwUtil tunables and auxiliary operating-point table shape of the M1/M2 27.2 driver
+  against `drivers/gpu/drm/asahi/gpu-g14-queues.json` (the macOS 27.2 driver and firmware).
+
 - `gpu-image-check.py`: `drivers/gpu/drm/asahi/gpu-fw-images.json` (per
   firmware build, GPU image, role and silicon revision member, the loaded
   segments of the firmware image: offset from the first segment and size,
