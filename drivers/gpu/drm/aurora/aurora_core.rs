@@ -1930,6 +1930,32 @@ mod tests {
         for m in queue::SKSM_RENDER_MAPS.iter() {
             assert!(m.perm(true) != queue::ClientPerm::FwRw);
         }
+        /* No client VM can write a kick ring or a descriptor: stock gives clients read-only views
+         * of them (g17/kick.rs:505-508, g17/queue/compute.rs:452-456,
+         * g17/queue/render/memory.rs:72-90). */
+        for is_m5 in [false, true] {
+            for m in queue::SKSM_COMPUTE_MAPS.iter() {
+                if matches!(
+                    m.obj,
+                    queue::CompObj::KickRing | queue::CompObj::Descriptors
+                ) {
+                    assert!(matches!(
+                        m.perm(is_m5),
+                        queue::ClientPerm::Ro | queue::ClientPerm::None
+                    ));
+                }
+            }
+            for m in queue::SKSM_RENDER_MAPS.iter() {
+                if matches!(
+                    m.obj,
+                    queue::RendObj::TaKickRing
+                        | queue::RendObj::FsKickRing
+                        | queue::RendObj::Descriptors
+                ) {
+                    assert_eq!(m.perm(is_m5), queue::ClientPerm::Ro);
+                }
+            }
+        }
 
         /* One Classic render pair's pool is what J773g measured pinned per pair (124,688 kB). */
         assert_eq!(vm::CLASSIC_RENDER_POOL_BYTES, 124_688 * 1024);

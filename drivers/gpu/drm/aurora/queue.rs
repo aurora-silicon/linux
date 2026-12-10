@@ -593,11 +593,11 @@ pub(crate) enum CompObj {
 /// drift. The USC pool is the bulk; the kick ring, descriptors and queue state pages stay with the
 /// QID (`SksmComputeGraph`).
 pub(crate) const SKSM_COMPUTE_MAPS: [GraphMap<CompObj>; 6] = [
-    GraphMap::retained(CompObj::KickRing, ClientPerm::None, ClientPerm::FwRw, false),
+    GraphMap::retained(CompObj::KickRing, ClientPerm::None, ClientPerm::Ro, false),
     GraphMap::retained(
         CompObj::Descriptors,
         ClientPerm::None,
-        ClientPerm::FwRw,
+        ClientPerm::Ro,
         false,
     ),
     GraphMap::retained(CompObj::Preempt, ClientPerm::Rw, ClientPerm::FwRw, false),
@@ -724,14 +724,9 @@ pub(crate) enum RendObj {
 /// pool are the bulk; the kick rings, descriptors and the PB graph's page list and metrics stay
 /// with the pair (`SksmRenderGraph`).
 pub(crate) const SKSM_RENDER_MAPS: [GraphMap<RendObj>; 12] = [
-    GraphMap::retained(RendObj::TaKickRing, ClientPerm::Ro, ClientPerm::FwRw, false),
-    GraphMap::retained(RendObj::FsKickRing, ClientPerm::Ro, ClientPerm::FwRw, false),
-    GraphMap::retained(
-        RendObj::Descriptors,
-        ClientPerm::Ro,
-        ClientPerm::FwRw,
-        false,
-    ),
+    GraphMap::retained(RendObj::TaKickRing, ClientPerm::Ro, ClientPerm::Ro, false),
+    GraphMap::retained(RendObj::FsKickRing, ClientPerm::Ro, ClientPerm::Ro, false),
+    GraphMap::retained(RendObj::Descriptors, ClientPerm::Ro, ClientPerm::Ro, false),
     GraphMap::bulk(RendObj::State, ClientPerm::Rw, ClientPerm::Rw, false),
     GraphMap::retained(RendObj::PbPageList, ClientPerm::Rw, ClientPerm::Rw, true),
     GraphMap::retained(RendObj::Metrics, ClientPerm::Rw, ClientPerm::Rw, false),
