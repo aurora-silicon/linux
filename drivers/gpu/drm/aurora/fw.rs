@@ -4931,64 +4931,117 @@ impl Firmware {
         }
     }
 
-    /// Hold (`hold=true`) or release (`hold=false`) G17P core power via Primary DevCtl
-    /// `IdlePowerOff(0/1)` + `RegionC::POWER_ASSERT_TALLY` (`+0x0e51` G17P / `+0x1c99` M5),
-    /// through the checked poster: a full ring is never overwritten (`sksm_devctl_post`). The
-    /// hold waits for firmware to consume it and for the cores to read on, and a release waits
-    /// out a full ring as other task-context posts do. Outside the kick gate only.
-    pub(crate) fn sksm_devctl_power_hold(&self, hold: bool) -> Result {
+    /// Post `IdlePowerOff(allow)` (`allow == false` keeps the G17P cores powered and powers them
+    /// up now) on the primary DevCtl ring through the checked poster, counting it in
+    /// `RegionC::POWER_ASSERT_TALLY` (`+0x0e51` G17P / `+0x1c99` M5). A full ring is never
+    /// overwritten: EAGAIN, as stock `publish_control` (g17/channel.rs:384-395), or with `wait`
+    /// waited out as other task-context posts are (`sksm_devctl_post_waiting`). Returns the
+    /// producer the record takes the ring to.
+    fn sksm_post_idle_power(&self, allow: bool, wait: bool) -> Result<u32> {
         let fill = |r: &mut [u8]| {
-            /* `IdlePowerOff(0)` holds the cores on, `IdlePowerOff(1)` lets them go; both count
-             * toward `POWER_ASSERT_TALLY`. */
             put_u32(r, 0x00, abi::DEVCTL_IDLE_POWER_OFF);
-            put_u32(r, 0x04, u32::from(!hold));
+            put_u32(r, 0x04, u32::from(allow));
         };
-        if !hold {
-            self.sksm_devctl_post_waiting(true, fill)?;
-            return Ok(());
+        if wait {
+            return self.sksm_devctl_post_waiting(true, fill);
         }
-        /* Nothing posted on a full ring: nothing to release. */
-        let next =
-            self.sksm_devctl_post(true, fill)
-                .map_err(|e| if e == EBUSY { EAGAIN } else { e })?;
-        /* Posted: from here on the release goes out even when the wait fails. */
-        let hold_guard = RenderPowerHold(self);
+        self.sksm_devctl_post(true, fill)
+            .map_err(|e| if e == EBUSY { EAGAIN } else { e })
+    }
+
+    /// Wait for the primary DevCtl ring to have consumed and completed every record up to
+    /// producer `next`, and with `powered` for the G17P cores to be on too: up to 20 ms for the
+    /// record, then up to 250 ms more for the power, in 1 ms ticks (stock g17/power.rs:490-511
+    /// `wait`, `RETIRE_POLLS` and `POWER_POLLS`).
+    fn sksm_wait_idle_power(&self, next: u32, powered: bool) -> Result {
+        const RETIRE_POLLS: u32 = 20;
+        const POWER_POLLS: u32 = 250;
         let ctrl_st = {
             let store = self.init_store.lock();
-            let owned = store.as_ref().ok_or(ENODEV)?;
-            owned.data.pri_ctrl_state
+            store.as_ref().ok_or(ENODEV)?.data.pri_ctrl_state
         };
         if ctrl_st.is_null() {
             return Err(ENODEV);
         }
-        for _ in 0..200 {
+        let mut retired = false;
+        for elapsed in 0..RETIRE_POLLS + POWER_POLLS {
             if self.crashed.load(Ordering::Acquire) != 0 {
                 return Err(EIO);
             }
-            shim::flush_inval_range(ctrl_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
-            // SAFETY: `ctrl_st` is a valid device-lifetime `FwRingState`.
-            let (cons, comp) = unsafe {
-                (
-                    u32::from_le(core::ptr::read_volatile(&raw const (*ctrl_st).consumer)),
-                    u32::from_le(core::ptr::read_volatile(&raw const (*ctrl_st).completion)),
-                )
-            };
-            if (cons.wrapping_sub(next) & 0xff) < 128
-                && (comp.wrapping_sub(next) & 0xff) < 128
-                && self.sksm_render_powered().is_ok()
-            {
-                core::mem::forget(hold_guard);
+            if !retired {
+                shim::flush_inval_range(ctrl_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
+                // SAFETY: `ctrl_st` is a valid device-lifetime `FwRingState`.
+                let (cons, comp) = unsafe {
+                    (
+                        u32::from_le(core::ptr::read_volatile(&raw const (*ctrl_st).consumer)),
+                        u32::from_le(core::ptr::read_volatile(&raw const (*ctrl_st).completion)),
+                    )
+                };
+                retired = (cons.wrapping_sub(next) & 0xff) < 128
+                    && (comp.wrapping_sub(next) & 0xff) < 128;
+                if !retired && elapsed + 1 >= RETIRE_POLLS {
+                    break;
+                }
+            }
+            if retired && (!powered || self.sksm_render_powered().is_ok()) {
                 return Ok(());
             }
-            fsleep(Delta::from_micros(500));
+            fsleep(Delta::from_millis(1));
         }
-        Err(EAGAIN)
+        Err(ETIMEDOUT)
+    }
+
+    /// Hold (`hold == true`) or give back (`hold == false`) the G17P cores' power around a render
+    /// pair's registration, as stock does (g17/power.rs:513-552 `acquire` and `release`). Outside
+    /// the kick gate only.
+    ///
+    /// The hold sends `IdlePowerOff(0)` and waits for it and for the cores, sending it a second
+    /// time where the cores were off before the first (a reassertion after a wake), up to three
+    /// times; a hold that fails after posting is given back, and one refused by a full ring
+    /// posted nothing to give back. Giving back sends `IdlePowerOff(1)` and waits for the record;
+    /// where it does not retire, the next pair's registration gives the power back again (stock
+    /// `registration_power_release_pending`, g17/mod.rs:1356-1364, runtime/render.rs:938-950,
+    /// which logs it).
+    pub(crate) fn sksm_devctl_power_hold(&self, hold: bool) -> Result {
+        if !hold {
+            let res = self
+                .sksm_post_idle_power(true, true)
+                .and_then(|next| self.sksm_wait_idle_power(next, false));
+            if let (Err(e), false) = (res, self.raw_dev.is_null()) {
+                // SAFETY: `raw_dev` is live for `Firmware` lifetime.
+                let dev: &kernel::device::Device =
+                    unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                dev_warn!(dev, "Could not restore render idle policy: {:?}\n", e);
+            }
+            return res;
+        }
+        let mut posted = false;
+        let res = (|| {
+            for _ in 0..3 {
+                let powered = self.sksm_render_powered().is_ok();
+                let next = self.sksm_post_idle_power(false, false)?;
+                posted = true;
+                self.sksm_wait_idle_power(next, true)?;
+                if !powered {
+                    let next = self.sksm_post_idle_power(false, false)?;
+                    self.sksm_wait_idle_power(next, true)?;
+                }
+                if self.sksm_render_powered().is_ok() {
+                    return Ok(());
+                }
+            }
+            Err(EAGAIN)
+        })();
+        if res.is_err() && posted {
+            let _ = self.sksm_devctl_power_hold(false);
+        }
+        res
     }
 
     /// Hold G17P core power for a render pair's first registration, from before the kick gate
     /// until its outer work slots are posted (drop). Stock holds idle descent for the whole first
     /// install, which a point-in-time power check did not (g17/runtime/render.rs:1004-1040,
-    /// g17/power.rs `acquire`). A failed hold has been released again, or was never posted.
+    /// g17/power.rs `acquire`). A failed hold has been given back, or was never posted.
     pub(crate) fn hold_render_power(&self) -> Result<RenderPowerHold<'_>> {
         self.sksm_devctl_power_hold(true)?;
         Ok(RenderPowerHold(self))
