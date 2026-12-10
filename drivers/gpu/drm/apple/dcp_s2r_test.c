@@ -667,7 +667,7 @@ static void dcp_s2r_south_pmgr_layout(struct kunit *test)
 	    of_property_read_u32(of_root, "#size-cells", &ns) || ns != 2)
 		kunit_skip(test, "fixture requires a 64-bit root address and size");
 	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
-	dcp->v27_methods = iomfb_v27_methods("27.2.0");
+	dcp->v27_methods = iomfb_v27_methods("27.2.0")->methods;
 	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_methods);
 	KUNIT_ASSERT_EQ(test, of_overlay_apply_kunit(test, dcp_south_pmgr_test), 0);
 	root = of_find_node_by_path("/dcp-south-pmgr-test");

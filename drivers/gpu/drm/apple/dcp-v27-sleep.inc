@@ -2876,8 +2876,10 @@ struct dcp_v27_early {
 /* Firmware 27.2, whose ABI the DT's sleep arguments are: its method table, by identity. */
 static bool dcp_v27_early_selected(struct apple_dcp *dcp)
 {
+	const struct iomfb_v27_build *v27_2 = iomfb_v27_methods("27.2.0");
+
 	return dcp->hw.v27_early_stop && dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
-	       dcp->v27_methods && dcp->v27_methods == iomfb_v27_methods("27.2.0") &&
+	       dcp->v27_methods && v27_2 && dcp->v27_methods == v27_2->methods &&
 	       dcp->hw.adopt_live_session && !dcp->external &&
 	       iomfb_v27_sleep_methods_complete(dcp->v27_methods) &&
 	       iomfb_v27_sleep_described(dcp) &&
