@@ -285,6 +285,47 @@ const SKSM_STATE_SLOT_STRIDE: usize = 0x18000;
 /// Offset in a Classic compute work slot of the `[start, end]` ticks firmware writes for its
 /// command (stock 26B123 `work_ticks`, g16/fw/work/compute.rs:112, 126).
 const CL_COMPUTE_TICKS_OFF: usize = 0x7ec;
+
+/// Offsets in a render state slot of the tiling and fragment status pages and the 32 KiB
+/// auxiliary framebuffer. An M5 slot starts with the tiler's context store, `0x20 + 0x40 x N`
+/// bytes of control words, the auxiliary block and state stream of `N + 1` clusters' `0x2e0`, then
+/// `N x 0x680 + 0x800` of stream storage, with N the clusters on the M5 Max and the G17D and two
+/// elsewhere (stock g17/fw/m5/render_registers.rs:7-37 `ContextStore`); the pages follow at the
+/// next page past it (generation.rs:36-50 `m5_for`): 0x4000 up to four clusters, 0x8000 for the
+/// eight-cluster store, whose 0x5840 bytes the M5 Ultra fills.
+const fn sksm_state_pages(is_m5: bool, clusters: u32) -> (usize, usize, usize) {
+    let n = if is_m5 && clusters >= 4 {
+        clusters as usize
+    } else {
+        2
+    };
+    let aux = (0x20 + 0x40 * n + 63) & !63;
+    let stream = aux + ((0x2e0 * (n + 1) + 63) & !63);
+    let extent = stream + 0x680 * n + 0x800;
+    let status = (extent + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+    (status, status + PAGE_SIZE, status + 2 * PAGE_SIZE)
+}
+
+const _: () = {
+    /* stock render_registers.rs:39-46 and generation.rs:94-102 */
+    assert!(matches!(
+        sksm_state_pages(true, 2),
+        (0x4000, 0x8000, 0xc000)
+    ));
+    assert!(matches!(
+        sksm_state_pages(true, 4),
+        (0x4000, 0x8000, 0xc000)
+    ));
+    assert!(matches!(
+        sksm_state_pages(true, 8),
+        (0x8000, 0xc000, 0x10000)
+    ));
+    assert!(matches!(
+        sksm_state_pages(false, 1),
+        (0x4000, 0x8000, 0xc000)
+    ));
+    assert!(sksm_state_pages(true, 8).2 + 0x8000 <= SKSM_STATE_SLOT_STRIDE);
+};
 /// SKSM render PB scratch (64 KiB) and discard (32 KiB) BO.
 const SKSM_PB_AUX_BYTES: usize = 0x18000;
 const SKSM_GRAPH_CURSORS_OFF: usize = 0x8000;
@@ -4300,6 +4341,13 @@ impl Queue {
             let fs_cfg_va = sr.records.gpu_va + 0x100;
             let seed_ts = self.fw.qid_last_ts(sr.ta_qid);
             let init_seed = seed_ts | ((seed_ts & 0xff) << 40);
+            /* The G17D's tiling queues are seeded with payload 0 (stock g17/queue/render.rs:
+             * 1256-1270); their fragment checks read the paired fragment queue's. */
+            let ta_seed = if crate::chip::m5_board().g17d_forms {
+                seed_ts
+            } else {
+                init_seed
+            };
             let scheduler_va = sr.ctx_state.gpu_va;
             let pb_va = sr.pb_graph.gpu_va;
             // SAFETY: `records.cpu` covers `0x200` bytes.
@@ -4326,7 +4374,7 @@ impl Queue {
                     sr.pb_token,
                     sr.pb_slot,
                     sr.pb_slot, /* M5 puts pb_slot in fragment_qid */
-                    Some(init_seed),
+                    Some(ta_seed),
                     true,
                 );
                 let fs_cfg = core::slice::from_raw_parts_mut(sr.records.cpu.add(0x100), 0xc0);
@@ -6240,6 +6288,7 @@ impl Queue {
                             cmd::render_object_ids(sr.obj_pred).ok_or(EOVERFLOW)?;
                         let sk_room = room.as_mut().ok_or(ENODEV)?;
                         let is_m5 = sr.is_m5;
+                        let g17d = is_m5 && crate::chip::m5_board().g17d_forms;
                         let SksmPolicy {
                             prio,
                             policy,
@@ -6286,6 +6335,10 @@ impl Queue {
                         sr.needs_reconfig = false;
                         let (prev_ts, kick_ts) = self.fw.qid_next_ts(sr.ta_qid);
                         let _ = self.fw.qid_next_ts(sr.fs_qid);
+                        /* The parent's predecessor, once the pair has a previous pass (stock
+                         * g17/kick.rs:927-932 `ancestor`); only the G17D forms name it. */
+                        let ancestor =
+                            (ordinal > 0).then(|| prev_ts.wrapping_sub(1) & ((1u64 << 40) - 1));
                         let pass_seq = (kick_ts & 0xff) as u8;
                         sr.submitted = sr.submitted.wrapping_add(1);
                         let wn_off = 0x4000 + wn_idx * 0x100;
@@ -6305,29 +6358,31 @@ impl Queue {
                         let ts_va = sr.records.gpu_va + (rec_off + SKSM_REC_TS_OFF) as u64;
 
                         let state_off = rslot * SKSM_STATE_SLOT_STRIDE;
+                        let (ta_page, fs_page, aux_page) =
+                            sksm_state_pages(is_m5, self.num_clusters);
                         let deflake_va = sr.state_gva + state_off as u64;
-                        let ta_status_va = deflake_va + 0x4000;
-                        let ta_usage_fw_va = state_obj.gpu_va + state_off as u64 + 0x4000;
-                        let fs_status_va = deflake_va + 0x8000;
-                        let fs_status_fw_va = state_obj.gpu_va + state_off as u64 + 0x8000;
-                        let aux_fb_va = deflake_va + 0xc000;
+                        let ta_status_va = deflake_va + ta_page as u64;
+                        let ta_usage_fw_va = state_obj.gpu_va + (state_off + ta_page) as u64;
+                        let fs_status_va = deflake_va + fs_page as u64;
+                        let fs_status_fw_va = state_obj.gpu_va + (state_off + fs_page) as u64;
+                        let aux_fb_va = deflake_va + aux_page as u64;
 
                         let num_clusters: u32 = self.num_clusters;
 
                         /* Clear per-pass TA & FS status words, scrub 32 KiB aux_fb only on fresh/VM-switched slot, and write viewport */
                         // SAFETY: offsets lie inside `SKSM_STATE_SLOT_STRIDE` (`0x18000`) of `state_obj`.
                         unsafe {
-                            core::ptr::write_bytes(state_obj.cpu.add(state_off + 0x4000), 0, 64);
-                            core::ptr::write_bytes(state_obj.cpu.add(state_off + 0x8000), 0, 64);
-                            state_obj.clean_range_nodsb(state_off + 0x4000, 64);
-                            state_obj.clean_range_nodsb(state_off + 0x8000, 64);
+                            core::ptr::write_bytes(state_obj.cpu.add(state_off + ta_page), 0, 64);
+                            core::ptr::write_bytes(state_obj.cpu.add(state_off + fs_page), 0, 64);
+                            state_obj.clean_range_nodsb(state_off + ta_page, 64);
+                            state_obj.clean_range_nodsb(state_off + fs_page, 64);
                             if sr.aux_fb_dirty[rslot] {
                                 core::ptr::write_bytes(
-                                    state_obj.cpu.add(state_off + 0xc000),
+                                    state_obj.cpu.add(state_off + aux_page),
                                     0,
                                     0x8000,
                                 );
-                                state_obj.clean_range_nodsb(state_off + 0xc000, 0x8000);
+                                state_obj.clean_range_nodsb(state_off + aux_page, 0x8000);
                                 sr.aux_fb_dirty[rslot] = false;
                             }
                             if !is_m5 {
@@ -6510,6 +6565,7 @@ impl Queue {
                             } else {
                                 resources::RENDER_DEFAULT_STAGES
                             },
+                            g17d,
                         };
 
                         // SAFETY: `desc_off + 0x8000 <= descriptors.size`.
@@ -6681,6 +6737,8 @@ impl Queue {
                                     sr.fs_qva,
                                     qos_slot,
                                     fs_rce,
+                                    false,
+                                    None,
                                 );
                             }
                             sr.fs_kick_ring.clean_range(ke_off, 0x200);
@@ -6709,6 +6767,8 @@ impl Queue {
                                     sr.ta_qva,
                                     qos_slot,
                                     ta_rce,
+                                    false,
+                                    None,
                                 );
                             }
                             sr.ta_kick_ring.clean_range(ke_off, 0x200);
@@ -6820,6 +6880,8 @@ impl Queue {
                                     sr.ta_qva,
                                     qos_slot,
                                     ta_rce,
+                                    g17d,
+                                    None,
                                 );
                                 let fs_ke = core::slice::from_raw_parts_mut(
                                     sr.fs_kick_ring.cpu.add(ke_off),
@@ -6839,6 +6901,8 @@ impl Queue {
                                     sr.fs_qva,
                                     qos_slot,
                                     fs_rce,
+                                    g17d,
+                                    ancestor,
                                 );
                                 publish_sksm_work_node_wc(
                                     sr.ctx_state.cpu,
@@ -6880,9 +6944,11 @@ impl Queue {
                                 qos_share,
                             );
 
-                            /* The host port is configured at the pair's first kick of a class. */
+                            /* The host port is configured at the pair's first kick of a class. The
+                             * G17D firmware takes no host-only render kicks (stock initdata.rs:3079
+                             * `host_only_render_kicks: false`). */
                             let configure = sr.registered != Some(prio);
-                            let host_only_done = if m5_pair_busy && !configure {
+                            let host_only_done = if m5_pair_busy && !configure && !g17d {
                                 // SAFETY: `fs_support.cpu` & `ta_support.cpu` + `SKSM_SUPPORT_STAMP_OFF` are valid cells.
                                 let (fs_sp, ta_sp) = unsafe {
                                     (

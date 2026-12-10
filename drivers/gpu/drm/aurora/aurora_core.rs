@@ -982,6 +982,8 @@ mod tests {
             0xffff_fc20_0020_0000,
             0,
             [Some((0x60, 89)), None, None, None],
+            false,
+            None,
         );
         /* M5 TA implicit parent on kick #1 must be class 1 (completion), never 3; event_mask=0 */
         let ta_dep = u64::from_le_bytes([
@@ -1008,6 +1010,8 @@ mod tests {
             0xffff_fc20_0020_0000,
             0,
             [Some((0x60, 89)), None, None, None],
+            false,
+            None,
         );
         let ta_dep2 = u64::from_le_bytes([
             ke[0x180], ke[0x181], ke[0x182], ke[0x183], ke[0x184], ke[0x185], ke[0x186], ke[0x187],
@@ -1033,12 +1037,59 @@ mod tests {
                 Some((0xee0, 24)),
                 Some((0x1600, 12)),
             ],
+            false,
+            Some(4),
         );
         /* M5 FS: own TA dep (1) + implicit parent (3 << 2) = 0xd */
         let fs_dep = u64::from_le_bytes([
             ke[0x180], ke[0x181], ke[0x182], ke[0x183], ke[0x184], ke[0x185], ke[0x186], ke[0x187],
         ]);
         assert_eq!(fs_dep, 0xd);
+        let rd64 = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        assert_eq!(rd64(&ke, 0x020) & 0xffff_ffff, 0b11);
+
+        /* The G17D forms: the fragment kick names its parent's predecessor after the self-parent,
+         * classes [1, 3, 1] for a lone pass (stock g17/queue/render.rs:1417-1430); the tiling kick
+         * waits on the entry-signal gate (:1478-1484). */
+        cmd::encode_sksm_render_kick_entry(
+            &mut ke,
+            true,
+            true,
+            1,
+            2,
+            6,
+            5,
+            &[(0, 6, 1)],
+            0xffff_fc20_0010_4000,
+            0x71_0008_4000,
+            0xffff_fc20_0020_0080,
+            0,
+            [None, None, None, None],
+            true,
+            Some(4),
+        );
+        assert_eq!(rd64(&ke, 0x180), 1 | (3 << 2) | (1 << 4));
+        assert_eq!(rd64(&ke, 0x020) & 0xffff_ffff, 0b111);
+        assert_eq!(rd64(&ke, 0x038), 4 | (1 << 40));
+        assert_eq!(rd64(&ke, 0x140), 0);
+        cmd::encode_sksm_render_kick_entry(
+            &mut ke,
+            true,
+            false,
+            0,
+            2,
+            6,
+            5,
+            &[],
+            0xffff_fc20_0010_0000,
+            0x71_0008_0000,
+            0xffff_fc20_0020_0000,
+            0,
+            [None, None, None, None],
+            true,
+            None,
+        );
+        assert_eq!(rd64(&ke, 0x140), 1 << 62);
 
         let mut ta: KVec<u8> = KVec::with_capacity(0x1000, GFP_KERNEL).unwrap();
         let mut fs: KVec<u8> = KVec::with_capacity(0x3000, GFP_KERNEL).unwrap();
@@ -1120,6 +1171,7 @@ mod tests {
                 ta_ids: 0x5_0000_0007,
                 fs_ids: 0x5_0000_0006,
                 stages: resources::RENDER_DEFAULT_STAGES,
+                g17d: false,
             };
             cmd::encode_sksm_render_m5(&mut ta, &mut fs, &rargs);
             let n_ta = u32::from_le_bytes([ta[0x768], ta[0x769], ta[0x76a], ta[0x76b]]) as usize;

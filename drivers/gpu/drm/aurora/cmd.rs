@@ -2435,6 +2435,8 @@ pub(crate) fn encode_sksm_render_kick_entry(
     queue_va: u64,
     qos_slot: u32,
     reg_ckpts: [Option<(u64, u8)>; 4],
+    g17d: bool,
+    ancestor: Option<u64>,
 ) {
     dst[..0x200].fill(0);
     let header = (ts << 2) | (u64::from(qid) << 42) | ((u64::from(prio)) << 59);
@@ -2466,6 +2468,17 @@ pub(crate) fn encode_sksm_render_kick_entry(
         dep_types |= ptype << (dep_count * 2);
     }
     dep_count += 1;
+    /* With the G17D forms a fragment kick with history also names its parent's predecessor, in
+     * class 1, after the self-parent (stock g17/queue/render.rs:1417-1430, kick.rs:927-932). */
+    if let (true, Some(ts)) = (is_m5 && is_frag && g17d, ancestor) {
+        put_u64(
+            dst,
+            0x028 + (dep_count as usize) * 8,
+            ts | (u64::from(qid) << 40),
+        );
+        dep_types |= 1 << (dep_count * 2);
+        dep_count += 1;
+    }
 
     let dep_mask = (1u64 << dep_count) - 1;
     let qos_class = if is_frag {
@@ -2477,7 +2490,11 @@ pub(crate) fn encode_sksm_render_kick_entry(
         dep_mask | (u64::from(qos_slot) << 32) | (u64::from(qos_class) << 40) | (0xffffu64 << 48);
     put_u64(dst, 0x020, dep_ctrl);
 
-    /* Host-only M5 render kicks leave TA event_mask at 0 */
+    /* Host-only M5 render kicks leave the event mask empty; with the G17D forms the tiling kick
+     * waits on the entry-signal gate, event 254 (stock g17/queue/render.rs:1478-1484). */
+    if is_m5 && !is_frag && g17d {
+        put_u64(dst, 0x140, 1u64 << 62);
+    }
 
     for (i, binding) in reg_ckpts.iter().enumerate() {
         if let Some((off, ckpt)) = *binding {
@@ -2545,6 +2562,8 @@ pub(crate) struct SksmRenderArgs<'a> {
     /// M5: the tiling and fragment stages' resource flags and thread-context caps
     /// (`RenderPlan::stages`, or `RENDER_DEFAULT_STAGES` without a plan).
     pub(crate) stages: [crate::resources::StagePlan; 2],
+    /// M5: the board takes the G17D host encodings (`M5Board::g17d_forms`).
+    pub(crate) g17d: bool,
 }
 
 /// A stage's thread-context control word (`0x0a5a1` tiling, `0x0a5a9` fragment): its cap above
@@ -3131,6 +3150,13 @@ pub(crate) fn encode_sksm_render_m5(
     let d = SksmRenderPassDerived::compute(p, a.usc_exec_base);
     ta[..0x9a0].fill(0);
     fs[..0x2240].fill(0);
+    /* With the G17D forms the tiler asks the host for parameter-buffer blocks when the buffer
+     * runs out instead of rendering partially, and the fragment command's pass flag is 1 in every
+     * ordinary pass (stock g17/fw/m5/render_registers.rs:663-672; render.rs:475, 590). */
+    if a.g17d {
+        put_u32(ta, 0x892, 1);
+        put_u32(fs, 0x20fc, 1);
+    }
 
     let key = (u64::from(a.context_id) << 8) | u64::from(a.work_state_word & 0x3f);
     /* The context token: the context above its allocation generation (stock `context_token`,
