@@ -156,9 +156,13 @@ impl KilledSchedPages {
             core::mem::forget(page);
             return None;
         };
-        match KBox::new(page, GFP_KERNEL) {
-            Ok(b) => slot.replace(b).map(KBox::into_inner),
-            Err(_) => None,
+        /* `KBox::new` would drop (free) the page when the record cannot be allocated. */
+        match KBox::<FwObj>::new_uninit(GFP_KERNEL) {
+            Ok(b) => slot.replace(KBox::write(b, page)).map(KBox::into_inner),
+            Err(_) => {
+                core::mem::forget(page);
+                None
+            }
         }
     }
 
