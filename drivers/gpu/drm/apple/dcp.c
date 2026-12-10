@@ -7870,12 +7870,9 @@ static bool dcp_ext26_admitted(struct device_node *np)
  */
 static bool dcp_v27_sleep_transport_supported(struct apple_dcp *dcp)
 {
-	struct device *dev = dcp->dev;
-
 	if (!IS_ENABLED(CONFIG_APPLE_SOC_SLEEP))
 		return false;
-	if (!(of_device_is_compatible(dev->of_node, "apple,t6050-dcp") ||
-	      of_device_is_compatible(dev->of_node, "apple,t6050-dcpext")) ||
+	if (!dcp->hw.v27_sleep_transport ||
 	    !dcp->hw.adopt_live_session ||
 	    dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_DEFAULT ||
 	    dcp->fw_compat != DCP_FIRMWARE_V_27_0)
@@ -8452,10 +8449,7 @@ static int dcp_firmware_clocks_v27(struct apple_dcp *dcp)
 	}
 	/* External processors without a provider clock table (T6030, T6031, T6041, T8122). */
 	if (!of_property_present(dev->of_node, "apple,clock-ids") &&
-	    (of_device_is_compatible(dev->of_node, "apple,t6030-dcpext") ||
-	     of_device_is_compatible(dev->of_node, "apple,t6031-dcpext") ||
-	     of_device_is_compatible(dev->of_node, "apple,t6041-dcpext") ||
-	     of_device_is_compatible(dev->of_node, "apple,t8122-dcpext")))
+	    dcp->hw.fw27_no_clock_ids)
 		return 0;
 	clocks = of_property_count_u32_elems(dev->of_node, "apple,clock-ids");
 	if (clocks == -ENODATA &&
@@ -10416,8 +10410,8 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	of_property_read_u32(dev->of_node, "apple,dcp-index", &dcp->index);
 	if (of_device_is_compatible(dev->of_node, "apple,t6020-dcpext"))
 		dcp_s2r_t6020_ext_init(dcp);
-	if (of_device_is_compatible(dev->of_node, "apple,t8142-dcpext") &&
-	    (dcp->index < 1 || dcp->index > 2))
+	if (dcp->hw.s2r_indexed_layouts &&
+	    (dcp->index < 1 || dcp->index > dcp->hw.s2r_indexed_layouts))
 		return dev_err_probe(dev, -EINVAL, "invalid external display index\n");
 	of_property_read_u32(dev->of_node, "apple,dcp-endpoint", &dcp->peer_endpoint);
 	if (of_property_read_bool(dev->of_node, "apple,typec-hybrid-first"))
@@ -11688,7 +11682,7 @@ static const struct dcp_s2r_layout dcp_s2r_t8142_ext[] = {
 
 static bool dcp_s2r_is_t8142_ext(struct apple_dcp *dcp)
 {
-	return of_device_is_compatible(dcp->dev->of_node, "apple,t8142-dcpext");
+	return dcp->hw.s2r_indexed_layouts > 0;
 }
 
 static void dcp_s2r_t6020_ext_init(struct apple_dcp *dcp)
@@ -14390,7 +14384,7 @@ static atomic_t dcp_ext_holds;
 static bool dcp_ext_held(struct apple_dcp *dcp)
 {
 	return atomic_read(&dcp_ext_holds) > 0 &&
-	       of_device_is_compatible(dcp->dev->of_node, "apple,t8142-dcp");
+	       dcp->hw.ext_holds_int_pipe && !dcp->hw.external_processor;
 }
 
 static void dcp_ext_hold_unregister(void *data)
@@ -14402,7 +14396,7 @@ static void dcp_ext_hold_unregister(void *data)
 
 static int dcp_ext_hold_register(struct apple_dcp *dcp)
 {
-	if (!of_device_is_compatible(dcp->dev->of_node, "apple,t8142-dcp"))
+	if (!dcp->hw.ext_holds_int_pipe || dcp->hw.external_processor)
 		return 0;
 	scoped_guard(mutex, &dcp_ext_hold_lock)
 		dcp_ext_hold_int = dcp;
@@ -14453,7 +14447,7 @@ static void dcp_ext_hold_light(struct apple_dcp *dcp)
 /* Before a dcpext's power-on. */
 static void dcp_ext_hold(struct apple_dcp *ext)
 {
-	if (!of_device_is_compatible(ext->dev->of_node, "apple,t8142-dcpext"))
+	if (!ext->hw.ext_holds_int_pipe || !ext->hw.external_processor)
 		return;
 	guard(mutex)(&dcp_ext_hold_lock);
 	if (!ext->ext_hold) {
@@ -17197,6 +17191,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8142 = {
 	.s2r_no_secure_port = true,
 	.s2r_layout = &dcp_s2r_t8142,
 	.fw27_xrgb_alpha_only = true,
+	.ext_holds_int_pipe = true,
 };
 
 /* T8103's DCP: the firmware stop around DPMS off and system sleep, with its own power words */
@@ -17262,6 +17257,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6030_dcpext = {
 	.external_processor = true,
 	.pinned_dual_stream = true,
 	.num_dptx_ports = 1,
+	.fw27_no_clock_ids = true,
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t6031_dcpext = {
@@ -17269,6 +17265,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6031_dcpext = {
 	.num_dptx_ports = 2,
 	.afk_name_fallback = true,
 	.no_ext_idle = true,
+	.fw27_no_clock_ids = true,
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t8122_dcpext = {
@@ -17280,6 +17277,8 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8122_dcpext = {
 	.s2r_no_secure_port = true,
 	.s2r_disp_dart_with_dcp = true,
 	.s2r_layout = &dcp_s2r_t8122_ext,
+	.fw27_no_clock_ids = true,
+	.bw_scratch_ram = true,
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_dcpext = {
@@ -17322,6 +17321,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6041_dcpext = {
 	.num_dptx_ports = 2,
 	.sink_metadata_edid = true,
 	.fw27_xrgb_alpha_only = true,
+	.fw27_no_clock_ids = true,
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t6050 = {
@@ -17340,6 +17340,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6050 = {
 	 * replay state 4.
 	 */
 	.fw27_xrgb_x_alpha = true,
+	.v27_sleep_transport = true,
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t6050_dcpext = {
@@ -17359,6 +17360,8 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6050_dcpext = {
 	.dptx_endpoint = DPTX_ENDPOINT_V2,
 	/* The HDMI port's DCPAV service (AppleDCPPS190): see dcpavserv_identity(). */
 	.dpavserv_endpoint = DPAVSERV_ENDPOINT_V2,
+	.v27_sleep_transport = true,
+	.v27_dual_pipe_peer = true,
 };
 
 /*
@@ -17384,6 +17387,9 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8142_dcpext = {
 	.s2r_untested = true,
 	.s2r_no_secure_port = true,
 	.s2r_layout = &dcp_s2r_t8142_ext[0],
+	.s2r_indexed_layouts = ARRAY_SIZE(dcp_s2r_t8142_ext),
+	.ext_holds_int_pipe = true,
+	.typec_route_after_phy = true,
 };
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8152)
