@@ -960,8 +960,9 @@ static void ave_mctf_26b123_chips(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, m4max->qualified);
 	KUNIT_EXPECT_NULL(test, ave_mctf_qualified(AVE_FW_TEXT_CRC_T6041_26B123));
 	KUNIT_EXPECT_EQ(test, m4pro->stream, 12U);
-	KUNIT_EXPECT_FALSE(test, m4pro->qualified);
-	KUNIT_EXPECT_NULL(test, ave_mctf_qualified(AVE_FW_TEXT_CRC_T6040_26B123));
+	KUNIT_EXPECT_TRUE(test, m4pro->qualified);
+	KUNIT_EXPECT_PTR_EQ(test, ave_mctf_qualified(AVE_FW_TEXT_CRC_T6040_26B123),
+			    m4pro);
 	KUNIT_EXPECT_EQ(test, ave_mctf_build_start(m4max, cmd, T26_START_BYTES,
 						   t.sess->mctf_iova, 16), -EOPNOTSUPP);
 
