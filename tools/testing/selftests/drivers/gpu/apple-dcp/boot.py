@@ -218,13 +218,17 @@ def _v27_prelude(root):
     """Host stand-ins for OF and legacy board checks, then the live selector."""
     display_h = (root / 'include/linux/soc/apple/display.h').read_text()
     uuid_defines = [line for line in display_h.splitlines()
-                    if line.startswith(('#define APPLE_T6031_DCP_26B123_UUID ',
+                    if line.startswith(('#define APPLE_T6030_DCP_26B123_UUID ',
+                                        '#define APPLE_T6030_DCP_26B131_UUID ',
+                                        '#define APPLE_T6031_DCP_26B123_UUID ',
+                                        '#define APPLE_T6031_DCP_26B131_UUID ',
                                         '#define APPLE_T6041_DCP_26B123_UUID ',
                                         '#define APPLE_T6041_DCP_26B131_UUID ',
                                         '#define APPLE_T8122_DCP_26B123_UUID ',
+                                        '#define APPLE_T8122_DCP_26B131_UUID ',
                                         '#define APPLE_T8132_DCP_26B123_UUID ',
                                         '#define APPLE_T8132_DCP_26B131_UUID '))]
-    assert len(uuid_defines) == 6
+    assert len(uuid_defines) == 10
     helpers = ('static inline bool apple_dcp_image_v27_2(',
                'static inline bool apple_t8132_dcp_any_v27_2(',
                'static inline bool apple_t8132_dcp_v27_2(',
@@ -236,7 +240,9 @@ def _v27_prelude(root):
                'static inline bool apple_t6031_dcpext_v27_2(',
                'static inline bool apple_t8122_dcp_v27_2(',
                'static inline bool\napple_t8122_dcpext_v27_2_for_internal(',
-               'static inline bool apple_t8122_dcpext_v27_2(')
+               'static inline bool apple_t8122_dcpext_v27_2(',
+               'static inline bool apple_t6030_dcp_uuid_v27_2(',
+               'static inline bool apple_t6030_dcpext_v27_2(')
     # The T8132 27.2 dcpext admission: by processor and image, never by board. No
     # of_machine_is_compatible() exists in these units, so neither it nor the display.h
     # helpers can depend on the machine.
@@ -264,6 +270,7 @@ def _v27_prelude(root):
     admission_enum = block((apple / 'dcp.h').read_text(), 'enum dcp_v27_admission {') + ';'
     selector = '\n'.join(block(dcp_c, marker) for marker in (
         'static int dcp_read_fw_version(',
+        'static enum dcp_v27_variant dcp_v27_variant(',
         'static enum dcp_firmware_version dcp_v27_method_table(',
         'enum dcp_v27_admission dcp_v27_admission(',
         'static bool dcp_firmware_27(',
@@ -281,7 +288,10 @@ def _v27_prelude(root):
 typedef uint32_t u32;
 ''' + version_defs + '\n' + version_enum + '\n' + admission_enum + r'''
 struct dcp_v14_board;
-struct apple_dcp_hw_data { enum dcp_firmware_version firmware_compat; };
+struct apple_dcp_hw_data {
+    enum dcp_firmware_version firmware_compat;
+    int v27_variant; /* enum dcp_v27_variant, declared later with iomfb.h */
+};
 struct device_node {
     const char *compatible;
     const char *uuid;
@@ -299,6 +309,8 @@ struct device_node {
 struct device {
     struct device_node *of_node;
     const struct apple_dcp_hw_data *hw;
+    /* Bound when set: dcp_v27_variant() reads the match data only then. */
+    const void *driver;
 };
 static int of_device_is_compatible(const struct device_node *np, const char *s)
 {
@@ -408,6 +420,17 @@ static int of_property_read_u32(const struct device_node *np, const char *name, 
 }
 static const struct dcp_v14_board *iomfb_v14_7_board(struct device *dev) { return NULL; }
 static const char *iomfb_v14_7_board_name(const struct dcp_v14_board *board) { return ""; }
+static int of_property_match_string(const struct device_node *np,
+                                    const char *prop, const char *val)
+{
+    (void)np; (void)prop; (void)val;
+    return -ENOENT;
+}
+static bool dcp_t6030_ext_native(const struct device_node *np)
+{
+    (void)np;
+    return false;
+}
 static bool ext26;
 static bool dcp_ext26_admitted(struct device_node *np) { return ext26; }
 ''' + helper + '\n' + methods_decl + '\n' + v27_tables + '\n' + selector + '\n'
@@ -423,13 +446,19 @@ def v27_panel_handoff(root):
     layouts = block(internal, 'struct dcp_s2r_layout {') + ';\n' + ''.join(
         block(source, f'static const struct dcp_s2r_layout {name} =') + ';\n'
         for name in sorted(set(re.findall(r'\.s2r_layout = &(\w+),', match))))
+    regs = block(internal, 'struct dcp_expected_reg {') + ';\n' + ''.join(
+        block(source, f'static const struct dcp_expected_reg {name}[] =') + ';\n'
+        for name in sorted(set(re.findall(r'\.expected_regs = (\w+),', match))))
     return r'''
 #include <assert.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 typedef uint8_t u8;
 typedef uint32_t u32;
+typedef uint64_t u64;
 enum { DCP_FIRMWARE_V_27_0 = 27 };
 struct device_node {
     bool rtkit_handoff;
@@ -437,6 +466,7 @@ struct device_node {
     u32 value;
 };
 struct device { struct device_node *of_node; };
+''' + regs + r'''
 struct apple_dcp_hw_data {
     bool adopt_live_session;
     const char *iboot_handoff;
@@ -444,9 +474,13 @@ struct apple_dcp_hw_data {
     u8 firmware_dma_bits;
     /* Set in the T6030/T6031/T8122 profiles, not read by dcp_apply_dt_profile(). */
     bool afk_name_fallback, v27_early_stop, v27_idle_cache, only_120hz_modes;
-    bool no_fw27_panel_pq;
+    /* Read by the DRM start's ready wait, not by dcp_apply_dt_profile(). */
+    unsigned int ready_timeout_ms;
+    bool pinned_dual_stream;
     bool fw27_xrgb_alpha_only, fw27_xrgb_x_alpha;
     const struct dcp_s2r_layout *s2r_layout;
+    const struct dcp_expected_reg *expected_regs;
+    size_t num_expected_regs;
 };
 struct apple_dcp {
     struct device *dev;
@@ -612,6 +646,28 @@ int main(void)
     assert(apple_t8122_dcp_v27_2(&node));
     assert(!apple_t6041_dcp_v27_2(&node));
     assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_V_27_0);
+    /* macOS 27.2.1 (26B131) ships a new T8122 image on the same 27.2.0 protocol. */
+    node.uuid = APPLE_T8122_DCP_26B131_UUID;
+    assert(apple_t8122_dcp_v27_2(&node));
+    assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_V_27_0);
+    /* Another SoC's 26B131 image is not it. */
+    node.uuid = APPLE_T6031_DCP_26B131_UUID;
+    assert(!apple_t8122_dcp_v27_2(&node));
+    assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_UNKNOWN);
+    /* T6031 admits its own 26B123 and 26B131 images, and not T8122's. */
+    node.compatible = "apple,t6031-dcp";
+    assert(apple_t6031_dcp_v27_2(&node));
+    node.uuid = APPLE_T6031_DCP_26B123_UUID;
+    assert(apple_t6031_dcp_v27_2(&node));
+    node.uuid = APPLE_T8122_DCP_26B131_UUID;
+    assert(!apple_t6031_dcp_v27_2(&node));
+    node.compatible = "apple,t8122-dcp";
+    node.uuid = APPLE_T8122_DCP_26B123_UUID;
+    /* T6030 images: 26B123 and 26B131 only. */
+    assert(apple_t6030_dcp_uuid_v27_2(APPLE_T6030_DCP_26B123_UUID));
+    assert(apple_t6030_dcp_uuid_v27_2(APPLE_T6030_DCP_26B131_UUID));
+    assert(!apple_t6030_dcp_uuid_v27_2(APPLE_T6031_DCP_26B131_UUID));
+    assert(!apple_t6030_dcp_uuid_v27_2("00000000-0000-0000-0000-000000000000"));
     node.compatible = "apple,t8122-dcpext";
     assert(!apple_t8122_dcp_v27_2(&node));
     assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_UNKNOWN);
@@ -807,6 +863,10 @@ int main(void)
     expect(true, DCP_FIRMWARE_V_27_0);
     puts("PASS T8122 dcpext on 27.2 beside the 26B123 internal DCP runs the 27.2 table");
 
+    /* And beside an internal DCP handed over on the 27.2.1 (26B131) image. */
+    reset(); dcp.uuid = APPLE_T8122_DCP_26B131_UUID; expect(true, DCP_FIRMWARE_V_27_0);
+    puts("PASS T8122 dcpext on 27.2 beside the 26B131 internal DCP runs the 27.2 table");
+
     /* Only beside an internal DCP handed over on the 27.2 image. */
     reset(); dcp.uuid = APPLE_T6041_DCP_26B123_UUID; expect(false, DCP_FIRMWARE_UNKNOWN);
     reset(); dcp.uuid_count = 0; expect(false, DCP_FIRMWARE_UNKNOWN);
@@ -875,6 +935,7 @@ enum dcp_iomfb_method_profile {
 struct device_node { const char *compatible; };
 struct device { struct device_node *of_node; };
 struct apple_dcp_hw_data {
+    bool v27_sleep_transport;
     bool adopt_live_session;
     enum dcp_iomfb_method_profile iomfb_method_profile;
 };
@@ -884,10 +945,6 @@ struct apple_dcp {
     enum dcp_firmware_version fw_compat;
     const struct dcp_method_entry *v27_methods;
 };
-static int of_device_is_compatible(const struct device_node *np, const char *s)
-{
-    return np && np->compatible && !strcmp(np->compatible, s);
-}
 static void *devm_kmemdup(struct device *dev, const void *src, size_t len, unsigned int gfp)
 {
     void *copy = malloc(len);
@@ -999,28 +1056,30 @@ int main(void)
     expect_tag_fail(future_27_x, "A442");
 
     /*
-     * Sleep transport admission keys on T6050 DCP/DCPEXT and table completeness.
-     * No of_machine_is_compatible() stub exists in this translation unit, enforcing
-     * at compile time that admission does not gate on a board model.
+     * Sleep transport admission keys on hw.v27_sleep_transport and table
+     * completeness. Neither of_machine_is_compatible() nor
+     * of_device_is_compatible() exists in this translation unit, enforcing
+     * at compile time that admission does not gate on a board or SoC string.
      */
     struct apple_dcp dcp = {
         .dev = &dev,
-        .hw = { .adopt_live_session = true, .iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT },
+        .hw = {
+            .v27_sleep_transport = true,
+            .adopt_live_session = true,
+            .iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT,
+        },
         .fw_compat = DCP_FIRMWARE_V_27_0,
     };
-    const char *t6050_compats[] = { "apple,t6050-dcp", "apple,t6050-dcpext" };
-    for (unsigned int i = 0; i < ARRAY_SIZE(t6050_compats); i++) {
-        node.compatible = t6050_compats[i];
-        dcp.v27_methods = m27_0; assert(dcp_v27_sleep_transport_supported(&dcp));
-        dcp.v27_methods = j714s; assert(dcp_v27_sleep_transport_supported(&dcp));
-        dcp.v27_methods = m27_2; assert(dcp_v27_sleep_transport_supported(&dcp));
-        dcp.v27_methods = m27_3; assert(!dcp_v27_sleep_transport_supported(&dcp));
-        dcp.v27_methods = partial_27_2; assert(!dcp_v27_sleep_transport_supported(&dcp));
-        dcp.v27_methods = NULL; assert(!dcp_v27_sleep_transport_supported(&dcp));
-    }
+    dcp.v27_methods = m27_0; assert(dcp_v27_sleep_transport_supported(&dcp));
+    dcp.v27_methods = j714s; assert(dcp_v27_sleep_transport_supported(&dcp));
+    dcp.v27_methods = m27_2; assert(dcp_v27_sleep_transport_supported(&dcp));
+    dcp.v27_methods = m27_3; assert(!dcp_v27_sleep_transport_supported(&dcp));
+    dcp.v27_methods = partial_27_2; assert(!dcp_v27_sleep_transport_supported(&dcp));
+    dcp.v27_methods = NULL; assert(!dcp_v27_sleep_transport_supported(&dcp));
+
     dcp.v27_methods = m27_2;
-    node.compatible = "apple,t6041-dcp"; assert(!dcp_v27_sleep_transport_supported(&dcp));
-    node.compatible = "apple,t6050-dcp";
+    dcp.hw.v27_sleep_transport = false; assert(!dcp_v27_sleep_transport_supported(&dcp));
+    dcp.hw.v27_sleep_transport = true;
     dcp.hw.adopt_live_session = false; assert(!dcp_v27_sleep_transport_supported(&dcp));
     dcp.hw.adopt_live_session = true;
     dcp.hw.iomfb_method_profile = DCP_IOMFB_METHODS_H17G; assert(!dcp_v27_sleep_transport_supported(&dcp));

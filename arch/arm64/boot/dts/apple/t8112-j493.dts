@@ -61,6 +61,7 @@
 	 */
 	apple,iomfb-surfaces = <1 1 0 0>;
 	apple,camera-indicator-surface = <3>;
+	apple,panel-camera-above-active-area;
 
 	panel: panel {
 		compatible = "apple,panel-j493", "apple,panel";
@@ -345,7 +346,6 @@
 
 &isp {
 	apple,platform-id = <6>;
-	apple,camera-indicator = <&dcp>;
 };
 
 &pmp_report_isp_sys {

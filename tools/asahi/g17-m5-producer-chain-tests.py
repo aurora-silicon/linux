@@ -308,6 +308,12 @@ const __GFP_NOWARN: Gfp = Gfp;
 impl std::ops::BitOr for Gfp { type Output = Self; fn bitor(self, _: Self) -> Self { Self } }
 type KVVec<T> = KVec<T>;
 mod kernel { pub mod alloc { pub type Flags = crate::Gfp; } pub mod task { pub fn might_sleep() {} } }
+/// The queue budget charges production links carry; not modelled here.
+mod g17 { pub mod queue { pub mod budget {
+    pub struct Charge;
+    pub struct Budget;
+    impl Budget { pub fn charge(self: &std::sync::Arc<Self>, _units: usize) -> Charge { Charge } }
+} } }
 
 /// The kernel's KVec: fallible growth, push_within_capacity.
 struct KVec<T>(Vec<T>);
@@ -400,7 +406,7 @@ impl Publication {
             has_outputs,
             phase: AtomicU8::new(PHASE_PENDING),
             state: Mutex::new(State {
-                deferred_links: None, block: None,
+                deferred_links: None, block: None, block_charge: None,
                 remaining: 1,
                 result: None,
                 predecessor_error: None,

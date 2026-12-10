@@ -88,6 +88,7 @@ const struct ave_fw_layout ave_layout_9003_78_0 = {
 			.hevc_rc_270c = 0x270c,
 			.hevc_rc_9604 = 0x9604,
 			.hevc_rc_9608 = 0x9608,
+			.hevc_rc_960c = 0x960c,
 			.hevc_profile_a = 0x2938,
 			.hevc_compat_a = 0x293d,
 			.hevc_8bit_a = 0x2962,
@@ -187,6 +188,7 @@ const struct ave_fw_layout ave_layout_9003_78_0 = {
 			.hevc_rc_270c = 0x270c,
 			.hevc_rc_9604 = 0x9604,
 			.hevc_rc_9608 = 0x9608,
+			.hevc_rc_960c = 0x960c,
 			.hevc_profile_a = 0x2938,
 			.hevc_compat_a = 0x293d,
 			.hevc_8bit_a = 0x2962,
@@ -316,6 +318,7 @@ const struct ave_fw_layout ave_layout_9003_78_0 = {
 			.row_b = AVE_SURFACE(0x1a08, 0x10), \
 			.fixed = AVE_SURFACE(0x1a50, 0x10), \
 			.hevc_extra = AVE_SURFACE(0x70, 0x10), \
+			.lrs_neighbor_mv = AVE_SURFACE(0x29d8, 0x10), \
 			.tiles = { AVE_SURFACE(0x1bb8, 0x10), \
 				AVE_SURFACE(0x1bd8, 0x10), \
 				AVE_SURFACE(0x1db8, 0x10), \
@@ -405,6 +408,7 @@ const struct ave_fw_layout ave_layout_9003_78_0 = {
 			.row_b = AVE_SURFACE(0x1a08, 0x10), \
 			.fixed = AVE_SURFACE(0x1a50, 0x10), \
 			.hevc_extra = AVE_SURFACE(0x70, 0x10), \
+			.lrs_neighbor_mv = AVE_SURFACE(0x29d8, 0x10), \
 			.tiles = { AVE_SURFACE(0x1bb8, 0x10), \
 				AVE_SURFACE(0x1bd8, 0x10), \
 				AVE_SURFACE(0x1db8, 0x10), \
@@ -459,6 +463,7 @@ const struct ave_fw_layout ave_layout_9003_78_0 = {
 			.hevc_refs = 0x37c4, \
 			.hevc_rc_9604 = 0x9dec, \
 			.hevc_rc_9608 = 0x9df0, \
+			.hevc_rc_960c = 0x9df4, \
 			.hevc_profile_a = 0x3a38, \
 			.hevc_compat_a = 0x3a3d, \
 			.hevc_8bit_a = 0x3a62, \
@@ -481,6 +486,7 @@ const struct ave_fw_layout ave_layout_9003_78_0 = {
 			.hevc_reorder_copy = 0x495c, \
 			.hevc_dpb_minus1 = 0x6704, \
 			.hevc_reorder = 0x6708, \
+			.hevc_sps_log2_diff_cb = 0x6744, \
 			.geometry_mode = 0x31f8, \
 			.geometry_depth = 0x3234, \
 			.hevc_cq = 0x3708, \
@@ -703,7 +709,7 @@ const struct ave_fw_layout ave_layout_6070_11_1 = {
 			.h264_pps_fw_header = 0x10cd8,
 			.h264_max_mvs_per_2mb = 0x70,
 			.h264_adapt_b = 0x7d,
-			.h264_pixel_packing = 0xfce8,
+			.pixel_packing = 0xfce8,
 			.h264_transform_mode = 0xfcec,
 			.h264_skip_mode = 0xfcf0,
 			.h264_me_fullpel_lambda = 0xff98,
@@ -785,6 +791,7 @@ const struct ave_fw_layout ave_layout_6070_11_1 = {
 			.coded_w = 0x60,
 			.coded_h = 0x64,
 			.ref_compression = 0xfd7d,
+			.pixel_packing = 0xfce8,
 			.hevc_refs = 0xfd2c,
 			.hevc_profile_a = 0x105d0,
 			.hevc_compat_a = 0x105d4,
@@ -1026,8 +1033,8 @@ const struct ave_fw_layout *ave_layout_for_crc(u32 crc)
 	    crc == AVE_FW_TEXT_CRC_T6041_25G83 ||
 	    crc == AVE_FW_TEXT_CRC_T8132_25G83)
 		return &ave_layout_9003_78_0;
-	if (crc == 0x460c7a7c || crc == 0x25bfd039 ||
-	    crc == AVE_FW_TEXT_CRC_T6022_6070)
+	if (crc == 0x460c7a7c || crc == AVE_FW_TEXT_CRC_T6001_6070 ||
+	    crc == 0x25bfd039 || crc == AVE_FW_TEXT_CRC_T6022_6070)
 		return &ave_layout_6070_11_1;
 	/*
 	 * The macOS 27.0 build for the M5 Pro and Max, and the M5's build of the
@@ -1049,12 +1056,16 @@ const struct ave_fw_layout *ave_layout_for_crc(u32 crc)
 	    crc == AVE_FW_TEXT_CRC_T6050_26B8125)
 		return &ave_layout_26a428;
 	if (crc == AVE_FW_TEXT_CRC_T8132_26B123 ||
+	    crc == AVE_FW_TEXT_CRC_T8140_26B123 ||
 	    crc == AVE_FW_TEXT_CRC_T6041_26B123 ||
+	    crc == AVE_FW_TEXT_CRC_T6040_26B123 ||
 	    crc == AVE_FW_TEXT_CRC_T8122_26B123 ||
 	    crc == AVE_FW_TEXT_CRC_T6030_26B123 ||
 	    crc == AVE_FW_TEXT_CRC_T8112_26B123 ||
 	    crc == AVE_FW_TEXT_CRC_T8103_26B123 ||
-	    crc == AVE_FW_TEXT_CRC_T6000_26B123)
+	    crc == AVE_FW_TEXT_CRC_T6000_26B123 ||
+	    crc == AVE_FW_TEXT_CRC_T8152_26B123 ||
+	    crc == AVE_FW_TEXT_CRC_T8152_26B7124)
 		return &ave_layout_26b123;
 	/*
 	 * The M5's macOS 27.2 build (9013.55.1), between 26A428 and the 27.3

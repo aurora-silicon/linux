@@ -47,6 +47,7 @@
 #define CISP_CMD_CH_SET_META_DATA_REQUIRED		     0x014f
 #define CISP_CMD_CH_BUFFER_POOL_RETURN			     0x015b
 #define CISP_CMD_CH_CAMERA_AGILE_FREQ_ARRAY_CURRENT_GET	     0x015e
+#define CISP_CMD_CH_MAX_FRAME_RATE_ALLOW		     0x0167
 #define CISP_CMD_CH_AE_START				     0x0200
 #define CISP_CMD_CH_AE_STOP				     0x0201
 #define CISP_CMD_CH_AE_FRAME_RATE_MAX_GET		     0x0207
@@ -525,6 +526,17 @@ struct cmd_ch_cnr_start {
 } __packed;
 static_assert(sizeof(struct cmd_ch_cnr_start) == 0xc);
 
+/*
+ * CISP_CMD_CH_FACE_DETECTION_ENABLE takes a mask in the low 4 bits of @arg;
+ * 0 selects the firmware's default. START takes no argument.
+ */
+struct cmd_ch_face_detection {
+	u64 opcode;
+	u32 chan;
+	u32 arg;
+} __packed;
+static_assert(sizeof(struct cmd_ch_face_detection) == 0x10);
+
 struct cmd_ch_mbnr_enable {
 	u64 opcode;
 	u32 chan;
@@ -587,6 +599,8 @@ int isp_cmd_ch_output_config_set(struct apple_isp *isp, u32 chan, u32 width,
 int isp_cmd_ch_preview_stream_set(struct apple_isp *isp, u32 chan, u32 stream);
 int isp_cmd_ch_als_disable(struct apple_isp *isp, u32 chan);
 int isp_cmd_ch_cnr_start(struct apple_isp *isp, u32 chan);
+int isp_cmd_ch_face_detection_enable(struct apple_isp *isp, u32 chan);
+int isp_cmd_ch_face_detection_start(struct apple_isp *isp, u32 chan);
 int isp_cmd_ch_mbnr_enable(struct apple_isp *isp, u32 chan, u32 use_case,
 			   u32 mode, u32 enable_chroma);
 int isp_cmd_ch_sif_pixel_format_set(struct apple_isp *isp, u32 chan);
@@ -852,6 +866,15 @@ static_assert(sizeof(struct cmd_apple_ch_ae_flicker_freq_update_current_set) ==
 int isp_cmd_ch_ae_stability_set(struct apple_isp *isp, u32 chan, u32 stability);
 int isp_cmd_ch_ae_stability_to_stable_set(struct apple_isp *isp, u32 chan,
 					  u32 stability);
+struct cmd_ch_max_frame_rate_allow_set {
+	u64 opcode;
+	u32 chan;
+	u32 framerate;
+} __packed;
+static_assert(sizeof(struct cmd_ch_max_frame_rate_allow_set) == 0x10);
+
+int isp_cmd_ch_max_frame_rate_allow_set(struct apple_isp *isp, u32 chan,
+					u32 framerate);
 int isp_cmd_ch_ae_frame_rate_max_get(struct apple_isp *isp, u32 chan,
 				     struct cmd_ch_ae_frame_rate_max_get *args);
 int isp_cmd_ch_ae_frame_rate_max_set(struct apple_isp *isp, u32 chan,

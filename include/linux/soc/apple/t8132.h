@@ -192,7 +192,8 @@ static inline bool apple_t8132_live_mtp(void)
  */
 static inline bool apple_t8132_cio_sleep(void)
 {
-	return apple_t8132_air() || of_machine_is_compatible("apple,j773g");
+	return apple_t8132_air() || of_machine_is_compatible("apple,j604") ||
+	       of_machine_is_compatible("apple,j773g");
 }
 
 #endif

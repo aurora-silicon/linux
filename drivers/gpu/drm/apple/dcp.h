@@ -97,6 +97,7 @@ int dcp_get_connector_type(struct platform_device *pdev);
 bool dcp_fw_compat_is_12_x(struct platform_device *pdev);
 bool dcp_fw_compat_is_14_7(struct platform_device *pdev);
 bool dcp_v14_7_is_internal(struct platform_device *pdev);
+bool dcp_v14_7_is_external(struct platform_device *pdev);
 bool dcp_fw_compat_is_desktop(struct platform_device *pdev);
 bool dcp_caches_scanout(struct platform_device *pdev);
 bool dcp_panel_edr(struct platform_device *pdev);
@@ -122,6 +123,7 @@ void dcp_backlight_takeover_registered(struct platform_device *pdev);
 int dcp_takeover_trial(struct platform_device *pdev, const char **reason);
 void dcp_takeover_aborted(struct platform_device *pdev);
 bool dcp_ext_unusable(struct platform_device *pdev);
+void dcp_clamshell_probed(struct apple_connector *connector, bool connected);
 unsigned long* dcp_get_iomfb_surfaces(struct platform_device *pdev);
 int dcp_start(struct platform_device *pdev);
 int dcp_activate(struct platform_device *pdev);
@@ -183,6 +185,8 @@ int dcp_send_message_ret(struct apple_dcp *dcp, u8 endpoint, u64 message);
 void dcp_send_message(struct apple_dcp *dcp, u8 endpoint, u64 message);
 
 int dcp_dptx_connect_oob(struct platform_device *pdev, u32 port);
+void dcp_typec_attach_deferred(struct apple_dcp *dcp);
+void dcp_typec_attach_repeated(struct apple_dcp *dcp);
 bool dcp_t6030_ext_native(const struct device_node *np);
 void dcp_external_ready(struct apple_dcp *dcp);
 void dcp_external_retry(struct apple_dcp *dcp, const char *why, int error,
@@ -199,9 +203,11 @@ int dcp_fabric_pm_register(void);
 void dcp_fabric_pm_unregister(void);
 bool dcp_hold_resume_event(struct platform_device *pdev);
 bool dcp_s2r_firmware_stopped(struct platform_device *pdev);
+void dcp_dark_finish(struct platform_device *pdev);
 int dcp_t6041_s2r_all(bool start);
+bool dcp_ext_relinks(struct apple_dcp *dcp);
+void dcp_t6041_hib_restore(void);
 int dcp_t6041_s2idle(bool start);
-bool dcp_t6040_relinks(struct apple_dcp *dcp);
 
 int iomfb_start_rtkit(struct apple_dcp *dcp);
 void iomfb_ext26_start(struct apple_dcp *dcp);
@@ -238,7 +244,7 @@ void dcp_hdmi_disconnect(struct apple_dcp *dcp);
 void dcp_fabric_hybrid_kick(struct apple_dcp *dcp, unsigned int delay_ms);
 void dcp_hdmi_yield_link(struct apple_dcp *dcp);
 void dcp_link_recovery_schedule(struct apple_dcp *dcp);
-void dcp_t6040_plug_done(struct apple_dcp *dcp, bool plug);
+void dcp_ext_plug_done(struct apple_dcp *dcp, bool plug);
 
 /* Desktop 26.6 dual-pipe peer (dcp-peer-v26_6.inc, included from dcp.c) */
 struct dptx_port;

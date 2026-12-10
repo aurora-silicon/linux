@@ -50,7 +50,7 @@ static int fake_read(void *ctx, u32 addr, void *buf, size_t len)
 		return -EIO;
 	if (addr == DP_HDCP_2_2_REG_RXSTATUS_OFFSET)
 		f->read_rxstatus = true;
-	memcpy(buf, f->regs + addr - FAKE_REG_BASE, len);
+	memcpy(buf, f->regs + (addr - FAKE_REG_BASE), len);
 	return 0;
 }
 
@@ -60,7 +60,7 @@ static int fake_write(void *ctx, u32 addr, const void *buf, size_t len)
 
 	if (addr < FAKE_REG_BASE || addr + len > FAKE_REG_BASE + FAKE_REG_SIZE)
 		return -EIO;
-	memcpy(f->regs + addr - FAKE_REG_BASE, buf, len);
+	memcpy(f->regs + (addr - FAKE_REG_BASE), buf, len);
 	if (f->nwrites < FAKE_LOG)
 		f->writes[f->nwrites++] = (struct fake_write){ addr, len,
 							      ((u8 *)buf)[0] };
@@ -236,7 +236,7 @@ static const struct dcp_hdcp_tx_ops fake_ops = {
 
 static u8 *reg(struct fake *f, u32 addr)
 {
-	return f->regs + addr - FAKE_REG_BASE;
+	return f->regs + (addr - FAKE_REG_BASE);
 }
 
 /* A receiver that does HDCP 2.2, a repeater or not. */
@@ -313,7 +313,8 @@ static void tx_stored_km_type0(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, wrote(f, DP_HDCP_2_2_REG_EDKEY_KS_OFFSET, 16));
 	KUNIT_EXPECT_TRUE(test, wrote(f, DP_HDCP_2_2_REG_RIV_OFFSET, 8));
 	KUNIT_EXPECT_TRUE(test, wrote(f, DP_HDCP_2_2_REG_STREAM_TYPE_OFFSET, 1));
-	KUNIT_EXPECT_EQ(test, *reg(f, DP_HDCP_2_2_REG_STREAM_TYPE_OFFSET), 0);
+	/* The SEP encrypts for a receiver as type 1, whatever was asked for. */
+	KUNIT_EXPECT_EQ(test, *reg(f, DP_HDCP_2_2_REG_STREAM_TYPE_OFFSET), 1);
 	KUNIT_EXPECT_FALSE(test, reported(f, DCP_HDCP_PROGRESS_H_VERIFIED));
 	KUNIT_EXPECT_EQ(test, f->reports[f->nreports - 1],
 			DCP_HDCP_PROGRESS_ENCRYPTED);

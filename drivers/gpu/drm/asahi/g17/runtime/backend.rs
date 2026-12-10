@@ -698,6 +698,14 @@ impl job::Backend for Backend {
         self.compute_capacity(command).map(|_| ())
     }
 
+    fn provision_render(&self) -> Result<Option<crate::g17::freelist::RenderClaim>> {
+        self.provision_render_pool()
+    }
+
+    fn claim_render(&self) -> Option<crate::g17::freelist::RenderClaim> {
+        (!self.context.is_m5()).then(|| self.context.render_claim())
+    }
+
     fn fail_vm(&self, error: Error) {
         self.context.status().record(error);
         let mut deferred = match DeferredBatch::worker() {
@@ -946,6 +954,17 @@ impl job::Backend for Backend {
             Engine::Render => self.try_render_early(packet),
             Engine::Compute => self.try_compute_early(packet),
         }
+    }
+
+    fn try_publish_queued(&self, packet: &Arc<Packet>) -> Option<Result> {
+        match packet.engine() {
+            Engine::Render => self.try_render_queued(packet),
+            Engine::Compute => self.try_compute_queued(packet),
+        }
+    }
+
+    fn use_rt_scheduler(&self) -> bool {
+        self.context.is_m5()
     }
 
     fn count_backlog(&self, packet: &Packet) {

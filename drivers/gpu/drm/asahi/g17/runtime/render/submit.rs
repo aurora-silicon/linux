@@ -7,7 +7,7 @@ use crate::g17::{
     job::Packet,
     queue::admission::{RenderLease, Request},
 };
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{fence, Ordering};
 use kernel::{
     prelude::*,
     sync::Arc,
@@ -405,9 +405,12 @@ impl Backend {
         Ok(())
     }
 
-    /// Gives idle render backing back under capacity pressure. Returns whether
-    /// anything was returned, in which case the caller retries at once.
-    fn reclaim_render_capacity(&self) -> Result<bool> {
+    /// Gives idle render and compute backing back under capacity pressure.
+    /// Returns whether backing was actually freed and unmapped, in which case
+    /// the caller may retry immediately; publishing a firmware release without
+    /// freeing anything returns `false` and wakes the event worker so the
+    /// caller waits for consumption instead of spinning.
+    pub(super) fn reclaim_render_capacity(&self) -> Result<bool> {
         let mut deferred = DeferredBatch::reclaim()?;
         // Idle pools go back only while the shared window is short.
         let pools = self.lower_window_short(self.render_lower_span());
@@ -436,13 +439,11 @@ impl Backend {
                     0,
                 )?;
                 if published != 0 {
+                    fence(Ordering::SeqCst);
                     firmware.primary.notify(crate::g17::MSG_CONTROL_NOTIFY)?;
                 }
             }
-            Ok(published != 0
-                || !deferred.render.is_empty()
-                || !deferred.vacated.is_empty()
-                || !deferred.bindings.is_empty())
+            Ok(published != 0)
         })();
         let freed = !deferred.render.is_empty()
             || !deferred.vacated.is_empty()
@@ -450,10 +451,15 @@ impl Backend {
         deferred.finish();
         if freed {
             self.shared.channels.notify();
+            self.shared.renders.notify();
+        }
+        if matches!(result, Ok(true)) {
+            self.shared.queue_events();
         }
         match result {
-            Err(error) if error == EAGAIN => Ok(false),
-            result => result,
+            Err(error) if error == EAGAIN => Ok(freed),
+            Err(error) => Err(error),
+            Ok(_) => Ok(freed),
         }
     }
 
@@ -744,6 +750,56 @@ impl Backend {
         let result = self.finish_publication_inline(packet, result, &mut deferred);
         packet.set_early_result(result);
         true
+    }
+
+    pub(in crate::g17) fn try_render_queued(&self, packet: &Arc<Packet>) -> Option<Result> {
+        if !self.traversal_inline(packet)
+            || packet.has_failed_input()
+            || packet.completion.check_source_inputs().is_err()
+        {
+            return None;
+        }
+        if let Err(error) = packet.check_firmware_producers() {
+            if !packet.begin_publication() {
+                packet.completion.fail_unpublished(ECANCELED);
+                self.release_backlog(packet);
+                return Some(Err(ECANCELED));
+            }
+            packet.completion.fail_unpublished(error);
+            self.release_backlog(packet);
+            return Some(Err(error));
+        }
+        if packet.completion.sources().is_some()
+            && !matches!(self.sources_published(packet), Ok(true))
+        {
+            return None;
+        }
+        let admission = match self.admission.try_acquire_render(
+            self.owner,
+            self.render_pairs(packet).into(),
+            Request::of(packet),
+        ) {
+            Ok(Some(lease)) => lease,
+            _ => return None,
+        };
+        if !packet.begin_publication() {
+            packet.completion.fail_unpublished(ECANCELED);
+            self.release_backlog(packet);
+            return Some(Err(ECANCELED));
+        }
+        let mut deferred = self.publication_batch();
+        let result = self.render_with_lease(packet, Some(admission), &mut deferred);
+        if matches!(result, Err(error) if error == FALLBACK) && !packet.is_published() {
+            let lease = packet.completion.detach_render_lease();
+            deferred.finish_batch();
+            drop(lease);
+            packet.abandon_publication();
+            return None;
+        }
+        self.release_outer(crate::g17::job::Engine::Render);
+        self.release_backlog(packet);
+        let result = self.finish_publication_inline(packet, result, &mut deferred);
+        Some(result)
     }
 }
 

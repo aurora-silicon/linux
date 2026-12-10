@@ -277,6 +277,9 @@ pub(super) struct Registry {
     /// Control word of each completion-ring slot as of the last scan that read it.
     completion_seen: KVVec<u64>,
     teardown: super::teardown::Pending,
+    /// Vacated compute descriptor rings the firmware may still store through
+    /// (`compute::ParkedRing`), at most `compute::MAX_PARKED`.
+    parked: KVec<compute::ParkedRing>,
 }
 
 impl Registry {
@@ -340,6 +343,7 @@ impl Registry {
                 seen
             },
             teardown: super::teardown::Pending::new()?,
+            parked: KVec::with_capacity(compute::MAX_PARKED, GFP_KERNEL)?,
         })
     }
 
@@ -959,14 +963,36 @@ impl Registry {
         pages: crate::g17::freelist::Pages,
         ring: compute::DescriptorRing,
     ) -> Result<(super::freelist::PoolDescriptor, Option<compute::Vacated>)> {
-        let mut queue = self
-            .compute
-            .iter_mut()
-            .flatten()
-            .filter_map(|entry| entry.queue.as_deref_mut())
-            .find(|queue| queue.qid() == qid)
-            .ok_or(EAGAIN)?;
-        queue.rearm(pages, ring)
+        let withheld = self.withheld();
+        let park_room = self.parked.len() < compute::MAX_PARKED;
+        let (descriptor, mut vacated) = {
+            let mut queue = self
+                .compute
+                .iter_mut()
+                .flatten()
+                .filter_map(|entry| entry.queue.as_deref_mut())
+                .find(|queue| queue.qid() == qid)
+                .ok_or(EAGAIN)?;
+            queue.rearm(pages, ring, withheld, park_room)?
+        };
+        self.park(vacated.as_mut())?;
+        Ok((descriptor, vacated))
+    }
+
+    /// Work retired without its stamps is still in the firmware, which stores the stamps it
+    /// withheld behind it only when it drains it (`compute::ring_owed`).
+    fn withheld(&self) -> bool {
+        self.compute.iter().flatten().filter_map(|entry| entry.queue.as_deref()).any(|queue| queue.owes_stamps())
+            || self.render_owes_stamps()
+    }
+
+    /// Takes a ring the firmware may still store through out of `vacated` and parks it. The
+    /// caller checked the room (`park_room`), reserved at probe.
+    fn park(&mut self, vacated: Option<&mut compute::Vacated>) -> Result {
+        if let Some(ring) = vacated.and_then(|vacated| vacated.take_park()) {
+            self.parked.push_within_capacity(ring).map_err(|_| EIO)?;
+        }
+        Ok(())
     }
 
     /// Reserves the vacant queue `qid` for `owner`'s re-arm, as [`Self::bind_reusable`] does for a
@@ -1098,7 +1124,24 @@ impl Registry {
         let consumer = init.control_consumer()?.load(Ordering::Relaxed);
         let producer = init.control_producer()?.load(Ordering::Relaxed);
         super::channel::observe_control(consumer, producer);
+        // Work retired without its stamps is still in the firmware, which stores the stamps it
+        // withheld behind it only when it drains it (`compute::ring_owed`).
+        let withheld = self.withheld();
         let mut freed = 0;
+        let mut index = 0;
+        while index < self.parked.len() {
+            if !deferred.vacated_room() { break; }
+            let qid = self.parked[index].qid();
+            let stamp = self.compute.iter().flatten().filter_map(|entry| entry.queue.as_deref())
+                .find(|queue| queue.qid() == qid)
+                .map(|queue| queue.stamp());
+            if self.parked[index].releasable(stamp, withheld) {
+                deferred.defer_vacated(compute::Vacated::parked(self.parked.swap_remove(index)));
+                freed += 1;
+            } else {
+                index += 1;
+            }
+        }
         for mut queue in self
             .compute
             .iter_mut()
@@ -1106,7 +1149,12 @@ impl Registry {
             .filter_map(|entry| entry.queue.as_deref_mut())
         {
             if !deferred.vacated_room() { break; }
-            if let Some(vacated) = queue.observe_vacancy(consumer, producer)? {
+            let park_room = self.parked.len() < compute::MAX_PARKED;
+            if let Some(mut vacated) = queue.observe_vacancy(consumer, producer, withheld, park_room)? {
+                if let Some(ring) = vacated.take_park() {
+                    // `park_room` checked the capacity, reserved at probe.
+                    self.parked.push_within_capacity(ring).map_err(|_| EIO)?;
+                }
                 deferred.defer_vacated(vacated);
                 freed += 1;
             }
@@ -2602,9 +2650,17 @@ impl DeferredBatch {
         }
         self.has_source_completions = false;
         self.source_count = 0;
+        unsafe extern "C" {
+            fn asahi_g17_rt_ev_begin_inline();
+            fn asahi_g17_rt_ev_end_inline();
+        }
+        // SAFETY: no-op outside `aurora_g17_rt_ev`; drains woken RtSchedulers inline.
+        unsafe { asahi_g17_rt_ev_begin_inline() };
         for value in self.values.drain_all() {
             value.finish();
         }
+        // SAFETY: paired with `asahi_g17_rt_ev_begin_inline` on this same thread.
+        unsafe { asahi_g17_rt_ev_end_inline() };
         for binding in self.bindings.drain_all() {
             drop(binding);
         }
@@ -3906,7 +3962,6 @@ impl Backend {
         let bound_count = self.context.compute_binding_count() as usize;
         if bound_count == 0
             || bound_count > super::pairs::COMPUTE_CHANNELS_MAX
-            || (bound_count > 1 && packet.order.wait_through[1].is_some())
             || packet.cancel_requested()
             || packet.completion.status().get() != 0
             || self.admission_open().is_err()
@@ -3929,17 +3984,32 @@ impl Backend {
             && packet.order.wait_through[0].is_some()
             && self.context.render_active() != 0
         {
-            let state = self.shared.state.lock();
-            let firmware = (*state).as_deref()?;
-            if !lease.is_current()
-                || firmware.recovery.pending()
-                || firmware.queues.render.replay_parked()
-            {
-                return None;
-            }
-            match firmware.queues.render_prefix(self.owner, packet) {
-                Ok(frontier) => Some(frontier),
-                Err(error) => return Some(Err(error)),
+            let fast = if !super::queue::render::any_replay_parked() && lease.is_current() {
+                packet.order.wait_through[0].and_then(|through| {
+                    self.context.try_render_frontier(
+                        generation,
+                        through,
+                        packet.completion.status(),
+                    )
+                })
+            } else {
+                None
+            };
+            if let Some(frontier) = fast {
+                Some(frontier)
+            } else {
+                let state = self.shared.state.lock();
+                let firmware = (*state).as_deref()?;
+                if !lease.is_current()
+                    || firmware.recovery.pending()
+                    || firmware.queues.render.replay_parked()
+                {
+                    return None;
+                }
+                match firmware.queues.render_prefix(self.owner, packet) {
+                    Ok(frontier) => Some(frontier),
+                    Err(error) => return Some(Err(error)),
+                }
             }
         } else {
             None
@@ -3982,7 +4052,10 @@ impl Backend {
         //   ([`super::pairs::overlaps`]); from there it takes the least-loaded channel (oldest
         //   `last_published` breaks ties), falling back to add a sibling only when every bound
         //   channel already has >= 1 kick in flight (`all_busy`).
-        let target_idx = if cached_count == 1 || !fans_out {
+        let target_idx = if cached_count == 1
+            || !fans_out
+            || packet.order.wait_through[1].is_some()
+        {
             0
         } else {
             let (primary_configuring, primary_active, _) = primary.load_hint();
@@ -4016,6 +4089,44 @@ impl Backend {
             }
         };
         let target_cell = cells[target_idx].as_ref()?;
+        if cached_count > 1 && packet.order.wait_through[1].is_some() {
+            let require_visible = self
+                .shared
+                .m5_board
+                .is_some_and(|board| board.firmware_cross_waits());
+            for (idx, cell) in cells.iter().enumerate() {
+                if idx == target_idx {
+                    continue;
+                }
+                let Some(cell) = cell else {
+                    continue;
+                };
+                let Some(queue) = cell.lock() else {
+                    return None;
+                };
+                if queue.spared_pending()
+                    || !matches!(queue.matches(self.owner, queue.qid(), &self.context), Ok(true))
+                {
+                    return None;
+                }
+                match queue.dependency_checked(
+                    self.owner,
+                    packet.completion.status(),
+                    packet.order.wait_through[1],
+                    0,
+                    require_visible,
+                ) {
+                    Ok(Some(dep)) => {
+                        if direct_frontier.insert_kick_order(dep).is_err() {
+                            return None;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) if error == EAGAIN => return None,
+                    Err(error) => return Some(Err(error)),
+                }
+            }
+        }
         // Full effort is applied by the device-mutex path when it is not already.
         let direct = port.begin_direct_submission()?;
         self.shared.note_submitter();
@@ -4205,7 +4316,9 @@ impl Backend {
             match domain.wait(observed) {
                 Ok(Some(fence)) => {
                     // Registered first: the event worker polls outer consumption only for waiters.
-                    self.shared.queue_events();
+                    if initial == Readiness::Outer {
+                        self.shared.queue_events();
+                    }
                     return Some(fence);
                 }
                 Ok(None) => continue,
@@ -4522,6 +4635,48 @@ impl Backend {
         true
     }
 
+    pub(super) fn try_compute_queued(&self, packet: &Arc<super::job::Packet>) -> Option<Result> {
+        if !self.traversal_inline(packet)
+            || packet.has_failed_input()
+            || packet.completion.check_source_inputs().is_err()
+        {
+            return None;
+        }
+        if let Err(error) = packet.check_firmware_producers() {
+            if !packet.begin_publication() {
+                packet.completion.fail_unpublished(ECANCELED);
+                self.release_backlog(packet);
+                return Some(Err(ECANCELED));
+            }
+            packet.completion.fail_unpublished(error);
+            self.release_backlog(packet);
+            return Some(Err(error));
+        }
+        if !packet.begin_publication() {
+            packet.completion.fail_unpublished(ECANCELED);
+            self.release_backlog(packet);
+            return Some(Err(ECANCELED));
+        }
+        let mut deferred = self.publication_batch();
+        let result = match self.compute_direct_packet(packet, &mut deferred) {
+            Some(result) => result,
+            None => match deferred.ensure() {
+                Ok(batch) => self.compute_inline(packet, batch),
+                Err(error) => Err(error),
+            },
+        };
+        if matches!(result, Err(error) if error == render::FALLBACK) && !packet.is_published() {
+            deferred.finish_batch();
+            packet.abandon_publication();
+            return None;
+        }
+        self.hold_claim(None);
+        self.release_outer(crate::g17::job::Engine::Compute);
+        self.release_backlog(packet);
+        let result = self.finish_publication_inline(packet, result, &mut deferred);
+        Some(result)
+    }
+
     fn compute_direct_packet(
         &self,
         packet: &Arc<super::job::Packet>,
@@ -4703,7 +4858,11 @@ impl Backend {
         let check = || {
             if packet.cancel_requested() { return Err(ECANCELED); }
             self.admission_open()?;
-            if packet.completion.status().get() != 0 { return Err(EIO); }
+            if packet.context.outlived_firmware()
+                || packet.completion.status().get() != 0
+            {
+                return Err(EIO);
+            }
             Ok(())
         };
         let admission = Admission::new(deadline, &check);
@@ -4959,7 +5118,7 @@ impl super::Firmware {
     /// Both processors are stopped and their owner detached before this call.
     /// Error fences release their command mappings without the device mutex
     /// or an allocation-dependent collector.
-    fn finish_stopped_queues(&mut self) {
+    pub(in crate::g17) fn finish_stopped_queues(&mut self) {
         self.stop_render();
         for mut queue in self
             .queues
@@ -5042,6 +5201,11 @@ impl super::Shared {
         let firmware = {
             let mut state = self.state.lock();
             if let Some(firmware) = (*state).as_deref_mut() {
+                // A firmware told to stop parks itself first: its CPUs then stop with nothing
+                // in flight, and the next probe boots it again from the memory it was handed.
+                if !self.crashed.load(Ordering::Acquire) {
+                    firmware.park();
+                }
                 if let Some(secondary) = firmware.secondary.as_mut() {
                     secondary.stop();
                 }
@@ -5064,6 +5228,7 @@ impl super::Shared {
             firmware.finish_stopped_queues();
             // RTKit destruction still dereferences the mailbox provider.
             drop(firmware);
+            self.power_off_after_stop();
         }
     }
 }
@@ -5091,6 +5256,7 @@ impl super::Firmware {
     ) -> Result<Option<u64>> {
         let mut freed = false;
         let mut releasing = false;
+        let withheld = self.queues.withheld();
         for mut queue in self
             .queues
             .compute
@@ -5102,7 +5268,12 @@ impl super::Firmware {
             queue.recycle_killed()?;
             queue.recycle_quarantined_idle()?;
             if deferred.vacated_room() {
-                if let Some(vacated) = queue.take_recycled_ring() {
+                let park_room = self.queues.parked.len() < compute::MAX_PARKED;
+                if let Some(mut vacated) = queue.take_recycled_ring(withheld, park_room) {
+                    if let Some(ring) = vacated.take_park() {
+                        // `park_room` checked the capacity, reserved at probe.
+                        self.queues.parked.push_within_capacity(ring).map_err(|_| EIO)?;
+                    }
                     deferred.defer_vacated(vacated);
                     freed = true;
                 }

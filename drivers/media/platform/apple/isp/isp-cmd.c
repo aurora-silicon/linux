@@ -554,6 +554,24 @@ int isp_cmd_ch_cnr_start(struct apple_isp *isp, u32 chan)
 	return CISP_SEND_IN(isp, args);
 }
 
+int isp_cmd_ch_face_detection_enable(struct apple_isp *isp, u32 chan)
+{
+	struct cmd_ch_face_detection args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_FACE_DETECTION_ENABLE),
+		.chan = chan,
+	};
+	return CISP_SEND_IN(isp, args);
+}
+
+int isp_cmd_ch_face_detection_start(struct apple_isp *isp, u32 chan)
+{
+	struct cmd_ch_face_detection args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_FACE_DETECTION_START),
+		.chan = chan,
+	};
+	return CISP_SEND_IN(isp, args);
+}
+
 int isp_cmd_ch_mbnr_enable(struct apple_isp *isp, u32 chan, u32 use_case,
 			   u32 mode, u32 enable_chroma)
 {
@@ -797,6 +815,17 @@ int isp_cmd_ch_ae_stability_to_stable_set(struct apple_isp *isp, u32 chan,
 		.opcode = CISP_OPCODE(CISP_CMD_CH_AE_STABILITY_TO_STABLE_SET),
 		.chan = chan,
 		.stability = stability,
+	};
+	return CISP_SEND_IN(isp, args);
+}
+
+int isp_cmd_ch_max_frame_rate_allow_set(struct apple_isp *isp, u32 chan,
+					u32 framerate)
+{
+	struct cmd_ch_max_frame_rate_allow_set args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_MAX_FRAME_RATE_ALLOW),
+		.chan = chan,
+		.framerate = framerate,
 	};
 	return CISP_SEND_IN(isp, args);
 }

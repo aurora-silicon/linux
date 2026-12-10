@@ -30,6 +30,7 @@ mod g16;
 mod g18;
 #[cfg(CONFIG_DRM_ASAHI_M5)]
 mod m5;
+mod boot_memory;
 mod gpu;
 #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
 mod g14_v27_2;
@@ -51,6 +52,7 @@ mod queue;
 mod queue_share;
 mod regs;
 mod retain;
+mod rt_scs;
 mod slotalloc;
 mod stats;
 mod stats_busy;
@@ -111,6 +113,8 @@ impl kernel::InPlaceModule for DriverModule {
     fn init(module: &'static kernel::ThisModule) -> impl PinInit<Self, Error> {
         // SAFETY: Module init runs once, before either adapter is registered below.
         unsafe { binding::init() };
+        // SAFETY: Module init runs once, before either adapter is registered below.
+        unsafe { boot_memory::init() };
         // SAFETY: Module init runs once, before either adapter is registered below.
         unsafe { queue_share::init() };
         // SAFETY: Module init runs once, before either adapter is registered below.

@@ -52,6 +52,12 @@ enum { IRQ_NONE, IRQ_HANDLED, IRQ_WAKE_THREAD };
 #define dev_info(d, ...) ((void)(d))
 #define spin_lock_irqsave(l,f) ((void)(l),(f)=0)
 #define spin_unlock_irqrestore(l,f) ((void)(l),(void)(f))
+struct mutex { int dummy; };
+#define mutex_lock(m) ((void)(m))
+#define mutex_unlock(m) ((void)(m))
+#define BRCMF_PCIE_L1_HOLD_S2IDLE BIT(0)
+#define BRCMF_PCIE_L1_HOLD_UNASSOC BIT(1)
+#define BRCMF_PCIE_L1_HOLD_ALL (BRCMF_PCIE_L1_HOLD_S2IDLE | BRCMF_PCIE_L1_HOLD_UNASSOC)
 #define BRCMF_MAX_IFS 4
 #define BRCMF_H2D_HOST_D3_INFORM 3
 #define BRCMF_H2D_HOST_D0_INFORM 0
@@ -72,11 +78,16 @@ struct brcmf_if { struct brcmf_cfg80211_vif *vif; struct brcmf_pub *drvr; struct
  unsigned netif_stop; int netif_stop_lock, bsscfgidx; };
 struct device { void *data; };
 struct pci_dev { struct device dev; int irq; bool state_saved; unsigned short device; };
+struct work_struct { bool queued, on_freezable_wq; };
 struct brcmf_pciedev_info { bool mbdata_completed, intr, ready, timer, sleep_reset_blocked, setup_complete;
- bool reset_wanted;
- bool wowl_irq, wowl_enabled, irq_wake_enabled, wowl_sleeping, fwseed, s2idle_d0, s2idle_l1_suppressed;
- bool irq_allocated, unmasked, d3_suspended, have_msi, wowl_deep;
- int state, mbdata_resp_wait; struct { u32 ramsize; } *ci; struct pci_dev *pdev;
+ bool setup_failed, reset_wanted;
+ bool wowl_irq, wowl_enabled, irq_wake_enabled, wowl_sleeping, fwseed, s2idle_d0;
+ struct mutex l1_hold_lock;
+ struct work_struct l1_hold_work;
+ u8 l1_hold_mask;
+ bool link_active;
+ bool irq_allocated, unmasked, d3_suspended, have_msi, wowl_deep, wowl_deep_hot;
+ int state, setup_wait, mbdata_resp_wait; struct { u32 ramsize; } *ci; struct pci_dev *pdev;
  struct { u32 tcm_base_address; } shared;
  struct { int intmask, mailboxmask, mailboxint; } *reginfo; };
 struct pcie_priv { struct brcmf_pciedev_info *devinfo; };
@@ -91,11 +102,11 @@ struct brcmf_cfg80211_info { struct brcmf_pub *pub;
 unsigned long scan_status; struct wiphy *wiphy;
 struct {struct brcmf_cfg80211_vif *first;} vif_list;
 struct {bool active, nd_enabled, lpas; int pre_pmmode;} wowl;
+bool radio_downed;
 struct {int work, lock;} ps_nap; };
 struct wiphy { struct brcmf_cfg80211_info *cfg; };
 struct regulatory_request { char alpha2[2]; int initiator; };
 struct brcmf_fil_country_le { char alpha2[2]; __le32 rev; char ccode[4]; };
-struct work_struct { bool queued; };
 struct brcmf_msgbuf_work_item { struct brcmf_msgbuf_work_item *next; };
 struct brcmf_msgbuf { struct brcmf_pub *drvr; bool tx_suspended;
  struct work_struct flowring_work, txflow_work; void *txflow_wq;
@@ -155,9 +166,21 @@ static void brcmf_msgbuf_txflow(struct brcmf_msgbuf *m,u32 i) {
  (void)i;assert(!m->tx_suspended && devinfo.state==BRCMFMAC_PCIE_STATE_UP);txflows++;
 }
 #define kfree free
-static bool schedule_work(struct work_struct *w) {w->queued=true;return true;}
-static bool queue_work(void *q,struct work_struct *w) {(void)q;return schedule_work(w);}
+static int freezable_wq_sentinel;
+static void *system_freezable_wq = &freezable_wq_sentinel;
+static bool wq_frozen;
+static unsigned l1_hold_cancels;
+static int aspm_at_pci_save;
+static bool schedule_work(struct work_struct *w) {w->queued=true;w->on_freezable_wq=false;return true;}
+static bool queue_work(void *q,struct work_struct *w) {w->queued=true;w->on_freezable_wq=(q==system_freezable_wq);return true;}
+static bool flush_work(struct work_struct *w) {assert(!(wq_frozen && w->queued && w->on_freezable_wq));w->queued=false;return true;}
+#define dev_warn_ratelimited(dev, ...) ((void)(dev))
 static void cancel_work_sync(struct work_struct *w) {
+ if (w == &devinfo.l1_hold_work) {
+  w->queued = false;
+  l1_hold_cancels++;
+  return;
+ }
  assert(msgbuf.tx_suspended);w->queued=false;cancels++;
 }
 static void brcmf_pcie_fwcon_timer(struct brcmf_pciedev_info *d,bool on) {d->timer=on;}
@@ -166,7 +189,8 @@ static void brcmf_pcie_fwcon_timer(struct brcmf_pciedev_info *d,bool on) {d->tim
 #define BRCM_PCIE_4378_DEVICE_ID 0x4425
 #define PCIE_LINK_STATE_L1 BIT(1)
 static int pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
-static bool device_may_wakeup(struct device *d) {(void)d;return true;}
+static bool wakeup_enabled = true;
+static bool device_may_wakeup(struct device *d) {(void)d;return wakeup_enabled;}
 static int wake_error, save_error, aspm_disable_error;
 static unsigned d3_informs, d0_informs, aspm_disables, aspm_restores;
 static int aspm_suppressed_mask;
@@ -180,7 +204,7 @@ static void pcie_aspm_sleep_restore(struct pci_dev *p, int state) {
  aspm_restores++; aspm_suppressed_mask &= ~state;
 }
 static int enable_irq_wake(int irq) {(void)irq;return wake_error;}
-static int pci_save_state(struct pci_dev *p) {if(save_error)return save_error;p->state_saved=true;return 0;}
+static int pci_save_state(struct pci_dev *p) {if(save_error)return save_error;aspm_at_pci_save=aspm_suppressed_mask;p->state_saved=true;return 0;}
 static int irq_depth; static unsigned kicks, sync_irqs, bar_reads, resumed_calls;
 static int last_resumed_err;
 static bool device_present, sleep_owned, relayed;
@@ -283,14 +307,45 @@ static int observe_reinit(struct brcmf_if *ifp_arg, int cmd) {
  assert(cmd == reinit_step);
  return ++reinit_step == fail_step ? -EIO : 0;
 }
+static unsigned radio_up_get_pm, radio_up_calls, radio_up_set_pm;
+static bool radio_fail_get_pm, radio_fail_up;
+static bool is_station_reinit(void) {
+ return ifp[0].vif && ifp[0].vif->wdev.iftype == NL80211_IFTYPE_STATION &&
+  test_bit(BRCMF_VIF_STATUS_READY, &ifp[0].vif->sme_state);
+}
 static int brcmf_fil_cmd_int_get(struct brcmf_if *i, int cmd, u32 *value) {
  *value = configured_pm;
+ if (cfg.suspended && cmd == BRCMF_C_GET_PM && (!is_station_reinit() || radio_fail_get_pm)) {
+  assert(i == &ifp[0] && bus.state == BRCMF_BUS_UP && devinfo.ready && devinfo.intr);
+  radio_up_get_pm++;
+  return radio_fail_get_pm ? -EIO : 0;
+ }
  return observe_reinit(i, cmd);
 }
+static unsigned suspend_downs;
 static int brcmf_fil_cmd_int_set(struct brcmf_if *i, int cmd, int value) {
  if (cfg.wowl.active) {
   can_command();
   return 0;
+ }
+ if (!cfg.suspended && cmd == BRCMF_C_DOWN) {
+  can_command();
+  assert(value == 1);
+  suspend_downs++;
+  return 0;
+ }
+ if (cfg.suspended && (!is_station_reinit() || radio_fail_get_pm || radio_fail_up)) {
+  assert(i == &ifp[0] && bus.state == BRCMF_BUS_UP && devinfo.ready && devinfo.intr);
+  if (cmd == BRCMF_C_UP) {
+   assert(value == 1);
+   radio_up_calls++;
+   return radio_fail_up ? -EIO : 0;
+  }
+  if (cmd == BRCMF_C_SET_PM) {
+   assert(value == configured_pm);
+   radio_up_set_pm++;
+   return 0;
+  }
  }
  assert(value == (cmd == BRCMF_C_SET_PM ? configured_pm : 1));
  return observe_reinit(i, cmd);
@@ -336,8 +391,11 @@ static void reset(void) {
  devinfo.shared.tcm_base_address=0x800;tcm_shared=0;relayed=false;
  country_gets=sets=bands=txflows=creates=cancels=removes=probes=0;
  failure=translation=d0_error=probe_error=wake_error=save_error=aspm_disable_error=0;
- ack=true;retain=1;d3_informs=d0_informs=aspm_disables=aspm_restores=0;aspm_suppressed_mask=0;
- pm_suspend_target_state=PM_SUSPEND_TO_IDLE;feats=0;
+ ack=true;retain=1;d3_informs=d0_informs=aspm_disables=aspm_restores=0;aspm_suppressed_mask=0;aspm_at_pci_save=0;
+ wq_frozen=false;l1_hold_cancels=0;
+ pm_suspend_target_state=PM_SUSPEND_TO_IDLE;feats=0;wakeup_enabled=true;
+ suspend_downs=radio_up_get_pm=radio_up_calls=radio_up_set_pm=0;
+ radio_fail_get_pm=radio_fail_up=false;
 }
 static void hint(const char *a) {
  struct regulatory_request r={.alpha2={a[0],a[1]}};brcmf_cfg80211_reg_notifier(&wiphy,&r);
@@ -534,7 +592,7 @@ for(int up=0;up<2;up++)for(int fail=0;fail<2;fail++) {
   * again without it; s2idle, and a bus with a real wake line, keep it. */
  for(int relay=0;relay<2;relay++)for(int only=0;only<2;only++)for(int deep=0;deep<2;deep++) {
   static struct cfg80211_wowlan magic={.magic_pkt=true};
-  reset();vif_up=true;wowl_offs=wowl_configs=0;bus.wowl_s2idle_only=only;feats=BIT(BRCMF_FEAT_WOWL);
+  reset();vif_up=true;wowl_offs=wowl_configs=0;cancels=0;bus.wowl_s2idle_only=only;feats=BIT(BRCMF_FEAT_WOWL);
   bus.wowl_deep_relay=relay;
   cfg.scan_status=BIT(BRCMF_SCAN_STATUS_BUSY);
   pm_suspend_target_state=deep?PM_SUSPEND_ON:PM_SUSPEND_TO_IDLE;
@@ -569,21 +627,21 @@ for(int up=0;up<2;up++)for(int fail=0;fail<2;fail++) {
   assert(link_downs==2 && link_waits==1 && conn.link_down.done && !off.link_down.done);cases++;
  }
  /* BCM4378 (Apple M1) suppresses ASPM L1 from prepare() through complete()
-  * on s2idle only, leaving runtime ASPM intact while awake and leaving other
-  * chips and non-s2idle sleeps untouched. */
+  * on s2idle and while unassociated, restoring full runtime ASPM once
+  * associated and awake, while leaving other chips and non-s2idle sleeps untouched. */
  for(int fail=0;fail<2;fail++) {
   reset();devinfo.fwseed=true;pdev.device=BRCM_PCIE_4378_DEVICE_ID;
   aspm_disable_error=fail?-EIO:0;
   int ret=brcmf_pcie_pm_prepare(&device);
   if(fail) {
-   assert(ret==-EIO && !devinfo.s2idle_l1_suppressed && !aspm_suppressed_mask);
+   assert(ret==-EIO && !devinfo.l1_hold_mask && !aspm_suppressed_mask);
    brcmf_pcie_pm_complete(&device);
    assert(!aspm_restores);cases++;continue;
   }
-  assert(!ret && devinfo.s2idle_l1_suppressed && aspm_disables==1);
+  assert(!ret && devinfo.l1_hold_mask==BRCMF_PCIE_L1_HOLD_S2IDLE && aspm_disables==1);
   assert(aspm_suppressed_mask==PCIE_LINK_STATE_L1);
   brcmf_pcie_pm_complete(&device);
-  assert(!devinfo.s2idle_l1_suppressed && aspm_restores==1 && !aspm_suppressed_mask);
+  assert(!devinfo.l1_hold_mask && aspm_restores==1 && !aspm_suppressed_mask);
   brcmf_pcie_pm_complete(&device);
   assert(aspm_restores==1);cases++;
  }
@@ -593,9 +651,59 @@ for(int up=0;up<2;up++)for(int fail=0;fail<2;fail++) {
   pdev.device=(mode==1)?0x4433:BRCM_PCIE_4378_DEVICE_ID;
   pm_suspend_target_state=(mode==2)?PM_SUSPEND_ON:PM_SUSPEND_TO_IDLE;
   assert(!brcmf_pcie_pm_prepare(&device));
-  assert(!devinfo.s2idle_l1_suppressed && !aspm_disables && !aspm_suppressed_mask);
+  assert(!devinfo.l1_hold_mask && !aspm_disables && !aspm_suppressed_mask);
   brcmf_pcie_pm_complete(&device);
   assert(!aspm_restores);cases++;
+ }
+ /* Unassociated BCM4378 suppresses ASPM L1 and restores it on association;
+  * overlapping s2idle holds keep L1 suppressed until both reasons clear. */
+ {
+  reset();devinfo.fwseed=true;pdev.device=BRCM_PCIE_4378_DEVICE_ID;
+  brcmf_pcie_set_link_active(&device, false);
+  assert(devinfo.l1_hold_work.queued && !devinfo.link_active);
+  devinfo.l1_hold_work.queued=false;
+  brcmf_pcie_l1_hold_work(&devinfo.l1_hold_work);
+  assert(devinfo.l1_hold_mask==BRCMF_PCIE_L1_HOLD_UNASSOC && aspm_disables==1 && aspm_suppressed_mask==PCIE_LINK_STATE_L1);
+  /* s2idle prepare while unassociated adds S2IDLE without double-disabling. */
+  assert(!brcmf_pcie_pm_prepare(&device));
+  assert(devinfo.l1_hold_mask==BRCMF_PCIE_L1_HOLD_ALL && aspm_disables==1);
+  /* s2idle complete drops S2IDLE but keeps L1 suppressed while still unassociated. */
+  brcmf_pcie_pm_complete(&device);
+  assert(devinfo.l1_hold_mask==BRCMF_PCIE_L1_HOLD_UNASSOC && !aspm_restores && aspm_suppressed_mask==PCIE_LINK_STATE_L1);
+  /* Associating clears UNASSOC and restores L1. */
+  brcmf_pcie_set_link_active(&device, true);
+  assert(devinfo.l1_hold_work.queued && devinfo.link_active);
+  devinfo.l1_hold_work.queued=false;
+  brcmf_pcie_l1_hold_work(&devinfo.l1_hold_work);
+  assert(!devinfo.l1_hold_mask && aspm_restores==1 && !aspm_suppressed_mask);
+  cases++;
+ }
+ /* Non-BCM4378 and non-fwseed chips ignore link-active L1 holds. */
+ for(int mode=0;mode<2;mode++) {
+  reset();
+  devinfo.fwseed=(mode!=0);
+  pdev.device=(mode==1)?0x4433:BRCM_PCIE_4378_DEVICE_ID;
+  brcmf_pcie_set_link_active(&device, false);
+  assert(!devinfo.l1_hold_work.queued && !devinfo.l1_hold_mask && !aspm_disables);
+  cases++;
+ }
+ /* Queuing l1_hold_work during suspend (e.g. non-WoWLAN disassociation after
+  * freezable workqueues are frozen) must not wait on a frozen workqueue, and
+  * enter_D3 must synchronously apply the UNASSOC hold before pci_save_state(). */
+ {
+  reset();devinfo.fwseed=true;pdev.device=BRCM_PCIE_4378_DEVICE_ID;
+  devinfo.link_active=true;
+  wq_frozen=true;
+  brcmf_pcie_set_link_active(&device, false);
+  assert(devinfo.l1_hold_work.queued && !devinfo.l1_hold_work.on_freezable_wq);
+  assert(!brcmf_pcie_pm_enter_D3(&device) && devinfo.s2idle_d0);
+  assert(!devinfo.l1_hold_work.queued && l1_hold_cancels==1);
+  assert(devinfo.l1_hold_mask==BRCMF_PCIE_L1_HOLD_UNASSOC);
+  assert(aspm_at_pci_save==PCIE_LINK_STATE_L1 && aspm_suppressed_mask==PCIE_LINK_STATE_L1);
+  assert(!brcmf_pcie_pm_leave_D3(&device));
+  assert(devinfo.l1_hold_mask==BRCMF_PCIE_L1_HOLD_UNASSOC && aspm_suppressed_mask==PCIE_LINK_STATE_L1);
+  wq_frozen=false;
+  cases++;
  }
  /* D3 suspend sets d3_suspended, drains in-flight IRQs, masks the dongle,
   * and short-circuits quick_check_isr without touching BAR0; hot resume
@@ -661,12 +769,14 @@ for(int up=0;up<2;up++)for(int fail=0;fail<2;fail++) {
  assert(resumed_calls==1 && last_resumed_err==-EUCLEAN && !removes && !probes);
  assert(brcmf_pcie_quick_check_isr(0,&devinfo)==IRQ_NONE && bar_reads==1);cases++;
  /* WoWLAN in a firmware sleep the platform relays the wake for: prepare() decides it
-  * from the DT wake source, device_may_wakeup() and the platform; complete() forgets it. */
- for(int relay=0;relay<2;relay++)for(int deep=0;deep<2;deep++)for(int irq=0;irq<2;irq++) {
-  reset();relayed=relay;devinfo.wowl_irq=irq;
+  * from the DT wake source, the DT hot-resume property, device_may_wakeup() and the
+  * platform; complete() forgets it. */
+ for(int relay=0;relay<2;relay++)for(int deep=0;deep<2;deep++)for(int irq=0;irq<2;irq++)
+ for(int hot=0;hot<2;hot++) {
+  reset();relayed=relay;devinfo.wowl_irq=irq;devinfo.wowl_deep_hot=hot;
   pm_suspend_target_state=deep?PM_SUSPEND_ON:PM_SUSPEND_TO_IDLE;
   assert(!brcmf_pcie_pm_prepare(&device));
-  assert(bus.wowl_deep_relay==(relay&&deep&&irq));
+  assert(bus.wowl_deep_relay==(relay&&deep&&irq&&hot));
   brcmf_pcie_pm_complete(&device);assert(!bus.wowl_deep_relay && !devinfo.wowl_deep);cases++;
  }
  /* Not relayed: an armed MSI wake still refuses a deeper sleep. */
@@ -691,6 +801,97 @@ for(int up=0;up<2;up++)for(int fail=0;fail<2;fail++) {
  /* An ordinary deep sleep never trusts the RAM word: a cleared mask is a reprobe. */
  reset();pm_suspend_target_state=PM_SUSPEND_ON;assert(!brcmf_pcie_pm_enter_D3(&device));
  retain=0;tcm_shared=0x800;assert(!brcmf_pcie_pm_leave_D3(&device) && removes==1 && probes==1);cases++;
+ /* Two consecutive firmware suspends with device_may_wakeup() preserved across
+  * resume (matching apple_pcie_suspend()/resume() restoring PME wake policy):
+  * the second suspend must still see wowl_deep_relay and configure WoWLAN. */
+ {
+  static struct cfg80211_wowlan magic={.magic_pkt=true};
+  reset();vif_up=true;devinfo.wowl_irq=true;devinfo.wowl_deep_hot=true;wakeup_enabled=true;relayed=true;
+  bus.wowl_s2idle_only=true;feats=BIT(BRCMF_FEAT_WOWL);
+  pm_suspend_target_state=PM_SUSPEND_ON;
+  for(int cycle=0;cycle<2;cycle++) {
+   wowl_configs=0;cancels=0;
+   assert(!brcmf_pcie_pm_prepare(&device) && bus.wowl_deep_relay);
+   assert(!brcmf_cfg80211_suspend(&wiphy,&magic) && cfg.suspended && wowl_configs==1);
+   devinfo.wowl_enabled=true;
+   assert(!brcmf_pcie_pm_enter_D3(&device) && devinfo.wowl_deep);
+   assert(wakeup_enabled);
+   assert(!brcmf_pcie_pm_leave_D3(&device));
+   brcmf_pcie_pm_complete(&device);
+   assert(!brcmf_cfg80211_resume(&wiphy) && !cfg.suspended);
+   devinfo.wowl_enabled=false;
+  }
+  assert(wakeup_enabled);
+  cases++;
+ }
+ /* Non-WoWLAN s2idle on an AP-mode primary interface brings the radio back up on resume. */
+ {
+  struct brcmf_cfg80211_vif vif = {
+   .sme_state = BIT(BRCMF_VIF_STATUS_READY),
+   .wdev.iftype = NL80211_IFTYPE_AP,
+  };
+  reset();
+  ifp[0].vif = &vif;
+  cfg.vif_list.first = &vif;
+  configured_pm = 2;
+  pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+  assert(!brcmf_cfg80211_suspend(&wiphy, NULL) && cfg.suspended &&
+         suspend_downs == 1 && cfg.radio_downed);
+  assert(!brcmf_cfg80211_resume(&wiphy) && !cfg.suspended && !cfg.radio_downed &&
+         radio_up_get_pm == 1 && radio_up_calls == 1 && radio_up_set_pm == 1);
+  cases++;
+ }
+ /* Failed GET_PM on non-WoWLAN AP resume still brings radio UP and clears radio_downed. */
+ {
+  struct brcmf_cfg80211_vif vif = {
+   .sme_state = BIT(BRCMF_VIF_STATUS_READY),
+   .wdev.iftype = NL80211_IFTYPE_AP,
+  };
+  reset();
+  ifp[0].vif = &vif;
+  cfg.vif_list.first = &vif;
+  pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+  assert(!brcmf_cfg80211_suspend(&wiphy, NULL) && cfg.suspended &&
+         suspend_downs == 1 && cfg.radio_downed);
+  radio_fail_get_pm = true;
+  assert(brcmf_cfg80211_resume(&wiphy) == -EIO && !cfg.suspended && !cfg.radio_downed &&
+         radio_up_get_pm == 1 && radio_up_calls == 1 && radio_up_set_pm == 0);
+  cases++;
+ }
+ /* Failed UP on non-WoWLAN AP resume keeps radio_downed set and skips SET_PM. */
+ {
+  struct brcmf_cfg80211_vif vif = {
+   .sme_state = BIT(BRCMF_VIF_STATUS_READY),
+   .wdev.iftype = NL80211_IFTYPE_AP,
+  };
+  reset();
+  ifp[0].vif = &vif;
+  cfg.vif_list.first = &vif;
+  pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+  assert(!brcmf_cfg80211_suspend(&wiphy, NULL) && cfg.suspended &&
+         suspend_downs == 1 && cfg.radio_downed);
+  radio_fail_up = true;
+  assert(brcmf_cfg80211_resume(&wiphy) == -EIO && !cfg.suspended && cfg.radio_downed &&
+         radio_up_get_pm == 1 && radio_up_calls == 1 && radio_up_set_pm == 0);
+  cases++;
+ }
+ /* Failed GET_PM on ready-station resume after suspend DOWN still brings radio UP. */
+ {
+  struct brcmf_cfg80211_vif vif = {
+   .sme_state = BIT(BRCMF_VIF_STATUS_READY),
+   .wdev.iftype = NL80211_IFTYPE_STATION,
+  };
+  reset();
+  ifp[0].vif = &vif;
+  cfg.vif_list.first = &vif;
+  pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+  assert(!brcmf_cfg80211_suspend(&wiphy, NULL) && cfg.suspended &&
+         suspend_downs == 1 && cfg.radio_downed);
+  radio_fail_get_pm = true;
+  assert(brcmf_cfg80211_resume(&wiphy) == -EIO && !cfg.suspended && !cfg.radio_downed &&
+         radio_up_get_pm == 1 && radio_up_calls == 1 && radio_up_set_pm == 0);
+  cases++;
+ }
  printf("%u regulatory, TX queue, worker retention and PCIe PM controls passed\n",cases);
  return 0;
 }
@@ -706,10 +907,12 @@ def main():
                                               'resume-join', 'down-error-fence',
                                               'd0-quiesce', 'd0-restore-irq', 'd0-kick',
                                               's2idle-l1-prepare', 's2idle-l1-complete',
+                                              'unassoc-l1-hold', 'unassoc-l1-release',
+                                              'unassoc-l1-suspend-freeze', 'unassoc-l1-d3-sync',
                                               'd3-absent-bar0', 'd3-isr-guard', 'd3-euclean-clear',
                                               's2idle-d0-absent-bar0', 's2idle-d0-cold-reprobe',
                                               's2idle-d0-allones-reprobe', 'wowl-deep-relay',
-                                              'wowl-deep-msi', 'wowl-deep-report'])
+                                              'wowl-deep-msi', 'wowl-deep-report', 'wowl-deep-arm'])
     args = parser.parse_args()
     sources = {name: (DRIVER / (name + '.c')).read_text()
                for name in ('cfg80211', 'core', 'pcie', 'msgbuf')}
@@ -722,6 +925,8 @@ def main():
         'msgbuf': ['brcmf_msgbuf_flowring_worker', 'brcmf_msgbuf_txflow_worker',
                    'brcmf_msgbuf_suspend', 'brcmf_msgbuf_resume'],
         'pcie': ['brcmf_pcie_quick_check_isr', 'brcmf_pcie_unblock_reset',
+                 'brcmf_pcie_l1_hold_update', 'brcmf_pcie_l1_hold_sync',
+                 'brcmf_pcie_l1_hold_work', 'brcmf_pcie_set_link_active',
                  'brcmf_pcie_reprobe', 'brcmf_pcie_wowl_wake', 'brcmf_pcie_wowl_sleep',
                  'brcmf_pcie_s2idle_sleep', 'brcmf_pcie_pm_prepare', 'brcmf_pcie_pm_complete',
                  'brcmf_pcie_wowl_deep_report', 'brcmf_pcie_pm_enter_D3', 'brcmf_pcie_pm_leave_D3'],
@@ -759,6 +964,8 @@ def main():
     elif args.mutation == 'wowl-deep-msi':
         body = body.replace('if (devinfo->wowl_irq && devinfo->wowl_enabled &&\n\t    pm_suspend_target_state == PM_SUSPEND_TO_IDLE)',
                             'if (devinfo->wowl_irq && devinfo->wowl_enabled)')
+    elif args.mutation == 'wowl-deep-arm':
+        body = body.replace('devinfo->wowl_irq && devinfo->wowl_deep_hot &&', 'devinfo->wowl_irq &&')
     elif args.mutation == 'wowl-deep-report':
         body = body.replace('\tdevinfo->wowl_deep = false;\n\tshared', '\tshared')
     elif args.mutation == 'd0-quiesce':
@@ -770,10 +977,23 @@ def main():
     elif args.mutation == 'd0-kick':
         body = body.replace('irq_wake_thread(devinfo->pdev->irq, devinfo);', ';')
     elif args.mutation == 's2idle-l1-prepare':
-        body = body.replace('ret = pcie_aspm_sleep_disable(devinfo->pdev, PCIE_LINK_STATE_L1);',
-                            'ret = 0;')
+        body = body.replace('return brcmf_pcie_l1_hold_update(devinfo, BRCMF_PCIE_L1_HOLD_S2IDLE,\n\t\t\t\t\t true);',
+                            'return 0;')
     elif args.mutation == 's2idle-l1-complete':
-        body = body.replace('pcie_aspm_sleep_restore(devinfo->pdev, PCIE_LINK_STATE_L1);', ';')
+        body = body.replace('brcmf_pcie_l1_hold_update(devinfo, BRCMF_PCIE_L1_HOLD_S2IDLE, false);', ';')
+    elif args.mutation == 'unassoc-l1-hold':
+        body = body.replace('schedule_work(&devinfo->l1_hold_work);', ';')
+    elif args.mutation == 'unassoc-l1-release':
+        body = body.replace('else if (old && !next)', 'else if (false)')
+    elif args.mutation == 'unassoc-l1-suspend-freeze':
+        body = body.replace('schedule_work(&devinfo->l1_hold_work);',
+                            'queue_work(system_freezable_wq, &devinfo->l1_hold_work);')
+        body = body.replace('\tcancel_work_sync(&devinfo->l1_hold_work);\n'
+                            '\tbrcmf_pcie_l1_hold_sync(devinfo);\n',
+                            '\tflush_work(&devinfo->l1_hold_work);\n')
+    elif args.mutation == 'unassoc-l1-d3-sync':
+        body = body.replace('\tcancel_work_sync(&devinfo->l1_hold_work);\n'
+                            '\tbrcmf_pcie_l1_hold_sync(devinfo);\n', '')
     elif args.mutation == 'tx-drain':
         body = body.replace('netif_tx_disable(ifp->ndev);', '(void)ifp;')
     elif args.mutation == 'd3-absent-bar0':

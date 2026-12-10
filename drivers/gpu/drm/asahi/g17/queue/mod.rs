@@ -50,6 +50,7 @@ fn work_state_split_before(
 static FENCE_KEY: Pin<&LockClassKey> = kernel::static_lock_class!();
 
 pub(crate) mod admission;
+pub(crate) mod budget;
 mod outstanding;
 
 use outstanding::Outstanding;
@@ -148,6 +149,8 @@ pub(crate) struct Queue<B: Backend> {
     /// The commands and VM pins of the ioctl being submitted, kept empty between
     /// ioctls so their room is allocated once ([`Self::prepare_submission`]).
     scratch: Scratch,
+    /// What this queue's pending commands may keep allocated.
+    budget: Arc<budget::Budget>,
     /// Persistent parser attachment lists, cleared by count on every submit ioctl
     /// rather than zeroed on the stack.
     attachments: [Attachments; ATTACHMENT_KINDS],
@@ -200,6 +203,7 @@ impl<B: Backend> Queue<B> {
         )?);
         let failures = context.status().failures().finished;
         let usage = Arc::new(crate::usage::Lane::new(usage), GFP_KERNEL)?;
+        let budget = budget::Budget::for_vm(context.status(), budget::UNITS)?;
         KBox::try_init(
             kernel::try_init!(Self {
                 dev: dev.into(),
@@ -223,6 +227,7 @@ impl<B: Backend> Queue<B> {
                 failures: [FailureRecord::new(), FailureRecord::new()],
                 failure_logs: [FailureLog::new()?, FailureLog::new()?],
                 scratch: Scratch::default(),
+                budget,
                 attachments <- Attachments::init_array(),
                 _slot: slot,
             }),
@@ -284,7 +289,7 @@ impl<B: Backend> Queue<B> {
         let engine = Engine::of(command);
         let index = engine.index();
         let other = 1 - index;
-        if let Validated::Render { ray_query, .. } = command {
+        let render_claim = if let Validated::Render { ray_query, .. } = command {
             let pages = ray_query
                 .as_deref()
                 .map_or([0, 0], |stages| stages.map(|stage| stage.scratch.pages()));
@@ -292,7 +297,12 @@ impl<B: Backend> Queue<B> {
             if blocks > self.context.render_blocks() {
                 return Err(EINVAL);
             }
-        }
+            // The submission already re-armed the pool before queueing any command;
+            // each packet holds its own claim until dropped.
+            self.backend.claim_render()
+        } else {
+            None
+        };
         let query_access = match command {
             Validated::Compute { query_access, .. } => *query_access,
             Validated::Render { .. } => true,
@@ -468,6 +478,7 @@ impl<B: Backend> Queue<B> {
             shared_inputs,
             inputs.iter().filter_map(|sync| sync.fence.as_ref()),
             sources.as_ref().map(|sources| move |fence: &Fence| sources.contains_input(fence)),
+            Some(&self.budget),
         )?;
         let input_dependencies =
             command_inputs.as_ref().map_or(&[][..], |inputs| inputs.dependencies());
@@ -541,6 +552,16 @@ impl<B: Backend> Queue<B> {
             dependencies.push(writer.clone(), GFP_KERNEL)?;
             checked_inputs.push(writer.clone(), GFP_KERNEL)?;
         }
+        // Charged until the memory goes: the packet's own state and vectors, its scheduler job's
+        // dependencies (held until the job runs, so no later than the packet), and the
+        // timestamp waits its frontier entries keep. Each link carries a unit of its own.
+        let charge = self.budget.charge(
+            budget::COMMAND_UNITS
+                + checked_inputs.len()
+                + dependencies.len()
+                + inherited_timestamp_waits.as_ref().map_or(0, |waits| waits.len()),
+        );
+        let publication = publication.map(|publication| publication.with_charges(&self.budget));
         // Publish from the ioctl whenever nothing has to wait, at any depth.
         // The backend falls back to the scheduler behind any backlog or on any
         // capacity miss, so submission order is preserved.
@@ -560,6 +581,8 @@ impl<B: Backend> Queue<B> {
             checked_inputs,
             command_inputs,
             producers,
+            render_claim,
+            charge,
         )?;
         if !early && has_ordering_host_waits && no_external_waits {
             if let Ok(work) = packet.completion.work_state() {
@@ -688,6 +711,18 @@ impl<B: Backend> Queue<B> {
 }
 
 impl<B: Backend> crate::queue::Queue for Queue<B> {
+    fn admission(&self) -> Option<Arc<dyn crate::queue::Room>> {
+        Some(self.budget.clone())
+    }
+
+    fn fail_admission(&mut self, syncs: KVVec<file::SyncItem>, input_count: usize, error: Error) {
+        super::fence::fail_unsubmitted(&self.fences, syncs, input_count, &self.allocation_failure, error);
+    }
+
+    fn needs_rebuild(&self) -> bool {
+        self.context.needs_rebuild()
+    }
+
     fn set_compute_timeout(&mut self, requested_ms: u32) -> Result<u32> {
         // The compute scheduler takes the allowance when the first compute command creates it.
         if self.compute.is_some() {
@@ -750,7 +785,7 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
             if !self.backend.supports_submission() {
                 return Err(ENOTSUPP);
             }
-            if self.context.status().get() != 0 {
+            if self.context.outlived_firmware() || self.context.status().get() != 0 {
                 return Err(EIO);
             }
             self.prepare_submission(bytes, objects, &mut scratch)?;
@@ -790,6 +825,14 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
             for (publishers, room) in self.publishers.iter_mut().zip(room) {
                 publishers.reserve(room)?;
             }
+            // Re-arm a vacated render pool before any command of the submission is queued:
+            // a cgroup limit or exhausted lower VA refuses SUBMIT, not publication. The claim
+            // stays held until every render command is queued with its own.
+            let _armed = if room[Engine::Render.index()] != 0 {
+                self.backend.provision_render()?
+            } else {
+                None
+            };
             let mut guards = guards.drain_all();
             let mut work_states = KVec::new();
             // Another queue's compute command may wait for this submission's output fence in
@@ -897,7 +940,7 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                 aggregate
             };
             let shared_inputs =
-                Inputs::new(outputs.inputs().iter().filter_map(|sync| sync.fence.as_ref()))?;
+                Inputs::new(outputs.inputs().iter().filter_map(|sync| sync.fence.as_ref()), Some(&self.budget))?;
             let mut work_states = work_states.into_iter();
             for entry in pending.iter_mut() {
                 let guard = guards.next().ok_or(EIO)?;
@@ -1579,6 +1622,20 @@ mod tests {
             submit(&mut lists, &contexts, &status, 2, Engine::Render, [Some(1), Some(1)], true, false);
         assert_eq!(r2_links, 2);
         drop(r1);
+    }
+
+    #[test]
+    fn a_queue_has_room_until_its_pending_commands_hold_the_budget() {
+        let budget = budget::Budget::with_limit(4).unwrap();
+        assert!(!crate::queue::Room::must_wait(&*budget));
+        let pending = budget.charge(3);
+        assert!(!crate::queue::Room::must_wait(&*budget));
+        let more = budget.charge(1);
+        // Full: the next submission sleeps on the budget without the queue's lock.
+        assert!(crate::queue::Room::must_wait(&*budget));
+        drop(pending);
+        assert!(!crate::queue::Room::must_wait(&*budget));
+        drop(more);
     }
 
     #[test]

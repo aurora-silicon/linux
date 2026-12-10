@@ -23,3 +23,8 @@ Description:
 		suspended, writes update the stored matrix without issuing an
 		RPC and the pending matrix is applied before the first swap on
 		wake.
+
+		The firmware takes one matrix at that location. When the CRTC
+		has a colour matrix (CTM) as well, the matrix sent is this
+		adaptation applied after the CTM (adaptation x CTM), with the
+		CTM's coefficients clamped to [-4.0, +4.0] too.

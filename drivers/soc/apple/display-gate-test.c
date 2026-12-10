@@ -21,8 +21,10 @@
  *  - T6041 on the J616c (t6041-gate-test.dtso): no PMP; each external chain
  *    is enabled once its processor has firmware memory, one without it or
  *    already enabled stays as it is, and the chains never write the display
- *    subsystem's status. The tree has no dcp alias, so the internal display
- *    handoff finds nothing to adopt.
+ *    subsystem's status. The HDMI converter's hotplug pin controller is
+ *    enabled with the HDMI chain, and one already enabled does not refuse
+ *    it. The tree has no dcp alias, so the internal display handoff finds
+ *    nothing to adopt.
  * Included at the end of display-gate.c.
  *
  * The test trees are applied once and stay: the gate gives some properties
@@ -65,7 +67,7 @@ static const struct gt_soc gt_t6031 __initconst = {
 		   "/soc/iommu@38530c000", "/soc/iommu@385304000" },
 	.dcp = "/soc/dcp@386c00000",
 	.display = "/soc/display-subsystem",
-	.values = "/chosen/asahi,t6031-pmp",
+	.values = "/chosen/aurora,t6031-pmp",
 	.aic = "/soc/interrupt-controller@292400000",
 	.ps = {
 		[PMP_PS_DISP_SYS] = "/soc/power-management@292280000/power-controller@200",
@@ -95,7 +97,7 @@ static const struct gt_soc gt_t8122 __initconst = {
 		   "/t8122-soc/iommu@28d304000" },
 	.dcp = "/t8122-soc/dcp@28ec00000",
 	.display = "/t8122-soc/display-subsystem",
-	.values = "/chosen/asahi,t8122-pmp",
+	.values = "/chosen/aurora,t8122-pmp",
 	.aic = "/t8122-soc/interrupt-controller@2d1000000",
 	.ps = {
 		[PMP_PS_DISP_SYS] = "/t8122-soc/power-management@2d0700000/power-controller@1d8",
@@ -125,7 +127,7 @@ static const struct gt_soc gt_t6030 __initconst = {
 		   "/soc/iommu@28d30c000", "/soc/iommu@28d304000" },
 	.dcp = "/soc/dcp@28ec00000",
 	.display = "/soc/display-subsystem-t6030",
-	.values = "/chosen/asahi,t6030-pmp",
+	.values = "/chosen/aurora,t6030-pmp",
 	.aic = "/soc/interrupt-controller@351000000",
 	.ps = {
 		[PMP_PS_DISP_SYS] = "/soc/power-management@350700000/power-controller@1c0",
@@ -849,6 +851,7 @@ static void __init gate_t8122_enabled_again(struct kunit *test)
 #define GT_T8122_ATC0_COMMON	"/t8122-soc/power-management@2d0700000/power-controller@400"
 #define GT_T8122_XBAR0		"/t8122-soc/mux@70304c000"
 #define GT_T8122_DCPEXT_ENTRY	"/t8122-soc/pmp_report@2d03c0000/report@8"
+#define GT_T8122_DCP_ROUTE	"/t8122-soc/dcp@28ec00000/typec-routes/route@0"
 
 /* The device tree's 14.7 windows of the dcpext DARTs, and the panel's. */
 static const u64 gt_t8122_dcpext_window[2] __initconst = { 0x800000000, 0x7ffff0000 };
@@ -975,6 +978,8 @@ static void __init gate_t8122_dcpext_not_ready(struct kunit *test)
 	gt_set_u32_array(test, GT_T8122_DCPEXT, "apple,firmware-compat", gt_v14_7, 3);
 	gt_run(test);
 	gt_expect_dcpext(test, false, NULL);
+	/* Nor the internal DCP's Type-C route, which goes with it. */
+	KUNIT_EXPECT_FALSE(test, gt_okay(test, GT_T8122_DCP_ROUTE));
 }
 
 /*
@@ -1014,6 +1019,21 @@ static void __init gate_t8122_dcpext_v14_7(struct kunit *test)
 	gt_run(test);
 	gt_expect_dcpext(test, true, NULL);
 	KUNIT_EXPECT_FALSE(test, apple_t8122_dcpext_v27_2(gt_node(test, GT_T8122_DCPEXT)));
+	/* And the internal DCP's Type-C route with it, for the closed lid. */
+	KUNIT_EXPECT_TRUE(test, gt_okay(test, GT_T8122_DCP_ROUTE));
+}
+
+/*
+ * The internal DCP's Type-C route without a display crossbar is left alone,
+ * and the dcpext starts as it does without the route.
+ */
+static void __init gate_t8122_dcpext_panel_route_no_crossbar(struct kunit *test)
+{
+	gt_remove(test, gt_t8122.dcp, "mux-controls");
+	gt_t8122_dcpext_firmware(test, gt_v14_7, gt_v14_7);
+	gt_run(test);
+	gt_expect_dcpext(test, true, NULL);
+	KUNIT_EXPECT_FALSE(test, gt_okay(test, GT_T8122_DCP_ROUTE));
 }
 
 /* The boot loader's default marker (<2>) is accepted alongside <1>. */
@@ -1079,6 +1099,8 @@ static void __init gate_t8122_dcpext_v27_2(struct kunit *test)
 	/* The internal DCP itself is not the external processor. */
 	KUNIT_EXPECT_FALSE(test, apple_t8122_dcpext_v27_2(gt_node(test, gt_t8122.dcp)));
 	KUNIT_EXPECT_FALSE(test, apple_t8122_dcpext_v27_2(NULL));
+	/* The lid is followed on the 14.7.0 firmware only. */
+	KUNIT_EXPECT_FALSE(test, gt_okay(test, GT_T8122_DCP_ROUTE));
 }
 
 /* 27.2.0 next to an internal DCP on its 14.x image is not the 27.2 image. */
@@ -1247,6 +1269,7 @@ static struct kunit_case gate_t8122_cases[] __refdata = {
 	KUNIT_CASE(gate_t8122_not_inherited_on),
 	KUNIT_CASE(gate_t8122_dcpext_not_ready),
 	KUNIT_CASE(gate_t8122_dcpext_v14_7),
+	KUNIT_CASE(gate_t8122_dcpext_panel_route_no_crossbar),
 	KUNIT_CASE(gate_t8122_dcpext_piodma_own_window),
 	KUNIT_CASE(gate_t8122_dcpext_loader_default_marker),
 	KUNIT_CASE(gate_t8122_dcpext_other_marker),
@@ -1453,6 +1476,8 @@ static void __init gate_t6041_max_enabled(struct kunit *test)
 	gt_max_expect_chain(test, 0, true);
 	gt_max_expect_chain(test, 1, true);
 	gt_max_expect_display(test, BIT(0) | BIT(1));
+	/* The pin controller of the HDMI converter's hotplug input, with the chain. */
+	KUNIT_EXPECT_TRUE(test, gt_okay(test, "/pinctrl@510824000"));
 }
 
 /* A boot loader that fills nothing leaves everything as it is. */
@@ -1464,6 +1489,24 @@ static void __init gate_t6041_max_no_memory(struct kunit *test)
 	gt_max_expect_chain(test, 2, false);
 	gt_max_expect_chain(test, 3, false);
 	gt_max_expect_display(test, 0);
+	KUNIT_EXPECT_FALSE(test, gt_okay(test, "/pinctrl@510824000"));
+}
+
+/*
+ * The hotplug pin controller is a shared supplier, not part of the chain:
+ * already enabled (a board whose USB4 routers use its pins), it does not
+ * refuse the HDMI chain, and it stays enabled.
+ */
+static void __init gate_t6041_max_shared_pins(struct kunit *test)
+{
+	gt_max_fill(test, 0);
+	gt_max_fill(test, 1);
+	gt_set_string(test, "/pinctrl@510824000", "status", "okay");
+	gt_max_run(test);
+	gt_max_expect_chain(test, 0, true);
+	gt_max_expect_chain(test, 1, true);
+	gt_max_expect_display(test, BIT(0) | BIT(1));
+	KUNIT_EXPECT_TRUE(test, gt_okay(test, "/pinctrl@510824000"));
 }
 
 /* With dcpext2 filled too, the second USB-C chain comes up after dcpext1's, its DART last. */
@@ -1562,6 +1605,7 @@ static void __init gate_t6041_max_one_processor(struct kunit *test)
 	gt_max_expect_chain(test, 0, false);
 	gt_max_expect_chain(test, 1, true);
 	gt_max_expect_display(test, BIT(1));
+	KUNIT_EXPECT_FALSE(test, gt_okay(test, "/pinctrl@510824000"));
 }
 
 /* A region that is still a placeholder keeps the whole chain off. */
@@ -1636,6 +1680,12 @@ static void __init gt_set_dcp_fw(struct kunit *test, const char *path,
 			0);
 }
 
+/*
+ * A firmware-27 DCP image the gate does not admit. The admitted ones are
+ * APPLE_T6041_DCP_26B123_UUID and APPLE_T6041_DCP_26B131_UUID.
+ */
+#define GT_T6041_UNAPPROVED_V27_UUID "00000000-0000-0000-0000-000000000027"
+
 /* Unapproved firmware 27 on the internal DCP leaves external chains off. */
 static void __init gate_t6041_max_unapproved_firmware27(struct kunit *test)
 {
@@ -1643,8 +1693,7 @@ static void __init gate_t6041_max_unapproved_firmware27(struct kunit *test)
 
 	gt_max_fill(test, 0);
 	gt_max_fill(test, 1);
-	gt_set_dcp_fw(test, "/dcp@402e00000",
-		      "71F140DC-F18D-31B3-9772-537A5CC8400D", compat);
+	gt_set_dcp_fw(test, "/dcp@402e00000", GT_T6041_UNAPPROVED_V27_UUID, compat);
 	gt_max_run(test);
 	gt_max_expect_chain(test, 0, false);
 	gt_max_expect_chain(test, 1, false);
@@ -1660,9 +1709,8 @@ static void __init gate_t6041_max_v27_2(struct kunit *test)
 	gt_max_fill(test, 1);
 	gt_max_fill(test, 2);
 	gt_set_dcp_fw(test, "/dcp@402e00000", APPLE_T6041_DCP_26B123_UUID, compat);
-	gt_set_dcp_fw(test, "/dcp@602e00000", APPLE_T6041_DCP_26B123_UUID, compat);
-	gt_set_dcp_fw(test, "/dcp@606e00000",
-		      "71F140DC-F18D-31B3-9772-537A5CC8400D", compat);
+	gt_set_dcp_fw(test, "/dcp@602e00000", APPLE_T6041_DCP_26B131_UUID, compat);
+	gt_set_dcp_fw(test, "/dcp@606e00000", GT_T6041_UNAPPROVED_V27_UUID, compat);
 	gt_max_run(test);
 	gt_max_expect_chain(test, 0, true);
 	gt_max_expect_chain(test, 1, true);
@@ -1745,6 +1793,7 @@ static void __init gate_t6041_hdmi_select_both_prefers_dcpext0(struct kunit *tes
 static struct kunit_case gate_t6041_max_cases[] __refdata = {
 	KUNIT_CASE(gate_t6041_max_enabled),
 	KUNIT_CASE(gate_t6041_max_no_memory),
+	KUNIT_CASE(gate_t6041_max_shared_pins),
 	KUNIT_CASE(gate_t6041_max_second_usbc),
 	KUNIT_CASE(gate_t6041_max_all_externals),
 	KUNIT_CASE(gate_t6041_max_dt_routes),

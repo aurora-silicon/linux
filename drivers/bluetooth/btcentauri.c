@@ -431,17 +431,23 @@ static int cen_aux_drain(struct cen_bt *bt, bool repost)
 
 			dma_rmb();
 			length = get_unaligned_le32(descriptor) >> 8;
-			if (length > spec->footer)
-				return -EPROTO;
-			if (repost) {
-				if (spec->id == 8)
-					cen_receive_acl(bt, descriptor + 16, length);
-				else if (spec->id == 9)
-					cen_receive_sco(bt, descriptor + 16, length);
-				else if (spec->id == 11)
-					cen_receive_iso(bt, descriptor + 16, length);
+			if (length > spec->footer) {
+				bt->hdev->stat.err_rx++;
+				dev_warn_ratelimited(&bt->pdev->dev,
+						     "Dropping RX descriptor with bad length (ring=%u head=%u tail=%u len=%u)\n",
+						     spec->id, state->head, tail,
+						     length);
+			} else {
+				if (repost) {
+					if (spec->id == 8)
+						cen_receive_acl(bt, descriptor + 16, length);
+					else if (spec->id == 9)
+						cen_receive_sco(bt, descriptor + 16, length);
+					else if (spec->id == 11)
+						cen_receive_iso(bt, descriptor + 16, length);
+				}
+				state->packets++;
 			}
-			state->packets++;
 			state->head = (state->head + 1) % spec->slots;
 			if (repost) {
 				cen_aux_rx_buffer(bt, i, state->post);
@@ -740,6 +746,11 @@ static void cen_normalize_ext_adv(struct sk_buff *skb)
 	}
 }
 
+static u16 cen_clamp_mtu(u16 reported, u16 max_mtu)
+{
+	return reported > max_mtu ? max_mtu : reported;
+}
+
 /*
  * When a paired LE device is put on the accept list and hci_sync scans
  * passively with filter policy 1, the N1 sends no advertising report and no
@@ -763,7 +774,15 @@ static void cen_fixup_event(struct cen_bt *bt, struct sk_buff *skb)
 	    get_unaligned_le16(skb->data + 3) == HCI_OP_READ_BUFFER_SIZE &&
 	    !skb->data[5]) {
 		struct hci_rp_read_buffer_size *rp = (void *)(skb->data + 5);
+		u16 max_acl = cen_aux_specs[0].footer - HCI_ACL_HDR_SIZE;
+		u16 acl_mtu = le16_to_cpu(rp->acl_mtu);
 
+		if (acl_mtu > max_acl) {
+			bt_dev_warn(bt->hdev,
+				    "Clamping ACL MTU from %u to ring slot limit %u",
+				    acl_mtu, max_acl);
+			rp->acl_mtu = cpu_to_le16(cen_clamp_mtu(acl_mtu, max_acl));
+		}
 		if (!rp->sco_mtu || !le16_to_cpu(rp->sco_max_pkt)) {
 			bt_dev_info(bt->hdev,
 				    "Controller reported SCO buffers %u:%u; using ring defaults 60:8",
@@ -774,6 +793,83 @@ static void cen_fixup_event(struct cen_bt *bt, struct sk_buff *skb)
 				rp->sco_max_pkt = cpu_to_le16(8);
 		}
 	}
+	if (skb->len >= HCI_EVENT_HDR_SIZE + 3 + sizeof(struct hci_rp_le_read_buffer_size) &&
+	    skb->data[0] == HCI_EV_CMD_COMPLETE &&
+	    get_unaligned_le16(skb->data + 3) == HCI_OP_LE_READ_BUFFER_SIZE &&
+	    !skb->data[5]) {
+		struct hci_rp_le_read_buffer_size *rp = (void *)(skb->data + 5);
+		u16 max_le = CEN_LE_FOOTER - HCI_ACL_HDR_SIZE;
+		u16 le_mtu = le16_to_cpu(rp->le_mtu);
+
+		if (le_mtu > max_le) {
+			bt_dev_warn(bt->hdev,
+				    "Clamping LE ACL MTU from %u to ring slot limit %u",
+				    le_mtu, max_le);
+			rp->le_mtu = cpu_to_le16(cen_clamp_mtu(le_mtu, max_le));
+		}
+	}
+	if (skb->len >= HCI_EVENT_HDR_SIZE + 3 + sizeof(struct hci_rp_le_read_buffer_size_v2) &&
+	    skb->data[0] == HCI_EV_CMD_COMPLETE &&
+	    get_unaligned_le16(skb->data + 3) == HCI_OP_LE_READ_BUFFER_SIZE_V2 &&
+	    !skb->data[5]) {
+		struct hci_rp_le_read_buffer_size_v2 *rp = (void *)(skb->data + 5);
+		u16 max_le = CEN_LE_FOOTER - HCI_ACL_HDR_SIZE;
+		u16 max_iso = cen_aux_specs[2].footer - 1 - HCI_ISO_HDR_SIZE;
+		u16 le_mtu = le16_to_cpu(rp->acl_mtu);
+		u16 iso_mtu = le16_to_cpu(rp->iso_mtu);
+
+		if (le_mtu > max_le) {
+			bt_dev_warn(bt->hdev,
+				    "Clamping LE ACL MTU from %u to ring slot limit %u",
+				    le_mtu, max_le);
+			rp->acl_mtu = cpu_to_le16(cen_clamp_mtu(le_mtu, max_le));
+		}
+		if (iso_mtu > max_iso) {
+			bt_dev_warn(bt->hdev,
+				    "Clamping LE ISO MTU from %u to ring slot limit %u",
+				    iso_mtu, max_iso);
+			rp->iso_mtu = cpu_to_le16(cen_clamp_mtu(iso_mtu, max_iso));
+		}
+	}
+}
+
+static bool cen_rx_pending(struct cen_bt *bt)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(cen_aux_specs); i++) {
+		if (!bt->aux[i].opened || !cen_aux_specs[i].receive)
+			continue;
+		if (bt->aux[i].head != cen_tail(bt, cen_aux_specs[i].id))
+			return true;
+	}
+	if (bt->le_rx_head != cen_tail(bt, 10))
+		return true;
+	return bt->rx_head != cen_tail(bt, 7);
+}
+
+static bool cen_tx_ready(struct cen_bt *bt, struct sk_buff_head *queue,
+			 u16 ring, u16 slots, u16 head)
+{
+	if (skb_queue_empty(queue))
+		return false;
+	return (head + 1) % slots != cen_tail(bt, ring);
+}
+
+static bool cen_work_pending(struct cen_bt *bt)
+{
+	return cen_rx_pending(bt) ||
+	       cen_tx_ready(bt, &bt->txq, 1, CEN_TX_SLOTS, bt->tx_head) ||
+	       (bt->aux[0].opened &&
+		cen_tx_ready(bt, &bt->acl_txq, 2, cen_aux_specs[0].slots,
+			     bt->acl_tx_head)) ||
+	       cen_tx_ready(bt, &bt->le_txq, 4, CEN_LE_SLOTS, bt->le_tx_head) ||
+	       (bt->aux[1].opened &&
+		cen_tx_ready(bt, &bt->sco_txq, 3, cen_aux_specs[1].slots,
+			     bt->sco_tx_head)) ||
+	       (bt->aux[2].opened &&
+		cen_tx_ready(bt, &bt->iso_txq, 5, cen_aux_specs[2].slots,
+			     bt->iso_tx_head));
 }
 
 static void cen_poll(struct work_struct *work)
@@ -806,10 +902,15 @@ static void cen_poll(struct work_struct *work)
 		dma_rmb();
 		descriptor = bt->arena + CEN_LE_RX + bt->le_rx_head * CEN_LE_STRIDE;
 		length = get_unaligned_le32(descriptor) >> 8;
-		if (length > CEN_LE_FOOTER)
-			goto protocol_error;
-		bt->le_rx_packets++;
-		cen_receive_acl(bt, descriptor + 16, length);
+		if (length > CEN_LE_FOOTER) {
+			hdev->stat.err_rx++;
+			dev_warn_ratelimited(&bt->pdev->dev,
+					     "Dropping RX descriptor with bad length (ring=10 head=%u tail=%u len=%u)\n",
+					     bt->le_rx_head, tail, length);
+		} else {
+			bt->le_rx_packets++;
+			cen_receive_acl(bt, descriptor + 16, length);
+		}
 		bt->le_rx_head = (bt->le_rx_head + 1) % CEN_LE_SLOTS;
 		cen_le_rx_buffer(bt, bt->le_rx_post);
 		bt->le_rx_post = (bt->le_rx_post + 1) % CEN_LE_SLOTS;
@@ -824,8 +925,18 @@ static void cen_poll(struct work_struct *work)
 		descriptor = bt->arena + CEN_RX + bt->rx_head * CEN_STRIDE;
 		length = get_unaligned_le32(descriptor) >> 8;
 		if (length < HCI_EVENT_HDR_SIZE || length > CEN_FOOTER ||
-		    length != descriptor[17] + HCI_EVENT_HDR_SIZE)
-			goto protocol_error;
+		    length != descriptor[17] + HCI_EVENT_HDR_SIZE) {
+			hdev->stat.err_rx++;
+			dev_warn_ratelimited(&bt->pdev->dev,
+					     "Dropping malformed event (ring=7 head=%u tail=%u len=%u plen=%u)\n",
+					     bt->rx_head, tail, length,
+					     descriptor[17]);
+			bt->rx_head = (bt->rx_head + 1) % CEN_RX_SLOTS;
+			cen_rx_buffer(bt, bt->rx_post);
+			bt->rx_post = (bt->rx_post + 1) % CEN_RX_SLOTS;
+			cen_post(bt, 7, bt->rx_post);
+			continue;
+		}
 		skb = bt_skb_alloc(length, GFP_KERNEL);
 		if (skb) {
 			skb_put_data(skb, descriptor + 16, length);
@@ -921,7 +1032,8 @@ static void cen_poll(struct work_struct *work)
 	 * vector the PCI core hands out (see cen_resume_noirq()), so the rings
 	 * are polled.
 	 */
-	mod_delayed_work(system_percpu_wq, &bt->poll, msecs_to_jiffies(1));
+	mod_delayed_work(system_percpu_wq, &bt->poll,
+			 cen_work_pending(bt) ? 0 : msecs_to_jiffies(1));
 	goto unlock;
 protocol_error:
 	bt->running = false;

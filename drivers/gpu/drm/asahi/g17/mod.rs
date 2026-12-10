@@ -256,6 +256,10 @@ pub(crate) struct Config {
     /// The firmware's warm restart across a system sleep is known for this SoC. Otherwise the
     /// driver refuses a sleep that powers the SoC down.
     pub(crate) sleep_restart: bool,
+    /// A cold firmware boot on a restored hibernation image keeps the clients: their VMs carry
+    /// over, and each queue is built again on its VM before its next submission. Otherwise
+    /// every pre-image client sees a lost device.
+    pub(crate) hib_keep_clients: bool,
     /// The SoC's values of region C; `None` where the firmware graph has its own (M5).
     pub(crate) region_c: Option<&'static fw::initdata::RegionCConfig>,
     pub(crate) chip: Option<&'static fw::initdata::v25g83::Chip>,
@@ -268,7 +272,8 @@ pub(crate) struct Config {
     /// GPU generation reported to userspace.
     pub(crate) gpu_generation: hw::GpuGen,
     /// The most mesh workgroups the GPU was measured to run at once, reported to userspace
-    /// (`max_mesh_workgroups`); 0 where nobody has measured it.
+    /// (`max_mesh_workgroups`); 0 where nobody has measured it. Userspace relies on it as an
+    /// upper bound (a lower value can deadlock its mesh shaders), so it must never be too low.
     pub(crate) max_mesh_workgroups: u32,
     /// The firmware builds this SoC runs.
     pub(crate) firmware: fw::variant::Firmware,
@@ -835,6 +840,8 @@ struct Firmware {
     hold: power::Hold,
     /// M5: host GPU power budget governor (Region C's budget word).
     governor: thermal::Governor,
+    /// M5: fast CLPC low-power target (status config `+0x12c`).
+    power_target: thermal::PowerTarget,
     registration_power_release_pending: bool,
     variant: &'static fw::Variant,
     queues: runtime::Registry,
@@ -845,6 +852,9 @@ struct Firmware {
     init: initdata::InitData,
     _render_global: mmu::Vm,
     _pm_metrics: Arc<KernelObject>,
+    /// Translation memory a hibernation image needs to boot the firmware again:
+    /// `Some` from `.freeze` until `.thaw` or `.restore` ([`sleep`]).
+    hib: Option<mmu::ReservedCopy>,
     uat: Arc<mmu::Uat>,
 }
 
@@ -876,6 +886,28 @@ impl Drop for Firmware {
 }
 
 impl Firmware {
+    /// Parks every running instance before its CPU stops: the AP side goes
+    /// quiesced and the firmware to sleep, each acknowledged. An instance that
+    /// does not answer in time only gets a warning: its CPU stops anyway.
+    fn park(&mut self) {
+        let dev = self.primary.state.shared.dev.clone();
+        for role in [Role::Secondary, Role::Primary] {
+            let coprocessor = match role {
+                Role::Primary => &mut self.primary,
+                Role::Secondary => match self.secondary.as_mut() {
+                    Some(secondary) => secondary,
+                    None => continue,
+                },
+            };
+            if !coprocessor.running {
+                continue;
+            }
+            if let Err(error) = coprocessor.rtkit.with(|rtkit| rtkit.shutdown()) {
+                dev_warn!(dev.as_ref(), "GPU firmware {:?} did not park: {:?}\n", role, error);
+            }
+        }
+    }
+
     /// The firmware's fixed timestamp window, on the older firmware graph; `None` on M5's graph.
     fn timestamp_window(&self) -> Option<Range<u64>> {
         (!self.uat.is_m5()).then_some(hw::t8140::dynamic::TIMESTAMP_WINDOW)
@@ -1012,6 +1044,8 @@ impl Firmware {
         // preparations, or the sleep's commit: the firmware no longer runs, and its latched
         // effort must not keep the fans boosted.
         if !self.primary.running || power::Control::crashed(self) {
+            // No stale GPU power in CLPC's loop while the firmware is not running.
+            self.port.set_power_mw(0);
             return None;
         }
         let now = now_ns();
@@ -1026,13 +1060,18 @@ impl Firmware {
             self.governor.note_activity(now);
         }
         // The low-power profile's GPU power cap (CLPC), applied while the GPU is busy.
-        let cap = self.port.power_cap_mw();
+        let busy = thermal::requested() && self.governor.recent_activity(now);
+        let power = if busy { self.init.m5_gpu_power_mw().unwrap_or(0) } else { 0 };
+        self.port.set_power_mw(power);
+        let raw_cap = self.port.power_cap_mw();
+        let active_cap = if busy { raw_cap } else { 0 };
+        // Prefer the fast M5 status-config power target; fall back to Region C if absent.
+        let cap = if self.apply_power_target(active_cap) { 0 } else { raw_cap };
         // Without the budget controller (not requested, or the SoC die zone or its passive trip
         // gone) only the fan assistance and the cap run (FanBoost::apply). A budget the
         // controller left below the calibrated maximum (or the cap) goes back, and a failed write
         // is retried.
         if !thermal::enabled() {
-            let busy = thermal::requested() && self.governor.recent_activity(now);
             let cap = if busy { cap } else { 0 };
             if let Ok(current) = self.init.m5_power_budget() {
                 self.governor.set_maximum(current);
@@ -1040,14 +1079,13 @@ impl Firmware {
             if let Some(budget) = self.governor.restore_capped(cap) {
                 self.publish_budget(budget);
             }
-            let again = busy || fans || self.governor.pending();
+            let again = busy || fans || self.governor.pending() || self.power_target.pending();
             return Some((again, thermal::CpuAdvice::Release, busy));
         }
         let Ok(current) = self.init.m5_power_budget() else {
-            return Some((false, thermal::CpuAdvice::Release, false));
+            return Some((self.power_target.pending(), thermal::CpuAdvice::Release, false));
         };
         self.governor.set_maximum(current);
-        let power = self.init.m5_gpu_power_mw().unwrap_or(0);
         let clamped = self.init.m5_firmware_clamped().unwrap_or(false);
         let (publish, again) = self.governor.tick(temp_mc, power, clamped, cap, now);
         if let Some(budget) = publish {
@@ -1056,8 +1094,25 @@ impl Firmware {
         let advice = self.governor.cpu_advice(power, now);
         let want_fans = self.governor.fans_wanted(now);
         // Keep ticking while the fans are still boosted, so the hold can expire, and while a
-        // budget write is owed.
-        Some((again || fans || self.governor.pending(), advice, want_fans))
+        // budget or status-config target write is owed.
+        Some((
+            again || fans || self.governor.pending() || self.power_target.pending(),
+            advice,
+            want_fans,
+        ))
+    }
+
+    /// Publishes the fast M5 status-config power target when available; returns true if handled.
+    fn apply_power_target(&mut self, cap_mw: u32) -> bool {
+        let Ok(current) = self.init.m5_power_target() else {
+            return false;
+        };
+        if let Some((target_mw, reason)) = self.power_target.apply(cap_mw, current) {
+            if self.init.publish_m5_power_target(target_mw, reason).is_err() {
+                self.power_target.publish_failed();
+            }
+        }
+        true
     }
 
     /// Publishes a budget the governor returned; a failed write stays owed for the next step.
@@ -1067,14 +1122,24 @@ impl Firmware {
         }
     }
 
-    /// Restore the calibrated maximum budget (shutdown).
+    /// Restore the calibrated maximum budget and status-config power target (shutdown).
     fn governor_restore(&mut self) {
+        self.port.set_power_mw(0);
+        if let Ok(current) = self.init.m5_power_target() {
+            if let Some((target_mw, reason)) = self.power_target.restore(current) {
+                let _ = self.init.publish_m5_power_target(target_mw, reason);
+            }
+        }
         if let Some(budget) = self.governor.restore() {
             let _ = self.init.publish_m5_power_budget(budget);
         }
     }
 
     fn apply_effort(&mut self, effort: u32) -> Result {
+        // The power target is lazy (thermal::PowerTarget): a zero cap only restores a cap this
+        // driver put in, so leaving the low-power profile under load uncaps at once.
+        let cap = if effort == 0 { 0 } else { self.port.power_cap_mw() };
+        let _ = self.apply_power_target(cap);
         Self::apply_shared_effort(
             &self.primary.state.shared,
             &self.init,
@@ -1775,6 +1840,8 @@ static BELOW_FULL_COUNT: AtomicU32 = AtomicU32::new(0);
 pub(crate) unsafe fn init() {
     // SAFETY: Single-call module initialization invariant upheld by caller.
     unsafe { EFFORT_TARGETS.init() };
+    // SAFETY: As above.
+    unsafe { sleep::init() };
 }
 
 fn register_effort_target(shared: &Arc<Shared>) {
@@ -1834,6 +1901,17 @@ pub(super) fn wake_for_compute_waiter() {
     }
 }
 
+/// `arch_scale_cpu_capacity()` of `cpu`: `SCHED_CAPACITY_SCALE` on the most capable CPUs, and on
+/// every CPU where nothing describes their capacities.
+fn cpu_capacity(cpu: kernel::cpu::CpuId) -> u32 {
+    unsafe extern "C" {
+        fn asahi_cpu_capacity(cpu: u32) -> u32;
+    }
+    // SAFETY: `cpu` is a valid CPU ID by its type invariant; the C function only reads the
+    // per-CPU capacity.
+    unsafe { asahi_cpu_capacity(cpu.as_u32()) }
+}
+
 impl Shared {
     fn set_full_effort_published(&self, full: bool) {
         if !self.tracks_effort_wake || self.full_effort_published.load(Ordering::Relaxed) == full {
@@ -1890,6 +1968,21 @@ impl Shared {
     fn queue_events(self: &Arc<Self>) {
         self.housekeeping.store(true, Ordering::Release);
         self.queue_event_records();
+    }
+
+    /// After a hibernation cold boot: the freeze path cancelled the poll, idle
+    /// and housekeeping timers and the rescan hrtimer. Re-arm them the way a
+    /// fresh probe does after `queue_events`.
+    fn rearm_after_cold_boot(self: &Arc<Self>) {
+        self.housekeeping_ns.store(0, Ordering::Release);
+        self.cancel_rescan();
+        self.queue_events();
+        self.queue_poll();
+        self.queue_housekeeping(1_000_000);
+        // wait_render_busy blocks on this same Availability. Advance it after
+        // the cold boot so a sample taken against the pre-image generation does
+        // not wait for a wakeup that belongs to the old epoch.
+        self.renders.notify();
     }
 
     /// Queues the event worker for firmware records alone: completions, or records that arrived
@@ -1958,19 +2051,27 @@ impl Shared {
         }
     }
 
-    /// Whether each scheduler's submit queue should be restricted to the creating CPU's cluster
-    /// (all but single-die M5).
+    /// Whether each scheduler's submit queue should be restricted to the most capable CPUs (all
+    /// but single-die M5).
     pub(super) fn pin_scheduler_cluster(&self) -> bool {
         self.pin_scheduler_cluster
     }
 
     /// Records the publishing CPU for the event work's placement.
+    ///
+    /// A CPU below the highest capacity is recorded only while no submitter is: the event work is
+    /// aimed at the recorded CPU, and one publication from an efficiency core, made while the
+    /// submitting thread passes through it, would otherwise move the completion handling there.
     fn note_submitter(&self) {
-        let cpu = kernel::cpu::CpuId::current().as_u32();
+        let cpu = kernel::cpu::CpuId::current();
+        let recorded = self.submitter.load(Ordering::Relaxed);
         // The completion side reads this line; write it only when the submitter moves.
-        if self.submitter.load(Ordering::Relaxed) != cpu {
-            self.submitter.store(cpu, Ordering::Relaxed);
+        if recorded == cpu.as_u32()
+            || (recorded != u32::MAX && cpu_capacity(cpu) < kernel::bindings::SCHED_CAPACITY_SCALE)
+        {
+            return;
         }
+        self.submitter.store(cpu.as_u32(), Ordering::Relaxed);
     }
 
     fn submitter(&self) -> Option<kernel::cpu::CpuId> {
@@ -2174,6 +2275,8 @@ impl Gpu {
         cfg: &'static Config,
         regs: regs::G17Resources,
     ) -> Result<Arc<Gpu>> {
+        // A probe after an unbind finds the domain off.
+        sleep::power_for_probe(pdev.as_ref())?;
         let id = regs.get_g17_id()?;
         let active_cores: u32 = id.core_masks.iter().map(|mask| mask.count_ones()).sum();
         let (variant, build_cfg) =
@@ -2767,6 +2870,7 @@ impl Gpu {
                 effort: power::Effort::new(),
                 hold: power::Hold::new(),
                 governor: thermal::Governor::new(),
+                power_target: thermal::PowerTarget::new(),
                 registration_power_release_pending: false,
                 variant: shared.variant,
                 queues <- runtime::Registry::with_waiters(
@@ -2783,6 +2887,7 @@ impl Gpu {
                 init: initdata::InitData::new(),
                 _render_global: render_global,
                 _pm_metrics: session_metrics,
+                hib: None,
                 uat,
             }),
             GFP_KERNEL,
@@ -2975,6 +3080,7 @@ impl Gpu {
                 effort: power::Effort::new(),
                 hold: power::Hold::new(),
                 governor: thermal::Governor::new(),
+                power_target: thermal::PowerTarget::new(),
                 registration_power_release_pending: false,
                 variant: shared.variant,
                 queues <- runtime::Registry::with_waiters(
@@ -2991,6 +3097,7 @@ impl Gpu {
                 init: initdata::InitData::new(),
                 _render_global: render_global,
                 _pm_metrics: Arc::new(pm_metrics, GFP_KERNEL)?,
+                hib: None,
                 uat,
             }),
             GFP_KERNEL,
@@ -3293,6 +3400,11 @@ impl gpu::Gpu for Gpu {
     }
 
     fn supports_vm_status(&self) -> bool {
+        true
+    }
+
+    // get_params() reports DRM_ASAHI_FEATURE_SPARSE_TILES on every G17 variant.
+    fn sparse_tiles(&self) -> bool {
         true
     }
 
