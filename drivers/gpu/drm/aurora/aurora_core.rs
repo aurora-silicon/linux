@@ -3303,6 +3303,22 @@ mod tests {
         assert_eq!(pick(true, &[(2, 3)], false), Some(0));
     }
 
+    /// An SKSM queue's compute graph is built on the backlog worker, never in a KICK, as stock
+    /// builds a queue's compute state on its publication worker (g17/runtime.rs:4838-4896).
+    #[test]
+    fn test_sksm_compute_graph_from_worker() {
+        use queue::sksm_compute_graph_from_worker as from_worker;
+        /* A KICK whose SKSM queue has no graph yet keeps the command for the worker. */
+        assert!(from_worker(false, false, true));
+        /* The worker builds it; with a graph a KICK publishes directly. */
+        assert!(!from_worker(false, false, false));
+        assert!(!from_worker(false, true, true));
+        assert!(!from_worker(false, true, false));
+        /* Classic has no per-queue graph. */
+        assert!(!from_worker(true, false, true));
+        assert!(!from_worker(true, false, false));
+    }
+
     /// Two retired compute kicks of 100 us or more make a channel's work sustained, with stock's
     /// hysteresis (`heavy_run`, `sustained`, g17/pairs.rs:137-156).
     /// The M5 Pro keeps one render pair per queue at depth 64, and the M5 Max takes two at 32

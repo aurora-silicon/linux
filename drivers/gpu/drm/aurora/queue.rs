@@ -301,6 +301,22 @@ pub(crate) fn compute_channel(
         .map(|(i, _)| i)
 }
 
+/// Whether a compute command that a KICK (`from_kick`, not the backlog worker) brings is kept for
+/// the backlog worker because its SKSM queue has no compute graph yet. Building one is
+/// publication work: on G17P a 23 MiB USC pool with its tables, a dozen firmware objects, their
+/// mappings and a firmware TLBI, about 5 ms. Stock builds a queue's compute state on its
+/// publication worker (`compute_packet` -> `ensure_compute` -> `build_compute`,
+/// g17/runtime.rs:4838-4896, 2214-2240), and its submit ioctl never publishes: inline drains stop
+/// before `publish` (g17/job.rs:1060-1077, g17/rt_events.c:174-200). Classic has no per-queue
+/// graph.
+pub(crate) const fn sksm_compute_graph_from_worker(
+    classic: bool,
+    has_graph: bool,
+    from_kick: bool,
+) -> bool {
+    !classic && !has_graph && from_kick
+}
+
 /// The cluster an owner's render pair `pair` names in its parameter buffer state on an M5 board of
 /// `clusters` clusters: the pair's index modulo the clusters, as stock sets it when it builds the
 /// pair (`cluster_affinity`, g17/pairs.rs:48-50; g17/runtime/render/prepare.rs:270-275).
@@ -4254,7 +4270,9 @@ pub(crate) struct Queue {
 /// the ioctl only behind no backlog (g17/queue/mod.rs:560-563).
 struct Deferred {
     /// What it waits for: in-fences firmware cannot take, and another VM's Classic work holding
-    /// the shared slot (`Firmware::classic_begin_compute`).
+    /// the shared slot (`Firmware::classic_begin_compute`). None for an SKSM queue's first
+    /// compute command, kept only so that the worker builds its graph
+    /// (`sksm_compute_graph_from_worker`).
     waits: KVec<Fence>,
     /// A wait ended with an error: its commands are cancelled (ECANCELED), as stock cancels a
     /// job whose input failed (g16/queue.rs:33-35).
@@ -5188,9 +5206,10 @@ impl Queue {
 
     /// Publish a kick's commands: the ring's up to `ring_prod`, for a KICK, or with `None` those
     /// of the backlog's oldest kick once it waits for nothing (`publish_backlog`). A KICK that
-    /// has to wait for `waits`, comes behind kept kicks, or finds another VM's Classic work
-    /// holding the shared slot is kept in the backlog (`keep`), and its outputs get a fence that
-    /// resolves once it has published.
+    /// has to wait for `waits`, comes behind kept kicks, finds another VM's Classic work
+    /// holding the shared slot, or brings its SKSM queue's first compute command (whose graph
+    /// the worker builds, `sksm_compute_graph_from_worker`) is kept in the backlog (`keep`), and
+    /// its outputs get a fence that resolves once it has published.
     #[allow(clippy::too_many_arguments)]
     fn kick_core(
         &self,
@@ -5331,8 +5350,10 @@ impl Queue {
         /* One per compute channel: each channel's graph keeps its own WorkNodes. */
         let mut compute_wn: [SharedWn<'_>; COMPUTE_CHANNELS_MAX] =
             core::array::from_fn(|_| SharedWn::new(self.spec.is_m5_family()));
-        /* The command another VM's Classic work keeps out: its index in the batch, the ring
-         * offset the batch was read to, and that work's fence (`ClassicClaim::Blocked`). */
+        /* The command another VM's Classic work keeps out, or an SKSM queue's first compute
+         * command (`sksm_compute_graph_from_worker`): its index in the batch, the ring offset the
+         * batch was read to, and that work's fence (`ClassicClaim::Blocked`; none for the
+         * latter). */
         let mut blocked: Option<(usize, u32, Option<Fence>)> = None;
         let res: Result = (|| loop {
             cmds.clear();
@@ -5492,6 +5513,20 @@ impl Queue {
                             mesh_storage = sr.mesh_storage_register(ddev, &self.vm)?;
                         }
                         render_layout = Some(layout);
+                    }
+
+                    /* An SKSM queue's first compute command, and the rest of its KICK, publish
+                     * from the backlog worker, which builds the queue's compute graph there, as
+                     * stock builds it on its publication worker: never in the ioctl. */
+                    if is_compute
+                        && sksm_compute_graph_from_worker(
+                            self.spec.is_classic(),
+                            g.sksm_compute.is_some(),
+                            ring_prod.is_some(),
+                        )
+                    {
+                        blocked = Some((ci, tmp_cons, None));
+                        return Err(EAGAIN);
                     }
 
                     /* M5: the compute channel the kick runs on (`compute_channel`), with a sibling
@@ -7815,8 +7850,9 @@ impl Queue {
         drop(render_wn);
         drop(compute_wn);
         /* Kept for later (`Deferred`): the rest of a kick from the command another VM's Classic
-         * work keeps out, as stock's G16 engine keeps such a command pending (g16/engine.rs:1-13);
-         * or a KICK that published no command, whose outputs still come after its in-fences. */
+         * work keeps out, as stock's G16 engine keeps such a command pending (g16/engine.rs:1-13),
+         * or from an SKSM queue's first compute command, whose graph the worker builds; or a KICK
+         * that published no command, whose outputs still come after its in-fences. */
         let mut kept: Option<Result<Fence>> = None;
         let mut requeued: Option<Next> = None;
         /* A KICK that published all it brought, the common case, passes this one test. */
