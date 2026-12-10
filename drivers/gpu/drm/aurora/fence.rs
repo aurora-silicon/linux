@@ -121,6 +121,10 @@ impl FwTimes {
     }
 }
 
+/// The rate of the firmware's command ticks (`FwTimes`), the 24 MHz system counter (stock
+/// `cfg::COMMAND_TIMESTAMP_HZ`): a constant, so retirement makes no call to read it.
+pub(crate) const COMMAND_TIMESTAMP_HZ: u64 = 24_000_000;
+
 /// Engines of a DRM file's busy time (`EngineTime`).
 pub(crate) const ENGINE_TILING: usize = 0;
 pub(crate) const ENGINE_RENDER: usize = 1;
@@ -145,8 +149,8 @@ impl EngineTime {
     }
 
     fn add(&self, engine: usize, start: u64, end: u64) {
-        let freq = shim::timer_freq();
-        if end <= start || freq == 0 {
+        let freq = COMMAND_TIMESTAMP_HZ;
+        if end <= start {
             return;
         }
         let ticks = end - start;
@@ -177,7 +181,7 @@ impl EngineTime {
             return;
         }
         let mark = &mut covered[engine];
-        let limit = shim::timer_freq().saturating_mul(DISCONTINUITY_S);
+        let limit = COMMAND_TIMESTAMP_HZ * DISCONTINUITY_S;
         let from = if mark.saturating_sub(start) > limit {
             start
         } else {

@@ -2123,8 +2123,7 @@ mod tests {
     #[test]
     fn test_fw_times_charge_engine_time() {
         use fence::{EngineTime, FwTimes, ENGINE_COMPUTE, ENGINE_RENDER, ENGINE_TILING};
-        let freq = shim::timer_freq();
-        assert!(freq != 0);
+        let freq = fence::COMMAND_TIMESTAMP_HZ;
         let ns =
             |ticks: u64| (ticks / freq) * 1_000_000_000 + (ticks % freq) * 1_000_000_000 / freq;
         let usage = kernel::sync::Arc::new(EngineTime::new(), GFP_KERNEL).unwrap();

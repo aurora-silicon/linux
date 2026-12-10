@@ -66,6 +66,11 @@ const SKSM_RENDER_REC_STRIDE: usize = 0x4000;
 /// Offset in a compute or render record of the ticks firmware writes for its command
 /// (`FwTimes`): compute and G17P `[start, end]`, M5 render tiling then fragment pairs.
 const SKSM_REC_TS_OFF: usize = 0x1000;
+/* A record (and the ticks firmware writes into it) is reused only after its command retired:
+ * a queue's commands in flight stay below its record slots (stock guards reuse with
+ * `owns(ordinal)`, g17/queue/render/memory.rs:785-829). */
+const _: () = assert!(SKSM_RENDER_SLOTS < SKSM_RENDER_REC_SLOTS);
+const _: () = assert!(SKSM_COMP_SLOTS < SKSM_COMP_REC_SLOTS);
 const SKSM_STATE_SLOT_STRIDE: usize = 0x18000;
 /// SKSM render PB scratch (64 KiB) and discard (32 KiB) BO.
 const SKSM_PB_AUX_BYTES: usize = 0x18000;
@@ -4502,8 +4507,10 @@ impl Queue {
                             unsafe {
                                 let rbase = sc.records.cpu.add(rec_off);
                                 /* No ticks until firmware writes this command's (`FwTimes`). */
+                                /* Cleaned without its own barrier: the publish below orders it,
+                                 * and retirement invalidates the line before reading it. */
                                 core::ptr::write_bytes(rbase.add(SKSM_REC_TS_OFF), 0, 0x10);
-                                shim::flush_inval_range(rbase.add(SKSM_REC_TS_OFF), 0x10);
+                                shim::clean_range_nodsb(rbase.add(SKSM_REC_TS_OFF), 0x10);
                                 if is_m5 || emit_cfg {
                                     let cfg = core::slice::from_raw_parts_mut(rbase, 0xc0);
                                     cmd::encode_sksm_queue_config(
@@ -5378,8 +5385,9 @@ impl Queue {
                         unsafe {
                             let rbase = sr.records.cpu.add(rec_off);
                             /* No ticks until firmware writes this pass's (`FwTimes`). */
+                            /* As for compute: ordered by the publish below. */
                             core::ptr::write_bytes(rbase.add(SKSM_REC_TS_OFF), 0, 0x20);
-                            shim::flush_inval_range(rbase.add(SKSM_REC_TS_OFF), 0x20);
+                            shim::clean_range_nodsb(rbase.add(SKSM_REC_TS_OFF), 0x20);
                             if emit_cfg {
                                 let ta_cfg = core::slice::from_raw_parts_mut(rbase, 0xc0);
                                 cmd::encode_sksm_queue_config(
