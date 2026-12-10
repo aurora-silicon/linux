@@ -572,6 +572,18 @@ nvkm_clk_dstate(struct nvkm_clk *clk, int req, int rel)
 	return nvkm_pstate_calc(clk, true);
 }
 
+/*
+ * Work is about to be submitted to the GPU. Lets the clock driver raise
+ * the clock before its utilisation sampling notices. Lockless; may be
+ * called from any submission path.
+ */
+void
+nvkm_clk_active(struct nvkm_clk *clk)
+{
+	if (clk && clk->func->active)
+		clk->func->active(clk);
+}
+
 int
 nvkm_clk_pwrsrc(struct nvkm_device *device)
 {

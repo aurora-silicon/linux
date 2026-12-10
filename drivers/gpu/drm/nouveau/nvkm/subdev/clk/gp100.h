@@ -6,6 +6,7 @@
 struct gp100_devfreq;
 
 #define GP100_GPC2CLK_MIN_KHZ		400000
+#define GP100_DEVFREQ_POLL_MS		100U
 
 int gp100_clk_set_gpc_khz(struct nvkm_clk *base, u32 gpc2_khz, u32 *actual_khz);
 bool gp100_clk_device_lost(struct nvkm_clk *base);
@@ -21,6 +22,7 @@ struct gp100_devfreq *gp100_clk_get_devfreq(struct nvkm_clk *base);
 #if IS_ENABLED(CONFIG_PM_DEVFREQ)
 int gp100_devfreq_init(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq);
 void gp100_devfreq_fini(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq);
+void gp100_devfreq_boost(struct gp100_devfreq *df);
 #else
 static inline int
 gp100_devfreq_init(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq)
@@ -30,6 +32,11 @@ gp100_devfreq_init(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq)
 
 static inline void
 gp100_devfreq_fini(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq)
+{
+}
+
+static inline void
+gp100_devfreq_boost(struct gp100_devfreq *df)
 {
 }
 #endif

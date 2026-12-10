@@ -9,7 +9,9 @@
 #include <linux/ktime.h>
 #include <linux/math64.h>
 #include <linux/pm_opp.h>
+#include <linux/pm_qos.h>
 #include <linux/slab.h>
+#include <linux/units.h>
 #include <linux/workqueue.h>
 
 #include <core/option.h>
@@ -51,6 +53,10 @@ struct gp100_devfreq {
 	struct devfreq_simple_ondemand_data gov_data;
 	struct work_struct stop_work;
 	atomic_t stop_queued;
+	struct dev_pm_qos_request boost_req;
+	struct delayed_work unboost_work;
+	bool boost_req_added;
+	unsigned long boost_hz;
 	unsigned long opp_hz[GP100_DEVFREQ_MAX_OPPS];
 	unsigned int nr_opps;
 	unsigned long min_hz;
@@ -432,6 +438,38 @@ gp100_devfreq_add_opp_khz(struct gp100_devfreq *df, struct device *dev,
 		df->opp_hz[df->nr_opps++] = core_hz;
 }
 
+static void
+gp100_devfreq_unboost_work(struct work_struct *work)
+{
+	struct gp100_devfreq *df = container_of(to_delayed_work(work),
+						struct gp100_devfreq,
+						unboost_work);
+
+	dev_pm_qos_update_request(&df->boost_req,
+				  PM_QOS_MIN_FREQUENCY_DEFAULT_VALUE);
+}
+
+/*
+ * Work arrived after an idle gap: hold the clock at or above the VBIOS base
+ * clock for one polling period, so that period is sampled at a clock the
+ * board is rated to sustain. The governor decides from the next sample on
+ * (same scheme as msm_devfreq_active()/msm_devfreq_boost()). The thermal,
+ * power and VFE caps still apply in gp100_clk_set_gpc_khz().
+ */
+void
+gp100_devfreq_boost(struct gp100_devfreq *df)
+{
+	if (!df || !df->boost_req_added || gp100_devfreq_lost(df))
+		return;
+
+	if (READ_ONCE(df->devfreq->previous_freq) >= df->boost_hz)
+		return;
+
+	dev_pm_qos_update_request(&df->boost_req, df->boost_hz / HZ_PER_KHZ);
+	mod_delayed_work(system_wq, &df->unboost_work,
+			 msecs_to_jiffies(df->profile.polling_ms));
+}
+
 int
 gp100_devfreq_init(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq)
 {
@@ -458,6 +496,7 @@ gp100_devfreq_init(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq)
 
 	df->clk = base;
 	INIT_WORK(&df->stop_work, gp100_devfreq_stop_work);
+	INIT_DELAYED_WORK(&df->unboost_work, gp100_devfreq_unboost_work);
 
 	/*
 	 * Register every selectable SPPLL0 half-step divider down to
@@ -531,6 +570,18 @@ gp100_devfreq_init(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq)
 		max_hz = max(max_hz, df->opp_hz[i]);
 	}
 	df->min_hz = min_hz;
+	/* Wake boost level: highest operating point at or below VBIOS base. */
+	{
+		unsigned long base_hz =
+			(unsigned long)gp100_clk_base_gpc_khz(base) * 500UL;
+
+		for (i = 0; i < df->nr_opps; i++)
+			if (df->opp_hz[i] <= base_hz &&
+			    df->opp_hz[i] > df->boost_hz)
+				df->boost_hz = df->opp_hz[i];
+		if (df->boost_hz <= min_hz)
+			df->boost_hz = 0;
+	}
 	df->idle_mclk_enabled =
 		nvkm_boolopt(device->cfgopt, "NvGp100IdleMclk", true) &&
 		device->fb && gp100_ram_idle_park_supported(device->fb->ram);
@@ -547,7 +598,7 @@ gp100_devfreq_init(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq)
 			cur_khz = actual_khz;
 	}
 	df->profile.timer = DEVFREQ_TIMER_DELAYED;
-	df->profile.polling_ms = 100;
+	df->profile.polling_ms = GP100_DEVFREQ_POLL_MS;
 	df->profile.initial_freq =
 		gp100_devfreq_account_opp(df, (cur_khz > 0)
 					      ? (unsigned long)cur_khz * 500UL
@@ -576,9 +627,16 @@ gp100_devfreq_init(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq)
 		return 0;
 	}
 
-	nvkm_info(subdev, "devfreq enabled (simple_ondemand, core %lu..%lu MHz%s)\n",
+	if (df->boost_hz &&
+	    dev_pm_qos_add_request(device->dev, &df->boost_req,
+				   DEV_PM_QOS_MIN_FREQUENCY,
+				   PM_QOS_MIN_FREQUENCY_DEFAULT_VALUE) >= 0)
+		df->boost_req_added = true;
+
+	nvkm_info(subdev, "devfreq enabled (simple_ondemand, core %lu..%lu MHz%s, wake boost %lu MHz)\n",
 		  min_hz / 1000000UL, max_hz / 1000000UL,
-		  df->idle_mclk_enabled ? ", idle MCLK park" : "");
+		  df->idle_mclk_enabled ? ", idle MCLK park" : "",
+		  df->boost_req_added ? df->boost_hz / 1000000UL : 0UL);
 	return 0;
 }
 
@@ -599,6 +657,10 @@ gp100_devfreq_fini(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq)
 	 * schedule_work() is a no-op, so nothing runs after kfree(df).
 	 */
 	disable_work_sync(&df->stop_work);
+	if (df->boost_req_added) {
+		disable_delayed_work_sync(&df->unboost_work);
+		dev_pm_qos_remove_request(&df->boost_req);
+	}
 	if (df->devfreq)
 		devfreq_remove_device(df->devfreq);
 	if (base->subdev.device->dev)

@@ -168,6 +168,10 @@ struct gp100_clk {
 	bool guard_active;
 	atomic_t lost;
 	struct gp100_devfreq *devfreq;
+	/* Wake boost: queued by the first submission after an idle gap. */
+	struct work_struct boost_work;
+	bool boost_enabled;
+	unsigned long last_active;
 	struct nvbios_pll gpcpll;
 	bool gpcpll_valid;
 	bool gpc_writable;
@@ -2479,6 +2483,10 @@ gp100_clk_init(struct nvkm_clk *base)
 		schedule_delayed_work(&clk->guard_work,
 				      msecs_to_jiffies(GP100_GUARD_POLL_MS));
 		gp100_devfreq_init(base, &clk->devfreq);
+		if (clk->devfreq && !clk->boost_enabled) {
+			enable_work(&clk->boost_work);
+			clk->boost_enabled = true;
+		}
 		if (gp100_clk_is_pinned(base))
 			nvkm_clk_pwrsrc(device);
 	}
@@ -2491,6 +2499,10 @@ gp100_clk_fini(struct nvkm_clk *base)
 {
 	struct gp100_clk *clk = gp100_clk(base);
 
+	if (clk->boost_enabled) {
+		disable_work_sync(&clk->boost_work);
+		clk->boost_enabled = false;
+	}
 	gp100_devfreq_fini(base, &clk->devfreq);
 	WRITE_ONCE(clk->guard_active, false);
 	cancel_delayed_work_sync(&clk->guard_work);
@@ -2622,6 +2634,34 @@ gp100_clk_snap_gpcpll_khz(struct nvkm_clk *base, u32 target_khz)
 	return gp100_pll_calc_mnp(&clk->gpcpll, target_khz, NULL, NULL, NULL);
 }
 
+static void
+gp100_clk_boost_work(struct work_struct *work)
+{
+	struct gp100_clk *clk = container_of(work, struct gp100_clk,
+					     boost_work);
+
+	gp100_devfreq_boost(clk->devfreq);
+}
+
+/*
+ * devfreq samples utilisation once per polling period, so work that
+ * arrives after an idle gap would run its first period at the idle clock.
+ * Only the first submission after a gap longer than one period queues a
+ * boost; steady streams of work are left to the governor.
+ */
+static void
+gp100_clk_active(struct nvkm_clk *base)
+{
+	struct gp100_clk *clk = gp100_clk(base);
+	unsigned long now = jiffies;
+	unsigned long prev = READ_ONCE(clk->last_active);
+
+	WRITE_ONCE(clk->last_active, now);
+	if (time_before(now, prev + msecs_to_jiffies(GP100_DEVFREQ_POLL_MS)))
+		return;
+	queue_work(system_highpri_wq, &clk->boost_work);
+}
+
 struct gp100_devfreq *
 gp100_clk_get_devfreq(struct nvkm_clk *base)
 {
@@ -2641,6 +2681,7 @@ gp100_clk = {
 	.calc = gp100_clk_calc,
 	.prog = gp100_clk_prog,
 	.tidy = gp100_clk_tidy,
+	.active = gp100_clk_active,
 	.domains = {
 		{ nv_clk_src_crystal, 0xff },
 		{ nv_clk_src_href, 0xff },
@@ -2666,6 +2707,9 @@ gp100_clk_new(struct nvkm_device *device, enum nvkm_subdev_type type, int inst,
 
 	mutex_init(&clk->lock);
 	INIT_DELAYED_WORK(&clk->guard_work, gp100_clk_guard_work);
+	INIT_WORK(&clk->boost_work, gp100_clk_boost_work);
+	/* Enabled by init() once devfreq exists, disabled again by fini(). */
+	disable_work(&clk->boost_work);
 	*pclk = &clk->base;
 
 	/*

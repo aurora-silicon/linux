@@ -402,6 +402,7 @@ nouveau_exec_ioctl_exec(struct drm_device *dev,
 
 	if (nvxx_fb(cli->drm) && nvxx_fb(cli->drm)->ram)
 		gp100_ram_idle_touch(nvxx_fb(cli->drm)->ram);
+	nvkm_clk_active(nvxx_clk(cli->drm));
 
 	ret = nouveau_exec_ucopy(&args, req);
 	if (ret)
