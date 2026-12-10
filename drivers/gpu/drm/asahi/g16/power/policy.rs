@@ -605,6 +605,12 @@ impl ZoneBackstop {
         self.level
     }
 
+    /// Whether the backstop is still confirming startup/fault recovery or stepping down,
+    /// so the thermal-zone poller should keep its fast cadence even while the GPU is idle.
+    pub(crate) const fn is_unsettled(&self) -> bool {
+        self.hard || self.level > 0
+    }
+
     /// Incorporates one sampled temperature (millidegrees Celsius), poller sequence `seq`,
     /// machine-supplied `limits`, or sensor `error` at `now`.
     pub(crate) fn sample(
@@ -1444,5 +1450,47 @@ mod tests {
         assert_eq!(g.current_load_pct(T + WINDOW_NS, false), 25);
         assert_eq!(g.govern(T + 6 * WINDOW_NS, TOP, false), FLOOR);
         assert_eq!(g.current_load_pct(T + 6 * WINDOW_NS, false), 0);
+    }
+
+    #[test]
+    fn zone_backstop_is_unsettled_until_confirmed_and_released_to_zero() {
+        let limits = ZoneLimits {
+            release_mc: 85_000,
+            hot_mc: 100_000,
+            critical_mc: 110_000,
+        };
+        let mut z = ZoneBackstop::new();
+        assert!(z.is_unsettled());
+        let base = T;
+        for step in 1..=ZONE_CONFIRM_READS as u64 {
+            z.sample(
+                base + step * ZONE_CONFIRM_NS,
+                step,
+                45_000,
+                Some(limits),
+                false,
+            );
+            assert!(z.is_unsettled());
+        }
+        let c = base + (ZONE_CONFIRM_READS as u64) * ZONE_CONFIRM_NS;
+        for step in 1..COOLING_MAX as u64 {
+            z.sample(
+                c + step * ZONE_RELEASE_NS,
+                ZONE_CONFIRM_READS as u64 + step,
+                45_000,
+                Some(limits),
+                false,
+            );
+            assert!(z.is_unsettled());
+        }
+        z.sample(
+            c + (COOLING_MAX as u64) * ZONE_RELEASE_NS,
+            ZONE_CONFIRM_READS as u64 + COOLING_MAX as u64,
+            45_000,
+            Some(limits),
+            false,
+        );
+        assert_eq!(z.level(), 0);
+        assert!(!z.is_unsettled());
     }
 }
