@@ -1759,8 +1759,9 @@ pub(crate) struct SksmComputeGraph {
     /// as well as firmware (stock `m5_timestamps`, g17/queue/compute.rs:324-327). Ticks in the
     /// firmware-only records stay zero on M5.
     m5_ticks: Option<FwObj>,
-    /// The context the queue record names: its scheduler page and work storage (`set_context`).
-    ctx: Arc<SksmContext>,
+    /// The context the queue record names: its scheduler page and work storage (`set_context`),
+    /// and the one firmware may still have the queue bound to.
+    ctx: ContextBinding<Arc<SksmContext>>,
     preempt: FwObj,
     preempt_gva: u64,
     usage: FwObj,
@@ -1828,6 +1829,55 @@ fn charge_retained(
     ddev.registration_data_with(|reg| {
         gem::MemReservation::try_reserve(&reg.mem_bytes, bytes, reg.topo.memory_limit)
     })
+}
+
+/// The context a graph's queue records name, and the one firmware may still have the queue bound
+/// to. A pooled graph a new owner checks out names the new context at once (`set_context`), but
+/// firmware moves the queue only when it consumes a configuration naming it: an M5 install, or the
+/// new owner's first kick, which binds the page on G17P (`consumed`). Firmware reads the scheduler
+/// page of the context it had while it moves the queue, so that context stays allocated and mapped
+/// until then, as stock keeps a reused queue's previous context (`previous`, `retained_owner`,
+/// g17/queue/compute.rs:2290-2330, 2355-2370).
+pub(crate) struct ContextBinding<T> {
+    current: T,
+    bound: Option<T>,
+}
+
+impl<T> ContextBinding<T> {
+    pub(crate) fn new(current: T) -> Self {
+        Self {
+            current,
+            bound: None,
+        }
+    }
+
+    /// Name `ctx`. Returns a context that can go now: one firmware never had the queue bound to.
+    pub(crate) fn rebind(&mut self, ctx: T) -> Option<T> {
+        let old = core::mem::replace(&mut self.current, ctx);
+        if self.bound.is_none() {
+            self.bound = Some(old);
+            None
+        } else {
+            Some(old)
+        }
+    }
+
+    /// Firmware consumed a configuration naming the current context: the one it had can go.
+    pub(crate) fn consumed(&mut self) -> Option<T> {
+        self.bound.take()
+    }
+
+    pub(crate) fn current(&self) -> &T {
+        &self.current
+    }
+}
+
+impl<T> core::ops::Deref for ContextBinding<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.current
+    }
 }
 
 /// The firmware context of an SKSM queue: one scheduler page and work storage that every graph
@@ -2661,14 +2711,14 @@ impl SksmComputeGraph {
     /// with this graph's hold on it.
     fn set_context(&mut self, ctx: &Arc<SksmContext>) {
         ctx.note_qid(self.qid);
-        if Arc::ptr_eq(&self.ctx, ctx) {
+        if Arc::ptr_eq(self.ctx.current(), ctx) {
             return;
         }
         // SAFETY: `graph.cpu` is 48 KiB coherent DMA memory, the record its first 0xc0 bytes.
         let rec = unsafe { core::slice::from_raw_parts_mut(self.graph.cpu, 0xc0) };
         cmd::put_sksm_queue_record_context(rec, self.is_m5, ctx.work_head_va(), ctx.scheduler_va());
         self.graph.clean_range(0, 0xc0);
-        self.ctx = ctx.clone();
+        drop(self.ctx.rebind(ctx.clone()));
         self.needs_reconfig = true;
     }
 
@@ -2808,7 +2858,7 @@ impl SksmComputeGraph {
             support,
             records,
             m5_ticks,
-            ctx: ctx.clone(),
+            ctx: ContextBinding::new(ctx.clone()),
             preempt,
             preempt_gva,
             usage,
@@ -3147,8 +3197,8 @@ pub(crate) struct SksmRenderGraph {
     fs_support: FwObj,
     records: FwObj,
     /// The context the TA and FS records name: its scheduler page and work storage
-    /// (`set_context`).
-    ctx: Arc<SksmContext>,
+    /// (`set_context`), and the one firmware may still have the pair bound to.
+    ctx: ContextBinding<Arc<SksmContext>>,
     pb_graph: FwObj,
     pb_page_list_client: u64,
     pb_page_bytes: u64,
@@ -4058,7 +4108,7 @@ impl SksmRenderGraph {
     fn set_context(&mut self, ctx: &Arc<SksmContext>) {
         ctx.note_qid(self.ta_qid);
         ctx.note_qid(self.fs_qid);
-        if Arc::ptr_eq(&self.ctx, ctx) {
+        if Arc::ptr_eq(self.ctx.current(), ctx) {
             return;
         }
         let stride = if self.is_m5 { 0x80 } else { 0xc0 };
@@ -4074,7 +4124,7 @@ impl SksmRenderGraph {
             );
             self.queues.clean_range(off, stride);
         }
-        self.ctx = ctx.clone();
+        drop(self.ctx.rebind(ctx.clone()));
         self.needs_reconfig = true;
     }
 
@@ -4274,7 +4324,7 @@ impl SksmRenderGraph {
                 ta_support,
                 fs_support,
                 records,
-                ctx: ctx.clone(),
+                ctx: ContextBinding::new(ctx.clone()),
                 pb_graph,
                 pb_page_list_client,
                 pb_page_bytes,
@@ -5370,7 +5420,9 @@ impl Queue {
                 sc.m5_install_end = None;
                 sc.m5_installed = true;
                 /* Firmware consumed the configuration binding the QID to this graph's scheduler
-                 * page: a killed context's page the QID named before can go. */
+                 * page: the context it had, and a killed context's page the QID named before,
+                 * can go. */
+                drop(sc.ctx.consumed());
                 self.fw.release_killed_sched_page(qid);
             }
             if !sc.is_m5 || (sc.m5_installed && !sc.needs_reconfig) {
@@ -5496,6 +5548,7 @@ impl Queue {
                 sr.m5_install_end = None;
                 sr.m5_installed = true;
                 /* As for compute: firmware consumed the configurations naming this page. */
+                drop(sr.ctx.consumed());
                 self.fw.release_killed_sched_page(sr.ta_qid);
                 self.fw.release_killed_sched_page(sr.fs_qid);
             }
@@ -9610,6 +9663,8 @@ impl Queue {
                     sc.needs_reconfig = true;
                     sc.restore_default_pool();
                     sc.unbind_vm(&self.vm);
+                    /* Its kicks ran: firmware bound the queue to this owner's context. */
+                    drop(sc.ctx.consumed());
                     self.fw.return_sksm_comp_graph(sc);
                     /* This owner published on its own scheduler page (G17P binds it at the
                      * first kick): a killed predecessor's page can go. */
@@ -9739,6 +9794,8 @@ impl Queue {
                     sr.fs_rec_item_end = [None; SKSM_RENDER_REC_SLOTS];
                     sr.needs_reconfig = true;
                     sr.unbind_vm(&self.vm);
+                    /* As for compute: firmware bound the pair to this owner's context. */
+                    drop(sr.ctx.consumed());
                     let qids = sr.qids();
                     self.fw.return_sksm_render_graph(slot_id, Some(sr));
                     /* As for compute (G17P binds the page at the first kick). */

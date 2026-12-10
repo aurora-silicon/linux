@@ -3601,6 +3601,26 @@ mod tests {
         assert_eq!(qos.acquire_id(5), None);
     }
 
+    /// A reused graph keeps the context firmware still has its queue bound to until firmware
+    /// consumed the new binding: the J700 crash was a pooled graph checked out by a new client
+    /// freeing the context firmware's queue still named, whose page the first kick then read.
+    #[test]
+    fn test_context_binding_keeps_bound_context() {
+        use queue::ContextBinding;
+        /* The released client's context, which firmware has the queue bound to. */
+        let mut b = ContextBinding::new(1u32);
+        /* A new client checks the graph out: the bound context stays. */
+        assert_eq!(b.rebind(2), None);
+        assert_eq!(*b, 2);
+        /* Another one before a kick: the second was never bound and goes. */
+        assert_eq!(b.rebind(3), Some(2));
+        /* Its first kick, or its install, was consumed: the first context can go. */
+        assert_eq!(b.consumed(), Some(1));
+        assert_eq!(b.consumed(), None);
+        assert_eq!(b.rebind(4), None);
+        assert_eq!(b.consumed(), Some(3));
+    }
+
     #[test]
     fn test_g17p_restart_marks() {
         use fence::{FwTimes, G17pFront};
