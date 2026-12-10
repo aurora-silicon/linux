@@ -25,6 +25,8 @@
 
 &mtp_mt {
 	firmware-name = "apple/tpmtfw-j514c.bin";
+	/* Palm classes flicker onto fingers for single reports. */
+	apple,palm-debounce;
 };
 
 &mesa {
@@ -177,3 +179,5 @@
 		};
 	};
 };
+
+#include "macbook-pro-14-lcd-camera-cutout.dtsi"

@@ -929,7 +929,6 @@ static void t6030_sleep_clean_ram(void)
 
 static void t6030_sleep_clean(struct apple_sleep *s)
 {
-	const struct apple_sleep_soc *soc = s->soc;
 	unsigned int i, stash_n = mpidr_hash_size();
 	size_t pcpu = __per_cpu_end - __per_cpu_start;
 	u64 hid4 = t6030_dc_unblock();
@@ -940,8 +939,8 @@ static void t6030_sleep_clean(struct apple_sleep *s)
 	t6030_clean_obj(task_stack_page(current), THREAD_SIZE);
 	t6030_clean_obj(current, sizeof(*current));
 	t6030_clean_obj(s, sizeof(*s));
-	t6030_clean_obj(s->ps_commit, soc->ps_all.count * sizeof(*s->ps_commit));
-	t6030_clean_obj(s->ps_aon_commit, soc->ps_aon_all.count * sizeof(*s->ps_aon_commit));
+	t6030_clean_obj(s->ps_commit, s->ps_all.count * sizeof(*s->ps_commit));
+	t6030_clean_obj(s->ps_aon_commit, s->ps_aon_all.count * sizeof(*s->ps_aon_commit));
 	if (s->pins_saved && s->npins)
 		t6030_clean_obj(s->pins_saved, s->npins * sizeof(*s->pins_saved));
 	if (s->pins_skip && s->npins)
@@ -2798,7 +2797,7 @@ static const struct t6030_wake_write t6030_wake_gpu[] = {
 
 static void t6030_sleep_unstage(struct apple_sleep *s, u32 offset, u32 before)
 {
-	const struct apple_sleep_words *all = &s->soc->ps_all;
+	const struct apple_sleep_words *all = &s->ps_all;
 	int i = sleep_ps_find(all->offset, all->count, offset);
 
 	if (i >= 0)
@@ -2816,15 +2815,15 @@ static void t6030_sleep_wake_seq(struct t6030_seq *seq, const char *name)
 
 static void t6030_sleep_wake_check_ps(struct apple_sleep *s, const char *step)
 {
-	const u32 *all = s->soc->ps_all.offset;
-	const u32 *aon = s->soc->ps_aon_all.offset;
+	const u32 *all = s->ps_all.offset;
+	const u32 *aon = s->ps_aon_all.offset;
 	int i;
 
-	for (i = 0; i < s->soc->ps_all.count; i++)
+	for (i = 0; i < s->ps_all.count; i++)
 		if (s->ps_late[i])
 			dev_err(s->dev, "wake, %s: power word %#x not on: %#x\n",
 				step, all[i], readl(s->ps + all[i]));
-	for (i = 0; i < s->soc->ps_aon_all.count; i++)
+	for (i = 0; i < s->ps_aon_all.count; i++)
 		if (s->ps_aon_late[i])
 			dev_err(s->dev, "wake, %s: always-on word %#x not on: %#x\n",
 				step, aon[i], readl(s->ps_aon + aon[i]));
@@ -2832,7 +2831,7 @@ static void t6030_sleep_wake_check_ps(struct apple_sleep *s, const char *step)
 
 static void t6030_sleep_unstage_aon(struct apple_sleep *s, u32 offset, u32 before)
 {
-	int i = sleep_ps_find(s->soc->ps_aon_all.offset, s->soc->ps_aon_all.count, offset);
+	int i = sleep_ps_find(s->ps_aon_all.offset, s->ps_aon_all.count, offset);
 
 	if (i >= 0)
 		s->ps_aon_commit[i] = before;
@@ -3119,7 +3118,7 @@ static void t6030_ps_rewake_pmp(struct apple_sleep *s, int sram_idx, int pmp_idx
 
 static void t6030_ps_rewake_mid(struct apple_sleep *s)
 {
-	const struct apple_sleep_words *all = &s->soc->ps_all;
+	const struct apple_sleep_words *all = &s->ps_all;
 	struct apple_sleep_words word = { .count = 1 };
 	int sram_idx, pmp_idx;
 	unsigned int i;

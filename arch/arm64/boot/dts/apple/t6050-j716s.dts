@@ -363,9 +363,8 @@
 
 /*
  * Right port (ATC2), the same chain: the SN201202x hpm2 on nub_spmi_a1,
- * polled, and the connector graph into usb_drd2 and the combo PHY. Only the
- * USB route: dcpext0's DisplayPort route through ATC2 (atc2_xbar, the PHY's
- * DP lane, the connector's DP port) stays off. The addresses, interrupts and
+ * polled, and the connector graph into usb_drd2 and the combo PHY. The boot
+ * loader adds the port's DisplayPort routes. The addresses, interrupts and
  * power states in t6050-die0.dtsi match this board's ADT (atc-phy2,
  * acio-phy-cpu2, usb-drd2, dart-usb2, pmgr ATC2_*). The boot loader puts
  * hpm2 in S0, parks the PIPE and fills the PHY's tunables.
@@ -814,6 +813,11 @@
 
 #include "t6050-aop.dtsi"
 
+&aop_audio {
+	/delete-property/ apple,hpai-indicator;
+	/delete-property/ apple,lpai-indicator;
+};
+
 /*
  * Left-front port (ATC1): the USB4/Thunderbolt router, its PCIe tunnel and its DisplayPort
  * tunnel clocks. The J716sAP ADT's /arm-io/acio1, acio-cpu1, dart-acio1, apciec1 and
@@ -825,19 +829,9 @@
 #include "t6050-atc1-dp-tunnel.dtsi"
 
 /*
- * The router's suppliers, which the J714s and K114s/K114c enable through their ATC2 router
- * include and this board has no other user of: CIO_AUSS's other parent, the CIO reconfig reset
- * (resets = <&cio_reconfig0 1>) and the AOP GPIO controller for the LSTX pin. Only pin 79 of the
- * AOP GPIO controller is exposed.
+ * The AOP GPIO controller for the router's LSTX pin. Only pin 79 of the AOP GPIO
+ * controller is exposed.
  */
-&ps_auss {
-	status = "okay";
-};
-
-&cio_reconfig0 {
-	status = "okay";
-};
-
 &pinctrl_aop {
 	status = "okay";
 };
@@ -900,26 +894,6 @@
 			63 2e 00 06 02 69 4f 53 00 00 00 00];
 };
 
-&ps_atc2_cio {
-	status = "okay";
-};
-
-&ps_atc2_cio_pcie {
-	status = "okay";
-};
-
-&ps_atc2_cio_usb {
-	status = "okay";
-};
-
-&ps_atc2_cio_auss {
-	status = "okay";
-};
-
-&ps_atc2_pcie {
-	status = "okay";
-};
-
 &acio2_mbox {
 	status = "okay";
 };
@@ -950,6 +924,48 @@
 #define T6050_HDMI_PWREN_LINE		1
 #define T6050_DP2HDMI_PWREN_LINE	0
 #include "t6050-atc3-hdmi.dtsi"
+
+/*
+ * The external display engines on the USB-C ports. As on the K boards
+ * (t6050-k114-k116-display.dtsi), each empty typec-routes container asks the boot loader to write
+ * the engine's routes from the ADT, for the ports whose PHY, crossbar and PD controller this tree
+ * describes. dcpext0's route through ATC2 in t6050-die0.dtsi goes, with the PHY, crossbar and DPTX
+ * die it names: the loader writes no routes for an engine that already has any. dcpext1 drives the
+ * HDMI port. apple,connector-type (dcpext0 has it from t6050-die0.dtsi) is needed with the routes:
+ * without it the loader leaves the engine's display DART out of the display subsystem's iommus,
+ * and the engine faults on its first frame.
+ */
+&dcpext0 {
+	/delete-property/ apple,typec-dptx-phys;
+	/delete-property/ apple,typec-mux-indices;
+	/delete-property/ phys;
+	/delete-property/ phy-names;
+	/delete-property/ mux-controls;
+	/delete-property/ mux-control-names;
+	/delete-property/ apple,dptx-die;
+
+	typec-routes {
+		/delete-node/ route@0;
+	};
+};
+
+&dcpext2 {
+	apple,connector-type = "USB-C";
+
+	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+	};
+};
+
+&dcpext3 {
+	apple,connector-type = "USB-C";
+
+	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+	};
+};
 
 /*
  * HDMI audio: macOS plays the HDMI port's sound through dp-audio2, dcpext1's (the J716s ADT:
@@ -1022,3 +1038,5 @@
 &aop_accel {
 	label = "accel-base";
 };
+
+#include "macbook-pro-16-lcd-camera-cutout.dtsi"
