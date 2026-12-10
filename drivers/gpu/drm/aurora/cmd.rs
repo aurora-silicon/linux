@@ -2517,6 +2517,8 @@ pub(crate) struct SksmRenderArgs<'a> {
     /// The context's allocation generation (`Vm::asid_generation`).
     pub(crate) context_generation: u8,
     pub(crate) pb_slot: u32,
+    /// The cluster the render's pair runs on (`render_cluster_affinity`); M5 TA +0x1c.
+    pub(crate) cluster_affinity: u32,
     pub(crate) fl_slot: u32,
     pub(crate) fl_ctrl_va: u64,
     pub(crate) kick_record_va: u64,
@@ -3387,6 +3389,9 @@ pub(crate) fn encode_sksm_render_m5(
     put_u32(ta, 0x00c, a.context_id);
     put_u64(ta, 0x010, a.kick_record_va);
     put_u32(ta, 0x018, a.pb_slot);
+    /* The pair's cluster (stock `ta_word_a`, g17/fw/m5/render.rs:442; set from the pair's
+     * `cluster_affinity`, g17/queue/render/m5_render_submission.rs:306). */
+    put_u32(ta, 0x01c, a.cluster_affinity);
     put_u64(ta, 0x020, a.pb_va);
     put_u64(ta, 0x028, a.scene_va);
     put_u64(ta, 0x030, a.scene_end_va);

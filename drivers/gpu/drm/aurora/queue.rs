@@ -7475,6 +7475,7 @@ impl Queue {
                             fs_kick_ts: kick_ts,
                             pass_seq,
                             pb_slot: sr.pb_slot,
+                            cluster_affinity: sr.cluster_affinity,
                             pb_va,
                             scene_va,
                             scene_end_va,

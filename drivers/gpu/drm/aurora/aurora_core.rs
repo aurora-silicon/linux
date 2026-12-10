@@ -1453,6 +1453,7 @@ mod tests {
                 context_id: 6,
                 context_generation: 1,
                 pb_slot: 2,
+                cluster_affinity: 0,
                 fl_slot: 129,
                 fl_ctrl_va: 0xffff_fc20_0030_0000,
                 kick_record_va: 0xffff_fc20_0031_0000,
@@ -1524,6 +1525,14 @@ mod tests {
                 cmd::encode_sksm_render_m5(&mut ta, &mut fs, &args);
                 assert_eq!(rd64(&ta, 0x937), hint);
             }
+            /* The TA command names its pair's cluster at +0x1c, after the PB slot (stock
+             * `ta_word_a`). */
+            let paired = cmd::SksmRenderArgs {
+                cluster_affinity: 1,
+                ..rargs
+            };
+            cmd::encode_sksm_render_m5(&mut ta, &mut fs, &paired);
+            assert_eq!(rd64(&ta, 0x18), 2 | (1 << 32));
             /* A task-stage render binds the mesh rendering buffer right after 0x10799: one more
              * register (stock `tiling_with_scratch_into`). */
             let ta_regs = |ta: &[u8]| {
