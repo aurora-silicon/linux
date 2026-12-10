@@ -1288,7 +1288,9 @@ impl ClassicGeometry {
         } else {
             32u32
         };
-        let sample_sz = u32::from(r.sample_size_bytes).max(4);
+        /* Tile buffer bytes per sample as Mesa sends them: 0 for a depth-only pass, which
+         * then takes no tile buffer (stock `tilebuffer_control`, g16/encode.rs:206-212). */
+        let sample_sz = u32::from(r.sample_size_bytes);
         let empty = (r.render_flags
             & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_PROCESS_EMPTY_TILES)
             != 0;
