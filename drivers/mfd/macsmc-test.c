@@ -606,7 +606,8 @@ static void macsmc_dark_wake_policy_test(struct kunit *test)
 	kunit_activate_static_stub(test, apple_smc_read, macsmc_test_lid_read);
 	kunit_activate_static_stub(test, apple_sleep_wake_smc_only,
 				   macsmc_test_wake_smc_only);
-	ctx->result = 4;
+	/* The policy path checks its writes (waka, pmVC): they answer 0. */
+	ctx->result = 0;
 	ctx->smc.dark_wake_mask = BIT_ULL(42); /* USB-C_plug */
 	ctx->smc.sleep_policy = &macsmc_test_policy;
 
