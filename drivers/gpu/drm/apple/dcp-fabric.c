@@ -2270,7 +2270,7 @@ static int dcp_typec_route_prepare(struct typec_mux_dev *mux,
 static bool dcp_t8142_ext(struct apple_dcp *dcp)
 {
 	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
-	       of_device_is_compatible(dcp->dev->of_node, "apple,t8142-dcpext");
+	       dcp->hw.typec_route_after_phy;
 }
 
 static int dcp_typec_route_apply(struct typec_mux_dev *mux,

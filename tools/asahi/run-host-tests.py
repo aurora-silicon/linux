@@ -592,6 +592,7 @@ ASAHI_TESTS = {
     'g15-retention-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     'g15-stats-drain-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     'g15-zero-words-tests.py': [([], PASS), (['--mutations'], PASS)],
+    'g16-compute-receipt-tests.py': [([], PASS), (['--mutations'], PASS)],
     'g16-late-pb-spare-tests.py': [([], PASS), (['--mutations'], PASS)],
     'g16-sparse-tiles-tests.py': [(out(), PASS)] + mutations(
         '--mutation', ('drop-g16-sparse-tiles', 'drop-tracked-route', 'allow-non-single-page'), out()),
@@ -607,6 +608,7 @@ ASAHI_TESTS = {
         mutations('--mutation', ('zero-t8140', 'drop-forward'), []),
     'g17-sparse-tiles-tests.py': [(out(), PASS)] + mutations(
         '--mutation', ('drop-g17-sparse-tiles', 'drop-g17-route', 'allow-non-single-page'), out()),
+    'asahi-sparse-tile-bind-tests.py': [([], PASS)],
     'g16-vm-share-tests.py': [([], PASS), (['--mutations'], PASS)],
     'g18-client-handoff-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     'g18-job-error-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
@@ -1017,6 +1019,8 @@ ASAHI_TESTS = {
                                    'no-defer-on-s2r-noirq',
                                    'require-fw-resume',
                                    'skip-warm-irq-hw'), []),
+    'pcie-apple-storm-guard-tests.py': [([], PASS)]
+        + mutations('--mutation', ('skip-gated-count', 'no-stop-flag'), []),
     'pcie-apple-pwren-link-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-boot-trained-gpios',
                                    'wrong-reset-direction',
@@ -1182,6 +1186,10 @@ SUITES = [
      ['python3', '-I', '-B', 'check-backlight-retry.py', '--output', '{out}']),
     ('asahi-g15', GPU / 'asahi-g15', ['python3', '-E', '-s', '-B', 'run.py', '--output', '{out}']),
     ('asahi-m4', GPU / 'asahi-m4', ['python3', '-E', '-s', '-B', 'run-host-tests.py']),
+    ('asahi-mmu-reclaim-order', ROOT / 'drivers/gpu/drm/asahi/mmu/tests',
+     ['python3', '-I', '-B', 'reclaim_order.py']),
+    ('asahi-mmu-tlbi-merge', ROOT / 'drivers/gpu/drm/asahi/mmu/tests',
+     ['python3', '-I', '-B', 'tlbi_merge.py']),
     ('apple-afkv2-gcc', GPU / 'apple-afkv2', ['sh', 'run-afkv2-tests.sh']),
     ('apple-afkv2-clang', GPU / 'apple-afkv2', ['sh', 'run-afkv2-tests.sh']),
     ('t8140-external-bw', GPU, ['python3', '-I', '-B', 'test_t8140_external_bw.py']),

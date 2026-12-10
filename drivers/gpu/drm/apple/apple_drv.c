@@ -3508,13 +3508,11 @@ static int add_dcp_components(struct device *dev,
 #endif
 
 				/*
-				 * The ATC phy driver is not part of the component
-				 * collection for the Apple display-subsystem so
-				 * ignore it here.
+				 * PHY providers (such as ATC PHYs) are not part of the
+				 * component collection for the Apple display-subsystem, so
+				 * ignore them here.
 				 */
-				if (of_device_is_compatible(port, "apple,t8103-atcphy") ||
-				    of_device_is_compatible(port, "apple,t8122-atcphy") ||
-				    of_device_is_compatible(port, "apple,t8142-atcphy")) {
+				if (of_property_present(port, "#phy-cells")) {
 					of_node_put(port);
 					continue;
 				}

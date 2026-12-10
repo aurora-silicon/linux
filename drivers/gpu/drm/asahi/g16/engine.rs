@@ -2429,8 +2429,13 @@ impl Firmware {
         best.map(|(p, _)| p)
     }
 
+    /// Compute pipes one VM may occupy at once ([`super::hw::Config::vm_compute_pipes`]).
+    fn vm_compute_pipes(&self) -> usize {
+        self.cfg.vm_compute_pipes
+    }
+
     /// Whether `vm` can acquire a compute pipe (`0..COMPUTE_PIPES`) without sharing an active
-    /// `qinfo` with another VM, exceeding `MAX_VM_COMPUTE_PIPES`, using a pipe draining for
+    /// `qinfo` with another VM, exceeding [`Self::vm_compute_pipes`], using a pipe draining for
     /// handoff, or lacking an available unit in `slot_mask`.
     fn has_compute_pipe_for_vm(
         &self,
@@ -2463,7 +2468,7 @@ impl Firmware {
             if (avoid & (1u32 << p)) != 0 || active_other[p] {
                 continue;
             }
-            if !active_same[p] && vm_active_pipes >= sizes::MAX_VM_COMPUTE_PIPES {
+            if !active_same[p] && vm_active_pipes >= self.vm_compute_pipes() {
                 continue;
             }
             if self.slots.compute_available_in_mask_for_pipe(slot_mask, p) {
@@ -2474,7 +2479,7 @@ impl Firmware {
     }
 
     /// Minimum active compute count on another pipe eligible for `vm` besides `pipe`, used to
-    /// balance heavy barrier-free compute across up to `MAX_VM_COMPUTE_PIPES` pipes of `vm`.
+    /// balance heavy barrier-free compute across up to [`Self::vm_compute_pipes`] pipes of `vm`.
     fn other_vm_compute_pipe_load(
         &self,
         vm: &Arc<super::vm::VmState>,
@@ -2499,7 +2504,7 @@ impl Firmware {
             if p == pipe || active_other[p] {
                 continue;
             }
-            if active_same[p] == 0 && vm_active_pipes >= sizes::MAX_VM_COMPUTE_PIPES {
+            if active_same[p] == 0 && vm_active_pipes >= self.vm_compute_pipes() {
                 continue;
             }
             if !self.slots.compute_available_in_mask_for_pipe(slot_mask, p) {
@@ -2523,7 +2528,7 @@ impl Firmware {
     ///   consecutive horizon submits fold onto one workqueue without splitting across pipes.
     /// - Otherwise, lease an idle pipe (preferring `vm`'s warm-affine `pipe_last_vm`, then never-
     ///   used, then LRU, preferring secondary pipes `1..COMPUTE_PIPES` for fresh/LRU picks so
-    ///   pipe 0 stays free for base-only/SCS VMs) up to `MAX_VM_COMPUTE_PIPES` active pipes per
+    ///   pipe 0 stays free for base-only/SCS VMs) up to [`Self::vm_compute_pipes`] active pipes per
     ///   VM, or pick `vm`'s active eligible pipe with fewest commands in flight.
     /// - Returns `None` when every eligible pipe is currently active for another VM or has no
     ///   available compute unit.
@@ -2552,10 +2557,11 @@ impl Firmware {
         }
         let avoid = self.engine.handoff_avoid_pipes;
         let vm_active_pipes = active_same.iter().filter(|&&n| n != 0).count();
+        let vm_pipes = self.vm_compute_pipes();
         let pipe_ok = |p: usize| -> bool {
             (avoid & (1u32 << p)) == 0
                 && !active_other[p]
-                && (active_same[p] != 0 || vm_active_pipes < sizes::MAX_VM_COMPUTE_PIPES)
+                && (active_same[p] != 0 || vm_active_pipes < vm_pipes)
                 && self.slots.compute_available_in_mask_for_pipe(slot_mask, p)
         };
         if any_rt {
@@ -2661,7 +2667,7 @@ impl Firmware {
         };
         let has_secondary = (slot_mask & !((1u64 << sizes::PIPE1_COMPUTE_START) - 1)) != 0;
         let prefer_secondary = has_secondary && active_other.iter().any(|&a| a);
-        if vm_active_pipes < sizes::MAX_VM_COMPUTE_PIPES {
+        if vm_active_pipes < vm_pipes {
             if let Some(p) = pick_idle(prefer_secondary) {
                 return Some(p);
             }

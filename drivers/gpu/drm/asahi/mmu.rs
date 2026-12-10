@@ -508,6 +508,29 @@ struct VmInner {
     deferred_tlbi: Option<KVec<(u64, u64)>>,
 }
 
+/// Merged ranges of a batched VM_BIND above which its flush invalidates whole ASIDs.
+const DEFERRED_TLBI_MAX_RANGES: usize = 64;
+
+/// Sorts `ranges` by address and merges overlapping or touching ones in place.
+fn merge_tlbi_ranges(ranges: &mut KVec<(u64, u64)>) {
+    ranges.sort_unstable_by_key(|&(iova, _)| iova);
+    let mut len = 0;
+    for i in 0..ranges.len() {
+        let (iova, size) = ranges[i];
+        if len > 0 {
+            let (start, merged) = ranges[len - 1];
+            let end = start.saturating_add(merged);
+            if iova <= end {
+                ranges[len - 1].1 = end.max(iova.saturating_add(size)) - start;
+                continue;
+            }
+        }
+        ranges[len] = (iova, size);
+        len += 1;
+    }
+    ranges.truncate(len);
+}
+
 /// GPUVA filled from a kernel sparse tile instead of its GEM's first page.
 pub(crate) const GPUVA_SPARSE_TILE: u32 = kernel::bindings::drm_gpuva_flags_DRM_GPUVA_USERBITS;
 
@@ -614,12 +637,24 @@ struct VmBoData {
 /// The lease is dropped only after all aliases have been unmapped and invalidated.
 struct SgSegments {
     segments: KVVec<(DmaAddress, ResourceSize)>,
+    seek_index: pgtable::SegmentSeekIndex,
     _lease: kernel::drm::gem::shmem::SGLease<gem::AsahiObject>,
 }
 
 impl SgSegments {
     fn iter(&self) -> core::slice::Iter<'_, (DmaAddress, ResourceSize)> {
         self.segments.iter()
+    }
+
+    fn slice_for_offset(&mut self, offset: usize) -> (&[(DmaAddress, ResourceSize)], usize) {
+        let (start, local) =
+            self.seek_index
+                .locate(&self.segments, offset, |&(dma_address, dma_len)| {
+                    usize::try_from(dma_len)
+                        .ok()
+                        .map(|len| (dma_address as PhysicalAddr, len))
+                });
+        (&self.segments[start..], local)
     }
 }
 
@@ -882,8 +917,8 @@ impl gpuvm::DriverGpuVm for VmInner {
         }
         // Bind preparation retained the table's backing before taking the VM reservation.
         // Never acquire the object reservation from inside the GPUVM map callback.
-        let segments = op.vm_bo().data().segments.lock();
-        let sgt = segments.as_ref().ok_or(EFAULT)?;
+        let mut segments = op.vm_bo().data().segments.lock();
+        let sgt = (*segments).as_mut().ok_or(EFAULT)?;
         if left > 0 {
             mod_dev_dbg!(
                 self.dev,
@@ -892,11 +927,13 @@ impl gpuvm::DriverGpuVm for VmInner {
                 left,
                 one_page
             );
+            let (slice, local_offset) = sgt.slice_for_offset(offset);
             if let Err(error) = self.page_table.map_segments(
                 map_addr..(map_addr + left as u64),
-                sgt.iter()
+                slice
+                    .iter()
                     .map(|&(dma_address, dma_len)| (dma_address as PhysicalAddr, dma_len as usize)),
-                offset,
+                local_offset,
                 ctx.prot,
                 one_page,
             ) {
@@ -1097,16 +1134,21 @@ impl VmInner {
     /// shared, so discarded writes cannot be read by another VM). The caller
     /// holds the mapping mutation guard.
     fn map_sparse_tile(&mut self, range: Range<u64>, prot: Prot) -> Result {
-        let kind = usize::from(prot != PROT_GPU_SHARED_RO);
-        let tile = match &self.sparse_tiles[kind] {
-            Some(tile) => tile.clone(),
-            None => {
-                let tile = sparse_tile::SparseTile::new()?;
-                self.sparse_tiles[kind] = Some(tile.clone());
-                tile
-            }
-        };
+        let tile = self.sparse_tile(prot)?;
         self.page_table.map_tiled(range, &tile, prot)
+    }
+
+    /// The sparse tile [`Self::map_sparse_tile`] uses for `prot`, allocated if this VM has none.
+    fn sparse_tile(&mut self, prot: Prot) -> Result<Arc<sparse_tile::SparseTile>> {
+        let kind = usize::from(prot != PROT_GPU_SHARED_RO);
+        if let Some(tile) = &self.sparse_tiles[kind] {
+            return Ok(tile.clone());
+        }
+        let tile = sparse_tile::SparseTile::new()?;
+        // Before any leaf names it, so that a GPU that does not snoop reads the zeroes.
+        tile.clean_poc();
+        self.sparse_tiles[kind] = Some(tile.clone());
+        Ok(tile)
     }
 
     /// Remove hardware leaves for one complete user GPUVA without allocating.
@@ -1203,19 +1245,31 @@ impl VmInner {
         self.tlbi_contexts_naming_root(iova, size as usize);
     }
 
-    /// Flush all TLB invalidation ranges accumulated during a batched VM_BIND.
+    /// Flush all TLB invalidation ranges accumulated during a batched VM_BIND, merged. Above
+    /// [`DEFERRED_TLBI_MAX_RANGES`] merged ranges, none of them in the upper half (whose leaves
+    /// may be global), each ASID is invalidated whole instead, as arm64 does above
+    /// `MAX_DVM_OPS`.
     fn flush_deferred_tlbi(&mut self) {
-        let ranges = match self.deferred_tlbi.take() {
+        let mut ranges = match self.deferred_tlbi.take() {
             Some(r) => r,
             None => return,
         };
         if ranges.is_empty() {
             return;
         }
+        merge_tlbi_ranges(&mut ranges);
+        let whole = ranges.len() > DEFERRED_TLBI_MAX_RANGES
+            && ranges.last().is_some_and(|&(iova, size)| {
+                !mem::may_be_global(iova.saturating_add(size).saturating_sub(1) as usize)
+            });
         if let Some(asid) = self.slot() {
             mem::sync();
-            for &(iova, size) in ranges.iter() {
-                self.tlbi_range(asid as u8, iova, size as usize);
+            if whole {
+                mem::tlbi_asid(asid as u8);
+            } else {
+                for &(iova, size) in ranges.iter() {
+                    self.tlbi_range(asid as u8, iova, size as usize);
+                }
             }
             mem::sync();
         }
@@ -1234,6 +1288,10 @@ impl VmInner {
             let no_peer = self.uat_inner.firmware.is_no_peer();
             for ctx in 0..UAT_NUM_CTX {
                 if contexts & (1 << ctx) != 0 {
+                    if whole {
+                        mem::tlbi_asid(ctx as u8);
+                        continue;
+                    }
                     for &(iova, size) in ranges.iter() {
                         if no_peer {
                             mem::tlbi_range(ctx as u8, iova as usize, size as usize);
@@ -1421,7 +1479,7 @@ impl VmInner {
     /// Install only into the empty range reserved by `map_node`.
     fn map_node_prepared(&mut self, node: &mm::Node<(), KernelMappingInner>, prot: Prot) -> Result {
         let iova = node.start();
-        let segments = node
+        let mut segments = node
             .bo
             .as_ref()
             .ok_or(EINVAL)?
@@ -1430,7 +1488,7 @@ impl VmInner {
             .segments
             .lock();
 
-        if let Some(segments) = &*segments {
+        if let Some(segments) = &mut *segments {
             if node.mapped_size > 0 {
                 mod_dev_dbg!(
                     self.dev,
@@ -1438,12 +1496,13 @@ impl VmInner {
                     iova,
                     node.mapped_size
                 );
+                let (slice, local_offset) = segments.slice_for_offset(node.offset);
                 self.page_table.map_segments(
                     iova..(iova + node.mapped_size as u64),
-                    segments
-                        .iter()
-                        .map(|&(dma_address, dma_len)| (dma_address as PhysicalAddr, dma_len as usize)),
-                    node.offset,
+                    slice.iter().map(|&(dma_address, dma_len)| {
+                        (dma_address as PhysicalAddr, dma_len as usize)
+                    }),
+                    local_offset,
                     prot,
                     false,
                 )?;
@@ -2736,6 +2795,7 @@ fn prefetch_sgt_segments(dev: &device::Device<Bound>, gem: &gem::Object) -> Resu
 
     Ok(SgSegments {
         segments,
+        seek_index: pgtable::SegmentSeekIndex::new(),
         _lease: sgt.into_lease(),
     })
 }

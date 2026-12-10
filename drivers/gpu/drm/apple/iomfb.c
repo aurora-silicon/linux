@@ -382,14 +382,10 @@ static u8 dcp_pop_depth(u8 *depth)
 
 /*
  * Callback records arrive in a DCP_CB_AREA window of each receive channel.
- * Each callback channel keeps a private copy of its window, with the same
- * layout, so that records keep their offsets and nesting. The copy has
- * DCP_CB_AREA of slack after the window: a handler reads and writes its fixed
- * request and reply structures, which may be longer than the lengths the
- * record declares, and those accesses must stay inside the copy.
+ * Each outstanding callback owns a private slot until its reply is acked.
+ * A nested callback can therefore use any valid offset in the shared window.
  */
 #define DCP_CB_AREA 0x8000
-#define DCP_CB_SHADOW_SIZE (2 * DCP_CB_AREA)
 
 /*
  * Bytes after a record that are zeroed in the copy before its handler runs,
@@ -400,11 +396,12 @@ static u8 dcp_pop_depth(u8 *depth)
  * header, which is where a record with zero declared lengths puts them.
  */
 #define DCP_CB_TAIL 0x2000
+#define DCP_CB_FRAME_SIZE (DCP_CB_AREA + DCP_CB_TAIL)
+#define DCP_CB_SHADOW_SIZE (DCP_MAX_CALL_DEPTH * DCP_CB_FRAME_SIZE)
 static_assert(sizeof(struct dcp_packet_header) +
 	      sizeof(struct dcp_dict_passthrough_req) <= DCP_CB_TAIL);
 static_assert(sizeof(struct dcp_packet_header) +
 	      sizeof(struct dcp_dict_passthrough_resp) <= DCP_CB_TAIL);
-static_assert(DCP_CB_TAIL <= DCP_CB_SHADOW_SIZE - DCP_CB_AREA);
 
 static void dcp_cb_shadow_free(void *buf)
 {
@@ -437,7 +434,6 @@ static void dcp_cb_reply_commit(struct dcp_channel *ch, u8 depth)
 {
 	void *reply;
 
-	/* An ack on an empty stack (after a reset) has no frame to commit. */
 	if (depth >= DCP_MAX_CALL_DEPTH)
 		return;
 	reply = ch->cb_reply[depth];
@@ -916,7 +912,7 @@ int iomfb_queue_callback(struct apple_dcp *dcp, dcp_callback_t callback,
 		list_add_tail(&item->link, &dcp->iomfb.callbacks);
 		dcp->iomfb.callback_count++;
 		/* Stop takes this lock before cancelling work, closing enqueue/stop. */
-		schedule_work(&dcp->iomfb.callback_work);
+		queue_work(system_highpri_wq, &dcp->iomfb.callback_work);
 	}
 	spin_unlock_irqrestore(&dcp->iomfb.callback_lock, flags);
 	if (ret)
@@ -3321,6 +3317,11 @@ void dcp_ack(struct apple_dcp *dcp, enum dcp_context_id context)
 {
 	struct dcp_channel *ch = dcp_get_channel(dcp, context);
 
+	/* A reset may have discarded the callback before a deferred ack. */
+	if (!ch || !ch->depth || ch->depth > DCP_MAX_CALL_DEPTH ||
+	    ch->command[ch->depth - 1])
+		return;
+
 	/*
 	 * Track the in-flight ACK before popping ch->depth so a concurrent
 	 * iomfb_channels_idle() poll cannot see idle before the ACK is queued
@@ -4165,7 +4166,7 @@ static void dcpep_handle_cb(struct apple_dcp *dcp, enum dcp_context_id context,
 		return;
 	}
 
-	record = ch->cb_shadow + offset;
+	record = ch->cb_shadow + ch->depth * DCP_CB_FRAME_SIZE;
 	memcpy(record, data, length);
 	memset(record + length, 0, DCP_CB_TAIL);
 	hdr = record;
