@@ -4492,6 +4492,38 @@ mod tests {
         assert!(!kept(true, true));
     }
 
+    /// A graph build writes only the words it sets into its new firmware objects, with no clear
+    /// first: `fw_alloc` hands out zeroed pages (`alloc_page(__GFP_ZERO)`, and a write-combined
+    /// view's cleaned out of the caches), never memory as a previous owner left it. Stock clears
+    /// each kernel object once, when it allocates it (g17/object.rs:119-190, `with_object`);
+    /// this is that one clear. Single pages, multi-page cacheable objects and write-combined
+    /// ones, each also after a dirtied object of its size went back.
+    #[test]
+    fn test_fw_alloc_zeroed() {
+        for &(size, wc) in &[
+            (chip::PAGE_SIZE, false),
+            (0xc000, false),
+            (0xc000, true),
+            (0x1c000, true),
+        ] {
+            for _ in 0..2 {
+                let (cpu, pages, handle) = ok!(if wc {
+                    shim::fw_alloc_wc(core::ptr::null_mut(), size)
+                } else {
+                    shim::fw_alloc(core::ptr::null_mut(), size)
+                });
+                // SAFETY: `fw_alloc` maps `size` bytes at `cpu` until `fw_free(handle)`.
+                let bytes = unsafe { core::slice::from_raw_parts_mut(cpu, size) };
+                let nonzero = bytes.iter().filter(|&&b| b != 0).count();
+                /* Dirty it before it goes back: the next round's allocation may get its pages. */
+                bytes.fill(0xa5);
+                shim::fw_free(handle);
+                assert_eq!(pages.len(), size.div_ceil(chip::PAGE_SIZE));
+                assert_eq!(nonzero, 0);
+            }
+        }
+    }
+
     /// The backlog worker builds a queue's graphs without holding its lock: a second KICK during
     /// a build takes the lock at once, as stock's submit never waits for its publication worker
     /// (g17/runtime.rs:4838-4896). What was built is put in place under the lock, or handed back

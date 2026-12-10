@@ -2942,11 +2942,13 @@ impl SksmComputeGraph {
         let work_head_va = ctx.work_head_va();
         ctx.note_qid(qid);
 
-        /* Initialize G17P support header (stamp at +0x300) */
+        /* Initialize G17P support header (stamp at +0x300). `support` and `graph` are fresh from
+         * `fw_alloc`, which zeroes every page it allocates (`alloc_page(__GFP_ZERO)`) and never
+         * reuses memory: only the words below are written (`graph` is write-combined, where a
+         * clear of all 48 KiB was the bulk of the build's memset). */
         // SAFETY: `support` is 16 KiB (M5) or 48 KiB (G17P).
         unsafe {
             let ss = core::slice::from_raw_parts_mut(support.cpu, support.size);
-            ss.fill(0);
             if !is_m5 {
                 let sva = support.gpu_va;
                 put_u64(ss, 0x000, sva + PAGE_SIZE as u64);
@@ -2962,7 +2964,6 @@ impl SksmComputeGraph {
         // SAFETY: `graph` is 48 KiB coherent DMA memory.
         unsafe {
             let gs = core::slice::from_raw_parts_mut(graph.cpu, 0xc000);
-            gs.fill(0);
             cmd::encode_sksm_pointer_block(&mut gs[0x0100..0x0180]);
             cmd::encode_sksm_pointer_block(
                 &mut gs[SKSM_GRAPH_CURSORS_OFF..SKSM_GRAPH_CURSORS_OFF + 0x80],
@@ -4365,12 +4366,11 @@ impl SksmRenderGraph {
             ctx.note_qid(ta_qid);
             ctx.note_qid(fs_qid);
 
-            /* Clear TA & FS support pages (stamp at +0x300) */
-            // SAFETY: `ta_support` and `fs_support` are PAGE_SIZE coherent DMA pages.
-            unsafe {
-                core::ptr::write_bytes(ta_support.cpu, 0, PAGE_SIZE);
-                core::ptr::write_bytes(fs_support.cpu, 0, PAGE_SIZE);
-            }
+            /* TA & FS support pages (stamp at +0x300) and the queues object below are fresh from
+             * `fw_alloc`, which zeroes every page it allocates (`alloc_page(__GFP_ZERO)`) and
+             * never reuses memory: nothing to clear (`queues` is write-combined, 112 KiB). The
+             * support pages are cacheable; clean them as before so the firmware reads the zeroes
+             * from memory whatever the device's coherency. */
             ta_support.clean_all();
             fs_support.clean_all();
 
@@ -4390,7 +4390,6 @@ impl SksmRenderGraph {
             // SAFETY: `queues` is 0x1c000 bytes coherent DMA memory.
             unsafe {
                 let qs = core::slice::from_raw_parts_mut(queues.cpu, 0x1c000);
-                qs.fill(0);
                 cmd::encode_sksm_pointer_block(&mut qs[0x9000..0x9080]);
                 cmd::encode_sksm_pointer_block(&mut qs[0x9080..0x9100]);
                 put_u64(qs, 0xa008, qbase + 0xa000);

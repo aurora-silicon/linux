@@ -7037,8 +7037,9 @@ impl Firmware {
 
         // SAFETY: `fw_scratch.cpu` covers `CL_PIPE_SCRATCH_BYTES` (`0x5000`) bytes.
         unsafe {
+            /* Fresh from `fw_alloc`, which zeroes every page it allocates
+             * (`alloc_page(__GFP_ZERO)`) and never reuses memory: nothing to clear. */
             let s = core::slice::from_raw_parts_mut(fw_scratch.cpu, CL_PIPE_SCRATCH_BYTES);
-            s.fill(0);
             put_u64(s, CL_THRESHOLD_OFF, 1);
             put_u32(s, CL_QSTATE_OFF + 0x50, 256); /* CAP */
             put_u64(s, CL_JOB_LIST_OFF + 0x08, job_list_va);
@@ -7157,8 +7158,8 @@ impl Firmware {
 
             // SAFETY: `rgraph.cpu` covers `CL_R_GRAPH_BYTES` (`0x9000`) bytes.
             unsafe {
+                /* Fresh from `fw_alloc`, zeroed: nothing to clear. */
                 let rs = core::slice::from_raw_parts_mut(rgraph.cpu, CL_R_GRAPH_BYTES);
-                rs.fill(0);
                 put_u64(rs, CL_R_THRESHOLD_OFF, 2);
                 put_u64(rs, CL_R_THRESHOLD_OFF + 8, 2);
                 put_u32(rs, CL_R_TA_QSTATE_OFF + 0x50, 256);
