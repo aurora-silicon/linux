@@ -2106,7 +2106,7 @@ impl WnClaim<'_> {
     /// closed it, as later commands of the KICK may share it ([`SharedWn`]).
     fn keep(self, slot: &StampSlot, stamp: u64, ctx_cpu: *mut u8, min_comp: u32) -> (u32, usize) {
         let wn_off = 0x4000 + self.idx * 0x100;
-        // SAFETY: `ctx_state` is 48 KiB; `wn_off + 0x0c < 0x8000`.
+        // SAFETY: the context object is 48 KiB; `wn_off + 0x0c < 0x8000`.
         let comp = unsafe { ctx_cpu.add(wn_off + 0x0c) }.cast::<u32>();
         self.vm.lease_sksm_wn(
             self.idx,
@@ -2286,11 +2286,12 @@ fn alloc_sksm_wn<'a>(
 }
 
 /// Initialize a retired SKSM `WorkNode` (`0xc8` bytes only — leaving the firmware-owned
-/// `[0xc8..0x100)` stride tail completely untouched) inside WriteCombined `ctx_state`
+/// `[0xc8..0x100)` stride tail completely untouched) inside the WriteCombined context object
 /// and publish its submitted counter (`1` compute, `2` render).
 ///
 /// # Safety
-/// `ctx_cpu` must point to 48 KiB of valid WriteCombined `ctx_state` memory and `wn_idx < 63`.
+/// `ctx_cpu` must point to the 48 KiB WriteCombined context object (`SksmContext`) and
+/// `wn_idx < 63`.
 unsafe fn init_sksm_work_node_wc(
     ctx_cpu: *mut u8,
     ctx_gpu_va: u64,

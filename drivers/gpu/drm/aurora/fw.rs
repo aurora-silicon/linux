@@ -2105,8 +2105,8 @@ pub(crate) struct Firmware {
     mesh_busy: AtomicBool,
     #[pin]
     sksm_comp_graphs: Mutex<IdlePool<KBox<crate::queue::SksmComputeGraph>, SKSM_COMP_GRAPH_SLOTS>>,
-    /// Per QID, the scheduler page (`ctx_state`) of a context firmware killed, kept
-    /// until the QID is bound to another page (`KilledSchedPages`).
+    /// The scheduler pages of contexts firmware killed, each kept until every QID that named it
+    /// is bound to another page (`KilledSchedPages`).
     #[pin]
     killed_sched_pages: Mutex<KilledSchedPages>,
     #[pin]
