@@ -806,7 +806,8 @@ pub(crate) mod t8122 {
         // queries with render scratch run clean. T6030 is not measured yet.
         supports_render_scs: true,
         cross_engine_hold: true,
-        vm_compute_pipes: super::sizes::MAX_VM_COMPUTE_PIPES,
+        // Experiment for linux#5407: one compute pipe per VM, as linux#5479 does on the T6030.
+        vm_compute_pipes: 1,
         max_tile_buffer: super::sizes::TILE_BUFFER_32K,
         supports_few_primitives: false,
         // Measured on the J613 (10-core G15G C0, 26B123): Vulkan VK_EXT_mesh_shader
