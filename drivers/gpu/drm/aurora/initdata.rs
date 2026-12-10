@@ -789,6 +789,45 @@ fn encode_common26_status_config(sc: &mut [u8]) {
     }
 }
 
+/* The common interface's 26B123 build (macOS 27.2) moves fields of the 26A428 policy and status
+ * config as these bands say and adds an accelerator power-controller word to each (stock
+ * `COMMON26B123_POLICY_BANDS`, `_POLICY_NEW_WORDS`, `_STATUS_CONFIG_BANDS`,
+ * `_STATUS_CONFIG_NEW_WORDS`, g17/fw/m5/initdata.rs:2501-2525). Stock leaves out the policy's
+ * +0x2f18..+0x2fb4 and everything from +0x6da0, which hold nothing the host writes; the bands
+ * here carry those zeros along. */
+const COMMON26_27_2_POLICY_SIZE: usize = 0x7860;
+const COMMON26_27_2_POLICY_BANDS: &[(usize, usize, usize)] = &[
+    (0x0000, 0x2f0c, 0),
+    (0x2f0c, 0x2fb4, 0x10),
+    (0x2fb4, 0x7848, 0x18),
+];
+const COMMON26_27_2_POLICY_WORDS: &[(usize, u32)] = &[(0x2f28, 5000)];
+const COMMON26_27_2_STATUS_CONFIG_SIZE: usize = 0x6d8;
+const COMMON26_27_2_STATUS_CONFIG_BANDS: &[(usize, usize, usize)] =
+    &[(0x000, 0x59c, 0), (0x59c, 0x5b4, 4), (0x5b4, 0x6d0, 8)];
+const COMMON26_27_2_STATUS_CONFIG_WORDS: &[(usize, u32)] = &[(0x5b8, 5000)];
+
+/// How a later build lays out a block the 26A428 encoders produced: its size, the bands its
+/// fields move by and the words it adds.
+type Relayout = (
+    usize,
+    &'static [(usize, usize, usize)],
+    &'static [(usize, u32)],
+);
+
+/// Where `off` of a block moves to by `bands`.
+const fn relocated(bands: &[(usize, usize, usize)], off: usize) -> usize {
+    let mut i = 0;
+    while i < bands.len() {
+        let (start, end, delta) = bands[i];
+        if start <= off && off < end {
+            return off + delta;
+        }
+        i += 1;
+    }
+    off
+}
+
 /// The lower-VM aliases the main configs and the HW data name: the PB and page-pool descriptor
 /// tables and the first completion ring. The common 26A428 interface has them 8 GiB higher, where
 /// macOS 27.0 keeps them on the J813 (stock `REGION_VIEW_LOW_ADDRS`,
@@ -857,6 +896,14 @@ const ALLOCATION_SIZES_M5_27_2: AllocationSizes = [
 const ALLOCATION_SIZES_COMMON26: AllocationSizes = [
     0x2848, 0x0c18, 0x1048, 0x0e10, 0x7800, 0x0068, 0x0800, 0x0088, 0x1800, 0x04c0, 0x4000, 0x0030,
     0xe730, 0x06d0, 0x0020, 0x01b0, 0x4800, 0x28800, 0x79800, 0x9000, 0x0060, 0x0008, 0x0e80, 0x00e4,
+];
+
+/// The common interface's 26B123 build (macOS 27.2): a larger policy and status config (stock
+/// `ABI_ALLOCATION_SIZES_26B123`, :2477-2481).
+#[rustfmt::skip]
+const ALLOCATION_SIZES_COMMON26_27_2: AllocationSizes = [
+    0x2848, 0x0c18, 0x1048, 0x0e10, 0x7860, 0x0068, 0x0800, 0x0088, 0x1800, 0x04c0, 0x4000, 0x0030,
+    0xe730, 0x06d8, 0x0020, 0x01b0, 0x4800, 0x28800, 0x79800, 0x9000, 0x0060, 0x0008, 0x0e80, 0x00e4,
 ];
 
 /// The data master of each work channel, whose ring and ring state the channel names (stock
@@ -971,6 +1018,7 @@ const LAYOUT_HAL200: SksmLayout = sksm_layout(&ALLOCATION_SIZES_HAL200);
 const LAYOUT_M5: SksmLayout = sksm_layout(&ALLOCATION_SIZES_M5);
 const LAYOUT_M5_27_2: SksmLayout = sksm_layout(&ALLOCATION_SIZES_M5_27_2);
 const LAYOUT_COMMON26: SksmLayout = sksm_layout(&ALLOCATION_SIZES_COMMON26);
+const LAYOUT_COMMON26_27_2: SksmLayout = sksm_layout(&ALLOCATION_SIZES_COMMON26_27_2);
 
 /* The offsets these builds were first written with. */
 const _: () = {
@@ -999,6 +1047,12 @@ const _: () = {
     assert!(c.status_config == 0xea80 && c.status_a[0] == 0xf180 && c.status_a[1] == 0xc3440);
     assert!(c.control_state[1] == 0x177700 && c.secondary_extra == 0x177740);
     assert!(c.policy_state == 0x1777c0);
+    /* 26B123: everything after the policy moves by 0x80; the private cluster keeps its places
+     * (stock `COMMON26B123_SHARED_LAYOUT`, `_PRIVATE_LAYOUT`, :2483-2489, 2580-2592). */
+    let d = LAYOUT_COMMON26_27_2;
+    assert!(d.main_config[0] == c.main_config[0] + 0x80 && d.views[3] == c.views[3] + 0x80);
+    assert!(d.views[2] == c.views[2] && d.status_config == c.status_config);
+    assert!(d.status_a[0] == c.status_a[0] && d.policy_state == c.policy_state);
 };
 
 /// The layout of the InitData the booted SKSM firmware reads.
@@ -1006,7 +1060,11 @@ pub(crate) fn sksm_layout_of(spec: &ChipSpec, abi: FwAbiId) -> &'static SksmLayo
     if !spec.is_m5_family() {
         &LAYOUT_HAL200
     } else if spec.m5.is_some_and(|board| board.common26) {
-        &LAYOUT_COMMON26
+        if m5_uses_27_2_layout(abi) {
+            &LAYOUT_COMMON26_27_2
+        } else {
+            &LAYOUT_COMMON26
+        }
     } else if m5_uses_27_2_layout(abi) {
         &LAYOUT_M5_27_2
     } else {
@@ -1122,6 +1180,14 @@ const _: () = {
         M5_27_2_STATUS_CONFIG_SIZE
     ));
     assert!(bands_valid(M5_27_3_HW_DATA_BANDS, M5_HW_DATA_SIZE));
+    assert!(bands_valid(
+        COMMON26_27_2_POLICY_BANDS,
+        COMMON26_27_2_POLICY_SIZE
+    ));
+    assert!(bands_valid(
+        COMMON26_27_2_STATUS_CONFIG_BANDS,
+        COMMON26_27_2_STATUS_CONFIG_SIZE
+    ));
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -1418,9 +1484,20 @@ fn populate_m5_hwdata(
         0x126b0
     };
     if common26 {
-        if let Some(p) = hw.get_mut(pol..pol + COMMON26_POLICY_SIZE) {
+        let size = if pol_27_2 {
+            COMMON26_27_2_POLICY_SIZE
+        } else {
+            COMMON26_POLICY_SIZE
+        };
+        if let Some(p) = hw.get_mut(pol..pol + size) {
             let tag = spec.aon_ptd_records.first().map_or(0, |record| record[0]);
             encode_common26_policy(p, tag, policy_state_va, aon_ptd_va);
+            if pol_27_2 {
+                relocate_in_place(p, COMMON26_27_2_POLICY_BANDS);
+                for &(off, val) in COMMON26_27_2_POLICY_WORDS {
+                    put_u32(p, off, val);
+                }
+            }
         }
     } else if hw.len() >= pol + pol_size {
         let p = &mut hw[pol..pol + pol_size];
@@ -1728,7 +1805,7 @@ pub(crate) fn populate_sksm_bundle(
     let is_m5 = spec.is_m5_family();
     let abi_id = out.profile.abi_id;
     let common26 = spec.m5.is_some_and(|board| board.common26);
-    let m5_27_2 = is_m5 && !common26 && m5_uses_27_2_layout(abi_id);
+    let m5_27_2 = is_m5 && m5_uses_27_2_layout(abi_id);
     let layout = sksm_layout_of(spec, abi_id);
     let low = low_aliases(common26);
     let bva = out.bundle.gpu_va;
@@ -1974,11 +2051,24 @@ pub(crate) fn populate_sksm_bundle(
     if is_m5 {
         let status_b_va = pva + status_b_off as u64;
         let cfg_rel = pwr_state_off - status_b_off; /* 0xe740 */
-        /* The status config's half of the cross-link: +0x774 on the M5 Pro's 26A428 (+0x784 once
-         * 26B123 moved it), +0x6c4 on the common interface (stock `COMMON26_STATUS_CONFIG_LINK_WORD`,
-         * g17/fw/m5/initdata.rs:2318-2320). */
+        /* The status config's half of the cross-link: +0x774 on the M5 Pro's 26A428, +0x6c4 on
+         * the common interface (stock `COMMON26_STATUS_CONFIG_LINK_WORD`,
+         * g17/fw/m5/initdata.rs:2318-2320), where a 26B123 build's bands move it. */
         let link_at = if common26 { 0x6c4 } else { 0x774 };
-        let link_off = if m5_27_2 { 0x784 } else { link_at };
+        let relayout: Option<Relayout> = match (m5_27_2, common26) {
+            (false, _) => None,
+            (true, false) => Some((
+                M5_27_2_STATUS_CONFIG_SIZE,
+                M5_27_2_STATUS_CONFIG_BANDS,
+                M5_27_2_STATUS_CONFIG_WORDS,
+            )),
+            (true, true) => Some((
+                COMMON26_27_2_STATUS_CONFIG_SIZE,
+                COMMON26_27_2_STATUS_CONFIG_BANDS,
+                COMMON26_27_2_STATUS_CONFIG_WORDS,
+            )),
+        };
+        let link_off = relayout.map_or(link_at, |(_, bands, _)| relocated(bands, link_at));
         put_u64(priv_buf, status_b_off + 0x4ac0, out.fwctl.gpu_va);
         put_u64(priv_buf, status_b_off + 0x4ac8, out.fwctl.gpu_va + 0x40);
         put_u32(priv_buf, status_b_off + 0xe714, 1);
@@ -1996,11 +2086,12 @@ pub(crate) fn populate_sksm_bundle(
         }
         put_u32(priv_buf, pwr_state_off + link_at, 1);
         put_u64(priv_buf, pwr_state_off + link_at + 4, status_b_va + 0xe71c);
-        if m5_27_2 && priv_buf.len() >= pwr_state_off + M5_27_2_STATUS_CONFIG_SIZE {
-            let sc = &mut priv_buf[pwr_state_off..pwr_state_off + M5_27_2_STATUS_CONFIG_SIZE];
-            relocate_in_place(sc, M5_27_2_STATUS_CONFIG_BANDS);
-            for &(off, val) in M5_27_2_STATUS_CONFIG_WORDS {
-                put_u32(sc, off, val);
+        if let Some((size, bands, words)) = relayout {
+            if let Some(sc) = priv_buf.get_mut(pwr_state_off..pwr_state_off + size) {
+                relocate_in_place(sc, bands);
+                for &(off, val) in words {
+                    put_u32(sc, off, val);
+                }
             }
         }
         if sec_cfg_off + 0x80 <= priv_buf.len() {

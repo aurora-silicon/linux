@@ -7137,9 +7137,9 @@ mod tests {
         digest
     }
 
-    /// The common 26A428 graph is stock's, word for word: J813's digest is that of stock's own
-    /// encoding (`InitData::build_m5` with its common26 branches, g17/initdata/m5.rs:240-430) at
-    /// the same addresses, with our one deliberate difference, the 2000 us pause timeout at HW
+    /// The common 26A428 graph is stock's, word for word: each J813 digest (27.0, 27.2) is that of
+    /// stock's own encoding (`InitData::build_m5` with its common26 branches,
+    /// g17/initdata/m5.rs:240-430) at the same addresses, with our one deliberate difference, the 2000 us pause timeout at HW
     /// data +0x2714 (stock writes 150), put in. The M5 Pro, Max and Ultra graphs and the G17P one
     /// keep the encodings they had before the common interface's.
     #[test]
@@ -7148,6 +7148,10 @@ mod tests {
         assert_eq!(
             graph_digest(ok!(chip::lookup_by_id(0x8142)), &abi::PROFILE_HAL300_27_0),
             0xda62_1faa_5c0d_31cc
+        );
+        assert_eq!(
+            graph_digest(ok!(chip::lookup_by_id(0x8142)), &abi::PROFILE_HAL300_27_2),
+            0x6875_bdcb_cd69_e8e6
         );
         assert_eq!(
             graph_digest(ok!(t6050(0x0b03_1100)), &abi::PROFILE_HAL300_27_0),
