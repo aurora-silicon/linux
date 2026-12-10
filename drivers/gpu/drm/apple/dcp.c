@@ -9456,6 +9456,28 @@ static const struct component_ops dcp_comp_ops = {
 };
 
 /*
+ * The boot loader enables the fixed output's PHY node only when it hands that
+ * output over. A disabled node never registers a PHY provider, so the PHY
+ * lookup would defer until the deferred probe timeout and stall the whole DRM
+ * device. Report it as absent instead.
+ */
+static bool dcp_fixed_phy_disabled(struct device *dev)
+{
+	struct of_phandle_args args;
+	bool disabled;
+	int idx;
+
+	idx = of_property_match_string(dev->of_node, "phy-names", "dp-phy");
+	if (idx < 0)
+		return false;
+	if (of_parse_phandle_with_args(dev->of_node, "phys", "#phy-cells", idx, &args))
+		return false;
+	disabled = !of_device_is_available(args.np);
+	of_node_put(args.np);
+	return disabled;
+}
+
+/*
  * A T6030 external processor's fixed (HDMI) output is optional. Its Type-C
  * routes must register whatever happens to that output: every USB-C port
  * lists them and waits for them, as the panel's DRM device waits for this
@@ -10555,7 +10577,10 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	    of_device_is_compatible(dev->of_node, "apple,t6030-dcpext"))
 		return dcp_ext272_probe(dcp);
 
-	dcp->phy = devm_phy_optional_get(dev, "dp-phy");
+	if (dcp->external_native && dcp_fixed_phy_disabled(dev))
+		dcp->phy = ERR_PTR(-ENODEV);
+	else
+		dcp->phy = devm_phy_optional_get(dev, "dp-phy");
 	if (IS_ERR(dcp->phy) && dcp->external_native) {
 		ret = dcp_fixed_output_error(dcp, PTR_ERR(dcp->phy), "dp-phy");
 		if (ret)
