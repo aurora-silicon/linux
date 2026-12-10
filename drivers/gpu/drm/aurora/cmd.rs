@@ -685,18 +685,29 @@ pub(crate) fn encode_sksm_queue_record(
     dst[..len].fill(0);
     put_u64(dst, 0x00, pointers_va);
     put_u64(dst, 0x08, items_va);
-    put_u64(dst, 0x10, job_list_va);
     put_u32(dst, 0x24, u32::MAX);
     put_sksm_queue_record_policy(dst, is_m5, policy);
     if is_m5 {
         put_u32(dst, 0x40, u32::MAX);
-        put_u64(dst, 0x70, scheduler_va);
     } else {
         put_u16(dst, 0x36, u16::MAX);
         put_u32(dst, 0x44, u32::MAX);
-        put_u64(dst, 0x9c, scheduler_va);
     }
+    put_sksm_queue_record_context(dst, is_m5, job_list_va, scheduler_va);
     put_sksm_queue_record_owner(dst, is_m5, owner_pid);
+}
+
+/// The QueueRecord's context: its work list head (+0x10) and scheduler page (M5 +0x70, G17P
+/// +0x9c), which a reused queue takes from its new owner (stock `set_compute_owner`,
+/// g17/fw/m5/queue.rs:74-96, g17/fw/queue.rs:356-366).
+pub(crate) fn put_sksm_queue_record_context(
+    dst: &mut [u8],
+    is_m5: bool,
+    job_list_va: u64,
+    scheduler_va: u64,
+) {
+    put_u64(dst, 0x10, job_list_va);
+    put_u64(dst, if is_m5 { 0x70 } else { 0x9c }, scheduler_va);
 }
 
 /// The QueueRecord's owning process: +0x44 on M5, +0x48 on G17P (stock g17/fw/m5/queue.rs:34,

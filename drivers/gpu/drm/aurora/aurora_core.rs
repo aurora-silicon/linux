@@ -5290,31 +5290,34 @@ mod tests {
     }
 
     #[test]
-    fn test_killed_sched_page_parked_per_qid() {
-        use crate::chip::MAX_QIDS;
+    fn test_killed_sched_page_parked_per_context() {
         use crate::fw::{FwObj, KilledSchedPages, SKSM_COMP_QID_BASE};
         let page = |va: u64| {
             let mut p = FwObj::empty();
             p.gpu_va = va;
             p
         };
-        let qid = SKSM_COMP_QID_BASE;
+        let q = SKSM_COMP_QID_BASE;
         let mut k = KilledSchedPages::new();
-        assert_eq!(k.parked_va(qid), None);
-        /* A killed context's page stays until the QID's next owner is bound elsewhere. */
-        assert!(k.park(qid, page(0x1000)).is_none());
-        assert_eq!(k.parked_va(qid), Some(0x1000));
-        assert_eq!(k.parked_va(qid + 1), None);
-        /* Another kill of the QID replaces it and hands the older page back to be freed. */
-        assert_eq!(k.park(qid, page(0x2000)).map(|p| p.gpu_va), Some(0x1000));
-        assert_eq!(k.release(qid).map(|p| p.gpu_va), Some(0x2000));
-        assert_eq!(k.parked_va(qid), None);
-        assert!(k.release(qid).is_none());
-        /* A render pair's page is kept under its fragment QID; QIDs out of range never are. */
-        assert!(k.park(qid - 1, page(0x3000)).is_none());
-        assert_eq!(k.parked_va(qid - 1), Some(0x3000));
-        assert!(k.park(MAX_QIDS, page(0x4000)).is_none());
-        assert_eq!(k.parked_va(MAX_QIDS), None);
+        assert!(!k.holds_va(0x1000));
+        /* A killed context's page stays until every QID its records named is bound elsewhere:
+         * here a compute QID and a render pair's QID. */
+        k.park((1u128 << q) | (1u128 << 2), page(0x1000));
+        assert!(k.holds_va(0x1000));
+        assert_eq!(k.killed_mask(), (1u128 << q) | (1u128 << 2));
+        k.release(q);
+        assert!(k.take_released().is_none());
+        assert_eq!(k.killed_mask(), 1u128 << 2);
+        k.release(2);
+        assert_eq!(ok!(k.take_released()).gpu_va, 0x1000);
+        assert!(k.take_released().is_none());
+        assert!(!k.holds_va(0x1000));
+        /* A QID out of range releases nothing. */
+        k.park(1u128 << q, page(0x2000));
+        k.release(u32::MAX);
+        assert!(k.take_released().is_none());
+        k.release(q);
+        assert_eq!(ok!(k.take_released()).gpu_va, 0x2000);
     }
 
     #[test]

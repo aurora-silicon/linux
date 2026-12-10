@@ -130,68 +130,62 @@ pub(crate) const SKSM_COMP_QID_BASE: u32 = 32;
 /// SKSM compute graphs, one per compute QID in `[32 .. 64)`.
 pub(crate) const SKSM_COMP_GRAPH_SLOTS: usize = 32;
 
-/// The scheduler pages of killed SKSM contexts, one per QID (a render pair's under its
-/// fragment QID).
+/// The scheduler pages of killed SKSM contexts, each with the QIDs whose queue records named it.
 ///
 /// Firmware keeps a QID it killed (`ContextKill`) killed until a queue configuration binds it to
 /// a scheduler page other than the one it has for it: until then each command of the QID is
 /// retired unexecuted, with its stamp and a zero-length record (stock
-/// g17/queue/compute.rs:2497-2507 `recycle_killed`). A killed graph's objects go back to the
-/// firmware VA allocator, which hands a request the last freed VA of its size, so the QID's next
-/// graph got the killed scheduler page's address back, and every job of every later client on
+/// g17/queue/compute.rs:2497-2507 `recycle_killed`). A killed context's objects would go back to
+/// the firmware VA allocator, which hands a request the last freed VA of its size, so a QID's next
+/// owner got the killed scheduler page's address back, and every job of every later client on
 /// the QID "completed" without running. The killed page stays here, allocated, so the next
-/// graph's page differs; it goes once firmware consumed the next owner's configuration
-/// (`release`). Firmware's QoS row of the QID names the page until then, too.
+/// owner's page differs; it goes once firmware consumed a configuration binding each of its QIDs
+/// elsewhere (`release`). Firmware's QoS rows of those QIDs name the page until then, too.
 pub(crate) struct KilledSchedPages {
-    pages: [Option<KBox<FwObj>>; MAX_QIDS as usize],
+    pages: KVec<(u128, FwObj)>,
 }
 
 impl KilledSchedPages {
     pub(crate) const fn new() -> Self {
-        Self {
-            pages: [const { None }; MAX_QIDS as usize],
+        Self { pages: KVec::new() }
+    }
+
+    /// Keep `page`, the scheduler page of a killed context whose queue records named `qids`. If
+    /// even the small record cannot be allocated, the page is never freed: it must not be reused.
+    pub(crate) fn park(&mut self, qids: u128, page: FwObj) {
+        if self.pages.reserve(1, GFP_KERNEL).is_err() {
+            core::mem::forget(page);
+            return;
+        }
+        if let Err(e) = self.pages.push_within_capacity((qids, page)) {
+            core::mem::forget(e);
         }
     }
 
-    /// Keep `page`, the scheduler page of `qid`'s killed context. Returns a page of an earlier
-    /// kill of the QID this replaces, for the caller to drop outside the lock. If even the
-    /// small record cannot be allocated, the page is never freed: it must not be reused.
-    pub(crate) fn park(&mut self, qid: u32, page: FwObj) -> Option<FwObj> {
-        let Some(slot) = self.pages.get_mut(qid as usize) else {
-            core::mem::forget(page);
-            return None;
-        };
-        /* `KBox::new` would drop (free) the page when the record cannot be allocated. */
-        match KBox::<FwObj>::new_uninit(GFP_KERNEL) {
-            Ok(b) => slot.replace(KBox::write(b, page)).map(KBox::into_inner),
-            Err(_) => {
-                core::mem::forget(page);
-                None
+    /// `qid` is bound to another scheduler page and firmware has seen it: no parked page holds it
+    /// any more.
+    pub(crate) fn release(&mut self, qid: u32) {
+        if qid < u128::BITS {
+            for (qids, _) in self.pages.iter_mut() {
+                *qids &= !(1u128 << qid);
             }
         }
     }
 
-    /// `qid` is bound to another scheduler page and firmware has seen it: the killed page can go
-    /// (returned, for the caller to drop outside the lock).
-    pub(crate) fn release(&mut self, qid: u32) -> Option<FwObj> {
-        self.pages
-            .get_mut(qid as usize)?
-            .take()
-            .map(KBox::into_inner)
+    /// A parked page no QID holds any more, for the caller to drop outside the lock.
+    pub(crate) fn take_released(&mut self) -> Option<FwObj> {
+        let i = self.pages.iter().position(|(qids, _)| *qids == 0)?;
+        Some(self.pages.swap_remove(i).1)
     }
 
-    /// The GPU VA of `qid`'s parked killed page, if any.
-    pub(crate) fn parked_va(&self, qid: u32) -> Option<u64> {
-        self.pages.get(qid as usize)?.as_ref().map(|p| p.gpu_va)
+    /// Whether `va` is a parked page's.
+    pub(crate) fn holds_va(&self, va: u64) -> bool {
+        self.pages.iter().any(|(_, p)| p.gpu_va == va)
     }
 
     /// Bit `qid` set for every QID firmware may still have killed.
     pub(crate) fn killed_mask(&self) -> u128 {
-        self.pages
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.is_some())
-            .fold(0, |m, (q, _)| m | (1u128 << q))
+        self.pages.iter().fold(0, |m, (qids, _)| m | qids)
     }
 }
 
@@ -7325,15 +7319,8 @@ impl Firmware {
                 let qid = g.qid;
                 self.finish_slot(qid);
                 g.unbind_pinned_vm();
-                /* A killed context's scheduler page stays out of the allocator until the QID's
-                 * next owner is bound to another one (`KilledSchedPages`). */
-                let old = if g.kill_posted() {
-                    let page = g.take_sched_page();
-                    self.killed_sched_pages.lock().park(qid, page)
-                } else {
-                    None
-                };
-                drop(old);
+                /* A killed context's scheduler page stays out of the allocator when its last
+                 * holder goes (`SksmContext`, `KilledSchedPages`). */
                 drop(g);
                 self.free_qid(qid);
             },
@@ -7348,14 +7335,7 @@ impl Firmware {
                 let slot_id = g.slot_id;
                 self.finish_slot(g.fs_qid);
                 g.unbind_pinned_vm();
-                /* As for compute: a killed pair's scheduler page stays allocated. */
-                let old = if g.kill_posted() {
-                    let page = g.take_sched_page();
-                    self.killed_sched_pages.lock().park(g.fs_qid, page)
-                } else {
-                    None
-                };
-                drop(old);
+                /* As for compute: a killed context's page stays allocated. */
                 drop(g);
                 self.return_sksm_render_graph(slot_id, None);
             },
@@ -7473,15 +7453,28 @@ impl Firmware {
     }
 
     /// `qid`'s next owner is bound to its own scheduler page and firmware has seen it (its M5
-    /// install was consumed, or it published and released normally): free the killed page.
+    /// install was consumed, or it published and released normally): free each killed page no
+    /// QID holds any more.
     pub(crate) fn release_killed_sched_page(&self, qid: u32) {
-        let page = self.killed_sched_pages.lock().release(qid);
-        drop(page);
+        self.killed_sched_pages.lock().release(qid);
+        loop {
+            let page = self.killed_sched_pages.lock().take_released();
+            if page.is_none() {
+                break;
+            }
+            drop(page);
+        }
     }
 
-    /// The GPU VA of `qid`'s parked killed scheduler page, if any.
-    pub(crate) fn killed_sched_page_va(&self, qid: u32) -> Option<u64> {
-        self.killed_sched_pages.lock().parked_va(qid)
+    /// Keep the scheduler page of a killed context whose queue records named `qids`
+    /// (`KilledSchedPages`).
+    pub(crate) fn park_killed_sched_page(&self, qids: u128, page: FwObj) {
+        self.killed_sched_pages.lock().park(qids, page);
+    }
+
+    /// Whether `va` is a parked killed scheduler page's.
+    pub(crate) fn is_killed_sched_page(&self, va: u64) -> bool {
+        self.killed_sched_pages.lock().holds_va(va)
     }
 
     fn channel_ack_work(&self) -> *mut shim::DelayedWorkCtx {
