@@ -597,6 +597,50 @@ bool apple_isp_init_desk_view(struct apple_isp *isp)
 	return true;
 }
 
+/*
+ * Of the IMX958's 13 sensor configs, 0, 7 and 12 are single-exposure modes
+ * timed for 60 frames per second (rate limit 0x3c08 = 60.03 in 8.8 for
+ * config 7). Config 7 reads the same 3040x2880 window as config 6, once
+ * instead of twice. With fps60=Y, sizes up to 1920x1080 (excluding Desk View)
+ * are offered at 60 fps and stream from config 7.
+ */
+static bool fps60 = true;
+module_param(fps60, bool, 0644);
+MODULE_PARM_DESC(fps60,
+		 "T8132: offer 1920x1080, 1280x720 and 640x480 at 60 fps, from the sensor's 60 fps mode (default: on)");
+
+#define ISP_FRAME_RATE_FAST 60
+
+static const struct isp_preset isp_wide_fast_source = {
+	.index = 7,
+	.input_dim = { 3040, 2880 },
+	.crop_offset = { 176, 684 },
+	.crop_size = { 2688, 1512 },
+	.output_dim = { 1920, 1080 },
+	.max_rate = 0x3c08,
+};
+
+static bool isp_cut_fast(struct apple_isp *isp, struct coord dim,
+			 struct isp_preset *fast)
+{
+	if (!READ_ONCE(fps60) || !isp->hw->fps60 ||
+	    dim.x * dim.y > 1920 * 1080 ||
+	    (dim.x == isp_desk_source.output_dim.x &&
+	     dim.y == isp_desk_source.output_dim.y))
+		return false;
+	if (!isp_size_from_crop(&isp_wide_fast_source, dim, fast))
+		return false;
+	fast->max_rate = isp_wide_fast_source.max_rate;
+	return true;
+}
+
+unsigned int apple_isp_fast_rate(struct apple_isp *isp, struct coord dim)
+{
+	struct isp_preset fast;
+
+	return isp_cut_fast(isp, dim, &fast) ? ISP_FRAME_RATE_FAST : 0;
+}
+
 static void isp_ch_desk_view(struct apple_isp *isp, u32 ch)
 {
 	u32 strength[2] = {};
@@ -1358,7 +1402,8 @@ static int isp_ch_load_setfile(struct apple_isp *isp, u32 ch)
 	return err;
 }
 
-static int isp_ch_configure_frame_rate(struct apple_isp *isp, u32 ch)
+static int isp_ch_configure_frame_rate(struct apple_isp *isp, u32 ch,
+				       u16 max_rate)
 {
 	u32 rate = isp_get_stream_frame_rate(isp) * ISP_FRAME_RATE_SCALE;
 	u32 min_rate = rate;
@@ -1370,6 +1415,12 @@ static int isp_ch_configure_frame_rate(struct apple_isp *isp, u32 ch)
 	 */
 	if (v4l2_ctrl_g_ctrl(isp->exposure_priority))
 		min_rate = ISP_FRAME_RATE_MIN * ISP_FRAME_RATE_SCALE;
+
+	if (max_rate) {
+		err = isp_cmd_ch_max_frame_rate_allow_set(isp, ch, max_rate);
+		if (err)
+			return err;
+	}
 
 	err = isp_cmd_ch_ae_frame_rate_max_set(isp, ch, rate);
 	if (err)
@@ -1617,10 +1668,19 @@ static int isp_ch_configure_capture(struct apple_isp *isp, u32 ch)
 		return err;
 
 select_config:
-	mlvnr_ok = !isp_is_p010(isp) &&
-		   isp_resolve_mlvnr_preset(isp, fmt->preset, &active);
-	if (isp_is_p010(isp))
+	if (isp_is_p010(isp)) {
+		mlvnr_ok = false;
 		active = *fmt->preset;
+	} else if (!isp_stream_is_desk(isp) &&
+		   isp->frame_rate > ISP_FRAME_RATE_DEFAULT &&
+		   isp_cut_fast(isp, fmt->preset->output_dim, &active)) {
+		mlvnr_ok = false;
+	} else {
+		if (!isp_stream_is_desk(isp) &&
+		    isp->frame_rate > ISP_FRAME_RATE_DEFAULT)
+			isp->frame_rate = ISP_FRAME_RATE_DEFAULT;
+		mlvnr_ok = isp_resolve_mlvnr_preset(isp, fmt->preset, &active);
+	}
 
 	err = isp_cmd_ch_sbs_enable(isp, ch, 1);
 	if (err)
@@ -1661,7 +1721,7 @@ select_config:
 	 * without them the firmware waits for a raw pool from the host.
 	 */
 	if (h17) {
-		err = isp_ch_configure_frame_rate(isp, ch);
+		err = isp_ch_configure_frame_rate(isp, ch, active.max_rate);
 		if (err)
 			return err;
 
@@ -1717,7 +1777,7 @@ select_config:
 		return err;
 
 	if (!h17) {
-		err = isp_ch_configure_frame_rate(isp, ch);
+		err = isp_ch_configure_frame_rate(isp, ch, active.max_rate);
 		if (err)
 			return err;
 	}

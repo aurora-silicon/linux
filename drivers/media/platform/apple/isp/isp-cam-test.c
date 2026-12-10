@@ -1800,6 +1800,47 @@ static void isp_test_desk_view_commands(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, trace->word[i][0], 30U * ISP_FRAME_RATE_SCALE);
 }
 
+static void isp_test_fast_60fps_crop_and_mlvnr(struct kunit *test)
+{
+	static const struct apple_isp_hw hw_t8132 = {
+		.gen = ISP_GEN_T6040,
+		.fw_abi = ISP_FW_ABI_H17,
+		.scl1 = true,
+		.meta_size = ISP_META_SIZE_T8140,
+		.fps60 = true,
+	};
+	struct apple_isp *isp = isp_test_nv12_alloc(test, ISP_IMX958_2224_01);
+	struct isp_test_nv12_trace *trace;
+	struct isp_preset fast;
+	int i;
+
+	isp->hw = &hw_t8132;
+	isp->cmd_virt = kunit_kzalloc(test, 0x400, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, isp->cmd_virt);
+	trace = kunit_kzalloc(test, sizeof(*trace), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, trace);
+	test->priv = trace;
+
+	/* 60 fps uses the same undistorted 2688x1512 crop as config 6 1080p. */
+	KUNIT_ASSERT_TRUE(test, isp_cut_fast(isp, (struct coord){ 1920, 1080 }, &fast));
+	KUNIT_EXPECT_EQ(test, fast.index, 7U);
+	KUNIT_EXPECT_EQ(test, fast.crop_offset.x, 176U);
+	KUNIT_EXPECT_EQ(test, fast.crop_offset.y, 684U);
+	KUNIT_EXPECT_EQ(test, fast.crop_size.x, 2688U);
+	KUNIT_EXPECT_EQ(test, fast.crop_size.y, 1512U);
+
+	/* 60 fps disables MLVNR and keeps default sharpness even with ANE up. */
+	isp->ane_set = true;
+	isp->frame_rate = 60;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
+	i = isp_test_find(trace, CISP_CMD_APPLE_CH_MLVNR_MODE_CONFIG_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], 0U);
+	i = isp_test_find(trace, CISP_CMD_CH_SHARPNESS_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][1], ISP_DEFAULT_SHARPNESS);
+}
+
 static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_call_crop),
 	KUNIT_CASE(isp_test_call_crop_bounds),
@@ -1838,6 +1879,7 @@ static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_unit_shading),
 	KUNIT_CASE(isp_test_desk_view_preset),
 	KUNIT_CASE(isp_test_desk_view_commands),
+	KUNIT_CASE(isp_test_fast_60fps_crop_and_mlvnr),
 	{}
 };
 
