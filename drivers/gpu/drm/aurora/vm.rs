@@ -614,6 +614,18 @@ pub(crate) enum ClassicRenderLock<'a> {
     Kept(Option<Fence>),
 }
 
+/// Whether a render initializes its pair's parameter buffer (`InitBM`): the pair's first render
+/// since its allocators were written (`submitted`, the pair's UMA counter, is 0), the first after a
+/// GPU recovery (`reset_changed`), or the first of another VM (`last_vm` is not `vm`).
+pub(crate) const fn classic_initbm(
+    submitted: u64,
+    reset_changed: bool,
+    last_vm: u32,
+    vm: u32,
+) -> bool {
+    submitted == 0 || reset_changed || last_vm != vm
+}
+
 /// What a render whose pass slot's last job has `oldest` as the pair's oldest pending fence
 /// (none once it signalled, while the job's TA stamp and read cursors follow) does: wait behind
 /// it (`Some`), from a KICK always, or poll the slot (`None`), on the backlog worker only. A KICK
@@ -2438,6 +2450,23 @@ impl Vm {
         Ok(cur_rgen)
     }
 
+    /// Whether the next render of `vm_id` on pair pool `rp`, prepared for reset generation
+    /// `prepared_rgen`, initializes the pair's parameter buffer (`InitBM`), as
+    /// `classic_render_acquire` will decide. The caller holds the pair's lock
+    /// (`lock_classic_render`), so the decision holds until that render is published.
+    pub(crate) fn classic_render_initbm(
+        rp: &ClassicRenderPool,
+        vm_id: u32,
+        prepared_rgen: u64,
+    ) -> bool {
+        classic_initbm(
+            rp.uma_submitted.load(Ordering::Relaxed),
+            rp.last_reset_gen.load(Ordering::Acquire) != prepared_rgen,
+            rp.last_vm_id.load(Ordering::Acquire),
+            vm_id,
+        )
+    }
+
     /// Advance this pair's device-lifetime Classic 27.2 Render UMA counter and select the next pass slot.
     /// Caller holds `self.classic_render_pipe` so `uma_submitted`, `init_buffer`, and ring order stay atomic,
     /// and passes the reset generation `classic_render_prepare` returned.
@@ -2457,7 +2486,7 @@ impl Vm {
         let prev_vm = rp.last_vm_id.swap(vm_id, Ordering::AcqRel);
         let prev = rp.uma_submitted.fetch_add(2, Ordering::Relaxed);
         let sub = prev + 2;
-        let init_buffer = prev == 0 || reset_changed || prev_vm != vm_id;
+        let init_buffer = classic_initbm(prev, reset_changed, prev_vm, vm_id);
         if init_buffer {
             /* Reset uncached PB block-ring & counter before InitBM (`pb_mgr_fw` and `uma_desc_fw`
              * are only rewritten, with everything they describe, by

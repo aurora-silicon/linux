@@ -8064,7 +8064,18 @@ impl Queue {
                             let mesh = cmd.render.render_flags
                                 & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT
                                 != 0;
-                            self.fw.classic_begin_render(self.vm.id, mesh, turn)?
+                            /* A render priming its pair's parameter buffer runs alone: into
+                             * an idle engine, with nothing published behind it until it
+                             * retires, as stock's G16 engine runs it. */
+                            let initbm = classic_render.as_ref().is_some_and(|(st, rgen)| {
+                                st.as_ref()
+                                    .and_then(|st| st.pipe.pool.as_deref())
+                                    .is_some_and(|rp| {
+                                        Vm::classic_render_initbm(rp, self.vm.id, *rgen)
+                                    })
+                            });
+                            self.fw
+                                .classic_begin_render(self.vm.id, mesh, initbm, turn)?
                         };
                         match claim {
                             ClassicClaim::Held(guard) => Some(guard),
@@ -9139,6 +9150,7 @@ impl Queue {
                             cmd.render.render_flags
                                 & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT
                                 != 0,
+                            acq.init_buffer,
                         );
                         g.last_was_compute = false;
                         fence

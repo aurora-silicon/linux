@@ -737,6 +737,12 @@ pub(crate) struct ClassicEngineTrack {
     pub_mesh: KVec<u32>,
     /// Queues whose commands other VMs' work keeps out, by priority (`ClassicTurn`).
     waiting: KVec<ClassicWaiter>,
+    /// The render in flight that initializes its pair's parameter buffer (`InitBM`): nothing is
+    /// published behind it until it retires (`initbm_blocker`).
+    initbm: Option<Fence>,
+    /// The queue whose render priming its pair's parameter buffer waits for the engine to drain,
+    /// and the fence it waits for: no other queue publishes meanwhile (`drain_holder`).
+    drain_for: Option<ClassicWaiter>,
 }
 
 /// The queue a Classic claim is for and its priority class: `REALTIME - priority` (HIGH 1, MEDIUM
@@ -832,7 +838,92 @@ impl ClassicEngineTrack {
             pub_renders: KVec::new(),
             pub_mesh: KVec::new(),
             waiting: KVec::new(),
+            initbm: None,
+            drain_for: None,
         }
+    }
+
+    /// Whether another queue's render priming its pair's parameter buffer waits for the engine
+    /// to drain (`engine_busy`), which keeps out every command of `queue`, as stock's G16
+    /// publication pass stops at a job that needs the engine drained, so nothing refills it
+    /// ahead of that job (`needs_engine_drain`, g16/engine.rs:1251-1254). It holds while its
+    /// fence is unsignalled, then for `CLASSIC_WAITER_GRACE_NS`, as a waiter does.
+    pub(crate) fn drain_holder(&mut self, queue: u32, now: u64) -> bool {
+        let Some(w) = self.drain_for.as_mut() else {
+            return false;
+        };
+        if w.waits
+            .as_ref()
+            .is_some_and(|f| shim::fence_is_signaled(f.raw()))
+        {
+            w.waits = None;
+            w.since = now;
+        }
+        if !classic_waiter_live(w.waits.as_ref().map(|_| false), w.since, now) {
+            self.drain_for = None;
+            return false;
+        }
+        w.queue != queue
+    }
+
+    /// `turn`'s render of `vm_id` priming its pair's parameter buffer waits for the engine to
+    /// drain, behind `waits` if any: nothing else publishes meanwhile (`drain_holder`).
+    pub(crate) fn hold_drain(
+        &mut self,
+        turn: ClassicTurn,
+        vm_id: u32,
+        waits: Option<Fence>,
+        now: u64,
+    ) {
+        self.drain_for = Some(ClassicWaiter {
+            queue: turn.queue,
+            vm_id,
+            prio: turn.prio,
+            waits,
+            since: now,
+        });
+    }
+
+    /// `queue`'s priming render is claimed: the engine is its own.
+    pub(crate) fn release_drain(&mut self, queue: u32) {
+        if self.drain_for.as_ref().is_some_and(|w| w.queue == queue) {
+            self.drain_for = None;
+        }
+    }
+
+    /// The render in flight that initializes its pair's parameter buffer (`InitBM`), which keeps
+    /// out every Classic command of every VM until it retires: a priming render runs alone, as
+    /// stock's G16 engine queues nothing behind an `InitBM` flight (`can_queue_behind`,
+    /// g16/engine.rs:1742-1752). Gone once it has signalled.
+    pub(crate) fn initbm_blocker(&mut self) -> Option<Fence> {
+        if self
+            .initbm
+            .as_ref()
+            .is_some_and(|f| shim::fence_is_signaled(f.raw()))
+        {
+            self.initbm = None;
+        }
+        self.initbm.clone()
+    }
+
+    /// Whether any Classic work is in flight or being published, of any VM: the last unsignalled
+    /// compute or render goes to `to_wait`, signalled ones leave. A render that initializes its
+    /// pair's parameter buffer publishes only into an idle engine, as stock's G16 engine drains
+    /// every flight before an `InitBM` render (`needs_engine_drain`, `render_can_pipeline`,
+    /// g16/engine.rs:1580-1620). Never allocates.
+    pub(crate) fn engine_busy(&mut self, to_wait: &mut Option<Fence>) -> bool {
+        for list in [&mut self.active_comps, &mut self.active_renders] {
+            let mut i = 0usize;
+            while i < list.len() {
+                if shim::fence_is_signaled(list[i].1.raw()) {
+                    let _ = list.swap_remove(i);
+                } else {
+                    *to_wait = Some(list[i].1.clone());
+                    i += 1;
+                }
+            }
+        }
+        to_wait.is_some() || !self.pub_comps.is_empty() || !self.pub_renders.is_empty()
     }
 
     /// Drop waiters that no longer count (`classic_waiter_live`); one whose fence signalled
@@ -933,11 +1024,15 @@ impl ClassicEngineTrack {
         }
     }
 
-    /// A render of `vm_id` was published with `fence`, under its claim.
-    pub(crate) fn note_render(&mut self, vm_id: u32, fence: &Fence, mesh: bool) {
+    /// A render of `vm_id` was published with `fence`, under its claim; `initbm` when it
+    /// initializes its pair's parameter buffer (`initbm_blocker`).
+    pub(crate) fn note_render(&mut self, vm_id: u32, fence: &Fence, mesh: bool, initbm: bool) {
         note_newest(&mut self.active_renders, vm_id, fence);
         if mesh {
             note_newest(&mut self.active_mesh, vm_id, fence);
+        }
+        if initbm {
+            self.initbm = Some(fence.clone());
         }
     }
 }
@@ -6486,6 +6581,16 @@ impl Firmware {
         let now = shim::timer_ns();
         let mut tr = self.classic_engine_track.lock();
         tr.prune_waiters(now);
+        /* A render priming its pair's parameter buffer runs alone (`initbm_blocker`), into an
+         * engine nothing refills while it waits (`drain_holder`). */
+        if let Some(f) = tr.initbm_blocker() {
+            tr.note_waiter(turn, vm_id, Some(f.clone()), now);
+            return Ok(ClassicClaim::Blocked(Some(f)));
+        }
+        if tr.drain_holder(turn.queue, now) {
+            tr.note_waiter(turn, vm_id, None, now);
+            return Ok(ClassicClaim::Blocked(None));
+        }
         let mut to_wait: Option<Fence> = None;
         other_vms_fences(&mut tr.active_comps, vm_id, &mut to_wait);
         other_vms_fences(&mut tr.active_renders, vm_id, &mut to_wait);
@@ -6533,10 +6638,16 @@ impl Firmware {
         self.classic_engine_track.lock().forget_waiter(queue);
     }
 
+    /// `initbm`: the render initializes its pair's parameter buffer (`Vm::classic_render_initbm`).
+    /// Such a render publishes only into an idle engine, and nothing publishes behind it until it
+    /// retires, as stock's G16 engine drains every flight before a priming render and queues
+    /// nothing behind one (`needs_engine_drain`, `can_queue_behind`, g16/engine.rs:1580-1620,
+    /// 1742-1752).
     pub(crate) fn classic_begin_render(
         &self,
         vm_id: u32,
         mesh: bool,
+        initbm: bool,
         turn: ClassicTurn,
     ) -> Result<ClassicClaim<'_>> {
         if !self.is_healthy() {
@@ -6545,7 +6656,22 @@ impl Firmware {
         let now = shim::timer_ns();
         let mut tr = self.classic_engine_track.lock();
         tr.prune_waiters(now);
+        if let Some(f) = tr.initbm_blocker() {
+            tr.note_waiter(turn, vm_id, Some(f.clone()), now);
+            return Ok(ClassicClaim::Blocked(Some(f)));
+        }
+        if tr.drain_holder(turn.queue, now) {
+            tr.note_waiter(turn, vm_id, None, now);
+            return Ok(ClassicClaim::Blocked(None));
+        }
         let mut to_wait: Option<Fence> = None;
+        if initbm && tr.engine_busy(&mut to_wait) {
+            /* Behind the last work in flight, or tried again while a claim still publishes;
+             * nothing else publishes meanwhile. */
+            tr.hold_drain(turn, vm_id, to_wait.clone(), now);
+            tr.note_waiter(turn, vm_id, to_wait.clone(), now);
+            return Ok(ClassicClaim::Blocked(to_wait));
+        }
         let peer = tr.render_blockers(vm_id, mesh, &mut to_wait);
         if let Some(f) = to_wait {
             tr.note_waiter(turn, vm_id, Some(f.clone()), now);
@@ -6559,6 +6685,7 @@ impl Firmware {
         tr.forget_waiter(turn.queue);
         /* Room for this claim's `classic_note_render`, as in `classic_begin_compute`. */
         tr.claim_render(vm_id, mesh)?;
+        tr.release_drain(turn.queue);
         Ok(ClassicClaim::Held(ClassicSubmitGuard {
             fw: self,
             vm_id,
@@ -6583,11 +6710,12 @@ impl Firmware {
     }
 
     /// Record a published Classic render of `vm_id`, in the kick gate; reserved by its claim
-    /// (`classic_begin_render`) like `classic_note_compute`.
-    pub(crate) fn classic_note_render(&self, vm_id: u32, fence: Fence, mesh: bool) {
+    /// (`classic_begin_render`) like `classic_note_compute`. `initbm`: it initialized its pair's
+    /// parameter buffer, so nothing publishes behind it until it retires.
+    pub(crate) fn classic_note_render(&self, vm_id: u32, fence: Fence, mesh: bool, initbm: bool) {
         self.classic_engine_track
             .lock()
-            .note_render(vm_id, &fence, mesh);
+            .note_render(vm_id, &fence, mesh, initbm);
     }
 
     /// Register a retained SKSM queue of `qid`: its QueueRecord's GPU VA (named by a

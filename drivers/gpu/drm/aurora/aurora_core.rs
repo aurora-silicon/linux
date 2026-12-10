@@ -2601,7 +2601,7 @@ mod tests {
         let mut tr = fw::ClassicEngineTrack::new();
         let mut wait = None;
         ok!(tr.claim_render(1, false));
-        tr.note_render(1, &plain, false);
+        tr.note_render(1, &plain, false, false);
         tr.release_render(1, false);
         /* Beside VM 1's render, VM 2's render goes on, its mesh render waits. */
         assert!(!tr.render_blockers(2, false, &mut wait));
@@ -2615,7 +2615,7 @@ mod tests {
         /* A mesh render of VM 1 holds back VM 2's renders too, from its claim until it ends. */
         ok!(tr.claim_render(1, true));
         assert!(tr.render_blockers(2, false, &mut wait));
-        tr.note_render(1, &mesh, true);
+        tr.note_render(1, &mesh, true, false);
         tr.release_render(1, true);
         wait = None;
         assert!(!tr.render_blockers(2, false, &mut wait));
@@ -2628,6 +2628,66 @@ mod tests {
         wait = None;
         assert!(!tr.render_blockers(2, true, &mut wait));
         assert!(wait.is_none());
+    }
+
+    /// A Classic render that initializes its pair's parameter buffer (`InitBM`: the pair's first
+    /// render since its allocators were written, the first after a recovery, the first of another
+    /// VM) runs alone, as stock's G16 engine runs a priming render (g16/engine.rs:1580-1620,
+    /// 1742-1752): it publishes only once no Classic work of any VM is in flight or being
+    /// published, nothing else publishes while it waits for that, and nothing of any VM publishes
+    /// behind it until it retires. On integ-11 + 1aa67d64d202, J773g's firmware crashed (EL1t,
+    /// FAR 0xc, 7 renders in flight on pair 0) when gpubench's render.heavy 1080p fill started at
+    /// depth 16 right after another client: InitBM, then 6 renders behind it at once.
+    #[test]
+    fn test_classic_initbm_runs_alone() {
+        use vm::classic_initbm;
+        /* First render since the allocators were written, after a recovery, of another VM. */
+        assert!(classic_initbm(0, false, 1, 1));
+        assert!(classic_initbm(2, true, 1, 1));
+        assert!(classic_initbm(2, false, 1, 2));
+        assert!(!classic_initbm(2, false, 1, 1));
+
+        let slot = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new(3, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let (other, other_stamp) = ok!(slot.push(false));
+        let (prime, prime_stamp) = ok!(slot.push(false));
+        let mut tr = fw::ClassicEngineTrack::new();
+        let mut wait = None;
+        /* An idle engine: a priming render may go. */
+        assert!(!tr.engine_busy(&mut wait));
+        assert!(wait.is_none());
+        /* VM 2's render in flight: VM 1's priming render waits for it... */
+        ok!(tr.claim_render(2, false));
+        assert!(tr.engine_busy(&mut wait));
+        assert!(wait.is_none());
+        tr.note_render(2, &other, false, false);
+        tr.release_render(2, false);
+        assert!(tr.engine_busy(&mut wait));
+        assert!(wait.is_some());
+        /* ...and while it waits, no other queue publishes; its own queue does. */
+        let turn = fw::ClassicTurn { queue: 5, prio: 2 };
+        tr.hold_drain(turn, 1, wait.take(), 100);
+        assert!(tr.drain_holder(6, 100));
+        assert!(!tr.drain_holder(5, 100));
+        assert_eq!(slot.retire_hardirq(other_stamp, 1), 1);
+        /* Its fence ended: the hold lasts the waiter grace, then goes. */
+        assert!(tr.drain_holder(6, 200));
+        assert!(!tr.drain_holder(6, 200 + fw::CLASSIC_WAITER_GRACE_NS));
+        assert!(!tr.engine_busy(&mut wait));
+        /* Claimed: the engine is the priming render's. */
+        tr.hold_drain(turn, 1, None, 300);
+        tr.release_drain(5);
+        assert!(!tr.drain_holder(6, 300));
+        /* Published: nothing of any VM goes behind it until it retires. */
+        ok!(tr.claim_render(1, false));
+        tr.note_render(1, &prime, false, true);
+        tr.release_render(1, false);
+        assert!(tr.initbm_blocker().is_some());
+        assert_eq!(slot.retire_hardirq(prime_stamp, 2), 1);
+        assert!(tr.initbm_blocker().is_none());
+        assert!(!tr.engine_busy(&mut wait));
     }
 
     /// Stock's admission tests (g17/traversal.rs:118-276), `traversal` being `exclusive` here.
