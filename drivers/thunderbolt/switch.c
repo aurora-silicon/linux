@@ -1859,12 +1859,15 @@ static int tb_switch_set_authorized(struct tb_switch *sw, unsigned int val)
 	 * drivers' remove callbacks. authorized_store() has left the
 	 * attribute's active protection, so the router's removal under tb->lock
 	 * does not wait for this: take tb->lock without trylock, and check that
-	 * the router is still there.
+	 * the router is still there. Both a hotplug and the domain's stop
+	 * unregister it under tb->lock.
 	 */
 	if (hooked) {
 		begun = ops->pci_tunnel_disapprove_begin(sw->tb->nhi, sw);
-		mutex_lock(&sw->tb->lock);
-		if (sw->is_unplugged) {
+		ret = mutex_lock_interruptible(&sw->tb->lock);
+		if (ret)
+			goto end;
+		if (sw->is_unplugged || !device_is_registered(&sw->dev)) {
 			ret = -ENODEV;
 			goto unlock;
 		}
@@ -1914,6 +1917,7 @@ static int tb_switch_set_authorized(struct tb_switch *sw, unsigned int val)
 
 unlock:
 	mutex_unlock(&sw->tb->lock);
+end:
 	if (begun)
 		ops->pci_tunnel_disapprove_end(sw->tb->nhi, sw);
 	return ret;
@@ -1925,6 +1929,7 @@ static ssize_t authorized_store(struct device *dev,
 {
 	struct tb_switch *sw = tb_to_switch(dev);
 	struct kernfs_node *kn = NULL;
+	struct tb *tb = NULL;
 	unsigned int val;
 	ssize_t ret;
 
@@ -1940,12 +1945,17 @@ static ssize_t authorized_store(struct device *dev,
 	 * deauthorization waits for their drivers here, and those can wait for
 	 * tb->lock (a network driver takes rtnl_mutex, which thunderbolt_net
 	 * holds while it takes tb->lock): leave the active protection, as
-	 * sdev_store_delete() does. It holds a reference on the router.
+	 * sdev_store_delete() does. That keeps the router's struct only: hold
+	 * the domain too, which the NHI's removal waits for, so that tb->lock,
+	 * the NHI and its ops stay until this returns.
 	 */
 	if (tb_switch_disapprove_hooked(sw, val)) {
+		tb = tb_domain_get(sw->tb);
 		kn = sysfs_break_active_protection(&dev->kobj, &attr->attr);
-		if (!kn)
+		if (!kn) {
+			tb_domain_put(tb);
 			return -ENODEV;
+		}
 	}
 
 	pm_runtime_get_sync(&sw->dev);
@@ -1953,8 +1963,10 @@ static ssize_t authorized_store(struct device *dev,
 	pm_runtime_mark_last_busy(&sw->dev);
 	pm_runtime_put_autosuspend(&sw->dev);
 
-	if (kn)
+	if (kn) {
 		sysfs_unbreak_active_protection(kn);
+		tb_domain_put(tb);
+	}
 	return ret ? ret : count;
 }
 static DEVICE_ATTR_RW(authorized);

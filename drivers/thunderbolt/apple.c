@@ -2252,8 +2252,7 @@ static void apple_nhi_pci_tunnel_disapprove_end(struct tb_nhi *nhi, struct tb_sw
 	struct apple_cio *acio = nhi_to_anhi(nhi)->acio;
 
 	guard(spinlock)(&acio->pcie_req_lock);
-	/* The NHI may have been probed again meanwhile: that cleared the holds. */
-	if (!acio->pcie_tunnel_holds || --acio->pcie_tunnel_holds)
+	if (WARN_ON_ONCE(!acio->pcie_tunnel_holds) || --acio->pcie_tunnel_holds)
 		return;
 	if (acio->pcie_tunnel_requested)
 		mod_delayed_work(system_freezable_wq, &acio->pcie_tunnel_work, 0);
