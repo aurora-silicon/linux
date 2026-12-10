@@ -534,8 +534,9 @@ static bool nouveau_fence_enable_signaling(struct dma_fence *f)
 	if (ret) {
 		set_bit(DMA_FENCE_FLAG_USER_BITS, &fence->base.flags);
 		nvkm_clk_busy(fctx->clk, true);
-	} else if (!--fctx->notify_ref)
+	} else if (!--fctx->notify_ref) {
 		nvif_event_block(&fctx->event);
+	}
 
 	return ret;
 }
