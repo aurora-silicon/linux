@@ -3677,12 +3677,8 @@ impl Queue {
                 /* Prepared again from the start if a GPU recovery runs before the kick gate. */
                 let fence = 'retry: loop {
                     let prep_rgen = self.fw.reset_generation();
+                    /* `fail_stop` ended every registered slot's fences with EIO already. */
                     if !self.fw.is_healthy() {
-                        self.stamp_slot.abort_all(EIO);
-                        self.render_stamp_slot.abort_all(EIO);
-                        if self.spec.is_classic() {
-                            self.vm.abort_classic_render_slot(EIO);
-                        }
                         return Err(EIO);
                     }
                     if self.vm.is_faulted() {
@@ -3785,11 +3781,6 @@ impl Queue {
                         };
                         while slot_ref.in_flight() >= cap {
                             if !self.fw.is_healthy() {
-                                self.stamp_slot.abort_all(EIO);
-                                self.render_stamp_slot.abort_all(EIO);
-                                if self.spec.is_classic() {
-                                    self.vm.abort_classic_render_slot(EIO);
-                                }
                                 return Err(EIO);
                             }
                             if let Some(old_f) = slot_ref.oldest_pending() {
@@ -3831,8 +3822,6 @@ impl Queue {
                         if held < cmd.compute_plan.geometry.blocks {
                             while self.stamp_slot.in_flight() > 0 {
                                 if !self.fw.is_healthy() {
-                                    self.stamp_slot.abort_all(EIO);
-                                    self.render_stamp_slot.abort_all(EIO);
                                     return Err(EIO);
                                 }
                                 let Some(cf) = self.stamp_slot.latest_pending() else {
@@ -4080,25 +4069,12 @@ impl Queue {
                         None
                     };
 
-                    let _kick_guard = match self.fw.enter_kick_gate() {
-                        Ok(guard) => guard,
-                        Err(e) => {
-                            if !self.fw.is_healthy() {
-                                self.stamp_slot.abort_all(EIO);
-                                self.render_stamp_slot.abort_all(EIO);
-                                if self.spec.is_classic() {
-                                    self.vm.abort_classic_render_slot(EIO);
-                                }
-                            }
-                            return Err(e);
-                        }
-                    };
+                    /* A Classic render holds its pair's lock (`lock_classic_render`) from here
+                     * to the post, so nothing below may take it again. A stopped GPU needs no
+                     * abort here: `fail_stop` ended every registered slot's fences with EIO,
+                     * the pair's FS slot included. */
+                    let _kick_guard = self.fw.enter_kick_gate()?;
                     if !self.fw.is_healthy() {
-                        self.stamp_slot.abort_all(EIO);
-                        self.render_stamp_slot.abort_all(EIO);
-                        if self.spec.is_classic() {
-                            self.vm.abort_classic_render_slot(EIO);
-                        }
                         return Err(EIO);
                     }
                     if self.vm.is_faulted() {

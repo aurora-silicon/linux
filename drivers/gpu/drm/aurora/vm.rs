@@ -1677,13 +1677,6 @@ impl Vm {
         })
     }
 
-    pub(crate) fn abort_classic_render_slot(&self, err: Error) {
-        let guard = self.classic_render_pipe.lock();
-        if let Some(ref st) = *guard {
-            st.stamp_slot.abort_all(err);
-        }
-    }
-
     pub(crate) fn latest_classic_render_fence(&self) -> Option<Fence> {
         let guard = self.classic_render_pipe.lock();
         guard.as_ref().and_then(|st| st.stamp_slot.latest_pending())
