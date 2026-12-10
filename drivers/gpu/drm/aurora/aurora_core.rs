@@ -844,11 +844,63 @@ mod tests {
         }
     }
 
+    /// A VM's ASID is the one given back longest ago that firmware's control-ring progress is
+    /// past and that no pooled graph's queue record still names; else the one with the oldest
+    /// fence (`uat::pick_asid`), as stock takes a G17 application context (`pick_returned` with
+    /// `effective_fences`, mmu.rs:5196-5222, 2347-2357). The lowest free ASID went straight to
+    /// the next VM before: in the J700 4-way rounds asids 5 to 7 carried every client in turn.
+    #[test]
+    fn test_asid_pick_stock_order() {
+        use uat::pick_asid;
+        const N: usize = chip::MAX_ASIDS;
+        let put = |a: &mut [u64; N], i: usize, v: u64| {
+            if let Some(x) = a.get_mut(i) {
+                *x = v;
+            }
+        };
+        let mut returns = [0u64; N];
+        let mut fences = [0u64; N];
+        /* J700: user ASIDs 5..=62. */
+        let all = (5..=62u32).fold(0u64, |m, a| m | (1u64 << a));
+        /* Never given back: the lowest goes first. */
+        assert_eq!(pick_asid(all, &returns, &fences, 0, 0), Some((5, true)));
+        /* Asid 5 given back (first, fenced at 10): every one never used goes before it. */
+        put(&mut returns, 5, 1);
+        put(&mut fences, 5, 10);
+        assert_eq!(pick_asid(all, &returns, &fences, 0, 99), Some((6, true)));
+        /* Of 5 and 7, 7 given back later with no fence: 5 waits for firmware's progress. */
+        put(&mut returns, 7, 2);
+        let two = (1u64 << 5) | (1u64 << 7);
+        assert_eq!(pick_asid(two, &returns, &fences, 0, 9), Some((7, true)));
+        /* Firmware passed 5's fence: given back longest ago, 5 goes first. */
+        assert_eq!(pick_asid(two, &returns, &fences, 0, 10), Some((5, true)));
+        /* A pooled graph's queue record still names 5: 7 instead. */
+        assert_eq!(
+            pick_asid(two, &returns, &fences, 1u64 << 5, 10),
+            Some((7, true))
+        );
+        /* Named, and nothing else free: it is still handed out, flagged as not met. */
+        assert_eq!(
+            pick_asid(1u64 << 5, &returns, &fences, 1u64 << 5, 10),
+            Some((5, false))
+        );
+        /* No fence met: the oldest fence goes, then the one given back longest ago. */
+        put(&mut fences, 7, 20);
+        assert_eq!(pick_asid(two, &returns, &fences, 0, 9), Some((5, false)));
+        put(&mut fences, 7, 10);
+        assert_eq!(pick_asid(two, &returns, &fences, 0, 9), Some((5, false)));
+        assert_eq!(
+            pick_asid(two, &returns, &fences, 1u64 << 5, 9),
+            Some((7, false))
+        );
+        assert_eq!(pick_asid(0, &returns, &fences, 0, 99), None);
+    }
+
     #[test]
     fn test_asid_bound_with_first_queue() {
         use vm::AsidBinding;
         const VMS: usize = 100;
-        /* User ASIDs 1..=63, free bits as `Uat::alloc_asid` takes them. */
+        /* User ASIDs 1..=63, taken lowest first: the order does not matter here. */
         const ALL: u64 = !1u64;
         let mut free = ALL;
         let take = |free: &mut u64| -> Result<u32> {

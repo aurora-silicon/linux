@@ -2971,8 +2971,11 @@ impl SksmComputeGraph {
         }
     }
 
+    /// Unmap the graph from the VM the quarantine held, which may go now: firmware may have seen
+    /// its ASID up to here (`Vm::note_asid_fence`).
     pub(crate) fn unbind_pinned_vm(&mut self) {
         if let Some(vm) = self.pinned_vm.take() {
+            vm.note_asid_fence(self.fw.control_fence());
             self.unbind_vm(&vm);
         }
     }
@@ -3666,6 +3669,9 @@ pub(crate) const fn compute_fault_pending(
 impl PooledGraph for SksmComputeGraph {
     fn warm(&self) -> bool {
         self.bulk.is_some()
+    }
+    fn named_asid(&self) -> u32 {
+        self.mapped_asid
     }
     fn firmware_done(&self) -> bool {
         self.is_drained()
@@ -4432,8 +4438,11 @@ impl SksmRenderGraph {
         self.targets.tpc_va().unwrap_or(self.tpc_gva)
     }
 
+    /// Unmap the graph from the VM the quarantine held, which may go now: firmware may have seen
+    /// its ASID up to here (`Vm::note_asid_fence`).
     pub(crate) fn unbind_pinned_vm(&mut self) {
         if let Some(vm) = self.pinned_vm.take() {
+            vm.note_asid_fence(self.fw.control_fence());
             self.unbind_vm(&vm);
         }
     }
@@ -5262,6 +5271,9 @@ impl PooledGraph for SksmRenderGraph {
     fn warm(&self) -> bool {
         self.bulk.is_some()
     }
+    fn named_asid(&self) -> u32 {
+        self.mapped_asid
+    }
     fn firmware_done(&self) -> bool {
         self.is_drained()
     }
@@ -6021,7 +6033,8 @@ impl Queue {
             return Err(EINVAL);
         }
         /* Binds the VM's ASID if it has none; detached again unless the queue is created. */
-        let attach = QueueAttach::new(vm.clone())?;
+        let (witnessed, names) = fw.asid_pick_state();
+        let attach = QueueAttach::new(vm.clone(), witnessed, names)?;
 
         /* The ring holds only packets. */
         let total_ring_bo_size = ring_bytes as usize;
@@ -11749,6 +11762,8 @@ impl PinnedDrop for Queue {
         self.render_stamp_slot.drain_retired_timestamps();
         crate::shim::vma_revoke(self.progress_bo.as_raw(), self.owner_file);
         crate::shim::vma_revoke(self.ring_bo.as_raw(), self.owner_file);
+        /* Firmware may have seen the VM's ASID up to here. */
+        self.vm.note_asid_fence(self.fw.control_fence());
         Vm::note_queue_detached(
             &self.vm,
             released.as_ref().is_some_and(|r| r.quarantined_vm),

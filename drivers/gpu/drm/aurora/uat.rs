@@ -753,11 +753,55 @@ pub(crate) const fn next_asid_generation(generation: u8, m5: bool) -> u8 {
     }
 }
 
+/// The ASID a VM gets (`Uat::alloc_asid`), among the `free` ones: the one given back longest
+/// ago (`returns`, by a counter; 0 for never) whose control-ring fence firmware's progress
+/// `witnessed` meets; if none does, the one with the oldest fence. One a firmware-visible record
+/// still `names` (a pooled graph's queue record) waits as if its fence were never met. The flag
+/// says whether the fence was met. This is stock's `pick_returned` with its held contexts
+/// (mmu.rs:5196-5222, `effective_fences`, mmu.rs:2347-2357), as `new_execution_context` takes
+/// a G17 application context (mmu.rs:4428-4470), and as our QoS IDs are taken
+/// (`SksmQos::acquire_id`).
+pub(crate) fn pick_asid(
+    free: u64,
+    returns: &[u64; MAX_ASIDS],
+    fences: &[u64; MAX_ASIDS],
+    names: u64,
+    witnessed: u64,
+) -> Option<(usize, bool)> {
+    /* (id, return) of the best met candidate; (id, fence, return) of the best waiting one. */
+    let mut met: Option<(usize, u64)> = None;
+    let mut waiting: Option<(usize, u64, u64)> = None;
+    for (id, (&ret, &fence)) in returns.iter().zip(fences.iter()).enumerate() {
+        if free & (1u64 << id) == 0 {
+            continue;
+        }
+        let fence = if names & (1u64 << id) != 0 {
+            u64::MAX
+        } else {
+            fence
+        };
+        if fence <= witnessed {
+            if met.is_none_or(|(_, r)| ret < r) {
+                met = Some((id, ret));
+            }
+        } else if waiting.is_none_or(|(_, f, r)| (fence, ret) < (f, r)) {
+            waiting = Some((id, fence, ret));
+        }
+    }
+    met.map(|(id, _)| (id, true))
+        .or(waiting.map(|(id, _, _)| (id, false)))
+}
+
 struct AsidState {
     bitmap: u64,
     /// Each ASID's reuse generation, bumped whenever a VM takes it (stock `context_generations`,
     /// mmu.rs:4490-4499).
     generations: [u8; MAX_ASIDS],
+    /// When each ASID was given back, by `clock` (0: never), and the control-ring fence its
+    /// last user left (`pick_asid`).
+    returns: [u64; MAX_ASIDS],
+    fences: [u64; MAX_ASIDS],
+    clock: u64,
 }
 
 #[pin_data(PinnedDrop)]
@@ -985,6 +1029,9 @@ impl Uat {
                 asids <- new_spinlock_irq!(AsidState {
                     bitmap,
                     generations: [0; MAX_ASIDS],
+                    returns: [0; MAX_ASIDS],
+                    fences: [0; MAX_ASIDS],
+                    clock: 0,
                 }),
                 kernel_pt <- new_mutex!(kpt),
                 kernel_lower_pt <- new_mutex!(klpt),
@@ -1330,16 +1377,23 @@ impl Uat {
         shim::tlbi_vmalle1os();
     }
 
-    /// Take a free ASID for the page tables at `ttb0_dma`. Returns it and its new reuse
-    /// generation, which an M5 context token carries and so is never 0 there: it wraps from 255 to
-    /// 1, where it wraps to 0 elsewhere (stock mmu.rs:4490-4499).
-    pub(crate) fn alloc_asid(&self, ttb0_dma: u64) -> Result<(u32, u8)> {
+    /// Take a free ASID for the page tables at `ttb0_dma`: the one given back longest ago that
+    /// firmware's control-ring progress `witnessed` is past, and that no firmware-visible record
+    /// still `names` (`pick_asid`). Returns it and its new reuse generation, which an M5 context
+    /// token carries and so is never 0 there: it wraps from 255 to 1, where it wraps to 0
+    /// elsewhere (stock mmu.rs:4490-4499).
+    pub(crate) fn alloc_asid(
+        &self,
+        ttb0_dma: u64,
+        witnessed: u64,
+        names: u64,
+    ) -> Result<(u32, u8)> {
         let (slot, generation) = {
             let mut g = self.asids.lock();
-            let free = (!g.bitmap).trailing_zeros() as usize;
-            if free >= MAX_ASIDS {
+            let Some((free, _)) = pick_asid(!g.bitmap, &g.returns, &g.fences, names, witnessed)
+            else {
                 return Err(ENOSPC);
-            }
+            };
             g.bitmap |= 1u64 << free;
             let generation = next_asid_generation(g.generations[free], self.spec.is_m5_family());
             g.generations[free] = generation;
@@ -1376,11 +1430,13 @@ impl Uat {
         Ok((slot as u32, generation))
     }
 
-    /// Detach `asid` from its page tables and make it reusable. Returns false if the firmware
+    /// Detach `asid` from its page tables and make it reusable, last in line (`pick_asid`),
+    /// fenced by `fence`, the control-ring progress firmware must show before it is handed out
+    /// again where another is free (`Firmware::control_fence`). Returns false if the firmware
     /// handoff lock could not be taken: the TTBAT entry then still points at the page tables,
     /// which the caller must keep, and the ASID stays allocated so it is never reused.
     #[must_use]
-    pub(crate) fn free_asid(&self, asid: u32) -> bool {
+    pub(crate) fn free_asid(&self, asid: u32, fence: u64) -> bool {
         if asid < self.spec.first_user_asid || asid > self.spec.last_user_asid {
             return true;
         }
@@ -1401,7 +1457,18 @@ impl Uat {
         if use_ppl {
             self.ppl_unlock();
         }
-        self.asids.lock().bitmap &= !(1u64 << slot);
+        {
+            let mut g = self.asids.lock();
+            g.clock += 1;
+            let clock = g.clock;
+            if let Some(r) = g.returns.get_mut(slot) {
+                *r = clock;
+            }
+            if let Some(f) = g.fences.get_mut(slot) {
+                *f = fence;
+            }
+            g.bitmap &= !(1u64 << slot);
+        }
         self.tlbi_asid(asid);
         true
     }

@@ -295,6 +295,10 @@ const M5_GATING_IDLE_MS: u32 = 16;
 pub(crate) trait PooledGraph {
     /// The graph holds its bulk.
     fn warm(&self) -> bool;
+    /// The ASID its queue records still name for firmware (its last owner's), 0 for none.
+    fn named_asid(&self) -> u32 {
+        0
+    }
     /// Firmware has finished with the graph (`is_drained`).
     fn firmware_done(&self) -> bool;
     /// Free the bulk and keep the retained set. Never allocates.
@@ -320,6 +324,9 @@ pub(crate) trait PooledGraph {
 impl<T: PooledGraph> PooledGraph for KBox<T> {
     fn warm(&self) -> bool {
         (**self).warm()
+    }
+    fn named_asid(&self) -> u32 {
+        (**self).named_asid()
     }
     fn firmware_done(&self) -> bool {
         (**self).firmware_done()
@@ -407,6 +414,16 @@ impl<G: PooledGraph, const N: usize> IdlePool<G, N> {
     /// The slots holding a graph whose bulk the scrub worker has to zero.
     pub(crate) fn scrub_pending(&self) -> u64 {
         self.slots_where(PooledGraph::scrub_pending)
+    }
+
+    /// The ASIDs (below 64) the queue records of the graphs here still name.
+    pub(crate) fn named_asids(&self) -> u64 {
+        self.slots
+            .iter()
+            .flatten()
+            .map(|e| e.graph.named_asid())
+            .filter(|&a| a != 0 && a < u64::BITS)
+            .fold(0, |m, a| m | (1u64 << a))
     }
 
     fn slots_where(&self, f: impl Fn(&G) -> bool) -> u64 {
@@ -4598,15 +4615,27 @@ impl Firmware {
         self.sksm_qos.acquire_id(self.sksm_control_witnessed())
     }
 
+    /// The fence of something firmware may have seen up to now: the next DevCtl record. Once
+    /// firmware consumed one posted after this, it is done with everything before (stock
+    /// `control_fence`, g17/channel.rs:33-42).
+    pub(crate) fn control_fence(&self) -> u64 {
+        self.sksm_tx.lock().devctl_posted + 1
+    }
+
+    /// What a new VM's ASID is picked by (`Vm::attach_queue`, `uat::pick_asid`): firmware's
+    /// control-ring progress, and the ASIDs the queue records of pooled SKSM graphs still name,
+    /// as stock holds an application context while an installed queue record names it
+    /// (`FirmwarePages::_hold`, g17/context.rs:252-266; `effective_fences`, mmu.rs:2347-2357).
+    pub(crate) fn asid_pick_state(&self) -> (u64, u64) {
+        let names = self.sksm_comp_graphs.lock().named_asids()
+            | self.sksm_render_graphs.lock().graphs.named_asids();
+        (self.sksm_control_witnessed(), names)
+    }
+
     /// An SKSM context gives its QoS ID back. One firmware may have seen is fenced by the next
-    /// DevCtl record: once firmware consumed one posted after the release, it is done with
-    /// everything before (stock `control_fence`, g17/channel.rs:33-42).
+    /// DevCtl record (`control_fence`).
     pub(crate) fn sksm_qos_release_id(&self, id: u8, seen: bool) {
-        let fence = if seen {
-            self.sksm_tx.lock().devctl_posted + 1
-        } else {
-            0
-        };
+        let fence = if seen { self.control_fence() } else { 0 };
         self.sksm_qos.release_id(id, fence);
     }
 

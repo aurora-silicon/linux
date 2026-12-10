@@ -701,8 +701,9 @@ impl AsidBinding {
 pub(crate) struct QueueAttach(Option<Arc<Vm>>);
 
 impl QueueAttach {
-    pub(crate) fn new(vm: Arc<Vm>) -> Result<Self> {
-        vm.attach_queue()?;
+    /// `witnessed` and `names`: as `Vm::attach_queue` takes them.
+    pub(crate) fn new(vm: Arc<Vm>, witnessed: u64, names: u64) -> Result<Self> {
+        vm.attach_queue(witnessed, names)?;
         Ok(Self(Some(vm)))
     }
 
@@ -839,6 +840,9 @@ pub(crate) struct Vm {
     active_queues: AtomicU32,
     /// A firmware quarantine may hold this VM (set once, never cleared).
     quarantined: AtomicBool,
+    /// The newest control-ring fence a user of this VM's ASID left (`note_asid_fence`): its ASID
+    /// is handed out again only after firmware shows that progress, where another is free.
+    asid_fence: AtomicU64,
     /// Userspace can no longer reach this VM: it was destroyed or its file was closed.
     user_released: AtomicBool,
     /// The VM's SKSM WorkNodes: indices are per address space, so every queue of the VM claims
@@ -961,6 +965,7 @@ impl Vm {
                 owner_file,
                 active_queues: AtomicU32::new(0),
                 quarantined: AtomicBool::new(false),
+                asid_fence: AtomicU64::new(0),
                 user_released: AtomicBool::new(false),
                 sksm_wn <- new_spinlock!(WnTable::new()),
                 classic_render_mapped_pair: AtomicU32::new(u32::MAX),
@@ -1039,10 +1044,11 @@ impl Vm {
     }
 
     /// A queue attaches to this VM. The first one binds the VM's page tables to an ASID
-    /// (`AsidBinding`), which counts against the current process's share of ASIDs. `ENOSPC`
-    /// when every ASID is held, or this process holds its share. Undone by
-    /// `note_queue_detached`.
-    pub(crate) fn attach_queue(&self) -> Result {
+    /// (`AsidBinding`), which counts against the current process's share of ASIDs: the one given
+    /// back longest ago that firmware's control-ring progress `witnessed` is past and that no
+    /// pooled graph's record `names` (`uat::pick_asid`). `ENOSPC` when every ASID is held, or
+    /// this process holds its share. Undone by `note_queue_detached`.
+    pub(crate) fn attach_queue(&self, witnessed: u64, names: u64) -> Result {
         let mut g = self.inner.lock();
         let VmInner {
             pt,
@@ -1053,7 +1059,7 @@ impl Vm {
         let mut generation = None;
         let asid = binding.attach(|| {
             let claim = self.quota.claim(QuotaKind::Vm)?;
-            let (asid, asid_generation) = self.uat.alloc_asid(pt.l1_dma)?;
+            let (asid, asid_generation) = self.uat.alloc_asid(pt.l1_dma, witnessed, names)?;
             *binding_claim = Some(claim);
             generation = Some(asid_generation);
             Ok(asid)
@@ -1073,8 +1079,9 @@ impl Vm {
         let claim = {
             let mut g = self.inner.lock();
             let pinned = self.quarantined.load(Ordering::Acquire);
+            let fence = self.asid_fence.load(Ordering::Acquire);
             if g.binding
-                .detach(pinned, |asid| self.uat.free_asid(asid))
+                .detach(pinned, |asid| self.uat.free_asid(asid, fence))
                 .is_none()
             {
                 return;
@@ -1181,6 +1188,14 @@ impl Vm {
             vm.evict_if_abandoned();
         }
         vm.detach_binding();
+    }
+
+    /// Firmware may have seen this VM's ASID up to now: once given back, the ASID waits for the
+    /// control-ring progress `fence` (`Firmware::control_fence`), as stock fences a returned
+    /// application context by the firmware's progress when its last hold went
+    /// (`ContextHold::drop`, mmu.rs:1669-1683).
+    pub(crate) fn note_asid_fence(&self, fence: u64) {
+        self.asid_fence.fetch_max(fence, Ordering::AcqRel);
     }
 
     /// A graph of a queue that keeps running went to a firmware quarantine holding `vm`.
@@ -2806,7 +2821,11 @@ impl PinnedDrop for Vm {
                 "drm_aurora: VM {} freed with GPU work still running; keeping its address space\n",
                 self.id
             );
-        } else if asid != 0 && !self.uat.free_asid(asid) {
+        } else if asid != 0
+            && !self
+                .uat
+                .free_asid(asid, self.asid_fence.load(Ordering::Acquire))
+        {
             /* The TTBAT entry still points at these page tables: they must outlive it. */
             kernel::pr_warn_once!(
                 "drm_aurora: could not detach ASID {} from its page tables; keeping them\n",
