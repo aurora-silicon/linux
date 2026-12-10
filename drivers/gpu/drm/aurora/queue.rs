@@ -490,6 +490,48 @@ pub(crate) fn render_join<'a>(
         .map(|(_, pair)| pair)
 }
 
+/// Whether a KICK that keeps compute commands for the backlog worker takes a QID claim for a
+/// sibling channel the worker may bind (`bind_compute_sibling`): when the chip has more compute
+/// channels than the queue has bound (`bound`, the primary included) and the queue holds no such
+/// claim yet. The claim counts against the calling process, which the worker is not. Binding a
+/// sibling is optional: a refused claim keeps the KICK, whose commands then stay on the bound
+/// channels, as a sibling stock cannot bind leaves its owner on them (g17/runtime.rs:2370-2372).
+pub(crate) const fn sibling_claim_at_kick(
+    computes: bool,
+    channels: usize,
+    bound: usize,
+    has_claim: bool,
+) -> bool {
+    computes && bound < channels && !has_claim
+}
+
+/// Whether a KICK that keeps a render for the backlog worker takes its Classic VM's render-pair
+/// claim (`Vm::claim_classic_render_at_kick`): when the VM has neither its pair nor such a claim.
+/// The worker leases the pair under it (`Vm::ensure_classic_render_ready`).
+pub(crate) const fn classic_render_claim_at_kick(has_pair: bool, has_claim: bool) -> bool {
+    !has_pair && !has_claim
+}
+
+/// Where a sibling channel's QID claim comes from: the one a KICK took for the worker, else a
+/// KICK (`from_kick`) takes it itself; the worker never claims for a process, and binds no
+/// sibling without one. Its count is in `sibling_claim_at_kick`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SiblingClaim {
+    Kept,
+    Take,
+    NoSibling,
+}
+
+pub(crate) const fn sibling_claim(has_kept: bool, from_kick: bool) -> SiblingClaim {
+    if has_kept {
+        SiblingClaim::Kept
+    } else if from_kick {
+        SiblingClaim::Take
+    } else {
+        SiblingClaim::NoSibling
+    }
+}
+
 /// Renders of one queue in flight before KICK waits for the oldest, each in its own descriptor,
 /// state and target-record slot: stock's depth for a queue on one render pair
 /// (`render_depth_for`, g17/pairs.rs:55-87), 64 on M5, whose scene table has 0x50 entries
@@ -4170,6 +4212,9 @@ struct QueueInner {
     qid_claim: Option<QuotaClaim>,
     /// The render graph counts against the owning file's share of SKSM render graphs.
     sksm_render_claim: Option<QuotaClaim>,
+    /// A QID claim a KICK took for a sibling channel the backlog worker may bind
+    /// (`sibling_claim_at_kick`); given back once the backlog is empty.
+    sibling_claim: Option<QuotaClaim>,
     last_was_compute: bool,
     /// Per compute channel, the QID and kick timestamp of its last kick.
     last_comp_kick: [Option<(u32, u64)>; COMPUTE_CHANNELS_MAX],
@@ -4583,6 +4628,7 @@ impl Queue {
                     render_seq: 0,
                     qid_claim: Some(qid_claim),
                     sksm_render_claim: None,
+                    sibling_claim: None,
                     last_was_compute: true,
                     last_comp_kick: [None; COMPUTE_CHANNELS_MAX],
                     last_fs_kick: [None; RENDER_PAIRS_MAX],
@@ -5258,6 +5304,8 @@ impl Queue {
             Some(prod) => prod,
             None => {
                 let Some(first) = g.backlog.first_mut() else {
+                    /* Nothing kept: a sibling QID claim taken for the worker goes back. */
+                    g.sibling_claim = None;
                     return Ok(Next::Idle);
                 };
                 if let Some(f) = first.pending_wait() {
@@ -5584,16 +5632,19 @@ impl Queue {
                             bound < self.spec.compute_channels() && now >= g.sibling_backoff_until;
                         comp_ch = match compute_channel(fans_out, &chans[..bound], can_add) {
                             Some(ch) => ch,
-                            None => match self.bind_compute_sibling(ddev, &mut g) {
-                                Ok(ch) => ch,
-                                Err(_) => {
-                                    /* None could be bound: keep to the bound channels for a
-                                     * while (`sibling_backoff_until` in stock, runtime.rs:4975). */
-                                    g.sibling_backoff_until =
-                                        now.saturating_add(SIBLING_HEADROOM_BACKOFF_NS);
-                                    compute_channel(fans_out, &chans[..bound], false).unwrap_or(0)
+                            None => {
+                                match self.bind_compute_sibling(ddev, &mut g, ring_prod.is_some()) {
+                                    Ok(ch) => ch,
+                                    Err(_) => {
+                                        /* None could be bound: keep to the bound channels for a
+                                         * while (`sibling_backoff_until` in stock, runtime.rs:4975). */
+                                        g.sibling_backoff_until =
+                                            now.saturating_add(SIBLING_HEADROOM_BACKOFF_NS);
+                                        compute_channel(fans_out, &chans[..bound], false)
+                                            .unwrap_or(0)
+                                    }
                                 }
-                            },
+                            }
                         };
                     }
                     let (comp_slot, comp_qid) = match comp_ch {
@@ -8131,6 +8182,25 @@ impl Queue {
         {
             g.sksm_render_claim = Some(self.quota.claim(QuotaKind::SksmRenderGraph)?);
         }
+        /* A Classic VM's render pair, which the worker would lease, counts against the caller
+         * too; a refusal fails the KICK (ENOSPC) as at a direct render. */
+        if renders && self.spec.is_classic() {
+            self.vm.claim_classic_render_at_kick()?;
+        }
+        /* A sibling channel the worker may bind (M5): its QID claim, if the share has room. */
+        let computes = cmds
+            .iter()
+            .any(|c| c.pkt_type == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16);
+        if !self.spec.is_classic()
+            && sibling_claim_at_kick(
+                computes,
+                self.spec.compute_channels(),
+                1 + g.sksm_siblings.len(),
+                g.sibling_claim.is_some(),
+            )
+        {
+            g.sibling_claim = self.quota.claim(QuotaKind::Queue).ok();
+        }
         g.backlog.reserve(1, GFP_KERNEL)?;
         let fence = out.fence.take().ok_or(ENOMEM)?.defer();
         let was_idle = g.backlog.is_empty();
@@ -8582,9 +8652,15 @@ impl Queue {
         &self,
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         g: &mut QueueInner,
+        from_kick: bool,
     ) -> Result<usize> {
         g.sksm_siblings.reserve(1, GFP_KERNEL)?;
-        let claim = self.quota.claim(QuotaKind::Queue)?;
+        /* The QID counts against the calling process: on the worker, only one a KICK took. */
+        let claim = match sibling_claim(g.sibling_claim.is_some(), from_kick) {
+            SiblingClaim::Kept => g.sibling_claim.take().ok_or(ENOSPC)?,
+            SiblingClaim::Take => self.quota.claim(QuotaKind::Queue)?,
+            SiblingClaim::NoSibling => return Err(ENOSPC),
+        };
         let qid = self.fw.alloc_qid()?;
         let slot = match Arc::pin_init(StampSlot::new(qid, self.vm.status_page_ptr()), GFP_KERNEL) {
             Ok(slot) => slot,

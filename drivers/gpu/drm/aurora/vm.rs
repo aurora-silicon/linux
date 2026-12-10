@@ -498,6 +498,14 @@ impl Mappings {
     }
 }
 
+/// A Classic VM's render pair claim state (`Vm::classic_render_claim`).
+struct RenderPairClaim {
+    /// The VM holds its pair (`classic_render_pipe`).
+    leased: bool,
+    /// The claim a KICK took for the backlog worker's lease (`claim_classic_render_at_kick`).
+    kept: Option<QuotaClaim>,
+}
+
 pub(crate) struct VmClassicRenderState {
     pub(crate) fw: Arc<Firmware>,
     pub(crate) pipe: KBox<ClassicRenderPipe>,
@@ -684,6 +692,11 @@ pub(crate) struct Vm {
     classic_compute_state: Mutex<Option<KBox<VmClassicComputeState>>>,
     #[pin]
     pub(crate) classic_render_pipe: Mutex<Option<VmClassicRenderState>>,
+    /// Whether the VM holds its render pair, and the claim a KICK took for a pair the backlog
+    /// worker leases (`claim_classic_render_at_kick`). A leaf lock but for the quota's, taken
+    /// after `classic_render_pipe` where both are held.
+    #[pin]
+    classic_render_claim: Mutex<RenderPairClaim>,
     #[pin]
     inner: Mutex<VmInner>,
 }
@@ -788,6 +801,10 @@ impl Vm {
                 )),
                 classic_compute_state <- new_mutex!(None),
                 classic_render_pipe <- new_mutex!(None),
+                classic_render_claim <- new_mutex!(RenderPairClaim {
+                    leased: false,
+                    kept: None,
+                }),
                 inner <- new_mutex!(VmInner {
                     pt: ManuallyDrop::new(pt),
                     mappings: Mappings::new(),
@@ -1089,6 +1106,12 @@ impl Vm {
         /* A queue that attached meanwhile keeps the pair. */
         if vm.active_queues.load(Ordering::Acquire) != 0 {
             return;
+        }
+        /* The pair goes, and with it a claim a KICK took for one never leased. */
+        {
+            let mut c = vm.classic_render_claim.lock();
+            c.leased = false;
+            drop(c.kept.take());
         }
         let Some(mut st) = guard.take() else {
             return;
@@ -1821,6 +1844,20 @@ impl Vm {
         })
     }
 
+    /// Take this VM's render-pair claim (`QuotaKind::ClassicRenderPair`) in a KICK that keeps a
+    /// render for the backlog worker, which leases the pair: the claim counts against the
+    /// calling process, which the worker is not. Nothing when the VM holds its pair or such a
+    /// claim already (`classic_render_claim_at_kick`). A refusal is ENOSPC, as at a direct
+    /// render, stock's "no room" for a refused share (g16/vm.rs:309-314).
+    pub(crate) fn claim_classic_render_at_kick(&self) -> Result {
+        /* Never the pair's own lock, which a render holds across its pass-slot wait. */
+        let mut c = self.classic_render_claim.lock();
+        if crate::queue::classic_render_claim_at_kick(c.leased, c.kept.is_some()) {
+            c.kept = Some(self.quota.claim(QuotaKind::ClassicRenderPair)?);
+        }
+        Ok(())
+    }
+
     /// Lazily lease this VM's single Classic 27.2 Render `(TA, FS)` pipe pair from `Firmware`,
     /// initialize that pair's device-lifetime PB/UMA pool once, and map its pages into this VM.
     fn ensure_classic_render_ready(
@@ -1840,7 +1877,12 @@ impl Vm {
             if self.classic_render_mapped_pair.load(Ordering::Acquire) != u32::MAX {
                 return Err(EBUSY);
             }
-            let claim = self.quota.claim(QuotaKind::ClassicRenderPair)?;
+            /* The claim counts against the calling process: on the worker, the one a KICK took. */
+            let kept = self.classic_render_claim.lock().kept.take();
+            let claim = match kept {
+                Some(claim) => claim,
+                None => self.quota.claim(QuotaKind::ClassicRenderPair)?,
+            };
             let pipe = fw.checkout_classic_render_pipe()?;
             let pair_id = pipe.pair_id;
             let slot = match Arc::pin_init(
@@ -1877,6 +1919,10 @@ impl Vm {
                 last_render_had_initbm: false,
                 claim,
             });
+            /* Leased: a claim a KICK took meanwhile is not needed. */
+            let mut c = self.classic_render_claim.lock();
+            c.leased = true;
+            drop(c.kept.take());
         }
         let st = (*guard).as_mut().ok_or(ENODEV)?;
         if st.pipe.pool.is_none() {

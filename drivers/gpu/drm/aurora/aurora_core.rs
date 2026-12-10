@@ -3494,6 +3494,48 @@ mod tests {
         assert_eq!(shim::memcg_active(), before);
     }
 
+    /// Claims that count against the calling process are taken in the KICK that keeps work for
+    /// the backlog worker, never by the worker: a Classic VM's render pair (a refusal fails the
+    /// KICK, ENOSPC, as stock's refused share is "no room", g16/vm.rs:309-314) and an M5 sibling
+    /// channel's QID (a refusal keeps the KICK on its bound channels, as a sibling stock cannot
+    /// bind does, g17/runtime.rs:2370-2372).
+    #[test]
+    fn test_claims_at_kick() {
+        use queue::{
+            classic_render_claim_at_kick as pair, sibling_claim, sibling_claim_at_kick as sib,
+            SiblingClaim,
+        };
+        /* A Classic VM without its pair or a kept claim: the KICK claims, once. */
+        assert!(pair(false, false));
+        assert!(!pair(false, true));
+        assert!(!pair(true, false));
+        assert!(!pair(true, true));
+        /* Two compute channels, one bound: a kept compute KICK claims a QID for a sibling. */
+        assert!(sib(true, 2, 1, false));
+        assert!(!sib(true, 2, 1, true));
+        assert!(!sib(true, 2, 2, false));
+        assert!(!sib(false, 2, 1, false));
+        /* G17P has one compute channel per queue. */
+        assert!(!sib(true, 1, 1, false));
+        /* The worker binds a sibling only under a claim a KICK took; a KICK takes its own. */
+        assert_eq!(sibling_claim(true, false), SiblingClaim::Kept);
+        assert_eq!(sibling_claim(true, true), SiblingClaim::Kept);
+        assert_eq!(sibling_claim(false, true), SiblingClaim::Take);
+        assert_eq!(sibling_claim(false, false), SiblingClaim::NoSibling);
+
+        /* A refused render pair is ENOSPC. */
+        let spec = chip::lookup_by_id(0x8132).unwrap();
+        let quota = file::FileQuota::new(spec).unwrap();
+        let mut held: KVec<file::QuotaClaim> = KVec::new();
+        while let Ok(c) = quota.claim(file::QuotaKind::ClassicRenderPair) {
+            held.push(c, GFP_KERNEL).unwrap();
+        }
+        assert_eq!(
+            quota.claim(file::QuotaKind::ClassicRenderPair).err(),
+            Some(ENOSPC)
+        );
+    }
+
     /// Two retired compute kicks of 100 us or more make a channel's work sustained, with stock's
     /// hysteresis (`heavy_run`, `sustained`, g17/pairs.rs:137-156).
     /// The M5 Pro keeps one render pair per queue at depth 64, and the M5 Max takes two at 32
