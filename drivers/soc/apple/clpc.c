@@ -239,11 +239,20 @@ struct apple_clpc_gpu {
 	unsigned int cap_level;
 };
 
-/* One ANE publisher, with storage surviving provider removal. */
+/* One ANE publisher, with storage surviving provider removal. Each
+ * get() returns its own client handle; a late set_active from one
+ * client can never clear a live vote of another. */
 struct apple_clpc_ane {
+	struct apple_clpc_ane_core *core;
+	bool active;
+};
+
+/* The provider's aggregate of every client's vote. */
+struct apple_clpc_ane_core {
 	struct kref ref;
 	/* Protects activity, event metadata and wake across provider removal. */
 	spinlock_t lock;
+	unsigned int votes;
 	bool active;
 	bool pending;
 	u64 updated_ns;
@@ -303,7 +312,7 @@ struct apple_clpc {
 	struct dentry *debugfs;
 	struct regmap *gpu_pmgr;
 	struct apple_clpc_gpu *gpu;
-	struct apple_clpc_ane *ane;
+	struct apple_clpc_ane_core *ane;
 	unsigned int ane_states[APPLE_CLPC_RAILS];
 	/* Minimum frequency of hw->ane_cluster while ANE work is in flight. */
 	u32 ane_cluster_khz;
@@ -696,34 +705,44 @@ static void apple_clpc_gpu_owner_put(void *data)
 
 static void apple_clpc_ane_free(struct kref *ref)
 {
-	kfree(container_of(ref, struct apple_clpc_ane, ref));
+	kfree(container_of(ref, struct apple_clpc_ane_core, ref));
 }
 
 void apple_clpc_ane_set_active(struct apple_clpc_ane *ane, bool active)
 {
+	struct apple_clpc_ane_core *core;
 	unsigned long flags;
 
 	if (!ane)
 		return;
-	spin_lock_irqsave(&ane->lock, flags);
-	if (active && !ane->active) {
-		/* Preserve even an EXECUTE shorter than the first queued sample. */
-		ane->pending = true;
-		if (ane->wake)
-			mod_delayed_work(system_freezable_power_efficient_wq, ane->wake, 0);
+	core = ane->core;
+	spin_lock_irqsave(&core->lock, flags);
+	if (active != ane->active) {
+		ane->active = active;
+		core->votes += active ? 1 : -1;
+		core->active = core->votes != 0;
+		if (active && core->votes == 1) {
+			/* Preserve even an EXECUTE shorter than the first queued sample. */
+			core->pending = true;
+			if (core->wake)
+				mod_delayed_work(system_freezable_power_efficient_wq,
+						 core->wake, 0);
+		}
 	}
-	ane->active = active;
-	ane->updated_ns = ktime_get_mono_fast_ns();
-	ane->sequence++;
-	spin_unlock_irqrestore(&ane->lock, flags);
+	core->updated_ns = ktime_get_mono_fast_ns();
+	core->sequence++;
+	spin_unlock_irqrestore(&core->lock, flags);
 }
 EXPORT_SYMBOL_GPL(apple_clpc_ane_set_active);
 
 void apple_clpc_ane_put(struct apple_clpc_ane *ane)
 {
 	if (ane) {
+		struct apple_clpc_ane_core *core = ane->core;
+
 		apple_clpc_ane_set_active(ane, false);
-		kref_put(&ane->ref, apple_clpc_ane_free);
+		kref_put(&core->ref, apple_clpc_ane_free);
+		kfree(ane);
 	}
 }
 EXPORT_SYMBOL_GPL(apple_clpc_ane_put);
@@ -769,10 +788,14 @@ int apple_clpc_ane_get(struct device *dev, struct apple_clpc_ane **out)
 	 */
 	mutex_lock(&apple_clpc_clients_lock);
 	clpc = dev_get_drvdata(&provider->dev);
-	if (device_is_bound(&provider->dev) && clpc && clpc->ane &&
-	    refcount_read(&clpc->ane->ref.refcount) == 1) {
-		kref_get(&clpc->ane->ref);
-		*out = clpc->ane;
+	if (device_is_bound(&provider->dev) && clpc && clpc->ane) {
+		struct apple_clpc_ane *ane = kzalloc_obj(*ane);
+
+		if (ane) {
+			kref_get(&clpc->ane->ref);
+			ane->core = clpc->ane;
+			*out = ane;
+		}
 	}
 	mutex_unlock(&apple_clpc_clients_lock);
 	put_device(&provider->dev);
@@ -782,12 +805,12 @@ EXPORT_SYMBOL_GPL(apple_clpc_ane_get);
 
 static void apple_clpc_ane_owner_put(void *data)
 {
-	struct apple_clpc_ane *ane = data;
+	struct apple_clpc_ane_core *ane = data;
 
 	kref_put(&ane->ref, apple_clpc_ane_free);
 }
 
-static void apple_clpc_ane_detach(struct apple_clpc_ane *ane)
+static void apple_clpc_ane_detach(struct apple_clpc_ane_core *ane)
 {
 	unsigned long flags;
 
@@ -806,7 +829,7 @@ static void apple_clpc_ane_detach(struct apple_clpc_ane *ane)
 static bool apple_clpc_ane_input_demand(struct apple_clpc *clpc, unsigned int *demand,
 					bool *running)
 {
-	struct apple_clpc_ane *ane = clpc->ane;
+	struct apple_clpc_ane_core *ane = clpc->ane;
 	unsigned long flags;
 	unsigned int rail;
 	bool active;
@@ -2128,7 +2151,7 @@ static int apple_clpc_status_show(struct seq_file *s, void *unused)
 			   active, updated, sequence);
 	}
 	if (clpc->ane) {
-		struct apple_clpc_ane *ane = clpc->ane;
+		struct apple_clpc_ane_core *ane = clpc->ane;
 		unsigned long flags;
 		u64 updated, sequence;
 		bool active;
@@ -3587,14 +3610,15 @@ static void apple_clpc_t6041_policy_test(struct kunit *test)
 	struct apple_clpc_gpu *gpu = kzalloc_obj(*gpu);
 	struct apple_clpc_cluster cl = {};
 	unsigned int demand[APPLE_CLPC_RAILS] = {};
-	struct apple_clpc_ane ane = {};
+	struct apple_clpc_ane_core core = {};
+	struct apple_clpc_ane ane = { .core = &core };
 	bool running;
 
 	KUNIT_ASSERT_NOT_NULL(test, clpc);
 	KUNIT_ASSERT_NOT_NULL(test, gpu);
 	kref_init(&gpu->ref);
 	spin_lock_init(&gpu->lock);
-	spin_lock_init(&ane.lock);
+	spin_lock_init(&core.lock);
 
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.sustain, 3u);
 	KUNIT_EXPECT_FALSE(test, apple_clpc_hw_t6041.gpu_demand);
@@ -3614,7 +3638,7 @@ static void apple_clpc_t6041_policy_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t6041.map[APPLE_CLPC_SOC][3], 3u);
 
 	clpc->hw = &apple_clpc_hw_t6041;
-	clpc->ane = &ane;
+	clpc->ane = &core;
 	clpc->ane_states[APPLE_CLPC_DCS] = clpc->hw->ane[APPLE_CLPC_DCS];
 	clpc->ane_states[APPLE_CLPC_SOC] = clpc->hw->ane[APPLE_CLPC_SOC];
 
@@ -3677,7 +3701,8 @@ static const struct apple_clpc_hw apple_clpc_hw_t6050;
 
 static void apple_clpc_ane_demand_hold_test(struct kunit *test)
 {
-	struct apple_clpc_ane ane = {};
+	struct apple_clpc_ane_core core = {};
+	struct apple_clpc_ane ane = { .core = &core };
 	struct apple_clpc_vote vote = {};
 	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
 	unsigned int demand[APPLE_CLPC_RAILS] = {};
@@ -3685,8 +3710,8 @@ static void apple_clpc_ane_demand_hold_test(struct kunit *test)
 	bool running;
 
 	KUNIT_ASSERT_NOT_NULL(test, clpc);
-	spin_lock_init(&ane.lock);
-	clpc->ane = &ane;
+	spin_lock_init(&core.lock);
+	clpc->ane = &core;
 	clpc->hw = &apple_clpc_hw_t8140;
 	KUNIT_EXPECT_TRUE(test, apple_clpc_hw_t8140.idle_on_time);
 	clpc->ane_states[APPLE_CLPC_DCS] = clpc->hw->ane[APPLE_CLPC_DCS];
@@ -3714,8 +3739,8 @@ static void apple_clpc_ane_demand_hold_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, apple_clpc_ane_input_demand(clpc, demand, &running));
 	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_DCS], 4u);
 	KUNIT_EXPECT_FALSE(test, apple_clpc_ane_input_demand(clpc, demand, &running));
-	KUNIT_EXPECT_GT(test, ane.updated_ns, 0ull);
-	KUNIT_EXPECT_EQ(test, ane.sequence, 4ull);
+	KUNIT_EXPECT_GT(test, core.updated_ns, 0ull);
+	KUNIT_EXPECT_EQ(test, core.sequence, 4ull);
 	/*
 	 * T8132 holds its top qualified DCS and fabric states for the ANE; its
 	 * cluster floor comes from the device tree only.
@@ -3800,15 +3825,16 @@ static void apple_clpc_ane_cluster_test(struct kunit *test)
 static void apple_clpc_ane_states_test(struct kunit *test)
 {
 	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
-	struct apple_clpc_ane ane = {};
+	struct apple_clpc_ane_core core = {};
+	struct apple_clpc_ane ane = { .core = &core };
 	unsigned int demand[APPLE_CLPC_RAILS] = { 5, 2 };
 	int states[APPLE_CLPC_RAILS] = { 4, 3 };
 	bool running;
 
 	KUNIT_ASSERT_NOT_NULL(test, clpc);
 	clpc->hw = &apple_clpc_hw_t8140;
-	clpc->ane = &ane;
-	spin_lock_init(&ane.lock);
+	clpc->ane = &core;
+	spin_lock_init(&core.lock);
 	apple_clpc_ane_states_set(clpc, states);
 	apple_clpc_ane_set_active(&ane, true);
 	KUNIT_EXPECT_TRUE(test, apple_clpc_ane_input_demand(clpc, demand, &running));
@@ -3843,28 +3869,71 @@ static void apple_clpc_ane_no_provider_test(struct kunit *test)
 
 static void apple_clpc_ane_wake_removal_test(struct kunit *test)
 {
+	struct apple_clpc_ane_core *core = kzalloc_obj(*core);
 	struct apple_clpc_ane *ane = kzalloc_obj(*ane);
 	struct apple_clpc_wake_test wake;
 
+	KUNIT_ASSERT_NOT_NULL(test, core);
 	KUNIT_ASSERT_NOT_NULL(test, ane);
-	kref_init(&ane->ref);
-	spin_lock_init(&ane->lock);
+	kref_init(&core->ref);
+	spin_lock_init(&core->lock);
 	INIT_DELAYED_WORK(&wake.work, apple_clpc_wake_complete);
 	init_completion(&wake.done);
-	ane->wake = &wake.work;
-	kref_get(&ane->ref);
+	ane->core = core;
+	core->wake = &wake.work;
+	kref_get(&core->ref);
 	apple_clpc_ane_set_active(ane, true);
 	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&wake.done, HZ), 0ul);
 	/* Actual removal ordering: detach, drain, drop the provider reference. */
-	apple_clpc_ane_detach(ane);
+	apple_clpc_ane_detach(core);
 	cancel_delayed_work_sync(&wake.work);
-	apple_clpc_ane_owner_put(ane);
+	apple_clpc_ane_owner_put(core);
 	reinit_completion(&wake.done);
 	apple_clpc_ane_set_active(ane, false);
 	apple_clpc_ane_set_active(ane, true);
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&wake.work));
 	KUNIT_EXPECT_FALSE(test, completion_done(&wake.done));
 	apple_clpc_ane_put(ane);
+}
+
+/* get() hands every client its own token, so a dual-ANE SoC exercises the
+ * aggregate two ways: work on the second engine alone must still raise the
+ * floor, and an interleaved A-begin/B-begin/A-end/B-end run must settle all
+ * votes instead of sticking one client's handle active. */
+static void apple_clpc_ane_two_client_test(struct kunit *test)
+{
+	struct apple_clpc_ane_core core = {};
+	struct apple_clpc_ane a = { .core = &core };
+	struct apple_clpc_ane b = { .core = &core };
+
+	spin_lock_init(&core.lock);
+
+	/* Second engine's work alone still raises the aggregate. */
+	apple_clpc_ane_set_active(&b, true);
+	KUNIT_EXPECT_TRUE(test, core.active);
+	apple_clpc_ane_set_active(&b, false);
+	KUNIT_EXPECT_FALSE(test, core.active);
+	KUNIT_EXPECT_EQ(test, core.votes, 0u);
+
+	/* Interleaved ends: a-begin, b-begin, a-end, b-end. */
+	apple_clpc_ane_set_active(&a, true);
+	apple_clpc_ane_set_active(&b, true);
+	KUNIT_EXPECT_EQ(test, core.votes, 2u);
+	apple_clpc_ane_set_active(&a, false);
+	KUNIT_EXPECT_TRUE(test, core.active);
+	KUNIT_EXPECT_FALSE(test, a.active);
+	KUNIT_EXPECT_TRUE(test, b.active);
+	apple_clpc_ane_set_active(&b, false);
+	KUNIT_EXPECT_FALSE(test, core.active);
+	KUNIT_EXPECT_EQ(test, core.votes, 0u);
+
+	/* A repeated edge is idempotent: no double count, no underflow. */
+	apple_clpc_ane_set_active(&a, true);
+	apple_clpc_ane_set_active(&a, true);
+	KUNIT_EXPECT_EQ(test, core.votes, 1u);
+	apple_clpc_ane_set_active(&a, false);
+	apple_clpc_ane_set_active(&a, false);
+	KUNIT_EXPECT_EQ(test, core.votes, 0u);
 }
 
 static void apple_clpc_cpu_busy_floor_test(struct kunit *test)
@@ -4117,14 +4186,15 @@ static void apple_clpc_t8142_policy_test(struct kunit *test)
 	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
 	struct apple_clpc_gpu *gpu = kzalloc_obj(*gpu);
 	unsigned int demand[APPLE_CLPC_RAILS] = {};
-	struct apple_clpc_ane ane = {};
+	struct apple_clpc_ane_core core = {};
+	struct apple_clpc_ane ane = { .core = &core };
 	bool running;
 
 	KUNIT_ASSERT_NOT_NULL(test, clpc);
 	KUNIT_ASSERT_NOT_NULL(test, gpu);
 	kref_init(&gpu->ref);
 	spin_lock_init(&gpu->lock);
-	spin_lock_init(&ane.lock);
+	spin_lock_init(&core.lock);
 
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8142.sustain, 3u);
 	KUNIT_EXPECT_FALSE(test, apple_clpc_hw_t8142.gpu_demand);
@@ -4141,7 +4211,7 @@ static void apple_clpc_t8142_policy_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8142.map[APPLE_CLPC_SOC][3], 4u);
 
 	clpc->hw = &apple_clpc_hw_t8142;
-	clpc->ane = &ane;
+	clpc->ane = &core;
 	clpc->ane_states[APPLE_CLPC_DCS] = clpc->hw->ane[APPLE_CLPC_DCS];
 	clpc->ane_states[APPLE_CLPC_SOC] = clpc->hw->ane[APPLE_CLPC_SOC];
 
@@ -4351,17 +4421,18 @@ static void apple_clpc_cpg_keepalive_floor_reject_test(struct kunit *test)
 		.regs = { 0x056000fcULL, 0x056000fcULL },
 	};
 	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
-	struct apple_clpc_ane ane = {};
+	struct apple_clpc_ane_core core = {};
+	struct apple_clpc_ane ane = { .core = &core };
 
 	KUNIT_ASSERT_NOT_NULL(test, clpc);
 	KUNIT_ASSERT_TRUE(test, alloc_cpumask_var(&clpc->covered, GFP_KERNEL));
 	cpumask_copy(clpc->covered, cpu_possible_mask);
-	spin_lock_init(&ane.lock);
+	spin_lock_init(&core.lock);
 
 	clpc->hw = &apple_clpc_hw_t8132;
 	clpc->has_pmc = true;
 	clpc->stopped = true;
-	clpc->ane = &ane;
+	clpc->ane = &core;
 	clpc->ane_states[APPLE_CLPC_DCS] = 1;
 	clpc->nr_cpg_regs = 2;
 	clpc->cpg_regs[0] = (__force void __iomem *)&st.regs[0];
@@ -4432,6 +4503,7 @@ static struct kunit_case apple_clpc_cases[] = {
 	KUNIT_CASE(apple_clpc_ane_cluster_test),
 	KUNIT_CASE(apple_clpc_ane_no_provider_test),
 	KUNIT_CASE(apple_clpc_ane_wake_removal_test),
+	KUNIT_CASE(apple_clpc_ane_two_client_test),
 	KUNIT_CASE(apple_clpc_t8132_gpu_input_test),
 	KUNIT_CASE(apple_clpc_t8142_policy_test),
 	KUNIT_CASE(apple_clpc_t6041_policy_test),
