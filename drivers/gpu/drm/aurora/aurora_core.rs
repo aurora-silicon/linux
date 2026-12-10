@@ -3990,7 +3990,7 @@ mod tests {
     /// 3871-3872), instead of sleeping on it in 1 ms steps under the lock.
     #[test]
     fn test_m5_install_never_waits_in_kick() {
-        use queue::{install_wait as wait, InstallWait as W};
+        use queue::{consume_wait as wait, ConsumeWait as W};
         const B: u64 = 1_000_000;
         /* Consumed: the command goes on, from a KICK or the worker. */
         assert_eq!(wait(true, true, 0, B), W::Proceed);
@@ -4245,6 +4245,31 @@ mod tests {
         assert!(!pending(4, 3, 4));
         /* Another recovery after the zeroing: zero again. */
         assert!(pending(3, 4, 5));
+    }
+
+    /// SKSM: a command whose descriptor or record slot firmware has not consumed yet is kept for
+    /// the backlog worker instead of polling in the KICK, as stock's publication returns EAGAIN
+    /// from `item_capacity` and waits for an event pass (g17/queue/compute.rs:3261-3270,
+    /// g17/runtime.rs:5038-5063); the worker waits about half a second, as the KICK's poll did.
+    #[test]
+    fn test_sksm_slot_reuse_on_worker() {
+        use queue::{
+            consume_wait as wait, sksm_item_consumed as consumed, ConsumeWait as W,
+            SLOT_REUSE_LIMIT_NS as B,
+        };
+        /* Produced up to 10, firmware done up to 6: an item ending at 5 is consumed, 8 not. */
+        assert!(consumed(10, 6, 5));
+        assert!(!consumed(10, 6, 8));
+        /* Consumed: the command goes on, from a KICK or the worker. */
+        assert_eq!(wait(consumed(10, 6, 5), true, 0, B), W::Proceed);
+        assert_eq!(wait(consumed(10, 6, 5), false, B, B), W::Proceed);
+        /* Not yet: a KICK keeps it however long it has waited; the worker tries again until
+         * the bound, then times out as the poll did. */
+        assert_eq!(wait(consumed(10, 6, 8), true, 0, B), W::KeepForWorker);
+        assert_eq!(wait(consumed(10, 6, 8), true, 2 * B, B), W::KeepForWorker);
+        assert_eq!(wait(consumed(10, 6, 8), false, B - 1, B), W::RetryLater);
+        assert_eq!(wait(consumed(10, 6, 8), false, B, B), W::TimedOut);
+        assert_eq!(B, 500_000_000);
     }
 
     /// The backlog worker builds a queue's graphs without holding its lock: a second KICK during

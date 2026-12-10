@@ -583,43 +583,48 @@ enum Need {
     RenderSibling(QuotaClaim),
 }
 
-/// What a command does about its graph's M5 install (`Queue::install_m5_compute`,
-/// `install_m5_render`) once it is published. Stock's publication publishes the install and
-/// returns EAGAIN until firmware has consumed it (`install_m5`, g17/queue/compute.rs:3819-3830,
-/// 3871-3872), queues an event pass (`queue_events`), then waits, holding nothing, for the next
-/// event pass or one admission slice, and tries again (g17/runtime.rs:5038-5063, `wait_release`
-/// 5427-5449), instead of sleeping on it.
+/// What a command does about something it waits for firmware to consume: its graph's M5 install
+/// (`Queue::install_m5_compute`, `install_m5_render`), or an item slot it reuses
+/// (`Queue::await_consumed`). Stock's publication returns EAGAIN until firmware has consumed it
+/// (`install_m5`, g17/queue/compute.rs:3819-3830, 3871-3872; `item_capacity`, 3261-3270), queues
+/// an event pass (`queue_events`), then waits, holding nothing, for the next event pass or one
+/// admission slice, and tries again (g17/runtime.rs:5038-5063, `wait_release` 5427-5449),
+/// instead of sleeping on it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum InstallWait {
+pub(crate) enum ConsumeWait {
     /// Consumed: the command goes on.
     Proceed,
     /// A KICK (`from_kick`): the command, and the rest of the KICK, go to the backlog worker; a
-    /// KICK never waits for an install.
+    /// KICK never waits for firmware.
     KeepForWorker,
     /// The backlog worker: try again at the next firmware event pass, one it asks for
     /// (`Firmware::request_event_pass`), or one admission slice later (`install_slice_ns`), with
     /// the queue's lock released meanwhile.
     RetryLater,
-    /// The worker has waited the queue's bound since the install was published.
+    /// The worker has waited its bound since the wait began.
     TimedOut,
 }
 
-pub(crate) const fn install_wait(
+pub(crate) const fn consume_wait(
     consumed: bool,
     from_kick: bool,
     waited_ns: u64,
     limit_ns: u64,
-) -> InstallWait {
+) -> ConsumeWait {
     if consumed {
-        InstallWait::Proceed
+        ConsumeWait::Proceed
     } else if from_kick {
-        InstallWait::KeepForWorker
+        ConsumeWait::KeepForWorker
     } else if waited_ns >= limit_ns {
-        InstallWait::TimedOut
+        ConsumeWait::TimedOut
     } else {
-        InstallWait::RetryLater
+        ConsumeWait::RetryLater
     }
 }
+
+/// How long a command waits for firmware to consume the item slot it reuses, as the poll that
+/// waited for it in the KICK did (`Queue::await_consumed`): about half a second.
+pub(crate) const SLOT_REUSE_LIMIT_NS: u64 = 500_000_000;
 
 /// Stock's admission slice: the longest a publication waits for an event pass before it checks
 /// again (`Admission::slice_ms`, g17/preparation.rs:110-115).
@@ -637,6 +642,15 @@ pub(crate) const fn install_slice_ns(waited_ns: u64, limit_ns: u64) -> u64 {
     }
 }
 
+/// What a wait for firmware to consume an item slot left (`Queue::await_consumed`).
+enum Consumed {
+    /// Consumed: the command goes on.
+    Ready,
+    /// Not yet: kept for the backlog worker, or requeued by it, on the next event pass's fence;
+    /// without one (no memory for it), shortly.
+    Pending(Option<Fence>),
+}
+
 /// What an install step left (`Queue::install_m5_compute`, `install_m5_render`).
 enum Install {
     /// Installed: the command goes on.
@@ -644,7 +658,7 @@ enum Install {
     /// A GPU recovery ran meanwhile: the command prepares again.
     Recovered,
     /// Published, not consumed yet: kept for the backlog worker, or tried again by it
-    /// (`install_wait`), once the fence, the next event pass or a slice, signals; without one
+    /// (`consume_wait`), once the fence, the next event pass or a slice, signals; without one
     /// (no memory for it), shortly.
     Pending(Option<Fence>),
 }
@@ -1791,6 +1805,9 @@ pub(crate) struct SksmComputeGraph {
     /// published in and when (ns, `shim::timer_ns`), until firmware consumed it
     /// (`Queue::install_m5_compute`).
     m5_install_end: Option<(u32, u64, u64)>,
+    /// Since when (ns) a command has waited for a slot it reuses (`slot_consumed`), for the
+    /// wait's bound (`Queue::await_consumed`).
+    consume_since: Option<u64>,
     /// The profile the queue record holds (`set_policy`).
     policy: SksmPolicy,
     /// The process the queue record and QueueConfigs name (`set_owner`).
@@ -2132,7 +2149,7 @@ fn kick_entry_off(ts: u64) -> usize {
 /// Wrap-safe check whether firmware's item-ring `done` cursor has passed `end`
 /// given the host's current `prod` cursor modulo `SKSM_ITEM_RING_ENTRIES`.
 #[inline]
-fn sksm_item_consumed(prod: u32, done: u32, end: u32) -> bool {
+pub(crate) fn sksm_item_consumed(prod: u32, done: u32, end: u32) -> bool {
     let count = SKSM_ITEM_RING_ENTRIES;
     let p = prod % count;
     let c = done % count;
@@ -2883,6 +2900,7 @@ impl SksmComputeGraph {
             wn_next: 0x40,
             m5_installed: false,
             m5_install_end: None,
+            consume_since: None,
             policy: *policy,
             owner_pid,
             started: 0,
@@ -2958,31 +2976,15 @@ impl SksmComputeGraph {
         }
     }
 
-    /// Wait until firmware's item-ring `done` cursor has retired any previous publication
-    /// referencing `records[rslot]` or `descriptors[dslot]` before overwriting them.
-    fn wait_slot_consumed(&self, dslot: usize, rslot: usize) -> Result {
-        let need_desc = self.desc_item_end[dslot];
-        let need_rec = self.rec_item_end[rslot];
-        if need_desc.is_none() && need_rec.is_none() {
-            return Ok(());
-        }
-        for iter in 0..50_000u32 {
-            let done = self.read_item_done();
-            let ok_d = need_desc.is_none_or(|end| sksm_item_consumed(self.item_prod, done, end));
-            let ok_r = need_rec.is_none_or(|end| sksm_item_consumed(self.item_prod, done, end));
-            if ok_d && ok_r {
-                return Ok(());
-            }
-            if !self.fw.is_healthy() {
-                return Err(EIO);
-            }
-            if iter < 200 {
-                core::hint::spin_loop();
-            } else {
-                fsleep(Delta::from_micros(10));
-            }
-        }
-        Err(ETIMEDOUT)
+    /// Whether firmware's item-ring `done` cursor has retired any previous publication
+    /// referencing `records[rslot]` or `descriptors[dslot]`, which may be overwritten then
+    /// (`Queue::await_consumed` waits for it).
+    fn slot_consumed(&self, dslot: usize, rslot: usize) -> bool {
+        let done = self.read_item_done();
+        let ok = |need: Option<u32>| {
+            need.is_none_or(|end| sksm_item_consumed(self.item_prod, done, end))
+        };
+        ok(self.desc_item_end[dslot]) && ok(self.rec_item_end[rslot])
     }
 
     /// Where record slot `rslot`'s `[start, end]` ticks are: its CPU pointer and the address
@@ -3252,6 +3254,8 @@ pub(crate) struct SksmRenderGraph {
     /// The TA and FS item producers an M5 install was published up to, the reset generation it
     /// was published in and when (ns), until firmware consumed it (`Queue::install_m5_render`).
     m5_install_end: Option<((u32, u32), u64, u64)>,
+    /// Since when (ns) a command has waited for a record slot it reuses (`rec_consumed`).
+    consume_since: Option<u64>,
     /// The profile the TA and FS queue records hold (`set_policy`).
     policy: SksmPolicy,
     /// The process the TA and FS queue records and QueueConfigs name (`set_owner`).
@@ -4362,6 +4366,7 @@ impl SksmRenderGraph {
                 cluster_affinity: 0,
                 m5_installed: false,
                 m5_install_end: None,
+                consume_since: None,
                 policy: *policy,
                 owner_pid,
                 started: 0,
@@ -4501,31 +4506,15 @@ impl SksmRenderGraph {
         }
     }
 
-    /// Wait until firmware's TA and FS item-ring `done` cursors have retired any previous
-    /// publication referencing `records[rec_slot]` before overwriting it.
-    fn wait_rec_consumed(&self, rec_slot: usize) -> Result {
-        let need_ta = self.ta_rec_item_end[rec_slot];
-        let need_fs = self.fs_rec_item_end[rec_slot];
-        if need_ta.is_none() && need_fs.is_none() {
-            return Ok(());
-        }
-        for iter in 0..50_000u32 {
-            let (d_ta, d_fs) = self.read_pair_done();
-            let ok_ta = need_ta.is_none_or(|end| sksm_item_consumed(self.ta_item_prod, d_ta, end));
-            let ok_fs = need_fs.is_none_or(|end| sksm_item_consumed(self.fs_item_prod, d_fs, end));
-            if ok_ta && ok_fs {
-                return Ok(());
-            }
-            if !self.fw.is_healthy() {
-                return Err(EIO);
-            }
-            if iter < 200 {
-                core::hint::spin_loop();
-            } else {
-                fsleep(Delta::from_micros(10));
-            }
-        }
-        Err(ETIMEDOUT)
+    /// Whether firmware's TA and FS item-ring `done` cursors have retired any previous
+    /// publication referencing `records[rec_slot]`, which may be overwritten then
+    /// (`Queue::await_consumed` waits for it).
+    fn rec_consumed(&self, rec_slot: usize) -> bool {
+        let (d_ta, d_fs) = self.read_pair_done();
+        self.ta_rec_item_end[rec_slot]
+            .is_none_or(|end| sksm_item_consumed(self.ta_item_prod, d_ta, end))
+            && self.fs_rec_item_end[rec_slot]
+                .is_none_or(|end| sksm_item_consumed(self.fs_item_prod, d_fs, end))
     }
 
     fn is_drained(&self) -> bool {
@@ -5345,10 +5334,67 @@ impl Queue {
         PoolGeometry::g17s(board, blocks)
     }
 
+    /// Wait for firmware to consume what `consumed` checks, an item slot a command reuses, as
+    /// stock's publication waits for room on its item ring: EAGAIN, an event pass queued, and a
+    /// wait for the next one (`item_capacity`, g17/queue/compute.rs:3261-3270;
+    /// g17/runtime.rs:5038-5063). A KICK (`from_kick`) never waits: the command, and the rest of
+    /// the KICK, go to the backlog worker, on the next event pass's fence. The worker requeues the
+    /// command on that fence with the queue's lock released, until firmware consumed it or the
+    /// bound since `since` (`SLOT_REUSE_LIMIT_NS`, as the poll that waited in the KICK) ran out:
+    /// ETIMEDOUT then, retried as before. Returns what is to be stored back in `since`.
+    fn await_consumed(
+        &self,
+        consumed: impl Fn() -> bool,
+        since: Option<u64>,
+        from_kick: bool,
+        what: &str,
+        qid: u32,
+        in_flight: u32,
+    ) -> (Result<Consumed>, Option<u64>) {
+        loop {
+            /* Sampled before the check: a pass after it wakes the wait below. */
+            let seen = self.fw.progress_observe();
+            if consumed() {
+                return (Ok(Consumed::Ready), None);
+            }
+            if !self.fw.is_healthy() {
+                return (Err(EIO), since);
+            }
+            let now = shim::timer_ns();
+            let start = since.unwrap_or(now);
+            let waited = now.saturating_sub(start);
+            match consume_wait(false, from_kick, waited, SLOT_REUSE_LIMIT_NS) {
+                ConsumeWait::TimedOut => {
+                    self.fw.log_kick_timeout(
+                        what,
+                        qid,
+                        self.vm.asid(),
+                        in_flight,
+                        (SLOT_REUSE_LIMIT_NS / 1_000_000) as u32,
+                    );
+                    /* Logged once per bound: the next try counts from here. */
+                    return (Err(ETIMEDOUT), Some(now));
+                }
+                _ => match self
+                    .fw
+                    .progress_wait(seen, install_slice_ns(waited, SLOT_REUSE_LIMIT_NS))
+                {
+                    /* A pass ran since the check: check again now. */
+                    Ok(None) => continue,
+                    Ok(Some(f)) => {
+                        self.fw.request_event_pass();
+                        return (Ok(Consumed::Pending(Some(f))), Some(start));
+                    }
+                    Err(_) => return (Ok(Consumed::Pending(None)), Some(start)),
+                },
+            }
+        }
+    }
+
     /// M5: install compute channel `sc` (stamp slot `slot`), or configure it again after a GPU
     /// recovery or an owner change, before its next kick. The configuration is published inside
     /// the kick gate and the item producer it ends at is recorded; until firmware has consumed
-    /// it the command is pending (`install_wait`): a KICK keeps it for the backlog worker, which
+    /// it the command is pending (`consume_wait`): a KICK keeps it for the backlog worker, which
     /// tries again at the next firmware event pass, or one admission slice later, with the
     /// queue's lock released, as stock returns EAGAIN and waits on its `progress` domain
     /// (g17/queue/compute.rs:3816-3872, `install_m5`, which records `m5_install`;
@@ -5385,9 +5431,9 @@ impl Queue {
                 let now = shim::timer_ns();
                 let waited = now.saturating_sub(since);
                 let limit = u64::from(wait_ms) * 1_000_000;
-                match install_wait(sc.read_item_done() == end, from_kick, waited, limit) {
-                    InstallWait::Proceed => {}
-                    InstallWait::TimedOut => {
+                match consume_wait(sc.read_item_done() == end, from_kick, waited, limit) {
+                    ConsumeWait::Proceed => {}
+                    ConsumeWait::TimedOut => {
                         self.fw.log_kick_timeout(
                             "m5_comp_install",
                             qid,
@@ -5399,7 +5445,7 @@ impl Queue {
                         sc.m5_install_end = Some((end, rgen, now));
                         return Err(ETIMEDOUT);
                     }
-                    InstallWait::KeepForWorker | InstallWait::RetryLater => {
+                    ConsumeWait::KeepForWorker | ConsumeWait::RetryLater => {
                         match self.fw.progress_wait(seen, install_slice_ns(waited, limit)) {
                             /* A pass ran since the check: check again now. */
                             Ok(None) => continue,
@@ -5514,9 +5560,9 @@ impl Queue {
                 let now = shim::timer_ns();
                 let waited = now.saturating_sub(since);
                 let limit = u64::from(wait_ms) * 1_000_000;
-                match install_wait(sr.read_pair_done() == end, from_kick, waited, limit) {
-                    InstallWait::Proceed => {}
-                    InstallWait::TimedOut => {
+                match consume_wait(sr.read_pair_done() == end, from_kick, waited, limit) {
+                    ConsumeWait::Proceed => {}
+                    ConsumeWait::TimedOut => {
                         self.fw.log_kick_timeout(
                             "m5_rend_install",
                             sr.fs_qid,
@@ -5527,7 +5573,7 @@ impl Queue {
                         sr.m5_install_end = Some((end, rgen, now));
                         return Err(ETIMEDOUT);
                     }
-                    InstallWait::KeepForWorker | InstallWait::RetryLater => {
+                    ConsumeWait::KeepForWorker | ConsumeWait::RetryLater => {
                         match self.fw.progress_wait(seen, install_slice_ns(waited, limit)) {
                             /* A pass ran since the check: check again now. */
                             Ok(None) => continue,
@@ -6513,7 +6559,20 @@ impl Queue {
                             }
                             let dslot = (sc.submitted as usize) % sc.desc_slots;
                             let rslot = (sc.submitted as usize) % SKSM_COMP_REC_SLOTS;
-                            sc.wait_slot_consumed(dslot, rslot)?;
+                            let (consumed, since) = self.await_consumed(
+                                || sc.slot_consumed(dslot, rslot),
+                                sc.consume_since,
+                                ring_prod.is_some(),
+                                "comp_slot_reuse",
+                                comp_qid,
+                                comp_slot.in_flight() as u32,
+                            );
+                            sc.consume_since = since;
+                            if let Consumed::Pending(next_pass) = consumed? {
+                                /* Kept for the backlog worker, or requeued by it. */
+                                blocked = Some((ci, tmp_cons, next_pass));
+                                return Err(EAGAIN);
+                            }
                             /* Stock's `query_access`: a compute command shares its submission's
                              * work state only when it reads and writes no query
                              * (g17/command.rs:1084, g17/queue/mod.rs:863-877). */
@@ -6562,7 +6621,20 @@ impl Queue {
                                     return Err(EAGAIN);
                                 }
                             }
-                            sr.wait_rec_consumed((sr.submitted as usize) % SKSM_RENDER_REC_SLOTS)?;
+                            let rec_slot = (sr.submitted as usize) % SKSM_RENDER_REC_SLOTS;
+                            let (consumed, since) = self.await_consumed(
+                                || sr.rec_consumed(rec_slot),
+                                sr.consume_since,
+                                ring_prod.is_some(),
+                                "rend_slot_reuse",
+                                sr.fs_qid,
+                                rend_slot.in_flight() as u32,
+                            );
+                            sr.consume_since = since;
+                            if let Consumed::Pending(next_pass) = consumed? {
+                                blocked = Some((ci, tmp_cons, next_pass));
+                                return Err(EAGAIN);
+                            }
                             wn_share = render_wn[rend_pair].take_share(prep_rgen, false);
                             if wn_share.is_none() {
                                 wn = Some(alloc_sksm_wn(
