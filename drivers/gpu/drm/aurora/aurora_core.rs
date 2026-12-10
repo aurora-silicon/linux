@@ -295,6 +295,27 @@ mod tests {
         assert_eq!(pt.unmap_range(va, size), 1);
         assert_eq!(pt.pt_pages, base + 1);
         uat::PgTable::free_pt_pages(core::ptr::null_mut(), pt.take_freed_pt());
+
+        /* A client VM keeps its emptied tables for the next map, zeroed and clean. */
+        let mut pt = uat::PgTable::new_user(core::ptr::null_mut()).unwrap();
+        pt.prepare(va, size).unwrap();
+        pt.write_user(va, size, rw, |i| 0x4000_0000 + (i as u64) * 16384);
+        let tables = pt.pt_pages;
+        assert_eq!(pt.unmap_range(va, size), 4);
+        let freed = pt.take_freed_pt();
+        assert_eq!(freed.len(), 2);
+        let kept: [u64; 2] = [freed[0].1, freed[1].1];
+        assert!(pt.keep_spare(freed).is_empty());
+        assert_eq!(pt.pt_pages, tables - 2);
+        pt.prepare(va, size).unwrap();
+        assert_eq!(pt.pt_pages, tables);
+        assert_eq!(pt.lookup(va), 0);
+        pt.write_user(va, size, rw, |_| 0x5000_0000);
+        assert_eq!(pt.lookup(va + 3 * 16384) & uat::PTE_ADDR_MASK, 0x5000_0000);
+        assert!(kept.contains(&pt.l3_dma_of(va)));
+        assert_eq!(pt.unmap_range(va, size), 4);
+        let freed = pt.take_freed_pt();
+        assert!(pt.keep_spare(freed).is_empty());
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! PublishedRoots L1[2] adoption, dual-ASC mirroring, and coalesced TLBI.
 
 use core::sync::atomic::{AtomicU64, Ordering};
+use kernel::alloc::kvec::PushError;
 use kernel::bindings;
 use kernel::prelude::*;
 use kernel::sync::{new_mutex, new_spinlock_irq, Mutex, SpinLockIrq};
@@ -156,7 +157,14 @@ pub(crate) struct PgTable {
     pub(crate) pt_pages: usize,
     l2: KVec<Option<L2Entry>>,
     freed_pt: KVec<(*mut u8, u64)>,
+    /// Emptied tables kept for reuse (`keep_spare`): every entry zero, cleaned, and invalidated
+    /// from the TLB since they were unlinked.
+    spare: KVec<(*mut u8, u64)>,
 }
+
+/// Emptied tables a client VM keeps for reuse: one 1 GiB range's L3 tables, so that mapping and
+/// unmapping a range again allocates, zeroes and cleans no table.
+const SPARE_TABLES: usize = 32;
 
 // SAFETY: `PgTable` is always accessed exclusively under its owning VM or kernel-PT mutex.
 unsafe impl Send for PgTable {}
@@ -182,6 +190,11 @@ impl PgTable {
         for _ in 0..l1_count {
             l2.push(None, gfp)?;
         }
+        let spare = if accounted {
+            KVec::with_capacity(SPARE_TABLES, gfp)?
+        } else {
+            KVec::new()
+        };
         let (l1_cpu, l1_dma) = if accounted {
             shim::pt_alloc(dev).ok_or(ENOMEM)?
         } else {
@@ -201,17 +214,49 @@ impl PgTable {
             pt_pages: 1,
             l2,
             freed_pt: KVec::new(),
+            spare,
         })
     }
 
+    /// A zeroed table page, written back to memory: a spare one, or a new one.
     fn alloc_pt_page(&mut self) -> Result<(*mut u8, u64)> {
-        let pair = if self.accounted {
-            shim::pt_alloc(self.dev).ok_or(ENOMEM)?
-        } else {
-            shim::dma_alloc(self.dev, PAGE_SIZE).ok_or(ENOMEM)?
+        let pair = match self.spare.pop() {
+            Some(pair) => pair,
+            None => {
+                let (cpu, dma) = if self.accounted {
+                    shim::pt_alloc(self.dev).ok_or(ENOMEM)?
+                } else {
+                    shim::dma_alloc(self.dev, PAGE_SIZE).ok_or(ENOMEM)?
+                };
+                if self.clean_tables {
+                    shim::clean_range(cpu, PAGE_SIZE);
+                }
+                (cpu, dma)
+            }
         };
         self.pt_pages += 1;
         Ok(pair)
+    }
+
+    /// Keep emptied tables from `freed` (`take_freed_pt`) for reuse, once the caller invalidated
+    /// the TLB since they were unlinked, up to `SPARE_TABLES` on a client VM. Returns the rest,
+    /// to free. Never allocates.
+    pub(crate) fn keep_spare(&mut self, mut freed: KVec<(*mut u8, u64)>) -> KVec<(*mut u8, u64)> {
+        if !self.accounted {
+            return freed;
+        }
+        while self.spare.len() < SPARE_TABLES {
+            let Some(pair) = freed.pop() else {
+                break;
+            };
+            if let Err(PushError(pair)) = self.spare.push_within_capacity(pair) {
+                /* Unreachable: a client VM's table reserves the room. `pair` came from
+                 * `freed`, which has room for it again. */
+                let _ = freed.push_within_capacity(pair);
+                break;
+            }
+        }
+        freed
     }
 
     /// Allocation flags for this table's bookkeeping: a client VM's is charged to the caller's
@@ -314,9 +359,6 @@ impl PgTable {
         }
         let (l3_cpu, l3_dma, l3_mapped) = self.alloc_l3_index()?;
         let (cpu, dma) = self.alloc_pt_page()?;
-        if self.clean_tables {
-            shim::clean_range(cpu, PAGE_SIZE);
-        }
         let pte = (dma & PTE_ADDR_MASK) | PTE_VALID | PTE_TABLE;
         // SAFETY: `idx < self.l1_count` and `l1_cpu` is a valid L1 table.
         unsafe { core::ptr::write_volatile(self.l1_cpu.add(idx), pte) };
@@ -351,9 +393,6 @@ impl PgTable {
                 return Ok(core::ptr::null_mut());
             }
             let (cpu, dma) = self.alloc_pt_page()?;
-            if self.clean_tables {
-                shim::clean_range(cpu, PAGE_SIZE);
-            }
             let entry = self.l2[l1].as_mut().ok_or(ENOMEM)?;
             let pte = (dma & PTE_ADDR_MASK) | PTE_VALID | PTE_TABLE;
             // SAFETY: `l2_idx < PT_ENTRIES` and `entry.cpu` is a valid L2 page.
@@ -640,6 +679,14 @@ impl PgTable {
         }
     }
 
+    /// DMA address of the L3 table that maps `va`, 0 for none.
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn l3_dma_of(&self, va: u64) -> u64 {
+        let l1 = ((va >> L1_SHIFT) as usize) & (self.l1_count - 1);
+        let l2 = ((va >> L2_SHIFT) as usize) & (PT_ENTRIES - 1);
+        self.l2[l1].as_ref().map_or(0, |e| e.l3_dma[l2])
+    }
+
     #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn lookup(&self, va: u64) -> u64 {
         let l1 = ((va >> L1_SHIFT) as usize) & (self.l1_count - 1);
@@ -684,6 +731,8 @@ impl Drop for PgTable {
     fn drop(&mut self) {
         let pending = core::mem::take(&mut self.freed_pt);
         Self::free_pt_pages(self.dev, pending);
+        let spare = core::mem::take(&mut self.spare);
+        Self::free_pt_pages(self.dev, spare);
         for slot in self.l2.iter_mut() {
             if let Some(entry) = slot.take() {
                 for (i, &tbl) in entry.l3_cpu.iter().enumerate() {
