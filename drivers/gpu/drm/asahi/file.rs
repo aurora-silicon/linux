@@ -1542,6 +1542,14 @@ impl File {
             }
             let single_page = op.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_SINGLE_PAGE != 0;
             let object = gem::Object::lookup_handle(file, op.handle)?;
+            if cached && !gem::allows_cached_user_bind(&object) {
+                cls_pr_debug!(
+                    Errors,
+                    "vm_bind: CACHED rejected for external/userptr handle={:#x}\n",
+                    op.handle
+                );
+                return Err(EINVAL);
+            }
             let accessed = if single_page {
                 mmu::UAT_PGSZ as u64
             } else {
@@ -1674,6 +1682,15 @@ impl File {
         if cached && !vm.cached_user_binds() {
             cls_pr_debug!(Errors, "gem_bind: CACHED unsupported on this VM\n");
             return Err(EOPNOTSUPP);
+        }
+
+        if cached && !gem::allows_cached_user_bind(&bo) {
+            cls_pr_debug!(
+                Errors,
+                "gem_bind: CACHED rejected for external/userptr handle={:#x}\n",
+                data.handle
+            );
+            return Err(EINVAL);
         }
 
         if kernel_range.overlaps(range) {
