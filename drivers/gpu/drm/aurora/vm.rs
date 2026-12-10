@@ -686,18 +686,17 @@ impl Vm {
         }
     }
 
-    /// Wait for a Classic render pair's TA and FS queues to drain (after any GPU recovery in
-    /// progress). False means a job may still be running.
-    fn drain_classic_render(st: &VmClassicRenderState) -> bool {
-        Self::wait_classic_recovery(&st.fw);
+    /// Whether a Classic render pair's TA and FS queues have drained, at one look
+    /// (`Firmware::classic_qstate_idle`). False means a job may still be running.
+    fn classic_render_idle(st: &VmClassicRenderState) -> bool {
         // SAFETY: offsets lie within `rgraph` (`CL_R_GRAPH_BYTES` = 0x9000).
         unsafe {
-            let ta = st.fw.drain_classic_qstate(
+            let ta = st.fw.classic_qstate_idle(
                 st.pipe.rgraph.cpu.add(CL_R_TA_QSTATE_OFF),
                 st.pipe.rgraph.cpu.add(CL_R_TA_USER_STAMP_OFF),
                 st.pipe.last_target,
             );
-            let fs = st.fw.drain_classic_qstate(
+            let fs = st.fw.classic_qstate_idle(
                 st.pipe.rgraph.cpu.add(CL_R_FS_QSTATE_OFF),
                 st.pipe.rgraph.cpu.add(CL_R_FS_USER_STAMP_OFF),
                 st.pipe.last_target,
@@ -726,7 +725,7 @@ impl Vm {
         let Some(mut st) = guard.take() else {
             return;
         };
-        let drained = Self::drain_classic_render(&st);
+        let drained = Self::classic_render_idle(&st);
         if drained {
             Self::retire_classic_render_slot(&mut st);
         } else {
@@ -2244,7 +2243,7 @@ impl PinnedDrop for Vm {
              * run in this address space: the pair then stays out of use and the address space
              * alive rather than either being freed. */
             kernel::warn_on!(true);
-            let drained = Self::drain_classic_render(&st);
+            let drained = Self::classic_render_idle(&st);
             if drained {
                 Self::retire_classic_render_slot(&mut st);
             } else {

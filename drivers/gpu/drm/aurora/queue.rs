@@ -7462,7 +7462,7 @@ impl PinnedDrop for Queue {
         if let Some(mut pipe) = comp_pipe {
             // SAFETY: offsets lie within `fw_scratch` (`CL_PIPE_SCRATCH_BYTES` = 0x5000).
             let drained = unsafe {
-                self.fw.drain_classic_qstate(
+                self.fw.classic_qstate_idle(
                     pipe.fw_scratch.cpu.add(CL_QSTATE_OFF),
                     pipe.fw_scratch.cpu.add(CL_USER_STAMP_OFF),
                     pipe.last_target,

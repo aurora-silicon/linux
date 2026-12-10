@@ -70,9 +70,9 @@ pub(crate) const CL_R_WORK_SLOT_STRIDE: usize = 0x8000;
 pub(crate) const CL_R_WORK_TOTAL_BYTES: usize =
     crate::vm::CLASSIC_RENDER_SLOTS * CL_R_WORK_SLOT_STRIDE;
 
-/// How long a Classic pipe's last job is given to finish before the pipe is quarantined
-/// (`drain_classic_qstate`): `CLASSIC_DRAIN_POLLS` polls `CLASSIC_DRAIN_POLL_US` apart (0.5 s).
-/// A VM waiting for its quarantined render pair to be reclaimed polls at the same interval.
+/// How long a kick waits for a Classic pass slot's last stamps once its fence ended:
+/// `CLASSIC_DRAIN_POLLS` polls `CLASSIC_DRAIN_POLL_US` apart (0.5 s). A VM waiting for its
+/// quarantined render pair to be reclaimed polls at the same interval.
 pub(crate) const CLASSIC_DRAIN_POLLS: u32 = 2000;
 pub(crate) const CLASSIC_DRAIN_POLL_US: i64 = 250;
 
@@ -6641,34 +6641,27 @@ impl Firmware {
         }
     }
 
-    /// Wait up to 0.5 s for a Classic 27.2 `qstate` and completion stamp to drain. Returns true
-    /// when drained, or when firmware has stopped (nothing can still use the pipe); false means a
-    /// job may still be running and the pipe must not be reused or its VM freed. Unhealthy
-    /// firmware that still runs is not polled: its pipe is kept.
-    pub(crate) fn drain_classic_qstate(
+    /// Whether a Classic 27.2 `qstate` and completion stamp have drained, at one look: true when
+    /// they have, or when firmware has stopped (nothing can still use the pipe); false means a job
+    /// may still run, or a GPU recovery is rewriting the pipe, and the pipe must not be reused or
+    /// its VM freed. Teardown never waits for it: a pipe that has not drained goes to the
+    /// quarantine, which gives it back once it has (`reclaim_quarantined_classic`, before the next
+    /// lease and when a recovery ends), as stock's teardown leaves a closed VM's slots to the next
+    /// pass that finds their work retired (`reclaim_closed_vm_slots`, g16/poll.rs:688-694).
+    pub(crate) fn classic_qstate_idle(
         &self,
         qs_cpu: *mut u8,
         stamp_cpu: *mut u8,
         last_target: u32,
     ) -> bool {
-        if !self.spec.is_classic() || qs_cpu.is_null() {
+        if !self.spec.is_classic() || qs_cpu.is_null() || self.stopped() {
             return true;
         }
-        for _ in 0..CLASSIC_DRAIN_POLLS {
-            if self.stopped() {
-                return true;
-            }
-            let (ring_done, stamp_done) =
-                Self::classic_qstate_state(qs_cpu, stamp_cpu, last_target);
-            if ring_done && stamp_done {
-                return true;
-            }
-            if !self.is_healthy() {
-                return false;
-            }
-            fsleep(Delta::from_micros(CLASSIC_DRAIN_POLL_US));
+        if self.is_classic_recovering() {
+            return false;
         }
-        self.stopped()
+        let (ring_done, stamp_done) = Self::classic_qstate_state(qs_cpu, stamp_cpu, last_target);
+        ring_done && stamp_done
     }
 
     /// Whether a quarantined Classic pipe can be reused (`classic_pipe_reclaimable` for each of
