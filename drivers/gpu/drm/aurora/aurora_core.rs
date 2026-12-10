@@ -4524,6 +4524,57 @@ mod tests {
         drop(worker);
     }
 
+    /// What a queue's close does with each SKSM graph (`queue::graph_release`). Released only
+    /// when nothing of it remains for firmware; else quarantined while firmware runs, its
+    /// context killed by a healthy firmware only if no kill of it was posted before, as stock
+    /// kills a context only while none of it was published (`kill_releases_render`,
+    /// `render_kill_eligible`, g17/runtime/compute_exit.rs:69-80, 478-487): a second kill made
+    /// its firmware fault on the killed pair's own tiling queue.
+    #[test]
+    fn test_graph_release_kills_once() {
+        use queue::{graph_release, GraphRelease};
+        let quarantine = |kill| GraphRelease::Quarantine { kill };
+        /* (healthy, stopped, drained, ack_unposted, killed) */
+        assert_eq!(
+            graph_release(true, false, true, false, false),
+            GraphRelease::Release
+        );
+        /* Work still in it: its context is killed, once. */
+        assert_eq!(
+            graph_release(true, false, false, false, false),
+            quarantine(true)
+        );
+        assert_eq!(
+            graph_release(true, false, false, false, true),
+            quarantine(false)
+        );
+        /* A killed context's drained graph waits for the kill's acknowledgement, unkilled
+         * again. */
+        assert_eq!(
+            graph_release(true, false, true, false, true),
+            quarantine(false)
+        );
+        /* A channel-error ack firmware has not consumed names the queue: it stays. */
+        assert_eq!(
+            graph_release(true, false, true, true, false),
+            quarantine(true)
+        );
+        /* An unhealthy firmware that still runs takes no release and no kill. */
+        assert_eq!(
+            graph_release(false, false, true, false, false),
+            quarantine(false)
+        );
+        /* A stopped one runs nothing of it any more. */
+        assert_eq!(
+            graph_release(false, true, false, false, false),
+            GraphRelease::Free
+        );
+        assert_eq!(
+            graph_release(false, true, true, false, true),
+            GraphRelease::Free
+        );
+    }
+
     /// A G17P restart keeps the renders that had not started, and firmware runs them after it:
     /// the first publication after it still waits in firmware for the newest one
     /// (`Queue::keep_surviving_kicks`), as stock waits for every retained render whose fence has

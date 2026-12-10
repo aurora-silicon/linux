@@ -5501,6 +5501,46 @@ enum Next {
     Later,
 }
 
+/// What a queue's close does with one of its SKSM graphs (`graph_release`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum GraphRelease {
+    /// Firmware is done with it: its free list is released and it goes back to its pool, or
+    /// into the quarantine, its context killed, should firmware not take that release.
+    Release,
+    /// Into the quarantine until firmware is done with it. `kill`: a ContextKill of its context
+    /// is posted now.
+    Quarantine { kill: bool },
+    /// Firmware stopped and runs nothing of it any more: it goes.
+    Free,
+}
+
+/// What a queue's close does with one of its SKSM graphs (`Queue::release_sksm_compute`,
+/// `release_sksm_render`), by the firmware's state (`healthy`, `stopped`) and the graph's: its
+/// work `drained`, a channel-error ack of it firmware has not consumed (`ack_unposted`), its
+/// context `killed` already. Released only when nothing of it remains for firmware. Otherwise
+/// quarantined while firmware runs, its context killed by a healthy firmware unless it was
+/// already: a context is killed at most once (`SksmContext::kill`), as stock kills one only
+/// while no kill of it was published (`kill_releases_render`, `render_kill_eligible`,
+/// `publish_compute_exit`, g17/runtime/compute_exit.rs:69-80, 322-326, 478-487): on stock, a
+/// second kill of a killed context made the firmware fault on the killed pair's own tiling queue.
+pub(crate) const fn graph_release(
+    healthy: bool,
+    stopped: bool,
+    drained: bool,
+    ack_unposted: bool,
+    killed: bool,
+) -> GraphRelease {
+    if healthy && drained && !ack_unposted && !killed {
+        GraphRelease::Release
+    } else if !stopped {
+        GraphRelease::Quarantine {
+            kill: healthy && !killed,
+        }
+    } else {
+        GraphRelease::Free
+    }
+}
+
 /// The backlog worker (`shim::Backlog`): publish what the queue's kept kicks no longer wait
 /// for, then wait for the next one's dependency.
 ///
@@ -10863,7 +10903,14 @@ impl Queue {
          * quarantine holds the graph until firmware consumed the ack. */
         self.fw.post_channel_error_acks();
         let ack_unposted = self.fw.channel_ack_pending(&[qid], true);
-        if self.fw.is_healthy() && drained && !ack_unposted && !sc.ctx.killed() {
+        let route = graph_release(
+            self.fw.is_healthy(),
+            self.fw.stopped(),
+            drained,
+            ack_unposted,
+            sc.ctx.killed(),
+        );
+        if route == GraphRelease::Release {
             if sc.submitted > 0 {
                 /* Firmware's scheduling state of the queue's context goes once all its graphs
                  * are released (`release_context`). */
@@ -10915,7 +10962,7 @@ impl Queue {
                 sc.unbind_vm(&self.vm);
                 self.fw.return_sksm_comp_graph(sc);
             }
-        } else if !self.fw.stopped() {
+        } else if let GraphRelease::Quarantine { kill } = route {
             /* Undrained, or firmware cannot take the release because it is unhealthy but
              * still running. Ask a healthy firmware to stop this compute context before
              * quarantining so abandoned queues do not accumulate live scheduler state on
@@ -10923,7 +10970,7 @@ impl Queue {
             let kill_cookie = sc.ctx.graph_kill(
                 slot.watchdog_kill(),
                 (u64::from(qid) + 1) | (sc.submitted.wrapping_add(1) << 16),
-                self.fw.is_healthy(),
+                kill,
             );
             /* Keep VM/ASID pinned (user BOs go to the scratch page once userspace has
              * released the VM and no queue uses it) so firmware never triggers an
@@ -10981,7 +11028,14 @@ impl Queue {
         /* As for compute: an unposted ack keeps the pair in the quarantine. */
         self.fw.post_channel_error_acks();
         let ack_unposted = self.fw.channel_ack_pending(&sr.qids(), true);
-        if self.fw.is_healthy() && drained && !ack_unposted && !sr.ctx.killed() {
+        let route = graph_release(
+            self.fw.is_healthy(),
+            self.fw.stopped(),
+            drained,
+            ack_unposted,
+            sr.ctx.killed(),
+        );
+        if route == GraphRelease::Release {
             if sr.submitted > 0 {
                 /* As for compute: the context's scheduling state goes with the queue. */
                 sr.ctx.note_published();
@@ -11046,12 +11100,12 @@ impl Queue {
                 sr.unbind_vm(&self.vm);
                 self.fw.return_sksm_render_graph(slot_id, Some(sr));
             }
-        } else if !self.fw.stopped() {
+        } else if let GraphRelease::Quarantine { kill } = route {
             /* Undrained, or unhealthy firmware that still runs: ContextKill (healthy
              * firmware only) and quarantine until reclaimed or firmware stops. */
             let kill_cookie = sr.ctx.kill(
                 (u64::from(sr.fs_qid) + 1) | (sr.submitted.wrapping_add(1) << 16) | (1u64 << 63),
-                self.fw.is_healthy(),
+                kill,
             );
             let (d_ta, d_fs) = sr.read_pair_done();
             self.fw.log_sksm_quarantine(
