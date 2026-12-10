@@ -488,9 +488,6 @@ struct apple_dcp_hw_data {
 	 */
 	bool fw27_xrgb_alpha_only;
 	bool fw27_xrgb_x_alpha;
-	/* A firmware 27 sleep in progress, and how it ended */
-	bool v27_sleep_protocol;
-	bool v27_sleep_recovery;
 	/*
 	 * Firmware 27 sleep with the DCP stopped at its own suspend (T6030), see
 	 * dcp_v27_early_suspend(). Needs @s2r_layout.

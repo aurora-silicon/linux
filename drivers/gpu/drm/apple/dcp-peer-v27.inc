@@ -10,7 +10,6 @@
 static bool dcp_peer_limit_applies(struct apple_dcp *dcp)
 {
 	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
-	       of_device_is_compatible(dcp->dev->of_node, "apple,t6050-dcpext") &&
 	       of_property_read_bool(dcp->dev->of_node, "apple,merged-mode-limit");
 }
 

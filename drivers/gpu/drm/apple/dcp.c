@@ -450,6 +450,7 @@ static int dcp_s2r_layout_from_dt(struct apple_dcp *dcp, bool ps_only)
 	power = of_parse_phandle(dcp->dev->of_node, "apple,display-power", 0);
 	if (!power)
 		return -ENODEV;
+	/* ps_only describes the T6020 display-power block's register layout. */
 	if ((ps_only && !of_device_is_compatible(power, "apple,t6020-display-power")) ||
 	    of_address_to_resource(power, of_property_match_string(power, "reg-names", "ps"),
 				   &ps_res))
@@ -774,10 +775,10 @@ MODULE_PARM_DESC(t6050_ext_sleep,
  * display coprocessors sleep by their method table (apple,display-method-sleep). Elsewhere,
  * other boards with the same SoC included, these are as before.
  */
-static bool dcp_j714s_ext(struct device *dev)
+static bool dcp_j714s_ext(struct apple_dcp *dcp)
 {
-	return apple_t6050_sleep_property("apple,display-method-sleep") &&
-	       of_device_is_compatible(dev->of_node, "apple,t6050-dcpext");
+	return dcp->hw.external_processor &&
+	       apple_t6050_sleep_property("apple,display-method-sleep");
 }
 
 /*
@@ -3457,8 +3458,6 @@ bool dcp_t6030_ext_native(const struct device_node *np)
 	u32 marker;
 	int i, n;
 
-	if (!of_device_is_compatible(np, "apple,t6030-dcpext"))
-		return false;
 	piodma = of_get_child_by_name(np, "piodma");
 	if (!piodma || !of_device_is_available(piodma) ||
 	    of_property_read_u32(piodma, "apple,t6030-dispext-handoff", &marker) ||
@@ -3470,6 +3469,7 @@ bool dcp_t6030_ext_native(const struct device_node *np)
 	of_node_put(piodma);
 	if (dart.args_count != 1 || dart.args[0] != 4 || !of_device_is_available(dart.np))
 		goto out;
+	/* Block identity: apple,t6030-display-subsystem has no generic fallback in DT. */
 	display = of_find_compatible_node(NULL, NULL, "apple,t6030-display-subsystem");
 	n = display && of_device_is_available(display) ?
 		of_count_phandle_with_args(display, "iommus", "#iommu-cells") : 0;
@@ -4280,7 +4280,7 @@ static void dcp_typec_reconnect_work(struct work_struct *work)
 	 * A crashed processor answers nothing: each call of a connect would run to its limit
 	 * (five tries, a dozen seconds of them). Its port is left alone instead, once and said.
 	 */
-	if (READ_ONCE(dcp->crashed) && dcp_j714s_ext(dcp->dev)) {
+	if (READ_ONCE(dcp->crashed) && dcp_j714s_ext(dcp)) {
 		dev_warn(dcp->dev, "Type-C DPTX connect skipped: the display processor has crashed; its port is left alone until a reboot\n");
 		return;
 	}
@@ -10306,7 +10306,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	if (dcp->hw.v27_early_stop && fw_compat != DCP_FIRMWARE_V_27_0)
 		dcp->hw.s2r_layout = NULL;
 	/* The link report: on the board it has run on (dcp_j714s_ext()). */
-	if (!dcp_j714s_ext(dev))
+	if (!dcp_j714s_ext(dcp))
 		dcp->hw.link_report = false;
 	/*
 	 * T8142 on firmware 27 runs as the T6050's firmware-27 instance, with
@@ -10436,7 +10436,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	dcp->connector_type = dcp->fixed_connector_type;
 	dcp->scaling_mode = dcp_default_scaling_mode(dcp->fixed_connector_type);
 	of_property_read_u32(dev->of_node, "apple,dcp-index", &dcp->index);
-	if (of_device_is_compatible(dev->of_node, "apple,t6020-dcpext"))
+	if (dcp->hw.t6020_tunnel_flow && dcp->hw.external_processor)
 		dcp_s2r_t6020_ext_init(dcp);
 	if (of_device_is_compatible(dev->of_node, "apple,t8142-dcpext") &&
 	    (dcp->index < 1 || dcp->index > 2))
@@ -10547,7 +10547,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 		 * An external DCP is no component of the DRM device. Once
 		 * adoption starts, its session outlives the device.
 		 */
-		if (of_device_is_compatible(dev->of_node, "apple,t8132-dcpext")) {
+		if (dcp->hw.external_processor) {
 			ret = dcp_pin_live_session(dcp);
 			if (!ret)
 				ret = iomfb_m4_adopt_external(dcp);
@@ -10573,8 +10573,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 		dcp->hw.num_dptx_ports = 2;
 
 	/* TEST: the 27.2 image's idle-only session; nothing below applies to it. */
-	if (dcp->external && fw_compat == DCP_FIRMWARE_V_27_0 &&
-	    of_device_is_compatible(dev->of_node, "apple,t6030-dcpext"))
+	if (dcp->external && fw_compat == DCP_FIRMWARE_V_27_0)
 		return dcp_ext272_probe(dcp);
 
 	if (dcp->external_native && dcp_fixed_phy_disabled(dev))
@@ -12364,6 +12363,7 @@ static bool dcp_pmc_interface_configured(struct device *dev)
 				configured = true;
 				goto out;
 			}
+			/* Block identity: T602x/T603x fall back to t8103-pmgr-pwrstate. */
 			if ((of_device_is_compatible(it.node, "apple,pmgr-pwrstate") ||
 			     of_device_is_compatible(it.node, "apple,t8103-pmgr-pwrstate")) &&
 			    of_property_read_bool(it.node, "apple,firmware-owned") &&
@@ -14316,7 +14316,7 @@ static int dcp_s2r_pm_notify(struct notifier_block *nb, unsigned long action, vo
 	 * freeze and before any device or port controller is told of it, so nothing has to be
 	 * brought back. The processor stays as it is until a reboot.
 	 */
-	if (action == PM_SUSPEND_PREPARE && dcp_j714s_ext(dcp->dev) &&
+	if (action == PM_SUSPEND_PREPARE && dcp_j714s_ext(dcp) &&
 	    !pm_suspend_default_s2idle() && !pm_suspend_no_platform() &&
 	    READ_ONCE(dcp->crashed) && !dcp_ext_idle_failed_dark(dcp)) {
 		dev_warn(dcp->dev, "the external display processor has crashed: sleep refused before anything is stopped (a reboot brings it back)\n");
@@ -14337,7 +14337,7 @@ static int dcp_s2r_pm_register(struct apple_dcp *dcp)
 {
 	int ret;
 
-	if (!dcp_s2r_ext_capable(dcp) && !dcp_j714s_ext(dcp->dev))
+	if (!dcp_s2r_ext_capable(dcp) && !dcp_j714s_ext(dcp))
 		return 0;
 	dcp->s2r_pm_nb.notifier_call = dcp_s2r_pm_notify;
 	ret = register_pm_notifier(&dcp->s2r_pm_nb);
@@ -15037,7 +15037,7 @@ static const struct dcp_s2r_layout *dcp_s2r_13_5_layout(struct apple_dcp *dcp)
 	if (dcp->fw_compat != DCP_FIRMWARE_V_13_5)
 		return NULL;
 	if (dcp->hw.s2r_layout == &dcp_s2r_t6020 ||
-	    of_device_is_compatible(dcp->dev->of_node, "apple,t6020-dcpext"))
+	    (dcp->hw.t6020_tunnel_flow && dcp->hw.external_processor))
 		return dcp->hw.s2r_layout;
 	if (dcp_s2r_13_5_is_t8103(dcp) && (dcp->hw.s2r || dcp->hw.s2r_ext))
 		return dcp->hw.s2r_layout;
@@ -17351,9 +17351,6 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6041_dcpext = {
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t6050 = {
 	.pinned_dual_stream = true,
-	.v27_sleep_protocol = true,
-	/* Off until recovery from a real and from an aborted wake is validated. */
-	.v27_sleep_recovery = false,
 	.firmware_dma_bits = 41,
 	.num_dptx_ports = 0,
 	.adopt_live_session = true,
@@ -17370,10 +17367,6 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6050 = {
 static const struct apple_dcp_hw_data apple_dcp_hw_t6050_dcpext = {
 	.external_processor = true,
 	.pinned_dual_stream = true,
-	/* Off: an inactive display DART's and its GAPF slice's handling is not validated. */
-	.v27_sleep_protocol = false,
-	/* Off until recovery from a real and from an aborted wake is validated. */
-	.v27_sleep_recovery = false,
 	.firmware_dma_bits = 41,
 	.num_dptx_ports = 2,
 	.adopt_live_session = true,
@@ -18748,12 +18741,15 @@ static int dcp_t6041_dart_dark(struct device_node *np, bool dark)
  */
 static int dcp_t6041_ext_darts_dark(void)
 {
+	const struct of_device_id *match;
 	struct device_node *np, *piodma, *fail_np = NULL;
 	bool fail_on_dcp = false;
 	int ret = 0;
 
-	for_each_compatible_node(np, NULL, "apple,t6041-dcpext") {
-		if (!of_device_is_available(np))
+	for_each_matching_node_and_match(np, of_match, &match) {
+		const struct apple_dcp_hw_data *hw = match->data;
+
+		if (!hw || !hw->external_processor || !of_device_is_available(np))
 			continue;
 		piodma = of_get_child_by_name(np, "piodma");
 		ret = dcp_t6041_dart_dark(piodma, true);
@@ -18771,8 +18767,10 @@ static int dcp_t6041_ext_darts_dark(void)
 	}
 	if (!ret)
 		return 0;
-	for_each_compatible_node(np, NULL, "apple,t6041-dcpext") {
-		if (!of_device_is_available(np))
+	for_each_matching_node_and_match(np, of_match, &match) {
+		const struct apple_dcp_hw_data *hw = match->data;
+
+		if (!hw || !hw->external_processor || !of_device_is_available(np))
 			continue;
 		if (np == fail_np) {
 			if (fail_on_dcp) {
