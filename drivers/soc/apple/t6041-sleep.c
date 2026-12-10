@@ -735,7 +735,8 @@ static void t6041_ave_off(struct t6041_sleep *s)
 		writel((v & 0xf) | BIT(5), s->cluster + 0x8);
 }
 
-static void t6041_save(struct t6041_sleep *s);
+static int t6041_save(struct t6041_sleep *s);
+static unsigned int t6041_ps_restore(struct t6041_sleep *s);
 
 static int t6041_ps_clear_auto(void __iomem *reg)
 {
@@ -885,9 +886,12 @@ static int t6041_sleep_commit(unsigned long unused)
 {
 	struct t6041_sleep *s = t6041_sleep;
 	unsigned int i, cpu;
+	int ret;
 	u32 v;
 
-	t6041_save(s);
+	ret = t6041_save(s);
+	if (ret)
+		return ret;
 	t6041_gp_ports_stop(s);
 	s->stop_ret = spin_table_stop_parked();
 	t6041_ave_off(s);
@@ -1091,16 +1095,11 @@ static void t6041_pmc_votes(struct t6041_sleep *s)
 
 static const u16 t6041_clk_mux[4] = { 0x50, 0x54, 0x64, 0x60 };
 
-static void t6041_save(struct t6041_sleep *s)
+static int t6041_save(struct t6041_sleep *s)
 {
 	unsigned int i;
+	int ret;
 
-	for (i = 0; i < 4 * s->ngroups; i++) {
-		void __iomem *plane = s->amccb[i / 4] + AMCC_PLANE_STRIDE * (i % 4);
-
-		s->pre_ways[i] = readl(plane + 0x2800);
-		s->pre_cache[i] = readl(plane + 0x2804);
-	}
 	for (i = 0; i < ARRAY_SIZE(t6041_pmc_vote_off); i++)
 		s->pre_votes[i] = readl(s->pmc + t6041_pmc_vote_off[i]);
 	s->pre_disp_cluster[0] = readl(s->cluster + 0x0c);
@@ -1109,6 +1108,43 @@ static void t6041_save(struct t6041_sleep *s)
 	s->siq_cfg = read_sysreg_s(SYS_APL_SIQ_CFG_EL1);
 	for (i = 0; i < s->n_restore; i++)
 		s->ps_pre[i] = readl(s->ps_restore[i]);
+	/*
+	 * Clear hardware AUTO_ENABLE on active AMCC/fabric (ps_auto) and DCS
+	 * (ps_auto_clkgate) domains after ps_pre[] has saved their pre-sleep
+	 * AUTO_ENABLE | PS_AUTO_STATE bits, so reading amccb below and running
+	 * t6041_amcc_quiesce() / t6041_mcc_macos() never fault on an auto-gated
+	 * slice (e.g. on deep sleep #2+ or with boot-time auto-managed memory
+	 * domains). Skip fused-off slices where both target and actual read 0.
+	 * Propagate any readiness timeout before touching AMCC plane registers.
+	 */
+	for (i = 0; i < s->n_auto; i++) {
+		u32 v = readl(s->ps_auto[i]);
+
+		if (!(v & (PS_TARGET | PS_ACTUAL)))
+			continue;
+		ret = t6041_ps_clear_auto(s->ps_auto[i]);
+		if (ret) {
+			t6041_ps_restore(s);
+			return ret;
+		}
+	}
+	for (i = 0; i < s->n_auto_clkgate; i++) {
+		u32 v = readl(s->ps_auto_clkgate[i]);
+
+		if (!(v & (PS_TARGET | PS_ACTUAL)))
+			continue;
+		ret = t6041_ps_clear_auto(s->ps_auto_clkgate[i]);
+		if (ret) {
+			t6041_ps_restore(s);
+			return ret;
+		}
+	}
+	for (i = 0; i < 4 * s->ngroups; i++) {
+		void __iomem *plane = s->amccb[i / 4] + AMCC_PLANE_STRIDE * (i % 4);
+
+		s->pre_ways[i] = readl(plane + 0x2800);
+		s->pre_cache[i] = readl(plane + 0x2804);
+	}
 	s->pre_perf[0] = readl(s->perf + 0x0);
 	s->pre_perf[1] = readl(s->perf + 0x400);
 	for (i = 0; i < 4; i++)
@@ -1145,6 +1181,7 @@ static void t6041_save(struct t6041_sleep *s)
 		if (s->gp_phy_pre[i] & BIT(0))
 			s->gp_up |= BIT(i);
 	}
+	return 0;
 }
 
 /*
