@@ -81,13 +81,18 @@
 	thermal-zones {
 		soc-die-thermal {
 			polling-delay = <1000>;
-			polling-delay-passive = <250>;
+			/* The SMC refreshes the die keys about once a second. */
+			polling-delay-passive = <1000>;
 			thermal-sensors = <&smc_hwmon 1000>;
 
 			trips {
 				soc_die_passive: soc-die-passive {
 					temperature = <100000>;
-					hysteresis = <2000>;
+					/*
+					 * Release the cooling states well under
+					 * the trip, not on one cooler reading.
+					 */
+					hysteresis = <20000>;
 					type = "passive";
 				};
 			};
