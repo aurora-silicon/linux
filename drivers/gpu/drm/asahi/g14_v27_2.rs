@@ -855,7 +855,7 @@ struct RenderFlight {
 
 /// Keep one render for each active render data master. Only the tail's tiler can
 /// still be running; the preceding render has reached its tiler retirement.
-const RENDER_DATA_MASTERS: usize = 2;
+const RENDER_DATA_MASTERS: usize = 1;
 
 /// Who a recovery round blamed, for its log line: the client, and the stopped work's stamps
 /// (render: tiler and fragment; compute: the stopped command's and the queue's current one).
