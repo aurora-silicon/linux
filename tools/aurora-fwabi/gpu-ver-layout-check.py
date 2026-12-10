@@ -45,6 +45,7 @@ under the field's own condition: their inventory row (`#[ver(`) is proven by thi
 Usage: tools/aurora-fwabi/gpu-ver-layout-check.py [--facts JSON] [--root DIR]
 """
 import argparse
+import functools
 import json
 import re
 import sys
@@ -55,12 +56,18 @@ FACTS = 'drivers/gpu/drm/asahi/gpu-ver-fields.json'
 FW = 'drivers/gpu/drm/asahi/fw'
 MACRO = 'rust/macros/versions.rs'
 # Driver files outside fw/ that define types the firmware structs embed (EventValue).
-EXTRA = ['drivers/gpu/drm/asahi/event.rs']
+EXTRA = ['drivers/gpu/drm/asahi/event.rs', 'drivers/gpu/drm/asahi/g17/fw/initdata.rs']
 
 # Covered object (facts key: `module::Struct`, or the bare struct name in its own module) -> its
 # source under drivers/gpu/drm/asahi.
 STRUCTS = {
     'QueueInfo': 'fw/workqueue.rs',
+    'initdata::HwDataA': 'fw/initdata.rs',
+    'initdata::HwDataB': 'fw/initdata.rs',
+    'initdata::Globals': 'fw/initdata.rs',
+    'initdata::RuntimePointers': 'fw/initdata.rs',
+    'initdata::GpuGlobalStatsFrag': 'fw/initdata.rs',
+    'initdata::InitData': 'fw/initdata.rs',
     'microseq::Timestamp': 'fw/microseq.rs',
     'microseq::StartVertex': 'fw/microseq.rs',
     'microseq::FinalizeVertex': 'fw/microseq.rs',
@@ -125,11 +132,59 @@ UNEVIDENCED = {
         'unk_buf': 'last field (V >= V13_0B4): it changes only the object size; the firmware '
                    'accesses end at 0xa8, before it',
     },
+    'Globals': {
+        f: 'trailing (V >= V13_0B4): it changes only the object size; the accesses end before it'
+        for f in ('unk_11d40', 'unk_11edc', 'unk_11ee0', 'unk_11efc', 'unk_11f00')
+    },
+    'HwDataB': {
+        **{f: 'trailing: it changes only the object size; the accesses end at 0x1794, before it'
+           for f in ('unk_c3c_0', 'unk_c3c_8', 'unk_c3c_18', 'unk_c3c')},
+        **{f: 'one u32 among u32 words: the accesses after it are whole words or opaque bytes, so they fit with or '
+              'without it' for f in ('unk_b38_0', 'unk_b38_4', 'unk_b38_8')},
+        'unk_b6c': 'opaque bytes between others: the accesses in it fit the opaque bytes after it too',
+    },
+    'HwDataA': {
+        'unk_3ce0_0': 'one u32 among u32 words: the accesses after it are whole words or opaque bytes, so they fit '
+                      'with or without it',
+        'unk_3d34_0': 'opaque bytes before more opaque bytes: the accesses there fit with or without it',
+    },
+    'GpuStatsFrag': {
+        'unk1_0': 'opaque bytes: without it the G14X accesses after it (cur_stamp_id at 0xa18 and the unk3 array) lie in '
+                  'the opaque unk3 array, so they fit either way',
+    },
+    'InitData': {
+        f: 'only the 27.2 firmware has it (or lacks it), and no combination here is 27.2'
+        for f in ('host_mapped_fw_allocations#1', 'unk_ac', 'unk_b0', 'unk_b4', 'unk_b8', 'status_record', 'control',
+                  'power', 'extra')
+    },
 }
 # Accesses that do not fit the Rust split of a region, with the reason (they are not evidence):
 # object -> {field: reason}. A listed field excuses the accesses that start inside it and do not fit
 # (in any combination); accesses there that fit stay evidence. A listed field must excuse one.
 UNMATCHED = {
+    'initdata::HwDataA': {
+        **{f: 'a paired store covers the end of one opaque or unnamed region and the start of the next field'
+           for f in ('unk_900', 'avg_power_filter_tc_ms', 'avg_power_filter_tc_clks', 'unk_d54', 'unk_d54_4',
+                     'unk_e10_0.unk_c8')},
+        'unk_e2c': 'a Pad: macOS writes it, the driver leaves it zero',
+        **{f: 'macOS 13.5 (G13, G14) splits the 24 bytes at 0xbec as one u32, then two 8-byte words; Rust declares '
+              'two 8-byte words, then two u32'
+           for f in ('unk_ba0', 'unk_ba8')},
+    },
+    'initdata::HwDataB': {
+        **{f: 'a Pad: macOS writes it, the driver leaves it zero'
+           for f in ('pad_40', 'pad_1c8', 'pad_498', 'pad_4b0', 'unk_9f4_0', 'pad_ad4', 'pad_afc')},
+        'pad_ac4': 'a paired store covers its second half and the next field',
+        'unk_b0c': 'a paired store covers it and the start of the opaque bytes after it',
+    },
+    'initdata::Globals': {
+        'unk_118dc': 'a 16-byte load covers it and the start of the opaque bytes after it',
+    },
+    'initdata::RuntimePointers': {
+        **{f: 'a Pad: macOS or the firmware uses it as scratch, the driver leaves it zero'
+           for f in ('__pad1', 'gpu_scratch.unkpad_6a88', 'gpu_scratch.pad_6b00', 'gpu_scratch.pad_6b3c')},
+        'gpu_scratch.unk_6b38': 'an unaligned 16-byte clear starts one byte into it and runs on into the Pad after it',
+    },
     'microseq::FinalizeVertex': {
         f: 'the firmware loads the 32 bytes at 0x4c..0x6c as four 8-byte words (0x4c, 0x54, 0x5c, '
            '0x64); Rust splits 0x48..0x6c into U64 and u32 fields on other boundaries (the last word, '
@@ -203,7 +258,7 @@ class Model:
                              text, re.S):
             attrs, name, body = m.groups()
             fields, cond = [], None
-            for line in body.splitlines():
+            for line in re.sub(r':\n\s+', ': ', body).splitlines():      # a type on its own line
                 line = re.sub(r'\s*//.*$', '', line).strip()
                 if not line:
                     continue
@@ -231,7 +286,8 @@ class Model:
                 self.tagged.setdefault(m[1], parsed)
         # Consts whose value depends on the version: name -> [(cond, value)].
         self.gconsts = {}
-        for m in re.finditer(r'\bconst\s+(\w+)\s*:\s*usize\s*=\s*\{((?:(?!\bconst\s).)*?)\n\};', text, re.S):
+        self.memo, self.reached = {}, {}
+        for m in re.finditer(r'\bconst\s+(\w+)\s*:\s*usize\s*=\s*\{((?:(?!\bconst\s).)*?)\n\s*\};', text, re.S):
             arms = re.findall(r'#\[ver\((.*?)\)\]\s*\{\s*(0x[0-9a-fA-F]+|\d+)\s*\}', m[2])
             if arms:
                 self.gconsts.setdefault(m[1], [(c, int(x, 0)) for c, x in arms])
@@ -313,6 +369,8 @@ class Model:
         m = re.fullmatch(r'Option<(.+)>', t)
         if m and re.match(r'Gpu\w*Pointer\b', m[1]):
             t = m[1]
+        if t.startswith('ChannelRing<'):
+            return 'ChannelRing'   # two pointers whatever its type arguments
         if re.match(r'Gpu(?:Weak)?Pointer\b', t):
             t = 'GpuWeakPointer' if t.startswith('GpuWeak') else 'GpuPointer'
         return t
@@ -320,8 +378,23 @@ class Model:
     def layout(self, t, g, v, flip=None, pre=''):
         """(size, align, [(offset, size, path, kind)]) of type t; flip = (struct, field) negates that
         field's gate. kind is 'bytes' for a byte array (one leaf for the whole array), 'ptr' for a GPU
-        pointer, '' otherwise."""
+        pointer, 'pad' for a Pad, '' otherwise."""
         t = self.norm(t)
+        if flip is not None and flip[0] not in self.reach(t):
+            flip = None             # the flip changes nothing in t
+        key = (t, g, v, flip, pre)
+        if key not in self.memo:
+            self.memo[key] = self.compute_layout(t, g, v, flip, pre)
+        return self.memo[key]
+
+    def reach(self, t):
+        """What a flip must name to change type t: the structs and enums in it and their version-dependent consts."""
+        if t not in self.reached:
+            types = self.embedded(t)
+            self.reached[t] = types | set(re.findall(r'\b(\w+)::ver\b', t)).union(*(self.gconsts_of(x) for x in types))
+        return self.reached[t]
+
+    def compute_layout(self, t, g, v, flip, pre):
         if t in PRIM:
             return PRIM[t][0], PRIM[t][1], [(0, PRIM[t][0], pre, 'ptr' if t.startswith('Gpu') else '')]
         if t in self.enums:
@@ -332,7 +405,8 @@ class Model:
             return -(-size // align) * align, align, [(0, 4, f'{pre}.tag' if pre else 'tag', '')]
         m = re.fullmatch(r'Pad<(.+)>', t)
         if m:
-            return self.count(m[1], g, v, flip), 1, []
+            n = self.count(m[1], g, v, flip)
+            return n, 1, [(0, n, pre, 'pad')]
         m = re.fullmatch(r'Array<([^,]+),\s*(.+)>', t) or re.fullmatch(r'\[(.+);\s*([^;]+)\]', t)
         if m:
             n, et = ((self.count(m[1], g, v, flip), m[2]) if t.startswith('Array')
@@ -425,18 +499,35 @@ def models(root, gens, vers):
     return get
 
 
+INDEX = {}                      # id(leaves) -> (leaves, their index); the list is kept, so its id stays its own
+
+
+def index(leaves):
+    """({offset: [(size, kind)]} of the fields, [(offset, size)] of the opaque byte arrays); a Pad is no
+    field: the driver leaves it zero."""
+    if id(leaves) not in INDEX:
+        starts, arrays = {}, []
+        for o, s, _, q in leaves:
+            if q == 'pad':
+                continue
+            if q == 'bytes':
+                arrays.append((o, s))
+            starts.setdefault(o, []).append((s, q))
+        INDEX[id(leaves)] = (leaves, (starts, arrays))
+    return INDEX[id(leaves)][1]
+
+
 def fits(leaves, off, width, kind='ld'):
     """An access fits when it lies inside one opaque byte array, or (kind 'ptr', a load the firmware
     uses as a base) starts a GPU pointer field and is 8 bytes wide, or (other kinds) starts a field
     and is no wider, covers whole consecutive fields exactly, or is the high word of an 8-byte
     field."""
-    starts = {}
-    for o, s, _, q in leaves:
-        if q == 'bytes' and o <= off and off + width <= o + s:
-            return True
-        if kind != 'ptr' and s == 8 and width == 4 and off == o + 4:
-            return True
-        starts.setdefault(o, (s, q))
+    starts, arrays = index(leaves)
+    if any(o <= off and off + width <= o + s for o, s in arrays):
+        return True
+    if kind != 'ptr' and width == 4 and any(s == 8 for s, _ in starts.get(off - 4, ())):
+        return True
+    starts = {o: starts[o][0] for o in range(off, off + width) if o in starts}
     if kind == 'ptr':
         return starts.get(off) == (8, 'ptr') and width == 8
     starts = {o: s for o, (s, _) in starts.items()}
@@ -485,9 +576,10 @@ def check(root, facts):
             return [(f' case {c} ({names[int(c, 16)]})', model.variant_layout(struct, names[int(c, 16)], g, v, flip), a)
                     for c, a in fact.get('cases', {}).items() if int(c, 16) < len(names)]
 
+        @functools.cache
         def unmatched(g, v):
             return [(lbl, a) for lbl, leaves, acc in views(g, v) for a in acc
-                    if holder(leaves, int(a[0], 16)) in listed and not fits(leaves, int(a[0], 16), a[1], a[2])]
+                    if not fits(leaves, int(a[0], 16), a[1], a[2]) and holder(leaves, int(a[0], 16)) in listed]
 
         def misses(flip=None):
             bad = []
@@ -546,7 +638,7 @@ def check(root, facts):
 def bindings(root):
     """[(path under drivers/gpu/drm/asahi, '#[ver(')] for each file whose every #[ver] gates a field of a
     struct in STRUCTS or of a struct embedded in one (a variant or a variant field of a covered tagged
-    enum, an arm of a version-dependent const such a field names), or gates an assignment `s.<field> = ...` in that
+    enum, an arm of a version-dependent const such a field names), or gates `s.<field> = ...` or `<field>: ...` in that
     struct's `impl Default` under the field's own condition (it exists exactly when the field does)."""
     gens, vers, _ = agx_versions(root)
     model_of = models(root, gens, vers)
@@ -561,7 +653,7 @@ def bindings(root):
         inside = 0
         consts = set().union(*(model.gconsts_of(s) for s in covered))
         for c in consts:
-            m = re.search(rf'\bconst\s+{c}\s*:\s*usize\s*=\s*\{{(.*?)\n\}};', text, re.S)
+            m = re.search(rf'\bconst\s+{c}\s*:\s*usize\s*=\s*\{{(.*?)\n\s*\}};', text, re.S)
             inside += len(re.findall(r'#\[ver\(', m[1])) if m else 0
         for s in covered:
             if s in model.tagged:
@@ -575,7 +667,8 @@ def bindings(root):
             m = re.search(rf'impl\s+Default\s+for\s+{s}(?:::ver)?\s*\{{(.*?)\n\s*\}}', text, re.S)
             if m:
                 conds = {f: c for f, _, c in model.structs[s][0]}
-                inside += sum(conds.get(f) == c for c, f in re.findall(r'#\[ver\((.*?)\)\]\s*s\.(\w+)\s*=', m[1]))
+                inside += sum(conds.get(f) == c for c, f in
+                              re.findall(r'#\[ver\((.*?)\)\]\s*(?:s\.)?(\w+)(?:\s*=|:\s)', m[1]))
         if inside and inside == len(re.findall(r'#\[ver\(', text)):
             out.append((path, '#[ver('))
     gated = set()

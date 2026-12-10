@@ -111,7 +111,10 @@ that must fail.
   firmware structs (`drivers/gpu/drm/asahi/fw/`) against `gpu-ver-fields.json`:
   the offsets and widths of the loads and stores the macOS side makes to each
   covered object, in every (G, V) combination `rust/macros/versions.rs`
-  instantiates (12.3 21E230, 12.4 21F2081 and 13.5 22G74 restore images). Kext
+  instantiates (12.3 21E230, 12.4 21F2081 and 13.5 22G74 restore images). The
+  init data (`initdata::<Struct>`: HwDataA, HwDataB, Globals, the runtime
+  pointers, the fragment statistics and the root) has both the kext's accesses
+  and the firmware's. Kext
   objects (QueueInfo) come from the kernelcache; the seven microsequence ops
   (`microseq::<Op>`) come from the ARM GPU firmware of the same images (the
   interpreter's loads and stores through the op pointer, per opcode; armfw_g13g,
@@ -128,15 +131,15 @@ that must fail.
   modelled). Every
   access must start a field of that combination's layout, cover whole
   consecutive fields, lie inside an opaque byte array or read the high word of
-  an 8-byte field, unless it is listed (UNMATCHED, with a reason); a load the
+  an 8-byte field, and no `Pad` (the driver leaves those zero), unless it is listed (UNMATCHED, with a reason); a load the
   firmware uses as a base (kind `ptr`) must be 8 bytes at a GPU pointer field
   (or inside an opaque byte array). Every `#[ver]`
   field of a covered struct, and of the structs embedded in it, must be needed by
   the facts (flipping its condition makes an access miss), or it must be listed
   with a reason. A source file whose every `#[ver]` is such a field is bound
   (today: `fw/workqueue.rs`, `fw/microseq.rs`, `fw/vertex.rs`,
-  `fw/fragment.rs`, `fw/compute.rs`, `fw/event.rs`, `fw/channels.rs` and
-  `fw/buffer.rs`), and so is a driver file whose every `#[ver]` gates the code
+  `fw/fragment.rs`, `fw/compute.rs`, `fw/event.rs`, `fw/channels.rs`,
+  `fw/buffer.rs` and `fw/initdata.rs`), and so is a driver file whose every `#[ver]` gates the code
   that fills such a field (`buffer.rs`, `queue/mod.rs`, `workqueue.rs`). A `#[ver]` on an
   assignment `s.<field> = ...` in a covered struct's `impl Default` counts when
   it repeats that field's own condition.
