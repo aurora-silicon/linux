@@ -431,6 +431,24 @@ impl AuroraFile {
         args: &mut uapi::drm_aurora_vm_bind,
         file: &drm::File<Self>,
     ) -> Result<u32> {
+        let trace = crate::shim::trace_vm_bind_enabled();
+        if trace {
+            crate::shim::trace_vm_bind(0, args.num_ops, 0, 0, 0);
+        }
+        let res = Self::vm_bind_inner(dev, args, file, trace);
+        if trace {
+            let err = res.as_ref().err().map_or(0, |e| e.to_errno());
+            crate::shim::trace_vm_bind(9, args.num_ops, 0, 0, err);
+        }
+        res
+    }
+
+    fn vm_bind_inner(
+        dev: &AuroraDrmDevice<drm::Registered>,
+        args: &uapi::drm_aurora_vm_bind,
+        file: &drm::File<Self>,
+        trace: bool,
+    ) -> Result<u32> {
         if args.flags != 0 || args.num_ops == 0 || (args.num_ops as usize) > MAX_VM_BIND_OPS {
             return Err(EINVAL);
         }
@@ -469,6 +487,9 @@ impl AuroraFile {
             for (op, bo) in ops.iter_mut() {
                 *bo = Self::bind_op_bo(file, &vm, op)?;
             }
+            if trace {
+                crate::shim::trace_vm_bind(1, args.num_ops, 0, 0, 0);
+            }
             vm.bind_batch(bound_dev, ops)?;
             return Ok(0);
         }
@@ -483,6 +504,9 @@ impl AuroraFile {
                 unsafe { core::ptr::read_unaligned(raw.as_ptr().cast()) };
             let bo_opt = Self::bind_op_bo(file, &vm, &op)?;
             ops.push((op, bo_opt), GFP_KERNEL)?;
+        }
+        if trace {
+            crate::shim::trace_vm_bind(1, args.num_ops, 0, 0, 0);
         }
         vm.bind_batch(bound_dev, &ops)?;
         Ok(0)

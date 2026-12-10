@@ -1639,6 +1639,7 @@ impl Vm {
         if ops.is_empty() {
             return Ok(());
         }
+        let trace = shim::trace_vm_bind_enabled();
         /* The pages each map op maps: on the stack for a small batch, as most are. */
         const STACK_OPS: usize = 8;
         let mut stack: [Option<gem::BoPages<'_>>; STACK_OPS] = core::array::from_fn(|_| None);
@@ -1685,13 +1686,30 @@ impl Vm {
             (lo.min(op.va), hi.max(op.va + op.size))
         });
         let span = batch_hi - batch_lo;
+        /* `aurora_vm_bind` stages 2-8: the batch's op count and bytes / page size. */
+        let stage = |phase: u8, value: u64, res: Option<&Result>| {
+            if trace {
+                let pages = ops.iter().fold(0u64, |n, (op, _)| {
+                    n.saturating_add(op.size / PAGE_SIZE as u64)
+                });
+                let err = res
+                    .and_then(|r| r.as_ref().err())
+                    .map_or(0, |e| e.to_errno());
+                shim::trace_vm_bind(phase, ops.len() as u32, pages, value, err);
+            }
+        };
+        stage(2, span, None);
 
         let mut dropped: KVVec<ARef<AuroraBo>> = KVVec::new();
         let (res, mut freed_l3) = {
             let mut g = self.inner.lock();
-            let res = self.apply_batch(&mut g, ops, pages, &mut dropped);
+            stage(3, 0, None);
+            g.pt.trace_clean = trace;
+            let res = self.apply_batch(&mut g, ops, pages, &mut dropped, &stage);
+            g.pt.trace_clean = false;
             g.mappings.trim();
             g.pt.reclaim_empty(batch_lo, span);
+            stage(6, 0, None);
             /* The whole span, on every path, under the lock that orders it with the binding:
              * unbound, the tables are walked under no ASID, and binding one invalidates it
              * whole. Emptied tables are reused or freed only after this. */
@@ -1699,11 +1717,13 @@ impl Vm {
             if asid != 0 {
                 self.uat.tlbi_range(asid, batch_lo, span);
             }
+            stage(7, u64::from(asid), None);
             let freed = g.pt.take_freed_pt();
             (res, g.pt.keep_spare(freed))
         };
         self.free_reclaimed_l3(&mut freed_l3);
         drop(dropped);
+        stage(8, 0, Some(&res));
         res
     }
 
@@ -1716,6 +1736,7 @@ impl Vm {
         ops: &[(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>)],
         pages: &[Option<gem::BoPages<'_>>],
         dropped: &mut KVVec<ARef<AuroraBo>>,
+        stage: &dyn Fn(u8, u64, Option<&Result>),
     ) -> Result {
         self.check_user_reachable()?;
         /* Each op inserts at most two mappings: itself and one split remainder. A mapping
@@ -1771,6 +1792,8 @@ impl Vm {
                 _ => g.pt.prepare(op.va, op.size),
             }
         })?;
+        stage(4, 0, None);
+        g.pt.clean_ticks = 0;
 
         /* Stock requires downgrading GPU-cached user leaves to uncached + TLBI before clearing or
          * overwriting them (`unmap_gpuva`, mmu.rs:1112-1160; remap hole, :1020-1045). Runs only
@@ -1864,6 +1887,7 @@ impl Vm {
                 );
             }
         }
+        stage(5, g.pt.clean_ticks, None);
         Ok(())
     }
 

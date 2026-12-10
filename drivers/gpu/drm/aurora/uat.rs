@@ -153,6 +153,10 @@ pub(crate) struct PgTable {
     pub(crate) borrowed_l1: bool,
     pub(crate) l1_is_wb: bool,
     pub(crate) clean_tables: bool,
+    /// While set (`aurora_vm_bind` enabled), counter ticks spent in leaf cleans add up in
+    /// `clean_ticks`.
+    pub(crate) trace_clean: bool,
+    pub(crate) clean_ticks: u64,
     pub(crate) accounted: bool,
     pub(crate) pt_pages: usize,
     l2: KVec<Option<L2Entry>>,
@@ -230,6 +234,8 @@ impl PgTable {
             borrowed_l1: false,
             l1_is_wb: true,
             clean_tables: true,
+            trace_clean: false,
+            clean_ticks: 0,
             accounted,
             pt_pages: 1,
             l2,
@@ -643,7 +649,7 @@ impl PgTable {
             }
             if self.clean_tables {
                 // SAFETY: `[l3 .. l3 + run)` lies within the L3 page.
-                shim::clean_range_nodsb(unsafe { tbl.add(l3).cast::<u8>() }, run * 8);
+                self.clean_leaves(unsafe { tbl.add(l3).cast::<u8>() }, run * 8);
             }
             idx += run;
         }
@@ -659,6 +665,21 @@ impl PgTable {
             // SAFETY: `lo <= hi < PT_ENTRIES`: entries `lo..=hi` lie within the L2 page.
             shim::clean_range_nodsb(unsafe { entry.cpu.add(lo).cast::<u8>() }, (hi - lo + 1) * 8);
         }
+    }
+
+    /// Clean `len` bytes of leaf entries without a barrier, adding the time to `clean_ticks`
+    /// while `trace_clean` is set.
+    #[inline]
+    fn clean_leaves(&mut self, addr: *const u8, len: usize) {
+        if !self.trace_clean {
+            shim::clean_range_nodsb(addr, len);
+            return;
+        }
+        let t0 = shim::timer_counter();
+        shim::clean_range_nodsb(addr, len);
+        self.clean_ticks = self
+            .clean_ticks
+            .wrapping_add(shim::timer_counter().wrapping_sub(t0));
     }
 
     /// `prepare` then `write_user` for page list `pages`.
@@ -793,7 +814,7 @@ impl PgTable {
             }
             if any && self.clean_tables {
                 // SAFETY: `[l3 .. l3 + run)` lies within the L3 page.
-                shim::clean_range_nodsb(unsafe { tbl.add(l3).cast::<u8>() }, run * 8);
+                self.clean_leaves(unsafe { tbl.add(l3).cast::<u8>() }, run * 8);
             }
         }
         rewritten
@@ -859,7 +880,7 @@ impl PgTable {
                 unmapped += u64::from(cleared);
                 if self.clean_tables {
                     // SAFETY: `[l3 .. l3 + run)` lies within the L3 page.
-                    shim::clean_range_nodsb(unsafe { tbl.add(l3).cast::<u8>() }, run * 8);
+                    self.clean_leaves(unsafe { tbl.add(l3).cast::<u8>() }, run * 8);
                 }
             }
         }

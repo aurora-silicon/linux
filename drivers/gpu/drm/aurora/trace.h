@@ -82,6 +82,39 @@ TRACE_EVENT(aurora_irq,
 		  __entry->msg, __entry->counter)
 );
 
+/*
+ * VM_BIND stages, one event per stage boundary of one batch: phase 0 ioctl entry, 1 ops copied
+ * and BOs looked up, 2 ops validated and their pages resolved, 3 VM lock taken, 4 every table
+ * the batch writes into allocated (`PgTable::prepare`), 5 leaf entries written and cleaned
+ * (`value`: counter ticks spent in the leaf cleans, which issue `dc cvac` without a barrier),
+ * 6 mapping list trimmed and emptied tables unlinked, 7 TLB invalidated (`value`: the ASID, 0
+ * if unbound; the invalidation's leading `dsb sy` completes the cleans), 8 lock dropped and
+ * tables and BO references released, 9 ioctl return. `pages` is the batch's bytes / page size.
+ */
+TRACE_EVENT(aurora_vm_bind,
+	TP_PROTO(u8 phase, u32 ops, u64 pages, u64 value, s32 result, u64 counter),
+	TP_ARGS(phase, ops, pages, value, result, counter),
+	TP_STRUCT__entry(
+		__field(u8, phase)
+		__field(u32, ops)
+		__field(u64, pages)
+		__field(u64, value)
+		__field(s32, result)
+		__field(u64, counter)
+	),
+	TP_fast_assign(
+		__entry->phase = phase;
+		__entry->ops = ops;
+		__entry->pages = pages;
+		__entry->value = value;
+		__entry->result = result;
+		__entry->counter = counter;
+	),
+	TP_printk("phase=%u ops=%u pages=%llu value=%llu result=%d counter=%llu",
+		  __entry->phase, __entry->ops, __entry->pages, __entry->value,
+		  __entry->result, __entry->counter)
+);
+
 /* Command retirement: firmware 24 MHz gpu_start/gpu_end + fence context:seqno. */
 TRACE_EVENT(aurora_complete,
 	TP_PROTO(u32 qid, u64 stamp, u64 hw_stamp, u64 gpu_start, u64 gpu_end,

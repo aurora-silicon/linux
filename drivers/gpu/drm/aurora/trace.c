@@ -41,6 +41,18 @@ void aurora_trace_irq(u8 phase, u8 is_sec, u8 ep, u64 msg)
 				 aurora_trace_counter());
 }
 
+bool aurora_trace_vm_bind_enabled(void)
+{
+	return trace_aurora_vm_bind_enabled();
+}
+
+void aurora_trace_vm_bind(u8 phase, u32 ops, u64 pages, u64 value, s32 result)
+{
+	if (trace_aurora_vm_bind_enabled())
+		trace_aurora_vm_bind(phase, ops, pages, value, result,
+				     aurora_trace_counter());
+}
+
 bool aurora_trace_complete_enabled(void)
 {
 	return trace_aurora_complete_enabled();
