@@ -189,6 +189,20 @@ static void dcp_edr_prepare(struct apple_dcp *dcp, struct DCP_FW_NAME(dcp_swap) 
 		return;		/* no EDR, and none to wind down */
 	if (!sdr)
 		return;
+	/*
+	 * After a power off the firmware turns the backlight on with what the
+	 * first presents carry.  A firmware restarted by the host stop that
+	 * gets EDR in them keeps the EDR scale without the boost until the
+	 * next power cycle.  Hold EDR at 1.0 until the firmware reports the
+	 * backlight on (enable_backlight_message_ap_gated), then ramp.
+	 */
+	if (restart && READ_ONCE(dcp->edr_bl_off)) {
+		dcp_swap_set_brightness(swap, sdr);
+		dcp_swap_set_ratio(swap, edr_scale, 2, 1, 1);
+		dcp_swap_set_ratio(swap, edr_headroom, 4, 1, 1);
+		dcp->edr_restart = true;
+		return;
+	}
 	if (dcp->output_edr)
 		target = dcp_edr_target(peak, sdr, dcp->panel.edr_ceiling);
 	if (restart && dcp->output_edr) {
@@ -1775,6 +1789,8 @@ static void iomfbep_cb_enable_backlight_message_ap_gated(struct apple_dcp *dcp,
 							 u8 *enabled)
 {
 #if DCP_FW_DESKTOP_26(DCP_FW_VER)
+	/* The backlight is on: a held EDR ramp starts (dcp_edr_prepare()). */
+	WRITE_ONCE(dcp->edr_bl_off, false);
 	if (dcp_has_panel(dcp) && dcp_backlight_resend(dcp))
 		schedule_work(&dcp->bl_update_wq);
 	return;

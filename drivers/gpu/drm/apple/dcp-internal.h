@@ -1225,11 +1225,13 @@ struct apple_dcp {
 	/*
 	 * EDR headroom the panel was last given, x1000 (0: not in use), the
 	 * SDR white in nits it was given for, and a power off since, after
-	 * which the ramp starts again from 1.0 (see dcp_edr_prepare()).
+	 * which the ramp starts again from 1.0 (see dcp_edr_prepare()), once
+	 * the firmware reports the backlight on again (edr_bl_off cleared).
 	 */
 	u32 edr_hm;
 	u32 edr_sdr;
 	bool edr_restart;
+	bool edr_bl_off;
 	/* Firmware 27: when the headroom last moved, and short of its target. */
 	ktime_t edr_step;
 	bool edr_ramping;
