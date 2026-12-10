@@ -21,7 +21,7 @@ use crate::admission::Ticket;
 use crate::chip::{ChipSpec, DEFAULT_RING_BYTES, MAX_RING_BYTES, MIN_RING_BYTES, PAGE_SIZE};
 use crate::cmd::{
     self, ClassicGeometry, ClassicPassRefs, ClassicRenderRefs, ComputeEncodeParams,
-    SksmComputeArgs, SksmRenderArgs, SKSM_G17P_COMPUTE_BLOCKS, SKSM_G17P_RENDER_BLOCKS,
+    SksmComputeArgs, SksmPolicy, SksmRenderArgs, SKSM_G17P_COMPUTE_BLOCKS, SKSM_G17P_RENDER_BLOCKS,
     SKSM_ITEM_RING_ENTRIES, SKSM_M5_RENDER_POOL_BYTES, SKSM_PB_FIRST_SCENE, SKSM_PB_SCENES,
 };
 use crate::driver::AuroraDrmDevice;
@@ -241,10 +241,6 @@ const SKSM_PB_AUX_BYTES: usize = 0x18000;
 const SKSM_GRAPH_CURSORS_OFF: usize = 0x8000;
 const SKSM_GRAPH_ITEMS_OFF: usize = 0x4000;
 const SKSM_SUPPORT_STAMP_OFF: usize = 0x300;
-
-/// Firmware priority class of every SKSM compute queue. Compute pool plans take the
-/// resident-kick count of this class (stock `M5Policy::plan_compute`).
-const SKSM_COMPUTE_PRIORITY: u8 = 2;
 
 /// Grown M5 compute pools live in the stock canonical arena (`mmu/layout.rs`
 /// `CANONICAL_RANGE`, kept from user binds in every M5 VM by `vm.rs`), above the compute
@@ -1151,6 +1147,11 @@ pub(crate) struct SksmComputeGraph {
     /// The item producer an M5 install was published up to, and the reset generation it was
     /// published in, until firmware consumed it (`Queue::install_m5_compute`).
     m5_install_end: Option<(u32, u64)>,
+    /// The profile the queue record holds (`set_policy`).
+    policy: SksmPolicy,
+    /// G17P: the outer work rings (one bit per priority class) the queue was published on; its
+    /// first work slot on a ring is marked first (stock g17/queue/compute/activation.rs).
+    started: u8,
     /// Whether the next kick names this QID's previous kick as its parent.
     kick_parent: KickParent,
     kill_cookie: u64,
@@ -1620,6 +1621,7 @@ impl SksmComputeGraph {
         vm: &Vm,
         spec: &ChipSpec,
         qid: u32,
+        policy: &SksmPolicy,
         stamp_slot: &Arc<StampSlot>,
     ) -> Result<KBox<Self>> {
         if let Some(mut sc) = fw.take_sksm_comp_graph(qid) {
@@ -1638,6 +1640,7 @@ impl SksmComputeGraph {
                 fw.return_sksm_comp_graph(sc);
                 return Err(e);
             }
+            sc.set_policy(policy);
             stamp_slot.set_base(sc.stamp_base);
             fw.register_slot(
                 qid,
@@ -1649,7 +1652,27 @@ impl SksmComputeGraph {
             );
             return Ok(sc);
         }
-        Self::create(ddev, fw.clone(), vm, spec, qid, stamp_slot)
+        Self::create(ddev, fw.clone(), vm, spec, qid, policy, stamp_slot)
+    }
+
+    /// Give the idle retained queue `policy`, as stock does on reuse (g17/fw/queue.rs:352-378,
+    /// g17/fw/m5/queue.rs:73-96): the record's profile words, then a QueueConfig at the new
+    /// class on G17P, and on M5 an installation at it, which replaces firmware's scheduling
+    /// state of the queue (g17/queue/compute.rs:3940-3946).
+    fn set_policy(&mut self, policy: &SksmPolicy) {
+        if self.policy == *policy {
+            return;
+        }
+        // SAFETY: `graph.cpu` is 48 KiB coherent DMA memory, the record its first 0xc0 bytes.
+        let rec = unsafe { core::slice::from_raw_parts_mut(self.graph.cpu, 0xc0) };
+        cmd::put_sksm_queue_record_policy(rec, self.is_m5, policy);
+        self.graph.clean_range(0, 0xc0);
+        self.policy = *policy;
+        if self.is_m5 {
+            self.m5_installed = false;
+        } else {
+            self.needs_reconfig = true;
+        }
     }
 
     fn create(
@@ -1658,12 +1681,11 @@ impl SksmComputeGraph {
         vm: &Vm,
         spec: &ChipSpec,
         qid: u32,
+        policy: &SksmPolicy,
         stamp_slot: &Arc<StampSlot>,
     ) -> Result<KBox<Self>> {
         let is_m5 = spec.is_m5_family();
         let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
-        let prio: u8 = SKSM_COMPUTE_PRIORITY;
-        let policy: u16 = 2;
         /* Every address and size below comes from the layout `SKSM_COMPUTE_MAPS` is walked with. */
         let lay = SksmComputeLayout::new(is_m5, qid);
         let (kick_gva, kick_bytes) = lay.range(CompObj::KickRing);
@@ -1774,7 +1796,6 @@ impl SksmComputeGraph {
                 gva + SKSM_GRAPH_ITEMS_OFF as u64,
                 work_head_va,
                 scheduler_va,
-                prio,
                 policy,
                 1,
             );
@@ -1826,6 +1847,8 @@ impl SksmComputeGraph {
             wn_next: 0x40,
             m5_installed: false,
             m5_install_end: None,
+            policy: *policy,
+            started: 0,
             kick_parent: KickParent::none(),
             kill_cookie: 0,
             quarantine_rgen: 0,
@@ -2174,6 +2197,15 @@ pub(crate) struct SksmRenderGraph {
     /// The TA and FS item producers an M5 install was published up to, and the reset generation
     /// it was published in, until firmware consumed it (`Queue::install_m5_render`).
     m5_install_end: Option<((u32, u32), u64)>,
+    /// The profile the TA and FS queue records hold (`set_policy`).
+    policy: SksmPolicy,
+    /// The outer work rings (one bit per priority class) the pair was published on; its first
+    /// work slots on a ring are marked first (stock g17/queue/render.rs:1598-1610, 1802). On M5
+    /// an installation or configuration is the first publication on a ring.
+    started: u8,
+    /// The class the pair was registered at (G17P) or its host port configured for (M5); a
+    /// class change registers it again (stock g17/queue/render.rs:391-392, 1686-1689).
+    registered: Option<u8>,
     aux_fb_dirty: [bool; SKSM_RENDER_SLOTS_MAX],
     kill_cookie: u64,
     quarantine_rgen: u64,
@@ -2633,6 +2665,7 @@ impl SksmRenderGraph {
         fw: Arc<Firmware>,
         vm: &Vm,
         spec: &ChipSpec,
+        policy: &SksmPolicy,
         render_stamp_slot: &Arc<StampSlot>,
     ) -> Result<KBox<Self>> {
         let (slot_id, existing) = fw.checkout_sksm_render_slot()?;
@@ -2651,6 +2684,7 @@ impl SksmRenderGraph {
                 fw.return_sksm_render_graph(slot_id, Some(sr));
                 return Err(e);
             }
+            sr.set_policy(policy);
             render_stamp_slot.set_base(sr.stamp_base);
             fw.register_slot(
                 sr.fs_qid,
@@ -2662,7 +2696,15 @@ impl SksmRenderGraph {
             );
             return Ok(sr);
         }
-        match Self::create(ddev, fw.clone(), slot_id, vm, spec, render_stamp_slot) {
+        match Self::create(
+            ddev,
+            fw.clone(),
+            slot_id,
+            vm,
+            spec,
+            policy,
+            render_stamp_slot,
+        ) {
             Ok(sr) => Ok(sr),
             Err(e) => {
                 fw.return_sksm_render_graph(slot_id, None);
@@ -2671,18 +2713,36 @@ impl SksmRenderGraph {
         }
     }
 
+    /// Give the idle retained pair `policy`: both records' profile words, then QueueConfigs at
+    /// the new class, on its ring, and at its next kick a registration (G17P) or host-port
+    /// configuration (M5) at it (`registered`, stock g17/queue/render.rs:1686-1689).
+    fn set_policy(&mut self, policy: &SksmPolicy) {
+        if self.policy == *policy {
+            return;
+        }
+        let stride = if self.is_m5 { 0x80 } else { 0xc0 };
+        for qid in [self.ta_qid, self.fs_qid] {
+            let off = qid as usize * stride;
+            // SAFETY: `queues` is 0x1c000 bytes and every QID's record ends below 0x9000.
+            let rec = unsafe { core::slice::from_raw_parts_mut(self.queues.cpu.add(off), stride) };
+            cmd::put_sksm_queue_record_policy(rec, self.is_m5, policy);
+            self.queues.clean_range(off, stride);
+        }
+        self.policy = *policy;
+        self.needs_reconfig = true;
+    }
+
     fn create(
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         fw: Arc<Firmware>,
         slot_id: u32,
         vm: &Vm,
         spec: &ChipSpec,
+        policy: &SksmPolicy,
         render_stamp_slot: &Arc<StampSlot>,
     ) -> Result<KBox<Self>> {
         let is_m5 = spec.is_m5_family();
         let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
-        let prio: u8 = 2;
-        let policy: u16 = 2;
 
         let (ta_qid, fs_qid) = fw.alloc_render_qid_pair()?;
         let pair_idx = crate::fw::sksm_render_pair_of(ta_qid); /* 0..SKSM_RENDER_GRAPH_SLOTS */
@@ -2826,7 +2886,6 @@ impl SksmRenderGraph {
                     qbase + 0xc000,
                     work_head_va,
                     scheduler_va,
-                    prio,
                     policy,
                     1,
                 );
@@ -2837,7 +2896,6 @@ impl SksmRenderGraph {
                     qbase + 0x10000,
                     work_head_va,
                     scheduler_va,
-                    prio,
                     policy,
                     1,
                 );
@@ -2906,6 +2964,9 @@ impl SksmRenderGraph {
                 wn_next: 0x40,
                 m5_installed: false,
                 m5_install_end: None,
+                policy: *policy,
+                started: 0,
+                registered: None,
                 aux_fb_dirty: [true; SKSM_RENDER_SLOTS_MAX],
                 kill_cookie: 0,
                 quarantine_rgen: 0,
@@ -3234,6 +3295,8 @@ pub(crate) struct Queue {
     event_id: u32,
     pub(crate) usc_exec_base: u64,
     pub(crate) compute_timeout_ms: u32,
+    /// SKSM: the firmware profile of the queue's priority.
+    policy: SksmPolicy,
     pub(crate) ring_bytes: u32,
     pub(crate) ring_mmap_offset: u64,
     pub(crate) progress_mmap_offset: u64,
@@ -3326,9 +3389,11 @@ impl Queue {
         id: u32,
         usc_exec_base: u64,
         compute_timeout_ms: u32,
+        priority: u32,
         usage: &Arc<EngineTime>,
         req_ring_bytes: u32,
     ) -> Result<Arc<Self>> {
+        let policy = SksmPolicy::of(priority, spec.is_m5_family())?;
         let ring_bytes = if req_ring_bytes == 0 {
             DEFAULT_RING_BYTES
         } else {
@@ -3427,6 +3492,7 @@ impl Queue {
                 event_id,
                 usc_exec_base,
                 compute_timeout_ms,
+                policy,
                 ring_bytes,
                 ring_mmap_offset,
                 progress_mmap_offset,
@@ -3562,7 +3628,7 @@ impl Queue {
         rgen: u64,
         wait_ms: u32,
     ) -> Result<bool> {
-        let prio = SKSM_COMPUTE_PRIORITY;
+        let prio = self.policy.prio;
         loop {
             /* An install a recovery has passed since is not waited for: the recovery dropped
              * the queue's unconsumed items, and `needs_reconfig` publishes it again. */
@@ -3624,7 +3690,7 @@ impl Queue {
                     !reconfig,
                     prio,
                     2, /* Compute */
-                    2, /* policy */
+                    self.policy.policy,
                     self.vm.asid,
                     0,
                     u64::MAX,
@@ -3666,7 +3732,7 @@ impl Queue {
     /// M5: install this queue's render pair, or configure it again, as `install_m5_compute` does
     /// for compute: published inside the kick gate, its end recorded, and waited for outside it.
     fn install_m5_render(&self, sr: &mut SksmRenderGraph, rgen: u64, wait_ms: u32) -> Result<bool> {
-        let prio: u8 = 2;
+        let prio = self.policy.prio;
         loop {
             /* As in `install_m5_compute`: not an install from before a recovery. */
             if sr.m5_install_end.is_some_and(|(_, at)| at != rgen) {
@@ -3731,7 +3797,7 @@ impl Queue {
                     !reconfig,
                     prio,
                     0, /* TA */
-                    2, /* policy */
+                    self.policy.policy,
                     self.vm.asid,
                     sr.fl_ctrl.gpu_va,
                     sr.fl_gen,
@@ -3756,7 +3822,7 @@ impl Queue {
                     !reconfig,
                     prio,
                     1, /* FS */
-                    2, /* policy */
+                    self.policy.policy,
                     self.vm.asid,
                     sr.fl_ctrl.gpu_va,
                     sr.fl_gen,
@@ -3777,6 +3843,7 @@ impl Queue {
             sr.append_ta_item(ta_cfg_va);
             sr.append_fs_item(fs_cfg_va);
             sr.publish_item_prods();
+            let ring = 1u8 << prio;
             self.fw.submit_sksm_work_pair_m5(
                 &mut room,
                 sr.fs_qva,
@@ -3785,8 +3852,9 @@ impl Queue {
                 sr.ta_qva,
                 sr.ta_qid,
                 sr.ta_item_prod as u16,
-                !reconfig,
+                sr.started & ring == 0,
             );
+            sr.started |= ring;
             self.fw.published_or_lost(
                 self.fw.ring_sksm_mailbox_doorbell(2, prio),
                 "M5 render install doorbell refused",
@@ -3997,7 +4065,7 @@ impl Queue {
             .as_ref()
             .map(|policy| ring::ComputeResources {
                 policy,
-                priority: SKSM_COMPUTE_PRIORITY,
+                priority: self.policy.prio,
             });
         let is_g15_abi = self.spec.is_classic_g15();
         let mut last_fence: Option<Fence> = None;
@@ -4104,6 +4172,7 @@ impl Queue {
                                 self.fw.clone(),
                                 &self.vm,
                                 self.spec,
+                                &self.policy,
                                 &self.render_stamp_slot,
                             )?);
                             g.sksm_render_claim = Some(claim);
@@ -4332,6 +4401,7 @@ impl Queue {
                                     &self.vm,
                                     self.spec,
                                     self.qid,
+                                    &self.policy,
                                     &self.stamp_slot,
                                 )?);
                             }
@@ -4356,7 +4426,7 @@ impl Queue {
                             sc.wait_slot_consumed(dslot, rslot)?;
                             wn = Some(alloc_sksm_wn(&self.fw, &self.vm, &mut sc.wn_next, wait_ms)?);
                             room = Some(self.fw.reserve_room(
-                                SubmitRing::Sksm(usize::from(SKSM_COMPUTE_PRIORITY) * 3 + 2),
+                                SubmitRing::Sksm(usize::from(self.policy.prio) * 3 + 2),
                                 1,
                             )?);
                         } else {
@@ -4372,14 +4442,16 @@ impl Queue {
                             }
                             sr.wait_rec_consumed((sr.submitted as usize) % SKSM_RENDER_REC_SLOTS)?;
                             wn = Some(alloc_sksm_wn(&self.fw, &self.vm, &mut sr.wn_next, wait_ms)?);
+                            let ring = usize::from(self.policy.prio) * 3;
                             if sr.is_m5 {
-                                room = Some(self.fw.reserve_room(SubmitRing::Sksm(2 * 3 + 2), 2)?);
+                                room = Some(self.fw.reserve_room(SubmitRing::Sksm(ring + 2), 2)?);
                             } else {
-                                room = Some(self.fw.reserve_room(SubmitRing::Sksm(2 * 3 + 1), 1)?);
-                                room2 = Some(self.fw.reserve_room(SubmitRing::Sksm(2 * 3), 1)?);
-                                if sr.submitted == 0 {
-                                    /* G17P registers a pair at its first kick under a core power hold,
-                                     * held from before the kick gate until its outer slots are posted. */
+                                room = Some(self.fw.reserve_room(SubmitRing::Sksm(ring + 1), 1)?);
+                                room2 = Some(self.fw.reserve_room(SubmitRing::Sksm(ring), 1)?);
+                                if sr.registered != Some(self.policy.prio) {
+                                    /* G17P registers a pair at its first kick of a class under a core
+                                     * power hold, held from before the kick gate until its outer slots
+                                     * are posted. */
                                     render_power = Some(self.fw.hold_render_power()?);
                                 }
                             }
@@ -4645,10 +4717,12 @@ impl Queue {
                             let wn_claim = wn.take().ok_or(ENODEV)?;
                             let sk_room = room.as_mut().ok_or(ENODEV)?;
                             let is_m5 = sc.is_m5;
-                            let prio: u8 = SKSM_COMPUTE_PRIORITY;
-                            let policy: u16 = 2;
-                            let qos_class: u8 = if is_m5 { 4 } else { 0x0f };
-                            let qos_share: u32 = 8192;
+                            let SksmPolicy {
+                                prio,
+                                policy,
+                                qos_class,
+                                qos_share,
+                            } = self.policy;
                             let qos_slot = self.qid;
                             let scheduler_va = sc.ctx_state.gpu_va;
 
@@ -4921,13 +4995,16 @@ impl Queue {
                                 sc.publish_item_prod();
                                 sc.rec_item_end[rslot] = Some(sc.item_prod);
                                 sc.desc_item_end[dslot] = Some(sc.item_prod);
+                                /* First on its ring: the queue's first kick of this class. */
+                                let ring = 1u8 << prio;
                                 self.fw.submit_sksm_work_slot(
                                     sk_room,
                                     sc.graph.gpu_va,
                                     self.qid,
                                     sc.item_prod as u16,
-                                    is_first,
+                                    sc.started & ring == 0,
                                 );
+                                sc.started |= ring;
                                 self.fw.published_or_lost(
                                     self.fw.ring_sksm_mailbox_doorbell(2, prio),
                                     "compute doorbell refused",
@@ -5433,9 +5510,12 @@ impl Queue {
                         let wn_claim = wn.take().ok_or(ENODEV)?;
                         let sk_room = room.as_mut().ok_or(ENODEV)?;
                         let is_m5 = sr.is_m5;
-                        let prio: u8 = 2;
-                        let policy: u16 = 2;
-                        let qos_share: u32 = 8192;
+                        let SksmPolicy {
+                            prio,
+                            policy,
+                            qos_class: row_qos_class,
+                            qos_share,
+                        } = self.policy;
                         let qos_slot = sr.ta_qid;
                         let scheduler_va = sr.ctx_state.gpu_va;
                         let pb_va = sr.pb_graph.gpu_va;
@@ -5782,7 +5862,6 @@ impl Queue {
                         sr.records.clean_range_nodsb(rec_off, 0x400);
 
                         let ke_off = ((kick_ts & 0xff) as usize) * 0x200;
-                        let row_qos_class: u8 = if is_m5 { 4 } else { 0x0f };
                         /* Same-pair fragment dependency hazard (M5 / AGX): on M5, whenever render B
                          * depends on render A's fragment output (or overlapping attachments), promote
                          * the wait onto TA (class 2) so TA(B) never overlaps 3D(A) on the same pair.
@@ -5906,7 +5985,7 @@ impl Queue {
                                 qos_share,
                             );
 
-                            if is_first {
+                            if sr.registered != Some(prio) {
                                 /* Under the power hold taken before the kick gate. */
                                 self.fw.sksm_register_render_pair_g17p(
                                     sr.fs_qid,
@@ -5915,6 +5994,7 @@ impl Queue {
                                     sr.ta_kick_gva,
                                     prio,
                                 );
+                                sr.registered = Some(prio);
                             }
 
                             /* Freshly initialize this retired WriteCombined WorkNode (0xc8 B only,
@@ -5952,6 +6032,8 @@ impl Queue {
                             /* Release the power hold before advancing the outer work-ring producers. */
                             drop(render_power.take());
                             if let Some(ta_room) = ta_room {
+                                /* First on their ring: the pair's first kick of this class. */
+                                let ring = 1u8 << prio;
                                 self.fw.submit_sksm_work_pair_g17p(
                                     sk_room,
                                     ta_room,
@@ -5961,8 +6043,9 @@ impl Queue {
                                     sr.ta_qva,
                                     sr.ta_qid,
                                     sr.ta_item_prod as u16,
-                                    is_first,
+                                    sr.started & ring == 0,
                                 );
+                                sr.started |= ring;
                             }
                             self.fw.published_or_lost(
                                 self.fw.ring_sksm_mailbox_doorbell(0, prio),
@@ -6049,7 +6132,9 @@ impl Queue {
                                 qos_share,
                             );
 
-                            let host_only_done = if m5_pair_busy && !is_first {
+                            /* The host port is configured at the pair's first kick of a class. */
+                            let configure = sr.registered != Some(prio);
+                            let host_only_done = if m5_pair_busy && !configure {
                                 // SAFETY: `fs_support.cpu` & `ta_support.cpu` + `SKSM_SUPPORT_STAMP_OFF` are valid cells.
                                 let (fs_sp, ta_sp) = unsafe {
                                     (
@@ -6071,9 +6156,10 @@ impl Queue {
                                     sr.ta_qid,
                                     sr.ta_kick_gva,
                                     prio,
-                                    is_first,
+                                    configure,
                                     false,
                                 );
+                                sr.registered = Some(prio);
                                 false
                             };
                             if host_only_done {

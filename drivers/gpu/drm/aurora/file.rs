@@ -639,11 +639,11 @@ impl AuroraFile {
         args: &mut uapi::drm_aurora_queue_create,
         file: &drm::File<Self>,
     ) -> Result<u32> {
-        /* Every queue runs at one firmware priority: HIGH and REALTIME would be ignored. Refused
-         * before any claim, as stock checks the request first (file.rs:2056-2087), so a process
-         * at its share asking for HIGH sees EINVAL, not ENOSPC. */
+        /* HIGH and REALTIME are refused before any claim, as stock checks the request first
+         * (file.rs:2056-2087), so a process at its share asking for HIGH sees EINVAL, not
+         * ENOSPC. */
         if args.flags != 0
-            || args.priority > uapi::drm_aurora_queue_priority_DRM_AURORA_PRIORITY_NORMAL
+            || args.priority > uapi::drm_aurora_queue_priority_DRM_AURORA_PRIORITY_MEDIUM
         {
             return Err(EINVAL);
         }
@@ -665,6 +665,7 @@ impl AuroraFile {
             queue_id,
             args.usc_exec_base,
             args.compute_timeout_ms,
+            args.priority,
             &file.inner().usage,
             args.ring_bytes,
         )?;

@@ -245,13 +245,13 @@ struct drm_aurora_gem_mmap_offset {
  * ========================================================================= */
 
 /*
- * Every queue runs at one firmware priority: LOW and NORMAL are accepted, HIGH
- * and REALTIME are refused with EINVAL (as stock refuses HIGH on a GPU that
- * does not support it).
+ * Queue priorities. On SKSM a queue's priority is its firmware priority class
+ * (HIGH 1, MEDIUM 2, LOW 3). LOW and MEDIUM are accepted; HIGH and REALTIME are
+ * refused with EINVAL.
  */
 enum drm_aurora_queue_priority {
 	DRM_AURORA_PRIORITY_LOW		= 0,
-	DRM_AURORA_PRIORITY_NORMAL	= 1,
+	DRM_AURORA_PRIORITY_MEDIUM	= 1,
 	DRM_AURORA_PRIORITY_HIGH	= 2,
 	DRM_AURORA_PRIORITY_REALTIME	= 3,
 };

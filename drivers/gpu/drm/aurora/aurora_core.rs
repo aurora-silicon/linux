@@ -1464,6 +1464,58 @@ mod tests {
         assert!(job != dropped && job == job.clone());
     }
 
+    /// Queue priorities map to stock's firmware profiles (hw/t8140.rs:416-434,
+    /// g17/fw/m5/queue.rs:8-48), and a retained record takes another class's words.
+    #[test]
+    fn test_sksm_policy_matches_stock() {
+        use uapi::drm_aurora_queue_priority_DRM_AURORA_PRIORITY_HIGH as HIGH;
+        use uapi::drm_aurora_queue_priority_DRM_AURORA_PRIORITY_LOW as LOW;
+        use uapi::drm_aurora_queue_priority_DRM_AURORA_PRIORITY_MEDIUM as MEDIUM;
+        use uapi::drm_aurora_queue_priority_DRM_AURORA_PRIORITY_REALTIME as REALTIME;
+        let of = |p, m5| {
+            let s = cmd::SksmPolicy::of(p, m5).unwrap();
+            (s.prio, s.policy, s.qos_class, s.qos_share)
+        };
+        assert_eq!(of(HIGH, false), (1, 2, 0x0f, 0x2000));
+        assert_eq!(of(MEDIUM, false), (2, 2, 0x0f, 0x2000));
+        assert_eq!(of(LOW, false), (3, 2, 0x0f, 0x2000));
+        assert_eq!(of(HIGH, true), (1, 0, 20, 8192));
+        assert_eq!(of(MEDIUM, true), (2, 2, 4, 8192));
+        assert_eq!(of(LOW, true), (3, 0, 20, 8192));
+        assert!(cmd::SksmPolicy::of(REALTIME, false).is_err());
+
+        let word = |r: &[u8], o: usize| u32::from_le_bytes([r[o], r[o + 1], r[o + 2], r[o + 3]]);
+        let medium = cmd::SksmPolicy::of(MEDIUM, true).unwrap();
+        let high = cmd::SksmPolicy::of(HIGH, true).unwrap();
+        let mut rec = [0u8; 0x80];
+        cmd::encode_sksm_queue_record(&mut rec, true, 1, 2, 3, 4, &medium, 7);
+        assert_eq!(
+            (word(&rec, 0x28), word(&rec, 0x2c), word(&rec, 0x3c)),
+            (2, 2, 2)
+        );
+        assert_eq!(
+            (&rec[0x30..0x36], word(&rec, 0x34) >> 16),
+            (&[0u8; 6][..], 0xffff)
+        );
+        /* Firmware owns +0x40 once the queue ran; a class change invalidates it. */
+        rec[0x40..0x44].copy_from_slice(&5u32.to_le_bytes());
+        cmd::put_sksm_queue_record_policy(&mut rec, true, &medium);
+        assert_eq!(word(&rec, 0x40), 5);
+        cmd::put_sksm_queue_record_policy(&mut rec, true, &high);
+        assert_eq!(
+            (word(&rec, 0x28), word(&rec, 0x3c), word(&rec, 0x40)),
+            (1, 0, u32::MAX)
+        );
+        assert_eq!(&rec[0x30..0x38], &[0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]);
+        let mut g17p = [0u8; 0xc0];
+        let low = cmd::SksmPolicy::of(LOW, false).unwrap();
+        cmd::encode_sksm_queue_record(&mut g17p, false, 1, 2, 3, 4, &low, 7);
+        assert_eq!(
+            (word(&g17p, 0x28), word(&g17p, 0x40), word(&g17p, 0x48)),
+            (3, 2, 7)
+        );
+    }
+
     /// Each tier takes the render and compute flags stock's does (g16/command.rs:550-592 and
     /// 687-692, g17/command.rs:65-72, 842-849 and 999-1013).
     #[test]

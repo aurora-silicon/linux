@@ -4,6 +4,7 @@
 //! Classic 27.2 (M3/M4) compute and render (TA + Fragment) submissions.
 
 use crate::abi::{put_u16, put_u32, put_u64};
+use kernel::error::{code::EINVAL, Result};
 use kernel::uapi;
 
 const COMPACT_USER_BASE: u64 = 0x10_0000_0000;
@@ -584,6 +585,49 @@ pub(crate) fn encode_sksm_pointer_block(dst: &mut [u8]) {
     put_u32(dst, 0x60, SKSM_ITEM_RING_ENTRIES);
 }
 
+/// Firmware scheduling profile of a SKSM queue (stock g17/fw/queue.rs:26-78 `Policy`): the
+/// priority class every record naming the queue repeats (its queue record, QueueConfig, kick
+/// entry and announce, the outer work ring `prio * 3 + dm`, the doorbell and the render
+/// registration), the policy word of its queue record and QueueConfig, and its QoS class and
+/// share.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SksmPolicy {
+    pub(crate) prio: u8,
+    pub(crate) policy: u16,
+    pub(crate) qos_class: u8,
+    pub(crate) qos_share: u32,
+}
+
+impl SksmPolicy {
+    /// The profile of a queue of UAPI `priority`: class `REALTIME - priority` (HIGH 1, MEDIUM 2,
+    /// LOW 3) as stock's file.rs:2104 passes it, with the policy and QoS of G17P
+    /// (hw/t8140.rs:416-434) or M5 (g17/fw/m5/queue.rs:8-16). REALTIME has no profile.
+    pub(crate) fn of(priority: u32, is_m5: bool) -> Result<Self> {
+        let prio = match priority {
+            uapi::drm_aurora_queue_priority_DRM_AURORA_PRIORITY_LOW => 3,
+            uapi::drm_aurora_queue_priority_DRM_AURORA_PRIORITY_MEDIUM => 2,
+            uapi::drm_aurora_queue_priority_DRM_AURORA_PRIORITY_HIGH => 1,
+            _ => return Err(EINVAL),
+        };
+        Ok(if is_m5 {
+            let (policy, qos_class) = if prio == 2 { (2, 4) } else { (0, 20) };
+            Self {
+                prio,
+                policy,
+                qos_class,
+                qos_share: 8192,
+            }
+        } else {
+            Self {
+                prio,
+                policy: 2,
+                qos_class: 0x0f,
+                qos_share: 0x2000,
+            }
+        })
+    }
+}
+
 /// Initialize a G17P (0xc0 B) or M5 (0x80 B) QueueRecord.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_sksm_queue_record(
@@ -593,8 +637,7 @@ pub(crate) fn encode_sksm_queue_record(
     items_va: u64,
     job_list_va: u64,
     scheduler_va: u64,
-    prio: u8,
-    policy: u16,
+    policy: &SksmPolicy,
     owner_pid: u32,
 ) {
     let len = if is_m5 { 0x80 } else { 0xc0 };
@@ -603,19 +646,44 @@ pub(crate) fn encode_sksm_queue_record(
     put_u64(dst, 0x08, items_va);
     put_u64(dst, 0x10, job_list_va);
     put_u32(dst, 0x24, u32::MAX);
-    put_u32(dst, 0x28, u32::from(prio));
-    put_u32(dst, 0x2c, u32::from(prio));
-    put_u16(dst, 0x36, u16::MAX);
+    put_sksm_queue_record_policy(dst, is_m5, policy);
     if is_m5 {
-        put_u32(dst, 0x3c, u32::from(policy));
         put_u32(dst, 0x40, u32::MAX);
         put_u32(dst, 0x44, owner_pid);
         put_u64(dst, 0x70, scheduler_va);
     } else {
-        put_u32(dst, 0x40, u32::from(policy));
+        put_u16(dst, 0x36, u16::MAX);
         put_u32(dst, 0x44, u32::MAX);
         put_u32(dst, 0x48, owner_pid);
         put_u64(dst, 0x9c, scheduler_va);
+    }
+}
+
+/// The words of a QueueRecord that follow its profile: the priority class (twice) and policy,
+/// and on M5 the scheduling words after them (stock g17/fw/queue.rs:368-378 `set_policy`,
+/// g17/fw/m5/queue.rs:40-96). An idle retained queue taken at another class gets them again,
+/// and on M5 its firmware-owned word at +0x40 is invalidated.
+pub(crate) fn put_sksm_queue_record_policy(dst: &mut [u8], is_m5: bool, policy: &SksmPolicy) {
+    let mut held = [0u8; 4];
+    held.copy_from_slice(&dst[0x28..0x2c]);
+    let class_changed = u32::from_le_bytes(held) != u32::from(policy.prio);
+    put_u32(dst, 0x28, u32::from(policy.prio));
+    put_u32(dst, 0x2c, u32::from(policy.prio));
+    if is_m5 {
+        let (words, sentinel): ([u8; 6], u16) = match (policy.prio, policy.policy) {
+            (1, 0) => ([0, 0, 0, 0, 0xff, 0xff], u16::MAX),
+            (2, 2) => ([0; 6], u16::MAX),
+            _ => ([0; 6], 0),
+        };
+        dst[0x30..0x36].copy_from_slice(&words);
+        put_u16(dst, 0x36, sentinel);
+        put_u32(dst, 0x38, 0);
+        put_u32(dst, 0x3c, u32::from(policy.policy));
+        if class_changed {
+            put_u32(dst, 0x40, u32::MAX);
+        }
+    } else {
+        put_u32(dst, 0x40, u32::from(policy.policy));
     }
 }
 
