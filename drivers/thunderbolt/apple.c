@@ -649,6 +649,9 @@ struct apple_cio {
 	bool link_lost_recheck; /* protected by lock: re-check after a restart */
 	struct notifier_block pm_notifier;
 	struct notifier_block pm_notifier_check;
+	/* T8132: plans the CIO sleep for a suspend-to-idle (apple_cio_s2idle_pm_notify()) */
+	struct notifier_block pm_notifier_s2idle;
+	bool s2idle_asked; /* protected by lock: asked at this sleep's PM_SUSPEND_PREPARE */
 	struct notifier_block reboot_notifier;
 	/*
 	 * T6050: the displays behind this port go at the start of the sleep's entry, before any
@@ -1623,6 +1626,16 @@ struct apple_nhi {
 	int (*cio_phy_usb)(struct device *dev, enum apple_t6050_cio_usb step);
 	ktime_t cio_test_asleep;	/* TEST (sv6t11): the firmware's state word read asleep */
 	bool cio_t6050;
+	/*
+	 * The bound CIO sleep power-cycles the router, and so the tunnels' far ends too: it
+	 * also stands in for a suspend-to-idle with a PCIe tunnel up (see cio_s2idle).
+	 */
+	bool cio_cycles;
+	/*
+	 * This suspend-to-idle takes the CIO sleep: planned at PM_SUSPEND_PREPARE by the port's
+	 * notifier, under acio->lock and this device's lock (apple_nhi_cio_s2idle_plan()).
+	 */
+	bool cio_s2idle;
 	struct device *cio_pcie;
 	u8 cio_pd_suspended;
 	bool cio_prepared, cio_rtk_off, cio_cycled;
@@ -3318,11 +3331,13 @@ static int apple_nhi_prepare(struct device *dev)
 	bool recovery = READ_ONCE(resume_recovery);
 	/*
 	 * Only a sleep that may cost the router its tunnels expects them back:
-	 * one with resume recovery, as before, and the J713's native deep sleep,
-	 * which power-cycles the router.
+	 * one with resume recovery, as before, and the native CIO sleep, which
+	 * power-cycles the router: every deep sleep, and a suspend-to-idle planned
+	 * to take it.
 	 */
 	bool cycles = recovery ||
-		      (anhi->cio_dart && pm_suspend_target_state == PM_SUSPEND_MEM);
+		      (anhi->cio_dart && (pm_suspend_target_state == PM_SUSPEND_MEM ||
+					  READ_ONCE(anhi->cio_s2idle)));
 	bool expected;
 	int ret;
 
@@ -3353,6 +3368,10 @@ static int apple_nhi_prepare(struct device *dev)
 	}
 	ret = apple_nhi_cio_prepare(anhi);
 	if (ret) {
+		/* Planned at PM_SUSPEND_PREPARE for this suspend-to-idle: say why it fails. */
+		if (READ_ONCE(anhi->cio_s2idle))
+			dev_warn(anhi->dev, "suspend-to-idle with a PCIe tunnel up: the port refused its planned CIO sleep: %d\n",
+				 ret);
 		apple_dpin_resume_retries(acio);
 		scoped_guard(mutex, &acio->pcie_tunnel_lock) {
 			acio->pcie_pm_prepared = false;
@@ -5052,6 +5071,50 @@ static int apple_cio_pm_check_notify(struct notifier_block *nb,
 	return ret ? notifier_from_errno(ret) : NOTIFY_DONE;
 }
 
+/*
+ * T8132, at PM_SUSPEND_PREPARE ahead of the USB controllers' notifiers, and at PM_POST_SUSPEND:
+ * the bound NHI plans the CIO sleep for a suspend-to-idle with a PCIe tunnel up, and ends the
+ * plan (apple_nhi_cio_s2idle_plan()). The port registers this, not the NHI: the NHI comes and
+ * goes with the cable under acio->lock, and for an s2idle_teardown inside this chain, where
+ * (un)registering a notifier would wait for the chain itself. The NHI stays while asked: it is
+ * removed under acio->lock or its own device lock, both held here.
+ */
+static int apple_cio_s2idle_pm_notify(struct notifier_block *nb, unsigned long event,
+				      void *unused)
+{
+	struct apple_cio *acio = container_of(nb, struct apple_cio, pm_notifier_s2idle);
+	struct platform_device *pdev;
+	struct apple_nhi *anhi;
+	bool plan;
+
+	/* A deep sleep, or a port powered off for this one, has nothing to plan or end. */
+	switch (event) {
+	case PM_SUSPEND_PREPARE:
+		if (!pm_suspend_no_platform() || apple_cio_sleep_tears_down(acio))
+			return NOTIFY_DONE;
+		plan = true;
+		break;
+	case PM_POST_SUSPEND:
+		if (!READ_ONCE(acio->s2idle_asked))
+			return NOTIFY_DONE;
+		plan = false;
+		break;
+	default:
+		return NOTIFY_DONE;
+	}
+	guard(mutex)(&acio->lock);
+	WRITE_ONCE(acio->s2idle_asked, plan);
+	pdev = READ_ONCE(acio->nhi_pdev);
+	if (!pdev)
+		return NOTIFY_DONE;
+	device_lock(&pdev->dev);
+	anhi = platform_get_drvdata(pdev);
+	if (pdev->dev.driver && anhi)
+		apple_nhi_cio_s2idle_plan(anhi, plan);
+	device_unlock(&pdev->dev);
+	return NOTIFY_DONE;
+}
+
 static int apple_cio_pm_notify(struct notifier_block *nb, unsigned long event,
 			       void *unused)
 {
@@ -5677,6 +5740,12 @@ static int apple_cio_probe(struct platform_device *pdev)
 	acio->pm_notifier_check.notifier_call = apple_cio_pm_check_notify;
 	acio->pm_notifier_check.priority = 120;
 	register_pm_notifier(&acio->pm_notifier_check);
+	/* After the check (same priority), ahead of DWC3's default-priority notifier. */
+	if (acio->hw == &apple_cio_t8132_hw) {
+		acio->pm_notifier_s2idle.notifier_call = apple_cio_s2idle_pm_notify;
+		acio->pm_notifier_s2idle.priority = 120;
+		register_pm_notifier(&acio->pm_notifier_s2idle);
+	}
 	/* Before the notifiers of the default priority, after the port controllers' (30). */
 	acio->pm_notifier_dp.notifier_call = apple_cio_dp_pm_notify;
 	acio->pm_notifier_dp.priority = 20;
@@ -5724,6 +5793,8 @@ static void apple_cio_remove(struct platform_device *pdev)
 
 	apple_pcie_tunnel_unregister_notifier(&acio->pcie_notifier);
 	unregister_pm_notifier(&acio->pm_notifier_dp);
+	if (acio->hw == &apple_cio_t8132_hw)
+		unregister_pm_notifier(&acio->pm_notifier_s2idle);
 	unregister_pm_notifier(&acio->pm_notifier_check);
 	unregister_pm_notifier(&acio->pm_notifier);
 	disable_work_sync(&acio->sleep_dp_undo_work);

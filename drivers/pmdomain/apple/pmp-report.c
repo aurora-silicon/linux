@@ -2785,7 +2785,7 @@ static void apple_pmp_report_shutdown(struct platform_device *pdev)
 }
 
 /*
- * Deep sleep entry on T6030. On macOS 27.2 (J516s, an external display on
+ * Deep sleep entry on T6030 and T8122. On macOS 27.2 (J516s, an external display on
  * DCPEXT0), the CPU clients' DVFS requests are still up when the external DCP
  * powers down for the sleep; macOS ramps them down over the next 0.3 s, then
  * leaves the PMP alone for 0.9 s before its no-demand votes and the commit.
@@ -3070,6 +3070,8 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t8122 = {
 	.name = "T8122",
 	.fallback = "chosen.aurora,t8122-dcp=0 in the boot loader's configuration",
 	.pwrstate = "apple,t8122-pmgr-pwrstate",
+	/* The sleep entry is XNU's, traced on T6030; see apple_pmp_report_prepare(). */
+	.floor_through_sleep_entry = true,
 };
 
 /* The same PTD apertures; its startup belongs to the native PMP supplier. */
@@ -3132,15 +3134,20 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t6041 = {
 
 /*
  * T8132 (M4): the PMP node's ptd-range table names PTD entries 1 (PMP-STATUS),
- * 392 (SOC-DEV-PS-REQ), 400 (SOC-DEV-PS-ACK) and 465 (FAST-DIE-CE, two
- * lanes). Its fast-die-ctrl-ce-map puts the EACC loop on lane 0 and the PACC
- * and ANE loops on lane 1, and the clpc node's ptd-ranges include it. A boot
- * trace of macOS under the hypervisor reads FAST-DIE-CE as one 128-bit access
- * and no PTD word 32 bits wide, so the effort is read as a 64-bit word.
+ * 392 (SOC-DEV-PS-REQ), 400 (SOC-DEV-PS-ACK), 408..431 (SOC-DEV-DVFS) and
+ * 465 (FAST-DIE-CE, two lanes). Reads are 16 bytes per entry from the base
+ * and writes 8 bytes per entry from base + 0x10000. Its fast-die-ctrl-ce-map
+ * puts the EACC loop on lane 0 and the PACC and ANE loops on lane 1, and the
+ * clpc node's ptd-ranges include it. A boot trace of macOS under the hypervisor
+ * reads FAST-DIE-CE as one 128-bit access and no PTD word 32 bits wide, so the
+ * effort is read as a 64-bit word.
  */
 static const struct apple_pmp_report_offsets apple_pmp_offsets_t8132 = {
 	.tgt_read = 0x1880,
 	.tgt_write = 0x10c40,
+	.update = 0x10000,
+	.dvfs_first = 408,
+	.dvfs_count = 24,
 	.actual = 0x1900,
 	.status = 0x10,
 	.fast_die = 0x1d10,

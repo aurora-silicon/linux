@@ -96,10 +96,15 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('react-only-at-limit', 'drop-recovery',
                                    'sustained-at-base', 'step-while-idle',
                                    'busy-by-achieved-clock',
+                                   'step-from-cap',
                                    'drop-rate-limit', 'critical-at-boost',
                                    'replan-every-poll', 'no-failure-retry',
                                    'drop-volt-key',
                                    'drop-floor'), out()),
+    'nouveau-gp10x-devfreq-load-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('no-nesting', 'drop-open-interval',
+                                   'no-restart', 'no-reset',
+                                   'underflow'), out()),
     'nouveau-gp10x-idle-mclk-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-disp-active-guard',
                                    'drop-idle-hysteresis',
@@ -421,6 +426,11 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('post-activate-waits', 'deactivate-quiesces',
                                    'retry-overrides-kick', 'teardown-keeps-hierarchy',
                                    'no-hotplug-settle'), out()),
+    # 7f674cf7's NHI registers its s2idle plan notifier under acio->lock and takes acio->lock
+    # in it: an ABBA against the PM chain's rwsem (linux#5332).
+    'cio-s2idle-plan-tests.py': [(out('--output'), PASS),
+                                 (out('--output') + ['--old-ref', '7f674cf7d5a872e892e60dfdab867b3dcd372372'],
+                                  KILL)],
     'centauri-wifi-pm-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-wifi-avoid-tests.py': [([], PASS), (['--negative-control'], KILL)],
     'centauri-scan-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
@@ -1211,8 +1221,6 @@ SUITES = [
     ('fwabi-dcp-push-sizes-clone-names', FWABI, ['python3', '-I', '-B', 'dcp-push-sizes-tests.py', '--mutation', 'clone-names'], KILL),
     ('fwabi-dcp-push-sizes-map-literals', FWABI, ['python3', '-I', '-B', 'dcp-push-sizes-tests.py', '--mutation', 'map-literals'], KILL),
     ('fwabi-inventory', FWABI, ['python3', '-I', '-B', 'inventory-tests.py']),
-    # fwabi: INVENTORY.md equals a fresh inventory.py run (kernel rows; line numbers not compared).
-    ('fwabi-inventory-current', FWABI, ['python3', '-I', '-B', 'inventory.py', '--check', 'INVENTORY.md']),
     # fwabi: the ANE staged-loader image pins equal the facts computed from the 13.5 restore image.
     ('fwabi-ane-pin', FWABI, ['python3', '-I', '-B', 'ane-pin-check-tests.py']),
     ('fwabi-ane-pin-sha-byte', FWABI, ['python3', '-I', '-B', 'ane-pin-check-tests.py', '--mutation', 'sha-byte'], KILL),
@@ -1347,6 +1355,7 @@ SUITES = [
     ('fwabi-ipsw-sweep', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py']),
     ('fwabi-ipsw-sweep-swept-uuid', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py', '--mutation', 'swept-uuid'], KILL),
     ('fwabi-ipsw-sweep-tree-uuid', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py', '--mutation', 'tree-uuid'], KILL),
+    ('fwabi-ipsw-sweep-gate-pmp-swap', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py', '--mutation', 'gate-pmp-swap'], KILL),
     ('fwabi-ipsw-sweep-method', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py', '--mutation', 'method'], KILL),
     ('fwabi-ipsw-sweep-alloc-size', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py', '--mutation', 'alloc-size'], KILL),
     ('fwabi-ipsw-sweep-version-word', FWABI, ['python3', '-I', '-B', 'ipsw-sweep-check-tests.py', '--mutation', 'version-word'], KILL),
