@@ -4463,6 +4463,21 @@ mod tests {
         assert_eq!(q(true, 16 * 8, GVA), 0);
     }
 
+    /// SKSM: a render whose target the graph's record and TPC objects do not hold is kept for the
+    /// backlog worker, which grows them, as stock grows a render's target buffers at publication
+    /// (g17/runtime/render/prepare.rs:956); a target they hold renders inline. Reuses the rule of
+    /// every allocation a KICK leaves to the worker (`prepare_on_worker`).
+    #[test]
+    fn test_sksm_target_growth_on_worker() {
+        use queue::prepare_on_worker as kept;
+        /* Held: inline, from a KICK or the worker. */
+        assert!(!kept(true, true));
+        assert!(!kept(true, false));
+        /* To grow: a KICK keeps the render; the worker grows. */
+        assert!(kept(false, true));
+        assert!(!kept(false, false));
+    }
+
     /// The backlog worker builds a queue's graphs without holding its lock: a second KICK during
     /// a build takes the lock at once, as stock's submit never waits for its publication worker
     /// (g17/runtime.rs:4838-4896). What was built is put in place under the lock, or handed back

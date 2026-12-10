@@ -6358,7 +6358,21 @@ impl Queue {
                             rend_pair = pair;
                         }
                         let sr: &mut SksmRenderGraph = g.render_graph(rend_pair)?;
-                        if let Err(r) = sr.ensure_targets(ddev, &self.vm, &layout) {
+                        /* A target the graph's record and TPC objects do not hold grows them on
+                         * the backlog worker, as stock grows a render's target buffers in its
+                         * publication (`prepare_render`, g17/runtime/render/prepare.rs:956): the
+                         * KICK keeps the render, and the rest of the KICK, for the worker; a target
+                         * no objects can ever hold is still refused at once (E2BIG). */
+                        let grows = sr.targets.must_grow(&self.fw, &self.vm, &layout);
+                        let ready = !matches!(grows, Ok(true));
+                        if grows.is_ok() && prepare_on_worker(ready, ring_prod.is_some()) {
+                            blocked = Some((ci, tmp_cons, None));
+                            return Err(EAGAIN);
+                        }
+                        /* A target no objects can ever hold is refused here, from the KICK too. */
+                        if let Err(r) =
+                            grows.and_then(|_| sr.ensure_targets(ddev, &self.vm, &layout))
+                        {
                             self.fw.warn_render_target(
                                 r.err,
                                 &cmd.render,

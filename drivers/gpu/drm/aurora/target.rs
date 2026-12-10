@@ -703,6 +703,29 @@ impl SksmTargets {
         }
     }
 
+    /// Whether the objects in use must grow to hold `layout` (`ensure` grows them), without
+    /// allocating: the refusal `ensure` would make when no objects can ever hold it (E2BIG). A
+    /// KICK refuses that at once and leaves the growth itself to the backlog worker.
+    pub(crate) fn must_grow(
+        &self,
+        fw: &Firmware,
+        vm: &Vm,
+        layout: &SksmTargetLayout,
+    ) -> core::result::Result<bool, TargetRefusal> {
+        let is_m5 = self.is_m5;
+        let from = self.va_from();
+        let (arena, avail) = Self::arena(from, fw, vm);
+        let growth =
+            plan_growth(self.stride, &self.geometry, layout, is_m5, arena).map_err(|err| {
+                TargetRefusal {
+                    err,
+                    need: growth_from_default(layout, is_m5).bytes(is_m5),
+                    avail,
+                }
+            })?;
+        Ok(growth != Growth::default())
+    }
+
     /// Make the objects in use hold `layout`, growing whichever does not: a new object is
     /// allocated and mapped in `vm` before it replaces the one in use. A replaced grown object
     /// is kept until the render with target stamp `busy` has finished, or freed now when no
