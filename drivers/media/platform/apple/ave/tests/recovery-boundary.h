@@ -89,12 +89,15 @@ struct ave_dev {
 	struct ave_recovery_history recovery;
 	unsigned int recovery_count;
 	bool inject_wedge, data_dirty;
+	bool boot_unanswered, module_pinned, fw_ever_ran;
+	struct ave_buf ipc, boot_cfg, config_shared, heap, log;
+	u8 fw_log_level;
+	u32 unacked, scalar_next;
 	void *wq, *m2m_dev, *coproc, *mbox;
 	const struct ave_variant *variant;
 	const struct ave_fw_layout *layout;
 	u32 data_crc;
 	struct ave_fw_segment text, data;
-	struct ave_buf ipc, boot_cfg;
 	u64 data_alias;
 	void *dapf;
 	phys_addr_t dapf_phys;
@@ -117,7 +120,9 @@ struct ave_dev {
 	u32 dart_sid[4];
 	u32 dart_sid_mask[4];
 	struct ave_reply expected[AVE_OP_COUNT];
+#ifdef TEST_AVE_DUAL_ENGINE
 	struct ave_complete_pending complete_pending;
+#endif
 	u8 want[AVE_OP_COUNT];
 	int reply_err;
 	struct ave_reply last_reply;
@@ -428,4 +433,46 @@ static phys_addr_t (*test_iova_to_phys)(struct iommu_domain *dom, dma_addr_t iov
 static phys_addr_t iommu_iova_to_phys(struct iommu_domain *dom, dma_addr_t iova)
 {
 	return test_iova_to_phys ? test_iova_to_phys(dom, iova) : 0;
+}
+
+/* ave_fw_boot(): preallocated buffers; nothing past the start may run. */
+typedef u32 __le32;
+#define cpu_to_le32(x) (x)
+#define lower_32_bits(x) ((u32)(x))
+#define upper_32_bits(x) ((u32)((u64)(x) >> 32))
+#define dma_wmb() ((void)0)
+#define dma_rmb() ((void)0)
+#define THIS_MODULE NULL
+#ifndef SZ_64K
+#define SZ_64K 0x10000
+#endif
+static bool try_module_get(void *module)
+{
+	abort();
+}
+
+static int ave_alloc(struct ave_dev *ave, struct ave_buf *buf, size_t size,
+		     unsigned long attrs)
+{
+	return buf->cpu && buf->alloc >= size ? 0 : -ENOMEM;
+}
+
+static int ave_fw_map_extra0(struct ave_dev *ave)
+{
+	return 0;
+}
+
+static int ave_fw_check_mapping(struct ave_dev *ave, const struct ave_fw_segment *seg)
+{
+	return 0;
+}
+
+static int ave_ipc_negotiate(struct ave_dev *ave, u32 hello[4])
+{
+	abort();
+}
+
+static int ave_cmd_config(struct ave_dev *ave)
+{
+	abort();
 }

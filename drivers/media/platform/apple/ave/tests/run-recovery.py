@@ -48,7 +48,11 @@ def main():
     code += '#define PHYS_ADDR_MAX (~(phys_addr_t)0)\n'
     code += '#define READ_ONCE(x) (x)\n'
     code += '#define HZ 1000\n#define time_before(a, b) ((long)((a) - (b)) < 0)\n'
-    code += source((src / 'ave-recovery.h').read_text())
+    recovery = (src / 'ave-recovery.h').read_text()
+    dual_engine = not args.ref or 'struct ave_complete_pending {' in recovery
+    if dual_engine:
+        code += '#define TEST_AVE_DUAL_ENGINE 1\n'
+    code += source(recovery)
     for name in ('AVE_MAX_SLOTS', 'AVE_MAX_REFS', 'AVE_TILE_BUFS',
                  'AVE_ENTROPY_SETS', 'AVE_NEIGHBOUR_SETS', 'AVE_MAX_SESSIONS',
                  'AVE_MCTF_BUFS', 'AVE_MCTF_IN_BUFS', 'AVE_MCTF_OUT_BUFS',
@@ -76,7 +80,7 @@ def main():
                      'ave_fw_range_valid', 'ave_fw_needs_data_alias', 'ave_dapf_admits', 'ave_fw_read_dapf',
                      'ave_fw_filter_admits', 'ave_fw_filter_gap', 'ave_fw_check_filter',
                      'ave_dart_read_own', 'ave_dart_map_table', 'ave_dart_unmap_table',
-                     'ave_dart_check_buf', 'ave_dart_audit'),
+                     'ave_dart_check_buf', 'ave_dart_audit', 'ave_fw_idle', 'ave_fw_boot'),
         'ave-sess.c': ('ave_sess_reply', 'ave_mctf_pool_crc', 'ave_mctf_pool_check', 'ave_mctf_pool_return', 'ave_sess_domain_unsafe', 'ave_sess_free_bufs', 'ave_sess_destroy', 'ave_sess_reap'),
         'ave-v4l2.c': ('ave_return_bufs', 'ave_buf_queue', 'ave_session_index',
                        'ave_session_count', 'ave_session_close', 'ave_session_attach',
@@ -88,6 +92,14 @@ def main():
         'ave-drv.c': ('ave_runtime_resume', 'ave_runtime_suspend', 'ave_suspend', 'ave_resume', 'ave_inject_wedge'),
     }
     code += '#define AVE_IRQ_RECHECK_MS 100\n#define AVE_WATCH_MS 25\n'
+    fw = (src / 'ave-fw.c').read_text()
+    # The pinned quarantine control predates the dual-engine DART helpers.
+    if not dual_engine:
+        for name in ('AVE_DART_PARAMS4', 'AVE_DART_PROTECT', 'AVE_DART_TCR', 'AVE_DART_TTBR'):
+            code += re.search(r'^#define ' + name + r'\b[^\n]+', fw, re.M)[0] + '\n'
+        groups['ave-fw.c'] = tuple(n for n in groups['ave-fw.c'] if n not in
+                                   ('ave_dart_read_own', 'ave_dart_map_table',
+                                    'ave_dart_unmap_table', 'ave_dart_check_buf'))
     has_data_alias_helper = not args.ref or 'ave_fw_needs_data_alias(' in (src / 'ave-fw.c').read_text()
     for filename, names in groups.items():
         text = (src / filename).read_text()

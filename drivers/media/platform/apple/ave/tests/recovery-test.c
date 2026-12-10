@@ -387,6 +387,7 @@ static void failed_start(void)
 	submit_result = -EIO;
 	mutex_lock(&ave.hw_lock);
 	assert(ave_cmd_start(&ctx[0]) == -EIO);
+	assert(!completes && !settles);
 	assert(ctx[0].sess->handed);
 	mutex_unlock(&ave.hw_lock);
 	ave_poll_work(&ctx[0].poll_work.work);
@@ -825,6 +826,7 @@ static void quarantine_no_witness(void)
 	assert(!ave.failed_sessions && !ave.failed_count);
 }
 
+#ifdef TEST_AVE_DUAL_ENGINE
 /*
  * Synthetic T8110 DART register bank tests for ave_dart_audit() and
  * ave_dart_classify(): valid alternate SID, valid single-hop remap,
@@ -1515,11 +1517,44 @@ static void t6031_reply_freshness(void)
 	ctx[1].sess = NULL;
 }
 
+#endif
+
+/* A stream outside the domain refuses the start before any mailbox write. */
+static void dart_audit_before_mailbox(void)
+{
+	static u32 bank[0x1800 / 4];
+	static u8 ipc[SZ_16K], cfg[SZ_16K], log[AVE_LOG_BYTES];
+
+	init();
+	memset(bank, 0, sizeof(bank));
+	ave.ipc = (struct ave_buf){ .cpu = ipc, .alloc = sizeof(ipc) };
+	ave.boot_cfg = (struct ave_buf){ .cpu = cfg, .alloc = sizeof(cfg) };
+	ave.log = (struct ave_buf){ .cpu = log, .alloc = sizeof(log), .size = sizeof(log) };
+	ave.dart_regs[0] = bank;
+	ave.n_darts = 1;
+	bank[AVE_DART_PARAMS4 / 4] = 2;
+	bank[AVE_DART_TCR(0) / 4] = AVE_DART_TCR_TRANSLATE;
+	bank[AVE_DART_TTBR(0) / 4] = 0x80001;
+	bank[AVE_DART_TCR(1) / 4] = AVE_DART_TCR_BYPASS;
+	/* A refused start leaves a state the next attempt accepts. */
+	for (unsigned int attempt = 0; attempt < 2; attempt++) {
+		assert(ave_fw_boot(&ave) == -EPERM);
+		assert(ave_fw_idle(&ave));
+		assert(!ave.fw_ever_ran && !ave.data_dirty);
+	}
+	/* Control: a clean DART goes on to publish the boot words and start. */
+	bank[AVE_DART_TCR(1) / 4] = 0;
+	assert(ave_fw_boot(&ave) == -ETIMEDOUT);
+	assert(mailbox[AVE_MBOX_SCRATCH(0) / 4] == AVE_BOOT_MAGIC);
+	assert(ave.fw_ever_ran && ave.boot_unanswered);
+}
+
 int main(void)
 {
 	cpu_dart_filter();
 	quarantine_churn();
 	quarantine_no_witness();
+	dart_audit_before_mailbox();
 	session_lifetime();
 	unconfirmed_close();
 	unusable_witness();
@@ -1533,14 +1568,16 @@ int main(void)
 	busy_ring_deadline();
 	quiet_ring_deadline();
 	restore_data();
+#ifdef TEST_AVE_DUAL_ENGINE
 	dart_stream_audit();
 	t6031_strict_dart_audit();
 	dual_engine_independent_pm();
 	t6031_reply_freshness();
+	puts("ok: strict T6031 DART audit, dual-engine independent PM, reply freshness");
+#endif
 	puts("ok: recovery ownership, queues, quarantine, reset proof, rate limit, "
 	     "PM rollback, DATA, IPC deadline and interrupt wait, MMAP/dma-buf release ordering, "
 	     "session and MCTF pool lifetime, canary, unconfirmed Close, unusable witness, "
 	     "bounded quarantine beside a running session and without a reset proof");
-	puts("ok: strict T6031 DART audit, dual-engine independent PM, reply freshness");
 	return 0;
 }

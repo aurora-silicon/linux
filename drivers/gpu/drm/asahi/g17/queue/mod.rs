@@ -164,6 +164,8 @@ struct Pending {
     order: Order,
     destinations: Option<Destinations>,
     footprint: Option<Arc<super::hazard::Footprint>>,
+    /// A compute command's claim, taken before its SUBMIT provisions its backing.
+    claim: Option<super::context::ComputeClaim>,
 }
 
 /// Up to [`MAX_COMMANDS_PER_SUBMISSION`] commands. Keeping each entry behind
@@ -309,9 +311,10 @@ impl<B: Backend> Queue<B> {
         };
         self.prune_frontier(index);
         self.prune_frontier(other);
-        if engine == Engine::Compute {
-            let command = entry.command.as_ref().ok_or(EIO)?;
-            self.ensure_compute(command)?;
+        // Taken, and the backing provisioned, before the first command was queued (`submit`).
+        let claim = entry.claim.take();
+        if (engine == Engine::Compute) != claim.is_some() {
+            return Err(EIO);
         }
         // Only convert inputs when no independent host-prefix wait could keep
         // the retained source bookkeeping queued behind an external signal.
@@ -581,6 +584,7 @@ impl<B: Backend> Queue<B> {
             checked_inputs,
             command_inputs,
             producers,
+            claim,
             render_claim,
             charge,
         )?;
@@ -691,6 +695,7 @@ impl<B: Backend> Queue<B> {
                     order,
                     destinations: Some(destinations),
                     footprint,
+                    claim: None,
                 },
                 GFP_KERNEL_ACCOUNT,
             )?;
@@ -833,6 +838,16 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
             } else {
                 None
             };
+            // Every compute command's backing is provisioned before any command is queued, each
+            // under its claim, so nothing given back for it is freed before the command is
+            // dropped. Provisioning can wait interruptibly and be refused (ENOMEM, ENOSPC): with
+            // nothing queued yet, the outputs stay untouched and the ioctl can be called again.
+            for entry in pending.iter_mut() {
+                if let Some(command @ Validated::Compute { .. }) = &entry.command {
+                    entry.claim = Some(super::context::ComputeClaim::new(&self.context));
+                    self.ensure_compute(command)?;
+                }
+            }
             let mut guards = guards.drain_all();
             let mut work_states = KVec::new();
             // Another queue's compute command may wait for this submission's output fence in
@@ -959,9 +974,10 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
             aggregate.mark_source_enqueued();
             Ok(())
         })();
-        // Queued commands need their outputs to carry the submission's fence. A refusal before
-        // the first one was queued leaves them untouched.
-        if !super::fence::untouched_refusal(enqueued != 0, &result) {
+        // Queued commands need their outputs to carry the submission's fence. A refusal, or a
+        // restart (a compute command's provisioning waits interruptibly), before the first one was
+        // queued leaves them untouched.
+        if !super::fence::untouched(enqueued != 0, &result) {
             outputs.install();
             if outputs.published() {
                 let output_fence = outputs.output_fence();
@@ -990,7 +1006,7 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
         }
         let result = super::fence::submit_result(outputs.published(), result);
         outputs.set_result(result);
-        let output_fence = if super::fence::untouched_refusal(outputs.published(), &result) {
+        let output_fence = if super::fence::untouched(outputs.published(), &result) {
             None
         } else {
             outputs.output_fence()
