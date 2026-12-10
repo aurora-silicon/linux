@@ -292,6 +292,15 @@ the restore image:
   no_ps (flag 0x10) clear, split by the block in the top byte of the PS word,
   without the CPU core domains.
 
+T8132 (both lists) and T8122 (its `ps-aon` list) carry no list: the driver
+reads every word the running board's ADT marks in `ps-regs` at the probe, from
+the copy aura keeps in the `/reserved-memory` phram node labelled `adt`. The
+tree iBoot hands over leaves out the blocks a board doesn't have (J773g on
+27.2: 123 of the restore image's 158 `ps` words, 18 of its 20 `ps-aon` words),
+which no SoC-wide list can follow. `ADT_PROFILES` names those profiles: their
+header must carry no such list, and every board of that PMGR in
+`sleep-adt.json` must have a nonempty one.
+
 Regenerate with `sleep-adt-check.py --from-adt --build BUILD DeviceTree.bin...`
 using the im4p payloads (`ipsw extract --dtree`, then `ipsw img4 im4p
 extract`). Start from the pinned release, then add a later build for boards it

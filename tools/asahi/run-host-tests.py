@@ -1125,6 +1125,10 @@ ASAHI_TESTS = {
     # A deep sleep that a driver vetoes before it starts goes to s2idle instead.
     'sleep-deep-veto-tests.py': [([], PASS)]
         + mutations('--mutation', ('core-ignores-veto', 'drivers-ignored', 'acio-silent'), []),
+    # A board whose ADT can't give the power-word lists keeps the driver; only deep sleep goes.
+    'sleep-adt-unread-tests.py': [([], PASS)]
+        + mutations('--mutation', ('unread-fails-probe', 'deep-still-offered', 'unread-silent',
+                                   'empty-list-kept'), []),
     't8132-usb4-policy-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
     'tb-cio-sleep-tests.py': [(out('--output'), PASS)],
     'tb-dock-pm-tests.py': [(out('--output'), PASS)],
@@ -1280,6 +1284,9 @@ SUITES = [
     ('fwabi-sleep-adt-named-board', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'named-board'], KILL),
     ('fwabi-sleep-adt-m3-gpu-word', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'm3-gpu-word'], KILL),
     ('fwabi-sleep-adt-m3-gpu-prefix', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'm3-gpu-prefix'], KILL),
+    ('fwabi-sleep-adt-adt-table', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'adt-table'], KILL),
+    ('fwabi-sleep-adt-adt-flag', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'adt-flag'], KILL),
+    ('fwabi-sleep-adt-adt-empty', FWABI, ['python3', '-I', '-B', 'sleep-adt-check-tests.py', '--mutation', 'adt-empty'], KILL),
     ('fwabi-facts-update', FWABI, ['python3', '-I', '-B', 'facts-update-tests.py']),
     ('fwabi-facts-update-overwrite', FWABI, ['python3', '-I', '-B', 'facts-update-tests.py', '--mutation', 'overwrite'], KILL),
     ('fwabi-facts-update-duplicate', FWABI, ['python3', '-I', '-B', 'facts-update-tests.py', '--mutation', 'duplicate'], KILL),

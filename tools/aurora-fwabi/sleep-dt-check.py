@@ -37,7 +37,6 @@ BINDINGS = [
     ('sleep-t8112.h', 't8112_ps_all', 't8112-pmgr.dtsi', 'pmgr'),
     ('sleep-t8112.h', 't8112_ps_aon_all', 't8112-pmgr.dtsi', 'pmgr_mini'),
     ('sleep-t8122.h', 't8122_ps_all', 't8122-pmgr.dtsi', 'pmgr'),
-    ('sleep-t8122.h', 't8122_ps_aon_all', 't8122-pmgr.dtsi', 'pmgr_mini'),
 ]
 
 # (header under drivers/soc/apple, define prefix, pmgr dtsi, PMGR instance label in it, complete)
