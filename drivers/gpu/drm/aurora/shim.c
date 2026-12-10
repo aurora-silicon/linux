@@ -14,6 +14,7 @@
 #include <linux/dma-fence-unwrap.h>
 #include <linux/dma-mapping.h>
 #include <linux/highmem.h>
+#include <linux/hrtimer.h>
 #include <linux/io.h>
 #include <linux/jiffies.h>
 #include <linux/mm.h>
@@ -93,6 +94,10 @@ void *aurora_shim_delayed_work_alloc(void (*fn)(void *), void *ctx);
 bool aurora_shim_delayed_work_arm(void *dwork_ctx, unsigned int delay_ms);
 void aurora_shim_delayed_work_cancel(void *dwork_ctx);
 void aurora_shim_delayed_work_destroy(void *dwork_ctx);
+void *aurora_shim_hrtimer_alloc(bool (*fn)(void *), void *ctx, u64 period_ns);
+void aurora_shim_hrtimer_arm(void *hrtimer_ctx);
+void aurora_shim_hrtimer_cancel(void *hrtimer_ctx);
+void aurora_shim_hrtimer_destroy(void *hrtimer_ctx);
 void *aurora_shim_gem_vmap(struct drm_gem_object *obj, void **cookie_out);
 void aurora_shim_gem_vunmap(struct drm_gem_object *obj, void *cookie);
 void aurora_shim_clean_range(const void *addr, size_t len);
@@ -806,6 +811,78 @@ void aurora_shim_delayed_work_destroy(void *dwork_ctx)
 		return;
 	cancel_delayed_work_sync(&item->dwork);
 	kfree(item);
+}
+
+/*
+ * A timer that runs @fn(@ctx) in hard-IRQ context @period_ns after it is armed,
+ * and again a period later for as long as @fn returns true.
+ */
+struct aurora_hrtimer_ctx {
+	struct hrtimer timer;
+	bool (*fn)(void *);
+	void *ctx;
+	u64 period_ns;
+};
+
+static enum hrtimer_restart aurora_hrtimer_trampoline(struct hrtimer *timer)
+{
+	struct aurora_hrtimer_ctx *h =
+		container_of(timer, struct aurora_hrtimer_ctx, timer);
+
+	/* Started again from its own callback, the timer stays queued after it returns. */
+	if (h->fn(h->ctx))
+		hrtimer_start(timer, ns_to_ktime(h->period_ns),
+			      HRTIMER_MODE_REL_HARD);
+	return HRTIMER_NORESTART;
+}
+
+void *aurora_shim_hrtimer_alloc(bool (*fn)(void *), void *ctx, u64 period_ns)
+{
+	struct aurora_hrtimer_ctx *h;
+
+	if (!fn)
+		return NULL;
+	h = kzalloc(sizeof(*h), GFP_KERNEL);
+	if (!h)
+		return NULL;
+	hrtimer_setup(&h->timer, aurora_hrtimer_trampoline, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_REL_HARD);
+	h->fn = fn;
+	h->ctx = ctx;
+	h->period_ns = period_ns;
+	return h;
+}
+
+/*
+ * Run the callback a period from now. While the timer is queued this does
+ * nothing, so the earlier expiry stands. Any context.
+ */
+void aurora_shim_hrtimer_arm(void *hrtimer_ctx)
+{
+	struct aurora_hrtimer_ctx *h = hrtimer_ctx;
+
+	if (h && !hrtimer_is_queued(&h->timer))
+		hrtimer_start(&h->timer, ns_to_ktime(h->period_ns),
+			      HRTIMER_MODE_REL_HARD);
+}
+
+/* Dequeue the timer and wait for a running callback; a later arm queues it again. */
+void aurora_shim_hrtimer_cancel(void *hrtimer_ctx)
+{
+	struct aurora_hrtimer_ctx *h = hrtimer_ctx;
+
+	if (h)
+		hrtimer_cancel(&h->timer);
+}
+
+void aurora_shim_hrtimer_destroy(void *hrtimer_ctx)
+{
+	struct aurora_hrtimer_ctx *h = hrtimer_ctx;
+
+	if (!h)
+		return;
+	hrtimer_cancel(&h->timer);
+	kfree(h);
 }
 
 void *aurora_shim_gem_vmap(struct drm_gem_object *obj, void **cookie_out)

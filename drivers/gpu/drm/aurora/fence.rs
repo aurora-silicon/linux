@@ -124,6 +124,20 @@ impl FwTimes {
         }
     }
 
+    /// Whether firmware finished the command of `t` (`words`) by the ticks it wrote: its last
+    /// stage, a render's fragment stage or a G17P compute command's completion record, has a
+    /// start and ends after it. Firmware need not write a render's tiling end. An M5 compute
+    /// command never counts by its record: stock retires one only at its stamp
+    /// (`StampSlot::front_finished`).
+    fn finished(self, t: &[u64; 4]) -> bool {
+        let stage_ok = |s: u64, e: u64| s != 0 && e >= s;
+        match self {
+            Self::None | Self::M5Compute(_) => false,
+            Self::G17pCompute(_) | Self::ClassicCompute(_) => stage_ok(t[0], t[1]),
+            _ => stage_ok(t[2], t[3]),
+        }
+    }
+
     /// `[first stage start, end, fragment start, end]` in timer ticks as firmware left them, a
     /// stage it did not write included. Compute fills only the first stage.
     fn words(self) -> Option<[u64; 4]> {
@@ -737,6 +751,33 @@ impl StampSlot {
         let g = self.inner.lock();
         if g.head != g.tail {
             self.progress_ns.store(now, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether firmware finished the oldest pending command but no retirement has seen it, as
+    /// stock polls (`front_finished`, g17/queue/compute.rs:1340-1360; `render_needs_rescan`,
+    /// g17/runtime/render.rs:1842-1867): a render or G17P compute command by the ticks or
+    /// completion record firmware wrote for it (`FwTimes::finished`); an M5 compute command only
+    /// once `hw_stamp`, the 24-bit hardware stamp (`raw / 0x100`) read after the retirement,
+    /// covers it. Stock retires an M5 compute command only at its stamp (`poll`,
+    /// g17/queue/compute/retirement.rs:176-205). Runs in any context.
+    pub(crate) fn front_finished(&self, hw_stamp: u64) -> bool {
+        let g = self.inner.lock();
+        if g.head == g.tail {
+            return false;
+        }
+        let e = &g.ring[g.tail & STAMP_RING_MASK];
+        if e.failed.is_some() {
+            return false;
+        }
+        match e.fw_times {
+            FwTimes::M5Compute(_) => {
+                let delta = (hw_stamp as u32).wrapping_sub(g.retired_stamp as u32) & 0x00ff_ffff;
+                delta != 0
+                    && delta < 0x0080_0000
+                    && g.retired_stamp.wrapping_add(u64::from(delta)) >= e.stamp_value
+            }
+            t => t.words().is_some_and(|w| t.finished(&w)),
         }
     }
 

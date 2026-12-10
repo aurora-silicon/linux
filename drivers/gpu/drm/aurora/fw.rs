@@ -1093,6 +1093,19 @@ extern "C" fn channel_ack_work_cb(ctx: *mut c_void) {
     fw.reclaim_quarantined_sksm();
 }
 
+/// How long after an event pass the stamps of commands firmware finished are read again while
+/// they lag that event: stock's rescan hrtimer (`RESCAN_POLL_US`, g17/mod.rs:2119-2150).
+const STAMP_RESCAN_NS: u64 = 50_000;
+
+extern "C" fn stamp_rescan_cb(ctx: *mut c_void) -> bool {
+    if ctx.is_null() {
+        return false;
+    }
+    // SAFETY: `ctx` is `&Firmware`, and `Firmware`'s drop cancels and frees this timer first.
+    let fw = unsafe { &*(ctx.cast::<Firmware>()) };
+    fw.rescan_stamps()
+}
+
 extern "C" fn sksm_idle_shrink_work_cb(ctx: *mut c_void) {
     if ctx.is_null() {
         return;
@@ -1562,6 +1575,9 @@ pub(crate) struct Firmware {
     /// Posts channel-error acks the DevCtl ring refused, reaps consumed ones, and reports the
     /// cores after them (`channel_ack_work_cb`).
     channel_ack_work: AtomicU64,
+    /// SKSM: reads the stamps of commands firmware finished again while their stamps lag the
+    /// event that reported them (`rescan_stamps`).
+    stamp_rescan: AtomicU64,
     sksm_pb_token: AtomicU64,
     sksm_pblock_cpu: [AtomicU64; MAX_QIDS as usize],
     /// The QueueRecord firmware runs each SKSM QID from, named by a `ChannelErrorAck`.
@@ -1760,6 +1776,7 @@ impl Firmware {
                 sksm_event_work: AtomicU64::new(0),
                 sksm_shrink_work: AtomicU64::new(0),
                 channel_ack_work: AtomicU64::new(0),
+                stamp_rescan: AtomicU64::new(0),
                 sksm_pb_token: AtomicU64::new(1),
                 sksm_pblock_cpu: [const { AtomicU64::new(0) }; MAX_QIDS as usize],
                 sksm_queue_va: [const { AtomicU64::new(0) }; MAX_QIDS as usize],
@@ -1898,6 +1915,15 @@ impl Firmware {
             }
             fw.channel_ack_work
                 .store(aw as usize as u64, Ordering::Release);
+            let rt = shim::hrtimer_alloc(
+                stamp_rescan_cb,
+                Arc::as_ptr(&fw).cast::<Firmware>() as *mut c_void,
+                STAMP_RESCAN_NS,
+            );
+            if rt.is_null() {
+                return Err(ENOMEM);
+            }
+            fw.stamp_rescan.store(rt as usize as u64, Ordering::Release);
             fw.boot_sksm(topo, opp, asc)?;
         }
 
@@ -2964,6 +2990,7 @@ impl Firmware {
             let mut gpu_ts = shim::timer_counter();
             let mut processed = 0u32;
             let mut published = cons;
+            let mut lagging = false;
 
             /* Firmware may append a record while this pass runs without notifying again: once
              * the consumer is published, read the producer again, until the ring is empty or the
@@ -2989,7 +3016,7 @@ impl Firmware {
                                 let b = bits.trailing_zeros();
                                 bits &= bits - 1;
                                 let ev = (w as u32) * 32 + b;
-                                self.retire_qid_hardirq(ev, gpu_ts);
+                                lagging |= self.retire_qid_hardirq(ev, gpu_ts);
                             }
                         }
                     } else if !self.spec.is_classic() && tag == abi::EVENT_TAG_TVB_GROW {
@@ -3134,6 +3161,9 @@ impl Firmware {
                     break;
                 }
                 gpu_ts = shim::timer_counter();
+            }
+            if lagging && self.is_healthy() {
+                shim::hrtimer_arm(self.stamp_rescan());
             }
         }
 
@@ -3860,17 +3890,64 @@ impl Firmware {
 
     /// Retire `ev`'s slot up to its stamp cell. Runs under `slots`, so `unregister_slot` (and
     /// `finish_slot`) is a barrier: once it returns, no IRQ uses the slot or its stamp cell.
-    fn retire_qid_hardirq(&self, ev: u32, gpu_ts: u64) {
+    /// True when firmware finished the slot's oldest pending command but this retirement did not
+    /// see it (`StampSlot::front_finished`, with the stamp cell read again).
+    fn retire_qid_hardirq(&self, ev: u32, gpu_ts: u64) -> bool {
         if ev >= MAX_QIDS {
-            return;
+            return false;
         }
         let slots = self.slots.lock();
         if let Some(ent) = slots[ev as usize].as_ref() {
+            let stamp = ent.user_stamp_cpu as *mut u8;
             // SAFETY: a registered `user_stamp_cpu` is the pipe's or graph's live stamp cell; it
             // outlives the registration.
-            let hw_stamp = unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) };
+            let hw_stamp = unsafe { Self::read_user_stamp(stamp) };
             ent.slot.retire_hardirq(hw_stamp, gpu_ts);
+            if self.spec.is_classic() {
+                return false;
+            }
+            // SAFETY: as above.
+            let now = unsafe { Self::read_user_stamp(stamp) };
+            return ent.slot.front_finished(now);
         }
+        false
+    }
+
+    /// The stamp rescan (`stamp_rescan_cb`), in hard-IRQ context: retire every SKSM slot whose
+    /// oldest pending command firmware finished, up to its stamp cell. A completion can lag the
+    /// event that reports it, and no other event comes for it: stock reads the stamps again every
+    /// 50 us while a finished command is not retired (`queue_poll`, g17/mod.rs:2119-2150). A
+    /// compute queue polls while its front command's stamp covers it on M5, or its completion
+    /// record is in on G17P (`retirement_polling` and `front_finished`,
+    /// g17/queue/compute.rs:1249-1255, 1340-1360); a render pair while a noted completion is not
+    /// observed (`render_needs_rescan`, g17/runtime/render.rs:1842-1867). True while one still
+    /// lags, to read them again.
+    fn rescan_stamps(&self) -> bool {
+        if !self.is_healthy() {
+            return false;
+        }
+        let _guard = self.event_lock.lock();
+        self.fold_compute_records();
+        let gpu_ts = shim::timer_counter();
+        let slots = self.slots.lock();
+        let mut lagging = false;
+        for ent in slots.iter().flatten() {
+            let stamp = ent.user_stamp_cpu as *mut u8;
+            // SAFETY: as in `retire_qid_hardirq`, under `slots`.
+            let hw_stamp = unsafe { Self::read_user_stamp(stamp) };
+            if !ent.slot.front_finished(hw_stamp) {
+                continue;
+            }
+            ent.slot.retire_hardirq(hw_stamp, gpu_ts);
+            // SAFETY: as above.
+            let now = unsafe { Self::read_user_stamp(stamp) };
+            lagging |= ent.slot.front_finished(now);
+        }
+        lagging
+    }
+
+    fn stamp_rescan(&self) -> *mut shim::HrTimerCtx {
+        self.stamp_rescan.load(Ordering::Acquire) as usize as *mut shim::HrTimerCtx
     }
 
     /// Whether any registered slot still has a submission firmware has not completed.
@@ -6890,6 +6967,8 @@ impl Firmware {
         let ww = self.wedged_work.swap(0, Ordering::AcqRel) as usize as *mut shim::WorkCtx;
         shim::work_disable(ww);
         drop(self.wedge_target.lock().take());
+        /* Not healthy any more: a rescan that runs from here on returns at once. */
+        shim::hrtimer_cancel(self.stamp_rescan());
         self.abort_all_slots(ENODEV);
         self.release_m5_gating_hold();
 
@@ -7104,5 +7183,7 @@ impl PinnedDrop for Firmware {
         shim::delayed_work_destroy(aw as usize as *mut shim::DelayedWorkCtx);
         let pw = self.progress_watchdog.swap(0, Ordering::AcqRel);
         shim::delayed_work_destroy(pw as usize as *mut shim::DelayedWorkCtx);
+        let rt = self.stamp_rescan.swap(0, Ordering::AcqRel);
+        shim::hrtimer_destroy(rt as usize as *mut shim::HrTimerCtx);
     }
 }

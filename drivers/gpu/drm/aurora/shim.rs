@@ -38,6 +38,11 @@ pub(crate) struct DelayedWorkCtx {
 }
 
 #[repr(C)]
+pub(crate) struct HrTimerCtx {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
 pub(crate) struct GemVmapCookie {
     _opaque: [u8; 0],
 }
@@ -106,6 +111,14 @@ extern "C" {
     fn aurora_shim_delayed_work_arm(dwork_ctx: *mut DelayedWorkCtx, delay_ms: c_uint) -> bool;
     fn aurora_shim_delayed_work_cancel(dwork_ctx: *mut DelayedWorkCtx);
     fn aurora_shim_delayed_work_destroy(dwork_ctx: *mut DelayedWorkCtx);
+    fn aurora_shim_hrtimer_alloc(
+        fn_cb: unsafe extern "C" fn(*mut c_void) -> bool,
+        ctx: *mut c_void,
+        period_ns: u64,
+    ) -> *mut HrTimerCtx;
+    fn aurora_shim_hrtimer_arm(hrtimer_ctx: *mut HrTimerCtx);
+    fn aurora_shim_hrtimer_cancel(hrtimer_ctx: *mut HrTimerCtx);
+    fn aurora_shim_hrtimer_destroy(hrtimer_ctx: *mut HrTimerCtx);
     fn aurora_shim_gem_vmap(
         obj: *mut bindings::drm_gem_object,
         cookie_out: *mut *mut GemVmapCookie,
@@ -553,6 +566,46 @@ pub(crate) fn delayed_work_destroy(dwork_ctx: *mut DelayedWorkCtx) {
     if !dwork_ctx.is_null() {
         // SAFETY: `dwork_ctx` was returned by `delayed_work_alloc`.
         unsafe { aurora_shim_delayed_work_destroy(dwork_ctx) };
+    }
+}
+
+/// A timer running `fn_cb(ctx)` in hard-IRQ context `period_ns` after it is armed, and again a
+/// period later while `fn_cb` returns true; null on allocation failure.
+#[inline]
+pub(crate) fn hrtimer_alloc(
+    fn_cb: unsafe extern "C" fn(*mut c_void) -> bool,
+    ctx: *mut c_void,
+    period_ns: u64,
+) -> *mut HrTimerCtx {
+    // SAFETY: caller ensures `ctx` remains valid until `hrtimer_destroy` completes.
+    unsafe { aurora_shim_hrtimer_alloc(fn_cb, ctx, period_ns) }
+}
+
+/// Run the timer's callback a period from now; does nothing while it is queued (the earlier
+/// expiry stands). Any context.
+#[inline]
+pub(crate) fn hrtimer_arm(hrtimer_ctx: *mut HrTimerCtx) {
+    if !hrtimer_ctx.is_null() {
+        // SAFETY: `hrtimer_ctx` was returned by `hrtimer_alloc` and not yet destroyed.
+        unsafe { aurora_shim_hrtimer_arm(hrtimer_ctx) };
+    }
+}
+
+/// Dequeue the timer and wait for a running callback. Sleeps.
+#[inline]
+pub(crate) fn hrtimer_cancel(hrtimer_ctx: *mut HrTimerCtx) {
+    if !hrtimer_ctx.is_null() {
+        // SAFETY: `hrtimer_ctx` was returned by `hrtimer_alloc` and not yet destroyed.
+        unsafe { aurora_shim_hrtimer_cancel(hrtimer_ctx) };
+    }
+}
+
+/// Cancel as `hrtimer_cancel`, then free the timer. Sleeps.
+#[inline]
+pub(crate) fn hrtimer_destroy(hrtimer_ctx: *mut HrTimerCtx) {
+    if !hrtimer_ctx.is_null() {
+        // SAFETY: `hrtimer_ctx` was returned by `hrtimer_alloc`.
+        unsafe { aurora_shim_hrtimer_destroy(hrtimer_ctx) };
     }
 }
 

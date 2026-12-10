@@ -2425,6 +2425,45 @@ mod tests {
         assert_eq!(shim::fence_leaves(&f, &mut leaves[1..]), Some(0));
     }
 
+    /// A compute command lags its event as stock polls for it (`front_finished`,
+    /// g17/queue/compute.rs:1340-1360): on M5 once its stamp covers it, never by its completion
+    /// record alone; on G17P once its record is in.
+    #[test]
+    fn test_compute_front_finished() {
+        let slot = kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(40, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        )
+        .unwrap();
+        let push = |kick: u64, times: fence::FwTimes| {
+            let mut prep = slot.prepare(true).unwrap();
+            let (_, s) = slot.push_full(&mut prep, None, times).unwrap();
+            slot.set_kick(s, kick);
+            s
+        };
+        let m5 = fence::FwTimes::M5Compute([0; 2]);
+        let (s1, s2) = (push(0x101, m5), push(0x102, m5));
+        /* Nothing finished yet. */
+        assert!(!slot.front_finished(0));
+        /* An M5 command does not count by its record. */
+        slot.note_compute_record(0x101, 5, 9);
+        assert!(!slot.front_finished(0));
+        /* Its stamp covers it after the retirement read the cell: it lags. */
+        assert!(slot.front_finished(s1));
+        assert_eq!(slot.retire_hardirq(s1, 1), 1);
+        assert!(!slot.front_finished(s1));
+        assert!(slot.front_finished(s2));
+        assert_eq!(slot.retire_hardirq(s2, 1), 1);
+        assert!(!slot.front_finished(s2));
+        /* A G17P command counts once its record is in. */
+        let s3 = push(0x103, fence::FwTimes::G17pCompute([0; 2]));
+        assert!(!slot.front_finished(s2));
+        slot.note_compute_record(0x103, 30, 40);
+        assert!(slot.front_finished(s2));
+        assert_eq!(slot.retire_hardirq(s3, 1), 1);
+        assert!(!slot.front_finished(s3));
+    }
+
     #[test]
     fn test_fw_wait_timeline_leaves() {
         use kernel::dma_fence::{FenceChain, RawDmaFence};
