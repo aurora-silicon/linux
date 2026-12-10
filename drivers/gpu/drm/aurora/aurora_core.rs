@@ -3305,6 +3305,22 @@ mod tests {
 
     /// Two retired compute kicks of 100 us or more make a channel's work sustained, with stock's
     /// hysteresis (`heavy_run`, `sustained`, g17/pairs.rs:137-156).
+    /// Each render pair of an owner names a cluster of its own, as stock assigns them
+    /// (`render_pairs_get_owner_local_clusters`, g17/pairs.rs:309-322): the M5 Pro's only pair
+    /// keeps cluster 0.
+    #[test]
+    fn test_render_cluster_affinity() {
+        for (board, expected) in [
+            (&chip::M5_J714, [0, 1, 0, 1, 0]),
+            (&chip::M5_J716C, [0, 1, 2, 3, 0]),
+        ] {
+            let got: [u32; 5] =
+                core::array::from_fn(|i| queue::render_cluster_affinity(i, board.clusters));
+            assert_eq!(got, expected);
+        }
+        assert_eq!(queue::render_cluster_affinity(1, 0), 0);
+    }
+
     #[test]
     fn test_compute_heavy_run() {
         use fence::heavy_run;

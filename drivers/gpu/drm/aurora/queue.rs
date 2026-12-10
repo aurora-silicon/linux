@@ -296,6 +296,13 @@ pub(crate) fn compute_channel(
         .map(|(i, _)| i)
 }
 
+/// The cluster an owner's render pair `pair` names in its parameter buffer state on an M5 board of
+/// `clusters` clusters: the pair's index modulo the clusters, as stock sets it when it builds the
+/// pair (`cluster_affinity`, g17/pairs.rs:48-50; g17/runtime/render/prepare.rs:270-275).
+pub(crate) fn render_cluster_affinity(pair: usize, clusters: u32) -> u32 {
+    (pair as u32) % clusters.max(1)
+}
+
 /// Renders of one queue in flight before KICK waits for the oldest, each in its own descriptor,
 /// state and target-record slot: stock's depth for a queue on one render pair
 /// (`render_depth_for`, g17/pairs.rs:55-87), 64 on M5, whose scene table has 0x50 entries
@@ -381,6 +388,9 @@ const _: () = {
 };
 /// SKSM render PB scratch (64 KiB) and discard (32 KiB) BO.
 const SKSM_PB_AUX_BYTES: usize = 0x18000;
+/// Offset of the cluster affinity in a parameter buffer graph's state (stock
+/// `State::cluster_affinity`, g17/fw/buffer.rs:122).
+const SKSM_PB_CLUSTER_AFFINITY_OFF: usize = 0x10;
 const SKSM_GRAPH_CURSORS_OFF: usize = 0x8000;
 const SKSM_GRAPH_ITEMS_OFF: usize = 0x4000;
 const SKSM_SUPPORT_STAMP_OFF: usize = 0x300;
@@ -2564,6 +2574,8 @@ pub(crate) struct SksmRenderGraph {
     /// The class the pair was registered at (G17P) or its host port configured for (M5); a
     /// class change registers it again (stock g17/queue/render.rs:391-392, 1686-1689).
     registered: Option<u8>,
+    /// The cluster the parameter buffer state names (`set_cluster_affinity`).
+    cluster_affinity: u32,
     aux_fb_dirty: [bool; SKSM_RENDER_SLOTS_MAX],
     kill_cookie: u64,
     quarantine_rgen: u64,
@@ -3278,6 +3290,29 @@ impl SksmRenderGraph {
         Ok(())
     }
 
+    /// Name `affinity` as the pair's cluster in its parameter buffer state. Stock builds a pair
+    /// whose affinity changes anew (g17/queue/render.rs:4210-4216); a graph changes owner only
+    /// while idle, so its state is written in place before its first render for the new owner.
+    fn set_cluster_affinity(&mut self, affinity: u32) {
+        if self.cluster_affinity == affinity {
+            return;
+        }
+        // SAFETY: `pb_graph` covers the parameter buffer state, its first 0xc0 bytes.
+        unsafe {
+            core::ptr::write_volatile(
+                self.pb_graph
+                    .cpu
+                    .add(SKSM_PB_CLUSTER_AFFINITY_OFF)
+                    .cast::<u32>(),
+                affinity.to_le(),
+            );
+        }
+        self.pb_graph.clean_range(0, 64);
+        self.cluster_affinity = affinity;
+    }
+
+    /// A render graph for `pair`, the owner-local index of the queue's render pair: a pooled one
+    /// where the pool has one, else a new one.
     fn checkout_or_create(
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         fw: Arc<Firmware>,
@@ -3285,7 +3320,13 @@ impl SksmRenderGraph {
         spec: &ChipSpec,
         policy: &SksmPolicy,
         render_stamp_slot: &Arc<StampSlot>,
+        pair: usize,
     ) -> Result<KBox<Self>> {
+        let affinity = if spec.is_m5_family() {
+            render_cluster_affinity(pair, crate::chip::m5_board().clusters)
+        } else {
+            0
+        };
         let (slot_id, existing) = fw.checkout_sksm_render_slot()?;
         if let Some(mut sr) = existing {
             let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
@@ -3303,6 +3344,7 @@ impl SksmRenderGraph {
                 return Err(e);
             }
             sr.set_policy(policy);
+            sr.set_cluster_affinity(affinity);
             render_stamp_slot.set_base(sr.stamp_base);
             fw.register_slot(
                 sr.fs_qid,
@@ -3323,7 +3365,10 @@ impl SksmRenderGraph {
             policy,
             render_stamp_slot,
         ) {
-            Ok(sr) => Ok(sr),
+            Ok(mut sr) => {
+                sr.set_cluster_affinity(affinity);
+                Ok(sr)
+            }
             Err(e) => {
                 fw.return_sksm_render_graph(slot_id, None);
                 Err(e)
@@ -3586,6 +3631,7 @@ impl SksmRenderGraph {
                 submitted: 0,
                 wn_next: 0x40,
                 obj_pred,
+                cluster_affinity: 0,
                 m5_installed: false,
                 m5_install_end: None,
                 policy: *policy,
@@ -5157,6 +5203,7 @@ impl Queue {
                                 self.spec,
                                 &self.policy,
                                 &self.render_stamp_slot,
+                                0,
                             )?);
                             g.sksm_render_claim = Some(claim);
                         }
