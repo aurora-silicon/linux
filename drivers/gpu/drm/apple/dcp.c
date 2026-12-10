@@ -14331,9 +14331,17 @@ static int dcp_s2r_pm_notify(struct notifier_block *nb, unsigned long action, vo
 {
 	struct apple_dcp *dcp = container_of(nb, struct apple_dcp, s2r_pm_nb);
 
+	/*
+	 * A T6030 27.2 external processor (ext272) is registered here only for the end of a
+	 * dark wake that didn't resume it. Nothing else here is its path.
+	 */
+	if (dcp->ext272) {
+		if (action == PM_POST_SUSPEND)
+			dcp_ext272_dark_finish(dcp);
+		return NOTIFY_DONE;
+	}
 	if (action == PM_POST_SUSPEND) {
 		dcp_s2r_dark_finish(dcp);
-		dcp_ext272_dark_finish(dcp);
 		dcp_v27_dark_replug_owed(dcp);
 		if (dcp_ext_idle_capable(dcp))
 			dcp_ext_idle_kick(dcp);
@@ -14912,14 +14920,17 @@ bool dcp_s2r_firmware_stopped(struct platform_device *pdev)
 #include "dcp-v27-sleep.inc"
 #include "dcp-t6030-ext272.inc"
 
+/*
+ * The display subsystem's resume, before it restores outputs: an ext272 processor kept
+ * stopped through a dark wake that ended without resuming it starts now. Only ext272:
+ * every other processor's dark-wake end stays where it was, in its PM notifier.
+ */
 void dcp_dark_finish(struct platform_device *pdev)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
 
-	if (!dcp)
-		return;
-	dcp_s2r_dark_finish(dcp);
-	dcp_ext272_dark_finish(dcp);
+	if (dcp && dcp->ext272)
+		dcp_ext272_dark_finish(dcp);
 }
 
 /*
