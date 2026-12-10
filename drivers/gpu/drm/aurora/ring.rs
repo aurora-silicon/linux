@@ -53,6 +53,9 @@ pub(crate) const MAX_COMPUTE_PROGRAMS: usize =
     (MAX_PKT_BYTES as usize - HDR_SIZE - COMPUTE_SIZE - SUB_SIZE) / PROGRAM_SIZE;
 const RENDER_PROGRAM_SIZE: usize = core::mem::size_of::<uapi::drm_aurora_render_program>();
 /// Most render programs one packet can carry within [`MAX_PKT_BYTES`].
+/// A render's fragment attachments at most (stock `MAX_ATTACHMENTS`, g17/command.rs:39).
+pub(crate) const MAX_ATTACHMENTS: usize = uapi::DRM_AURORA_MAX_ATTACHMENTS as usize;
+const ATTACHMENT_SIZE: usize = core::mem::size_of::<uapi::drm_aurora_attachment>();
 pub(crate) const MAX_RENDER_PROGRAMS: usize =
     (MAX_PKT_BYTES as usize - HDR_SIZE - RENDER_SIZE - SUB_SIZE) / RENDER_PROGRAM_SIZE;
 const RENDER_PROGRAM_V2_SIZE: usize = core::mem::size_of::<uapi::drm_aurora_render_program_v2>();
@@ -73,6 +76,7 @@ const _: () = {
     assert!(MAX_RENDER_PROGRAMS >= 1 && MAX_RENDER_PROGRAMS <= u16::MAX as usize);
     assert!(RENDER_PROGRAM_V2_SIZE == RENDER_PROGRAM_SIZE + 8);
     assert!(MAX_RENDER_PROGRAMS_V2 >= 1 && MAX_RENDER_PROGRAMS_V2 <= u16::MAX as usize);
+    assert!(ATTACHMENT_SIZE == 24);
 };
 
 /// What a render or compute packet may ask of the chip (stock `g17/command.rs:850-880` and
@@ -91,6 +95,9 @@ pub(crate) struct RenderLimits {
     pub(crate) render_flags: u32,
     /// The compute flags the tier takes.
     pub(crate) compute_flags: u32,
+    /// Render packets take `DRM_AURORA_SUB_ATTACHMENTS` (`DRM_AURORA_FEAT_RENDER_ATTACHMENTS`):
+    /// where a queue runs its renders on two pairs, which the attachments order.
+    pub(crate) attachments: bool,
 }
 
 impl RenderLimits {
@@ -116,6 +123,7 @@ impl RenderLimits {
             classic: spec.is_classic(),
             render_flags,
             compute_flags,
+            attachments: spec.render_pairs() > 1,
         }
     }
 
@@ -183,6 +191,7 @@ impl RenderLimits {
         classic: false,
         render_flags: RENDER_FLAGS | M5_RENDER_FLAGS,
         compute_flags: M5_COMPUTE_FLAGS,
+        attachments: true,
     };
 }
 
@@ -197,6 +206,13 @@ pub(crate) struct PlanResources<'a> {
     /// Render packets may carry a version-2 list instead
     /// (`DRM_AURORA_FEAT_RENDER_RESOURCES_V2`).
     pub(crate) render_v2: bool,
+}
+
+/// A render's `DRM_AURORA_SUB_ATTACHMENTS`: the `[start, end)` ranges its tile stores may write.
+#[derive(Clone, Copy)]
+pub(crate) struct Attachments {
+    pub(crate) ranges: [(u64, u64); MAX_ATTACHMENTS],
+    pub(crate) count: usize,
 }
 
 #[derive(Clone)]
@@ -214,6 +230,8 @@ pub(crate) struct DecodedCmd {
     pub(crate) compute_plan: ComputePlan,
     /// Set with `has_resources` on a render packet: the plan of the listed render programs.
     pub(crate) render_plan: RenderPlan,
+    /// A render's attachments; empty without the sub-block.
+    pub(crate) attachments: Attachments,
 }
 
 impl DecodedCmd {
@@ -267,6 +285,36 @@ fn copy_from_ring(dst: &mut [u8], ring_data: &[u8], ring_mask: u32, offset: u32)
     if dst.len() > first {
         volatile_copy_chunk(&mut dst[first..], ring_data.as_ptr());
     }
+}
+
+/// Decode one render packet's `DRM_AURORA_SUB_ATTACHMENTS` payload, `count` attachments in
+/// `pay_len` bytes at `pay_off`. On M5 a range is only the host's ordering hint, so it need not
+/// be mapped, but it must be a range (stock `Attachments::validate_hint`,
+/// g17/command.rs:143-155), and its pad and flags are zero (`parse_into`, :116-135).
+fn decode_attachments(
+    pkt: &[u8],
+    pay_off: usize,
+    pay_len: usize,
+    count: u16,
+) -> Result<Attachments> {
+    let count = usize::from(count);
+    if count == 0 || count > MAX_ATTACHMENTS || pay_len != count * ATTACHMENT_SIZE {
+        return Err(EINVAL);
+    }
+    let mut out = Attachments {
+        ranges: [(0, 0); MAX_ATTACHMENTS],
+        count,
+    };
+    for (i, range) in out.ranges[..count].iter_mut().enumerate() {
+        let a: uapi::drm_aurora_attachment =
+            read_pod(pkt, pay_off + i * ATTACHMENT_SIZE).ok_or(EINVAL)?;
+        let end = a.pointer.checked_add(a.size).ok_or(EINVAL)?;
+        if a.pad != 0 || a.flags != 0 || a.size == 0 {
+            return Err(EINVAL);
+        }
+        *range = (a.pointer, end);
+    }
+    Ok(out)
 }
 
 /// Validate one compute packet's `DRM_AURORA_SUB_RESOURCES` payload, `count` compute programs
@@ -471,6 +519,17 @@ pub(crate) fn decode_packet(
                 out.render_plan =
                     decode_render_resources_v2(pkt, pay_off, pay_len, sub.count, res)?;
                 out.has_resources = true;
+            }
+            uapi::drm_aurora_sub_type_DRM_AURORA_SUB_ATTACHMENTS => {
+                if u32::from(hdr.type_) != uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER
+                    || !limits.attachments
+                {
+                    return Err(EOPNOTSUPP);
+                }
+                if out.attachments.count != 0 {
+                    return Err(EINVAL);
+                }
+                out.attachments = decode_attachments(pkt, pay_off, pay_len, sub.count)?;
             }
             _ => return Err(EINVAL),
         }

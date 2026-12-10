@@ -736,6 +736,17 @@ impl ChipSpec {
             1
         }
     }
+
+    /// Render pairs one command queue may run its renders on: two on an M5 of four clusters or
+    /// more, one elsewhere, as stock gives each owner (`pairs_for_clusters`, g17/pairs.rs:43-45;
+    /// `RENDER_PAIRS_MAX`, hw/t8140.rs:445).
+    pub(crate) fn render_pairs(&self) -> usize {
+        if self.is_m5_family() && m5_board().clusters >= 4 {
+            2
+        } else {
+            1
+        }
+    }
 }
 
 const TIER_CLASSIC: u32 = uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_CLASSIC;

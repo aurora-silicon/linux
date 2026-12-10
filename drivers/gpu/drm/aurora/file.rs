@@ -325,6 +325,12 @@ impl AuroraFile {
                         uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_TASK_MESH_STORAGE,
                     );
         }
+        /* Where a queue runs its renders on two pairs, ordered by their attachments (stock
+         * takes them on every M5, `DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS`). */
+        if reg.spec.render_pairs() > 1 {
+            args.feat_compat |=
+                u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_RENDER_ATTACHMENTS);
+        }
         /* Where kicks wait in firmware for other queues' compute, which then needs the flush. */
         if reg.spec.firmware_cross_waits() {
             args.feat_compat |= u64::from(

@@ -1526,6 +1526,97 @@ mod tests {
         assert!(ring::decode_packet(&rbuf[..hsz + rsz], &ring::RenderLimits::KUNIT, None).is_err());
     }
 
+    /// A render's `DRM_AURORA_SUB_ATTACHMENTS` is decoded where a queue runs two render pairs and
+    /// refused elsewhere; its ranges are checked as stock checks an M5 render's hints
+    /// (`Attachments::parse_into` and `validate_hint`, g17/command.rs:116-155).
+    #[test]
+    fn test_render_attachments_decode() {
+        let hsz = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
+        let rsz = core::mem::size_of::<uapi::drm_aurora_pkt_render>();
+        let ssz = core::mem::size_of::<uapi::drm_aurora_sub_hdr>();
+        let attachment = |pointer, size| uapi::drm_aurora_attachment {
+            pointer,
+            size,
+            pad: 0,
+            flags: 0,
+        };
+        let decode =
+            |list: &[uapi::drm_aurora_attachment], count: u16, lim: &ring::RenderLimits| {
+                let mut buf = [0u8; 1024];
+                let sub_bytes = ssz + core::mem::size_of_val(list);
+                let hdr = uapi::drm_aurora_pkt_hdr {
+                    type_: uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16,
+                    flags: 0,
+                    size_bytes: (hsz + rsz + sub_bytes) as u32,
+                };
+                let body = uapi::drm_aurora_pkt_render {
+                    width_px: 64,
+                    height_px: 64,
+                    layers: 1,
+                    samples: 1,
+                    sample_size_bytes: 8,
+                    utile_width_px: 32,
+                    utile_height_px: 32,
+                    vdm_ctrl_stream_base: 0x10_1000_0000,
+                    isp_scissor_base: 0x10_1000_1000,
+                    ..Default::default()
+                };
+                let sub = uapi::drm_aurora_sub_hdr {
+                    type_: uapi::drm_aurora_sub_type_DRM_AURORA_SUB_ATTACHMENTS as u16,
+                    count,
+                    size_bytes: sub_bytes as u32,
+                };
+                let mut off = put_pod(&mut buf, 0, &hdr);
+                off = put_pod(&mut buf, off, &body);
+                off = put_pod(&mut buf, off, &sub);
+                for a in list {
+                    off = put_pod(&mut buf, off, a);
+                }
+                ring::decode_packet(&buf[..off], lim, None)
+            };
+        let two_pairs = ring::RenderLimits::KUNIT;
+        let list = [
+            attachment(0x40_0000_0000, 0x10_0000),
+            attachment(0x40_0100_0000, 0x1000),
+        ];
+        let cmd = decode(&list, 2, &two_pairs).unwrap();
+        assert_eq!(
+            &cmd.attachments.ranges[..cmd.attachments.count],
+            &[
+                (0x40_0000_0000, 0x40_0010_0000),
+                (0x40_0100_0000, 0x40_0100_1000)
+            ]
+        );
+        /* A queue on one render pair (the M5 Pro) is not offered the sub-block. */
+        let one_pair = ring::RenderLimits {
+            attachments: false,
+            ..two_pairs
+        };
+        assert_eq!(decode(&list, 2, &one_pair).err(), Some(EOPNOTSUPP));
+        /* The count matches the payload, from 1 to 16. */
+        assert_eq!(decode(&list, 1, &two_pairs).err(), Some(EINVAL));
+        assert_eq!(decode(&[], 0, &two_pairs).err(), Some(EINVAL));
+        let full = [attachment(0x1000, 0x1000); 17];
+        assert!(decode(&full[..16], 16, &two_pairs).is_ok());
+        assert_eq!(decode(&full, 17, &two_pairs).err(), Some(EINVAL));
+        /* Each entry is a range with zero pad and flags. */
+        let bad = [
+            attachment(0x1000, 0),
+            attachment(u64::MAX, 2),
+            uapi::drm_aurora_attachment {
+                pad: 1,
+                ..attachment(0x1000, 0x1000)
+            },
+            uapi::drm_aurora_attachment {
+                flags: 1,
+                ..attachment(0x1000, 0x1000)
+            },
+        ];
+        for a in bad {
+            assert_eq!(decode(&[a], 1, &two_pairs).err(), Some(EINVAL));
+        }
+    }
+
     /// Render packets are checked as stock checks them (g17/command.rs:850-880,
     /// g16/command.rs:1260-1290): utile shape, sample count, tile-buffer size, layers and the
     /// VDM and scissor bases, and on Classic the ZLS and PPP control bits.
