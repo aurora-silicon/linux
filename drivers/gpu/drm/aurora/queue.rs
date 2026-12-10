@@ -358,8 +358,11 @@ const _: () = {
     /* A default pool, stock's eight blocks and the directory, fits its slot on every board. */
     let max = SksmPoolLayout::m5_with_blocks(&crate::chip::M5_J716C, false, 0, DEFAULT_POOL_BLOCKS);
     let pro = SksmPoolLayout::m5_with_blocks(&crate::chip::M5_J714, false, 0, DEFAULT_POOL_BLOCKS);
+    let ultra =
+        SksmPoolLayout::m5_with_blocks(&crate::chip::M5_J775D, false, 0, DEFAULT_POOL_BLOCKS);
     assert!(max.total as u64 <= crate::target::M5_DEFAULT_POOL_SLOT);
     assert!(pro.total as u64 <= crate::target::M5_DEFAULT_POOL_SLOT);
+    assert!(ultra.total as u64 <= crate::target::M5_DEFAULT_POOL_SLOT);
 };
 
 /// Refuse a packet whose M5 render plan's minimum the render graph's pool does not hold, before

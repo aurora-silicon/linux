@@ -904,9 +904,18 @@ fn populate_m5_hwdata(
         0x0000_0000,
         0x0000_0000,
     ];
+    /* The board's controller defaults write their relative power curves, J714's or the
+     * board's own (stock initdata.rs:4448-4461, 4743-4752). */
     for i in 0..16usize {
-        put_u32(hw, 0x19e4 + i * 4, RELATIVE_POWER_MAIN[i]);
-        put_u32(hw, 0x1a64 + i * 4, RELATIVE_POWER_AUX[i]);
+        let (main, aux) = match board.rel_power {
+            Some(curves) => (
+                curves[0].get(i).copied().unwrap_or(0),
+                curves[1].get(i).copied().unwrap_or(0),
+            ),
+            None => (RELATIVE_POWER_MAIN[i], RELATIVE_POWER_AUX[i]),
+        };
+        put_u32(hw, 0x19e4 + i * 4, main);
+        put_u32(hw, 0x1a64 + i * 4, aux);
     }
     for index in 0..16usize {
         put_u32(hw, 0x1ae4 + index * 4, index as u32); /* COMMON26_HW_PERF_INDEX_MAP */

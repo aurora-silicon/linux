@@ -54,8 +54,8 @@ mod tests {
 
     #[test]
     fn test_chip_table_coverage() {
-        /* The families of driver.rs `OF_TABLE`; T6050 has two boards. */
-        assert_eq!(chip::CHIPS.len(), 5);
+        /* The families of driver.rs `OF_TABLE`; T6050 has three boards. */
+        assert_eq!(chip::CHIPS.len(), 6);
         for id in [0x6030, 0x8132, 0x8140, 0x6050] {
             assert!(chip::lookup_by_id(id).is_some());
         }
@@ -63,7 +63,7 @@ mod tests {
         assert_eq!(chip::lookup_by_id(0x6050).unwrap().gpu_variant, 'S' as u32);
 
         /* T6050 boards by ID register (stock hw/t6050.rs `config`): family 0xb, variant 3 (M5
-         * Pro) or 4 (M5 Max) on one die; the M5 Ultra (variant 6, two dies) has no board. */
+         * Pro) or 4 (M5 Max) on one die, variant 6 (M5 Ultra) on two. */
         /* id and counts as a J714s reads them (lean kit probe log). */
         let pro = chip::select_t6050(0x0b03_1100, 0x0011_020a).unwrap();
         assert_eq!(pro.gpu_variant, 'S' as u32);
@@ -71,7 +71,11 @@ mod tests {
         let max = chip::select_t6050(0x0b04_1100, 0x0011_040a).unwrap();
         assert_eq!((max.chip_id, max.gpu_variant), (0x6050, 'C' as u32));
         assert!(core::ptr::eq(max.m5.unwrap(), &chip::M5_J716C));
-        assert!(chip::select_t6050(0x0b06_1100, 0x0002_040a).is_none());
+        let ultra = chip::select_t6050(0x0b06_1100, 0x0002_040a).unwrap();
+        assert_eq!((ultra.chip_id, ultra.gpu_variant), (0x6050, 'D' as u32));
+        assert!(core::ptr::eq(ultra.m5.unwrap(), &chip::M5_J775D));
+        assert!(ultra.m5.unwrap().g17d_forms);
+        assert!(chip::select_t6050(0x0b06_1100, 0x0001_040a).is_none());
         assert!(chip::select_t6050(0x0b04_1100, 0x0002_040a).is_none());
         assert!(chip::select_t6050(0x0a04_1100, 0x0001_040a).is_none());
 
@@ -2044,8 +2048,40 @@ mod tests {
             /* M5 Pro/Max/Ultra (T6050) MCC slot 3 instances are spaced by 32 MiB (0x200_0000) */
             if spec.chip_id == 0x6050 {
                 let s3 = spec.mmio.windows.iter().find(|win| win.slot == 3).unwrap();
-                assert_eq!(s3.stride, 0x200_0000);
+                for i in 1..s3.count() {
+                    assert_eq!(s3.instance(i) - s3.instance(i - 1), 0x200_0000);
+                }
+                let total = u32::from_le_bytes(
+                    hw[0x640 + 3 * entry_sz + 0x10..0x640 + 3 * entry_sz + 0x14]
+                        .try_into()
+                        .unwrap(),
+                );
+                assert_eq!(total, s3.elem_size * s3.count() as u32);
             }
+        }
+        /* The M5 Ultra's windows of both dies (stock g17/fw/m5/initdata.rs:3884-3917): slot 20
+         * twelve cluster windows, the last four off the 2 MiB grid, slot 24 four per die. */
+        let ultra = chip::select_t6050(0x0b06_1100, 0x0002_040a).unwrap();
+        let win = |slot: u8| ultra.mmio.windows.iter().find(|w| w.slot == slot).unwrap();
+        assert_eq!(
+            (win(3).count(), win(20).count(), win(24).count()),
+            (8, 12, 8)
+        );
+        assert_eq!(win(20).instance(8), 0x35a_8000);
+        assert_eq!(win(24).instance(4), 0x40_00ec_0000);
+        assert_eq!((win(13).count(), win(59).count()), (1, 4));
+        hw.fill(0);
+        initdata::populate_mmio_regmap(ultra, ultra.default_sgx_phys, None, &mut hw);
+        for (slot, total) in [
+            (20usize, 12 * 0x40000u32),
+            (24, 8 * 0x10000),
+            (59, 4 * 0x60000),
+        ] {
+            let o = 0x640 + slot * entry_sz;
+            let pa = u64::from_le_bytes(hw[o..o + 8].try_into().unwrap());
+            let sz = u32::from_le_bytes(hw[o + 0x10..o + 0x14].try_into().unwrap());
+            assert_eq!(pa, ultra.default_sgx_phys + win(slot as u8).instance(0));
+            assert_eq!(sz, total);
         }
     }
 
@@ -4845,6 +4881,16 @@ mod tests {
             def_max.backing_bytes().unwrap(),
             0x100_0000 + 0x4000 + 8 * 0x80_0000
         );
+        /* M5 Ultra: 128 MiB of blocks and the ~32 MiB directory over its 16 GiB inventory, as
+         * stock, in its queue's default-pool slot. */
+        let ultra = &chip::M5_J775D;
+        let def_ultra =
+            resources::PoolGeometry::g17s(ultra, resources::DEFAULT_POOL_BLOCKS).unwrap();
+        assert_eq!(
+            def_ultra.backing_bytes().unwrap(),
+            0x3f_f000 * 8 + 0x4000 + 8 * 0x100_0000
+        );
+        assert!(def_ultra.backing_bytes().unwrap() as u64 <= crate::target::M5_DEFAULT_POOL_SLOT);
         /* The probed board's default pool is what a compute graph allocates. */
         let board = chip::m5_board();
         let comp = queue::SksmComputeLayout::new(true, 32);

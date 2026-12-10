@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! Chip specifications for the GPUs the driver probes (M3 Pro, M4, A18 Pro, M5 Pro, M5 Max),
-//! live SGX MMIO topology discovery, DT OPP loading, and lockless GPU clock.
+//! Chip specifications for the GPUs the driver probes (M3 Pro, M4, A18 Pro, M5 Pro, M5 Max,
+//! M5 Ultra), live SGX MMIO topology discovery, DT OPP loading, and lockless GPU clock.
 
 use crate::regs;
 use crate::shim;
@@ -255,6 +255,9 @@ pub(crate) struct M5Board {
     /// Whether the host encodings are the G17D ones measured on the M5 Ultra where they differ
     /// from J714's (stock `Board::g17d_forms`, g17/fw/m5/initdata.rs:3941).
     pub(crate) g17d_forms: bool,
+    /// The main and auxiliary domains' relative power curves (IEEE singles, HW data +0x19e4 and
+    /// +0x1a64) where the board's controller defaults write their own over J714's.
+    pub(crate) rel_power: Option<&'static [[u32; 14]; 2]>,
 }
 
 /// The main-domain state frequencies of every T6050 board, MHz (stock g17/fw/m5/initdata.rs:3643
@@ -344,6 +347,7 @@ pub(crate) static M5_J714: M5Board = M5Board {
     rel_freq: relative_frequency(&M5_STATE_MHZ, 1),
     firmware_cross_waits: true,
     g17d_forms: false,
+    rel_power: None,
 };
 
 /// J716c ADT perf-states / perf-states-sram: four tables (0 == 3, 1 == 2) (stock
@@ -407,14 +411,178 @@ pub(crate) static M5_J716C: M5Board = M5Board {
     rel_freq: relative_frequency(&M5_STATE_MHZ, 1),
     firmware_cross_waits: true,
     g17d_forms: false,
+    rel_power: None,
+};
+
+/// The eight-cluster operand state (stock `g17/fw/compute.rs:243` `OperandState::EIGHT_BY_TEN`).
+const OPERAND_EIGHT_BY_TEN: M5Operand = M5Operand {
+    bank: 0x78000,
+    tail: 0xf4800,
+    size: 0xf8000,
+};
+
+/// J775D ADT sgx perf-states (one table per cluster) and perf-states-sram, mV (stock
+/// `g17/fw/m5/initdata.rs:3722` `J775D_GPU_PERF_STATES`).
+#[rustfmt::skip]
+static J775D_GPU_PERF_STATES: [M5PerfState; 14] = [
+    (0, [125, 125, 125, 125, 125, 125, 125, 125], [775, 775, 775, 775, 775, 775, 775, 775]),
+    (338, [615, 615, 615, 615, 615, 610, 610, 615], [775, 775, 775, 775, 775, 775, 775, 775]),
+    (486, [670, 655, 655, 670, 650, 665, 665, 650], [775, 775, 775, 775, 775, 775, 775, 775]),
+    (636, [695, 690, 690, 695, 690, 690, 690, 690], [775, 775, 775, 775, 775, 775, 775, 775]),
+    (796, [760, 745, 745, 760, 745, 740, 740, 745], [775, 775, 775, 775, 775, 775, 775, 775]),
+    (888, [770, 755, 755, 770, 750, 750, 750, 750], [775, 775, 775, 775, 775, 775, 775, 775]),
+    (988, [795, 780, 780, 795, 775, 775, 775, 775], [795, 780, 780, 795, 775, 775, 775, 775]),
+    (1084, [805, 805, 805, 805, 815, 800, 800, 815], [805, 805, 805, 805, 815, 800, 800, 815]),
+    (1182, [815, 810, 810, 815, 825, 820, 820, 825], [815, 810, 810, 815, 825, 820, 820, 825]),
+    (1278, [860, 845, 845, 860, 870, 855, 855, 870], [860, 845, 845, 860, 870, 855, 855, 870]),
+    (1374, [885, 885, 885, 885, 895, 895, 895, 895], [885, 885, 885, 885, 895, 895, 895, 895]),
+    (1470, [930, 930, 930, 930, 940, 935, 935, 940], [930, 930, 930, 930, 940, 935, 935, 940]),
+    (1578, [1020, 1005, 1005, 1020, 1030, 1015, 1015, 1030],
+        [1020, 1005, 1005, 1020, 1030, 1015, 1015, 1030]),
+    (1620, [1045, 1040, 1040, 1045, 1065, 1050, 1050, 1065],
+        [1045, 1040, 1040, 1045, 1065, 1050, 1050, 1065]),
+];
+
+/// The relative power curves of the M5 Ultra's power model, main then auxiliary domain (stock
+/// `encode_m5_policy_controller_defaults_j775d`, initdata.rs:4743-4752).
+#[rustfmt::skip]
+static J775D_RELATIVE_POWER: [[u32; 14]; 2] = [
+    [
+        0x0000_0000, 0x4107_2435, 0x414b_7ecd, 0x4187_dfa6, 0x41be_759c, 0x41d6_f4a2, 0x41ff_340b,
+        0x4215_4139, 0x4226_cc22, 0x4247_2db8, 0x426b_3fa4, 0x428b_aed3, 0x42b6_c65b, 0x42c8_0000,
+    ],
+    [
+        0x0000_0000, 0x4106_2d7e, 0x4154_96b9, 0x4189_3d11, 0x41ba_e22e, 0x41d5_33ed, 0x4202_7bcd,
+        0x421c_12dd, 0x4230_6915, 0x4250_6a36, 0x427d_e40c, 0x4294_0cc0, 0x42bd_bd8e, 0x42c8_0000,
+    ],
+];
+
+/// The state the M5 Ultra's performance controllers run the GPU from (stock initdata.rs:3040
+/// `J775D_PERF_FLOOR`).
+const J775D_PERF_FLOOR: usize = 3;
+
+/// M5 Ultra: two dies of four clusters of ten cores, G17D (stock `g17/fw/m5/initdata.rs:3043`
+/// `J775D`, `hw/t6050.rs:321` `CONFIG_ULTRA`).
+pub(crate) static M5_J775D: M5Board = M5Board {
+    board: "J775D",
+    id_variant: 6,
+    num_dies: 2,
+    clusters: 8,
+    gpu_cores: 80,
+    /* Firmware revision 2 for raw revision 0x11. */
+    core_revision: (0x1a, 2),
+    perf_tables: 8,
+    perf_states: Some(&J775D_GPU_PERF_STATES),
+    min_parameter_buffer: 0x0050_0000,
+    /* 16 MiB render blocks in a 16 GiB inventory. */
+    render_pool: (0x100_0000, 1 << 34),
+    idle_standby_us: 3500,
+    /* The ADT GPU node's active-mcc-bit-vector: eight memory cache controllers. */
+    mcc_mask: Some(0xff),
+    topology_words: None,
+    operand: OPERAND_EIGHT_BY_TEN,
+    /* `uat_quirks: page_tlbi: true` (hw/t6050.rs:342-351). */
+    page_tlbi: true,
+    max_power_f32: 0x48a8_95c0,
+    /* `encode_m5_policy_controller_defaults_j775d` (initdata.rs:4741-4805) over the J714
+     * defaults: the power model's synthetic leakage (1350.0 per cluster's cores and per die's
+     * auxiliary domain, 51.0 per cluster's SRAM), the two controllers' gains (0.08, 0.005 and
+     * 0.01, 0.28) and utilization thresholds 75 and 95, the P3 floor (300) in the three floor
+     * words, the last byte-packed in the boost block at 0xbf9 with the boost idle share 20 at
+     * 0xbfd (as aligned words: J714's 0x6400 and 0xa00 there become 0x1_2c00 and 0x1400), both
+     * dies' AON temperature records with their found masks, and the temperature-sensor channel
+     * masks of both dies. The maximum power, 345262 mW (0x48a8_95c0), is the spec's. */
+    controller_words: &[
+        (0x121b0, 0x44a8_c000),
+        (0x121b4, 0x44a8_c000),
+        (0x121b8, 0x44a8_c000),
+        (0x121bc, 0x44a8_c000),
+        (0x121c0, 0x44a8_c000),
+        (0x121c4, 0x44a8_c000),
+        (0x121c8, 0x44a8_c000),
+        (0x121cc, 0x44a8_c000),
+        (0x12230, 0x424c_0000),
+        (0x12234, 0x424c_0000),
+        (0x12238, 0x424c_0000),
+        (0x1223c, 0x424c_0000),
+        (0x12240, 0x424c_0000),
+        (0x12244, 0x424c_0000),
+        (0x12248, 0x424c_0000),
+        (0x1224c, 0x424c_0000),
+        (0x12280, 0x44a8_c000),
+        (0x12284, 0x44a8_c000),
+        (0x0aa0, 0x3da3_d70b),
+        (0x0ab0, 0x3ba3_d70a),
+        (0x45b4, 0x3c23_d70b),
+        (0x45c4, 0x3e8f_5c29),
+        (0x0b44, 75),
+        (0x0b48, 95),
+        (0x0b94, 300),
+        (0x0bd4, 300),
+        (0x0bf8, 0x0001_2c00),
+        (0x0bfc, 0x0000_1400),
+        (0x11a24, 0x6730_5452),
+        (0x11a28, 0x6731_5452),
+        (0x11a2c, 0x6732_5452),
+        (0x11a30, 0x6733_5452),
+        (0x11a64, 0xf),
+        (0x11a6c, 0x7230_5452),
+        (0x11a70, 0x7231_5452),
+        (0x11a74, 0x3),
+        (0x2324, 0),
+        (0x2328, 0x6fcc_3fcc),
+        (0x232c, 0x6fcc_3fcc),
+        (0x2330, 0x6fcc_3fcc),
+        (0x2334, 0x6fcc_3fcc),
+        (0x2338, 0x6fcc_3fcc),
+        (0x233c, 0x6fcc_3fcc),
+        (0x2340, 0x6fcc_3fcc),
+        (0x2344, 0x6fcc_3fcc),
+        (0x2348, 0),
+        (0x2cfc, 0x0303_0303),
+        (0x2d00, 0),
+        (0x2d04, 0),
+        (0x2d08, 0),
+        (0x2d0c, 0),
+        (0x2d10, 0),
+        (0x2d14, 0),
+        (0x2d18, 0),
+        (0x2d1c, 0),
+        (0x2d20, 0),
+        (0x4ba4, 0x0303_0303),
+        (0x4ba8, 0x6fcc_3fcc),
+        (0x4bac, 0x6fcc_3fcc),
+        (0x4bb0, 0x6fcc_3fcc),
+        (0x4bb4, 0x6fcc_3fcc),
+        (0x4bb8, 0x6fcc_3fcc),
+        (0x4bbc, 0x6fcc_3fcc),
+        (0x4bc0, 0x6fcc_3fcc),
+        (0x4bc4, 0x6fcc_3fcc),
+        (0x4bc8, 0),
+    ],
+    /* `relative_frequency(&J775D_GPU_PERF_STATES, J775D_PERF_FLOOR)` (initdata.rs:3056). */
+    rel_freq: relative_frequency(&M5_STATE_MHZ, J775D_PERF_FLOOR),
+    /* Stock leaves the M5 Ultra's cross-queue waits on the host (`Board::firmware_cross_waits`
+     * is false for J775D, g17/fw/m5/initdata.rs:3970-3982). */
+    firmware_cross_waits: false,
+    g17d_forms: true,
+    rel_power: Some(&J775D_RELATIVE_POWER),
 };
 
 const _: () = {
     let mut i = 0;
     while i < 14 {
         assert!(J716C_GPU_PERF_STATES[i].0 == M5_STATE_MHZ[i]);
+        assert!(J775D_GPU_PERF_STATES[i].0 == M5_STATE_MHZ[i]);
         i += 1;
     }
+    /* The M5 Ultra's curve is based at P3 (stock initdata.rs:4778-4780, 3056). */
+    assert!(M5_J775D.rel_freq[3] == 0 && M5_J775D.rel_freq[4] != 0);
+    assert!(M5_J775D.rel_freq[13] == 0x42c8_0000);
+    assert!(M5_J775D.operand.bank == M5_J775D.gpu_cores as u64 * 0x1800);
+    assert!(M5_J775D.min_parameter_buffer == (32 + 16 * M5_J775D.clusters) << 15);
+    /* 16 MiB blocks over 16 GiB, capped by the ring addressing: a 0x3ff000-entry directory. */
+    assert!(M5_J775D.block_bytes() == 0x100_0000 && M5_J775D.dir_entries() == 0x3f_f000);
     /* 100.0 at the top state, 0 at and below the floor. */
     assert!(M5_J714.rel_freq[13] == 0x42c8_0000 && M5_J714.rel_freq[1] == 0);
     assert!(M5_J714.rel_freq[14] == 0 && M5_J714.rel_freq[2] != 0);
@@ -430,10 +598,11 @@ const _: () = {
     assert!(M5_J716C.block_bytes() == 0x80_0000 && M5_J716C.dir_entries() == 0x20_0000);
     /* Both take other queues' waits in firmware (stock initdata.rs:3970-3982). */
     assert!(M5_J714.firmware_cross_waits && M5_J716C.firmware_cross_waits);
+    assert!(!M5_J775D.firmware_cross_waits);
 };
 
 /// The boards of `CHIPS`' M5 specs, in the order [`select_m5_board`] indexes them.
-static M5_BOARDS: [&M5Board; 2] = [&M5_J714, &M5_J716C];
+static M5_BOARDS: [&M5Board; 3] = [&M5_J714, &M5_J716C, &M5_J775D];
 /// Index into `M5_BOARDS` of the probed GPU's board (stock `pool::select_render_pool` keeps the
 /// probed board's pool geometry the same way). The J714 until a probe selects another.
 static M5_BOARD: AtomicUsize = AtomicUsize::new(0);
@@ -700,11 +869,94 @@ static MMIO_PROFILE_G17C: MmioProfile = MmioProfile {
     empty_rw_mask: 0,
 };
 
+/// A window whose instances sit at `insts` (SGX offsets where `sgx_rel`).
+const fn wi(
+    slot: u8,
+    rw: bool,
+    sgx_rel: bool,
+    insts: &'static [u64],
+    elem_size: u32,
+    tag: u32,
+) -> MmioWin {
+    MmioWin {
+        slot,
+        instances: insts.len() as u8,
+        rw,
+        sgx_rel,
+        phys_or_off: insts[0],
+        elem_size,
+        stride: 0,
+        tag,
+        insts,
+    }
+}
+
+/// The second die's offset from the first's, for windows of both.
+const DIE1: u64 = 0x40_0000_0000;
+
+/// J775D: the explicit instances of both dies, in device-VA order (stock
+/// `g17/fw/m5/initdata.rs:3884` `J775D_REGISTER_WINDOWS`); GPU blocks as SGX offsets.
+#[rustfmt::skip]
+static MMIO_G17D_WINS: [MmioWin; 32] = [
+    w(0, 1, true, false, 0x2_8041_4000, 0x04000, 0, 0),
+    wi(3, true, false, &[0x22_2010_4000, 0x22_2210_4000, 0x22_2410_4000, 0x22_2610_4000,
+        0x22_2810_4000, 0x22_2a10_4000, 0x22_2c10_4000, 0x22_2e10_4000], 0x18000, 0),
+    w(4, 1, false, false, 0x2_8046_8000, 0x04000, 0, 0),
+    w(9, 1, true, false, 0x2_8425_0000, 0x04000, 0, 0),
+    w(10, 1, false, false, 0x2_8424_0000, 0x04000, 0, 0),
+    w(11, 1, true, false, 0x2_8425_8000, 0x04000, 0, 0),
+    w(12, 1, true, false, 0x5_0965_c000, 0x04000, 0, 0),
+    w(13, 1, true, false, 0x45_0965_c000, 0x04000, 0, 0),
+    w(14, 1, false, false, 0x23_8030_0000, 0x08000, 0, 0),
+    w(15, 1, true, false, 0x2_8cdc_0000, 0x24000, 0, 0),
+    w(17, 1, true, true, 0x0000_0000, 0x21500, 0, 0),
+    wi(18, true, true, &[0xeb_4000, 0xeb_4000 + DIE1], 0x4000, 0),
+    wi(20, true, true, &[0x300_0000, 0x320_0000, 0x340_0000, 0x360_0000, 0x380_0000,
+        0x3a0_0000, 0x3c0_0000, 0x3e0_0000, 0x35a_8000, 0x37a_8000, 0x3da_8000, 0x3fa_8000],
+        0x40000, 0),
+    w(22, 1, true, true, 0x0100_0000, 0x08000, 0, 0),
+    wi(23, true, true, &[0xf0_0000, 0xf0_0000 + DIE1], 0x10000, 0),
+    wi(24, true, true, &[0xec_0000, 0xed_0000, 0xee_0000, 0xef_0000, 0xec_0000 + DIE1,
+        0xed_0000 + DIE1, 0xee_0000 + DIE1, 0xef_0000 + DIE1], 0x10000, 0),
+    w(31, 1, true, true, 0x00d0_4000, 0x08000, 0, 0x00d0_4000),
+    w(33, 1, true, true, 0x00d5_0000, 0x10000, 0, 0x00d5_0000),
+    w(34, 1, true, true, 0x00d1_0000, 0x04000, 0, 0x00d1_0000),
+    w(36, 1, true, true, 0x00d4_0000, 0x04000, 0, 0x00d4_0000),
+    w(37, 1, true, true, 0x00d6_0000, 0x20000, 0, 0x00d6_0000),
+    w(38, 1, true, true, 0x00d4_4000, 0x04000, 0, 0x00d4_4000),
+    w(39, 1, true, true, 0x00d4_c000, 0x00200, 0, 0x00d4_c000),
+    w(40, 1, true, true, 0x00e0_0000, 0x04000, 0, 0x00e0_0000),
+    w(42, 1, true, true, 0x00e4_0000, 0x04000, 0, 0x00e4_0000),
+    w(44, 2, true, true, 0x00e0_8000, 0x08000, 0x008000, 0),
+    w(46, 1, true, true, 0x00e3_3800, 0x04000, 0, 0),
+    w(48, 1, true, true, 0x00e6_0000, 0x00058, 0, 0x00e6_0000),
+    w(52, 1, true, true, 0x00e4_8000, 0x08000, 0, 0),
+    w(53, 1, true, true, 0x0002_3d00, 0x00200, 0, 0x0002_3d00),
+    w(58, 1, true, true, 0x00e7_3800, 0x04000, 0, 0),
+    wi(59, true, true, &[0x358_0000, 0x378_0000, 0x3d8_0000, 0x3f8_0000], 0x60000, 0),
+];
+static MMIO_PROFILE_G17D: MmioProfile = MmioProfile {
+    windows: &MMIO_G17D_WINS,
+    max_slots: 60,
+    force_rw_pte: true,
+    empty_rw_mask: 0,
+};
+
 static AON_PTD_EMPTY: [[u32; 3]; 0] = [];
 static AON_PTD_G17S: [[u32; 3]; 3] = [
     [0x6730_5452, 0x0079_0001, 0x0000_1401],
     [0x6731_5452, 0x00bc_0001, 0x0000_1401],
     [0x7230_5452, 0x00ce_0001, 0x0000_1401],
+];
+/// J775D's rows of both dies, g0TR-g3TR and r0TR-r1TR (stock `g17/fw/m5/initdata.rs:1901`
+/// `J775D_AON_RECORDS`).
+static AON_PTD_G17D: [[u32; 3]; 6] = [
+    [0x6730_5452, 0x019f_0001, 0x0000_1401],
+    [0x6731_5452, 0x01bb_0001, 0x0000_1401],
+    [0x6732_5452, 0x00a7_0001, 0x0000_1401],
+    [0x6733_5452, 0x00c3_0001, 0x0000_1401],
+    [0x7230_5452, 0x0113_0001, 0x0000_1401],
+    [0x7231_5452, 0x001b_0001, 0x0000_1401],
 ];
 /// J716c's rows tagged RT0g, RT1g and RT0r (stock `g17/fw/m5/initdata.rs:1894`
 /// `J716C_AON_RECORDS`).
@@ -813,7 +1065,7 @@ const fn sksm_spec(
     }
 }
 
-pub(crate) static CHIPS: [ChipSpec; 5] = [
+pub(crate) static CHIPS: [ChipSpec; 6] = [
     classic_42(
         "Apple G15S (M3 Pro)",
         0x6030,
@@ -909,6 +1161,31 @@ pub(crate) static CHIPS: [ChipSpec; 5] = [
         &MMIO_PROFILE_G17C,
         &AON_PTD_G17C,
         Some(&M5_J716C),
+    ),
+    /* GPU variant D, ID variant 6, two dies, HAL generation 300 (stock hw/t6050.rs:321-331). */
+    sksm_spec(
+        "Apple G17D (M5 Ultra)",
+        0x6050,
+        17,
+        'D',
+        300,
+        TIER_HAL300,
+        CHIP_F_DUAL_ASC
+            | CHIP_F_RAY_TRAVERSAL
+            | CHIP_F_CLEAN_TABLES
+            | CHIP_F_M5_FW_PREP
+            | CHIP_F_SKSM_AWAIT_ACK
+            | CHIP_F_M5_COMPUTE_RESOURCES,
+        5,
+        62,
+        SPARSE_RO_OFFSET_G17,
+        0x40000,
+        /* MAXIMUM_POWER, 345262 mW (stock g17/fw/m5/initdata.rs:4754-4761). */
+        345_262,
+        0x23_0000_0000,
+        &MMIO_PROFILE_G17D,
+        &AON_PTD_G17D,
+        Some(&M5_J775D),
     ),
 ];
 

@@ -198,7 +198,7 @@ impl platform::Driver for AuroraPlatformDriver {
                     || {
                         dev_err!(
                             dev,
-                            "Aurora GPU: no T6050 board for GPU family {:#x} variant {:#x} with {} dies (id={:#010x} counts={:#010x}); M5 Pro is variant 3 and M5 Max variant 4 on one die, and the M5 Ultra's G17D kick encodings and eight-cluster layouts are not implemented\n",
+                            "Aurora GPU: no T6050 board for GPU family {:#x} variant {:#x} with {} dies (id={:#010x} counts={:#010x}); M5 Pro is variant 3 and M5 Max variant 4 on one die, M5 Ultra variant 6 on two\n",
                             (topo.id_version_raw >> 24) & 0xff,
                             (topo.id_version_raw >> 16) & 0xff,
                             topo.num_dies,
