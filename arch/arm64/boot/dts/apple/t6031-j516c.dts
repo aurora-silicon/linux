@@ -248,4 +248,10 @@
 	};
 };
 
+/* The ASC window ends at its mailbox (sio_mbox, +0x8000), as on T6030 and T6041. */
+&sio {
+	reg = <0x3 0x91c00000 0 0x8000>,
+	      <0x3 0x91850000 0 0x4000>;
+};
+
 #include "macbook-pro-16-lcd-camera-cutout.dtsi"
