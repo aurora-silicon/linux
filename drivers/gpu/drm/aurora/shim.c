@@ -907,18 +907,36 @@ bool aurora_shim_fence_is_signaled(struct dma_fence *fence)
 /*
  * The fences under @head that have not signalled: @head itself, or the members
  * of the timeline points and arrays it is made of, each with a reference the
- * caller puts. Returns how many went to @out, or -ENOSPC, keeping none, when
- * there are more than @capacity.
+ * caller puts. Leaves that share a fence context (the points of one queue's
+ * timeline) come back once, as the latest of them, which signals after the
+ * others: a timeline point waits on every point before it, so a deep chain
+ * would otherwise give a leaf per point in flight (stock collect_leaf(),
+ * g17/sync_input.c:36-76). Context 0 names no timeline and is kept as it is.
+ * Returns how many went to @out, or -ENOSPC, keeping none, when there are
+ * more than @capacity.
  */
 int aurora_shim_fence_leaves(struct dma_fence *head, struct dma_fence **out,
 			     int capacity)
 {
 	struct dma_fence_unwrap iter;
 	struct dma_fence *f;
-	int n = 0;
+	int n = 0, i;
 
 	dma_fence_unwrap_for_each(f, &iter, head) {
 		if (dma_fence_is_signaled(f))
+			continue;
+		for (i = 0; i < n; i++) {
+			if (out[i] == f)
+				break;
+			if (f->context && out[i]->context == f->context) {
+				if (dma_fence_is_later(f, out[i])) {
+					dma_fence_put(out[i]);
+					out[i] = dma_fence_get(f);
+				}
+				break;
+			}
+		}
+		if (i < n)
 			continue;
 		if (n == capacity) {
 			dma_fence_put(iter.chain);

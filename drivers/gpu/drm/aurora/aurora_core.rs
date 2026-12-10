@@ -2426,6 +2426,46 @@ mod tests {
     }
 
     #[test]
+    fn test_fw_wait_timeline_leaves() {
+        use kernel::dma_fence::{FenceChain, RawDmaFence};
+        let new_slot = |qid| {
+            kernel::sync::Arc::pin_init(
+                fence::StampSlot::new_with_base(qid, 0, core::ptr::null_mut()),
+                GFP_KERNEL,
+            )
+            .unwrap()
+        };
+        let (compute, render) = (new_slot(33), new_slot(6));
+        /* A timeline two queues take turns on, 24 points deep: more points in flight than a
+         * KICK waits for in firmware. Each queue's latest point covers its earlier ones. */
+        let timeline = kernel::drm::syncobj::SyncObj::new_kunit().unwrap();
+        let mut last = [None, None];
+        for point in 1..=24u64 {
+            let i = usize::from(point % 2 == 0);
+            let (f, s) = [&compute, &render][i].push(i == 0).unwrap();
+            timeline.add_point(FenceChain::new().unwrap(), &f, point);
+            last[i] = Some((f, s));
+        }
+        let head = timeline.fence_get().unwrap();
+        let point = head.chain_find_seqno(24).unwrap().unwrap();
+        let mut leaves = [const { None }; 8];
+        assert_eq!(shim::fence_leaves(&point, &mut leaves), Some(2));
+        let raw = |l: &Option<kernel::dma_fence::Fence>| l.as_ref().map(|l| l.raw());
+        let want = last.each_ref().map(|l| l.as_ref().map(|(f, _)| f.raw()));
+        assert!(want.contains(&raw(&leaves[0])) && want.contains(&raw(&leaves[1])));
+        assert_ne!(raw(&leaves[0]), raw(&leaves[1]));
+        /* Once one queue's points have all signalled, only the other's latest is left. */
+        let (_, s) = last[0].as_ref().unwrap();
+        assert_eq!(compute.retire_hardirq(*s, 1), 12);
+        let mut leaves = [const { None }; 1];
+        assert_eq!(shim::fence_leaves(&point, &mut leaves), Some(1));
+        assert_eq!(raw(&leaves[0]), want[1]);
+        let (_, s) = last[1].as_ref().unwrap();
+        assert_eq!(render.retire_hardirq(*s, 1), 12);
+        assert_eq!(shim::fence_leaves(&point, &mut leaves), Some(0));
+    }
+
+    #[test]
     fn test_fw_wait_merge() {
         let s = |qid, ts| fence::FwSource {
             qid,
