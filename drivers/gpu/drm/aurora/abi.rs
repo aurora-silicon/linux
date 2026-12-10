@@ -156,12 +156,36 @@ pub(crate) static PROFILE_HAL300_27_3: AbiProfile = AbiProfile {
     initdata_root_size: 0xc000,
 };
 
+/// The G18G firmware builds aura vouches for in `/chosen` `aurora,g18g-gpu-firmware-profile`,
+/// which it writes only after hashing both loaded TEXT images: 26A428 (macOS 27.0 and 27.0.1) and
+/// 26B123 (27.2) (stock `G18G_FIRMWARE_PROFILES`, g18/probe.rs:140-152).
+const G18G_FIRMWARE_RECEIPTS: [(&[u8], &AbiProfile); 2] = [
+    (b"G18G-RTKit-3514.0.15.release\0", &PROFILE_HAL300_27_0),
+    (b"G18G-RTKit-3514.41.1.release\0", &PROFILE_HAL300_27_2),
+];
+
+/// The T8152's firmware build, from aura's receipt: `None` when there is none or it names another
+/// build (stock g18/probe.rs:316-334).
+pub(crate) fn g18g_receipt() -> Option<&'static AbiProfile> {
+    let chosen = kernel::of::chosen()?;
+    let receipt: kernel::prelude::KVec<u8> = chosen
+        .get_property(c"aurora,g18g-gpu-firmware-profile")
+        .ok()?;
+    G18G_FIRMWARE_RECEIPTS
+        .iter()
+        .find(|(name, _)| receipt.as_slice() == *name)
+        .map(|(_, profile)| *profile)
+}
+
 /// Profile of the booted firmware. Classic parts run 27.2 and G17P runs 26.6.2; on M5 the
-/// device tree's `apple,firmware-version` names the build (27.0 when it is absent).
+/// device tree's `apple,firmware-version` names the build (27.0 when it is absent), on the T8152
+/// aura's receipt does.
 pub(crate) fn select_profile(spec: &ChipSpec, dev: *mut bindings::device) -> &'static AbiProfile {
     match spec.sched_tier {
         uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_CLASSIC => &PROFILE_CLASSIC_27_2,
         uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200 => &PROFILE_HAL200_26_6_2,
+        /* The T8152's build is the receipt's; the probe refuses a GPU without one. */
+        _ if spec.chip_id == 0x8152 => g18g_receipt().unwrap_or(&PROFILE_HAL300_27_0),
         _ => {
             let mut ver = [0u32; 3];
             if shim::of_read_u32_array(dev, c"apple,firmware-version", &mut ver) != 0 {

@@ -159,6 +159,15 @@ impl platform::Driver for AuroraPlatformDriver {
                 spec = chip::select_t8142().ok_or(ENODEV)?;
             }
             let dev = pdev.as_ref();
+            /* The T8152's firmware is known only by aura's receipt, which names the build: without
+             * a known one, refuse before any MMIO, as stock does (g18/probe.rs:316-342). */
+            if chip_id == 0x8152 && crate::abi::g18g_receipt().is_none() {
+                dev_err!(
+                    dev,
+                    "Aurora GPU: no known G18G firmware receipt in /chosen aurora,g18g-gpu-firmware-profile\n"
+                );
+                return Err(ENODEV);
+            }
             /* The common interface has a 26A428 build (macOS 27.0) and a 26B123 one (27.2), and no
              * later one: stock identifies the J813's firmware as one of those two and refuses any
              * other (hw/t8142.rs:89-101, 138-196). */
