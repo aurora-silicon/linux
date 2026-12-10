@@ -182,6 +182,14 @@ impl Governor {
     /// busy engine every pass (100 us) and its housekeeping every 5 ms, and an idle one once a
     /// window while it decays (g16/poll.rs:134-150). Here: busy below `limit`, each 1 ms from the
     /// ramp window on; busy at `limit`, at the window's close; decaying, a window on; else never.
+    /// While busy at its top state (`limit`), the end of the current window: until then
+    /// `govern` and `busy` change nothing and `next_check` asks for the window's close, so a
+    /// publication before it can skip the service. `None` in any other state.
+    pub(crate) fn steady_until(&self, limit: u32) -> Option<u64> {
+        (self.is_busy() && self.demand >= self.top.min(limit))
+            .then(|| self.window_ns.wrapping_add(WINDOW_NS))
+    }
+
     pub(crate) fn next_check(&self, now: u64, limit: u32) -> Option<u64> {
         let into = now.wrapping_sub(self.window_ns);
         if self.is_busy() {

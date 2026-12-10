@@ -2131,7 +2131,13 @@ mod tests {
             assert_eq!(g.govern(T + n * w, TOP, true), TOP);
         }
         let mut now = T + 8 * w;
+        /* Busy at the top: steady until the window's close, where the service runs again. */
+        assert_eq!(g.steady_until(TOP), Some(now + w));
+        assert_eq!(g.next_check(now, TOP), Some(w));
+        assert_eq!(g.govern(now + w - 1, TOP, true), TOP);
+        assert_eq!(g.steady_until(TOP), Some(now + w));
         g.idle(now);
+        assert_eq!(g.steady_until(TOP), None);
         let mut passes = 0;
         while g.decaying() {
             assert_eq!(g.next_check(now, TOP), Some(w));

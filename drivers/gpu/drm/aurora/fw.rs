@@ -1796,6 +1796,9 @@ pub(crate) struct Firmware {
     #[pin]
     classic_power: SpinLockIrq<ClassicPower>,
     classic_power_work: AtomicU64,
+    /// The `power_now` before which a publication changes nothing in the governor
+    /// (`Governor::steady_until`, with its window's close armed); 0 when it may.
+    classic_power_steady: AtomicU64,
     classic_globals_cpu: AtomicU64,
     power_epoch: Instant<Monotonic>,
     classic_recovery_active: AtomicBool,
@@ -2024,6 +2027,7 @@ impl Firmware {
                     ready: false,
                 }),
                 classic_power_work: AtomicU64::new(0),
+                classic_power_steady: AtomicU64::new(0),
                 classic_globals_cpu: AtomicU64::new(0),
                 power_epoch: Instant::now(),
                 classic_recovery_active: AtomicBool::new(false),
@@ -4369,6 +4373,11 @@ impl Firmware {
     /// doorbell.
     pub(crate) fn classic_power_service(&self, publishing: bool) {
         let now = self.power_now();
+        /* Busy at the top state inside a window whose close is armed: the service would change
+         * nothing, so a publication skips the lock. */
+        if publishing && now < self.classic_power_steady.load(Ordering::Acquire) {
+            return;
+        }
         let mut p = self.classic_power.lock();
         if !p.ready {
             return;
@@ -4384,13 +4393,15 @@ impl Firmware {
             p.gov.busy(now);
         }
         let next = p.gov.next_check(now, limit);
-        drop(p);
         if let Some(ns) = next {
             shim::delayed_work_arm(
                 self.classic_power_work(),
                 ns.div_ceil(1_000_000).min(u64::from(u32::MAX)) as u32,
             );
         }
+        /* Set after the arm above: the window's close is pending whenever a publication skips. */
+        self.classic_power_steady
+            .store(p.gov.steady_until(limit).unwrap_or(0), Ordering::Release);
     }
 
     /// Every Classic submission retired: the governor's engine drained (stock g16/poll.rs:1886-
@@ -4402,6 +4413,7 @@ impl Firmware {
             return;
         }
         p.gov.idle(now);
+        self.classic_power_steady.store(0, Ordering::Release);
         let next = p.gov.next_check(now, p.gov.top);
         drop(p);
         if let Some(ns) = next {
