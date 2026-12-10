@@ -198,7 +198,7 @@ RULES = [
      'firmware behaviour, from the image\'s start path', 'ipsw'),
     ('DCP / PMP firmware image UUIDs', 'linux',
      r'(include/linux/soc/apple/display\.h|drivers/soc/apple/display-gate\.c|drivers/gpu/drm/apple/.*\.[ch])$',
-     r'#define (\w*UUID\w*)\s+"',
+     r'(?:#define (\w*UUID\w*)\s+|\bchar (\w*uuid\w*)\[\] __initconst = )"',
      'COMPUTED', f'{OWNER}: identity stage emits the key; admitting it is a hardware-row call', 'ipsw'),
     ('DCP method tables', 'linux', r'drivers/gpu/drm/apple/[\w-]+\.(?:c|h|inc)$',
      r'static const struct dcp_method_entry (\w+)\[',
