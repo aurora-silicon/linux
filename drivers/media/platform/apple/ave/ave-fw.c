@@ -1034,11 +1034,22 @@ static int ave_fw_boot(struct ave_dev *ave)
 	 */
 	if (t->boot_config && !ave_fw_idle(ave)) {
 		dev_err(ave->dev,
-			"coprocessor is not in its reset state (vcbar %#llx ctrl %#x)\n",
+			"coprocessor is not in its reset state (vcbar %#llx ctrl %#x status %#x scratch0 %#x)\n",
 			readq(ave->coproc + ave->variant->regs->vcbar),
-			readl(ave->coproc + ave->variant->regs->ctrl));
+			readl(ave->coproc + ave->variant->regs->ctrl),
+			readl(ave->mbox + AVE_MBOX_STATUS),
+			readl(ave->mbox + AVE_MBOX_SCRATCH(0)));
 		return -EIO;
 	}
+
+	/*
+	 * No AVE DART stream may bypass or translate outside our domain. Check
+	 * before the first mailbox write so a refused start leaves the core in
+	 * the reset state the next attempt requires.
+	 */
+	ret = ave_dart_audit(ave, "before start");
+	if (ret)
+		return ret;
 
 	/* Clear the SVE idle word first: the codec clocks stay gated otherwise. */
 	if (ave->variant->mbox_idle) {
@@ -1121,10 +1132,6 @@ static int ave_fw_boot(struct ave_dev *ave)
 			return -ENODEV;
 		ave->module_pinned = true;
 	}
-	/* No AVE DART stream may bypass or translate outside our domain. */
-	ret = ave_dart_audit(ave, "before start");
-	if (ret)
-		return ret;
 	/* The coprocessor is in reset: drop every cached translation before it runs. */
 	domain = iommu_get_domain_for_dev(ave->dev);
 	if (domain)
