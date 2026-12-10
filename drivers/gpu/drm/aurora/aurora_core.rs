@@ -4720,6 +4720,28 @@ mod tests {
         assert!(other.wait_committed(0).is_ok());
     }
 
+    /// Classic: a render whose pair's next pass slot still holds a job is never waited for in the
+    /// KICK. It is kept behind the pair's oldest pending fence for the backlog worker, as stock's
+    /// G16 engine keeps a command pending until its slot is free (g16/engine.rs:3-13). Once that
+    /// fence has signalled, the job's TA stamp and read cursors follow within the drain budget:
+    /// a KICK keeps the render without a fence, and only the worker polls the slot.
+    #[test]
+    fn test_classic_pass_slot_on_worker() {
+        use vm::classic_slot_gate as gate;
+        /* A job in flight: behind its fence, from a KICK or on the worker. */
+        assert!(matches!(
+            gate(Some(shim::fence_stub()), true),
+            Some(Some(_))
+        ));
+        assert!(matches!(
+            gate(Some(shim::fence_stub()), false),
+            Some(Some(_))
+        ));
+        /* Its fence signalled, its stamps still to follow: kept, and only the worker polls. */
+        assert!(matches!(gate(None, true), Some(None)));
+        assert!(gate(None, false).is_none());
+    }
+
     /// The backlog worker builds a queue's graphs without holding its lock: a second KICK during
     /// a build takes the lock at once, as stock's submit never waits for its publication worker
     /// (g17/runtime.rs:4838-4896). What was built is put in place under the lock, or handed back

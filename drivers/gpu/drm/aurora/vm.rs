@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use kernel::alloc::kvec::PushError;
 use kernel::bindings;
 use kernel::device::{Bound, Device};
-use kernel::dma_fence::{Fence, RawDmaFence};
+use kernel::dma_fence::Fence;
 use kernel::drm::gem::{BaseObject, IntoGEMObject};
 use kernel::prelude::*;
 use kernel::rbtree::{RBTree, RBTreeNodeReservation};
@@ -613,6 +613,28 @@ struct RenderPairClaim {
     leased: bool,
     /// The claim a KICK took for the backlog worker's lease (`claim_classic_render_at_kick`).
     kept: Option<QuotaClaim>,
+}
+
+/// What `Vm::lock_classic_render` gives a Classic render.
+pub(crate) enum ClassicRenderLock<'a> {
+    /// The pair, locked for one render, and the reset generation it is clean for.
+    Locked(MutexGuard<'a, Option<VmClassicRenderState>>, u64),
+    /// The render is kept for the backlog worker, behind this fence if any: its pass slot's last
+    /// job has not finished, or, without one, the pair needs preparing or the job's TA stamp and
+    /// read cursors are still to follow its fence.
+    Kept(Option<Fence>),
+}
+
+/// What a render whose pass slot's last job has `oldest` as the pair's oldest pending fence
+/// (none once it signalled, while the job's TA stamp and read cursors follow) does: wait behind
+/// it (`Some`), from a KICK always, or poll the slot (`None`), on the backlog worker only. A KICK
+/// never waits.
+pub(crate) fn classic_slot_gate(oldest: Option<Fence>, from_kick: bool) -> Option<Option<Fence>> {
+    match oldest {
+        Some(f) => Some(Some(f)),
+        None if from_kick => Some(None),
+        None => None,
+    }
 }
 
 pub(crate) struct VmClassicRenderState {
@@ -2285,22 +2307,24 @@ impl Vm {
     /// the pass slot that render uses is free, and scrub the pass buffers if a GPU recovery
     /// happened since the pair's last render (`classic_render_prepare`). A slot is reused only
     /// after its last job retired, as stock does (`g16/slots.rs`); a recovery since that job
-    /// dropped it. The wait sleeps on the pair's oldest pending fence with the lock dropped,
-    /// bounded by `wait_ms` like every wait on the queue's own work; a timeout fails the kick
-    /// before anything is committed. Returns the locked pair and the reset generation it is
-    /// clean for.
-    /// `inline` (a KICK): `None` when the pair needs preparing first, which the backlog worker
-    /// does (`ensure_classic_render_ready`).
+    /// dropped it. Returns the locked pair and the reset generation it is clean for.
+    ///
+    /// Never waits for the slot's last job: the render is kept behind the pair's oldest pending
+    /// fence (`ClassicRenderLock::Kept`), for the backlog worker, as stock's G16 engine keeps a
+    /// command pending until its slot is free (g16/engine.rs:3-13). Once that fence has
+    /// signalled, the job's TA stamp and the ring read cursors follow within the drain budget a
+    /// finishing pipe gets: a KICK (`inline`) keeps the render without a fence, and only the
+    /// worker polls them (`classic_slot_gate`). `inline` also keeps a render whose pair needs
+    /// preparing first, which the worker does (`ensure_classic_render_ready`).
     pub(crate) fn lock_classic_render(
         &self,
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         fw: &Arc<Firmware>,
         usage: &Arc<EngineTime>,
-        wait_ms: u32,
         inline: bool,
-    ) -> Result<Option<(MutexGuard<'_, Option<VmClassicRenderState>>, u64)>> {
+    ) -> Result<ClassicRenderLock<'_>> {
         if !self.ensure_classic_render_ready(ddev, fw, usage, inline)? {
-            return Ok(None);
+            return Ok(ClassicRenderLock::Kept(None));
         }
         let mut polls = 0u32;
         loop {
@@ -2318,41 +2342,25 @@ impl Vm {
             if !busy {
                 /* A recovery since `ensure_classic_render_ready`: the worker zeroes, not a KICK. */
                 if inline && rp.recovery_scrub_pending() {
-                    return Ok(None);
+                    return Ok(ClassicRenderLock::Kept(None));
                 }
                 let prepared_rgen = Self::classic_render_prepare(rp)?;
-                return Ok(Some((guard, prepared_rgen)));
+                return Ok(ClassicRenderLock::Locked(guard, prepared_rgen));
             }
             let oldest = st.stamp_slot.oldest_pending();
-            let in_flight = st.stamp_slot.in_flight() as u32;
             let pair = st.pipe.pair_id;
             drop(guard);
-            if let Some(f) = oldest {
-                // SAFETY: `f.raw()` is a live referenced `struct dma_fence`.
-                let ret = unsafe {
-                    bindings::dma_fence_wait_timeout(
-                        f.raw(),
-                        true,
-                        bindings::__msecs_to_jiffies(wait_ms) as isize,
-                    )
-                };
-                if ret < 0 {
-                    return Err(Error::from_errno(ret as i32));
-                }
-                if ret == 0 {
-                    fw.log_kick_timeout("classic_pass_slot", pair, self.asid(), in_flight, wait_ms);
-                    return Err(ETIMEDOUT);
-                }
-            } else {
-                /* The job's fence ended with its FS stamp; the TA stamp and the read cursors
-                 * follow within the drain budget a finishing pipe gets. */
-                if polls >= CLASSIC_DRAIN_POLLS {
-                    fw.log_kick_timeout("classic_pass_slot", pair, self.asid(), 0, 500);
-                    return Err(ETIMEDOUT);
-                }
-                polls += 1;
-                kernel::time::delay::fsleep(Delta::from_micros(CLASSIC_DRAIN_POLL_US));
+            if let Some(gate) = classic_slot_gate(oldest, inline) {
+                return Ok(ClassicRenderLock::Kept(gate));
             }
+            /* The backlog worker: the job's fence ended with its FS stamp; the TA stamp and the
+             * read cursors follow within the drain budget a finishing pipe gets. */
+            if polls >= CLASSIC_DRAIN_POLLS {
+                fw.log_kick_timeout("classic_pass_slot", pair, self.asid(), 0, 500);
+                return Err(ETIMEDOUT);
+            }
+            polls += 1;
+            kernel::time::delay::fsleep(Delta::from_micros(CLASSIC_DRAIN_POLL_US));
         }
     }
 

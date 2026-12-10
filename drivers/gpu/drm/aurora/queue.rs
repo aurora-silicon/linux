@@ -47,8 +47,8 @@ use crate::target::{
     DEFAULT_RECORD_STRIDE,
 };
 use crate::vm::{
-    QueueAttach, Vm, WnLease, CLASSIC_RENDER_SLOTS, CLASSIC_TILEMAP_BYTES, CLASSIC_TPC_BYTES,
-    M5_CANONICAL_RESV_END,
+    ClassicRenderLock, QueueAttach, Vm, WnLease, CLASSIC_RENDER_SLOTS, CLASSIC_TILEMAP_BYTES,
+    CLASSIC_TPC_BYTES, M5_CANONICAL_RESV_END,
 };
 
 const MAX_IN_SYNCS: usize = 2048;
@@ -6545,17 +6545,21 @@ impl Queue {
                             /* The pair's pass slot is free from here to the publish. A KICK
                              * leases only a pair with nothing to prepare, zeroed or its VM's own;
                              * else it keeps the render, and the rest of the KICK, for the backlog
-                             * worker, which leases and prepares the pair (`prebuild`). */
+                             * worker, which leases and prepares the pair (`prebuild`). A slot whose
+                             * last job has not finished keeps it too, behind that job's fence. */
                             match self.vm.lock_classic_render(
                                 ddev,
                                 &self.fw,
                                 &self.usage,
-                                wait_ms,
                                 ring_prod.is_some(),
                             )? {
-                                Some(locked) => classic_render = Some(locked),
-                                None => {
-                                    blocked = Some((ci, tmp_cons, None));
+                                ClassicRenderLock::Locked(st, rgen) => {
+                                    classic_render = Some((st, rgen))
+                                }
+                                /* Kept behind the slot's last job, if any, as stock's G16
+                                 * engine keeps a command pending until its slot is free. */
+                                ClassicRenderLock::Kept(gate) => {
+                                    blocked = Some((ci, tmp_cons, gate));
                                     return Err(EAGAIN);
                                 }
                             }
