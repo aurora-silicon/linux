@@ -683,6 +683,45 @@ const KICK_GATE_DRAIN_MS: u32 = 5000;
 
 /// RAII claim held across Classic 27.2 submission publication so no competing VM
 /// can slip through `classic_begin_*` before `classic_note_*` publishes the fence.
+/// Classic: whether a compute of `vm_id` on the pipe whose fences have context `pipe` keeps the VM
+/// within `limit` pipes with compute in flight, as stock's pipe choice does
+/// (`Config::vm_compute_pipes` in `has_compute_pipe_for_vm` and `choose_compute_pipe`,
+/// g16/engine.rs, d1091dda497e). `active` holds the published computes still in flight and
+/// `claims` the VMs whose claims are publishing one; each queue has its own pipe, so another
+/// claim of `vm_id` is on another pipe. `None` when it does, or when its pipe has compute in
+/// flight already. Otherwise the newest fence of another pipe of the VM, to publish behind,
+/// or `Some(None)` while only claims of the VM keep it out. Stock sends such a compute to the
+/// VM's active pipe, behind its commands; here, with a pipe per queue, it waits for that pipe
+/// to drain.
+pub(crate) fn vm_pipe_blocker(
+    active: &[(u32, Fence)],
+    claims: &[u32],
+    vm_id: u32,
+    pipe: u64,
+    limit: usize,
+) -> Option<Option<Fence>> {
+    /* The VM's other pipes with compute in flight: context, newest sequence number and fence. */
+    let mut others: [(u64, u64, Option<&Fence>); crate::chip::CLASSIC_VM_COMPUTE_PIPES] =
+        [(0, 0, None); crate::chip::CLASSIC_VM_COMPUTE_PIPES];
+    let mut n = 0;
+    for (_, f) in active.iter().filter(|e| e.0 == vm_id) {
+        let (ctx, seqno) = shim::fence_context_seqno(f.raw());
+        if ctx == pipe {
+            return None;
+        }
+        if let Some(o) = others[..n].iter_mut().find(|o| o.0 == ctx) {
+            if seqno > o.1 {
+                *o = (ctx, seqno, Some(f));
+            }
+        } else if n < others.len() {
+            others[n] = (ctx, seqno, Some(f));
+            n += 1;
+        }
+    }
+    let publishing = claims.iter().filter(|&&id| id == vm_id).count();
+    (n + publishing >= limit).then(|| others[..n].first().and_then(|o| o.2.cloned()))
+}
+
 /// What a Classic publication claim found (`Firmware::classic_begin_compute`).
 pub(crate) enum ClassicClaim<'a> {
     /// The claim, held until the command is published.
@@ -5374,13 +5413,14 @@ impl Firmware {
         }
     }
 
-    /// Classic 27.2 cross-VM safety: claim the publication of a compute of `vm_id` (it shares
-    /// UMA slot 1 with every other VM's compute), held until `classic_note_compute()` runs, or
-    /// report what keeps it out: another VM's active compute or render, or another VM's
-    /// claim still publishing. The caller then defers the command (`queue.rs` `Deferred`), as
-    /// stock's G16 engine keeps such a command in its pending list and never waits in the
-    /// ioctl (g16/engine.rs:1-13, g16/job.rs:3-15).
-    pub(crate) fn classic_begin_compute(&self, vm_id: u32) -> Result<ClassicClaim<'_>> {
+    /// Classic 27.2 cross-VM safety: claim the publication of a compute of `vm_id` on the pipe
+    /// whose fences have context `pipe` (it shares UMA slot 1 with every other VM's compute),
+    /// held until `classic_note_compute()` runs, or report what keeps it out: another VM's
+    /// active compute or render, another VM's claim still publishing, or the VM's compute on as
+    /// many other pipes as the chip lets one VM use (`vm_pipe_blocker`). The caller then defers
+    /// the command (`queue.rs` `Deferred`), as stock's G16 engine keeps such a command in its
+    /// pending list and never waits in the ioctl (g16/engine.rs:1-13, g16/job.rs:3-15).
+    pub(crate) fn classic_begin_compute(&self, vm_id: u32, pipe: u64) -> Result<ClassicClaim<'_>> {
         if !self.is_healthy() {
             return Err(EIO);
         }
@@ -5395,6 +5435,10 @@ impl Firmware {
             || tr.pub_renders.iter().any(|&id| id != vm_id)
         {
             return Ok(ClassicClaim::Blocked(None));
+        }
+        let limit = usize::from(self.spec.vm_compute_pipes);
+        if let Some(f) = vm_pipe_blocker(&tr.active_comps, &tr.pub_comps, vm_id, pipe, limit) {
+            return Ok(ClassicClaim::Blocked(f));
         }
         /* Room for this claim's `classic_note_compute`, which runs in the kick gate and must
          * not allocate: one entry per claim still publishing. */

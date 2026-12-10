@@ -820,6 +820,12 @@ pub(crate) fn out_resolve(
     unsafe { aurora_shim_out_resolve(kernel::dma_fence::RawDmaFence::raw(fence), a, b, error) }
 }
 
+/// The context and sequence number of `fence`, which never change.
+pub(crate) fn fence_context_seqno(fence: *mut bindings::dma_fence) -> (u64, u64) {
+    // SAFETY: the caller holds a reference to `fence`.
+    unsafe { ((*fence).context, (*fence).seqno) }
+}
+
 /// The error `fence` signalled with (0 for none). Its error no longer changes once it has
 /// signalled, which the caller checked.
 pub(crate) fn fence_error(fence: *mut bindings::dma_fence) -> i32 {

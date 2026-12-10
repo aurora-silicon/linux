@@ -5146,7 +5146,9 @@ impl Queue {
                      * keeps the rest of the kick (`Deferred`): nothing waits for it here. */
                     let _classic_guard = if self.spec.is_classic() {
                         let claim = if is_compute {
-                            self.fw.classic_begin_compute(self.vm.id)?
+                            /* The queue's pipe, by its fences' context (`self.failed`'s). */
+                            let pipe = shim::fence_context_seqno(self.failed.raw()).0;
+                            self.fw.classic_begin_compute(self.vm.id, pipe)?
                         } else {
                             let mesh = cmd.render.render_flags
                                 & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT

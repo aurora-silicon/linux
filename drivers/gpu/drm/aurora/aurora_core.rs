@@ -2543,6 +2543,45 @@ mod tests {
     }
 
     #[test]
+    fn test_classic_vm_compute_pipes() {
+        use kernel::dma_fence::RawDmaFence;
+        let slot = |qid| {
+            kernel::sync::Arc::pin_init(
+                fence::StampSlot::new_with_base(qid, 0, core::ptr::null_mut()),
+                GFP_KERNEL,
+            )
+            .unwrap()
+        };
+        let (a, b) = (slot(8), slot(9));
+        let (fa, _) = a.push(true).unwrap();
+        let (fb, _) = b.push(true).unwrap();
+        let ctx = |f: &kernel::dma_fence::Fence| shim::fence_context_seqno(f.raw()).0;
+        let mut active = KVec::new();
+        active.push((1u32, fa.clone()), GFP_KERNEL).unwrap();
+        active.push((2u32, fb.clone()), GFP_KERNEL).unwrap();
+        let none: [u32; 0] = [];
+        /* A pipe with the VM's compute in flight takes more of it. */
+        assert!(fw::vm_pipe_blocker(&active, &none, 1, ctx(&fa), 1).is_none());
+        /* One pipe per VM (the T6030): another pipe of the VM waits for that one's newest. */
+        let held = fw::vm_pipe_blocker(&active, &none, 1, ctx(&fb), 1);
+        assert_eq!(held.flatten().map(|f| f.raw()), Some(fa.raw()));
+        /* Two per VM (stock's maximum): it runs beside it. */
+        assert!(fw::vm_pipe_blocker(&active, &none, 1, ctx(&fb), 2).is_none());
+        /* Another VM's compute is not the VM's; a claim of the VM publishing is. */
+        assert!(fw::vm_pipe_blocker(&active, &none, 3, ctx(&fb), 1).is_none());
+        assert!(matches!(
+            fw::vm_pipe_blocker(&active, &[3], 3, ctx(&fb), 1),
+            Some(None)
+        ));
+        assert!(fw::vm_pipe_blocker(&active, &[3], 3, ctx(&fb), 2).is_none());
+        /* Every Classic chip's value is stock's. */
+        for spec in crate::chip::CHIPS.iter().filter(|s| s.is_classic()) {
+            let want = if spec.chip_id == 0x6030 { 1 } else { 2 };
+            assert_eq!(spec.vm_compute_pipes, want);
+        }
+    }
+
+    #[test]
     fn test_out_fence() {
         use kernel::dma_fence::RawDmaFence;
         let signaled = |f: &kernel::dma_fence::Fence| {

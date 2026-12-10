@@ -30,6 +30,9 @@ pub(crate) const MIN_RING_BYTES: u32 = 16384;
 pub(crate) const MAX_RING_BYTES: u32 = 4 * 1024 * 1024;
 pub(crate) const DEFAULT_RING_BYTES: u32 = 65536;
 pub(crate) const MAX_OPPS: usize = 32;
+/// Classic: compute pipes one VM may have compute in flight on at once at most, stock's
+/// `MAX_VM_COMPUTE_PIPES` (g16/hw.rs); a chip may allow fewer (`ChipSpec::vm_compute_pipes`).
+pub(crate) const CLASSIC_VM_COMPUTE_PIPES: usize = 2;
 
 const VM_START_DEFAULT: u64 = 0x0000_0000_0000_4000;
 const VM_END_42BIT: u64 = 0x0000_02ff_fff8_0000;
@@ -109,6 +112,11 @@ pub(crate) struct ChipSpec {
     pub(crate) last_user_asid: u32,
     pub(crate) max_tile_buffer_bytes: u32,
     pub(crate) max_mesh_workgroups: u32,
+    /// Classic: compute pipes one VM may have compute in flight on at once, stock's
+    /// `Config::vm_compute_pipes` (g16/hw.rs, d1091dda497e): 1 on the T6030, where a VM's compute
+    /// on two pipes at once stalls one of them and firmware recovers the GPU about half a second
+    /// later (linux#5416); stock's `MAX_VM_COMPUTE_PIPES`, 2, on the T8132. 0 for SKSM.
+    pub(crate) vm_compute_pipes: u8,
     pub(crate) max_power_budget: u32,
     pub(crate) vm_start: u64,
     pub(crate) vm_end: u64,
@@ -654,9 +662,11 @@ const fn classic_42(
     host_block: HostBlockMode,
     max_tile: u32,
     extra_flags: u32,
+    vm_compute_pipes: u8,
     default_sgx_phys: u64,
     mmio: &'static MmioProfile,
 ) -> ChipSpec {
+    assert!(vm_compute_pipes >= 1 && vm_compute_pipes as usize <= CLASSIC_VM_COMPUTE_PIPES);
     ChipSpec {
         name,
         chip_id,
@@ -672,6 +682,7 @@ const fn classic_42(
         last_user_asid: 63,
         max_tile_buffer_bytes: max_tile,
         max_mesh_workgroups: 1024,
+        vm_compute_pipes,
         max_power_budget: 0,
         vm_start: VM_START_DEFAULT,
         vm_end: VM_END_42BIT,
@@ -723,6 +734,7 @@ const fn sksm_spec(
          * (g17/fw/variant.rs:194). */
         max_tile_buffer_bytes: if m5.is_some() { 65536 } else { 49152 },
         max_mesh_workgroups: if hal_gen >= 300 { 2048 } else { 1024 },
+        vm_compute_pipes: 0,
         max_power_budget,
         vm_start: VM_START_DEFAULT,
         vm_end: VM_END_42BIT,
@@ -749,6 +761,7 @@ pub(crate) static CHIPS: [ChipSpec; 5] = [
         HostBlockMode::MultiCluster3,
         49152,
         0,
+        1,
         0x02_9000_0000,
         &MMIO_PROFILE_G15X,
     ),
@@ -763,6 +776,7 @@ pub(crate) static CHIPS: [ChipSpec; 5] = [
         /* Stock TILE_BUFFER_48K: macOS 26B123 programs 48 KiB tiles (g16/hw.rs:294). */
         49152,
         CHIP_F_AXI2AF | CHIP_F_PMP_GPU_PREP,
+        CLASSIC_VM_COMPUTE_PIPES as u8,
         0x03_0000_0000,
         &MMIO_PROFILE_G16G,
     ),
