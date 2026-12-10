@@ -1836,10 +1836,18 @@ static int disapprove_switch(struct device *dev, void *not_used)
 	return 0;
 }
 
+/* Whether withdrawing @sw's authorization lets the host act first (see below). */
+static bool tb_switch_disapprove_hooked(struct tb_switch *sw, unsigned int val)
+{
+	const struct tb_nhi_ops *ops = sw->tb->nhi->ops;
+
+	return !val && tb_route(sw) && ops && ops->pci_tunnel_disapprove_begin;
+}
+
 static int tb_switch_set_authorized(struct tb_switch *sw, unsigned int val)
 {
 	const struct tb_nhi_ops *ops = sw->tb->nhi->ops;
-	bool disapprove = !val && tb_route(sw);
+	bool hooked = tb_switch_disapprove_hooked(sw, val), begun = false;
 	char envp_string[13];
 	int ret = -EINVAL;
 	char *envp[] = { envp_string, NULL };
@@ -1848,14 +1856,20 @@ static int tb_switch_set_authorized(struct tb_switch *sw, unsigned int val)
 	 * Withdrawing the authorization takes the router's PCIe tunnel down.
 	 * Let the host drop what it enumerated behind it first, while the
 	 * tunnel is still up, and without tb->lock: that runs PCI function
-	 * drivers' remove callbacks.
+	 * drivers' remove callbacks. authorized_store() has left the
+	 * attribute's active protection, so the router's removal under tb->lock
+	 * does not wait for this: take tb->lock without trylock, and check that
+	 * the router is still there.
 	 */
-	if (disapprove && ops && ops->pci_tunnel_disapprove_begin)
-		ops->pci_tunnel_disapprove_begin(sw->tb->nhi, sw);
-
-	if (!mutex_trylock(&sw->tb->lock)) {
-		ret = restart_syscall();
-		goto end;
+	if (hooked) {
+		begun = ops->pci_tunnel_disapprove_begin(sw->tb->nhi, sw);
+		mutex_lock(&sw->tb->lock);
+		if (sw->is_unplugged) {
+			ret = -ENODEV;
+			goto unlock;
+		}
+	} else if (!mutex_trylock(&sw->tb->lock)) {
+		return restart_syscall();
 	}
 
 	if (!!sw->authorized == !!val)
@@ -1900,8 +1914,7 @@ static int tb_switch_set_authorized(struct tb_switch *sw, unsigned int val)
 
 unlock:
 	mutex_unlock(&sw->tb->lock);
-end:
-	if (disapprove && ops && ops->pci_tunnel_disapprove_end)
+	if (begun)
 		ops->pci_tunnel_disapprove_end(sw->tb->nhi, sw);
 	return ret;
 }
@@ -1911,6 +1924,7 @@ static ssize_t authorized_store(struct device *dev,
 				const char *buf, size_t count)
 {
 	struct tb_switch *sw = tb_to_switch(dev);
+	struct kernfs_node *kn = NULL;
 	unsigned int val;
 	ssize_t ret;
 
@@ -1920,11 +1934,27 @@ static ssize_t authorized_store(struct device *dev,
 	if (val > 2)
 		return -EINVAL;
 
+	/*
+	 * The router's removal runs under tb->lock and waits for this store
+	 * to return. A host that drops its PCI functions before a
+	 * deauthorization waits for their drivers here, and those can wait for
+	 * tb->lock (a network driver takes rtnl_mutex, which thunderbolt_net
+	 * holds while it takes tb->lock): leave the active protection, as
+	 * sdev_store_delete() does. It holds a reference on the router.
+	 */
+	if (tb_switch_disapprove_hooked(sw, val)) {
+		kn = sysfs_break_active_protection(&dev->kobj, &attr->attr);
+		if (!kn)
+			return -ENODEV;
+	}
+
 	pm_runtime_get_sync(&sw->dev);
 	ret = tb_switch_set_authorized(sw, val);
 	pm_runtime_mark_last_busy(&sw->dev);
 	pm_runtime_put_autosuspend(&sw->dev);
 
+	if (kn)
+		sysfs_unbreak_active_protection(kn);
 	return ret ? ret : count;
 }
 static DEVICE_ATTR_RW(authorized);

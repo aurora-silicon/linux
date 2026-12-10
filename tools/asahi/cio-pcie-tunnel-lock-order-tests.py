@@ -22,11 +22,16 @@ sleeping call under the hand-off spinlock.
 - A teardown during system sleep waits for resume to finish.
 - A bind retry does not delay a run a callback queued meanwhile, and the
   retries end in a reported failure.
-- A deauthorization removes the hierarchy and stops PCIe-C before the tb core
-  takes tb->lock, while the live router's tunnel still carries the
-  tunneled-reset handshake. Nothing brings the hierarchy back until the
-  deauthorization ends, and a deauthorization that leaves the tunnel up brings
-  it back then.
+- A deauthorization, written to the router's production authorized_store()
+  and tb_switch_set_authorized() from drivers/thunderbolt/switch.c, removes the
+  hierarchy and stops PCIe-C before the tb core takes tb->lock, while the live
+  router's tunnel still carries the tunneled-reset handshake. The store leaves
+  the attribute's kernfs active protection first: the router's removal under
+  tb->lock drains it (modeled as tb->lock -> kn->active), so a removal racing
+  the store neither waits for it nor closes the cycle. A contended tb->lock
+  neither restarts the write nor brings the hierarchy back. Nothing brings it
+  back until every deauthorization in flight ends, and one that leaves the
+  tunnel up brings it back then.
 
 The production apple_pcie_tunnel_quiesce() from drivers/pci/controller/pcie-apple.c
 then runs on a modeled tunneled hierarchy (root port, a dock's switch, its hotplug
@@ -35,7 +40,9 @@ thread under way: the router behind the dock lost its tunnel first, as on a
 deauthorization. That thread takes pci_rescan_remove_lock to remove what is below
 its port, and removing the port waits for the thread (free_irq()), so the
 quiesce must let it finish before it takes the lock, and must not wait for it
-inside pci_walk_bus(), whose bus lock the thread's removals need.
+inside pci_walk_bus(), whose bus lock the thread's removals need. The same
+holds for the deep-sleep removal, apple_pcie_tunnel_remove_orderly(), and for
+the host's own removal, apple_pcie_remove().
 
 --old-ref REV compiles the functions from REV and expects failure
 (dea0e6bc0f89: the callbacks take pcie_tunnel_lock, held across PCI probe, the
@@ -52,15 +59,22 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 DRIVER = 'drivers/thunderbolt/apple.c'
 PCIE = 'drivers/pci/controller/pcie-apple.c'
+SWITCH = 'drivers/thunderbolt/switch.c'
 FUNCTIONS = ('apple_cio_quiesce_pcie_tunnel_locked', 'apple_cio_pcie_tunnel_work',
              'apple_nhi_pci_tunnel_deactivate', 'apple_nhi_pci_tunnel_post_activate',
              'apple_cio_stop_pcie_tunnel', 'apple_cio_reopen_pcie_tunnel')
 # Older revisions stop the port from the deactivation callback: no-ops stand in.
 OPTIONAL = {
     'apple_nhi_pci_tunnel_disapprove_begin':
-        'static void apple_nhi_pci_tunnel_disapprove_begin(struct tb_nhi *nhi, struct tb_switch *sw) { }',
+        'static bool apple_nhi_pci_tunnel_disapprove_begin(struct tb_nhi *nhi, struct tb_switch *sw)'
+        ' { return false; }',
     'apple_nhi_pci_tunnel_disapprove_end':
         'static void apple_nhi_pci_tunnel_disapprove_end(struct tb_nhi *nhi, struct tb_switch *sw) { }',
+}
+SWITCH_FUNCTIONS = ('tb_switch_set_authorized', 'authorized_store')
+SWITCH_OPTIONAL = {
+    'tb_switch_disapprove_hooked':
+        'static bool tb_switch_disapprove_hooked(struct tb_switch *sw, unsigned int val) { return false; }',
 }
 
 MUTATIONS = {
@@ -81,11 +95,34 @@ MUTATIONS = {
                           'apple_pcie_tunnel_settle_hotplug(bridge->bus, true);', '(void)bridge;'),
     # A deauthorization leaves the hierarchy to the worker, after the paths are gone.
     'no-disapprove-begin': ('apple_nhi_pci_tunnel_disapprove_begin',
-                            'if (tb_switch_depth(sw) != 1)\n\t\treturn;',
-                            'return;'),
+                            'if (tb_switch_depth(sw) != 1)\n\t\treturn false;',
+                            'return false;'),
     # A run queued during a deauthorization brings the hierarchy back too early.
     'begin-no-hold': ('apple_nhi_pci_tunnel_disapprove_begin',
-                      'acio->pcie_tunnel_held = true;', '(void)0;'),
+                      'acio->pcie_tunnel_holds++;', '(void)0;'),
+    # Two deauthorizations in flight: the first to end reopens activation.
+    'holds-bool': ('apple_nhi_pci_tunnel_disapprove_begin',
+                   'acio->pcie_tunnel_holds++;', 'acio->pcie_tunnel_holds = 1;'),
+    # The core no longer lets the host act before tb->lock.
+    'no-begin-call': ('tb_switch_set_authorized',
+                      'begun = ops->pci_tunnel_disapprove_begin(sw->tb->nhi, sw);', 'begun = false;'),
+    # The store keeps the attribute's active protection: router removal waits for it.
+    'store-keeps-active-ref': ('authorized_store',
+                               'kn = sysfs_break_active_protection(&dev->kobj, &attr->attr);\n'
+                               '\t\tif (!kn)\n\t\t\treturn -ENODEV;', 'kn = NULL;'),
+    # tb->lock by trylock: a busy tb->lock restarts the write and the hierarchy comes back.
+    'disapprove-trylock': ('tb_switch_set_authorized', '\t\tmutex_lock(&sw->tb->lock);\n',
+                           '\t\tif (!mutex_trylock(&sw->tb->lock)) {\n'
+                           '\t\t\tops->pci_tunnel_disapprove_end(sw->tb->nhi, sw);\n'
+                           '\t\t\treturn restart_syscall();\n\t\t}\n'),
+    # A router unplugged while the store waited is disapproved anyway.
+    'no-unplug-check': ('tb_switch_set_authorized',
+                        'if (sw->is_unplugged) {\n\t\t\tret = -ENODEV;\n\t\t\tgoto unlock;\n\t\t}', '(void)0;'),
+    # The deep-sleep and host removals no longer let hotplug threads finish.
+    'orderly-no-settle': ('apple_pcie_tunnel_remove_orderly',
+                          'apple_pcie_tunnel_settle_hotplug(bridge->bus, false);', '(void)bridge;'),
+    'remove-no-settle': ('apple_pcie_remove',
+                         'apple_pcie_tunnel_settle_hotplug(bridge->bus, true);', '(void)bridge;'),
     # A teardown leaves the hierarchy in place.
     'teardown-keeps-hierarchy': ('apple_nhi_pci_tunnel_deactivate',
                                  'WRITE_ONCE(acio->pcie_quiesce_pending, true);', ''),
@@ -100,7 +137,7 @@ def show(ref, path):
 
 
 def function(source, name):
-    start = re.search(r'^(?:static\s+)?(?:bool|int|void|struct \w+)\s+' + name + r'\([^{;]*\)\s*\{',
+    start = re.search(r'^(?:static\s+)?(?:bool|int|void|ssize_t|struct \w+)\s+' + name + r'\([^{;]*\)\s*\{',
                       source, re.M).start()
     end = source.index('{', start) + 1
     depth = 1
@@ -140,10 +177,10 @@ PREFIX = r'''
 #define dev_err(dev, ...) fprintf(stderr, __VA_ARGS__)
 #define dev_warn(dev, ...) fprintf(stderr, __VA_ARGS__)
 
-enum { L_TB, L_TUNNEL, L_REQ, L_RESCAN, L_RTNL, L_CONN, L_N };
+enum { L_TB, L_TUNNEL, L_REQ, L_RESCAN, L_RTNL, L_CONN, L_KN, L_N };
 static const char *const lock_name[L_N] = {
 	"tb->lock", "pcie_tunnel_lock", "pcie_req_lock", "pci_rescan_remove_lock",
-	"rtnl_mutex", "tbnet connection_lock",
+	"rtnl_mutex", "tbnet connection_lock", "kn->active#authorized",
 };
 struct lockmodel { int cls; bool held, spin; };
 struct mutex { struct lockmodel m; };
@@ -178,10 +215,34 @@ static void lm_release(struct lockmodel *l)
 	atomic_depth -= l->spin;
 }
 
-static struct mutex tb_lock = { { .cls = L_TB } }, rescan_lock = { { .cls = L_RESCAN } },
-	rtnl = { { .cls = L_RTNL } }, conn = { { .cls = L_CONN } };
+/* A trylock, or kernfs taking an active reference back: no dependency recorded. */
+static void lm_take_quiet(struct lockmodel *l)
+{
+	if (l->held)
+		FAIL("%s taken again while held", lock_name[l->cls]);
+	held[l->cls] = l->held = true;
+	atomic_depth += l->spin;
+}
 
-static void mutex_lock(struct mutex *l) { lm_acquire(&l->m); }
+struct tb_nhi;
+struct tb { struct mutex lock; struct tb_nhi *nhi; };
+static struct tb domain = { .lock = { { .cls = L_TB } } };
+#define tb_lock (domain.lock)
+static struct mutex rescan_lock = { { .cls = L_RESCAN } }, rtnl = { { .cls = L_RTNL } },
+	conn = { { .cls = L_CONN } };
+static void (*before_tb_lock)(void);
+
+static void mutex_lock(struct mutex *l)
+{
+	/* Something another thread does while this one waits for tb->lock. */
+	if (l == &tb_lock && before_tb_lock) {
+		void (*f)(void) = before_tb_lock;
+
+		before_tb_lock = NULL;
+		f();
+	}
+	lm_acquire(&l->m);
+}
 static void mutex_unlock(struct mutex *l) { lm_release(&l->m); }
 #define lockdep_assert_held(l) CHECK((l)->m.held)
 
@@ -199,7 +260,8 @@ static guard_t guard_ctor_spinlock(spinlock_t *l) { lm_acquire(&l->m); return (g
 		     CAT(sguard_, __LINE__) = guard_ctor_##type(l); \
 		     CAT(once_, __LINE__); CAT(once_, __LINE__) = 0)
 
-struct device { int unused; };
+struct kobject { int unused; };
+struct device { struct kobject kobj; };
 struct platform_device { struct device dev; };
 struct work_struct { int unused; };
 struct delayed_work { struct work_struct work; bool pending; unsigned long delay; };
@@ -219,10 +281,20 @@ struct apple_cio {
 	bool pcie_pm_prepared;
 	bool pcie_resume_expected;
 	bool pcie_quiesce_pending;
-	bool pcie_tunnel_held;
+	bool pcie_tunnel_held;		/* d6dae114..26bbc670 */
+	unsigned int pcie_tunnel_holds;
 };
-struct tb_nhi { int unused; };
-struct tb_switch { int depth; };
+struct tb_nhi_ops;
+struct tb_nhi { const struct tb_nhi_ops *ops; };
+struct tb_switch {
+	struct device dev;
+	struct tb *tb;
+	int depth;
+	unsigned long long route;
+	unsigned int authorized;
+	bool is_unplugged;
+	void *key;
+};
 static int tb_switch_depth(const struct tb_switch *sw) { return sw->depth; }
 struct apple_nhi { struct tb_nhi nhi; struct apple_cio *acio; };
 static struct apple_nhi *nhi_to_anhi(struct tb_nhi *nhi)
@@ -240,6 +312,7 @@ static void (*during_activate)(void);
  * tunnel's paths are up. A router that is gone (an unplug) cannot answer anyway.
  */
 static bool host_up, paths_down, router_live;
+static void (*during_quiesce)(void);
 
 static void event(char c)
 {
@@ -310,6 +383,12 @@ static int acio_host_quiesce(struct device *dev)
 	if (router_live && paths_down)
 		FAIL("PCIe-C stopped after the live router's tunnel paths went down");
 	pci_function_drivers();
+	if (during_quiesce) {
+		void (*f)(void) = during_quiesce;
+
+		during_quiesce = NULL;
+		f();
+	}
 	host_up = false;
 	event('Q');
 	return quiesce_ret;
@@ -374,6 +453,8 @@ struct apple_pcie {
 	const struct apple_pcie_hw *hw;
 	bool bus_stopped;
 	struct list_head ports;
+	bool hib_l1ss_closing;
+	int hib_l1ss_work;
 };
 struct pci_host_bridge { struct pci_bus *bus; struct apple_pcie priv; };
 typedef int (*apple_pcie_dart_fn)(struct device *);
@@ -487,6 +568,146 @@ static int apple_pcie_tunnel_stop(struct apple_pcie_port *port)
 	port->started = false;
 	return 0;
 }
+
+/* apple_pcie_tunnel_remove_orderly(): nothing in use, all removable. */
+struct apple_pcie_tunnel_use { struct pci_host_bridge *bridge; unsigned int disks, open; };
+static int apple_pcie_tunnel_check_removable(struct device *dev, struct pci_host_bridge *bridge,
+					     bool in_use_too, struct apple_pcie_tunnel_use *use)
+{
+	CHECK(rescan_lock.m.held);
+	return 0;
+}
+
+/* apple_pcie_remove() */
+static struct pci_host_bridge *platform_get_drvdata(struct platform_device *pdev) { return drvdata; }
+static void cancel_work_sync(int *work) { }
+static void apple_pcie_hib_free_l1ss(struct apple_pcie *pcie) { CHECK(rescan_lock.m.held); }
+
+static void stop_subtree(struct pci_dev *pdev)
+{
+	struct pci_dev *child;
+
+	if (pdev->subordinate)
+		list_for_each_entry(child, &pdev->subordinate->devices, bus_list)
+			stop_subtree(child);
+	if (pdev->ist_running)
+		FAIL("%s unbound while its pciehp IRQ thread waits for pci_rescan_remove_lock", pdev->name);
+}
+
+static void pci_stop_root_bus(struct pci_bus *bus)
+{
+	struct pci_dev *pdev;
+
+	CHECK(rescan_lock.m.held);
+	list_for_each_entry(pdev, &bus->devices, bus_list)
+		stop_subtree(pdev);
+}
+
+static void pci_remove_root_bus(struct pci_bus *bus)
+{
+	struct pci_dev *pdev, *tmp;
+
+	list_for_each_entry_safe(pdev, tmp, &bus->devices, bus_list)
+		remove_subtree(pdev, false);
+}
+'''
+
+SWITCH_PREFIX = r'''
+/* --- drivers/thunderbolt/switch.c: the authorized attribute --- */
+#define ERESTARTNOINTR 513
+#define KOBJ_CHANGE 2
+typedef long ssize_t;
+struct tb_nhi_ops {
+	bool (*pci_tunnel_disapprove_begin)(struct tb_nhi *nhi, struct tb_switch *sw);
+	void (*pci_tunnel_disapprove_end)(struct tb_nhi *nhi, struct tb_switch *sw);
+};
+struct attribute { const char *name; };
+struct device_attribute { struct attribute attr; };
+struct kernfs_node { int unused; };
+static struct lockmodel kn_active = { .cls = L_KN };
+static struct kernfs_node authorized_kn;
+static bool tb_contended, restarted, disapprove_fail;
+static int pm_refs;
+static struct apple_nhi anhi;
+
+static struct tb_switch *tb_to_switch(struct device *dev) { return container_of(dev, struct tb_switch, dev); }
+static unsigned long long tb_route(const struct tb_switch *sw) { return sw->route; }
+
+static int kstrtouint(const char *s, unsigned int base, unsigned int *res)
+{
+	char *end;
+	unsigned long v = strtoul(s, &end, base);
+
+	if (end == s)
+		return -EINVAL;
+	*res = v;
+	return 0;
+}
+
+static int pm_runtime_get_sync(struct device *dev) { pm_refs++; return 0; }
+static void pm_runtime_mark_last_busy(struct device *dev) { }
+static void pm_runtime_put_autosuspend(struct device *dev) { pm_refs--; }
+static int kobject_uevent_env(struct kobject *kobj, int action, char *envp[]) { return 0; }
+
+static int restart_syscall(void)
+{
+	restarted = true;
+	return -ERESTARTNOINTR;
+}
+
+/* tb->lock is busy elsewhere (a hotplug or DP event) when the write arrives. */
+static bool mutex_trylock(struct mutex *l)
+{
+	if (l == &tb_lock && tb_contended)
+		return false;
+	lm_take_quiet(&l->m);
+	return true;
+}
+
+static struct kernfs_node *sysfs_break_active_protection(struct kobject *kobj,
+							 const struct attribute *attr)
+{
+	CHECK(kn_active.held);
+	lm_release(&kn_active);
+	return &authorized_kn;
+}
+
+static void sysfs_unbreak_active_protection(struct kernfs_node *kn)
+{
+	CHECK(kn == &authorized_kn);
+	lm_take_quiet(&kn_active);
+}
+
+/* The tb core, under tb->lock: children first (none here), then the router's tunnel. */
+static int disapprove_switch(struct device *dev, void *data)
+{
+	struct tb_switch *sw = tb_to_switch(dev);
+
+	CHECK(tb_lock.m.held);
+	if (sw->is_unplugged)
+		FAIL("disapproving a router that has gone");
+	if (disapprove_fail)
+		return -EIO;
+	if (sw->depth == 1) {
+		CHECK(!apple_nhi_pci_tunnel_deactivate(&anhi.nhi));
+		paths_down = true;
+	}
+	sw->authorized = 0;
+	return 0;
+}
+
+static int tb_domain_approve_switch(struct tb *tb, struct tb_switch *sw)
+{
+	CHECK(tb_lock.m.held);
+	if (sw->depth == 1) {
+		paths_down = false;
+		CHECK(!apple_nhi_pci_tunnel_post_activate(&anhi.nhi));
+	}
+	return 0;
+}
+
+static int tb_domain_approve_switch_key(struct tb *tb, struct tb_switch *sw) { return -EINVAL; }
+static int tb_domain_challenge_switch_key(struct tb *tb, struct tb_switch *sw) { return -EINVAL; }
 '''
 
 MAIN = r'''
@@ -495,9 +716,23 @@ static struct typec_thunderbolt_switch_dev tbt;
 static struct apple_cio acio;
 static struct apple_nhi anhi;
 
+static const struct tb_nhi_ops apple_tb_ops = {
+	.pci_tunnel_disapprove_begin = BEGIN_FN(apple_nhi_pci_tunnel_disapprove_begin),
+	.pci_tunnel_disapprove_end = apple_nhi_pci_tunnel_disapprove_end,
+};
+static struct tb_switch first_router, chained_router;
+static struct device_attribute dev_attr_authorized = { { "authorized" } };
+
 static void setup(void)
 {
 	memset(&acio, 0, sizeof(acio));
+	anhi.nhi.ops = &apple_tb_ops;
+	domain.nhi = &anhi.nhi;
+	first_router = (struct tb_switch){ .tb = &domain, .depth = 1, .route = 0x1, .authorized = 1 };
+	chained_router = (struct tb_switch){ .tb = &domain, .depth = 2, .route = 0x301, .authorized = 1 };
+	tb_contended = restarted = disapprove_fail = false;
+	before_tb_lock = NULL;
+	during_quiesce = NULL;
 	acio.dev = &cio_dev;
 	acio.tbt_switch = &tbt;
 	acio.pcie_tunnel_lock.m.cls = L_TUNNEL;
@@ -535,9 +770,22 @@ static int deactivate(void)
 	return ret;
 }
 
-/* tb_switch_set_authorized(): the hooks around a deauthorization, without tb->lock. */
-static struct tb_switch first_router = { .depth = 1 }, chained_router = { .depth = 2 };
+/* A write to the router's authorized attribute: kernfs holds its active reference around the store. */
+static long store(struct tb_switch *sw, const char *buf)
+{
+	long ret;
 
+	restarted = false;
+	lm_acquire(&kn_active);
+	ret = authorized_store(&sw->dev, &dev_attr_authorized, buf, strlen(buf));
+	lm_release(&kn_active);
+	CHECK(!atomic_depth && !pm_refs);
+	for (int i = 0; i < L_N; i++)
+		CHECK(!held[i]);
+	return ret;
+}
+
+/* The hooks alone, as a second writer on another fd would run them. */
 static void disapprove_begin(struct tb_switch *sw)
 {
 	CHECK(!tb_lock.m.held);
@@ -576,6 +824,11 @@ static void upstream_orders(void)
 	mutex_lock(&tb_lock);
 	mutex_unlock(&tb_lock);
 	mutex_unlock(&conn);
+	/* tb_handle_hotplug() -> tb_switch_remove() -> device_unregister(): drains the attribute */
+	mutex_lock(&tb_lock);
+	lm_acquire(&kn_active);
+	lm_release(&kn_active);
+	mutex_unlock(&tb_lock);
 }
 
 static int path[L_N + 1], depth;
@@ -630,6 +883,15 @@ static void case_lock_order(void)
 	run_work();
 	CHECK(apple_cio_stop_pcie_tunnel(&acio));
 	apple_cio_reopen_pcie_tunnel(&acio, true);
+	run_work();
+	check_acyclic();
+	/* A deauthorization and a new authorization through the attribute. */
+	router_live = true;
+	CHECK(store(&first_router, "0") == 1);
+	if (acio.pcie_tunnel_work.pending)
+		run_work();
+	check_acyclic();
+	CHECK(store(&first_router, "1") == 1);
 	run_work();
 	check_acyclic();
 	/* The callbacks only nest the hand-off spinlock in tb->lock. */
@@ -754,6 +1016,12 @@ static void case_retries_end(void)
 	CHECK((int)strlen(events) == APPLE_CIO_PCIE_BIND_RETRIES + 1);
 }
 
+static void queued_run(void)
+{
+	if (acio.pcie_tunnel_work.pending)
+		run_work();
+}
+
 static void case_deauthorize(void)
 {
 	setup();
@@ -763,27 +1031,22 @@ static void case_deauthorize(void)
 	CHECK(!strcmp(events, "A"));
 
 	/* A router behind the dock: not the host's tunnel. */
-	disapprove_begin(&chained_router);
-	CHECK(!strcmp(events, "A") && !acio.pcie_tunnel_held);
-	disapprove_end(&chained_router);
+	CHECK(store(&chained_router, "0") == 1);
+	CHECK(!strcmp(events, "A") && !acio.pcie_tunnel_holds && !chained_router.authorized);
 
 	/* The dock: removed and stopped while its tunnel is still up. */
-	disapprove_begin(&first_router);
-	CHECK(!strcmp(events, "AQ") && acio.pcie_tunnel_held);
-	/* A run queued meanwhile does not bring it back. */
 	mod_delayed_work(NULL, &acio.pcie_tunnel_work, 0);
-	run_work();
+	before_tb_lock = queued_run;	/* a run queued meanwhile gets in first */
+	CHECK(store(&first_router, "0") == 1);
+	CHECK(!restarted && !first_router.authorized && !strcmp(events, "AQ"));
+	CHECK(!acio.pcie_tunnel_holds && !acio.pcie_tunnel_requested);
+	queued_run();
 	CHECK(!strcmp(events, "AQ"));
-	CHECK(!deactivate());
-	run_work();
-	disapprove_end(&first_router);
-	CHECK(!acio.pcie_tunnel_held && !acio.pcie_tunnel_requested);
-	CHECK(!acio.pcie_tunnel_work.pending && !strcmp(events, "AQ"));
 
 	/* Authorized again: the hierarchy comes back. */
-	CHECK(!post_activate());
+	CHECK(store(&first_router, "1") == 1);
 	run_work();
-	CHECK(!strcmp(events, "AQA") && tbt.ready == 2);
+	CHECK(!strcmp(events, "AQA") && tbt.ready == 2 && first_router.authorized);
 }
 
 static void case_deauthorize_refused(void)
@@ -792,13 +1055,134 @@ static void case_deauthorize_refused(void)
 	router_live = true;
 	CHECK(!post_activate());
 	run_work();
-	disapprove_begin(&first_router);
-	CHECK(!strcmp(events, "AQ"));
-	/* The tunnel stays (no deactivation): the hierarchy comes back at the end. */
-	disapprove_end(&first_router);
-	CHECK(acio.pcie_tunnel_work.pending && !acio.pcie_tunnel_work.delay);
+	disapprove_fail = true;
+	CHECK(store(&first_router, "0") == -EIO);
+	/* The tunnel stays: the hierarchy comes back once the write ends. */
+	CHECK(!acio.pcie_tunnel_holds && acio.pcie_tunnel_work.pending && !acio.pcie_tunnel_work.delay);
 	run_work();
 	CHECK(!strcmp(events, "AQA") && tbt.ready == 2);
+}
+
+static void case_deauthorize_contended(void)
+{
+	setup();
+	router_live = true;
+	CHECK(!post_activate());
+	run_work();
+	/* tb->lock is busy: the write waits for it instead of restarting. */
+	tb_contended = true;
+	CHECK(store(&first_router, "0") == 1);
+	CHECK(!restarted && !strcmp(events, "AQ"));
+	queued_run();
+	CHECK(!strcmp(events, "AQ") && !acio.pcie_tunnel_holds);
+}
+
+static void unplug_first_router(void)
+{
+	/* tb_handle_hotplug(), under tb->lock */
+	mutex_lock(&tb_lock);
+	first_router.is_unplugged = true;
+	router_live = false;
+	CHECK(!apple_nhi_pci_tunnel_deactivate(&anhi.nhi));
+	paths_down = true;
+	/* tb_switch_remove() -> device_unregister() drains the attribute's active references. */
+	if (kn_active.held)
+		FAIL("router removal under tb->lock waits for the authorized store, which waits for PCI drivers");
+	lm_acquire(&kn_active);
+	lm_release(&kn_active);
+	mutex_unlock(&tb_lock);
+}
+
+static void case_deauthorize_unplug_race(void)
+{
+	setup();
+	router_live = true;
+	upstream_orders();
+	CHECK(!post_activate());
+	run_work();
+	/* The dock is unplugged while the write removes its functions. */
+	during_quiesce = unplug_first_router;
+	CHECK(store(&first_router, "0") == -ENODEV);
+	CHECK(!strcmp(events, "AQ") && !acio.pcie_tunnel_holds && !acio.pcie_tunnel_requested);
+	queued_run();
+	CHECK(!strcmp(events, "AQ"));
+	check_acyclic();
+}
+
+static void case_two_writers(void)
+{
+	setup();
+	router_live = true;
+	CHECK(!post_activate());
+	run_work();
+	/* Two writers on separate fds, the tunnel left up by both. */
+	disapprove_begin(&first_router);
+	disapprove_begin(&first_router);
+	CHECK(!strcmp(events, "AQ"));
+	disapprove_end(&first_router);
+	CHECK(!acio.pcie_tunnel_work.pending);
+	disapprove_end(&first_router);
+	CHECK(acio.pcie_tunnel_work.pending);
+	run_work();
+	CHECK(!strcmp(events, "AQA"));
+}
+
+static struct pci_bus root_bus, rp_bus, us_bus, ds1_bus;
+static struct pci_dev rp, us, ds1, ds2, behind, nic;
+static struct pci_host_bridge bridge;
+static struct apple_pcie_port port;
+static struct device host_dev;
+static struct platform_device host_pdev;
+
+/* A root port, the dock's switch and its downstream ports; ds1's IRQ thread is under way. */
+static void build_hierarchy(void)
+{
+	static const struct apple_pcie_hw hw = { .tunneled = true };
+
+	rp = (struct pci_dev){ .name = "root port", .irq = 30, .bridge = true };
+	us = (struct pci_dev){ .name = "dock upstream port", .irq = 31, .bridge = true };
+	ds1 = (struct pci_dev){ .name = "dock downstream port 1", .irq = 32, .bridge = true };
+	ds2 = (struct pci_dev){ .name = "dock downstream port 2", .irq = 33, .bridge = true };
+	behind = (struct pci_dev){ .name = "function behind the chained router" };
+	nic = (struct pci_dev){ .name = "dock network function", .irq = 34 };
+	list_init(&root_bus.devices); list_init(&rp_bus.devices);
+	list_init(&us_bus.devices); list_init(&ds1_bus.devices);
+	rp.subordinate = &rp_bus; us.subordinate = &us_bus; ds1.subordinate = &ds1_bus;
+	list_add_tail(&rp.bus_list, &root_bus.devices);
+	list_add_tail(&us.bus_list, &rp_bus.devices);
+	list_add_tail(&ds1.bus_list, &us_bus.devices);
+	list_add_tail(&ds2.bus_list, &us_bus.devices);
+	list_add_tail(&nic.bus_list, &us_bus.devices);
+	list_add_tail(&behind.bus_list, &ds1_bus.devices);
+	ndevs = 0;
+	devs[ndevs++] = &rp; devs[ndevs++] = &us; devs[ndevs++] = &ds1;
+	devs[ndevs++] = &ds2; devs[ndevs++] = &behind; devs[ndevs++] = &nic;
+	ds1.ist_running = true;
+	removals = ist_removals = port_stops = 0;
+	bridge = (struct pci_host_bridge){ .bus = &root_bus };
+	bridge.priv.hw = &hw;
+	list_init(&bridge.priv.ports);
+	port = (struct apple_pcie_port){ .started = true };
+	list_add_tail(&port.entry, &bridge.priv.ports);
+	drvdata = &bridge;
+}
+
+static void case_orderly_settles_hotplug(void)
+{
+	setup();
+	build_hierarchy();
+	CHECK(!apple_pcie_tunnel_remove_orderly(&host_dev, false));
+	CHECK(ist_removals == 1 && removals == 5 && bridge.priv.bus_stopped);
+	CHECK(!ds2.disconnected);	/* an orderly removal leaves them connected */
+}
+
+static void case_remove_settles_hotplug(void)
+{
+	setup();
+	build_hierarchy();
+	apple_pcie_remove(&host_pdev);
+	CHECK(ist_removals == 1 && removals == 5 && ds2.disconnected);
+	CHECK(!rescan_lock.m.held && !bus_sem_read);
 }
 
 static void case_quiesce_settles_hotplug(void)
@@ -859,15 +1243,20 @@ int main(void)
 	case_retries_end();
 	case_deauthorize();
 	case_deauthorize_refused();
+	case_deauthorize_contended();
+	case_deauthorize_unplug_race();
+	case_two_writers();
 	case_quiesce_settles_hotplug();
-	printf("cio-pcie-tunnel-lock-order: 11 cases passed\n");
+	case_orderly_settles_hotplug();
+	case_remove_settles_hotplug();
+	printf("cio-pcie-tunnel-lock-order: 16 cases passed\n");
 	return 0;
 }
 '''
 
 
 PCI_FUNCTIONS = ('apple_pcie_tunnel_add_bridge_irqs', 'apple_pcie_tunnel_settle_hotplug',
-                 'apple_pcie_tunnel_quiesce')
+                 'apple_pcie_tunnel_quiesce', 'apple_pcie_tunnel_remove_orderly', 'apple_pcie_remove')
 
 
 def build(ref, mutation):
@@ -878,7 +1267,12 @@ def build(ref, mutation):
                   for name, stub in OPTIONAL.items()})
     # Older revisions have no settle helpers: their quiesce runs alone.
     funcs.update({name: function(pci, name) for name in PCI_FUNCTIONS
-                  if name == 'apple_pcie_tunnel_quiesce' or name + '(' in pci})
+                  if name not in ('apple_pcie_tunnel_add_bridge_irqs', 'apple_pcie_tunnel_settle_hotplug')
+                  or name + '(' in pci})
+    sw = show(ref, SWITCH)
+    funcs.update({name: function(sw, name) for name in SWITCH_FUNCTIONS})
+    funcs.update({name: function(sw, name) if name + '(' in sw else stub
+                  for name, stub in SWITCH_OPTIONAL.items()})
     if mutation:
         name, old, new = MUTATIONS[mutation]
         if old not in funcs[name]:
@@ -891,7 +1285,14 @@ def build(ref, mutation):
                         ('APPLE_CIO_PCIE_BIND_RETRIES', 'APPLE_CIO_PCIE_BIND_WAIT_MS'))
     pcie = '\n\n'.join([struct(pci, 'apple_pcie_tunnel_irqs')] +
                         [funcs[n] for n in PCI_FUNCTIONS if n in funcs])
-    return PREFIX + defines + '\n' + acio + PCI_PREFIX + pcie + MAIN
+    switch = '\n\n'.join(funcs[n] for n in tuple(SWITCH_OPTIONAL) + SWITCH_FUNCTIONS)
+    # 26bbc670's begin returned nothing: its core ignored the result.
+    begin_void = re.search(r'static void apple_nhi_pci_tunnel_disapprove_begin', funcs[
+        'apple_nhi_pci_tunnel_disapprove_begin'])
+    begin = ('#define BEGIN_FN(f) ((bool (*)(struct tb_nhi *, struct tb_switch *))(void (*)(void))(f))\n'
+             if begin_void else '#define BEGIN_FN(f) (f)\n')
+    return (PREFIX + defines + '\n' + acio + PCI_PREFIX + pcie + SWITCH_PREFIX + switch + '\n'
+            + begin + MAIN)
 
 
 def main():
@@ -910,7 +1311,7 @@ def main():
         cfile, exe = out / 'cio-pcie-tunnel-lock-order.c', out / 'cio-pcie-tunnel-lock-order'
         cfile.write_text(code)
         subprocess.run([args.cc, '-std=gnu11', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
-                        '-Wno-unused-parameter', '-Wno-unused-function',
+                        '-Wno-unused-parameter', '-Wno-unused-function', '-Wno-format-overflow', '-Wno-sign-compare',
                         '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
                         str(cfile), '-o', str(exe)], check=True)
         res = subprocess.run([str(exe)], capture_output=True, text=True)
