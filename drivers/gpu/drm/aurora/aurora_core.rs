@@ -2605,6 +2605,27 @@ mod tests {
         );
         assert!(signaled(&out));
         assert_eq!(error(&out), EIO.to_errno());
+        /* A kept kick's fence: pending, and its own leaf, until it is resolved. */
+        let (c, sc) = comp.push(true).unwrap();
+        let out = shim::OutFence::new().unwrap().defer();
+        assert!(!shim::fence_is_signaled(out.raw()));
+        assert_eq!(shim::fence_leaves(&out, &mut leaves[3..4]), Some(1));
+        shim::out_resolve(&out, c.raw(), core::ptr::null_mut(), None);
+        assert!(!signaled(&out));
+        assert_eq!(shim::fence_leaves(&out, &mut leaves[4..]), Some(1));
+        assert_eq!(comp.retire_hardirq(sc, 1), 1);
+        assert!(signaled(&out));
+        assert_eq!(error(&out), 0);
+        /* Resolved with nothing pending and an error: ended at once with it. */
+        let out = shim::OutFence::new().unwrap().defer();
+        shim::out_resolve(
+            &out,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            Some(ECANCELED),
+        );
+        assert!(signaled(&out));
+        assert_eq!(error(&out), ECANCELED.to_errno());
     }
 
     #[test]

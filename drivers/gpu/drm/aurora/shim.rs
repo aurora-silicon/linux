@@ -136,12 +136,27 @@ extern "C" {
     ) -> i32;
     fn aurora_shim_out_alloc() -> *mut c_void;
     fn aurora_shim_out_free(prealloc: *mut c_void);
+    fn aurora_shim_out_init(prealloc: *mut c_void, error: c_int) -> *mut bindings::dma_fence;
+    fn aurora_shim_out_resolve(
+        fence: *mut bindings::dma_fence,
+        a: *mut bindings::dma_fence,
+        b: *mut bindings::dma_fence,
+        error: c_int,
+    );
     fn aurora_shim_out_arm(
         prealloc: *mut c_void,
         a: *mut bindings::dma_fence,
         b: *mut bindings::dma_fence,
         error: c_int,
     ) -> *mut bindings::dma_fence;
+    fn aurora_shim_backlog_alloc(
+        fn_cb: unsafe extern "C" fn(*mut c_void),
+        ctx: *mut c_void,
+    ) -> *mut c_void;
+    fn aurora_shim_backlog_kick(backlog: *mut c_void);
+    fn aurora_shim_backlog_arm(backlog: *mut c_void, fence: *mut bindings::dma_fence) -> bool;
+    fn aurora_shim_backlog_stop(backlog: *mut c_void);
+    fn aurora_shim_backlog_free(backlog: *mut c_void);
     fn aurora_shim_signal_draining(fences: *mut *mut bindings::dma_fence, n: c_uint);
     fn aurora_shim_tlbi_vmalle1os();
     fn aurora_shim_tlbi_aside1os(asid: u32);
@@ -777,6 +792,81 @@ impl OutFence {
         // SAFETY: `p` is an unarmed output fence from `aurora_shim_out_alloc`, which the armed
         // fence now owns; the caller passes live referenced (or null) fences.
         unsafe { kernel::dma_fence::Fence::from_raw(aurora_shim_out_arm(p, a, b, error)) }
+    }
+}
+
+impl OutFence {
+    /// A fence that stays pending until [`out_resolve`] gives it its children: what a deferred
+    /// kick's outputs get when it is accepted. Cannot fail.
+    pub(crate) fn defer(self) -> kernel::dma_fence::Fence {
+        let p = self.into_raw();
+        // SAFETY: `p` is an unarmed output fence from `aurora_shim_out_alloc`, which the fence
+        // now owns.
+        unsafe { kernel::dma_fence::Fence::from_raw(aurora_shim_out_init(p, 0)) }
+    }
+}
+
+/// Resolve `fence`, from [`OutFence::defer`]: it ends once `a` and `b` (either may be null) have,
+/// carrying `error` unless it took one of theirs first. Once per fence.
+pub(crate) fn out_resolve(
+    fence: &kernel::dma_fence::Fence,
+    a: *mut bindings::dma_fence,
+    b: *mut bindings::dma_fence,
+    error: Option<Error>,
+) {
+    let error = error.map_or(0, |e| e.to_errno());
+    // SAFETY: `fence` came from `OutFence::defer` and is resolved once; the caller passes live
+    // referenced (or null) fences.
+    unsafe { aurora_shim_out_resolve(kernel::dma_fence::RawDmaFence::raw(fence), a, b, error) }
+}
+
+/// The error `fence` signalled with (0 for none). Its error no longer changes once it has
+/// signalled, which the caller checked.
+pub(crate) fn fence_error(fence: *mut bindings::dma_fence) -> i32 {
+    // SAFETY: the caller holds a reference to `fence`, which has signalled.
+    unsafe { (*fence).error }
+}
+
+/// A queue's deferred publication (`aurora_shim_backlog_alloc`): a high-priority work item that
+/// runs a function, and one fence callback that queues it. Dropping it stops both, waiting for a
+/// run in progress.
+pub(crate) struct Backlog(core::ptr::NonNull<c_void>);
+
+// SAFETY: the C object synchronizes its work item and callback; arming is serialized by its user.
+unsafe impl Send for Backlog {}
+// SAFETY: as for `Send`.
+unsafe impl Sync for Backlog {}
+
+impl Backlog {
+    /// Run `fn_cb(ctx)` from the work item. `None` when the allocation fails.
+    pub(crate) fn new(fn_cb: unsafe extern "C" fn(*mut c_void), ctx: *mut c_void) -> Option<Self> {
+        // SAFETY: the caller keeps `ctx` valid until `stop` returns.
+        core::ptr::NonNull::new(unsafe { aurora_shim_backlog_alloc(fn_cb, ctx) }).map(Self)
+    }
+
+    /// Run the function soon.
+    pub(crate) fn kick(&self) {
+        // SAFETY: a live backlog object.
+        unsafe { aurora_shim_backlog_kick(self.0.as_ptr()) }
+    }
+
+    /// Run the function once `fence` has signalled: false when it has already. Callers
+    /// serialize this.
+    pub(crate) fn arm(&self, fence: &kernel::dma_fence::Fence) -> bool {
+        // SAFETY: a live backlog object; `fence` holds a reference.
+        unsafe {
+            aurora_shim_backlog_arm(self.0.as_ptr(), kernel::dma_fence::RawDmaFence::raw(fence))
+        }
+    }
+}
+
+impl Drop for Backlog {
+    fn drop(&mut self) {
+        // SAFETY: a live backlog object, stopped first so nothing runs or calls back after.
+        unsafe {
+            aurora_shim_backlog_stop(self.0.as_ptr());
+            aurora_shim_backlog_free(self.0.as_ptr());
+        }
     }
 }
 

@@ -112,8 +112,16 @@ int aurora_shim_fence_leaves(struct dma_fence *head, struct dma_fence **out,
 			     int capacity);
 void *aurora_shim_out_alloc(void);
 void aurora_shim_out_free(void *prealloc);
+struct dma_fence *aurora_shim_out_init(void *prealloc, int error);
+void aurora_shim_out_resolve(struct dma_fence *fence, struct dma_fence *a,
+			     struct dma_fence *b, int error);
 struct dma_fence *aurora_shim_out_arm(void *prealloc, struct dma_fence *a,
 				      struct dma_fence *b, int error);
+void *aurora_shim_backlog_alloc(void (*fn)(void *), void *ctx);
+void aurora_shim_backlog_kick(void *backlog);
+bool aurora_shim_backlog_arm(void *backlog, struct dma_fence *fence);
+void aurora_shim_backlog_stop(void *backlog);
+void aurora_shim_backlog_free(void *backlog);
 void aurora_shim_signal_draining(struct dma_fence **fences, unsigned int n);
 void aurora_shim_tlbi_vmalle1os(void);
 void aurora_shim_tlbi_aside1os(u32 asid);
@@ -1124,27 +1132,47 @@ void aurora_shim_out_free(void *prealloc)
 }
 
 /*
- * Arm @prealloc as a fence that signals once @a and @b (either may be NULL)
- * have. It carries @error (0 for none), or else the first error among them.
- * Armed with an error, it is what a submission's outputs get when the
- * submission failed after part of it was published. Never fails; the fence
- * owns @prealloc from here on.
+ * Initialize @prealloc as an output fence carrying @error (0 for none) whose
+ * children are not known yet. It stays pending, in every output it is
+ * installed in, until aurora_shim_out_resolve() gives them. A deferred kick's
+ * outputs get one at the ioctl, as stock's outputs get a submission's fence
+ * before its scheduler publishes it (g17/fence.rs `Outputs::publish`). The
+ * fence owns @prealloc from here on.
  */
-struct dma_fence *aurora_shim_out_arm(void *prealloc, struct dma_fence *a,
-				      struct dma_fence *b, int error)
+struct dma_fence *aurora_shim_out_init(void *prealloc, int error)
 {
 	struct aurora_out *out = prealloc;
-	unsigned int i, n = 0;
 
 	dma_fence_init(&out->base, &aurora_out_ops, &out->lock,
 		       dma_fence_context_alloc(1), 1);
 	out->base.error = error ?: AURORA_OUT_NO_ERROR;
-	if (a)
-		out->children[n++] = dma_fence_get(a);
-	if (b)
-		out->children[n++] = dma_fence_get(b);
-	/* The arming guard keeps it pending while the callbacks go in. */
-	atomic_set(&out->pending, n + 1);
+	/* The guard keeps it pending until it is resolved. */
+	atomic_set(&out->pending, 1);
+	return &out->base;
+}
+
+/*
+ * Give output fence @fence its children, @a and @b (either may be NULL), and
+ * @error if it carries none yet (0 for none), then drop its guard: it signals
+ * once they have, with the first error among them. Once per fence.
+ */
+void aurora_shim_out_resolve(struct dma_fence *fence, struct dma_fence *a,
+			     struct dma_fence *b, int error)
+{
+	struct aurora_out *out = container_of(fence, struct aurora_out, base);
+	struct dma_fence *given[2] = { a, b };
+	unsigned long flags;
+	unsigned int i, n = 0;
+
+	if (error < 0)
+		cmpxchg(&out->base.error, AURORA_OUT_NO_ERROR, error);
+	/* aurora_out_children() reads them under the lock. */
+	spin_lock_irqsave(&out->lock, flags);
+	for (i = 0; i < ARRAY_SIZE(given); i++)
+		if (given[i])
+			out->children[n++] = dma_fence_get(given[i]);
+	spin_unlock_irqrestore(&out->lock, flags);
+	atomic_add(n, &out->pending);
 	for (i = 0; i < n; i++) {
 		out->cbs[i].out = out;
 		dma_fence_get(&out->base);
@@ -1159,7 +1187,127 @@ struct dma_fence *aurora_shim_out_arm(void *prealloc, struct dma_fence *a,
 		dma_fence_get(&out->base);
 		aurora_out_complete(out);
 	}
-	return &out->base;
+}
+
+/*
+ * Arm @prealloc as a fence that signals once @a and @b (either may be NULL)
+ * have. It carries @error (0 for none), or else the first error among them.
+ * Armed with an error, it is what a submission's outputs get when the
+ * submission failed after part of it was published. Never fails; the fence
+ * owns @prealloc from here on.
+ */
+struct dma_fence *aurora_shim_out_arm(void *prealloc, struct dma_fence *a,
+				      struct dma_fence *b, int error)
+{
+	struct dma_fence *fence = aurora_shim_out_init(prealloc, error);
+
+	aurora_shim_out_resolve(fence, a, b, 0);
+	return fence;
+}
+
+/*
+ * A queue's deferred publication (queue.rs `Deferred`): a work item on the
+ * high-priority workqueue, and one callback on the fence its oldest deferred
+ * kick waits for, which queues it. Stock's submission worker works the same
+ * way, with one callback on its head job's first dependency that has not
+ * signalled (asahi_g17_rt_sub_arm_cb, g17/rt_events.c:273-360).
+ */
+struct aurora_backlog {
+	struct work_struct work;
+	struct dma_fence_cb cb;
+	/* The fence the callback was added to, with a reference; NULL for none. */
+	struct dma_fence *fence;
+	atomic_t fired;
+	void (*fn)(void *);
+	void *ctx;
+};
+
+static void aurora_backlog_work(struct work_struct *work)
+{
+	struct aurora_backlog *b = container_of(work, struct aurora_backlog, work);
+
+	b->fn(b->ctx);
+}
+
+static void aurora_backlog_cb(struct dma_fence *fence, struct dma_fence_cb *cb)
+{
+	struct aurora_backlog *b = container_of(cb, struct aurora_backlog, cb);
+
+	atomic_set_release(&b->fired, 1);
+	queue_work(system_highpri_wq, &b->work);
+}
+
+void *aurora_shim_backlog_alloc(void (*fn)(void *), void *ctx)
+{
+	struct aurora_backlog *b = kzalloc(sizeof(*b), GFP_KERNEL);
+
+	if (b) {
+		INIT_WORK(&b->work, aurora_backlog_work);
+		b->fn = fn;
+		b->ctx = ctx;
+	}
+	return b;
+}
+
+/* Run @backlog's function soon, in the work item. */
+void aurora_shim_backlog_kick(void *backlog)
+{
+	struct aurora_backlog *b = backlog;
+
+	queue_work(system_highpri_wq, &b->work);
+}
+
+/*
+ * Run @backlog's function once @fence has signalled: true when that is armed,
+ * false when @fence has signalled already. A callback still armed on another
+ * fence is removed first; one that runs meanwhile runs the function anyway.
+ * Calls are serialized by the caller.
+ */
+bool aurora_shim_backlog_arm(void *backlog, struct dma_fence *fence)
+{
+	struct aurora_backlog *b = backlog;
+
+	if (b->fence) {
+		if (!atomic_read_acquire(&b->fired)) {
+			if (b->fence == fence)
+				return true;
+			if (!dma_fence_remove_callback(b->fence, &b->cb))
+				return true;
+		}
+		dma_fence_put(b->fence);
+		b->fence = NULL;
+	}
+	atomic_set(&b->fired, 0);
+	b->fence = dma_fence_get(fence);
+	if (dma_fence_add_callback(fence, &b->cb, aurora_backlog_cb)) {
+		dma_fence_put(b->fence);
+		b->fence = NULL;
+		return false;
+	}
+	return true;
+}
+
+/*
+ * Stop @backlog for good: once this returns, its function runs no more and
+ * no callback is left. A callback runs under its fence's lock, which removing
+ * it takes.
+ */
+void aurora_shim_backlog_stop(void *backlog)
+{
+	struct aurora_backlog *b = backlog;
+
+	disable_work_sync(&b->work);
+	if (b->fence) {
+		dma_fence_remove_callback(b->fence, &b->cb);
+		dma_fence_put(b->fence);
+		b->fence = NULL;
+	}
+}
+
+/* Free a stopped @backlog. */
+void aurora_shim_backlog_free(void *backlog)
+{
+	kfree(backlog);
 }
 
 /*
@@ -1212,20 +1360,23 @@ void aurora_shim_signal_draining(struct dma_fence **fences, unsigned int n)
 	preempt_enable();
 }
 
-/* The children of output fence @fence, with references; 0 for any other fence. */
+/* The children of output fence @fence, with references; 0 for any other fence, or one not resolved. */
 static unsigned int aurora_out_children(struct dma_fence *fence,
 					struct dma_fence *children[2])
 {
 	struct aurora_out *out;
+	unsigned long flags;
 	unsigned int i, n = 0;
 
 	if (rcu_access_pointer(fence->ops) != &aurora_out_ops)
 		return 0;
-	/* Set before the fence was published, put only at its release. */
+	/* Set once (aurora_shim_out_resolve), put only at its release. */
 	out = container_of(fence, struct aurora_out, base);
+	spin_lock_irqsave(&out->lock, flags);
 	for (i = 0; i < ARRAY_SIZE(out->children); i++)
 		if (out->children[i])
 			children[n++] = dma_fence_get(out->children[i]);
+	spin_unlock_irqrestore(&out->lock, flags);
 	return n;
 }
 

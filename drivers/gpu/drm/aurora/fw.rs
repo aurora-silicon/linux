@@ -683,6 +683,15 @@ const KICK_GATE_DRAIN_MS: u32 = 5000;
 
 /// RAII claim held across Classic 27.2 submission publication so no competing VM
 /// can slip through `classic_begin_*` before `classic_note_*` publishes the fence.
+/// What a Classic publication claim found (`Firmware::classic_begin_compute`).
+pub(crate) enum ClassicClaim<'a> {
+    /// The claim, held until the command is published.
+    Held(ClassicSubmitGuard<'a>),
+    /// Another VM's work keeps the command out: that work's fence, or none while another VM's
+    /// claim is still publishing.
+    Blocked(Option<Fence>),
+}
+
 pub(crate) struct ClassicSubmitGuard<'a> {
     fw: &'a Firmware,
     vm_id: u32,
@@ -5365,124 +5374,67 @@ impl Firmware {
         }
     }
 
-    /// Classic 27.2 cross-VM safety: atomically wait for any active or mid-publish Compute
-    /// or Render of another VM and hold a publish claim until `classic_note_compute()` runs
-    /// (protects shared compute `uma_slot = 1` and eliminates cross-VM compute/render races).
-    pub(crate) fn classic_begin_compute(
-        &self,
-        vm_id: u32,
-        wait_ms: u32,
-    ) -> Result<ClassicSubmitGuard<'_>> {
-        let mut pub_wait_us = 0u32;
-        let max_pub_wait_us = wait_ms.saturating_mul(1000);
-        loop {
-            if !self.is_healthy() {
-                return Err(EIO);
-            }
-            let mut to_wait: KVec<Fence> = KVec::new();
-            let peer_pub = {
-                let mut tr = self.classic_engine_track.lock();
-                let mut i = 0usize;
-                while i < tr.active_comps.len() {
-                    if shim::fence_is_signaled(tr.active_comps[i].1.raw()) {
-                        let _ = tr.active_comps.swap_remove(i);
-                    } else {
-                        if tr.active_comps[i].0 != vm_id {
-                            let _ = to_wait.push(tr.active_comps[i].1.clone(), GFP_KERNEL);
-                        }
-                        i += 1;
-                    }
-                }
-                let mut j = 0usize;
-                while j < tr.active_renders.len() {
-                    if shim::fence_is_signaled(tr.active_renders[j].1.raw()) {
-                        let _ = tr.active_renders.swap_remove(j);
-                    } else {
-                        if tr.active_renders[j].0 != vm_id {
-                            let _ = to_wait.push(tr.active_renders[j].1.clone(), GFP_KERNEL);
-                        }
-                        j += 1;
-                    }
-                }
-                let peer = tr.pub_comps.iter().any(|&id| id != vm_id)
-                    || tr.pub_renders.iter().any(|&id| id != vm_id);
-                if to_wait.is_empty() && !peer {
-                    /* Room for this claim's `classic_note_compute`, which runs in the kick gate
-                     * and must not allocate: one entry per claim still publishing. */
-                    let pending = tr.pub_comps.len() + 1;
-                    tr.active_comps.reserve(pending, GFP_KERNEL)?;
-                    tr.pub_comps.push(vm_id, GFP_KERNEL)?;
-                    return Ok(ClassicSubmitGuard {
-                        fw: self,
-                        vm_id,
-                        is_compute: true,
-                        mesh: false,
-                    });
-                }
-                peer
-            };
-            if !to_wait.is_empty() {
-                Self::wait_fence_list(&to_wait, wait_ms)?;
-            } else if peer_pub {
-                if pub_wait_us >= max_pub_wait_us {
-                    return Err(ETIMEDOUT);
-                }
-                /* A killed client leaves at once, as from the fence waits (interruptible). */
-                if shim::cond_resched_or_fatal() {
-                    return Err(EINTR);
-                }
-                fsleep(Delta::from_micros(50));
-                pub_wait_us = pub_wait_us.saturating_add(50);
-            }
+    /// Classic 27.2 cross-VM safety: claim the publication of a compute of `vm_id` (it shares
+    /// UMA slot 1 with every other VM's compute), held until `classic_note_compute()` runs, or
+    /// report what keeps it out: another VM's active compute or render, or another VM's
+    /// claim still publishing. The caller then defers the command (`queue.rs` `Deferred`), as
+    /// stock's G16 engine keeps such a command in its pending list and never waits in the
+    /// ioctl (g16/engine.rs:1-13, g16/job.rs:3-15).
+    pub(crate) fn classic_begin_compute(&self, vm_id: u32) -> Result<ClassicClaim<'_>> {
+        if !self.is_healthy() {
+            return Err(EIO);
         }
+        let mut tr = self.classic_engine_track.lock();
+        let mut to_wait: KVec<Fence> = KVec::new();
+        other_vms_fences(&mut tr.active_comps, vm_id, &mut to_wait);
+        other_vms_fences(&mut tr.active_renders, vm_id, &mut to_wait);
+        if let Some(f) = to_wait.pop() {
+            return Ok(ClassicClaim::Blocked(Some(f)));
+        }
+        if tr.pub_comps.iter().any(|&id| id != vm_id)
+            || tr.pub_renders.iter().any(|&id| id != vm_id)
+        {
+            return Ok(ClassicClaim::Blocked(None));
+        }
+        /* Room for this claim's `classic_note_compute`, which runs in the kick gate and must
+         * not allocate: one entry per claim still publishing. */
+        let pending = tr.pub_comps.len() + 1;
+        tr.active_comps.reserve(pending, GFP_KERNEL)?;
+        tr.pub_comps.push(vm_id, GFP_KERNEL)?;
+        Ok(ClassicClaim::Held(ClassicSubmitGuard {
+            fw: self,
+            vm_id,
+            is_compute: true,
+            mesh: false,
+        }))
     }
 
-    /// Classic 27.2 cross-VM safety: atomically wait for any active or mid-publish Compute of
-    /// another VM and hold a render publish claim until `classic_note_render()` runs. Renders
-    /// of different VMs on distinct pairs still overlap in parallel unless either has mesh
-    /// shading (`mesh`), as stock g16/engine.rs:203-213 and 1597-1604 keep them apart.
-    pub(crate) fn classic_begin_render(
-        &self,
-        vm_id: u32,
-        mesh: bool,
-        wait_ms: u32,
-    ) -> Result<ClassicSubmitGuard<'_>> {
-        let mut pub_wait_us = 0u32;
-        let max_pub_wait_us = wait_ms.saturating_mul(1000);
-        loop {
-            if !self.is_healthy() {
-                return Err(EIO);
-            }
-            let mut to_wait: KVec<Fence> = KVec::new();
-            let peer_pub = {
-                let mut tr = self.classic_engine_track.lock();
-                let peer = tr.render_blockers(vm_id, mesh, &mut to_wait);
-                if to_wait.is_empty() && !peer {
-                    /* Room for this claim's `classic_note_render`, as in `classic_begin_compute`. */
-                    tr.claim_render(vm_id, mesh)?;
-                    return Ok(ClassicSubmitGuard {
-                        fw: self,
-                        vm_id,
-                        is_compute: false,
-                        mesh,
-                    });
-                }
-                peer
-            };
-            if !to_wait.is_empty() {
-                Self::wait_fence_list(&to_wait, wait_ms)?;
-            } else if peer_pub {
-                if pub_wait_us >= max_pub_wait_us {
-                    return Err(ETIMEDOUT);
-                }
-                /* A killed client leaves at once, as from the fence waits (interruptible). */
-                if shim::cond_resched_or_fatal() {
-                    return Err(EINTR);
-                }
-                fsleep(Delta::from_micros(50));
-                pub_wait_us = pub_wait_us.saturating_add(50);
-            }
+    /// Classic 27.2 cross-VM safety: claim the publication of a render of `vm_id`, held until
+    /// `classic_note_render()` runs, or report what keeps it out (another VM's active or
+    /// publishing compute), as `classic_begin_compute` does. Renders of different VMs on
+    /// distinct pairs still overlap in parallel unless either has mesh shading (`mesh`), as
+    /// stock g16/engine.rs:203-213 and 1597-1604 keep them apart.
+    pub(crate) fn classic_begin_render(&self, vm_id: u32, mesh: bool) -> Result<ClassicClaim<'_>> {
+        if !self.is_healthy() {
+            return Err(EIO);
         }
+        let mut tr = self.classic_engine_track.lock();
+        let mut to_wait: KVec<Fence> = KVec::new();
+        let peer = tr.render_blockers(vm_id, mesh, &mut to_wait);
+        if let Some(f) = to_wait.pop() {
+            return Ok(ClassicClaim::Blocked(Some(f)));
+        }
+        if peer {
+            return Ok(ClassicClaim::Blocked(None));
+        }
+        /* Room for this claim's `classic_note_render`, as in `classic_begin_compute`. */
+        tr.claim_render(vm_id, mesh)?;
+        Ok(ClassicClaim::Held(ClassicSubmitGuard {
+            fw: self,
+            vm_id,
+            is_compute: false,
+            mesh,
+        }))
     }
 
     /// Record a published Classic compute of `vm_id`, in the kick gate: the entry was reserved
