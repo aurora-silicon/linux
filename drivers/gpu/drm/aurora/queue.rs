@@ -1346,6 +1346,36 @@ const TVB_EXTENSION_BLOCKS: usize = 64;
 /// How long a refused or short busy growth waits before the next (stock `SHRINK_PERIOD_NS`).
 const TVB_GROWTH_RETRY: Delta = Delta::from_secs(1);
 
+/// What a render with mesh shading does about a G17P tiler heap of `blocks` blocks that should
+/// hold `required` before it runs (`SksmRenderGraph::grow_tvb`), with the pair `idle` or busy, a
+/// busy growth `deferred` within the last `TVB_GROWTH_RETRY`, and the device's memory `admitted`
+/// for a busy growth. Only `Grow` allocates: a KICK leaves it to the backlog worker.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) enum TvbStep {
+    /// The heap holds it, or a busy growth is not tried again yet: nothing to do.
+    Hold,
+    /// A busy growth the device's memory does not admit: not tried again for a while.
+    Defer,
+    /// Grow the heap, on an idle pair to `required` or failing, on a busy one as far as it goes.
+    Grow { idle: bool },
+}
+
+pub(crate) const fn tvb_step(
+    blocks: usize,
+    required: usize,
+    idle: bool,
+    deferred: bool,
+    admitted: bool,
+) -> TvbStep {
+    if blocks >= required || (!idle && deferred) {
+        TvbStep::Hold
+    } else if !idle && !admitted {
+        TvbStep::Defer
+    } else {
+        TvbStep::Grow { idle }
+    }
+}
+
 /// Tiler heap extensions mapped in `vm` and not yet in their graph: each leaves `vm` before it
 /// is freed.
 struct PendingExtensions<'a> {
@@ -3996,38 +4026,21 @@ impl SksmRenderGraph {
     /// device's memory more than an eighth below its limit (stock `busy_target`,
     /// `busy_growth_admitted`); whatever stops a busy growth, the pair keeps the heap it has,
     /// the render goes on, and the growth is not tried again for a second (`defer_growth`,
-    /// `prepare.rs:993-1000`). Runs in the KICK pre-check with `ensure_targets`.
+    /// `prepare.rs:993-1000`). The step is planned first, without allocating (`tvb_growth`): a
+    /// KICK keeps a render that grows for the backlog worker, which grows the heap here.
     fn grow_tvb(
         &mut self,
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         vm: &Vm,
         required: usize,
+        idle: bool,
     ) -> Result {
         let blocks = self.tvb_blocks + self.tvb_grown;
         if blocks >= required {
             return Ok(());
         }
         let want = required - blocks;
-        let idle = self.is_drained();
         let now = Instant::<Monotonic>::now();
-        if !idle {
-            if self
-                .tvb_deferred
-                .is_some_and(|t| now - t < TVB_GROWTH_RETRY)
-            {
-                return Ok(());
-            }
-            let bytes = (want * self.tvb_blk_bytes) as u64;
-            let admitted = ddev.registration_data_with(|reg| {
-                let limit = reg.topo.memory_limit;
-                let used = reg.mem_bytes.load(Ordering::Relaxed).max(0) as u64;
-                used.saturating_add(bytes) <= limit - limit / 8
-            });
-            if !admitted {
-                self.tvb_deferred = Some(now);
-                return Ok(());
-            }
-        }
         let grown = self.append_tvb(ddev, vm, blocks, want, idle);
         if !matches!(grown, Ok(true)) {
             self.tvb_deferred = Some(now);
@@ -4036,6 +4049,37 @@ impl SksmRenderGraph {
             Err(_) if !idle => Ok(()),
             grown => grown.map(|_| ()),
         }
+    }
+
+    /// G17P: what a render with mesh shading does about the tiler heap before it runs, as stock
+    /// plans `host_growth_target` (`tvb_step`). Never allocates; a busy growth the device's memory
+    /// does not admit is noted (`tvb_deferred`) and not tried again for `TVB_GROWTH_RETRY`.
+    fn tvb_growth(
+        &mut self,
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        required: usize,
+    ) -> TvbStep {
+        let blocks = self.tvb_blocks + self.tvb_grown;
+        if blocks >= required {
+            return TvbStep::Hold;
+        }
+        let idle = self.is_drained();
+        let now = Instant::<Monotonic>::now();
+        let deferred = self
+            .tvb_deferred
+            .is_some_and(|t| now - t < TVB_GROWTH_RETRY);
+        let bytes = ((required - blocks) * self.tvb_blk_bytes) as u64;
+        let admitted = idle
+            || ddev.registration_data_with(|reg| {
+                let limit = reg.topo.memory_limit;
+                let used = reg.mem_bytes.load(Ordering::Relaxed).max(0) as u64;
+                used.saturating_add(bytes) <= limit - limit / 8
+            });
+        let step = tvb_step(blocks, required, idle, deferred, admitted);
+        if step == TvbStep::Defer {
+            self.tvb_deferred = Some(now);
+        }
+        step
     }
 
     /// Allocate up to `want` blocks for a heap of `blocks` blocks and add them to the PB graph
@@ -6595,12 +6639,24 @@ impl Queue {
                             );
                             return Err(r.err);
                         }
+                        /* G17P: the tiler heap of a render with mesh shading grows on the backlog
+                         * worker, as stock grows it at publication (`host_growth_target`,
+                         * g17/runtime/render/prepare.rs:925-990): the KICK keeps a render that
+                         * grows it, and the rest of the KICK, for the worker. */
                         if !self.spec.is_m5_family()
                             && cmd.render.render_flags
                                 & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT
                                 != 0
                         {
-                            sr.grow_tvb(ddev, &self.vm, G17P_MESH_TVB_BLOCKS)?;
+                            if let TvbStep::Grow { idle } =
+                                sr.tvb_growth(ddev, G17P_MESH_TVB_BLOCKS)
+                            {
+                                if prepare_on_worker(false, ring_prod.is_some()) {
+                                    blocked = Some((ci, tmp_cons, None));
+                                    return Err(EAGAIN);
+                                }
+                                sr.grow_tvb(ddev, &self.vm, G17P_MESH_TVB_BLOCKS, idle)?;
+                            }
                         }
                         /* M5: a render whose object stage is an API task stage runs with the TA
                          * mesh rendering buffer, which its graph maps at the first such render,

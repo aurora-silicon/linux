@@ -4649,6 +4649,35 @@ mod tests {
         assert!(kept(!waits(Some(2), 2, true), true));
     }
 
+    /// G17P: the tiler heap of a render with mesh shading grows on the backlog worker, as stock
+    /// grows it at publication (`host_growth_target`, g17/runtime/render/prepare.rs:925-990).
+    /// The step is planned without allocating; only a growth is kept from a KICK. An idle pair
+    /// always grows to the floor; a busy one grows unless it was deferred within the last
+    /// second, and is deferred when the device's memory does not admit the growth.
+    #[test]
+    fn test_g17p_tvb_growth_on_worker() {
+        use queue::{prepare_on_worker as kept, tvb_step as step, TvbStep};
+        /* (blocks, required, idle, deferred, admitted) */
+        assert_eq!(step(64, 64, true, false, true), TvbStep::Hold);
+        assert_eq!(step(80, 64, false, false, true), TvbStep::Hold);
+        assert_eq!(
+            step(48, 64, true, true, false),
+            TvbStep::Grow { idle: true }
+        );
+        assert_eq!(step(48, 64, false, true, true), TvbStep::Hold);
+        assert_eq!(step(48, 64, false, false, false), TvbStep::Defer);
+        assert_eq!(
+            step(48, 64, false, false, true),
+            TvbStep::Grow { idle: false }
+        );
+        /* Only a growth is kept from a KICK; the worker grows inline. */
+        for s in [TvbStep::Hold, TvbStep::Defer, TvbStep::Grow { idle: true }] {
+            let grows = matches!(s, TvbStep::Grow { .. });
+            assert_eq!(kept(!grows, true), grows);
+            assert!(!kept(!grows, false));
+        }
+    }
+
     /// The backlog worker builds a queue's graphs without holding its lock: a second KICK during
     /// a build takes the lock at once, as stock's submit never waits for its publication worker
     /// (g17/runtime.rs:4838-4896). What was built is put in place under the lock, or handed back
