@@ -755,7 +755,7 @@ static void dcp_hdcp_queue(struct dcp_hdcp *h, struct apple_epic_service *servic
 }
 
 /* Whether DCP announced @service as an HDCP 1.x session. */
-static bool dcp_hdcp_is_hdcp1(struct dcp_hdcp *h, struct apple_epic_service *service)
+static bool __maybe_unused dcp_hdcp_is_hdcp1(struct dcp_hdcp *h, struct apple_epic_service *service)
 {
 	unsigned long flags;
 	bool ret;
