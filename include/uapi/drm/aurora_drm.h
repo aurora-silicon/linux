@@ -246,8 +246,12 @@ struct drm_aurora_gem_mmap_offset {
 
 /*
  * Queue priorities. On SKSM a queue's priority is its firmware priority class
- * (HIGH 1, MEDIUM 2, LOW 3). LOW and MEDIUM are accepted; HIGH and REALTIME are
- * refused with EINVAL.
+ * (HIGH 1, MEDIUM 2, LOW 3). Classic firmware has one class for every queue and
+ * each kick is published at once, so there it orders nothing.
+ *
+ * HIGH needs CAP_SYS_NICE, DRM master on this device, or DRM master on an active
+ * KMS display device; otherwise QUEUE_CREATE fails with EACCES, and userspace
+ * may fall back to MEDIUM. REALTIME is reserved and refused with EINVAL.
  */
 enum drm_aurora_queue_priority {
 	DRM_AURORA_PRIORITY_LOW		= 0,

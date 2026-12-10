@@ -639,13 +639,22 @@ impl AuroraFile {
         args: &mut uapi::drm_aurora_queue_create,
         file: &drm::File<Self>,
     ) -> Result<u32> {
-        /* HIGH and REALTIME are refused before any claim, as stock checks the request first
-         * (file.rs:2056-2087), so a process at its share asking for HIGH sees EINVAL, not
-         * ENOSPC. */
+        /* Checked before any claim, as stock checks the request first (file.rs:2043-2080), so a
+         * process at its share asking for HIGH without the right sees EACCES, not ENOSPC:
+         * REALTIME stays reserved; HIGH needs CAP_SYS_NICE, DRM master on this device, or DRM
+         * master of an active KMS display (a compositor that opens the render node). */
         if args.flags != 0
-            || args.priority > uapi::drm_aurora_queue_priority_DRM_AURORA_PRIORITY_MEDIUM
+            || args.priority >= uapi::drm_aurora_queue_priority_DRM_AURORA_PRIORITY_REALTIME
         {
             return Err(EINVAL);
+        }
+        if args.priority == uapi::drm_aurora_queue_priority_DRM_AURORA_PRIORITY_HIGH
+            // SAFETY: `capable()` reads the current ioctl task's credentials.
+            && !unsafe { bindings::capable(bindings::CAP_SYS_NICE as i32) }
+            && !file.is_current_master()
+            && !drm::file::current_is_kms_master()
+        {
+            return Err(EACCES);
         }
         let vm = file.inner().find_vm(args.vm_id)?;
         /* The queue holds this claim for its compute QID; a quarantine takes it over. */
