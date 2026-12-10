@@ -355,12 +355,39 @@ err:
 	spin_unlock_irqrestore(&helper->damage_lock, flags);
 }
 
+/**
+ * drm_fb_helper_in_system_sleep - check whether the fbdev's device is in a system sleep
+ * @helper: driver-allocated fbdev helper
+ *
+ * From the device's PM prepare until its own resume, its memory may be
+ * unreachable. Examples are a PCIe link or a USB4 tunnel that is down until
+ * the noirq or early resume of the bridges above the device. A CPU write to
+ * it then is lost at best, and an asynchronous SError on some SoCs.
+ *
+ * Returns:
+ * True while the PM core has the device prepared for a system sleep.
+ */
+bool drm_fb_helper_in_system_sleep(struct drm_fb_helper *helper)
+{
+	struct device *dev = helper->dev->dev;
+
+	/* A bit-field the PM core owns: READ_ONCE() can't take it. */
+	return dev && dev->power.is_prepared;
+}
+EXPORT_SYMBOL(drm_fb_helper_in_system_sleep);
+
 static void drm_fb_helper_damage_work(struct work_struct *work)
 {
 	struct drm_fb_helper *helper = container_of(work, struct drm_fb_helper, damage_work);
 
 	if (helper->info->state != FBINFO_STATE_RUNNING)
 		return;
+
+	/* The damage stays accumulated: the first damage after the resume blits it. */
+	if (drm_fb_helper_in_system_sleep(helper)) {
+		drm_dbg(helper->dev, "fbdev damage held in a system sleep\n");
+		return;
+	}
 
 	drm_fb_helper_fb_dirty(helper);
 }
