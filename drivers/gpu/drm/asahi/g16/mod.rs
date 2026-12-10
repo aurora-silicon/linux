@@ -212,8 +212,9 @@ const FEED_WORK: u64 = 3;
 const UNBOUND_POLL_WORK: u64 = 4;
 /// Work item ID of the idle render UMA pool shrink work (`5000` ms).
 const UMA_SHRINK_WORK: u64 = 5;
-/// Capacity hint for `drm_syncobj_wait` during active submit bursts (mirroring G17's wait hint).
-const WAIT_UTIL_MIN: u32 = 512;
+/// Capacity hint for `drm_syncobj_wait` during active submit bursts (strictly above M3 Max
+/// T6031 E-core cpu_capacity=550 so `util_fits_cpu()` steers active waiters onto P-cores).
+const WAIT_UTIL_MIN: u32 = 768;
 const WAIT_HINT_MS: u32 = 8;
 const WAIT_HINT_GAP_NS: u64 = 4_000_000;
 const WAIT_HINT_STREAK_ON: u32 = 8;
@@ -520,8 +521,11 @@ impl Shared {
     pub(crate) fn note_submitter(&self) {
         let cpu = kernel::cpu::CpuId::current();
         self.submitter.store(cpu.as_u32(), Ordering::Relaxed);
+        // `events_unbound` is only queued when pipelined (`active_flights >= 2`). Avoid taking
+        // global `wq_pool_mutex` via `apply_workqueue_attrs()` on idle/depth-1 SUBMIT ioctls.
         let pinned = self.unbound_cluster_cpu.load(Ordering::Acquire);
-        if pinned != cpu.as_u32()
+        if self.active_flights.load(Ordering::Relaxed) >= 1
+            && pinned != cpu.as_u32()
             && !kernel::cpu::CpuId::from_u32(pinned)
                 .is_some_and(|p| kernel::cpumask::Cpumask::cluster_of(p).test(cpu))
             && self

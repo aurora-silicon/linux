@@ -2207,16 +2207,18 @@ impl Firmware {
                 &mut s.fs_ticks,
                 crate::usage::Engine::Fragment,
             );
-        } else if f.computes == 1 && f.renders == 0 && ticks[0] != 0 {
-            add_interval(
-                ticks[0],
-                ticks[1],
-                &mut s.cdm_ticks,
-                crate::usage::Engine::Compute,
-            );
-            if ticks[1] >= ticks[0] {
-                cdm_flight_ticks = ticks[1] - ticks[0];
-                cdm_counted = 1;
+        } else if f.computes == 1 && f.renders == 0 {
+            if ticks[0] != 0 {
+                add_interval(
+                    ticks[0],
+                    ticks[1],
+                    &mut s.cdm_ticks,
+                    crate::usage::Engine::Compute,
+                );
+                if ticks[1] >= ticks[0] {
+                    cdm_flight_ticks = ticks[1] - ticks[0];
+                    cdm_counted = 1;
+                }
             }
         } else {
             // Multi-command prefix fallback: read each member's internal timestamp cells.
