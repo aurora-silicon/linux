@@ -1871,7 +1871,52 @@ enum Blame {
     Guilty(u32),
     /// Unconfirmed, the first time: the VM's work is discarded with everyone's, the VM kept.
     Collateral(u32),
+    /// The progress rule over the running renders (`g17p_progress_verdict`).
+    Running(G17pProgress),
     None,
+}
+
+/// The progress rule's verdict at a G17P restart (`g17p_progress_verdict`), as ASID bit masks:
+/// the VMs with a running render, those guilty among them, and those whose VM had failed before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct G17pProgress {
+    pub(crate) suspects: u64,
+    pub(crate) guilty: u64,
+    pub(crate) failed: u64,
+}
+
+/// The progress rule at a G17P restart over the render pairs with a running render (tiler
+/// started, fragment end unwritten): `(asid, repeated, failed)` for each, `repeated` when the
+/// pair had a running render at the previous restart too and none of its work ran to its end
+/// since (`StampSlot::running_before`), `failed` when its VM had failed before. Each such VM is
+/// suspected. Those whose VM had failed come first and alone are guilty, as stock's `culprit`
+/// takes a VM an earlier recovery found guilty (g17/runtime/render/recovery.rs:116-132); else
+/// those with a repeated pair are. A hang never retires its render, so its pair is running at
+/// each restart without progress in between; an innocent's work runs and retires between them.
+/// The cost: a slow innocent whose renders are running at two restarts in a row, its pair
+/// retiring nothing in between, is convicted. `None` without a running render.
+pub(crate) fn g17p_progress_verdict(
+    running: impl IntoIterator<Item = (u32, bool, bool)>,
+) -> Option<G17pProgress> {
+    let mut v = G17pProgress {
+        suspects: 0,
+        guilty: 0,
+        failed: 0,
+    };
+    for (asid, repeated, failed) in running {
+        let bit = 1u64 << (asid & 63);
+        v.suspects |= bit;
+        if repeated {
+            v.guilty |= bit;
+        }
+        if failed {
+            v.failed |= bit;
+        }
+    }
+    if v.failed != 0 {
+        v.guilty = v.failed;
+    }
+    (v.suspects != 0).then_some(v)
 }
 
 /// What the device's work did lately, for the SKSM watchdog's sharing rule: the newest
@@ -6968,25 +7013,36 @@ impl Firmware {
         }
     }
 
-    /// G17P: whose fault a firmware restart is, read while firmware is halted in phase 1, as
-    /// stock attributes one (`recovery::service`, g17/recovery.rs:311-366, and `classify`).
-    /// The restart names a queue (`blamed_qid`, the restart record's stamp field: stock
+    /// G17P: whose fault a firmware restart is, read while firmware is halted in phase 1. The
+    /// restart names a queue (`blamed_qid`, the restart record's stamp field: stock
     /// `Event::Restart`, g17/fw/channels.rs:52-60, `State::request`, g17/recovery.rs:277-301),
-    /// which can be a bystander's whose render waits behind the hang. So:
+    /// which can be a bystander's whose render waits behind the hang. So, in this order:
     /// - What completed before the halt retires now.
     /// - A page fault (`fault_asid`) names its VM: guilty (`fault_override`).
-    /// - Else the running render (tiler started, fragment end unwritten) whose tiler started
-    ///   first is the hang, and its VM's running pairs are suspected; without one, the blamed
-    ///   pair's oldest unfinished render reading unstarted leaves the firmware's blame standing,
-    ///   and a blamed pair with nothing unfinished has no culprit (`render_culprit` and
-    ///   `culprit`, g17/runtime/render/recovery.rs:45-141; `front_untouched` and `running`,
-    ///   g17/queue/render.rs:2678-2725). A blamed compute queue keeps the firmware's blame
-    ///   (`host_fallback`).
-    /// - That blame is unconfirmed: the first time, its pair's work is collateral, discarded
-    ///   with everything else in flight while its VM keeps its device, and the pair is marked;
-    ///   a later restart that blames it again with none of its work retired in between makes
-    ///   its VM guilty (`collateral_before`, `note_collateral`, g17/recovery.rs:171-182; the
-    ///   rule in `classify`).
+    /// - Else every VM with a running render (tiler started, fragment end unwritten) is
+    ///   suspected, by the progress rule (`g17p_progress_verdict`). One whose VM failed before
+    ///   comes first and is guilty, as stock's `culprit` takes a VM an earlier recovery found
+    ///   guilty. Otherwise a VM is guilty only when one of its render pairs had a running render
+    ///   at the previous restart too, with none of the pair's work run to its end in between
+    ///   (`StampSlot::running_before`); the rest are collateral, their work discarded and their
+    ///   devices kept.
+    /// - Without a running render, the blamed pair's oldest fresh render decides as stock's
+    ///   `culprit` does: reading unstarted, the firmware's blame stands unconfirmed; with every
+    ///   render finished there is no culprit. A blamed compute queue keeps the firmware's blame
+    ///   (`host_fallback`). Such blame is collateral the first time, and the pair is marked; a
+    ///   later restart that blames it again with none of its work retired in between makes its
+    ///   VM guilty (`collateral_before`, `note_collateral`, g17/recovery.rs:171-182; the rule in
+    ///   `classify`).
+    ///
+    /// Not stock: stock takes the running render whose tiler started first as the hang and
+    /// suspects its VM, collateral once (`culprit`, g17/runtime/render/recovery.rs:96-141). On the
+    /// J700 integ-4p8 render-shared row the firmware's blame was right at 4 of its 5 restarts,
+    /// and the earliest tiler start named the innocent at 2 of them (gens 3 and 5): its frames
+    /// were running when the hang restarted the GPU. A render that really hangs never retires,
+    /// so its pair runs a render at each restart without progress in between, while an
+    /// innocent's work runs and retires between restarts; no threshold on tiler starts is
+    /// needed. The cost: a slow innocent whose renders are still running at two restarts in a
+    /// row, its pair retiring nothing in between, is convicted.
     ///
     /// Which pending commands then fail, and which run after the restart, is
     /// `StampSlot::mark_g17p_restart`'s, from the pass records; the firmware's recovery table is
@@ -7003,6 +7059,8 @@ impl Firmware {
     ) -> G17pVerdict {
         let slots = self.slots.lock();
         let verdict_gen = self.slot_reg_gen.load(Ordering::Relaxed);
+        /* The restart's number: the recoveries before it. */
+        let restart = self.reset_generation();
         for ent in slots.iter().flatten() {
             // SAFETY: as in `retire_qid_hardirq`.
             let hw_stamp = unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) };
@@ -7019,20 +7077,19 @@ impl Firmware {
                     && (qid == blamed_qid || e.aux_qid as i32 == blamed_qid)
             })
             .map(|(_, e)| e);
-        /* The running render whose tiler started first; each one is logged with how long before
-         * the halt its tiler started, on the pass records' timebase, as stock logs its evidence
-         * (`render_culprit`, g17/runtime/render/recovery.rs:53-64). */
+        /* Each running render is logged with how long before the halt its tiler started, on
+         * the pass records' timebase, as stock logs its evidence (`render_culprit`,
+         * g17/runtime/render/recovery.rs:53-64). */
         let now_ns = shim::counter_to_ns(shim::timer_counter(), shim::timer_freq());
-        let mut running: Option<(u64, u32)> = None;
-        for (qid, e) in slots
-            .iter()
-            .enumerate()
-            .filter_map(|(qid, o)| o.as_ref().map(|e| (qid, e)))
-            .filter(|(_, e)| is_render(e))
-        {
-            let Some(start) = e.slot.g17p_running_start() else {
-                continue;
-            };
+        let running = || {
+            slots
+                .iter()
+                .enumerate()
+                .filter_map(|(qid, o)| o.as_ref().map(|e| (qid, e)))
+                .filter(|(_, e)| is_render(e))
+                .filter_map(|(qid, e)| e.slot.g17p_running_start().map(|start| (qid, e, start)))
+        };
+        for (qid, e, start) in running() {
             if !self.raw_dev.is_null() {
                 // SAFETY: `raw_dev` is live for `Firmware` lifetime.
                 let dev: &kernel::device::Device =
@@ -7052,21 +7109,20 @@ impl Firmware {
                     age_us,
                 );
             }
-            if running.is_none_or(|(first, _)| start < first) {
-                running = Some((start, e.asid));
-            }
         }
+        let progress = g17p_progress_verdict(
+            running().map(|(_, e, _)| (e.asid, e.slot.running_before(restart), e.slot.vm_failed())),
+        );
         let (verdict, why) = if fault_asid != 0 {
             (Blame::Guilty(fault_asid), "a GPU page fault of its VM")
-        } else if let Some((_, asid)) = running {
-            /* Its VM's running pairs are suspected. */
-            let suspects = slots.iter().flatten().filter(|e| {
-                e.asid == asid && is_render(e) && e.slot.g17p_running_start().is_some()
-            });
-            (
-                Self::unconfirmed(asid, suspects),
-                "its render was the first one running",
-            )
+        } else if let Some(progress) = progress {
+            /* Every running pair is marked: for the progress rule at the next restart, and as
+             * stock marks the pairs it suspects. */
+            for (_, e, _) in running() {
+                e.slot.note_running(restart);
+                e.slot.note_collateral();
+            }
+            (Blame::Running(progress), "")
         } else {
             match blamed {
                 None => (Blame::None, "the blamed queue has no owner"),
@@ -7093,27 +7149,52 @@ impl Firmware {
             }
         };
         drop(slots);
+        let guilty = match verdict {
+            Blame::Guilty(asid) => 1u64 << (asid & 63),
+            Blame::Running(p) => p.guilty,
+            Blame::Collateral(_) | Blame::None => 0,
+        };
         if !self.raw_dev.is_null() {
             // SAFETY: `raw_dev` is live for `Firmware` lifetime.
             let dev: &kernel::device::Device =
                 unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+            /* One line per VM, each naming the firmware's blame beside it. */
+            let line = |asid: u32, is_guilty: bool, why: &str| {
+                if is_guilty {
+                    dev_warn!(
+                        dev,
+                        "G17P recovery gen {}: firmware blamed queue {}; asid {} guilty: {}\n",
+                        gen,
+                        blamed_qid,
+                        asid,
+                        why,
+                    );
+                } else {
+                    dev_warn!(
+                        dev,
+                        "G17P recovery gen {}: firmware blamed queue {}; asid {} collateral, its work discarded and its device kept: {}\n",
+                        gen,
+                        blamed_qid,
+                        asid,
+                        why,
+                    );
+                }
+            };
             match verdict {
-                Blame::Guilty(asid) => dev_warn!(
-                    dev,
-                    "G17P recovery gen {}: firmware blamed queue {}; asid {} guilty: {}\n",
-                    gen,
-                    blamed_qid,
-                    asid,
-                    why,
-                ),
-                Blame::Collateral(asid) => dev_warn!(
-                    dev,
-                    "G17P recovery gen {}: firmware blamed queue {}; asid {} collateral, its work discarded and its device kept: {}\n",
-                    gen,
-                    blamed_qid,
-                    asid,
-                    why,
-                ),
+                Blame::Guilty(asid) => line(asid, true, why),
+                Blame::Collateral(asid) => line(asid, false, why),
+                Blame::Running(p) => {
+                    for asid in (0..64u32).filter(|a| p.suspects & (1u64 << a) != 0) {
+                        let why = if p.guilty & (1u64 << asid) == 0 {
+                            "its render was running"
+                        } else if p.failed != 0 {
+                            "its VM had failed before this restart"
+                        } else {
+                            "its render pair was running at the previous restart too, and none of its work ran to its end since"
+                        };
+                        line(asid, p.guilty & (1u64 << asid) != 0, why);
+                    }
+                }
                 Blame::None => dev_warn!(
                     dev,
                     "G17P recovery gen {}: firmware blamed queue {}; no culprit: {}\n",
@@ -7124,10 +7205,7 @@ impl Firmware {
             }
         }
         G17pVerdict {
-            guilty: match verdict {
-                Blame::Guilty(asid) => 1u64 << (asid & 63),
-                _ => 0,
-            },
+            guilty,
             before: if fault_asid != 0 && fault_gen != 0 {
                 fault_gen
             } else {

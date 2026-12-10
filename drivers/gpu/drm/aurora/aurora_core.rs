@@ -3481,6 +3481,142 @@ mod tests {
         assert!(sksm_renew(&mut h, 60_000, 2000, false, Some(false)));
     }
 
+    /// The J700 integ-4p8 render-shared row (2026-12-10): the innocent client, asid 5, renders
+    /// on pair queues 0/1, and the hang client, asid 6, on 2/3. Gen 3, firmware blamed queue 3:
+    /// both running, asid 5's tiler started at 7093672330 (128085 us before the halt), asid
+    /// 6's at 7093793734 (123027 us). The restart interrupts both; the innocent's next frames
+    /// run and retire, the hang client submits its hang again. Gen 4, firmware blamed queue 44
+    /// (a compute queue): both running, asid 5 at 7096786816 (171969 us), asid 6 at 7096782320
+    /// (172157 us). Stock's earliest tiler start named the innocent at gen 3 and the hang only at
+    /// gen 4, collateral once; the progress rule makes both collateral at gen 3 and convicts
+    /// the hang at gen 4. The innocent frame that ran in between has no pass in the log: its
+    /// words are `test_g17p_restart_marks`'s finished ones.
+    #[test]
+    fn test_g17p_progress_rule_j700_row() {
+        use fence::FwTimes;
+        use fw::{g17p_progress_verdict, G17pProgress};
+        let new_slot = |qid| {
+            kernel::sync::Arc::pin_init(
+                fence::StampSlot::new_with_base(qid, 0, core::ptr::null_mut()),
+                GFP_KERNEL,
+            )
+        };
+        let (inn, hang) = (ok!(new_slot(1)), ok!(new_slot(3)));
+        let push = |slot: &fence::StampSlot, p: *const u64| {
+            Value::value(slot.push_full(
+                &mut Value::value(slot.prepare(false))?,
+                None,
+                FwTimes::G17pRender(p),
+            ))
+        };
+        let both = (1u64 << 5) | (1u64 << 6);
+        /* Gen 3: the restart's number is the recoveries before it (the render-alone step's two). */
+        let inn3: [u64; 2] = [7_093_672_330, 0];
+        let hang3: [u64; 2] = [7_093_793_734, 0];
+        let (_i1, si1) = ok!(push(&inn, inn3.as_ptr()));
+        let (_h1, sh1) = ok!(push(&hang, hang3.as_ptr()));
+        assert_eq!(inn.g17p_running_start(), Some(7_093_672_330));
+        assert_eq!(hang.g17p_running_start(), Some(7_093_793_734));
+        let v3 = g17p_progress_verdict([
+            (5, inn.running_before(2), inn.vm_failed()),
+            (6, hang.running_before(2), hang.vm_failed()),
+        ]);
+        assert_eq!(
+            v3,
+            Some(G17pProgress {
+                suspects: both,
+                guilty: 0,
+                failed: 0,
+            })
+        );
+        inn.note_running(2);
+        hang.note_running(2);
+        assert_eq!(inn.mark_g17p_restart(false), (1, 0));
+        assert_eq!(hang.mark_g17p_restart(false), (1, 0));
+        assert_eq!(inn.retire_hardirq(si1, 1), 1);
+        assert_eq!(hang.retire_hardirq(sh1, 1), 1);
+        /* The interrupted renders do not count as progress; the innocent's next frame does. */
+        assert!(inn.running_before(3) && hang.running_before(3));
+        let frame: [u64; 2] = [100, 200];
+        let (_i2, si2) = ok!(push(&inn, frame.as_ptr()));
+        assert_eq!(inn.retire_hardirq(si2, 1), 1);
+        assert!(!inn.running_before(3));
+        /* Gen 4. */
+        let inn4: [u64; 2] = [7_096_786_816, 0];
+        let hang4: [u64; 2] = [7_096_782_320, 0];
+        let (_i3, _) = ok!(push(&inn, inn4.as_ptr()));
+        let (_h2, _) = ok!(push(&hang, hang4.as_ptr()));
+        let v4 = g17p_progress_verdict([
+            (5, inn.running_before(3), inn.vm_failed()),
+            (6, hang.running_before(3), hang.vm_failed()),
+        ]);
+        assert_eq!(
+            v4,
+            Some(G17pProgress {
+                suspects: both,
+                guilty: 1u64 << 6,
+                failed: 0,
+            })
+        );
+        /* No running render: the blamed pair's front decides instead. */
+        assert_eq!(g17p_progress_verdict([]), None);
+    }
+
+    /// The progress rule's cost, accepted: a slow innocent whose render is running at a restart,
+    /// and whose next render is running at the next one with nothing of its pair retired in
+    /// between, is convicted. A restart in between at which it runs nothing breaks the run, and
+    /// a VM that had failed before comes first. The tiler starts are the J700 row's innocent
+    /// renders (`test_g17p_progress_rule_j700_row`).
+    #[test]
+    fn test_g17p_progress_rule_slow_innocent() {
+        use fence::FwTimes;
+        use fw::{g17p_progress_verdict, G17pProgress};
+        let slot = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(1, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let push = |p: *const u64| {
+            Value::value(slot.push_full(
+                &mut Value::value(slot.prepare(false))?,
+                None,
+                FwTimes::G17pRender(p),
+            ))
+        };
+        let first: [u64; 2] = [7_093_672_330, 0];
+        let second: [u64; 2] = [7_096_786_816, 0];
+        let (_f1, s1) = ok!(push(first.as_ptr()));
+        assert!(!slot.running_before(7));
+        slot.note_running(7);
+        assert_eq!(slot.mark_g17p_restart(false), (1, 0));
+        assert_eq!(slot.retire_hardirq(s1, 1), 1);
+        let (_f2, s2) = ok!(push(second.as_ptr()));
+        assert!(slot.running_before(8));
+        assert_eq!(
+            g17p_progress_verdict([(5, slot.running_before(8), false)]),
+            Some(G17pProgress {
+                suspects: 1u64 << 5,
+                guilty: 1u64 << 5,
+                failed: 0,
+            })
+        );
+        /* Running at restarts 7 and 9 only: not two in a row. */
+        assert!(!slot.running_before(9));
+        slot.note_running(8);
+        assert_eq!(slot.mark_g17p_restart(false), (1, 0));
+        assert_eq!(slot.retire_hardirq(s2, 1), 1);
+        assert!(!slot.running_before(10));
+        /* A VM that had failed before is guilty first, alone. */
+        assert_eq!(
+            g17p_progress_verdict([(5, true, false), (6, false, true)]),
+            Some(G17pProgress {
+                suspects: (1u64 << 5) | (1u64 << 6),
+                guilty: 1u64 << 6,
+                failed: 1u64 << 6,
+            })
+        );
+        assert!(!slot.vm_failed());
+    }
+
     #[test]
     fn test_g17p_collateral_mark() {
         let slot = ok!(kernel::sync::Arc::pin_init(

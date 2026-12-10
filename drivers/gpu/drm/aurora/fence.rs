@@ -552,6 +552,10 @@ pub(crate) struct StampSlot {
     /// G17P render pair: a firmware restart blamed its work as collateral while
     /// `newest_executed` read `mark - 1` (`note_collateral`); 0 for none.
     collateral: AtomicU64,
+    /// G17P render pair: the last firmware restart it had a running render at, by the number of
+    /// recoveries before it, and `newest_executed + 1` then (`note_running`); 0 for none.
+    running_restart: AtomicU64,
+    running_mark: AtomicU64,
     /// The latest publication ordinal among the commands this slot retired after running them:
     /// failed, cancelled and unexecuted ones do not count (stock clears a pair's collateral mark
     /// only on an executed retirement, g17/queue/render.rs:2976-2998).
@@ -644,6 +648,8 @@ impl StampSlot {
             allowance_ms: AtomicU32::new(0),
             watchdog_kill: AtomicU64::new(0),
             collateral: AtomicU64::new(0),
+            running_restart: AtomicU64::new(0),
+            running_mark: AtomicU64::new(0),
             newest_executed: AtomicU64::new(0),
             heavy_run: AtomicU8::new(0),
         })
@@ -1124,6 +1130,35 @@ impl StampSlot {
     pub(crate) fn collateral_before(&self) -> bool {
         let mark = self.collateral.load(Ordering::Acquire);
         mark != 0 && self.newest_executed.load(Ordering::Acquire) + 1 == mark
+    }
+
+    /// G17P render pair: it has a running render at the firmware restart `restart` (the number
+    /// of recoveries before it), read while firmware is halted (`running_before`).
+    pub(crate) fn note_running(&self, restart: u64) {
+        let newest = self.newest_executed.load(Ordering::Acquire);
+        self.running_restart.store(restart, Ordering::Relaxed);
+        self.running_mark.store(newest + 1, Ordering::Release);
+    }
+
+    /// Whether this pair had a running render at the restart before `restart` too, and none of
+    /// its work ran to its end since (`note_running`): the work it runs makes no progress across
+    /// restarts. An executed retirement clears it, as it clears the collateral mark.
+    pub(crate) fn running_before(&self, restart: u64) -> bool {
+        let mark = self.running_mark.load(Ordering::Acquire);
+        mark != 0
+            && self.running_restart.load(Ordering::Relaxed).wrapping_add(1) == restart
+            && self.newest_executed.load(Ordering::Acquire) + 1 == mark
+    }
+
+    /// Whether the VM of this slot's work has failed already, its status no longer OK
+    /// (`note_fault_hardirq`): a restart, a fault or the watchdog found it guilty before.
+    pub(crate) fn vm_failed(&self) -> bool {
+        let g = self.inner.lock();
+        let ptr = g.vm_status_ptr;
+        // SAFETY: `vm_status_ptr` is valid while attached under `SpinLockIrq`, held here.
+        !ptr.is_null()
+            && unsafe { core::ptr::read_volatile(&raw const (*ptr).status) }
+                != uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_OK
     }
 
     /// SKSM: the watchdog allowance of this slot's queue, ms.
