@@ -206,10 +206,12 @@ fn cross_vm_render_conflict(
     pair: usize,
     mesh_output: bool,
 ) -> bool {
-    !Arc::ptr_eq(&f.job.vm, vm)
-        && (f.computes != 0
-            || (f.renders != 0
-                && (f.render_pair as usize == pair || f.mesh_output || mesh_output)))
+    // No render beside compute of any VM, the same VM included (linux#5407: on G16 a render
+    // overlapping a long compute dispatch loses the device).
+    f.computes != 0
+        || (!Arc::ptr_eq(&f.job.vm, vm)
+            && f.renders != 0
+            && (f.render_pair as usize == pair || f.mesh_output || mesh_output))
 }
 
 /// Resolved ring-barrier placement for one render pass (legacy, `FRAGMENT_BARRIERS`, or
@@ -861,9 +863,12 @@ impl Engine {
     /// least recently, then submission order. `QueueState::priority` is
     /// `DRM_ASAHI_PRIORITY_REALTIME - priority` as `file.rs` passes it, so a smaller value
     /// outranks.
-    fn pick(&self) -> Option<usize> {
+    fn pick(&self, hold_compute: bool) -> Option<usize> {
         let mut best: Option<usize> = None;
         for (i, job) in self.pending.iter().enumerate() {
+            if hold_compute && is_compute_next(job) {
+                continue;
+            }
             // Exact per-command predecessors may retire before their entire job. Let the
             // predecessor job advance rather than idling behind a waiting younger job.
             if matches!(job.check_command_dependencies(job.progress.sent()), Err(e) if e == EAGAIN)
@@ -898,6 +903,11 @@ impl Engine {
 /// A command from the retained userspace snapshot.
 fn command(job: &Job, k: u32) -> Option<&Command> {
     job.commands.get(k as usize)
+}
+
+/// Whether `job`'s next unsent command is a compute dispatch.
+fn is_compute_next(job: &Job) -> bool {
+    matches!(command(job, job.progress.sent()), Some(Command::Compute(_)))
 }
 
 /// Pushes a job's completion; [`Job::complete`] only acts the first time.
@@ -1232,7 +1242,8 @@ impl Firmware {
         {
             self.engine.handoff_avoid_pipes = 0;
             self.engine.handoff_avoid_pairs = 0;
-            let Some(index) = self.engine.pick() else {
+            let hold_compute = self.render_waits_on_compute();
+            let Some(index) = self.engine.pick(hold_compute) else {
                 break;
             };
             let mut job = self.engine.pending[index].clone();
@@ -1267,7 +1278,7 @@ impl Firmware {
                     if i == index || (i > index && Arc::ptr_eq(&cand.queue, &job.queue)) {
                         continue;
                     }
-                    if !self.can_queue_behind(cand) {
+                    if (hold_compute && is_compute_next(cand)) || !self.can_queue_behind(cand) {
                         continue;
                     }
                     // Preserve per-queue FIFO: never jump a later job of a queue ahead of
@@ -1574,6 +1585,24 @@ impl Firmware {
         (0..sizes::RENDER_PAIRS).min_by_key(|&pair| load[pair])
     }
 
+    /// Whether a ready render at the head of its queue is waiting for compute flights to retire
+    /// (renders never run beside compute, see [`Self::needs_engine_drain`]). While one is, no
+    /// further compute is published, so the render waits only for the compute already in
+    /// flight rather than for whatever the compute queues keep submitting.
+    fn render_waits_on_compute(&self) -> bool {
+        self.engine.flights.iter().any(|f| f.computes != 0)
+            && self.engine.pending.iter().enumerate().any(|(i, job)| {
+                matches!(command(job, job.progress.sent()), Some(Command::Render(_)))
+                    && !self.engine.pending[..i]
+                        .iter()
+                        .any(|e| Arc::ptr_eq(&e.queue, &job.queue))
+                    && !matches!(
+                        job.check_command_dependencies(job.progress.sent()),
+                        Err(e) if e == EAGAIN
+                    )
+            })
+    }
+
     /// Whether `job` requires `self.engine.flights` to drain to empty before it can
     /// publish (so `alt`-class bypass must not keep refilling the engine ahead of it).
     fn needs_engine_drain(&self, job: &Arc<Job>) -> bool {
@@ -1596,7 +1625,8 @@ impl Firmware {
                     || f.initbm
                     || (is_compute && scs_compute_conflict(f, &job.vm, is_rt_compute))
                     || (is_compute && compute_uma_conflict(f, &job.vm, uma_mask))
-                    || (is_render && f.computes != 0 && !Arc::ptr_eq(&f.job.vm, &job.vm))
+                    // Render waits for compute of any VM, the same VM included (linux#5407).
+                    || (is_render && f.computes != 0)
                     || (is_render
                         && f.renders != 0
                         && (f.mesh_output || is_mesh_render)
