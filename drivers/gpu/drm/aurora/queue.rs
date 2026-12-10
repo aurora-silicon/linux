@@ -6257,6 +6257,14 @@ impl Queue {
                             if g.classic_comp.is_none() {
                                 return Err(ENODEV);
                             }
+                            /* The VM's first compute: its pool is made on the backlog worker. */
+                            if prepare_on_worker(
+                                self.vm.classic_compute_ready(),
+                                ring_prod.is_some(),
+                            ) {
+                                blocked = Some((ci, tmp_cons, None));
+                                return Err(EAGAIN);
+                            }
                             self.vm.ensure_classic_compute_mapped(ddev, &self.fw)?;
                         } else {
                             let probe_geo = ClassicGeometry::new(
@@ -9645,18 +9653,24 @@ impl Queue {
     /// the claim for. Each is put in place under the lock once built (`build_unlocked`), so a
     /// KICK never waits for a build. What cannot be built is left to the publication, which
     /// reports it. Classic: the VM's render pair a kept render needs, leased, prepared and
-    /// mapped here (`Vm::ensure_classic_render_ready`), under the claim its KICK took.
+    /// mapped here (`Vm::ensure_classic_render_ready`), under the claim its KICK took, and the
+    /// VM's compute pool a kept compute needs (`Vm::ensure_classic_compute_mapped`).
     fn prebuild(&self, ddev: &AuroraDrmDevice<kernel::drm::Registered>) {
         let classic = self.spec.is_classic();
         if classic {
             let compute = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
-            let renders = {
+            let (computes, renders) = {
                 let g = self.inner.lock();
-                g.backlog
-                    .iter()
-                    .flat_map(|d| d.cmds.iter().skip(d.next))
-                    .any(|c| c.pkt_type != compute)
+                let rest = || g.backlog.iter().flat_map(|d| d.cmds.iter().skip(d.next));
+                (
+                    rest().any(|c| c.pkt_type == compute),
+                    rest().any(|c| c.pkt_type != compute),
+                )
             };
+            /* The VM's compute pool a kept compute needs, made here, outside the queue's lock. */
+            if computes && !self.vm.classic_compute_ready() {
+                let _ = self.vm.ensure_classic_compute_mapped(ddev, &self.fw);
+            }
             if renders {
                 /* An error is the publication's to report: it leases again (`kick_core`). */
                 let _ = self

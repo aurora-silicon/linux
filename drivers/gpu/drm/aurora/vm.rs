@@ -799,6 +799,9 @@ pub(crate) struct Vm {
     target_window: Mutex<VaArena>,
     #[pin]
     classic_compute_state: Mutex<Option<KBox<VmClassicComputeState>>>,
+    /// Set once `classic_compute_state` holds the VM's compute pool, mapped: a KICK checks it
+    /// without the lock a first compute's allocation holds (`classic_compute_ready`).
+    classic_compute_mapped: AtomicBool,
     #[pin]
     pub(crate) classic_render_pipe: Mutex<Option<VmClassicRenderState>>,
     /// Set, under `classic_render_pipe`, while a backlog worker prepares the pair without that
@@ -916,6 +919,7 @@ impl Vm {
                     target_arena_end(true),
                 )),
                 classic_compute_state <- new_mutex!(None),
+                classic_compute_mapped: AtomicBool::new(false),
                 classic_render_pipe <- new_mutex!(None),
                 classic_render_preparing: AtomicBool::new(false),
                 classic_render_prep <- new_mutex!(()),
@@ -1831,7 +1835,11 @@ impl Vm {
 
     /// Lazily create the device-lifetime TTB1 UMA manager (once per device) and private
     /// per-VM Classic 27.2 compute TTB0 backing pages inside `[0x70_0400_0000..0x70_060c_0000)`.
-    /// Every VM owns its own physical compute pool pages — zero cross-VM sharing.
+    /// Every VM owns its own physical compute pool pages — zero cross-VM sharing. On the backlog
+    /// worker: about 32 MiB allocated, zeroed and mapped, which a KICK never does
+    /// (`classic_compute_ready`). Beyond stock's G16, which makes its pool, of the same size, in
+    /// its submit (`SharedComputeUma::new` from `Cache::prepare`, g16/resources.rs:2585-2610;
+    /// `POOL_BYTES`, g16/hw.rs:1644).
     pub(crate) fn ensure_classic_compute_mapped(
         &self,
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
@@ -1938,7 +1946,15 @@ impl Vm {
             }
         }
         *st_guard = Some(state);
+        self.classic_compute_mapped.store(true, Ordering::Release);
         Ok(())
+    }
+
+    /// Whether the VM's Classic compute pool is made and mapped (`ensure_classic_compute_mapped`):
+    /// until it is, a KICK keeps the VM's first compute, and the rest of the KICK, for the backlog
+    /// worker, which makes it (`Queue::prebuild`).
+    pub(crate) fn classic_compute_ready(&self) -> bool {
+        self.classic_compute_mapped.load(Ordering::Acquire)
     }
 
     /// Monotonically advance the Classic 27.2 compute UMA submission counter by 1 right

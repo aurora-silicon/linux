@@ -4478,6 +4478,20 @@ mod tests {
         assert!(!kept(false, false));
     }
 
+    /// Classic: a VM's first compute is kept for the backlog worker, which makes the VM's compute
+    /// pool (about 32 MiB allocated, zeroed and mapped), beyond stock's G16, which makes it in its
+    /// submit (g16/resources.rs:2585-2610): a KICK never allocates. Once the pool is there, a KICK
+    /// publishes the VM's computes inline.
+    #[test]
+    fn test_classic_compute_pool_on_worker() {
+        use queue::prepare_on_worker as kept;
+        /* No pool yet: the KICK keeps the compute, the worker makes the pool. */
+        assert!(kept(false, true));
+        assert!(!kept(false, false));
+        /* Made and mapped: inline. */
+        assert!(!kept(true, true));
+    }
+
     /// The backlog worker builds a queue's graphs without holding its lock: a second KICK during
     /// a build takes the lock at once, as stock's submit never waits for its publication worker
     /// (g17/runtime.rs:4838-4896). What was built is put in place under the lock, or handed back
