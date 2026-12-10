@@ -408,30 +408,6 @@ impl PgTable {
         Ok(self.l2[l1].as_ref().ok_or(ENOMEM)?.l3_cpu[l2_idx])
     }
 
-    pub(crate) fn map_page_raw(&mut self, va: u64, pte: u64) -> Result {
-        if (va & ((PAGE_SIZE as u64) - 1)) != 0 {
-            return Err(EINVAL);
-        }
-        let l1 = ((va >> L1_SHIFT) as usize) & (self.l1_count - 1);
-        let l2 = ((va >> L2_SHIFT) as usize) & (PT_ENTRIES - 1);
-        let l3 = ((va >> L3_SHIFT) as usize) & (PT_ENTRIES - 1);
-        let tbl = self.get_l3(l1, l2, true)?;
-        // SAFETY: `l3 < PT_ENTRIES` and `tbl` is a valid L3 page.
-        let old = unsafe { core::ptr::read_volatile(tbl.add(l3)) };
-        // SAFETY: `l3 < PT_ENTRIES` and `tbl` is a valid L3 page.
-        unsafe { core::ptr::write_volatile(tbl.add(l3), pte) };
-        if self.clean_tables {
-            // SAFETY: inside the L3 page.
-            shim::clean_range(unsafe { tbl.add(l3).cast::<u8>() }, 8);
-        }
-        if (old & PTE_VALID) == 0 {
-            if let Some(ref mut entry) = self.l2[l1] {
-                entry.l3_mapped[l2] = entry.l3_mapped[l2].saturating_add(1);
-            }
-        }
-        Ok(())
-    }
-
     /// Allocate every L2/L3 table `[va, va + size)` needs, so that a following `write_user`
     /// over that range cannot fail. Stops with `EINTR` when a fatal signal is pending. Writes
     /// no leaf entry: on error, tables allocated so far stay linked and empty until
@@ -465,6 +441,13 @@ impl PgTable {
         prot: u32,
         phys: impl Fn(usize) -> u64,
     ) {
+        self.write_leaves(va, size, |i| encode_user_pte(phys(i), prot));
+    }
+
+    /// Write leaf entries `pte(i)` over `[va, va + size)`, which `prepare` has covered: each L3
+    /// table's run of entries at once, cleaned once without a barrier (the caller's barrier and
+    /// TLB invalidation follow). Never fails and never stops on a signal.
+    fn write_leaves(&mut self, va: u64, size: u64, pte: impl Fn(usize) -> u64) {
         let total_pages = (size / (PAGE_SIZE as u64)) as usize;
         let mut idx = 0usize;
         while idx < total_pages {
@@ -488,7 +471,7 @@ impl PgTable {
             }
             let mut newly_mapped = 0u16;
             for j in 0..run {
-                let pte = encode_user_pte(phys(idx + j), prot);
+                let pte = pte(idx + j);
                 // SAFETY: `l3 + j < PT_ENTRIES` and `tbl` is a valid L3 page.
                 let old = unsafe { core::ptr::read_volatile(tbl.add(l3 + j)) };
                 // SAFETY: `l3 + j < PT_ENTRIES` and `tbl` is a valid L3 page.
@@ -546,39 +529,43 @@ impl PgTable {
         Ok(())
     }
 
+    /// `map_fw_pages` for the physically contiguous range at `phys`.
     pub(crate) fn map_fw_range(&mut self, va: u64, phys: u64, size: u64, attrs: u64) -> Result {
         let mask = (PAGE_SIZE as u64) - 1;
         if size == 0 || (va & mask) != 0 || (size & mask) != 0 {
             return Err(EINVAL);
         }
-        let mut off = 0u64;
-        while off < size {
-            if let Err(e) = self.map_page_raw(va + off, encode_fw_pte(phys + off, attrs)) {
-                if off != 0 {
-                    self.unmap_range(va, off);
-                }
-                return Err(e);
-            }
-            off += PAGE_SIZE as u64;
+        if let Err(e) = self.prepare(va, size) {
+            self.reclaim_empty(va, size);
+            return Err(e);
         }
+        self.write_leaves(va, size, |i| {
+            encode_fw_pte(phys + (i as u64) * (PAGE_SIZE as u64), attrs)
+        });
         shim::dsb_sy();
         Ok(())
     }
 
+    /// Map page list `pages` at `va` with `attrs`: every table the range needs allocated first
+    /// (`prepare`), then each L3 table's run of entries written at once and cleaned once, and one
+    /// barrier, as VM_BIND writes a range (`write_user`) and as stock maps a list of segments,
+    /// with at most one point-of-coherency clean per leaf-table slice and a single `dsb sy` at
+    /// the end (`map_segments`, pgtable.rs:1269-1271). It used to clean each entry with a full
+    /// barrier of its own: 7808 barriers for a Classic render pair. On error nothing is mapped;
+    /// tables left empty are queued on `freed_pt`.
     pub(crate) fn map_fw_pages(&mut self, va: u64, pages: &[u64], attrs: u64) -> Result {
         let mask = (PAGE_SIZE as u64) - 1;
         if pages.is_empty() || (va & mask) != 0 {
             return Err(EINVAL);
         }
-        for (i, &pa) in pages.iter().enumerate() {
-            let off = (i as u64) * (PAGE_SIZE as u64);
-            if let Err(e) = self.map_page_raw(va + off, encode_fw_pte(pa, attrs)) {
-                if off != 0 {
-                    self.unmap_range(va, off);
-                }
-                return Err(e);
-            }
+        let size = (pages.len() as u64)
+            .checked_mul(PAGE_SIZE as u64)
+            .ok_or(EINVAL)?;
+        if let Err(e) = self.prepare(va, size) {
+            self.reclaim_empty(va, size);
+            return Err(e);
         }
+        self.write_leaves(va, size, |i| encode_fw_pte(pages[i], attrs));
         shim::dsb_sy();
         Ok(())
     }

@@ -2464,9 +2464,10 @@ impl Vm {
         pages: &[u64],
         attrs: u64,
     ) -> Result {
-        /* Every entry is cleaned as it is written (`map_page_raw`). On error the prefix mapped
-         * so far is unmapped again and its emptied tables unlinked: the ASID is invalidated
-         * either way before they are freed (stock `rollback_failed_map`, mmu.rs:1164-1190). */
+        /* Each table's run of entries is cleaned once, with one barrier at the end
+         * (`map_fw_pages`). On error nothing is mapped and the tables it allocated are unlinked:
+         * the ASID is invalidated either way before they are freed (stock `rollback_failed_map`,
+         * mmu.rs:1164-1190). */
         let (res, mut freed_l3, asid) = {
             let mut g = self.inner.lock();
             let res = g.pt.map_fw_pages(gva, pages, attrs);
