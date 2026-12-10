@@ -721,6 +721,7 @@
 #include "t8152-j873-ane.dtsi"
 #include "t8152-j873-sep.dtsi"
 #include "t8152-j873-thermal.dtsi"
+#include "t8152-j873-hwmon-rails.dtsi"
 #include "t8152-j873-usb4.dtsi"
 #include "t8152-j873-sleep.dtsi"
 
@@ -781,6 +782,21 @@
 	};
 
 	/*
+	 * MSR (scaler0) is soc-device record 21 (0x15), DVFS ordinal 11 ->
+	 * SOC-DEV-DVFS entry 0x42 (0x37 + 11). Its performance request votes
+	 * the SOC rail through the PMP's static PMC voter agent while scaling.
+	 */
+	pmp_report_msr: report@15 {
+		compatible = "apple,t8152-pmp-v2-report-entry",
+			     "apple,t8140-pmp-v2-report-entry";
+		reg = <0x15>;
+		label = "pmp-msr";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_msr>;
+		apple,dvfs = <0x42 2>;
+	};
+
+	/*
 	 * Both JPEG engines share soc-device record 22 (0x16), DVFS ordinal 12
 	 * -> SOC-DEV-DVFS entry 0x43 (0x37 + 12).
 	 */
@@ -816,6 +832,11 @@
 &avd {
 	power-domains = <&ps_avd>, <&pmp_report_avd>;
 	power-domain-names = "core", "perf";
+};
+
+&scaler0 {
+	power-domains = <&ps_msr>, <&ps_msr_ase_core>, <&pmp_report_msr>;
+	power-domain-names = "msr", "ase", "perf";
 };
 
 &jpeg0 {

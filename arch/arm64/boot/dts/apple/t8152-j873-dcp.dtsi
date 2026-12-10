@@ -684,6 +684,7 @@
 			apple,dp-source = <1>;
 			apple,hdcp-channels = <7 8>;
 			apple,usb-c-ports = <&dcp_iboot>;
+			apple,connector-type = "HDMI-A";
 			apple,hdmi;
 			/* ADT dp2hdmi-gpio0 function-hdmi_hpd */
 			hpd-gpios = <&pinctrl_aop 41 GPIO_ACTIVE_HIGH>;
@@ -749,6 +750,7 @@
 			apple,dp-source = <2>;
 			apple,hdcp-channels = <9 10>;
 			apple,usb-c-ports = <&dcp_iboot>;
+			apple,connector-type = "USB-C";
 
 			scanout {
 				iommus = <&dispext1_dart 0>;
