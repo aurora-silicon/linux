@@ -77,6 +77,18 @@ pub(crate) const CLASSIC_HANDOFF_POWERED: usize = 0x648;
 pub(crate) enum UatMode {
     PplHandoff,
     PublishedRoots,
+    /// Roots published as with [`UatMode::PublishedRoots`], by firmware that never touches the
+    /// handoff page: no context-1 alias of the kernel context, a live firmware peer refused,
+    /// the published roots' topology proven, and application contexts whose upper root maps
+    /// nothing (stock `UatFirmware::NoPeerRoots`, mmu.rs:202-211, mmu/t8152.rs).
+    NoPeerRoots,
+}
+
+impl UatMode {
+    /// Whether each firmware instance publishes its kernel root's top entries while it boots.
+    pub(crate) const fn publishes_roots(self) -> bool {
+        matches!(self, Self::PublishedRoots | Self::NoPeerRoots)
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -2001,32 +2013,35 @@ pub(crate) static CHIPS: [ChipSpec; 9] = [
         Some(&M5_J704),
     ),
     /* The M6 (T8152): GPU variant G of generation 18, HAL generation 400, its secondary root at
-     * 0x40000 of the 42-bit UAT, the J813's AON row (stock hw/t8152.rs:57-66, mmu/t8152.rs:43-47,
-     * g18/fw/initdata.rs:5215-5217). */
-    sksm_spec(
-        "Apple G18G (M6)",
-        0x8152,
-        18,
-        'G',
-        400,
-        TIER_HAL300,
-        CHIP_F_DUAL_ASC
-            | CHIP_F_RAY_TRAVERSAL
-            | CHIP_F_CLEAN_TABLES
-            | CHIP_F_M5_FW_PREP
-            | CHIP_F_SKSM_AWAIT_ACK
-            | CHIP_F_M5_COMPUTE_RESOURCES
-            | CHIP_F_PSD_POWER,
-        5,
-        62,
-        SPARSE_RO_OFFSET_G17,
-        0x40000,
-        J873_MAX_POWER_MW,
-        0x5_8000_0000,
-        &MMIO_PROFILE_G18G,
-        &AON_PTD_G17G,
-        Some(&M5_J873),
-    ),
+     * 0x40000 of the 42-bit UAT, which runs with no firmware peer, the J813's AON row (stock
+     * hw/t8152.rs:57-66, mmu/t8152.rs:43-47, 120-133, g18/fw/initdata.rs:5215-5217). */
+    ChipSpec {
+        uat_mode: UatMode::NoPeerRoots,
+        ..sksm_spec(
+            "Apple G18G (M6)",
+            0x8152,
+            18,
+            'G',
+            400,
+            TIER_HAL300,
+            CHIP_F_DUAL_ASC
+                | CHIP_F_RAY_TRAVERSAL
+                | CHIP_F_CLEAN_TABLES
+                | CHIP_F_M5_FW_PREP
+                | CHIP_F_SKSM_AWAIT_ACK
+                | CHIP_F_M5_COMPUTE_RESOURCES
+                | CHIP_F_PSD_POWER,
+            5,
+            62,
+            SPARSE_RO_OFFSET_G17,
+            0x40000,
+            J873_MAX_POWER_MW,
+            0x5_8000_0000,
+            &MMIO_PROFILE_G18G,
+            &AON_PTD_G17G,
+            Some(&M5_J873),
+        )
+    },
 ];
 
 /// The T8142 spec of this Mac: the J704's on a machine whose root node is compatible with

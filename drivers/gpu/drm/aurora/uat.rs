@@ -786,6 +786,9 @@ pub(crate) struct Uat {
     pub(crate) zero_page_dma: u64,
     pub(crate) scratch_page_cpu: *mut u8,
     pub(crate) scratch_page_dma: u64,
+    /// [`UatMode::NoPeerRoots`]: the empty upper root of every application context, else 0.
+    empty_root_cpu: *mut u8,
+    empty_root_dma: u64,
     #[pin]
     asids: SpinLockIrq<AsidState>,
     #[pin]
@@ -809,6 +812,23 @@ impl Uat {
         let mem_handoff = ReservedRegion::map(dev, c"handoff");
         let mem_pagetables = ReservedRegion::map(dev, c"pagetables");
         let mem_shared_l2 = ReservedRegion::map(dev, c"shared-l2");
+        /* With no firmware peer, the firmware must not have written its half of the handoff page
+         * (stock `Handoff::init`, mmu.rs:2636-2644). */
+        if spec.uat_mode == UatMode::NoPeerRoots {
+            let h = mem_handoff.as_ref().ok_or(ENODEV)?;
+            shim::flush_inval_range(h.cpu, 64);
+            let hp = h.cpu.cast::<UatHandoff>();
+            // SAFETY: `hp` maps the DT `handoff` reserved region, which holds a `UatHandoff`.
+            let (magic_fw, lock_fw) = unsafe {
+                (
+                    u64::from_le(core::ptr::read_volatile(&raw const (*hp).magic_fw)),
+                    core::ptr::read_volatile(&raw const (*hp).lock_fw),
+                )
+            };
+            if !matches!(magic_fw, 0 | PPL_MAGIC_V3) || lock_fw != 0 {
+                return Err(ENODEV);
+            }
+        }
         let dt_uat = [
             u8::from(mem_ttbs.is_some()),
             u8::from(mem_handoff.is_some()),
@@ -839,6 +859,14 @@ impl Uat {
             };
 
         let (zero_page_cpu, zero_page_dma) = shim::dma_alloc(dev, PAGE_SIZE).ok_or(ENOMEM)?;
+        let (empty_root_cpu, empty_root_dma) = if spec.uat_mode == UatMode::NoPeerRoots {
+            let (cpu, dma) = shim::dma_alloc(dev, PAGE_SIZE).ok_or(ENOMEM)?;
+            shim::zero_region(cpu, PAGE_SIZE, true);
+            shim::clean_range(cpu, PAGE_SIZE);
+            (cpu, dma)
+        } else {
+            (core::ptr::null_mut(), 0)
+        };
         let (scratch_page_cpu, scratch_page_dma) = shim::dma_alloc(dev, PAGE_SIZE).ok_or(ENOMEM)?;
 
         let mut kpt = PgTable::new(dev)?;
@@ -854,7 +882,7 @@ impl Uat {
         let mut secondary_l1_cpu = core::ptr::null_mut();
 
         if let Some(ref pt) = mem_pagetables {
-            let clear_start = if spec.uat_mode == UatMode::PublishedRoots {
+            let clear_start = if spec.uat_mode.publishes_roots() {
                 3
             } else {
                 2
@@ -895,11 +923,11 @@ impl Uat {
                 // SAFETY: inside L1 page.
                 shim::clean_range(unsafe { kpt.l1_cpu.add(2).cast::<u8>() }, 8);
             }
-        } else if spec.uat_mode != UatMode::PublishedRoots && kpt.l1_count > 2 {
+        } else if !spec.uat_mode.publishes_roots() && kpt.l1_count > 2 {
             kpt.prealloc_l2(2)?;
         }
 
-        if spec.uat_mode == UatMode::PublishedRoots && handoff_from_dt && !handoff_cpu.is_null() {
+        if spec.uat_mode.publishes_roots() && handoff_from_dt && !handoff_cpu.is_null() {
             let h = handoff_cpu;
             let (init_slot, init_unk2) = spec.m5.map_or((0, 0), |board| board.handoff);
             // SAFETY: `handoff_cpu` maps the DT `handoff` reserved region (>= PAGE_SIZE).
@@ -981,6 +1009,8 @@ impl Uat {
                 zero_page_dma,
                 scratch_page_cpu,
                 scratch_page_dma,
+                empty_root_cpu,
+                empty_root_dma,
                 asids <- new_spinlock_irq!(AsidState {
                     bitmap,
                     generations: [0; MAX_ASIDS],
@@ -1276,6 +1306,9 @@ impl Uat {
                 core::ptr::read_volatile(kpt.l1_cpu.add(2)),
             ]
         };
+        if self.spec.uat_mode == UatMode::NoPeerRoots {
+            self.prove_published_roots(roots)?;
+        }
 
         if kpt.l1_count > 2 && (roots[2] & (PTE_VALID | PTE_TABLE)) == (PTE_VALID | PTE_TABLE) {
             let fw_l2_pa = roots[2] & PTE_ADDR_MASK;
@@ -1305,6 +1338,80 @@ impl Uat {
         drop(kpt);
         self.sync_and_mirror();
         Ok((roots, fw_l2))
+    }
+
+    /// [`UatMode::NoPeerRoots`]: both instances published their three top entries, the third
+    /// the `shared-l2` table of the kernel window in both roots and the first private to each,
+    /// as the native topology has them (stock `prepare_t8140_firmware_high_roots`,
+    /// mmu/t8152.rs:144-210). `roots` are the primary's.
+    fn prove_published_roots(&self, roots: [u64; 3]) -> Result {
+        let shared_l2 = self._mem_shared_l2.as_ref().map_or(0, |r| r.phys);
+        if self.secondary_l1_cpu.is_null() || shared_l2 == 0 {
+            return Err(EIO);
+        }
+        // SAFETY: the secondary root is a page of the `pagetables` region, whose caches the
+        // caller invalidated.
+        let secondary = unsafe {
+            [
+                core::ptr::read_volatile(self.secondary_l1_cpu),
+                core::ptr::read_volatile(self.secondary_l1_cpu.add(1)),
+                core::ptr::read_volatile(self.secondary_l1_cpu.add(2)),
+            ]
+        };
+        let table = PTE_VALID | PTE_TABLE;
+        if Iterator::chain(roots.iter(), secondary.iter()).all(|&e| e & table == table)
+            && roots[2] & PTE_ADDR_MASK == shared_l2
+            && secondary[2] & PTE_ADDR_MASK == shared_l2
+            && roots[0] & PTE_ADDR_MASK != secondary[0] & PTE_ADDR_MASK
+        {
+            return Ok(());
+        }
+        if !self.dev.is_null() {
+            // SAFETY: `dev` is live for the `Uat`'s lifetime.
+            let dev: &kernel::device::Device =
+                unsafe { kernel::device::Device::from_raw(self.dev) };
+            dev_err!(
+                dev,
+                "UAT: published roots {:#x?} and {:#x?} are not the native topology (shared L2 {:#x})\n",
+                roots,
+                secondary,
+                shared_l2
+            );
+        }
+        Err(EIO)
+    }
+
+    /// [`UatMode::NoPeerRoots`]: the primary root still holds the entries `roots` the firmware
+    /// published, once the InitData is mapped beneath them (stock
+    /// `confirm_t8140_primary_high_root`, mmu/t8152.rs:232-276).
+    pub(crate) fn confirm_published_roots(&self, roots: [u64; 3]) -> Result {
+        let kpt = self.kernel_pt.lock();
+        if kpt.l1_is_wb {
+            shim::flush_inval_range(kpt.l1_cpu.cast::<u8>(), 64);
+        }
+        // SAFETY: `l1_count >= 3`.
+        let current = unsafe {
+            [
+                core::ptr::read_volatile(kpt.l1_cpu),
+                core::ptr::read_volatile(kpt.l1_cpu.add(1)),
+                core::ptr::read_volatile(kpt.l1_cpu.add(2)),
+            ]
+        };
+        if current == roots {
+            return Ok(());
+        }
+        if !self.dev.is_null() {
+            // SAFETY: `dev` is live for the `Uat`'s lifetime.
+            let dev: &kernel::device::Device =
+                unsafe { kernel::device::Device::from_raw(self.dev) };
+            dev_err!(
+                dev,
+                "UAT: published roots changed while the InitData was built: {:#x?} -> {:#x?}\n",
+                roots,
+                current
+            );
+        }
+        Err(EIO)
     }
 
     pub(crate) fn sync_and_mirror(&self) {
@@ -1343,11 +1450,16 @@ impl Uat {
             (free, generation)
         };
 
-        let ttb1_val = if self.spec.uat_mode == UatMode::PublishedRoots {
-            let kpt_dma = self.kernel_pt.lock().l1_dma;
-            kpt_dma | PTE_VALID | ((slot as u64) << 48)
-        } else {
-            0
+        /* An application context's upper root is the kernel root; with no firmware peer it maps
+         * nothing, and the firmware-global root is not copied into the context (stock
+         * `prepare_t8152_execution_context`, mmu/t8152.rs:322-372). */
+        let ttb1_val = match self.spec.uat_mode {
+            UatMode::PublishedRoots => {
+                let kpt_dma = self.kernel_pt.lock().l1_dma;
+                kpt_dma | PTE_VALID | ((slot as u64) << 48)
+            }
+            UatMode::NoPeerRoots => self.empty_root_dma | PTE_VALID | ((slot as u64) << 48),
+            UatMode::PplHandoff => 0,
         };
 
         let use_ppl = self.spec.uat_mode == UatMode::PplHandoff && self.handoff_from_dt;
@@ -1442,6 +1554,14 @@ impl Uat {
 impl PinnedDrop for Uat {
     fn drop(self: Pin<&mut Self>) {
         shim::dma_free(self.dev, PAGE_SIZE, self.zero_page_cpu, self.zero_page_dma);
+        if !self.empty_root_cpu.is_null() {
+            shim::dma_free(
+                self.dev,
+                PAGE_SIZE,
+                self.empty_root_cpu,
+                self.empty_root_dma,
+            );
+        }
         if !self.handoff_from_dt {
             shim::dma_free(
                 self.dev,

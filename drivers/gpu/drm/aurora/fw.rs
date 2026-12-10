@@ -3459,8 +3459,10 @@ impl Firmware {
         }
 
         /* 5. Adopt PublishedRoots L1[2] BEFORE allocating & mapping InitData */
-        if self.spec.uat_mode == UatMode::PublishedRoots {
+        let mut published = None;
+        if self.spec.uat_mode.publishes_roots() {
             let (roots, fw_l2) = self.uat.post_wake_adopt_published_roots()?;
+            published = Some(roots);
             // SAFETY: `raw_dev` is valid during probe.
             let dev: &kernel::device::Device =
                 unsafe { kernel::device::Device::from_raw(self.raw_dev) };
@@ -3515,6 +3517,9 @@ impl Firmware {
         self.priv_gpu_va
             .store(owned.data.priv_cluster.gpu_va, Ordering::Release);
         *self.init_store.lock() = Some(owned);
+        if let (UatMode::NoPeerRoots, Some(roots)) = (self.spec.uat_mode, published) {
+            self.uat.confirm_published_roots(roots)?;
+        }
         self.uat.sync_and_mirror();
         self.sksm_postboot_hw_setup();
 
