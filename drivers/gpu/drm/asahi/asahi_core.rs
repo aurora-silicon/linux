@@ -52,6 +52,7 @@ mod queue;
 mod queue_share;
 mod regs;
 mod retain;
+mod rt_scs;
 mod slotalloc;
 mod stats;
 mod stats_busy;
