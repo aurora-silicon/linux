@@ -1182,6 +1182,8 @@ SUITES = [
      ['python3', '-I', '-B', 'check-backlight-retry.py', '--output', '{out}']),
     ('asahi-g15', GPU / 'asahi-g15', ['python3', '-E', '-s', '-B', 'run.py', '--output', '{out}']),
     ('asahi-m4', GPU / 'asahi-m4', ['python3', '-E', '-s', '-B', 'run-host-tests.py']),
+    ('asahi-mmu-reclaim-order', ROOT / 'drivers/gpu/drm/asahi/mmu/tests',
+     ['python3', '-I', '-B', 'reclaim_order.py']),
     ('apple-afkv2-gcc', GPU / 'apple-afkv2', ['sh', 'run-afkv2-tests.sh']),
     ('apple-afkv2-clang', GPU / 'apple-afkv2', ['sh', 'run-afkv2-tests.sh']),
     ('t8140-external-bw', GPU, ['python3', '-I', '-B', 'test_t8140_external_bw.py']),
