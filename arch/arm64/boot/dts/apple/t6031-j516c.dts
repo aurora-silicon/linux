@@ -248,4 +248,12 @@
 	};
 };
 
+/*
+ * NUB OCLA is an on-chip logic analyzer with no consumer here. The boot
+ * loader leaves it off; let genpd keep it off instead of forcing it on.
+ */
+&ps_nub_ocla {
+	/delete-property/ apple,always-on;
+};
+
 #include "macbook-pro-16-lcd-camera-cutout.dtsi"
