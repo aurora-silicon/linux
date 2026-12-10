@@ -556,6 +556,25 @@ impl Vm {
         }
     }
 
+    /// The fence of the pending command holding one of this VM's WorkNodes with the fewest
+    /// commands of its queue ahead of it, to wait for when no WorkNode is free.
+    pub(crate) fn sksm_wn_holder_fence(&self) -> Option<Fence> {
+        let t = self.sksm_wn.lock();
+        let ahead = |l: &WnLease| {
+            // SAFETY: as in `WnLease::completed`.
+            l.stamp
+                .saturating_sub(unsafe { &*l.slot }.retired_lockless())
+        };
+        let lease = t
+            .lease
+            .iter()
+            .flatten()
+            .filter(|l| !l.completed())
+            .min_by_key(|l| ahead(l))?;
+        // SAFETY: as in `WnLease::completed`.
+        unsafe { &*lease.slot }.pending_fence(lease.stamp)
+    }
+
     /// Give back the WorkNodes the commands of `slot` lease: its queue goes away, after its
     /// work drained.
     pub(crate) fn release_sksm_wns_of(&self, slot: &StampSlot) {

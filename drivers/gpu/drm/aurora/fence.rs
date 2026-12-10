@@ -640,6 +640,20 @@ impl StampSlot {
         }
     }
 
+    /// The fence of the command with `stamp` while it is pending.
+    pub(crate) fn pending_fence(&self, stamp: u64) -> Option<Fence> {
+        let g = self.inner.lock();
+        let mut i = g.tail;
+        while i != g.head {
+            let e = &g.ring[i & STAMP_RING_MASK];
+            if e.stamp_value == stamp {
+                return e.fence.clone();
+            }
+            i = i.wrapping_add(1);
+        }
+        None
+    }
+
     /// Name the firmware kick of the newest command, `stamp`, before its kick is published, so
     /// that its completion record finds it (`note_compute_record`).
     pub(crate) fn set_kick(&self, stamp: u64, kick: u64) {

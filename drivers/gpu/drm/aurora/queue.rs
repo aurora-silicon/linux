@@ -1324,8 +1324,14 @@ impl Drop for WnClaim<'_> {
 
 /// Claim the next SKSM `WorkNode` word no queue of `vm`'s address space holds
 /// (`Vm::claim_sksm_wn`). Every WorkNode held means as many commands of the VM in flight: wait
-/// for one to complete.
-fn alloc_sksm_wn<'a>(fw: &Firmware, vm: &'a Vm, wn_next: &mut u32) -> Result<WnClaim<'a>> {
+/// for the one nearest done, on its fence (EAGAIN past `wait_ms`, as an in-fence), or briefly
+/// while the nodes are held by kicks still preparing or firmware's count of one is due.
+fn alloc_sksm_wn<'a>(
+    fw: &Firmware,
+    vm: &'a Vm,
+    wn_next: &mut u32,
+    wait_ms: u32,
+) -> Result<WnClaim<'a>> {
     for _ in 0..5000u32 {
         if let Some((idx, word)) = vm.claim_sksm_wn(wn_next) {
             return Ok(WnClaim { vm, idx, word });
@@ -1333,7 +1339,10 @@ fn alloc_sksm_wn<'a>(fw: &Firmware, vm: &'a Vm, wn_next: &mut u32) -> Result<WnC
         if !fw.is_healthy() {
             return Err(EIO);
         }
-        fsleep(Delta::from_micros(50));
+        match vm.sksm_wn_holder_fence() {
+            Some(f) => shim::fence_wait(f.raw(), wait_ms)?,
+            None => fsleep(Delta::from_micros(50)),
+        }
     }
     Err(ETIMEDOUT)
 }
@@ -4340,7 +4349,7 @@ impl Queue {
                             let dslot = (sc.submitted as usize) % sc.desc_slots;
                             let rslot = (sc.submitted as usize) % SKSM_COMP_REC_SLOTS;
                             sc.wait_slot_consumed(dslot, rslot)?;
-                            wn = Some(alloc_sksm_wn(&self.fw, &self.vm, &mut sc.wn_next)?);
+                            wn = Some(alloc_sksm_wn(&self.fw, &self.vm, &mut sc.wn_next, wait_ms)?);
                             room = Some(self.fw.reserve_room(
                                 SubmitRing::Sksm(usize::from(SKSM_COMPUTE_PRIORITY) * 3 + 2),
                                 1,
@@ -4357,7 +4366,7 @@ impl Queue {
                                 continue 'retry;
                             }
                             sr.wait_rec_consumed((sr.submitted as usize) % SKSM_RENDER_REC_SLOTS)?;
-                            wn = Some(alloc_sksm_wn(&self.fw, &self.vm, &mut sr.wn_next)?);
+                            wn = Some(alloc_sksm_wn(&self.fw, &self.vm, &mut sr.wn_next, wait_ms)?);
                             if sr.is_m5 {
                                 room = Some(self.fw.reserve_room(SubmitRing::Sksm(2 * 3 + 2), 2)?);
                             } else {
