@@ -4441,6 +4441,28 @@ mod tests {
         assert!(!inline(false, true, false));
     }
 
+    /// Classic: a UMA pool's freelist and page list are written in place a few KiB at a time, as
+    /// stock seeds them (g16/slots.rs:208-238), with the same words the kvmalloc'd temporaries
+    /// held: one seed per 4 KiB page of the 32 MiB pool, then zeroes; one row per 2 MiB, 64 bytes
+    /// apart, then zeroes.
+    #[test]
+    fn test_classic_uma_seed_in_place() {
+        use vm::classic_uma_seed_qword as q;
+        const GVA: u64 = 0x70_0400_0000;
+        /* Freelist: 8192 seeds of 128 KiB / 8 words, the rest zero. */
+        assert_eq!(q(false, 0, GVA), GVA);
+        assert_eq!(q(false, 1, GVA), GVA + 0x1000);
+        assert_eq!(q(false, 8191, GVA), GVA + 8191 * 0x1000);
+        assert_eq!(q(false, 8192, GVA), 0);
+        assert_eq!(q(false, 0x20000 / 8 - 1, GVA), 0);
+        /* Page list: a row every 64 bytes for 16 rows, nothing between or after. */
+        assert_eq!(q(true, 0, GVA), (1u64 << 61) | GVA);
+        assert_eq!(q(true, 1, GVA), 0);
+        assert_eq!(q(true, 8, GVA), (1u64 << 61) | (GVA + 0x20_0000));
+        assert_eq!(q(true, 15 * 8, GVA), (1u64 << 61) | (GVA + 15 * 0x20_0000));
+        assert_eq!(q(true, 16 * 8, GVA), 0);
+    }
+
     /// The backlog worker builds a queue's graphs without holding its lock: a second KICK during
     /// a build takes the lock at once, as stock's submit never waits for its publication worker
     /// (g17/runtime.rs:4838-4896). What was built is put in place under the lock, or handed back

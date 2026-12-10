@@ -303,6 +303,23 @@ pub(crate) const fn classic_ready_inline(pool: bool, mapped: bool, recovery_scru
     pool && mapped && !recovery_scrub
 }
 
+/// The `q`th 64-bit word of a Classic UMA pool's freelist (`list` false: one seed per 4 KiB page
+/// of the 32 MiB pool at `pool_gva`, then zeroes) or page list (`list`: one row per 2 MiB, 64
+/// bytes apart, then zeroes), as a freshly created pool has them (`Vm::seed_uma_tables`).
+pub(crate) const fn classic_uma_seed_qword(list: bool, q: usize, pool_gva: u64) -> u64 {
+    if !list {
+        if q < UMA_SEEDS {
+            pool_gva + (q as u64) * 0x1000
+        } else {
+            0
+        }
+    } else if q % 8 == 0 && q / 8 < 16 {
+        (1u64 << 61) | (pool_gva + ((q / 8) as u64) * 0x20_0000)
+    } else {
+        0
+    }
+}
+
 /// Whether a Classic pair's pass buffers (TPC and scenes) are to be zeroed before its next render
 /// after a GPU recovery: no render published in the current reset generation `cur_rgen`
 /// (`rendered_rgen`), and not zeroed for it yet (`scrubbed_rgen`). The backlog worker zeroes
@@ -1608,25 +1625,35 @@ impl Vm {
     }
 
     /// Seed a UMA freelist (8192 x 4 KiB pages of the 32 MiB pool at `pool_gva`) and its page
-    /// list (16 x 2 MiB rows), as a freshly created pool has them.
+    /// list (16 x 2 MiB rows), as a freshly created pool has them: the whole of both objects,
+    /// encoded in place a few KiB at a time (`classic_uma_seed_qword`), as stock seeds a UMA
+    /// pool in its objects in small chunks (`init_uma_pool`, `init_uma_rows`,
+    /// g16/slots.rs:208-238). It used to encode both into kvmalloc'd temporaries first: the
+    /// 128 KiB one tried a high-order allocation, which wakes kswapd and kcompactd when it fails,
+    /// then fell back to vmalloc and vfree, on a VM's first compute.
     fn seed_uma_tables(state_bo: &AuroraBo, list_bo: &AuroraBo, pool_gva: u64) -> Result {
-        /* Encoded aside and copied page by page, like the SKSM pool tables. */
-        let mut st: KVVec<u8> = KVVec::with_capacity(COMPUTE_STATE_BYTES, GFP_KERNEL)?;
-        st.resize(COMPUTE_STATE_BYTES, 0, GFP_KERNEL)?;
-        for i in 0..UMA_SEEDS {
-            put_u64(&mut st, i * 8, pool_gva + (i as u64) * 0x1000);
+        const CHUNK: usize = 0x1000;
+        let mut chunk: KVec<u8> = KVec::with_capacity(CHUNK, GFP_KERNEL)?;
+        chunk.resize(CHUNK, 0, GFP_KERNEL)?;
+        for (bo, bytes, list) in [
+            (state_bo, COMPUTE_STATE_BYTES, false),
+            (list_bo, COMPUTE_LIST_BYTES, true),
+        ] {
+            let mut at = 0usize;
+            while at < bytes {
+                let n = (bytes - at).min(CHUNK);
+                for i in 0..n / 8 {
+                    put_u64(
+                        &mut chunk,
+                        i * 8,
+                        classic_uma_seed_qword(list, at / 8 + i, pool_gva),
+                    );
+                }
+                shim::gem_write_range(bo.as_raw(), at, &chunk[..n])?;
+                at += n;
+            }
         }
-        shim::gem_write_range(state_bo.as_raw(), 0, &st)?;
-        let mut pl: KVVec<u8> = KVVec::with_capacity(COMPUTE_LIST_BYTES, GFP_KERNEL)?;
-        pl.resize(COMPUTE_LIST_BYTES, 0, GFP_KERNEL)?;
-        for i in 0..16usize {
-            put_u64(
-                &mut pl,
-                i * 64,
-                (1u64 << 61) | (pool_gva + (i as u64) * 0x20_0000),
-            );
-        }
-        shim::gem_write_range(list_bo.as_raw(), 0, &pl)
+        Ok(())
     }
 
     /// Encode a fresh Classic render UMA manager into `d` (its whole page): slot `uma_slot`, the
