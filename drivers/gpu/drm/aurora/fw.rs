@@ -2231,12 +2231,8 @@ impl Firmware {
                 sec_stats_state_ptr: AtomicU64::new(0),
                 stats_draining: AtomicBool::new(false),
                 /* Stock reads the state on firmwares that report it, V26A428 (`g17/stats.rs:122-
-                 * 129`), from the M5 board's state table (`g17/mod.rs:2738-2742`). */
-                state_mhz: if spec.is_m5_family() {
-                    Some(&crate::chip::M5_STATE_MHZ[..])
-                } else {
-                    None
-                },
+                 * 129`), from the M5 board's state table (`g17/mod.rs:2664-2690`). */
+                state_mhz: spec.m5.map(|board| &board.state_mhz[..]),
                 pstate: FwPstate::new(),
                 priv_cpu_ptr: AtomicU64::new(0),
                 priv_gpu_va: AtomicU64::new(0),

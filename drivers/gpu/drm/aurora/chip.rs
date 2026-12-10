@@ -325,6 +325,9 @@ pub(crate) struct M5Board {
     /// protocol off (stock `uat_quirks`, hw/t6050.rs:312-321), and 0 and 0 on the T8142, whose
     /// UAT runs `UatQuirks::DEFAULT` (hw/t8142.rs:40, mmu.rs:263-272).
     pub(crate) handoff: (u32, u8),
+    /// The frequency of each performance state, MHz, which the firmware's statistics name the
+    /// GPU's by (stock `state_frequencies`, from the board's states, g17/mod.rs:2664-2690).
+    pub(crate) state_mhz: &'static [u32; 14],
 }
 
 /// The main-domain state frequencies of every T6050 board, MHz (stock g17/fw/m5/initdata.rs:3643
@@ -425,6 +428,7 @@ pub(crate) static M5_J714: M5Board = M5Board {
     policy_words: &[],
     region_c_words: &[],
     handoff: (0xffff, 1),
+    state_mhz: &M5_STATE_MHZ,
 };
 
 /// J716c ADT perf-states / perf-states-sram: four tables (0 == 3, 1 == 2) (stock
@@ -522,6 +526,7 @@ pub(crate) static M5_J716C: M5Board = M5Board {
     policy_words: &[],
     region_c_words: &[],
     handoff: (0xffff, 1),
+    state_mhz: &M5_STATE_MHZ,
 };
 
 /// The eight-cluster operand state (stock `g17/fw/compute.rs:243` `OperandState::EIGHT_BY_TEN`).
@@ -687,6 +692,7 @@ pub(crate) static M5_J775D: M5Board = M5Board {
     policy_words: &[],
     region_c_words: &[],
     handoff: (0xffff, 1),
+    state_mhz: &M5_STATE_MHZ,
 };
 
 /// One-table states (MHz, core mV, SRAM mV), the other tables 0 (stock initdata.rs:3683
@@ -784,6 +790,7 @@ const M5_J813_BASE: M5Board = M5Board {
     policy_words: &[],
     region_c_words: &[],
     handoff: (0, 0),
+    state_mhz: &J813_STATE_MHZ,
 };
 
 /// `/arm-io/sgx` `gpu-num-perf-states` on the J704 (stock initdata.rs:3151).
@@ -889,6 +896,7 @@ pub(crate) static M5_J704: M5Board = M5Board {
     ],
     policy_words: J704_POLICY_WORDS,
     region_c_words: &J704_REGION_C_WORDS,
+    state_mhz: &J704_STATE_MHZ,
     ..M5_J813_BASE
 };
 
