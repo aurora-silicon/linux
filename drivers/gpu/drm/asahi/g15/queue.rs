@@ -33,6 +33,7 @@ use super::{
     hw,
     job::{Job, Scheduler},
     params,
+    proof::ProofCache,
     vm::{self, VmState},
     Gpu, Shared,
 };
@@ -89,6 +90,8 @@ pub(crate) struct Queue {
     /// Commands accepted per engine (render, compute) since creation, for EXACT_PRIOR.
     pub(crate) accepted: [u64; 2],
     vm: Arc<VmState>,
+    /// Spans of `vm` validated by earlier SUBMITs.
+    proofs: KBox<ProofCache>,
     shared: Arc<Shared>,
     timeline: Arc<Timeline>,
     // Last field: all preceding fields (especially scheduler) drop before capacity returns.
@@ -151,6 +154,7 @@ impl Queue {
             state,
             accepted: [0; 2],
             vm: vm_state,
+            proofs: ProofCache::new_boxed()?,
             shared: gpu.shared.clone(),
             timeline,
             _credit: credit,
@@ -179,10 +183,13 @@ impl Queue {
         let prepared = command::prepare(bytes, self.accepted, objects)?;
         // The job reference first, so that the mappings checked below stay retained.
         let guard = self.vm.vm.retain_first_job()?;
-        let submission = prepared.validate(&command::Context {
-            vm: &self.vm.vm,
-            usc_base: self.state.usc_base,
-        })?;
+        let submission = prepared.validate(
+            &command::Context {
+                vm: &self.vm.vm,
+                usc_base: self.state.usc_base,
+            },
+            &mut self.proofs,
+        )?;
         let mut inputs = KVec::with_capacity(syncs.inputs().len(), GFP_KERNEL)?;
         for sync in syncs.inputs() {
             if let Some(fence) = &sync.fence {

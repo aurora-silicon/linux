@@ -586,7 +586,7 @@ pub(crate) struct VmReadGuard<'a>(gpuvm::GpuVmInnerGuard<'a, VmInner>);
 
 #[cfg(any(CONFIG_DRM_ASAHI_UAT_ADOPTION, CONFIG_DRM_ASAHI_G16))]
 impl VmReadGuard<'_> {
-    #[cfg(CONFIG_DRM_ASAHI_G16)]
+    #[cfg(any(CONFIG_DRM_ASAHI_G15, CONFIG_DRM_ASAHI_G16))]
     pub(crate) fn epoch(&self) -> Option<u64> {
         self.0.epoch
     }
@@ -2883,7 +2883,12 @@ impl Vm {
             GFP_KERNEL,
         )?;
 
-        let mapping_epoch = if uat_inner.firmware != UatFirmware::Handoff || uat_inner.m4_adopted {
+        // Adopted user VMs (G15) track it too: every user leaf change runs under
+        // `mapping_mutation()` or `mapping_addition()`, and submit validation caches by it.
+        let mapping_epoch = if uat_inner.firmware != UatFirmware::Handoff
+            || uat_inner.m4_adopted
+            || !is_kernel
+        {
             Some(Arc::new(MappingEpoch::new(), GFP_KERNEL)?)
         } else {
             None
