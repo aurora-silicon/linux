@@ -366,11 +366,15 @@ fn compute_work(out: &std::path::Path) {
     }
     // User timestamps keep their own destinations on either ABI.
     let (mut w, mut q) = ([0xa5; compute::WORK_SIZE], [0xa5; compute::SEQ_SIZE]);
-    encode::encode_compute_for(&compute::V26B123, &r, &c, &att, &ts, 1, 1, 1, &mut w, &mut q).unwrap();
+    encode::encode_compute_for(&compute::V26B123, &r, &c, &att, &ts, 1, 1, 1, &mut w, &mut q)
+        .unwrap();
     assert_eq!([r64(&w, 0x844), r64(&w, 0x84c)], ts);
     // Only the unit's own ITS pair may stand in for a timestamp alias.
     let other = [r.its + 0x40, r.its + 0x48];
-    assert!(encode::encode_compute_for(&compute::V26B123, &r, &c, &att, &other, 1, 1, 1, &mut w, &mut q).is_err());
+    let alias = encode::encode_compute_for(
+        &compute::V26B123, &r, &c, &att, &other, 1, 1, 1, &mut w, &mut q,
+    );
+    assert!(alias.is_err());
     for (name, (w, q)) in ["25g83", "26b123"].iter().zip(&images) {
         let mut all = w.to_vec(); all.extend(q);
         std::fs::write(out.join(format!("compute-{name}.bin")), all).unwrap();
