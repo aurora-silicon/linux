@@ -52,6 +52,18 @@ mod tests {
     use kernel::prelude::*;
     use kernel::uapi;
 
+    /// PRIME exports what stock exports (asahi/gem.rs:395, 676-684): a GEM_CREATE object only
+    /// when it is not private to its VM. Kernel and user-memory objects are never exportable.
+    #[test]
+    fn test_gem_export_refuses_vm_private() {
+        let private = uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_VM_PRIVATE;
+        let writeback = uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_WRITEBACK;
+        assert!(gem::user_bo_exportable(0));
+        assert!(gem::user_bo_exportable(writeback));
+        assert!(!gem::user_bo_exportable(private));
+        assert!(!gem::user_bo_exportable(private | writeback));
+    }
+
     #[test]
     fn test_chip_table_coverage() {
         /* The families of driver.rs `OF_TABLE`; T6050 has three boards. */

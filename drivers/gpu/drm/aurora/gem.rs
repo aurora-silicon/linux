@@ -149,6 +149,8 @@ pub(crate) struct AuroraGemData {
     pub(crate) userptr: Option<UserptrPin>,
     pub(crate) size_bytes: usize,
     reservation: MemReservation,
+    /// Whether PRIME may export the object (`export`).
+    exportable: bool,
 }
 
 // SAFETY: Interior state is immutable, atomic, or owned RAII (`MemReservation`/`UserptrPin`).
@@ -162,6 +164,13 @@ pub(crate) struct AuroraGemArgs {
     pub(crate) readonly_mmap: bool,
     pub(crate) userptr: Option<UserptrPin>,
     pub(crate) reservation: MemReservation,
+    pub(crate) exportable: bool,
+}
+
+/// Whether a GEM_CREATE object with `flags` may be exported: not when it is private to its VM,
+/// as stock exports only objects without a parent (asahi/gem.rs:395, 676-684).
+pub(crate) const fn user_bo_exportable(flags: u32) -> bool {
+    flags & uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_VM_PRIVATE == 0
 }
 
 #[vtable]
@@ -177,9 +186,12 @@ impl gem::DriverObject for AuroraGemData {
             userptr: args.userptr,
             size_bytes: size,
             reservation: args.reservation,
+            exportable: args.exportable,
         })
     }
 
+    /// Objects the DRM core allocates for the driver, dma-bufs imported from other devices,
+    /// are shared objects: they may be exported again, as stock allows (asahi/gem.rs:647-656).
     fn core_object_args(_dev: &AuroraDrmDevice, _size: usize) -> Result<Self::Args> {
         Ok(AuroraGemArgs {
             flags: 0,
@@ -187,7 +199,21 @@ impl gem::DriverObject for AuroraGemData {
             readonly_mmap: false,
             userptr: None,
             reservation: MemReservation::none(),
+            exportable: true,
         })
+    }
+
+    /// PRIME export refuses what stock refuses with EINVAL (asahi/gem.rs:676-684): an object
+    /// private to its VM, a kernel object and an object over user memory. Their pages may then
+    /// reach only the GPU VM that owns them and the mappings the driver makes itself.
+    fn export(
+        obj: &<Self::Driver as kernel::drm::Driver>::Object,
+        flags: u32,
+    ) -> Result<gem::DmaBuf<AuroraBo>> {
+        if !obj.exportable {
+            return Err(EINVAL);
+        }
+        obj.prime_export(flags)
     }
 
     fn close(_obj: &<Self::Driver as kernel::drm::Driver>::Object, _file: &gem::DriverFile<Self>) {
@@ -241,6 +267,7 @@ pub(crate) fn create_user_bo(
             readonly_mmap: false,
             userptr: None,
             reservation,
+            exportable: user_bo_exportable(flags),
         },
     )
 }
@@ -264,6 +291,7 @@ pub(crate) fn create_internal_bo(
             readonly_mmap,
             userptr: None,
             reservation: MemReservation::none(),
+            exportable: false,
         },
     )?;
     if readonly_mmap {
@@ -307,6 +335,7 @@ pub(crate) fn create_userptr_bo(
             readonly_mmap: readonly,
             userptr: Some(pin),
             reservation,
+            exportable: false,
         },
     )
 }
