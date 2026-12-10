@@ -208,11 +208,12 @@ static int hwx_segment(struct hwx_parser *p, const u8 *c, u32 length)
 	}
 	/*
 	 * __TEXT is SG_NORELOC (4) beside a scratch segment in the MobileNet program; Apple's
-	 * zin_ane_compiler 10.205 marks it 0 there too on H17 (relocations are checked below).
-	 * H14 objects leave it 0 beside the scratch.
+	 * zin_ane_compiler 10.205 marks it 0 or SG_NORELOC (4) on H17/H18 regardless of whether
+	 * a scratch segment is present (relocations are checked below). H14 objects leave it 0
+	 * beside the scratch.
 	 */
 	flags = get_unaligned_le32(c + 68);
-	if (text && p->target->allow_zero_scratch_text_flags && p->info.scratch.size) {
+	if (text && p->target->allow_zero_scratch_text_flags) {
 		if (flags != 4 && flags)
 			return -ENOEXEC;
 	} else if (text && p->target->zero_scratch_text_flags) {

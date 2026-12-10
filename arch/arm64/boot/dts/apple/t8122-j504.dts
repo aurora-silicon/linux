@@ -85,6 +85,10 @@
 	status = "okay";
 };
 
+&apcie1_piodma {
+	status = "okay";
+};
+
 /*
  * Provide labels for the USB type C ports.
  */

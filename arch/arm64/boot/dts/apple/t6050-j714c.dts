@@ -569,6 +569,7 @@
 
 &aop_audio {
 	/delete-property/ apple,hpai-indicator;
+	/delete-property/ apple,lpai-indicator;
 };
 
 #include "macbook-pro-14-lcd-camera-cutout.dtsi"
