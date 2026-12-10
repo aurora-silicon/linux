@@ -691,6 +691,7 @@ pub(crate) fn encode_sksm_kick_entry(
     g17d: bool,
     common26: bool,
     matrix_ops: bool,
+    hal400: bool,
 ) {
     dst[..0x200].fill(0);
     let mut header = (ts << 2) | (u64::from(qid) << 42) | ((u64::from(prio)) << 59);
@@ -741,10 +742,13 @@ pub(crate) fn encode_sksm_kick_entry(
         | (0xffffu64 << 48);
     put_u64(dst, 0x020, dep_ctrl);
 
-    if is_m5 && common26 {
+    if is_m5 && common26 && !hal400 {
         /* The J813 forms: event 64 + the context, without the gate (stock
          * g17/fw/m5/compute.rs:106-125 `kick_event_mask`). */
         put_u64(dst, 0x130, 1u64 << (context_id & 63));
+    } else if hal400 {
+        /* HAL400: event 64 x 2 + the context (stock's CL event mask, g18/queue/probe.rs:340). */
+        put_u64(dst, 0x138, 1u64 << (context_id & 63));
     } else if is_m5 {
         /* The context's pool event, 64 x 2 + the context, and with the G17D forms the
          * entry-signal gate, event 254 (stock g17/fw/m5/compute.rs:106-133 `kick_event_mask`). */
@@ -756,7 +760,11 @@ pub(crate) fn encode_sksm_kick_entry(
         put_u64(dst, 0x138, 4);
     }
 
-    let ckpt0: u64 = if is_m5 {
+    /* The first list's tag is the command's main register count: 36 for the HAL400 command
+     * (stock `G18ComputeRegisterSummary::main_count`, g18/queue/probe.rs:342). */
+    let ckpt0: u64 = if hal400 {
+        36
+    } else if is_m5 {
         if matrix_ops {
             39
         } else {

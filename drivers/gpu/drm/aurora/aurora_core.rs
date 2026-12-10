@@ -1233,6 +1233,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
             );
             let types = u64::from_le_bytes([
                 ke[0x180], ke[0x181], ke[0x182], ke[0x183], ke[0x184], ke[0x185], ke[0x186],
@@ -1257,6 +1258,7 @@ mod tests {
             false,
             false,
             true,
+            false,
         );
         let hdr = u64::from_le_bytes([ke[0], ke[1], ke[2], ke[3], ke[4], ke[5], ke[6], ke[7]]);
         let r0 = u64::from_le_bytes([
@@ -1309,6 +1311,7 @@ mod tests {
             6,
             true,
             true,
+            false,
             false,
             false,
         );
@@ -7294,6 +7297,7 @@ mod tests {
                 false,
                 true,
                 false,
+                false,
             );
             let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
             for &byte in Iterator::chain(d.iter(), ke.iter()) {
@@ -7351,6 +7355,44 @@ mod tests {
             cmd::encode_sksm_compute_hal400(&mut d, &args, chip::M5_J873.operand);
             let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
             for &byte in d.iter() {
+                digest = (digest ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+            }
+            assert_eq!(digest, expected);
+        }
+    }
+
+    /// The HAL400 GPU's compute kick entries are stock's, word for word: each digest is that of
+    /// stock's own entry (`prepare_m5_sksm_entry` with the operands of
+    /// `prepare_application_compute_rebind`, g18/queue/probe.rs:331-347) for the queue's first and
+    /// 0x101st dispatch of the offline word diff.
+    #[test]
+    fn test_hal400_kick_entry_matches_stock() {
+        for (generation, expected) in [
+            (1u64, 0x206e_7ee0_0347_9b30u64),
+            (0x101, 0x9c0b_3fe2_5144_e203),
+        ] {
+            let mut ke = [0u8; 0x200];
+            cmd::encode_sksm_kick_entry(
+                &mut ke,
+                11,
+                2,
+                generation,
+                generation - 1,
+                false,
+                &[],
+                0xffff_fe00_1800_4000,
+                0x70_0800_4000,
+                0xffff_fe00_1900_0000,
+                3,
+                8,
+                true,
+                false,
+                true,
+                false,
+                true,
+            );
+            let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+            for &byte in ke.iter() {
                 digest = (digest ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
             }
             assert_eq!(digest, expected);

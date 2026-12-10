@@ -7199,6 +7199,7 @@ impl Queue {
                                     is_m5 && crate::chip::m5_board().g17d_forms,
                                     common26,
                                     matrix_ops,
+                                    hal400,
                                 );
                             }
                             sc.kick_ring.clean_range_nodsb(ke_off, 0x200);
