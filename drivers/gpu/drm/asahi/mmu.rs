@@ -508,6 +508,29 @@ struct VmInner {
     deferred_tlbi: Option<KVec<(u64, u64)>>,
 }
 
+/// Merged ranges of a batched VM_BIND above which its flush invalidates whole ASIDs.
+const DEFERRED_TLBI_MAX_RANGES: usize = 64;
+
+/// Sorts `ranges` by address and merges overlapping or touching ones in place.
+fn merge_tlbi_ranges(ranges: &mut KVec<(u64, u64)>) {
+    ranges.sort_unstable_by_key(|&(iova, _)| iova);
+    let mut len = 0;
+    for i in 0..ranges.len() {
+        let (iova, size) = ranges[i];
+        if len > 0 {
+            let (start, merged) = ranges[len - 1];
+            let end = start.saturating_add(merged);
+            if iova <= end {
+                ranges[len - 1].1 = end.max(iova.saturating_add(size)) - start;
+                continue;
+            }
+        }
+        ranges[len] = (iova, size);
+        len += 1;
+    }
+    ranges.truncate(len);
+}
+
 /// GPUVA filled from a kernel sparse tile instead of its GEM's first page.
 pub(crate) const GPUVA_SPARSE_TILE: u32 = kernel::bindings::drm_gpuva_flags_DRM_GPUVA_USERBITS;
 
@@ -1222,19 +1245,31 @@ impl VmInner {
         self.tlbi_contexts_naming_root(iova, size as usize);
     }
 
-    /// Flush all TLB invalidation ranges accumulated during a batched VM_BIND.
+    /// Flush all TLB invalidation ranges accumulated during a batched VM_BIND, merged. Above
+    /// [`DEFERRED_TLBI_MAX_RANGES`] merged ranges, none of them in the upper half (whose leaves
+    /// may be global), each ASID is invalidated whole instead, as arm64 does above
+    /// `MAX_DVM_OPS`.
     fn flush_deferred_tlbi(&mut self) {
-        let ranges = match self.deferred_tlbi.take() {
+        let mut ranges = match self.deferred_tlbi.take() {
             Some(r) => r,
             None => return,
         };
         if ranges.is_empty() {
             return;
         }
+        merge_tlbi_ranges(&mut ranges);
+        let whole = ranges.len() > DEFERRED_TLBI_MAX_RANGES
+            && ranges.last().is_some_and(|&(iova, size)| {
+                !mem::may_be_global(iova.saturating_add(size).saturating_sub(1) as usize)
+            });
         if let Some(asid) = self.slot() {
             mem::sync();
-            for &(iova, size) in ranges.iter() {
-                self.tlbi_range(asid as u8, iova, size as usize);
+            if whole {
+                mem::tlbi_asid(asid as u8);
+            } else {
+                for &(iova, size) in ranges.iter() {
+                    self.tlbi_range(asid as u8, iova, size as usize);
+                }
             }
             mem::sync();
         }
@@ -1253,6 +1288,10 @@ impl VmInner {
             let no_peer = self.uat_inner.firmware.is_no_peer();
             for ctx in 0..UAT_NUM_CTX {
                 if contexts & (1 << ctx) != 0 {
+                    if whole {
+                        mem::tlbi_asid(ctx as u8);
+                        continue;
+                    }
                     for &(iova, size) in ranges.iter() {
                         if no_peer {
                             mem::tlbi_range(ctx as u8, iova as usize, size as usize);
