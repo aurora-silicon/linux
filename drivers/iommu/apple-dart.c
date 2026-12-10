@@ -9005,6 +9005,9 @@ static __maybe_unused int apple_dart_sys_suspend_noirq(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 
+	/* Left alone through a firmware-driven sleep too: see .suspend above. */
+	if (dart->keep_live)
+		return 0;
 	if (READ_ONCE(dart->m5_sleep_owner) || READ_ONCE(dart->display_dark)) {
 		dart->v27_noirq_skip = true;
 		return 0;
@@ -9021,6 +9024,8 @@ static __maybe_unused int apple_dart_sys_resume_noirq(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 
+	if (dart->keep_live)
+		return 0;
 	if (dart->v27_noirq_skip) {
 		dart->v27_noirq_skip = false;
 		return 0;

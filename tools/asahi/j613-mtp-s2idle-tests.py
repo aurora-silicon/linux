@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess,tempfile
 R=Path(__file__).resolve().parents[2]
 def fn(s,n):
- normalized=s.replace('static int __maybe_unused ', 'static int ');a=normalized.index('static int '+n+'(');b=normalized.index('\n}',a)+2;return normalized[a:b]
+ normalized=s.replace('static int __maybe_unused ', 'static int ').replace('static __maybe_unused int ', 'static int ');a=normalized.index('static int '+n+'(');b=normalized.index('\n}',a)+2;return normalized[a:b]
 s=(R/'drivers/iommu/apple-dart.c').read_text();h=(R/'drivers/soc/apple/rtkit-helper.c').read_text()
 assert 'if (dart->live_mtp)\n\t\treturn -EBUSY;' in s
 pre=r'''
@@ -14,6 +14,8 @@ pre=r'''
 #include <stdint.h>
 #include <errno.h>
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,v) ((x)=(v))
+#define scoped_guard(...)
 #define dev_dbg(...) ((void)0)
 #define dev_err(...) ((void)0)
 #define DART_TCR(d,s) (s)
@@ -23,7 +25,7 @@ pre=r'''
 static int pm_suspend_target_state=1;
 struct device {void *data;bool awake;};
 struct hw {unsigned tcr_bypass;};
-struct apple_dart {bool live_mtp,live_mtp_sleep,pmp_sleep_managed,pmp_wake_gated,keep_live;struct hw *hw;unsigned tcr;};
+struct apple_dart {bool live_mtp,live_mtp_sleep,pmp_sleep_managed,pmp_wake_gated,keep_live,m5_sleep_owner,display_dark,v27_noirq_skip;struct hw *hw;unsigned tcr;};
 struct apple_rtkit_helper {bool adopted;unsigned char *asc_base;};
 static void *dev_get_drvdata(struct device *d){return d->data;}
 static unsigned apple_dart_readl(struct apple_dart *d,unsigned sid){assert(sid==1);return d->tcr;}
@@ -33,7 +35,12 @@ static int pm_runtime_force_suspend(struct device *d){forced_suspend++;return 7;
 static int pm_runtime_force_resume(struct device *d){forced_resume++;return 8;}
 static unsigned readl(void *p){return *(unsigned *)p;}
 /* #1445: only a firmware-driven (T8140 S2R) sleep takes the noirq or AP-idle paths. */
-static bool pm_suspend_via_firmware(void){return false;}
+static bool via_fw;
+static bool pm_suspend_via_firmware(void){return via_fw;}
+static bool pm_resume_via_firmware(void){return via_fw;}
+static unsigned noirq_resume;
+static int apple_dart_resume_noirq(struct device *d){noirq_resume++;return 9;}
+static int apple_sleep_pmp_wake_error(void){assert(!"PMP wake path");return 0;}
 static int apple_rtkit_helper_ap_idle(struct apple_rtkit_helper *h){assert(!"firmware-driven path in s2idle");return 0;}
 /* Its AP-on notice is a no-op without an earlier idle notice. */
 static void apple_rtkit_helper_ap_on(struct apple_rtkit_helper *h){assert(h);}
@@ -41,6 +48,7 @@ static void apple_rtkit_helper_ap_on(struct apple_rtkit_helper *h){assert(h);}
 body=fn(s,'apple_dart_system_suspend')+fn(s,'apple_dart_system_resume')+fn(h,'apple_rtkit_helper_suspend')+fn(h,'apple_rtkit_helper_resume')
 for forbidden in ['writel','hw_reset','invalidate_tlb','apple_rtkit_wake','apple_rtkit_boot','apple_rtkit_quiesce']:
  assert forbidden not in body,forbidden
+body+=fn(s,'apple_dart_sys_suspend_noirq')+fn(s,'apple_dart_sys_resume_noirq')
 checks=r'''
 int main(void){
  struct hw hw={.tcr_bypass=3};struct apple_dart a={.live_mtp=true,.hw=&hw,.tcr=3};struct device d={.data=&a};
@@ -61,7 +69,10 @@ int main(void){
  // domain stays powered through the awake path; an unmarked DART is not.
  a.keep_live=true;forced_suspend=forced_resume=0;d.awake=false;
  assert(!apple_dart_system_suspend(&d)&&d.awake&&!apple_dart_system_resume(&d)&&!forced_suspend&&!forced_resume);
- a.keep_live=false;
+ // A firmware-driven sleep takes the noirq phase instead: a marked DART is left alone there too, an unmarked one is not.
+ via_fw=true;assert(!apple_dart_sys_suspend_noirq(&d)&&!apple_dart_sys_resume_noirq(&d)&&!forced_suspend&&!noirq_resume);
+ a.keep_live=false;assert(apple_dart_sys_suspend_noirq(&d)==7&&forced_suspend==1&&apple_dart_sys_resume_noirq(&d)==9&&noirq_resume==1);
+ via_fw=false;
  unsigned regs[32]={0};struct apple_rtkit_helper h={.adopted=true,.asc_base=(void *)regs};d.data=&h;d.awake=false;
  regs[0x44/4]=16;assert(!apple_rtkit_helper_suspend(&d)&&d.awake);assert(!apple_rtkit_helper_resume(&d));
  regs[0x44/4]=0;assert(apple_rtkit_helper_resume(&d)==-EHOSTDOWN&&!regs[0x44/4]);
