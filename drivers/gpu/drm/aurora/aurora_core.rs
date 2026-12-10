@@ -671,6 +671,141 @@ mod tests {
         assert_ne!(pt.lookup(base_va + 6 * 16384), 0);
     }
 
+    /// Rewriting GPU-cached user leaves to uncached (`PgTable::reprot_user`) keeps every page and
+    /// permission, changes only the cache policy, crosses L2 boundaries, and skips holes.
+    #[test]
+    fn test_pt_reprot_user_keeps_pages() {
+        let mut pt = ok!(uat::PgTable::new(core::ptr::null_mut()));
+        let rw = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ
+            | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE;
+        let cached = rw | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_CACHED;
+        let va = 0x1_0200_0000u64 - 2 * 16384;
+        let size = 4 * 16384u64;
+        let phys = |i: u64| 0x4000_0000 + i * 16384;
+        ok!(pt.prepare(va, size));
+        pt.write_user(va, size, cached, |i| phys(i as u64));
+        assert_eq!(pt.clear_range(va + 16384, 16384), 1);
+        assert_ne!(
+            uat::encode_user_pte(phys(0), cached),
+            uat::encode_user_pte(phys(0), rw)
+        );
+        assert_eq!(pt.reprot_user(va, size, rw), 3);
+        for i in [0u64, 2, 3] {
+            assert_eq!(pt.lookup(va + i * 16384), uat::encode_user_pte(phys(i), rw));
+        }
+        assert_eq!(pt.lookup(va + 16384), 0);
+        assert_eq!(pt.reprot_user(va + size, 16384, rw), 0);
+        assert_eq!(pt.reprot_user(0x2_0000_0000, 16384, rw), 0);
+        assert_eq!(pt.unmap_range(va, size), 3);
+        uat::PgTable::free_pt_pages(core::ptr::null_mut(), pt.take_freed_pt());
+    }
+
+    /// `VM_BIND` unmap/overwrite downgrades ONLY overlapping GPU-cached subranges to uncached,
+    /// preserving cached PTEs on surviving split pieces and returning `None` (zero extra work) on
+    /// uncached or empty/sparse ranges.
+    #[test]
+    fn test_vm_downgrade_cached_overlaps() {
+        const PG: u64 = 0x4000;
+        let rw = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ
+            | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE;
+        let ro = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ;
+        let cached_rw = rw | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_CACHED;
+        let cached_ro = ro | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_CACHED;
+        let mut pt = ok!(uat::PgTable::new(core::ptr::null_mut()));
+        let mut maps = vm::Mappings::new();
+        ok!(maps.reserve(8, GFP_KERNEL));
+        let phys = |i: u64| 0x4000_0000 + i * PG;
+
+        /* Unmapped range: count 0, not cached, downgrade is a no-op. */
+        let base = 0x1_0000_0000u64;
+        assert_eq!(maps.count_overlapping_cached(base, 8 * PG), (0, false));
+        assert_eq!(
+            vm::downgrade_cached_range(&mut pt, &mut maps, base, 8 * PG),
+            None
+        );
+
+        /* Map [0..4 PG) cached RW, [6..8 PG) uncached RW, [10..12 PG) cached RO. */
+        ok!(pt.prepare(base, 12 * PG));
+        pt.write_user(base, 4 * PG, cached_rw, |i| phys(i as u64));
+        maps.insert(
+            base,
+            vm::VmMapping {
+                size: 4 * PG,
+                bo_offset: 0,
+                prot: cached_rw,
+                single_page: false,
+                _bo: None,
+            },
+        );
+        pt.write_user(base + 6 * PG, 2 * PG, rw, |i| phys(6 + i as u64));
+        maps.insert(
+            base + 6 * PG,
+            vm::VmMapping {
+                size: 2 * PG,
+                bo_offset: 0,
+                prot: rw,
+                single_page: false,
+                _bo: None,
+            },
+        );
+        pt.write_user(base + 10 * PG, 2 * PG, cached_ro, |i| phys(10 + i as u64));
+        maps.insert(
+            base + 10 * PG,
+            vm::VmMapping {
+                size: 2 * PG,
+                bo_offset: 0,
+                prot: cached_ro,
+                single_page: false,
+                _bo: None,
+            },
+        );
+
+        /* Uncached mapping reports any_cached=false and downgrade returns None. */
+        assert_eq!(
+            maps.count_overlapping_cached(base + 5 * PG, 4 * PG),
+            (1, false)
+        );
+        assert_eq!(
+            vm::downgrade_cached_range(&mut pt, &mut maps, base + 5 * PG, 4 * PG),
+            None
+        );
+
+        /* Punching a hole [1..3 PG) in cached [0..4 PG) downgrades ONLY [1..3 PG). */
+        assert_eq!(maps.count_overlapping_cached(base + PG, 2 * PG), (1, true));
+        assert_eq!(
+            vm::downgrade_cached_range(&mut pt, &mut maps, base + PG, 2 * PG),
+            Some((base + PG, base + 3 * PG))
+        );
+        assert_eq!(pt.lookup(base), uat::encode_user_pte(phys(0), cached_rw));
+        assert_eq!(pt.lookup(base + PG), uat::encode_user_pte(phys(1), rw));
+        assert_eq!(pt.lookup(base + 2 * PG), uat::encode_user_pte(phys(2), rw));
+        assert_eq!(
+            pt.lookup(base + 3 * PG),
+            uat::encode_user_pte(phys(3), cached_rw)
+        );
+
+        /* Range spanning uncached [6..8 PG) and cached RO [10..12 PG) downgrades only RO to RO. */
+        assert_eq!(
+            maps.count_overlapping_cached(base + 6 * PG, 5 * PG),
+            (2, true)
+        );
+        assert_eq!(
+            vm::downgrade_cached_range(&mut pt, &mut maps, base + 6 * PG, 5 * PG),
+            Some((base + 10 * PG, base + 11 * PG))
+        );
+        assert_eq!(
+            pt.lookup(base + 10 * PG),
+            uat::encode_user_pte(phys(10), ro)
+        );
+        assert_eq!(
+            pt.lookup(base + 11 * PG),
+            uat::encode_user_pte(phys(11), cached_ro)
+        );
+
+        assert_eq!(pt.unmap_range(base, 12 * PG), 8);
+        uat::PgTable::free_pt_pages(core::ptr::null_mut(), pt.take_freed_pt());
+    }
+
     #[test]
     fn test_pt_prepare_write_clear_reclaim() {
         let mut pt = ok!(uat::PgTable::new(core::ptr::null_mut()));

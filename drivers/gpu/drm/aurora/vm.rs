@@ -482,23 +482,64 @@ impl Mappings {
         (start.saturating_add(m.size) > va).then_some((start, m))
     }
 
-    /// Number of mappings `[va, va + size)` overlaps: the most a `clear` of it can remove.
-    pub(crate) fn count_overlapping(&mut self, va: u64, size: u64) -> usize {
+    /// Call `f` for every mapping overlapping `[va, va + size)`, in VA order.
+    pub(crate) fn for_each_overlapping(
+        &mut self,
+        va: u64,
+        size: u64,
+        mut f: impl FnMut(u64, &VmMapping),
+    ) {
+        if self.tree.is_empty() || size == 0 {
+            return;
+        }
         let end = va.saturating_add(size);
-        let mut n = usize::from(
-            self.start_before(va)
-                .and_then(|s| self.tree.get(&s).map(|m| s.saturating_add(m.size) > va))
-                .unwrap_or(false),
-        );
         let mut cur = self.tree.cursor_lower_bound_mut(&va);
+        match cur {
+            Some(ref c) => {
+                if let Some((&prev_va, prev_m)) = c.peek_prev() {
+                    if prev_va.saturating_add(prev_m.size) > va {
+                        f(prev_va, prev_m);
+                    }
+                }
+            }
+            None => {
+                if let Some(c) = self.tree.cursor_back_mut() {
+                    let (&prev_va, prev_m) = c.current();
+                    if prev_va.saturating_add(prev_m.size) > va {
+                        f(prev_va, prev_m);
+                    }
+                }
+                return;
+            }
+        }
         while let Some(c) = cur {
-            if *c.current().0 >= end {
+            let (&start, m) = c.current();
+            if start >= end {
                 break;
             }
-            n += 1;
+            f(start, m);
             cur = c.move_next();
         }
-        n
+    }
+
+    /// Number of mappings `[va, va + size)` overlaps and whether any of them is GPU-cached.
+    pub(crate) fn count_overlapping_cached(&mut self, va: u64, size: u64) -> (usize, bool) {
+        let cached = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_CACHED;
+        let mut n = 0usize;
+        let mut any_cached = false;
+        self.for_each_overlapping(va, size, |_, m| {
+            n += 1;
+            if m.prot & cached != 0 {
+                any_cached = true;
+            }
+        });
+        (n, any_cached)
+    }
+
+    /// Number of mappings `[va, va + size)` overlaps: the most a `clear` of it can remove.
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn count_overlapping(&mut self, va: u64, size: u64) -> usize {
+        self.count_overlapping_cached(va, size).0
     }
 
     /// Insert `m` at `va`, which no mapping overlaps, with a reserved node. Never allocates.
@@ -594,6 +635,35 @@ impl Mappings {
     pub(crate) fn take_all(&mut self) -> RBTree<u64, VmMapping> {
         core::mem::take(&mut self.tree)
     }
+}
+
+/// Downgrade every GPU-cached user leaf overlapping `[va, va + size)` to uncached in `pt`
+/// (`PgTable::reprot_user`), leaving uncached leaves and non-overlapping portions untouched.
+/// Returns `Some((lo, hi))` covering the rewritten span if any cached leaf overlapped, else
+/// `None` (zero extra work on uncached/sparse ranges).
+pub(crate) fn downgrade_cached_range(
+    pt: &mut PgTable,
+    mappings: &mut Mappings,
+    va: u64,
+    size: u64,
+) -> Option<(u64, u64)> {
+    let cached = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_CACHED;
+    let end = va.saturating_add(size);
+    let mut lo = u64::MAX;
+    let mut hi = 0u64;
+    mappings.for_each_overlapping(va, size, |m_va, m| {
+        if m.prot & cached == 0 {
+            return;
+        }
+        let ov_lo = va.max(m_va);
+        let ov_hi = end.min(m_va.saturating_add(m.size));
+        if ov_lo < ov_hi {
+            pt.reprot_user(ov_lo, ov_hi - ov_lo, m.prot & !cached);
+            lo = lo.min(ov_lo);
+            hi = hi.max(ov_hi);
+        }
+    });
+    (lo < hi).then_some((lo, hi))
 }
 
 /// A Classic VM's render pair claim state (`Vm::classic_render_claim`).
@@ -1072,6 +1142,17 @@ impl Vm {
         }
     }
 
+    /// Invalidate `[va, va + size)` on `asid`, or emit `dsb sy` when unbound (`asid == 0`) so
+    /// cleaned PTE writes reach the PoC before subsequent overwrites.
+    #[inline]
+    fn tlbi_range_or_dsb(&self, asid: u32, va: u64, size: u64) {
+        if asid != 0 {
+            self.uat.tlbi_range(asid, va, size);
+        } else {
+            shim::dsb_sy();
+        }
+    }
+
     /// A queue attaches to this VM. The first one binds the VM's page tables to an ASID
     /// (`AsidBinding`), which counts against the current process's share of ASIDs: the one given
     /// back longest ago that firmware's control-ring progress `witnessed` is past and that no
@@ -1390,15 +1471,30 @@ impl Vm {
     pub(crate) fn evict_user_mappings_to_scratch(&self) {
         let rw = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ
             | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE;
+        let cached = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_CACHED;
         let (evicted, asid) = {
             let mut g = self.inner.lock();
             let old = g.mappings.take_all();
+            let asid = g.binding.asid();
+            let mut downgraded = false;
+            for (&va, m) in old.iter() {
+                if m.prot & cached != 0 {
+                    g.pt.reprot_user(va, m.size, m.prot & !cached);
+                    downgraded = true;
+                }
+            }
+            if downgraded {
+                self.tlbi_bound(asid);
+                if asid == 0 {
+                    shim::dsb_sy();
+                }
+            }
             let scratch = self.scratch_page_dma;
             /* A listed mapping's tables exist: this rewrite cannot fail or stop half-way. */
             for (&va, m) in old.iter() {
                 g.pt.write_user(va, m.size, rw, |_| scratch);
             }
-            (old, g.binding.asid())
+            (old, asid)
         };
         if !evicted.is_empty() {
             self.tlbi_bound(asid);
@@ -1493,8 +1589,11 @@ impl Vm {
 
     #[inline]
     fn effective_bo_prot(bo: &AuroraBo, prot: u32) -> u32 {
-        /* Shared / PRIME / scanout BOs must stay coherent-uncached for display & cross-process consumers */
-        if (bo.flags & uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_VM_PRIVATE) == 0 {
+        /* Shared / PRIME / scanout and userptr BOs must stay coherent-uncached (stock
+         * `allows_cached_user_bind`, gem.rs). */
+        if (bo.flags & uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_VM_PRIVATE) == 0
+            || bo.userptr.is_some()
+        {
             prot & !uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_CACHED
         } else {
             prot
@@ -1614,13 +1713,16 @@ impl Vm {
          * the batch removes overlaps an op now, or an earlier op of the batch inserted it. */
         let mut maps = 0usize;
         let mut removable = 0usize;
+        let mut any_cached = false;
         for (op, _, _) in resolved.iter() {
             maps += usize::from(matches!(
                 op.op,
                 uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP
                     | uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_SINGLE_PAGE
             ));
-            removable = removable.saturating_add(g.mappings.count_overlapping(op.va, op.size));
+            let (ov, ov_cached) = g.mappings.count_overlapping_cached(op.va, op.size);
+            removable = removable.saturating_add(ov);
+            any_cached |= ov_cached;
         }
         let inserts = resolved.len().saturating_add(maps);
         /* A single op removes only mappings that overlapped it before it. */
@@ -1642,7 +1744,42 @@ impl Vm {
                 g.pt.prepare(op.va, op.size)
             })?;
 
+        /* Stock requires downgrading GPU-cached user leaves to uncached + TLBI before clearing or
+         * overwriting them (`unmap_gpuva`, mmu.rs:1112-1160; remap hole, :1020-1045). Runs only
+         * after all fallible checks above succeeded and only when cached mappings actually overlap
+         * (zero extra overhead on uncached/zero/sparse ops). */
+        let cached_bit = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_CACHED;
+        let asid = g.binding.asid();
+        if any_cached {
+            let mut dg_lo = u64::MAX;
+            let mut dg_hi = 0u64;
+            for (op, _, _) in resolved.iter() {
+                if let Some((lo, hi)) =
+                    downgrade_cached_range(&mut g.pt, &mut g.mappings, op.va, op.size)
+                {
+                    dg_lo = dg_lo.min(lo);
+                    dg_hi = dg_hi.max(hi);
+                }
+            }
+            if dg_lo < dg_hi {
+                self.tlbi_range_or_dsb(asid, dg_lo, dg_hi - dg_lo);
+            }
+        }
+
+        /* Bounding box of cached mappings inserted by earlier ops in this same batch, so an
+         * intra-batch cached-map followed by an overlapping unmap/overwrite still downgrades. */
+        let mut batch_cached: Option<(u64, u64)> = None;
         for (op, bo_opt, pages) in resolved.iter() {
+            if let Some((bc_lo, bc_hi)) = batch_cached {
+                let op_end = op.va + op.size;
+                if op.va < bc_hi && op_end > bc_lo {
+                    if let Some((lo, hi)) =
+                        downgrade_cached_range(&mut g.pt, &mut g.mappings, op.va, op.size)
+                    {
+                        self.tlbi_range_or_dsb(asid, lo, hi - lo);
+                    }
+                }
+            }
             let mapped_bo = match op.op {
                 uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP => {
                     let prot = bo_opt
@@ -1659,14 +1796,15 @@ impl Vm {
                     Some((prot, true))
                 }
                 uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_ZERO => {
-                    let ro = (op.prot & !uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE)
+                    let ro = (op.prot
+                        & !(uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE | cached_bit))
                         | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ;
                     let zero = self.uat.zero_page_dma;
                     g.pt.write_user(op.va, op.size, ro, |_| zero);
                     None
                 }
                 uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP_SCRATCH => {
-                    let rw = op.prot
+                    let rw = (op.prot & !cached_bit)
                         | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ
                         | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE;
                     let scratch = self.scratch_page_dma;
@@ -1680,6 +1818,13 @@ impl Vm {
             };
             g.mappings.clear(op.va, op.size, dropped);
             if let Some((prot, single_page)) = mapped_bo {
+                if prot & cached_bit != 0 {
+                    let op_end = op.va + op.size;
+                    batch_cached = Some(match batch_cached {
+                        Some((lo, hi)) => (lo.min(op.va), hi.max(op_end)),
+                        None => (op.va, op_end),
+                    });
+                }
                 g.mappings.insert(
                     op.va,
                     VmMapping {

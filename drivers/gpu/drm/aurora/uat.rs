@@ -579,6 +579,56 @@ impl PgTable {
         n
     }
 
+    /// Rewrite the valid user leaves of `[va, va + size)` with `prot`, keeping the pages they map,
+    /// as stock's `reprot_pages` (pgtable.rs:1338-1360) does for the uncached downgrade of a
+    /// GPU-cached leaf before it is unmapped. Each L3 table's run is cleaned once, without a
+    /// barrier: the caller's TLB invalidation brings one. Returns the leaves rewritten. Never fails
+    /// and never stops on a signal.
+    pub(crate) fn reprot_user(&mut self, va: u64, size: u64, prot: u32) -> u64 {
+        let mask = (PAGE_SIZE as u64) - 1;
+        if size == 0 || (va & mask) != 0 || (size & mask) != 0 {
+            return 0;
+        }
+        let total_pages = (size / (PAGE_SIZE as u64)) as usize;
+        let mut idx = 0usize;
+        let mut rewritten = 0u64;
+        while idx < total_pages {
+            if idx != 0 {
+                shim::cond_resched();
+            }
+            let cur = va + (idx as u64) * (PAGE_SIZE as u64);
+            let l1 = ((cur >> L1_SHIFT) as usize) & (self.l1_count - 1);
+            let l2 = ((cur >> L2_SHIFT) as usize) & (PT_ENTRIES - 1);
+            let l3 = ((cur >> L3_SHIFT) as usize) & (PT_ENTRIES - 1);
+            let run = (PT_ENTRIES - l3).min(total_pages - idx);
+            idx += run;
+            let tbl = match self.l2[l1].as_ref() {
+                Some(entry) => entry.l3_cpu[l2],
+                None => core::ptr::null_mut(),
+            };
+            if tbl.is_null() {
+                continue;
+            }
+            let mut any = false;
+            for j in 0..run {
+                // SAFETY: `l3 + j < PT_ENTRIES` and `tbl` is a valid L3 page.
+                let old = unsafe { core::ptr::read_volatile(tbl.add(l3 + j)) };
+                if (old & PTE_VALID) != 0 {
+                    let pte = encode_user_pte(old & PTE_ADDR_MASK, prot);
+                    // SAFETY: `l3 + j < PT_ENTRIES` and `tbl` is a valid L3 page.
+                    unsafe { core::ptr::write_volatile(tbl.add(l3 + j), pte) };
+                    rewritten += 1;
+                    any = true;
+                }
+            }
+            if any && self.clean_tables {
+                // SAFETY: `[l3 .. l3 + run)` lies within the L3 page.
+                shim::clean_range_nodsb(unsafe { tbl.add(l3).cast::<u8>() }, run * 8);
+            }
+        }
+        rewritten
+    }
+
     /// `unmap_range` without freeing empty tables: within a VM_BIND batch a later op may
     /// write into a table an earlier one emptied (`bind_batch` reclaims once at the end).
     pub(crate) fn clear_range(&mut self, va: u64, size: u64) -> u64 {
