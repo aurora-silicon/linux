@@ -4414,6 +4414,21 @@ mod tests {
         assert!(first_unsignalled(&fences).is_none());
     }
 
+    /// M5: the TA mesh rendering buffer a task-stage render needs is allocated at the graph's first
+    /// such render on the backlog worker, as stock allocates it at publication
+    /// (g17/queue/render/memory.rs:752-768): a KICK keeps that render for the worker; once the
+    /// buffer is there a KICK renders inline.
+    #[test]
+    fn test_m5_mesh_storage_on_worker() {
+        use queue::prepare_on_worker as kept;
+        /* Not allocated yet: a KICK keeps the render, the worker allocates. */
+        assert!(kept(false, true));
+        assert!(!kept(false, false));
+        /* Allocated: nothing to keep. */
+        assert!(!kept(true, true));
+        assert!(!kept(true, false));
+    }
+
     /// The backlog worker builds a queue's graphs without holding its lock: a second KICK during
     /// a build takes the lock at once, as stock's submit never waits for its publication worker
     /// (g17/runtime.rs:4838-4896). What was built is put in place under the lock, or handed back

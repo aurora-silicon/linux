@@ -255,6 +255,13 @@ impl FwWaits {
     }
 }
 
+/// Whether a command needs something allocated first that a KICK leaves to the backlog worker
+/// (`ready`: it is there already): the command, and the rest of the KICK, are kept for the
+/// worker, which allocates and publishes, as stock allocates at publication, off its submit.
+pub(crate) const fn prepare_on_worker(ready: bool, from_kick: bool) -> bool {
+    !ready && from_kick
+}
+
 /// The first of `fences` that has not signalled: what a command waits behind (`kick_core`'s
 /// timestamp barrier).
 pub(crate) fn first_unsignalled(fences: &[Option<Fence>]) -> Option<Fence> {
@@ -6373,10 +6380,17 @@ impl Queue {
                             sr.grow_tvb(ddev, &self.vm, G17P_MESH_TVB_BLOCKS)?;
                         }
                         /* M5: a render whose object stage is an API task stage runs with the TA
-                         * mesh rendering buffer, which its graph maps at the first such render. */
+                         * mesh rendering buffer, which its graph maps at the first such render,
+                         * on the backlog worker, as stock allocates it at publication
+                         * (`mesh_storage_register`, g17/queue/render/memory.rs:752-768): the
+                         * KICK keeps that render, and the rest of the KICK, for the worker. */
                         if cmd.has_resources
                             && cmd.render_plan.mesh_class == resources::MESH_CLASS_TASK
                         {
+                            if prepare_on_worker(sr.mesh_storage.is_some(), ring_prod.is_some()) {
+                                blocked = Some((ci, tmp_cons, None));
+                                return Err(EAGAIN);
+                            }
                             mesh_storage = sr.mesh_storage_register(ddev, &self.vm)?;
                         }
                         render_layout = Some(layout);
