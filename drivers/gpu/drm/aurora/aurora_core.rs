@@ -1513,6 +1513,7 @@ mod tests {
                 fs_ids: 0x5_0000_0006,
                 stages: resources::RENDER_DEFAULT_STAGES,
                 g17d: false,
+                common26: false,
                 mesh_class: resources::MESH_CLASS_NONE,
                 mesh_storage: 0,
             };
@@ -7266,6 +7267,107 @@ mod tests {
             }
             assert_eq!(digest, expected);
         }
+    }
+
+    /// The common 26A428 GPU's render commands are stock's, word for word: the digest is that of
+    /// stock's own TA and fragment commands (`encode_to_workspace` with the J813 board,
+    /// g17/fw/m5/render_assembly.rs:40-80) for the one-pixel render of the offline word diff.
+    #[test]
+    fn test_common26_render_matches_stock() {
+        let stage = |usc_offset: u32, rsrc_spec: u64| uapi::drm_aurora_usc_stage {
+            usc_offset,
+            pad: 0,
+            rsrc_spec,
+        };
+        let pkt = uapi::drm_aurora_pkt_render {
+            vdm_ctrl_stream_base: 0x10_0050_0000,
+            isp_scissor_base: 0x10_0050_1000,
+            ppp_ctrl: 0x203,
+            ppp_multisamplectl: 0x88,
+            width_px: 1,
+            height_px: 1,
+            layers: 1,
+            samples: 1,
+            sample_size_bytes: 4,
+            utile_width_px: 32,
+            utile_height_px: 32,
+            isp_merge_upper_x: 0x3f80_0000,
+            isp_merge_upper_y: 0x3f80_0000,
+            bg: stage(0x1001, 0x0000_0002_0000_0101),
+            eot: stage(0x2001, 0x0000_0003_0000_0202),
+            partial_bg: stage(0x3001, 0x0000_0004_0000_0303),
+            partial_eot: stage(0x4001, 0x0000_0005_0000_0404),
+            ..Default::default()
+        };
+        let layout = target::SksmTargetLayout::new(&pkt, 1);
+        let record = 0x10_0406_4000u64;
+        let tpc = 0x10_0800_0000u64;
+        let kick_ts = 0x2345u64;
+        let args = cmd::SksmRenderArgs {
+            pkt: &pkt,
+            usc_exec_base: 0x15_0000_0000,
+            context_id: 8,
+            context_generation: 1,
+            pb_slot: 3,
+            cluster_affinity: 0,
+            fl_slot: 4,
+            fl_ctrl_va: 0xffff_fe00_2300_0000,
+            kick_record_va: 0xffff_fe00_2400_4100,
+            pb_va: 0xffff_fe00_2500_0000,
+            scene_va: 0xffff_fe00_2500_0480,
+            scene_end_va: 0xffff_fe00_2500_2c00,
+            pm_scratch: 0x1111_2222,
+            pm_metric: 0x3333_4444,
+            tilemap_va: record,
+            layermeta_va: record + layout.layer_off,
+            heapmeta_va: record + layout.heap_off,
+            tpc_va: tpc,
+            tpc_size: layout.tpc,
+            gtp_va: target::TpcGeometry::default_for(true).gtp_va(tpc, true),
+            deflake_va: 0x10_0900_0000,
+            ta_status_va: 0x10_0900_4000,
+            fs_status_va: 0x10_0900_8000,
+            fs_status_fw_va: 0xffff_fe00_2600_8000,
+            aux_fb_va: 0x10_0900_c000,
+            ta_usage_fw_va: 0xffff_fe00_2000_0040,
+            fs_usage_fw_va: 0xffff_fe00_2000_0060,
+            timestamp_va: 0xffff_fe00_2700_1000,
+            ta_qid: 0,
+            fs_qid: 1,
+            ta_desc_low_va: 0x10_0a00_0000,
+            fs_desc_low_va: 0x10_0a00_4000,
+            ta_stamp_va: 0xffff_fe00_2100_0300,
+            ta_aux_stamp_va: 0xffff_fe00_2100_0308,
+            fs_stamp_va: 0xffff_fe00_2200_0300,
+            fs_aux_stamp_va: 0xffff_fe00_2200_0308,
+            ordinal: 0x99,
+            ta_kick_ts: kick_ts,
+            fs_kick_ts: kick_ts,
+            pass_seq: (kick_ts & 0xff) as u8,
+            stamp_val: 0x9a00,
+            sgx_2104: 1,
+            sgx_210c: 5,
+            num_clusters: 1,
+            fragment_busy: true,
+            work_state_word: 0x41,
+            ta_ids: (0x50 << 32) | 0x61,
+            fs_ids: (0x50 << 32) | 0x60,
+            stages: resources::RENDER_DEFAULT_STAGES,
+            g17d: false,
+            common26: true,
+            mesh_class: resources::MESH_CLASS_NONE,
+            mesh_storage: 0,
+        };
+        let mut ta: KVVec<u8> = ok!(KVVec::with_capacity(0x1000, GFP_KERNEL));
+        ok!(ta.resize(0x1000, 0, GFP_KERNEL));
+        let mut fs: KVVec<u8> = ok!(KVVec::with_capacity(0x3000, GFP_KERNEL));
+        ok!(fs.resize(0x3000, 0, GFP_KERNEL));
+        cmd::encode_sksm_render_m5(&mut ta, &mut fs, &args);
+        let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+        for &byte in Iterator::chain(ok!(ta.get(..0x9a0)).iter(), ok!(fs.get(..0x2240))) {
+            digest = (digest ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+        assert_eq!(digest, 0x5db4_fdf7_6b73_75ab);
     }
 
     /// The common 26A428 GPU's pools are stock's, byte for byte: each digest is that of stock's own

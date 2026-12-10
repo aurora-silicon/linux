@@ -2669,6 +2669,8 @@ pub(crate) struct SksmRenderArgs<'a> {
     pub(crate) stages: [crate::resources::StagePlan; 2],
     /// M5: the board takes the G17D host encodings (`M5Board::g17d_forms`).
     pub(crate) g17d: bool,
+    /// M5: the board's firmware reads the common 26A428 interface (`M5Board::common26`).
+    pub(crate) common26: bool,
     /// M5: the render's mesh class (`resources::MESH_CLASS_*`), from its version-2 program list.
     pub(crate) mesh_class: u8,
     /// M5: the TA mesh rendering buffer register (0x1ca48) of a task-stage render, else 0.
@@ -3384,13 +3386,22 @@ pub(crate) fn encode_sksm_render_m5(
         | if p.layers > 1 { 1u64 << 32 } else { 0 };
 
     /* ---- M5 TA Descriptor (0x9a0 B, 92 registers at +0x60) ---- */
+    /* The common 26A428 interface's program, as macOS 27.0 writes it on the J813, keeps its own
+     * 0x1748/0x1740 bracket and writes none of the tiler parameter sub-buffer registers (stock
+     * `tiling_with_scratch_into`, g17/fw/m5/render_registers.rs:372-376, 403-430): 82 registers. */
+    let sub_buffers = !a.common26;
     let n_ta = {
         let mut rw = RegWriter::new(ta, 0x060);
+        if a.common26 {
+            rw.push(0x1748, 1);
+        }
         rw.push(0x10141, 0x200);
         rw.push(0x1c039, tilemap);
         rw.push(0x1c9c8, tilemap);
-        rw.push(0x1c041, gtp(1));
-        rw.push(0x1c9d0, gtp(1));
+        if sub_buffers {
+            rw.push(0x1c041, gtp(1));
+            rw.push(0x1c9d0, gtp(1));
+        }
         rw.push(0x1c0a1, tpc);
         rw.push(0x1c031, heapmeta);
         rw.push(0x1c9c0, heapmeta);
@@ -3406,18 +3417,22 @@ pub(crate) fn encode_sksm_render_m5(
         rw.push(0x1c950, deflake_base | (1u64 << 50));
         rw.push(0x1c930, 0);
         rw.push(0x1c880, vdm);
-        rw.push(0x1c948, gtp(4));
-        rw.push(0x1c888, gtp(5));
-        rw.push(0x1c890, seg_ctrl);
-        rw.push(0x1c918, seg_idx);
+        if sub_buffers {
+            rw.push(0x1c948, gtp(4));
+            rw.push(0x1c888, gtp(5));
+            rw.push(0x1c890, seg_ctrl);
+            rw.push(0x1c918, seg_idx);
+        }
         rw.push(0x1c079, layermeta);
         rw.push(0x1c9d8, layermeta);
-        rw.push(0x1c089, gtp(2));
-        rw.push(0x1c9e0, gtp(2));
-        rw.push(0x16c41, gtp(6) & !0x7f);
-        rw.push(0x1ca40, gtp(6) & !0x7f);
-        rw.push(0x1c9a8, min_free_tvb);
-        rw.push(0x1c920, gtp(7) & !0x3f);
+        if sub_buffers {
+            rw.push(0x1c089, gtp(2));
+            rw.push(0x1c9e0, gtp(2));
+            rw.push(0x16c41, gtp(6) & !0x7f);
+            rw.push(0x1ca40, gtp(6) & !0x7f);
+            rw.push(0x1c9a8, min_free_tvb);
+            rw.push(0x1c920, gtp(7) & !0x3f);
+        }
         rw.push(0x10151, 0);
         rw.push(0x1c199, 0);
         rw.push(0x1c1a1, 0);
@@ -3480,6 +3495,9 @@ pub(crate) fn encode_sksm_render_m5(
         rw.push(0x14320, key);
         rw.push(0x14308, u64::from(a.fl_slot));
         rw.push(0x14318, a.ta_status_va | 1);
+        if a.common26 {
+            rw.push(0x1740, 1);
+        }
         rw.push(0x0a739, 0);
         rw.push(0x1c880, deflake_stream);
         rw.push(0x1c898, 0x701);
@@ -3543,6 +3561,10 @@ pub(crate) fn encode_sksm_render_m5(
     let stencil_word: u64 = u64::from(d.stencil_clear | 0x300);
 
     /* ---- M5 Fragment Descriptor (0x2240 B, 92 main + 17 store + 24 resume + 12 load) ---- */
+    /* The common 26A428 interface's main program writes no 0x160a8 before either tile write and
+     * 0xa741 = 0 at entry, as macOS 27.0 does on the J813: 90 registers (stock
+     * `fragment_main_forms_into` and `Workspace::write`, g17/fw/m5/render_registers.rs:461-490,
+     * 597-607). */
     let n_f0 = {
         let mut rw = RegWriter::new(fs, 0x0a0);
         rw.push(0x01739, 1);
@@ -3620,7 +3642,9 @@ pub(crate) fn encode_sksm_render_m5(
         rw.push(0x16461, a.aux_fb_va);
         rw.push(0x16090, a.aux_fb_va);
         rw.push(0x101e9, 0x1c);
-        rw.push(0x160a8, 0);
+        if !a.common26 {
+            rw.push(0x160a8, 0);
+        }
         rw.push(0x16068, m5_tile_state);
         rw.push(0x1a0a9, 0);
         rw.push(0x1a0b1, 0);
@@ -3637,7 +3661,7 @@ pub(crate) fn encode_sksm_render_m5(
         rw.push(0x0a341, a.fs_ids);
         rw.push(0x1c838, u64::from(a.pb_slot));
         rw.push(0x1ca28, a.pm_scratch);
-        rw.push(0x0a741, 3);
+        rw.push(0x0a741, if a.common26 { 0 } else { 3 });
         rw.push(0x10211, key);
         rw.push(0x10420, key);
         rw.push(0x14048, u64::from(a.fl_slot));
@@ -3645,7 +3669,9 @@ pub(crate) fn encode_sksm_render_m5(
         rw.push(0x01731, 1);
         rw.push(0x0a741, 0);
         rw.push(0x16020, 1);
-        rw.push(0x160a8, 0x20);
+        if !a.common26 {
+            rw.push(0x160a8, 0x20);
+        }
         rw.push(0x16068, 0x4_0000);
         rw.count
     };
@@ -3845,6 +3871,16 @@ pub(crate) fn encode_sksm_render_m5(
     put_u64(fs, 0x21e1, ctx_token);
     put_u32(fs, 0x2209, 1);
     fs[0x220d] = 1;
+
+    /* The common 26A428 interface inserts six bytes before each command's UMA pointer, and the
+     * record after it moves with them (stock `common26_layout`, g17/fw/m5/render_tail.rs:7-20,
+     * applied in `encode_to_workspace`, render_assembly.rs:73-77). */
+    if a.common26 {
+        for (out, start, end) in [(&mut *ta, 0x92e, 0x990), (&mut *fs, 0x21c8, 0x2233)] {
+            out.copy_within(start..end, start + 6);
+            out[start..start + 6].fill(0);
+        }
+    }
 
     (
         [Some((0x060, ta_rce as u8)), None, None, None],

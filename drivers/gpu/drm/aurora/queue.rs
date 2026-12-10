@@ -8126,6 +8126,7 @@ impl Queue {
                                 resources::RENDER_DEFAULT_STAGES
                             },
                             g17d,
+                            common26: is_m5 && crate::chip::m5_board().common26,
                             mesh_class: if cmd.has_resources {
                                 cmd.render_plan.mesh_class
                             } else {
