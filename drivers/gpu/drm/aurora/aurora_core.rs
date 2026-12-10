@@ -3303,11 +3303,12 @@ mod tests {
         assert_eq!(pick(true, &[(2, 3)], false), Some(0));
     }
 
-    /// An SKSM queue's compute graph is built on the backlog worker, never in a KICK, as stock
-    /// builds a queue's compute state on its publication worker (g17/runtime.rs:4838-4896).
+    /// An SKSM queue's compute and render graphs are built on the backlog worker, never in a
+    /// KICK, as stock builds a queue's compute state and render pair on its publication worker
+    /// (g17/runtime.rs:4838-4896, g17/runtime/render/prepare.rs:921-922).
     #[test]
-    fn test_sksm_compute_graph_from_worker() {
-        use queue::sksm_compute_graph_from_worker as from_worker;
+    fn test_sksm_graph_from_worker() {
+        use queue::sksm_graph_from_worker as from_worker;
         /* A KICK whose SKSM queue has no graph yet keeps the command for the worker. */
         assert!(from_worker(false, false, true));
         /* The worker builds it; with a graph a KICK publishes directly. */
@@ -3317,6 +3318,23 @@ mod tests {
         /* Classic has no per-queue graph. */
         assert!(!from_worker(true, false, true));
         assert!(!from_worker(true, false, false));
+    }
+
+    /// A KICK that keeps an SKSM queue's first render command for the backlog worker takes the
+    /// queue's render-graph claim itself, once, as stock's SUBMIT claims a context's render pool
+    /// before the pair is built (g17/runtime/render/prepare.rs:209-224): the claim counts against
+    /// the calling process, which the worker is not.
+    #[test]
+    fn test_sksm_render_claim_at_kick() {
+        use queue::sksm_render_claim_at_kick as at_kick;
+        /* No graph and no claim: the KICK claims. */
+        assert!(at_kick(false, false, false));
+        /* Claimed already (an earlier kept KICK), or the graph is built: nothing more. */
+        assert!(!at_kick(false, false, true));
+        assert!(!at_kick(false, true, true));
+        assert!(!at_kick(false, true, false));
+        /* Classic renders take a VM's render pair instead. */
+        assert!(!at_kick(true, false, false));
     }
 
     /// Two retired compute kicks of 100 us or more make a channel's work sustained, with stock's

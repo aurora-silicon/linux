@@ -301,20 +301,37 @@ pub(crate) fn compute_channel(
         .map(|(i, _)| i)
 }
 
-/// Whether a compute command that a KICK (`from_kick`, not the backlog worker) brings is kept for
-/// the backlog worker because its SKSM queue has no compute graph yet. Building one is
-/// publication work: on G17P a 23 MiB USC pool with its tables, a dozen firmware objects, their
-/// mappings and a firmware TLBI, about 5 ms. Stock builds a queue's compute state on its
-/// publication worker (`compute_packet` -> `ensure_compute` -> `build_compute`,
-/// g17/runtime.rs:4838-4896, 2214-2240), and its submit ioctl never publishes: inline drains stop
-/// before `publish` (g17/job.rs:1060-1077, g17/rt_events.c:174-200). Classic has no per-queue
-/// graph.
-pub(crate) const fn sksm_compute_graph_from_worker(
+/// Whether a compute or render command that a KICK (`from_kick`, not the backlog worker) brings
+/// is kept for the backlog worker because its SKSM queue has no graph for that engine yet.
+/// Building one is publication work: for compute on G17P a 23 MiB USC pool with its tables, a
+/// dozen firmware objects, their mappings and a firmware TLBI, about 5 ms; for render the
+/// pair's pool, records and firmware objects. Stock builds a queue's compute state and render
+/// pair on its publication worker (`compute_packet` -> `ensure_compute` -> `build_compute`,
+/// g17/runtime.rs:4838-4896, 2214-2240; `render_packet` -> `ensure_render` ->
+/// `build_render_pair`, g17/runtime/backend.rs:767, g17/runtime/render/submit.rs:611,
+/// prepare.rs:921-922), and its submit ioctl never publishes: inline drains stop before
+/// `publish` (g17/job.rs:1060-1077, g17/rt_events.c:174-200). Classic has no per-queue graph.
+pub(crate) const fn sksm_graph_from_worker(
     classic: bool,
     has_graph: bool,
     from_kick: bool,
 ) -> bool {
     !classic && !has_graph && from_kick
+}
+
+/// Whether a KICK that keeps a render command for the backlog worker takes its SKSM queue's
+/// render-graph claim (`QuotaKind::SksmRenderGraph`) first: when the queue holds neither the
+/// graph nor the claim. The claim counts against the calling process (`FileQuota::claim` keys on
+/// the current task), so the KICK takes it, and a refusal fails it, as stock's SUBMIT claims a
+/// context's render pool before any command is queued, even one without a pool yet
+/// (`provision_render_pool`, g17/runtime/render/prepare.rs:209-224; g17/queue/mod.rs:829-835).
+/// The worker then builds the graph under it.
+pub(crate) const fn sksm_render_claim_at_kick(
+    classic: bool,
+    has_graph: bool,
+    has_claim: bool,
+) -> bool {
+    !classic && !has_graph && !has_claim
 }
 
 /// The cluster an owner's render pair `pair` names in its parameter buffer state on an M5 board of
@@ -4271,8 +4288,8 @@ pub(crate) struct Queue {
 struct Deferred {
     /// What it waits for: in-fences firmware cannot take, and another VM's Classic work holding
     /// the shared slot (`Firmware::classic_begin_compute`). None for an SKSM queue's first
-    /// compute command, kept only so that the worker builds its graph
-    /// (`sksm_compute_graph_from_worker`).
+    /// compute or render command, kept only so that the worker builds its graph
+    /// (`sksm_graph_from_worker`).
     waits: KVec<Fence>,
     /// A wait ended with an error: its commands are cancelled (ECANCELED), as stock cancels a
     /// job whose input failed (g16/queue.rs:33-35).
@@ -5207,9 +5224,9 @@ impl Queue {
     /// Publish a kick's commands: the ring's up to `ring_prod`, for a KICK, or with `None` those
     /// of the backlog's oldest kick once it waits for nothing (`publish_backlog`). A KICK that
     /// has to wait for `waits`, comes behind kept kicks, finds another VM's Classic work
-    /// holding the shared slot, or brings its SKSM queue's first compute command (whose graph
-    /// the worker builds, `sksm_compute_graph_from_worker`) is kept in the backlog (`keep`), and
-    /// its outputs get a fence that resolves once it has published.
+    /// holding the shared slot, or brings its SKSM queue's first compute or render command (whose
+    /// graph the worker builds, `sksm_graph_from_worker`) is kept in the backlog (`keep`), and its
+    /// outputs get a fence that resolves once it has published.
     #[allow(clippy::too_many_arguments)]
     fn kick_core(
         &self,
@@ -5350,8 +5367,8 @@ impl Queue {
         /* One per compute channel: each channel's graph keeps its own WorkNodes. */
         let mut compute_wn: [SharedWn<'_>; COMPUTE_CHANNELS_MAX] =
             core::array::from_fn(|_| SharedWn::new(self.spec.is_m5_family()));
-        /* The command another VM's Classic work keeps out, or an SKSM queue's first compute
-         * command (`sksm_compute_graph_from_worker`): its index in the batch, the ring offset the
+        /* The command another VM's Classic work keeps out, or an SKSM queue's first compute or
+         * render command (`sksm_graph_from_worker`): its index in the batch, the ring offset the
          * batch was read to, and that work's fence (`ClassicClaim::Blocked`; none for the
          * latter). */
         let mut blocked: Option<(usize, u32, Option<Fence>)> = None;
@@ -5462,7 +5479,23 @@ impl Queue {
                          * render graph and grow its records and TPC object if they do not hold it. */
                         let layout = SksmTargetLayout::new(&cmd.render, self.num_clusters);
                         if g.sksm_render.is_none() {
-                            let claim = self.quota.claim(QuotaKind::SksmRenderGraph)?;
+                            /* The claim counts against the caller: a KICK takes it, then keeps
+                             * the queue's first render command, and the rest of the KICK, for the
+                             * backlog worker, which builds the graph, as stock builds the pair on
+                             * its publication worker. */
+                            let classic = self.spec.is_classic();
+                            if sksm_render_claim_at_kick(
+                                classic,
+                                false,
+                                g.sksm_render_claim.is_some(),
+                            ) {
+                                g.sksm_render_claim =
+                                    Some(self.quota.claim(QuotaKind::SksmRenderGraph)?);
+                            }
+                            if sksm_graph_from_worker(classic, false, ring_prod.is_some()) {
+                                blocked = Some((ci, tmp_cons, None));
+                                return Err(EAGAIN);
+                            }
                             g.sksm_render = Some(SksmRenderGraph::checkout_or_create(
                                 ddev,
                                 self.fw.clone(),
@@ -5472,7 +5505,6 @@ impl Queue {
                                 &self.render_stamp_slot,
                                 0,
                             )?);
-                            g.sksm_render_claim = Some(claim);
                         }
                         if self.spec.render_pairs() > 1 {
                             let join = if render_covered(cmd) {
@@ -5519,7 +5551,7 @@ impl Queue {
                      * from the backlog worker, which builds the queue's compute graph there, as
                      * stock builds it on its publication worker: never in the ioctl. */
                     if is_compute
-                        && sksm_compute_graph_from_worker(
+                        && sksm_graph_from_worker(
                             self.spec.is_classic(),
                             g.sksm_compute.is_some(),
                             ring_prod.is_some(),
@@ -7851,8 +7883,8 @@ impl Queue {
         drop(compute_wn);
         /* Kept for later (`Deferred`): the rest of a kick from the command another VM's Classic
          * work keeps out, as stock's G16 engine keeps such a command pending (g16/engine.rs:1-13),
-         * or from an SKSM queue's first compute command, whose graph the worker builds; or a KICK
-         * that published no command, whose outputs still come after its in-fences. */
+         * or from an SKSM queue's first compute or render command, whose graph the worker builds;
+         * or a KICK that published no command, whose outputs still come after its in-fences. */
         let mut kept: Option<Result<Fence>> = None;
         let mut requeued: Option<Next> = None;
         /* A KICK that published all it brought, the common case, passes this one test. */
@@ -8079,6 +8111,20 @@ impl Queue {
             if !is_nop {
                 cmds.push(cmd, GFP_KERNEL)?;
             }
+        }
+        /* The worker builds the render graph of a queue without one; its claim counts against
+         * the caller, so the KICK takes it now (`sksm_render_claim_at_kick`). */
+        let renders = cmds
+            .iter()
+            .any(|c| c.pkt_type != uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16);
+        if renders
+            && sksm_render_claim_at_kick(
+                self.spec.is_classic(),
+                g.sksm_render.is_some(),
+                g.sksm_render_claim.is_some(),
+            )
+        {
+            g.sksm_render_claim = Some(self.quota.claim(QuotaKind::SksmRenderGraph)?);
         }
         g.backlog.reserve(1, GFP_KERNEL)?;
         let fence = out.fence.take().ok_or(ENOMEM)?.defer();
