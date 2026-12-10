@@ -658,6 +658,17 @@ pub(crate) fn m5_board() -> &'static M5Board {
     M5_BOARDS[M5_BOARD.load(Ordering::Relaxed).min(M5_BOARDS.len() - 1)]
 }
 
+/// Render pairs an M5 board of `clusters` clusters gives one queue: two from four clusters, one
+/// below, as stock gives each owner (`pairs_for_clusters`, g17/pairs.rs:43-45; `RENDER_PAIRS_MAX`,
+/// hw/t8140.rs:445).
+pub(crate) const fn render_pairs_for_clusters(clusters: u32) -> usize {
+    if clusters >= 4 {
+        2
+    } else {
+        1
+    }
+}
+
 /// The operand state of the T6050 board with `clusters` clusters (stock `CoreLayout::
 /// operand_state`), the M5 Pro's for any other count.
 pub(crate) fn m5_operand(clusters: u32) -> M5Operand {
@@ -737,15 +748,11 @@ impl ChipSpec {
         }
     }
 
-    /// Render pairs one command queue may run its renders on: two on an M5 of four clusters or
-    /// more, one elsewhere, as stock gives each owner (`pairs_for_clusters`, g17/pairs.rs:43-45;
-    /// `RENDER_PAIRS_MAX`, hw/t8140.rs:445).
+    /// Render pairs one command queue may run its renders on: its M5 board's
+    /// (`render_pairs_for_clusters`), one elsewhere.
     pub(crate) fn render_pairs(&self) -> usize {
-        if self.is_m5_family() && m5_board().clusters >= 4 {
-            2
-        } else {
-            1
-        }
+        self.m5
+            .map_or(1, |board| render_pairs_for_clusters(board.clusters))
     }
 }
 

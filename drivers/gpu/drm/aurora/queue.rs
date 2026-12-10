@@ -308,6 +308,63 @@ pub(crate) fn render_cluster_affinity(pair: usize, clusters: u32) -> u32 {
     (pair as u32) % clusters.max(1)
 }
 
+/// Renders of one render pair in flight before KICK waits for the oldest: `sksm_render_slots` on a
+/// queue of one pair, and stock's `RENDER_DEPTH`, 32, on each pair of a queue that may hold two
+/// (`render_depth_for`, g17/pairs.rs:52-67; hw/t8140.rs:445-447).
+pub(crate) const fn render_depth(is_m5: bool, pairs: usize) -> usize {
+    if pairs > 1 {
+        32
+    } else {
+        sksm_render_slots(is_m5)
+    }
+}
+
+/// Renders a busy pair of a queue running sustained heavy renders holds before its next render goes
+/// to the queue's idle pair (stock `SIBLING_BACKLOG`, g17/pairs.rs:180-183).
+const RENDER_SIBLING_BACKLOG: usize = 1;
+
+/// The render pair of a queue a render runs on, as stock picks one for an owner (`acquire_for`,
+/// g17/queue/admission.rs:357-470). `pairs` holds, for each pair of the queue (its own first), its
+/// renders in flight, the order it last took a render in (0: never) and whether it runs sustained
+/// heavy renders; a second pair claimed but not bound yet is idle with order 0.
+/// - With two pairs, a busy pair below `depth` takes the render: the most loaded, or, once a pair
+///   runs sustained heavy renders, the least loaded while it holds at most
+///   `RENDER_SIBLING_BACKLOG`.
+/// - Otherwise the idle pair that took a render last, the queue's own on a tie.
+/// - Otherwise the least loaded pair, which the render waits on.
+pub(crate) fn render_pair(pairs: &[(usize, u64, bool)], depth: usize) -> usize {
+    let busy = || {
+        pairs
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.0 != 0 && p.0 < depth)
+    };
+    if pairs.len() > 1 {
+        if pairs.iter().any(|p| p.2) {
+            if let Some((i, p)) = busy().min_by_key(|&(i, p)| (p.0, u64::MAX - p.1, i)) {
+                if p.0 <= RENDER_SIBLING_BACKLOG {
+                    return i;
+                }
+            }
+        } else if let Some((i, _)) = busy().max_by_key(|&(i, p)| (p.0, p.1, i)) {
+            return i;
+        }
+    }
+    if let Some((i, _)) = pairs
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.0 == 0)
+        .max_by_key(|&(i, p)| (p.1, usize::MAX - i))
+    {
+        return i;
+    }
+    pairs
+        .iter()
+        .enumerate()
+        .min_by_key(|&(i, p)| (p.0, u64::MAX - p.1, i))
+        .map_or(0, |(i, _)| i)
+}
+
 /// Renders of one queue in flight before KICK waits for the oldest, each in its own descriptor,
 /// state and target-record slot: stock's depth for a queue on one render pair
 /// (`render_depth_for`, g17/pairs.rs:55-87), 64 on M5, whose scene table has 0x50 entries
@@ -3944,6 +4001,25 @@ struct ComputeSibling {
     claim: Option<QuotaClaim>,
 }
 
+/// An M5 Max queue's second render pair: a render graph on a QID pair of its own with its own stamp
+/// slot, counted against the file's share of render graphs, as stock builds an owner's claimed
+/// sibling pair (`claim_sibling`, g17/queue/admission.rs:653-703).
+struct RenderSibling {
+    graph: KBox<SksmRenderGraph>,
+    slot: Arc<StampSlot>,
+    claim: Option<QuotaClaim>,
+}
+
+/// A queue holding a second render pair, claimed or bound, in
+/// `Firmware::render_sibling_owners`, where another queue may take it back while it is idle
+/// (`Queue::reclaim_render_siblings`).
+#[derive(Clone, Copy)]
+pub(crate) struct SiblingOwner(*const Queue);
+
+// SAFETY: dereferenced only under the list's lock; a queue's drop leaves the list under that lock
+// before it frees anything.
+unsafe impl Send for SiblingOwner {}
+
 struct QueueInner {
     cons_bytes: u32,
     classic_comp: Option<KBox<ClassicCompPipe>>,
@@ -3957,6 +4033,14 @@ struct QueueInner {
     /// No sibling is bound before this time (ns): none could be, a moment ago.
     sibling_backoff_until: u64,
     sksm_render: Option<KBox<SksmRenderGraph>>,
+    /// M5 Max: render pair 1, bound when a render first takes it (`render_pair`).
+    render_sibling: Option<RenderSibling>,
+    /// A second render pair is claimed for the queue (`Queue::claim_render_sibling`): it is
+    /// bound, or may be.
+    render_sibling_claimed: bool,
+    /// Per render pair, the order it last took a render in (`render_pair`).
+    render_order: [u64; RENDER_PAIRS_MAX],
+    render_seq: u64,
     /// The compute QID counts against the owning file's share of queues.
     qid_claim: Option<QuotaClaim>,
     /// The render graph counts against the owning file's share of SKSM render graphs.
@@ -3964,7 +4048,8 @@ struct QueueInner {
     last_was_compute: bool,
     /// Per compute channel, the QID and kick timestamp of its last kick.
     last_comp_kick: [Option<(u32, u64)>; COMPUTE_CHANNELS_MAX],
-    last_fs_kick: Option<(u32, u64)>,
+    /// Per render pair, the FS QID and kick timestamp of its last render.
+    last_fs_kick: [Option<(u32, u64)>; RENDER_PAIRS_MAX],
     pending_render_ts: bool,
     pending_comp_ts: bool,
     last_sksm_reset_gen: u64,
@@ -3994,6 +4079,18 @@ impl QueueInner {
             _ => self
                 .sksm_siblings
                 .get_mut(ch - 1)
+                .map(|sib| &mut *sib.graph)
+                .ok_or(ENODEV),
+        }
+    }
+
+    /// The graph of render pair `pair`: the queue's own for 0, else its second pair's.
+    fn render_graph(&mut self, pair: usize) -> Result<&mut SksmRenderGraph> {
+        match pair {
+            0 => self.sksm_render.as_deref_mut().ok_or(ENODEV),
+            _ => self
+                .render_sibling
+                .as_mut()
                 .map(|sib| &mut *sib.graph)
                 .ok_or(ENODEV),
         }
@@ -4323,11 +4420,15 @@ impl Queue {
                     comp_seq: 0,
                     sibling_backoff_until: 0,
                     sksm_render: None,
+                    render_sibling: None,
+                    render_sibling_claimed: false,
+                    render_order: [0; RENDER_PAIRS_MAX],
+                    render_seq: 0,
                     qid_claim: Some(qid_claim),
                     sksm_render_claim: None,
                     last_was_compute: true,
                     last_comp_kick: [None; COMPUTE_CHANNELS_MAX],
-                    last_fs_kick: None,
+                    last_fs_kick: [None; RENDER_PAIRS_MAX],
                     pending_render_ts: false,
                     pending_comp_ts: false,
                     last_sksm_reset_gen: 0,
@@ -4356,6 +4457,14 @@ impl Queue {
         /* The queue detaches itself when dropped. */
         attach.keep();
         q.inner.lock().classic_comp = classic_comp;
+        if !q.spec.is_classic() {
+            q.fw.note_sksm_queue(true);
+            /* Every open queue may need a render graph for its first pair: other queues' idle
+             * second pairs go back while there are too few. */
+            if q.spec.render_pairs() > 1 {
+                q.reclaim_render_siblings();
+            }
+        }
         crate::shim::vma_allow(q.ring_bo.as_raw(), owner_file)?;
         crate::shim::vma_allow(q.progress_bo.as_raw(), owner_file)?;
         /* The pipe's commands get the queue's own timeout, as stock gives a queue's compute
@@ -4619,7 +4728,13 @@ impl Queue {
 
     /// M5: install this queue's render pair, or configure it again, as `install_m5_compute` does
     /// for compute: published inside the kick gate, its end recorded, and waited for outside it.
-    fn install_m5_render(&self, sr: &mut SksmRenderGraph, rgen: u64, wait_ms: u32) -> Result<bool> {
+    fn install_m5_render(
+        &self,
+        sr: &mut SksmRenderGraph,
+        slot: &StampSlot,
+        rgen: u64,
+        wait_ms: u32,
+    ) -> Result<bool> {
         let prio = self.policy.prio;
         loop {
             /* As in `install_m5_compute`: not an install from before a recovery. */
@@ -4647,7 +4762,7 @@ impl Queue {
                         "m5_rend_install",
                         sr.fs_qid,
                         self.vm.asid(),
-                        self.render_stamp_slot.in_flight() as u32,
+                        slot.in_flight() as u32,
                         wait_ms,
                     );
                     return Err(ETIMEDOUT);
@@ -5000,6 +5115,9 @@ impl Queue {
         for sib in g.sksm_siblings.iter() {
             sib.slot.drain_retired_timestamps();
         }
+        if let Some(sib) = g.render_sibling.as_ref() {
+            sib.slot.drain_retired_timestamps();
+        }
         let pending = prod_bytes.wrapping_sub(g.cons_bytes);
         if ring_prod.is_some() && (g.destroyed || pending > self.ring_bytes) {
             let e = if g.destroyed { ENODEV } else { EINVAL };
@@ -5088,7 +5206,9 @@ impl Queue {
         }
         let mut cmds = core::mem::take(&mut g.cmds_scratch);
         let mut pkt_buf = core::mem::take(&mut g.pkt_buf);
-        let mut render_wn = SharedWn::new(self.spec.is_m5_family());
+        /* One per render pair: each pair's graph keeps its own WorkNodes. */
+        let mut render_wn: [SharedWn<'_>; RENDER_PAIRS_MAX] =
+            core::array::from_fn(|_| SharedWn::new(self.spec.is_m5_family()));
         /* One per compute channel: each channel's graph keeps its own WorkNodes. */
         let mut compute_wn: [SharedWn<'_>; COMPUTE_CHANNELS_MAX] =
             core::array::from_fn(|_| SharedWn::new(self.spec.is_m5_family()));
@@ -5147,6 +5267,8 @@ impl Queue {
                     let mut render_layout: Option<SksmTargetLayout> = None;
                     /* M5: the TA mesh rendering buffer register of a task-stage render, else 0. */
                     let mut mesh_storage = 0u64;
+                    /* The render pair an SKSM render runs on (`pick_render_pair`). */
+                    let mut rend_pair = 0usize;
 
                     /* Pre-validate Classic render geometry & ensure per-VM render/compute backing before backpressure */
                     let mut classic_render = None;
@@ -5212,8 +5334,10 @@ impl Queue {
                             )?);
                             g.sksm_render_claim = Some(claim);
                         }
-                        let sr: &mut SksmRenderGraph =
-                            &mut **g.sksm_render.as_mut().ok_or(ENODEV)?;
+                        if self.spec.render_pairs() > 1 {
+                            rend_pair = self.pick_render_pair(ddev, &mut g);
+                        }
+                        let sr: &mut SksmRenderGraph = g.render_graph(rend_pair)?;
                         if let Err(r) = sr.ensure_targets(ddev, &self.vm, &layout) {
                             self.fw.warn_render_target(
                                 r.err,
@@ -5282,6 +5406,10 @@ impl Queue {
                             (sib.slot.clone(), sib.graph.qid)
                         }
                     };
+                    let rend_slot = match rend_pair {
+                        0 => self.render_stamp_slot.clone(),
+                        _ => g.render_sibling.as_ref().ok_or(ENODEV)?.slot.clone(),
+                    };
 
                     /* Backpressure (run BEFORE enter_kick_gate so blocked waits never hold kick_in_flight
                      * across firmware recovery). A Classic render waited for its pass slot above. */
@@ -5293,8 +5421,8 @@ impl Queue {
                             (&*comp_slot, SKSM_COMP_WINDOW)
                         } else {
                             (
-                                &self.render_stamp_slot,
-                                sksm_render_slots(self.spec.is_m5_family()),
+                                &*rend_slot,
+                                render_depth(self.spec.is_m5_family(), self.spec.render_pairs()),
                             )
                         };
                         while slot_ref.in_flight() >= cap {
@@ -5351,11 +5479,12 @@ impl Queue {
                         /* An M5 render whose plan needs more than the pool its pair's renders
                          * used replaces that pool once they retired, as a compute pool grows. */
                         let need = self.m5_render_need(cmd)?;
-                        let sr = g.sksm_render.as_deref().ok_or(ENODEV)?;
+                        let sr = g.render_graph(rend_pair)?;
                         if sr.plan_pool_used && !sr.plan_pool_holds(&need) {
+                            let fs_qid = sr.fs_qid;
                             self.wait_slot_idle(
-                                &self.render_stamp_slot,
-                                sr.fs_qid,
+                                &rend_slot,
+                                fs_qid,
                                 "m5_render_pool_grow",
                                 wait_ms,
                             )?;
@@ -5375,10 +5504,11 @@ impl Queue {
                         == 0;
                     if !self.spec.is_classic() && is_compute && query_access {
                         if g.pending_render_ts {
-                            if self.render_stamp_slot.in_flight() == 0 {
+                            /* The queue's renders on every pair. */
+                            if !self.render_busy(&g, 0) && !self.render_busy(&g, 1) {
                                 g.pending_render_ts = false;
                             } else if cmd.compute.prior_render != 0 {
-                                if let Some(rf) = self.render_stamp_slot.latest_pending() {
+                                for rf in self.render_pending_of(&g).iter().flatten() {
                                     // SAFETY: `rf.raw()` is a live referenced `struct dma_fence`.
                                     let ret = unsafe {
                                         bindings::dma_fence_wait_timeout(
@@ -5393,7 +5523,7 @@ impl Queue {
                                                 "ts_render_wait",
                                                 self.qid,
                                                 self.vm.asid(),
-                                                self.render_stamp_slot.in_flight() as u32,
+                                                rend_slot.in_flight() as u32,
                                                 wait_ms,
                                             );
                                         }
@@ -5404,7 +5534,7 @@ impl Queue {
                                         });
                                     }
                                 }
-                                if self.render_stamp_slot.in_flight() == 0 {
+                                if !self.render_busy(&g, 0) && !self.render_busy(&g, 1) {
                                     g.pending_render_ts = false;
                                 }
                             }
@@ -5476,7 +5606,7 @@ impl Queue {
                         if g.last_sksm_reset_gen != prep_rgen {
                             g.last_sksm_reset_gen = prep_rgen;
                             g.last_comp_kick = [None; COMPUTE_CHANNELS_MAX];
-                            g.last_fs_kick = None;
+                            g.last_fs_kick = [None; RENDER_PAIRS_MAX];
                         }
                         if is_compute {
                             if comp_ch == 0 && g.sksm_compute.is_none() {
@@ -5528,8 +5658,7 @@ impl Queue {
                                 1,
                             )?);
                         } else {
-                            let sr: &mut SksmRenderGraph =
-                                &mut **g.sksm_render.as_mut().ok_or(ENODEV)?;
+                            let sr: &mut SksmRenderGraph = g.render_graph(rend_pair)?;
                             if sr.last_reset_gen != prep_rgen {
                                 sr.last_reset_gen = prep_rgen;
                                 sr.needs_reconfig = true;
@@ -5543,11 +5672,11 @@ impl Queue {
                                     &self.m5_render_need(cmd)?,
                                 )?;
                             }
-                            if !self.install_m5_render(sr, prep_rgen, wait_ms)? {
+                            if !self.install_m5_render(sr, &rend_slot, prep_rgen, wait_ms)? {
                                 continue 'retry;
                             }
                             sr.wait_rec_consumed((sr.submitted as usize) % SKSM_RENDER_REC_SLOTS)?;
-                            wn_share = render_wn.take_share(prep_rgen, false);
+                            wn_share = render_wn[rend_pair].take_share(prep_rgen, false);
                             if wn_share.is_none() {
                                 wn = Some(alloc_sksm_wn(
                                     &self.fw,
@@ -5586,7 +5715,7 @@ impl Queue {
                             .stamp_slot
                             .prepare(false)?
                     } else {
-                        self.render_stamp_slot.prepare(false)?
+                        rend_slot.prepare(false)?
                     };
 
                     /* Classic cross-VM claim, taken before enter_kick_gate and alive until
@@ -5855,18 +5984,21 @@ impl Queue {
                                 comp_slot.push_full(&mut stamp_prep, ts_writes, fw_times)?;
                             let rollback = StampRollback::new(&comp_slot, stamp_val);
                             /* SKSM Compute (G17P HAL200 / M5 HAL300) */
-                            let comp_prior_render = if cmd.compute.prior_render != 0
-                                && self.render_stamp_slot.in_flight() > 0
-                            {
+                            /* The newest FS kick of each render pair still in flight. */
+                            let mut comp_prior_render = [None; RENDER_PAIRS_MAX];
+                            if cmd.compute.prior_render != 0 {
                                 /* On M5 (HAL300), cross-engine FS -> Compute MUST use class 1
                                  * (COMPLETION_DEPENDENCY), not class 2 (COMPUTE_PIPELINED_DEPENDENCY);
                                  * the G17D forms take the pipelined class (stock
                                  * g17/fw/m5/compute.rs:40-48 `explicit_dependency`). */
                                 let dep_class = m5_dependency_class(self.spec.is_m5_family());
-                                g.last_fs_kick.map(|(fqid, fts)| (fqid, fts, dep_class))
-                            } else {
-                                None
-                            };
+                                for (pair, dep) in comp_prior_render.iter_mut().enumerate() {
+                                    if self.render_busy(&g, pair) {
+                                        *dep = g.last_fs_kick[pair]
+                                            .map(|(fqid, fts)| (fqid, fts, dep_class));
+                                    }
+                                }
+                            }
                             let sc: &mut SksmComputeGraph = g.comp_graph(comp_ch)?;
                             let wn_turn = match (wn.take(), wn_share.take()) {
                                 (Some(claim), _) => WnTurn::Own(claim),
@@ -6012,12 +6144,12 @@ impl Queue {
                             }
 
                             /* Write 0x200-byte KickEntry at kick_ring[kick_ts & 0xff] */
-                            let mut comp_deps =
-                                [(0u32, 0u64, 0u64); 1 + COMPUTE_CHANNELS_MAX + FW_WAITS];
+                            let mut comp_deps = [(0u32, 0u64, 0u64);
+                                RENDER_PAIRS_MAX + COMPUTE_CHANNELS_MAX + FW_WAITS];
                             let mut comp_deps_len = 0;
-                            if let Some(dep) = comp_prior_render {
-                                comp_deps[0] = dep;
-                                comp_deps_len = 1;
+                            for dep in comp_prior_render.iter().flatten() {
+                                comp_deps[comp_deps_len] = *dep;
+                                comp_deps_len += 1;
                             }
                             comp_deps[comp_deps_len..comp_deps_len + chan_deps_len]
                                 .copy_from_slice(&chan_deps[..chan_deps_len]);
@@ -6663,7 +6795,7 @@ impl Queue {
                     } else {
                         /* SKSM Render (G17P HAL200 & M5 HAL300); the pre-check took the graph. */
                         /* Firmware writes the pass's ticks into its record (`ts_va`). */
-                        let fw_times = g.sksm_render.as_ref().map_or(FwTimes::None, |sr| {
+                        let fw_times = g.render_graph(rend_pair).map_or(FwTimes::None, |sr| {
                             let rslot = (sr.submitted as usize) % SKSM_RENDER_REC_SLOTS;
                             let at = rslot * SKSM_RENDER_REC_STRIDE + SKSM_REC_TS_OFF;
                             // SAFETY: `at + 0x20 <= records.size`.
@@ -6674,12 +6806,9 @@ impl Queue {
                                 FwTimes::G17pRender(p)
                             }
                         });
-                        let (fence, stamp_val) = self.render_stamp_slot.push_full(
-                            &mut stamp_prep,
-                            ts_writes,
-                            fw_times,
-                        )?;
-                        let rollback = StampRollback::new(&self.render_stamp_slot, stamp_val);
+                        let (fence, stamp_val) =
+                            rend_slot.push_full(&mut stamp_prep, ts_writes, fw_times)?;
+                        let rollback = StampRollback::new(&rend_slot, stamp_val);
                         /* The newest kick of each compute channel still in flight. */
                         let mut prior_comp_kicks = [None; COMPUTE_CHANNELS_MAX];
                         if self.stamp_slot.in_flight() > 0 {
@@ -6690,8 +6819,15 @@ impl Queue {
                                 prior_comp_kicks[ch + 1] = g.last_comp_kick[ch + 1];
                             }
                         }
-                        let sr: &mut SksmRenderGraph =
-                            &mut **g.sksm_render.as_mut().ok_or(ENODEV)?;
+                        /* The newest FS kick of the queue's other render pair, while it has
+                         * renders in flight. */
+                        let other_pair = 1 - rend_pair;
+                        let other_fs_kick = if self.render_busy(&g, other_pair) {
+                            g.last_fs_kick[other_pair]
+                        } else {
+                            None
+                        };
+                        let sr: &mut SksmRenderGraph = g.render_graph(rend_pair)?;
                         let wn_turn = match (wn.take(), wn_share.take()) {
                             (Some(claim), _) => WnTurn::Own(claim),
                             (None, Some(share)) => WnTurn::Shared(share),
@@ -6735,7 +6871,7 @@ impl Queue {
                         rollback.commit();
                         /* Two completions, tiling and fragment, on a WorkNode it may share. */
                         let (wn_held, wn_kicks) = wn_turn.commit(
-                            &self.render_stamp_slot,
+                            &rend_slot,
                             stamp_val,
                             sr.ctx_state.cpu,
                             prep_rgen,
@@ -6743,7 +6879,7 @@ impl Queue {
                             RENDER_WN_KICKS,
                         );
                         let (wn_word, wn_idx) = (wn_held.word, wn_held.idx);
-                        render_wn.open = Some(wn_held);
+                        render_wn[rend_pair].open = Some(wn_held);
                         let emit_cfg = !is_m5 && (is_first || sr.needs_reconfig);
                         sr.needs_reconfig = false;
                         let (prev_ts, kick_ts) = self.fw.qid_next_ts(sr.ta_qid);
@@ -7102,13 +7238,20 @@ impl Queue {
                          * keep full TA-over-3D overlap.
                          * Cross-engine Compute -> TA/FS barriers also ride directly in KickEntry so
                          * GPU-side VkEvent polling compute dispatches never stall the host ioctl. */
-                        let mut ta_deps = [(0u32, 0u64, 0u64); 1 + COMPUTE_CHANNELS_MAX + FW_WAITS];
+                        let mut ta_deps = [(0u32, 0u64, 0u64);
+                            RENDER_PAIRS_MAX + COMPUTE_CHANNELS_MAX + FW_WAITS];
                         let mut ta_deps_len = 0usize;
-                        if ordinal > 0
-                            && (cmd.render.ta_prior_render != 0
-                                || (is_m5 && cmd.render.frag_prior_render != 0))
-                        {
+                        let prior_render = cmd.render.ta_prior_render != 0
+                            || (is_m5 && cmd.render.frag_prior_render != 0);
+                        if ordinal > 0 && prior_render {
                             ta_deps[ta_deps_len] = (sr.fs_qid, prev_ts, 2u64);
+                            ta_deps_len += 1;
+                        }
+                        /* A barrier on earlier renders covers those on the queue's other pair
+                         * too: their newest still in flight (stock `render_prefix`,
+                         * g17/runtime/render/dependencies.rs:9-50), waited for the same way. */
+                        if let (true, Some((oqid, ots))) = (prior_render, other_fs_kick) {
+                            ta_deps[ta_deps_len] = (oqid, ots, 2u64);
                             ta_deps_len += 1;
                         }
                         let comp_dep_class = m5_dependency_class(is_m5);
@@ -7434,12 +7577,12 @@ impl Queue {
                         }
 
                         let fs_qid_rec = sr.fs_qid;
-                        g.last_fs_kick = Some((fs_qid_rec, kick_ts));
+                        g.last_fs_kick[rend_pair] = Some((fs_qid_rec, kick_ts));
                         /* On M5 another queue of the VM may wait for this pass's fragment kick in
                          * firmware, its queues sharing the VM's context (stock
                          * `firmware_render_sources`), unless host-written timestamps of this
                          * queue are pending. */
-                        if is_m5 && !self.render_stamp_slot.host_timestamps_pending() {
+                        if is_m5 && !rend_slot.host_timestamps_pending() {
                             fence::export_source(
                                 &fence,
                                 FwSource {
@@ -7467,7 +7610,7 @@ impl Queue {
                         if is_compute {
                             comp_slot.abort_all(EIO);
                         } else {
-                            self.render_stamp_slot.abort_all(EIO);
+                            rend_slot.abort_all(EIO);
                         }
                     }
                     break 'retry fence;
@@ -7823,7 +7966,12 @@ impl Queue {
 
     /// `finish_deferred` under the queue's lock `g`.
     fn finish_deferred_in(&self, g: &QueueInner, d: Deferred, error: Option<Error>) {
-        self.resolve_deferred(d, self.compute_pending_of(g), self.render_pending(), error);
+        self.resolve_deferred(
+            d,
+            self.compute_pending_of(g),
+            self.render_pending_of(g),
+            error,
+        );
     }
 
     fn resolve_deferred(
@@ -7977,26 +8125,169 @@ impl Queue {
         pending
     }
 
-    /// The newest pending render of each render pair of the queue, its own first.
-    fn render_pending(&self) -> [Option<Fence>; RENDER_PAIRS_MAX] {
+    /// The newest pending render of each render pair of `g`, the queue's own first.
+    fn render_pending_of(&self, g: &QueueInner) -> [Option<Fence>; RENDER_PAIRS_MAX] {
         let mut pending = [const { None }; RENDER_PAIRS_MAX];
         pending[0] = if self.spec.is_classic() {
             self.vm.latest_classic_render_fence()
         } else {
             self.render_stamp_slot.latest_pending()
         };
+        pending[1] = g
+            .render_sibling
+            .as_ref()
+            .and_then(|sib| sib.slot.latest_pending());
         pending
     }
 
-    /// `compute_pending_of` the queue, which must not be locked, and its `render_pending`.
+    /// Whether render pair `pair` of `g` has renders in flight.
+    fn render_busy(&self, g: &QueueInner, pair: usize) -> bool {
+        match pair {
+            0 => self.render_stamp_slot.in_flight() > 0,
+            _ => g
+                .render_sibling
+                .as_ref()
+                .is_some_and(|sib| sib.slot.in_flight() > 0),
+        }
+    }
+
+    /// `compute_pending_of` and `render_pending_of` the queue, which must not be locked.
     fn pending(
         &self,
     ) -> (
         [Option<Fence>; COMPUTE_CHANNELS_MAX],
         [Option<Fence>; RENDER_PAIRS_MAX],
     ) {
-        let comp = self.compute_pending_of(&self.inner.lock());
-        (comp, self.render_pending())
+        let g = self.inner.lock();
+        (self.compute_pending_of(&g), self.render_pending_of(&g))
+    }
+
+    /// M5 Max: the render pair a render runs on (`render_pair`). The queue claims its second
+    /// pair while it has no render in flight, as stock claims an owner's sibling, and binds it
+    /// when a render first takes it, as stock builds a claimed sibling then (`acquire_for`,
+    /// `claim_sibling`, g17/queue/admission.rs:357-470, 653-703). A second pair that cannot be
+    /// bound gives its claim back, and the render runs on the queue's own.
+    fn pick_render_pair(
+        &self,
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        g: &mut QueueInner,
+    ) -> usize {
+        let mut pairs = [(0usize, 0u64, false); RENDER_PAIRS_MAX];
+        let own = &self.render_stamp_slot;
+        pairs[0] = (own.in_flight(), g.render_order[0], own.sustained());
+        if let Some(sib) = g.render_sibling.as_ref() {
+            pairs[1] = (
+                sib.slot.in_flight(),
+                g.render_order[1],
+                sib.slot.sustained(),
+            );
+        } else if !g.render_sibling_claimed && pairs[0].0 == 0 {
+            g.render_sibling_claimed = self.claim_render_sibling();
+        }
+        let held = if g.render_sibling_claimed { 2 } else { 1 };
+        let mut pair = render_pair(&pairs[..held], render_depth(true, RENDER_PAIRS_MAX));
+        if pair == 1 && g.render_sibling.is_none() && self.bind_render_sibling(ddev, g).is_err() {
+            self.unclaim_render_sibling();
+            g.render_sibling_claimed = false;
+            pair = 0;
+        }
+        g.render_seq = g.render_seq.wrapping_add(1);
+        g.render_order[pair] = g.render_seq;
+        pair
+    }
+
+    /// Claim a second render pair for the queue while one stays for the first pair of every open
+    /// queue, as stock claims an owner's sibling only from surplus (`claim_sibling`,
+    /// g17/queue/admission.rs:653-703).
+    fn claim_render_sibling(&self) -> bool {
+        let mut owners = self.fw.render_sibling_owners().lock();
+        if self.fw.render_pair_demand(owners.len()) + 1 > crate::fw::SKSM_RENDER_GRAPH_SLOTS
+            || owners.reserve(1, GFP_KERNEL).is_err()
+        {
+            return false;
+        }
+        owners
+            .push_within_capacity(SiblingOwner(core::ptr::from_ref(self)))
+            .is_ok()
+    }
+
+    /// Give the queue's claim on a second render pair back.
+    fn unclaim_render_sibling(&self) {
+        let me = core::ptr::from_ref(self);
+        self.fw
+            .render_sibling_owners()
+            .lock()
+            .retain(|o| !core::ptr::eq(o.0, me));
+    }
+
+    /// Bind the queue's claimed second render pair: a render graph of the file's share for pair
+    /// 1, with a stamp slot of its own, as stock builds a claimed sibling.
+    fn bind_render_sibling(
+        &self,
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        g: &mut QueueInner,
+    ) -> Result {
+        let claim = self.quota.claim(QuotaKind::SksmRenderGraph)?;
+        let slot = Arc::pin_init(
+            StampSlot::new(self.qid, self.vm.status_page_ptr()),
+            GFP_KERNEL,
+        )?;
+        slot.set_usage(self.usage.clone());
+        /* The queue's watchdog allowance, as its first pair's. */
+        slot.set_allowance(self.render_stamp_slot.allowance_ms());
+        let graph = SksmRenderGraph::checkout_or_create(
+            ddev,
+            self.fw.clone(),
+            &self.vm,
+            self.spec,
+            &self.policy,
+            &slot,
+            1,
+        )?;
+        g.render_sibling = Some(RenderSibling {
+            graph,
+            slot,
+            claim: Some(claim),
+        });
+        Ok(())
+    }
+
+    /// Take other queues' idle second render pairs back while the open queues need more render
+    /// graphs than there are, claimed ones not bound yet first, as stock does when it opens a
+    /// queue (`reclaim_sibling`, g17/queue/admission.rs:797-820, 1378-1384). A queue in KICK
+    /// keeps its own.
+    fn reclaim_render_siblings(&self) {
+        let mut owners = self.fw.render_sibling_owners().lock();
+        for bound in [false, true] {
+            let mut i = 0;
+            while i < owners.len()
+                && self.fw.render_pair_demand(owners.len()) > crate::fw::SKSM_RENDER_GRAPH_SLOTS
+            {
+                // SAFETY: a queue in the list stays alive while it is there (`SiblingOwner`), and
+                // the list's lock is held.
+                let q = unsafe { &*owners[i].0 };
+                let taken = match q.inner.try_lock() {
+                    Some(mut g) if g.render_sibling.is_some() == bound && !q.render_busy(&g, 1) => {
+                        g.render_sibling_claimed = false;
+                        g.last_fs_kick[1] = None;
+                        g.render_order[1] = 0;
+                        Some(g.render_sibling.take())
+                    }
+                    _ => None,
+                };
+                let Some(sib) = taken else {
+                    i += 1;
+                    continue;
+                };
+                owners.swap_remove(i);
+                if let Some(mut sib) = sib {
+                    if q.release_sksm_render(sib.graph, &sib.slot, &mut sib.claim) {
+                        q.vm.note_quarantine();
+                    }
+                    sib.slot.drain_retired_timestamps();
+                }
+            }
+        }
     }
 
     /// M5: bind a sibling compute channel to the queue, as stock adds one when its compute fans
@@ -8327,18 +8618,30 @@ impl Queue {
 #[pinned_drop]
 impl PinnedDrop for Queue {
     fn drop(self: Pin<&mut Self>) {
+        /* No kept kick publishes from here on, so none claims the second pair again; then out of
+         * the second-pair list before anything else (`SiblingOwner`). */
         self.close_backlog();
+        self.unclaim_render_sibling();
         let of = self.out_fence.swap(core::ptr::null_mut(), Ordering::AcqRel);
         // SAFETY: `out_fence` holds only `OutFence::into_raw` pointers, owned by the slot.
         drop(unsafe { shim::OutFence::from_raw(of) });
         /* Claims move into a quarantine with what they count, and are given back otherwise. */
-        let (comp_pipe, sksm_comp, sksm_siblings, sksm_rend, mut qid_claim, mut rend_claim) = {
+        let (
+            comp_pipe,
+            sksm_comp,
+            sksm_siblings,
+            sksm_rend,
+            rend_sib,
+            mut qid_claim,
+            mut rend_claim,
+        ) = {
             let mut g = self.inner.lock();
             (
                 g.classic_comp.take(),
                 g.sksm_compute.take(),
                 core::mem::take(&mut g.sksm_siblings),
                 g.sksm_render.take(),
+                g.render_sibling.take(),
                 g.qid_claim.take(),
                 g.sksm_render_claim.take(),
             )
@@ -8393,6 +8696,11 @@ impl PinnedDrop for Queue {
                     self.release_sksm_compute(sc, &self.stamp_slot, &mut qid_claim);
                 quarantined_vm |= keep_qid_quarantined;
             }
+            /* The second render pair before the queue's own, as compute siblings go first. */
+            if let Some(mut sib) = rend_sib {
+                quarantined_vm |= self.release_sksm_render(sib.graph, &sib.slot, &mut sib.claim);
+                sib.slot.drain_retired_timestamps();
+            }
             if let Some(sr) = sksm_rend {
                 quarantined_vm |=
                     self.release_sksm_render(sr, &self.render_stamp_slot, &mut rend_claim);
@@ -8412,6 +8720,7 @@ impl PinnedDrop for Queue {
             /* The graphs returned above, and any pooled compute graph of the QID freed above,
              * can now go idle. */
             self.fw.arm_sksm_idle_shrink(SKSM_GRAPH_IDLE_SHRINK);
+            self.fw.note_sksm_queue(false);
         }
         drop(rend_claim);
         drop(qid_claim);

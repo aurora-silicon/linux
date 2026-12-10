@@ -1018,6 +1018,11 @@ impl Vm {
         vm.detach_binding();
     }
 
+    /// A graph of a queue that keeps running went to a firmware quarantine holding `vm`.
+    pub(crate) fn note_quarantine(&self) {
+        self.quarantined.store(true, Ordering::Release);
+    }
+
     /// Userspace can no longer reach `vm` (`VM_DESTROY` or file close).
     pub(crate) fn note_user_released(vm: &Arc<Vm>) {
         vm.user_released.store(true, Ordering::Release);

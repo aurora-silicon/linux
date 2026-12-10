@@ -3305,6 +3305,58 @@ mod tests {
 
     /// Two retired compute kicks of 100 us or more make a channel's work sustained, with stock's
     /// hysteresis (`heavy_run`, `sustained`, g17/pairs.rs:137-156).
+    /// The M5 Pro keeps one render pair per queue at depth 64, and the M5 Max takes two at 32
+    /// each, as stock gives them (`pairs_for_clusters`, `render_depth_for`, g17/pairs.rs:43-67).
+    /// Only the M5 Max is offered the attachments that order its two pairs.
+    #[test]
+    fn test_render_pairs_per_board() {
+        let pro = chip::select_t6050(0x0b03_1100, 0x0011_020a).unwrap();
+        let max = chip::select_t6050(0x0b04_1100, 0x0011_040a).unwrap();
+        assert_eq!(pro.render_pairs(), 1);
+        assert_eq!(max.render_pairs(), 2);
+        assert_eq!(chip::lookup_by_id(0x6030).unwrap().render_pairs(), 1);
+        assert_eq!(queue::render_depth(true, pro.render_pairs()), 64);
+        assert_eq!(queue::render_depth(true, 1), queue::sksm_render_slots(true));
+        assert_eq!(queue::render_depth(true, max.render_pairs()), 32);
+        assert_eq!(queue::render_depth(false, 1), 32);
+        assert!(!ring::RenderLimits::of(pro).attachments);
+        assert!(ring::RenderLimits::of(max).attachments);
+    }
+
+    /// A render takes a pair of its queue as stock's admission picks one for an owner
+    /// (`acquire_for`; `a_shallow_two_pair_queue_stays_on_its_busy_pair`,
+    /// `an_unsustained_two_pair_queue_stays_on_one_pair_until_full`,
+    /// g17/queue/admission.rs:2729-2772).
+    #[test]
+    fn test_render_pair() {
+        use queue::render_pair;
+        let depth = queue::render_depth(true, 2);
+        /* A queue's first render takes its own pair, its second pair claimed. */
+        assert_eq!(render_pair(&[(0, 0, false), (0, 0, false)], depth), 0);
+        /* Short renders stay on the busy pair up to its depth, then take the idle one. */
+        assert_eq!(render_pair(&[(1, 5, false), (0, 0, false)], depth), 0);
+        assert_eq!(
+            render_pair(&[(depth - 1, 5, false), (0, 0, false)], depth),
+            0
+        );
+        assert_eq!(render_pair(&[(depth, 5, false), (0, 0, false)], depth), 1);
+        assert_eq!(render_pair(&[(3, 5, false), (7, 6, false)], depth), 1);
+        /* Sustained heavy renders: a busy pair holds one more, then the idle pair takes the
+         * next, or the least loaded busy one. */
+        assert_eq!(render_pair(&[(1, 5, true), (0, 0, false)], depth), 0);
+        assert_eq!(render_pair(&[(2, 5, true), (0, 0, false)], depth), 1);
+        assert_eq!(render_pair(&[(2, 5, true), (1, 6, false)], depth), 1);
+        assert_eq!(render_pair(&[(3, 5, true), (2, 6, false)], depth), 1);
+        /* Idle pairs: the one that took a render last. Full pairs: the least loaded. */
+        assert_eq!(render_pair(&[(0, 5, false), (0, 6, false)], depth), 1);
+        assert_eq!(
+            render_pair(&[(depth, 6, false), (depth, 5, false)], depth),
+            0
+        );
+        /* A queue holding one pair keeps it. */
+        assert_eq!(render_pair(&[(depth, 5, true)], depth), 0);
+    }
+
     /// A render pair runs sustained heavy renders after two of 20 us or more in a row, as stock
     /// counts them (`render_heavy_run_requires_sustained_heavy_renders`, g17/pairs.rs:234-256).
     #[test]

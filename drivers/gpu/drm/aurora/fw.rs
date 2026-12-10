@@ -1881,6 +1881,14 @@ pub(crate) struct Firmware {
     /* Indexed by render slot id, which a quarantined graph keeps (its `in_use` bit stays set). */
     quarantined_sksm_render:
         Mutex<[Option<KBox<crate::queue::SksmRenderGraph>>; SKSM_RENDER_GRAPH_SLOTS]>,
+    /// SKSM queues open, each of which may need a render graph for its first render pair
+    /// (`render_pair_demand`).
+    sksm_queues: AtomicU32,
+    #[pin]
+    /* M5 Max: the queues holding a second render pair, claimed or bound
+     * (`queue::Queue::claim_render_sibling`). Taken before a queue's lock is tried, never
+     * waited for under one. */
+    render_sibling_owners: Mutex<KVec<crate::queue::SiblingOwner>>,
     #[pin]
     /* GPU VA of the render graphs' grown target objects (`target.rs`). A leaf lock: held only
      * to pick or give back a range. */
@@ -2075,6 +2083,8 @@ impl Firmware {
                 }),
                 quarantined_sksm_comp <- new_mutex!([const { None }; SKSM_COMP_GRAPH_SLOTS]),
                 quarantined_sksm_render <- new_mutex!([const { None }; SKSM_RENDER_GRAPH_SLOTS]),
+                sksm_queues: AtomicU32::new(0),
+                render_sibling_owners <- new_mutex!(KVec::new()),
                 sksm_target_arena <- new_mutex!(VaArena::new(
                     target_arena_start(spec.is_m5_family()),
                     target_arena_end(spec.is_m5_family()),
@@ -6902,6 +6912,33 @@ impl Firmware {
         let id = render_checkout_slot(pool.in_use, warm, pooled).ok_or(ENOSPC)?;
         pool.in_use |= 1u32 << id;
         Ok((id, pool.graphs.take(id as usize)))
+    }
+
+    /// An SKSM queue was opened (`open`) or dropped.
+    pub(crate) fn note_sksm_queue(&self, open: bool) {
+        if open {
+            self.sksm_queues.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.sksm_queues.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The queues holding a second render pair (`queue::Queue::claim_render_sibling`).
+    pub(crate) fn render_sibling_owners(&self) -> &Mutex<KVec<crate::queue::SiblingOwner>> {
+        &self.render_sibling_owners
+    }
+
+    /// Render graphs the open queues may need with `siblings` second pairs claimed: a first pair
+    /// for every open queue, the second pairs, and the graphs in the quarantine, as stock counts
+    /// an owner's pairs (`total_pair_demand`, g17/queue/admission.rs:628-636).
+    pub(crate) fn render_pair_demand(&self, siblings: usize) -> usize {
+        let quarantined = self
+            .quarantined_sksm_render
+            .lock()
+            .iter()
+            .filter(|g| g.is_some())
+            .count();
+        self.sksm_queues.load(Ordering::Relaxed) as usize + siblings + quarantined
     }
 
     /// Reserve `bytes` of GPU VA aligned to `align` in the grown-target arena for a render
