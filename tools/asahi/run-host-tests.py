@@ -420,6 +420,11 @@ ASAHI_TESTS = {
     'macsmc-radio-relay-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('fallback-table',), out()),
     'cio-native-tests.py': [(out('--output'), PASS)],
+    # 7f674cf7's NHI registers its s2idle plan notifier under acio->lock and takes acio->lock
+    # in it: an ABBA against the PM chain's rwsem (linux#5332).
+    'cio-s2idle-plan-tests.py': [(out('--output'), PASS),
+                                 (out('--output') + ['--old-ref', '7f674cf7d5a872e892e60dfdab867b3dcd372372'],
+                                  KILL)],
     'centauri-wifi-pm-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-wifi-avoid-tests.py': [([], PASS), (['--negative-control'], KILL)],
     'centauri-scan-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
