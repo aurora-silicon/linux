@@ -52,13 +52,17 @@ that must fail.
 
 - `gpu-regslot-check.py`: `drivers/gpu/drm/asahi/gpu-regslot-facts.json`
   (per firmware build and GPU class, the register-table slots whose window
-  is an offset into the GPU's SGX block, from the restore image's
-  kernelcache) against the 27.2 register tables in `hw/t*.rs`. Every
-  computed slot must be in the table as `Sgx(offset)` with its size and a
-  relative address equal to the offset; a non-zero relative address the
-  class does not have fails. The M1 Pro/Max/Ultra class (G13X) carries the
-  same slots as the M1 (G13G). The SoC windows (`Physical`) are not bound
-  yet.
+  is an offset into the GPU's SGX block, and per chip the windows at fixed
+  physical addresses and the SGX windows the host places, from the restore
+  image's kernelcache) against the 27.2 register tables in `hw/t*.rs`. Every
+  SGX-relative slot must be in the table as `Sgx(offset)` with its size and
+  a relative address equal to the offset; every `Physical` window and
+  host-placed `Sgx` window must be a slot of the chip, at its first window
+  and with its size (an uninstalled window only has to start there). Slots
+  the table leaves out, extra windows of multi-window slots and the
+  ADT-sourced slot 0 of G13G/G14G are listed, not failed. The M1
+  Pro/Max/Ultra class (G13X) carries the same SGX-relative slots as the M1
+  (G13G); its chips get facts with its 27.2 table.
 
 - `gpu-struct-check.py`: `drivers/gpu/drm/asahi/gpu-initdata-fields.json`
   (per firmware build, GPU and init-data object, the fields the macOS GPU

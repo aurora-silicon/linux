@@ -752,9 +752,9 @@ Coverage: generated 632/1020, IPSW-only 979/1020.
 
 | where | symbol | status | owner / reason |
 |---|---|---|---|
-| `linux:drivers/gpu/drm/asahi/hw/t602x.rs:222` | `REGISTERS_V27_2_T6020` | COMPUTED | FW-ABI-COMPUTE: SGX-relative slots bound by gpu-regslot-check.py; the SoC windows (Physical) are still hand-placed (physical-slot stage next) |
-| `linux:drivers/gpu/drm/asahi/hw/t8103.rs:122` | `REGISTERS_V27_2` | COMPUTED | FW-ABI-COMPUTE: SGX-relative slots bound by gpu-regslot-check.py; the SoC windows (Physical) are still hand-placed (physical-slot stage next) |
-| `linux:drivers/gpu/drm/asahi/hw/t8112.rs:124` | `REGISTERS_V27_2` | COMPUTED | FW-ABI-COMPUTE: SGX-relative slots bound by gpu-regslot-check.py; the SoC windows (Physical) are still hand-placed (physical-slot stage next) |
+| `linux:drivers/gpu/drm/asahi/hw/t602x.rs:222` | `REGISTERS_V27_2_T6020` | COMPUTED | FW-ABI-COMPUTE: SGX-relative, physical and host-placed SGX slots bound by gpu-regslot-check.py; slot 0 on G13G/G14G and the active MCC set come from the ADT at boot (live) |
+| `linux:drivers/gpu/drm/asahi/hw/t8103.rs:122` | `REGISTERS_V27_2` | COMPUTED | FW-ABI-COMPUTE: SGX-relative, physical and host-placed SGX slots bound by gpu-regslot-check.py; slot 0 on G13G/G14G and the active MCC set come from the ADT at boot (live) |
+| `linux:drivers/gpu/drm/asahi/hw/t8112.rs:124` | `REGISTERS_V27_2` | COMPUTED | FW-ABI-COMPUTE: SGX-relative, physical and host-placed SGX slots bound by gpu-regslot-check.py; slot 0 on G13G/G14G and the active MCC set come from the ADT at boot (live) |
 
 ## PMP SRAM keep windows
 
