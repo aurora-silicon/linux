@@ -35,9 +35,12 @@ def mutate(code, name):
         old = "\t\tif (clk->want_khz <= floor_khz || clk->want_khz < clk->cur_khz)\n\t\t\treturn;"
         new = "\t\t/* mutated: steps while idle */"
     elif name == "busy-by-achieved-clock":
-        old = "\t\tif (clk->want_khz <= floor_khz || clk->want_khz < clk->cur_khz)\n\t\t\treturn;\n\t\tref_khz = clk->therm_cap_khz;"
+        old = "\t\tif (clk->want_khz <= floor_khz || clk->want_khz < clk->cur_khz)\n\t\t\treturn;"
         new = ("\t\tref_khz = clk->therm_cap_khz;\n"
                "\t\tif (clk->cur_khz && clk->cur_khz + GP100_THERM_STEP_KHZ < ref_khz)\n\t\t\treturn;")
+    elif name == "step-from-cap":
+        old = "\t\tif (clk->cur_khz && clk->cur_khz < ref_khz)\n\t\t\tref_khz = clk->cur_khz;"
+        new = "\t\t/* mutated: step from the cap */"
     elif name == "drop-rate-limit":
         old = "\tif (clk->therm_last_tick &&\n\t    ktime_ms_delta(now, clk->therm_last_tick) < GP100_GUARD_POLL_MS)\n\t\treturn;"
         new = "\t/* mutated: no rate limit */"
@@ -169,6 +172,8 @@ static void test_therm_rate_limit(void)
 
 	/* Pinned devfreq polls the guard every 100 ms: one step per second. */
 	fake_step_ms = 100;
+	c.cur_khz = HWMAX;
+	c.want_khz = HWMAX;
 	for (i = 0; i < 10; i++)
 		gp100_clk_update_therm_cap_locked(&c, 82);
 	assert(c.therm_cap_khz == HWMAX - GP100_THERM_STEP_KHZ);
@@ -191,11 +196,14 @@ static void test_therm_steps(void)
 	gp100_clk_update_therm_cap_locked(&c, 60);
 	assert(c.therm_cap_khz == HWMAX);	/* lazily initialised, no throttle */
 
+	/* The first step comes off the running clock, so it bites at once. */
 	gp100_clk_update_therm_cap_locked(&c, 81);	/* limit - hyst */
-	assert(c.therm_cap_khz == HWMAX - GP100_THERM_STEP_KHZ);
+	assert(c.therm_cap_khz == TOP_OPP - GP100_THERM_STEP_KHZ);
 	gp100_clk_update_therm_cap_locked(&c, 80);	/* deadband: hold */
-	assert(c.therm_cap_khz == HWMAX - GP100_THERM_STEP_KHZ);
+	assert(c.therm_cap_khz == TOP_OPP - GP100_THERM_STEP_KHZ);
 	gp100_clk_update_therm_cap_locked(&c, 79);	/* two bands below: up */
+	assert(c.therm_cap_khz == TOP_OPP);
+	gp100_clk_update_therm_cap_locked(&c, 70);
 	assert(c.therm_cap_khz == HWMAX);
 	gp100_clk_update_therm_cap_locked(&c, 70);	/* never above HW max */
 	assert(c.therm_cap_khz == HWMAX);
@@ -213,20 +221,36 @@ static void test_therm_steps(void)
 	gp100_clk_update_therm_cap_locked(&c, 82);
 	assert(c.therm_cap_khz == HWMAX);
 
-	/* Busy at the top operating point, cap above it: step. */
+	/* Busy at the top operating point, cap above it: step below it. */
 	c.want_khz = TOP_OPP;
 	c.cur_khz = TOP_OPP;
 	gp100_clk_update_therm_cap_locked(&c, 82);
-	assert(c.therm_cap_khz == HWMAX - GP100_THERM_STEP_KHZ);
+	assert(c.therm_cap_khz == TOP_OPP - GP100_THERM_STEP_KHZ);
 
 	/* Busy, clock already an operating point below the cap: step again. */
 	c.cur_khz = TOP_OPP - OPP_STEP;
 	gp100_clk_update_therm_cap_locked(&c, 82);
-	assert(c.therm_cap_khz == HWMAX - 2 * GP100_THERM_STEP_KHZ);
+	assert(c.therm_cap_khz == TOP_OPP - OPP_STEP - GP100_THERM_STEP_KHZ);
+
+	/* Busy at the cap: step from the cap. */
+	c.cur_khz = c.therm_cap_khz;
+	gp100_clk_update_therm_cap_locked(&c, 82);
+	assert(c.therm_cap_khz == TOP_OPP - OPP_STEP - 2 * GP100_THERM_STEP_KHZ);
 
 	/* A failed sensor read leaves the cap alone (planner fails safe). */
 	gp100_clk_update_therm_cap_locked(&c, -19);
-	assert(c.therm_cap_khz == HWMAX - 2 * GP100_THERM_STEP_KHZ);
+	assert(c.therm_cap_khz == TOP_OPP - OPP_STEP - 2 * GP100_THERM_STEP_KHZ);
+
+	/*
+	 * Live VFE ceiling far below a table ceiling taken at the coolest
+	 * VBIOS temperature: the first step still lowers the running clock.
+	 */
+	c = mk();
+	c.hw_max_khz = 3700000;
+	c.cur_khz = 3366000;
+	c.want_khz = c.hw_max_khz;
+	gp100_clk_update_therm_cap_locked(&c, 82);
+	assert(c.therm_cap_khz == 3366000 - GP100_THERM_STEP_KHZ);
 
 	/* Never below the lowest selectable operating point. */
 	for (i = 0; i < 200; i++) {
@@ -366,6 +390,7 @@ def main():
                                                "sustained-at-base",
                                                "step-while-idle",
                                                "busy-by-achieved-clock",
+                                               "step-from-cap",
                                                "drop-rate-limit",
                                                "critical-at-boost",
                                                "replan-every-poll",
