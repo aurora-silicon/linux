@@ -6,7 +6,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use kernel::prelude::*;
-use kernel::sync::{new_spinlock_irq, SpinLockIrq};
+use kernel::sync::{new_spinlock, new_spinlock_irq, SpinLock, SpinLockIrq};
 
 use crate::abi::{put_u32, put_u64};
 use crate::shim;
@@ -56,14 +56,25 @@ struct QosState {
     released: u128,
 }
 
-/// The SKSM QoS table (stock `fw::qos::Qos`, 0xe40 bytes) and its host accounting. Commands
-/// complete from hard-IRQ retirement, so the lock is IRQ-safe.
+/// The QoS IDs contexts hold: in use, and for each the order it came back in and the control
+/// fence firmware has to pass before it is reused (stock `QosState`, g17/context.rs:30-45).
+struct QosIds {
+    used: u128,
+    returns: [u64; QUEUES],
+    fences: [u64; QUEUES],
+    clock: u64,
+}
+
+/// The SKSM QoS table (stock `fw::qos::Qos`, 0xe40 bytes) and its host accounting, and the QoS
+/// IDs. Commands complete from hard-IRQ retirement, so the table's lock is IRQ-safe.
 #[pin_data]
 pub(crate) struct SksmQos {
     /// The table's CPU address in the write-combined QoS object; 0 until InitData is built.
     table: AtomicU64,
     #[pin]
     state: SpinLockIrq<QosState>,
+    #[pin]
+    ids: SpinLock<QosIds>,
 }
 
 /// `counter` ticks of a `frequency` Hz timer, in firmware's 24 MHz domain (stock
@@ -91,7 +102,57 @@ impl SksmQos {
                 owner_in_flight: [0; QUEUES],
                 released: 0,
             }),
+            /* IDs 0 and 1 are reserved (stock `QosIds::with_waiters`). */
+            ids <- new_spinlock!(QosIds {
+                used: 3,
+                returns: [0; QUEUES],
+                fences: [0; QUEUES],
+                clock: 0,
+            }),
         })
+    }
+
+    /// A QoS ID for a new context: among the free ones, the one given back longest ago whose
+    /// fence firmware's control progress `witnessed` meets, else the one with the oldest fence
+    /// (stock `QosIds::acquire`, g17/context.rs:75-103, with `mmu::pick_returned`). `None` when
+    /// every ID is held.
+    pub(crate) fn acquire_id(&self, witnessed: u64) -> Option<u8> {
+        let mut ids = self.ids.lock();
+        let mut met: Option<usize> = None;
+        let mut waiting: Option<usize> = None;
+        for id in 0..QUEUES {
+            if ids.used & (1u128 << id) != 0 {
+                continue;
+            }
+            if ids.fences[id] <= witnessed {
+                if met.is_none_or(|m| ids.returns[id] < ids.returns[m]) {
+                    met = Some(id);
+                }
+            } else if waiting
+                .is_none_or(|w| (ids.fences[id], ids.returns[id]) < (ids.fences[w], ids.returns[w]))
+            {
+                waiting = Some(id);
+            }
+        }
+        let id = met.or(waiting)?;
+        ids.used |= 1u128 << id;
+        Some(id as u8)
+    }
+
+    /// A context gives QoS ID `id` back: its row's scheduler page is forgotten, and the ID goes
+    /// to the back of the line, not reused before firmware passed `fence` where it can help it
+    /// (stock `QosLease::give_back`, g17/context.rs:127-150).
+    pub(crate) fn release_id(&self, id: u8, fence: u64) {
+        self.forget(u32::from(id));
+        let s = usize::from(id);
+        if s >= QUEUES {
+            return;
+        }
+        let mut ids = self.ids.lock();
+        ids.clock += 1;
+        ids.returns[s] = ids.clock;
+        ids.fences[s] = fence;
+        ids.used &= !(1u128 << s);
     }
 
     /// Use the table at `cpu` (the QoS object InitData built).

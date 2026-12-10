@@ -1847,6 +1847,10 @@ pub(crate) struct SksmContext {
     _charge: gem::MemReservation,
     /// The QIDs whose queue records named the page (`KilledSchedPages`).
     qids: [core::sync::atomic::AtomicU64; 2],
+    /// The QoS ID every graph's QueueConfigs, kicks and QoS rows name (`SksmQos::acquire_id`),
+    /// held while the context lives, as stock's context and retained records hold its lease
+    /// (`QosLease`, g17/context.rs:104-155).
+    qos_id: u8,
     /// The cookie of the context's `ContextKill`, 0 before: a context is killed at most once.
     kill_cookie: core::sync::atomic::AtomicU64,
     /// A graph published work naming the context: firmware has scheduling state of it, which
@@ -1867,6 +1871,7 @@ impl SksmContext {
             return Err(EBUSY);
         }
         let charge = charge_retained(ddev, &[&page], None)?;
+        let qos_id = fw.sksm_qos_acquire_id().ok_or(EBUSY)?;
         // SAFETY: `page` is 48 KiB WriteCombined DMA memory.
         unsafe { seed_sksm_ctx_state_wc(page.cpu, page.gpu_va) };
         /* Firmware reaches the page through a graph checked out without a build, which does not
@@ -1877,6 +1882,7 @@ impl SksmContext {
                 fw: fw.clone(),
                 page,
                 _charge: charge,
+                qos_id,
                 qids: [
                     core::sync::atomic::AtomicU64::new(0),
                     core::sync::atomic::AtomicU64::new(0),
@@ -1901,6 +1907,11 @@ impl SksmContext {
     /// The work list head queue records name.
     fn work_head_va(&self) -> u64 {
         self.page.gpu_va + 0x8100
+    }
+
+    /// The context's QoS ID.
+    fn qos_id(&self) -> u32 {
+        u32::from(self.qos_id)
     }
 
     /// The object's CPU address (WriteCombined, 0xc000 bytes).
@@ -1970,9 +1981,11 @@ impl Drop for SksmContext {
     /// elsewhere (`KilledSchedPages`).
     fn drop(&mut self) {
         let page = core::mem::replace(&mut self.page, FwObj::empty());
+        let seen = self.qid_mask() != 0;
         if self.killed() {
             self.fw.park_killed_sched_page(self.qid_mask(), page);
         }
+        self.fw.sksm_qos_release_id(self.qos_id, seen);
     }
 }
 
@@ -5388,7 +5401,7 @@ impl Queue {
                     u64::MAX,
                     u32::MAX,
                     sc.ctx.scheduler_va(),
-                    qid,
+                    sc.ctx.qos_id(),
                     true,
                     sc.owner_pid,
                     0,
@@ -5526,7 +5539,7 @@ impl Queue {
                     sr.fl_gen,
                     sr.fl_slot,
                     scheduler_va,
-                    sr.ta_qid,
+                    sr.ctx.qos_id(),
                     true,
                     sr.owner_pid,
                     pb_va,
@@ -5551,7 +5564,7 @@ impl Queue {
                     sr.fl_gen,
                     sr.fl_slot,
                     scheduler_va,
-                    sr.ta_qid,
+                    sr.ctx.qos_id(),
                     true,
                     sr.owner_pid,
                     0,
@@ -6842,7 +6855,7 @@ impl Queue {
                                 qos_class,
                                 qos_share,
                             } = self.policy;
-                            let qos_slot = comp_qid;
+                            let qos_slot = sc.ctx.qos_id();
                             let scheduler_va = sc.ctx.scheduler_va();
 
                             let is_first = sc.submitted == 0;
@@ -7691,7 +7704,7 @@ impl Queue {
                             qos_class: row_qos_class,
                             qos_share,
                         } = self.policy;
-                        let qos_slot = sr.ta_qid;
+                        let qos_slot = sr.ctx.qos_id();
                         let scheduler_va = sr.ctx.scheduler_va();
                         let pb_va = sr.pb_graph.gpu_va;
 

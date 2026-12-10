@@ -3574,6 +3574,33 @@ mod tests {
         assert_eq!(u64_at(&table, 0x800 + 40 * 8), 0);
     }
 
+    /// A context's QoS ID comes from 2 up (0 and 1 are reserved); a given-back ID goes to the end
+    /// of the line, and one whose fence firmware has not passed is reused only when no other is
+    /// free, as stock's QoS IDs are (`QosIds::acquire`, `mmu::pick_returned`).
+    #[test]
+    fn test_sksm_qos_ids() {
+        use qos::SksmQos;
+        let qos = ok!(kernel::sync::Arc::pin_init(SksmQos::new(), GFP_KERNEL));
+        assert_eq!(qos.acquire_id(0), Some(2));
+        assert_eq!(qos.acquire_id(0), Some(3));
+        qos.release_id(2, 0);
+        /* An ID never given back goes first. */
+        assert_eq!(qos.acquire_id(0), Some(4));
+        /* 3 and 4 are held; every other ID of 2..128 can be taken. */
+        let mut held = 2;
+        while qos.acquire_id(0).is_some() {
+            held += 1;
+        }
+        assert_eq!(held, 126);
+        qos.release_id(10, 0);
+        qos.release_id(11, 20);
+        qos.release_id(12, 0);
+        assert_eq!(qos.acquire_id(5), Some(10));
+        assert_eq!(qos.acquire_id(5), Some(12));
+        assert_eq!(qos.acquire_id(5), Some(11));
+        assert_eq!(qos.acquire_id(5), None);
+    }
+
     #[test]
     fn test_g17p_restart_marks() {
         use fence::{FwTimes, G17pFront};

@@ -1598,6 +1598,8 @@ struct SksmTxState {
     work_states: [*mut FwRingState; 12],
     work_rings: [*mut SksmWorkSlot; 12],
     devctl_prod: u32,
+    /// DevCtl records posted, the opening one included: `devctl_prod` without the wrap.
+    devctl_posted: u64,
 }
 
 struct QidPool {
@@ -2367,6 +2369,7 @@ impl Firmware {
                     work_states: [core::ptr::null_mut(); 12],
                     work_rings: [core::ptr::null_mut(); 12],
                     devctl_prod: 1,
+                    devctl_posted: 1,
                 }),
                 qids <- new_spinlock_irq!(QidPool {
                     bitmap: [0; 2],
@@ -4353,6 +4356,7 @@ impl Firmware {
                 }
                 shim::dsb_sy();
                 tx.devctl_prod = next;
+                tx.devctl_posted += 1;
                 core::ptr::write_volatile(&raw mut (*ctrl_st).producer, next.to_le());
                 shim::clean_range(ctrl_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
                 shim::dsb_sy();
@@ -4390,6 +4394,46 @@ impl Firmware {
                 r => return r,
             }
         }
+    }
+
+    /// The DevCtl records firmware has consumed, counted as `devctl_posted` counts them: how far
+    /// it got through the ring, which it consumes in order (stock `control_witnessed`,
+    /// g17/channel.rs:25-55).
+    fn sksm_control_witnessed(&self) -> u64 {
+        let ctrl_st = {
+            let store = self.init_store.lock();
+            match store.as_ref() {
+                Some(owned) => owned.data.pri_ctrl_state,
+                None => return 0,
+            }
+        };
+        if ctrl_st.is_null() {
+            return 0;
+        }
+        let tx = self.sksm_tx.lock();
+        shim::flush_inval_range(ctrl_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
+        // SAFETY: `ctrl_st` is a valid device-lifetime `FwRingState`.
+        let cons =
+            unsafe { u32::from_le(core::ptr::read_volatile(&raw const (*ctrl_st).consumer)) };
+        let pending = u64::from(tx.devctl_prod.wrapping_sub(cons) & 0xff);
+        tx.devctl_posted.saturating_sub(pending)
+    }
+
+    /// A QoS ID for a new SKSM context (`SksmQos::acquire_id`).
+    pub(crate) fn sksm_qos_acquire_id(&self) -> Option<u8> {
+        self.sksm_qos.acquire_id(self.sksm_control_witnessed())
+    }
+
+    /// An SKSM context gives its QoS ID back. One firmware may have seen is fenced by the next
+    /// DevCtl record: once firmware consumed one posted after the release, it is done with
+    /// everything before (stock `control_fence`, g17/channel.rs:33-42).
+    pub(crate) fn sksm_qos_release_id(&self, id: u8, seen: bool) {
+        let fence = if seen {
+            self.sksm_tx.lock().devctl_posted + 1
+        } else {
+            0
+        };
+        self.sksm_qos.release_id(id, fence);
     }
 
     /// Whether firmware consumed the DevCtl record `sksm_devctl_post` returned `next` for.
@@ -7916,8 +7960,6 @@ impl Firmware {
 
     pub(crate) fn free_qid(&self, qid: u32) {
         if qid < MAX_QIDS {
-            /* An SKSM queue's QoS ID is its QID (a render pair's, its tiling QID). */
-            self.sksm_qos.forget(qid);
             let mut g = self.qids.lock();
             g.bitmap[(qid / 64) as usize] &= !(1u64 << (qid % 64));
         }
