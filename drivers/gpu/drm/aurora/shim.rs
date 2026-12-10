@@ -116,6 +116,11 @@ extern "C" {
     fn aurora_shim_flush_inval_range(addr: *const c_void, len: usize);
     fn aurora_shim_dsb_sy();
     fn aurora_shim_fence_is_signaled(fence: *mut bindings::dma_fence) -> bool;
+    fn aurora_shim_fence_leaves(
+        head: *mut bindings::dma_fence,
+        out: *mut *mut bindings::dma_fence,
+        capacity: i32,
+    ) -> i32;
     fn aurora_shim_fence_array_alloc() -> *mut c_void;
     fn aurora_shim_fence_array_free(prealloc: *mut c_void);
     fn aurora_shim_fence_array_arm(
@@ -601,6 +606,30 @@ pub(crate) fn dsb_sy() {
 pub(crate) fn fence_is_signaled(fence: *mut bindings::dma_fence) -> bool {
     // SAFETY: caller passes a live referenced `struct dma_fence`.
     unsafe { aurora_shim_fence_is_signaled(fence) }
+}
+
+/// The fences under `head` (itself, or the members of its timeline points and arrays) that have
+/// not signalled, into `out`: how many, or `None` when there are more than `out` holds.
+pub(crate) fn fence_leaves(
+    head: &kernel::dma_fence::Fence,
+    out: &mut [Option<kernel::dma_fence::Fence>],
+) -> Option<usize> {
+    let mut raw = [core::ptr::null_mut::<bindings::dma_fence>(); 8];
+    let cap = out.len().min(raw.len());
+    // SAFETY: `head` holds a reference; the helper writes at most `cap` entries of `raw`.
+    let n = unsafe {
+        aurora_shim_fence_leaves(
+            kernel::dma_fence::RawDmaFence::raw(head),
+            raw.as_mut_ptr(),
+            cap as i32,
+        )
+    };
+    let n = usize::try_from(n).ok()?;
+    for (slot, &f) in out.iter_mut().zip(raw[..n].iter()) {
+        // SAFETY: the helper took a reference on each fence it returned; it moves into `slot`.
+        *slot = Some(unsafe { kernel::dma_fence::Fence::from_raw(f) });
+    }
+    Some(n)
 }
 
 #[inline]

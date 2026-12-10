@@ -1752,6 +1752,74 @@ mod tests {
     }
 
     #[test]
+    fn test_fw_wait_sources() {
+        use kernel::dma_fence::RawDmaFence;
+        let slot = kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(5, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        )
+        .unwrap();
+        let (f, _) = slot.push(true).unwrap();
+        /* A command never exported is waited for on the host. */
+        // SAFETY: `f` holds a reference.
+        assert_eq!(unsafe { fence::fw_source(f.raw()) }, None);
+        let src = fence::FwSource {
+            qid: 37,
+            ts: 0x12_3456_789a,
+            render: true,
+            vm: 3,
+            gen: 2,
+        };
+        fence::export_source(&f, src);
+        // SAFETY: `f` holds a reference.
+        assert_eq!(unsafe { fence::fw_source(f.raw()) }, Some(src));
+        assert_eq!(src.dep_word(), 0x12_3456_789a | (37 << 40));
+        /* The highest QID decodes whole, apart from the source's flags. */
+        let (f2, s2) = slot.push(false).unwrap();
+        let top = fence::FwSource {
+            qid: crate::chip::MAX_QIDS - 1,
+            render: false,
+            ..src
+        };
+        fence::export_source(&f2, top);
+        // SAFETY: `f2` holds a reference.
+        assert_eq!(unsafe { fence::fw_source(f2.raw()) }, Some(top));
+        /* Another driver's fence never is. */
+        let stub = shim::fence_stub();
+        // SAFETY: `stub` holds a reference.
+        assert_eq!(unsafe { fence::fw_source(stub.raw()) }, None);
+        /* Only fences that have not signalled are leaves. */
+        let mut leaves = [const { None }; 8];
+        assert_eq!(shim::fence_leaves(&f, &mut leaves), Some(1));
+        assert_eq!(shim::fence_leaves(&stub, &mut leaves[1..]), Some(0));
+        assert_eq!(leaves[0].as_ref().map(|l| l.raw()), Some(f.raw()));
+        assert_eq!(slot.retire_hardirq(s2, 1), 2);
+        assert_eq!(shim::fence_leaves(&f, &mut leaves[1..]), Some(0));
+    }
+
+    #[test]
+    fn test_fw_wait_merge() {
+        let s = |qid, ts| fence::FwSource {
+            qid,
+            ts,
+            render: false,
+            vm: 1,
+            gen: 0,
+        };
+        let mut have = [None; 3];
+        assert_eq!(queue::fw_wait_merge(&mut have, s(4, 10)), Some((0, true)));
+        /* A QID completes its kicks in order: its latest one covers the earlier ones. */
+        assert_eq!(queue::fw_wait_merge(&mut have, s(4, 9)), Some((0, false)));
+        assert_eq!(queue::fw_wait_merge(&mut have, s(4, 12)), Some((0, true)));
+        assert_eq!(have[0], Some(s(4, 12)));
+        assert_eq!(queue::fw_wait_merge(&mut have, s(5, 1)), Some((1, true)));
+        assert_eq!(queue::fw_wait_merge(&mut have, s(6, 1)), Some((2, true)));
+        /* No room for another QID: that in-fence stays a host wait. */
+        assert_eq!(queue::fw_wait_merge(&mut have, s(7, 1)), None);
+        assert_eq!(queue::fw_wait_merge(&mut have, s(5, 3)), Some((1, true)));
+    }
+
+    #[test]
     fn test_compute_kick_parent() {
         /* A fresh graph's first kick names no parent, even on a QID whose previous owner left
          * kicks (timestamp 41); later kicks name their predecessor. */

@@ -101,6 +101,8 @@ void aurora_shim_flush_inval_range(const void *addr, size_t len);
 void aurora_shim_flush_inval_range_nodsb(const void *addr, size_t len);
 void aurora_shim_dsb_sy(void);
 bool aurora_shim_fence_is_signaled(struct dma_fence *fence);
+int aurora_shim_fence_leaves(struct dma_fence *head, struct dma_fence **out,
+			     int capacity);
 void *aurora_shim_fence_array_alloc(void);
 void aurora_shim_fence_array_free(void *prealloc);
 struct dma_fence *aurora_shim_fence_array_arm(void *prealloc,
@@ -900,6 +902,33 @@ void aurora_shim_dsb_sy(void)
 bool aurora_shim_fence_is_signaled(struct dma_fence *fence)
 {
 	return fence && dma_fence_is_signaled(fence);
+}
+
+/*
+ * The fences under @head that have not signalled: @head itself, or the members
+ * of the timeline points and arrays it is made of, each with a reference the
+ * caller puts. Returns how many went to @out, or -ENOSPC, keeping none, when
+ * there are more than @capacity.
+ */
+int aurora_shim_fence_leaves(struct dma_fence *head, struct dma_fence **out,
+			     int capacity)
+{
+	struct dma_fence_unwrap iter;
+	struct dma_fence *f;
+	int n = 0;
+
+	dma_fence_unwrap_for_each(f, &iter, head) {
+		if (dma_fence_is_signaled(f))
+			continue;
+		if (n == capacity) {
+			dma_fence_put(iter.chain);
+			while (n)
+				dma_fence_put(out[--n]);
+			return -ENOSPC;
+		}
+		out[n++] = dma_fence_get(f);
+	}
+	return n;
 }
 
 /*

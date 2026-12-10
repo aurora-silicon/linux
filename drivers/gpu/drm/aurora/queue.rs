@@ -24,7 +24,7 @@ use crate::cmd::{
     SKSM_ITEM_RING_ENTRIES, SKSM_M5_RENDER_POOL_BYTES, SKSM_PB_FIRST_SCENE, SKSM_PB_SCENES,
 };
 use crate::driver::AuroraDrmDevice;
-use crate::fence::{EngineTime, FwTimes, StampPrep, StampSlot, TimestampWrite};
+use crate::fence::{self, EngineTime, FwSource, FwTimes, StampPrep, StampSlot, TimestampWrite};
 use crate::file::{AuroraFile, FileQuota, QuotaClaim, QuotaKind};
 use crate::fw::{
     ClassicCompPipe, Firmware, FwObj, PooledGraph, SubmitRing, CL_FW_STAMP_OFF, CL_NOTIFIER_OFF,
@@ -53,6 +53,146 @@ const MAX_OUT_SYNCS: usize = 2048;
 /// Packets a kick decodes and checks before committing any of them; it takes every pending
 /// packet, a batch at a time.
 const KICK_BATCH: usize = 32;
+/// Other queues' kicks a KICK waits for in firmware at most (`FwWaits`), one per firmware QID;
+/// an in-fence beyond them is waited for on the host. Stock bounds a submission's firmware
+/// waits to 8 too (g16 `fw_waits`, g17 `sync_input` inline leaves).
+const FW_WAITS: usize = 8;
+
+/// The completion class of an M5 KickEntry dependency, which holds the kick until the kick it
+/// names has completed: the class stock gives a compute kick's explicit waits, and a render's
+/// waits on compute, on J714 and J716C (`compute::explicit_dependency`,
+/// g17/fw/m5/compute.rs:28-46; g17/queue/render.rs:1035-1039, 1378-1386).
+const DEP_COMPLETION: u64 = 1;
+/// The class stock gives a render's tiling wait on another queue's fragment kick on J714 and
+/// J716C, the tiling encoder's full channel barrier (g17/queue/render.rs:1040-1061).
+const DEP_TILING_BARRIER: u64 = 2;
+
+/// Merge `src` into `have`, the firmware waits of a KICK by QID: the later kick of its QID stays
+/// (a QID completes its kicks in order). `Some((slot, taken))`, `taken` when `src` is now the
+/// slot's, or `None` when `src` needs a slot and none is free.
+pub(crate) fn fw_wait_merge(have: &mut [Option<FwSource>], src: FwSource) -> Option<(usize, bool)> {
+    if let Some(i) = have
+        .iter()
+        .position(|h| h.is_some_and(|h| h.qid == src.qid))
+    {
+        let later = have[i].is_some_and(|h| src.ts > h.ts);
+        if later {
+            have[i] = Some(src);
+        }
+        return Some((i, later));
+    }
+    let i = have.iter().position(Option::is_none)?;
+    have[i] = Some(src);
+    Some((i, true))
+}
+
+/// The in-fences of one M5 KICK call that are kicks other queues of the VM committed, waited for
+/// in firmware rather than on the host, through KickEntry dependencies of the call's first
+/// compute and first render kick, as stock's M5 kicks carry them (`Backend::input_sources`,
+/// g17/runtime/backend.rs:213-330; g17/queue/compute.rs:3200-3201). Later kicks of an engine
+/// follow those through their parent dependency, which takes the completion class. G17P stock
+/// waits with native wait records in the item ring instead; its kicks keep host waits.
+struct FwWaits {
+    srcs: [Option<FwSource>; FW_WAITS],
+    fences: [Option<Fence>; FW_WAITS],
+    /// The reset generation in which the call's first compute (`[0]`) and render (`[1]`) kick
+    /// took the waits. After a recovery the next kick of the engine has no parent to follow,
+    /// so it takes them again.
+    taken: [Option<u64>; 2],
+}
+
+impl FwWaits {
+    fn new() -> Self {
+        Self {
+            srcs: [None; FW_WAITS],
+            fences: [const { None }; FW_WAITS],
+            taken: [None; 2],
+        }
+    }
+
+    /// Wait for `f` in firmware when every fence under it that has not signalled is a kick
+    /// another queue of VM `vm` exported (`fence::export_source`) and they fit; otherwise
+    /// change nothing and return false, for a host wait.
+    fn adopt(&mut self, f: &Fence, vm: u32) -> bool {
+        let mut leaves: [Option<Fence>; FW_WAITS] = [const { None }; FW_WAITS];
+        let Some(n) = shim::fence_leaves(f, &mut leaves) else {
+            return false;
+        };
+        let mut srcs = [None; FW_WAITS];
+        for (src, leaf) in srcs.iter_mut().zip(leaves[..n].iter().flatten()) {
+            // SAFETY: `leaf` holds a reference.
+            match unsafe { fence::fw_source(leaf.raw()) } {
+                Some(s) if s.vm == vm => *src = Some(s),
+                _ => return false,
+            }
+        }
+        let mut have = self.srcs;
+        if srcs[..n]
+            .iter()
+            .flatten()
+            .any(|&s| fw_wait_merge(&mut have, s).is_none())
+        {
+            return false;
+        }
+        for (src, leaf) in srcs[..n].iter().flatten().zip(leaves[..n].iter_mut()) {
+            if let Some((i, true)) = fw_wait_merge(&mut self.srcs, *src) {
+                self.fences[i] = leaf.take();
+            }
+        }
+        true
+    }
+
+    /// Before a compute (`compute`) or render kick enters the kick gate: drop the waits that
+    /// signalled, and wait on the host for kicks a recovery since (`rgen`) may have killed.
+    fn settle(&mut self, compute: bool, rgen: u64, wait_ms: u32) -> Result {
+        if self.taken[usize::from(!compute)] == Some(rgen) {
+            return Ok(());
+        }
+        for (src, f) in self.srcs.iter_mut().zip(self.fences.iter_mut()) {
+            let (Some(s), Some(fence)) = (*src, f.as_ref()) else {
+                continue;
+            };
+            if !shim::fence_is_signaled(fence.raw()) && s.gen == rgen {
+                continue;
+            }
+            shim::fence_wait(fence.raw(), wait_ms)?;
+            *src = None;
+            *f = None;
+        }
+        Ok(())
+    }
+
+    /// The first compute (`compute`) or render kick of the call in reset generation `rgen`
+    /// takes the waits `settle` kept, as KickEntry dependencies appended to `deps`: how many.
+    fn take(&mut self, compute: bool, rgen: u64, deps: &mut [(u32, u64, u64)]) -> usize {
+        if self.taken[usize::from(!compute)].replace(rgen) == Some(rgen) {
+            return 0;
+        }
+        let mut n = 0;
+        for (dep, s) in deps.iter_mut().zip(self.srcs.iter().flatten()) {
+            let class = if !compute && s.render {
+                DEP_TILING_BARRIER
+            } else {
+                DEP_COMPLETION
+            };
+            *dep = (s.qid, s.ts, class);
+            n += 1;
+        }
+        n
+    }
+
+    /// A call that committed no command still gives its outputs only after its in-fences:
+    /// wait for them on the host.
+    fn wait_untaken(&mut self, wait_ms: u32) -> Result {
+        if self.taken.iter().any(Option::is_some) {
+            return Ok(());
+        }
+        for f in self.fences.iter().flatten() {
+            shim::fence_wait(f.raw(), wait_ms)?;
+        }
+        Ok(())
+    }
+}
 
 const SKSM_COMP_SLOTS: usize = 16;
 const SKSM_COMP_M5_DESC_SLOTS: usize = 32;
@@ -3742,11 +3882,16 @@ impl Queue {
          * growth). */
         let wait_ms = self.wait_timeout_ms();
         /* Wait on input fences before taking the queue lock, before anything is committed, in
-         * slices: a slow one returns EAGAIN, which drmIoctl retries (`shim::fence_wait`). */
+         * slices: a slow one returns EAGAIN, which drmIoctl retries (`shim::fence_wait`). On M5
+         * one that is another queue's kick of this VM is waited for in firmware (`FwWaits`). */
+        let mut fw_waits = FwWaits::new();
         for f in core::iter::Iterator::chain(
             stack_wait[..stack_wait_len].iter().flatten(),
             heap_wait.iter(),
         ) {
+            if self.spec.is_m5_family() && fw_waits.adopt(f, self.vm.id) {
+                continue;
+            }
             if let Err(e) = shim::fence_wait(f.raw(), wait_ms) {
                 return self.kick_failed(
                     e,
@@ -4119,6 +4264,10 @@ impl Queue {
                                 });
                             }
                         }
+                    }
+
+                    if self.spec.is_m5_family() {
+                        fw_waits.settle(is_compute, prep_rgen, wait_ms)?;
                     }
 
                     /* Everything that waits, allocates or can fail runs here, before the kick gate and the
@@ -4561,13 +4710,14 @@ impl Queue {
                             }
 
                             /* Write 0x200-byte KickEntry at kick_ring[kick_ts & 0xff] */
-                            let mut comp_deps: [(u32, u64, u64); 1] = [(0, 0, 0)];
-                            let comp_deps_len = if let Some(dep) = comp_prior_render {
+                            let mut comp_deps = [(0u32, 0u64, 0u64); 1 + FW_WAITS];
+                            let mut comp_deps_len = 0;
+                            if let Some(dep) = comp_prior_render {
                                 comp_deps[0] = dep;
-                                1
-                            } else {
-                                0
-                            };
+                                comp_deps_len = 1;
+                            }
+                            comp_deps_len +=
+                                fw_waits.take(true, prep_rgen, &mut comp_deps[comp_deps_len..]);
                             let ke_off = ((kick_ts & 0xff) as usize) * 0x200;
                             let parent_ts = sc.kick_parent.take(prev_ts);
                             // SAFETY: `ke_off + 0x200 <= 0x20000`.
@@ -4762,6 +4912,25 @@ impl Queue {
                             g.last_comp_visible = (cmd.compute.compute_flags
                             & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_VISIBLE_COMPLETION)
                             != 0;
+                            /* On M5 another queue of the VM may wait for this command in firmware
+                             * once its stream ends with the memory-scoped flush, never while
+                             * host-written timestamps of this queue are pending (stock
+                             * `source_eligibility`). */
+                            if is_m5
+                                && g.last_comp_visible
+                                && !self.stamp_slot.host_timestamps_pending()
+                            {
+                                fence::export_source(
+                                    &fence,
+                                    FwSource {
+                                        qid: self.qid,
+                                        ts: kick_ts,
+                                        render: false,
+                                        vm: self.vm.id,
+                                        gen: prep_rgen,
+                                    },
+                                );
+                            }
                             if cmd.has_timestamps {
                                 g.pending_comp_ts = true;
                             }
@@ -5556,7 +5725,7 @@ impl Queue {
                          * keep full TA-over-3D overlap.
                          * Cross-engine Compute -> TA/FS barriers also ride directly in KickEntry so
                          * GPU-side VkEvent polling compute dispatches never stall the host ioctl. */
-                        let mut ta_deps: [(u32, u64, u64); 2] = [(0, 0, 0); 2];
+                        let mut ta_deps = [(0u32, 0u64, 0u64); 2 + FW_WAITS];
                         let mut ta_deps_len = 0usize;
                         if ordinal > 0
                             && (cmd.render.ta_prior_render != 0
@@ -5574,6 +5743,9 @@ impl Queue {
                                 ta_waited_comp = true;
                             }
                         }
+                        /* Other queues' kicks this KICK waits for in firmware (`FwWaits`); FS
+                         * follows TA. */
+                        ta_deps_len += fw_waits.take(false, prep_rgen, &mut ta_deps[ta_deps_len..]);
                         let mut fs_deps: [(u32, u64, u64); 2] =
                             [(sr.ta_qid, kick_ts, 1u64), (0, 0, 0)];
                         let mut fs_deps_len = 1usize;
@@ -5867,6 +6039,22 @@ impl Queue {
 
                         let fs_qid_rec = sr.fs_qid;
                         g.last_fs_kick = Some((fs_qid_rec, kick_ts));
+                        /* On M5 another queue of the VM may wait for this pass's fragment kick in
+                         * firmware, its queues sharing the VM's context (stock
+                         * `firmware_render_sources`), unless host-written timestamps of this
+                         * queue are pending. */
+                        if is_m5 && !self.render_stamp_slot.host_timestamps_pending() {
+                            fence::export_source(
+                                &fence,
+                                FwSource {
+                                    qid: fs_qid_rec,
+                                    ts: kick_ts,
+                                    render: true,
+                                    vm: self.vm.id,
+                                    gen: prep_rgen,
+                                },
+                            );
+                        }
                         if cmd.has_timestamps {
                             g.pending_render_ts = true;
                         }
@@ -5923,6 +6111,7 @@ impl Queue {
         let last_was_compute = g.last_was_compute;
         drop(g);
 
+        let res = res.and_then(|()| fw_waits.wait_untaken(wait_ms));
         if let Err(e) = res {
             /* Every ETIMEDOUT here comes from a wait before a commit: on the queue's own work
              * (backpressure, a Classic pass slot, pool growth, timestamp barriers, M5 installs,

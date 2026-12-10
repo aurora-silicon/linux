@@ -3,7 +3,8 @@
 //! Lock-minimal per-QID hard-IRQ stamp-to-fence retirement ring and
 //! avoid-ID hardware flush slot allocator.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use kernel::bindings;
 use kernel::dma_fence::{Fence, FenceContexts, FenceObject, FenceOps, RawDmaFence};
 use kernel::drm::gem::{BaseObject, IntoGEMObject};
 use kernel::prelude::*;
@@ -218,6 +219,99 @@ const STAMP_RING_MASK: usize = STAMP_RING_SIZE - 1;
 
 pub(crate) struct AuroraFenceData {
     pub(crate) is_compute: bool,
+    /// The committed kick another queue of the VM may wait for in firmware instead of on this
+    /// fence (`export_source`): `FwSource::dep_word` with `SOURCE_RENDER` and `SOURCE_VALID`,
+    /// then the VM and the reset generation it was committed in. Zero when there is none.
+    source: [AtomicU64; 3],
+}
+
+/// The `dma_fence_ops` of `AuroraFenceData` fences, which tell them apart from other drivers'
+/// (`fw_source`). Every fence of a slot comes from `StampSlot::prepare` or `ended_fence`.
+static AURORA_FENCE_OPS: AtomicPtr<bindings::dma_fence_ops> = AtomicPtr::new(core::ptr::null_mut());
+
+const SOURCE_VALID: u64 = 1 << 63;
+const SOURCE_RENDER: u64 = 1 << 62;
+
+/// A committed kick another queue of the same VM may wait for in firmware, through a KickEntry
+/// dependency on `(qid, ts)`, instead of on its fence on the host (stock
+/// `sync_input::source_eligibility`, g17/sync_input.rs:628-662).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FwSource {
+    /// The firmware QID whose completion of kick `ts` the fence signals after: a compute QID,
+    /// or a render pair's fragment QID (`render`).
+    pub(crate) qid: u32,
+    pub(crate) ts: u64,
+    pub(crate) render: bool,
+    pub(crate) vm: u32,
+    /// `Firmware::reset_generation` when the kick was committed: a recovery since may have
+    /// killed it.
+    pub(crate) gen: u64,
+}
+
+impl FwSource {
+    /// The KickEntry dependency word, as `cmd::encode_sksm_kick_entry` writes it: the QID
+    /// (below `chip::MAX_QIDS`) in bits 40..48.
+    pub(crate) const fn dep_word(&self) -> u64 {
+        (self.ts & ((1 << 40) - 1)) | (((self.qid & 0xff) as u64) << 40)
+    }
+}
+
+/// The `AuroraFenceData` of `raw`, or `None` for another driver's fence.
+///
+/// # Safety
+///
+/// `raw` is a live fence the caller holds a reference to.
+unsafe fn aurora_data<'a>(raw: *mut bindings::dma_fence) -> Option<&'a AuroraFenceData> {
+    let ops = AURORA_FENCE_OPS.load(Ordering::Relaxed);
+    // SAFETY: `raw` is live (caller); `ops` is set once a fence is initialized.
+    if ops.is_null() || unsafe { (*raw).ops } != ops.cast_const() {
+        return None;
+    }
+    // SAFETY: a fence with these ops is the first field of a `#[repr(C)] FenceObject` that
+    // `FenceContexts::new_fence::<AuroraFenceData>` allocated, alive while `raw` is.
+    Some(unsafe { &**raw.cast::<FenceObject<AuroraFenceData>>() })
+}
+
+/// Let another queue of the VM wait for `fence`'s command in firmware: `src` is its committed
+/// kick. Called once, before the fence reaches any syncobj.
+pub(crate) fn export_source(fence: &Fence, src: FwSource) {
+    // SAFETY: `fence` holds a reference.
+    if let Some(d) = unsafe { aurora_data(fence.raw()) } {
+        d.source[1].store(u64::from(src.vm), Ordering::Relaxed);
+        d.source[2].store(src.gen, Ordering::Relaxed);
+        let render = if src.render { SOURCE_RENDER } else { 0 };
+        d.source[0].store(src.dep_word() | render | SOURCE_VALID, Ordering::Release);
+    }
+}
+
+/// The firmware kick `raw` signals after, when it is an exported `AuroraFenceData` fence.
+///
+/// # Safety
+///
+/// `raw` is a live fence the caller holds a reference to.
+pub(crate) unsafe fn fw_source(raw: *mut bindings::dma_fence) -> Option<FwSource> {
+    // SAFETY: as the caller guarantees.
+    let d = unsafe { aurora_data(raw) }?;
+    let word = d.source[0].load(Ordering::Acquire);
+    if word & SOURCE_VALID == 0 {
+        return None;
+    }
+    Some(FwSource {
+        qid: ((word >> 40) & 0xff) as u32,
+        ts: word & ((1 << 40) - 1),
+        render: word & SOURCE_RENDER != 0,
+        vm: d.source[1].load(Ordering::Relaxed) as u32,
+        gen: d.source[2].load(Ordering::Relaxed),
+    })
+}
+
+impl AuroraFenceData {
+    const fn new(is_compute: bool) -> Self {
+        Self {
+            is_compute,
+            source: [const { AtomicU64::new(0) }; 3],
+        }
+    }
 }
 
 #[vtable]
@@ -282,6 +376,8 @@ struct StampSlotInner {
     failed_unsettled: u64,
     /// Per engine, the latest stage end charged to `usage` (`EngineTime::charge`).
     covered: [u64; 3],
+    /// The newest entry whose timestamps the host writes when it retires.
+    host_ts_through: u64,
 }
 
 // SAFETY: `vm_status_ptr` points to a pinned shmem vmap detached under `SpinLockIrq` before drop;
@@ -340,6 +436,7 @@ impl StampSlot {
                 usage: None,
                 failed_unsettled: 0,
                 covered: [0; 3],
+                host_ts_through: 0,
             }),
             settled_unfinished: AtomicU64::new(0),
             retired_mirror: AtomicU64::new(base_stamp),
@@ -348,9 +445,7 @@ impl StampSlot {
 
     /// A fence of this slot's context that has already ended with `err`.
     pub(crate) fn ended_fence(&self, err: Error) -> Result<Fence> {
-        let fobj = self
-            .fence_ctx
-            .new_fence(0, AuroraFenceData { is_compute: true })?;
+        let fobj = self.fence_ctx.new_fence(0, AuroraFenceData::new(true))?;
         let fence = Fence::from_fence(&fobj);
         fence.set_error(err);
         fence.signal();
@@ -418,7 +513,10 @@ impl StampSlot {
     pub(crate) fn prepare(&self, is_compute: bool) -> Result<StampPrep> {
         let fobj = self
             .fence_ctx
-            .new_fence(0, AuroraFenceData { is_compute })?;
+            .new_fence(0, AuroraFenceData::new(is_compute))?;
+        // SAFETY: `fobj` is a live, initialized fence.
+        let ops = unsafe { (*fobj.raw()).ops };
+        AURORA_FENCE_OPS.store(ops.cast_mut(), Ordering::Relaxed);
         Ok(StampPrep {
             fence: Some(Fence::from_fence(&fobj)),
             is_compute,
@@ -444,6 +542,9 @@ impl StampSlot {
         }
         g.next_stamp = g.next_stamp.wrapping_add(1);
         let stamp = g.next_stamp;
+        if timestamps.is_some() {
+            g.host_ts_through = stamp;
+        }
         let idx = g.head & STAMP_RING_MASK;
         let mut old = core::mem::replace(
             &mut g.ring[idx],
@@ -507,6 +608,14 @@ impl StampSlot {
         for item in to_drop[..count].iter_mut() {
             let _ = item.take();
         }
+    }
+
+    /// Whether a queued command of this slot has timestamps the host writes when it retires:
+    /// a firmware wait on a later command could end before they are written (stock
+    /// `Refusal::ProducerPending`).
+    pub(crate) fn host_timestamps_pending(&self) -> bool {
+        let g = self.inner.lock();
+        g.host_ts_through > g.retired_stamp
     }
 
     pub(crate) fn in_flight(&self) -> usize {
