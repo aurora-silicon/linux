@@ -310,7 +310,9 @@ static NEXT_VM_UID: AtomicU64 = AtomicU64::new(1);
 pub(crate) const SKSM_WN_COUNT: usize = 63;
 
 /// What a committed command's WorkNode waits on: its stamp retiring on `slot`, and firmware
-/// counting `min_comp` completions in the WorkNode (`comp`, at `+0x0c`).
+/// counting `min_comp` completions in the WorkNode (`comp`, at `+0x0c`); or the command ending
+/// without that count, cancelled by a recovery or failed (`StampSlot::settled_unfinished`). The
+/// WorkNode is initialized again when it is next used, as stock does (g17/context.rs:163-178).
 #[derive(Clone, Copy)]
 pub(crate) struct WnLease {
     pub(crate) slot: *const StampSlot,
@@ -324,8 +326,10 @@ impl WnLease {
         // SAFETY: a queue gives back its leases (`release_sksm_wns_of`) before its stamp slot
         // and the graph holding the WorkNode can go away.
         unsafe {
-            (*self.slot).retired_stamp() >= self.stamp
-                && u32::from_le(core::ptr::read_volatile(self.comp)) >= self.min_comp
+            let slot = &*self.slot;
+            slot.settled_unfinished(self.stamp)
+                || (slot.retired_stamp() >= self.stamp
+                    && u32::from_le(core::ptr::read_volatile(self.comp)) >= self.min_comp)
         }
     }
 }

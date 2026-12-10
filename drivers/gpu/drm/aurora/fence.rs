@@ -3,6 +3,7 @@
 //! Lock-minimal per-QID hard-IRQ stamp-to-fence retirement ring and
 //! avoid-ID hardware flush slot allocator.
 
+use core::sync::atomic::{AtomicU64, Ordering};
 use kernel::dma_fence::{Fence, FenceContexts, FenceObject, FenceOps, RawDmaFence};
 use kernel::drm::gem::{BaseObject, IntoGEMObject};
 use kernel::prelude::*;
@@ -219,6 +220,8 @@ struct StampSlotInner {
     vm_status_ptr: *mut uapi::drm_aurora_vm_status_page,
     /// The owning file's busy time, charged from firmware ticks (`set_usage`).
     usage: Option<Arc<EngineTime>>,
+    /// The newest entry that ended failed and that no later entry has retired after yet.
+    failed_unsettled: u64,
 }
 
 // SAFETY: `vm_status_ptr` points to a pinned shmem vmap detached under `SpinLockIrq` before drop;
@@ -236,6 +239,10 @@ pub(crate) struct StampSlot {
     fence_ctx: FenceContexts,
     #[pin]
     inner: SpinLockIrq<StampSlotInner>,
+    /// Every entry up to this stamp ended without firmware counting its completion: aborted
+    /// (a recovery cancelled it), or failed with a later entry since retired after it. Their
+    /// WorkNodes go back without waiting for a count that never comes (`Vm`'s leases).
+    settled_unfinished: AtomicU64,
 }
 
 // SAFETY: All interior state is synchronized by `SpinLockIrq`.
@@ -269,7 +276,9 @@ impl StampSlot {
                 retired_ts_len: 0,
                 vm_status_ptr,
                 usage: None,
+                failed_unsettled: 0,
             }),
+            settled_unfinished: AtomicU64::new(0),
         })
     }
 
@@ -292,6 +301,13 @@ impl StampSlot {
     #[inline]
     pub(crate) fn retired_stamp(&self) -> u64 {
         self.inner.lock().retired_stamp
+    }
+
+    /// Whether the entry with `stamp` ended without firmware counting its completion (see
+    /// `settled_unfinished`), so its WorkNode can go back.
+    #[inline]
+    pub(crate) fn settled_unfinished(&self, stamp: u64) -> bool {
+        self.settled_unfinished.load(Ordering::Acquire) >= stamp
     }
 
     /// Charge the firmware ticks of this slot's retired commands to `usage`.
@@ -499,6 +515,15 @@ impl StampSlot {
                 if stamp > g.retired_stamp {
                     g.retired_stamp = stamp;
                 }
+                /* A failed command never reaches its WorkNode completion count; once a later
+                 * command retired, firmware has moved past it. */
+                if failed.is_some() {
+                    g.failed_unsettled = stamp;
+                } else if g.failed_unsettled != 0 && stamp > g.failed_unsettled {
+                    self.settled_unfinished
+                        .fetch_max(g.failed_unsettled, Ordering::AcqRel);
+                    g.failed_unsettled = 0;
+                }
                 /* A completed command's firmware ticks go to its user timestamp cells and its
                  * file's busy time; without them the cells get the retirement time. */
                 let ticks = if failed.is_none() {
@@ -562,6 +587,9 @@ impl StampSlot {
                 }
                 /* A command firmware reported failed keeps its own error. */
                 let e = g.ring[idx].failed.take().unwrap_or(err);
+                /* Cancelled: firmware never counts its WorkNode completions. */
+                self.settled_unfinished
+                    .fetch_max(g.ring[idx].stamp_value, Ordering::AcqRel);
                 if let Some(f) = g.ring[idx].fence.take() {
                     f.set_error(e);
                     to_signal[count] = Some(f);
