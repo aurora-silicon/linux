@@ -74,12 +74,18 @@ enum drm_aurora_cap_flags {
  *
  * DRM_AURORA_FEAT_COMPUTE_NO_QUERY_ACCESS: DRM_AURORA_PKT_COMPUTE packets accept
  * DRM_AURORA_COMPUTE_NO_QUERY_ACCESS.
+ *
+ * DRM_AURORA_FEAT_MSAA_ZLS_COMPRESSION: HAL300: render packets may load and
+ * store multisample depth and stencil compressed: zls_ctrl's compression bits
+ * with depth_comp_base and stencil_comp_base, in 2x and 4x passes of one layer
+ * as in layered ones. Partial renders keep the compression.
  */
 enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_COMPUTE_RESOURCES		= 1ULL << 0,
 	DRM_AURORA_FEAT_COMPUTE_VISIBLE_COMPLETION	= 1ULL << 1,
 	DRM_AURORA_FEAT_RENDER_RESOURCES		= 1ULL << 2,
 	DRM_AURORA_FEAT_COMPUTE_NO_QUERY_ACCESS		= 1ULL << 3,
+	DRM_AURORA_FEAT_MSAA_ZLS_COMPRESSION		= 1ULL << 4,
 };
 
 enum drm_aurora_sched_tier {

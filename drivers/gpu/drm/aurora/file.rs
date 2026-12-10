@@ -324,6 +324,15 @@ impl AuroraFile {
                 uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_VISIBLE_COMPLETION,
             );
         }
+        /* M5 renders take compressed multisample depth and stencil as they take compressed
+         * single-sample ones: the ZLS control and the compression bases and strides go to the
+         * render's registers as userspace gives them, and its partial renders keep the
+         * compression (`cmd::encode_sksm_render_m5`), the forms stock admits with its
+         * M5_DEPTH/STENCIL_MSAA_COMPRESSION bits (asahi m5_render_submission.rs:10-110). */
+        if reg.spec.is_m5_family() {
+            args.feat_compat |=
+                u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_MSAA_ZLS_COMPRESSION);
+        }
         Ok(0)
     }
 
