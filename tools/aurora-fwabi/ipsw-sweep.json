@@ -1148,6 +1148,17 @@
   },
   {
    "builds": [
+    "26B123",
+    "26B131"
+   ],
+   "file": "drivers/accel/ane/ane_fw_platform.c",
+   "kind": "ane-pin",
+   "name": "ane_t8140_code_26b123",
+   "value": "41229f2ba4ce5a4bf1bd4adcfd6224b0533cd4ee3a2ac0f13e283548050ae1e5",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
     "26A428"
    ],
    "file": "drivers/accel/ane/ane_fw_platform.c",
