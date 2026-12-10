@@ -24,6 +24,8 @@
 //!   a powered sensor, so the driver uses the warm registration path.
 //! * `T8122` / J613, J615 (MacBook Air, M3): the T8112 warm registration with
 //!   the T8140 SEP DART aperture above 4 GiB.
+//! * `T6031` / J514c, J516c (MacBook Pro, M3 Max): T6030's warm registration
+//!   and sensor generation, with the sensor bus at the T6031 address.
 //! * `T6040` / J616s (MacBook Pro 16", M4 Pro): iBoot boots sepOS, so the
 //!   driver uses the warm registration path; the sensor is the J700 part.
 //! * `T6050` / J714s, J716c (M5 Pro/Max): T6040's SEP and sensor, with
@@ -485,6 +487,28 @@ pub(crate) const T6030: PlatformProfile = PlatformProfile {
     ..T8122
 };
 
+/// MacBook Pro 14" and 16" M3 Max (J514c, J516c). The J516c ADT (system
+/// firmware 27.2, read live) records a pre-booted SEP (`/defaults`
+/// `sepfw-load-at-boot`) and an `iop-sep,ascwrap-v6` SEP behind a `dart,t8110`
+/// (`/arm-io/dart-sep`), the SEP generation T6030 and T8122 run. The Mesa sensor
+/// is on spi2 (`/arm-io/spi2`, 0x191108000 in the ADT, `0x391108000` in the
+/// device tree), chip select 0 (`function-spi_cs0`), with its data-ready line
+/// on AP GPIO 34 (`/arm-io/spi2/mesa` `interrupts`). The device tree describes
+/// the part as sensor-id `0x3352` at 8 MHz, powered by NUB GPIO 53
+/// (`t6031-peripheral-buses.dtsi`). The J514c ADT has the same nodes.
+///
+/// Otherwise T6030's warm-registration profile and SEP DART window. The
+/// collection's ADT export leaves `dart-sep` `vm-base`/`vm-size` out; a J516c
+/// row reads them from the live tree before it relies on the window.
+pub(crate) const T6031: PlatformProfile = PlatformProfile {
+    name: "T6031/J514c, J516c",
+    sensor: SensorProfile {
+        controller_base: 0x3_9110_8000,
+        ..T6030.sensor
+    },
+    ..T6030
+};
+
 /// MacBook Pro 16" M4 Pro (J616s). The J616s ADT (26.6.2, 25G83) records a
 /// pre-booted SEP (`sepfw-load-at-boot`), an `iop-sep,ascwrap-v6` SEP whose
 /// DART aperture starts at the BIT(40) alias (`vm-base` 0x10000004000), and
@@ -804,6 +828,12 @@ fn select(
     if has(b"apple,t6030") {
         return Ok(&T6030);
     }
+    // The M3 Max boards (J514c, J516c). Their board trees enable the SEP and
+    // the sensor; the T6034 boards carry `apple,t6034` alone and stay without
+    // a profile until their ADT has been read.
+    if has(b"apple,t6031") {
+        return Ok(&T6031);
+    }
     if has(b"apple,t6040") {
         return Ok(&T6040);
     }
@@ -949,6 +979,8 @@ mod tests {
         assert_eq!(picked(&[b"apple,j514s", b"apple,t6030"]), Some(T6030.name));
         assert_eq!(picked(&[b"apple,j516s", b"apple,t6030"]), Some(T6030.name));
         assert_eq!(picked(&[b"apple,t6030"]), Some(T6030.name));
+        assert_eq!(picked(&[b"apple,j514c", b"apple,t6031"]), Some(T6031.name));
+        assert_eq!(picked(&[b"apple,j516c", b"apple,t6031"]), Some(T6031.name));
         assert_eq!(picked(&[b"apple,j616s", b"apple,t6040"]), Some(T6040.name));
         assert_eq!(picked(&[b"apple,j614s", b"apple,t6040"]), Some(T6040.name));
         assert_eq!(picked(&[b"apple,j773s", b"apple,t6040"]), Some(T6040.name));
@@ -977,7 +1009,8 @@ mod tests {
     #[test]
     fn unprofiled_socs_are_refused() {
         assert_eq!(picked(&[b"apple,j375d", b"apple,t6002"]), None);
-        assert_eq!(picked(&[b"apple,j514c", b"apple,t6031"]), None);
+        assert_eq!(picked(&[b"apple,j516m", b"apple,t6034"]), None);
+        assert_eq!(picked(&[b"apple,j514m", b"apple,t6034"]), None);
         assert_eq!(picked(&[]), None);
     }
 
@@ -989,7 +1022,7 @@ mod tests {
     /// profile naming one of the known Mesa revisions.
     #[test]
     fn every_touch_id_mac_gets_a_sensor_the_shared_path_decodes() {
-        let macs: [&[&[u8]]; 27] = [
+        let macs: [&[&[u8]]; 29] = [
             &[b"apple,j313", b"apple,t8103"],
             &[b"apple,j316s", b"apple,t6000"],
             &[b"apple,j316c", b"apple,t6001"],
@@ -1000,6 +1033,8 @@ mod tests {
             &[b"apple,j613", b"apple,t8122"],
             &[b"apple,j615", b"apple,t8122"],
             &[b"apple,j514s", b"apple,t6030"],
+            &[b"apple,j514c", b"apple,t6031"],
+            &[b"apple,j516c", b"apple,t6031"],
             &[b"apple,j614s", b"apple,t6040"],
             &[b"apple,j616s", b"apple,t6040"],
             &[b"apple,j616c", b"apple,t6041"],

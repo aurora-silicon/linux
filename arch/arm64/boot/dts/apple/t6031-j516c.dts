@@ -20,6 +20,7 @@
 
 	aliases {
 		dcpext0 = &dcpext0;
+		sep = &sep;
 	};
 };
 
@@ -29,9 +30,34 @@
 	apple,palm-debounce;
 };
 
+/*
+ * The SEP and its DART. The window is T6030's (the same iop-sep,ascwrap-v6
+ * SEP behind a dart,t8110); the J516c row checks it against the live ADT's
+ * /arm-io/dart-sep vm-base and vm-size.
+ */
+&sep_dart {
+	apple,dma-range = /bits/ 64 <0x10000004000 0xffff0000>;
+	apple,dma-offset = /bits/ 64 <0x0>;
+	status = "okay";
+};
+
+&sep_mbox {
+	status = "okay";
+};
+
+&sep {
+	status = "okay";
+};
+
+/* Touch ID sensor (M3 Max ADT /arm-io/spi2/mesa; t6031-peripheral-buses.dtsi). */
+&spi2 {
+	status = "okay";
+};
+
 &mesa {
 	/* Per-device factory data from this Mac's own iBoot system container. */
 	firmware-name = "apple/mesacal-j516c.bin";
+	status = "okay";
 };
 
 &port00 {
