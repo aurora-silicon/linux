@@ -206,6 +206,10 @@ def disconnect(root):
 #define trace_cd321x_dp_hotplug(...) ((void)0)
 ''' + dp + '\n'
     notify = (('drivers/usb/typec/tipd/core.c', 'cd321x_dp_notify'),) if dp else ()
+    connect_helpers = ()
+    if 'static int __dcp_dptx_connect_oob(' in (r / dcp).read_text():
+        connect_helpers = (('drivers/gpu/drm/apple/dcp-fabric-effects.h', 'dcp_fabric_drop_only'),
+                           (dcp, 'dcp_sink_irq_kept_locked'), (dcp, '__dcp_dptx_connect_oob'))
     funcs = '\n'.join(function(f, n) for f, n in notify + (
         ('drivers/gpu/drm/apple/iomfb.c', 'iomfb_pause_presentation'),
         (dcp, 'dcp_external_report_disconnected'),
@@ -216,6 +220,7 @@ def disconnect(root):
         (dcp, 'dcp_external_stop_work'),
         (dcp, 'dcp_external_hotplug'),
         (dcp, 'dcp_external_link_locked'),
+        *connect_helpers,
         (dcp, 'dcp_dptx_connect_oob'),
         (core, 'cd321x_retry_revalidation'),
         *((core, n) for n in reports),
@@ -283,6 +288,7 @@ static void mod_delayed_work(int q, struct delayed_work *w, int t)
 struct apple_connector { bool connected, edid_invalidation_pending; };
 struct dcp_announce { int ends; };
 struct apple_dcp {
+ bool typec_work_enabled;
  int external_lock, hpd_mutex;
  int relink_lock, relink;
  struct { int lock; bool presentation_paused; } iomfb;
@@ -768,7 +774,7 @@ def bounce(root):
          ' void *phy, *dev, *active_typec_route;\n'
          ' int dptx_die, dptx_phy, dptx_dfp_port, connector_type;\n'
          ' bool external, external_link_ready, crashed, rtkit_adopted, clamshell;\n'
-         ' bool typec_work_enabled, ext_idle_paused;' + ('' if '\n int fw_compat;' in unit else ' int fw_compat;') +
+         ' bool ext_idle_paused;' + ('' if '\n int fw_compat;' in unit else ' int fw_compat;') +
          ' struct { bool fw_14_7_endpoints; } hw;\n'
          ' struct { bool active; } split;\n'
          ' bool hdmi_hpd;')
