@@ -129,6 +129,15 @@ that must fail.
   after the driver's +4 split at +0x38, on a G18G (26A428, 26B123) builder field,
   apart from two listed drops; the three words it writes must be G18G fields.
 
+- `gpu-g14-objects-check.py`: `drivers/gpu/drm/asahi/gpu-g14-objects.json`
+  (per G14 family, the allocation size of every init-data object of the macOS
+  27.2 GPU driver and its direct accesses to the hardware data, controller,
+  Globals, control object and power record) against `g14_v27_2_abi.rs`,
+  `gpu/v27_2.rs` and `m3/m3_init_26.rs`: the object and record sizes of
+  LAYOUT_G14G and LAYOUT_G14X, the ring and log geometry, the recovery, flush,
+  power, auxiliary operating-point, DPE and shared power table words, and every
+  GLOBALS_PROGRESS word where each family's Globals runs put it.
+
 - `gpu-g14-records-check.py`: `drivers/gpu/drm/asahi/gpu-g14-stream-records.json`
   (per build, the StartCompute, Timestamp and FinishCompute records the macOS
   GPU driver writes into a G14G compute stream: opcode, cursor advance and
