@@ -4629,6 +4629,26 @@ mod tests {
         assert!(!b.usable());
     }
 
+    /// G17P: a render that has firmware change the cores' power first is kept for the backlog
+    /// worker, which takes and gives back the power as stock does at publication
+    /// (g17/runtime/render.rs:938-950, 1004-1040): a pair's first render at its class registers
+    /// it under a core power hold, and a release that did not retire is given back again first.
+    /// A pair registered at the class, with no release pending, renders inline.
+    #[test]
+    fn test_g17p_render_power_on_worker() {
+        use queue::{g17p_render_power_waits as waits, prepare_on_worker as kept};
+        /* Never registered, or registered at another class: kept from a KICK, held on the worker. */
+        assert!(waits(None, 2, false));
+        assert!(waits(Some(1), 2, false));
+        assert!(kept(!waits(None, 2, false), true));
+        assert!(!kept(!waits(None, 2, false), false));
+        /* Registered at the class: inline, unless a release is still to be given back. */
+        assert!(!waits(Some(2), 2, false));
+        assert!(!kept(!waits(Some(2), 2, false), true));
+        assert!(waits(Some(2), 2, true));
+        assert!(kept(!waits(Some(2), 2, true), true));
+    }
+
     /// The backlog worker builds a queue's graphs without holding its lock: a second KICK during
     /// a build takes the lock at once, as stock's submit never waits for its publication worker
     /// (g17/runtime.rs:4838-4896). What was built is put in place under the lock, or handed back

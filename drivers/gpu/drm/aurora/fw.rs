@@ -5644,6 +5644,12 @@ impl Firmware {
         res
     }
 
+    /// Whether a registration's release of the G17P cores' power did not retire, so the next
+    /// render gives it back again (`retry_render_power_release`).
+    pub(crate) fn render_power_release_pending(&self) -> bool {
+        self.render_release_pending.load(Ordering::Acquire)
+    }
+
     /// Give the G17P cores' power back again when a registration's release did not retire, as
     /// stock's render path does while `registration_power_release_pending` is set
     /// (g17/runtime/render.rs:938-950). One atomic load otherwise.

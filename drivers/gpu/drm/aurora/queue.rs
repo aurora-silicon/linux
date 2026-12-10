@@ -262,6 +262,20 @@ pub(crate) const fn prepare_on_worker(ready: bool, from_kick: bool) -> bool {
     !ready && from_kick
 }
 
+/// G17P: whether a render on a pair registered at `registered` (none yet) waits for firmware
+/// to change the cores' power first: the pair's first render at its class `prio` registers it
+/// under a core power hold (`Firmware::hold_render_power`), and a release that did not retire is
+/// given back again before the next render (`Firmware::retry_render_power_release`). Both post to
+/// firmware and wait for it, so a KICK leaves such a render to the backlog worker, as stock takes
+/// and gives back the power at publication (g17/runtime/render.rs:938-950, 1004-1040).
+pub(crate) fn g17p_render_power_waits(
+    registered: Option<u8>,
+    prio: u8,
+    release_pending: bool,
+) -> bool {
+    registered != Some(prio) || release_pending
+}
+
 /// The first of `fences` that has not signalled: what a command waits behind (`kick_core`'s
 /// timestamp barrier).
 pub(crate) fn first_unsignalled(fences: &[Option<Fence>]) -> Option<Fence> {
@@ -7075,6 +7089,18 @@ impl Queue {
                                 }
                             }
                             if !sr.is_m5 {
+                                /* Waiting for firmware to power the cores (or to take back a
+                                 * release that did not retire) is the backlog worker's: the KICK
+                                 * keeps the render, and the rest of the KICK. */
+                                let waits = g17p_render_power_waits(
+                                    sr.registered,
+                                    self.policy.prio,
+                                    self.fw.render_power_release_pending(),
+                                );
+                                if prepare_on_worker(!waits, ring_prod.is_some()) {
+                                    blocked = Some((ci, tmp_cons, None));
+                                    return Err(EAGAIN);
+                                }
                                 if sr.registered != Some(self.policy.prio) {
                                     /* G17P registers a pair at its first kick of a class under a core
                                      * power hold, held from before the kick gate until its outer slots
