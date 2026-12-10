@@ -1406,8 +1406,8 @@ struct FwPstate {
     /// The cores read powered at the last observation (stock `Rings::statistics_powered`).
     powered: AtomicBool,
     /// Ring index up to which the records were queued before the cores powered up again: they
-    /// are not taken (stock `Rings::statistics_cutoff`).
-    cutoff: AtomicU32,
+    /// are not taken, per firmware role (stock `Rings::statistics_cutoff`).
+    cutoff: [AtomicU32; 2],
 }
 
 impl FwPstate {
@@ -1415,7 +1415,7 @@ impl FwPstate {
         Self {
             view: AtomicU32::new(PSTATE_UNAVAILABLE << 8),
             powered: AtomicBool::new(true),
-            cutoff: AtomicU32::new(STATS_NO_CUTOFF),
+            cutoff: [const { AtomicU32::new(STATS_NO_CUTOFF) }; 2],
         }
     }
 
@@ -1500,6 +1500,11 @@ pub(crate) struct Firmware {
     sec_event_state_ptr: AtomicU64,
     sec_event_ring_ptr: AtomicU64,
     stats_state_ptr: AtomicU64,
+    /// The secondary firmware's statistics ring state (SKSM), 0 without one.
+    sec_stats_state_ptr: AtomicU64,
+    /// A drain of the statistics rings is under way: the primary's and secondary's event passes
+    /// may run at once, and one drain at a time reads the records.
+    stats_draining: AtomicBool,
     /// The frequency of each performance state the statistics records name, MHz; `None` where
     /// they are not read.
     state_mhz: Option<&'static [u32]>,
@@ -1691,6 +1696,8 @@ impl Firmware {
                 sec_event_state_ptr: AtomicU64::new(0),
                 sec_event_ring_ptr: AtomicU64::new(0),
                 stats_state_ptr: AtomicU64::new(0),
+                sec_stats_state_ptr: AtomicU64::new(0),
+                stats_draining: AtomicBool::new(false),
                 /* Stock reads the state on firmwares that report it, V26A428 (`g17/stats.rs:122-
                  * 129`), from the M5 board's state table (`g17/mod.rs:2738-2742`). */
                 state_mhz: if spec.is_m5_family() {
@@ -2772,8 +2779,17 @@ impl Firmware {
             unsafe { owned.data.priv_cluster.cpu.add(pri_status_a_off + 0x280) } as usize as u64,
             Ordering::Release,
         );
+        /* The secondary's sits at its status A + 0x280 too, 0x240 past its event ring state
+         * (status A + 0x40); stock drains every role's (g17/runtime/events.rs:385-400). */
+        // SAFETY: `sec_event_state` is the secondary's status A + 0x40 in `priv_cluster`.
+        self.sec_stats_state_ptr.store(
+            unsafe { owned.data.sec_event_state.cast::<u8>().add(0x240) } as usize as u64,
+            Ordering::Release,
+        );
         /* A firmware (re)start ends the statistics epoch (stock `observe_statistics_power`). */
-        self.pstate.cutoff.store(STATS_NO_CUTOFF, Ordering::Relaxed);
+        for cutoff in &self.pstate.cutoff {
+            cutoff.store(STATS_NO_CUTOFF, Ordering::Relaxed);
+        }
         self.pstate.powered.store(true, Ordering::Relaxed);
         self.pstate.end_epoch(false);
         self.priv_cpu_ptr.store(
@@ -3099,31 +3115,47 @@ impl Firmware {
             }
         }
 
-        /* Drain the firmware stats ring on every event pass, as stock does
-         * (g16/channel.rs): a count-based skip could leave it full indefinitely. */
-        {
-            let stats_st =
-                self.stats_state_ptr.load(Ordering::Acquire) as usize as *mut FwRingState;
-            if !stats_st.is_null() {
-                shim::flush_inval_range(stats_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
-                // SAFETY: `stats_st` is a valid device-lifetime `FwRingState`.
-                unsafe {
-                    let sc =
-                        u32::from_le(core::ptr::read_volatile(&raw const (*stats_st).consumer));
-                    let sp =
-                        u32::from_le(core::ptr::read_volatile(&raw const (*stats_st).producer));
-                    if sc != sp && sp < STATS_RECORDS {
-                        if self.state_mhz.is_some() && sc < STATS_RECORDS {
-                            self.observe_stats_power();
-                            self.note_stats_records(stats_st.cast::<u8>(), sc, sp);
-                        }
-                        core::ptr::write_volatile(&raw mut (*stats_st).consumer, sp.to_le());
-                        shim::clean_range(
-                            stats_st.cast::<u8>(),
-                            core::mem::size_of::<FwRingState>(),
-                        );
-                    }
+        /* Drain every firmware role's stats ring on every event pass, as stock does
+         * (g17/runtime/events.rs:385-400, g16/channel.rs): a count-based skip could leave one full
+         * indefinitely. */
+        if !self.stats_draining.swap(true, Ordering::Acquire) {
+            for (role, ptr) in self.stats_states().enumerate() {
+                let st = ptr.load(Ordering::Acquire) as usize as *mut FwRingState;
+                if !st.is_null() {
+                    // SAFETY: a published stats ring state is a valid device-lifetime
+                    // `FwRingState`, followed by its ring on SKSM.
+                    unsafe { self.drain_stats_ring(st, role) };
                 }
+            }
+            self.stats_draining.store(false, Ordering::Release);
+        }
+    }
+
+    /// The statistics ring states of the primary and secondary firmware, 0 where there is none.
+    fn stats_states(&self) -> impl Iterator<Item = &AtomicU64> {
+        [&self.stats_state_ptr, &self.sec_stats_state_ptr].into_iter()
+    }
+
+    /// Take every record of the stats ring of firmware role `role`, whose state is `st`, and hand
+    /// it back to firmware.
+    ///
+    /// # Safety
+    ///
+    /// `st` is a valid device-lifetime `FwRingState`; on SKSM its ring follows it
+    /// (`note_stats_records`).
+    unsafe fn drain_stats_ring(&self, st: *mut FwRingState, role: usize) {
+        shim::flush_inval_range(st.cast::<u8>(), core::mem::size_of::<FwRingState>());
+        // SAFETY: the caller's.
+        unsafe {
+            let sc = u32::from_le(core::ptr::read_volatile(&raw const (*st).consumer));
+            let sp = u32::from_le(core::ptr::read_volatile(&raw const (*st).producer));
+            if sc != sp && sp < STATS_RECORDS {
+                if self.state_mhz.is_some() && sc < STATS_RECORDS {
+                    self.observe_stats_power();
+                    self.note_stats_records(st.cast::<u8>(), role, sc, sp);
+                }
+                core::ptr::write_volatile(&raw mut (*st).consumer, sp.to_le());
+                shim::clean_range(st.cast::<u8>(), core::mem::size_of::<FwRingState>());
             }
         }
     }
@@ -3144,14 +3176,17 @@ impl Firmware {
         }
         self.pstate.end_epoch(!powered);
         if powered {
-            let st = self.stats_state_ptr.load(Ordering::Acquire) as usize as *mut FwRingState;
-            if !st.is_null() {
+            for (ptr, cutoff) in self.stats_states().zip(&self.pstate.cutoff) {
+                let st = ptr.load(Ordering::Acquire) as usize as *mut FwRingState;
+                if st.is_null() {
+                    continue;
+                }
                 shim::flush_inval_range(st.cast::<u8>(), core::mem::size_of::<FwRingState>());
                 // SAFETY: `st` is a valid device-lifetime `FwRingState`.
                 let producer =
                     u32::from_le(unsafe { core::ptr::read_volatile(&raw const (*st).producer) });
                 if producer < STATS_RECORDS {
-                    self.pstate.cutoff.store(producer, Ordering::Relaxed);
+                    cutoff.store(producer, Ordering::Relaxed);
                 }
             }
         }
@@ -3163,8 +3198,12 @@ impl Firmware {
     ///
     /// # Safety
     ///
-    /// `state` is the SKSM statistics ring state, `from` and `to` below [`STATS_RECORDS`].
-    unsafe fn note_stats_records(&self, state: *const u8, from: u32, to: u32) {
+    /// `state` is the SKSM statistics ring state of the firmware role `role`, `from` and `to`
+    /// below [`STATS_RECORDS`].
+    unsafe fn note_stats_records(&self, state: *const u8, role: usize, from: u32, to: u32) {
+        let Some(cutoff) = self.pstate.cutoff.get(role) else {
+            return;
+        };
         let max_pstate = self
             .state_mhz
             .map_or(0, |m| m.len().saturating_sub(1) as u32);
@@ -3172,10 +3211,10 @@ impl Firmware {
         let ring = unsafe { state.add(STATS_RING_FROM_STATE) };
         let mut i = from;
         while i != to {
-            if self.pstate.cutoff.load(Ordering::Relaxed) == i {
-                self.pstate.cutoff.store(STATS_NO_CUTOFF, Ordering::Relaxed);
+            if cutoff.load(Ordering::Relaxed) == i {
+                cutoff.store(STATS_NO_CUTOFF, Ordering::Relaxed);
             }
-            if self.pstate.cutoff.load(Ordering::Relaxed) == STATS_NO_CUTOFF
+            if cutoff.load(Ordering::Relaxed) == STATS_NO_CUTOFF
                 && self.pstate.powered.load(Ordering::Acquire)
             {
                 // SAFETY: record `i < STATS_RECORDS` of the ring.
@@ -3193,8 +3232,8 @@ impl Firmware {
             }
             i = (i + 1) % STATS_RECORDS;
         }
-        if self.pstate.cutoff.load(Ordering::Relaxed) == to {
-            self.pstate.cutoff.store(STATS_NO_CUTOFF, Ordering::Relaxed);
+        if cutoff.load(Ordering::Relaxed) == to {
+            cutoff.store(STATS_NO_CUTOFF, Ordering::Relaxed);
         }
     }
 
