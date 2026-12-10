@@ -366,6 +366,8 @@ struct drm_aurora_usc_stage {
  *   vertex work on one cluster anyway.
  * VERTEX_SCRATCH is never taken (EOPNOTSUPP on Classic): the packet carries no vertex
  * helper program to set up the scratch.
+ *
+ * On Classic, a MESH_OUTPUT render never runs on the GPU beside a render of another VM.
  */
 enum drm_aurora_render_flags {
 	DRM_AURORA_RENDER_PROCESS_EMPTY_TILES	= 1U << 0,

@@ -4402,7 +4402,10 @@ impl Queue {
                         if is_compute {
                             Some(self.fw.classic_begin_compute(self.vm.id, wait_ms)?)
                         } else {
-                            Some(self.fw.classic_begin_render(self.vm.id, wait_ms)?)
+                            let mesh = cmd.render.render_flags
+                                & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT
+                                != 0;
+                            Some(self.fw.classic_begin_render(self.vm.id, mesh, wait_ms)?)
                         }
                     } else {
                         None
@@ -5363,7 +5366,13 @@ impl Queue {
                             st.stamp_slot.abort_all(EIO);
                         }
                         drop(rp_guard);
-                        self.fw.classic_note_render(self.vm.id, fence.clone());
+                        self.fw.classic_note_render(
+                            self.vm.id,
+                            fence.clone(),
+                            cmd.render.render_flags
+                                & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT
+                                != 0,
+                        );
                         g.last_was_compute = false;
                         fence
                     } else {

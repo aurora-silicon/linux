@@ -555,12 +555,125 @@ struct SksmRenderGraphPool {
 
 /// Device-wide Classic 27.2 cross-VM engine activity tracker:
 /// atomically prevents cross-VM Compute/Render overlap and shared Compute `uma_slot=1` contention
-/// while preserving full cross-VM Render parallelism across distinct pairs.
-struct ClassicEngineTrack {
+/// while preserving full cross-VM Render parallelism across distinct pairs, except for renders
+/// with mesh shading, which never overlap another VM's render (stock g16/engine.rs:203-213).
+pub(crate) struct ClassicEngineTrack {
     active_comps: KVec<(u32, Fence)>,
+    /// Each VM's newest render, and its newest render with mesh shading.
     active_renders: KVec<(u32, Fence)>,
+    active_mesh: KVec<(u32, Fence)>,
     pub_comps: KVec<u32>,
+    /// The VMs of renders being published, and of those with mesh shading.
     pub_renders: KVec<u32>,
+    pub_mesh: KVec<u32>,
+}
+
+/// Unsignaled fences of `list` from VMs other than `vm_id` go to `to_wait`; signaled ones leave
+/// the list.
+fn other_vms_fences(list: &mut KVec<(u32, Fence)>, vm_id: u32, to_wait: &mut KVec<Fence>) {
+    let mut i = 0usize;
+    while i < list.len() {
+        if shim::fence_is_signaled(list[i].1.raw()) {
+            let _ = list.swap_remove(i);
+        } else {
+            if list[i].0 != vm_id {
+                let _ = to_wait.push(list[i].1.clone(), GFP_KERNEL);
+            }
+            i += 1;
+        }
+    }
+}
+
+/// `fence` becomes `vm_id`'s newest in `list`; signaled fences of other VMs leave it.
+fn note_newest(list: &mut KVec<(u32, Fence)>, vm_id: u32, fence: &Fence) {
+    let mut updated = false;
+    let mut i = 0usize;
+    while i < list.len() {
+        if list[i].0 == vm_id {
+            list[i].1 = fence.clone();
+            updated = true;
+            i += 1;
+        } else if shim::fence_is_signaled(list[i].1.raw()) {
+            let _ = list.swap_remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    if !updated {
+        /* Room was reserved with the publish claim: nothing allocates in the kick gate. */
+        let _ = list.push_within_capacity((vm_id, fence.clone()));
+    }
+}
+
+impl ClassicEngineTrack {
+    pub(crate) fn new() -> Self {
+        Self {
+            active_comps: KVec::new(),
+            active_renders: KVec::new(),
+            active_mesh: KVec::new(),
+            pub_comps: KVec::new(),
+            pub_renders: KVec::new(),
+            pub_mesh: KVec::new(),
+        }
+    }
+
+    /// What a render of `vm_id` (with mesh shading if `mesh`) waits for: other VMs' running
+    /// computes, and their running renders with mesh shading, or any of their renders if this
+    /// one has mesh shading, go to `to_wait`. Returns whether another VM is publishing such work.
+    pub(crate) fn render_blockers(
+        &mut self,
+        vm_id: u32,
+        mesh: bool,
+        to_wait: &mut KVec<Fence>,
+    ) -> bool {
+        other_vms_fences(&mut self.active_comps, vm_id, to_wait);
+        if mesh {
+            other_vms_fences(&mut self.active_renders, vm_id, to_wait);
+        } else {
+            other_vms_fences(&mut self.active_mesh, vm_id, to_wait);
+        }
+        let other = |list: &KVec<u32>| list.iter().any(|&id| id != vm_id);
+        other(&self.pub_comps) || other(&self.pub_mesh) || (mesh && other(&self.pub_renders))
+    }
+
+    /// Claim the publication of a render of `vm_id`: room for its `note_render`, so nothing
+    /// allocates in the kick gate, and its place among the VMs publishing one.
+    pub(crate) fn claim_render(&mut self, vm_id: u32, mesh: bool) -> Result {
+        let pending = self.pub_renders.len() + 1;
+        self.active_renders.reserve(pending, GFP_KERNEL)?;
+        if mesh {
+            let pending = self.pub_mesh.len() + 1;
+            self.active_mesh.reserve(pending, GFP_KERNEL)?;
+            self.pub_mesh.reserve(1, GFP_KERNEL)?;
+        }
+        self.pub_renders.push(vm_id, GFP_KERNEL)?;
+        if mesh {
+            let _ = self.pub_mesh.push_within_capacity(vm_id);
+        }
+        Ok(())
+    }
+
+    /// The claim of `claim_render` ended.
+    pub(crate) fn release_render(&mut self, vm_id: u32, mesh: bool) {
+        remove_vm(&mut self.pub_renders, vm_id);
+        if mesh {
+            remove_vm(&mut self.pub_mesh, vm_id);
+        }
+    }
+
+    /// A render of `vm_id` was published with `fence`, under its claim.
+    pub(crate) fn note_render(&mut self, vm_id: u32, fence: &Fence, mesh: bool) {
+        note_newest(&mut self.active_renders, vm_id, fence);
+        if mesh {
+            note_newest(&mut self.active_mesh, vm_id, fence);
+        }
+    }
+}
+
+fn remove_vm(list: &mut KVec<u32>, vm_id: u32) {
+    if let Some(pos) = list.iter().position(|&id| id == vm_id) {
+        let _ = list.swap_remove(pos);
+    }
 }
 
 /// How long a recovery waits for kicks inside the kick gate: ten times the mailbox TX timeout
@@ -573,18 +686,16 @@ pub(crate) struct ClassicSubmitGuard<'a> {
     fw: &'a Firmware,
     vm_id: u32,
     is_compute: bool,
+    mesh: bool,
 }
 
 impl Drop for ClassicSubmitGuard<'_> {
     fn drop(&mut self) {
         let mut tr = self.fw.classic_engine_track.lock();
-        let list = if self.is_compute {
-            &mut tr.pub_comps
+        if self.is_compute {
+            remove_vm(&mut tr.pub_comps, self.vm_id);
         } else {
-            &mut tr.pub_renders
-        };
-        if let Some(pos) = list.iter().position(|&id| id == self.vm_id) {
-            let _ = list.swap_remove(pos);
+            tr.release_render(self.vm_id, self.mesh);
         }
     }
 }
@@ -1626,12 +1737,7 @@ impl Firmware {
                 }),
                 quarantined_classic_comp <- new_mutex!([const { None }; CLASSIC_COMP_MAX_PIPES]),
                 quarantined_classic_render <- new_mutex!([const { None }; CLASSIC_RENDER_MAX_PAIRS]),
-                classic_engine_track <- new_mutex!(ClassicEngineTrack {
-                    active_comps: KVec::new(),
-                    active_renders: KVec::new(),
-                    pub_comps: KVec::new(),
-                    pub_renders: KVec::new(),
-                }),
+                classic_engine_track <- new_mutex!(ClassicEngineTrack::new()),
                 sksm_comp_graphs <- new_mutex!(IdlePool::new()),
                 killed_sched_pages <- new_mutex!(KilledSchedPages::new()),
                 sksm_render_graphs <- new_mutex!(SksmRenderGraphPool {
@@ -4946,6 +5052,7 @@ impl Firmware {
                         fw: self,
                         vm_id,
                         is_compute: true,
+                        mesh: false,
                     });
                 }
                 peer
@@ -4968,10 +5075,12 @@ impl Firmware {
 
     /// Classic 27.2 cross-VM safety: atomically wait for any active or mid-publish Compute of
     /// another VM and hold a render publish claim until `classic_note_render()` runs. Renders
-    /// of different VMs on distinct pairs still overlap in parallel.
+    /// of different VMs on distinct pairs still overlap in parallel unless either has mesh
+    /// shading (`mesh`), as stock g16/engine.rs:203-213 and 1597-1604 keep them apart.
     pub(crate) fn classic_begin_render(
         &self,
         vm_id: u32,
+        mesh: bool,
         wait_ms: u32,
     ) -> Result<ClassicSubmitGuard<'_>> {
         let mut pub_wait_us = 0u32;
@@ -4983,27 +5092,15 @@ impl Firmware {
             let mut to_wait: KVec<Fence> = KVec::new();
             let peer_pub = {
                 let mut tr = self.classic_engine_track.lock();
-                let mut i = 0usize;
-                while i < tr.active_comps.len() {
-                    if shim::fence_is_signaled(tr.active_comps[i].1.raw()) {
-                        let _ = tr.active_comps.swap_remove(i);
-                    } else {
-                        if tr.active_comps[i].0 != vm_id {
-                            let _ = to_wait.push(tr.active_comps[i].1.clone(), GFP_KERNEL);
-                        }
-                        i += 1;
-                    }
-                }
-                let peer = tr.pub_comps.iter().any(|&id| id != vm_id);
+                let peer = tr.render_blockers(vm_id, mesh, &mut to_wait);
                 if to_wait.is_empty() && !peer {
                     /* Room for this claim's `classic_note_render`, as in `classic_begin_compute`. */
-                    let pending = tr.pub_renders.len() + 1;
-                    tr.active_renders.reserve(pending, GFP_KERNEL)?;
-                    tr.pub_renders.push(vm_id, GFP_KERNEL)?;
+                    tr.claim_render(vm_id, mesh)?;
                     return Ok(ClassicSubmitGuard {
                         fw: self,
                         vm_id,
                         is_compute: false,
+                        mesh,
                     });
                 }
                 peer
@@ -5041,24 +5138,10 @@ impl Firmware {
 
     /// Record a published Classic render of `vm_id`, in the kick gate; reserved by its claim
     /// (`classic_begin_render`) like `classic_note_compute`.
-    pub(crate) fn classic_note_render(&self, vm_id: u32, fence: Fence) {
-        let mut tr = self.classic_engine_track.lock();
-        let mut updated = false;
-        let mut i = 0usize;
-        while i < tr.active_renders.len() {
-            if tr.active_renders[i].0 == vm_id {
-                tr.active_renders[i].1 = fence.clone();
-                updated = true;
-                i += 1;
-            } else if shim::fence_is_signaled(tr.active_renders[i].1.raw()) {
-                let _ = tr.active_renders.swap_remove(i);
-            } else {
-                i += 1;
-            }
-        }
-        if !updated {
-            let _ = tr.active_renders.push_within_capacity((vm_id, fence));
-        }
+    pub(crate) fn classic_note_render(&self, vm_id: u32, fence: Fence, mesh: bool) {
+        self.classic_engine_track
+            .lock()
+            .note_render(vm_id, &fence, mesh);
     }
 
     /// Register a retained SKSM queue of `qid`: its QueueRecord's GPU VA (named by a
@@ -6845,8 +6928,10 @@ impl Firmware {
             let mut tr = self.classic_engine_track.lock();
             tr.active_comps.clear();
             tr.active_renders.clear();
+            tr.active_mesh.clear();
             tr.pub_comps.clear();
             tr.pub_renders.clear();
+            tr.pub_mesh.clear();
         }
         let _ = self.classic_comp_pool.lock().take();
         shim::work_destroy(work);

@@ -1234,6 +1234,45 @@ mod tests {
         assert!(decode(base, huge - 4, &classic).is_ok());
     }
 
+    /// Classic renders of different VMs run side by side unless either has mesh shading, and
+    /// none runs beside another VM's compute (stock g16/engine.rs:203-213 and 1597-1604).
+    #[test]
+    fn test_classic_mesh_renders_exclude_other_vms() {
+        let slot = kernel::sync::Arc::pin_init(
+            fence::StampSlot::new(3, core::ptr::null_mut()),
+            GFP_KERNEL,
+        )
+        .unwrap();
+        let (plain, _) = slot.push(false).unwrap();
+        let (mesh, last) = slot.push(false).unwrap();
+        let mut tr = fw::ClassicEngineTrack::new();
+        let mut wait = KVec::new();
+        tr.claim_render(1, false).unwrap();
+        tr.note_render(1, &plain, false);
+        tr.release_render(1, false);
+        /* Beside VM 1's render, VM 2's render goes on, its mesh render waits. */
+        assert!(!tr.render_blockers(2, false, &mut wait));
+        assert!(wait.is_empty());
+        assert!(!tr.render_blockers(2, true, &mut wait));
+        assert_eq!(wait.len(), 1);
+        /* A VM never waits for itself. */
+        wait.clear();
+        assert!(!tr.render_blockers(1, true, &mut wait));
+        assert!(wait.is_empty());
+        /* A mesh render of VM 1 holds back VM 2's renders too, from its claim until it ends. */
+        tr.claim_render(1, true).unwrap();
+        assert!(tr.render_blockers(2, false, &mut wait));
+        tr.note_render(1, &mesh, true);
+        tr.release_render(1, true);
+        wait.clear();
+        assert!(!tr.render_blockers(2, false, &mut wait));
+        assert_eq!(wait.len(), 1);
+        assert_eq!(slot.retire_hardirq(last, 1), 2);
+        wait.clear();
+        assert!(!tr.render_blockers(2, true, &mut wait));
+        assert!(wait.is_empty());
+    }
+
     /// Each tier takes the render and compute flags stock's does (g16/command.rs:550-592 and
     /// 687-692, g17/command.rs:65-72, 842-849 and 999-1013).
     #[test]
