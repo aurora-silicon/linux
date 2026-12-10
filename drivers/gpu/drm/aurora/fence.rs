@@ -706,6 +706,10 @@ impl StampSlotInner {
 /// SKSM compute commands remembered after retiring without their completion record.
 const LATE_KICKS: usize = 16;
 
+/// How long an event's noted completion keeps the stamps read again (`needs_rescan`): stock's
+/// `RENDER_EVENT_MASK_GRACE_NS`, ten 50 us rescans (g17/runtime/render/observe.rs:10-13).
+const EVENT_NOTED_GRACE_NS: u64 = 500_000;
+
 // SAFETY: `vm_status_ptr` points to a pinned shmem vmap detached under `SpinLockIrq` before drop;
 // `FwTimes` records and `ticks` words stay mapped while their entries can retire; `worker` is
 // cleared under `SpinLockIrq` before its backlog is stopped.
@@ -757,6 +761,9 @@ pub(crate) struct StampSlot {
     /// compute, `render_heavy_run` for renders), read without the lock as stock reads its
     /// channels' and pairs' (`sustained`).
     heavy_run: AtomicU8,
+    /// When an event last named the slot's queue (`note_event`), zero once nothing is pending:
+    /// stock's noted completion (`event_masks`, `event_noted_ns`, g17/runtime/render.rs:1816-1846).
+    noted_ns: AtomicU64,
 }
 
 /// A compute kick's execution time from which it is worth a sibling channel, in command ticks:
@@ -848,7 +855,29 @@ impl StampSlot {
             running_mark: AtomicU64::new(0),
             newest_executed: AtomicU64::new(0),
             heavy_run: AtomicU8::new(0),
+            noted_ns: AtomicU64::new(0),
         })
+    }
+
+    /// An event named the slot's queue at `now`: firmware reported a completion, whose stamp
+    /// may land after the event pass reads it.
+    pub(crate) fn note_event(&self, now: u64) {
+        self.noted_ns.store(now.max(1), Ordering::Relaxed);
+    }
+
+    /// Whether the stamps must be read again at `now` after a retirement at `hw_stamp`, as stock
+    /// reads them every 50 us while one is (`render_needs_rescan`, g17/runtime/render.rs:1852-1880;
+    /// `retirement_polling`, g17/queue/compute.rs:1249-1255): the oldest pending command
+    /// finished and no retirement saw it (`front_finished`), or an event noted a completion while
+    /// commands are pending. A noted completion lapses `EVENT_NOTED_GRACE_NS` after its event,
+    /// as stock clears it (`should_clear_render_event_masks`, g17/runtime/render/observe.rs:10-29),
+    /// so a missed stamp is read for ten rescans and never polled for without end.
+    pub(crate) fn needs_rescan(&self, hw_stamp: u64, now: u64) -> bool {
+        let noted = self.noted_ns.load(Ordering::Relaxed);
+        self.front_finished(hw_stamp)
+            || (noted != 0
+                && now.saturating_sub(noted) < EVENT_NOTED_GRACE_NS
+                && self.in_flight() != 0)
     }
 
     /// A fence of this slot's context that has already ended with `err`.
@@ -1851,7 +1880,14 @@ impl StampSlot {
             }
             if retired != 0 {
                 let now = now_ns();
-                let since = if g.head == g.tail { 0 } else { now };
+                let since = if g.head == g.tail {
+                    /* Nothing pending owes a noted completion: stock clears it once the pair is
+                     * empty (g17/runtime/render/observe.rs:292-303). */
+                    self.noted_ns.store(0, Ordering::Relaxed);
+                    0
+                } else {
+                    now
+                };
                 self.progress_ns.store(since, Ordering::Relaxed);
                 self.newest_retired.fetch_max(newest, Ordering::Relaxed);
                 self.newest_executed.fetch_max(executed, Ordering::Release);

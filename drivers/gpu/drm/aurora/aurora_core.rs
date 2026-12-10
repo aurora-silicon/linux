@@ -6014,6 +6014,51 @@ mod tests {
         assert!(!slot.front_finished(s3));
     }
 
+    /// An event's completion keeps the stamps read again until a retirement sees it, as stock
+    /// notes it (`render_needs_rescan`, g17/runtime/render.rs:1852-1880), on compute and render
+    /// slots alike: an event that comes before its stamp write is retired by the rescan; no
+    /// rescan is armed once the front command retired; a completion that never lands lapses
+    /// after stock's grace (g17/runtime/render/observe.rs:10-29).
+    #[test]
+    fn test_stamp_rescan_noted_event() {
+        let queued = [0u64; 4];
+        for (times, compute) in [
+            (fence::FwTimes::M5Compute([0; 2]), true),
+            (fence::FwTimes::M5Render(queued.as_ptr()), false),
+        ] {
+            let slot = ok!(kernel::sync::Arc::pin_init(
+                fence::StampSlot::new_with_base(40, 0, core::ptr::null_mut()),
+                GFP_KERNEL,
+            ));
+            let push = || {
+                let mut prep = ok!(slot.prepare(compute));
+                ok!(slot.push_full(&mut prep, None, times)).1
+            };
+            let t = 1_000_000;
+            /* The event comes before its stamp write: nothing retires, the rescan is armed. */
+            let s1 = push();
+            slot.note_event(t);
+            assert_eq!(slot.retire_hardirq(s1 - 1, 1), 0);
+            assert!(slot.needs_rescan(s1 - 1, t));
+            assert!(slot.needs_rescan(s1 - 1, t + 50_000));
+            /* The stamp lands: the rescan retires the command and is not armed again. */
+            assert!(slot.needs_rescan(s1, t + 100_000));
+            assert_eq!(slot.retire_hardirq(s1, 1), 1);
+            assert!(!slot.needs_rescan(s1, t + 100_000));
+            /* The event pass retired the front command: no rescan. */
+            let s2 = push();
+            slot.note_event(t + 200_000);
+            assert_eq!(slot.retire_hardirq(s2, 1), 1);
+            assert!(!slot.needs_rescan(s2, t + 200_000));
+            /* A stamp that never lands is read again for the grace only. */
+            let s3 = push();
+            slot.note_event(t + 300_000);
+            assert!(slot.needs_rescan(s2, t + 750_000));
+            assert!(!slot.needs_rescan(s2, t + 800_000));
+            assert_eq!(slot.retire_hardirq(s3, 1), 1);
+        }
+    }
+
     #[test]
     fn test_fw_wait_timeline_leaves() {
         use kernel::dma_fence::{FenceChain, RawDmaFence};

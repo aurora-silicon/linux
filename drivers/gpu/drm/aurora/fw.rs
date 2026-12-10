@@ -4804,8 +4804,8 @@ impl Firmware {
 
     /// Retire `ev`'s slot up to its stamp cell. Runs under `slots`, so `unregister_slot` (and
     /// `finish_slot`) is a barrier: once it returns, no IRQ uses the slot or its stamp cell.
-    /// True when firmware finished the slot's oldest pending command but this retirement did not
-    /// see it (`StampSlot::front_finished`, with the stamp cell read again).
+    /// True when the stamps must be read again (`StampSlot::needs_rescan`, with the stamp cell
+    /// read again): the event's completion may land after this retirement.
     fn retire_qid_hardirq(&self, ev: u32, gpu_ts: u64) -> bool {
         if ev >= MAX_QIDS {
             return false;
@@ -4816,13 +4816,15 @@ impl Firmware {
             // SAFETY: a registered `user_stamp_cpu` is the pipe's or graph's live stamp cell; it
             // outlives the registration.
             let hw_stamp = unsafe { Self::read_user_stamp(stamp) };
+            let now_ns = crate::fence::now_ns();
+            ent.slot.note_event(now_ns);
             ent.slot.retire_hardirq(hw_stamp, gpu_ts);
             if self.spec.is_classic() {
                 return false;
             }
             // SAFETY: as above.
             let now = unsafe { Self::read_user_stamp(stamp) };
-            ent.slot.front_finished(now)
+            ent.slot.needs_rescan(now, now_ns)
         });
         let drained =
             self.spec.is_classic() && !slots.iter().flatten().any(|e| e.slot.in_flight() > 0);
@@ -4845,13 +4847,11 @@ impl Firmware {
     }
 
     /// The stamp rescan (`stamp_rescan_cb`), in hard-IRQ context: retire every SKSM slot whose
-    /// oldest pending command firmware finished, up to its stamp cell. A completion can lag the
-    /// event that reports it, and no other event comes for it: stock reads the stamps again every
-    /// 50 us while a finished command is not retired (`queue_poll`, g17/mod.rs:2119-2150). A
-    /// compute queue polls while its front command's stamp covers it on M5, or its completion
-    /// record is in on G17P (`retirement_polling` and `front_finished`,
-    /// g17/queue/compute.rs:1249-1255, 1340-1360); a render pair while a noted completion is not
-    /// observed (`render_needs_rescan`, g17/runtime/render.rs:1842-1867). True while one still
+    /// stamps must be read again (`StampSlot::needs_rescan`), up to its stamp cell. A completion
+    /// can lag the event that reports it, and no other event comes for it: stock reads the stamps
+    /// again every 50 us while a finished command is not retired (`queue_poll`,
+    /// g17/mod.rs:2119-2150), or while a noted completion is not observed on a pair with work in
+    /// flight (`render_needs_rescan`, g17/runtime/render.rs:1852-1880). True while one still
     /// lags, to read them again.
     fn rescan_stamps(&self) -> bool {
         if !self.is_healthy() {
@@ -4861,6 +4861,7 @@ impl Firmware {
         /* No stamp event here: the walk only, without the whole-ring read. */
         self.fold_compute_records(&[0; 4]);
         let gpu_ts = shim::timer_counter();
+        let now_ns = crate::fence::now_ns();
         let slots = self.slots.lock();
         let mut lagging = false;
         let mut retired = 0;
@@ -4868,13 +4869,13 @@ impl Firmware {
             let stamp = ent.user_stamp_cpu as *mut u8;
             // SAFETY: as in `retire_qid_hardirq`, under `slots`.
             let hw_stamp = unsafe { Self::read_user_stamp(stamp) };
-            if !ent.slot.front_finished(hw_stamp) {
+            if !ent.slot.needs_rescan(hw_stamp, now_ns) {
                 continue;
             }
             retired += ent.slot.retire_hardirq(hw_stamp, gpu_ts);
             // SAFETY: as above.
             let now = unsafe { Self::read_user_stamp(stamp) };
-            lagging |= ent.slot.front_finished(now);
+            lagging |= ent.slot.needs_rescan(now, now_ns);
         }
         drop(slots);
         if retired != 0 {
