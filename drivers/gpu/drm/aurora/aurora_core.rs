@@ -2160,15 +2160,27 @@ mod tests {
                 FwTimes::G17pRender(g17p.as_ptr()),
             )
             .unwrap();
-        let (_, s4) = slot
+        let (_, _) = slot
             .push_full(
                 &mut slot.prepare(false).unwrap(),
                 None,
                 FwTimes::M5Render(unset.as_ptr()),
             )
             .unwrap();
-        assert_eq!(slot.retire_hardirq(s4, 1), 4);
+        /* Ends a quarter second after the M5 pass's fragment stage, which it overlaps. */
+        let frag_end = 6000 + 3 * freq;
+        let tail: [u64; 2] = [frag_end - freq / 2, frag_end + freq / 4];
+        let (_, s5) = slot
+            .push_full(
+                &mut slot.prepare(false).unwrap(),
+                None,
+                FwTimes::G17pRender(tail.as_ptr()),
+            )
+            .unwrap();
+        assert_eq!(slot.retire_hardirq(s5, 1), 5);
 
+        /* One queue's overlapping stages count once (stock `Lane`): the G17P pass inside the
+         * M5 fragment stage adds nothing, the last one only its part after it. */
         assert_eq!(usage.ns(ENGINE_COMPUTE), 1_000_000_000);
         assert_eq!(usage.ns(ENGINE_TILING), ns(freq / 2));
         assert_eq!(usage.ns(ENGINE_RENDER), 3_000_000_000 + ns(freq / 4));

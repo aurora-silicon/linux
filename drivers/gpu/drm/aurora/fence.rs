@@ -127,7 +127,8 @@ pub(crate) const ENGINE_RENDER: usize = 1;
 pub(crate) const ENGINE_COMPUTE: usize = 2;
 
 /// A DRM file's busy time per engine in ns, charged at retirement from the firmware ticks of
-/// each command that completed (stock usage.rs `Client::add`).
+/// each command that completed (stock usage.rs `Client::add`), as each queue's union of them
+/// (`charge`).
 pub(crate) struct EngineTime {
     ns: [core::sync::atomic::AtomicU64; 3],
 }
@@ -153,16 +154,46 @@ impl EngineTime {
         self.ns[engine].fetch_add(ns, core::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Charge a retired command's `ticks` (`FwTimes::read`).
-    fn charge(&self, is_compute: bool, t: &[u64; 4]) {
+    /// Charge a retired command's `ticks` (`FwTimes::read`) for the queue whose marks are
+    /// `covered`. Firmware runs several commands of a queue at once, and the sum of their
+    /// overlapping stages exceeds the time the engine was busy (three seconds of compute per
+    /// second at depth 4). A queue's stages retire in the order they started, so, as stock's
+    /// per-queue `Lane` does (usage.rs:144-173), each engine is charged only the part of a stage
+    /// after the latest end charged so far. Queues of one file still add up, one union each.
+    fn charge(&self, is_compute: bool, t: &[u64; 4], covered: &mut [u64; 3]) {
         if is_compute {
-            self.add(ENGINE_COMPUTE, t[0], t[1]);
+            self.add_union(ENGINE_COMPUTE, t[0], t[1], covered);
         } else {
-            self.add(ENGINE_TILING, t[0], t[1]);
-            self.add(ENGINE_RENDER, t[2], t[3]);
+            self.add_union(ENGINE_TILING, t[0], t[1], covered);
+            self.add_union(ENGINE_RENDER, t[2], t[3], covered);
         }
     }
+
+    /// Charge the part of `start..end` after `covered[engine]`, which moves to `end`. A mark
+    /// more than `DISCONTINUITY_S` past `start` means the ticks jumped: the mark restarts at
+    /// the stage instead of holding back every later charge (stock `union_mark`).
+    fn add_union(&self, engine: usize, start: u64, end: u64, covered: &mut [u64; 3]) {
+        if start == 0 || end <= start {
+            return;
+        }
+        let mark = &mut covered[engine];
+        let limit = shim::timer_freq().saturating_mul(DISCONTINUITY_S);
+        let from = if mark.saturating_sub(start) > limit {
+            start
+        } else {
+            start.max(*mark)
+        };
+        if from >= end {
+            return;
+        }
+        *mark = end;
+        self.add(engine, from, end);
+    }
 }
+
+/// Seconds a queue's busy-time mark may lie past a stage's start before the ticks are taken to
+/// have jumped (stock usage.rs `DISCONTINUITY_S`).
+const DISCONTINUITY_S: u64 = 60;
 
 pub(crate) const STAMP_RING_SIZE: usize = 64;
 const STAMP_RING_MASK: usize = STAMP_RING_SIZE - 1;
@@ -231,6 +262,8 @@ struct StampSlotInner {
     usage: Option<Arc<EngineTime>>,
     /// The newest entry that ended failed and that no later entry has retired after yet.
     failed_unsettled: u64,
+    /// Per engine, the latest stage end charged to `usage` (`EngineTime::charge`).
+    covered: [u64; 3],
 }
 
 // SAFETY: `vm_status_ptr` points to a pinned shmem vmap detached under `SpinLockIrq` before drop;
@@ -286,6 +319,7 @@ impl StampSlot {
                 vm_status_ptr,
                 usage: None,
                 failed_unsettled: 0,
+                covered: [0; 3],
             }),
             settled_unfinished: AtomicU64::new(0),
         })
@@ -552,8 +586,10 @@ impl StampSlot {
                 } else {
                     None
                 };
-                if let (Some(t), Some(usage)) = (ticks.as_ref(), g.usage.as_ref()) {
-                    usage.charge(g.ring[idx].is_compute, t);
+                let is_compute = g.ring[idx].is_compute;
+                let inner = &mut *g;
+                if let (Some(t), Some(usage)) = (ticks.as_ref(), inner.usage.as_ref()) {
+                    usage.charge(is_compute, t, &mut inner.covered);
                 }
                 if let Some(ts_list) = g.ring[idx].timestamps.take() {
                     if failed.is_none() {
