@@ -358,11 +358,24 @@ struct drm_aurora_usc_stage {
 	__u64 rsrc_spec;
 };
 
+/*
+ * Render flags each tier takes; any other is refused with EINVAL:
+ * - PROCESS_EMPTY_TILES, DBIAS_IS_INT, FEW_PRIMITIVES and MESH_OUTPUT: every tier;
+ * - SHADER_WRITES and WHOLE_ATTACHMENTS: HAL300;
+ * - NO_VERTEX_CLUSTERING: Classic GPUs of generation 15 (M3 Pro), whose renders run
+ *   vertex work on one cluster anyway.
+ * VERTEX_SCRATCH is never taken (EOPNOTSUPP on Classic): the packet carries no vertex
+ * helper program to set up the scratch.
+ */
 enum drm_aurora_render_flags {
 	DRM_AURORA_RENDER_PROCESS_EMPTY_TILES	= 1U << 0,
 	DRM_AURORA_RENDER_DBIAS_IS_INT		= 1U << 1,
 	DRM_AURORA_RENDER_FEW_PRIMITIVES	= 1U << 2,
 	DRM_AURORA_RENDER_SHADER_WRITES		= 1U << 3,
+	DRM_AURORA_RENDER_VERTEX_SCRATCH	= 1U << 4, /* A vertex-stage shader spills */
+	DRM_AURORA_RENDER_NO_VERTEX_CLUSTERING	= 1U << 5,
+	DRM_AURORA_RENDER_WHOLE_ATTACHMENTS	= 1U << 6, /* The render area is whole attachments */
+	DRM_AURORA_RENDER_MESH_OUTPUT		= 1U << 7, /* The render contains mesh shading */
 };
 
 /**
@@ -425,9 +438,15 @@ struct drm_aurora_pkt_render {
 	__u32 pad_sampler;
 };
 
+/*
+ * Compute flags each tier takes; any other is refused with EINVAL: USES_MATRIX and
+ * VISIBLE_COMPLETION on HAL300, AS_BUILD on Classic and HAL200. The driver puts no time
+ * limit on a command, so an acceleration-structure build runs as long as it needs.
+ */
 enum drm_aurora_compute_flags {
 	DRM_AURORA_COMPUTE_USES_MATRIX		= 1U << 0,
 	DRM_AURORA_COMPUTE_VISIBLE_COMPLETION	= 1U << 1,
+	DRM_AURORA_COMPUTE_AS_BUILD		= 1U << 2, /* Acceleration-structure build work */
 };
 
 /**

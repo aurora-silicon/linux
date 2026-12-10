@@ -1234,6 +1234,95 @@ mod tests {
         assert!(decode(base, huge - 4, &classic).is_ok());
     }
 
+    /// Each tier takes the render and compute flags stock's does (g16/command.rs:550-592 and
+    /// 687-692, g17/command.rs:65-72, 842-849 and 999-1013).
+    #[test]
+    fn test_packet_flags_match_stock() {
+        use uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_AS_BUILD as AS_BUILD;
+        use uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_USES_MATRIX as MATRIX;
+        use uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_VISIBLE_COMPLETION as VISIBLE;
+        use uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT as MESH;
+        use uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_NO_VERTEX_CLUSTERING as NO_CLUSTER;
+        use uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_SHADER_WRITES as WRITES;
+        use uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_VERTEX_SCRATCH as SCRATCH;
+        use uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS as WHOLE;
+        const COMMON: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_PROCESS_EMPTY_TILES
+            | uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_DBIAS_IS_INT
+            | uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_FEW_PRIMITIVES
+            | MESH;
+        let hsz = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
+        let rsz = core::mem::size_of::<uapi::drm_aurora_pkt_render>();
+        let csz = core::mem::size_of::<uapi::drm_aurora_pkt_compute>();
+        let render = |flags: u32, lim: &ring::RenderLimits| {
+            let mut buf = [0u8; 512];
+            let hdr = uapi::drm_aurora_pkt_hdr {
+                type_: uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16,
+                flags: 0,
+                size_bytes: (hsz + rsz) as u32,
+            };
+            let r = uapi::drm_aurora_pkt_render {
+                render_flags: flags,
+                width_px: 64,
+                height_px: 64,
+                layers: 1,
+                samples: 1,
+                sample_size_bytes: 8,
+                utile_width_px: 32,
+                utile_height_px: 32,
+                vdm_ctrl_stream_base: 0x10_1000_0000,
+                isp_scissor_base: 0x10_1000_1000,
+                ..Default::default()
+            };
+            let off = put_pod(&mut buf, 0, &hdr);
+            put_pod(&mut buf, off, &r);
+            ring::decode_packet(&buf[..hsz + rsz], lim, None).map(|_| ())
+        };
+        let compute = |flags: u32, lim: &ring::RenderLimits| {
+            let mut buf = [0u8; 128];
+            let hdr = uapi::drm_aurora_pkt_hdr {
+                type_: uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16,
+                flags: 0,
+                size_bytes: (hsz + csz) as u32,
+            };
+            let c = uapi::drm_aurora_pkt_compute {
+                cdm_ctrl_stream_base: 0x10_0000_4000,
+                cdm_ctrl_stream_end: 0x10_0000_8000,
+                compute_flags: flags,
+                ..Default::default()
+            };
+            let off = put_pod(&mut buf, 0, &hdr);
+            put_pod(&mut buf, off, &c);
+            ring::decode_packet(&buf[..hsz + csz], lim, None).map(|_| ())
+        };
+        /* (chip, render flags taken, compute flags taken) */
+        let tiers = [
+            (0x6030, COMMON | NO_CLUSTER, AS_BUILD),
+            (0x8132, COMMON, AS_BUILD),
+            (0x8140, COMMON, AS_BUILD),
+            (0x6050, COMMON | WRITES | WHOLE, MATRIX | VISIBLE),
+        ];
+        for (id, takes, comp_takes) in tiers {
+            let spec = chip::lookup_by_id(id).unwrap();
+            let lim = ring::RenderLimits::of(spec);
+            assert!(render(takes, &lim).is_ok());
+            for bit in 0..32 {
+                let f = 1u32 << bit;
+                if takes & f != 0 {
+                    assert!(render(f, &lim).is_ok());
+                } else if f == SCRATCH && spec.is_classic() {
+                    assert_eq!(render(f, &lim).err(), Some(EOPNOTSUPP));
+                } else {
+                    assert_eq!(render(f, &lim).err(), Some(EINVAL));
+                }
+                if comp_takes & f != 0 {
+                    assert!(compute(f, &lim).is_ok());
+                } else {
+                    assert_eq!(compute(f, &lim).err(), Some(EINVAL));
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_uat_sparse_single_page_and_permissions() {
         let mut pt = uat::PgTable::new(core::ptr::null_mut()).unwrap();

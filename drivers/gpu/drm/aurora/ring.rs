@@ -16,12 +16,25 @@ use crate::resources::{ComputePlan, ComputePolicy, ComputeStorage};
 pub(crate) const MAX_PKT_BYTES: u32 = uapi::DRM_AURORA_MAX_PKT_BYTES;
 pub(crate) const MAX_SAMPLER_COUNT: u32 = 0x10000;
 
-const VALID_RENDER_FLAGS: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_PROCESS_EMPTY_TILES
-    | uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_DBIAS_IS_INT
-    | uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_FEW_PRIMITIVES
-    | uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_SHADER_WRITES;
+const PROCESS_EMPTY_TILES: u32 =
+    uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_PROCESS_EMPTY_TILES;
+const DBIAS_IS_INT: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_DBIAS_IS_INT;
+const FEW_PRIMITIVES: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_FEW_PRIMITIVES;
+const SHADER_WRITES: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_SHADER_WRITES;
+const VERTEX_SCRATCH: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_VERTEX_SCRATCH;
+const NO_VERTEX_CLUSTERING: u32 =
+    uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_NO_VERTEX_CLUSTERING;
+const WHOLE_ATTACHMENTS: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS;
+const MESH_OUTPUT: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT;
+/// Render flags every tier takes (stock g16/command.rs:573-592, g17/command.rs:65-72).
+const RENDER_FLAGS: u32 = PROCESS_EMPTY_TILES | DBIAS_IS_INT | FEW_PRIMITIVES | MESH_OUTPUT;
+/// Render flags only the HAL300 command set takes (stock g17/command.rs:69, 842-849).
+const M5_RENDER_FLAGS: u32 = SHADER_WRITES | WHOLE_ATTACHMENTS;
 
-const VALID_COMPUTE_FLAGS: u32 = uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_USES_MATRIX
+const AS_BUILD: u32 = uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_AS_BUILD;
+/// Compute flags of the HAL300 command set, which has no AS-build flag (stock
+/// g17/command.rs:999-1013).
+const M5_COMPUTE_FLAGS: u32 = uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_USES_MATRIX
     | uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_VISIBLE_COMPLETION;
 
 const HDR_SIZE: usize = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
@@ -56,17 +69,38 @@ pub(crate) struct RenderLimits {
     /// 8 samples per pixel (M5).
     pub(crate) samples8: bool,
     /// Classic: the ISP scissor base is 4-byte aligned, `ppp_ctrl`, `zls_ctrl` and
-    /// `isp_zls_pixels` carry only the bits stock passes, and a compute stream spans at most
-    /// 2 GiB.
+    /// `isp_zls_pixels` carry only the bits stock passes, a compute stream spans at most
+    /// 2 GiB, and a render with vertex scratch is refused with EOPNOTSUPP.
     pub(crate) classic: bool,
+    /// The render flags the tier takes.
+    pub(crate) render_flags: u32,
+    /// The compute flags the tier takes.
+    pub(crate) compute_flags: u32,
 }
 
 impl RenderLimits {
+    /// The limits of `spec`'s tier, as stock's: Classic g16/command.rs:550-592 and 687-692
+    /// (no vertex clustering flag from generation 16, AS builds from generation 15, which every
+    /// Classic GPU here is), HAL200 and HAL300 g17/command.rs:842-849 and 999-1013.
     pub(crate) fn of(spec: &crate::chip::ChipSpec) -> Self {
+        let (render_flags, compute_flags) = if spec.is_classic() {
+            let clustering = if spec.gpu_gen < 16 {
+                NO_VERTEX_CLUSTERING
+            } else {
+                0
+            };
+            (RENDER_FLAGS | clustering, AS_BUILD)
+        } else if spec.is_m5_family() {
+            (RENDER_FLAGS | M5_RENDER_FLAGS, M5_COMPUTE_FLAGS)
+        } else {
+            (RENDER_FLAGS, AS_BUILD)
+        };
         Self {
             max_tile_buffer: spec.max_tile_buffer_bytes,
             samples8: spec.is_m5_family(),
             classic: spec.is_classic(),
+            render_flags,
+            compute_flags,
         }
     }
 
@@ -132,6 +166,8 @@ impl RenderLimits {
         max_tile_buffer: 65536,
         samples8: true,
         classic: false,
+        render_flags: RENDER_FLAGS | M5_RENDER_FLAGS,
+        compute_flags: M5_COMPUTE_FLAGS,
     };
 }
 
@@ -260,12 +296,17 @@ pub(crate) fn decode_packet(
             const MAX_FB_DIM: u32 = 16384;
             const MAX_FB_LAYERS: u16 = 2048;
             let r: uapi::drm_aurora_pkt_render = read_pod(pkt, off).ok_or(EINVAL)?;
+            /* Nothing sets up vertex scratch: Classic refuses it as unsupported, as stock
+             * g16/command.rs:550-559 refuses helper programs. */
+            if r.render_flags & VERTEX_SCRATCH != 0 && limits.classic {
+                return Err(EOPNOTSUPP);
+            }
             if r.width_px == 0
                 || r.height_px == 0
                 || r.width_px > MAX_FB_DIM
                 || r.height_px > MAX_FB_DIM
                 || r.layers > MAX_FB_LAYERS
-                || (r.render_flags & !VALID_RENDER_FLAGS) != 0
+                || (r.render_flags & !limits.render_flags) != 0
                 || r.sampler_count > MAX_SAMPLER_COUNT
                 || r.pad_sampler != 0
                 || r.bg.pad != 0
@@ -281,7 +322,7 @@ pub(crate) fn decode_packet(
         }
         uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE => {
             let c: uapi::drm_aurora_pkt_compute = read_pod(pkt, off).ok_or(EINVAL)?;
-            if (c.compute_flags & !VALID_COMPUTE_FLAGS) != 0
+            if (c.compute_flags & !limits.compute_flags) != 0
                 || c.pad != 0
                 || c.pad1 != 0
                 || c.sampler_count > MAX_SAMPLER_COUNT
