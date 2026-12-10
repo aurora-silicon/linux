@@ -649,13 +649,32 @@ impl StampSlot {
         }
     }
 
-    /// Record a GPU fault or device loss in the RO VM status page, in any context.
+    /// Record a GPU fault or device loss in the RO VM status page, in any context: its status,
+    /// and the errno of the VM's first failure (DRM_AURORA_FEAT_VM_STATUS_ERROR), which stays,
+    /// as stock keeps a VM's first error (g17/status.rs:155-165). Both are stored before the
+    /// caller ends any fence of the failed job.
     pub(crate) fn note_fault_hardirq(&self, vm_status: u32) {
+        let errno = if vm_status == uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_LOST {
+            ENODEV.to_errno()
+        } else {
+            EIO.to_errno()
+        };
+        self.note_fault_errno_hardirq(vm_status, errno);
+    }
+
+    /// As `note_fault_hardirq`, with the failure's own `errno`: stock records the error a VM
+    /// failed with (`fail_vm`, g17/runtime/backend.rs:701-702), ETIMEDOUT for a timeout.
+    pub(crate) fn note_fault_errno_hardirq(&self, vm_status: u32, errno: i32) {
         let g = self.inner.lock();
         let ptr = g.vm_status_ptr;
         if !ptr.is_null() {
-            // SAFETY: `vm_status_ptr` is valid while attached under `SpinLockIrq`, held here.
-            unsafe { core::ptr::write_volatile(&raw mut (*ptr).status, vm_status) };
+            // SAFETY: `vm_status_ptr` is valid while attached under `SpinLockIrq`, held here; its
+            // `error` is an aligned 32-bit word that other slots of the VM also update atomically.
+            unsafe {
+                let _ = core::sync::atomic::AtomicI32::from_ptr(&raw mut (*ptr).error)
+                    .compare_exchange(0, errno, Ordering::Release, Ordering::Relaxed);
+                core::ptr::write_volatile(&raw mut (*ptr).status, vm_status);
+            }
         }
         drop(g);
     }

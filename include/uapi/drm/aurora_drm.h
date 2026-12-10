@@ -79,6 +79,11 @@ enum drm_aurora_cap_flags {
  * store multisample depth and stencil compressed: zls_ctrl's compression bits
  * with depth_comp_base and stencil_comp_base, in 2x and 4x passes of one layer
  * as in layered ones. Partial renders keep the compression.
+ *
+ * DRM_AURORA_FEAT_VM_STATUS_ERROR: drm_aurora_vm_status_page.error holds the
+ * VM's first failure as a negative errno, stored before any fence of the
+ * failed job signals, so after a successful fence wait a load of it replaces
+ * a status check (the word stock keeps with DRM_ASAHI_FEATURE_VM_STATUS_MIRROR).
  */
 enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_COMPUTE_RESOURCES		= 1ULL << 0,
@@ -86,6 +91,7 @@ enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_RENDER_RESOURCES		= 1ULL << 2,
 	DRM_AURORA_FEAT_COMPUTE_NO_QUERY_ACCESS		= 1ULL << 3,
 	DRM_AURORA_FEAT_MSAA_ZLS_COMPRESSION		= 1ULL << 4,
+	DRM_AURORA_FEAT_VM_STATUS_ERROR			= 1ULL << 5,
 };
 
 enum drm_aurora_sched_tier {
@@ -167,7 +173,10 @@ enum drm_aurora_vm_status_code {
  */
 struct drm_aurora_vm_status_page {
 	__u32 status;			/* enum drm_aurora_vm_status_code */
-	__u32 pad;
+	/* With DRM_AURORA_FEAT_VM_STATUS_ERROR: 0 while status is OK, then the
+	 * negative errno of the VM's first failure (-EIO for a fault, -ENODEV for
+	 * a lost device), which stays. Zero without the bit. */
+	__s32 error;
 };
 
 struct drm_aurora_vm_create {

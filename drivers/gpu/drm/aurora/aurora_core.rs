@@ -1350,18 +1350,35 @@ mod tests {
         )
         .unwrap();
 
+        assert_eq!(vm_st.error, 0);
         slot.note_fault_hardirq(uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT);
         assert_eq!(
             vm_st.status,
             uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT
         );
-
-        /* After detach_pages(), subsequent hard-IRQ fault notifications must not touch pages */
-        slot.detach_pages();
+        assert_eq!(vm_st.error, EIO.to_errno());
+        /* The first failure's errno stays (DRM_AURORA_FEAT_VM_STATUS_ERROR). */
         slot.note_fault_hardirq(uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_LOST);
         assert_eq!(
             vm_st.status,
-            uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT
+            uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_LOST
+        );
+        assert_eq!(vm_st.error, EIO.to_errno());
+        let mut lost: uapi::drm_aurora_vm_status_page = Default::default();
+        let lost_slot = kernel::sync::Arc::pin_init(
+            fence::StampSlot::new(8, core::ptr::from_mut(&mut lost)),
+            GFP_KERNEL,
+        )
+        .unwrap();
+        lost_slot.note_fault_hardirq(uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_LOST);
+        assert_eq!(lost.error, ENODEV.to_errno());
+
+        /* After detach_pages(), subsequent hard-IRQ fault notifications must not touch pages */
+        slot.detach_pages();
+        slot.note_fault_hardirq(uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT);
+        assert_eq!(
+            vm_st.status,
+            uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_LOST
         );
     }
 

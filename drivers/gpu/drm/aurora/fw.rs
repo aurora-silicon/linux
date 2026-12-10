@@ -7749,8 +7749,9 @@ impl Firmware {
                 continue;
             }
             if !marked {
-                o.slot.note_fault_hardirq(
+                o.slot.note_fault_errno_hardirq(
                     kernel::uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT,
+                    ETIMEDOUT.to_errno(),
                 );
                 marked = true;
             }
