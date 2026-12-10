@@ -614,32 +614,179 @@ pub(crate) const fn m5_uses_27_2_layout(abi: FwAbiId) -> bool {
     matches!(abi, FwAbiId::V27_2 | FwAbiId::V27_3)
 }
 
-/// Shared-bundle offset shift for objects packed after the power policy on M5
-/// (0x126b0 -> 0x12728, +0x80 at 0x40 alignment).
-#[inline]
-pub(crate) const fn m5_shared_post_policy_delta(abi: FwAbiId) -> usize {
-    if m5_uses_27_2_layout(abi) {
-        0x80
-    } else {
-        0
+/// A firmware build's InitData allocation sizes, in the order of its table (stock
+/// `ABI_ALLOCATION_SIZES_*` and `ALLOC_*`, g17/fw/m5/initdata.rs:1157-1225): HW data, the
+/// 0xc18-, 0x1048- and 0xe10-byte blocks, the power policy, the 0x68-, 0x800- and 0x88-byte
+/// blocks, a work ring, a main config, a control ring, a ring state, status B, the status config,
+/// status A, the log state, the 0x4800-, 0x28800-, 0x79800- and 0x9000-byte rings, the secondary
+/// root's extra, the policy state, region C and the AON PTD.
+type AllocationSizes = [usize; 24];
+
+/// 25G76, whose sizes the G17P build keeps (stock `ABI_ALLOCATION_SIZES_25G76`,
+/// g17/fw/m5/initdata.rs:1157-1160).
+#[rustfmt::skip]
+const ALLOCATION_SIZES_HAL200: AllocationSizes = [
+    0x2708, 0x0c18, 0x1048, 0x0e10, 0x6a30, 0x0068, 0x0800, 0x0088, 0x1800, 0x04c0, 0x4000, 0x0030,
+    0xe440, 0x06a8, 0x0020, 0x01b0, 0x4800, 0x28800, 0x79800, 0x9000, 0x0060, 0x0008, 0x0e78, 0x00e4,
+];
+
+/// The M5 Pro's 26A428 build (stock `ABI_ALLOCATION_SIZES_26A428_M5`, :1940-1943).
+#[rustfmt::skip]
+const ALLOCATION_SIZES_M5: AllocationSizes = [
+    0x2850, 0x0c18, 0x1048, 0x0e10, 0x126b0, 0x0068, 0x0800, 0x0088, 0x1800, 0x04c0, 0x4000, 0x0030,
+    0xe730, 0x0780, 0x0020, 0x01b0, 0x4800, 0x28800, 0x79800, 0x9000, 0x00a8, 0x0008, 0x1ca0, 0x00e4,
+];
+
+/// The M5 Pro's 26B123 build and later: a larger policy and status config (stock
+/// `ABI_ALLOCATION_SIZES_26B123_M5`, :1950-1954).
+#[rustfmt::skip]
+const ALLOCATION_SIZES_M5_27_2: AllocationSizes = [
+    0x2850, 0x0c18, 0x1048, 0x0e10, 0x12728, 0x0068, 0x0800, 0x0088, 0x1800, 0x04c0, 0x4000, 0x0030,
+    0xe730, 0x0790, 0x0020, 0x01b0, 0x4800, 0x28800, 0x79800, 0x9000, 0x00a8, 0x0008, 0x1ca0, 0x00e4,
+];
+
+/// The data master of each work channel, whose ring and ring state the channel names (stock
+/// `WORK_CHANNEL_DM_INDEX`, :1356).
+const WORK_CHANNEL_DM_INDEX: [usize; 12] = [3, 7, 11, 2, 6, 10, 1, 5, 9, 0, 4, 8];
+
+/// Where a build packs its InitData objects in the shared cluster (the bundle) and the private
+/// cluster (stock `SharedClusterLayout` and `PrivateClusterLayout`, :1249-1380).
+pub(crate) struct SksmLayout {
+    /// The five blocks the primary main config names at +0x254: 0xc18, 0x1048, 0xe10, 0x68 and
+    /// 0x800 bytes.
+    pub(crate) views: [usize; 5],
+    pub(crate) policy: usize,
+    /// The 0x88-byte block both main configs repeat at +0x8 and +0x10.
+    pub(crate) repeated: usize,
+    /// Each work channel's ring in the bundle and ring state in the private cluster.
+    pub(crate) work_rings: [usize; 12],
+    pub(crate) work_states: [usize; 12],
+    pub(crate) main_config: [usize; 2],
+    /// Each role's control ring state.
+    pub(crate) control_state: [usize; 2],
+    pub(crate) status_b: usize,
+    pub(crate) status_config: usize,
+    pub(crate) status_a: [usize; 2],
+    /// The secondary root's extra (+0xc0) and the policy state.
+    pub(crate) secondary_extra: usize,
+    pub(crate) policy_state: usize,
+}
+
+/// Each object follows the previous one at the next 64-byte boundary (stock
+/// `packed_allocation_offsets`, :1229-1237).
+const fn packed_offsets<const N: usize>(sizes: [usize; N]) -> [usize; N] {
+    let mut out = [0; N];
+    let mut i = 1;
+    while i < N {
+        out[i] = (out[i - 1] + sizes[i - 1] + 0x3f) & !0x3f;
+        i += 1;
+    }
+    out
+}
+
+/// The clusters of the build whose sizes are `t` (stock `shared_cluster_layout`,
+/// `private_cluster_layout` and `work_ring_offsets`, :1239-1360).
+const fn sksm_layout(t: &AllocationSizes) -> SksmLayout {
+    /* Shared: the blocks, an empty BRN table, the 0x88 block, twelve work rings, then each role's
+     * main config and control ring. */
+    let mut shared = [0; 25];
+    let mut i = 0;
+    while i < 7 {
+        shared[i] = t[i];
+        i += 1;
+    }
+    shared[8] = t[7];
+    let mut ring = 0;
+    while ring < 12 {
+        shared[9 + ring] = t[8];
+        ring += 1;
+    }
+    shared[21] = t[9];
+    shared[22] = t[10];
+    shared[23] = t[9];
+    shared[24] = t[10];
+    let s = packed_offsets(shared);
+    /* Private: thirteen ring states (twelve work, the primary control), status B, the status
+     * config, each role's set of ten, the secondary control state, its extra, the policy state. */
+    let mut private = [0; 38];
+    let mut state = 0;
+    while state < 13 {
+        private[state] = t[11];
+        state += 1;
+    }
+    private[13] = t[12];
+    private[14] = t[13];
+    let role_set = [
+        t[14], t[11], t[15], t[11], t[11], t[16], t[17], t[18], t[19], t[16],
+    ];
+    let mut entry = 0;
+    while entry < 10 {
+        private[15 + entry] = role_set[entry];
+        private[25 + entry] = role_set[entry];
+        entry += 1;
+    }
+    private[35] = t[11];
+    private[36] = t[20];
+    private[37] = t[21];
+    let p = packed_offsets(private);
+    let mut work_rings = [0; 12];
+    let mut work_states = [0; 12];
+    let mut channel = 0;
+    while channel < 12 {
+        work_rings[channel] = s[9 + WORK_CHANNEL_DM_INDEX[channel]];
+        work_states[channel] = p[WORK_CHANNEL_DM_INDEX[channel]];
+        channel += 1;
+    }
+    SksmLayout {
+        views: [s[1], s[2], s[3], s[5], s[6]],
+        policy: s[4],
+        repeated: s[8],
+        work_rings,
+        work_states,
+        main_config: [s[21], s[23]],
+        control_state: [p[12], p[35]],
+        status_b: p[13],
+        status_config: p[14],
+        status_a: [p[15], p[25]],
+        secondary_extra: p[36],
+        policy_state: p[37],
     }
 }
 
-/// Private-cluster offset shift for objects packed after status_config on M5
-/// (0x780 -> 0x790, +0x40 at 0x40 alignment).
-#[inline]
-pub(crate) const fn m5_priv_post_status_cfg_delta(abi: FwAbiId) -> usize {
-    if m5_uses_27_2_layout(abi) {
-        0x40
-    } else {
-        0
-    }
-}
+const LAYOUT_HAL200: SksmLayout = sksm_layout(&ALLOCATION_SIZES_HAL200);
+const LAYOUT_M5: SksmLayout = sksm_layout(&ALLOCATION_SIZES_M5);
+const LAYOUT_M5_27_2: SksmLayout = sksm_layout(&ALLOCATION_SIZES_M5_27_2);
 
-/// Primary StatusA offset inside `priv_cluster` for M5 HAL300.
-#[inline]
-pub(crate) const fn m5_pri_status_a_off(abi: FwAbiId) -> usize {
-    0x00f200 + m5_priv_post_status_cfg_delta(abi)
+/* The offsets these builds were first written with. */
+const _: () = {
+    let (h, m, n) = (LAYOUT_HAL200, LAYOUT_M5, LAYOUT_M5_27_2);
+    assert!(h.main_config[0] == 0x1e5c0 && h.main_config[1] == 0x22a80 && h.repeated == 0xc500);
+    assert!(h.policy == 0x5240 && h.views[0] == 0x2740 && h.views[4] == 0xbd00);
+    assert!(h.work_rings[0] == 0x10dc0 && h.work_rings[9] == 0xc5c0 && h.work_states[0] == 0xc0);
+    assert!(h.status_config == 0xe780 && h.status_a[0] == 0xee40 && h.status_a[1] == 0xc3100);
+    assert!(h.control_state[1] == 0x1773c0 && h.secondary_extra == 0x177400);
+    assert!(h.policy_state == 0x177480 && h.status_b == 0x340 && h.control_state[0] == 0x300);
+    assert!(m.main_config[0] == 0x2a380 && m.main_config[1] == 0x2e840 && m.repeated == 0x182c0);
+    assert!(m.policy == 0x5380 && m.views[3] == 0x17a40 && m.views[4] == 0x17ac0);
+    assert!(m.work_rings[0] == 0x1cb80 && m.work_rings[9] == 0x18380);
+    assert!(m.status_config == 0xea80 && m.status_a[0] == 0xf200 && m.status_a[1] == 0xc34c0);
+    assert!(m.control_state[1] == 0x177780 && m.secondary_extra == 0x1777c0);
+    assert!(m.policy_state == 0x177880);
+    /* 26B123: everything after the policy moves by 0x80, after the status config by 0x40. */
+    assert!(n.main_config[0] == 0x2a400 && n.views[3] == 0x17ac0 && n.work_rings[9] == 0x18400);
+    assert!(n.status_a[0] == 0xf240 && n.secondary_extra == 0x177800);
+    assert!(n.policy_state == 0x1778c0 && n.views[2] == 0x4540);
+};
+
+/// The layout of the InitData the booted SKSM firmware reads.
+pub(crate) fn sksm_layout_of(spec: &ChipSpec, abi: FwAbiId) -> &'static SksmLayout {
+    if !spec.is_m5_family() {
+        &LAYOUT_HAL200
+    } else if m5_uses_27_2_layout(abi) {
+        &LAYOUT_M5_27_2
+    } else {
+        &LAYOUT_M5
+    }
 }
 
 /// Submission-history ring offsets inside M5 `status_config`
@@ -1303,58 +1450,18 @@ pub(crate) fn populate_sksm_bundle(
     let is_m5 = spec.is_m5_family();
     let abi_id = out.profile.abi_id;
     let m5_27_2 = is_m5 && m5_uses_27_2_layout(abi_id);
-    let sh_delta = if is_m5 {
-        m5_shared_post_policy_delta(abi_id)
-    } else {
-        0
-    };
-    let pr_delta = if is_m5 {
-        m5_priv_post_status_cfg_delta(abi_id)
-    } else {
-        0
-    };
+    let layout = sksm_layout_of(spec, abi_id);
     let bva = out.bundle.gpu_va;
     let pva = out.priv_cluster.gpu_va;
-    let pri_mc_off: usize = if is_m5 { 0x2a380 + sh_delta } else { 0x1e5c0 };
-    let sec_mc_off: usize = if is_m5 { 0x2e840 + sh_delta } else { 0x22a80 };
-    let rep_off: usize = if is_m5 { 0x182c0 + sh_delta } else { 0x0c500 };
-    let policy_off: usize = if is_m5 { 0x05380 } else { 0x05240 };
-    let pri_status_a_off: usize = if is_m5 {
-        m5_pri_status_a_off(abi_id)
-    } else {
-        0x00ee40
-    };
-    let sec_status_a_off: usize = if is_m5 { 0x0c34c0 + pr_delta } else { 0x0c3100 };
-    let sec_ctrl_off: usize = if is_m5 {
-        0x177780 + pr_delta
-    } else {
-        0x1770c0 + 0x300
-    };
-    let sec_cfg_off: usize = if is_m5 {
-        0x1777c0 + pr_delta
-    } else {
-        0x1770c0 + 0x340
-    };
-    let sec_aux_status_off: usize = if is_m5 {
-        0x177880 + pr_delta
-    } else {
-        0x1770c0 + 0x3c0
-    };
-    let pwr_state_off: usize = if is_m5 { 0x00ea80 } else { 0x00e780 };
-
-    const M5_WORK_OFFS: [usize; 12] = [
-        0x1cb80, 0x22b80, 0x28b80, 0x1b380, 0x21380, 0x27380, 0x19b80, 0x1fb80, 0x25b80, 0x18380,
-        0x1e380, 0x24380,
-    ];
-    const HAL200_WORK_OFFS: [usize; 12] = [
-        0x10dc0, 0x16dc0, 0x1cdc0, 0x0f5c0, 0x155c0, 0x1b5c0, 0x0ddc0, 0x13dc0, 0x19dc0, 0x0c5c0,
-        0x125c0, 0x185c0,
-    ];
-    const GRID_OFFS: [usize; 12] = [
-        0x0c0, 0x1c0, 0x2c0, 0x080, 0x180, 0x280, 0x040, 0x140, 0x240, 0x000, 0x100, 0x200,
-    ];
-    const M5_VIEWS: [u64; 5] = [0x2880, 0x34c0, 0x4540, 0x17a40, 0x17ac0];
-    const HAL200_VIEWS: [u64; 5] = [0x2740, 0x3380, 0x4400, 0xbc80, 0xbd00];
+    let [pri_mc_off, sec_mc_off] = layout.main_config;
+    let rep_off = layout.repeated;
+    let policy_off = layout.policy;
+    let [pri_status_a_off, sec_status_a_off] = layout.status_a;
+    let [pri_ctrl_off, sec_ctrl_off] = layout.control_state;
+    let sec_cfg_off = layout.secondary_extra;
+    let sec_aux_status_off = layout.policy_state;
+    let status_b_off = layout.status_b;
+    let pwr_state_off = layout.status_config;
 
     /* Initialize PbDescriptorTable & PagePoolDescriptorTable + low aliases */
     if !out.pb_desc.cpu.is_null() && !out.page_pool_desc.cpu.is_null() {
@@ -1457,13 +1564,6 @@ pub(crate) fn populate_sksm_bundle(
         );
     }
 
-    let work_offs = if is_m5 {
-        &M5_WORK_OFFS
-    } else {
-        &HAL200_WORK_OFFS
-    };
-    let views = if is_m5 { &M5_VIEWS } else { &HAL200_VIEWS };
-
     /* Primary MainConfig */
     put_u64(bundle, pri_mc_off, bva);
     put_u64(bundle, pri_mc_off + 0x008, bva + rep_off as u64);
@@ -1478,8 +1578,8 @@ pub(crate) fn populate_sksm_bundle(
     };
 
     for ch in 0..12 {
-        let st_va = pva + GRID_OFFS[ch] as u64;
-        let ring_off = work_offs[ch] + sh_delta;
+        let st_va = pva + layout.work_states[ch] as u64;
+        let ring_off = layout.work_rings[ch];
         put_ch(
             bundle,
             pri_mc_off,
@@ -1488,7 +1588,7 @@ pub(crate) fn populate_sksm_bundle(
         );
         // SAFETY: offsets are inside `priv_cluster` and `bundle` allocations.
         unsafe {
-            out.work_states[ch] = out.priv_cluster.cpu.add(GRID_OFFS[ch]).cast();
+            out.work_states[ch] = out.priv_cluster.cpu.add(layout.work_states[ch]).cast();
             out.work_rings[ch] = out.bundle.cpu.add(ring_off).cast();
         }
     }
@@ -1497,9 +1597,9 @@ pub(crate) fn populate_sksm_bundle(
         pri_mc_off,
         12,
         [
-            pva + 0x300,
-            pva + 0x310,
-            pva + 0x320,
+            pva + pri_ctrl_off as u64,
+            pva + pri_ctrl_off as u64 + 0x10,
+            pva + pri_ctrl_off as u64 + 0x20,
             bva + (pri_mc_off + 0x4c0) as u64,
         ],
     );
@@ -1518,9 +1618,8 @@ pub(crate) fn populate_sksm_bundle(
     );
     put_ch(bundle, pri_mc_off, 15, [psa + 0x2d2c0, 0, 0, 0]);
 
-    for (i, &v) in views.iter().enumerate() {
-        let off = if i >= 3 { v + sh_delta as u64 } else { v };
-        put_u64(bundle, pri_mc_off + 0x254 + i * 8, bva + off);
+    for (i, &off) in layout.views.iter().enumerate() {
+        put_u64(bundle, pri_mc_off + 0x254 + i * 8, bva + off as u64);
     }
     put_u64(
         bundle,
@@ -1584,25 +1683,25 @@ pub(crate) fn populate_sksm_bundle(
         },
     );
     put_u32(bundle, sec_mc_off + 0x4c0, abi::DEVCTL_SKSM_OPEN_SEC);
-    put_u32(priv_buf, 0x300 + 0x20, 1);
+    put_u32(priv_buf, pri_ctrl_off + 0x20, 1);
     put_u32(priv_buf, sec_ctrl_off + 0x20, 1);
     out.pri_devctl_prod = 1;
 
     /* StatusA ready flags & PrimaryStatusB + PowerState/StatusConfig + SecondaryConfig */
     put_u32(priv_buf, pri_status_a_off + 0x04, 1);
     put_u32(priv_buf, sec_status_a_off + 0x04, 1);
-    put_u32(priv_buf, 0x340 + 0x04, 1);
+    put_u32(priv_buf, status_b_off + 0x04, 1);
     if is_m5 {
-        let status_b_va = pva + 0x340;
-        let cfg_rel = pwr_state_off - 0x340; /* 0xe740 */
+        let status_b_va = pva + status_b_off as u64;
+        let cfg_rel = pwr_state_off - status_b_off; /* 0xe740 */
         let link_off = if m5_27_2 { 0x784 } else { 0x774 };
-        put_u64(priv_buf, 0x340 + 0x4ac0, out.fwctl.gpu_va);
-        put_u64(priv_buf, 0x340 + 0x4ac8, out.fwctl.gpu_va + 0x40);
-        put_u32(priv_buf, 0x340 + 0xe714, 1);
-        put_u32(priv_buf, 0x340 + 0xe71c, 0);
+        put_u64(priv_buf, status_b_off + 0x4ac0, out.fwctl.gpu_va);
+        put_u64(priv_buf, status_b_off + 0x4ac8, out.fwctl.gpu_va + 0x40);
+        put_u32(priv_buf, status_b_off + 0xe714, 1);
+        put_u32(priv_buf, status_b_off + 0xe71c, 0);
         put_u64(
             priv_buf,
-            0x340 + 0xe720,
+            status_b_off + 0xe720,
             status_b_va + (cfg_rel + link_off) as u64,
         );
         for &(off, val) in M5_STATUS_CONFIG_WORDS {
@@ -1622,9 +1721,9 @@ pub(crate) fn populate_sksm_bundle(
             put_u32(priv_buf, sec_cfg_off + 0x10, 2);
         }
     } else {
-        put_u64(priv_buf, 0x340 + 0x48e0, out.fwctl.gpu_va);
-        put_u64(priv_buf, 0x340 + 0x48e8, out.fwctl.gpu_va + 0x40);
-        put_u32(priv_buf, 0x340 + 0xe434, 1);
+        put_u64(priv_buf, status_b_off + 0x48e0, out.fwctl.gpu_va);
+        put_u64(priv_buf, status_b_off + 0x48e8, out.fwctl.gpu_va + 0x40);
+        put_u32(priv_buf, status_b_off + 0xe434, 1);
         fill_words(
             &mut priv_buf[pwr_state_off..pwr_state_off + 0x6c0],
             G17P_POWER_STATE,
@@ -1639,7 +1738,7 @@ pub(crate) fn populate_sksm_bundle(
 
     // SAFETY: offsets are inside `priv_cluster` and `bundle` allocations.
     unsafe {
-        out.pri_ctrl_state = out.priv_cluster.cpu.add(0x300).cast();
+        out.pri_ctrl_state = out.priv_cluster.cpu.add(pri_ctrl_off).cast();
         out.sec_ctrl_state = out.priv_cluster.cpu.add(sec_ctrl_off).cast();
         out.pri_devctl_ring = out.bundle.cpu.add(pri_mc_off + 0x4c0).cast();
         out.sec_devctl_ring = out.bundle.cpu.add(sec_mc_off + 0x4c0).cast();
@@ -1659,7 +1758,7 @@ pub(crate) fn populate_sksm_bundle(
         bva + pri_mc_off as u64,
         out.policy.gpu_va,
         psa,
-        pva + 0x340,
+        pva + status_b_off as u64,
         0,
         0,
         0,

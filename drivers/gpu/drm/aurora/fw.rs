@@ -2745,8 +2745,10 @@ impl Firmware {
         self.sksm_policy_cpu
             .store(policy.cpu as usize as u64, Ordering::Release);
         if self.spec.is_m5_family() {
-            // SAFETY: `priv_cluster` is `0x180000` bytes; M5 `status_config` starts at `0x00ea80`.
-            let sc_ptr = unsafe { priv_cluster.cpu.add(0x00ea80) };
+            let status_config =
+                initdata::sksm_layout_of(self.spec, self.profile.abi_id).status_config;
+            // SAFETY: the status config lies in the `0x180000`-byte `priv_cluster`.
+            let sc_ptr = unsafe { priv_cluster.cpu.add(status_config) };
             self.m5_status_cfg_cpu
                 .store(sc_ptr as usize as u64, Ordering::Release);
         }
@@ -3407,11 +3409,7 @@ impl Firmware {
         );
         self.sec_event_ring_ptr
             .store(owned.data.sec_event_ring as usize as u64, Ordering::Release);
-        let pri_status_a_off: usize = if self.spec.is_m5_family() {
-            initdata::m5_pri_status_a_off(self.profile.abi_id)
-        } else {
-            0x00ee40
-        };
+        let pri_status_a_off = initdata::sksm_layout_of(self.spec, self.profile.abi_id).status_a[0];
         // SAFETY: `priv_cluster` is 0x180000 bytes; SKSM stats state sits at `pri_status_a_off + 0x280`.
         self.stats_state_ptr.store(
             unsafe { owned.data.priv_cluster.cpu.add(pri_status_a_off + 0x280) } as usize as u64,
