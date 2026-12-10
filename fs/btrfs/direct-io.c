@@ -2,6 +2,7 @@
 
 #include <linux/fsverity.h>
 #include <linux/iomap.h>
+#include <linux/moduleparam.h>
 #include "ctree.h"
 #include "delalloc-space.h"
 #include "direct-io.h"
@@ -12,6 +13,9 @@
 #include "volumes.h"
 #include "bio.h"
 #include "ordered-data.h"
+
+static unsigned int test_pipeline_dev;
+module_param_named(test_pipeline_dev, test_pipeline_dev, uint, 0600);
 
 struct btrfs_dio_data {
 	loff_t old_isize;
@@ -867,7 +871,16 @@ static const struct iomap_ops btrfs_dio_iomap_ops = {
 	.iomap_next             = btrfs_dio_iomap_next,
 };
 
+static bool btrfs_can_pipeline_write(const struct iomap_iter *iter)
+{
+	const struct btrfs_dio_data *data = iter->private;
+
+	return new_encode_dev(iter->iomap.bdev->bd_dev) == READ_ONCE(test_pipeline_dev) &&
+	       data->ordered && test_bit(BTRFS_ORDERED_REGULAR, &data->ordered->flags);
+}
+
 static const struct iomap_dio_ops btrfs_dio_ops = {
+	.can_pipeline_write	= btrfs_can_pipeline_write,
 	.submit_io		= btrfs_dio_submit_io,
 	.bio_set		= &btrfs_dio_bioset,
 };
@@ -905,13 +918,23 @@ static struct iomap_dio *btrfs_dio_write(struct kiocb *iocb, struct iov_iter *it
 {
 	struct btrfs_dio_data data = { 0 };
 	unsigned int dio_flags = IOMAP_DIO_PARTIAL | IOMAP_DIO_FSBLOCK_ALIGNED;
+	struct inode *inode = file_inode(iocb->ki_filp);
 
-	if (need_stable_write(BTRFS_I(file_inode(iocb->ki_filp)))) {
+	if (need_stable_write(BTRFS_I(inode))) {
 		/* For now no support for BOUNCE and NOWAIT direct write. */
 		if (iocb->ki_flags & IOCB_NOWAIT)
 			return ERR_PTR(-EAGAIN);
 
 		dio_flags |= IOMAP_DIO_BOUNCE;
+		/* Limit this lab trial to a blocking, checksummed overwrite. */
+		if (READ_ONCE(test_pipeline_dev) && is_sync_kiocb(iocb) &&
+		    !(iocb->ki_flags & (IOCB_ATOMIC | IOCB_DSYNC | IOCB_SYNC |
+					IOCB_HIPRI | IOCB_APPEND)) &&
+		    !(BTRFS_I(inode)->flags & BTRFS_INODE_NODATASUM) &&
+		    iov_iter_count(iter) == SZ_1M &&
+		    IS_ALIGNED(iocb->ki_pos, SZ_1M) &&
+		    i_size_read(inode) - iocb->ki_pos >= (loff_t)SZ_1M)
+			dio_flags |= IOMAP_DIO_PIPELINE_BOUNCE;
 	}
 
 	return __iomap_dio_rw(iocb, iter, &btrfs_dio_iomap_ops, &btrfs_dio_ops,
