@@ -2142,9 +2142,9 @@ static void pmp_floor_raise(struct pmp_floor *f, u64 now)
 	f->raised_at = now;
 	f->raise_reason = f->reason;
 	if (__ratelimit(&f->rs))
-		dev_info(f->dev, "memory floor raise (%s%s cpu=%u%% sum=%u%% gpu=%u%%) word %#llx DVFS-STATE before %#llx\n",
-			 f->reason & 1 ? "cpu" : "", f->reason & 2 ? "gpu" : "",
-			 f->cpu_pct, f->cpu_sum, f->gpu_pct, f->word, f->resp[0]);
+		dev_dbg(f->dev, "memory floor raise (%s%s cpu=%u%% sum=%u%% gpu=%u%%) word %#llx DVFS-STATE before %#llx\n",
+			f->reason & 1 ? "cpu" : "", f->reason & 2 ? "gpu" : "",
+			f->cpu_pct, f->cpu_sum, f->gpu_pct, f->word, f->resp[0]);
 }
 
 /* Publish the explicit valid floor 0 if anything above it was written. */
@@ -2165,10 +2165,10 @@ static void pmp_floor_release(struct pmp_floor *f, u64 now, const char *why)
 	pmp_floor_write(f, PMP_FLOOR_VALID);
 	pmp_floor_expect(f, false, now);
 	if (was && __ratelimit(&f->rs))
-		dev_info(f->dev, "memory floor release (%s) after %llu ms held, valid floor 0 published\n",
-			 why, div_u64(now - f->raised_at, NSEC_PER_MSEC));
+		dev_dbg(f->dev, "memory floor release (%s) after %llu ms held, valid floor 0 published\n",
+			why, div_u64(now - f->raised_at, NSEC_PER_MSEC));
 	else if (!was)
-		dev_info(f->dev, "memory floor release (%s), valid floor 0 published\n", why);
+		dev_dbg(f->dev, "memory floor release (%s), valid floor 0 published\n", why);
 }
 
 /* Serialize report admission and wakeups with sleep, disable and fault. */
@@ -2212,9 +2212,9 @@ static void pmp_floor_check(struct pmp_floor *f, u64 now)
 			f->raise_ok++;
 			f->last_confirm_us = div_u64(now - f->confirm_since, NSEC_PER_USEC);
 			if (__ratelimit(&f->rs))
-				dev_info(f->dev, "memory floor %#llx confirmed in %llu us: DVFS-STATE %#llx/%#llx/%#llx/%#llx\n",
-					 f->target, f->last_confirm_us,
-					 f->resp[0], f->resp[1], f->resp[2], f->resp[3]);
+				dev_dbg(f->dev, "memory floor %#llx confirmed in %llu us: DVFS-STATE %#llx/%#llx/%#llx/%#llx\n",
+					f->target, f->last_confirm_us,
+					f->resp[0], f->resp[1], f->resp[2], f->resp[3]);
 		} else if (timeout) {
 			f->confirm_raise = false;
 			f->raise_unconfirmed++;
@@ -2229,9 +2229,9 @@ static void pmp_floor_check(struct pmp_floor *f, u64 now)
 		f->drop_ok++;
 		f->last_confirm_us = div_u64(now - f->confirm_since, NSEC_PER_USEC);
 		if (__ratelimit(&f->rs))
-			dev_info(f->dev, "memory floor release confirmed in %llu us: DVFS-STATE %#llx/%#llx/%#llx/%#llx\n",
-				 f->last_confirm_us, f->resp[0], f->resp[1],
-				 f->resp[2], f->resp[3]);
+			dev_dbg(f->dev, "memory floor release confirmed in %llu us: DVFS-STATE %#llx/%#llx/%#llx/%#llx\n",
+				f->last_confirm_us, f->resp[0], f->resp[1],
+				f->resp[2], f->resp[3]);
 	} else if (pmp_floor_drop_timeout(now, f->confirm_since, 0, false,
 					  PMP_FLOOR_CONFIRM_MS)) {
 		f->confirm_drop = false;
