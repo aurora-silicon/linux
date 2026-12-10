@@ -1939,6 +1939,7 @@
 
 &dcp {
 	apple,sleep-host-stop;
+	apple,fw27-vrr-live;
 	apple,display-power = <&dcp_power>;
 	apple,camera-indicator-surface = <3>;
 	clocks = <&clk_disp0>;
