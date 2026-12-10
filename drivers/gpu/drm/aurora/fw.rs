@@ -425,6 +425,9 @@ struct ChannelAck {
 #[derive(Copy, Clone, Default)]
 struct ChannelAckEntry {
     ack: ChannelAck,
+    /// The QID the channel error named: its queue stays out of reuse until firmware consumed
+    /// the ack (`channel_ack_pending`).
+    qid: u32,
     cursor: Option<u32>,
     /// A post was refused and logged; later refusals of this ack are not logged again.
     refused: bool,
@@ -841,6 +844,8 @@ extern "C" fn channel_ack_work_cb(ctx: *mut c_void) {
     // SAFETY: `ctx` is `&Firmware`, and `Firmware`'s drop cancels and frees this work first.
     let fw = unsafe { &*(ctx.cast::<Firmware>()) };
     fw.post_channel_error_acks();
+    /* A quarantined graph may have been waiting for an ack firmware has now consumed. */
+    fw.reclaim_quarantined_sksm();
 }
 
 extern "C" fn sksm_idle_shrink_work_cb(ctx: *mut c_void) {
@@ -2712,6 +2717,7 @@ impl Firmware {
                 let h = q.head;
                 q.ring[h] = ChannelAckEntry {
                     ack,
+                    qid,
                     cursor: None,
                     refused: false,
                 };
@@ -2852,6 +2858,29 @@ impl Firmware {
         }
     }
 
+    /// Whether a channel-error ack naming one of `qids` is queued that firmware has not consumed
+    /// (`posted_only`: that has not even been posted). Stock keeps such a queue or pair out of
+    /// reuse, and releases nothing of it, until firmware consumed the ack (g17/event.rs:89-97,
+    /// grow.rs:180-205): the ack names its QueueRecord.
+    pub(crate) fn channel_ack_pending(&self, qids: &[u32], posted_only: bool) -> bool {
+        let q = self.channel_acks.lock();
+        if qids
+            .iter()
+            .any(|&qid| q.overflow.get(qid as usize).is_some_and(|&o| o != 0))
+        {
+            return true;
+        }
+        let mut i = q.tail;
+        while i != q.head {
+            let e = &q.ring[i];
+            if qids.contains(&e.qid) && (!posted_only || e.cursor.is_none()) {
+                return true;
+            }
+            i = (i + 1) % q.ring.len();
+        }
+        false
+    }
+
     /// Move acks waiting in `overflow` into the ring while it has room. One whose queue is no
     /// longer bound is let go, as stock acknowledges nothing for an unbound queue.
     fn refill_channel_acks(&self, q: &mut ChannelAcks) {
@@ -2875,6 +2904,7 @@ impl Firmware {
                     queue_va,
                     stamp: o as u32,
                 },
+                qid: qid as u32,
                 cursor: None,
                 refused: false,
             };
@@ -5157,9 +5187,14 @@ impl Firmware {
     pub(crate) fn reclaim_quarantined_sksm(&self) {
         let cur_rgen = self.reset_generation();
         /* Dropping a graph can drop the last reference to its pinned VM: never under the lock. */
+        /* A graph whose QID has a channel-error ack firmware has not consumed stays: the ack
+         * names its QueueRecord (`channel_ack_pending`). */
         reclaim_ready(
             &self.quarantined_sksm_comp,
-            |g| g.can_reclaim(cur_rgen, |c| self.was_cookie_killed(c)),
+            |g| {
+                g.can_reclaim(cur_rgen, |c| self.was_cookie_killed(c))
+                    && !self.channel_ack_pending(&[g.qid], false)
+            },
             |mut g| {
                 let qid = g.qid;
                 self.finish_slot(qid);
@@ -5170,7 +5205,10 @@ impl Firmware {
         );
         reclaim_ready(
             &self.quarantined_sksm_render,
-            |g| g.can_reclaim(cur_rgen, |c| self.was_cookie_killed(c)),
+            |g| {
+                g.can_reclaim(cur_rgen, |c| self.was_cookie_killed(c))
+                    && !self.channel_ack_pending(&g.qids(), false)
+            },
             |mut g| {
                 let slot_id = g.slot_id;
                 self.finish_slot(g.fs_qid);

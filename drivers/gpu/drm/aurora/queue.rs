@@ -2252,6 +2252,11 @@ impl SksmRenderGraph {
             || cur_rgen > self.quarantine_rgen
     }
 
+    /// The pair's QIDs: tiling, fragment.
+    pub(crate) fn qids(&self) -> [u32; 2] {
+        [self.ta_qid, self.fs_qid]
+    }
+
     /// Return every page this graph maps into a client VM to its freshly created state: zero
     /// the data pages, kick rings and descriptors, and rewrite the render pool page tables and
     /// the PB graph, which the previous owner could write. Fails without changing ownership
@@ -6027,7 +6032,12 @@ impl PinnedDrop for Queue {
                 }
                 self.vm.release_sksm_wns_of(&self.stamp_slot);
                 sc.stamp_base = self.stamp_slot.current_stamp();
-                if self.fw.is_healthy() && drained {
+                /* Released directly only once a channel-error ack of the queue is on the ring
+                 * ahead of the release, which firmware then consumes first; otherwise the
+                 * quarantine holds the graph until firmware consumed the ack. */
+                self.fw.post_channel_error_acks();
+                let ack_unposted = self.fw.channel_ack_pending(&[self.qid], true);
+                if self.fw.is_healthy() && drained && !ack_unposted {
                     if sc.submitted > 0 {
                         let sched_ok = self
                             .fw
@@ -6136,7 +6146,10 @@ impl PinnedDrop for Queue {
                 self.vm.release_sksm_wns_of(&self.render_stamp_slot);
                 sr.stamp_base = self.render_stamp_slot.current_stamp();
                 let slot_id = sr.slot_id;
-                if self.fw.is_healthy() && drained {
+                /* As for compute: an unposted ack keeps the pair in the quarantine. */
+                self.fw.post_channel_error_acks();
+                let ack_unposted = self.fw.channel_ack_pending(&sr.qids(), true);
+                if self.fw.is_healthy() && drained && !ack_unposted {
                     if sr.submitted > 0 {
                         let sched_ok = self
                             .fw
