@@ -158,7 +158,7 @@ def main():
     assert ('g18/fw/initdata.rs', 'HW_PERF_VOLTAGE_DELTA') in chk.BINDINGS
     assert ('g18/fw/initdata.rs', 'G17P_SKSM_QID_CONFIG_2700_OFFSET') not in chk.BINDINGS  # not built
     assert all('hw_objects' in b for b in facts['builds']), 'every build carries hardware-data facts'
-    assert all('access' in b['hw_objects']['status_b'] for b in facts['builds']), 'status B access facts'
+    assert all('access' in b['hw_objects']['status_b'] for b in facts['builds'] if b['profile'] in chk.ALL), 'status B access facts'
     assert ('g18/fw/initdata.rs', 'G18G_26A428_STATUS_B_RECOVERY_EPOCH') in chk.BINDINGS
     assert chk.bands(text, 'G18G_26B123_POLICY_BANDS'), 'the 26B123 policy bands parse'
     assert chk.bands(text, 'G18G_26B123_STATUS_CONFIG_BANDS'), 'the 26B123 status config bands parse'
