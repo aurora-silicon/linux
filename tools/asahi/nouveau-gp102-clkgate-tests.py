@@ -41,7 +41,7 @@ MUTATIONS = {
     ),
     "dedup-engine": (
         "\t\tif (seen & BIT(info->engine))\n\t\t\tcontinue;\n",
-        "\t\t/* mutated: no dedup */\n",
+        "\t\tif (0 && (seen & BIT(info->engine)))\n\t\t\tcontinue;\n",
     ),
 }
 
@@ -57,7 +57,7 @@ HARNESS_HEAD = r"""
 typedef uint8_t u8;
 typedef uint32_t u32;
 
-#define BIT(n) (1U << (n))
+#define BIT(n) (((unsigned int)(n) < 32U) ? (1U << ((unsigned int)(n) & 31U)) : 0U)
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define NVKM_ENGINE_GR 1
 #define NVKM_ENGINE_CE 2
