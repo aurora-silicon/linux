@@ -7253,8 +7253,14 @@ impl Queue {
                     /* A Classic render holds its pair's lock (`lock_classic_render`) from here
                      * to the post, so nothing below may take it again. A stopped GPU needs no
                      * abort here: `fail_stop` ended every registered slot's fences with EIO,
-                     * the pair's FS slot included. */
-                    let _kick_guard = self.fw.enter_kick_gate()?;
+                     * the pair's FS slot included. A KICK never waits for a firmware recovery:
+                     * it keeps the command, and the rest of the KICK, for the backlog worker,
+                     * which waits for the recovery to end, as stock's engine publishes a queued
+                     * job once it has. */
+                    let Some(_kick_guard) = self.fw.kick_gate(ring_prod.is_some())? else {
+                        blocked = Some((ci, tmp_cons, None));
+                        return Err(EAGAIN);
+                    };
                     if !self.fw.is_healthy() {
                         return Err(EIO);
                     }

@@ -4748,6 +4748,21 @@ mod tests {
         assert!(gate(None, false).is_none());
     }
 
+    /// A KICK never waits for a firmware recovery at the kick gate: it keeps the command for the
+    /// backlog worker, which waits for the recovery to end (up to 12 s, as before) and
+    /// publishes, as stock's submit queues the job and its engine, frozen for the recovery,
+    /// publishes it after (g16/engine.rs:1151-1179, 1229-1231; g16/recovery.rs:578, 688).
+    #[test]
+    fn test_kick_gate_never_waits_in_a_kick() {
+        use fw::{kick_gate_step as step, KickGateStep};
+        /* No recovery: enter, from a KICK or elsewhere. */
+        assert_eq!(step(false, true), KickGateStep::Enter);
+        assert_eq!(step(false, false), KickGateStep::Enter);
+        /* A recovery: a KICK keeps the command; the worker waits for its end. */
+        assert_eq!(step(true, true), KickGateStep::Keep);
+        assert_eq!(step(true, false), KickGateStep::Wait);
+    }
+
     /// The backlog worker builds a queue's graphs without holding its lock: a second KICK during
     /// a build takes the lock at once, as stock's submit never waits for its publication worker
     /// (g17/runtime.rs:4838-4896). What was built is put in place under the lock, or handed back

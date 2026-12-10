@@ -1051,6 +1051,27 @@ impl Drop for RenderPowerHold<'_> {
     }
 }
 
+/// What a command does at the kick gate (`Firmware::kick_gate`) with a firmware recovery running
+/// (`recovering`) or not, from a KICK (`from_kick`) or elsewhere (the backlog worker, firmware's
+/// own work).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) enum KickGateStep {
+    /// Enter the gate.
+    Enter,
+    /// Leave the command to the backlog worker: a KICK never waits for a recovery.
+    Keep,
+    /// Wait for the recovery to end.
+    Wait,
+}
+
+pub(crate) const fn kick_gate_step(recovering: bool, from_kick: bool) -> KickGateStep {
+    match (recovering, from_kick) {
+        (false, _) => KickGateStep::Enter,
+        (true, true) => KickGateStep::Keep,
+        (true, false) => KickGateStep::Wait,
+    }
+}
+
 pub(crate) struct KickGateGuard<'a> {
     fw: &'a Firmware,
 }
@@ -6197,24 +6218,40 @@ impl Firmware {
     /// While held, `run_classic_recovery()` will wait for this guard to drop before publishing
     /// SKSM `recovery_target` pointers or writing recovery `phase = 2`.
     pub(crate) fn enter_kick_gate(&self) -> Result<KickGateGuard<'_>> {
+        self.kick_gate(false)?.ok_or(EIO)
+    }
+
+    /// The submission exclusion gate (`enter_kick_gate`) for a command: from a KICK
+    /// (`from_kick`) at once, or `None` while a firmware recovery runs, which the KICK leaves to
+    /// the backlog worker; elsewhere waiting up to 12 s for the recovery to end (`kick_gate_step`).
+    /// Stock's submit never waits for a recovery: it queues the job (`Engine::enqueue`,
+    /// g16/engine.rs:1151-1179), and its engine, frozen for the recovery (g16/recovery.rs:578,
+    /// 688), publishes it once the recovery has ended (g16/engine.rs:1229-1231).
+    pub(crate) fn kick_gate(&self, from_kick: bool) -> Result<Option<KickGateGuard<'_>>> {
         let mut waited_ms: u32 = 0;
         loop {
-            while self.classic_recovery_active.load(Ordering::Acquire) {
-                if !self.healthy.load(Ordering::Acquire) {
-                    return Err(EIO);
+            let recovering = self.classic_recovery_active.load(Ordering::Acquire);
+            match kick_gate_step(recovering, from_kick) {
+                KickGateStep::Keep => return Ok(None),
+                KickGateStep::Wait => {
+                    if !self.healthy.load(Ordering::Acquire) {
+                        return Err(EIO);
+                    }
+                    if waited_ms >= 12_000 {
+                        return Err(ETIMEDOUT);
+                    }
+                    if shim::cond_resched_or_fatal() {
+                        return Err(EINTR);
+                    }
+                    fsleep(Delta::from_millis(1));
+                    waited_ms += 1;
+                    continue;
                 }
-                if waited_ms >= 12_000 {
-                    return Err(ETIMEDOUT);
-                }
-                if shim::cond_resched_or_fatal() {
-                    return Err(EINTR);
-                }
-                fsleep(Delta::from_millis(1));
-                waited_ms += 1;
+                KickGateStep::Enter => {}
             }
             self.kick_in_flight.fetch_add(1, Ordering::AcqRel);
             if !self.classic_recovery_active.load(Ordering::Acquire) {
-                return Ok(KickGateGuard { fw: self });
+                return Ok(Some(KickGateGuard { fw: self }));
             }
             self.kick_in_flight.fetch_sub(1, Ordering::Release);
         }
