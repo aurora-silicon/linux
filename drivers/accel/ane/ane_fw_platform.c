@@ -579,6 +579,27 @@ static const u8 ane_t6050_code_26b8125[] = {
 	0xab, 0xa8, 0x94, 0x4e, 0x44, 0xe4, 0x31, 0xa8,
 };
 
+/*
+ * The macOS 27.3 (26C5035r) firmware on T6050 (K114c M5 Max): iBoot preloads
+ * TEXT 0xec000 at 0x100_0000_0000 and DATA 0x280000 at 0x100_000e_c000 (same
+ * 0x36c000 combined span as 27.0 and 27.2). Pinned by the exact SHA-256 of
+ * the iBoot-preloaded TEXT segment verified on live K114c hardware.
+ */
+static const u8 ane_t6050_text_pin_26c5035[] = {
+	0xd1, 0x66, 0xdb, 0x76, 0x14, 0x7c, 0x79, 0xda,
+	0x72, 0x93, 0x48, 0x51, 0xf0, 0xd4, 0x6a, 0x32,
+	0x06, 0x4f, 0xbe, 0xba, 0xb9, 0x9c, 0xd1, 0x35,
+	0x28, 0x6e, 0xca, 0x48, 0x66, 0xa2, 0xfb, 0xaf,
+};
+
+static const struct ane_fw_platform ane_t6050_platform_26c5035 = {
+	ANE_T6050_PLATFORM,
+	.build_name = "27.3 26C5035r",
+	.preload_dva = { 0x10000000000, 0x100000ec000 },
+	.preload_size = { 0xec000, 0x280000 },
+	.text_pin = ane_t6050_text_pin_26c5035,
+};
+
 static const struct ane_fw_platform ane_t6050_platform_26b123 = {
 	ANE_T6050_PLATFORM,
 	.build_name = "27.2 26B123/26B8125",
@@ -587,6 +608,7 @@ static const struct ane_fw_platform ane_t6050_platform_26b123 = {
 	.text_code_pin = ane_t6050_code_26b123,
 	.text_code_pin_alt = ane_t6050_code_26b8125,
 	.text_env = { { 0xb4f80, 0x4000 }, { 0xb8f80, 0x20 } },
+	.next_build = &ane_t6050_platform_26c5035,
 };
 
 /*
