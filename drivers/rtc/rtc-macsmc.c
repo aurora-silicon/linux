@@ -17,6 +17,7 @@
 #include <linux/pm_wakeup.h>
 #include <linux/rtc.h>
 #include <linux/slab.h>
+#include <linux/suspend.h>
 #include <linux/unaligned.h>
 
 /* 48-bit RTC */
