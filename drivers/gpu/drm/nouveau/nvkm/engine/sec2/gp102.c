@@ -304,8 +304,16 @@ MODULE_FIRMWARE("nvidia/gp107/sec2/desc-1.bin");
 MODULE_FIRMWARE("nvidia/gp107/sec2/image-1.bin");
 MODULE_FIRMWARE("nvidia/gp107/sec2/sig-1.bin");
 
+static const struct nvkm_acr_lsf_func
+gp102_sec2_acr_2 = {
+	.bld_size = sizeof(struct flcn_bl_dmem_desc_v2),
+	.bld_write = gp102_sec2_acr_bld_write_1,
+	.bld_patch = gp102_sec2_acr_bld_patch_1,
+};
+
 static const struct nvkm_sec2_fwif
 gp102_sec2_fwif[] = {
+	{  2, gp102_sec2_load, &gp102_sec2, &gp102_sec2_acr_2 },
 	{  1, gp102_sec2_load, &gp102_sec2, &gp102_sec2_acr_1 },
 	{  0, gp102_sec2_load, &gp102_sec2, &gp102_sec2_acr_0 },
 	{ -1, gp102_sec2_nofw, &gp102_sec2 },

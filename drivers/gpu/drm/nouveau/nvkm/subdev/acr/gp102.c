@@ -88,7 +88,8 @@ gp102_acr_wpr_build(struct nvkm_acr *acr, struct nvkm_acr_lsf *rtos)
 			.falcon_id = lsfw->id,
 			.lsb_offset = lsfw->offset.lsb,
 			.bootstrap_owner = NVKM_ACR_LSF_SEC2,
-			.lazy_bootstrap = rtos && lsfw->id != rtos->id,
+			.lazy_bootstrap = (rtos && lsfw->id != rtos->id &&
+					   lsfw->id != NVKM_ACR_LSF_NVDEC),
 			.bin_version = sig->version,
 			.status = WPR_HEADER_V1_STATUS_COPY,
 		};
@@ -244,9 +245,32 @@ MODULE_FIRMWARE("nvidia/gp107/acr/bl.bin");
 MODULE_FIRMWARE("nvidia/gp107/acr/ucode_load.bin");
 
 static const struct nvkm_acr_hsf_fwif
+gp102_acr_load_fwif_1[] = {
+	{ 1, gm200_acr_hsfw_ctor, &gp102_acr_load_0, NVKM_ACR_HSF_SEC2, 0, 0x00000010 },
+	{}
+};
+
+static const struct nvkm_acr_hsf_fwif
 gp102_acr_load_fwif[] = {
 	{ 0, gm200_acr_hsfw_ctor, &gp102_acr_load_0, NVKM_ACR_HSF_SEC2, 0, 0x00000010 },
 	{}
+};
+
+static const struct nvkm_acr_func
+gp102_acr_1 = {
+	.load = gp102_acr_load_fwif_1,
+	.unload = gp102_acr_unload_fwif,
+	.wpr_parse = gp102_acr_wpr_parse,
+	.wpr_layout = gp102_acr_wpr_layout,
+	.wpr_alloc = gp102_acr_wpr_alloc,
+	.wpr_build = gp102_acr_wpr_build,
+	.wpr_patch = gp102_acr_wpr_patch,
+	.wpr_check = gm200_acr_wpr_check,
+	.init = gm200_acr_init,
+	.bootstrap_falcons = BIT_ULL(NVKM_ACR_LSF_FECS) |
+			     BIT_ULL(NVKM_ACR_LSF_GPCCS) |
+			     BIT_ULL(NVKM_ACR_LSF_NVDEC) |
+			     BIT_ULL(NVKM_ACR_LSF_SEC2),
 };
 
 static const struct nvkm_acr_func
@@ -284,6 +308,7 @@ gp102_acr_load(struct nvkm_acr *acr, int ver, const struct nvkm_acr_fwif *fwif)
 
 static const struct nvkm_acr_fwif
 gp102_acr_fwif[] = {
+	{  1, gp102_acr_load, &gp102_acr_1 },
 	{  0, gp102_acr_load, &gp102_acr },
 	{ -1, gm200_acr_nofw, &gm200_acr },
 	{}
