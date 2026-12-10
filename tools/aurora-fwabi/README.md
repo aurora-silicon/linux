@@ -52,13 +52,17 @@ that must fail.
 
 - `gpu-regslot-check.py`: `drivers/gpu/drm/asahi/gpu-regslot-facts.json`
   (per firmware build and GPU class, the register-table slots whose window
-  is an offset into the GPU's SGX block, from the restore image's
-  kernelcache) against the 27.2 register tables in `hw/t*.rs`. Every
-  computed slot must be in the table as `Sgx(offset)` with its size and a
-  relative address equal to the offset; a non-zero relative address the
-  class does not have fails. The M1 Pro/Max/Ultra class (G13X) carries the
-  same slots as the M1 (G13G). The SoC windows (`Physical`) are not bound
-  yet.
+  is an offset into the GPU's SGX block, and per chip the windows at fixed
+  physical addresses and the SGX windows the host places, from the restore
+  image's kernelcache) against the 27.2 register tables in `hw/t*.rs`. Every
+  SGX-relative slot must be in the table as `Sgx(offset)` with its size and
+  a relative address equal to the offset; every `Physical` window and
+  host-placed `Sgx` window must be a slot of the chip, at its first window
+  and with its size (an uninstalled window only has to start there). Slots
+  the table leaves out, extra windows of multi-window slots and the
+  ADT-sourced slot 0 of G13G/G14G are listed, not failed. The M1
+  Pro/Max/Ultra class (G13X) carries the same SGX-relative slots as the M1
+  (G13G); its chips get facts with its 27.2 table.
 
 - `gpu-struct-check.py`: `drivers/gpu/drm/asahi/gpu-initdata-fields.json`
   (per firmware build, GPU and init-data object, the fields the macOS GPU
@@ -97,13 +101,20 @@ that must fail.
   constant must equal it (58 copies, MAIN_SECONDARY_KIND among them).
 
 - `gpu-ver-layout-check.py`: the per-version (`#[ver]`) fields of the classic
-  firmware structs (`drivers/gpu/drm/asahi/fw/`) against `gpu-ver-fields.json`,
-  the offsets and widths of the kext's loads and stores to each covered object
-  in every (G, V) combination `rust/macros/versions.rs` instantiates (12.3 21E230,
-  12.4 21F2081 and 13.5 22G74 kernelcaches). Every access must start a field of
-  that combination's layout. Every `#[ver]` field must be needed by the facts
-  (flipping its condition makes an access miss), or it must be listed with a reason. A source file whose
-  every `#[ver]` is such a field is bound (today: `fw/workqueue.rs`, QueueInfo).
+  firmware structs (`drivers/gpu/drm/asahi/fw/`) against `gpu-ver-fields.json`:
+  the offsets and widths of the loads and stores the macOS side makes to each
+  covered object, in every (G, V) combination `rust/macros/versions.rs`
+  instantiates (12.3 21E230, 12.4 21F2081 and 13.5 22G74 restore images). Kext
+  objects (QueueInfo) come from the kernelcache; the seven microsequence ops
+  (`microseq::<Op>`) come from the ARM GPU firmware of the same images (the
+  interpreter's loads and stores through the op pointer, per opcode). Every
+  access must start a field of that combination's layout, cover whole
+  consecutive fields, lie inside an opaque byte array or read the high word of
+  an 8-byte field, unless it is listed (UNMATCHED, with a reason). Every `#[ver]`
+  field of a covered struct, and of the structs embedded in it, must be needed by
+  the facts (flipping its condition makes an access miss), or it must be listed
+  with a reason. A source file whose every `#[ver]` is such a field is bound
+  (today: `fw/workqueue.rs` and `fw/microseq.rs`).
 
 - `gpu-struct-layout-check.py`: the G17 table-model firmware structs against
   `gpu-initdata-fields.json`. It computes each struct's repr(C) layout from

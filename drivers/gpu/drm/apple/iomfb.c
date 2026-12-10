@@ -7720,7 +7720,11 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 			dcp->swap_start = KTIME_MIN;
 			dcp_drm_crtc_page_flip(dcp, presented);
 		} else {
-			dcp_drm_crtc_vblank(to_apple_crtc(crtc));
+			/*
+			 * No swap was sent (a CRTC-only commit): complete now,
+			 * with the flip sequence as it stands rather than 0.
+			 */
+			dcp_drm_crtc_no_swap(dcp, ktime_get());
 		}
 		return;
 	}
