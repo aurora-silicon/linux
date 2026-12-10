@@ -1018,6 +1018,21 @@ static const struct apple_epic_service_ops dcp_hdcp_dpdev_ops[] = {
 	{},
 };
 
+/*
+ * Firmware 27's device endpoint: the sink's AV device is announced next to
+ * the DP device at each link-up, by EPIC name.
+ */
+static const struct apple_epic_service_ops dcp_hdcp_dpdev_v27_ops[] = {
+	DCP_HDCP_RELAY_OPS,
+	{
+		.name = "dcpav-device-epic",
+		.singleton = true,
+		.reusable = true,
+		.init = dcp_hdcp_other_init,
+	},
+	{},
+};
+
 const struct apple_epic_service_ops *
 dcp_hdcp_match_service(struct apple_dcp_afkep *ep, const char *service_name,
 		       bool cut)
@@ -1070,6 +1085,7 @@ static struct apple_dcp_afkep *dcp_hdcp_start_one(struct apple_dcp *dcp, u8 endp
 	ep->debugfs_entry = dcp->ep_debugfs[endpoint - 0x20];
 	if (dcp->hw.afk_announced_names && endpoint == DPDEV_ENDPOINT)
 		ep->unmatched_ops = &dcp_hdcp_other_ops;
+	ep->match_epic_name = ops == dcp_hdcp_dpdev_v27_ops;
 	/* Routed before the start: afk_start() waits for the firmware's answer. */
 	WRITE_ONCE(*slot, ep);
 	ret = afk_start(ep);
@@ -1081,15 +1097,30 @@ static struct apple_dcp_afkep *dcp_hdcp_start_one(struct apple_dcp *dcp, u8 endp
 	return ep;
 }
 
+/*
+ * The endpoint that announces the sink's DP device service. Firmware 27's
+ * external processors that have their audio on AV_AUDIO_ENDPOINT_DESKTOP
+ * (dcp_is_v27_external()) announce it on AV_ENDPOINT and need not advertise
+ * DPDEV_ENDPOINT, as on T6040. On every other layout AV_ENDPOINT is audio.
+ */
+static u8 dcp_hdcp_dpdev_endpoint(bool has_dpdev, bool v27_external)
+{
+	return !has_dpdev && v27_external ? AV_ENDPOINT : DPDEV_ENDPOINT;
+}
+
 void dcp_hdcp_start_endpoints(struct apple_dcp *dcp)
 {
 	struct dcp_hdcp *h = READ_ONCE(dcp->hdcp);
+	u8 dpdev;
 	int i;
 
 	if (!h || IS_ERR_OR_NULL(dcp->rtk))
 		return;
+	dpdev = dcp_hdcp_dpdev_endpoint(apple_rtkit_has_endpoint(dcp->rtk, DPDEV_ENDPOINT),
+					dcp_is_v27_external(dcp));
 	if (!h->dpdev_ep)
-		dcp_hdcp_start_one(dcp, DPDEV_ENDPOINT, dcp_hdcp_dpdev_ops,
+		dcp_hdcp_start_one(dcp, dpdev, dpdev == AV_ENDPOINT ?
+				   dcp_hdcp_dpdev_v27_ops : dcp_hdcp_dpdev_ops,
 				   &h->dpdev_ep, "DP device");
 	for (i = 0; i < ARRAY_SIZE(dcp_hdcp_if_endpoints) && !h->if_ep; i++)
 		dcp_hdcp_start_one(dcp, dcp_hdcp_if_endpoints[i], dcp_hdcp_service_ops,
