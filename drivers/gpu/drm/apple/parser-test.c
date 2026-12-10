@@ -259,6 +259,21 @@ static void parser_tiled_size_keeps_dsc_modes(struct kunit *test)
 }
 
 /*
+ * A clockless T6050 external engine refuses DSC-required elements on Type-C,
+ * but not on the fixed HDMI port, where 3840x2160@100/120 has only those.
+ */
+static void color_unclocked_dsc_refusal_port(struct kunit *test)
+{
+	/* Fixed HDMI port: DSC modes stay. */
+	KUNIT_EXPECT_FALSE(test, dcp_unclocked_refuses_dsc(true, true, false));
+	/* Lent to a Type-C display, or a Type-C/DP output: refused. */
+	KUNIT_EXPECT_TRUE(test, dcp_unclocked_refuses_dsc(true, true, true));
+	KUNIT_EXPECT_TRUE(test, dcp_unclocked_refuses_dsc(true, false, false));
+	/* An engine with its provider clock never refuses. */
+	KUNIT_EXPECT_FALSE(test, dcp_unclocked_refuses_dsc(false, false, true));
+}
+
+/*
  * A clockless T6050 external engine (dcp_color_request.no_dsc) runs a timing
  * on an SDR element the firmware does not list as DSC required, even when the
  * timing's own pick is on the list, and refuses the timing when all are.
@@ -3143,6 +3158,7 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_edid_color_space),
 	KUNIT_CASE(parser_panel_adt_color_target),
 	KUNIT_CASE(parser_tiled_size_keeps_dsc_modes),
+	KUNIT_CASE(color_unclocked_dsc_refusal_port),
 	KUNIT_CASE(color_no_dsc_picks_uncompressed),
 	KUNIT_CASE(color_no_dsc_survives_full_cache),
 	KUNIT_CASE(color_no_dsc_picks_uncompressed_pq),
