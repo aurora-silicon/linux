@@ -2785,7 +2785,7 @@ static void apple_pmp_report_shutdown(struct platform_device *pdev)
 }
 
 /*
- * Deep sleep entry on T6030. On macOS 27.2 (J516s, an external display on
+ * Deep sleep entry on T6030 and T8122. On macOS 27.2 (J516s, an external display on
  * DCPEXT0), the CPU clients' DVFS requests are still up when the external DCP
  * powers down for the sleep; macOS ramps them down over the next 0.3 s, then
  * leaves the PMP alone for 0.9 s before its no-demand votes and the commit.
@@ -3070,6 +3070,8 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t8122 = {
 	.name = "T8122",
 	.fallback = "chosen.aurora,t8122-dcp=0 in the boot loader's configuration",
 	.pwrstate = "apple,t8122-pmgr-pwrstate",
+	/* The sleep entry is XNU's, traced on T6030; see apple_pmp_report_prepare(). */
+	.floor_through_sleep_entry = true,
 };
 
 /* The same PTD apertures; its startup belongs to the native PMP supplier. */
