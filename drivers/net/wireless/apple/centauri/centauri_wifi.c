@@ -3381,10 +3381,14 @@ void centauri_wifi_kick(struct centauri *c)
 {
 	struct centauri_wifi *wifi = READ_ONCE(c->wifi);
 
-	if (wifi &&
-	    (READ_ONCE(wifi->connected) || centauri_awdl_is_active(wifi->awdl)) &&
-	    !READ_ONCE(wifi->stopping) &&
-	    !READ_ONCE(wifi->transport_paused))
+	/*
+	 * Hard IRQ context: centauri_wifi_unregister() sets stopping, then waits
+	 * for an RCU grace period before it frees the AWDL state read here.
+	 */
+	if (wifi && !READ_ONCE(wifi->stopping) &&
+	    !READ_ONCE(wifi->transport_paused) &&
+	    (READ_ONCE(wifi->connected) ||
+	     centauri_awdl_is_active(READ_ONCE(wifi->awdl))))
 		mod_delayed_work(system_percpu_wq, &wifi->link_work, 0);
 }
 
@@ -5834,14 +5838,27 @@ int centauri_wifi_suspend(struct centauri *c)
 void centauri_wifi_unregister(struct centauri *c)
 {
 	struct centauri_wifi *wifi = c->wifi;
+	struct centauri_awdl *awdl;
 
 	if (!wifi)
 		return;
-	centauri_awdl_unregister(wifi->awdl);
-	wifi->awdl = NULL;
 	WRITE_ONCE(wifi->stopping, true);
 	WRITE_ONCE(wifi->connect_abort, true);
 	WRITE_ONCE(wifi->scan_abort, true);
+	/*
+	 * The ring poll, the event path and the MSI kick dereference wifi->awdl.
+	 * With stopping set the link worker does not run again and the kick
+	 * leaves it alone: stop the worker, detach the AWDL state under the lock
+	 * the poll holds, and wait out a kick already past its stopping check
+	 * (hard IRQ, so an RCU grace period covers it) before freeing it.
+	 */
+	cancel_delayed_work_sync(&wifi->link_work);
+	mutex_lock(&wifi->lock);
+	awdl = wifi->awdl;
+	WRITE_ONCE(wifi->awdl, NULL);
+	mutex_unlock(&wifi->lock);
+	synchronize_rcu();
+	centauri_awdl_unregister(awdl);
 	if (wifi->netdev && wifi->netdev->reg_state == NETREG_REGISTERED)
 		netif_tx_disable(wifi->netdev);
 	debugfs_remove(wifi->data_probe_file);
