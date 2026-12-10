@@ -52,6 +52,39 @@ mod tests {
     use kernel::prelude::*;
     use kernel::uapi;
 
+    /// The value of `$e`, an `Option` or a `Result`. Without one the case fails through KUnit's
+    /// assertion, which ends it, instead of panicking the kernel; outside a KUnit task the
+    /// failure is logged and the enclosing case, closure or helper returns its default.
+    macro_rules! ok {
+        ($e:expr) => {
+            match Value::value($e) {
+                Some(v) => v,
+                None => {
+                    let has_value = false;
+                    kernel::kunit_assert!("aurora_gpu", c"aurora_core.rs", 0, has_value);
+                    return Default::default();
+                }
+            }
+        };
+    }
+
+    /// What `ok!` takes a value from.
+    trait Value<T> {
+        fn value(self) -> Option<T>;
+    }
+
+    impl<T> Value<T> for Option<T> {
+        fn value(self) -> Option<T> {
+            self
+        }
+    }
+
+    impl<T, E> Value<T> for Result<T, E> {
+        fn value(self) -> Option<T> {
+            self.ok()
+        }
+    }
+
     /// PRIME exports what stock exports (asahi/gem.rs:395, 676-684): a GEM_CREATE object only
     /// when it is not private to its VM. Kernel and user-memory objects are never exportable.
     #[test]
@@ -72,26 +105,26 @@ mod tests {
             assert!(chip::lookup_by_id(id).is_some());
         }
         assert!(chip::lookup_by_id(0x8103).is_none());
-        assert_eq!(chip::lookup_by_id(0x6050).unwrap().gpu_variant, 'S' as u32);
+        assert_eq!(ok!(chip::lookup_by_id(0x6050)).gpu_variant, 'S' as u32);
 
         /* T6050 boards by ID register (stock hw/t6050.rs `config`): family 0xb, variant 3 (M5
          * Pro) or 4 (M5 Max) on one die, variant 6 (M5 Ultra) on two. */
         /* id and counts as a J714s reads them (lean kit probe log). */
-        let pro = chip::select_t6050(0x0b03_1100, 0x0011_020a).unwrap();
+        let pro = ok!(chip::select_t6050(0x0b03_1100, 0x0011_020a));
         assert_eq!(pro.gpu_variant, 'S' as u32);
-        assert!(core::ptr::eq(pro.m5.unwrap(), &chip::M5_J714));
-        let max = chip::select_t6050(0x0b04_1100, 0x0011_040a).unwrap();
+        assert!(core::ptr::eq(ok!(pro.m5), &chip::M5_J714));
+        let max = ok!(chip::select_t6050(0x0b04_1100, 0x0011_040a));
         assert_eq!((max.chip_id, max.gpu_variant), (0x6050, 'C' as u32));
-        assert!(core::ptr::eq(max.m5.unwrap(), &chip::M5_J716C));
-        let ultra = chip::select_t6050(0x0b06_1100, 0x0002_040a).unwrap();
+        assert!(core::ptr::eq(ok!(max.m5), &chip::M5_J716C));
+        let ultra = ok!(chip::select_t6050(0x0b06_1100, 0x0002_040a));
         assert_eq!((ultra.chip_id, ultra.gpu_variant), (0x6050, 'D' as u32));
-        assert!(core::ptr::eq(ultra.m5.unwrap(), &chip::M5_J775D));
-        assert!(ultra.m5.unwrap().g17d_forms);
+        assert!(core::ptr::eq(ok!(ultra.m5), &chip::M5_J775D));
+        assert!(ok!(ultra.m5).g17d_forms);
         assert!(chip::select_t6050(0x0b06_1100, 0x0001_040a).is_none());
         assert!(chip::select_t6050(0x0b04_1100, 0x0002_040a).is_none());
         assert!(chip::select_t6050(0x0a04_1100, 0x0001_040a).is_none());
 
-        let m3p = chip::lookup_by_id(0x6030).unwrap();
+        let m3p = ok!(chip::lookup_by_id(0x6030));
         assert!(m3p.vm_start <= 0x1_0000_0000);
     }
 
@@ -107,7 +140,7 @@ mod tests {
         sram: &[[u32; chip::M5_PERF_TABLES]],
         cells: &[u32],
         aux: Option<AuxTable<'_>>,
-    ) -> chip::M5PerfRows {
+    ) -> Option<chip::M5PerfRows> {
         m5_board_rows(&chip::M5_J716C, 1, hz, core, sram, cells, aux)
     }
 
@@ -122,7 +155,7 @@ mod tests {
         sram: &[[u32; chip::M5_PERF_TABLES]],
         cells: &[u32],
         aux: Option<AuxTable<'_>>,
-    ) -> chip::M5PerfRows {
+    ) -> Option<chip::M5PerfRows> {
         let sram_cells = [board.perf_tables as u32; 14];
         let aux_cells = [aux_lanes; 14];
         let aux_zero = [[0u32; chip::M5_PERF_TABLES]; 14];
@@ -146,14 +179,19 @@ mod tests {
                 floor,
             )
         });
-        chip::M5PerfRows::with_loader_voltages(board, board.perf_states.unwrap(), main, aux)
+        Some(chip::M5PerfRows::with_loader_voltages(
+            board,
+            board.perf_states?,
+            main,
+            aux,
+        ))
     }
 
     #[test]
     fn test_m5_max_loader_voltages() {
         let board = &chip::M5_J716C;
-        let table = board.perf_states.unwrap();
-        let aux_table = board.aux_perf_states.unwrap();
+        let table = ok!(board.perf_states);
+        let aux_table = ok!(board.aux_perf_states);
         let mut hz = [0u64; 14];
         let mut core = [[0u32; chip::M5_PERF_TABLES]; 14];
         let mut sram = [[0u32; chip::M5_PERF_TABLES]; 14];
@@ -161,7 +199,7 @@ mod tests {
         let mut aux_hz = [0u64; 14];
         let mut aux_core = [[0u32; chip::M5_PERF_TABLES]; 14];
         /* The DT's zero placeholders: the board's tables, both domains'. */
-        let r = m5_max_rows(&hz, &core, &sram, &cells, None);
+        let r = ok!(m5_max_rows(&hz, &core, &sram, &cells, None));
         assert_eq!(r.loader, Err(chip::LoaderOppError::NotFilled));
         assert_eq!((r.states, r.aux), (*table, Some(*aux_table)));
         /* A filled table: this part's voltages, here 5 mV above the board's on table 2, and its
@@ -177,48 +215,48 @@ mod tests {
             aux_hz[i] = u64::from(st.0) * 1_000_000;
             aux_core[i][0] = st.1[0] * 1000 + if i == 12 { 10_000 } else { 0 };
         }
-        let r = m5_max_rows(
+        let r = ok!(m5_max_rows(
             &hz,
             &core,
             &sram,
             &cells,
             Some((&aux_hz, &aux_core, 775_000)),
-        );
+        ));
         assert_eq!(r.loader, Ok(15));
         assert_eq!(r.states[5].1, [740, 725, 730, 740, 0, 0, 0, 0]);
         assert_eq!(r.states[13].2, table[13].2);
         /* State 12: 985 mV core, so 985 mV SRAM by the floor rule; the others the board's. */
-        assert_eq!(r.aux.unwrap()[12], (1578, [985, 0], [985, 0]));
-        assert_eq!(r.aux.unwrap()[3], aux_table[3]);
+        assert_eq!(ok!(r.aux)[12], (1578, [985, 0], [985, 0]));
+        assert_eq!(ok!(r.aux)[3], aux_table[3]);
         /* No CS/AFR table, a floor that is not whole mV, a CS/AFR state short of a state or
          * 55 mV off: the board's tables whole, both domains'. */
-        let r = m5_max_rows(&hz, &core, &sram, &cells, None);
+        let r = ok!(m5_max_rows(&hz, &core, &sram, &cells, None));
         assert_eq!(r.loader, Err(chip::LoaderOppError::Shape));
         assert_eq!(r.states, *table);
-        let r = m5_max_rows(
+        let r = ok!(m5_max_rows(
             &hz,
             &core,
             &sram,
             &cells,
             Some((&aux_hz, &aux_core, 775_500)),
-        );
+        ));
         assert_eq!(r.loader, Err(chip::LoaderOppError::Shape));
-        let r = m5_max_rows(
+        let r = ok!(m5_max_rows(
             &hz,
             &core,
             &sram,
             &cells,
             Some((&aux_hz[..13], &aux_core[..13], 775_000)),
-        );
+        ));
         assert_eq!(r.loader, Err(chip::LoaderOppError::Shape));
         aux_core[4][0] += 55_000;
-        let r = m5_max_rows(
+        let r = ok!(m5_max_rows(
             &hz,
             &core,
             &sram,
             &cells,
             Some((&aux_hz, &aux_core, 775_000)),
-        );
+        ));
         assert_eq!(r.loader, Err(chip::LoaderOppError::Voltage(4)));
         assert_eq!((r.states, r.aux), (*table, Some(*aux_table)));
         aux_core[4][0] -= 55_000;
@@ -226,19 +264,25 @@ mod tests {
          * board's, a voltage 55 mV off: the board's tables whole. */
         let full = Some((&aux_hz[..], &aux_core[..], 775_000));
         cells[7] = 3;
-        let r = m5_max_rows(&hz, &core, &sram, &cells, full);
+        let r = ok!(m5_max_rows(&hz, &core, &sram, &cells, full));
         assert_eq!(r.loader, Err(chip::LoaderOppError::Shape));
         assert_eq!(r.states, *table);
         cells[7] = 4;
-        let r = m5_max_rows(&hz[..13], &core[..13], &sram[..13], &cells[..13], full);
+        let r = ok!(m5_max_rows(
+            &hz[..13],
+            &core[..13],
+            &sram[..13],
+            &cells[..13],
+            full
+        ));
         assert_eq!(r.loader, Err(chip::LoaderOppError::Shape));
         hz[3] += 1_000_000;
-        let r = m5_max_rows(&hz, &core, &sram, &cells, full);
+        let r = ok!(m5_max_rows(&hz, &core, &sram, &cells, full));
         assert_eq!(r.loader, Err(chip::LoaderOppError::State(3)));
         assert_eq!(r.states, *table);
         hz[3] -= 1_000_000;
         core[9][1] += 55_000;
-        let r = m5_max_rows(&hz, &core, &sram, &cells, full);
+        let r = ok!(m5_max_rows(&hz, &core, &sram, &cells, full));
         assert_eq!(r.loader, Err(chip::LoaderOppError::Voltage(9)));
     }
 
@@ -249,10 +293,10 @@ mod tests {
     #[test]
     fn test_m5_ultra_loader_voltages() {
         let board = &chip::M5_J775D;
-        let table = board.perf_states.unwrap();
-        let aux_table = board.aux_perf_states.unwrap();
+        let table = ok!(board.perf_states);
+        let aux_table = ok!(board.aux_perf_states);
         assert_eq!(chip::aux_lanes(aux_table), 2);
-        assert_eq!(chip::aux_lanes(chip::M5_J716C.aux_perf_states.unwrap()), 1);
+        assert_eq!(chip::aux_lanes(ok!(chip::M5_J716C.aux_perf_states)), 1);
         assert_eq!(aux_table[2], (486, [660, 655], [775, 775]));
         assert_eq!(aux_table[13], (1620, [1075, 1085], [1075, 1085]));
         let mut hz = [0u64; 14];
@@ -275,19 +319,19 @@ mod tests {
             aux_core[i][1] = st.1[1] * 1000 + if i == 11 { 10_000 } else { 0 };
         }
         let aux = Some((&aux_hz[..], &aux_core[..], 775_000));
-        let r = m5_board_rows(board, 2, &hz, &core, &sram, &cells, aux);
+        let r = ok!(m5_board_rows(board, 2, &hz, &core, &sram, &cells, aux));
         assert_eq!(r.loader, Ok(1));
         assert_eq!(r.states, *table);
-        assert_eq!(r.aux.unwrap()[11], (1470, [945, 965], [945, 965]));
-        assert_eq!(r.aux.unwrap()[6], aux_table[6]);
+        assert_eq!(ok!(r.aux)[11], (1470, [945, 965], [945, 965]));
+        assert_eq!(ok!(r.aux)[6], aux_table[6]);
         /* One cell a state on the two-lane board: the board's tables whole. */
-        let r = m5_board_rows(board, 1, &hz, &core, &sram, &cells, aux);
+        let r = ok!(m5_board_rows(board, 1, &hz, &core, &sram, &cells, aux));
         assert_eq!(r.loader, Err(chip::LoaderOppError::Shape));
         assert_eq!((r.states, r.aux), (*table, Some(*aux_table)));
         /* The second lane 55 mV off at state 6: the board's tables whole. */
         aux_core[6][1] += 55_000;
         let aux = Some((&aux_hz[..], &aux_core[..], 775_000));
-        let r = m5_board_rows(board, 2, &hz, &core, &sram, &cells, aux);
+        let r = ok!(m5_board_rows(board, 2, &hz, &core, &sram, &cells, aux));
         assert_eq!(r.loader, Err(chip::LoaderOppError::Voltage(6)));
         assert_eq!((r.states, r.aux), (*table, Some(*aux_table)));
     }
@@ -356,7 +400,7 @@ mod tests {
         }
         let mut cons = 240u32;
         let mut pkt_buf = [0u8; 256];
-        let res = ring::read_next(
+        let res = ok!(ring::read_next(
             &buf,
             255,
             &mut cons,
@@ -364,10 +408,9 @@ mod tests {
             &mut pkt_buf,
             &ring::RenderLimits::KUNIT,
             None,
-        )
-        .unwrap();
+        ));
         assert!(res.is_some());
-        let (decoded, is_nop) = res.unwrap();
+        let (decoded, is_nop) = ok!(res);
         assert!(!is_nop);
         assert_eq!(decoded.compute.cdm_ctrl_stream_base, 0x10_0000_4000);
         assert_eq!(cons, 240 + hdr.size_bytes);
@@ -375,8 +418,8 @@ mod tests {
 
     #[test]
     fn test_cmd_encoders() {
-        let mut buf: KVec<u8> = KVec::with_capacity(0x1000, GFP_KERNEL).unwrap();
-        buf.resize(0x1000, 0, GFP_KERNEL).unwrap();
+        let mut buf: KVec<u8> = ok!(KVec::with_capacity(0x1000, GFP_KERNEL));
+        ok!(buf.resize(0x1000, 0, GFP_KERNEL));
         let p = cmd::ComputeEncodeParams {
             desc_low_va: 0x70_0000_0000,
             desc_fw_va: 0xffff_fc20_0010_0000,
@@ -398,7 +441,7 @@ mod tests {
 
     #[test]
     fn test_uat_batch_map_and_unmap() {
-        let mut pt = uat::PgTable::new(core::ptr::null_mut()).unwrap();
+        let mut pt = ok!(uat::PgTable::new(core::ptr::null_mut()));
         let prot = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ
             | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE
             | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_CACHED;
@@ -414,7 +457,7 @@ mod tests {
             0x4001_8000,
             0x4001_c000,
         ];
-        pt.map_user_pages(base_va, &pages, prot).unwrap();
+        ok!(pt.map_user_pages(base_va, &pages, prot));
         for (i, &pa) in pages.iter().enumerate() {
             let pte = pt.lookup(base_va + (i as u64) * 16384);
             assert_eq!(pte & uat::PTE_ADDR_MASK, pa);
@@ -430,14 +473,14 @@ mod tests {
 
     #[test]
     fn test_pt_prepare_write_clear_reclaim() {
-        let mut pt = uat::PgTable::new(core::ptr::null_mut()).unwrap();
+        let mut pt = ok!(uat::PgTable::new(core::ptr::null_mut()));
         let rw = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ
             | uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE;
         /* Two pages on each side of a 32 MiB L3 boundary: two L3 tables (and one L2). */
         let va = 0x1_0200_0000u64 - 2 * 16384;
         let size = 4 * 16384u64;
         let base = pt.pt_pages;
-        pt.prepare(va, size).unwrap();
+        ok!(pt.prepare(va, size));
         assert_eq!(pt.pt_pages, base + 3);
         assert_eq!(pt.lookup(va), 0);
         pt.write_user(va, size, rw, |i| 0x4000_0000 + (i as u64) * 16384);
@@ -464,8 +507,8 @@ mod tests {
         uat::PgTable::free_pt_pages(core::ptr::null_mut(), pt.take_freed_pt());
 
         /* A client VM keeps its emptied tables for the next map, zeroed and clean. */
-        let mut pt = uat::PgTable::new_user(core::ptr::null_mut()).unwrap();
-        pt.prepare(va, size).unwrap();
+        let mut pt = ok!(uat::PgTable::new_user(core::ptr::null_mut()));
+        ok!(pt.prepare(va, size));
         pt.write_user(va, size, rw, |i| 0x4000_0000 + (i as u64) * 16384);
         let tables = pt.pt_pages;
         assert_eq!(pt.unmap_range(va, size), 4);
@@ -474,7 +517,7 @@ mod tests {
         let kept: [u64; 2] = [freed[0].1, freed[1].1];
         assert!(pt.keep_spare(freed).is_empty());
         assert_eq!(pt.pt_pages, tables - 2);
-        pt.prepare(va, size).unwrap();
+        ok!(pt.prepare(va, size));
         assert_eq!(pt.pt_pages, tables);
         assert_eq!(pt.lookup(va), 0);
         pt.write_user(va, size, rw, |_| 0x5000_0000);
@@ -500,7 +543,7 @@ mod tests {
         let mut maps = vm::Mappings::new();
         let mut dead: KVVec<kernel::sync::aref::ARef<gem::AuroraBo>> = KVVec::new();
         /* Callers reserve the nodes; clearing and inserting never allocate. */
-        maps.reserve(8, GFP_KERNEL).unwrap();
+        ok!(maps.reserve(8, GFP_KERNEL));
         maps.insert(4 * PG, mk(16 * PG, 0, false));
         maps.insert(24 * PG, mk(8 * PG, 0, false));
         let span = |m: Option<(u64, &vm::VmMapping)>| m.map(|(s, m)| (s, m.size, m.bo_offset));
@@ -558,8 +601,8 @@ mod tests {
             let covered = (first..first + len).any(|p| model[p as usize].is_some());
             let overlaps = removable != 0;
             assert_eq!(overlaps, covered);
-            dead.reserve(removable + 2, GFP_KERNEL).unwrap();
-            maps.reserve(2, GFP_KERNEL).unwrap();
+            ok!(dead.reserve(removable + 2, GFP_KERNEL));
+            ok!(maps.reserve(2, GFP_KERNEL));
             assert_eq!(maps.clear(va, size, &mut dead), covered);
             for p in first..first + len {
                 model[p as usize] = None;
@@ -614,7 +657,7 @@ mod tests {
         };
         let mut vms: KVec<AsidBinding> = KVec::new();
         for _ in 0..VMS {
-            vms.push(AsidBinding::new(), GFP_KERNEL).unwrap();
+            ok!(vms.push(AsidBinding::new(), GFP_KERNEL));
         }
         let mut queues = [0u32; VMS];
         let mut total = 0u32;
@@ -667,7 +710,7 @@ mod tests {
         assert_eq!(free, ALL);
         /* Each of the 100 VMs binds and gives back in turn: more VMs than ASIDs. */
         for b in vms.iter_mut() {
-            let a = b.attach(|| take(&mut free)).unwrap();
+            let a = ok!(b.attach(|| take(&mut free)));
             assert_eq!(a, 1);
             assert_eq!(
                 b.detach(false, |a| {
@@ -683,14 +726,14 @@ mod tests {
         assert_eq!(vms[0].asid(), 0);
         assert_eq!(vms[0].detach(false, |_| true), None);
         /* A quarantine pins the ASID past the last queue. */
-        let a = vms[1].attach(|| take(&mut free)).unwrap();
+        let a = ok!(vms[1].attach(|| take(&mut free)));
         assert_eq!(vms[1].detach(true, |_| true), None);
         assert_eq!(vms[1].asid(), a);
         /* A TTBAT entry that could not be cleared keeps the ASID until a later detach. */
-        assert_eq!(vms[1].attach(|| take(&mut free)).unwrap(), a);
+        assert_eq!(ok!(vms[1].attach(|| take(&mut free))), a);
         assert_eq!(vms[1].detach(false, |_| false), None);
         assert_eq!(vms[1].asid(), a);
-        assert_eq!(vms[1].attach(|| take(&mut free)).unwrap(), a);
+        assert_eq!(ok!(vms[1].attach(|| take(&mut free))), a);
         assert_eq!(
             vms[1].detach(false, |x| {
                 free |= 1u64 << x;
@@ -706,13 +749,10 @@ mod tests {
         assert!(gem::align_bo_size(0).is_err());
         assert!(gem::align_bo_size(usize::MAX).is_err());
         assert!(gem::align_bo_size(usize::MAX - chip::PAGE_SIZE + 2).is_err());
-        assert_eq!(gem::align_bo_size(1).unwrap(), chip::PAGE_SIZE);
+        assert_eq!(ok!(gem::align_bo_size(1)), chip::PAGE_SIZE);
+        assert_eq!(ok!(gem::align_bo_size(chip::PAGE_SIZE)), chip::PAGE_SIZE);
         assert_eq!(
-            gem::align_bo_size(chip::PAGE_SIZE).unwrap(),
-            chip::PAGE_SIZE
-        );
-        assert_eq!(
-            gem::align_bo_size(chip::PAGE_SIZE + 1).unwrap(),
+            ok!(gem::align_bo_size(chip::PAGE_SIZE + 1)),
             chip::PAGE_SIZE * 2
         );
     }
@@ -798,7 +838,7 @@ mod tests {
         );
 
         /* 2. Reserved internal VA apertures across Classic, G17P, and M5 */
-        let m3p = chip::lookup_by_id(0x6030).unwrap();
+        let m3p = ok!(chip::lookup_by_id(0x6030));
         assert!(vm::Vm::va_overlaps_reserved(
             m3p,
             0x7e_0000_0000,
@@ -806,7 +846,7 @@ mod tests {
             0x70_0400_0000,
             0x70_0401_0000
         ));
-        let neo = chip::lookup_by_id(0x8140).unwrap();
+        let neo = ok!(chip::lookup_by_id(0x8140));
         assert!(vm::Vm::va_overlaps_reserved(
             neo,
             0x70_0000_0000,
@@ -821,7 +861,7 @@ mod tests {
             0x10_0000_0000,
             0x10_0200_0000
         ));
-        let m5 = chip::lookup_by_id(0x6050).unwrap();
+        let m5 = ok!(chip::lookup_by_id(0x6050));
         assert!(vm::Vm::va_overlaps_reserved(
             m5,
             0x70_0000_0000,
@@ -854,14 +894,13 @@ mod tests {
         .is_ok());
 
         /* 4. 24-bit completion stamp wrap-around */
-        let slot = kernel::sync::Arc::pin_init(
+        let slot = ok!(kernel::sync::Arc::pin_init(
             fence::StampSlot::new_with_base(1, 0x00ff_fffe, core::ptr::null_mut()),
             GFP_KERNEL,
-        )
-        .unwrap();
-        let (_, s1) = slot.push(true).unwrap();
-        let (_, s2) = slot.push(true).unwrap();
-        let (_, s3) = slot.push(true).unwrap();
+        ));
+        let (_, s1) = ok!(slot.push(true));
+        let (_, s2) = ok!(slot.push(true));
+        let (_, s3) = ok!(slot.push(true));
         assert_eq!(s1, 0x00ff_ffff);
         assert_eq!(s2, 0x0100_0000);
         assert_eq!(s3, 0x0100_0001);
@@ -904,8 +943,8 @@ mod tests {
             );
         }
 
-        let mut d: KVec<u8> = KVec::with_capacity(0x1000, GFP_KERNEL).unwrap();
-        d.resize(0x1000, 0, GFP_KERNEL).unwrap();
+        let mut d: KVec<u8> = ok!(KVec::with_capacity(0x1000, GFP_KERNEL));
+        ok!(d.resize(0x1000, 0, GFP_KERNEL));
         for (kc, exp_ord, exp_pred, exp_curr) in
             [(0u32, 1u32, 1u32, 1u32), (1, 2, 1, 2), (2, 3, 2, 3)]
         {
@@ -1026,8 +1065,8 @@ mod tests {
         /* A pipelined parent sets the auxiliary control (stock `kick_tuple`), a held one clears
          * it; the second 0x0a731 write is the program's own clear. */
         assert_eq!(reg_value(&d, 0x0a731), Some(1));
-        let mut held: KVec<u8> = KVec::with_capacity(0x1000, GFP_KERNEL).unwrap();
-        held.resize(0x1000, 0, GFP_KERNEL).unwrap();
+        let mut held: KVec<u8> = ok!(KVec::with_capacity(0x1000, GFP_KERNEL));
+        ok!(held.resize(0x1000, 0, GFP_KERNEL));
         cmd::encode_sksm_compute_m5(
             &mut held,
             &cmd::SksmComputeArgs {
@@ -1085,7 +1124,7 @@ mod tests {
         ]);
         assert_ne!(hdr & (1u64 << 63), 0);
         assert_eq!(r0 >> 43, 39);
-        let rd64 = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        let rd64 = |b: &[u8], o: usize| u64::from_le_bytes(ok!(b[o..o + 8].try_into()));
         assert_eq!(rd64(&ke, 0x140), 0);
 
         /* The G17D forms (stock g17/fw/m5/compute.rs:106-178): the qualified tuple (preemption
@@ -1107,8 +1146,8 @@ mod tests {
         assert_eq!(reg_value(&d, 0x1a540), Some(0x0000_0001_0000_0001));
         assert_eq!(reg_value(&d, 0x0a731), Some(0));
         assert_eq!(rd64(&d, 0x004), 0);
-        assert_eq!(u32::from_le_bytes(d[0xf70..0xf74].try_into().unwrap()), 5);
-        assert_eq!(u32::from_le_bytes(d[0xf20..0xf24].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(ok!(d[0xf70..0xf74].try_into())), 5);
+        assert_eq!(u32::from_le_bytes(ok!(d[0xf20..0xf24].try_into())), 1);
         cmd::encode_sksm_kick_entry(
             &mut ke,
             32,
@@ -1211,7 +1250,7 @@ mod tests {
             ke[0x180], ke[0x181], ke[0x182], ke[0x183], ke[0x184], ke[0x185], ke[0x186], ke[0x187],
         ]);
         assert_eq!(fs_dep, 0xd);
-        let rd64 = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        let rd64 = |b: &[u8], o: usize| u64::from_le_bytes(ok!(b[o..o + 8].try_into()));
         assert_eq!(rd64(&ke, 0x020) & 0xffff_ffff, 0b11);
 
         /* The G17D forms: the fragment kick names its parent's predecessor after the self-parent,
@@ -1257,10 +1296,10 @@ mod tests {
         );
         assert_eq!(rd64(&ke, 0x140), 1 << 62);
 
-        let mut ta: KVec<u8> = KVec::with_capacity(0x1000, GFP_KERNEL).unwrap();
-        let mut fs: KVec<u8> = KVec::with_capacity(0x3000, GFP_KERNEL).unwrap();
-        ta.resize(0x1000, 0, GFP_KERNEL).unwrap();
-        fs.resize(0x3000, 0, GFP_KERNEL).unwrap();
+        let mut ta: KVec<u8> = ok!(KVec::with_capacity(0x1000, GFP_KERNEL));
+        let mut fs: KVec<u8> = ok!(KVec::with_capacity(0x3000, GFP_KERNEL));
+        ok!(ta.resize(0x1000, 0, GFP_KERNEL));
+        ok!(fs.resize(0x3000, 0, GFP_KERNEL));
 
         for few in [false, true] {
             let pkt = uapi::drm_aurora_pkt_render {
@@ -1363,8 +1402,8 @@ mod tests {
                 let mut regs: KVec<(u32, u64)> = KVec::new();
                 for i in 0..n {
                     let off = 0x60 + i * 12;
-                    let reg = u32::from_le_bytes(ta[off..off + 4].try_into().unwrap());
-                    regs.push((reg, rd64(ta, off + 4)), GFP_KERNEL).unwrap();
+                    let reg = u32::from_le_bytes(ok!(ta[off..off + 4].try_into()));
+                    ok!(regs.push((reg, rd64(ta, off + 4)), GFP_KERNEL));
                 }
                 regs
             };
@@ -1380,7 +1419,7 @@ mod tests {
             cmd::encode_sksm_render_m5(&mut ta, &mut fs, &task);
             let bound = ta_regs(&ta);
             assert_eq!(bound.len(), plain.len() + 1);
-            let at = bound.iter().position(|&(r, _)| r == 0x10799).unwrap();
+            let at = ok!(bound.iter().position(|&(r, _)| r == 0x10799));
             assert_eq!(bound[at + 1], (0x1ca48, storage));
             cmd::encode_sksm_render_m5(&mut ta, &mut fs, &rargs);
             let n_ta = u32::from_le_bytes([ta[0x768], ta[0x769], ta[0x76a], ta[0x76b]]) as usize;
@@ -1451,11 +1490,10 @@ mod tests {
     #[test]
     fn test_stamp_slot_fault_publish_and_detach() {
         let mut vm_st: uapi::drm_aurora_vm_status_page = Default::default();
-        let slot = kernel::sync::Arc::pin_init(
+        let slot = ok!(kernel::sync::Arc::pin_init(
             fence::StampSlot::new(7, core::ptr::from_mut(&mut vm_st)),
             GFP_KERNEL,
-        )
-        .unwrap();
+        ));
 
         assert_eq!(vm_st.error, 0);
         slot.note_fault_hardirq(uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT);
@@ -1472,11 +1510,10 @@ mod tests {
         );
         assert_eq!(vm_st.error, EIO.to_errno());
         let mut lost: uapi::drm_aurora_vm_status_page = Default::default();
-        let lost_slot = kernel::sync::Arc::pin_init(
+        let lost_slot = ok!(kernel::sync::Arc::pin_init(
             fence::StampSlot::new(8, core::ptr::from_mut(&mut lost)),
             GFP_KERNEL,
-        )
-        .unwrap();
+        ));
         lost_slot.note_fault_hardirq(uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_LOST);
         assert_eq!(lost.error, ENODEV.to_errno());
 
@@ -1643,7 +1680,7 @@ mod tests {
             attachment(0x40_0000_0000, 0x10_0000),
             attachment(0x40_0100_0000, 0x1000),
         ];
-        let cmd = decode(&list, 2, &two_pairs).unwrap();
+        let cmd = ok!(decode(&list, 2, &two_pairs));
         assert_eq!(
             &cmd.attachments.ranges[..cmd.attachments.count],
             &[
@@ -1890,16 +1927,15 @@ mod tests {
     /// none runs beside another VM's compute (stock g16/engine.rs:203-213 and 1597-1604).
     #[test]
     fn test_classic_mesh_renders_exclude_other_vms() {
-        let slot = kernel::sync::Arc::pin_init(
+        let slot = ok!(kernel::sync::Arc::pin_init(
             fence::StampSlot::new(3, core::ptr::null_mut()),
             GFP_KERNEL,
-        )
-        .unwrap();
-        let (plain, _) = slot.push(false).unwrap();
-        let (mesh, last) = slot.push(false).unwrap();
+        ));
+        let (plain, _) = ok!(slot.push(false));
+        let (mesh, last) = ok!(slot.push(false));
         let mut tr = fw::ClassicEngineTrack::new();
         let mut wait = KVec::new();
-        tr.claim_render(1, false).unwrap();
+        ok!(tr.claim_render(1, false));
         tr.note_render(1, &plain, false);
         tr.release_render(1, false);
         /* Beside VM 1's render, VM 2's render goes on, its mesh render waits. */
@@ -1912,7 +1948,7 @@ mod tests {
         assert!(!tr.render_blockers(1, true, &mut wait));
         assert!(wait.is_empty());
         /* A mesh render of VM 1 holds back VM 2's renders too, from its claim until it ends. */
-        tr.claim_render(1, true).unwrap();
+        ok!(tr.claim_render(1, true));
         assert!(tr.render_blockers(2, false, &mut wait));
         tr.note_render(1, &mesh, true);
         tr.release_render(1, true);
@@ -2092,21 +2128,20 @@ mod tests {
     /// An admitted job ends when its fence signals, or at once if it is never committed.
     #[test]
     fn test_admission_job_ends_with_its_command() {
-        let slot = kernel::sync::Arc::pin_init(
+        let slot = ok!(kernel::sync::Arc::pin_init(
             fence::StampSlot::new(3, core::ptr::null_mut()),
             GFP_KERNEL,
-        )
-        .unwrap();
-        let dropped = admission::Job::new().unwrap();
+        ));
+        let dropped = ok!(admission::Job::new());
         drop(admission::Ticket::new(dropped.clone()));
         assert!(dropped.ended());
         assert!(dropped.wait(1).is_ok());
 
-        let job = admission::Job::new().unwrap();
+        let job = ok!(admission::Job::new());
         let ticket = admission::Ticket::new(job.clone());
         assert!(!job.ended());
         assert_eq!(job.wait(1).err(), Some(ETIMEDOUT));
-        let (fence, stamp) = slot.push(false).unwrap();
+        let (fence, stamp) = ok!(slot.push(false));
         ticket.commit(&fence);
         assert!(!job.ended());
         assert_eq!(slot.retire_hardirq(stamp, 1), 1);
@@ -2124,7 +2159,7 @@ mod tests {
         use uapi::drm_aurora_queue_priority_DRM_AURORA_PRIORITY_MEDIUM as MEDIUM;
         use uapi::drm_aurora_queue_priority_DRM_AURORA_PRIORITY_REALTIME as REALTIME;
         let of = |p, m5| {
-            let s = cmd::SksmPolicy::of(p, m5).unwrap();
+            let s = ok!(cmd::SksmPolicy::of(p, m5));
             (s.prio, s.policy, s.qos_class, s.qos_share)
         };
         assert_eq!(of(HIGH, false), (1, 2, 0x0f, 0x2000));
@@ -2136,8 +2171,8 @@ mod tests {
         assert!(cmd::SksmPolicy::of(REALTIME, false).is_err());
 
         let word = |r: &[u8], o: usize| u32::from_le_bytes([r[o], r[o + 1], r[o + 2], r[o + 3]]);
-        let medium = cmd::SksmPolicy::of(MEDIUM, true).unwrap();
-        let high = cmd::SksmPolicy::of(HIGH, true).unwrap();
+        let medium = ok!(cmd::SksmPolicy::of(MEDIUM, true));
+        let high = ok!(cmd::SksmPolicy::of(HIGH, true));
         let mut rec = [0u8; 0x80];
         cmd::encode_sksm_queue_record(&mut rec, true, 1, 2, 3, 4, &medium, 7);
         assert_eq!(
@@ -2159,7 +2194,7 @@ mod tests {
         );
         assert_eq!(&rec[0x30..0x38], &[0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]);
         let mut g17p = [0u8; 0xc0];
-        let low = cmd::SksmPolicy::of(LOW, false).unwrap();
+        let low = ok!(cmd::SksmPolicy::of(LOW, false));
         cmd::encode_sksm_queue_record(&mut g17p, false, 1, 2, 3, 4, &low, 7);
         assert_eq!(
             (word(&g17p, 0x28), word(&g17p, 0x40), word(&g17p, 0x48)),
@@ -2236,7 +2271,7 @@ mod tests {
             (0x6050, COMMON | WRITES | WHOLE, MATRIX | VISIBLE | NO_QUERY),
         ];
         for (id, takes, comp_takes) in tiers {
-            let spec = chip::lookup_by_id(id).unwrap();
+            let spec = ok!(chip::lookup_by_id(id));
             let lim = ring::RenderLimits::of(spec);
             assert!(render(takes, &lim).is_ok());
             for bit in 0..32 {
@@ -2259,7 +2294,7 @@ mod tests {
 
     #[test]
     fn test_uat_sparse_single_page_and_permissions() {
-        let mut pt = uat::PgTable::new(core::ptr::null_mut()).unwrap();
+        let mut pt = ok!(uat::PgTable::new(core::ptr::null_mut()));
         let ro = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ;
         let wo = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_WRITE;
         let none = 0u32;
@@ -2273,11 +2308,9 @@ mod tests {
         assert_ne!(pte_none & (1u64 << 54), 0);
 
         /* Single-page sparse zero mapping replicates one PA across 4 virtual pages */
-        pt.map_user_range(0x1_0000_0000, 0x6000_0000, 4 * 16384, ro, true)
-            .unwrap();
+        ok!(pt.map_user_range(0x1_0000_0000, 0x6000_0000, 4 * 16384, ro, true));
         /* Replacing a live sparse PTE with a real mapping */
-        pt.map_user_range(0x1_0000_0000, 0x7000_0000, 16384, ro, true)
-            .unwrap();
+        ok!(pt.map_user_range(0x1_0000_0000, 0x7000_0000, 16384, ro, true));
         assert_eq!(pt.lookup(0x1_0000_0000) & uat::PTE_ADDR_MASK, 0x7000_0000);
         for i in 1..4u64 {
             let pte = pt.lookup(0x1_0000_0000 + i * 16384);
@@ -2299,17 +2332,14 @@ mod tests {
         let mut notif = [0u8; 0x118];
         cmd::encode_classic_notifier(&mut notif, 0xffff_fc20_0000_4000, 7);
         assert_eq!(
-            u64::from_le_bytes(notif[0x00..0x08].try_into().unwrap()),
+            u64::from_le_bytes(ok!(notif[0x00..0x08].try_into())),
             0xffff_fc20_0000_4000
         );
-        assert_eq!(u32::from_le_bytes(notif[0x24..0x28].try_into().unwrap()), 7);
-        assert_eq!(
-            u32::from_le_bytes(notif[0x114..0x118].try_into().unwrap()),
-            1
-        );
+        assert_eq!(u32::from_le_bytes(ok!(notif[0x24..0x28].try_into())), 7);
+        assert_eq!(u32::from_le_bytes(ok!(notif[0x114..0x118].try_into())), 1);
 
-        let mut qbuf: KVec<u8> = KVec::with_capacity(0x24c0, GFP_KERNEL).unwrap();
-        qbuf.resize(0x24c0, 0, GFP_KERNEL).unwrap();
+        let mut qbuf: KVec<u8> = ok!(KVec::with_capacity(0x24c0, GFP_KERNEL));
+        ok!(qbuf.resize(0x24c0, 0, GFP_KERNEL));
         /* Verify both M4 (is_g15s=false, header=0x80) and M3 Pro (is_g15s=true, header=0x88) */
         for (is_g15s, hdr) in [(false, 0x80u64), (true, 0x88u64)] {
             cmd::encode_classic_qinfo(
@@ -2322,15 +2352,15 @@ mod tests {
                 0xffff_fc20_0005_0000,
             );
             assert_eq!(
-                u64::from_le_bytes(qbuf[0x18..0x20].try_into().unwrap()),
+                u64::from_le_bytes(ok!(qbuf[0x18..0x20].try_into())),
                 0xffff_fc20_0004_0000 + hdr
             );
             assert_eq!(
-                u64::from_le_bytes(qbuf[0x78..0x80].try_into().unwrap()),
+                u64::from_le_bytes(ok!(qbuf[0x78..0x80].try_into())),
                 0xffff_fc20_0005_0000
             );
             assert_eq!(
-                u64::from_le_bytes(qbuf[0x80..0x88].try_into().unwrap()),
+                u64::from_le_bytes(ok!(qbuf[0x80..0x88].try_into())),
                 if is_g15s { 4 } else { 0 }
             );
         }
@@ -2339,47 +2369,49 @@ mod tests {
     #[test]
     fn test_initdata_mmio_regmap_all_chips() {
         let entry_sz = core::mem::size_of::<abi::FwRegmapEntry>();
-        let mut hw: KVec<u8> = KVec::with_capacity(0x2000, GFP_KERNEL).unwrap();
-        hw.resize(0x2000, 0, GFP_KERNEL).unwrap();
+        let mut hw: KVec<u8> = ok!(KVec::with_capacity(0x2000, GFP_KERNEL));
+        ok!(hw.resize(0x2000, 0, GFP_KERNEL));
         for spec in &chip::CHIPS {
             hw.fill(0);
             initdata::populate_mmio_regmap(spec, spec.default_sgx_phys, None, &mut hw);
             /* Slot 0 is always populated with a non-zero physical base and FW aperture VA */
-            let base_pa = u64::from_le_bytes(hw[0x640..0x648].try_into().unwrap());
-            let va_start = u64::from_le_bytes(hw[0x648..0x650].try_into().unwrap());
+            let base_pa = u64::from_le_bytes(ok!(hw[0x640..0x648].try_into()));
+            let va_start = u64::from_le_bytes(ok!(hw[0x648..0x650].try_into()));
             assert_ne!(base_pa, 0);
             assert!(va_start >= initdata::FW_MMIO_APERTURE_42BIT);
             /* Slot 17 (SGX base) must be populated on EVERY Apple Silicon GPU */
             let s17 = 0x640 + 17 * entry_sz;
-            let s17_pa = u64::from_le_bytes(hw[s17..s17 + 8].try_into().unwrap());
-            let s17_sz = u32::from_le_bytes(hw[s17 + 0x10..s17 + 0x14].try_into().unwrap());
+            let s17_pa = u64::from_le_bytes(ok!(hw[s17..s17 + 8].try_into()));
+            let s17_sz = u32::from_le_bytes(ok!(hw[s17 + 0x10..s17 + 0x14].try_into()));
             assert_eq!(s17_pa, spec.default_sgx_phys);
             assert_ne!(s17_sz, 0);
             /* M5 Pro/Max/Ultra (T6050) MCC slot 3 instances are spaced by 32 MiB (0x200_0000) */
             if spec.chip_id == 0x6050 {
-                let s3 = spec.mmio.windows.iter().find(|win| win.slot == 3).unwrap();
+                let s3 = ok!(spec.mmio.windows.iter().find(|win| win.slot == 3));
                 for i in 1..s3.count() {
                     assert_eq!(s3.instance(i) - s3.instance(i - 1), 0x200_0000);
                 }
-                let total = u32::from_le_bytes(
-                    hw[0x640 + 3 * entry_sz + 0x10..0x640 + 3 * entry_sz + 0x14]
-                        .try_into()
-                        .unwrap(),
-                );
+                let total = u32::from_le_bytes(ok!(hw
+                    [0x640 + 3 * entry_sz + 0x10..0x640 + 3 * entry_sz + 0x14]
+                    .try_into()));
                 assert_eq!(total, s3.elem_size * s3.count() as u32);
             }
         }
         /* The M5 Ultra's windows of both dies (stock g17/fw/m5/initdata.rs:3884-3917): slot 20
          * twelve cluster windows, the last four off the 2 MiB grid, slot 24 four per die. */
-        let ultra = chip::select_t6050(0x0b06_1100, 0x0002_040a).unwrap();
-        let win = |slot: u8| ultra.mmio.windows.iter().find(|w| w.slot == slot).unwrap();
+        let ultra = ok!(chip::select_t6050(0x0b06_1100, 0x0002_040a));
+        let win = |slot: u8| ultra.mmio.windows.iter().find(|w| w.slot == slot);
         assert_eq!(
-            (win(3).count(), win(20).count(), win(24).count()),
+            (
+                ok!(win(3)).count(),
+                ok!(win(20)).count(),
+                ok!(win(24)).count()
+            ),
             (8, 12, 8)
         );
-        assert_eq!(win(20).instance(8), 0x35a_8000);
-        assert_eq!(win(24).instance(4), 0x40_00ec_0000);
-        assert_eq!((win(13).count(), win(59).count()), (1, 4));
+        assert_eq!(ok!(win(20)).instance(8), 0x35a_8000);
+        assert_eq!(ok!(win(24)).instance(4), 0x40_00ec_0000);
+        assert_eq!((ok!(win(13)).count(), ok!(win(59)).count()), (1, 4));
         hw.fill(0);
         initdata::populate_mmio_regmap(ultra, ultra.default_sgx_phys, None, &mut hw);
         for (slot, total) in [
@@ -2388,9 +2420,12 @@ mod tests {
             (59, 4 * 0x60000),
         ] {
             let o = 0x640 + slot * entry_sz;
-            let pa = u64::from_le_bytes(hw[o..o + 8].try_into().unwrap());
-            let sz = u32::from_le_bytes(hw[o + 0x10..o + 0x14].try_into().unwrap());
-            assert_eq!(pa, ultra.default_sgx_phys + win(slot as u8).instance(0));
+            let pa = u64::from_le_bytes(ok!(hw[o..o + 8].try_into()));
+            let sz = u32::from_le_bytes(ok!(hw[o + 0x10..o + 0x14].try_into()));
+            assert_eq!(
+                pa,
+                ultra.default_sgx_phys + ok!(win(slot as u8)).instance(0)
+            );
             assert_eq!(sz, total);
         }
     }
@@ -2492,11 +2527,11 @@ mod tests {
 
     #[test]
     fn test_m5_region_c_freelist_and_canonical_resv() {
-        let mut rc: KVec<u8> = KVec::with_capacity(0x1ca0, GFP_KERNEL).unwrap();
-        rc.resize(0x1ca0, 0, GFP_KERNEL).unwrap();
+        let mut rc: KVec<u8> = ok!(KVec::with_capacity(0x1ca0, GFP_KERNEL));
+        ok!(rc.resize(0x1ca0, 0, GFP_KERNEL));
         initdata::encode_m5_region_c(&mut rc, 13, 0x1_8244, 3500);
-        let rd32 = |off: usize| -> u32 { u32::from_le_bytes(rc[off..off + 4].try_into().unwrap()) };
-        let rd16 = |off: usize| -> u16 { u16::from_le_bytes(rc[off..off + 2].try_into().unwrap()) };
+        let rd32 = |off: usize| -> u32 { u32::from_le_bytes(ok!(rc[off..off + 4].try_into())) };
+        let rd16 = |off: usize| -> u16 { u16::from_le_bytes(ok!(rc[off..off + 2].try_into())) };
         /* Base + common26 (+4 shift at 0x38) + M5 shifts */
         assert_eq!(rd32(0x0024), 0xbb8);
         assert_eq!(rd32(0x0030), 1);
@@ -2542,8 +2577,8 @@ mod tests {
             0x4000,
             false,
         );
-        assert_eq!(u32::from_le_bytes(fl[0x7c..0x80].try_into().unwrap()), 1);
-        assert_eq!(u32::from_le_bytes(fl[0x80..0x84].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(ok!(fl[0x7c..0x80].try_into())), 1);
+        assert_eq!(u32::from_le_bytes(ok!(fl[0x80..0x84].try_into())), 1);
         cmd::encode_sksm_freelist_m5(
             &mut fl,
             129,
@@ -2556,11 +2591,11 @@ mod tests {
             0x4000,
             true,
         );
-        assert_eq!(u32::from_le_bytes(fl[0x7c..0x80].try_into().unwrap()), 0);
-        assert_eq!(u32::from_le_bytes(fl[0x80..0x84].try_into().unwrap()), 4);
+        assert_eq!(u32::from_le_bytes(ok!(fl[0x7c..0x80].try_into())), 0);
+        assert_eq!(u32::from_le_bytes(ok!(fl[0x80..0x84].try_into())), 4);
 
         /* M5 canonical arena [0x80..0x90) is reserved while Mesa RO shadow [0x60..0x80) stays open */
-        let m5 = chip::CHIPS.iter().find(|c| c.chip_id == 0x6050).unwrap();
+        let m5 = ok!(chip::CHIPS.iter().find(|c| c.chip_id == 0x6050));
         assert!(vm::Vm::va_overlaps_reserved(
             m5,
             0x10_0000_0000,
@@ -2605,8 +2640,8 @@ mod tests {
          * ranges teardown unmaps are page aligned and disjoint, each lower-table range is also
          * a client range (so one unbind plus the graph's drop removes both), all of it sits in
          * VA the driver reserves from user VM_BIND, and graphs of different QIDs never overlap. */
-        let m5 = chip::lookup_by_id(0x6050).unwrap();
-        let g17p = chip::lookup_by_id(0x8140).unwrap();
+        let m5 = ok!(chip::lookup_by_id(0x6050));
+        let g17p = ok!(chip::lookup_by_id(0x8140));
         let page = chip::PAGE_SIZE as u64;
         for (spec, is_m5) in [(g17p, false), (m5, true)] {
             let mut all: KVec<(u64, u64)> = KVec::new();
@@ -2624,7 +2659,7 @@ mod tests {
                         va + n - page,
                         va + n
                     ));
-                    all.push((va, n), GFP_KERNEL).unwrap();
+                    ok!(all.push((va, n), GFP_KERNEL));
                 }
             };
             for qid in 32..64u32 {
@@ -2718,16 +2753,16 @@ mod tests {
             let l = queue::SksmPoolLayout::new(is_m5, is_render, gva);
             assert!(l.table_bytes < l.total);
             assert_eq!(l.total, l.table_bytes + l.blocks * l.blk_bytes);
-            let mut fresh: KVVec<u8> = KVVec::with_capacity(l.table_bytes, GFP_KERNEL).unwrap();
-            fresh.resize(l.table_bytes, 0, GFP_KERNEL).unwrap();
+            let mut fresh: KVVec<u8> = ok!(KVVec::with_capacity(l.table_bytes, GFP_KERNEL));
+            ok!(fresh.resize(l.table_bytes, 0, GFP_KERNEL));
             l.encode_tables(&mut fresh);
             let first_block = gva + l.table_bytes as u64;
-            let rd = |b: &[u8], off: usize| u64::from_le_bytes(b[off..off + 8].try_into().unwrap());
+            let rd = |b: &[u8], off: usize| u64::from_le_bytes(ok!(b[off..off + 8].try_into()));
             /* Page entry 0 is the first page of block 0 on both formats. */
             assert_eq!(rd(&fresh, 0), first_block);
             /* A previous owner's planted address is undone by a re-seed. */
-            let mut dirty: KVVec<u8> = KVVec::with_capacity(l.table_bytes, GFP_KERNEL).unwrap();
-            dirty.resize(l.table_bytes, 0xa5, GFP_KERNEL).unwrap();
+            let mut dirty: KVVec<u8> = ok!(KVVec::with_capacity(l.table_bytes, GFP_KERNEL));
+            ok!(dirty.resize(l.table_bytes, 0xa5, GFP_KERNEL));
             l.encode_tables(&mut dirty);
             assert!(dirty[..] == fresh[..]);
             if !is_m5 {
@@ -2763,20 +2798,16 @@ mod tests {
         };
         const BYTES: usize = 0x48000;
         let stride: u64 = 0x28000;
-        let mut blocks: KVec<u64> = KVec::with_capacity(112, GFP_KERNEL).unwrap();
+        let mut blocks: KVec<u64> = ok!(KVec::with_capacity(112, GFP_KERNEL));
         for i in 0..48u64 {
-            blocks
-                .push(0x10_02e0_0000 + i * stride, GFP_KERNEL)
-                .unwrap();
+            ok!(blocks.push(0x10_02e0_0000 + i * stride, GFP_KERNEL));
         }
         for i in 0..64u64 {
-            blocks
-                .push(0x10_4200_8000 + i * stride, GFP_KERNEL)
-                .unwrap();
+            ok!(blocks.push(0x10_4200_8000 + i * stride, GFP_KERNEL));
         }
         let graph = |n: usize| {
-            let mut out: KVVec<u8> = KVVec::with_capacity(BYTES, GFP_KERNEL).unwrap();
-            out.resize(BYTES, 0, GFP_KERNEL).unwrap();
+            let mut out: KVVec<u8> = ok!(KVVec::with_capacity(BYTES, GFP_KERNEL));
+            ok!(out.resize(BYTES, 0, GFP_KERNEL));
             cmd::encode_sksm_pb_graph(
                 &mut out,
                 false,
@@ -2797,7 +2828,7 @@ mod tests {
 
         /* An idle growth of a fresh heap leaves the graph a fresh one of the grown size. */
         let mut g = graph(48);
-        let r = cmd::encode_sksm_pb_growth(&mut g, 48, &blocks[48..], true).unwrap();
+        let r = ok!(cmd::encode_sksm_pb_growth(&mut g, 48, &blocks[48..], true));
         assert_eq!(
             r,
             cmd::SksmPbGrowth {
@@ -2814,7 +2845,7 @@ mod tests {
         put_u32(&mut g, CTL + 8, 5);
         let mut before = graph(48);
         put_u32(&mut before, CTL + 8, 5);
-        let r = cmd::encode_sksm_pb_growth(&mut g, 48, &blocks[48..], false).unwrap();
+        let r = ok!(cmd::encode_sksm_pb_growth(&mut g, 48, &blocks[48..], false));
         assert_eq!(
             r,
             cmd::SksmPbGrowth {
@@ -2835,7 +2866,7 @@ mod tests {
         put_u32(&mut g, CTL, 0xd10);
         put_u32(&mut g, CTL + 4, 0xd10);
         put_u32(&mut g, CTL + 8, 0xcd0);
-        let r = cmd::encode_sksm_pb_growth(&mut g, 64, &blocks[48..], true).unwrap();
+        let r = ok!(cmd::encode_sksm_pb_growth(&mut g, 64, &blocks[48..], true));
         assert_eq!(
             r,
             cmd::SksmPbGrowth {
@@ -2895,8 +2926,8 @@ mod tests {
             for (i, b) in blocks.iter_mut().take(nblocks).enumerate() {
                 *b = 0x10_02e0_0000 + (i as u64) * stride;
             }
-            let mut fresh: KVVec<u8> = KVVec::with_capacity(total, GFP_KERNEL).unwrap();
-            fresh.resize(total, 0, GFP_KERNEL).unwrap();
+            let mut fresh: KVVec<u8> = ok!(KVVec::with_capacity(total, GFP_KERNEL));
+            ok!(fresh.resize(total, 0, GFP_KERNEL));
             cmd::encode_sksm_pb_graph(
                 &mut fresh,
                 is_m5,
@@ -2909,8 +2940,8 @@ mod tests {
                 0x10_0206_0000,
                 3,
             );
-            let mut graph: KVVec<u8> = KVVec::with_capacity(total, GFP_KERNEL).unwrap();
-            graph.extend_from_slice(&fresh, GFP_KERNEL).unwrap();
+            let mut graph: KVVec<u8> = ok!(KVVec::with_capacity(total, GFP_KERNEL));
+            ok!(graph.extend_from_slice(&fresh, GFP_KERNEL));
             /* The page list alone (the part the client can write) re-encodes exactly. */
             let (off, len, _) = cmd::sksm_pb_page_list_geometry(is_m5);
             graph[off..off + len].fill(0xee);
@@ -2981,8 +3012,8 @@ mod tests {
          * `create` leaves them, on the M5 Pro's and the M5 Max's geometry, render pair and
          * compute QID alike, whatever firmware and the previous owner left in them. Only the
          * control's firmware-completed counter differs: it carries the host submitted count. */
-        let rd32 = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
-        let rd64 = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        let rd32 = |b: &[u8], o: usize| u32::from_le_bytes(ok!(b[o..o + 4].try_into()));
+        let rd64 = |b: &[u8], o: usize| u64::from_le_bytes(ok!(b[o..o + 8].try_into()));
         let state_va = 0xffff_fe00_0030_0000u64;
         for board in [&chip::M5_J714, &chip::M5_J716C] {
             let dir_entries = board.dir_entries() as usize;
@@ -3009,9 +3040,8 @@ mod tests {
                 let first_block = gva + lay.table_bytes as u64;
                 let pages = lay.blocks * (lay.blk_bytes >> 12);
 
-                let mut created: KVVec<u8> =
-                    KVVec::with_capacity(lay.table_bytes, GFP_KERNEL).unwrap();
-                created.resize(lay.table_bytes, 0, GFP_KERNEL).unwrap();
+                let mut created: KVVec<u8> = ok!(KVVec::with_capacity(lay.table_bytes, GFP_KERNEL));
+                ok!(created.resize(lay.table_bytes, 0, GFP_KERNEL));
                 lay.encode_tables(&mut created);
                 let (mut c_ctrl, mut c_row) = ([0u8; 0x100], [0u8; 0x40]);
                 lay.encode_m5_freelist(slot, state_va, [0; 8], &mut c_ctrl, &mut c_row);
@@ -3053,9 +3083,8 @@ mod tests {
 
                 /* What a previous owner and firmware leave: written-over tables, a cleared
                  * directory entry, and moved cursors and counts in the control and the row. */
-                let mut used: KVVec<u8> =
-                    KVVec::with_capacity(lay.table_bytes, GFP_KERNEL).unwrap();
-                used.resize(lay.table_bytes, 0xa5, GFP_KERNEL).unwrap();
+                let mut used: KVVec<u8> = ok!(KVVec::with_capacity(lay.table_bytes, GFP_KERNEL));
+                ok!(used.resize(lay.table_bytes, 0xa5, GFP_KERNEL));
                 used[..8].fill(0);
                 let (mut u_ctrl, mut u_row) = ([0xeeu8; 0x100], [0xeeu8; 0x40]);
                 let submitted = 0x1234_5678u64;
@@ -3090,10 +3119,10 @@ mod tests {
         /* An owner change writes the Classic UMA manager and PB block list exactly as a new pool
          * has them, whatever firmware or the previous owner left there: no freelist cursor
          * survives, and all of the freelist's seeds are available again. */
-        let mut fresh: KVVec<u8> = KVVec::with_capacity(chip::PAGE_SIZE, GFP_KERNEL).unwrap();
-        fresh.resize(chip::PAGE_SIZE, 0, GFP_KERNEL).unwrap();
-        let mut used: KVVec<u8> = KVVec::with_capacity(chip::PAGE_SIZE, GFP_KERNEL).unwrap();
-        used.resize(chip::PAGE_SIZE, 0xee, GFP_KERNEL).unwrap();
+        let mut fresh: KVVec<u8> = ok!(KVVec::with_capacity(chip::PAGE_SIZE, GFP_KERNEL));
+        ok!(fresh.resize(chip::PAGE_SIZE, 0, GFP_KERNEL));
+        let mut used: KVVec<u8> = ok!(KVVec::with_capacity(chip::PAGE_SIZE, GFP_KERNEL));
+        ok!(used.resize(chip::PAGE_SIZE, 0xee, GFP_KERNEL));
         for d in [&mut fresh, &mut used] {
             vm::Vm::encode_classic_uma_manager(d, 0xffff_fe00_0040_0000, 35, 0xffff_fe00_0041_0000);
         }
@@ -3106,8 +3135,8 @@ mod tests {
         );
         assert!(fresh[0x98..].iter().all(|&b| b == 0));
 
-        fresh.resize(0x8000, 0, GFP_KERNEL).unwrap();
-        used.resize(0x8000, 0xee, GFP_KERNEL).unwrap();
+        ok!(fresh.resize(0x8000, 0, GFP_KERNEL));
+        ok!(used.resize(0x8000, 0xee, GFP_KERNEL));
         vm::Vm::encode_classic_pb_block_list(&mut fresh);
         vm::Vm::encode_classic_pb_block_list(&mut used);
         assert!(fresh[..] == used[..]);
@@ -3183,20 +3212,19 @@ mod tests {
 
     #[test]
     fn test_g17p_collateral_mark() {
-        let slot = kernel::sync::Arc::pin_init(
+        let slot = ok!(kernel::sync::Arc::pin_init(
             fence::StampSlot::new_with_base(10, 0, core::ptr::null_mut()),
             GFP_KERNEL,
-        )
-        .unwrap();
+        ));
         assert!(!slot.collateral_before());
-        let (_first, _) = slot.push(false).unwrap();
+        let (_first, _) = ok!(slot.push(false));
         /* A restart blames the pair as collateral and drops its work: no retirement. */
         slot.note_collateral();
         assert!(slot.collateral_before());
         slot.abort_all(ECANCELED);
         assert!(slot.collateral_before());
         /* Its next work runs and retires: a later blame is a first one again. */
-        let (_next, stamp) = slot.push(false).unwrap();
+        let (_next, stamp) = ok!(slot.push(false));
         assert_eq!(slot.retire_hardirq(stamp, 1), 1);
         assert!(!slot.collateral_before());
         /* No G17P render record: no pass to read. */
@@ -3208,18 +3236,16 @@ mod tests {
     fn test_g17p_restart_marks() {
         use fence::{FwTimes, G17pFront};
         use kernel::dma_fence::RawDmaFence;
-        let slot = kernel::sync::Arc::pin_init(
+        let slot = ok!(kernel::sync::Arc::pin_init(
             fence::StampSlot::new_with_base(11, 0, core::ptr::null_mut()),
             GFP_KERNEL,
-        )
-        .unwrap();
+        ));
         let push = |p: *const u64| {
-            slot.push_full(
-                &mut slot.prepare(false).unwrap(),
+            Value::value(slot.push_full(
+                &mut Value::value(slot.prepare(false))?,
                 None,
                 FwTimes::G17pRender(p),
-            )
-            .unwrap()
+            ))
         };
         // SAFETY: the fences are live; `error` is read after they signalled.
         let error = |f: &kernel::dma_fence::Fence| unsafe { (*f.raw()).error };
@@ -3229,10 +3255,10 @@ mod tests {
         let hung: [u64; 2] = [300, 0];
         let mut later: [u64; 2] = [0, 0];
         let unrun: [u64; 2] = [0, 0];
-        let (f1, s1) = push(done.as_ptr());
-        let (f2, _) = push(hung.as_ptr());
-        let (f3, _) = push(later.as_ptr());
-        let (f4, s4) = push(unrun.as_ptr());
+        let (f1, s1) = ok!(push(done.as_ptr()));
+        let (f2, _) = ok!(push(hung.as_ptr()));
+        let (f3, _) = ok!(push(later.as_ptr()));
+        let (f4, s4) = ok!(push(unrun.as_ptr()));
         /* Stock's `running` skips the finished one; `front` is the first unfinished one. */
         assert_eq!(slot.g17p_running_start(), Some(300));
         assert_eq!(slot.g17p_front(), Some(G17pFront::Started));
@@ -3255,14 +3281,14 @@ mod tests {
         assert_eq!((error(&f3), error(&f4)), (0, ENODATA.to_errno()));
         assert!(!slot.collateral_before());
         /* A restart that drops all the pair's work leaves its mark: a repeat blame convicts. */
-        let (f5, _) = push(hung.as_ptr());
+        let (f5, _) = ok!(push(hung.as_ptr()));
         slot.note_collateral();
         assert_eq!(slot.mark_g17p_restart(false), (1, 0));
         slot.retire_hardirq(s4, 1);
         assert_eq!(error(&f5), ECANCELED.to_errno());
         assert!(slot.collateral_before());
         /* A guilty VM's work all fails with EIO. */
-        let (f6, _) = push(unrun.as_ptr());
+        let (f6, _) = ok!(push(unrun.as_ptr()));
         assert_eq!(slot.mark_g17p_restart(true), (1, 0));
         slot.retire_hardirq(s4, 1);
         assert_eq!(error(&f6), EIO.to_errno());
@@ -3271,23 +3297,22 @@ mod tests {
 
     #[test]
     fn test_progress_since() {
-        let slot = kernel::sync::Arc::pin_init(
+        let slot = ok!(kernel::sync::Arc::pin_init(
             fence::StampSlot::new_with_base(16, 0, core::ptr::null_mut()),
             GFP_KERNEL,
-        )
-        .unwrap();
+        ));
         /* Idle: nothing to watch. */
         assert_eq!(slot.progress_since(), None);
         let before = fence::now_ns();
-        let (_, s1) = slot.push(true).unwrap();
-        let first = slot.progress_since().unwrap();
+        let (_, s1) = ok!(slot.push(true));
+        let first = ok!(slot.progress_since());
         assert!(first >= before);
         /* A command queued behind a pending one does not move the clock. */
-        let (_, s2) = slot.push(true).unwrap();
+        let (_, s2) = ok!(slot.push(true));
         assert_eq!(slot.progress_since(), Some(first));
         /* The first one retires: the next one starts about now. */
         assert_eq!(slot.retire_hardirq(s1, 1), 1);
-        assert!(slot.progress_since().unwrap() >= first);
+        assert!(ok!(slot.progress_since()) >= first);
         /* A moved stage is progress too; on an idle slot it is nothing. */
         let later = fence::now_ns();
         slot.note_progress(later);
@@ -3297,7 +3322,7 @@ mod tests {
         slot.note_progress(fence::now_ns());
         assert_eq!(slot.progress_since(), None);
         /* An aborted slot is idle. */
-        let _ = slot.push(true).unwrap();
+        let _ = ok!(slot.push(true));
         assert!(slot.progress_since().is_some());
         slot.abort_all(ETIMEDOUT);
         assert_eq!(slot.progress_since(), None);
@@ -3306,12 +3331,11 @@ mod tests {
     #[test]
     fn test_fw_wait_sources() {
         use kernel::dma_fence::RawDmaFence;
-        let slot = kernel::sync::Arc::pin_init(
+        let slot = ok!(kernel::sync::Arc::pin_init(
             fence::StampSlot::new_with_base(5, 0, core::ptr::null_mut()),
             GFP_KERNEL,
-        )
-        .unwrap();
-        let (f, _) = slot.push(true).unwrap();
+        ));
+        let (f, _) = ok!(slot.push(true));
         /* A command never exported is waited for on the host. */
         // SAFETY: `f` holds a reference.
         assert_eq!(unsafe { fence::fw_source(f.raw()) }, None);
@@ -3327,7 +3351,7 @@ mod tests {
         assert_eq!(unsafe { fence::fw_source(f.raw()) }, Some(src));
         assert_eq!(src.dep_word(), 0x12_3456_789a | (37 << 40));
         /* The highest QID decodes whole, apart from the source's flags. */
-        let (f2, s2) = slot.push(false).unwrap();
+        let (f2, s2) = ok!(slot.push(false));
         let top = fence::FwSource {
             qid: crate::chip::MAX_QIDS - 1,
             render: false,
@@ -3408,11 +3432,11 @@ mod tests {
     /// Only the M5 Max is offered the attachments that order its two pairs.
     #[test]
     fn test_render_pairs_per_board() {
-        let pro = chip::select_t6050(0x0b03_1100, 0x0011_020a).unwrap();
-        let max = chip::select_t6050(0x0b04_1100, 0x0011_040a).unwrap();
+        let pro = ok!(chip::select_t6050(0x0b03_1100, 0x0011_020a));
+        let max = ok!(chip::select_t6050(0x0b04_1100, 0x0011_040a));
         assert_eq!(pro.render_pairs(), 1);
         assert_eq!(max.render_pairs(), 2);
-        assert_eq!(chip::lookup_by_id(0x6030).unwrap().render_pairs(), 1);
+        assert_eq!(ok!(chip::lookup_by_id(0x6030)).render_pairs(), 1);
         assert_eq!(queue::render_depth(true, pro.render_pairs()), 64);
         assert_eq!(queue::render_depth(true, 1), queue::sksm_render_slots(true));
         assert_eq!(queue::render_depth(true, max.render_pairs()), 32);
@@ -3473,13 +3497,13 @@ mod tests {
                 cmd.render.render_flags =
                     uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS;
             }
-            Footprint::of(&cmd).unwrap()
+            Footprint::of(&cmd)
         };
         assert!(Footprint::of(&ring::DecodedCmd::zeroed()).is_none());
-        let mine = fp(0, false);
-        let near = fp(0x800, false);
-        let nearer = fp(0x400, false);
-        let far = fp(0x10000, false);
+        let mine = ok!(fp(0, false));
+        let near = ok!(fp(0x800, false));
+        let nearer = ok!(fp(0x400, false));
+        let far = ok!(fp(0x10000, false));
         assert_eq!(render_join(&mine, [(1, 3, &near)]), Some(1));
         assert_eq!(render_join(&mine, [(1, 3, &far)]), None);
         assert_eq!(
@@ -3491,8 +3515,8 @@ mod tests {
             Some(0)
         );
         /* Two whole-attachment renders never order on each other. */
-        let whole = fp(0, true);
-        assert_eq!(render_join(&whole, [(0, 3, &fp(0x800, true))]), None);
+        let whole = ok!(fp(0, true));
+        assert_eq!(render_join(&whole, [(0, 3, &ok!(fp(0x800, true)))]), None);
         assert_eq!(render_join(&whole, [(0, 3, &near)]), Some(0));
         /* The joined pair takes the render below its depth, else the least loaded other. */
         let depth = queue::render_depth(true, 2);
@@ -3523,19 +3547,17 @@ mod tests {
         assert_eq!(render_heavy_run(2, 3000, 3000 + heavy - 1), 0);
 
         /* A render slot folds its retired renders' tiling start and fragment end. */
-        let slot = kernel::sync::Arc::pin_init(
+        let slot = ok!(kernel::sync::Arc::pin_init(
             fence::StampSlot::new_with_base(41, 0, core::ptr::null_mut()),
             GFP_KERNEL,
-        )
-        .unwrap();
+        ));
         let mut records = [[0u64; 4]; 2];
         let mut stamps = [0u64; 2];
         for (rec, s) in records.iter_mut().zip(stamps.iter_mut()) {
             *rec = [1000, 1100, 1200, 1000 + heavy];
-            let mut prep = slot.prepare(false).unwrap();
-            let (_, stamp) = slot
-                .push_full(&mut prep, None, fence::FwTimes::M5Render(rec.as_ptr()))
-                .unwrap();
+            let mut prep = ok!(slot.prepare(false));
+            let (_, stamp) =
+                ok!(slot.push_full(&mut prep, None, fence::FwTimes::M5Render(rec.as_ptr())));
             *s = stamp;
         }
         assert!(!slot.sustained());
@@ -3573,17 +3595,15 @@ mod tests {
         assert_eq!(heavy_run(4, 10, 11), 3);
         assert_eq!(heavy_run(3, 20, 10), 0);
 
-        let slot = kernel::sync::Arc::pin_init(
+        let slot = ok!(kernel::sync::Arc::pin_init(
             fence::StampSlot::new_with_base(40, 0, core::ptr::null_mut()),
             GFP_KERNEL,
-        )
-        .unwrap();
+        ));
         let mut stamps = [0u64; 2];
         for (i, s) in stamps.iter_mut().enumerate() {
-            let mut prep = slot.prepare(true).unwrap();
-            let (_, stamp) = slot
-                .push_full(&mut prep, None, fence::FwTimes::M5Compute([0; 2]))
-                .unwrap();
+            let mut prep = ok!(slot.prepare(true));
+            let (_, stamp) =
+                ok!(slot.push_full(&mut prep, None, fence::FwTimes::M5Compute([0; 2])));
             slot.set_kick(stamp, 0x200 + i as u64);
             slot.note_compute_record(0x200 + i as u64, 1000, 1000 + heavy);
             *s = stamp;
@@ -3600,14 +3620,13 @@ mod tests {
     /// record alone; on G17P once its record is in.
     #[test]
     fn test_compute_front_finished() {
-        let slot = kernel::sync::Arc::pin_init(
+        let slot = ok!(kernel::sync::Arc::pin_init(
             fence::StampSlot::new_with_base(40, 0, core::ptr::null_mut()),
             GFP_KERNEL,
-        )
-        .unwrap();
+        ));
         let push = |kick: u64, times: fence::FwTimes| {
-            let mut prep = slot.prepare(true).unwrap();
-            let (_, s) = slot.push_full(&mut prep, None, times).unwrap();
+            let mut prep = ok!(slot.prepare(true));
+            let (_, s) = ok!(slot.push_full(&mut prep, None, times));
             slot.set_kick(s, kick);
             s
         };
@@ -3638,25 +3657,24 @@ mod tests {
     fn test_fw_wait_timeline_leaves() {
         use kernel::dma_fence::{FenceChain, RawDmaFence};
         let new_slot = |qid| {
-            kernel::sync::Arc::pin_init(
+            Value::value(kernel::sync::Arc::pin_init(
                 fence::StampSlot::new_with_base(qid, 0, core::ptr::null_mut()),
                 GFP_KERNEL,
-            )
-            .unwrap()
+            ))
         };
-        let (compute, render) = (new_slot(33), new_slot(6));
+        let (compute, render) = (ok!(new_slot(33)), ok!(new_slot(6)));
         /* A timeline two queues take turns on, 24 points deep: more points in flight than a
          * KICK waits for in firmware. Each queue's latest point covers its earlier ones. */
-        let timeline = kernel::drm::syncobj::SyncObj::new_kunit().unwrap();
+        let timeline = ok!(kernel::drm::syncobj::SyncObj::new_kunit());
         let mut last = [None, None];
         for point in 1..=24u64 {
             let i = usize::from(point % 2 == 0);
-            let (f, s) = [&compute, &render][i].push(i == 0).unwrap();
-            timeline.add_point(FenceChain::new().unwrap(), &f, point);
+            let (f, s) = ok!([&compute, &render][i].push(i == 0));
+            timeline.add_point(ok!(FenceChain::new()), &f, point);
             last[i] = Some((f, s));
         }
-        let head = timeline.fence_get().unwrap();
-        let point = head.chain_find_seqno(24).unwrap().unwrap();
+        let head = ok!(timeline.fence_get());
+        let point = ok!(ok!(head.chain_find_seqno(24)));
         let mut leaves = [const { None }; 8];
         assert_eq!(shim::fence_leaves(&point, &mut leaves), Some(2));
         let raw = |l: &Option<kernel::dma_fence::Fence>| l.as_ref().map(|l| l.raw());
@@ -3664,12 +3682,12 @@ mod tests {
         assert!(want.contains(&raw(&leaves[0])) && want.contains(&raw(&leaves[1])));
         assert_ne!(raw(&leaves[0]), raw(&leaves[1]));
         /* Once one queue's points have all signalled, only the other's latest is left. */
-        let (_, s) = last[0].as_ref().unwrap();
+        let (_, s) = ok!(last[0].as_ref());
         assert_eq!(compute.retire_hardirq(*s, 1), 12);
         let mut leaves = [const { None }; 1];
         assert_eq!(shim::fence_leaves(&point, &mut leaves), Some(1));
         assert_eq!(raw(&leaves[0]), want[1]);
-        let (_, s) = last[1].as_ref().unwrap();
+        let (_, s) = ok!(last[1].as_ref());
         assert_eq!(render.retire_hardirq(*s, 1), 12);
         assert_eq!(shim::fence_leaves(&point, &mut leaves), Some(0));
     }
@@ -3678,19 +3696,18 @@ mod tests {
     fn test_classic_vm_compute_pipes() {
         use kernel::dma_fence::RawDmaFence;
         let slot = |qid| {
-            kernel::sync::Arc::pin_init(
+            Value::value(kernel::sync::Arc::pin_init(
                 fence::StampSlot::new_with_base(qid, 0, core::ptr::null_mut()),
                 GFP_KERNEL,
-            )
-            .unwrap()
+            ))
         };
-        let (a, b) = (slot(8), slot(9));
-        let (fa, _) = a.push(true).unwrap();
-        let (fb, _) = b.push(true).unwrap();
+        let (a, b) = (ok!(slot(8)), ok!(slot(9)));
+        let (fa, _) = ok!(a.push(true));
+        let (fb, _) = ok!(b.push(true));
         let ctx = |f: &kernel::dma_fence::Fence| shim::fence_context_seqno(f.raw()).0;
         let mut active = KVec::new();
-        active.push((1u32, fa.clone()), GFP_KERNEL).unwrap();
-        active.push((2u32, fb.clone()), GFP_KERNEL).unwrap();
+        ok!(active.push((1u32, fa.clone()), GFP_KERNEL));
+        ok!(active.push((2u32, fb.clone()), GFP_KERNEL));
         let none: [u32; 0] = [];
         /* A pipe with the VM's compute in flight takes more of it. */
         assert!(fw::vm_pipe_blocker(&active, &none, 1, ctx(&fa), 1).is_none());
@@ -3723,21 +3740,17 @@ mod tests {
         };
         // SAFETY: `f` holds a reference.
         let error = |f: &kernel::dma_fence::Fence| unsafe { (*f.raw()).error };
-        let comp = kernel::sync::Arc::pin_init(
+        let comp = ok!(kernel::sync::Arc::pin_init(
             fence::StampSlot::new_with_base(6, 0, core::ptr::null_mut()),
             GFP_KERNEL,
-        )
-        .unwrap();
-        let rend = kernel::sync::Arc::pin_init(
+        ));
+        let rend = ok!(kernel::sync::Arc::pin_init(
             fence::StampSlot::new_with_base(7, 0, core::ptr::null_mut()),
             GFP_KERNEL,
-        )
-        .unwrap();
-        let (c, sc) = comp.push(true).unwrap();
-        let (r, sr) = rend.push(false).unwrap();
-        let out = shim::OutFence::new()
-            .unwrap()
-            .arm(&[c.raw(), r.raw()], None);
+        ));
+        let (c, sc) = ok!(comp.push(true));
+        let (r, sr) = ok!(rend.push(false));
+        let out = ok!(shim::OutFence::new()).arm(&[c.raw(), r.raw()], None);
         /* Waited for elsewhere, it stands for its children. */
         let mut leaves = [const { None }; 8];
         assert_eq!(shim::fence_leaves(&out, &mut leaves), Some(2));
@@ -3751,28 +3764,26 @@ mod tests {
         assert_eq!(error(&out), 0);
         assert_eq!(shim::fence_leaves(&out, &mut leaves[3..]), Some(0));
         /* A child's error is its error; armed with one, it keeps that one. */
-        let (c, _) = comp.push(true).unwrap();
-        let out = shim::OutFence::new().unwrap().arm(&[c.raw()], None);
+        let (c, _) = ok!(comp.push(true));
+        let out = ok!(shim::OutFence::new()).arm(&[c.raw()], None);
         comp.abort_all(ETIMEDOUT);
         assert!(shim::fence_is_signaled(out.raw()));
         assert_eq!(error(&out), ETIMEDOUT.to_errno());
-        let (c, _) = comp.push(true).unwrap();
-        let out = shim::OutFence::new().unwrap().arm(&[c.raw()], Some(EIO));
+        let (c, _) = ok!(comp.push(true));
+        let out = ok!(shim::OutFence::new()).arm(&[c.raw()], Some(EIO));
         comp.abort_all(ETIMEDOUT);
         assert!(shim::fence_is_signaled(out.raw()));
         assert_eq!(error(&out), EIO.to_errno());
         /* With every child ended already, it is signalled when armed. */
-        let out = shim::OutFence::new().unwrap().arm(&[c.raw()], None);
+        let out = ok!(shim::OutFence::new()).arm(&[c.raw()], None);
         assert!(signaled(&out));
         assert_eq!(error(&out), ETIMEDOUT.to_errno());
-        let out = shim::OutFence::new()
-            .unwrap()
-            .arm(&[core::ptr::null_mut()], Some(EIO));
+        let out = ok!(shim::OutFence::new()).arm(&[core::ptr::null_mut()], Some(EIO));
         assert!(signaled(&out));
         assert_eq!(error(&out), EIO.to_errno());
         /* A kept kick's fence: pending, and its own leaf, until it is resolved. */
-        let (c, sc) = comp.push(true).unwrap();
-        let out = shim::OutFence::new().unwrap().defer();
+        let (c, sc) = ok!(comp.push(true));
+        let out = ok!(shim::OutFence::new()).defer();
         assert!(!shim::fence_is_signaled(out.raw()));
         assert_eq!(shim::fence_leaves(&out, &mut leaves[3..4]), Some(1));
         shim::out_resolve(&out, &[c.raw()], None);
@@ -3782,27 +3793,31 @@ mod tests {
         assert!(signaled(&out));
         assert_eq!(error(&out), 0);
         /* Resolved with nothing pending and an error: ended at once with it. */
-        let out = shim::OutFence::new().unwrap().defer();
+        let out = ok!(shim::OutFence::new()).defer();
         shim::out_resolve(&out, &[], Some(ECANCELED));
         assert!(signaled(&out));
         assert_eq!(error(&out), ECANCELED.to_errno());
         /* Three compute channels and two render pairs: five children, the most it takes. */
         let new_slot = |q| {
-            kernel::sync::Arc::pin_init(
+            Value::value(kernel::sync::Arc::pin_init(
                 fence::StampSlot::new_with_base(q, 0, core::ptr::null_mut()),
                 GFP_KERNEL,
-            )
-            .unwrap()
+            ))
         };
-        let slots = [new_slot(20), new_slot(21), new_slot(22), new_slot(23)];
-        let (r, sr) = rend.push(false).unwrap();
-        let pushed = [
-            slots[0].push(true).unwrap(),
-            slots[1].push(true).unwrap(),
-            slots[2].push(true).unwrap(),
-            slots[3].push(false).unwrap(),
+        let slots = [
+            ok!(new_slot(20)),
+            ok!(new_slot(21)),
+            ok!(new_slot(22)),
+            ok!(new_slot(23)),
         ];
-        let out = shim::OutFence::new().unwrap().arm(
+        let (r, sr) = ok!(rend.push(false));
+        let pushed = [
+            ok!(slots[0].push(true)),
+            ok!(slots[1].push(true)),
+            ok!(slots[2].push(true)),
+            ok!(slots[3].push(false)),
+        ];
+        let out = ok!(shim::OutFence::new()).arm(
             &[
                 pushed[0].0.raw(),
                 pushed[1].0.raw(),
@@ -3978,17 +3993,18 @@ mod tests {
 
         let ms = Delta::from_millis;
         let (kept, bulks) = (AtomicU32::new(0), AtomicU32::new(0));
-        let g = |done: bool| TestGraph {
-            retained: KBox::new(
-                TestRetained {
-                    bytes: [0; 64],
-                    drops: &kept,
-                },
-                GFP_KERNEL,
-            )
-            .unwrap(),
-            bulk: Some(TestBulk(&bulks)),
-            done,
+        let g = |done: bool| {
+            Some(TestGraph {
+                retained: Value::value(KBox::new(
+                    TestRetained {
+                        bytes: [0; 64],
+                        drops: &kept,
+                    },
+                    GFP_KERNEL,
+                ))?,
+                bulk: Some(TestBulk(&bulks)),
+                done,
+            })
         };
         let t0 = Instant::<Monotonic>::now();
 
@@ -4002,12 +4018,12 @@ mod tests {
         /* Graphs go back to slots 1, 2, 4 and 6. Before the idle time nothing is freed and the
          * shrink waits for the rest of it. */
         for i in [1, 2, 4, 6] {
-            pool.put(i, g(true), t0);
+            pool.put(i, ok!(g(true)), t0);
         }
         assert_eq!(pool.occupied(), 0b0101_0110);
         assert_eq!(pool.warm(), 0b0101_0110);
         assert_eq!(pool.shrink_step(t0 + ms(3000), 0), Wait(Some(ms(2000))));
-        pool.put(7, g(true), t0 + ms(4000));
+        pool.put(7, ok!(g(true)), t0 + ms(4000));
         /* At 5 s the bulk of the graphs idle since t0 goes, one per step, all but the floor: the
          * lowest warm one, which the next checkout takes. Slot 7, back at 4 s, has 4 s left.
          * Every graph keeps its slot and its retained set. */
@@ -4031,7 +4047,7 @@ mod tests {
         assert_eq!(kept.load(Ordering::Relaxed), 0);
 
         /* A shrunk graph a checkout takes gets its bulk back and idles from when it goes back. */
-        let mut out = pool.take(6).unwrap();
+        let mut out = ok!(pool.take(6));
         assert!(out.bulk.is_none());
         out.bulk = Some(TestBulk(&bulks));
         pool.put(6, out, t0 + ms(600_000));
@@ -4044,7 +4060,7 @@ mod tests {
         /* A checkout always wins over the shrink. */
         let mut pool = fw::IdlePool::<TestGraph<'_>, 8>::new();
         for i in [0, 1, 2] {
-            pool.put(i, g(true), t0);
+            pool.put(i, ok!(g(true)), t0);
         }
         /* A graph checked out is the queue's: no shrink step sees it again. */
         let out = pool.take(1);
@@ -4068,7 +4084,7 @@ mod tests {
         assert_eq!(pool.occupied(), 0b0111);
 
         /* A graph firmware has not finished with is never shrunk, nor waited for. */
-        pool.put(3, g(false), t0);
+        pool.put(3, ok!(g(false)), t0);
         assert_eq!(pool.shrink_step(t10, 0), Wait(None));
         assert_eq!(pool.warm(), (1 << 0) | (1 << 3));
         pool.clear();
@@ -4124,7 +4140,7 @@ mod tests {
                     .filter(|m| !m.bulk)
                     .map(|m| lay.range(m.obj))
                     .fold(KVec::new(), |mut v, r| {
-                        v.push(r, GFP_KERNEL).unwrap();
+                        ok!(v.push(r, GFP_KERNEL));
                         v
                     });
                 assert_eq!(lay.bulk_lower_ranges(), lay.lower_ranges());
@@ -4137,7 +4153,7 @@ mod tests {
                     .filter(|m| !m.bulk)
                     .map(|m| lay.range(m.obj))
                     .fold(KVec::new(), |mut v, r| {
-                        v.push(r, GFP_KERNEL).unwrap();
+                        ok!(v.push(r, GFP_KERNEL));
                         v
                     });
                 check(&lay.lower_ranges(), &lay.bulk_lower_ranges(), &kept);
@@ -4160,14 +4176,13 @@ mod tests {
             for (k, b) in bytes.iter_mut().enumerate() {
                 *b = (i * 64 + k) as u8;
             }
-            let retained = KBox::new(
+            let retained = ok!(KBox::new(
                 TestRetained {
                     bytes,
                     drops: &kept,
                 },
                 GFP_KERNEL,
-            )
-            .unwrap();
+            ));
             *addr = &*retained;
             let graph = TestGraph {
                 retained,
@@ -4183,7 +4198,7 @@ mod tests {
         assert_eq!(bulks.load(Ordering::Relaxed), 2);
         assert_eq!(kept.load(Ordering::Relaxed), 0);
         for (i, &addr) in addrs.iter().enumerate() {
-            let mut graph = pool.take(i).unwrap();
+            let mut graph = ok!(pool.take(i));
             assert_eq!(graph.bulk.is_some(), i == 0);
             assert!(core::ptr::eq(&*graph.retained, addr));
             for (k, &b) in graph.retained.bytes.iter().enumerate() {
@@ -4223,37 +4238,35 @@ mod tests {
         assert_eq!(share_reserve(20), 2);
         assert_eq!(share_reserve(4), 1);
 
-        let spec = chip::lookup_by_id(0x8132).unwrap();
-        let quota = file::FileQuota::new(spec).unwrap();
+        let spec = ok!(chip::lookup_by_id(0x8132));
+        let quota = ok!(file::FileQuota::new(spec));
         let vms = quota.pool(QuotaKind::Vm);
         assert_eq!(vms as usize, spec.user_asid_count());
         assert_eq!(quota.pool(QuotaKind::Queue), chip::MAX_QUEUE_POOL);
         let mut held: KVec<file::QuotaClaim> = KVec::new();
         while let Ok(c) = quota.claim(QuotaKind::Vm) {
-            held.push(c, GFP_KERNEL).unwrap();
+            ok!(held.push(c, GFP_KERNEL));
         }
         assert_eq!(held.len() as u32, vms - share_reserve(vms));
         assert_eq!(quota.held(QuotaKind::Vm), vms - share_reserve(vms));
         /* A claim handed on (as to a quarantine slot) keeps counting until it is dropped. */
-        let quarantined = held.pop().unwrap();
+        let quarantined = ok!(held.pop());
         assert_eq!(quota.claim(QuotaKind::Vm).err(), Some(ENOSPC));
         drop(quarantined);
-        drop(quota.claim(QuotaKind::Vm).unwrap());
+        drop(ok!(quota.claim(QuotaKind::Vm)));
         drop(held);
         assert_eq!(quota.held(QuotaKind::Vm), 0);
         /* A process alone may hold a whole queue pool (the pool itself refuses more). */
         let mut queues: KVec<file::QuotaClaim> = KVec::new();
         for _ in 0..chip::MAX_QUEUE_POOL {
-            queues
-                .push(quota.claim(QuotaKind::Queue).unwrap(), GFP_KERNEL)
-                .unwrap();
+            ok!(queues.push(ok!(quota.claim(QuotaKind::Queue)), GFP_KERNEL));
         }
         /* A Classic render pair stays with its VM like an ASID: even alone, a process leaves
          * the reserve, so a compositor started later still gets one. */
         let pairs = quota.pool(QuotaKind::ClassicRenderPair);
         let mut held_pairs: KVec<file::QuotaClaim> = KVec::new();
         while let Ok(c) = quota.claim(QuotaKind::ClassicRenderPair) {
-            held_pairs.push(c, GFP_KERNEL).unwrap();
+            ok!(held_pairs.push(c, GFP_KERNEL));
         }
         assert_eq!(held_pairs.len() as u32, pairs - share_reserve(pairs));
         assert!(QuotaKind::Vm.kept() && QuotaKind::ClassicRenderPair.kept());
@@ -4319,13 +4332,12 @@ mod tests {
          * last stamp nor a zeroed cell may retire the new owner's commands; only their own
          * stamps do. */
         for base in [0u64, 157, 0x00ff_fff0] {
-            let slot = kernel::sync::Arc::pin_init(
+            let slot = ok!(kernel::sync::Arc::pin_init(
                 fence::StampSlot::new_with_base(32, base, core::ptr::null_mut()),
                 GFP_KERNEL,
-            )
-            .unwrap();
-            let (_, s1) = slot.push(true).unwrap();
-            let (_, s2) = slot.push(true).unwrap();
+            ));
+            let (_, s1) = ok!(slot.push(true));
+            let (_, s2) = ok!(slot.push(true));
             assert_eq!(s1, base + 1);
             /* A fresh graph's cell reads 0; a pooled graph's holds its last owner's stamps. */
             let stale: [u64; 2] = if base == 0 {
@@ -4347,22 +4359,20 @@ mod tests {
     fn test_g17p_unexecuted_command_never_succeeds() {
         use fence::FwTimes;
         use kernel::dma_fence::RawDmaFence;
-        let slot = kernel::sync::Arc::pin_init(
+        let slot = ok!(kernel::sync::Arc::pin_init(
             fence::StampSlot::new_with_base(32, 0, core::ptr::null_mut()),
             GFP_KERNEL,
-        )
-        .unwrap();
+        ));
         /* G17P leaves a zero-length record for a command it retired without running it. */
         let render_skipped: [u64; 2] = [4000, 4000];
         let push = |t: FwTimes, compute: bool| {
-            slot.push_full(&mut slot.prepare(compute).unwrap(), None, t)
-                .unwrap()
+            Value::value(slot.push_full(&mut Value::value(slot.prepare(compute))?, None, t))
         };
-        let (f1, _) = push(FwTimes::G17pCompute([1000, 2000]), true);
-        let (f2, _) = push(FwTimes::G17pCompute([3000, 3000]), true);
-        let (f3, _) = push(FwTimes::G17pRender(render_skipped.as_ptr()), false);
+        let (f1, _) = ok!(push(FwTimes::G17pCompute([1000, 2000]), true));
+        let (f2, _) = ok!(push(FwTimes::G17pCompute([3000, 3000]), true));
+        let (f3, _) = ok!(push(FwTimes::G17pRender(render_skipped.as_ptr()), false));
         /* An M5 compute command whose completion record never came has no ticks: never judged. */
-        let (f4, s4) = push(FwTimes::M5Compute([0; 2]), true);
+        let (f4, s4) = ok!(push(FwTimes::M5Compute([0; 2]), true));
         assert_eq!(slot.retire_hardirq(s4, 1), 4);
         // SAFETY: the fences are live; `error` is read after they signalled.
         unsafe {
@@ -4376,13 +4386,12 @@ mod tests {
     #[test]
     fn test_stamp_rollback_before_publish() {
         use kernel::dma_fence::RawDmaFence;
-        let slot = kernel::sync::Arc::pin_init(
+        let slot = ok!(kernel::sync::Arc::pin_init(
             fence::StampSlot::new_with_base(9, 0x10, core::ptr::null_mut()),
             GFP_KERNEL,
-        )
-        .unwrap();
-        let (f1, s1) = slot.push(true).unwrap();
-        let (f2, s2) = slot.push(true).unwrap();
+        ));
+        let (f1, s1) = ok!(slot.push(true));
+        let (f2, s2) = ok!(slot.push(true));
         assert_eq!((s1, s2), (0x11, 0x12));
         /* Only the newest entry can be rolled back. */
         assert!(!slot.rollback(s1, ECANCELED));
@@ -4391,7 +4400,7 @@ mod tests {
         assert!(!shim::fence_is_signaled(f1.raw()));
         assert_eq!(slot.in_flight(), 1);
         /* The next submission reuses the stamp firmware never saw. */
-        let (_f3, s3) = slot.push(true).unwrap();
+        let (_f3, s3) = ok!(slot.push(true));
         assert_eq!(s3, 0x12);
         /* Firmware completing 0x12 now retires the real work, not the rolled-back entry. */
         assert_eq!(slot.retire_hardirq(0x12, 1), 2);
@@ -4402,14 +4411,13 @@ mod tests {
     #[test]
     fn test_fault_fails_only_the_named_entry() {
         use kernel::dma_fence::RawDmaFence;
-        let slot = kernel::sync::Arc::pin_init(
+        let slot = ok!(kernel::sync::Arc::pin_init(
             fence::StampSlot::new_with_base(9, 0x10, core::ptr::null_mut()),
             GFP_KERNEL,
-        )
-        .unwrap();
-        let (f1, s1) = slot.push(true).unwrap();
-        let (f2, s2) = slot.push(true).unwrap();
-        let (f3, s3) = slot.push(true).unwrap();
+        ));
+        let (f1, s1) = ok!(slot.push(true));
+        let (f2, s2) = ok!(slot.push(true));
+        let (f3, s3) = ok!(slot.push(true));
         /* Firmware reports the failed command by the stamp it would have stored. The command
          * before it may still run (a tiling error under the previous fragment pass): nothing
          * ends until that one's stamp arrives. */
@@ -4432,13 +4440,13 @@ mod tests {
         assert_eq!(slot.retire_hardirq(s3, 1), 1);
         assert_eq!(slot.in_flight(), 0);
         /* A failed entry keeps its error when everything is aborted. */
-        let (f4, s4) = slot.push(true).unwrap();
+        let (f4, s4) = ok!(slot.push(true));
         assert!(slot.fail_entry(s4, EIO));
         assert!(shim::fence_is_signaled(f4.raw()));
         // SAFETY: the fence is a live reference.
         unsafe { assert_eq!((*f4.raw()).error, EIO.to_errno()) };
-        let (f5, s5) = slot.push(true).unwrap();
-        let (f6, _) = slot.push(true).unwrap();
+        let (f5, s5) = ok!(slot.push(true));
+        let (f6, _) = ok!(slot.push(true));
         assert!(slot.fail_entry(s5 + 1, EIO));
         slot.abort_all(ECANCELED);
         // SAFETY: the fences are live references.
@@ -4457,56 +4465,42 @@ mod tests {
         let freq = fence::COMMAND_TIMESTAMP_HZ;
         let ns =
             |ticks: u64| (ticks / freq) * 1_000_000_000 + (ticks % freq) * 1_000_000_000 / freq;
-        let usage = kernel::sync::Arc::new(EngineTime::new(), GFP_KERNEL).unwrap();
-        let slot = kernel::sync::Arc::pin_init(
+        let usage = ok!(kernel::sync::Arc::new(EngineTime::new(), GFP_KERNEL));
+        let slot = ok!(kernel::sync::Arc::pin_init(
             fence::StampSlot::new(3, core::ptr::null_mut()),
             GFP_KERNEL,
-        )
-        .unwrap();
+        ));
         slot.set_usage(usage.clone());
 
         let comp: [u64; 2] = [1000, 1000 + freq];
         let m5: [u64; 4] = [5000, 5000 + freq / 2, 6000, 6000 + 3 * freq];
         let g17p: [u64; 2] = [9000, 9000 + freq / 4];
         let unset: [u64; 4] = [0, 77, 100, 200];
-        let (_, _) = slot
-            .push_full(
-                &mut slot.prepare(true).unwrap(),
-                None,
-                FwTimes::M5Compute(comp),
-            )
-            .unwrap();
-        let (_, _) = slot
-            .push_full(
-                &mut slot.prepare(false).unwrap(),
-                None,
-                FwTimes::M5Render(m5.as_ptr()),
-            )
-            .unwrap();
-        let (_, _) = slot
-            .push_full(
-                &mut slot.prepare(false).unwrap(),
-                None,
-                FwTimes::G17pRender(g17p.as_ptr()),
-            )
-            .unwrap();
-        let (_, _) = slot
-            .push_full(
-                &mut slot.prepare(false).unwrap(),
-                None,
-                FwTimes::M5Render(unset.as_ptr()),
-            )
-            .unwrap();
+        let (_, _) =
+            ok!(slot.push_full(&mut ok!(slot.prepare(true)), None, FwTimes::M5Compute(comp),));
+        let (_, _) = ok!(slot.push_full(
+            &mut ok!(slot.prepare(false)),
+            None,
+            FwTimes::M5Render(m5.as_ptr()),
+        ));
+        let (_, _) = ok!(slot.push_full(
+            &mut ok!(slot.prepare(false)),
+            None,
+            FwTimes::G17pRender(g17p.as_ptr()),
+        ));
+        let (_, _) = ok!(slot.push_full(
+            &mut ok!(slot.prepare(false)),
+            None,
+            FwTimes::M5Render(unset.as_ptr()),
+        ));
         /* Ends a quarter second after the M5 pass's fragment stage, which it overlaps. */
         let frag_end = 6000 + 3 * freq;
         let tail: [u64; 2] = [frag_end - freq / 2, frag_end + freq / 4];
-        let (_, s5) = slot
-            .push_full(
-                &mut slot.prepare(false).unwrap(),
-                None,
-                FwTimes::G17pRender(tail.as_ptr()),
-            )
-            .unwrap();
+        let (_, s5) = ok!(slot.push_full(
+            &mut ok!(slot.prepare(false)),
+            None,
+            FwTimes::G17pRender(tail.as_ptr()),
+        ));
         assert_eq!(slot.retire_hardirq(s5, 1), 5);
 
         /* One queue's overlapping stages count once (stock `Lane`): the G17P pass inside the
@@ -4522,21 +4516,18 @@ mod tests {
     fn test_render_stage_charged_alone() {
         use fence::{EngineTime, FwTimes, ENGINE_RENDER, ENGINE_TILING};
         let freq = fence::COMMAND_TIMESTAMP_HZ;
-        let usage = kernel::sync::Arc::new(EngineTime::new(), GFP_KERNEL).unwrap();
-        let slot = kernel::sync::Arc::pin_init(
+        let usage = ok!(kernel::sync::Arc::new(EngineTime::new(), GFP_KERNEL));
+        let slot = ok!(kernel::sync::Arc::pin_init(
             fence::StampSlot::new(3, core::ptr::null_mut()),
             GFP_KERNEL,
-        )
-        .unwrap();
+        ));
         slot.set_usage(usage.clone());
         let ticks: [u64; 4] = [5000, 0, 6000, 6000 + freq];
-        let (_, stamp) = slot
-            .push_full(
-                &mut slot.prepare(false).unwrap(),
-                None,
-                FwTimes::M5Render(ticks.as_ptr()),
-            )
-            .unwrap();
+        let (_, stamp) = ok!(slot.push_full(
+            &mut ok!(slot.prepare(false)),
+            None,
+            FwTimes::M5Render(ticks.as_ptr()),
+        ));
         assert_eq!(slot.retire_hardirq(stamp, 1), 1);
         assert_eq!(usage.ns(ENGINE_TILING), 0);
         assert_eq!(usage.ns(ENGINE_RENDER), 1_000_000_000);
@@ -4581,9 +4572,9 @@ mod tests {
     /// g17/ids.rs:41-56).
     #[test]
     fn test_render_object_ids() {
-        let graph = cmd::render_graph_object().unwrap();
-        let (ta, fs) = cmd::render_object_ids(graph).unwrap();
-        let (ta2, fs2) = cmd::render_object_ids(graph).unwrap();
+        let graph = ok!(cmd::render_graph_object());
+        let (ta, fs) = ok!(cmd::render_object_ids(graph));
+        let (ta2, fs2) = ok!(cmd::render_object_ids(graph));
         assert_eq!([ta >> 32, fs >> 32, ta2 >> 32], [u64::from(graph); 3]);
         assert_eq!(ta & 0xffff_ffff, (fs & 0xffff_ffff) + 1);
         assert!((fs & 0xffff_ffff) > u64::from(graph));
@@ -4642,24 +4633,22 @@ mod tests {
     fn test_m5_compute_record_ticks() {
         use fence::{EngineTime, FwTimes, ENGINE_COMPUTE};
         let freq = fence::COMMAND_TIMESTAMP_HZ;
-        let usage = kernel::sync::Arc::new(EngineTime::new(), GFP_KERNEL).unwrap();
-        let slot = kernel::sync::Arc::pin_init(
+        let usage = ok!(kernel::sync::Arc::new(EngineTime::new(), GFP_KERNEL));
+        let slot = ok!(kernel::sync::Arc::pin_init(
             fence::StampSlot::new(33, core::ptr::null_mut()),
             GFP_KERNEL,
-        )
-        .unwrap();
+        ));
         slot.set_usage(usage.clone());
         let push = || {
-            slot.push_full(
-                &mut slot.prepare(true).unwrap(),
+            Value::value(slot.push_full(
+                &mut Value::value(slot.prepare(true))?,
                 None,
                 FwTimes::M5Compute([0; 2]),
-            )
-            .unwrap()
+            ))
         };
-        let (_, s1) = push();
+        let (_, s1) = ok!(push());
         slot.set_kick(s1, 0x100_0000_0005);
-        let (_, s2) = push();
+        let (_, s2) = ok!(push());
         slot.set_kick(s2, 0x100_0000_0006);
         /* A stamp that covers a command without its record has the whole ring read
          * (`Firmware::fold_compute_records`, stock `resync_compute_completions`). */
@@ -4677,33 +4666,28 @@ mod tests {
         assert_eq!(usage.ns(ENGINE_COMPUTE), 1_500_000_000);
 
         /* G17P compute takes its ticks from the same ring. */
-        let g17p = kernel::sync::Arc::pin_init(
+        let g17p = ok!(kernel::sync::Arc::pin_init(
             fence::StampSlot::new(34, core::ptr::null_mut()),
             GFP_KERNEL,
-        )
-        .unwrap();
-        let (_, s3) = g17p
-            .push_full(
-                &mut g17p.prepare(true).unwrap(),
-                None,
-                FwTimes::G17pCompute([0; 2]),
-            )
-            .unwrap();
+        ));
+        let (_, s3) = ok!(g17p.push_full(
+            &mut ok!(g17p.prepare(true)),
+            None,
+            FwTimes::G17pCompute([0; 2]),
+        ));
         g17p.set_kick(s3, 0x200_0000_0009);
         assert!(g17p.awaits_compute_record(hw(s3)));
         g17p.note_compute_record(0x9, 2000, 2000 + freq);
         assert!(!g17p.awaits_compute_record(hw(s3)));
 
         /* A record that comes after its command retired still charges the busy time. */
-        let late_usage = kernel::sync::Arc::new(EngineTime::new(), GFP_KERNEL).unwrap();
+        let late_usage = ok!(kernel::sync::Arc::new(EngineTime::new(), GFP_KERNEL));
         g17p.set_usage(late_usage.clone());
-        let (_, s4) = g17p
-            .push_full(
-                &mut g17p.prepare(true).unwrap(),
-                None,
-                FwTimes::G17pCompute([0; 2]),
-            )
-            .unwrap();
+        let (_, s4) = ok!(g17p.push_full(
+            &mut ok!(g17p.prepare(true)),
+            None,
+            FwTimes::G17pCompute([0; 2]),
+        ));
         g17p.set_kick(s4, 0x200_0000_000a);
         assert_eq!(g17p.retire_hardirq(hw(s4), 1), 2);
         assert_eq!(late_usage.ns(ENGINE_COMPUTE), 1_000_000_000);
@@ -4720,12 +4704,11 @@ mod tests {
     fn test_classic_fw_times_charge_engine_time() {
         use fence::{EngineTime, FwTimes, ENGINE_COMPUTE, ENGINE_RENDER, ENGINE_TILING};
         let freq = fence::COMMAND_TIMESTAMP_HZ;
-        let usage = kernel::sync::Arc::new(EngineTime::new(), GFP_KERNEL).unwrap();
-        let slot = kernel::sync::Arc::pin_init(
+        let usage = ok!(kernel::sync::Arc::new(EngineTime::new(), GFP_KERNEL));
+        let slot = ok!(kernel::sync::Arc::pin_init(
             fence::StampSlot::new(3, core::ptr::null_mut()),
             GFP_KERNEL,
-        )
-        .unwrap();
+        ));
         slot.set_usage(usage.clone());
 
         /* Compute: start and end at a 4-byte aligned address, written in u32 halves. */
@@ -4736,22 +4719,18 @@ mod tests {
         work[3] = end as u32;
         work[4] = (end >> 32) as u32;
         let p = work.as_ptr().cast::<u8>().wrapping_add(4);
-        let (_, _) = slot
-            .push_full(
-                &mut slot.prepare(true).unwrap(),
-                None,
-                FwTimes::ClassicCompute(p),
-            )
-            .unwrap();
+        let (_, _) = ok!(slot.push_full(
+            &mut ok!(slot.prepare(true)),
+            None,
+            FwTimes::ClassicCompute(p),
+        ));
         /* Render: TA at +0, FS at +0x20, the words between not ticks. */
         let pass: [u64; 6] = [100, 100 + freq, 7, 7, 200 + freq, 200 + 4 * freq];
-        let (_, last) = slot
-            .push_full(
-                &mut slot.prepare(false).unwrap(),
-                None,
-                FwTimes::ClassicRender(pass.as_ptr().cast()),
-            )
-            .unwrap();
+        let (_, last) = ok!(slot.push_full(
+            &mut ok!(slot.prepare(false)),
+            None,
+            FwTimes::ClassicRender(pass.as_ptr().cast()),
+        ));
         assert_eq!(slot.retire_hardirq(last, 1), 2);
         assert_eq!(usage.ns(ENGINE_COMPUTE), 2_000_000_000);
         assert_eq!(usage.ns(ENGINE_TILING), 1_000_000_000);
@@ -4967,7 +4946,13 @@ mod tests {
             tpc: 0x20_0000,
             segment: 0x3_2000,
         };
-        let g = plan_growth(DEFAULT_RECORD_STRIDE, &def_m5, &uhd, true, m5_arena).unwrap();
+        let g = ok!(plan_growth(
+            DEFAULT_RECORD_STRIDE,
+            &def_m5,
+            &uhd,
+            true,
+            m5_arena
+        ));
         assert_eq!(
             g,
             Growth {
@@ -5006,7 +4991,13 @@ mod tests {
 
         /* 16384^2 at 32x32 utiles (stock point_size_10000-class targets) grows both. */
         let big = layout(16384, 16384, 1, 32, 2);
-        let g = plan_growth(DEFAULT_RECORD_STRIDE, &def_m5, &big, true, m5_arena).unwrap();
+        let g = ok!(plan_growth(
+            DEFAULT_RECORD_STRIDE,
+            &def_m5,
+            &big,
+            true,
+            m5_arena
+        ));
         assert_eq!(
             g.geometry,
             Some(TpcGeometry {
@@ -5046,23 +5037,35 @@ mod tests {
             Err(E2BIG)
         );
         /* vkd3d's attachmentless 16384^2 pass, which hk clamps to 32 layers: 320 MiB of records
-         * and a 2688 MiB TPC object. Stock refuses it, since a render pair of 64 records needs
-         * more than its 4 GiB compact window (m5_render_submission.rs:186-203). Each M5 VM's own
-         * window holds one, where the device-wide arena held one for the whole device. */
+         * and a 2688 MiB TPC object, more than the 2 GiB arena. Stock refuses it too, since a
+         * render pair of 64 records needs more than its compact window
+         * (m5_render_submission.rs:186-203). */
         let vkd3d = layout(16384, 16384, 32, 32, 2);
-        let g = plan_growth(DEFAULT_RECORD_STRIDE, &def_m5, &vkd3d, true, m5_arena).unwrap();
-        let rec = 8 * g.stride.unwrap();
-        let tpc = g.geometry.unwrap().bytes(true);
-        assert_eq!((rec, tpc), (8 * 0x280_4000, 0xa804_0000));
-        assert!(rec + tpc <= m5_arena);
+        assert_eq!(
+            plan_growth(DEFAULT_RECORD_STRIDE, &def_m5, &vkd3d, true, m5_arena),
+            Err(E2BIG)
+        );
+        /* Each M5 VM's own window holds the largest target that fits, where the device-wide
+         * arena held one for the whole device: both windows place it at their start, and
+         * neither has the whole arena left after it. */
+        let big_bytes = ok!(plan_growth(
+            DEFAULT_RECORD_STRIDE,
+            &def_m5,
+            &big,
+            true,
+            m5_arena
+        ))
+        .bytes(true);
         let mut windows = [
             VaArena::new(target_arena_start(true), target_arena_end(true)),
             VaArena::new(target_arena_start(true), target_arena_end(true)),
         ];
         for w in windows.iter_mut() {
-            assert!(w.alloc(tpc, chip::PAGE_SIZE as u64).is_ok());
-            assert!(w.alloc(rec, chip::PAGE_SIZE as u64).is_ok());
-            assert_eq!(w.alloc(tpc, chip::PAGE_SIZE as u64), Err(ENOMEM));
+            assert_eq!(
+                w.alloc(big_bytes, chip::PAGE_SIZE as u64),
+                Ok(target_arena_start(true))
+            );
+            assert_eq!(w.alloc(m5_arena, chip::PAGE_SIZE as u64), Err(ENOMEM));
         }
 
         /* Firmware stamps compare modulo 2^32. */
@@ -5077,9 +5080,9 @@ mod tests {
         let mut a = VaArena::new(base, base + 0x10_0000);
         assert_eq!(a.bytes(), 0x10_0000);
         let pg = chip::PAGE_SIZE as u64;
-        let x = a.alloc(0x1_0000, pg).unwrap();
-        let y = a.alloc(0x2_0000, pg).unwrap();
-        let z = a.alloc(0x1_0000, pg).unwrap();
+        let x = ok!(a.alloc(0x1_0000, pg));
+        let y = ok!(a.alloc(0x2_0000, pg));
+        let z = ok!(a.alloc(0x1_0000, pg));
         assert_eq!((x, y, z), (base, base + 0x1_0000, base + 0x3_0000));
         assert_eq!(a.alloc(0x10_0000, pg), Err(ENOMEM));
         assert_eq!(a.alloc(0x3000, pg), Err(EINVAL));
@@ -5094,8 +5097,8 @@ mod tests {
         assert_eq!(a.largest_free(), 0x10_0000);
         /* Aligned ranges (tiler heap extensions sit on the 32 KiB compact page) skip what an
          * unaligned start would take, and leave it to the next fit. */
-        let p = a.alloc(pg, pg).unwrap();
-        let q = a.alloc(0x2_8000, 0x8000).unwrap();
+        let p = ok!(a.alloc(pg, pg));
+        let q = ok!(a.alloc(0x2_8000, 0x8000));
         assert_eq!((p, q), (base, base + 0x8000));
         assert_eq!(a.alloc(pg, pg), Ok(base + pg));
         assert_eq!(a.alloc(pg, 3 * pg), Err(EINVAL));
@@ -5108,8 +5111,8 @@ mod tests {
 
         /* User binds stay out of the arena: up to 0x10_8000_0000 on G17P, the compact window's
          * end on M5. */
-        let neo = chip::lookup_by_id(0x8140).unwrap();
-        let m5 = chip::lookup_by_id(0x6050).unwrap();
+        let neo = ok!(chip::lookup_by_id(0x8140));
+        let m5 = ok!(chip::lookup_by_id(0x6050));
         let (ks, ke) = (0x70_0000_0000, 0x71_0000_0000);
         assert!(vm::Vm::va_overlaps_reserved(
             neo,
@@ -5226,18 +5229,18 @@ mod tests {
     fn test_m5_render_plan() {
         use resources::{RenderProgram, StagePlan, TileStorage};
         let mib = |n: u64| n << 20;
-        let empty = j714s_policy().plan_render(core::iter::empty(), 2).unwrap();
+        let empty = ok!(ok!(j714s_policy()).plan_render(core::iter::empty(), 2));
         let stage = |resource_flags, ptc_max| StagePlan {
             resource_flags,
             ptc_max,
         };
         assert_eq!(empty.stages, [stage(0x54b, 122), stage(0x54b, 122)]);
         assert_eq!((empty.minimum_bytes, empty.ideal_bytes), (mib(44), mib(72)));
-        let pool = |board, blocks| resources::PoolGeometry::g17s(board, blocks).unwrap();
+        let pool = |board, blocks| ok!(resources::PoolGeometry::g17s(board, blocks));
         assert!(queue::m5_render_pool_fits(&pool(&chip::M5_J714, 18)).is_ok());
         assert!(queue::m5_render_pool_fits(&pool(&chip::M5_J714, 1024)).is_ok());
-        let max = resources::M5Policy::new(&chip::M5_J716C, &[0x3ff; 4], 10).unwrap();
-        let max_empty = max.plan_render(core::iter::empty(), 2).unwrap();
+        let max = ok!(resources::M5Policy::new(&chip::M5_J716C, &[0x3ff; 4], 10));
+        let max_empty = ok!(max.plan_render(core::iter::empty(), 2));
         assert_eq!(
             (max_empty.minimum_bytes, max_empty.ideal_bytes),
             (mib(88), mib(144))
@@ -5270,20 +5273,16 @@ mod tests {
             imageblock_bytes,
             multisample_bytes,
         };
-        let plan = j714s_policy()
-            .plan_render(
-                [vertex(4096, 64), fragment(256, tile(0, 8, 0), 0)].into_iter(),
-                2,
-            )
-            .unwrap();
+        let plan = ok!(ok!(j714s_policy()).plan_render(
+            [vertex(4096, 64), fragment(256, tile(0, 8, 0), 0)].into_iter(),
+            2,
+        ));
         assert_eq!(plan.stages, [stage(0x4_0d4b, 512), stage(0x100_054b, 173)]);
         assert_eq!((plan.minimum_bytes, plan.ideal_bytes), (mib(44), mib(324)));
-        let heavy = j714s_policy()
-            .plan_render(
-                [vertex(16384, 0), fragment(2048, tile(4096, 128, 512), 3)].into_iter(),
-                2,
-            )
-            .unwrap();
+        let heavy = ok!(ok!(j714s_policy()).plan_render(
+            [vertex(16384, 0), fragment(2048, tile(4096, 128, 512), 3)].into_iter(),
+            2,
+        ));
         assert_eq!(
             heavy.stages,
             [stage(0x254b, 512), stage(0x1_0140_094b, 512)]
@@ -5368,10 +5367,12 @@ mod tests {
             assert_eq!(class(bad), Err(EINVAL));
         }
 
-        let policy = j714s_policy();
-        let empty = policy.plan_render(core::iter::empty(), 2).unwrap();
-        let (staged, _) = RenderProgram::from_uapi_v2(&entry(0, 128, mesh, 0x1_0000, 0)).unwrap();
-        let plan = policy.plan_render([Ok(staged)].into_iter(), 2).unwrap();
+        let policy = ok!(j714s_policy());
+        let empty = ok!(policy.plan_render(core::iter::empty(), 2));
+        let (staged, _) = ok!(RenderProgram::from_uapi_v2(&entry(
+            0, 128, mesh, 0x1_0000, 0
+        )));
+        let plan = ok!(policy.plan_render([Ok(staged)].into_iter(), 2));
         assert_eq!((plan.stages[0].resource_flags >> 22) & 3, 1);
         assert_eq!((empty.stages[0].resource_flags >> 22) & 3, 0);
         assert_eq!(plan.stages[1], empty.stages[1]);
@@ -5379,8 +5380,12 @@ mod tests {
         assert_eq!(plan.mesh_class, MESH_CLASS_NONE);
     }
 
-    fn j714s_policy() -> resources::M5Policy {
-        resources::M5Policy::new(&chip::M5_J714, &[0x3ff, 0x3ff], 10).unwrap()
+    fn j714s_policy() -> Option<resources::M5Policy> {
+        Value::value(resources::M5Policy::new(
+            &chip::M5_J714,
+            &[0x3ff, 0x3ff],
+            10,
+        ))
     }
 
     fn plan_of(
@@ -5407,7 +5412,7 @@ mod tests {
         /* Reference values: stock drm/asahi g17 `M5Policy::plan_compute` (render_demand.rs,
          * pool_budget.rs, pool.rs built unmodified for the host, J714 render_pool) on the same
          * inputs: (minimum, ideal, blocks, resource flags, pressure, resource policy). */
-        let policy = j714s_policy();
+        let policy = ok!(j714s_policy());
         #[allow(clippy::type_complexity)]
         let cases: [(&[[u32; 6]], u8, u64, u64, usize, u64, u32, u64); 6] = [
             (
@@ -5472,7 +5477,7 @@ mod tests {
             ),
         ];
         for (progs, prio, minimum, ideal, blocks, flags, pressure, rpolicy) in cases {
-            let plan = plan_of(&policy, progs, prio).unwrap();
+            let plan = ok!(plan_of(&policy, progs, prio));
             assert_eq!(plan.minimum_bytes, minimum);
             assert_eq!(plan.ideal_bytes, ideal);
             assert_eq!(plan.geometry.blocks, blocks);
@@ -5485,15 +5490,15 @@ mod tests {
             assert_eq!(plan.resource_policy(), rpolicy);
         }
         /* The dispatch words without a plan are the plan of an empty 64-thread program. */
-        let empty = plan_of(&policy, &[[0, 0, 0, 0, 0, 64]], 2).unwrap();
+        let empty = ok!(plan_of(&policy, &[[0, 0, 0, 0, 0, 64]], 2));
         assert_eq!(
             empty.resource_control(),
             resources::DEFAULT_RESOURCE_CONTROL
         );
         assert_eq!(empty.resource_policy(), resources::DEFAULT_RESOURCE_POLICY);
         /* A 16-core part (two clusters of eight). */
-        let p16 = resources::M5Policy::new(&chip::M5_J714, &[0xff, 0xff], 10).unwrap();
-        let plan = plan_of(&p16, &[[1024, 0, 0, 0, 0, 256]], 2).unwrap();
+        let p16 = ok!(resources::M5Policy::new(&chip::M5_J714, &[0xff, 0xff], 10));
+        let plan = ok!(plan_of(&p16, &[[1024, 0, 0, 0, 0, 256]], 2));
         assert_eq!(
             (plan.minimum_bytes, plan.ideal_bytes, plan.geometry.blocks),
             (0x180_0000, 0x5c0_0000, 23)
@@ -5526,60 +5531,66 @@ mod tests {
         let j714 = &chip::M5_J714;
         assert!(resources::PoolGeometry::g17s(j714, 0).is_err());
         assert!(resources::PoolGeometry::g17s(j714, 0x401).is_err());
-        let full = resources::PoolGeometry::g17s(j714, 0x400).unwrap();
+        let full = ok!(resources::PoolGeometry::g17s(j714, 0x400));
         assert_eq!(
-            full.backing_bytes().unwrap(),
+            ok!(full.backing_bytes()),
             0x80_0000 + 0x4000 + 0x1_0000_0000
         );
-        assert!(full.backing_bytes().unwrap() as u64 * 8 <= arena);
+        assert!(ok!(full.backing_bytes()) as u64 * 8 <= arena);
         /* M5 Max: 8 MiB blocks over an 8 GiB inventory (a 16 MiB directory). */
         let j716c = &chip::M5_J716C;
         assert!(resources::PoolGeometry::g17s(j716c, 0x401).is_err());
-        let full = resources::PoolGeometry::g17s(j716c, 0x400).unwrap();
+        let full = ok!(resources::PoolGeometry::g17s(j716c, 0x400));
         assert_eq!(
-            full.backing_bytes().unwrap(),
+            ok!(full.backing_bytes()),
             0x100_0000 + 0x4000 + 0x2_0000_0000
         );
-        assert!(full.backing_bytes().unwrap() as u64 * 4 <= arena);
+        assert!(ok!(full.backing_bytes()) as u64 * 4 <= arena);
         /* The default pool is stock's default geometry, and the graph's pool layout (tables
          * and blocks) is the stock geometry's backing for every planned block count. */
-        let def = resources::PoolGeometry::g17s(j714, resources::DEFAULT_POOL_BLOCKS).unwrap();
-        assert_eq!(
-            def.backing_bytes().unwrap(),
-            0x80_0000 + 0x4000 + 8 * 0x40_0000
-        );
+        let def = ok!(resources::PoolGeometry::g17s(
+            j714,
+            resources::DEFAULT_POOL_BLOCKS
+        ));
+        assert_eq!(ok!(def.backing_bytes()), 0x80_0000 + 0x4000 + 8 * 0x40_0000);
         /* M5 Max: 64 MiB of blocks and the 16 MiB directory, as stock. */
-        let def_max = resources::PoolGeometry::g17s(j716c, resources::DEFAULT_POOL_BLOCKS).unwrap();
+        let def_max = ok!(resources::PoolGeometry::g17s(
+            j716c,
+            resources::DEFAULT_POOL_BLOCKS
+        ));
         assert_eq!(
-            def_max.backing_bytes().unwrap(),
+            ok!(def_max.backing_bytes()),
             0x100_0000 + 0x4000 + 8 * 0x80_0000
         );
         /* M5 Ultra: 128 MiB of blocks and the ~32 MiB directory over its 16 GiB inventory, as
          * stock, in its queue's default-pool slot. */
         let ultra = &chip::M5_J775D;
-        let def_ultra =
-            resources::PoolGeometry::g17s(ultra, resources::DEFAULT_POOL_BLOCKS).unwrap();
+        let def_ultra = ok!(resources::PoolGeometry::g17s(
+            ultra,
+            resources::DEFAULT_POOL_BLOCKS
+        ));
         assert_eq!(
-            def_ultra.backing_bytes().unwrap(),
+            ok!(def_ultra.backing_bytes()),
             0x3f_f000 * 8 + 0x4000 + 8 * 0x100_0000
         );
-        assert!(def_ultra.backing_bytes().unwrap() as u64 <= crate::target::M5_DEFAULT_POOL_SLOT);
+        assert!(ok!(def_ultra.backing_bytes()) as u64 <= crate::target::M5_DEFAULT_POOL_SLOT);
         /* The probed board's default pool is what a compute graph allocates. */
         let board = chip::m5_board();
         let comp = queue::SksmComputeLayout::new(true, 32);
         assert_eq!(
             comp.shmem_bytes(),
-            resources::PoolGeometry::g17s(board, resources::DEFAULT_POOL_BLOCKS)
-                .unwrap()
-                .backing_bytes()
-                .unwrap()
+            ok!(ok!(resources::PoolGeometry::g17s(
+                board,
+                resources::DEFAULT_POOL_BLOCKS
+            ))
+            .backing_bytes())
         );
         for board in [j714, j716c] {
             for blocks in [1usize, 4, 8, 14, 40, 93] {
                 let lay =
                     queue::SksmPoolLayout::m5_with_blocks(board, false, 0x84_0000_0000, blocks);
-                let geo = resources::PoolGeometry::g17s(board, blocks).unwrap();
-                assert_eq!(lay.total, geo.backing_bytes().unwrap());
+                let geo = ok!(resources::PoolGeometry::g17s(board, blocks));
+                assert_eq!(lay.total, ok!(geo.backing_bytes()));
                 assert_eq!(lay.table_bytes, geo.directory_bytes + geo.freelist_bytes);
                 assert_eq!(lay.blocks, geo.blocks);
             }
@@ -5588,7 +5599,7 @@ mod tests {
 
     #[test]
     fn test_m5_compute_resources_decode() {
-        let policy = j714s_policy();
+        let policy = ok!(j714s_policy());
         let res = ring::PlanResources {
             policy: &policy,
             priority: 2,
@@ -5599,21 +5610,25 @@ mod tests {
             program(0, 0, 0, 0, 0, 64),
             program(512, 128, 64, 256, 16384, 256),
         ];
-        let mut buf: KVec<u8> =
-            KVec::with_capacity(uapi::DRM_AURORA_MAX_PKT_BYTES as usize, GFP_KERNEL).unwrap();
-        buf.resize(uapi::DRM_AURORA_MAX_PKT_BYTES as usize, 0, GFP_KERNEL)
-            .unwrap();
+        let mut buf: KVec<u8> = ok!(KVec::with_capacity(
+            uapi::DRM_AURORA_MAX_PKT_BYTES as usize,
+            GFP_KERNEL
+        ));
+        ok!(buf.resize(uapi::DRM_AURORA_MAX_PKT_BYTES as usize, 0, GFP_KERNEL));
 
         /* Valid block: folded into the stock plan of the same programs. */
         let n = compute_resources_packet(&mut buf, &mixed, |_| {});
-        let cmd = ring::decode_packet(&buf[..n], &ring::RenderLimits::KUNIT, Some(&res)).unwrap();
+        let cmd = ok!(ring::decode_packet(
+            &buf[..n],
+            &ring::RenderLimits::KUNIT,
+            Some(&res)
+        ));
         assert!(cmd.has_resources);
-        let want = plan_of(
+        let want = ok!(plan_of(
             &policy,
             &[[0, 0, 0, 0, 0, 64], [512, 128, 64, 256, 16384, 256]],
             2,
-        )
-        .unwrap();
+        ));
         assert_eq!(cmd.compute_plan, want);
         /* Device without the feature: EOPNOTSUPP, as before. */
         assert_eq!(
@@ -5733,14 +5748,17 @@ mod tests {
         for e in &entries {
             let mut b = [0u8; core::mem::size_of::<uapi::drm_aurora_render_program>()];
             put_pod(&mut b, 0, e);
-            bytes.extend_from_slice(&b, GFP_KERNEL).unwrap();
+            ok!(bytes.extend_from_slice(&b, GFP_KERNEL));
         }
         let n = render_packet(&mut buf[..], &bytes, 2);
-        let cmd = ring::decode_packet(&buf[..n], &ring::RenderLimits::KUNIT, Some(&res)).unwrap();
+        let cmd = ok!(ring::decode_packet(
+            &buf[..n],
+            &ring::RenderLimits::KUNIT,
+            Some(&res)
+        ));
         assert!(cmd.has_resources);
-        let want = policy
-            .plan_render(entries.iter().map(resources::RenderProgram::from_uapi), 2)
-            .unwrap();
+        let want =
+            ok!(policy.plan_render(entries.iter().map(resources::RenderProgram::from_uapi), 2));
         assert_eq!(cmd.render_plan, want);
         /* A device without the render feature, or without either: EOPNOTSUPP. */
         let compute_only = ring::PlanResources {
@@ -5820,18 +5838,19 @@ mod tests {
             ..res
         };
         let n = render_packet_v2(&mut buf[..], &bytes_v2, 4);
-        let cmd =
-            ring::decode_packet(&buf[..n], &ring::RenderLimits::KUNIT, Some(&res_v2)).unwrap();
+        let cmd = ok!(ring::decode_packet(
+            &buf[..n],
+            &ring::RenderLimits::KUNIT,
+            Some(&res_v2)
+        ));
         assert!(cmd.has_resources);
         assert_eq!(cmd.render_plan.mesh_class, resources::MESH_CLASS_TASK);
-        let want = policy
-            .plan_render(
-                entries_v2
-                    .iter()
-                    .map(|e| resources::RenderProgram::from_uapi_v2(e).map(|(p, _)| p)),
-                2,
-            )
-            .unwrap();
+        let want = ok!(policy.plan_render(
+            entries_v2
+                .iter()
+                .map(|e| resources::RenderProgram::from_uapi_v2(e).map(|(p, _)| p)),
+            2,
+        ));
         assert_eq!(
             cmd.render_plan,
             resources::RenderPlan {
@@ -5840,21 +5859,25 @@ mod tests {
             }
         );
         let n = render_packet_v2(&mut buf[..], &bytes_v2[..2 * V2_SIZE], 2);
-        let cmd =
-            ring::decode_packet(&buf[..n], &ring::RenderLimits::KUNIT, Some(&res_v2)).unwrap();
+        let cmd = ok!(ring::decode_packet(
+            &buf[..n],
+            &ring::RenderLimits::KUNIT,
+            Some(&res_v2)
+        ));
         assert_eq!(
             cmd.render_plan,
-            policy
-                .plan_render(entries.iter().map(resources::RenderProgram::from_uapi), 2)
-                .unwrap()
+            ok!(policy.plan_render(entries.iter().map(resources::RenderProgram::from_uapi), 2))
         );
         assert_eq!(
             ring::decode_packet(&buf[..n], &ring::RenderLimits::KUNIT, Some(&res)).err(),
             Some(EOPNOTSUPP)
         );
         let n = render_packet_v2(&mut buf[..], &bytes_v2[..3 * V2_SIZE], 3);
-        let cmd =
-            ring::decode_packet(&buf[..n], &ring::RenderLimits::KUNIT, Some(&res_v2)).unwrap();
+        let cmd = ok!(ring::decode_packet(
+            &buf[..n],
+            &ring::RenderLimits::KUNIT,
+            Some(&res_v2)
+        ));
         assert_eq!(cmd.render_plan.mesh_class, resources::MESH_CLASS_MESH);
         /* A version-1-sized list in a version-2 sub-block is refused. */
         let n = render_packet_v2(&mut buf[..], &bytes, 2);
@@ -5868,22 +5891,21 @@ mod tests {
         assert_eq!(ring::MAX_COMPUTE_PROGRAMS, 509);
         let mut many: KVec<uapi::drm_aurora_compute_program> = KVec::new();
         for i in 0..ring::MAX_COMPUTE_PROGRAMS as u32 {
-            many.push(program(i * 16, 0, 0, 0, 0, 64), GFP_KERNEL)
-                .unwrap();
+            ok!(many.push(program(i * 16, 0, 0, 0, 0, 64), GFP_KERNEL));
         }
         let n = compute_resources_packet(&mut buf, &many, |_| {});
         assert!(n <= uapi::DRM_AURORA_MAX_PKT_BYTES as usize && n > 512);
         let ring_bytes = 2 * uapi::DRM_AURORA_MAX_PKT_BYTES as usize;
-        let mut ring_mem: KVec<u8> = KVec::with_capacity(ring_bytes, GFP_KERNEL).unwrap();
-        ring_mem.resize(ring_bytes, 0, GFP_KERNEL).unwrap();
+        let mut ring_mem: KVec<u8> = ok!(KVec::with_capacity(ring_bytes, GFP_KERNEL));
+        ok!(ring_mem.resize(ring_bytes, 0, GFP_KERNEL));
         ring_mem[..n].copy_from_slice(&buf[..n]);
         let mut cons = 0u32;
-        let mut pkt_buf: KVec<u8> =
-            KVec::with_capacity(ring::MAX_PKT_BYTES as usize, GFP_KERNEL).unwrap();
-        pkt_buf
-            .resize(ring::MAX_PKT_BYTES as usize, 0, GFP_KERNEL)
-            .unwrap();
-        let (cmd, is_nop) = ring::read_next(
+        let mut pkt_buf: KVec<u8> = ok!(KVec::with_capacity(
+            ring::MAX_PKT_BYTES as usize,
+            GFP_KERNEL
+        ));
+        ok!(pkt_buf.resize(ring::MAX_PKT_BYTES as usize, 0, GFP_KERNEL));
+        let (cmd, is_nop) = ok!(ok!(ring::read_next(
             &ring_mem,
             ring_bytes as u32 - 1,
             &mut cons,
@@ -5891,20 +5913,18 @@ mod tests {
             &mut pkt_buf,
             &ring::RenderLimits::KUNIT,
             Some(&res),
-        )
-        .unwrap()
-        .unwrap();
+        )));
         assert!(!is_nop && cmd.has_resources);
         let last = (ring::MAX_COMPUTE_PROGRAMS as u32 - 1) * 16;
         /* Primary storage is the only dimension that varies, so the largest entry decides. */
         assert_eq!(
             cmd.compute_plan,
-            plan_of(&policy, &[[last, 0, 0, 0, 0, 64]], 2).unwrap()
+            ok!(plan_of(&policy, &[[last, 0, 0, 0, 0, 64]], 2))
         );
         /* One more entry no longer fits a packet. */
-        many.push(program(0, 0, 0, 0, 0, 64), GFP_KERNEL).unwrap();
-        let mut big: KVec<u8> = KVec::with_capacity(ring_bytes, GFP_KERNEL).unwrap();
-        big.resize(ring_bytes, 0, GFP_KERNEL).unwrap();
+        ok!(many.push(program(0, 0, 0, 0, 0, 64), GFP_KERNEL));
+        let mut big: KVec<u8> = ok!(KVec::with_capacity(ring_bytes, GFP_KERNEL));
+        ok!(big.resize(ring_bytes, 0, GFP_KERNEL));
         let n = compute_resources_packet(&mut big, &many, |_| {});
         assert!(n > uapi::DRM_AURORA_MAX_PKT_BYTES as usize);
         assert_eq!(
@@ -5915,15 +5935,15 @@ mod tests {
 
     #[test]
     fn test_m5_initdata_abi_profiles() {
-        let spec = chip::select_t6050(0x0b04_1100, 0x0011_040a).unwrap();
+        let spec = ok!(chip::select_t6050(0x0b04_1100, 0x0011_040a));
         let topo = chip::Topology::discover(spec, core::ptr::null_mut(), 0, 90, false);
         let opp = chip::OppTable::load(core::ptr::null_mut(), false, 720);
 
         let rd32 = |buf: &[u8], off: usize| -> u32 {
-            u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+            u32::from_le_bytes(ok!(buf[off..off + 4].try_into()))
         };
         let rd64 = |buf: &[u8], off: usize| -> u64 {
-            u64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
+            u64::from_le_bytes(ok!(buf[off..off + 8].try_into()))
         };
         let mk_buf = |v: &mut KVVec<u8>, va: u64| -> initdata::FwBuf {
             initdata::FwBuf {
@@ -5936,16 +5956,16 @@ mod tests {
         };
 
         let run = |prof: &'static abi::AbiProfile| {
-            let mut root: KVVec<u8> = KVVec::with_capacity(0xc000, GFP_KERNEL).unwrap();
-            root.resize(0xc000, 0, GFP_KERNEL).unwrap();
-            let mut region_a: KVVec<u8> = KVVec::with_capacity(0x4000, GFP_KERNEL).unwrap();
-            region_a.resize(0x4000, 0, GFP_KERNEL).unwrap();
-            let mut bundle: KVVec<u8> = KVVec::with_capacity(0x34000, GFP_KERNEL).unwrap();
-            bundle.resize(0x34000, 0, GFP_KERNEL).unwrap();
-            let mut priv_c: KVVec<u8> = KVVec::with_capacity(0x180000, GFP_KERNEL).unwrap();
-            priv_c.resize(0x180000, 0, GFP_KERNEL).unwrap();
-            let mut policy: KVVec<u8> = KVVec::with_capacity(0x4000, GFP_KERNEL).unwrap();
-            policy.resize(0x4000, 0, GFP_KERNEL).unwrap();
+            let mut root: KVVec<u8> = ok!(KVVec::with_capacity(0xc000, GFP_KERNEL));
+            ok!(root.resize(0xc000, 0, GFP_KERNEL));
+            let mut region_a: KVVec<u8> = ok!(KVVec::with_capacity(0x4000, GFP_KERNEL));
+            ok!(region_a.resize(0x4000, 0, GFP_KERNEL));
+            let mut bundle: KVVec<u8> = ok!(KVVec::with_capacity(0x34000, GFP_KERNEL));
+            ok!(bundle.resize(0x34000, 0, GFP_KERNEL));
+            let mut priv_c: KVVec<u8> = ok!(KVVec::with_capacity(0x180000, GFP_KERNEL));
+            ok!(priv_c.resize(0x180000, 0, GFP_KERNEL));
+            let mut policy: KVVec<u8> = ok!(KVVec::with_capacity(0x4000, GFP_KERNEL));
+            ok!(policy.resize(0x4000, 0, GFP_KERNEL));
 
             let bva = 0xffff_fc20_0013_4000u64;
             let pva = 0xffff_fc20_0020_0000u64;
