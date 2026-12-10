@@ -14,7 +14,7 @@
 //! Firmware failure retains every possibly reachable owner. Completions are signalled only
 //! after dropping the device lock.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use kernel::{prelude::*, sync::Arc};
 
@@ -96,6 +96,8 @@ pub(crate) struct Progress {
     pub(crate) next: AtomicU32,
     /// Waiting in `Engine::pending`.
     pub(crate) pending: AtomicBool,
+    /// [`Engine::turn`] when the job entered `Engine::pending` ([`Engine::rank`]).
+    pub(crate) since: AtomicU64,
     /// The fence was signalled: [`Job::complete`] runs once.
     pub(crate) signaled: AtomicBool,
 }
@@ -107,6 +109,7 @@ impl Progress {
             sent: AtomicU32::new(0),
             next: AtomicU32::new(0),
             pending: AtomicBool::new(false),
+            since: AtomicU64::new(0),
             signaled: AtomicBool::new(false),
         }
     }
@@ -127,6 +130,10 @@ impl Progress {
         self.pending.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn since(&self) -> u64 {
+        self.since.load(Ordering::Relaxed)
+    }
+
     fn set_sent(&self, v: u32) {
         self.sent.store(v, Ordering::Relaxed)
     }
@@ -134,7 +141,16 @@ impl Progress {
     fn set_pending(&self, v: bool) {
         self.pending.store(v, Ordering::Relaxed)
     }
+
+    fn set_since(&self, turn: u64) {
+        self.since.store(turn, Ordering::Relaxed)
+    }
 }
+
+/// Publications a job may wait in `Engine::pending` before its queue ranks one priority level
+/// higher ([`Engine::rank`]). Under sustained load a queue of a lower priority still runs at
+/// least once per `AGE_TURNS` publications for each level it is behind (linux#5432).
+const AGE_TURNS: u64 = 64;
 
 /// Resolved in-flight producer target for a hardware ring barrier.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -866,11 +882,22 @@ impl Engine {
             .sum()
     }
 
-    /// Index in `pending` of the next ready job: highest queue priority, then the queue served
-    /// least recently, then submission order. `QueueState::priority` is
+    /// Pick rank of `job`, smaller first: its queue's priority, raised one level for every
+    /// [`AGE_TURNS`] publications since the job entered `pending` or its queue was last served,
+    /// whichever is later; then the turn its queue was last served. `QueueState::priority` is
     /// `DRM_ASAHI_PRIORITY_REALTIME - priority` as `file.rs` passes it, so a smaller value
-    /// outranks. Between long compute dispatches that nothing may overlap, anything else goes
-    /// first for a while ([`Self::long_compute_gap_ns`]).
+    /// outranks. Without the aging a lower-priority queue never runs while a higher one stays
+    /// busy.
+    fn rank(&self, job: &Job) -> (u32, u64) {
+        let served = job.queue.turn.load(Ordering::Relaxed);
+        let waited = self.turn.saturating_sub(served.max(job.progress.since()));
+        let levels = u32::try_from(waited / AGE_TURNS).unwrap_or(u32::MAX);
+        (job.queue.priority.saturating_sub(levels), served)
+    }
+
+    /// Index in `pending` of the next ready job: the best [`Self::rank`], then submission order.
+    /// Between long compute dispatches that nothing may overlap, anything else goes first for a
+    /// while ([`Self::long_compute_gap_ns`]).
     fn pick(&self) -> Option<usize> {
         let gap = self.long_compute_gap_ns != 0 && now_ns() < self.long_compute_gap_ns;
         let held = |job: &Arc<Job>| {
@@ -889,13 +916,8 @@ impl Engine {
             let better = match best {
                 None => true,
                 Some(b) => {
-                    let (q, bq) = (&job.queue, &self.pending[b].queue);
-                    let (t, bt) = (
-                        q.turn.load(Ordering::Relaxed),
-                        bq.turn.load(Ordering::Relaxed),
-                    );
                     let (h, bh) = (held(job), held(&self.pending[b]));
-                    (h, q.priority, t) < (bh, bq.priority, bt)
+                    (h, self.rank(job)) < (bh, self.rank(&self.pending[b]))
                 }
             };
             if better {
@@ -1182,6 +1204,7 @@ impl Firmware {
         }
         self.engine.pending.push(job.clone(), GFP_NOWAIT)?;
         job.progress.set_pending(true);
+        job.progress.set_since(self.engine.turn);
         job.origin.mark_enqueued();
         let q = &job.queue;
         let owned = self.engine.queue_published(&job)
@@ -1298,11 +1321,7 @@ impl Firmware {
                     let better = match alt {
                         None => true,
                         Some(best) => {
-                            let prev = &self.engine.pending[best];
-                            cand.queue.priority < prev.queue.priority
-                                || (cand.queue.priority == prev.queue.priority
-                                    && cand.queue.turn.load(Ordering::Relaxed)
-                                        < prev.queue.turn.load(Ordering::Relaxed))
+                            self.engine.rank(cand) < self.engine.rank(&self.engine.pending[best])
                         }
                     };
                     if better {
