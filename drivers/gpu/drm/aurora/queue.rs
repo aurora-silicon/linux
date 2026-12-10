@@ -88,6 +88,36 @@ pub(crate) fn fw_wait_merge(have: &mut [Option<FwSource>], src: FwSource) -> Opt
     Some((i, true))
 }
 
+/// How the progress watchdog watches an SKSM compute queue's slot: as stock G17's scheduler
+/// watchdog does (`Firmware::check_sksm_head`), with the scheduler page of its context, which
+/// the ContextKill of an M5 command that timed out names (stock kills only M5 compute queues
+/// while their owner keeps them open, g17/queue/compute/exit.rs:162-197).
+fn sksm_compute_watch(qid: u32, is_m5: bool, sched_va: u64) -> crate::fw::ProgressWatch {
+    crate::fw::ProgressWatch {
+        timeout_ms: 0,
+        tiling_stamp_cpu: 0,
+        unit: qid,
+        sksm: Some(crate::fw::SksmWatch {
+            render: false,
+            kill_sched_va: if is_m5 { sched_va } else { 0 },
+        }),
+    }
+}
+
+/// As `sksm_compute_watch`, for a render pair, which stock kills only once its owner closed it
+/// (g17/runtime/compute_exit.rs:640-690).
+fn sksm_render_watch(fs_qid: u32) -> crate::fw::ProgressWatch {
+    crate::fw::ProgressWatch {
+        timeout_ms: 0,
+        tiling_stamp_cpu: 0,
+        unit: fs_qid,
+        sksm: Some(crate::fw::SksmWatch {
+            render: true,
+            kill_sched_va: 0,
+        }),
+    }
+}
+
 /// The in-fences of one M5 KICK call that are kicks other queues of the VM committed, waited for
 /// in firmware rather than on the host, through KickEntry dependencies of the call's first
 /// compute and first render kick, as stock's M5 kicks carry them (`Backend::input_sources`,
@@ -1851,7 +1881,7 @@ impl SksmComputeGraph {
                 (sc.support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF,
                 vm.asid,
                 u32::MAX,
-                None,
+                Some(sksm_compute_watch(qid, sc.is_m5, sc.ctx_state.gpu_va)),
             );
             return Ok(sc);
         }
@@ -2078,7 +2108,7 @@ impl SksmComputeGraph {
             (g.support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF,
             vm.asid,
             u32::MAX,
-            None,
+            Some(sksm_compute_watch(qid, g.is_m5, g.ctx_state.gpu_va)),
         );
         g.fw.register_sksm_queue(
             qid,
@@ -3053,7 +3083,7 @@ impl SksmRenderGraph {
                 (sr.fs_support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF,
                 vm.asid,
                 sr.ta_qid,
-                None,
+                Some(sksm_render_watch(sr.fs_qid)),
             );
             return Ok(sr);
         }
@@ -3378,7 +3408,7 @@ impl SksmRenderGraph {
             (g.fs_support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF,
             vm.asid,
             ta_qid,
-            None,
+            Some(sksm_render_watch(fs_qid)),
         );
         fw.register_sksm_queue(ta_qid, g.ta_qva, (g.queues.cpu as usize) + 0x9000);
         fw.register_sksm_queue(fs_qid, g.fs_qva, (g.queues.cpu as usize) + 0x9080);
@@ -3836,6 +3866,12 @@ impl Queue {
             }
         };
 
+        /* The SKSM watchdog's allowance for every command of the queue (stock gives a queue's
+         * render and compute jobs the allowance it asked for, g17/job.rs:1284-1290). */
+        let allowance = crate::fw::sksm_allowance_ms(compute_timeout_ms);
+        stamp_slot.set_allowance(allowance);
+        render_stamp_slot.set_allowance(allowance);
+
         /* Firmware writes commands' ticks (`FwTimes`); they count as the file's busy time. A
          * Classic render's go to its VM's render slot (`Vm::lock_classic_render`). */
         stamp_slot.set_usage(usage.clone());
@@ -3924,6 +3960,7 @@ impl Queue {
             timeout_ms: q.wait_timeout_ms(),
             tiling_stamp_cpu: 0,
             unit: event_id,
+            sksm: None,
         };
         q.fw.register_slot(
             event_id,
@@ -6767,7 +6804,7 @@ impl Queue {
             );
         }
         self.resumed_published.store(false, Ordering::Relaxed);
-        if self.spec.is_classic() && last_fence.is_some() {
+        if last_fence.is_some() {
             self.fw.arm_progress_watchdog();
         }
 
@@ -6835,7 +6872,7 @@ impl Queue {
         anchor_idx: Option<usize>,
         out: &mut OutArrayLease<'_>,
     ) -> Result {
-        if published && self.spec.is_classic() {
+        if published {
             self.fw.arm_progress_watchdog();
         }
         if e == EAGAIN || e == EINTR || e == ERESTARTSYS {
@@ -6991,9 +7028,16 @@ impl PinnedDrop for Queue {
                         } else {
                             /* Release timed out: keep VM/ASID pinned (user BOs go to the scratch page
                              * once userspace has released the VM and no queue uses it). */
-                            let kill_cookie =
-                                (u64::from(self.qid) + 1) | (sc.submitted.wrapping_add(1) << 16);
-                            let _ = self.fw.sksm_context_kill(sc.ctx_state.gpu_va, kill_cookie);
+                            let kill_cookie = match self.stamp_slot.watchdog_kill() {
+                                0 => {
+                                    let c = (u64::from(self.qid) + 1)
+                                        | (sc.submitted.wrapping_add(1) << 16);
+                                    let _ = self.fw.sksm_context_kill(sc.ctx_state.gpu_va, c);
+                                    c
+                                }
+                                /* The watchdog killed the context already. */
+                                c => c,
+                            };
                             self.fw.log_sksm_quarantine(
                                 "compute",
                                 self.qid,
@@ -7022,12 +7066,16 @@ impl PinnedDrop for Queue {
                      * still running. Ask a healthy firmware to stop this compute context before
                      * quarantining so abandoned queues do not accumulate live scheduler state on
                      * RTKit; an unhealthy one keeps the graph until it stops (shutdown). */
-                    let kill_cookie = if self.fw.is_healthy() {
-                        let c = (u64::from(self.qid) + 1) | (sc.submitted.wrapping_add(1) << 16);
-                        let _ = self.fw.sksm_context_kill(sc.ctx_state.gpu_va, c);
-                        c
-                    } else {
-                        0
+                    let kill_cookie = match self.stamp_slot.watchdog_kill() {
+                        /* The watchdog killed the context already. */
+                        c if c != 0 => c,
+                        _ if self.fw.is_healthy() => {
+                            let c =
+                                (u64::from(self.qid) + 1) | (sc.submitted.wrapping_add(1) << 16);
+                            let _ = self.fw.sksm_context_kill(sc.ctx_state.gpu_va, c);
+                            c
+                        }
+                        _ => 0,
                     };
                     /* Keep VM/ASID pinned (user BOs go to the scratch page once userspace has
                      * released the VM and no queue uses it) so firmware never triggers an

@@ -1368,11 +1368,133 @@ struct SlotEntry {
     aux_qid: u32,
     /// Unique per registration (`register_slot`): tells a QID's owners apart.
     reg_gen: u64,
-    /// How the progress watchdog watches the slot (`check_progress`); `None` for SKSM.
+    /// How the progress watchdog watches the slot (`check_progress`).
     watch: Option<ProgressWatch>,
     /// The tiling stamp the watchdog last read (`ProgressWatch::tiling_stamp_cpu`).
     tiling_seen: u32,
+    /// SKSM: the watchdog's account of the slot's oldest pending command (`check_sksm_head`).
+    head: HeadWatch,
 }
+
+/// The SKSM watchdog's account of one queue's oldest pending command, as stock keeps one per
+/// scheduler job (`Timeout`, g17/job.rs:520-535): when it reached the head, when it expires
+/// next, and the renewals it had.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct HeadWatch {
+    /// The head this account is for (`StampSlot::progress_since`); 0 for none.
+    since: u64,
+    next_expiry: u64,
+    pub(crate) shared: u8,
+    pub(crate) deferrals: u8,
+    pub(crate) excused: u32,
+}
+
+/// Whether the SKSM watchdog renews a head at an expiry (`Firmware::check_sksm_head`), by stock
+/// G17's rules in their order (`false_timeout`, g17/job.rs:612-660; g17/timeout.rs): it has been
+/// at the head `at_head_ms` of its queue's `allowance_ms`; the GPU is `shared` by the sharing
+/// rule; `blocker` is another VM's older pending command, `Some(true)` while that one is inside
+/// its own longer allowance. Counts the renewal in `head`.
+pub(crate) fn sksm_renew(
+    head: &mut HeadWatch,
+    at_head_ms: u64,
+    allowance_ms: u32,
+    shared: bool,
+    blocker: Option<bool>,
+) -> bool {
+    if at_head_ms < u64::from(allowance_ms) {
+        if allowance_ms > SKSM_DEFAULT_ALLOWANCE_MS {
+            head.shared = (head.shared + 1).min(SKSM_SHARED_RENEWALS);
+        }
+        return true;
+    }
+    if shared && head.shared < SKSM_SHARED_RENEWALS {
+        head.shared += 1;
+        return true;
+    }
+    match blocker {
+        None => false,
+        Some(true) if head.excused < SKSM_EXCUSE_LIMIT => {
+            head.excused += 1;
+            true
+        }
+        Some(_) if head.deferrals < SKSM_MAX_RENEWALS => {
+            head.deferrals += 1;
+            true
+        }
+        Some(_) => true,
+    }
+}
+
+/// What the device's work did lately, for the SKSM watchdog's sharing rule: the newest
+/// publication ordinal any slot retired and when, and when any slot last retired a command.
+#[derive(Clone, Copy, Default)]
+struct RetireFacts {
+    newest: u64,
+    newest_at: u64,
+    retired_at: u64,
+}
+
+/// One SKSM head's poll (`Firmware::check_sksm_head`).
+enum SksmHead {
+    Idle,
+    /// Renewed, or not expired: look again then (ns).
+    Next(u64),
+    TimedOut(SksmTimeout),
+}
+
+/// A command the SKSM watchdog stopped renewing, and the VM it fails.
+struct SksmTimeout {
+    asid: u32,
+    ev: u32,
+    render: bool,
+    kill_sched_va: u64,
+    slot: Arc<StampSlot>,
+    at_head_ms: u64,
+    allowance_ms: u32,
+    shared: u8,
+    deferrals: u8,
+    excused: u32,
+    failed_commands: usize,
+}
+
+/// Marks the cookie of a ContextKill the watchdog posts (`report_sksm_timeout`) apart from the
+/// teardown's (`(qid + 1) | (submitted + 1) << 16`).
+const SKSM_WATCHDOG_KILL: u64 = 1 << 63;
+
+/// Stock G17's watchdog polls a job [`SKSM_POLL_MS`] after it reached the head of its queue and
+/// every poll after that (`POLL_MS`, g17/timeout.rs:15-21).
+const SKSM_POLL_MS: u32 = 2000;
+/// The allowance of a queue that asked for none (`DEFAULT_ALLOWANCE_MS`, g17/timeout.rs:58-60).
+const SKSM_DEFAULT_ALLOWANCE_MS: u32 = SKSM_POLL_MS;
+/// The longest allowance a queue gets: stock's `compute_timeout_max_ms` default
+/// (asahi_core.rs:200-203).
+const SKSM_ALLOWANCE_MAX_MS: u32 = 30_000;
+/// Polls a job is renewed while the GPU is shared (`SHARED_RENEWALS`, g17/timeout.rs:158-165).
+const SKSM_SHARED_RENEWALS: u8 = 14;
+/// Some command retired this recently: the GPU is live (`LIVENESS_NS`, g17/timeout.rs:167-170).
+const SKSM_LIVENESS_NS: u64 = 5_000_000_000;
+/// Polls a job waiting behind another VM's older work is deferred (`MAX_RENEWALS`,
+/// g17/timeout.rs:10).
+const SKSM_MAX_RENEWALS: u8 = 8;
+
+/// The watchdog allowance of a queue that asked for `requested_ms` (0: none): never below the
+/// default, never above the maximum (stock `allowance_ms`, g17/timeout.rs:62-67).
+pub(crate) const fn sksm_allowance_ms(requested_ms: u32) -> u32 {
+    let ms = if requested_ms < SKSM_ALLOWANCE_MAX_MS {
+        requested_ms
+    } else {
+        SKSM_ALLOWANCE_MAX_MS
+    };
+    if ms > SKSM_DEFAULT_ALLOWANCE_MS {
+        ms
+    } else {
+        SKSM_DEFAULT_ALLOWANCE_MS
+    }
+}
+
+/// Polls a waiting job may be excused behind another VM's command inside that one's allowance
+/// (`excuse_limit`, g17/timeout.rs:135-141): the longest allowance in whole polls.
+const SKSM_EXCUSE_LIMIT: u32 = SKSM_ALLOWANCE_MAX_MS.div_ceil(SKSM_POLL_MS);
 
 /// How the progress watchdog watches a Classic slot (`Firmware::check_progress`): a pipe or
 /// pair whose oldest pending command makes no progress for `timeout_ms` fail-stops the GPU, as
@@ -1386,6 +1508,18 @@ pub(crate) struct ProgressWatch {
     pub(crate) tiling_stamp_cpu: usize,
     /// For the log: the pair's or pipe's id.
     pub(crate) unit: u32,
+    /// SKSM: watched as stock G17's scheduler watchdog watches a job (`check_sksm_head`), not
+    /// by the Classic deadline; `timeout_ms` is then unused.
+    pub(crate) sksm: Option<SksmWatch>,
+}
+
+/// What the SKSM watchdog needs of a queue's slot besides the slot itself.
+#[derive(Clone, Copy)]
+pub(crate) struct SksmWatch {
+    pub(crate) render: bool,
+    /// M5 compute: the scheduler page of the slot's context, which the ContextKill of a
+    /// timed-out command names; 0 elsewhere.
+    pub(crate) kill_sched_va: u64,
 }
 
 struct KilledCookies {
@@ -1876,16 +2010,17 @@ impl Firmware {
         }
         fw.wedged_work.store(ww as usize as u64, Ordering::Release);
 
+        let pw = shim::delayed_work_alloc(
+            progress_watchdog_cb,
+            Arc::as_ptr(&fw).cast::<Firmware>() as *mut c_void,
+        );
+        if pw.is_null() {
+            return Err(ENOMEM);
+        }
+        fw.progress_watchdog
+            .store(pw as usize as u64, Ordering::Release);
+
         if spec.is_classic() {
-            let pw = shim::delayed_work_alloc(
-                progress_watchdog_cb,
-                Arc::as_ptr(&fw).cast::<Firmware>() as *mut c_void,
-            );
-            if pw.is_null() {
-                return Err(ENOMEM);
-            }
-            fw.progress_watchdog
-                .store(pw as usize as u64, Ordering::Release);
             fw.boot_classic(topo, opp, asc)?;
         } else {
             let w = shim::work_alloc(
@@ -6614,6 +6749,7 @@ impl Firmware {
                 reg_gen,
                 watch,
                 tiling_seen,
+                head: HeadWatch::default(),
             });
         }
     }
@@ -6635,7 +6771,11 @@ impl Firmware {
         let w =
             self.progress_watchdog.load(Ordering::Acquire) as usize as *mut shim::DelayedWorkCtx;
         if !w.is_null() && self.is_healthy() {
-            let ms = crate::module_parameters::hang_timeout_ms.value().max(1);
+            let ms = if self.spec.is_classic() {
+                crate::module_parameters::hang_timeout_ms.value().max(1)
+            } else {
+                SKSM_POLL_MS
+            };
             shim::delayed_work_arm(w, ms);
         }
     }
@@ -6658,12 +6798,47 @@ impl Firmware {
             return;
         }
         let now = crate::fence::now_ns();
+        let recovering = self.is_classic_recovering();
         let mut stalled = None;
+        let mut timed_out = None;
         let mut next: Option<u64> = None;
         {
             let mut slots = self.slots.lock();
-            for e in slots.iter_mut().flatten() {
-                let Some(w) = e.watch else {
+            /* What the device's work did lately, for the SKSM sharing rule: the newest
+             * publication any slot retired and when, and when any slot last retired. */
+            let mut facts = RetireFacts::default();
+            for e in slots.iter().flatten() {
+                let (newest, at) = e.slot.newest_retired();
+                if newest > facts.newest {
+                    facts.newest = newest;
+                    facts.newest_at = at;
+                }
+                facts.retired_at = facts.retired_at.max(at);
+            }
+            for i in 0..slots.len() {
+                let Some(w) = slots[i].as_ref().and_then(|e| e.watch) else {
+                    continue;
+                };
+                if w.sksm.is_some() {
+                    /* While firmware recovers, no head moves and nothing is settled: stock's
+                     * retirement waits the recovery out too (`retire`, recovery state,
+                     * g17/queue/compute.rs:1440-1468). Look again a poll later. */
+                    if recovering {
+                        let t = now.saturating_add(u64::from(SKSM_POLL_MS) * 1_000_000);
+                        next = Some(next.map_or(t, |n| n.min(t)));
+                        continue;
+                    }
+                    match self.check_sksm_head(&mut slots, i, now, facts) {
+                        SksmHead::Idle => {}
+                        SksmHead::Next(t) => next = Some(next.map_or(t, |n| n.min(t))),
+                        SksmHead::TimedOut(t) => {
+                            timed_out = Some(t);
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                let Some(e) = slots[i].as_mut() else {
                     continue;
                 };
                 if w.tiling_stamp_cpu != 0 {
@@ -6684,9 +6859,18 @@ impl Firmware {
                 }
                 next = Some(next.map_or(deadline, |n| n.min(deadline)));
             }
+            if let Some(t) = timed_out.as_mut() {
+                Self::fail_sksm_vm(&slots, t);
+            }
         }
         let w =
             self.progress_watchdog.load(Ordering::Acquire) as usize as *mut shim::DelayedWorkCtx;
+        if let Some(t) = timed_out {
+            self.report_sksm_timeout(&t);
+            /* The other queues' heads are looked at again at once. */
+            shim::delayed_work_arm(w, 1);
+            return;
+        }
         if let Some((watch, asid, in_flight)) = stalled {
             /* A recovery firmware started settles the work itself (stock answers it instead,
              * g16/recovery.rs:214-224): look again once it is done. */
@@ -6732,6 +6916,203 @@ impl Firmware {
         if let Some(deadline) = next {
             let ms = deadline.saturating_sub(now).div_ceil(1_000_000).max(1);
             shim::delayed_work_arm(w, u32::try_from(ms).unwrap_or(u32::MAX));
+        }
+    }
+
+    /// One poll of stock G17's watchdog over the oldest pending command of SKSM slot `i`, as
+    /// `false_timeout` decides at a scheduler job's expiry (g17/job.rs:612-660). The job
+    /// expires [`SKSM_POLL_MS`] after it reached the head of its queue (when the command ahead
+    /// of it retired, `StampSlot::progress_since`) and every poll after that. At an expiry it
+    /// is renewed, in this order:
+    /// - while within its queue's allowance (`Allowance::renew`, g17/timeout.rs:100-107); a
+    ///   poll beyond the default allowance counts as a shared renewal (`count_allowance_poll`,
+    ///   g17/timeout.rs:205-211);
+    /// - while the GPU is shared, at most [`SKSM_SHARED_RENEWALS`] times (`renew_shared`,
+    ///   g17/timeout.rs:193-201): on G17P while any command retired within
+    ///   [`SKSM_LIVENESS_NS`] (`retiring`); on M5 only while a command published after it
+    ///   retired within that time (`overtaken`, g17/timeout.rs:173-187;
+    ///   `Backend::renews_shared`, g17/runtime/backend.rs:850-858);
+    /// - behind another VM's older pending command (`blocker`, `decide`, g17/timeout.rs:
+    ///   333-385): excused while that one is inside its own longer allowance, at most
+    ///   [`SKSM_EXCUSE_LIMIT`] polls, and else deferred, at most [`SKSM_MAX_RENEWALS`] polls.
+    ///   Past both, stock spares it (fails it with ENODATA, its VM kept); drm/aurora keeps it
+    ///   waiting instead, as that blocker's own watchdog settles it.
+    ///
+    /// Otherwise its own VM's work timed out. drm/aurora's commands carry no hint of a long
+    /// (ray traversal or acceleration-structure build) job, so stock's execution renewals
+    /// (`renew_execution`, g17/timeout.rs:151-157) do not apply.
+    fn check_sksm_head(
+        &self,
+        slots: &mut [Option<SlotEntry>; MAX_QIDS as usize],
+        i: usize,
+        now: u64,
+        facts: RetireFacts,
+    ) -> SksmHead {
+        const NS_PER_MS: u64 = 1_000_000;
+        let poll_ns = u64::from(SKSM_POLL_MS) * NS_PER_MS;
+        let live = |at: u64| at != 0 && now.saturating_sub(at) < SKSM_LIVENESS_NS;
+        let Some(e) = slots[i].as_ref() else {
+            return SksmHead::Idle;
+        };
+        let Some(since) = e.slot.progress_since() else {
+            if let Some(e) = slots[i].as_mut() {
+                e.head = HeadWatch::default();
+            }
+            return SksmHead::Idle;
+        };
+        let mut head = if e.head.since == since {
+            e.head
+        } else {
+            HeadWatch {
+                since,
+                next_expiry: since.saturating_add(poll_ns),
+                ..HeadWatch::default()
+            }
+        };
+        let decided = if now < head.next_expiry {
+            None
+        } else {
+            let own = e.slot.head_published().unwrap_or(0);
+            let asid = e.asid;
+            let allowance = sksm_allowance_ms(e.slot.allowance_ms());
+            let at_head = now.saturating_sub(since);
+            let shared = if self.spec.is_m5_family() {
+                own != 0 && facts.newest > own && live(facts.newest_at)
+            } else {
+                live(facts.retired_at)
+            };
+            /* Another VM's oldest command published before this one, still pending; `true`
+             * while it is inside its own longer allowance. */
+            let blocker = slots
+                .iter()
+                .enumerate()
+                .filter(|&(j, _)| j != i)
+                .filter_map(|(_, o)| o.as_ref())
+                .filter(|o| o.asid != asid && o.watch.is_some_and(|w| w.sksm.is_some()))
+                .filter_map(|o| Some((o.slot.head_published()?, o)))
+                .filter(|&(published, _)| published < own)
+                .min_by_key(|&(published, _)| published)
+                .map(|(_, o)| {
+                    let a = sksm_allowance_ms(o.slot.allowance_ms());
+                    a > SKSM_DEFAULT_ALLOWANCE_MS
+                        && o.slot
+                            .progress_since()
+                            .is_some_and(|s| now.saturating_sub(s) < u64::from(a) * NS_PER_MS)
+                });
+            let at_head_ms = at_head / NS_PER_MS;
+            let renew = sksm_renew(&mut head, at_head_ms, allowance, shared, blocker);
+            if renew {
+                head.next_expiry = now.saturating_add(poll_ns);
+                None
+            } else {
+                let w = e.watch.and_then(|w| w.sksm);
+                Some(SksmTimeout {
+                    asid,
+                    ev: i as u32,
+                    render: w.is_some_and(|w| w.render),
+                    kill_sched_va: w.map_or(0, |w| w.kill_sched_va),
+                    slot: e.slot.clone(),
+                    at_head_ms,
+                    allowance_ms: allowance,
+                    shared: head.shared,
+                    deferrals: head.deferrals,
+                    excused: head.excused,
+                    failed_commands: 0,
+                })
+            }
+        };
+        if let Some(e) = slots[i].as_mut() {
+            e.head = head;
+        }
+        match decided {
+            Some(t) => SksmHead::TimedOut(t),
+            None => SksmHead::Next(head.next_expiry),
+        }
+    }
+
+    /// The VM whose command timed out fails, and only it: its status page says so (the client
+    /// sees a lost device and every later KICK of it fails), and every pending command of each
+    /// of its SKSM queues ends with ETIMEDOUT, as stock fails the queue that timed out and then
+    /// the whole VM (`timeout_compute` and `fail_vm`, g17/runtime/compute_control.rs:135-170,
+    /// g17/runtime/backend.rs:701-726; `Queue::timeout` and `quarantine`,
+    /// g17/queue/compute.rs:2857-2884, 1384-1433; `timeout_render`,
+    /// g17/runtime/render/settle.rs:13-31). The queues and what firmware may still use stay as
+    /// they are until their owner closes them. Runs under `slots`.
+    fn fail_sksm_vm(slots: &[Option<SlotEntry>; MAX_QIDS as usize], t: &mut SksmTimeout) {
+        let mut marked = false;
+        for o in slots.iter().flatten() {
+            if o.asid != t.asid || !o.watch.is_some_and(|w| w.sksm.is_some()) {
+                continue;
+            }
+            if !marked {
+                o.slot.note_fault_hardirq(
+                    kernel::uapi::drm_aurora_vm_status_code_DRM_AURORA_VM_STATUS_FAULT,
+                );
+                marked = true;
+            }
+            t.failed_commands += o.slot.in_flight();
+            o.slot.abort_all(ETIMEDOUT);
+        }
+    }
+
+    /// Say why the watchdog failed a VM's work (stock `gave_up`, g17/runtime/backend.rs:
+    /// 834-847, and `report_failure`, g17/status.rs:200-240). On M5 a compute command that does
+    /// not terminate would keep running, and keep its queue, until its owner closed it: kill its
+    /// context now through the ContextKill the queue's teardown sends (`sksm_context_kill`),
+    /// as stock kills an open timed-out compute queue's context (`open_timeout_kill`,
+    /// g17/queue/compute/exit.rs:162-197; g17/runtime/compute_exit.rs:295-316). The teardown
+    /// takes that kill over (`StampSlot::watchdog_kill`), and the quarantine reclaim waits for
+    /// its acknowledgement as for any other.
+    fn report_sksm_timeout(&self, t: &SksmTimeout) {
+        let dev = (!self.raw_dev.is_null()).then(|| {
+            // SAFETY: `raw_dev` is live for `Firmware` lifetime.
+            unsafe { kernel::device::Device::from_raw(self.raw_dev) }
+        });
+        let dev: Option<&kernel::device::Device> = dev;
+        if let Some(dev) = dev {
+            dev_warn!(
+                dev,
+                "watchdog gave up on a {} command of asid {} (QID {}): at the head {} ms, allowance {} ms, sharing renewals {}/{}, deferrals {}/{}, excused {}/{}\n",
+                if t.render { "render" } else { "compute" },
+                t.asid,
+                t.ev,
+                t.at_head_ms,
+                t.allowance_ms,
+                t.shared,
+                SKSM_SHARED_RENEWALS,
+                t.deferrals,
+                SKSM_MAX_RENEWALS,
+                t.excused,
+                SKSM_EXCUSE_LIMIT,
+            );
+            dev_warn!(
+                dev,
+                "GPU work of a client failed (ETIMEDOUT, asid {}, {} commands in flight); the client sees a lost device\n",
+                t.asid,
+                t.failed_commands,
+            );
+        }
+        if t.kill_sched_va == 0 || t.slot.watchdog_kill() != 0 {
+            return;
+        }
+        let cookie = SKSM_WATCHDOG_KILL | (u64::from(t.ev) + 1) | (t.at_head_ms << 8);
+        t.slot.set_watchdog_kill(cookie);
+        let killed = self.sksm_context_kill(t.kill_sched_va, cookie);
+        if !killed {
+            t.slot.set_watchdog_kill(0);
+        }
+        if let Some(dev) = dev {
+            dev_warn!(
+                dev,
+                "ContextKill of the timed-out compute context of QID {} (cookie {:#x}): {}\n",
+                t.ev,
+                cookie,
+                if killed {
+                    "posted"
+                } else {
+                    "not consumed, left to the queue's teardown"
+                },
+            );
         }
     }
 

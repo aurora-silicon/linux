@@ -3,7 +3,7 @@
 //! Lock-minimal per-QID hard-IRQ stamp-to-fence retirement ring and
 //! avoid-ID hardware flush slot allocator.
 
-use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use kernel::bindings;
 use kernel::dma_fence::{Fence, FenceContexts, FenceObject, FenceOps, RawDmaFence};
 use kernel::drm::gem::{BaseObject, IntoGEMObject};
@@ -15,6 +15,12 @@ use kernel::uapi;
 
 use crate::gem::AuroraBo;
 use crate::shim;
+
+/// The order in which commands were published, across every queue of the device: each command's
+/// ordinal (`StampEntry::published`), for the SKSM watchdog, which tells from it whether a
+/// command is being overtaken or waits behind an older one (stock's publication ordinals,
+/// g17/timeout.rs `overtaken` and `blocker`).
+static PUBLICATIONS: AtomicU64 = AtomicU64::new(0);
 
 /// Monotonic time in ns (stock g16 `now_ns`, g16/recovery.rs:32-35). Any context.
 pub(crate) fn now_ns() -> u64 {
@@ -391,6 +397,8 @@ struct StampEntry {
     /// The firmware kick timestamp of an SKSM compute command, which its completion record
     /// names (`set_kick`); 0 until set.
     kick: u64,
+    /// Its place in the device's publication order (`PUBLICATIONS`), from 1.
+    published: u64,
 }
 
 impl StampEntry {
@@ -403,6 +411,7 @@ impl StampEntry {
             is_compute: false,
             fw_times: FwTimes::None,
             kick: 0,
+            published: 0,
         }
     }
 }
@@ -461,6 +470,15 @@ pub(crate) struct StampSlot {
     /// retires (stock renews its deadlines then, g16/engine.rs:3757-3765, g16/poll.rs:
     /// 1894-1901). Zero while nothing is pending. The progress watchdog reads it.
     progress_ns: AtomicU64,
+    /// The latest publication ordinal among the commands this slot retired, and when it last
+    /// retired one (`now_ns`): what the SKSM watchdog asks of the device's other work.
+    newest_retired: AtomicU64,
+    retired_at_ns: AtomicU64,
+    /// SKSM: the watchdog allowance of the queue this slot belongs to, ms (`set_allowance`).
+    allowance_ms: AtomicU32,
+    /// M5: the cookie of the ContextKill the watchdog posted for this slot's timed-out compute
+    /// context, which the queue's teardown takes over instead of posting another; 0 for none.
+    watchdog_kill: AtomicU64,
 }
 
 // SAFETY: All interior state is synchronized by `SpinLockIrq`.
@@ -501,6 +519,10 @@ impl StampSlot {
             settled_unfinished: AtomicU64::new(0),
             retired_mirror: AtomicU64::new(base_stamp),
             progress_ns: AtomicU64::new(0),
+            newest_retired: AtomicU64::new(0),
+            retired_at_ns: AtomicU64::new(0),
+            allowance_ms: AtomicU32::new(0),
+            watchdog_kill: AtomicU64::new(0),
         })
     }
 
@@ -620,6 +642,7 @@ impl StampSlot {
                 is_compute,
                 fw_times,
                 kick: 0,
+                published: PUBLICATIONS.fetch_add(1, Ordering::Relaxed) + 1,
             },
         );
         g.head = g.head.wrapping_add(1);
@@ -745,6 +768,41 @@ impl StampSlot {
         (g.head != g.tail && since != 0).then_some(since)
     }
 
+    /// The publication ordinal of the oldest pending command, or `None` while nothing is pending.
+    pub(crate) fn head_published(&self) -> Option<u64> {
+        let g = self.inner.lock();
+        (g.head != g.tail).then(|| g.ring[g.tail & STAMP_RING_MASK].published)
+    }
+
+    /// The latest publication ordinal among the commands this slot retired, and when it last
+    /// retired one (0 for never).
+    pub(crate) fn newest_retired(&self) -> (u64, u64) {
+        (
+            self.newest_retired.load(Ordering::Relaxed),
+            self.retired_at_ns.load(Ordering::Relaxed),
+        )
+    }
+
+    /// SKSM: the watchdog allowance of this slot's queue, ms.
+    pub(crate) fn set_allowance(&self, ms: u32) {
+        self.allowance_ms.store(ms, Ordering::Relaxed);
+    }
+
+    pub(crate) fn allowance_ms(&self) -> u32 {
+        self.allowance_ms.load(Ordering::Relaxed)
+    }
+
+    /// M5: the watchdog posted ContextKill `cookie` for this slot's timed-out compute context.
+    pub(crate) fn set_watchdog_kill(&self, cookie: u64) {
+        self.watchdog_kill.store(cookie, Ordering::Release);
+    }
+
+    /// The cookie of the ContextKill the watchdog posted for this slot (`set_watchdog_kill`),
+    /// or 0.
+    pub(crate) fn watchdog_kill(&self) -> u64 {
+        self.watchdog_kill.load(Ordering::Acquire)
+    }
+
     /// A stage of the oldest pending command moved (a render's tiling stamp): it made progress
     /// at `now`, as stock's progress pass renews the deadline (g16/poll.rs:2071-2091).
     pub(crate) fn note_progress(&self, now: u64) {
@@ -837,6 +895,7 @@ impl StampSlot {
 
     fn retire_to(&self, hw_stamp: Option<u64>, gpu_ts: u64) -> u32 {
         let mut retired = 0u32;
+        let mut newest = 0u64;
         let mut to_signal: [Option<Fence>; STAMP_RING_SIZE] = [const { None }; STAMP_RING_SIZE];
 
         {
@@ -919,14 +978,18 @@ impl StampSlot {
                     f.set_error(err);
                 }
                 to_signal[retired as usize] = fence;
+                newest = newest.max(g.ring[idx].published);
                 g.tail = g.tail.wrapping_add(1);
                 retired += 1;
             }
             self.retired_mirror
                 .store(g.retired_stamp, Ordering::Release);
             if retired != 0 {
-                let since = if g.head == g.tail { 0 } else { now_ns() };
+                let now = now_ns();
+                let since = if g.head == g.tail { 0 } else { now };
                 self.progress_ns.store(since, Ordering::Relaxed);
+                self.newest_retired.fetch_max(newest, Ordering::Relaxed);
+                self.retired_at_ns.store(now, Ordering::Relaxed);
             }
         }
 

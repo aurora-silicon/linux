@@ -1568,6 +1568,7 @@ impl Vm {
                 timeout_ms: crate::module_parameters::hang_timeout_ms.value(),
                 tiling_stamp_cpu: (pipe.rgraph.cpu as usize) + CL_R_TA_USER_STAMP_OFF,
                 unit: pipe.pair_id,
+                sksm: None,
             };
             fw.register_slot(
                 pipe.fs_event_id,

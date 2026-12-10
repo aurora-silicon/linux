@@ -2348,6 +2348,42 @@ mod tests {
     }
 
     #[test]
+    fn test_sksm_watchdog_rules() {
+        use fw::{sksm_allowance_ms, sksm_renew, HeadWatch};
+        /* Stock `allowance_ms`: never below the 2 s default, never above 30 s. */
+        assert_eq!(sksm_allowance_ms(0), 2000);
+        assert_eq!(sksm_allowance_ms(500), 2000);
+        assert_eq!(sksm_allowance_ms(20_000), 20_000);
+        assert_eq!(sksm_allowance_ms(u32::MAX), 30_000);
+        /* Under the default allowance a job alone on an idle GPU fails at its first expiry. */
+        let mut h = HeadWatch::default();
+        assert!(!sksm_renew(&mut h, 2000, 2000, false, None));
+        /* A longer allowance renews it, each poll beyond the default counted as shared. */
+        let mut h = HeadWatch::default();
+        assert!(sksm_renew(&mut h, 2000, 10_000, false, None));
+        assert!(sksm_renew(&mut h, 8000, 10_000, false, None));
+        assert_eq!(h.shared, 2);
+        assert!(!sksm_renew(&mut h, 10_000, 10_000, false, None));
+        /* A shared GPU renews it 14 times, the allowance's polls included. */
+        let mut h = HeadWatch::default();
+        for _ in 0..14 {
+            assert!(sksm_renew(&mut h, 4000, 2000, true, None));
+        }
+        assert!(!sksm_renew(&mut h, 30_000, 2000, true, None));
+        /* Behind another VM's older command: excused 15 polls while that one is inside its
+         * allowance, else deferred 8; then left waiting for that one's own watchdog. */
+        let mut h = HeadWatch::default();
+        for _ in 0..15 {
+            assert!(sksm_renew(&mut h, 4000, 2000, false, Some(true)));
+        }
+        for _ in 0..8 {
+            assert!(sksm_renew(&mut h, 4000, 2000, false, Some(true)));
+        }
+        assert_eq!((h.excused, h.deferrals), (15, 8));
+        assert!(sksm_renew(&mut h, 60_000, 2000, false, Some(false)));
+    }
+
+    #[test]
     fn test_progress_since() {
         let slot = kernel::sync::Arc::pin_init(
             fence::StampSlot::new_with_base(16, 0, core::ptr::null_mut()),
