@@ -2690,6 +2690,49 @@ mod tests {
         assert!(!tr.engine_busy(&mut wait));
     }
 
+    /// A Classic render that runs InitBM counts in flight on the device from its publication until
+    /// it leaves its slot, retired, aborted or rolled back, and only once: a cross-engine barrier
+    /// holds meanwhile, as stock's does while any live flight carries `InitBM`
+    /// (g16/engine.rs:150-168, 4364-4371).
+    #[test]
+    fn test_classic_initbm_live_count() {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        let live = ok!(kernel::sync::Arc::new(AtomicU32::new(0), GFP_KERNEL));
+        let count = || live.load(Ordering::Acquire);
+        let a = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new(3, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let b = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new(4, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let (_f1, s1) = ok!(a.push(false));
+        a.note_initbm(s1, &live);
+        a.note_initbm(s1, &live);
+        assert_eq!(count(), 1);
+        /* A render without InitBM behind it, and one with it on another slot. */
+        let (_f2, s2) = ok!(a.push(false));
+        let (_f3, s3) = ok!(b.push(false));
+        b.note_initbm(s3, &live);
+        assert_eq!(count(), 2);
+        /* Only the newest command can be marked. */
+        a.note_initbm(s1, &live);
+        assert_eq!(count(), 2);
+        /* Retired. */
+        assert_eq!(a.retire_hardirq(s2, 1), 2);
+        assert_eq!(count(), 1);
+        /* Aborted. */
+        b.abort_all(ECANCELED);
+        assert_eq!(count(), 0);
+        /* Rolled back before it reached firmware. */
+        let (_f4, s4) = ok!(a.push(false));
+        a.note_initbm(s4, &live);
+        assert_eq!(count(), 1);
+        assert!(a.rollback(s4, ECANCELED));
+        assert_eq!(count(), 0);
+    }
+
     /// Stock's admission tests (g17/traversal.rs:118-276), `traversal` being `exclusive` here.
     const ADM_A: u64 = 1;
     const ADM_B: u64 = 2;

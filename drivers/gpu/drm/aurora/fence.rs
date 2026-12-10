@@ -447,6 +447,9 @@ struct StampEntry {
     /// fails, this one fails at its retirement too, though firmware ran it (stock
     /// `check_firmware_producers`, g17/job.rs:292-302).
     producer: Option<Fence>,
+    /// Classic: a render that runs InitBM, counted in flight until it leaves the ring
+    /// (`note_initbm`).
+    initbm: bool,
 }
 
 /// What the SKSM watchdog has granted a command (`fw::HeadWatch`): when it first reached the head
@@ -480,6 +483,7 @@ impl StampEntry {
             watch_carried: false,
             firmware_consumer: false,
             producer: None,
+            initbm: false,
         }
     }
 }
@@ -752,6 +756,9 @@ struct StampSlotInner {
     /// when the slot goes (`complete_held_qos`).
     held_qos: [HeldQos; STAMP_RING_SIZE],
     held_qos_len: usize,
+    /// Classic: the device's count of InitBM renders in flight (`note_initbm`), once this slot
+    /// had one.
+    initbm_live: Option<Arc<AtomicU32>>,
 }
 
 /// A failed command's QoS owners (`StampSlotInner::held_qos`): the stamp it retires at, and
@@ -773,10 +780,11 @@ impl HeldQos {
 
 impl Drop for StampSlotInner {
     /// Commands still pending when the slot goes end with it: their QoS owners complete, and so
-    /// do those the watchdog kept (`held_qos`).
+    /// do those the watchdog kept (`held_qos`); InitBM renders among them no longer count in
+    /// flight.
     fn drop(&mut self) {
         while self.tail != self.head {
-            self.complete_qos(self.tail & STAMP_RING_MASK);
+            self.leaves(self.tail & STAMP_RING_MASK);
             self.tail = self.tail.wrapping_add(1);
         }
         self.complete_held_qos(None);
@@ -785,11 +793,18 @@ impl Drop for StampSlotInner {
 
 impl StampSlotInner {
     /// Complete the QoS owners of the entry at `idx`, which leaves the ring.
-    fn complete_qos(&mut self, idx: usize) {
+    /// Entry `idx` leaves the ring, retired, failed, aborted, taken or rolled back: its QoS owners
+    /// complete, and a render that runs InitBM no longer counts in flight (`note_initbm`).
+    fn leaves(&mut self, idx: usize) {
         let n = core::mem::take(&mut self.ring[idx].qos_owners);
         if n != 0 {
             if let Some(qos) = self.qos.as_ref() {
                 qos.complete(&self.ring[idx].qos[..usize::from(n)]);
+            }
+        }
+        if core::mem::take(&mut self.ring[idx].initbm) {
+            if let Some(live) = self.initbm_live.as_ref() {
+                live.fetch_sub(1, Ordering::AcqRel);
             }
         }
     }
@@ -989,6 +1004,7 @@ impl StampSlot {
                 watch: false,
                 held_qos: [HeldQos::NONE; STAMP_RING_SIZE],
                 held_qos_len: 0,
+                initbm_live: None,
             }),
             settled_unfinished: AtomicU64::new(0),
             retired_mirror: AtomicU64::new(base_stamp),
@@ -1195,6 +1211,7 @@ impl StampSlot {
                 watch_carried: prep.watch.is_some(),
                 firmware_consumer: false,
                 producer: None,
+                initbm: false,
             },
         );
         g.head = g.head.wrapping_add(1);
@@ -1219,7 +1236,7 @@ impl StampSlot {
             }
             let fence = g.ring[idx].fence.take();
             let timestamps = g.ring[idx].timestamps.take();
-            g.complete_qos(idx);
+            g.leaves(idx);
             let replayed = g.ring[idx].replays != 0;
             g.head = g.head.wrapping_sub(1);
             g.next_stamp = g.next_stamp.wrapping_sub(1);
@@ -1353,6 +1370,25 @@ impl StampSlot {
 
     /// G17P compute: the `[start, end]` timestamp words firmware writes for the newest command,
     /// `stamp`, as it runs it, which a restart reads (`mark_g17p_restart`, `restart_set`).
+    /// Classic: the newest command, `stamp`, is a render that runs InitBM. `live`, the device's
+    /// count of such renders in flight, counts it until it leaves the ring, as stock's live flights
+    /// carrying `InitBM` keep cross-engine barriers holding (g16/engine.rs:4364-4371).
+    pub(crate) fn note_initbm(&self, stamp: u64, live: &Arc<AtomicU32>) {
+        let mut g = self.inner.lock();
+        if g.head == g.tail {
+            return;
+        }
+        let idx = g.head.wrapping_sub(1) & STAMP_RING_MASK;
+        if g.ring[idx].stamp_value != stamp || g.ring[idx].initbm {
+            return;
+        }
+        if g.initbm_live.is_none() {
+            g.initbm_live = Some(live.clone());
+        }
+        g.ring[idx].initbm = true;
+        live.fetch_add(1, Ordering::AcqRel);
+    }
+
     pub(crate) fn set_ticks(&self, stamp: u64, ticks: *const u64) {
         let mut g = self.inner.lock();
         if g.head == g.tail {
@@ -1468,7 +1504,7 @@ impl StampSlot {
         while g.tail != g.head {
             let idx = g.tail & STAMP_RING_MASK;
             let Some(fence) = g.ring[idx].fence.take() else {
-                g.complete_qos(idx);
+                g.leaves(idx);
                 g.tail = g.tail.wrapping_add(1);
                 continue;
             };
@@ -1484,7 +1520,7 @@ impl StampSlot {
             e.released = false;
             /* It leaves the ring: its QoS owners complete, as at a retirement; its
              * republication takes its own (`set_qos`). */
-            g.complete_qos(idx);
+            g.leaves(idx);
             self.settled_unfinished
                 .fetch_max(parked.stamp, Ordering::AcqRel);
             if let Err(back) = out.push_within_capacity(parked) {
@@ -2149,7 +2185,7 @@ impl StampSlot {
                     executed = executed.max(g.ring[idx].published);
                 }
                 g.ring[idx].unstarted_at_restart = false;
-                g.complete_qos(idx);
+                g.leaves(idx);
                 g.tail = g.tail.wrapping_add(1);
                 retired += 1;
             }
@@ -2233,9 +2269,8 @@ impl StampSlot {
                 }
                 if hold_qos {
                     g.hold_qos(idx);
-                } else {
-                    g.complete_qos(idx);
                 }
+                g.leaves(idx);
                 g.tail = g.tail.wrapping_add(1);
                 count += 1;
             }

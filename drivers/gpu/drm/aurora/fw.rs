@@ -2693,6 +2693,9 @@ pub(crate) struct Firmware {
     /// Classic: the compute commands published on the device, for a command's compute index
     /// (stock's engine-wide ordinal `n`, g16/engine.rs:3840).
     classic_computes: AtomicU64,
+    /// Classic: the renders running InitBM in flight on the device, every queue and VM
+    /// (`StampSlot::note_initbm`), stock's live flights carrying `InitBM`.
+    classic_initbm_live: Arc<AtomicU32>,
     #[pin]
     sksm_tx: Mutex<SksmTxState>,
     #[pin]
@@ -2752,6 +2755,7 @@ impl Firmware {
         };
 
         let sksm_qos = Arc::pin_init(SksmQos::new(), GFP_KERNEL)?;
+        let classic_initbm_live = Arc::new(AtomicU32::new(0), GFP_KERNEL)?;
         let fw = Arc::pin_init(
             pin_init!(Self {
                 raw_dev,
@@ -2920,6 +2924,7 @@ impl Firmware {
                 }),
                 classic_draws: AtomicU64::new(0),
                 classic_computes: AtomicU64::new(0),
+                classic_initbm_live,
                 sksm_tx <- new_mutex!(SksmTxState {
                     work_prod: [0; 12],
                     work_reserved: [0; 12],
@@ -5389,6 +5394,19 @@ impl Firmware {
     /// never give firmware one index.
     pub(crate) fn classic_next_compute_index(&self) -> u32 {
         self.classic_computes.fetch_add(1, Ordering::Relaxed) as u32
+    }
+
+    /// Classic: the device's count of renders running InitBM in flight, for
+    /// `StampSlot::note_initbm`.
+    pub(crate) fn classic_initbm_live(&self) -> &Arc<AtomicU32> {
+        &self.classic_initbm_live
+    }
+
+    /// Classic: whether a render running InitBM is in flight on the device, any queue or VM: a
+    /// cross-engine barrier then holds, as stock's does while any live flight carries `InitBM`
+    /// (`cross_engine_barrier_type`, g16/engine.rs:150-168, 4000-4003, 4364-4371).
+    pub(crate) fn classic_initbm_in_flight(&self) -> bool {
+        self.classic_initbm_live.load(Ordering::Acquire) != 0
     }
 
     fn classic_publish_pstate(&self, target: u32) {

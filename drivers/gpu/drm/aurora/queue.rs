@@ -8316,8 +8316,9 @@ impl Queue {
                             cwork.clean_range(cs_off, 0x300);
 
                             /* Optional FS -> Compute hardware barrier (waiting on VM FS user_stamp).
-                             * G15S requires Hold=1 on all cross-engine barriers; G16G requires Hold=1
-                             * whenever the producer render carried InitBM. */
+                             * It holds on G15S, whose FS -> compute barriers always do, when the
+                             * producer render ran InitBM, or while any render on the device that
+                             * runs it is in flight (stock `fs2c`, g16/engine.rs:3993-4003). */
                             let mut c_head = pipe.head;
                             if let Some((fs_user_stamp_va, fs_target, fs_ev, fs_had_initbm)) =
                                 prior_render_bar
@@ -8334,7 +8335,9 @@ impl Queue {
                                         fs_target,
                                         fs_ev,
                                         target_stamp,
-                                        is_g15_abi || fs_had_initbm,
+                                        is_g15_abi
+                                            || fs_had_initbm
+                                            || self.fw.classic_initbm_in_flight(),
                                     );
                                 }
                                 cwork.clean_range(cb_off, 0x40);
@@ -8877,6 +8880,14 @@ impl Queue {
                         );
                         rollback.commit();
                         st.last_render_had_initbm = acq.init_buffer;
+                        if acq.init_buffer {
+                            st.stamp_slot
+                                .note_initbm(stamp_val, self.fw.classic_initbm_live());
+                        }
+                        /* Stock's cross-engine barrier type: Stamp unless the producer, the
+                         * consumer or any live render on the device runs InitBM
+                         * (`cross_engine_barrier_type`, g16/engine.rs:150-168, 4364-4371). */
+                        let initbm_live = self.fw.classic_initbm_in_flight();
                         let geo = ClassicGeometry::new(
                             &cmd.render,
                             acq.heap_gva,
@@ -9070,7 +9081,7 @@ impl Queue {
                                     prev_fs_target,
                                     pipe.fs_event_id,
                                     target_stamp,
-                                    true,
+                                    initbm_live,
                                 );
                             }
                             rw.clean_range_nodsb(ta_bar_off, 0x40);
@@ -9099,7 +9110,7 @@ impl Queue {
                                         comp_target,
                                         comp_ev,
                                         target_stamp,
-                                        is_g15_abi || acq.init_buffer,
+                                        acq.init_buffer || initbm_live,
                                     );
                                 }
                                 rw.clean_range_nodsb(ta_comp_bar_off, 0x40);
@@ -9159,7 +9170,7 @@ impl Queue {
                                         comp_target,
                                         comp_ev,
                                         target_stamp,
-                                        is_g15_abi || acq.init_buffer,
+                                        acq.init_buffer || initbm_live,
                                     );
                                 }
                                 rw.clean_range_nodsb(fs_bar_off, 0x40);
