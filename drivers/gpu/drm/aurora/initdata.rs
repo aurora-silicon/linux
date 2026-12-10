@@ -64,14 +64,17 @@ pub(crate) fn populate_mmio_regmap(
         if slot >= max_slots {
             continue;
         }
-        let base_pa = if w.sgx_rel {
-            sgx_base_pa + w.phys_or_off
-        } else {
-            w.phys_or_off
+        let pa = |i: usize| {
+            if w.sgx_rel {
+                sgx_base_pa + w.instance(i)
+            } else {
+                w.instance(i)
+            }
         };
+        let base_pa = pa(0);
         let subpage = base_pa & ((PAGE_SIZE as u64) - 1);
         let va_start = cursor_va + subpage;
-        let total_sz = w.elem_size * u32::from(w.instances);
+        let total_sz = w.elem_size * w.count() as u32;
 
         if let Some(u) = uat {
             let mut map_va = cursor_va;
@@ -80,8 +83,8 @@ pub(crate) fn populate_mmio_regmap(
             } else {
                 PTE_FW_MMIO_RO
             };
-            for inst in 0..u64::from(w.instances) {
-                let inst_pa = (base_pa + inst * u64::from(w.stride)) & PAGE_MASK;
+            for inst in 0..w.count() {
+                let inst_pa = pa(inst) & PAGE_MASK;
                 let map_sz =
                     (subpage + u64::from(w.elem_size) + (PAGE_SIZE as u64) - 1) & PAGE_MASK;
                 let _ = u.map_kernel_fw_range(map_va - spec.ttb1_base, inst_pa, map_sz, pte_attr);

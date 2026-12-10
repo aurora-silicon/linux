@@ -96,6 +96,30 @@ pub(crate) struct MmioWin {
     pub(crate) elem_size: u32,
     pub(crate) stride: u32,
     pub(crate) tag: u32,
+    /// Each instance's address (SGX offset where `sgx_rel`), where the instances are not
+    /// `stride` apart: on two dies, or unevenly placed (stock `M5RegisterWindowSpec::instances`,
+    /// g17/fw/m5/initdata.rs:3747). Empty for `instances` at `stride`.
+    pub(crate) insts: &'static [u64],
+}
+
+impl MmioWin {
+    /// Instances of the window.
+    pub(crate) const fn count(&self) -> usize {
+        if self.insts.is_empty() {
+            self.instances as usize
+        } else {
+            self.insts.len()
+        }
+    }
+
+    /// Address (SGX offset where `sgx_rel`) of instance `i`.
+    pub(crate) const fn instance(&self, i: usize) -> u64 {
+        if self.insts.is_empty() {
+            self.phys_or_off + i as u64 * self.stride as u64
+        } else {
+            self.insts[i]
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -491,6 +515,7 @@ const fn w(
         elem_size,
         stride,
         tag,
+        insts: &[],
     }
 }
 
