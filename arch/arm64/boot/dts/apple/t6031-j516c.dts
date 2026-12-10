@@ -248,4 +248,9 @@
 	};
 };
 
+&pmp_report {
+	/* PACC0..PACC1 CPU memory floor: class 0x21 (MEM) level 2, class 0x25 (DCS) level 4. */
+	apple,cpu-memory-floor = <0x21 2 0x25 4>;
+};
+
 #include "macbook-pro-16-lcd-camera-cutout.dtsi"

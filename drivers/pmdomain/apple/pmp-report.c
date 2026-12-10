@@ -87,8 +87,6 @@
  * @floor_all_clients: a CPU memory floor is stored to every CPU client's
  *	entry (the E and P clusters), and no request entry is ever read
  * @floor_confirm: the first DVFS-STATE response follows a CPU memory floor
- * @floor_ps_clients: assert unacknowledged PS-grouped CPU-client power
- *	requests (SOC-DEV-PS-REQ) before writing the CPU memory floor
  * @start_at_probe: with @starts_pmp, start the PMP once it is handed over,
  *	without waiting for a consumer to ask for it
  * @update: base offset of the per-entry update aperture (8 bytes each)
@@ -117,7 +115,6 @@ struct apple_pmp_report_offsets {
 	bool devices_ordered;
 	bool floor_all_clients;
 	bool floor_confirm;
-	bool floor_ps_clients;
 	bool start_at_probe;
 };
 
@@ -2362,15 +2359,12 @@ static void pmp_floor_idle_work(struct work_struct *work)
  * request is admitted first, check that the PMP acknowledges it and that
  * nothing else holds it; otherwise make the single request read.
  */
-static int apple_pmp_report_set_state(struct apple_pmp_report *rep, u32 id,
-				      bool enable, bool no_ack);
-
 static int pmp_floor_admit(struct pmp_floor *f)
 {
 	struct apple_pmp_report *rep = f->rep;
 	struct resource *res;
-	const u8 *dev, *rng;
-	int dlen = 0, rlen = 0;
+	const u8 *dev, *rng, *psg;
+	int dlen = 0, rlen = 0, plen = 0;
 	u64 status;
 
 	lockdep_assert_held(&f->lock);
@@ -2380,12 +2374,9 @@ static int pmp_floor_admit(struct pmp_floor *f)
 					&f->layout);
 	if (f->why)
 		return -EINVAL;
-	if (rep->offsets->floor_ps_clients) {
-		const u8 *psg;
-		int plen = 0;
-
-		psg = of_get_property(f->pmp, "apple,tunable-soc-device-ps-group", &plen);
-		if (!psg || plen != sizeof(u64)) {
+	psg = of_get_property(f->pmp, "apple,tunable-soc-device-ps-group", &plen);
+	if (psg) {
+		if (plen != sizeof(u64)) {
 			f->why = "soc-device-ps-group table";
 			return -EINVAL;
 		}
@@ -2431,38 +2422,8 @@ static int pmp_floor_admit(struct pmp_floor *f)
 	return 0;
 }
 
-static int pmp_floor_claim_ps(struct pmp_floor *f)
-{
-	struct apple_pmp_report *rep = f->rep;
-	u64 ack, claimed = 0;
-	unsigned long flags;
-	unsigned int id, prev;
-	int ret;
-
-	if (!f->ps_mask)
-		return 0;
-	ack = readq(rep->base + rep->offsets->actual);
-	for (id = 0; id < 64; id++) {
-		if (!(f->ps_mask & BIT_ULL(id)) || (ack & BIT_ULL(id)))
-			continue;
-		ret = apple_pmp_report_set_state(rep, id, true, false);
-		if (ret) {
-			for (prev = 0; prev < id; prev++)
-				if (claimed & BIT_ULL(prev))
-					apple_pmp_report_set_state(rep, prev, false, true);
-			f->why = "CPU client power request refused";
-			return ret;
-		}
-		claimed |= BIT_ULL(id);
-	}
-	if (claimed) {
-		spin_lock_irqsave(&rep->lock, flags);
-		rep->always_on |= claimed;
-		spin_unlock_irqrestore(&rep->lock, flags);
-	}
-	f->ps_claimed = claimed;
-	return 0;
-}
+static int pmp_floor_claim_ps(struct pmp_floor *f);
+static void pmp_floor_unclaim_ps(struct pmp_floor *f);
 
 static void pmp_floor_start_work(struct work_struct *work)
 {
@@ -2581,17 +2542,13 @@ static void pmp_floor_stop(struct pmp_floor *f, const char *why)
 		WRITE_ONCE(f->stopped, true);
 		if (f->admitted)
 			pmp_floor_release(f, ktime_get_ns(), why);
-		if (!strcmp(why, "remove") && f->ps_claimed) {
-			unsigned int id;
-
-			for (id = 0; id < 64; id++)
-				if (f->ps_claimed & BIT_ULL(id))
-					apple_pmp_report_set_state(f->rep, id, false, true);
-			spin_lock_irqsave(&f->rep->lock, flags);
-			f->rep->always_on &= ~f->ps_claimed;
-			spin_unlock_irqrestore(&f->rep->lock, flags);
-			f->ps_claimed = 0;
-		}
+		/*
+		 * Only withdraw claimed CPU-client PS requests on driver
+		 * remove: during reboot or shutdown CPUs keep executing on
+		 * these clusters until hardware reset.
+		 */
+		if (!strcmp(why, "remove") && f->ps_claimed)
+			pmp_floor_unclaim_ps(f);
 	}
 	mutex_unlock(&f->lock);
 	/* No new sampler from a CPU coming online, then drain them all. */
@@ -3109,7 +3066,6 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t6031 = {
 	.devices_ordered = true,
 	.floor_all_clients = true,
 	.floor_confirm = true,
-	.floor_ps_clients = true,
 };
 
 /* The fast die-temperature report is the low two bytes of entry 0x1c1. */
@@ -3278,6 +3234,43 @@ static int apple_pmp_report_set_state(struct apple_pmp_report *rep, u32 id,
 		!!(val & bit_val) == !!enable,
 		100,
 		50000);
+}
+
+static int pmp_floor_claim_ps(struct pmp_floor *f)
+{
+	struct apple_pmp_report *rep = f->rep;
+	u64 ack, claimed = 0;
+	unsigned int id, prev;
+	int ret;
+
+	if (!f->ps_mask)
+		return 0;
+	ack = readq(rep->base + rep->offsets->actual);
+	for (id = 0; id < 64; id++) {
+		if (!(f->ps_mask & BIT_ULL(id)) || (ack & BIT_ULL(id)))
+			continue;
+		ret = apple_pmp_report_set_state(rep, id, true, false);
+		if (ret) {
+			for (prev = 0; prev < id; prev++)
+				if (claimed & BIT_ULL(prev))
+					apple_pmp_report_set_state(rep, prev, false, true);
+			f->why = "CPU client power request refused";
+			return ret;
+		}
+		claimed |= BIT_ULL(id);
+	}
+	f->ps_claimed = claimed;
+	return 0;
+}
+
+static void pmp_floor_unclaim_ps(struct pmp_floor *f)
+{
+	unsigned int id;
+
+	for (id = 0; id < 64; id++)
+		if (f->ps_claimed & BIT_ULL(id))
+			apple_pmp_report_set_state(f->rep, id, false, true);
+	f->ps_claimed = 0;
 }
 
 /*
