@@ -1416,20 +1416,100 @@ impl SksmPoolLayout {
         (self.dir_entries as usize) * 8
     }
 
-    /// Write the pool's page tables (all of `[0, table_bytes)`) into `bo` as a fresh pool
-    /// has them.
+    /// Write the pool's page tables into `bo`, fresh from `create_internal_bo` and so zero, as a
+    /// fresh pool has them (`encode_tables`): only the spans that hold anything
+    /// (`table_spans`), encoded in place a few KiB at a time, as stock initializes a pool's
+    /// tables in its mapped backing (`Pages::from_backing`, g17/freelist.rs:391-409). It used to
+    /// encode all of `[0, table_bytes)` (2 MiB and more) into a temporary: its kvmalloc tried a
+    /// high-order allocation, which wakes kswapd and kcompactd when it fails, then vmalloc'd
+    /// and vfree'd it, and the copy rewrote zeroes over zeroes.
     fn seed_tables(&self, bo: &AuroraBo) -> Result {
         if bo.size() < self.total {
             return Err(EINVAL);
         }
-        /* Encoded aside and copied page by page: no vmap of the whole (tens of MiB) pool. */
-        let mut buf: KVVec<u8> = KVVec::with_capacity(self.table_bytes, GFP_KERNEL)?;
-        buf.resize(self.table_bytes, 0, GFP_KERNEL)?;
-        self.encode_tables(&mut buf);
-        shim::gem_write_range(bo.as_raw(), 0, &buf)
+        const CHUNK: usize = 0x1000;
+        let mut chunk: KVec<u8> = KVec::with_capacity(CHUNK, GFP_KERNEL)?;
+        chunk.resize(CHUNK, 0, GFP_KERNEL)?;
+        for (off, len) in self.table_spans() {
+            let mut at = off;
+            while at < off + len {
+                let n = (off + len - at).min(CHUNK);
+                for i in 0..n / 8 {
+                    put_u64(&mut chunk, i * 8, self.table_qword(at / 8 + i));
+                }
+                shim::gem_write_range(bo.as_raw(), at, &chunk[..n])?;
+                at += n;
+            }
+        }
+        Ok(())
     }
 
-    /// Encode the pool's page tables into `buf` (`table_bytes` long).
+    /// `seed_tables` for a pool another owner used, which may have written anywhere in its
+    /// tables: zeroed first, page by page.
+    fn reseed_tables(&self, bo: &AuroraBo) -> Result {
+        if bo.size() < self.total {
+            return Err(EINVAL);
+        }
+        shim::gem_zero_range(bo.as_raw(), 0, self.table_bytes)?;
+        self.seed_tables(bo)
+    }
+
+    /// The byte ranges `(offset, length)` of the tables that hold anything in a fresh pool; the
+    /// rest is zero. G17P: the page list's entries for `blocks` blocks, and their run list rows;
+    /// M5: the directory's entries for the blocks, and the freelist page's.
+    pub(crate) fn table_spans(&self) -> [(usize, usize); 2] {
+        if self.blocks == 0 {
+            return [(0, 0); 2];
+        }
+        if self.is_m5 {
+            let pages_per_blk = self.blk_bytes / 0x1000;
+            [
+                (0, self.blocks * pages_per_blk * 8),
+                (self.m5_dir_bytes(), self.blocks * 8),
+            ]
+        } else {
+            let run_stride = if self.is_render { 0x40 } else { 8 };
+            [
+                (0, self.blocks * 0x100 * 8),
+                (
+                    G17P_POOL_PAGE_LIST_BYTES,
+                    (self.blocks - 1) * run_stride + 8,
+                ),
+            ]
+        }
+    }
+
+    /// Qword `q` of the pool's tables as a fresh pool has them (`encode_tables`).
+    pub(crate) fn table_qword(&self, q: usize) -> u64 {
+        let blocks_gva = self.gva + self.table_bytes as u64;
+        let bva = |blk: usize| blocks_gva + (blk as u64) * (self.blk_bytes as u64);
+        if self.is_m5 {
+            let pages_per_blk = self.blk_bytes / 0x1000;
+            let dir_q = self.m5_dir_bytes() / 8;
+            if pages_per_blk != 0 && q < self.blocks * pages_per_blk {
+                return bva(q / pages_per_blk) + ((q % pages_per_blk) as u64) * 0x1000;
+            }
+            if q >= dir_q && q < dir_q + self.blocks {
+                return bva(q - dir_q);
+            }
+            0
+        } else {
+            if q < self.blocks * 0x100 {
+                return bva(q / 0x100) + ((q % 0x100) as u64) * 0x1000;
+            }
+            let run_q = G17P_POOL_PAGE_LIST_BYTES / 8;
+            let stride_q = if self.is_render { 0x40 / 8 } else { 1 };
+            if q >= run_q && (q - run_q) % stride_q == 0 && (q - run_q) / stride_q < self.blocks {
+                let b = bva((q - run_q) / stride_q);
+                return (b & 0x0000_ffff_ffff_f000) | (0x100u64 << 52);
+            }
+            0
+        }
+    }
+
+    /// Encode the pool's page tables into `buf` (`table_bytes` long): the reference
+    /// `table_qword` and `table_spans` are checked against.
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn encode_tables(&self, buf: &mut [u8]) {
         let buf = &mut buf[..self.table_bytes];
         buf.fill(0);
@@ -2214,7 +2294,7 @@ impl SksmComputeGraph {
             pool.table_bytes,
             self.pool_bytes.saturating_sub(pool.table_bytes),
         )?;
-        pool.seed_tables(pool_bo)?;
+        pool.reseed_tables(pool_bo)?;
         zero_fw_obj(&self.preempt);
         zero_fw_obj(&self.usage);
         zero_fw_obj(&self.operand);
@@ -3534,7 +3614,7 @@ impl SksmRenderGraph {
                 rpool.table_bytes,
                 self.rpool_bytes.saturating_sub(rpool.table_bytes),
             )?;
-            rpool.seed_tables(bo)?;
+            rpool.reseed_tables(bo)?;
         }
         if self.is_m5 {
             /* Read-only to the client on M5: the KickEntry the next kick names as its parent

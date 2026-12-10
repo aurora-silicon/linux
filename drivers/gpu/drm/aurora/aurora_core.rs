@@ -2937,6 +2937,43 @@ mod tests {
         }
     }
 
+    /// A pool's tables are seeded in place, without a temporary of the whole table area:
+    /// computed a qword at a time (`table_qword`) and written only where they hold anything
+    /// (`table_spans`), which gives a fresh (zero) pool exactly what `encode_tables` gives, as
+    /// stock initializes them in its mapped backing (g17/freelist.rs:391-409).
+    #[test]
+    fn test_sksm_pool_tables_in_place() {
+        for (is_m5, is_render) in [(false, false), (false, true), (true, false), (true, true)] {
+            let l = queue::SksmPoolLayout::new(is_m5, is_render, 0x70_0410_0000u64);
+            let buf = KVVec::<u8>::with_capacity(l.table_bytes, GFP_KERNEL);
+            assert!(buf.is_ok());
+            let Ok(mut buf) = buf else { return };
+            assert!(buf.resize(l.table_bytes, 0, GFP_KERNEL).is_ok());
+            l.encode_tables(&mut buf);
+            let spans = l.table_spans();
+            let mut mismatches = 0usize;
+            let mut outside = 0usize;
+            for q in 0..l.table_bytes / 8 {
+                let mut w = [0u8; 8];
+                w.copy_from_slice(&buf[q * 8..q * 8 + 8]);
+                let want = u64::from_le_bytes(w);
+                if l.table_qword(q) != want {
+                    mismatches += 1;
+                }
+                let off = q * 8;
+                let inside = spans.iter().any(|&(o, n)| off >= o && off < o + n);
+                if want != 0 && !inside {
+                    outside += 1;
+                }
+            }
+            assert_eq!(mismatches, 0);
+            assert_eq!(outside, 0);
+            /* The spans are a small part of the area the temporary covered. */
+            let written: usize = spans.iter().map(|&(_, n)| n).sum();
+            assert!(written * 8 <= l.table_bytes);
+        }
+    }
+
     #[test]
     fn test_sksm_pool_tables_reseed() {
         for (is_m5, is_render) in [(false, false), (false, true), (true, false), (true, true)] {
