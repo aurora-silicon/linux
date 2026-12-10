@@ -1148,6 +1148,7 @@ SUITES = [
     ('dcp-backlight-retry', ROOT / 'tools/testing/apple',
      ['python3', '-I', '-B', 'check-backlight-retry.py', '--output', '{out}']),
     ('asahi-g15', GPU / 'asahi-g15', ['python3', '-E', '-s', '-B', 'run.py', '--output', '{out}']),
+    ('asahi-g15-attach-once', GPU / 'asahi-g15', ['python3', '-I', '-B', 'attach_once_tests.py']),
     ('asahi-m4', GPU / 'asahi-m4', ['python3', '-E', '-s', '-B', 'run-host-tests.py']),
     ('apple-afkv2-gcc', GPU / 'apple-afkv2', ['sh', 'run-afkv2-tests.sh']),
     ('apple-afkv2-clang', GPU / 'apple-afkv2', ['sh', 'run-afkv2-tests.sh']),
