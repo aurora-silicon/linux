@@ -4691,6 +4691,18 @@ pub(crate) const J873_GPU_PERF_STATES_SRAM_MV: [u32; 14] =
     [775, 775, 775, 775, 775, 775, 795, 810, 840, 875, 915, 960, 975, 990];
 /// J873 ADT gpu-num-perf-states. ADT_PROVEN.
 pub(crate) const J873_GPU_NUM_PERF_STATES: u32 = 13;
+/// Highest GPU core frequency in the J873 performance ladder, in kHz.
+pub(crate) const fn j873_max_frequency_khz() -> u32 {
+    let mut max_mhz = 0u32;
+    let mut i = 0usize;
+    while i <= J873_GPU_NUM_PERF_STATES as usize && i < J873_GPU_PERF_STATES.len() {
+        if J873_GPU_PERF_STATES[i].0 > max_mhz {
+            max_mhz = J873_GPU_PERF_STATES[i].0;
+        }
+        i += 1;
+    }
+    max_mhz * 1000
+}
 /// INFERRED: the J813 per-state scale word (1.02f), one per state.
 const G18G_26A428_PERF_SCALE_VALUE: u32 = 0x3f82_8f5c;
 /// Native 26A428 relative-performance ladders, identical in both roles of
