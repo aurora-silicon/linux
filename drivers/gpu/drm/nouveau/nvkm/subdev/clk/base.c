@@ -584,6 +584,18 @@ nvkm_clk_active(struct nvkm_clk *clk)
 		clk->func->active(clk);
 }
 
+/*
+ * A fence somebody waits on (a scheduler callback or a blocked client) went
+ * outstanding (busy) or signalled (!busy). Calls nest; may be called from
+ * atomic context.
+ */
+void
+nvkm_clk_busy(struct nvkm_clk *clk, bool busy)
+{
+	if (clk && clk->func->busy)
+		clk->func->busy(clk, busy);
+}
+
 int
 nvkm_clk_pwrsrc(struct nvkm_device *device)
 {

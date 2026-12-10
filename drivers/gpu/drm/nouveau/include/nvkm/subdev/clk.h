@@ -125,6 +125,7 @@ int nvkm_clk_dstate(struct nvkm_clk *, int req, int rel);
 int nvkm_clk_tstate(struct nvkm_clk *, u8 temperature);
 int nvkm_clk_pwrsrc(struct nvkm_device *);
 void nvkm_clk_active(struct nvkm_clk *);
+void nvkm_clk_busy(struct nvkm_clk *, bool busy);
 
 int nv04_clk_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_clk **);
 int nv40_clk_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_clk **);

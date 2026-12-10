@@ -12,6 +12,7 @@ struct nvkm_clk_func {
 	int (*prog)(struct nvkm_clk *);
 	void (*tidy)(struct nvkm_clk *);
 	void (*active)(struct nvkm_clk *);
+	void (*busy)(struct nvkm_clk *, bool busy);
 	struct nvkm_pstate *pstates;
 	int nr_pstates;
 	struct nvkm_domain domains[];
