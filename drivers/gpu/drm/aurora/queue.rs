@@ -688,6 +688,16 @@ pub(crate) const SLOT_REUSE_LIMIT_NS: u64 = 500_000_000;
 /// the KICK did (40 tries 250 us apart, `Firmware::reserve_room`): EAGAIN then.
 pub(crate) const RING_ROOM_LIMIT_NS: u64 = 10_000_000;
 
+/// The Classic submit channels a command takes one record of room on, in the order it takes
+/// them: a compute's channel, or a render's FS then TA channels (`SubmitRing::Classic`).
+pub(crate) const fn classic_room_rings(is_compute: bool) -> (SubmitRing, Option<SubmitRing>) {
+    if is_compute {
+        (SubmitRing::Classic(2), None)
+    } else {
+        (SubmitRing::Classic(1), Some(SubmitRing::Classic(0)))
+    }
+}
+
 /// Stock's admission slice: the longest a publication waits for an event pass before it checks
 /// again (`Admission::slice_ms`, g17/preparation.rs:110-115).
 pub(crate) const ADMISSION_SLICE_NS: u64 = 10_000_000;
@@ -5090,6 +5100,9 @@ struct QueueInner {
     pending_render_ts: bool,
     pending_comp_ts: bool,
     last_sksm_reset_gen: u64,
+    /// Classic: when the command now waiting for room on a full submit channel first found it
+    /// full (`await_fw`).
+    classic_room_since: Option<u64>,
     destroyed: bool,
     cmds_scratch: KVec<DecodedCmd>,
     /// The private copy each packet is decoded from (`ring::read_next`), `MAX_PKT_BYTES` long.
@@ -5546,6 +5559,7 @@ impl Queue {
                     pending_render_ts: false,
                     pending_comp_ts: false,
                     last_sksm_reset_gen: 0,
+                    classic_room_since: None,
                     destroyed: false,
                     cmds_scratch: KVec::new(),
                     pkt_buf,
@@ -6909,14 +6923,38 @@ impl Queue {
                     let mut render_power = None;
                     let mut prior_render_bar = None;
                     if self.spec.is_classic() {
-                        if is_compute {
-                            if cmd.compute.prior_render != 0 {
-                                prior_render_bar = self.vm.classic_render_barrier_info();
+                        if is_compute && cmd.compute.prior_render != 0 {
+                            prior_render_bar = self.vm.classic_render_barrier_info();
+                        }
+                        /* Room on the Classic submit channels, off the KICK while they are full,
+                         * as on SKSM: the KICK keeps the command, and the rest of the KICK, for
+                         * the backlog worker behind the next event pass. */
+                        let (first, second) = classic_room_rings(is_compute);
+                        let (r, since) = self.await_fw(
+                            || {
+                                let Some(a) = self.fw.try_reserve_room(first, 1)? else {
+                                    return Ok(None);
+                                };
+                                let Some(second) = second else {
+                                    return Ok(Some((a, None)));
+                                };
+                                Ok(self.fw.try_reserve_room(second, 1)?.map(|b| (a, Some(b))))
+                            },
+                            g.classic_room_since,
+                            ring_prod.is_some(),
+                            RING_ROOM_LIMIT_NS,
+                            || EAGAIN,
+                        );
+                        g.classic_room_since = since;
+                        match r? {
+                            Awaited::Ready((r, r2)) => {
+                                room = Some(r);
+                                room2 = r2;
                             }
-                            room = Some(self.fw.reserve_room(SubmitRing::Classic(2), 1)?);
-                        } else {
-                            room = Some(self.fw.reserve_room(SubmitRing::Classic(1), 1)?);
-                            room2 = Some(self.fw.reserve_room(SubmitRing::Classic(0), 1)?);
+                            Awaited::Pending(next_pass) => {
+                                blocked = Some((ci, tmp_cons, next_pass));
+                                return Err(EAGAIN);
+                            }
                         }
                     } else {
                         if g.last_sksm_reset_gen != prep_rgen {

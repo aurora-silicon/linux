@@ -4763,6 +4763,24 @@ mod tests {
         assert_eq!(step(true, false), KickGateStep::Wait);
     }
 
+    /// Classic: a command that finds a submit channel full is kept for the backlog worker instead
+    /// of polling in the KICK, as SKSM's are (`test_sksm_ring_room_on_worker`): the worker waits
+    /// for event passes, which Classic's event ring runs, up to the same 10 ms, EAGAIN then. It
+    /// takes room on the channels it took before, in the same order.
+    #[test]
+    fn test_classic_ring_room_on_worker() {
+        use fw::SubmitRing::Classic;
+        use queue::{
+            classic_room_rings as rings, consume_wait as wait, ConsumeWait as W,
+            RING_ROOM_LIMIT_NS as B,
+        };
+        assert!(rings(true) == (Classic(2), None));
+        assert!(rings(false) == (Classic(1), Some(Classic(0))));
+        assert_eq!(wait(false, true, 0, B), W::KeepForWorker);
+        assert_eq!(wait(false, false, B - 1, B), W::RetryLater);
+        assert_eq!(wait(false, false, B, B), W::TimedOut);
+    }
+
     /// The backlog worker builds a queue's graphs without holding its lock: a second KICK during
     /// a build takes the lock at once, as stock's submit never waits for its publication worker
     /// (g17/runtime.rs:4838-4896). What was built is put in place under the lock, or handed back
