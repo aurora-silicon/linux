@@ -2032,6 +2032,9 @@ pub(crate) struct SksmComputeGraph {
     pinned_vm: Option<Arc<Vm>>,
     /// While quarantined: the claim of the file whose queue left the graph there.
     quarantine_claim: Option<QuotaClaim>,
+    /// Firmware did not take the quarantined graph's FreeListRelease: it stays in the quarantine
+    /// until firmware stops (`leave_quarantine`).
+    held_until_stop: bool,
 }
 
 /// The bulk of an SKSM compute graph: its USC pool at the QID's fixed GPU VA, with the device
@@ -2981,6 +2984,9 @@ impl SksmComputeGraph {
         stopped: bool,
         was_killed: impl Fn(u64) -> bool,
     ) -> bool {
+        if self.held_until_stop {
+            return stopped;
+        }
         let killed = self.kill_cookie != 0;
         quarantine_settled(
             killed,
@@ -3342,6 +3348,7 @@ impl SksmComputeGraph {
             quarantine_rgen: 0,
             pinned_vm: None,
             quarantine_claim: None,
+            held_until_stop: false,
         });
 
         /* Phase 2: map into the client VM and the lower table. */
@@ -3513,6 +3520,64 @@ impl SksmComputeGraph {
             .pool()
             .reinstall_m5(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
         self.fw.sync_and_tlbi_fw();
+    }
+
+    /// Ready the graph for its next owner once firmware consumed its FreeListRelease: advance
+    /// `fl_gen`, forget the records' item ends, configure the queue again, and give an M5 graph
+    /// its default pool back.
+    fn reset_for_pool(&mut self) {
+        self.fl_gen = self.fl_gen.wrapping_add(1).max(1);
+        self.rec_item_end = [None; SKSM_COMP_REC_SLOTS];
+        self.desc_item_end = [None; SKSM_COMP_DESC_SLOTS];
+        self.needs_reconfig = true;
+        self.restore_default_pool();
+    }
+
+    /// The quarantine lets graph `g` go (`can_reclaim`): back to its pool, as a released graph
+    /// goes, while firmware runs; freed, with its QID, only once firmware stopped
+    /// (`quarantine_exit`). Its QID's firmware binding names it, its queue record, rings and
+    /// support pages, until another owner rebinds the QID, so it is never freed while firmware
+    /// runs: stock keeps a killed queue installed and returns it to service in place once the
+    /// kill is acknowledged and its commands settled (`recycle_killed`,
+    /// `recycle_quarantined_idle`, g17/queue/compute.rs:2497-2550, from
+    /// `service_compute_pools`, g17/runtime.rs:5268-5269; "Keep the killed graph until
+    /// processor stop", g17/runtime/compute_exit.rs:419-422), and releases its pool only after
+    /// the kill (`vacate_candidate`, compute.rs:2455-2466). Kept in the quarantine while firmware
+    /// still holds an item of it, and until firmware stops if it does not take the graph's
+    /// FreeListRelease.
+    pub(crate) fn leave_quarantine(mut g: KBox<Self>, fw: &Firmware, stopped: bool) {
+        let qid = g.qid;
+        match quarantine_exit(stopped, || g.items_consumed()) {
+            QuarantineExit::Free => {
+                fw.finish_slot(qid);
+                g.unbind_pinned_vm();
+                /* A killed context's scheduler page stays out of the allocator when its last
+                 * holder goes (`SksmContext`, `KilledSchedPages`). */
+                drop(g);
+                fw.free_qid(qid);
+            }
+            QuarantineExit::Keep => fw.quarantine_sksm_comp_graph(g),
+            QuarantineExit::Recycle => {
+                if g.submitted > 0 && !fw.sksm_release_freelist(g.fl_gen, g.fl_slot) {
+                    g.held_until_stop = true;
+                    fw.quarantine_sksm_comp_graph(g);
+                    return;
+                }
+                fw.finish_slot(qid);
+                g.reset_for_pool();
+                g.unbind_pinned_vm();
+                /* Firmware runs nothing of its work any more. */
+                g.last_target_stamp = 0;
+                g.kill_cookie = 0;
+                drop(g.quarantine_claim.take());
+                /* Its kicks ran: firmware bound the queue to the quarantined owner's context,
+                 * which the pooled graph keeps until its next owner's binding is consumed. */
+                drop(g.ctx.consumed());
+                fw.return_sksm_comp_graph(g);
+                fw.release_killed_sched_page(qid);
+                fw.free_qid(qid);
+            }
+        }
     }
 
     fn is_drained(&self) -> bool {
@@ -3768,6 +3833,8 @@ pub(crate) struct SksmRenderGraph {
     pinned_vm: Option<Arc<Vm>>,
     /// While quarantined: the claim of the file whose queue left the graph there.
     quarantine_claim: Option<QuotaClaim>,
+    /// As for compute (`SksmComputeGraph::held_until_stop`).
+    held_until_stop: bool,
     /// `ta_qid` and `fs_qid`. Last, so they go back only after every other field is dropped.
     _qids: RenderQids,
 }
@@ -4378,6 +4445,9 @@ impl SksmRenderGraph {
         stopped: bool,
         was_killed: impl Fn(u64) -> bool,
     ) -> bool {
+        if self.held_until_stop {
+            return stopped;
+        }
         let killed = self.kill_cookie != 0;
         quarantine_settled(
             killed,
@@ -4934,6 +5004,7 @@ impl SksmRenderGraph {
                 quarantine_rgen: 0,
                 pinned_vm: None,
                 quarantine_claim: None,
+                held_until_stop: false,
                 _qids: RenderQids {
                     fw: fw.clone(),
                     ta: ta_qid,
@@ -5068,11 +5139,70 @@ impl SksmRenderGraph {
                 .is_none_or(|end| sksm_item_consumed(self.fs_item_prod, d_fs, end))
     }
 
-    fn is_drained(&self) -> bool {
-        if self.submitted == 0 {
-            return true;
+    /// Ready the pair for its next owner once firmware consumed its FreeListRelease: arm PB
+    /// Control.reset=1, renew `pb_token` and `fl_gen` so the next VM cleanly rebinds it, forget
+    /// the records' item ends and configure it again.
+    fn reset_for_pool(&mut self, fw: &Firmware) {
+        let control_off: usize = if self.is_m5 { 0x300 } else { 0x20000 };
+        // SAFETY: `pb_graph` covers `control_off + 0x80`.
+        unsafe {
+            let ctrl = core::slice::from_raw_parts_mut(self.pb_graph.cpu.add(control_off), 0x80);
+            ctrl.fill(0);
+            put_u32(ctrl, 0x00, self.tvb_blocks as u32);
+            put_u32(ctrl, 0x04, self.tvb_blocks as u32);
+            put_u32(ctrl, 0x60, 1); /* reset = 1 */
+            self.pb_graph.clean_range(control_off, 0x80);
         }
-        // SAFETY: `0x9000..0x9100` lies inside `queues`; `SKSM_SUPPORT_STAMP_OFF + 4 <= PAGE_SIZE`.
+        self.pb_token = fw.next_pb_token();
+        self.fl_gen = self.fl_gen.wrapping_add(1).max(1);
+        self.ta_rec_item_end = [None; SKSM_RENDER_REC_SLOTS];
+        self.fs_rec_item_end = [None; SKSM_RENDER_REC_SLOTS];
+        self.needs_reconfig = true;
+    }
+
+    /// The quarantine lets pair `g` go (`can_reclaim`): back to its pool slot while firmware
+    /// runs, as a released pair goes, and freed only once firmware stopped, as for compute
+    /// (`SksmComputeGraph::leave_quarantine`): the tiling and fragment QIDs' firmware bindings
+    /// name its queue records, rings and support pages until another owner rebinds them.
+    pub(crate) fn leave_quarantine(mut g: KBox<Self>, fw: &Firmware, stopped: bool) {
+        let slot_id = g.slot_id;
+        match quarantine_exit(stopped, || g.items_consumed()) {
+            QuarantineExit::Free => {
+                fw.finish_slot(g.fs_qid);
+                g.unbind_pinned_vm();
+                /* As for compute: a killed context's page stays allocated. */
+                drop(g);
+                fw.return_sksm_render_graph(slot_id, None);
+            }
+            QuarantineExit::Keep => fw.quarantine_sksm_render_graph(slot_id, g),
+            QuarantineExit::Recycle => {
+                if g.submitted > 0 && !fw.sksm_release_freelist(g.fl_gen, g.fl_slot) {
+                    g.held_until_stop = true;
+                    fw.quarantine_sksm_render_graph(slot_id, g);
+                    return;
+                }
+                fw.finish_slot(g.fs_qid);
+                g.reset_for_pool(fw);
+                g.unbind_pinned_vm();
+                /* As for compute: firmware runs nothing of its work any more. */
+                g.last_target_stamp = 0;
+                g.kill_cookie = 0;
+                drop(g.quarantine_claim.take());
+                /* As for compute: firmware bound the pair to the quarantined owner's context. */
+                drop(g.ctx.consumed());
+                let qids = g.qids();
+                fw.return_sksm_render_graph(slot_id, Some(g));
+                for qid in qids {
+                    fw.release_killed_sched_page(qid);
+                }
+            }
+        }
+    }
+
+    /// Firmware consumed every item published on both queues of the pair (their done and read
+    /// cursors).
+    fn items_consumed(&self) -> bool {
+        // SAFETY: `0x9000..0x9100` lies inside `queues`.
         unsafe {
             shim::flush_inval_range(self.queues.cpu.add(0x9000), 0x100);
             let d_ta = u32::from_le(core::ptr::read_volatile(
@@ -5087,13 +5217,22 @@ impl SksmRenderGraph {
             let r_fs = u32::from_le(core::ptr::read_volatile(
                 self.queues.cpu.add(0x90b0).cast::<u32>(),
             ));
-            if d_ta != self.ta_item_prod
-                || r_ta != self.ta_item_prod
-                || d_fs != self.fs_item_prod
-                || r_fs != self.fs_item_prod
-            {
-                return false;
-            }
+            d_ta == self.ta_item_prod
+                && r_ta == self.ta_item_prod
+                && d_fs == self.fs_item_prod
+                && r_fs == self.fs_item_prod
+        }
+    }
+
+    fn is_drained(&self) -> bool {
+        if self.submitted == 0 {
+            return true;
+        }
+        if !self.items_consumed() {
+            return false;
+        }
+        // SAFETY: `SKSM_SUPPORT_STAMP_OFF + 4 <= PAGE_SIZE`.
+        unsafe {
             if self.last_target_stamp == 0 {
                 return true;
             }
@@ -5669,6 +5808,34 @@ pub(crate) fn quarantine_settled(
         kill_acked || stopped
     } else {
         restarted || drained()
+    }
+}
+
+/// Where a graph the quarantine lets go goes (`quarantine_exit`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum QuarantineExit {
+    /// Back to its pool, as a released graph goes, after its FreeListRelease.
+    Recycle,
+    /// Into the quarantine again: firmware still holds an item of it.
+    Keep,
+    /// Freed: firmware stopped.
+    Free,
+}
+
+/// Where a graph the quarantine lets go (`quarantine_settled`) goes. Its QIDs' firmware
+/// bindings name its queue records, rings and support pages until another owner rebinds them,
+/// so while firmware runs it goes back to its pool and is never freed, as stock returns a
+/// killed queue to service in place (`recycle_killed`, g17/queue/compute.rs:2497-2528). It
+/// waits while firmware still holds an item of it (`consumed`; stock recycles only once the
+/// ring is consumed, `recycle_quarantined_idle`, compute.rs:2529-2550). It is freed only once
+/// firmware `stopped`.
+pub(crate) fn quarantine_exit(stopped: bool, consumed: impl FnOnce() -> bool) -> QuarantineExit {
+    if stopped {
+        QuarantineExit::Free
+    } else if consumed() {
+        QuarantineExit::Recycle
+    } else {
+        QuarantineExit::Keep
     }
 }
 
@@ -11144,12 +11311,7 @@ impl Queue {
                 let fl_ok = self.fw.sksm_release_freelist(sc.fl_gen, sc.fl_slot);
                 if fl_ok {
                     self.fw.finish_slot(qid);
-                    /* Advance fl_gen for the next VM. */
-                    sc.fl_gen = sc.fl_gen.wrapping_add(1).max(1);
-                    sc.rec_item_end = [None; SKSM_COMP_REC_SLOTS];
-                    sc.desc_item_end = [None; SKSM_COMP_DESC_SLOTS];
-                    sc.needs_reconfig = true;
-                    sc.restore_default_pool();
+                    sc.reset_for_pool();
                     sc.unbind_vm(&self.vm);
                     /* Its kicks ran: firmware bound the queue to this owner's context. */
                     drop(sc.ctx.consumed());
@@ -11271,24 +11433,7 @@ impl Queue {
                 let fl_ok = self.fw.sksm_release_freelist(sr.fl_gen, sr.fl_slot);
                 if fl_ok {
                     self.fw.finish_slot(sr.fs_qid);
-                    /* Firmware consumed FreeListRelease: arm PB Control.reset=1, and renew
-                     * pb_token & fl_gen so the next VM cleanly rebinds this graph. */
-                    let control_off: usize = if sr.is_m5 { 0x300 } else { 0x20000 };
-                    // SAFETY: `pb_graph` covers `control_off + 0x80`.
-                    unsafe {
-                        let ctrl =
-                            core::slice::from_raw_parts_mut(sr.pb_graph.cpu.add(control_off), 0x80);
-                        ctrl.fill(0);
-                        put_u32(ctrl, 0x00, sr.tvb_blocks as u32);
-                        put_u32(ctrl, 0x04, sr.tvb_blocks as u32);
-                        put_u32(ctrl, 0x60, 1); /* reset = 1 */
-                        sr.pb_graph.clean_range(control_off, 0x80);
-                    }
-                    sr.pb_token = self.fw.next_pb_token();
-                    sr.fl_gen = sr.fl_gen.wrapping_add(1).max(1);
-                    sr.ta_rec_item_end = [None; SKSM_RENDER_REC_SLOTS];
-                    sr.fs_rec_item_end = [None; SKSM_RENDER_REC_SLOTS];
-                    sr.needs_reconfig = true;
+                    sr.reset_for_pool(&self.fw);
                     sr.unbind_vm(&self.vm);
                     /* As for compute: firmware bound the pair to this owner's context. */
                     drop(sr.ctx.consumed());

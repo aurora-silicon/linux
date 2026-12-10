@@ -4616,6 +4616,64 @@ mod tests {
         assert!(!quarantine_settled(false, false, never, false, false));
     }
 
+    /// A quarantined graph is never freed while firmware runs: its QIDs' firmware bindings name
+    /// its queue records, rings and support pages, so once its context's kill is acknowledged it
+    /// goes back to its pool as a released graph does, as stock returns a killed queue to service
+    /// in place (`recycle_killed`, g17/queue/compute.rs:2497-2528).
+    ///
+    /// J700 integ-10b, the 4-way setX repro (bisect2/fault-repro/run1-i10b, 3 of 3 rounds): the
+    /// watchdog gave up on seed0's compute on asid 5, its client closed, and its graphs went into
+    /// the quarantine, its context killed. Its kill's acknowledgement let them go, freed with their
+    /// QIDs, and 80 to 125 ms later the next new client broke: a shader read near VA 0 that no
+    /// queue was blamed for, or a firmware crash reading NULL+8. On integ-10b again (occl-bisect
+    /// 01-fresh-setX round 2) the firmware crashed reading +0x12 of an unmapped 16 KiB-aligned
+    /// object in the host's firmware VA arena.
+    #[test]
+    fn test_quarantine_never_frees_while_firmware_runs() {
+        use fw::restart_blamed_qid;
+        use queue::{quarantine_exit, quarantine_settled, QuarantineExit};
+        /* `quarantining SKSM compute qid=32 asid=5 drained=false submitted=11 prod=25 done=25`:
+         * firmware consumed every item, the hung command never stamped, the teardown killed its
+         * context. `quarantining SKSM render qid=1 asid=5 drained=true submitted=61
+         * prod=8061051 done=8061051`: drained, its context killed. */
+        let (prod, done) = (25u32, 25u32);
+        let (rprod, rdone) = (8_061_051u32, 8_061_051u32);
+        let undrained = || false;
+        /* Both stay until the kill is acknowledged, a recovery or not. */
+        assert!(!quarantine_settled(true, false, undrained, false, false));
+        assert!(!quarantine_settled(true, false, || true, true, false));
+        assert!(quarantine_settled(true, true, undrained, false, false));
+        /* Then back to their pools, not freed, while firmware runs. */
+        assert_eq!(
+            quarantine_exit(false, || prod == done),
+            QuarantineExit::Recycle
+        );
+        assert_eq!(
+            quarantine_exit(false, || rprod == rdone),
+            QuarantineExit::Recycle
+        );
+        /* A graph firmware still holds an item of waits; only a stopped firmware frees. */
+        assert_eq!(quarantine_exit(false, || false), QuarantineExit::Keep);
+        assert_eq!(quarantine_exit(true, || true), QuarantineExit::Free);
+        assert_eq!(quarantine_exit(true, || false), QuarantineExit::Free);
+        /* Round 1, 80 ms after the quarantine: `fw event tag=4 w=[0x0,0x0,0xffffffff,0x0]
+         * fault_info=0x8269120211 fault_addr=0x1`, logged `recovery gen=1 blamed_qid=-1 asid=9
+         * unit=0x1 R va=0x40`: asid 9, a client that started 46 ms after the quarantine, read VA
+         * 0x40 through a shader's L1 (UL1C 0), on no queue firmware could name. */
+        let finfo: u64 = 0x0082_6912_0211;
+        assert_eq!(restart_blamed_qid(0xffff_ffff), -1);
+        assert_eq!(((finfo >> 17) & 0x3f, (finfo >> 9) & 0xff), (9, 0x1));
+        assert!(finfo & 0x10 != 0);
+        assert_eq!(1u64 << 6, 0x40);
+        /* occl-bisect round 2: `ESR 0x96000007, FAR 0xfffffc2007bcc012`: a level-3 translation
+         * fault on a read, 0x12 into a 16 KiB-aligned object of the host's firmware VA arena. */
+        let far: u64 = 0xffff_fc20_07bc_c012;
+        let esr: u64 = 0x9600_0007;
+        assert_eq!(esr & 0x3f, 0x07);
+        assert_eq!(esr & (1 << 6), 0);
+        assert_eq!(far.wrapping_sub(0xffff_fc20_0000_0000) & 0x3fff, 0x12);
+    }
+
     /// Stock's compute failure is a firmware compute fault whose queue's commands are not yet
     /// witnessed retired (`Queue::fault_pending`, g17/queue/compute.rs:1018-1037), its witness
     /// the stored stamp or the fault's own when newer, over a consumed ring (`quarantined_retired`,

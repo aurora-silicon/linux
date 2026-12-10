@@ -7716,16 +7716,23 @@ impl Firmware {
         (word >> SKSM_COMP_QID_BASE) & (u64::MAX >> (u64::BITS as usize - SKSM_COMP_GRAPH_SLOTS))
     }
 
-    /// Reclaim quarantined SKSM compute/render graphs whose firmware contexts have
-    /// acknowledged `ContextKill` (`EVENT_TAG_CTX_KILLED`), or, with no kill posted, finished
-    /// draining or crossed a full GPU recovery (`reset_generation` advanced); every one once
-    /// firmware stopped (`queue::quarantine_settled`).
+    /// Let quarantined SKSM compute/render graphs go whose firmware contexts have acknowledged
+    /// `ContextKill` (`EVENT_TAG_CTX_KILLED`), or, with no kill posted, finished draining or
+    /// crossed a full GPU recovery (`reset_generation` advanced); every one once firmware stopped
+    /// (`queue::quarantine_settled`). While firmware runs each goes back to its pool, never freed
+    /// (`leave_quarantine`, `queue::quarantine_exit`).
     pub(crate) fn reclaim_quarantined_sksm(&self) {
         let cur_rgen = self.reset_generation();
         let stopped = self.stopped();
         /* After a `fail_stop`, firmware may still run and drain a graph's work; nothing it can
          * still use is freed until it stopped (as for Classic, 90f8436d). */
         if !self.is_healthy() && !self.stopped() {
+            return;
+        }
+        /* A graph leaves for its pool with a FreeListRelease, which no recovery takes (stock
+         * publishes no release while one runs, g17/teardown.rs:199-203,
+         * g17/runtime/teardown.rs:187). */
+        if !stopped && self.is_classic_recovering() {
             return;
         }
         /* Dropping a graph can drop the last reference to its pinned VM: never under the lock. */
@@ -7737,15 +7744,7 @@ impl Firmware {
                 g.can_reclaim(cur_rgen, stopped, |c| self.was_cookie_killed(c))
                     && !self.channel_ack_pending(&[g.qid], false)
             },
-            |mut g| {
-                let qid = g.qid;
-                self.finish_slot(qid);
-                g.unbind_pinned_vm();
-                /* A killed context's scheduler page stays out of the allocator when its last
-                 * holder goes (`SksmContext`, `KilledSchedPages`). */
-                drop(g);
-                self.free_qid(qid);
-            },
+            |g| crate::queue::SksmComputeGraph::leave_quarantine(g, self, stopped),
         );
         reclaim_ready(
             &self.quarantined_sksm_render,
@@ -7753,14 +7752,7 @@ impl Firmware {
                 g.can_reclaim(cur_rgen, stopped, |c| self.was_cookie_killed(c))
                     && !self.channel_ack_pending(&g.qids(), false)
             },
-            |mut g| {
-                let slot_id = g.slot_id;
-                self.finish_slot(g.fs_qid);
-                g.unbind_pinned_vm();
-                /* As for compute: a killed context's page stays allocated. */
-                drop(g);
-                self.return_sksm_render_graph(slot_id, None);
-            },
+            |g| crate::queue::SksmRenderGraph::leave_quarantine(g, self, stopped),
         );
     }
 
