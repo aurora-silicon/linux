@@ -912,7 +912,7 @@ int iomfb_queue_callback(struct apple_dcp *dcp, dcp_callback_t callback,
 		list_add_tail(&item->link, &dcp->iomfb.callbacks);
 		dcp->iomfb.callback_count++;
 		/* Stop takes this lock before cancelling work, closing enqueue/stop. */
-		schedule_work(&dcp->iomfb.callback_work);
+		queue_work(system_highpri_wq, &dcp->iomfb.callback_work);
 	}
 	spin_unlock_irqrestore(&dcp->iomfb.callback_lock, flags);
 	if (ret)
