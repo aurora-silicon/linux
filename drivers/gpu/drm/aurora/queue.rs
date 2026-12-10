@@ -274,6 +274,12 @@ const SKSM_REC_TS_OFF: usize = 0x1000;
  * command that retired, and the stamp ring holds the window. A command adds at most four items
  * to an item ring. */
 const _: () = assert!(SKSM_RENDER_SLOTS_MAX <= SKSM_RENDER_REC_SLOTS);
+/* G17P names a render's scene by its slot: its 32 slots take 32 scenes with different scratch
+ * slots (`scene % 0x24`). */
+const _: () = assert!(
+    sksm_render_slots(false) <= 0x24
+        && SKSM_PB_FIRST_SCENE + sksm_render_slots(false) <= SKSM_PB_SCENES
+);
 const _: () = assert!(SKSM_COMP_WINDOW <= SKSM_COMP_REC_SLOTS);
 const _: () = assert!(SKSM_RENDER_SLOTS_MAX <= crate::fence::STAMP_RING_SIZE);
 const _: () = assert!(SKSM_COMP_WINDOW <= crate::fence::STAMP_RING_SIZE);
@@ -6419,8 +6425,19 @@ impl Queue {
                         }
 
                         /* Prepare PB scene (used=0, generation=1, buffer_id) */
-                        let scene_idx = SKSM_PB_FIRST_SCENE
-                            + ((ordinal as usize) % (SKSM_PB_SCENES - SKSM_PB_FIRST_SCENE));
+                        /* A scene and its scratch slot (`scene % 0x24` on G17P) belong to one render
+                         * until it completes: stock picks only a scene whose scratch slot no render in
+                         * flight holds (`Scenes::select`, g17/buffer.rs:193-245). On G17P, whose 0x24
+                         * scratch slots are fewer than its scenes, the render slot names the scene:
+                         * the window's 32 slots give 32 different scratch slots, and a slot is reused
+                         * only after its render retired. M5 scratches every scene, and its 64-render
+                         * window never wraps onto a scene in flight. */
+                        let scene_idx = if is_m5 {
+                            SKSM_PB_FIRST_SCENE
+                                + ((ordinal as usize) % (SKSM_PB_SCENES - SKSM_PB_FIRST_SCENE))
+                        } else {
+                            SKSM_PB_FIRST_SCENE + rslot
+                        };
                         let scene_table_off: usize = if is_m5 { 0x400 } else { 0x38000 };
                         let pb_counter_off: usize = if is_m5 { 0x200 } else { 0x28000 };
                         let scene_off = scene_table_off + scene_idx * 0x80;
