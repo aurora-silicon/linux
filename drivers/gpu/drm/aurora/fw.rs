@@ -3802,99 +3802,65 @@ impl Firmware {
     }
 
     /// Hold (`hold=true`) or release (`hold=false`) G17P core power via Primary DevCtl
-    /// `IdlePowerOff(0/1)` + `RegionC::POWER_ASSERT_TALLY` (`+0x0e51` G17P / `+0x1c99` M5).
+    /// `IdlePowerOff(0/1)` + `RegionC::POWER_ASSERT_TALLY` (`+0x0e51` G17P / `+0x1c99` M5),
+    /// through the checked poster: a full ring is never overwritten (`sksm_devctl_post`). The
+    /// hold waits for firmware to consume it and for the cores to read on, and a release waits
+    /// out a full ring as other task-context posts do. Outside the kick gate only.
     pub(crate) fn sksm_devctl_power_hold(&self, hold: bool) -> Result {
-        let rtk = self.rtk_pri.load(Ordering::Acquire) as *mut bindings::apple_rtkit;
-        if rtk.is_null() {
-            return Err(ENODEV);
+        let fill = |r: &mut [u8]| {
+            /* `IdlePowerOff(0)` holds the cores on, `IdlePowerOff(1)` lets them go; both count
+             * toward `POWER_ASSERT_TALLY`. */
+            put_u32(r, 0x00, abi::DEVCTL_IDLE_POWER_OFF);
+            put_u32(r, 0x04, u32::from(!hold));
+        };
+        if !hold {
+            self.sksm_devctl_post_waiting(true, fill)?;
+            return Ok(());
         }
-        let (ctrl_st, ring) = {
+        /* Nothing posted on a full ring: nothing to release. */
+        let next =
+            self.sksm_devctl_post(true, fill)
+                .map_err(|e| if e == EBUSY { EAGAIN } else { e })?;
+        /* Posted: from here on the release goes out even when the wait fails. */
+        let hold_guard = RenderPowerHold(self);
+        let ctrl_st = {
             let store = self.init_store.lock();
             let owned = store.as_ref().ok_or(ENODEV)?;
-            (owned.data.pri_ctrl_state, owned.data.pri_devctl_ring)
+            owned.data.pri_ctrl_state
         };
-        if ctrl_st.is_null() || ring.is_null() {
+        if ctrl_st.is_null() {
             return Err(ENODEV);
         }
-        let next = {
-            let mut tx = self.sksm_tx.lock();
-            let prod = tx.devctl_prod & 0xff;
-            // SAFETY: `ring` has 256 `FwDevctlRec` slots.
-            unsafe {
-                let rec = ring.add(prod as usize);
-                core::ptr::write_bytes(rec, 0, 1);
-                core::ptr::write_volatile(
-                    &raw mut (*rec).opcode,
-                    abi::DEVCTL_IDLE_POWER_OFF.to_le(),
-                );
-                core::ptr::write_volatile(&raw mut (*rec).arg0, u32::from(!hold).to_le());
-                shim::clean_range(rec.cast::<u8>(), core::mem::size_of::<FwDevctlRec>());
-
-                /* Both `IdlePowerOff(0)` AND `IdlePowerOff(1)` count toward `POWER_ASSERT_TALLY`. */
-                self.inc_sksm_power_assert_tally();
-                shim::dsb_sy();
-
-                let n = (prod + 1) & 0xff;
-                tx.devctl_prod = n;
-                core::ptr::write_volatile(&raw mut (*ctrl_st).producer, n.to_le());
-                shim::clean_range(ctrl_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
-                shim::dsb_sy();
-                n
+        for _ in 0..200 {
+            if self.crashed.load(Ordering::Acquire) != 0 {
+                return Err(EIO);
             }
-        };
-
-        // SAFETY: `rtk` is live.
-        to_result(unsafe {
-            bindings::apple_rtkit_send_message(
-                rtk,
-                regs::EP_DOORBELL,
-                CLASSIC_DEVCTL_DB,
-                core::ptr::null_mut(),
-                false,
-            )
-        })?;
-
-        if hold {
-            for _ in 0..200 {
-                if self.crashed.load(Ordering::Acquire) != 0 {
-                    return Err(EIO);
-                }
-                shim::flush_inval_range(ctrl_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
-                // SAFETY: `ctrl_st` is a valid device-lifetime `FwRingState`.
-                let (cons, comp) = unsafe {
-                    (
-                        u32::from_le(core::ptr::read_volatile(&raw const (*ctrl_st).consumer)),
-                        u32::from_le(core::ptr::read_volatile(&raw const (*ctrl_st).completion)),
-                    )
-                };
-                let pwr = if !self.sgx_base.is_null() && self.sgx_size > 0xe01004 {
-                    // SAFETY: bounds checked above.
-                    unsafe { core::ptr::read_volatile(self.sgx_base.add(0xe01000).cast::<u32>()) }
-                } else {
-                    0
-                };
-                if (cons.wrapping_sub(next) & 0xff) < 128
-                    && (comp.wrapping_sub(next) & 0xff) < 128
-                    && (pwr & 0xf) != 0
-                {
-                    return Ok(());
-                }
-                fsleep(Delta::from_micros(500));
+            shim::flush_inval_range(ctrl_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
+            // SAFETY: `ctrl_st` is a valid device-lifetime `FwRingState`.
+            let (cons, comp) = unsafe {
+                (
+                    u32::from_le(core::ptr::read_volatile(&raw const (*ctrl_st).consumer)),
+                    u32::from_le(core::ptr::read_volatile(&raw const (*ctrl_st).completion)),
+                )
+            };
+            if (cons.wrapping_sub(next) & 0xff) < 128
+                && (comp.wrapping_sub(next) & 0xff) < 128
+                && self.sksm_render_powered().is_ok()
+            {
+                core::mem::forget(hold_guard);
+                return Ok(());
             }
-            return Err(EAGAIN);
+            fsleep(Delta::from_micros(500));
         }
-        Ok(())
+        Err(EAGAIN)
     }
 
     /// Hold G17P core power for a render pair's first registration, from before the kick gate
     /// until its outer work slots are posted (drop). Stock holds idle descent for the whole first
     /// install, which a point-in-time power check did not (g17/runtime/render.rs:1004-1040,
-    /// g17/power.rs `acquire`); a failed hold is released again.
+    /// g17/power.rs `acquire`). A failed hold has been released again, or was never posted.
     pub(crate) fn hold_render_power(&self) -> Result<RenderPowerHold<'_>> {
-        if let Err(e) = self.sksm_devctl_power_hold(true) {
-            let _ = self.sksm_devctl_power_hold(false);
-            return Err(e);
-        }
+        self.sksm_devctl_power_hold(true)?;
         Ok(RenderPowerHold(self))
     }
 
