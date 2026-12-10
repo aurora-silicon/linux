@@ -137,6 +137,9 @@ pub(crate) struct Variant {
     /// What the firmware reports in its statistics ring beyond utilisation
     /// ([`crate::g17::telemetry::Protocol`]).
     pub(crate) telemetry_protocol: crate::g17::telemetry::Protocol,
+    /// Allow non-M5 four-cluster builds to allocate two physical render pairs per logical render
+    /// queue ([`crate::g17::pairs::select_clusters`]).
+    pub(crate) multi_pair_render: bool,
 }
 
 /// A firmware build a SoC supports, identified by its loaded TEXT.
@@ -197,6 +200,7 @@ pub(crate) const V26A428: Variant = Variant {
     render_id_at_create: true,
     objects_after_release: true,
     telemetry_protocol: crate::g17::telemetry::Protocol::PSTATE_16MS,
+    multi_pair_render: false,
 };
 
 /// The M4 Pro firmware (25G83, `mBoot-18000.161.10`).
@@ -248,6 +252,7 @@ pub(crate) const V25G83: Variant = Variant {
     // Pstate reports (tags 0x19/0x1b) and 8 ms timestamped utilisation records (tag 0x13),
     // measured on T6040 (J616s) and T6041.
     telemetry_protocol: crate::g17::telemetry::Protocol::PSTATE_8MS,
+    multi_pair_render: false,
 };
 
 /// The 26A428 firmware of the M5 GPUs, which runs the M5 protocol (the M5 graph, queues and

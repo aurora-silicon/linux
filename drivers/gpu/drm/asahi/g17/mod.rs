@@ -2394,6 +2394,8 @@ impl Gpu {
             fw::m5::pool::select_render_pool(board);
             thermal::select_board(board);
             pairs::select_board(board);
+        } else if variant.multi_pair_render && id.num_clusters >= 4 {
+            pairs::select_clusters(id.num_clusters);
         }
 
         let geometry = mmu::UatGeometry {
