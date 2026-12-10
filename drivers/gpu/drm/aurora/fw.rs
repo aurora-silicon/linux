@@ -179,7 +179,43 @@ impl KilledSchedPages {
     pub(crate) fn parked_va(&self, qid: u32) -> Option<u64> {
         self.pages.get(qid as usize)?.as_ref().map(|p| p.gpu_va)
     }
+
+    /// Bit `qid` set for every QID firmware may still have killed.
+    pub(crate) fn killed_mask(&self) -> u128 {
+        self.pages
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.is_some())
+            .fold(0, |m, (q, _)| m | (1u128 << q))
+    }
 }
+
+/// The QIDs to keep from a new owner while others are free: on G17P, those firmware may still
+/// have killed (`KilledSchedPages`). Its first command there retires unexecuted (ENODATA, as in
+/// stock), since G17P binds the new scheduler page only with that command; M5 installs it first.
+/// A killed QID goes to a new owner only when no other is free.
+pub(crate) fn avoid_mask(killed: u128, is_m5: bool) -> u128 {
+    if is_m5 {
+        0
+    } else {
+        killed
+    }
+}
+
+/// The first QID of `candidates` that `bitmap` shows free, preferring one outside `avoid`.
+pub(crate) fn pick_qid(
+    bitmap: &[u64; 2],
+    candidates: impl Iterator<Item = u32> + Clone,
+    avoid: u128,
+) -> Option<u32> {
+    let free = |q: u32| bitmap[(q / 64) as usize] & (1u64 << (q % 64)) == 0;
+    let mut all = candidates.clone();
+    let mut clean = candidates;
+    clean
+        .find(|&q| free(q) && avoid & (1u128 << q) == 0)
+        .or_else(|| all.find(|&q| free(q)))
+}
+
 /// SKSM render graphs, one per `(TA, FS)` QID pair (`sksm_render_pair_qids`).
 ///
 /// Every queue holds one compute QID for its lifetime, so the device admits at most
@@ -5788,15 +5824,19 @@ impl Firmware {
         };
         let mut waited = 0u32;
         loop {
+            let avoid = if is_classic {
+                0
+            } else {
+                avoid_mask(
+                    self.killed_sched_pages.lock().killed_mask(),
+                    self.spec.is_m5_family(),
+                )
+            };
             {
                 let mut g = self.qids.lock();
-                for q in floor..limit {
-                    let w = (q / 64) as usize;
-                    let bit = 1u64 << (q % 64);
-                    if (g.bitmap[w] & bit) == 0 {
-                        g.bitmap[w] |= bit;
-                        return Ok(q);
-                    }
+                if let Some(q) = pick_qid(&g.bitmap, floor..limit, avoid) {
+                    g.bitmap[(q / 64) as usize] |= 1u64 << (q % 64);
+                    return Ok(q);
                 }
             }
             if !is_classic || waited >= 250 || !self.is_healthy() {
@@ -5809,19 +5849,26 @@ impl Firmware {
 
     /// Allocate a dedicated SKSM Render `(ta_qid, fs_qid)` pair: the lowest free pair of
     /// `sksm_render_pair_qids` (`0, 1` first), so the first 16 render graphs keep `[0 .. 32)`.
+    /// On G17P a pair firmware may still have killed is taken only when no other is free
+    /// (`avoid_mask`; a killed pair's page is kept under its fragment QID).
     pub(crate) fn alloc_render_qid_pair(&self) -> Result<(u32, u32)> {
+        let avoid = avoid_mask(
+            self.killed_sched_pages.lock().killed_mask(),
+            self.spec.is_m5_family(),
+        );
         let mut g = self.qids.lock();
-        for pair in 0..SKSM_RENDER_GRAPH_SLOTS as u32 {
-            let (ta, fs) = sksm_render_pair_qids(pair);
+        let free = |g: &QidPool, ta: u32, fs: u32| {
             /* `ta` is even, so both QIDs sit in the same bitmap word. */
-            let w = (ta / 64) as usize;
             let mask = (1u64 << (ta % 64)) | (1u64 << (fs % 64));
-            if (g.bitmap[w] & mask) == 0 {
-                g.bitmap[w] |= mask;
-                return Ok((ta, fs));
-            }
-        }
-        Err(ENOSPC)
+            g.bitmap[(ta / 64) as usize] & mask == 0
+        };
+        let pairs = || (0..SKSM_RENDER_GRAPH_SLOTS as u32).map(sksm_render_pair_qids);
+        let pick = pairs()
+            .find(|&(ta, fs)| free(&g, ta, fs) && avoid & (1u128 << fs) == 0)
+            .or_else(|| pairs().find(|&(ta, fs)| free(&g, ta, fs)));
+        let (ta, fs) = pick.ok_or(ENOSPC)?;
+        g.bitmap[(ta / 64) as usize] |= (1u64 << (ta % 64)) | (1u64 << (fs % 64));
+        Ok((ta, fs))
     }
 
     /// Read or advance the persistent monotonic 40-bit kick timestamp for `qid`.

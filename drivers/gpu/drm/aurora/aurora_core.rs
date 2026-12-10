@@ -2084,6 +2084,30 @@ mod tests {
     }
 
     #[test]
+    fn test_killed_qid_last_resort() {
+        let q = crate::fw::SKSM_COMP_QID_BASE;
+        let qids = q..q + 4;
+        let killed = (1u128 << q) | (1u128 << (q + 1));
+        /* G17P: a clean free QID first, even past killed ones. */
+        let empty = [0u64; 2];
+        assert_eq!(
+            crate::fw::pick_qid(&empty, qids.clone(), crate::fw::avoid_mask(killed, false)),
+            Some(q + 2)
+        );
+        /* M5 installs the new page first: nothing is avoided. */
+        assert_eq!(
+            crate::fw::pick_qid(&empty, qids.clone(), crate::fw::avoid_mask(killed, true)),
+            Some(q)
+        );
+        /* Only killed QIDs free: one of them, not ENOSPC. Compute QIDs sit in word 0. */
+        assert!(q + 3 < 64);
+        let busy = [(1u64 << (q + 2)) | (1u64 << (q + 3)), 0];
+        assert_eq!(crate::fw::pick_qid(&busy, qids.clone(), killed), Some(q));
+        /* Nothing free. */
+        assert_eq!(crate::fw::pick_qid(&[u64::MAX; 2], qids, killed), None);
+    }
+
+    #[test]
     fn test_old_owner_stamps_never_retire_new_work() {
         /* A QID's next owner continues from the previous owner's last stamp (`stamp_base`) or,
          * on a fresh graph, starts at 0 over a zeroed stamp cell. Neither the previous owner's
