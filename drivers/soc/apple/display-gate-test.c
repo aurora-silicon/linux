@@ -1680,6 +1680,12 @@ static void __init gt_set_dcp_fw(struct kunit *test, const char *path,
 			0);
 }
 
+/*
+ * A firmware-27 DCP image the gate does not admit. The admitted ones are
+ * APPLE_T6041_DCP_26B123_UUID and APPLE_T6041_DCP_26B131_UUID.
+ */
+#define GT_T6041_UNAPPROVED_V27_UUID "00000000-0000-0000-0000-000000000027"
+
 /* Unapproved firmware 27 on the internal DCP leaves external chains off. */
 static void __init gate_t6041_max_unapproved_firmware27(struct kunit *test)
 {
@@ -1687,8 +1693,7 @@ static void __init gate_t6041_max_unapproved_firmware27(struct kunit *test)
 
 	gt_max_fill(test, 0);
 	gt_max_fill(test, 1);
-	gt_set_dcp_fw(test, "/dcp@402e00000",
-		      "71F140DC-F18D-31B3-9772-537A5CC8400D", compat);
+	gt_set_dcp_fw(test, "/dcp@402e00000", GT_T6041_UNAPPROVED_V27_UUID, compat);
 	gt_max_run(test);
 	gt_max_expect_chain(test, 0, false);
 	gt_max_expect_chain(test, 1, false);
@@ -1704,9 +1709,8 @@ static void __init gate_t6041_max_v27_2(struct kunit *test)
 	gt_max_fill(test, 1);
 	gt_max_fill(test, 2);
 	gt_set_dcp_fw(test, "/dcp@402e00000", APPLE_T6041_DCP_26B123_UUID, compat);
-	gt_set_dcp_fw(test, "/dcp@602e00000", APPLE_T6041_DCP_26B123_UUID, compat);
-	gt_set_dcp_fw(test, "/dcp@606e00000",
-		      "71F140DC-F18D-31B3-9772-537A5CC8400D", compat);
+	gt_set_dcp_fw(test, "/dcp@602e00000", APPLE_T6041_DCP_26B131_UUID, compat);
+	gt_set_dcp_fw(test, "/dcp@606e00000", GT_T6041_UNAPPROVED_V27_UUID, compat);
 	gt_max_run(test);
 	gt_max_expect_chain(test, 0, true);
 	gt_max_expect_chain(test, 1, true);
