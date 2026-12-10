@@ -807,10 +807,10 @@ impl Vm {
         Ok(vm)
     }
 
-    /// Reserve `bytes` of GPU VA in this VM's grown-target window (`ENOMEM` when no free range
-    /// holds them).
-    pub(crate) fn alloc_window_va(&self, bytes: u64) -> Result<u64> {
-        self.target_window.lock().alloc(bytes, PAGE_SIZE as u64)
+    /// Reserve `bytes` of GPU VA on an `align` boundary in this VM's grown-target window
+    /// (`ENOMEM` when no free range holds them).
+    pub(crate) fn alloc_window_va(&self, bytes: u64, align: u64) -> Result<u64> {
+        self.target_window.lock().alloc(bytes, align)
     }
 
     /// Give back the grown-target window range at `gva`.

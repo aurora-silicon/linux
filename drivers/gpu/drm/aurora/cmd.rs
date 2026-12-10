@@ -2562,6 +2562,8 @@ pub(crate) struct SksmRenderArgs<'a> {
     pub(crate) g17d: bool,
     /// M5: the render's mesh class (`resources::MESH_CLASS_*`), from its version-2 program list.
     pub(crate) mesh_class: u8,
+    /// M5: the TA mesh rendering buffer register (0x1ca48) of a task-stage render, else 0.
+    pub(crate) mesh_storage: u64,
 }
 
 /// The usage hint of an M5 tiling command, by the render's mesh class: an ordinary render, one
@@ -3351,6 +3353,11 @@ pub(crate) fn encode_sksm_render_m5(
         rw.push(0x1a0f1, 8);
         rw.push(0x1a149, 0);
         rw.push(0x10799, 0x00ff_0000);
+        /* A task-stage render's mesh rendering buffer follows the scratch-window register, also
+         * in the G17D forms (stock `tiling_with_scratch_into`, render_registers.rs:403-436). */
+        if a.mesh_storage != 0 {
+            rw.push(0x1ca48, a.mesh_storage);
+        }
         rw.push(0x1c830, u64::from(a.pb_slot));
         rw.push(0x1ca30, a.pm_scratch);
         rw.push(0x16c39, a.pm_scratch);

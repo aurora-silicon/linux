@@ -2520,6 +2520,9 @@ pub(crate) struct SksmRenderGraph {
     /// G17P: when a busy growth was last refused or stopped short; the next waits
     /// `TVB_GROWTH_RETRY` from then.
     tvb_deferred: Option<Instant<Monotonic>>,
+    /// M5: the TA mesh rendering buffer, allocated in the bound VM's window at the graph's first
+    /// task-stage render (`mesh_storage_register`) and kept until the graph leaves that VM.
+    mesh_storage: Option<GrownObj>,
     state_gva: u64,
     target_rec_gva: u64,
     target_bytes: usize,
@@ -2902,6 +2905,9 @@ impl SksmRenderGraph {
             vm.unmap_internal_ranges(&[(pool.obj.gva, pool.obj.bytes)]);
         }
         self.plan_pool_used = false;
+        if let Some(storage) = self.mesh_storage.take() {
+            storage.discard(vm);
+        }
         if self.mapped_vm_id == vm.id {
             self.mapped_vm_id = 0;
         }
@@ -2955,6 +2961,24 @@ impl SksmRenderGraph {
             Some(self.last_target_stamp)
         };
         self.targets.ensure(ddev, &self.fw, vm, layout, busy)
+    }
+
+    /// M5: the register value that binds the TA mesh rendering buffer to a task-stage render
+    /// (stock `mesh_storage_register`, g17/queue/render/memory.rs:752-768): the buffer's address
+    /// and its 64 KiB chunks above bit 48. The buffer is allocated in `vm`, the VM the graph is
+    /// bound to, at the graph's first such render and kept, so other renders pay nothing; a
+    /// failed allocation leaves nothing behind.
+    fn mesh_storage_register(
+        &mut self,
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        vm: &Vm,
+    ) -> Result<u64> {
+        if self.mesh_storage.is_none() {
+            let bytes = crate::target::MESH_STORAGE_CHUNKS * crate::target::MESH_STORAGE_CHUNK;
+            self.mesh_storage = Some(GrownObj::new_mesh_storage(ddev, &self.fw, vm, bytes)?);
+        }
+        let storage = self.mesh_storage.as_ref().ok_or(ENOMEM)?;
+        Ok((storage.gva & 0xffff_ffff_ffff) | (crate::target::MESH_STORAGE_CHUNKS << 48))
     }
 
     /// G17P: grow the tiler heap to `required` blocks ahead of a render with mesh shading, as
@@ -3541,6 +3565,7 @@ impl SksmRenderGraph {
                 tvb_stride,
                 tvb_growth: KVec::new(),
                 tvb_grown: 0,
+                mesh_storage: None,
                 tvb_deferred: None,
                 state_gva,
                 target_rec_gva,
@@ -5064,6 +5089,8 @@ impl Queue {
                         cmd.pkt_type == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
                     /* An SKSM render's target layout, computed once by the pre-check below. */
                     let mut render_layout: Option<SksmTargetLayout> = None;
+                    /* M5: the TA mesh rendering buffer register of a task-stage render, else 0. */
+                    let mut mesh_storage = 0u64;
 
                     /* Pre-validate Classic render geometry & ensure per-VM render/compute backing before backpressure */
                     let mut classic_render = None;
@@ -5150,6 +5177,13 @@ impl Queue {
                                 != 0
                         {
                             sr.grow_tvb(ddev, &self.vm, G17P_MESH_TVB_BLOCKS)?;
+                        }
+                        /* M5: a render whose object stage is an API task stage runs with the TA
+                         * mesh rendering buffer, which its graph maps at the first such render. */
+                        if cmd.has_resources
+                            && cmd.render_plan.mesh_class == resources::MESH_CLASS_TASK
+                        {
+                            mesh_storage = sr.mesh_storage_register(ddev, &self.vm)?;
                         }
                         render_layout = Some(layout);
                     }
@@ -6905,6 +6939,7 @@ impl Queue {
                             } else {
                                 resources::MESH_CLASS_NONE
                             },
+                            mesh_storage,
                         };
 
                         // SAFETY: `desc_off + 0x8000 <= descriptors.size`.

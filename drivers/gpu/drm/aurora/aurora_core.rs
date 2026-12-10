@@ -1275,6 +1275,7 @@ mod tests {
                 stages: resources::RENDER_DEFAULT_STAGES,
                 g17d: false,
                 mesh_class: resources::MESH_CLASS_NONE,
+                mesh_storage: 0,
             };
             cmd::encode_sksm_render_m5(&mut ta, &mut fs, &rargs);
             /* The TA tail's descriptor value carries the mesh class's usage hint (stock
@@ -1291,6 +1292,32 @@ mod tests {
                 cmd::encode_sksm_render_m5(&mut ta, &mut fs, &args);
                 assert_eq!(rd64(&ta, 0x937), hint);
             }
+            /* A task-stage render binds the mesh rendering buffer right after 0x10799: one more
+             * register (stock `tiling_with_scratch_into`). */
+            let ta_regs = |ta: &[u8]| {
+                let n = u32::from_le_bytes([ta[0x768], ta[0x769], ta[0x76a], ta[0x76b]]) as usize;
+                let mut regs: KVec<(u32, u64)> = KVec::new();
+                for i in 0..n {
+                    let off = 0x60 + i * 12;
+                    let reg = u32::from_le_bytes(ta[off..off + 4].try_into().unwrap());
+                    regs.push((reg, rd64(ta, off + 4)), GFP_KERNEL).unwrap();
+                }
+                regs
+            };
+            cmd::encode_sksm_render_m5(&mut ta, &mut fs, &rargs);
+            let plain = ta_regs(&ta);
+            assert!(!plain.iter().any(|&(r, _)| r == 0x1ca48));
+            let storage = 0x10_8200_0000u64 | (0x200 << 48);
+            let task = cmd::SksmRenderArgs {
+                mesh_class: resources::MESH_CLASS_TASK,
+                mesh_storage: storage,
+                ..rargs
+            };
+            cmd::encode_sksm_render_m5(&mut ta, &mut fs, &task);
+            let bound = ta_regs(&ta);
+            assert_eq!(bound.len(), plain.len() + 1);
+            let at = bound.iter().position(|&(r, _)| r == 0x10799).unwrap();
+            assert_eq!(bound[at + 1], (0x1ca48, storage));
             cmd::encode_sksm_render_m5(&mut ta, &mut fs, &rargs);
             let n_ta = u32::from_le_bytes([ta[0x768], ta[0x769], ta[0x76a], ta[0x76b]]) as usize;
             let mut seg_ctrl = u64::MAX;

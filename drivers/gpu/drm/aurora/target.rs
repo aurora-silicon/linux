@@ -26,6 +26,12 @@ use crate::vm::Vm;
 
 /// Target record stride of a render graph's default records object, one record per render slot.
 pub(crate) const DEFAULT_RECORD_STRIDE: u64 = 0x2_0000;
+/// The TA mesh rendering buffer's unit: its chunks are 64 KiB aligned, and its register counts
+/// them (stock `MESH_STORAGE_CHUNK`, g17/buffer/compact.rs:28-30).
+pub(crate) const MESH_STORAGE_CHUNK: u64 = 0x1_0000;
+/// Chunks of the buffer a render graph maps for its task-stage renders: stock's
+/// `m5_mesh_storage_chunks` default (asahi_core.rs:152-155), 32 MiB.
+pub(crate) const MESH_STORAGE_CHUNKS: u64 = 0x200;
 /// TPC bytes a render graph's default TPC object holds.
 const DEFAULT_TPC_BYTES: u64 = 0x20_0000;
 /// Partial-render segments the M5 tiler can split a pass into, each with its own tile map
@@ -356,6 +362,19 @@ pub(crate) const fn stamp_passed(current: u32, target: u32) -> bool {
     current.wrapping_sub(target) < 0x8000_0000
 }
 
+/// How a grown object lies in its GPU VA: whole, on an `align` boundary, or as blocks of `blk`
+/// bytes one every `stride` bytes on the 32 KiB compact page.
+#[derive(Copy, Clone)]
+enum Place {
+    Whole { align: u64 },
+    Blocks { blk: usize, stride: u64 },
+}
+
+/// A grown object in one piece on a page boundary.
+const WHOLE: Place = Place::Whole {
+    align: PAGE_SIZE as u64,
+};
+
 /// The arena a grown object's VA comes from.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum VaFrom {
@@ -373,7 +392,7 @@ enum VaFrom {
 /// G17P tiler heap extension): a GEM BO mapped read-write at `gva` in the owning client's VM and, unless its VA is
 /// from that VM's window, in the firmware's lower table, and charged to the device memory budget.
 /// `bytes` is the GPU VA it spans. Its owner removes the client mapping, and gives back a VA from
-/// the client's window (`SksmTargets::discard`); dropping it then removes the lower-table mapping
+/// the client's window (`GrownObj::discard`); dropping it then removes the lower-table mapping
 /// and gives back a device arena's VA, and frees the BO and the charge.
 pub(crate) struct GrownObj {
     fw: Arc<Firmware>,
@@ -407,8 +426,34 @@ impl GrownObj {
             VaFrom::Targets,
             bytes,
             false,
-            Some((blk, stride)),
+            Place::Blocks { blk, stride },
         )
+    }
+
+    /// M5: the TA mesh rendering buffer of a render graph's task-stage renders, `bytes` mapped
+    /// read-write in `vm`'s own window on a `MESH_STORAGE_CHUNK` boundary, the unit its register
+    /// counts (stock `mesh_storage_register`, g17/queue/render/memory.rs:752-768, which maps it
+    /// in the client's compact window, g17/buffer/compact.rs:28-46, 99-128). On failure nothing
+    /// stays mapped, reserved or charged.
+    pub(crate) fn new_mesh_storage(
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        fw: &Arc<Firmware>,
+        vm: &Vm,
+        bytes: u64,
+    ) -> Result<Self> {
+        let place = Place::Whole {
+            align: MESH_STORAGE_CHUNK,
+        };
+        Self::alloc(ddev, fw, vm, VaFrom::Window, bytes, false, place)
+    }
+
+    /// Remove the object from `vm`, the VM it is mapped in, give back its VA there if it is from
+    /// `vm`'s window, and free it. Never allocates.
+    pub(crate) fn discard(self, vm: &Vm) {
+        vm.unmap_internal_ranges(&[(self.gva, self.bytes)]);
+        if self.from == VaFrom::Window {
+            vm.free_window_va(self.gva);
+        }
     }
 
     /// Allocate, charge and map an M5 compute pool of `bytes` (page aligned) at VA from the
@@ -419,7 +464,7 @@ impl GrownObj {
         vm: &Vm,
         bytes: u64,
     ) -> Result<Self> {
-        Self::alloc(ddev, fw, vm, VaFrom::Pools, bytes, false, None)
+        Self::alloc(ddev, fw, vm, VaFrom::Pools, bytes, false, WHOLE)
     }
 
     /// As `new_pool`, at VA from the M5 render-pool arena, for a render pool's backing.
@@ -429,12 +474,11 @@ impl GrownObj {
         vm: &Vm,
         bytes: u64,
     ) -> Result<Self> {
-        Self::alloc(ddev, fw, vm, VaFrom::RenderPools, bytes, false, None)
+        Self::alloc(ddev, fw, vm, VaFrom::RenderPools, bytes, false, WHOLE)
     }
 
-    /// Allocate, charge and map an object of `bytes` (page aligned) at VA from `from`; with
-    /// `blocks`, as blocks of `blk` bytes one every `stride` bytes of VA. On failure nothing stays
-    /// mapped, reserved or charged.
+    /// Allocate, charge and map an object of `bytes` (page aligned) at VA from `from`, placed as
+    /// `place` says. On failure nothing stays mapped, reserved or charged.
     fn alloc(
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         fw: &Arc<Firmware>,
@@ -442,10 +486,10 @@ impl GrownObj {
         from: VaFrom,
         bytes: u64,
         cpu: bool,
-        blocks: Option<(usize, u64)>,
+        place: Place,
     ) -> Result<Self> {
-        let (span, align) = match blocks {
-            Some((blk, stride)) => {
+        let (span, align) = match place {
+            Place::Blocks { blk, stride } => {
                 if blk == 0
                     || blk % PAGE_SIZE != 0
                     || blk as u64 > stride
@@ -458,7 +502,7 @@ impl GrownObj {
                     0x8000,
                 )
             }
-            None => (bytes, PAGE_SIZE as u64),
+            Place::Whole { align } => (bytes, align),
         };
         let size = usize::try_from(bytes).map_err(|_| ENOMEM)?;
         let charge = ddev.registration_data_with(|reg| {
@@ -478,7 +522,7 @@ impl GrownObj {
         let gva = match from {
             VaFrom::Targets => fw.alloc_target_va(span, align)?,
             VaFrom::Pools => fw.alloc_pool_va(span)?,
-            VaFrom::Window => vm.alloc_window_va(span)?,
+            VaFrom::Window => vm.alloc_window_va(span, align)?,
             VaFrom::RenderPools => fw.alloc_render_pool_va(span, align)?,
         };
         let obj = Self {
@@ -498,9 +542,9 @@ impl GrownObj {
                 fw.map_lower_pages(va, pages)
             })
         };
-        let mapped = match blocks {
-            None => map(gva, &pages),
-            Some((blk, stride)) => pages
+        let mapped = match place {
+            Place::Whole { .. } => map(gva, &pages),
+            Place::Blocks { blk, stride } => pages
                 .chunks(blk / PAGE_SIZE)
                 .zip((0u64..).map(|i| gva + i * stride))
                 .try_for_each(|(pages, va)| map(va, pages)),
@@ -644,16 +688,6 @@ impl SksmTargets {
         }
     }
 
-    /// Remove a grown object from `vm`, the VM the graph is bound to, give back its VA there if
-    /// it is from `vm`'s window, and free it. Never allocates.
-    fn discard(vm: &Vm, obj: GrownObj) {
-        vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
-        if obj.from == VaFrom::Window {
-            vm.free_window_va(obj.gva);
-        }
-        drop(obj);
-    }
-
     /// Free the replaced objects whose last render has finished on both TA and fragment, given
     /// the stamps firmware last wrote for each. Process context only.
     pub(crate) fn sweep(&mut self, vm: &Vm, ta: u32, fs: u32) {
@@ -662,7 +696,7 @@ impl SksmTargets {
         while i < self.retired.len() {
             if done(self.retired[i].1) {
                 let (obj, _) = self.retired.swap_remove(i);
-                Self::discard(vm, obj);
+                obj.discard(vm);
             } else {
                 i += 1;
             }
@@ -707,7 +741,7 @@ impl SksmTargets {
                 .map_err(|_| refuse(ENOMEM, need))?;
         }
         if let Some(geometry) = growth.geometry {
-            let obj = GrownObj::alloc(ddev, fw, vm, from, geometry.bytes(is_m5), false, None)
+            let obj = GrownObj::alloc(ddev, fw, vm, from, geometry.bytes(is_m5), false, WHOLE)
                 .map_err(|e| refuse(e, need))?;
             if let Some(old) = self.tpc.replace(obj) {
                 self.retire(vm, old, busy);
@@ -716,7 +750,7 @@ impl SksmTargets {
         }
         if let Some(stride) = growth.stride {
             let bytes = sat_mul(stride, sksm_render_slots(is_m5) as u64);
-            let obj = GrownObj::alloc(ddev, fw, vm, from, bytes, true, None)
+            let obj = GrownObj::alloc(ddev, fw, vm, from, bytes, true, WHOLE)
                 .map_err(|e| refuse(e, need))?;
             if let Some(old) = self.records.replace(obj) {
                 self.retire(vm, old, busy);
@@ -735,7 +769,7 @@ impl SksmTargets {
                     core::mem::forget(obj);
                 }
             }
-            None => Self::discard(vm, old),
+            None => old.discard(vm),
         }
     }
 
@@ -744,10 +778,10 @@ impl SksmTargets {
     /// or past a GPU recovery. Never allocates.
     pub(crate) fn release(&mut self, vm: &Vm) {
         for obj in Iterator::chain(self.records.take().into_iter(), self.tpc.take()) {
-            Self::discard(vm, obj);
+            obj.discard(vm);
         }
         for (obj, _) in self.retired.drain_all() {
-            Self::discard(vm, obj);
+            obj.discard(vm);
         }
         self.stride = DEFAULT_RECORD_STRIDE;
         self.geometry = TpcGeometry::default_for(self.is_m5);
