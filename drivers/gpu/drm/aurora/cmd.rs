@@ -3425,7 +3425,16 @@ pub(crate) fn encode_sksm_render_m5(
         (m5_p_both & !((1 << 14) | (1 << 15))) | (p.zls_ctrl & ((1 << 14) | (1 << 15)));
     let m5_p_load_zls =
         (m5_p_both & !((1 << 18) | (1 << 19))) | (p.zls_ctrl & ((1 << 18) | (1 << 19)));
-    let store_empty = empty_flag || p.depth_base != 0 || p.stencil_base != 0;
+    /* The empty-tile flags of the partial store and load (stock `apply_pass`,
+     * g17/fw/m5/render_registers.rs:677-687). A multisample pass's store has the flag only when it
+     * clears its colour, which the BG resource specification publishes in bit 6. A stored depth or
+     * stencil surface forces empty tiles in the store's register program (:613-625). */
+    let store_flag = if d.samples_log2 == 0 {
+        empty_flag
+    } else {
+        empty_flag && (p.bg.rsrc_spec & (1 << 6)) != 0
+    };
+    let store_empty = store_flag || p.depth_base != 0 || p.stencil_base != 0;
     let load_empty = d.samples_log2 > 0 && empty_flag;
 
     let n_f1 = {
@@ -3576,15 +3585,7 @@ pub(crate) fn encode_sksm_render_m5(
     put_u32(fs, 0x2108, SKSM_FS_PRED_ID);
     put_u32(fs, 0x2110, u32::MAX);
     put_u32(fs, 0x2124, u32::from(empty_flag));
-    put_u32(
-        fs,
-        0x2128,
-        u32::from(if d.samples_log2 == 0 {
-            empty_flag
-        } else {
-            empty_flag && (p.bg.rsrc_spec & (1 << 6)) != 0
-        }),
-    );
+    put_u32(fs, 0x2128, u32::from(store_flag));
     put_u32(fs, 0x212c, u32::from(load_empty));
     put_u64(fs, 0x2140, a.fs_stamp_va);
     put_u64(fs, 0x2148, a.fs_aux_stamp_va);
