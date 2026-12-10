@@ -1097,6 +1097,15 @@ void iomfb_queue_stop(struct apple_dcp *dcp)
 	mutex_unlock(&dcp->iomfb.lock);
 }
 
+#define IOMFB_POLL_MIN_US	100
+#define IOMFB_POLL_MAX_US	2000
+
+static unsigned int iomfb_poll_sleep(unsigned int delay_us)
+{
+	usleep_range(delay_us, delay_us * 2);
+	return min_t(unsigned int, delay_us * 2, IOMFB_POLL_MAX_US);
+}
+
 /*
  * Wait until every queued transaction, including a present's completion, has
  * finished.  A stopped or crashed queue has nothing left to deliver.
@@ -1104,6 +1113,7 @@ void iomfb_queue_stop(struct apple_dcp *dcp)
 bool iomfb_queue_drain(struct apple_dcp *dcp, unsigned long timeout)
 {
 	unsigned long deadline = jiffies + timeout;
+	unsigned int delay_us = IOMFB_POLL_MIN_US;
 	bool idle;
 
 	if (!iomfb_uses_queue(dcp))
@@ -1119,7 +1129,7 @@ bool iomfb_queue_drain(struct apple_dcp *dcp, unsigned long timeout)
 			return true;
 		if (time_after(jiffies, deadline))
 			return false;
-		usleep_range(2000, 4000);
+		delay_us = iomfb_poll_sleep(delay_us);
 	}
 }
 
@@ -1171,6 +1181,7 @@ static void iomfb_queue_report_locked(struct apple_dcp *dcp)
 int iomfb_queue_settle(struct apple_dcp *dcp, unsigned long timeout)
 {
 	unsigned long deadline = jiffies + timeout;
+	unsigned int delay_us = IOMFB_POLL_MIN_US;
 	bool idle, expired;
 
 	for (;;) {
@@ -1192,7 +1203,7 @@ int iomfb_queue_settle(struct apple_dcp *dcp, unsigned long timeout)
 			return 0;
 		if (expired)
 			return -ETIMEDOUT;
-		usleep_range(2000, 4000);
+		delay_us = iomfb_poll_sleep(delay_us);
 	}
 }
 
