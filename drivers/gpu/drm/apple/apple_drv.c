@@ -3685,6 +3685,7 @@ static bool apple_drm_hold_resume_events(struct apple_drm_private *apple, u32 cr
 
 static void apple_drm_resume_outputs(struct apple_drm_private *apple)
 {
+	struct drm_crtc *crtc;
 	u32 dropped = 0;
 
 	/* Nothing if this suspend never took the display down. */
